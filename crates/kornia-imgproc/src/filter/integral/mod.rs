@@ -65,12 +65,49 @@ pub fn integral_image_f32<const C: usize>(
     Ok(())
 }
 
-/// Computes the integral image (summed area table) for a `u8` image.
+/// Computes the integral image (summed area table) of a `u8` image, as `u32`.
 ///
-/// See [`integral_image_f32`] for details.
+/// The value at `(x, y)` in the output image is the sum of all pixels above and
+/// to the left of `(x, y)`, inclusive, per channel.
+///
+/// The sums are exact integers, accumulated with wrapping `u32` arithmetic.
+/// The table is exact while the total stays below 2^32, which holds for any
+/// image up to 16 843 009 pixels (e.g. 4096×4096) even if every pixel is 255.
+/// Beyond that the table wraps modulo 2^32, and a box sum read from four
+/// corners with wrapping arithmetic
+/// (`br.wrapping_sub(bl).wrapping_sub(tr).wrapping_add(tl)`) is still exact
+/// as long as the box itself sums to less than 2^32.
+///
+/// # Arguments
+///
+/// * `src` - Input image.
+/// * `dst` - Pre-allocated `u32` output image of the same size.
+///
+/// # Returns
+///
+/// `Ok(())` on success.
+///
+/// # Errors
+///
+/// Returns [`ImageError::InvalidImageSize`] if `src` and `dst` sizes differ,
+/// and, with the `cuda` feature, [`ImageError::MixedResidency`] /
+/// [`ImageError::Cuda`] for device images on mixed residency or a launch
+/// failure.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_image::{Image, ImageSize};
+/// use kornia_imgproc::filter::integral_image_u8;
+///
+/// let src = Image::<u8, 1>::new(ImageSize { width: 2, height: 2 }, vec![1, 2, 3, 4]).unwrap();
+/// let mut dst = Image::<u32, 1>::from_size_val(src.size(), 0).unwrap();
+/// integral_image_u8(&src, &mut dst).unwrap();
+/// assert_eq!(dst.as_slice(), &[1, 3, 4, 10]);
+/// ```
 pub fn integral_image_u8<const C: usize>(
     src: &Image<u8, C>,
-    dst: &mut Image<f32, C>,
+    dst: &mut Image<u32, C>,
 ) -> Result<(), ImageError> {
     if src.size() != dst.size() {
         return Err(ImageError::InvalidImageSize(
@@ -83,13 +120,13 @@ pub fn integral_image_u8<const C: usize>(
 
     crate::try_device!(src, dst, |stream| {
         #[cfg(feature = "cuda")]
-        cuda::integral_image_cuda(src, dst, stream)?;
+        cuda::integral_image_u8_cuda(src, dst, stream)?;
         #[cfg(not(feature = "cuda"))]
         unreachable!();
         Ok(())
     });
 
-    kernels::integral_image_u8_to_f32(src, dst);
+    kernels::integral_image_u8_to_u32(src, dst);
     Ok(())
 }
 

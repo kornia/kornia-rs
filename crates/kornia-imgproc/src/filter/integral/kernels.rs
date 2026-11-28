@@ -67,11 +67,42 @@ where
     }
 }
 
-pub(crate) fn integral_image_u8_to_f32<const C: usize>(
+/// `u8` → `u32` summed-area table with wrapping adds (see
+/// [`integral_image_u8`](crate::filter::integral_image_u8) for why wrapping is
+/// what box sums need).
+pub(crate) fn integral_image_u8_to_u32<const C: usize>(
     src: &Image<u8, C>,
-    dst: &mut Image<f32, C>,
+    dst: &mut Image<u32, C>,
 ) {
-    integral_image_two_pass(src, dst);
+    let rows = src.rows();
+    let row_stride = src.cols() * C;
+    if rows == 0 || row_stride == 0 {
+        return;
+    }
+    let dst_slice = dst.as_slice_mut();
+
+    // Pass 1: horizontal prefix sum, independent per row.
+    src.as_slice()
+        .par_chunks(row_stride)
+        .zip(dst_slice.par_chunks_mut(row_stride))
+        .for_each(|(src_row, dst_row)| {
+            let mut sums = [0u32; C];
+            for (s, d) in src_row.chunks_exact(C).zip(dst_row.chunks_exact_mut(C)) {
+                for c in 0..C {
+                    sums[c] = sums[c].wrapping_add(s[c] as u32);
+                    d[c] = sums[c];
+                }
+            }
+        });
+
+    // Pass 2: vertical prefix sum, row by row.
+    for y in 1..rows {
+        let (prev_rows, curr_rows) = dst_slice.split_at_mut(y * row_stride);
+        let prev_row = &prev_rows[(y - 1) * row_stride..];
+        for (c, p) in curr_rows[..row_stride].iter_mut().zip(prev_row) {
+            *c = c.wrapping_add(*p);
+        }
+    }
 }
 
 pub(crate) fn integral_image_f32_to_f32<const C: usize>(

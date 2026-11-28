@@ -87,13 +87,136 @@ extern "C" __global__ void integral_v(
 }
 "#;
 
+// u8 -> u32 summed-area table: integer sums, wrapping modulo 2^32 like the
+// CPU path (`kernels::integral_image_u8_to_u32`). Any channel count.
+static INTEGRAL_U32_SRC: &str = r#"
+extern "C" __global__ void integral_h_u8_u32(
+    const unsigned char* __restrict__ src,
+    unsigned int* __restrict__ dst,
+    unsigned int w,
+    unsigned int h,
+    unsigned int c
+) {
+    unsigned int y = blockIdx.x * blockDim.x + threadIdx.x;
+    if (y >= h) return;
+    size_t row = (size_t)y * w * c;
+    for (unsigned int ch = 0; ch < c; ++ch) {
+        unsigned int sum = 0u;
+        for (unsigned int x = 0; x < w; ++x) {
+            size_t idx = row + (size_t)x * c + ch;
+            sum += (unsigned int)src[idx];
+            dst[idx] = sum;
+        }
+    }
+}
+
+extern "C" __global__ void integral_v_u32(
+    unsigned int* __restrict__ dst,
+    unsigned int w,
+    unsigned int h,
+    unsigned int c
+) {
+    unsigned int x = blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= w * c) return;
+    size_t stride = (size_t)w * c;
+    unsigned int sum = dst[x];
+    for (unsigned int y = 1; y < h; ++y) {
+        size_t idx = (size_t)y * stride + x;
+        sum += dst[idx];
+        dst[idx] = sum;
+    }
+}
+"#;
+
+static INTEGRAL_H_U8_U32_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
+static INTEGRAL_V_U32_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 static INTEGRAL_H_U8_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 static INTEGRAL_H_F32_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 static INTEGRAL_V_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 
-/// Native CUDA implementation for integral image computation.
+/// CUDA `u8` → `u32` integral image, the device twin of
+/// [`integral_image_u8`](crate::filter::integral_image_u8): the same exact,
+/// wrapping `u32` sums, for any channel count.
 ///
-/// Dispatches internally based on the element type.
+/// # Arguments
+///
+/// * `src` - Device-resident `u8` image.
+/// * `dst` - Device-resident `u32` image of the same size.
+/// * `stream` - Stream to launch on.
+///
+/// # Returns
+///
+/// `Ok(())` once both kernels are enqueued on `stream`; synchronize before
+/// reading `dst` on the host.
+///
+/// # Errors
+///
+/// Returns [`ImageError::InvalidImageSize`] if the sizes differ, and
+/// [`ImageError::Cuda`] if an image is not a typed device image or a kernel
+/// fails to compile or launch.
+pub fn integral_image_u8_cuda<const C: usize>(
+    src: &Image<u8, C>,
+    dst: &mut Image<u32, C>,
+    stream: &Arc<CudaStream>,
+) -> Result<(), ImageError> {
+    if src.size() != dst.size() {
+        return Err(ImageError::InvalidImageSize(
+            src.cols(),
+            src.rows(),
+            dst.cols(),
+            dst.rows(),
+        ));
+    }
+    let (w, h, c) = (src.cols() as u32, src.rows() as u32, C as u32);
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
+    let ctx = stream.context();
+    let src_slice = src
+        .0
+        .as_cudaslice()
+        .ok_or(ImageError::Cuda("not cuda".into()))?;
+    let dst_slice = dst
+        .0
+        .as_cudaslice_mut()
+        .ok_or(ImageError::Cuda("not cuda".into()))?;
+
+    let kernel_h = INTEGRAL_H_U8_U32_KERNEL
+        .get_or_init(|| try_compile_with_l1(ctx, INTEGRAL_U32_SRC, "integral_h_u8_u32"))
+        .as_ref()
+        .map_err(|e| ImageError::Cuda(e.clone()))?;
+    let kernel_v = INTEGRAL_V_U32_KERNEL
+        .get_or_init(|| try_compile_with_l1(ctx, INTEGRAL_U32_SRC, "integral_v_u32"))
+        .as_ref()
+        .map_err(|e| ImageError::Cuda(e.clone()))?;
+
+    // Pass 1: horizontal sums, one thread per row.
+    kernel_h
+        .launch_builder(stream)
+        .arg(src_slice)
+        .arg(&mut *dst_slice)
+        .arg(&w)
+        .arg(&h)
+        .arg(&c)
+        .launch_1d(h)
+        .map_err(|e| ImageError::Cuda(e.to_string()))?;
+    // Pass 2: vertical sums, one thread per (column, channel).
+    kernel_v
+        .launch_builder(stream)
+        .arg(dst_slice)
+        .arg(&w)
+        .arg(&h)
+        .arg(&c)
+        .launch_1d(w * c)
+        .map_err(|e| ImageError::Cuda(e.to_string()))?;
+    Ok(())
+}
+
+/// Native CUDA implementation for integral image computation, into an `f32`
+/// table.
+///
+/// Dispatches internally based on the element type. For `u8` input prefer
+/// [`integral_image_u8_cuda`]: an `f32` table is exact only up to 2^24.
 pub fn integral_image_cuda<T, const C: usize>(
     src: &Image<T, C>,
     dst: &mut Image<f32, C>,

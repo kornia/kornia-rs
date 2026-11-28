@@ -1,0 +1,1 @@
+`integral_image_u8` writes an `Image<u32, C>` instead of an `Image<f32, C>`. Allocate the output as `u32`, for example `Image::<u32, C>::from_size_val(size, 0)`. The CUDA twin is the new `kornia_imgproc::cuda::filter::launch_integral_image_u8_cuda`; `launch_integral_image_cuda` (f32 output) is unchanged.
