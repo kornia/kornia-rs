@@ -7,7 +7,7 @@
 //!   threads quantize their LUT entry with the f32 scale and `rintf`
 //!   (round-half-to-even) — mirroring `build_tile_luts` line for line.
 //! * `clahe_apply_u8`: per-pixel f32 bilinear blend of the 4 surrounding
-//!   tile LUTs with cv2's compiled FMA contraction (explicit `fmaf` — the
+//!   tile LUTs with cv2's aarch64 FMA contraction (explicit `fmaf` — the
 //!   global NVRTC `fmad=false` only disables IMPLICIT contraction),
 //!   mirroring the interpolation loop in `clahe.rs`.
 //!
@@ -132,7 +132,7 @@ extern "C" __global__ void clahe_apply_u8(
     const unsigned char* p2 = luts + min(ty2, tiles_y - 1) * tiles_x * 256;
 
     int v = __ldg(&src[y * w + x]);
-    // cv2's blend with its compiled FMA contraction (see clahe.rs).
+    // cv2's blend with its aarch64 FMA contraction (see clahe.rs).
     float i1 = fmaf((float)__ldg(&p1[ind1 + v]), xa1, (float)__ldg(&p1[ind2 + v]) * xa);
     float i2 = fmaf((float)__ldg(&p2[ind1 + v]), xa1, (float)__ldg(&p2[ind2 + v]) * xa);
     float res = fmaf(i1, ya1, i2 * ya);

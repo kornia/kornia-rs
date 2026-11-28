@@ -1,7 +1,8 @@
 //! CLAHE — Contrast-Limited Adaptive Histogram Equalization.
 //!
-//! Byte-for-byte with OpenCV's `cv::createCLAHE(clip, grid).apply()` for u8
-//! single-channel images, including:
+//! Byte-for-byte with OpenCV's aarch64 builds of
+//! `cv::createCLAHE(clip, grid).apply()` for u8 single-channel images,
+//! including:
 //!
 //! * the tile-padding rule: when the size is not divisible by the grid the
 //!   image is (virtually) extended right/bottom with `BORDER_REFLECT_101`
@@ -17,9 +18,17 @@
 //!   (GCC `-ffp-contract=fast` on the scalar loop): weights
 //!   `txf = fma(x, 1/tw, -0.5)`, blend `fma(i1, ya1, i2·ya)` with
 //!   `i_k = fma(l_k0, xa1, l_k1·xa)` — calibrated empirically per pixel
-//!   against cv2 4.13 (18 configurations, 0 mismatches). `f32::mul_add`
-//!   is a true fused multiply-add on every platform (libm fallback where
-//!   there is no FMA unit), so this is bit-stable everywhere.
+//!   against cv2 4.13 on aarch64 (18 configurations, 0 mismatches).
+//!   `f32::mul_add` is a true fused multiply-add on every platform (libm
+//!   fallback where there is no FMA unit), so this is bit-stable everywhere.
+//!
+//! OpenCV's x86_64 wheels (baseline SSE3, no FMA) most likely do not contract
+//! that blend, and against them some pixels differ by 1 (measured with
+//! opencv-python-headless 5.1.0, with or without IPP). How many depends on
+//! the input: a small fraction on noise, whole rows or columns on smooth
+//! gradients, which can be several percent of a small image. The aarch64
+//! parity was not re-measured for these notes. kornia-rs's own output does
+//! not depend on the platform (`f32::mul_add` everywhere).
 //!
 //! The CUDA path (`cuda/clahe.rs`) is the textual twin of the two host
 //! stages below (NVRTC `fmad=false`, mirrored expression trees), so device
@@ -205,8 +214,10 @@ pub(crate) fn build_tile_luts(src: &Image<u8, 1>, g: &ClaheGeometry) -> Vec<u8> 
 }
 
 /// Contrast-Limited Adaptive Histogram Equalization for 8-bit
-/// single-channel images — byte-for-byte with
-/// `cv2.createCLAHE(clip_limit, grid).apply(src)`.
+/// single-channel images — byte-for-byte with OpenCV's aarch64 builds of
+/// `cv2.createCLAHE(clip_limit, grid).apply(src)`; against its x86_64
+/// builds some pixels differ by 1, most on smooth gradients (see the module
+/// docs).
 ///
 /// `grid` is `(tiles_x, tiles_y)` (OpenCV's `tileGridSize` width, height);
 /// `clip_limit <= 0` disables clipping (plain tiled AHE), mirroring OpenCV.
@@ -343,7 +354,7 @@ fn interpolate_span_scalar(
         let t = tt[srow[x] as usize];
         let (l00, l01) = ((t & 0xFF) as f32, ((t >> 8) & 0xFF) as f32);
         let (l10, l11) = (((t >> 16) & 0xFF) as f32, (t >> 24) as f32);
-        // cv2's blend with its compiled FMA contraction (see module docs);
+        // cv2's blend with its aarch64 FMA contraction (see module docs);
         // the CUDA kernel mirrors this expression textually.
         let i1 = l00.mul_add(xa1[x], l01 * xa[x]);
         let i2 = l10.mul_add(xa1[x], l11 * xa[x]);
