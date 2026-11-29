@@ -67,6 +67,36 @@ def test_pinhole_project_rejects_wrong_column_count():
         cam.project(points)
 
 
+def test_camera_methods_reject_wrong_array_rank_and_dtype():
+    cameras = (
+        K.k3d.PinholeCamera(fx=500.0, fy=500.0, cx=320.0, cy=240.0),
+        K.k3d.FisheyeCamera(fx=500.0, fy=500.0, cx=320.0, cy=240.0),
+        K.k3d.Camera.pinhole(fx=500.0, fy=500.0, cx=320.0, cy=240.0),
+        K.k3d.Camera.fisheye(fx=500.0, fy=500.0, cx=320.0, cy=240.0),
+    )
+
+    for cam in cameras:
+        with np.testing.assert_raises(TypeError):
+            cam.project(np.ones(3, dtype=np.float64))
+        with np.testing.assert_raises(TypeError):
+            cam.project(np.ones((1, 3), dtype=np.float32))
+        with np.testing.assert_raises(TypeError):
+            cam.unproject(np.ones((1, 2, 1), dtype=np.float64))
+
+
+def test_camera_constructors_reject_invalid_calibration_parameters():
+    invalid_constructors = (
+        lambda: K.k3d.PinholeCamera(fx=0.0, fy=500.0, cx=320.0, cy=240.0),
+        lambda: K.k3d.FisheyeCamera(fx=500.0, fy=500.0, cx=320.0, cy=240.0, k4=np.inf),
+        lambda: K.k3d.Camera.pinhole(fx=500.0, fy=500.0, cx=np.nan, cy=240.0),
+        lambda: K.k3d.Camera.fisheye(fx=500.0, fy=0.0, cx=320.0, cy=240.0),
+    )
+
+    for construct in invalid_constructors:
+        with np.testing.assert_raises(ValueError):
+            construct()
+
+
 def test_pinhole_project_with_jacobian_shape_and_dtype():
     cam = K.k3d.PinholeCamera(fx=400.0, fy=410.0, cx=320.0, cy=240.0)
     points = np.array(

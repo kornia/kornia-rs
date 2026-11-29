@@ -11,96 +11,137 @@ type PyBearings<'py> = Bound<'py, PyArray2<f64>>;
 type PyJacobians<'py> = Bound<'py, PyArray3<f64>>;
 type PyProjectWithJacobianResult<'py> = PyResult<(PyPixels<'py>, PyJacobians<'py>)>;
 
-fn project_rows<'py, C: CameraModel>(
+fn validate_camera_parameters(
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    distortion: &[(&str, f64)],
+) -> PyResult<()> {
+    for (name, focal_length) in [("fx", fx), ("fy", fy)] {
+        if !focal_length.is_finite() || focal_length == 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{name} must be finite and non-zero"
+            )));
+        }
+    }
+
+    for (name, parameter) in [("cx", cx), ("cy", cy)]
+        .into_iter()
+        .chain(distortion.iter().copied())
+    {
+        if !parameter.is_finite() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{name} must be finite"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn project_rows<'py, C: CameraModel + Sync>(
     camera: &C,
     py: Python<'py>,
     points_cam: Bound<'py, PyArray2<f64>>,
 ) -> PyResult<PyPixels<'py>> {
     let shape = points_cam.shape();
-    if shape.len() != 2 || shape[1] != 3 {
+    if shape[1] != 3 {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
             "expected (N, 3) float64 points, got shape {:?}",
             shape
         )));
     }
-    let raw = c_slice(&points_cam, "points_cam")?;
-    let mut out = Vec::with_capacity(shape[0] * 2);
-    for point in raw.chunks_exact(3) {
-        let p_cam = Vec3F64::new(point[0], point[1], point[2]);
-        if let Some(pixel) = camera.project(&p_cam) {
-            out.push(pixel.x);
-            out.push(pixel.y);
-        } else {
-            out.push(f64::NAN);
-            out.push(f64::NAN);
+    let num_points = shape[0];
+    let points = c_slice(&points_cam, "points_cam")?.to_vec();
+    let out = py.detach(move || {
+        let mut out = Vec::with_capacity(num_points * 2);
+        for point in points.chunks_exact(3) {
+            let p_cam = Vec3F64::new(point[0], point[1], point[2]);
+            if let Some(pixel) = camera.project(&p_cam) {
+                out.push(pixel.x);
+                out.push(pixel.y);
+            } else {
+                out.push(f64::NAN);
+                out.push(f64::NAN);
+            }
         }
-    }
+        out
+    });
     rows_to_numpy(py, out, 2)
 }
 
-fn unproject_rows<'py, C: CameraModel>(
+fn unproject_rows<'py, C: CameraModel + Sync>(
     camera: &C,
     py: Python<'py>,
     pixels: Bound<'py, PyArray2<f64>>,
 ) -> PyResult<PyBearings<'py>> {
     let shape = pixels.shape();
-    if shape.len() != 2 || shape[1] != 2 {
+    if shape[1] != 2 {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
             "expected (N, 2) float64 pixels, got shape {:?}",
             shape
         )));
     }
-    let raw = c_slice(&pixels, "pixels")?;
-    let mut out = Vec::with_capacity(shape[0] * 3);
-    for pixel in raw.chunks_exact(2) {
-        let pixel = Vec2F64::new(pixel[0], pixel[1]);
-        if let Some(bearing) = camera.unproject(&pixel) {
-            out.push(bearing.x);
-            out.push(bearing.y);
-            out.push(bearing.z);
-        } else {
-            out.push(f64::NAN);
-            out.push(f64::NAN);
-            out.push(f64::NAN);
+    let num_pixels = shape[0];
+    let pixels = c_slice(&pixels, "pixels")?.to_vec();
+    let out = py.detach(move || {
+        let mut out = Vec::with_capacity(num_pixels * 3);
+        for pixel in pixels.chunks_exact(2) {
+            let pixel = Vec2F64::new(pixel[0], pixel[1]);
+            if let Some(bearing) = camera.unproject(&pixel) {
+                out.push(bearing.x);
+                out.push(bearing.y);
+                out.push(bearing.z);
+            } else {
+                out.push(f64::NAN);
+                out.push(f64::NAN);
+                out.push(f64::NAN);
+            }
         }
-    }
+        out
+    });
     rows_to_numpy(py, out, 3)
 }
 
-fn project_with_jacobian_rows<'py, C: CameraModel>(
+fn project_with_jacobian_rows<'py, C: CameraModel + Sync>(
     camera: &C,
     py: Python<'py>,
     points_cam: Bound<'py, PyArray2<f64>>,
 ) -> PyProjectWithJacobianResult<'py> {
     let shape = points_cam.shape();
-    if shape.len() != 2 || shape[1] != 3 {
+    if shape[1] != 3 {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
             "expected (N, 3) float64 points, got shape {:?}",
             shape
         )));
     }
-    let raw = c_slice(&points_cam, "points_cam")?;
-    let mut pixels = Vec::with_capacity(shape[0] * 2);
-    let mut jacobians = Vec::with_capacity(shape[0] * 6);
-    for point in raw.chunks_exact(3) {
-        let p_cam = Vec3F64::new(point[0], point[1], point[2]);
-        if let Some((pixel, rows)) = camera.project_with_jacobian(&p_cam) {
-            pixels.push(pixel.x);
-            pixels.push(pixel.y);
-            for row in rows {
-                jacobians.push(row.x);
-                jacobians.push(row.y);
-                jacobians.push(row.z);
+    let num_points = shape[0];
+    let points = c_slice(&points_cam, "points_cam")?.to_vec();
+    let (pixels, jacobians) = py.detach(move || {
+        let mut pixels = Vec::with_capacity(num_points * 2);
+        let mut jacobians = Vec::with_capacity(num_points * 6);
+        for point in points.chunks_exact(3) {
+            let p_cam = Vec3F64::new(point[0], point[1], point[2]);
+            if let Some((pixel, rows)) = camera.project_with_jacobian(&p_cam) {
+                pixels.push(pixel.x);
+                pixels.push(pixel.y);
+                for row in rows {
+                    jacobians.push(row.x);
+                    jacobians.push(row.y);
+                    jacobians.push(row.z);
+                }
+            } else {
+                pixels.push(f64::NAN);
+                pixels.push(f64::NAN);
+                jacobians.extend_from_slice(&[f64::NAN; 6]);
             }
-        } else {
-            pixels.push(f64::NAN);
-            pixels.push(f64::NAN);
-            jacobians.extend_from_slice(&[f64::NAN; 6]);
         }
-    }
+        (pixels, jacobians)
+    });
     let pixels = rows_to_numpy(py, pixels, 2)?;
     let jacobians = PyArray1::from_vec(py, jacobians)
-        .reshape([shape[0], 2, 3])
+        .reshape([num_points, 2, 3])
         .map_err(value_err)?;
     Ok((pixels, jacobians))
 }
@@ -115,11 +156,30 @@ pub struct PyPinholeCamera {
 #[pymethods]
 impl PyPinholeCamera {
     /// Create a Brown-Conrady pinhole camera.
+    ///
+    /// Raises:
+    ///     ValueError: if a focal length is zero or any camera parameter is non-finite.
     #[new]
     #[pyo3(signature = (fx, fy, cx, cy, k1=0.0, k2=0.0, p1=0.0, p2=0.0))]
     #[allow(clippy::too_many_arguments)]
-    fn new(fx: f64, fy: f64, cx: f64, cy: f64, k1: f64, k2: f64, p1: f64, p2: f64) -> Self {
-        Self {
+    fn new(
+        fx: f64,
+        fy: f64,
+        cx: f64,
+        cy: f64,
+        k1: f64,
+        k2: f64,
+        p1: f64,
+        p2: f64,
+    ) -> PyResult<Self> {
+        validate_camera_parameters(
+            fx,
+            fy,
+            cx,
+            cy,
+            &[("k1", k1), ("k2", k2), ("p1", p1), ("p2", p2)],
+        )?;
+        Ok(Self {
             inner: PinholeCamera {
                 fx,
                 fy,
@@ -130,7 +190,7 @@ impl PyPinholeCamera {
                 p1,
                 p2,
             },
-        }
+        })
     }
 
     /// Project camera-frame 3D points to distorted image pixels.
@@ -143,7 +203,8 @@ impl PyPinholeCamera {
     ///     Rows whose points cannot be projected are returned as `[nan, nan]`.
     ///
     /// Raises:
-    ///     ValueError: if `points_cam` is not C-contiguous, aligned, or shape `(N, 3)`.
+    ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
     fn project<'py>(
         &self,
         py: Python<'py>,
@@ -164,7 +225,8 @@ impl PyPinholeCamera {
     ///     Rows whose points cannot be projected are returned as NaNs in both outputs.
     ///
     /// Raises:
-    ///     ValueError: if `points_cam` is not C-contiguous, aligned, or shape `(N, 3)`.
+    ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
     fn project_with_jacobian<'py>(
         &self,
         py: Python<'py>,
@@ -183,7 +245,8 @@ impl PyPinholeCamera {
     ///     Rows whose pixels cannot be unprojected are returned as `[nan, nan, nan]`.
     ///
     /// Raises:
-    ///     ValueError: if `pixels` is not C-contiguous, aligned, or shape `(N, 2)`.
+    ///     TypeError: if `pixels` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 2 or it is not C-contiguous/aligned.
     fn unproject<'py>(
         &self,
         py: Python<'py>,
@@ -202,30 +265,35 @@ impl PyPinholeCamera {
     ///     Rows whose pixels cannot be undistorted are returned as `[nan, nan]`.
     ///
     /// Raises:
-    ///     ValueError: if `pixels` is not C-contiguous, aligned, or shape `(N, 2)`.
+    ///     TypeError: if `pixels` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 2 or it is not C-contiguous/aligned.
     fn undistort<'py>(
         &self,
         py: Python<'py>,
         pixels: Bound<'py, PyArray2<f64>>,
     ) -> PyResult<PyPixels<'py>> {
         let shape = pixels.shape();
-        if shape.len() != 2 || shape[1] != 2 {
+        if shape[1] != 2 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "expected (N, 2) float64 pixels, got shape {:?}",
                 shape
             )));
         }
-        let raw = c_slice(&pixels, "pixels")?;
-        let mut out = Vec::with_capacity(shape[0] * 2);
-        for pixel in raw.chunks_exact(2) {
-            if let Some(undistorted) = self.inner.undistort(pixel[0], pixel[1]) {
-                out.push(undistorted.x);
-                out.push(undistorted.y);
-            } else {
-                out.push(f64::NAN);
-                out.push(f64::NAN);
+        let num_pixels = shape[0];
+        let pixels = c_slice(&pixels, "pixels")?.to_vec();
+        let out = py.detach(move || {
+            let mut out = Vec::with_capacity(num_pixels * 2);
+            for pixel in pixels.chunks_exact(2) {
+                if let Some(undistorted) = self.inner.undistort(pixel[0], pixel[1]) {
+                    out.push(undistorted.x);
+                    out.push(undistorted.y);
+                } else {
+                    out.push(f64::NAN);
+                    out.push(f64::NAN);
+                }
             }
-        }
+            out
+        });
         rows_to_numpy(py, out, 2)
     }
 
@@ -254,11 +322,30 @@ pub struct PyFisheyeCamera {
 #[pymethods]
 impl PyFisheyeCamera {
     /// Create a Kannala-Brandt fisheye camera.
+    ///
+    /// Raises:
+    ///     ValueError: if a focal length is zero or any camera parameter is non-finite.
     #[new]
     #[pyo3(signature = (fx, fy, cx, cy, k1=0.0, k2=0.0, k3=0.0, k4=0.0))]
     #[allow(clippy::too_many_arguments)]
-    fn new(fx: f64, fy: f64, cx: f64, cy: f64, k1: f64, k2: f64, k3: f64, k4: f64) -> Self {
-        Self {
+    fn new(
+        fx: f64,
+        fy: f64,
+        cx: f64,
+        cy: f64,
+        k1: f64,
+        k2: f64,
+        k3: f64,
+        k4: f64,
+    ) -> PyResult<Self> {
+        validate_camera_parameters(
+            fx,
+            fy,
+            cx,
+            cy,
+            &[("k1", k1), ("k2", k2), ("k3", k3), ("k4", k4)],
+        )?;
+        Ok(Self {
             inner: FisheyeCamera {
                 fx,
                 fy,
@@ -269,7 +356,7 @@ impl PyFisheyeCamera {
                 k3,
                 k4,
             },
-        }
+        })
     }
 
     /// Project camera-frame 3D points to distorted image pixels.
@@ -282,7 +369,8 @@ impl PyFisheyeCamera {
     ///     Rows whose points cannot be projected are returned as `[nan, nan]`.
     ///
     /// Raises:
-    ///     ValueError: if `points_cam` is not C-contiguous, aligned, or shape `(N, 3)`.
+    ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
     fn project<'py>(
         &self,
         py: Python<'py>,
@@ -303,7 +391,8 @@ impl PyFisheyeCamera {
     ///     Rows whose points cannot be projected are returned as NaNs in both outputs.
     ///
     /// Raises:
-    ///     ValueError: if `points_cam` is not C-contiguous, aligned, or shape `(N, 3)`.
+    ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
     fn project_with_jacobian<'py>(
         &self,
         py: Python<'py>,
@@ -322,7 +411,8 @@ impl PyFisheyeCamera {
     ///     Rows whose pixels cannot be unprojected are returned as `[nan, nan, nan]`.
     ///
     /// Raises:
-    ///     ValueError: if `pixels` is not C-contiguous, aligned, or shape `(N, 2)`.
+    ///     TypeError: if `pixels` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 2 or it is not C-contiguous/aligned.
     fn unproject<'py>(
         &self,
         py: Python<'py>,
@@ -356,11 +446,30 @@ pub struct PyCamera {
 #[pymethods]
 impl PyCamera {
     /// Create a runtime-dispatched camera holding a Brown-Conrady pinhole model.
+    ///
+    /// Raises:
+    ///     ValueError: if a focal length is zero or any camera parameter is non-finite.
     #[staticmethod]
     #[pyo3(signature = (fx, fy, cx, cy, k1=0.0, k2=0.0, p1=0.0, p2=0.0))]
     #[allow(clippy::too_many_arguments)]
-    fn pinhole(fx: f64, fy: f64, cx: f64, cy: f64, k1: f64, k2: f64, p1: f64, p2: f64) -> Self {
-        Self {
+    fn pinhole(
+        fx: f64,
+        fy: f64,
+        cx: f64,
+        cy: f64,
+        k1: f64,
+        k2: f64,
+        p1: f64,
+        p2: f64,
+    ) -> PyResult<Self> {
+        validate_camera_parameters(
+            fx,
+            fy,
+            cx,
+            cy,
+            &[("k1", k1), ("k2", k2), ("p1", p1), ("p2", p2)],
+        )?;
+        Ok(Self {
             inner: RuntimeCamera::from(PinholeCamera {
                 fx,
                 fy,
@@ -371,15 +480,34 @@ impl PyCamera {
                 p1,
                 p2,
             }),
-        }
+        })
     }
 
     /// Create a runtime-dispatched camera holding a Kannala-Brandt fisheye model.
+    ///
+    /// Raises:
+    ///     ValueError: if a focal length is zero or any camera parameter is non-finite.
     #[staticmethod]
     #[pyo3(signature = (fx, fy, cx, cy, k1=0.0, k2=0.0, k3=0.0, k4=0.0))]
     #[allow(clippy::too_many_arguments)]
-    fn fisheye(fx: f64, fy: f64, cx: f64, cy: f64, k1: f64, k2: f64, k3: f64, k4: f64) -> Self {
-        Self {
+    fn fisheye(
+        fx: f64,
+        fy: f64,
+        cx: f64,
+        cy: f64,
+        k1: f64,
+        k2: f64,
+        k3: f64,
+        k4: f64,
+    ) -> PyResult<Self> {
+        validate_camera_parameters(
+            fx,
+            fy,
+            cx,
+            cy,
+            &[("k1", k1), ("k2", k2), ("k3", k3), ("k4", k4)],
+        )?;
+        Ok(Self {
             inner: RuntimeCamera::from(FisheyeCamera {
                 fx,
                 fy,
@@ -390,7 +518,7 @@ impl PyCamera {
                 k3,
                 k4,
             }),
-        }
+        })
     }
 
     /// Project camera-frame 3D points to distorted image pixels.
@@ -403,7 +531,8 @@ impl PyCamera {
     ///     Rows whose points cannot be projected are returned as `[nan, nan]`.
     ///
     /// Raises:
-    ///     ValueError: if `points_cam` is not C-contiguous, aligned, or shape `(N, 3)`.
+    ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
     fn project<'py>(
         &self,
         py: Python<'py>,
@@ -424,7 +553,8 @@ impl PyCamera {
     ///     Rows whose points cannot be projected are returned as NaNs in both outputs.
     ///
     /// Raises:
-    ///     ValueError: if `points_cam` is not C-contiguous, aligned, or shape `(N, 3)`.
+    ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
     fn project_with_jacobian<'py>(
         &self,
         py: Python<'py>,
@@ -443,7 +573,8 @@ impl PyCamera {
     ///     Rows whose pixels cannot be unprojected are returned as `[nan, nan, nan]`.
     ///
     /// Raises:
-    ///     ValueError: if `pixels` is not C-contiguous, aligned, or shape `(N, 2)`.
+    ///     TypeError: if `pixels` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 2 or it is not C-contiguous/aligned.
     fn unproject<'py>(
         &self,
         py: Python<'py>,
