@@ -4,10 +4,9 @@
 //! leveraging the optimization infrastructure from `kornia-algebra` using factor graph.
 
 use crate::ransac::RobustKernelKind;
-use kornia_algebra::optim::{CauchyLoss, HuberLoss, RobustLoss};
 use kornia_algebra::optim::{
-    Factor, FactorError, FactorResult, LevenbergMarquardt, LinearizationResult, Problem, Variable,
-    VariableType,
+    CauchyLoss, Factor, FactorError, FactorResult, HuberLoss, LevenbergMarquardt,
+    LinearizationResult, Problem, RobustLoss, Variable, VariableType,
 };
 use kornia_algebra::{Mat3AF32, Mat3F64, QuatF32, Vec2F32, Vec3AF32, Vec3F64, SE3F32, SO3F32};
 use kornia_imgproc::calibration::{
@@ -31,11 +30,10 @@ pub struct LMRefineParams {
     pub gradient_tolerance: f32,
     /// Initial damping factor (lambda).
     pub initial_lambda: f32,
-    /// M-estimator kernel applied per-residual (pixel-space, unlike
-    /// lightweight_vio's chi-square-whitened residuals — this crate's
-    /// `ReprojectionFactor` residual is raw pixel error). `Identity`
-    /// collapses to plain L2 (today's behavior, so this field is
-    /// backward-compatible).
+    /// M-estimator kernel applied per-residual in pixel-space (this crate's
+    /// `ReprojectionFactor` residual is raw pixel error, so `robust_scale_sq`
+    /// is in pixels²). `Identity` collapses to plain L2 (today's behavior,
+    /// so this field is backward-compatible).
     pub robust: RobustKernelKind,
     /// Squared scale for `robust`; its square root is the linear delta fed
     /// to `HuberLoss::new`/`CauchyLoss::new`. Default `f32::INFINITY`
@@ -783,11 +781,8 @@ mod tests {
         Ok(())
     }
 
-    // TEMP verification test (Claude): checks that `robust: Huber` actually
-    // suppresses a gross outlier's influence on the LM solve, vs. plain L2.
-    // Not part of the requested scaffold — delete or keep at your discretion.
     #[test]
-    fn temp_huber_suppresses_outlier_influence() -> Result<(), PnPError> {
+    fn huber_suppresses_outlier_influence() -> Result<(), PnPError> {
         let points_world: [Vec3AF32; 6] = [
             Vec3AF32::new(0.0315, 0.03333, -0.10409),
             Vec3AF32::new(-0.0315, 0.03333, -0.10409),
