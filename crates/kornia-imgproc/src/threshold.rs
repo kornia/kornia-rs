@@ -5,6 +5,13 @@ use kornia_image::{Image, ImageError};
 
 use crate::parallel;
 
+/// Window side that uses the direct 3 × 3 path.
+const DIRECT_BLOCK_SIZE: usize = 3;
+
+/// Largest pixel-plus-offset level after clamping. It is one more than any
+/// `u8` mean, so clamping does not change a comparison with a mean.
+const MAX_LEVEL: i32 = 256;
+
 /// Adaptive mean binary thresholding for grayscale `u8` images.
 ///
 /// Compares each pixel with the rounded mean of its centred square window
@@ -14,6 +21,14 @@ use crate::parallel;
 ///
 /// Reference: OpenCV `adaptiveThreshold` with `ADAPTIVE_THRESH_MEAN_C` and
 /// `THRESH_BINARY`. This API accepts an integer offset and a `u8` maximum.
+///
+/// The mean is the exact window sum divided by the window area, rounded half
+/// up. For windows up to 15 × 15, OpenCV 4.11 gives the same mean for every
+/// sum. For larger windows, OpenCV scales the sum in `f32`. A mean that is very
+/// near a half-integer can then round the other way. For example, window 301
+/// with sum 22423747 has the exact mean 247.4999945: OpenCV uses 248, and this
+/// function uses 247.
+///
 /// Exact sums take O(width × height) time and at most
 /// O(width × min(block_size, height)) active scratch space. Internal buffers
 /// retain capacity between calls; use one instance per concurrent operation.
@@ -146,13 +161,13 @@ impl AdaptiveThresholdMean {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        if block_size == 3 {
+        if block_size == DIRECT_BLOCK_SIZE {
             adaptive_mean_3x3(src.as_slice(), dst.as_slice_mut(), width, offset, max_value);
             return Ok(());
         }
-        // The clamped pixel-plus-offset level is at most 256, so both its
+        // The clamped pixel-plus-offset level is at most MAX_LEVEL, so both its
         // product and the rounded window sum must fit in u32.
-        if area <= u64::from(u32::MAX / 256) {
+        if area <= u64::from(u32::MAX / MAX_LEVEL as u32) {
             adaptive_mean_streaming_u32(
                 src,
                 dst,
@@ -164,61 +179,83 @@ impl AdaptiveThresholdMean {
             );
             return Ok(());
         }
-        let radius = block_size / 2;
-        let src_pixels = src.as_slice();
-        // The existing u8 box blur uses quantized weights, and the integral image
-        // uses f32 sums. Neither preserves the exact rounded mean on large pages.
-        workspace.wide_columns.resize(width, 0);
-        let columns = &mut workspace.wide_columns;
-        // Add whole rows in turn so that each pass reads memory contiguously.
-        let top_weight = (radius + 1) as u64;
-        for (column, &pixel) in columns.iter_mut().zip(&src_pixels[..width]) {
-            *column = u64::from(pixel) * top_weight;
-        }
-        for row in src_pixels
-            .chunks_exact(width)
-            .take(height.min(radius + 1))
-            .skip(1)
-        {
-            for (column, &pixel) in columns.iter_mut().zip(row) {
-                *column += u64::from(pixel);
-            }
-        }
-        let bottom_weight = radius.saturating_sub(height - 1) as u64;
-        for (column, &pixel) in columns.iter_mut().zip(&src_pixels[(height - 1) * width..]) {
-            *column += u64::from(pixel) * bottom_weight;
-        }
-
-        for (y, dst_row) in dst.as_slice_mut().chunks_exact_mut(width).enumerate() {
-            if y > 0 {
-                let leaving = y.saturating_sub(radius + 1) * width;
-                let entering = (y + radius).min(height - 1) * width;
-                for (x, column) in columns.iter_mut().enumerate() {
-                    *column = *column - u64::from(src_pixels[leaving + x])
-                        + u64::from(src_pixels[entering + x]);
-                }
-            }
-            let mut sum = columns[0] * (radius + 1) as u64
-                + columns
-                    .iter()
-                    .take(width.min(radius + 1))
-                    .skip(1)
-                    .sum::<u64>()
-                + columns[width - 1] * radius.saturating_sub(width - 1) as u64;
-            for (x, output) in dst_row.iter_mut().enumerate() {
-                if x > 0 {
-                    sum = sum - columns[x.saturating_sub(radius + 1)]
-                        + columns[(x + radius).min(width - 1)];
-                }
-                let mean = ((sum + area / 2) / area) as i32;
-                *output = if i32::from(src_pixels[y * width + x]) > mean - i32::from(offset) {
-                    max_value
-                } else {
-                    0
-                };
-            }
-        }
+        adaptive_mean_streaming_u64(
+            src,
+            dst,
+            &mut workspace.wide_columns,
+            block_size,
+            offset,
+            max_value,
+            area,
+        );
         Ok(())
+    }
+}
+
+/// Update exact u64 column sums one row at a time, for windows too large for u32 sums.
+fn adaptive_mean_streaming_u64(
+    src: &Image<u8, 1>,
+    dst: &mut Image<u8, 1>,
+    columns: &mut Vec<u64>,
+    block_size: usize,
+    offset: i16,
+    max_value: u8,
+    area: u64,
+) {
+    let width = src.width();
+    let height = src.height();
+    let radius = block_size / 2;
+    let src_pixels = src.as_slice();
+    // The existing u8 box blur uses quantized weights, and the integral image
+    // uses f32 sums. Neither preserves the exact rounded mean on large pages.
+    columns.resize(width, 0);
+    // Add whole rows in turn so that each pass reads memory contiguously.
+    let top_weight = (radius + 1) as u64;
+    for (column, &pixel) in columns.iter_mut().zip(&src_pixels[..width]) {
+        *column = u64::from(pixel) * top_weight;
+    }
+    for row in src_pixels
+        .chunks_exact(width)
+        .take(height.min(radius + 1))
+        .skip(1)
+    {
+        for (column, &pixel) in columns.iter_mut().zip(row) {
+            *column += u64::from(pixel);
+        }
+    }
+    let bottom_weight = radius.saturating_sub(height - 1) as u64;
+    for (column, &pixel) in columns.iter_mut().zip(&src_pixels[(height - 1) * width..]) {
+        *column += u64::from(pixel) * bottom_weight;
+    }
+
+    for (y, dst_row) in dst.as_slice_mut().chunks_exact_mut(width).enumerate() {
+        if y > 0 {
+            let leaving = y.saturating_sub(radius + 1) * width;
+            let entering = (y + radius).min(height - 1) * width;
+            for (x, column) in columns.iter_mut().enumerate() {
+                *column = *column - u64::from(src_pixels[leaving + x])
+                    + u64::from(src_pixels[entering + x]);
+            }
+        }
+        let mut sum = columns[0] * (radius + 1) as u64
+            + columns
+                .iter()
+                .take(width.min(radius + 1))
+                .skip(1)
+                .sum::<u64>()
+            + columns[width - 1] * radius.saturating_sub(width - 1) as u64;
+        for (x, output) in dst_row.iter_mut().enumerate() {
+            if x > 0 {
+                sum = sum - columns[x.saturating_sub(radius + 1)]
+                    + columns[(x + radius).min(width - 1)];
+            }
+            let mean = ((sum + area / 2) / area) as i32;
+            *output = if i32::from(src_pixels[y * width + x]) > mean - i32::from(offset) {
+                max_value
+            } else {
+                0
+            };
+        }
     }
 }
 
@@ -338,9 +375,9 @@ fn adaptive_mean_streaming_u32(
             if y > 0 {
                 *sum += add;
             }
-            let level = (i32::from(pixel) + i32::from(offset)).clamp(0, 256) as u32;
+            let level = (i32::from(pixel) + i32::from(offset)).clamp(0, MAX_LEVEL) as u32;
             // q > floor((sum + area/2)/area) iff q*area > sum + area/2.
-            // Clamping q to [0, 256] preserves comparison with any u8 mean.
+            // Clamping q to [0, MAX_LEVEL] preserves comparison with any u8 mean.
             *out = if level * area > *sum + area / 2 {
                 max_value
             } else {
@@ -350,9 +387,10 @@ fn adaptive_mean_streaming_u32(
     }
 }
 
-// Independent windows let the compiler vectorize the small-kernel path without
-// a rolling-sum dependency or scratch allocation. At most 9 * 255 fits in u16.
 /// Classify a 3 × 3 neighbourhood directly without allocating scratch.
+///
+/// Independent windows let the compiler vectorize the small-kernel path without
+/// a rolling-sum dependency or scratch allocation. At most 9 * 255 fits in u16.
 fn adaptive_mean_3x3(src: &[u8], dst: &mut [u8], width: usize, offset: i16, max_value: u8) {
     let height = src.len() / width;
     let classify = |sum: u16, pixel: u8| {
@@ -903,6 +941,67 @@ mod tests {
                             expected,
                             "window={block_size}, offset={offset}, ({x},{y})"
                         );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_mean_streaming_u64_matches_direct_window_sum() -> Result<(), ImageError> {
+        // `apply` uses the u64 path only from window 4097. There, one wrong
+        // column moves the mean by less than 0.1, so the output rarely shows
+        // it. Small windows run the same rolling sums through interior columns
+        // and rows, where one wrong column changes many outputs.
+        let mut columns = Vec::new();
+        for (width, height) in [(1, 9), (9, 1), (13, 17), (33, 5), (64, 3), (3, 64)] {
+            let src = Image::<u8, 1>::new(
+                ImageSize { width, height },
+                (0..width * height)
+                    .map(|i| ((i * 73 + i / 3 * 11) % 256) as u8)
+                    .collect(),
+            )?;
+            let mut dst = Image::from_size_val(src.size(), 0)?;
+            for block_size in [3, 5, 7, 31] {
+                let area = (block_size * block_size) as u64;
+                for offset in [-7, 0, 9] {
+                    super::adaptive_mean_streaming_u64(
+                        &src,
+                        &mut dst,
+                        &mut columns,
+                        block_size,
+                        offset,
+                        201,
+                        area,
+                    );
+                    let radius = block_size as isize / 2;
+                    for y in 0..height {
+                        for x in 0..width {
+                            let mut sum = 0u64;
+                            for dy in -radius..=radius {
+                                for dx in -radius..=radius {
+                                    let sy =
+                                        (y as isize + dy).clamp(0, height as isize - 1) as usize;
+                                    let sx =
+                                        (x as isize + dx).clamp(0, width as isize - 1) as usize;
+                                    sum += u64::from(src.as_slice()[sy * width + sx]);
+                                }
+                            }
+                            let mean = ((sum + area / 2) / area) as i32;
+                            let expected = if i32::from(src.as_slice()[y * width + x])
+                                > mean - i32::from(offset)
+                            {
+                                201
+                            } else {
+                                0
+                            };
+                            assert_eq!(
+                                dst.as_slice()[y * width + x],
+                                expected,
+                                "{width}x{height}, block={block_size}, offset={offset}, ({x},{y})"
+                            );
+                        }
                     }
                 }
             }
