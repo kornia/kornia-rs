@@ -569,6 +569,9 @@ impl StreamCapture {
     /// If EOS stalls past the deadline and flush grace period, close returns an error
     /// and the EOS worker stops the pipeline when dispatch returns. Start and seek
     /// return an error while that shutdown is pending.
+    /// During that window, grab calls may still return queued frames from the old
+    /// run. A sink error posted during deferred shutdown is available through
+    /// [`Self::stream_error`] once it is posted.
     ///
     /// # Arguments
     ///
