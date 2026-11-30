@@ -32,6 +32,7 @@ const MAX_LEVEL: i32 = 256;
 /// Exact sums take O(width × height) time and at most
 /// O(width × min(block_size, height)) active scratch space. Internal buffers
 /// retain capacity between calls; use one instance per concurrent operation.
+/// A clone copies the configuration and starts with empty scratch buffers.
 #[derive(Debug)]
 pub struct AdaptiveThresholdMean {
     block_size: usize,
@@ -125,7 +126,7 @@ impl AdaptiveThresholdMean {
     /// Apply this threshold, reusing its internal scratch buffers.
     ///
     /// Buffers grow only when more capacity is needed. The 3 × 3 path uses
-    /// no scratch. Empty images succeed without writing output.
+    /// no scratch. Empty host images succeed without writing output.
     ///
     /// # Arguments
     ///
