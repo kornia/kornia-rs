@@ -5,25 +5,22 @@ use kornia_3d::pose::{
 };
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
-/// Generate synthetic point correspondences satisfying a fundamental matrix.
-fn generate_fundamental_data(n: usize) -> (Vec<Vec2F64>, Vec<Vec2F64>, Mat3F64) {
-    let f_true = Mat3F64::from_cols(
-        Vec3F64::new(0.0, -0.001, 0.01),
-        Vec3F64::new(0.0015, 0.0, -0.02),
-        Vec3F64::new(-0.01, 0.02, 1.0),
-    );
-    let mut x1 = Vec::with_capacity(n);
-    let mut x2 = Vec::with_capacity(n);
-    for i in 0..n {
-        let xi = i as f64 * 1.2 - (n as f64 / 2.0);
-        let yi = i as f64 * -0.8 + (n as f64 / 4.0);
-        let x = Vec3F64::new(xi, yi, 1.0);
-        let l = f_true * x;
-        let xp = if l.x.abs() > 1e-12 { -l.z / l.x } else { 0.0 };
-        x1.push(Vec2F64::new(xi, yi));
-        x2.push(Vec2F64::new(xp, 0.0));
-    }
-    (x1, x2, f_true)
+mod common;
+use common::{two_view_scene, TwoViewScene};
+
+/// Uniform pixel noise on view-2 inliers in the realistic RANSAC scene.
+const NOISE_PX: f64 = 0.3;
+/// Fraction of true matches in the realistic RANSAC scene.
+const INLIER_RATIO: f64 = 0.7;
+/// Setup guard: largest Sampson error (px²) of the true F on clean matches.
+const CLEAN_SAMPSON_TOL: f64 = 1e-9;
+/// Setup guard: RANSAC must keep at least this fraction of the true matches
+/// and accept at most `1 - RANSAC_MIN_RATE` of the outliers.
+const RANSAC_MIN_RATE: f64 = 0.9;
+
+/// Noise-free, outlier-free matches: the solvers' clean input.
+fn clean_scene(n: usize) -> TwoViewScene {
+    two_view_scene(n, 1.0, 0.0)
 }
 
 /// Generate synthetic point correspondences satisfying a homography.
@@ -50,7 +47,8 @@ fn generate_homography_data(n: usize) -> (Vec<Vec2F64>, Vec<Vec2F64>) {
 fn bench_fundamental_8point(c: &mut Criterion) {
     let mut group = c.benchmark_group("fundamental_8point");
     for &n in &[8, 50, 200] {
-        let (x1, x2, _) = generate_fundamental_data(n);
+        let TwoViewScene { x1, x2, .. } = clean_scene(n);
+        assert!(fundamental_8point(&x1, &x2).is_ok());
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             b.iter(|| {
                 let _ = std::hint::black_box(fundamental_8point(&x1, &x2));
@@ -61,10 +59,14 @@ fn bench_fundamental_8point(c: &mut Criterion) {
 }
 
 fn bench_sampson_distance(c: &mut Criterion) {
-    let (x1, x2, f_true) = generate_fundamental_data(1);
+    let TwoViewScene { x1, x2, f, .. } = clean_scene(50);
+    assert!(x1
+        .iter()
+        .zip(&x2)
+        .all(|(a, b)| sampson_distance(&f, a, b) < CLEAN_SAMPSON_TOL));
     c.bench_function("sampson_distance", |b| {
         b.iter(|| {
-            std::hint::black_box(sampson_distance(&f_true, &x1[0], &x2[0]));
+            std::hint::black_box(sampson_distance(&f, &x1[0], &x2[0]));
         });
     });
 }
@@ -84,13 +86,8 @@ fn bench_decompose_essential(c: &mut Criterion) {
 }
 
 fn bench_essential_pipeline(c: &mut Criterion) {
-    let (x1, x2, _) = generate_fundamental_data(50);
+    let TwoViewScene { x1, x2, k, .. } = clean_scene(50);
     let f = fundamental_8point(&x1, &x2).unwrap();
-    let k = Mat3F64::from_cols(
-        Vec3F64::new(500.0, 0.0, 0.0),
-        Vec3F64::new(0.0, 500.0, 0.0),
-        Vec3F64::new(320.0, 240.0, 1.0),
-    );
     c.bench_function("essential_pipeline", |b| {
         b.iter(|| {
             let e = essential_from_fundamental(&f, &k, &k);
@@ -103,7 +100,12 @@ fn bench_essential_pipeline(c: &mut Criterion) {
 fn bench_ransac_fundamental(c: &mut Criterion) {
     let mut group = c.benchmark_group("ransac_fundamental");
     for &n in &[50, 200, 500] {
-        let (x1, x2, _) = generate_fundamental_data(n);
+        let TwoViewScene {
+            x1,
+            x2,
+            num_inliers,
+            ..
+        } = two_view_scene(n, INLIER_RATIO, NOISE_PX);
         let params = RansacParams {
             max_iterations: 500,
             threshold: 1.0,
@@ -112,6 +114,17 @@ fn bench_ransac_fundamental(c: &mut Criterion) {
             refit: false,
             ..Default::default()
         };
+        // Setup guard: RANSAC keeps >= 90% of the true matches and rejects
+        // >= 90% of the outliers.
+        let found = ransac_fundamental(&x1, &x2, &params).unwrap();
+        let (true_m, outliers) = found.inliers.split_at(num_inliers);
+        assert!(
+            true_m.iter().filter(|&&b| b).count() as f64 >= RANSAC_MIN_RATE * num_inliers as f64
+        );
+        assert!(
+            outliers.iter().filter(|&&b| b).count() as f64
+                <= (1.0 - RANSAC_MIN_RATE) * outliers.len() as f64
+        );
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             b.iter(|| {
                 let _ = std::hint::black_box(ransac_fundamental(&x1, &x2, &params));
