@@ -14,9 +14,11 @@ toolchain matches CI.
 pixi run pr-check       # skills-check + rust-fmt-check + rust-clippy + rust-check + rust-test
 ```
 
-Then self-review: run `kornia-code-review` on `git diff main...HEAD`, fix what
-it finds, and paste its final output (with `Verdict:` and `Skill gaps:`) in
-the PR's **Self-review** section; `pr-validation.yml` fails while it is empty.
+Then self-review: run `kornia-code-review` in a fresh session or
+a subagent with no authoring context (not a fork) on
+`git diff main...HEAD`, fix what it finds, and paste its final output (with
+`Verdict:` and `Skill gaps:`) in the PR's **Self-review** section;
+`pr-validation.yml` fails while it is empty.
 Be ready to explain any line when a reviewer asks.
 
 Equivalent pieces:
@@ -25,7 +27,7 @@ Equivalent pieces:
 pixi run skills-check                 # validate .claude/skills (scripts/check_skills.py)
 pixi run rust-fmt-check               # cargo fmt --all -- --check
 pixi run rust-clippy                  # clippy --workspace --no-deps --all-targets --features ci -D warnings
-pixi run rust-test                    # cargo test --features ci
+pixi run rust-test                    # cargo test --features ci,kornia-algebra/approx
 pixi run rust-test-package <crate>    # single crate (cargo test -p)
 cargo test --doc -p <crate>           # doctests for public docs
 ```
@@ -38,7 +40,7 @@ Conditional gates:
   and `bash scripts/release_rust.sh --check` (also pre-commit hooks).
 - New dependency: check advisories (`security_audit.yml` runs in CI).
 
-Without pixi: `cargo test --features ci`, `cargo test -p kornia-imgproc`,
+Without pixi: `cargo test --features ci,kornia-algebra/approx`, `cargo test -p kornia-imgproc`,
 `cargo clippy --workspace --no-deps --all-targets --features ci -- -D warnings`.
 
 ## PR rules (checked in review; `pr-validation.yml` fails on a missing Self-review and warns on missing fields)
@@ -72,3 +74,8 @@ Without pixi: `cargo test --features ci`, `cargo test -p kornia-imgproc`,
 
 Reproduce with the exact job command from `.github/workflows/rust_lint.yml`
 or `rust_test.yml`. Clippy warnings are errors.
+
+A stacked PR gets no test or lint CI: those workflows filter on `branches: main`,
+and retargeting alone does not start them (no `edited` trigger). Push after
+retargeting, then check that `gh pr checks --json workflow,name,state` lists the
+workflows whose path filters match the diff; piped plain output omits workflow names.

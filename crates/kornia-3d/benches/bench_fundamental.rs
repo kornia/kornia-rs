@@ -10,41 +10,20 @@ use kornia_3d::{
         run, Estimator, Match2d2d, RansacConfig, ThresholdConsensus, UniformSampler,
     },
 };
-use kornia_algebra::{Vec2F64, Vec3F64};
-use rand::{rngs::StdRng, RngExt, SeedableRng};
+use kornia_algebra::Vec2F64;
+use rand::{rngs::StdRng, SeedableRng};
 
+mod common;
+
+/// Noise-free two-view scene; matches past `n·inlier_ratio` are outliers.
 fn scene(n: usize, inlier_ratio: f64) -> (Vec<Vec2F64>, Vec<Vec2F64>, Vec<Match2d2d>) {
-    let mut rng = StdRng::seed_from_u64(42);
-    let mut a = Vec::with_capacity(n);
-    let mut b = Vec::with_capacity(n);
-    for i in 0..n {
-        let p = Vec3F64::new(
-            rng.random_range(-2.0..2.0),
-            rng.random_range(-1.5..1.5),
-            rng.random_range(3.0..8.0),
-        );
-        let angle = 0.1_f64;
-        let q = Vec3F64::new(
-            angle.cos() * p.x + angle.sin() * p.z + 0.5,
-            p.y + 0.1,
-            -angle.sin() * p.x + angle.cos() * p.z + 0.2,
-        );
-        a.push(Vec2F64::new(
-            800.0 * p.x / p.z + 320.0,
-            800.0 * p.y / p.z + 240.0,
-        ));
-        b.push(if (i as f64) < n as f64 * inlier_ratio {
-            Vec2F64::new(800.0 * q.x / q.z + 320.0, 800.0 * q.y / q.z + 240.0)
-        } else {
-            Vec2F64::new(rng.random_range(0.0..640.0), rng.random_range(0.0..480.0))
-        });
-    }
-    let matches = a
+    let common::TwoViewScene { x1, x2, .. } = common::two_view_scene(n, inlier_ratio, 0.0);
+    let matches = x1
         .iter()
-        .zip(&b)
-        .map(|(&x1, &x2)| Match2d2d::new(x1, x2))
+        .zip(&x2)
+        .map(|(&a, &b)| Match2d2d::new(a, b))
         .collect();
-    (a, b, matches)
+    (x1, x2, matches)
 }
 
 fn run_estimator<E: Estimator<Model = kornia_algebra::Mat3F64, Sample = Match2d2d>>(
