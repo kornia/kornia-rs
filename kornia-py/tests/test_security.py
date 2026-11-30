@@ -408,6 +408,9 @@ def test_non_host_dlpack_image_refuses_host_access():
 # ---------------------------------------------------------------------------
 
 
+# Runs its own mutator thread and 200 calls; two passes per pytest-run-parallel
+# thread are enough stress, the default 50 only add time (#1456).
+@pytest.mark.iterations(2)
 def test_sample_depth_concurrent_list_mutation():
     depth = np.full((256, 256), 1000, np.uint16)
     masks = [np.ones((256, 256), np.uint8) for _ in range(32)]

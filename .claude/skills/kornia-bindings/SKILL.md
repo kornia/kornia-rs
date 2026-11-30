@@ -9,7 +9,9 @@ description: Use when changing Python (kornia-py, PyO3/Maturin) or C++ (kornia-c
 
 - Build: `pixi run py-build` (maturin develop); test: `pixi run py-test`
   (pytest in `kornia-py/tests`, auto-builds). Threaded stress:
-  `pixi run py-test-threaded`.
+  `pixi run py-test-threaded` (release build; every test runs 8 threads × 50
+  iterations, so keep test helpers vectorised or cached: a per-pixel Python
+  reference loop dominated that job).
 - Free-threaded 3.14t environment uses `scripts/build-py314t.sh`.
 - Stubs/python sources live under `kornia-py/python`; update them with Rust
   changes. Read `kornia-py/CONTRIBUTING.md`.

@@ -1,3 +1,5 @@
+import functools
+
 import numpy as np
 import pytest
 
@@ -9,7 +11,15 @@ def _image(w: int = 192, h: int = 144, seed: int = 0x9E3779B9) -> np.ndarray:
 
     The reference works in 0..255 floats, not 0..1 — normalising changes what
     the contrast threshold means and yields almost no keypoints.
+
+    Returns a fresh copy of a cached image: the LCG below is a pure-Python
+    loop, and the threaded CI job would otherwise rerun it on every call (#1456).
     """
+    return _lcg_image(w, h, seed).copy()
+
+
+@functools.lru_cache(maxsize=None)
+def _lcg_image(w: int, h: int, seed: int) -> np.ndarray:
     s = seed
     out = np.empty(w * h, dtype=np.float32)
     for i in range(w * h):
