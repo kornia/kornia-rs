@@ -408,8 +408,8 @@ def test_non_host_dlpack_image_refuses_host_access():
 # ---------------------------------------------------------------------------
 
 
-# Runs its own mutator thread and 200 calls; two passes per pytest-run-parallel
-# thread are enough stress, the default 50 only add time (#1456).
+# The zero refill makes one run catch the pre-#1142 use-after-free (20/20
+# runs with that bug restored), so 2 iterations per thread are plenty (#1456).
 @pytest.mark.iterations(2)
 def test_sample_depth_concurrent_list_mutation():
     depth = np.full((256, 256), 1000, np.uint16)
@@ -419,7 +419,11 @@ def test_sample_depth_concurrent_list_mutation():
     def mutate():
         while not stop.is_set():
             masks.clear()
+            # Refill the freed mask memory with zeros, so a read after free
+            # returns (0, False) instead of passing silently on stale ones.
+            junk = [np.zeros((256, 256), np.uint8) for _ in range(32)]
             masks.extend(np.ones((256, 256), np.uint8) for _ in range(32))
+            del junk
 
     t = threading.Thread(target=mutate)
     t.start()
@@ -427,7 +431,8 @@ def test_sample_depth_concurrent_list_mutation():
         for _ in range(200):
             res = K.depth.sample_depth(depth, list(masks) or [np.ones((1, 1), np.uint8)])
             assert all(v == (1000, True) for v in res)
-            K.depth.sample_depth(depth, masks)
+            res = K.depth.sample_depth(depth, masks)
+            assert all(v == (1000, True) for v in res)
     finally:
         stop.set()
         t.join()

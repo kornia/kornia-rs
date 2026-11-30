@@ -111,7 +111,7 @@ We're all volunteers. These policies help us focus on high-impact work.
    pixi run py-build          # Build kornia-py for development
    pixi run py-build-release  # Build kornia-py for release
    pixi run py-test           # Run pytest
-   pixi run py-test-threaded  # Run pytest with free-threading (release build)
+   pixi run py-test-threaded  # Run pytest with free-threading (optimized build)
    pixi run py-clean          # Clean Python build artifacts
 
    # C++ bindings

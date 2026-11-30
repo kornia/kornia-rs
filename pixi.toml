@@ -102,11 +102,13 @@ py-build-release = { cmd = "maturin develop --uv -m Cargo.toml --release --extra
 py-test = { cmd = "python -m pytest", cwd = "kornia-py", depends-on = [
   "py-build",
 ], description = "Run pytest" }
-# Threaded stress runs every test 8 threads x 50 iterations, so it uses the
-# optimized build: on the dev build test_sift.py alone ran ~14x slower (#1456).
+# Threaded stress runs every test 8 threads x 50 iterations, so it uses an
+# optimized profile that keeps debug assertions; on the dev build
+# test_sift.py alone ran ~14x slower (#1456).
+py-build-threaded = { cmd = "maturin develop --uv -m Cargo.toml --profile py-threaded --extras dev", cwd = "kornia-py", description = "Build kornia-py for the threaded stress run (optimized, debug assertions on)" }
 py-test-threaded = { cmd = "python -m pytest --parallel-threads=8 --iterations=50", cwd = "kornia-py", depends-on = [
-  "py-build-release",
-], description = "Run pytest with free-threading (release build)" }
+  "py-build-threaded",
+], description = "Run pytest with free-threading (optimized build)" }
 py-clean = { cmd = "rm -rf .venv target dist *.egg-info && find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true", cwd = "kornia-py", description = "Clean Python build artifacts" }
 
 # ------------------------------------------------------------------------------
@@ -142,13 +144,13 @@ scripts = ["scripts/activate-py314t.sh"]
 
 [feature.py314t.tasks]
 py-build = { cmd = "bash ../scripts/build-py314t.sh", cwd = "kornia-py", description = "Build kornia-py with Python 3.14t" }
-py-build-release = { cmd = "bash ../scripts/build-py314t.sh --release", cwd = "kornia-py", description = "Build kornia-py for release with Python 3.14t" }
+py-build-threaded = { cmd = "bash ../scripts/build-py314t.sh --profile py-threaded", cwd = "kornia-py", description = "Build kornia-py with Python 3.14t for the threaded stress run" }
 py-test = { cmd = "python -m pytest", cwd = "kornia-py", depends-on = [
   "py-build",
 ], description = "Test kornia-py with Python 3.14t" }
 py-test-threaded = { cmd = "python -m pytest --parallel-threads=8 --iterations=50", cwd = "kornia-py", depends-on = [
-  "py-build-release",
-], description = "Test kornia-py with Python 3.14t free-threaded (release build)" }
+  "py-build-threaded",
+], description = "Test kornia-py with Python 3.14t free-threaded (optimized build)" }
 
 [feature.py315.dependencies]
 python = "3.15.*"
@@ -164,13 +166,13 @@ scripts = ["scripts/activate-py315t.sh"]
 
 [feature.py315t.tasks]
 py-build = { cmd = "bash ../scripts/build-py315t.sh", cwd = "kornia-py", description = "Build kornia-py with Python 3.15t" }
-py-build-release = { cmd = "bash ../scripts/build-py315t.sh --release", cwd = "kornia-py", description = "Build kornia-py for release with Python 3.15t" }
+py-build-threaded = { cmd = "bash ../scripts/build-py315t.sh --profile py-threaded", cwd = "kornia-py", description = "Build kornia-py with Python 3.15t for the threaded stress run" }
 py-test = { cmd = "python -m pytest", cwd = "kornia-py", depends-on = [
   "py-build",
 ], description = "Test kornia-py with Python 3.15t" }
 py-test-threaded = { cmd = "python -m pytest --parallel-threads=8 --iterations=50", cwd = "kornia-py", depends-on = [
-  "py-build-release",
-], description = "Test kornia-py with Python 3.15t free-threaded (release build)" }
+  "py-build-threaded",
+], description = "Test kornia-py with Python 3.15t free-threaded (optimized build)" }
 
 # ------------------------------------------------------------------------------
 # Feature: C++

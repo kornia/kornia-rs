@@ -22,7 +22,7 @@ set -euo pipefail
 # building for, so platform introspection is trivial. Also strip the
 # stale rust cross-compile env vars for belt-and-braces.
 #
-# Extra arguments (e.g. `--release`) are passed through to maturin.
+# Extra arguments (e.g. `--profile py-threaded`) are passed through to maturin.
 
 VENV_DIR="${VIRTUAL_ENV:-${CONDA_PREFIX}/../py315t-venv}"
 
