@@ -46,12 +46,22 @@ use crate::ransac::{kernels::TukeyKernel, Consensus, ConsensusOutcome, RobustKer
 #[derive(Debug, Clone, Copy)]
 pub struct MagsacConsensus {
     /// Upper bound of the marginalised noise scale (in residual units —
-    /// squared if your residuals are squared).
+    /// squared if your residuals are squared). Must be finite and `> 0`: a
+    /// value `<= 0` or NaN makes every finite residual an inlier of weight 1.
     pub max_sigma: f64,
 }
 
 impl MagsacConsensus {
     /// Construct a scorer with the given upper σ bound.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_sigma` - Upper bound of the noise scale, in the estimator's
+    ///   residual units; finite and `> 0` (see [`MagsacConsensus::max_sigma`]).
+    ///
+    /// # Returns
+    ///
+    /// The scorer. Non-finite residuals never count as inliers.
     pub fn new(max_sigma: f64) -> Self {
         Self { max_sigma }
     }
@@ -75,7 +85,13 @@ impl Consensus for MagsacConsensus {
             // max_sigma². This keeps the inlier_count comparable to
             // ThresholdConsensus(threshold = max_sigma) but the *score*
             // is smoother.
-            let w = kernel.weight(r, max_sigma_sq);
+            // A non-finite residual has no inlier probability; without this
+            // guard a NaN would turn the whole score into NaN.
+            let w = if r.is_finite() {
+                kernel.weight(r, max_sigma_sq)
+            } else {
+                0.0
+            };
             if w > 0.0 {
                 count += 1;
             }
@@ -92,6 +108,17 @@ impl Consensus for MagsacConsensus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nan_residual_does_not_poison_the_score() {
+        let c = MagsacConsensus::new(4.0);
+        let mut mask = Vec::new();
+        let clean = c.consensus(&[0.5, 1.0, 2.0], &mut mask);
+        let with_nan = c.consensus(&[0.5, 1.0, 2.0, f64::NAN, f64::INFINITY], &mut mask);
+        assert_eq!(with_nan.score, clean.score);
+        assert_eq!(with_nan.inlier_count, 3);
+        assert_eq!(&mask[3..], &[false, false]);
+    }
 
     /// All residuals at zero → maximal score = n; everyone is an inlier.
     #[test]

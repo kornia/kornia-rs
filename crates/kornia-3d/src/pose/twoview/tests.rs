@@ -1,6 +1,66 @@
-use super::kernels::*;
 use super::ransac::*;
 use super::*;
+use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Points, Soa};
+
+// Adapters from the former two-view kernel names to the shared residual
+// kernels, so the scenario tests below keep their original form.
+fn score_inliers_f(
+    f: &Mat3F64,
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    t: f64,
+    mask: &mut [bool],
+) -> (usize, f64) {
+    sampson::score_inclusive(&coeffs(f), Soa::new(a, b, c, d), t, mask)
+}
+
+fn score_inliers_h(
+    h: &Mat3F64,
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    t: f64,
+    mask: &mut [bool],
+) -> (usize, f64) {
+    transfer::score_inclusive(&coeffs(h), Soa::new(a, b, c, d), t, mask)
+}
+
+fn score_inliers_f_upper_bound(
+    f: &Mat3F64,
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    t: f64,
+    prune_at: usize,
+) -> Option<usize> {
+    sampson::support_upper_bound(&coeffs(f), Points::Soa(Soa::new(a, b, c, d)), t, prune_at)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_inliers_f_bounded_masked(
+    f: &Mat3F64,
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    t: f64,
+    mask: &mut [bool],
+    best_count: usize,
+    best_sum: f64,
+) -> Option<(usize, f64)> {
+    sampson::score_inclusive_bounded(
+        &coeffs(f),
+        Soa::new(a, b, c, d),
+        t,
+        mask,
+        best_count,
+        best_sum,
+    )
+}
 
 /// Next value in `[0, 1)` of the tests' 64-bit LCG (Knuth's MMIX constants),
 /// for deterministic data without extra RNG dependencies.
@@ -64,6 +124,47 @@ fn ry5_scene_with_outliers() -> Ry5Scene {
         Vec3F64::new(cx, cy, 1.0),
     );
     Ry5Scene { x1, x2, r, t, k }
+}
+
+/// The two-view scorers reuse one mask across candidates. Scoring a weak
+/// model after a strong one, without clearing, must leave exactly the weak
+/// model's inliers marked: no stale `true` from the previous candidate.
+#[test]
+fn reused_mask_carries_no_stale_inliers() {
+    let scene = ry5_scene_with_outliers();
+    let k_inv = scene.k.inverse();
+    let strong =
+        crate::pose::lm_pose::fundamental_from_rt(&scene.r, &scene.t, &k_inv, &k_inv.transpose());
+    let weak = crate::pose::lm_pose::fundamental_from_rt(
+        &scene.r,
+        &Vec3F64::new(0.0, 0.5, 0.0),
+        &k_inv,
+        &k_inv.transpose(),
+    );
+    let points = PointPairs::new(&scene.x1, &scene.x2);
+    let thresh_sq = 1.0;
+    let mut mask = vec![false; points.len()];
+    let (strong_count, _) = points.sampson(&strong, thresh_sq, &mut mask);
+    let (weak_count, _) = points.sampson(&weak, thresh_sq, &mut mask);
+    let expect: Vec<bool> = scene
+        .x1
+        .iter()
+        .zip(&scene.x2)
+        .map(|(a, b)| crate::pose::sampson_distance(&weak, a, b) <= thresh_sq)
+        .collect();
+    assert!(strong_count > weak_count, "{strong_count} vs {weak_count}");
+    assert_eq!(mask, expect);
+    assert_eq!(weak_count, expect.iter().filter(|&&k| k).count());
+    // The same reuse through the transfer scorer, with H = I.
+    let h = Mat3F64::IDENTITY;
+    let _ = points.transfer(&h, 4.0, &mut mask);
+    let expect: Vec<bool> = scene
+        .x1
+        .iter()
+        .zip(&scene.x2)
+        .map(|(a, b)| (a.x - b.x).powi(2) + (a.y - b.y).powi(2) <= 4.0)
+        .collect();
+    assert_eq!(mask, expect);
 }
 
 #[test]
@@ -321,7 +422,7 @@ fn test_score_inliers_h_matches_scalar() {
     let mut count_ref = 0usize;
     let mut score_ref = 0.0f64;
     for i in 0..x1.len() {
-        let d = homography_reproj_error(&h, &x1[i], &x2[i]);
+        let d = transfer::transfer(&coeffs(&h), x1[i], x2[i]);
         if d <= thresh_sq {
             inl_ref[i] = true;
             count_ref += 1;
@@ -636,26 +737,13 @@ fn test_f_upper_bound_never_undercounts_exact_scorer() {
             let mut mask = vec![false; n];
             let (exact, _) =
                 score_inliers_f(&f_mat, &x1_x, &x1_y, &x2_x, &x2_y, threshold, &mut mask);
-            let scalar = |prune_at| {
-                score_inliers_f_upper_bound_scalar(
-                    f_score_coefficients(&f_mat),
-                    &x1_x,
-                    &x1_y,
-                    &x2_x,
-                    &x2_y,
-                    threshold,
-                    prune_at,
-                )
-            };
-            let dispatched = |prune_at| {
+            let bound = |prune_at| {
                 score_inliers_f_upper_bound(&f_mat, &x1_x, &x1_y, &x2_x, &x2_y, threshold, prune_at)
             };
-            for bound in [&scalar as &dyn Fn(usize) -> Option<usize>, &dispatched] {
-                assert!(bound(0).unwrap_or(0) >= exact, "n={n} t={threshold}");
-                for prune_at in [exact.saturating_sub(1), exact, exact + 1] {
-                    if bound(prune_at).is_none() {
-                        assert!(exact <= prune_at, "pruned a winner: n={n} t={threshold}");
-                    }
+            assert!(bound(0).unwrap_or(0) >= exact, "n={n} t={threshold}");
+            for prune_at in [exact.saturating_sub(1), exact, exact + 1] {
+                if bound(prune_at).is_none() {
+                    assert!(exact <= prune_at, "pruned a winner: n={n} t={threshold}");
                 }
             }
         }

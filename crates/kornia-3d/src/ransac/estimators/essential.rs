@@ -8,7 +8,8 @@
 
 use kornia_algebra::{Mat3F64, Vec2F64};
 
-use crate::pose::{essential_5pt, sampson_distance};
+use crate::pose::essential_5pt;
+use crate::ransac::residuals::{coeffs, sampson};
 use crate::ransac::{Estimator, Match2d2d};
 
 /// Estimator for the essential matrix from 2D-2D **normalized** correspondences.
@@ -49,7 +50,7 @@ impl Estimator for EssentialEstimator {
 
     #[inline]
     fn residual(&self, model: &Self::Model, sample: &Self::Sample) -> f64 {
-        sampson_distance(model, &sample.x1, &sample.x2)
+        sampson::sampson(&coeffs(model), sample.x1, sample.x2)
     }
 }
 

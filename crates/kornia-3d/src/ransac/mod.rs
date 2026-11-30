@@ -32,6 +32,7 @@ pub(crate) mod engine;
 pub mod estimators;
 pub mod kernels;
 pub mod magsac;
+pub(crate) mod residuals;
 mod result;
 pub mod samples;
 pub mod sprt;
@@ -315,17 +316,6 @@ pub(crate) fn sample_distinct_indices<R: Rng + ?Sized>(rng: &mut R, n: usize, ou
 
 /// `rand::seq::index::sample` always uses Floyd's algorithm below this size.
 const FLOYD_MAX_AMOUNT: usize = 12;
-
-/// Clamps `samples` and `out` to their common length, so a batch residual kernel
-/// that walks both slices in lockstep (e.g. through raw SIMD pointers) can never
-/// write past either of them.
-pub(crate) fn clamp_pair<'s, 'o, S>(
-    samples: &'s [S],
-    out: &'o mut [f64],
-) -> (&'s [S], &'o mut [f64]) {
-    let n = samples.len().min(out.len());
-    (&samples[..n], &mut out[..n])
-}
 
 #[cfg(test)]
 mod tests {

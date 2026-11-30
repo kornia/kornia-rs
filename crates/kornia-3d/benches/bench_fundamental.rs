@@ -2,15 +2,16 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::{
     pose::{
-        fundamental_7point, fundamental_8point, ransac_fundamental, ransac_fundamental_8point,
-        RansacParams,
+        fundamental_7point, fundamental_8point, ransac_essential_5pt, ransac_fundamental,
+        ransac_fundamental_8point, ransac_homography, RansacParams,
     },
     ransac::{
-        estimators::{Fundamental8PointEstimator, FundamentalEstimator},
-        run, Estimator, Match2d2d, RansacConfig, ThresholdConsensus, UniformSampler,
+        estimators::{Fundamental8PointEstimator, FundamentalEstimator, HomographyEstimator},
+        run, run_with_rng, Estimator, Match2d2d, RansacConfig, SPRTConfig, ThresholdConsensus,
+        UniformSampler,
     },
 };
-use kornia_algebra::{Vec2F64, Vec3F64};
+use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 fn scene(n: usize, inlier_ratio: f64) -> (Vec<Vec2F64>, Vec<Vec2F64>, Vec<Match2d2d>) {
@@ -217,5 +218,130 @@ fn bench_fundamental(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_fundamental);
+/// A plane seen by two cameras: `inlier_ratio` of the matches follow one
+/// homography to within 0.3 px, the rest are uniform outliers.
+fn planar_scene(n: usize, inlier_ratio: f64) -> (Vec<Vec2F64>, Vec<Vec2F64>, Vec<Match2d2d>) {
+    let mut rng = StdRng::seed_from_u64(7);
+    let h = Mat3F64::from_cols(
+        Vec3F64::new(1.02, -0.02, 1e-5),
+        Vec3F64::new(0.03, 0.98, -2e-5),
+        Vec3F64::new(5.0, -3.0, 1.0),
+    );
+    let mut a = Vec::with_capacity(n);
+    let mut b = Vec::with_capacity(n);
+    for i in 0..n {
+        let x = Vec2F64::new(rng.random_range(0.0..640.0), rng.random_range(0.0..480.0));
+        let p = h * Vec3F64::new(x.x, x.y, 1.0);
+        a.push(x);
+        b.push(if (i as f64) < n as f64 * inlier_ratio {
+            Vec2F64::new(
+                p.x / p.z + rng.random_range(-0.3..0.3),
+                p.y / p.z + rng.random_range(-0.3..0.3),
+            )
+        } else {
+            Vec2F64::new(rng.random_range(0.0..640.0), rng.random_range(0.0..480.0))
+        });
+    }
+    let matches = a
+        .iter()
+        .zip(&b)
+        .map(|(&x1, &x2)| Match2d2d::new(x1, x2))
+        .collect();
+    (a, b, matches)
+}
+
+/// Engine paths the groups above do not reach: generic F7 with LO and with
+/// SPRT, generic H, and the dedicated E5 and H presets. Fixed budgets, so the
+/// timings compare scoring work rather than stopping luck.
+fn bench_engine_paths(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ransac_engine_paths");
+    let (a, b, matches) = scene(500, 0.5);
+    let cfg = |lo_every, sprt| RansacConfig {
+        max_iters: 1000,
+        confidence: 0.999_999,
+        inlier_threshold: 1.0,
+        lo_every,
+        sprt,
+        ..Default::default()
+    };
+    let f7 = |cfg: &RansacConfig, samples: &[Match2d2d]| {
+        let mut sampler = UniformSampler::new(StdRng::seed_from_u64(0));
+        let mut sprt_rng = StdRng::seed_from_u64(1);
+        std::hint::black_box(run_with_rng(
+            &FundamentalEstimator,
+            &ThresholdConsensus {
+                threshold: cfg.inlier_threshold,
+            },
+            &mut sampler,
+            samples,
+            cfg,
+            &mut sprt_rng,
+        ));
+    };
+    let lo = cfg(1, None);
+    group.bench_function("generic_f7_lo_every_1", |bench| {
+        bench.iter(|| f7(&lo, std::hint::black_box(&matches)))
+    });
+    let sprt = cfg(0, Some(SPRTConfig::new(0.5, 0.01)));
+    group.bench_function("generic_f7_sprt", |bench| {
+        bench.iter(|| f7(&sprt, std::hint::black_box(&matches)))
+    });
+
+    let (pa, pb, planar) = planar_scene(500, 0.5);
+    let h_cfg = RansacConfig {
+        inlier_threshold: 4.0,
+        ..cfg(0, None)
+    };
+    group.bench_function("generic_h", |bench| {
+        bench.iter(|| {
+            let mut sampler = UniformSampler::new(StdRng::seed_from_u64(0));
+            std::hint::black_box(run(
+                &HomographyEstimator,
+                &ThresholdConsensus { threshold: 4.0 },
+                &mut sampler,
+                std::hint::black_box(&planar),
+                &h_cfg,
+            ))
+        })
+    });
+    let params = RansacParams {
+        max_iterations: 1000,
+        threshold: 1.0,
+        confidence: Some(0.999_999),
+        random_seed: Some(0),
+        ..Default::default()
+    };
+    let k = Mat3F64::from_cols(
+        Vec3F64::new(800.0, 0.0, 0.0),
+        Vec3F64::new(0.0, 800.0, 0.0),
+        Vec3F64::new(320.0, 240.0, 1.0),
+    );
+    group.bench_function("dedicated_e5", |bench| {
+        bench.iter(|| {
+            std::hint::black_box(ransac_essential_5pt(
+                std::hint::black_box(&a),
+                std::hint::black_box(&b),
+                &k,
+                &k,
+                &params,
+            ))
+        })
+    });
+    let h_params = RansacParams {
+        threshold: 2.0,
+        ..params
+    };
+    group.bench_function("dedicated_h", |bench| {
+        bench.iter(|| {
+            std::hint::black_box(ransac_homography(
+                std::hint::black_box(&pa),
+                std::hint::black_box(&pb),
+                &h_params,
+            ))
+        })
+    });
+    group.finish();
+}
+
+criterion_group!(benches, bench_fundamental, bench_engine_paths);
 criterion_main!(benches);
