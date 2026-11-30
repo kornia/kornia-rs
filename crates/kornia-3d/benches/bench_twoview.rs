@@ -14,9 +14,9 @@ const NOISE_PX: f64 = 0.3;
 const INLIER_RATIO: f64 = 0.7;
 /// Setup guard: largest Sampson error (px²) of the true F on clean matches.
 const CLEAN_SAMPSON_TOL: f64 = 1e-9;
-/// Setup guard: RANSAC must keep at least this fraction of the true matches
-/// and accept at most `1 - RANSAC_MIN_RATE` of the outliers.
-const RANSAC_MIN_RATE: f64 = 0.9;
+/// Setup guard: RANSAC must keep at least this percentage of the true matches
+/// and accept at most `100 - RANSAC_MIN_PERCENT` percent of the outliers.
+const RANSAC_MIN_PERCENT: usize = 90;
 
 /// Noise-free, outlier-free matches: the solvers' clean input.
 fn clean_scene(n: usize) -> TwoViewScene {
@@ -44,6 +44,7 @@ fn generate_homography_data(n: usize) -> (Vec<Vec2F64>, Vec<Vec2F64>) {
     (x1, x2)
 }
 
+/// Times `fundamental_8point` on clean matches (exact projections, no outliers).
 fn bench_fundamental_8point(c: &mut Criterion) {
     let mut group = c.benchmark_group("fundamental_8point");
     for &n in &[8, 50, 200] {
@@ -58,6 +59,7 @@ fn bench_fundamental_8point(c: &mut Criterion) {
     group.finish();
 }
 
+/// Times one `sampson_distance` evaluation of the true F on a clean match.
 fn bench_sampson_distance(c: &mut Criterion) {
     let TwoViewScene { x1, x2, f, .. } = clean_scene(50);
     assert!(x1
@@ -85,6 +87,8 @@ fn bench_decompose_essential(c: &mut Criterion) {
     });
 }
 
+/// Times E from F, the essential constraints and the decomposition, with F
+/// estimated from 50 clean matches.
 fn bench_essential_pipeline(c: &mut Criterion) {
     let TwoViewScene { x1, x2, k, .. } = clean_scene(50);
     let f = fundamental_8point(&x1, &x2).unwrap();
@@ -97,6 +101,8 @@ fn bench_essential_pipeline(c: &mut Criterion) {
     });
 }
 
+/// Times `ransac_fundamental` on realistic matches: 0.3 px noise and 30%
+/// outliers.
 fn bench_ransac_fundamental(c: &mut Criterion) {
     let mut group = c.benchmark_group("ransac_fundamental");
     for &n in &[50, 200, 500] {
@@ -114,17 +120,13 @@ fn bench_ransac_fundamental(c: &mut Criterion) {
             refit: false,
             ..Default::default()
         };
-        // Setup guard: RANSAC keeps >= 90% of the true matches and rejects
-        // >= 90% of the outliers.
+        // Setup guard, in exact integer arithmetic so the bound itself passes.
         let found = ransac_fundamental(&x1, &x2, &params).unwrap();
         let (true_m, outliers) = found.inliers.split_at(num_inliers);
-        assert!(
-            true_m.iter().filter(|&&b| b).count() as f64 >= RANSAC_MIN_RATE * num_inliers as f64
-        );
-        assert!(
-            outliers.iter().filter(|&&b| b).count() as f64
-                <= (1.0 - RANSAC_MIN_RATE) * outliers.len() as f64
-        );
+        let kept = true_m.iter().filter(|&&b| b).count();
+        let false_pos = outliers.iter().filter(|&&b| b).count();
+        assert!(kept * 100 >= RANSAC_MIN_PERCENT * num_inliers);
+        assert!(false_pos * 100 <= (100 - RANSAC_MIN_PERCENT) * outliers.len());
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             b.iter(|| {
                 let _ = std::hint::black_box(ransac_fundamental(&x1, &x2, &params));
