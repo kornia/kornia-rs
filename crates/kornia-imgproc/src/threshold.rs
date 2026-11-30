@@ -17,6 +17,7 @@ use crate::parallel;
 /// Exact sums take O(width × height) time and at most
 /// O(width × min(block_size, height)) active scratch space. Internal buffers
 /// retain capacity between calls; use one instance per concurrent operation.
+#[derive(Debug, Clone)]
 pub struct AdaptiveThresholdMean {
     block_size: usize,
     offset: i16,
@@ -25,12 +26,24 @@ pub struct AdaptiveThresholdMean {
     workspace: Workspace,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Workspace {
     ring: Vec<u32>,
     columns: Vec<u32>,
     prefix: Vec<u32>,
     wide_columns: Vec<u64>,
+}
+
+// Show only the buffer capacities. The ring can hold width × min(block_size, height) sums.
+impl std::fmt::Debug for Workspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Workspace")
+            .field("ring_capacity", &self.ring.capacity())
+            .field("columns_capacity", &self.columns.capacity())
+            .field("prefix_capacity", &self.prefix.capacity())
+            .field("wide_columns_capacity", &self.wide_columns.capacity())
+            .finish()
+    }
 }
 
 impl AdaptiveThresholdMean {
@@ -157,17 +170,23 @@ impl AdaptiveThresholdMean {
         // uses f32 sums. Neither preserves the exact rounded mean on large pages.
         workspace.wide_columns.resize(width, 0);
         let columns = &mut workspace.wide_columns;
-        for (x, column) in columns.iter_mut().enumerate() {
-            *column = u64::from(src_pixels[x]) * (radius + 1) as u64;
-            for row in src_pixels
-                .chunks_exact(width)
-                .take(height.min(radius + 1))
-                .skip(1)
-            {
-                *column += u64::from(row[x]);
+        // Add whole rows in turn so that each pass reads memory contiguously.
+        let top_weight = (radius + 1) as u64;
+        for (column, &pixel) in columns.iter_mut().zip(&src_pixels[..width]) {
+            *column = u64::from(pixel) * top_weight;
+        }
+        for row in src_pixels
+            .chunks_exact(width)
+            .take(height.min(radius + 1))
+            .skip(1)
+        {
+            for (column, &pixel) in columns.iter_mut().zip(row) {
+                *column += u64::from(pixel);
             }
-            *column += u64::from(src_pixels[(height - 1) * width + x])
-                * radius.saturating_sub(height - 1) as u64;
+        }
+        let bottom_weight = radius.saturating_sub(height - 1) as u64;
+        for (column, &pixel) in columns.iter_mut().zip(&src_pixels[(height - 1) * width..]) {
+            *column += u64::from(pixel) * bottom_weight;
         }
 
         for (y, dst_row) in dst.as_slice_mut().chunks_exact_mut(width).enumerate() {
@@ -940,6 +959,85 @@ mod tests {
                 expected,
                 "block={block_size}, offset={offset}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_mean_opencv_reference_bright_means() -> Result<(), ImageError> {
+        // OpenCV divides u8 box sums for windows of at most 256 pixels with a
+        // fixed-point multiplier. Bright window means are where a low-precision
+        // multiplier rounds down. This input has window means above 245, and
+        // each case has pixels that a 16-bit multiplier classifies differently.
+        //
+        // Generated with OpenCV 4.11.0 and confirmed with OpenCV 5.1.0:
+        // cv2.adaptiveThreshold(src, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+        //                       cv2.THRESH_BINARY, block_size, offset)
+        // Bit x of row y is set when OpenCV writes 255 at (x, y).
+        const SIDE: usize = 16;
+        const SEED: u32 = 2251;
+        const MIN_PIXEL: u32 = 240;
+        let mut state = SEED;
+        let pixels = (0..SIDE * SIDE)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
+                (MIN_PIXEL + (state >> 16) % (256 - MIN_PIXEL)) as u8
+            })
+            .collect();
+        let src = Image::<u8, 1>::new(
+            ImageSize {
+                width: SIDE,
+                height: SIDE,
+            },
+            pixels,
+        )?;
+        let cases: [(usize, i16, [u16; SIDE]); 4] = [
+            (
+                5,
+                -1,
+                [
+                    0x1746, 0xfc1b, 0x4c86, 0x0183, 0x44e2, 0x9831, 0x4e0d, 0x5e17, 0x0051, 0x4650,
+                    0x146b, 0x7d26, 0x8428, 0x6659, 0x4233, 0x5159,
+                ],
+            ),
+            (
+                7,
+                -1,
+                [
+                    0x3746, 0xfc1b, 0x5c8e, 0x1101, 0x44e2, 0x9c11, 0xce0d, 0x5e17, 0x0051, 0x4650,
+                    0x146b, 0x7d26, 0x8028, 0x6659, 0x4233, 0x5159,
+                ],
+            ),
+            (
+                11,
+                -1,
+                [
+                    0x1746, 0x7f1b, 0x5c9e, 0x1107, 0x44e2, 0x9c11, 0x4e0d, 0x5e17, 0x2051, 0x4e50,
+                    0x146b, 0x7d26, 0x8028, 0x6658, 0x4233, 0x5159,
+                ],
+            ),
+            (
+                15,
+                -1,
+                [
+                    0x1746, 0x7f1b, 0x5c9e, 0x1187, 0x44e2, 0x9c11, 0x4e0d, 0x5e17, 0x2051, 0x4e10,
+                    0x146b, 0x7d26, 0x8000, 0x6658, 0x4223, 0x51d9,
+                ],
+            ),
+        ];
+        let mut dst = Image::from_size_val(src.size(), 0)?;
+        for (block_size, offset, rows) in cases {
+            AdaptiveThresholdMean::new(block_size, offset, 255)?.apply(&src, &mut dst)?;
+            for (y, row) in rows.iter().enumerate() {
+                for x in 0..SIDE {
+                    let expected = if (row >> x) & 1 == 1 { 255 } else { 0 };
+                    assert_eq!(
+                        dst.as_slice()[y * SIDE + x],
+                        expected,
+                        "block={block_size}, offset={offset}, ({x},{y})"
+                    );
+                }
+            }
         }
         Ok(())
     }
