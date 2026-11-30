@@ -101,16 +101,7 @@ pub fn solve_pnp_ransac_py<'py>(
         ));
     }
     crate::pyutils::require_valid_confidence(confidence)?;
-    if !(sprt_epsilon.is_finite() && sprt_epsilon > 0.0 && sprt_epsilon < 1.0) {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "sprt_epsilon must be a finite number in (0, 1)",
-        ));
-    }
-    if !(sprt_delta.is_finite() && sprt_delta > 0.0 && sprt_delta < 1.0) {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "sprt_delta must be a finite number in (0, 1)",
-        ));
-    }
+    crate::pyutils::require_valid_sprt(sprt_epsilon, sprt_delta)?;
 
     let n = world_shape[0];
 
