@@ -32,7 +32,7 @@ const MAX_LEVEL: i32 = 256;
 /// Exact sums take O(width × height) time and at most
 /// O(width × min(block_size, height)) active scratch space. Internal buffers
 /// retain capacity between calls; use one instance per concurrent operation.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AdaptiveThresholdMean {
     block_size: usize,
     offset: i16,
@@ -41,7 +41,21 @@ pub struct AdaptiveThresholdMean {
     workspace: Workspace,
 }
 
-#[derive(Clone, Default)]
+// A clone copies the configuration and starts with empty scratch. `apply`
+// writes all scratch before it reads it, so copied scratch has no use.
+impl Clone for AdaptiveThresholdMean {
+    fn clone(&self) -> Self {
+        Self {
+            block_size: self.block_size,
+            offset: self.offset,
+            max_value: self.max_value,
+            area: self.area,
+            workspace: Workspace::default(),
+        }
+    }
+}
+
+#[derive(Default)]
 struct Workspace {
     ring: Vec<u32>,
     columns: Vec<u32>,
@@ -125,7 +139,14 @@ impl AdaptiveThresholdMean {
     /// # Errors
     ///
     /// * [`ImageError::InvalidImageSize`] if source and destination sizes differ.
-    /// * [`ImageError::UnsupportedDevice`] if either image is device-resident.
+    /// * [`ImageError::UnsupportedDevice`] if either image is in device or unified
+    ///   memory. This check is present only with the `cuda` feature of this crate.
+    ///
+    /// # Panics
+    ///
+    /// * Without the `cuda` feature of this crate, a nonempty image in device
+    ///   memory panics when the host reads it. A unified image runs on the host.
+    /// * A nonempty `dst` with read-only storage panics when the result is written.
     ///
     /// # Example
     ///
@@ -837,6 +858,40 @@ mod tests {
                 assert_eq!(allocations(&threshold.workspace), before);
                 assert!(dst.as_slice().iter().all(|&p| p == 201));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_mean_clone_has_empty_scratch_and_same_output() -> Result<(), ImageError> {
+        let capacities = |w: &Workspace| {
+            [
+                w.ring.capacity(),
+                w.columns.capacity(),
+                w.prefix.capacity(),
+                w.wide_columns.capacity(),
+            ]
+        };
+        for block_size in [5, 51, 4097] {
+            let mut original = AdaptiveThresholdMean::new(block_size, 3, 201)?;
+            let src = Image::<u8, 1>::new(
+                ImageSize {
+                    width: 37,
+                    height: 19,
+                },
+                (0..37 * 19)
+                    .map(|i| ((i * 73 + i / 3 * 11) % 256) as u8)
+                    .collect(),
+            )?;
+            let mut expected = Image::from_size_val(src.size(), 0)?;
+            original.apply(&src, &mut expected)?;
+            assert!(capacities(&original.workspace).iter().any(|&c| c > 0));
+
+            let mut clone = original.clone();
+            assert_eq!(capacities(&clone.workspace), [0; 4]);
+            let mut actual = Image::from_size_val(src.size(), 99)?;
+            clone.apply(&src, &mut actual)?;
+            assert_eq!(actual.as_slice(), expected.as_slice(), "block={block_size}");
         }
         Ok(())
     }
