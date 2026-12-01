@@ -801,6 +801,7 @@ mod tests {
     }
 
     /// Bit for bit, except that two NaNs agree whatever their payload.
+    #[cfg(target_arch = "x86_64")]
     fn same_features(p: &SiftFeatures, q: &SiftFeatures) -> Result<(), String> {
         let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
         if p.keypoints.len() != q.keypoints.len() || p.descriptors.len() != q.descriptors.len() {

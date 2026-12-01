@@ -250,9 +250,10 @@ pub(super) fn exp_batch(v: &mut [f32]) {
         use std::arch::aarch64::*;
         // SAFETY: `k + 4 <= v.len()` on every iteration.
         unsafe {
+            let (c, tab) = (&*EXP_C, &*EXP_TAB);
             while k + 4 <= v.len() {
                 let p = v.as_mut_ptr().add(k);
-                vst1q_f32(p, x4::exp(vld1q_f32(p)));
+                vst1q_f32(p, x4::exp(vld1q_f32(p), c, tab));
                 k += 4;
             }
         }
@@ -286,11 +287,12 @@ pub(super) fn mag_ang_batch(dx: &[f32], dy: &[f32], mag: &mut [f32], ang: &mut [
         use std::arch::aarch64::*;
         // SAFETY: `k + 4 <= len` and all four buffers are `len` long.
         unsafe {
+            let c = &*ATAN_C;
             while k + 4 <= len {
                 let vdx = vld1q_f32(dx.as_ptr().add(k));
                 let vdy = vld1q_f32(dy.as_ptr().add(k));
                 vst1q_f32(mag.as_mut_ptr().add(k), x4::magnitude(vdx, vdy));
-                vst1q_f32(ang.as_mut_ptr().add(k), x4::atan2_deg(vdy, vdx));
+                vst1q_f32(ang.as_mut_ptr().add(k), x4::atan2_deg(vdy, vdx, c));
                 k += 4;
             }
         }
@@ -366,7 +368,7 @@ mod tests {
 /// module steals the gate and breaks every non-aarch64 build.
 #[cfg(target_arch = "aarch64")]
 pub mod x4 {
-    use super::{ATAN_C, EXP_C, EXP_TAB};
+    use super::{AtanConsts, ExpConsts};
     use std::arch::aarch64::*;
 
     #[inline]
@@ -399,8 +401,7 @@ pub mod x4 {
     /// # Safety
     /// Requires NEON, which is baseline on aarch64.
     #[inline]
-    pub unsafe fn atan2_deg(y: float32x4_t, x: float32x4_t) -> float32x4_t {
-        let c = &*ATAN_C;
+    pub(crate) unsafe fn atan2_deg(y: float32x4_t, x: float32x4_t, c: &AtanConsts) -> float32x4_t {
         let ax = vabsq_f32(x);
         let ay = vabsq_f32(y);
         let tmin = vminq_f32(ax, ay);
@@ -431,22 +432,23 @@ pub mod x4 {
     /// # Safety
     /// Requires NEON, which is baseline on aarch64.
     #[inline]
-    pub unsafe fn exp(x: float32x4_t) -> float32x4_t {
-        let c = &*EXP_C;
-        let tab = &*EXP_TAB;
+    pub(crate) unsafe fn exp(x: float32x4_t, c: &ExpConsts, tab: &[f32; 64]) -> float32x4_t {
         let x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(c.minval)), vdupq_n_f32(c.maxval));
         let x = vmulq_f32(x, vdupq_n_f32(c.prescale));
         let xi = vcvtnq_s32_f32(x); // round to nearest, ties to even
         let xf = vmulq_n_f32(vsubq_f32(x, vcvtq_f32_s32(xi)), c.postscale);
 
-        let mut idx = [0i32; 4];
-        vst1q_s32(idx.as_mut_ptr(), xi);
-        let mut yf = [0.0f32; 4];
-        for (l, &i) in idx.iter().enumerate() {
-            let t = ((i >> 6) + 127).clamp(0, 255) as u32;
-            yf[l] = tab[(i & 63) as usize] * f32::from_bits(t << 23);
-        }
-        let yf = vld1q_f32(yf.as_ptr());
+        let index = vandq_s32(xi, vdupq_n_s32(63));
+        let table_values = [
+            tab[vgetq_lane_s32::<0>(index) as usize],
+            tab[vgetq_lane_s32::<1>(index) as usize],
+            tab[vgetq_lane_s32::<2>(index) as usize],
+            tab[vgetq_lane_s32::<3>(index) as usize],
+        ];
+        let exponent = vaddq_s32(vshrq_n_s32::<6>(xi), vdupq_n_s32(127));
+        let exponent = vminq_s32(vmaxq_s32(exponent, vdupq_n_s32(0)), vdupq_n_s32(255));
+        let power = vreinterpretq_f32_s32(vshlq_n_s32::<23>(exponent));
+        let yf = vmulq_f32(vld1q_f32(table_values.as_ptr()), power);
 
         let mut z = vaddq_f32(xf, vdupq_n_f32(c.a1));
         z = vfmaq_f32(vdupq_n_f32(c.a2), z, xf);
@@ -665,6 +667,28 @@ mod x4_tests {
     use super::*;
     use std::arch::aarch64::{vld1q_f32, vmulq_n_f32, vst1q_f32};
 
+    #[test]
+    fn exp_batch_matches_scalar_at_exponent_limits() {
+        let mut batch = [
+            f32::NEG_INFINITY,
+            -4096.0,
+            -89.0,
+            -88.0,
+            -87.0,
+            0.0,
+            87.0,
+            88.0,
+            89.0,
+            4096.0,
+            f32::INFINITY,
+            -0.5,
+            0.5,
+        ];
+        let expected = batch.map(|x| exp(x).to_bits());
+        exp_batch(&mut batch);
+        assert_eq!(batch.map(f32::to_bits), expected);
+    }
+
     /// The four-lane forms must be lane-wise identical to the scalar ones —
     /// that identity is what lets the descriptor vectorise its evaluation while
     /// keeping the reference's scatter order.
@@ -688,8 +712,11 @@ mod x4_tests {
                 let mut a = [0.0f32; 4];
                 let mut e = [0.0f32; 4];
                 vst1q_f32(m.as_mut_ptr(), x4::magnitude(vx, vy));
-                vst1q_f32(a.as_mut_ptr(), x4::atan2_deg(vy, vx));
-                vst1q_f32(e.as_mut_ptr(), x4::exp(vmulq_n_f32(vx, 0.01)));
+                vst1q_f32(a.as_mut_ptr(), x4::atan2_deg(vy, vx, &ATAN_C));
+                vst1q_f32(
+                    e.as_mut_ptr(),
+                    x4::exp(vmulq_n_f32(vx, 0.01), &EXP_C, &EXP_TAB),
+                );
                 for l in 0..4 {
                     assert_eq!(
                         m[l].to_bits(),
