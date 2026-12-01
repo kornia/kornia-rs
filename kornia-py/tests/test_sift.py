@@ -1,4 +1,5 @@
 import functools
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -185,19 +186,28 @@ def test_reusing_one_detector_matches_a_fresh_one():
 def test_detectors_on_threads_share_an_input(detection):
     """One detector per thread, all reading the same arrays at once, each get
     the single-threaded detection and match. A `Sift` is `unsendable`, so this
-    is the concurrency the bindings support: shared inputs, private detectors."""
+    is the concurrency the bindings support: shared inputs, private detectors.
+
+    Barriers line the threads up before detecting and before matching, so the
+    calls overlap rather than run one after another; with fewer workers than
+    threads they time out instead of hanging."""
     img = _image()
     kp_want, d_want = detection
     pairs_want = K.imgproc.Sift().match(d_want, d_want)
     assert len(pairs_want) > 0
+    threads = 4
+    start = threading.Barrier(threads, timeout=60)
+    match = threading.Barrier(threads, timeout=60)
 
     def detect_and_match(_):
         sift = K.imgproc.Sift()
+        start.wait()
         runs = [sift.detect_and_compute(img) for _ in range(2)]
+        match.wait()
         return runs, sift.match(d_want, d_want)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(detect_and_match, range(4)))
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        results = list(pool.map(detect_and_match, range(threads)))
     for runs, pairs in results:
         for kp, d in runs:
             assert _kp_block(kp) == _kp_block(kp_want)
@@ -293,12 +303,13 @@ def test_match_detects_once_and_matches_many():
 def test_match_ratio_and_cross_check_are_accepted():
     s = K.imgproc.Sift()
     da = _integer_descriptors(60, 1)
-    # half of db is da plus small noise, so the two ratios keep different pairs
+    # 30 of db's 70 rows are da plus small noise, so the two ratios keep
+    # different pairs (30 and 31 here)
     db = _integer_descriptors(70, 2)
     db[:30] = np.clip(da[:30] + np.random.default_rng(3).integers(-20, 21, size=(30, 128)), 0, 255)
     strict = s.match(da, db, ratio=0.6, cross_check=True)
     loose = s.match(da, db, ratio=0.95, cross_check=True)
-    assert strict.shape[0] <= loose.shape[0], "a tighter ratio cannot add pairs"
+    assert strict.shape[0] < loose.shape[0], "a tighter ratio cannot add pairs"
 
 
 def test_match_rejects_a_wrong_descriptor_width():

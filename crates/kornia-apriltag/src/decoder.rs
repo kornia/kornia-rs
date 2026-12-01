@@ -1348,7 +1348,9 @@ mod tests {
     /// Two checks stand in for the full sweep, which decoded one image per id: every code
     /// decodes to its own id through the quick-decode table, unrotated and with no bit errors,
     /// and each table still hashes to the FNV-1a value it had when the full sweep last passed
-    /// on it, so an edit to an id the sample skips cannot go unnoticed.
+    /// on it, so an edit to an id the sample skips cannot go unnoticed. After a deliberate table
+    /// edit, pass `None` instead of `Some(SAMPLED_IDS)` to the four sampled `test_tags` calls in
+    /// `lib.rs`, run the full sweep, and pin the new values only once it passes.
     #[test]
     fn every_code_of_the_sampled_families_decodes_to_its_id(
     ) -> Result<(), Box<dyn std::error::Error>> {

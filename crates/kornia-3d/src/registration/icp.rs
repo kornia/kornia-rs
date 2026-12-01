@@ -2971,8 +2971,8 @@ mod tests {
         assert_eq!(bits(a), bits(b));
     }
 
-    /// A reused workspace carries nothing from one call to the next: a call after another frame
-    /// equals a fresh call.
+    /// A reused workspace carries nothing from one call to the next: each call equals a fresh
+    /// one, whichever frame came before it.
     ///
     /// At half [`TEST_SIZE`], since what a workspace keeps between calls does not depend on the
     /// resolution.
@@ -3005,13 +3005,21 @@ mod tests {
         };
         let (r, t) = (Mat3F64::IDENTITY, Vec3F64::ZERO);
         for kernel in [IcpKernel::Scalar, IcpKernel::Simd] {
-            // a workspace's first call is a fresh one; the third runs it again after another frame
+            // A workspace's first call is a fresh one. The second (identity) follows the moved
+            // frame and the third (moved) follows the identity, so both transitions are compared
+            // with a fresh call.
             let mut workspace = IcpWorkspace::new(kernel);
-            let fresh = icp_projective_plane_with(&mut workspace, &src, &moved, &r, &t, &criteria)?;
-            icp_projective_plane_with(&mut workspace, &src, &src, &r, &t, &criteria)?;
-            let reused =
+            let fresh_moved =
                 icp_projective_plane_with(&mut workspace, &src, &moved, &r, &t, &criteria)?;
-            assert_bit_identical(&fresh, &reused);
+            let reused_src =
+                icp_projective_plane_with(&mut workspace, &src, &src, &r, &t, &criteria)?;
+            let reused_moved =
+                icp_projective_plane_with(&mut workspace, &src, &moved, &r, &t, &criteria)?;
+            let mut fresh_ws = IcpWorkspace::new(kernel);
+            let fresh_src =
+                icp_projective_plane_with(&mut fresh_ws, &src, &src, &r, &t, &criteria)?;
+            assert_bit_identical(&fresh_src, &reused_src);
+            assert_bit_identical(&fresh_moved, &reused_moved);
         }
         // the default workspace is the one `icp_projective_plane` runs
         let plain = icp_from_identity(&src, &moved, &criteria)?;

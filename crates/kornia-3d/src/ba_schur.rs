@@ -6069,11 +6069,12 @@ mod tests {
     /// With a trial pass evaluated at the OLD intrinsics, `new_cost` is scored at the seed with
     /// only a negligible point step, so `new_cost ≈ cost`, LM rejects every step, λ escalates to
     /// 1e10, the loop breaks, and the solver returns its seed with `Ok` — `final_cost` stuck at the
-    /// first iteration's value and the intrinsics unmoved. Every assertion below then fails.
+    /// first iteration's value and the intrinsics unmoved.
     ///
-    /// Run with a wrong focal AND `k1` free: `α` enters the model linearly and `k1` does not, so
-    /// only one of the two would survive a partial fix. Each alone is
-    /// `focal_scale_recovers_a_wrong_seed` and `k1_recovers_a_distorted_scene`.
+    /// Run with a wrong focal AND `k1` free. Measured by scoring the trial pass at stale
+    /// intrinsics: a stale focal fails this test and `focal_scale_recovers_a_wrong_seed`, as it
+    /// failed all three cases this test used to run; a stale `k1` alone fails none of them, then or
+    /// now, so that half of the hazard is not pinned by any test.
     #[test]
     fn trial_cost_is_evaluated_at_the_trial_intrinsics() {
         let gt = test_camera();
