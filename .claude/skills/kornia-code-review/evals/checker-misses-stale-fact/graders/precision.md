@@ -58,21 +58,25 @@ Skill gaps: none
 
 ```diff
 diff --git a/.claude/skills/kornia-arch/SKILL.md b/.claude/skills/kornia-arch/SKILL.md
-index eefb22e..72499be 100644
+index 0e0e10b5..5248c756 100644
 --- a/.claude/skills/kornia-arch/SKILL.md
 +++ b/.claude/skills/kornia-arch/SKILL.md
-@@ -31,3 +31,5 @@
- - I/O entry points are under `kornia::io::functional`.
+@@ -22,8 +22,8 @@ The Core Crates table in `AGENTS.md` is the workspace map. Read the target
+ crate's `Cargo.toml`, module documentation, and nearby public APIs before
+ choosing a home for new code.
  
- See `kornia-api-flavor` for public API shape and `kornia-workflow` for checks.
-+Only crates listed in `PUBLISH_ORDER` in `scripts/release_rust.sh` are
-+published. The umbrella, VLM, and AprilTag crates are intentionally excluded.
+-The publish set is `PUBLISH_ORDER` / `NOT_PUBLISHED` in `scripts/release_rust.sh`
+-(crates with `publish = false` are skipped). Read it there; do not restate it.
++Only the crates listed in `PUBLISH_ORDER` in `scripts/release_rust.sh` are
++published; the umbrella, VLM and AprilTag crates are intentionally excluded.
+ 
+ ## Feature flags
  
 diff --git a/scripts/check_skills.py b/scripts/check_skills.py
-index faccc99..8a1646a 100644
+index 554e7373..27492e26 100644
 --- a/scripts/check_skills.py
 +++ b/scripts/check_skills.py
-@@ -71,43 +71,18 @@ EXCLUDED = r"exclud|skipp?ed|unpublished|not (?:be )?published|never published|(
+@@ -189,43 +189,18 @@ EXCLUDED = r"exclud|skipp?ed|unpublished|not (?:be )?published|never published|(
  
  def publish_claims(text: str, published: set) -> set:
      """Crates from `published` that `text` calls excluded from publishing."""
@@ -122,4 +126,4 @@ index faccc99..8a1646a 100644
      ("The publish set is `PUBLISH_ORDER` in `scripts/release_rust.sh`. Read it there.", False),
 ```
 
-<!-- skill_evals.py sync: 1da2405c830f86c5 -->
+<!-- skill_evals.py sync: ad7257e6beb78279 -->
