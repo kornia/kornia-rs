@@ -9,13 +9,24 @@ description: Use when changing Python (kornia-py, PyO3/Maturin) or C++ (kornia-c
 
 - Build: `pixi run py-build` (maturin develop); test: `pixi run py-test`
   (pytest in `kornia-py/tests`, auto-builds). Threaded stress:
-  `pixi run py-test-threaded`.
+  `pixi run py-test-threaded` (Cargo profile `py-threaded`: optimized, debug
+  assertions on; every test runs 8 threads × 50 iterations, so keep test
+  helpers vectorised or cached, and cap tests that spawn their own threads or
+  processes with `@pytest.mark.iterations(n)`).
 - Free-threaded 3.14t environment uses `scripts/build-py314t.sh`.
 - Stubs/python sources live under `kornia-py/python`; update them with Rust
   changes. Read `kornia-py/CONTRIBUTING.md`.
 - Release wheels are built with `--features cuda` (dynamic loading, CPU
   fallback); do not break import on machines without CUDA.
+- In a checkout, run `cargo run -p kornia-oxide-kernels --example build_ptx`
+  before `maturin ... --features cuda`; the build fails without the PTX.
 - Errors map to Python exceptions; never `unwrap()` in binding code.
+- Read raw `PyArrayObject` fields through `numpy::npyffi::_PyArray_GET_ITEM_DATA`
+  (see `kornia-py/src/pyutils.rs`); direct `(*ptr).flags` no longer compiles
+  on numpy 0.30, whose layout also covers abi3t.
+- A Python-visible docstring uses the `Args:` / `Returns:` format of
+  `kornia-py/src/ba.rs`; rustdoc sections and the `py` token do not belong in
+  `__doc__`.
 
 ## C++ (`kornia-cpp/`)
 

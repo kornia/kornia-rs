@@ -35,6 +35,24 @@ pub(crate) fn require_valid_confidence(confidence: f64) -> PyResult<()> {
     }
 }
 
+/// Require SPRT parameters that are finite and strictly between 0 and 1.
+///
+/// Checked whether or not SPRT is enabled, so a typo fails loudly instead of
+/// lying dormant until someone turns SPRT on.
+pub(crate) fn require_valid_sprt(epsilon: f64, delta: f64) -> PyResult<()> {
+    if !(epsilon.is_finite() && epsilon > 0.0 && epsilon < 1.0) {
+        return Err(PyValueError::new_err(
+            "sprt_epsilon must be a finite number in (0, 1)",
+        ));
+    }
+    if !(delta.is_finite() && delta > 0.0 && delta < 1.0) {
+        return Err(PyValueError::new_err(
+            "sprt_delta must be a finite number in (0, 1)",
+        ));
+    }
+    Ok(())
+}
+
 /// `true` if `ptr` is a multiple of `align` (which must be non-zero).
 #[inline]
 pub(crate) fn is_ptr_aligned(ptr: *const u8, align: usize) -> bool {
@@ -123,7 +141,8 @@ pub(crate) fn require_writeable<T: Element, D: Dimension>(
 ) -> PyResult<()> {
     // SAFETY: `as_array_ptr` returns the live `PyArrayObject` behind `arr`
     // (kept alive by the `Bound`); reading its `flags` field is a plain load.
-    let flags = unsafe { (*arr.as_array_ptr()).flags };
+    // numpy 0.30 moved the fields behind `_PyArray_GET_ITEM_DATA` (abi3t layout).
+    let flags = unsafe { (*numpy::npyffi::_PyArray_GET_ITEM_DATA(arr.as_array_ptr())).flags };
     if flags & numpy::npyffi::NPY_ARRAY_WRITEABLE == 0 {
         return Err(PyValueError::new_err(format!(
             "{what} is read-only; pass a writeable array"

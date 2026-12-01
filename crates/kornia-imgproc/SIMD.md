@@ -218,18 +218,19 @@ sudo docker run --privileged --network=none --rm \
 ```toml
 [target.x86_64-unknown-linux-gnu]
 runner = ["env", "QEMU_LD_PREFIX=/usr/x86_64-linux-gnu"]
-linker = "x86_64-linux-gnu-gcc"
 rustflags = ["-Ctarget-cpu=x86-64"]
 ```
 
 - `runner = ["env", "QEMU_LD_PREFIX=…"]`: binfmt_misc picks up the binary transparently; `QEMU_LD_PREFIX` tells qemu where the amd64 dynamic loader + libc live (the `gcc-x86-64-linux-gnu` package ships the sysroot there).
-- `linker = "x86_64-linux-gnu-gcc"`: needed because `rust-lld` doesn't know where the amd64 sysroot is.
+- The linker is not set here, as it would also apply to native builds. On aarch64 hosts, `export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc`.
 
 - `rustflags = ["-Ctarget-cpu=x86-64"]`: keeps the x86_64 build portable for older CPUs. AVX2/FMA kernels are still compiled with `#[target_feature]` and selected through runtime dispatch when available.
 
 #### Running x86 examples under qemu
 
 ```bash
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
+
 # Verify an AVX2 kernel (correctness + dispatch confirmation only)
 cargo run --release -p kornia-imgproc --example verify_normalize_avx2 \
     --target x86_64-unknown-linux-gnu
@@ -333,9 +334,19 @@ Because AVX2+FMA+BMI2 are in the v3 baseline, the runtime feature check may fold
 
 To exercise the scalar fallback under qemu, build with `-Ctarget-cpu=x86-64` (plain baseline).
 
+### Changing a kernel's instructions breaks the wheel check
+
+`kornia-py/scripts/verify_simd_kernels.sh` pins each kernel to a symbol path and instruction pattern, and only the wheel jobs run it. A path that no longer exists only warns; a path that still matches with stale instructions fails those jobs. Update its manifest in the same PR.
+
+### Matcher timings on Apple silicon
+
+On an M1, Hamming `mutual` and `mutual_ratio` at 4,096 rows land in a fast or slow mode per process, even with one binary: 25-44 ms for `mutual` on `main`, while `forward` stays within a few percent. Compare those cells across several processes, not across one bench run per build. Also alternate the order of the builds: at 4 threads under background load, whichever ran first in a round tended to be fastest. `taskpolicy -c background` reaches the E-cores but throttles them too much to compare tile sizes (spreads up to 50%).
+
+LLVM already hoists the query loads of fixed-width float kernels, so interleaving four candidates saved no loads: on an M1 it gained 3% on L2 and lost 15% on dot, and the per-pair kernels stayed.
+
 ### Criterion under qemu
 
-`criterion` pulls in `alloca` which invokes `cc-rs` which wants `x86_64-linux-gnu-gcc` at build time. That's installed on the Jetson, but if tests start failing at link time with `-m64` errors, the aarch64 gcc got picked as the linker — check `.cargo/config.toml`'s `linker = "x86_64-linux-gnu-gcc"`.
+`criterion` pulls in `alloca` which invokes `cc-rs` which wants `x86_64-linux-gnu-gcc` at build time. That's installed on the Jetson, but if tests start failing at link time with `-m64` errors, the aarch64 gcc got picked as the linker — set `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc`.
 
 ### Why the 4-chain rolling accumulator pattern
 

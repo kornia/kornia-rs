@@ -7,28 +7,28 @@ from kornia_rs.image import Image
 
 
 def _f64_reference(src_u8, dst_w, dst_h, mean, std):
-    """f32 bilinear (OpenCV half-pixel) + normalize + HWC->CHW, in float64."""
+    """f32 bilinear (OpenCV half-pixel) + normalize + HWC->CHW, in float64.
+
+    Vectorised with numpy: the threaded CI job calls this 400 times per case,
+    and a per-pixel Python loop made it the slowest part of the suite (#1456).
+    """
     sh, sw, _ = src_u8.shape
-    sx = sw / dst_w
-    sy = sh / dst_h
     s = src_u8.astype(np.float64)
-    out = np.empty((3, dst_h, dst_w), np.float64)
-    for dy in range(dst_h):
-        fy = max((dy + 0.5) * sy - 0.5, 0.0)
-        y0 = min(int(fy), sh - 1)
-        y1 = min(y0 + 1, sh - 1)
-        wy = fy - y0
-        for dx in range(dst_w):
-            fx = max((dx + 0.5) * sx - 0.5, 0.0)
-            x0 = min(int(fx), sw - 1)
-            x1 = min(x0 + 1, sw - 1)
-            wx = fx - x0
-            for c in range(3):
-                top = s[y0, x0, c] + wx * (s[y0, x1, c] - s[y0, x0, c])
-                bot = s[y1, x0, c] + wx * (s[y1, x1, c] - s[y1, x0, c])
-                val = top + wy * (bot - top)
-                out[c, dy, dx] = (val / 255.0 - mean[c]) / std[c]
-    return out
+    fy = np.maximum((np.arange(dst_h) + 0.5) * (sh / dst_h) - 0.5, 0.0)
+    fx = np.maximum((np.arange(dst_w) + 0.5) * (sw / dst_w) - 0.5, 0.0)
+    y0 = np.minimum(fy.astype(np.intp), sh - 1)
+    x0 = np.minimum(fx.astype(np.intp), sw - 1)
+    y1 = np.minimum(y0 + 1, sh - 1)
+    x1 = np.minimum(x0 + 1, sw - 1)
+    wy = (fy - y0)[:, None, None]
+    wx = (fx - x0)[None, :, None]
+    s00, s01 = s[y0[:, None], x0], s[y0[:, None], x1]
+    s10, s11 = s[y1[:, None], x0], s[y1[:, None], x1]
+    top = s00 + wx * (s01 - s00)
+    bot = s10 + wx * (s11 - s10)
+    val = top + wy * (bot - top)
+    out = (val / 255.0 - np.asarray(mean, np.float64)) / np.asarray(std, np.float64)
+    return out.transpose(2, 0, 1)
 
 
 @pytest.mark.parametrize(
