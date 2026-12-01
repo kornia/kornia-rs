@@ -95,8 +95,9 @@ Sections 0b–4 apply to library code (`crates/`, `kornia-py/src`,
 Look for reuse when new code implements a general operation or replaces a
 helper call. When a search identifies a duplicate or supports a decision to
 add new code, cite the command and relevant hits in the finding. Inline evidence
-or a `Reuse searches` block is sufficient. Tag a verified reuse finding
-`[measured]`.
+or a `Reuse searches` block is sufficient. Give a verified reuse finding its
+own `[measured]` line citing those hits, even when the same hunk also has an
+inferred correctness finding.
 
 1. **Does kornia already have it?** Name the job in one line (e.g. "pad an
    image with reflected borders", "rotate a vector by a quaternion"), then
