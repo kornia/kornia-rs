@@ -11,6 +11,7 @@ const SLIDER_HEIGHT: f32 = 20.;
 pub struct MyApp {
     file_path: String,
     slider_pos: u64,
+    seeking: bool,
     playback_speed: u32,
     /// Set when `try_grab_rgb8` reports `Grab::Eos`, i.e. after every buffered frame was drawn.
     finished: bool,
@@ -74,6 +75,7 @@ impl Default for MyApp {
         Self {
             file_path: String::new(),
             slider_pos: 0,
+            seeking: false,
             playback_speed: 1,
             finished: false,
             error: None,
@@ -106,6 +108,7 @@ fn render_navbar(app: &mut MyApp, ui: &mut eframe::egui::Ui) {
             if ui.button("clear").clicked() {
                 app.app_state = AppState::Stopped;
                 app.playback_speed = 1;
+                app.seeking = false;
             }
         });
 
@@ -137,7 +140,7 @@ fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
     let mut is_finished = false;
 
     if let AppState::Playing(video_reader, ..) = &app.app_state {
-        if let Some(current_pos) = video_reader.get_pos() {
+        if let Some(current_pos) = video_reader.get_pos().filter(|_| !app.seeking) {
             app.slider_pos = current_pos.as_secs();
         }
 
@@ -146,7 +149,8 @@ fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
         is_finished = app.finished;
     }
 
-    if is_finished {
+    if is_finished && (!app.seeking || app.error.is_some()) {
+        app.seeking = false;
         let app_state = match std::mem::take(&mut app.app_state) {
             AppState::Playing(video_player, texture_store) => match app.error.take() {
                 Some(error) => AppState::Failed(video_player, error, texture_store),
@@ -252,14 +256,12 @@ fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
 
                 if let Some(duration) = video_reader.get_duration() {
                     ui.add_enabled_ui(is_playing, |ui| {
-                        if ui
-                            .add_sized(
-                                egui::Vec2::new(ui.available_width(), SLIDER_HEIGHT),
-                                egui::Slider::new(&mut app.slider_pos, 0..=duration.as_secs()),
-                            )
-                            .interact(egui::Sense::DRAG)
-                            .drag_stopped()
-                        {
+                        let response = ui.add_sized(
+                            egui::Vec2::new(ui.available_width(), SLIDER_HEIGHT),
+                            egui::Slider::new(&mut app.slider_pos, 0..=duration.as_secs()),
+                        );
+                        app.seeking = is_playing && response.dragged();
+                        if response.drag_stopped() || (response.changed() && !app.seeking) {
                             let seek_time = std::time::Duration::from_secs(app.slider_pos);
                             match video_reader
                                 .seek(SeekFlags::ACCURATE | SeekFlags::FLUSH, seek_time)
