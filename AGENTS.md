@@ -23,7 +23,7 @@ cited paths); it cannot check that a skill was applied — review does that.
 | `kornia-workflow` | before committing/PR; build, lint, test, PR rules |
 | `kornia-coding-style` | any Rust edit |
 | `kornia-api-flavor` | designing new public API |
-| `kornia-code-review` | mandatory self-review before every PR; reviewing a PR: scope, copies, latency, benchmarks |
+| `kornia-code-review` | mandatory self-review before every PR, in a fresh session; reviewing a PR: scope, copies, latency, benchmarks |
 | `kornia-curation` | changing a fact the guidance describes; editing skills |
 | `kornia-simd` | SIMD / performance work in `kornia-imgproc` |
 | `kornia-bindings` | Python / C++ binding changes |
@@ -84,7 +84,7 @@ kornia-cpp/         ← C++ bindings
 |---|---|---|
 | `kornia-tensor` | `kornia::tensor` | N-dimensional tensor type |
 | `kornia-tensor-ops` | `kornia::tensor_ops` | Tensor operations |
-| `kornia-image` | `kornia::image` | Image type built on tensors (`Image<T, C, _>`) |
+| `kornia-image` | `kornia::image` | Image type built on tensors (`Image<T, C>`) |
 | `kornia-imgproc` | `kornia::imgproc` | Image processing (resize, color, filters) |
 | `kornia-io` | `kornia::io` | Image/video I/O (turbojpeg, gstreamer, v4l) |
 | `kornia-3d` | `kornia::k3d` | 3D vision (ICP, point clouds) |
@@ -108,7 +108,7 @@ kornia-cpp/         ← C++ bindings
 
 ### Key Patterns
 
-- **Image type**: `Image<T, C, Alloc>` — `T` is pixel type (`u8`, `f32`), `C` is channel count (`1`, `3`)
+- **Image type**: `Image<T, C>` — `T` is pixel type (`u8`, `f32`), `C` is channel count (`1`, `3`). Allocation and memory domain are runtime state.
 - **Operations**: Many `imgproc` functions take `&source` and `&mut destination` (pre-allocated output)
 - **I/O**: `kornia::io::functional` provides top-level read/write functions
 - **Naming convention**: use `<output>_from_<input>` — `gray_from_rgb`, `rgb_from_gray`, `bgr_from_rgb`. Never `rgb_to_gray` or `gray_to_rgb`. The output type comes first.
@@ -232,7 +232,7 @@ Err(KorniaError::SizeMismatch {
 
    Agents posting comments or reviews for someone end them with `Posted on behalf of @<handle> by <Agent> (<actual model>).`
 
-   Then self-review with `kornia-code-review` and paste its output in the PR's Self-review section (required; the PR check fails without it).
+   Then self-review in a fresh session or a subagent with no authoring context (not a fork) with `kornia-code-review` and paste its output in the PR's Self-review section (required; the PR check fails without it).
 
 3. **Update documentation** — any new or changed public API must have updated doc comments. New features need an entry in the relevant crate's `README.md` or module-level doc.
 

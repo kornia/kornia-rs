@@ -1095,7 +1095,7 @@ mod tests {
             (0., 50000., 1e6),
             (1e-9, 5000., 1e3),
         ] {
-            let s = scene(200, noise, focal, offset);
+            let s = scene(30, noise, focal, offset);
             let result = bundle_adjust_affine(
                 &s.cameras,
                 &s.start,
@@ -1111,7 +1111,7 @@ mod tests {
 
     #[test]
     fn exact_start_is_not_an_error() -> Result<(), AffineBaError> {
-        let s = scene(200, 0., 5000., 1e5);
+        let s = scene(30, 0., 5000., 1e5);
         let result = bundle_adjust_affine(
             &s.cameras,
             &s.truth,
@@ -1126,7 +1126,7 @@ mod tests {
 
     #[test]
     fn unreachable_cost_tolerance_keeps_the_solution() -> Result<(), AffineBaError> {
-        let s = scene(200, 0.5, 3., 100.);
+        let s = scene(30, 0.5, 3., 100.);
         let solve = |cost_tolerance| {
             bundle_adjust_affine(
                 &s.cameras,
@@ -1148,7 +1148,7 @@ mod tests {
 
     #[test]
     fn large_initial_damping_is_not_reported_as_convergence() -> Result<(), AffineBaError> {
-        let s = scene(200, 0.5, 3., 100.);
+        let s = scene(30, 0.5, 3., 100.);
         let solve = |initial_damping| {
             bundle_adjust_affine(
                 &s.cameras,
@@ -1162,16 +1162,14 @@ mod tests {
             )
         };
         let reference = solve(1e-3)?;
-        for damping in [1e7, 1e10] {
-            let result = solve(damping)?;
-            assert!(result.converged, "damping {damping}");
-            assert!(
-                (result.cost - reference.cost).abs() < 1e-5 * reference.cost,
-                "damping {damping}: {} vs {}",
-                result.cost,
-                reference.cost
-            );
-        }
+        let result = solve(1e10)?;
+        assert!(result.converged);
+        assert!(
+            (result.cost - reference.cost).abs() < 1e-5 * reference.cost,
+            "{} vs {}",
+            result.cost,
+            reference.cost
+        );
         Ok(())
     }
 

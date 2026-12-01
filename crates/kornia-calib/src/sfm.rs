@@ -557,6 +557,7 @@ fn reconstruct_inner(
                 // same command on EuRoC MH01. A transient PnP failure marks a camera
                 // unregisterable, so that randomness changes the map, not merely its timing.
                 random_seed: Some(0x00C0_FFEE ^ c as u64),
+                sprt: config.sprt,
                 ..Default::default()
             },
         );
@@ -2703,6 +2704,50 @@ mod tests {
         );
     }
 
+    /// `sprt: Some(..)` must be accepted and must not change which views register.
+    ///
+    /// This proves acceptance, not forwarding: a deletion of the
+    /// `sprt: config.sprt` wiring would still pass. The loss would be a silent
+    /// performance regression only — SPRT is an early-exit that keeps the same
+    /// result — so forwarding is left to review rather than instrumented.
+    #[test]
+    fn sprt_config_is_accepted_and_keeps_registration() {
+        let (cams, _, tracks) = converging_rig(500.0, 1.0);
+        let plain = reconstruct(&cams, &[], &tracks, &ReconstructionConfig::new(0.0), None)
+            .expect("solves without SPRT");
+
+        let with_sprt = reconstruct(
+            &cams,
+            &[],
+            &tracks,
+            &ReconstructionConfig {
+                sprt: Some(kornia_3d::ransac::SPRTConfig::default()),
+                ..ReconstructionConfig::new(0.0)
+            },
+            None,
+        )
+        .expect("solves with SPRT enabled");
+
+        let registered = |r: &Reconstruction| r.views.iter().filter(|v| v.is_some()).count();
+        assert_eq!(
+            registered(&with_sprt),
+            registered(&plain),
+            "SPRT must not change which views register on a clean rig"
+        );
+        // All three views must register: a two-view result would only prove the
+        // bootstrap pair, which never exercises the PnP path SPRT changes.
+        assert_eq!(
+            registered(&plain),
+            cams.len(),
+            "the plain run must register every camera"
+        );
+        assert_eq!(
+            registered(&with_sprt),
+            cams.len(),
+            "the SPRT run must register every camera"
+        );
+    }
+
     /// `refine_intrinsics` must REPORT its fit and then ACT on it.
     ///
     /// 1. It reaches the caller on [`Reconstruction::camera_correction`] — refinement applies
@@ -3229,6 +3274,10 @@ mod tests {
     /// Invisible at rig scale, which is where every other test in this file lives — at 8 or 20
     /// views a single terminal BA cleans up whatever drifted. It takes a walk this long to see it.
     #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "about 25 s in a debug build; runs in the release test job"
+    )]
     fn growth_ba_keeps_the_long_tracks_a_terminal_solve_alone_loses() {
         let (cams, gt, tracks) = walkthrough(72, 300, 0.4);
         // `max_iterations` below the default 40 only to keep the test quick; both arms get it, and
@@ -3321,7 +3370,7 @@ mod tests {
     /// cannot pass by discarding the good evidence with the bad.
     #[test]
     fn gross_outlier_observations_do_not_reach_the_published_map() {
-        let (cams, gt, mut tracks) = walkthrough(40, 300, 0.4);
+        let (cams, gt, mut tracks) = walkthrough(24, 300, 0.4);
         // Every 7th track has one sighting displaced by 40 px: far outside any noise the solver
         // should tolerate, and the scale a real feature mismatch produces.
         let mut corrupted = 0usize;
@@ -3349,8 +3398,8 @@ mod tests {
             r.reproj_rmse_px,
         );
 
-        // 0.31 px here; the same scene through this file WITHOUT the filter reports 4.27 px at an
-        // identical 207 points / 40 registered views and a comparable rotation error — the
+        // 0.31 px here; the same scene through this file WITHOUT the filter reports 5.14 px at an
+        // identical 168 points / 24 registered views and a comparable rotation error — the
         // separation is entirely in the statistic, which is the point. `2.0` sits between the two
         // with a wide margin either way.
         assert!(
@@ -3480,7 +3529,10 @@ mod tests {
     /// caller of [`reconstruct`] actually receives.
     #[test]
     fn sparse_reduced_system_does_not_change_the_reconstruction() {
-        let (cams, _gt, tracks) = walkthrough(40, 300, 0.4);
+        // A short walk: the claim is equality, which needs no scale, and `kornia-3d`'s
+        // `sparse_reduced_system_matches_dense_on_a_sequential_capture` A/B-tests the solvers
+        // themselves on a 10-camera sequential capture.
+        let (cams, _gt, tracks) = walkthrough(16, 120, 0.4);
         let solve = |sparse: bool| {
             let config = ReconstructionConfig {
                 max_iterations: 20,
@@ -3491,6 +3543,13 @@ mod tests {
         };
         let (sp, de) = (solve(true), solve(false));
 
+        // Guards against a vacuous pass: two maps that both failed to grow are trivially equal.
+        assert_eq!(
+            sp.views.iter().filter(|v| v.is_some()).count(),
+            cams.len(),
+            "the walk should register every view"
+        );
+        assert!(sp.points.len() >= 40, "only {} points", sp.points.len());
         assert_eq!(sp.points.len(), de.points.len(), "point count diverged");
         assert_eq!(
             sp.views.iter().filter(|v| v.is_some()).count(),

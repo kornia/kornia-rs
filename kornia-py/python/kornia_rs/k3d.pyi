@@ -1,6 +1,7 @@
-"""Camera-model and affine bundle-adjustment APIs for ``kornia_rs.k3d``."""
+"""Affine BA and ``find_fundamental`` types, and a permissive fallback for
+other ``kornia_rs.k3d`` APIs."""
 
-from typing import Any, Sequence
+from typing import Any, Literal, Optional, Sequence
 
 import numpy as np
 import numpy.typing as npt
@@ -124,3 +125,17 @@ def bundle_adjust_affine(
     initial_damping: float = 1e-3,
     max_trials: int = 30,
 ) -> AffineBaResult: ...
+
+def find_fundamental(
+    pts1: npt.NDArray[np.float64],
+    pts2: npt.NDArray[np.float64],
+    method: int = 0,
+    ransac_threshold: float = 3.0,
+    max_iterations: int = 2000,
+    min_inliers: int = 8,
+    seed: Optional[int] = None,
+    *,
+    solver: Literal["7point", "8point"] = "7point",
+    confidence: float = 0.9999,
+    refit: bool = False,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...

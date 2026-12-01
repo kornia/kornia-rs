@@ -432,12 +432,48 @@ mod tests {
     use crate::{errors::AprilTagError, family::TagFamilyKind, AprilTagDecoder, DecodeTagsConfig};
     use kornia_algebra::Vec2F32;
 
+    /// Seeded ids decoded per large family, on top of its first, middle and last id.
+    ///
+    /// Every image of a family shares one geometry, so most of what the full sweep checked is the
+    /// code table, which `decoder::tests` pins in memory for every id. The pipeline on each id's
+    /// own bit pattern (threshold, segmentation, quad fit) is checked on the sampled ids and on
+    /// the full sweeps of the small families only.
+    const SAMPLED_IDS: usize = 30;
+
+    /// The first, middle and last of `tags` plus up to `n` more picked by a fixed-seed xorshift,
+    /// in their original order.
+    fn sample_tags<T>(tags: Vec<T>, n: usize) -> Vec<T> {
+        let len = tags.len();
+        if len == 0 {
+            return tags;
+        }
+        let mut picked = vec![false; len];
+        for i in [0, len / 2, len - 1] {
+            picked[i] = true;
+        }
+        let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..n {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            picked[(s % len as u64) as usize] = true;
+        }
+        tags.into_iter()
+            .zip(picked)
+            .filter_map(|(t, p)| p.then_some(t))
+            .collect()
+    }
+
+    /// Decodes the family's tag images and checks the id, family and corners of each.
+    ///
+    /// `sample` decodes only [`sample_tags`] of the images, for families with tens of thousands.
     fn test_tags(
         decoder: &mut AprilTagDecoder,
         expected_tag: TagFamilyKind,
         expected_quads: [Vec2F32; 4],
         images_dir: &str,
         file_name_starts_with: &str,
+        sample: Option<usize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         // The tag images come from the `apriltag-imgs` git submodule; skip cleanly
         // when it isn't initialized rather than failing with a NotFound error.
@@ -445,60 +481,71 @@ mod tests {
             eprintln!("skipping: tag image dir '{images_dir}' not found (run `git submodule update --init`)");
             return Ok(());
         }
-        let tag_images = std::fs::read_dir(images_dir)?;
 
-        for img in tag_images {
+        // (id, file name, path) of every decodable image, in id order
+        let mut tags = Vec::new();
+        for img in std::fs::read_dir(images_dir)? {
             let img = img?;
             let file_name = img.file_name();
             let file_name = file_name
                 .to_str()
                 .ok_or("Failed to convert file name to str")?;
-
-            if file_name.starts_with(file_name_starts_with) {
-                let file_path = img.path();
-
-                let expected_id = file_name.strip_prefix(file_name_starts_with).unwrap();
-                let expected_id = expected_id.strip_suffix(".png").unwrap();
-                let Ok(expected_id) = expected_id.parse::<u16>() else {
-                    // Currently we only support decoding id upto 65535 (u16::MAX) while some tag families
-                    // like `TagCircle49H12` can support more than that.
-                    continue;
-                };
-
-                if expected_id == u16::MAX {
-                    continue;
-                }
-
-                let original_img = read_image_png_mono8(file_path)?;
-                let detection = decoder.decode(&original_img)?;
-
-                assert_eq!(detection.len(), 1, "Tag: {file_name}");
-                let detection = &detection[0];
-
-                assert_eq!(detection.id, expected_id);
-                assert_eq!(detection.tag_family_kind, expected_tag);
-
-                // Tolerance widened to 0.3px to accommodate C-equivalent corner scaling
-                // ((c - 0.5) * factor + 0.5) which shifts initial corners by -0.5px before refine.
-                for (point, expected) in detection.quad.corners.iter().zip(expected_quads.iter()) {
-                    assert!(
-                        (point.y - expected.y).abs() <= 0.3,
-                        "Tag: {}, Got y: {}, Expected: {}",
-                        file_name,
-                        point.y,
-                        expected.y
-                    );
-                    assert!(
-                        (point.x - expected.x).abs() <= 0.3,
-                        "Tag: {}, Got x: {}, Expected: {}",
-                        file_name,
-                        point.x,
-                        expected.x
-                    );
-                }
-
-                decoder.clear();
+            let Some(expected_id) = file_name
+                .strip_prefix(file_name_starts_with)
+                .and_then(|id| id.strip_suffix(".png"))
+            else {
+                continue;
+            };
+            let Ok(expected_id) = expected_id.parse::<u16>() else {
+                // Some families, like `TagCircle49H12`, have more codes than a `u16` holds; ids
+                // past it are not decoded.
+                continue;
+            };
+            // The decoder keeps `u16::MAX` for "no id", so the highest decoded id is one less.
+            if expected_id == u16::MAX {
+                continue;
             }
+            tags.push((expected_id, file_name.to_owned(), img.path()));
+        }
+        tags.sort_unstable_by_key(|t| t.0);
+        if let Some(n) = sample {
+            tags = sample_tags(tags, n);
+        }
+        assert!(
+            !tags.is_empty(),
+            "no '{file_name_starts_with}' images in {images_dir}"
+        );
+
+        for (expected_id, file_name, file_path) in tags {
+            let original_img = read_image_png_mono8(file_path)?;
+            let detection = decoder.decode(&original_img)?;
+
+            assert_eq!(detection.len(), 1, "Tag: {file_name}");
+            let detection = &detection[0];
+
+            assert_eq!(detection.id, expected_id);
+            assert_eq!(detection.tag_family_kind, expected_tag);
+
+            // Tolerance widened to 0.3px to accommodate C-equivalent corner scaling
+            // ((c - 0.5) * factor + 0.5) which shifts initial corners by -0.5px before refine.
+            for (point, expected) in detection.quad.corners.iter().zip(expected_quads.iter()) {
+                assert!(
+                    (point.y - expected.y).abs() <= 0.3,
+                    "Tag: {}, Got y: {}, Expected: {}",
+                    file_name,
+                    point.y,
+                    expected.y
+                );
+                assert!(
+                    (point.x - expected.x).abs() <= 0.3,
+                    "Tag: {}, Got x: {}, Expected: {}",
+                    file_name,
+                    point.x,
+                    expected.x
+                );
+            }
+
+            decoder.clear();
         }
 
         Ok(())
@@ -562,6 +609,7 @@ mod tests {
             expected_quad,
             "../../tests/data/apriltag-imgs/tag16h5/",
             "tag16_05_",
+            None,
         )?;
 
         Ok(())
@@ -591,6 +639,7 @@ mod tests {
             expected_quad,
             "../../tests/data/apriltag-imgs/tag25h9/",
             "tag25_09_",
+            None,
         )?;
 
         Ok(())
@@ -614,6 +663,7 @@ mod tests {
             expected_quad,
             "../../tests/data/apriltag-imgs/tag36h11/",
             "tag36_11_",
+            None,
         )?;
 
         Ok(())
@@ -637,6 +687,7 @@ mod tests {
             expected_quad,
             "../../tests/data/apriltag-imgs/tagCircle21h7/",
             "tag21_07_",
+            None,
         )?;
 
         Ok(())
@@ -660,6 +711,7 @@ mod tests {
             expected_quad,
             "../../tests/data/apriltag-imgs/tagCircle49h12/",
             "tag49_12_",
+            Some(SAMPLED_IDS),
         )?;
 
         Ok(())
@@ -683,6 +735,7 @@ mod tests {
             expected_quad,
             "../../tests/data/apriltag-imgs/tagCustom48h12/",
             "tag48_12_",
+            Some(SAMPLED_IDS),
         )?;
 
         Ok(())
@@ -706,6 +759,7 @@ mod tests {
             expected_quad,
             "../../tests/data/apriltag-imgs/tagStandard41h12/",
             "tag41_12_",
+            Some(SAMPLED_IDS),
         )?;
 
         Ok(())
@@ -729,6 +783,7 @@ mod tests {
             expected_quad,
             "../../tests/data/apriltag-imgs/tagStandard52h13/",
             "tag52_13_",
+            Some(SAMPLED_IDS),
         )?;
 
         Ok(())
