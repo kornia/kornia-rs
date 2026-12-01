@@ -2,7 +2,7 @@ use crate::parallel::{par_row_chunks, par_rows_exact_mut};
 use kornia_image::{Image, ImageError, ImageSize};
 use rayon::prelude::*;
 
-const INF: f32 = 1e20;
+const INF: f64 = 1e20;
 
 pub(crate) fn euclidean_distance(x1: Vec<f32>, x2: Vec<f32>) -> f32 {
     ((x1[0] - x2[0]).powi(2) + (x1[1] - x2[1]).powi(2)).sqrt()
@@ -91,15 +91,27 @@ impl DistanceTransformExecutor {
         let src_slice = image.as_slice();
 
         // Parallelize over rows and fuse binary-to-INF conversion with the transform.
+        // The 1D pass runs in f64 so intersections stay exact above 2^24; rows are
+        // stored back as f32 because f64 buffers were ~20-40% slower at 7680x4320.
         par_rows_exact_mut(&mut self.grid, width)
             .zip(par_row_chunks(src_slice, width, 1))
             .for_each_init(
-                || (vec![0.0; width], vec![0usize; width], vec![0.0; width + 1]),
-                |(f, v, z), (grid_row, src_row)| {
+                || {
+                    (
+                        vec![0.0; width],
+                        vec![0.0; width],
+                        vec![0usize; width],
+                        vec![0.0; width + 1],
+                    )
+                },
+                |(f, d, v, z), (grid_row, src_row)| {
                     for (i, &val) in src_row.iter().enumerate() {
                         f[i] = if val > 0.0 { 0.0 } else { INF };
                     }
-                    distance_transform_1d(f, grid_row, v, z);
+                    distance_transform_1d(f, d, v, z);
+                    for (dst, &val) in grid_row.iter_mut().zip(d.iter()) {
+                        *dst = val as f32;
+                    }
                 },
             );
 
@@ -109,13 +121,19 @@ impl DistanceTransformExecutor {
             || {
                 (
                     vec![0.0; height],
+                    vec![0.0; height],
                     vec![0usize; height],
                     vec![0.0; height + 1],
                 )
             },
-            |(f, v, z), row| {
-                f.copy_from_slice(row);
-                distance_transform_1d(f, row, v, z);
+            |(f, d, v, z), row| {
+                for (dst, &val) in f.iter_mut().zip(row.iter()) {
+                    *dst = val as f64;
+                }
+                distance_transform_1d(f, d, v, z);
+                for (dst, &val) in row.iter_mut().zip(d.iter()) {
+                    *dst = val as f32;
+                }
             },
         );
 
@@ -128,7 +146,7 @@ impl DistanceTransformExecutor {
 }
 
 /// 1D Parabolic Distance Transform (Safe Rust)
-fn distance_transform_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f64]) {
+fn distance_transform_1d(f: &[f64], d: &mut [f64], v: &mut [usize], z: &mut [f64]) {
     let n = f.len();
     if n == 0 {
         return;
@@ -136,14 +154,13 @@ fn distance_transform_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f64
 
     let mut k = 0;
     v[0] = 0;
-    z[0] = -(INF as f64);
-    z[1] = INF as f64;
+    z[0] = -INF;
+    z[1] = INF;
 
     for q in 1..n {
         loop {
             let r = v[k];
-            let numerator =
-                (f[q] as f64 - f[r] as f64) + (q as f64 - r as f64) * (q as f64 + r as f64);
+            let numerator = (f[q] - f[r]) + (q as f64 - r as f64) * (q as f64 + r as f64);
             let denominator = 2.0 * (q as f64 - r as f64);
             let s = numerator / denominator;
 
@@ -156,7 +173,7 @@ fn distance_transform_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f64
                 k += 1;
                 v[k] = q;
                 z[k] = s;
-                z[k + 1] = INF as f64;
+                z[k + 1] = INF;
                 break;
             }
         }
@@ -168,7 +185,7 @@ fn distance_transform_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f64
             k += 1;
         }
         let r = v[k];
-        let dist = q as f32 - r as f32;
+        let dist = q as f64 - r as f64;
         *d_val = dist * dist + f[r];
     }
 }
