@@ -34,7 +34,7 @@ def _f64_reference(src_u8, dst_w, dst_h, mean, std):
 @pytest.mark.parametrize(
     "sh,sw,dw,dh",
     [
-        (1080, 1920, 640, 640),  # downscale, non-integer ratio
+        (270, 480, 160, 160),    # downscale, non-integer ratio (1080x1920 -> 640^2 scaled by 1/4)
         (480, 640, 320, 240),    # exact 2x (box dispatch path)
         (333, 517, 224, 224),    # odd dims
         (200, 200, 416, 416),    # upscale
