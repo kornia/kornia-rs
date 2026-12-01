@@ -62,8 +62,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## 🧩 Modules
 
 *   **`image`**: Core `Image` struct, `ImageSize`, `ImageLayout`, and `PixelFormat`.
-*   **Memory management**: Runtime allocation and memory-domain support through
-    `AllocHandle` and `TensorAllocator`.
+*   **`allocator`**: Backward-compatible re-exports of `host_alloc`, `AllocHandle` and
+    `CpuAllocator` from `kornia_tensor`, which defines the `TensorAllocator` trait.
 *   **`error`**: Error types for the image module.
 *   **`ops`**: Basic image operations.
 *   **`color_spaces`**: Typed wrappers for common color spaces.
