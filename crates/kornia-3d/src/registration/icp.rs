@@ -2979,16 +2979,18 @@ mod tests {
     #[test]
     fn workspace_matches_fresh_call() -> Result<(), Box<dyn std::error::Error>> {
         let scene = Scene::corner_and_sphere();
+        // `test_camera` at half resolution: 160x90, fx 100, principal point (79.5, 44.5)
+        let full = test_camera();
         let camera = PinholeCamera {
-            fx: 100.0,
-            fy: 100.0,
-            cx: 79.5,
-            cy: 44.5,
+            fx: full.fx / 2.0,
+            fy: full.fy / 2.0,
+            cx: (full.cx + 0.5) / 2.0 - 0.5,
+            cy: (full.cy + 0.5) / 2.0 - 0.5,
             ..PinholeCamera::IDENTITY
         };
         let size = ImageSize {
-            width: 160,
-            height: 90,
+            width: TEST_SIZE.width / 2,
+            height: TEST_SIZE.height / 2,
         };
         let render =
             |rot_wc: &Mat3F64, t_wc: &Vec3F64| -> Result<RgbdPyramid, Box<dyn std::error::Error>> {

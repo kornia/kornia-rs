@@ -947,7 +947,9 @@ fn assert_mh01_pose(pts1: &[Vec2F64], pts2: &[Vec2F64]) {
         })
         .build();
 
-    let result = est.estimate(pts1, pts2, &k, &k).unwrap();
+    let result = est
+        .estimate(pts1, pts2, &k, &k)
+        .unwrap_or_else(|e| panic!("MH01 estimate on {} matches failed: {e:?}", pts1.len()));
 
     // Should select fundamental model (general motion, not planar).
     assert!(

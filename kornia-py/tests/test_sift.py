@@ -196,15 +196,15 @@ def test_detectors_on_threads_share_an_input(detection):
     pairs_want = K.imgproc.Sift().match(d_want, d_want)
     assert len(pairs_want) > 0
     threads = 4
-    start = threading.Barrier(threads, timeout=60)
-    match = threading.Barrier(threads, timeout=60)
+    detect_barrier = threading.Barrier(threads, timeout=60)
+    match_barrier = threading.Barrier(threads, timeout=60)
 
     def detect_and_match(_):
         sift = K.imgproc.Sift()
         try:
-            start.wait()
+            detect_barrier.wait()
             runs = [sift.detect_and_compute(img) for _ in range(2)]
-            match.wait()
+            match_barrier.wait()
             return runs, sift.match(d_want, d_want)
         finally:
             # Drop the thread-bound detector on its own thread: a failing
@@ -230,7 +230,10 @@ def test_n_features_caps_and_keeps_the_strongest(detection):
     """
     kp_all, _ = detection
     n = _untied_half(kp_all)
-    assert n > 2, "need enough keypoints to halve"
+    assert n > 2, (
+        f"no cut between two different responses above 2 keypoints in the first "
+        f"half of {len(kp_all)}: the fixture no longer has a tie-free cap to test"
+    )
 
     kp_cut, d_cut = K.imgproc.Sift(n_features=n).detect_and_compute(_image())
     assert len(kp_cut) == n
