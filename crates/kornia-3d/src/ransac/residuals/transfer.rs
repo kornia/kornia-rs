@@ -448,7 +448,7 @@ mod tests {
         assert!(r == 0.0 || r == f64::INFINITY, "{r}");
 
         // A cancelling w within 0.2 % of the cutoff: fused and unfused w land
-        // on opposite sides of it for roughly one case in six.
+        // on opposite sides of it for about one case in eight.
         let mut rng = Lcg(0x5EED);
         let (mut passed, mut failed) = (0, 0);
         for _ in 0..512 {

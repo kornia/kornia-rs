@@ -251,8 +251,9 @@ fn planar_scene(n: usize, inlier_ratio: f64) -> (Vec<Vec2F64>, Vec<Vec2F64>, Vec
 }
 
 /// Engine paths the groups above do not reach: generic F7 with LO and with
-/// SPRT, generic H, and the dedicated E5 and H presets. Fixed budgets, so the
-/// timings compare scoring work rather than stopping luck.
+/// SPRT, generic H, and the dedicated E5 and H presets. The F7 cases run their
+/// full 1000 draws; H and E5 stop adaptively, with the same seeds on every
+/// revision.
 fn bench_engine_paths(c: &mut Criterion) {
     let mut group = c.benchmark_group("ransac_engine_paths");
     let (a, b, matches) = scene(500, 0.5);

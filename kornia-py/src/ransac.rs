@@ -212,11 +212,12 @@ impl EngineOptions {
 ///     use_sprt: reject bad hypotheses early with Wald's SPRT. It can also
 ///         reject good ones: see `sprt_epsilon`.
 ///     sprt_epsilon: the inlier ratio SPRT assumes until it has a model to
-///         measure one from, in (0, 1); capped at 0.3. A value above the
-///         true ratio rejects good hypotheses too (with the default, once
-///         fewer than about 15% of matches are inliers). At or below 0.05,
-///         the chance that a bad model matches a point, SPRT rejects nothing
-///         until then.
+///         measure one from, in (0, 1); capped at 0.3. A value well above
+///         the true ratio (with the default, once fewer than about 15% of
+///         matches are inliers) makes SPRT reject good hypotheses too,
+///         often every one, and the result then has no model. At or below
+///         0.05, the chance that a bad model matches a point, SPRT rejects
+///         nothing until then.
 ///     sprt_delta: SPRT's Type I error probability α (the probability of
 ///         rejecting a good model), in (0, 1), as in
 ///         `k3d.solve_pnp_ransac`. It sets Wald's decision threshold

@@ -48,6 +48,10 @@ impl Estimator for EssentialEstimator {
         out.extend(candidates);
     }
 
+    // No `residual_batch`: E scores through the trait's default loop over
+    // this pointwise residual, as on `main`. The shared SIMD Sampson kernel
+    // would fit, but adding it is a performance change with its own
+    // benchmark.
     #[inline]
     fn residual(&self, model: &Self::Model, sample: &Self::Sample) -> f64 {
         sampson::sampson(&coeffs(model), sample.x1, sample.x2)
