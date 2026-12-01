@@ -26,8 +26,8 @@ dispatch, cross-architecture coverage, or measurements.
 - Test cross-arch with qemu/binfmt as described in SIMD.md or
   `pixi run rust-cross-test-aarch64`. Use qemu for correctness and dispatch,
   then collect performance numbers on native hardware.
-- Benchmark algorithm, allocation, dispatch, synchronization, or data-movement
-  changes before and after. Use several rounds and report the native result.
+- Benchmark every kernel change before and after on native hardware with
+  `cargo bench` (best-of-N rounds). Report the numbers in the PR.
   iai-callgrind runner version must exactly match the `iai-callgrind`
   dev-dependency version.
 - Avoid allocations in hot paths; mind rayon row chunking.

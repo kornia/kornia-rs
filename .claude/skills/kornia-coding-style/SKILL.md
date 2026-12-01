@@ -23,5 +23,6 @@ Run formatting and clippy appropriate to the changed crate before committing.
   of one value and collections for zero-or-more results.
 - Borrow rather than clone, use preallocated outputs in hot paths, and reuse
   existing helpers after searching the owning crate.
+- Keep new dependencies minimal and consider their build time and binary size.
 - Match on enums for closed alternatives.
 - Keep tests focused and deterministic in `#[cfg(test)]` modules.

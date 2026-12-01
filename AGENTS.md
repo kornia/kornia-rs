@@ -104,12 +104,13 @@ kornia-cpp/         ← C++ bindings
 | `gstreamer` | GStreamer video | — |
 | `v4l` | Video4Linux camera | Requires `clang` |
 | `cuda` | CUDA for VLM + kornia-3d (stereo rectifier, via imgproc remap; depth projector) | In a checkout, `cargo run -p kornia-oxide-kernels --example build_ptx` builds the cuda-oxide PTX; without it the build warns and those kernels run their NVRTC fallback (`docs/cuda-oxide.md`) |
+| `opencv_bench` | OpenCV comparison benchmarks in `kornia-imgproc` | Enabled explicitly for those benchmarks. CI lint runs without it. |
 | `ci` | All CI-compatible features | Excludes `cuda` |
 | `serde`, `bincode`, `arrow` | Serialization formats | — |
 
 ### Key Patterns
 
-- **Image type**: `Image<T, C>` — `T` is pixel type (`u8`, `f32`), `C` is channel count (`1`, `3`)
+- **Image type**: `Image<T, C>` — `T` is pixel type (`u8`, `f32`), `C` is channel count (`1`, `3`). Allocation and memory domain are runtime state.
 - **Operations**: Many `imgproc` functions take `&source` and `&mut destination` (pre-allocated output)
 - **I/O**: `kornia::io::functional` provides top-level read/write functions
 - **Naming convention**: use `<output>_from_<input>` — `gray_from_rgb`, `rgb_from_gray`, `bgr_from_rgb`. Never `rgb_to_gray` or `gray_to_rgb`. The output type comes first.

@@ -1,6 +1,6 @@
 ---
 name: kornia-api-flavor
-description: Use before designing a public function, trait, configuration struct, or binding in kornia-rs. Covers established API shapes and compatibility.
+description: Use before designing a new public function, trait, config struct or binding in kornia-rs — shapes of signatures (pre-allocated &mut dst, generic Image<T, C>, sealed-trait dtype dispatch, fallible constructors, shared layout structs). Read before sketching any new public API.
 ---
 
 # kornia-rs API flavor
