@@ -62,46 +62,6 @@ pub enum VideoSamplingMethod {
     Indices(Vec<usize>),
 }
 
-/// Estimate missing timestamps relative to the most recent observed PTS.
-#[cfg(feature = "gstreamer")]
-fn frame_position_ns(
-    pts: Option<std::time::Duration>,
-    frame_idx: usize,
-    last_pts: &mut Option<(usize, u64)>,
-    negotiated_fps: impl FnOnce() -> Option<f64>,
-) -> u64 {
-    if let Some(pts) = pts {
-        let position = pts.as_nanos() as u64;
-        *last_pts = Some((frame_idx, position));
-        return position;
-    }
-
-    let (anchor_idx, anchor_position) = last_pts.unwrap_or((0, 0));
-    let fps = negotiated_fps().filter(|fps| *fps > 0.0).unwrap_or(30.0);
-    let elapsed = ((frame_idx - anchor_idx) as f64 * 1_000_000_000.0 / fps) as u64;
-    anchor_position.saturating_add(elapsed)
-}
-
-/// Start the schedule at the first frame position, which may be estimated.
-/// After a gap, skip scheduled slots that have already elapsed.
-#[cfg(feature = "gstreamer")]
-fn take_fps_frame(position_ns: u64, next_slot: &mut Option<u128>, fps: usize) -> bool {
-    if fps == 0 {
-        return true;
-    }
-    // Scale timestamps so each slot is exactly one billion units, even at fractional periods.
-    const SLOT: u128 = 1_000_000_000;
-    let scaled_position = u128::from(position_ns) * fps as u128;
-    let threshold = next_slot.get_or_insert(scaled_position);
-    // Include fractional slots that floor to this nanosecond.
-    let position = scaled_position + fps as u128 - 1;
-    if position < *threshold {
-        return false;
-    }
-    *threshold += ((position - *threshold) / SLOT + 1) * SLOT;
-    true
-}
-
 #[cfg(not(feature = "gstreamer"))]
 #[allow(dead_code)]
 /// Fallback that panics when the `gstreamer` feature is disabled.
@@ -115,9 +75,8 @@ pub fn from_video_path<P: AsRef<std::path::Path>>(
 #[cfg(feature = "gstreamer")]
 /// Loads a video file and samples frames according to `sampling`.
 ///
-/// Returned timestamps are whole seconds on the frame PTS timeline, truncated from
-/// nanoseconds. Missing PTS values are estimated from the latest observed PTS and
-/// frame rate (30 FPS if unknown). Before any PTS is observed, estimates start at zero.
+/// Returned timestamps are whole seconds from frame PTS, with an index-based
+/// estimate at the negotiated rate (or 30 FPS) when PTS is missing.
 ///
 /// # Arguments
 ///
@@ -160,13 +119,20 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
     let mut frames = Vec::new();
     let mut frame_pts = Vec::new();
     let mut frame_idx = 0;
-    let mut last_pts = None;
     let mut indices_set = std::collections::HashSet::new();
-    let mut fps_next_time = None;
+    let mut fps_next_time = 0.0;
+    let mut fps_interval = 0.0;
 
     // Precompute for Indices
     if let VideoSamplingMethod::Indices(ref idxs) = sampling {
         indices_set = idxs.iter().cloned().collect();
+    }
+
+    // For Fps sampling, calculate interval
+    if let VideoSamplingMethod::Fps(user_fps) = sampling {
+        if user_fps > 0 {
+            fps_interval = 1.0 / (user_fps as f64);
+        }
     }
 
     // Always collect all frames for Uniform, otherwise sample as we go
@@ -182,7 +148,7 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
                 use kornia_image::Image;
 
                 if fps.is_none() {
-                    fps = video_reader.get_fps();
+                    fps = video_reader.get_fps().filter(|fps| *fps > 0.0);
                 }
 
                 // Convert kornia_image::allocator::host_alloc() image to target allocator
@@ -192,8 +158,10 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
                 let img = Image::<u8, 3>::from_size_slice(size, gst_data)
                     .map_err(VideoError::KorniaImage)?;
 
-                let current_pos =
-                    frame_position_ns(pts, frame_idx, &mut last_pts, || video_reader.get_fps());
+                let current_pos = pts.map_or_else(
+                    || (frame_idx as f64 * 1_000_000_000.0 / fps.unwrap_or(30.0)) as u64,
+                    |pts| pts.as_nanos() as u64,
+                );
 
                 if collect_all {
                     all_frames.push(img);
@@ -206,8 +174,16 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
                 } else {
                     let mut take = false;
                     match &sampling {
-                        VideoSamplingMethod::Fps(fps) => {
-                            take = take_fps_frame(current_pos, &mut fps_next_time, *fps);
+                        VideoSamplingMethod::Fps(_) => {
+                            if fps_interval == 0.0 {
+                                take = true;
+                            } else {
+                                let current_time = current_pos as f64 / 1_000_000_000.0;
+                                if current_time >= fps_next_time {
+                                    take = true;
+                                    fps_next_time += fps_interval;
+                                }
+                            }
                         }
                         VideoSamplingMethod::FirstN(n) => {
                             if frames.len() < *n && frames.len() < N {
@@ -215,7 +191,9 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
                             }
                         }
                         VideoSamplingMethod::Indices(_) => {
-                            take = indices_set.contains(&frame_idx);
+                            if indices_set.contains(&frame_idx) {
+                                take = true;
+                            }
                         }
                         _ => {}
                     }
@@ -365,99 +343,4 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
         video_sample.add_frame(frame, timestamp);
     }
     Ok(video_sample)
-}
-
-#[cfg(all(test, feature = "gstreamer"))]
-mod tests {
-    use super::{frame_position_ns, take_fps_frame};
-    use std::time::Duration;
-
-    #[test]
-    fn fps_sampling_keeps_missing_pts_on_the_observed_timeline() {
-        let mut last_pts = None;
-        let mut next_time = None;
-        let selected: Vec<_> = (0..=60)
-            .filter_map(|index| {
-                let pts = match index {
-                    0 => Some(Duration::from_secs(10)),
-                    30 => Some(Duration::from_millis(11_250)),
-                    _ => None,
-                };
-                let position = frame_position_ns(pts, index, &mut last_pts, || Some(30.0));
-                take_fps_frame(position, &mut next_time, 1).then_some((index, position))
-            })
-            .collect();
-        assert_eq!(
-            selected,
-            [
-                (0, 10_000_000_000),
-                (30, 11_250_000_000),
-                (53, 12_016_666_666)
-            ]
-        );
-    }
-
-    #[test]
-    fn fps_sampling_starts_at_first_pts() {
-        for origin in [0.0_f64, 10.0] {
-            let mut next_time = None;
-            let selected: Vec<f64> = [0.0, 0.033, 0.067, 0.1, 1.0, 1.033, 2.0]
-                .into_iter()
-                .map(|time| time + origin)
-                .filter(|time| take_fps_frame((*time * 1e9).round() as u64, &mut next_time, 1))
-                .collect();
-            assert_eq!(selected, [origin, origin + 1.0, origin + 2.0]);
-        }
-    }
-
-    #[test]
-    fn fps_sampling_skips_missed_slots_after_timestamp_gap() {
-        for times in [
-            [0.0_f64, 10.4, 10.433, 10.467, 10.999, 11.0, 12.0],
-            [10.0, 15.4, 15.433, 15.467, 15.999, 16.0, 17.0],
-        ] {
-            let mut next_time = None;
-            let selected: Vec<_> = times
-                .into_iter()
-                .filter(|time| take_fps_frame((*time * 1e9).round() as u64, &mut next_time, 1))
-                .collect();
-            assert_eq!(selected, [times[0], times[1], times[5], times[6]]);
-        }
-    }
-
-    #[test]
-    fn fps_sampling_keeps_floor_quantized_30_fps_frames() {
-        let mut next_slot = None;
-        for index in 0..90 {
-            let pts_ns = 42_000_001 + index * 1_000_000_000 / 30;
-            assert!(
-                take_fps_frame(pts_ns, &mut next_slot, 30),
-                "dropped frame {index} at {pts_ns} ns"
-            );
-        }
-    }
-
-    #[test]
-    fn fps_sampling_keeps_exact_slots() {
-        let mut next_slot = None;
-        let selected: Vec<_> = [
-            100_000_000,
-            299_999_999,
-            300_000_000,
-            300_000_001,
-            500_000_000,
-        ]
-        .into_iter()
-        .filter(|&ns| take_fps_frame(ns, &mut next_slot, 5))
-        .collect();
-        assert_eq!(selected, [100_000_000, 300_000_000, 500_000_000]);
-    }
-
-    #[test]
-    fn zero_fps_interval_keeps_every_frame() {
-        let mut next_time = None;
-        for time in [10.0, 10.033, 10.067] {
-            assert!(take_fps_frame((time * 1e9) as u64, &mut next_time, 0));
-        }
-    }
 }
