@@ -6,7 +6,10 @@
 //! two point layouts the callers keep ([`Points::Aos`] for the generic
 //! estimators' `Match2d2d` slices, [`Points::Soa`] for the two-view presets),
 //! and the epilogues those callers need. Scalar and SIMD results may differ
-//! by FMA rounding, nothing else.
+//! by FMA rounding, nothing else. H's degenerate guard tests a `w` that the
+//! scalar code rounds exactly as the SIMD kernel does, so every path makes
+//! the same guard decision (see [`transfer`]). Sampson's guard on its
+//! denominator does not have that property (see [`sampson`]).
 
 pub(crate) mod sampson;
 pub(crate) mod transfer;
@@ -147,9 +150,21 @@ pub(crate) fn split_xy(pts: &[Vec2F64]) -> (Vec<f64>, Vec<f64>) {
     pts.iter().map(|p| (p.x, p.y)).unzip()
 }
 
+// The AoS loads read each `Match2d2d` as `[x1.x, x1.y, x2.x, x2.y]`.
+// `Match2d2d` is `#[repr(C)]` but `Vec2F64` is not, so check both layouts.
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    const F: usize = size_of::<f64>();
+    assert!(size_of::<Vec2F64>() == 2 * F);
+    assert!(offset_of!(Vec2F64, x) == 0 && offset_of!(Vec2F64, y) == F);
+    assert!(size_of::<Match2d2d>() == 4 * F);
+    assert!(offset_of!(Match2d2d, x1) == 0 && offset_of!(Match2d2d, x2) == 2 * F);
+};
+
 /// Layout-erased view of [`Points`] for the SIMD loads. With `aos`, `ptr[0]`
-/// points at `len` consecutive `Match2d2d` (4 f64 each, `#[repr(C)]`);
-/// otherwise `ptr` holds the four coordinate slices of length `len`.
+/// points at `len` consecutive `Match2d2d`, each four f64 in the order
+/// `x1.x, x1.y, x2.x, x2.y` (checked at compile time above); otherwise `ptr`
+/// holds the four coordinate slices of length `len`.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 struct Raw {
@@ -174,8 +189,9 @@ mod neon {
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn load(p: &Raw, i: usize) -> [float64x2_t; 4] {
         // SAFETY: the caller guarantees two correspondences at `i`. AoS rows
-        // are 4 consecutive f64 (`#[repr(C)]` `Match2d2d`), which `vld4q_f64`
-        // de-interleaves; SoA slices are each read two lanes at `i`.
+        // are 4 consecutive f64 (layout asserted at compile time above),
+        // which `vld4q_f64` de-interleaves; SoA slices are each read two
+        // lanes at `i`.
         unsafe {
             if p.aos {
                 let v = vld4q_f64(p.ptr[0].add(4 * i));
@@ -210,7 +226,8 @@ mod avx2 {
     /// `(x1, y1, x2, y2)` of correspondences `i..i + 4`.
     ///
     /// # Safety
-    /// AVX2 is available, `i + 4 <= p.len`, and `p` was built from live slices.
+    /// AVX2 and FMA are available, `i + 4 <= p.len`, and `p` was built from
+    /// live slices.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn load(p: &Raw, i: usize) -> [__m256d; 4] {

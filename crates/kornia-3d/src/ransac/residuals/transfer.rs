@@ -5,6 +5,13 @@
 //! separately (isolated kernel microbenchmark, n = 300 and 1500). A point with
 //! `!(|w| > 1e-12)` (at or near the line at infinity, or NaN) has residual
 //! `+∞` and is never an inlier.
+//!
+//! `w` decides that guard, so the scalar code and this target's SIMD kernel
+//! round it the same way ([`homogeneous_w`]): with the NEON kernel's two
+//! fused multiply-adds on aarch64, where FMA is baseline, and with unfused
+//! products and sums elsewhere, which the AVX2 kernel mirrors. Rounding it
+//! differently lets a cancelling `w` land on opposite sides of `1e-12` in a
+//! SIMD lane and in the scalar code, which turns a residual of 0 into `+∞`.
 
 use kornia_algebra::Vec2F64;
 
@@ -16,7 +23,7 @@ use crate::ransac::Match2d2d;
 #[inline]
 pub(crate) fn transfer(h: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> f64 {
     let [h00, h01, h02, h10, h11, h12, h20, h21, h22] = *h;
-    let w = h20 * x1.x + h21 * x1.y + h22;
+    let w = homogeneous_w(h20, h21, h22, x1);
     // `>` is false for NaN, so a NaN `w` is degenerate too.
     if w.abs() > DEGENERATE_EPS {
         let iw = 1.0 / w;
@@ -26,6 +33,19 @@ pub(crate) fn transfer(h: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> f64 {
     } else {
         f64::INFINITY
     }
+}
+
+/// `h20·x + h21·y + h22`, rounded exactly as this target's SIMD kernel
+/// rounds it, so the scalar and SIMD guards decide alike.
+#[inline]
+fn homogeneous_w(h20: f64, h21: f64, h22: f64, x1: Vec2F64) -> f64 {
+    // `vfmaq_f64(vfmaq_f64(h22, x, h20), y, h21)` in `neon_transfer`.
+    #[cfg(target_arch = "aarch64")]
+    let w = h21.mul_add(x1.y, h20.mul_add(x1.x, h22));
+    // Unfused, in this order, in `avx2_transfer`.
+    #[cfg(not(target_arch = "aarch64"))]
+    let w = (h20 * x1.x + h21 * x1.y) + h22;
+    w
 }
 
 /// Writes the transfer error of every correspondence into `out`.
@@ -116,6 +136,8 @@ fn neon_transfer(
     let [x1, y1, x2, y2] = p;
     let mx = vfmaq_f64(vfmaq_f64(h[2], x1, h[0]), y1, h[1]);
     let my = vfmaq_f64(vfmaq_f64(h[5], x1, h[3]), y1, h[4]);
+    // Rounded as in `homogeneous_w`: the guard below must decide as it does
+    // in the scalar code.
     let w = vfmaq_f64(vfmaq_f64(h[8], x1, h[6]), y1, h[7]);
     let one = vdupq_n_f64(1.0);
     let ok = vcgtq_f64(vabsq_f64(w), vdupq_n_f64(DEGENERATE_EPS));
@@ -206,7 +228,12 @@ fn avx2_transfer(
     let [x1, y1, x2, y2] = p;
     let mx = _mm256_fmadd_pd(x1, h[0], _mm256_fmadd_pd(y1, h[1], h[2]));
     let my = _mm256_fmadd_pd(x1, h[3], _mm256_fmadd_pd(y1, h[4], h[5]));
-    let w = _mm256_fmadd_pd(x1, h[6], _mm256_fmadd_pd(y1, h[7], h[8]));
+    // Unfused, as in `homogeneous_w`: the guard below must decide as it does
+    // in the scalar code, which cannot assume FMA.
+    let w = _mm256_add_pd(
+        _mm256_add_pd(_mm256_mul_pd(h[6], x1), _mm256_mul_pd(h[7], y1)),
+        h[8],
+    );
     let one = _mm256_set1_pd(1.0);
     let abs = _mm256_andnot_pd(_mm256_set1_pd(-0.0), w);
     let ok = _mm256_cmp_pd::<_CMP_GT_OQ>(abs, _mm256_set1_pd(DEGENERATE_EPS));
@@ -374,6 +401,69 @@ mod tests {
                 assert!(!mask[k], "w = {}, t = {t}", ws[k]);
             }
         }
+    }
+
+    /// H with rows `[1, 0, -x]`, `[0, 1, -y]`, `[a, b, c]` maps `x1 = (x, y)`
+    /// to `(0, 0, w)`, so the residual of `(x1, 0)` is 0 when the `w` guard
+    /// passes and `+∞` when it fails.
+    fn null_mapping(x1: Vec2F64, a: f64, b: f64, c: f64) -> Coeffs {
+        [1.0, 0.0, -x1.x, 0.0, 1.0, -x1.y, a, b, c]
+    }
+
+    /// Scores `s` in every lane position and in the scalar tail (n = 1..=9)
+    /// and checks each result against the pointwise one; returns that.
+    fn assert_guard_agrees(h: &Coeffs, s: Match2d2d) -> f64 {
+        let expect = transfer(h, s.x1, s.x2);
+        for n in 1..=9 {
+            let m = vec![s; n];
+            let mut out = vec![-1.0; n];
+            residuals(h, &m, &mut out);
+            assert!(
+                out.iter().all(|r| r.to_bits() == expect.to_bits()),
+                "n = {n}: batch {out:?}, pointwise {expect}"
+            );
+            let [a, b, c, d] = soa_of(&m);
+            let mut mask = vec![!expect.is_finite(); n];
+            let (count, _) = score_inclusive(h, Soa::new(&a, &b, &c, &d), 4.0, &mut mask);
+            let want = if expect.is_finite() { n } else { 0 };
+            assert_eq!(count, want, "n = {n}");
+            assert!(mask.iter().all(|&k| k == expect.is_finite()), "n = {n}");
+        }
+        expect
+    }
+
+    #[test]
+    fn w_guard_decides_alike_in_lanes_tail_and_pointwise() {
+        // Unfused, w = 1.00009e-12 passes the guard; both fused orders the
+        // kernels used round it below 1e-12. The kernels used to fuse w
+        // while the scalar code did not, on both targets.
+        let x1 = Vec2F64::new(86.36308684516871, 1485.5786715997037);
+        let h = null_mapping(
+            x1,
+            0.00029438280412231316,
+            -0.007252570041482021,
+            10.748839560231529,
+        );
+        let r = assert_guard_agrees(&h, Match2d2d::new(x1, Vec2F64::ZERO));
+        assert!(r == 0.0 || r == f64::INFINITY, "{r}");
+
+        // A cancelling w within 0.2 % of the cutoff: fused and unfused w land
+        // on opposite sides of it for roughly one case in six.
+        let mut rng = Lcg(0x5EED);
+        let (mut passed, mut failed) = (0, 0);
+        for _ in 0..512 {
+            let x1 = Vec2F64::new(rng.next() * 2000.0, rng.next() * 2000.0);
+            let a = (rng.next() - 0.5) * 0.02;
+            let b = (rng.next() - 0.5) * 0.02;
+            let c = -(a * x1.x + b * x1.y) + DEGENERATE_EPS * (0.998 + 0.004 * rng.next());
+            let s = Match2d2d::new(x1, Vec2F64::ZERO);
+            if assert_guard_agrees(&null_mapping(x1, a, b, c), s).is_finite() {
+                passed += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        assert!(passed > 100 && failed > 100, "{passed} pass, {failed} fail");
     }
 
     #[test]

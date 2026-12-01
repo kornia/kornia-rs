@@ -4,6 +4,15 @@
 //! Every exact path and the support upper bound evaluate `(e², d)` with the
 //! same per-ISA core ([`neon_terms`], [`avx2_terms`]); the upper bound's
 //! `1 + 8ε` slack argument relies on that.
+//!
+//! Known limitation: the SIMD cores fuse the arithmetic behind `d` and the
+//! scalar [`terms`] does not, so a `d` within rounding of the `1e-12` guard
+//! can be degenerate in a SIMD lane and not in the scalar tail or the
+//! pointwise residual (`e²` against `e²/d`). That needs `‖(F x1)₁₂‖` and
+//! `‖(Fᵀ x2)₁₂‖` both below about `1e-6`: both points next to their
+//! epipoles. Rounding `d` identically, as [`super::transfer`] does for `w`,
+//! made F and E RANSAC 3–19 % slower on an Apple M1 (`bench_fundamental`;
+//! geomean 8 % over its 17 cases).
 
 use kornia_algebra::Vec2F64;
 
@@ -68,10 +77,12 @@ pub(crate) fn residuals(f: &Coeffs, samples: &[Match2d2d], out: &mut [f64]) {
 /// Counts correspondences with residual `< threshold` (strict), writing every
 /// residual into `out`.
 ///
-/// After every 128 correspondences, returns `None` once the count plus the
-/// unscored remainder is `<= prune_at`, so `Some(count)` implies
-/// `count > prune_at`. Non-finite residuals are never counted. Only the first
-/// `samples.len()` entries of `out` are touched; `None` if `out` is shorter.
+/// Before scoring and after every 128 correspondences, returns `None` once
+/// the count plus the unscored remainder is `<= prune_at`, so `Some(count)`
+/// implies `count > prune_at` (an empty `samples` gives `None`). Non-finite
+/// residuals are never counted. Only the first `samples.len()` entries of
+/// `out` are touched. Also `None`, with nothing written, if `out` is shorter
+/// than `samples`; callers size `out` first.
 pub(crate) fn count_below(
     f: &Coeffs,
     samples: &[Match2d2d],
@@ -80,7 +91,7 @@ pub(crate) fn count_below(
     prune_at: usize,
 ) -> Option<usize> {
     let n = samples.len();
-    if out.len() < n {
+    if out.len() < n || n <= prune_at {
         return None;
     }
     let mut count = 0usize;
@@ -94,8 +105,8 @@ pub(crate) fn count_below(
         }
         start = end;
     }
-    // Every chunk end checked `count + rest > prune_at`; only `n == 0`
-    // skips the loop.
+    // Every chunk end checked `count + rest > prune_at`, and `n > prune_at`
+    // means the loop ran.
     Some(count)
 }
 
@@ -142,6 +153,15 @@ pub(crate) fn score_inclusive_bounded(
 ) -> Option<(usize, f64)> {
     let n = pts.len().min(mask.len());
     let cutoff = inclusive_cutoff(thresh_sq);
+    // `possible` inliers with residual sum at least `sum` cannot win.
+    let beaten = |possible: usize, sum: f64| {
+        possible < best_count || (possible == best_count && sum >= best_sum)
+    };
+    // Checked before scoring too, so an empty or short candidate is pruned
+    // even when no chunk runs.
+    if beaten(n, 0.0) {
+        return None;
+    }
     let mut count = 0usize;
     let mut sum = 0.0f64;
     let mut start = 0usize;
@@ -155,8 +175,7 @@ pub(crate) fn score_inclusive_bounded(
             &mut count,
             &mut sum,
         );
-        let possible = count + (n - end);
-        if possible < best_count || (possible == best_count && sum >= best_sum) {
+        if beaten(count + (n - end), sum) {
             return None;
         }
         start = end;
@@ -784,6 +803,31 @@ pub(crate) mod tests {
         let mut mask = vec![true; 50];
         let _ = score_inclusive(&f, Soa::new(&a, &b, &c, &d), 4.0, &mut mask);
         assert!(mask[37..].iter().all(|&k| k));
+    }
+
+    #[test]
+    fn empty_or_short_candidates_are_pruned_before_scoring() {
+        let (f, m) = scene(10, 12);
+        let mut out = vec![-7.0; 10];
+        assert_eq!(count_below(&f, &[], &mut out, 4.0, 0), None);
+        assert_eq!(count_below(&f, &m, &mut out, 4.0, 10), None);
+        assert!(out.iter().all(|&r| r == -7.0));
+
+        let e: [f64; 0] = [];
+        let empty = Soa::new(&e, &e, &e, &e);
+        let bounded =
+            |best_count| score_inclusive_bounded(&f, empty, 4.0, &mut [], best_count, 1.0);
+        assert_eq!(bounded(1), None);
+        assert_eq!(bounded(0), Some((0, 0.0)));
+
+        let [a, b, c, d] = soa_of(&m);
+        let mut mask = vec![true; 10];
+        let pts = Soa::new(&a, &b, &c, &d);
+        assert_eq!(
+            score_inclusive_bounded(&f, pts, 4.0, &mut mask, 11, f64::MAX),
+            None
+        );
+        assert!(mask.iter().all(|&k| k), "no chunk should have been scored");
     }
 
     #[test]
