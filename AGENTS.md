@@ -15,7 +15,7 @@ relevant skill before starting a task; this is mandatory for contributors and
 agents.** `pixi run skills-check` (CI: `skills_check.yml`) validates their
 structure and the facts they restate (MSRV, pixi tasks, crates, publish set,
 cited paths); it cannot check that a skill was applied — review does that.
-`pixi run pr-check` is the pre-PR gate.
+Choose the pre-PR checks for your change in [kornia-workflow](.claude/skills/kornia-workflow/SKILL.md).
 
 | Skill | Read when |
 |---|---|
@@ -23,8 +23,8 @@ cited paths); it cannot check that a skill was applied — review does that.
 | `kornia-workflow` | before committing/PR; build, lint, test, PR rules |
 | `kornia-coding-style` | any Rust edit |
 | `kornia-api-flavor` | designing new public API |
-| `kornia-code-review` | mandatory self-review before every PR, in a fresh session; reviewing a PR: scope, copies, latency, benchmarks |
-| `kornia-curation` | changing a fact the guidance describes; editing skills |
+| `kornia-code-review` | independent self-review before every PR, or reviewing someone else’s PR |
+| `kornia-curation` | maintaining the skills, checker or review evals |
 | `kornia-simd` | SIMD / performance work in `kornia-imgproc` |
 | `kornia-bindings` | Python / C++ binding changes |
 | `release` | cutting a release |
@@ -82,9 +82,10 @@ kornia-cpp/         ← C++ bindings
 
 | Crate | Re-exported as | Purpose |
 |---|---|---|
+| `kornia` | umbrella crate | Re-exports core library modules |
 | `kornia-tensor` | `kornia::tensor` | N-dimensional tensor type |
 | `kornia-tensor-ops` | `kornia::tensor_ops` | Tensor operations |
-| `kornia-image` | `kornia::image` | Image type built on tensors (`Image<T, C, _>`) |
+| `kornia-image` | `kornia::image` | Image type built on tensors (`Image<T, C>`) |
 | `kornia-imgproc` | `kornia::imgproc` | Image processing (resize, color, filters) |
 | `kornia-io` | `kornia::io` | Image/video I/O (turbojpeg, gstreamer, v4l) |
 | `kornia-3d` | `kornia::k3d` | 3D vision (ICP, point clouds) |
@@ -108,12 +109,12 @@ kornia-cpp/         ← C++ bindings
 
 ### Key Patterns
 
-- **Image type**: `Image<T, C, Alloc>` — `T` is pixel type (`u8`, `f32`), `C` is channel count (`1`, `3`)
+- **Image type**: `Image<T, C>` — `T` is pixel type (`u8`, `f32`), `C` is channel count (`1`, `3`)
 - **Operations**: Many `imgproc` functions take `&source` and `&mut destination` (pre-allocated output)
 - **I/O**: `kornia::io::functional` provides top-level read/write functions
 - **Naming convention**: use `<output>_from_<input>` — `gray_from_rgb`, `rgb_from_gray`, `bgr_from_rgb`. Never `rgb_to_gray` or `gray_to_rgb`. The output type comes first.
 - **Module layout for SIMD ops**: when an op has multiple SIMD kernels (e.g. different per dtype), use a subdir with `mod.rs` (public Image API + sealed-trait dispatch) and `kernels.rs` (slice-level dispatch, NEON/AVX2/scalar). See `src/color/gray/` as the canonical example. Single-dtype ops can stay in a flat `.rs` file.
-- **Dtype dispatch**: use a sealed trait (e.g. `GrayFromRgb`) to route a single `fn gray_from_rgb<T: GrayFromRgb>` entry point to the right kernel at compile time. Explicit impls for each concrete type (`u8`, `f32`, `f64`); no blanket `impl<T: Float>` (conflicts without stable specialization). See `SIMD.md` for the full pattern.
+- **Dtype dispatch**: use a sealed trait (e.g. `GrayFromRgb`) to route a single `fn gray_from_rgb<T: GrayFromRgb>` entry point to the right kernel at compile time. Implement the trait for the dtypes the operation supports; no blanket `impl<T: Float>` (conflicts without stable specialization). See `SIMD.md` for the full pattern.
 
 ---
 
@@ -122,7 +123,7 @@ kornia-cpp/         ← C++ bindings
 ### General
 
 - Rust edition **2021**, MSRV **1.89**
-- Run `rustfmt` and `clippy` before every commit — **warnings are denied**
+- Run `rustfmt` and `clippy` before committing Rust changes — **warnings are denied**
 - Prefer **borrowing over cloning**, especially for images and tensors
 - No `unwrap()` or `expect()` in library code — always propagate errors with `?`
 - Tests live in `#[cfg(test)]` modules; run per-crate with `cargo test -p <crate>`
@@ -130,48 +131,10 @@ kornia-cpp/         ← C++ bindings
 
 ### Documentation
 
-Every public item **must** have a doc comment. Follow this structure:
-
-```rust
-/// One-line summary of what this does.
-///
-/// Longer explanation if needed — describe the algorithm, coordinate system,
-/// units, or any non-obvious behavior. Keep it factual, not conversational.
-///
-/// # Arguments
-///
-/// * `src` - Input image. Must be RGB with `u8` pixels.
-/// * `dst` - Pre-allocated output image. Must match `src` dimensions.
-///
-/// # Returns
-///
-/// `Ok(())` on success, or a [`KorniaError`] if dimensions mismatch.
-///
-/// # Errors
-///
-/// Returns [`KorniaError::InvalidChannels`] if `src` does not have 3 channels.
-/// Returns [`KorniaError::SizeMismatch`] if `src` and `dst` dimensions differ.
-///
-/// # Example
-///
-/// ```rust
-/// use kornia::image::Image;
-/// use kornia::imgproc;
-///
-/// let src = Image::<u8, 3>::new(...)?;
-/// let mut dst = Image::<u8, 1>::new(...)?;
-/// imgproc::color::rgb_to_grayscale(&src, &mut dst)?;
-/// ```
-pub fn rgb_to_grayscale(src: &Image<u8, 3>, dst: &mut Image<u8, 1>) -> Result<(), KorniaError> {
-    // ...
-}
-```
-
-**Rules:**
-- Document all `pub` functions, structs, enums, and traits — no exceptions
-- `# Arguments`, `# Returns`, and `# Errors` sections are **required** on all public functions
-- Include at least one `# Example` for non-trivial public APIs
-- Keep examples compilable (they run as doctests)
+Document every public item. Explain argument constraints and return values where
+the signature leaves room for ambiguity. Document failure conditions under
+`# Errors` for fallible operations and panic conditions under `# Panics`
+where applicable. Include a compilable example for non-trivial APIs.
 
 ### Safety
 
@@ -223,16 +186,9 @@ Err(KorniaError::SizeMismatch {
 ### Pull Requests
 
 1. **Keep PRs small and in scope** — one concern per PR, only what the linked issue asks. Out-of-scope hunks are a blocking review finding (`kornia-code-review`).
-2. **Test locally first** — `pixi run pr-check` must pass, plus:
-
-   ```bash
-   pixi run py-test     # Python binding tests (if py code changed)
-   pixi run cpp-test    # C++ binding tests (if C++ code changed)
-   ```
+2. **Test and review the change.** Choose checks from [kornia-workflow](.claude/skills/kornia-workflow/SKILL.md) and follow [kornia-code-review](.claude/skills/kornia-code-review/SKILL.md) before opening the PR.
 
    Agents posting comments or reviews for someone end them with `Posted on behalf of @<handle> by <Agent> (<actual model>).`
-
-   Then self-review in a fresh session or a subagent with no authoring context (not a fork) with `kornia-code-review` and paste its output in the PR's Self-review section (required; the PR check fails without it).
 
 3. **Update documentation** — any new or changed public API must have updated doc comments. New features need an entry in the relevant crate's `README.md` or module-level doc.
 
@@ -260,9 +216,8 @@ Follow [Conventional Commits](https://www.conventionalcommits.org)
 
 ## Quick Reference Checklist (before every PR)
 
-- [ ] `pixi run rust-lint` passes with zero warnings
-- [ ] `pixi run rust-test` passes
-- [ ] All new/changed `pub` items have complete doc comments (args, errors, panics, example)
+- [ ] The checks selected using `kornia-workflow` pass
+- [ ] All new/changed `pub` items have doc comments covering the applicable inputs, results and failure modes
 - [ ] Every `unsafe` block has a `// SAFETY:` comment
 - [ ] No `unwrap()`/`expect()` added to library code
 - [ ] New functionality has unit tests; bug fixes have regression tests

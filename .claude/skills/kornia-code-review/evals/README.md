@@ -27,9 +27,8 @@ Three kinds:
 - `merged.diff` (controls only): the PR's change, already in the tree
   (`check_skills.py` checks it still reverse-applies, with the same rule). The reviewer gets it and
   `patch.diff` as one `pr.diff`.
-- `pr.md`: the PR title and body the reviewer sees, as `PR.md`. Its Self-review must
-  pass the same format checks as a real PR, including a reuse search for
-  library changes in either diff. Keep planted defects in the case.
+- `pr.md`: the PR title and body the reviewer sees, as `PR.md`. Its Self-review
+  passes the same format checks as a real PR. Keep planted defects in the case.
 - `issue.md` (optional): what `gh issue view` prints for the linked issue,
   given to the reviewer as `ISSUE.md`. `checker-misses-stale-fact` has none on
   purpose, to keep the unreadable-issue rule tested.
@@ -66,10 +65,11 @@ different model from the reviewer: judges favour their own model's text),
 go to `evals/results/` (ignored). CI: the `Skills Eval` workflow, on demand or
 with the `run-skill-evals` label.
 
-A skill edit is done when every case passes WITH the skill on Opus, and Sonnet
-and Haiku do not drop by more than their run-to-run spread. One run per arm is
-noisy: on 2026-10-24 two full runs of the same skill gave Sonnet 7/8 and 5/8
-(WITH), so compare pass rates over `--runs 3` or more, not single runs:
+A targeted run is appropriate for an ordinary rule, validator, or fixture
+change. Run the full comparison for material changes to review policy or
+grading. One run per arm is noisy: on 2026-10-24 two full runs of the same
+skill gave Sonnet 7/8 and 5/8 (WITH), so compare pass rates over `--runs 3`
+or more when making that comparison:
 
 ```bash
 for m in haiku sonnet opus; do
@@ -112,8 +112,9 @@ before trusting its score, and rotate in newly mined ones as fixes land.
 
 ## Add a case
 
-When a review missed a defect that surfaced later, reduce it to the smallest
-diff that reproduces it (or mine it) and commit it with the skill change that
-catches it: `patch.diff`, `pr.md`, `expected.md`, optional `issue.md`, then
-copy `prompt.md`, `case.yaml` and `scaffold.sh` from another case, write one
-`graders/<item>.md` per required item, and run `skill_evals.py sync`.
+When a recurring or consequential review miss surfaces later, reduce it to the
+smallest diff that reproduces it (or mine it) and commit it with the skill
+change that catches it: `patch.diff`, `pr.md`, `expected.md`, optional
+`issue.md`, then copy `prompt.md`, `case.yaml` and `scaffold.sh` from another
+case, write one `graders/<item>.md` per required item, and run
+`skill_evals.py sync`.

@@ -219,15 +219,11 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 
 ## Development Workflow
 
-0. **Read the Skills First**: Project skills in [`.claude/skills/`](.claude/skills) (architecture, workflow, coding style, API design, code review, curation, SIMD, bindings) are mandatory reading for contributors and AI agents. Start with `kornia-arch` and `kornia-workflow`; see [AGENTS.md](AGENTS.md#required-skills). `skills_check.yml` checks their structure and the facts they restate; it does not check that they were applied.
+0. **Read the relevant skills.** [AGENTS.md](AGENTS.md#required-skills) maps tasks to skills. Contributors working on the guidance itself use `kornia-curation`.
 
 1. **Keep PRs Focused**: Each PR should address a single concern. If you're working on multiple features, create separate PRs for each.
 
-2. **Test Locally First**: Always run all relevant tests locally before submitting (see [Pull Request](#pull-request) for requirements):
-   ```bash
-   pixi run pr-check     # Gate: skills + fmt-check + clippy + check + tests
-   ```
-   Then run the `kornia-code-review` skill on your diff (`git diff main...HEAD`) in a fresh session or a subagent with no authoring context (not a fork) and paste its output in the PR's **Self-review** section (required: the PR check fails without it). Reviewers may ask you about specific lines.
+2. **Test locally and review the diff.** Choose checks using [kornia-workflow](.claude/skills/kornia-workflow/SKILL.md). Follow [kornia-code-review](.claude/skills/kornia-code-review/SKILL.md) and include its result in the PR’s **Self-review** section.
 
 3. **Add a Changelog Fragment**: For a user-visible change, add `changelog.d/<PR>.<type>.md` (`breaking`, `added`, `perf`, `fixed`) as described in [`changelog.d/README.md`](changelog.d/README.md). Do not edit `CHANGELOG.md`; releases assemble it. Internal-only PRs say so and get the `no-changelog` label.
 
@@ -323,11 +319,11 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 1. **Open or find an issue**: Every PR links an issue. If none exists, open one with the bug report or feature request template.
 2. **Say you are working on it**: Comment on the issue so others do not duplicate the work. You do not need to wait for approval or assignment; maintainers may still close a PR that does not fit the project's direction.
 
-The automated PR validation checks that an issue is linked and that the Self-review is a real `kornia-code-review` run, but it cannot check that the run was in a fresh session; reviewers do.
+PR validation checks the issue reference and the format of the Self-review. Reviewers assess the evidence.
 
 **Requirements:**
 - Link PR to an issue (use "Closes #123" or "Fixes #123")
-- Pass all local tests before submission
+- Run the checks for the affected code or documentation before submission
 - For first time contributors, provide proof of local test execution in the PR description
 - **AI Policy Compliance**: Must comply with [AI_POLICY.md](AI_POLICY.md). This includes:
   - Using existing `kornia-rs` utilities instead of reinventing
@@ -359,10 +355,7 @@ Fix any failing checks before your PR will be considered.
 
 - Create feature branches from `main` and open PRs against `main`.
 - Keep PRs focused and small when possible (see [Best Practices](#best-practices)); include tests and documentation updates.
-- Ensure all local checks pass before pushing:
-  - `pre-commit run -a`
-  - `pixi run rust-lint`
-  - `pixi run rust-test` (and `pixi run test-all` for all features if relevant)
+- Run the applicable checks in [kornia-workflow](.claude/skills/kornia-workflow/SKILL.md) before pushing.
 - Commit style: conventional commits are recommended (e.g., `feat:`, `fix:`, `docs:`). This helps with changelog and release notes.
 
 ## Cross-compilation

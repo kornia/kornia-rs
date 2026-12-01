@@ -15,23 +15,20 @@ For internal changes without a fragment, say so and ask for the no-changelog lab
 Say what failed or was not run. Perf-sensitive change: before/after `cargo bench` numbers. -->
 
 ```text
-$ pixi run pr-check
+$ <command run>
+<result>
 ```
 
 ## Self-review (required)
 
 <!-- Run the kornia-code-review skill from .claude/skills on `git diff main...HEAD`
-in a fresh session, or in a subagent with no authoring context (not a fork), e.g.
-tell your agent: "in a fresh session, self-review my diff with
-.claude/skills/kornia-code-review for issue #<n>",
-fix what it finds, and paste its final output here. The PR check fails while this
-section has no verdict. -->
+in a fresh session, or in a subagent with no authoring context. Fix what it
+finds, then paste its final output and evidence here. The PR check requires a
+verdict and at least one `[measured]` or `[inferred]` line. -->
 ```text
 Verdict:
 
-Reuse searches: (library code only)
-
-Skill gaps:
+path:line — severity — problem — fix — [measured|inferred]
 ```
 
 ## AI usage disclosure

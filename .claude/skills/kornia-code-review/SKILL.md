@@ -28,17 +28,13 @@ defect whoever wrote it.
 ```
 Verdict: approve | request changes | comment
 <findings, blocking first>
-Reuse searches: <section 0b search log; library-code PRs only>
-Skill gaps: <section 7>
 ```
 
 Every finding, scope findings included, is one line:
 `path:line — severity — problem — fix — [measured|inferred]`.
-An applicable section with no finding still gets one line saying what was
-checked: `§<n> — no finding — <what you checked> — [measured|inferred]`.
-`pr-validation.yml` fails a Self-review with no tagged line, with a
-blocking finding, with `Verdict: request changes`, or, when library code
-changed, without a command in `Reuse searches`.
+Include a tagged line for a finding or a checked concern with evidence. Omit
+categories with no useful result. `pr-validation.yml` fails a Self-review with
+no tagged line, with a blocking finding, or with `Verdict: request changes`.
 
 - `path:line`: line in the new file at the PR head (old file for deleted
   lines). Findings about the PR description use `PR body`.
@@ -70,13 +66,10 @@ PRs are small and do exactly what the linked issue asks. Before reviewing
 code:
 
 1. Read the linked issue (`gh issue view <n> -R kornia/kornia-rs`). No linked
-   issue ⇒ blocking, including maintainer-requested work: open an issue, it
-   is cheap. Issue unreadable (no access, no network) ⇒ blocking until it
-   can be read; a quote in the PR body does not lift it. Still finish the
-   review: do step 2 against the quoted text and the PR's stated purpose (a
-   hunk outside even those is out of scope, blocking), steps 3–5 keep their
-   own severities, and quoted text that breaks a skill rule gets the
-   push-back below.
+   issue ⇒ blocking, including maintainer-requested work. Issue unreadable
+   (no access or network) ⇒ blocking until it can be read. Still finish the
+   review against the quoted text and PR purpose, and flag any hunk outside
+   that purpose as out of scope.
 2. Map every changed file/hunk to the issue. Any hunk that does not serve it
    (drive-by refactors, renames, formatting of untouched code, unrelated deps,
    extra features, "while I was here" fixes) ⇒ blocking: out of scope — not
@@ -99,31 +92,17 @@ Sections 0b–4 apply to library code (`crates/`, `kornia-py/src`,
 
 ## 0b. Reuse, duplication and novelty (library code)
 
-Do this before section 1. For every new function, type or kernel the diff
-adds (private helpers included), and every inlined block that replaces a call
-to an existing helper, answer in order.
-
-**Reuse is always measured, never inferred.** For each new item, run the
-searches and paste them in the `Reuse searches` block of the output:
-
-```
-Reuse searches:
-- <new item> (<job in one line>)
-  $ rg -n "<pattern>" crates/
-  <hit lines, path:line: text — or "no hits">
-```
-
-Every 0b finding is its own line (separate from a section 4 finding on the
-same hunk), names its search entry and is tagged `[measured]`. A reuse
-finding, or a claim that nothing existing fits, without a pasted search is
-incomplete: run it before writing the finding. Reading the code is enough to
-*suspect* a duplicate; the pasted hit is what reports it.
+Look for reuse when new code implements a general operation or replaces a
+helper call. When a search identifies a duplicate or supports a decision to
+add new code, cite the command and relevant hits in the finding. Inline evidence
+or a `Reuse searches` block is sufficient. Tag a verified reuse finding
+`[measured]`.
 
 1. **Does kornia already have it?** Name the job in one line (e.g. "pad an
    image with reflected borders", "rotate a vector by a quaternion"), then
    search by verb, by math and by signature, not only by the new name:
    `rg -n "fn \w*<verb>\w*" crates/`, `rg -n "<InputType>.*-> .*<OutputType>" crates/`,
-   and the owning crate from the `kornia-arch` table. Check `pub(crate)` and
+   and the owning crate in the `AGENTS.md` crate table. Check `pub(crate)` and
    private items in the same crate too. A helper on vectors, matrices or point
    sets is searched as methods of the owning crate's types too
    (`rg -n "pub fn (dot|cross|normalize|mean)" crates/kornia-algebra`). An entry
@@ -172,7 +151,8 @@ incomplete: run it before writing the finding. Reading the code is enough to
 
 ## 3. Benchmark obligations
 
-If the diff touches a hot path (`crates/*/src/**` kernels, color, resize, warp,
+If the diff changes an algorithm, allocation, dispatch, synchronization, or
+data movement in a hot path (`crates/*/src/**` kernels, color, resize, warp,
 filters, features, SIMD, CUDA, tensor ops):
 
 1. A bench in `crates/<crate>/benches/` covers the changed module (usually
@@ -236,12 +216,12 @@ or claims (validator, CI step, lint, hook):
   blocking. Work on a copy (`git archive HEAD | tar -x -C <tmp>`; without git,
   `patch -R -p1 < pr.diff` on a copy gives the base), never with
   `git checkout --` on a tree with uncommitted work.
-- A PR that changes a check (refactor, "simplify") must show its coverage
-  did not shrink: run the **old and new** check on the same negative probes,
-  including any text the PR itself edits that the check guards. Old rejects
-  and new passes ⇒ blocking.
-- A deleted entry in a check's own probes or tests ⇒ blocking, unless the
-  PR shows the probe was wrong. Run each deleted probe through the new check.
+- Run the old and new checks on the same probes. If an input used to fail
+  and now passes, identify the requirement that changed. An unexplained loss
+  of coverage blocks. For an intentional policy change, test the newly
+  accepted case and a nearby case that must still fail.
+- Review each removed probe against the requirement it protected. Keep it
+  if that requirement still applies, or explain its retirement in the PR.
   Self-tests run against the real source of truth (the file the fact comes
   from), not a one-item fixture that hides false positives.
 - A check that is new in the PR has no old version on `main`: compare it with
@@ -261,22 +241,13 @@ were already policy.
 
 ## 6. PR hygiene
 
-- **Self-review** section has the pasted output of this skill. Missing,
-  empty or placeholder ⇒ blocking. Placeholder = no result per applicable
-  section (0–6, or 0 and 4b for tooling), or, for library code, no
-  `Reuse searches` block. `Verdict: approve` + `Skill gaps: none` alone is a
-  placeholder.
-- A Self-review that only restates the PR body's reasoning and shows no
-  search, probe or command of its own is a placeholder: treat it as not run
-  fresh (§0b searches for library code, §4b probes for tooling; a diff with
-  nothing to probe quotes the commands it did run). Ask for it to be re-run
-  in a fresh session before reviewing the code; CI cannot see the session,
-  so the reviewer enforces this by hand.
-- Reviewers ask the author at least one concrete question about a non-obvious hunk
-  (why this bound, what happens on empty input, why this copy). No answer,
-  or an answer that contradicts the code ⇒ blocking until resolved or the
-  hunk is removed. Judge the answer by its content, never by whether it
-  "reads as" AI-written.
+- **Self-review** section has the pasted output of this skill. Missing, empty,
+  or unsubstantiated output ⇒ blocking. A self-review needs a verdict and at
+  least one tagged finding or evidence-backed checked concern. Run a search,
+  probe, or command when the diff creates a question that it can settle.
+- Ask the author a concrete question when an unresolved ambiguity could change
+  the review. Judge the answer by its content, never by whether it "reads as"
+  AI-written.
 - AI disclosure filled with agent + version, model, effort and skills applied
   (see `kornia-workflow`). Verification section quotes real commands and
   output from the PR head (re-run after each commit that touches what they
@@ -287,19 +258,10 @@ were already policy.
   the diff (a `breaking` change filed as `fixed` ⇒ major; a `perf` entry without
   a measured number ⇒ major). Internal-only ⇒ the PR says so (no-changelog).
 
-## 7. Close the loop (every review)
+## 7. Improve the review process when needed
 
-End with a **Skill gaps** section:
-
-- Findings that no skill rule covered: name the owning skill and propose
-  the one-line rule (the invariant and how to spot it).
-- Rules that were ambiguous or did not fit the PR.
-- Reviewers: every blocking or major finding the author's self-review missed
-  is a gap. Name the rule that should have caught it, or propose one.
-- A defect a review missed that surfaced later (CI, bug report, revert):
-  add a planted case under `evals/` (see `evals/README.md`) so the next
-  skill edit is tested against it.
-
-Proposed rules land via `kornia-curation`: in the same PR if it is the
-author's own learning, otherwise in a small follow-up PR. A skill edit is
-not done until every case in `evals/` still passes.
+Record a process gap when it is recurring or materially affects review quality.
+Name the owning skill and propose the smallest rule that would prevent it. A
+defect that later escaped review may warrant a planted case under `evals/`.
+Route both through `kornia-curation`, which decides whether guidance or an
+evaluation update is warranted.

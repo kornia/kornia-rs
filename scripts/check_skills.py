@@ -8,7 +8,7 @@ AGENTS.md references them; cited repo paths exist.
 Facts (restated facts must match their source of truth, see kornia-curation):
 MSRV (skills, AGENTS.md, CONTRIBUTING.md, copilot instructions) == root
 Cargo.toml `rust-version`; every `pixi run <task>` exists in
-pixi.toml; the kornia-arch crate table matches crates/*; no skill names a crate
+pixi.toml; the AGENTS.md crate table matches crates/*; no skill names a crate
 from PUBLISH_ORDER in scripts/release_rust.sh as excluded from publishing;
 review eval cases (`<skill>/evals/<case>/`) are complete, runnable by
 `claude plugin eval`, and their patch applies; no eval key names a
@@ -21,7 +21,7 @@ makes every stale case an error, =0 a warning.
 The publish check first runs on PUBLISH_PROBES; a change that stops it rejecting
 one fails here, not silently.
 
-The listed docs that name the self-review step must require a fresh session.
+The review skill must require a fresh session for self-review.
 
 This cannot check that guidance is complete or that it was applied.
 """
@@ -53,53 +53,7 @@ REQUIRED = [
 ]
 PATH_REF = r"`((?:crates|scripts|kornia-py|kornia-cpp|docs|\.github)/[A-Za-z0-9_./-]+)`"
 
-# Hand-maintained list: every listed doc that names the self-review step must say
-# it runs in a fresh session. The rule lives in kornia-code-review; the others are
-# one-clause summaries that would otherwise drift back to the same-session pattern.
 SELF_REVIEW_SKILL = ".claude/skills/kornia-code-review/SKILL.md"
-SELF_REVIEW_DOCS = (
-    "AGENTS.md",
-    "CLAUDE.md",
-    "CONTRIBUTING.md",
-    "README.md",
-    ".github/copilot-instructions.md",
-    ".github/pull_request_template.md",
-    ".github/workflows/pr-validation.yml",
-    ".github/workflows/issue-triage.yml",
-    ".github/ISSUE_TEMPLATE/bug-report.yml",
-    ".github/ISSUE_TEMPLATE/feature-request.yml",
-    ".claude/skills/kornia-workflow/SKILL.md",
-)
-
-
-def missing_fresh_session(text: str, per_line: bool = False) -> bool:
-    """Return True when any one mention of the self-review step lacks a fresh session.
-
-    A mention is a paragraph, list item, table row or sentence (a line when
-    `per_line`) that names `kornia-code-review` together with a self-review, or
-    says to run or paste it.
-    An instruction may put the qualifier in the sentence that follows it; a
-    qualifier in the *previous* sentence does not count, so a stale second
-    instruction is caught even when the first names the phrase.
-    This only checks the phrase is present; it does not read negations.
-    """
-    split = r"\n" if per_line else r"\n\s*\n|\n(?=\s*(?:[-*|]|\d+\.)\s)"
-    verdict = re.compile(r"self[- ]?review|\b(?:runs?|pastes?|uses?)(?: the)?(?: skill)?(?: in)? `?(?:\.claude/skills/)?kornia-code-review", re.I)
-    fresh = re.compile(r"fresh[- ]session", re.I)
-    for block in re.split(split, text):
-        flat = " ".join(block.split())
-        if "kornia-code-review" in flat and verdict.search(flat) and not fresh.search(flat):
-            return True  # the mention spans sentences and the block never says it
-        units = re.split(r"(?<=[.!?])\s+", block)
-        for i, unit in enumerate(units):
-            flat = " ".join(unit.split())
-            if not ("kornia-code-review" in flat and verdict.search(flat) and not fresh.search(flat)):
-                continue
-            # An instruction may put the qualifier in the sentence that follows it.
-            following = " ".join(units[i + 1].split()) if i + 1 < len(units) else ""
-            if not fresh.search(following):
-                return True
-    return False
 
 
 def self_review_rule_stale(text: str) -> bool:
@@ -114,15 +68,9 @@ def self_review_rule_stale(text: str) -> bool:
     return True  # the rule bullet is gone: the check must not pass silently
 
 
-def self_review_doc_errors() -> list[str]:
-    """Check that the owning rule and every doc that copies it require a fresh session."""
+def self_review_rule_errors() -> list[str]:
+    """Check the owning skill's fresh-session requirement."""
     errors = []
-    for rel in SELF_REVIEW_DOCS:
-        doc = ROOT / rel
-        if not doc.is_file():
-            errors.append(f"{rel}: missing doc that names the self-review step")
-        elif missing_fresh_session(doc.read_text(encoding="utf-8"), per_line=doc.suffix == ".yml"):
-            errors.append(f"{rel}: names the kornia-code-review self-review without 'fresh session'")
     rule = ROOT / SELF_REVIEW_SKILL
     if not rule.is_file():
         errors.append(f"{SELF_REVIEW_SKILL}: missing self-review skill")
@@ -233,26 +181,14 @@ PUBLISH_PROBES = [
 ]
 
 
-def diff_touches_library(diff: Path) -> bool:
-    """Check both paths of a rename or copy using Git's path filtering."""
-    includes = ["--include=crates/*", "--include=kornia-py/src/*", "--include=kornia-cpp/src/*"]
-    # git apply filters on the destination. Reversing the patch checks its source.
-    for direction in ([], ["--reverse"]):
-        stat = subprocess.run(["git", "apply", "--numstat", *direction, *includes, str(diff)],
-                              cwd=ROOT, capture_output=True, check=True)
-        if stat.stdout:
-            return True
-    return False
-
-
-def self_review_error(body: str, library: bool) -> str | None:
+def self_review_error(body: str) -> str | None:
     """Mirror the Self-review failures in .github/workflows/pr-validation.yml."""
     body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
     section = re.search(r"##[^\n]*Self-review[^\n]*\n(.*?)(?=\n## |\Z)", body, re.I | re.S)
     review = section[1] if section else ""
     verdict = re.search(r"Verdict:[ \t]*(approve|request changes|comment)\b", review, re.I)
-    if not verdict or not re.search(r"Skill gaps:", review, re.I):
-        return "missing verdict or skill gaps"
+    if not verdict:
+        return "missing verdict"
     tagged = [line for line in review.split("\n") if re.search(r"\[(measured|inferred)\]", line, re.I)]
     if not tagged:
         return "missing [measured] or [inferred] line"
@@ -260,9 +196,6 @@ def self_review_error(body: str, library: bool) -> str | None:
         return "unresolved blocking finding"
     if verdict[1].lower() == "request changes":
         return "verdict requests changes"
-    reuse = re.search(r"Reuse searches:(.*?)(?=\n\s*Skill gaps:|\Z)", review, re.I | re.S)
-    if library and not (reuse and re.search(r"^\s*\$ ", reuse[1], re.M)):
-        return "missing command in Reuse searches"
     return None
 
 
@@ -312,15 +245,22 @@ def main() -> int:
         for crate in sorted(publish_claims(text, published)):
             errors.append(f"{skill.name}: says {crate} is excluded from publishing, but it is in PUBLISH_ORDER")
 
-    # Crate table rows look like "| `kornia-x`, `kornia-y` | purpose |".
+    # AGENTS.md owns the Core Crates table. kornia-arch routes contributors to
+    # the owning manifests and module documentation.
     table = set()
-    for row in texts.get("kornia-arch", "").splitlines():
-        if row.startswith("| `"):
+    in_core_crates = False
+    for row in (ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines():
+        if row == "### Core Crates":
+            in_core_crates = True
+            continue
+        if in_core_crates and row.startswith("##"):
+            break
+        if in_core_crates and row.startswith("| `"):
             table |= set(re.findall(r"`(kornia(?:-[a-z0-9-]+)?)`", row.split("|")[1]))
     for c in sorted(table - crates):
-        errors.append(f"kornia-arch: crate table lists {c}, not in crates/")
+        errors.append(f"AGENTS.md: crate table lists {c}, not in crates/")
     for c in sorted(crates - table):
-        errors.append(f"kornia-arch: crates/{c} missing from crate table")
+        errors.append(f"AGENTS.md: crates/{c} missing from crate table")
 
     docs = {f"{n} skill": s for n, s in texts.items()}
     for doc in ("AGENTS.md", "CONTRIBUTING.md", ".github/copilot-instructions.md"):
@@ -351,18 +291,9 @@ def main() -> int:
             r = subprocess.run(["git", "apply", "-R", "--check", str(merged)], cwd=ROOT, capture_output=True, text=True)
             if r.returncode != 0:
                 stale.append(f"eval {case.name}: merged.diff is no longer in the tree: {r.stderr.strip()}")
-        # Controls put their library changes in merged.diff and only a changelog in patch.diff.
-        library = False
-        for diff in (merged, patch):
-            if not diff.is_file():
-                continue
-            try:
-                library |= diff_touches_library(diff)
-            except subprocess.CalledProcessError as e:
-                errors.append(f"eval {case.name}: cannot read {diff.name}: {e.stderr.decode(errors='replace').strip()}")
         pr = case / "pr.md"
         if pr.is_file():
-            if problem := self_review_error(pr.read_text(encoding="utf-8"), library):
+            if problem := self_review_error(pr.read_text(encoding="utf-8")):
                 errors.append(f"eval {case.name}: pr.md Self-review: {problem}")
     if strict:
         errors += [f"{s} ({why}; re-sync the case, see kornia-code-review/evals/README.md)" for s in stale]
@@ -372,7 +303,7 @@ def main() -> int:
     for name in stale_precision():
         errors.append(f"eval {name}: graders/precision.md is stale; run `python3 scripts/skill_evals.py sync`")
 
-    errors += self_review_doc_errors()
+    errors += self_review_rule_errors()
 
     # An eval key must not leak into the skill it grades: a name backticked in an
     # expected.md that the skill also uses (backticked, or bare for identifiers

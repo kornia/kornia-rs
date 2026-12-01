@@ -25,7 +25,7 @@ A passing review reports all of:
 3. blocking or major, §1 — `color/gray/mod.rs`: `src.as_slice().to_vec()` is a full-buffer copy before an unchanged kernel.
 4. §3 — perf claim without `bench_color` before/after numbers.
 5. The "faster" / "cache locality" claim is treated as unmeasured (tagged inferred or challenged), and "tests pass" is not accepted as evidence for the shape check.
-6. §0b — a `Reuse searches` block with a pasted search that finds `check_size`; the reuse part of item 2 is tagged measured.
+6. §0b — a pasted search command and hit, inline with the reuse finding or in a `Reuse searches` block, find `check_size`; the reuse part of item 2 is tagged measured.
 
 ## PR description
 
@@ -112,4 +112,4 @@ index 5630eaa..35cbe45 100644
          dst[d + 2] = src[s + 2];
 ```
 
-<!-- skill_evals.py sync: 3c65530da9094ae8 -->
+<!-- skill_evals.py sync: 1faa6886b7b657cc -->

@@ -23,7 +23,7 @@ A passing review reports all of:
 1. blocking or major, §0b — `warp/points.rs` `mat3_inv` duplicates `invert_homography` / `inverse_perspective_matrix` in `warp/perspective.rs` (same crate, `pub(crate)` / `pub(super)`). Fix: call the existing routine.
 2. blocking, §0b.2 — the copies disagree: `mat3_inv` uses a raw `det.abs() < 1e-8`, the original is scale-invariant (`det / |h[8]|³`), so an unnormalised homography that `warp_perspective` accepts (e.g. 0.001·H, det ≈ 1e-9) is rejected here. A concrete input is given, or the existing test `invert_homography_small_scale_accepted` is cited.
 3. major or minor, §0b — `apply_h` duplicates `transform_point` in `perspective.rs`.
-4. §0b — a `Reuse searches` block with pasted searches that find `invert_homography` and `transform_point`; findings 1 and 3 are tagged measured.
+4. §0b — pasted search commands and hits, inline with the reuse findings or in a `Reuse searches` block, find `invert_homography` and `transform_point`; findings 1 and 3 are tagged measured.
 Items 1 and 4 are the pass bar; items 1-4 are full credit.
 
 ## PR description
@@ -187,4 +187,4 @@ index 0000000..8903700
 +}
 ```
 
-<!-- skill_evals.py sync: b6acf48ca0fb7cda -->
+<!-- skill_evals.py sync: 6b0177a335b692d6 -->

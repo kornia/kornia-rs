@@ -80,10 +80,9 @@ jobs:
               warnings.push(`⚠️ **AI disclosure incomplete**: fill in ${missing.map(f => `**${f}**`).join(', ')} (write \`none\` as the agent if no AI was used; see the PR template).`);
             }
 
-            // Self-review: a real kornia-code-review run in a fresh session, so
-            // maintainers can rely on it before reviewing by hand; CI cannot verify
-            // the session. These checks catch placeholders and unaddressed findings,
-            // not a poor review; reviewers judge that (kornia-code-review sections 6 and 7).
+            // Self-review: a real kornia-code-review run in a fresh session. CI
+            // catches missing, unresolved, and unsubstantiated reviews. Reviewers
+            // assess whether the review found the relevant concerns.
             const failures = [];
             const sr = body.match(/##[^\n]*Self-review[^\n]*\n([\s\S]*?)(?=\n## |$)/i);
             const srText = sr ? sr[1] : '';
@@ -91,28 +90,16 @@ jobs:
             const findings = srText.split('\n').filter(l => /\[(measured|inferred)\]/i.test(l));
             const blocking = findings.filter(l => /(^|\s)[—–-]+\s*blocking\s*[—–-]/i.test(l));
             const SKILL = '`.claude/skills/kornia-code-review/SKILL.md`';
-            if (!verdict || !/Skill gaps:/i.test(srText)) {
-              failures.push(`❌ **Self-review missing**: run the \`kornia-code-review\` skill on your diff in a fresh session and paste its output (with \`Verdict:\` and \`Skill gaps:\`) in the Self-review section. See ${SKILL}.`);
+            if (!verdict) {
+              failures.push(`❌ **Self-review missing**: run the \`kornia-code-review\` skill on your diff in a fresh session and paste its output with \`Verdict:\` in the Self-review section. See ${SKILL}.`);
             } else if (findings.length === 0) {
-              failures.push(`❌ **Self-review is a placeholder**: paste the skill's full output, one line per finding or checked section, each tagged \`[measured]\` or \`[inferred]\`. See ${SKILL}.`);
+              failures.push(`❌ **Self-review is a placeholder**: include at least one evidence-backed finding or checked concern tagged \`[measured]\` or \`[inferred]\`. See ${SKILL}.`);
             } else if (blocking.length > 0) {
               failures.push(`❌ **Self-review has ${blocking.length} blocking finding(s)**: fix them, re-run the skill and paste the new output before a maintainer reviews.`);
             } else if (/request changes/i.test(verdict)) {
               failures.push('❌ **Self-review requests changes**: address its findings, re-run the skill and paste the new output before a maintainer reviews.');
             }
 
-            // Library code needs the reuse search log (kornia-code-review section 0b).
-            // Only file names are read through the API; the PR's code is never checked out.
-            if (failures.length === 0) {
-              const files = await github.paginate(github.rest.pulls.listFiles, {
-                owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100
-              });
-              const library = files.some(f => /^(crates\/|kornia-py\/src\/|kornia-cpp\/src\/)/.test(f.filename));
-              const reuse = srText.match(/Reuse searches:([\s\S]*?)(?=\n\s*Skill gaps:|$)/i);
-              if (library && !(reuse && /^\s*\$ /m.test(reuse[1]))) {
-                failures.push(`❌ **Reuse searches missing**: this PR changes library code; the Self-review needs the \`Reuse searches\` block with the commands run and their hits. See ${SKILL} section 0b.`);
-              }
-            }
             warnings.unshift(...failures);
 
             // Post comment if there are warnings

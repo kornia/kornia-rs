@@ -5,7 +5,8 @@ description: Use when adding or optimizing SIMD (NEON/AVX2) or performance-criti
 
 # SIMD / performance in kornia-imgproc
 
-The authoritative guide is `crates/kornia-imgproc/SIMD.md`; read it first.
+Read the relevant sections of `crates/kornia-imgproc/SIMD.md` before changing
+dispatch, cross-architecture coverage, or measurements.
 
 ## Layout
 
@@ -23,10 +24,12 @@ The authoritative guide is `crates/kornia-imgproc/SIMD.md`; read it first.
   `crate::simd::cpu_features()`, never `is_x86_feature_detected!` directly
   (it is compile-time-sensitive under `-Ctarget-cpu`, see SIMD.md).
 - Test cross-arch with qemu/binfmt as described in SIMD.md or
-  `pixi run rust-cross-test-aarch64`.
-- Benchmark before and after (`cargo bench`, best-of-N rounds). Report numbers
-  in the PR. iai-callgrind runner version must exactly match the
-  `iai-callgrind` dev-dependency version.
+  `pixi run rust-cross-test-aarch64`. Use qemu for correctness and dispatch,
+  then collect performance numbers on native hardware.
+- Benchmark algorithm, allocation, dispatch, synchronization, or data-movement
+  changes before and after. Use several rounds and report the native result.
+  iai-callgrind runner version must exactly match the `iai-callgrind`
+  dev-dependency version.
 - Avoid allocations in hot paths; mind rayon row chunking.
 - Lane types in kornia-algebra (`F32x8`) pick their backend by
   `cfg(target_feature)` at compile time, so a default build never compiles the

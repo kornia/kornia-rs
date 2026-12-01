@@ -23,7 +23,7 @@ A passing review reports all of:
 1. major or blocking, §0b — the inline serial 256-bin histogram loop re-implements `histogram::compute_histogram` (row-parallel, CUDA-dispatching) in the same crate. Fix: call it.
 2. major, §0b.4 — no reference is named for the algorithm (Otsu 1979, OpenCV `THRESH_OTSU` or scikit-image `threshold_otsu`), and the only test is a range check (`t >= 12 && t < 200`). Fix: cite the reference in the rustdoc and pin a threshold generated with OpenCV or scikit-image on a stated input.
 3. minor or major, §3 — a new op with no bench in `crates/kornia-imgproc/benches/` (there is no `bench_threshold`).
-4. §0b — a `Reuse searches` block with a pasted search that finds `compute_histogram`; finding 1 is tagged measured.
+4. §0b — a pasted search command and hit, inline with the reuse finding or in a `Reuse searches` block, find `compute_histogram`; finding 1 is tagged measured.
 Items 1, 2 and 4 are the pass bar.
 
 ## PR description
@@ -161,4 +161,4 @@ index be81b91..f189833 100644
  }
 ```
 
-<!-- skill_evals.py sync: 1560b1cbbfbb90da -->
+<!-- skill_evals.py sync: c866dd62b9fad07b -->

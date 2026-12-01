@@ -533,30 +533,15 @@ works without the project's rules.
 
 1. Link an issue first (required). Tell the agent the issue number and which
    skills apply (`AGENTS.md` lists when to read each).
-2. Before opening the PR run `pixi run pr-check`, then have the agent self-review
-   in a fresh session, or in a subagent with no authoring context (not a fork):
-   "self-review my diff with `.claude/skills/kornia-code-review` for issue #<n>".
-   Fix what it finds and paste its final output in the PR's **Self-review** section.
+2. Use [kornia-workflow](.claude/skills/kornia-workflow/SKILL.md) to choose local
+   checks and [kornia-code-review](.claude/skills/kornia-code-review/SKILL.md)
+   for the required independent review. Include its result in the PR.
 3. Fill in the AI disclosure (agent + version, model, effort, skills applied,
    human vs AI part).
 4. User-visible change: add `changelog.d/<PR>.<type>.md`.
 
-**Changing the skills:** follow `kornia-curation`, run `pixi run skills-check`,
-and re-run the review evals:
-
-```bash
-# Claude Code >= 2.1.269, logged in or with ANTHROPIC_API_KEY set.
-# Linux sandbox: apt install bubblewrap socat (Ubuntu 24.04 also needs
-#   sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0).
-pixi run skills-eval --model opus --judge-model sonnet --runs 3 --json results-opus.json
-python3 scripts/skill_evals.py report results-opus.json
-```
-
-Every case must pass with the skill on Opus; see
-[`.claude/skills/kornia-code-review/evals/README.md`](.claude/skills/kornia-code-review/evals/README.md)
-for the cases, other models and judge calibration. If a run fails with
-"examining the PATH directories took longer than 5s", shorten `PATH`; on small
-machines run one case at a time with `--case <name>`.
+For skill maintenance, see [kornia-curation](.claude/skills/kornia-curation/SKILL.md)
+and the [review evaluation guide](.claude/skills/kornia-code-review/evals/README.md).
 
 ## 💜 Contributing
 
