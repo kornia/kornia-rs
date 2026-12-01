@@ -795,6 +795,18 @@ mod tests {
                 "edge ({a},{b}): {t_err} {r_err}"
             );
         }
+
+        // Every edge endpoint out of range leaves the LM problem empty and returns
+        // the optimizer's empty-problem error cleanly without panicking in frame selection.
+        assert!(matches!(
+            pose_graph_optimize(
+                &init,
+                &edges[edges.len() - 1..],
+                &[0],
+                &PgoParams::default()
+            ),
+            Err(PgoError::Optimizer(OptimizerError::NumericalInstability(_)))
+        ));
         Ok(())
     }
 }
