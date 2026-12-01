@@ -279,8 +279,8 @@ pub struct SiftWorkspace {
     /// them is ~1.33x the single-octave slab.
     pyr: Vec<Vec<Vec<f32>>>,
     dog: Vec<f32>,
-    /// One ring per blur strip (see `scalespace::blur_layer`): `2 * ksize`
-    /// rows each, at most one strip per worker thread.
+    /// One ring per blur strip (see `scalespace::blur_layer`): at most
+    /// `2 * ksize` rows each, at most one strip per worker thread.
     strips: Vec<StripScratch>,
 }
 

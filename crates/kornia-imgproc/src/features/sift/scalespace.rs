@@ -53,7 +53,8 @@ pub(super) fn min_rows(w: usize) -> usize {
 /// and the memory is released with the workspace.
 #[derive(Default)]
 pub(super) struct StripScratch {
-    /// Row-filtered rows, `2 * (2 * n2 + 1)` of them; see [`blur_strip`].
+    /// Row-filtered rows, `2 * (2 * n2 + 1)` of them, or only the image's own
+    /// rows when it is no taller than the kernel; see [`blur_strip`].
     ring: Vec<f32>,
     /// One source row with its reflected edges; see [`blur_row`].
     ext: Vec<f32>,
@@ -82,10 +83,16 @@ pub(super) struct StripScratch {
 /// Strips change only which rows are filtered when, never an expression, so the
 /// result does not depend on the strip height or the thread count.
 ///
-/// `scratch` holds one ring per strip and is grown as needed; each ring is
-/// `2 * ksize` rows of `w` floats.
+/// `scratch` holds one ring per strip and is grown as needed; each ring is at
+/// most `2 * ksize` rows of `w` floats.
+///
+/// `kernel` must have odd length (the column pass needs a centre tap), and
+/// `src` and each present output must hold at least `w * h` values. Every
+/// caller in the pipeline guarantees both. A violation panics on a checked
+/// index (debug builds assert the kernel and `src` up front); it never reads
+/// or writes out of bounds.
 #[allow(clippy::too_many_arguments)]
-pub fn blur_layer(
+pub(super) fn blur_layer(
     src: &[f32],
     dst: Option<&mut [f32]>,
     dog: Option<&mut [f32]>,
@@ -204,6 +211,12 @@ fn blur_layer_strips(
 /// `max(0, y - n2) ..= min(h - 1, y + n2)` even after reflection (a reflected
 /// row is closer to the centre than the row it replaces), and those are the
 /// most recent `<= R` rows filtered, so all of them are still in the ring.
+///
+/// An image with `h <= R` never wraps the ring: row `i` sits in slot `i`, and
+/// its one possible interior row, `y = n2`, reads rows `0 ..= 2 * n2`
+/// directly. Its ring is then just its `h` rows, with no mirror copy. A short,
+/// wide frame under a large sigma would otherwise hold `2 * R` rows for an
+/// image of two.
 #[allow(clippy::too_many_arguments)]
 fn blur_strip<const STORE: bool, const DOG: bool>(
     src: &[f32],
@@ -219,11 +232,13 @@ fn blur_strip<const STORE: bool, const DOG: bool>(
 ) {
     let n2 = kernel.len() / 2;
     let r = 2 * n2 + 1;
-    if sc.ring.len() < 2 * r * w {
-        sc.ring.resize(2 * r * w, 0.0);
+    let mirror = h > r;
+    let ring_rows = if mirror { 2 * r } else { h };
+    if sc.ring.len() < ring_rows * w {
+        sc.ring.resize(ring_rows * w, 0.0);
     }
     let StripScratch { ring, ext, pairs } = sc;
-    let ring = &mut ring[..2 * r * w];
+    let ring = &mut ring[..ring_rows * w];
     let hh = h as i64;
     let mut next = y0.saturating_sub(n2);
     for y in y0..y1 {
@@ -238,7 +253,9 @@ fn blur_strip<const STORE: bool, const DOG: bool>(
                 symmetric,
                 ext,
             );
-            ring.copy_within(slot * w..slot * w + w, (slot + r) * w);
+            if mirror {
+                ring.copy_within(slot * w..slot * w + w, (slot + r) * w);
+            }
             next += 1;
         }
 
@@ -263,10 +280,14 @@ fn blur_strip<const STORE: bool, const DOG: bool>(
             if STORE { &mut out[o..o + w] } else { &mut [] },
             if DOG { &mut dg[o..o + w] } else { &mut [] },
         );
-        // SAFETY: `c0` and every `pairs` offset are ring slots below `2 * r`,
-        // so each names a whole row of `ring` (`2 * r * w` long); on the
-        // interior path they are `c0 ± j*w` with `c0 = (base + n2) * w` and
-        // `base + 2 * n2 < 2 * r`. `orow`/`grow` are `w` long when their flag
+        // SAFETY: `c0` and every `pairs` offset are ring slots below
+        // `ring_rows`, so each names a whole row of `ring` (`ring_rows * w`
+        // long). With the mirror, slots are `< 2 * r`, and on the interior
+        // path they are `c0 ± j*w` with `c0 = (base + n2) * w` and
+        // `base + 2 * n2 < 2 * r`. Without it (`h <= r`) every slot is a row
+        // index `< h`. `pairs` holds `n2` entries, and building it indexed
+        // `kernel[n2 + j]` (checked) for each `j <= n2`, so
+        // `kernel.len() > 2 * n2`. `orow`/`grow` are `w` long when their flag
         // is set, as is the `src` row.
         unsafe {
             column_row::<STORE, DOG>(
@@ -658,9 +679,11 @@ unsafe fn row_interior_sym_avx2(s: &[f32], d: &mut [f32], x0: usize, n2: usize, 
 /// # Safety
 ///
 /// `c0 + w` and every `pairs` offset plus `w` must be at most `src.len()`;
-/// when `interior`, the pair offsets must be exactly `c0 ± j*w` for `j` in
-/// `1..=n2`. `out` must be `w` long when `STORE`, `lo` and `dg` when `DOG`.
-/// The vector bodies load and store without bounds checks.
+/// when `interior`, `pairs.len() == n2` and the pair offsets must be exactly
+/// `c0 ± j*w` for `j` in `1..=n2`. `kernel.len() > 2 * n2`, since the NEON
+/// interior reads `kernel[n2 + j]` for those `j` unchecked. `out` must be `w`
+/// long when `STORE`, `lo` and `dg` when `DOG`. The vector bodies load and
+/// store without bounds checks.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn column_row<const STORE: bool, const DOG: bool>(
@@ -676,6 +699,7 @@ unsafe fn column_row<const STORE: bool, const DOG: bool>(
     pairs: &[(usize, usize, f32)],
 ) {
     debug_assert_eq!(pairs.len(), n2);
+    debug_assert!(kernel.len() > 2 * n2);
     debug_assert!(c0 + w <= src.len());
     debug_assert!(pairs
         .iter()
@@ -698,9 +722,12 @@ unsafe fn column_row<const STORE: bool, const DOG: bool>(
         use std::arch::aarch64::*;
         let mut x = 0usize;
         // Four independent chains, as in the row pass.
-        // SAFETY: all offsets are row bases inside `src` plus `x < w`; on the
-        // interior path they are `c0 ± j*w` for `j <= n2`, which the caller
-        // guarantees are row bases too (see `blur_strip`).
+        // SAFETY: all offsets are row bases inside `src` plus `x < w`. On the
+        // interior path the caller guarantees `pairs.len() == n2` and that the
+        // pairs are exactly `c0 ± j*w` for `j` in `1..=n2`, so the `n2` steps
+        // of `up`/`dn` stay on those row bases. `kernel.len() > 2 * n2`, so
+        // `kernel.get_unchecked(n2 + j)` is in bounds for every such `j`
+        // (see `blur_strip`).
         unsafe {
             while x + 16 <= w {
                 let c = src.as_ptr().add(c0 + x);
@@ -1087,6 +1114,45 @@ mod tests {
             );
         }
         assert!(dog.iter().any(|v| *v != 0.0), "dog was never written");
+    }
+
+    /// A frame no taller than the kernel keeps only its own rows in the ring
+    /// and still matches the two-pass form bit for bit; one row taller takes
+    /// the mirrored ring. Wide enough for every vector width, and `h == R`
+    /// has the single interior row `y = n2` that reads the whole ring.
+    #[test]
+    fn short_frame_ring_holds_only_its_rows() {
+        let w = 300usize;
+        for (sigma, h) in [(8.0f64, 2usize), (2.0, 16), (2.0, 17), (2.0, 18)] {
+            let k = gaussian_kernel_f32(gaussian_ksize(sigma), sigma);
+            let r = k.len();
+            let rows = if h > r { 2 * r } else { h };
+            let src = noise(w * h, (h * 131 + r) as u32);
+            let (want, want_dog) = two_pass(&src, w, h, &k, false);
+            for strip in [1usize, h] {
+                let mut sc = Vec::new();
+                let mut got = vec![0.0f32; w * h];
+                let mut dog = vec![0.0f32; w * h];
+                blur_layer_strips(
+                    &src,
+                    Some(&mut got),
+                    Some(&mut dog),
+                    w,
+                    h,
+                    &k,
+                    false,
+                    strip,
+                    &mut sc,
+                );
+                let ctx = format!("h {h} ksize {r} strip {strip}");
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "layer, {ctx}");
+                assert_eq!(bits(&dog), bits(&want_dog), "dog, {ctx}");
+                for s in &sc {
+                    assert_eq!(s.ring.len(), rows * w, "ring, {ctx}");
+                }
+            }
+        }
     }
 
     /// Bit-exact against the reference's own dumped layers, using the same

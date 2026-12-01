@@ -357,6 +357,41 @@ mod tests {
         assert_eq!(bad_exp, 0, "exp differs from the reference");
         assert_eq!(bad_atan, 0, "atan2 differs from the reference");
     }
+
+    /// Mismatched lengths must not let the unchecked vector bodies run past
+    /// the shortest slice. Debug builds reject the call up front. Release
+    /// builds (CI's `rust-test-release`) fill the common prefix and leave
+    /// every element past it untouched. `mag` is a whole 8-lane block shorter
+    /// than the inputs, so a body that trusted `dx.len()` would write the
+    /// sentinels in `mag_buf`'s tail.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "mag.len() == dx.len()"))]
+    fn mag_ang_batch_stays_within_the_shortest_slice() {
+        const N: usize = 64;
+        const SHORT: usize = N - 8;
+        const SENTINEL: f32 = -12345.0;
+        let dx: Vec<f32> = (0..N).map(|i| i as f32 - 20.0).collect();
+        let dy: Vec<f32> = (0..N).map(|i| 7.0 - 0.5 * i as f32).collect();
+        let mut mag_buf = vec![SENTINEL; N];
+        let mut ang = vec![SENTINEL; N];
+        mag_ang_batch(&dx, &dy, &mut mag_buf[..SHORT], &mut ang);
+        for k in 0..SHORT {
+            assert_eq!(
+                mag_buf[k].to_bits(),
+                magnitude(dx[k], dy[k]).to_bits(),
+                "mag[{k}]"
+            );
+            assert_eq!(
+                ang[k].to_bits(),
+                atan2_deg(dy[k], dx[k]).to_bits(),
+                "ang[{k}]"
+            );
+        }
+        for k in SHORT..N {
+            assert_eq!(mag_buf[k].to_bits(), SENTINEL.to_bits(), "mag tail [{k}]");
+            assert_eq!(ang[k].to_bits(), SENTINEL.to_bits(), "ang tail [{k}]");
+        }
+    }
 }
 
 /// Four-lane forms of the three primitives.
