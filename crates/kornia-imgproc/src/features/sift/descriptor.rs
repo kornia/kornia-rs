@@ -918,6 +918,61 @@ mod tests {
         Some((rows, cols, data))
     }
 
+    /// A NaN gradient angle, as a non-finite pixel produces, inside full
+    /// eight-sample AVX2 blocks. `cvttps` makes its bin `i32::MIN`, which the
+    /// AVX2 scatter once added to the histogram offset and wrote through. The
+    /// end-to-end test only shows some descriptor saw a NaN; this pins the
+    /// block itself against the scalar scatter, bin for bin.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn scatter_nan_angle_matches_scalar() {
+        use super::super::hal::{avx2_fma, FORCE_SCALAR};
+        if !avx2_fma() {
+            eprintln!("no AVX2+FMA; skipping");
+            return;
+        }
+        const D: usize = DESCR_WIDTH;
+        const N: usize = DESCR_HIST_BINS;
+        // Two AVX2 blocks, NaN in both, and a scalar tail with one too.
+        let len = 19usize;
+        let nan_at = [1usize, 6, 11, 17];
+        let sc = DescriptorScratch {
+            // Inside `(-1, D)`, as collection guarantees.
+            rbin: (0..len).map(|k| 0.25 + (k % 4) as f32 * 0.8).collect(),
+            cbin: (0..len).map(|k| -0.5 + (k % 5) as f32 * 0.9).collect(),
+            mag: (0..len).map(|k| 1.0 + k as f32 * 0.1).collect(),
+            wt: vec![0.5; len],
+            ang: (0..len)
+                .map(|k| {
+                    if nan_at.contains(&k) {
+                        f32::NAN
+                    } else {
+                        k as f32 * 23.0
+                    }
+                })
+                .collect(),
+            ..DescriptorScratch::default()
+        };
+        let run = |scalar: bool| {
+            FORCE_SCALAR.with(|f| f.set(scalar));
+            let mut hist = vec![0.0f32; (D + 2) * (D + 2) * (N + 2)];
+            scatter(&sc, len, 10.0, N as f32 / 360.0, &mut hist);
+            FORCE_SCALAR.with(|f| f.set(false));
+            hist
+        };
+        let (simd, scalar) = (run(false), run(true));
+        assert!(
+            scalar.iter().any(|v| v.is_nan()),
+            "no NaN reached the histogram"
+        );
+        for (i, (a, b)) in simd.iter().zip(&scalar).enumerate() {
+            assert!(
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                "bin {i}: AVX2 {a} vs scalar {b}"
+            );
+        }
+    }
+
     /// Driven from the REFERENCE keypoints so this isolates the descriptor from
     /// any upstream detector or orientation residual.
     #[test]

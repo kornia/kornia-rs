@@ -336,7 +336,7 @@ To exercise the scalar fallback under qemu, build with `-Ctarget-cpu=x86-64` (pl
 
 ### Changing a kernel's instructions breaks the wheel check
 
-`kornia-py/scripts/verify_simd_kernels.sh` pins each kernel to a symbol path and instruction pattern, and only the wheel jobs run it. A path that no longer exists only warns; a path that still matches with stale instructions fails those jobs. Update its manifest in the same PR.
+`kornia-py/scripts/verify_simd_kernels.sh` pins each kernel to a symbol path and instruction pattern, and only the wheel jobs run it. A path that no longer exists only warns, unless its entry starts with `!`; a path that still matches with stale instructions fails those jobs. Mark a kernel `!` when it is a `#[target_feature]` function called only from code without that feature: it cannot be inlined there, so its symbol always ships. Update the manifest, and the fixtures in `kornia-py/scripts/verify_simd_kernels_selftest.py`, in the same PR.
 
 ### Matcher timings on Apple silicon
 

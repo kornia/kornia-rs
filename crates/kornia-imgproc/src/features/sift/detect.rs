@@ -93,6 +93,10 @@ pub struct RawKeypoint {
 ///
 /// `dog` holds `n_dog` contiguous planes of `w * h`. `layer` must be in
 /// `1..n_dog-1` so the neighbours above and below exist.
+///
+/// A zero DoG value is tested as a minimum, as the reference's scalar loop
+/// tests it; its vector body requires `val < 0` instead. The two differ only
+/// under a negative contrast threshold, and here every path agrees.
 #[allow(clippy::too_many_arguments)]
 pub fn find_extrema(
     dog: &[f32],
@@ -129,10 +133,10 @@ pub fn find_extrema(
                 if val.abs() <= thr {
                     return;
                 }
-                // 26-neighbour test, exactly the reference's shape:
+                // 26-neighbour test, the shape of the reference's scalar loop:
                 //
-                //   (val > 0 && val >= every neighbour) ||
-                //   (val < 0 && val <= every neighbour)
+                //   val > 0 ? val >= every neighbour
+                //           : val <= every neighbour
                 //
                 // Both halves are load-bearing and neither is a stylistic
                 // choice. The comparisons are NOT strict — a plateau where the
@@ -142,11 +146,17 @@ pub fn find_extrema(
                 // rejects a strict local *maximum* whose value is negative,
                 // which is not a SIFT extremum at all.
                 //
-                // The NEON prefilter below already applies exactly this test,
+                // The NEON and AVX2 prefilters below apply exactly this test,
                 // and `cuda::sift::detect`'s `sift_find_extrema` spells it the
                 // same way; a strict, sign-free decider here made the scalar
                 // tail columns disagree with the vectorised ones in the same
                 // row, and both disagree with the CUDA twin.
+                //
+                // Zero goes to the minimum branch. It clears `|val| > thr` only
+                // under a negative contrast threshold, and there the reference
+                // is split: its scalar loop takes the `else` branch as here,
+                // its vector body requires `val < 0`. Every path here takes
+                // the scalar side, so no column depends on which path ran.
                 //
                 // Written as the negation (`!(val >= n)`) rather than
                 // `val < n` so a non-finite `val` is rejected, as the
@@ -189,9 +199,10 @@ pub fn find_extrema(
             // `val >= max(neighbours)` is implied by `val >= every neighbour`,
             // so a lane the exact test would accept can never be dropped here;
             // `check` still decides. This is the same conservative prefilter
-            // `findScaleSpaceExtrema` uses — including the `val > 0` / `val < 0`
-            // split, which `check` applies too — and its behaviour on a
-            // non-finite DoG, where `FMAX` drops NaN.
+            // `findScaleSpaceExtrema` uses — including the split on the sign of
+            // `val`, which `check` applies too (zero counts as a minimum
+            // candidate; see `check`) — and its behaviour on a non-finite DoG,
+            // where `FMAX` drops NaN.
             #[cfg(target_arch = "aarch64")]
             {
                 use std::arch::aarch64::*;
@@ -237,12 +248,12 @@ pub fn find_extrema(
                         // all of them, so the other two planes' 18 loads are
                         // usually never issued. Splitting on the sign of `val`
                         // narrows each stage further: a positive sample can only
-                        // ever be a maximum.
+                        // ever be a maximum, and anything else — zero included,
+                        // as in `check` — only a minimum.
                         let (mx, mn) = block(cur, c, true);
-                        let mut condp =
-                            vandq_u32(vandq_u32(cond, vcgtq_f32(val, vzero)), vcgeq_f32(val, mx));
-                        let mut condm =
-                            vandq_u32(vandq_u32(cond, vcltq_f32(val, vzero)), vcleq_f32(val, mn));
+                        let pos = vcgtq_f32(val, vzero);
+                        let mut condp = vandq_u32(vandq_u32(cond, pos), vcgeq_f32(val, mx));
+                        let mut condm = vandq_u32(vbicq_u32(cond, pos), vcleq_f32(val, mn));
                         if vmaxvq_u32(vorrq_u32(condp, condm)) == 0 {
                             c += 4;
                             continue;
@@ -374,15 +385,18 @@ unsafe fn prefilter_avx2(
             c += 8;
             continue;
         }
-        // Staged by plane with a bail between stages, split by sign: the
-        // current plane alone rejects nearly every candidate.
+        // Staged by plane with a bail between stages: the current plane alone
+        // rejects nearly every candidate. Split by sign as `check` splits:
+        // `val > 0` may be a maximum, anything else that cleared `cond` a
+        // minimum — zero included.
         let (mx, mn) = block_max_min_avx2(cur, w, r, c, true);
+        let pos = _mm256_cmp_ps::<_CMP_GT_OQ>(val, zero);
         let mut condp = _mm256_and_ps(
-            _mm256_and_ps(cond, _mm256_cmp_ps::<_CMP_GT_OQ>(val, zero)),
+            _mm256_and_ps(cond, pos),
             _mm256_cmp_ps::<_CMP_GE_OQ>(val, mx),
         );
         let mut condm = _mm256_and_ps(
-            _mm256_and_ps(cond, _mm256_cmp_ps::<_CMP_LT_OQ>(val, zero)),
+            _mm256_andnot_ps(pos, cond),
             _mm256_cmp_ps::<_CMP_LE_OQ>(val, mn),
         );
         let mut live = _mm256_movemask_ps(_mm256_or_ps(condp, condm));
@@ -589,6 +603,51 @@ mod tests {
             .take(rows * cols)
             .collect();
         Some((rows, cols, data))
+    }
+
+    /// With a negative contrast threshold a zero clears `|val| > thr`, and
+    /// `check` takes it as a minimum candidate. The vector prefilters required
+    /// `val < 0`, so a strict zero minimum was lost inside a vector block and
+    /// found in a scalar column. Column 8 is inside the first NEON and the
+    /// first AVX2 block of a 20-wide plane.
+    #[test]
+    fn zero_minimum_survives_negative_threshold() {
+        let cfg = SiftConfig {
+            contrast_threshold: -0.01,
+            ..SiftConfig::default()
+        };
+        let (w, h, n_dog) = (20usize, 20usize, cfg.n_octave_layers + 2);
+        // A bowl whose only extremum is its zero at layer 1, (8, 8).
+        let mut dog = vec![0.0f32; w * h * n_dog];
+        for (i, v) in dog.iter_mut().enumerate() {
+            let (l, r, c) = (i / (w * h), i / w % h, i % w);
+            let (dl, dr, dc) = (l as f32 - 1.0, r as f32 - 8.0, c as f32 - 8.0);
+            *v = dl * dl + dr * dr + dc * dc;
+        }
+        let found = || {
+            let mut kps = Vec::new();
+            for layer in 1..=cfg.n_octave_layers {
+                find_extrema(&dog, w, h, n_dog, layer, 0, &cfg, &mut kps);
+            }
+            kps.iter().map(|k| (k.x, k.y)).collect::<Vec<_>>()
+        };
+        assert_eq!(found(), [(8.0, 8.0)], "default dispatch");
+        // The scalar decider on its own, on a thread that sees the switch.
+        #[cfg(target_arch = "x86_64")]
+        {
+            use super::super::hal::FORCE_SCALAR;
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("thread pool");
+            let scalar = pool.install(|| {
+                FORCE_SCALAR.with(|f| f.set(true));
+                let r = found();
+                FORCE_SCALAR.with(|f| f.set(false));
+                r
+            });
+            assert_eq!(scalar, [(8.0, 8.0)], "forced scalar");
+        }
     }
 
     /// Detection on the reference's own dumped DoG planes, compared against its

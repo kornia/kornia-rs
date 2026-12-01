@@ -43,6 +43,7 @@ use rayon::prelude::*;
 
 use super::descriptor::{compute_descriptor, descriptor_inputs, DescriptorScratch, DESCR_LEN};
 use super::detect::{find_extrema, RawKeypoint};
+use super::hal::grow_to;
 use super::orient::{assign_orientations, OrientScratch, OrientedKeypoint};
 use super::params::{
     gaussian_kernel_f32, gaussian_ksize, validate_source, SiftConfig, SiftConfigError,
@@ -262,12 +263,6 @@ fn downsample(src: &[f32], sw: usize, sh: usize, dst: &mut [f32], dw: usize, dh:
 /// the default configuration that is 11 planes rather than 15.
 #[derive(Default)]
 pub struct SiftWorkspace {
-    /// Pixels of the largest octave the buffers are sized for.
-    plane: usize,
-    /// Octaves the pyramid is sized for.
-    n_oct: usize,
-    /// Resident layers per octave the pyramid is sized for.
-    n_res: usize,
     /// Layer 0 of the current octave: the blurred base, then each downsample.
     /// Also the 2x upsample's row scratch, before the base blur overwrites it.
     g0: Vec<f32>,
@@ -295,40 +290,37 @@ impl SiftWorkspace {
         Self::default()
     }
 
-    /// Size the buffers for a frame, keeping them when they are already big
+    /// Size the buffers for a frame, keeping each one that is already big
     /// enough.
     ///
-    /// Every dimension is checked, not just the plane: a later frame can have
-    /// fewer pixels but more octaves (1000x100 then 300x300), and sizing on the
-    /// plane alone reused a pyramid one octave short and indexed past it.
-    /// Regrowing takes the maximum of old and new, so alternating between two
-    /// shapes settles instead of reallocating every frame.
+    /// Every buffer is checked against what this frame reads from it, not
+    /// against one summary size: a later frame can have fewer pixels but more
+    /// octaves (1000x100 then 300x300), and sizing on the plane alone reused a
+    /// pyramid one octave short and indexed past it.
+    ///
+    /// Each buffer only grows, and only to this frame's need, so alternating
+    /// between two shapes settles instead of reallocating every frame. Growing
+    /// every buffer to the largest plane *and* the largest layer count seen
+    /// instead sized a 32x32 frame with 32 layers, after a 512x512 one with 3,
+    /// as 32 layers of 512x512: 78.7 MiB where the two frames need 11.3 MiB.
     fn ensure(&mut self, plane: usize, n_res: usize, n_dog: usize, n_oct: usize) {
-        if self.plane >= plane
-            && self.n_oct >= n_oct
-            && self.n_res >= n_res
-            && self.dog.len() >= plane * n_dog
-        {
-            return;
+        grow_to(&mut self.g0, plane);
+        grow_to(&mut self.g_top, plane);
+        if self.pyr.len() < n_oct {
+            self.pyr.resize_with(n_oct, Vec::new);
         }
-        let plane = plane.max(self.plane);
-        let n_oct = n_oct.max(self.n_oct);
-        let n_res = n_res.max(self.n_res);
-        let n_dog = n_dog.max(self.dog.len() / self.plane.max(1));
-        self.plane = plane;
-        self.n_oct = n_oct;
-        self.n_res = n_res;
-        self.g0 = vec![0.0; plane];
-        self.g_top = vec![0.0; plane];
-        // An octave of a `cw x ch` frame is `(cw >> o) x (ch >> o)`, at most
-        // `plane >> 2o` pixels.
-        self.pyr = (0..n_oct)
-            .map(|o| {
-                let op = (plane >> (2 * o)).max(16);
-                (0..n_res).map(|_| vec![0.0; op]).collect()
-            })
-            .collect();
-        self.dog = vec![0.0; plane * n_dog];
+        for (o, oct) in self.pyr.iter_mut().enumerate().take(n_oct) {
+            if oct.len() < n_res {
+                oct.resize_with(n_res, Vec::new);
+            }
+            // An octave of a `cw x ch` frame is `(cw >> o) x (ch >> o)`, at
+            // most `plane >> 2o` pixels.
+            let op = (plane >> (2 * o)).max(16);
+            for layer in oct.iter_mut().take(n_res) {
+                grow_to(layer, op);
+            }
+        }
+        grow_to(&mut self.dog, plane * n_dog);
     }
 }
 
@@ -339,8 +331,8 @@ impl SiftWorkspace {
 ///
 /// # Arguments
 ///
-/// * `ws` - Reusable scratch, sized on first use and regrown only when a later
-///   frame is larger. Keep one per thread and pass it every call.
+/// * `ws` - Reusable scratch, sized on first use; a later frame regrows only
+///   the buffers it needs more of. Keep one per thread and pass it every call.
 /// * All remaining arguments are as in [`detect_and_compute`].
 ///
 /// # Returns
@@ -768,6 +760,51 @@ mod tests {
                 assert_eq!(reused.descriptors, fresh.descriptors, "{w}x{h} {fo:?}");
             }
         }
+    }
+
+    impl SiftWorkspace {
+        /// Floats held by the frame-sized buffers.
+        fn capacity(&self) -> usize {
+            let pyr: usize = self.pyr.iter().flatten().map(Vec::capacity).sum();
+            self.g0.capacity() + self.g_top.capacity() + self.dog.capacity() + pyr
+        }
+    }
+
+    /// Reuse must cost at most what the frames cost apart. Growing every
+    /// buffer to the largest plane and the largest layer count seen sized the
+    /// small frame's 32 layers at the large frame's plane, ~7x the two frames'
+    /// combined need. Alternating between the two must then settle.
+    #[test]
+    fn reused_workspace_does_not_multiply_peaks() {
+        let wide = SiftConfig::default();
+        let deep = SiftConfig {
+            n_octave_layers: 32,
+            ..SiftConfig::default()
+        };
+        let frames = [(512usize, 512usize, &wide), (32, 32, &deep)];
+        let run = |ws: &mut SiftWorkspace, (w, h, cfg): (usize, usize, &SiftConfig)| {
+            let img = vec![0.0f32; w * h];
+            detect_and_compute(ws, &img, w, h, cfg, FirstOctave::Native, usize::MAX, false)
+                .expect("valid configuration");
+        };
+        let apart: usize = frames
+            .iter()
+            .map(|&f| {
+                let mut ws = SiftWorkspace::new();
+                run(&mut ws, f);
+                ws.capacity()
+            })
+            .sum();
+        let mut ws = SiftWorkspace::new();
+        for &f in &frames {
+            run(&mut ws, f);
+        }
+        let settled = ws.capacity();
+        assert!(settled <= apart, "reused {settled} floats > {apart} apart");
+        for &f in &frames {
+            run(&mut ws, f);
+        }
+        assert_eq!(ws.capacity(), settled, "alternating frames regrew");
     }
 
     /// A textured frame with enough structure for a few hundred keypoints at

@@ -266,18 +266,21 @@ pub(super) fn exp_batch(v: &mut [f32]) {
 
 /// `magnitude` and `atan2` over a whole buffer, four lanes at a time.
 ///
-/// `mag` and `ang` are fully overwritten, so callers pass scratch that is sized
-/// but not zeroed.
+/// Callers pass all four slices at one length; `mag` and `ang` are then fully
+/// overwritten, so they can be scratch that is sized but not zeroed.
 #[inline]
 pub(super) fn mag_ang_batch(dx: &[f32], dy: &[f32], mag: &mut [f32], ang: &mut [f32]) {
-    let len = dx.len();
-    debug_assert_eq!(dy.len(), len);
-    debug_assert_eq!(mag.len(), len);
-    debug_assert_eq!(ang.len(), len);
+    debug_assert!(dy.len() == dx.len() && mag.len() == dx.len() && ang.len() == dx.len());
+    // The vector bodies below read and write `len` elements of all four
+    // unchecked, and this function is safe, so the equal lengths must hold in
+    // a release build too. Cutting to the shortest rather than asserting keeps
+    // library code panic-free; a mismatched caller only loses the tail.
+    let len = dx.len().min(dy.len()).min(mag.len()).min(ang.len());
+    let (dx, dy, mag, ang) = (&dx[..len], &dy[..len], &mut mag[..len], &mut ang[..len]);
     #[cfg(target_arch = "x86_64")]
     if avx2_fma() {
-        // SAFETY: AVX2 and FMA were detected at run time; the four lengths
-        // were asserted equal above.
+        // SAFETY: AVX2 and FMA were detected at run time; all four slices are
+        // `len` long.
         unsafe { x8::mag_ang_batch(dx, dy, mag, ang) };
         return;
     }
@@ -304,15 +307,17 @@ pub(super) fn mag_ang_batch(dx: &[f32], dy: &[f32], mag: &mut [f32], ang: &mut [
     }
 }
 
-/// Grow `v` to at least `len` without re-zeroing what is already there.
+/// Make `v` at least `len` long, leaving it alone when it already is.
 ///
-/// The buffers these back are fully overwritten before they are read, so the
-/// fill value never survives; `Vec::clear` + `resize` would zero every element
-/// once per keypoint for nothing.
+/// The buffers these back are fully overwritten before they are read, so
+/// neither the old contents nor the fill value survive: a short buffer is
+/// replaced rather than resized, which copies nothing and keeps the capacity
+/// at exactly `len` instead of `Vec`'s amortised doubling. `Vec::clear` +
+/// `resize` would zero every element once per keypoint for nothing.
 #[inline]
 pub(super) fn grow_to(v: &mut Vec<f32>, len: usize) {
     if v.len() < len {
-        v.resize(len, 0.0);
+        *v = vec![0.0; len];
     }
 }
 

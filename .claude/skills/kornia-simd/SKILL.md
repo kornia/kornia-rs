@@ -22,8 +22,10 @@ The authoritative guide is `crates/kornia-imgproc/SIMD.md`; read it first.
   test-only switch that forces scalar, run on a one-thread rayon pool so nested
   loops see it (`FORCE_SCALAR` in `crates/kornia-imgproc/src/features/sift/hal.rs`).
 - An index or offset computed from float data must survive NaN/inf: x86
-  `cvttps` gives `i32::MIN` where Rust's `as i32` gives 0, and `minps`/`maxps`
-  return the second operand on NaN where `f32::min`/`max` return the other.
+  `cvttps` gives `i32::MIN` for NaN, ±inf and out-of-range values, where Rust's
+  `as i32` gives 0 for NaN and saturates the rest (so a NaN-to-zero mask is not
+  a bounds check), and `minps`/`maxps` return the second operand on NaN where
+  `f32::min`/`max` return the other.
   Mask or clamp before it addresses memory, and test non-finite input through
   the public entry point.
 - Every `unsafe` intrinsic block has `// SAFETY:`; gate with

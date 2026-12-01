@@ -165,19 +165,30 @@ fn blur_layer_strips(
         );
         return;
     }
-    fn split(o: Option<&mut [f32]>, p: usize, chunk: usize, n: usize) -> Vec<Option<&mut [f32]>> {
-        match o {
-            Some(o) => o[..p].chunks_mut(chunk).map(Some).collect(),
-            None => (0..n).map(|_| None).collect(),
-        }
+    // Each present output is cut straight into its strips, zipped with the
+    // rings: `ceil(h / strip)` chunks of `strip` rows, one per ring. Collecting
+    // the chunks first cost two allocations per layer.
+    let chunk = strip * w;
+    let sc = scratch[..n_strips].par_iter_mut();
+    match (dst, dog) {
+        (Some(d), Some(g)) => d[..p]
+            .par_chunks_mut(chunk)
+            .zip(g[..p].par_chunks_mut(chunk))
+            .zip(sc)
+            .enumerate()
+            .for_each(|(k, ((d, g), sc))| run(k, Some(d), Some(g), sc)),
+        (Some(d), None) => d[..p]
+            .par_chunks_mut(chunk)
+            .zip(sc)
+            .enumerate()
+            .for_each(|(k, (d, sc))| run(k, Some(d), None, sc)),
+        (None, Some(g)) => g[..p]
+            .par_chunks_mut(chunk)
+            .zip(sc)
+            .enumerate()
+            .for_each(|(k, (g, sc))| run(k, None, Some(g), sc)),
+        (None, None) => {}
     }
-    let dsts = split(dst, p, strip * w, n_strips);
-    let dogs = split(dog, p, strip * w, n_strips);
-    dsts.into_par_iter()
-        .zip(dogs)
-        .zip(scratch[..n_strips].par_iter_mut())
-        .enumerate()
-        .for_each(|(k, ((d, g), sc))| run(k, d, g, sc));
 }
 
 /// Rows `y0..y1` of one layer; `out` and `dg` hold exactly those rows.
@@ -296,7 +307,10 @@ fn blur_row(
     ext: &mut Vec<f32>,
 ) {
     let w = s.len();
-    if w > 2 * n2 {
+    // The vector interiors read `kernel.len()` taps from `x - n2`, so they
+    // need exactly `2 * n2 + 1`. Every caller passes `n2 = kernel.len() / 2`
+    // of an odd kernel; anything else takes the checked border loop below.
+    if w > 2 * n2 && kernel.len() == 2 * n2 + 1 {
         // Materialise the reflected edges once and run the vector interior
         // over the whole row (FilterEngine's shape). The old border loops paid
         // `ksize` scalar serial-latency FMAs and a `refl101` per TAP per border
@@ -318,21 +332,24 @@ fn blur_row(
             // the vector interior instead of a `refl101` per tap. Output `x`
             // centres on `ext[x + n2]`, hence the `x0` offsets.
             //
-            // SAFETY: `ext` is `w + 2 * n2` long and `w > 2 * n2`. Each call's
-            // `x0 >= n2` and `x0 + d.len() + n2` is `2*n2 + n2`, `w + n2` and
-            // `w + 2*n2` — all within `ext`.
+            // SAFETY: `ext` is `w + 2 * n2` long, `w > 2 * n2`, and
+            // `kernel.len() == 2 * n2 + 1`. Each call's `x0 >= n2` and
+            // `x0 + d.len() + n2` is `2*n2 + n2`, `w + n2` and `w + 2*n2` —
+            // all within `ext`.
             unsafe {
                 row_interior(ext, &mut d[..n2], n2, n2, kernel);
                 row_interior_sym(ext, &mut d[n2..w - n2], 2 * n2, n2, kernel);
                 row_interior(ext, &mut d[w - n2..], w, n2, kernel);
             }
         } else {
-            // SAFETY: as above, `n2 + w + n2 == ext.len()`.
+            // SAFETY: as above, `n2 + w + n2 == ext.len()` and
+            // `kernel.len() == 2 * n2 + 1`.
             unsafe { row_interior(ext, d, n2, n2, kernel) };
         }
         return;
     }
-    // Narrower than the kernel: every column is a border column.
+    // Narrower than the kernel, or a kernel the vector interior cannot take:
+    // every column goes through the checked border path.
     for (x, out) in d.iter_mut().enumerate() {
         *out = row_border(s, w, x, n2, kernel);
     }
@@ -351,11 +368,12 @@ fn row_border(s: &[f32], w: usize, x: usize, n2: usize, kernel: &[f32]) -> f32 {
 /// # Safety
 ///
 /// `s` must hold `x0 - n2 .. x0 + d.len() + n2`: `x0 >= n2` and
-/// `x0 + d.len() + n2 <= s.len()`. The vector body loads without bounds checks.
+/// `x0 + d.len() + n2 <= s.len()`, and `kernel.len() == 2 * n2 + 1` so the
+/// taps stay inside that range. The vector body loads without bounds checks.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn row_interior(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
-    debug_assert!(x0 >= n2 && x0 + d.len() + n2 <= s.len());
+    debug_assert!(x0 >= n2 && x0 + d.len() + n2 <= s.len() && kernel.len() == 2 * n2 + 1);
     use std::arch::aarch64::*;
     let len = d.len();
     let mut i = 0usize;
@@ -366,7 +384,8 @@ unsafe fn row_interior(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &
     // accumulator the loop is `acc = fma(acc, ...)` repeated `ksize` times, and
     // at ~4-cycle FMA latency that is latency-bound, not throughput-bound:
     // measured 0.98 vector ops/cycle against the ~2 this core can sustain.
-    // SAFETY: the caller's interior bounds keep every load inside the row.
+    // SAFETY: the caller's interior bounds and `kernel.len() == 2 * n2 + 1`
+    // keep every load inside the row.
     unsafe {
         while i + 16 <= len {
             let b = s.as_ptr().add(x0 + i - n2);
@@ -499,11 +518,12 @@ fn row_interior_sym_scalar(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kerne
 /// # Safety
 ///
 /// `s` must hold `x0 - n2 .. x0 + d.len() + n2`: `x0 >= n2` and
-/// `x0 + d.len() + n2 <= s.len()`. The vector body loads without bounds checks.
+/// `x0 + d.len() + n2 <= s.len()`, and `kernel.len() == 2 * n2 + 1` so the
+/// taps stay inside that range. The vector body loads without bounds checks.
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
 unsafe fn row_interior(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
-    debug_assert!(x0 >= n2 && x0 + d.len() + n2 <= s.len());
+    debug_assert!(x0 >= n2 && x0 + d.len() + n2 <= s.len() && kernel.len() == 2 * n2 + 1);
     #[cfg(target_arch = "x86_64")]
     if super::hal::avx2_fma() {
         // SAFETY: AVX2 and FMA were detected at run time; this function's own
@@ -536,14 +556,14 @@ fn row_interior_scalar(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &
 ///
 /// # Safety
 ///
-/// AVX2 and FMA must be available, and `s` must hold `x0 - n2 .. x0 + d.len() +
-/// n2` (the caller's interior bounds).
+/// AVX2 and FMA must be available, `s` must hold `x0 - n2 .. x0 + d.len() +
+/// n2` (the caller's interior bounds), and `kernel.len() == 2 * n2 + 1`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn row_interior_avx2(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
     use std::arch::x86_64::*;
     let len = d.len();
-    debug_assert!(x0 >= n2 && x0 + len + n2 <= s.len());
+    debug_assert!(x0 >= n2 && x0 + len + n2 <= s.len() && kernel.len() == 2 * n2 + 1);
     let mut i = 0usize;
     let k0 = _mm256_set1_ps(kernel[0]);
     while i + 32 <= len {
