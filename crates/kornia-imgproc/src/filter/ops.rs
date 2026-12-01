@@ -2197,9 +2197,10 @@ mod tests {
             let mut dy = Image::<f32, 1>::from_size_val(size, 0.0)?;
             scharr_spatial_gradient_float(&src, &mut dx, &mut dy)?;
             for i in 0..width * height {
-                let at = format!("{width}x{height} at {i}");
-                assert_eq!(dx.as_slice()[i].to_bits(), expected_dx[i].to_bits(), "{at}");
-                assert_eq!(dy.as_slice()[i].to_bits(), expected_dy[i].to_bits(), "{at}");
+                // formatted only on failure: a `format!` per pixel was most of this test
+                let (x, y) = (dx.as_slice()[i].to_bits(), dy.as_slice()[i].to_bits());
+                assert_eq!(x, expected_dx[i].to_bits(), "{width}x{height} at {i}");
+                assert_eq!(y, expected_dy[i].to_bits(), "{width}x{height} at {i}");
             }
         }
         Ok(())

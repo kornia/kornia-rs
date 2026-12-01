@@ -11,14 +11,20 @@ and checks the recovered relative pose against the EuRoC ground truth:
     Rotation:      2.7021°  (Vicon-derived, allow ≤ 5°)
     Translation:   direction [0.2422, -0.2330, 0.9418]   (allow ≤ 15°)
 
-The same test exists Rust-side at
-`crates/kornia-3d/src/pose/twoview.rs::test_two_view_euroc_mh01`.
+The same pose check exists Rust-side in `crates/kornia-3d/src/pose/twoview/tests.rs`:
+`test_two_view_euroc_mh01` on frozen ORB matches, and `test_two_view_euroc_mh01_orb`
+on live ones (release builds only). There the translation check is signed (camera 2's
+centre in camera 1), so it also rejects the inverse pose; the one here is not.
 """
 import numpy as np
 import os
 import pytest
 
 import kornia_rs as K
+
+# Pure numerics on objects private to each call: the stress run's 8 threads still
+# run every test at once, but 50 iterations each only repeat that work (#1466).
+pytestmark = pytest.mark.iterations(1)
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

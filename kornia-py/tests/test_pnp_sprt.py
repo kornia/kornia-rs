@@ -6,6 +6,10 @@ import pytest
 import kornia_rs
 from kornia_rs.k3d import PnPSolverMethod, solve_pnp_ransac
 
+# Pure numerics on objects private to each call: the stress run's 8 threads still
+# run every test at once, but 50 iterations each only repeat that work (#1466).
+pytestmark = pytest.mark.iterations(1)
+
 
 def _make_scene(n_inliers: int, n_outliers: int, seed: int):
     """Generate a synthetic 3D-2D scene with ground-truth pose."""
