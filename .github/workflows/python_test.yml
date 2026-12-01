@@ -32,6 +32,8 @@ jobs:
   test:
     name: py${{ matrix.python-version }}-linux
     runs-on: ubuntu-latest
+    # A hang would otherwise run to GitHub's 6-hour default (#1456).
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -98,18 +100,18 @@ jobs:
         target: [x86_64, aarch64]
     # Drop the local `.cargo/config.toml` baselines so wheels target stock
     # CPUs and SIMD paths are gated only by per-fn `#[target_feature]` +
-    # runtime `cpu_features()` selection. Override the x86_64 linker too:
-    # `.cargo/config.toml` pins it to `x86_64-linux-gnu-gcc` (the
-    # Debian-named cross compiler used for Jetson-hosted x86_64
-    # cross-test) but the manylinux2014 container is CentOS 7 and only
-    # ships plain `cc`/`gcc`.
+    # runtime `cpu_features()` selection.
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ""
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: "cc"
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-Copt-level=2"
     steps:
       - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The verifier's own pass/fail rules, on synthetic listings; once is
+      # enough, and before the build so a broken rule fails fast.
+      - name: Self-test the SIMD kernel verifier
+        if: matrix.target == 'x86_64'
+        run: python3 kornia-py/scripts/verify_simd_kernels_selftest.py
       - uses: messense/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}

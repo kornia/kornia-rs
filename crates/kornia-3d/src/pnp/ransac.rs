@@ -131,7 +131,8 @@ pub struct RansacParams {
     pub refine: bool,
     /// Optional SPRT configuration to enable Wald's Sequential Probability
     /// Ratio Test for early hypothesis rejection. `None` (default) keeps
-    /// the legacy full-evaluation loop.
+    /// the legacy full-evaluation loop. SPRT can also reject good poses at
+    /// low inlier ratios; see [`SPRTConfig::epsilon`].
     pub sprt: Option<SPRTConfig>,
 }
 

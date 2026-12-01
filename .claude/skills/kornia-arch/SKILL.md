@@ -1,6 +1,6 @@
 ---
 name: kornia-arch
-description: Use first when learning or navigating kornia-rs — workspace layout, crate responsibilities, feature flags, and core types (Tensor, Image<T, C, A>). Trigger on "where does X live", "which crate", "how is the workspace organised", or before touching an unfamiliar crate.
+description: Use first when learning or navigating kornia-rs — workspace layout, crate responsibilities, feature flags, and core types (Tensor, Image<T, C>). Trigger on "where does X live", "which crate", "how is the workspace organised", or before touching an unfamiliar crate.
 ---
 
 # kornia-rs architecture
@@ -22,7 +22,7 @@ PyO3/Maturin Python bindings and C++ bindings.
 |---|---|
 | `kornia-tensor` | N-dimensional tensor |
 | `kornia-tensor-ops` | Tensor operations |
-| `kornia-image` | `Image<T, C, Alloc>` built on tensors (`ImageError`) |
+| `kornia-image` | `Image<T, C>` built on tensors (`ImageError`) |
 | `kornia-imgproc` | resize, color, filters, warp, features, SIMD kernels |
 | `kornia-oxide-kernels` | CUDA kernels written in Rust (cuda-oxide), shipped as PTX (`ptx` feature); loaded by its own `cuda` feature (hidden `kornia_oxide_kernels::__private::kernel`; NVRTC fallback below sm_75 or without PTX), see `docs/cuda-oxide.md` |
 | `kornia-io` | image/video I/O (turbojpeg, gstreamer, v4l) |
@@ -44,7 +44,9 @@ by the lint workflow.
 
 ## Key patterns
 
-- `Image<T, C, Alloc>`: `T` pixel type (`u8`, `f32`), `C` channel count.
+- `Image<T, C>`: `T` pixel type (`u8`, `f32`), `C` channel count.
+  Allocation and memory domain are runtime state. Use an `_in` constructor
+  with `AllocHandle` when the caller must select allocation.
 - imgproc ops take `&src` and a pre-allocated `&mut dst`.
 - I/O entry points live in `kornia::io::functional`.
 - Calibration thresholds (`max_reprojection_error`, `robust_scale_sq`) are in

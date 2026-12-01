@@ -40,9 +40,9 @@ jobs:
             command: cpp-test-release
 
     steps:
+      # No submodules: the C++ tests read tests/data/dog.jpeg from the source tree
+      # and nothing from the apriltag-imgs submodule.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
 
       - uses: ./.github/actions/setup-rust-cache
         with:
