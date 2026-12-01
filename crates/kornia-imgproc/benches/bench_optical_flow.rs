@@ -61,6 +61,7 @@ const CASES: [Case; 4] = [
     },
 ];
 
+/// Sample and quantize a continuous texture shifted by the given pixel displacement.
 fn texture([width, height]: [usize; 2], [dx, dy]: [f32; 2]) -> Image<u8, 1> {
     let pixels = (0..height)
         .flat_map(|row| {
@@ -80,12 +81,14 @@ fn texture([width, height]: [usize; 2], [dx, dy]: [f32; 2]) -> Image<u8, 1> {
     Image::new(ImageSize { width, height }, pixels).expect("valid fixture dimensions")
 }
 
+/// Scale byte intensities to [0, 1] for the f32 benchmark inputs.
 fn normalized(image: &Image<u8, 1>) -> GrayImage {
     image
         .map(|&value| f32::from(value) / 255.0)
         .expect("valid normalized image")
 }
 
+/// Place points on an interior grid with coarse-level clearance or near the horizontal borders.
 fn feature_points(case: Case) -> Vec<[f32; 2]> {
     if case.border {
         let [w, h] = case.dims.map(|v| v as f32);
@@ -114,6 +117,7 @@ fn feature_points(case: Case) -> Vec<[f32; 2]> {
         .collect()
 }
 
+/// Check point counts and require at least 95% of inputs to track within 0.1 px of ground truth.
 fn check_tracks(
     case: Case,
     backend: &str,
@@ -145,6 +149,7 @@ fn check_tracks(
     );
 }
 
+/// Validate fixtures and time preparation, cached tracking, and end-to-end tracking separately.
 fn bench_optical_flow(c: &mut Criterion) {
     #[cfg(feature = "opencv_bench")]
     core::set_num_threads(rayon::current_num_threads() as i32).expect("OpenCV thread count");
@@ -237,6 +242,7 @@ fn bench_optical_flow(c: &mut Criterion) {
 }
 
 #[cfg(feature = "opencv_bench")]
+/// Copy grayscale bytes into an OpenCV CV_8UC1 matrix without rescaling.
 fn image_to_cv_mat(img: &Image<u8, 1>) -> opencv::Result<core::Mat> {
     let mut mat =
         core::Mat::zeros(img.rows() as i32, img.cols() as i32, core::CV_8UC1)?.to_mat()?;
@@ -249,6 +255,7 @@ fn image_to_cv_mat(img: &Image<u8, 1>) -> opencv::Result<core::Mat> {
 }
 
 #[cfg(feature = "opencv_bench")]
+/// Convert feature coordinates to OpenCV points in submission order.
 fn pts_to_cv_vec(pts: &[[f32; 2]]) -> core::Vector<core::Point2f> {
     let mut out = core::Vector::<core::Point2f>::new();
     out.reserve(pts.len());
@@ -259,6 +266,7 @@ fn pts_to_cv_vec(pts: &[[f32; 2]]) -> core::Vector<core::Point2f> {
 }
 
 #[cfg(feature = "opencv_bench")]
+/// Run OpenCV's image-input tracker with the supplied LK settings and no initial flow.
 fn run_opencv_lk_once(
     prev: &core::Mat,
     next: &core::Mat,
