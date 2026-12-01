@@ -23,7 +23,8 @@ The authoritative guide is `crates/kornia-imgproc/SIMD.md`; read it first.
   `crate::simd::cpu_features()`, never `is_x86_feature_detected!` directly
   (it is compile-time-sensitive under `-Ctarget-cpu`, see SIMD.md).
 - Test cross-arch with qemu/binfmt as described in SIMD.md or
-  `pixi run rust-cross-test-aarch64`.
+  `pixi run rust-cross-test-aarch64`. Use qemu for correctness and dispatch,
+  then collect performance numbers on native hardware.
 - Benchmark before and after (`cargo bench`, best-of-N rounds). Report numbers
   in the PR. iai-callgrind runner version must exactly match the
   `iai-callgrind` dev-dependency version.
