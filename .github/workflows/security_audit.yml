@@ -111,4 +111,4 @@ jobs:
             --ignore RUSTSEC-2026-0545 \
             --ignore RUSTSEC-2026-0546 \
             --ignore RUSTSEC-2026-0547 \
-            --ignore RUSTSEC-2026-0548 
+            --ignore RUSTSEC-2026-0548
