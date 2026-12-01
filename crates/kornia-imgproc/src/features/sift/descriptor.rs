@@ -373,7 +373,14 @@ unsafe fn scatter_avx2(
         let of = _mm256_floor_ps(ob);
         let r0 = _mm256_cvttps_epi32(rf);
         let c0 = _mm256_cvttps_epi32(cf);
-        let mut o0 = _mm256_cvttps_epi32(of);
+        // `ob` comes from the gradient angle and is NaN wherever the patch
+        // holds a non-finite pixel (the public entry accepts any `f32`).
+        // `cvttps` turns NaN into `i32::MIN`, which used to become a wild
+        // histogram offset; zero those lanes, as Rust's `NaN as i32` does in
+        // `floor_i`. (`rbin`/`cbin` are geometric and passed a range test,
+        // so `r0`/`c0` are always in `-1..D`.)
+        let ob_ord = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_ORD_Q>(ob, ob));
+        let mut o0 = _mm256_and_si256(_mm256_cvttps_epi32(of), ob_ord);
         rb = _mm256_sub_ps(rb, rf);
         cb = _mm256_sub_ps(cb, cf);
         ob = _mm256_sub_ps(ob, of);
@@ -385,6 +392,13 @@ unsafe fn scatter_avx2(
         o0 = _mm256_sub_epi32(
             o0,
             _mm256_and_si256(_mm256_cmpgt_epi32(o0, _mm256_set1_epi32(N as i32 - 1)), vn),
+        );
+        // Memory safety must not rest on float semantics: clamp to `0..N`.
+        // For any finite angle the wrapped bin is already in range (`ob` is
+        // in `[-8, 8]`), so this changes no value; it only bounds the offset.
+        o0 = _mm256_min_epi32(
+            _mm256_max_epi32(o0, _mm256_setzero_si256()),
+            _mm256_set1_epi32(N as i32 - 1),
         );
 
         let m = _mm256_mul_ps(

@@ -25,8 +25,21 @@ use std::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub(super) fn avx2_fma() -> bool {
+    #[cfg(test)]
+    if FORCE_SCALAR.with(|f| f.get()) {
+        return false;
+    }
     let c = crate::simd::cpu_features();
     c.has_avx2 && c.has_fma
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    /// Test-only: while set, [`avx2_fma`] reports `false` on this thread, so a
+    /// test can run the scalar fallback on an AVX2 host and compare the two.
+    /// Per thread, so run the pipeline on a one-thread rayon pool and set it
+    /// on that pool's worker.
+    pub(super) static FORCE_SCALAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Reciprocal: estimate plus exactly two Newton-Raphson steps.
@@ -452,9 +465,11 @@ pub mod x4 {
 /// same table entry and exponent bits for `exp`. So switching a buffer between
 /// this and the scalar tail cannot change a result.
 ///
-/// The inputs are finite (gradient stencils and patch weights of a finite
-/// image). `minps`/`maxps` and Rust's `f32::min`/`max`/`clamp` disagree only
-/// when an operand is NaN, which is outside that contract.
+/// That includes non-finite input: the public entry accepts any `f32` image, so
+/// a NaN or infinite pixel reaches these as a NaN gradient. `minps`/`maxps`
+/// return their *second* operand when either is NaN, while `f32::min`/`max`
+/// return the non-NaN one and `f32::clamp` keeps a NaN, so the operand order
+/// and the NaN blends below are what keep the two forms in step there.
 #[cfg(target_arch = "x86_64")]
 mod x8 {
     use super::{atan2_deg, exp, magnitude, ATAN_C, EXP_C, EXP_TAB};
@@ -465,9 +480,11 @@ mod x8 {
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn exp8(x: __m256, c: &super::ExpConsts, tab: &[f32; 64]) -> __m256 {
+        // `x.clamp(minval, maxval)`: with the bound first, a NaN `x` is the
+        // operand returned, so it survives as it does in `f32::clamp`.
         let x = _mm256_min_ps(
-            _mm256_max_ps(x, _mm256_set1_ps(c.minval)),
             _mm256_set1_ps(c.maxval),
+            _mm256_max_ps(_mm256_set1_ps(c.minval), x),
         );
         let x = _mm256_mul_ps(x, _mm256_set1_ps(c.prescale));
         // Explicit rounding mode rather than MXCSR's, so this is
@@ -476,7 +493,7 @@ mod x8 {
         let xi = _mm256_cvttps_epi32(xr);
         let xf = _mm256_mul_ps(_mm256_sub_ps(x, xr), _mm256_set1_ps(c.postscale));
 
-        let t = _mm256_gather_ps_table(tab, _mm256_and_si256(xi, _mm256_set1_epi32(63)));
+        let t = gather_table8(tab, _mm256_and_si256(xi, _mm256_set1_epi32(63)));
         let e = _mm256_add_epi32(_mm256_srai_epi32(xi, 6), _mm256_set1_epi32(127));
         let e = _mm256_min_epi32(
             _mm256_max_epi32(e, _mm256_setzero_si256()),
@@ -491,10 +508,14 @@ mod x8 {
         _mm256_mul_ps(z, yf)
     }
 
-    /// `tab[idx]` for eight indices already masked to `0..64`.
+    /// `tab[idx]` for eight indices.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 must be available, and every lane of `idx` must be in `0..64`.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn _mm256_gather_ps_table(tab: &[f32; 64], idx: __m256i) -> __m256 {
+    unsafe fn gather_table8(tab: &[f32; 64], idx: __m256i) -> __m256 {
         // SAFETY: every lane of `idx` is in 0..64 (masked by the caller), so
         // each gathered address is inside `tab`.
         _mm256_i32gather_ps::<4>(tab.as_ptr(), idx)
@@ -552,8 +573,12 @@ mod x8 {
             // atan2_deg, portable form: a true division.
             let ax = _mm256_andnot_ps(sign, x);
             let ay = _mm256_andnot_ps(sign, y);
-            let tmin = _mm256_min_ps(ax, ay);
-            let tmax = _mm256_max_ps(ax, ay);
+            // `ax.min(ay)` / `ax.max(ay)`: the intrinsics return `ay` when
+            // either is NaN, `f32` returns the non-NaN operand — so where
+            // only `ay` is NaN, take `ax`.
+            let ay_nan = _mm256_cmp_ps::<_CMP_UNORD_Q>(ay, ay);
+            let tmin = _mm256_blendv_ps(_mm256_min_ps(ax, ay), ax, ay_nan);
+            let tmax = _mm256_blendv_ps(_mm256_max_ps(ax, ay), ax, ay_nan);
             let cc = _mm256_div_ps(tmin, _mm256_add_ps(tmax, eps));
             let c2 = _mm256_mul_ps(cc, cc);
             let mut a = _mm256_fmadd_ps(c2, p7, p5);
@@ -604,24 +629,33 @@ mod x8_tests {
         for (i, y) in ys.iter_mut().enumerate().take(64) {
             *y = if i % 2 == 0 { 0.0 } else { -0.0 };
         }
+        // Non-finite gradients reach these from a NaN or infinite pixel; put
+        // every pairing of them in either operand, in lanes the vector body
+        // covers.
+        let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, 3.5];
+        let mut xs = xs;
+        let mut k = 64;
+        for &x in &odd {
+            for &y in &odd {
+                xs[k] = x;
+                ys[k] = y;
+                k += 1;
+            }
+        }
         let (mut m, mut a) = (vec![0.0f32; n], vec![0.0f32; n]);
         // SAFETY: AVX2 and FMA were detected above; all buffers are `n` long.
         unsafe { x8::mag_ang_batch(&xs, &ys, &mut m, &mut a) };
         let mut e: Vec<f32> = xs.iter().map(|x| x * 0.05).collect();
         // SAFETY: as above.
         unsafe { x8::exp_batch(&mut e) };
+        // Bit for bit, except that two NaNs agree whatever their payload.
+        let same = |p: f32, q: f32| p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan());
         for i in 0..n {
-            assert_eq!(
-                m[i].to_bits(),
-                magnitude(xs[i], ys[i]).to_bits(),
-                "magnitude {i}"
-            );
-            assert_eq!(
-                a[i].to_bits(),
-                atan2_deg(ys[i], xs[i]).to_bits(),
-                "atan2 {i}"
-            );
-            assert_eq!(e[i].to_bits(), exp(xs[i] * 0.05).to_bits(), "exp {i}");
+            let (x, y) = (xs[i], ys[i]);
+            let ctx = format!("{i}: x {x} y {y}");
+            assert!(same(m[i], magnitude(x, y)), "magnitude {ctx}");
+            assert!(same(a[i], atan2_deg(y, x)), "atan2 {ctx}");
+            assert!(same(e[i], exp(x * 0.05)), "exp {ctx}");
         }
     }
 }

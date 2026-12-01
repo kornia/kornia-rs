@@ -48,10 +48,11 @@ pub(super) fn min_rows(w: usize) -> usize {
 // than L1 residency returns. Do not retry without addressing the prefetcher.
 // The row strips of `blur_layer` keep full-width rows for exactly that reason.
 
-/// Per-thread scratch for [`blur_layer`]'s strips, kept across calls and frames
-/// so a steady-state pyramid allocates nothing.
+/// Scratch for one [`blur_layer`] strip. The caller owns one per strip (the
+/// SIFT workspace keeps them), so a steady-state pyramid allocates nothing
+/// and the memory is released with the workspace.
 #[derive(Default)]
-struct StripScratch {
+pub(super) struct StripScratch {
     /// Row-filtered rows, `2 * (2 * n2 + 1)` of them; see [`blur_strip`].
     ring: Vec<f32>,
     /// One source row with its reflected edges; see [`blur_row`].
@@ -60,15 +61,10 @@ struct StripScratch {
     pairs: Vec<(usize, usize, f32)>,
 }
 
-thread_local! {
-    static STRIP_SCRATCH: std::cell::RefCell<StripScratch> =
-        std::cell::RefCell::new(StripScratch::default());
-}
-
 /// One scale-space layer: `dst = G * src` and `dog = dst - src`.
 ///
 /// The row and column passes are fused per strip of output rows: each task
-/// row-filters the rows its strip needs into a small per-thread ring and runs
+/// row-filters the rows its strip needs into a small ring and runs
 /// the column pass straight out of it, so the row-filtered plane never exists.
 /// The two-pass form wrote that plane and read it back, two full-plane trips
 /// through the cache hierarchy per layer, and it needed a parallel region for
@@ -85,6 +81,10 @@ thread_local! {
 ///
 /// Strips change only which rows are filtered when, never an expression, so the
 /// result does not depend on the strip height or the thread count.
+///
+/// `scratch` holds one ring per strip and is grown as needed; each ring is
+/// `2 * ksize` rows of `w` floats.
+#[allow(clippy::too_many_arguments)]
 pub fn blur_layer(
     src: &[f32],
     dst: Option<&mut [f32]>,
@@ -93,9 +93,10 @@ pub fn blur_layer(
     h: usize,
     kernel: &[f32],
     symmetric: bool,
+    scratch: &mut Vec<StripScratch>,
 ) {
     let strip = strip_rows(w, h, kernel.len() / 2);
-    blur_layer_strips(src, dst, dog, w, h, kernel, symmetric, strip);
+    blur_layer_strips(src, dst, dog, w, h, kernel, symmetric, strip, scratch);
 }
 
 /// Output rows per [`blur_layer`] task.
@@ -125,6 +126,7 @@ fn blur_layer_strips(
     kernel: &[f32],
     symmetric: bool,
     strip: usize,
+    scratch: &mut Vec<StripScratch>,
 ) {
     let p = w * h;
     debug_assert!(src.len() >= p);
@@ -134,18 +136,13 @@ fn blur_layer_strips(
     }
     let strip = strip.clamp(1, h);
     let n_strips = h.div_ceil(strip);
-    fn split(o: Option<&mut [f32]>, p: usize, chunk: usize, n: usize) -> Vec<Option<&mut [f32]>> {
-        match o {
-            Some(o) => o[..p].chunks_mut(chunk).map(Some).collect(),
-            None => (0..n).map(|_| None).collect(),
-        }
+    if scratch.len() < n_strips {
+        scratch.resize_with(n_strips, StripScratch::default);
     }
-    let dsts = split(dst, p, strip * w, n_strips);
-    let dogs = split(dog, p, strip * w, n_strips);
-    let run = |k: usize, d: Option<&mut [f32]>, g: Option<&mut [f32]>| {
+    let run = |k: usize, d: Option<&mut [f32]>, g: Option<&mut [f32]>, sc: &mut StripScratch| {
         let y0 = k * strip;
         let y1 = (y0 + strip).min(h);
-        STRIP_SCRATCH.with_borrow_mut(|sc| match (d, g) {
+        match (d, g) {
             (Some(d), Some(g)) => {
                 blur_strip::<true, true>(src, d, g, w, h, y0, y1, kernel, symmetric, sc)
             }
@@ -156,18 +153,31 @@ fn blur_layer_strips(
                 blur_strip::<false, true>(src, &mut [], g, w, h, y0, y1, kernel, symmetric, sc)
             }
             (None, None) => {}
-        });
+        }
     };
     if n_strips == 1 {
-        // Inline: no rayon entry for a single strip.
-        let (d, g) = (dsts.into_iter().next(), dogs.into_iter().next());
-        run(0, d.flatten(), g.flatten());
-    } else {
-        dsts.into_par_iter()
-            .zip(dogs)
-            .enumerate()
-            .for_each(|(k, (d, g))| run(k, d, g));
+        // Inline: no rayon entry and no per-strip bookkeeping for one strip.
+        run(
+            0,
+            dst.map(|d| &mut d[..p]),
+            dog.map(|g| &mut g[..p]),
+            &mut scratch[0],
+        );
+        return;
     }
+    fn split(o: Option<&mut [f32]>, p: usize, chunk: usize, n: usize) -> Vec<Option<&mut [f32]>> {
+        match o {
+            Some(o) => o[..p].chunks_mut(chunk).map(Some).collect(),
+            None => (0..n).map(|_| None).collect(),
+        }
+    }
+    let dsts = split(dst, p, strip * w, n_strips);
+    let dogs = split(dog, p, strip * w, n_strips);
+    dsts.into_par_iter()
+        .zip(dogs)
+        .zip(scratch[..n_strips].par_iter_mut())
+        .enumerate()
+        .for_each(|(k, ((d, g), sc))| run(k, d, g, sc));
 }
 
 /// Rows `y0..y1` of one layer; `out` and `dg` hold exactly those rows.
@@ -242,18 +252,25 @@ fn blur_strip<const STORE: bool, const DOG: bool>(
             if STORE { &mut out[o..o + w] } else { &mut [] },
             if DOG { &mut dg[o..o + w] } else { &mut [] },
         );
-        column_row::<STORE, DOG>(
-            ring,
-            orow,
-            &src[y * w..y * w + w],
-            grow,
-            w,
-            c0,
-            interior,
-            n2,
-            kernel,
-            pairs,
-        );
+        // SAFETY: `c0` and every `pairs` offset are ring slots below `2 * r`,
+        // so each names a whole row of `ring` (`2 * r * w` long); on the
+        // interior path they are `c0 ± j*w` with `c0 = (base + n2) * w` and
+        // `base + 2 * n2 < 2 * r`. `orow`/`grow` are `w` long when their flag
+        // is set, as is the `src` row.
+        unsafe {
+            column_row::<STORE, DOG>(
+                ring,
+                orow,
+                &src[y * w..y * w + w],
+                grow,
+                w,
+                c0,
+                interior,
+                n2,
+                kernel,
+                pairs,
+            )
+        };
     }
 }
 
@@ -300,11 +317,18 @@ fn blur_row(
             // had in this mode, but read the reflected taps from `ext` through
             // the vector interior instead of a `refl101` per tap. Output `x`
             // centres on `ext[x + n2]`, hence the `x0` offsets.
-            row_interior(ext, &mut d[..n2], n2, n2, kernel);
-            row_interior_sym(ext, &mut d[n2..w - n2], 2 * n2, n2, kernel);
-            row_interior(ext, &mut d[w - n2..], w, n2, kernel);
+            //
+            // SAFETY: `ext` is `w + 2 * n2` long and `w > 2 * n2`. Each call's
+            // `x0 >= n2` and `x0 + d.len() + n2` is `2*n2 + n2`, `w + n2` and
+            // `w + 2*n2` — all within `ext`.
+            unsafe {
+                row_interior(ext, &mut d[..n2], n2, n2, kernel);
+                row_interior_sym(ext, &mut d[n2..w - n2], 2 * n2, n2, kernel);
+                row_interior(ext, &mut d[w - n2..], w, n2, kernel);
+            }
         } else {
-            row_interior(ext, d, n2, n2, kernel);
+            // SAFETY: as above, `n2 + w + n2 == ext.len()`.
+            unsafe { row_interior(ext, d, n2, n2, kernel) };
         }
         return;
     }
@@ -324,9 +348,14 @@ fn row_border(s: &[f32], w: usize, x: usize, n2: usize, kernel: &[f32]) -> f32 {
     acc
 }
 
+/// # Safety
+///
+/// `s` must hold `x0 - n2 .. x0 + d.len() + n2`: `x0 >= n2` and
+/// `x0 + d.len() + n2 <= s.len()`. The vector body loads without bounds checks.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn row_interior(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
+unsafe fn row_interior(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
+    debug_assert!(x0 >= n2 && x0 + d.len() + n2 <= s.len());
     use std::arch::aarch64::*;
     let len = d.len();
     let mut i = 0usize;
@@ -383,9 +412,15 @@ fn row_interior(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) 
 }
 
 /// Symmetric row interior: half the taps, four independent accumulators.
+///
+/// # Safety
+///
+/// `s` must hold `x0 - n2 .. x0 + d.len() + n2`: `x0 >= n2` and
+/// `x0 + d.len() + n2 <= s.len()`. The vector body loads without bounds checks.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn row_interior_sym(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
+unsafe fn row_interior_sym(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
+    debug_assert!(x0 >= n2 && x0 + d.len() + n2 <= s.len());
     use std::arch::aarch64::*;
     let len = d.len();
     let mut i = 0usize;
@@ -426,13 +461,20 @@ fn row_interior_sym(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f3
     }
 }
 
+/// Symmetric row interior, dispatching to AVX2 or the scalar form.
+///
+/// # Safety
+///
+/// `s` must hold `x0 - n2 .. x0 + d.len() + n2`: `x0 >= n2` and
+/// `x0 + d.len() + n2 <= s.len()`. The vector body loads without bounds checks.
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
-fn row_interior_sym(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
+unsafe fn row_interior_sym(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
+    debug_assert!(x0 >= n2 && x0 + d.len() + n2 <= s.len());
     #[cfg(target_arch = "x86_64")]
     if super::hal::avx2_fma() {
-        // SAFETY: AVX2 and FMA were detected at run time; the caller's
-        // interior bounds keep every load inside the row.
+        // SAFETY: AVX2 and FMA were detected at run time; this function's own
+        // contract is `row_interior_sym_avx2`'s bounds requirement.
         unsafe { row_interior_sym_avx2(s, d, x0, n2, kernel) };
         return;
     }
@@ -452,13 +494,20 @@ fn row_interior_sym_scalar(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kerne
     }
 }
 
+/// Row interior, dispatching to AVX2 or the scalar form.
+///
+/// # Safety
+///
+/// `s` must hold `x0 - n2 .. x0 + d.len() + n2`: `x0 >= n2` and
+/// `x0 + d.len() + n2 <= s.len()`. The vector body loads without bounds checks.
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
-fn row_interior(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
+unsafe fn row_interior(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
+    debug_assert!(x0 >= n2 && x0 + d.len() + n2 <= s.len());
     #[cfg(target_arch = "x86_64")]
     if super::hal::avx2_fma() {
-        // SAFETY: AVX2 and FMA were detected at run time; the caller's
-        // interior bounds keep every load inside the row.
+        // SAFETY: AVX2 and FMA were detected at run time; this function's own
+        // contract is `row_interior_avx2`'s bounds requirement.
         unsafe { row_interior_avx2(s, d, x0, n2, kernel) };
         return;
     }
@@ -585,9 +634,16 @@ unsafe fn row_interior_sym_avx2(s: &[f32], d: &mut [f32], x0: usize, n2: usize, 
 /// When `DOG`, `dg` receives `blurred - lo` from the value already in
 /// registers — the same saving the CUDA path takes — and when `STORE`, `out`
 /// receives the blurred row. A slice whose flag is off is never touched.
+///
+/// # Safety
+///
+/// `c0 + w` and every `pairs` offset plus `w` must be at most `src.len()`;
+/// when `interior`, the pair offsets must be exactly `c0 ± j*w` for `j` in
+/// `1..=n2`. `out` must be `w` long when `STORE`, `lo` and `dg` when `DOG`.
+/// The vector bodies load and store without bounds checks.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn column_row<const STORE: bool, const DOG: bool>(
+unsafe fn column_row<const STORE: bool, const DOG: bool>(
     src: &[f32],
     out: &mut [f32],
     lo: &[f32],
@@ -600,6 +656,17 @@ fn column_row<const STORE: bool, const DOG: bool>(
     pairs: &[(usize, usize, f32)],
 ) {
     debug_assert_eq!(pairs.len(), n2);
+    debug_assert!(c0 + w <= src.len());
+    debug_assert!(pairs
+        .iter()
+        .all(|&(a, b, _)| a + w <= src.len() && b + w <= src.len()));
+    debug_assert!(
+        !interior
+            || pairs
+                .iter()
+                .enumerate()
+                .all(|(j, &(a, b, _))| a == c0 + (j + 1) * w && b + (j + 1) * w == c0)
+    );
     debug_assert!(!STORE || out.len() >= w);
     debug_assert!(!DOG || (lo.len() >= w && dg.len() >= w));
     #[cfg(not(target_arch = "aarch64"))]
@@ -714,9 +781,8 @@ fn column_row<const STORE: bool, const DOG: bool>(
     {
         #[cfg(target_arch = "x86_64")]
         if super::hal::avx2_fma() {
-            // SAFETY: AVX2 and FMA were detected at run time. `pairs` holds
-            // reflected row bases, so every `base + x` with `x < w` is inside
-            // `src`; `out`, `lo` and `dg` (when `DOG`) are `w` long.
+            // SAFETY: AVX2 and FMA were detected at run time; this function's
+            // own contract is `column_row_avx2`'s.
             unsafe { column_row_avx2::<STORE, DOG>(src, out, lo, dg, w, c0, k0, pairs) };
             return;
         }
@@ -917,6 +983,7 @@ mod tests {
         let cfg = super::super::params::SiftConfig::default();
         let mut sigmas = cfg.layer_sigmas();
         sigmas.push(0.7);
+        let mut sc = Vec::new();
         for (w, h) in [
             (37usize, 23usize),
             (130, 70),
@@ -942,6 +1009,7 @@ mod tests {
                             &k,
                             sym,
                             strip,
+                            &mut sc,
                         );
                         let ctx = format!("{w}x{h} sigma {sigma} sym {sym} strip {strip}");
                         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -960,15 +1028,34 @@ mod tests {
         let (w, h) = (37usize, 23usize);
         let src = noise(w * h, 0x9E3779B9);
         let kernel = gaussian_kernel_f32(gaussian_ksize(1.6), 1.6);
+        let mut sc = Vec::new();
 
         let mut layer = vec![0.0f32; w * h];
         let mut dog = vec![0.0f32; w * h];
-        blur_layer(&src, Some(&mut layer), Some(&mut dog), w, h, &kernel, false);
+        blur_layer(
+            &src,
+            Some(&mut layer),
+            Some(&mut dog),
+            w,
+            h,
+            &kernel,
+            false,
+            &mut sc,
+        );
 
         let mut plain = vec![0.0f32; w * h];
-        blur_layer(&src, Some(&mut plain), None, w, h, &kernel, false);
+        blur_layer(&src, Some(&mut plain), None, w, h, &kernel, false, &mut sc);
         let mut only_dog = vec![0.0f32; w * h];
-        blur_layer(&src, None, Some(&mut only_dog), w, h, &kernel, false);
+        blur_layer(
+            &src,
+            None,
+            Some(&mut only_dog),
+            w,
+            h,
+            &kernel,
+            false,
+            &mut sc,
+        );
 
         assert_eq!(layer, plain, "fusing the DoG changed the layer");
         assert_eq!(dog, only_dog, "skipping the store changed the DoG");
@@ -1015,7 +1102,16 @@ mod tests {
             let mut got = vec![0.0f32; w * h];
             // `symmetric = false`: this compares against the reference dump, and
             // the reference's row filter does not pair its taps.
-            blur_layer(&prev, Some(&mut got), None, w, h, &k, false);
+            blur_layer(
+                &prev,
+                Some(&mut got),
+                None,
+                w,
+                h,
+                &k,
+                false,
+                &mut Vec::new(),
+            );
 
             let bad = got
                 .iter()

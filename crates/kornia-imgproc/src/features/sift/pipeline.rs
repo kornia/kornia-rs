@@ -47,7 +47,7 @@ use super::orient::{assign_orientations, OrientScratch, OrientedKeypoint};
 use super::params::{
     gaussian_kernel_f32, gaussian_ksize, validate_source, SiftConfig, SiftConfigError,
 };
-use super::scalespace::{blur_layer, min_rows};
+use super::scalespace::{blur_layer, min_rows, StripScratch};
 
 /// Keypoints per rayon task in the orientation stage. One orientation is
 /// ~2.5 us of work on an AVX2 core, so this keeps a task near the ~100 us a
@@ -284,6 +284,9 @@ pub struct SiftWorkspace {
     /// them is ~1.33x the single-octave slab.
     pyr: Vec<Vec<Vec<f32>>>,
     dog: Vec<f32>,
+    /// One ring per blur strip (see `scalespace::blur_layer`): `2 * ksize`
+    /// rows each, at most one strip per worker thread.
+    strips: Vec<StripScratch>,
 }
 
 impl SiftWorkspace {
@@ -408,6 +411,7 @@ pub fn detect_and_compute(
         g_top,
         pyr,
         dog,
+        strips,
         ..
     } = ws;
     // The base layer is blurred straight from wherever the base lives: the
@@ -428,6 +432,7 @@ pub fn detect_and_compute(
         ch,
         &base_kernel,
         fast,
+        strips,
     );
 
     // KORNIA_SIFT_STAGES=1 breaks the pass down. Each probe is a plain elapsed
@@ -464,10 +469,28 @@ pub fn detect_and_compute(
             let k = &layer_kernels[i - 1];
             let dg = Some(&mut dog[(i - 1) * p..i * p]);
             if i == 1 {
-                blur_layer(&g0[..p], Some(&mut oct[0][..p]), dg, cw, ch, k, fast);
+                blur_layer(
+                    &g0[..p],
+                    Some(&mut oct[0][..p]),
+                    dg,
+                    cw,
+                    ch,
+                    k,
+                    fast,
+                    strips,
+                );
             } else if i <= n_res {
                 let (lo, hi) = oct.split_at_mut(i - 1);
-                blur_layer(&lo[i - 2][..p], Some(&mut hi[0][..p]), dg, cw, ch, k, fast);
+                blur_layer(
+                    &lo[i - 2][..p],
+                    Some(&mut hi[0][..p]),
+                    dg,
+                    cw,
+                    ch,
+                    k,
+                    fast,
+                    strips,
+                );
             } else if i == n_res + 1 {
                 blur_layer(
                     &oct[n_res - 1][..p],
@@ -477,9 +500,10 @@ pub fn detect_and_compute(
                     ch,
                     k,
                     fast,
+                    strips,
                 );
             } else {
-                blur_layer(&g_top[..p], None, dg, cw, ch, k, fast);
+                blur_layer(&g_top[..p], None, dg, cw, ch, k, fast, strips);
             }
         }
 
@@ -504,23 +528,27 @@ pub fn detect_and_compute(
         // allocating a `Vec` per keypoint.
         kps.sort_by_key(|k| k.layer);
         let layers = &*oct;
-        let oriented: Vec<Vec<OrientedKeypoint>> = kps
+        // The refined layer travels with each keypoint as a plain integer
+        // rather than being decoded from the packed `octave` field, which
+        // only has eight bits for it.
+        let oriented: Vec<Vec<(OrientedKeypoint, usize)>> = kps
             .par_iter()
             .with_min_len(MIN_TASK_ORIENT)
             .fold(
-                || (OrientScratch::new(), Vec::new()),
-                |(mut sc, mut o), kp| {
+                || (OrientScratch::new(), Vec::new(), Vec::new()),
+                |(mut sc, mut one, mut o), kp| {
                     // `layer` is in `1..=n_res`: refinement rejects any other.
-                    let gl = &layers[kp.layer as usize - 1][..p];
-                    assign_orientations(gl, cw, ch, kp, cfg, &mut o, &mut sc);
-                    (sc, o)
+                    let layer = kp.layer as usize;
+                    let gl = &layers[layer - 1][..p];
+                    one.clear();
+                    assign_orientations(gl, cw, ch, kp, cfg, &mut one, &mut sc);
+                    o.extend(one.iter().map(|&k| (k, layer)));
+                    (sc, one, o)
                 },
             )
-            .map(|(_, o)| o)
+            .map(|(_, _, o)| o)
             .collect();
-        for k in oriented.into_iter().flatten() {
-            // The refined layer, as `RawKeypoint::layer` held it.
-            let layer = ((k.octave >> 8) & 255) as usize;
+        for (k, layer) in oriented.into_iter().flatten() {
             all.push((k, octv, layer));
         }
         if probe {
@@ -716,10 +744,13 @@ mod tests {
     #[test]
     fn reused_workspace_regrows_for_more_octaves() {
         let cfg = SiftConfig::default();
-        let mut ws = SiftWorkspace::new();
-        for (w, h) in [(1000usize, 100usize), (300, 300), (1000, 100), (64, 640)] {
-            let img: Vec<f32> = (0..w * h).map(|i| ((i * 37) % 251) as f32).collect();
-            for fo in [FirstOctave::Native, FirstOctave::Double] {
+        // One workspace per first octave: a `Double` call between two shapes
+        // would already have grown it past what the next `Native` frame
+        // needs, and the test would not reach the case that panicked.
+        for fo in [FirstOctave::Native, FirstOctave::Double] {
+            let mut ws = SiftWorkspace::new();
+            for (w, h) in [(1000usize, 100usize), (300, 300), (1000, 100), (64, 640)] {
+                let img: Vec<f32> = (0..w * h).map(|i| ((i * 37) % 251) as f32).collect();
                 let reused = detect_and_compute(&mut ws, &img, w, h, &cfg, fo, usize::MAX, false)
                     .expect("valid configuration");
                 let fresh = detect_and_compute(
@@ -735,6 +766,169 @@ mod tests {
                 .expect("valid configuration");
                 assert_eq!(reused.keypoints, fresh.keypoints, "{w}x{h} {fo:?}");
                 assert_eq!(reused.descriptors, fresh.descriptors, "{w}x{h} {fo:?}");
+            }
+        }
+    }
+
+    /// A textured frame with enough structure for a few hundred keypoints at
+    /// the default contrast threshold.
+    fn textured(w: usize, h: usize) -> Vec<f32> {
+        let mut seed = 0x2545F491u32;
+        (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = ((seed >> 16) & 31) as f32 - 16.0;
+                128.0
+                    + 60.0 * (x * 0.21).sin() * (y * 0.17).cos()
+                    + 40.0 * ((x + y) * 0.05).sin()
+                    + n
+            })
+            .collect()
+    }
+
+    /// `textured` with a 3x3 NaN block and a 3x3 +inf block, as a camera
+    /// pipeline's invalid-pixel markers would put there.
+    fn with_non_finite(mut img: Vec<f32>, w: usize, h: usize) -> Vec<f32> {
+        for (cx, cy, v) in [(w / 2, h / 2, f32::NAN), (w / 3, 2 * h / 3, f32::INFINITY)] {
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    img[(cy + dy) * w + cx + dx] = v;
+                }
+            }
+        }
+        img
+    }
+
+    /// Bit for bit, except that two NaNs agree whatever their payload.
+    fn same_features(p: &SiftFeatures, q: &SiftFeatures) -> Result<(), String> {
+        let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+        if p.keypoints.len() != q.keypoints.len() || p.descriptors.len() != q.descriptors.len() {
+            return Err(format!(
+                "{} vs {} keypoints",
+                p.keypoints.len(),
+                q.keypoints.len()
+            ));
+        }
+        for (i, (a, b)) in p.keypoints.iter().zip(&q.keypoints).enumerate() {
+            let fields = [
+                (a.x, b.x),
+                (a.y, b.y),
+                (a.size, b.size),
+                (a.angle, b.angle),
+                (a.response, b.response),
+            ];
+            if !fields.iter().all(|&(u, v)| same(u, v)) || a.octave != b.octave {
+                return Err(format!("keypoint {i}: {a:?} vs {b:?}"));
+            }
+        }
+        match p
+            .descriptors
+            .iter()
+            .zip(&q.descriptors)
+            .position(|(&a, &b)| !same(a, b))
+        {
+            Some(i) => Err(format!("descriptor value {i}")),
+            None => Ok(()),
+        }
+    }
+
+    /// A non-finite pixel must not take the pipeline out of bounds. It did:
+    /// the AVX2 descriptor scatter turned a NaN orientation bin into
+    /// `i32::MIN` and wrote through it, and the public entry accepts any
+    /// `f32`. Runs on every architecture through the default dispatch.
+    #[test]
+    fn non_finite_pixels_stay_in_bounds() {
+        let (w, h) = (320usize, 240usize);
+        let img = with_non_finite(textured(w, h), w, h);
+        let cfg = SiftConfig::default();
+        for fo in [FirstOctave::Native, FirstOctave::Double] {
+            for fast in [false, true] {
+                let f = detect_and_compute(
+                    &mut SiftWorkspace::new(),
+                    &img,
+                    w,
+                    h,
+                    &cfg,
+                    fo,
+                    usize::MAX,
+                    fast,
+                )
+                .expect("valid configuration");
+                assert_eq!(f.descriptors.len(), f.keypoints.len() * DESCR_LEN);
+            }
+        }
+    }
+
+    /// Every x86 vector path — blur, prefilter, HAL batches, descriptor
+    /// collect and scatter, and the `avx2,fma` builds of the orientation and
+    /// descriptor bodies — against the scalar fallback the same build runs on
+    /// a CPU without AVX2, end to end. Includes non-finite pixels, where the
+    /// vector and scalar forms first disagreed.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_matches_scalar_end_to_end() {
+        use super::super::hal::{avx2_fma, FORCE_SCALAR};
+        if !avx2_fma() {
+            eprintln!("no AVX2+FMA; skipping");
+            return;
+        }
+        // One worker, and the switch set on it: every nested parallel loop
+        // then runs on the thread that sees the switch.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("thread pool");
+        let cfg = SiftConfig::default();
+        // The blur spreads a non-finite pixel over tens of pixels per layer, so
+        // that case needs a frame big enough to keep keypoints clear of it —
+        // and close enough for some descriptor patch to reach it.
+        let clean = (160usize, 120usize, textured(160, 120));
+        let dirty = (
+            320usize,
+            240usize,
+            with_non_finite(textured(320, 240), 320, 240),
+        );
+        for (name, (w, h, img)) in [("clean", &clean), ("non-finite", &dirty)] {
+            let (w, h) = (*w, *h);
+            for fo in [FirstOctave::Native, FirstOctave::Double] {
+                for fast in [false, true] {
+                    let run = |scalar: bool| {
+                        pool.install(|| {
+                            FORCE_SCALAR.with(|f| f.set(scalar));
+                            let r = detect_and_compute(
+                                &mut SiftWorkspace::new(),
+                                img,
+                                w,
+                                h,
+                                &cfg,
+                                fo,
+                                usize::MAX,
+                                fast,
+                            );
+                            FORCE_SCALAR.with(|f| f.set(false));
+                            r.expect("valid configuration")
+                        })
+                    };
+                    let (simd, scalar) = (run(false), run(true));
+                    let ctx = format!("{name} {fo:?} fast={fast}");
+                    assert!(
+                        simd.len() > 30,
+                        "{ctx}: too few keypoints to compare ({})",
+                        simd.len()
+                    );
+                    if name == "non-finite" {
+                        // Otherwise the case never reached the scatter with a
+                        // NaN angle, which is the path that went out of bounds.
+                        assert!(
+                            scalar.descriptors.iter().any(|v| v.is_nan()),
+                            "{ctx}: no descriptor saw the non-finite pixels"
+                        );
+                    }
+                    if let Err(e) = same_features(&simd, &scalar) {
+                        panic!("{ctx}: AVX2 and scalar differ at {e}");
+                    }
+                }
             }
         }
     }
