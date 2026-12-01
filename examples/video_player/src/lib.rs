@@ -252,11 +252,14 @@ fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
 
                 if let Some(duration) = video_reader.get_duration() {
                     ui.add_enabled_ui(is_playing, |ui| {
-                        let response = ui.add_sized(
-                            egui::Vec2::new(ui.available_width(), SLIDER_HEIGHT),
-                            egui::Slider::new(&mut app.slider_pos, 0..=duration.as_secs()),
-                        );
-                        if response.changed() {
+                        if ui
+                            .add_sized(
+                                egui::Vec2::new(ui.available_width(), SLIDER_HEIGHT),
+                                egui::Slider::new(&mut app.slider_pos, 0..=duration.as_secs()),
+                            )
+                            .interact(egui::Sense::DRAG)
+                            .drag_stopped()
+                        {
                             let seek_time = std::time::Duration::from_secs(app.slider_pos);
                             match video_reader
                                 .seek(SeekFlags::ACCURATE | SeekFlags::FLUSH, seek_time)

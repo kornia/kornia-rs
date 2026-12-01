@@ -191,9 +191,7 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
                             }
                         }
                         VideoSamplingMethod::Indices(_) => {
-                            if indices_set.contains(&frame_idx) {
-                                take = true;
-                            }
+                            take = indices_set.contains(&frame_idx);
                         }
                         _ => {}
                     }
