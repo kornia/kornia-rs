@@ -15,6 +15,20 @@
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 
+/// Whether the x86 AVX2+FMA kernels may run on this CPU.
+///
+/// Wheels and the default build target the plain `x86-64` baseline, so every
+/// x86 vector path in this module tree is a `#[target_feature]` kernel picked
+/// here at run time. Without them the portable fallback is not just narrower:
+/// `f32::mul_add` without the `fma` feature is a call into libm's software
+/// `fmaf`, which made every blur tap a function call.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn avx2_fma() -> bool {
+    let c = crate::simd::cpu_features();
+    c.has_avx2 && c.has_fma
+}
+
 /// Reciprocal: estimate plus exactly two Newton-Raphson steps.
 ///
 /// Two, not three: measured against the reference, one step leaves 2540
@@ -211,6 +225,12 @@ pub fn exp(x: f32) -> f32 {
 /// bit-identical, so where the tail begins does not affect the result.
 #[inline]
 pub(super) fn exp_batch(v: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        // SAFETY: AVX2 and FMA were detected at run time.
+        unsafe { x8::exp_batch(v) };
+        return;
+    }
     let mut k = 0usize;
     #[cfg(target_arch = "aarch64")]
     {
@@ -240,6 +260,13 @@ pub(super) fn mag_ang_batch(dx: &[f32], dy: &[f32], mag: &mut [f32], ang: &mut [
     debug_assert_eq!(dy.len(), len);
     debug_assert_eq!(mag.len(), len);
     debug_assert_eq!(ang.len(), len);
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        // SAFETY: AVX2 and FMA were detected at run time; the four lengths
+        // were asserted equal above.
+        unsafe { x8::mag_ang_batch(dx, dy, mag, ang) };
+        return;
+    }
     let mut k = 0usize;
     #[cfg(target_arch = "aarch64")]
     {
@@ -413,6 +440,189 @@ pub mod x4 {
         z = vfmaq_f32(vdupq_n_f32(c.a3), z, xf);
         z = vfmaq_f32(vdupq_n_f32(c.a4), z, xf);
         vmulq_f32(z, yf)
+    }
+}
+
+/// Eight-lane AVX2+FMA forms of the portable primitives, as whole-buffer
+/// passes.
+///
+/// Lane-wise identical to the **portable** scalar forms — `sqrt` and a true
+/// division, as on every non-aarch64 target — because each step is the same
+/// correctly-rounded IEEE operation: `vsqrtps`, `vdivps`, `vfmadd`, and the
+/// same table entry and exponent bits for `exp`. So switching a buffer between
+/// this and the scalar tail cannot change a result.
+///
+/// The inputs are finite (gradient stencils and patch weights of a finite
+/// image). `minps`/`maxps` and Rust's `f32::min`/`max`/`clamp` disagree only
+/// when an operand is NaN, which is outside that contract.
+#[cfg(target_arch = "x86_64")]
+mod x8 {
+    use super::{atan2_deg, exp, magnitude, ATAN_C, EXP_C, EXP_TAB};
+    use std::arch::x86_64::*;
+
+    /// # Safety
+    /// AVX2 and FMA must be available.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn exp8(x: __m256, c: &super::ExpConsts, tab: &[f32; 64]) -> __m256 {
+        let x = _mm256_min_ps(
+            _mm256_max_ps(x, _mm256_set1_ps(c.minval)),
+            _mm256_set1_ps(c.maxval),
+        );
+        let x = _mm256_mul_ps(x, _mm256_set1_ps(c.prescale));
+        // Explicit rounding mode rather than MXCSR's, so this is
+        // `round_ties_even` whatever the caller's FP environment.
+        let xr = _mm256_round_ps(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        let xi = _mm256_cvttps_epi32(xr);
+        let xf = _mm256_mul_ps(_mm256_sub_ps(x, xr), _mm256_set1_ps(c.postscale));
+
+        let t = _mm256_gather_ps_table(tab, _mm256_and_si256(xi, _mm256_set1_epi32(63)));
+        let e = _mm256_add_epi32(_mm256_srai_epi32(xi, 6), _mm256_set1_epi32(127));
+        let e = _mm256_min_epi32(
+            _mm256_max_epi32(e, _mm256_setzero_si256()),
+            _mm256_set1_epi32(255),
+        );
+        let yf = _mm256_mul_ps(t, _mm256_castsi256_ps(_mm256_slli_epi32(e, 23)));
+
+        let mut z = _mm256_add_ps(xf, _mm256_set1_ps(c.a1));
+        z = _mm256_fmadd_ps(z, xf, _mm256_set1_ps(c.a2));
+        z = _mm256_fmadd_ps(z, xf, _mm256_set1_ps(c.a3));
+        z = _mm256_fmadd_ps(z, xf, _mm256_set1_ps(c.a4));
+        _mm256_mul_ps(z, yf)
+    }
+
+    /// `tab[idx]` for eight indices already masked to `0..64`.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn _mm256_gather_ps_table(tab: &[f32; 64], idx: __m256i) -> __m256 {
+        // SAFETY: every lane of `idx` is in 0..64 (masked by the caller), so
+        // each gathered address is inside `tab`.
+        _mm256_i32gather_ps::<4>(tab.as_ptr(), idx)
+    }
+
+    /// `exp` in place over `v`.
+    ///
+    /// # Safety
+    /// AVX2 and FMA must be available.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn exp_batch(v: &mut [f32]) {
+        let c = &*EXP_C;
+        let tab = &*EXP_TAB;
+        let mut k = 0usize;
+        while k + 8 <= v.len() {
+            let p = v.as_mut_ptr().add(k);
+            _mm256_storeu_ps(p, exp8(_mm256_loadu_ps(p), c, tab));
+            k += 8;
+        }
+        for x in &mut v[k..] {
+            *x = exp(*x);
+        }
+    }
+
+    /// `magnitude` and `atan2_deg` over whole buffers of equal length.
+    ///
+    /// # Safety
+    /// AVX2 and FMA must be available, and all four slices the same length.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn mag_ang_batch(dx: &[f32], dy: &[f32], mag: &mut [f32], ang: &mut [f32]) {
+        let len = dx.len();
+        let c = &*ATAN_C;
+        let sign = _mm256_set1_ps(-0.0);
+        let zero = _mm256_setzero_ps();
+        let (p1, p3, p5, p7) = (
+            _mm256_set1_ps(c.p1),
+            _mm256_set1_ps(c.p3),
+            _mm256_set1_ps(c.p5),
+            _mm256_set1_ps(c.p7),
+        );
+        let eps = _mm256_set1_ps(c.eps);
+        let (d90, d180, d360) = (
+            _mm256_set1_ps(90.0),
+            _mm256_set1_ps(180.0),
+            _mm256_set1_ps(360.0),
+        );
+        let mut k = 0usize;
+        while k + 8 <= len {
+            let x = _mm256_loadu_ps(dx.as_ptr().add(k));
+            let y = _mm256_loadu_ps(dy.as_ptr().add(k));
+            // magnitude: sqrt(fma(x, x, y*y)).
+            let m = _mm256_sqrt_ps(_mm256_fmadd_ps(x, x, _mm256_mul_ps(y, y)));
+            _mm256_storeu_ps(mag.as_mut_ptr().add(k), m);
+
+            // atan2_deg, portable form: a true division.
+            let ax = _mm256_andnot_ps(sign, x);
+            let ay = _mm256_andnot_ps(sign, y);
+            let tmin = _mm256_min_ps(ax, ay);
+            let tmax = _mm256_max_ps(ax, ay);
+            let cc = _mm256_div_ps(tmin, _mm256_add_ps(tmax, eps));
+            let c2 = _mm256_mul_ps(cc, cc);
+            let mut a = _mm256_fmadd_ps(c2, p7, p5);
+            a = _mm256_fmadd_ps(a, c2, p3);
+            a = _mm256_fmadd_ps(a, c2, p1);
+            a = _mm256_mul_ps(a, cc);
+            // `!(ax >= ay)`: NGE_UQ is true when unordered, as the negation is.
+            let swap = _mm256_cmp_ps::<_CMP_NGE_UQ>(ax, ay);
+            a = _mm256_blendv_ps(a, _mm256_sub_ps(d90, a), swap);
+            let negx = _mm256_cmp_ps::<_CMP_LT_OQ>(x, zero);
+            a = _mm256_blendv_ps(a, _mm256_sub_ps(d180, a), negx);
+            let negy = _mm256_cmp_ps::<_CMP_LT_OQ>(y, zero);
+            a = _mm256_blendv_ps(a, _mm256_sub_ps(d360, a), negy);
+            _mm256_storeu_ps(ang.as_mut_ptr().add(k), a);
+            k += 8;
+        }
+        while k < len {
+            mag[k] = magnitude(dx[k], dy[k]);
+            ang[k] = atan2_deg(dy[k], dx[k]);
+            k += 1;
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod x8_tests {
+    use super::*;
+
+    /// The AVX2 batches must be lane-wise identical to the portable scalar
+    /// forms, so where a buffer's vector body ends cannot change a result.
+    #[test]
+    fn x8_matches_scalar_bitwise() {
+        if !avx2_fma() {
+            eprintln!("no AVX2+FMA; skipping");
+            return;
+        }
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 33) as f32 / (1u32 << 31) as f32 - 0.5) * 400.0
+        };
+        let n = 4096 + 5;
+        let xs: Vec<f32> = (0..n).map(|_| next()).collect();
+        let mut ys: Vec<f32> = (0..n).map(|_| next()).collect();
+        // Axis-aligned and zero gradients exercise the quadrant fixups.
+        for (i, y) in ys.iter_mut().enumerate().take(64) {
+            *y = if i % 2 == 0 { 0.0 } else { -0.0 };
+        }
+        let (mut m, mut a) = (vec![0.0f32; n], vec![0.0f32; n]);
+        // SAFETY: AVX2 and FMA were detected above; all buffers are `n` long.
+        unsafe { x8::mag_ang_batch(&xs, &ys, &mut m, &mut a) };
+        let mut e: Vec<f32> = xs.iter().map(|x| x * 0.05).collect();
+        // SAFETY: as above.
+        unsafe { x8::exp_batch(&mut e) };
+        for i in 0..n {
+            assert_eq!(
+                m[i].to_bits(),
+                magnitude(xs[i], ys[i]).to_bits(),
+                "magnitude {i}"
+            );
+            assert_eq!(
+                a[i].to_bits(),
+                atan2_deg(ys[i], xs[i]).to_bits(),
+                "atan2 {i}"
+            );
+            assert_eq!(e[i].to_bits(), exp(xs[i] * 0.05).to_bits(), "exp {i}");
+        }
     }
 }
 

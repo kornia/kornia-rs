@@ -1,0 +1,1 @@
+Reusing a `SiftWorkspace` (or a Python `Sift`) for a frame with fewer pixels but more octaves than an earlier one, such as 1000x100 followed by 300x300, no longer panics with an index out of bounds. The workspace now checks the octave count as well as the plane size before reusing its buffers.

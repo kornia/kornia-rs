@@ -47,7 +47,16 @@ use super::orient::{assign_orientations, OrientScratch, OrientedKeypoint};
 use super::params::{
     gaussian_kernel_f32, gaussian_ksize, validate_source, SiftConfig, SiftConfigError,
 };
-use super::scalespace::{blur_h_f32_mode, blur_v_f32};
+use super::scalespace::{blur_layer, min_rows};
+
+/// Keypoints per rayon task in the orientation stage. One orientation is
+/// ~2.5 us of work on an AVX2 core, so this keeps a task near the ~100 us a
+/// split can cost in thread wake-up (see `scalespace::MIN_TASK_PIXELS`).
+const MIN_TASK_ORIENT: usize = 32;
+
+/// Keypoints per rayon task in the descriptor stage, ~9 us each; see
+/// [`MIN_TASK_ORIENT`].
+const MIN_TASK_DESCRIBE: usize = 16;
 
 // These three types are the backend-independent vocabulary of the pipeline, so
 // like `params` they have one definition and `cuda::sift` re-exports it. They
@@ -138,6 +147,7 @@ fn upsample2x(src: &[f32], sw: usize, sh: usize, dst: &mut [f32], hbuf: &mut [f3
     hbuf[..sh * dw]
         .par_chunks_mut(dw)
         .enumerate()
+        .with_min_len(min_rows(dw))
         .for_each(|(sy, hrow)| {
             let base = sy * sw;
             // `x` advances (and `row` is read) only inside the NEON block, so
@@ -195,6 +205,7 @@ fn upsample2x(src: &[f32], sw: usize, sh: usize, dst: &mut [f32], hbuf: &mut [f3
     dst[..dw * dh]
         .par_chunks_mut(dw)
         .enumerate()
+        .with_min_len(min_rows(dw))
         .for_each(|(y, row)| {
             let (sy, fy) = tap(y, sh);
             let sy1 = (sy + 1).min(sh - 1);
@@ -220,6 +231,7 @@ fn downsample(src: &[f32], sw: usize, sh: usize, dst: &mut [f32], dw: usize, dh:
     dst[..dw * dh]
         .par_chunks_mut(dw)
         .enumerate()
+        .with_min_len(min_rows(dw))
         .for_each(|(y, row)| {
             if halving {
                 let r = &src[(2 * y) * sw..(2 * y) * sw + sw];
@@ -237,22 +249,39 @@ fn downsample(src: &[f32], sw: usize, sh: usize, dst: &mut [f32], dw: usize, dh:
 
 /// Reusable scratch for [`detect_and_compute`].
 ///
-/// The pipeline touches a dozen full-resolution planes — six Gaussian layers,
-/// five DoG layers, plus the base and a transpose buffer. Allocating and
+/// The pipeline touches about a dozen full-resolution planes. Allocating and
 /// zeroing those per call is tens of megabytes of pure overhead at `fo=-1`,
 /// which is why a streaming caller should hold one of these and reuse it. This
 /// is the same reason the CUDA path owns a plan object.
+///
+/// Only the Gaussian layers something reads after their octave is done stay
+/// resident: layers `1..=n_octave_layers`, which orientation, the deferred
+/// descriptors and the next octave's downsample read. Layer 0 and the layer
+/// above the searched ones live in two scratch planes reused by every octave,
+/// and the top layer is never stored at all — only its DoG is ever read. At
+/// the default configuration that is 11 planes rather than 15.
 #[derive(Default)]
 pub struct SiftWorkspace {
+    /// Pixels of the largest octave the buffers are sized for.
     plane: usize,
-    base: Vec<f32>,
-    tmp: Vec<f32>,
-    /// Gaussian layers for every octave: `pyr[octave][layer]`.
+    /// Octaves the pyramid is sized for.
+    n_oct: usize,
+    /// Resident layers per octave the pyramid is sized for.
+    n_res: usize,
+    /// Layer 0 of the current octave: the blurred base, then each downsample.
+    /// Also the 2x upsample's row scratch, before the base blur overwrites it.
+    g0: Vec<f32>,
+    /// Layer `n_octave_layers + 1` of the current octave, the last one another
+    /// layer is blurred from. Also holds the 2x-upsampled base until it is
+    /// blurred into `g0`.
+    g_top: Vec<f32>,
+    /// Resident Gaussian layers: `pyr[octave][layer - 1]` for layers
+    /// `1..=n_octave_layers`.
     ///
     /// Resident for the whole frame so descriptors can run after the keypoint
     /// budget has been applied — the reference applies `retainBest` before
     /// `calcDescriptors`. Octave sizes are a geometric series, so holding all of
-    /// them is ~1.33x the single-octave slab this used to keep.
+    /// them is ~1.33x the single-octave slab.
     pyr: Vec<Vec<Vec<f32>>>,
     dog: Vec<f32>,
 }
@@ -263,17 +292,37 @@ impl SiftWorkspace {
         Self::default()
     }
 
-    fn ensure(&mut self, plane: usize, n_layers: usize, n_dog: usize, n_oct: usize) {
-        if self.plane >= plane && self.pyr.first().is_some_and(|o| o.len() >= n_layers) {
+    /// Size the buffers for a frame, keeping them when they are already big
+    /// enough.
+    ///
+    /// Every dimension is checked, not just the plane: a later frame can have
+    /// fewer pixels but more octaves (1000x100 then 300x300), and sizing on the
+    /// plane alone reused a pyramid one octave short and indexed past it.
+    /// Regrowing takes the maximum of old and new, so alternating between two
+    /// shapes settles instead of reallocating every frame.
+    fn ensure(&mut self, plane: usize, n_res: usize, n_dog: usize, n_oct: usize) {
+        if self.plane >= plane
+            && self.n_oct >= n_oct
+            && self.n_res >= n_res
+            && self.dog.len() >= plane * n_dog
+        {
             return;
         }
+        let plane = plane.max(self.plane);
+        let n_oct = n_oct.max(self.n_oct);
+        let n_res = n_res.max(self.n_res);
+        let n_dog = n_dog.max(self.dog.len() / self.plane.max(1));
         self.plane = plane;
-        self.base = vec![0.0; plane];
-        self.tmp = vec![0.0; plane];
+        self.n_oct = n_oct;
+        self.n_res = n_res;
+        self.g0 = vec![0.0; plane];
+        self.g_top = vec![0.0; plane];
+        // An octave of a `cw x ch` frame is `(cw >> o) x (ch >> o)`, at most
+        // `plane >> 2o` pixels.
         self.pyr = (0..n_oct)
             .map(|o| {
                 let op = (plane >> (2 * o)).max(16);
-                (0..n_layers).map(|_| vec![0.0; op]).collect()
+                (0..n_res).map(|_| vec![0.0; op]).collect()
             })
             .collect();
         self.dog = vec![0.0; plane * n_dog];
@@ -349,43 +398,36 @@ pub fn detect_and_compute(
         .collect();
 
     let plane = cw * ch;
-    // Needed before `ensure`: the workspace now sizes one Gaussian slab per
-    // octave rather than one shared slab.
+    let n_res = cfg.n_octave_layers;
     let n_oct = cfg
         .n_octaves(cw.min(ch), if doubled { -1 } else { 0 })
         .min(max_octaves);
-    ws.ensure(plane, n_layers, n_dog, n_oct);
+    ws.ensure(plane, n_res, n_dog, n_oct);
     let SiftWorkspace {
-        base,
-        tmp,
+        g0,
+        g_top,
         pyr,
         dog,
         ..
     } = ws;
-    if doubled {
-        upsample2x(src, w, h, base, tmp);
+    // The base layer is blurred straight from wherever the base lives: the
+    // upsample's output, or the caller's own buffer at native scale — copying
+    // it into a workspace plane first bought nothing.
+    let base: &[f32] = if doubled {
+        upsample2x(src, w, h, g_top, g0);
+        &g_top[..plane]
     } else {
-        // Slice both sides: `validate_source` only requires `src` to be *at
-        // least* `w * h` long, so an over-long input would trip
-        // `copy_from_slice`'s equal-length requirement and panic. The CUDA twin
-        // slices for exactly this reason.
-        base[..plane].copy_from_slice(&src[..plane]);
-    }
-    blur_h_f32_mode(
-        &base[..plane],
-        &mut tmp[..plane],
+        // Slice: `validate_source` only requires `src` to be *at least* `w * h`.
+        &src[..plane]
+    };
+    blur_layer(
+        base,
+        Some(&mut g0[..plane]),
+        None,
         cw,
         ch,
         &base_kernel,
         fast,
-    );
-    blur_v_f32(
-        &tmp[..plane],
-        &mut pyr[0][0][..plane],
-        cw,
-        ch,
-        &base_kernel,
-        None,
     );
 
     // KORNIA_SIFT_STAGES=1 breaks the pass down. Each probe is a plain elapsed
@@ -408,28 +450,37 @@ pub fn detect_and_compute(
     // halves with integer division, which is not `>>` for odd sizes.
     let mut oct_dims: Vec<(usize, usize)> = Vec::with_capacity(n_oct);
 
-    for octv in 0..n_oct {
+    for (octv, oct) in pyr.iter_mut().enumerate().take(n_oct) {
         if cw < 16 || ch < 16 {
             break;
         }
         let p = cw * ch;
         oct_dims.push((cw, ch));
         let tb = mark();
+        // Layer `i` is blurred from layer `i - 1` and its DoG is the
+        // difference: layers `1..=n_res` are resident, `n_res + 1` goes to
+        // `g_top`, and the top one only into its DoG.
         for i in 1..n_layers {
             let k = &layer_kernels[i - 1];
-            // Slice to this octave's plane: the workspace buffers stay sized for
-            // the FIRST octave, so from octave 1 on the full `gauss[i - 1]` is
-            // longer than `cw * ch` and trips `blur_h_f32_mode`'s length assert.
-            blur_h_f32_mode(&pyr[octv][i - 1][..p], &mut tmp[..p], cw, ch, k, fast);
-            let (lo, hi) = pyr[octv].split_at_mut(i);
-            blur_v_f32(
-                &tmp[..p],
-                &mut hi[0][..p],
-                cw,
-                ch,
-                k,
-                Some((&lo[i - 1][..p], &mut dog[(i - 1) * p..i * p])),
-            );
+            let dg = Some(&mut dog[(i - 1) * p..i * p]);
+            if i == 1 {
+                blur_layer(&g0[..p], Some(&mut oct[0][..p]), dg, cw, ch, k, fast);
+            } else if i <= n_res {
+                let (lo, hi) = oct.split_at_mut(i - 1);
+                blur_layer(&lo[i - 2][..p], Some(&mut hi[0][..p]), dg, cw, ch, k, fast);
+            } else if i == n_res + 1 {
+                blur_layer(
+                    &oct[n_res - 1][..p],
+                    Some(&mut g_top[..p]),
+                    dg,
+                    cw,
+                    ch,
+                    k,
+                    fast,
+                );
+            } else {
+                blur_layer(&g_top[..p], None, dg, cw, ch, k, fast);
+            }
         }
 
         if probe {
@@ -445,28 +496,32 @@ pub fn detect_and_compute(
             t_det += td.elapsed().as_secs_f64() * 1e3;
         }
         let to = mark();
-        // Indexing by layer is the point here: `gauss[layer]` is the Gaussian
-        // the keypoints of that layer were found in.
-        #[allow(clippy::needless_range_loop)]
-        for layer in 1..=cfg.n_octave_layers {
-            let gl = &pyr[octv][layer][..p];
-            // One task per keypoint group: each histogram is independent, and
-            // the reference's order within a keypoint is preserved because a
-            // single task owns it.
-            let group: Vec<&RawKeypoint> = kps.iter().filter(|k| k.layer == layer as i32).collect();
-            let oriented: Vec<OrientedKeypoint> = group
-                .par_iter()
-                // One scratch per worker, not per keypoint.
-                .map_init(OrientScratch::new, |sc, kp| {
-                    let mut o = Vec::new();
-                    assign_orientations(gl, cw, ch, kp, cfg, &mut o, sc);
-                    o
-                })
-                .flatten_iter()
-                .collect();
-            for k in oriented {
-                all.push((k, octv, layer));
-            }
+        // One parallel pass over the whole octave rather than one per layer:
+        // each keypoint reads the Gaussian of the layer refinement moved it to,
+        // and all of them are built by now. The stable sort makes the order
+        // exactly the old per-layer grouping (layer-major, detection order
+        // within a layer), and each task appends into one buffer instead of
+        // allocating a `Vec` per keypoint.
+        kps.sort_by_key(|k| k.layer);
+        let layers = &*oct;
+        let oriented: Vec<Vec<OrientedKeypoint>> = kps
+            .par_iter()
+            .with_min_len(MIN_TASK_ORIENT)
+            .fold(
+                || (OrientScratch::new(), Vec::new()),
+                |(mut sc, mut o), kp| {
+                    // `layer` is in `1..=n_res`: refinement rejects any other.
+                    let gl = &layers[kp.layer as usize - 1][..p];
+                    assign_orientations(gl, cw, ch, kp, cfg, &mut o, &mut sc);
+                    (sc, o)
+                },
+            )
+            .map(|(_, o)| o)
+            .collect();
+        for k in oriented.into_iter().flatten() {
+            // The refined layer, as `RawKeypoint::layer` held it.
+            let layer = ((k.octave >> 8) & 255) as usize;
+            all.push((k, octv, layer));
         }
         if probe {
             t_ori += to.elapsed().as_secs_f64() * 1e3;
@@ -475,15 +530,7 @@ pub fn detect_and_compute(
         if nw == 0 || nh == 0 || octv + 1 >= n_oct {
             break;
         }
-        let (cur, next) = pyr.split_at_mut(octv + 1);
-        downsample(
-            &cur[octv][cfg.n_octave_layers][..p],
-            cw,
-            ch,
-            &mut next[0][0],
-            nw,
-            nh,
-        );
+        downsample(&oct[n_res - 1][..p], cw, ch, g0, nw, nh);
         cw = nw;
         ch = nh;
     }
@@ -523,12 +570,13 @@ pub fn detect_and_compute(
     out_desc
         .par_chunks_mut(DESCR_LEN)
         .zip(order.par_iter())
+        .with_min_len(MIN_TASK_DESCRIBE)
         // One scratch per worker, not per keypoint: a patch is a few thousand
         // floats and allocating it per descriptor would dominate.
         .for_each_init(DescriptorScratch::new, |sc, (out, &i)| {
             let (k, octv, layer) = all[i];
             let (gw, gh) = oct_dims[octv];
-            let gl = &pyr[octv][layer][..gw * gh];
+            let gl = &pyr[octv][layer - 1][..gw * gh];
             let (x, y, s, a) = descriptor_inputs(&k, octv as i32);
             // `fast` deliberately does NOT select a rotated-frame descriptor
             // here: that variant is measured slower on CPU despite sampling a
@@ -656,6 +704,37 @@ mod tests {
                 let f = detect_and_compute(&mut ws, &img, w, h, &cfg, fo, usize::MAX, false)
                     .expect("valid configuration");
                 assert_eq!(f.descriptors.len(), f.keypoints.len() * DESCR_LEN);
+            }
+        }
+    }
+
+    /// A workspace sized by one frame must serve a later frame with fewer
+    /// pixels but more octaves. Sizing on the plane alone reused a pyramid one
+    /// octave short and panicked indexing past it on the second frame here.
+    /// Each result must also equal a fresh workspace's: reuse affects
+    /// allocation, never the output.
+    #[test]
+    fn reused_workspace_regrows_for_more_octaves() {
+        let cfg = SiftConfig::default();
+        let mut ws = SiftWorkspace::new();
+        for (w, h) in [(1000usize, 100usize), (300, 300), (1000, 100), (64, 640)] {
+            let img: Vec<f32> = (0..w * h).map(|i| ((i * 37) % 251) as f32).collect();
+            for fo in [FirstOctave::Native, FirstOctave::Double] {
+                let reused = detect_and_compute(&mut ws, &img, w, h, &cfg, fo, usize::MAX, false)
+                    .expect("valid configuration");
+                let fresh = detect_and_compute(
+                    &mut SiftWorkspace::new(),
+                    &img,
+                    w,
+                    h,
+                    &cfg,
+                    fo,
+                    usize::MAX,
+                    false,
+                )
+                .expect("valid configuration");
+                assert_eq!(reused.keypoints, fresh.keypoints, "{w}x{h} {fo:?}");
+                assert_eq!(reused.descriptors, fresh.descriptors, "{w}x{h} {fo:?}");
             }
         }
     }

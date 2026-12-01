@@ -1,5 +1,7 @@
-//! CPU SIFT: NEON scale-space, held to the same bit-exactness contract as the
-//! CUDA path.
+//! CPU SIFT: NEON kernels on aarch64 and runtime-dispatched AVX2+FMA kernels
+//! on x86_64, held to the same bit-exactness contract as the CUDA path (on
+//! aarch64; see `hal` for why x86 cannot reproduce the reference's estimate
+//! instructions).
 //!
 //! [`params`] is shared between the two backends, so a Gaussian coefficient can
 //! never drift between them — a one-ULP difference in a single tap shifts every

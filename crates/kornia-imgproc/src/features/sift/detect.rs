@@ -119,6 +119,7 @@ pub fn find_extrema(
     // reference's final sort normalises anyway.
     let mut bands: Vec<(usize, Vec<RawKeypoint>)> = (IMG_BORDER..h - IMG_BORDER)
         .into_par_iter()
+        .with_min_len(super::scalespace::min_rows(w))
         .map(|r| {
             let mut acc = Vec::new();
             // The exact test, unchanged. Everything below only decides which
@@ -270,6 +271,19 @@ pub fn find_extrema(
                     }
                 }
             }
+            // AVX2 twin of the NEON prefilter above, eight columns at a time.
+            // Without it the x86 build ran the scalar 26-neighbour test on every
+            // above-threshold pixel — a third of the plane to find 0.09%.
+            #[cfg(target_arch = "x86_64")]
+            if super::hal::avx2_fma() {
+                // SAFETY: AVX2 was detected at run time; `r` is in
+                // `IMG_BORDER..h - IMG_BORDER` and `c_hi = w - IMG_BORDER`, so
+                // every row and column the prefilter touches is in range (see
+                // `prefilter_avx2`).
+                c = unsafe {
+                    prefilter_avx2(prv, cur, nxt, w, r, c, c_hi, thr, |k| check(k, &mut acc))
+                };
+            }
             while c < c_hi {
                 check(c, &mut acc);
                 c += 1;
@@ -283,6 +297,114 @@ pub fn find_extrema(
     for (_, b) in bands {
         out.extend_from_slice(&b);
     }
+}
+
+/// Max and min over a plane's 3x3 block about `(r, c..c+8)`, optionally
+/// without the centre, which is not its own neighbour in the current plane.
+///
+/// # Safety
+///
+/// AVX2 must be available, `1 <= r < rows - 1`, and columns `c - 1 .. c + 9`
+/// of rows `r - 1 ..= r + 1` must be inside `pl`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn block_max_min_avx2(
+    pl: &[f32],
+    w: usize,
+    r: usize,
+    c: usize,
+    skip_centre: bool,
+) -> (std::arch::x86_64::__m256, std::arch::x86_64::__m256) {
+    use std::arch::x86_64::*;
+    let (mut mx, mut mn) = (
+        _mm256_set1_ps(f32::NEG_INFINITY),
+        _mm256_set1_ps(f32::INFINITY),
+    );
+    for dr in 0..3usize {
+        let base = pl.as_ptr().add((r + dr - 1) * w + c - 1);
+        for dc in 0..3usize {
+            if skip_centre && dr == 1 && dc == 1 {
+                continue;
+            }
+            let n = _mm256_loadu_ps(base.add(dc));
+            mx = _mm256_max_ps(mx, n);
+            mn = _mm256_min_ps(mn, n);
+        }
+    }
+    (mx, mn)
+}
+
+/// Vector prefilter for one row of the extrema scan, eight columns at a time.
+///
+/// Calls `check` for every column that may be an extremum and returns the
+/// first column it did not cover, for the caller's scalar tail. Conservative in
+/// the same way as the NEON prefilter: a lane the exact test would accept has
+/// every neighbour finite and no greater (or no smaller) than itself, so it
+/// survives every `max`/`min` stage; `check` makes the decision.
+///
+/// # Safety
+///
+/// AVX2 must be available, `IMG_BORDER <= r < h - IMG_BORDER`,
+/// `IMG_BORDER <= c` and `c_hi <= w - 1` — the loop reads columns up to
+/// `c + 8`, which the `c + 8 <= c_hi` guard keeps below `w`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn prefilter_avx2(
+    prv: &[f32],
+    cur: &[f32],
+    nxt: &[f32],
+    w: usize,
+    r: usize,
+    mut c: usize,
+    c_hi: usize,
+    thr: f32,
+    mut check: impl FnMut(usize),
+) -> usize {
+    use std::arch::x86_64::*;
+    let vthr = _mm256_set1_ps(thr);
+    let zero = _mm256_setzero_ps();
+    let sign = _mm256_set1_ps(-0.0);
+    while c + 8 <= c_hi {
+        let val = _mm256_loadu_ps(cur.as_ptr().add(r * w + c));
+        // |val| > thr, the same rejection as the scalar head.
+        let cond = _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_andnot_ps(sign, val), vthr);
+        if _mm256_movemask_ps(cond) == 0 {
+            c += 8;
+            continue;
+        }
+        // Staged by plane with a bail between stages, split by sign: the
+        // current plane alone rejects nearly every candidate.
+        let (mx, mn) = block_max_min_avx2(cur, w, r, c, true);
+        let mut condp = _mm256_and_ps(
+            _mm256_and_ps(cond, _mm256_cmp_ps::<_CMP_GT_OQ>(val, zero)),
+            _mm256_cmp_ps::<_CMP_GE_OQ>(val, mx),
+        );
+        let mut condm = _mm256_and_ps(
+            _mm256_and_ps(cond, _mm256_cmp_ps::<_CMP_LT_OQ>(val, zero)),
+            _mm256_cmp_ps::<_CMP_LE_OQ>(val, mn),
+        );
+        let mut live = _mm256_movemask_ps(_mm256_or_ps(condp, condm));
+        if live != 0 {
+            for pl in [prv, nxt] {
+                let (mx, mn) = block_max_min_avx2(pl, w, r, c, false);
+                condp = _mm256_and_ps(condp, _mm256_cmp_ps::<_CMP_GE_OQ>(val, mx));
+                condm = _mm256_and_ps(condm, _mm256_cmp_ps::<_CMP_LE_OQ>(val, mn));
+                live = _mm256_movemask_ps(_mm256_or_ps(condp, condm));
+                if live == 0 {
+                    break;
+                }
+            }
+        }
+        while live != 0 {
+            let k = live.trailing_zeros() as usize;
+            check(c + k);
+            live &= live - 1;
+        }
+        c += 8;
+    }
+    c
 }
 
 /// `adjustLocalExtrema`: iterate the 3-D quadratic fit, then reject on contrast

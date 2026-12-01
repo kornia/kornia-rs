@@ -67,6 +67,8 @@ else
     'normalize::normalize_rgb_u8~[[:space:]](vfmadd|vcvtdq2ps)[[:space:]]'
     'features::fast::fast_block_avx2~[[:space:]](vpcmpeqb|vpsubusb)[[:space:]]'
     'features::match::hamming~[[:space:]]popcnt[[:space:]]'
+    'features::sift::scalespace::column_row_avx2~[[:space:]]vfmadd[0-9]+ps[[:space:]]'
+    'features::sift::detect::prefilter_avx2~[[:space:]]vmaxps[[:space:]]'
   )
   GLOBAL_PATTERNS='[[:space:]](vpshufb|vpmaddubsw|vfmadd|vpcmpeqb|vpsubusb|vpaddw|vpmullw|vpermq|vpxor)[[:space:]]'
   GLOBAL_LABEL='AVX2'
