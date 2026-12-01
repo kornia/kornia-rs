@@ -42,7 +42,9 @@ pub enum PnPSolverMethod {
 ///     use_sprt: enable Wald's Sequential Probability Ratio Test to reject bad
 ///         hypotheses early without scanning all points (default `False`).
 ///     sprt_epsilon: expected inlier ratio passed to SPRT when `use_sprt=True`
-///         (default 0.5).
+///         (default 0.5, capped at 0.3), used until SPRT has a model to
+///         measure the ratio from. A value above the true ratio rejects good
+///         hypotheses too; at or below 0.05 SPRT rejects nothing until then.
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
 ///
 /// Returns:

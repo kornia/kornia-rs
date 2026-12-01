@@ -110,27 +110,81 @@ def test_sprt_recovers_and_is_reproducible(fn):
     assert same(unseeded, getattr(kr.ransac, fn)(m, threshold=t, use_sprt=True))
 
 
+def random_matches(fn, n=100, seed=10):
+    """`n` unrelated matches in each function's units: no model fits more
+    than its own minimal sample."""
+    rng = np.random.default_rng(seed)
+    if fn == "essential":
+        return np.ascontiguousarray(rng.uniform(-0.5, 0.5, (n, 4)))
+    return np.ascontiguousarray(rng.uniform(0, 640, (n, 4)))
+
+
 @pytest.mark.parametrize("fn, kw", [
+    ("fundamental", {}),
     ("fundamental", dict(solver="8point")),
     ("essential", {}),
     ("homography", {}),
 ])
-def test_sprt_changes_the_result(fn, kw):
-    # Fails if use_sprt or its parameters are not passed through: a prior far
-    # from the data makes SPRT reject hypotheses plain scoring would keep.
-    m, t, _ = noisy_scene(fn)
-    plain = call(fn, m, t, **kw)
-    sprt = call(fn, m, t, use_sprt=True, sprt_epsilon=0.01, sprt_delta=0.99, **kw)
-    assert (sprt.num_iters, list(sprt.inliers)) != (plain.num_iters, list(plain.inliers))
+def test_sprt_options_reach_the_verifier(fn, kw):
+    # Fails if use_sprt, sprt_epsilon or sprt_delta is not passed through.
+    # One draw on unrelated matches: the candidate's support is its own
+    # sample, so its evidence ends far above Wald's default threshold ln(95)
+    # and SPRT rejects it, while plain scoring keeps it.
+    _, t, _ = scene(fn)
+    m = random_matches(fn)
+
+    def found(**opts):
+        # seed=1: the seven-point solver yields a root that passes its
+        # oriented-constraint check on this sample.
+        return call(fn, m, t, seed=1, max_iters=1, **kw, **opts).model is not None
+
+    assert found()
+    assert not found(use_sprt=True)
+    # A prior at the chance rate never rejects before the first model.
+    assert found(use_sprt=True, sprt_epsilon=0.05)
+    # alpha = 1e-14 puts the threshold, ln(0.95e14) = 32, above any evidence
+    # 100 points can give (at most 0.31 per point).
+    assert found(use_sprt=True, sprt_delta=1e-14)
+
+
+def test_sprt_prior_below_chance_keeps_exact_model():
+    # At or below 0.05 an inlier used to count as evidence against a model,
+    # so SPRT rejected a perfect homography in every draw.
+    p = np.random.default_rng(10).uniform(0, 640, (32, 2))
+    exact = np.ascontiguousarray(np.column_stack((p, p + [8.0, 15.0])))
+    for eps in (0.01, 0.04, 0.05):
+        r = kr.ransac.homography(exact, seed=0, max_iters=40, use_sprt=True,
+                                 sprt_epsilon=eps)
+        assert r.model is not None, eps
+        assert sum(r.inliers) == 32, eps
+
+
+def test_sprt_larger_delta_rejects_at_least_as_much():
+    # A larger sprt_delta lowers the decision threshold. SPRT used to stop at
+    # the first crossing, so a candidate that crossed within the grace period
+    # passed with sprt_delta=0.9 although sprt_delta=0.1 rejected it.
+    m = np.random.default_rng(10).uniform(0, 640, (32, 4))
+    for seed in range(20):
+        kw = dict(seed=seed, max_iters=1, use_sprt=True)
+        strict = kr.ransac.homography(m, sprt_delta=0.1, **kw)
+        loose = kr.ransac.homography(m, sprt_delta=0.9, **kw)
+        assert strict.model is not None or loose.model is None, seed
 
 
 @pytest.mark.parametrize("fn", FNS)
-def test_magsac_runs(fn):
-    m, t, _ = scene(fn)
-    for max_sigma in (None, 2.0 * t):
-        r = call(fn, m, t, scorer="magsac", max_sigma=max_sigma)
-        assert r.model is not None
-        assert r.score > 0
+def test_magsac_scores_sigma_weights(fn):
+    # Fails if scorer or max_sigma is not passed through. On noisy data the
+    # threshold scorer counts inliers, while every MAGSAC weight is below 1,
+    # and the weights depend on max_sigma.
+    m, t, _ = noisy_scene(fn)
+    plain = call(fn, m, t)
+    assert plain.score == float(sum(plain.inliers))
+    magsac = call(fn, m, t, scorer="magsac")
+    assert magsac.model is not None
+    assert 0.0 < magsac.score < sum(magsac.inliers)
+    wide = call(fn, m, t, scorer="magsac", max_sigma=2.0 * t)
+    assert wide.model is not None
+    assert wide.score != magsac.score
 
 
 @pytest.mark.parametrize("fn", FNS)
@@ -173,6 +227,15 @@ def test_find_fundamental_refit():
     dlt_refit = kr.k3d.find_fundamental(a, b, method=0, refit=True)
     np.testing.assert_array_equal(dlt[0], dlt_refit[0])
     np.testing.assert_array_equal(dlt[1], dlt_refit[1])
+
+
+def test_ransac_submodule_imports_by_qualified_name():
+    from kornia_rs.ransac import RansacTwoViewResult, essential, fundamental, homography
+
+    assert fundamental is kr.ransac.fundamental
+    assert essential is kr.ransac.essential
+    assert homography is kr.ransac.homography
+    assert RansacTwoViewResult is kr.ransac.RansacTwoViewResult
 
 
 @pytest.mark.parametrize("fn", FNS)

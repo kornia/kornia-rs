@@ -209,10 +209,20 @@ impl EngineOptions {
 ///         epipolar constraint are skipped) or `"8point"`.
 ///     lo_every: run a local-optimisation refit of the best inliers every
 ///         `lo_every` accepted hypotheses (LO-RANSAC); 0 disables it.
-///     use_sprt: reject bad hypotheses early with Wald's SPRT.
-///     sprt_epsilon: SPRT's initial inlier-ratio guess, in (0, 1).
-///     sprt_delta: SPRT's probability that a point is consistent with a bad
-///         model, in (0, 1).
+///     use_sprt: reject bad hypotheses early with Wald's SPRT. It can also
+///         reject good ones: see `sprt_epsilon`.
+///     sprt_epsilon: the inlier ratio SPRT assumes until it has a model to
+///         measure one from, in (0, 1); capped at 0.3. A value above the
+///         true ratio rejects good hypotheses too (with the default, once
+///         fewer than about 15% of matches are inliers). At or below 0.05,
+///         the chance that a bad model matches a point, SPRT rejects nothing
+///         until then.
+///     sprt_delta: SPRT's Type I error probability α (the probability of
+///         rejecting a good model), in (0, 1), as in
+///         `k3d.solve_pnp_ransac`. It sets Wald's decision threshold
+///         `ln((1 - β) / α)` with β = 0.05; a larger value rejects sooner.
+///         The probability that a bad model matches a point is fixed at
+///         0.05.
 ///     scorer: `"threshold"` (inlier count) or `"magsac"` (a simplified
 ///         σ-consensus with Tukey weights, not the full MAGSAC++).
 ///     max_sigma: upper noise bound for `"magsac"`, in the same squared
@@ -382,17 +392,21 @@ pub fn homography(
 // neighbours. The lower-level generic-trait path stays accessible via
 // the Rust API (`kornia_3d::ransac::run` + `EPnPEstimator`).
 
-/// Build the `kornia_rs.ransac` submodule.
+/// Build the `kornia_rs.ransac` submodule and return it, so the caller can
+/// also register it in `sys.modules`.
 ///
 /// Two-view-only here; PnP/EPnP RANSAC has moved to
 /// [`kornia_rs.k3d.solve_pnp_ransac`] to align with the OpenCV-shape
 /// namespace convention used by `find_fundamental` / `find_homography`.
-pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
+pub fn register<'py>(
+    py: Python<'py>,
+    parent: &Bound<'py, PyModule>,
+) -> PyResult<Bound<'py, PyModule>> {
     let m = PyModule::new(py, "ransac")?;
     m.add_class::<PyRansacTwoViewResult>()?;
     m.add_function(wrap_pyfunction!(fundamental, &m)?)?;
     m.add_function(wrap_pyfunction!(essential, &m)?)?;
     m.add_function(wrap_pyfunction!(homography, &m)?)?;
     parent.add_submodule(&m)?;
-    Ok(())
+    Ok(m)
 }
