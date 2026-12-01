@@ -1,8 +1,8 @@
 //! Cross-arch SIMD-vs-scalar benchmark for `normalize_rgb_u8` on a
 //! 1920×1080 RGB u8 image.
 //!
-//! Under qemu only the SIMD/scalar *ratio* is comparable — absolute times
-//! carry 5–20× translation overhead vs native silicon.
+//! Use native hardware to measure times and SIMD/scalar speedups. Under QEMU,
+//! use this example to verify which implementation the dispatcher selects.
 
 use std::time::Instant;
 
