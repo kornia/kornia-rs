@@ -358,7 +358,10 @@ impl Factor for RelPoseFactor {
 /// Input poses are re-anchored into a local `f64` reference frame before
 /// optimization (`T'_i = T_i · T_ref⁻¹`) and mapped back in `f64` afterward so
 /// `f32` finite-difference tangent steps (`1e-3`) do not lose precision when
-/// poses sit far from the world origin.
+/// poses sit far from the world origin. Active poses (including fixed anchors)
+/// whose [`Pose3d::rotation_defect`] exceeds `1e-12` are projected onto `SO(3)`
+/// via [`Pose3d::orthonormalized`] so the solver frame and returned poses stay
+/// rigid and consistent; untouched poses are returned unmodified.
 ///
 /// # Arguments
 ///
@@ -763,6 +766,33 @@ mod tests {
             assert!(
                 t_err < 1e-4 && r_err < 1e-5,
                 "edge ({a},{b}) after drifted anchor: t_err={t_err:.3e}, r_err={r_err:.3e}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn untouched_pose_and_out_of_range_indices_do_not_affect_reference() -> Result<(), PgoError> {
+        let (gt, mut init, mut edges) = build_loop_graph(1.0, 10_000.0, Mat3F64::IDENTITY);
+        let untouched = Pose3d::new(Mat3F64::IDENTITY * 1.001, Vec3F64::new(0.0, 0.0, 0.0));
+        init.push(untouched);
+        edges.push(PgoEdge {
+            pose_a: 0,
+            pose_b: 99,
+            t_ab_meas: SE3F32::IDENTITY,
+            weight: 1.0,
+        });
+
+        // `99` is out of range and `4` is untouched, so `select_reference_pose` skips both to `0`.
+        let res = pose_graph_optimize(&init, &edges, &[99, 4, 0], &PgoParams::default())?;
+        assert!(res.converged);
+        assert_eq!(res.poses[4], untouched);
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (0, 3)] {
+            let expected = Pose3d::between(&gt[a], &gt[b]);
+            let (t_err, r_err) = relative_pose_errors(&res.poses[a], &res.poses[b], &expected);
+            assert!(
+                t_err < 1e-4 && r_err < 1e-5,
+                "edge ({a},{b}): {t_err} {r_err}"
             );
         }
         Ok(())
