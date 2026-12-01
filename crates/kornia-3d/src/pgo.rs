@@ -124,10 +124,20 @@ fn pose_to_se3_params(pose: &Pose3d) -> Vec<f32> {
     se3.to_params().to_vec()
 }
 
+/// Reconstruct a [`Pose3d`] in `f64` from `[qw, qx, qy, qz, tx, ty, tz]` `f32` parameters.
+///
+/// Rebuilds the rotation in `f64` from the normalized quaternion so composing
+/// with a distant local reference frame avoids `O(1e-7 * ||t_ref||)`
+/// orthogonality drift.
+///
+/// # Arguments
+///
+/// * `params` - Slice of 7 SE(3) parameters ordered `[qw, qx, qy, qz, tx, ty, tz]`.
+///
+/// # Returns
+///
+/// A rigid [`Pose3d`] in `f64` corresponding to `params`.
 fn se3_params_to_pose(params: &[f32]) -> Pose3d {
-    // Reconstruct the rotation in f64 from the unit quaternion so mapped-back
-    // world translations do not pick up O(1e-7 * ||t_ref||) orthogonality drift
-    // when composing with a distant local reference frame.
     let q = QuatF64::from_xyzw(
         params[1] as f64,
         params[2] as f64,
@@ -138,6 +148,15 @@ fn se3_params_to_pose(params: &[f32]) -> Pose3d {
     let r = SO3F64::new(q).matrix();
     let t = Vec3F64::new(params[4] as f64, params[5] as f64, params[6] as f64);
     Pose3d::new(r, t)
+}
+
+/// Project `pose` onto SO(3) when its rotation defect exceeds `MAX_ANCHOR_ROTATION_DEFECT`.
+fn sanitized_pose(pose: &Pose3d) -> Pose3d {
+    if pose.rotation_defect() > MAX_ANCHOR_ROTATION_DEFECT {
+        pose.orthonormalized()
+    } else {
+        *pose
+    }
 }
 
 /// Choose an orthonormal `f64` reference pose (preferring an active fixed
@@ -153,12 +172,7 @@ fn select_reference_pose(
         .find(|&idx| idx < poses.len() && pose_touched[idx])
         .or_else(|| pose_touched.iter().position(|&touched| touched))
         .unwrap_or(0);
-    let anchor = poses[anchor_idx];
-    if anchor.rotation_defect() > MAX_ANCHOR_ROTATION_DEFECT {
-        anchor.orthonormalized()
-    } else {
-        anchor
-    }
+    sanitized_pose(&poses[anchor_idx])
 }
 
 // ───── Factor ─────────────────────────────────────────────────────────────
@@ -423,6 +437,8 @@ pub fn pose_graph_optimize(
 
     // Re-anchor in f64 (`T'_i = T_i · T_ref⁻¹`) so every edge residual
     // `T'_b · (T'_a)⁻¹ = T_b · T_a⁻¹` stays invariant while translations remain O(1).
+    // Orthonormalize drifted active poses up front so fixed anchors solved inside LM
+    // match what we return and non-rigid matrices do not rescale `T_ref⁻¹`.
     let local_params: Vec<[f32; 7]> = poses
         .iter()
         .enumerate()
@@ -430,7 +446,8 @@ pub fn pose_graph_optimize(
             if !pose_touched[i] {
                 return [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             }
-            let local_pose = Pose3d::between(&ref_pose, pose);
+            let rigid_pose = sanitized_pose(pose);
+            let local_pose = Pose3d::between(&ref_pose, &rigid_pose);
             let p = pose_to_se3_params(&local_pose);
             [p[0], p[1], p[2], p[3], p[4], p[5], p[6]]
         })
@@ -493,6 +510,8 @@ pub fn pose_graph_optimize(
             let name = format!("pose_{i}");
             let values = &vars[&name].values;
             out_poses.push(se3_params_to_pose(values).compose(&ref_pose));
+        } else if pose_touched[i] {
+            out_poses.push(sanitized_pose(&poses[i]));
         } else {
             out_poses.push(poses[i]);
         }
@@ -736,8 +755,9 @@ mod tests {
 
         let res = pose_graph_optimize(&init, &edges, &[0], &PgoParams::default())?;
         assert!(res.converged);
-        assert_eq!(res.poses[0], init[0]);
-        for (a, b) in [(1, 2), (2, 3)] {
+        assert_eq!(res.poses[0], init[0].orthonormalized());
+        assert!(res.poses[0].rotation_defect() <= MAX_ANCHOR_ROTATION_DEFECT);
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (0, 3)] {
             let expected = Pose3d::between(&gt[a], &gt[b]);
             let (t_err, r_err) = relative_pose_errors(&res.poses[a], &res.poses[b], &expected);
             assert!(
