@@ -32,6 +32,8 @@ jobs:
   test:
     name: py${{ matrix.python-version }}-linux
     runs-on: ubuntu-latest
+    # A hang would otherwise run to GitHub's 6-hour default (#1456).
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
