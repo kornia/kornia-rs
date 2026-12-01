@@ -10,6 +10,12 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "pixi.toml"
+      - "pixi.lock"
+      - ".cargo/**"
+      - "scripts/build-py314t.sh"
+      - "scripts/build-py315t.sh"
+      - "tests/data/**"
       - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/python_test.yml"
   pull_request:
@@ -17,9 +23,22 @@ on:
       - main
     paths:
       - "kornia-py/**"
-      - "crates/**"
+      # Runtime workspace dependencies of kornia-py (cargo tree --target all).
+      - "crates/kornia-3d/**"
+      - "crates/kornia-algebra/**"
+      - "crates/kornia-apriltag/**"
+      - "crates/kornia-image/**"
+      - "crates/kornia-imgproc/**"
+      - "crates/kornia-io/**"
+      - "crates/kornia-tensor/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "pixi.toml"
+      - "pixi.lock"
+      - ".cargo/**"
+      - "scripts/build-py314t.sh"
+      - "scripts/build-py315t.sh"
+      - "tests/data/**"
       - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/python_test.yml"
 
@@ -39,27 +58,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - python-version: "3.9"
-            pixi-env: py39
-          - python-version: "3.10"
-            pixi-env: py310
-          - python-version: "3.11"
-            pixi-env: py311
-          - python-version: "3.12"
-            pixi-env: py312
-          - python-version: "3.13"
-            pixi-env: py313
-          - python-version: "3.14"
-            pixi-env: py314
-          - python-version: "3.14t"
-            pixi-env: py314t
-            threaded: true
-          - python-version: "3.15"
-            pixi-env: py315
-          - python-version: "3.15t"
-            pixi-env: py315t
-            threaded: true
+        # PRs exercise the oldest, newest, and one free-threaded interpreter.
+        # Main and manual runs retain every supported interpreter.
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' &&
+            '[
+              {"python-version":"3.9","pixi-env":"py39"},
+              {"python-version":"3.14t","pixi-env":"py314t","threaded":true},
+              {"python-version":"3.15","pixi-env":"py315"}
+            ]' ||
+            '[
+              {"python-version":"3.9","pixi-env":"py39"},
+              {"python-version":"3.10","pixi-env":"py310"},
+              {"python-version":"3.11","pixi-env":"py311"},
+              {"python-version":"3.12","pixi-env":"py312"},
+              {"python-version":"3.13","pixi-env":"py313"},
+              {"python-version":"3.14","pixi-env":"py314"},
+              {"python-version":"3.14t","pixi-env":"py314t","threaded":true},
+              {"python-version":"3.15","pixi-env":"py315"},
+              {"python-version":"3.15t","pixi-env":"py315t","threaded":true}
+            ]') }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,13 +105,14 @@ jobs:
         run: |
           "$SCCACHE_PATH" --show-stats 2>&1 || echo "::warning::sccache stats unavailable - server may have exited"
 
-  # PR-time release dry-run: cross-build manylinux wheels with the same
+  # Main and manual release dry-run: cross-build manylinux wheels with the same
   # rustflag-stripping the release workflow uses, verify SIMD instructions
   # are actually present in the built `.so`, and upload as a downloadable
   # artifact. Lets us spot a broken SIMD path *before* hitting "Run workflow"
   # on python_release.yml. One Python version is enough — SIMD codegen is
   # version-independent.
   wheels:
+    if: github.event_name != 'pull_request'
     name: wheel-${{ matrix.target }}
     runs-on: ubuntu-latest
     strategy:
@@ -172,6 +191,7 @@ jobs:
           retention-days: 14
 
   windows-arm64-wheel:
+    if: github.event_name != 'pull_request'
     name: wheel-windows-arm64
     runs-on: windows-11-arm
     env:
