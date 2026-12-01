@@ -77,6 +77,20 @@ jobs:
       # RUSTSEC-2026-0435  thrift < 0.23 unbounded `read_bytes` allocation.
       #                    Examples only (rerun -> parquet 57, which requires
       #                    thrift 0.17); no library crate depends on thrift.
+      # RUSTSEC-2026-0545  zip < 9 AES entries returned without checking the
+      #                    authentication code.
+      # RUSTSEC-2026-0546  zip < 9 `extract` writes outside the target through
+      #                    symlink targets.
+      # RUSTSEC-2026-0547  zip < 9 legacy Shrink/Reduce/Implode decoders
+      #                    preallocate the declared size.
+      # RUSTSEC-2026-0548  zip < 9.0.5 `ZipStreamReader` trusts local-header
+      #                    names over the central directory.
+      #                    Not reachable here: candle-core and rerun's
+      #                    re_web_viewer_server (examples only) build zip
+      #                    without `aes-crypto` or `legacy-zip`, and candle
+      #                    uses only ZipArchive/ZipWriter, never `extract` or
+      #                    ZipStreamReader. candle 0.11.1 moves to zip 9
+      #                    (dependabot #1436). See #1430.
       - name: Run cargo audit
         run: |
           cargo audit \
@@ -93,4 +107,8 @@ jobs:
             --ignore RUSTSEC-2026-0391 \
             --ignore RUSTSEC-2026-0398 \
             --ignore RUSTSEC-2026-0403 \
-            --ignore RUSTSEC-2026-0435
+            --ignore RUSTSEC-2026-0435 \
+            --ignore RUSTSEC-2026-0545 \
+            --ignore RUSTSEC-2026-0546 \
+            --ignore RUSTSEC-2026-0547 \
+            --ignore RUSTSEC-2026-0548 
