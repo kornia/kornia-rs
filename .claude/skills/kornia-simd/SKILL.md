@@ -5,8 +5,7 @@ description: Use when adding or optimizing SIMD (NEON/AVX2) or performance-criti
 
 # SIMD / performance in kornia-imgproc
 
-Read the relevant sections of `crates/kornia-imgproc/SIMD.md` before changing
-dispatch, cross-architecture coverage, or measurements.
+The authoritative guide is `crates/kornia-imgproc/SIMD.md`; read it first.
 
 ## Layout
 

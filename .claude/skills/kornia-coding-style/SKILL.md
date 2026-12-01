@@ -5,7 +5,8 @@ description: Use when writing or reviewing Rust under crates/ in kornia-rs. Cove
 
 # kornia-rs coding style
 
-Run formatting and clippy appropriate to the changed crate before committing.
+Run `pixi run rust-lint` before committing Rust changes. See `kornia-workflow`
+for the workspace checks and CI features.
 
 - Use `snake_case` functions and variables and `PascalCase` types. Name
   conversions `<output>_from_<input>`. Metadata APIs use `*_layout`. Prefer domain-specific names.
@@ -21,8 +22,9 @@ Run formatting and clippy appropriate to the changed crate before committing.
 - Name repeated or non-obvious semantic values. Choose iterators or indexed
   loops for clarity and measured kernel performance. Use `Option` for absence
   of one value and collections for zero-or-more results.
-- Borrow rather than clone, use preallocated outputs in hot paths, and reuse
-  existing helpers after searching the owning crate.
+- Borrow rather than clone and use preallocated outputs in hot paths.
+- Reuse existing kornia-rs utilities. Search across crates by operation and
+  signature as described in [kornia-code-review §0b](../kornia-code-review/SKILL.md#0b-reuse-duplication-and-novelty-library-code).
 - Keep new dependencies minimal and consider their build time and binary size.
 - Match on enums for closed alternatives.
 - Keep tests focused and deterministic in `#[cfg(test)]` modules.

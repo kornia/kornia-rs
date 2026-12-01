@@ -18,8 +18,8 @@ description: Use before designing a new public function, trait, config struct or
   Fallible constructors return `Result`.
 - Configuration documents units and coordinate frames. Return domain types
   instead of loosely related tuples.
-- Keep exposed Python and C++ APIs semantically aligned and test each new
-  exposed function in its binding.
+- Keep the same names and semantics as the Rust API in Python and C++
+  bindings. Test each exposed function in its binding.
 - Put hardware-specific functionality behind its feature and keep the default
   build available without that feature.
 - Document public behavior, arguments with non-obvious constraints, errors,
