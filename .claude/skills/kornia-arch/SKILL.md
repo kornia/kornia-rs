@@ -1,59 +1,38 @@
 ---
 name: kornia-arch
-description: Use first when learning or navigating kornia-rs — workspace layout, crate responsibilities, feature flags, and core types (Tensor, Image<T, C>). Trigger on "where does X live", "which crate", "how is the workspace organised", or before touching an unfamiliar crate.
+description: Use when locating code in kornia-rs or before changing an unfamiliar crate. Covers workspace routing and core types.
 ---
 
 # kornia-rs architecture
 
-Low-level 3D computer vision library in Rust (edition 2021, MSRV 1.89), with
-PyO3/Maturin Python bindings and C++ bindings.
+Use the crate table and feature summary in `AGENTS.md` as the workspace map.
+Read the target crate's `Cargo.toml`, module documentation, and nearby public
+APIs before choosing a home for new code.
 
-## Layout
+## Routing
 
-- `crates/*` — core library crates (workspace default members)
-- `examples/*` — standalone example binaries
-- `kornia-py/` — Python bindings (PyO3/Maturin, `python/`, `tests/`)
-- `kornia-cpp/` — C++ bindings (CMake, `include/`, `tests/`)
-- `scripts/` — release/version helpers (`release_rust.sh`, `check_version_pins.py`)
+- `crates/` holds Rust library crates. `examples/` holds standalone binaries.
+- `kornia-py/` and `kornia-cpp/` hold bindings. Binding work also reads
+  `kornia-bindings`.
+- `kornia` is the umbrella crate. Check its re-exports when making a public
+  API available at the top level.
+- Algorithms that operate on image pixels belong in `kornia-imgproc`. Reusable
+  vectors and matrices use the glam-backed `kornia-algebra` types. Reuse its
+  SVD, Cholesky and rigid-transform routines in `crates/kornia-algebra/src/linalg/`.
+  Use nalgebra for other solvers under the project’s backend convention. Reuse
+  existing inverses, eigensolvers and dot/cross products.
+- Calibration error thresholds and robust loss scales are documented with
+  their units in `crates/kornia-calib/src/types.rs`.
 
-## Crates
+## Core types
 
-| Crate | Purpose |
-|---|---|
-| `kornia-tensor` | N-dimensional tensor |
-| `kornia-tensor-ops` | Tensor operations |
-| `kornia-image` | `Image<T, C>` built on tensors (`ImageError`) |
-| `kornia-imgproc` | resize, color, filters, warp, features, SIMD kernels |
-| `kornia-oxide-kernels` | CUDA kernels written in Rust (cuda-oxide), shipped as PTX (`ptx` feature); loaded by its own `cuda` feature (hidden `kornia_oxide_kernels::__private::kernel`; NVRTC fallback below sm_75 or without PTX), see `docs/cuda-oxide.md` |
-| `kornia-io` | image/video I/O (turbojpeg, gstreamer, v4l) |
-| `kornia-3d` | ICP, point clouds, stereo |
-| `kornia-algebra` | linear algebra |
-| `kornia-calib` | multi-camera extrinsic calibration (AprilTag BA) |
-| `kornia-apriltag`, `kornia-bow`, `kornia-vlm` | detection, bag of words, VLM (candle) |
-| `kornia` | umbrella crate that re-exports the others |
+- `Image<T, C>` wraps a three-dimensional tensor. `T` is the pixel type and
+  `C` is the channel count.
+- Allocation and memory domain are runtime state. Use host-default constructors
+  for ordinary images. Use an `_in` constructor with `AllocHandle` when the
+  caller needs to select allocation.
+- Image operations conventionally accept a source reference and a preallocated
+  mutable destination. See the nearest operation before defining a new API.
+- I/O entry points are under `kornia::io::functional`.
 
-The publish set is `PUBLISH_ORDER` / `NOT_PUBLISHED` in `scripts/release_rust.sh`
-(crates with `publish = false` are skipped). Read it there; do not restate it.
-
-## Feature flags
-
-`ci` = `arrow`, `bincode`, `gstreamer`, `serde`, `turbojpeg` (needs `nasm`),
-`v4l` (needs `clang`). `cuda` is **not** in `ci`: it needs hardware to run, and, in a checkout, needs the cuda-oxide PTX built first (`docs/cuda-oxide.md`). OpenCV
-comparison code in `kornia-imgproc` is behind `opencv_bench` and is not built
-by the lint workflow.
-
-## Key patterns
-
-- `Image<T, C>`: `T` pixel type (`u8`, `f32`), `C` channel count.
-  Allocation and memory domain are runtime state. Use an `_in` constructor
-  with `AllocHandle` when the caller must select allocation.
-- imgproc ops take `&src` and a pre-allocated `&mut dst`.
-- I/O entry points live in `kornia::io::functional`.
-- Calibration thresholds (`max_reprojection_error`, `robust_scale_sq`) are in
-  **normalized image coordinates**, not pixels.
-- Linear algebra in new code (kornia-rs#542): vector/matrix types from
-  `kornia-algebra` (glam-backed), decompositions from
-  `crates/kornia-algebra/src/linalg/` (SVD, Cholesky, rigid), other solvers
-  on nalgebra. No hand-rolled inverses, eigen-solvers or `dot`/`cross` helpers.
-
-See also: `kornia-workflow`, `kornia-coding-style`, `kornia-api-flavor`.
+See `kornia-api-flavor` for public API shape and `kornia-workflow` for checks.

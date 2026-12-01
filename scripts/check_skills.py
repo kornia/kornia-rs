@@ -8,7 +8,7 @@ AGENTS.md references them; cited repo paths exist.
 Facts (restated facts must match their source of truth, see kornia-curation):
 MSRV (skills, AGENTS.md, CONTRIBUTING.md, copilot instructions) == root
 Cargo.toml `rust-version`; every `pixi run <task>` exists in
-pixi.toml; the kornia-arch crate table matches crates/*; no skill names a crate
+pixi.toml; the AGENTS.md crate table matches crates/*; no skill names a crate
 from PUBLISH_ORDER in scripts/release_rust.sh as excluded from publishing;
 review eval cases (`<skill>/evals/<case>/`) are complete, runnable by
 `claude plugin eval`, and their patch applies; no eval key names a
@@ -312,15 +312,22 @@ def main() -> int:
         for crate in sorted(publish_claims(text, published)):
             errors.append(f"{skill.name}: says {crate} is excluded from publishing, but it is in PUBLISH_ORDER")
 
-    # Crate table rows look like "| `kornia-x`, `kornia-y` | purpose |".
+    # AGENTS.md owns the Core Crates table. kornia-arch routes contributors to
+    # the owning manifests and module documentation.
     table = set()
-    for row in texts.get("kornia-arch", "").splitlines():
-        if row.startswith("| `"):
+    in_core_crates = False
+    for row in (ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines():
+        if row == "### Core Crates":
+            in_core_crates = True
+            continue
+        if in_core_crates and row.startswith("##"):
+            break
+        if in_core_crates and row.startswith("| `"):
             table |= set(re.findall(r"`(kornia(?:-[a-z0-9-]+)?)`", row.split("|")[1]))
     for c in sorted(table - crates):
-        errors.append(f"kornia-arch: crate table lists {c}, not in crates/")
+        errors.append(f"AGENTS.md: crate table lists {c}, not in crates/")
     for c in sorted(crates - table):
-        errors.append(f"kornia-arch: crates/{c} missing from crate table")
+        errors.append(f"AGENTS.md: crates/{c} missing from crate table")
 
     docs = {f"{n} skill": s for n, s in texts.items()}
     for doc in ("AGENTS.md", "CONTRIBUTING.md", ".github/copilot-instructions.md"):
