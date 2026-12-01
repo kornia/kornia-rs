@@ -174,8 +174,9 @@ mod tests {
     use kornia_algebra::Vec3F64;
 
     /// SPRT scores one point at a time through `residual`; the batch scorer
-    /// uses `residual_batch`. Both must agree for every estimator sharing the
-    /// Sampson kernel (to FMA rounding, compared as distances).
+    /// uses `residual_batch`. Both must agree bit for bit for every estimator
+    /// sharing the Sampson kernel, including at the degenerate-denominator
+    /// guard.
     #[test]
     fn pointwise_and_batch_residuals_agree() {
         let pair = synthetic_pair();
@@ -194,11 +195,30 @@ mod tests {
                 Fundamental8PointEstimator.residual(&f, m),
                 crate::ransac::estimators::EssentialEstimator.residual(&f, m),
             ] {
-                assert!(
-                    (p.sqrt() - b.sqrt()).abs() <= 1e-9 * (1.0 + p.sqrt()),
-                    "{p} vs {b}"
-                );
+                assert_eq!(p.to_bits(), b.to_bits(), "{p} vs {b}");
             }
+        }
+
+        // An F of small norm whose denominator for this match is within
+        // rounding of the 1e-12 guard: the pointwise residual was 1.4e5 and
+        // a batch of two copies gave 1.4e-7, an outlier and an inlier at t = 1.
+        let f = Mat3F64::from_cols(
+            Vec3F64::new(4.765462489025842e-10, 0.0, 0.0),
+            Vec3F64::new(0.0, 4.009195049961068e-10, 0.0),
+            Vec3F64::new(0.0, 0.0, 0.0),
+        );
+        let m = Match2d2d::new(
+            Vec2F64::new(-786.5259562683295, 350.32242457423763),
+            Vec2F64::new(1529.9160033274306, 1384.789673713251),
+        );
+        let p = FundamentalEstimator.residual(&f, &m);
+        for n in 1..=5 {
+            let mut batch = vec![0.0; n];
+            FundamentalEstimator.residual_batch(&f, &vec![m; n], &mut batch);
+            assert!(
+                batch.iter().all(|b| b.to_bits() == p.to_bits()),
+                "n = {n}: {batch:?} vs {p}"
+            );
         }
     }
 

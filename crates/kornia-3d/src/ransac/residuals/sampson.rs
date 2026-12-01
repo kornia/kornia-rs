@@ -5,14 +5,14 @@
 //! same per-ISA core ([`neon_terms`], [`avx2_terms`]); the upper bound's
 //! `1 + 8ε` slack argument relies on that.
 //!
-//! Known limitation: the SIMD cores fuse the arithmetic behind `d` and the
-//! scalar [`terms`] does not, so a `d` within rounding of the `1e-12` guard
-//! can be degenerate in a SIMD lane and not in the scalar tail or the
-//! pointwise residual (`e²` against `e²/d`). That needs `‖(F x1)₁₂‖` and
-//! `‖(Fᵀ x2)₁₂‖` both below about `1e-6`: both points next to their
-//! epipoles. Rounding `d` identically, as [`super::transfer`] does for `w`,
-//! made F and E RANSAC 3–19 % slower on an Apple M1 (`bench_fundamental`;
-//! geomean 8 % over its 17 cases).
+//! The scalar [`terms`] performs the same fused operations, in the same
+//! order, as the SIMD core that runs on this CPU, so a residual is
+//! bit-identical in a SIMD lane, in the scalar tail and point by point. That
+//! matters most for the `d > 1e-12` guard: the guard is absolute, so for an
+//! `F` of small norm a `d` within rounding of `1e-12` occurs anywhere in the
+//! image, and rounding it differently turned an outlier (`e²/d`) into an
+//! inlier (`e²`) depending on the batch size. Unfusing the SIMD cores
+//! instead made F and E RANSAC 3–19 % slower on an Apple M1.
 
 use kornia_algebra::Vec2F64;
 
@@ -43,9 +43,63 @@ fn guarded(e_sq: f64, d: f64) -> f64 {
     }
 }
 
-/// `(e², d)` of one correspondence, in scalar arithmetic.
+/// `(e², d)` of one correspondence, rounded exactly as the SIMD core that
+/// runs on this CPU rounds them (see the module docs).
 #[inline]
 fn terms(f: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> (f64, f64) {
+    #[cfg(target_arch = "aarch64")]
+    let t = terms_neon_order(f, x1, x2);
+    #[cfg(target_arch = "x86_64")]
+    let t = if super::x86_simd() {
+        // SAFETY: AVX2 and FMA were checked at runtime.
+        unsafe { terms_avx2_order(f, x1, x2) }
+    } else {
+        terms_unfused(f, x1, x2)
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let t = terms_unfused(f, x1, x2);
+    t
+}
+
+/// [`neon_terms`] for one correspondence: the same fused multiply-adds in
+/// the same order. FMA is baseline on aarch64, so `mul_add` is one
+/// instruction.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn terms_neon_order(f: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> (f64, f64) {
+    let [f00, f01, f02, f10, f11, f12, f20, f21, f22] = *f;
+    let fx = x1.y.mul_add(f01, x1.x.mul_add(f00, f02));
+    let fy = x1.y.mul_add(f11, x1.x.mul_add(f10, f12));
+    let fz = x1.y.mul_add(f21, x1.x.mul_add(f20, f22));
+    let tx = x2.y.mul_add(f10, x2.x.mul_add(f00, f20));
+    let ty = x2.y.mul_add(f11, x2.x.mul_add(f01, f21));
+    let e = x2.y.mul_add(fy, x2.x.mul_add(fx, fz));
+    let d = ty.mul_add(ty, tx.mul_add(tx, fy.mul_add(fy, fx * fx)));
+    (e * e, d)
+}
+
+/// [`avx2_terms`] for one correspondence: the same fused multiply-adds in
+/// the same order. Compiled with FMA so `mul_add` is one instruction; runs
+/// only where the AVX2+FMA kernels do.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "fma")]
+fn terms_avx2_order(f: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> (f64, f64) {
+    let [f00, f01, f02, f10, f11, f12, f20, f21, f22] = *f;
+    let fx = x1.x.mul_add(f00, x1.y.mul_add(f01, f02));
+    let fy = x1.x.mul_add(f10, x1.y.mul_add(f11, f12));
+    let fz = x1.x.mul_add(f20, x1.y.mul_add(f21, f22));
+    let tx = x2.x.mul_add(f00, x2.y.mul_add(f10, f20));
+    let ty = x2.x.mul_add(f01, x2.y.mul_add(f11, f21));
+    let e = fx.mul_add(x2.x, fy.mul_add(x2.y, fz));
+    let d = ty.mul_add(ty, tx.mul_add(tx, fy.mul_add(fy, fx * fx)));
+    (e * e, d)
+}
+
+/// `(e², d)` without FMA, where no SIMD core runs.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn terms_unfused(f: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> (f64, f64) {
     let [f00, f01, f02, f10, f11, f12, f20, f21, f22] = *f;
     let fx = f00 * x1.x + f01 * x1.y + f02;
     let fy = f10 * x1.x + f11 * x1.y + f12;
@@ -302,7 +356,8 @@ fn score_range(
 // NEON (aarch64): 2 lanes.
 // ---------------------------------------------------------------------------
 
-/// `(e², d)` for two correspondences.
+/// `(e², d)` for two correspondences. [`terms_neon_order`] repeats these
+/// operations per correspondence; change both together.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 #[target_feature(enable = "neon")]
@@ -455,7 +510,8 @@ unsafe fn neon_upper_bound(
 // AVX2 + FMA (x86_64): 4 lanes.
 // ---------------------------------------------------------------------------
 
-/// `(e², d)` for four correspondences.
+/// `(e², d)` for four correspondences. [`terms_avx2_order`] repeats these
+/// operations per correspondence; change both together.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2,fma")]
@@ -659,9 +715,9 @@ pub(crate) mod tests {
         a == b || (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-300)
     }
 
-    /// SIMD and scalar differ by FMA rounding, which `e = x2ᵀFx1` amplifies
-    /// relative to tiny residuals; compare distances (√ of the squared
-    /// residual) to 1e-9 px instead.
+    /// Fused and unfused arithmetic differ by rounding, which `e = x2ᵀFx1`
+    /// amplifies relative to tiny residuals; compare distances (√ of the
+    /// squared residual) to 1e-9 px instead.
     pub(crate) fn close_px(a: f64, b: f64) -> bool {
         a == b || (a.sqrt() - b.sqrt()).abs() <= 1e-9 * (1.0 + a.sqrt().max(b.sqrt()))
     }
@@ -688,8 +744,10 @@ pub(crate) mod tests {
     #[test]
     fn pointwise_matches_the_textbook_formula() {
         let (f, m) = scene(500, 1);
+        // The scalar code is fused where a SIMD core is, the textbook formula
+        // is not: compare distances.
         for s in &m {
-            assert!(close(sampson(&f, s.x1, s.x2), textbook(&f, s.x1, s.x2)));
+            assert!(close_px(sampson(&f, s.x1, s.x2), textbook(&f, s.x1, s.x2)));
         }
         // d ≤ 1e-12: the epipole of a pure-translation F maps to e².
         let zero_d: Coeffs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0];
@@ -697,13 +755,15 @@ pub(crate) mod tests {
         assert_eq!(r, 4.0);
     }
 
+    /// The scalar code rounds as the active SIMD core does, so batch and
+    /// pointwise residuals are bit-identical.
     #[test]
     fn simd_matches_pointwise_on_random_scenes() {
         let (f, m) = scene(1500, 2);
         let mut out = vec![0.0; m.len()];
         residuals(&f, &m, &mut out);
         for (s, r) in m.iter().zip(&out) {
-            assert!(close_px(*r, sampson(&f, s.x1, s.x2)), "{r}");
+            assert_eq!(r.to_bits(), sampson(&f, s.x1, s.x2).to_bits(), "{r}");
         }
     }
 
@@ -714,8 +774,94 @@ pub(crate) mod tests {
             let mut out = vec![-1.0; n];
             residuals(&f, &m[..n], &mut out);
             for (s, r) in m[..n].iter().zip(&out) {
-                assert!(close_px(*r, sampson(&f, s.x1, s.x2)), "n = {n}");
+                assert_eq!(r.to_bits(), sampson(&f, s.x1, s.x2).to_bits(), "n = {n}");
             }
+        }
+    }
+
+    /// `d` in plain arithmetic, the rounding the scalar code used to have.
+    fn unfused_d(f: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> f64 {
+        let fx = f[0] * x1.x + f[1] * x1.y + f[2];
+        let fy = f[3] * x1.x + f[4] * x1.y + f[5];
+        let tx = f[0] * x2.x + f[3] * x2.y + f[6];
+        let ty = f[1] * x2.x + f[4] * x2.y + f[7];
+        fx * fx + fy * fy + tx * tx + ty * ty
+    }
+
+    /// Scores `s` in every lane position and in the scalar tail (n = 1..=9)
+    /// through every epilogue and checks each against the pointwise
+    /// residual, at the threshold 1.
+    fn assert_classified_alike(f: &Coeffs, s: Match2d2d) {
+        let expect = sampson(f, s.x1, s.x2);
+        for n in 1..=9 {
+            let m = vec![s; n];
+            let mut out = vec![-1.0; n];
+            residuals(f, &m, &mut out);
+            assert!(
+                out.iter().all(|r| r.to_bits() == expect.to_bits()),
+                "n = {n}: batch {out:?}, pointwise {expect}"
+            );
+            let strict = count_below(f, &m, &mut out, 1.0, 0);
+            assert_eq!(strict, (expect < 1.0).then_some(n), "n = {n}");
+            let [a, b, c, d] = soa_of(&m);
+            let mut mask = vec![expect > 1.0; n];
+            let (count, _) = score_inclusive(f, Soa::new(&a, &b, &c, &d), 1.0, &mut mask);
+            assert_eq!(count, if expect <= 1.0 { n } else { 0 }, "n = {n}");
+            assert!(mask.iter().all(|&k| k == (expect <= 1.0)), "n = {n}");
+        }
+    }
+
+    #[test]
+    fn d_guard_classifies_alike_in_lanes_tail_and_pointwise() {
+        // An F of small norm puts d within rounding of 1e-12 hundreds of
+        // pixels from both epipoles (at the origin): unfused,
+        // d = 1.0000000000000002e-12 passes the guard and the match is an
+        // outlier (1.4e5); with either SIMD core's FMAs, d = 1e-12 fails it
+        // and the residual is e² = 1.4e-7.
+        let f: Coeffs = [
+            4.765462489025842e-10,
+            0.0,
+            0.0,
+            0.0,
+            4.009195049961068e-10,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let s = Match2d2d::new(
+            Vec2F64::new(-786.5259562683295, 350.32242457423763),
+            Vec2F64::new(1529.9160033274306, 1384.789673713251),
+        );
+        assert_classified_alike(&f, s);
+
+        // Scene matches under scene F rescaled so that d is within a few ulps
+        // of 1e-12: fused and unfused d fall on opposite sides of the cutoff
+        // for some of them.
+        #[cfg(target_arch = "x86_64")]
+        let fused = crate::ransac::residuals::x86_simd();
+        #[cfg(not(target_arch = "x86_64"))]
+        let fused = cfg!(target_arch = "aarch64");
+        let (f0, m) = scene(64, 13);
+        let mut flips = 0;
+        for s in &m {
+            let d0 = unfused_d(&f0, s.x1, s.x2);
+            let scale = (DEGENERATE_EPS / d0).sqrt();
+            for k in -4..=4 {
+                let ks = scale * (1.0 + f64::from(k) * f64::EPSILON);
+                let fk = f0.map(|v| v * ks);
+                assert_classified_alike(&fk, *s);
+                let (_, d) = terms(&fk, s.x1, s.x2);
+                flips += usize::from(
+                    (d > DEGENERATE_EPS) != (unfused_d(&fk, s.x1, s.x2) > DEGENERATE_EPS),
+                );
+            }
+        }
+        if fused {
+            assert!(
+                flips > 0,
+                "no case straddles the cutoff; the test lost its point"
+            );
         }
     }
 

@@ -6,10 +6,10 @@
 //! two point layouts the callers keep ([`Points::Aos`] for the generic
 //! estimators' `Match2d2d` slices, [`Points::Soa`] for the two-view presets),
 //! and the epilogues those callers need. Scalar and SIMD results may differ
-//! by FMA rounding, nothing else. H's degenerate guard tests a `w` that the
-//! scalar code rounds exactly as the SIMD kernel does, so every path makes
-//! the same guard decision (see [`transfer`]). Sampson's guard on its
-//! denominator does not have that property (see [`sampson`]).
+//! by FMA rounding, nothing else, and never in a degenerate guard's decision:
+//! the scalar Sampson code performs the active SIMD core's exact operations,
+//! so Sampson residuals are bit-identical in every path (see [`sampson`]),
+//! and the scalar H code rounds `w` as the H kernel does (see [`transfer`]).
 
 pub(crate) mod sampson;
 pub(crate) mod transfer;
