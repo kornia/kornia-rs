@@ -18,19 +18,9 @@ PyO3/Maturin Python bindings and C++ bindings.
 
 ## Crates
 
-| Crate | Purpose |
-|---|---|
-| `kornia-tensor` | N-dimensional tensor |
-| `kornia-tensor-ops` | Tensor operations |
-| `kornia-image` | `Image<T, C>` built on tensors (`ImageError`) |
-| `kornia-imgproc` | resize, color, filters, warp, features, SIMD kernels |
-| `kornia-oxide-kernels` | CUDA kernels written in Rust (cuda-oxide), shipped as PTX (`ptx` feature); loaded by its own `cuda` feature (hidden `kornia_oxide_kernels::__private::kernel`; NVRTC fallback below sm_75 or without PTX), see `docs/cuda-oxide.md` |
-| `kornia-io` | image/video I/O (turbojpeg, gstreamer, v4l) |
-| `kornia-3d` | ICP, point clouds, stereo |
-| `kornia-algebra` | linear algebra |
-| `kornia-calib` | multi-camera extrinsic calibration (AprilTag BA) |
-| `kornia-apriltag`, `kornia-bow`, `kornia-vlm` | detection, bag of words, VLM (candle) |
-| `kornia` | umbrella crate that re-exports the others |
+The Core Crates table in `AGENTS.md` is the workspace map. Read the target
+crate's `Cargo.toml`, module documentation, and nearby public APIs before
+choosing a home for new code.
 
 The publish set is `PUBLISH_ORDER` / `NOT_PUBLISHED` in `scripts/release_rust.sh`
 (crates with `publish = false` are skipped). Read it there; do not restate it.

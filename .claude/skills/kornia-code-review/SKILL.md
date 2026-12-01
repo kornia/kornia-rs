@@ -123,7 +123,7 @@ incomplete: run it before writing the finding. Reading the code is enough to
    image with reflected borders", "rotate a vector by a quaternion"), then
    search by verb, by math and by signature, not only by the new name:
    `rg -n "fn \w*<verb>\w*" crates/`, `rg -n "<InputType>.*-> .*<OutputType>" crates/`,
-   and the owning crate from the `kornia-arch` table. Check `pub(crate)` and
+   and the owning crate in the `AGENTS.md` crate table. Check `pub(crate)` and
    private items in the same crate too. A helper on vectors, matrices or point
    sets is searched as methods of the owning crate's types too
    (`rg -n "pub fn (dot|cross|normalize|mean)" crates/kornia-algebra`). An entry

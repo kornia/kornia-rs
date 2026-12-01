@@ -82,6 +82,7 @@ kornia-cpp/         ← C++ bindings
 
 | Crate | Re-exported as | Purpose |
 |---|---|---|
+| `kornia` | umbrella crate | Re-exports core library modules |
 | `kornia-tensor` | `kornia::tensor` | N-dimensional tensor type |
 | `kornia-tensor-ops` | `kornia::tensor_ops` | Tensor operations |
 | `kornia-image` | `kornia::image` | Image type built on tensors (`Image<T, C>`) |
