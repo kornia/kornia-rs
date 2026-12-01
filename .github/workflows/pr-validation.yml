@@ -103,7 +103,7 @@ jobs:
             // Use only GitHub's file metadata in this pull_request_target job.
             // Look for common declaration forms. Reviewers assess reuse for
             // macros and other syntax a line-based check cannot recognize.
-            const sourceFile = /^(?:crates\/|kornia-py\/src\/|kornia-cpp\/(?:src|include)\/).+\.(?:rs|pyi?|c|cc|cpp|cxx|cu|h|hpp)$/i;
+            const sourceFile = /^(?:crates\/|kornia-py\/(?:src|python\/kornia_rs)\/|kornia-cpp\/(?:src|include)\/).+\.(?:rs|pyi?|c|cc|cpp|cxx|cu|h|hpp)$/i;
             const rustItem = /^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern(?:\s+"[^"]+")?)\s+)*(?:fn|struct|enum|trait)\s+\w/;
             const pythonItem = /^(?:async\s+)?(?:def|class)\s+\w/;
             const cppType = /^(?:class|struct|enum)\s+\w/;

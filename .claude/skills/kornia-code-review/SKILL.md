@@ -8,7 +8,7 @@ description: Use when reviewing a kornia-rs PR or diff, and as the mandatory sel
 Two uses, same procedure:
 
 - **Self-review (mandatory before opening a PR).** Run this skill in a fresh
-  session, or in a subagent with no authoring context (not a fork), that works from `git diff main...HEAD`, the linked issue
+  session, or in a subagent with no authoring context (not a fork), that reviews the diff against the target branch (`git diff <base>...HEAD`), the linked issue
   (its text may be pasted, but §0 step 1 still blocks an issue the reviewer cannot
   read itself) and this skill — never in the authoring session, which grades
   reasoning it has already committed to (the eval harness runs reviewers fresh
@@ -79,16 +79,15 @@ code:
 4. Over ~400 changed lines (docs count; lockfiles and generated files do not)
    needs a stated reason why it cannot be split; without one ⇒ blocking:
    split required.
-5. The description matches the diff against `main`, not against earlier
-   commits of the same PR. A claimed change missing from the diff, or a
+5. The description covers the complete diff against the PR’s target branch. A claimed change missing from the diff, or a
    change the description does not mention ⇒ major.
 
 Being in scope does not make a change acceptable. If the issue itself asks
 for something that breaks a skill rule (e.g. reimplementing an existing
 helper), push back on the issue instead of approving it.
 
-Sections 0b–4 apply to library code (`crates/`, `kornia-py/src`,
-`kornia-cpp/src`). For tooling, CI or docs PRs, skip them and do section 4b.
+Sections 0b–4 apply to library code under `crates/`, the Rust and Python sources in
+`kornia-py/`, and the sources and public headers in `kornia-cpp/`. For tooling, CI or docs PRs, skip them and do section 4b.
 
 ## 0b. Reuse, duplication and novelty (library code)
 

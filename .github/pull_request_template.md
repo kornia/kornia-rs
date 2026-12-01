@@ -21,7 +21,7 @@ $ <command run>
 
 ## Self-review (required)
 
-<!-- Run the kornia-code-review skill from .claude/skills on `git diff main...HEAD`
+<!-- Run the kornia-code-review skill from .claude/skills on the diff against the PR target branch
 in a fresh session, or in a subagent with no authoring context. Fix what it
 finds, then paste its final output and evidence here. The PR check requires a
 verdict and at least one `[measured]` or `[inferred]` line. For new library

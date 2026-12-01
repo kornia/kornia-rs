@@ -55,6 +55,10 @@ const source = (patch, additions = 1, status = "modified") => [{
   assert.equal(await accepted(review(""), source("+pub const DEFAULT_RADIUS: usize = 3;")), true, "Rust public constant");
   assert.equal(await accepted(review(""), [{ filename: "kornia-cpp/src/example.cpp", additions: 1, status: "modified", patch: "+int new_helper(int value) { return value; }" }]), false, "C++ free function");
   assert.equal(await accepted(review(""), [{ filename: "kornia-cpp/include/kornia/example.hpp", additions: 1, status: "modified", patch: "+int new_helper(int value);" }]), false, "C++ header declaration");
+  for (const ext of ["py", "pyi"]) {
+    const file = { filename: `kornia-py/python/kornia_rs/example.${ext}`, additions: 1, patch: "+def new_helper(value): ..." };
+    assert.equal(await accepted(review(""), [file]), false, `Python package declaration in .${ext}`);
+  }
   assert.equal(await accepted(review(""), source("+pub async fn new_helper() {}")), false, "async Rust function");
   assert.equal(await accepted(review(""), source("+const fn new_helper() {}")), false, "const Rust function");
   assert.equal(await accepted(review(""), [{ filename: "kornia-cpp/src/example.cpp", additions: 1, patch: "+    return existing_helper(value);" }]), true, "C++ call in an existing function");
