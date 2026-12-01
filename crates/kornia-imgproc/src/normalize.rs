@@ -89,8 +89,7 @@ where
 ///
 /// # Arguments
 ///
-/// * `src` - The input image of shape (height, width, channels).
-/// * `dst` - The output image of shape (height, width, channels).
+/// * `image` - The input image of shape (height, width, channels).
 ///
 /// # Returns
 ///
@@ -149,16 +148,20 @@ where
 ///
 /// The formula for normalizing an image is:
 ///
-/// (image - min) * (max - min) / (max_val - min_val) + min
+/// (image - min_val) * (max - min) / (max_val - min_val) + min
 ///
-/// Each channel is normalized independently.
+/// The minimum and maximum values are computed across the entire image,
+/// including all channels. All channels share the same input range.
+///
+/// The `min` and `max` parameters are scalar target values applied to
+/// every channel.
 ///
 /// # Arguments
 ///
 /// * `src` - The input image of shape (height, width, channels).
 /// * `dst` - The output image of shape (height, width, channels).
-/// * `min` - The minimum value for each channel.
-/// * `max` - The maximum value for each channel.
+/// * `min` - The target minimum value applied to every channel.
+/// * `max` - The target maximum value applied to every channel.
 ///
 /// # Returns
 ///
@@ -187,6 +190,17 @@ where
 /// assert_eq!(image_normalized.num_channels(), 3);
 /// assert_eq!(image_normalized.size().width, 2);
 /// assert_eq!(image_normalized.size().height, 2);
+///
+/// let expected = [
+///     0.0f32, 0.33333334, 0.0,
+///     0.33333334, 0.6666667, 1.0,
+///     0.0, 0.33333334, 0.0,
+///     0.33333334, 0.6666667, 1.0,
+/// ];
+///
+/// for (actual, expected) in image_normalized.as_slice().iter().zip(expected.iter()) {
+///     assert!((actual - expected).abs() < 1e-6);
+/// }
 /// ```
 pub fn normalize_min_max<T, const C: usize>(
     src: &Image<T, C>,
