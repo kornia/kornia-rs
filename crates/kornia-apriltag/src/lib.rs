@@ -434,8 +434,10 @@ mod tests {
 
     /// Seeded ids decoded per large family, on top of its first, middle and last id.
     ///
-    /// Every image of a family shares one geometry, so beyond a sample the sweep only re-checks
-    /// the code table, which `decoder::tests` pins in memory for every id.
+    /// Every image of a family shares one geometry, so most of what the full sweep checked is the
+    /// code table, which `decoder::tests` pins in memory for every id. The pipeline on each id's
+    /// own bit pattern (threshold, segmentation, quad fit) is checked on the sampled ids and on
+    /// the full sweeps of the small families only.
     const SAMPLED_IDS: usize = 30;
 
     /// The first, middle and last of `tags` plus up to `n` more picked by a fixed-seed xorshift,

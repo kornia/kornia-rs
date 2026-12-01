@@ -265,9 +265,13 @@ fn select_rejects_bad_index_and_attributes() {
 /// clustered with far outliers, duplicates, points on cell boundaries and
 /// negative coordinates.
 ///
-/// About 2.5k points each, above `KNN_GRID_MIN_POINTS` and enough cells for
-/// several rayon tasks; the extents keep the point densities of the larger
-/// clouds these replaced, so the neighbour counts per radius stay alike.
+/// About 2.5k points each, above `KNN_GRID_MIN_POINTS`; the extents keep the
+/// point densities of the larger clouds these replaced, so the neighbour
+/// counts per radius stay alike. The uniform, planar, duplicate and lattice
+/// clouds give two or more rayon tasks (`with_min_len(64)` splits from 128
+/// cells) in most radius and k-NN configs, not all: `k = 33` with divisor 1
+/// leaves 121 cells on the uniform and duplicate clouds, one task. The
+/// clustered cloud and radius 3.0 have only a few cells by construction.
 fn grid_clouds() -> Vec<Vec<[f64; 3]>> {
     let uniform = random_points(2500, 3.0, 11);
     let planar: Vec<[f64; 3]> = random_points(2500, 2.1, 12)

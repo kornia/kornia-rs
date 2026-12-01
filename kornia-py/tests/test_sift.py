@@ -315,7 +315,7 @@ def test_match_ratio_and_cross_check_are_accepted():
     db[:30] = np.clip(da[:30] + np.random.default_rng(3).integers(-20, 21, size=(30, 128)), 0, 255)
     strict = s.match(da, db, ratio=0.6, cross_check=True)
     loose = s.match(da, db, ratio=0.95, cross_check=True)
-    assert strict.shape[0] < loose.shape[0], "a tighter ratio cannot add pairs"
+    assert strict.shape[0] < loose.shape[0], "the tighter ratio should drop the loose-only pair"
 
 
 def test_match_rejects_a_wrong_descriptor_width():

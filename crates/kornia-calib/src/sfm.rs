@@ -3530,8 +3530,8 @@ mod tests {
     #[test]
     fn sparse_reduced_system_does_not_change_the_reconstruction() {
         // A short walk: the claim is equality, which needs no scale, and `kornia-3d`'s
-        // `sparse_reduced_system_matches_dense_on_a_sequential_capture` A/B-tests the solvers on a
-        // long sequential capture.
+        // `sparse_reduced_system_matches_dense_on_a_sequential_capture` A/B-tests the solvers
+        // themselves on a 10-camera sequential capture.
         let (cams, _gt, tracks) = walkthrough(16, 120, 0.4);
         let solve = |sparse: bool| {
             let config = ReconstructionConfig {
