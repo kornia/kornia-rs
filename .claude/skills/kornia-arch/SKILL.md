@@ -17,8 +17,10 @@ APIs before choosing a home for new code.
 - `kornia` is the umbrella crate. Check its re-exports when making a public
   API available at the top level.
 - Algorithms that operate on image pixels belong in `kornia-imgproc`. Reusable
-  vectors and matrices live in `kornia-algebra`. Check its decompositions in
-  `crates/kornia-algebra/src/linalg/` before adding a solver.
+  vectors and matrices use the glam-backed `kornia-algebra` types. Reuse its
+  SVD, Cholesky and rigid-transform routines in `crates/kornia-algebra/src/linalg/`.
+  Use nalgebra for other solvers under the project’s backend convention. Reuse
+  existing inverses, eigensolvers and dot/cross products.
 - Calibration error thresholds and robust loss scales are documented with
   their units in `crates/kornia-calib/src/types.rs`.
 

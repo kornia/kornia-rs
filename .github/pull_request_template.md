@@ -24,7 +24,9 @@ $ <command run>
 <!-- Run the kornia-code-review skill from .claude/skills on `git diff main...HEAD`
 in a fresh session, or in a subagent with no authoring context. Fix what it
 finds, then paste its final output and evidence here. The PR check requires a
-verdict and at least one `[measured]` or `[inferred]` line. -->
+verdict and at least one `[measured]` or `[inferred]` line. For new library
+helpers or types, include the search command (`$ rg …`) and a relevant path:line
+hit or `no hits`. -->
 ```text
 Verdict:
 

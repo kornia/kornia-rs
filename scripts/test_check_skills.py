@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for skill validation helpers."""
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,12 @@ class TestSelfReviewFreshness(unittest.TestCase):
         self.assertTrue(check_skills.self_review_rule_stale(self.rule.replace("a self-review in a fresh session", "a self-review")))
         self.assertTrue(check_skills.self_review_rule_stale(self.rule.replace("Run in a fresh session", "The author runs this")))
 
+    def test_the_real_rule_without_the_phrase_is_stale(self):
+        rule = (check_skills.ROOT / check_skills.SELF_REVIEW_SKILL).read_text(encoding="utf-8")
+        reverted = re.sub(r"fresh\s+session", "session", rule)
+        self.assertNotEqual(reverted, rule)
+        self.assertTrue(check_skills.self_review_rule_stale(reverted))
+
     def test_errors_are_wired_to_the_owning_rule(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -81,10 +88,17 @@ class TestEvalsStrict(unittest.TestCase):
         ):
             self.assertTrue(self.strict({"crates/kornia-imgproc/src/lib.rs", path}), path)
 
-    def test_other_changes_warn_and_environment_overrides(self):
+    def test_other_changes_only_warn(self):
+        self.assertFalse(self.strict({"crates/kornia-imgproc/src/distance_transform.rs", "changelog.d/1.fixed.md"}))
+        self.assertFalse(self.strict({".github/workflows/ci.yml", "docs/index.md"}))
+        self.assertFalse(self.strict(set()), "nothing changed against the base: main itself")
+        self.assertFalse(self.strict({"docs/.claude/skills/x.md", "scripts/check_skills_old.py"}))
+
+    def test_environment_overrides_the_diff(self):
         self.assertFalse(self.strict({"crates/kornia-imgproc/src/lib.rs"}))
         self.assertTrue(self.strict({"crates/x.rs"}, {"SKILLS_STRICT_EVALS": "1"}))
         self.assertFalse(self.strict({".claude/skills/x/SKILL.md"}, {"SKILLS_STRICT_EVALS": "0"}))
+        self.assertFalse(self.strict({"crates/x.rs"}, {"SKILLS_STRICT_EVALS": ""}), "empty means: decide from the diff")
 
     def test_unknown_change_set_fails_closed(self):
         err = subprocess.CalledProcessError(128, ["git", "merge-base"])

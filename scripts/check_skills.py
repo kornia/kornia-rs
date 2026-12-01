@@ -182,7 +182,11 @@ PUBLISH_PROBES = [
 
 
 def self_review_error(body: str) -> str | None:
-    """Mirror the Self-review failures in .github/workflows/pr-validation.yml."""
+    """Mirror the body-only Self-review failures in pr-validation.yml.
+
+    Reuse evidence depends on GitHub PR file metadata and is exercised by the
+    workflow regression test, rather than duplicated in this fixture helper.
+    """
     body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
     section = re.search(r"##[^\n]*Self-review[^\n]*\n(.*?)(?=\n## |\Z)", body, re.I | re.S)
     review = section[1] if section else ""

@@ -23,8 +23,8 @@ Choose the pre-PR checks for your change in [kornia-workflow](.claude/skills/kor
 | `kornia-workflow` | before committing/PR; build, lint, test, PR rules |
 | `kornia-coding-style` | any Rust edit |
 | `kornia-api-flavor` | designing new public API |
-| `kornia-code-review` | independent self-review before every PR, or reviewing someone else’s PR |
-| `kornia-curation` | maintaining the skills, checker or review evals |
+| `kornia-code-review` | self-review before every PR in a fresh session or a subagent with no authoring context (not a fork), or reviewing a PR |
+| `kornia-curation` | maintaining skills or evals, or changing a documented fact |
 | `kornia-simd` | SIMD / performance work in `kornia-imgproc` |
 | `kornia-bindings` | Python / C++ binding changes |
 | `release` | cutting a release |
@@ -174,7 +174,7 @@ Err(KorniaError::SizeMismatch {
 ### Performance
 
 - Avoid allocations in hot paths — use pre-allocated `&mut` output buffers (established pattern)
-- Prefer iterators over index-based loops for cache-friendly access
+- Choose iterators or indexed loops for clarity and measured kernel performance
 - Do not clone images or tensors unnecessarily — pass references
 - Benchmark before and after any change to a core algorithm using `cargo bench`
 - **SIMD / cross-arch work in `kornia-imgproc`**: see [`crates/kornia-imgproc/SIMD.md`](crates/kornia-imgproc/SIMD.md) for the dispatch pattern, cross-arch testing setup (qemu + tonistiigi/binfmt on aarch64 hosts), correctness-vs-scalar harness, benchmark methodology (best-of-N rounds), and common gotchas (qemu overhead, `is_x86_feature_detected!` compile-time behavior, rayon row-chunking).

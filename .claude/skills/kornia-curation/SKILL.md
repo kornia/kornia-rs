@@ -1,6 +1,6 @@
 ---
 name: kornia-curation
-description: Use when maintaining the kornia-rs skills, their consistency checker, or the review evaluation suite.
+description: Use when maintaining the kornia-rs skills, their consistency checker, or the review evaluation suite, or when a manifest, script, or CI change alters a fact the guidance states.
 ---
 
 # Maintaining the skills

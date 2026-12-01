@@ -100,6 +100,39 @@ jobs:
               failures.push('❌ **Self-review requests changes**: address its findings, re-run the skill and paste the new output before a maintainer reviews.');
             }
 
+            // Use only GitHub's file metadata in this pull_request_target job.
+            // Look for common declaration forms. Reviewers assess reuse for
+            // macros and other syntax a line-based check cannot recognize.
+            const sourceFile = /^(?:crates\/|kornia-py\/src\/|kornia-cpp\/(?:src|include)\/).+\.(?:rs|pyi?|c|cc|cpp|cxx|cu|h|hpp)$/i;
+            const rustItem = /^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern(?:\s+"[^"]+")?)\s+)*(?:fn|struct|enum|trait)\s+\w/;
+            const pythonItem = /^(?:async\s+)?(?:def|class)\s+\w/;
+            const cppType = /^(?:class|struct|enum)\s+\w/;
+            const cppFunction = /^(?:(?:inline|static|extern|constexpr|virtual|const|unsigned|signed|long|short)\s+)*[\w:]+(?:\s*<[^;(){}]*>)?[\s*&]+[\w:]+\s*\(/;
+            function needsReuseEvidence(file) {
+              if (!sourceFile.test(file.filename) || file.additions === 0) return false;
+              const added = (file.patch || '').split('\n').filter(line => line.startsWith('+'));
+              if (added.length < file.additions) return true; // Oversized or missing patch.
+              return added.some(line => {
+                const code = line.slice(1).trimStart();
+                if (/\.rs$/i.test(file.filename)) return rustItem.test(code);
+                if (/\.pyi?$/i.test(file.filename)) return pythonItem.test(code);
+                return cppType.test(code) || (!/^(?:return|throw|new|delete)\b/.test(code) && cppFunction.test(code));
+              });
+            }
+            const hasReuseEvidence = review => {
+              const command = /(?:^|[\s`])\$\s+(?:rg|grep|git\s+grep)\s+\S/m.test(review);
+              const hit = /(?:[\w./-]+\.(?:rs|pyi?|c|cc|cpp|cxx|cu|h|hpp):\d+\b|\bno hits\b)/i.test(review);
+              return command && hit;
+            };
+            if (failures.length === 0) {
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100
+              });
+              if (files.some(needsReuseEvidence) && !hasReuseEvidence(srText)) {
+                failures.push(`❌ **Reuse evidence missing**: the changed source contains a declaration or an incomplete diff. Include a search command and a relevant path:line or “no hits”, either inline with the finding or under \`Reuse searches\`. See ${SKILL} section 0b.`);
+              }
+            }
+
             warnings.unshift(...failures);
 
             // Post comment if there are warnings

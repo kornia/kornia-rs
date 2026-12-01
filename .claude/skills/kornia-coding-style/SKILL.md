@@ -8,9 +8,11 @@ description: Use when writing or reviewing Rust under crates/ in kornia-rs. Cove
 Run formatting and clippy appropriate to the changed crate before committing.
 
 - Use `snake_case` functions and variables and `PascalCase` types. Name
-  conversions `<output>_from_<input>`. Metadata APIs use `*_layout`.
+  conversions `<output>_from_<input>`. Metadata APIs use `*_layout`. Prefer domain-specific names.
 - Library crates use contextual `thiserror` errors. Propagate failures with
   `?` and avoid `unwrap`, `expect`, and `panic` in library code.
+- Each crate has `//!` documentation. Use English comments to explain invariants
+  and rationale. Keep AI and prompt commentary out of the source.
 - Public items have rustdoc. Document non-obvious arguments, `# Errors` for
   fallible APIs, and `# Panics` where relevant. Non-trivial public APIs have
   a compilable example.
@@ -21,4 +23,5 @@ Run formatting and clippy appropriate to the changed crate before committing.
   of one value and collections for zero-or-more results.
 - Borrow rather than clone, use preallocated outputs in hot paths, and reuse
   existing helpers after searching the owning crate.
+- Match on enums for closed alternatives.
 - Keep tests focused and deterministic in `#[cfg(test)]` modules.

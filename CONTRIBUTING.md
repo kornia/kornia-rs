@@ -223,7 +223,7 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 
 1. **Keep PRs Focused**: Each PR should address a single concern. If you're working on multiple features, create separate PRs for each.
 
-2. **Test locally and review the diff.** Choose checks using [kornia-workflow](.claude/skills/kornia-workflow/SKILL.md). Follow [kornia-code-review](.claude/skills/kornia-code-review/SKILL.md) and include its result in the PR’s **Self-review** section.
+2. **Test locally and review the diff.** Choose checks using [kornia-workflow](.claude/skills/kornia-workflow/SKILL.md). Run [kornia-code-review](.claude/skills/kornia-code-review/SKILL.md) in a fresh session or a subagent with no authoring context (not a fork), and include its result in the PR’s **Self-review** section.
 
 3. **Add a Changelog Fragment**: For a user-visible change, add `changelog.d/<PR>.<type>.md` (`breaking`, `added`, `perf`, `fixed`) as described in [`changelog.d/README.md`](changelog.d/README.md). Do not edit `CHANGELOG.md`; releases assemble it. Internal-only PRs say so and get the `no-changelog` label.
 

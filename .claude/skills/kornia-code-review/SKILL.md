@@ -92,12 +92,13 @@ Sections 0b–4 apply to library code (`crates/`, `kornia-py/src`,
 
 ## 0b. Reuse, duplication and novelty (library code)
 
-Look for reuse when new code implements a general operation or replaces a
-helper call. When a search identifies a duplicate or supports a decision to
-add new code, cite the command and relevant hits in the finding. Inline evidence
-or a `Reuse searches` block is sufficient. Give a verified reuse finding its
-own `[measured]` line citing those hits, even when the same hunk also has an
-inferred correctness finding.
+Search for existing implementations when the diff introduces a library helper,
+type or kernel, or replaces an existing helper call. Report the search command
+(`$ rg …`) and a relevant `path:line` hit or `no hits` under Self-review.
+Inline evidence and a `Reuse searches` block are both accepted. Cite the hit on
+a separate `[measured]` reuse finding when the same hunk also has an inferred
+correctness defect. Reviewers assess whether the search addresses the actual
+operation. A documentation edit or a pure deletion alone needs no search log.
 
 1. **Does kornia already have it?** Name the job in one line (e.g. "pad an
    image with reflected borders", "rotate a vector by a quaternion"), then
@@ -106,8 +107,8 @@ inferred correctness finding.
    and the owning crate in the `AGENTS.md` crate table. Check `pub(crate)` and
    private items in the same crate too. A helper on vectors, matrices or point
    sets is searched as methods of the owning crate's types too
-   (`rg -n "pub fn (dot|cross|normalize|mean)" crates/kornia-algebra`). An entry
-   that says a place was not searched is incomplete: search it. A match ⇒
+   (`rg -n "pub fn (dot|cross|normalize|mean)" crates/kornia-algebra`). A reuse claim
+   should cover the crates and types that own the operation. A match ⇒
    major or blocking.
 2. **Is it a near-copy?** A second routine doing the same job under another
    name, threshold or loop shape ⇒ major: keep one definition, the other
