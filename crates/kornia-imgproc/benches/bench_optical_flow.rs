@@ -21,6 +21,7 @@ struct Case {
     dims: [usize; 2],
     count: usize,
     level: usize,
+    border: bool,
     shift: [f32; 2],
 }
 
@@ -31,6 +32,7 @@ const CASES: [Case; 4] = [
         dims: [640, 480],
         count: 200,
         level: 3,
+        border: false,
         shift: [5.0, -3.0],
     },
     Case {
@@ -38,6 +40,7 @@ const CASES: [Case; 4] = [
         dims: [640, 480],
         count: 200,
         level: 3,
+        border: false,
         shift: SUBPIXEL,
     },
     Case {
@@ -45,6 +48,7 @@ const CASES: [Case; 4] = [
         dims: [1920, 1080],
         count: 800,
         level: 3,
+        border: false,
         shift: SUBPIXEL,
     },
     Case {
@@ -52,6 +56,7 @@ const CASES: [Case; 4] = [
         dims: [640, 480],
         count: 200,
         level: 0,
+        border: true,
         shift: [2.0, 0.0],
     },
 ];
@@ -76,19 +81,13 @@ fn texture([width, height]: [usize; 2], [dx, dy]: [f32; 2]) -> Image<u8, 1> {
 }
 
 fn normalized(image: &Image<u8, 1>) -> GrayImage {
-    Image::new(
-        image.size(),
-        image
-            .as_slice()
-            .iter()
-            .map(|&v| f32::from(v) / 255.0)
-            .collect(),
-    )
-    .expect("valid normalized image")
+    image
+        .map(|&value| f32::from(value) / 255.0)
+        .expect("valid normalized image")
 }
 
 fn feature_points(case: Case) -> Vec<[f32; 2]> {
-    if case.level == 0 {
+    if case.border {
         let [w, h] = case.dims.map(|v| v as f32);
         let pairs = case.count / 2;
         return (0..pairs)
