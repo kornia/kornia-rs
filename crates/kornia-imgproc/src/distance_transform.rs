@@ -70,9 +70,9 @@ impl DistanceTransformExecutor {
     /// empty image of the same size.
     ///
     /// If the image has no foreground pixels, every output value is `1e10`
-    /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Squared distances
-    /// are stored as `f32`, so distances above 4096 pixels are rounded to `f32`
-    /// precision.
+    /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Distances are
+    /// computed in `f32`, so they are inexact when the width or height exceeds
+    /// 4096 pixels.
     ///
     /// # Errors
     ///
