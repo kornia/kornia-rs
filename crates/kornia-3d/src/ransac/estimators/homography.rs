@@ -8,7 +8,8 @@
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
 use crate::pose::{homography_4pt2d, homography_dlt};
-use crate::ransac::{clamp_pair, Estimator, Match2d2d};
+use crate::ransac::residuals::{coeffs, transfer};
+use crate::ransac::{Estimator, Match2d2d};
 
 /// Estimator for a planar homography from 2D-2D pixel correspondences.
 ///
@@ -54,18 +55,11 @@ impl Estimator for HomographyEstimator {
         }
     }
 
+    /// Forward transfer error through the shared scalar formula; `+∞` when
+    /// `H·x1` is at or near the line at infinity (`|w| ≤ 1e-12`, or NaN).
     #[inline]
     fn residual(&self, model: &Self::Model, sample: &Self::Sample) -> f64 {
-        let x1h = Vec3F64::new(sample.x1.x, sample.x1.y, 1.0);
-        let mapped = *model * x1h;
-        // Behind-the-plane / numerically degenerate H · x → ∞ residual so
-        // the consensus step rejects it without poisoning the score.
-        if mapped.z.abs() < 1e-12 {
-            return f64::INFINITY;
-        }
-        let dx = mapped.x / mapped.z - sample.x2.x;
-        let dy = mapped.y / mapped.z - sample.x2.y;
-        dx * dx + dy * dy
+        transfer::transfer(&coeffs(model), sample.x1, sample.x2)
     }
 
     /// LO-friendly refit on a (typically larger) inlier set.
@@ -91,222 +85,59 @@ impl Estimator for HomographyEstimator {
         }
     }
 
-    /// Dispatcher mirroring the FundamentalEstimator pattern:
-    /// aarch64 → NEON (`vld4q_f64` AoS→SoA), x86_64 → AVX2+FMA when probed,
-    /// otherwise the portable scalar reference. All three paths produce
-    /// byte-equal results to FMA-reordering noise.
+    /// Transfer errors through the shared SIMD kernel (NEON on aarch64,
+    /// AVX2+FMA on x86_64 when available, scalar otherwise). Only the first
+    /// `min(samples.len(), out.len())` entries are written.
     fn residual_batch(&self, model: &Self::Model, samples: &[Self::Sample], out: &mut [f64]) {
-        // The SIMD kernels below write `out` through raw pointers for every sample;
-        // only the first `min(out.len(), samples.len())` entries are computed.
-        let (samples, out) = clamp_pair(samples, out);
-        let h = pack_h(model);
-
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: NEON is architectural on aarch64. `out.len() == samples.len()`
-        // holds after the clamp above; the kernel stays below `samples.len()`.
-        unsafe {
-            let idx = transfer_error_batch_neon(h, samples, out);
-            transfer_error_batch_scalar_tail(h, samples, out, idx);
-            return;
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        if kornia_imgproc::simd::cpu_features().has_avx2 {
-            // SAFETY: AVX2 confirmed by the runtime probe; equal slice lengths as above.
-            unsafe {
-                let idx = transfer_error_batch_avx2(h, samples, out);
-                transfer_error_batch_scalar_tail(h, samples, out, idx);
-            }
-            return;
-        }
-
-        #[allow(unreachable_code)]
-        transfer_error_batch_scalar(h, samples, out);
+        transfer::residuals(&coeffs(model), samples, out);
     }
-}
-
-// ---------------------------------------------------------------------------
-// Forward-transfer-error kernels (scalar + NEON + AVX2)
-//
-// Same dispatcher convention as fundamental.rs: scalar reference is the
-// numeric ground truth; SIMD paths return the index processed and the
-// dispatcher invokes the scalar tail for the remainder.
-// ---------------------------------------------------------------------------
-
-/// 9 entries of `H` in row-major order — broadcast-ready for SIMD lanes.
-type HPacked = (f64, f64, f64, f64, f64, f64, f64, f64, f64);
-
-#[inline(always)]
-fn pack_h(model: &Mat3F64) -> HPacked {
-    (
-        model.x_axis.x,
-        model.y_axis.x,
-        model.z_axis.x,
-        model.x_axis.y,
-        model.y_axis.y,
-        model.z_axis.y,
-        model.x_axis.z,
-        model.y_axis.z,
-        model.z_axis.z,
-    )
-}
-
-/// Portable scalar transfer error — single source of numeric truth.
-#[inline]
-fn transfer_error_batch_scalar(h: HPacked, samples: &[Match2d2d], out: &mut [f64]) {
-    let (h00, h01, h02, h10, h11, h12, h20, h21, h22) = h;
-    for (i, s) in samples.iter().enumerate() {
-        let (x, y) = (s.x1.x, s.x1.y);
-        let mx = h00 * x + h01 * y + h02;
-        let my = h10 * x + h11 * y + h12;
-        let mz = h20 * x + h21 * y + h22;
-        if mz.abs() < 1e-12 {
-            out[i] = f64::INFINITY;
-            continue;
-        }
-        let inv_z = 1.0 / mz;
-        let dx = mx * inv_z - s.x2.x;
-        let dy = my * inv_z - s.x2.y;
-        out[i] = dx * dx + dy * dy;
-    }
-}
-
-#[inline]
-fn transfer_error_batch_scalar_tail(
-    h: HPacked,
-    samples: &[Match2d2d],
-    out: &mut [f64],
-    start: usize,
-) {
-    if start >= samples.len() {
-        return;
-    }
-    transfer_error_batch_scalar(h, &samples[start..], &mut out[start..]);
-}
-
-/// 2-lane f64 NEON kernel — same `vld4q_f64` AoS→SoA trick used by F.
-///
-/// # Safety
-/// - aarch64 architectural; `target_feature(neon)` for the intrinsics.
-/// - `out.len() >= samples.len()`.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[inline]
-unsafe fn transfer_error_batch_neon(h: HPacked, samples: &[Match2d2d], out: &mut [f64]) -> usize {
-    unsafe {
-        use std::arch::aarch64::*;
-        let (h00, h01, h02, h10, h11, h12, h20, h21, h22) = h;
-        let h00v = vdupq_n_f64(h00);
-        let h01v = vdupq_n_f64(h01);
-        let h02v = vdupq_n_f64(h02);
-        let h10v = vdupq_n_f64(h10);
-        let h11v = vdupq_n_f64(h11);
-        let h12v = vdupq_n_f64(h12);
-        let h20v = vdupq_n_f64(h20);
-        let h21v = vdupq_n_f64(h21);
-        let h22v = vdupq_n_f64(h22);
-        let eps = vdupq_n_f64(1e-12);
-        let inf = vdupq_n_f64(f64::INFINITY);
-
-        let n = samples.len();
-        let mut idx = 0usize;
-        while idx + 2 <= n {
-            let base = samples.as_ptr().add(idx) as *const f64;
-            let lanes = vld4q_f64(base);
-            let x1 = lanes.0;
-            let y1 = lanes.1;
-            let x2 = lanes.2;
-            let y2 = lanes.3;
-
-            let mx = vfmaq_f64(vfmaq_f64(h02v, x1, h00v), y1, h01v);
-            let my = vfmaq_f64(vfmaq_f64(h12v, x1, h10v), y1, h11v);
-            let mz = vfmaq_f64(vfmaq_f64(h22v, x1, h20v), y1, h21v);
-
-            // Behind-plane mask: |mz| > eps (use bitcast-abs via subtraction trick).
-            let abs_mz = vabsq_f64(mz);
-            let mz_ok = vcgtq_f64(abs_mz, eps);
-            // Avoid divide-by-zero: replace mz with 1.0 in unsafe lanes.
-            let safe_mz = vbslq_f64(mz_ok, mz, vdupq_n_f64(1.0));
-            let inv_z = vdivq_f64(vdupq_n_f64(1.0), safe_mz);
-            let dx = vsubq_f64(vmulq_f64(mx, inv_z), x2);
-            let dy = vsubq_f64(vmulq_f64(my, inv_z), y2);
-            let dd = vfmaq_f64(vmulq_f64(dx, dx), dy, dy);
-            // Replace bad-mz lanes with +∞ (matches scalar branch).
-            let result = vbslq_f64(mz_ok, dd, inf);
-
-            vst1q_f64(out.as_mut_ptr().add(idx), result);
-            idx += 2;
-        }
-        idx
-    }
-}
-
-/// 4-lane f64 AVX2+FMA kernel — same 4×4 transpose trick as F.
-///
-/// # Safety
-/// - Caller has runtime-checked `cpu_features().has_avx2`.
-/// - `out.len() >= samples.len()`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn transfer_error_batch_avx2(h: HPacked, samples: &[Match2d2d], out: &mut [f64]) -> usize {
-    use std::arch::x86_64::*;
-    let (h00, h01, h02, h10, h11, h12, h20, h21, h22) = h;
-    let h00v = _mm256_set1_pd(h00);
-    let h01v = _mm256_set1_pd(h01);
-    let h02v = _mm256_set1_pd(h02);
-    let h10v = _mm256_set1_pd(h10);
-    let h11v = _mm256_set1_pd(h11);
-    let h12v = _mm256_set1_pd(h12);
-    let h20v = _mm256_set1_pd(h20);
-    let h21v = _mm256_set1_pd(h21);
-    let h22v = _mm256_set1_pd(h22);
-    let one = _mm256_set1_pd(1.0);
-    let eps = _mm256_set1_pd(1e-12);
-    let inf = _mm256_set1_pd(f64::INFINITY);
-    // |x| via and-NOT on the sign bit.
-    let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffffi64));
-
-    let n = samples.len();
-    let mut idx = 0usize;
-    while idx + 4 <= n {
-        let base = samples.as_ptr().add(idx) as *const f64;
-        let a = _mm256_loadu_pd(base);
-        let b = _mm256_loadu_pd(base.add(4));
-        let c = _mm256_loadu_pd(base.add(8));
-        let d = _mm256_loadu_pd(base.add(12));
-        let t0 = _mm256_unpacklo_pd(a, b);
-        let t1 = _mm256_unpackhi_pd(a, b);
-        let t2 = _mm256_unpacklo_pd(c, d);
-        let t3 = _mm256_unpackhi_pd(c, d);
-        let x1 = _mm256_permute2f128_pd::<0x20>(t0, t2);
-        let y1 = _mm256_permute2f128_pd::<0x20>(t1, t3);
-        let x2 = _mm256_permute2f128_pd::<0x31>(t0, t2);
-        let y2 = _mm256_permute2f128_pd::<0x31>(t1, t3);
-
-        let mx = _mm256_fmadd_pd(x1, h00v, _mm256_fmadd_pd(y1, h01v, h02v));
-        let my = _mm256_fmadd_pd(x1, h10v, _mm256_fmadd_pd(y1, h11v, h12v));
-        let mz = _mm256_fmadd_pd(x1, h20v, _mm256_fmadd_pd(y1, h21v, h22v));
-
-        let abs_mz = _mm256_and_pd(mz, abs_mask);
-        let mz_ok = _mm256_cmp_pd::<_CMP_GT_OQ>(abs_mz, eps);
-        let safe_mz = _mm256_blendv_pd(one, mz, mz_ok);
-        let inv_z = _mm256_div_pd(one, safe_mz);
-        let dx = _mm256_sub_pd(_mm256_mul_pd(mx, inv_z), x2);
-        let dy = _mm256_sub_pd(_mm256_mul_pd(my, inv_z), y2);
-        let dd = _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx));
-        let result = _mm256_blendv_pd(inf, dd, mz_ok);
-
-        _mm256_storeu_pd(out.as_mut_ptr().add(idx), result);
-        idx += 4;
-    }
-    idx
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use kornia_algebra::Vec2F64;
+
+    /// SPRT scores one point at a time through `residual`; the batch scorer
+    /// uses `residual_batch`. Both must be the same function, including at
+    /// and beyond the degenerate-`w` guard (`w = x` below).
+    #[test]
+    fn pointwise_and_batch_residuals_agree() {
+        let h = Mat3F64::from_cols(
+            Vec3F64::new(1.0, 0.0, 1.0),
+            Vec3F64::new(0.0, 1.0, 0.0),
+            Vec3F64::new(0.0, 0.0, 0.0),
+        );
+        let mut matches: Vec<Match2d2d> = (0..64)
+            .map(|i| {
+                let x = 1.0 + i as f64 * 7.3;
+                Match2d2d::new(Vec2F64::new(x, 3.0 * x), Vec2F64::new(1.1, 2.9))
+            })
+            .collect();
+        for (k, x) in [0.0, 1e-12, -1e-12, 1e-13, f64::NAN]
+            .into_iter()
+            .enumerate()
+        {
+            matches[5 * k].x1.x = x;
+        }
+        let est = HomographyEstimator;
+        let mut batch = vec![0.0; matches.len()];
+        est.residual_batch(&h, &matches, &mut batch);
+        for (i, (m, b)) in matches.iter().zip(&batch).enumerate() {
+            let p = est.residual(&h, m);
+            let agree =
+                p.to_bits() == b.to_bits() || (p - b).abs() <= 1e-9 * (1.0 + p.abs().max(b.abs()));
+            assert!(agree, "match {i}: pointwise {p} vs batch {b}");
+        }
+        for k in 0..5 {
+            assert_eq!(
+                batch[5 * k],
+                f64::INFINITY,
+                "degenerate w at match {}",
+                5 * k
+            );
+        }
+    }
 
     /// Build 4 correspondences from a known H, fit through the trait, verify
     /// transfer error is ~0 on the fitting set.
