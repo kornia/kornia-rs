@@ -22,7 +22,7 @@ pub mod io;
 /// Linear algebra utilities.
 pub mod linalg;
 
-/// Operations on 3D data processing.
+/// Operations on 3D data processing and manipulation 
 pub mod ops;
 
 /// Point cloud traits.
