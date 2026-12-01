@@ -347,6 +347,9 @@ class _CtypesProducer:
 # ---------------------------------------------------------------------------
 
 
+# gc.collect() stops every thread in a free-threaded build, so 50 iterations per
+# thread of it dominated this module in the stress run; one is enough (#1466).
+@pytest.mark.iterations(1)
 @pytest.mark.parametrize("versioned", [False, True])
 def test_from_dlpack_calls_deleter_exactly_once(versioned):
     prod = _CtypesProducer(versioned)
@@ -360,6 +363,7 @@ def test_from_dlpack_calls_deleter_exactly_once(versioned):
     assert prod.deleted == 1
 
 
+@pytest.mark.iterations(1)
 def test_from_dlpack_releases_numpy_source():
     arr = np.ones((64, 64, 3), np.uint8)
     ref = weakref.ref(arr)
@@ -372,6 +376,7 @@ def test_from_dlpack_releases_numpy_source():
     assert ref() is None  # ...and releases it afterwards (used to leak forever)
 
 
+@pytest.mark.iterations(1)
 def test_from_dlpack_no_refcount_growth():
     arr = np.ones((16, 16, 3), np.uint8)
     before = sys.getrefcount(arr)
@@ -387,6 +392,7 @@ def test_from_dlpack_no_refcount_growth():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.iterations(1)
 def test_non_host_dlpack_image_refuses_host_access():
     # kDLOneAPI (14) is not CPU: the imported backing must never be read on
     # the host (the audit found host kernels reading such device pointers).
