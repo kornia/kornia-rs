@@ -1,12 +1,19 @@
 import functools
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
 
 import kornia_rs as K
 
+# Each test runs once, on one thread, in the free-threaded stress run too: every
+# test builds its own `Sift` (an instance is `unsendable`), so 8 threads x 50
+# iterations repeated the same private work and was 289 s of that job (#1466).
+# `test_detectors_on_threads_share_an_input` is the explicit concurrency test.
+pytestmark = [pytest.mark.parallel_threads(1), pytest.mark.iterations(1)]
 
-def _image(w: int = 192, h: int = 144, seed: int = 0x9E3779B9) -> np.ndarray:
+
+def _image(w: int = 96, h: int = 72, seed: int = 0x9E3779B9) -> np.ndarray:
     """Deterministic 0..255 grayscale in the layout Sift expects: (H, W, 1) f32.
 
     The reference works in 0..255 floats, not 0..1 — normalising changes what
@@ -58,6 +65,15 @@ def _kp_block(kp) -> list:
     ]
 
 
+def _untied_half(kp) -> int:
+    """The largest count up to half of `kp` that cuts between two different
+    responses. A cut inside a tie keeps the whole tie, as the reference's
+    `retainBest` does, and several orientations of one keypoint share a
+    response, so a plain half would test the tie rule instead of the cap."""
+    r = sorted((k.response for k in kp), reverse=True)
+    return max((m for m in range(1, len(r) // 2 + 1) if r[m - 1] > r[m]), default=0)
+
+
 def _desc_numpy(desc) -> np.ndarray:
     """Descriptors as a host (N, 128) array, whichever container they came in.
 
@@ -69,11 +85,21 @@ def _desc_numpy(desc) -> np.ndarray:
     return desc.numpy()
 
 
+def _integer_descriptors(n, seed):
+    return np.random.default_rng(seed).integers(0, 256, size=(n, 128)).astype(np.float32)
+
+
+@pytest.fixture(scope="module")
+def detection():
+    """`Sift().detect_and_compute(_image())`, run once for the tests that only read it."""
+    return K.imgproc.Sift().detect_and_compute(_image())
+
+
 # ── Keypoints ────────────────────────────────────────────────────────────────
 
 
-def test_detect_and_compute_shapes():
-    kp, desc = K.imgproc.Sift().detect_and_compute(_image())
+def test_detect_and_compute_shapes(detection):
+    kp, desc = detection
     assert isinstance(kp, list), "shaped like cv2.SIFT.detectAndCompute"
     assert len(kp) > 8, "test image should yield enough keypoints to be useful"
     assert desc.shape == (len(kp), 128), "one descriptor row per keypoint"
@@ -84,10 +110,9 @@ def test_detect_and_compute_shapes():
         assert isinstance(getattr(k, name), int)
 
 
-def test_keypoints_are_in_bounds():
-    img = _image()
-    kp, _ = K.imgproc.Sift().detect_and_compute(img)
-    h, w = img.shape[:2]
+def test_keypoints_are_in_bounds(detection):
+    kp, _ = detection
+    h, w = _image().shape[:2]
     x, y = _col(kp, "x"), _col(kp, "y")
     assert x.min() >= 0 and x.max() <= w
     assert y.min() >= 0 and y.max() <= h
@@ -96,11 +121,11 @@ def test_keypoints_are_in_bounds():
     assert angle.min() >= 0 and angle.max() < 360
 
 
-def test_octave_layer_xi_decode_the_packed_field():
+def test_octave_layer_xi_decode_the_packed_field(detection):
     """``packed_octave`` is OpenCV's own three-values-in-an-int32; the decoded
     fields must be exactly ``unpackOctave``, including the sign extension that
     turns the low byte 255 into ``firstOctave = -1``."""
-    kp, _ = K.imgproc.Sift().detect_and_compute(_image())
+    kp, _ = detection
     for k in kp:
         lo = k.packed_octave & 255
         assert k.octave == (lo if lo < 128 else lo | -128)
@@ -117,8 +142,8 @@ def test_octave_layer_xi_decode_the_packed_field():
     assert min(k.octave for k in kp) == -1
 
 
-def test_keypoint_repr_is_readable():
-    kp, _ = K.imgproc.Sift().detect_and_compute(_image())
+def test_keypoint_repr_is_readable(detection):
+    kp, _ = detection
     r = repr(kp[0])
     assert r.startswith("SiftKeypoint(")
     for field in ("x=", "y=", "size=", "angle=", "response=", "octave=", "layer="):
@@ -128,9 +153,9 @@ def test_keypoint_repr_is_readable():
 # ── Detection ────────────────────────────────────────────────────────────────
 
 
-def test_descriptors_are_quantised_bytes_in_f32():
+def test_descriptors_are_quantised_bytes_in_f32(detection):
     """The reference scales to 0..255 and rounds, storing the result as f32."""
-    _, desc = K.imgproc.Sift().detect_and_compute(_image())
+    _, desc = detection
     assert desc.dtype == np.float32
     assert desc.min() >= 0.0 and desc.max() <= 255.0
     assert np.all(desc == np.floor(desc)), "values must be integral"
@@ -157,19 +182,41 @@ def test_reusing_one_detector_matches_a_fresh_one():
     np.testing.assert_array_equal(d_reused, d_fresh)
 
 
-def test_n_features_caps_and_keeps_the_strongest():
+def test_detectors_on_threads_share_an_input(detection):
+    """One detector per thread, all reading the same arrays at once, each get
+    the single-threaded detection and match. A `Sift` is `unsendable`, so this
+    is the concurrency the bindings support: shared inputs, private detectors."""
+    img = _image()
+    kp_want, d_want = detection
+    pairs_want = K.imgproc.Sift().match(d_want, d_want)
+    assert len(pairs_want) > 0
+
+    def detect_and_match(_):
+        sift = K.imgproc.Sift()
+        runs = [sift.detect_and_compute(img) for _ in range(2)]
+        return runs, sift.match(d_want, d_want)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(detect_and_match, range(4)))
+    for runs, pairs in results:
+        for kp, d in runs:
+            assert _kp_block(kp) == _kp_block(kp_want)
+            np.testing.assert_array_equal(d, d_want)
+        np.testing.assert_array_equal(pairs, pairs_want)
+
+
+def test_n_features_caps_and_keeps_the_strongest(detection):
     """`n_features` is applied before descriptors, as the reference does, so it
     must cap the count AND drop only the weakest keypoints.
 
     This is the half of the budget contract that is cheapest to get wrong: the
     keypoints kept must be a subset of the unbudgeted run, not a re-detection.
     """
-    img = _image()
-    kp_all, _ = K.imgproc.Sift().detect_and_compute(img)
-    n = len(kp_all) // 2
+    kp_all, _ = detection
+    n = _untied_half(kp_all)
     assert n > 2, "need enough keypoints to halve"
 
-    kp_cut, d_cut = K.imgproc.Sift(n_features=n).detect_and_compute(img)
+    kp_cut, d_cut = K.imgproc.Sift(n_features=n).detect_and_compute(_image())
     assert len(kp_cut) == n
     assert d_cut.shape == (n, 128)
 
@@ -180,20 +227,18 @@ def test_n_features_caps_and_keeps_the_strongest():
         assert max(dropped) <= min(k.response for k in kp_cut)
 
 
-def test_n_features_above_the_count_is_a_no_op():
-    img = _image()
-    kp_all, d_all = K.imgproc.Sift().detect_and_compute(img)
-    kp, d = K.imgproc.Sift(n_features=len(kp_all) + 1000).detect_and_compute(img)
+def test_n_features_above_the_count_is_a_no_op(detection):
+    kp_all, d_all = detection
+    kp, d = K.imgproc.Sift(n_features=len(kp_all) + 1000).detect_and_compute(_image())
     assert _kp_block(kp) == _kp_block(kp_all)
     np.testing.assert_array_equal(d, d_all)
 
 
-def test_upsample_false_is_faster_and_finds_fewer_keypoints():
+def test_upsample_false_is_faster_and_finds_fewer_keypoints(detection):
     """`upsample=False` skips the 2x upsample, so every octave is a quarter of
     the pixels and far fewer keypoints survive."""
-    img = _image()
-    many, _ = K.imgproc.Sift().detect_and_compute(img)
-    few, _ = K.imgproc.Sift(upsample=False).detect_and_compute(img)
+    many, _ = detection
+    few, _ = K.imgproc.Sift(upsample=False).detect_and_compute(_image())
     assert 0 < len(few) < len(many)
     # Without the doubling there is no octave below zero.
     assert min(k.octave for k in few) == 0
@@ -217,9 +262,13 @@ def test_rejects_invalid_config():
 # ── Matching ─────────────────────────────────────────────────────────────────
 
 
+# Synthetic descriptors: matching is brute force over the rows and does not care
+# where they came from, so a detection only adds time.
+
+
 def test_match_takes_descriptors_and_self_matches_identically():
     s = K.imgproc.Sift()
-    _, desc = s.detect_and_compute(_image())
+    desc = _integer_descriptors(60, 1)
     pairs = s.match(desc, desc)
     assert pairs.ndim == 2 and pairs.shape[1] == 2
     assert pairs.dtype == np.int32
@@ -229,23 +278,24 @@ def test_match_takes_descriptors_and_self_matches_identically():
 
 
 def test_match_detects_once_and_matches_many():
-    """The point of splitting detect from match: one detection feeds several
-    matches, which the old image-taking signature could not express."""
+    """The point of splitting detect from match: one descriptor block feeds
+    several matches, which the old image-taking signature could not express."""
     s = K.imgproc.Sift()
-    _, d_ref = s.detect_and_compute(_image())
-    _, d_a = s.detect_and_compute(_image(seed=4242))
-    _, d_b = s.detect_and_compute(_image(seed=777))
+    d_ref = _integer_descriptors(60, 1)
+    d_a, d_b = _integer_descriptors(50, 2), _integer_descriptors(70, 3)
+    before = d_ref.copy()
     assert s.match(d_ref, d_a).shape[1] == 2
     assert s.match(d_ref, d_b).shape[1] == 2
     # d_ref survived both matches unmodified.
-    _, d_ref2 = s.detect_and_compute(_image())
-    np.testing.assert_array_equal(d_ref, d_ref2)
+    np.testing.assert_array_equal(d_ref, before)
 
 
 def test_match_ratio_and_cross_check_are_accepted():
     s = K.imgproc.Sift()
-    _, da = s.detect_and_compute(_image())
-    _, db = s.detect_and_compute(_image(seed=4242))
+    da = _integer_descriptors(60, 1)
+    # half of db is da plus small noise, so the two ratios keep different pairs
+    db = _integer_descriptors(70, 2)
+    db[:30] = np.clip(da[:30] + np.random.default_rng(3).integers(-20, 21, size=(30, 128)), 0, 255)
     strict = s.match(da, db, ratio=0.6, cross_check=True)
     loose = s.match(da, db, ratio=0.95, cross_check=True)
     assert strict.shape[0] <= loose.shape[0], "a tighter ratio cannot add pairs"
@@ -255,12 +305,18 @@ def test_match_rejects_a_wrong_descriptor_width():
     """The matcher derives its row count from the buffer length, so a block with
     the wrong width would be silently read as a different number of rows."""
     s = K.imgproc.Sift()
-    _, d = s.detect_and_compute(_image())
+    d = _integer_descriptors(20, 1)
     with pytest.raises(Exception):
         s.match(d[:, :64], d)
 
 
 # ── CUDA ─────────────────────────────────────────────────────────────────────
+
+
+def _cuda_image(seed: int = 0x9E3779B9) -> np.ndarray:
+    """The 192x144 image these tests last ran on; the CPU tests above use
+    96x72 (#1466), but no CI job has a CUDA device to rerun these at a new size."""
+    return _image(192, 144, seed)
 
 
 @pytest.mark.skipif(_cuda_stream() is None, reason="no CUDA device")
@@ -270,7 +326,7 @@ def test_cuda_matches_the_host_path():
     The CUDA and CPU paths are separate implementations held to the same
     bitwise contract against `cv::SIFT`, so their output should agree exactly.
     """
-    img = _image()
+    img = _cuda_image()
     kp_h, d_h = K.imgproc.Sift().detect_and_compute(img)
     kp_d, d_d = K.imgproc.Sift().detect_and_compute(_device(img))
 
@@ -283,7 +339,7 @@ def test_cuda_matches_the_host_path():
 def test_cuda_descriptors_stay_on_device():
     """The whole reason the device path returns a Tensor: a 2515x128 block costs
     more to move to the host than the detection that produced it."""
-    kp, desc = K.imgproc.Sift().detect_and_compute(_device(_image()))
+    kp, desc = K.imgproc.Sift().detect_and_compute(_device(_cuda_image()))
     assert not isinstance(desc, np.ndarray)
     assert desc.device.startswith("cuda:")
     assert desc.shape == (len(kp), 128), "one row per keypoint, no padded axes"
@@ -296,16 +352,16 @@ def test_cuda_descriptors_survive_the_next_detect():
     buffer — a view would change under a caller holding two frames, which is
     exactly what frame-to-frame matching does."""
     s = K.imgproc.Sift()
-    _, first = s.detect_and_compute(_device(_image()))
+    _, first = s.detect_and_compute(_device(_cuda_image()))
     before = _desc_numpy(first).copy()
-    s.detect_and_compute(_device(_image(seed=4242)))
+    s.detect_and_compute(_device(_cuda_image(seed=4242)))
     np.testing.assert_array_equal(_desc_numpy(first), before)
 
 
 @pytest.mark.skipif(_cuda_stream() is None, reason="no CUDA device")
 def test_cuda_match_agrees_with_the_host_matcher():
     s = K.imgproc.Sift()
-    img_a, img_b = _image(), _image(seed=4242)
+    img_a, img_b = _cuda_image(), _cuda_image(seed=4242)
     _, ha = s.detect_and_compute(img_a)
     _, hb = s.detect_and_compute(img_b)
     _, da = s.detect_and_compute(_device(img_a))
@@ -321,7 +377,7 @@ def test_match_refuses_mixed_residency():
     """Refused rather than silently transferred — the transfer is the expensive
     part, and hiding it is how a frame budget disappears."""
     s = K.imgproc.Sift()
-    img = _image()
+    img = _cuda_image()
     _, host = s.detect_and_compute(img)
     _, dev = s.detect_and_compute(_device(img))
     with pytest.raises(Exception):
@@ -333,7 +389,7 @@ def test_match_refuses_mixed_residency():
 @pytest.mark.skipif(_cuda_stream() is None, reason="no CUDA device")
 def test_cuda_n_features_caps_the_count():
     """The budget is applied before descriptors on the device path too."""
-    dev = _device(_image())
+    dev = _device(_cuda_image())
     kp_all, _ = K.imgproc.Sift().detect_and_compute(dev)
     n = len(kp_all) // 2
     assert n > 2
@@ -355,7 +411,7 @@ def test_fast_descriptor_keeps_the_keypoints_and_the_descriptor_shape():
     atomics. Descriptors therefore differ, but the detector is untouched, so the
     keypoint count should be essentially unchanged.
     """
-    dev = _device(_image())
+    dev = _device(_cuda_image())
     kp_exact, _ = K.imgproc.Sift().detect_and_compute(dev)
     kp_fast, d_fast = K.imgproc.Sift(fast_descriptor=True).detect_and_compute(dev)
 
@@ -363,10 +419,6 @@ def test_fast_descriptor_keeps_the_keypoints_and_the_descriptor_shape():
     # Atomic accumulation makes a borderline orientation peak non-deterministic,
     # so allow a small drift rather than requiring an exact count.
     assert abs(len(kp_fast) - len(kp_exact)) <= max(2, len(kp_exact) // 100)
-
-
-def _integer_descriptors(n, seed):
-    return np.random.default_rng(seed).integers(0, 256, size=(n, 128)).astype(np.float32)
 
 
 def test_match_smnn_host_equals_the_generic_matcher():
@@ -383,8 +435,8 @@ def test_match_smnn_on_device_equals_the_host_bits():
     if _cuda_stream() is None:
         pytest.skip("no CUDA device")
     sift = K.imgproc.Sift()
-    _, device_a = sift.detect_and_compute(_device(_image()))
-    _, device_b = sift.detect_and_compute(_device(_image(seed=4242)))
+    _, device_a = sift.detect_and_compute(_device(_cuda_image()))
+    _, device_b = sift.detect_and_compute(_device(_cuda_image(seed=4242)))
     dists, idxs = sift.match_smnn(device_a, device_b, 0.95)
     want_dists, want_idxs = sift.match_smnn(_desc_numpy(device_a), _desc_numpy(device_b), 0.95)
     assert idxs.dtype == np.int64 and dists.dtype == np.float32
@@ -400,7 +452,7 @@ def test_match_smnn_refuses_mixed_residency():
     if _cuda_stream() is None:
         pytest.skip("no CUDA device")
     sift = K.imgproc.Sift()
-    _, device = sift.detect_and_compute(_device(_image()))
-    _, host = sift.detect_and_compute(_image())
+    _, device = sift.detect_and_compute(_device(_cuda_image()))
+    _, host = sift.detect_and_compute(_cuda_image())
     with pytest.raises(ValueError, match="residency"):
         sift.match_smnn(device, host)

@@ -2971,14 +2971,33 @@ mod tests {
         assert_eq!(bits(a), bits(b));
     }
 
-    /// A reused workspace carries nothing from one call to the next: each call equals a fresh
-    /// one, whichever frame came before it.
+    /// A reused workspace carries nothing from one call to the next: a call after another frame
+    /// equals a fresh call.
+    ///
+    /// At half [`TEST_SIZE`], since what a workspace keeps between calls does not depend on the
+    /// resolution.
     #[test]
     fn workspace_matches_fresh_call() -> Result<(), Box<dyn std::error::Error>> {
         let scene = Scene::corner_and_sphere();
-        let src = pyramid(&scene, &Mat3F64::IDENTITY, &Vec3F64::ZERO)?;
+        let camera = PinholeCamera {
+            fx: 100.0,
+            fy: 100.0,
+            cx: 79.5,
+            cy: 44.5,
+            ..PinholeCamera::IDENTITY
+        };
+        let size = ImageSize {
+            width: 160,
+            height: 90,
+        };
+        let render =
+            |rot_wc: &Mat3F64, t_wc: &Vec3F64| -> Result<RgbdPyramid, Box<dyn std::error::Error>> {
+                let depth = render_depth_mm(&scene, &camera, size, rot_wc, t_wc)?;
+                Ok(RgbdPyramid::from_depth_mm(&depth, &camera, 3)?)
+            };
+        let src = render(&Mat3F64::IDENTITY, &Vec3F64::ZERO)?;
         let rot_wc = SO3F64::exp(Vec3F64::new(0.015, -0.01, 0.02)).matrix();
-        let moved = pyramid(&scene, &rot_wc, &Vec3F64::new(0.02, -0.01, 0.015))?;
+        let moved = render(&rot_wc, &Vec3F64::new(0.02, -0.01, 0.015))?;
         // Hybrid runs both samplers
         let criteria = IcpPlaneCriteria {
             association: Association::Hybrid,
@@ -2986,14 +3005,13 @@ mod tests {
         };
         let (r, t) = (Mat3F64::IDENTITY, Vec3F64::ZERO);
         for kernel in [IcpKernel::Scalar, IcpKernel::Simd] {
+            // a workspace's first call is a fresh one; the third runs it again after another frame
             let mut workspace = IcpWorkspace::new(kernel);
-            for tgt in [&moved, &src, &moved] {
-                let mut fresh_ws = IcpWorkspace::new(kernel);
-                let fresh = icp_projective_plane_with(&mut fresh_ws, &src, tgt, &r, &t, &criteria)?;
-                let reused =
-                    icp_projective_plane_with(&mut workspace, &src, tgt, &r, &t, &criteria)?;
-                assert_bit_identical(&fresh, &reused);
-            }
+            let fresh = icp_projective_plane_with(&mut workspace, &src, &moved, &r, &t, &criteria)?;
+            icp_projective_plane_with(&mut workspace, &src, &src, &r, &t, &criteria)?;
+            let reused =
+                icp_projective_plane_with(&mut workspace, &src, &moved, &r, &t, &criteria)?;
+            assert_bit_identical(&fresh, &reused);
         }
         // the default workspace is the one `icp_projective_plane` runs
         let plain = icp_from_identity(&src, &moved, &criteria)?;
@@ -3111,13 +3129,16 @@ mod tests {
     }
 
     /// The SIMD kernel gives the scalar kernel's solve to `f32` rounding: pose and information
-    /// within 1e-4 relative, every association mode, both noise models, with and without a
-    /// prior.
+    /// within 1e-4 relative.
     ///
     /// Looser than one pass (`level_pass_matches_scalar`, 1e-5): Gauss-Newton converges to a
     /// fixed point whose sensitivity to the sums grows with the system's conditioning, and the
     /// iteration count can differ by one where a step lands on the stopping tolerance. Both stay
     /// as close to the truth.
+    ///
+    /// One full solve per kernel: Hybrid association runs both samplers, the stereo model is the
+    /// depth-dependent one, and `level_pass_matches_scalar` already pins every sampler and noise
+    /// model per pass. A rotation prior adds its rows after the kernel, so it is the same in both.
     #[test]
     fn simd_kernel_matches_scalar() -> Result<(), Box<dyn std::error::Error>> {
         let scene = Scene::corner_and_sphere();
@@ -3126,57 +3147,39 @@ mod tests {
         let t_wc = Vec3F64::new(0.02, -0.01, 0.015);
         let src = pyramid(&scene, &Mat3F64::IDENTITY, &Vec3F64::ZERO)?;
         let tgt = pyramid(&scene, &rot_wc, &t_wc)?;
-        let (rot_gt, t_gt) = (rot_wc.transpose(), -(rot_wc.transpose() * t_wc));
-        let mut worst: f64 = 0.0;
-        for association in [
-            Association::Nearest,
-            Association::Bilinear,
-            Association::Hybrid,
-        ] {
-            for noise in [DepthNoise::Constant { sigma_m: 0.01 }, TEST_STEREO] {
-                for prior in [false, true] {
-                    let criteria = IcpPlaneCriteria {
-                        association,
-                        depth_noise: noise,
-                        rotation_prior: prior.then_some(RotationPrior {
-                            rotation: rot_gt,
-                            sigma_rad: 0.2f64.to_radians(),
-                        }),
-                        ..Default::default()
-                    };
-                    let run = |kernel| {
-                        let (r, t) = (Mat3F64::IDENTITY, Vec3F64::ZERO);
-                        let mut ws = IcpWorkspace::new(kernel);
-                        icp_projective_plane_with(&mut ws, &src, &tgt, &r, &t, &criteria)
-                    };
-                    let (a, b) = (run(IcpKernel::Scalar)?, run(IcpKernel::Simd)?);
-                    let d = [
-                        rel_diff(
-                            &a.rotation.to_cols_array(),
-                            &b.rotation.to_cols_array(),
-                            1.0,
-                        ),
-                        rel_diff(&a.translation.to_array(), &b.translation.to_array(), 1e-2),
-                        rel_diff(a.information.as_slice(), b.information.as_slice(), 0.0),
-                        rel_diff(&[a.rmse], &[b.rmse], 0.0),
-                        rel_diff(&[a.median_depth_m], &[b.median_depth_m], 0.0),
-                    ];
-                    let m = d.iter().fold(0.0f64, |m, v| m.max(*v));
-                    let (na, nb) = (a.num_associated, b.num_associated);
-                    let ds = d.map(|x| format!("{x:.2e}"));
-                    eprintln!(
-                        "{association:?} {noise:?} prior {prior}: {ds:?}, associated {na} vs \
-                         {nb}, iterations {} vs {}",
-                        a.iterations, b.iterations
-                    );
-                    assert!(na.abs_diff(nb) * 1000 <= na, "associated {na} vs {nb}");
-                    assert!(m < 1e-4, "{association:?} {noise:?} prior {prior}: {d:?}");
-                    assert!((b.translation - t_gt).length() < 5e-3);
-                    worst = worst.max(m);
-                }
-            }
-        }
-        eprintln!("SIMD vs scalar ICP: worst relative difference {worst:.2e}");
+        let t_gt = -(rot_wc.transpose() * t_wc);
+        let criteria = IcpPlaneCriteria {
+            association: Association::Hybrid,
+            depth_noise: TEST_STEREO,
+            ..Default::default()
+        };
+        let run = |kernel| {
+            let (r, t) = (Mat3F64::IDENTITY, Vec3F64::ZERO);
+            let mut ws = IcpWorkspace::new(kernel);
+            icp_projective_plane_with(&mut ws, &src, &tgt, &r, &t, &criteria)
+        };
+        let (a, b) = (run(IcpKernel::Scalar)?, run(IcpKernel::Simd)?);
+        let d = [
+            rel_diff(
+                &a.rotation.to_cols_array(),
+                &b.rotation.to_cols_array(),
+                1.0,
+            ),
+            rel_diff(&a.translation.to_array(), &b.translation.to_array(), 1e-2),
+            rel_diff(a.information.as_slice(), b.information.as_slice(), 0.0),
+            rel_diff(&[a.rmse], &[b.rmse], 0.0),
+            rel_diff(&[a.median_depth_m], &[b.median_depth_m], 0.0),
+        ];
+        let m = d.iter().fold(0.0f64, |m, v| m.max(*v));
+        let (na, nb) = (a.num_associated, b.num_associated);
+        let ds = d.map(|x| format!("{x:.2e}"));
+        eprintln!(
+            "SIMD vs scalar ICP: {ds:?}, associated {na} vs {nb}, iterations {} vs {}",
+            a.iterations, b.iterations
+        );
+        assert!(na.abs_diff(nb) * 1000 <= na, "associated {na} vs {nb}");
+        assert!(m < 1e-4, "{d:?}");
+        assert!((b.translation - t_gt).length() < 5e-3);
         Ok(())
     }
 }
