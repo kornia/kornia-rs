@@ -187,7 +187,10 @@ cargo run --release -p kornia-imgproc --example bench_normalize_cross_arch
 
 The examples print the arch tag and which dispatcher path got selected, so you can confirm the intended kernel is running. Publishable perf numbers come from this path.
 
-**Tip:** if you're porting a kernel and want to compare SIMD vs scalar on the same native target, build once with `-Ctarget-cpu=native` and once with `-Ctarget-cpu=x86-64` (or `-Ctarget-cpu=generic` on aarch64). The scalar-baseline build forces the dispatcher's fallback path.
+**Tip:** `-Ctarget-cpu=x86-64` keeps a binary portable but does not force the
+scalar dispatcher path: runtime feature detection can still select AVX2. Compare
+against an explicit scalar reference or a test-only dispatch override, and print
+or assert the selected path.
 
 ### Fallback — qemu on an aarch64-only host
 
@@ -195,7 +198,8 @@ Useful when you're developing on a Jetson (or any aarch64 box) and want to verif
 
 - Correctness (bit-equivalence against the scalar reference).
 - Which dispatcher path gets selected at runtime.
-- SIMD-vs-scalar **ratio** on the same target (both paths translate through the same TCG layer, so the ratio cancels the overhead).
+- No timing claim. TCG translates scalar and vector instructions differently,
+  so neither absolute timings nor SIMD/scalar ratios represent native speed.
 
 #### One-time qemu setup (aarch64 host only)
 
@@ -235,7 +239,7 @@ export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
 cargo run --release -p kornia-imgproc --example verify_normalize_avx2 \
     --target x86_64-unknown-linux-gnu
 
-# SIMD-vs-scalar ratio (ratio is valid; absolute times are not)
+# Correctness and dispatch confirmation only. Measure on native hardware.
 cargo run --release -p kornia-imgproc --example bench_normalize_cross_arch \
     --target x86_64-unknown-linux-gnu
 ```
@@ -332,7 +336,8 @@ For 1080p RGB8, the arithmetic intensity of most preprocess kernels (normalize, 
 
 Because AVX2+FMA+BMI2 are in the v3 baseline, the runtime feature check may fold to an always-true constant. The dispatcher will always pick AVX2 and **never** fall through to scalar. Public Linux x86_64 wheels should use `-Ctarget-cpu=x86-64`; AVX2/FMA should remain isolated in `#[target_feature]` kernels and selected through runtime dispatch.
 
-To exercise the scalar fallback under qemu, build with `-Ctarget-cpu=x86-64` (plain baseline).
+`-Ctarget-cpu=x86-64` does not exercise the scalar fallback by itself. Use an
+explicit scalar reference or a dispatch override owned by the operation.
 
 ### Changing a kernel's instructions breaks the wheel check
 

@@ -84,7 +84,7 @@ kornia-cpp/         ← C++ bindings
 |---|---|---|
 | `kornia-tensor` | `kornia::tensor` | N-dimensional tensor type |
 | `kornia-tensor-ops` | `kornia::tensor_ops` | Tensor operations |
-| `kornia-image` | `kornia::image` | Image type built on tensors (`Image<T, C, _>`) |
+| `kornia-image` | `kornia::image` | Image type built on tensors (`Image<T, C>`) |
 | `kornia-imgproc` | `kornia::imgproc` | Image processing (resize, color, filters) |
 | `kornia-io` | `kornia::io` | Image/video I/O (turbojpeg, gstreamer, v4l) |
 | `kornia-3d` | `kornia::k3d` | 3D vision (ICP, point clouds) |
@@ -108,7 +108,7 @@ kornia-cpp/         ← C++ bindings
 
 ### Key Patterns
 
-- **Image type**: `Image<T, C, Alloc>` — `T` is pixel type (`u8`, `f32`), `C` is channel count (`1`, `3`)
+- **Image type**: `Image<T, C>` — `T` is pixel type (`u8`, `f32`), `C` is channel count (`1`, `3`). Allocation and memory domain are runtime state.
 - **Operations**: Many `imgproc` functions take `&source` and `&mut destination` (pre-allocated output)
 - **I/O**: `kornia::io::functional` provides top-level read/write functions
 - **Naming convention**: use `<output>_from_<input>` — `gray_from_rgb`, `rgb_from_gray`, `bgr_from_rgb`. Never `rgb_to_gray` or `gray_to_rgb`. The output type comes first.
