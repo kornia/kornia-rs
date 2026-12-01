@@ -201,10 +201,16 @@ def test_detectors_on_threads_share_an_input(detection):
 
     def detect_and_match(_):
         sift = K.imgproc.Sift()
-        start.wait()
-        runs = [sift.detect_and_compute(img) for _ in range(2)]
-        match.wait()
-        return runs, sift.match(d_want, d_want)
+        try:
+            start.wait()
+            runs = [sift.detect_and_compute(img) for _ in range(2)]
+            match.wait()
+            return runs, sift.match(d_want, d_want)
+        finally:
+            # Drop the thread-bound detector on its own thread: a failing
+            # worker's traceback would otherwise keep it alive until the main
+            # thread frees it.
+            del sift
 
     with ThreadPoolExecutor(max_workers=threads) as pool:
         results = list(pool.map(detect_and_match, range(threads)))

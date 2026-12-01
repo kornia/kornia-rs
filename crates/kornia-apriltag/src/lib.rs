@@ -495,10 +495,11 @@ mod tests {
                 continue;
             };
             let Ok(expected_id) = expected_id.parse::<u16>() else {
-                // Currently we only support decoding id upto 65535 (u16::MAX) while some tag families
-                // like `TagCircle49H12` can support more than that.
+                // Some families, like `TagCircle49H12`, have more codes than a `u16` holds; ids
+                // past it are not decoded.
                 continue;
             };
+            // The decoder keeps `u16::MAX` for "no id", so the highest decoded id is one less.
             if expected_id == u16::MAX {
                 continue;
             }
