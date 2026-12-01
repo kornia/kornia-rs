@@ -5,6 +5,7 @@ use kornia_3d::camera::{Camera as RuntimeCamera, CameraModel, FisheyeCamera, Pin
 use kornia_algebra::{Vec2F64, Vec3F64};
 use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 type PyPixels<'py> = Bound<'py, PyArray2<f64>>;
 type PyBearings<'py> = Bound<'py, PyArray2<f64>>;
@@ -40,11 +41,7 @@ fn validate_camera_parameters(
     Ok(())
 }
 
-fn project_rows<'py, C: CameraModel + Sync>(
-    camera: &C,
-    py: Python<'py>,
-    points_cam: Bound<'py, PyArray2<f64>>,
-) -> PyResult<PyPixels<'py>> {
+fn copy_validated_points_cam(points_cam: &Bound<'_, PyArray2<f64>>) -> PyResult<Vec<f64>> {
     let shape = points_cam.shape();
     if shape[1] != 3 {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -52,22 +49,51 @@ fn project_rows<'py, C: CameraModel + Sync>(
             shape
         )));
     }
-    let num_points = shape[0];
-    let points = c_slice(&points_cam, "points_cam")?.to_vec();
-    let out = py.detach(move || {
-        let mut out = Vec::with_capacity(num_points * 2);
-        for point in points.chunks_exact(3) {
-            let p_cam = Vec3F64::new(point[0], point[1], point[2]);
-            if let Some(pixel) = camera.project(&p_cam) {
-                out.push(pixel.x);
-                out.push(pixel.y);
-            } else {
-                out.push(f64::NAN);
-                out.push(f64::NAN);
-            }
-        }
-        out
-    });
+    Ok(c_slice(points_cam, "points_cam")?.to_vec())
+}
+
+fn project_point<C: CameraModel>(camera: &C, point: &[f64]) -> [f64; 2] {
+    let point_cam = Vec3F64::new(point[0], point[1], point[2]);
+    match camera.project(&point_cam) {
+        Some(pixel) => [pixel.x, pixel.y],
+        None => [f64::NAN; 2],
+    }
+}
+
+fn project_batch_sequential<C: CameraModel>(camera: &C, points_cam: &[f64]) -> Vec<f64> {
+    points_cam
+        .chunks_exact(3)
+        .flat_map(|point| project_point(camera, point))
+        .collect()
+}
+
+fn project_batch_parallel<C: CameraModel + Sync>(camera: &C, points_cam: &[f64]) -> Vec<f64> {
+    let num_points = points_cam.len() / 3;
+    let mut pixels = vec![f64::NAN; num_points * 2];
+    points_cam
+        .par_chunks_exact(3)
+        .zip_eq(pixels.par_chunks_exact_mut(2))
+        .for_each(|(point, pixel)| pixel.copy_from_slice(&project_point(camera, point)));
+    pixels
+}
+
+fn project_rows<'py, C: CameraModel + Sync>(
+    camera: &C,
+    py: Python<'py>,
+    points_cam: Bound<'py, PyArray2<f64>>,
+) -> PyResult<PyPixels<'py>> {
+    let points_cam = copy_validated_points_cam(&points_cam)?;
+    let out = py.detach(move || project_batch_sequential(camera, &points_cam));
+    rows_to_numpy(py, out, 2)
+}
+
+fn project_rows_parallel<'py, C: CameraModel + Sync>(
+    camera: &C,
+    py: Python<'py>,
+    points_cam: Bound<'py, PyArray2<f64>>,
+) -> PyResult<PyPixels<'py>> {
+    let points_cam = copy_validated_points_cam(&points_cam)?;
+    let out = py.detach(move || project_batch_parallel(camera, &points_cam));
     rows_to_numpy(py, out, 2)
 }
 
@@ -211,6 +237,29 @@ impl PyPinholeCamera {
         points_cam: Bound<'py, PyArray2<f64>>,
     ) -> PyResult<PyPixels<'py>> {
         project_rows(&self.inner, py, points_cam)
+    }
+
+    /// Project camera-frame 3D points to distorted pixels using Rayon.
+    ///
+    /// Args:
+    ///     points_cam: `(N, 3)` float64 array of camera-frame points.
+    ///
+    /// Returns:
+    ///     `(N, 2)` float64 array of distorted pixels in input row order.
+    ///     Rows whose points cannot be projected are returned as `[nan, nan]`.
+    ///
+    /// Note:
+    ///     Rayon scheduling overhead can make this slower than `project` for small batches.
+    ///
+    /// Raises:
+    ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
+    fn project_parallel<'py>(
+        &self,
+        py: Python<'py>,
+        points_cam: Bound<'py, PyArray2<f64>>,
+    ) -> PyResult<PyPixels<'py>> {
+        project_rows_parallel(&self.inner, py, points_cam)
     }
 
     /// Project camera-frame 3D points to distorted image pixels and Jacobians.
@@ -379,6 +428,29 @@ impl PyFisheyeCamera {
         project_rows(&self.inner, py, points_cam)
     }
 
+    /// Project camera-frame 3D points to distorted pixels using Rayon.
+    ///
+    /// Args:
+    ///     points_cam: `(N, 3)` float64 array of camera-frame points.
+    ///
+    /// Returns:
+    ///     `(N, 2)` float64 array of distorted pixels in input row order.
+    ///     Rows whose points cannot be projected are returned as `[nan, nan]`.
+    ///
+    /// Note:
+    ///     Rayon scheduling overhead can make this slower than `project` for small batches.
+    ///
+    /// Raises:
+    ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
+    fn project_parallel<'py>(
+        &self,
+        py: Python<'py>,
+        points_cam: Bound<'py, PyArray2<f64>>,
+    ) -> PyResult<PyPixels<'py>> {
+        project_rows_parallel(&self.inner, py, points_cam)
+    }
+
     /// Project camera-frame 3D points to distorted image pixels and Jacobians.
     ///
     /// Args:
@@ -539,6 +611,29 @@ impl PyCamera {
         points_cam: Bound<'py, PyArray2<f64>>,
     ) -> PyResult<PyPixels<'py>> {
         project_rows(&self.inner, py, points_cam)
+    }
+
+    /// Project camera-frame 3D points to distorted pixels using Rayon.
+    ///
+    /// Args:
+    ///     points_cam: `(N, 3)` float64 array of camera-frame points.
+    ///
+    /// Returns:
+    ///     `(N, 2)` float64 array of distorted pixels in input row order.
+    ///     Rows whose points cannot be projected are returned as `[nan, nan]`.
+    ///
+    /// Note:
+    ///     Rayon scheduling overhead can make this slower than `project` for small batches.
+    ///
+    /// Raises:
+    ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
+    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
+    fn project_parallel<'py>(
+        &self,
+        py: Python<'py>,
+        points_cam: Bound<'py, PyArray2<f64>>,
+    ) -> PyResult<PyPixels<'py>> {
+        project_rows_parallel(&self.inner, py, points_cam)
     }
 
     /// Project camera-frame 3D points to distorted image pixels and Jacobians.

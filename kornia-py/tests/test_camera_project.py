@@ -79,7 +79,15 @@ def test_camera_methods_reject_wrong_array_rank_and_dtype():
         with np.testing.assert_raises(TypeError):
             cam.project(np.ones(3, dtype=np.float64))
         with np.testing.assert_raises(TypeError):
+            cam.project_parallel(np.ones(3, dtype=np.float64))
+        with np.testing.assert_raises(TypeError):
             cam.project(np.ones((1, 3), dtype=np.float32))
+        with np.testing.assert_raises(TypeError):
+            cam.project_parallel(np.ones((1, 3), dtype=np.float32))
+        with np.testing.assert_raises(ValueError):
+            cam.project_parallel(np.ones((1, 4), dtype=np.float64))
+        with np.testing.assert_raises(ValueError):
+            cam.project_parallel(np.ones((1, 6), dtype=np.float64)[:, ::2])
         with np.testing.assert_raises(TypeError):
             cam.unproject(np.ones((1, 2, 1), dtype=np.float64))
 
@@ -95,6 +103,27 @@ def test_camera_constructors_reject_invalid_calibration_parameters():
     for construct in invalid_constructors:
         with np.testing.assert_raises(ValueError):
             construct()
+
+
+def test_project_parallel_matches_sequential_for_all_camera_classes():
+    cameras = (
+        K.k3d.PinholeCamera(fx=500.0, fy=510.0, cx=320.0, cy=240.0),
+        K.k3d.FisheyeCamera(fx=500.0, fy=510.0, cx=320.0, cy=240.0),
+        K.k3d.Camera.pinhole(fx=500.0, fy=510.0, cx=320.0, cy=240.0),
+        K.k3d.Camera.fisheye(fx=500.0, fy=510.0, cx=320.0, cy=240.0),
+    )
+    indices = np.arange(4096, dtype=np.float64)
+    points = np.empty((indices.size, 3), dtype=np.float64)
+    points[:, 0] = (indices % 29.0 - 14.0) * 0.01
+    points[:, 1] = (indices % 23.0 - 11.0) * 0.01
+    points[:, 2] = 1.0 + (indices % 7.0) * 0.1
+    points[::127, 2] = -1.0
+
+    for cam in cameras:
+        np.testing.assert_allclose(
+            cam.project_parallel(points), cam.project(points), rtol=0.0, atol=0.0, equal_nan=True
+        )
+        assert cam.project_parallel(np.empty((0, 3), dtype=np.float64)).shape == (0, 2)
 
 
 def test_pinhole_project_with_jacobian_shape_and_dtype():
