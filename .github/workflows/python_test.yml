@@ -15,6 +15,7 @@ on:
       - ".cargo/**"
       - "scripts/build-py314t.sh"
       - "scripts/build-py315t.sh"
+      - ".gitmodules"
       - "tests/data/**"
       - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/python_test.yml"
@@ -38,6 +39,7 @@ on:
       - ".cargo/**"
       - "scripts/build-py314t.sh"
       - "scripts/build-py315t.sh"
+      - ".gitmodules"
       - "tests/data/**"
       - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/python_test.yml"
@@ -183,7 +185,7 @@ jobs:
           assert f.has_fma, 'FMA expected on GH x86_64 runner'
           assert not f.has_neon, 'NEON must be False on x86_64'
           "
-      - name: Upload PR wheel
+      - name: Upload wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pr-wheel-${{ matrix.target }}-py310
@@ -229,7 +231,7 @@ jobs:
           python -m pip install --force-reinstall $wheel.FullName
           python -c "import kornia_rs, platform; assert platform.machine().upper() == 'ARM64'; assert kornia_rs.cpu.cpu_features().has_neon; print(kornia_rs.cpu.cpu_features())"
 
-      - name: Upload PR wheel
+      - name: Upload wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pr-wheel-windows-arm64-py313
