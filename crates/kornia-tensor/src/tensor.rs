@@ -1341,6 +1341,9 @@ impl<T, const N: usize> Tensor<T, N> {
 
     /// Perform an element-wise operation on two tensors.
     ///
+    /// Elements are paired by logical index. When both tensors share the same strides
+    /// the output keeps that layout; otherwise the output is row-major.
+    ///
     /// # Arguments
     ///
     /// * `other` - The other tensor to perform the operation with.
@@ -1349,6 +1352,16 @@ impl<T, const N: usize> Tensor<T, N> {
     /// # Returns
     ///
     /// A new `Tensor` instance.
+    ///
+    /// # Errors
+    ///
+    /// * [`TensorError::DimensionMismatch`] if the shapes differ, or if the strides match
+    ///   but the storages hold different numbers of elements.
+    /// * [`TensorError::UnsupportedOperation`] if the tensors live in different memory
+    ///   domains.
+    /// * [`TensorError::InvalidLayout`] if the strides differ and either layout addresses
+    ///   elements outside its storage.
+    /// * [`TensorError::ShapeOverflow`] if the element count overflows `usize`.
     ///
     /// # Example
     ///
@@ -1387,28 +1400,67 @@ impl<T, const N: usize> Tensor<T, N> {
             )));
         }
 
-        // The output reuses `self.strides`, so it must hold as many elements as `self`.
-        if self.numel() != other.numel() {
-            return Err(TensorError::DimensionMismatch(format!(
-                "element-wise op on tensors with different storage sizes: {} vs {}",
-                self.numel(),
-                other.numel()
-            )));
+        // Same strides: storage slot `i` holds the same logical element in both tensors,
+        // so the storages can be zipped directly and the output keeps `self`'s layout.
+        if self.strides == other.strides {
+            // The output reuses `self.strides`, so it must hold as many elements as `self`.
+            if self.numel() != other.numel() {
+                return Err(TensorError::DimensionMismatch(format!(
+                    "element-wise op on tensors with different storage sizes: {} vs {}",
+                    self.numel(),
+                    other.numel()
+                )));
+            }
+
+            let data = self
+                .as_slice()
+                .iter()
+                .zip(other.as_slice().iter())
+                .map(|(a, b)| op(a, b))
+                .collect();
+
+            let storage = TensorStorage::from_vec(data, self.storage.alloc().clone());
+
+            return Ok(Tensor {
+                storage,
+                shape: self.shape,
+                strides: self.strides,
+            });
         }
 
-        let data = self
-            .as_slice()
-            .iter()
-            .zip(other.as_slice().iter())
-            .map(|(a, b)| op(a, b))
-            .collect();
+        // Different strides: zipping the storages would pair different logical elements.
+        // Walk the logical index instead and return a standard (row-major) layout.
+        self.check_layout()?;
+        other.check_layout()?;
+        let total = checked_numel(&self.shape)?;
+        let (lhs, rhs) = (self.as_slice(), other.as_slice());
+        let mut data = Vec::with_capacity(total);
+        let mut index = [0usize; N];
+        for _ in 0..total {
+            // `index < shape` and `check_layout` validated both layouts, so both offsets
+            // are in bounds; checked access keeps a logic error from panicking.
+            let (off_a, off_b) = (
+                self.get_iter_offset_unchecked(index),
+                other.get_iter_offset_unchecked(index),
+            );
+            let a = lhs.get(off_a).ok_or(TensorError::IndexOutOfBounds(off_a))?;
+            let b = rhs.get(off_b).ok_or(TensorError::IndexOutOfBounds(off_b))?;
+            data.push(op(a, b));
+            for d in (0..N).rev() {
+                index[d] += 1;
+                if index[d] < self.shape[d] {
+                    break;
+                }
+                index[d] = 0;
+            }
+        }
 
         let storage = TensorStorage::from_vec(data, self.storage.alloc().clone());
 
         Ok(Tensor {
             storage,
             shape: self.shape,
-            strides: self.strides,
+            strides: get_strides_from_shape(self.shape),
         })
     }
 }
@@ -2419,6 +2471,38 @@ mod tests {
         let mut b = Tensor::<u8, 1>::from_shape_vec([4], vec![1, 2, 3, 4])?;
         b.shape = [2];
         assert!(a.element_wise_op(&b, |x, y| x + y).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_pairs_logical_elements_across_strides() -> Result<(), TensorError> {
+        // a = [[1, 2], [3, 4]] row-major; b = [[10, 20], [30, 40]] stored column-major.
+        let a = Tensor::<i32, 2>::from_shape_vec([2, 2], vec![1, 2, 3, 4])?;
+        let b = Tensor::<i32, 2>::from_shape_strides_vec([2, 2], [1, 2], vec![10, 30, 20, 40])?;
+        let c = a.element_wise_op(&b, |x, y| x + y)?;
+        for (i, j, want) in [(0, 0, 11), (0, 1, 22), (1, 0, 33), (1, 1, 44)] {
+            assert_eq!(c.get([i, j]), Some(&want), "c[{i}, {j}]");
+        }
+        // The other operand order must agree.
+        let d = b.element_wise_op(&a, |x, y| x + y)?;
+        for (i, j, want) in [(0, 0, 11), (0, 1, 22), (1, 0, 33), (1, 1, 44)] {
+            assert_eq!(d.get([i, j]), Some(&want), "d[{i}, {j}]");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_accepts_padded_layout() -> Result<(), TensorError> {
+        // e = [[10, 20], [30, 40]] with a row stride of 3: 6 storage slots, 2 unused.
+        let a = Tensor::<i32, 2>::from_shape_vec([2, 2], vec![1, 2, 3, 4])?;
+        let mut e = Tensor::<i32, 2>::from_shape_vec([2, 3], vec![10, 20, 0, 30, 40, 0])?;
+        e.shape = [2, 2];
+        assert_eq!(e.strides, [3, 1]);
+        e.check_layout()?;
+        let c = a.element_wise_op(&e, |x, y| x + y)?;
+        for (i, j, want) in [(0, 0, 11), (0, 1, 22), (1, 0, 33), (1, 1, 44)] {
+            assert_eq!(c.get([i, j]), Some(&want), "c[{i}, {j}]");
+        }
         Ok(())
     }
 }
