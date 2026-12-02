@@ -12,17 +12,11 @@ Follow the coding standards and best practices defined in [CONTRIBUTING.md](../C
 
 ## AI Policy
 
-**CRITICAL**: All contributions must comply with the [AI_POLICY.md](../AI_POLICY.md). Review that document for complete requirements.
-
-### Core Principles:
-- Code and comments must not be direct, unreviewed outputs of AI agents
-- All AI-assisted contributions require human oversight and validation
-- Ensure code logic reflects genuine understanding, not copied AI output
-- The submitter is the Sole Responsible Author for every line of code
+All contributions follow [AI_POLICY.md](../AI_POLICY.md), the org-wide Kornia AI policy: a human submitter answers for every line, disclosure belongs to the author in the PR template, and AI review is advisory.
 
 ## Instructions for Reviewers
 
-Follow [AI_POLICY.md §3](../AI_POLICY.md) and the [`kornia-code-review`](../.claude/skills/kornia-code-review/SKILL.md) skill. Do not speculate about whether or how AI was used; judge the change.
+Follow the [`kornia-code-review`](../.claude/skills/kornia-code-review/SKILL.md) skill. Do not speculate about whether or how AI was used; judge the change.
 
 ## Key Guidelines
 
@@ -55,16 +49,16 @@ pixi run py-test         # Test Python bindings
 
 When reviewing code changes, verify:
 
-- Code and comments are not direct, unreviewed AI agent outputs
 - Code follows guidelines in [CONTRIBUTING.md](../CONTRIBUTING.md)
-- Code complies with [AI_POLICY.md](../AI_POLICY.md) (especially Laws 1, 2, and 3)
+- Code meets the PR requirements in [CONTRIBUTING.md](../CONTRIBUTING.md#policies-and-guidelines)
 - Tests are included for new functionality
 - Code passes `pixi run rust-lint` and `pixi run rust-test`
 - PR includes proof of local test execution (test logs)
 - Code uses `kornia-rs` utilities instead of reinventing existing functionality
 - Error handling uses `Result<T, E>` appropriately
 - No `.unwrap()` or `.expect()` in library code (except in tests or where explicitly documented)
-- Comments are written in English and verified by a human with a good understanding of the code
+- Comments are written in English, describe code that exists, and say why rather than what
+- Do not speculate about whether AI was used; judge the change
 
 ## PR-Issue Alignment Review
 

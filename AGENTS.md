@@ -246,6 +246,8 @@ Err(KorniaError::SizeMismatch {
    - A `changelog.d/<PR>.<type>.md` fragment for user-visible changes (see `changelog.d/README.md`); never edit `CHANGELOG.md` outside a release PR
    - What use case does this pr address which you use yourself
 
+6. **AI policy** — follow [AI_POLICY.md](AI_POLICY.md). You work for a named human submitter who verifies and answers for the PR. Never take an issue labelled `good first issue`; `agent-ready` issues are meant for agents. Claim before you work: comment on the issue, then open a draft PR with `Closes #N` within 7 days.
+
 ### Contributing to Documentation
 
 - Doc comments live alongside the code — edit the `.rs` source file directly
@@ -254,7 +256,7 @@ Err(KorniaError::SizeMismatch {
 
 ### Commit Style
 
-Follow [Conventional Commits](https://www.conventionalcommits.org)
+Follow [Conventional Commits](https://www.conventionalcommits.org). Commits with AI-written content carry `Assisted-by: <agent>:<model>` (a tool-added `Co-Authored-By:` AI trailer also counts).
 
 ---
 

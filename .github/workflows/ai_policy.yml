@@ -1,0 +1,36 @@
+name: AI policy copy
+
+# AI_POLICY.md is an identical copy of kornia/.github/AI_POLICY.md. This fails
+# when the copy drifts. A failed download is only a warning. The weekly run
+# catches a change to the canonical file that this repo has not copied yet.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - AI_POLICY.md
+      - .github/scripts/check_ai_policy.sh
+      - .github/workflows/ai_policy.yml
+  pull_request:
+    branches:
+      - main
+    paths:
+      - AI_POLICY.md
+      - .github/scripts/check_ai_policy.sh
+      - .github/workflows/ai_policy.yml
+  schedule:
+    - cron: '17 6 * * 1'  # Mondays, 06:17 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Compare with org AI_POLICY.md
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compare
+        run: .github/scripts/check_ai_policy.sh
