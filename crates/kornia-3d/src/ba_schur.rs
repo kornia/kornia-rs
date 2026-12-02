@@ -1460,14 +1460,14 @@ fn bundle_adjust_schur_impl(
     let mut alpha = 1.0_f32;
 
     // Validate prior slice length matches poses.
-    if let Some(pp) = pose_priors {
-        if pp.len() != poses.len() {
-            return Err(SchurBaError::Ba(BaError::InvalidInput(format!(
-                "pose_priors length {} != poses length {}",
-                pp.len(),
-                poses.len()
-            ))));
-        }
+    if let Some(pp) = pose_priors
+        && pp.len() != poses.len()
+    {
+        return Err(SchurBaError::Ba(BaError::InvalidInput(format!(
+            "pose_priors length {} != poses length {}",
+            pp.len(),
+            poses.len()
+        ))));
     }
     let p_total = poses.len();
     let n_total = points.len();
@@ -1750,10 +1750,10 @@ fn bundle_adjust_schur_impl(
                     // `w` is the IRLS weight already applied to this observation's Jacobian, and a
                     // cheirality-clamped z is excluded outright: its r² is an artefact of MIN_Z,
                     // not a measurement of the lens.
-                    if w > K1_BOUND_MIN_WEIGHT {
-                        if let Some(r2) = normalised_r2(pose, point) {
-                            r2_max = r2_max.max(r2);
-                        }
+                    if w > K1_BOUND_MIN_WEIGHT
+                        && let Some(r2) = normalised_r2(pose, point)
+                    {
+                        r2_max = r2_max.max(r2);
                     }
                 }
             }

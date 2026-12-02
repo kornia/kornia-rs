@@ -1710,10 +1710,9 @@ impl PyImageApi {
                 },
             ..
         } = &me.backing
+            && obj.bind(py).cast::<numpy::PyUntypedArray>().is_ok()
         {
-            if obj.bind(py).cast::<numpy::PyUntypedArray>().is_ok() {
-                return Ok(obj.clone_ref(py));
-            }
+            return Ok(obj.clone_ref(py));
         }
         // Owned, dlpack-imported, or buffer-backed borrow: build a view (Image as base).
         let dtype = me.dtype;
