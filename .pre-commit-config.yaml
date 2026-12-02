@@ -17,6 +17,10 @@ repos:
     rev: v1.0
     hooks:
     - id: fmt
+      # Run cargo fmt on the whole workspace instead of on the changed files:
+      # cargo fmt hands the files to every package's rustfmt, and examples
+      # still on edition 2021 cannot parse the let-chains of the 2024 crates.
+      pass_filenames: false
   - repo: local
     hooks:
     - id: changelog-fragments

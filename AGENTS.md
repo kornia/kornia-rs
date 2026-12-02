@@ -122,7 +122,7 @@ kornia-cpp/         ← C++ bindings
 
 ### General
 
-- Rust edition **2024**, MSRV **1.89**; rustfmt stays on style edition 2021 (`rustfmt.toml`)
+- Rust edition **2024**, MSRV **1.89**
 - Run `rustfmt` and `clippy` before committing Rust changes — **warnings are denied**
 - Prefer **borrowing over cloning**, especially for images and tensors
 - No `unwrap()` or `expect()` in library code — always propagate errors with `?`

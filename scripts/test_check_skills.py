@@ -247,5 +247,23 @@ class TestCoreCratesTable(unittest.TestCase):
                 )
 
 
+
+class TestEdition(unittest.TestCase):
+    def test_reads_the_workspace_package_edition(self):
+        cargo = (check_skills.ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertRegex(check_skills.workspace_edition(cargo) or "", r"^\d{4}$")
+        self.assertEqual(check_skills.workspace_edition('[package]\nedition = "2021"\n'), None)
+        self.assertEqual(
+            check_skills.workspace_edition('[workspace.package]\nversion = "1"\nedition = "2024"\n'), "2024")
+
+    def test_flags_a_stale_edition_but_not_a_style_edition(self):
+        docs = {"a": "Rust edition **2024**", "b": "rustfmt style edition 2021", "c": "(edition 2021, MSRV 1.89)"}
+        self.assertEqual(check_skills.edition_errors(docs, "2024"),
+                         ["c: edition 2021 != Cargo.toml [workspace.package] edition 2024"])
+
+    def test_missing_edition_fails_closed(self):
+        self.assertEqual(len(check_skills.edition_errors({}, None)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

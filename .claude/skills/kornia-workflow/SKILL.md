@@ -19,7 +19,15 @@ Pick the checks that match the files and behavior you changed (combine rows for 
 | Python or C++ bindings (or Rust APIs they expose) | Add `pixi run py-test` (builds with maturin first) or `pixi run cpp-test` (`cpp-fmt-check` for C++ formatting). |
 | Skills, checkers, workflows, or contributor scripts | Add `pixi run skills-check` (and `python3 scripts/test_check_skills.py` when changing the skills checker); exercise any changed workflow or script and run its test if one exists. |
 | Docs only (none of the rows above changed) | `pixi run skills-check`. |
+| Edition, `rustfmt.toml` or `.pre-commit-config.yaml` changes | Add `pre-commit run --all-files` with the rustfmt that `.github/workflows/lint.yml` pins: its `fmt` hook runs cargo fmt differently from `pixi run rust-fmt-check`. |
 | Workspace dependency or version changes | Add `python3 scripts/check_version_pins.py` and `bash scripts/release_rust.sh --check` (also pre-commit hooks). Check advisories for new dependencies (`security_audit.yml` runs in CI). |
+
+A macOS host does not build `v4l` (Linux, in `ci`), `cuda` or x86_64 code. A
+lint- or edition-driven rewrite also runs the `cuda-feature-check` clippy
+commands of `.github/workflows/rust_lint.yml` (the kornia-tensor, -image,
+-imgproc and -3d ones build on macOS), clippy with `--target
+x86_64-apple-darwin` for the SIMD crates, and a grep of
+`crates/kornia-io/src/v4l/`.
 
 Then self-review: run `kornia-code-review` in a fresh session or
 a subagent with no authoring context (not a fork) on
