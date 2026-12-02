@@ -22,11 +22,11 @@ Pick the checks that match the files and behavior you changed (combine rows for 
 | Edition, `rustfmt.toml` or `.pre-commit-config.yaml` changes | Add `pre-commit run --all-files` with the rustfmt that `.github/workflows/lint.yml` pins (its `fmt` hook runs cargo fmt differently from `pixi run rust-fmt-check`), and probe a changed hook with a defect in each kind of file it covered, including files outside the cargo workspace (`crates/kornia-oxide-kernels/device/`). |
 | Workspace dependency or version changes | Add `python3 scripts/check_version_pins.py` and `bash scripts/release_rust.sh --check` (also pre-commit hooks). Check advisories for new dependencies (`security_audit.yml` runs in CI). |
 
-`pixi run pr-check` on macOS compiles no `v4l`, `cuda` or x86_64 code; a lint-
-or edition-driven rewrite also runs the `cuda-feature-check` clippy commands of
-`.github/workflows/rust_lint.yml` (the kornia-tensor, -image, -imgproc and -3d
-ones build on macOS), clippy `--target x86_64-apple-darwin`, and a
-grep of `crates/kornia-io/src/v4l/` (Linux only).
+`pixi run pr-check` on Apple-silicon macOS compiles no `v4l`, `cuda` or x86_64
+code; a lint- or edition-driven rewrite also runs the `cuda-feature-check`
+clippy commands of `.github/workflows/rust_lint.yml` (the kornia-tensor, -image,
+-imgproc and -3d ones build on macOS), clippy `--target x86_64-apple-darwin`,
+and a grep of `crates/kornia-io/src/v4l/` (Linux only).
 
 Then self-review: run `kornia-code-review` in a fresh session or
 a subagent with no authoring context (not a fork) on
