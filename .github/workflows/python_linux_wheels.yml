@@ -8,6 +8,7 @@ on:
     paths:
       - "crates/kornia-imgproc/src/**"
       - "kornia-py/scripts/verify_simd_kernels.sh"
+      - "kornia-py/scripts/verify_simd_kernels_selftest.py"
       - ".github/workflows/python_linux_wheels.yml"
 
 permissions:
@@ -35,6 +36,11 @@ jobs:
     steps:
       - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The verifier's own pass/fail rules, on synthetic listings; once is
+      # enough, and before the build so a broken rule fails fast.
+      - name: Self-test the SIMD kernel verifier
+        if: matrix.target == 'x86_64'
+        run: python3 kornia-py/scripts/verify_simd_kernels_selftest.py
       - uses: messense/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
