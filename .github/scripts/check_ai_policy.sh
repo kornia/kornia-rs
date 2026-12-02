@@ -6,6 +6,10 @@ set -euo pipefail
 
 url="${AI_POLICY_URL:-https://raw.githubusercontent.com/kornia/.github/main/AI_POLICY.md}"
 local_file="${1:-AI_POLICY.md}"
+if [ ! -f "$local_file" ]; then
+  echo "::error::$local_file not found; copy it unchanged from $url."
+  exit 1
+fi
 canonical="$(mktemp)"
 trap 'rm -f "$canonical"' EXIT
 

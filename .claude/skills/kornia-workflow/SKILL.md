@@ -55,7 +55,8 @@ Without pixi: `cargo test --features ci,kornia-algebra/approx`, `cargo test -p k
    and what you did not run.
 4. Fill in the AI usage disclosure (see `AI_POLICY.md`): agent + version,
    model, effort level, skills applied, and which part a human did. You are
-   the sole responsible author of every line.
+   the sole responsible author of every line. Commits with AI-written content
+   carry `Assisted-by: <agent>:<model>` (a tool-added `Co-Authored-By:` counts).
 5. Perf-sensitive change ⇒ before/after bench numbers (`kornia-code-review`).
 6. Changed a fact the skills describe, hit a non-obvious trap, or found something
    reusable (a helper, a measured number, a pattern) ⇒ one line in the owning
