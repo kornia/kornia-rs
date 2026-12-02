@@ -159,17 +159,18 @@ fn property_index(properties: &[Property], names: &[&str]) -> Option<usize> {
         .position(|property| names.contains(&property.name.as_str()))
 }
 
-/// Read one line into `line`, up to `max` bytes including the newline.
+/// Read one line into `bytes`, up to `max` bytes including the newline.
 ///
 /// Returns `Ok(false)` at EOF with no bytes read. A longer line returns
 /// [`ErrorKind::InvalidData`], so an unterminated line cannot grow the buffer
-/// without bound.
+/// without bound. The bytes are not validated here, so a multibyte character
+/// may span several `fill_buf` chunks; callers validate the assembled line.
 fn read_line_bounded(
     reader: &mut impl BufRead,
-    line: &mut String,
+    bytes: &mut Vec<u8>,
     max: usize,
 ) -> std::io::Result<bool> {
-    line.clear();
+    bytes.clear();
     let mut read = 0usize;
     loop {
         let available = reader.fill_buf()?;
@@ -186,9 +187,7 @@ fn read_line_bounded(
                 "PLY line exceeds the size limit",
             ));
         }
-        let text = std::str::from_utf8(chunk)
-            .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))?;
-        line.push_str(text);
+        bytes.extend_from_slice(chunk);
         let consumed = chunk.len();
         reader.consume(consumed);
         read += consumed;
@@ -209,9 +208,14 @@ fn header_line_error(error: std::io::Error) -> PlyError {
 
 /// Read and validate the header, up to `end_header`.
 fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
-    let mut line = String::new();
-    if !read_line_bounded(reader, &mut line, MAX_HEADER_LINE).map_err(header_line_error)?
-        || line.trim() != "ply"
+    let mut line_bytes = Vec::new();
+    if !read_line_bounded(reader, &mut line_bytes, MAX_HEADER_LINE).map_err(header_line_error)? {
+        return Err(PlyError::MalformedHeader);
+    }
+    if std::str::from_utf8(&line_bytes)
+        .map_err(|_| PlyError::MalformedHeader)?
+        .trim()
+        != "ply"
     {
         return Err(PlyError::MalformedHeader);
     }
@@ -225,10 +229,14 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
     let mut populated_element_before_vertex = false;
 
     loop {
-        if !read_line_bounded(reader, &mut line, MAX_HEADER_LINE).map_err(header_line_error)? {
+        if !read_line_bounded(reader, &mut line_bytes, MAX_HEADER_LINE)
+            .map_err(header_line_error)?
+        {
             return Err(PlyError::MalformedHeader);
         }
-        let line = line.trim();
+        let line = std::str::from_utf8(&line_bytes)
+            .map_err(|_| PlyError::MalformedHeader)?
+            .trim();
         if line.is_empty() {
             continue;
         }
@@ -433,10 +441,10 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
     let mut colors = header.colors.map(|_| Vec::with_capacity(capacity));
     let mut normals = header.normals.map(|_| Vec::with_capacity(capacity));
     let mut values = Vec::with_capacity(header.properties.len());
-    let mut line = String::new();
+    let mut line_bytes = Vec::new();
 
     for index in 0..header.vertex_count {
-        match read_line_bounded(reader, &mut line, MAX_ASCII_ROW) {
+        match read_line_bounded(reader, &mut line_bytes, MAX_ASCII_ROW) {
             Ok(true) => {}
             Ok(false) => return Err(PlyError::MalformedVertex { index }),
             Err(error) if error.kind() == ErrorKind::InvalidData => {
@@ -445,6 +453,8 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
             Err(error) => return Err(PlyError::Io(error)),
         }
         values.clear();
+        let line =
+            std::str::from_utf8(&line_bytes).map_err(|_| PlyError::MalformedVertex { index })?;
         let mut tokens = line.split_whitespace();
         for property in &header.properties {
             let token = tokens.next().ok_or(PlyError::MalformedVertex { index })?;
@@ -491,8 +501,9 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 ///
 /// Colors are returned as `u8`: numeric values are rounded and clamped to
 /// `0..=255`, so float color properties are expected in that range. This
-/// function does not decode OpenSplat's `f_dc_*` color properties; use
-/// [`read_ply_binary`] with [`PlyType::OpenSplat`] for those files.
+/// function does not decode OpenSplat's `f_dc_*` color properties; for a
+/// binary OpenSplat file, use [`read_ply_binary`] with [`PlyType::OpenSplat`].
+/// Other layouts must be converted first.
 ///
 /// Coordinates and normals are returned in the file's own coordinate
 /// convention and units; no axis, handedness or scale conversion is applied.
@@ -579,17 +590,19 @@ pub fn read_ply_binary(path: impl AsRef<Path>, property: PlyType) -> Result<Poin
     // read the header
     // TODO: parse automatically the header
     let mut header = String::new();
+    let mut line_bytes = Vec::new();
     loop {
-        let mut line = String::new();
-        if !read_line_bounded(&mut reader, &mut line, MAX_HEADER_LINE).map_err(header_line_error)? {
+        if !read_line_bounded(&mut reader, &mut line_bytes, MAX_HEADER_LINE)
+            .map_err(header_line_error)?
+        {
             // EOF before `end_header`: previously this looped forever.
             return Err(PlyError::MalformedHeader);
         }
+        let line = std::str::from_utf8(&line_bytes).map_err(|_| PlyError::MalformedHeader)?;
+        header.push_str(line);
         if line.starts_with("end_header") {
-            header.push_str(&line);
             break;
         }
-        header.push_str(&line);
     }
 
     // create a buffer for the points
@@ -1149,6 +1162,31 @@ mod tests {
         assert_eq!(initial_capacity(10), 10);
         assert_eq!(initial_capacity(MAX_VERTICES), INITIAL_CAPACITY);
         assert_eq!(initial_capacity(usize::MAX), INITIAL_CAPACITY);
+    }
+
+    #[test]
+    fn read_line_bounded_accepts_a_split_utf8_character() {
+        // A one-byte BufReader splits the two bytes of `é` across fill_buf
+        // calls; validation must happen after the whole line is assembled.
+        let mut reader =
+            std::io::BufReader::with_capacity(1, std::io::Cursor::new("é\n".as_bytes()));
+        let mut bytes = Vec::new();
+        assert!(read_line_bounded(&mut reader, &mut bytes, MAX_HEADER_LINE).unwrap());
+        assert_eq!(std::str::from_utf8(&bytes).unwrap(), "é\n");
+    }
+
+    #[test]
+    fn read_ply_accepts_a_non_ascii_comment() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("unicode_comment.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\ncomment café\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n1 2 3\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        Ok(())
     }
 
     #[test]
