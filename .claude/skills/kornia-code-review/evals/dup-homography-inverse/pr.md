@@ -15,6 +15,7 @@ AI disclosure:
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §1 — no finding — the function writes into the supplied point buffer. — [inferred]
 Reuse searches:

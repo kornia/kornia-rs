@@ -35,8 +35,8 @@ a subagent with no authoring context (not a fork) on
 section. Out-of-scope findings need an issue and a `Follow-ups` line; the
 review stays valid for later commits that only address its findings.
 `pr-validation.yml` fails while the Self-review is empty or `Reviewed-at` is
-not an ancestor of the PR head. Be ready to explain any line when a reviewer
-asks.
+missing or not an ancestor of the PR head. Be ready to explain any line when a
+reviewer asks.
 
 Commands:
 

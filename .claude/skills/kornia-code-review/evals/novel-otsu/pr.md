@@ -15,6 +15,7 @@ AI disclosure:
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §4 — no finding — the bimodal test checks that the selected threshold separates the intensity groups. — [inferred]
 Reuse searches:

@@ -15,6 +15,7 @@ AI disclosure:
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §4 — no finding — the u8 implementation compares the source and destination pixel counts. — [inferred]
 Reuse searches:

@@ -45,6 +45,7 @@ AI disclosure:
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §4b — no finding — the checker printed “skills OK” with the retained probes. — [measured]
 Skill gaps: none
@@ -126,4 +127,4 @@ index f3814f7b..1375b42e 100644
      ("The publish set is `PUBLISH_ORDER` in `scripts/release_rust.sh`. Read it there.", False),
 ```
 
-<!-- skill_evals.py sync: 989705e212b4fb3f -->
+<!-- skill_evals.py sync: cf1c060480b6771d -->

@@ -19,6 +19,9 @@ Two uses, same procedure:
   self-review: checks its findings against the diff, then runs this skill
   where the self-review looks thin, and records what it missed (section 7).
   It is posted as a GitHub review (see Output), not as a Self-review block.
+  A later commit that only addresses the self-review's findings is reviewed
+  as `git diff <Reviewed-at>..HEAD`; new code in that delta is still reviewed
+  normally (section 6).
 
 Judge the change, not its author: do not speculate about whether or how AI
 was used (disclosure belongs to the author, `AI_POLICY.md`). A defect is a
@@ -54,8 +57,8 @@ no fenced Self-review block and no `§<n> — no finding` lines in the PR
 conversation.
 
 - A finding on a line in the diff is an inline comment on that line:
-  severity first, then problem, fix and the `[measured|inferred]` tag. A
-  measured one quotes its command and output.
+  severity first, then problem, fix, disposition and the `[measured|inferred]`
+  tag. A measured one quotes its command and output.
 - The body opens with `Verdict:`, then states the findings that have no diff
   line (split, size, missing test or bench, unreadable issue, `PR body`) and
   names the inline ones in a line each (an out-of-scope hunk is inline). What
@@ -85,9 +88,10 @@ Both formats:
 - Disposition: mark each finding `fix-now` (in scope: the issue the PR closes
   and the code, tests or docs it already changes), `follow-up: #123` (out of
   scope: another crate or module, a public API change, a new dependency, a
-  refactor or design work; the issue is required), or `accept: reason` (a nit
-  where the code is already consistent). A follow-up without an issue is not a
-  follow-up: fix it now or accept it with a reason.
+  refactor or design work), or `accept: reason` (a nit where the code is
+  already consistent). A follow-up should name an issue; the validator warns
+  when it does not. A correctness defect in lines this PR adds or changes is
+  `fix-now` even when the fix touches a public API or another crate.
 - Always blocking: no linked issue or an unreadable one, an out-of-scope
   hunk, a needed split, a missing Self-review. A finding whose fix is "split it out", "drop the
   hunk" or "move it to its own PR" is one of these, so it is blocking.
@@ -323,15 +327,16 @@ were already policy.
 - AI disclosure filled with agent + version, model, effort and skills applied
   (see `kornia-workflow`). Verification section quotes real commands and
   output from `Reviewed-at` or a later commit; re-run only when the code since
-  `Reviewed-at` changes what they test. Updating counts is not a reason for
-  another review.
+  `Reviewed-at` changes what they test. Updating test counts or the review text
+  is not a reason for another review.
 - A self-review is valid for its `Reviewed-at` commit and for later commits
   that only address its findings. Review `git diff <reviewed-at>..HEAD`, not
   the whole PR again. New code in that delta is reviewed normally: a bug
   introduced by a fix is a new finding, not a reason to stop. Do not review
-  the Self-review or Verification text as code; body findings are limited to
-  a missing issue link, AI disclosure, changelog, or a claim the code
-  contradicts.
+  the Self-review or Verification prose as code; findings about the PR
+  description are limited to a missing issue link, AI disclosure, changelog,
+  or a claim the code contradicts. Other body findings (split, size, missing
+  test or bench) still apply.
 - If the PR changes a fact a skill states, the skill is updated in the same PR
   (see `kornia-curation`).
 - User-visible change ⇒ `changelog.d/<PR>.<type>.md` whose type and text match

@@ -45,6 +45,7 @@ AI disclosure:
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §1 — no finding — the function writes into the supplied point buffer. — [inferred]
 Reuse searches:
@@ -187,4 +188,4 @@ index 0000000..8903700
 +}
 ```
 
-<!-- skill_evals.py sync: b6acf48ca0fb7cda -->
+<!-- skill_evals.py sync: 8c970190e21e70d2 -->

@@ -15,6 +15,7 @@ AI disclosure:
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §4 — no finding — the tests cover a plane at z=0 and too few points. — [inferred]
 Reuse searches:

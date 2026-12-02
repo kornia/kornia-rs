@@ -39,6 +39,7 @@ const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 const runValidator = new AsyncFunction("github", "context", "core", extractWorkflowScript(WORKFLOW_PATH));
 
 const REVIEWED_AT = "a".repeat(40);
+const PR_HEAD = "b".repeat(40);
 
 /**
  * Build a minimal PR body with a linked issue, AI disclosure, and Self-review.
@@ -62,16 +63,19 @@ function buildBody(selfReviewBody, { receipt = true } = {}) {
  * Run the extracted PR validation workflow script against mocked API responses.
  * Returns `{ accepted, failedMessage, comment }`.
  */
-async function validate(body, files, { ancestor = true } = {}) {
+async function validate(body, files, { status = "ahead", compareError = null } = {}) {
   let failedMessage = null;
   let comment = null;
   const github = {
     rest: {
       pulls: { listFiles() {} },
       repos: {
-        compareCommits: async () => ({
-          data: { status: ancestor ? "ahead" : "diverged" },
-        }),
+        compareCommits: async ({ base, head }) => {
+          assert.equal(base, REVIEWED_AT);
+          assert.equal(head, PR_HEAD);
+          if (compareError) throw new Error(compareError);
+          return { data: { status } };
+        },
       },
       issues: {
         get: async () => ({ data: { state: "open" } }),
@@ -89,7 +93,7 @@ async function validate(body, files, { ancestor = true } = {}) {
         number: 1,
         body,
         user: { login: "author" },
-        head: { sha: "b".repeat(40) },
+        head: { sha: PR_HEAD },
       },
     },
     repo: { owner: "kornia", repo: "kornia-rs" },
@@ -213,9 +217,18 @@ const WITH_REUSE_REVIEW = buildBody([
   assert.equal(missingReceiptRes.accepted, false, "missing Reviewed-at should fail");
   assert.match(missingReceiptRes.comment || "", /missing `Reviewed-at`/);
 
-  const diverged = await validate(NO_REUSE_REVIEW, docsFile, { ancestor: false });
-  assert.equal(diverged.accepted, false, "a non-ancestor Reviewed-at should fail");
-  assert.match(diverged.comment || "", /not an ancestor/);
+  for (const status of ["ahead", "identical"]) {
+    const res = await validate(NO_REUSE_REVIEW, docsFile, { status });
+    assert.equal(res.accepted, true, `Reviewed-at status=${status} should pass`);
+  }
+  for (const status of ["behind", "diverged"]) {
+    const res = await validate(NO_REUSE_REVIEW, docsFile, { status });
+    assert.equal(res.accepted, false, `Reviewed-at status=${status} should fail`);
+    assert.match(res.comment || "", /not an ancestor/);
+  }
+  const compareThrows = await validate(NO_REUSE_REVIEW, docsFile, { compareError: "boom" });
+  assert.equal(compareThrows.accepted, false, "a throwing compareCommits should fail");
+  assert.match(compareThrows.comment || "", /Could not verify/);
 
   // Follow-ups without an issue are a warning, not a failure.
   const followUpNoIssue = `${commentReview}\n\n## Follow-ups\n- make read_ply_binary stop at the declared count\n`;
@@ -227,6 +240,20 @@ const WITH_REUSE_REVIEW = buildBody([
   const followUpWithIssueRes = await validate(followUpWithIssue, docsFile);
   assert.equal(followUpWithIssueRes.accepted, true, "a follow-up with an issue should pass");
   assert.doesNotMatch(followUpWithIssueRes.comment || "", /Follow-ups need an issue link/);
+
+  for (const [label, section] of [
+    ["none", "none"],
+    ["empty", ""],
+  ]) {
+    const body = `${commentReview}\n\n## Follow-ups\n${section}\n`;
+    const res = await validate(body, docsFile);
+    assert.equal(res.accepted, true, `Follow-ups ${label} should pass`);
+    assert.doesNotMatch(
+      res.comment || "",
+      /Follow-ups need an issue link/,
+      `Follow-ups ${label} should not warn`,
+    );
+  }
 
   // Reuse searches block without a `$ ` command fails on a library source change.
   const rustFile = [{ filename: "crates/kornia-imgproc/src/example.rs", additions: 1, status: "modified" }];

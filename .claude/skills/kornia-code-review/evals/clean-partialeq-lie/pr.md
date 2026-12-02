@@ -24,6 +24,7 @@ Public API: `PartialEq` is a new trait impl on the four types. Bindings: not exp
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §0 — no finding — the diff adds the missing derive to four of the six types named in #728. The other two already derive it. — [inferred]
 §0b — no finding — the existing SO2 and SE2 types use derived equality. — [measured]

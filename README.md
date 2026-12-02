@@ -536,7 +536,8 @@ works without the project's rules.
 2. Before opening the PR run the local checks for your change (`pixi run pr-check` for Rust, or `pixi run skills-check` for docs/skills-only; see `kornia-workflow`), then have the agent self-review
    in a fresh session, or in a subagent with no authoring context (not a fork):
    "self-review my diff with `.claude/skills/kornia-code-review` for issue #<n>".
-   Fix what it finds and paste its final output in the PR's **Self-review** section.
+   Fix in-scope findings, file an issue for an out-of-scope one, and paste the
+   output (including `Reviewed-at: <sha>`) in the PR's **Self-review** section.
 3. Fill in the AI disclosure (agent + version, model, effort, skills applied,
    human vs AI part).
 4. User-visible change: add `changelog.d/<PR>.<type>.md`.

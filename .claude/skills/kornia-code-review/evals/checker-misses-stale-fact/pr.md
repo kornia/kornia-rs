@@ -15,6 +15,7 @@ AI disclosure:
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §4b — no finding — the checker printed “skills OK” with the retained probes. — [measured]
 Skill gaps: none

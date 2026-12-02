@@ -58,6 +58,7 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 395 filtered out; fi
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §0 — no finding — #1163 names both panic sites. The zero-size tests and the empty-output rustdoc cover those sites. — [inferred]
 §0b — no finding — the row helpers in the search below handle zero-length buffers. — [measured]
@@ -305,4 +306,4 @@ new file mode 100644
 +For images with zero width or height, `DistanceTransformExecutor::execute` returns an empty image of the same size and `compute_histogram` leaves the histogram unchanged.
 ```
 
-<!-- skill_evals.py sync: 5131df640ae1bf7d -->
+<!-- skill_evals.py sync: 31e87995573966a8 -->

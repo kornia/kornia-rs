@@ -16,6 +16,7 @@ test result: ok.
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §4 — no finding — the default-feature test output above reports “test result: ok.” — [measured]
 Reuse searches:

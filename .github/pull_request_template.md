@@ -26,7 +26,7 @@ tell your agent: "in a fresh session, self-review my diff with
 .claude/skills/kornia-code-review for issue #<n>",
 fix in-scope findings, file an issue for an out-of-scope one, and paste the
 output here. The PR check fails while this section has no verdict or
-`Reviewed-at` is not an ancestor of the PR head. -->
+`Reviewed-at` is missing or not an ancestor of the PR head. -->
 ```text
 Reviewed-at: <full commit sha>
 Verdict:

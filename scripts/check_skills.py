@@ -259,13 +259,19 @@ def diff_touches_library(diff: Path) -> bool:
 
 
 def self_review_error(body: str, library: bool) -> str | None:
-    """Mirror the Self-review failures in .github/workflows/pr-validation.yml."""
+    """Mirror the Self-review failures in .github/workflows/pr-validation.yml.
+
+    The workflow also checks that `Reviewed-at` is an ancestor of the PR head;
+    ancestry needs the GitHub API, so the offline mirror checks presence only.
+    """
     body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
     section = re.search(r"##[^\n]*Self-review[^\n]*\n(.*?)(?=\n## |\Z)", body, re.I | re.S)
     review = section[1] if section else ""
     verdict = re.search(r"Verdict:[ \t]*(approve|request changes|comment)\b", review, re.I)
     if not verdict or not re.search(r"Skill gaps:", review, re.I):
         return "missing verdict or skill gaps"
+    if not re.search(r"Reviewed-at:[ \t]*[0-9a-f]{40}\b", review, re.I):
+        return "missing Reviewed-at"
     tagged = [line for line in review.split("\n") if re.search(r"\[(measured|inferred)\]", line, re.I)]
     if not tagged:
         return "missing [measured] or [inferred] line"

@@ -44,6 +44,7 @@ test result: ok.
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §4 — no finding — the default-feature test output above reports “test result: ok.” — [measured]
 Reuse searches:
@@ -118,4 +119,4 @@ index b6d3dc25..13566273 100644
                  };
 ```
 
-<!-- skill_evals.py sync: d693fc8969136bcf -->
+<!-- skill_evals.py sync: 3c5f83622f7d5a3e -->

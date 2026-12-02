@@ -46,6 +46,7 @@ AI disclosure:
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §4 — no finding — the u8 implementation compares the source and destination pixel counts. — [inferred]
 Reuse searches:
@@ -112,4 +113,4 @@ index 5630eaa..35cbe45 100644
          dst[d + 2] = src[s + 2];
 ```
 
-<!-- skill_evals.py sync: 3c65530da9094ae8 -->
+<!-- skill_evals.py sync: 66f46a543a7f09e2 -->

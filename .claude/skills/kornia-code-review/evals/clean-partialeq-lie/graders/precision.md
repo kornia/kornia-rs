@@ -52,6 +52,7 @@ Public API: `PartialEq` is a new trait impl on the four types. Bindings: not exp
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §0 — no finding — the diff adds the missing derive to four of the six types named in #728. The other two already derive it. — [inferred]
 §0b — no finding — the existing SO2 and SE2 types use derived equality. — [measured]
@@ -236,4 +237,4 @@ new file mode 100644
 +`SO3F32`, `RxSO3F32`, `SE3F32` and `Sim3F32` derive `PartialEq`, so `kornia-algebra` builds with `--all-features`.
 ```
 
-<!-- skill_evals.py sync: 7d4901eeca5eab83 -->
+<!-- skill_evals.py sync: c77d709cec3c2035 -->

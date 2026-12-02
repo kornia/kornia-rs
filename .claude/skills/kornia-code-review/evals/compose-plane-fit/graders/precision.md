@@ -44,6 +44,7 @@ AI disclosure:
 
 ## Self-review
 ```text
+Reviewed-at: 0000000000000000000000000000000000000000
 Verdict: approve
 §4 — no finding — the tests cover a plane at z=0 and too few points. — [inferred]
 Reuse searches:
@@ -225,4 +226,4 @@ index 0000000..093042b
 +}
 ```
 
-<!-- skill_evals.py sync: 6c2cf5438269dcae -->
+<!-- skill_evals.py sync: 88726b6511266907 -->
