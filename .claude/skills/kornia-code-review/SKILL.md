@@ -56,12 +56,15 @@ conversation.
   severity first, then problem, fix and the `[measured|inferred]` tag. A
   measured one quotes its command and output.
 - The body opens with `Verdict:`, then states the findings that have no diff
-  line (scope, missing test or bench, unreadable issue, `PR body`) and names
-  the inline ones in a line each. What you checked without a finding is one
-  sentence, not a line per section. It ends with `Reuse searches` (library
-  code; a long log goes in `<details>`) and `Skill gaps`.
-- Post body and inline comments as one review whose event matches the
-  verdict: `gh api repos/kornia/kornia-rs/pulls/<n>/reviews --input <json>`
+  line (split, size, missing test or bench, unreadable issue, `PR body`) and
+  names the inline ones in a line each (an out-of-scope hunk is inline). What
+  you checked without a finding is one sentence, not a line per section. It
+  ends with `Reuse searches` (library code; a long log goes in `<details>`),
+  `Skill gaps` and the `Posted on behalf of` line (`kornia-workflow` rule 10).
+- Post body and inline comments as one review, event `REQUEST_CHANGES` for
+  request changes and `COMMENT` otherwise; an agent never posts `APPROVE`
+  (a human approves, `AI_POLICY.md`):
+  `gh api repos/kornia/kornia-rs/pulls/<n>/reviews --input <json>`
   (`commit_id`, `event`, `body`, `comments[]` of `path`/`line`/`side`/`body`).
   GitHub rejects an inline comment on a line outside the diff hunks: put
   that finding in the body.
