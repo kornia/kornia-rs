@@ -90,6 +90,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`read_ply` skips unknown scalar properties, so OpenSplat's `f_dc_*` colors are
+not decoded; use `read_ply_binary` with `PlyType::OpenSplat` for those files.
+
 ## 🧩 Modules
 
 *   **`io`**: Input/Output for 3D file formats.

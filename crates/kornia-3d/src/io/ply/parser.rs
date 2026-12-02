@@ -14,6 +14,13 @@ const INITIAL_CAPACITY: usize = 1 << 20;
 /// Largest binary vertex record, to bound the per-vertex buffer.
 const MAX_VERTEX_BYTES: usize = 4096;
 
+/// Largest header line, to bound the text buffer.
+const MAX_HEADER_LINE: usize = 4096;
+
+/// Largest ASCII vertex row. Wider than the binary record cap so a row with
+/// many `double` properties still fits.
+const MAX_ASCII_ROW: usize = 64 * 1024;
+
 /// PLY scalar types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScalarType {
@@ -79,12 +86,21 @@ impl ScalarType {
         }
     }
 
-    /// Parse one ASCII value.
+    /// Parse one ASCII value at its declared width, then widen to `f64`.
+    ///
+    /// Parsing at the declared width rejects out-of-range integers (e.g. `256`
+    /// for `uchar`) and rounds `float` values exactly as the binary decoder
+    /// does.
     fn parse_ascii(self, token: &str) -> Option<f64> {
         match self {
-            Self::I8 | Self::I16 | Self::I32 => token.parse::<i64>().ok().map(|v| v as f64),
-            Self::U8 | Self::U16 | Self::U32 => token.parse::<u64>().ok().map(|v| v as f64),
-            Self::F32 | Self::F64 => token.parse::<f64>().ok(),
+            Self::I8 => token.parse::<i8>().ok().map(f64::from),
+            Self::U8 => token.parse::<u8>().ok().map(f64::from),
+            Self::I16 => token.parse::<i16>().ok().map(f64::from),
+            Self::U16 => token.parse::<u16>().ok().map(f64::from),
+            Self::I32 => token.parse::<i32>().ok().map(f64::from),
+            Self::U32 => token.parse::<u32>().ok().map(f64::from),
+            Self::F32 => token.parse::<f32>().ok().map(f64::from),
+            Self::F64 => token.parse::<f64>().ok(),
         }
     }
 }
@@ -143,23 +159,73 @@ fn property_index(properties: &[Property], names: &[&str]) -> Option<usize> {
         .position(|property| names.contains(&property.name.as_str()))
 }
 
+/// Read one line into `line`, up to `max` bytes including the newline.
+///
+/// Returns `Ok(false)` at EOF with no bytes read. A longer line returns
+/// [`ErrorKind::InvalidData`], so an unterminated line cannot grow the buffer
+/// without bound.
+fn read_line_bounded(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    max: usize,
+) -> std::io::Result<bool> {
+    line.clear();
+    let mut read = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(read > 0);
+        }
+        let (chunk, done) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(index) => (&available[..=index], true),
+            None => (available, false),
+        };
+        if read + chunk.len() > max {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "PLY line exceeds the size limit",
+            ));
+        }
+        let text = std::str::from_utf8(chunk)
+            .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))?;
+        line.push_str(text);
+        let consumed = chunk.len();
+        reader.consume(consumed);
+        read += consumed;
+        if done {
+            return Ok(true);
+        }
+    }
+}
+
+/// Map an over-long header line to [`PlyError::MalformedHeader`].
+fn header_line_error(error: std::io::Error) -> PlyError {
+    if error.kind() == ErrorKind::InvalidData {
+        PlyError::MalformedHeader
+    } else {
+        PlyError::Io(error)
+    }
+}
+
 /// Read and validate the header, up to `end_header`.
 fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
     let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 || line.trim() != "ply" {
+    if !read_line_bounded(reader, &mut line, MAX_HEADER_LINE).map_err(header_line_error)?
+        || line.trim() != "ply"
+    {
         return Err(PlyError::MalformedHeader);
     }
 
     let mut format = None;
     let mut vertex_count = None;
-    let mut properties = Vec::new();
+    let mut properties: Vec<Property> = Vec::new();
     let mut vertex_bytes = 0usize;
     let mut current_element: Option<String> = None;
     let mut elements_seen = 0usize;
+    let mut populated_element_before_vertex = false;
 
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if !read_line_bounded(reader, &mut line, MAX_HEADER_LINE).map_err(header_line_error)? {
             return Err(PlyError::MalformedHeader);
         }
         let line = line.trim();
@@ -210,10 +276,14 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
                     if vertex_count.is_some() {
                         return Err(PlyError::MalformedHeader);
                     }
-                    if elements_seen != 0 {
+                    if populated_element_before_vertex {
                         return Err(PlyError::VertexNotFirst);
                     }
                     vertex_count = Some(count);
+                } else if vertex_count.is_none() && count > 0 {
+                    // A zero-count element has no records to skip, so it may
+                    // precede the vertex element; a populated one may not.
+                    populated_element_before_vertex = true;
                 }
                 current_element = Some(name.to_owned());
                 elements_seen += 1;
@@ -251,7 +321,9 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
                 let ty = ScalarType::from_name(type_or_list)
                     .ok_or_else(|| PlyError::UnsupportedType(type_or_list.to_owned()))?;
                 let name = tokens.next().ok_or(PlyError::MalformedHeader)?;
-                if tokens.next().is_some() {
+                if tokens.next().is_some()
+                    || properties.iter().any(|property| property.name == name)
+                {
                     return Err(PlyError::MalformedHeader);
                 }
                 vertex_bytes = vertex_bytes
@@ -364,9 +436,13 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
     let mut line = String::new();
 
     for index in 0..header.vertex_count {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            return Err(PlyError::MalformedVertex { index });
+        match read_line_bounded(reader, &mut line, MAX_ASCII_ROW) {
+            Ok(true) => {}
+            Ok(false) => return Err(PlyError::MalformedVertex { index }),
+            Err(error) if error.kind() == ErrorKind::InvalidData => {
+                return Err(PlyError::MalformedVertex { index });
+            }
+            Err(error) => return Err(PlyError::Io(error)),
         }
         values.clear();
         let mut tokens = line.split_whitespace();
@@ -409,11 +485,17 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 /// properties are required, in any order; colors are read when `red`, `green`
 /// and `blue` (or `r`, `g`, `b`) are all present, and normals when `nx`, `ny`
 /// and `nz` (or `normal_x`, `normal_y`, `normal_z`) are all present. Other
-/// vertex properties are skipped. Exactly the declared number of vertices is
-/// read; any trailing elements (such as faces) are ignored.
+/// scalar vertex properties are skipped; a list property in the vertex element
+/// is rejected. Exactly the declared number of vertices is read; any trailing
+/// elements (such as faces) are ignored.
 ///
 /// Colors are returned as `u8`: numeric values are rounded and clamped to
-/// `0..=255`, so float color properties are expected in that range.
+/// `0..=255`, so float color properties are expected in that range. This
+/// function does not decode OpenSplat's `f_dc_*` color properties; use
+/// [`read_ply_binary`] with [`PlyType::OpenSplat`] for those files.
+///
+/// Coordinates and normals are returned in the file's own coordinate
+/// convention and units; no axis, handedness or scale conversion is applied.
 ///
 /// # Arguments
 ///
@@ -427,10 +509,10 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 /// # Errors
 ///
 /// * [`PlyError::MalformedHeader`] if the magic, `format`, `element` or
-///   `property` lines are missing, duplicated or malformed; if `end_header`
-///   is missing; if the format version is not 1.0; if the vertex element is
-///   missing or declares more than 50 million vertices; or if a vertex record
-///   would exceed 4096 bytes.
+///   `property` lines are missing, duplicated or malformed; if a header line
+///   exceeds 4096 bytes; if `end_header` is missing; if the format version is
+///   not 1.0; if the vertex element is missing or declares more than 50
+///   million vertices; or if a vertex record would exceed 4096 bytes.
 /// * [`PlyError::VertexNotFirst`] if another element precedes `vertex`.
 /// * [`PlyError::UnsupportedFormat`] if the file is not ASCII or binary
 ///   little-endian.
@@ -438,8 +520,10 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 /// * [`PlyError::UnsupportedProperty`] if the vertex element uses a list
 ///   property.
 /// * [`PlyError::MissingProperty`] if `x`, `y` or `z` is not declared.
-/// * [`PlyError::MalformedVertex`] if a vertex record is truncated or has the
-///   wrong number of ASCII values.
+/// * [`PlyError::MalformedVertex`] if a vertex record is truncated, has the
+///   wrong number of ASCII values, exceeds the 64 KiB ASCII row limit, or
+///   contains a value that cannot be parsed as its declared type (including an
+///   out-of-range integer).
 /// * [`PlyError::Io`] if the file cannot be read.
 ///
 /// # Example
@@ -497,7 +581,7 @@ pub fn read_ply_binary(path: impl AsRef<Path>, property: PlyType) -> Result<Poin
     let mut header = String::new();
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        if !read_line_bounded(&mut reader, &mut line, MAX_HEADER_LINE).map_err(header_line_error)? {
             // EOF before `end_header`: previously this looped forever.
             return Err(PlyError::MalformedHeader);
         }
@@ -765,7 +849,26 @@ mod tests {
         for value in [1.0f32, 2.0, 3.0] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
-        bytes.extend_from_slice(&[3, 0, 0, 0, 0]); // one triangle, ignored
+        bytes.push(3); // one triangle: count + three i32 indices
+        for index in 0..3i32 {
+            bytes.extend_from_slice(&index.to_le_bytes());
+        }
+        std::fs::write(&path, &bytes)?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_ignores_a_truncated_trailing_element() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("truncated_face.ply");
+        let mut bytes = b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n".to_vec();
+        for value in [1.0f32, 2.0, 3.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[3, 0, 0]); // truncated face record
         std::fs::write(&path, &bytes)?;
 
         let cloud = read_ply(&path)?;
@@ -862,18 +965,110 @@ mod tests {
     }
 
     #[test]
-    fn read_header_rejects_vertex_after_another_element() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn read_ply_reads_after_a_zero_count_element() -> Result<(), Box<dyn std::error::Error>> {
+        // A zero-count element has no records to skip, so it may precede the
+        // vertex element.
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("order.ply");
+        let path = dir.path().join("order_zero.ply");
         std::fs::write(
             &path,
-            "ply\nformat ascii 1.0\nelement face 0\nproperty list uchar int vertex_indices\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+            "ply\nformat ascii 1.0\nelement face 0\nproperty list uchar int vertex_indices\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n1 2 3\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_header_rejects_vertex_after_a_populated_element(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("order_populated.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement face 1\nproperty list uchar int vertex_indices\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
         )?;
 
         let result = read_ply(&path);
         assert!(
             matches!(result, Err(PlyError::VertexNotFirst)),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_duplicate_vertex_property_names() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("duplicate_property.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float x\nproperty float y\nproperty float z\nend_header\n1 99 2 3\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MalformedHeader)),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_out_of_range_integer_in_ignored_property(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("uchar_range.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nproperty uchar alpha\nend_header\n1 2 3 256\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MalformedVertex { index: 0 })),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_an_over_long_header_line() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("long_header.ply");
+        let comment = "a".repeat(MAX_HEADER_LINE);
+        std::fs::write(
+            &path,
+            format!(
+                "ply\nformat ascii 1.0\ncomment {comment}\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n"
+            ),
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MalformedHeader)),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_an_over_long_ascii_row() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("long_row.ply");
+        let row = "1".repeat(MAX_ASCII_ROW + 1);
+        std::fs::write(
+            &path,
+            format!(
+                "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n{row}\n"
+            ),
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MalformedVertex { index: 0 })),
             "got {result:?}"
         );
         Ok(())
@@ -1030,6 +1225,19 @@ mod tests {
         }
         assert_eq!(ScalarType::I32.parse_ascii("1.5"), None);
         assert_eq!(ScalarType::U8.parse_ascii("-1"), None);
+
+        // Declared-width validation.
+        assert_eq!(ScalarType::U8.parse_ascii("255"), Some(255.0));
+        assert_eq!(ScalarType::U8.parse_ascii("256"), None);
+        assert_eq!(ScalarType::I8.parse_ascii("127"), Some(127.0));
+        assert_eq!(ScalarType::I8.parse_ascii("128"), None);
+        assert_eq!(ScalarType::I8.parse_ascii("-128"), Some(-128.0));
+        assert_eq!(ScalarType::I8.parse_ascii("-129"), None);
+        assert_eq!(ScalarType::U16.parse_ascii("65535"), Some(65535.0));
+        assert_eq!(ScalarType::U16.parse_ascii("65536"), None);
+        // `float` rounds like the binary decoder; `double` keeps its precision.
+        assert_eq!(ScalarType::F32.parse_ascii("16777217"), Some(16777216.0));
+        assert_eq!(ScalarType::F64.parse_ascii("16777217"), Some(16777217.0));
     }
 
     #[test]

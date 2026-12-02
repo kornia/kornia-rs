@@ -22,7 +22,7 @@ pub enum PlyError {
     #[error("Unsupported PLY property")]
     UnsupportedProperty,
 
-    /// The PLY header is incomplete or malformed.
+    /// The PLY header is incomplete, malformed, or has an over-long line.
     #[error("Malformed PLY header")]
     MalformedHeader,
 
@@ -42,7 +42,8 @@ pub enum PlyError {
     #[error("PLY header is missing the `{0}` property")]
     MissingProperty(&'static str),
 
-    /// A vertex record is truncated or has the wrong number of values.
+    /// A vertex record is truncated, has the wrong number of values, or
+    /// contains a value that cannot be parsed as its declared type.
     #[error("malformed PLY vertex {index}")]
     MalformedVertex {
         /// Zero-based index of the offending vertex.
