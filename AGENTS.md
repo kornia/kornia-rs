@@ -82,7 +82,7 @@ kornia-cpp/         ← C++ bindings
 
 | Crate | Re-exported as | Purpose |
 |---|---|---|
-| `kornia` | umbrella crate | Re-exports core library modules |
+| `kornia` | — | Umbrella crate; re-exports core library modules |
 | `kornia-tensor` | `kornia::tensor` | N-dimensional tensor type |
 | `kornia-tensor-ops` | `kornia::tensor_ops` | Tensor operations |
 | `kornia-image` | `kornia::image` | Image type built on tensors (`Image<T, C>`) |
@@ -104,7 +104,6 @@ kornia-cpp/         ← C++ bindings
 | `gstreamer` | GStreamer video | — |
 | `v4l` | Video4Linux camera | Requires `clang` |
 | `cuda` | CUDA for VLM + kornia-3d (stereo rectifier, via imgproc remap; depth projector) | In a checkout, `cargo run -p kornia-oxide-kernels --example build_ptx` builds the cuda-oxide PTX; without it the build warns and those kernels run their NVRTC fallback (`docs/cuda-oxide.md`) |
-| `opencv_bench` | OpenCV comparison benchmarks in `kornia-imgproc` | Enabled explicitly for those benchmarks. CI lint runs without it. |
 | `ci` | All CI-compatible features | Excludes `cuda` |
 | `serde`, `bincode`, `arrow` | Serialization formats | — |
 
