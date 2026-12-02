@@ -1,0 +1,1 @@
+`kornia_3d::pgo::pose_graph_optimize` uses analytic SE(3) Jacobians and a sparse Cholesky LM in `f64`, supports a full 6×6 square-root information and a Cauchy kernel per edge, and returns `initial_cost` and `final_cost` in `PgoResult`.
