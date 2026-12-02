@@ -285,7 +285,7 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
    pixi run pr-check     # Rust changes: skills + fmt-check + clippy + check + tests
    pixi run skills-check # Docs/skills-only changes (+ python3 scripts/test_check_skills.py if checker changed)
    ```
-   Then run the `kornia-code-review` skill on your diff (`git diff main...HEAD`) in a fresh session or a subagent with no authoring context (not a fork) and paste its output in the PR's **Self-review** section (required: the PR check fails without it). Reviewers may ask you about specific lines.
+   Then run the `kornia-code-review` skill on your diff (`git diff main...HEAD`) in a fresh session or a subagent with no authoring context (not a fork) and paste its output (including `Reviewed-at: <sha>`) in the PR's **Self-review** section (required: the PR check fails without it). Fix in-scope findings; an out-of-scope finding needs an issue and a `Follow-ups` line, not a new review round. Reviewers may ask you about specific lines.
 
 3. **Add a Changelog Fragment**: For a user-visible change, add `changelog.d/<PR>.<type>.md` (`breaking`, `added`, `perf`, `fixed`) as described in [`changelog.d/README.md`](changelog.d/README.md). Do not edit `CHANGELOG.md`; releases assemble it. Internal-only PRs say so and get the `no-changelog` label.
 

@@ -30,10 +30,13 @@ and a grep of `crates/kornia-io/src/v4l/` (Linux only).
 
 Then self-review: run `kornia-code-review` in a fresh session or
 a subagent with no authoring context (not a fork) on
-`git diff main...HEAD`, fix what it finds, and paste its final output (with
-`Verdict:` and `Skill gaps:`) in the PR's **Self-review** section;
-`pr-validation.yml` fails while it is empty.
-Be ready to explain any line when a reviewer asks.
+`git diff main...HEAD`, fix in-scope findings, and paste its output (with
+`Reviewed-at:`, `Verdict:` and `Skill gaps:`) in the PR's **Self-review**
+section. Out-of-scope findings need an issue and a `Follow-ups` line; the
+review stays valid for later commits that only address its findings.
+`pr-validation.yml` fails while the Self-review is empty or `Reviewed-at` is
+not an ancestor of the PR head. Be ready to explain any line when a reviewer
+asks.
 
 Commands:
 

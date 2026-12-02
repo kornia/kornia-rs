@@ -38,15 +38,18 @@ function extractWorkflowScript(workflowPath) {
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 const runValidator = new AsyncFunction("github", "context", "core", extractWorkflowScript(WORKFLOW_PATH));
 
+const REVIEWED_AT = "a".repeat(40);
+
 /**
  * Build a minimal PR body with a linked issue, AI disclosure, and Self-review.
  */
-function buildBody(selfReviewBody) {
+function buildBody(selfReviewBody, { receipt = true } = {}) {
   return [
     "## Related issue",
     "Refs #1471",
     "",
     "## Self-review (required)",
+    ...(receipt ? [`Reviewed-at: ${REVIEWED_AT}`] : []),
     selfReviewBody,
     "",
     "## AI usage disclosure",
@@ -59,12 +62,17 @@ function buildBody(selfReviewBody) {
  * Run the extracted PR validation workflow script against mocked API responses.
  * Returns `{ accepted, failedMessage, comment }`.
  */
-async function validate(body, files) {
+async function validate(body, files, { ancestor = true } = {}) {
   let failedMessage = null;
   let comment = null;
   const github = {
     rest: {
       pulls: { listFiles() {} },
+      repos: {
+        compareCommits: async () => ({
+          data: { status: ancestor ? "ahead" : "diverged" },
+        }),
+      },
       issues: {
         get: async () => ({ data: { state: "open" } }),
         listComments: async () => ({ data: [] }),
@@ -76,7 +84,14 @@ async function validate(body, files) {
     paginate: async () => files,
   };
   const context = {
-    payload: { pull_request: { number: 1, body, user: { login: "author" } } },
+    payload: {
+      pull_request: {
+        number: 1,
+        body,
+        user: { login: "author" },
+        head: { sha: "b".repeat(40) },
+      },
+    },
     repo: { owner: "kornia", repo: "kornia-rs" },
   };
   await runValidator(github, context, {
@@ -176,6 +191,42 @@ const WITH_REUSE_REVIEW = buildBody([
     assert.equal(res.accepted, false, `Expected failure for ${label}`);
     assert.match(res.comment || "", expectedPattern, `Expected ${expectedPattern} for ${label}, got: ${res.comment}`);
   }
+
+  // A review receipt is required and must be an ancestor of the PR head.
+  const commentReview = buildBody([
+    "Verdict: comment",
+    "foo.rs:1 — minor — wording — fix — [inferred]",
+    "Skill gaps: none",
+  ].join("\n"));
+  assert.equal(
+    (await validate(commentReview, docsFile)).accepted,
+    true,
+    "a comment verdict with only minors should pass",
+  );
+
+  const missingReceipt = buildBody([
+    "Verdict: approve",
+    "§0 — no finding — checked — [inferred]",
+    "Skill gaps: none",
+  ].join("\n"), { receipt: false });
+  const missingReceiptRes = await validate(missingReceipt, docsFile);
+  assert.equal(missingReceiptRes.accepted, false, "missing Reviewed-at should fail");
+  assert.match(missingReceiptRes.comment || "", /missing `Reviewed-at`/);
+
+  const diverged = await validate(NO_REUSE_REVIEW, docsFile, { ancestor: false });
+  assert.equal(diverged.accepted, false, "a non-ancestor Reviewed-at should fail");
+  assert.match(diverged.comment || "", /not an ancestor/);
+
+  // Follow-ups without an issue are a warning, not a failure.
+  const followUpNoIssue = `${commentReview}\n\n## Follow-ups\n- make read_ply_binary stop at the declared count\n`;
+  const followUpNoIssueRes = await validate(followUpNoIssue, docsFile);
+  assert.equal(followUpNoIssueRes.accepted, true, "a follow-up without an issue should not fail");
+  assert.match(followUpNoIssueRes.comment || "", /Follow-ups need an issue link/);
+
+  const followUpWithIssue = `${commentReview}\n\n## Follow-ups\n- #123 — make read_ply_binary stop at the declared count\n`;
+  const followUpWithIssueRes = await validate(followUpWithIssue, docsFile);
+  assert.equal(followUpWithIssueRes.accepted, true, "a follow-up with an issue should pass");
+  assert.doesNotMatch(followUpWithIssueRes.comment || "", /Follow-ups need an issue link/);
 
   // Reuse searches block without a `$ ` command fails on a library source change.
   const rustFile = [{ filename: "crates/kornia-imgproc/src/example.rs", additions: 1, status: "modified" }];

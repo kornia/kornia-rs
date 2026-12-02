@@ -13,8 +13,8 @@ Two uses, same procedure:
   read itself) and this skill — never in the authoring session, which grades
   reasoning it has already committed to (the eval harness runs reviewers fresh
   and is run with a different judge model, for the same reason; see
-  `evals/README.md`). Fix what it finds, and paste the final output in the
-  PR's **Self-review** section.
+  `evals/README.md`). Fix in-scope findings, file an issue for an out-of-scope
+  one, and paste the final output in the PR's **Self-review** section.
 - **Review** of someone else's PR. A maintainer starts from the author's
   self-review: checks its findings against the diff, then runs this skill
   where the self-review looks thin, and records what it missed (section 7).
@@ -33,6 +33,7 @@ where the review goes.
 `pr-validation.yml` parses:
 
 ```
+Reviewed-at: <full commit sha>
 Verdict: approve | request changes | comment
 <findings, blocking first>
 Reuse searches: <section 0b search log; library-code PRs only>
@@ -40,7 +41,7 @@ Skill gaps: <section 7>
 ```
 
 Every finding, scope findings included, is one line:
-`path:line — severity — problem — fix — [measured|inferred]`.
+`path:line — severity — problem — fix — <fix-now|follow-up: #N|accept: reason> — [measured|inferred]`.
 An applicable section with no finding still gets one line saying what was
 checked: `§<n> — no finding — <what you checked> — [measured|inferred]`.
 `pr-validation.yml` fails a Self-review with no tagged line, with a
@@ -81,6 +82,12 @@ Both formats:
   that raises it says; never lower one because other blockers already decide
   the verdict. One problem per finding: never merge findings of different
   severities into one.
+- Disposition: mark each finding `fix-now` (in scope: the issue the PR closes
+  and the code, tests or docs it already changes), `follow-up: #123` (out of
+  scope: another crate or module, a public API change, a new dependency, a
+  refactor or design work; the issue is required), or `accept: reason` (a nit
+  where the code is already consistent). A follow-up without an issue is not a
+  follow-up: fix it now or accept it with a reason.
 - Always blocking: no linked issue or an unreadable one, an out-of-scope
   hunk, a needed split, a missing Self-review. A finding whose fix is "split it out", "drop the
   hunk" or "move it to its own PR" is one of these, so it is blocking.
@@ -315,8 +322,16 @@ were already policy.
   "reads as" AI-written.
 - AI disclosure filled with agent + version, model, effort and skills applied
   (see `kornia-workflow`). Verification section quotes real commands and
-  output from the PR head (re-run after each commit that touches what they
-  test); nothing claimed as checked that was not run.
+  output from `Reviewed-at` or a later commit; re-run only when the code since
+  `Reviewed-at` changes what they test. Updating counts is not a reason for
+  another review.
+- A self-review is valid for its `Reviewed-at` commit and for later commits
+  that only address its findings. Review `git diff <reviewed-at>..HEAD`, not
+  the whole PR again. New code in that delta is reviewed normally: a bug
+  introduced by a fix is a new finding, not a reason to stop. Do not review
+  the Self-review or Verification text as code; body findings are limited to
+  a missing issue link, AI disclosure, changelog, or a claim the code
+  contradicts.
 - If the PR changes a fact a skill states, the skill is updated in the same PR
   (see `kornia-curation`).
 - User-visible change ⇒ `changelog.d/<PR>.<type>.md` whose type and text match

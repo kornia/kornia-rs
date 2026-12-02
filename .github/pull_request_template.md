@@ -24,15 +24,21 @@ $ pixi run pr-check  # or pixi run skills-check for docs/skills-only changes; se
 in a fresh session, or in a subagent with no authoring context (not a fork), e.g.
 tell your agent: "in a fresh session, self-review my diff with
 .claude/skills/kornia-code-review for issue #<n>",
-fix what it finds, and paste its final output here. The PR check fails while this
-section has no verdict. -->
+fix in-scope findings, file an issue for an out-of-scope one, and paste the
+output here. The PR check fails while this section has no verdict or
+`Reviewed-at` is not an ancestor of the PR head. -->
 ```text
+Reviewed-at: <full commit sha>
 Verdict:
 
 Reuse searches: (library code only)
 
 Skill gaps:
 ```
+
+## Follow-ups
+
+<!-- Out-of-scope findings only: `- #123 — one-line reason`. Write "none" if empty. -->
 
 ## AI usage disclosure
 
