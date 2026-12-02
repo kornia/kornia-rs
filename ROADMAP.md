@@ -34,7 +34,7 @@ and other kornia projects need live here, once, for every kornia user.
 
 ## Lanes
 
-Each lane links its open issues. The `crate:*` labels give the area inside a lane.
+Each lane links its open issues. The `crate: <name>` labels give the area inside a lane.
 
 - **Geometry** ([open](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue+is%3Aopen+label%3Alane%3Ageometry)).
   `kornia-3d`, `kornia-algebra`, `kornia-calib`, `kornia-apriltag`, `kornia-bow`: poses,
@@ -57,7 +57,7 @@ Each lane links its open issues. The `crate:*` labels give the area inside a lan
 
 - **Issue first.** Every PR links an issue opened before the work. New roadmap work uses the
   **Roadmap item** issue form.
-- **Issues hold the state.** An issue has one `lane:*`, one `status:*` and one `size:*` label.
+- **Issues hold the state.** Once sorted, an issue has one `lane:*`, one `status:*` and one `size:*` label.
   Dependencies are native GitHub "blocked by" links, also across repositories.
 - **A reference and numbers.** The PR names the library or paper it follows, the contract it
   meets, and criterion numbers for performance changes.

@@ -34,7 +34,7 @@ body:
     id: reference
     attributes:
       label: Library reference
-      description: The library, paper or crate this follows, and the contract it meets (bit-exact, byte-exact, or a stated tolerance). Required by AI_POLICY.md.
+      description: The library, paper or crate this follows, and the contract it meets (bit-exact, byte-exact, or a stated tolerance). Required by CONTRIBUTING.md (PR requirements).
       placeholder: "OpenCV 5.1 cv::... ; contract: within 1 ULP of the f64 reference"
     validations:
       required: true
@@ -81,6 +81,7 @@ body:
       label: Crate
       multiple: true
       options:
+        - kornia
         - kornia-3d
         - kornia-algebra
         - kornia-apriltag

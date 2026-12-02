@@ -16,7 +16,7 @@ This project is part of the Kornia ecosystem. Join the community on [Discord](ht
     - **No ghost or redundant comments**: Comments describe code that exists and say why, not what (not "This function returns the input image").
     - **Error handling**: No `unwrap()` or `expect()` in library code (outside tests or where explicitly documented); use `Result<T, E>`.
 
-- **Inactive PRs**: After 15 days without activity a PR gets the `stale` label. It is never closed automatically.
+- **Inactive PRs**: After 15 days without activity a PR gets the `stale` label (draft PRs are exempt). It is never closed automatically.
 
 - **Transparency**: All discussions must be public.
 
@@ -60,7 +60,7 @@ gh issue list --repo kornia/kornia-rs --search "is:open label:lane:imgproc label
 ```
 
 - `lane:*`: the roadmap lane (geometry, imgproc, io-bindings, gpu-ml, infra, upstream).
-  `crate:*` gives the area.
+  `crate: <name>` gives the area.
 - `status:ready`: sorted by a maintainer; can be claimed once nothing blocks it.
 - `status:blocked`: waits on the issues in its "blocked by" links (`is:blocked` in search).
 - `status:in-progress`: claimed, with a draft PR open or coming.
@@ -85,7 +85,7 @@ New roadmap work uses the **Roadmap item** issue form. Record dependencies as na
   with the AI disclosure, and a `changelog.d/` fragment or the `no-changelog` label.
 - Performance changes carry before and after criterion numbers; name the reference and its
   contract (bit-exact, byte-exact or a tolerance) with a test.
-- The `stale` label marks a quiet PR; it never closes it.
+- The `stale` label marks a quiet PR (drafts are exempt); it never closes it.
 
 ### Stop and ask
 
@@ -95,7 +95,8 @@ Comment on the issue and wait for a maintainer before you:
 - add a dependency;
 - decide a `status:needs-data` question, or anything the issue marks as open;
 - need hardware you cannot run (CUDA GPU, Jetson): say what you could not verify;
-- change skills, CI workflows or release automation;
+- change skills, CI workflows or release automation beyond what `kornia-curation` requires
+  for your change;
 - do anything outside the issue's scope. Open a new issue for it instead.
 
 # Developing kornia-rs
@@ -387,7 +388,7 @@ The automated PR validation checks that an issue is linked and that the Self-rev
 - For first time contributors, provide proof of local test execution in the PR description
 - Meet the PR requirements in [Policies and Guidelines](#policies-and-guidelines): reuse existing utilities, `Result<T, E>` error handling, test logs, linked issue, library reference
 - Follow [AI_POLICY.md](AI_POLICY.md): be able to explain all submitted code, and fill in the AI usage disclosure
-- Inactive PRs (>15 days) get the `stale` label; they are not closed automatically
+- Inactive PRs (>15 days) get the `stale` label (draft PRs are exempt); they are not closed automatically
 - Transparency: Keep discussions public
 
 **Code review:**
