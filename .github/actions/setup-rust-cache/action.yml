@@ -53,6 +53,7 @@ runs:
       # Absolute path: inside `pixi run` a bare `sccache` resolves to the pixi
       # env's binary, whose client/server protocol may not match this server.
       # Must be written to $GITHUB_ENV before `--start-server` so the daemon inherits it.
+      # READ_ONLY counts every miss as a "Cache write errors" in `--show-stats`; expected on PRs.
       run: |
         echo "RUSTC_WRAPPER=$SCCACHE_PATH" >> $GITHUB_ENV
         echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
