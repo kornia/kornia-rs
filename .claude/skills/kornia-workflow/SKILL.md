@@ -15,7 +15,7 @@ Pick the checks that match the files and behavior you changed (combine rows for 
 | Change | Local checks |
 |---|---|
 | Rust code, `Cargo.toml`, or changes affecting the Rust build | `pixi run pr-check` (`skills-check` + `rust-fmt-check` + `rust-clippy` + `rust-check` + `rust-test`). Use `pixi run rust-test-package <crate>` while iterating. |
-| Rust API docs or examples | Affected doctests (`cargo test --doc -p <crate>`) or run the changed example. |
+| Rust API docs or examples | Add affected doctests (`cargo test --doc -p <crate>`) or run the changed example (`.rs` edits still need `pixi run rust-fmt-check` and `pixi run rust-clippy`). |
 | Python or C++ bindings (or Rust APIs they expose) | Add `pixi run py-test` (builds with maturin first) or `pixi run cpp-test` (`cpp-fmt-check` for C++ formatting). |
 | Docs, skills, or contributor tooling only | `pixi run skills-check`; for checker changes also `python3 scripts/test_check_skills.py`. Exercise any changed workflow or script. |
 | Workspace dependency or version changes | `python3 scripts/check_version_pins.py` and `bash scripts/release_rust.sh --check` (also pre-commit hooks). Check advisories for new dependencies (`security_audit.yml` runs in CI). |
@@ -39,7 +39,7 @@ pixi run rust-test-package <crate>    # single crate (cargo test -p)
 cargo test --doc -p <crate>           # doctests for public docs
 ```
 
-Without pixi: `cargo test --features ci,kornia-algebra/approx`, `cargo test -p kornia-imgproc`,
+Without pixi: `python3 scripts/check_skills.py` (stdlib only), `cargo test --features ci,kornia-algebra/approx`, `cargo test -p kornia-imgproc`,
 `cargo clippy --workspace --no-deps --all-targets --features ci -- -D warnings`.
 
 ## PR rules (checked in review; `pr-validation.yml` fails on a missing Self-review and warns on missing fields)
