@@ -243,6 +243,7 @@ const WITH_REUSE_REVIEW = buildBody([
 
   for (const [label, section] of [
     ["none", "none"],
+    ["dash-none", "- none"],
     ["empty", ""],
   ]) {
     const body = `${commentReview}\n\n## Follow-ups\n${section}\n`;

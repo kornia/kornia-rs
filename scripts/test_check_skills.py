@@ -17,7 +17,7 @@ import check_skills  # noqa: E402
 
 class TestEvalSelfReview(unittest.TestCase):
     review = (
-        "## Self-review\nVerdict: approve\n"
+        "## Self-review\nReviewed-at: " + "a" * 40 + "\nVerdict: approve\n"
         "§4 — no finding — checked the diff — [inferred]\n"
         "Reuse searches:\n  $ rg helper crates/\nSkill gaps: none\n"
     )
@@ -33,6 +33,7 @@ class TestEvalSelfReview(unittest.TestCase):
             ("## Self-review", "Self-review:"),
             ("Verdict: approve", "Verdict: pending"),
             ("approve", "request changes"),
+            ("Reviewed-at:", "Receipt:"),
             ("Skill gaps:", "Gaps:"),
             ("[inferred]", "<!-- [measured] -->"),
             ("no finding", "blocking"),
