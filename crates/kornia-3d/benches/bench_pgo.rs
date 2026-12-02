@@ -1,5 +1,5 @@
 //! `pose_graph_optimize` on a drifting helix: odometry edges plus a loop closure
-//! every 25 poses back to the pose 100 steps earlier. Prints LM trials per call.
+//! every 25 poses back to the pose 50 steps earlier. Prints LM trials per call.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::pgo::{pose_graph_optimize, PgoEdge, PgoParams};
@@ -8,7 +8,7 @@ use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
 use std::hint::black_box;
 
 const LOOP_STRIDE: usize = 25;
-const LOOP_SPAN: usize = 100;
+const LOOP_SPAN: usize = 50;
 
 fn se3(pose: &Pose3d) -> SE3F64 {
     SE3F64::new(SO3F64::from_matrix(&pose.rotation), pose.translation)

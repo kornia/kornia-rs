@@ -200,7 +200,8 @@ pub struct PgoParams {
     pub max_iterations: usize,
     /// Stop when an accepted step lowers the cost by less than this fraction.
     pub cost_tolerance: f64,
-    /// Stop when the gradient norm, in cost units, falls below this.
+    /// Stop when the gradient norm falls below this fraction of its value at the
+    /// initial poses, so the test does not depend on the graph's units.
     pub gradient_tolerance: f64,
     /// Initial additive LM damping (λ).
     pub initial_lambda: f64,
@@ -302,6 +303,7 @@ pub fn pose_graph_optimize(
     let mut iterations = 0;
     let mut converged = false;
     let mut normal = NormalSystem::new(&graph)?;
+    let mut gradient_stop = None;
 
     'outer: while iterations < params.max_iterations {
         if cost <= graph.cost_floor {
@@ -309,7 +311,9 @@ pub fn pose_graph_optimize(
             break;
         }
         normal.assemble(&graph, &states);
-        if norm(&normal.gradient) < params.gradient_tolerance {
+        let gradient_norm = norm(&normal.gradient);
+        let threshold = *gradient_stop.get_or_insert(params.gradient_tolerance * gradient_norm);
+        if gradient_norm < threshold {
             converged = true;
             break;
         }
@@ -1117,5 +1121,64 @@ mod tests {
         let result =
             pose_graph_optimize(&poses, &loop_edges(&truth), &[], &PgoParams::default()).unwrap();
         assert!(result.final_cost < 1e-12, "{}", result.final_cost);
+    }
+
+    /// kornia-slam's 24-keyframe drifting square lap (`drifting_lap_map` in its
+    /// `loop_closure/tests.rs`) with its two loop edges at weight 0.5, as its
+    /// `ScalarWeights` graph builds it.
+    fn kornia_slam_lap() -> (Vec<Pose3d>, Vec<PgoEdge>) {
+        let gravity_axis = Vec3F64::new(0.1, -9.7, 0.4).normalize();
+        let tilt = SO3F64::exp(Vec3F64::new(0.04, -0.03, 0.02)).matrix();
+        let poses: Vec<Pose3d> = (0..24)
+            .map(|index| {
+                let side = index / 6;
+                let along = (index % 6) as f64 * 0.5;
+                let (x, y) = match side {
+                    0 => (along, 0.0),
+                    1 => (3.0, along),
+                    2 => (3.0 - along, 3.0),
+                    _ => (0.0, 3.0 - along),
+                };
+                let drift = index as f64;
+                let yaw = side as f64 * std::f64::consts::FRAC_PI_2 + 0.004 * drift;
+                let rotation = tilt * SO3F64::exp(gravity_axis * -yaw).matrix();
+                let center = Vec3F64::new(x + 0.01 * drift, y - 0.006 * drift, 0.002 * drift);
+                Pose3d::new(rotation, -(rotation * center))
+            })
+            .collect();
+        let mut edges: Vec<PgoEdge> = (0..23)
+            .map(|i| PgoEdge::new(i, i + 1, measurement(&poses, i, i + 1)))
+            .collect();
+        let quarter = SO3F64::exp(gravity_axis * -std::f64::consts::FRAC_PI_2);
+        for (a, b, t) in [
+            (1, 23, Vec3F64::new(0.1, -0.2, 0.05)),
+            (0, 22, Vec3F64::new(-0.3, 0.4, 0.0)),
+        ] {
+            edges.push(PgoEdge::new(a, b, SE3F64::new(quarter, t)).with_weight(0.5));
+        }
+        (poses, edges)
+    }
+
+    #[test]
+    fn matches_kornia_slam_lap_golden() {
+        // kornia-slam's f32 solver output on this graph (9 trials), at the commit
+        // whose `pose_graph_output_matches_its_golden_fingerprint` passes.
+        const SLAM: [(usize, [f64; 3]); 4] = [
+            (6, [0.384_557_78, 0.580_773_17, 2.735_000_6]),
+            (12, [2.632_081, -1.884_942_2, -0.930_136_56]),
+            (18, [-0.626_423_1, -2.006_812_1, 0.350_632_1]),
+            (23, [-0.217_562_42, 0.356_705_3, 0.336_248_34]),
+        ];
+        // f32 rounding and its earlier relative-cost stop bound the agreement.
+        const TOLERANCE_M: f64 = 3e-4;
+        let (poses, edges) = kornia_slam_lap();
+        let result = pose_graph_optimize(&poses, &edges, &[0], &PgoParams::default()).unwrap();
+        assert!(result.converged);
+        assert!(result.iterations <= 9, "{}", result.iterations);
+        for (i, [x, y, z]) in SLAM {
+            let error = (result.poses[i].translation - Vec3F64::new(x, y, z)).length();
+            assert!(error < TOLERANCE_M, "pose {i}: {error:e}");
+            assert!((result.poses[i].translation - poses[i].translation).length() > 0.05);
+        }
     }
 }
