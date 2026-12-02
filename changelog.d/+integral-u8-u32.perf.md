@@ -1,1 +1,1 @@
-`integral_image_u8` runs faster on the CPU: 1.74 ms instead of 2.60 ms for a 1920×1080 gray frame (2 threads, x86_64). `integral_image_f32` on 4-channel images no longer allocates per row: 11.8 ms instead of 28.1 ms at 1920×1080 (1 thread, x86_64).
+`integral_image_u8` and `integral_image_f32` run faster on the CPU (1920×1080, one thread, x86_64): `u8` 1 channel 2.12 → 1.29 ms, 3 channels 7.5 → 4.8 ms; `f32` 3 channels 6.7 → 5.8 ms, 4 channels 22.0 → 9.2 ms (it no longer allocates per row).

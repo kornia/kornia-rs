@@ -78,6 +78,9 @@ pub fn integral_image_f32<const C: usize>(
 /// (`br.wrapping_sub(bl).wrapping_sub(tr).wrapping_add(tl)`) is still exact
 /// as long as the box itself sums to less than 2^32.
 ///
+/// Reference: `cv2.integral(src, sdepth=cv2.CV_32S)`, without its leading zero
+/// row and column (this table is inclusive and `rows × cols`), and unsigned.
+///
 /// # Arguments
 ///
 /// * `src` - Input image.

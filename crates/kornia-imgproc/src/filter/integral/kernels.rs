@@ -23,12 +23,9 @@ impl IntegralAcc for u32 {
 /// Two-pass summed-area table: a per-row horizontal prefix sum (rayon), then
 /// a sequential row-by-row vertical sweep.
 #[inline(always)]
-fn integral_image_two_pass<S, A, const C: usize>(
-    src: &Image<S, C>,
-    dst: &mut Image<A, C>,
-    widen: impl Fn(S) -> A + Sync,
-) where
-    S: Copy + Sync,
+fn integral_image_two_pass<S, A, const C: usize>(src: &Image<S, C>, dst: &mut Image<A, C>)
+where
+    S: Copy + Sync + Into<A>,
     A: IntegralAcc,
 {
     let rows = src.rows();
@@ -46,7 +43,7 @@ fn integral_image_two_pass<S, A, const C: usize>(
             let mut sums = [A::default(); C];
             for (s, d) in src_row.chunks_exact(C).zip(dst_row.chunks_exact_mut(C)) {
                 for c in 0..C {
-                    sums[c] = sums[c].acc(widen(s[c]));
+                    sums[c] = sums[c].acc(s[c].into());
                     d[c] = sums[c];
                 }
             }
@@ -70,12 +67,12 @@ pub(crate) fn integral_image_u8_to_u32<const C: usize>(
     src: &Image<u8, C>,
     dst: &mut Image<u32, C>,
 ) {
-    integral_image_two_pass(src, dst, |v: u8| v as u32);
+    integral_image_two_pass(src, dst);
 }
 
 pub(crate) fn integral_image_f32_to_f32<const C: usize>(
     src: &Image<f32, C>,
     dst: &mut Image<f32, C>,
 ) {
-    integral_image_two_pass(src, dst, |v: f32| v);
+    integral_image_two_pass(src, dst);
 }

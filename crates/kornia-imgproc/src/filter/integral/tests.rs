@@ -115,6 +115,45 @@ fn test_integral_image_u8_box_sums_survive_wrapping() {
     );
 }
 
+/// `integral_image_f32` (the shared two-pass helper) is exact on integer
+/// inputs below 2^24, for 1, 3 and 4 channels.
+#[test]
+fn test_integral_image_f32_channels() {
+    fn check<const C: usize>(w: usize, h: usize) {
+        let data = pattern(w * h * C);
+        let src = Image::<f32, C>::new(
+            ImageSize {
+                width: w,
+                height: h,
+            },
+            data.iter().map(|&v| v as f32).collect(),
+        )
+        .unwrap();
+        let mut dst = Image::<f32, C>::from_size_val(src.size(), 0.0).unwrap();
+        crate::filter::integral_image_f32(&src, &mut dst).unwrap();
+        let want = integral_u64(&data, w, h, C);
+        let got: Vec<u64> = dst.as_slice().iter().map(|&v| v as u64).collect();
+        assert_eq!(got, want, "{w}x{h}x{C}");
+    }
+    check::<1>(37, 23);
+    check::<3>(37, 23);
+    check::<4>(37, 23);
+}
+
+/// Empty images are a no-op (a zero-width image used to panic).
+#[test]
+fn test_integral_image_empty() {
+    for (width, height) in [(0, 4), (4, 0), (0, 0)] {
+        let size = ImageSize { width, height };
+        let src = Image::<u8, 3>::new(size, vec![]).unwrap();
+        let mut dst = Image::<u32, 3>::new(size, vec![]).unwrap();
+        integral_image_u8(&src, &mut dst).unwrap();
+        let src = Image::<f32, 3>::new(size, vec![]).unwrap();
+        let mut dst = Image::<f32, 3>::new(size, vec![]).unwrap();
+        crate::filter::integral_image_f32(&src, &mut dst).unwrap();
+    }
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn test_integral_image_cuda() {

@@ -1,4 +1,4 @@
-use cudarc::driver::CudaStream;
+use cudarc::driver::{CudaContext, CudaStream};
 use kornia_image::{Image, ImageError};
 use kornia_tensor::CudaKernel;
 use std::sync::{Arc, OnceLock};
@@ -128,8 +128,24 @@ extern "C" __global__ void integral_v_u32(
 }
 "#;
 
-static INTEGRAL_H_U8_U32_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-static INTEGRAL_V_U32_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
+/// `(integral_h_u8_u32, integral_v_u32)`, compiled once from one source.
+static INTEGRAL_U32_KERNELS: OnceLock<Result<(CudaKernel, CudaKernel), String>> = OnceLock::new();
+
+fn compile_integral_u32(ctx: &Arc<CudaContext>) -> Result<(CudaKernel, CudaKernel), String> {
+    let compiled = CudaKernel::compile_many(
+        ctx,
+        INTEGRAL_U32_SRC,
+        &["integral_h_u8_u32", "integral_v_u32"],
+    )
+    .map_err(|e| format!("failed to compile the u32 integral kernels: {e}"))?;
+    let mut compiled = compiled.into_iter();
+    let (Some(h), Some(v)) = (compiled.next(), compiled.next()) else {
+        return Err("u32 integral kernels missing from the compiled module".into());
+    };
+    let _ = h.prefer_l1_cache();
+    let _ = v.prefer_l1_cache();
+    Ok((h, v))
+}
 static INTEGRAL_H_U8_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 static INTEGRAL_H_F32_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 static INTEGRAL_V_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
@@ -174,12 +190,8 @@ pub fn integral_image_u8_cuda<const C: usize>(
         .as_cudaslice_mut()
         .ok_or(ImageError::Cuda("not cuda".into()))?;
 
-    let kernel_h = INTEGRAL_H_U8_U32_KERNEL
-        .get_or_init(|| try_compile_with_l1(ctx, INTEGRAL_U32_SRC, "integral_h_u8_u32"))
-        .as_ref()
-        .map_err(|e| ImageError::Cuda(e.clone()))?;
-    let kernel_v = INTEGRAL_V_U32_KERNEL
-        .get_or_init(|| try_compile_with_l1(ctx, INTEGRAL_U32_SRC, "integral_v_u32"))
+    let (kernel_h, kernel_v) = INTEGRAL_U32_KERNELS
+        .get_or_init(|| compile_integral_u32(ctx))
         .as_ref()
         .map_err(|e| ImageError::Cuda(e.clone()))?;
 
@@ -210,6 +222,8 @@ pub fn integral_image_u8_cuda<const C: usize>(
 ///
 /// Dispatches internally based on the element type. For `u8` input prefer
 /// [`integral_image_u8_cuda`]: an `f32` table is exact only up to 2^24.
+/// Only 1- and 3-channel images are handled; for other channel counts `dst`
+/// is left unwritten.
 pub fn integral_image_cuda<T, const C: usize>(
     src: &Image<T, C>,
     dst: &mut Image<f32, C>,
