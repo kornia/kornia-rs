@@ -140,6 +140,29 @@ fn test_integral_image_f32_channels() {
     check::<4>(37, 23);
 }
 
+/// Same pixel count, different shape: rejected, `dst` untouched.
+#[test]
+fn test_integral_image_u8_size_mismatch() {
+    let src = Image::<u8, 1>::from_size_val(
+        ImageSize {
+            width: 4,
+            height: 6,
+        },
+        1,
+    )
+    .unwrap();
+    let mut dst = Image::<u32, 1>::from_size_val(
+        ImageSize {
+            width: 6,
+            height: 4,
+        },
+        7,
+    )
+    .unwrap();
+    assert!(integral_image_u8(&src, &mut dst).is_err());
+    assert!(dst.as_slice().iter().all(|&v| v == 7));
+}
+
 /// Empty images are a no-op (a zero-width image used to panic).
 #[test]
 fn test_integral_image_empty() {

@@ -24,6 +24,9 @@ pub(crate) mod kernels;
 ///
 /// Returns [`ImageError::InvalidImageSize`] if `src` and `dst` dimensions differ.
 ///
+/// Device images run the CUDA f32 launcher, which handles only 1- and
+/// 3-channel images; for other channel counts `dst` is left unwritten.
+///
 /// # Example
 ///
 /// ```rust
