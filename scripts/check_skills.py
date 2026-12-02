@@ -275,9 +275,18 @@ def self_review_error(body: str, library: bool) -> str | None:
     tagged = [line for line in review.split("\n") if re.search(r"\[(measured|inferred)\]", line, re.I)]
     if not tagged:
         return "missing [measured] or [inferred] line"
-    if any(re.search(r"(^|\s)[—–-]+\s*blocking\s*[—–-]", line, re.I) for line in tagged):
-        return "unresolved blocking finding"
-    if verdict[1].lower() == "request changes":
+    actionable = [
+        line for line in tagged
+        if re.search(r"(^|\s)[—–-]+\s*(blocking|fix-now)\s*[—–-]", line, re.I)
+    ]
+    # Ancestry of `fixed-in` needs the GitHub API; the offline mirror only
+    # requires the marker, like it only checks that `Reviewed-at` is present.
+    if any(
+        not re.search(r"fixed-in:[ \t]*[0-9a-f]{40}\b", line, re.I)
+        for line in actionable
+    ):
+        return "unresolved blocking/fix-now finding"
+    if verdict[1].lower() == "request changes" and not actionable:
         return "verdict requests changes"
     reuse = re.search(r"Reuse searches:(.*?)(?=\n\s*Skill gaps:|\Z)", review, re.I | re.S)
     if library and not (reuse and re.search(r"^\s*\$ ", reuse[1], re.M)):

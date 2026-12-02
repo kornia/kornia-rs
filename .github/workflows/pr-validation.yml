@@ -89,33 +89,30 @@ jobs:
             const srText = sr ? sr[1] : '';
             const verdict = (srText.match(/Verdict:[ \t]*(approve|request changes|comment)\b/i) || [])[1];
             const findings = srText.split('\n').filter(l => /\[(measured|inferred)\]/i.test(l));
-            const blocking = findings.filter(l => /(^|\s)[—–-]+\s*blocking\s*[—–-]/i.test(l));
+            const isActionable = line =>
+              /(^|\s)[—–-]+\s*blocking\s*[—–-]/i.test(line) ||
+              /(^|\s)[—–-]+\s*fix-now\s*[—–-]/i.test(line);
+            const actionable = findings.filter(isActionable);
             const SKILL = '`.claude/skills/kornia-code-review/SKILL.md`';
             if (!verdict || !/Skill gaps:/i.test(srText)) {
               failures.push(`❌ **Self-review missing**: run the \`kornia-code-review\` skill on your diff in a fresh session and paste its output (with \`Verdict:\` and \`Skill gaps:\`) in the Self-review section. See ${SKILL}.`);
             } else if (findings.length === 0) {
               failures.push(`❌ **Self-review is a placeholder**: paste the skill's full output, one line per finding or checked section, each tagged \`[measured]\` or \`[inferred]\`. See ${SKILL}.`);
-            } else if (blocking.length > 0) {
-              failures.push(`❌ **Self-review has ${blocking.length} blocking finding(s)**: fix the blocking findings and re-run the skill once; paste the new output before a maintainer reviews.`);
-            } else if (/request changes/i.test(verdict)) {
-              failures.push('❌ **Self-review requests changes**: address the findings behind the verdict and re-run the skill once before a maintainer reviews.');
             }
 
-            // A review is valid for its `Reviewed-at` commit and later commits
-            // that only address its findings. Require the receipt to be an
-            // ancestor of the PR head; a force-push invalidates it.
             const reviewedAt = (srText.match(/Reviewed-at:[ \t]*([0-9a-f]{40})\b/i) || [])[1];
+            const compare = async (base, head) => github.rest.repos.compareCommits({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              base,
+              head,
+            });
             if (failures.length === 0) {
               if (!reviewedAt) {
                 failures.push('❌ **Self-review missing `Reviewed-at`**: add the full commit SHA the review was run on (`Reviewed-at: <sha>`).');
               } else {
                 try {
-                  const comparison = await github.rest.repos.compareCommits({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    base: reviewedAt,
-                    head: pr.head.sha,
-                  });
+                  const comparison = await compare(reviewedAt, pr.head.sha);
                   if (comparison.data.status !== 'ahead' && comparison.data.status !== 'identical') {
                     failures.push('❌ **`Reviewed-at` is not an ancestor of the PR head**: re-run the self-review on the current branch and paste the new output.');
                   }
@@ -123,6 +120,38 @@ jobs:
                   failures.push(`❌ **Could not verify \`Reviewed-at\`**: ${error.message}`);
                 }
               }
+            }
+
+            // A finding fixed after the review is marked `fixed-in: <sha>`.
+            // The fix must be after `Reviewed-at` and an ancestor of the PR
+            // head, so the receipt stays valid without another full review.
+            const unresolved = [];
+            if (failures.length === 0 && reviewedAt) {
+              for (const line of actionable) {
+                const fixedIn = (line.match(/fixed-in:[ \t]*([0-9a-f]{40})\b/i) || [])[1];
+                if (!fixedIn) {
+                  unresolved.push(line);
+                  continue;
+                }
+                try {
+                  const afterReview = await compare(reviewedAt, fixedIn);
+                  const beforeHead = await compare(fixedIn, pr.head.sha);
+                  const fixedAfterReview = afterReview.data.status === 'ahead';
+                  const reachesHead = beforeHead.data.status === 'ahead' || beforeHead.data.status === 'identical';
+                  if (!fixedAfterReview || !reachesHead) {
+                    unresolved.push(line);
+                  }
+                } catch (error) {
+                  unresolved.push(line);
+                }
+              }
+              if (unresolved.length > 0) {
+                failures.push(`❌ **Self-review has ${unresolved.length} unresolved blocking/fix-now finding(s)**: fix them, then add \`fixed-in: <sha>\` to each finding line (the fix commit must be after \`Reviewed-at\` and an ancestor of the PR head); re-run the review only if the fix changes the reviewed behavior.`);
+              }
+            }
+
+            if (failures.length === 0 && /request changes/i.test(verdict) && actionable.length === 0) {
+              failures.push('❌ **Self-review requests changes but lists no blocking or fix-now finding**: mark the finding that justifies the verdict, or re-run the review.');
             }
 
             // Out-of-scope findings need an issue, so every Follow-ups bullet

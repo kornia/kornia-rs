@@ -48,10 +48,11 @@ Every finding, scope findings included, is one line:
 An applicable section with no finding still gets one line saying what was
 checked: `§<n> — no finding — <what you checked> — [measured|inferred]`.
 `pr-validation.yml` fails a Self-review without `Verdict:` or `Skill gaps:`,
-with no tagged line, with a blocking finding, with `Verdict: request changes`,
-without a `Reviewed-at` commit that is an ancestor of the PR head, or, when
-library source code adds lines (or copies/moves into library source), without
-a command in `Reuse searches`.
+with no tagged line, with an unresolved blocking or `fix-now` finding, with
+`Verdict: request changes` and no actionable finding, without a `Reviewed-at`
+commit that is an ancestor of the PR head, or, when library source code adds
+lines (or copies/moves into library source), without a command in
+`Reuse searches`.
 
 **Review of someone else's PR** — a GitHub review, never the block above:
 no fenced Self-review block and no `§<n> — no finding` lines in the PR
@@ -93,6 +94,11 @@ Both formats:
   already consistent). A follow-up should name an issue; the validator warns
   when it does not. A correctness defect in lines this PR adds or changes is
   `fix-now` even when the fix touches a public API or another crate.
+- A `blocking` or `fix-now` finding fixed after the review is marked
+  `fixed-in: <sha>` on the same line. The fix commit must be after
+  `Reviewed-at` and an ancestor of the PR head; the receipt stays valid and
+  the review is not re-run. A `request changes` verdict may stay once every
+  actionable finding is marked `fixed-in`.
 - Always blocking: no linked issue or an unreadable one, an out-of-scope
   hunk, a needed split, a missing Self-review. A finding whose fix is "split it out", "drop the
   hunk" or "move it to its own PR" is one of these, so it is blocking.

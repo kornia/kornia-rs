@@ -44,6 +44,19 @@ class TestEvalSelfReview(unittest.TestCase):
                 body = self.review.replace(old, new)
                 self.assertIsNotNone(check_skills.self_review_error(body, library=True))
 
+    def test_accepts_a_blocking_finding_marked_fixed_in(self):
+        body = self.review.replace(
+            "§4 — no finding — checked the diff — [inferred]",
+            "§4 — blocking — bug — fix — fix-now — fixed-in: " + "b" * 40 + " — [inferred]",
+        )
+        self.assertIsNone(check_skills.self_review_error(body, library=True))
+        self.assertIsNone(
+            check_skills.self_review_error(
+                body.replace("Verdict: approve", "Verdict: request changes"),
+                library=True,
+            )
+        )
+
     def test_tag_after_self_review_does_not_count(self):
         body = self.review.replace("[inferred]", "") + "\n## Tests\n[measured]"
         self.assertEqual(check_skills.self_review_error(body, library=True), "missing [measured] or [inferred] line")

@@ -63,18 +63,21 @@ function buildBody(selfReviewBody, { receipt = true } = {}) {
  * Run the extracted PR validation workflow script against mocked API responses.
  * Returns `{ accepted, failedMessage, comment }`.
  */
-async function validate(body, files, { status = "ahead", compareError = null } = {}) {
+async function validate(body, files, { status = "ahead", compareError = null, comparisons = {} } = {}) {
   let failedMessage = null;
   let comment = null;
+  const calls = [];
   const github = {
     rest: {
       pulls: { listFiles() {} },
       repos: {
         compareCommits: async ({ base, head }) => {
-          assert.equal(base, REVIEWED_AT);
-          assert.equal(head, PR_HEAD);
+          calls.push({ base, head });
           if (compareError) throw new Error(compareError);
-          return { data: { status } };
+          const key = `${base}..${head}`;
+          if (comparisons[key]) return { data: { status: comparisons[key] } };
+          if (base === REVIEWED_AT && head === PR_HEAD) return { data: { status } };
+          return { data: { status: "ahead" } };
         },
       },
       issues: {
@@ -101,7 +104,7 @@ async function validate(body, files, { status = "ahead", compareError = null } =
   await runValidator(github, context, {
     setFailed: msg => { failedMessage = msg; },
   });
-  return { accepted: failedMessage === null, failedMessage, comment };
+  return { accepted: failedMessage === null, failedMessage, comment, calls };
 }
 
 const NO_REUSE_REVIEW = buildBody([
@@ -188,7 +191,7 @@ const WITH_REUSE_REVIEW = buildBody([
     ["missing verdict", buildBody("§0 — no finding — checked — [inferred]\nSkill gaps: none"), /Self-review missing/],
     ["missing Skill gaps", buildBody("Verdict: approve\n§0 — no finding — checked — [inferred]"), /Self-review missing/],
     ["placeholder without tag", buildBody("Verdict: approve\nSkill gaps: none"), /Self-review is a placeholder/],
-    ["unresolved blocking finding", buildBody("Verdict: approve\nfoo.rs:1 — blocking — bug — fix — [inferred]\nSkill gaps: none"), /Self-review has 1 blocking finding/],
+    ["unresolved blocking finding", buildBody("Verdict: approve\nfoo.rs:1 — blocking — bug — fix — fix-now — [inferred]\nSkill gaps: none"), /unresolved blocking/],
     ["request changes verdict", buildBody("Verdict: request changes\n§0 — no finding — checked — [inferred]\nSkill gaps: none"), /Self-review requests changes/],
   ]) {
     const res = await validate(body, docsFile);
@@ -229,6 +232,64 @@ const WITH_REUSE_REVIEW = buildBody([
   const compareThrows = await validate(NO_REUSE_REVIEW, docsFile, { compareError: "boom" });
   assert.equal(compareThrows.accepted, false, "a throwing compareCommits should fail");
   assert.match(compareThrows.comment || "", /Could not verify/);
+
+  // A blocking or fix-now finding fixed after the review is resolved by a
+  // `fixed-in: <sha>` marker; the fix must be after Reviewed-at and on the branch.
+  const FIXED_IN = "c".repeat(40);
+  const fixedComparisons = {
+    [`${REVIEWED_AT}..${PR_HEAD}`]: "ahead",
+    [`${REVIEWED_AT}..${FIXED_IN}`]: "ahead",
+    [`${FIXED_IN}..${PR_HEAD}`]: "ahead",
+  };
+  const blockingFixed = buildBody([
+    "Verdict: request changes",
+    `foo.rs:1 — blocking — bug — fix — fix-now — fixed-in: ${FIXED_IN} — [inferred]`,
+    "Skill gaps: none",
+  ].join("\n"));
+  const fixedRes = await validate(blockingFixed, docsFile, { comparisons: fixedComparisons });
+  assert.equal(fixedRes.accepted, true, "a blocking finding fixed after the review should pass");
+  assert.ok(
+    fixedRes.calls.some(call => call.base === REVIEWED_AT && call.head === PR_HEAD),
+    "the receipt must be compared with the PR head",
+  );
+  assert.ok(
+    fixedRes.calls.some(call => call.base === FIXED_IN && call.head === PR_HEAD),
+    "the fix commit must be compared with the PR head",
+  );
+
+  const fixedBeforeReview = await validate(blockingFixed, docsFile, {
+    comparisons: {
+      ...fixedComparisons,
+      [`${REVIEWED_AT}..${FIXED_IN}`]: "behind",
+    },
+  });
+  assert.equal(fixedBeforeReview.accepted, false, "a fix before Reviewed-at should fail");
+  assert.match(fixedBeforeReview.comment || "", /unresolved/);
+
+  const fixedNotOnBranch = await validate(blockingFixed, docsFile, {
+    comparisons: {
+      ...fixedComparisons,
+      [`${FIXED_IN}..${PR_HEAD}`]: "diverged",
+    },
+  });
+  assert.equal(fixedNotOnBranch.accepted, false, "a fix not on the branch should fail");
+
+  const fixNowFixed = buildBody([
+    "Verdict: request changes",
+    `foo.rs:1 — major — wording — fix — fix-now — fixed-in: ${FIXED_IN} — [inferred]`,
+    "Skill gaps: none",
+  ].join("\n"));
+  const fixNowFixedRes = await validate(fixNowFixed, docsFile, { comparisons: fixedComparisons });
+  assert.equal(fixNowFixedRes.accepted, true, "a fix-now finding fixed after the review should pass");
+
+  const fixNowUnfixed = buildBody([
+    "Verdict: comment",
+    "foo.rs:1 — major — wording — fix — fix-now — [inferred]",
+    "Skill gaps: none",
+  ].join("\n"));
+  const fixNowUnfixedRes = await validate(fixNowUnfixed, docsFile);
+  assert.equal(fixNowUnfixedRes.accepted, false, "an unfixed fix-now finding should fail");
+  assert.match(fixNowUnfixedRes.comment || "", /unresolved/);
 
   // Follow-ups without an issue are a warning, not a failure.
   const followUpNoIssue = `${commentReview}\n\n## Follow-ups\n- make read_ply_binary stop at the declared count\n`;
