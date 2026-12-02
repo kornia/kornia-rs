@@ -5,26 +5,28 @@
 //! Its 6-dimensional residual, in the `[υ; ω]` tangent order of [`SE3F64`], is
 //!
 //! ```text
-//!     r = S · log(M⁻¹ · T_b · T_a⁻¹)
+//!     r = w · log(M⁻¹ · T_b · T_a⁻¹)
 //! ```
 //!
-//! with `S` the edge's square-root information. The solver minimises
-//! `Σ ρ(‖r‖²)`, where `ρ(s) = s` for least squares and
-//! `ρ(s) = c² · ln(1 + s / c²)` for an edge with a Cauchy scale `c`.
+//! with `w` the edge weight. The solver minimises `Σ ρ(‖r‖²)`, where
+//! `ρ(s) = s` for least squares and `ρ(s) = c² · ln(1 + s / c²)` for an edge
+//! with a Cauchy scale `c`.
 //!
 //! # Parameterisation
 //!
 //! Poses move by a left perturbation `T ← Exp(δ) · T`, a twist in the camera
-//! frame. With `E = M⁻¹ · T_b · T_a⁻¹ = Exp(r)` the Jacobians are analytic:
+//! frame. With `E = M⁻¹ · T_b · T_a⁻¹ = Exp(r / w)` the Jacobians are analytic
+//! (Solà, Deray and Atchuthan, "A micro Lie theory for state estimation in
+//! robotics", 2018, eqs. 41–44 and 179):
 //!
 //! ```text
-//!     ∂r/∂δ_a = −S · Jᵣ⁻¹(r)
-//!     ∂r/∂δ_b =  S · Jₗ⁻¹(r) · Ad(M⁻¹)
+//!     ∂r/∂δ_a = −w · Jᵣ⁻¹(r / w)
+//!     ∂r/∂δ_b =  w · Jₗ⁻¹(r / w) · Ad(M⁻¹)
 //! ```
 //!
 //! Both depend only on the residual and the measurement, never on the absolute
 //! poses, so the normal equations do not change when the whole graph is moved
-//! far from the world origin.
+//! away from the world origin.
 //!
 //! The solver is Levenberg–Marquardt with additive damping on the block-sparse
 //! normal equations, factorised by `faer`'s sparse Cholesky with the symbolic
@@ -35,7 +37,7 @@ use std::collections::HashMap;
 
 use faer::prelude::Solve;
 use faer::sparse::linalg::solvers::{Llt, SymbolicLlt};
-use faer::sparse::{SparseColMat, Triplet};
+use faer::sparse::{CreationError, SparseColMat, Triplet};
 use faer::{Mat, Side};
 use kornia_algebra::{Mat6F64, Vec3F64, Vec6F64, SE3F64, SO3F64};
 use thiserror::Error;
@@ -52,6 +54,10 @@ const LAMBDA_FACTOR: f64 = 10.0;
 const LAMBDA_MIN: f64 = 1e-12;
 /// LM gives up once damping exceeds this.
 const LAMBDA_MAX: f64 = 1e12;
+/// Rounding steps, in units of `f64::EPSILON` times an edge's coordinate
+/// magnitude, that one residual component may accumulate through composition
+/// and `log`. Below the resulting cost the solver cannot tell steps apart.
+const COST_FLOOR_ULPS: f64 = 16.0;
 
 /// Errors raised by [`pose_graph_optimize`].
 #[derive(Debug, Error)]
@@ -63,32 +69,14 @@ pub enum PgoError {
     /// `edges` is empty.
     #[error("pose graph has no edges")]
     EmptyEdges,
-    /// An edge references a pose that does not exist.
-    #[error("edge {edge} references pose {pose}, but there are {num_poses} poses")]
-    EdgePoseOutOfRange {
-        /// Index of the offending edge.
-        edge: usize,
-        /// The out-of-range pose index.
-        pose: usize,
-        /// Number of poses.
-        num_poses: usize,
-    },
-    /// A fixed pose index does not exist.
-    #[error("fixed pose index {index} is out of range for {num_poses} poses")]
-    FixedPoseOutOfRange {
-        /// The out-of-range index.
-        index: usize,
-        /// Number of poses.
-        num_poses: usize,
-    },
     /// A pose has a non-finite rotation or translation.
     #[error("pose {pose} is not finite")]
     NonFinitePose {
         /// Index of the offending pose.
         pose: usize,
     },
-    /// An edge has a non-finite measurement or square-root information.
-    #[error("edge {edge} has a non-finite measurement or square-root information")]
+    /// An edge has a non-finite measurement or weight.
+    #[error("edge {edge} has a non-finite measurement or weight")]
     NonFiniteEdge {
         /// Index of the offending edge.
         edge: usize,
@@ -101,7 +89,7 @@ pub enum PgoError {
         /// The rejected scale.
         scale: f64,
     },
-    /// A parameter in [`PgoParams`] is out of range.
+    /// A parameter in [`PgoParams`] is negative or not finite.
     #[error("invalid parameter {name} = {value}")]
     InvalidParameter {
         /// Parameter name.
@@ -109,21 +97,20 @@ pub enum PgoError {
         /// The rejected value.
         value: f64,
     },
-    /// Every edge has both endpoints fixed, so there is nothing to optimise.
+    /// No in-range edge touches a free pose, so there is nothing to optimise.
     #[error("no edge touches a free pose")]
     NoFreePoses,
     /// The cost at the initial poses is not finite.
     #[error("initial pose graph cost is not finite")]
     NonFiniteCost,
-    /// The sparse normal equations could not be assembled or analysed.
-    #[error("sparse normal equations: {0}")]
-    Sparse(String),
+    /// The sparse normal equations could not be allocated or analysed.
+    #[error("sparse normal equations: {0:?}")]
+    Sparse(CreationError),
 }
 
 /// One relative-pose edge of the graph.
 ///
-/// Build it with [`PgoEdge::new`] and the `with_*` setters. Its residual is
-/// `sqrt_information · log(t_ab_meas⁻¹ · T_b · T_a⁻¹)`.
+/// Its residual is `weight · log(t_ab_meas⁻¹ · T_b · T_a⁻¹)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PgoEdge {
     /// Index of pose A in the poses slice.
@@ -133,16 +120,16 @@ pub struct PgoEdge {
     /// Measured relative transform taking cam_a's frame to cam_b's frame, i.e.
     /// `T_b · T_a⁻¹` for world→camera `T_a`, `T_b`.
     pub t_ab_meas: SE3F64,
-    /// Square-root information `S` (information `SᵀS`), rows and columns in
-    /// `[υ; ω]` order. The identity for an unweighted edge.
-    pub sqrt_information: Mat6F64,
-    /// Cauchy scale `c` on the whitened squared residual; `None` is least
+    /// Edge weight (multiplies the residual, so the cost by `weight²`). Use 1.0
+    /// for sequential odometry edges and ≤1 for less-trusted loop edges.
+    pub weight: f64,
+    /// Cauchy scale `c` on the weighted squared residual; `None` is least
     /// squares.
     pub cauchy_scale: Option<f64>,
 }
 
 impl PgoEdge {
-    /// An unweighted least-squares edge.
+    /// A least-squares edge with weight 1.
     ///
     /// # Arguments
     ///
@@ -152,7 +139,7 @@ impl PgoEdge {
     ///
     /// # Returns
     ///
-    /// An edge with identity square-root information and no robust kernel.
+    /// An edge with `weight = 1.0` and no robust kernel.
     ///
     /// # Errors
     ///
@@ -162,50 +149,31 @@ impl PgoEdge {
             pose_a,
             pose_b,
             t_ab_meas,
-            sqrt_information: Mat6F64::identity(),
+            weight: 1.0,
             cauchy_scale: None,
         }
     }
 
-    /// Sets the square-root information to `weight · I`, so the residual is
-    /// scaled by `weight` and the cost by `weight²`.
+    /// Sets the edge weight.
     ///
     /// # Arguments
     ///
-    /// * `weight` - Scalar residual weight.
+    /// * `weight` - Residual weight.
     ///
     /// # Returns
     ///
-    /// The edge with the new square-root information.
+    /// The edge with the new weight.
     ///
     /// # Errors
     ///
-    /// This function is infallible; a non-finite weight is rejected by
-    /// [`pose_graph_optimize`].
+    /// This function is infallible; [`pose_graph_optimize`] rejects a
+    /// non-finite weight with [`PgoError::NonFiniteEdge`].
     pub fn with_weight(mut self, weight: f64) -> Self {
-        self.sqrt_information = Mat6F64::identity() * weight;
+        self.weight = weight;
         self
     }
 
-    /// Sets the full 6×6 square-root information `S`.
-    ///
-    /// # Arguments
-    ///
-    /// * `sqrt_information` - `S` with information `SᵀS`, in `[υ; ω]` order.
-    ///
-    /// # Returns
-    ///
-    /// The edge with the new square-root information.
-    ///
-    /// # Errors
-    ///
-    /// This function is infallible.
-    pub fn with_sqrt_information(mut self, sqrt_information: Mat6F64) -> Self {
-        self.sqrt_information = sqrt_information;
-        self
-    }
-
-    /// Applies a Cauchy kernel with scale `c` to the whitened squared residual.
+    /// Applies a Cauchy kernel with scale `c` to the weighted squared residual.
     ///
     /// # Arguments
     ///
@@ -232,11 +200,8 @@ pub struct PgoParams {
     pub max_iterations: usize,
     /// Stop when an accepted step lowers the cost by less than this fraction.
     pub cost_tolerance: f64,
-    /// Stop when the gradient norm falls below this.
+    /// Stop when the gradient norm, in cost units, falls below this.
     pub gradient_tolerance: f64,
-    /// Stop when the step norm (stacked tangent, metres and radians) falls
-    /// below this.
-    pub step_tolerance: f64,
     /// Initial additive LM damping (λ).
     pub initial_lambda: f64,
 }
@@ -247,7 +212,6 @@ impl Default for PgoParams {
             max_iterations: 30,
             cost_tolerance: 1e-6,
             gradient_tolerance: 1e-10,
-            step_tolerance: 1e-10,
             initial_lambda: 1e-3,
         }
     }
@@ -266,7 +230,8 @@ pub struct PgoResult {
     pub final_cost: f64,
     /// LM trials evaluated (accepted plus rejected steps).
     pub iterations: usize,
-    /// Whether a cost, gradient or step tolerance was met.
+    /// Whether the cost or gradient tolerance was met, or the cost reached the
+    /// rounding floor of the graph's coordinates.
     pub converged: bool,
 }
 
@@ -275,7 +240,12 @@ pub struct PgoResult {
 /// See the [module documentation](self) for the residual, the robust cost and
 /// the parameterisation. Poses listed in `fixed_pose_indices` are held
 /// constant; fix at least one pose (typically `[0]`) to remove the gauge
-/// freedom, otherwise only the damping keeps the system solvable.
+/// freedom, otherwise only the damping keeps the system solvable. Edges with an
+/// out-of-range pose index and out-of-range fixed indices are ignored.
+///
+/// Besides `params`' tolerances, the solve stops as converged once the cost
+/// falls to the rounding floor set by the magnitudes of the graph's
+/// coordinates, where no step can be resolved.
 ///
 /// # Arguments
 ///
@@ -290,9 +260,9 @@ pub struct PgoResult {
 ///
 /// # Errors
 ///
-/// Returns [`PgoError`] when the inputs are empty, out of range or not finite,
-/// when a Cauchy scale or parameter is invalid, when no edge touches a free
-/// pose, or when the sparse normal equations cannot be analysed.
+/// Returns [`PgoError`] when the inputs are empty or not finite, when a Cauchy
+/// scale or parameter is invalid, when no edge touches a free pose, or when the
+/// sparse normal equations cannot be analysed.
 ///
 /// # Example
 ///
@@ -325,6 +295,7 @@ pub fn pose_graph_optimize(
     let graph = Graph::new(poses, edges, fixed_pose_indices)?;
 
     let mut states = graph.initial_states(poses)?;
+    let mut trial = states.clone();
     let initial_cost = graph.cost(&states).ok_or(PgoError::NonFiniteCost)?;
     let mut cost = initial_cost;
     let mut lambda = params.initial_lambda;
@@ -333,30 +304,30 @@ pub fn pose_graph_optimize(
     let mut normal = NormalSystem::new(&graph)?;
 
     'outer: while iterations < params.max_iterations {
+        if cost <= graph.cost_floor {
+            converged = true;
+            break;
+        }
         normal.assemble(&graph, &states);
         if norm(&normal.gradient) < params.gradient_tolerance {
             converged = true;
             break;
         }
         loop {
-            let Some(step) = normal.solve(lambda) else {
+            if !normal.solve(lambda) {
                 // Not positive definite at this damping: damp harder.
                 lambda *= LAMBDA_FACTOR;
                 if lambda > LAMBDA_MAX {
                     break 'outer;
                 }
                 continue;
-            };
-            if norm(&step) < params.step_tolerance {
-                converged = true;
-                break 'outer;
             }
-            let trial = graph.retract(&states, &step);
+            graph.retract(&states, &normal.step, &mut trial);
             iterations += 1;
             match graph.cost(&trial) {
                 Some(trial_cost) if trial_cost < cost => {
                     let relative_decrease = (cost - trial_cost) / cost;
-                    states = trial;
+                    std::mem::swap(&mut states, &mut trial);
                     cost = trial_cost;
                     lambda = (lambda / LAMBDA_FACTOR).max(LAMBDA_MIN);
                     if relative_decrease < params.cost_tolerance {
@@ -374,6 +345,7 @@ pub fn pose_graph_optimize(
             }
         }
     }
+    converged |= cost <= graph.cost_floor;
 
     let mut out_poses = poses.to_vec();
     for (pose, block) in out_poses.iter_mut().zip(&graph.pose_to_block) {
@@ -399,7 +371,7 @@ struct ActiveEdge {
     t_ab_meas_inv: SE3F64,
     /// `Ad(M⁻¹)`, the constant part of `∂r/∂δ_b`.
     ad_meas_inv: Mat6F64,
-    sqrt_information: Mat6F64,
+    weight: f64,
     /// Cauchy `c²`, `None` for least squares.
     cauchy_c_sq: Option<f64>,
 }
@@ -414,17 +386,18 @@ struct Graph {
     edges: Vec<ActiveEdge>,
     /// Constant cost of self-loops and edges whose endpoints are both fixed.
     fixed_cost: f64,
+    /// Cost below which rounding of the coordinates hides any step.
+    cost_floor: f64,
     pose_to_block: Vec<Option<usize>>,
     num_blocks: usize,
 }
 
-/// Whitened residual, its Jacobians w.r.t. the free endpoints, and the IRLS
-/// weight.
+/// Weighted residual, its Jacobians w.r.t. both endpoints, and the IRLS weight.
 struct EdgeLinearization {
     residual: Vec6F64,
     jac_a: Mat6F64,
     jac_b: Mat6F64,
-    weight: f64,
+    robust_weight: f64,
 }
 
 impl Graph {
@@ -442,23 +415,13 @@ impl Graph {
         }
         let mut fixed = vec![false; num_poses];
         for &index in fixed_pose_indices {
-            *fixed
-                .get_mut(index)
-                .ok_or(PgoError::FixedPoseOutOfRange { index, num_poses })? = true;
-        }
-        for (i, edge) in edges.iter().enumerate() {
-            for pose in [edge.pose_a, edge.pose_b] {
-                if pose >= num_poses {
-                    return Err(PgoError::EdgePoseOutOfRange {
-                        edge: i,
-                        pose,
-                        num_poses,
-                    });
-                }
+            if let Some(f) = fixed.get_mut(index) {
+                *f = true;
             }
-            if !se3_is_finite(&edge.t_ab_meas)
-                || edge.sqrt_information.iter().any(|v| !v.is_finite())
-            {
+        }
+        let in_range = |e: &&PgoEdge| e.pose_a < num_poses && e.pose_b < num_poses;
+        for (i, edge) in edges.iter().enumerate() {
+            if !(se3_is_finite(&edge.t_ab_meas) && edge.weight.is_finite()) {
                 return Err(PgoError::NonFiniteEdge { edge: i });
             }
             if let Some(scale) = edge.cauchy_scale {
@@ -470,7 +433,11 @@ impl Graph {
 
         let mut pose_to_block = vec![None; num_poses];
         let mut num_blocks = 0;
-        for edge in edges.iter().filter(|e| e.pose_a != e.pose_b) {
+        for edge in edges
+            .iter()
+            .filter(in_range)
+            .filter(|e| e.pose_a != e.pose_b)
+        {
             for pose in [edge.pose_a, edge.pose_b] {
                 if !fixed[pose] && pose_to_block[pose].is_none() {
                     pose_to_block[pose] = Some(num_blocks);
@@ -493,36 +460,42 @@ impl Graph {
 
         let mut active = Vec::with_capacity(edges.len());
         let mut fixed_cost = 0.0;
+        let mut cost_floor = 0.0;
         for (i, edge) in edges.iter().enumerate() {
+            if !in_range(&edge) {
+                continue;
+            }
             let t_ab_meas_inv = edge.t_ab_meas.inverse();
             let candidate = ActiveEdge {
                 a: endpoint(edge.pose_a),
                 b: endpoint(edge.pose_b),
                 t_ab_meas_inv,
                 ad_meas_inv: t_ab_meas_inv.adjoint(),
-                sqrt_information: edge.sqrt_information,
+                weight: edge.weight,
                 cauchy_c_sq: edge.cauchy_scale.map(|c| c * c),
             };
+            let (t_a, t_b) = (&se3[edge.pose_a], &se3[edge.pose_b]);
             // A self-loop's residual `log(M⁻¹)` does not depend on the pose.
-            if edge.pose_a == edge.pose_b {
+            let constant = edge.pose_a == edge.pose_b
+                || matches!(
+                    (candidate.a, candidate.b),
+                    (Endpoint::Fixed(_), Endpoint::Fixed(_))
+                );
+            if constant {
                 fixed_cost += candidate
-                    .cost(&se3[edge.pose_a], &se3[edge.pose_a])
+                    .cost(t_a, t_b)
                     .ok_or(PgoError::NonFiniteEdge { edge: i })?;
                 continue;
             }
-            match (candidate.a, candidate.b) {
-                (Endpoint::Fixed(t_a), Endpoint::Fixed(t_b)) => {
-                    fixed_cost += candidate
-                        .cost(&t_a, &t_b)
-                        .ok_or(PgoError::NonFiniteEdge { edge: i })?;
-                }
-                _ => active.push(candidate),
-            }
+            let magnitude = t_a.t.length() + t_b.t.length() + edge.t_ab_meas.t.length() + 1.0;
+            cost_floor += (COST_FLOOR_ULPS * f64::EPSILON * edge.weight * magnitude).powi(2);
+            active.push(candidate);
         }
 
         Ok(Self {
             edges: active,
             fixed_cost,
+            cost_floor: fixed_cost + cost_floor,
             pose_to_block,
             num_blocks,
         })
@@ -555,31 +528,26 @@ impl Graph {
         total.is_finite().then_some(total)
     }
 
-    /// `Exp(δ_i) · T_i` for every free block.
-    fn retract(&self, states: &[SE3F64], step: &[f64]) -> Vec<SE3F64> {
-        states
-            .iter()
-            .zip(step.as_chunks::<DOF>().0)
-            .map(|(t, d)| {
-                SE3F64::lplus(
-                    Vec3F64::new(d[0], d[1], d[2]),
-                    Vec3F64::new(d[3], d[4], d[5]),
-                    t,
-                )
-            })
-            .collect()
+    /// `out[i] = Exp(δ_i) · states[i]` for every free block.
+    fn retract(&self, states: &[SE3F64], step: &[f64], out: &mut [SE3F64]) {
+        for ((o, t), d) in out.iter_mut().zip(states).zip(step.as_chunks::<DOF>().0) {
+            *o = SE3F64::lplus(
+                Vec3F64::new(d[0], d[1], d[2]),
+                Vec3F64::new(d[3], d[4], d[5]),
+                t,
+            );
+        }
     }
 }
 
 impl ActiveEdge {
-    /// Unwhitened residual `log(M⁻¹ · T_b · T_a⁻¹)` as `(υ, ω)`.
+    /// Unweighted residual `log(M⁻¹ · T_b · T_a⁻¹)` as `(υ, ω)`.
     fn raw_residual(&self, t_a: &SE3F64, t_b: &SE3F64) -> (Vec3F64, Vec3F64) {
         (self.t_ab_meas_inv * (*t_b * t_a.inverse())).log()
     }
 
-    fn whiten(&self, (upsilon, omega): (Vec3F64, Vec3F64)) -> Vec6F64 {
-        self.sqrt_information
-            * Vec6F64::new(upsilon.x, upsilon.y, upsilon.z, omega.x, omega.y, omega.z)
+    fn weighted(&self, (upsilon, omega): (Vec3F64, Vec3F64)) -> Vec6F64 {
+        Vec6F64::new(upsilon.x, upsilon.y, upsilon.z, omega.x, omega.y, omega.z) * self.weight
     }
 
     fn robust_cost(&self, squared: f64) -> f64 {
@@ -590,18 +558,16 @@ impl ActiveEdge {
     }
 
     fn cost(&self, t_a: &SE3F64, t_b: &SE3F64) -> Option<f64> {
-        let cost = self.robust_cost(self.whiten(self.raw_residual(t_a, t_b)).norm_squared());
+        let cost = self.robust_cost(self.weighted(self.raw_residual(t_a, t_b)).norm_squared());
         cost.is_finite().then_some(cost)
     }
 
     fn linearize(&self, t_a: &SE3F64, t_b: &SE3F64) -> EdgeLinearization {
         let (upsilon, omega) = self.raw_residual(t_a, t_b);
-        let residual = self.whiten((upsilon, omega));
-        let jac_a = -(self.sqrt_information * SE3F64::right_jacobian_inverse(upsilon, omega));
-        let jac_b = self.sqrt_information
-            * SE3F64::left_jacobian_inverse(upsilon, omega)
-            * self.ad_meas_inv;
-        let weight = match self.cauchy_c_sq {
+        let residual = self.weighted((upsilon, omega));
+        let jac_a = SE3F64::right_jacobian_inverse(upsilon, omega) * -self.weight;
+        let jac_b = SE3F64::left_jacobian_inverse(upsilon, omega) * self.ad_meas_inv * self.weight;
+        let robust_weight = match self.cauchy_c_sq {
             Some(c_sq) => CauchyKernel.weight(residual.norm_squared(), c_sq),
             None => 1.0,
         };
@@ -609,22 +575,24 @@ impl ActiveEdge {
             residual,
             jac_a,
             jac_b,
-            weight,
+            robust_weight,
         }
     }
 }
 
 // ───── Sparse normal equations ────────────────────────────────────────────
 
-/// `H = Σ w JᵀJ` and `g = Σ w Jᵀr` over free blocks, with the sparse pattern
+/// `H = Σ ρ' JᵀJ` and `g = Σ ρ' Jᵀr` over free blocks, with the sparse pattern
 /// and its symbolic Cholesky built once.
 struct NormalSystem {
     /// Lower-triangular blocks `H[row, col]`, `row ≥ col`.
     blocks: Vec<Mat6F64>,
-    /// Per edge, the block slots `(aa, bb, ab)` it writes, where `ab` holds
-    /// `H[max, min]` of its two free blocks.
+    /// Per active edge, the block slots it writes.
     edge_slots: Vec<EdgeSlots>,
     gradient: Vec<f64>,
+    /// Solution of the last successful [`NormalSystem::solve`].
+    step: Vec<f64>,
+    rhs: Mat<f64>,
     /// Lower triangle of `H` in CSC form; values refilled before each solve.
     matrix: SparseColMat<usize, f64>,
     /// Per stored value: `(block slot, row in block, col in block, diagonal)`.
@@ -636,7 +604,7 @@ struct NormalSystem {
 struct EdgeSlots {
     a: Option<usize>,
     b: Option<usize>,
-    /// Off-diagonal slot and whether `b` is the row block (`H[b, a]`).
+    /// Off-diagonal slot and whether `b` is its row block (`H[b, a]`).
     ab: Option<(usize, bool)>,
 }
 
@@ -653,16 +621,13 @@ impl NormalSystem {
         for block in 0..graph.num_blocks {
             slot(block, block);
         }
+        let free = |e: &Endpoint| match e {
+            Endpoint::Free(i) => Some(*i),
+            Endpoint::Fixed(_) => None,
+        };
         let mut edge_slots = Vec::with_capacity(graph.edges.len());
         for edge in &graph.edges {
-            let a = match edge.a {
-                Endpoint::Free(i) => Some(i),
-                Endpoint::Fixed(_) => None,
-            };
-            let b = match edge.b {
-                Endpoint::Free(i) => Some(i),
-                Endpoint::Fixed(_) => None,
-            };
+            let (a, b) = (free(&edge.a), free(&edge.b));
             let ab = match (a, b) {
                 (Some(a), Some(b)) => Some((slot(a.max(b), a.min(b)), b > a)),
                 _ => None,
@@ -687,29 +652,29 @@ impl NormalSystem {
             }
         }
         let matrix = SparseColMat::<usize, f64>::try_new_from_triplets(dim, dim, &triplets)
-            .map_err(|e| PgoError::Sparse(format!("{e:?}")))?;
+            .map_err(PgoError::Sparse)?;
         let mut value_source = Vec::with_capacity(triplets.len());
         {
             let symbolic = matrix.symbolic();
-            let col_ptr = symbolic.col_ptr();
-            let row_idx = symbolic.row_idx();
+            let (col_ptr, row_idx) = (symbolic.col_ptr(), symbolic.row_idx());
             for col in 0..dim {
                 for &row in &row_idx[col_ptr[col]..col_ptr[col + 1]] {
-                    let key = (row / DOF, col / DOF);
-                    let slot = *slot_of
-                        .get(&key)
-                        .ok_or_else(|| PgoError::Sparse("pattern lost a block".into()))?;
-                    value_source.push((slot, row % DOF, col % DOF, row == col));
+                    // Every stored entry came from a triplet of a keyed block.
+                    if let Some(&slot) = slot_of.get(&(row / DOF, col / DOF)) {
+                        value_source.push((slot, row % DOF, col % DOF, row == col));
+                    }
                 }
             }
         }
         let symbolic = SymbolicLlt::try_new(matrix.symbolic(), Side::Lower)
-            .map_err(|e| PgoError::Sparse(format!("{e:?}")))?;
+            .map_err(|e| PgoError::Sparse(CreationError::Generic(e)))?;
 
         Ok(Self {
             blocks: vec![Mat6F64::zeros(); keys.len()],
             edge_slots,
             gradient: vec![0.0; dim],
+            step: vec![0.0; dim],
+            rhs: Mat::zeros(dim, 1),
             matrix,
             value_source,
             symbolic,
@@ -718,12 +683,12 @@ impl NormalSystem {
 
     fn assemble(&mut self, graph: &Graph, states: &[SE3F64]) {
         self.blocks.iter_mut().for_each(|b| b.fill(0.0));
-        self.gradient.iter_mut().for_each(|g| *g = 0.0);
+        self.gradient.fill(0.0);
         for (edge, slots) in graph.edges.iter().zip(&self.edge_slots) {
             let lin = edge.linearize(graph.pose(&edge.a, states), graph.pose(&edge.b, states));
-            let wr = lin.residual * lin.weight;
-            let wj_a = lin.jac_a * lin.weight;
-            let wj_b = lin.jac_b * lin.weight;
+            let wr = lin.residual * lin.robust_weight;
+            let wj_a = lin.jac_a * lin.robust_weight;
+            let wj_b = lin.jac_b * lin.robust_weight;
             if let (Some(slot), Endpoint::Free(block)) = (slots.a, edge.a) {
                 self.blocks[slot] += lin.jac_a.transpose() * wj_a;
                 add_to(&mut self.gradient, block, &(lin.jac_a.transpose() * wr));
@@ -740,20 +705,26 @@ impl NormalSystem {
         }
     }
 
-    /// Solves `(H + λI) δ = −g`, or `None` if the factorisation or the step is
-    /// not usable at this damping.
-    fn solve(&mut self, lambda: f64) -> Option<Vec<f64>> {
+    /// Solves `(H + λI) δ = −g` into `self.step`; `false` if the factorisation
+    /// or the step is not usable at this damping.
+    fn solve(&mut self, lambda: f64) -> bool {
         let values = self.matrix.val_mut();
         for (value, &(slot, r, c, diagonal)) in values.iter_mut().zip(&self.value_source) {
             *value = self.blocks[slot][(r, c)] + if diagonal { lambda } else { 0.0 };
         }
-        let factor =
+        let Ok(factor) =
             Llt::try_new_with_symbolic(self.symbolic.clone(), self.matrix.as_ref(), Side::Lower)
-                .ok()?;
-        let mut rhs = Mat::from_fn(self.gradient.len(), 1, |row, _| -self.gradient[row]);
-        factor.solve_in_place(&mut rhs);
-        let step: Vec<f64> = (0..self.gradient.len()).map(|i| rhs[(i, 0)]).collect();
-        step.iter().all(|v| v.is_finite()).then_some(step)
+        else {
+            return false;
+        };
+        for (i, g) in self.gradient.iter().enumerate() {
+            self.rhs[(i, 0)] = -g;
+        }
+        factor.solve_in_place(&mut self.rhs);
+        for (i, s) in self.step.iter_mut().enumerate() {
+            *s = self.rhs[(i, 0)];
+        }
+        self.step.iter().all(|v| v.is_finite())
     }
 }
 
@@ -774,7 +745,6 @@ fn validate_params(params: &PgoParams) -> Result<(), PgoError> {
     let checks = [
         ("cost_tolerance", params.cost_tolerance),
         ("gradient_tolerance", params.gradient_tolerance),
-        ("step_tolerance", params.step_tolerance),
         ("initial_lambda", params.initial_lambda),
     ];
     for (name, value) in checks {
@@ -794,7 +764,8 @@ fn se3_is_finite(t: &SE3F64) -> bool {
 /// The rigid transform nearest `pose` in rotation (via its quaternion), or
 /// `None` if it is not finite.
 fn se3_from_pose(pose: &Pose3d) -> Option<SE3F64> {
-    if !(pose.rotation.is_finite() && pose.translation.to_array().iter().all(|v| v.is_finite())) {
+    let translation_finite = pose.translation.to_array().iter().all(|v| v.is_finite());
+    if !(pose.rotation.is_finite() && translation_finite) {
         return None;
     }
     let se3 = SE3F64::new(SO3F64::from_matrix(&pose.rotation), pose.translation);
@@ -831,8 +802,8 @@ mod tests {
         )
     }
 
-    /// A square loop of side 2 m with odometry and one loop-closure edge.
-    fn square(offset: Vec3F64) -> Vec<Pose3d> {
+    /// A square loop of side `2 · scale` with a rising z.
+    fn square(offset: Vec3F64, scale: f64) -> Vec<Pose3d> {
         let corners = [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)];
         corners
             .iter()
@@ -840,12 +811,13 @@ mod tests {
             .map(|(i, &(x, y))| {
                 pose_at(
                     i as f64 * std::f64::consts::FRAC_PI_2,
-                    Vec3F64::new(x, y, 0.1 * i as f64) + offset,
+                    Vec3F64::new(x, y, 0.1 * i as f64) * scale + offset,
                 )
             })
             .collect()
     }
 
+    /// Odometry around the loop, closing back to pose 0.
     fn loop_edges(truth: &[Pose3d]) -> Vec<PgoEdge> {
         let n = truth.len();
         (0..n)
@@ -853,7 +825,9 @@ mod tests {
             .collect()
     }
 
-    fn perturbed(truth: &[Pose3d]) -> Vec<Pose3d> {
+    /// Every pose but the first moved by a camera-frame twist, translation
+    /// scaled by `scale`.
+    fn perturbed(truth: &[Pose3d], scale: f64) -> Vec<Pose3d> {
         truth
             .iter()
             .enumerate()
@@ -862,7 +836,9 @@ mod tests {
                     return *p;
                 }
                 let k = i as f64;
-                pose_from_se3(&(twist([0.05 * k, -0.03, 0.02 * k, 0.01, -0.02 * k, 0.04]) * se3(p)))
+                let s = scale;
+                let delta = twist([0.05 * k * s, -0.03 * s, 0.02 * k * s, 0.01, -0.02 * k, 0.04]);
+                pose_from_se3(&(delta * se3(p)))
             })
             .collect()
     }
@@ -883,11 +859,7 @@ mod tests {
         let t_a = twist([0.3, -1.2, 0.7, 0.4, -0.2, 0.9]);
         let t_b = twist([-0.5, 0.8, 1.1, -0.3, 0.6, 0.2]);
         let meas = twist([0.1, 0.2, -0.3, 0.2, 0.1, -0.4]);
-        let mut sqrt_information = Mat6F64::identity() * 2.0;
-        sqrt_information[(0, 3)] = 0.5;
-        let edge = PgoEdge::new(0, 1, meas)
-            .with_sqrt_information(sqrt_information)
-            .with_cauchy_scale(1.0);
+        let edge = PgoEdge::new(0, 1, meas).with_weight(2.0);
         let graph = Graph::new(&[Pose3d::IDENTITY; 2], &[edge], &[]).unwrap();
         let active = &graph.edges[0];
         let lin = active.linearize(&t_a, &t_b);
@@ -898,11 +870,11 @@ mod tests {
             let plus = twist(d);
             d[k] = -EPS;
             let minus = twist(d);
-            let fd_a = (active.whiten(active.raw_residual(&(plus * t_a), &t_b))
-                - active.whiten(active.raw_residual(&(minus * t_a), &t_b)))
+            let fd_a = (active.weighted(active.raw_residual(&(plus * t_a), &t_b))
+                - active.weighted(active.raw_residual(&(minus * t_a), &t_b)))
                 / (2.0 * EPS);
-            let fd_b = (active.whiten(active.raw_residual(&t_a, &(plus * t_b)))
-                - active.whiten(active.raw_residual(&t_a, &(minus * t_b))))
+            let fd_b = (active.weighted(active.raw_residual(&t_a, &(plus * t_b)))
+                - active.weighted(active.raw_residual(&t_a, &(minus * t_b))))
                 / (2.0 * EPS);
             for row in 0..DOF {
                 assert!(
@@ -920,30 +892,33 @@ mod tests {
     #[test]
     fn gradient_matches_cost_finite_difference() {
         const EPS: f64 = 1e-6;
-        let truth = square(Vec3F64::ZERO);
-        let poses = perturbed(&truth);
+        let truth = square(Vec3F64::ZERO, 1.0);
+        let poses = perturbed(&truth, 1.0);
         let mut edges = loop_edges(&truth);
         edges[3] = edges[3].with_cauchy_scale(0.1).with_weight(3.0);
         let graph = Graph::new(&poses, &edges, &[0]).unwrap();
         let states = graph.initial_states(&poses).unwrap();
+        let mut trial = states.clone();
         let mut normal = NormalSystem::new(&graph).unwrap();
         normal.assemble(&graph, &states);
         let mut step = vec![0.0; normal.gradient.len()];
         for i in 0..step.len() {
             step[i] = EPS;
-            let plus = graph.cost(&graph.retract(&states, &step)).unwrap();
+            graph.retract(&states, &step, &mut trial);
+            let plus = graph.cost(&trial).unwrap();
             step[i] = -EPS;
-            let minus = graph.cost(&graph.retract(&states, &step)).unwrap();
+            graph.retract(&states, &step, &mut trial);
+            let minus = graph.cost(&trial).unwrap();
             step[i] = 0.0;
-            // cost = Σρ(‖r‖²), so ∂cost/∂δ = 2 Σ w Jᵀr = 2 g.
+            // cost = Σρ(‖r‖²), so ∂cost/∂δ = 2 Σ ρ' Jᵀr = 2 g.
             let fd = (plus - minus) / (2.0 * EPS);
             assert!((fd - 2.0 * normal.gradient[i]).abs() < 1e-5, "{i}: {fd}");
         }
     }
 
     #[test]
-    fn consistent_measurement_has_zero_residual() {
-        let truth = square(Vec3F64::ZERO);
+    fn consistent_measurements_stop_at_once() {
+        let truth = square(Vec3F64::ZERO, 1.0);
         let edges = loop_edges(&truth);
         let result = pose_graph_optimize(&truth, &edges, &[0], &PgoParams::default()).unwrap();
         assert!(result.initial_cost < 1e-20);
@@ -953,8 +928,8 @@ mod tests {
 
     #[test]
     fn loop_graph_converges_to_truth() {
-        let truth = square(Vec3F64::ZERO);
-        let poses = perturbed(&truth);
+        let truth = square(Vec3F64::ZERO, 1.0);
+        let poses = perturbed(&truth, 1.0);
         let edges = loop_edges(&truth);
         let result = pose_graph_optimize(&poses, &edges, &[0], &PgoParams::default()).unwrap();
         assert!(result.converged);
@@ -964,33 +939,55 @@ mod tests {
         assert_eq!(result.poses[0], poses[0]);
     }
 
-    // Regression for #1441: the f32 solver stopped converging once the graph sat
-    // kilometres from the world origin.
+    // The f32 solver stopped converging once the graph sat kilometres from the
+    // world origin (#1441). Here the Jacobians see only relative transforms.
     #[test]
     fn far_from_origin_converges_like_at_origin() {
-        let edges = loop_edges(&square(Vec3F64::ZERO));
+        let edges = loop_edges(&square(Vec3F64::ZERO, 1.0));
         let params = PgoParams::default();
-        let near =
-            pose_graph_optimize(&perturbed(&square(Vec3F64::ZERO)), &edges, &[0], &params).unwrap();
-        // 1 km to 1000 km. Up to 10 km the solve takes the same steps as at the
-        // origin; further out the absolute coordinates' rounding (~1e-10 m at
-        // 1000 km) sets a cost floor that costs a few rejected trials.
-        for (offset, same_trials) in [(1e3, true), (1e4, true), (1e6, false)] {
+        let near = pose_graph_optimize(
+            &perturbed(&square(Vec3F64::ZERO, 1.0), 1.0),
+            &edges,
+            &[0],
+            &params,
+        )
+        .unwrap();
+        for offset in [1e3, 1e4, 1e6] {
             let offset = Vec3F64::new(offset, -0.5 * offset, 0.25 * offset);
-            let truth = square(offset);
-            let far = pose_graph_optimize(&perturbed(&truth), &edges, &[0], &params).unwrap();
+            let truth = square(offset, 1.0);
+            let far = pose_graph_optimize(&perturbed(&truth, 1.0), &edges, &[0], &params).unwrap();
             assert!(far.converged);
             assert!((far.initial_cost - near.initial_cost).abs() < 1e-6 * near.initial_cost);
-            if same_trials {
-                assert_eq!(far.iterations, near.iterations);
-            }
+            assert!(far.iterations <= near.iterations, "{offset:?}");
             assert!(max_pose_error(&far.poses, &truth) < 1e-8);
+        }
+    }
+
+    // The same graph in millimetres: the cost reaches the rounding floor of
+    // its larger coordinates and must stop there as converged rather than
+    // spend the trial budget on steps it cannot resolve. (Unit weights make
+    // millimetre translations dominate the radian rotations, so this takes
+    // more steps than in metres; that is the weighting, not the stop test.)
+    #[test]
+    fn millimetre_graph_stops_at_the_rounding_floor() {
+        let params = PgoParams {
+            max_iterations: 100,
+            ..PgoParams::default()
+        };
+        for offset in [0.0, 87_000.0] {
+            let truth = square(Vec3F64::new(offset, 0.0, 0.0), 1000.0);
+            let poses = perturbed(&truth, 1000.0);
+            let edges = loop_edges(&truth);
+            let result = pose_graph_optimize(&poses, &edges, &[0], &params).unwrap();
+            assert!(result.converged, "{offset}: {result:?}");
+            assert!(result.iterations < 60, "{offset}: {}", result.iterations);
+            assert!(max_pose_error(&result.poses, &truth) < 1e-6);
         }
     }
 
     #[test]
     fn cauchy_down_weights_a_false_loop_edge() {
-        let truth = square(Vec3F64::ZERO);
+        let truth = square(Vec3F64::ZERO, 1.0);
         let mut edges = loop_edges(&truth);
         // A wrong loop closure: claims pose 2 coincides with pose 0.
         edges.push(PgoEdge::new(0, 2, SE3F64::IDENTITY));
@@ -1011,24 +1008,24 @@ mod tests {
     }
 
     #[test]
-    fn weight_matches_scaled_sqrt_information() {
-        let truth = square(Vec3F64::ZERO);
-        let poses = perturbed(&truth);
-        let mut weighted = loop_edges(&truth);
-        weighted[1] = weighted[1].with_weight(4.0);
-        let mut info = weighted.clone();
-        info[1] = info[1].with_sqrt_information(Mat6F64::identity() * 4.0);
-        let params = PgoParams::default();
-        let a = pose_graph_optimize(&poses, &weighted, &[0], &params).unwrap();
-        let b = pose_graph_optimize(&poses, &info, &[0], &params).unwrap();
-        assert_eq!(a.final_cost, b.final_cost);
-        assert_eq!(a.poses, b.poses);
+    fn weight_scales_the_cost_quadratically() {
+        let truth = square(Vec3F64::ZERO, 1.0);
+        let poses = perturbed(&truth, 1.0);
+        let edges = loop_edges(&truth);
+        let weighted: Vec<_> = edges.iter().map(|e| e.with_weight(3.0)).collect();
+        let params = PgoParams {
+            max_iterations: 0,
+            ..PgoParams::default()
+        };
+        let a = pose_graph_optimize(&poses, &edges, &[0], &params).unwrap();
+        let b = pose_graph_optimize(&poses, &weighted, &[0], &params).unwrap();
+        assert!((b.initial_cost - 9.0 * a.initial_cost).abs() < 1e-12 * b.initial_cost);
     }
 
     #[test]
     fn fixed_and_isolated_poses_are_unchanged() {
-        let truth = square(Vec3F64::ZERO);
-        let mut poses = perturbed(&truth);
+        let truth = square(Vec3F64::ZERO, 1.0);
+        let mut poses = perturbed(&truth, 1.0);
         let isolated = pose_at(0.3, Vec3F64::new(5.0, 5.0, 5.0));
         poses.push(isolated);
         let edges = loop_edges(&truth);
@@ -1040,8 +1037,8 @@ mod tests {
     }
 
     #[test]
-    fn fixed_fixed_edge_adds_constant_cost() {
-        let truth = square(Vec3F64::ZERO);
+    fn constant_edges_add_constant_cost() {
+        let truth = square(Vec3F64::ZERO, 1.0);
         let mut edges = loop_edges(&truth);
         // Off by a 0.1 m translation in cam_2's frame: residual norm 0.1.
         let off = twist([0.1, 0.0, 0.0, 0.0, 0.0, 0.0]) * measurement(&truth, 0, 2);
@@ -1054,8 +1051,21 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_indices_are_ignored() {
+        let truth = square(Vec3F64::ZERO, 1.0);
+        let poses = perturbed(&truth, 1.0);
+        let mut edges = loop_edges(&truth);
+        let params = PgoParams::default();
+        let reference = pose_graph_optimize(&poses, &edges, &[0], &params).unwrap();
+        edges.push(PgoEdge::new(0, 9, SE3F64::IDENTITY));
+        let result = pose_graph_optimize(&poses, &edges, &[0, 7], &params).unwrap();
+        assert_eq!(result.poses, reference.poses);
+        assert_eq!(result.final_cost, reference.final_cost);
+    }
+
+    #[test]
     fn invalid_inputs_are_rejected() {
-        let truth = square(Vec3F64::ZERO);
+        let truth = square(Vec3F64::ZERO, 1.0);
         let edges = loop_edges(&truth);
         let params = PgoParams::default();
         let run = |poses: &[Pose3d], edges: &[PgoEdge], fixed: &[usize], params: &PgoParams| {
@@ -1068,23 +1078,6 @@ mod tests {
         assert!(matches!(
             run(&truth, &[], &[], &params),
             PgoError::EmptyEdges
-        ));
-        assert!(matches!(
-            run(
-                &truth,
-                &[PgoEdge::new(0, 9, SE3F64::IDENTITY)],
-                &[],
-                &params
-            ),
-            PgoError::EdgePoseOutOfRange {
-                edge: 0,
-                pose: 9,
-                num_poses: 4
-            }
-        ));
-        assert!(matches!(
-            run(&truth, &edges, &[7], &params),
-            PgoError::FixedPoseOutOfRange { index: 7, .. }
         ));
         assert!(matches!(
             run(&truth, &[edges[0].with_weight(f64::NAN)], &[], &params),
@@ -1119,8 +1112,8 @@ mod tests {
 
     #[test]
     fn gauge_free_graph_still_reduces_cost() {
-        let truth = square(Vec3F64::ZERO);
-        let poses = perturbed(&truth);
+        let truth = square(Vec3F64::ZERO, 1.0);
+        let poses = perturbed(&truth, 1.0);
         let result =
             pose_graph_optimize(&poses, &loop_edges(&truth), &[], &PgoParams::default()).unwrap();
         assert!(result.final_cost < 1e-12, "{}", result.final_cost);

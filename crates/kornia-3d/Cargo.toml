@@ -51,6 +51,10 @@ name = "bench_affine_ba"
 harness = false
 name = "bench_dense_llt"
 
+[[bench]]
+harness = false
+name = "bench_pgo"
+
 [dependencies]
 bincode = { workspace = true }
 cudarc = { workspace = true, optional = true }

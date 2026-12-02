@@ -1,1 +1,0 @@
-`kornia_3d::pgo::pose_graph_optimize` converges on graphs far from the world origin (#1441): its Jacobians depend only on relative transforms, and a graph moved 10 km away takes the same steps as at the origin.
