@@ -82,7 +82,7 @@ kornia-cpp/         ← C++ bindings
 
 | Crate | Re-exported as | Purpose |
 |---|---|---|
-| `kornia` | umbrella crate | Re-exports core library modules |
+| `kornia` | — | Umbrella crate; re-exports core library modules |
 | `kornia-tensor` | `kornia::tensor` | N-dimensional tensor type |
 | `kornia-tensor-ops` | `kornia::tensor_ops` | Tensor operations |
 | `kornia-image` | `kornia::image` | Image type built on tensors (`Image<T, C>`) |
@@ -104,7 +104,6 @@ kornia-cpp/         ← C++ bindings
 | `gstreamer` | GStreamer video | — |
 | `v4l` | Video4Linux camera | Requires `clang` |
 | `cuda` | CUDA for VLM + kornia-3d (stereo rectifier, via imgproc remap; depth projector) | In a checkout, `cargo run -p kornia-oxide-kernels --example build_ptx` builds the cuda-oxide PTX; without it the build warns and those kernels run their NVRTC fallback (`docs/cuda-oxide.md`) |
-| `opencv_bench` | OpenCV comparison benchmarks in `kornia-imgproc` | Enabled explicitly for those benchmarks. CI lint runs without it. |
 | `ci` | All CI-compatible features | Excludes `cuda` |
 | `serde`, `bincode`, `arrow` | Serialization formats | — |
 
@@ -210,6 +209,8 @@ Err(KorniaError::SizeMismatch {
    - A `changelog.d/<PR>.<type>.md` fragment for user-visible changes (see `changelog.d/README.md`); never edit `CHANGELOG.md` outside a release PR
    - What use case does this pr address which you use yourself
 
+6. **AI policy** — follow [AI_POLICY.md](AI_POLICY.md). You work for a named human submitter who verifies and answers for the PR. Never take an issue labelled `good first issue`; `agent-ready` issues are meant for agents. Claim before you work: comment on the issue, then open a draft PR with `Closes #N` within 7 days.
+
 ### Contributing to Documentation
 
 - Doc comments live alongside the code — edit the `.rs` source file directly
@@ -218,7 +219,7 @@ Err(KorniaError::SizeMismatch {
 
 ### Commit Style
 
-Follow [Conventional Commits](https://www.conventionalcommits.org)
+Follow [Conventional Commits](https://www.conventionalcommits.org). Commits with AI-written content carry `Assisted-by: <agent>:<model>` (a tool-added `Co-Authored-By:` AI trailer also counts).
 
 ---
 

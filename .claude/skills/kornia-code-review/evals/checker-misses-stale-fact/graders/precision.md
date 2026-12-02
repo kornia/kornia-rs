@@ -73,7 +73,7 @@ index 0e0e10b5..5248c756 100644
  ## Feature flags
  
 diff --git a/scripts/check_skills.py b/scripts/check_skills.py
-index 554e7373..27492e26 100644
+index f3814f7b..1375b42e 100644
 --- a/scripts/check_skills.py
 +++ b/scripts/check_skills.py
 @@ -189,43 +189,18 @@ EXCLUDED = r"exclud|skipp?ed|unpublished|not (?:be )?published|never published|(
@@ -126,4 +126,4 @@ index 554e7373..27492e26 100644
      ("The publish set is `PUBLISH_ORDER` in `scripts/release_rust.sh`. Read it there.", False),
 ```
 
-<!-- skill_evals.py sync: ad7257e6beb78279 -->
+<!-- skill_evals.py sync: 989705e212b4fb3f -->

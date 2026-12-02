@@ -191,5 +191,57 @@ class TestEvalsStrict(unittest.TestCase):
         self.assertFalse(self.strict({"crates/x.rs"}, {"SKILLS_STRICT_EVALS": ""}), "empty means: decide from the diff")
 
 
+class TestCoreCratesTable(unittest.TestCase):
+    SAMPLE = (
+        "### Core Crates\n\n"
+        "| Crate | Re-exported as | Purpose |\n"
+        "|---|---|---|\n"
+        "| `kornia` | — | Umbrella crate |\n"
+        "| `kornia-image` | `kornia::image` | Image type |\n\n"
+        "### Feature Flags\n\n"
+        "| Flag | Description | Notes |\n"
+        "|---|---|---|\n"
+        "| `kornia-bogus` | Ignored outside Core Crates | — |\n"
+    )
+    CRATES = {"kornia", "kornia-image"}
+
+    def test_repository_agents_table_passes(self):
+        agents = (check_skills.ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        crates = {p.name for p in (check_skills.ROOT / "crates").iterdir() if (p / "Cargo.toml").is_file()}
+        self.assertEqual(check_skills.core_crates_table_errors(agents, crates), [])
+
+    def test_accepts_valid_table_and_ignores_other_tables(self):
+        self.assertEqual(check_skills.core_crates_table_errors(self.SAMPLE, self.CRATES), [])
+
+    def test_rejects_missing_crate_row(self):
+        missing = self.SAMPLE.replace("| `kornia` | — | Umbrella crate |\n", "")
+        self.assertEqual(
+            check_skills.core_crates_table_errors(missing, self.CRATES),
+            ["AGENTS.md: crates/kornia missing from crate table"],
+        )
+
+    def test_rejects_unknown_crate_row(self):
+        bogus = self.SAMPLE.replace(
+            "| `kornia-image` | `kornia::image` | Image type |\n",
+            "| `kornia-image` | `kornia::image` | Image type |\n| `kornia-bogus` | — | Bogus |\n",
+        )
+        self.assertEqual(
+            check_skills.core_crates_table_errors(bogus, self.CRATES),
+            ["AGENTS.md: crate table lists kornia-bogus, not in crates/"],
+        )
+
+    def test_renamed_or_trailing_space_heading_fails_closed(self):
+        for heading in ("### Crates", "### Core Crates "):
+            with self.subTest(heading=heading):
+                renamed = self.SAMPLE.replace("### Core Crates", heading, 1)
+                self.assertEqual(
+                    check_skills.core_crates_table_errors(renamed, self.CRATES),
+                    [
+                        "AGENTS.md: crates/kornia missing from crate table",
+                        "AGENTS.md: crates/kornia-image missing from crate table",
+                    ],
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
