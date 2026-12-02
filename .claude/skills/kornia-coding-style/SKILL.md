@@ -1,6 +1,6 @@
 ---
 name: kornia-coding-style
-description: Use when writing or reviewing Rust under crates/ in kornia-rs. Covers project-specific names, errors, documentation, safety, and tests.
+description: Use when writing or reviewing Rust in kornia-rs — naming (<output>_from_<input>), error handling with thiserror, no unwrap/expect in library code, rustdoc, SAFETY comments, named constants, test layout. Trigger on any Rust edit under crates/.
 ---
 
 # kornia-rs coding style
@@ -10,18 +10,18 @@ for the workspace checks and CI features.
 
 - Use `snake_case` functions and variables and `PascalCase` types. Name
   conversions `<output>_from_<input>`. Metadata APIs use `*_layout`. Prefer domain-specific names.
-- Library crates use contextual `thiserror` errors. Propagate failures with
-  `?` and avoid `unwrap`, `expect`, and `panic` in library code.
+- Library crates use contextual `thiserror` errors. No `unwrap()`, `expect()`,
+  or `panic!()` in library code; propagate failures with `?`.
 - Each crate has `//!` documentation. Use English comments to explain invariants
   and rationale. Keep AI and prompt commentary out of the source.
-- Public items have rustdoc. Document non-obvious arguments, `# Errors` for
-  fallible APIs, and `# Panics` where relevant. Non-trivial public APIs have
-  a compilable example.
+- Public items have rustdoc. Document non-obvious arguments and return values,
+  `# Errors` for fallible APIs, and `# Panics` where relevant. Non-trivial
+  public APIs have a compilable example.
 - Every `unsafe` block has a preceding `// SAFETY:` comment that establishes
   its soundness. Prefer safe abstractions where they fit.
-- Name repeated or non-obvious semantic values. Choose iterators or indexed
-  loops for clarity and measured kernel performance. Use `Option` for absence
-  of one value and collections for zero-or-more results.
+- Use named `const`s for repeated or non-obvious values. Choose iterators or
+  indexed loops for clarity and measured kernel performance. Use `Option` for
+  absence of one value and collections for zero-or-more results.
 - Borrow rather than clone and use preallocated outputs in hot paths.
 - Reuse existing kornia-rs utilities. Search across crates by operation and
   signature as described in [kornia-code-review §0b](../kornia-code-review/SKILL.md#0b-reuse-duplication-and-novelty-library-code).
