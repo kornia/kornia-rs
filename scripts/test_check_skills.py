@@ -57,6 +57,16 @@ class TestEvalSelfReview(unittest.TestCase):
             )
         )
 
+    def test_rejects_an_unresolved_fix_now_finding(self):
+        body = self.review.replace(
+            "§4 — no finding — checked the diff — [inferred]",
+            "§4 — minor — bug — fix — fix-now — [inferred]",
+        )
+        self.assertEqual(
+            check_skills.self_review_error(body, library=True),
+            "unresolved blocking/fix-now finding",
+        )
+
     def test_tag_after_self_review_does_not_count(self):
         body = self.review.replace("[inferred]", "") + "\n## Tests\n[measured]"
         self.assertEqual(check_skills.self_review_error(body, library=True), "missing [measured] or [inferred] line")

@@ -266,6 +266,16 @@ const WITH_REUSE_REVIEW = buildBody([
   assert.equal(fixedBeforeReview.accepted, false, "a fix before Reviewed-at should fail");
   assert.match(fixedBeforeReview.comment || "", /unresolved/);
 
+  for (const status of ["identical", "diverged"]) {
+    const res = await validate(blockingFixed, docsFile, {
+      comparisons: {
+        ...fixedComparisons,
+        [`${REVIEWED_AT}..${FIXED_IN}`]: status,
+      },
+    });
+    assert.equal(res.accepted, false, `a fix with after-review status=${status} should fail`);
+  }
+
   const fixedNotOnBranch = await validate(blockingFixed, docsFile, {
     comparisons: {
       ...fixedComparisons,
@@ -273,6 +283,27 @@ const WITH_REUSE_REVIEW = buildBody([
     },
   });
   assert.equal(fixedNotOnBranch.accepted, false, "a fix not on the branch should fail");
+
+  const fixedAheadOfHead = await validate(blockingFixed, docsFile, {
+    comparisons: {
+      ...fixedComparisons,
+      [`${FIXED_IN}..${PR_HEAD}`]: "behind",
+    },
+  });
+  assert.equal(fixedAheadOfHead.accepted, false, "a fix ahead of the PR head should fail");
+
+  const fixedAtHead = buildBody([
+    "Verdict: request changes",
+    `foo.rs:1 — blocking — bug — fix — fix-now — fixed-in: ${PR_HEAD} — [inferred]`,
+    "Skill gaps: none",
+  ].join("\n"));
+  const fixedAtHeadRes = await validate(fixedAtHead, docsFile, {
+    comparisons: {
+      [`${REVIEWED_AT}..${PR_HEAD}`]: "ahead",
+      [`${PR_HEAD}..${PR_HEAD}`]: "identical",
+    },
+  });
+  assert.equal(fixedAtHeadRes.accepted, true, "a fix at the PR head should pass");
 
   const fixNowFixed = buildBody([
     "Verdict: request changes",

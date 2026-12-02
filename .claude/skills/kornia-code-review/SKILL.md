@@ -98,7 +98,8 @@ Both formats:
   `fixed-in: <sha>` on the same line. The fix commit must be after
   `Reviewed-at` and an ancestor of the PR head; the receipt stays valid and
   the review is not re-run. A `request changes` verdict may stay once every
-  actionable finding is marked `fixed-in`.
+  actionable finding is marked `fixed-in`. A finding fixed only by editing
+  the PR body (no fix commit) is re-reviewed; `fixed-in` is for fix commits.
 - Always blocking: no linked issue or an unreadable one, an out-of-scope
   hunk, a needed split, a missing Self-review. A finding whose fix is "split it out", "drop the
   hunk" or "move it to its own PR" is one of these, so it is blocking.
