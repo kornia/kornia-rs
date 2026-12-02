@@ -23,6 +23,13 @@ repos:
       pass_filenames: false
   - repo: local
     hooks:
+    - id: fmt-oxide-device
+      # Not a workspace member (built from Cargo.toml.in), so the fmt hook above
+      # does not reach it.
+      name: rustfmt kornia-oxide-kernels device sources
+      entry: rustfmt --edition 2024
+      language: system
+      files: ^crates/kornia-oxide-kernels/device/src/.*\.rs$
     - id: changelog-fragments
       name: changelog.d fragments are valid
       entry: python3 scripts/changelog.py preview

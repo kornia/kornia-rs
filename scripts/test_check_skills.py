@@ -257,9 +257,11 @@ class TestEdition(unittest.TestCase):
             check_skills.workspace_edition('[workspace.package]\nversion = "1"\nedition = "2024"\n'), "2024")
 
     def test_flags_a_stale_edition_but_not_a_style_edition(self):
-        docs = {"a": "Rust edition **2024**", "b": "rustfmt style edition 2021", "c": "(edition 2021, MSRV 1.89)"}
+        docs = {"a": "Rust edition **2024**", "b": "rustfmt style edition 2021", "c": "(edition 2021, MSRV 1.89)",
+                "d": "the Rust 2021 edition"}
         self.assertEqual(check_skills.edition_errors(docs, "2024"),
-                         ["c: edition 2021 != Cargo.toml [workspace.package] edition 2024"])
+                         ["c: edition 2021 != Cargo.toml [workspace.package] edition 2024",
+                          "d: edition 2021 != Cargo.toml [workspace.package] edition 2024"])
 
     def test_missing_edition_fails_closed(self):
         self.assertEqual(len(check_skills.edition_errors({}, None)), 1)

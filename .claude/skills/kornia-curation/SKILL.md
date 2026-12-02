@@ -14,7 +14,7 @@ cross-checks it.
 | Fact | Source | Restated in skills? |
 |---|---|---|
 | MSRV | root `Cargo.toml` `rust-version` | yes, in skills, AGENTS.md, CONTRIBUTING.md, Copilot instructions |
-| Edition | root `Cargo.toml` `[workspace.package] edition` | yes, same docs as MSRV |
+| Edition | root `Cargo.toml` `[workspace.package] edition` | yes, same docs as MSRV; name only the workspace edition there |
 | Publish set / order | `scripts/release_rust.sh` (`PUBLISH_ORDER`, `NOT_PUBLISHED`) | no — link only; a sentence calling a `PUBLISH_ORDER` crate (`kornia-x` or short name) excluded / not published fails the check |
 | pixi tasks | `pixi.toml` `[tasks]` / `[feature.*.tasks]` | yes, every `pixi run [-e env] <task>` is checked |
 | CI commands | `.github/workflows/*.yml` | summarised; workflow file wins |

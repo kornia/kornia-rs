@@ -279,7 +279,7 @@ def self_review_error(body: str, library: bool) -> str | None:
     return None
 
 
-EDITION = re.compile(r"(?<![Ss]tyle )\b[Ee]dition\W{0,6}(\d{4})\b")
+EDITION = re.compile(r"(?<![Ss]tyle )\b[Ee]dition\W{0,6}(\d{4})\b|\b(\d{4})[- ][Ee]dition\b")
 
 
 def workspace_edition(cargo_toml: str) -> str | None:
@@ -293,7 +293,8 @@ def edition_errors(docs: dict[str, str], edition: str | None) -> list[str]:
     if not edition:
         return ["could not read [workspace.package] edition from Cargo.toml"]
     return [f"{where}: edition {v} != Cargo.toml [workspace.package] edition {edition}"
-            for where, text in docs.items() for v in EDITION.findall(text) if v != edition]
+            for where, text in docs.items() for m in EDITION.finditer(text)
+            for v in [m.group(1) or m.group(2)] if v != edition]
 
 
 def core_crates_table_errors(text: str, crates: set[str]) -> list[str]:
