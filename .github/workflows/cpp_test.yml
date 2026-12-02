@@ -10,6 +10,7 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/cpp_test.yml"
   pull_request:
     branches:
@@ -19,6 +20,7 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/cpp_test.yml"
 
 permissions:
@@ -53,7 +55,7 @@ jobs:
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
 
       - name: Build and run C++ tests
         # On macOS the pixi/conda cxx-compiler has no SDKROOT, so its clang can't
@@ -77,7 +79,7 @@ jobs:
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
 
       - name: Check formatting
         run: pixi run cpp-fmt-check

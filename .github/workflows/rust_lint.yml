@@ -14,6 +14,7 @@ on:
       - ".cargo/config.toml"
       - "scripts/cuda-oxide/**"
       - ".github/actions/cuda-oxide-ptx/**"
+      - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/rust_lint.yml"
   pull_request:
     branches:
@@ -27,6 +28,7 @@ on:
       - ".cargo/config.toml"
       - "scripts/cuda-oxide/**"
       - ".github/actions/cuda-oxide-ptx/**"
+      - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/rust_lint.yml"
 
 permissions:
@@ -60,7 +62,7 @@ jobs:
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
 
       - name: Run ${{ matrix.name }}
         run: pixi run ${{ matrix.command }}
@@ -129,7 +131,7 @@ jobs:
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
 
       - name: Run cargo check
         # The pixi/conda cxx-compiler has no SDKROOT, so its clang can't find the
