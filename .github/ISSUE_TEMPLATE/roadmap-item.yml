@@ -55,7 +55,7 @@ body:
     id: verify
     attributes:
       label: How to verify
-      description: Exact commands, as kornia-rs CI runs them. `pixi run pr-check` (skills, fmt, clippy, check, tests) always runs; list the targeted ones.
+      description: Exact commands, as kornia-rs CI runs them. `pixi run pr-check` (skills, fmt, clippy, check, tests) runs on Rust/build changes; list the targeted ones.
       render: bash
       placeholder: |
         pixi run pr-check

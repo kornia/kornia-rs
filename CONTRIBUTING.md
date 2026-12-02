@@ -414,7 +414,7 @@ Fix any failing checks before your PR will be considered.
 - Keep PRs focused and small when possible (see [Best Practices](#best-practices)); include tests and documentation updates.
 - Ensure the local checks for your change pass before pushing (see [`kornia-workflow`](.claude/skills/kornia-workflow/SKILL.md)):
   - `pre-commit run -a`
-  - Rust changes: `pixi run rust-lint` and `pixi run rust-test` (and `pixi run test-all` for all features if relevant)
+  - Rust changes: `pixi run pr-check` (and `pixi run test-all` for all features if relevant)
   - Docs/skills-only changes: `pixi run skills-check`
 - Commit style: conventional commits are recommended (e.g., `feat:`, `fix:`, `docs:`). This helps with changelog and release notes.
 

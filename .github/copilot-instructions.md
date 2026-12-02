@@ -52,7 +52,7 @@ When reviewing code changes, verify:
 - Code follows guidelines in [CONTRIBUTING.md](../CONTRIBUTING.md)
 - Code meets the PR requirements in [CONTRIBUTING.md](../CONTRIBUTING.md#policies-and-guidelines)
 - Tests are included for new functionality
-- Applicable checks from `kornia-workflow` pass (`pixi run rust-lint` and `pixi run rust-test` for Rust changes)
+- Applicable checks from `kornia-workflow` pass (`pixi run pr-check` for Rust changes)
 - PR includes proof of local test execution (test logs)
 - Code uses `kornia-rs` utilities instead of reinventing existing functionality
 - Error handling uses `Result<T, E>` appropriately

@@ -14,10 +14,10 @@ Pick the checks that match the files and behavior you changed (combine rows for 
 
 | Change | Local checks |
 |---|---|
-| Rust code, `Cargo.toml`, or changes affecting the Rust build | `pixi run pr-check` (`skills-check` + `rust-fmt-check` + `rust-clippy` + `rust-check` + `rust-test`). Use `pixi run rust-test-package <crate>` while iterating. |
-| Rust API docs or examples | Add affected doctests (`cargo test --doc -p <crate>`) or run the changed example (`.rs` edits still need `pixi run rust-fmt-check` and `pixi run rust-clippy`). |
+| Rust code or Rust build inputs (`crates/**` code, `examples/**`, `Cargo.toml`, `Cargo.lock`, `pixi.toml`, `.cargo/config.toml`, `scripts/cuda-oxide/**`) | `pixi run pr-check` (`skills-check` + `rust-fmt-check` + `rust-clippy` + `rust-check` + `rust-test`). Use `pixi run rust-test-package <crate>` while iterating. |
+| Doc comments, examples, or rustdoc READMEs only (no code change) | Instead of `pixi run pr-check`: run `cargo test --doc -p <crate>` for the affected crate (including `crates/kornia/README.md` → `cargo test --doc -p kornia`), or build and run the changed example, plus `pixi run rust-fmt-check` and `pixi run rust-clippy` for `.rs` edits. |
 | Python or C++ bindings (or Rust APIs they expose) | Add `pixi run py-test` (builds with maturin first) or `pixi run cpp-test` (`cpp-fmt-check` for C++ formatting). |
-| Docs, skills, or contributor tooling only | `pixi run skills-check`; for checker changes also `python3 scripts/test_check_skills.py`. Exercise any changed workflow or script. |
+| Docs, skills, or contributor tooling only (none of the Rust build inputs above changed) | `pixi run skills-check`; for checker changes also `python3 scripts/test_check_skills.py`. Exercise any changed workflow or script. |
 | Workspace dependency or version changes | `python3 scripts/check_version_pins.py` and `bash scripts/release_rust.sh --check` (also pre-commit hooks). Check advisories for new dependencies (`security_audit.yml` runs in CI). |
 
 Then self-review: run `kornia-code-review` in a fresh session or
@@ -27,7 +27,7 @@ a subagent with no authoring context (not a fork) on
 `pr-validation.yml` fails while it is empty.
 Be ready to explain any line when a reviewer asks.
 
-Equivalent pieces:
+Commands:
 
 ```bash
 pixi run pr-check                     # skills-check + rust-fmt-check + rust-clippy + rust-check + rust-test
