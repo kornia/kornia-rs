@@ -81,7 +81,7 @@ New roadmap work uses the **Roadmap item** issue form. Record dependencies as na
 - Claim as [AI_POLICY.md](AI_POLICY.md) section 6 says: a comment with a one-line plan, then
   a draft PR with `Closes #N` within 7 days, or the claim lapses.
 - Land as [Development Workflow](#development-workflow) and [Pull Request](#pull-request)
-  say: `pixi run pr-check`, a `kornia-code-review` self-review in a fresh session, the PR template
+  say: the local checks for your change in `kornia-workflow` (`pixi run pr-check` for Rust; `pixi run skills-check` for docs/skills-only), a `kornia-code-review` self-review in a fresh session, the PR template
   with the AI disclosure, and a `changelog.d/` fragment or the `no-changelog` label.
 - Performance changes carry before and after criterion numbers; name the reference and its
   contract (bit-exact, byte-exact or a tolerance) with a test.
@@ -280,9 +280,10 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 
 1. **Keep PRs Focused**: Each PR should address a single concern. If you're working on multiple features, create separate PRs for each.
 
-2. **Test Locally First**: Always run all relevant tests locally before submitting (see [Pull Request](#pull-request) for requirements):
+2. **Test Locally First**: Run the checks for your change in [`kornia-workflow`](.claude/skills/kornia-workflow/SKILL.md) before submitting (see [Pull Request](#pull-request) for requirements):
    ```bash
-   pixi run pr-check     # Gate: skills + fmt-check + clippy + check + tests
+   pixi run pr-check     # Rust changes: skills + fmt-check + clippy + check + tests
+   pixi run skills-check # Docs/skills-only changes (+ python3 scripts/test_check_skills.py if checker changed)
    ```
    Then run the `kornia-code-review` skill on your diff (`git diff main...HEAD`) in a fresh session or a subagent with no authoring context (not a fork) and paste its output in the PR's **Self-review** section (required: the PR check fails without it). Reviewers may ask you about specific lines.
 
@@ -384,7 +385,7 @@ The automated PR validation checks that an issue is linked and that the Self-rev
 
 **Requirements:**
 - Link PR to an issue (use "Closes #123" or "Fixes #123")
-- Pass all local tests before submission
+- Pass the local checks for your change before submission (see [`kornia-workflow`](.claude/skills/kornia-workflow/SKILL.md))
 - For first time contributors, provide proof of local test execution in the PR description
 - Meet the PR requirements in [Policies and Guidelines](#policies-and-guidelines): reuse existing utilities, `Result<T, E>` error handling, test logs, linked issue, library reference
 - Follow [AI_POLICY.md](AI_POLICY.md): be able to explain all submitted code, and fill in the AI usage disclosure
@@ -411,10 +412,10 @@ Fix any failing checks before your PR will be considered.
 
 - Create feature branches from `main` and open PRs against `main`.
 - Keep PRs focused and small when possible (see [Best Practices](#best-practices)); include tests and documentation updates.
-- Ensure all local checks pass before pushing:
+- Ensure the local checks for your change pass before pushing (see [`kornia-workflow`](.claude/skills/kornia-workflow/SKILL.md)):
   - `pre-commit run -a`
-  - `pixi run rust-lint`
-  - `pixi run rust-test` (and `pixi run test-all` for all features if relevant)
+  - Rust changes: `pixi run rust-lint` and `pixi run rust-test` (and `pixi run test-all` for all features if relevant)
+  - Docs/skills-only changes: `pixi run skills-check`
 - Commit style: conventional commits are recommended (e.g., `feat:`, `fix:`, `docs:`). This helps with changelog and release notes.
 
 ## Cross-compilation

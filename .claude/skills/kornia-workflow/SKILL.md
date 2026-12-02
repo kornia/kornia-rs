@@ -8,11 +8,17 @@ description: Use before committing, opening a PR, or debugging CI in kornia-rs â
 All commands are mirrored in CI. Run them through `pixi` (preferred) so the
 toolchain matches CI.
 
-## Mandatory pre-PR gate
+## Pre-PR local checks
 
-```bash
-pixi run pr-check       # skills-check + rust-fmt-check + rust-clippy + rust-check + rust-test
-```
+Pick the checks that match the files and behavior you changed (combine rows for mixed changes):
+
+| Change | Local checks |
+|---|---|
+| Rust code, `Cargo.toml`, or changes affecting the Rust build | `pixi run pr-check` (`skills-check` + `rust-fmt-check` + `rust-clippy` + `rust-check` + `rust-test`). Use `pixi run rust-test-package <crate>` while iterating. |
+| Rust API docs or examples | Affected doctests (`cargo test --doc -p <crate>`) or run the changed example. |
+| Python or C++ bindings (or Rust APIs they expose) | Add `pixi run py-test` (builds with maturin first) or `pixi run cpp-test` (`cpp-fmt-check` for C++ formatting). |
+| Docs, skills, or contributor tooling only | `pixi run skills-check`; for checker changes also `python3 scripts/test_check_skills.py`. Exercise any changed workflow or script. |
+| Workspace dependency or version changes | `python3 scripts/check_version_pins.py` and `bash scripts/release_rust.sh --check` (also pre-commit hooks). Check advisories for new dependencies (`security_audit.yml` runs in CI). |
 
 Then self-review: run `kornia-code-review` in a fresh session or
 a subagent with no authoring context (not a fork) on
@@ -24,6 +30,7 @@ Be ready to explain any line when a reviewer asks.
 Equivalent pieces:
 
 ```bash
+pixi run pr-check                     # skills-check + rust-fmt-check + rust-clippy + rust-check + rust-test
 pixi run skills-check                 # validate .claude/skills (scripts/check_skills.py)
 pixi run rust-fmt-check               # cargo fmt --all -- --check
 pixi run rust-clippy                  # clippy --workspace --no-deps --all-targets --features ci -D warnings
@@ -31,14 +38,6 @@ pixi run rust-test                    # cargo test --features ci,kornia-algebra/
 pixi run rust-test-package <crate>    # single crate (cargo test -p)
 cargo test --doc -p <crate>           # doctests for public docs
 ```
-
-Conditional gates:
-
-- Python code touched: `pixi run py-test` (builds with maturin first).
-- C++ code touched: `pixi run cpp-test` (`cpp-fmt-check` for formatting).
-- Cargo.toml version/deps touched: `python3 scripts/check_version_pins.py`
-  and `bash scripts/release_rust.sh --check` (also pre-commit hooks).
-- New dependency: check advisories (`security_audit.yml` runs in CI).
 
 Without pixi: `cargo test --features ci,kornia-algebra/approx`, `cargo test -p kornia-imgproc`,
 `cargo clippy --workspace --no-deps --all-targets --features ci -- -D warnings`.

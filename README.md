@@ -533,7 +533,7 @@ works without the project's rules.
 
 1. Link an issue first (required). Tell the agent the issue number and which
    skills apply (`AGENTS.md` lists when to read each).
-2. Before opening the PR run `pixi run pr-check`, then have the agent self-review
+2. Before opening the PR run the local checks for your change (`pixi run pr-check` for Rust, or `pixi run skills-check` for docs/skills-only; see `kornia-workflow`), then have the agent self-review
    in a fresh session, or in a subagent with no authoring context (not a fork):
    "self-review my diff with `.claude/skills/kornia-code-review` for issue #<n>".
    Fix what it finds and paste its final output in the PR's **Self-review** section.

@@ -15,7 +15,7 @@ For internal changes without a fragment, say so and ask for the no-changelog lab
 Say what failed or was not run. Perf-sensitive change: before/after `cargo bench` numbers. -->
 
 ```text
-$ pixi run pr-check
+$ pixi run pr-check  # or `pixi run skills-check` for docs/skills-only changes; see kornia-workflow
 ```
 
 ## Self-review (required)

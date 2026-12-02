@@ -15,7 +15,7 @@ relevant skill before starting a task; this is mandatory for contributors and
 agents.** `pixi run skills-check` (CI: `skills_check.yml`) validates their
 structure and the facts they restate (MSRV, pixi tasks, crates, publish set,
 cited paths); it cannot check that a skill was applied — review does that.
-`pixi run pr-check` is the pre-PR gate.
+Choose local pre-PR checks by change type in `kornia-workflow` (`pixi run pr-check` for Rust changes; `pixi run skills-check` for docs/skills-only changes).
 
 | Skill | Read when |
 |---|---|
@@ -186,7 +186,7 @@ Err(KorniaError::SizeMismatch {
 ### Pull Requests
 
 1. **Keep PRs small and in scope** — one concern per PR, only what the linked issue asks. Out-of-scope hunks are a blocking review finding (`kornia-code-review`).
-2. **Test locally first** — `pixi run pr-check` must pass, plus:
+2. **Test locally first** — run the checks for your change in `kornia-workflow` (`pixi run pr-check` for Rust changes; `pixi run skills-check` for docs/skills-only changes), plus:
 
    ```bash
    pixi run py-test     # Python binding tests (if py code changed)
@@ -225,8 +225,7 @@ Follow [Conventional Commits](https://www.conventionalcommits.org). Commits with
 
 ## Quick Reference Checklist (before every PR)
 
-- [ ] `pixi run rust-lint` passes with zero warnings
-- [ ] `pixi run rust-test` passes
+- [ ] Checks for the changed code/docs pass (see `kornia-workflow`: `pixi run pr-check` for Rust, `pixi run skills-check` for docs/skills-only)
 - [ ] All new/changed `pub` items have doc comments covering the applicable inputs, results and failure modes
 - [ ] Every `unsafe` block has a `// SAFETY:` comment
 - [ ] No `unwrap()`/`expect()` added to library code
