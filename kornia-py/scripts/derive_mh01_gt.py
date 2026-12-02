@@ -175,9 +175,12 @@ def main() -> int:
     fixture = np.loadtxt(POSE_FIXTURE)
     if fixture.shape != (4, 3) or not np.isfinite(fixture).all():
         raise ValueError(f"{POSE_FIXTURE.name} must contain four rows of three finite values")
+    r_fix = fixture[:3]
+    if not np.allclose(r_fix.T @ r_fix, np.eye(3), atol=1e-4) or np.linalg.det(r_fix) <= 0:
+        raise ValueError(f"{POSE_FIXTURE.name} rotation rows must form a proper rotation matrix")
     if np.linalg.norm(fixture[3]) == 0:
         raise ValueError(f"{POSE_FIXTURE.name} must contain a nonzero camera-centre direction")
-    r_geo_err = rotation_angle_deg(fixture[:3].T @ R_c2_c1)
+    r_geo_err = rotation_angle_deg(r_fix.T @ R_c2_c1)
     t_err = t_dir_error_deg(t_dir, fixture[3])
     print(f"\n==== diff vs checked-in {POSE_FIXTURE.name} ====")
     print(f"rotation geodesic:      {r_geo_err:8.4f}°")
