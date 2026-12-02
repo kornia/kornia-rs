@@ -89,6 +89,7 @@ jobs:
             const srText = sr ? sr[1] : '';
             const verdict = (srText.match(/Verdict:[ \t]*(approve|request changes|comment)\b/i) || [])[1];
             const findings = srText.split('\n').filter(l => /\[(measured|inferred)\]/i.test(l));
+            // True for a finding tagged `blocking` or `fix-now`.
             const isActionable = line =>
               /(^|\s)[—–-]+\s*blocking\s*[—–-]/i.test(line) ||
               /(^|\s)[—–-]+\s*fix-now\s*[—–-]/i.test(line);
@@ -101,6 +102,7 @@ jobs:
             }
 
             const reviewedAt = (srText.match(/Reviewed-at:[ \t]*([0-9a-f]{40})\b/i) || [])[1];
+            // Compare two commits through the GitHub API for ancestry checks.
             const compare = async (base, head) => github.rest.repos.compareCommits({
               owner: context.repo.owner,
               repo: context.repo.repo,
