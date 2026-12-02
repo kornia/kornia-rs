@@ -5,7 +5,8 @@ use kornia_imgproc::optical_flow_pyr_lk::{
     build_lk_precomputed, calc_optical_flow_pyr_lk_with_precomputed,
 };
 use kornia_imgproc::optical_flow_pyr_lk::{
-    calc_optical_flow_pyr_lk, calc_optical_flow_pyr_lk_u8, LkPyramidU8, PyrLKParams,
+    build_lk_pyramid, calc_optical_flow_pyr_lk, calc_optical_flow_pyr_lk_u8,
+    calc_optical_flow_pyr_lk_with_pyramids, LkPyramidU8, PyrLKParams,
 };
 #[cfg(feature = "opencv_bench")]
 use std::hint::black_box;
@@ -125,6 +126,28 @@ fn bench_optical_flow(c: &mut Criterion) {
             |b, pts| {
                 b.iter(|| {
                     let _ = calc_optical_flow_pyr_lk(&img1, &img2, pts, None, &params).unwrap();
+                });
+            },
+        );
+        // Steady-state tracker frame: rebuild the new frame's pyramid into a
+        // spare, compute its gradients (it is the next call's `prev`) and
+        // track from the kept previous pyramid.
+        let mut prev = build_lk_pyramid(&img1, params.max_level).unwrap();
+        prev.compute_gradients().unwrap();
+        let mut spare = build_lk_pyramid(&img2, params.max_level).unwrap();
+        group.bench_with_input(
+            BenchmarkId::new(
+                "kornia_cpu/tracker_frame",
+                format!("{size}x{size}/{n_points}"),
+            ),
+            &pts,
+            |b, pts| {
+                b.iter(|| {
+                    spare.rebuild(&img2, params.max_level).unwrap();
+                    spare.compute_gradients().unwrap();
+                    let _ =
+                        calc_optical_flow_pyr_lk_with_pyramids(&prev, &spare, pts, None, &params)
+                            .unwrap();
                 });
             },
         );

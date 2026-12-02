@@ -111,6 +111,28 @@ pub struct PyrLKPrecomputed {
     pub grad_y_pyr: Vec<Image<f32, 1>>,
 }
 
+/// Borrowed pyramid levels the tracker reads: both images and the previous
+/// image's gradients, one entry per level. Built from a [`PyrLKPrecomputed`]
+/// or from two [`LkPyramid`]s.
+#[derive(Clone, Copy)]
+struct LkLevels<'a> {
+    prev: &'a [Image<f32, 1>],
+    next: &'a [Image<f32, 1>],
+    grad_x: &'a [Image<f32, 1>],
+    grad_y: &'a [Image<f32, 1>],
+}
+
+impl<'a> From<&'a PyrLKPrecomputed> for LkLevels<'a> {
+    fn from(p: &'a PyrLKPrecomputed) -> Self {
+        Self {
+            prev: &p.prev_pyr,
+            next: &p.next_pyr,
+            grad_x: &p.grad_x_pyr,
+            grad_y: &p.grad_y_pyr,
+        }
+    }
+}
+
 /// Largest supported `max_level` for pyramidal LK. Level `l` halves each
 /// dimension `l` times, so beyond ~32 levels every image is 1x1; the cap keeps
 /// `max_level + 1` and the pyramid `Vec` capacities from overflowing.
@@ -270,10 +292,10 @@ fn window_overlaps_level(cx: f32, cy: f32, cols: usize, rows: usize) -> bool {
 /// picks it (shared with the u8 tracker): a level above 0 is used only while
 /// it is larger than the 21x21 window in both axes. On a smaller level most
 /// of the window is border padding and the iteration drifts off the image.
-fn max_trackable_level(precomputed: &PyrLKPrecomputed, max_level: usize) -> usize {
-    precomputed.prev_pyr.first().map_or(0, |level0| {
+fn max_trackable_level(levels: LkLevels<'_>, max_level: usize) -> usize {
+    levels.prev.first().map_or(0, |level0| {
         let (_, count) = fixed_point::level_sizes(level0.size(), LK_WIN_SIZE, max_level);
-        (count - 1).min(precomputed.prev_pyr.len() - 1)
+        (count - 1).min(levels.prev.len() - 1)
     })
 }
 /// Fused fast-path patch build for the three images sampled at the LK
@@ -1231,7 +1253,7 @@ fn tabulated_clamp(mode: BorderMode) -> bool {
 fn track_feature(
     pt: [f32; 2],
     initial_flow: Option<[f32; 2]>,
-    precomputed: &PyrLKPrecomputed,
+    levels: LkLevels<'_>,
     params: &PyrLKParams,
     max_level: usize,
 ) -> Option<([f32; 2], f32)> {
@@ -1254,10 +1276,10 @@ fn track_feature(
             dy *= 2.0;
         }
 
-        let prev = &precomputed.prev_pyr[lvl];
-        let next = &precomputed.next_pyr[lvl];
-        let ix = &precomputed.grad_x_pyr[lvl];
-        let iy = &precomputed.grad_y_pyr[lvl];
+        let prev = &levels.prev[lvl];
+        let next = &levels.next[lvl];
+        let ix = &levels.grad_x[lvl];
+        let iy = &levels.grad_y[lvl];
 
         // An empty level has nothing to track against (and the bilinear
         // sampler behind `sample_at` requires a non-empty image).
@@ -1467,7 +1489,209 @@ fn track_feature(
     Some(([pt[0] + dx, pt[1] + dy], tracking_error))
 }
 
+/// Gaussian pyramid of one f32 image for sparse LK, with its Scharr gradients
+/// computed on demand.
+///
+/// Level 0 is the image; each level above is the 5x5 Gaussian `pyrdown_f32`
+/// of the one below (`ceil(w / 2)` by `ceil(h / 2)`). The gradients are only
+/// needed when the pyramid is the previous frame of a flow call
+/// ([`LkPyramid::compute_gradients`]).
+///
+/// A tracker keeps the pyramid of the last frame: build each frame once with
+/// [`build_lk_pyramid`] (or [`LkPyramid::rebuild`] into a spare), compute its
+/// gradients when it becomes the previous frame, and call
+/// [`calc_optical_flow_pyr_lk_with_pyramids`]. The result is bit-identical to
+/// [`calc_optical_flow_pyr_lk`] on the two images.
+#[derive(Clone)]
+pub struct LkPyramid {
+    levels: Vec<Image<f32, 1>>,
+    grad_x: Vec<Image<f32, 1>>,
+    grad_y: Vec<Image<f32, 1>>,
+    /// Whether `grad_x` / `grad_y` hold the gradients of the current levels;
+    /// [`LkPyramid::rebuild`] keeps their buffers but clears this.
+    has_gradients: bool,
+}
+
+/// Builds the [`LkPyramid`] of `image` with `max_level + 1` levels, without
+/// gradients.
+///
+/// # Arguments
+///
+/// * `image` - Grayscale f32 image.
+/// * `max_level` - Highest pyramid level (0 means the image only).
+///
+/// # Returns
+///
+/// The pyramid.
+///
+/// # Errors
+///
+/// [`PyrLKError::InvalidMaxLevel`] if `max_level` exceeds
+/// [`PYR_LK_MAX_LEVEL`], or [`PyrLKError::Image`] if a level fails to build.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_image::{Image, ImageSize};
+/// use kornia_imgproc::optical_flow_pyr_lk::{
+///     build_lk_pyramid, calc_optical_flow_pyr_lk_with_pyramids, PyrLKParams,
+/// };
+///
+/// let size = ImageSize { width: 64, height: 48 };
+/// let frame = |shift: f32| {
+///     Image::<f32, 1>::new(
+///         size,
+///         (0..size.width * size.height)
+///             .map(|i| (((i % size.width) as f32 - shift) * 0.3).sin() * 100.0)
+///             .collect(),
+///     )
+/// };
+/// let params = PyrLKParams::default();
+/// let mut prev = build_lk_pyramid(&frame(0.0)?, params.max_level)?;
+/// prev.compute_gradients()?;
+/// let next = build_lk_pyramid(&frame(1.0)?, params.max_level)?;
+/// let out = calc_optical_flow_pyr_lk_with_pyramids(&prev, &next, &[[32.0, 24.0]], None, &params)?;
+/// assert_eq!(out.status.len(), 1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn build_lk_pyramid(image: &Image<f32, 1>, max_level: usize) -> Result<LkPyramid, PyrLKError> {
+    let mut pyramid = LkPyramid {
+        levels: Vec::new(),
+        grad_x: Vec::new(),
+        grad_y: Vec::new(),
+        has_gradients: false,
+    };
+    pyramid.rebuild(image, max_level)?;
+    Ok(pyramid)
+}
+
+impl LkPyramid {
+    /// Rebuilds the pyramid in place for a new image, without gradients.
+    ///
+    /// When `image` lives on the host and has the size and `max_level` of the
+    /// current pyramid, every level and gradient buffer is reused, so a
+    /// steady-state rebuild does no heap allocation. Otherwise the levels are
+    /// reallocated with `image`'s allocator.
+    ///
+    /// # Arguments
+    ///
+    /// * `image` - Grayscale f32 image.
+    /// * `max_level` - Highest pyramid level (0 means the image only).
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`build_lk_pyramid`].
+    pub fn rebuild(&mut self, image: &Image<f32, 1>, max_level: usize) -> Result<(), PyrLKError> {
+        check_max_level(max_level)?;
+        self.has_gradients = false;
+        let host = image.storage.domain().is_host_accessible();
+        let reuse = host
+            && self.levels.len() == max_level + 1
+            && self.levels[0].size() == image.size()
+            && self.levels[0].storage.domain() == image.storage.domain();
+        if reuse {
+            self.levels[0]
+                .as_slice_mut()
+                .copy_from_slice(image.as_slice());
+        } else {
+            self.grad_x.clear();
+            self.grad_y.clear();
+            self.levels.clear();
+            self.levels.reserve(max_level + 1);
+            self.levels.push(image.clone());
+            for l in 1..=max_level {
+                let below = self.levels[l - 1].size();
+                let size = ImageSize {
+                    width: below.width.div_ceil(2),
+                    height: below.height.div_ceil(2),
+                };
+                self.levels.push(Image::from_size_val_in(
+                    size,
+                    0.0f32,
+                    image.storage.alloc().clone(),
+                )?);
+            }
+        }
+        for l in 1..self.levels.len() {
+            let (below, rest) = self.levels.split_at_mut(l);
+            pyrdown_f32(&below[l - 1], &mut rest[0])?;
+        }
+        Ok(())
+    }
+
+    /// Computes the Scharr gradients of every level, reusing the gradient
+    /// buffers of an earlier build of the same geometry. Needed before the
+    /// pyramid is passed as `prev` to [`calc_optical_flow_pyr_lk_with_pyramids`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success; a no-op when the gradients are already current.
+    ///
+    /// # Errors
+    ///
+    /// [`PyrLKError::Image`] if a gradient fails to compute.
+    pub fn compute_gradients(&mut self) -> Result<(), PyrLKError> {
+        if self.has_gradients {
+            return Ok(());
+        }
+        if self.grad_x.len() != self.levels.len() {
+            self.grad_x.clear();
+            self.grad_y.clear();
+            for img in &self.levels {
+                let alloc = img.storage.alloc().clone();
+                self.grad_x
+                    .push(Image::from_size_val_in(img.size(), 0.0f32, alloc.clone())?);
+                self.grad_y
+                    .push(Image::from_size_val_in(img.size(), 0.0f32, alloc)?);
+            }
+        }
+        for ((img, ix), iy) in self
+            .levels
+            .iter()
+            .zip(&mut self.grad_x)
+            .zip(&mut self.grad_y)
+        {
+            scharr_spatial_gradient_float(img, ix, iy)?;
+        }
+        self.has_gradients = true;
+        Ok(())
+    }
+
+    /// Whether the gradients of the current levels are computed.
+    pub fn has_gradients(&self) -> bool {
+        self.has_gradients
+    }
+
+    /// Number of levels (`max_level + 1`).
+    pub fn num_levels(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// Size of level 0 (the image).
+    pub fn size(&self) -> ImageSize {
+        self.levels.first().map_or(
+            ImageSize {
+                width: 0,
+                height: 0,
+            },
+            |l| l.size(),
+        )
+    }
+
+    /// The pyramid levels, level 0 first.
+    pub fn levels(&self) -> &[Image<f32, 1>] {
+        &self.levels
+    }
+}
+
 /// Build Gaussian pyramids and gradients required by sparse LK.
+///
+/// Equivalent to [`build_lk_pyramid`] on both images plus
+/// [`LkPyramid::compute_gradients`] on `prev_img`'s pyramid.
 pub fn build_lk_precomputed(
     prev_img: &Image<f32, 1>,
     next_img: &Image<f32, 1>,
@@ -1481,48 +1705,14 @@ pub fn build_lk_precomputed(
             next_height: next_img.height(),
         });
     }
-    check_max_level(max_level)?;
-    let mut prev_pyr = Vec::with_capacity(max_level + 1);
-    let mut next_pyr = Vec::with_capacity(max_level + 1);
-    prev_pyr.push(prev_img.clone());
-    next_pyr.push(next_img.clone());
-
-    for l in 1..=max_level {
-        let prev_src = &prev_pyr[l - 1];
-        let next_src = &next_pyr[l - 1];
-
-        let down_size = ImageSize {
-            width: prev_src.width().div_ceil(2),
-            height: prev_src.height().div_ceil(2),
-        };
-
-        let mut prev_down =
-            Image::from_size_val_in(down_size, 0.0f32, prev_img.storage.alloc().clone())?;
-        let mut next_down =
-            Image::from_size_val_in(down_size, 0.0f32, next_img.storage.alloc().clone())?;
-
-        pyrdown_f32(prev_src, &mut prev_down)?;
-        pyrdown_f32(next_src, &mut next_down)?;
-
-        prev_pyr.push(prev_down);
-        next_pyr.push(next_down);
-    }
-
-    let mut grad_x_pyr = Vec::with_capacity(max_level + 1);
-    let mut grad_y_pyr = Vec::with_capacity(max_level + 1);
-    for img in prev_pyr.iter().take(max_level + 1) {
-        let mut ix = Image::from_size_val_in(img.size(), 0.0f32, prev_img.storage.alloc().clone())?;
-        let mut iy = Image::from_size_val_in(img.size(), 0.0f32, prev_img.storage.alloc().clone())?;
-        scharr_spatial_gradient_float(img, &mut ix, &mut iy)?;
-        grad_x_pyr.push(ix);
-        grad_y_pyr.push(iy);
-    }
-
+    let mut prev = build_lk_pyramid(prev_img, max_level)?;
+    prev.compute_gradients()?;
+    let next = build_lk_pyramid(next_img, max_level)?;
     Ok(PyrLKPrecomputed {
-        prev_pyr,
-        next_pyr,
-        grad_x_pyr,
-        grad_y_pyr,
+        prev_pyr: prev.levels,
+        next_pyr: next.levels,
+        grad_x_pyr: prev.grad_x,
+        grad_y_pyr: prev.grad_y,
     })
 }
 
@@ -1577,31 +1767,96 @@ pub fn calc_optical_flow_pyr_lk_with_precomputed(
     next_pts_in: Option<&[[f32; 2]]>,
     params: &PyrLKParams,
 ) -> Result<PyrLKResult, PyrLKError> {
+    flow_on_levels(precomputed.into(), prev_pts, next_pts_in, params)
+}
+
+/// Compute sparse pyramidal LK flow between two prebuilt [`LkPyramid`]s.
+///
+/// Gives the same result as [`calc_optical_flow_pyr_lk`] on the two images,
+/// bit for bit. A tracker builds each frame's pyramid once: the `next`
+/// pyramid of one call becomes the `prev` pyramid of the following call
+/// after [`LkPyramid::compute_gradients`].
+///
+/// # Arguments
+///
+/// * `prev` - Pyramid of the previous image, with gradients
+///   ([`LkPyramid::compute_gradients`]).
+/// * `next` - Pyramid of the next image (gradients not needed).
+/// * `prev_pts` - Feature points to track (N x 2).
+/// * `next_pts_in` - Optional initial guess for the next points.
+/// * `params` - LK parameters; both pyramids must have `params.max_level + 1`
+///   levels.
+///
+/// # Returns
+///
+/// The tracked points, status and error per feature.
+///
+/// # Errors
+///
+/// * [`PyrLKError::InvalidWindowSize`] if `params.win_size != 21`.
+/// * [`PyrLKError::InvalidMaxLevel`] if `params.max_level` exceeds
+///   [`PYR_LK_MAX_LEVEL`].
+/// * [`PyrLKError::InvalidPrecomputedLevels`] if a pyramid does not have
+///   `params.max_level + 1` levels, or `prev` has no gradients (reported as
+///   zero gradient levels).
+/// * [`PyrLKError::InvalidPrecomputedSizes`] if the two pyramids' level sizes
+///   differ.
+/// * [`PyrLKError::InitialFlowMissing`] or
+///   [`PyrLKError::InitialFlowLengthMismatch`] for a missing or mis-sized
+///   `next_pts_in` when `params.use_initial_flow` is set.
+pub fn calc_optical_flow_pyr_lk_with_pyramids(
+    prev: &LkPyramid,
+    next: &LkPyramid,
+    prev_pts: &[[f32; 2]],
+    next_pts_in: Option<&[[f32; 2]]>,
+    params: &PyrLKParams,
+) -> Result<PyrLKResult, PyrLKError> {
+    let (grad_x, grad_y): (&[Image<f32, 1>], &[Image<f32, 1>]) = if prev.has_gradients {
+        (&prev.grad_x, &prev.grad_y)
+    } else {
+        (&[], &[])
+    };
+    let levels = LkLevels {
+        prev: &prev.levels,
+        next: &next.levels,
+        grad_x,
+        grad_y,
+    };
+    flow_on_levels(levels, prev_pts, next_pts_in, params)
+}
+
+/// Validates `levels` against `params` and tracks every point.
+fn flow_on_levels(
+    levels: LkLevels<'_>,
+    prev_pts: &[[f32; 2]],
+    next_pts_in: Option<&[[f32; 2]]>,
+    params: &PyrLKParams,
+) -> Result<PyrLKResult, PyrLKError> {
     if params.win_size != 21 {
         return Err(PyrLKError::InvalidWindowSize(params.win_size));
     }
 
     check_max_level(params.max_level)?;
     let expected_levels = params.max_level + 1;
-    if precomputed.prev_pyr.len() != expected_levels
-        || precomputed.next_pyr.len() != expected_levels
-        || precomputed.grad_x_pyr.len() != expected_levels
-        || precomputed.grad_y_pyr.len() != expected_levels
+    if levels.prev.len() != expected_levels
+        || levels.next.len() != expected_levels
+        || levels.grad_x.len() != expected_levels
+        || levels.grad_y.len() != expected_levels
     {
         return Err(PyrLKError::InvalidPrecomputedLevels {
             expected_levels,
-            prev_levels: precomputed.prev_pyr.len(),
-            next_levels: precomputed.next_pyr.len(),
-            grad_x_levels: precomputed.grad_x_pyr.len(),
-            grad_y_levels: precomputed.grad_y_pyr.len(),
+            prev_levels: levels.prev.len(),
+            next_levels: levels.next.len(),
+            grad_x_levels: levels.grad_x.len(),
+            grad_y_levels: levels.grad_y.len(),
         });
     }
 
     for level in 0..expected_levels {
-        let prev_size = precomputed.prev_pyr[level].size();
-        let next_size = precomputed.next_pyr[level].size();
-        let grad_x_size = precomputed.grad_x_pyr[level].size();
-        let grad_y_size = precomputed.grad_y_pyr[level].size();
+        let prev_size = levels.prev[level].size();
+        let next_size = levels.next[level].size();
+        let grad_x_size = levels.grad_x[level].size();
+        let grad_y_size = levels.grad_y[level].size();
 
         if next_size != prev_size || grad_x_size != prev_size || grad_y_size != prev_size {
             return Err(PyrLKError::InvalidPrecomputedSizes {
@@ -1630,7 +1885,7 @@ pub fn calc_optical_flow_pyr_lk_with_precomputed(
     let mut next_pts = vec![[0.0f32; 2]; n_features];
     let mut status = vec![0u8; n_features];
     let mut error = vec![0.0f32; n_features];
-    let max_level = max_trackable_level(precomputed, params.max_level);
+    let max_level = max_trackable_level(levels, params.max_level);
 
     next_pts
         .par_iter_mut()
@@ -1649,7 +1904,7 @@ pub fn calc_optical_flow_pyr_lk_with_precomputed(
                 None
             };
             if let Some((np, e)) =
-                track_feature(prev_pts[i], initial_flow, precomputed, params, max_level)
+                track_feature(prev_pts[i], initial_flow, levels, params, max_level)
             {
                 *next_pt = np;
                 *st = 1;
@@ -2847,6 +3102,202 @@ mod max_level_tests {
         };
         assert!(matches!(
             calc_optical_flow_pyr_lk_with_precomputed(&pre, &[[4.0, 4.0]], None, &params),
+            Err(PyrLKError::InvalidMaxLevel { .. })
+        ));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pyramid_tests {
+    use super::*;
+
+    fn texture(w: usize, h: usize, sx: f32, sy: f32) -> Result<Image<f32, 1>, PyrLKError> {
+        let data = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32 - sx, (i / w) as f32 - sy);
+                ((0.21 * x + 0.13 * y).sin() * 60.0 + (0.07 * x - 0.17 * y).cos() * 40.0) + 128.0
+            })
+            .collect();
+        Ok(Image::new(
+            ImageSize {
+                width: w,
+                height: h,
+            },
+            data,
+        )?)
+    }
+
+    /// Levels, x gradients, y gradients.
+    type Levels3 = (Vec<Image<f32, 1>>, Vec<Image<f32, 1>>, Vec<Image<f32, 1>>);
+
+    /// The pyramid build `build_lk_precomputed` had before `LkPyramid`.
+    fn reference_build(img: &Image<f32, 1>, max_level: usize) -> Result<Levels3, PyrLKError> {
+        let mut pyr = vec![img.clone()];
+        for l in 1..=max_level {
+            let src = &pyr[l - 1];
+            let size = ImageSize {
+                width: src.width().div_ceil(2),
+                height: src.height().div_ceil(2),
+            };
+            let mut down = Image::from_size_val(size, 0.0f32)?;
+            pyrdown_f32(src, &mut down)?;
+            pyr.push(down);
+        }
+        let (mut gx, mut gy) = (Vec::new(), Vec::new());
+        for img in &pyr {
+            let mut ix = Image::from_size_val(img.size(), 0.0f32)?;
+            let mut iy = Image::from_size_val(img.size(), 0.0f32)?;
+            scharr_spatial_gradient_float(img, &mut ix, &mut iy)?;
+            gx.push(ix);
+            gy.push(iy);
+        }
+        Ok((pyr, gx, gy))
+    }
+
+    fn bits(levels: &[Image<f32, 1>]) -> Vec<Vec<u32>> {
+        levels
+            .iter()
+            .map(|l| l.as_slice().iter().map(|v| v.to_bits()).collect())
+            .collect()
+    }
+
+    fn assert_same_result(a: &PyrLKResult, b: &PyrLKResult) {
+        assert_eq!(a.status, b.status);
+        let pb = |p: &[[f32; 2]]| -> Vec<[u32; 2]> {
+            p.iter().map(|q| [q[0].to_bits(), q[1].to_bits()]).collect()
+        };
+        assert_eq!(pb(&a.next_pts), pb(&b.next_pts));
+        let eb = |e: &[f32]| -> Vec<u32> { e.iter().map(|v| v.to_bits()).collect() };
+        assert_eq!(eb(&a.error), eb(&b.error));
+    }
+
+    /// Levels and gradients equal the pre-`LkPyramid` build bit for bit,
+    /// including odd sizes and levels that shrink to a pixel.
+    #[test]
+    fn pyramid_matches_reference_build() -> Result<(), PyrLKError> {
+        for (w, h, max_level) in [(96, 72, 3), (97, 61, 4), (13, 7, 5), (1, 1, 2)] {
+            let img = texture(w, h, 0.0, 0.0)?;
+            let (pyr, gx, gy) = reference_build(&img, max_level)?;
+            let mut p = build_lk_pyramid(&img, max_level)?;
+            assert!(!p.has_gradients());
+            p.compute_gradients()?;
+            assert_eq!(p.num_levels(), max_level + 1);
+            assert_eq!(p.size(), img.size());
+            assert_eq!(bits(p.levels()), bits(&pyr), "{w}x{h}");
+            assert_eq!(bits(&p.grad_x), bits(&gx), "{w}x{h}");
+            assert_eq!(bits(&p.grad_y), bits(&gy), "{w}x{h}");
+        }
+        Ok(())
+    }
+
+    /// Flow from two prebuilt pyramids equals the one-call path bit for bit,
+    /// with and without an initial guess, for interior and border points.
+    #[test]
+    fn flow_with_pyramids_matches_one_call() -> Result<(), PyrLKError> {
+        let a = texture(160, 120, 0.0, 0.0)?;
+        let b = texture(160, 120, 2.6, -1.7)?;
+        let pts: Vec<[f32; 2]> = (0..40)
+            .map(|i| [(i * 37 % 160) as f32 + 0.3, (i * 23 % 120) as f32 + 0.6])
+            .collect();
+        let guess: Vec<[f32; 2]> = pts.iter().map(|p| [p[0] + 2.0, p[1] - 1.5]).collect();
+        for use_initial_flow in [false, true] {
+            let params = PyrLKParams {
+                use_initial_flow,
+                ..PyrLKParams::default()
+            };
+            let one_call = calc_optical_flow_pyr_lk(&a, &b, &pts, Some(&guess), &params)?;
+            let mut prev = build_lk_pyramid(&a, params.max_level)?;
+            prev.compute_gradients()?;
+            let next = build_lk_pyramid(&b, params.max_level)?;
+            let split =
+                calc_optical_flow_pyr_lk_with_pyramids(&prev, &next, &pts, Some(&guess), &params)?;
+            assert_same_result(&one_call, &split);
+            assert!(split.status.contains(&1));
+        }
+        Ok(())
+    }
+
+    /// A tracker's sequence: the next pyramid of one call, after
+    /// `compute_gradients`, is the previous pyramid of the next call, and a
+    /// spare is rebuilt in place; every step matches the one-call path.
+    #[test]
+    fn rolling_pyramids_match_one_call() -> Result<(), PyrLKError> {
+        let params = PyrLKParams::default();
+        let frames: Vec<_> = (0..4)
+            .map(|k| texture(128, 96, 1.3 * k as f32, -0.8 * k as f32))
+            .collect::<Result<_, _>>()?;
+        let pts = [[40.0, 30.0], [80.5, 50.25], [100.0, 70.0]];
+        let mut prev = build_lk_pyramid(&frames[0], params.max_level)?;
+        let mut spare = build_lk_pyramid(&frames[0], params.max_level)?;
+        for k in 1..frames.len() {
+            prev.compute_gradients()?;
+            let level0 = spare.levels()[0].as_slice().as_ptr();
+            spare.rebuild(&frames[k], params.max_level)?;
+            assert_eq!(
+                spare.levels()[0].as_slice().as_ptr(),
+                level0,
+                "buffers reused"
+            );
+            let split = calc_optical_flow_pyr_lk_with_pyramids(&prev, &spare, &pts, None, &params)?;
+            let one_call =
+                calc_optical_flow_pyr_lk(&frames[k - 1], &frames[k], &pts, None, &params)?;
+            assert_same_result(&one_call, &split);
+            std::mem::swap(&mut prev, &mut spare);
+        }
+        Ok(())
+    }
+
+    /// A rebuild to another size or level count reallocates and still equals
+    /// a fresh build.
+    #[test]
+    fn rebuild_to_new_geometry_matches_fresh() -> Result<(), PyrLKError> {
+        let mut p = build_lk_pyramid(&texture(64, 48, 0.0, 0.0)?, 3)?;
+        p.compute_gradients()?;
+        for (w, h, max_level) in [(80, 60, 3), (80, 60, 1), (33, 21, 2)] {
+            let img = texture(w, h, 0.5, 0.25)?;
+            p.rebuild(&img, max_level)?;
+            assert!(!p.has_gradients());
+            p.compute_gradients()?;
+            let mut fresh = build_lk_pyramid(&img, max_level)?;
+            fresh.compute_gradients()?;
+            assert_eq!(bits(p.levels()), bits(fresh.levels()));
+            assert_eq!(bits(&p.grad_x), bits(&fresh.grad_x));
+            assert_eq!(bits(&p.grad_y), bits(&fresh.grad_y));
+        }
+        Ok(())
+    }
+
+    /// A `prev` pyramid without gradients, a level-count mismatch and a size
+    /// mismatch are rejected with the existing error variants.
+    #[test]
+    fn pyramid_flow_rejects_bad_inputs() -> Result<(), PyrLKError> {
+        let params = PyrLKParams::default();
+        let a = texture(64, 48, 0.0, 0.0)?;
+        let prev = build_lk_pyramid(&a, params.max_level)?;
+        let next = build_lk_pyramid(&a, params.max_level)?;
+        let pts = [[32.0, 24.0]];
+        assert!(matches!(
+            calc_optical_flow_pyr_lk_with_pyramids(&prev, &next, &pts, None, &params),
+            Err(PyrLKError::InvalidPrecomputedLevels {
+                grad_x_levels: 0,
+                ..
+            })
+        ));
+        let mut prev = prev;
+        prev.compute_gradients()?;
+        let short = build_lk_pyramid(&a, params.max_level - 1)?;
+        assert!(matches!(
+            calc_optical_flow_pyr_lk_with_pyramids(&prev, &short, &pts, None, &params),
+            Err(PyrLKError::InvalidPrecomputedLevels { .. })
+        ));
+        let other = build_lk_pyramid(&texture(66, 48, 0.0, 0.0)?, params.max_level)?;
+        assert!(matches!(
+            calc_optical_flow_pyr_lk_with_pyramids(&prev, &other, &pts, None, &params),
+            Err(PyrLKError::InvalidPrecomputedSizes { level: 0, .. })
+        ));
+        assert!(matches!(
+            build_lk_pyramid(&a, PYR_LK_MAX_LEVEL + 1),
             Err(PyrLKError::InvalidMaxLevel { .. })
         ));
         Ok(())
