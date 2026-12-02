@@ -55,7 +55,7 @@ body:
     id: verify
     attributes:
       label: How to verify
-      description: Exact commands, as kornia-rs CI runs them. `pixi run pr-check` (skills, fmt, clippy, check, tests) runs on Rust/build changes; list the targeted ones.
+      description: Exact commands to verify the work. Locally, `pixi run pr-check` (skills, fmt, clippy, check, tests) is the pre-PR gate for Rust/build changes; list the targeted CI-equivalent tasks (`rust-test-package`, `rust-test-release`, `rust-test-algebra-avx2`, `py-test`, `cpp-test`, etc.).
       render: bash
       placeholder: |
         pixi run pr-check

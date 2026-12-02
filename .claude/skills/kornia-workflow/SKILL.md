@@ -14,10 +14,10 @@ Pick the checks that match the files and behavior you changed (combine rows for 
 
 | Change | Local checks |
 |---|---|
-| Rust code or Rust build inputs (`crates/**` code, `examples/**`, `Cargo.toml`, `Cargo.lock`, `pixi.toml`, `.cargo/config.toml`, `scripts/cuda-oxide/**`) | `pixi run pr-check` (`skills-check` + `rust-fmt-check` + `rust-clippy` + `rust-check` + `rust-test`). Use `pixi run rust-test-package <crate>` while iterating. |
-| Doc comments, examples, or rustdoc READMEs only (no code change) | Instead of `pixi run pr-check`: run `cargo test --doc -p <crate>` for the affected crate (including `crates/kornia/README.md` → `cargo test --doc -p kornia`), or build and run the changed example, plus `pixi run rust-fmt-check` and `pixi run rust-clippy` for `.rs` edits. |
+| Rust code or Rust build inputs (path triggers in `.github/workflows/rust_lint.yml` and `.github/workflows/rust_test.yml`: `crates/**` code, `Cargo.toml`, `Cargo.lock`, `pixi.toml`, `.cargo/config.toml`, `scripts/cuda-oxide/**`, `.github/actions/cuda-oxide-ptx/**`, and those workflow files) | `pixi run pr-check` (`skills-check` + `rust-fmt-check` + `rust-clippy` + `rust-check` + `rust-test`). Use `pixi run rust-test-package <crate>` while iterating. |
+| Doc comments, `crates/kornia/README.md`, or `examples/**` only (no library code or other Rust build input changed) | Replaces `pixi run pr-check`: run `cargo test --doc -p <crate>` for each affected crate (`crates/kornia/README.md` → `cargo test --doc -p kornia`) and/or build and run each changed example, plus `pixi run rust-fmt-check` and `pixi run rust-clippy` for `.rs` edits. If library code or any Rust build input also changed, use row 1 (`pixi run pr-check`). |
 | Python or C++ bindings (or Rust APIs they expose) | Add `pixi run py-test` (builds with maturin first) or `pixi run cpp-test` (`cpp-fmt-check` for C++ formatting). |
-| Docs, skills, or contributor tooling only (none of the Rust build inputs above changed) | `pixi run skills-check`; for checker changes also `python3 scripts/test_check_skills.py`. Exercise any changed workflow or script. |
+| Docs, skills, or contributor tooling only (none of the Rust build inputs in row 1 or files in row 2 changed) | `pixi run skills-check`; for checker changes also `python3 scripts/test_check_skills.py`. Exercise any changed workflow or script. |
 | Workspace dependency or version changes | `python3 scripts/check_version_pins.py` and `bash scripts/release_rust.sh --check` (also pre-commit hooks). Check advisories for new dependencies (`security_audit.yml` runs in CI). |
 
 Then self-review: run `kornia-code-review` in a fresh session or
@@ -40,7 +40,7 @@ cargo test --doc -p <crate>           # doctests for public docs
 ```
 
 Without pixi: `python3 scripts/check_skills.py` (stdlib only), `cargo test --features ci,kornia-algebra/approx`, `cargo test -p kornia-imgproc`,
-`cargo clippy --workspace --no-deps --all-targets --features ci -- -D warnings`.
+`cargo clippy --workspace --no-deps --all-targets --features ci -- -D warnings`. For Python bindings without pixi (requires `uv`, `maturin`, `pytest`), run `maturin develop --uv -m Cargo.toml --extras dev && python -m pytest` from `kornia-py/`.
 
 ## PR rules (checked in review; `pr-validation.yml` fails on a missing Self-review and warns on missing fields)
 
