@@ -5,7 +5,7 @@ description: Use first when learning or navigating kornia-rs — workspace layou
 
 # kornia-rs architecture
 
-Low-level 3D computer vision library in Rust (edition 2021, MSRV 1.89), with
+Low-level 3D computer vision library in Rust (edition 2024, MSRV 1.89), with
 PyO3/Maturin Python bindings and C++ bindings.
 
 ## Layout
