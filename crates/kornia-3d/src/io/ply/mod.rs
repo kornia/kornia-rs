@@ -8,9 +8,10 @@ pub use writer::*;
 
 /// Error types for the PLY module.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum PlyError {
-    /// Failed to read or write a PLY file
-    #[error("PLY I/O error: {0}")]
+    /// Failed to access the PLY file
+    #[error("Failed to access PLY file")]
     Io(#[from] std::io::Error),
 
     /// Failed to deserialize PLY file
@@ -21,7 +22,30 @@ pub enum PlyError {
     #[error("Unsupported PLY property")]
     UnsupportedProperty,
 
-    /// The PLY header ended (EOF) before an `end_header` line.
-    #[error("Malformed PLY header: missing end_header")]
+    /// The PLY header is incomplete or malformed.
+    #[error("Malformed PLY header")]
     MalformedHeader,
+
+    /// The vertex element is not the first element of the file.
+    #[error("the PLY vertex element must be the first element")]
+    VertexNotFirst,
+
+    /// The PLY header declares an encoding this reader does not support.
+    #[error("unsupported PLY format: {0}")]
+    UnsupportedFormat(String),
+
+    /// A PLY property uses a type this reader does not support.
+    #[error("unsupported PLY property type: {0}")]
+    UnsupportedType(String),
+
+    /// The PLY header does not declare a required coordinate property.
+    #[error("PLY header is missing the `{0}` property")]
+    MissingProperty(&'static str),
+
+    /// A vertex record is truncated or has the wrong number of values.
+    #[error("malformed PLY vertex {index}")]
+    MalformedVertex {
+        /// Zero-based index of the offending vertex.
+        index: usize,
+    },
 }

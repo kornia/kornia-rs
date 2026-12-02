@@ -1,13 +1,483 @@
-use std::io::{BufRead, Read};
+use std::io::{BufRead, ErrorKind, Read};
 use std::path::Path;
 
 use super::{properties::PlyType, PlyError, PlyPropertyTrait};
 use crate::pointcloud::PointCloud;
 
+/// Largest vertex count a header may declare.
+const MAX_VERTICES: usize = 50_000_000;
+
+/// Initial per-attribute capacity, capped so a header cannot request gigabytes
+/// before any data is read. The vectors grow as records arrive.
+const INITIAL_CAPACITY: usize = 1 << 20;
+
+/// Largest binary vertex record, to bound the per-vertex buffer.
+const MAX_VERTEX_BYTES: usize = 4096;
+
+/// PLY scalar types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarType {
+    /// `char` / `int8`.
+    I8,
+    /// `uchar` / `uint8`.
+    U8,
+    /// `short` / `int16`.
+    I16,
+    /// `ushort` / `uint16`.
+    U16,
+    /// `int` / `int32`.
+    I32,
+    /// `uint` / `uint32`.
+    U32,
+    /// `float` / `float32`.
+    F32,
+    /// `double` / `float64`.
+    F64,
+}
+
+impl ScalarType {
+    /// Map a PLY type name (including the aliases) to its scalar type.
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "char" | "int8" => Self::I8,
+            "uchar" | "uint8" => Self::U8,
+            "short" | "int16" => Self::I16,
+            "ushort" | "uint16" => Self::U16,
+            "int" | "int32" => Self::I32,
+            "uint" | "uint32" => Self::U32,
+            "float" | "float32" => Self::F32,
+            "double" | "float64" => Self::F64,
+            _ => return None,
+        })
+    }
+
+    /// Size of one value in bytes.
+    fn size(self) -> usize {
+        match self {
+            Self::I8 | Self::U8 => 1,
+            Self::I16 | Self::U16 => 2,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::F64 => 8,
+        }
+    }
+
+    /// Decode one little-endian value.
+    fn read_le(self, bytes: &[u8]) -> f64 {
+        // `bytes` always has `size()` elements: it is a slice of a record
+        // whose length is the sum of the property sizes.
+        match self {
+            Self::I8 => bytes[0] as i8 as f64,
+            Self::U8 => bytes[0] as f64,
+            Self::I16 => i16::from_le_bytes([bytes[0], bytes[1]]) as f64,
+            Self::U16 => u16::from_le_bytes([bytes[0], bytes[1]]) as f64,
+            Self::I32 => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
+            Self::U32 => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
+            Self::F32 => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64,
+            Self::F64 => f64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+        }
+    }
+
+    /// Parse one ASCII value.
+    fn parse_ascii(self, token: &str) -> Option<f64> {
+        match self {
+            Self::I8 | Self::I16 | Self::I32 => token.parse::<i64>().ok().map(|v| v as f64),
+            Self::U8 | Self::U16 | Self::U32 => token.parse::<u64>().ok().map(|v| v as f64),
+            Self::F32 | Self::F64 => token.parse::<f64>().ok(),
+        }
+    }
+}
+
+/// One vertex property from the header.
+#[derive(Debug, Clone)]
+struct Property {
+    /// Property name, e.g. `x` or `red`.
+    name: String,
+    /// Scalar type.
+    ty: ScalarType,
+    /// Byte offset in a binary vertex record.
+    offset: usize,
+}
+
+impl Property {
+    /// Decode this property from a binary vertex record.
+    fn read(&self, record: &[u8]) -> f64 {
+        self.ty
+            .read_le(&record[self.offset..self.offset + self.ty.size()])
+    }
+}
+
+/// File encoding declared by the header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    /// Space-separated text.
+    Ascii,
+    /// Fixed-width little-endian records.
+    BinaryLittleEndian,
+}
+
+/// Parsed PLY header for the vertex element.
+#[derive(Debug)]
+struct Header {
+    /// File encoding.
+    format: Format,
+    /// Declared vertex count.
+    vertex_count: usize,
+    /// Vertex properties in file order.
+    properties: Vec<Property>,
+    /// Bytes per binary vertex record.
+    vertex_bytes: usize,
+    /// Property indices of `x`, `y`, `z`.
+    coordinates: [usize; 3],
+    /// Property indices of `red`, `green`, `blue`, when all three exist.
+    colors: Option<[usize; 3]>,
+    /// Property indices of `nx`, `ny`, `nz`, when all three exist.
+    normals: Option<[usize; 3]>,
+}
+
+/// Find the first property whose name is one of `names`.
+fn property_index(properties: &[Property], names: &[&str]) -> Option<usize> {
+    properties
+        .iter()
+        .position(|property| names.contains(&property.name.as_str()))
+}
+
+/// Read and validate the header, up to `end_header`.
+fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 || line.trim() != "ply" {
+        return Err(PlyError::MalformedHeader);
+    }
+
+    let mut format = None;
+    let mut vertex_count = None;
+    let mut properties = Vec::new();
+    let mut vertex_bytes = 0usize;
+    let mut current_element: Option<String> = None;
+    let mut elements_seen = 0usize;
+
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(PlyError::MalformedHeader);
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut tokens = line.split_whitespace();
+        match tokens.next() {
+            Some("end_header") => {
+                if tokens.next().is_some() {
+                    return Err(PlyError::MalformedHeader);
+                }
+                break;
+            }
+            Some("comment" | "obj_info") => {}
+            Some("format") => {
+                if format.is_some() || elements_seen != 0 {
+                    return Err(PlyError::MalformedHeader);
+                }
+                let name = tokens.next().ok_or(PlyError::MalformedHeader)?;
+                let version = tokens.next().ok_or(PlyError::MalformedHeader)?;
+                if version != "1.0" || tokens.next().is_some() {
+                    return Err(PlyError::MalformedHeader);
+                }
+                format = Some(match name {
+                    "ascii" => Format::Ascii,
+                    "binary_little_endian" => Format::BinaryLittleEndian,
+                    other => return Err(PlyError::UnsupportedFormat(other.to_owned())),
+                });
+            }
+            Some("element") => {
+                if format.is_none() {
+                    return Err(PlyError::MalformedHeader);
+                }
+                let name = tokens.next().ok_or(PlyError::MalformedHeader)?;
+                let count: usize = tokens
+                    .next()
+                    .ok_or(PlyError::MalformedHeader)?
+                    .parse()
+                    .map_err(|_| PlyError::MalformedHeader)?;
+                if tokens.next().is_some() {
+                    return Err(PlyError::MalformedHeader);
+                }
+                if name == "vertex" {
+                    if count > MAX_VERTICES {
+                        return Err(PlyError::MalformedHeader);
+                    }
+                    if vertex_count.is_some() {
+                        return Err(PlyError::MalformedHeader);
+                    }
+                    if elements_seen != 0 {
+                        return Err(PlyError::VertexNotFirst);
+                    }
+                    vertex_count = Some(count);
+                }
+                current_element = Some(name.to_owned());
+                elements_seen += 1;
+            }
+            Some("property") => {
+                let element = current_element
+                    .as_deref()
+                    .ok_or(PlyError::MalformedHeader)?;
+                let type_or_list = tokens.next().ok_or(PlyError::MalformedHeader)?;
+                if type_or_list == "list" {
+                    // A list property cannot be decoded from a fixed record;
+                    // point-cloud vertices do not use them.
+                    if element == "vertex" {
+                        return Err(PlyError::UnsupportedProperty);
+                    }
+                    // Consume `<count-type> <item-type> <name>` for elements
+                    // that are not decoded, without validating their types.
+                    for _ in 0..3 {
+                        tokens.next().ok_or(PlyError::MalformedHeader)?;
+                    }
+                    if tokens.next().is_some() {
+                        return Err(PlyError::MalformedHeader);
+                    }
+                    continue;
+                }
+                if element != "vertex" {
+                    // Elements after the vertex data are not decoded, so their
+                    // property types do not need to be understood.
+                    tokens.next().ok_or(PlyError::MalformedHeader)?;
+                    if tokens.next().is_some() {
+                        return Err(PlyError::MalformedHeader);
+                    }
+                    continue;
+                }
+                let ty = ScalarType::from_name(type_or_list)
+                    .ok_or_else(|| PlyError::UnsupportedType(type_or_list.to_owned()))?;
+                let name = tokens.next().ok_or(PlyError::MalformedHeader)?;
+                if tokens.next().is_some() {
+                    return Err(PlyError::MalformedHeader);
+                }
+                vertex_bytes = vertex_bytes
+                    .checked_add(ty.size())
+                    .ok_or(PlyError::MalformedHeader)?;
+                if vertex_bytes > MAX_VERTEX_BYTES {
+                    return Err(PlyError::MalformedHeader);
+                }
+                properties.push(Property {
+                    name: name.to_owned(),
+                    ty,
+                    offset: vertex_bytes - ty.size(),
+                });
+            }
+            _ => return Err(PlyError::MalformedHeader),
+        }
+    }
+
+    let format = format.ok_or(PlyError::MalformedHeader)?;
+    let vertex_count = vertex_count.ok_or(PlyError::MalformedHeader)?;
+    let coordinate_names: [&[&str]; 3] = [&["x"], &["y"], &["z"]];
+    let mut coordinates = [0usize; 3];
+    for (slot, names) in coordinates.iter_mut().zip(coordinate_names) {
+        *slot = property_index(&properties, names).ok_or(PlyError::MissingProperty(names[0]))?;
+    }
+    let colors = match (
+        property_index(&properties, &["red", "r"]),
+        property_index(&properties, &["green", "g"]),
+        property_index(&properties, &["blue", "b"]),
+    ) {
+        (Some(red), Some(green), Some(blue)) => Some([red, green, blue]),
+        _ => None,
+    };
+    let normals = match (
+        property_index(&properties, &["nx", "normal_x"]),
+        property_index(&properties, &["ny", "normal_y"]),
+        property_index(&properties, &["nz", "normal_z"]),
+    ) {
+        (Some(nx), Some(ny), Some(nz)) => Some([nx, ny, nz]),
+        _ => None,
+    };
+
+    Ok(Header {
+        format,
+        vertex_count,
+        properties,
+        vertex_bytes,
+        coordinates,
+        colors,
+        normals,
+    })
+}
+
+/// Clamp a numeric color component to the `u8` range.
+fn color_component(value: f64) -> u8 {
+    value.round().clamp(0.0, 255.0) as u8
+}
+
+/// Initial capacity for a decoded attribute, bounded so a header cannot
+/// request gigabytes before any record is read.
+fn initial_capacity(vertex_count: usize) -> usize {
+    vertex_count.min(INITIAL_CAPACITY)
+}
+
+/// Read exactly `header.vertex_count` binary records.
+fn read_binary_vertices(reader: &mut impl Read, header: &Header) -> Result<PointCloud, PlyError> {
+    let capacity = initial_capacity(header.vertex_count);
+    let mut record = vec![0u8; header.vertex_bytes];
+    let mut points = Vec::with_capacity(capacity);
+    let mut colors = header.colors.map(|_| Vec::with_capacity(capacity));
+    let mut normals = header.normals.map(|_| Vec::with_capacity(capacity));
+
+    for index in 0..header.vertex_count {
+        reader.read_exact(&mut record).map_err(|error| {
+            if error.kind() == ErrorKind::UnexpectedEof {
+                PlyError::MalformedVertex { index }
+            } else {
+                PlyError::Io(error)
+            }
+        })?;
+
+        let value = |property: usize| header.properties[property].read(&record);
+        points.push([
+            value(header.coordinates[0]),
+            value(header.coordinates[1]),
+            value(header.coordinates[2]),
+        ]);
+        if let (Some(colors), Some(indices)) = (colors.as_mut(), header.colors) {
+            colors.push([
+                color_component(value(indices[0])),
+                color_component(value(indices[1])),
+                color_component(value(indices[2])),
+            ]);
+        }
+        if let (Some(normals), Some(indices)) = (normals.as_mut(), header.normals) {
+            normals.push([value(indices[0]), value(indices[1]), value(indices[2])]);
+        }
+    }
+
+    Ok(PointCloud::new(points, colors, normals))
+}
+
+/// Read exactly `header.vertex_count` ASCII rows.
+fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<PointCloud, PlyError> {
+    let capacity = initial_capacity(header.vertex_count);
+    let mut points = Vec::with_capacity(capacity);
+    let mut colors = header.colors.map(|_| Vec::with_capacity(capacity));
+    let mut normals = header.normals.map(|_| Vec::with_capacity(capacity));
+    let mut values = Vec::with_capacity(header.properties.len());
+    let mut line = String::new();
+
+    for index in 0..header.vertex_count {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(PlyError::MalformedVertex { index });
+        }
+        values.clear();
+        let mut tokens = line.split_whitespace();
+        for property in &header.properties {
+            let token = tokens.next().ok_or(PlyError::MalformedVertex { index })?;
+            let value = property
+                .ty
+                .parse_ascii(token)
+                .ok_or(PlyError::MalformedVertex { index })?;
+            values.push(value);
+        }
+        if tokens.next().is_some() {
+            return Err(PlyError::MalformedVertex { index });
+        }
+
+        points.push([
+            values[header.coordinates[0]],
+            values[header.coordinates[1]],
+            values[header.coordinates[2]],
+        ]);
+        if let (Some(colors), Some(indices)) = (colors.as_mut(), header.colors) {
+            colors.push([
+                color_component(values[indices[0]]),
+                color_component(values[indices[1]]),
+                color_component(values[indices[2]]),
+            ]);
+        }
+        if let (Some(normals), Some(indices)) = (normals.as_mut(), header.normals) {
+            normals.push([values[indices[0]], values[indices[1]], values[indices[2]]]);
+        }
+    }
+
+    Ok(PointCloud::new(points, colors, normals))
+}
+
+/// Read a PLY point cloud, decoding the vertex layout from the header.
+///
+/// Supports ASCII and binary little-endian files following the PLY format
+/// (<https://paulbourke.net/dataformats/ply/>). The `x`, `y` and `z`
+/// properties are required, in any order; colors are read when `red`, `green`
+/// and `blue` (or `r`, `g`, `b`) are all present, and normals when `nx`, `ny`
+/// and `nz` (or `normal_x`, `normal_y`, `normal_z`) are all present. Other
+/// vertex properties are skipped. Exactly the declared number of vertices is
+/// read; any trailing elements (such as faces) are ignored.
+///
+/// Colors are returned as `u8`: numeric values are rounded and clamped to
+/// `0..=255`, so float color properties are expected in that range.
+///
+/// # Arguments
+///
+/// * `path` - Path to the PLY file.
+///
+/// # Returns
+///
+/// A [`PointCloud`] with the decoded points and, when present, colors and
+/// normals.
+///
+/// # Errors
+///
+/// * [`PlyError::MalformedHeader`] if the magic, `format`, `element` or
+///   `property` lines are missing, duplicated or malformed; if `end_header`
+///   is missing; if the format version is not 1.0; if the vertex element is
+///   missing or declares more than 50 million vertices; or if a vertex record
+///   would exceed 4096 bytes.
+/// * [`PlyError::VertexNotFirst`] if another element precedes `vertex`.
+/// * [`PlyError::UnsupportedFormat`] if the file is not ASCII or binary
+///   little-endian.
+/// * [`PlyError::UnsupportedType`] if a vertex property has an unknown type.
+/// * [`PlyError::UnsupportedProperty`] if the vertex element uses a list
+///   property.
+/// * [`PlyError::MissingProperty`] if `x`, `y` or `z` is not declared.
+/// * [`PlyError::MalformedVertex`] if a vertex record is truncated or has the
+///   wrong number of ASCII values.
+/// * [`PlyError::Io`] if the file cannot be read.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::io::ply::read_ply;
+///
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("cloud.ply");
+/// std::fs::write(
+///     &path,
+///     "ply\nformat ascii 1.0\nelement vertex 1\n\
+///      property float x\nproperty float y\nproperty float z\n\
+///      property uchar red\nproperty uchar green\nproperty uchar blue\n\
+///      end_header\n1 2 3 255 0 0\n",
+/// )?;
+///
+/// let cloud = read_ply(&path)?;
+/// assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+/// assert_eq!(cloud.colors(), Some(&vec![[255, 0, 0]]));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn read_ply(path: impl AsRef<Path>) -> Result<PointCloud, PlyError> {
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
+    let header = read_header(&mut reader)?;
+    match header.format {
+        Format::Ascii => read_ascii_vertices(&mut reader, &header),
+        Format::BinaryLittleEndian => read_binary_vertices(&mut reader, &header),
+    }
+}
+
 /// Read a PLY file in binary format.
 ///
 /// NOTE: This function only supports the OpenSplat and XYZRgbNormals PLY file format for now.
 /// REF: <https://github.com/pierotofy/OpenSplat>
+///
+/// For files with other property sets or ASCII encoding, use [`read_ply`].
 ///
 /// Args:
 ///     path: The path to the PLY file.
@@ -68,6 +538,636 @@ mod tests {
         std::fs::write(&path, b"ply\nformat binary_little_endian 1.0\n")?;
         let result = read_ply_binary(&path, PlyType::XYZRgbNormals);
         assert!(matches!(result, Err(PlyError::MalformedHeader)));
+        Ok(())
+    }
+
+    /// Build a one-vertex binary PLY from `(type, name)` properties and raw
+    /// little-endian values, in declaration order.
+    fn binary_ply(vertex_count: usize, properties: &[(&str, &str)], values: &[u8]) -> Vec<u8> {
+        let mut header =
+            format!("ply\nformat binary_little_endian 1.0\nelement vertex {vertex_count}\n");
+        for (ty, name) in properties {
+            header.push_str(&format!("property {ty} {name}\n"));
+        }
+        header.push_str("end_header\n");
+        let mut bytes = header.into_bytes();
+        bytes.extend_from_slice(values);
+        bytes
+    }
+
+    /// Binary vertex bytes for one of the four point-cloud layouts.
+    fn layout_values(with_colors: bool, with_normals: bool) -> Vec<u8> {
+        let mut values = Vec::new();
+        for value in [1.0f32, 2.0, 3.0] {
+            values.extend_from_slice(&value.to_le_bytes());
+        }
+        if with_colors {
+            values.extend_from_slice(&[10, 20, 30]);
+        }
+        if with_normals {
+            for value in [0.0f32, 0.0, 1.0] {
+                values.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        values
+    }
+
+    /// Header properties for one of the four point-cloud layouts.
+    fn layout_properties(
+        with_colors: bool,
+        with_normals: bool,
+    ) -> Vec<(&'static str, &'static str)> {
+        let mut properties = vec![("float", "x"), ("float", "y"), ("float", "z")];
+        if with_colors {
+            properties.extend([("uchar", "red"), ("uchar", "green"), ("uchar", "blue")]);
+        }
+        if with_normals {
+            properties.extend([("float", "nx"), ("float", "ny"), ("float", "nz")]);
+        }
+        properties
+    }
+
+    #[test]
+    fn read_ply_reads_every_layout() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        for with_colors in [false, true] {
+            for with_normals in [false, true] {
+                let name = format!("layout_{with_colors}_{with_normals}.ply");
+                let path = dir.path().join(name);
+                let bytes = binary_ply(
+                    1,
+                    &layout_properties(with_colors, with_normals),
+                    &layout_values(with_colors, with_normals),
+                );
+                std::fs::write(&path, bytes)?;
+
+                let cloud = read_ply(&path)?;
+                assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+                assert_eq!(cloud.colors().is_some(), with_colors);
+                assert_eq!(cloud.normals().is_some(), with_normals);
+                if with_colors {
+                    assert_eq!(cloud.colors().unwrap(), &vec![[10, 20, 30]]);
+                }
+                if with_normals {
+                    assert_eq!(cloud.normals().unwrap(), &vec![[0.0, 0.0, 1.0]]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_reads_ascii_colors_and_normals() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ascii_full.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\n\
+             property float x\nproperty float y\nproperty float z\n\
+             property uchar red\nproperty uchar green\nproperty uchar blue\n\
+             property float nx\nproperty float ny\nproperty float nz\n\
+             end_header\n1 2 3 10 20 30 0 0 1\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        assert_eq!(cloud.colors().unwrap(), &vec![[10, 20, 30]]);
+        assert_eq!(cloud.normals().unwrap(), &vec![[0.0, 0.0, 1.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_reads_color_and_normal_aliases() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("aliases.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\n\
+             property float x\nproperty float y\nproperty float z\n\
+             property uchar r\nproperty uchar g\nproperty uchar b\n\
+             property float normal_x\nproperty float normal_y\nproperty float normal_z\n\
+             end_header\n1 2 3 4 5 6 7 8 9\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        assert_eq!(cloud.colors().unwrap(), &vec![[4, 5, 6]]);
+        assert_eq!(cloud.normals().unwrap(), &vec![[7.0, 8.0, 9.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_reads_every_binary_scalar_type() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scalars.ply");
+        let properties = [
+            ("double", "x"),
+            ("short", "y"),
+            ("uint", "z"),
+            ("char", "a"),
+            ("uchar", "b"),
+            ("ushort", "c"),
+            ("int", "d"),
+            ("float", "e"),
+        ];
+        let mut values = Vec::new();
+        values.extend_from_slice(&1.5f64.to_le_bytes());
+        values.extend_from_slice(&(-2i16).to_le_bytes());
+        values.extend_from_slice(&3u32.to_le_bytes());
+        values.push((-4i8) as u8);
+        values.push(5u8);
+        values.extend_from_slice(&6u16.to_le_bytes());
+        values.extend_from_slice(&(-7i32).to_le_bytes());
+        values.extend_from_slice(&8.5f32.to_le_bytes());
+        std::fs::write(&path, binary_ply(1, &properties, &values))?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.5, -2.0, 3.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_reads_reordered_and_unknown_ascii_properties(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("reordered.ply");
+        std::fs::write(
+            &path,
+            "ply\n\
+             format ascii 1.0\n\
+             comment reordered\n\
+             element vertex 2\n\
+             property double z\n\
+             property float y\n\
+             property float x\n\
+             property uchar alpha\n\
+             property uchar blue\n\
+             property uchar green\n\
+             property uchar red\n\
+             end_header\n\
+             3 2 1 7 30 20 10\n\
+             6 5 4 8 60 50 40\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+        assert_eq!(
+            cloud.colors().expect("colors present"),
+            &vec![[10, 20, 30], [40, 50, 60]]
+        );
+        assert!(cloud.normals().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_skips_unknown_binary_properties() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("unknown.ply");
+        // The unknown property sits between x and y, so a wrong offset for it
+        // would shift the decoded coordinates.
+        let mut bytes = b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty uchar alpha\nproperty float y\nproperty float z\nend_header\n".to_vec();
+        bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        bytes.push(42);
+        for value in [2.0f32, 3.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(&path, &bytes)?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        assert!(cloud.colors().is_none());
+        assert!(cloud.normals().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_reads_exactly_the_declared_vertex_count() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("trailing.ply");
+        let mut bytes = b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_vec();
+        for value in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(&path, &bytes)?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_ignores_a_face_element_after_the_vertices() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("faces.ply");
+        let mut bytes = b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n".to_vec();
+        for value in [1.0f32, 2.0, 3.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[3, 0, 0, 0, 0]); // one triangle, ignored
+        std::fs::write(&path, &bytes)?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_empty_cloud() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("empty.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 0\n\
+             property float x\nproperty float y\nproperty float z\n\
+             property uchar red\nproperty uchar green\nproperty uchar blue\n\
+             property float nx\nproperty float ny\nproperty float nz\n\
+             end_header\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert!(cloud.is_empty());
+        assert_eq!(cloud.colors().map(Vec::len), Some(0));
+        assert_eq!(cloud.normals().map(Vec::len), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_missing_coordinate() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("missing.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 0\nproperty float x\nproperty float y\nend_header\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MissingProperty("z"))),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_unsupported_format() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("big_endian.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat binary_big_endian 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::UnsupportedFormat(ref name)) if name == "binary_big_endian"),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_truncated_binary_vertex() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("truncated.ply");
+        std::fs::write(
+            &path,
+            b"ply\nformat binary_little_endian 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n\x00\x00\x80\x3f",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MalformedVertex { index: 0 })),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_short_ascii_row() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("short.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n1 2\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MalformedVertex { index: 0 })),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_header_rejects_vertex_after_another_element() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("order.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement face 0\nproperty list uchar int vertex_indices\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::VertexNotFirst)),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_a_list_property_in_the_vertex_element(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("list.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nproperty list uchar int extra\nend_header\n1 2 3 1 0\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::UnsupportedProperty)),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_an_unknown_property_type() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("type.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float128 x\nproperty float y\nproperty float z\nend_header\n1 2 3\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::UnsupportedType(ref name)) if name == "float128"),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_an_ascii_row_with_extra_values() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("extra.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n1 2 3 4\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MalformedVertex { index: 0 })),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_a_non_numeric_ascii_value() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nan.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n1 nope 3\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MalformedVertex { index: 0 })),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn initial_capacity_is_bounded() {
+        assert_eq!(initial_capacity(0), 0);
+        assert_eq!(initial_capacity(10), 10);
+        assert_eq!(initial_capacity(MAX_VERTICES), INITIAL_CAPACITY);
+        assert_eq!(initial_capacity(usize::MAX), INITIAL_CAPACITY);
+    }
+
+    #[test]
+    fn read_ply_does_not_preallocate_a_huge_header_count() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // The header asks for 1.1M vertices but the body is empty; the reader
+        // must fail on the first record instead of trusting the count.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("huge.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat binary_little_endian 1.0\nelement vertex 1100000\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MalformedVertex { index: 0 })),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_types_decode_and_parse_every_name() {
+        let names = [
+            ("char", ScalarType::I8),
+            ("int8", ScalarType::I8),
+            ("uchar", ScalarType::U8),
+            ("uint8", ScalarType::U8),
+            ("short", ScalarType::I16),
+            ("int16", ScalarType::I16),
+            ("ushort", ScalarType::U16),
+            ("uint16", ScalarType::U16),
+            ("int", ScalarType::I32),
+            ("int32", ScalarType::I32),
+            ("uint", ScalarType::U32),
+            ("uint32", ScalarType::U32),
+            ("float", ScalarType::F32),
+            ("float32", ScalarType::F32),
+            ("double", ScalarType::F64),
+            ("float64", ScalarType::F64),
+        ];
+        for (name, expected) in names {
+            assert_eq!(ScalarType::from_name(name), Some(expected), "{name}");
+        }
+        assert_eq!(ScalarType::from_name("float128"), None);
+
+        let binary = [
+            (ScalarType::I8, (-4i8).to_le_bytes().to_vec(), -4.0),
+            (ScalarType::U8, vec![255], 255.0),
+            (ScalarType::I16, (-2i16).to_le_bytes().to_vec(), -2.0),
+            (ScalarType::U16, 6u16.to_le_bytes().to_vec(), 6.0),
+            (ScalarType::I32, (-7i32).to_le_bytes().to_vec(), -7.0),
+            (ScalarType::U32, 3u32.to_le_bytes().to_vec(), 3.0),
+            (ScalarType::F32, 8.5f32.to_le_bytes().to_vec(), 8.5),
+            (ScalarType::F64, 1.5f64.to_le_bytes().to_vec(), 1.5),
+        ];
+        for (ty, bytes, expected) in binary {
+            assert_eq!(ty.read_le(&bytes), expected, "{ty:?}");
+        }
+
+        let ascii = [
+            (ScalarType::I8, "-4", -4.0),
+            (ScalarType::U8, "255", 255.0),
+            (ScalarType::I16, "-2", -2.0),
+            (ScalarType::U16, "6", 6.0),
+            (ScalarType::I32, "-7", -7.0),
+            (ScalarType::U32, "3", 3.0),
+            (ScalarType::F32, "8.5", 8.5),
+            (ScalarType::F64, "1.5", 1.5),
+        ];
+        for (ty, token, expected) in ascii {
+            assert_eq!(ty.parse_ascii(token), Some(expected), "{ty:?}");
+        }
+        assert_eq!(ScalarType::I32.parse_ascii("1.5"), None);
+        assert_eq!(ScalarType::U8.parse_ascii("-1"), None);
+    }
+
+    #[test]
+    fn read_ply_clamps_float_colors() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("float_colors.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\n\
+             property float x\nproperty float y\nproperty float z\n\
+             property float red\nproperty float green\nproperty float blue\n\
+             end_header\n1 2 3 300.4 -1 12.6\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.colors().unwrap(), &vec![[255, 0, 13]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_ignores_ascii_rows_after_the_declared_count(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("extra_rows.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n1 2 3\n4 5 6\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_malformed_headers() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let cases = [
+            (
+                "no_magic",
+                "not_ply\nformat ascii 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+            ),
+            (
+                "no_format",
+                "ply\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+            ),
+            (
+                "format_after_element",
+                "ply\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nformat ascii 1.0\nend_header\n".to_owned(),
+            ),
+            (
+                "duplicate_format",
+                "ply\nformat ascii 1.0\nformat ascii 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+            ),
+            (
+                "duplicate_vertex",
+                "ply\nformat ascii 1.0\nelement vertex 0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+            ),
+            (
+                "unknown_keyword",
+                "ply\nformat ascii 1.0\nbogus\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+            ),
+            (
+                "too_many_vertices",
+                "ply\nformat ascii 1.0\nelement vertex 50000001\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+            ),
+            (
+                "missing_end_header",
+                "ply\nformat ascii 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\n".to_owned(),
+            ),
+        ];
+
+        for (name, contents) in cases {
+            let path = dir.path().join(format!("{name}.ply"));
+            std::fs::write(&path, contents)?;
+            let result = read_ply(&path);
+            assert!(
+                matches!(result, Err(PlyError::MalformedHeader)),
+                "{name}: got {result:?}"
+            );
+        }
+
+        // A vertex record wider than MAX_VERTEX_BYTES is rejected.
+        let path = dir.path().join("wide_record.ply");
+        let mut header = String::from("ply\nformat ascii 1.0\nelement vertex 0\n");
+        header.push_str("property float x\nproperty float y\nproperty float z\n");
+        for index in 0..1022 {
+            header.push_str(&format!("property float p{index}\n"));
+        }
+        header.push_str("end_header\n");
+        std::fs::write(&path, header)?;
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MalformedHeader)),
+            "wide record: got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_parses_integer_and_double_coordinates() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("types.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty int x\nproperty short y\nproperty double z\nend_header\n-3 4 5.5\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[-3.0, 4.0, 5.5]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_binary_still_reads_the_fixed_layout() -> Result<(), Box<dyn std::error::Error>> {
+        // 27-byte XYZRgbNormals record, written by hand.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fixed.ply");
+        let properties = [
+            ("float", "x"),
+            ("float", "y"),
+            ("float", "z"),
+            ("uchar", "red"),
+            ("uchar", "green"),
+            ("uchar", "blue"),
+            ("float", "nx"),
+            ("float", "ny"),
+            ("float", "nz"),
+        ];
+        std::fs::write(
+            &path,
+            binary_ply(1, &properties, &layout_values(true, true)),
+        )?;
+
+        let cloud = read_ply_binary(&path, PlyType::XYZRgbNormals)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        assert_eq!(cloud.colors().unwrap(), &vec![[10, 20, 30]]);
+        assert_eq!(cloud.normals().unwrap(), &vec![[0.0, 0.0, 1.0]]);
         Ok(())
     }
 }
