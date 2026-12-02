@@ -37,8 +37,9 @@ Every finding, scope findings included, is one line:
 An applicable section with no finding still gets one line saying what was
 checked: `§<n> — no finding — <what you checked> — [measured|inferred]`.
 `pr-validation.yml` fails a Self-review with no tagged line, with a
-blocking finding, with `Verdict: request changes`, or, when library code
-changed, without a command in `Reuse searches`.
+blocking finding, with `Verdict: request changes`, or, when library source
+code adds lines (or moves into library source), without a command in
+`Reuse searches`.
 
 - `path:line`: line in the new file at the PR head (old file for deleted
   lines). Findings about the PR description use `PR body`.
@@ -94,8 +95,10 @@ Being in scope does not make a change acceptable. If the issue itself asks
 for something that breaks a skill rule (e.g. reimplementing an existing
 helper), push back on the issue instead of approving it.
 
-Sections 0b–4 apply to library code (`crates/`, `kornia-py/src`,
-`kornia-cpp/src`). For tooling, CI or docs PRs, skip them and do section 4b.
+Sections 0b–4 apply to library source code (`crates/`, `kornia-py/src`,
+`kornia-py/python/kornia_rs`, `kornia-cpp/src`, `kornia-cpp/include`). For
+tooling, CI or docs PRs (including Markdown docs under `crates/`), skip them
+and do section 4b.
 
 ## 0b. Reuse, duplication and novelty (library code)
 
