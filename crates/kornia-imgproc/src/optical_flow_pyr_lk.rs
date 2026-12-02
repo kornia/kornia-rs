@@ -1,7 +1,7 @@
 /// Lucas–Kanade optical flow with pyramids.
 use crate::filter::scharr_spatial_gradient_float;
 use crate::interpolation::{interpolate_pixel_fast, InterpolationMode};
-use crate::pyramid::pyrdown_f32;
+use crate::pyramid::{build_pyramid, pyrdown_f32};
 use kornia_algebra::simd::F32x4;
 use kornia_image::{Image, ImageError, ImageSize};
 use rayon::prelude::*;
@@ -1527,7 +1527,9 @@ pub struct LkPyramid {
 /// # Errors
 ///
 /// [`PyrLKError::InvalidMaxLevel`] if `max_level` exceeds
-/// [`PYR_LK_MAX_LEVEL`], or [`PyrLKError::Image`] if a level fails to build.
+/// [`PYR_LK_MAX_LEVEL`]; [`PyrLKError::Image`] with
+/// [`ImageError::UnsupportedDevice`] for a device image, or with the error of a
+/// level that fails to build.
 ///
 /// # Example
 ///
@@ -1568,10 +1570,10 @@ pub fn build_lk_pyramid(image: &Image<f32, 1>, max_level: usize) -> Result<LkPyr
 impl LkPyramid {
     /// Rebuilds the pyramid in place for a new image, without gradients.
     ///
-    /// When `image` lives on the host and has the size and `max_level` of the
-    /// current pyramid, every level and gradient buffer is reused, so a
-    /// steady-state rebuild does no heap allocation. Otherwise the levels are
-    /// reallocated with `image`'s allocator.
+    /// The levels are host memory. When `image` has the size and `max_level`
+    /// of the current pyramid, every level and gradient buffer is reused, so a
+    /// steady-state rebuild does no heap allocation; otherwise the levels are
+    /// reallocated.
     ///
     /// # Arguments
     ///
@@ -1587,38 +1589,22 @@ impl LkPyramid {
     /// Same as [`build_lk_pyramid`].
     pub fn rebuild(&mut self, image: &Image<f32, 1>, max_level: usize) -> Result<(), PyrLKError> {
         check_max_level(max_level)?;
+        if !image.storage.domain().is_host_accessible() {
+            return Err(ImageError::UnsupportedDevice.into());
+        }
         self.has_gradients = false;
-        let host = image.storage.domain().is_host_accessible();
-        let reuse = host
-            && self.levels.len() == max_level + 1
-            && self.levels[0].size() == image.size()
-            && self.levels[0].storage.domain() == image.storage.domain();
-        if reuse {
+        if self.levels.len() == max_level + 1 && self.levels[0].size() == image.size() {
             self.levels[0]
                 .as_slice_mut()
                 .copy_from_slice(image.as_slice());
+            for l in 1..self.levels.len() {
+                let (below, rest) = self.levels.split_at_mut(l);
+                pyrdown_f32(&below[l - 1], &mut rest[0])?;
+            }
         } else {
             self.grad_x.clear();
             self.grad_y.clear();
-            self.levels.clear();
-            self.levels.reserve(max_level + 1);
-            self.levels.push(image.clone());
-            for l in 1..=max_level {
-                let below = self.levels[l - 1].size();
-                let size = ImageSize {
-                    width: below.width.div_ceil(2),
-                    height: below.height.div_ceil(2),
-                };
-                self.levels.push(Image::from_size_val_in(
-                    size,
-                    0.0f32,
-                    image.storage.alloc().clone(),
-                )?);
-            }
-        }
-        for l in 1..self.levels.len() {
-            let (below, rest) = self.levels.split_at_mut(l);
-            pyrdown_f32(&below[l - 1], &mut rest[0])?;
+            self.levels = build_pyramid(image, max_level)?;
         }
         Ok(())
     }
@@ -1662,16 +1648,29 @@ impl LkPyramid {
     }
 
     /// Whether the gradients of the current levels are computed.
+    ///
+    /// # Returns
+    ///
+    /// `true` after [`LkPyramid::compute_gradients`], `false` after a build or
+    /// rebuild.
     pub fn has_gradients(&self) -> bool {
         self.has_gradients
     }
 
-    /// Number of levels (`max_level + 1`).
+    /// Number of levels.
+    ///
+    /// # Returns
+    ///
+    /// `max_level + 1`.
     pub fn num_levels(&self) -> usize {
         self.levels.len()
     }
 
-    /// Size of level 0 (the image).
+    /// Size of level 0.
+    ///
+    /// # Returns
+    ///
+    /// The size of the image the pyramid was built from.
     pub fn size(&self) -> ImageSize {
         self.levels.first().map_or(
             ImageSize {
@@ -1682,7 +1681,11 @@ impl LkPyramid {
         )
     }
 
-    /// The pyramid levels, level 0 first.
+    /// The pyramid levels.
+    ///
+    /// # Returns
+    ///
+    /// The levels, level 0 (the image) first.
     pub fn levels(&self) -> &[Image<f32, 1>] {
         &self.levels
     }
@@ -3265,6 +3268,27 @@ mod pyramid_tests {
             assert_eq!(bits(&p.grad_x), bits(&fresh.grad_x));
             assert_eq!(bits(&p.grad_y), bits(&fresh.grad_y));
         }
+        Ok(())
+    }
+
+    /// A device image is rejected instead of panicking.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn device_image_is_rejected() -> Result<(), PyrLKError> {
+        let ctx =
+            cudarc::driver::CudaContext::new(0).map_err(|e| ImageError::Cuda(e.to_string()))?;
+        let stream = ctx.default_stream();
+        let img = texture(32, 24, 0.0, 0.0)?;
+        let dev = img.to_cuda(&stream)?;
+        assert!(matches!(
+            build_lk_pyramid(&dev, 2),
+            Err(PyrLKError::Image(ImageError::UnsupportedDevice))
+        ));
+        let mut p = build_lk_pyramid(&img, 2)?;
+        assert!(matches!(
+            p.rebuild(&dev, 2),
+            Err(PyrLKError::Image(ImageError::UnsupportedDevice))
+        ));
         Ok(())
     }
 
