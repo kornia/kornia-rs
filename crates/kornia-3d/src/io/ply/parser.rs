@@ -503,7 +503,8 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 /// `0..=255`, so float color properties are expected in that range. This
 /// function does not decode OpenSplat's `f_dc_*` color properties; for a
 /// binary OpenSplat file, use [`read_ply_binary`] with [`PlyType::OpenSplat`].
-/// Other layouts must be converted first.
+/// Other layouts must be converted first. `read_ply_binary` reads fixed
+/// records until EOF, so it expects a body with no elements after `vertex`.
 ///
 /// Coordinates and normals are returned in the file's own coordinate
 /// convention and units; no axis, handedness or scale conversion is applied.
@@ -524,7 +525,8 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 ///   exceeds 4096 bytes; if `end_header` is missing; if the format version is
 ///   not 1.0; if the vertex element is missing or declares more than 50
 ///   million vertices; or if a vertex record would exceed 4096 bytes.
-/// * [`PlyError::VertexNotFirst`] if another element precedes `vertex`.
+/// * [`PlyError::VertexNotFirst`] if an element with records precedes
+///   `vertex`.
 /// * [`PlyError::UnsupportedFormat`] if the file is not ASCII or binary
 ///   little-endian.
 /// * [`PlyError::UnsupportedType`] if a vertex property has an unknown type.
@@ -587,9 +589,7 @@ pub fn read_ply_binary(path: impl AsRef<Path>, property: PlyType) -> Result<Poin
     let file = std::fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
 
-    // read the header
-    // TODO: parse automatically the header
-    let mut header = String::new();
+    // Skip the header; this fixed-layout reader does not use it.
     let mut line_bytes = Vec::new();
     loop {
         if !read_line_bounded(&mut reader, &mut line_bytes, MAX_HEADER_LINE)
@@ -599,7 +599,6 @@ pub fn read_ply_binary(path: impl AsRef<Path>, property: PlyType) -> Result<Poin
             return Err(PlyError::MalformedHeader);
         }
         let line = std::str::from_utf8(&line_bytes).map_err(|_| PlyError::MalformedHeader)?;
-        header.push_str(line);
         if line.starts_with("end_header") {
             break;
         }
@@ -1190,8 +1189,112 @@ mod tests {
     }
 
     #[test]
-    fn read_ply_does_not_preallocate_a_huge_header_count() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn read_ply_ignores_a_non_vertex_scalar_property() -> Result<(), Box<dyn std::error::Error>> {
+        // A scalar property of a trailing element must not enter the vertex
+        // layout; if it did, the row would need a fourth value.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("face_scalar.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\n\
+             property float x\nproperty float y\nproperty float z\n\
+             element face 1\nproperty float area\n\
+             end_header\n1 2 3\n4.5\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_a_wrong_format_version() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("version.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 2.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MalformedHeader)),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_trailing_tokens_on_structured_lines(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let cases = [
+            (
+                "format",
+                "ply\nformat ascii 1.0 extra\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+            ),
+            (
+                "element",
+                "ply\nformat ascii 1.0\nelement vertex 0 extra\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+            ),
+            (
+                "property",
+                "ply\nformat ascii 1.0\nelement vertex 0\nproperty float x extra\nproperty float y\nproperty float z\nend_header\n",
+            ),
+        ];
+        for (name, contents) in cases {
+            let path = dir.path().join(format!("{name}.ply"));
+            std::fs::write(&path, contents)?;
+            let result = read_ply(&path);
+            assert!(
+                matches!(result, Err(PlyError::MalformedHeader)),
+                "{name}: got {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_an_empty_ascii_body() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("empty_body.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+        )?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(result, Err(PlyError::MalformedVertex { index: 0 })),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_accepts_lines_at_the_size_limits() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("limits.ply");
+        // 4096-byte header line including the newline.
+        let comment = "a".repeat(MAX_HEADER_LINE - "comment \n".len());
+        // 65536-byte ASCII row including the newline; extra whitespace is
+        // allowed between values.
+        let row = format!("1 2 3{}\n", " ".repeat(MAX_ASCII_ROW - "1 2 3\n".len()));
+        std::fs::write(
+            &path,
+            format!(
+                "ply\nformat ascii 1.0\ncomment {comment}\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n{row}"
+            ),
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_a_truncated_body_for_a_large_declared_count(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         // The header asks for 1.1M vertices but the body is empty; the reader
         // must fail on the first record instead of trusting the count.
         let dir = tempfile::tempdir()?;

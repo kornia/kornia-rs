@@ -26,8 +26,8 @@ pub enum PlyError {
     #[error("Malformed PLY header")]
     MalformedHeader,
 
-    /// The vertex element is not the first element of the file.
-    #[error("the PLY vertex element must be the first element")]
+    /// The vertex element is preceded by an element that has records.
+    #[error("the PLY vertex element must not be preceded by an element with records")]
     VertexNotFirst,
 
     /// The PLY header declares an encoding this reader does not support.
