@@ -66,8 +66,8 @@ conversation.
   (a human approves, `AI_POLICY.md`):
   `gh api repos/kornia/kornia-rs/pulls/<n>/reviews --input <json>`
   (`commit_id`, `event`, `body`, `comments[]` of `path`/`line`/`side`/`body`).
-  GitHub rejects an inline comment on a line outside the diff hunks: put
-  that finding in the body.
+  GitHub rejects the whole review if an inline comment is on a line outside
+  the diff hunks: put that finding in the body.
 - No way to post (no `gh` or network): write the review as text, the body
   first, then each inline comment under its `path:line`.
 
@@ -148,7 +148,7 @@ Reuse searches:
   <hit lines, path:line: text — or "no hits">
 ```
 
-Every 0b finding is its own line (separate from a section 4 finding on the
+Every 0b finding is its own finding (separate from a section 4 finding on the
 same hunk), names its search entry and is tagged `[measured]`. A reuse
 finding, or a claim that nothing existing fits, without a pasted search is
 incomplete: run it before writing the finding. Reading the code is enough to
@@ -308,7 +308,8 @@ were already policy.
   in a fresh session before reviewing the code; CI cannot see the session,
   so the reviewer enforces this by hand.
 - Reviewers ask the author at least one concrete question about a non-obvious hunk
-  (why this bound, what happens on empty input, why this copy). No answer,
+  (why this bound, what happens on empty input, why this copy), as an inline
+  comment on that hunk. No answer,
   or an answer that contradicts the code ⇒ blocking until resolved or the
   hunk is removed. Judge the answer by its content, never by whether it
   "reads as" AI-written.
