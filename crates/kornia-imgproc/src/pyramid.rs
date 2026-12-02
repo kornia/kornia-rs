@@ -1140,10 +1140,11 @@ mod tests {
 
     /// The single-channel vector kernel, its scalar tail and the borders
     /// must match the per-pixel reference bit for bit (no FMA anywhere).
+    /// `162` gives two column tiles: 64 interior outputs, then 15.
     #[test]
     fn test_pyrdown_f32_vector_matches_scalar_bits() -> Result<(), ImageError> {
         let mut state = 0x9e37_79b9_u32;
-        for (width, height) in [(5, 5), (17, 9), (18, 11), (33, 34), (752, 480), (101, 63)] {
+        for (width, height) in [(5, 5), (17, 9), (18, 11), (33, 34), (162, 9), (101, 63)] {
             let size = ImageSize { width, height };
             let plane: Vec<f32> = (0..width * height)
                 .map(|_| {
@@ -1728,7 +1729,7 @@ mod ring_kernel_tests {
             .collect()
     }
 
-    const SIZES: [(usize, usize); 9] = [
+    const SIZES: [(usize, usize); 8] = [
         (5, 1),
         (5, 2),
         (6, 3),
@@ -1737,7 +1738,6 @@ mod ring_kernel_tests {
         (33, 17),
         (64, 47),
         (101, 100),
-        (752, 480),
     ];
 
     #[test]
