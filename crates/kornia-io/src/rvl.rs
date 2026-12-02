@@ -568,17 +568,19 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_hd_frame() {
-        // Simulate a 1280×720 depth frame with realistic values (500–5000 mm)
-        let data: Vec<u16> = (0..1280 * 720)
+    fn roundtrip_dense_depth_frame() {
+        // A 320×240 depth frame with realistic values (500–5000 mm) and no zeros: one non-zero run
+        // of 76 800 pixels, a count wider than u16.
+        let (w, h) = (320, 240);
+        let data: Vec<u16> = (0..w * h)
             .map(|i| ((i as u32 * 7 + i as u32 / 100) % 4500 + 500) as u16)
             .collect();
-        let img = make_image(data, 1280, 720);
+        let img = make_image(data, w, h);
         let enc = encode_image_rvl(&img).unwrap();
         let dec = decode_image_rvl(&enc).unwrap();
         assert_eq!(dec.as_slice(), img.as_slice());
-        // Sanity: compressed size < raw size (2 bytes × 921600 = 1843200)
-        assert!(enc.len() < 1_843_200, "compressed={}", enc.len());
+        // Sanity: compressed size < raw size (2 bytes per pixel).
+        assert!(enc.len() < 2 * w * h, "compressed={}", enc.len());
     }
 
     #[test]

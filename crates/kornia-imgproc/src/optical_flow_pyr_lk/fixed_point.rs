@@ -1146,6 +1146,21 @@ mod tests {
         Image::new(img.size(), img.as_slice().to_vec()).unwrap()
     }
 
+    /// A smooth textured frame, shifted left by `dx` pixels: enough gradient
+    /// everywhere for the tracker, without decoding the EuRoC PNGs.
+    fn textured(width: usize, height: usize, dx: usize) -> Image<u8, 1> {
+        let pattern = |x: usize, y: usize| -> u8 {
+            let (fx, fy) = (x as f32, y as f32);
+            (128.0
+                + 60.0 * (fx * 0.21).sin() * (fy * 0.17).cos()
+                + 40.0 * (fx * 0.05 + fy * 0.09).sin()) as u8
+        };
+        let data = (0..width * height)
+            .map(|i| pattern(i % width + dx, i / width))
+            .collect();
+        Image::new(ImageSize { width, height }, data).unwrap()
+    }
+
     /// `tests/data/frontend_opencv.bin`, written by `benches/opencv_frontend_fixtures.py`.
     struct Fixture {
         pts: Vec<[f32; 2]>,
@@ -1193,9 +1208,8 @@ mod tests {
     fn nan_point_is_lost() {
         assert_eq!(corner([f32::NAN, 5.0], 21, 64, 64), None);
         assert_eq!(corner([5.0, f32::NAN], 21, 64, 64), None);
-        let f1 = frame("mh01_frame1.png");
-        let f2 = frame("mh01_frame2.png");
-        let res = track(&f1, &f2, &[[f32::NAN, 100.0], [100.0, f32::NAN]]);
+        let (f1, f2) = (textured(160, 120, 0), textured(160, 120, 3));
+        let res = track(&f1, &f2, &[[f32::NAN, 60.0], [80.0, f32::NAN]]);
         assert_eq!(res.status, vec![0, 0], "tracked to {:?}", res.next_pts);
     }
 
@@ -1257,31 +1271,15 @@ mod tests {
 
     #[test]
     fn lk_u8_drops_points_outside_the_image() {
-        let f1 = frame("mh01_frame1.png");
-        let res = track(&f1, &f1, &[[-40.0, 100.0], [100.0, 600.0], [300.0, 200.0]]);
+        let f1 = textured(160, 120, 0);
+        let res = track(&f1, &f1, &[[-40.0, 60.0], [80.0, 200.0], [80.0, 60.0]]);
         assert_eq!(res.status, vec![0, 0, 1]);
     }
 
     #[test]
     fn lk_u8_recovers_a_shift() {
-        let size = ImageSize {
-            width: 160,
-            height: 120,
-        };
-        let pattern = |x: usize, y: usize| -> u8 {
-            let (fx, fy) = (x as f32, y as f32);
-            (128.0
-                + 60.0 * (fx * 0.21).sin() * (fy * 0.17).cos()
-                + 40.0 * (fx * 0.05 + fy * 0.09).sin()) as u8
-        };
-        let img = |dx: usize| {
-            let d = (0..size.width * size.height)
-                .map(|i| pattern(i % size.width + dx, i / size.width))
-                .collect();
-            Image::<u8, 1>::new(size, d).unwrap()
-        };
         let pts = [[80.0, 60.0], [50.0, 40.0]];
-        let res = track(&img(0), &img(3), &pts);
+        let res = track(&textured(160, 120, 0), &textured(160, 120, 3), &pts);
         for ((p, s), p0) in res.next_pts.iter().zip(&res.status).zip(&pts) {
             assert_eq!(*s, 1);
             assert!((p[1] - p0[1]).abs() < 0.05, "{p:?}");
@@ -1300,8 +1298,9 @@ mod tests {
 
     #[test]
     fn simd_mismatch_equals_scalar() {
-        let f1 = frame("mh01_frame1.png");
-        let f2 = frame("mh01_frame2.png");
+        let (iw, ih) = (160isize, 120isize);
+        let f1 = textured(iw as usize, ih as usize, 0);
+        let f2 = textured(iw as usize, ih as usize, 3);
         let shape = WinShape::new(21);
         let p = LkPyramidU8::new(&f1, 21, 0, true).unwrap();
         let q = LkPyramidU8::new(&f2, 21, 0, false).unwrap();
@@ -1312,9 +1311,9 @@ mod tests {
         let mut win = Window::new(shape);
         for &(x, y, fx, fy) in &[
             (-21isize, -21isize, 0.3f32, 0.7f32),
-            (100, 200, 0.0, 0.0),
-            (751, 479, 0.99, 0.5),
-            (400, -5, 0.5, 0.25),
+            (iw / 2, ih / 2, 0.0, 0.0),
+            (iw - 1, ih - 1, 0.99, 0.5),
+            (iw / 2, -5, 0.5, 0.25),
         ] {
             let w = q14_weights(fx, fy);
             let tensor = win.extract_scalar(lp, deriv, x, y, w);
@@ -1338,7 +1337,8 @@ mod tests {
 
     #[test]
     fn scharr_deriv_isa_paths_agree() {
-        let p = LkPyramidU8::new(&frame("mh01_frame1.png"), 21, 0, false).unwrap();
+        // An odd width, so the vector loops end in a tail.
+        let p = LkPyramidU8::new(&textured(131, 50, 0), 21, 0, false).unwrap();
         let img = &p.levels[0].image;
         let new = || Plane::<i16>::new(img.width, img.height, img.pad);
         let (mut ax, mut ay, mut bx, mut by) = (new(), new(), new(), new());
@@ -1366,20 +1366,10 @@ mod tests {
 
     #[test]
     fn rebuild_after_a_size_change_matches_new() {
-        let f1 = frame("mh01_frame1.png");
-        let small = Image::<u8, 1>::new(
-            ImageSize {
-                width: 300,
-                height: 200,
-            },
-            f1.as_slice()
-                .chunks_exact(f1.width())
-                .take(200)
-                .flat_map(|row| &row[..300])
-                .copied()
-                .collect(),
-        )
-        .unwrap();
+        // Both sizes keep all four levels: the coarsest is wider and taller
+        // than the window.
+        let f1 = textured(256, 192, 0);
+        let small = textured(200, 176, 0);
         let fresh = LkPyramidU8::new(&f1, 21, 3, true).unwrap();
         let mut p = LkPyramidU8::new(&f1, 21, 3, true).unwrap();
         p.rebuild(&small, 21, 3, true).unwrap();
@@ -1393,8 +1383,9 @@ mod tests {
 
     #[test]
     fn wide_padding_reflects_from_the_interior() {
-        // Window 71 pads by 73, more than the stack border table holds.
-        let p = LkPyramidU8::new(&frame("mh01_frame1.png"), 71, 0, false).unwrap();
+        // Window 71 pads by 73, more than the stack border table holds; the
+        // image is still larger than the pad, so one reflection reaches it.
+        let p = LkPyramidU8::new(&textured(96, 80, 0), 71, 0, false).unwrap();
         let l = &p.levels[0].image;
         let (w, h, pad) = (l.width as i32, l.height as i32, l.pad as isize);
         assert!(2 * l.pad > BORDER_TABLE_STACK_LEN);
@@ -1409,7 +1400,7 @@ mod tests {
 
     #[test]
     fn lk_u8_rejects_bad_inputs() {
-        let f1 = frame("mh01_frame1.png");
+        let f1 = textured(256, 192, 0);
         let params = PyrLKParams::default();
         assert!(matches!(
             LkPyramidU8::new(&f1, 20, 3, true),

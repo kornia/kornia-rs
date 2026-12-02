@@ -903,17 +903,29 @@ const MH01_ORB_MATCHES: [[f32; 4]; 38] = [
     [472.97992, 146.91043, 465.81354, 136.16089],
 ];
 
+/// Ground-truth rotation of the EuRoC MH_01_easy pair in the estimator's convention
+/// `X_cam2 = R · X_cam1 + t`: the transpose of the camera-2-in-camera-1 rotation that
+/// `kornia-py/scripts/derive_mh01_gt.py` prints.
+fn mh01_gt_rotation() -> Mat3F64 {
+    Mat3F64::from_cols(
+        Vec3F64::new(0.9990837, -0.0427975, 0.0002280),
+        Vec3F64::new(0.0427847, 0.9988883, 0.0197878),
+        Vec3F64::new(-0.0010746, -0.0197600, 0.9998042),
+    )
+}
+
 /// Checks the two-view pose of the EuRoC MH_01_easy pair estimated from `pts1` ↔ `pts2` against
 /// ground truth.
 ///
 /// Frame pair: 1403636633263555584 → 1403636634263555584 (20 frames apart).
 /// Ground truth camera-frame relative pose (Vicon-derived; see
 /// `kornia-py/scripts/derive_mh01_gt.py` — Δ=0 ns match at both frames), as camera 2 in camera 1:
-///   - Rotation: 2.7021°
+///   - Rotation: 2.7021° about [-0.419, 0.014, 0.908]; [`mh01_gt_rotation`] holds its transpose,
+///     the estimator's convention
 ///   - Translation: 658.5mm, direction [0.2422, -0.2330, 0.9418]
 ///
-/// Only the rotation ANGLE of the ground truth is recorded, not its axis, so the inverse pose
-/// would pass a rotation check alone; the signed camera-centre check below is what rejects it.
+/// The inverse pose fails both checks: its rotation is 5.40° from the GT, and its camera centre
+/// points the other way.
 fn assert_mh01_pose(pts1: &[Vec2F64], pts2: &[Vec2F64]) {
     // EuRoC MH_01_easy cam0 intrinsics.
     let k = Mat3F64::from_cols(
@@ -957,16 +969,13 @@ fn assert_mh01_pose(pts1: &[Vec2F64], pts2: &[Vec2F64]) {
         "expected fundamental model"
     );
 
-    // Check rotation angle: GT is 2.7021°. With LM polishing the
-    // post-cheirality pose, rotation error stays well below 1°.
-    let r = result.rotation;
-    let trace = r.col(0).x + r.col(1).y + r.col(2).z;
-    let est_angle_rad = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
-    let est_angle_deg = est_angle_rad.to_degrees();
-    let gt_angle_deg = 2.7021;
+    // Geodesic rotation error against the GT rotation, axis included. The estimate is 0.17° off
+    // (frozen and live ORB matches alike); the inverse pose is 5.40° off, and a 2.70° rotation
+    // about an axis more than about 10.6° from the GT one is over the bound.
+    let rot_err = rot_err_deg(&result.rotation, &mh01_gt_rotation());
     assert!(
-        (est_angle_deg - gt_angle_deg).abs() < 1.0,
-        "rotation error too large: estimated {est_angle_deg:.2}°, GT {gt_angle_deg}°"
+        rot_err < 0.5,
+        "rotation error too large: {rot_err:.2}° from the GT rotation"
     );
 
     // Check the direction to camera 2's centre in camera 1, `-Rᵀ t` in the estimate's

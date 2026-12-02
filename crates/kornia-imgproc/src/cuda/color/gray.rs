@@ -288,9 +288,12 @@ mod tests {
     use super::*;
     use crate::cuda::color::test_utils::{default_stream, pattern_f32, pattern_u8};
 
-    /// Public launcher vs the CPU path, byte for byte: every `n mod 4` tail, HD
-    /// sizes, no write past `npixels` into a sentinel-filled oversized `dst`;
-    /// then image shapes (1xN, Nx1, odd, 4K) through device `ConvertColor`.
+    /// Public launcher vs the CPU path, byte for byte: every `n mod 4` tail, a
+    /// 640x480 sweep of random pixels over many blocks, no write past `npixels`
+    /// into a sentinel-filled oversized `dst`; then image shapes (1xN, Nx1, odd,
+    /// several blocks) through device `ConvertColor`. The grid is
+    /// `npixels.div_ceil(4)` threads in 256-thread blocks with no size-dependent
+    /// path, so HD and 4K frames add no coverage.
     #[test]
     fn gray_from_rgb_u8_bit_exact() {
         use crate::color::ConvertColor;
@@ -301,20 +304,7 @@ mod tests {
         const SENTINEL: u8 = 0xAB;
         let stream = default_stream();
 
-        for n in [
-            1,
-            2,
-            3,
-            4,
-            5,
-            6,
-            7,
-            8,
-            1023,
-            37 * 23,
-            640 * 480,
-            1920 * 1080 + 3,
-        ] {
+        for n in [1, 2, 3, 4, 5, 6, 7, 8, 1023, 37 * 23, 640 * 480] {
             let src = pattern_u8(n * 3);
             let mut cpu = vec![0u8; n];
             crate::color::gray::kernels::gray_from_rgb_u8(&src, &mut cpu, n);
@@ -340,8 +330,6 @@ mod tests {
             (33, 17),
             (255, 3),
             (1025, 1),
-            (1919, 1081),
-            (3840, 2160),
         ] {
             let size = ImageSize { width, height };
             let rgb = Rgb8::from_size_vec(size, pattern_u8(width * height * 3)).unwrap();
@@ -451,7 +439,8 @@ mod tests {
     #[test]
     fn gray_from_rgb_f32_close_to_cpu() {
         let stream = default_stream();
-        let n = 640 * 480;
+        // 17 blocks, the last one partial.
+        let n = 4 * 1024 + 3;
         let src = pattern_f32(n * 3);
         let mut cpu = vec![0f32; n];
         crate::color::gray::kernels::gray_from_rgb_f32(&src, &mut cpu, n);

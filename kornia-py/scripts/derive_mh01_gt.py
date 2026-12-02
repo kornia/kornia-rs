@@ -12,15 +12,21 @@ The relative camera-frame pose from view 1 to view 2 is:
 
     T_C1_C2 = T_BS^-1 · T_WB(t1)^-1 · T_WB(t2) · T_BS
 
-This script computes that, prints rotation-angle + unit translation direction,
-and diffs against the values currently hardcoded in the Rust test + Python
-benchmark (2.698°, [0.2422, -0.2330, 0.9418]).
+This script computes that, prints the rotation (angle, and the matrix the Rust
+test hardcodes in `mh01_gt_rotation`, transposed to the estimator's
+`X_cam2 = R X_cam1 + t` convention) and the unit translation direction, and
+diffs them against the values currently hardcoded in the Rust test and Python
+benchmark (2.7021°, [0.2422, -0.2330, 0.9418]).
 
 Usage:
     python kornia-py/scripts/derive_mh01_gt.py
 
 Inputs expected at: tests/data/euroc_mh01_gt/{data.csv, sensor.yaml}
-(both gitignored — see .gitignore entry).
+(both gitignored — see .gitignore entry). They are
+machine_hall/MH_01_easy/MH_01_easy.zip:mav0/state_groundtruth_estimate0/data.csv
+and :mav0/cam0/sensor.yaml inside machine_hall.zip (12.7 GB) of the EuRoC
+record on the ETH Research Collection, https://doi.org/10.3929/ethz-b-000690084;
+the old robotics.ethz.ch host no longer answers.
 """
 from __future__ import annotations
 
@@ -43,6 +49,15 @@ T2 = 1403636634263555584
 
 HARDCODED_ROT_DEG = 2.7021
 HARDCODED_T_DIR = np.array([0.2422, -0.2330, 0.9418], dtype=np.float64)
+# `mh01_gt_rotation` in crates/kornia-3d/src/pose/twoview/tests.rs, by rows.
+HARDCODED_R_C2_C1 = np.array(
+    [
+        [0.9990837, 0.0427847, -0.0010746],
+        [-0.0427975, 0.9988883, -0.0197600],
+        [0.0002280, 0.0197878, 0.9998042],
+    ],
+    dtype=np.float64,
+)
 
 
 def quat_wxyz_to_rot(q: np.ndarray) -> np.ndarray:
@@ -124,18 +139,19 @@ def rotation_angle_deg(R: np.ndarray) -> float:
 
 
 def t_dir_error_deg(t_est: np.ndarray, t_gt: np.ndarray) -> float:
+    """Signed: the inverse pose, whose camera centre points the other way, scores ~180°."""
     t_est = t_est / np.linalg.norm(t_est)
     t_gt = t_gt / np.linalg.norm(t_gt)
-    return math.degrees(math.acos(max(-1.0, min(1.0, abs(float(t_est @ t_gt))))))
+    return math.degrees(math.acos(max(-1.0, min(1.0, float(t_est @ t_gt)))))
 
 
 def main() -> int:
     if not GT_CSV.exists() or not SENSOR_YAML.exists():
         print(f"missing GT files under {DATA_DIR}", file=sys.stderr)
         print(
-            "fetch:\n"
-            "  curl -o data.csv https://robotics.ethz.ch/~asl-datasets/ijrr_euroc_mav_dataset/machine_hall/MH_01_easy/mav0/state_groundtruth_estimate0/data.csv\n"
-            "  curl -o sensor.yaml https://robotics.ethz.ch/~asl-datasets/ijrr_euroc_mav_dataset/machine_hall/MH_01_easy/mav0/cam0/sensor.yaml",
+            "get them from machine_hall.zip of https://doi.org/10.3929/ethz-b-000690084:\n"
+            "  machine_hall/MH_01_easy/MH_01_easy.zip -> mav0/state_groundtruth_estimate0/data.csv\n"
+            "  machine_hall/MH_01_easy/MH_01_easy.zip -> mav0/cam0/sensor.yaml",
             file=sys.stderr,
         )
         return 1
@@ -165,6 +181,10 @@ def main() -> int:
     print(f"rotation angle:         {angle:8.4f}°")
     print(f"translation magnitude:  {t_mag:8.4f} m")
     print(f"translation direction:  [{t_dir[0]:+.4f}, {t_dir[1]:+.4f}, {t_dir[2]:+.4f}]")
+    R_c2_c1 = R.T
+    print("R (X_cam2 = R X_cam1 + t), as Mat3F64::from_cols columns:")
+    for col in R_c2_c1.T:
+        print(f"    Vec3F64::new({col[0]:.7f}, {col[1]:.7f}, {col[2]:.7f}),")
 
     print("\n==== hardcoded in repo ====")
     print(f"rotation angle:         {HARDCODED_ROT_DEG:8.4f}°")
@@ -174,15 +194,17 @@ def main() -> int:
     )
 
     rot_err = abs(angle - HARDCODED_ROT_DEG)
+    r_geo_err = rotation_angle_deg(HARDCODED_R_C2_C1.T @ R_c2_c1)
     t_err = t_dir_error_deg(t_dir, HARDCODED_T_DIR)
     print("\n==== diff ====")
-    print(f"rotation |Δ|:           {rot_err:8.4f}°")
-    print(f"translation dir angle:  {t_err:8.4f}°  (sign-folded)")
+    print(f"rotation angle |Δ|:     {rot_err:8.4f}°")
+    print(f"rotation geodesic:      {r_geo_err:8.4f}°  (vs the hardcoded matrix)")
+    print(f"translation dir angle:  {t_err:8.4f}°  (signed)")
 
     # Pass if hardcoded is within 0.2° rotation and 2° t-direction — tight but
     # reasonable: the two are 50 Hz-sampled GT, our timestamps should align
     # exactly or within 5 ms (~0.01° of rotation at 2.7°/sec).
-    if rot_err > 0.2:
+    if rot_err > 0.2 or r_geo_err > 0.2:
         print("WARN: hardcoded rotation disagrees with derived GT by > 0.2°")
     if t_err > 2.0:
         print("WARN: hardcoded translation direction disagrees with derived GT by > 2°")
