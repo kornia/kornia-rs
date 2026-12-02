@@ -161,10 +161,10 @@ impl StreamCapture {
                         gstreamer::MessageView::Eos(_) => {
                             status.eos.record(msg.seqnum());
                             // Preserve old-segment EOS received during a rejected seek.
-                            if status.eos.seqnum != Some(msg.seqnum()) {
-                                if let Some(previous) = &mut status.previous_eos {
-                                    previous.record(msg.seqnum());
-                                }
+                            if status.eos.seqnum != Some(msg.seqnum())
+                                && let Some(previous) = &mut status.previous_eos
+                            {
+                                previous.record(msg.seqnum());
                             }
                         }
                         gstreamer::MessageView::Error(err) => {
@@ -529,10 +529,10 @@ impl StreamCapture {
         };
         // The final frame can land between the empty check above and the terminal state below:
         // take one more look before reporting the end.
-        if error.is_some() || eos {
-            if let Some(image) = self.grab_image::<C>(grab_format)? {
-                return Ok(Grab::Frame(image));
-            }
+        if (error.is_some() || eos)
+            && let Some(image) = self.grab_image::<C>(grab_format)?
+        {
+            return Ok(Grab::Frame(image));
         }
         if let Some(error) = error {
             return Err(StreamCaptureError::StreamError(error));

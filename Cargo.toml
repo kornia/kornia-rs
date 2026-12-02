@@ -12,7 +12,7 @@ default-members = ["crates/*"]
 [workspace.package]
 version = "0.2.0"
 authors = ["kornia.org <edgar@kornia.org>"]
-edition = "2021"
+edition = "2024"
 rust-version = "1.89"
 description = "Low-level 3D computer vision library in Rust"
 readme = "README.md"

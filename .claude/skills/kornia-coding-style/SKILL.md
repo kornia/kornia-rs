@@ -17,8 +17,16 @@ for the workspace checks and CI features.
 - Public items have rustdoc. Document non-obvious arguments and return values,
   `# Errors` for fallible APIs, and `# Panics` where relevant. Non-trivial
   public APIs have a compilable example.
+- Doctests compile into one binary per crate (edition 2024). Some build on
+  their own, for example a `compile_fail` doctest or one with a
+  `#[global_allocator]` or a non-lint crate attribute (`#![recursion_limit]`);
+  `cargo test --doc -p <crate>` prints `merged doctests compilation took` when
+  doctests merge.
 - Every `unsafe` block has a preceding `// SAFETY:` comment that establishes
-  its soundness. Prefer safe abstractions where they fit.
+  its soundness. Prefer safe abstractions where they fit. In a new `unsafe fn`,
+  wrap each unsafe operation in its own `unsafe {}` block; the packages'
+  `unsafe_op_in_unsafe_fn = "allow"` only keeps the existing bodies building
+  (#1498).
 - Use named `const`s for repeated or non-obvious values. Choose iterators or
   indexed loops for clarity and measured kernel performance. Use `Option` for
   absence of one value and collections for zero-or-more results.

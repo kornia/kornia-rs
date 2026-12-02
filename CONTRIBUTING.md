@@ -251,7 +251,7 @@ Comment on the issue and wait for a maintainer before you:
   - Address all clippy warnings before submitting PRs
 
 - **Edition and MSRV:**
-  - Rust edition 2021
+  - Rust edition 2024
   - Minimum supported Rust version (MSRV): 1.89 (as declared in the workspace `Cargo.toml`)
 
 - **Error handling:**

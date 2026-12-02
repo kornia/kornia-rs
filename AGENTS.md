@@ -13,8 +13,8 @@ Guidance for AI AGENTS and human contributors working in this repository.
 Skills live in `.claude/skills/` (also exposed at `.agents/skills/`). **Read the
 relevant skill before starting a task; this is mandatory for contributors and
 agents.** `pixi run skills-check` (CI: `skills_check.yml`) validates their
-structure and the facts they restate (MSRV, pixi tasks, crates, publish set,
-cited paths); it cannot check that a skill was applied — review does that.
+structure and the facts they restate (MSRV, edition, pixi tasks, crates, publish
+set, cited paths); it cannot check that a skill was applied — review does that.
 Choose local pre-PR checks by change type in `kornia-workflow` (`pixi run pr-check` for Rust changes; `pixi run skills-check` for docs/skills-only changes).
 
 | Skill | Read when |
@@ -122,7 +122,7 @@ kornia-cpp/         ← C++ bindings
 
 ### General
 
-- Rust edition **2021**, MSRV **1.89**
+- Rust edition **2024**, MSRV **1.89**
 - Run `rustfmt` and `clippy` before committing Rust changes — **warnings are denied**
 - Prefer **borrowing over cloning**, especially for images and tensors
 - No `unwrap()` or `expect()` in library code — always propagate errors with `?`
