@@ -392,9 +392,8 @@ mod tests {
     #[test]
     fn expand_and_strip_u8_bit_exact_vs_cpu() {
         let stream = default_stream();
-        // Byte moves only, so the values do not matter: 17 blocks of one pixel
-        // per thread, the last one partial.
-        let n = 4 * 1024 + 3;
+        // Cross the 16-bit pixel-index boundary and leave a partial last block.
+        let n = (1 << 16) + 3;
         let rgb = pattern_u8(n * 3);
 
         // RGB → RGBA / BGRA

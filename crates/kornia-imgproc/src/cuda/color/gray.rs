@@ -439,8 +439,8 @@ mod tests {
     #[test]
     fn gray_from_rgb_f32_close_to_cpu() {
         let stream = default_stream();
-        // 17 blocks, the last one partial.
-        let n = 4 * 1024 + 3;
+        // Cross the 16-bit pixel-index boundary and leave a partial last block.
+        let n = (1 << 16) + 3;
         let src = pattern_f32(n * 3);
         let mut cpu = vec![0f32; n];
         crate::color::gray::kernels::gray_from_rgb_f32(&src, &mut cpu, n);

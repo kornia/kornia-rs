@@ -569,9 +569,8 @@ mod tests {
 
     #[test]
     fn roundtrip_dense_depth_frame() {
-        // A 320×240 depth frame with realistic values (500–5000 mm) and no zeros: one non-zero run
-        // of 76 800 pixels, a count wider than u16.
-        let (w, h) = (320, 240);
+        // A dense frame just above 2^18 pixels. Its single non-zero run needs seven VLE nibbles.
+        let (w, h) = (513, 512);
         let data: Vec<u16> = (0..w * h)
             .map(|i| ((i as u32 * 7 + i as u32 / 100) % 4500 + 500) as u16)
             .collect();

@@ -903,14 +903,20 @@ const MH01_ORB_MATCHES: [[f32; 4]; 38] = [
     [472.97992, 146.91043, 465.81354, 136.16089],
 ];
 
-/// Ground-truth rotation of the EuRoC MH_01_easy pair in the estimator's convention
-/// `X_cam2 = R · X_cam1 + t`: the transpose of the camera-2-in-camera-1 rotation that
-/// `kornia-py/scripts/derive_mh01_gt.py` prints.
-fn mh01_gt_rotation() -> Mat3F64 {
-    Mat3F64::from_cols(
-        Vec3F64::new(0.9990837, -0.0427975, 0.0002280),
-        Vec3F64::new(0.0427847, 0.9988883, 0.0197878),
-        Vec3F64::new(-0.0010746, -0.0197600, 0.9998042),
+/// The fixture printed and checked by `kornia-py/scripts/derive_mh01_gt.py`.
+/// The first three rows hold the rotation in the estimator's `X_cam2 = R · X_cam1 + t`
+/// convention. The last row holds the camera 2 centre direction in camera 1.
+fn mh01_gt_pose() -> (Mat3F64, Vec3F64) {
+    let values = include_str!("../../../tests/data/mh01_gt_pose.txt")
+        .split_ascii_whitespace()
+        .map(str::parse)
+        .collect::<Result<Vec<f64>, _>>()
+        .expect("MH01 pose fixture must contain numbers");
+    let [r00, r01, r02, r10, r11, r12, r20, r21, r22, tx, ty, tz] =
+        <[f64; 12]>::try_from(values).expect("MH01 pose fixture must contain 12 values");
+    (
+        Mat3F64::from_cols_array(&[r00, r10, r20, r01, r11, r21, r02, r12, r22]),
+        Vec3F64::new(tx, ty, tz).normalize(),
     )
 }
 
@@ -918,9 +924,9 @@ fn mh01_gt_rotation() -> Mat3F64 {
 /// ground truth.
 ///
 /// Frame pair: 1403636633263555584 → 1403636634263555584 (20 frames apart).
-/// Ground truth camera-frame relative pose (Vicon-derived; see
+/// Post-processed EuRoC ground-truth estimate (from `state_groundtruth_estimate0`; see
 /// `kornia-py/scripts/derive_mh01_gt.py` — Δ=0 ns match at both frames), as camera 2 in camera 1:
-///   - Rotation: 2.7021° about [-0.419, 0.014, 0.908]; [`mh01_gt_rotation`] holds its transpose,
+///   - Rotation: 2.7021° about [-0.419, 0.014, 0.908]; [`mh01_gt_pose`] loads its transpose,
 ///     the estimator's convention
 ///   - Translation: 658.5mm, direction [0.2422, -0.2330, 0.9418]
 ///
@@ -972,7 +978,8 @@ fn assert_mh01_pose(pts1: &[Vec2F64], pts2: &[Vec2F64]) {
     // Geodesic rotation error against the GT rotation, axis included. The estimate is 0.17° off
     // (frozen and live ORB matches alike); the inverse pose is 5.40° off, and a 2.70° rotation
     // about an axis more than about 10.6° from the GT one is over the bound.
-    let rot_err = rot_err_deg(&result.rotation, &mh01_gt_rotation());
+    let (gt_rotation, gt_centre_dir) = mh01_gt_pose();
+    let rot_err = rot_err_deg(&result.rotation, &gt_rotation);
     assert!(
         rot_err < 0.5,
         "rotation error too large: {rot_err:.2}° from the GT rotation"
@@ -983,8 +990,11 @@ fn assert_mh01_pose(pts1: &[Vec2F64], pts2: &[Vec2F64]) {
     // pose, whose centre points the other way, fails it. Pre-LM the error was ~8°; post-LM
     // Sampson refinement pulls it under 5° on this pair.
     let centre = -(result.rotation.transpose() * result.translation).normalize();
-    let gt_t = Vec3F64::new(0.2422, -0.2330, 0.9418).normalize();
-    let t_err_deg = centre.dot(gt_t).clamp(-1.0, 1.0).acos().to_degrees();
+    let t_err_deg = centre
+        .dot(gt_centre_dir)
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
     assert!(
         t_err_deg < 5.0,
         "camera-centre direction error too large: {t_err_deg:.2}°"

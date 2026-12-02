@@ -5,18 +5,17 @@ The EuRoC MH_01_easy dataset ships:
     200 Hz, timestamped in ns since UNIX epoch. Columns:
       #timestamp, p_RS_R_{x,y,z}, q_RS_{w,x,y,z}, v_RS_R_{x,y,z},
       b_w_RS_S_{x,y,z}, b_a_RS_S_{x,y,z}
-  - mav0/cam0/sensor.yaml — cam0 intrinsics + T_BS (body-to-cam0 4x4 transform).
+  - mav0/cam0/sensor.yaml — cam0 intrinsics + T_BS (cam0-to-body 4x4 transform).
 
 Our test pair lives at timestamps 1403636633263555584 and 1403636634263555584.
-The relative camera-frame pose from view 1 to view 2 is:
+The pose of camera 2 expressed in camera 1 is:
 
     T_C1_C2 = T_BS^-1 · T_WB(t1)^-1 · T_WB(t2) · T_BS
 
-This script computes that, prints the rotation (angle, and the matrix the Rust
-test hardcodes in `mh01_gt_rotation`, transposed to the estimator's
-`X_cam2 = R X_cam1 + t` convention) and the unit translation direction, and
-diffs them against the values currently hardcoded in the Rust test and Python
-benchmark (2.7021°, [0.2422, -0.2330, 0.9418]).
+This script prints the derived pose and checks it against the Rust test's shared
+fixture, crates/kornia-3d/tests/data/mh01_gt_pose.txt. The first three rows hold
+the rotation in the estimator's X_cam2 = R X_cam1 + t convention. The last row
+holds the unit direction of camera 2's centre in camera 1.
 
 Usage:
     python kornia-py/scripts/derive_mh01_gt.py
@@ -32,7 +31,6 @@ from __future__ import annotations
 
 import csv
 import math
-import os
 import re
 import sys
 from pathlib import Path
@@ -43,21 +41,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "tests" / "data" / "euroc_mh01_gt"
 GT_CSV = DATA_DIR / "data.csv"
 SENSOR_YAML = DATA_DIR / "sensor.yaml"
+POSE_FIXTURE = REPO_ROOT / "crates" / "kornia-3d" / "tests" / "data" / "mh01_gt_pose.txt"
 
 T1 = 1403636633263555584
 T2 = 1403636634263555584
-
-HARDCODED_ROT_DEG = 2.7021
-HARDCODED_T_DIR = np.array([0.2422, -0.2330, 0.9418], dtype=np.float64)
-# `mh01_gt_rotation` in crates/kornia-3d/src/pose/twoview/tests.rs, by rows.
-HARDCODED_R_C2_C1 = np.array(
-    [
-        [0.9990837, 0.0427847, -0.0010746],
-        [-0.0427975, 0.9988883, -0.0197600],
-        [0.0002280, 0.0197878, 0.9998042],
-    ],
-    dtype=np.float64,
-)
 
 
 def quat_wxyz_to_rot(q: np.ndarray) -> np.ndarray:
@@ -165,7 +152,7 @@ def main() -> int:
     print(f"T_BS =\n{T_BS}")
 
     # Camera-frame relative pose: T_C1_C2 = T_SB · T_BW1 · T_WB2 · T_BS
-    # (T_SB = T_BS^-1 because EuRoC's T_BS maps body → sensor/camera)
+    # T_SB maps body coordinates to camera coordinates.
     T_SB = np.linalg.inv(T_BS)
     T_BW_1 = np.linalg.inv(T_WB_1)
     T_C1_C2 = T_SB @ T_BW_1 @ T_WB_2 @ T_BS
@@ -182,34 +169,27 @@ def main() -> int:
     print(f"translation magnitude:  {t_mag:8.4f} m")
     print(f"translation direction:  [{t_dir[0]:+.4f}, {t_dir[1]:+.4f}, {t_dir[2]:+.4f}]")
     R_c2_c1 = R.T
-    print("R (X_cam2 = R X_cam1 + t), as Mat3F64::from_cols columns:")
-    for col in R_c2_c1.T:
-        print(f"    Vec3F64::new({col[0]:.7f}, {col[1]:.7f}, {col[2]:.7f}),")
+    print(f"Derived {POSE_FIXTURE.name} contents:")
+    np.savetxt(sys.stdout, np.vstack((R_c2_c1, t_dir)), fmt="%.7f")
 
-    print("\n==== hardcoded in repo ====")
-    print(f"rotation angle:         {HARDCODED_ROT_DEG:8.4f}°")
-    print(
-        f"translation direction:  [{HARDCODED_T_DIR[0]:+.4f}, "
-        f"{HARDCODED_T_DIR[1]:+.4f}, {HARDCODED_T_DIR[2]:+.4f}]"
-    )
-
-    rot_err = abs(angle - HARDCODED_ROT_DEG)
-    r_geo_err = rotation_angle_deg(HARDCODED_R_C2_C1.T @ R_c2_c1)
-    t_err = t_dir_error_deg(t_dir, HARDCODED_T_DIR)
-    print("\n==== diff ====")
-    print(f"rotation angle |Δ|:     {rot_err:8.4f}°")
-    print(f"rotation geodesic:      {r_geo_err:8.4f}°  (vs the hardcoded matrix)")
+    fixture = np.loadtxt(POSE_FIXTURE)
+    if fixture.shape != (4, 3) or not np.isfinite(fixture).all():
+        raise ValueError(f"{POSE_FIXTURE.name} must contain four rows of three finite values")
+    if np.linalg.norm(fixture[3]) == 0:
+        raise ValueError(f"{POSE_FIXTURE.name} must contain a nonzero camera-centre direction")
+    r_geo_err = rotation_angle_deg(fixture[:3].T @ R_c2_c1)
+    t_err = t_dir_error_deg(t_dir, fixture[3])
+    print(f"\n==== diff vs checked-in {POSE_FIXTURE.name} ====")
+    print(f"rotation geodesic:      {r_geo_err:8.4f}°")
     print(f"translation dir angle:  {t_err:8.4f}°  (signed)")
 
-    # Pass if hardcoded is within 0.2° rotation and 2° t-direction — tight but
-    # reasonable: the two are 50 Hz-sampled GT, our timestamps should align
-    # exactly or within 5 ms (~0.01° of rotation at 2.7°/sec).
-    if rot_err > 0.2 or r_geo_err > 0.2:
-        print("WARN: hardcoded rotation disagrees with derived GT by > 0.2°")
-    if t_err > 2.0:
-        print("WARN: hardcoded translation direction disagrees with derived GT by > 2°")
-
-    return 0
+    rotation_mismatch = r_geo_err > 0.2
+    translation_mismatch = t_err > 2.0
+    if rotation_mismatch:
+        print("WARN: fixture rotation disagrees with derived GT by > 0.2°")
+    if translation_mismatch:
+        print("WARN: fixture translation direction disagrees with derived GT by > 2°")
+    return int(rotation_mismatch or translation_mismatch)
 
 
 if __name__ == "__main__":
