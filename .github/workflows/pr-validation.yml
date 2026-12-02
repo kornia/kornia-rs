@@ -132,7 +132,7 @@ jobs:
               const missingIssue = follow[1]
                 .split('\n')
                 .map(line => line.trim())
-                .filter(line => line.startsWith('- ') && !/#\d+/.test(line) && !/^-\s*none\b/i.test(line));
+                .filter(line => line.startsWith('- ') && !/#\d+/.test(line) && !/^-\s*none$/i.test(line));
               if (missingIssue.length > 0) {
                 warnings.push('⚠️ **Follow-ups need an issue link**: each `- ` line in `## Follow-ups` must reference an issue (e.g. `- #123 — reason`), or say "none".');
               }

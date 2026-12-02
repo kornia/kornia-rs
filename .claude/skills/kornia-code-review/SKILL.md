@@ -47,11 +47,11 @@ Every finding, scope findings included, is one line:
 `path:line — severity — problem — fix — <fix-now|follow-up: #N|accept: reason> — [measured|inferred]`.
 An applicable section with no finding still gets one line saying what was
 checked: `§<n> — no finding — <what you checked> — [measured|inferred]`.
-`pr-validation.yml` fails a Self-review with no tagged line, with a
-blocking finding, with `Verdict: request changes`, without a `Reviewed-at`
-commit that is an ancestor of the PR head, or, when library source code adds
-lines (or copies/moves into library source), without a command in
-`Reuse searches`.
+`pr-validation.yml` fails a Self-review without `Verdict:` or `Skill gaps:`,
+with no tagged line, with a blocking finding, with `Verdict: request changes`,
+without a `Reviewed-at` commit that is an ancestor of the PR head, or, when
+library source code adds lines (or copies/moves into library source), without
+a command in `Reuse searches`.
 
 **Review of someone else's PR** — a GitHub review, never the block above:
 no fenced Self-review block and no `§<n> — no finding` lines in the PR

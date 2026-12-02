@@ -256,6 +256,16 @@ const WITH_REUSE_REVIEW = buildBody([
     );
   }
 
+  // A real follow-up that happens to start with "none" still warns.
+  const followUpNonePrefix = `${commentReview}\n\n## Follow-ups\n- none of the benches cover the cuda path\n`;
+  const followUpNonePrefixRes = await validate(followUpNonePrefix, docsFile);
+  assert.equal(followUpNonePrefixRes.accepted, true);
+  assert.match(
+    followUpNonePrefixRes.comment || "",
+    /Follow-ups need an issue link/,
+    "a follow-up starting with none should warn",
+  );
+
   // Reuse searches block without a `$ ` command fails on a library source change.
   const rustFile = [{ filename: "crates/kornia-imgproc/src/example.rs", additions: 1, status: "modified" }];
   const noCmd = await validate(
