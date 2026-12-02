@@ -236,14 +236,15 @@ PUBLISH_PROBES = [
 def diff_touches_library(diff: Path) -> bool:
     """Check whether an eval fixture diff touches library roots on either side of a rename/copy.
 
-    Intentionally coarser than `.github/workflows/pr-validation.yml` (path-prefix only, no
-    extension or addition-count filter) because eval fixtures under `evals/` only pair
-    source patches with their own `pr.md`.
+    Intentionally coarser than `.github/workflows/pr-validation.yml` on deletion/rename
+    metadata (eval fixtures under `evals/` only pair source patches with their own `pr.md`),
+    while matching the `.py`-only filter under `kornia-py/python/kornia_rs/` so `.pyi` typing
+    stubs remain exempt.
     """
     includes = [
         "--include=crates/*",
         "--include=kornia-py/src/*",
-        "--include=kornia-py/python/kornia_rs/*",
+        "--include=kornia-py/python/kornia_rs/*.py",
         "--include=kornia-cpp/src/*",
         "--include=kornia-cpp/include/*",
     ]

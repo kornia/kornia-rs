@@ -141,6 +141,8 @@ class TestLibraryDiff(unittest.TestCase):
                     ("docs/a", "crates/x/b", True),
                     ("kornia-py/src/a", "docs/b", True),
                     ("docs/a", "kornia-py/python/kornia_rs/a.py", True),
+                    ("docs/a", "kornia-py/python/kornia_rs/sub/a.py", True),
+                    ("docs/a", "kornia-py/python/kornia_rs/a.pyi", False),
                     ("docs/a", "kornia-cpp/src/b", True),
                     ("docs/a", "kornia-cpp/include/kornia/b.hpp", True),
                     ("docs/a", "docs/b", False),
