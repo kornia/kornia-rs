@@ -35,13 +35,68 @@ We're all volunteers. These policies help us focus on high-impact work.
    - Include: clear description, reproduction steps, toolchain versions, and code sample.
 
 3. **Fix bugs or add features:**
-   - Check [help wanted issues](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22help%20wanted%22) for starting points.
+   - Check the work queues in [ROADMAP.md](ROADMAP.md) and the [help wanted issues](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22help%20wanted%22) for starting points.
    - Follow the [development setup](#developing-kornia-rs) below.
    - See [Pull Request](#pull-request) section for PR requirements.
 
 4. **Donate resources:**
    - [Open Collective](https://opencollective.com/kornia)
    - [GitHub Sponsors](https://github.com/sponsors/kornia)
+
+## Agents and maintainers
+
+Agents and people follow the same rules. GitHub issues, their labels and their native
+"blocked by" links are the single source of truth for what is open, claimed or blocked.
+The goal and lanes live in [ROADMAP.md](ROADMAP.md). An agent works for a named human
+submitter, who answers for every line ([AI_POLICY.md](AI_POLICY.md), sections 1 and 3).
+
+### Find work
+
+Open the work queues in [ROADMAP.md](ROADMAP.md) or search:
+
+```bash
+gh issue list --repo kornia/kornia-rs --search "is:open label:agent-ready -is:blocked no:assignee"
+gh issue list --repo kornia/kornia-rs --search "is:open label:lane:imgproc label:status:ready -is:blocked no:assignee"
+```
+
+- `lane:*`: the roadmap lane (geometry, imgproc, io-bindings, gpu-ml, infra, upstream).
+  `crate:*` gives the area.
+- `status:ready`: sorted by a maintainer; can be claimed once nothing blocks it.
+- `status:blocked`: waits on the issues in its "blocked by" links (`is:blocked` in search).
+- `status:in-progress`: claimed, with a draft PR open or coming.
+- `status:needs-data`: the decision needs benchmark or dataset runs; a maintainer runs or
+  schedules them.
+- `size:S/M/L`: under a day, a few days, a week or more.
+- `agent-ready`: acceptance criteria and verify commands are written and no decision is
+  pending, so an agent can start without asking. Never on a `good first issue`
+  ([AI_POLICY.md](AI_POLICY.md), section 5).
+- `triage`: not yet sorted. You may still work on it, but a maintainer may close a PR that
+  does not fit the project's direction.
+
+New roadmap work uses the **Roadmap item** issue form. Record dependencies as native
+"blocked by" links on the issue, not only in the text.
+
+### Claim and land
+
+- Claim as [AI_POLICY.md](AI_POLICY.md) section 6 says: a comment with a one-line plan, then
+  a draft PR with `Closes #N` within 7 days, or the claim lapses.
+- Land as [Development Workflow](#development-workflow) and [Pull Request](#pull-request)
+  say: `pixi run pr-check`, a `kornia-code-review` self-review in a fresh session, the PR template
+  with the AI disclosure, and a `changelog.d/` fragment or the `no-changelog` label.
+- Performance changes carry before and after criterion numbers; name the reference and its
+  contract (bit-exact, byte-exact or a tolerance) with a test.
+- The `stale` label marks a quiet PR; it never closes it.
+
+### Stop and ask
+
+Comment on the issue and wait for a maintainer before you:
+
+- break a public API, or change numerical output that users may depend on;
+- add a dependency;
+- decide a `status:needs-data` question, or anything the issue marks as open;
+- need hardware you cannot run (CUDA GPU, Jetson): say what you could not verify;
+- change skills, CI workflows or release automation;
+- do anything outside the issue's scope. Open a new issue for it instead.
 
 # Developing kornia-rs
 
