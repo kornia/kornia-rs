@@ -6,16 +6,17 @@ This project is part of the Kornia ecosystem. Join the community on [Discord](ht
 
 ## Policies and Guidelines
 
-- **AI Policy & Authorship**: See [AI_POLICY.md](AI_POLICY.md) for the complete policy. Summary:
-    - Kornia-rs accepts AI-assisted code but strictly rejects AI-generated contributions where the submitter acts as a proxy.
-    - **Proof of Verification**: PRs must include local test logs proving execution (e.g., `pixi run rust-test` or `cargo test`).
-    - **Linked issue**: Every PR links a GitHub issue opened before implementation (Discord can lead to one, not replace it).
-    - **Library References**: Implementations must be based on existing library references (Rust crates, OpenCV, etc.).
-    - **Hallucination & Redundancy Ban**: Use existing `kornia-rs` utilities and never reinvent the wheel, except when the utility is not available.
-    - **The "Explain It" Standard**: You must be able to explain any code you submit.
-    - Violations result in immediate closure or rejection.
+- **AI policy**: [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy (an identical copy of [kornia/.github](https://github.com/kornia/.github/blob/main/AI_POLICY.md); change it there). In short: a human submitter answers for every contribution and can explain it without a tool; disclose AI use in the PR template and with an `Assisted-by: <agent>:<model>` commit trailer (a tool-added `Co-Authored-By:` is also accepted); no AI on `good first issue`; bug reports need a human-reproduced minimal reproducer on current `main`; claim an issue before you work on it.
 
-- **15-Day Rule**: PRs with no activity for 15+ days will be automatically closed.
+- **PR requirements** (every PR, AI-assisted or not; see [Pull Request](#pull-request)):
+    - **Proof of verification**: PRs with functional changes include pasted local test logs (e.g., `pixi run rust-test` or `cargo test`), especially from first-time contributors. A PR with complex logic and no execution proof is flagged as **Unverified**.
+    - **Linked issue**: Every PR links a GitHub issue opened before implementation (Discord can lead to one, not replace it).
+    - **Library reference**: Implementations are based on an existing library reference (Rust crates, OpenCV, existing Rust CV libraries), given in the PR description.
+    - **Reuse**: Use existing `kornia-rs` utilities; write a new helper only when no equivalent exists.
+    - **No ghost or redundant comments**: Comments describe code that exists and say why, not what (not "This function returns the input image").
+    - **Error handling**: No `unwrap()` or `expect()` in library code (outside tests or where explicitly documented); use `Result<T, E>`.
+
+- **Inactive PRs**: After 15 days without activity a PR gets the `stale` label. It is never closed automatically.
 
 - **Transparency**: All discussions must be public.
 
@@ -215,7 +216,7 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 
 3. **Understand the Codebase**: Take time to explore existing code patterns, architecture, and conventions before implementing new features.
 
-4. **Review Existing Utilities**: Before implementing new functionality, search the codebase for existing utilities in `kornia-rs` crates. This aligns with the AI Policy's Hallucination & Redundancy Ban (see [Policies and Guidelines](#policies-and-guidelines)).
+4. **Review Existing Utilities**: Before implementing new functionality, search the codebase for existing utilities in `kornia-rs` crates. This is the reuse requirement in [Policies and Guidelines](#policies-and-guidelines).
 
 ## Development Workflow
 
@@ -274,7 +275,7 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 
 ## Review Process
 
-- Review your own PR first: check for typos/formatting, verify tests pass, ensure documentation is updated, and confirm AI policy compliance
+- Review your own PR first: check for typos/formatting, verify tests pass, ensure documentation is updated, and check the PR requirements in [Policies and Guidelines](#policies-and-guidelines)
 - Respond promptly to review feedback
 - Be open to feedback and explain your decisions when questioned
 - See [Pull Request](#pull-request) section for review requirements
@@ -329,18 +330,13 @@ The automated PR validation checks that an issue is linked and that the Self-rev
 - Link PR to an issue (use "Closes #123" or "Fixes #123")
 - Pass all local tests before submission
 - For first time contributors, provide proof of local test execution in the PR description
-- **AI Policy Compliance**: Must comply with [AI_POLICY.md](AI_POLICY.md). This includes:
-  - Using existing `kornia-rs` utilities instead of reinventing
-  - Using `Result<T, E>` for error handling (avoid `unwrap()`/`expect()` in library code)
-  - Being able to explain all submitted code
-  - Providing proof of local test execution (test logs)
-  - Linking to pre-discussion (Discord/GitHub issue)
-  - Providing library reference for implementations
-- 15-Day Rule: Inactive PRs (>15 days) will be closed
+- Meet the PR requirements in [Policies and Guidelines](#policies-and-guidelines): reuse existing utilities, `Result<T, E>` error handling, test logs, linked issue, library reference
+- Follow [AI_POLICY.md](AI_POLICY.md): be able to explain all submitted code, and fill in the AI usage disclosure
+- Inactive PRs (>15 days) get the `stale` label; they are not closed automatically
 - Transparency: Keep discussions public
 
 **Code review:**
-- By default, @copilot will check the PR against the AI Policy and the coding standards.
+- Copilot reviews the PR against the coding standards and the linked issue. AI review is advisory; it judges the change, not whether AI was used.
 - Code must be reviewed by the repository owner or a senior contributor to finally decide over the quality of the PR.
 - The project owners have the final say on whether the PR is accepted or not.
 
