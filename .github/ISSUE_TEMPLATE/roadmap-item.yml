@@ -1,0 +1,131 @@
+name: Roadmap item
+description: A unit of roadmap work that an agent or a maintainer can pick up.
+title: "<crate>: <short outcome>"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One concern per issue. Write so that someone new can start without asking.
+        See [CONTRIBUTING.md](https://github.com/kornia/kornia-rs/blob/main/CONTRIBUTING.md#agents-and-maintainers), [ROADMAP.md](https://github.com/kornia/kornia-rs/blob/main/ROADMAP.md) and [AI_POLICY.md](https://github.com/kornia/kornia-rs/blob/main/AI_POLICY.md).
+        A maintainer sets the `lane:*`, `status:*` and `size:*` labels from the fields below.
+        Do not use this form for `good first issue` work: an issue never carries both `good first issue` and `agent-ready`.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is wrong or missing, with evidence (numbers, a reproduction, the caller that needs it).
+    validations:
+      required: true
+  - type: textarea
+    id: current
+    attributes:
+      label: Current state
+      description: Paths on main (crate, file and function names; line numbers with a commit hash).
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The change, and the public API it adds or changes. Say if it breaks an API or changes numerical output.
+    validations:
+      required: true
+  - type: textarea
+    id: reference
+    attributes:
+      label: Library reference
+      description: The library, paper or crate this follows, and the contract it meets (bit-exact, byte-exact, or a stated tolerance). Required by CONTRIBUTING.md (PR requirements).
+      placeholder: "OpenCV 5.1 cv::... ; contract: within 1 ULP of the f64 reference"
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Tests to add, the parity check against the reference, and benchmarks for performance work.
+      placeholder: |
+        - [ ] Unit test: ...
+        - [ ] Parity with the reference on ... within ...
+        - [ ] criterion before/after on x86_64 and aarch64 (performance changes only)
+        - [ ] Rustdoc with Arguments, Returns, Errors and an Example on every new public item
+        - [ ] changelog.d fragment (user-visible changes)
+    validations:
+      required: true
+  - type: textarea
+    id: verify
+    attributes:
+      label: How to verify
+      description: Exact commands, as kornia-rs CI runs them. `pixi run pr-check` (skills, fmt, clippy, check, tests) always runs; list the targeted ones.
+      render: bash
+      placeholder: |
+        pixi run pr-check
+        pixi run rust-test-package kornia-imgproc
+        pixi run rust-test-release                # release-only behaviour, SIMD paths
+        pixi run rust-test-algebra-avx2           # kornia-algebra SIMD lanes
+        pixi run py-test                          # if kornia-py changes
+        pixi run cpp-test                         # if kornia-cpp changes
+        cargo bench -p kornia-imgproc --bench <bench_name>   # performance changes
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Constraints
+      options:
+        - label: Uses existing kornia-rs utilities; no new helper where one exists.
+        - label: No `unwrap()`, `expect()` or `panic!()` in library code; every `unsafe` block has a `// SAFETY:` proof.
+        - label: Breaking API changes, new dependencies and changed numerical output are stated above and wait for a maintainer.
+  - type: dropdown
+    id: crate
+    attributes:
+      label: Crate
+      multiple: true
+      options:
+        - kornia
+        - kornia-3d
+        - kornia-algebra
+        - kornia-apriltag
+        - kornia-bow
+        - kornia-calib
+        - kornia-image
+        - kornia-imgproc
+        - kornia-io
+        - kornia-oxide-kernels
+        - kornia-tensor
+        - kornia-tensor-ops
+        - kornia-vlm
+        - kornia-py (Python)
+        - kornia-cpp (C++)
+        - CI / tooling
+    validations:
+      required: true
+  - type: dropdown
+    id: lane
+    attributes:
+      label: Lane
+      options:
+        - geometry
+        - imgproc
+        - io-bindings
+        - gpu-ml
+        - infra
+        - upstream
+    validations:
+      required: true
+  - type: textarea
+    id: blocked
+    attributes:
+      label: Blocked by
+      description: "Issues this waits on, one per line (#N or kornia/kornia-slam#N). After you submit, add each one with the issue's Relationships > Mark as blocked by (native GitHub dependency); a maintainer does it if you cannot. Leave empty if none."
+      placeholder: "#N"
+  - type: dropdown
+    id: size
+    attributes:
+      label: Size
+      description: "S: under a day. M: a few days. L: a week or more, or a stack of PRs."
+      options:
+        - S
+        - M
+        - L
+    validations:
+      required: true
