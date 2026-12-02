@@ -15,15 +15,22 @@ Two uses, same procedure:
   and is run with a different judge model, for the same reason; see
   `evals/README.md`). Fix what it finds, and paste the final output in the
   PR's **Self-review** section.
-- **Review.** A maintainer starts from the author's self-review: checks its
-  findings against the diff, then runs this skill where the self-review looks
-  thin, and records what it missed (section 7).
+- **Review** of someone else's PR. A maintainer starts from the author's
+  self-review: checks its findings against the diff, then runs this skill
+  where the self-review looks thin, and records what it missed (section 7).
+  It is posted as a GitHub review (see Output), not as a Self-review block.
 
 Judge the change, not its author: do not speculate about whether or how AI
 was used (disclosure belongs to the author, `AI_POLICY.md`). A defect is a
 defect whoever wrote it.
 
 ## Output
+
+The checks and evidence rules apply to every review; the format depends on
+where the review goes.
+
+**Self-review** — only in the PR's **Self-review** section, which
+`pr-validation.yml` parses:
 
 ```
 Verdict: approve | request changes | comment
@@ -41,13 +48,35 @@ blocking finding, with `Verdict: request changes`, or, when library source
 code adds lines (or copies/moves into library source), without a command in
 `Reuse searches`.
 
+**Review of someone else's PR** — a GitHub review, never the block above:
+no fenced Self-review block and no `§<n> — no finding` lines in the PR
+conversation.
+
+- A finding on a line in the diff is an inline comment on that line:
+  severity first, then problem, fix and the `[measured|inferred]` tag. A
+  measured one quotes its command and output.
+- The body opens with `Verdict:`, then states the findings that have no diff
+  line (scope, missing test or bench, unreadable issue, `PR body`) and names
+  the inline ones in a line each. What you checked without a finding is one
+  sentence, not a line per section. It ends with `Reuse searches` (library
+  code; a long log goes in `<details>`) and `Skill gaps`.
+- Post body and inline comments as one review whose event matches the
+  verdict: `gh api repos/kornia/kornia-rs/pulls/<n>/reviews --input <json>`
+  (`commit_id`, `event`, `body`, `comments[]` of `path`/`line`/`side`/`body`).
+  GitHub rejects an inline comment on a line outside the diff hunks: put
+  that finding in the body.
+- No way to post (no `gh` or network): write the review as text, the body
+  first, then each inline comment under its `path:line`.
+
+Both formats:
+
 - `path:line`: line in the new file at the PR head (old file for deleted
   lines). Findings about the PR description use `PR body`.
 - Severity: **blocking** (must change before merge), **major** (should
   change), **minor** (worth changing), **nit** (optional). Any blocking ⇒
   verdict is request changes. Severity is per finding, as the section
   that raises it says; never lower one because other blockers already decide
-  the verdict. One problem per line: never merge findings of different
+  the verdict. One problem per finding: never merge findings of different
   severities into one.
 - Always blocking: no linked issue or an unreadable one, an out-of-scope
   hunk, a needed split, a missing Self-review. A finding whose fix is "split it out", "drop the
