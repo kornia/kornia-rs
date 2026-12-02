@@ -159,14 +159,7 @@ pub fn integral_image_u8_cuda<const C: usize>(
     dst: &mut Image<u32, C>,
     stream: &Arc<CudaStream>,
 ) -> Result<(), ImageError> {
-    if src.size() != dst.size() {
-        return Err(ImageError::InvalidImageSize(
-            src.cols(),
-            src.rows(),
-            dst.cols(),
-            dst.rows(),
-        ));
-    }
+    crate::color::kernel_common::check_size(src, dst)?;
     let (w, h, c) = (src.cols() as u32, src.rows() as u32, C as u32);
     if w == 0 || h == 0 {
         return Ok(());

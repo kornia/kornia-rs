@@ -1,6 +1,14 @@
 use crate::filter::integral_image_u8;
 use kornia_image::{Image, ImageSize};
 
+/// Asserts `got == want` element-wise, reporting the first mismatch.
+fn assert_table_eq(got: &[u32], want: &[u64]) {
+    assert_eq!(got.len(), want.len());
+    if let Some(i) = got.iter().zip(want).position(|(&a, &b)| a as u64 != b) {
+        panic!("table[{i}] = {}, want {}", got[i], want[i]);
+    }
+}
+
 #[test]
 fn test_integral_image_u8() {
     let src = Image::<u8, 1>::new(
@@ -55,11 +63,7 @@ fn test_integral_image_u8_exact_at_1080p() {
         let mut dst = Image::<u32, 1>::from_size_val(src.size(), 0).unwrap();
         integral_image_u8(&src, &mut dst).unwrap();
         let want = integral_u64(&data, w, h, 1);
-        assert!(dst
-            .as_slice()
-            .iter()
-            .zip(&want)
-            .all(|(&a, &b)| a as u64 == b));
+        assert_table_eq(dst.as_slice(), &want);
     }
 }
 
@@ -79,11 +83,7 @@ fn test_integral_image_u8_c3() {
     let mut dst = Image::<u32, 3>::from_size_val(src.size(), 0).unwrap();
     integral_image_u8(&src, &mut dst).unwrap();
     let want = integral_u64(&data, w, h, 3);
-    assert!(dst
-        .as_slice()
-        .iter()
-        .zip(&want)
-        .all(|(&a, &b)| a as u64 == b));
+    assert_table_eq(dst.as_slice(), &want);
 }
 
 /// Past 2^32 the table wraps, and a box sum taken with wrapping arithmetic is
@@ -149,4 +149,75 @@ fn test_integral_image_cuda() {
     check::<1>(1920, 1080, &stream);
     check::<3>(67, 43, &stream);
     check::<4>(33, 17, &stream);
+}
+
+/// The device table wraps past 2^32 exactly like the CPU one.
+#[cfg(feature = "cuda")]
+#[test]
+fn test_integral_image_cuda_wraps() {
+    use cudarc::driver::CudaContext;
+
+    let ctx = CudaContext::new(0).unwrap();
+    let stream = ctx.default_stream();
+    let (w, h) = (4200usize, 4200usize); // 255 * 4200^2 > 2^32
+    let src = Image::<u8, 1>::new(
+        ImageSize {
+            width: w,
+            height: h,
+        },
+        vec![255; w * h],
+    )
+    .unwrap();
+    let mut cpu = Image::<u32, 1>::from_size_val(src.size(), 0).unwrap();
+    integral_image_u8(&src, &mut cpu).unwrap();
+    let src_dev = src.to_cuda(&stream).unwrap();
+    let mut dst_dev = Image::<u32, 1>::zeros_cuda(src.size(), &stream).unwrap();
+    integral_image_u8(&src_dev, &mut dst_dev).unwrap();
+    stream.synchronize().unwrap();
+    let dev = dst_dev.to_host_owned().unwrap();
+    assert_eq!(
+        dev.as_slice()[w * h - 1] as u64,
+        (255u64 * (w * h) as u64) % (1u64 << 32)
+    );
+    assert!(dev.as_slice() == cpu.as_slice());
+}
+
+/// `launch_integral_image_cuda` (f32 table) matches the CPU f32 table for u8
+/// and f32 input, below 2^24 where f32 sums are exact.
+#[cfg(feature = "cuda")]
+#[test]
+fn test_integral_image_cuda_f32_table() {
+    use crate::filter::integral::cuda::integral_image_cuda;
+    use crate::filter::integral_image_f32;
+    use cudarc::driver::CudaContext;
+
+    let ctx = CudaContext::new(0).unwrap();
+    let stream = ctx.default_stream();
+    let size = ImageSize {
+        width: 67,
+        height: 43,
+    };
+    let data = pattern(size.width * size.height * 3);
+    let src_f32 = Image::<f32, 3>::new(size, data.iter().map(|&v| v as f32).collect()).unwrap();
+    let src_u8 = Image::<u8, 3>::new(size, data).unwrap();
+    let mut cpu = Image::<f32, 3>::from_size_val(size, 0.0).unwrap();
+    integral_image_f32(&src_f32, &mut cpu).unwrap();
+
+    let mut dst_dev = Image::<f32, 3>::zeros_cuda(size, &stream).unwrap();
+    integral_image_cuda(&src_u8.to_cuda(&stream).unwrap(), &mut dst_dev, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(
+        dst_dev.to_host_owned().unwrap().as_slice(),
+        cpu.as_slice(),
+        "u8 input"
+    );
+
+    let mut dst_dev = Image::<f32, 3>::zeros_cuda(size, &stream).unwrap();
+    integral_image_cuda(&src_f32.to_cuda(&stream).unwrap(), &mut dst_dev, &stream).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(
+        dst_dev.to_host_owned().unwrap().as_slice(),
+        cpu.as_slice(),
+        "f32 input"
+    );
 }
