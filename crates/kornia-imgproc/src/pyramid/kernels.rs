@@ -38,6 +38,21 @@ fn taps_at(dx: usize, w: usize) -> [usize; TAPS] {
 /// Horizontal 1-4-6-4-1 filter and decimation of one u8 row; sums stay below 4081.
 #[inline(always)]
 fn hrow_u8<const SSE2: bool>(src: &[u8], row: &mut [u16]) {
+    hrow_u8_with_simd(src, row, |s, r, end| {
+        if SSE2 {
+            interior_simd_u8(s, r, end)
+        } else {
+            interior_avx2_u8(s, r, end)
+        }
+    });
+}
+
+#[inline(always)]
+fn hrow_u8_with_simd(
+    src: &[u8],
+    row: &mut [u16],
+    simd: impl FnOnce(&[u8], &mut [u16], usize) -> usize,
+) {
     let w = src.len();
     let dw = row.len();
     let end = interior_end(w, dw);
@@ -48,11 +63,7 @@ fn hrow_u8<const SSE2: bool>(src: &[u8], row: &mut [u16]) {
     }
     // Pairs (s[2k], s[2k + 1]); output dx uses pairs dx - 1, dx and the even
     // sample of pair dx + 1.
-    let start = if SSE2 {
-        interior_simd_u8(src, row, end)
-    } else {
-        interior_avx2_u8(src, row, end)
-    };
+    let start = simd(src, row, end);
     let pairs = src[2 * (start - 1)..].chunks_exact(2);
     for (((out, a), b), c) in row[start..end]
         .iter_mut()
@@ -101,6 +112,10 @@ fn hrow_f32<const SSE2: bool>(src: &[f32], row: &mut [f32]) {
 /// Interior output columns `1..` done with SIMD; returns the first one left.
 #[inline]
 fn interior_simd_u8(src: &[u8], row: &mut [u16], end: usize) -> usize {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        return hrow_u8_neon(src, row, end);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is part of x86_64; bounds are checked inside.
@@ -256,6 +271,80 @@ unsafe fn hrow_u8_sse2(src: &[u8], row: &mut [u16], end: usize) -> usize {
     d
 }
 
+/// Reinterprets 16 bytes at the start of `s` as eight little-endian `u16` lanes.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+fn load_u16x8_bytes(s: &[u8]) -> wide::u16x8 {
+    let bytes = crate::simd::lanes::load16(s);
+    // SAFETY: `u8x16` and `u16x8` are 16-byte vectors of plain integers with no
+    // invalid bit patterns; on little-endian `aarch64`, adjacent bytes `[b0, b1]`
+    // form `b0 | (b1 << 8)`.
+    unsafe { std::mem::transmute::<wide::u8x16, wide::u16x8>(bytes) }
+}
+
+/// Eight outputs per step on `aarch64` NEON from three 16-byte windows at
+/// `2d - 2`, `2d - 1`, and `2d + 1` via `wide::u16x8`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+fn hrow_u8_8(a: &[u8], b: &[u8], c: &[u8]) -> [u16; 8] {
+    use wide::u16x8;
+    let even = u16x8::splat(0x00ff);
+    let four = u16x8::splat(4);
+    let six = u16x8::splat(6);
+    let va = load_u16x8_bytes(a);
+    let vb = load_u16x8_bytes(b);
+    let vc = load_u16x8_bytes(c);
+    let s0 = va & even;
+    let s1 = vb & even;
+    let s2 = vb >> 8u32;
+    let s3 = vc & even;
+    let s4 = vc >> 8u32;
+    ((s0 + s2 * six + s4) + (s1 + s3) * four).to_array()
+}
+
+/// Sixteen outputs per step on `aarch64` NEON via `wide::u16x8` over fixed
+/// 32-byte input windows at `2d - 2`, `2d - 1`, and `2d + 1`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn hrow_u8_neon(src: &[u8], row: &mut [u16], end: usize) -> usize {
+    const STEP: usize = 16;
+    const HALF: usize = 8;
+    const IN_STEP: usize = 2 * STEP;
+    // Last load reads `2*(d + 15) + 3 = 2d + 33 <= src.len()` and writes `1..=end-1`.
+    let limit = end.saturating_sub(1).min(src.len().saturating_sub(3) / 2);
+    if limit < HALF {
+        return 1;
+    }
+    let count = limit / STEP;
+    if count > 0 {
+        let bytes = count * IN_STEP;
+        let (a_chunks, _) = src[..bytes].as_chunks::<IN_STEP>();
+        let (b_chunks, _) = src[1..1 + bytes].as_chunks::<IN_STEP>();
+        let (c_chunks, _) = src[3..3 + bytes].as_chunks::<IN_STEP>();
+        let (out_chunks, _) = row[1..1 + count * STEP].as_chunks_mut::<STEP>();
+        for (out, ((a, b), c)) in out_chunks
+            .iter_mut()
+            .zip(a_chunks.iter().zip(b_chunks).zip(c_chunks))
+        {
+            let lo = hrow_u8_8(&a[..IN_STEP / 2], &b[..IN_STEP / 2], &c[..IN_STEP / 2]);
+            let hi = hrow_u8_8(&a[IN_STEP / 2..], &b[IN_STEP / 2..], &c[IN_STEP / 2..]);
+            out[..HALF].copy_from_slice(&lo);
+            out[HALF..].copy_from_slice(&hi);
+        }
+    }
+    let mut done = count * STEP;
+    if limit - done >= HALF {
+        let off = done * 2;
+        let lo = hrow_u8_8(
+            &src[off..off + HALF * 2],
+            &src[off + 1..off + 1 + HALF * 2],
+            &src[off + 3..off + 3 + HALF * 2],
+        );
+        row[1 + done..1 + done + HALF].copy_from_slice(&lo);
+        done += HALF;
+    }
+    1 + done
+}
+
 /// Four outputs per step: even/odd floats split with `shufps` from the 8
 /// floats at `2d - 2` and `2d`, plus the even ones at `2d + 2`.
 #[cfg(target_arch = "x86_64")]
@@ -382,6 +471,15 @@ unsafe fn pyrdown_c1_u8_avx2(
 }
 
 #[inline(always)]
+fn vrow_u8_scalar(r0: &[u16], r1: &[u16], r2: &[u16], r3: &[u16], r4: &[u16], out: &mut [u8]) {
+    let rows = out.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3).zip(r4);
+    for (((((o, a), b), c), d), e) in rows {
+        // Max 255 * 256 + 128 = 65408 fits u16.
+        *o = ((a + e + 4 * (b + d) + 6 * c + 128) >> 8) as u8;
+    }
+}
+
+#[inline(always)]
 fn pyrdown_c1_u8_rows<const SSE2: bool>(
     src: &[u8],
     src_stride: usize,
@@ -399,11 +497,7 @@ fn pyrdown_c1_u8_rows<const SSE2: bool>(
         });
         let [r0, r1, r2, r3, r4] = ys.map(|y| ring.row(y));
         let out = &mut dst[dy * dst_stride..][..dw];
-        let rows = out.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3).zip(r4);
-        for (((((o, a), b), c), d), e) in rows {
-            // Max 255 * 256 + 128 = 65408 fits u16.
-            *o = ((a + e + 4 * (b + d) + 6 * c + 128) >> 8) as u8;
-        }
+        vrow_u8_scalar(r0, r1, r2, r3, r4, out);
     }
 }
 
@@ -502,6 +596,107 @@ mod tests {
             let mut ring = vec![0f32; TAPS * dw];
             pyrdown_c1_f32_rows::<true>(&srcf, w, h, &mut b, &mut Ring::new(&mut ring, dw));
             assert_eq!(a, b, "f32 {w}x{h}");
+        }
+    }
+
+    /// Pure scalar reference for `pyrdown_c1_u8` (never dispatches to NEON/SSE2/AVX2).
+    fn pyrdown_c1_u8_scalar_ref(
+        src: &[u8],
+        src_stride: usize,
+        w: usize,
+        h: usize,
+        dst: &mut [u8],
+        dst_stride: usize,
+        dw: usize,
+    ) {
+        let mut ring_buf = vec![0u16; TAPS * dw];
+        let ring = &mut Ring::new(&mut ring_buf, dw);
+        for dy in 0..h.div_ceil(2) {
+            let ys = rows_at(dy, h);
+            ring.fill(ys, |y, row| {
+                hrow_u8_with_simd(&src[y * src_stride..][..w], row, |_, _, _| 1);
+            });
+            let [r0, r1, r2, r3, r4] = ys.map(|y| ring.row(y));
+            vrow_u8_scalar(r0, r1, r2, r3, r4, &mut dst[dy * dst_stride..][..dw]);
+        }
+    }
+
+    /// Dispatched `pyrdown_c1_u8` (NEON via `wide` on aarch64, AVX2/SSE2 on x86_64)
+    /// must be bit-identical to the scalar reference across small, odd, tail-edge,
+    /// standard, strided, and heap-ring widths, and across boundary pixel patterns.
+    #[test]
+    fn u8_simd_matches_scalar_reference() {
+        let sizes: &[(usize, usize)] = &[
+            // Small
+            (5, 1),
+            (5, 2),
+            (5, 3),
+            (6, 3),
+            (7, 5),
+            (8, 8),
+            // Odd & intermediate
+            (17, 9),
+            (33, 17),
+            (37, 5),
+            (64, 33),
+            (127, 64),
+            // Tail-edge widths exercising every mod-8 / mod-16 horizontal and vertical tail
+            (19, 5),
+            (20, 5),
+            (21, 5),
+            (22, 5),
+            (34, 5),
+            (35, 5),
+            (36, 5),
+            (38, 5),
+            (39, 5),
+            (40, 5),
+            (41, 5),
+            (42, 5),
+            (43, 5),
+            // Standard EuRoC frame
+            (752, 480),
+            // Output wider than RING_STACK_WIDTH: heap ring path
+            (2 * RING_STACK_WIDTH + 9, 7),
+        ];
+
+        for (i, &(w, h)) in sizes.iter().enumerate() {
+            let (dw, dh) = (w.div_ceil(2), h.div_ceil(2));
+            let n = w * h;
+            let zeros = vec![0u8; n];
+            let maxs = vec![255u8; n];
+            let alt_row: Vec<u8> = (0..n).map(|k| if k & 1 == 0 { 0 } else { 255 }).collect();
+            let checker: Vec<u8> = (0..n)
+                .map(|k| if ((k % w) ^ (k / w)) & 1 == 0 { 0 } else { 255 })
+                .collect();
+            let prng = lcg(n, 0x1479_0000 + i as u64);
+
+            for (label, src) in [
+                ("zeros", &zeros),
+                ("maxs", &maxs),
+                ("alt_row", &alt_row),
+                ("checker", &checker),
+                ("prng", &prng),
+            ] {
+                let mut got = vec![0u8; dw * dh];
+                let mut want = vec![0u8; dw * dh];
+                pyrdown_c1_u8(src, w, w, h, &mut got, dw, dw);
+                pyrdown_c1_u8_scalar_ref(src, w, w, h, &mut want, dw, dw);
+                assert_eq!(got, want, "contiguous {label} {w}x{h}");
+            }
+
+            // Strided layout (with non-zero padding bytes that must remain untouched/unread)
+            let src_stride = w + 7;
+            let dst_stride = dw + 5;
+            let mut src_strided = vec![173u8; src_stride * h];
+            for (y, row) in prng.chunks_exact(w).enumerate() {
+                src_strided[y * src_stride..][..w].copy_from_slice(row);
+            }
+            let mut got = vec![99u8; dst_stride * dh];
+            let mut want = vec![99u8; dst_stride * dh];
+            pyrdown_c1_u8(&src_strided, src_stride, w, h, &mut got, dst_stride, dw);
+            pyrdown_c1_u8_scalar_ref(&src_strided, src_stride, w, h, &mut want, dst_stride, dw);
+            assert_eq!(got, want, "strided {w}x{h}");
         }
     }
 }
