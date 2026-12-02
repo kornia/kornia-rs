@@ -107,6 +107,7 @@ const WITH_REUSE_REVIEW = buildBody([
     ["README under crates/", [{ filename: "crates/kornia-image/README.md", additions: 3, status: "modified" }]],
     ["Cargo.toml under crates/", [{ filename: "crates/kornia-imgproc/Cargo.toml", additions: 1, status: "modified" }]],
     ["Benchmark helper script .py under crates/", [{ filename: "crates/kornia-3d/benches/bench_depth_baselines.py", additions: 5, status: "modified" }]],
+    ["Python typing stub .pyi", [{ filename: "kornia-py/python/kornia_rs/example.pyi", additions: 2, status: "modified" }]],
     ["Pure deletion in Rust source", [{ filename: "crates/kornia-imgproc/src/example.rs", additions: 0, deletions: 12, status: "modified" }]],
     ["Removed Rust source file", [{ filename: "crates/kornia-imgproc/src/obsolete.rs", additions: 0, deletions: 40, status: "removed" }]],
     ["Intra-library pure rename in Rust source", [{
@@ -136,6 +137,12 @@ const WITH_REUSE_REVIEW = buildBody([
       additions: 0,
       status: "renamed",
     }]],
+    ["Verbatim copy into library source", [{
+      filename: "crates/kornia-imgproc/src/copied.rs",
+      previous_filename: "crates/kornia-imgproc/src/orig.rs",
+      additions: 0,
+      status: "copied",
+    }]],
     ["Rename into library source without previous_filename fails closed", [{
       filename: "crates/kornia-imgproc/src/moved.rs",
       additions: 0,
@@ -145,7 +152,6 @@ const WITH_REUSE_REVIEW = buildBody([
     ["CUDA header under crates/", [{ filename: "crates/kornia-imgproc/src/kernel.cuh", additions: 1, status: "added" }]],
     ["Rust binding under kornia-py/src/", [{ filename: "kornia-py/src/lib.rs", additions: 2, status: "modified" }]],
     ["Python package module", [{ filename: "kornia-py/python/kornia_rs/example.py", additions: 2, status: "modified" }]],
-    ["Python typing stub", [{ filename: "kornia-py/python/kornia_rs/example.pyi", additions: 2, status: "modified" }]],
     ["C++ source under kornia-cpp/src/", [{ filename: "kornia-cpp/src/example.cpp", additions: 2, status: "modified" }]],
     ["C++ header under kornia-cpp/include/", [{ filename: "kornia-cpp/include/kornia/example.hpp", additions: 2, status: "modified" }]],
   ]) {

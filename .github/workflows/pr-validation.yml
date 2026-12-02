@@ -103,17 +103,19 @@ jobs:
 
             // Library source code needs the reuse search log (kornia-code-review section 0b).
             // Only file metadata is read through the API; the PR's code is never checked out.
-            const LIBRARY_SOURCE = /^(?:crates\/.+\.(?:rs|c|cc|cpp|cxx|cu|cuh|h|hpp)|kornia-py\/src\/.+\.rs|kornia-py\/python\/kornia_rs\/.+\.pyi?|kornia-cpp\/(?:src|include)\/.+\.(?:rs|c|cc|cpp|cxx|h|hpp))$/i;
+            const LIBRARY_SOURCE = /^(?:crates\/.+\.(?:rs|c|cc|cpp|cxx|cu|cuh|h|hpp)|kornia-py\/src\/.+\.rs|kornia-py\/python\/kornia_rs\/.+\.py|kornia-cpp\/(?:src|include)\/.+\.(?:rs|c|cc|cpp|cxx|h|hpp))$/i;
             /**
              * Return true when a PR file entry adds lines to a library source file,
-             * renames a non-library file into library source (or lacks a
-             * `previous_filename`), or lacks a numeric `additions` count (failing
-             * closed). Non-source files such as Markdown docs under `crates/` and pure
-             * deletions or intra-library renames (`additions === 0`) do not require a
+             * copies a file into library source, renames a non-library file into
+             * library source (or lacks a `previous_filename`), or lacks a numeric
+             * `additions` count (failing closed). Non-source files such as Markdown
+             * docs under `crates/`, `.pyi` typing stubs, and pure deletions or
+             * intra-library renames (`additions === 0`) do not require a
              * `Reuse searches` block.
              */
             function touchesLibrarySource(file) {
               if (!LIBRARY_SOURCE.test(file.filename)) return false;
+              if (file.status === 'copied') return true;
               if (file.status === 'renamed' && (!file.previous_filename || !LIBRARY_SOURCE.test(file.previous_filename))) {
                 return true;
               }
