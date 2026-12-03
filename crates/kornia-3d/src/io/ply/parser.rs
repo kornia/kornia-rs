@@ -156,6 +156,11 @@ fn property_index(properties: &[Property], names: &[&str]) -> Option<usize> {
         .position(|property| names.contains(&property.name.as_str()))
 }
 
+/// Find `preferred`, falling back to `alias`.
+fn property_index_prefer(properties: &[Property], preferred: &str, alias: &str) -> Option<usize> {
+    property_index(properties, &[preferred]).or_else(|| property_index(properties, &[alias]))
+}
+
 /// Read one line into `bytes`, up to `max` bytes including the newline.
 ///
 /// Returns `Ok(false)` at EOF with no bytes read. A longer line returns
@@ -381,17 +386,17 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
         *slot = property_index(&properties, names).ok_or(PlyError::MissingProperty(names[0]))?;
     }
     let colors = match (
-        property_index(&properties, &["red", "r"]),
-        property_index(&properties, &["green", "g"]),
-        property_index(&properties, &["blue", "b"]),
+        property_index_prefer(&properties, "red", "r"),
+        property_index_prefer(&properties, "green", "g"),
+        property_index_prefer(&properties, "blue", "b"),
     ) {
         (Some(red), Some(green), Some(blue)) => Some([red, green, blue]),
         _ => None,
     };
     let normals = match (
-        property_index(&properties, &["nx", "normal_x"]),
-        property_index(&properties, &["ny", "normal_y"]),
-        property_index(&properties, &["nz", "normal_z"]),
+        property_index_prefer(&properties, "nx", "normal_x"),
+        property_index_prefer(&properties, "ny", "normal_y"),
+        property_index_prefer(&properties, "nz", "normal_z"),
     ) {
         (Some(nx), Some(ny), Some(nz)) => Some([nx, ny, nz]),
         _ => None,
@@ -544,10 +549,12 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 /// # Errors
 ///
 /// * [`PlyError::MalformedHeader`] if the magic, `format`, `element` or
-///   `property` lines are missing, duplicated or malformed; if a header line
-///   exceeds 4096 bytes; if `end_header` is missing; if the format version is
-///   not 1.0; if the vertex element is missing; or if a vertex record would
-///   exceed 4096 bytes. The error string names the fault.
+///   `property` lines are missing or malformed; if a vertex property is
+///   repeated; if a header line exceeds 4096 bytes; if `end_header` is
+///   missing; if the format version is not 1.0; if the vertex element is
+///   missing; or if a vertex record would exceed 4096 bytes. The error string
+///   names the fault. Duplicate properties on trailing elements are ignored
+///   with those elements.
 /// * [`PlyError::VertexNotFirst`] if an element with records precedes
 ///   `vertex`.
 /// * [`PlyError::UnsupportedFormat`] if the file is not ASCII or binary
@@ -829,6 +836,44 @@ mod tests {
         assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
         assert_eq!(cloud.colors().unwrap(), &vec![[4, 5, 6]]);
         assert_eq!(cloud.normals().unwrap(), &vec![[7.0, 8.0, 9.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_prefers_canonical_color_names() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("canonical_colors.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\n\
+             property float x\nproperty float y\nproperty float z\n\
+             property uchar r\nproperty uchar red\n\
+             property uchar g\nproperty uchar green\n\
+             property uchar b\nproperty uchar blue\n\
+             end_header\n1 2 3 7 10 8 20 9 30\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.colors().unwrap(), &vec![[10, 20, 30]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_prefers_canonical_normal_names() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("canonical_normals.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\n\
+             property float x\nproperty float y\nproperty float z\n\
+             property float normal_x\nproperty float nx\n\
+             property float normal_y\nproperty float ny\n\
+             property float normal_z\nproperty float nz\n\
+             end_header\n1 2 3 7 10 8 20 9 30\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert_eq!(cloud.normals().unwrap(), &vec![[10.0, 20.0, 30.0]]);
         Ok(())
     }
 
