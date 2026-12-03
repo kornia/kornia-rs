@@ -14,7 +14,7 @@ Pick the checks that match the files and behavior you changed (combine rows for 
 
 | Change | Local checks |
 |---|---|
-| Rust code or Rust build inputs (path triggers in `.github/workflows/rust_lint.yml` and `.github/workflows/rust_test.yml`: `crates/**` code, `Cargo.toml`, `Cargo.lock`, `pixi.toml`, `.cargo/config.toml`, `scripts/cuda-oxide/**`, `.github/actions/cuda-oxide-ptx/**`, `.github/actions/setup-rust-cache/**`, and those workflow files) | `pixi run pr-check` (`skills-check` + `rust-fmt-check` + `rust-clippy` + `rust-check` + `rust-test`). Use `pixi run rust-test-package <crate>` while iterating. |
+| Rust code or Rust build inputs (the `rust_lint` and `rust_test` path filters in `.github/workflows/ci.yml`: `crates/**` code, `Cargo.toml`, `Cargo.lock`, `pixi.toml`, `.cargo/config.toml`, `scripts/cuda-oxide/**`, `.github/actions/cuda-oxide-ptx/**`, `.github/actions/setup-rust-cache/**`, and those workflow files) | `pixi run pr-check` (`skills-check` + `rust-fmt-check` + `rust-clippy` + `rust-check` + `rust-test`). Use `pixi run rust-test-package <crate>` while iterating. |
 | Doc comments, `crates/kornia/README.md`, or `examples/**` (without library code or Rust build inputs from row 1) | Replaces `pixi run pr-check`: run `cargo test --doc -p <crate>` for each affected crate (`crates/kornia/README.md` → `cargo test --doc -p kornia`), build and run each changed example (and `cargo test -p <example>` if it has unit tests), plus `pixi run rust-fmt-check` and `pixi run rust-clippy` for `.rs` edits. If row 1 also matches, run `pixi run pr-check`. |
 | Python or C++ bindings (or Rust APIs they expose) | Add `pixi run py-test` (builds with maturin first) or `pixi run cpp-test` (`cpp-fmt-check` for C++ formatting). |
 | Skills, checkers, workflows, or contributor scripts | Add `pixi run skills-check` (and `python3 scripts/test_check_skills.py` when changing the skills checker); exercise any changed workflow or script and run its test if one exists. |
@@ -83,7 +83,19 @@ Without pixi: `python3 scripts/check_skills.py` (stdlib only), `cargo test --fea
 Reproduce with the exact job command from `.github/workflows/rust_lint.yml`
 or `rust_test.yml`. Clippy warnings are errors.
 
-A stacked PR gets no test or lint CI: those workflows filter on `branches: main`,
-and retargeting alone does not start them (no `edited` trigger). Push after
-retargeting, then check that `gh pr checks --json workflow,name,state` lists the
-workflows whose path filters match the diff; piped plain output omits workflow names.
+Pull requests run CI through `.github/workflows/ci.yml`: it calls the other
+workflows, skips the ones whose path filter misses the diff, and its `ci-ok` job
+aggregates them into one check for branch protection to require. Changelog and
+PR Validation run outside it; require them by name. A new workflow that
+should gate merges goes in `ci.yml`: `workflow_call:` in place of its
+`pull_request:` trigger, a job that `uses:` it, and an entry in `ci-ok`'s
+`needs:`. If path-gated, it also needs a filter in the `changes` job, an `if:`
+on that output, and an entry in `allowed-skips` (or `ci-ok` fails on every PR
+the filter misses). Never give it its own path-filtered `pull_request:`
+trigger: a required check that never starts blocks the merge.
+
+A stacked PR gets no test or lint CI: `ci.yml` filters on `branches: main`,
+and retargeting alone does not start it (no `edited` trigger). Push after
+retargeting, then check that `gh pr checks --json workflow,name,state` shows
+`ci-ok` and that the jobs whose filters match the diff are not skipped; piped
+plain output omits workflow names.

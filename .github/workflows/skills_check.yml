@@ -2,7 +2,7 @@ name: Skills Check
 
 # Checks .claude/skills structure and the facts they restate (MSRV, edition,
 # pixi tasks, crates, publish set, cited paths) against their sources. It cannot check that
-# a skill was applied. Blocking only once added to branch protection.
+# a skill was applied. Blocks merges through ci.yml's ci-ok check once that is required.
 # A review eval case whose quoted code moved fails only a PR that touches the
 # skills or their checkers; any other PR gets a warning. A manual run lists every
 # stale case as an error, for the maintainer who re-syncs them.
@@ -11,9 +11,8 @@ on:
   push:
     branches:
       - main
-  pull_request:
-    branches:
-      - main
+  # Pull requests run this through ci.yml, whose ci-ok job gates merges.
+  workflow_call:
 
 permissions:
   contents: read

@@ -12,13 +12,8 @@ on:
       - AI_POLICY.md
       - .github/scripts/check_ai_policy.sh
       - .github/workflows/ai_policy.yml
-  pull_request:
-    branches:
-      - main
-    paths:
-      - AI_POLICY.md
-      - .github/scripts/check_ai_policy.sh
-      - .github/workflows/ai_policy.yml
+  # Pull requests run this through ci.yml, whose ci-ok job gates merges.
+  workflow_call:
   schedule:
     - cron: '17 6 * * 1'  # Mondays, 06:17 UTC
 
