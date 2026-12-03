@@ -1,7 +1,7 @@
 //! `median_blur` against OpenCV, without binary fixtures.
 //!
 //! 1. Pinned values: small images (`u8`, `u16`, `f32`; 1 and 3 channels;
-//!    ksize 3 and 5) built by the seeded LCG below, with the
+//!    ksize 3 and 5) built by the seeded LCG (`tests/common`), with the
 //!    `cv2.medianBlur` outputs as const arrays. The `f32` inputs hold
 //!    `+inf`, `-inf` and repeated values (ties). Generated with
 //!    opencv-python-headless 5.0.0 / numpy 2.5.4 by this script, which
@@ -52,21 +52,11 @@
 //!    the documented order of `median_blur`, so NaN and signed zeros are
 //!    checked too.
 
+mod common;
+
+use common::lcg;
 use kornia_image::{Image, ImageSize};
 use kornia_imgproc::filter::{median_blur, MedianBlur};
-
-/// Deterministic LCG, the same as `lcg` in the generator script.
-fn lcg(seed: u64, n: usize) -> Vec<u32> {
-    let mut s = seed;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (s >> 33) as u32
-        })
-        .collect()
-}
 
 fn gen_u8(seed: u64, n: usize) -> Vec<u8> {
     lcg(seed, n).iter().map(|&r| (r >> 9) as u8).collect()

@@ -1069,16 +1069,77 @@ mod tests {
             let jr = SO3F32::right_jacobian(*v);
             let jl = SO3F32::left_jacobian(*v);
 
-            // Test: Jl = Jr^T (approximately for small angles)
+            // Jl = Jrᵀ holds exactly, at every angle.
             let jr_transpose = jr.transpose();
 
             for i in 0..3 {
                 for j in 0..3 {
-                    assert_relative_eq!(
-                        jl.col(i)[j],
-                        jr_transpose.col(i)[j],
-                        epsilon = 0.1 // Looser tolerance as this is approximate
-                    );
+                    assert_relative_eq!(jl.col(i)[j], jr_transpose.col(i)[j], epsilon = 1e-6);
+                }
+            }
+        }
+    }
+
+    /// Central differences of `exp`: `log(exp(ω)⁻¹ · exp(ω + h·eᵢ))` is
+    /// `Jr(ω)·h·eᵢ` and `log(exp(ω + h·eᵢ) · exp(ω)⁻¹)` is `Jl(ω)·h·eᵢ`, up to
+    /// O(h³). `J·ω = ω` holds whatever the coefficient of the `ω×²` term, so
+    /// only a test like this one sees that term's sign.
+    #[test]
+    fn jacobians_match_central_differences() {
+        const H: f32 = 1e-2;
+        // Truncation (~h²/6 · |ω|) plus f32 rounding of `log` (~1e-7 / h);
+        // flipping the sign of the `ω×²` term moves entries by up to 0.12.
+        const TOL: f32 = 2e-4;
+        let v = Vec3AF32::new(0.3, -0.2, 0.5);
+        let r = SO3F32::exp(v);
+        let jr = SO3F32::right_jacobian(v);
+        let jl = SO3F32::left_jacobian(v);
+        for i in 0..3 {
+            let mut d = [0.0; 3];
+            d[i] = H;
+            let e = Vec3AF32::from_array(d);
+            let (plus, minus) = (SO3F32::exp(v + e), SO3F32::exp(v - e));
+            let right = ((r.inverse() * plus).log() - (r.inverse() * minus).log()) / (2.0 * H);
+            let left = ((plus * r.inverse()).log() - (minus * r.inverse()).log()) / (2.0 * H);
+            let (right, left) = (right.to_array(), left.to_array());
+            for j in 0..3 {
+                assert!(
+                    (jr.col(i)[j] - right[j]).abs() < TOL,
+                    "Jr col {i} row {j}: {} vs {}",
+                    jr.col(i)[j],
+                    right[j]
+                );
+                assert!(
+                    (jl.col(i)[j] - left[j]).abs() < TOL,
+                    "Jl col {i} row {j}: {} vs {}",
+                    jl.col(i)[j],
+                    left[j]
+                );
+            }
+        }
+    }
+
+    /// The f32 Jacobians equal the f64 ones (which `tests_f64` checks by finite
+    /// differences) to single precision, on both sides of the 0.1 rad switch
+    /// to the Taylor series.
+    #[test]
+    fn jacobians_match_f64() {
+        for v in [
+            Vec3AF32::new(0.3, -0.2, 0.5),
+            Vec3AF32::new(-1.2, 0.4, 0.9),
+            Vec3AF32::new(0.03, -0.02, 0.05),
+            Vec3AF32::new(0.06, 0.07, -0.02),
+        ] {
+            let v64 = Vec3F64::from(v);
+            let pairs = [
+                (SO3F32::right_jacobian(v), SO3F64::right_jacobian(v64)),
+                (SO3F32::left_jacobian(v), SO3F64::left_jacobian(v64)),
+            ];
+            for (j32, j64) in pairs {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        assert_relative_eq!(j32.col(i)[j] as f64, j64.col(i)[j], epsilon = 1e-6);
+                    }
                 }
             }
         }

@@ -1154,6 +1154,7 @@ pub(crate) fn __test_gauss_jordan_eliminate_deg3(m: &mut [[f64; 20]; 10]) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linalg::frobenius_norm33;
 
     fn skew(t: Vec3F64) -> Mat3F64 {
         Mat3F64::from_cols(
@@ -1429,7 +1430,11 @@ mod tests {
     /// All returned candidates should satisfy the epipolar constraint on
     /// every input correspondence — a candidate that doesn't kill x2ᵀ E x1
     /// means the solver emitted a spurious root that back-substitution
-    /// didn't catch.
+    /// didn't catch. Every vector of the 4-D null space kills x2ᵀ E x1, so
+    /// each candidate must also be essential: `det E = 0` and
+    /// `2·E·Eᵀ·E − tr(E·Eᵀ)·E = 0` (Nistér's cubic constraints), checked on
+    /// `E / ‖E‖_F`. The solver's roots meet them to ~1e-8; a null-space
+    /// vector that is not essential misses by ~0.1.
     #[test]
     fn test_essential_5pt_candidates_satisfy_epipolar() {
         let angle = 0.12_f64;
@@ -1453,6 +1458,19 @@ mod tests {
                     "candidate {idx} fails epipolar on pt {i}: |x2ᵀ E x1| = {r_val:.3e}"
                 );
             }
+
+            let e_n = (1.0 / frobenius_norm33(&e.to_cols_array_2d())) * *e;
+            let det = e_n.determinant();
+            assert!(det.abs() < 1e-6, "candidate {idx}: det E = {det:.3e}");
+            let eet = e_n * e_n.transpose();
+            let eet_arr = eet.to_cols_array();
+            let trace = eet_arr[0] + eet_arr[4] + eet_arr[8];
+            let cubic = (2.0 * eet * e_n - trace * e_n).to_cols_array();
+            let worst = cubic.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            assert!(
+                worst < 1e-6,
+                "candidate {idx}: |2·E·Eᵀ·E − tr(E·Eᵀ)·E| = {worst:.3e}"
+            );
         }
     }
 }
