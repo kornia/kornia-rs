@@ -1,4 +1,4 @@
-//! Reusable scratch for integration.
+//! Reusable scratch for integration and meshing.
 
 use std::cell::Cell;
 
@@ -41,6 +41,7 @@ pub(crate) struct ObsRange {
 #[derive(Debug, Default)]
 pub struct TsdfWorkspace {
     kernel: TsdfKernel,
+    // integration
     pub(crate) visible: Vec<u32>,
     pub(crate) visible_new: Vec<u32>,
     pub(crate) obs_misses: Vec<u64>,
@@ -48,6 +49,21 @@ pub struct TsdfWorkspace {
     pub(crate) ranges: Vec<ObsRange>,
     pub(crate) miss_filter: Vec<u64>,
     pub(crate) touch_chunks: Vec<super::alloc::TouchChunk>,
+    // meshing
+    pub(crate) grid_f: Vec<f32>,
+    pub(crate) grid_ok: Vec<bool>,
+    pub(crate) grid_rgb: Vec<[u8; 3]>,
+    pub(crate) edge_mark: Vec<u32>,
+    pub(crate) edge_vid: Vec<u32>,
+    pub(crate) edge_epoch: u32,
+    pub(crate) cubes: Vec<(u32, u8)>,
+    pub(crate) block_vertices: Vec<[f32; 3]>,
+    pub(crate) block_normals: Vec<[f32; 3]>,
+    pub(crate) block_colors: Vec<[u8; 3]>,
+    pub(crate) block_triangles: Vec<[u32; 3]>,
+    pub(crate) dirty: Vec<u32>,
+    pub(crate) dirty_mark: Vec<u32>,
+    pub(crate) dirty_epoch: u32,
 }
 
 /// Expected sizes for [`TsdfWorkspace::reserve`].
@@ -127,6 +143,29 @@ impl TsdfWorkspace {
         if self.kernel == TsdfKernel::Simd {
             super::alloc::reserve_chunks(&mut self.touch_chunks, hint.pixels_per_step);
         }
+        self.dirty.reserve(blocks);
+        self.dirty_mark.reserve(blocks);
+    }
+
+    /// Empties the block mesh buffers and sizes them for the worst block,
+    /// so that no later block, whatever its surface, grows them.
+    pub(crate) fn reserve_block_mesh(&mut self, normals: bool, colors: bool) {
+        self.cubes.clear();
+        self.block_vertices.clear();
+        self.block_normals.clear();
+        self.block_colors.clear();
+        self.block_triangles.clear();
+        // at most one vertex per edge, five triangles per cube
+        let vertices = tc::BLOCK_EDGES;
+        self.cubes.reserve(tc::BLOCK_VOXELS);
+        self.block_vertices.reserve(vertices);
+        if normals {
+            self.block_normals.reserve(vertices);
+        }
+        if colors {
+            self.block_colors.reserve(vertices);
+        }
+        self.block_triangles.reserve(5 * tc::BLOCK_VOXELS);
     }
 
     /// Clears the step buffers.

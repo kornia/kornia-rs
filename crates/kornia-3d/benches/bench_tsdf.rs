@@ -4,20 +4,27 @@
 //! Every iteration integrates the same frame and pose, so after warm-up no
 //! block is allocated and the time is the steady per-frame cost.
 //!
+//!
+//! On the volume those steps build, `raycast` times `raycast_into` from the
+//! integration pose and `mesh` times a full `extract_mesh_into` (normals and
+//! colours on) into a reused mesh; `mesh_update` times `update_mesh_cache`
+//! after one more integration step on a warm cache.
+//!
 //! `cargo bench -p kornia-3d --bench bench_tsdf`
 //! Pool size: `RAYON_NUM_THREADS`.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::depth::DepthImage;
+use kornia_3d::mesh::TriangleMesh;
 use kornia_3d::pose::Pose3d;
 use kornia_3d::tsdf::{
-    DepthRange, PinholeSensor, SensorObservation, TsdfKernel, TsdfLayout, TsdfParams, TsdfVolume,
-    TsdfWorkspace,
+    BlockMeshCache, DepthRange, MeshParams, PinholeSensor, RaycastMaps, RaycastParams,
+    SensorObservation, TsdfKernel, TsdfLayout, TsdfParams, TsdfVolume, TsdfWorkspace,
 };
 use kornia_image::{Image, ImageSize};
 use std::hint::black_box;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const SIZE: ImageSize = ImageSize {
     width: 640,
@@ -43,14 +50,18 @@ fn depth() -> DepthImage<u16> {
     DepthImage::new(img, 1000.0).expect("depth scale")
 }
 
-fn bench_integrate(c: &mut Criterion) {
-    let camera = PinholeCamera {
+fn camera() -> PinholeCamera {
+    PinholeCamera {
         fx: 525.0,
         fy: 525.0,
         cx: 319.5,
         cy: 239.5,
         ..PinholeCamera::IDENTITY
-    };
+    }
+}
+
+fn bench_integrate(c: &mut Criterion) {
+    let camera = camera();
     let range = DepthRange::new(0.1, 4.0).expect("range");
     let sensor = PinholeSensor::new(&camera, SIZE, range).expect("sensor");
     let depth = depth();
@@ -92,5 +103,73 @@ fn bench_integrate(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_integrate);
+fn bench_raycast_mesh(c: &mut Criterion) {
+    let camera = camera();
+    let range = DepthRange::new(0.1, 4.0).expect("range");
+    let sensor = PinholeSensor::new(&camera, SIZE, range).expect("sensor");
+    let depth = depth();
+    let color = Image::<u8, 3>::from_size_val(SIZE, 128).expect("colour");
+    let obs = [SensorObservation {
+        sensor: &sensor,
+        volume_from_sensor: Pose3d::IDENTITY,
+        depth: (&depth).into(),
+        color: Some(&color),
+    }];
+    let mut group = c.benchmark_group("tsdf_view_640x480");
+    for voxel in VOXELS_M {
+        let layout = TsdfLayout::new(voxel, 4.0).expect("layout");
+        let mut vol = TsdfVolume::new(layout, TsdfParams::default()).expect("volume");
+        let mut ws = TsdfWorkspace::new(TsdfKernel::Scalar);
+        for _ in 0..WARMUP_STEPS {
+            vol.integrate(&mut ws, &obs).expect("step");
+        }
+        let cm = format!("{}cm", voxel * 100.0);
+
+        let params = RaycastParams::new(&layout, 0.1, 4.0).expect("raycast params");
+        let mut maps = RaycastMaps::new(SIZE, false).expect("maps");
+        group.bench_function(BenchmarkId::new("raycast", &cm), |b| {
+            b.iter(|| {
+                vol.raycast_into(&camera, black_box(&Pose3d::IDENTITY), &params, &mut maps)
+                    .expect("raycast")
+            })
+        });
+
+        let mesh_params = MeshParams {
+            normals: true,
+            colors: true,
+            ..MeshParams::default()
+        };
+        let mut mesh = TriangleMesh::new();
+        vol.extract_mesh_into(&mut ws, &mesh_params, &mut mesh)
+            .expect("warm-up mesh");
+        group.bench_function(BenchmarkId::new("mesh", &cm), |b| {
+            b.iter(|| {
+                vol.extract_mesh_into(&mut ws, black_box(&mesh_params), &mut mesh)
+                    .expect("mesh")
+            })
+        });
+
+        let mut cache = BlockMeshCache::new();
+        group.bench_function(BenchmarkId::new("mesh_update", &cm), |b| {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    vol.update_mesh_cache(&mut ws, &mesh_params, &mut cache)
+                        .expect("warm cache");
+                    vol.integrate(&mut ws, &obs).expect("step");
+                    let start = Instant::now();
+                    black_box(
+                        vol.update_mesh_cache(&mut ws, black_box(&mesh_params), &mut cache)
+                            .expect("update"),
+                    );
+                    total += start.elapsed();
+                }
+                total
+            })
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_integrate, bench_raycast_mesh);
 criterion_main!(benches);

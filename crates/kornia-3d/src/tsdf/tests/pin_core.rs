@@ -13,19 +13,6 @@ use kornia_oxide_kernels::tsdf_core::RawDepth;
 use super::*;
 use crate::tsdf::alloc::prepare;
 
-fn fma(a: f32, b: f32, c: f32) -> f32 {
-    libm::fmaf(a, b, c)
-}
-
-/// Next float toward `+inf` (finite `x`).
-fn succ(x: f32) -> f32 {
-    if x == 0.0 {
-        return f32::from_bits(1);
-    }
-    let b = x.to_bits();
-    f32::from_bits(if x > 0.0 { b + 1 } else { b - 1 })
-}
-
 /// Next float toward `-inf` (finite `x`).
 fn pred(x: f32) -> f32 {
     -succ(-x)
@@ -36,26 +23,12 @@ fn range(s: &mut u64, lo: f32, hi: f32) -> f32 {
     lo + (hi - lo) * ((rng(s) >> 40) as f32 / 16_777_216.0)
 }
 
-fn bits3(v: [f32; 3]) -> [u32; 3] {
-    [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()]
-}
-
-/// The wrong variant must have told itself apart at least once.
-fn witness(name: &str, differing: usize) {
-    assert!(differing > 0, "{name}: no input separates it from the spec");
-}
-
-const ID: tc::Rigid = tc::Rigid {
-    r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-    t: [0.0; 3],
-};
-
 // ------------------------------------------------------------ transforms ----
 
 #[test]
-fn tsdf_xform_op_order() {
+fn tsdf_xform_rot_op_order() {
     let mut s = 0x1234_5678_9abc_def1u64;
-    let mut w = [0usize; 2];
+    let mut w = [0usize; 6];
     for _ in 0..20_000 {
         let r: [f32; 9] = std::array::from_fn(|_| range(&mut s, -1.0, 1.0));
         let t: [f32; 3] = std::array::from_fn(|_| range(&mut s, -5.0, 5.0));
@@ -85,10 +58,45 @@ fn tsdf_xform_op_order() {
         });
         w[0] += (bits3(z_outer) != bits3(want)) as usize;
         w[1] += (bits3(unfused) != bits3(want)) as usize;
+
+        // rot: the last term is a plain product
+        let want_rot: [f32; 3] = std::array::from_fn(|i| {
+            fma(r[3 * i], p[0], fma(r[3 * i + 1], p[1], r[3 * i + 2] * p[2]))
+        });
+        assert_eq!(bits3(tc::rot::<StdOps>(&r, p)), bits3(want_rot));
+        let rot_z_outer: [f32; 3] = std::array::from_fn(|i| {
+            fma(r[3 * i + 2], p[2], fma(r[3 * i + 1], p[1], r[3 * i] * p[0]))
+        });
+        let rot_unfused: [f32; 3] =
+            std::array::from_fn(|i| r[3 * i] * p[0] + r[3 * i + 1] * p[1] + r[3 * i + 2] * p[2]);
+        w[2] += (bits3(rot_z_outer) != bits3(want_rot)) as usize;
+        w[3] += (bits3(rot_unfused) != bits3(want_rot)) as usize;
+
+        let want_n2 = fma(p[0], p[0], fma(p[1], p[1], p[2] * p[2]));
+        assert_eq!(tc::norm2::<StdOps>(p).to_bits(), want_n2.to_bits());
+        w[4] += ((p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).to_bits() != want_n2.to_bits()) as usize;
+        let inv = 1.0 / libm::sqrtf(want_n2);
+        let want_unit = [p[0] * inv, p[1] * inv, p[2] * inv];
+        assert_eq!(bits3(tc::normalize::<StdOps>(p)), bits3(want_unit));
+        let l = libm::sqrtf(want_n2);
+        w[5] += (bits3([p[0] / l, p[1] / l, p[2] / l]) != bits3(want_unit)) as usize;
     }
-    for (name, n) in ["xform z-outermost", "xform unfused"].iter().zip(w) {
+    for (name, n) in [
+        "xform z-outermost",
+        "xform unfused",
+        "rot z-outermost",
+        "rot unfused",
+        "norm2 unfused",
+        "normalize by division",
+    ]
+    .iter()
+    .zip(w)
+    {
         witness(name, n);
     }
+    // no division by zero: an underflowing square length normalises to zero
+    assert_eq!(tc::normalize::<StdOps>([1e-23, 0.0, 0.0]), [0.0; 3]);
+    assert_eq!(tc::normalize::<StdOps>([0.0; 3]), [0.0; 3]);
 }
 
 #[test]

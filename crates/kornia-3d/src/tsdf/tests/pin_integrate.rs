@@ -6,11 +6,6 @@
 use super::*;
 use crate::tsdf::alloc::prepare;
 
-const ID: tc::Rigid = tc::Rigid {
-    r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-    t: [0.0; 3],
-};
-
 fn size(width: usize, height: usize) -> ImageSize {
     ImageSize { width, height }
 }
