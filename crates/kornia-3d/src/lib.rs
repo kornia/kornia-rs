@@ -22,6 +22,9 @@ pub mod io;
 /// Linear algebra utilities.
 pub mod linalg;
 
+/// Indexed triangle meshes.
+pub mod mesh;
+
 /// Operations on 3D data processing.
 pub mod ops;
 
