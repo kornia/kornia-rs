@@ -228,6 +228,8 @@ Err(KorniaError::SizeMismatch {
 
 Follow [Conventional Commits](https://www.conventionalcommits.org). Commits with AI-written content carry `Assisted-by: <agent>:<model>` (a tool-added `Co-Authored-By:` AI trailer also counts).
 
+Agent planning files (design specs, implementation plans, session handoffs) are never committed: keep them outside the repository. `.gitignore` ignores `docs/superpowers/`, where the superpowers plugin writes them by default. Facts worth keeping go in rustdoc, the crate's README or `docs/`.
+
 ---
 
 ## Quick Reference Checklist (before every PR)
