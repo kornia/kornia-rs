@@ -89,11 +89,16 @@ jobs:
             const srText = sr ? sr[1] : '';
             const verdict = (srText.match(/Verdict:[ \t]*(approve|request changes|comment)\b/i) || [])[1];
             const findings = srText.split('\n').filter(l => /\[(measured|inferred)\]/i.test(l));
-            // True for a finding tagged `blocking` or `fix-now`.
+            /** True for a finding tagged `blocking` or `fix-now`. */
             const isActionable = line =>
               /(^|\s)[—–-]+\s*blocking\s*[—–-]/i.test(line) ||
               /(^|\s)[—–-]+\s*fix-now\s*[—–-]/i.test(line);
             const actionable = findings.filter(isActionable);
+            // The PR body is author-controlled; bound the ancestry calls.
+            const MAX_ACTIONABLE = 50;
+            if (actionable.length > MAX_ACTIONABLE) {
+              failures.push(`❌ **Self-review lists ${actionable.length} actionable findings (max ${MAX_ACTIONABLE})**: split the PR or re-run the review on a smaller diff.`);
+            }
             const SKILL = '`.claude/skills/kornia-code-review/SKILL.md`';
             if (!verdict || !/Skill gaps:/i.test(srText)) {
               failures.push(`❌ **Self-review missing**: run the \`kornia-code-review\` skill on your diff in a fresh session and paste its output (with \`Verdict:\` and \`Skill gaps:\`) in the Self-review section. See ${SKILL}.`);
@@ -102,13 +107,26 @@ jobs:
             }
 
             const reviewedAt = (srText.match(/Reviewed-at:[ \t]*([0-9a-f]{40})\b/i) || [])[1];
-            // Compare two commits through the GitHub API for ancestry checks.
-            const compare = async (base, head) => github.rest.repos.compareCommits({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              base,
-              head,
-            });
+            const MAX_COMPARE_CALLS = 2 * MAX_ACTIONABLE + 1;
+            let compareCalls = 0;
+            const comparisonCache = new Map();
+            /** Compare two commits through the GitHub API, caching by SHA pair. */
+            const compare = async (base, head) => {
+              const key = `${base}..${head}`;
+              if (comparisonCache.has(key)) return comparisonCache.get(key);
+              if (compareCalls >= MAX_COMPARE_CALLS) {
+                throw new Error(`too many ancestry checks (max ${MAX_COMPARE_CALLS})`);
+              }
+              compareCalls += 1;
+              const result = await github.rest.repos.compareCommits({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                base,
+                head,
+              });
+              comparisonCache.set(key, result);
+              return result;
+            };
             if (failures.length === 0) {
               if (!reviewedAt) {
                 failures.push('❌ **Self-review missing `Reviewed-at`**: add the full commit SHA the review was run on (`Reviewed-at: <sha>`).');
@@ -128,6 +146,7 @@ jobs:
             // The fix must be after `Reviewed-at` and an ancestor of the PR
             // head, so the receipt stays valid without another full review.
             const unresolved = [];
+            let rateLimited = false;
             if (failures.length === 0 && reviewedAt) {
               for (const line of actionable) {
                 const fixedIn = (line.match(/fixed-in:[ \t]*([0-9a-f]{40})\b/i) || [])[1];
@@ -144,11 +163,17 @@ jobs:
                     unresolved.push(line);
                   }
                 } catch (error) {
+                  if (error.status === 403 || error.status === 429 || /rate limit/i.test(error.message || '')) {
+                    rateLimited = true;
+                    break;
+                  }
                   unresolved.push(line);
                 }
               }
-              if (unresolved.length > 0) {
-                failures.push(`❌ **Self-review has ${unresolved.length} unresolved blocking/fix-now finding(s)**: fix them, then add \`fixed-in: <sha>\` to each finding line (the fix commit must be after \`Reviewed-at\` and an ancestor of the PR head); re-run the review only if the fix changes the reviewed behavior.`);
+              if (rateLimited) {
+                failures.push('❌ **Could not verify `fixed-in`**: GitHub rate limit reached; re-run the validation later or reduce the findings.');
+              } else if (unresolved.length > 0) {
+                failures.push(`❌ **Self-review has ${unresolved.length} unresolved blocking/fix-now finding(s)**: fix them, then add \`fixed-in: <sha>\` to each finding line (the fix commit must be after \`Reviewed-at\` and an ancestor of the PR head); the receipt stays valid, so do not re-run the review. The diff after \`Reviewed-at\` is reviewed normally.`);
               }
             }
 

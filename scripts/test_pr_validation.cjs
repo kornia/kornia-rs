@@ -63,7 +63,7 @@ function buildBody(selfReviewBody, { receipt = true } = {}) {
  * Run the extracted PR validation workflow script against mocked API responses.
  * Returns `{ accepted, failedMessage, comment }`.
  */
-async function validate(body, files, { status = "ahead", compareError = null, comparisons = {} } = {}) {
+async function validate(body, files, { status = "ahead", compareError = null, comparisons = {}, compareErrors = {} } = {}) {
   let failedMessage = null;
   let comment = null;
   const calls = [];
@@ -75,6 +75,11 @@ async function validate(body, files, { status = "ahead", compareError = null, co
           calls.push({ base, head });
           if (compareError) throw new Error(compareError);
           const key = `${base}..${head}`;
+          if (compareErrors[key]) {
+            const error = new Error(compareErrors[key].message || "rate limit");
+            error.status = compareErrors[key].status;
+            throw error;
+          }
           if (comparisons[key]) return { data: { status: comparisons[key] } };
           if (base === REVIEWED_AT && head === PR_HEAD) return { data: { status } };
           return { data: { status: "ahead" } };
@@ -321,6 +326,37 @@ const WITH_REUSE_REVIEW = buildBody([
   const fixNowUnfixedRes = await validate(fixNowUnfixed, docsFile);
   assert.equal(fixNowUnfixedRes.accepted, false, "an unfixed fix-now finding should fail");
   assert.match(fixNowUnfixedRes.comment || "", /unresolved/);
+
+  const twoFixed = buildBody([
+    "Verdict: request changes",
+    `foo.rs:1 — blocking — bug — fix — fix-now — fixed-in: ${FIXED_IN} — [inferred]`,
+    `bar.rs:2 — major — bug — fix — fix-now — fixed-in: ${FIXED_IN} — [inferred]`,
+    "Skill gaps: none",
+  ].join("\n"));
+  const twoFixedRes = await validate(twoFixed, docsFile, { comparisons: fixedComparisons });
+  assert.equal(twoFixedRes.accepted, true);
+  assert.equal(twoFixedRes.calls.length, 3, "identical fixed-in pairs are cached");
+
+  const manyActionable = buildBody([
+    "Verdict: comment",
+    ...Array.from(
+      { length: 51 },
+      (_, index) => `foo.rs:${index} — minor — bug — fix — fix-now — [inferred]`,
+    ),
+    "Skill gaps: none",
+  ].join("\n"));
+  const manyActionableRes = await validate(manyActionable, docsFile);
+  assert.equal(manyActionableRes.accepted, false, "more than 50 actionable findings should fail");
+  assert.match(manyActionableRes.comment || "", /max 50/);
+
+  const rateLimited = await validate(blockingFixed, docsFile, {
+    comparisons: { [`${REVIEWED_AT}..${PR_HEAD}`]: "ahead" },
+    compareErrors: {
+      [`${REVIEWED_AT}..${FIXED_IN}`]: { status: 403, message: "API rate limit exceeded" },
+    },
+  });
+  assert.equal(rateLimited.accepted, false, "a rate-limited comparison should fail");
+  assert.match(rateLimited.comment || "", /rate limit/i);
 
   // Follow-ups without an issue are a warning, not a failure.
   const followUpNoIssue = `${commentReview}\n\n## Follow-ups\n- make read_ply_binary stop at the declared count\n`;
