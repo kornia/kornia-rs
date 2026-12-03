@@ -1,6 +1,12 @@
 //! Pose representation utilities.
+//!
+//! [`Pose3d::yaw`] returns the camera/body heading about world `+Z`, and
+//! [`Pose3d::planar`] projects a pose onto the horizontal ground plane (`z = 0`).
 
 use kornia_algebra::{Mat3F64, Mat4F64, Vec3F64, Vec4F64, SE3F64, SO3F64};
+
+// Minimum horizontal X-axis projection before falling back to local +Y at pitch ±pi/2.
+const YAW_GIMBAL_LOCK_TOL: f64 = 1e-12;
 
 /// A rigid 3D pose that maps points from world frame to camera frame.
 ///
@@ -309,6 +315,140 @@ impl Pose3d {
         }
         SO3F64::from_matrix_nearest(&self.rotation).map(|r| SE3F64::new(r, self.translation))
     }
+
+    /// Horizontal `(hx, hy)` heading vector in the world X-Y plane from `r_wc`.
+    ///
+    /// Falls back to local `+Y` (`(r_wc.y_axis.y, -r_wc.y_axis.x)`) when the
+    /// horizontal projection norm of local `+X` falls below `YAW_GIMBAL_LOCK_TOL`
+    /// (pitch `±π/2`), fixing roll to zero. For intrinsic ZYX `R_wc = Rz(yaw) * Ry(pitch) * Rx(roll)`
+    /// with `roll != 0`, this fallback returns angle `yaw - roll` at pitch `+π/2`
+    /// and `yaw + roll` at pitch `-π/2`, jumping by `roll` across `YAW_GIMBAL_LOCK_TOL`.
+    /// Returns unnormalized horizontal components `(cos_like, sin_like)`.
+    fn planar_heading_xy(r_wc: &Mat3F64) -> (f64, f64) {
+        let x_hx = r_wc.x_axis.x;
+        let x_hy = r_wc.x_axis.y;
+        if x_hx.hypot(x_hy) < YAW_GIMBAL_LOCK_TOL {
+            (r_wc.y_axis.y, -r_wc.y_axis.x)
+        } else {
+            (x_hx, x_hy)
+        }
+    }
+
+    /// Heading (yaw) angle of the camera/body frame in the world about `+Z`, in `[-π, π]` radians.
+    ///
+    /// Because `Pose3d` stores the world-to-camera rotation `R_cw`, this extracts the
+    /// heading from the camera-to-world rotation `R_wc = R_cwᵀ` via
+    /// `atan2(R_wc[1][0], R_wc[0][0])` (= `atan2(R_cw[0][1], R_cw[0][0])`).
+    /// For example, a camera rotated `+30°` about world `+Z` (`R_wc = Rz(30°)`) reports `+30°`.
+    ///
+    /// # Frame Convention
+    ///
+    /// Treats the local `+X` axis mapped into the world X-Y plane (with world `+Z` up) as
+    /// forward heading, matching a REP 103 / ISO 8855 body frame (`+X` forward, `+Z` up).
+    /// When using a camera optical frame (`+Z` forward, `+Y` down), convert to a body frame
+    /// first if forward camera pointing direction is intended.
+    ///
+    /// At gimbal lock (pitch `±π/2`, where local `+X` aligns with world `±Z` and horizontal
+    /// norm `< YAW_GIMBAL_LOCK_TOL`), roll and yaw share the horizontal plane; falls back to the
+    /// local `+Y` axis `atan2(-R_wc[0][1], R_wc[1][1])` (canonicalizing roll to `0`).
+    /// For intrinsic ZYX `R_wc = Rz(yaw) * Ry(pitch) * Rx(roll)` with `roll != 0`, this
+    /// returns `yaw - roll` at pitch `+π/2` and `yaw + roll` at pitch `-π/2` (wrapped to `[-π, π]`),
+    /// jumping by `roll` across `YAW_GIMBAL_LOCK_TOL`. A `NaN` in the active horizontal heading
+    /// entries produces `f64::NAN`.
+    /// `f64::atan2` returns `-π` when `R_wc[1][0] == -0.0` and `R_wc[0][0] < 0.0`.
+    ///
+    /// # Returns
+    ///
+    /// Heading angle in radians about world `+Z` in the closed interval `[-π, π]`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_3d::pose::Pose3d;
+    /// use std::f64::consts::FRAC_PI_2;
+    /// use kornia_algebra::{Mat3F64, Vec3F64};
+    ///
+    /// // Camera turned +90 degrees about world +Z: R_wc = Rz(+pi/2), stored as R_cw = R_wc^T
+    /// let r_wc = Mat3F64::from_cols(
+    ///     Vec3F64::new(0.0, 1.0, 0.0),
+    ///     Vec3F64::new(-1.0, 0.0, 0.0),
+    ///     Vec3F64::new(0.0, 0.0, 1.0),
+    /// );
+    /// let pose = Pose3d::new(r_wc.transpose(), Vec3F64::ZERO);
+    /// assert!((pose.yaw() - FRAC_PI_2).abs() < 1e-12);
+    /// ```
+    pub fn yaw(&self) -> f64 {
+        let r_wc = self.rotation.transpose();
+        let (hx, hy) = Self::planar_heading_xy(&r_wc);
+        hy.atan2(hx)
+    }
+
+    /// Project the pose onto the horizontal world ground plane (X-Y plane, `z = 0`).
+    ///
+    /// Projects in the camera-to-world representation `(R_wc, c)` obtained from
+    /// [`Pose3d::inverse`], where `c = -R_cwᵀ t_cw` is the camera center in world coordinates:
+    /// sets `c.z = 0.0`, constructs the planar camera-to-world rotation `Rz(yaw)` directly from
+    /// the normalized horizontal heading vector (falling back to local `+Y` at pitch `±π/2`),
+    /// and inverts back to world-to-camera `(R_cw, t_cw)`.
+    ///
+    /// This preserves the horizontal camera center `(c.x, c.y)` even when the input pose
+    /// has non-zero roll or pitch. This operation is idempotent up to floating-point rounding.
+    ///
+    /// # Frame Convention
+    ///
+    /// Like [`Pose3d::yaw`], this treats the local `+X` axis mapped into the world X-Y
+    /// plane (with world `+Z` up) as forward heading, matching a REP 103 / ISO 8855
+    /// body frame (`+X` forward, `+Z` up). When using a camera optical frame (`+Z`
+    /// forward, `+Y` down), convert to a body frame first if keeping the horizontal
+    /// camera pointing direction is intended.
+    ///
+    /// # Preconditions
+    ///
+    /// Assumes `self` is a rigid pose (`RᵀR = I`, `det R = 1`) so that `c = -Rᵀt` holds;
+    /// call [`Pose3d::orthonormalized`] first if the rotation has drifted.
+    /// Non-finite active horizontal heading components or camera center `(c.x, c.y)` yield
+    /// a non-finite result (whereas `c.z` and `R_wc`'s `z` column are overwritten); a
+    /// degenerate zero rotation matrix falls back to identity rotation with `t_cw = 0`. At
+    /// gimbal lock with `roll != 0`, the planar heading follows [`Pose3d::yaw`] (`yaw - roll`
+    /// at pitch `+π/2`, `yaw + roll` at `-π/2`).
+    ///
+    /// # Returns
+    ///
+    /// A new projected [`Pose3d`] with zero roll/pitch and world camera height `c.z = 0.0`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_3d::pose::Pose3d;
+    /// use kornia_algebra::{Vec3F64, SO3F64};
+    ///
+    /// // Camera at world center (1, 2, 5) with roll = 0.3 rad
+    /// let r_cw = SO3F64::exp(Vec3F64::new(0.3, 0.0, 0.0)).matrix();
+    /// let center_world = Vec3F64::new(1.0, 2.0, 5.0);
+    /// let pose = Pose3d::new(r_cw, -(r_cw * center_world));
+    ///
+    /// let planar = pose.planar();
+    /// let c_planar = planar.inverse().translation;
+    /// assert!((c_planar - Vec3F64::new(1.0, 2.0, 0.0)).length() < 1e-14);
+    /// assert!((planar.yaw() - pose.yaw()).abs() < 1e-14);
+    /// ```
+    pub fn planar(&self) -> Self {
+        let wc = self.inverse();
+        let c_planar = Vec3F64::new(wc.translation.x, wc.translation.y, 0.0);
+        let (hx, hy) = Self::planar_heading_xy(&wc.rotation);
+        let norm = hx.hypot(hy);
+        let (cos_y, sin_y) = if norm == 0.0 {
+            (1.0, 0.0)
+        } else {
+            (hx / norm, hy / norm)
+        };
+        let r_wc_planar = Mat3F64::from_cols(
+            Vec3F64::new(cos_y, sin_y, 0.0),
+            Vec3F64::new(-sin_y, cos_y, 0.0),
+            Vec3F64::new(0.0, 0.0, 1.0),
+        );
+        Self::new(r_wc_planar, c_planar).inverse()
+    }
 }
 
 impl From<SE3F64> for Pose3d {
@@ -345,6 +485,7 @@ impl std::ops::Mul<Vec3F64> for Pose3d {
 mod tests {
     use super::Pose3d;
     use kornia_algebra::{Mat3F64, Vec3F64, SO3F64};
+    use std::f64::consts::{FRAC_PI_2, PI};
 
     #[test]
     fn test_identity() {
@@ -530,5 +671,146 @@ mod tests {
         let mut bad_t = pose;
         bad_t.translation.z = f64::INFINITY;
         assert!(bad_t.to_se3().is_none());
+    }
+
+    #[test]
+    fn test_yaw_ground_truth() {
+        // Identity has zero yaw
+        assert_eq!(Pose3d::IDENTITY.yaw(), 0.0);
+
+        // Camera turned +30 degrees in world (R_wc = Rz(30°)) stores R_cw = R_wc^T
+        let yaw_30 = PI / 6.0;
+        let r_wc_30 = SO3F64::exp(Vec3F64::new(0.0, 0.0, yaw_30)).matrix();
+        let p_30 = Pose3d::new(r_wc_30.transpose(), Vec3F64::ZERO);
+        assert!((p_30.yaw() - yaw_30).abs() < 1e-14);
+
+        // Camera turned +90 degrees in world
+        let r_wc_90 = SO3F64::exp(Vec3F64::new(0.0, 0.0, FRAC_PI_2)).matrix();
+        let p_90 = Pose3d::new(r_wc_90.transpose(), Vec3F64::ZERO);
+        assert!((p_90.yaw() - FRAC_PI_2).abs() < 1e-14);
+
+        // Camera turned -90 degrees in world
+        let r_wc_neg_90 = SO3F64::exp(Vec3F64::new(0.0, 0.0, -FRAC_PI_2)).matrix();
+        let p_neg_90 = Pose3d::new(r_wc_neg_90.transpose(), Vec3F64::ZERO);
+        assert!((p_neg_90.yaw() - (-FRAC_PI_2)).abs() < 1e-14);
+
+        // Yaw +/-180 degrees (including -0.0 boundary yielding -pi in [-pi, pi])
+        let r_wc_180 = SO3F64::exp(Vec3F64::new(0.0, 0.0, PI)).matrix();
+        let p_180 = Pose3d::new(r_wc_180.transpose(), Vec3F64::ZERO);
+        assert!((p_180.yaw().abs() - PI).abs() < 1e-14);
+
+        let r_wc_neg_pi = Mat3F64::from_cols(
+            Vec3F64::new(-1.0, -0.0, 0.0),
+            Vec3F64::new(0.0, -1.0, 0.0),
+            Vec3F64::new(0.0, 0.0, 1.0),
+        );
+        let p_neg_pi = Pose3d::new(r_wc_neg_pi.transpose(), Vec3F64::ZERO);
+        assert_eq!(p_neg_pi.yaw(), -PI);
+    }
+
+    #[test]
+    fn test_yaw_with_roll_and_pitch() {
+        let yaw_expected = 0.75;
+        let r_z = SO3F64::exp(Vec3F64::new(0.0, 0.0, yaw_expected)).matrix();
+        let r_y = SO3F64::exp(Vec3F64::new(0.0, 0.2, 0.0)).matrix();
+        let r_x = SO3F64::exp(Vec3F64::new(-0.3, 0.0, 0.0)).matrix();
+        let r_wc = r_z * r_y * r_x;
+
+        let pose = Pose3d::new(r_wc.transpose(), Vec3F64::ZERO);
+        assert!((pose.yaw() - yaw_expected).abs() < 1e-14);
+    }
+
+    #[test]
+    fn test_yaw_gimbal_lock() {
+        let yaw_expected = 0.75;
+        let r_z = SO3F64::exp(Vec3F64::new(0.0, 0.0, yaw_expected)).matrix();
+
+        for pitch in [FRAC_PI_2, -FRAC_PI_2] {
+            let r_y = SO3F64::exp(Vec3F64::new(0.0, pitch, 0.0)).matrix();
+            let mut r_wc = r_z * r_y;
+            r_wc.x_axis.x = 1e-17;
+            r_wc.x_axis.y = -2e-17;
+            let pose = Pose3d::new(r_wc.transpose(), Vec3F64::ZERO);
+            assert!((pose.yaw() - yaw_expected).abs() < 1e-12);
+        }
+
+        // Non-zero roll at gimbal lock canonicalizes roll to 0: yaw - roll at +pi/2, yaw + roll at -pi/2.
+        let roll = 0.4;
+        let r_x = SO3F64::exp(Vec3F64::new(roll, 0.0, 0.0)).matrix();
+        for (pitch, expected) in [
+            (FRAC_PI_2, yaw_expected - roll),
+            (-FRAC_PI_2, yaw_expected + roll),
+        ] {
+            let r_y = SO3F64::exp(Vec3F64::new(0.0, pitch, 0.0)).matrix();
+            let r_wc = r_z * r_y * r_x;
+            let pose = Pose3d::new(r_wc.transpose(), Vec3F64::ZERO);
+            assert!((pose.yaw() - expected).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_planar_projection() {
+        let r_cw_roll = SO3F64::exp(Vec3F64::new(0.3, 0.0, 0.0)).matrix();
+        let center_roll = Vec3F64::new(1.0, 2.0, 5.0);
+        let pose_roll = Pose3d::new(r_cw_roll, -(r_cw_roll * center_roll));
+        let planar_roll = pose_roll.planar();
+        let c_roll_planar = planar_roll.inverse().translation;
+        assert!((c_roll_planar - Vec3F64::new(1.0, 2.0, 0.0)).length() < 1e-14);
+        assert!((planar_roll.rotation.determinant() - 1.0).abs() < 1e-14);
+
+        for yaw in [0.9, -2.1, 0.7, FRAC_PI_2] {
+            let r_z = SO3F64::exp(Vec3F64::new(0.0, 0.0, yaw)).matrix();
+            let r_y = SO3F64::exp(Vec3F64::new(0.0, 0.25, 0.0)).matrix();
+            let r_x = SO3F64::exp(Vec3F64::new(-0.35, 0.0, 0.0)).matrix();
+            let r_wc = r_z * r_y * r_x;
+            let center = Vec3F64::new(10.0, -20.0, 30.0);
+            let pose = Pose3d::new(r_wc, center).inverse();
+            let planar = pose.planar();
+
+            let c_planar = planar.inverse().translation;
+            assert!((c_planar.x - center.x).abs() < 1e-13);
+            assert!((c_planar.y - center.y).abs() < 1e-13);
+            assert!(c_planar.z.abs() < 1e-14);
+
+            assert!((planar.yaw() - pose.yaw()).abs() < 1e-14);
+
+            let r = planar.rotation;
+            assert_eq!(r.x_axis.z, 0.0);
+            assert_eq!(r.y_axis.z, 0.0);
+            assert_eq!(r.z_axis.x, 0.0);
+            assert_eq!(r.z_axis.y, 0.0);
+            assert_eq!(r.z_axis.z, 1.0);
+            assert!(planar.rotation_defect() < 1e-14);
+
+            let idempotent = planar.planar();
+            assert!((idempotent.translation - planar.translation).length() < 1e-14);
+            for (a, b) in idempotent
+                .rotation
+                .to_cols_array()
+                .iter()
+                .zip(planar.rotation.to_cols_array())
+            {
+                assert!((a - b).abs() < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn test_planar_gimbal_lock() {
+        let yaw_expected = 0.75;
+        let center = Vec3F64::new(1.0, 2.0, 5.0);
+        for pitch in [FRAC_PI_2, -FRAC_PI_2] {
+            let r_wc = SO3F64::exp(Vec3F64::new(0.0, 0.0, yaw_expected)).matrix()
+                * SO3F64::exp(Vec3F64::new(0.0, pitch, 0.0)).matrix();
+            let pose = Pose3d::new(r_wc, center).inverse();
+
+            let planar = pose.planar();
+            assert!((planar.yaw() - yaw_expected).abs() < 1e-12);
+            assert!((planar.inverse().translation - Vec3F64::new(1.0, 2.0, 0.0)).length() < 1e-12);
+        }
+
+        let zero_rot = Pose3d::new(Mat3F64::ZERO, Vec3F64::new(1.0, 2.0, 5.0)).planar();
+        assert_eq!(zero_rot.rotation, Mat3F64::IDENTITY);
+        assert_eq!(zero_rot.translation, Vec3F64::ZERO);
     }
 }
