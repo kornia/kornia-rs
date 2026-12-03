@@ -2,11 +2,14 @@
 //!
 //! The optional OpenCV cases time the image-to-tracks API. Cached timings
 //! reuse already-built image pyramids and gradients in the Kornia cases.
+//! The level-0 border case times sampling across the top and bottom edges.
+//! Translation runs parallel to those edges to keep the current clamped samples
+//! consistent across frames. Border-mode accuracy needs motion across an edge.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use kornia_image::{Image, ImageSize};
 use kornia_imgproc::optical_flow_pyr_lk::{
     build_lk_precomputed, calc_optical_flow_pyr_lk, calc_optical_flow_pyr_lk_u8,
-    calc_optical_flow_pyr_lk_with_precomputed, LkPyramidU8, PyrLKParams,
+    calc_optical_flow_pyr_lk_with_precomputed, LkPyramidU8, PyrLKParams, PyrLKPrecomputed,
 };
 use std::hint::black_box;
 
@@ -52,7 +55,7 @@ const CASES: [Case; 4] = [
         shift: SUBPIXEL,
     },
     Case {
-        name: "vga_border",
+        name: "vga_border_parallel",
         dims: [640, 480],
         count: 200,
         level: 0,
@@ -133,7 +136,7 @@ fn check_tracks(
         .iter()
         .zip(endpoints)
         .zip(status)
-        .filter(|((&[x, y], &[u, v]), &s)| {
+        .filter(|&((&[x, y], &[u, v]), &s)| {
             s == 1 && (u - x - case.shift[0]).hypot(v - y - case.shift[1]) <= 0.1
         })
         .count();
@@ -164,6 +167,7 @@ fn bench_optical_flow(c: &mut Criterion) {
         };
         // Approximate eigenvalue scaling for normalized, unscaled-image f32
         // Scharr vs u8 Scharr with the fixed-point tensor scaled by 2^-20.
+        // The unscaled default threshold would reject a few tracks in the f32 fixtures.
         const FIXED_TO_FLOAT_EIGEN_SCALE: f32 = (32.0 * 255.0) * (32.0 * 255.0) / 1_048_576.0;
         let float_params = PyrLKParams {
             min_eigen_threshold: fixed_params.min_eigen_threshold / FIXED_TO_FLOAT_EIGEN_SCALE,
@@ -177,21 +181,18 @@ fn bench_optical_flow(c: &mut Criterion) {
             };
             (make(&u1, true), make(&u2, false))
         };
-        let solve_float = |precomputed| {
-            calc_optical_flow_pyr_lk_with_precomputed(
-                precomputed,
-                black_box(&points),
-                None,
-                &float_params,
-            )
-            .expect("f32 cached LK")
+        let solve_float = |precomputed: &PyrLKPrecomputed,
+                           points: &[[f32; 2]],
+                           params: &PyrLKParams| {
+            calc_optical_flow_pyr_lk_with_precomputed(precomputed, black_box(points), None, params)
+                .expect("f32 cached LK")
         };
         let solve_fixed = |(prev, next): &(LkPyramidU8, LkPyramidU8)| {
             calc_optical_flow_pyr_lk_u8(prev, next, black_box(&points), None, &fixed_params)
                 .expect("u8 cached LK")
         };
         let (f, u) = (build_float(), build_fixed());
-        let f_out = solve_float(&f);
+        let f_out = solve_float(&f, &points, &float_params);
         let u_out = solve_fixed(&u);
         check_tracks(case, "f32", &points, &f_out.next_pts, &f_out.status);
         check_tracks(case, "u8", &points, &u_out.next_pts, &u_out.status);
@@ -206,7 +207,7 @@ fn bench_optical_flow(c: &mut Criterion) {
             })
         });
         group.bench_function(BenchmarkId::new("f32_cached", case.name), |b| {
-            b.iter(|| black_box(solve_float(&f)))
+            b.iter(|| black_box(solve_float(&f, &points, &float_params)))
         });
         group.bench_function(BenchmarkId::new("u8_end_to_end", case.name), |b| {
             b.iter(|| black_box(solve_fixed(&build_fixed())))
@@ -222,6 +223,39 @@ fn bench_optical_flow(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("u8_prepare_pair", case.name), |b| {
             b.iter(|| black_box(build_fixed()))
         });
+
+        // The existing 200-point, level-3 VGA subpixel arm anchors both sweeps.
+        if case.name == "vga_subpixel" {
+            for count in [50, 100, 500] {
+                let sweep_case = Case { count, ..case };
+                let points = feature_points(sweep_case);
+                let out = solve_float(&f, &points, &float_params);
+                let label = format!("{}/points_{count}", case.name);
+                check_tracks(sweep_case, &label, &points, &out.next_pts, &out.status);
+
+                group.throughput(Throughput::Elements(points.len() as u64));
+                group.bench_function(BenchmarkId::new("f32_cached", label), |b| {
+                    b.iter(|| black_box(solve_float(&f, &points, &float_params)))
+                });
+            }
+
+            // Keep the level-3 point grid so only the number of pyramid levels changes.
+            for level in 0..case.level {
+                let precomputed = build_lk_precomputed(&f1, &f2, level).expect("f32 pyramid");
+                let params = PyrLKParams {
+                    max_level: level,
+                    ..float_params.clone()
+                };
+                let out = solve_float(&precomputed, &points, &params);
+                let label = format!("{}/max_level_{level}", case.name);
+                check_tracks(case, &label, &points, &out.next_pts, &out.status);
+
+                group.throughput(Throughput::Elements(points.len() as u64));
+                group.bench_function(BenchmarkId::new("f32_cached", label), |b| {
+                    b.iter(|| black_box(solve_float(&precomputed, &points, &params)))
+                });
+            }
+        }
 
         #[cfg(feature = "opencv_bench")]
         {
