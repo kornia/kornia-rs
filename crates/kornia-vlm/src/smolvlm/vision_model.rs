@@ -29,14 +29,17 @@ fn build_attention_mask(patch_attention_masks: &Tensor, dtype: DType) -> Result<
     let (batch, num_patches) = patch_attention_masks.dims2()?;
 
     // batch, head_dim, subpatches, subpatches
-    let expanded_masks = patch_attention_masks
-        .unsqueeze(1)?
-        .unsqueeze(1)?
-        .expand(&[batch, 1, num_patches, num_patches])?;
+    let expanded_masks = patch_attention_masks.unsqueeze(1)?.unsqueeze(1)?.expand(&[
+        batch,
+        1,
+        num_patches,
+        num_patches,
+    ])?;
 
     let inverted_mask = Tensor::ones_like(&expanded_masks)?.sub(&expanded_masks)?;
     // -inf is representable in F32 and BF16 (the only dtypes this is built in)
-    let neg_infs = Tensor::full(f32::NEG_INFINITY, inverted_mask.shape(), device)?.to_dtype(dtype)?;
+    let neg_infs =
+        Tensor::full(f32::NEG_INFINITY, inverted_mask.shape(), device)?.to_dtype(dtype)?;
     let zeros = Tensor::zeros(inverted_mask.shape(), dtype, device)?;
     inverted_mask.where_cond(&neg_infs, &zeros)
 }
