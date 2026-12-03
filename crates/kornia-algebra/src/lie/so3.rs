@@ -1381,6 +1381,17 @@ mod tests {
     }
 
     #[test]
+    fn angle_known_quaternion_returns_pi_over_two() {
+        let half_sqrt_two = std::f32::consts::FRAC_1_SQRT_2;
+
+        let rot = SO3F32 {
+            q: QuatF32::from_xyzw(0.0, 0.0, half_sqrt_two, half_sqrt_two),
+        };
+
+        assert!((rot.angle() - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    }
+
+    #[test]
     fn angle_scale_invariance() {
         let axis = Vec3AF32::new(1.0, 2.0, -1.0).normalize();
         let rot_unit = SO3F32::exp(axis * 0.75);
