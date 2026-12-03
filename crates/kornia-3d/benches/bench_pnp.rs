@@ -2,7 +2,7 @@
 //! (`pnp_ransac`) scenes; a case where the solver fails on any scene is skipped, so no error path
 //! is timed.
 //!
-//! `cargo bench -p kornia-3d --bench bench_pnp`
+//! `cargo bench -p kornia-3d --features testing --bench bench_pnp`
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::pnp::{
