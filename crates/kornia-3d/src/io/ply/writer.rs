@@ -1,11 +1,12 @@
 //! PLY writers for [`PointCloud`] and [`TriangleMesh`], following the PLY format
 //! (<https://paulbourke.net/dataformats/ply/>).
 //!
-//! Writes `x, y, z` as `f32`, `red, green, blue` as `u8`, and `nx, ny, nz`
-//! as `f32`, in that order. Colors and normals are optional; the header
-//! declares only the properties that are present. [`read_ply`](super::read_ply)
-//! reads every combination back, and the full 27-byte layout also round-trips
-//! through [`read_ply_binary`](super::read_ply_binary) with
+//! The point-cloud writers emit `x, y, z` as `f32`, then optional
+//! `red, green, blue` as `u8`, then optional `nx, ny, nz` as `f32`.
+//! Colors and normals are optional; the header declares only the properties
+//! that are present. [`read_ply`](super::read_ply) reads every combination
+//! back, and the full 27-byte layout also round-trips through
+//! [`read_ply_binary`](super::read_ply_binary) with
 //! [`PlyType::XYZRgbNormals`](super::PlyType).
 //!
 //! Coordinates and normals are narrowed from the cloud's `f64` to the `f32`
@@ -15,12 +16,13 @@
 //! written unchanged; no conversion is applied.
 //!
 //! [`write_ply_mesh`] writes a binary little-endian triangle mesh with
-//! optional normals and colors and a face list.
+//! optional normals (before colors) and a face list.
 
 use std::fs::File;
 use std::io::{BufWriter, Error, ErrorKind, Write};
 use std::path::Path;
 
+use super::parser::Format;
 use super::PlyError;
 use crate::mesh::TriangleMesh;
 use crate::pointcloud::filter::attribute_length_mismatch;
@@ -117,15 +119,6 @@ pub fn write_ply_mesh(path: impl AsRef<Path>, mesh: &TriangleMesh) -> Result<(),
     }
     w.flush()?;
     Ok(())
-}
-
-/// On-disk PLY encoding.
-#[derive(Debug, Clone, Copy)]
-enum Format {
-    /// Space-separated ASCII rows.
-    Ascii,
-    /// Fixed-width little-endian records.
-    BinaryLittleEndian,
 }
 
 impl Format {

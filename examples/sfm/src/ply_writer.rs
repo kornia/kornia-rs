@@ -332,6 +332,28 @@ mod tests {
     use kornia_image::ImageSize;
     use tempfile::tempdir;
 
+    /// Distinct solid colour per camera, so a vertex's colour identifies its view.
+    const PALETTE: [[u8; 3]; 3] = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+
+    fn palette_frames() -> Vec<Image<u8, 3>> {
+        (0..test_util::N_FRAMES)
+            .map(|i| {
+                let mut frame = Image::<u8, 3>::from_size_val(
+                    ImageSize {
+                        width: 640,
+                        height: 480,
+                    },
+                    0,
+                )
+                .unwrap();
+                for px in frame.as_slice_mut().chunks_exact_mut(3) {
+                    px.copy_from_slice(&PALETTE[i]);
+                }
+                frame
+            })
+            .collect()
+    }
+
     #[test]
     fn sample_color_reads_pixel() {
         let mut frame = Image::<u8, 3>::from_size_val(
@@ -463,23 +485,7 @@ mod tests {
         // vertex identifies which observation (and therefore which track id /
         // surviving-observation lookup) it came from. Uniform frames would let
         // a broken mapping pass.
-        let palette = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255]];
-        let frames: Vec<Image<u8, 3>> = (0..test_util::N_FRAMES)
-            .map(|i| {
-                let mut frame = Image::<u8, 3>::from_size_val(
-                    ImageSize {
-                        width: 640,
-                        height: 480,
-                    },
-                    0,
-                )
-                .unwrap();
-                for px in frame.as_slice_mut().chunks_exact_mut(3) {
-                    px.copy_from_slice(&palette[i]);
-                }
-                frame
-            })
-            .collect();
+        let frames = palette_frames();
 
         let observation_colors = sample_observation_colors(&tracks, &frames);
         let cloud = build_point_cloud(&recon, &observation_colors);
@@ -507,7 +513,7 @@ mod tests {
             }
             if let Some(view) = best {
                 assert_eq!(
-                    colors[pi], palette[view],
+                    colors[pi], PALETTE[view],
                     "vertex {pi} must take its head-on observer's colour"
                 );
             }
@@ -531,8 +537,12 @@ mod tests {
         let expected = recon.points.len() - 1;
         recon.points[0].position = Vec3F64::new(f64::NAN, 0.0, 0.0);
 
-        let cloud = build_point_cloud(&recon, &sample_observation_colors(&tracks, &[]));
+        let frames = palette_frames();
+        let observation_colors = sample_observation_colors(&tracks, &frames);
+        let cloud = build_point_cloud(&recon, &observation_colors);
         assert_eq!(cloud.len(), expected);
+        let colors = cloud.colors().expect("SfM clouds are coloured");
+        let normals = cloud.normals().expect("SfM clouds have normals");
         assert!(cloud
             .points()
             .iter()
@@ -540,11 +550,33 @@ mod tests {
         for (index, point) in cloud.points().iter().enumerate() {
             assert_eq!(*point, recon.points[index + 1].position.to_array());
         }
-        assert!(cloud
-            .normals()
-            .unwrap()
-            .iter()
-            .all(|n| n.iter().all(|c| c.is_finite())));
+        assert!(normals.iter().all(|n| n.iter().all(|c| c.is_finite())));
+
+        // The drop must keep colours aligned: each surviving vertex still takes
+        // the colour of its head-on observer in the original reconstruction.
+        for ci in 0..cloud.len() {
+            let pi = ci + 1;
+            let p = recon.points[pi].position;
+            let normal = Vec3F64::new(normals[ci][0], normals[ci][1], normals[ci][2]);
+            let mut best: Option<usize> = None;
+            let mut best_score = f64::NEG_INFINITY;
+            for obs in recon.observations.iter().filter(|o| o.point == pi) {
+                let Some(centre) = view_centre(&recon.views, obs.view) else {
+                    continue;
+                };
+                let score = normal.dot((centre - p).normalize()).abs();
+                if score > best_score {
+                    best_score = score;
+                    best = Some(obs.view);
+                }
+            }
+            if let Some(view) = best {
+                assert_eq!(
+                    colors[ci], PALETTE[view],
+                    "vertex {ci} must keep its head-on observer's colour after the drop"
+                );
+            }
+        }
     }
 
     #[test]
