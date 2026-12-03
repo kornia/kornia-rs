@@ -4,7 +4,6 @@ use std::path::Path;
 use super::{properties::PlyType, PlyError, PlyPropertyTrait};
 use crate::pointcloud::PointCloud;
 
-/// Largest vertex count a header may declare.
 /// Initial per-attribute capacity, capped so a header cannot request gigabytes
 /// before any data is read. The vectors grow as records arrive.
 const INITIAL_CAPACITY: usize = 1 << 20;
@@ -1182,7 +1181,6 @@ mod tests {
         assert_eq!(initial_capacity(0), 0);
         assert_eq!(initial_capacity(10), 10);
         assert_eq!(initial_capacity(usize::MAX), INITIAL_CAPACITY);
-        assert_eq!(initial_capacity(usize::MAX), INITIAL_CAPACITY);
     }
 
     #[test]
@@ -1442,39 +1440,46 @@ mod tests {
             (
                 "no_magic",
                 "not_ply\nformat ascii 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+                "expected 'ply' magic",
             ),
             (
                 "no_format",
                 "ply\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+                "element before format line",
             ),
             (
                 "format_after_element",
                 "ply\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nformat ascii 1.0\nend_header\n".to_owned(),
+                "element before format line",
             ),
             (
                 "duplicate_format",
                 "ply\nformat ascii 1.0\nformat ascii 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+                "duplicate or misplaced format line",
             ),
             (
                 "duplicate_vertex",
                 "ply\nformat ascii 1.0\nelement vertex 0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+                "duplicate vertex element",
             ),
             (
                 "unknown_keyword",
                 "ply\nformat ascii 1.0\nbogus\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+                "unknown header keyword",
             ),
             (
                 "missing_end_header",
                 "ply\nformat ascii 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\n".to_owned(),
+                "missing end_header",
             ),
         ];
 
-        for (name, contents) in cases {
+        for (name, contents, reason) in cases {
             let path = dir.path().join(format!("{name}.ply"));
             std::fs::write(&path, contents)?;
             let result = read_ply(&path);
             assert!(
-                matches!(result, Err(PlyError::MalformedHeader(_))),
+                matches!(result, Err(PlyError::MalformedHeader(got)) if got == reason),
                 "{name}: got {result:?}"
             );
         }
@@ -1490,7 +1495,12 @@ mod tests {
         std::fs::write(&path, header)?;
         let result = read_ply(&path);
         assert!(
-            matches!(result, Err(PlyError::MalformedHeader(_))),
+            matches!(
+                result,
+                Err(PlyError::MalformedHeader(
+                    "vertex record exceeds 4096 bytes"
+                ))
+            ),
             "wide record: got {result:?}"
         );
         Ok(())
@@ -1535,6 +1545,46 @@ mod tests {
         assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
         assert_eq!(cloud.colors().unwrap(), &vec![[10, 20, 30]]);
         assert_eq!(cloud.normals().unwrap(), &vec![[0.0, 0.0, 1.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_binary_accepts_a_long_header_line() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("long_header.ply");
+        let comment = "a".repeat(MAX_HEADER_LINE);
+        let mut bytes = format!(
+            "ply\nformat binary_little_endian 1.0\ncomment {comment}\nelement vertex 1\n\
+             property float x\nproperty float y\nproperty float z\n\
+             property uchar red\nproperty uchar green\nproperty uchar blue\n\
+             property float nx\nproperty float ny\nproperty float nz\nend_header\n"
+        )
+        .into_bytes();
+        bytes.extend_from_slice(&layout_values(true, true));
+        std::fs::write(&path, bytes)?;
+
+        let cloud = read_ply_binary(&path, PlyType::XYZRgbNormals)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_binary_returns_io_for_invalid_utf8_header() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("invalid_utf8.ply");
+        let mut bytes = b"ply\nformat binary_little_endian 1.0\ncomment ".to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(
+            b"\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\n\
+              property uchar red\nproperty uchar green\nproperty uchar blue\n\
+              property float nx\nproperty float ny\nproperty float nz\nend_header\n",
+        );
+        bytes.extend_from_slice(&layout_values(true, true));
+        std::fs::write(&path, bytes)?;
+
+        let result = read_ply_binary(&path, PlyType::XYZRgbNormals);
+        assert!(matches!(result, Err(PlyError::Io(_))), "got {result:?}");
         Ok(())
     }
 }
