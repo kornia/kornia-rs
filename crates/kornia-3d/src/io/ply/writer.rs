@@ -820,6 +820,10 @@ mod tests {
         let bad = PointCloud::new(vec![[0.0, 0.0, 0.0]], Some(Vec::new()), None);
         assert!(write_ply_binary(&path, &bad).is_err());
         assert_eq!(std::fs::read(&path)?, before);
+
+        let non_finite = PointCloud::new(vec![[f64::NAN, 0.0, 0.0]], None, None);
+        assert!(write_ply_binary(&path, &non_finite).is_err());
+        assert_eq!(std::fs::read(&path)?, before);
         Ok(())
     }
 

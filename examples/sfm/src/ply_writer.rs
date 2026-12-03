@@ -537,6 +537,14 @@ mod tests {
             .points()
             .iter()
             .all(|p| p.iter().all(|c| c.is_finite())));
+        for (index, point) in cloud.points().iter().enumerate() {
+            assert_eq!(*point, recon.points[index + 1].position.to_array());
+        }
+        assert!(cloud
+            .normals()
+            .unwrap()
+            .iter()
+            .all(|n| n.iter().all(|c| c.is_finite())));
     }
 
     #[test]
