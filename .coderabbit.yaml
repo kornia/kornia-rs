@@ -217,11 +217,10 @@ knowledge_base:
   web_search: { enabled: false }  # answers come from the repo and its guidelines
   code_guidelines:
     enabled: true
-    # AGENTS.md and .github/copilot-instructions.md are picked up by default.
+    # Read by default, so not listed: AGENTS.md, CLAUDE.md, .github/copilot-instructions.md
+    # and every root Agent Skill (.claude/skills/<name>/SKILL.md, all of them).
     filePatterns:
       - "CONTRIBUTING.md"
       - "AI_POLICY.md"
       - "best_practices.md"
       - "crates/kornia-imgproc/SIMD.md"
-      - ".claude/skills/kornia-code-review/SKILL.md"
-      - ".claude/skills/kornia-coding-style/SKILL.md"
