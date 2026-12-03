@@ -4,9 +4,8 @@ on:
   push:
     branches:
       - main
-  pull_request:
-    branches:
-      - main
+  # Pull requests run this through ci.yml, whose ci-ok job gates merges.
+  workflow_call:
 
 permissions:
   contents: read
@@ -38,7 +37,8 @@ jobs:
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
+          environments: dev
 
       - name: Check TOML formatting
         run: pixi run -e dev toml-fmt-check

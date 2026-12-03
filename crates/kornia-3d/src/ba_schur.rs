@@ -1460,14 +1460,14 @@ fn bundle_adjust_schur_impl(
     let mut alpha = 1.0_f32;
 
     // Validate prior slice length matches poses.
-    if let Some(pp) = pose_priors {
-        if pp.len() != poses.len() {
-            return Err(SchurBaError::Ba(BaError::InvalidInput(format!(
-                "pose_priors length {} != poses length {}",
-                pp.len(),
-                poses.len()
-            ))));
-        }
+    if let Some(pp) = pose_priors
+        && pp.len() != poses.len()
+    {
+        return Err(SchurBaError::Ba(BaError::InvalidInput(format!(
+            "pose_priors length {} != poses length {}",
+            pp.len(),
+            poses.len()
+        ))));
     }
     let p_total = poses.len();
     let n_total = points.len();
@@ -1750,10 +1750,10 @@ fn bundle_adjust_schur_impl(
                     // `w` is the IRLS weight already applied to this observation's Jacobian, and a
                     // cheirality-clamped z is excluded outright: its r² is an artefact of MIN_Z,
                     // not a measurement of the lens.
-                    if w > K1_BOUND_MIN_WEIGHT {
-                        if let Some(r2) = normalised_r2(pose, point) {
-                            r2_max = r2_max.max(r2);
-                        }
+                    if w > K1_BOUND_MIN_WEIGHT
+                        && let Some(r2) = normalised_r2(pose, point)
+                    {
+                        r2_max = r2_max.max(r2);
                     }
                 }
             }
@@ -6065,79 +6065,73 @@ mod tests {
 
     /// T4's behavioural twin, and the sharpest test of the accept/reject hazard.
     ///
-    /// The distorted scene with the geometry at GT and only `k1` free to move: the points can
-    /// absorb almost nothing, so `k1` is the ONLY parameter that meaningfully reduces cost.
+    /// The distorted scene with the geometry at GT and only the intrinsics free to move: the points
+    /// can absorb almost nothing, so the intrinsics are the ONLY parameters that meaningfully reduce
+    /// cost.
     ///
-    /// With a trial pass evaluated at the OLD intrinsics, `new_cost` is scored at `k1 = 0` with
+    /// With a trial pass evaluated at the OLD intrinsics, `new_cost` is scored at the seed with
     /// only a negligible point step, so `new_cost ≈ cost`, LM rejects every step, λ escalates to
     /// 1e10, the loop breaks, and the solver returns its seed with `Ok` — `final_cost` stuck at the
-    /// first iteration's value and `k1` still 0. Every assertion below then fails.
+    /// first iteration's value and the intrinsics unmoved.
     ///
-    /// Run at a wrong focal too: `α` enters the model linearly and `k1` does not, so only one of
-    /// the two would survive a partial fix.
+    /// Run with a wrong focal AND `k1` free. Measured by scoring the trial pass at stale
+    /// intrinsics: a stale focal fails this test and `focal_scale_recovers_a_wrong_seed`, as it
+    /// failed all three cases this test used to run; a stale `k1` alone fails none of them, then or
+    /// now, so that half of the hazard is not pinned by any test.
     #[test]
     fn trial_cost_is_evaluated_at_the_trial_intrinsics() {
         let gt = test_camera();
-        for (k1_gt, seed_fx, refine_focal, refine_k1) in [
-            (-0.15_f64, 500.0_f64, false, true),
-            (0.0, 575.0, true, false),
-            (-0.15, 575.0, true, true),
-        ] {
-            let (poses_gt, points_gt, obs) = intrinsics_only_scene(&gt, k1_gt, 10, 2);
-            let seed_cam = PinholeCamera {
-                fx: seed_fx,
-                fy: seed_fx,
-                ..gt.clone()
-            };
-            let params = BaParams {
-                max_iterations: 40,
-                refine_focal,
-                refine_k1,
+        let (k1_gt, seed_fx) = (-0.15_f64, 575.0_f64);
+        let (poses_gt, points_gt, obs) = intrinsics_only_scene(&gt, k1_gt, 10, 2);
+        let seed_cam = PinholeCamera {
+            fx: seed_fx,
+            fy: seed_fx,
+            ..gt.clone()
+        };
+        let params = BaParams {
+            max_iterations: 40,
+            refine_focal: true,
+            refine_k1: true,
+            ..BaParams::default()
+        };
+        // Cost at the seed, with nothing free — the value a stale trial pass would return.
+        let seed_cost = bundle_adjust_schur(
+            &poses_gt,
+            &points_gt,
+            &obs,
+            &seed_cam,
+            &BaParams {
+                max_iterations: 1,
                 ..BaParams::default()
-            };
-            // Cost at the seed, with nothing free — the value a stale trial pass would return.
-            let seed_cost = bundle_adjust_schur(
-                &poses_gt,
-                &points_gt,
-                &obs,
-                &seed_cam,
-                &BaParams {
-                    max_iterations: 1,
-                    ..BaParams::default()
-                },
-            )
-            .unwrap()
-            .final_cost;
+            },
+        )
+        .unwrap()
+        .final_cost;
 
-            let res = bundle_adjust_schur(&poses_gt, &points_gt, &obs, &seed_cam, &params).unwrap();
-            let fitted = res.camera.clone().unwrap();
-            assert!(
-                res.iterations >= 2,
-                "k1_gt={k1_gt} fx={seed_fx}: solver stopped after {} iterations — every step was \
-                 rejected, the signature of a trial cost scored at stale intrinsics",
-                res.iterations
-            );
-            assert!(
-                res.final_cost < 0.01 * seed_cost,
-                "k1_gt={k1_gt} fx={seed_fx}: final cost {} against a seed cost of {seed_cost}",
-                res.final_cost
-            );
-            if refine_k1 {
-                assert!(
-                    (fitted.k1 - k1_gt).abs() < 0.02,
-                    "k1 did not move to {k1_gt}: got {}",
-                    fitted.k1
-                );
-            }
-            if refine_focal {
-                assert!(
-                    (fitted.fx - gt.fx).abs() < 0.01 * gt.fx,
-                    "focal did not move to {}: got {}",
-                    gt.fx,
-                    fitted.fx
-                );
-            }
-        }
+        let res = bundle_adjust_schur(&poses_gt, &points_gt, &obs, &seed_cam, &params).unwrap();
+        let fitted = res.camera.clone().unwrap();
+        assert!(
+            res.iterations >= 2,
+            "solver stopped after {} iterations — every step was rejected, the signature of a \
+             trial cost scored at stale intrinsics",
+            res.iterations
+        );
+        assert!(
+            res.final_cost < 0.01 * seed_cost,
+            "final cost {} against a seed cost of {seed_cost}",
+            res.final_cost
+        );
+        assert!(
+            (fitted.k1 - k1_gt).abs() < 0.02,
+            "k1 did not move to {k1_gt}: got {}",
+            fitted.k1
+        );
+        assert!(
+            (fitted.fx - gt.fx).abs() < 0.01 * gt.fx,
+            "focal did not move to {}: got {}",
+            gt.fx,
+            fitted.fx
+        );
     }
 
     /// T5: the bordered elimination, against a dense Cholesky on the whole `(6P + q)` system.

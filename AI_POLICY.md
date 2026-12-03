@@ -1,53 +1,70 @@
-# 🤖 Kornia-rs AI & Authorship Policy
+# AI policy
 
-**Version:** 1.0
-**Enforcement:** Strict
-**Applicability:** All Pull Requests (Human & Bot)
+Canonical source: https://github.com/kornia/.github/blob/main/AI_POLICY.md. kornia-rs and
+kornia-slam carry an identical copy, checked in CI; change the canonical file, not a copy.
+kornia/kornia keeps its own shorter AI_POLICY.md with the same hard rules. A repository's
+CONTRIBUTING.md adds technical rules for every pull request; it does not relax this policy.
 
-## 1. Core Philosophy
+AI tools are welcome in Kornia, and maintainers use them too. This policy is about who answers
+for the work, not about how much AI was used. There are no approved or forbidden amounts.
 
-Kornia-rs accepts AI-assisted code (e.g., using Copilot, Cursors-AI, etc.), but strictly rejects AI-generated contributions where the submitter acts merely as a proxy. The submitter is the **Sole Responsible Author** for every line of code, comment, and design decision.
+## 1. A human answers for every contribution
 
-## 2. The 3 Laws of Contribution
+- Every pull request, issue, comment and review has a human submitter. The submitter has read every
+  changed line, ran the checks they report, and can explain the change and answer review questions
+  themselves, without relaying them to a tool.
+- "The AI wrote it" or "it works" is not an answer to a review question.
+- You certify that you may submit the result under the repository licence. Do not put private or
+  confidential material in prompts.
 
-### Law 1: Proof of Verification
+## 2. Disclose how AI helped
 
-AI tools frequently write code that looks correct but fails execution. Therefore, "vibe checks" are insufficient.
+- Fill in the AI disclosure in the pull request template: agent and version, model, and what the
+  human did (diagnosis, design, edits, review, testing). Write `none` if no AI was used. If you only
+  asked for the task, say so.
+- Commits with AI-written content carry `Assisted-by: <agent>:<model>`, for example
+  `Assisted-by: Claude Code:claude-opus-5-5`. A `Co-Authored-By: <AI> <noreply@...>` trailer that
+  the tool adds is also accepted; you do not need both. Never add `Signed-off-by` for an AI.
+- Text that an agent posts for you (pull request body, issue, comment, review) ends with
+  `Posted on behalf of @<github-handle> by <Agent> (<model>).`
+- Reviewers judge the change, not its origin. Do not speculate about AI use. Concealed AI use is a
+  Code of Conduct matter.
 
-**Requirement:** Every PR introducing functional changes must include a pasted snippet of the local test logs (e.g., `pixi run rust-test` or `cargo test`), especially for first time contributors.
+## 3. Agents
 
-**Failure Condition:** If a PR lacks execution proof and contains complex logic, it will be flagged as **Unverified**.
+- An agent opens a pull request, issue or comment only when a named human started that task and is
+  the submitter. Unattended agents do not post in Kornia repositories. The exception is bots that
+  maintainers configure on a labelled account (CI, labelling, automated review).
+- The `agent-ready` label means an agent may implement the issue. The human submitter still
+  verifies, explains and answers for the result (section 1). Labels are managed per repository.
+- AI review (Copilot, CodeRabbit, review skills) is advisory. A merge needs approval from a human
+  maintainer.
+- Maintainers follow the same rules, including disclosure, when they run agents. A maintainer who
+  ran an agent may approve and admin-merge that pull request alone, provided the disclosure is
+  filled in.
 
-**Requirement:** Every PR links a [GitHub issue](https://github.com/kornia/kornia-rs/issues) that it implements, opened before implementation (a [Discord](https://discord.gg/HfnywwpBnD) discussion can lead to one, but does not replace it).
+## 4. Issues and bug reports
 
-**Requirement:** Implementations must be based on an existing library reference (e.g., Rust crates from crates.io, OpenCV, existing Rust CV libraries, etc.) that must be provided in the PR description for verification. This reference serves as proof that the implementation follows established algorithms and is not hallucinated.
+- Report a bug only after a human reproduced it. Include a minimal reproducer that runs on current
+  `main` and its actual output. Do not file unverified findings from an AI tool. Security reports
+  follow SECURITY.md.
+- Keep issues short. Summarise AI output; do not paste it.
 
-### Law 2: The Hallucination & Redundancy Ban
+## 5. `good first issue` is for people
 
-AI models often hallucinate comments or reinvent existing utilities.
+- Do not use AI tools to solve issues labelled `good first issue`. They exist so new contributors
+  learn the codebase. An issue never carries both `good first issue` and `agent-ready`.
 
-**Requirement:** You must use existing `kornia-rs` utilities and never reinvent the wheel, except for when the utility is not available.
+## 6. Claim before you work
 
-**Failure Condition:** Creating new helper functions when a `kornia-rs` equivalent exists is grounds for immediate rejection.
+- Check the assignees, recent comments and linked pull requests first. Claim with a comment
+  ("taking this" and a one-line plan); assign yourself if you can.
+- Open a draft pull request that links the issue (`Closes #N`) within 7 days, or the claim lapses
+  and anyone may take the issue after saying so.
+- One claim per issue. Your agents count as you. Do not run several agents on one issue unless a
+  maintainer asks for a comparison.
 
-**Failure Condition:** "Ghost Comments" (comments explaining logic that was deleted or doesn't exist) will result in a request for a full manual rewrite. Redundant comments are not allowed. Example: "This function returns the input image".
+## 7. Consequences
 
-**Failure Condition:** Using `unwrap()` or `expect()` in library code (outside of tests or where explicitly documented) violates Rust best practices and will be rejected. Use `Result<T, E>` with proper error handling.
-
-### Law 3: The "Explain It" Standard
-
-**Requirement:** If asked, you must be able to derive the math or explain the logic of any function you submit.
-
-**Failure Condition:** Answering a review question with "That's what the AI outputted" or "I don't know, it works" leads to immediate closure.
-
-## 3. Instructions for Reviewers (human or AI)
-
-Review with the [`kornia-code-review`](.claude/skills/kornia-code-review/SKILL.md) skill: scope against the linked issue first, then copies, latency, benchmarks, correctness and the coding-style rules, each finding tagged measured or inferred.
-
-**Do not speculate about whether or how AI was used.** Disclosure belongs to the author, in the PR template. Judge the change: a hallucinated comment, a reinvented utility or an `unwrap()` in library code is a defect whoever wrote it, and poor code or a long, structured description is not evidence of AI use. Only demonstrable deception (verification that never ran, fabricated output) is grounds for closure.
-
-To check that the author understands the change, ask about specific lines (Law 3), rather than guessing at provenance.
-
-## 4. Additional Resources
-
-For comprehensive guidance on contributing to Kornia-rs, including development workflows, code quality standards, testing practices, and AI-assisted development best practices, see the [Best Practices section](CONTRIBUTING.md#best-practices) in `CONTRIBUTING.md`.
+- A contribution that breaks this policy may be closed without review. Fix it and reopen.
+- Repeated undisclosed or unexplained AI submissions lead to a block from Kornia repositories.

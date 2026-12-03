@@ -42,6 +42,8 @@ pub struct RansacConfig {
     /// When `Some`, the driver verifies a hypothesis by sequentially evaluating
     /// points against the SPRT threshold and stops as soon as the model is
     /// rejected, instead of scoring the full residual vector in one batch.
+    /// SPRT can also reject good models at low inlier ratios; see
+    /// [`super::SPRTConfig::epsilon`].
     pub sprt: Option<super::SPRTConfig>,
 }
 

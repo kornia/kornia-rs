@@ -212,3 +212,10 @@ cuda = [
   "kornia-tensor/cuda",
 ]
 opencv_bench = ["dep:opencv"]
+
+[lints.rust]
+# Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
+# `unsafe {}` block. Allowed to keep the edition 2021 meaning of the existing
+# `unsafe fn` bodies; giving each operation its own block and SAFETY comment
+# is a separate change (#1498).
+unsafe_op_in_unsafe_fn = "allow"

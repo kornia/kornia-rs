@@ -82,7 +82,7 @@ body:
     attributes:
       label: 📚 Library Reference
       description: |
-        What existing library or implementation is this feature based on? (Required per AI Policy)
+        What existing library or implementation is this feature based on? (Required, see CONTRIBUTING.md)
         Examples: OpenCV, existing Rust crates, academic papers, etc.
       placeholder: |
         Example: This feature is based on the implementation in OpenCV's cv::feature module.

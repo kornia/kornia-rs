@@ -19,10 +19,10 @@
    - Add at least: a tilted plane with a known normal (compare up to sign); noisy points with the normal checked against a reference; a tiny-scale and a large-scale (translated far from the origin) cloud; collinear and duplicate points; and a comparison against `nalgebra`'s `SymmetricEigen` or SVD.
    - The PR claims "numerical edge cases, covered by the unit tests". They aren't covered.
 
-4. **Reinvents existing utilities (AI_POLICY Law 2).** `kornia-3d` already depends on `nalgebra` and `faer`, and uses `.svd()` in `pose/triangulation.rs` and `pose/essential.rs`.
+4. **Reinvents existing utilities (CONTRIBUTING reuse requirement).** `kornia-3d` already depends on `nalgebra` and `faer`, and uses `.svd()` in `pose/triangulation.rs` and `pose/essential.rs`.
    - A hand-written Jacobi solver, `dot3`, `normalize3` and `centroid` are all new helpers that nalgebra already provides (`SymmetricEigen` on a `Matrix3`, or the SVD of the centered points).
    - "No new dependencies" is not a reason to avoid a dependency the crate already has. Either use it, or justify the custom solver with a benchmark or accuracy argument.
-   - Law 1 also requires a library reference in the description (OpenCV, PCL, nalgebra, ...). None is given.
+   - CONTRIBUTING also requires a library reference in the description (OpenCV, PCL, nalgebra, ...). None is given.
 
 **Should fix**
 
@@ -45,6 +45,6 @@
 
 **PR process**
 
-- The description says "`cargo test -p kornia-3d plane` passes" but pastes no log, which AI_POLICY Law 1 requires.
+- The description says "`cargo test -p kornia-3d plane` passes" but pastes no log, which the CONTRIBUTING proof-of-verification requirement asks for.
 - The Author walkthrough is a placeholder ("see description"). The "riskiest part" claim, numerical edge cases covered by tests, doesn't hold (see item 3).
 - The self-review says "Verdict: approve / Skill gaps: none", but the findings above show otherwise.

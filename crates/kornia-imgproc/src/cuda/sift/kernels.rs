@@ -540,10 +540,10 @@ pub(crate) fn get_or_compile(
     let kernel = Arc::new(kernel);
 
     let mut guard = cache().lock().expect("SIFT kernel cache mutex poisoned");
-    if guard.len() >= CACHE_CAP {
-        if let Some(victim) = guard.keys().next().cloned() {
-            guard.remove(&victim);
-        }
+    if guard.len() >= CACHE_CAP
+        && let Some(victim) = guard.keys().next().cloned()
+    {
+        guard.remove(&victim);
     }
     Ok(guard.entry(cache_key).or_insert(kernel).clone())
 }

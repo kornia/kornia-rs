@@ -416,10 +416,10 @@ pub(crate) fn detailed_error(
 
 impl Drop for VideoWriter {
     fn drop(&mut self) {
-        if self.started {
-            if let Err(e) = self.close() {
-                log::warn!("Failed to close video writer safely on drop: {:?}", e);
-            }
+        if self.started
+            && let Err(e) = self.close()
+        {
+            log::warn!("Failed to close video writer safely on drop: {:?}", e);
         }
     }
 }
@@ -1059,17 +1059,17 @@ mod tests {
                 let observed = injected.clone();
                 let probe = pad
                     .add_probe(gstreamer::PadProbeType::EVENT_UPSTREAM, move |_, info| {
-                        if let Some(gstreamer::PadProbeData::Event(event)) = &info.data {
-                            if matches!(event.view(), gstreamer::EventView::Seek(_)) {
-                                let seqnum = if matching { event.seqnum() } else { old };
-                                bus.post(gstreamer::message::Eos::builder().seqnum(seqnum).build())
-                                    .unwrap();
-                                // Also deliver a stale EOS after a matching one.
-                                bus.post(gstreamer::message::Eos::builder().seqnum(old).build())
-                                    .unwrap();
-                                observed.store(true, std::sync::atomic::Ordering::SeqCst);
-                                return gstreamer::PadProbeReturn::Handled;
-                            }
+                        if let Some(gstreamer::PadProbeData::Event(event)) = &info.data
+                            && matches!(event.view(), gstreamer::EventView::Seek(_))
+                        {
+                            let seqnum = if matching { event.seqnum() } else { old };
+                            bus.post(gstreamer::message::Eos::builder().seqnum(seqnum).build())
+                                .unwrap();
+                            // Also deliver a stale EOS after a matching one.
+                            bus.post(gstreamer::message::Eos::builder().seqnum(old).build())
+                                .unwrap();
+                            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                            return gstreamer::PadProbeReturn::Handled;
                         }
                         gstreamer::PadProbeReturn::Ok
                     })

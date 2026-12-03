@@ -1,0 +1,180 @@
+name: CI
+
+# `ci-ok` is the one required check. A path-filtered workflow that never
+# starts leaves a required check pending forever, so pull requests run the
+# filtered workflows from here: a job skipped by its filter reports as skipped,
+# and alls-green counts that as passing. Push, schedule and manual runs keep
+# their own triggers in each workflow.
+#
+# Outside this gate, to be required by name alongside ci-ok: Changelog
+# (re-runs on label changes) and PR Validation (pull_request_target). Python
+# Release Validation runs on its own paths and GPU Sim on its label; neither
+# gates merges.
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Changed paths
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      rust_test: ${{ steps.filter.outputs.rust_test }}
+      rust_lint: ${{ steps.filter.outputs.rust_lint }}
+      cpp_test: ${{ steps.filter.outputs.cpp_test }}
+      python_test: ${{ steps.filter.outputs.python_test }}
+      security_audit: ${{ steps.filter.outputs.security_audit }}
+      python_linux_wheels: ${{ steps.filter.outputs.python_linux_wheels }}
+      ai_policy: ${{ steps.filter.outputs.ai_policy }}
+    steps:
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            rust_test:
+              - "crates/**"
+              - "examples/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "pixi.toml"
+              - ".github/actions/setup-rust-cache/**"
+              - ".github/workflows/rust_test.yml"
+              - ".github/workflows/ci.yml"
+            rust_lint:
+              - "crates/**"
+              - "examples/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "pixi.toml"
+              - ".cargo/config.toml"
+              - "scripts/cuda-oxide/**"
+              - ".github/actions/cuda-oxide-ptx/**"
+              - ".github/actions/setup-rust-cache/**"
+              - ".github/workflows/rust_lint.yml"
+              - ".github/workflows/ci.yml"
+            cpp_test:
+              - "kornia-cpp/**"
+              - "crates/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - ".github/actions/setup-rust-cache/**"
+              - ".github/workflows/cpp_test.yml"
+              - ".github/workflows/ci.yml"
+            python_test:
+              - "kornia-py/**"
+              # Workspace dependencies of kornia-py with default features
+              # (cargo tree -p kornia-py --target all -e normal,build).
+              # Keep in sync with kornia-py/Cargo.toml [dependencies].
+              - "crates/kornia-3d/**"
+              - "crates/kornia-algebra/**"
+              - "crates/kornia-apriltag/**"
+              - "crates/kornia-image/**"
+              - "crates/kornia-imgproc/**"
+              - "crates/kornia-io/**"
+              - "crates/kornia-tensor/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "pixi.toml"
+              - "pixi.lock"
+              - ".cargo/**"
+              - "scripts/build-py314t.sh"
+              - "scripts/build-py315t.sh"
+              - "scripts/activate-rust.sh"
+              - "scripts/activate-py314t.sh"
+              - "scripts/activate-py315t.sh"
+              - ".gitmodules"
+              - "tests/data/**"
+              - ".github/actions/setup-rust-cache/**"
+              - ".github/workflows/python_test.yml"
+              - ".github/workflows/ci.yml"
+            security_audit:
+              - "Cargo.lock"
+              - "**/Cargo.toml"
+              - ".github/workflows/security_audit.yml"
+              - ".github/workflows/ci.yml"
+            python_linux_wheels:
+              - "crates/kornia-imgproc/src/**"
+              - "kornia-py/scripts/verify_simd_kernels.sh"
+              - "kornia-py/scripts/verify_simd_kernels_selftest.py"
+              - ".github/workflows/python_linux_wheels.yml"
+              - ".github/workflows/ci.yml"
+            ai_policy:
+              - "AI_POLICY.md"
+              - ".github/scripts/check_ai_policy.sh"
+              - ".github/workflows/ai_policy.yml"
+              - ".github/workflows/ci.yml"
+
+  rust-test:
+    name: Rust Test
+    needs: changes
+    if: needs.changes.outputs.rust_test == 'true'
+    uses: ./.github/workflows/rust_test.yml
+
+  rust-lint:
+    name: Rust Lint
+    needs: changes
+    if: needs.changes.outputs.rust_lint == 'true'
+    uses: ./.github/workflows/rust_lint.yml
+
+  cpp-test:
+    name: C++ Test
+    needs: changes
+    if: needs.changes.outputs.cpp_test == 'true'
+    uses: ./.github/workflows/cpp_test.yml
+
+  python-test:
+    name: Python Test
+    needs: changes
+    if: needs.changes.outputs.python_test == 'true'
+    uses: ./.github/workflows/python_test.yml
+
+  security-audit:
+    name: Security Audit
+    needs: changes
+    if: needs.changes.outputs.security_audit == 'true'
+    uses: ./.github/workflows/security_audit.yml
+
+  python-linux-wheels:
+    name: Python Linux Wheels
+    needs: changes
+    if: needs.changes.outputs.python_linux_wheels == 'true'
+    uses: ./.github/workflows/python_linux_wheels.yml
+
+  ai-policy:
+    name: AI policy copy
+    needs: changes
+    if: needs.changes.outputs.ai_policy == 'true'
+    uses: ./.github/workflows/ai_policy.yml
+
+  lint:
+    name: Lint
+    uses: ./.github/workflows/lint.yml
+
+  skills-check:
+    name: Skills Check
+    uses: ./.github/workflows/skills_check.yml
+
+  python-docs:
+    name: python-docs
+    uses: ./.github/workflows/python-docs.yml
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [changes, rust-test, rust-lint, cpp-test, python-test, security-audit, python-linux-wheels, ai-policy, lint, skills-check, python-docs]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
+        with:
+          allowed-skips: rust-test, rust-lint, cpp-test, python-test, security-audit, python-linux-wheels, ai-policy
+          jobs: ${{ toJSON(needs) }}

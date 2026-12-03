@@ -1079,6 +1079,9 @@ def _worker_process_image(data_tuple):
     return result.data
 
 
+# Each test spawns a process pool; repeating that 50x per thread only adds
+# time (#1456).
+@pytest.mark.iterations(2)
 class TestMultiprocessing:
     """Verify Image works safely across process boundaries."""
 

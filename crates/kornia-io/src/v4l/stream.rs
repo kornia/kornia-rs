@@ -425,11 +425,11 @@ impl StreamTrait for MmapStream {
 impl Drop for MmapStream {
     fn drop(&mut self) {
         if let Err(e) = self.stop() {
-            if let Some(code) = e.raw_os_error() {
-                if code == 19 {
-                    // Device disconnected, ignore
-                    return;
-                }
+            if let Some(code) = e.raw_os_error()
+                && code == 19
+            {
+                // Device disconnected, ignore
+                return;
             }
             eprintln!("Error stopping stream: {e}");
         }

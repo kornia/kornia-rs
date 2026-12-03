@@ -347,6 +347,9 @@ class _CtypesProducer:
 # ---------------------------------------------------------------------------
 
 
+# gc.collect() stops every thread in a free-threaded build, so 50 iterations per
+# thread of it dominated this module in the stress run; one is enough (#1466).
+@pytest.mark.iterations(1)
 @pytest.mark.parametrize("versioned", [False, True])
 def test_from_dlpack_calls_deleter_exactly_once(versioned):
     prod = _CtypesProducer(versioned)
@@ -360,6 +363,7 @@ def test_from_dlpack_calls_deleter_exactly_once(versioned):
     assert prod.deleted == 1
 
 
+@pytest.mark.iterations(1)
 def test_from_dlpack_releases_numpy_source():
     arr = np.ones((64, 64, 3), np.uint8)
     ref = weakref.ref(arr)
@@ -372,6 +376,7 @@ def test_from_dlpack_releases_numpy_source():
     assert ref() is None  # ...and releases it afterwards (used to leak forever)
 
 
+@pytest.mark.iterations(1)
 def test_from_dlpack_no_refcount_growth():
     arr = np.ones((16, 16, 3), np.uint8)
     before = sys.getrefcount(arr)
@@ -387,6 +392,7 @@ def test_from_dlpack_no_refcount_growth():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.iterations(1)
 def test_non_host_dlpack_image_refuses_host_access():
     # kDLOneAPI (14) is not CPU: the imported backing must never be read on
     # the host (the audit found host kernels reading such device pointers).
@@ -408,6 +414,9 @@ def test_non_host_dlpack_image_refuses_host_access():
 # ---------------------------------------------------------------------------
 
 
+# The zero refill makes one run catch the pre-#1142 use-after-free (20/20
+# runs with that bug restored), so 2 iterations per thread are plenty (#1456).
+@pytest.mark.iterations(2)
 def test_sample_depth_concurrent_list_mutation():
     depth = np.full((256, 256), 1000, np.uint16)
     masks = [np.ones((256, 256), np.uint8) for _ in range(32)]
@@ -416,7 +425,11 @@ def test_sample_depth_concurrent_list_mutation():
     def mutate():
         while not stop.is_set():
             masks.clear()
+            # Refill the freed mask memory with zeros, so a read after free
+            # returns (0, False) instead of passing silently on stale ones.
+            junk = [np.zeros((256, 256), np.uint8) for _ in range(32)]
             masks.extend(np.ones((256, 256), np.uint8) for _ in range(32))
+            del junk
 
     t = threading.Thread(target=mutate)
     t.start()
@@ -424,7 +437,8 @@ def test_sample_depth_concurrent_list_mutation():
         for _ in range(200):
             res = K.depth.sample_depth(depth, list(masks) or [np.ones((1, 1), np.uint8)])
             assert all(v == (1000, True) for v in res)
-            K.depth.sample_depth(depth, masks)
+            res = K.depth.sample_depth(depth, masks)
+            assert all(v == (1000, True) for v in res)
     finally:
         stop.set()
         t.join()

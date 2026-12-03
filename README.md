@@ -533,7 +533,7 @@ works without the project's rules.
 
 1. Link an issue first (required). Tell the agent the issue number and which
    skills apply (`AGENTS.md` lists when to read each).
-2. Before opening the PR run `pixi run pr-check`, then have the agent self-review
+2. Before opening the PR run the local checks for your change (`pixi run pr-check` for Rust, or `pixi run skills-check` for docs/skills-only; see `kornia-workflow`), then have the agent self-review
    in a fresh session, or in a subagent with no authoring context (not a fork):
    "self-review my diff with `.claude/skills/kornia-code-review` for issue #<n>".
    Fix what it finds and paste its final output in the PR's **Self-review** section.
@@ -567,16 +567,7 @@ We welcome contributions! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for:
 
 ### AI Policy
 
-Kornia-rs accepts AI-assisted code but strictly rejects AI-generated contributions where the submitter acts as a proxy. All contributors must be the **Sole Responsible Author** for every line of code. Please review our [AI Policy](AI_POLICY.md) before submitting pull requests. Key requirements include:
-
-- **Proof of Verification**: PRs must include local test logs proving execution (e.g., `pixi run rust-test` or `cargo test`)
-- **Pre-Discussion**: All PRs must be discussed in Discord or via a GitHub issue before implementation
-- **Library References**: Implementations must be based on existing library references (Rust crates, OpenCV, etc.)
-- **Use Existing Utilities**: Use existing `kornia-rs` utilities instead of reinventing the wheel
-- **Error Handling**: Use `Result<T, E>` for error handling (avoid `unwrap()`/`expect()` in library code)
-- **Explain It**: You must be able to explain any code you submit
-
-Automated AI reviewers (e.g., @copilot) will check PRs against these policies. See [AI_POLICY.md](AI_POLICY.md) for complete details.
+AI tools are welcome. [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy: a human submitter answers for every contribution and can explain it, AI use is disclosed in the PR template and commit trailer, no AI on `good first issue`, and bug reports need a human-reproduced minimal reproducer. Technical requirements for every PR (test logs, linked issue, library reference, reuse of existing utilities, `Result<T, E>` error handling) are in [CONTRIBUTING.md](CONTRIBUTING.md#policies-and-guidelines). AI review is advisory; a human maintainer approves.
 
 ### Community
 
