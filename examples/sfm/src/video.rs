@@ -252,9 +252,9 @@ mod tests {
 
     /// Writes one solid-colour frame per `colours` entry as raw RGB in QuickTime.
     ///
-    /// Raw video needs only gst-plugins-good, which the pixi environment installs
-    /// (an H.264 MP4 would need `x264enc`, which it does not), and the frames
-    /// decode back to the exact bytes written.
+    /// Raw video needs only gst-plugins-good and decodes back to the exact bytes
+    /// written. An H.264 MP4 could not be read back: the pixi environment has no
+    /// H.264 decoder on Linux.
     fn write_solid_mov(
         path: &Path,
         colours: &[(u8, u8, u8)],

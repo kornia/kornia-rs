@@ -1561,13 +1561,22 @@ mod tests {
         Ok(())
     }
 
-    /// Demuxes the MP4 at `path` without decoding it, checks that its track is H.264 of `size`,
-    /// and returns the number of encoded frames. The pixi environment has `x264enc` and
-    /// `h264parse` but no H.264 decoder on Linux, so `frame_values` cannot read these files there.
+    /// Demuxes the file at `path` without decoding it, checks that it is an MP4 whose track is
+    /// H.264 of `size`, and returns the number of encoded frames. The pixi environment has
+    /// `x264enc` and `h264parse` but no H.264 decoder on Linux, so `frame_values` cannot read
+    /// these files there.
     fn h264_frame_count(
         path: &std::path::Path,
         size: ImageSize,
     ) -> Result<usize, Box<dyn std::error::Error>> {
+        // qtdemux also reads QuickTime, so check mp4mux's brand.
+        let file = std::fs::read(path)?;
+        assert_eq!(
+            file.get(4..12).map(String::from_utf8_lossy).as_deref(),
+            Some("ftypmp42"),
+            "{path:?} is not an MP4"
+        );
+
         let pipeline = gstreamer::parse::launch(
             "filesrc name=filesrc ! qtdemux ! appsink name=sink sync=false",
         )?
@@ -1673,6 +1682,33 @@ mod tests {
             "frames demuxed from {file_path:?}"
         );
 
+        Ok(())
+    }
+
+    /// Grayscale frames must enter the pipeline as GRAY8 with their values intact. The H.264
+    /// tests above cannot see this: given a wrongly sized buffer, `videoconvert` only posts a
+    /// warning and passes an unfilled frame on, so this reads raw video back instead.
+    #[test]
+    fn video_writer_mono8_keeps_gray_values() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp_dir = tempfile::tempdir()?;
+        let path = tmp_dir.path().join("gray.mov");
+        let mut writer = VideoWriter::from_pipeline_description(
+            "appsrc name=src ! videoconvert ! video/x-raw,format=RGB ! qtmux ! filesink name=filesink",
+            &path,
+            ImageFormat::Mono8,
+            30,
+            SIZE,
+        )?;
+        writer.start()?;
+        let values = [0, 80, 160, 255];
+        for &v in &values {
+            writer.write(&Image::<u8, 1>::new(
+                SIZE,
+                vec![v; SIZE.width * SIZE.height],
+            )?)?;
+        }
+        writer.close()?;
+        assert_eq!(frame_values(&path)?, values);
         Ok(())
     }
     /// Buffered frames from the old segment must not survive seek/reset for either format.
