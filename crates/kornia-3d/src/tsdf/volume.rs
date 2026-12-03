@@ -9,7 +9,7 @@ use super::{BlockKey, PoolGrowth, TsdfError, TsdfLayout, TsdfParams, MAX_BLOCKS}
 const MIN_HASH_SLOTS: usize = 2;
 
 /// Hash slots for `capacity` blocks: a power of two `>= 2 * capacity`.
-fn hash_slots(capacity: usize) -> usize {
+pub(crate) fn hash_slots(capacity: usize) -> usize {
     (2 * capacity).next_power_of_two().max(MIN_HASH_SLOTS)
 }
 
@@ -40,6 +40,15 @@ pub(crate) struct BlockIndex {
     pub(crate) capacity: usize,
     /// Steps applied (the epoch of the latest one).
     pub(crate) epoch: u64,
+    /// Content lineage ([`next_source`]): a mesh cache resets when it changes.
+    pub(crate) source: u64,
+}
+
+/// A fresh content-lineage id (never 0, the empty cache's).
+pub(crate) fn next_source() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl BlockIndex {
@@ -57,6 +66,7 @@ impl BlockIndex {
             mark_epoch: 0,
             capacity,
             epoch: 0,
+            source: next_source(),
         }
     }
 

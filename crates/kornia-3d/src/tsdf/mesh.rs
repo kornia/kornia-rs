@@ -252,28 +252,19 @@ pub(crate) fn mesh_block(
         for ly in 0..b {
             for lx in 0..b {
                 let l0 = [lx, ly, lz];
-                let mut f = [0f32; 8];
-                let mut all = true;
-                for (c, off) in tc::CORNER.iter().enumerate() {
-                    let i = gidx(add(l0, *off), n);
-                    if !ws.grid_ok[i] {
-                        all = false;
-                        break;
-                    }
-                    f[c] = ws.grid_f[i];
-                }
-                if all {
-                    let ci = tc::cube_index(&f);
-                    let et = tc::EDGE_TABLE[ci];
-                    if et != 0 {
-                        for k in 0..12 {
-                            if et & (1 << k) != 0 {
-                                let o = add(l0, tc::EDGE_OWNER[k]);
-                                ws.edge_mark[tc::edge_key(o, tc::EDGE_AXIS[k])] = epoch;
-                            }
+                let ci = tc::cube_index_with(|c| {
+                    let i = gidx(add(l0, tc::CORNER[c]), n);
+                    ws.grid_ok[i].then(|| ws.grid_f[i])
+                });
+                let et = tc::EDGE_TABLE[ci];
+                if et != 0 {
+                    for k in 0..12 {
+                        if et & (1 << k) != 0 {
+                            let o = add(l0, tc::EDGE_OWNER[k]);
+                            ws.edge_mark[tc::edge_key(o, tc::EDGE_AXIS[k])] = epoch;
                         }
-                        ws.cubes.push((cube, ci as u8));
                     }
+                    ws.cubes.push((cube, ci as u8));
                 }
                 cube += 1;
             }
@@ -424,6 +415,8 @@ pub struct BlockMeshCache {
     /// Compaction scratch: live slots by slab offset.
     by_offset: Vec<u32>,
     epoch: u64,
+    /// The volume's content lineage (`BlockIndex::source`), 0 when empty.
+    source: u64,
     params: Option<MeshParams>,
     live_vertices: usize,
     live_triangles: usize,
@@ -464,13 +457,24 @@ impl BlockMeshCache {
     }
 
     /// Starts an update from a volume of `len` blocks at step `epoch`:
-    /// resets the cache on new params or an older volume, then sizes the
-    /// slots. Returns the cache's epoch and block count before the update
+    /// resets the cache on new params, another content `source` or an older
+    /// volume, then sizes the slots. Returns the cache's epoch and block count before the update
     /// (blocks modified after that epoch, or at or past that count, are
     /// dirty).
-    fn begin_update(&mut self, params: &MeshParams, epoch: u64, len: usize) -> (u64, usize) {
-        if self.params != Some(*params) || self.epoch > epoch || self.slots.len() > len {
+    pub(crate) fn begin_update(
+        &mut self,
+        params: &MeshParams,
+        source: u64,
+        epoch: u64,
+        len: usize,
+    ) -> (u64, usize) {
+        if self.params != Some(*params)
+            || self.source != source
+            || self.epoch > epoch
+            || self.slots.len() > len
+        {
             self.reset(*params);
+            self.source = source;
         }
         let before = (self.epoch, self.slots.len());
         self.slots.resize(len, Slot::default());
@@ -479,7 +483,7 @@ impl BlockMeshCache {
 
     /// Ends an update: block order from the volume's ascending `(key,
     /// pool)` list, compaction if the slab is mostly garbage, the epoch.
-    fn finish_update(
+    pub(crate) fn finish_update(
         &mut self,
         sorted: &[(u64, u32)],
         epoch: u64,
@@ -516,12 +520,27 @@ impl BlockMeshCache {
     /// Stores the workspace's block mesh (block-local triangle indices) as
     /// block `p`'s.
     fn store(&mut self, p: usize, ws: &TsdfWorkspace, params: &MeshParams) {
-        let (vertices, normals, colors, triangles) = (
+        self.store_parts(
+            p,
             &ws.block_vertices,
             &ws.block_normals,
             &ws.block_colors,
             &ws.block_triangles,
+            params,
         );
+    }
+
+    /// Stores one block's mesh (block-local triangle indices) as block
+    /// `p`'s; `normals`/`colors` are empty unless `params` asks for them.
+    pub(crate) fn store_parts(
+        &mut self,
+        p: usize,
+        vertices: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        colors: &[[u8; 3]],
+        triangles: &[[u32; 3]],
+        params: &MeshParams,
+    ) {
         let s = &mut self.slots[p];
         let nv = vertices.len();
         let nt = triangles.len();
@@ -658,7 +677,8 @@ pub(crate) fn update_cache(
     cache: &mut BlockMeshCache,
 ) -> MeshUpdateStats {
     let index = view.index;
-    let (cache_epoch, cache_len) = cache.begin_update(params, index.epoch, index.len());
+    let (cache_epoch, cache_len) =
+        cache.begin_update(params, index.source, index.epoch, index.len());
     ws.dirty.clear();
     if ws.dirty_mark.len() < index.len() {
         ws.dirty_mark.resize(index.len(), 0);

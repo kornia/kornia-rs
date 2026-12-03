@@ -12,7 +12,8 @@ use crate::pose::Pose3d;
 /// Largest image side: pixel coordinates stay exact in `f32`.
 const MAX_SIDE: usize = 1 << 24;
 /// Largest pixel count: pixel indices and counts are `u32` and stay below
-/// `2^31` (stricter than the depth module's `2^32`).
+/// `2^31` (stricter than the depth module's `2^32`), so the device's `w * h`
+/// and grid-stride loops never wrap.
 const MAX_PIXELS: u64 = (u32::MAX / 2) as u64;
 
 /// Rejects sizes whose pixel coordinates or indices would not be exact.
@@ -128,6 +129,7 @@ impl PinholeSensor {
             inv_fx: k.inv_fx,
             inv_fy: k.inv_fy,
             width: self.size.width as u32,
+            height: self.size.height as u32,
             width_f: self.size.width as f32,
             height_f: self.size.height as f32,
             mpu,

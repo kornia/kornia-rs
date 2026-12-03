@@ -202,7 +202,7 @@ pub enum SubmapFilter<'a> {
 }
 
 impl SubmapFilter<'_> {
-    fn matches(&self, id: SubmapId) -> bool {
+    pub(crate) fn matches(&self, id: SubmapId) -> bool {
         match self {
             Self::All => true,
             Self::Agents(a) => a.contains(&id.agent),
@@ -236,7 +236,8 @@ pub struct BatchReport {
 /// Memory held, see [`SubmapTsdf::memory_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryReport {
-    /// Bytes held.
+    /// Bytes held: host memory for [`SubmapTsdf`], device memory for its
+    /// CUDA twin.
     pub bytes: usize,
     /// Allocated blocks.
     pub blocks: usize,
@@ -306,8 +307,17 @@ impl SubmapMeshCache {
         filter: SubmapFilter<'_>,
         mesh: &mut TriangleMesh,
     ) -> Result<(), TsdfError> {
+        self.write_book(&map.book, filter, mesh)
+    }
+
+    /// [`SubmapMeshCache::write_into`] from a map's bookkeeping.
+    pub(crate) fn write_book<I: SlotIndex>(
+        &self,
+        book: &Book<I>,
+        filter: SubmapFilter<'_>,
+        mesh: &mut TriangleMesh,
+    ) -> Result<(), TsdfError> {
         check_fp_env()?;
-        let book = &map.book;
         book.check_filter(&filter)?;
         mesh.clear();
         for &slot in &book.live {
@@ -324,7 +334,7 @@ impl SubmapMeshCache {
     }
 
     /// The cache of slot `slot`.
-    fn slot_cache(&mut self, slot: usize) -> &mut BlockMeshCache {
+    pub(crate) fn slot_cache(&mut self, slot: usize) -> &mut BlockMeshCache {
         if self.caches.len() <= slot {
             self.caches.resize_with(slot + 1, BlockMeshCache::default);
         }
@@ -332,16 +342,35 @@ impl SubmapMeshCache {
     }
 }
 
+/// A submap slot's block index as the bookkeeping sees it: the host
+/// `BlockIndex`, or the block count of a device index.
+pub(crate) trait SlotIndex {
+    /// An empty index for `capacity` blocks.
+    fn with_capacity(capacity: usize) -> Self;
+    /// Allocated blocks.
+    fn len(&self) -> usize;
+}
+
+impl SlotIndex for BlockIndex {
+    fn with_capacity(capacity: usize) -> Self {
+        BlockIndex::with_capacity(capacity)
+    }
+
+    fn len(&self) -> usize {
+        BlockIndex::len(self)
+    }
+}
+
 /// A submap slot.
 #[derive(Debug, Clone)]
-struct Header {
-    id: SubmapId,
-    index: BlockIndex,
-    world_from_submap: Pose3d,
+pub(crate) struct Header<I> {
+    pub(crate) id: SubmapId,
+    pub(crate) index: I,
+    pub(crate) world_from_submap: Pose3d,
     steps: u32,
 }
 
-impl Header {
+impl<I: SlotIndex> Header<I> {
     /// A free slot with a hash for `capacity` blocks.
     fn new(capacity: usize) -> Self {
         Self {
@@ -349,7 +378,7 @@ impl Header {
                 agent: AgentId(0),
                 seq: 0,
             },
-            index: BlockIndex::with_capacity(capacity),
+            index: I::with_capacity(capacity),
             world_from_submap: Pose3d::IDENTITY,
             steps: 0,
         }
@@ -357,9 +386,9 @@ impl Header {
 }
 
 #[derive(Debug, Clone)]
-struct Agent {
+pub(crate) struct Agent {
     id: AgentId,
-    rig: SensorRig,
+    pub(crate) rig: SensorRig,
     spawn: SpawnPolicy,
     active: Option<u32>,
     next_seq: u32,
@@ -370,11 +399,11 @@ struct Agent {
 
 /// Where a step goes, decided before it is applied.
 #[derive(Debug, Clone, Copy)]
-struct StepPlan {
+pub(crate) struct StepPlan {
     /// Index into `agents`.
-    agent: usize,
+    pub(crate) agent: usize,
     /// Header slot.
-    slot: usize,
+    pub(crate) slot: usize,
     /// The step spawns the slot's submap.
     spawn: bool,
     /// The slot was pushed for this step (popped if the step fails).
@@ -386,7 +415,7 @@ struct StepPlan {
 /// Observation `s` (fold order `order`) of a planned step of the agent
 /// with rig `rig`: its pose in the submap is `submap_from_body ∘
 /// body_from_sensor`.
-fn observation<'a>(
+pub(crate) fn observation<'a>(
     rig: &'a SensorRig,
     plan: &StepPlan,
     step: &AgentStep<'a>,
@@ -401,19 +430,20 @@ fn observation<'a>(
     prepare_composed(&rs.sensor, &volume_from_sensor, f.depth, f.color)
 }
 
-/// The bookkeeping of a submap map: agents, submap slots, poses and the
-/// spawn policy.
+/// The bookkeeping of a submap map, shared by [`SubmapTsdf`] and its CUDA
+/// twin: agents, submap slots, poses and the spawn policy. `I` is a slot's
+/// block index.
 #[derive(Debug, Clone)]
-struct Book {
-    params: SubmapParams,
-    headers: Vec<Header>,
-    live: Vec<u32>,
-    agents: Vec<Agent>,
+pub(crate) struct Book<I> {
+    pub(crate) params: SubmapParams,
+    pub(crate) headers: Vec<Header<I>>,
+    pub(crate) live: Vec<u32>,
+    pub(crate) agents: Vec<Agent>,
 }
 
-impl Book {
+impl<I: SlotIndex> Book<I> {
     /// Validates `params` and preallocates the slots.
-    fn new(params: SubmapParams) -> Result<Self, TsdfError> {
+    pub(crate) fn new(params: SubmapParams) -> Result<Self, TsdfError> {
         params.volume.validate()?;
         let bad = |field: &'static str, value: f64| TsdfError::InvalidParameter { field, value };
         if params.arena_blocks == 0 || params.arena_blocks > MAX_BLOCKS {
@@ -438,7 +468,7 @@ impl Book {
         })
     }
 
-    fn add_agent(
+    pub(crate) fn add_agent(
         &mut self,
         agent: AgentId,
         rig: SensorRig,
@@ -484,14 +514,14 @@ impl Book {
             .map_err(|_| TsdfError::UnknownAgent(agent))
     }
 
-    fn slot_of(&self, id: SubmapId) -> Option<usize> {
+    pub(crate) fn slot_of(&self, id: SubmapId) -> Option<usize> {
         self.live
             .binary_search_by_key(&id, |&s| self.headers[s as usize].id)
             .ok()
             .map(|i| self.live[i] as usize)
     }
 
-    fn check_filter(&self, filter: &SubmapFilter<'_>) -> Result<(), TsdfError> {
+    pub(crate) fn check_filter(&self, filter: &SubmapFilter<'_>) -> Result<(), TsdfError> {
         match filter {
             SubmapFilter::All => Ok(()),
             SubmapFilter::Agents(a) => a
@@ -506,7 +536,7 @@ impl Book {
     }
 
     /// Static checks of a step (nothing mutated).
-    fn validate_step(&self, step: &AgentStep<'_>) -> Result<(), TsdfError> {
+    pub(crate) fn validate_step(&self, step: &AgentStep<'_>) -> Result<(), TsdfError> {
         let a = &self.agents[self.agent_index(step.agent)?];
         if let Some(last) = a.last_stamp
             && step.stamp <= last
@@ -533,7 +563,7 @@ impl Book {
 
     /// Spawn decision for `a`, whose active submap is `h`, before a step
     /// with body pose `submap_from_body` in that submap.
-    fn should_spawn(a: &Agent, h: &Header, submap_from_body: &Pose3d) -> bool {
+    fn should_spawn(a: &Agent, h: &Header<I>, submap_from_body: &Pose3d) -> bool {
         let p = &a.spawn;
         let s = &a.spawn_in_submap;
         let travel = || {
@@ -564,7 +594,7 @@ impl Book {
 
     /// Plans a validated step: its slot (the next free one on a spawn) and
     /// frames. Fails before anything observable changes.
-    fn plan(&mut self, step: &AgentStep<'_>) -> Result<StepPlan, TsdfError> {
+    pub(crate) fn plan(&mut self, step: &AgentStep<'_>) -> Result<StepPlan, TsdfError> {
         let ai = self.agent_index(step.agent)?;
         let a = &self.agents[ai];
         if let Some(slot) = a.active {
@@ -612,6 +642,32 @@ impl Book {
         })
     }
 
+    /// Fills `order` with the step's frame indices by ascending sensor id.
+    pub(crate) fn order_frames(step: &AgentStep<'_>, order: &mut Vec<u32>) {
+        order.clear();
+        order.extend(0..step.frames.len() as u32);
+        order.sort_unstable_by_key(|&i| step.frames[i as usize].sensor);
+    }
+
+    /// Records a step's outcome: commits it, or on failure drops a slot
+    /// pushed for it.
+    pub(crate) fn finish(
+        &mut self,
+        plan: &StepPlan,
+        step: &AgentStep<'_>,
+        res: Result<IntegrateStats, TsdfError>,
+    ) -> Result<StepReport, TsdfError> {
+        match res {
+            Ok(stats) => Ok(self.commit(plan, step, stats)),
+            Err(e) => {
+                if plan.pushed {
+                    self.headers.pop();
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Records an applied step.
     fn commit(
         &mut self,
@@ -645,6 +701,72 @@ impl Book {
             spawned: plan.spawn,
             stats,
         }
+    }
+
+    /// Validates a batch, orders it by `(stamp, agent)` in `order` and
+    /// applies each step with `apply`.
+    pub(crate) fn batch<S>(
+        storage: &mut S,
+        book: impl Fn(&mut S) -> &mut Self,
+        order: &mut Vec<usize>,
+        steps: &[AgentStep<'_>],
+        mut apply: impl FnMut(&mut S, &AgentStep<'_>) -> Result<StepReport, TsdfError>,
+    ) -> Result<BatchReport, TsdfError> {
+        let batch = |index: usize, e: TsdfError| TsdfError::Batch {
+            index,
+            source: Box::new(e),
+        };
+        for (i, s) in steps.iter().enumerate() {
+            book(storage).validate_step(s).map_err(|e| batch(i, e))?;
+        }
+        order.clear();
+        order.extend(0..steps.len());
+        order.sort_unstable_by_key(|&i| (steps[i].stamp, steps[i].agent));
+        for w in order.windows(2) {
+            let (a, b) = (&steps[w[0]], &steps[w[1]]);
+            if (a.stamp, a.agent) == (b.stamp, b.agent) {
+                let e = TsdfError::DuplicateStep {
+                    agent: b.agent,
+                    stamp: b.stamp,
+                };
+                return Err(batch(w[1], e));
+            }
+        }
+        let mut report = BatchReport {
+            steps: 0,
+            spawned: 0,
+            stats: IntegrateStats::default(),
+        };
+        for &i in order.iter() {
+            let r = apply(storage, &steps[i]).map_err(|e| batch(i, e))?;
+            report.steps += 1;
+            report.spawned += r.spawned as usize;
+            report.stats.accumulate(&r.stats);
+        }
+        Ok(report)
+    }
+
+    pub(crate) fn set_submap_poses(&mut self, poses: &[SubmapPose]) -> Result<(), TsdfError> {
+        for p in poses {
+            self.slot_of(p.id).ok_or(TsdfError::UnknownSubmap(p.id))?;
+            check_pose(&p.world_from_submap)?;
+            rigid_from_pose(&p.world_from_submap)?;
+        }
+        for p in poses {
+            if let Some(s) = self.slot_of(p.id) {
+                self.headers[s].world_from_submap = p.world_from_submap;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submap_ids(&self) -> impl Iterator<Item = SubmapId> + '_ {
+        self.live.iter().map(|&s| self.headers[s as usize].id)
+    }
+
+    pub(crate) fn active_submap(&self, agent: AgentId) -> Option<SubmapId> {
+        let a = &self.agents[self.agent_index(agent).ok()?];
+        a.active.map(|s| self.headers[s as usize].id)
     }
 }
 
@@ -685,7 +807,7 @@ impl Book {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct SubmapTsdf {
-    book: Book,
+    book: Book<BlockIndex>,
     arena: Pools,
 }
 
@@ -766,11 +888,8 @@ impl SubmapTsdf {
         step: &AgentStep<'_>,
     ) -> Result<StepReport, TsdfError> {
         let plan = self.book.plan(step)?;
-        // frames by ascending sensor id
         let mut order = std::mem::take(&mut ws.frame_order);
-        order.clear();
-        order.extend(0..step.frames.len() as u32);
-        order.sort_unstable_by_key(|&i| step.frames[i as usize].sensor);
+        Book::<BlockIndex>::order_frames(step, &mut order);
         let Book {
             headers,
             params,
@@ -788,15 +907,7 @@ impl SubmapTsdf {
             |s| observation(rig, &plan, step, &order, s),
         );
         ws.frame_order = order;
-        match res {
-            Ok(stats) => Ok(self.book.commit(&plan, step, stats)),
-            Err(e) => {
-                if plan.pushed {
-                    self.book.headers.pop();
-                }
-                Err(e)
-            }
-        }
+        self.book.finish(&plan, step, res)
     }
 
     /// Integrates one agent step into the agent's active submap, spawning
@@ -866,41 +977,14 @@ impl SubmapTsdf {
     ) -> Result<BatchReport, TsdfError> {
         check_fp_env()?;
         ws.check_workers_fp_env()?;
-        let batch = |index: usize, e: TsdfError| TsdfError::Batch {
-            index,
-            source: Box::new(e),
-        };
-        for (i, s) in steps.iter().enumerate() {
-            self.book.validate_step(s).map_err(|e| batch(i, e))?;
-        }
         let mut order = std::mem::take(&mut ws.batch_order);
-        order.clear();
-        order.extend(0..steps.len());
-        order.sort_unstable_by_key(|&i| (steps[i].stamp, steps[i].agent));
-        let res = (|| {
-            for w in order.windows(2) {
-                let (a, b) = (&steps[w[0]], &steps[w[1]]);
-                if (a.stamp, a.agent) == (b.stamp, b.agent) {
-                    let e = TsdfError::DuplicateStep {
-                        agent: b.agent,
-                        stamp: b.stamp,
-                    };
-                    return Err(batch(w[1], e));
-                }
-            }
-            let mut report = BatchReport {
-                steps: 0,
-                spawned: 0,
-                stats: IntegrateStats::default(),
-            };
-            for &i in &order {
-                let r = self.apply_step(ws, &steps[i]).map_err(|e| batch(i, e))?;
-                report.steps += 1;
-                report.spawned += r.spawned as usize;
-                report.stats.accumulate(&r.stats);
-            }
-            Ok(report)
-        })();
+        let res = Book::batch(
+            &mut (&mut *self, &mut *ws),
+            |(m, _)| &mut m.book,
+            &mut order,
+            steps,
+            |(m, ws), s| m.apply_step(ws, s),
+        );
         ws.batch_order = order;
         res
     }
@@ -922,18 +1006,7 @@ impl SubmapTsdf {
     /// (also for a pose without `f32` rows, which meshing needs); nothing
     /// is applied then.
     pub fn set_submap_poses(&mut self, poses: &[SubmapPose]) -> Result<(), TsdfError> {
-        let book = &mut self.book;
-        for p in poses {
-            book.slot_of(p.id).ok_or(TsdfError::UnknownSubmap(p.id))?;
-            check_pose(&p.world_from_submap)?;
-            rigid_from_pose(&p.world_from_submap)?;
-        }
-        for p in poses {
-            if let Some(s) = book.slot_of(p.id) {
-                book.headers[s].world_from_submap = p.world_from_submap;
-            }
-        }
-        Ok(())
+        self.book.set_submap_poses(poses)
     }
 
     /// Submap ids.
@@ -942,10 +1015,7 @@ impl SubmapTsdf {
     ///
     /// The ids of every submap, ascending.
     pub fn submap_ids(&self) -> impl Iterator<Item = SubmapId> + '_ {
-        self.book
-            .live
-            .iter()
-            .map(|&s| self.book.headers[s as usize].id)
+        self.book.submap_ids()
     }
 
     /// The agent's active submap.
@@ -958,8 +1028,7 @@ impl SubmapTsdf {
     ///
     /// Its active submap, `None` before its first step or if unknown.
     pub fn active_submap(&self, agent: AgentId) -> Option<SubmapId> {
-        let a = &self.book.agents[self.book.agent_index(agent).ok()?];
-        a.active.map(|s| self.book.headers[s as usize].id)
+        self.book.active_submap(agent)
     }
 
     /// A submap's world pose.
@@ -983,6 +1052,12 @@ impl SubmapTsdf {
         self.book
             .slot_of(id)
             .map(|s| self.book.headers[s].index.pool_keys.as_slice())
+    }
+
+    /// Test hook: a submap's block index (the CUDA parity tests).
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn submap_index(&self, id: SubmapId) -> Option<&BlockIndex> {
+        self.book.slot_of(id).map(|s| &self.book.headers[s].index)
     }
 
     /// Blocks of a submap.

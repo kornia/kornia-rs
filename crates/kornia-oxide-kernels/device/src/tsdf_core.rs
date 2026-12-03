@@ -1,15 +1,16 @@
 //! Shared per-voxel and per-pixel TSDF math. The host lib loads this file
-//! through `#[path]` (stable, `no_std`); every backend that keeps the rules
-//! below gives the same bits. The op order is normative:
+//! through `#[path]` (stable, `no_std`) and the device crate compiles it as
+//! `mod tsdf_core` (cuda-oxide); every backend that keeps the rules below
+//! gives the same bits. The op order is normative:
 //! each `+ - * /` is one IEEE binary32 op, fma comes only from `F32Ops` (one
 //! lane) or `LaneOps` (a SIMD register, same bits per lane), sqrt only from
 //! `F32Ops`.
 //!
 //! Rules for this file:
-//! - no `std`, no `alloc`, no `unsafe`, no nested file modules (a `#[path]`
-//!   load resolves them differently), edition-neutral code;
+//! - no `std`, no `alloc`, no `unsafe`, no nested file modules (the two
+//!   loaders resolve them differently), edition-neutral code;
 //! - no inherent `f32::{mul_add, sqrt, floor, min, max, clamp}`;
-//! - every fn `#[inline(always)]`.
+//! - every fn `#[inline(always)]`: the PTX gate rejects fma in a `.func`.
 
 // Every gate is an ordered compare written so that NaN fails it; rewriting
 // them as `contains`/`clamp`/iterators would change the op order.
@@ -29,6 +30,16 @@ pub trait F32Ops {
     fn fma(a: f32, b: f32, c: f32) -> f32;
     /// Correctly rounded square root.
     fn sqrt(x: f32) -> f32;
+    /// `x` if `x < m` (false on NaN), else `m`: a compare and select, kept
+    /// so (a backend may otherwise fold it into a float min).
+    #[inline(always)]
+    fn lt_select(x: f32, m: f32) -> f32 {
+        if x < m {
+            x
+        } else {
+            m
+        }
+    }
 }
 
 /// Exact floor for finite `|x| < 2^31`; callers range-check first.
@@ -166,7 +177,7 @@ pub type Mask<O> = <<O as LaneOps>::V as Lanes>::M;
 /// Voxel coordinates lie in `[-VOXEL_LIMIT, VOXEL_LIMIT)` on every axis.
 pub const VOXEL_LIMIT: i32 = 1 << 22;
 /// `VOXEL_LIMIT` as `f32` (exact).
-pub const G_F: f32 = 4_194_304.0;
+pub const G_F: f32 = VOXEL_LIMIT as f32;
 /// Bits per packed block coordinate.
 pub const KEY_BITS: u32 = 21;
 /// Bias that maps a block coordinate in `[-2^20, 2^20)` to `[0, 2^21)`.
@@ -181,6 +192,9 @@ pub const BLOCK_LOG2: u32 = 3;
 pub const BLOCK_DIM: i32 = 1 << BLOCK_LOG2;
 /// Voxels per block, `B³`.
 pub const BLOCK_VOXELS: usize = 1 << (3 * BLOCK_LOG2);
+/// Entries per block of the neighbour bases `tsdf_mc_count` keeps for
+/// `tsdf_mc_emit` (27 used).
+pub const HOOD_STRIDE: usize = 32;
 /// Edges a block owns, `3 (B + 1)³`.
 pub const BLOCK_EDGES: usize = 3 * (BLOCK_DIM as usize + 1).pow(3);
 /// Fibonacci hashing multiplier of the block hash.
@@ -400,6 +414,8 @@ pub struct PinholeParams {
     pub inv_fy: f32,
     /// Image width.
     pub width: u32,
+    /// Image height.
+    pub height: u32,
     /// `width as f32` (exact).
     pub width_f: f32,
     /// `height as f32` (exact).
@@ -605,29 +621,36 @@ pub fn hash_slot(key: u64, log2_cap: u32) -> usize {
     (key.wrapping_mul(HASH_MUL) >> (64 - log2_cap)) as usize
 }
 
-/// Linear-probe lookup; `keys.len() == vals.len() == 2^log2_cap`,
-/// `1 <= log2_cap <= 63`. `None` at an empty slot, after a full cycle, or
-/// for [`EMPTY_KEY`] (never stored).
+/// Linear-probe search of `key` in a table of `2^log2_cap` slots
+/// (`1 <= log2_cap <= 63`) whose keys `key_at` reads: its slot, `None` at
+/// an empty slot, after a full cycle, or for [`EMPTY_KEY`] (never stored).
+#[inline(always)]
+pub fn hash_find(log2_cap: u32, key: u64, key_at: impl Fn(usize) -> u64) -> Option<usize> {
+    let n = 1usize << log2_cap;
+    let mask = n - 1;
+    let mut i = hash_slot(key, log2_cap);
+    for _ in 0..n {
+        let k = key_at(i);
+        if k == EMPTY_KEY {
+            return None;
+        }
+        if k == key {
+            return Some(i);
+        }
+        i = (i + 1) & mask;
+    }
+    None
+}
+
+/// Linear-probe lookup; `keys.len() == vals.len() == 2^log2_cap`, as
+/// [`hash_find`].
 ///
 /// # Panics
 ///
 /// If the slices are shorter than `2^log2_cap`.
 #[inline(always)]
 pub fn hash_lookup(keys: &[u64], vals: &[u32], log2_cap: u32, key: u64) -> Option<u32> {
-    let n = 1usize << log2_cap;
-    let mask = n - 1;
-    let mut i = hash_slot(key, log2_cap);
-    for _ in 0..n {
-        let k = keys[i];
-        if k == EMPTY_KEY {
-            return None;
-        }
-        if k == key {
-            return Some(vals[i]);
-        }
-        i = (i + 1) & mask;
-    }
-    None
+    hash_find(log2_cap, key, |i| keys[i]).map(|i| vals[i])
 }
 
 /// Key of block `bc + d`, `None` outside the key range.
@@ -640,6 +663,28 @@ pub fn neighbour_key(bc: [i32; 3], d: [i32; 3]) -> Option<u64> {
     } else {
         None
     }
+}
+
+/// Voxel coordinates of the min corner of block `key`.
+#[inline(always)]
+pub fn block_origin(key: u64) -> [i32; 3] {
+    let bc = unpack_block_key(key);
+    [
+        bc[0] << BLOCK_LOG2,
+        bc[1] << BLOCK_LOG2,
+        bc[2] << BLOCK_LOG2,
+    ]
+}
+
+/// Local coordinates of in-block index `i` (inverse of [`local_index`]).
+#[inline(always)]
+pub fn local_coords(i: u32) -> [i32; 3] {
+    let m = BLOCK_DIM as u32 - 1;
+    [
+        (i & m) as i32,
+        ((i >> BLOCK_LOG2) & m) as i32,
+        (i >> (2 * BLOCK_LOG2)) as i32,
+    ]
 }
 
 /// Linear-probe insert of a key not in the table; `false` if it is full or
@@ -697,13 +742,16 @@ pub const EDGE_OWNER: [[i32; 3]; 12] = [
 /// Axis (0 x, 1 y, 2 z) of each cube edge.
 pub const EDGE_AXIS: [u32; 12] = [0, 1, 0, 1, 0, 1, 0, 1, 2, 2, 2, 2];
 
-/// Cube configuration: bit `c` set when corner `c` is inside (`f < 0`).
+/// Cube configuration from the corner values `value(c)`: bit `c` set when
+/// corner `c` is inside (`f < 0`); 0 unless all 8 corners are valid. A
+/// closure, not a `[f32; 8]`, which would live on the device stack.
 #[inline(always)]
-pub fn cube_index(f: &[f32; 8]) -> usize {
+pub fn cube_index_with(mut value: impl FnMut(usize) -> Option<f32>) -> usize {
     let mut ci = 0usize;
     for c in 0..8 {
-        if f[c] < 0.0 {
-            ci |= 1 << c;
+        match value(c) {
+            Some(f) => ci |= ((f < 0.0) as usize) << c,
+            None => return 0,
         }
     }
     ci
@@ -842,6 +890,40 @@ pub fn mesh_edge_point<O: F32Ops, G: MeshVoxels>(
     (p, c, n)
 }
 
+/// Triangles of cube configuration `conf`.
+#[inline(always)]
+pub fn tri_count(conf: usize) -> u32 {
+    let row = &TRI_TABLE[conf];
+    let mut n = 0;
+    while n < 5 && row[3 * n] >= 0 {
+        n += 1;
+    }
+    n as u32
+}
+
+/// Whether block edge `(o, axis)`, `o` in `[0, B]^3`, carries a vertex:
+/// some cube of the block (min corner in `[0, B)^3`) crosses it, `conf`
+/// giving each cube's configuration (0 for a cube that is not meshed).
+#[inline(always)]
+pub fn edge_used(o: [i32; 3], axis: u32, conf: impl Fn([i32; 3]) -> usize) -> bool {
+    let b = BLOCK_DIM;
+    // the cube edges along `axis` (see `EDGE_AXIS`)
+    for j in 0..4 {
+        let k = if axis == 2 {
+            8 + j
+        } else {
+            axis as usize + 2 * j
+        };
+        let off = EDGE_OWNER[k];
+        let c = [o[0] - off[0], o[1] - off[1], o[2] - off[2]];
+        let inside = c[0] >= 0 && c[1] >= 0 && c[2] >= 0 && c[0] < b && c[1] < b && c[2] < b;
+        if inside && EDGE_TABLE[conf(c)] & (1 << k) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 // ------------------------------------------------------------- raycast ----
 
 /// Per-call raycast constants (host-derived).
@@ -889,7 +971,7 @@ const EXIT_SLACK: f32 = 1.0 / 1024.0;
 /// sample a one-voxel march takes outside the block; the slack absorbs
 /// rounding, so an exit on a step lands on it, never past it.
 #[inline(always)]
-pub fn block_exit_steps(
+pub fn block_exit_steps<O: F32Ops>(
     p: [f32; 3],
     g: [i32; 3],
     inv_dir: &[f32; 3],
@@ -903,9 +985,7 @@ pub fn block_exit_steps(
             let base = g[i] & !(edge - 1);
             let face = if d > 0.0 { base + edge } else { base };
             let x = (face as f32 - p[i] * inv_voxel) * d;
-            if x < m {
-                m = x;
-            }
+            m = O::lt_select(x, m);
         }
     }
     let n = (floor_i32(m - EXIT_SLACK) + 1) as f32;
@@ -1059,7 +1139,7 @@ pub fn raycast_pixel<O: F32Ops, S: VoxelSampler>(
                 // it, so no sample a voxel-step march takes in another block
                 // is skipped (exit DDA).
                 let steps = match g {
-                    Some(g) => block_exit_steps(p, g, &inv_dir, edge, rp.inv_voxel),
+                    Some(g) => block_exit_steps::<O>(p, g, &inv_dir, edge, rp.inv_voxel),
                     None => edge as f32,
                 };
                 z = O::fma(steps, rp.voxel_size, z);
@@ -1096,6 +1176,91 @@ pub fn raycast_pixel<O: F32Ops, S: VoxelSampler>(
         normal,
         point,
     })
+}
+
+// --------------------------------------------------------- device ABI ----
+
+// The CUDA kernels' parameter blocks and counters, laid out once for the
+// host launcher and the device (`#[repr(C)]`, passed by value).
+
+/// Threads per block of every TSDF kernel.
+pub const THREADS: u32 = 256;
+
+/// Step counter: distinct missing blocks (the miss list length).
+pub const SC_MISSES: usize = 0;
+/// Step counter: abort bits ([`ABORT_MISS_SET`], [`ABORT_POOL_FULL`],
+/// [`ABORT_HASH_FULL`]).
+pub const SC_ABORT: usize = 1;
+/// Step counter: kept depth samples.
+pub const SC_VALID: usize = 2;
+/// Step counter: kept samples whose band leaves the voxel domain.
+pub const SC_OUT_OF_RANGE: usize = 3;
+/// Step counter: voxel updates.
+pub const SC_UPDATED: usize = 4;
+/// Step counter: distinct blocks touched.
+pub const SC_TOUCHED: usize = 5;
+/// Step counters (`u64` each).
+pub const SC_LEN: usize = 8;
+const _: () = assert!(SC_TOUCHED < SC_LEN);
+/// Abort bit: the miss set is full (grow it, re-run the step).
+pub const ABORT_MISS_SET: u64 = 1;
+/// Abort bit: the step needs more blocks than the pool holds.
+pub const ABORT_POOL_FULL: u64 = 2;
+/// Abort bit: a block hash insert found no free slot (the table holds at
+/// least twice the capacity, so only a sizing bug sets it).
+pub const ABORT_HASH_FULL: u64 = 4;
+
+/// Constants of one device integration step.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepParams {
+    /// Grid constants.
+    pub grid: Grid,
+    /// Weight cap.
+    pub max_weight: u32,
+    /// Colour weight cap.
+    pub max_color_weight: u32,
+    /// `log2` of the block hash slots.
+    pub log2_cap: u32,
+    /// `log2` of the miss-set slots.
+    pub log2_miss: u32,
+    /// Blocks before the step (first new local pool index).
+    pub len: u32,
+    /// Pages before the step (first new page).
+    pub pages: u32,
+    /// Local pool capacity.
+    pub index_cap: u32,
+    /// Page capacity.
+    pub arena_cap: u32,
+    /// The step's epoch (`modified` value of a touched block).
+    pub epoch: u64,
+}
+
+/// Constants of one device meshing pass (one volume or submap).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshParamsDev {
+    /// Applied to positions (`xform`) and normals (`rot`) when `transform`.
+    pub world_from_volume: Rigid,
+    /// Voxel edge (metres).
+    pub voxel_size: f32,
+    /// `voxel_size * 0.5`.
+    pub half_voxel: f32,
+    /// `log2` of the block hash slots.
+    pub log2_cap: u32,
+    /// Smallest valid weight (`>= 1`).
+    pub weight_threshold: u32,
+    /// Non-zero: output normals.
+    pub normals: u32,
+    /// Non-zero: output colours.
+    pub colors: u32,
+    /// Non-zero: map by `world_from_volume`.
+    pub transform: u32,
+    /// Non-zero: triangle indices are global (`index_base + vertex offset
+    /// + local`), else block-local.
+    pub global_index: u32,
+    /// First vertex index of this pass in the output mesh.
+    pub index_base: u32,
 }
 
 // ------------------------------------------------------------- tables ----

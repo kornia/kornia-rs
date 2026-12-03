@@ -154,10 +154,10 @@ impl RaycastMaps {
 
 /// Output slices of one raycast.
 pub(crate) struct RayOut<'a> {
-    depth: Option<&'a mut [f32]>,
-    vertices: &'a mut [f32],
-    normals: &'a mut [f32],
-    colors: Option<&'a mut [u8]>,
+    pub(crate) depth: Option<&'a mut [f32]>,
+    pub(crate) vertices: &'a mut [f32],
+    pub(crate) normals: &'a mut [f32],
+    pub(crate) colors: Option<&'a mut [u8]>,
 }
 
 /// Core constants of a view of one volume.

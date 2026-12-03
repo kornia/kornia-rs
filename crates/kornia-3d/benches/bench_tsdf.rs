@@ -4,13 +4,16 @@
 //! Every iteration integrates the same frame and pose, so after warm-up no
 //! block is allocated and the time is the steady per-frame cost.
 //!
-//!
 //! On the volume those steps build, `raycast` times `raycast_into` from the
 //! integration pose and `mesh` times a full `extract_mesh_into` (normals and
 //! colours on) into a reused mesh; `mesh_update` times `update_mesh_cache`
 //! after one more integration step on a warm cache.
 //!
-//! `cargo bench -p kornia-3d --bench bench_tsdf`
+//! With `--features cuda`, `tsdf_cuda_640x480` times the same integrate,
+//! raycast and full mesh on `CudaTsdfVolume` (each timed batch is bracketed
+//! by stream synchronisations).
+//!
+//! `cargo bench -p kornia-3d --bench bench_tsdf [--features cuda]`
 //! Pool size: `RAYON_NUM_THREADS`.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
@@ -171,5 +174,83 @@ fn bench_raycast_mesh(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(feature = "cuda")]
+fn bench_cuda(c: &mut Criterion) {
+    use kornia_3d::tsdf::CudaTsdfVolume;
+    let stream = cudarc::driver::CudaContext::new(0)
+        .and_then(|ctx| ctx.new_stream())
+        .expect("CUDA device 0");
+    let camera = camera();
+    let range = DepthRange::new(0.1, 4.0).expect("range");
+    let sensor = PinholeSensor::new(&camera, SIZE, range).expect("sensor");
+    let depth = depth();
+    let color = Image::<u8, 3>::from_size_val(SIZE, 128).expect("colour");
+    let obs = [SensorObservation {
+        sensor: &sensor,
+        volume_from_sensor: Pose3d::IDENTITY,
+        depth: (&depth).into(),
+        color: Some(&color),
+    }];
+    // times `iters` calls of `f` between two stream synchronisations
+    let timed = |iters: u64, f: &mut dyn FnMut()| {
+        stream.synchronize().expect("sync");
+        let start = Instant::now();
+        for _ in 0..iters {
+            f();
+        }
+        stream.synchronize().expect("sync");
+        start.elapsed()
+    };
+    let mut group = c.benchmark_group("tsdf_cuda_640x480");
+    for voxel in VOXELS_M {
+        let layout = TsdfLayout::new(voxel, 4.0).expect("layout");
+        let mut vol =
+            CudaTsdfVolume::new(layout, TsdfParams::default(), stream.clone()).expect("volume");
+        for _ in 0..WARMUP_STEPS {
+            vol.integrate(&obs).expect("warm-up step");
+        }
+        let cm = format!("{}cm", voxel * 100.0);
+        group.bench_function(BenchmarkId::new("integrate", &cm), |b| {
+            b.iter_custom(|iters| {
+                timed(iters, &mut || {
+                    black_box(vol.integrate(black_box(&obs)).expect("step"));
+                })
+            })
+        });
+
+        let params = RaycastParams::new(&layout, 0.1, 4.0).expect("raycast params");
+        let mut maps = RaycastMaps::new(SIZE, false).expect("maps");
+        group.bench_function(BenchmarkId::new("raycast", &cm), |b| {
+            b.iter_custom(|iters| {
+                timed(iters, &mut || {
+                    vol.raycast_into(&camera, black_box(&Pose3d::IDENTITY), &params, &mut maps)
+                        .expect("raycast")
+                })
+            })
+        });
+
+        let mesh_params = MeshParams {
+            normals: true,
+            colors: true,
+            ..MeshParams::default()
+        };
+        let mut mesh = TriangleMesh::new();
+        vol.extract_mesh_into(&mesh_params, &mut mesh)
+            .expect("warm-up mesh");
+        group.bench_function(BenchmarkId::new("mesh", &cm), |b| {
+            b.iter_custom(|iters| {
+                timed(iters, &mut || {
+                    vol.extract_mesh_into(black_box(&mesh_params), &mut mesh)
+                        .expect("mesh")
+                })
+            })
+        });
+    }
+    group.finish();
+}
+
+#[cfg(not(feature = "cuda"))]
 criterion_group!(benches, bench_integrate, bench_raycast_mesh);
+#[cfg(feature = "cuda")]
+criterion_group!(benches, bench_integrate, bench_raycast_mesh, bench_cuda);
 criterion_main!(benches);
