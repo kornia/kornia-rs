@@ -157,9 +157,11 @@ pub struct RansacParams {
     /// 0.9999 for fundamental and essential estimation, 0.99 for homography.
     pub confidence: Option<f64>,
     /// If true, after the main RANSAC loop refit the model across ALL inliers
-    /// using a least-squares solver (LO-RANSAC). The refit is kept only if it
-    /// improves the inlier reprojection score. Fundamental and homography
-    /// RANSAC honor this flag; default is `false` for backward compatibility.
+    /// using a least-squares solver (LO-RANSAC). The refit is scored on all
+    /// matches and kept only if it has more inliers, or as many with a lower
+    /// residual sum; the result's mask, count and score are then the refit's.
+    /// Fundamental and homography RANSAC honor this flag; default is `false`
+    /// for backward compatibility.
     pub refit: bool,
 }
 

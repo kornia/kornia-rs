@@ -214,7 +214,8 @@ pub struct PnPRansacResult {
 ///   A refit that errors, or that scores fewer inliers, leaves the minimal-sample pose in place.
 ///   [`PnPRansacResult::refinement`] reports which of those happened, so the caller can see that
 ///   an AP3P request was answered by an EPnP fit rather than having to infer it. The returned
-///   [`PnPRansacResult::inliers`] are the minimal-sample pose's either way.
+///   [`PnPRansacResult::inliers`] are always the returned pose's own, scored on all observations
+///   at the threshold: the refit's after an applied refit, the minimal-sample pose's otherwise.
 /// - Minimum correspondence count is kernel- and refine-aware: AP3P with `refine: false` needs
 ///   only 3, everything else needs 4 because the EPnP refit does.
 ///
@@ -400,8 +401,8 @@ pub fn solve_pnp_ransac(
         }
     };
 
-    // Recompute reprojection error on inliers only; points the returned pose
-    // puts behind the camera are skipped.
+    // Reprojection RMSE over the returned pose's own inliers. The scorer never
+    // counts a point the pose puts behind the camera, so each has an error.
     let mut sum_sq_inliers: f32 = 0.0;
     for &index in &best_inliers {
         if let Some(squared_error) = problem.squared_error(&final_pose, index) {
@@ -1889,23 +1890,8 @@ mod tests {
             image.push(Vec2F32::new(image[1].x + dx, image[1].y));
         }
         let k = k_default();
-        let (intr_x, intr_y) = intrinsics_as_vectors(&k);
         let base = PnPMethod::AP3PDefault;
-        let mut problem = PnpProblem {
-            world: &world,
-            image: &image,
-            k: &k,
-            distortion: None,
-            base: &base,
-            is_ap3p: true,
-            sample_size: AP3P_SAMPLE_SIZE,
-            intr_x,
-            intr_y,
-            w_min: Vec::new(),
-            i_min: Vec::new(),
-            draws: 0,
-            candidates: Vec::new(),
-        };
+        let mut problem = pnp_problem(&world, &image, &k, &base);
         let n = world.len();
         let sprt = SPRTConfig {
             epsilon: 0.5,
