@@ -17,6 +17,8 @@
 *   **Optimization Ready:** Analytical Jacobians for all group operations.
 *   **Linear Algebra:** Typed vectors and matrices (`Vec3F32`, `Mat4F32`) with SIMD acceleration (via `glam`).
 *   **Fixed-size f64 blocks:** `SMatF64<R, C>` / `SVecF64<N>` past 4x4 (`Mat6F64`, `Mat9F64`, `Mat15F64`), via `nalgebra`, for pose and IMU-state Jacobians and covariances.
+*   **Rotation projection:** `Mat3F64::nearest_rotation` / `SO3F64::from_matrix_nearest` give the rotation nearest to a 3x3 matrix in the Frobenius norm (SVD).
+*   **f32 / f64 conversions:** exact `From` impls from `Mat3AF32`, `Vec3AF32` and `Vec2F32` to `Mat3F64`, `Vec3F64` and `Vec2F64`; `Mat3F64::as_mat3af32` / `Vec3F64::as_vec3af32` round back to `f32`.
 *   **Quaternions:** Robust unit quaternion support for 3D rotations.
 
 ## 📦 Installation
@@ -75,7 +77,7 @@ fn main() {
 *   **`vec`**: Vector types (`Vec2`, `Vec3`, `Vec4`, and dynamic `DVec`).
 *   **`mat`**: Matrix types (`Mat2`, `Mat3`, `Mat4`, and dynamic `DMat`).
 *   **`quat`**: Quaternion types.
-*   **`linalg`**: General linear algebra helpers (`svd3`, `cholesky`, and Umeyama rigid/similarity alignment including the outlier-robust `umeyama_f64_robust`).
+*   **`linalg`**: General linear algebra helpers (`svd3`, `cholesky`, and Umeyama rigid/similarity alignment including 4-DoF gravity-preserving `umeyama_yaw_f64` and outlier-robust `umeyama_f64_robust`).
 *   **`optim`**: Factor graph optimization module.
 *   **`param`**: Parameterization utilities.
 

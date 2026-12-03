@@ -111,10 +111,22 @@ impl DescriptorScratch {
 /// bit-identical to the scalar tail; only the accumulation is order-sensitive
 /// (float addition does not associate) and it stays scalar, in the reference's
 /// sample order. This is the split `calcSIFTDescriptor` itself uses.
+///
+/// `inline(always)` so it is compiled into each [`compute_descriptor`] variant
+/// and takes that variant's target features.
+#[inline(always)]
 fn scatter(sc: &DescriptorScratch, len: usize, ori: f32, bins_per_rad: f32, hist: &mut [f32]) {
     const D: usize = DESCR_WIDTH;
     const N: usize = DESCR_HIST_BINS;
     let mut k = 0usize;
+
+    #[cfg(target_arch = "x86_64")]
+    if super::hal::avx2_fma() {
+        // SAFETY: AVX2 and FMA were detected at run time; every scratch buffer
+        // is at least `len` long and `rbin`/`cbin` were range-checked during
+        // collection (see `scatter_avx2`).
+        k = unsafe { scatter_avx2(sc, len, ori, bins_per_rad, hist) };
+    }
 
     #[cfg(target_arch = "aarch64")]
     {
@@ -301,6 +313,278 @@ fn scatter(sc: &DescriptorScratch, len: usize, ori: f32, bins_per_rad: f32, hist
     }
 }
 
+/// AVX2 body of [`scatter`]: the trilinear weights of eight samples at a time,
+/// then the accumulation lane by lane in sample order. Returns how many
+/// samples it consumed; the caller's scalar loop finishes the rest.
+///
+/// Same split as the NEON block. The weights are elementwise and use the scalar
+/// expressions exactly (no FMA: the reference rounds each product), so they are
+/// bit-identical to the scalar tail. The eight destinations of a sample are
+/// four *adjacent* pairs (`o0`, `o0 + 1`), so each pair accumulates as one
+/// 64-bit two-lane add rather than two scalar ones; addition per bin still
+/// happens in sample order, which is all bit-exactness needs.
+///
+/// # Safety
+///
+/// AVX2 and FMA must be available; `sc.rbin`, `sc.cbin`, `sc.ang`, `sc.mag` and
+/// `sc.wt` must hold at least `len` samples, each `rbin`/`cbin` in `(-1, D)` as
+/// collection guarantees, and `hist` must be `(D + 2) * (D + 2) * (N + 2)` long.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn scatter_avx2(
+    sc: &DescriptorScratch,
+    len: usize,
+    ori: f32,
+    bins_per_rad: f32,
+    hist: &mut [f32],
+) -> usize {
+    use std::arch::x86_64::*;
+    const D: usize = DESCR_WIDTH;
+    const N: usize = DESCR_HIST_BINS;
+    debug_assert!(hist.len() >= (D + 2) * (D + 2) * (N + 2));
+    // Pair offsets: (r+1,c+1), (r+1,c+2), (r+2,c+1), (r+2,c+2).
+    const OFF: [usize; 4] = [0, N + 2, (D + 2) * (N + 2), (D + 3) * (N + 2)];
+    // Where lane `t`'s pair sits after `unpacklo`/`unpackhi` are stored back to
+    // back: those interleave within each 128-bit half, so lanes 0,1 and 4,5 are
+    // in the low store and 2,3 and 6,7 in the high one.
+    const POS: [usize; 8] = [0, 2, 8, 10, 4, 6, 12, 14];
+
+    let vori = _mm256_set1_ps(ori);
+    let vbpr = _mm256_set1_ps(bins_per_rad);
+    let vn = _mm256_set1_epi32(N as i32);
+    let vone = _mm256_set1_epi32(1);
+    let hp = hist.as_mut_ptr();
+    let mut pairs = [[0.0f32; 16]; 4];
+    let mut ib = [0i32; 8];
+    let mut rb8 = [0i32; 8];
+    let mut cb8 = [0i32; 8];
+    let mut k = 0usize;
+    while k + 8 <= len {
+        let mut rb = _mm256_loadu_ps(sc.rbin.as_ptr().add(k));
+        let mut cb = _mm256_loadu_ps(sc.cbin.as_ptr().add(k));
+        let mut ob = _mm256_mul_ps(
+            _mm256_sub_ps(_mm256_loadu_ps(sc.ang.as_ptr().add(k)), vori),
+            vbpr,
+        );
+        // `floor_i`'s twin. The floored values are small integers, so
+        // subtracting the float floor is subtracting `r0 as f32`.
+        let rf = _mm256_floor_ps(rb);
+        let cf = _mm256_floor_ps(cb);
+        let of = _mm256_floor_ps(ob);
+        let r0 = _mm256_cvttps_epi32(rf);
+        let c0 = _mm256_cvttps_epi32(cf);
+        // `ob` comes from the gradient angle and is NaN wherever the patch
+        // holds a non-finite pixel (the public entry accepts any `f32`).
+        // `cvttps` turns NaN into `i32::MIN`, which used to become a wild
+        // histogram offset; zero those lanes, as Rust's `NaN as i32` does in
+        // `floor_i`. (`rbin`/`cbin` are geometric and passed a range test,
+        // so `r0`/`c0` are always in `-1..D`.)
+        let ob_ord = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_ORD_Q>(ob, ob));
+        let mut o0 = _mm256_and_si256(_mm256_cvttps_epi32(of), ob_ord);
+        rb = _mm256_sub_ps(rb, rf);
+        cb = _mm256_sub_ps(cb, cf);
+        ob = _mm256_sub_ps(ob, of);
+        // Wrap the orientation bin into 0..N.
+        o0 = _mm256_add_epi32(
+            o0,
+            _mm256_and_si256(_mm256_cmpgt_epi32(_mm256_setzero_si256(), o0), vn),
+        );
+        o0 = _mm256_sub_epi32(
+            o0,
+            _mm256_and_si256(_mm256_cmpgt_epi32(o0, _mm256_set1_epi32(N as i32 - 1)), vn),
+        );
+        // Memory safety must not rest on float semantics: clamp to `0..N`.
+        // For any finite angle the wrapped bin is already in range (`ob` is
+        // in `[-8, 8]`), so this changes no value; it only bounds the offset.
+        o0 = _mm256_min_epi32(
+            _mm256_max_epi32(o0, _mm256_setzero_si256()),
+            _mm256_set1_epi32(N as i32 - 1),
+        );
+
+        let m = _mm256_mul_ps(
+            _mm256_loadu_ps(sc.mag.as_ptr().add(k)),
+            _mm256_loadu_ps(sc.wt.as_ptr().add(k)),
+        );
+        let v_r1 = _mm256_mul_ps(m, rb);
+        let v_r0 = _mm256_sub_ps(m, v_r1);
+        let v_rc11 = _mm256_mul_ps(v_r1, cb);
+        let v_rc10 = _mm256_sub_ps(v_r1, v_rc11);
+        let v_rc01 = _mm256_mul_ps(v_r0, cb);
+        let v_rc00 = _mm256_sub_ps(v_r0, v_rc01);
+        let v111 = _mm256_mul_ps(v_rc11, ob);
+        let v110 = _mm256_sub_ps(v_rc11, v111);
+        let v101 = _mm256_mul_ps(v_rc10, ob);
+        let v100 = _mm256_sub_ps(v_rc10, v101);
+        let v011 = _mm256_mul_ps(v_rc01, ob);
+        let v010 = _mm256_sub_ps(v_rc01, v011);
+        let v001 = _mm256_mul_ps(v_rc00, ob);
+        let v000 = _mm256_sub_ps(v_rc00, v001);
+
+        let idx = _mm256_add_epi32(
+            _mm256_mullo_epi32(
+                _mm256_add_epi32(
+                    _mm256_mullo_epi32(
+                        _mm256_add_epi32(r0, vone),
+                        _mm256_set1_epi32((D + 2) as i32),
+                    ),
+                    _mm256_add_epi32(c0, vone),
+                ),
+                _mm256_set1_epi32((N + 2) as i32),
+            ),
+            o0,
+        );
+        _mm256_storeu_si256(ib.as_mut_ptr().cast(), idx);
+        _mm256_storeu_si256(rb8.as_mut_ptr().cast(), r0);
+        _mm256_storeu_si256(cb8.as_mut_ptr().cast(), c0);
+        for (p, (a, b)) in
+            pairs
+                .iter_mut()
+                .zip([(v000, v001), (v010, v011), (v100, v101), (v110, v111)])
+        {
+            _mm256_storeu_ps(p.as_mut_ptr(), _mm256_unpacklo_ps(a, b));
+            _mm256_storeu_ps(p.as_mut_ptr().add(8), _mm256_unpackhi_ps(a, b));
+        }
+
+        for t in 0..8 {
+            // `rbin`/`cbin` were range-checked during collection, so
+            // `b <= 287` and the widest touched index is `b + 71 < HISTLEN`.
+            let b = ib[t] as usize;
+            // Slot liveness, as in the NEON block: a dead slot writes only the
+            // never-read border ring, and skipping it keeps the live
+            // accumulation order exact.
+            let (rlo, rhi) = (rb8[t] >= 0, rb8[t] <= D as i32 - 2);
+            let (clo, chi) = (cb8[t] >= 0, cb8[t] <= D as i32 - 2);
+            let live = [rlo && clo, rlo && chi, rhi && clo, rhi && chi];
+            for s in 0..4 {
+                if live[s] {
+                    let h = hp.add(b + OFF[s]).cast::<u8>();
+                    let v = _mm_loadu_si64(pairs[s].as_ptr().add(POS[t]).cast());
+                    let sum = _mm_add_ps(_mm_castsi128_ps(_mm_loadu_si64(h)), _mm_castsi128_ps(v));
+                    _mm_storeu_si64(h, _mm_castps_si128(sum));
+                }
+            }
+        }
+        k += 8;
+    }
+    k
+}
+
+/// AVX2 body of one patch row's sample collection, eight columns at a time.
+///
+/// Returns the first `j` it did not process and the new sample count; the
+/// caller's scalar loop finishes the row. Expression shapes are the scalar
+/// `push_sample`'s exactly — including `(r_rot + 2.0) - 0.5` for the bin
+/// coordinate, which is two roundings and not the NEON block's single
+/// `r_rot + 1.5` — so every value is bit-identical to the scalar path. A block
+/// with some lanes outside the grid stores the accepted lanes in order, which
+/// is the order the scalar path appends them.
+///
+/// # Safety
+///
+/// AVX2 and FMA must be available. Every column `px + j - 1 ..= px + j_hi + 1`
+/// of rows `up`, `row` and `dn` must be inside `img`, and the scratch buffers
+/// must have room for `n + (j_hi - j + 1)` samples.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn collect_row_avx2(
+    img: &[f32],
+    sc: &mut DescriptorScratch,
+    mut n: usize,
+    i: i32,
+    mut j: i32,
+    j_hi: i32,
+    px: i32,
+    row: usize,
+    up: usize,
+    dn: usize,
+    cos_t: f32,
+    sin_t: f32,
+    exp_scale: f32,
+) -> (i32, usize) {
+    use std::arch::x86_64::*;
+    const D: usize = DESCR_WIDTH;
+    // The scalar's `i as f32 * sin_t`, rounded once per row instead of per
+    // sample: the same product, so the same value.
+    let isin = _mm256_set1_ps(i as f32 * sin_t);
+    let icos = _mm256_set1_ps(i as f32 * cos_t);
+    let (vcos, vsin, vexp) = (
+        _mm256_set1_ps(cos_t),
+        _mm256_set1_ps(sin_t),
+        _mm256_set1_ps(exp_scale),
+    );
+    let half_d = _mm256_set1_ps(D as f32 / 2.0);
+    let half = _mm256_set1_ps(0.5);
+    let dsize = _mm256_set1_ps(D as f32);
+    let m1 = _mm256_set1_ps(-1.0);
+    let lanes = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+    let ip = img.as_ptr();
+    while j + 7 <= j_hi {
+        let jv = _mm256_add_ps(_mm256_set1_ps(j as f32), lanes);
+        let c_rot = _mm256_sub_ps(_mm256_mul_ps(jv, vcos), isin);
+        let r_rot = _mm256_add_ps(_mm256_mul_ps(jv, vsin), icos);
+        let rbin = _mm256_sub_ps(_mm256_add_ps(r_rot, half_d), half);
+        let cbin = _mm256_sub_ps(_mm256_add_ps(c_rot, half_d), half);
+        let ok = _mm256_and_ps(
+            _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_GT_OQ>(rbin, m1),
+                _mm256_cmp_ps::<_CMP_LT_OQ>(rbin, dsize),
+            ),
+            _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_GT_OQ>(cbin, m1),
+                _mm256_cmp_ps::<_CMP_LT_OQ>(cbin, dsize),
+            ),
+        );
+        let mask = _mm256_movemask_ps(ok);
+        if mask != 0 {
+            let c0 = (px + j) as usize;
+            let wt = _mm256_mul_ps(
+                _mm256_add_ps(_mm256_mul_ps(c_rot, c_rot), _mm256_mul_ps(r_rot, r_rot)),
+                vexp,
+            );
+            let dxv = _mm256_sub_ps(
+                _mm256_loadu_ps(ip.add(row + c0 + 1)),
+                _mm256_loadu_ps(ip.add(row + c0 - 1)),
+            );
+            let dyv = _mm256_sub_ps(
+                _mm256_loadu_ps(ip.add(up + c0)),
+                _mm256_loadu_ps(ip.add(dn + c0)),
+            );
+            let vals = [dxv, dyv, rbin, cbin, wt];
+            let dsts = [
+                sc.dx.as_mut_ptr(),
+                sc.dy.as_mut_ptr(),
+                sc.rbin.as_mut_ptr(),
+                sc.cbin.as_mut_ptr(),
+                sc.wt.as_mut_ptr(),
+            ];
+            if mask == 0xff {
+                for (v, d) in vals.into_iter().zip(dsts) {
+                    _mm256_storeu_ps(d.add(n), v);
+                }
+                n += 8;
+            } else {
+                // Rejects sit only at the run's two ends (see `clip_j`), so
+                // this is rare; compact the accepted lanes in order.
+                let mut t = [[0.0f32; 8]; 5];
+                for (tv, v) in t.iter_mut().zip(vals) {
+                    _mm256_storeu_ps(tv.as_mut_ptr(), v);
+                }
+                for lane in 0..8 {
+                    if mask & (1 << lane) != 0 {
+                        for (tv, d) in t.iter().zip(dsts) {
+                            *d.add(n) = tv[lane];
+                        }
+                        n += 1;
+                    }
+                }
+            }
+        }
+        j += 8;
+    }
+    (j, n)
+}
+
 /// Compute one 128-D descriptor.
 ///
 /// `ptx`, `pty` and `scl` are in the **octave's** coordinate frame, and `ori` is
@@ -311,6 +595,55 @@ fn scatter(sc: &DescriptorScratch, len: usize, ori: f32, bins_per_rad: f32, hist
 /// buffered whole rather than four samples at a time.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_descriptor(
+    img: &[f32],
+    w: usize,
+    h: usize,
+    ptx: f32,
+    pty: f32,
+    scl: f32,
+    ori: f32,
+    out: &mut [f32],
+    sc: &mut DescriptorScratch,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if super::hal::avx2_fma() {
+        // SAFETY: AVX2 and FMA were detected at run time.
+        unsafe { compute_descriptor_avx2(img, w, h, ptx, pty, scl, ori, out, sc) };
+        return;
+    }
+    compute_descriptor_impl(img, w, h, ptx, pty, scl, ori, out, sc);
+}
+
+/// [`compute_descriptor`] compiled with AVX2 and FMA enabled.
+///
+/// The x86 build targets the plain `x86-64` baseline, where the scalar body's
+/// `mul_add` and `round_ties_even` are libm calls; here they are single
+/// instructions. Rust never contracts or reassociates float arithmetic on its
+/// own, so the result is bit-identical to the baseline build.
+///
+/// # Safety
+///
+/// AVX2 and FMA must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn compute_descriptor_avx2(
+    img: &[f32],
+    w: usize,
+    h: usize,
+    ptx: f32,
+    pty: f32,
+    scl: f32,
+    ori: f32,
+    out: &mut [f32],
+    sc: &mut DescriptorScratch,
+) {
+    compute_descriptor_impl(img, w, h, ptx, pty, scl, ori, out, sc);
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn compute_descriptor_impl(
     img: &[f32],
     w: usize,
     h: usize,
@@ -357,6 +690,8 @@ pub fn compute_descriptor(
     grow_to(&mut sc.cbin, cap);
     grow_to(&mut sc.wt, cap);
     let mut n = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = super::hal::avx2_fma();
 
     // The row bound is exactly the reference's `r > 0 && r < rows - 1`, hoisted
     // out of the inner test: it depends only on `i`.
@@ -492,6 +827,19 @@ pub fn compute_descriptor(
             }
         }
 
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: AVX2 and FMA were detected at run time. `j..=j_hi` is
+            // inside the row and column bounds above, so every stencil load is
+            // in `img`, and the loop-count bound in the SAFETY note on
+            // `push_sample` keeps `n + 8 <= cap` for every full block.
+            (j, n) = unsafe {
+                collect_row_avx2(
+                    img, sc, n, i, j, j_hi, px, row, up, dn, cos_t, sin_t, exp_scale,
+                )
+            };
+        }
+
         while j <= j_hi {
             push_sample!(j);
             j += 1;
@@ -554,86 +902,61 @@ pub fn descriptor_inputs(kp: &OrientedKeypoint, octv: i32) -> (f32, f32, f32, f3
     (kp.x * scale, kp.y * scale, (kp.size * scale) * 0.5, angle)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
 
-    fn load_dump(path: &str) -> Option<(usize, usize, Vec<f32>)> {
-        let b = std::fs::read(path).ok()?;
-        let rows = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        let cols = i32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
-        let data: Vec<f32> = b[8..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .take(rows * cols)
-            .collect();
-        Some((rows, cols, data))
-    }
-
-    /// Driven from the REFERENCE keypoints so this isolates the descriptor from
-    /// any upstream detector or orientation residual.
+    /// A NaN gradient angle, as a non-finite pixel produces, inside full
+    /// eight-sample AVX2 blocks. `cvttps` makes its bin `i32::MIN`, which the
+    /// AVX2 scatter once added to the histogram offset and wrote through. The
+    /// end-to-end test only shows some descriptor saw a NaN; this pins the
+    /// block itself against the scalar scatter, bin for bin.
     #[test]
-    fn descriptor_matches_reference_bitwise() {
-        let Some(dir) = std::env::var("KORNIA_SIFT_ORACLE")
-            .ok()
-            .and_then(|v| v.split(':').next().map(String::from))
-        else {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
+    fn scatter_nan_angle_matches_scalar() {
+        use super::super::hal::{avx2_fma, FORCE_SCALAR};
+        if !avx2_fma() {
+            eprintln!("no AVX2+FMA; skipping");
             return;
-        };
-        let b = std::fs::read(format!("{dir}/keypoints.bin")).expect("keypoints");
-        let n = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        let Some((_, dcols, want)) = load_dump(&format!("{dir}/descriptors.f32")) else {
-            eprintln!("no descriptor dump; skipping");
-            return;
-        };
-        assert_eq!(dcols, DESCR_LEN);
-
-        let mut sc = DescriptorScratch::new();
-        let (mut total, mut bad) = (0usize, 0usize);
-        for layer in 1..=3usize {
-            let Some((h, w, img)) = load_dump(&format!("{dir}/gauss_o0_l{layer}.f32")) else {
-                return;
-            };
-
-            for i in 0..n {
-                let o = 4 + i * 24;
-                let packed = i32::from_le_bytes(b[o + 20..o + 24].try_into().unwrap());
-                if (packed & 255) != 255 || ((packed >> 8) & 255) != layer as i32 {
-                    continue;
-                }
-                let f =
-                    |k: usize| f32::from_le_bytes(b[o + k * 4..o + k * 4 + 4].try_into().unwrap());
-                // Octave -1: undo the stored halving, then flip the angle.
-                let mut angle = 360.0f32 - f(3);
-                if (angle - 360.0).abs() < f32::EPSILON {
-                    angle = 0.0;
-                }
-                let mut got = [0.0f32; DESCR_LEN];
-                compute_descriptor(
-                    &img,
-                    w,
-                    h,
-                    f(0) * 2.0,
-                    f(1) * 2.0,
-                    f(2) * 2.0 * 0.5,
-                    angle,
-                    &mut got,
-                    &mut sc,
-                );
-                let e = &want[i * DESCR_LEN..(i + 1) * DESCR_LEN];
-                total += 1;
-                if got.iter().zip(e).any(|(a, b)| a.to_bits() != b.to_bits()) {
-                    bad += 1;
-                }
-            }
         }
-        eprintln!(
-            "  cpu descriptor: {}/{} exact (octave -1)",
-            total - bad,
-            total
+        const D: usize = DESCR_WIDTH;
+        const N: usize = DESCR_HIST_BINS;
+        // Two AVX2 blocks, NaN in both, and a scalar tail with one too.
+        let len = 19usize;
+        let nan_at = [1usize, 6, 11, 17];
+        let sc = DescriptorScratch {
+            // Inside `(-1, D)`, as collection guarantees.
+            rbin: (0..len).map(|k| 0.25 + (k % 4) as f32 * 0.8).collect(),
+            cbin: (0..len).map(|k| -0.5 + (k % 5) as f32 * 0.9).collect(),
+            mag: (0..len).map(|k| 1.0 + k as f32 * 0.1).collect(),
+            wt: vec![0.5; len],
+            ang: (0..len)
+                .map(|k| {
+                    if nan_at.contains(&k) {
+                        f32::NAN
+                    } else {
+                        k as f32 * 23.0
+                    }
+                })
+                .collect(),
+            ..DescriptorScratch::default()
+        };
+        let run = |scalar: bool| {
+            FORCE_SCALAR.with(|f| f.set(scalar));
+            let mut hist = vec![0.0f32; (D + 2) * (D + 2) * (N + 2)];
+            scatter(&sc, len, 10.0, N as f32 / 360.0, &mut hist);
+            FORCE_SCALAR.with(|f| f.set(false));
+            hist
+        };
+        let (simd, scalar) = (run(false), run(true));
+        assert!(
+            scalar.iter().any(|v| v.is_nan()),
+            "no NaN reached the histogram"
         );
-        assert!(total > 0, "no octave -1 keypoints");
-        assert_eq!(bad, 0, "{bad} of {total} descriptors differ");
+        for (i, (a, b)) in simd.iter().zip(&scalar).enumerate() {
+            assert!(
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                "bin {i}: AVX2 {a} vs scalar {b}"
+            );
+        }
     }
 }

@@ -172,7 +172,7 @@ pub fn find_homography_py(
 
 /// Estimate a fundamental matrix between two point sets — cv2.findFundamentalMat-style.
 ///
-/// # Arguments
+/// Args:
 ///     pts1: `(N, 2)` float64 source points (N ≥ 7 for RANSAC, N ≥ 8 for DLT).
 ///     pts2: `(N, 2)` float64 destination points (same length as pts1).
 ///     method: `0` for direct 8-point DLT (least-squares over all points, no
@@ -188,24 +188,25 @@ pub fn find_homography_py(
 ///     solver: "7point" (default; minimal solutions violating the oriented
 ///             epipolar constraint are skipped) or "8point" for RANSAC;
 ///             method=0 uses 8-point DLT.
+///     refit: after sampling, refine the winner with LO+ threshold annealing
+///            and then DEGENSAC dominant-plane recovery (RANSAC only; ignored
+///            for method=0). Default False.
 ///
-/// # Returns
+/// Returns:
 ///     `(F, inlier_mask)` where:
 ///     * `F` — `(3, 3)` float64 row-major fundamental matrix satisfying
 ///       `x2ᵀ · F · x1 = 0` for corresponding points.
 ///     * `inlier_mask` — `(N,)` uint8; for method=0 it's all-ones; for RANSAC
 ///       it's 1 on inliers, 0 on outliers.
 ///
-/// # Errors
+/// Raises:
+///     ValueError: singular/insufficient input, an unknown solver, an invalid
+///         confidence, or RANSAC failure.
 ///
-/// Returns `ValueError` on singular/insufficient input, an unknown solver,
-/// or RANSAC failure.
-///
-/// # Example
-///
-/// ```python
-/// f, mask = kornia_rs.k3d.find_fundamental(pts1, pts2, method=8, solver="7point", seed=0)
-/// ```
+/// Example:
+///     ```python
+///     f, mask = kornia_rs.k3d.find_fundamental(pts1, pts2, method=8, seed=0, refit=True)
+///     ```
 #[pyfunction(name = "find_fundamental")]
 #[pyo3(signature = (
     pts1,
@@ -218,6 +219,7 @@ pub fn find_homography_py(
     *,
     solver="7point",
     confidence=0.9999,
+    refit=false,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_fundamental_py(
@@ -231,6 +233,7 @@ pub fn find_fundamental_py(
     seed: Option<u64>,
     solver: &str,
     confidence: f64,
+    refit: bool,
 ) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray1<u8>>)> {
     let ransac_solver = match solver {
         "7point" => ransac_fundamental_fn,
@@ -273,7 +276,7 @@ pub fn find_fundamental_py(
                 min_inliers,
                 random_seed: seed,
                 confidence: Some(confidence),
-                refit: false,
+                refit,
             };
             let res = py
                 .detach(|| ransac_solver(&x1, &x2, &params))

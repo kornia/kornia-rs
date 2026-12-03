@@ -623,7 +623,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // estimators wired into a single `kornia_rs.ransac.*` namespace. The
     // Python signatures mirror OpenCV's calling convention so that
     // benchmark scripts can swap one import for the other.
-    ransac::register(py, m)?;
+    let ransac_mod = ransac::register(py, m)?;
 
     // CPU submodule — runtime SIMD feature probe. Lets installed wheels
     // self-report which SIMD paths the host actually exposes, complementing
@@ -666,6 +666,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("kornia_rs.io", &io_mod),
         ("kornia_rs.imgproc", &imgproc_mod),
         ("kornia_rs.k3d", &k3d_mod),
+        ("kornia_rs.ransac", &ransac_mod),
         ("kornia_rs.apriltag", &apriltag_mod),
         ("kornia_rs.augmentations", &aug_mod),
         ("kornia_rs.pipeline", &pipeline_mod),

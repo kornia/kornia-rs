@@ -634,8 +634,8 @@ where
 mod tests {
     use super::*;
     use crate::ransac::{
-        estimators::FundamentalEstimator, ConsensusOutcome, Match2d2d, SPRTConfig,
-        ThresholdConsensus, UniformSampler,
+        estimators::{FundamentalEstimator, HomographyEstimator},
+        ConsensusOutcome, Match2d2d, SPRTConfig, ThresholdConsensus, UniformSampler,
     };
     use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
     use rand::{rngs::StdRng, SeedableRng};
@@ -1163,6 +1163,41 @@ mod tests {
             "wrong-prior SPRT only kept {} of 40 true inliers",
             result.inlier_count()
         );
+    }
+
+    /// A prior at or below the chance that a bad model matches a point (0.05)
+    /// made every inlier count against a model, so on exact data SPRT
+    /// rejected the perfect homography in every draw.
+    #[test]
+    fn test_sprt_prior_below_chance_keeps_exact_model() {
+        let matches: Vec<Match2d2d> = (0..32u32)
+            .map(|i| {
+                let p = Vec2F64::new(
+                    f64::from(i * 97 % 640) + 0.31 * f64::from(i),
+                    f64::from(i * 61 % 480) + 0.17 * f64::from(i * i % 13),
+                );
+                Match2d2d::new(p, Vec2F64::new(p.x + 8.0, p.y + 15.0))
+            })
+            .collect();
+        for epsilon in [0.01, 0.04, 0.05] {
+            let cfg = RansacConfig {
+                max_iters: 40,
+                inlier_threshold: 4.0,
+                sprt: Some(SPRTConfig::new(epsilon, 0.01)),
+                ..Default::default()
+            };
+            let mut sampler = UniformSampler::new(StdRng::seed_from_u64(0));
+            let result = run_with_rng(
+                &HomographyEstimator,
+                &ThresholdConsensus { threshold: 4.0 },
+                &mut sampler,
+                &matches,
+                &cfg,
+                &mut StdRng::seed_from_u64(1),
+            );
+            assert!(result.model.is_some(), "epsilon = {epsilon}");
+            assert_eq!(result.inlier_count(), 32, "epsilon = {epsilon}");
+        }
     }
 
     /// With a *correct* prior SPRT must not regress vs plain RANSAC:

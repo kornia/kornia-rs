@@ -19,6 +19,7 @@ from . import imgproc as imgproc
 from . import io as io
 from . import k3d as k3d
 from . import pipeline as pipeline
+from . import ransac as ransac
 from . import segmentation as segmentation
 
 IMAGENET_MEAN: tuple[float, float, float]

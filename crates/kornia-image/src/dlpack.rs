@@ -36,7 +36,7 @@ pub fn image_to_dlpack<T, const C: usize>(img: Image<T, C>) -> *mut DLManagedTen
 where
     T: DlpackElem + 'static + Send,
 {
-    // Image<T,C,A> is a newtype over Tensor<T,3,A>; delegate directly.
+    // Image<T, C> is a newtype over Tensor<T, 3>; delegate directly.
     tensor_to_dlpack(img.0)
 }
 
@@ -223,7 +223,6 @@ mod tests {
 
     use dlpack_rs::ffi::{DLManagedTensor, DLTensor};
     use dlpack_rs::safe;
-    use kornia_tensor::host_alloc;
 
     use crate::image::ImageSize;
 
@@ -287,7 +286,7 @@ mod tests {
             assert_eq!(s, &[2i64, 3, 3]);
             // dtype code must be K_DL_UINT (1) and bits==8
             use dlpack_rs::ffi::K_DL_UINT;
-            assert_eq!(dl.dtype.code, K_DL_UINT as u8);
+            assert_eq!(dl.dtype.code, K_DL_UINT);
             assert_eq!(dl.dtype.bits, 8);
         }
 
@@ -331,10 +330,7 @@ mod tests {
             let s = std::slice::from_raw_parts(dl.shape, 3);
             assert_eq!(s, &[2i64, 3, 3], "shape must be [H=2, W=3, C=3]");
             use dlpack_rs::ffi::K_DL_UINT;
-            assert_eq!(
-                dl.dtype.code, K_DL_UINT as u8,
-                "dtype code must be K_DL_UINT"
-            );
+            assert_eq!(dl.dtype.code, K_DL_UINT, "dtype code must be K_DL_UINT");
             assert_eq!(dl.dtype.bits, 8, "dtype bits must be 8");
 
             // Fire the deleter — must not panic.
@@ -469,7 +465,7 @@ mod tests {
         use dlpack_rs::ffi::{DLDevice, K_DL_CUDA};
 
         // shape [2,4,1], f32, CUDA device 1
-        let data: Vec<f32> = vec![0.0f32; 2 * 4 * 1];
+        let data: Vec<f32> = vec![0.0f32; 2 * 4];
         let shape_arr: Vec<i64> = vec![2i64, 4, 1];
 
         let device = DLDevice {

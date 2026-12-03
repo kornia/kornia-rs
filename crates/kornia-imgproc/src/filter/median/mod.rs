@@ -1238,7 +1238,7 @@ mod cuda_wide_tests {
     use crate::cuda::color::test_utils::default_stream;
     use kornia_image::ImageSize;
 
-    fn device_equals_host<T, const C: usize>(gen: impl Fn(usize) -> T, bits: impl Fn(T) -> u32)
+    fn device_equals_host<T, const C: usize>(sample: impl Fn(usize) -> T, bits: impl Fn(T) -> u32)
     where
         T: MedianBlur + Default + cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits,
     {
@@ -1248,7 +1248,7 @@ mod cuda_wide_tests {
                 width: w,
                 height: h,
             };
-            let data: Vec<T> = (0..w * h * C).map(&gen).collect();
+            let data: Vec<T> = (0..w * h * C).map(&sample).collect();
             let src = Image::<T, C>::new(size, data).unwrap();
             for ksize in [3usize, 5] {
                 let mut cpu = Image::<T, C>::from_size_val(size, T::default()).unwrap();
@@ -1286,58 +1286,14 @@ mod cuda_wide_tests {
             f32::NAN,
             -f32::NAN,
         ];
-        let gen = |i: usize| {
+        let sample = |i: usize| {
             if i.is_multiple_of(7) {
                 special[(i / 7) % special.len()]
             } else {
                 (((i * 2654435761) >> 16) as u16) as f32 * 1e-3 - 30.0
             }
         };
-        device_equals_host::<f32, 1>(gen, f32::to_bits);
-        device_equals_host::<f32, 3>(gen, f32::to_bits);
-    }
-}
-
-#[cfg(test)]
-mod probe_tests {
-    use super::*;
-    use kornia_image::ImageSize;
-
-    #[test]
-    #[ignore]
-    fn median_bilateral_probe() {
-        let (w, h) = (1920usize, 1080usize);
-        let data: Vec<u8> = (0..w * h)
-            .map(|i| ((i * 2654435761usize) >> 24) as u8)
-            .collect();
-        let src = Image::<u8, 1>::new(
-            ImageSize {
-                width: w,
-                height: h,
-            },
-            data,
-        )
-        .unwrap();
-        let mut dst = Image::<u8, 1>::from_size_val(src.size(), 0).unwrap();
-        for (name, k) in [("median3", 3usize), ("median5", 5)] {
-            let mut best = f64::INFINITY;
-            for _ in 0..5 {
-                let t = std::time::Instant::now();
-                for _ in 0..10 {
-                    median_blur(&src, &mut dst, k).unwrap();
-                }
-                best = best.min(t.elapsed().as_secs_f64() / 10.0);
-            }
-            println!("{name}: {:.3} ms", best * 1e3);
-        }
-        let mut best = f64::INFINITY;
-        for _ in 0..3 {
-            let t = std::time::Instant::now();
-            for _ in 0..5 {
-                crate::filter::bilateral_filter(&src, &mut dst, 5, 50.0, 50.0).unwrap();
-            }
-            best = best.min(t.elapsed().as_secs_f64() / 5.0);
-        }
-        println!("bilateral: {:.3} ms", best * 1e3);
+        device_equals_host::<f32, 1>(sample, f32::to_bits);
+        device_equals_host::<f32, 3>(sample, f32::to_bits);
     }
 }

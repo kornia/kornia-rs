@@ -33,10 +33,6 @@ target_compile_options(kornia_cpp_tests PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4>
 )
 
-# Copy test data to build directory for easy access
-file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/../../tests/data
-     DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
-
 # Enable CTest
 enable_testing()
 

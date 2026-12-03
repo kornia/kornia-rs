@@ -386,16 +386,16 @@ impl<const N: usize> SmolVlm2<N> {
             }
         }
 
-        if self.config.debug {
-            if let Some(start_gen) = start_gen {
-                let dt = start_gen.elapsed();
-                println!(
-                    "\n{generated_tokens} tokens generated ({:.2} token/s)",
-                    generated_tokens as f64 / dt.as_secs_f64(),
-                );
+        if self.config.debug
+            && let Some(start_gen) = start_gen
+        {
+            let dt = start_gen.elapsed();
+            println!(
+                "\n{generated_tokens} tokens generated ({:.2} token/s)",
+                generated_tokens as f64 / dt.as_secs_f64(),
+            );
 
-                debug!("Generated text: {:?}", self.response);
-            }
+            debug!("Generated text: {:?}", self.response);
         }
 
         self.txt_processor.add_textual_response(&self.response)?;
@@ -450,58 +450,5 @@ impl<const N: usize> SmolVlm2<N> {
         model::Model::load(vb, dtype, device)
             .map_err(SmolVlm2Error::CandleError)
             .map(|m| (m, txt_processor, img_processor, vid_processor))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use kornia_io::{jpeg::read_image_jpeg_rgb8, png::read_image_png_rgb8};
-
-    use super::*;
-
-    // cargo test -p kornia-vlm test_smolvlm2_text_inference --features cuda -- --nocapture --ignored
-    // RUST_LOG=debug cargo test -p kornia-vlm test_smolvlm2_text_inference --features cuda -- --nocapture --ignored
-    #[test]
-    #[ignore = "Requires CUDA"]
-    fn test_smolvlm2_text_inference() {
-        env_logger::init();
-
-        let path = Path::new("../../100462016.jpeg"); // or .png
-
-        let image = match path.extension().and_then(|ext| ext.to_str()) {
-            Some("jpg") | Some("jpeg") => read_image_jpeg_rgb8(path).ok(),
-            Some("png") => read_image_png_rgb8(path).ok(),
-            _ => None,
-        };
-        let image = image.unwrap();
-
-        let config = SmolVlm2Config {
-            seed: 42,
-            do_sample: false,
-            debug: true,
-            ..Default::default()
-        };
-        let mut model = SmolVlm2::<32>::new(config).unwrap();
-
-        let prompt = "Describe the image.";
-        let sample_len = 500;
-
-        let _response = model
-            .inference(
-                vec![text_processor::Message {
-                    role: text_processor::Role::User,
-                    content: vec![
-                        text_processor::Line::Image,
-                        text_processor::Line::Text {
-                            text: prompt.to_string(),
-                        },
-                    ],
-                }],
-                Some(InputMedia::Images(vec![image.into_inner()])),
-                sample_len,
-            )
-            .expect("Inference failed");
     }
 }

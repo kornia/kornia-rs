@@ -4,5 +4,5 @@ pub mod colmap;
 /// PCD reader module.
 pub mod pcd;
 
-/// PLY reader module.
+/// PLY reader and writer module.
 pub mod ply;
