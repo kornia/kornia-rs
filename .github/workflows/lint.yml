@@ -27,6 +27,10 @@ jobs:
           components: rustfmt
 
       - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
+        env:
+          # Skills Check (ci.yml) runs check_skills.py with the PR base ref; this
+          # shallow checkout has no origin/main and would fail closed on stale evals.
+          SKIP: check-skills
 
   toml-fmt:
     name: TOML Format
