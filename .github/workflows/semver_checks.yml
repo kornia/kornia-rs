@@ -1,0 +1,56 @@
+name: Semver Checks
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "crates/**"
+      - "changelog.d/**"
+      - "scripts/release_rust.sh"
+      - "scripts/semver_checks.py"
+      - "scripts/test_semver_checks.py"
+      - ".github/workflows/semver_checks.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  semver-checks:
+    name: cargo-semver-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # compute merge-base and baseline rustdoc against target branch
+      # Matches rust_lint.yml; 1.96.0 emits rustdoc JSON v57 (supported by 0.52.0).
+      - uses: dtolnay/rust-toolchain@ebb3d1676050bfd0971c36c1e215b5751473994d # 1.96.0
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          cache-prefix: semver-checks
+          with-sccache: "true"
+      - name: Cache cargo-semver-checks
+        id: cache-semver-checks
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-semver-checks
+          key: semver-checks-bin-${{ runner.os }}-${{ runner.arch }}-1.96.0-0.52.0
+      - name: Install cargo-semver-checks
+        if: steps.cache-semver-checks.outputs.cache-hit != 'true'
+        run: cargo install cargo-semver-checks --locked --version 0.52.0
+      - name: Run semver_checks unit tests
+        run: python3 scripts/test_semver_checks.py
+      - name: Check touched publishable crates for SemVer breaks
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'origin/main' }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          args=(--base-ref "$BASE_REF")
+          if [[ -n "${PR_NUMBER:-}" ]]; then args+=(--pr-number "$PR_NUMBER"); fi
+          python3 scripts/semver_checks.py "${args[@]}"
