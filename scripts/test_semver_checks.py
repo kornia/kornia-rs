@@ -41,7 +41,7 @@ class TestSemverChecks(unittest.TestCase):
             semver_checks.discover_crate_features("kornia-tensor")[0],
             ["bincode", "cuda", "dlpack", "serde"],
         )
-        self.assertEqual(semver_checks.discover_crate_features("kornia-io")[0], [])
+        self.assertEqual(semver_checks.discover_crate_features("kornia-io")[0], ["turbojpeg"])
         self.assertEqual(semver_checks.discover_crate_features("kornia-imgproc")[0], ["cuda"])
 
     def test_touched_publishable_crates_and_fragments(self):
@@ -155,6 +155,63 @@ class TestSemverChecks(unittest.TestCase):
                     semver_checks.discover_crate_features("kornia-algebra", "deadbeef", root),
                     ([], [], ["cuda", "serde"]),
                 )
+
+    def test_removed_excluded_feature_is_semver_break(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir(parents=True)
+            (root / "scripts" / "release_rust.sh").write_text(
+                "PUBLISH_ORDER=(\n  kornia-io\n)\n", encoding="utf-8",
+            )
+            cdir = root / "crates" / "kornia-io"
+            cdir.mkdir(parents=True)
+            (cdir / "Cargo.toml").write_text(
+                '[package]\nname = "kornia-io"\n[features]\nturbojpeg = []\n',
+                encoding="utf-8",
+            )
+            (root / "changelog.d").mkdir()
+            (root / "changelog.d" / "77.breaking.md").write_text(
+                "Removed gstreamer feature.\n", encoding="utf-8",
+            )
+            base_toml = (
+                '[features]\ndefault = []\ngstreamer = []\nturbojpeg = []\n'
+            )
+
+            def fake_subproc(cmd: list[str], **_kw) -> subprocess.CompletedProcess[str]:
+                sub = cmd[1] if cmd[0] == "git" else None
+                if sub == "merge-base":
+                    return subprocess.CompletedProcess(cmd, 0, "deadbeef12345678\n", "")
+                if sub == "diff":
+                    return subprocess.CompletedProcess(cmd, 0, self._diff_text, "")
+                if sub == "cat-file":
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if sub == "show":
+                    return subprocess.CompletedProcess(cmd, 0, base_toml, "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch("semver_checks.subprocess.run", side_effect=fake_subproc):
+                self.assertEqual(
+                    semver_checks.discover_crate_features("kornia-io", "deadbeef", root),
+                    (["turbojpeg"], [], ["gstreamer"]),
+                )
+            buf = io.StringIO()
+            kw = dict(
+                base_ref="origin/main",
+                root=root,
+                release_script=root / "scripts" / "release_rust.sh",
+            )
+            with (
+                mock.patch("semver_checks.subprocess.run", side_effect=fake_subproc),
+                contextlib.redirect_stdout(buf),
+                contextlib.redirect_stderr(buf),
+            ):
+                self._diff_text = "crates/kornia-io/Cargo.toml\n"
+                rc_fail = semver_checks.run_semver_checks(pr_number=99, **kw)
+                self.assertEqual(rc_fail, 1)
+                self.assertIn("removed Cargo feature(s): gstreamer", buf.getvalue())
+                self._diff_text = "crates/kornia-io/Cargo.toml\nchangelog.d/77.breaking.md\n"
+                rc_pass = semver_checks.run_semver_checks(pr_number=77, **kw)
+                self.assertEqual(rc_pass, 0)
 
 
 if __name__ == "__main__":

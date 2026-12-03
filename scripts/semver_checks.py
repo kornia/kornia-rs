@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
 """Check touched publishable crates for public API SemVer breaks.
 
+Requires Python 3.11+ (uses stdlib `tomllib`).
+
 Compares publishable crates touched since the merge-base with `--base-ref`
-using `cargo semver-checks check-release --release-type minor` with pure-Rust
-and `cuda` optional features enabled. Breaking changes require
-`changelog.d/<PR>.breaking.md`; tool/build errors always fail.
+using `cargo semver-checks check-release --release-type minor` with default,
+pure-Rust, `cuda`, and `turbojpeg` optional features enabled. Breaking changes
+require `changelog.d/<PR>.breaking.md`; tool/build errors always fail.
+
+Scope limits:
+- Only changes under `crates/<crate>/` (for crates listed in `PUBLISH_ORDER`)
+  trigger checks; root `Cargo.toml` / `Cargo.lock`-only edits are not mapped
+  to dependent crates.
+- Optional feature surfaces excluded from `cargo semver-checks` builds:
+  `gstreamer` and `v4l` (`kornia-io`), `opencv_bench` (`kornia-imgproc`), and
+  `ptx` (`kornia-oxide-kernels`). Removal of any non-`default` feature
+  (including excluded ones) is still flagged as a SemVer break.
 """
 from __future__ import annotations
 
@@ -21,9 +32,9 @@ RELEASE_SCRIPT = ROOT / "scripts" / "release_rust.sh"
 # generic CLI/tool errors can never be waived by a breaking changelog fragment.
 SEMVER_BREAK_CODES = frozenset({100})
 # Excluded: `default` (handled by --default-features), native/system-lib features
-# (`gstreamer`, `turbojpeg`, `v4l` in kornia-io; `opencv_bench` in kornia-imgproc),
+# (`gstreamer`, `v4l` in kornia-io; `opencv_bench` in kornia-imgproc),
 # and `ptx` (requires prebuilt kernels.ptx in kornia-oxide-kernels).
-EXCLUDED_FEATURES = frozenset({"default", "gstreamer", "turbojpeg", "v4l", "opencv_bench", "ptx"})
+EXCLUDED_FEATURES = frozenset({"default", "gstreamer", "v4l", "opencv_bench", "ptx"})
 
 
 def _git(args: Sequence[str], root: Path = ROOT, check: bool = True):
@@ -64,24 +75,31 @@ def touched_publishable_crates(paths: set[str], publish_order: list[str]) -> lis
 def discover_crate_features(
     crate: str, baseline_rev: str | None = None, root: Path = ROOT,
 ) -> tuple[list[str], list[str], list[str]]:
-    """Return `(shared_features, current_only_features, removed_features)` for `crate`."""
-    def parse(text: str) -> list[str]:
-        """Return sorted non-excluded feature names from Cargo.toml text."""
-        feats = tomllib.loads(text).get("features", {})
-        return sorted(f for f in feats if f not in EXCLUDED_FEATURES)
+    """Return `(shared_features, current_only_features, removed_features)` for `crate`.
 
-    current = parse((root / "crates" / crate / "Cargo.toml").read_text("utf-8"))
+    `shared_features` and `current_only_features` filter out `EXCLUDED_FEATURES`
+    so `cargo semver-checks` only builds supported features, while
+    `removed_features` compares all non-`default` features.
+    """
+    def parse_all(text: str) -> list[str]:
+        """Return sorted non-`default` feature names from Cargo.toml text."""
+        feats = tomllib.loads(text).get("features", {})
+        return sorted(f for f in feats if f != "default")
+
+    all_current = parse_all((root / "crates" / crate / "Cargo.toml").read_text("utf-8"))
+    checkable_current = [f for f in all_current if f not in EXCLUDED_FEATURES]
     if baseline_rev is None:
-        return current, [], []
+        return checkable_current, [], []
     res = _git(["show", f"{baseline_rev}:crates/{crate}/Cargo.toml"], root, check=False)
     if res.returncode != 0:
-        return current, [], []
-    base = parse(res.stdout)
-    base_set, cur_set = set(base), set(current)
+        return checkable_current, [], []
+    all_base = parse_all(res.stdout)
+    checkable_base_set = {f for f in all_base if f not in EXCLUDED_FEATURES}
+    cur_all_set = set(all_current)
     return (
-        [f for f in current if f in base_set],
-        [f for f in current if f not in base_set],
-        [f for f in base if f not in cur_set],
+        [f for f in checkable_current if f in checkable_base_set],
+        [f for f in checkable_current if f not in checkable_base_set],
+        [f for f in all_base if f not in cur_all_set],
     )
 
 
@@ -100,7 +118,8 @@ def build_semver_command(
 ) -> list[str]:
     """Construct the `cargo semver-checks` invocation for one crate."""
     cmd = [
-        "cargo", "semver-checks", "check-release", "--manifest-path", f"crates/{crate}/Cargo.toml",
+        "cargo", "semver-checks", "check-release",
+        "--manifest-path", f"crates/{crate}/Cargo.toml",
         "--baseline-rev", baseline_rev, "--release-type", "minor", "--default-features",
     ]
     for flag, seq in (("--features", features), ("--current-features", current_features)):
@@ -167,7 +186,8 @@ def run_semver_checks(
             print(f"Skipping {crate}: crates/{crate}/Cargo.toml missing in HEAD.")
         else:
             shared, cur_only, removed = discover_crate_features(crate, baseline_rev, root)
-            commands.append((crate, build_semver_command(crate, baseline_rev, shared, cur_only), removed))
+            cmd = build_semver_command(crate, baseline_rev, shared, cur_only)
+            commands.append((crate, cmd, removed))
     if not commands or dry_run:
         if not commands:
             print("No existing publishable crates to check; skipping cargo-semver-checks.")
@@ -184,7 +204,10 @@ def run_semver_checks(
             print("::error::`cargo` not found on PATH; install Rust/Cargo.", file=sys.stderr)
             rc = 127
         if removed:
-            print(f"SemVer break in {crate}: removed Cargo feature(s): {', '.join(removed)}", file=sys.stderr)
+            print(
+                f"SemVer break in {crate}: removed Cargo feature(s): {', '.join(removed)}",
+                file=sys.stderr,
+            )
         results[crate] = 100 if (removed and rc == 0) else rc
     return evaluate_results(results, breaking_fragment=has_frag, pr_number=pr_number)
 
