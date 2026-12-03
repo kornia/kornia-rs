@@ -1,4 +1,6 @@
 //! Distributed textures with known translations and useful tracks at every scale.
+//! The fixtures model successful tracking under a shared translation. Lost tracks,
+//! divergence, and iteration-limit exits require separate workloads.
 //!
 //! The optional OpenCV cases time the image-to-tracks API. Cached timings
 //! reuse already-built image pyramids and gradients in the Kornia cases.
