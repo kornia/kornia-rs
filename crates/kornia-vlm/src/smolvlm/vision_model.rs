@@ -7,6 +7,26 @@ use crate::context::InferenceContext;
 const NUM_OF_HEADS: usize = 16;
 const HEAD_DIM: usize = 72;
 
+/// Builds the additive attention mask (0 for valid patches, -inf for padded ones).
+/// Always F32: `Attention::forward` runs scores + mask + softmax in F32.
+///
+/// patch_attention_masks: B x NumPatches (U32, 1 = valid, 0 = padded)
+/// returns: B x 1 x NumPatches x NumPatches (F32)
+fn build_attention_mask(patch_attention_masks: &Tensor) -> Result<Tensor> {
+    let device = patch_attention_masks.device();
+    let (batch, num_patches) = patch_attention_masks.dims2()?;
+
+    let expanded_masks = patch_attention_masks
+        .unsqueeze(1)?
+        .unsqueeze(1)?
+        .expand(&[batch, 1, num_patches, num_patches])?; // batch, head_dim, subpatches, subpatches
+
+    let inverted_mask = Tensor::ones_like(&expanded_masks)?.sub(&expanded_masks)?;
+    let neg_infs = Tensor::full(f32::NEG_INFINITY, inverted_mask.shape(), device)?;
+    let zeros = Tensor::zeros(inverted_mask.shape(), DType::F32, device)?;
+    inverted_mask.where_cond(&neg_infs, &zeros)
+}
+
 struct Attention {
     q_proj: Linear,
     k_proj: Linear,
@@ -47,31 +67,47 @@ impl Attention {
             let in_dtype = q.dtype();
             let weight_dtype = self.q_proj.weight().dtype();
 
-            // BF16: sufficient dynamic range, keep att @ v in BF16.
+            // BF16: sufficient dynamic range, keep in BF16 directly.
             // FP16: pre-Ampere matmul accumulation is unsafe in FP16, upcast to F32.
             // F32: no-op either way.
-            let av_dtype = match weight_dtype {
+            let compute_dtype = match weight_dtype {
                 DType::BF16 => DType::BF16,
                 _ => DType::F32,
             };
 
-            // QK^T always in F32, so the scores are never rounded to BF16/F16 before softmax
-            let q = q.to_dtype(DType::F32)?;
-            let k = k.to_dtype(DType::F32)?;
-            let v = v.to_dtype(av_dtype)?;
+            let q = if q.dtype() != compute_dtype {
+                q.to_dtype(compute_dtype)?
+            } else {
+                q
+            };
+            let k = if k.dtype() != compute_dtype {
+                k.to_dtype(compute_dtype)?
+            } else {
+                k
+            };
+            let v = if v.dtype() != compute_dtype {
+                v.to_dtype(compute_dtype)?
+            } else {
+                v
+            };
 
             let att = (q.matmul(&k.t()?)? / (HEAD_DIM as f64).sqrt())?;
 
-            // scores + mask + softmax always in F32, regardless of av_dtype
-            // mask arrives already in F32, so no cast is needed here
+            // scores + mask + softmax always in F32 (the mask is F32, so dtypes must match)
+            let att = att.to_dtype(DType::F32)?;
             let att = att.broadcast_add(attention_mask)?;
             let att = candle_nn::ops::softmax_last_dim(&att)?;
 
-            // back to av_dtype so it matches v for the second matmul
-            let att = att.to_dtype(av_dtype)?;
+            // back to compute_dtype so it matches v for the second matmul
+            let att = att.to_dtype(compute_dtype)?;
+            let y = att.matmul(&v)?.contiguous()?;
 
-            // cast back to original input dtype if we changed it
-            att.matmul(&v)?.contiguous()?.to_dtype(in_dtype)?
+            // cast back to original input dtype if we upcasted
+            if y.dtype() != in_dtype {
+                y.to_dtype(in_dtype)?
+            } else {
+                y
+            }
         };
 
         let y = y
@@ -80,6 +116,7 @@ impl Attention {
         self.o_proj.forward(&y)
     }
 }
+
 struct Mlp {
     fc1: Linear,
     fc2: Linear,
@@ -298,19 +335,8 @@ impl SmolVision {
             patch_embeddings + position_embeddings
         }?;
 
-        let patch_attention_masks =
-            {
-                let expanded_masks = patch_attention_masks
-                    .unsqueeze(1)?
-                    .unsqueeze(1)?
-                    .expand(&[batch, 1, 27 * 27, 27 * 27])?; // batch, head_dim, subpatches, subpatches
-
-                // built once, in F32, with -inf (same as the original)
-                let inverted_mask = Tensor::ones_like(&expanded_masks)?.sub(&expanded_masks)?;
-                let neg_infs = Tensor::full(f32::NEG_INFINITY, inverted_mask.shape(), device)?;
-                let zeros = Tensor::zeros(inverted_mask.shape(), DType::F32, device)?;
-                inverted_mask.where_cond(&neg_infs, &zeros)?
-            };
+        // F32 mask with -inf, built once (see `build_attention_mask`)
+        let patch_attention_masks = build_attention_mask(&patch_attention_masks)?;
 
         ctx.vis_introspector.start_tracking_depth()?;
         for block in &self.blocks {
@@ -328,6 +354,29 @@ mod tests {
     use super::*;
     use candle_core::Device;
 
+    /// The mask must be F32 for every weight dtype (it is added to F32 scores),
+    /// with 0.0 on valid keys and -inf on padded keys.
+    #[test]
+    fn attention_mask_is_f32_with_neg_inf_on_padding() -> Result<()> {
+        let cpu = Device::Cpu;
+        // 3 patches, the last one is padding
+        let patch_mask = Tensor::new(&[[1u32, 1, 0]], &cpu)?;
+        let mask = build_attention_mask(&patch_mask)?;
+
+        assert_eq!(mask.dims4()?, (1, 1, 3, 3));
+        assert_eq!(mask.dtype(), DType::F32);
+
+        let rows = mask.squeeze(0)?.squeeze(0)?.to_vec2::<f32>()?;
+        for row in rows {
+            assert_eq!(row[0], 0.0);
+            assert_eq!(row[1], 0.0);
+            assert_eq!(row[2], f32::NEG_INFINITY);
+        }
+        Ok(())
+    }
+
+    /// Regression test: F16 weights used to fail with a dtype mismatch because the
+    /// mask was built in F16 while the attention scores were F32.
     #[test]
     fn attention_runs_in_every_dtype() -> Result<()> {
         let cpu = Device::Cpu;
@@ -336,7 +385,11 @@ mod tests {
             .map(|_| Tensor::randn(0f32, 0.02, (h, h), &cpu))
             .collect::<Result<_>>()?;
         let x = Tensor::randn(0f32, 1.0, (1, 8, h), &cpu)?;
-        let mask = Tensor::zeros((1, 1, 8, 8), DType::F32, &cpu)?; // use the real mask builder here
+
+        // 8 patches, the last 2 are padding. Goes through the real mask builder, so a
+        // mask dtype that doesn't match the attention scores fails this test.
+        let patch_mask = Tensor::new(&[[1u32, 1, 1, 1, 1, 1, 0, 0]], &cpu)?;
+        let mask = build_attention_mask(&patch_mask)?;
 
         let run = |dev: &Device, dt: DType| -> Result<Tensor> {
             let l = |i: usize| -> Result<Linear> {
