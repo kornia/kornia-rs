@@ -6,5 +6,6 @@ disallowed-methods = [
   { path = "f32::max", reason = "maxNum differs on +-0 and NaN: use compare+select" },
   { path = "f32::clamp", reason = "lowers to min/max: use compare+select" },
   { path = "f32::mul_add", reason = "fused only where the target has it: use F32Ops::fma" },
+  { path = "f32::sqrt", reason = "not available in no_std: use F32Ops::sqrt" },
   { path = "f32::floor", reason = "not available in no_std: use floor_i32" },
 ]

@@ -1,7 +1,8 @@
 //! TSDF tests: analytic renders, determinism, weight cap, invalid input,
-//! multi-sensor order, numerics of the core.
+//! marching cubes, incremental meshing, raycast, multi-sensor order,
+//! numerics of the core.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use kornia_algebra::{Mat3F64, Vec3F64};
 use kornia_image::{Image, ImageSize};
@@ -10,16 +11,49 @@ use kornia_oxide_kernels::tsdf_core::{self as tc, F32Ops};
 use super::*;
 use crate::camera::PinholeCamera;
 use crate::depth::DepthImage;
+use crate::mesh::TriangleMesh;
 use crate::pose::Pose3d;
+use crate::registration::RgbdPyramid;
 
 type R = Result<(), Box<dyn std::error::Error>>;
 
 mod neon;
 mod pin_core;
 mod pin_integrate;
+mod pin_ray_mesh;
 mod touch_par;
 
 const VOXEL: f32 = 0.02;
+
+// ------------------------------------------------------ pin helpers ----
+
+/// `libm` fma, the reference of the pins.
+fn fma(a: f32, b: f32, c: f32) -> f32 {
+    libm::fmaf(a, b, c)
+}
+
+/// Next float toward `+inf` (finite `x`).
+fn succ(x: f32) -> f32 {
+    if x == 0.0 {
+        return f32::from_bits(1);
+    }
+    let b = x.to_bits();
+    f32::from_bits(if x > 0.0 { b + 1 } else { b - 1 })
+}
+
+fn bits3(v: [f32; 3]) -> [u32; 3] {
+    [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()]
+}
+
+/// The wrong variant must have told itself apart at least once.
+fn witness(name: &str, differing: usize) {
+    assert!(differing > 0, "{name}: no input separates it from the spec");
+}
+
+const ID: tc::Rigid = tc::Rigid {
+    r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    t: [0.0; 3],
+};
 
 // ------------------------------------------------------------ fixtures ----
 
@@ -202,6 +236,16 @@ fn tilted_plane() -> Surface {
     }
 }
 
+fn mesh_bits(m: &TriangleMesh) -> (Vec<u32>, Vec<u32>, Vec<u8>, Vec<u32>) {
+    let f = |v: &Vec<[f32; 3]>| v.iter().flatten().map(|x| x.to_bits()).collect();
+    (
+        f(&m.vertices),
+        f(&m.normals),
+        m.colors.iter().flatten().copied().collect(),
+        m.triangles.iter().flatten().copied().collect(),
+    )
+}
+
 /// Every sign change between two observed, edge-adjacent voxels whose
 /// surface normal is within `max_incidence` of the ray from `origin`,
 /// linearly interpolated, lies within voxel/4 of the analytic surface.
@@ -322,6 +366,16 @@ fn tsdf_bitwise_determinism_two_runs() -> R {
     let b = scene_two_views()?;
     assert_eq!(a.content_hash(), b.content_hash());
     assert!(a.block_keys().eq(b.block_keys()));
+    let mut ws = TsdfWorkspace::default();
+    let (mut ma, mut mb) = (TriangleMesh::new(), TriangleMesh::new());
+    let mp = MeshParams {
+        colors: true,
+        ..MeshParams::default()
+    };
+    a.extract_mesh_into(&mut ws, &mp, &mut ma)?;
+    b.extract_mesh_into(&mut ws, &mp, &mut mb)?;
+    assert!(!ma.triangles.is_empty());
+    assert_eq!(mesh_bits(&ma), mesh_bits(&mb));
     Ok(())
 }
 
@@ -521,6 +575,308 @@ fn tsdf_pool_full_leaves_volume_unchanged() -> R {
     Ok(())
 }
 
+// ------------------------------------------------------ marching cubes ----
+
+type Filled = (TsdfVolume, [f64; 3]);
+
+fn filled_sphere(r: f64) -> Result<Filled, Box<dyn std::error::Error>> {
+    let centre = [0.0123, -0.0071, 0.0049];
+    let mut vol = volume(4096);
+    let trunc = vol.layout().truncation() as f64;
+    let bsz = tc::BLOCK_DIM as f64 * VOXEL as f64;
+    let reach = trunc + bsz * 3f64.sqrt() + 2.0 * VOXEL as f64;
+    let n = ((r + reach) / bsz).ceil() as i32 + 1;
+    let mut keys = Vec::new();
+    for x in -n..=n {
+        for y in -n..=n {
+            for z in -n..=n {
+                let c = [
+                    (x as f64 + 0.5) * bsz,
+                    (y as f64 + 0.5) * bsz,
+                    (z as f64 + 0.5) * bsz,
+                ];
+                let d = (dot(sub(c, centre), sub(c, centre)).sqrt() - r).abs();
+                if d < reach {
+                    keys.push(BlockKey::new(x, y, z)?.bits());
+                }
+            }
+        }
+    }
+    vol.fill_for_test(&mut keys, |c| {
+        let p = f64x3(c);
+        let sd = dot(sub(p, centre), sub(p, centre)).sqrt() - r;
+        Some((sd / trunc).clamp(-1.0, 1.0) as f32)
+    })?;
+    Ok((vol, centre))
+}
+
+#[test]
+fn tsdf_mc_sphere_closed_area() -> R {
+    let r = 0.3;
+    let (vol, centre) = filled_sphere(r)?;
+    let mut ws = TsdfWorkspace::default();
+    let mut mesh = TriangleMesh::new();
+    vol.extract_mesh_into(&mut ws, &MeshParams::default(), &mut mesh)?;
+    assert_eq!(mesh.normals.len(), mesh.vertices.len());
+    // weld the per-block duplicates by exact position bits
+    let mut ids: HashMap<[u32; 3], u32> = HashMap::new();
+    let weld: Vec<u32> = mesh
+        .vertices
+        .iter()
+        .map(|v| {
+            let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()];
+            let n = ids.len() as u32;
+            *ids.entry(key).or_insert(n)
+        })
+        .collect();
+    let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
+    let (mut area, mut outward, mut faces) = (0f64, 0usize, 0usize);
+    for t in &mesh.triangles {
+        let w = [
+            weld[t[0] as usize],
+            weld[t[1] as usize],
+            weld[t[2] as usize],
+        ];
+        assert!(
+            w[0] != w[1] && w[1] != w[2] && w[0] != w[2],
+            "degenerate triangle"
+        );
+        for (a, b) in [(w[0], w[1]), (w[1], w[2]), (w[2], w[0])] {
+            *edges.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+        let v = |i: usize| f64x3(mesh.vertices[t[i] as usize]);
+        let (e1, e2) = (sub(v(1), v(0)), sub(v(2), v(0)));
+        let cr = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        area += 0.5 * dot(cr, cr).sqrt();
+        // counter-clockwise seen from outside
+        outward += (dot(cr, sub(v(0), centre)) > 0.0) as usize;
+        faces += 1;
+    }
+    assert!(edges.values().all(|&c| c == 2), "mesh not closed");
+    let euler = ids.len() as i64 - edges.len() as i64 + faces as i64;
+    assert_eq!(euler, 2, "sphere must have genus 0");
+    assert_eq!(
+        outward, faces,
+        "winding is counter-clockwise from free space"
+    );
+    let want = 4.0 * std::f64::consts::PI * r * r;
+    let rel = (area - want).abs() / want;
+    assert!(rel < 0.02, "area {area} vs {want}");
+    eprintln!("MC sphere: {faces} faces, area error {:.3}%", 100.0 * rel);
+    // vertex normals point outward
+    for (v, n) in mesh.vertices.iter().zip(&mesh.normals) {
+        let radial = unit(sub(f64x3(*v), centre));
+        assert!(dot(f64x3(*n), radial) > 0.9);
+    }
+    Ok(())
+}
+
+#[test]
+fn tsdf_mc_tables_consistent() {
+    for c in 0..256 {
+        let used = tc::TRI_TABLE[c]
+            .iter()
+            .filter(|&&e| e >= 0)
+            .fold(0u16, |m, &e| m | (1 << e));
+        assert_eq!(used, tc::EDGE_TABLE[c], "case {c}");
+        let n = tc::TRI_TABLE[c].iter().take_while(|&&e| e >= 0).count();
+        assert_eq!(n % 3, 0);
+        assert!(tc::TRI_TABLE[c][n..].iter().all(|&e| e == -1));
+        // complementary configurations cross the same edges
+        assert_eq!(tc::EDGE_TABLE[c], tc::EDGE_TABLE[255 - c]);
+    }
+    // edge owners are the lower end along the axis
+    for k in 0..12 {
+        assert_eq!(tc::EDGE_OWNER[k][tc::EDGE_AXIS[k] as usize], 0);
+        // x and y edges alternate below 8, z edges are 8..12
+        let axis = tc::EDGE_AXIS[k] as usize;
+        assert!(if axis == 2 {
+            k >= 8
+        } else {
+            k < 8 && k % 2 == axis
+        });
+    }
+}
+
+/// FNV-1a 64 of the tables (EDGE_TABLE as u16 LE, then TRI_TABLE bytes),
+/// pinned so a copy or an edit cannot drift silently. The constant was
+/// computed once from Paul Bourke's edgeTable/triTable listing in
+/// "Polygonising a scalar field" (1994).
+#[test]
+fn tsdf_mc_tables_fingerprint() {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |b: &[u8]| {
+        for &x in b {
+            h = (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for e in tc::EDGE_TABLE {
+        eat(&e.to_le_bytes());
+    }
+    for row in tc::TRI_TABLE {
+        for v in row {
+            eat(&v.to_le_bytes());
+        }
+    }
+    assert_eq!(h, 0x5a98_ec56_0bb1_4b45);
+}
+
+fn incremental_equals_full(mp: MeshParams) -> R {
+    let cam = pinhole(120, 90, 110.0, (0.1, 4.0));
+    let scene = [
+        tilted_plane(),
+        Surface::Sphere {
+            centre: [-0.1, 0.05, 0.9],
+            radius: 0.15,
+        },
+    ];
+    let mut vol = volume(4096);
+    let mut ws = TsdfWorkspace::default();
+    let mut cache = BlockMeshCache::new();
+    let (mut inc, mut full) = (TriangleMesh::new(), TriangleMesh::new());
+    for k in 0..3 {
+        let f = k as f64;
+        let p = pose(0.03 * f, 0.04 * f, 0.0, [0.03 * f, 0.0, -0.02 * f]);
+        let d = render(&cam, &p, &scene);
+        let c = color_image(cam.sensor.size(), 7 * k);
+        let o = SensorObservation {
+            color: Some(&c),
+            ..obs(&cam, p, &d)
+        };
+        vol.integrate(&mut ws, &[o])?;
+        vol.update_mesh_cache(&mut ws, &mp, &mut cache)?;
+        cache.write_into(&mut inc)?;
+        vol.extract_mesh_into(&mut ws, &mp, &mut full)?;
+        // threshold 2 needs a second view
+        assert!(k + 1 < mp.weight_threshold as usize || !full.triangles.is_empty());
+        assert_eq!(mesh_bits(&inc), mesh_bits(&full), "frame {k}");
+    }
+    // a small far object touches few blocks: few are re-meshed
+    let small = pinhole(8, 6, 8.0, (0.1, 4.0));
+    let d = DepthImage::from_size_val(small.sensor.size(), 3.0f32, 1.0)?;
+    vol.integrate(&mut ws, &[obs(&small, Pose3d::IDENTITY, &d)])?;
+    let st = vol.update_mesh_cache(&mut ws, &mp, &mut cache)?;
+    assert!((st.remeshed_blocks as usize) < vol.num_blocks() / 2);
+    cache.write_into(&mut inc)?;
+    vol.extract_mesh_into(&mut ws, &mp, &mut full)?;
+    assert_eq!(mesh_bits(&inc), mesh_bits(&full));
+    assert_eq!(st.vertices as usize, full.vertices.len());
+    assert_eq!(st.triangles as usize, full.triangles.len());
+    Ok(())
+}
+
+#[test]
+fn tsdf_mesh_incremental_equals_full() -> R {
+    incremental_equals_full(MeshParams {
+        weight_threshold: 1,
+        normals: true,
+        colors: true,
+    })
+}
+
+#[test]
+fn tsdf_mesh_incremental_equals_full_no_normals() -> R {
+    incremental_equals_full(MeshParams {
+        weight_threshold: 2,
+        normals: false,
+        colors: false,
+    })
+}
+
+// -------------------------------------------------------------- raycast ----
+
+#[test]
+fn tsdf_raycast_depth_matches_render() -> R {
+    let cam = pinhole(160, 120, 150.0, (0.1, 4.0));
+    let surf = tilted_plane();
+    let p = pose(0.0, 0.05, 0.0, [0.02, 0.0, 0.0]);
+    let d = render(&cam, &p, &[surf]);
+    let mut vol = volume(4096);
+    let mut ws = TsdfWorkspace::default();
+    for _ in 0..3 {
+        vol.integrate(&mut ws, &[obs(&cam, p, &d)])?;
+    }
+    let ps = &cam.sensor;
+    let mut maps = RaycastMaps::new(cam.sensor.size(), false)?;
+    let rp = RaycastParams::new(vol.layout(), 0.1, 4.0)?;
+    vol.raycast_into(ps.camera(), &p, &rp, &mut maps)?;
+    let n_cam = {
+        let n = surf.normal([0.0; 3]);
+        let rt = p.rotation.transpose() * Vec3F64::new(n[0], n[1], n[2]);
+        [rt.x, rt.y, rt.z]
+    };
+    let (mut hits, mut close, mut good_n, mut valid_n, mut valid) = (0, 0, 0, 0, 0);
+    let tol = VOXEL as f64;
+    let depth = maps.depth().as_slice();
+    for (i, (&z, &zt)) in depth.iter().zip(d.image().as_slice()).enumerate() {
+        if zt == 0.0 {
+            continue;
+        }
+        valid += 1;
+        if z == 0.0 {
+            // only frustum-edge rays may miss: their voxels behind the
+            // surface project outside the image and are never integrated
+            let (px, py) = (i % 160, i / 160);
+            assert!(
+                px <= 1 || px >= 158 || py <= 1 || py >= 118,
+                "interior miss at ({px}, {py})"
+            );
+            continue;
+        }
+        hits += 1;
+        let e = (z as f64 - zt as f64).abs();
+        assert!(e <= tol, "pixel {i}: raycast {z} vs {zt}");
+        close += (e <= tol / 2.0) as usize;
+        let v = &maps.vertices().as_slice()[3 * i..3 * i + 3];
+        assert_eq!(v[2], z);
+        let nrm = &maps.normals().as_slice()[3 * i..3 * i + 3];
+        if nrm != [0.0; 3] {
+            valid_n += 1;
+            let nn = [nrm[0] as f64, nrm[1] as f64, nrm[2] as f64];
+            good_n += (dot(nn, n_cam) > 0.95) as usize;
+            assert!(dot(nn, [v[0] as f64, v[1] as f64, v[2] as f64]) <= 0.0);
+        }
+    }
+    eprintln!("raycast: {hits}/{valid} hits, {close} within voxel/2, {good_n}/{valid_n} normals");
+    assert!(hits * 4 >= valid * 3, "{hits} hits of {valid}");
+    // samples are the containing voxel (no trilinear interpolation), so a
+    // hit is up to ~half a voxel off along the normal
+    assert!(close * 100 >= hits * 85, "{close} of {hits} within voxel/2");
+    assert!(good_n * 10 >= valid_n * 9 && valid_n * 2 >= hits);
+    Ok(())
+}
+
+#[test]
+fn tsdf_raycast_rgbd_pyramid_layout() -> R {
+    let cam = pinhole(64, 48, 60.0, (0.1, 4.0));
+    let d = render(&cam, &Pose3d::IDENTITY, &[tilted_plane()]);
+    let mut vol = volume(2048);
+    let mut ws = TsdfWorkspace::default();
+    vol.integrate(&mut ws, &[obs(&cam, Pose3d::IDENTITY, &d)])?;
+    let ps = &cam.sensor;
+    let mut pyr = RgbdPyramid::zeroed(ps.camera(), ps.size(), 3)?;
+    let reference = RgbdPyramid::from_depth_m(d.image(), ps.camera(), 3)?;
+    let rp = RaycastParams::new(vol.layout(), 0.1, 4.0)?;
+    vol.raycast_pyramid_into(&Pose3d::IDENTITY, &rp, &mut pyr)?;
+    let mut maps = RaycastMaps::new(ps.size(), false)?;
+    vol.raycast_into(ps.camera(), &Pose3d::IDENTITY, &rp, &mut maps)?;
+    for (a, b) in pyr.levels().iter().zip(reference.levels()) {
+        assert_eq!(a.size(), b.size());
+        assert_eq!(a.camera().fx, b.camera().fx);
+        assert_eq!(a.camera().cx, b.camera().cx);
+        assert!(a.depth_sigmas().is_none());
+    }
+    let l0 = &pyr.levels()[0];
+    assert_eq!(l0.vertices().as_slice(), maps.vertices().as_slice());
+    assert_eq!(l0.normals().as_slice(), maps.normals().as_slice());
+    assert!(l0.vertices().as_slice().iter().any(|&v| v != 0.0));
+    Ok(())
+}
+
 // ------------------------------------------------- multi-sensor order ----
 
 #[test]
@@ -599,6 +955,10 @@ fn tsdf_stdops_fma_matches_libm() {
         assert!(
             got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
             "{a:e} {b:e} {c:e}"
+        );
+        assert_eq!(
+            StdOps::sqrt(a.abs()).to_bits(),
+            libm::sqrtf(a.abs()).to_bits()
         );
         checked += 1;
     }

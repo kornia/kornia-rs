@@ -1,11 +1,16 @@
 //! Truncated signed distance fields on a sparse block grid, fused from
-//! several pinhole depth cameras per step.
+//! several pinhole depth cameras per step, raycast and meshed.
 //!
 //! [`TsdfVolume`] stores voxels in 8³ blocks, allocated on demand from a
 //! block hash, and fuses pinhole depth cameras ([`PinholeSensor`]) with the
 //! projective running mean of KinectFusion (Newcombe et al., ISMAR 2011) and
 //! Voxel Hashing (Nießner et al., SIGGRAPH Asia 2013), the same update as
-//! Open3D's `t.geometry.VoxelBlockGrid` and nvblox.
+//! Open3D's `t.geometry.VoxelBlockGrid` and nvblox. A volume raycasts
+//! depth, vertex and normal maps of a pinhole view
+//! ([`TsdfVolume::raycast_into`]) and extracts its zero level set with
+//! marching cubes (Lorensen & Cline, SIGGRAPH 1987), in full
+//! ([`TsdfVolume::extract_mesh_into`]) or per changed block
+//! ([`TsdfVolume::update_mesh_cache`]).
 //!
 //! # Conventions
 //!
@@ -23,9 +28,9 @@
 //! `kornia_oxide_kernels::tsdf_core`): each `+ - * /` is one IEEE op, fused
 //! multiply-adds are explicit and correctly rounded, no transcendental runs
 //! per voxel. Block pool indices are assigned in ascending key order, block
-//! iteration is in ascending key order, and the observations of a step are
-//! applied in slice order, so the stored bits do not depend on the kernel,
-//! thread count or hash layout.
+//! iteration and meshes are in ascending key order, and the observations of
+//! a step are applied in slice order, so the stored bits do not depend on
+//! the kernel, thread count or hash layout.
 //!
 //! Departures from VoxelBlockGrid: the weight is an integer count (`u16`)
 //! and colour is stored as `u8` with its own capped weight; a voxel is
@@ -34,6 +39,9 @@
 //!
 //! [`TsdfVolume`]: crate::tsdf::TsdfVolume
 //! [`PinholeSensor`]: crate::tsdf::PinholeSensor
+//! [`TsdfVolume::raycast_into`]: crate::tsdf::TsdfVolume::raycast_into
+//! [`TsdfVolume::extract_mesh_into`]: crate::tsdf::TsdfVolume::extract_mesh_into
+//! [`TsdfVolume::update_mesh_cache`]: crate::tsdf::TsdfVolume::update_mesh_cache
 //! [`Pose3d::transform_point`]: crate::pose::Pose3d::transform_point
 //! [`TsdfParams::max_weight`]: crate::tsdf::TsdfParams::max_weight
 
@@ -41,6 +49,8 @@ mod alloc;
 mod integrate;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod integrate_neon;
+mod mesh;
+mod raycast;
 mod sensor;
 mod volume;
 mod workspace;
@@ -48,6 +58,8 @@ mod workspace;
 #[cfg(test)]
 mod tests;
 
+pub use mesh::{BlockMeshCache, MeshParams, MeshUpdateStats};
+pub use raycast::{RaycastMaps, RaycastParams};
 pub use sensor::{DepthRef, PinholeSensor, SensorObservation};
 pub use volume::{BlockView, TsdfVolume, Voxel};
 pub use workspace::{TsdfWorkspace, WorkspaceHint};
@@ -132,6 +144,13 @@ pub enum TsdfError {
         capacity: usize,
         /// Blocks the step needs.
         needed: usize,
+    },
+
+    /// The mesh has more vertices than `u32` indices address.
+    #[error("mesh has {vertices} vertices, more than u32 indices address")]
+    MeshTooLarge {
+        /// Vertex count.
+        vertices: usize,
     },
 
     /// The calling thread does not round to nearest, or flushes subnormals.
@@ -481,15 +500,20 @@ pub struct IntegrateStats {
     pub out_of_range: u64,
 }
 
-/// Host impl of the shared core's ops: correctly rounded `fma` on every
-/// supported target (`fmadd` on aarch64, `vfmadd` or the C library `fmaf`
-/// on x86_64).
+/// Host impl of the shared core's ops: correctly rounded `fma` and `sqrt`
+/// on every supported target (`fmadd`/`fsqrt` on aarch64, `vfmadd` or the C
+/// library `fmaf` on x86_64).
 pub(crate) struct StdOps;
 
 impl tc::F32Ops for StdOps {
     #[inline(always)]
     fn fma(a: f32, b: f32, c: f32) -> f32 {
         a.mul_add(b, c)
+    }
+
+    #[inline(always)]
+    fn sqrt(x: f32) -> f32 {
+        x.sqrt()
     }
 }
 

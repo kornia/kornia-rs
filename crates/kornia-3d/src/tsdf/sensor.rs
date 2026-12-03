@@ -35,7 +35,7 @@ pub(crate) fn check_image_size(size: ImageSize) -> Result<(), TsdfError> {
 /// `f32` pinhole constants of an undistorted camera: the depth module's
 /// rule ([`Intrinsics32`]) plus positive focal lengths, which the TSDF
 /// projection needs.
-fn pinhole_constants(camera: &PinholeCamera) -> Result<Intrinsics32, TsdfError> {
+pub(crate) fn pinhole_constants(camera: &PinholeCamera) -> Result<Intrinsics32, TsdfError> {
     let (fx, fy, cx, cy) = (camera.fx, camera.fy, camera.cx, camera.cy);
     let bad = TsdfError::InvalidIntrinsics { fx, fy, cx, cy };
     // NaN-false

@@ -1,5 +1,5 @@
 //! A warmed TSDF frame must not allocate: integration with one sensor and with several
-//! sensors, for both CPU kernels.
+//! sensors, raycast and meshing into reused buffers, for both CPU kernels.
 //!
 //! Its own test binary with ONE test function, because it installs a counting global
 //! allocator. The count is process-wide, so a rayon worker that
@@ -14,10 +14,13 @@
 
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::depth::DepthImage;
+use kornia_3d::mesh::TriangleMesh;
 use kornia_3d::pose::Pose3d;
+use kornia_3d::registration::RgbdPyramid;
 use kornia_3d::tsdf::{
-    DepthRange, PinholeSensor, PoolGrowth, SensorObservation, TsdfError, TsdfKernel, TsdfLayout,
-    TsdfParams, TsdfVolume, TsdfWorkspace, WorkspaceHint, BLOCK_VOXELS,
+    BlockMeshCache, DepthRange, MeshParams, PinholeSensor, PoolGrowth, RaycastMaps, RaycastParams,
+    SensorObservation, TsdfError, TsdfKernel, TsdfLayout, TsdfParams, TsdfVolume, TsdfWorkspace,
+    WorkspaceHint, BLOCK_VOXELS,
 };
 use kornia_algebra::{Mat3F64, Vec3F64};
 use kornia_image::{Image, ImageSize};
@@ -202,7 +205,7 @@ fn name(kernel: TsdfKernel, what: &str) -> String {
     format!("{kernel:?} {what}")
 }
 
-/// `TsdfVolume`: one sensor (with colour), then three cameras.
+/// `TsdfVolume`: one sensor (with colour), then three cameras, then raycast and meshing.
 fn volume_cases(kernel: TsdfKernel, audit: &mut Audit) -> R {
     let f = frames()?;
     let (cam, small) = (pinhole()?, small_pinhole()?);
@@ -260,6 +263,55 @@ fn volume_cases(kernel: TsdfKernel, audit: &mut Audit) -> R {
             vol.integrate(&mut ws, &obs)
         })?;
         assert!(s.new_blocks > 0, "the measured step allocates no block");
+    }
+
+    // raycast: the volume, an ICP level and a whole pyramid, from moving poses
+    let rp = RaycastParams::new(&layout, 0.1, 3.0)?;
+    let mut maps = RaycastMaps::new(SIZE, false)?;
+    let mut pyramid = RgbdPyramid::zeroed(&camera(), SIZE, 3)?;
+    vol.raycast_into(&camera(), &at(0.0), &rp, &mut maps)?;
+    vol.raycast_pyramid_into(&at(0.0), &rp, &mut pyramid)?;
+    for x in [0.05, 0.15] {
+        audit.call(name(kernel, "raycast_into"), || {
+            vol.raycast_into(&camera(), &at(x), &rp, &mut maps)
+        })?;
+        audit.call(name(kernel, "raycast_pyramid_into"), || {
+            vol.raycast_pyramid_into(&at(x), &rp, &mut pyramid)
+        })?;
+    }
+    assert!(
+        maps.depth().as_slice().iter().any(|&d| d > 0.0),
+        "the raycast hit nothing"
+    );
+
+    // meshing into reused buffers
+    let mp = MeshParams::default();
+    let mut mesh = TriangleMesh::new();
+    vol.extract_mesh_into(&mut ws, &mp, &mut mesh)?;
+    audit.call(name(kernel, "extract_mesh_into"), || {
+        vol.extract_mesh_into(&mut ws, &mp, &mut mesh)
+    })?;
+    assert!(!mesh.triangles.is_empty(), "the mesh is empty");
+
+    // incremental mesh: warm, integrate a shifted step (new blocks), then update and write
+    let mut cache = BlockMeshCache::with_capacity(1 << 20, 1 << 20, capacity());
+    let mut out = TriangleMesh::new();
+    out.vertices.reserve(1 << 20);
+    out.normals.reserve(1 << 20);
+    out.triangles.reserve(1 << 20);
+    vol.update_mesh_cache(&mut ws, &mp, &mut cache)?;
+    cache.write_into(&mut out)?;
+    for k in 5..7 {
+        let obs = rig(STRIDE * k as f64);
+        let s = vol.integrate(&mut ws, &obs)?;
+        assert!(s.new_blocks > 0, "the step allocates no block");
+        let st = audit.call(name(kernel, "update_mesh_cache"), || {
+            vol.update_mesh_cache(&mut ws, &mp, &mut cache)
+        })?;
+        assert!(st.remeshed_blocks > 0, "nothing was re-meshed");
+        audit.call(name(kernel, "BlockMeshCache::write_into"), || {
+            cache.write_into(&mut out)
+        })?;
     }
 
     // one sensor spanning two parallel touch chunks, the last one partial
