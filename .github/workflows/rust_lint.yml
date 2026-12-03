@@ -14,20 +14,10 @@ on:
       - ".cargo/config.toml"
       - "scripts/cuda-oxide/**"
       - ".github/actions/cuda-oxide-ptx/**"
+      - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/rust_lint.yml"
-  pull_request:
-    branches:
-      - main
-    paths:
-      - "crates/**"
-      - "examples/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "pixi.toml"
-      - ".cargo/config.toml"
-      - "scripts/cuda-oxide/**"
-      - ".github/actions/cuda-oxide-ptx/**"
-      - ".github/workflows/rust_lint.yml"
+  # Pull requests run this through ci.yml (path filters live there).
+  workflow_call:
 
 permissions:
   contents: read
@@ -57,13 +47,19 @@ jobs:
         with:
           with-sccache: ${{ matrix.needs-sccache }}
 
-      - uses: prefix-dev/setup-pixi@a09b6247153796b190642a2b53fac4241043cf6f # v0.10.0
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
 
       - name: Run ${{ matrix.name }}
         run: pixi run ${{ matrix.command }}
+
+      - name: Clippy sfm with the cuda feature
+        # The example enables kornia-io/gstreamer, so it needs the pixi
+        # environment's glib/gstreamer headers (the bare CUDA job has none).
+        if: matrix.name == 'Clippy'
+        run: pixi run cargo clippy --all-targets -p sfm --features cuda -- -D warnings
 
       - name: Show sccache stats
         if: always() && matrix.needs-sccache
@@ -79,7 +75,7 @@ jobs:
     # Kernel-execution tests run on real hardware (Jetson) outside CI.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Builds third-party code (the cuda-oxide backend) and never pushes.
           persist-credentials: false
@@ -120,10 +116,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: prefix-dev/setup-pixi@a09b6247153796b190642a2b53fac4241043cf6f # v0.10.0
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
 
       - name: Run cargo check
         # The pixi/conda cxx-compiler has no SDKROOT, so its clang can't find the

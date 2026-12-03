@@ -115,23 +115,23 @@ pub const MAX_FILTER_POINTS: usize = u32::MAX as usize;
 /// per point.
 pub(crate) fn check_attributes(cloud: &PointCloud) -> Result<(), FilterError> {
     let expected = cloud.len();
-    if let Some(c) = cloud.colors() {
-        if c.len() != expected {
-            return Err(FilterError::AttributeLengthMismatch {
-                attribute: "colors",
-                len: c.len(),
-                expected,
-            });
-        }
+    if let Some(c) = cloud.colors()
+        && c.len() != expected
+    {
+        return Err(FilterError::AttributeLengthMismatch {
+            attribute: "colors",
+            len: c.len(),
+            expected,
+        });
     }
-    if let Some(n) = cloud.normals() {
-        if n.len() != expected {
-            return Err(FilterError::AttributeLengthMismatch {
-                attribute: "normals",
-                len: n.len(),
-                expected,
-            });
-        }
+    if let Some(n) = cloud.normals()
+        && n.len() != expected
+    {
+        return Err(FilterError::AttributeLengthMismatch {
+            attribute: "normals",
+            len: n.len(),
+            expected,
+        });
     }
     Ok(())
 }

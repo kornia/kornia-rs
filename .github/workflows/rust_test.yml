@@ -11,17 +11,10 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "pixi.toml"
+      - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/rust_test.yml"
-  pull_request:
-    branches:
-      - main
-    paths:
-      - "crates/**"
-      - "examples/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "pixi.toml"
-      - ".github/workflows/rust_test.yml"
+  # Pull requests run this through ci.yml (path filters live there).
+  workflow_call:
 
 permissions:
   contents: read
@@ -62,13 +55,21 @@ jobs:
 
       - uses: ./.github/actions/setup-rust-cache
 
-      - uses: prefix-dev/setup-pixi@a09b6247153796b190642a2b53fac4241043cf6f # v0.10.0
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
 
       - name: Run ${{ matrix.command }}
         run: pixi run ${{ matrix.command }}
+
+      - name: Test examples
+        # Examples are workspace members but not in `default-members`, so the
+        # workspace test command above does not run their tests. x86_64 debug
+        # only: the aarch64 leg would build the example's rerun tree cold
+        # inside the job's 20-minute budget.
+        if: matrix.command == 'rust-test' && matrix.runner == 'ubuntu-24.04'
+        run: pixi run cargo test -p sfm --bin sfm
 
       - name: Show sccache stats
         if: always()

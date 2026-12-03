@@ -21,7 +21,10 @@
 *   **Calibration:** Camera calibration and image undistortion.
 *   **Normalization:** Min/max scaling, mean/std normalization.
 *   **Histograms:** Compute and manipulate image histograms.
-*   **Feature Detection:** (Experimental) Corner detection and feature extraction.
+*   **Feature Detection:** (Experimental) Corner detection and feature extraction. `features::good_features_to_track` finds Shi-Tomasi corners in the grid cells existing tracks leave empty, and `features::corner_sub_pix` refines corners as OpenCV's `cornerSubPix`. For u8 ORB stage timings, set `KORNIA_ORB_TRACE` before the first extraction. Both detectors share this process-wide setting: any value (including `0` or empty) enables timing; leave it unset to disable it.
+    With the `cuda` feature, `cuda::harris::launch_harris_f32` computes f32 Harris responses on device buffers.
+*   **Table Remap:** `interpolation::RemapTable` precomputes a constant map's taps and weights once; `interpolation::remap_u8_table` applies it to a mono `u8` image without allocating, byte-identical to `remap_u8` or with OpenCV's `CV_16SC2` quantisation.
+*   **Window LK:** `optical_flow_pyr_lk::{LkFrame, extract_template, track_template}` track one window at a time with the fixed-point LK, computing gradients on each template's patch only; one level equals `calc_optical_flow_pyr_lk_u8` bit for bit.
 *   **Contours:** Find image contours and compute their properties.
 
 ## 📦 Installation
@@ -121,6 +124,21 @@ You can find comprehensive examples in the `examples` folder of the repository:
 *   [`undistort_points_image`](../../examples/undistort_points_image): Point undistortion.
 *   [`pnp_demo`](../../examples/pnp_demo): Uses image processing for PnP.
 *   [`ros-z-nodes`](../../examples/ros-z-nodes): ROS nodes using image processing.
+
+### ORB detection
+
+`features::OrbDetector` is ORB-SLAM3's extractor (two FAST thresholds, octree
+distribution, 7x7 sigma-2 blur before rBRIEF). `detect_and_extract_u8` spreads
+the pyramid levels over rayon; `detect_and_extract_u8_into` gives the same bits
+on the calling thread with a caller-owned `OrbScratch` and output, and makes no
+heap allocation once both are reused across same-sized frames.
+
+`features::OrbCvDetector` is OpenCV's ORB (`cv::ORB::create` with its
+defaults): the same keypoints, angles and descriptors bit for bit
+(`INTER_LINEAR_EXACT` pyramid, FAST-9 with 3x3 suppression, `retainBest`, 7x7
+Harris, `fastAtan2`, OpenCV's float pre-BRIEF blur), checked against OpenCV
+5.0 fixtures (`benches/opencv_orb_fixtures.py`). With an `OrbCvScratch` it is
+allocation-free after the first frame. Orientations are radians.
 
 ### Binary descriptor matching
 

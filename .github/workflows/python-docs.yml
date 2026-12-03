@@ -3,8 +3,8 @@ name: python-docs
 on:
   push:
     branches: [ main ]
-  pull_request:
-    branches: [ main ]
+  # Pull requests run this through ci.yml, whose ci-ok job gates merges.
+  workflow_call:
 
 permissions:
   contents: read
@@ -17,10 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Pixi
-        uses: prefix-dev/setup-pixi@a09b6247153796b190642a2b53fac4241043cf6f # v0.10.0
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
           environments: dev
 
       - name: Build kornia_rs

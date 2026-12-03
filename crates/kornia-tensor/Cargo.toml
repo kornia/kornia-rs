@@ -21,7 +21,7 @@ required-features = ["cuda"]
 
 [dependencies]
 bincode = { workspace = true, optional = true }
-dlpack-rs = { version = "0.3.3", default-features = false, optional = true }
+dlpack-rs = { version = "0.4.0", default-features = false, optional = true }
 num-traits = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true, optional = true }
@@ -52,3 +52,10 @@ bincode = ["dep:bincode"]
 cuda = ["dep:cudarc"]
 dlpack = ["dep:dlpack-rs"]
 serde = ["dep:serde"]
+
+[lints.rust]
+# Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
+# `unsafe {}` block. Allowed to keep the edition 2021 meaning of the existing
+# `unsafe fn` bodies; giving each operation its own block and SAFETY comment
+# is a separate change (#1498).
+unsafe_op_in_unsafe_fn = "allow"

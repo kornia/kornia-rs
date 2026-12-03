@@ -1,12 +1,12 @@
 //! A warmed ICP frame must not allocate: the in-place pyramid rebuild plus every level of the
-//! solve.
+//! solve, with either kernel.
 //!
 //! Its own test binary, because it installs a counting global allocator. The count is per
 //! thread so the harness's other threads cannot leak into it.
 
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::registration::{
-    icp_projective_plane_with, Association, DepthNoise, IcpPlaneCriteria, IcpWorkspace,
+    icp_projective_plane_with, Association, DepthNoise, IcpKernel, IcpPlaneCriteria, IcpWorkspace,
     PyramidScratch, RgbdPyramid,
 };
 use kornia_algebra::{Mat3F64, Vec3F64};
@@ -51,17 +51,19 @@ fn allocs() -> usize {
     ALLOCS.with(|c| c.get())
 }
 
+/// Small enough to run in a debug build: nothing in the solve picks a code path by image size,
+/// so whether a warmed call allocates does not depend on the resolution.
 const SIZE: ImageSize = ImageSize {
-    width: 320,
-    height: 200,
+    width: 80,
+    height: 50,
 };
 
 fn camera() -> PinholeCamera {
     PinholeCamera {
-        fx: 200.0,
-        fy: 200.0,
-        cx: 159.5,
-        cy: 99.5,
+        fx: 50.0,
+        fy: 50.0,
+        cx: 39.5,
+        cy: 24.5,
         ..PinholeCamera::IDENTITY
     }
 }
@@ -115,15 +117,12 @@ fn render(shift_x: f64, sparse: bool) -> Result<Image<u16, 1>, Box<dyn std::erro
 }
 
 #[test]
-#[cfg_attr(
-    debug_assertions,
-    ignore = "about 45 s in a debug build; runs in the release test job"
-)]
 fn warmed_call_does_not_allocate() -> Result<(), Box<dyn std::error::Error>> {
     let cam = camera();
     let keyframe = RgbdPyramid::from_depth_mm(&render(0.0, false)?, &cam, 3)?;
     let full = [render(0.01, false)?, render(0.02, false)?];
     let sparse = render(0.01, true)?;
+    // the sensor's own focal, deliberately independent of the rendered resolution
     let stereo = DepthNoise::Stereo {
         focal_px: 200.0,
         baseline_m: 0.075,
@@ -139,7 +138,7 @@ fn warmed_call_does_not_allocate() -> Result<(), Box<dyn std::error::Error>> {
         Association::Bilinear,
         Association::Hybrid,
     );
-    for (association, is_sparse, noise) in [
+    let cases = [
         (near, false, constant),
         (near, false, stereo),
         (near, true, constant),
@@ -149,17 +148,24 @@ fn warmed_call_does_not_allocate() -> Result<(), Box<dyn std::error::Error>> {
         (hybrid, false, stereo),
         (hybrid, true, constant),
         (hybrid, true, stereo),
-    ] {
+    ];
+    let kernels = [IcpKernel::Scalar, IcpKernel::Simd];
+    for (kernel, (association, is_sparse, noise)) in kernels
+        .into_iter()
+        .flat_map(|k| cases.into_iter().map(move |c| (k, c)))
+    {
         let warm = if is_sparse { &sparse } else { &full[0] };
         let mut criteria = IcpPlaneCriteria::default();
         criteria.depth_noise = noise;
         criteria.association = association;
         let (r0, t0) = (Mat3F64::IDENTITY, Vec3F64::ZERO);
-        let mut ws = IcpWorkspace::default();
+        let mut ws = IcpWorkspace::new(kernel);
         let mut scratch = PyramidScratch::default();
         let mut pyr = RgbdPyramid::from_depth_mm(warm, &cam, 3)?;
         pyr.rebuild_from_depth_mm(warm, &cam, 3, &mut scratch)?;
+        let cold = allocs();
         let warm_up = icp_projective_plane_with(&mut ws, &pyr, &keyframe, &r0, &t0, &criteria)?;
+        let cold = allocs() - cold;
 
         let before = allocs();
         pyr.rebuild_from_depth_mm(&full[1], &cam, 3, &mut scratch)?;
@@ -173,10 +179,9 @@ fn warmed_call_does_not_allocate() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         assert!(r.num_associated > 1000);
-        assert_eq!(
-            n, 0,
-            "{association:?}, sparse warm-up {is_sparse}, {noise:?}: {n} allocations in a warmed call"
-        );
+        let case = format!("{kernel:?} {association:?}, sparse warm-up {is_sparse}, {noise:?}");
+        eprintln!("{case}: {cold} allocations in the cold call, {n} warmed");
+        assert_eq!(n, 0, "{case}: {n} allocations in a warmed call");
     }
     Ok(())
 }
