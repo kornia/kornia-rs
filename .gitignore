@@ -8,7 +8,8 @@ kornia-py/Cargo.lock
 .idea/
 .pixi/
 build/
-dist/
+/dist/
+/kornia-py/dist/
 .worktrees/
 .omc/
 tests/data/euroc_mh01_gt/

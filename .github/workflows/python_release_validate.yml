@@ -141,11 +141,12 @@ jobs:
     needs: wheels
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sdist
           path: sdist-dist
@@ -160,7 +161,7 @@ jobs:
           echo "Found sdist: $tarball"
           python -m pip install -q twine
           python -m twine check "$tarball"
-      - name: Install from sdist in clean venv and verify import
+      - name: Install from sdist in clean venv and verify kernels
         shell: bash
         run: |
           set -euo pipefail
@@ -168,9 +169,20 @@ jobs:
           tarballs=(sdist-dist/*.tar.gz)
           python -m venv .venv
           .venv/bin/python -m pip install -q --upgrade pip
-          .venv/bin/python -m pip install "${tarballs[0]}"
+          .venv/bin/python -m pip install -q numpy "${tarballs[0]}"
           .venv/bin/python - <<'EOF'
           from importlib.metadata import version
-          import kornia_rs
+
+          import numpy as np
+          import kornia_rs as K
+
+          rgb = np.zeros((4, 6, 3), np.uint8)
+          rgb[..., 0] = 255
+          gray = np.asarray(K.imgproc.gray_from_rgb(rgb))
+          assert gray.shape[:2] == (4, 6) and 70 <= int(gray.max()) <= 82, (gray.shape, gray.max())
+          flat = np.full((8, 8, 3), 100, np.uint8)
+          blur = np.asarray(K.imgproc.gaussian_blur(flat, (3, 3), (1.0, 1.0)))
+          assert (blur == 100).all()
+
           print("kornia_rs", version("kornia_rs"), "from sdist OK")
           EOF

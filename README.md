@@ -110,6 +110,8 @@ kornia-algebra = "0.1"
 pip install kornia-rs
 ```
 
+When installing from the PyPI source distribution (`sdist`) on platforms without a prebuilt wheel (CPU-only build by default), Rust (`>= 1.89`), `nasm`, and `cmake` are required build prerequisites.
+
 A subset of the full rust API is exposed. See the [kornia documentation](https://kornia.readthedocs.io/en/stable/) for more detail about the API for python functions and objects exposed by the `kornia-rs` Python module.
 
 The `kornia-rs` library is thread-safe for use under the free-threaded Python build.
