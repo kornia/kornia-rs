@@ -13,36 +13,37 @@ decisions: [#1135](https://github.com/kornia/kornia-rs/issues/1135).
 ## Policy
 
 - **cuda-oxide first (#1135 D1).** A new GPU op or a port is written in
-  cuda-oxide under `crates/kornia-oxide-kernels/device/src/`. Its launcher
-  keeps an NVRTC fallback, selected when the oxide load fails, and tests it by
-  forcing it: `<entry>_nvrtc_fallback_bit_exact`. Model:
-  `crates/kornia-imgproc/src/cuda/color/gray.rs` (`GrayU8Kernel`).
+  cuda-oxide and keeps a tested NVRTC fallback, following the port steps in
+  `docs/cuda-oxide.md`. Model: `crates/kornia-imgproc/src/cuda/color/gray.rs`
+  (`GrayU8Kernel`).
 - **NVRTC is dropped once cuda-oxide is mature (#1135 N1).** The maturity
   criteria are in #1135 "Final milestone"; removal is maintainer-led, one
   family per PR. Until then never delete a fallback.
-- NVRTC stays the only path for unported families, for kernels that cannot be
-  static PTX (the fusion engine in `crates/kornia-imgproc/src/cuda/fusion.rs`,
-  the kernels in `crates/kornia-tensor/src/cuda.rs`; #1135 D2) and for f32
-  kernels whose CPU twin uses `mul_add`: whether the pinned cuda-oxide lowers
-  it to a native FMA is unmeasured (#1135 E1), and the FMA policy is D4.
-- Parity gate a contributor can run: the GPU Sim workflow
-  (`.github/workflows/gpu-sim.yml`). Every PTX entry needs a passing test
+- NVRTC stays the only path for unported families; for the fusion engine
+  (`crates/kornia-imgproc/src/cuda/fusion.rs`) and the kornia-tensor kernels
+  (`crates/kornia-tensor/src/cuda.rs`, `crates/kornia-tensor/src/ops.rs`; why
+  in `docs/cuda-oxide.md`, #1135 D2); and for any kernel whose CPU twin uses
+  `mul_add`, f32 or u8 with f32 intermediates (bilateral, clahe): whether the
+  pinned cuda-oxide lowers it to a native FMA is unmeasured (#1135 E1), and
+  the FMA policy is D4.
+- Parity gate a contributor can run without a GPU: the opt-in GPU Sim
+  workflow (`.github/workflows/gpu-sim.yml`, not in `ci-ok`). Every PTX entry needs a passing test
   whose name starts with the entry name and ends in `bit_exact`; the
   `_nvrtc_fallback_` test does not count for it. Timing needs real hardware:
   `scripts/cuda-oxide/orin-test-bench.sh`.
 
 ## Contract: CPU == GPU
 
-- The reference is the public CPU function, never one written in the test.
-- u8 / integer kernels are byte-exact: integer-only math, LUTs built on the
+- u8 / integer kernels are byte-exact: integer math where the CPU twin uses
+  it, otherwise the twin's float ops in the same order; LUTs built on the
   host by the same function the CPU path uses (never re-derived on the device),
   explicit round-half-up (`+ half` then `>>`), `assert_eq!` not a tolerance.
 - f32 kernels are bit-exact unless the issue states a tolerance and why. The
   CUDA expression tree mirrors the CPU twin's operation for operation; comment
-  both sides to point at each other. No contraction: cuda-oxide builds with
-  `CUDA_OXIDE_NO_FMA=1` and the PTX gate rejects `fma`; NVRTC kernels compile
-  with `--fmad=false`, which strips only implicit contraction, so an explicit
-  CPU `mul_add` needs an explicit `fmaf` on the NVRTC side.
+  both sides to point at each other. NVRTC kernels compile with
+  `--fmad=false`, which strips only implicit contraction, so an explicit CPU
+  `mul_add` needs an explicit `fmaf` on the NVRTC side (cuda-oxide FMA rules:
+  `docs/cuda-oxide.md`).
 - f32 colour ops built on `cbrt`/`powf` (lab, luv) are tolerance contracts:
   host libm and the CUDA math library differ by ULPs.
 - The contract is equality, not frozen output: both twins may change
@@ -69,7 +70,8 @@ decisions: [#1135](https://github.com/kornia/kornia-rs/issues/1135).
 
 ## Device caches
 
-- Key per-device caches on `ctx.ordinal()`.
+- Key per-device caches on the device (`ctx.ordinal()`, as in
+  `crates/kornia-oxide-kernels/src/loader.rs`) or on the context.
 - An async H2D upload cached without a stream key races a hit from another
   stream: `stream.synchronize()` once before the entry becomes visible (miss
   only).
@@ -102,9 +104,8 @@ mirrored with a comment, backend gaps):
   Before global hash atomics, dedup inside the warp with
   `match_any_i64_sync`; inactive lanes pass a sentinel so the collective stays
   full-warp.
-- Not available here: `redux.sync` (sm_80; the PTX targets sm_75),
-  `#[cuda_module]` launchers and what needs them (kornia launches through
-  cudarc), `#[constant]` tables read with data-dependent indices (they
+- Not available here: direct `redux_sync_*` calls (sm_80; the PTX targets
+  sm_75), `#[constant]` tables read with data-dependent indices (they
   serialize).
 - Atomics and shared memory in a port: show they work on the pinned backend
   first (#1135 I2).
@@ -132,7 +133,7 @@ applying them to reuse-heavy kernels.
 
 ## Checks that are easy to miss
 
-- Warm up before timing: the first call compiles every NVRTC kernel it touches.
+- The first call compiles every NVRTC kernel it touches: exclude it from timing.
 - Per-kernel time: `nsys profile -t cuda` then `nsys stats --report
   cuda_gpu_kern_sum` (`cuda_api_sum` shows host syncs). Compare the stage sum
   with wall time; per-call allocation and blocking copies hide in the gap.
