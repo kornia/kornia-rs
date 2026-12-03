@@ -10,15 +10,47 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "pixi.toml"
+      - "pixi.lock"
+      - ".cargo/**"
+      - "scripts/build-py314t.sh"
+      - "scripts/build-py315t.sh"
+      - "scripts/activate-rust.sh"
+      - "scripts/activate-py314t.sh"
+      - "scripts/activate-py315t.sh"
+      - ".gitmodules"
+      - "tests/data/**"
+      - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/python_test.yml"
+      - ".github/workflows/python_linux_wheels.yml"
   pull_request:
     branches:
       - main
     paths:
       - "kornia-py/**"
-      - "crates/**"
+      # Workspace dependencies of kornia-py with default features
+      # (cargo tree -p kornia-py --target all -e normal,build).
+      # Keep in sync with kornia-py/Cargo.toml [dependencies].
+      - "crates/kornia-3d/**"
+      - "crates/kornia-algebra/**"
+      - "crates/kornia-apriltag/**"
+      - "crates/kornia-image/**"
+      - "crates/kornia-imgproc/**"
+      - "crates/kornia-io/**"
+      - "crates/kornia-tensor/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "pixi.toml"
+      - "pixi.lock"
+      - ".cargo/**"
+      - "scripts/build-py314t.sh"
+      - "scripts/build-py315t.sh"
+      - "scripts/activate-rust.sh"
+      - "scripts/activate-py314t.sh"
+      - "scripts/activate-py315t.sh"
+      - ".gitmodules"
+      - "tests/data/**"
+      - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/python_test.yml"
 
 permissions:
@@ -32,40 +64,55 @@ jobs:
   test:
     name: py${{ matrix.python-version }}-linux
     runs-on: ubuntu-latest
+    # A hang would otherwise run to GitHub's 6-hour default (#1456).
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - python-version: "3.8"
-            pixi-env: py38
-          - python-version: "3.9"
-            pixi-env: py39
-          - python-version: "3.10"
-            pixi-env: py310
-          - python-version: "3.11"
-            pixi-env: py311
-          - python-version: "3.12"
-            pixi-env: py312
-          - python-version: "3.13"
-            pixi-env: py313
-          - python-version: "3.14"
-            pixi-env: py314
-          - python-version: "3.14t"
-            pixi-env: py314t
-            threaded: true
+        # PRs exercise the oldest, newest, and one free-threaded interpreter.
+        # Main and manual runs retain every supported interpreter.
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' &&
+            '[
+              {"python-version":"3.9","pixi-env":"py39"},
+              {"python-version":"3.14t","pixi-env":"py314t","threaded":true},
+              {"python-version":"3.15","pixi-env":"py315"}
+            ]' ||
+            '[
+              {"python-version":"3.9","pixi-env":"py39"},
+              {"python-version":"3.10","pixi-env":"py310"},
+              {"python-version":"3.11","pixi-env":"py311"},
+              {"python-version":"3.12","pixi-env":"py312"},
+              {"python-version":"3.13","pixi-env":"py313"},
+              {"python-version":"3.14","pixi-env":"py314"},
+              {"python-version":"3.14t","pixi-env":"py314t","threaded":true},
+              {"python-version":"3.15","pixi-env":"py315"},
+              {"python-version":"3.15t","pixi-env":"py315t","threaded":true}
+            ]') }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
+          # The threaded PR leg needs the base parent of the PR merge commit.
+          fetch-depth: ${{ github.event_name == 'pull_request' && matrix.threaded && 2 || 1 }}
+
+      - name: Check whether the PR changes the Python 3.15t scripts
+        id: py315t
+        if: github.event_name == 'pull_request' && matrix.threaded
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD -- scripts/build-py315t.sh scripts/activate-py315t.sh)
+          if [[ -n "$changed" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: ./.github/actions/setup-rust-cache
 
-      - uses: prefix-dev/setup-pixi@a09b6247153796b190642a2b53fac4241043cf6f # v0.10.0
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
-          environments: ${{ matrix.pixi-env }}
+          cache: false
+          environments: ${{ steps.py315t.outputs.run == 'true' && 'py314t py315t' || matrix.pixi-env }}
 
       - name: Run tests
         if: ${{ !matrix.threaded }}
@@ -75,96 +122,21 @@ jobs:
         if: ${{ matrix.threaded }}
         run: pixi run -e ${{ matrix.pixi-env }} py-test-threaded
 
+      - name: Test Python 3.15t script changes
+        if: steps.py315t.outputs.run == 'true'
+        run: pixi run -e py315t py-test-threaded
+
       - name: Show sccache stats
         if: always()
         run: |
           "$SCCACHE_PATH" --show-stats 2>&1 || echo "::warning::sccache stats unavailable - server may have exited"
 
-  # PR-time release dry-run: cross-build manylinux wheels with the same
-  # rustflag-stripping the release workflow uses, verify SIMD instructions
-  # are actually present in the built `.so`, and upload as a downloadable
-  # artifact. Lets us spot a broken SIMD path *before* hitting "Run workflow"
-  # on python_release.yml. One Python version is enough — SIMD codegen is
-  # version-independent.
   wheels:
-    name: wheel-${{ matrix.target }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [x86_64, aarch64]
-    # Drop the local `.cargo/config.toml` baselines so wheels target stock
-    # CPUs and SIMD paths are gated only by per-fn `#[target_feature]` +
-    # runtime `cpu_features()` selection. Override the x86_64 linker too:
-    # `.cargo/config.toml` pins it to `x86_64-linux-gnu-gcc` (the
-    # Debian-named cross compiler used for Jetson-hosted x86_64
-    # cross-test) but the manylinux2014 container is CentOS 7 and only
-    # ships plain `cc`/`gcc`.
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ""
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: "cc"
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-Copt-level=2"
-    steps:
-      - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: messense/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          target: ${{ matrix.target }}
-          manylinux: auto
-          command: build
-          before-script-linux: |
-            if command -v dnf &> /dev/null; then dnf install cmake3 -y; elif command -v yum &> /dev/null; then yum install cmake3 -y; elif command -v apt-get &> /dev/null; then apt-get update && apt-get install cmake -y; else echo "None of dnf, yum, or apt found."; fi
-            if command -v cmake3 &> /dev/null; then export CMAKE=cmake3; fi
-          args: --release --out dist -i python3.10 -m kornia-py/Cargo.toml
-      # The verifier runs on the *outer* ubuntu-latest runner (x86_64), so
-      # the aarch64 wheel needs the Debian-named cross binutils to read its
-      # symbols.
-      - name: Install cross binutils for aarch64 disassembly
-        if: matrix.target == 'aarch64'
-        run: sudo apt-get update && sudo apt-get install -y binutils-aarch64-linux-gnu
-      - name: Verify each SIMD kernel was compiled with the expected intrinsics
-        run: |
-          set -e
-          WHEEL=$(ls dist/*-manylinux*.whl 2>/dev/null | head -n1)
-          [ -n "$WHEEL" ] || { echo "no manylinux wheel found"; exit 1; }
-          bash kornia-py/scripts/verify_simd_kernels.sh "$WHEEL"
-      # Runtime probe: install the manylinux wheel into a clean venv on the
-      # ubuntu-latest runner and ask `kornia_rs.cpu.cpu_features()` what it
-      # sees. Closes the loop the disassembly check leaves open: assembly
-      # presence in the .so vs whether `cpu_features()` actually loads and
-      # reports the host's real capabilities. Only x86_64 wheels run native
-      # here — the aarch64 wheel stays disassembly-verified only.
-      - name: Set up Python 3.10 to match the wheel's cp310 ABI tag
-        if: matrix.target == 'x86_64'
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: "3.10"
-      - name: Probe runtime SIMD dispatch from installed wheel
-        if: matrix.target == 'x86_64'
-        run: |
-          set -e
-          WHEEL=$(ls dist/*-manylinux*.whl 2>/dev/null | head -n1)
-          python -m venv /tmp/wheel-venv
-          /tmp/wheel-venv/bin/pip install --quiet "$WHEEL"
-          /tmp/wheel-venv/bin/python -c "
-          import kornia_rs
-          f = kornia_rs.cpu.cpu_features()
-          print('Runtime CPU features:', f)
-          # GitHub-hosted ubuntu-latest x86_64 runners are AVX2 + FMA capable.
-          # If those come back False the wheel's runtime dispatch is broken
-          # even though objdump found the intrinsics.
-          assert f.has_avx2, 'AVX2 expected on GH x86_64 runner; wheel runtime dispatch may be broken'
-          assert f.has_fma, 'FMA expected on GH x86_64 runner'
-          assert not f.has_neon, 'NEON must be False on x86_64'
-          "
-      - name: Upload PR wheel
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: pr-wheel-${{ matrix.target }}-py310
-          path: dist
-          retention-days: 14
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/python_linux_wheels.yml
 
   windows-arm64-wheel:
+    if: github.event_name != 'pull_request'
     name: wheel-windows-arm64
     runs-on: windows-11-arm
     env:
@@ -172,7 +144,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
           architecture: arm64
@@ -191,7 +163,7 @@ jobs:
       - uses: messense/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: build
-          maturin-version: v1.15.0
+          maturin-version: v1.16.0
           args: --release --target aarch64-pc-windows-msvc --out dist -i python3.13 -m kornia-py/Cargo.toml
 
       - name: Install and import native ARM64 wheel
@@ -202,9 +174,9 @@ jobs:
           python -m pip install --force-reinstall $wheel.FullName
           python -c "import kornia_rs, platform; assert platform.machine().upper() == 'ARM64'; assert kornia_rs.cpu.cpu_features().has_neon; print(kornia_rs.cpu.cpu_features())"
 
-      - name: Upload PR wheel
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - name: Upload wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pr-wheel-windows-arm64-py313
+          name: wheel-windows-arm64-py313
           path: dist
           retention-days: 14

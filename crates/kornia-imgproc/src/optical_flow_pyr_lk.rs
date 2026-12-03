@@ -2,9 +2,15 @@
 use crate::filter::scharr_spatial_gradient_float;
 use crate::interpolation::{interpolate_pixel_fast, InterpolationMode};
 use crate::pyramid::pyrdown_f32;
+use kornia_algebra::simd::F32x4;
 use kornia_image::{Image, ImageError, ImageSize};
 use rayon::prelude::*;
 use thiserror::Error;
+
+mod fixed_point;
+mod window;
+pub use fixed_point::{calc_optical_flow_pyr_lk_u8, LkPyramidU8, PyrLkU8Error};
+pub use window::{extract_template, track_template, LkFrame, LkTemplate, LkTrack, LkWindowError};
 
 /// Termination criteria for LK iterations
 #[derive(Debug, Clone)]
@@ -23,10 +29,20 @@ pub enum TermCriteria {
 /// Clamp coordinates to the image border.
 pub enum BorderMode {
     /// Clamp coordinates to the image border.
+    ///
+    /// A track whose window leaves the image is lost (status 0), with
+    /// `cv::calcOpticalFlowPyrLK`'s rule: the window's floored top-left corner
+    /// must stay within `[-win_size, size)` in both axes.
     Clamp,
     /// Mirror coordinates at the image border.
+    ///
+    /// Tracks are lost past the same limit as [`BorderMode::Clamp`].
     Mirror,
     /// Reject points that fall outside the image border.
+    ///
+    /// The whole window must stay inside the level. As with the other modes,
+    /// a point that leaves a coarser pyramid level skips the rest of that
+    /// level and is lost only at level 0.
     Reject,
 }
 
@@ -38,6 +54,9 @@ pub struct PyrLKParams {
     /// Currently, only a window size of exactly `21` is supported.
     pub win_size: usize,
     /// Maximum pyramid level (0 means single-scale tracking).
+    ///
+    /// Levels no larger than the window in either axis are not tracked on, as
+    /// in `cv::buildOpticalFlowPyramid`, so small images may use fewer levels.
     pub max_level: usize,
     /// Maximum Gauss-Newton iterations per pyramid level.
     pub max_iter: usize,
@@ -227,6 +246,36 @@ fn is_interior_for_lk(cx: f32, cy: f32, cols: usize, rows: usize) -> bool {
     cx >= 10.0 && cy >= 10.0 && cx < (cols as f32 - 11.0) && cy < (rows as f32 - 11.0)
 }
 
+/// Side of the 21x21 LK window, in pixels.
+const LK_WIN_SIZE: usize = 21;
+/// Half the side of the 21x21 LK window, in pixels.
+const LK_HALF_WIN: f32 = 10.0;
+
+/// Whether a 21x21 window centred at `(cx, cy)` still overlaps the level,
+/// with `cv::calcOpticalFlowPyrLK`'s rule (shared with the u8 tracker): the
+/// floored top-left corner must lie in `[-21, cols)` and `[-21, rows)`. Past
+/// that, the point is lost.
+#[inline(always)]
+fn window_overlaps_level(cx: f32, cy: f32, cols: usize, rows: usize) -> bool {
+    fixed_point::corner(
+        [cx - LK_HALF_WIN, cy - LK_HALF_WIN],
+        LK_WIN_SIZE,
+        cols,
+        rows,
+    )
+    .is_some()
+}
+
+/// Highest pyramid level LK tracks on, as `cv::buildOpticalFlowPyramid`
+/// picks it (shared with the u8 tracker): a level above 0 is used only while
+/// it is larger than the 21x21 window in both axes. On a smaller level most
+/// of the window is border padding and the iteration drifts off the image.
+fn max_trackable_level(precomputed: &PyrLKPrecomputed, max_level: usize) -> usize {
+    precomputed.prev_pyr.first().map_or(0, |level0| {
+        let (_, count) = fixed_point::level_sizes(level0.size(), LK_WIN_SIZE, max_level);
+        (count - 1).min(precomputed.prev_pyr.len() - 1)
+    })
+}
 /// Fused fast-path patch build for the three images sampled at the LK
 /// patch centre: `prev`, `ix`, `iy`. The four bilinear weights are
 /// computed **once** per patch (constant across all 441 pixels) and
@@ -460,9 +509,9 @@ unsafe fn build_three_patches_interior_avx2(
     }
 
     (
-        hsum_avx_ps(a_acc) + a_scalar,
-        hsum_avx_ps(b_acc) + b_scalar,
-        hsum_avx_ps(c_acc) + c_scalar,
+        crate::simd::hsum_avx_ps(a_acc) + a_scalar,
+        crate::simd::hsum_avx_ps(b_acc) + b_scalar,
+        crate::simd::hsum_avx_ps(c_acc) + c_scalar,
     )
 }
 
@@ -793,23 +842,10 @@ unsafe fn iter_step_interior_avx2(
         idx += 21;
     }
 
-    (hsum_avx_ps(d_acc) + d_scalar, hsum_avx_ps(e_acc) + e_scalar)
-}
-
-/// Horizontal sum of a `__m256` of 8 f32 lanes.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn hsum_avx_ps(v: std::arch::x86_64::__m256) -> f32 {
-    use std::arch::x86_64::*;
-    let hi = _mm256_extractf128_ps::<1>(v);
-    let lo = _mm256_castps256_ps128(v);
-    let s128 = _mm_add_ps(lo, hi);
-    let shuf = _mm_movehdup_ps(s128);
-    let sums = _mm_add_ps(s128, shuf);
-    let shuf = _mm_movehl_ps(sums, sums);
-    let sums = _mm_add_ss(sums, shuf);
-    _mm_cvtss_f32(sums)
+    (
+        crate::simd::hsum_avx_ps(d_acc) + d_scalar,
+        crate::simd::hsum_avx_ps(e_acc) + e_scalar,
+    )
 }
 
 /// NEON iter-step kernel. Each row of 21 pixels processed as five 4-wide
@@ -1027,7 +1063,7 @@ unsafe fn error_pass_interior_avx2(
         idx += 21;
     }
 
-    hsum_avx_ps(err_acc) + err_scalar
+    crate::simd::hsum_avx_ps(err_acc) + err_scalar
 }
 
 /// NEON error-pass kernel. `|i1 - prev|` via `vabsq_f32`.
@@ -1095,27 +1131,125 @@ unsafe fn error_pass_interior_neon(
     }
 }
 
+/// One axis of a 21-tap window in `BorderMode::Clamp`: the clamped
+/// integer coordinate, its fraction, and whether the next pixel exists,
+/// exactly as `sample_at` -> `bilinear_interpolation` derive them.
+#[derive(Clone, Copy)]
+struct ClampTap {
+    idx: usize,
+    frac: f32,
+    has_next: bool,
+}
+
+fn clamp_taps(center: f32, len: usize) -> [ClampTap; 24] {
+    let max = len as f32 - 1.0;
+    let tap = |offset: i32| {
+        let f = (center + offset as f32).clamp(0.0, max);
+        let idx = (f.trunc() as usize).min(len - 1);
+        ClampTap {
+            idx,
+            frac: f.fract(),
+            has_next: idx + 1 < len,
+        }
+    };
+    // Lanes 21..24 pad the last vector and are discarded.
+    std::array::from_fn(|k| tap(k.min(20) as i32 - 10))
+}
+
+/// Samples the 21x21 window centred at `(cx, cy)` in `BorderMode::Clamp`
+/// into `out` (row-major), bit-identical to `sample_at` per pixel.
+///
+/// The clamp/trunc/fract work depends on one axis only, so it is tabulated
+/// once per window; the bilinear sum keeps `bilinear_interpolation`'s term
+/// order, evaluated 4 lanes at a time on [`F32x4`]. Separate `*` and `+`,
+/// never `mul_add`: a fused add would round differently from `sample_at` on
+/// aarch64 and on x86 builds with the `fma` target feature.
+fn sample_window_clamp(img: &Image<f32, 1>, cx: f32, cy: f32, out: &mut [f32; 441]) {
+    let cols = img.cols();
+    let data = img.as_slice();
+    let xs = clamp_taps(cx, cols);
+    let ys = clamp_taps(cy, img.rows());
+    let one = F32x4::ONE;
+    for (wy, row) in ys.iter().take(21).enumerate() {
+        let base = row.idx * cols;
+        let fv = F32x4::splat(row.frac);
+        let fvv = one - fv;
+        for chunk in 0..6 {
+            let lanes = &xs[chunk * 4..chunk * 4 + 4];
+            let mut v00 = [0.0f32; 4];
+            let mut v01 = [0.0f32; 4];
+            let mut v10 = [0.0f32; 4];
+            let mut v11 = [0.0f32; 4];
+            let mut fu = [0.0f32; 4];
+            for (l, col) in lanes.iter().enumerate() {
+                let i00 = base + col.idx;
+                let val00 = data[i00];
+                v00[l] = val00;
+                v01[l] = if col.has_next { data[i00 + 1] } else { val00 };
+                v10[l] = if row.has_next {
+                    data[i00 + cols]
+                } else {
+                    val00
+                };
+                v11[l] = if col.has_next && row.has_next {
+                    data[i00 + cols + 1]
+                } else {
+                    val00
+                };
+                fu[l] = col.frac;
+            }
+            let fu = F32x4::from_array(fu);
+            let fuu = one - fu;
+            let w00 = fvv * fuu;
+            let w10 = fvv * fu;
+            let w01 = fv * fuu;
+            let w11 = fv * fu;
+            let v = (w00 * F32x4::from_array(v00)
+                + w10 * F32x4::from_array(v01)
+                + w01 * F32x4::from_array(v10)
+                + w11 * F32x4::from_array(v11))
+            .to_array();
+            let n = (21 - chunk * 4).min(4);
+            out[wy * 21 + chunk * 4..wy * 21 + chunk * 4 + n].copy_from_slice(&v[..n]);
+        }
+    }
+}
+
+/// Whether a border window takes [`sample_window_clamp`] instead of
+/// `sample_at` per pixel.
+#[inline]
+fn tabulated_clamp(mode: BorderMode) -> bool {
+    // Tests force the per-pixel path to compare whole tracks; both paths give
+    // the same bits, so tests running meanwhile are unaffected.
+    #[cfg(test)]
+    if tests::FORCE_SAMPLE_AT.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    mode == BorderMode::Clamp
+}
+
 fn track_feature(
     pt: [f32; 2],
     initial_flow: Option<[f32; 2]>,
     precomputed: &PyrLKPrecomputed,
     params: &PyrLKParams,
+    max_level: usize,
 ) -> Option<([f32; 2], f32)> {
     const WIN_SIZE: usize = 21;
     const HALF_WIN: i32 = 10;
     const WIN_PIXELS: usize = WIN_SIZE * WIN_SIZE;
 
-    let initial_scale = 1.0 / 2.0_f32.powi(params.max_level as i32);
+    let initial_scale = 1.0 / 2.0_f32.powi(max_level as i32);
     let mut dx = initial_flow.map_or(0.0, |d| d[0] * initial_scale);
     let mut dy = initial_flow.map_or(0.0, |d| d[1] * initial_scale);
     let mut tracking_error = 0.0f32;
 
-    for lvl in (0..=params.max_level).rev() {
+    for lvl in (0..=max_level).rev() {
         let scale = 1.0 / 2.0_f32.powi(lvl as i32);
         let xc = pt[0] * scale;
         let yc = pt[1] * scale;
 
-        if lvl < params.max_level {
+        if lvl < max_level {
             dx *= 2.0;
             dy *= 2.0;
         }
@@ -1138,9 +1272,19 @@ fn track_feature(
                 && xc < (prev.cols() as f32 - hw)
                 && yc < (prev.rows() as f32 - hw))
         {
-            return None;
+            if lvl == 0 {
+                return None;
+            }
+            continue;
         }
-
+        // OpenCV's lost-point rule: at a coarser level the point skips this
+        // level and keeps its estimate; at level 0 it is lost.
+        if !window_overlaps_level(xc, yc, prev.cols(), prev.rows()) {
+            if lvl == 0 {
+                return None;
+            }
+            continue;
+        }
         let mut prev_patch = [0.0f32; WIN_PIXELS];
         let mut ix_patch = [0.0f32; WIN_PIXELS];
         let mut iy_patch = [0.0f32; WIN_PIXELS];
@@ -1161,6 +1305,21 @@ fn track_feature(
                 &mut ix_patch,
                 &mut iy_patch,
             );
+        } else if tabulated_clamp(params.border_mode) {
+            sample_window_clamp(prev, xc, yc, &mut prev_patch);
+            sample_window_clamp(ix, xc, yc, &mut ix_patch);
+            sample_window_clamp(iy, xc, yc, &mut iy_patch);
+            let mut aa = 0.0f32;
+            let mut bb = 0.0f32;
+            let mut cc = 0.0f32;
+            for (&ixv, &iyv) in ix_patch.iter().zip(iy_patch.iter()) {
+                aa += ixv * ixv;
+                bb += ixv * iyv;
+                cc += iyv * iyv;
+            }
+            a = aa;
+            b = bb;
+            c = cc;
         } else {
             let mut aa = 0.0f32;
             let mut bb = 0.0f32;
@@ -1202,18 +1361,37 @@ fn track_feature(
         for _iter in 0..params.max_iter {
             let xnc = xc + dx;
             let ync = yc + dy;
-
             if params.border_mode == BorderMode::Reject
                 && !(xnc >= hw
                     && ync >= hw
                     && xnc < (next.cols() as f32 - hw)
                     && ync < (next.rows() as f32 - hw))
             {
-                return None;
+                if lvl == 0 {
+                    return None;
+                }
+                break;
+            }
+            if !window_overlaps_level(xnc, ync, next.cols(), next.rows()) {
+                if lvl == 0 {
+                    return None;
+                }
+                break;
             }
 
             let (d, e) = if is_interior_for_lk(xnc, ync, next.cols(), next.rows()) {
                 iter_step_interior(next, xnc, ync, &prev_patch, &ix_patch, &iy_patch)
+            } else if tabulated_clamp(params.border_mode) {
+                let mut next_patch = [0.0f32; WIN_PIXELS];
+                sample_window_clamp(next, xnc, ync, &mut next_patch);
+                let mut dd = 0.0f32;
+                let mut ee = 0.0f32;
+                for idx in 0..WIN_PIXELS {
+                    let it = next_patch[idx] - prev_patch[idx];
+                    dd -= ix_patch[idx] * it;
+                    ee -= iy_patch[idx] * it;
+                }
+                (dd, ee)
             } else {
                 let mut dd = 0.0f32;
                 let mut ee = 0.0f32;
@@ -1247,8 +1425,27 @@ fn track_feature(
         if lvl == 0 {
             let ex = pt[0] + dx;
             let ey = pt[1] + dy;
+            if params.border_mode == BorderMode::Reject
+                && !(ex >= hw
+                    && ey >= hw
+                    && ex < (next.cols() as f32 - hw)
+                    && ey < (next.rows() as f32 - hw))
+            {
+                return None;
+            }
+            if !window_overlaps_level(ex, ey, next.cols(), next.rows()) {
+                return None;
+            }
             let err_sum = if is_interior_for_lk(ex, ey, next.cols(), next.rows()) {
                 error_pass_interior(next, ex, ey, &prev_patch)
+            } else if tabulated_clamp(params.border_mode) {
+                let mut next_patch = [0.0f32; WIN_PIXELS];
+                sample_window_clamp(next, ex, ey, &mut next_patch);
+                let mut err = 0.0f32;
+                for (i1, p0) in next_patch.iter().zip(prev_patch.iter()) {
+                    err += (i1 - p0).abs();
+                }
+                err
             } else {
                 let mut err = 0.0f32;
                 let mut idx = 0usize;
@@ -1433,6 +1630,7 @@ pub fn calc_optical_flow_pyr_lk_with_precomputed(
     let mut next_pts = vec![[0.0f32; 2]; n_features];
     let mut status = vec![0u8; n_features];
     let mut error = vec![0.0f32; n_features];
+    let max_level = max_trackable_level(precomputed, params.max_level);
 
     next_pts
         .par_iter_mut()
@@ -1450,7 +1648,9 @@ pub fn calc_optical_flow_pyr_lk_with_precomputed(
             } else {
                 None
             };
-            if let Some((np, e)) = track_feature(prev_pts[i], initial_flow, precomputed, params) {
+            if let Some((np, e)) =
+                track_feature(prev_pts[i], initial_flow, precomputed, params, max_level)
+            {
                 *next_pt = np;
                 *st = 1;
                 *err = e;
@@ -1471,6 +1671,428 @@ pub fn calc_optical_flow_pyr_lk_with_precomputed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) static FORCE_SAMPLE_AT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Points on and near every border give the same status, flow and error,
+    /// bit for bit, with the tabulated window and with `sample_at` per pixel
+    /// (the oracle).
+    #[test]
+    fn border_tracks_match_sample_at_path() -> Result<(), PyrLKError> {
+        let (w, h) = (96usize, 72usize);
+        let size = ImageSize {
+            width: w,
+            height: h,
+        };
+        let blob = |dx: f32, dy: f32| -> Vec<f32> {
+            (0..w * h)
+                .map(|i| {
+                    let (x, y) = ((i % w) as f32 - dx, (i / w) as f32 - dy);
+                    (x * 0.31).sin() * (y * 0.23).cos() * 50.0 + ((i * 7919) % 31) as f32
+                })
+                .collect()
+        };
+        let prev = Image::<f32, 1>::new(size, blob(0.0, 0.0))?;
+        let next = Image::<f32, 1>::new(size, blob(1.7, -1.2))?;
+        let mut pts = Vec::new();
+        for &x in &[0.0f32, 2.5, 9.0, 47.3, 85.5, 93.0, 95.0] {
+            for &y in &[0.0f32, 3.2, 10.5, 35.0, 61.0, 70.0, 71.0] {
+                pts.push([x, y]);
+            }
+        }
+        let params = PyrLKParams {
+            max_level: 2,
+            ..PyrLKParams::default()
+        };
+        let table = calc_optical_flow_pyr_lk(&prev, &next, &pts, None, &params)?;
+        FORCE_SAMPLE_AT.store(true, std::sync::atomic::Ordering::Relaxed);
+        let per_pixel = calc_optical_flow_pyr_lk(&prev, &next, &pts, None, &params);
+        FORCE_SAMPLE_AT.store(false, std::sync::atomic::Ordering::Relaxed);
+        let per_pixel = per_pixel?;
+        assert!(table.status.contains(&1));
+        assert_eq!(table.status, per_pixel.status);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let flat = |p: &[[f32; 2]]| p.iter().flatten().copied().collect::<Vec<_>>();
+        assert_eq!(
+            bits(&flat(&table.next_pts)),
+            bits(&flat(&per_pixel.next_pts))
+        );
+        assert_eq!(bits(&table.error), bits(&per_pixel.error));
+        Ok(())
+    }
+
+    /// The tabulated Clamp window matches `sample_at` per pixel bit for bit,
+    /// for centres inside, on and past every border.
+    #[test]
+    fn clamp_window_matches_sample_at() -> Result<(), PyrLKError> {
+        let (w, h) = (47usize, 30usize);
+        let data: Vec<f32> = (0..w * h)
+            .map(|i| ((i * 7919) % 257) as f32 * 0.731 + 0.125)
+            .collect();
+        let img = Image::<f32, 1>::new(
+            ImageSize {
+                width: w,
+                height: h,
+            },
+            data,
+        )?;
+        let mut out = [0.0f32; 441];
+        let centres = [
+            -12.3f32, -0.5, 0.0, 3.75, 9.99, 10.0, 23.5, 35.2, 36.0, 46.0, 46.9, 58.1,
+        ];
+        for &cx in &centres {
+            for &cy in &centres {
+                sample_window_clamp(&img, cx, cy, &mut out);
+                let mut idx = 0;
+                for wy in -10i32..=10 {
+                    for wx in -10i32..=10 {
+                        let want =
+                            sample_at(&img, cx + wx as f32, cy + wy as f32, BorderMode::Clamp);
+                        assert_eq!(
+                            out[idx].to_bits(),
+                            want.to_bits(),
+                            "({cx},{cy}) {wx},{wy}: {} vs {want}",
+                            out[idx]
+                        );
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `cv2.calcOpticalFlowPyrLK` tracks, OpenCV 5.0.0 (opencv-python-headless),
+    /// generated by tracking [`opencv_parity_image`] `(0, 0)` to `(2, -1)` (u8)
+    /// with `winSize=(21, 21)`, `maxLevel=3`, criteria `COUNT|EPS, 30, 0.01`
+    /// and `minEigThreshold=1e-4`, all points with OpenCV status 1. Rows are
+    /// `(point, next point)`, OpenCV's output rounded to 4 decimals.
+    const OPENCV_LK_TRACKS: [([f32; 2], [f32; 2]); 36] = [
+        ([0.0, 0.0], [2.0979, -1.0565]),
+        ([2.5, 0.0], [4.5589, -0.9943]),
+        ([9.0, 0.0], [10.9686, -0.9823]),
+        ([47.5, 0.0], [49.5003, -1.0005]),
+        ([89.5, 0.0], [91.7590, -1.0706]),
+        ([95.0, 0.0], [97.2065, -1.1490]),
+        ([0.0, 3.25], [2.0650, 2.2149]),
+        ([2.5, 3.25], [4.5409, 2.2540]),
+        ([9.0, 3.25], [10.9819, 2.2332]),
+        ([47.5, 3.25], [49.5064, 2.2232]),
+        ([89.5, 3.25], [91.6205, 2.1561]),
+        ([95.0, 3.25], [97.0430, 2.0650]),
+        ([0.0, 10.0], [2.0564, 8.9777]),
+        ([2.5, 10.0], [4.5383, 9.0000]),
+        ([9.0, 10.0], [10.9816, 9.0070]),
+        ([47.5, 10.0], [49.5008, 8.9991]),
+        ([89.5, 10.0], [91.6285, 8.9066]),
+        ([95.0, 10.0], [97.1070, 8.8565]),
+        ([0.0, 36.5], [1.9997, 35.4992]),
+        ([2.5, 36.5], [4.5005, 35.5008]),
+        ([9.0, 36.5], [10.9989, 35.5008]),
+        ([47.5, 36.5], [49.5002, 35.4991]),
+        ([89.5, 36.5], [91.6748, 35.5227]),
+        ([95.0, 36.5], [97.2154, 35.5751]),
+        ([0.0, 65.5], [2.0026, 64.4991]),
+        ([2.5, 65.5], [4.4891, 64.5369]),
+        ([9.0, 65.5], [10.9996, 64.5004]),
+        ([47.5, 65.5], [49.5116, 64.4981]),
+        ([89.5, 65.5], [91.8987, 64.5107]),
+        ([95.0, 65.5], [97.5069, 64.5386]),
+        ([0.0, 71.0], [2.0000, 69.9990]),
+        ([2.5, 71.0], [4.4783, 70.0429]),
+        ([9.0, 71.0], [10.9992, 70.0011]),
+        ([47.5, 71.0], [49.4996, 70.0000]),
+        ([89.5, 71.0], [91.4000, 69.8663]),
+        ([95.0, 71.0], [96.8113, 69.7574]),
+    ];
+
+    /// Piecewise-linear texture in integer arithmetic so Rust and numpy build
+    /// the same u8 image: `2 tri(3x + 2y, 40) + 2 tri(x - 4y + 7, 33) +
+    /// tri(5x + y, 57)` at `(x - sx, y - sy)`, `tri(t, p) = |t mod 2p - p|`.
+    fn opencv_parity_image(sx: i64, sy: i64) -> Result<Image<f32, 1>, PyrLKError> {
+        tri_texture_image(96, 72, sx, sy)
+    }
+
+    /// The texture of [`opencv_parity_image`] on a `w` x `h` image.
+    fn tri_texture_image(
+        w: usize,
+        h: usize,
+        sx: i64,
+        sy: i64,
+    ) -> Result<Image<f32, 1>, PyrLKError> {
+        let tri = |t: i64, p: i64| (t.rem_euclid(2 * p) - p).abs();
+        let data = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as i64 - sx, (i / w) as i64 - sy);
+                (2 * tri(3 * x + 2 * y, 40) + 2 * tri(x - 4 * y + 7, 33) + tri(5 * x + y, 57))
+                    as f32
+            })
+            .collect();
+        Ok(Image::new(
+            ImageSize {
+                width: w,
+                height: h,
+            },
+            data,
+        )?)
+    }
+
+    /// OpenCV parity for points at least this far (px) from every border.
+    /// Measured max 0.045 px, from the different pyramid and derivative
+    /// filters (kornia's `pyrdown_f32` and Scharr vs OpenCV's fixed-point ones).
+    const OPENCV_INTERIOR_TOL_PX: f32 = 0.05;
+    /// OpenCV parity for points closer to a border. `BorderMode::Clamp`
+    /// replicates the edge pixel into the window, while OpenCV pads its
+    /// pyramid and derivatives with reflect-101, so the two disagree by design
+    /// there; measured max 1.63 px.
+    const OPENCV_BORDER_TOL_PX: f32 = 2.0;
+    /// Margin from every border that makes a point interior for the tolerance.
+    const OPENCV_INTERIOR_MARGIN_PX: f32 = 9.0;
+
+    /// Tracks on, near and away from every border match OpenCV with the same
+    /// window, levels and criteria, within the tolerances above.
+    #[test]
+    fn border_tracks_match_opencv() -> Result<(), PyrLKError> {
+        let prev = opencv_parity_image(0, 0)?;
+        let next = opencv_parity_image(2, -1)?;
+        let (w, h) = (prev.cols() as f32 - 1.0, prev.rows() as f32 - 1.0);
+        let pts: Vec<[f32; 2]> = OPENCV_LK_TRACKS.iter().map(|(p, _)| *p).collect();
+        let res = calc_optical_flow_pyr_lk(&prev, &next, &pts, None, &PyrLKParams::default())?;
+        for ((p, want), (got, &s)) in OPENCV_LK_TRACKS
+            .iter()
+            .zip(res.next_pts.iter().zip(&res.status))
+        {
+            assert_eq!(s, 1, "{p:?} lost at {got:?}, OpenCV tracks it to {want:?}");
+        }
+
+        for ((p, want), got) in OPENCV_LK_TRACKS.iter().zip(&res.next_pts) {
+            let margin = p[0].min(p[1]).min(w - p[0]).min(h - p[1]);
+            let tol = if margin >= OPENCV_INTERIOR_MARGIN_PX {
+                OPENCV_INTERIOR_TOL_PX
+            } else {
+                OPENCV_BORDER_TOL_PX
+            };
+            let d = (got[0] - want[0]).hypot(got[1] - want[1]);
+            assert!(d <= tol, "{p:?}: {got:?} vs OpenCV {want:?}");
+        }
+        Ok(())
+    }
+
+    /// Parameters for the out-of-image tests: one level, so a guess is used
+    /// as given instead of being scaled down to the coarsest level.
+    fn single_level_params(use_initial_flow: bool) -> PyrLKParams {
+        PyrLKParams {
+            max_level: 0,
+            use_initial_flow,
+            ..PyrLKParams::default()
+        }
+    }
+
+    /// Point tracked by the out-of-image tests (the one from issue #1320).
+    const OFF_IMAGE_START: [f32; 2] = [0.0, 65.5];
+    /// Window centre one pixel past OpenCV's left margin for a 21x21 window:
+    /// `floor(-12 - 10) = -22 < -21`.
+    const GUESS_PAST_LEFT_MARGIN: [f32; 2] = [-12.0, 64.5];
+    /// Window centre past OpenCV's bottom margin on the 72-row test image:
+    /// `floor(83 - 10) = 73 >= 72`.
+    const GUESS_PAST_BOTTOM_MARGIN: [f32; 2] = [0.0, 83.0];
+    /// Point whose own window in `prev` is far outside the left border:
+    /// `floor(-30 - 10) = -40 < -21`.
+    const START_FAR_OFF_IMAGE: [f32; 2] = [-30.0, 30.0];
+
+    /// A Clamp track whose window leaves the image past OpenCV's margin is
+    /// lost (status 0), as in `cv::calcOpticalFlowPyrLK`.
+    #[test]
+    fn clamp_track_past_left_margin_is_lost() -> Result<(), PyrLKError> {
+        let prev = opencv_parity_image(0, 0)?;
+        let next = opencv_parity_image(2, -1)?;
+        let res = calc_optical_flow_pyr_lk(
+            &prev,
+            &next,
+            &[OFF_IMAGE_START],
+            Some(&[GUESS_PAST_LEFT_MARGIN]),
+            &single_level_params(true),
+        )?;
+        assert_eq!(res.status[0], 0, "tracked to {:?}", res.next_pts[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn clamp_guess_past_bottom_margin_is_lost() -> Result<(), PyrLKError> {
+        let prev = opencv_parity_image(0, 0)?;
+        let next = opencv_parity_image(2, -1)?;
+        let res = calc_optical_flow_pyr_lk(
+            &prev,
+            &next,
+            &[OFF_IMAGE_START],
+            Some(&[GUESS_PAST_BOTTOM_MARGIN]),
+            &single_level_params(true),
+        )?;
+        assert_eq!(res.status[0], 0, "tracked to {:?}", res.next_pts[0]);
+        Ok(())
+    }
+
+    /// The window check also runs on the starting point, before iterating.
+    #[test]
+    fn clamp_start_far_off_image_is_lost() -> Result<(), PyrLKError> {
+        let prev = opencv_parity_image(0, 0)?;
+        let next = opencv_parity_image(2, -1)?;
+        let res = calc_optical_flow_pyr_lk(
+            &prev,
+            &next,
+            &[START_FAR_OFF_IMAGE],
+            None,
+            &single_level_params(false),
+        )?;
+        assert_eq!(res.status[0], 0, "tracked to {:?}", res.next_pts[0]);
+        Ok(())
+    }
+
+    /// The probes from issue #1320 on the 96x72 image, against the window
+    /// rule directly (no solver): a 21x21 window centred at x = -11 or
+    /// y = rows + 9 still overlaps the level, x = -12 and y = rows + 11 do not.
+    #[test]
+    fn window_margin_probes() {
+        let (cols, rows) = (96usize, 72usize);
+        let mid = 36.0;
+        let below_last_row = |offset: f32| rows as f32 + offset;
+        // floor(-11 - 10) = -21 >= -21: kept; floor(-12 - 10) = -22: lost.
+        assert!(window_overlaps_level(-11.0, mid, cols, rows));
+        assert!(!window_overlaps_level(-12.0, mid, cols, rows));
+        // floor(81 - 10) = 71 < 72: kept; floor(83 - 10) = 73 >= 72: lost.
+        assert!(window_overlaps_level(mid, below_last_row(9.0), cols, rows));
+        assert!(!window_overlaps_level(
+            mid,
+            below_last_row(11.0),
+            cols,
+            rows
+        ));
+    }
+
+    /// Levels smaller than the 21x21 window are skipped, as
+    /// `cv::buildOpticalFlowPyramid` does: on the 96x72 image, levels 2 (24x18)
+    /// and 3 (12x9) are not tracked on, so `max_level: 3` gives the same tracks
+    /// as `max_level: 1`, bit for bit.
+    #[test]
+    fn levels_smaller_than_window_are_skipped() -> Result<(), PyrLKError> {
+        let prev = opencv_parity_image(0, 0)?;
+        let next = opencv_parity_image(2, -1)?;
+        let pts: Vec<[f32; 2]> = OPENCV_LK_TRACKS.iter().map(|(p, _)| *p).collect();
+        let capped = PyrLKParams {
+            max_level: 1,
+            ..PyrLKParams::default()
+        };
+        let a = calc_optical_flow_pyr_lk(&prev, &next, &pts, None, &PyrLKParams::default())?;
+        let b = calc_optical_flow_pyr_lk(&prev, &next, &pts, None, &capped)?;
+        assert_eq!(a.next_pts, b.next_pts);
+        assert_eq!(a.status, b.status);
+        assert_eq!(a.error, b.error);
+        Ok(())
+    }
+
+    /// Side of the square image for the `BorderMode::Reject` tests. Its level 2
+    /// (32x32) is larger than the 21x21 window, so `max_level: 2` tracks on it.
+    const REJECT_IMAGE_SIDE: usize = 128;
+    /// Largest distance from the true position for the Reject tracks
+    /// (measured: under 0.0001 px).
+    const REJECT_TOL_PX: f32 = 0.01;
+
+    /// Tracks `start` with `BorderMode::Reject` and `max_level: 2` on a
+    /// [`REJECT_IMAGE_SIDE`] pair whose content moves by `shift`, and checks it
+    /// against the true motion. `start` and its true end are at least 17 px
+    /// from every border, so their windows fit at level 0.
+    fn assert_reject_tracks(start: [f32; 2], shift: [i64; 2]) -> Result<(), PyrLKError> {
+        let side = REJECT_IMAGE_SIDE;
+        let prev = tri_texture_image(side, side, 0, 0)?;
+        let next = tri_texture_image(side, side, shift[0], shift[1])?;
+        let params = PyrLKParams {
+            max_level: 2,
+            border_mode: BorderMode::Reject,
+            ..PyrLKParams::default()
+        };
+        let res = calc_optical_flow_pyr_lk(&prev, &next, &[start], None, &params)?;
+        let want = [start[0] + shift[0] as f32, start[1] + shift[1] as f32];
+        let got = res.next_pts[0];
+        assert_eq!(res.status[0], 1, "{start:?} lost");
+        let d = (got[0] - want[0]).hypot(got[1] - want[1]);
+        assert!(d <= REJECT_TOL_PX, "{start:?}: {got:?} vs {want:?}");
+        Ok(())
+    }
+
+    /// With `BorderMode::Reject`, a start whose window is not inside a coarser
+    /// level skips that level instead of being lost: x = 25 is x = 6.25 on
+    /// level 2, inside the 10 px margin. The motion is to the right, so the
+    /// track stays clear of the margin on levels 1 and 0.
+    #[test]
+    fn reject_start_in_coarse_margin_skips_level() -> Result<(), PyrLKError> {
+        assert_reject_tracks([25.0, 64.0], [8, 0])
+    }
+
+    /// With `BorderMode::Reject`, a track that moves into a coarser level's
+    /// margin while iterating stops iterating on that level instead of being
+    /// lost: x = 44 is x = 11 on level 2 and moves 2 px left, past x = 10.
+    /// Every start window is inside its level, so only the check made while
+    /// iterating is exercised.
+    #[test]
+    fn reject_track_into_coarse_margin_stops_level() -> Result<(), PyrLKError> {
+        assert_reject_tracks([44.0, 64.0], [-8, 0])
+    }
+
+    /// With `BorderMode::Reject`, the final position also needs its whole
+    /// window inside the image. With no iterations, the result is the initial
+    /// guess: x = 9 puts the window's left edge at x = -1 (lost), x = 33
+    /// keeps it inside (tracked).
+    #[test]
+    fn reject_final_window_outside_image_is_lost() -> Result<(), PyrLKError> {
+        let side = REJECT_IMAGE_SIDE;
+        let prev = tri_texture_image(side, side, 0, 0)?;
+        let next = tri_texture_image(side, side, 8, 0)?;
+        let params = PyrLKParams {
+            max_level: 2,
+            max_iter: 0,
+            use_initial_flow: true,
+            border_mode: BorderMode::Reject,
+            ..PyrLKParams::default()
+        };
+        let start = [[25.0, 64.0], [25.0, 64.0]];
+        let guess = [[9.0, 64.0], [33.0, 64.0]];
+        let res = calc_optical_flow_pyr_lk(&prev, &next, &start, Some(&guess), &params)?;
+        assert_eq!(res.status, vec![0, 1], "tracked to {:?}", res.next_pts);
+        Ok(())
+    }
+
+    /// A NaN point or a NaN initial guess is lost in every border mode,
+    /// instead of coming back as a NaN position with status 1.
+    #[test]
+    fn nan_point_or_guess_is_lost() -> Result<(), PyrLKError> {
+        let prev = opencv_parity_image(0, 0)?;
+        let next = opencv_parity_image(2, -1)?;
+        let interior = [47.5, 36.5];
+        let nan = [f32::NAN, f32::NAN];
+        for border_mode in [BorderMode::Clamp, BorderMode::Mirror, BorderMode::Reject] {
+            for use_initial_flow in [false, true] {
+                let params = PyrLKParams {
+                    use_initial_flow,
+                    border_mode,
+                    ..PyrLKParams::default()
+                };
+                let (start, guess) = if use_initial_flow {
+                    (interior, nan)
+                } else {
+                    ([f32::NAN, interior[1]], interior)
+                };
+                let res =
+                    calc_optical_flow_pyr_lk(&prev, &next, &[start], Some(&[guess]), &params)?;
+                assert_eq!(
+                    res.status[0], 0,
+                    "{border_mode:?}, start {start:?}, guess {guess:?}: tracked to {:?}",
+                    res.next_pts[0]
+                );
+            }
+        }
+        Ok(())
+    }
 
     fn default_params() -> PyrLKParams {
         PyrLKParams::default()

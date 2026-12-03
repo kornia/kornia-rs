@@ -24,7 +24,7 @@ cudarc = { version = "0.19.0", default-features = false, features = [
   "nvrtc",
   "std",
 ], optional = true }
-dlpack-rs = { version = "0.3.3", default-features = false, optional = true }
+dlpack-rs = { version = "0.4.0", default-features = false, optional = true }
 kornia-tensor = { workspace = true }
 num-traits = { workspace = true }
 rayon = { workspace = true }
@@ -42,3 +42,10 @@ arrow = ["dep:arrow"]
 # Verify absence: `cargo tree -p kornia-image -e features | grep -i cudarc`
 cuda = ["dep:cudarc", "kornia-tensor/cuda"]
 dlpack = ["dep:dlpack-rs", "kornia-tensor/dlpack"]
+
+[lints.rust]
+# Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
+# `unsafe {}` block. Allowed to keep the edition 2021 meaning of the existing
+# `unsafe fn` bodies; giving each operation its own block and SAFETY comment
+# is a separate change (#1498).
+unsafe_op_in_unsafe_fn = "allow"

@@ -82,13 +82,12 @@ use crate::pose::{
 };
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
-mod kernels;
 mod local_optimization;
 mod ransac;
 #[cfg(test)]
 mod tests;
 
-use kernels::score_inliers_f;
+use crate::ransac::residuals::{coeffs, sampson, Soa};
 pub use ransac::{
     ransac_essential_5pt, ransac_fundamental, ransac_fundamental_8point, ransac_homography,
 };
@@ -460,14 +459,9 @@ impl PoseRefiner for LmRefiner {
             let tight_t = ctx.residual_threshold * mult;
             let tight_t_sq = tight_t * tight_t;
             let f_cur = fundamental_from_rt(&r_cur, &t_cur, &k1_inv, &k2_inv_t);
-            // score_inliers_f only sets `true`; reset the reused mask.
-            tight_mask.fill(false);
-            let (n_tight, _) = score_inliers_f(
-                &f_cur,
-                &x1i_x,
-                &x1i_y,
-                &x2i_x,
-                &x2i_y,
+            let (n_tight, _) = sampson::score_inclusive(
+                &coeffs(&f_cur),
+                Soa::new(&x1i_x, &x1i_y, &x2i_x, &x2i_y),
                 tight_t_sq,
                 &mut tight_mask,
             );
@@ -632,24 +626,24 @@ pub struct TwoViewResult {
 impl TwoViewResult {
     /// Median parallax angle in degrees between inlier bearing vectors.
     ///
-    /// Converts each inlier point pair to normalized bearing vectors using the
-    /// camera intrinsics, then computes the angle between them. Returns the
-    /// median of these angles, or 0.0 if there are no valid inliers.
-    pub fn median_parallax_deg(
+    /// Unprojects each inlier point pair to bearings through `camera`, then
+    /// computes the angle between them. Pairs `camera` cannot unproject are
+    /// skipped. Returns the median of these angles, or 0.0 if there are no
+    /// valid inliers.
+    pub fn median_parallax_deg<C: crate::camera::CameraModel + ?Sized>(
         &self,
         x1: &[Vec2F64],
         x2: &[Vec2F64],
-        camera: &crate::camera::PinholeCamera,
+        camera: &C,
     ) -> f64 {
-        let (fx, fy, cx, cy) = camera.intrinsics();
         let mut angles: Vec<f64> = self
             .inlier_indices
             .iter()
             .filter(|&&i| i < x1.len() && i < x2.len())
-            .map(|&i| {
-                let b1 = Vec3F64::new((x1[i].x - cx) / fx, (x1[i].y - cy) / fy, 1.0).normalize();
-                let b2 = Vec3F64::new((x2[i].x - cx) / fx, (x2[i].y - cy) / fy, 1.0).normalize();
-                b1.dot(b2).clamp(-1.0, 1.0).acos().to_degrees()
+            .filter_map(|&i| {
+                let b1 = camera.unproject(&x1[i])?;
+                let b2 = camera.unproject(&x2[i])?;
+                Some(b1.dot(b2).clamp(-1.0, 1.0).acos().to_degrees())
             })
             .collect();
         if angles.is_empty() {
@@ -722,10 +716,10 @@ impl TwoViewEstimator {
     ///    sum. The epipolar arm runs whichever solver was registered on the
     ///    builder ([`Fundamental8ptSolver`] by default, or
     ///    [`EssentialNister5ptSolver`]).
-    /// 2. **NEON-vectorized inner scorers**. Sampson (`score_inliers_f`) and
-    ///    homography reprojection (`score_inliers_h`) run a 2-lane f64 path
-    ///    on aarch64 over SoA `x_x[]` / `x_y[]` arrays — Vec2F64s are
-    ///    flattened once outside the RANSAC loops.
+    /// 2. **SIMD inner scorers**. Sampson and homography transfer error run
+    ///    the crate's shared residual kernels (NEON on aarch64, AVX2+FMA on
+    ///    x86_64) over SoA `x_x[]` / `x_y[]` arrays — Vec2F64s are flattened
+    ///    once outside the RANSAC loops.
     /// 3. **Stagnation early-exit** on H. The standard adaptive cap
     ///    `log(1-p)/log(1-w^s)` shrinks fast when w is high but stays at the
     ///    ceiling on non-planar scenes (where H's job is just to lose the

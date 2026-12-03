@@ -47,6 +47,7 @@ thiserror = { workspace = true }
 tiff = "0.11"
 # for fast jpeg encoding/decoding
 turbojpeg = { version = "1.4", optional = true }
+zune-bmp = "0.5.2"
 zune-jpeg = "0.5"
 
 [dev-dependencies]
@@ -68,3 +69,10 @@ gstreamer = [
 ]
 turbojpeg = ["dep:turbojpeg"]
 v4l = ["dep:libc", "dep:v4l"]
+
+[lints.rust]
+# Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
+# `unsafe {}` block. Allowed to keep the edition 2021 meaning of the existing
+# `unsafe fn` bodies; giving each operation its own block and SAFETY comment
+# is a separate change (#1498).
+unsafe_op_in_unsafe_fn = "allow"

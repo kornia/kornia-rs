@@ -80,10 +80,10 @@ jobs:
               warnings.push(`⚠️ **AI disclosure incomplete**: fill in ${missing.map(f => `**${f}**`).join(', ')} (write \`none\` as the agent if no AI was used; see the PR template).`);
             }
 
-            // Self-review is required and must be a real kornia-code-review run, so
-            // maintainers can rely on it before reviewing by hand. These checks catch
-            // placeholders and unaddressed findings, not a poor review; reviewers
-            // judge that (kornia-code-review sections 6 and 7).
+            // Self-review: a real kornia-code-review run in a fresh session, so
+            // maintainers can rely on it before reviewing by hand; CI cannot verify
+            // the session. These checks catch placeholders and unaddressed findings,
+            // not a poor review; reviewers judge that (kornia-code-review sections 6 and 7).
             const failures = [];
             const sr = body.match(/##[^\n]*Self-review[^\n]*\n([\s\S]*?)(?=\n## |$)/i);
             const srText = sr ? sr[1] : '';
@@ -92,7 +92,7 @@ jobs:
             const blocking = findings.filter(l => /(^|\s)[—–-]+\s*blocking\s*[—–-]/i.test(l));
             const SKILL = '`.claude/skills/kornia-code-review/SKILL.md`';
             if (!verdict || !/Skill gaps:/i.test(srText)) {
-              failures.push(`❌ **Self-review missing**: run the \`kornia-code-review\` skill on your diff and paste its output (with \`Verdict:\` and \`Skill gaps:\`) in the Self-review section. See ${SKILL}.`);
+              failures.push(`❌ **Self-review missing**: run the \`kornia-code-review\` skill on your diff in a fresh session and paste its output (with \`Verdict:\` and \`Skill gaps:\`) in the Self-review section. See ${SKILL}.`);
             } else if (findings.length === 0) {
               failures.push(`❌ **Self-review is a placeholder**: paste the skill's full output, one line per finding or checked section, each tagged \`[measured]\` or \`[inferred]\`. See ${SKILL}.`);
             } else if (blocking.length > 0) {
@@ -101,16 +101,34 @@ jobs:
               failures.push('❌ **Self-review requests changes**: address its findings, re-run the skill and paste the new output before a maintainer reviews.');
             }
 
-            // Library code needs the reuse search log (kornia-code-review section 0b).
-            // Only file names are read through the API; the PR's code is never checked out.
+            // Library source code needs the reuse search log (kornia-code-review section 0b).
+            // Only file metadata is read through the API; the PR's code is never checked out.
+            const LIBRARY_SOURCE = /^(?:crates\/.+\.(?:rs|c|cc|cpp|cxx|cu|cuh|h|hpp)|kornia-py\/src\/.+\.rs|kornia-py\/python\/kornia_rs\/.+\.py|kornia-cpp\/(?:src|include)\/.+\.(?:rs|c|cc|cpp|cxx|h|hpp))$/i;
+            /**
+             * Return true when a PR file entry adds lines to a library source file,
+             * copies a file into library source, renames a non-library file into
+             * library source (or lacks a `previous_filename`), or lacks a numeric
+             * `additions` count (failing closed). Non-source files such as Markdown
+             * docs under `crates/`, `.pyi` typing stubs, and pure deletions or
+             * intra-library renames (`additions === 0`) do not require a
+             * `Reuse searches` block.
+             */
+            function touchesLibrarySource(file) {
+              if (!LIBRARY_SOURCE.test(file.filename)) return false;
+              if (file.status === 'copied') return true;
+              if (file.status === 'renamed' && (!file.previous_filename || !LIBRARY_SOURCE.test(file.previous_filename))) {
+                return true;
+              }
+              return typeof file.additions !== 'number' || file.additions > 0;
+            }
             if (failures.length === 0) {
               const files = await github.paginate(github.rest.pulls.listFiles, {
                 owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100
               });
-              const library = files.some(f => /^(crates\/|kornia-py\/src\/|kornia-cpp\/src\/)/.test(f.filename));
+              const library = files.some(touchesLibrarySource);
               const reuse = srText.match(/Reuse searches:([\s\S]*?)(?=\n\s*Skill gaps:|$)/i);
               if (library && !(reuse && /^\s*\$ /m.test(reuse[1]))) {
-                failures.push(`❌ **Reuse searches missing**: this PR changes library code; the Self-review needs the \`Reuse searches\` block with the commands run and their hits. See ${SKILL} section 0b.`);
+                failures.push(`❌ **Reuse searches missing**: this PR changes library source code; the Self-review needs the \`Reuse searches\` block with the commands run and their hits. See ${SKILL} section 0b.`);
               }
             }
             warnings.unshift(...failures);
@@ -120,7 +138,7 @@ jobs:
               const commentBody = '## ⚠️ PR Validation Warnings\n\n' +
                 warnings.join('\n\n') + '\n\n' +
                 '---\n\n' +
-                '**Note**: This PR can remain open, but please address these issues to ensure a smooth review process. For more information, see our [Contributing Guide](CONTRIBUTING.md).';
+                '**Note**: This PR can remain open, but please address these issues to ensure a smooth review process. For more information, see our [Contributing Guide](https://github.com/${{ github.repository }}/blob/main/CONTRIBUTING.md).';
 
               // Check if we already posted a comment
               const comments = await github.rest.issues.listComments({

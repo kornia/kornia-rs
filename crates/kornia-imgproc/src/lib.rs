@@ -40,6 +40,9 @@ pub mod core;
 /// image cropping module.
 pub mod crop;
 
+/// depth-image filtering: flying-pixel detection and removal.
+pub mod depth;
+
 /// image padding module.
 pub mod padding;
 
@@ -76,6 +79,8 @@ pub mod parallel;
 /// runtime CPU feature probe shared by SIMD-dispatching kernels.
 pub mod simd;
 
+mod scratch;
+
 /// image processing metrics module.
 pub mod metrics;
 
@@ -105,6 +110,9 @@ pub mod distance_transform;
 
 /// optical flow module
 pub mod optical_flow_pyr_lk;
+
+#[cfg(test)]
+pub(crate) mod test_fixtures;
 
 /// contours
 pub mod contours;

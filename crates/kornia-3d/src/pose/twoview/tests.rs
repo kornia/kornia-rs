@@ -1,6 +1,66 @@
-use super::kernels::*;
 use super::ransac::*;
 use super::*;
+use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Points, Soa};
+
+// Adapters from the former two-view kernel names to the shared residual
+// kernels, so the scenario tests below keep their original form.
+fn score_inliers_f(
+    f: &Mat3F64,
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    t: f64,
+    mask: &mut [bool],
+) -> (usize, f64) {
+    sampson::score_inclusive(&coeffs(f), Soa::new(a, b, c, d), t, mask)
+}
+
+fn score_inliers_h(
+    h: &Mat3F64,
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    t: f64,
+    mask: &mut [bool],
+) -> (usize, f64) {
+    transfer::score_inclusive(&coeffs(h), Soa::new(a, b, c, d), t, mask)
+}
+
+fn score_inliers_f_upper_bound(
+    f: &Mat3F64,
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    t: f64,
+    prune_at: usize,
+) -> Option<usize> {
+    sampson::support_upper_bound(&coeffs(f), Points::Soa(Soa::new(a, b, c, d)), t, prune_at)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_inliers_f_bounded_masked(
+    f: &Mat3F64,
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    t: f64,
+    mask: &mut [bool],
+    best_count: usize,
+    best_sum: f64,
+) -> Option<(usize, f64)> {
+    sampson::score_inclusive_bounded(
+        &coeffs(f),
+        Soa::new(a, b, c, d),
+        t,
+        mask,
+        best_count,
+        best_sum,
+    )
+}
 
 /// Next value in `[0, 1)` of the tests' 64-bit LCG (Knuth's MMIX constants),
 /// for deterministic data without extra RNG dependencies.
@@ -64,6 +124,47 @@ fn ry5_scene_with_outliers() -> Ry5Scene {
         Vec3F64::new(cx, cy, 1.0),
     );
     Ry5Scene { x1, x2, r, t, k }
+}
+
+/// The two-view scorers reuse one mask across candidates. Scoring a weak
+/// model after a strong one, without clearing, must leave exactly the weak
+/// model's inliers marked: no stale `true` from the previous candidate.
+#[test]
+fn reused_mask_carries_no_stale_inliers() {
+    let scene = ry5_scene_with_outliers();
+    let k_inv = scene.k.inverse();
+    let strong =
+        crate::pose::lm_pose::fundamental_from_rt(&scene.r, &scene.t, &k_inv, &k_inv.transpose());
+    let weak = crate::pose::lm_pose::fundamental_from_rt(
+        &scene.r,
+        &Vec3F64::new(0.0, 0.5, 0.0),
+        &k_inv,
+        &k_inv.transpose(),
+    );
+    let points = PointPairs::new(&scene.x1, &scene.x2);
+    let thresh_sq = 1.0;
+    let mut mask = vec![false; points.len()];
+    let (strong_count, _) = points.sampson(&strong, thresh_sq, &mut mask);
+    let (weak_count, _) = points.sampson(&weak, thresh_sq, &mut mask);
+    let expect: Vec<bool> = scene
+        .x1
+        .iter()
+        .zip(&scene.x2)
+        .map(|(a, b)| crate::pose::sampson_distance(&weak, a, b) <= thresh_sq)
+        .collect();
+    assert!(strong_count > weak_count, "{strong_count} vs {weak_count}");
+    assert_eq!(mask, expect);
+    assert_eq!(weak_count, expect.iter().filter(|&&k| k).count());
+    // The same reuse through the transfer scorer, with H = I.
+    let h = Mat3F64::IDENTITY;
+    let _ = points.transfer(&h, 4.0, &mut mask);
+    let expect: Vec<bool> = scene
+        .x1
+        .iter()
+        .zip(&scene.x2)
+        .map(|(a, b)| (a.x - b.x).powi(2) + (a.y - b.y).powi(2) <= 4.0)
+        .collect();
+    assert_eq!(mask, expect);
 }
 
 #[test]
@@ -321,7 +422,7 @@ fn test_score_inliers_h_matches_scalar() {
     let mut count_ref = 0usize;
     let mut score_ref = 0.0f64;
     for i in 0..x1.len() {
-        let d = homography_reproj_error(&h, &x1[i], &x2[i]);
+        let d = transfer::transfer(&coeffs(&h), x1[i], x2[i]);
         if d <= thresh_sq {
             inl_ref[i] = true;
             count_ref += 1;
@@ -636,26 +737,13 @@ fn test_f_upper_bound_never_undercounts_exact_scorer() {
             let mut mask = vec![false; n];
             let (exact, _) =
                 score_inliers_f(&f_mat, &x1_x, &x1_y, &x2_x, &x2_y, threshold, &mut mask);
-            let scalar = |prune_at| {
-                score_inliers_f_upper_bound_scalar(
-                    f_score_coefficients(&f_mat),
-                    &x1_x,
-                    &x1_y,
-                    &x2_x,
-                    &x2_y,
-                    threshold,
-                    prune_at,
-                )
-            };
-            let dispatched = |prune_at| {
+            let bound = |prune_at| {
                 score_inliers_f_upper_bound(&f_mat, &x1_x, &x1_y, &x2_x, &x2_y, threshold, prune_at)
             };
-            for bound in [&scalar as &dyn Fn(usize) -> Option<usize>, &dispatched] {
-                assert!(bound(0).unwrap_or(0) >= exact, "n={n} t={threshold}");
-                for prune_at in [exact.saturating_sub(1), exact, exact + 1] {
-                    if bound(prune_at).is_none() {
-                        assert!(exact <= prune_at, "pruned a winner: n={n} t={threshold}");
-                    }
+            assert!(bound(0).unwrap_or(0) >= exact, "n={n} t={threshold}");
+            for prune_at in [exact.saturating_sub(1), exact, exact + 1] {
+                if bound(prune_at).is_none() {
+                    assert!(exact <= prune_at, "pruned a winner: n={n} t={threshold}");
                 }
             }
         }
@@ -768,19 +856,187 @@ fn test_default_triangulation_config_values() {
     assert_eq!(tri.cheirality_ambiguity_max, 0.7);
 }
 
-/// End-to-end two-view pose estimation on real EuRoC MH_01_easy images.
+/// The ORB matches of the EuRoC MH_01_easy pair, as `[x1, y1, x2, y2]` pixels.
 ///
-/// Reads two grayscale frames, runs ORB detection + matching, estimates
-/// the relative pose via `TwoViewEstimator::estimate`, and compares
-/// against ground truth camera-frame pose.
+/// Frozen from [`mh01_orb_matches`] (kornia-imgproc's ORB on `tests/data/mh01_frame{1,2}.png`)
+/// on aarch64: detecting cost seconds in a debug build and tested nothing of the pose. The live
+/// matches still run through the same checks in `test_two_view_euroc_mh01_orb`, release only;
+/// they are not compared with these, since ORB's `f32` SIMD paths may differ across targets.
+const MH01_ORB_MATCHES: [[f32; 4]; 38] = [
+    [92.0, 402.0, 31.0, 458.0],
+    [410.0, 373.0, 403.2, 396.00003],
+    [540.0, 299.0, 545.0, 294.0],
+    [616.0, 237.0, 624.0, 224.40001],
+    [618.0, 126.0, 618.0, 106.0],
+    [498.0, 425.0, 505.2, 440.40002],
+    [384.0, 203.0, 357.6, 207.6],
+    [698.0, 94.0, 701.0, 70.0],
+    [244.8, 104.4, 180.0, 99.36],
+    [357.6, 164.40001, 330.04803, 162.43202],
+    [540.0, 298.80002, 544.80005, 294.0],
+    [520.80005, 177.6, 518.4, 163.20001],
+    [568.80005, 205.20001, 571.2, 192.0],
+    [399.6, 81.600006, 384.0, 66.0],
+    [188.64001, 264.96002, 120.960014, 298.94403],
+    [457.92, 407.52002, 457.92004, 426.81604],
+    [273.6, 210.24, 226.36803, 224.64001],
+    [470.88, 253.44, 468.28806, 255.74402],
+    [540.0, 298.08002, 544.32, 293.76],
+    [548.64, 220.32, 551.52, 210.24],
+    [616.32, 126.72, 617.76, 106.560005],
+    [561.60004, 198.72, 563.32806, 184.89601],
+    [540.0, 397.44, 549.504, 409.53604],
+    [456.19205, 407.80804, 458.26563, 425.088],
+    [549.504, 221.18402, 551.23206, 210.81602],
+    [437.5296, 149.29921, 424.00974, 137.35527],
+    [549.504, 219.8016, 551.57764, 209.43361],
+    [642.81604, 157.5936, 644.8896, 138.9312],
+    [456.19202, 406.4256, 457.8509, 427.99106],
+    [475.26913, 149.29921, 468.7995, 137.35527],
+    [674.3348, 126.90433, 677.81836, 107.49543],
+    [634.5216, 174.1824, 637.00995, 156.76416],
+    [232.90675, 101.52346, 164.82634, 96.74589],
+    [594.2108, 86.59354, 591.22485, 65.69165],
+    [671.84644, 128.39731, 677.81836, 107.49543],
+    [465.8135, 394.1499, 465.81354, 408.48264],
+    [652.139, 121.828156, 652.139, 100.32907],
+    [472.97992, 146.91043, 465.81354, 136.16089],
+];
+
+/// The fixture printed and checked by `kornia-py/scripts/derive_mh01_gt.py`.
+/// The first three rows hold the rotation in the estimator's `X_cam2 = R · X_cam1 + t`
+/// convention. The last row holds the camera 2 centre direction in camera 1.
+fn mh01_gt_pose() -> (Mat3F64, Vec3F64) {
+    let values = include_str!("../../../tests/data/mh01_gt_pose.txt")
+        .split_ascii_whitespace()
+        .map(str::parse)
+        .collect::<Result<Vec<f64>, _>>()
+        .expect("MH01 pose fixture must contain numbers");
+    let [r00, r01, r02, r10, r11, r12, r20, r21, r22, tx, ty, tz] =
+        <[f64; 12]>::try_from(values).expect("MH01 pose fixture must contain 12 values");
+    (
+        Mat3F64::from_cols_array(&[r00, r10, r20, r01, r11, r21, r02, r12, r22]),
+        Vec3F64::new(tx, ty, tz).normalize(),
+    )
+}
+
+/// Checks the two-view pose of the EuRoC MH_01_easy pair estimated from `pts1` ↔ `pts2` against
+/// ground truth.
 ///
 /// Frame pair: 1403636633263555584 → 1403636634263555584 (20 frames apart).
-/// Ground truth camera-frame relative pose (Vicon-derived; see
-/// `kornia-py/scripts/derive_mh01_gt.py` — Δ=0 ns match at both frames):
-///   - Rotation: 2.7021°
+/// Post-processed EuRoC ground-truth estimate (from `state_groundtruth_estimate0`; see
+/// `kornia-py/scripts/derive_mh01_gt.py` — Δ=0 ns match at both frames), as camera 2 in camera 1:
+///   - Rotation: 2.7021° about [-0.419, 0.014, 0.908]; [`mh01_gt_pose`] loads its transpose,
+///     the estimator's convention
 ///   - Translation: 658.5mm, direction [0.2422, -0.2330, 0.9418]
+///
+/// The inverse pose fails both checks: its rotation is 5.40° from the GT, and its camera centre
+/// points the other way.
+fn assert_mh01_pose(pts1: &[Vec2F64], pts2: &[Vec2F64]) {
+    // EuRoC MH_01_easy cam0 intrinsics.
+    let k = Mat3F64::from_cols(
+        Vec3F64::new(458.654, 0.0, 0.0),
+        Vec3F64::new(0.0, 457.296, 0.0),
+        Vec3F64::new(367.215, 248.375, 1.0),
+    );
+
+    let est = TwoViewEstimator::builder()
+        .epipolar_solver(Fundamental8ptSolver {
+            ransac: RansacParams {
+                max_iterations: 2000,
+                threshold: 1.0,
+                min_inliers: 15,
+                random_seed: Some(42),
+                confidence: None,
+                refit: true,
+            },
+        })
+        .homography_ransac(RansacParams {
+            max_iterations: 2000,
+            threshold: 1.0,
+            min_inliers: 8,
+            random_seed: Some(42),
+            confidence: None,
+            refit: false,
+        })
+        .triangulation(TriangulationConfig {
+            min_parallax_deg: 0.5,
+            ..TriangulationConfig::default()
+        })
+        .build();
+
+    let result = est
+        .estimate(pts1, pts2, &k, &k)
+        .unwrap_or_else(|e| panic!("MH01 estimate on {} matches failed: {e:?}", pts1.len()));
+
+    // Should select fundamental model (general motion, not planar).
+    assert!(
+        matches!(result.model, TwoViewModel::Fundamental(_)),
+        "expected fundamental model"
+    );
+
+    // Geodesic rotation error against the GT rotation, axis included. The estimate is 0.17° off
+    // (frozen and live ORB matches alike); the inverse pose is 5.40° off, and a 2.70° rotation
+    // about an axis more than about 10.6° from the GT one is over the bound.
+    let (gt_rotation, gt_centre_dir) = mh01_gt_pose();
+    let rot_err = rot_err_deg(&result.rotation, &gt_rotation);
+    assert!(
+        rot_err < 0.5,
+        "rotation error too large: {rot_err:.2}° from the GT rotation"
+    );
+
+    // Check the direction to camera 2's centre in camera 1, `-Rᵀ t` in the estimate's
+    // `X_cam2 = R · X_cam1 + t` convention: GT is [0.242, -0.233, 0.942]. Signed, so the inverse
+    // pose, whose centre points the other way, fails it. Pre-LM the error was ~8°; post-LM
+    // Sampson refinement pulls it under 5° on this pair.
+    let centre = -(result.rotation.transpose() * result.translation).normalize();
+    let t_err_deg = centre
+        .dot(gt_centre_dir)
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
+    assert!(
+        t_err_deg < 5.0,
+        "camera-centre direction error too large: {t_err_deg:.2}°"
+    );
+
+    // Should have triangulated some points.
+    assert!(
+        !result.points3d.is_empty(),
+        "expected triangulated 3D points"
+    );
+}
+
+/// End-to-end two-view pose estimation on real EuRoC MH_01_easy matches: [`MH01_ORB_MATCHES`].
 #[test]
 fn test_two_view_euroc_mh01() {
+    let pts1: Vec<Vec2F64> = MH01_ORB_MATCHES
+        .iter()
+        .map(|m| Vec2F64::new(m[0] as f64, m[1] as f64))
+        .collect();
+    let pts2: Vec<Vec2F64> = MH01_ORB_MATCHES
+        .iter()
+        .map(|m| Vec2F64::new(m[2] as f64, m[3] as f64))
+        .collect();
+    assert_mh01_pose(&pts1, &pts2);
+}
+
+/// The same check on matches ORB computes now, from the two frames.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "about 4 s of ORB in a debug build; runs in the release test job"
+)]
+fn test_two_view_euroc_mh01_orb() {
+    let (pts1, pts2) = mh01_orb_matches();
+    assert_mh01_pose(&pts1, &pts2);
+}
+
+/// ORB detection and matching on `tests/data/mh01_frame{1,2}.png`, as pixel pairs (x = col,
+/// y = row): `OrbDetector::default()` on the frames scaled to 0..1, border-masked descriptors, and
+/// `match_orb_descriptors` with `nn_ratio: 0.6, th_low: 50, check_orientation: true,
+/// histo_length: 30`.
+fn mh01_orb_matches() -> (Vec<Vec2F64>, Vec<Vec2F64>) {
     use kornia_imgproc::features::{match_orb_descriptors, OrbDetector, OrbMatchConfig};
 
     // Load images.
@@ -844,76 +1100,7 @@ fn test_two_view_euroc_mh01() {
             Vec2F64::new(col as f64, row as f64)
         })
         .collect();
-
-    // EuRoC MH_01_easy cam0 intrinsics.
-    let k = Mat3F64::from_cols(
-        Vec3F64::new(458.654, 0.0, 0.0),
-        Vec3F64::new(0.0, 457.296, 0.0),
-        Vec3F64::new(367.215, 248.375, 1.0),
-    );
-
-    let est = TwoViewEstimator::builder()
-        .epipolar_solver(Fundamental8ptSolver {
-            ransac: RansacParams {
-                max_iterations: 2000,
-                threshold: 1.0,
-                min_inliers: 15,
-                random_seed: Some(42),
-                confidence: None,
-                refit: true,
-            },
-        })
-        .homography_ransac(RansacParams {
-            max_iterations: 2000,
-            threshold: 1.0,
-            min_inliers: 8,
-            random_seed: Some(42),
-            confidence: None,
-            refit: false,
-        })
-        .triangulation(TriangulationConfig {
-            min_parallax_deg: 0.5,
-            ..TriangulationConfig::default()
-        })
-        .build();
-
-    let result = est.estimate(&pts1, &pts2, &k, &k).unwrap();
-
-    // Should select fundamental model (general motion, not planar).
-    assert!(
-        matches!(result.model, TwoViewModel::Fundamental(_)),
-        "expected fundamental model"
-    );
-
-    // Check rotation angle: GT is 2.7021°. With LM polishing the
-    // post-cheirality pose, rotation error stays well below 1°.
-    let r = result.rotation;
-    let trace = r.col(0).x + r.col(1).y + r.col(2).z;
-    let est_angle_rad = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
-    let est_angle_deg = est_angle_rad.to_degrees();
-    let gt_angle_deg = 2.7021;
-    assert!(
-        (est_angle_deg - gt_angle_deg).abs() < 1.0,
-        "rotation error too large: estimated {est_angle_deg:.2}°, GT {gt_angle_deg}°"
-    );
-
-    // Check translation direction: GT is [0.242, -0.233, 0.942].
-    // Translation can be recovered up to sign. Pre-LM the error was ~8°;
-    // post-LM Sampson refinement pulls it under 5° on this pair.
-    let t = result.translation.normalize();
-    let gt_t = Vec3F64::new(0.2422, -0.2330, 0.9418).normalize();
-    let cos_angle = t.dot(gt_t).clamp(-1.0, 1.0);
-    let t_err_deg = cos_angle.abs().acos().to_degrees();
-    assert!(
-        t_err_deg < 5.0,
-        "translation direction error too large: {t_err_deg:.2}°"
-    );
-
-    // Should have triangulated some points.
-    assert!(
-        !result.points3d.is_empty(),
-        "expected triangulated 3D points"
-    );
+    (pts1, pts2)
 }
 
 /// Plugging in [`EssentialNister5ptSolver`] via the builder must:
@@ -1407,6 +1594,25 @@ fn test_median_parallax_known_angle() {
     assert!(
         (angle - 45.0).abs() < 0.01,
         "expected ~45° parallax, got {angle}"
+    );
+}
+
+#[test]
+fn test_median_parallax_unprojects_through_distortion() {
+    use crate::camera::CameraModel;
+    let cam = crate::camera::PinholeCamera {
+        k1: -0.28,
+        k2: 0.07,
+        ..test_camera()
+    };
+    let result = stub_result(vec![0]);
+    let x1 = vec![Vec2F64::new(cam.cx, cam.cy)];
+    let x2 = vec![cam.project(&Vec3F64::new(0.5, 0.0, 1.0)).unwrap()];
+    let angle = result.median_parallax_deg(&x1, &x2, &cam);
+    let expected = 0.5f64.atan().to_degrees();
+    assert!(
+        (angle - expected).abs() < 1e-6,
+        "expected {expected}°, got {angle}"
     );
 }
 

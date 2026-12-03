@@ -10,6 +10,7 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/cpp_test.yml"
   pull_request:
     branches:
@@ -19,6 +20,7 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/cpp_test.yml"
 
 permissions:
@@ -40,9 +42,9 @@ jobs:
             command: cpp-test-release
 
     steps:
+      # No submodules: the C++ tests read tests/data/dog.jpeg from the source tree
+      # and nothing from the apriltag-imgs submodule.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
 
       - uses: ./.github/actions/setup-rust-cache
         with:
@@ -50,10 +52,10 @@ jobs:
           extra-cache-paths: kornia-cpp/target/
           with-sccache: "false"
 
-      - uses: prefix-dev/setup-pixi@a09b6247153796b190642a2b53fac4241043cf6f # v0.10.0
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
 
       - name: Build and run C++ tests
         # On macOS the pixi/conda cxx-compiler has no SDKROOT, so its clang can't
@@ -74,10 +76,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: prefix-dev/setup-pixi@a09b6247153796b190642a2b53fac4241043cf6f # v0.10.0
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
 
       - name: Check formatting
         run: pixi run cpp-fmt-check

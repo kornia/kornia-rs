@@ -18,13 +18,28 @@ The authoritative guide is `crates/kornia-imgproc/SIMD.md`; read it first.
 ## Rules
 
 - Always keep a scalar fallback; SIMD output must match scalar (assert in tests).
+  When dispatch reads `cpu_features()` inside the op, compare end to end with a
+  test-only switch that forces scalar, run on a one-thread rayon pool so nested
+  loops see it (`FORCE_SCALAR` in `crates/kornia-imgproc/src/features/sift/hal.rs`).
+- An index or offset computed from float data must survive NaN/inf: x86
+  `cvttps` gives `i32::MIN` for NaN, ±inf and out-of-range values, where Rust's
+  `as i32` gives 0 for NaN and saturates the rest (so a NaN-to-zero mask is not
+  a bounds check), and `minps`/`maxps` return the second operand on NaN where
+  `f32::min`/`max` return the other.
+  Mask or clamp before it addresses memory, and test non-finite input through
+  the public entry point.
 - Every `unsafe` intrinsic block has `// SAFETY:`; gate with
   `#[cfg(target_arch = ...)]`; runtime dispatch reads
   `crate::simd::cpu_features()`, never `is_x86_feature_detected!` directly
   (it is compile-time-sensitive under `-Ctarget-cpu`, see SIMD.md).
 - Test cross-arch with qemu/binfmt as described in SIMD.md or
-  `pixi run rust-cross-test-aarch64`.
-- Benchmark before and after (`cargo bench`, best-of-N rounds). Report numbers
-  in the PR. iai-callgrind runner version must exactly match the
-  `iai-callgrind` dev-dependency version.
+  `pixi run rust-cross-test-aarch64`. Use qemu for correctness and dispatch,
+  then collect performance numbers on native hardware.
+- Benchmark every kernel change before and after on native hardware with
+  `cargo bench` (best-of-N rounds). Report the numbers in the PR.
+  iai-callgrind runner version must exactly match the `iai-callgrind`
+  dev-dependency version.
 - Avoid allocations in hot paths; mind rayon row chunking.
+- Lane types in kornia-algebra (`F32x8`) pick their backend by
+  `cfg(target_feature)` at compile time, so a default build never compiles the
+  AVX2 one; `pixi run rust-test-algebra-avx2` (a CI job) does.

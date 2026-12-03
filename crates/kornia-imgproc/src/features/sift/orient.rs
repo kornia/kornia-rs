@@ -47,6 +47,7 @@ pub struct OrientScratch {
     wt: Vec<f32>,
     mag: Vec<f32>,
     ang: Vec<f32>,
+    bin: Vec<u8>,
 }
 
 impl OrientScratch {
@@ -61,6 +62,49 @@ impl OrientScratch {
 /// A keypoint with several peaks within `ORI_PEAK_RATIO` of the maximum yields
 /// several entries, as the reference does.
 pub fn assign_orientations(
+    img: &[f32],
+    w: usize,
+    h: usize,
+    kp: &RawKeypoint,
+    cfg: &SiftConfig,
+    out: &mut Vec<OrientedKeypoint>,
+    sc: &mut OrientScratch,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if super::hal::avx2_fma() {
+        // SAFETY: AVX2 and FMA were detected at run time.
+        unsafe { assign_orientations_avx2(img, w, h, kp, cfg, out, sc) };
+        return;
+    }
+    assign_orientations_impl(img, w, h, kp, cfg, out, sc);
+}
+
+/// [`assign_orientations`] compiled with AVX2 and FMA enabled.
+///
+/// On the plain `x86-64` baseline the binning loop's `round_ties_even` and the
+/// smoothing's `mul_add` are libm calls, once per patch sample; here they are
+/// single instructions, and the result is bit-identical (Rust never contracts
+/// or reassociates float arithmetic on its own).
+///
+/// # Safety
+///
+/// AVX2 and FMA must be available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn assign_orientations_avx2(
+    img: &[f32],
+    w: usize,
+    h: usize,
+    kp: &RawKeypoint,
+    cfg: &SiftConfig,
+    out: &mut Vec<OrientedKeypoint>,
+    sc: &mut OrientScratch,
+) {
+    assign_orientations_impl(img, w, h, kp, cfg, out, sc);
+}
+
+#[inline(always)]
+fn assign_orientations_impl(
     img: &[f32],
     w: usize,
     h: usize,
@@ -106,53 +150,88 @@ pub fn assign_orientations(
     // batch boundary falls; the binning below still runs in strict sample order
     // and its `vec_end` split is indexed by the sample counter, so neither is
     // affected.
-    sc.dx.clear();
-    sc.dy.clear();
-    sc.wt.clear();
-
-    for i in -radius..=radius {
-        let y = rr + i;
-        if y <= 0 || y >= h as i32 - 1 {
-            continue;
-        }
-        let y = y as usize;
-        let (row, up, dn) = (y * w, (y - 1) * w, (y + 1) * w);
-        for j in -radius..=radius {
-            let x = cc + j;
-            if x <= 0 || x >= w as i32 - 1 {
-                continue;
+    //
+    // The patch is the rectangle `y0..=y1 x x0..=x1` (see above), so each row
+    // is one contiguous run and is written as slice arithmetic the compiler
+    // vectorises, into buffers sized once — not three `Vec::push`es, each with
+    // a capacity check, per sample. Same operands, same order: `(i, j)` is
+    // `(y - rr, x - cc)` exactly as the per-sample loop had it.
+    let (nx, ny) = (nx as usize, ny as usize);
+    let len = nx * ny;
+    for v in [&mut sc.dx, &mut sc.dy, &mut sc.wt, &mut sc.mag, &mut sc.ang] {
+        grow_to(v, len);
+    }
+    if sc.bin.len() < len {
+        sc.bin.resize(len, 0);
+    }
+    if len > 0 {
+        let (x0, x1) = (x0 as usize, x1 as usize);
+        for (r, y) in (y0..=y1).enumerate() {
+            let yu = y as usize;
+            let (row, up, dn) = (
+                &img[yu * w..yu * w + w],
+                &img[(yu - 1) * w..yu * w],
+                &img[(yu + 1) * w..(yu + 2) * w],
+            );
+            let o = r * nx;
+            for (d, (a, b)) in sc.dx[o..o + nx]
+                .iter_mut()
+                .zip(row[x0 + 1..=x1 + 1].iter().zip(&row[x0 - 1..=x1 - 1]))
+            {
+                *d = a - b;
             }
-            let x = x as usize;
-            sc.dx.push(img[row + x + 1] - img[row + x - 1]);
-            sc.dy.push(img[up + x] - img[dn + x]);
-            sc.wt.push((i * i + j * j) as f32 * expf_scale);
+            for (d, (a, b)) in sc.dy[o..o + nx]
+                .iter_mut()
+                .zip(up[x0..=x1].iter().zip(&dn[x0..=x1]))
+            {
+                *d = a - b;
+            }
+            let ii = (y - rr) * (y - rr);
+            for (d, j) in sc.wt[o..o + nx].iter_mut().zip(x0 as i32 - cc..) {
+                *d = (ii + j * j) as f32 * expf_scale;
+            }
         }
     }
 
-    let len = sc.dx.len();
-    grow_to(&mut sc.mag, len);
-    grow_to(&mut sc.ang, len);
-    exp_batch(&mut sc.wt);
-    mag_ang_batch(&sc.dx, &sc.dy, &mut sc.mag[..len], &mut sc.ang[..len]);
+    exp_batch(&mut sc.wt[..len]);
+    mag_ang_batch(
+        &sc.dx[..len],
+        &sc.dy[..len],
+        &mut sc.mag[..len],
+        &mut sc.ang[..len],
+    );
 
-    for k in 0..len {
-        let mut bin = ((ORI_HIST_BINS as f32 / 360.0) * sc.ang[k]).round_ties_even() as i32;
+    // Binning, split the way the descriptor's scatter is: everything per
+    // sample is elementwise and vectorises (the bin index, and the weighted
+    // magnitude of the samples the reference's SIMD block covers); only the
+    // accumulation into `temphist` is order-sensitive, and it stays a single
+    // pass in sample order. The two-rounding product is stored, then added —
+    // the same two roundings as before.
+    let vec_end = vec_end as usize;
+    for (b, &a) in sc.bin[..len].iter_mut().zip(&sc.ang[..len]) {
+        let mut bin = ((ORI_HIST_BINS as f32 / 360.0) * a).round_ties_even() as i32;
         if bin >= ORI_HIST_BINS as i32 {
             bin -= ORI_HIST_BINS as i32;
         }
         if bin < 0 {
             bin += ORI_HIST_BINS as i32;
         }
-        // NOTE: `magnitude32f`'s vector body composes `recip(rsqrt(s))` from
-        // ARM's estimate instructions while its scalar tail issues a real
-        // square root. Reproducing that split for the last `len % 4` samples
-        // was implemented and measured here and on the GPU: it changes no angle
-        // either time. Do not re-try.
-        if (k as i32) < vec_end {
-            temphist[bin as usize] += sc.wt[k] * sc.mag[k];
-        } else {
-            temphist[bin as usize] = sc.wt[k].mul_add(sc.mag[k], temphist[bin as usize]);
-        }
+        *b = bin as u8;
+    }
+    for (wt, &m) in sc.wt[..vec_end].iter_mut().zip(&sc.mag[..vec_end]) {
+        *wt *= m;
+    }
+    for k in 0..vec_end {
+        temphist[sc.bin[k] as usize] += sc.wt[k];
+    }
+    // NOTE: `magnitude32f`'s vector body composes `recip(rsqrt(s))` from ARM's
+    // estimate instructions while its scalar tail issues a real square root.
+    // Reproducing that split for the last `len % 4` samples was implemented and
+    // measured here and on the GPU: it changes no angle either time. Do not
+    // re-try.
+    for k in vec_end..len {
+        let b = sc.bin[k] as usize;
+        temphist[b] = sc.wt[k].mul_add(sc.mag[k], temphist[b]);
     }
 
     // Smooth with [1,4,6,4,1]/16, wrapping. The reference's scalar form is
