@@ -675,8 +675,14 @@ mod neon {
         if w < 48 {
             return false;
         }
-        // SAFETY: aligned blocks read [x, x+16) with x+16 <= w; unaligned
-        // tail blocks read within [w-18, w); rows are clamp-mapped.
+        // SAFETY: the caller (`par_c1`) passes the whole `w * h` source image
+        // and one `w`-wide output row. Every `sort_cols(off)` reads columns
+        // [off, off+16) of five clamp-mapped rows, so it is in bounds iff
+        // off + 16 <= w. The aligned loop reads off = x + 16 with x + 32 <= w;
+        // the tail block reads off = w-16 and w-18 (w >= 48); the gap block at
+        // xg = w-16-r (r = w % 16 >= 1) reads xg-2, xg, and xg+2 only when
+        // xg + 18 <= w. Stores write 16 columns at x, w-16 and xg, all
+        // ending at or before w.
         unsafe {
             let mut rows: [*const u8; 5] = [std::ptr::null(); 5];
             for (dy, row) in rows.iter_mut().enumerate() {
@@ -1011,14 +1017,15 @@ mod neon {
                 vextq_u8(p[3], p[3], 2),
                 vextq_u8(p[4], p[4], 2),
             ];
-            let n = dup_lane15(&c);
-            vst1q_u8(drow.as_mut_ptr().add(xt), run_block(&p_sh, &c, &n));
-            // Cover any gap between the aligned loop and the tail block.
-            let mut xg = x;
-            while xg < xt {
+            // Every lane is column w-1: the replicated right edge.
+            let edge = dup_lane15(&c);
+            vst1q_u8(drow.as_mut_ptr().add(xt), run_block(&p_sh, &c, &edge));
+            // Cover the gap between the aligned loop and the tail block: at
+            // most one block, at xg = w-16-r with r = w % 16.
+            let xg = x;
+            if xg < xt {
                 let c = sort_cols(xg);
                 let p = sort_cols(xg - 2);
-                let n = sort_cols(xg + 2);
                 // vext(p, c, 14/15) needs p's lanes 14,15 = cols xg-2, xg-1:
                 // p loaded at xg-2 gives lanes 0..15 = cols xg-2..xg+13 —
                 // wrong alignment for the shared run_block; recompute via
@@ -1031,15 +1038,22 @@ mod neon {
                     vextq_u8(p[3], p[3], 2),
                     vextq_u8(p[4], p[4], 2),
                 ];
-                let n_sh = [
-                    vextq_u8(n[0], n[0], 14),
-                    vextq_u8(n[1], n[1], 14),
-                    vextq_u8(n[2], n[2], 14),
-                    vextq_u8(n[3], n[3], 14),
-                    vextq_u8(n[4], n[4], 14),
-                ];
+                // run_block reads next's lanes 0,1 as cols xg+16, xg+17.
+                let n_sh = if xg + 18 <= w {
+                    let n = sort_cols(xg + 2);
+                    [
+                        vextq_u8(n[0], n[0], 14),
+                        vextq_u8(n[1], n[1], 14),
+                        vextq_u8(n[2], n[2], 14),
+                        vextq_u8(n[3], n[3], 14),
+                        vextq_u8(n[4], n[4], 14),
+                    ]
+                } else {
+                    // r == 1: col xg+16 is w-1 and col xg+17 lies past the
+                    // row end, so both are the replicated edge.
+                    edge
+                };
                 vst1q_u8(drow.as_mut_ptr().add(xg), run_block(&p_sh, &c, &n_sh));
-                xg += 16;
             }
         }
         true
