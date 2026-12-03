@@ -6,6 +6,93 @@ from typing import Any, Literal, Optional, Sequence
 import numpy as np
 import numpy.typing as npt
 
+
+class PinholeCamera:
+    def __init__(
+        self,
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        k1: float = ...,
+        k2: float = ...,
+        p1: float = ...,
+        p2: float = ...,
+    ) -> None: ...
+
+    def project(self, points_cam: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+    def project_parallel(self, points_cam: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+    def project_with_jacobian(
+        self, points_cam: npt.NDArray[np.float64]
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+
+    def unproject(self, pixels: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+    def undistort(self, pixels: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+
+class FisheyeCamera:
+    def __init__(
+        self,
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        k1: float = ...,
+        k2: float = ...,
+        k3: float = ...,
+        k4: float = ...,
+    ) -> None: ...
+
+    def project(self, points_cam: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+    def project_parallel(self, points_cam: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+    def project_with_jacobian(
+        self, points_cam: npt.NDArray[np.float64]
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+
+    def unproject(self, pixels: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+
+class Camera:
+    @staticmethod
+    def pinhole(
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        k1: float = ...,
+        k2: float = ...,
+        p1: float = ...,
+        p2: float = ...,
+    ) -> "Camera": ...
+
+    @staticmethod
+    def fisheye(
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        k1: float = ...,
+        k2: float = ...,
+        k3: float = ...,
+        k4: float = ...,
+    ) -> "Camera": ...
+
+    def project(self, points_cam: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+    def project_parallel(self, points_cam: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+    def project_with_jacobian(
+        self, points_cam: npt.NDArray[np.float64]
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+
+    def unproject(self, pixels: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+
 def __getattr__(name: str) -> Any: ...
 
 class AffineBaResult:
