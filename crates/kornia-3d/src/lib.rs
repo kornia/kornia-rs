@@ -52,5 +52,9 @@ pub mod stereo;
 /// 3D transforms algorithms.
 pub mod transforms;
 
+/// Truncated signed distance fields: block-hashed volumes fused from
+/// pinhole depth cameras.
+pub mod tsdf;
+
 /// Voxel grids: sparse hash grid, voxel downsampling and voxel density filtering.
 pub mod voxel;

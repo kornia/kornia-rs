@@ -27,6 +27,7 @@
 *   **Camera Models:** `camera::Fisheye624Camera` is Aria's radial-tangential thin-prism fisheye (projectaria-tools `FISHEYE624`), also as `Camera::Fisheye624`.
 *   **Triangulation:** `pose::triangulate_matched_points_two_cameras` triangulates pairs seen by two different camera models, with optional per-pair reprojection thresholds per view.
 *   **Depth Images:** `depth::DepthImage` (a `u16` / `f32` depth image with its `meter`, units per metre) with `to_pointcloud`, which unprojects it into a point cloud, and `register` / `register_into`, which reproject it into a second pinhole camera with a z-buffer and an optional splat. CUDA twins (`depth::CudaDepthProjector`, feature `cuda`) give identical results on device-resident depth images.
+*   **TSDF fusion:** `tsdf::TsdfVolume` is a block-hashed truncated signed distance field (8³ blocks) that fuses several pinhole depth cameras (`u16` or `f32` depth, optional colour) in one step, with a scalar kernel and a `Simd` kernel (blocks in parallel inside a rayon pool, NEON per block on aarch64) that store identical bits. A warmed step allocates nothing while the volume and workspace capacity cover it (`TsdfVolume::reserve`, `TsdfWorkspace::reserve`).
 *   **Voxel Grids and Outlier Filters:** `voxel::VoxelGrid` is a sparse hash voxel grid with 6/18/26-neighbour iteration; `voxel::VoxelView` groups a cloud by voxel without copying it and reduces it to one point per voxel (`first` / `nearest` as a zero-copy `pointcloud::PointCloudView`, `centroids` as a new cloud) in a deterministic key order, `voxel::voxel_downsample` is the one-call owned form; `voxel::remove_sparse_voxels` drops points in voxels with few occupied neighbours. `PointCloud::select` gives a `PointCloudView` of the points at given indices. `pointcloud::filter` has radius and statistical outlier removal, which drop non-finite points (as PCL does), with a reusable `OutlierFilter` scratch for repeated calls. With the `cuda` feature, `voxel::CudaVoxelFilter` downsamples and counts voxel neighbours on the device with results identical to the CPU, in the same order; it needs a GPU of compute capability 7.0 (sm_70) or newer and reports `VoxelError::UnsupportedComputeCapability` on older ones, where the host `VoxelDownsampler` is the fallback.
 
 ### Affine cameras
@@ -108,6 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 *   **`pose`**: Pose estimation algorithms.
 *   **`registration`**: Point cloud alignment (ICP).
 *   **`transforms`**: Geometric transformations for 3D points.
+*   **`tsdf`**: TSDF volumes and multi-camera depth integration.
 
 ## 💡 Related Examples
 

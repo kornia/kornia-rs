@@ -41,6 +41,10 @@ name = "bench_voxel"
 
 [[bench]]
 harness = false
+name = "bench_tsdf"
+
+[[bench]]
+harness = false
 name = "bench_affine_camera"
 
 [[bench]]
@@ -59,6 +63,7 @@ kiddo = { workspace = true }
 kornia-algebra = { workspace = true }
 kornia-image = { workspace = true }
 kornia-imgproc = { workspace = true }
+kornia-oxide-kernels = { workspace = true }
 kornia-tensor = { workspace = true, optional = true }
 log = { workspace = true }
 nalgebra = { workspace = true }
@@ -72,6 +77,7 @@ approx = { workspace = true }
 criterion = { workspace = true }
 kornia-io = { workspace = true }
 kornia-tensor = { workspace = true }
+libm = { workspace = true }
 tempfile = { workspace = true }
 
 [features]

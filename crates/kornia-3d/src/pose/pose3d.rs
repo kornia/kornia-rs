@@ -39,6 +39,25 @@ impl Pose3d {
         (self.rotation, self.translation)
     }
 
+    /// Row-major `f32` rotation and `f32` translation, each entry rounded
+    /// once; `None` if any is not finite.
+    pub(crate) fn rows_f32(&self) -> Option<([f32; 9], [f32; 3])> {
+        // column-major [c0.x, c0.y, c0.z, c1.x, ...]; r[3 * i + j] = R[i][j]
+        let m = self.rotation.to_cols_array();
+        let mut r = [0.0f32; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                r[3 * i + j] = m[3 * j + i] as f32;
+            }
+        }
+        let tr = self.translation;
+        let t = [tr.x as f32, tr.y as f32, tr.z as f32];
+        r.iter()
+            .chain(t.iter())
+            .all(|v| v.is_finite())
+            .then_some((r, t))
+    }
+
     /// Inverse transform (camera-to-world).
     ///
     /// Assumes a rigid pose: the rotation is inverted by its transpose, which

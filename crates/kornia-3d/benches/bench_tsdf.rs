@@ -1,0 +1,96 @@
+//! Warmed `TsdfVolume::integrate` steps on a synthetic 640x480 `u16` depth
+//! frame with colour (a slanted wall with a bump, 1-3 m away), 2 cm and 5 cm
+//! voxels: `Scalar`, and `Simd` inside a rayon pool (the parallel path).
+//! Every iteration integrates the same frame and pose, so after warm-up no
+//! block is allocated and the time is the steady per-frame cost.
+//!
+//! `cargo bench -p kornia-3d --bench bench_tsdf`
+//! Pool size: `RAYON_NUM_THREADS`.
+
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use kornia_3d::camera::PinholeCamera;
+use kornia_3d::depth::DepthImage;
+use kornia_3d::pose::Pose3d;
+use kornia_3d::tsdf::{
+    DepthRange, PinholeSensor, SensorObservation, TsdfKernel, TsdfLayout, TsdfParams, TsdfVolume,
+    TsdfWorkspace,
+};
+use kornia_image::{Image, ImageSize};
+use std::hint::black_box;
+use std::time::Instant;
+
+const SIZE: ImageSize = ImageSize {
+    width: 640,
+    height: 480,
+};
+const VOXELS_M: [f32; 2] = [0.02, 0.05];
+const WARMUP_STEPS: usize = 3;
+
+/// Depth in millimetres: a wall from 1 m (left) to 3 m (right) with a
+/// 0.3 m bump in the middle.
+fn depth() -> DepthImage<u16> {
+    let (w, h) = (SIZE.width, SIZE.height);
+    let mut mm = Vec::with_capacity(w * h);
+    for v in 0..h {
+        for u in 0..w {
+            let (x, y) = (u as f32 / w as f32, v as f32 / h as f32);
+            let r2 = (x - 0.5).powi(2) + (y - 0.5).powi(2);
+            let z = 1.0 + 2.0 * x - 0.3 * (-r2 / 0.02).exp();
+            mm.push((z * 1000.0) as u16);
+        }
+    }
+    let img = Image::new(SIZE, mm).expect("depth image");
+    DepthImage::new(img, 1000.0).expect("depth scale")
+}
+
+fn bench_integrate(c: &mut Criterion) {
+    let camera = PinholeCamera {
+        fx: 525.0,
+        fy: 525.0,
+        cx: 319.5,
+        cy: 239.5,
+        ..PinholeCamera::IDENTITY
+    };
+    let range = DepthRange::new(0.1, 4.0).expect("range");
+    let sensor = PinholeSensor::new(&camera, SIZE, range).expect("sensor");
+    let depth = depth();
+    let color = Image::<u8, 3>::from_size_val(SIZE, 128).expect("colour");
+    let obs = [SensorObservation {
+        sensor: &sensor,
+        volume_from_sensor: Pose3d::IDENTITY,
+        depth: (&depth).into(),
+        color: Some(&color),
+    }];
+    let pool = rayon::ThreadPoolBuilder::new().build().expect("pool");
+
+    let mut group = c.benchmark_group("tsdf_integrate_640x480");
+    for voxel in VOXELS_M {
+        for kernel in [TsdfKernel::Scalar, TsdfKernel::Simd] {
+            let layout = TsdfLayout::new(voxel, 4.0).expect("layout");
+            let mut vol = TsdfVolume::new(layout, TsdfParams::default()).expect("volume");
+            let mut ws = TsdfWorkspace::new(kernel);
+            let id = BenchmarkId::new(format!("{kernel:?}"), format!("{}cm", voxel * 100.0));
+            pool.install(|| {
+                for _ in 0..WARMUP_STEPS {
+                    vol.integrate(&mut ws, &obs).expect("warm-up step");
+                }
+            });
+            // each batch runs inside the pool; only the steps are timed
+            group.bench_function(id, |b| {
+                b.iter_custom(|iters| {
+                    pool.install(|| {
+                        let start = Instant::now();
+                        for _ in 0..iters {
+                            vol.integrate(&mut ws, black_box(&obs)).expect("step");
+                        }
+                        start.elapsed()
+                    })
+                })
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_integrate);
+criterion_main!(benches);

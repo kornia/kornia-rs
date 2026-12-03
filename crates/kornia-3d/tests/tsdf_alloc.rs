@@ -1,0 +1,370 @@
+//! A warmed TSDF frame must not allocate: integration with one sensor and with several
+//! sensors, for both CPU kernels.
+//!
+//! Its own test binary with ONE test function, because it installs a counting global
+//! allocator. The count is process-wide, so a rayon worker that
+//! allocates is seen; the calling thread's own count is checked as well. Every measured call
+//! follows warm-up calls of the same shape, and the measured integration steps add new blocks
+//! (within the reserved capacity), so a buffer sized by the block count rather than the
+//! capacity regrows inside the window.
+//!
+//! The `Simd` kernel runs its voxel passes on rayon inside a pool, so those rows are
+//! measured from a worker of a pool (warm-up included); outside any pool it runs serially,
+//! and one row pins that this allocates nothing either.
+
+use kornia_3d::camera::PinholeCamera;
+use kornia_3d::depth::DepthImage;
+use kornia_3d::pose::Pose3d;
+use kornia_3d::tsdf::{
+    DepthRange, PinholeSensor, PoolGrowth, SensorObservation, TsdfError, TsdfKernel, TsdfLayout,
+    TsdfParams, TsdfVolume, TsdfWorkspace, WorkspaceHint, BLOCK_VOXELS,
+};
+use kornia_algebra::{Mat3F64, Vec3F64};
+use kornia_image::{Image, ImageSize};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Counting;
+
+static TOTAL: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static LOCAL: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count() {
+    TOTAL.fetch_add(1, Ordering::Relaxed);
+    LOCAL.with(|c| c.set(c.get() + 1));
+}
+
+// SAFETY: forwards every call to the system allocator unchanged; the counters are an atomic and
+// a const-initialised thread-local `Cell`, so touching them never allocates or re-enters.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count();
+        // SAFETY: same contract as the caller's.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count();
+        // SAFETY: same contract as the caller's.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `System` above with this layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count();
+        // SAFETY: same contract as the caller's.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+/// Runs `f` and returns its value with the allocations it made: (process-wide, this thread).
+/// Nothing is printed or pushed inside the window.
+fn measure<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+    let (t0, l0) = (TOTAL.load(Ordering::Relaxed), LOCAL.with(|c| c.get()));
+    let out = f();
+    let (t1, l1) = (TOTAL.load(Ordering::Relaxed), LOCAL.with(|c| c.get()));
+    (out, t1 - t0, l1 - l0)
+}
+
+type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// One measured call per row.
+#[derive(Default)]
+struct Audit {
+    rows: Vec<(String, usize, usize)>,
+}
+
+impl Audit {
+    fn row(&mut self, label: String, total: usize, local: usize) {
+        self.rows.push((label, total, local));
+    }
+
+    /// Measures `f`, which must return `Ok`.
+    fn call<T>(&mut self, label: String, f: impl FnOnce() -> Result<T, TsdfError>) -> R<T> {
+        let (out, total, local) = measure(f);
+        self.row(label, total, local);
+        Ok(out?)
+    }
+}
+
+const VOXEL: f32 = 0.02;
+/// Sensor travel per step (m): more than a block (0.16 m), so a step allocates blocks.
+const STRIDE: f64 = 0.25;
+const SIZE: ImageSize = ImageSize {
+    width: 64,
+    height: 48,
+};
+/// Image size of the second, smaller camera model.
+const SMALL_SIZE: ImageSize = ImageSize {
+    width: 40,
+    height: 30,
+};
+/// 20480 pixels: two parallel touch chunks of 16384, the last one partial.
+const WIDE_SIZE: ImageSize = ImageSize {
+    width: 160,
+    height: 128,
+};
+
+fn camera() -> PinholeCamera {
+    PinholeCamera {
+        fx: 60.0,
+        fy: 60.0,
+        cx: 31.5,
+        cy: 23.5,
+        ..PinholeCamera::IDENTITY
+    }
+}
+
+fn pinhole() -> R<PinholeSensor> {
+    let range = DepthRange::new(0.1, 4.0)?;
+    Ok(PinholeSensor::new(&camera(), SIZE, range)?)
+}
+
+fn small_pinhole() -> R<PinholeSensor> {
+    let camera = PinholeCamera {
+        fx: 35.0,
+        fy: 35.0,
+        cx: 19.5,
+        cy: 14.5,
+        ..PinholeCamera::IDENTITY
+    };
+    let range = DepthRange::new(0.3, 4.0)?;
+    Ok(PinholeSensor::new(&camera, SMALL_SIZE, range)?)
+}
+
+fn at(x: f64) -> Pose3d {
+    Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(x, 0.0, 0.0))
+}
+
+/// [`at`] turned 0.25 rad about y: the view's plane cuts the grid at a slant, so every stride
+/// reaches blocks the previous steps did not.
+fn tilted(x: f64) -> Pose3d {
+    let (s, c) = 0.25f64.sin_cos();
+    let rotation = Mat3F64::from_cols_array(&[c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c]);
+    Pose3d::new(rotation, Vec3F64::new(x, 0.0, 0.0))
+}
+
+/// Blocks per volume: room for the warm-up and the measured steps, so that
+/// `PoolGrowth::Fixed` never fails and a regrowth is a bug, not a policy.
+fn capacity() -> usize {
+    2_000_000 / BLOCK_VOXELS
+}
+
+fn params() -> TsdfParams {
+    TsdfParams {
+        block_capacity: capacity(),
+        growth: PoolGrowth::Fixed,
+        ..TsdfParams::default()
+    }
+}
+
+fn hint(blocks: usize) -> WorkspaceHint {
+    WorkspaceHint {
+        pixels_per_step: 3 * SIZE.width * SIZE.height + SMALL_SIZE.width * SMALL_SIZE.height,
+        observations_per_step: 4,
+        blocks,
+    }
+}
+
+/// A workspace sized for volumes of up to `capacity()` blocks.
+fn workspace(kernel: TsdfKernel) -> TsdfWorkspace {
+    let mut ws = TsdfWorkspace::new(kernel);
+    ws.reserve(&hint(capacity()));
+    ws
+}
+
+/// Constant-depth images: a plane 1 m from each camera.
+struct Frames {
+    depth_u16: DepthImage<u16>,
+    depth_f32: DepthImage<f32>,
+    small: DepthImage<f32>,
+    color: Image<u8, 3>,
+}
+
+fn frames() -> R<Frames> {
+    Ok(Frames {
+        depth_u16: DepthImage::from_size_val(SIZE, 1000u16, 1000.0)?,
+        depth_f32: DepthImage::from_size_val(SIZE, 1.0f32, 1.0)?,
+        small: DepthImage::from_size_val(SMALL_SIZE, 1.0f32, 1.0)?,
+        color: Image::from_size_val(SIZE, 128u8)?,
+    })
+}
+
+fn name(kernel: TsdfKernel, what: &str) -> String {
+    format!("{kernel:?} {what}")
+}
+
+/// `TsdfVolume`: one sensor (with colour), then three cameras.
+fn volume_cases(kernel: TsdfKernel, audit: &mut Audit) -> R {
+    let f = frames()?;
+    let (cam, small) = (pinhole()?, small_pinhole()?);
+    let layout = TsdfLayout::new(VOXEL, 4.0)?;
+    let mut ws = workspace(kernel);
+
+    // single sensor; each step moves one stride so the measured ones allocate blocks
+    let mut vol = TsdfVolume::new(layout, params())?;
+    let step = |x: f64| SensorObservation {
+        sensor: &cam,
+        volume_from_sensor: at(x),
+        depth: (&f.depth_u16).into(),
+        color: Some(&f.color),
+    };
+    for k in 0..3 {
+        vol.integrate(&mut ws, &[step(STRIDE * k as f64)])?;
+    }
+    for k in 3..5 {
+        let s = audit.call(name(kernel, "integrate, one sensor"), || {
+            vol.integrate(&mut ws, &[step(STRIDE * k as f64)])
+        })?;
+        assert!(s.new_blocks > 0, "the measured step allocates no block");
+    }
+
+    // three cameras (two models) in one step
+    let mut vol = TsdfVolume::new(layout, params())?;
+    let rig = |x: f64| {
+        [
+            SensorObservation {
+                sensor: &cam,
+                volume_from_sensor: at(x),
+                depth: (&f.depth_f32).into(),
+                color: None,
+            },
+            SensorObservation {
+                sensor: &cam,
+                volume_from_sensor: at(x + 0.2),
+                depth: (&f.depth_f32).into(),
+                color: None,
+            },
+            SensorObservation {
+                sensor: &small,
+                volume_from_sensor: tilted(x),
+                depth: (&f.small).into(),
+                color: None,
+            },
+        ]
+    };
+    for k in 0..3 {
+        vol.integrate(&mut ws, &rig(STRIDE * k as f64))?;
+    }
+    for k in 3..5 {
+        let obs = rig(STRIDE * k as f64);
+        let s = audit.call(name(kernel, "integrate, 3 cams"), || {
+            vol.integrate(&mut ws, &obs)
+        })?;
+        assert!(s.new_blocks > 0, "the measured step allocates no block");
+    }
+
+    // one sensor spanning two parallel touch chunks, the last one partial
+    let wide = PinholeSensor::new(
+        &PinholeCamera {
+            fx: 120.0,
+            fy: 120.0,
+            cx: 79.5,
+            cy: 63.5,
+            ..PinholeCamera::IDENTITY
+        },
+        WIDE_SIZE,
+        DepthRange::new(0.1, 4.0)?,
+    )?;
+    let wide_depth = DepthImage::from_size_val(WIDE_SIZE, 1.0f32, 1.0)?;
+    let mut vol = TsdfVolume::new(layout, params())?;
+    let wide_step = |x: f64| SensorObservation {
+        sensor: &wide,
+        volume_from_sensor: at(x),
+        depth: (&wide_depth).into(),
+        color: None,
+    };
+    for k in 0..3 {
+        vol.integrate(&mut ws, &[wide_step(STRIDE * k as f64)])?;
+    }
+    for k in 3..5 {
+        let s = audit.call(name(kernel, "integrate, two chunks"), || {
+            vol.integrate(&mut ws, &[wide_step(STRIDE * k as f64)])
+        })?;
+        assert!(s.new_blocks > 0, "the measured step allocates no block");
+    }
+
+    Ok(())
+}
+
+/// Workers of the pool the `Simd` rows run in.
+const SIMD_THREADS: usize = 4;
+/// Warmed single-sensor `Simd` steps measured from outside any pool.
+const OUTSIDE_STEPS: usize = 126;
+
+/// Allocations of `OUTSIDE_STEPS` warmed one-observation `Simd` steps called from this
+/// (non-rayon) thread, where the kernel must not enter a pool.
+fn outside_pool_steps() -> R<(usize, usize)> {
+    let sensor = pinhole()?;
+    let f = frames()?;
+    let mut vol = TsdfVolume::new(TsdfLayout::new(VOXEL, 4.0)?, params())?;
+    let mut ws = workspace(TsdfKernel::Simd);
+    let obs = [SensorObservation {
+        sensor: &sensor,
+        volume_from_sensor: at(0.0),
+        depth: (&f.depth_u16).into(),
+        color: None,
+    }];
+    for _ in 0..4 {
+        vol.integrate(&mut ws, &obs)?;
+    }
+    let (out, total, local) = measure(|| {
+        for _ in 0..OUTSIDE_STEPS {
+            vol.integrate(&mut ws, &obs)?;
+        }
+        Ok::<(), TsdfError>(())
+    });
+    out?;
+    Ok((total, local))
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "slow in a debug build; runs in the release test job"
+)]
+fn warmed_tsdf_frame_does_not_allocate() -> R {
+    let mut audit = Audit::default();
+
+    // the instrument can fail: a deliberate allocation is counted
+    let ((), total, local) = measure(|| {
+        std::hint::black_box(Vec::<u8>::with_capacity(1));
+    });
+    assert!(total >= 1 && local >= 1, "the counter does not count");
+
+    volume_cases(TsdfKernel::Scalar, &mut audit)?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(SIMD_THREADS)
+        .build()?;
+    pool.install(|| volume_cases(TsdfKernel::Simd, &mut audit).map_err(|e| e.to_string()))?;
+
+    // outside a pool the kernel stays on this thread: entering rayon's pool would allocate
+    let (total, local) = outside_pool_steps()?;
+    eprintln!("Simd integrate x{OUTSIDE_STEPS} outside a pool: {total} allocations");
+    assert!(
+        total == 0 && local == 0,
+        "{OUTSIDE_STEPS} steps outside a pool: {total} allocations ({local} on this thread)"
+    );
+
+    let mut bad = Vec::new();
+    for (label, total, local) in &audit.rows {
+        eprintln!("{label}: {total} allocations ({local} on the calling thread)");
+        if *total != 0 || *local != 0 {
+            bad.push(format!("{label}: {total} / {local}"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "allocating warmed calls:\n{}",
+        bad.join("\n")
+    );
+    Ok(())
+}
