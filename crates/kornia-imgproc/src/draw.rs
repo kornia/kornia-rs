@@ -83,8 +83,9 @@ pub fn draw_line<const C: usize>(
             break;
         }
 
-        //standard bresenham step
-        err2 = 2 * err;
+        // Bresenham step. `err` starts at half the major delta, so it is
+        // compared as is; doubling it as well would step both axes too early.
+        err2 = err;
         if err2 > -dx {
             err -= dy;
             x0 += sx;
@@ -227,12 +228,45 @@ mod tests {
             img.as_slice(),
             vec![
                 255, 0, 0, 0, 0,
-                255, 255, 0, 0, 0,
-                0, 255, 255, 0, 0,
-                0, 0, 255, 255, 0,
-                0, 0, 0, 255, 255
+                0, 255, 0, 0, 0,
+                0, 0, 255, 0, 0,
+                0, 0, 0, 255, 0,
+                0, 0, 0, 0, 255
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_draw_line_matches_opencv_line8() -> Result<(), ImageError> {
+        // Expected pixels from OpenCV 5.1.0:
+        // cv2.line(img, p0, p1, 255, 1, cv2.LINE_8) on a 7x5 zero image.
+        let cases = [
+            ((4, 0), (0, 4), vec![(4, 0), (3, 1), (2, 2), (1, 3), (0, 4)]),
+            ((4, 4), (0, 0), vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)]),
+            (
+                (1, 0),
+                (6, 3),
+                vec![(1, 0), (2, 1), (3, 1), (4, 2), (5, 2), (6, 3)],
+            ),
+        ];
+
+        for (p0, p1, expected) in cases {
+            let mut img = Image::<u8, 1>::from_size_val(
+                ImageSize {
+                    width: 7,
+                    height: 5,
+                },
+                0,
+            )?;
+            draw_line(&mut img, p0, p1, [255], 1);
+
+            let mut want = vec![0u8; 7 * 5];
+            for (x, y) in expected {
+                want[y * 7 + x] = 255;
+            }
+            assert_eq!(img.as_slice(), want.as_slice(), "{p0:?} -> {p1:?}");
+        }
         Ok(())
     }
 
@@ -255,8 +289,8 @@ mod tests {
             vec![
                 255, 255, 255, 255, 255,
                 255, 0, 0, 255, 0,
-                255, 0, 255, 0, 0,
-                255, 255, 0, 0, 0,
+                255, 255, 255, 0, 0,
+                255, 0, 0, 0, 0,
                 0, 0, 0, 0, 0
             ]
         );
@@ -282,8 +316,8 @@ mod tests {
             vec![
                 255, 255, 255, 255, 255,
                 255, 150, 150, 255, 0,
-                255, 150, 255, 0, 0,
-                255, 255, 0, 0, 0,
+                255, 255, 255, 0, 0,
+                255, 0, 0, 0, 0,
                 0, 0, 0, 0, 0
             ]
         );
