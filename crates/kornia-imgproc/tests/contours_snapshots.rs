@@ -26,76 +26,93 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const COMBOS: &[(&str, RetrievalMode, ContourApproximationMode)] = &[
+// The last field pins the contour count independently of digest regeneration.
+// OpenCV 4.13.0: imread, cvtColor(COLOR_BGR2GRAY), threshold(127, 1, THRESH_BINARY),
+// then findContours with the listed retrieval and approximation modes.
+const COMBOS: &[(&str, RetrievalMode, ContourApproximationMode, usize)] = &[
     (
         "pic1_external_simple",
         RetrievalMode::External,
         ContourApproximationMode::Simple,
+        1,
     ),
     (
         "pic1_external_none",
         RetrievalMode::External,
         ContourApproximationMode::None,
+        1,
     ),
     (
         "pic1_list_simple",
         RetrievalMode::List,
         ContourApproximationMode::Simple,
+        17,
     ),
     (
         "pic1_list_none",
         RetrievalMode::List,
         ContourApproximationMode::None,
+        17,
     ),
     (
         "pic2_external_simple",
         RetrievalMode::External,
         ContourApproximationMode::Simple,
+        1,
     ),
     (
         "pic2_external_none",
         RetrievalMode::External,
         ContourApproximationMode::None,
+        1,
     ),
     (
         "pic3_external_simple",
         RetrievalMode::External,
         ContourApproximationMode::Simple,
+        1,
     ),
     (
         "pic3_external_none",
         RetrievalMode::External,
         ContourApproximationMode::None,
+        1,
     ),
     (
         "pic3_list_simple",
         RetrievalMode::List,
         ContourApproximationMode::Simple,
+        121,
     ),
     (
         "pic3_list_none",
         RetrievalMode::List,
         ContourApproximationMode::None,
+        121,
     ),
     (
         "pic4_external_simple",
         RetrievalMode::External,
         ContourApproximationMode::Simple,
+        806,
     ),
     (
         "pic4_external_none",
         RetrievalMode::External,
         ContourApproximationMode::None,
+        806,
     ),
     (
         "pic4_list_simple",
         RetrievalMode::List,
         ContourApproximationMode::Simple,
+        863,
     ),
     (
         "pic4_list_none",
         RetrievalMode::List,
         ContourApproximationMode::None,
+        863,
     ),
 ];
 
@@ -201,12 +218,17 @@ fn snapshot_digests_match() {
     let mut new_digests: Vec<(String, String)> = Vec::new();
     let mut mismatches: Vec<String> = Vec::new();
 
-    for &(combo, mode, method) in COMBOS {
+    for &(combo, mode, method, expected_count) in COMBOS {
         let fixture = fixture_name(combo);
         let img = load_binary(fixture)
             .unwrap_or_else(|err| panic!("failed to load contour fixture {fixture}: {err}"));
         let r = find_contours(&img, mode, method)
             .unwrap_or_else(|e| panic!("{combo}: find_contours failed: {e:?}"));
+        assert_eq!(
+            r.contours.len(),
+            expected_count,
+            "{combo}: contour count differs from OpenCV"
+        );
         let json = emit_json(&r.contours);
         let got = format!("{:016x}", fnv1a64(json.as_bytes()));
         let key = format!("kornia_{combo}.json");
