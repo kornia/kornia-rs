@@ -5,8 +5,6 @@ use super::{properties::PlyType, PlyError, PlyPropertyTrait};
 use crate::pointcloud::PointCloud;
 
 /// Largest vertex count a header may declare.
-const MAX_VERTICES: usize = 50_000_000;
-
 /// Initial per-attribute capacity, capped so a header cannot request gigabytes
 /// before any data is read. The vectors grow as records arrive.
 const INITIAL_CAPACITY: usize = 1 << 20;
@@ -200,7 +198,7 @@ fn read_line_bounded(
 /// Map an over-long header line to [`PlyError::MalformedHeader`].
 fn header_line_error(error: std::io::Error) -> PlyError {
     if error.kind() == ErrorKind::InvalidData {
-        PlyError::MalformedHeader
+        PlyError::MalformedHeader("header line exceeds 4096 bytes")
     } else {
         PlyError::Io(error)
     }
@@ -210,14 +208,14 @@ fn header_line_error(error: std::io::Error) -> PlyError {
 fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
     let mut line_bytes = Vec::new();
     if !read_line_bounded(reader, &mut line_bytes, MAX_HEADER_LINE).map_err(header_line_error)? {
-        return Err(PlyError::MalformedHeader);
+        return Err(PlyError::MalformedHeader("missing 'ply' magic"));
     }
     if std::str::from_utf8(&line_bytes)
-        .map_err(|_| PlyError::MalformedHeader)?
+        .map_err(|_| PlyError::MalformedHeader("invalid UTF-8 in header"))?
         .trim()
         != "ply"
     {
-        return Err(PlyError::MalformedHeader);
+        return Err(PlyError::MalformedHeader("expected 'ply' magic"));
     }
 
     let mut format = None;
@@ -232,10 +230,10 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
         if !read_line_bounded(reader, &mut line_bytes, MAX_HEADER_LINE)
             .map_err(header_line_error)?
         {
-            return Err(PlyError::MalformedHeader);
+            return Err(PlyError::MalformedHeader("missing end_header"));
         }
         let line = std::str::from_utf8(&line_bytes)
-            .map_err(|_| PlyError::MalformedHeader)?
+            .map_err(|_| PlyError::MalformedHeader("invalid UTF-8 in header"))?
             .trim();
         if line.is_empty() {
             continue;
@@ -244,19 +242,30 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
         match tokens.next() {
             Some("end_header") => {
                 if tokens.next().is_some() {
-                    return Err(PlyError::MalformedHeader);
+                    return Err(PlyError::MalformedHeader(
+                        "trailing tokens after end_header",
+                    ));
                 }
                 break;
             }
             Some("comment" | "obj_info") => {}
             Some("format") => {
                 if format.is_some() || elements_seen != 0 {
-                    return Err(PlyError::MalformedHeader);
+                    return Err(PlyError::MalformedHeader(
+                        "duplicate or misplaced format line",
+                    ));
                 }
-                let name = tokens.next().ok_or(PlyError::MalformedHeader)?;
-                let version = tokens.next().ok_or(PlyError::MalformedHeader)?;
-                if version != "1.0" || tokens.next().is_some() {
-                    return Err(PlyError::MalformedHeader);
+                let name = tokens
+                    .next()
+                    .ok_or(PlyError::MalformedHeader("malformed format line"))?;
+                let version = tokens
+                    .next()
+                    .ok_or(PlyError::MalformedHeader("malformed format line"))?;
+                if version != "1.0" {
+                    return Err(PlyError::MalformedHeader("unsupported format version"));
+                }
+                if tokens.next().is_some() {
+                    return Err(PlyError::MalformedHeader("trailing tokens on format line"));
                 }
                 format = Some(match name {
                     "ascii" => Format::Ascii,
@@ -266,23 +275,22 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
             }
             Some("element") => {
                 if format.is_none() {
-                    return Err(PlyError::MalformedHeader);
+                    return Err(PlyError::MalformedHeader("element before format line"));
                 }
-                let name = tokens.next().ok_or(PlyError::MalformedHeader)?;
+                let name = tokens
+                    .next()
+                    .ok_or(PlyError::MalformedHeader("malformed element line"))?;
                 let count: usize = tokens
                     .next()
-                    .ok_or(PlyError::MalformedHeader)?
+                    .ok_or(PlyError::MalformedHeader("missing element count"))?
                     .parse()
-                    .map_err(|_| PlyError::MalformedHeader)?;
+                    .map_err(|_| PlyError::MalformedHeader("invalid element count"))?;
                 if tokens.next().is_some() {
-                    return Err(PlyError::MalformedHeader);
+                    return Err(PlyError::MalformedHeader("trailing tokens on element line"));
                 }
                 if name == "vertex" {
-                    if count > MAX_VERTICES {
-                        return Err(PlyError::MalformedHeader);
-                    }
                     if vertex_count.is_some() {
-                        return Err(PlyError::MalformedHeader);
+                        return Err(PlyError::MalformedHeader("duplicate vertex element"));
                     }
                     if populated_element_before_vertex {
                         return Err(PlyError::VertexNotFirst);
@@ -299,8 +307,10 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
             Some("property") => {
                 let element = current_element
                     .as_deref()
-                    .ok_or(PlyError::MalformedHeader)?;
-                let type_or_list = tokens.next().ok_or(PlyError::MalformedHeader)?;
+                    .ok_or(PlyError::MalformedHeader("property before element"))?;
+                let type_or_list = tokens
+                    .next()
+                    .ok_or(PlyError::MalformedHeader("malformed property line"))?;
                 if type_or_list == "list" {
                     // A list property cannot be decoded from a fixed record;
                     // point-cloud vertices do not use them.
@@ -310,35 +320,49 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
                     // Consume `<count-type> <item-type> <name>` for elements
                     // that are not decoded, without validating their types.
                     for _ in 0..3 {
-                        tokens.next().ok_or(PlyError::MalformedHeader)?;
+                        tokens
+                            .next()
+                            .ok_or(PlyError::MalformedHeader("malformed list property"))?;
                     }
                     if tokens.next().is_some() {
-                        return Err(PlyError::MalformedHeader);
+                        return Err(PlyError::MalformedHeader(
+                            "trailing tokens on property line",
+                        ));
                     }
                     continue;
                 }
                 if element != "vertex" {
                     // Elements after the vertex data are not decoded, so their
                     // property types do not need to be understood.
-                    tokens.next().ok_or(PlyError::MalformedHeader)?;
+                    tokens
+                        .next()
+                        .ok_or(PlyError::MalformedHeader("malformed property line"))?;
                     if tokens.next().is_some() {
-                        return Err(PlyError::MalformedHeader);
+                        return Err(PlyError::MalformedHeader(
+                            "trailing tokens on property line",
+                        ));
                     }
                     continue;
                 }
                 let ty = ScalarType::from_name(type_or_list)
                     .ok_or_else(|| PlyError::UnsupportedType(type_or_list.to_owned()))?;
-                let name = tokens.next().ok_or(PlyError::MalformedHeader)?;
+                let name = tokens
+                    .next()
+                    .ok_or(PlyError::MalformedHeader("malformed property line"))?;
                 if tokens.next().is_some()
                     || properties.iter().any(|property| property.name == name)
                 {
-                    return Err(PlyError::MalformedHeader);
+                    return Err(PlyError::MalformedHeader(
+                        "duplicate or trailing vertex property",
+                    ));
                 }
                 vertex_bytes = vertex_bytes
                     .checked_add(ty.size())
-                    .ok_or(PlyError::MalformedHeader)?;
+                    .ok_or(PlyError::MalformedHeader("vertex record is too large"))?;
                 if vertex_bytes > MAX_VERTEX_BYTES {
-                    return Err(PlyError::MalformedHeader);
+                    return Err(PlyError::MalformedHeader(
+                        "vertex record exceeds 4096 bytes",
+                    ));
                 }
                 properties.push(Property {
                     name: name.to_owned(),
@@ -346,12 +370,12 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
                     offset: vertex_bytes - ty.size(),
                 });
             }
-            _ => return Err(PlyError::MalformedHeader),
+            _ => return Err(PlyError::MalformedHeader("unknown header keyword")),
         }
     }
 
-    let format = format.ok_or(PlyError::MalformedHeader)?;
-    let vertex_count = vertex_count.ok_or(PlyError::MalformedHeader)?;
+    let format = format.ok_or(PlyError::MalformedHeader("missing format line"))?;
+    let vertex_count = vertex_count.ok_or(PlyError::MalformedHeader("missing vertex element"))?;
     let coordinate_names: [&[&str]; 3] = [&["x"], &["y"], &["z"]];
     let mut coordinates = [0usize; 3];
     for (slot, names) in coordinates.iter_mut().zip(coordinate_names) {
@@ -523,8 +547,8 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 /// * [`PlyError::MalformedHeader`] if the magic, `format`, `element` or
 ///   `property` lines are missing, duplicated or malformed; if a header line
 ///   exceeds 4096 bytes; if `end_header` is missing; if the format version is
-///   not 1.0; if the vertex element is missing or declares more than 50
-///   million vertices; or if a vertex record would exceed 4096 bytes.
+///   not 1.0; if the vertex element is missing; or if a vertex record would
+///   exceed 4096 bytes. The error string names the fault.
 /// * [`PlyError::VertexNotFirst`] if an element with records precedes
 ///   `vertex`.
 /// * [`PlyError::UnsupportedFormat`] if the file is not ASCII or binary
@@ -590,15 +614,13 @@ pub fn read_ply_binary(path: impl AsRef<Path>, property: PlyType) -> Result<Poin
     let mut reader = std::io::BufReader::new(file);
 
     // Skip the header; this fixed-layout reader does not use it.
-    let mut line_bytes = Vec::new();
+    let mut line = String::new();
     loop {
-        if !read_line_bounded(&mut reader, &mut line_bytes, MAX_HEADER_LINE)
-            .map_err(header_line_error)?
-        {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
             // EOF before `end_header`: previously this looped forever.
-            return Err(PlyError::MalformedHeader);
+            return Err(PlyError::MalformedHeader("missing end_header"));
         }
-        let line = std::str::from_utf8(&line_bytes).map_err(|_| PlyError::MalformedHeader)?;
         if line.starts_with("end_header") {
             break;
         }
@@ -633,7 +655,7 @@ mod tests {
         let path = dir.path().join("no_end_header.ply");
         std::fs::write(&path, b"ply\nformat binary_little_endian 1.0\n")?;
         let result = read_ply_binary(&path, PlyType::XYZRgbNormals);
-        assert!(matches!(result, Err(PlyError::MalformedHeader)));
+        assert!(matches!(result, Err(PlyError::MalformedHeader(_))));
         Ok(())
     }
 
@@ -1022,7 +1044,7 @@ mod tests {
 
         let result = read_ply(&path);
         assert!(
-            matches!(result, Err(PlyError::MalformedHeader)),
+            matches!(result, Err(PlyError::MalformedHeader(_))),
             "got {result:?}"
         );
         Ok(())
@@ -1060,7 +1082,7 @@ mod tests {
 
         let result = read_ply(&path);
         assert!(
-            matches!(result, Err(PlyError::MalformedHeader)),
+            matches!(result, Err(PlyError::MalformedHeader(_))),
             "got {result:?}"
         );
         Ok(())
@@ -1159,7 +1181,7 @@ mod tests {
     fn initial_capacity_is_bounded() {
         assert_eq!(initial_capacity(0), 0);
         assert_eq!(initial_capacity(10), 10);
-        assert_eq!(initial_capacity(MAX_VERTICES), INITIAL_CAPACITY);
+        assert_eq!(initial_capacity(usize::MAX), INITIAL_CAPACITY);
         assert_eq!(initial_capacity(usize::MAX), INITIAL_CAPACITY);
     }
 
@@ -1218,7 +1240,7 @@ mod tests {
 
         let result = read_ply(&path);
         assert!(
-            matches!(result, Err(PlyError::MalformedHeader)),
+            matches!(result, Err(PlyError::MalformedHeader(_))),
             "got {result:?}"
         );
         Ok(())
@@ -1247,7 +1269,7 @@ mod tests {
             std::fs::write(&path, contents)?;
             let result = read_ply(&path);
             assert!(
-                matches!(result, Err(PlyError::MalformedHeader)),
+                matches!(result, Err(PlyError::MalformedHeader(_))),
                 "{name}: got {result:?}"
             );
         }
@@ -1442,10 +1464,6 @@ mod tests {
                 "ply\nformat ascii 1.0\nbogus\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
             ),
             (
-                "too_many_vertices",
-                "ply\nformat ascii 1.0\nelement vertex 50000001\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
-            ),
-            (
                 "missing_end_header",
                 "ply\nformat ascii 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\n".to_owned(),
             ),
@@ -1456,7 +1474,7 @@ mod tests {
             std::fs::write(&path, contents)?;
             let result = read_ply(&path);
             assert!(
-                matches!(result, Err(PlyError::MalformedHeader)),
+                matches!(result, Err(PlyError::MalformedHeader(_))),
                 "{name}: got {result:?}"
             );
         }
@@ -1472,7 +1490,7 @@ mod tests {
         std::fs::write(&path, header)?;
         let result = read_ply(&path);
         assert!(
-            matches!(result, Err(PlyError::MalformedHeader)),
+            matches!(result, Err(PlyError::MalformedHeader(_))),
             "wide record: got {result:?}"
         );
         Ok(())

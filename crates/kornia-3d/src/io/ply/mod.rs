@@ -22,9 +22,9 @@ pub enum PlyError {
     #[error("Unsupported PLY property")]
     UnsupportedProperty,
 
-    /// The PLY header is incomplete, malformed, or has an over-long line.
-    #[error("Malformed PLY header")]
-    MalformedHeader,
+    /// The PLY header is incomplete or malformed; the string names the fault.
+    #[error("Malformed PLY header: {0}")]
+    MalformedHeader(&'static str),
 
     /// The vertex element is preceded by an element that has records.
     #[error("the PLY vertex element must not be preceded by an element with records")]
