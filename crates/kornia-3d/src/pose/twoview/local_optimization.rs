@@ -14,7 +14,7 @@ use rand::Rng;
 
 /// [`lo_plus_fundamental`] as the engine's local optimizer.
 ///
-/// [`crate::ransac::engine::LoOnNewBest`] runs it on every new best raw
+/// [`crate::ransac::engine::OnNewRawBest`] triggers it on every new best raw
 /// minimal model, so it keeps its scratch buffers across calls.
 #[derive(Default)]
 pub(super) struct LoPlusFundamental {

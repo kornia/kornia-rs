@@ -29,14 +29,17 @@
 //! replacement path, [`Incumbent::consider_keeping_mask`], exists only for two
 //! legacy final fits that keep their pre-refit mask.
 //!
-//! [`LoOnNewBest`] is the local-optimization stage of LO-RANSAC. It sets
-//! [`Schedule::TRACKS_RAW_BEST`], so the loop keeps the best *raw* score apart
-//! from the incumbent, which may be polished: a raw candidate is compared with
-//! the best raw score (and pruned against it), and one that beats it is the
-//! seed a [`LocalOptimizer`] polishes before the draw ends. The polished
-//! models are compared with the polished incumbent, and the adaptive cap
-//! tightens with the incumbent's support.
-//!
+//! Every preset runs the same [`Stages`]: a [`LoTrigger`] decides when local
+//! optimization runs and from which seed, a [`LocalOptimizer`] polishes the
+//! seed, a [`Degeneracy`] step repairs the incumbent after sampling, and a
+//! [`FinalFit`] refits it last. Each problem fills every slot; a step that is
+//! not implemented or not validated for it is a no-op. [`OnNewRawBest`] keeps
+//! the best raw score apart from the incumbent, which may be polished
+//! ([`Schedule::TRACKS_RAW_BEST`]): a raw candidate is ranked and pruned
+//! against the best raw score, and one that beats it seeds local
+//! optimization. The polished models are compared with the polished
+//! incumbent, and the adaptive cap tightens with the incumbent's support.
+
 //! Phase A of #1171 gave each public entry point *legacy* components that
 //! reproduce its previous loop exactly, including its RNG stream, tie rules
 //! and draw accounting. Deliberate behaviour changes land one at a time.
@@ -276,35 +279,37 @@ pub(crate) trait Schedule<P: Problem, Sc: Scorer<P>, T, R> {
     fn final_fit(&mut self, _stage: &mut StageContext<'_, P, Sc, T, R>) {}
 }
 
-/// Plain RANSAC: no local optimization and no final fit.
+/// Plain RANSAC with no stage hooks, for tests. Presets use [`Stages`].
+#[cfg(test)]
 pub(crate) struct NoSchedule;
 
+#[cfg(test)]
 impl<P: Problem, Sc: Scorer<P>, T, R> Schedule<P, Sc, T, R> for NoSchedule {}
 
-/// Polishes a raw seed model: the local optimization step of LO-RANSAC.
-///
-/// An optimizer starts from the seed and offers the models it derives to the
-/// incumbent through [`StageContext::offer_derived`] (or
-/// [`StageContext::consider_derived`]). A polished model therefore replaces
-/// the incumbent only if it beats the incumbent, and every replacement
-/// reaches the termination policy.
-pub(crate) trait LocalOptimizer<P: Problem, Sc: Scorer<P>, T, R> {
-    /// Polish `seed`, a raw minimal model that scored `seed_score`. The seed
-    /// has already been offered to `stage.best`, which therefore holds a
-    /// model at least as good.
-    fn optimize(
-        &mut self,
-        stage: &mut StageContext<'_, P, Sc, T, R>,
-        seed: &P::Model,
-        seed_score: Score<Sc::Objective>,
-    );
+/// When local optimization runs and from which seed: the "when" of
+/// LO-RANSAC, and the bound raw candidates are ranked against.
+pub(crate) trait LoTrigger<M, O> {
+    /// [`Schedule::TRACKS_RAW_BEST`] for a schedule with this trigger.
+    const TRACKS_RAW_BEST: bool;
+
+    /// A raw candidate beat the best raw score so far. Called only when
+    /// [`Self::TRACKS_RAW_BEST`] is set.
+    #[inline]
+    fn on_raw_best(&mut self, _model: &M, _score: &Score<O>) {}
+
+    /// A raw candidate became the incumbent.
+    #[inline]
+    fn on_raw_accept(&mut self) {}
+
+    /// After a draw: the seed to polish, if local optimization is due.
+    fn take_seed(&mut self, best: &Incumbent<M, O>) -> Option<(M, Score<O>)>;
 }
 
-/// Local optimization of every new best raw minimal model (LO-RANSAC).
+/// Local optimization of every new best raw minimal model.
 ///
 /// Raw and polished models are ranked apart ([`Schedule::TRACKS_RAW_BEST`]):
 /// a raw candidate that beats the best raw score so far becomes the seed,
-/// and `lo` polishes the draw's last seed once, after every candidate of the
+/// and the draw's last seed is polished once, after every candidate of the
 /// draw is scored and before the termination policy sees the draw. The
 /// polished models compete with the polished incumbent, so the adaptive cap
 /// tightens with the polished support, while a later raw candidate only has
@@ -316,63 +321,161 @@ pub(crate) trait LocalOptimizer<P: Problem, Sc: Scorer<P>, T, R> {
 /// Matas and Kittler (DAGM 2003), a raw model must instead beat the polished
 /// one.
 ///
-/// `inner` keeps its own hooks and runs after the optimizer on each draw.
-pub(crate) struct LoOnNewBest<L, M, O, S> {
-    lo: L,
-    inner: S,
+/// While nothing but raw candidates changes the incumbent during sampling,
+/// as with [`NoLocalOptimizer`], the best raw score is the incumbent's, so
+/// the run is the same as without raw-best tracking.
+pub(crate) struct OnNewRawBest<M, O> {
     /// The current draw's best raw model, if it beat every earlier raw one.
     seed: Option<(M, Score<O>)>,
 }
 
-impl<L, M, O, S> LoOnNewBest<L, M, O, S> {
-    /// Run `lo` on each new raw best, and `inner` as usual.
-    pub(crate) fn new(lo: L, inner: S) -> Self {
-        Self {
-            lo,
-            inner,
-            seed: None,
-        }
+impl<M, O> Default for OnNewRawBest<M, O> {
+    fn default() -> Self {
+        Self { seed: None }
     }
 }
 
-impl<P, Sc, T, R, L, S> Schedule<P, Sc, T, R> for LoOnNewBest<L, P::Model, Sc::Objective, S>
-where
-    P: Problem,
-    Sc: Scorer<P>,
-    L: LocalOptimizer<P, Sc, T, R>,
-    S: Schedule<P, Sc, T, R>,
-{
+impl<M: Clone, O: Objective> LoTrigger<M, O> for OnNewRawBest<M, O> {
     const TRACKS_RAW_BEST: bool = true;
 
     #[inline]
-    fn on_raw_best(&mut self, model: &P::Model, score: &Score<Sc::Objective>) {
+    fn on_raw_best(&mut self, model: &M, score: &Score<O>) {
+        // However many roots of a draw beat the raw best, the last of them
+        // is the draw's best.
         self.seed = Some((model.clone(), *score));
-        self.inner.on_raw_best(model, score);
+    }
+
+    #[inline]
+    fn take_seed(&mut self, _best: &Incumbent<M, O>) -> Option<(M, Score<O>)> {
+        self.seed.take()
+    }
+}
+
+/// Polishes a seed model: the local optimization step of LO-RANSAC.
+///
+/// An optimizer starts from the seed and offers the models it derives to the
+/// incumbent through [`StageContext::offer_derived`] (or
+/// [`StageContext::consider_derived`]). A polished model therefore replaces
+/// the incumbent only if it beats the incumbent, and every replacement
+/// reaches the termination policy.
+pub(crate) trait LocalOptimizer<P: Problem, Sc: Scorer<P>, T, R> {
+    /// Polish `seed`, which scored `seed_score`. The seed has already been
+    /// offered to `stage.best`, which therefore holds a model at least as
+    /// good.
+    fn optimize(
+        &mut self,
+        stage: &mut StageContext<'_, P, Sc, T, R>,
+        seed: &P::Model,
+        seed_score: Score<Sc::Objective>,
+    );
+}
+
+/// Local optimization that does nothing: for problems where it is not
+/// implemented or not validated yet.
+pub(crate) struct NoLocalOptimizer;
+
+impl<P: Problem, Sc: Scorer<P>, T, R> LocalOptimizer<P, Sc, T, R> for NoLocalOptimizer {
+    #[inline]
+    fn optimize(
+        &mut self,
+        _stage: &mut StageContext<'_, P, Sc, T, R>,
+        _seed: &P::Model,
+        _seed_score: Score<Sc::Objective>,
+    ) {
+    }
+}
+
+/// Degeneracy recovery of the incumbent, once after sampling (DEGENSAC for
+/// fundamental matrices).
+pub(crate) trait Degeneracy<P: Problem, Sc: Scorer<P>, T, R> {
+    /// Offer repaired models through [`StageContext::consider_derived`].
+    fn recover(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>);
+}
+
+/// Degeneracy recovery that does nothing: for problems where it is not
+/// implemented or not validated yet.
+pub(crate) struct NoDegeneracy;
+
+impl<P: Problem, Sc: Scorer<P>, T, R> Degeneracy<P, Sc, T, R> for NoDegeneracy {
+    #[inline]
+    fn recover(&mut self, _stage: &mut StageContext<'_, P, Sc, T, R>) {}
+}
+
+/// The final fit of the incumbent, last: non-minimal and non-linear refits.
+pub(crate) trait FinalFit<P: Problem, Sc: Scorer<P>, T, R> {
+    /// Refit `stage.best` and offer the result to it.
+    fn fit(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>);
+}
+
+/// A final fit that does nothing: for problems where it is not implemented
+/// or not validated yet.
+pub(crate) struct NoFinalFit;
+
+impl<P: Problem, Sc: Scorer<P>, T, R> FinalFit<P, Sc, T, R> for NoFinalFit {
+    #[inline]
+    fn fit(&mut self, _stage: &mut StageContext<'_, P, Sc, T, R>) {}
+}
+
+/// The stage structure every preset runs, the same for every problem.
+///
+/// ```text
+/// on each raw candidate     trigger.on_raw_best / on_raw_accept
+/// after each draw           if let Some(seed) = trigger.take_seed(): lo.optimize(seed)
+/// once after sampling       degeneracy.recover
+/// last                      final_fit.fit
+/// ```
+///
+/// A preset fills every slot. A step that is not implemented or not
+/// validated for its problem is a no-op ([`NoLocalOptimizer`],
+/// [`NoDegeneracy`], [`NoFinalFit`]), called at the same place with the same
+/// signature.
+pub(crate) struct Stages<Tr, L, D, F> {
+    /// When local optimization runs, and from which seed.
+    pub trigger: Tr,
+    /// What local optimization does.
+    pub lo: L,
+    /// Degeneracy recovery after sampling.
+    pub degeneracy: D,
+    /// The final fit.
+    pub final_fit: F,
+}
+
+impl<P, Sc, T, R, Tr, L, D, F> Schedule<P, Sc, T, R> for Stages<Tr, L, D, F>
+where
+    P: Problem,
+    Sc: Scorer<P>,
+    Tr: LoTrigger<P::Model, Sc::Objective>,
+    L: LocalOptimizer<P, Sc, T, R>,
+    D: Degeneracy<P, Sc, T, R>,
+    F: FinalFit<P, Sc, T, R>,
+{
+    const TRACKS_RAW_BEST: bool = Tr::TRACKS_RAW_BEST;
+
+    #[inline]
+    fn on_raw_best(&mut self, model: &P::Model, score: &Score<Sc::Objective>) {
+        self.trigger.on_raw_best(model, score);
     }
 
     #[inline]
     fn on_raw_accept(&mut self) {
-        self.inner.on_raw_accept();
+        self.trigger.on_raw_accept();
     }
 
     #[inline]
     fn after_draw(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
-        // Once per draw, however many of its roots beat the raw best: the
-        // last of them is the draw's best.
-        if let Some((seed, score)) = self.seed.take() {
+        if let Some((seed, score)) = self.trigger.take_seed(stage.best) {
             self.lo.optimize(stage, &seed, score);
         }
-        self.inner.after_draw(stage);
     }
 
     #[inline]
     fn after_sampling(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
-        self.inner.after_sampling(stage);
+        self.degeneracy.recover(stage);
     }
 
     #[inline]
     fn final_fit(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
-        self.inner.final_fit(stage);
+        self.final_fit.fit(stage);
     }
 }
 
@@ -1068,25 +1171,67 @@ mod tests {
         }
     }
 
-    /// Run `max` draws with `verifier`, LO by `lo`, and [`Recorder`] inside.
+    /// Counts its calls, as a degeneracy step or a final fit.
+    #[derive(Default)]
+    struct Calls(usize);
+
+    impl<R> Degeneracy<Values, Count, Budget, R> for Calls {
+        fn recover(&mut self, _stage: &mut StageContext<'_, Values, Count, Budget, R>) {
+            self.0 += 1;
+        }
+    }
+
+    impl<R> FinalFit<Values, Count, Budget, R> for Calls {
+        fn fit(&mut self, _stage: &mut StageContext<'_, Values, Count, Budget, R>) {
+            self.0 += 1;
+        }
+    }
+
+    /// Run `max` draws of `problem` with `verifier` and LO by `lo` on every
+    /// new raw best. Returns the incumbent, the termination record, the
+    /// optimizer, and how often the degeneracy step and the final fit ran.
+    fn run_lo_on<V: Verifier<Values, StdRng>>(
+        problem: &mut Values,
+        verifier: V,
+        lo: PolishTo,
+        max: usize,
+    ) -> (
+        Incumbent<f64, InlierCount>,
+        Budget,
+        PolishTo,
+        (usize, usize),
+    ) {
+        let stages = Stages {
+            trigger: OnNewRawBest::default(),
+            lo,
+            degeneracy: Calls::default(),
+            final_fit: Calls::default(),
+        };
+        let (_, best, budget, stages) = run_schedule(problem, verifier, stages, max);
+        let calls = (stages.degeneracy.0, stages.final_fit.0);
+        (best, budget, stages.lo, calls)
+    }
+
+    /// [`run_lo_on`] for a problem over `values`.
     fn run_lo<V: Verifier<Values, StdRng>>(
         values: Vec<f64>,
         verifier: V,
         lo: PolishTo,
         max: usize,
-    ) -> (Incumbent<f64, InlierCount>, Budget, PolishTo, Recorder) {
-        let schedule = LoOnNewBest::new(lo, Recorder::default());
-        let (_, best, budget, schedule) =
-            run_schedule(&mut Values::new(values), verifier, schedule, max);
-        let LoOnNewBest { lo, inner, .. } = schedule;
-        (best, budget, lo, inner)
+    ) -> (
+        Incumbent<f64, InlierCount>,
+        Budget,
+        PolishTo,
+        (usize, usize),
+    ) {
+        run_lo_on(&mut Values::new(values), verifier, lo, max)
     }
 
     #[test]
     fn lo_polishes_a_new_best_before_termination_sees_the_draw() {
         // No two values are within 0.5 of each other, so every raw model has
         // support 1; the polished 0.3 explains 0.0 and 0.6.
-        let (best, budget, lo, inner) = run_lo(
+        let (best, budget, lo, calls) = run_lo(
             vec![0.0, 0.6, 1.2, 5.0],
             NoVerifier,
             PolishTo {
@@ -1106,13 +1251,8 @@ mod tests {
         assert!(budget.draws_seen[1..]
             .iter()
             .all(|&(_, improved, support)| !improved && support == 2));
-        // The inner schedule kept all of its hooks.
-        assert_eq!(inner.log.iter().filter(|&&e| e == "accept").count(), 1);
-        assert_eq!(inner.log.iter().filter(|&&e| e == "draw").count(), 12);
-        assert_eq!(
-            inner.log[inner.log.len() - 2..],
-            ["after_sampling", "final_fit"]
-        );
+        // The degeneracy step and the final fit each ran once.
+        assert_eq!(calls, (1, 1));
     }
 
     #[test]
@@ -1173,13 +1313,7 @@ mod tests {
             model: 100.0,
             ..Default::default()
         };
-        let (_, _, _, schedule) = run_schedule(
-            &mut problem,
-            NoVerifier,
-            LoOnNewBest::new(lo, NoSchedule),
-            5,
-        );
-        let LoOnNewBest { lo, .. } = schedule;
+        let (_, _, lo, _) = run_lo_on(&mut problem, NoVerifier, lo, 5);
         assert_eq!(lo.seeds, [(20.3, 2, 2)]);
     }
 

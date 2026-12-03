@@ -38,9 +38,9 @@
 //! pessimistic prior cannot cause good hypotheses to be rejected.
 
 use super::engine::{
-    self, adaptive_max_iters, Components, GenericCap, Incumbent, MaxScore, NoVerifier,
-    OwnRngSampler, PointResidual, Problem, Schedule, Score, Scorer, SprtVerifier, StageContext,
-    Termination, Ties, Workspace,
+    self, adaptive_max_iters, Components, FinalFit, GenericCap, Incumbent, LoTrigger,
+    LocalOptimizer, MaxScore, NoDegeneracy, NoVerifier, Objective, OwnRngSampler, PointResidual,
+    Problem, Score, Scorer, SprtVerifier, StageContext, Stages, Termination, Ties, Workspace,
 };
 use crate::ransac::{
     Consensus, Estimator, RansacConfig, RansacResult, Sampler, ThresholdInlierResult,
@@ -170,12 +170,23 @@ where
         candidates: Vec::with_capacity(MAX_MINIMAL_MODELS),
     };
     let termination = GenericCap::new(cfg.max_iters, n, E::SAMPLE_SIZE, cfg.confidence);
-    let schedule = LegacyGeneric {
-        lo_every: cfg.lo_every,
-        accepted_since_lo: 0,
-        unchecked_accept: false,
-        inlier_samples: Vec::new(),
-        models: Vec::new(),
+    // The generic driver keeps its legacy `lo_every` trigger; it has no
+    // degeneracy recovery.
+    let schedule = Stages {
+        trigger: LegacyLoEvery {
+            lo_every: cfg.lo_every,
+            accepted_since_lo: 0,
+            unchecked_accept: false,
+        },
+        lo: RefitIncumbentInliers {
+            inlier_samples: Vec::new(),
+            models: Vec::new(),
+        },
+        degeneracy: NoDegeneracy,
+        final_fit: RefitFinalInliers {
+            inlier_samples: Vec::new(),
+            models: Vec::new(),
+        },
     };
     // Resolve the evaluation policy once. A valid SPRT config verifies raw
     // candidates and scores the residuals it computed; an invalid one falls
@@ -388,42 +399,68 @@ impl<C: Consensus> ConsensusScorer<'_, C> {
     }
 }
 
-/// The generic driver's schedule: LO-RANSAC every `lo_every` accepted raw
-/// candidates, then an inclusive non-minimal refit.
-struct LegacyGeneric<S, M> {
+/// The generic driver's local-optimization trigger: every `lo_every`
+/// accepted raw candidates, from the incumbent, with raw candidates ranked
+/// against the incumbent (the legacy `lo_every` semantics; 0 disables it).
+struct LegacyLoEvery {
     lo_every: u32,
     accepted_since_lo: u32,
     /// Whether a raw candidate was accepted since local optimization last
     /// found the incumbent without inliers. Until then the incumbent is
     /// unchanged, so the mask need not be scanned again.
     unchecked_accept: bool,
+}
+
+impl<M: Clone, O: Objective> LoTrigger<M, O> for LegacyLoEvery {
+    const TRACKS_RAW_BEST: bool = false;
+
+    #[inline]
+    fn on_raw_accept(&mut self) {
+        self.accepted_since_lo += 1;
+        self.unchecked_accept = true;
+    }
+
+    /// Due once `lo_every` raw candidates were accepted, and only on an
+    /// incumbent with inliers; otherwise it stays due.
+    #[inline]
+    fn take_seed(&mut self, best: &Incumbent<M, O>) -> Option<(M, Score<O>)> {
+        if self.lo_every == 0 || self.accepted_since_lo < self.lo_every || !self.unchecked_accept {
+            return None;
+        }
+        if !best.inliers.iter().any(|&b| b) {
+            // LO stays due and runs once an accepted model has inliers.
+            self.unchecked_accept = false;
+            return None;
+        }
+        self.accepted_since_lo = 0;
+        best.model.clone().map(|model| (model, best.score))
+    }
+}
+
+/// The generic driver's local optimization: a non-minimal refit on the
+/// incumbent's inliers, offered under [`Ties::Strict`]. Its trigger,
+/// [`LegacyLoEvery`], seeds it with the incumbent.
+struct RefitIncumbentInliers<S, M> {
     /// Refit scratch: the incumbent's inlier samples and the refit models.
     inlier_samples: Vec<S>,
     models: Vec<M>,
 }
 
-impl<S: Copy, M> LegacyGeneric<S, M> {
-    /// Refit on the incumbent's inliers and offer the polished models under
-    /// [`Ties::Strict`]. Split out of `after_draw`, which runs on every draw
-    /// and stays small enough to inline; this runs every `lo_every` accepts.
-    fn local_optimization<'a, E, Sc, T, R>(
+impl<'a, E, Sc, T, R> LocalOptimizer<EstimatorProblem<'a, E>, Sc, T, R>
+    for RefitIncumbentInliers<E::Sample, E::Model>
+where
+    E: Estimator,
+    E::Sample: Copy,
+    E::Model: Clone,
+    Sc: Scorer<EstimatorProblem<'a, E>>,
+    T: Termination,
+{
+    fn optimize(
         &mut self,
         stage: &mut StageContext<'_, EstimatorProblem<'a, E>, Sc, T, R>,
-    ) where
-        E: Estimator<Sample = S, Model = M>,
-        M: Clone,
-        Sc: Scorer<EstimatorProblem<'a, E>>,
-        T: Termination,
-    {
-        if !self.unchecked_accept {
-            return;
-        }
-        if !stage.best.inliers.iter().any(|&b| b) {
-            // LO stays due and runs once an accepted model has inliers.
-            self.unchecked_accept = false;
-            return;
-        }
-        self.accepted_since_lo = 0;
+        _seed: &E::Model,
+        _seed_score: Score<Sc::Objective>,
+    ) {
         if stage.problem.fit_nonminimal(
             &stage.best.inliers,
             &mut self.inlier_samples,
@@ -436,8 +473,16 @@ impl<S: Copy, M> LegacyGeneric<S, M> {
     }
 }
 
-impl<'a, E, Sc, T, R> Schedule<EstimatorProblem<'a, E>, Sc, T, R>
-    for LegacyGeneric<E::Sample, E::Model>
+/// The generic driver's final fit: a non-minimal refit on the final
+/// inliers, which wins ties.
+struct RefitFinalInliers<S, M> {
+    /// Refit scratch: the incumbent's inlier samples and the refit models.
+    inlier_samples: Vec<S>,
+    models: Vec<M>,
+}
+
+impl<'a, E, Sc, T, R> FinalFit<EstimatorProblem<'a, E>, Sc, T, R>
+    for RefitFinalInliers<E::Sample, E::Model>
 where
     E: Estimator,
     E::Sample: Copy,
@@ -445,23 +490,7 @@ where
     Sc: Scorer<EstimatorProblem<'a, E>>,
     T: Termination,
 {
-    #[inline]
-    fn on_raw_accept(&mut self) {
-        self.accepted_since_lo += 1;
-        self.unchecked_accept = true;
-    }
-
-    /// Every `lo_every` accepted hypotheses, refit on the incumbent's inliers
-    /// and offer the polished models. Runs after all roots of a draw.
-    #[inline]
-    fn after_draw(&mut self, stage: &mut StageContext<'_, EstimatorProblem<'a, E>, Sc, T, R>) {
-        if self.lo_every > 0 && self.accepted_since_lo >= self.lo_every {
-            self.local_optimization(stage);
-        }
-    }
-
-    /// Refit on the final inliers; the refit wins ties.
-    fn final_fit(&mut self, stage: &mut StageContext<'_, EstimatorProblem<'a, E>, Sc, T, R>) {
+    fn fit(&mut self, stage: &mut StageContext<'_, EstimatorProblem<'a, E>, Sc, T, R>) {
         if stage.best.model.is_none()
             || !stage.problem.fit_nonminimal(
                 &stage.best.inliers,

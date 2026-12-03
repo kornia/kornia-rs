@@ -13,9 +13,9 @@ use crate::pose::fundamental::fundamental_8point;
 use crate::pose::fundamental_7pt::fundamental_7point_oriented_into;
 use crate::pose::{essential_5pt, homography_4pt2d, homography_dlt};
 use crate::ransac::engine::{
-    self, Components, CountThenResidual, Incumbent, LoOnNewBest, NoSchedule, NoVerifier, Objective,
-    Problem, Schedule, Score, Scorer, StageContext, Termination, Ties, TwoViewCap, UniformDraw,
-    Workspace,
+    self, Components, CountThenResidual, Degeneracy, FinalFit, Incumbent, NoDegeneracy, NoFinalFit,
+    NoLocalOptimizer, NoVerifier, Objective, OnNewRawBest, Problem, Schedule, Score, Scorer,
+    StageContext, Stages, Termination, Ties, TwoViewCap, UniformDraw, Workspace,
 };
 use crate::ransac::is_valid_confidence;
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Points, Soa};
@@ -85,6 +85,21 @@ impl<'a> PointPairs<'a> {
     #[inline]
     pub(super) fn transfer(&self, h: &Mat3F64, thresh_sq: f64, mask: &mut [bool]) -> (usize, f64) {
         transfer::score_inclusive(&coeffs(h), self.soa(), thresh_sq, mask)
+    }
+}
+
+/// The stages of every two-view preset: local optimization by `lo` on each
+/// new best raw model, then `degeneracy` after sampling and `final_fit`.
+fn two_view_stages<L, D, F>(
+    lo: L,
+    degeneracy: D,
+    final_fit: F,
+) -> Stages<OnNewRawBest<Mat3F64, CountThenResidual>, L, D, F> {
+    Stages {
+        trigger: OnNewRawBest::default(),
+        lo,
+        degeneracy,
+        final_fit,
     }
 }
 
@@ -279,20 +294,22 @@ pub(super) fn fundamental_with_draws<const SAMPLE_SIZE: usize>(
     // Confidence applies to minimal samples, rather than individual roots.
     let termination = TwoViewCap::new(params.max_iterations, x1.len(), SAMPLE_SIZE, confidence);
     if !params.refit {
+        let stages = two_view_stages(NoLocalOptimizer, NoDegeneracy, NoFinalFit);
         return run_two_view(
             problem,
             SampsonScorer,
-            NoSchedule,
+            stages,
             termination,
             params.min_inliers,
             &mut rng,
         );
     }
-    let schedule = LoOnNewBest::new(
+    let schedule = two_view_stages(
         LoPlusFundamental::default(),
         DegensacRecovery {
             min_support: params.min_inliers,
         },
+        NoFinalFit,
     );
     run_two_view(
         problem,
@@ -433,18 +450,18 @@ impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for S
 
 /// DEGENSAC dominant-plane recovery, once after sampling, on a winner that
 /// passes the minimum-support gate. Local optimization already ran on every
-/// new best raw model during sampling ([`LoOnNewBest`]).
+/// new best raw model during sampling ([`OnNewRawBest`]).
 struct DegensacRecovery {
     min_support: usize,
 }
 
 impl<'a, const SAMPLE_SIZE: usize, Sc, T>
-    Schedule<FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, StdRng> for DegensacRecovery
+    Degeneracy<FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, StdRng> for DegensacRecovery
 where
     Sc: Scorer<FundamentalProblem<'a, SAMPLE_SIZE>, Objective = CountThenResidual>,
     T: Termination,
 {
-    fn after_sampling(
+    fn recover(
         &mut self,
         stage: &mut StageContext<'_, FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, StdRng>,
     ) {
@@ -526,10 +543,12 @@ pub fn ransac_essential_5pt(
     // The default confidence is 0.9999, matching fundamental estimation;
     // callers can override it through `RansacParams::confidence`.
     let termination = TwoViewCap::new(params.max_iterations, x1.len(), 5, confidence);
+    // Local optimization, degeneracy recovery and a final fit are not
+    // implemented for E yet.
     run_two_view(
         problem,
         EssentialSampsonScorer,
-        NoSchedule,
+        two_view_stages(NoLocalOptimizer, NoDegeneracy, NoFinalFit),
         termination,
         params.min_inliers,
         &mut rng,
@@ -701,10 +720,16 @@ pub fn ransac_homography(
     // w; stagnation shrinks fast at low w (where adaptive can't tighten).
     let termination = TwoViewCap::new(params.max_iterations, x1.len(), 4, confidence)
         .with_stagnation(HOMOGRAPHY_STAGNATION_LIMIT);
-    let schedule = HomographyRefit {
-        refit: params.refit,
-        min_support: params.min_inliers,
-    };
+    // Local optimization and degeneracy recovery are not implemented for H
+    // yet; with `refit`, the final fit is a DLT over the inliers.
+    let schedule = two_view_stages(
+        NoLocalOptimizer,
+        NoDegeneracy,
+        HomographyRefit {
+            refit: params.refit,
+            min_support: params.min_inliers,
+        },
+    );
     run_two_view(
         problem,
         TransferScorer,
@@ -799,7 +824,7 @@ struct HomographyRefit {
     min_support: usize,
 }
 
-impl<'a, Sc, T> Schedule<HomographyProblem<'a>, Sc, T, StdRng> for HomographyRefit
+impl<'a, Sc, T> FinalFit<HomographyProblem<'a>, Sc, T, StdRng> for HomographyRefit
 where
     Sc: Scorer<HomographyProblem<'a>, Objective = CountThenResidual>,
 {
@@ -811,7 +836,7 @@ where
     ///
     /// The refit is not rescored at the threshold: it keeps the pre-refit
     /// inlier mask and count (#1171 phase A preserves this stale mask).
-    fn final_fit(&mut self, stage: &mut StageContext<'_, HomographyProblem<'a>, Sc, T, StdRng>) {
+    fn fit(&mut self, stage: &mut StageContext<'_, HomographyProblem<'a>, Sc, T, StdRng>) {
         let best = &mut *stage.best;
         if !self.refit || !refit_allowed(best, self.min_support) || best.score.support < 4 {
             return;

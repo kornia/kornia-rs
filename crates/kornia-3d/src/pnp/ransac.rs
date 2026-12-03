@@ -5,8 +5,9 @@ use super::ops::{intrinsics_as_vectors, project_sq_error};
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
 use crate::ransac::engine::{
-    self, Components, Incumbent, InlierCount, NoVerifier, PointResidual, Problem, Schedule, Score,
-    Scorer, SprtVerifier, StageContext, Termination, Ties, UniformDraw, Workspace,
+    self, Components, FinalFit, Incumbent, InlierCount, NoDegeneracy, NoLocalOptimizer, NoVerifier,
+    OnNewRawBest, PointResidual, Problem, Score, Scorer, SprtVerifier, StageContext, Stages,
+    Termination, Ties, UniformDraw, Workspace,
 };
 use crate::ransac::is_valid_confidence;
 use crate::ransac::sprt::SPRTConfig;
@@ -352,10 +353,17 @@ pub fn solve_pnp_ransac(
         population: n,
         sample_size,
     };
-    let schedule = PnpRefit {
-        refine: params.refine,
-        min_support: min_correspondences,
-        refinement: Refinement::Skipped,
+    // Local optimization and degeneracy recovery are not implemented for PnP
+    // yet; the final fit is the non-minimal refit.
+    let schedule = Stages {
+        trigger: OnNewRawBest::default(),
+        lo: NoLocalOptimizer,
+        degeneracy: NoDegeneracy,
+        final_fit: PnpRefit {
+            refine: params.refine,
+            min_support: min_correspondences,
+            refinement: Refinement::Skipped,
+        },
     };
     let mut parts = Components {
         sampler: UniformDraw,
@@ -375,11 +383,11 @@ pub fn solve_pnp_ransac(
             let verifier = SprtVerifier::new(sprt, threshold_sq as f64, n, sample_size, 0);
             let mut parts = parts.with_verifier(verifier);
             engine::run(&mut problem, &mut parts, &mut best, &mut ws, &mut rng);
-            parts.schedule.refinement
+            parts.schedule.final_fit.refinement
         }
         None => {
             engine::run(&mut problem, &mut parts, &mut best, &mut ws, &mut rng);
-            parts.schedule.refinement
+            parts.schedule.final_fit.refinement
         }
     };
 
@@ -662,7 +670,7 @@ struct PnpRefit {
     refinement: Refinement,
 }
 
-impl<'a, T, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for PnpRefit {
+impl<'a, T, R> FinalFit<PnpProblem<'a>, ReprojectionScorer, T, R> for PnpRefit {
     /// Refit on all inliers. A minimal solver cannot do this — AP3P rejects
     /// any count other than 3 — so the non-minimal refit always uses EPnP,
     /// the standard minimal-kernel / non-minimal-refit split. LM refinement is
@@ -670,10 +678,7 @@ impl<'a, T, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for PnpRefit {
     /// in the small-object / long-range or near-planar regime where EPnP's PCA
     /// control points are ill-conditioned, and handing back a bare EPnP pose
     /// there would silently undo their choice of kernel.
-    fn final_fit(
-        &mut self,
-        stage: &mut StageContext<'_, PnpProblem<'a>, ReprojectionScorer, T, R>,
-    ) {
+    fn fit(&mut self, stage: &mut StageContext<'_, PnpProblem<'a>, ReprojectionScorer, T, R>) {
         if !self.refine || stage.best.score.support < self.min_support {
             return;
         }
