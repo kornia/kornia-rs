@@ -41,7 +41,7 @@ def test_image_resize_nearest_non_rgb_matches_reference():
 
 
 def test_resize_numpy_u8_returns_ndarray():
-    a = (np.arange(32 * 32 * 3, dtype=np.uint8)).reshape(32, 32, 3) % 255
+    a = (np.arange(32 * 32 * 3) % 256).astype(np.uint8).reshape(32, 32, 3)
     out = K.imgproc.resize(a, (16, 16), "bilinear")
     assert isinstance(out, np.ndarray)
     assert out.shape == (16, 16, 3)
