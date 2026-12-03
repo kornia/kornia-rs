@@ -435,11 +435,10 @@ fn bilinear_kernel(
 ) -> Result<&'static CudaKernel, String> {
     // Any oxide error (old GPU, stub PTX, failed load) means NVRTC; the
     // loader retries a failed load on the next call.
-    if let ResizeKernel::Auto = which {
-        if let Ok(k) = oxide::__private::kernel(stream, oxide::entry::RESIZE_BILINEAR_DOWNSCALE_3C)
-        {
-            return Ok(k);
-        }
+    if let ResizeKernel::Auto = which
+        && let Ok(k) = oxide::__private::kernel(stream, oxide::entry::RESIZE_BILINEAR_DOWNSCALE_3C)
+    {
+        return Ok(k);
     }
     BILINEAR_KERNEL
         .get_or_init(|| try_compile_with_l1(ctx, BILINEAR_SRC, "resize_bilinear_downscale_3c"))
@@ -453,10 +452,10 @@ fn nearest_kernel(
     stream: &Arc<CudaStream>,
     which: ResizeKernel,
 ) -> Result<&'static CudaKernel, String> {
-    if let ResizeKernel::Auto = which {
-        if let Ok(k) = oxide::__private::kernel(stream, oxide::entry::RESIZE_NEAREST_DOWNSCALE_3C) {
-            return Ok(k);
-        }
+    if let ResizeKernel::Auto = which
+        && let Ok(k) = oxide::__private::kernel(stream, oxide::entry::RESIZE_NEAREST_DOWNSCALE_3C)
+    {
+        return Ok(k);
     }
     NEAREST_KERNEL
         .get_or_init(|| try_compile_with_l1(ctx, NEAREST_SRC, "resize_nearest_downscale_3c"))
