@@ -157,7 +157,7 @@ Separate from the EXTERNAL gap. Current LIST output over/under-counts holes:
 After every phase, all of these must pass:
 
 - `cargo test --release -p kornia-imgproc --lib` — 182 unit tests (existing)
-- `cargo test --release -p kornia-imgproc --test contours_real_images` — 5 integration tests (existing — tighten thresholds at end of phase 4)
+- `cargo test --release -p kornia-imgproc --test contours_snapshots` — check OpenCV contour counts and snapshot digests
 - `cargo run --release --example synth_ext_count -p kornia-imgproc` — 14 synthetic shapes (existing)
 - `python3 crates/kornia-imgproc/examples/check_correctness.py` — coord-by-coord parity (currently 4/12; target 12/12 by end)
 
