@@ -262,9 +262,11 @@ fn pca_normal(neighbours: &[Vec3F64]) -> Vec3F64 {
             min_i = i;
         }
     }
-    // A degenerate neighbourhood has a zero covariance; a normalized zero
-    // vector is not finite, so fall back to a fixed axis.
-    let normal = cols[min_i].normalize();
+    finite_normal(cols[min_i].normalize())
+}
+
+/// Return `normal` when every component is finite, otherwise a fixed axis.
+fn finite_normal(normal: Vec3F64) -> Vec3F64 {
     if normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite() {
         normal
     } else {
@@ -316,6 +318,14 @@ mod tests {
         );
         // Unknown camera index falls back to black.
         assert_eq!(sample_color(&[frame], 7, Vec2F64::new(0.0, 0.0)), [0, 0, 0]);
+    }
+
+    #[test]
+    fn pca_normal_falls_back_to_a_finite_axis() {
+        assert_eq!(
+            finite_normal(Vec3F64::new(f64::NAN, 0.0, 0.0)),
+            Vec3F64::new(0.0, 0.0, 1.0)
+        );
     }
 
     #[test]

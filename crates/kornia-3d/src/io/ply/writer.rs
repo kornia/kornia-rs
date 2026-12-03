@@ -22,6 +22,7 @@ use std::path::Path;
 
 use super::PlyError;
 use crate::mesh::TriangleMesh;
+use crate::pointcloud::filter::attribute_length_mismatch;
 use crate::pointcloud::PointCloud;
 
 /// Writes a triangle mesh as a binary little-endian PLY file
@@ -219,7 +220,13 @@ pub fn write_ply_binary(path: impl AsRef<Path>, cloud: &PointCloud) -> Result<()
 fn write_ply(path: &Path, cloud: &PointCloud, format: Format) -> Result<(), PlyError> {
     // Validate before creating the file so a rejected cloud does not truncate
     // an existing export.
-    check_attribute_lengths(cloud)?;
+    if let Some(mismatch) = attribute_length_mismatch(cloud) {
+        return Err(PlyError::AttributeLengthMismatch {
+            attribute: mismatch.attribute,
+            len: mismatch.len,
+            expected: mismatch.expected,
+        });
+    }
     validate_finite(cloud)?;
 
     let mut writer = BufWriter::new(File::create(path)?);
@@ -229,30 +236,6 @@ fn write_ply(path: &Path, cloud: &PointCloud, format: Format) -> Result<(), PlyE
         Format::BinaryLittleEndian => write_binary_vertices(&mut writer, cloud)?,
     }
     writer.flush()?;
-    Ok(())
-}
-
-/// Check that colors and normals have one entry per point.
-fn check_attribute_lengths(cloud: &PointCloud) -> Result<(), PlyError> {
-    let expected = cloud.len();
-    if let Some(colors) = cloud.colors()
-        && colors.len() != expected
-    {
-        return Err(PlyError::AttributeLengthMismatch {
-            attribute: "colors",
-            len: colors.len(),
-            expected,
-        });
-    }
-    if let Some(normals) = cloud.normals()
-        && normals.len() != expected
-    {
-        return Err(PlyError::AttributeLengthMismatch {
-            attribute: "normals",
-            len: normals.len(),
-            expected,
-        });
-    }
     Ok(())
 }
 
@@ -614,8 +597,8 @@ mod tests {
                 }
                 let read_back = super::super::read_ply(&path)?;
                 assert_eq!(read_back.len(), cloud.len());
-                assert_eq!(read_back.colors().is_some(), cloud.colors().is_some());
-                assert_eq!(read_back.normals().is_some(), cloud.normals().is_some());
+                assert_eq!(read_back.colors(), cloud.colors());
+                assert_eq!(read_back.normals(), cloud.normals());
                 for (got, expected) in read_back.points().iter().zip(cloud.points()) {
                     for i in 0..3 {
                         assert!(
