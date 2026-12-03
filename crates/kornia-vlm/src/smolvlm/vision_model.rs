@@ -323,7 +323,6 @@ impl SmolVision {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
