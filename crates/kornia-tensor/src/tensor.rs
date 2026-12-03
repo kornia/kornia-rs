@@ -1424,6 +1424,8 @@ impl<T, const N: usize> Tensor<T, N> {
     ///   or the row-major output cannot be reserved. `try_reserve_exact` reports both
     ///   a byte-length overflow and an allocator failure, and `TryReserveError::kind`
     ///   is still unstable, so both come back as `ShapeOverflow`.
+    /// * [`TensorError::IndexOutOfBounds`] only if the offset walk disagrees with
+    ///   `check_layout`. That is a logic error in the walk, not a caller error.
     ///
     /// # Example
     ///
