@@ -675,11 +675,14 @@ mod neon {
         if w < 48 {
             return false;
         }
-        // SAFETY: every `sort_cols(off)` reads columns [off, off+16) of five
-        // clamp-mapped rows, so it is in bounds iff off + 16 <= w. The aligned
-        // loop reads off = x + 16 with x + 32 <= w; the tail block reads
-        // off = w-16 and w-18 (w >= 48); the gap block at xg = w-16-r
-        // (r = w % 16 >= 1) reads xg-2, xg, and xg+2 only when xg + 18 <= w.
+        // SAFETY: the caller (`par_c1`) passes the whole `w * h` source image
+        // and one `w`-wide output row. Every `sort_cols(off)` reads columns
+        // [off, off+16) of five clamp-mapped rows, so it is in bounds iff
+        // off + 16 <= w. The aligned loop reads off = x + 16 with x + 32 <= w;
+        // the tail block reads off = w-16 and w-18 (w >= 48); the gap block at
+        // xg = w-16-r (r = w % 16 >= 1) reads xg-2, xg, and xg+2 only when
+        // xg + 18 <= w. Stores write 16 columns at x, w-16 and xg, all
+        // ending at or before w.
         unsafe {
             let mut rows: [*const u8; 5] = [std::ptr::null(); 5];
             for (dy, row) in rows.iter_mut().enumerate() {
