@@ -15,10 +15,11 @@ reviews:
     allow_author_approval: false     # authors can't run @coderabbitai approve/resolve on their own PRs
     approve_on_skipped_review: false
     # enabled: false stops automatic approval only; anyone else could still run
-    # `@coderabbitai approve`. A disabled override with no teams/paths matches
-    # every PR and also withholds command approvals.
+    # `@coderabbitai approve`. A disabled override matching every path also
+    # withholds command approvals (an override must name teams or paths).
     overrides:
-      - enabled: false
+      - paths: ["**"]
+        enabled: false
   fail_commit_status: false          # a CodeRabbit error must not block merges
 
   # Flags likely spam / low-effort PRs from new contributors for maintainer triage.
