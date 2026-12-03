@@ -27,6 +27,7 @@ EXCLUDED_FEATURES = frozenset({"default", "gstreamer", "turbojpeg", "v4l", "open
 
 
 def _git(args: Sequence[str], root: Path = ROOT, check: bool = True):
+    """Run a git subcommand in `root` and return the completed process."""
     return subprocess.run(["git", *args], cwd=root, check=check, capture_output=True, text=True)
 
 
@@ -62,20 +63,26 @@ def touched_publishable_crates(paths: set[str], publish_order: list[str]) -> lis
 
 def discover_crate_features(
     crate: str, baseline_rev: str | None = None, root: Path = ROOT,
-) -> tuple[list[str], list[str]]:
-    """Return `(shared_features, current_only_features)` for `crate`."""
+) -> tuple[list[str], list[str], list[str]]:
+    """Return `(shared_features, current_only_features, removed_features)` for `crate`."""
     def parse(text: str) -> list[str]:
+        """Return sorted non-excluded feature names from Cargo.toml text."""
         feats = tomllib.loads(text).get("features", {})
         return sorted(f for f in feats if f not in EXCLUDED_FEATURES)
 
     current = parse((root / "crates" / crate / "Cargo.toml").read_text("utf-8"))
-    if baseline_rev is None or not current:
-        return current, []
+    if baseline_rev is None:
+        return current, [], []
     res = _git(["show", f"{baseline_rev}:crates/{crate}/Cargo.toml"], root, check=False)
     if res.returncode != 0:
-        return current, []
-    base = set(parse(res.stdout))
-    return [f for f in current if f in base], [f for f in current if f not in base]
+        return current, [], []
+    base = parse(res.stdout)
+    base_set, cur_set = set(base), set(current)
+    return (
+        [f for f in current if f in base_set],
+        [f for f in current if f not in base_set],
+        [f for f in base if f not in cur_set],
+    )
 
 
 def has_breaking_fragment(paths: set[str], pr_number: int | None, root: Path = ROOT) -> bool:
@@ -141,7 +148,7 @@ def run_semver_checks(
     """Discover touched publishable crates, run `cargo semver-checks`, and gate the result."""
     publish_order = parse_publish_order(release_script)
     baseline_rev = _git(["merge-base", base_ref, "HEAD"], root).stdout.strip()
-    diff_out = _git(["diff", "--name-only", f"{baseline_rev}...HEAD"], root).stdout
+    diff_out = _git(["diff", "--no-renames", "--name-only", f"{baseline_rev}...HEAD"], root).stdout
     paths = {line.replace("\\", "/") for line in diff_out.splitlines() if line.strip()}
     if crates_override is not None:
         unknown = [c for c in crates_override if c not in publish_order]
@@ -151,7 +158,7 @@ def run_semver_checks(
     else:
         target_crates = touched_publishable_crates(paths, publish_order)
 
-    commands: list[tuple[str, list[str]]] = []
+    commands: list[tuple[str, list[str], list[str]]] = []
     for crate in target_crates:
         rev_path = f"{baseline_rev}:crates/{crate}/Cargo.toml"
         if _git(["cat-file", "-e", rev_path], root, False).returncode != 0:
@@ -159,27 +166,31 @@ def run_semver_checks(
         elif not (root / "crates" / crate / "Cargo.toml").is_file():
             print(f"Skipping {crate}: crates/{crate}/Cargo.toml missing in HEAD.")
         else:
-            shared, cur_only = discover_crate_features(crate, baseline_rev, root)
-            commands.append((crate, build_semver_command(crate, baseline_rev, shared, cur_only)))
+            shared, cur_only, removed = discover_crate_features(crate, baseline_rev, root)
+            commands.append((crate, build_semver_command(crate, baseline_rev, shared, cur_only), removed))
     if not commands or dry_run:
         if not commands:
             print("No existing publishable crates to check; skipping cargo-semver-checks.")
-        for _, cmd in commands:
+        for _, cmd, _ in commands:
             print("DRY RUN:", " ".join(cmd))
         return 0
     has_frag = breaking_fragment_present or has_breaking_fragment(paths, pr_number, root)
     results: dict[str, int] = {}
-    for crate, cmd in commands:
+    for crate, cmd, removed in commands:
         print(f"==> Running: {' '.join(cmd)}", flush=True)
         try:
-            results[crate] = subprocess.run(cmd, cwd=root).returncode
+            rc = subprocess.run(cmd, cwd=root).returncode
         except FileNotFoundError:
             print("::error::`cargo` not found on PATH; install Rust/Cargo.", file=sys.stderr)
-            results[crate] = 127
+            rc = 127
+        if removed:
+            print(f"SemVer break in {crate}: removed Cargo feature(s): {', '.join(removed)}", file=sys.stderr)
+        results[crate] = 100 if (removed and rc == 0) else rc
     return evaluate_results(results, breaking_fragment=has_frag, pr_number=pr_number)
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse CLI arguments and run SemVer checks."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--base-ref", default="origin/main")
     ap.add_argument("--pr-number", type=int, default=None)

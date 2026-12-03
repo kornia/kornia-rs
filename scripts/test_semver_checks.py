@@ -108,14 +108,16 @@ class TestSemverChecks(unittest.TestCase):
                 if sub == "merge-base":
                     return subprocess.CompletedProcess(cmd, 0, "deadbeef12345678\n", "")
                 if sub == "diff":
+                    self.assertIn("--no-renames", cmd)
                     return subprocess.CompletedProcess(cmd, 0, self._diff_text, "")
                 if sub == "cat-file":
                     return subprocess.CompletedProcess(cmd, int("kornia-new" in cmd[3]), "", "")
                 if sub == "show":
-                    return subprocess.CompletedProcess(cmd, 0, "[features]\ncuda = []\n", "")
+                    return subprocess.CompletedProcess(cmd, 0, self._base_toml, "")
                 cmds.append(cmd)
-                return subprocess.CompletedProcess(cmd, 100, "", "")
+                return subprocess.CompletedProcess(cmd, self._cargo_rc, "", "")
 
+            self._base_toml, self._cargo_rc = "[features]\ncuda = []\n", 100
             buf = io.StringIO()
             kw = dict(base_ref="origin/main", root=root,
                       release_script=root / "scripts" / "release_rust.sh")
@@ -141,6 +143,18 @@ class TestSemverChecks(unittest.TestCase):
                 self.assertEqual((rc2, ran_rc2, rc3, rc4, cmds), (0, 1, 0, 0, []))
                 with self.assertRaises(ValueError):
                     semver_checks.run_semver_checks(crates_override=["kornia-vlm"], **kw)
+                self._base_toml, self._cargo_rc = "[features]\ndefault = []\ncuda = []\nserde = []\n", 0
+                self._diff_text = "crates/kornia-algebra/Cargo.toml\n"
+                rc5 = semver_checks.run_semver_checks(pr_number=99, **kw)
+                self.assertIn("removed Cargo feature(s): serde\n", buf.getvalue())
+                self._diff_text = "crates/kornia-algebra/Cargo.toml\nchangelog.d/55.breaking.md\n"
+                rc6 = semver_checks.run_semver_checks(pr_number=55, **kw)
+                self.assertEqual((rc5, rc6), (1, 0))
+                (root / "crates" / "kornia-algebra" / "Cargo.toml").write_text('[package]\nname = "a"\n', "utf-8")
+                self.assertEqual(
+                    semver_checks.discover_crate_features("kornia-algebra", "deadbeef", root),
+                    ([], [], ["cuda", "serde"]),
+                )
 
 
 if __name__ == "__main__":
