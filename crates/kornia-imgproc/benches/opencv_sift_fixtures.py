@@ -29,6 +29,7 @@ CROP_X, CROP_Y, CROP_W, CROP_H = 80, 176, 96, 72
 
 
 def main() -> None:
+    """Write `tests/data/sift_opencv.bin` under the kornia-rs root given as `sys.argv[1]`."""
     root = Path(sys.argv[1])
     frame = cv2.imread(str(root / "tests" / "data" / "mh01_frame1.png"), cv2.IMREAD_GRAYSCALE)
     img = np.ascontiguousarray(frame[CROP_Y : CROP_Y + CROP_H, CROP_X : CROP_X + CROP_W])

@@ -21,13 +21,14 @@ const ANGLE_TOL_DEG: f32 = 0.1;
 const SCALAR_REL_TOL: f32 = 1e-3;
 /// L2 distance between matched descriptors, relative to the reference's norm.
 /// One quantisation level on one bin is about 2e-3; on aarch64 three of the
-/// 106 descriptors differ by that much and the rest are equal.
+/// 106 descriptors differ by that much and the rest are equal. It is too loose
+/// to see a lost rounding (at most 0.5 per bin, about 1.1%), so every value is
+/// also held to OpenCV's representation: a whole number in `0..=255`.
 const DESC_REL_TOL: f32 = 0.02;
-/// Reference keypoints allowed to go unmatched, and the most the keypoint count
-/// may differ from the reference's 106. On aarch64 both are 0; raising the
-/// contrast threshold from 0.04 to 0.045 loses 3 keypoints.
+/// Keypoints allowed to go unmatched on each side: reference keypoints with no
+/// match, and returned keypoints that match none. On aarch64 both are 0;
+/// raising the contrast threshold from 0.04 to 0.045 loses 3 keypoints.
 const MAX_UNMATCHED: usize = 2;
-const MAX_COUNT_DIFF: usize = 2;
 
 /// The crop and OpenCV's keypoints and descriptors for it.
 pub(crate) struct OpencvSift {
@@ -95,13 +96,18 @@ pub(crate) fn assert_close(got: &[SiftKeypoint], got_desc: &[f32], want: &Opencv
         got.len() * DESCR_LEN,
         "{label}: descriptor rows"
     );
-    let n_ref = want.keypoints.len();
-    assert!(
-        got.len().abs_diff(n_ref) <= MAX_COUNT_DIFF,
-        "{label}: {} keypoints against OpenCV's {n_ref}",
-        got.len()
-    );
+    if let Some(i) = got_desc
+        .iter()
+        .position(|v| v.fract() != 0.0 || !(0.0..=255.0).contains(v))
+    {
+        panic!(
+            "{label}: keypoint {} descriptor value {} is not a whole number in 0..=255",
+            i / DESCR_LEN,
+            got_desc[i]
+        );
+    }
 
+    let n_ref = want.keypoints.len();
     let mut used = vec![false; got.len()];
     let (mut matched, mut worst_desc) = (0usize, 0.0f32);
     for (i, r) in want.keypoints.iter().enumerate() {
@@ -164,4 +170,51 @@ pub(crate) fn assert_close(got: &[SiftKeypoint], got_desc: &[f32], want: &Opencv
         n_ref - matched <= MAX_UNMATCHED,
         "{label}: only {matched} of OpenCV's {n_ref} keypoints matched"
     );
+    assert!(
+        got.len() - matched <= MAX_UNMATCHED,
+        "{label}: {} of {} keypoints match none of OpenCV's",
+        got.len() - matched,
+        got.len()
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// OpenCV's own result passes: the baseline the changes below break.
+    #[test]
+    fn reference_passes() {
+        let want = load();
+        assert_close(&want.keypoints, &want.descriptors, &want, "reference");
+    }
+
+    /// Descriptors that lost their rounding: 0.25 per bin is about 0.6% of the
+    /// norm, inside `DESC_REL_TOL`, so only the representation check sees it.
+    #[test]
+    #[should_panic(expected = "is not a whole number in 0..=255")]
+    fn rejects_unrounded_descriptors() {
+        let want = load();
+        let desc: Vec<f32> = want.descriptors.iter().map(|v| v + 0.25).collect();
+        assert_close(&want.keypoints, &desc, &want, "unrounded");
+    }
+
+    /// Two keypoints dropped and four spurious ones added: the count is off by
+    /// two and 104 of the reference's keypoints match, so only the check on
+    /// returned keypoints that match none sees it.
+    #[test]
+    #[should_panic(expected = "4 of 108 keypoints match none of OpenCV's")]
+    fn rejects_spurious_keypoints() {
+        let want = load();
+        let mut keypoints = want.keypoints[2..].to_vec();
+        let mut desc = want.descriptors[2 * DESCR_LEN..].to_vec();
+        for i in 0..4 {
+            keypoints.push(SiftKeypoint {
+                x: -10.0 - i as f32,
+                ..want.keypoints[0]
+            });
+            desc.extend_from_slice(&want.descriptors[..DESCR_LEN]);
+        }
+        assert_close(&keypoints, &desc, &want, "spurious");
+    }
 }

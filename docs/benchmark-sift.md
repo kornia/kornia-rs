@@ -526,7 +526,9 @@ blocking `cuMemcpyDtoHAsync` calls per frame were found.
 CI holds both backends to OpenCV within tolerances, not bit for bit:
 `features/sift/opencv_fixture.rs` checks a pipeline's keypoints and descriptors
 against `cv2.SIFT` on the 96x72 crop in `tests/data/sift_opencv.bin`, which
-`crates/kornia-imgproc/benches/opencv_sift_fixtures.py` regenerates. The CPU
+`crates/kornia-imgproc/benches/opencv_sift_fixtures.py` regenerates. It also
+checks that every descriptor value is a whole number in `0..=255`, as OpenCV's
+are. The CPU
 (`features::sift::pipeline::tests::matches_opencv_within_tolerance`) and CUDA
 (`cuda::sift::plan::tests::matches_opencv_within_tolerance`, gpu-sim) pipelines
 run it. On aarch64 every keypoint matches within 2e-4 px and the descriptors
