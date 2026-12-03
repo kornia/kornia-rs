@@ -101,8 +101,8 @@ def test_from_numpy_broadcast_array():
 def test_from_numpy_negative_and_broadcast_channel_strides():
     """Test negative, zero-stride broadcast, and channel-outer strides across gather paths.
 
-    - ``[:, :, ::-1]`` (`strides[2] == -1`, `C == 3`) hits the reversed 3-channel loop.
-    - Broadcast (`strides[2] == 0`) and ``CHW -> HWC`` transpose hit the general aligned loop.
+    All three `C == 3` cases (`[:, :, ::-1]`, `strides[2] == 0` broadcast, and
+    ``CHW -> HWC`` transpose) route through `gather_fixed_channels::<T, 3>`.
     """
     raw = np.arange(12 * 16 * 3, dtype=np.uint8).reshape(12, 16, 3)
     bgr = raw[:, :, ::-1]
@@ -149,6 +149,7 @@ def test_from_numpy_strided_single_gather_bypasses_ascontiguousarray(monkeypatch
     c2 = np.arange(8 * 12 * 2, dtype=np.uint8).reshape(8, 12, 2)
     rgb = np.arange(8 * 12 * 3, dtype=np.uint8).reshape(8, 12, 3)
     rgba = np.arange(8 * 12 * 4, dtype=np.uint8).reshape(8, 12, 4)
+    c5 = np.arange(8 * 12 * 5, dtype=np.uint8).reshape(8, 12, 5)
     chw3 = np.arange(3 * 8 * 12, dtype=np.uint8).reshape(3, 8, 12)
 
     aligned_cases = [
@@ -157,6 +158,7 @@ def test_from_numpy_strided_single_gather_bypasses_ascontiguousarray(monkeypatch
         (c2[:, ::2, :], np.ascontiguousarray(c2[:, ::2, :])),
         (rgb[:, :, ::-1], np.ascontiguousarray(rgb[:, :, ::-1])),
         (rgba[:, ::2, :], np.ascontiguousarray(rgba[:, ::2, :])),
+        (c5[:, ::2, ::-1], np.ascontiguousarray(c5[:, ::2, ::-1])),
         (chw3.transpose(1, 2, 0), np.ascontiguousarray(chw3.transpose(1, 2, 0))),
     ]
 
@@ -201,10 +203,11 @@ def test_from_numpy_strided_single_gather_bypasses_ascontiguousarray(monkeypatch
         "c4_chw",
         "c2_col_slice",
         "c2_rev",
+        "c5_general",
     ],
 )
 def test_from_numpy_gather_branches_wider_dtypes(dtype, branch_case):
-    """Exercise every strided gather branch across 1ch/2ch/3ch/4ch and wider dtypes."""
+    """Exercise every strided gather branch across 1ch/2ch/3ch/4ch/5ch and wider dtypes."""
     def make_arr(shape):
         n = int(np.prod(shape))
         if np.issubdtype(dtype, np.floating):
@@ -216,6 +219,7 @@ def test_from_numpy_gather_branches_wider_dtypes(dtype, branch_case):
     c2 = make_arr((8, 12, 2))
     rgb = make_arr((8, 12, 3))
     rgba = make_arr((8, 12, 4))
+    c5 = make_arr((8, 12, 5))
     chw2 = make_arr((2, 8, 12))
     chw3 = make_arr((3, 8, 12))
     chw4 = make_arr((4, 8, 12))
@@ -238,6 +242,7 @@ def test_from_numpy_gather_branches_wider_dtypes(dtype, branch_case):
         "c4_chw": (chw4.transpose(1, 2, 0), (8, 12, 4)),
         "c2_col_slice": (c2[:, ::2, :], (8, 6, 2)),
         "c2_rev": (chw2.transpose(1, 2, 0)[:, :, ::-1], (8, 12, 2)),
+        "c5_general": (c5[:, ::2, ::-1], (8, 6, 5)),
     }
     view, expected_shape = cases[branch_case]
     expected = np.ascontiguousarray(view).reshape(expected_shape)
