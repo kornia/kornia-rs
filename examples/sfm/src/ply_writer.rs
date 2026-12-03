@@ -231,6 +231,12 @@ fn pca_normals_axis(points: &[Vec3F64]) -> Vec<Vec3F64> {
 /// vectors; the right singular vector of the smallest singular value is the
 /// plane normal. Uses kornia-algebra's SVD instead of a local Jacobi solver.
 fn pca_normal(neighbours: &[Vec3F64]) -> Vec3F64 {
+    if neighbours
+        .iter()
+        .any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite())
+    {
+        return Vec3F64::new(0.0, 0.0, 1.0);
+    }
     let m = mean(neighbours);
     let mut cov = [[0.0f64; 3]; 3];
     for p in neighbours {
@@ -262,16 +268,7 @@ fn pca_normal(neighbours: &[Vec3F64]) -> Vec3F64 {
             min_i = i;
         }
     }
-    finite_normal(cols[min_i].normalize())
-}
-
-/// Return `normal` when every component is finite, otherwise a fixed axis.
-fn finite_normal(normal: Vec3F64) -> Vec3F64 {
-    if normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite() {
-        normal
-    } else {
-        Vec3F64::new(0.0, 0.0, 1.0)
-    }
+    cols[min_i].normalize()
 }
 
 fn mean(pts: &[Vec3F64]) -> Vec3F64 {
@@ -321,11 +318,12 @@ mod tests {
     }
 
     #[test]
-    fn pca_normal_falls_back_to_a_finite_axis() {
-        assert_eq!(
-            finite_normal(Vec3F64::new(f64::NAN, 0.0, 0.0)),
-            Vec3F64::new(0.0, 0.0, 1.0)
-        );
+    fn pca_normal_returns_a_finite_axis_for_non_finite_input() {
+        let normal = pca_normal(&[
+            Vec3F64::new(f64::NAN, 0.0, 0.0),
+            Vec3F64::new(1.0, 0.0, 0.0),
+        ]);
+        assert_eq!(normal, Vec3F64::new(0.0, 0.0, 1.0));
     }
 
     #[test]
