@@ -525,16 +525,17 @@ blocking `cuMemcpyDtoHAsync` calls per frame were found.
 
 CI holds both backends to OpenCV within tolerances, not bit for bit:
 `features/sift/opencv_fixture.rs` checks a pipeline's keypoints and descriptors
-against `cv2.SIFT` on the 96x72 crop in `tests/data/sift_opencv.bin`, which
+against `cv2.SIFT` on the 97x73 crop in `tests/data/sift_opencv.bin`, which
 `crates/kornia-imgproc/benches/opencv_sift_fixtures.py` regenerates. It also
 checks that every descriptor value is a whole number in `0..=255`, as OpenCV's
-are. The CPU
-(`features::sift::pipeline::tests::matches_opencv_within_tolerance`) and CUDA
-(`cuda::sift::plan::tests::matches_opencv_within_tolerance`, gpu-sim) pipelines
-run it. On aarch64 every keypoint matches within 2e-4 px and the descriptors
-within one quantisation level; the tolerances leave room for x86, where
-`magnitude` takes a real square root, and for float atomics in the CUDA
-descriptor kernel. A failure there is still a bug to root-cause.
+are. The CPU (`features::sift::pipeline::tests::matches_opencv_within_tolerance`)
+and CUDA (`cuda::sift::plan::tests::matches_opencv_within_tolerance`, on
+`ci:gpu-sim` runs) pipelines run it, and each run writes its worst margins to
+stderr, so the CI logs show them. On aarch64 every keypoint matches within
+1.2e-4 px and the descriptors within one quantisation level; the tolerances
+leave room for x86, where `magnitude` takes a real square root, and for float
+atomics in the CUDA descriptor kernel. A failure there is still a bug to
+root-cause.
 
 The bitwise oracle the kernels were developed against (dumps of OpenCV's own
 internals on Linux aarch64) is not in the repository and no test reads it.

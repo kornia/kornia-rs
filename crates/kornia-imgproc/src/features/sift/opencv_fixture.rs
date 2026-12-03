@@ -2,29 +2,35 @@
 //! held to against it.
 //!
 //! `tests/data/sift_opencv.bin` is written by `benches/opencv_sift_fixtures.py`:
-//! `cv2.SIFT_create().detectAndCompute` with its defaults on a 96x72 crop of
-//! `mh01_frame1.png`, which the file also stores. The comparison uses
-//! tolerances, not bit equality: OpenCV's own keypoints move by a few ULP
-//! between builds and platforms (compiler contraction, math backends), and off
-//! aarch64 `magnitude` takes a real square root where OpenCV's aarch64 build
-//! uses estimate instructions.
+//! `cv2.SIFT_create().detectAndCompute` with its defaults on a 97x73 crop of
+//! `mh01_frame1.png`, which the file also stores. Both sides are odd, so the
+//! halving into octave 1 truncates (97x73 to 48x36), and 10 keypoints lie in
+//! octaves 1 and 2: a pipeline that rounds the halving up fails the check.
+//!
+//! The comparison uses tolerances, not bit equality: OpenCV's own keypoints
+//! move by a few ULP between builds and platforms (compiler contraction, math
+//! backends), and off aarch64 `magnitude` takes a real square root where
+//! OpenCV's aarch64 build uses estimate instructions.
+
+use std::io::Write;
 
 use super::{SiftKeypoint, DESCR_LEN};
 
 /// A keypoint matches when its octave and layer equal the reference's and its
 /// position and angle are this close. On aarch64 the pipeline is within
-/// 2e-4 px and 2e-4 degrees of OpenCV 5.1.
+/// 1.2e-4 px and 1.2e-4 degrees of OpenCV 5.0.
 const POS_TOL_PX: f32 = 0.01;
 const ANGLE_TOL_DEG: f32 = 0.1;
 /// Relative size and response error allowed on a matched keypoint (measured:
-/// below 4e-5).
+/// below 2e-5).
 const SCALAR_REL_TOL: f32 = 1e-3;
 /// L2 distance between matched descriptors, relative to the reference's norm.
-/// One quantisation level on one bin is about 2e-3; on aarch64 three of the
-/// 106 descriptors differ by that much and the rest are equal. It is too loose
-/// to see a lost rounding (at most 0.5 per bin, about 1.1%), so every value is
-/// also held to OpenCV's representation: a whole number in `0..=255`.
-const DESC_REL_TOL: f32 = 0.02;
+/// One quantisation level on one bin is about 2e-3, the worst on aarch64; this
+/// is five, and a 1% scale error (`INT_DESCR_FCTR` 512 -> 507) fails it. It
+/// is too loose to see a lost rounding (at most 0.5 per bin, about 1.1%), so
+/// every value is also held to OpenCV's representation: a whole number in
+/// `0..=255`.
+const DESC_REL_TOL: f32 = 0.01;
 /// Keypoints allowed to go unmatched on each side: reference keypoints with no
 /// match, and returned keypoints that match none. On aarch64 both are 0;
 /// raising the contrast threshold from 0.04 to 0.045 loses 3 keypoints.
@@ -101,7 +107,7 @@ pub(crate) fn assert_close(got: &[SiftKeypoint], got_desc: &[f32], want: &Opencv
         .position(|v| v.fract() != 0.0 || !(0.0..=255.0).contains(v))
     {
         panic!(
-            "{label}: keypoint {} descriptor value {} is not a whole number in 0..=255",
+            "{label}: returned keypoint {} has descriptor value {}, not a whole number in 0..=255",
             i / DESCR_LEN,
             got_desc[i]
         );
@@ -109,7 +115,11 @@ pub(crate) fn assert_close(got: &[SiftKeypoint], got_desc: &[f32], want: &Opencv
 
     let n_ref = want.keypoints.len();
     let mut used = vec![false; got.len()];
-    let (mut matched, mut worst_desc) = (0usize, 0.0f32);
+    let mut matched = 0usize;
+    // Worst position (px), angle (degrees), relative size or response, and
+    // relative descriptor distance over the matched keypoints.
+    let (mut worst_pos, mut worst_angle, mut worst_scalar, mut worst_desc) =
+        (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for (i, r) in want.keypoints.iter().enumerate() {
         // Octave and layer; the packed sub-layer offset above them moves with
         // the refinement's last bits.
@@ -132,20 +142,23 @@ pub(crate) fn assert_close(got: &[SiftKeypoint], got_desc: &[f32], want: &Opencv
         };
         used[j] = true;
         matched += 1;
+        worst_pos = worst_pos.max((g.x - r.x).hypot(g.y - r.y));
+        worst_angle = worst_angle.max(angle_diff(g.angle, r.angle));
 
         let rel = |a: f32, b: f32| (a - b).abs() / b.abs();
         assert!(
             rel(g.size, r.size) <= SCALAR_REL_TOL,
-            "{label}: keypoint {i} size {} against {}",
+            "{label}: OpenCV keypoint {i} size {} against {}",
             g.size,
             r.size
         );
         assert!(
             rel(g.response, r.response) <= SCALAR_REL_TOL,
-            "{label}: keypoint {i} response {} against {}",
+            "{label}: OpenCV keypoint {i} response {} against {}",
             g.response,
             r.response
         );
+        worst_scalar = worst_scalar.max(rel(g.size, r.size).max(rel(g.response, r.response)));
         let gd = &got_desc[j * DESCR_LEN..(j + 1) * DESCR_LEN];
         let rd = &want.descriptors[i * DESCR_LEN..(i + 1) * DESCR_LEN];
         let dist = gd
@@ -158,12 +171,17 @@ pub(crate) fn assert_close(got: &[SiftKeypoint], got_desc: &[f32], want: &Opencv
         let desc_rel = dist / norm;
         assert!(
             desc_rel <= DESC_REL_TOL,
-            "{label}: keypoint {i} descriptor is {desc_rel} (relative L2) from OpenCV's"
+            "{label}: OpenCV keypoint {i} descriptor is {desc_rel} (relative L2) from the returned one"
         );
         worst_desc = worst_desc.max(desc_rel);
     }
-    eprintln!(
-        "  {label}: {} keypoints, {matched} of OpenCV's {n_ref} matched, worst descriptor {worst_desc:.1e}",
+    // Straight to stderr, which libtest does not capture, so CI logs show the
+    // margins on every platform and backend that runs the gate.
+    let _ = writeln!(
+        std::io::stderr(),
+        "  {label}: {} keypoints, {matched} of OpenCV's {n_ref} matched; worst {worst_pos:.1e} px, \
+         {worst_angle:.1e} deg, {worst_scalar:.1e} relative size or response, \
+         {worst_desc:.1e} descriptor",
         got.len()
     );
     assert!(
@@ -192,7 +210,7 @@ mod tests {
     /// Descriptors that lost their rounding: 0.25 per bin is about 0.6% of the
     /// norm, inside `DESC_REL_TOL`, so only the representation check sees it.
     #[test]
-    #[should_panic(expected = "is not a whole number in 0..=255")]
+    #[should_panic(expected = "not a whole number in 0..=255")]
     fn rejects_unrounded_descriptors() {
         let want = load();
         let desc: Vec<f32> = want.descriptors.iter().map(|v| v + 0.25).collect();
@@ -200,10 +218,10 @@ mod tests {
     }
 
     /// Two keypoints dropped and four spurious ones added: the count is off by
-    /// two and 104 of the reference's keypoints match, so only the check on
-    /// returned keypoints that match none sees it.
+    /// two and all but two of the reference's keypoints match, so only the
+    /// check on returned keypoints that match none sees it.
     #[test]
-    #[should_panic(expected = "4 of 108 keypoints match none of OpenCV's")]
+    #[should_panic(expected = "4 of 109 keypoints match none of OpenCV's")]
     fn rejects_spurious_keypoints() {
         let want = load();
         let mut keypoints = want.keypoints[2..].to_vec();

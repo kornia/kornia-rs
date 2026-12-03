@@ -4,8 +4,10 @@ descriptors for the SIFT quality tests in kornia-imgproc
 
 Usage: python3 opencv_sift_fixtures.py <kornia-rs root>
 
-Input: a 96x72 crop of `tests/data/mh01_frame1.png` at (CROP_X, CROP_Y), stored
-in the fixture so the tests need no image decoder.
+Input: a 97x73 crop of `tests/data/mh01_frame1.png` at (CROP_X, CROP_Y), stored
+in the fixture so the tests need no image decoder. Both sides are odd so that
+the octave halving truncates (97x73 to 48x36) in a pyramid that still has
+keypoints above it.
 
 `cv2.SIFT_create()` with its defaults (3 layers per octave, contrast 0.04,
 edge 10, sigma 1.6, first octave -1) runs `detectAndCompute` on the crop. The
@@ -25,7 +27,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-CROP_X, CROP_Y, CROP_W, CROP_H = 80, 176, 96, 72
+CROP_X, CROP_Y, CROP_W, CROP_H = 80, 176, 97, 73
 
 
 def main() -> None:
