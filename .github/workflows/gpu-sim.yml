@@ -50,7 +50,7 @@ jobs:
 
       # Before the build: cudarc reads the CUDA version from this toolkit.
       - name: Set up the simulated H100 and CUDA 13.0
-        uses: pantheongpu/setup-pantheonsim@a1b9d4237411f9b2b0e0bb895b4d83377f336a7b # v0.1.9
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
         with:
           gpu: nvidia/h100
           cuda-toolkit: "13.0"
