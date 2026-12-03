@@ -1,16 +1,10 @@
-"""Pins the terminal LM polish of `kornia_rs.k3d.solve_pnp_ransac`.
+"""What `kornia_rs.k3d.solve_pnp_ransac` returns.
 
-The binding runs generic RANSAC, then refines the pose with LM on the
-RANSAC inliers and returns the refined pose with the RANSAC mask (the pre-LM
-mask). These tests record that behaviour so a later change to it is
-deliberate (kornia-rs#1171, phase B).
-
-The generic driver's final refit already runs LM (EPnP with `refine_lm`) once
-there are more inliers than a minimal sample, so on a typical scene the
-binding's polish starts at a minimum and changes little. Only the four-point
-EPnP test isolates the polish. The pre-LM mask is documented, not pinned:
-pinning it needs a point whose error crosses the threshold under LM, and that
-depends on the ISA's float rounding.
+The binding returns the generic RANSAC driver's result as it is: the pose, its
+inlier mask and its count. The driver's final refit (EPnP with LM over the
+inliers, kept only if it does not lose support) is the only refinement; there
+is no unchecked polish after it, so the mask always belongs to the returned
+pose (kornia-rs#1463 phase 1).
 """
 
 import numpy as np
@@ -88,29 +82,61 @@ def _minimum_cost(world, image, R, t, iterations=50):
     return _cost(world, image, R, t)
 
 
-def test_four_point_epnp_pose_is_polished_by_the_binding():
-    # The driver refits only on more inliers than its four-point EPnP sample,
-    # so with exactly four inliers the binding's LM is the only non-linear
-    # step. The bare minimal EPnP pose costs about 6.7x the minimum here.
+def test_four_point_epnp_returns_the_minimal_pose():
+    # With exactly four inliers the driver does not refit (it needs more than
+    # its four-point EPnP sample), so the minimal EPnP pose comes back with its
+    # own full mask. The binding used to LM-polish it to within 1.1x of the
+    # minimum without re-checking the mask; that polish is gone, and phase 2 of
+    # kornia-rs#1463 revisits refinement. Measured on this fixture: the bare
+    # minimal pose costs 1.95x the minimum, the polished one cost 1.002x.
     world, image = _scene(seed=1, n=4, n_outliers=0, noise=1.0)
     R, t, mask, count = solve_pnp_ransac(
         world, image, K, method=PnPSolverMethod.EPnP, threshold=20.0, seed=1
     )
     assert count == 4 and mask.all()
-    # The LM runs in f32 for at most 20 iterations, so it stops within about
-    # 1.5% of the float64 minimum.
-    assert _cost(world, image, R, t) <= 1.1 * _minimum_cost(world, image, R, t)
+    assert np.isfinite(R).all() and np.isfinite(t).all()
+    assert _cost(world, image, R, t) > 1.5 * _minimum_cost(world, image, R, t)
+
+
+def _three_point_scene():
+    return _scene(seed=7, n=3, n_outliers=0, noise=0.3)
+
+
+@pytest.mark.parametrize("use_sprt", [False, True])
+@pytest.mark.parametrize(
+    ("method", "make_scene"),
+    [
+        (PnPSolverMethod.EPnP, lambda: _scene(seed=5)),
+        (PnPSolverMethod.AP3P, lambda: _scene(seed=5)),
+        (PnPSolverMethod.AP3P, _three_point_scene),
+    ],
+    ids=["epnp", "ap3p", "ap3p-3pt"],
+)
+def test_mask_matches_the_returned_pose(method, make_scene, use_sprt):
+    world, image = make_scene()
+    threshold = 4.0
+    R, t, mask, count = solve_pnp_ransac(
+        world, image, K, method=method, threshold=threshold, seed=2, use_sprt=use_sprt
+    )
+    errors = _reprojection(world, image, R, t)
+    # The binding classifies in f32; skip only points within 1 % of the threshold.
+    clear = np.abs(errors - threshold) > 0.01 * threshold
+    assert np.array_equal(mask.astype(bool)[clear], errors[clear] < threshold)
+    assert count == int(mask.sum())
 
 
 @pytest.mark.parametrize("method", [PnPSolverMethod.EPnP, PnPSolverMethod.AP3P])
 def test_returned_pose_is_a_local_minimum_on_its_inliers(method):
-    # Either the driver's LM refit or the binding's polish puts it there; this
-    # test cannot tell which.
+    # The driver's refit is an LM minimum over the set it was fit to. On this
+    # scene every error is far from the threshold, so that set is the returned
+    # inlier set; in general the two can differ.
     world, image = _scene(seed=3)
     threshold = 4.0
     R, t, mask, count = solve_pnp_ransac(world, image, K, method=method, threshold=threshold, seed=11)
     inliers = mask.astype(bool)
     assert count == inliers.sum() >= 50
+    errors = _reprojection(world, image, R, t)
+    assert np.all(np.abs(errors - threshold) >= 0.25 * threshold)
 
     def cost(R_, t_):
         return _cost(world[inliers], image[inliers], R_, t_)
@@ -124,16 +150,3 @@ def test_returned_pose_is_a_local_minimum_on_its_inliers(method):
             dt = np.zeros(3)
             dt[axis] = step * 0.1
             assert cost(R, t + dt) >= base * (1 - 1e-4)
-
-
-def test_mask_agrees_with_the_returned_pose_away_from_the_threshold():
-    # The mask is classified before the LM polish, so it may disagree with
-    # the returned pose for points close to the threshold. A mask recomputed
-    # from the polished pose would pass too.
-    world, image = _scene(seed=5)
-    threshold = 4.0
-    R, t, mask, count = solve_pnp_ransac(world, image, K, threshold=threshold, seed=2)
-    errors = _reprojection(world, image, R, t)
-    clear = (errors < 0.8 * threshold) | (errors > 1.25 * threshold)
-    assert np.array_equal(mask.astype(bool)[clear], errors[clear] < threshold)
-    assert count == int(mask.sum())
