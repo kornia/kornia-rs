@@ -22,12 +22,13 @@ Two uses, same procedure:
 
 **Who runs what.** The self-review runs the change locally: the tests and
 benches it touches, the PR's own probes, and every check whose output the PR
-claims, as far as this machine can; it names what it could not run (CUDA GPU,
-Jetson), as CONTRIBUTING.md › Stop and ask says. An external reviewer does not have to build or run anything: the
-diff, CI at the PR head and the author's quoted output are enough, and a
-finding from reading is `[inferred]`. When a claim needs a run the PR does
-not show, ask the author for it. §0b reuse searches stay measured in both
-uses: they are greps, not builds.
+claims, as far as this machine can. What it could not run (CUDA GPU, Jetson)
+it names in the Self-review and, per CONTRIBUTING.md › Stop and ask, on the
+issue. An external reviewer does not have to build the change or run its
+tests and benches: the diff, CI at the PR head and the author's quoted output
+are enough, a finding from reading is `[inferred]`, and a missing run is
+asked of the author. Scripts that need no build still run in both uses: §0b
+reuse searches and §4b check probes.
 
 Judge the change, not its author: do not speculate about whether or how AI
 was used (disclosure belongs to the author, `AI_POLICY.md`). A defect is a
@@ -277,8 +278,7 @@ filters, features, SIMD, CUDA, tensor ops):
 ## 4b. Checks, scripts and CI (tooling PRs)
 
 A check is only as good as the input it rejects. For every check the PR adds
-or claims (validator, CI step, lint, hook), the self-review runs the steps
-below; an external reviewer may ask the author for their output instead:
+or claims (validator, CI step, lint, hook), every review runs these steps:
 
 - Re-run the PR's own negative probes, then try the exact bug the PR says it
   fixes, plus a rephrasing of it. A check that passes the original bug ⇒
