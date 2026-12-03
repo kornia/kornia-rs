@@ -181,8 +181,7 @@ impl Default for RansacParams {
 pub struct RansacResult<M> {
     /// Estimated model.
     pub model: M,
-    /// Per-point inlier mask. After a [`ransac_homography`] refit this is the
-    /// mask of the four-point winner, not of the refit `model`.
+    /// Per-point inlier mask of [`Self::model`].
     pub inliers: Vec<bool>,
     /// Total inlier count, of the same model as [`Self::inliers`].
     pub inlier_count: usize,

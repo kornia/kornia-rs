@@ -1734,10 +1734,10 @@ fn fundamental_refit_returns_the_mask_of_its_model() -> Result<(), TwoViewError>
     Ok(())
 }
 
-/// The homography DLT refit replaces the model and the residual sum but, as
-/// before the staged engine, keeps the pre-refit inlier mask and count.
+/// The homography DLT refit is kept when it beats the four-point winner on all
+/// matches, and the result describes it: mask, count and score are the refit's.
 #[test]
-fn homography_refit_keeps_the_pre_refit_mask() -> Result<(), TwoViewError> {
+fn homography_refit_returns_its_own_mask() -> Result<(), TwoViewError> {
     let h_true = Mat3F64::from_cols(
         Vec3F64::new(1.1, 0.05, 1e-4),
         Vec3F64::new(-0.04, 0.95, 2e-4),
@@ -1774,11 +1774,29 @@ fn homography_refit_keeps_the_pre_refit_mask() -> Result<(), TwoViewError> {
     };
     let plain = ransac_homography(&x1, &x2, &plain_params)?;
     let refit = ransac_homography(&x1, &x2, &refit_params)?;
-    // The noisy minimal fit leaves room for the DLT to lower the residual sum.
-    assert!(refit.score < plain.score, "DLT refit was not kept");
-    assert_ne!(refit.model, plain.model);
-    assert_eq!(refit.inliers, plain.inliers);
-    assert_eq!(refit.inlier_count, plain.inlier_count);
+    // The noisy minimal fit leaves room for the DLT: it is kept because it
+    // beats the four-point winner on all matches (more inliers, or as many
+    // with a lower residual sum).
+    assert_ne!(refit.model, plain.model, "DLT refit was not kept");
+    assert!(
+        refit.inlier_count > plain.inlier_count
+            || (refit.inlier_count == plain.inlier_count && refit.score < plain.score)
+    );
+    // The mask, count and score are the refit's own, at the inclusive threshold.
+    let thresh_sq = plain_params.threshold * plain_params.threshold;
+    let errors: Vec<f64> = x1
+        .iter()
+        .zip(&x2)
+        .map(|(p, q)| {
+            let h = refit.model * Vec3F64::new(p.x, p.y, 1.0);
+            (h.x / h.z - q.x).powi(2) + (h.y / h.z - q.y).powi(2)
+        })
+        .collect();
+    let mask: Vec<bool> = errors.iter().map(|&e| e <= thresh_sq).collect();
+    assert_eq!(refit.inliers, mask);
+    assert_eq!(refit.inlier_count, mask.iter().filter(|&&b| b).count());
+    let residual: f64 = errors.iter().filter(|&&e| e <= thresh_sq).sum();
+    assert!((refit.score - residual).abs() <= 1e-9 * residual.max(1.0));
     Ok(())
 }
 
