@@ -77,26 +77,25 @@ kornia-3d = "0.1.0"
 ### Reading a Point Cloud
 
 ```rust
-use kornia_3d::io::ply::{read_ply_binary, PlyType};
+use kornia_3d::io::ply::read_ply;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Load point cloud
-    // This expects a PLY file in the specified binary format
-    let pc = read_ply_binary("tests/data/box_stack.ply", PlyType::XYZRgbNormals);
-
-    match pc {
-        Ok(pc) => {
-             println!("Loaded {} points", pc.len());
-             if let Some(p) = pc.points().first() {
-                 println!("First point: {:?}", p);
-             }
-        }
-        Err(e) => println!("Could not load point cloud: {}", e),
+    // The vertex layout is read from the header: ASCII or binary
+    // little-endian, with optional colors and normals.
+    let pc = read_ply("cloud.ply")?;
+    println!("Loaded {} points", pc.len());
+    if let Some(p) = pc.points().first() {
+        println!("First point: {:?}", p);
     }
-
     Ok(())
 }
 ```
+
+`read_ply` skips unknown scalar properties, so OpenSplat's `f_dc_*` colors are
+not decoded; for a binary OpenSplat file, use `read_ply_binary` with
+`PlyType::OpenSplat`. `read_ply_binary` supports only those fixed layouts;
+for an ASCII or differently laid-out file, use `read_ply`. It reads fixed
+records until EOF, so its file must not contain elements after `vertex`.
 
 ## 🧩 Modules
 
