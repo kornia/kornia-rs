@@ -856,19 +856,187 @@ fn test_default_triangulation_config_values() {
     assert_eq!(tri.cheirality_ambiguity_max, 0.7);
 }
 
-/// End-to-end two-view pose estimation on real EuRoC MH_01_easy images.
+/// The ORB matches of the EuRoC MH_01_easy pair, as `[x1, y1, x2, y2]` pixels.
 ///
-/// Reads two grayscale frames, runs ORB detection + matching, estimates
-/// the relative pose via `TwoViewEstimator::estimate`, and compares
-/// against ground truth camera-frame pose.
+/// Frozen from [`mh01_orb_matches`] (kornia-imgproc's ORB on `tests/data/mh01_frame{1,2}.png`)
+/// on aarch64: detecting cost seconds in a debug build and tested nothing of the pose. The live
+/// matches still run through the same checks in `test_two_view_euroc_mh01_orb`, release only;
+/// they are not compared with these, since ORB's `f32` SIMD paths may differ across targets.
+const MH01_ORB_MATCHES: [[f32; 4]; 38] = [
+    [92.0, 402.0, 31.0, 458.0],
+    [410.0, 373.0, 403.2, 396.00003],
+    [540.0, 299.0, 545.0, 294.0],
+    [616.0, 237.0, 624.0, 224.40001],
+    [618.0, 126.0, 618.0, 106.0],
+    [498.0, 425.0, 505.2, 440.40002],
+    [384.0, 203.0, 357.6, 207.6],
+    [698.0, 94.0, 701.0, 70.0],
+    [244.8, 104.4, 180.0, 99.36],
+    [357.6, 164.40001, 330.04803, 162.43202],
+    [540.0, 298.80002, 544.80005, 294.0],
+    [520.80005, 177.6, 518.4, 163.20001],
+    [568.80005, 205.20001, 571.2, 192.0],
+    [399.6, 81.600006, 384.0, 66.0],
+    [188.64001, 264.96002, 120.960014, 298.94403],
+    [457.92, 407.52002, 457.92004, 426.81604],
+    [273.6, 210.24, 226.36803, 224.64001],
+    [470.88, 253.44, 468.28806, 255.74402],
+    [540.0, 298.08002, 544.32, 293.76],
+    [548.64, 220.32, 551.52, 210.24],
+    [616.32, 126.72, 617.76, 106.560005],
+    [561.60004, 198.72, 563.32806, 184.89601],
+    [540.0, 397.44, 549.504, 409.53604],
+    [456.19205, 407.80804, 458.26563, 425.088],
+    [549.504, 221.18402, 551.23206, 210.81602],
+    [437.5296, 149.29921, 424.00974, 137.35527],
+    [549.504, 219.8016, 551.57764, 209.43361],
+    [642.81604, 157.5936, 644.8896, 138.9312],
+    [456.19202, 406.4256, 457.8509, 427.99106],
+    [475.26913, 149.29921, 468.7995, 137.35527],
+    [674.3348, 126.90433, 677.81836, 107.49543],
+    [634.5216, 174.1824, 637.00995, 156.76416],
+    [232.90675, 101.52346, 164.82634, 96.74589],
+    [594.2108, 86.59354, 591.22485, 65.69165],
+    [671.84644, 128.39731, 677.81836, 107.49543],
+    [465.8135, 394.1499, 465.81354, 408.48264],
+    [652.139, 121.828156, 652.139, 100.32907],
+    [472.97992, 146.91043, 465.81354, 136.16089],
+];
+
+/// The fixture printed and checked by `kornia-py/scripts/derive_mh01_gt.py`.
+/// The first three rows hold the rotation in the estimator's `X_cam2 = R · X_cam1 + t`
+/// convention. The last row holds the camera 2 centre direction in camera 1.
+fn mh01_gt_pose() -> (Mat3F64, Vec3F64) {
+    let values = include_str!("../../../tests/data/mh01_gt_pose.txt")
+        .split_ascii_whitespace()
+        .map(str::parse)
+        .collect::<Result<Vec<f64>, _>>()
+        .expect("MH01 pose fixture must contain numbers");
+    let [r00, r01, r02, r10, r11, r12, r20, r21, r22, tx, ty, tz] =
+        <[f64; 12]>::try_from(values).expect("MH01 pose fixture must contain 12 values");
+    (
+        Mat3F64::from_cols_array(&[r00, r10, r20, r01, r11, r21, r02, r12, r22]),
+        Vec3F64::new(tx, ty, tz).normalize(),
+    )
+}
+
+/// Checks the two-view pose of the EuRoC MH_01_easy pair estimated from `pts1` ↔ `pts2` against
+/// ground truth.
 ///
 /// Frame pair: 1403636633263555584 → 1403636634263555584 (20 frames apart).
-/// Ground truth camera-frame relative pose (Vicon-derived; see
-/// `kornia-py/scripts/derive_mh01_gt.py` — Δ=0 ns match at both frames):
-///   - Rotation: 2.7021°
+/// Post-processed EuRoC ground-truth estimate (from `state_groundtruth_estimate0`; see
+/// `kornia-py/scripts/derive_mh01_gt.py` — Δ=0 ns match at both frames), as camera 2 in camera 1:
+///   - Rotation: 2.7021° about [-0.419, 0.014, 0.908]; [`mh01_gt_pose`] loads its transpose,
+///     the estimator's convention
 ///   - Translation: 658.5mm, direction [0.2422, -0.2330, 0.9418]
+///
+/// The inverse pose fails both checks: its rotation is 5.40° from the GT, and its camera centre
+/// points the other way.
+fn assert_mh01_pose(pts1: &[Vec2F64], pts2: &[Vec2F64]) {
+    // EuRoC MH_01_easy cam0 intrinsics.
+    let k = Mat3F64::from_cols(
+        Vec3F64::new(458.654, 0.0, 0.0),
+        Vec3F64::new(0.0, 457.296, 0.0),
+        Vec3F64::new(367.215, 248.375, 1.0),
+    );
+
+    let est = TwoViewEstimator::builder()
+        .epipolar_solver(Fundamental8ptSolver {
+            ransac: RansacParams {
+                max_iterations: 2000,
+                threshold: 1.0,
+                min_inliers: 15,
+                random_seed: Some(42),
+                confidence: None,
+                refit: true,
+            },
+        })
+        .homography_ransac(RansacParams {
+            max_iterations: 2000,
+            threshold: 1.0,
+            min_inliers: 8,
+            random_seed: Some(42),
+            confidence: None,
+            refit: false,
+        })
+        .triangulation(TriangulationConfig {
+            min_parallax_deg: 0.5,
+            ..TriangulationConfig::default()
+        })
+        .build();
+
+    let result = est
+        .estimate(pts1, pts2, &k, &k)
+        .unwrap_or_else(|e| panic!("MH01 estimate on {} matches failed: {e:?}", pts1.len()));
+
+    // Should select fundamental model (general motion, not planar).
+    assert!(
+        matches!(result.model, TwoViewModel::Fundamental(_)),
+        "expected fundamental model"
+    );
+
+    // Geodesic rotation error against the GT rotation, axis included. The estimate is 0.17° off
+    // (frozen and live ORB matches alike); the inverse pose is 5.40° off, and a 2.70° rotation
+    // about an axis more than about 10.6° from the GT one is over the bound.
+    let (gt_rotation, gt_centre_dir) = mh01_gt_pose();
+    let rot_err = rot_err_deg(&result.rotation, &gt_rotation);
+    assert!(
+        rot_err < 0.5,
+        "rotation error too large: {rot_err:.2}° from the GT rotation"
+    );
+
+    // Check the direction to camera 2's centre in camera 1, `-Rᵀ t` in the estimate's
+    // `X_cam2 = R · X_cam1 + t` convention: GT is [0.242, -0.233, 0.942]. Signed, so the inverse
+    // pose, whose centre points the other way, fails it. Pre-LM the error was ~8°; post-LM
+    // Sampson refinement pulls it under 5° on this pair.
+    let centre = -(result.rotation.transpose() * result.translation).normalize();
+    let t_err_deg = centre
+        .dot(gt_centre_dir)
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
+    assert!(
+        t_err_deg < 5.0,
+        "camera-centre direction error too large: {t_err_deg:.2}°"
+    );
+
+    // Should have triangulated some points.
+    assert!(
+        !result.points3d.is_empty(),
+        "expected triangulated 3D points"
+    );
+}
+
+/// End-to-end two-view pose estimation on real EuRoC MH_01_easy matches: [`MH01_ORB_MATCHES`].
 #[test]
 fn test_two_view_euroc_mh01() {
+    let pts1: Vec<Vec2F64> = MH01_ORB_MATCHES
+        .iter()
+        .map(|m| Vec2F64::new(m[0] as f64, m[1] as f64))
+        .collect();
+    let pts2: Vec<Vec2F64> = MH01_ORB_MATCHES
+        .iter()
+        .map(|m| Vec2F64::new(m[2] as f64, m[3] as f64))
+        .collect();
+    assert_mh01_pose(&pts1, &pts2);
+}
+
+/// The same check on matches ORB computes now, from the two frames.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "about 4 s of ORB in a debug build; runs in the release test job"
+)]
+fn test_two_view_euroc_mh01_orb() {
+    let (pts1, pts2) = mh01_orb_matches();
+    assert_mh01_pose(&pts1, &pts2);
+}
+
+/// ORB detection and matching on `tests/data/mh01_frame{1,2}.png`, as pixel pairs (x = col,
+/// y = row): `OrbDetector::default()` on the frames scaled to 0..1, border-masked descriptors, and
+/// `match_orb_descriptors` with `nn_ratio: 0.6, th_low: 50, check_orientation: true,
+/// histo_length: 30`.
+fn mh01_orb_matches() -> (Vec<Vec2F64>, Vec<Vec2F64>) {
     use kornia_imgproc::features::{match_orb_descriptors, OrbDetector, OrbMatchConfig};
 
     // Load images.
@@ -932,76 +1100,7 @@ fn test_two_view_euroc_mh01() {
             Vec2F64::new(col as f64, row as f64)
         })
         .collect();
-
-    // EuRoC MH_01_easy cam0 intrinsics.
-    let k = Mat3F64::from_cols(
-        Vec3F64::new(458.654, 0.0, 0.0),
-        Vec3F64::new(0.0, 457.296, 0.0),
-        Vec3F64::new(367.215, 248.375, 1.0),
-    );
-
-    let est = TwoViewEstimator::builder()
-        .epipolar_solver(Fundamental8ptSolver {
-            ransac: RansacParams {
-                max_iterations: 2000,
-                threshold: 1.0,
-                min_inliers: 15,
-                random_seed: Some(42),
-                confidence: None,
-                refit: true,
-            },
-        })
-        .homography_ransac(RansacParams {
-            max_iterations: 2000,
-            threshold: 1.0,
-            min_inliers: 8,
-            random_seed: Some(42),
-            confidence: None,
-            refit: false,
-        })
-        .triangulation(TriangulationConfig {
-            min_parallax_deg: 0.5,
-            ..TriangulationConfig::default()
-        })
-        .build();
-
-    let result = est.estimate(&pts1, &pts2, &k, &k).unwrap();
-
-    // Should select fundamental model (general motion, not planar).
-    assert!(
-        matches!(result.model, TwoViewModel::Fundamental(_)),
-        "expected fundamental model"
-    );
-
-    // Check rotation angle: GT is 2.7021°. With LM polishing the
-    // post-cheirality pose, rotation error stays well below 1°.
-    let r = result.rotation;
-    let trace = r.col(0).x + r.col(1).y + r.col(2).z;
-    let est_angle_rad = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
-    let est_angle_deg = est_angle_rad.to_degrees();
-    let gt_angle_deg = 2.7021;
-    assert!(
-        (est_angle_deg - gt_angle_deg).abs() < 1.0,
-        "rotation error too large: estimated {est_angle_deg:.2}°, GT {gt_angle_deg}°"
-    );
-
-    // Check translation direction: GT is [0.242, -0.233, 0.942].
-    // Translation can be recovered up to sign. Pre-LM the error was ~8°;
-    // post-LM Sampson refinement pulls it under 5° on this pair.
-    let t = result.translation.normalize();
-    let gt_t = Vec3F64::new(0.2422, -0.2330, 0.9418).normalize();
-    let cos_angle = t.dot(gt_t).clamp(-1.0, 1.0);
-    let t_err_deg = cos_angle.abs().acos().to_degrees();
-    assert!(
-        t_err_deg < 5.0,
-        "translation direction error too large: {t_err_deg:.2}°"
-    );
-
-    // Should have triangulated some points.
-    assert!(
-        !result.points3d.is_empty(),
-        "expected triangulated 3D points"
-    );
+    (pts1, pts2)
 }
 
 /// Plugging in [`EssentialNister5ptSolver`] via the builder must:

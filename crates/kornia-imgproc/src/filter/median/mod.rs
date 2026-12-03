@@ -1238,7 +1238,7 @@ mod cuda_wide_tests {
     use crate::cuda::color::test_utils::default_stream;
     use kornia_image::ImageSize;
 
-    fn device_equals_host<T, const C: usize>(gen: impl Fn(usize) -> T, bits: impl Fn(T) -> u32)
+    fn device_equals_host<T, const C: usize>(sample: impl Fn(usize) -> T, bits: impl Fn(T) -> u32)
     where
         T: MedianBlur + Default + cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits,
     {
@@ -1248,7 +1248,7 @@ mod cuda_wide_tests {
                 width: w,
                 height: h,
             };
-            let data: Vec<T> = (0..w * h * C).map(&gen).collect();
+            let data: Vec<T> = (0..w * h * C).map(&sample).collect();
             let src = Image::<T, C>::new(size, data).unwrap();
             for ksize in [3usize, 5] {
                 let mut cpu = Image::<T, C>::from_size_val(size, T::default()).unwrap();
@@ -1286,15 +1286,15 @@ mod cuda_wide_tests {
             f32::NAN,
             -f32::NAN,
         ];
-        let gen = |i: usize| {
+        let sample = |i: usize| {
             if i.is_multiple_of(7) {
                 special[(i / 7) % special.len()]
             } else {
                 (((i * 2654435761) >> 16) as u16) as f32 * 1e-3 - 30.0
             }
         };
-        device_equals_host::<f32, 1>(gen, f32::to_bits);
-        device_equals_host::<f32, 3>(gen, f32::to_bits);
+        device_equals_host::<f32, 1>(sample, f32::to_bits);
+        device_equals_host::<f32, 3>(sample, f32::to_bits);
     }
 }
 

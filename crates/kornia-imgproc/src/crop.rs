@@ -345,10 +345,11 @@ mod tests {
 
     #[test]
     fn test_crop_neon_large_row() -> Result<(), ImageError> {
-        // 224x224 RGB crop from 1920x1080 image exercises the NEON path
-        // (row_bytes = 672 > 128, 32-byte main loop + 16-byte tail).
-        let src_w = 1920;
-        let src_h = 1080;
+        // 224x224 RGB crop exercises the NEON path (row_bytes = 672 > 128,
+        // 32-byte main loop + 16-byte tail); only the crop's rows matter, so the
+        // source is just big enough to hold it at an offset.
+        let src_w = 1100;
+        let src_h = 700;
         let mut src_data = vec![0u8; src_w * src_h * 3];
         for (i, v) in src_data.iter_mut().enumerate() {
             *v = (i & 0xFF) as u8;

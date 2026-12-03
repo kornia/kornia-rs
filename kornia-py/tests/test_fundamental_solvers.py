@@ -4,6 +4,10 @@ import pytest
 
 import kornia_rs as kr
 
+# Pure numerics on objects private to each call: the stress run's 8 threads still
+# run every test at once, but 50 iterations each only repeat that work (#1466).
+pytestmark = pytest.mark.iterations(1)
+
 
 def correspondences(n=80):
     rng = np.random.default_rng(42)
