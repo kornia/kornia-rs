@@ -123,7 +123,7 @@ impl Property {
 
 /// File encoding declared by the header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Format {
+pub(crate) enum Format {
     /// Space-separated text.
     Ascii,
     /// Fixed-width little-endian records.
