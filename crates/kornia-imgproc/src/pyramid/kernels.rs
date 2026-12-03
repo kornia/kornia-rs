@@ -47,6 +47,13 @@ fn hrow_u8<const SSE2: bool>(src: &[u8], row: &mut [u16]) {
     });
 }
 
+/// Horizontal 1-4-6-4-1 filter and decimation of one `u8` row using `simd`
+/// for interior columns `1..end`.
+///
+/// The `simd` callback receives `(src, row, end)` and must return the first
+/// interior column index it did not write; any remaining columns in `..end`
+/// fall back to the scalar tail (the scalar-reference test relies on returning
+/// `1`).
 #[inline(always)]
 fn hrow_u8_with_simd(
     src: &[u8],
@@ -470,6 +477,8 @@ unsafe fn pyrdown_c1_u8_avx2(
     pyrdown_c1_u8_rows::<false>(src, src_stride, w, h, dst, dst_stride, ring);
 }
 
+/// Vertical 1-4-6-4-1 pass over five horizontal ring rows `r0..r4` with
+/// `(sum + 128) >> 8` rounding into `out`.
 #[inline(always)]
 fn vrow_u8_scalar(r0: &[u16], r1: &[u16], r2: &[u16], r3: &[u16], r4: &[u16], out: &mut [u8]) {
     let rows = out.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3).zip(r4);
@@ -479,6 +488,9 @@ fn vrow_u8_scalar(r0: &[u16], r1: &[u16], r2: &[u16], r3: &[u16], r4: &[u16], ou
     }
 }
 
+/// Output row loop for single-channel `u8` pyrDown: fills the 5-row ring
+/// buffer for each output row's reflected source rows and runs the vertical
+/// pass into `dst`.
 #[inline(always)]
 fn pyrdown_c1_u8_rows<const SSE2: bool>(
     src: &[u8],
@@ -566,8 +578,9 @@ mod tests {
             .collect()
     }
 
-    /// The SSE2 body (scalar off x86_64) and the dispatched path (AVX2 where
-    /// present) give identical outputs, tails included.
+    /// The `SSE2 = true` body (SSE2 on `x86_64`, NEON for `u8` and scalar for
+    /// `f32` on `aarch64`, scalar elsewhere) and the dispatched path (AVX2
+    /// where present on `x86_64`) give identical outputs, tails included.
     #[test]
     fn isa_paths_agree() {
         for (i, (w, h)) in [
