@@ -1502,6 +1502,15 @@ mod tests {
             "videotestsrc is-live=true ! korniatestfailonstop ! appsink name=sink sync=false",
         )?;
         capture.start()?;
+        // Wait for preroll so this tests a stop error without racing EOS against startup.
+        let (transition, current, pending) = capture
+            .pipeline
+            .state(gstreamer::ClockTime::from_seconds(5));
+        transition?;
+        assert_eq!(
+            (current, pending),
+            (gstreamer::State::Playing, gstreamer::State::VoidPending)
+        );
         match capture.close() {
             Err(StreamCaptureError::GStreamerError(error)) => {
                 assert!(error.to_string().contains("Error closing file"), "{error}");
