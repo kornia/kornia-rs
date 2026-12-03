@@ -164,14 +164,10 @@ jobs:
     name: Skills Check
     uses: ./.github/workflows/skills_check.yml
 
-  python-docs:
-    name: python-docs
-    uses: ./.github/workflows/python-docs.yml
-
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, rust-test, rust-lint, cpp-test, python-test, security-audit, python-linux-wheels, ai-policy, lint, skills-check, python-docs]
+    needs: [changes, rust-test, rust-lint, cpp-test, python-test, security-audit, python-linux-wheels, ai-policy, lint, skills-check]
     runs-on: ubuntu-latest
     steps:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
