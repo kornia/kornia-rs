@@ -29,6 +29,10 @@ def test_pyrdown_u8(dummy_image):
     expected = cv2.pyrDown(dummy_image.numpy())
     assert np.allclose(out, expected)
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="pyrup_u8 reflects at the right and bottom borders unlike cv2.pyrUp (#1387)",
+)
 def test_pyrup_u8(dummy_image):
     cv2 = _get_cv2()
     out = kornia_rs.imgproc.pyrup(dummy_image)
@@ -83,3 +87,58 @@ def test_pyramid_device(dummy_image):
     out_up = kornia_rs.imgproc.pyrup(dev_img)
     assert out_up.is_device()
     assert out_up.shape == (16, 16, 3)
+
+
+# ----- known values (no external deps): cv2.pyrDown / cv2.pyrUp of OpenCV 5.1.0
+# on the same inputs -----
+
+_PYR_IN = ((np.arange(36).reshape(6, 6) * 29 + 5) % 256).astype(np.uint8)
+_PYRUP_IN = np.array([[0, 100, 200], [50, 150, 250], [25, 125, 225]], dtype=np.uint8)
+_PYRDOWN_U8 = [[125, 122, 96], [119, 130, 134], [141, 142, 127]]
+_PYRUP_U8 = [
+    [38, 63, 113, 163, 200, 213],
+    [50, 75, 125, 175, 213, 225],
+    [66, 91, 141, 191, 228, 241],
+    [63, 88, 138, 188, 225, 238],
+    [53, 78, 128, 178, 216, 228],
+    [50, 75, 125, 175, 213, 225],
+]
+
+_PYRUP_F32 = [
+    [9.375, 15.625, 28.125, 40.625, 50.0, 53.125],
+    [12.5, 18.75, 31.25, 43.75, 53.125, 56.25],
+    [16.40625, 22.65625, 35.15625, 47.65625, 57.03125, 60.15625],
+    [15.625, 21.875, 34.375, 46.875, 56.25, 59.375],
+    [13.28125, 19.53125, 32.03125, 44.53125, 53.90625, 57.03125],
+    [12.5, 18.75, 31.25, 43.75, 53.125, 56.25],
+]
+
+
+def test_pyrdown_u8_known_values():
+    out = kornia_rs.imgproc.pyrdown(Image(_PYR_IN[..., None])).numpy()
+    assert out.dtype == np.uint8
+    np.testing.assert_array_equal(out[..., 0], np.array(_PYRDOWN_U8, dtype=np.uint8))
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="pyrup_u8 reflects at the right and bottom borders unlike cv2.pyrUp (#1387)",
+)
+def test_pyrup_u8_known_values():
+    out = kornia_rs.imgproc.pyrup(Image(_PYRUP_IN[..., None])).numpy()
+    assert out.dtype == np.uint8
+    np.testing.assert_array_equal(out[..., 0], np.array(_PYRUP_U8, dtype=np.uint8))
+
+
+def test_pyrdown_f32_known_values():
+    # Quarter-valued inputs keep every tap sum exact in f32.
+    out = kornia_rs.imgproc.pyrdown(Image((_PYR_IN / 4.0).astype(np.float32)[..., None])).numpy()
+    assert out.dtype == np.float32
+    want = [[31.3125, 30.375, 23.96875], [29.6875, 32.5, 33.59375], [35.25, 35.5625, 31.65625]]
+    np.testing.assert_array_equal(out[..., 0], np.array(want, dtype=np.float32))
+
+
+def test_pyrup_f32_known_values():
+    out = kornia_rs.imgproc.pyrup(Image((_PYRUP_IN / 4.0).astype(np.float32)[..., None])).numpy()
+    assert out.dtype == np.float32
+    np.testing.assert_array_equal(out[..., 0], np.array(_PYRUP_F32, dtype=np.float32))

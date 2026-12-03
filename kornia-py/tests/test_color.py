@@ -97,6 +97,69 @@ def test_video_decoders_byte_exact_cv2(fn, code, shape):
     assert np.array_equal(k, c)
 
 
+# ----- known values (no external deps): OpenCV 5.1.0 on the same inputs, via
+# cvtColor COLOR_YUV2RGB_NV21 / _I420 / _YV12 and COLOR_BayerBG2RGB (kornia's
+# "rggb"), and applyColorMap followed by a BGR -> RGB swap -----
+
+# 2x4 frame: one luma per pixel, one (U, V) pair per 2x2 block.
+_Y_2X4 = [40, 80, 120, 160, 60, 100, 140, 200]
+_U_2X4, _V_2X4 = [110, 150], [140, 115]
+_RGB_2X4 = [
+    [[47, 25, 0], [94, 72, 38], [100, 123, 165], [147, 170, 212]],
+    [[70, 48, 15], [117, 95, 61], [124, 146, 189], [193, 216, 255]],
+]
+
+
+@pytest.mark.parametrize(
+    "fn,chroma",
+    [
+        ("rgb_from_nv21", [_V_2X4[0], _U_2X4[0], _V_2X4[1], _U_2X4[1]]),
+        ("rgb_from_i420", _U_2X4 + _V_2X4),
+        ("rgb_from_yv12", _V_2X4 + _U_2X4),
+    ],
+)
+def test_yuv420_decoders_known_values(fn, chroma):
+    # The three layouts carry the same samples, so they decode to the same image.
+    buf = np.array(_Y_2X4 + chroma, dtype=np.uint8)
+    out = getattr(imgproc, fn)(buf, 4, 2)
+    np.testing.assert_array_equal(out, np.array(_RGB_2X4, dtype=np.uint8))
+
+
+def test_bayer_rggb_known_values():
+    mosaic = ((np.arange(36).reshape(6, 6) * 53 + 17) % 256).astype(np.uint8)
+    out = imgproc.rgb_from_bayer(mosaic[..., None], "rggb")
+    assert out.shape == (6, 6, 3)
+    # The interior 2x2 covers all four sites of the RGGB tile.
+    want = [[[247, 119, 119], [172, 44, 172]], [[181, 53, 53], [170, 106, 106]]]
+    np.testing.assert_array_equal(out[2:-2, 2:-2], np.array(want, dtype=np.uint8))
+
+
+@pytest.mark.parametrize(
+    "name,want",
+    [
+        ("jet", [[0, 0, 128], [0, 128, 255], [130, 255, 126], [255, 124, 0], [128, 0, 0]]),
+        ("viridis", [[68, 1, 84], [59, 82, 139], [33, 145, 140], [94, 201, 98], [253, 231, 37]]),
+    ],
+)
+def test_apply_colormap_known_values(name, want):
+    gray = np.array([[0, 64, 128, 192, 255]], dtype=np.uint8)[..., None]
+    out = imgproc.apply_colormap(gray, name)
+    np.testing.assert_array_equal(out, np.array([want], dtype=np.uint8))
+
+
+def test_apply_colormap_rejects_unknown_name():
+    with pytest.raises(ValueError, match="unknown colormap"):
+        imgproc.apply_colormap(np.zeros((2, 2, 1), dtype=np.uint8), "nope")
+
+
+def test_rgba_from_rgb():
+    rgb = np.arange(2 * 3 * 3, dtype=np.uint8).reshape(2, 3, 3)
+    out = imgproc.rgba_from_rgb(rgb)
+    assert out.shape == (2, 3, 4)
+    np.testing.assert_array_equal(out[..., :3], rgb)
+    assert (out[..., 3] == 255).all()
+
+
 def test_rgb_from_gray():
     img: np.ndarray = np.array([[[1]]], dtype=np.uint8)
     img_rgb: np.ndarray = K.imgproc.rgb_from_gray(img)
