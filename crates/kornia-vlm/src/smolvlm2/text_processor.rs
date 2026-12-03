@@ -268,7 +268,6 @@ impl TextProcessor {
     pub fn clear_history(&mut self) {
         self.message_history.clear();
         self.formatted_history.clear();
-        self.token_history.clear();
         self.previously_added_generation_prompt = false;
     }
 

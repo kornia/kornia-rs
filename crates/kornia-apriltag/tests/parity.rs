@@ -372,9 +372,10 @@ fn test_parity_tag36h11_submodule_images() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/apriltag-imgs/tag36h11");
 
     if !tag_dir.exists() {
-        // CI checks out the submodule, so there a missing dir fails.
+        // CI (GitHub Actions sets `CI=true`) checks out the submodule, so there a
+        // missing dir fails.
         assert!(
-            std::env::var_os("CI").is_none(),
+            std::env::var("CI").as_deref() != Ok("true"),
             "{tag_dir:?} not found; CI must check out the apriltag-imgs submodule"
         );
         println!(
@@ -429,6 +430,8 @@ fn test_parity_tag36h11_submodule_images() {
             &mut k_det,
             CORNER_TOLERANCE,
         );
+        // Each image holds one tag: an image where C finds none compares nothing.
+        assert_eq!(c_count, 1, "C detections in {file_name_str}");
 
         total_c += c_count;
         total_k += k_count;
@@ -443,14 +446,9 @@ fn test_parity_tag36h11_submodule_images() {
         images_tested, total_c, total_k, max_delta_global
     );
 
-    // One image per Tag36H11 code, and C finds the one tag in each: a C detector that
-    // finds nothing would leave nothing compared.
+    // One image per Tag36H11 code (and the loop asserts one C detection in each).
     assert_eq!(
         images_tested, TAG36H11_CODES,
         "tag36_11_*.png images in {tag_dir:?}"
-    );
-    assert_eq!(
-        total_c, images_tested,
-        "C detections over {images_tested} images"
     );
 }

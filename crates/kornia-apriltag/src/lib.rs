@@ -480,10 +480,11 @@ mod tests {
         sample: Option<usize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         // The tag images come from the `apriltag-imgs` git submodule. A local checkout
-        // without it skips; CI checks it out, so there a missing dir fails.
+        // without it skips; CI (GitHub Actions sets `CI=true`) checks it out, so there
+        // a missing dir fails.
         if !std::path::Path::new(images_dir).exists() {
             assert!(
-                std::env::var_os("CI").is_none(),
+                std::env::var("CI").as_deref() != Ok("true"),
                 "tag image dir '{images_dir}' not found; CI must check out the apriltag-imgs submodule"
             );
             eprintln!("skipping: tag image dir '{images_dir}' not found (run `git submodule update --init`)");
