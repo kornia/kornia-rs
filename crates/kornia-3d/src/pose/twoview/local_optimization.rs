@@ -1,13 +1,45 @@
-//! Post-sampling refinement of a fundamental-matrix winner: LO+ threshold
-//! annealing and DEGENSAC dominant-plane recovery.
+//! Refinement of fundamental-matrix models: LO+ threshold annealing, run on
+//! every new best raw minimal model during sampling, and DEGENSAC
+//! dominant-plane recovery of the winner after sampling.
 
 use super::ransac::{sample_is_degenerate, FundamentalProblem};
 use crate::pose::fundamental::fundamental_8point;
 use crate::pose::homography_4pt2d;
-use crate::ransac::engine::{CountThenResidual, Scorer, StageContext, Termination, Ties};
+use crate::ransac::engine::{
+    CountThenResidual, LocalOptimizer, Objective, Score, Scorer, StageContext, Termination, Ties,
+};
 use crate::ransac::residuals::{coeffs, transfer, Soa};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::Rng;
+
+/// [`lo_plus_fundamental`] as the engine's local optimizer.
+///
+/// [`crate::ransac::engine::LoOnNewBest`] runs it on every new best raw
+/// minimal model, so it keeps its scratch buffers across calls.
+#[derive(Default)]
+pub(super) struct LoPlusFundamental {
+    /// Inlier mask of the current model at the current multiplier.
+    fit_mask: Vec<bool>,
+    /// The masked correspondences, gathered for the eight-point refit.
+    inl_x1: Vec<Vec2F64>,
+    inl_x2: Vec<Vec2F64>,
+}
+
+impl<'p, const SAMPLE_SIZE: usize, Sc, T, R>
+    LocalOptimizer<FundamentalProblem<'p, SAMPLE_SIZE>, Sc, T, R> for LoPlusFundamental
+where
+    Sc: Scorer<FundamentalProblem<'p, SAMPLE_SIZE>, Objective = CountThenResidual>,
+    T: Termination,
+{
+    fn optimize(
+        &mut self,
+        stage: &mut StageContext<'_, FundamentalProblem<'p, SAMPLE_SIZE>, Sc, T, R>,
+        seed: &Mat3F64,
+        seed_score: Score<CountThenResidual>,
+    ) {
+        lo_plus_fundamental(stage, self, *seed, seed_score);
+    }
+}
 
 /// OpenCV USAC-style LO+ inner refit (Lebeda 2012 +
 /// `cv::usac::InnerIterativeLocalOptimizationImpl`). Polishes a fundamental-
@@ -23,32 +55,38 @@ use rand::Rng;
 /// outer iters; 3 is the empirical sweet spot for our pipeline (extra iters
 /// past 3 plateau on accuracy but still pay the 8-pt cost).
 ///
-/// Every refit is a derived candidate: scored exhaustively at the base
-/// threshold and offered to the incumbent under [`Ties::Strict`], so the
-/// result is never worse than the input.
-pub(super) fn lo_plus_fundamental<'p, const SAMPLE_SIZE: usize, Sc, T, R>(
+/// The chain starts from `seed`, which scored `seed_score`, and moves only
+/// on a strict improvement of its own running best at the base threshold.
+/// Each such refit is also offered to the incumbent under [`Ties::Strict`],
+/// so the incumbent is never made worse. The incumbent's score plays no part
+/// in the chain: a seed weaker than the incumbent is still polished.
+fn lo_plus_fundamental<'p, const SAMPLE_SIZE: usize, Sc, T, R>(
     stage: &mut StageContext<'_, FundamentalProblem<'p, SAMPLE_SIZE>, Sc, T, R>,
+    scratch: &mut LoPlusFundamental,
+    seed: Mat3F64,
+    seed_score: Score<CountThenResidual>,
 ) where
     Sc: Scorer<FundamentalProblem<'p, SAMPLE_SIZE>, Objective = CountThenResidual>,
     T: Termination,
 {
     const LO_MULTIPLIERS: [f64; 6] = [4.0, 3.4, 2.8, 2.2, 1.6, 1.0];
     const LO_OUTER_ITERS: usize = 3;
-    let Some(mut model) = stage.best.model else {
-        return;
-    };
-    if stage.best.score.support < 8 {
+    let mut model = seed;
+    let mut local = seed_score.objective;
+    if seed_score.support < 8 {
         return;
     }
     let problem = stage.problem;
     let points = &problem.points;
     let base_threshold = problem.threshold;
-    let n = points.len();
-    let mut fit_mask = vec![false; n];
-    let mut inl_x1: Vec<Vec2F64> = Vec::with_capacity(n);
-    let mut inl_x2: Vec<Vec2F64> = Vec::with_capacity(n);
+    let LoPlusFundamental {
+        fit_mask,
+        inl_x1,
+        inl_x2,
+    } = scratch;
+    fit_mask.resize(points.len(), false);
     for outer in 0..LO_OUTER_ITERS {
-        let prev = stage.best.score.objective;
+        let prev = local;
         for &mult in &LO_MULTIPLIERS {
             // Recompute the fit mask from the *current best* model at this
             // multiplier so each step picks up correspondences matching the
@@ -58,7 +96,7 @@ pub(super) fn lo_plus_fundamental<'p, const SAMPLE_SIZE: usize, Sc, T, R>(
             // mask would be stale. (`threshold * 1.0` squares to exactly the
             // base threshold squared.)
             let virt_t = base_threshold * mult;
-            let (virt_count, _) = points.sampson(&model, virt_t * virt_t, &mut fit_mask);
+            let (virt_count, _) = points.sampson(&model, virt_t * virt_t, fit_mask);
             if virt_count < 8 {
                 break;
             }
@@ -71,24 +109,23 @@ pub(super) fn lo_plus_fundamental<'p, const SAMPLE_SIZE: usize, Sc, T, R>(
                     inl_x2.push(points.x2[i]);
                 }
             }
-            let Ok(f_refit) = fundamental_8point(&inl_x1, &inl_x2) else {
+            let Ok(f_refit) = fundamental_8point(inl_x1, inl_x2) else {
                 break;
             };
 
             // Strict-improve at base threshold — never let a polished F drift
             // onto a dominant-plane local optimum that scores well on count
             // but produces a wrong (R, t) downstream.
-            if stage.consider_derived(&f_refit, Ties::Strict) {
+            let score = stage.score_derived(&f_refit);
+            if score.objective.beats(&local, Ties::Strict) {
                 model = f_refit;
+                local = score.objective;
+                stage.offer_derived(&f_refit, score, Ties::Strict);
             }
         }
         // Convergence: if this outer pass produced no improvement, further
         // passes will only repeat the same fixed-point. Save the work.
-        let current = stage.best.score.objective;
-        if outer + 1 < LO_OUTER_ITERS
-            && current.count == prev.count
-            && current.residual >= prev.residual
-        {
+        if outer + 1 < LO_OUTER_ITERS && !local.beats(&prev, Ties::Strict) {
             break;
         }
     }

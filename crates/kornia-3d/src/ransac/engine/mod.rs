@@ -11,10 +11,11 @@
 //!     for each candidate:
 //!         problem.check_model                cheap model checks
 //!         verifier.verify                    statistical (SPRT), raw candidates only
-//!         scorer.score_raw(incumbent)        exact; may prune a candidate that cannot win
+//!         scorer.score_raw(bound)            exact; may prune a candidate that cannot win
+//!         [raw_best.consider(Strict)]        only for schedules that track raw bests
 //!         incumbent.consider(Strict)         the guarded replacement
-//!     schedule.after_draw; termination.after_draw          generic LO
-//! schedule.after_sampling                                  LO+ → DEGENSAC
+//!     schedule.after_draw; termination.after_draw          LO of a new best; generic LO
+//! schedule.after_sampling                                  DEGENSAC
 //! schedule.final_fit                                       non-minimal refits
 //! ```
 //!
@@ -28,10 +29,17 @@
 //! replacement path, [`Incumbent::consider_keeping_mask`], exists only for two
 //! legacy final fits that keep their pre-refit mask.
 //!
-//! This is phase A of #1171: each public entry point plugs in *legacy*
-//! components that reproduce its previous loop exactly, including its RNG
-//! stream, tie rules and draw accounting. Deliberate behaviour changes come
-//! later, one at a time.
+//! [`LoOnNewBest`] is the local-optimization stage of LO-RANSAC. It sets
+//! [`Schedule::TRACKS_RAW_BEST`], so the loop keeps the best *raw* score apart
+//! from the incumbent, which may be polished: a raw candidate is compared with
+//! the best raw score (and pruned against it), and one that beats it is the
+//! seed a [`LocalOptimizer`] polishes before the draw ends. The polished
+//! models are compared with the polished incumbent, and the adaptive cap
+//! tightens with the incumbent's support.
+//!
+//! Phase A of #1171 gave each public entry point *legacy* components that
+//! reproduce its previous loop exactly, including its RNG stream, tie rules
+//! and draw accounting. Deliberate behaviour changes land one at a time.
 
 mod score;
 mod sprt;
@@ -234,6 +242,22 @@ pub(crate) trait Termination {
 
 /// When local optimization, degeneracy recovery and final fits run.
 pub(crate) trait Schedule<P: Problem, Sc: Scorer<P>, T, R> {
+    /// Whether [`run`] ranks raw candidates against the best raw score seen
+    /// so far rather than against the incumbent.
+    ///
+    /// When set, the scorer's pruning bound, the verifier's
+    /// [`VerifyContext::best_support`] and the [`Self::on_raw_best`] trigger
+    /// all use the best raw score; a raw candidate that beats it is still
+    /// offered to the incumbent. Without derived candidates during sampling
+    /// the two coincide.
+    const TRACKS_RAW_BEST: bool = false;
+
+    /// A raw minimal candidate beat the best raw score so far. Called only
+    /// when [`Self::TRACKS_RAW_BEST`] is set, before the candidate is offered
+    /// to the incumbent.
+    #[inline]
+    fn on_raw_best(&mut self, _model: &P::Model, _score: &Score<Sc::Objective>) {}
+
     /// A raw minimal candidate became the incumbent.
     #[inline]
     fn on_raw_accept(&mut self) {}
@@ -255,6 +279,98 @@ pub(crate) trait Schedule<P: Problem, Sc: Scorer<P>, T, R> {
 pub(crate) struct NoSchedule;
 
 impl<P: Problem, Sc: Scorer<P>, T, R> Schedule<P, Sc, T, R> for NoSchedule {}
+
+/// Polishes a raw seed model: the local optimization step of LO-RANSAC.
+///
+/// An optimizer starts from the seed and offers the models it derives to the
+/// incumbent through [`StageContext::offer_derived`] (or
+/// [`StageContext::consider_derived`]). A polished model therefore replaces
+/// the incumbent only if it beats the incumbent, and every replacement
+/// reaches the termination policy.
+pub(crate) trait LocalOptimizer<P: Problem, Sc: Scorer<P>, T, R> {
+    /// Polish `seed`, a raw minimal model that scored `seed_score`. The seed
+    /// has already been offered to `stage.best`, which therefore holds a
+    /// model at least as good.
+    fn optimize(
+        &mut self,
+        stage: &mut StageContext<'_, P, Sc, T, R>,
+        seed: &P::Model,
+        seed_score: Score<Sc::Objective>,
+    );
+}
+
+/// Local optimization of every new best raw minimal model (LO-RANSAC).
+///
+/// Raw and polished models are ranked apart ([`Schedule::TRACKS_RAW_BEST`]):
+/// a raw candidate that beats the best raw score so far becomes the seed,
+/// and `lo` polishes the draw's last seed once, after every candidate of the
+/// draw is scored and before the termination policy sees the draw. The
+/// polished models compete with the polished incumbent, so the adaptive cap
+/// tightens with the polished support, while a later raw candidate only has
+/// to beat the earlier raw ones to be polished in turn. This is PoseLib's
+/// trigger (`ransac_impl.h`, `best_minimal_*`), not the so-far-the-best
+/// trigger of Chum, Matas and Kittler (DAGM 2003), under which a raw model
+/// must beat the polished one.
+///
+/// `inner` keeps its own hooks and runs after the optimizer on each draw.
+pub(crate) struct LoOnNewBest<L, M, O, S> {
+    lo: L,
+    inner: S,
+    /// The current draw's best raw model, if it beat every earlier raw one.
+    seed: Option<(M, Score<O>)>,
+}
+
+impl<L, M, O, S> LoOnNewBest<L, M, O, S> {
+    /// Run `lo` on each new raw best, and `inner` as usual.
+    pub(crate) fn new(lo: L, inner: S) -> Self {
+        Self {
+            lo,
+            inner,
+            seed: None,
+        }
+    }
+}
+
+impl<P, Sc, T, R, L, S> Schedule<P, Sc, T, R> for LoOnNewBest<L, P::Model, Sc::Objective, S>
+where
+    P: Problem,
+    Sc: Scorer<P>,
+    L: LocalOptimizer<P, Sc, T, R>,
+    S: Schedule<P, Sc, T, R>,
+{
+    const TRACKS_RAW_BEST: bool = true;
+
+    #[inline]
+    fn on_raw_best(&mut self, model: &P::Model, score: &Score<Sc::Objective>) {
+        self.seed = Some((model.clone(), *score));
+        self.inner.on_raw_best(model, score);
+    }
+
+    #[inline]
+    fn on_raw_accept(&mut self) {
+        self.inner.on_raw_accept();
+    }
+
+    #[inline]
+    fn after_draw(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
+        // Once per draw, however many of its roots beat the raw best: the
+        // last of them is the draw's best.
+        if let Some((seed, score)) = self.seed.take() {
+            self.lo.optimize(stage, &seed, score);
+        }
+        self.inner.after_draw(stage);
+    }
+
+    #[inline]
+    fn after_sampling(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
+        self.inner.after_sampling(stage);
+    }
+
+    #[inline]
+    fn final_fit(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
+        self.inner.final_fit(stage);
+    }
+}
 
 /// Scratch buffers reused for every candidate.
 pub(crate) struct Workspace {
@@ -339,7 +455,26 @@ impl<P: Problem, Sc: Scorer<P>, T: Termination, R> StageContext<'_, P, Sc, T, R>
     ///
     /// Returns whether it replaced the incumbent.
     pub(crate) fn consider_derived(&mut self, model: &P::Model, ties: Ties) -> bool {
-        let score = self.scorer.score_full(self.problem, model, self.ws);
+        let score = self.score_derived(model);
+        self.offer_derived(model, score, ties)
+    }
+
+    /// Score a derived candidate exhaustively into the workspace mask,
+    /// without offering it.
+    pub(crate) fn score_derived(&mut self, model: &P::Model) -> Score<Sc::Objective> {
+        self.scorer.score_full(self.problem, model, self.ws)
+    }
+
+    /// Offer the candidate [`Self::score_derived`] just scored to the
+    /// incumbent; the workspace mask must still be its mask.
+    ///
+    /// Returns whether it replaced the incumbent.
+    pub(crate) fn offer_derived(
+        &mut self,
+        model: &P::Model,
+        score: Score<Sc::Objective>,
+        ties: Ties,
+    ) -> bool {
         let accepted = self.best.consider(model, score, &mut self.ws.mask, ties);
         if accepted {
             self.termination.on_new_best(score.support, self.draws);
@@ -374,6 +509,13 @@ where
     }
     let mut sample = vec![0usize; problem.sample_size()];
     let mut draws = 0usize;
+    // The best raw score so far, kept apart from the incumbent's only when
+    // the schedule asks for it (`TRACKS_RAW_BEST`).
+    let mut raw_best = Score {
+        objective: <Sc::Objective as Objective>::worst(),
+        support: 0,
+    };
+    let mut any_raw = false;
 
     while !parts.termination.done(draws) {
         parts.sampler.sample(rng, population, &mut sample);
@@ -391,14 +533,33 @@ where
             ws.residuals_complete = false;
             let cx = VerifyContext {
                 draws,
-                best_support: best.score.support,
+                best_support: if Sch::TRACKS_RAW_BEST {
+                    raw_best.support
+                } else {
+                    best.score.support
+                },
             };
             if !parts.verifier.verify(problem, model, &cx, ws, rng) {
                 continue;
             }
-            let Some(score) = parts.scorer.score_raw(problem, model, best.bound(), ws) else {
+            let bound = if Sch::TRACKS_RAW_BEST {
+                any_raw.then_some(&raw_best)
+            } else {
+                best.bound()
+            };
+            let Some(score) = parts.scorer.score_raw(problem, model, bound, ws) else {
                 continue;
             };
+            if Sch::TRACKS_RAW_BEST {
+                // The incumbent is at least as good as every raw best, so a
+                // candidate that loses to the raw best cannot replace it.
+                if !score.objective.beats(&raw_best.objective, Ties::Strict) {
+                    continue;
+                }
+                raw_best = score;
+                any_raw = true;
+                parts.schedule.on_raw_best(model, &score);
+            }
             if best.consider(model, score, &mut ws.mask, Ties::Strict) {
                 improved = true;
                 parts.termination.on_new_best(score.support, draws);
@@ -656,15 +817,30 @@ mod tests {
         max: usize,
         derived: Option<f64>,
     ) -> (usize, Incumbent<f64, InlierCount>, Budget, Recorder) {
+        let schedule = Recorder {
+            derived,
+            ..Default::default()
+        };
+        run_schedule(problem, verifier, schedule, max)
+    }
+
+    /// Run `max` draws with `verifier` and `schedule`.
+    fn run_schedule<V, S>(
+        problem: &mut Values,
+        verifier: V,
+        schedule: S,
+        max: usize,
+    ) -> (usize, Incumbent<f64, InlierCount>, Budget, S)
+    where
+        V: Verifier<Values, StdRng>,
+        S: Schedule<Values, Count, Budget, StdRng>,
+    {
         let n = problem.num_observations();
         let mut parts = Components {
             sampler: UniformDraw,
             verifier,
             scorer: Count,
-            schedule: Recorder {
-                derived,
-                ..Default::default()
-            },
+            schedule,
             termination: Budget {
                 max,
                 ..Default::default()
@@ -823,5 +999,134 @@ mod tests {
             parts.termination.draws_seen,
             [(1, true, 3), (2, false, 3), (3, false, 3)]
         );
+    }
+
+    /// Records the draws it ran at and offers `model` each time.
+    #[derive(Default)]
+    struct PolishTo {
+        model: f64,
+        calls: Vec<usize>,
+        /// `(seed, seed support, incumbent support)` of every call.
+        seeds: Vec<(f64, usize, usize)>,
+    }
+
+    impl<R> LocalOptimizer<Values, Count, Budget, R> for PolishTo {
+        fn optimize(
+            &mut self,
+            stage: &mut StageContext<'_, Values, Count, Budget, R>,
+            seed: &f64,
+            seed_score: Score<InlierCount>,
+        ) {
+            assert!(stage.best.model.is_some(), "optimized an empty incumbent");
+            self.calls.push(stage.draws);
+            self.seeds
+                .push((*seed, seed_score.support, stage.best.score.support));
+            stage.consider_derived(&self.model, Ties::Strict);
+        }
+    }
+
+    /// Run `max` draws with `verifier`, LO by `lo`, and [`Recorder`] inside.
+    fn run_lo<V: Verifier<Values, StdRng>>(
+        values: Vec<f64>,
+        verifier: V,
+        lo: PolishTo,
+        max: usize,
+    ) -> (Incumbent<f64, InlierCount>, Budget, PolishTo, Recorder) {
+        let schedule = LoOnNewBest::new(lo, Recorder::default());
+        let (_, best, budget, schedule) =
+            run_schedule(&mut Values::new(values), verifier, schedule, max);
+        let LoOnNewBest { lo, inner, .. } = schedule;
+        (best, budget, lo, inner)
+    }
+
+    #[test]
+    fn lo_polishes_a_new_best_before_termination_sees_the_draw() {
+        // No two values are within 0.5 of each other, so every raw model has
+        // support 1; the polished 0.3 explains 0.0 and 0.6.
+        let (best, budget, lo, inner) = run_lo(
+            vec![0.0, 0.6, 1.2, 5.0],
+            NoVerifier,
+            PolishTo {
+                model: 0.3,
+                ..Default::default()
+            },
+            12,
+        );
+        // The first draw's model becomes the incumbent and is polished; no
+        // later raw model beats the polished one, so LO never runs again.
+        assert_eq!(lo.calls, [1]);
+        assert_eq!(best.model, Some(0.3));
+        assert_eq!(best.inliers, [true, true, false, false]);
+        assert_eq!(budget.new_bests, [(1, 1), (2, 1)]);
+        // Termination saw the polished support on the draw that found it.
+        assert_eq!(budget.draws_seen[0], (1, true, 2));
+        assert!(budget.draws_seen[1..]
+            .iter()
+            .all(|&(_, improved, support)| !improved && support == 2));
+        // The inner schedule kept all of its hooks.
+        assert_eq!(inner.log.iter().filter(|&&e| e == "accept").count(), 1);
+        assert_eq!(inner.log.iter().filter(|&&e| e == "draw").count(), 12);
+        assert_eq!(
+            inner.log[inner.log.len() - 2..],
+            ["after_sampling", "final_fit"]
+        );
+    }
+
+    #[test]
+    fn lo_runs_once_on_every_draw_with_a_new_raw_best() {
+        // The polished model explains nothing, so every new best is raw.
+        let (_, budget, lo, _) = run_lo(
+            vec![0.0, 0.1, 0.2, 5.0, 5.1, 9.0],
+            NoVerifier,
+            PolishTo {
+                model: 100.0,
+                ..Default::default()
+            },
+            30,
+        );
+        let mut raw_best_draws: Vec<usize> = budget.new_bests.iter().map(|&(_, d)| d).collect();
+        raw_best_draws.dedup();
+        assert!(raw_best_draws.len() > 1, "the run needs several raw bests");
+        assert_eq!(lo.calls, raw_best_draws);
+    }
+
+    #[test]
+    fn lo_polishes_a_raw_best_that_loses_to_the_polished_incumbent() {
+        // Raw models explain one value, except 20.0 and 20.1, which explain
+        // two; the polished 0.4 explains 0.0 and 0.8. Once a one-value model
+        // is polished, a two-value raw model beats every earlier raw model
+        // but only ties the polished incumbent: it is polished all the same,
+        // and does not replace the incumbent.
+        let (best, _, lo, _) = run_lo(
+            vec![0.0, 0.8, 3.0, 5.0, 7.0, 9.0, 20.0, 20.1],
+            NoVerifier,
+            PolishTo {
+                model: 0.4,
+                ..Default::default()
+            },
+            40,
+        );
+        assert_eq!(lo.seeds.len(), 2, "seeds: {:?}", lo.seeds);
+        assert_eq!(lo.seeds[0].1, 1);
+        let (seed, seed_support, best_support) = lo.seeds[1];
+        assert!(seed == 20.0 || seed == 20.1);
+        assert_eq!((seed_support, best_support), (2, 2));
+        assert_eq!(best.model, Some(0.4));
+    }
+
+    #[test]
+    fn lo_never_runs_without_a_raw_best() {
+        // Every raw candidate is rejected, so none becomes the incumbent.
+        let (best, _, lo, _) = run_lo(
+            vec![0.0, 0.1, 0.2],
+            RejectAll,
+            PolishTo {
+                model: 0.1,
+                ..Default::default()
+            },
+            9,
+        );
+        assert!(lo.calls.is_empty());
+        assert!(best.model.is_none());
     }
 }

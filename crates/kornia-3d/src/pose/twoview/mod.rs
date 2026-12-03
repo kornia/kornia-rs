@@ -156,10 +156,15 @@ pub struct RansacParams {
     /// When `None`, each estimator family preserves its historical default:
     /// 0.9999 for fundamental and essential estimation, 0.99 for homography.
     pub confidence: Option<f64>,
-    /// If true, after the main RANSAC loop refit the model across ALL inliers
-    /// using a least-squares solver (LO-RANSAC). The refit is kept only if it
-    /// improves the inlier reprojection score. Fundamental and homography
-    /// RANSAC honor this flag; default is `false` for backward compatibility.
+    /// If true, refit models on their inliers with a least-squares solver and
+    /// keep a refit only if it scores better. Fundamental RANSAC polishes
+    /// every new best raw minimal model with LO+ during sampling
+    /// (LO-RANSAC), so the adaptive bound uses the polished support, and runs
+    /// DEGENSAC on the winner after sampling. Because the polished support
+    /// stops sampling earlier, a fundamental run with `refit` can end with
+    /// fewer inliers than the same run without it. Homography RANSAC refits the winner once with the DLT
+    /// after the main loop. Essential RANSAC ignores it. Default `false`, for
+    /// backward compatibility.
     pub refit: bool,
 }
 
@@ -726,9 +731,11 @@ impl TwoViewEstimator {
     ///    selection vote). A 200-iter no-improvement break shortcuts the
     ///    wasted work; confidence dropped to 0.99 since H is a model-
     ///    selection oracle, not a final-product matrix.
-    /// 4. **LO+ for F** (Lebeda 2012). Outer-iterated expand-then-contract
-    ///    schedule (4×, 3.4×, …, 1×) × 3 outer rounds; strict-improve gate at
-    ///    the base threshold. **DEGENSAC** (Chum 2004) recovers from
+    /// 4. **LO+ for F** (Lebeda 2012), with `refit`, on every new best raw
+    ///    minimal model during sampling: outer-iterated expand-then-contract schedule
+    ///    (4×, 3.4×, …, 1×) × 3 outer rounds; strict-improve gate at the base
+    ///    threshold.
+    ///    After sampling, **DEGENSAC** (Chum 2004) recovers from
     ///    dominant-plane degeneracy via F = [e′]ₓ H when ≥75% of F's inliers
     ///    are explained by a single plane.
     /// 5. **Two-stage cheirality vote**. `count_cheirality_fast` runs a

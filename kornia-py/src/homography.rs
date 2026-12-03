@@ -188,9 +188,10 @@ pub fn find_homography_py(
 ///     solver: "7point" (default; minimal solutions violating the oriented
 ///             epipolar constraint are skipped) or "8point" for RANSAC;
 ///             method=0 uses 8-point DLT.
-///     refit: after sampling, refine the winner with LO+ threshold annealing
-///            and then DEGENSAC dominant-plane recovery (RANSAC only; ignored
-///            for method=0). Default False.
+///     refit: refine every new best raw minimal model with LO+ threshold
+///            annealing during sampling, then the winner with DEGENSAC
+///            dominant-plane recovery (RANSAC only; ignored for method=0).
+///            Default False.
 ///
 /// Returns:
 ///     `(F, inlier_mask)` where:

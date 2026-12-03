@@ -7,14 +7,15 @@
 //! refit. Candidates are ranked by inlier count, then by the lower sum of
 //! inlier residuals, with an inclusive `residual <= threshold²` test.
 
-use super::local_optimization::{degensac_recover_fundamental, lo_plus_fundamental};
+use super::local_optimization::{degensac_recover_fundamental, LoPlusFundamental};
 use super::{RansacParams, RansacResult, TwoViewError};
 use crate::pose::fundamental::fundamental_8point;
 use crate::pose::fundamental_7pt::fundamental_7point_oriented_into;
 use crate::pose::{essential_5pt, homography_4pt2d, homography_dlt};
 use crate::ransac::engine::{
-    self, Components, CountThenResidual, Incumbent, NoSchedule, NoVerifier, Objective, Problem,
-    Schedule, Score, Scorer, StageContext, Termination, Ties, TwoViewCap, UniformDraw, Workspace,
+    self, Components, CountThenResidual, Incumbent, LoOnNewBest, NoSchedule, NoVerifier, Objective,
+    Problem, Schedule, Score, Scorer, StageContext, Termination, Ties, TwoViewCap, UniformDraw,
+    Workspace,
 };
 use crate::ransac::is_valid_confidence;
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Points, Soa};
@@ -87,7 +88,8 @@ impl<'a> PointPairs<'a> {
     }
 }
 
-/// Run a two-view preset and apply the minimum-support gate.
+/// Run a two-view preset and apply the minimum-support gate. Also returns
+/// the number of draws made.
 fn run_two_view<P, Sc, Sch>(
     mut problem: P,
     scorer: Sc,
@@ -95,7 +97,7 @@ fn run_two_view<P, Sc, Sch>(
     termination: TwoViewCap,
     min_support: usize,
     rng: &mut StdRng,
-) -> Result<RansacResult<Mat3F64>, TwoViewError>
+) -> Result<(RansacResult<Mat3F64>, usize), TwoViewError>
 where
     P: Problem<Model = Mat3F64>,
     Sc: Scorer<P, Objective = CountThenResidual>,
@@ -111,14 +113,17 @@ where
     };
     let mut best = Incumbent::new(vec![false; n]);
     let mut ws = Workspace::new(vec![false; n]);
-    engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
+    let draws = engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
     match best.model {
-        Some(model) if best.score.support >= min_support => Ok(RansacResult {
-            model,
-            inliers: best.inliers,
-            inlier_count: best.score.support,
-            score: best.score.objective.residual,
-        }),
+        Some(model) if best.score.support >= min_support => Ok((
+            RansacResult {
+                model,
+                inliers: best.inliers,
+                inlier_count: best.score.support,
+                score: best.score.objective.residual,
+            },
+            draws,
+        )),
         _ => Err(TwoViewError::RansacFailure),
     }
 }
@@ -126,8 +131,8 @@ where
 /// Whether a post-sampling refit may run: the schedule only refines a
 /// winner that already passes the minimum-support gate.
 #[inline]
-fn refit_allowed<O>(refit: bool, best: &Incumbent<Mat3F64, O>, min_support: usize) -> bool {
-    refit && best.model.is_some() && best.score.support >= min_support
+fn refit_allowed<O>(best: &Incumbent<Mat3F64, O>, min_support: usize) -> bool {
+    best.model.is_some() && best.score.support >= min_support
 }
 
 /// A two-view score from a kernel's `(count, residual sum)`.
@@ -165,11 +170,16 @@ fn count_then_residual((count, residual): (usize, f64)) -> Score<CountThenResidu
 ///   for sampling without replacement reaches `confidence` (default 0.9999).
 ///   A draw whose sample yields no consistent root still counts. Full support
 ///   stops after the current draw.
-/// - **Minimum support:** the winner must have `min_inliers` inliers before
-///   any refit, otherwise the call fails.
-/// - **Refit:** with `refit`, LO+ threshold annealing and then DEGENSAC; each
-///   only replaces the winner with a strictly better model, and the returned
-///   mask, count and score are those of the returned model.
+/// - **Minimum support:** the returned model must have `min_inliers`
+///   inliers, otherwise the call fails.
+/// - **Refit:** with `refit`, LO+ threshold annealing polishes every new
+///   best raw minimal model during sampling, so the adaptive bound uses
+///   the polished support. Once sampling stops, DEGENSAC runs on a winner
+///   with `min_inliers` inliers. Each replaces the incumbent only with a
+///   strictly better model, and the returned mask, count and score are
+///   those of the returned model. The polished support stops sampling
+///   earlier, so the result can have fewer inliers than the same call
+///   without `refit`.
 ///
 /// # Errors
 ///
@@ -192,7 +202,7 @@ pub fn ransac_fundamental(
     x2: &[Vec2F64],
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    ransac_fundamental_impl::<7>(x1, x2, params)
+    fundamental_with_draws::<7>(x1, x2, params).map(|(res, _)| res)
 }
 
 /// Estimate a fundamental matrix with the original eight-point RANSAC solver.
@@ -216,11 +226,16 @@ pub fn ransac_fundamental(
 ///   for sampling without replacement reaches `confidence` (default 0.9999).
 ///   A draw whose sample is degenerate still counts. Full support
 ///   stops after the current draw.
-/// - **Minimum support:** the winner must have `min_inliers` inliers before
-///   any refit, otherwise the call fails.
-/// - **Refit:** with `refit`, LO+ threshold annealing and then DEGENSAC; each
-///   only replaces the winner with a strictly better model, and the returned
-///   mask, count and score are those of the returned model.
+/// - **Minimum support:** the returned model must have `min_inliers`
+///   inliers, otherwise the call fails.
+/// - **Refit:** with `refit`, LO+ threshold annealing polishes every new
+///   best raw minimal model during sampling, so the adaptive bound uses
+///   the polished support. Once sampling stops, DEGENSAC runs on a winner
+///   with `min_inliers` inliers. Each replaces the incumbent only with a
+///   strictly better model, and the returned mask, count and score are
+///   those of the returned model. The polished support stops sampling
+///   earlier, so the result can have fewer inliers than the same call
+///   without `refit`.
 ///
 /// # Errors
 ///
@@ -243,14 +258,16 @@ pub fn ransac_fundamental_8point(
     x2: &[Vec2F64],
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    ransac_fundamental_impl::<8>(x1, x2, params)
+    fundamental_with_draws::<8>(x1, x2, params).map(|(res, _)| res)
 }
 
-fn ransac_fundamental_impl<const SAMPLE_SIZE: usize>(
+/// [`ransac_fundamental`] or [`ransac_fundamental_8point`], by sample size,
+/// together with the number of draws made.
+pub(super) fn fundamental_with_draws<const SAMPLE_SIZE: usize>(
     x1: &[Vec2F64],
     x2: &[Vec2F64],
     params: &RansacParams,
-) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+) -> Result<(RansacResult<Mat3F64>, usize), TwoViewError> {
     let confidence = ransac_confidence(params, 0.9999)?;
     if x1.len() != x2.len() || x1.len() < SAMPLE_SIZE {
         return Err(TwoViewError::InvalidInput {
@@ -267,10 +284,22 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize>(
     };
     // Confidence applies to minimal samples, rather than individual roots.
     let termination = TwoViewCap::new(params.max_iterations, x1.len(), SAMPLE_SIZE, confidence);
-    let schedule = FundamentalRefinement {
-        refit: params.refit,
-        min_support: params.min_inliers,
-    };
+    if !params.refit {
+        return run_two_view(
+            problem,
+            SampsonScorer,
+            NoSchedule,
+            termination,
+            params.min_inliers,
+            &mut rng,
+        );
+    }
+    let schedule = LoOnNewBest::new(
+        LoPlusFundamental::default(),
+        DegensacRecovery {
+            min_support: params.min_inliers,
+        },
+    );
     run_two_view(
         problem,
         SampsonScorer,
@@ -393,15 +422,15 @@ impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for S
     }
 }
 
-/// The fundamental-matrix refit: LO+ threshold annealing, then DEGENSAC,
-/// once after sampling.
-struct FundamentalRefinement {
-    refit: bool,
+/// DEGENSAC dominant-plane recovery, once after sampling, on a winner that
+/// passes the minimum-support gate. Local optimization already ran on every
+/// new best raw model during sampling ([`LoOnNewBest`]).
+struct DegensacRecovery {
     min_support: usize,
 }
 
 impl<'a, const SAMPLE_SIZE: usize, Sc, T>
-    Schedule<FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, StdRng> for FundamentalRefinement
+    Schedule<FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, StdRng> for DegensacRecovery
 where
     Sc: Scorer<FundamentalProblem<'a, SAMPLE_SIZE>, Objective = CountThenResidual>,
     T: Termination,
@@ -410,11 +439,10 @@ where
         &mut self,
         stage: &mut StageContext<'_, FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, StdRng>,
     ) {
-        if !refit_allowed(self.refit, stage.best, self.min_support) {
+        if !refit_allowed(stage.best, self.min_support) {
             return;
         }
-        lo_plus_fundamental(stage);
-        // DEGENSAC safety net: if the LO+ winner sits on a dominant-plane
+        // DEGENSAC safety net: if the polished winner sits on a dominant-plane
         // local optimum (Chum'04), recover the true F via [e']× H. No-op when
         // the scene is non-planar; the strict-improve gate guarantees we
         // never regress from the polished F.
@@ -497,6 +525,7 @@ pub fn ransac_essential_5pt(
         params.min_inliers,
         &mut rng,
     )
+    .map(|(res, _)| res)
 }
 
 /// Five-point essential matrix estimation, scored in pixel space.
@@ -675,6 +704,7 @@ pub fn ransac_homography(
         params.min_inliers,
         &mut rng,
     )
+    .map(|(res, _)| res)
 }
 
 /// Four-point homography estimation in pixel space.
@@ -774,7 +804,7 @@ where
     /// inlier mask and count (#1171 phase A preserves this stale mask).
     fn final_fit(&mut self, stage: &mut StageContext<'_, HomographyProblem<'a>, Sc, T, StdRng>) {
         let best = &mut *stage.best;
-        if !refit_allowed(self.refit, best, self.min_support) || best.score.support < 4 {
+        if !self.refit || !refit_allowed(best, self.min_support) || best.score.support < 4 {
             return;
         }
         let points = &stage.problem.points;

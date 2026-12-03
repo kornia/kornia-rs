@@ -135,6 +135,11 @@ fn bench_fundamental(c: &mut Criterion) {
             confidence: Some(0.999_999),
             ..Default::default()
         };
+        // LO+ on every new best raw model, and DEGENSAC after sampling.
+        let refit_params = RansacParams {
+            refit: true,
+            ..params
+        };
         group.bench_function(BenchmarkId::new("7point", ratio), |bench| {
             bench.iter(|| {
                 std::hint::black_box(
@@ -150,6 +155,30 @@ fn bench_fundamental(c: &mut Criterion) {
                         std::hint::black_box(&a),
                         std::hint::black_box(&b),
                         &params,
+                    )
+                    .unwrap(),
+                )
+            });
+        });
+        group.bench_function(BenchmarkId::new("7point_refit", ratio), |bench| {
+            bench.iter(|| {
+                std::hint::black_box(
+                    ransac_fundamental(
+                        std::hint::black_box(&a),
+                        std::hint::black_box(&b),
+                        &refit_params,
+                    )
+                    .unwrap(),
+                )
+            });
+        });
+        group.bench_function(BenchmarkId::new("8point_refit", ratio), |bench| {
+            bench.iter(|| {
+                std::hint::black_box(
+                    ransac_fundamental_8point(
+                        std::hint::black_box(&a),
+                        std::hint::black_box(&b),
+                        &refit_params,
                     )
                     .unwrap(),
                 )

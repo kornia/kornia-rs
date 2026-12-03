@@ -210,8 +210,10 @@ fn test_ransac_fundamental_seven_matches_and_all_roots() -> Result<(), TwoViewEr
     Ok(())
 }
 
-/// Verify that enabling the LO-refit step either matches or improves the
+/// On this seeded scene, enabling the LO-refit step matches or improves the
 /// plain-RANSAC result (more inliers *or* a lower Sampson score on ties).
+/// This is not a guarantee: the polished support stops sampling earlier, so
+/// another scene can end with fewer inliers.
 ///
 /// Synthetic scene: pinhole camera, 100 noisy correspondences + 20
 /// outliers with fixed seed so the test is fully deterministic.
@@ -1699,6 +1701,51 @@ fn two_view_with_outliers(
         x2.push(Vec2F64::new(next() * 640.0, next() * 480.0));
     }
     (x1, x2)
+}
+
+/// With `refit`, LO+ polishes every new best raw model during sampling, so the
+/// adaptive cap tightens with the polished support and the preset draws less
+/// than plain RANSAC on the same seed. Polishing only after sampling would
+/// draw exactly as often, because sampling consumes the RNG identically.
+#[test]
+fn fundamental_refit_polishes_during_sampling() -> Result<(), TwoViewError> {
+    let (x1, x2) = two_view_with_outliers(150, 150, 0.8, 0x10);
+    let plain = RansacParams {
+        max_iterations: 20_000,
+        threshold: 1.0,
+        min_inliers: 8,
+        random_seed: Some(7),
+        confidence: None,
+        refit: false,
+    };
+    let refit = RansacParams {
+        refit: true,
+        ..plain
+    };
+    type WithDraws = fn(
+        &[Vec2F64],
+        &[Vec2F64],
+        &RansacParams,
+    ) -> Result<(RansacResult<Mat3F64>, usize), TwoViewError>;
+    let solvers: [(&str, WithDraws); 2] = [
+        ("seven-point", fundamental_with_draws::<7>),
+        ("eight-point", fundamental_with_draws::<8>),
+    ];
+    for (name, solve) in solvers {
+        let (plain_res, plain_draws) = solve(&x1, &x2, &plain)?;
+        let (refit_res, refit_draws) = solve(&x1, &x2, &refit)?;
+        assert!(
+            refit_draws < plain_draws,
+            "{name}: the cap did not see LO ({refit_draws} vs {plain_draws} draws)"
+        );
+        assert!(
+            refit_res.inlier_count > plain_res.inlier_count,
+            "{name}: LO did not raise the support ({} vs {})",
+            refit_res.inlier_count,
+            plain_res.inlier_count
+        );
+    }
+    Ok(())
 }
 
 /// With `refit`, LO+ and DEGENSAC only replace the winner through the

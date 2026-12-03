@@ -194,8 +194,9 @@ fn result_to_py(py: Python<'_>, result: TwoViewResult) -> PyTwoViewPose {
 ///     threshold: inlier threshold in pixels (Sampson). Default 1.0.
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: optional RNG seed for deterministic runs.
-///     refit: re-fit across all inliers after the main loop (LO-RANSAC).
-///         Default True. Only the homography arm honors this today.
+///     refit: refine every new best raw minimal model with LO+ threshold
+///         annealing during sampling (LO-RANSAC), then the winner with
+///         DEGENSAC dominant-plane recovery. Default True.
 #[pyclass(name = "Fundamental8ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyFundamental8ptSolver {
