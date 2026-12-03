@@ -24,9 +24,8 @@
 //! (local optimization, repairs, final fits) never pass the verifier;
 //! schedules offer them through [`StageContext::consider_derived`], which
 //! scores them exhaustively and replaces the incumbent through
-//! [`Incumbent::consider`] under an explicit [`Ties`] rule. The one other
-//! replacement path, [`Incumbent::consider_keeping_mask`], exists only for two
-//! legacy final fits that keep their pre-refit mask.
+//! [`Incumbent::consider`] under an explicit [`Ties`] rule, so a returned
+//! model always comes with its own mask and score.
 //!
 //! This is phase A of #1171: each public entry point plugs in *legacy*
 //! components that reproduce its previous loop exactly, including its RNG

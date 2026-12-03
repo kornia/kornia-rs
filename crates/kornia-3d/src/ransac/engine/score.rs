@@ -104,19 +104,17 @@ pub(crate) struct Score<O> {
 
 /// The best hypothesis so far: model, score and inlier mask.
 ///
-/// The engine replaces it only through [`Incumbent::consider`], and through
-/// [`Incumbent::consider_keeping_mask`] for two legacy final fits. Either way
-/// `score.support` is the support of the mask in [`Self::inliers`].
+/// The engine replaces it only through [`Incumbent::consider`], which installs
+/// a model together with its own score and mask, so `score.support` is always
+/// the support of [`Self::inliers`] and both describe [`Self::model`].
 #[derive(Debug, Clone)]
 pub(crate) struct Incumbent<M, O> {
     /// Best model, or `None` before the first accepted candidate.
     pub model: Option<M>,
     /// Score of [`Self::model`]; [`Objective::worst`] with zero support
-    /// while there is no model. After [`Self::consider_keeping_mask`] the
-    /// objective is the new model's and the support the kept mask's.
+    /// while there is no model.
     pub score: Score<O>,
-    /// Inlier mask of [`Self::model`], or of the previous model after
-    /// [`Self::consider_keeping_mask`].
+    /// Inlier mask of [`Self::model`].
     pub inliers: Vec<bool>,
 }
 
@@ -157,24 +155,6 @@ impl<M: Clone, O: Objective> Incumbent<M, O> {
         self.model = Some(model.clone());
         self.score = score;
         std::mem::swap(&mut self.inliers, mask);
-        true
-    }
-
-    /// Replace the model and the objective if `objective` beats the
-    /// incumbent's under `ties`, but keep the inlier mask and its support.
-    ///
-    /// Reproduces two legacy final fits that return the pre-refit mask: the
-    /// homography DLT refit and the PnP refit. Fixing those stale masks is a
-    /// separate, deliberate behaviour change (#1171 phase B). Keeping the
-    /// support with the mask means every reader of `score.support` still
-    /// sees the size of the returned consensus set.
-    #[inline]
-    pub(crate) fn consider_keeping_mask(&mut self, model: &M, objective: O, ties: Ties) -> bool {
-        if !objective.beats(&self.score.objective, ties) {
-            return false;
-        }
-        self.model = Some(model.clone());
-        self.score.objective = objective;
         true
     }
 }
@@ -240,24 +220,5 @@ mod tests {
         assert!(best.consider(&8, two, &mut tie, Ties::AcceptTies));
         assert_eq!(best.model, Some(8));
         assert_eq!(best.inliers, [false, true, true]);
-    }
-
-    #[test]
-    fn consider_keeping_mask_leaves_the_mask_and_its_support_in_place() {
-        let mut best = Incumbent::<u8, InlierCount>::new(vec![false; 3]);
-        let mut mask = vec![true, false, true];
-        let two = Score {
-            objective: InlierCount(2),
-            support: 2,
-        };
-        assert!(best.consider(&1, two, &mut mask, Ties::Strict));
-        // A refit that would count three inliers replaces the model, but the
-        // mask and its support of two stay.
-        assert!(best.consider_keeping_mask(&2, InlierCount(3), Ties::AcceptTies));
-        assert!(!best.consider_keeping_mask(&3, InlierCount(2), Ties::AcceptTies));
-        assert_eq!(best.model, Some(2));
-        assert_eq!(best.score.objective, InlierCount(3));
-        assert_eq!(best.score.support, 2);
-        assert_eq!(best.inliers, [true, false, true]);
     }
 }

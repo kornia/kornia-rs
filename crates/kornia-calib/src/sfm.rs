@@ -566,10 +566,10 @@ fn reconstruct_inner(
         // on EuRoC MH01, global RMSE rose WITH the registered count: 34 cams 10.4 px, 38 at 23.2.
         let accepted = pnp.as_ref().ok().and_then(|r| {
             let pose = pose_from_pnp(r.pose.rotation, r.pose.translation);
-            // Score BOTH the refit pose and the RANSAC consensus, keep the larger: `inliers` is
-            // classified against the PRE-refit minimal-sample model, so it under-counts — a
-            // 107-inlier consensus has been seen reclassifying to under 30 against its own refit.
-            // Same threshold for both.
+            // Score the returned pose here too and keep the larger count: `inliers` is the
+            // returned pose's own set, but RANSAC counts strictly (`<`) in f32 while this recount
+            // is inclusive (`<=`) in f64, so the two can differ at the threshold. Same threshold
+            // for both.
             let n_refit = wp
                 .iter()
                 .zip(ip.iter())
