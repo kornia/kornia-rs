@@ -1,6 +1,6 @@
 //! Pose representation utilities.
 
-use kornia_algebra::{Mat3F64, Vec3F64};
+use kornia_algebra::{Mat3F64, Mat4F64, Vec3F64, Vec4F64, SE3F64, SO3F64};
 
 /// A rigid 3D pose that maps points from world frame to camera frame.
 ///
@@ -184,6 +184,123 @@ impl Pose3d {
     pub fn untransform_point(&self, point_cam: &Vec3F64) -> Vec3F64 {
         self.inverse().transform_point(point_cam)
     }
+
+    /// Create a pose from a 4x4 homogeneous transformation matrix.
+    ///
+    /// Extracts the upper-left 3x3 rotation block and upper-right 3x1
+    /// translation vector, ignoring the homogeneous bottom row.
+    ///
+    /// This sits alongside [`SE3F64::from_matrix`]: whereas [`SE3F64`] stores a
+    /// unit quaternion rotation through `SO3F64`, [`Pose3d`] copies
+    /// `(rotation, translation)` verbatim without quaternion conversion or
+    /// orthonormalization.
+    ///
+    /// # Arguments
+    ///
+    /// * `m` - 4x4 homogeneous matrix mapping world points into camera frame.
+    ///
+    /// # Returns
+    ///
+    /// A [`Pose3d`] with `rotation` and `translation` extracted from `m`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_3d::pose::Pose3d;
+    /// use kornia_algebra::Mat4F64;
+    ///
+    /// assert_eq!(Pose3d::from_matrix(&Mat4F64::IDENTITY), Pose3d::IDENTITY);
+    /// ```
+    pub fn from_matrix(m: &Mat4F64) -> Self {
+        let (cx, cy, cz, ct) = (m.x_axis(), m.y_axis(), m.z_axis(), m.w_axis());
+        let rotation = Mat3F64::from_cols(
+            Vec3F64::new(cx.x, cx.y, cx.z),
+            Vec3F64::new(cy.x, cy.y, cy.z),
+            Vec3F64::new(cz.x, cz.y, cz.z),
+        );
+        let translation = Vec3F64::new(ct.x, ct.y, ct.z);
+        Self::new(rotation, translation)
+    }
+
+    /// Convert to a 4x4 homogeneous transformation matrix.
+    ///
+    /// Upper-left 3x3 is `self.rotation`, upper-right 3x1 is `self.translation`,
+    /// and the bottom row is `[0.0, 0.0, 0.0, 1.0]`. Unlike [`SE3F64::matrix`],
+    /// this assembles `self.rotation` directly without quaternion conversion.
+    ///
+    /// # Returns
+    ///
+    /// The 4x4 homogeneous matrix representation of `self`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_3d::pose::Pose3d;
+    /// use kornia_algebra::Mat4F64;
+    ///
+    /// assert_eq!(Pose3d::IDENTITY.to_matrix(), Mat4F64::IDENTITY);
+    /// ```
+    pub fn to_matrix(&self) -> Mat4F64 {
+        let (rx, ry, rz) = (
+            self.rotation.x_axis(),
+            self.rotation.y_axis(),
+            self.rotation.z_axis(),
+        );
+        let t = self.translation;
+        Mat4F64::from_cols(
+            Vec4F64::new(rx.x, rx.y, rx.z, 0.0),
+            Vec4F64::new(ry.x, ry.y, ry.z, 0.0),
+            Vec4F64::new(rz.x, rz.y, rz.z, 0.0),
+            Vec4F64::new(t.x, t.y, t.z, 1.0),
+        )
+    }
+
+    /// Convert this pose into a rigid [`SE3F64`].
+    ///
+    /// Projects `self.rotation` onto the nearest proper rotation in `SO(3)` via
+    /// [`SO3F64::from_matrix_nearest`] so scaled or drifted matrices still
+    /// yield a unit quaternion.
+    ///
+    /// # Returns
+    ///
+    /// `Some(se3)` with unit rotation and `self.translation`, or `None` if
+    /// `self.rotation` or `self.translation` has a non-finite entry, or if the
+    /// polar-projection SVD does not converge.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_3d::pose::Pose3d;
+    /// use kornia_algebra::{Mat3F64, Vec3F64};
+    ///
+    /// let drifted = Pose3d::new(Mat3F64::IDENTITY * 1.05, Vec3F64::new(1.0, 2.0, 3.0));
+    /// let se3 = drifted.to_se3().ok_or("non-finite pose")?;
+    /// assert!((se3.r.q.length() - 1.0).abs() < 1e-12);
+    /// assert_eq!(se3.t, Vec3F64::new(1.0, 2.0, 3.0));
+    /// # Ok::<(), &str>(())
+    /// ```
+    pub fn to_se3(&self) -> Option<SE3F64> {
+        if !self.translation.to_array().iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        SO3F64::from_matrix_nearest(&self.rotation).map(|r| SE3F64::new(r, self.translation))
+    }
+}
+
+impl From<SE3F64> for Pose3d {
+    /// Convert from [`SE3F64`] to [`Pose3d`].
+    #[inline]
+    fn from(se3: SE3F64) -> Self {
+        Self::new(se3.r.matrix(), se3.t)
+    }
+}
+
+impl From<Pose3d> for Mat4F64 {
+    /// Convert from [`Pose3d`] to a homogeneous 4x4 [`Mat4F64`].
+    #[inline]
+    fn from(pose: Pose3d) -> Self {
+        pose.to_matrix()
+    }
 }
 
 impl Default for Pose3d {
@@ -325,5 +442,58 @@ mod tests {
         let recomposed = delta.compose(&prev);
         assert!((recomposed.translation - next.translation).length() < 1e-10);
         assert_eq!(recomposed.rotation, next.rotation);
+    }
+
+    #[test]
+    fn test_matrix_roundtrip_and_bottom_row() {
+        let pose = Pose3d::new(rotation(), Vec3F64::new(1.5, -2.25, 4.0));
+        let m: super::Mat4F64 = pose.into();
+        assert_eq!(m, pose.to_matrix());
+        assert_eq!(Pose3d::from_matrix(&m), pose);
+
+        // Bottom row must be ignored when reading from a Mat4F64.
+        let (cx, cy, cz, ct) = (m.x_axis(), m.y_axis(), m.z_axis(), m.w_axis());
+        let dirty = super::Mat4F64::from_cols(
+            super::Vec4F64::new(cx.x, cx.y, cx.z, 0.1),
+            super::Vec4F64::new(cy.x, cy.y, cy.z, -0.2),
+            super::Vec4F64::new(cz.x, cz.y, cz.z, 0.3),
+            super::Vec4F64::new(ct.x, ct.y, ct.z, 2.5),
+        );
+        assert_eq!(Pose3d::from_matrix(&dirty), pose);
+
+        // Non-orthonormal / scaled rotations survive verbatim unlike SE3F64::from_matrix.
+        let scaled = Pose3d::new(rotation() * 1.5, Vec3F64::new(-0.5, 2.0, 3.5));
+        assert_eq!(Pose3d::from_matrix(&scaled.to_matrix()), scaled);
+    }
+
+    #[test]
+    fn test_se3_roundtrip_projection_and_non_finite() {
+        let t = Vec3F64::new(-2.0, 0.5, 7.25);
+        let pose = Pose3d::new(rotation(), t);
+        let se3 = pose.to_se3().unwrap();
+        assert!((se3.r.q.length() - 1.0).abs() < 1e-12);
+        assert_eq!(se3.t, t);
+        let back = Pose3d::from(se3);
+        assert!(back.rotation.abs_diff_eq(pose.rotation.0, 1e-12));
+        assert_eq!(back.translation, t);
+
+        // Drifted scale, reflection, and matrix where `svd3_f64` leaves ~3e-4 asymmetry all project via #1411.
+        let mirror = Mat3F64::from_diagonal(Vec3F64::new(1.0, 1.0, -1.0));
+        let asym = Mat3F64::from_cols_array(&[-0.2, 0.6, -0.6, -0.3, 0.6, -0.3, 0.0, 0.9, -0.8]);
+        for m in [rotation() * 1.05, rotation() * mirror, asym] {
+            let proj = Pose3d::new(m, t).to_se3().unwrap();
+            assert!((proj.r.q.length() - 1.0).abs() < 1e-12);
+            assert!((proj.r.matrix().determinant() - 1.0).abs() < 1e-12);
+            assert_eq!(proj.t, t);
+        }
+
+        // Non-finite rotation or translation must return None instead of silent NaN.
+        let mut bad_r = pose;
+        bad_r.rotation.x_axis.x = f64::NAN;
+        assert!(bad_r.to_se3().is_none());
+
+        let mut bad_t = pose;
+        bad_t.translation.z = f64::INFINITY;
+        assert!(bad_t.to_se3().is_none());
     }
 }
