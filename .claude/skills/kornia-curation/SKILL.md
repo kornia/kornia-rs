@@ -14,10 +14,11 @@ cross-checks it.
 | Fact | Source | Restated in skills? |
 |---|---|---|
 | MSRV | root `Cargo.toml` `rust-version` | yes, in skills, AGENTS.md, CONTRIBUTING.md, Copilot instructions |
+| Edition | root `Cargo.toml` `[workspace.package] edition` | yes, same docs as MSRV; name only the workspace edition there |
 | Publish set / order | `scripts/release_rust.sh` (`PUBLISH_ORDER`, `NOT_PUBLISHED`) | no — link only; a sentence calling a `PUBLISH_ORDER` crate (`kornia-x` or short name) excluded / not published fails the check |
 | pixi tasks | `pixi.toml` `[tasks]` / `[feature.*.tasks]` | yes, every `pixi run [-e env] <task>` is checked |
 | CI commands | `.github/workflows/*.yml` | summarised; workflow file wins |
-| Crates | `crates/*` | yes, names in `kornia-arch` are checked |
+| Crates | `crates/*` | yes, the Core Crates table in AGENTS.md is checked |
 | Paths cited in skills | the tree | yes, backticked paths under `crates/`, `scripts/`, `kornia-py/`, `kornia-cpp/`, `docs/`, `.github/` |
 | Review eval cases | `kornia-code-review/evals/` | yes, files present and `patch.diff` applies |
 | Features | each crate's `Cargo.toml` | summarised |

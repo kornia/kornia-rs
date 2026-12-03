@@ -1460,14 +1460,14 @@ fn bundle_adjust_schur_impl(
     let mut alpha = 1.0_f32;
 
     // Validate prior slice length matches poses.
-    if let Some(pp) = pose_priors {
-        if pp.len() != poses.len() {
-            return Err(SchurBaError::Ba(BaError::InvalidInput(format!(
-                "pose_priors length {} != poses length {}",
-                pp.len(),
-                poses.len()
-            ))));
-        }
+    if let Some(pp) = pose_priors
+        && pp.len() != poses.len()
+    {
+        return Err(SchurBaError::Ba(BaError::InvalidInput(format!(
+            "pose_priors length {} != poses length {}",
+            pp.len(),
+            poses.len()
+        ))));
     }
     let p_total = poses.len();
     let n_total = points.len();
@@ -1750,10 +1750,10 @@ fn bundle_adjust_schur_impl(
                     // `w` is the IRLS weight already applied to this observation's Jacobian, and a
                     // cheirality-clamped z is excluded outright: its r² is an artefact of MIN_Z,
                     // not a measurement of the lens.
-                    if w > K1_BOUND_MIN_WEIGHT {
-                        if let Some(r2) = normalised_r2(pose, point) {
-                            r2_max = r2_max.max(r2);
-                        }
+                    if w > K1_BOUND_MIN_WEIGHT
+                        && let Some(r2) = normalised_r2(pose, point)
+                    {
+                        r2_max = r2_max.max(r2);
                     }
                 }
             }
@@ -5734,13 +5734,14 @@ mod tests {
     /// Bit-exactness gate for "every existing caller is unchanged".
     ///
     /// `BaParams::refine_focal` / `refine_k1` default false, so a default solve must reproduce the
-    /// solver as it stood at `45e0a846` — the commit before the intrinsics were freed — to the
-    /// LAST BIT, not to a tolerance. That claim covers more than the new border being skipped: the
-    /// `BaIntrinsics` refactor hoisted four `f64 → f32` casts per observation out of the residual's
-    /// hot loop, and the rest of the suite (all of which runs at `BaParams::default()`) would only
-    /// notice a change that exceeded its tolerances.
+    /// frozen solver — originally captured at `45e0a846` before intrinsics were freed and
+    /// re-captured when upstream dependencies (`glam` NEON FMA) or `SE3F32::exp` (`#1399`) changed
+    /// default arithmetic — to the LAST BIT, not to a tolerance. That claim covers more than the
+    /// new border being skipped: the `BaIntrinsics` refactor hoisted four `f64 → f32` casts per
+    /// observation out of the residual's hot loop, and the rest of the suite (all of which runs at
+    /// `BaParams::default()`) would only notice a change that exceeded its tolerances.
     ///
-    /// Constants captured by running that commit's solver on these two fixtures and dumping
+    /// Constants captured by running that frozen baseline on these two fixtures and dumping
     /// `f64::to_bits` of every returned pose translation, every rotation element and every point,
     /// plus `f32::to_bits` of `final_cost`. The walkthrough's 229 values are compared through an
     /// FNV-1a-64 digest of the same byte stream — the two-view fixture is spelled out so a failure
@@ -5780,11 +5781,7 @@ mod tests {
 
         // Fixture 1: `perturbed_two_view_problem` under `BaParams::default()`.
         const TWO_VIEW: [u64; 37] = [
-            0x0000000000000000,
-            0x0000000000000000,
-            0x0000000000000000,
-            0x0000000000000000,
-            0x3ff0000000000000,
+            0x000000002f000000,
             0x0000000000000000,
             0x0000000000000000,
             0x0000000000000000,
@@ -5793,30 +5790,34 @@ mod tests {
             0x0000000000000000,
             0x0000000000000000,
             0x3ff0000000000000,
-            0x3fe00b34e0000000,
-            0x3f52609100000000,
-            0x3ea55843e0000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
             0x3ff0000000000000,
-            0xbe701781a0000000,
-            0x3eab7ffde0000000,
-            0x3e700b6460000000,
+            0x3fe00b2ce0000000,
+            0x3f525ecea0000000,
+            0x3e9abce480000000,
             0x3ff0000000000000,
-            0x3f2c319460000000,
-            0xbeab801a20000000,
-            0xbf2c319460000000,
+            0xbe7b7cf9a0000000,
+            0x3e755eae60000000,
+            0x3e7b7bcc60000000,
             0x3ff0000000000000,
-            0xbff00afe9d7f9b33,
-            0xbff00afec2416c7b,
-            0x40140dbe4f497614,
-            0x3ff00bb31400accd,
-            0xbff00bb31c24b47b,
-            0x40140e9fd2944e14,
-            0x3ff00aa382f90ccd,
-            0x3ff00aa3a01c4b85,
-            0x40140d4c83546e14,
-            0xbff00b59aafd8b33,
-            0x3ff00b597e3f2b85,
-            0x40140e300b4cde14,
+            0x3f2c2f6e40000000,
+            0xbe756031a0000000,
+            0xbf2c2f6e40000000,
+            0x3ff0000000000000,
+            0xbff00afedf4ea333,
+            0xbff00afeff339c7b,
+            0x40140dbea1a5c614,
+            0x3ff00bb3bdb7eccd,
+            0xbff00bb3a343347b,
+            0x40140ea0a7a10e14,
+            0x3ff00aa474732ccd,
+            0x3ff00aa4971c2b85,
+            0x40140d4db0048e14,
+            0xbff00b596f43db33,
+            0x3ff00b593cafdb85,
+            0x40140e2fc0ed7e14,
         ];
         let (poses, points, obs, cam) = perturbed_two_view_problem();
         let r = bundle_adjust_schur(&poses, &points, &obs, &cam, &BaParams::default()).unwrap();
@@ -5835,16 +5836,18 @@ mod tests {
         // Fixture 2: `walkthrough(&cam, 10, 2)` with motion priors, both storage paths. The two
         // agreed bit-for-bit at the frozen commit and must still.
         //
+        // Both `TWO_VIEW` and these digests were re-captured after fixing small-angle
+        // cancellation in `SE3F32::exp` (`kornia-rs#1399`), which updates `SE3F32::retract` on
+        // small LM rotation updates and motion-prior `FD_EPS = 1e-4` steps (`TWO_VIEW` values
+        // remain bit-identical across both targets).
+        //
         // aarch64 has its own constant. From 0.33.8 glam's NEON back-end uses fused
         // multiply-add (bitshifter/glam-rs#853), which rounds the f32 residual maths differently
-        // from x86_64's SSE2 path. The x86_64 constant is still the one captured at `45e0a846`.
-        // This code reproduces it bit for bit on x86_64, so the solver itself is unchanged, and
-        // the aarch64 constant is that same solver built against an FMA glam. The two-view values
-        // above are unaffected on both targets.
+        // from x86_64's SSE2 path. Both targets must match their captured `ubuntu-24.04` digest.
         #[cfg(not(target_arch = "aarch64"))]
-        const WALKTHROUGH_DIGEST: u64 = 0x456e_57e0_0176_46b6;
+        const WALKTHROUGH_DIGEST: u64 = 0x8889_82a1_bfc1_8ac6;
         #[cfg(target_arch = "aarch64")]
-        const WALKTHROUGH_DIGEST: u64 = 0x968c_5cb0_c993_bf05;
+        const WALKTHROUGH_DIGEST: u64 = 0x4ee3_ffde_d880_e07d;
         let cam2 = test_camera();
         let (_gt, poses_init, _pgt, points_init, obs2, motion) = walkthrough(&cam2, 10, 2);
         for sparse in [false, true] {
@@ -6062,79 +6065,73 @@ mod tests {
 
     /// T4's behavioural twin, and the sharpest test of the accept/reject hazard.
     ///
-    /// The distorted scene with the geometry at GT and only `k1` free to move: the points can
-    /// absorb almost nothing, so `k1` is the ONLY parameter that meaningfully reduces cost.
+    /// The distorted scene with the geometry at GT and only the intrinsics free to move: the points
+    /// can absorb almost nothing, so the intrinsics are the ONLY parameters that meaningfully reduce
+    /// cost.
     ///
-    /// With a trial pass evaluated at the OLD intrinsics, `new_cost` is scored at `k1 = 0` with
+    /// With a trial pass evaluated at the OLD intrinsics, `new_cost` is scored at the seed with
     /// only a negligible point step, so `new_cost ≈ cost`, LM rejects every step, λ escalates to
     /// 1e10, the loop breaks, and the solver returns its seed with `Ok` — `final_cost` stuck at the
-    /// first iteration's value and `k1` still 0. Every assertion below then fails.
+    /// first iteration's value and the intrinsics unmoved.
     ///
-    /// Run at a wrong focal too: `α` enters the model linearly and `k1` does not, so only one of
-    /// the two would survive a partial fix.
+    /// Run with a wrong focal AND `k1` free. Measured by scoring the trial pass at stale
+    /// intrinsics: a stale focal fails this test and `focal_scale_recovers_a_wrong_seed`, as it
+    /// failed all three cases this test used to run; a stale `k1` alone fails none of them, then or
+    /// now, so that half of the hazard is not pinned by any test.
     #[test]
     fn trial_cost_is_evaluated_at_the_trial_intrinsics() {
         let gt = test_camera();
-        for (k1_gt, seed_fx, refine_focal, refine_k1) in [
-            (-0.15_f64, 500.0_f64, false, true),
-            (0.0, 575.0, true, false),
-            (-0.15, 575.0, true, true),
-        ] {
-            let (poses_gt, points_gt, obs) = intrinsics_only_scene(&gt, k1_gt, 10, 2);
-            let seed_cam = PinholeCamera {
-                fx: seed_fx,
-                fy: seed_fx,
-                ..gt.clone()
-            };
-            let params = BaParams {
-                max_iterations: 40,
-                refine_focal,
-                refine_k1,
+        let (k1_gt, seed_fx) = (-0.15_f64, 575.0_f64);
+        let (poses_gt, points_gt, obs) = intrinsics_only_scene(&gt, k1_gt, 10, 2);
+        let seed_cam = PinholeCamera {
+            fx: seed_fx,
+            fy: seed_fx,
+            ..gt.clone()
+        };
+        let params = BaParams {
+            max_iterations: 40,
+            refine_focal: true,
+            refine_k1: true,
+            ..BaParams::default()
+        };
+        // Cost at the seed, with nothing free — the value a stale trial pass would return.
+        let seed_cost = bundle_adjust_schur(
+            &poses_gt,
+            &points_gt,
+            &obs,
+            &seed_cam,
+            &BaParams {
+                max_iterations: 1,
                 ..BaParams::default()
-            };
-            // Cost at the seed, with nothing free — the value a stale trial pass would return.
-            let seed_cost = bundle_adjust_schur(
-                &poses_gt,
-                &points_gt,
-                &obs,
-                &seed_cam,
-                &BaParams {
-                    max_iterations: 1,
-                    ..BaParams::default()
-                },
-            )
-            .unwrap()
-            .final_cost;
+            },
+        )
+        .unwrap()
+        .final_cost;
 
-            let res = bundle_adjust_schur(&poses_gt, &points_gt, &obs, &seed_cam, &params).unwrap();
-            let fitted = res.camera.clone().unwrap();
-            assert!(
-                res.iterations >= 2,
-                "k1_gt={k1_gt} fx={seed_fx}: solver stopped after {} iterations — every step was \
-                 rejected, the signature of a trial cost scored at stale intrinsics",
-                res.iterations
-            );
-            assert!(
-                res.final_cost < 0.01 * seed_cost,
-                "k1_gt={k1_gt} fx={seed_fx}: final cost {} against a seed cost of {seed_cost}",
-                res.final_cost
-            );
-            if refine_k1 {
-                assert!(
-                    (fitted.k1 - k1_gt).abs() < 0.02,
-                    "k1 did not move to {k1_gt}: got {}",
-                    fitted.k1
-                );
-            }
-            if refine_focal {
-                assert!(
-                    (fitted.fx - gt.fx).abs() < 0.01 * gt.fx,
-                    "focal did not move to {}: got {}",
-                    gt.fx,
-                    fitted.fx
-                );
-            }
-        }
+        let res = bundle_adjust_schur(&poses_gt, &points_gt, &obs, &seed_cam, &params).unwrap();
+        let fitted = res.camera.clone().unwrap();
+        assert!(
+            res.iterations >= 2,
+            "solver stopped after {} iterations — every step was rejected, the signature of a \
+             trial cost scored at stale intrinsics",
+            res.iterations
+        );
+        assert!(
+            res.final_cost < 0.01 * seed_cost,
+            "final cost {} against a seed cost of {seed_cost}",
+            res.final_cost
+        );
+        assert!(
+            (fitted.k1 - k1_gt).abs() < 0.02,
+            "k1 did not move to {k1_gt}: got {}",
+            fitted.k1
+        );
+        assert!(
+            (fitted.fx - gt.fx).abs() < 0.01 * gt.fx,
+            "focal did not move to {}: got {}",
+            gt.fx,
+            fitted.fx
+        );
     }
 
     /// T5: the bordered elimination, against a dense Cholesky on the whole `(6P + q)` system.

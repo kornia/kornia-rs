@@ -1710,10 +1710,9 @@ impl PyImageApi {
                 },
             ..
         } = &me.backing
+            && obj.bind(py).cast::<numpy::PyUntypedArray>().is_ok()
         {
-            if obj.bind(py).cast::<numpy::PyUntypedArray>().is_ok() {
-                return Ok(obj.clone_ref(py));
-            }
+            return Ok(obj.clone_ref(py));
         }
         // Owned, dlpack-imported, or buffer-backed borrow: build a view (Image as base).
         let dtype = me.dtype;
@@ -3772,17 +3771,16 @@ impl PyImageApi {
         // GPU ops work), rather than a raw host-unusable pointer. Host tensors
         // fall through to the zero-copy host borrow below.
         #[cfg(feature = "cuda")]
-        if let Ok(dev) = obj.call_method0("__dlpack_device__") {
-            if let Ok((ty, _id)) = dev.extract::<(i32, i32)>() {
-                if ty == dlpack_rs::ffi::DLDeviceType::kDLCUDA as i32 {
-                    let arc = crate::cuda_ext::dlpack_to_device_arc(py, obj)?;
-                    let cs = default_color_space(arc.channels());
-                    let mode = mode_for_dtype(arc.dtype_enum(), arc.channels());
-                    // Always a zero-copy alias into the producer's buffer, so
-                    // mark it read-only (writes would land in producer memory).
-                    return Ok(Self::from_device_arc(arc, true, cs, mode));
-                }
-            }
+        if let Ok(dev) = obj.call_method0("__dlpack_device__")
+            && let Ok((ty, _id)) = dev.extract::<(i32, i32)>()
+            && ty == dlpack_rs::ffi::DLDeviceType::kDLCUDA as i32
+        {
+            let arc = crate::cuda_ext::dlpack_to_device_arc(py, obj)?;
+            let cs = default_color_space(arc.channels());
+            let mode = mode_for_dtype(arc.dtype_enum(), arc.channels());
+            // Always a zero-copy alias into the producer's buffer, so
+            // mark it read-only (writes would land in producer memory).
+            return Ok(Self::from_device_arc(arc, true, cs, mode));
         }
 
         // DLPack import design: zero-copy via producer keep-alive + capsule consumption.

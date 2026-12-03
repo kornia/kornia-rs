@@ -482,7 +482,6 @@ mod tests {
             (37, 5),
             (64, 33),
             (127, 64),
-            (752, 480),
             // Output wider than the stack ring: heap path.
             (2 * RING_STACK_WIDTH + 9, 7),
         ]

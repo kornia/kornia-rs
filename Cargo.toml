@@ -12,7 +12,7 @@ default-members = ["crates/*"]
 [workspace.package]
 version = "0.2.0"
 authors = ["kornia.org <edgar@kornia.org>"]
-edition = "2021"
+edition = "2024"
 rust-version = "1.89"
 description = "Low-level 3D computer vision library in Rust"
 readme = "README.md"
@@ -111,3 +111,13 @@ unsafe_code = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Free-threaded stress run (`py-test-threaded`, every test 8 threads x 50
+# iterations): optimized so it finishes in minutes, but keeps debug assertions
+# and overflow checks, and skips LTO to build fast (#1456).
+[profile.py-threaded]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+lto = false
+codegen-units = 16

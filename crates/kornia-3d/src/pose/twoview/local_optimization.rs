@@ -1,11 +1,11 @@
 //! Post-sampling refinement of a fundamental-matrix winner: LO+ threshold
 //! annealing and DEGENSAC dominant-plane recovery.
 
-use super::kernels::score_inliers_h;
 use super::ransac::{sample_is_degenerate, FundamentalProblem};
 use crate::pose::fundamental::fundamental_8point;
 use crate::pose::homography_4pt2d;
 use crate::ransac::engine::{CountThenResidual, Scorer, StageContext, Termination, Ties};
+use crate::ransac::residuals::{coeffs, transfer, Soa};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::Rng;
 
@@ -58,7 +58,6 @@ pub(super) fn lo_plus_fundamental<'p, const SAMPLE_SIZE: usize, Sc, T, R>(
             // mask would be stale. (`threshold * 1.0` squares to exactly the
             // base threshold squared.)
             let virt_t = base_threshold * mult;
-            fit_mask.fill(false);
             let (virt_count, _) = points.sampson(&model, virt_t * virt_t, &mut fit_mask);
             if virt_count < 8 {
                 break;
@@ -183,15 +182,9 @@ pub(super) fn degensac_recover_fundamental<'p, const SAMPLE_SIZE: usize, Sc, T, 
             Vec3F64::new(h_arr[0][1], h_arr[1][1], h_arr[2][1]),
             Vec3F64::new(h_arr[0][2], h_arr[1][2], h_arr[2][2]),
         );
-        for s in h_inl.iter_mut() {
-            *s = false;
-        }
-        let (cnt, _) = score_inliers_h(
-            &h,
-            &inl_x1_x,
-            &inl_x1_y,
-            &inl_x2_x,
-            &inl_x2_y,
+        let (cnt, _) = transfer::score_inclusive(
+            &coeffs(&h),
+            Soa::new(&inl_x1_x, &inl_x1_y, &inl_x2_x, &inl_x2_y),
             base_thresh_sq,
             &mut h_inl,
         );

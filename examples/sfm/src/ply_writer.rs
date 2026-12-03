@@ -80,12 +80,12 @@ pub(crate) fn build_vertices(
             }));
             // Fallback: the track's raw observations (a filtered point may have
             // no surviving observation).
-            if observers.is_empty() {
-                if let Some(raw) = observation_colors.get(track_id) {
-                    observers.extend(raw.iter().filter_map(|&(view, color)| {
-                        view_centre(&reconstruction.views, view).map(|c| (c, Some(color)))
-                    }));
-                }
+            if observers.is_empty()
+                && let Some(raw) = observation_colors.get(track_id)
+            {
+                observers.extend(raw.iter().filter_map(|&(view, color)| {
+                    view_centre(&reconstruction.views, view).map(|c| (c, Some(color)))
+                }));
             }
 
             let (normal, color) = orient_normal_and_pick_color(p, axis, &observers);

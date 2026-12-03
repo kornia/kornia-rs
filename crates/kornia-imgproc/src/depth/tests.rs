@@ -13,7 +13,7 @@ fn flagged(mask: &Image<u8, 1>) -> Vec<usize> {
     mask.as_slice()
         .iter()
         .enumerate()
-        .filter(|(_, &v)| v != 0)
+        .filter(|&(_, &v)| v != 0)
         .map(|(i, _)| i)
         .collect()
 }
