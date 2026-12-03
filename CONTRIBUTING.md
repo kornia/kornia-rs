@@ -394,7 +394,7 @@ The automated PR validation checks that an issue is linked and that the Self-rev
 
 **Code review:**
 - Copilot reviews the PR against the coding standards and the linked issue. AI review is advisory; it judges the change, not whether AI was used.
-- Code must be reviewed by the repository owner or a senior contributor to finally decide over the quality of the PR.
+- Code is reviewed by maintainers (the core contributors in CODEOWNERS), who decide on the quality of the PR. Please do not post reviews or approvals on other contributors' pull requests; if you found a problem in one, describe it on the linked issue instead.
 - The project owners have the final say on whether the PR is accepted or not.
 
 **Note:** Tickets may be closed during cleanup. Feel free to reopen if you plan to finish the work.

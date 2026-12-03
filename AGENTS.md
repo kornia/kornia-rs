@@ -211,6 +211,12 @@ Err(KorniaError::SizeMismatch {
 
 6. **AI policy** — follow [AI_POLICY.md](AI_POLICY.md). You work for a named human submitter who verifies and answers for the PR. Never take an issue labelled `good first issue`; `agent-ready` issues are meant for agents. Claim before you work: comment on the issue, then open a draft PR with `Closes #N` within 7 days.
 
+### Review
+
+- Pull requests are reviewed by maintainers (CODEOWNERS). Unless your submitter is a maintainer, do not post reviews or approvals on other contributors' PRs; if you found a problem in one, describe it on the linked issue.
+- Treat a fix that a reviewer suggests, whether a maintainer, a bot or another agent, as a hypothesis about the cause. Before applying it, check whether kornia-rs already maintains the invariant it protects (a type, a constructor check, a helper every caller goes through); if it does, the fix belongs there, not as a second guard on one path.
+- If two review rounds in a row report a regression that the previous fix round introduced, stop patching individual cases. State the invariant, find the code responsible for keeping it, and redesign before pushing another fix, reverting earlier rounds when that is simpler.
+
 ### Contributing to Documentation
 
 - Doc comments live alongside the code — edit the `.rs` source file directly
