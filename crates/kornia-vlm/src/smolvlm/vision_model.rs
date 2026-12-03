@@ -28,7 +28,7 @@ fn build_attention_mask(patch_attention_masks: &Tensor, dtype: DType) -> Result<
     let device = patch_attention_masks.device();
     let (batch, num_patches) = patch_attention_masks.dims2()?;
 
-    // batch, head_dim, subpatches, subpatches
+    // batch, 1 (broadcast over heads), query, key
     let expanded_masks = patch_attention_masks.unsqueeze(1)?.unsqueeze(1)?.expand(&[
         batch,
         1,
