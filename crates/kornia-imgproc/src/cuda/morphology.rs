@@ -480,7 +480,7 @@ pub fn launch_morphology_u8_cuda(
     // path: max/min are associative, so row-fold + column-fold is EXACTLY
     // the 2D fold (byte-exact; borders map per axis, matching the direct
     // kernel for every padding mode).
-    if channels == 1 && !taps.is_empty() {
+    if channels == 1 {
         let mut ext = (i32::MAX, i32::MIN, i32::MAX, i32::MIN); // dy_lo, dy_hi, dx_lo, dx_hi
         for pair in taps.chunks_exact(2) {
             ext.0 = ext.0.min(pair[0]);

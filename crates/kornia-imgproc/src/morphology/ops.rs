@@ -3,7 +3,11 @@ use crate::padding::{spatial_padding, Padding2D, PaddingMode};
 use kornia_image::{Image, ImageError, ImageSize};
 use rayon::prelude::*;
 
-/// Validate that a morphological kernel has non-zero dimensions and at least one active tap.
+/// Validate that a morphological kernel has non-zero dimensions, matching buffer length,
+/// and at least one active tap.
+///
+/// Note: returns [`ImageError::InvalidKernelLength`] with `(kernel.width(), kernel.height())`
+/// for all invalid kernel states (zero dimensions, buffer length mismatch, or empty taps).
 pub(crate) fn validate_kernel(kernel: &Kernel) -> Result<(), ImageError> {
     if !kernel.is_valid() {
         return Err(ImageError::InvalidKernelLength(
@@ -29,7 +33,13 @@ pub(crate) fn validate_kernel(kernel: &Kernel) -> Result<(), ImageError> {
 ///
 /// # Returns
 ///
-/// Ok(()) on success, or [`ImageError`] if shapes don't match.
+/// `Ok(())` on success, modifying `dst` in place.
+///
+/// # Errors
+///
+/// Returns [`ImageError::InvalidKernelLength`] if `kernel` has zero dimensions, a mismatched
+/// buffer length, or no active taps, [`ImageError::InvalidImageSize`] if `src` and `dst` sizes
+/// do not match, or [`ImageError`] from padding/device dispatch.
 pub fn dilate<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     src: &Image<T, C>,
     dst: &mut Image<T, C>,
@@ -133,7 +143,13 @@ pub fn dilate<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
 ///
 /// # Returns
 ///
-/// Ok(()) on success, or [`ImageError`] if shapes don't match.
+/// `Ok(())` on success, modifying `dst` in place.
+///
+/// # Errors
+///
+/// Returns [`ImageError::InvalidKernelLength`] if `kernel` has zero dimensions, a mismatched
+/// buffer length, or no active taps, [`ImageError::InvalidImageSize`] if `src` and `dst` sizes
+/// do not match, or [`ImageError`] from padding/device dispatch.
 pub fn erode<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     src: &Image<T, C>,
     dst: &mut Image<T, C>,
@@ -236,7 +252,13 @@ pub fn erode<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
 ///
 /// # Returns
 ///
-/// Ok(()) on success, or [`ImageError`] if shapes don't match.
+/// `Ok(())` on success, modifying `dst` in place.
+///
+/// # Errors
+///
+/// Returns [`ImageError::InvalidKernelLength`] if `kernel` has zero dimensions, a mismatched
+/// buffer length, or no active taps, [`ImageError::InvalidImageSize`] if `src` and `dst` sizes
+/// do not match, or [`ImageError`] from padding/device dispatch.
 pub fn open<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     src: &Image<T, C>,
     dst: &mut Image<T, C>,
@@ -244,6 +266,7 @@ pub fn open<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     padding_mode: PaddingMode,
     constant_value: [T; C],
 ) -> Result<(), ImageError> {
+    validate_kernel(kernel)?;
     let mut temp_img = Image::from_size_val(src.size(), T::default())?;
     erode(src, &mut temp_img, kernel, padding_mode, constant_value)?;
     dilate(&temp_img, dst, kernel, padding_mode, constant_value)?;
@@ -264,7 +287,13 @@ pub fn open<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
 ///
 /// # Returns
 ///
-/// Ok(()) on success, or [`ImageError`] if shapes don't match.
+/// `Ok(())` on success, modifying `dst` in place.
+///
+/// # Errors
+///
+/// Returns [`ImageError::InvalidKernelLength`] if `kernel` has zero dimensions, a mismatched
+/// buffer length, or no active taps, [`ImageError::InvalidImageSize`] if `src` and `dst` sizes
+/// do not match, or [`ImageError`] from padding/device dispatch.
 pub fn close<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     src: &Image<T, C>,
     dst: &mut Image<T, C>,
@@ -272,6 +301,7 @@ pub fn close<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     padding_mode: PaddingMode,
     constant_value: [T; C],
 ) -> Result<(), ImageError> {
+    validate_kernel(kernel)?;
     let mut temp_img = Image::from_size_val(src.size(), T::default())?;
     dilate(src, &mut temp_img, kernel, padding_mode, constant_value)?;
     erode(&temp_img, dst, kernel, padding_mode, constant_value)?;
@@ -284,16 +314,17 @@ mod tests {
     use crate::morphology::kernels::*;
 
     #[test]
-    fn test_box_kernel() {
-        let kernel = Kernel::new(KernelShape::Box { size: 3 });
+    fn test_box_kernel() -> Result<(), ImageError> {
+        let kernel = Kernel::try_new(KernelShape::Box { size: 3 })?;
         assert_eq!(kernel.width(), 3);
         assert_eq!(kernel.height(), 3);
         assert!(kernel.data().iter().all(|&x| x == 1));
+        Ok(())
     }
 
     #[test]
-    fn test_cross_kernel() {
-        let kernel = Kernel::new(KernelShape::Cross { size: 3 });
+    fn test_cross_kernel() -> Result<(), ImageError> {
+        let kernel = Kernel::try_new(KernelShape::Cross { size: 3 })?;
         let data = kernel.data();
         // center row
         assert_eq!(data[3], 1);
@@ -304,26 +335,29 @@ mod tests {
         assert_eq!(data[7], 1);
         // corners
         assert_eq!(data[0], 0);
+        Ok(())
     }
 
     #[test]
-    fn test_ellipse_kernel() {
-        let kernel = Kernel::new(KernelShape::Ellipse {
+    fn test_ellipse_kernel() -> Result<(), ImageError> {
+        let kernel = Kernel::try_new(KernelShape::Ellipse {
             width: 5,
             height: 5,
-        });
+        })?;
         assert_eq!(kernel.width(), 5);
         assert_eq!(kernel.height(), 5);
         // center
         assert_eq!(kernel.data()[12], 1);
+        Ok(())
     }
 
     #[test]
-    fn test_kernel_padding() {
-        let kernel = Kernel::new(KernelShape::Box { size: 5 });
+    fn test_kernel_padding() -> Result<(), ImageError> {
+        let kernel = Kernel::try_new(KernelShape::Box { size: 5 })?;
         let (pad_h, pad_w) = kernel.pad();
         assert_eq!(pad_h, 2);
         assert_eq!(pad_w, 2);
+        Ok(())
     }
 
     #[test]
@@ -336,7 +370,7 @@ mod tests {
         let src = Image::new(size, data)?;
         let mut dst = Image::new(size, vec![0u8; 9])?;
 
-        let kernel = Kernel::new(KernelShape::Box { size: 3 });
+        let kernel = Kernel::try_new(KernelShape::Box { size: 3 })?;
         dilate(&src, &mut dst, &kernel, PaddingMode::Constant, [0])?;
         let result = dst.as_slice();
 
@@ -356,7 +390,7 @@ mod tests {
         let src = Image::new(size, vec![255u8; 9])?;
         let mut dst = Image::new(size, vec![0u8; 9])?;
 
-        let kernel = Kernel::new(KernelShape::Box { size: 3 });
+        let kernel = Kernel::try_new(KernelShape::Box { size: 3 })?;
         erode(&src, &mut dst, &kernel, PaddingMode::Constant, [0])?;
         let result = dst.as_slice();
 
@@ -380,7 +414,7 @@ mod tests {
         let src = Image::new(size, data)?;
         let mut dst = Image::new(size, vec![0u8; 25])?;
 
-        let kernel = Kernel::new(KernelShape::Box { size: 3 });
+        let kernel = Kernel::try_new(KernelShape::Box { size: 3 })?;
         open(&src, &mut dst, &kernel, PaddingMode::Constant, [0])?;
         let result = dst.as_slice();
 
@@ -408,7 +442,7 @@ mod tests {
         let src = Image::new(size, data)?;
         let mut dst = Image::new(size, vec![0u8; 25])?;
 
-        let kernel = Kernel::new(KernelShape::Box { size: 3 });
+        let kernel = Kernel::try_new(KernelShape::Box { size: 3 })?;
         close(&src, &mut dst, &kernel, PaddingMode::Constant, [0])?;
         let result = dst.as_slice();
 
@@ -487,30 +521,42 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
+    #[should_panic(expected = "Invalid kernel length")]
+    fn test_kernel_new_zero_panics() {
+        let _ = Kernel::new(KernelShape::Box { size: 0 });
+    }
+
+    #[test]
+    #[allow(deprecated)]
     #[should_panic(expected = "Invalid kernel length")]
     fn test_box_kernel_zero_panics() {
         box_kernel(0);
     }
 
     #[test]
+    #[allow(deprecated)]
     #[should_panic(expected = "Invalid kernel length")]
     fn test_cross_kernel_zero_panics() {
         cross_kernel(0);
     }
 
     #[test]
+    #[allow(deprecated)]
     #[should_panic(expected = "Invalid kernel length")]
     fn test_ellipse_kernel_zero_width_panics() {
         ellipse_kernel(0, 5);
     }
 
     #[test]
+    #[allow(deprecated)]
     #[should_panic(expected = "Invalid kernel length")]
     fn test_ellipse_kernel_zero_height_panics() {
         ellipse_kernel(5, 0);
     }
 
     #[test]
+    #[allow(deprecated)]
     #[should_panic(expected = "Invalid kernel length")]
     fn test_box_kernel_overflow_panics() {
         box_kernel(usize::MAX);
@@ -518,10 +564,10 @@ mod tests {
 
     #[test]
     fn test_ellipse_kernel_1x1_identity() -> Result<(), ImageError> {
-        let kernel = Kernel::new(KernelShape::Ellipse {
+        let kernel = Kernel::try_new(KernelShape::Ellipse {
             width: 1,
             height: 1,
-        });
+        })?;
         assert_eq!(kernel.width(), 1);
         assert_eq!(kernel.height(), 1);
         assert_eq!(kernel.data(), &[1]);
@@ -558,6 +604,7 @@ mod tests {
             width: 3,
             height: 3,
         };
+        assert!(!zero_tap_kernel.is_valid());
 
         assert!(matches!(
             dilate(&src, &mut dst, &zero_tap_kernel, PaddingMode::Constant, [0]),
@@ -573,6 +620,24 @@ mod tests {
         ));
         assert!(matches!(
             close(&src, &mut dst, &zero_tap_kernel, PaddingMode::Constant, [0]),
+            Err(ImageError::InvalidKernelLength(3, 3))
+        ));
+
+        // Mismatched buffer length
+        let mismatched_len_kernel = Kernel {
+            data: vec![1u8; 4],
+            width: 3,
+            height: 3,
+        };
+        assert!(!mismatched_len_kernel.is_valid());
+        assert!(matches!(
+            dilate(
+                &src,
+                &mut dst,
+                &mismatched_len_kernel,
+                PaddingMode::Constant,
+                [0]
+            ),
             Err(ImageError::InvalidKernelLength(3, 3))
         ));
 

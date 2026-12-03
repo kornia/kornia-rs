@@ -38,7 +38,7 @@ fn main() {
     let size = ImageSize { width, height };
     let source_data: Vec<u8> = (0..width * height).map(|i| (i * 37 % 251) as u8).collect();
     let source = Image::<u8, 1>::new(size, source_data).expect("source image");
-    let kernel = Kernel::new(KernelShape::Box { size: 3 });
+    let kernel = Kernel::try_new(KernelShape::Box { size: 3 }).expect("3x3 box kernel");
 
     let mut cpu = Image::<u8, 1>::from_size_val(size, 0).expect("CPU destination");
     match operation {

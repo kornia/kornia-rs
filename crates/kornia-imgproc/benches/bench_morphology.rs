@@ -15,7 +15,8 @@ fn bench_morphology(c: &mut Criterion) {
             let image = Image::<u8, 1>::from_size_val(image_size, 128).unwrap();
             let dst = Image::<u8, 1>::from_size_val(image_size, 0).unwrap();
 
-            let kernel = Kernel::new(KernelShape::Box { size: *kernel_size });
+            let kernel = Kernel::try_new(KernelShape::Box { size: *kernel_size })
+                .expect("valid benchmark kernel size");
 
             group.bench_with_input(
                 BenchmarkId::new("dilate", &parameter_string),

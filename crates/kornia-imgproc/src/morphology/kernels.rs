@@ -52,11 +52,14 @@ pub enum KernelShape {
 /// ```rust
 /// use kornia_imgproc::morphology::{Kernel, KernelShape};
 ///
+/// # fn main() -> Result<(), kornia_image::ImageError> {
 /// // Create a 3x3 box kernel
-/// let kernel = Kernel::new(KernelShape::Box { size: 3 });
+/// let kernel = Kernel::try_new(KernelShape::Box { size: 3 })?;
 /// assert_eq!(kernel.width(), 3);
 /// assert_eq!(kernel.height(), 3);
 /// assert_eq!(kernel.pad(), (1, 1));
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kernel {
@@ -70,12 +73,28 @@ impl Kernel {
     ///
     /// # Arguments
     ///
-    /// * `shape` - The shape of the kernel (Box, Cross, or Ellipse).
+    /// * `shape` - The shape of the kernel (`Box`, `Cross`, or `Ellipse`).
     ///
     /// # Returns
     ///
-    /// A [`Kernel`] struct on success, or [`ImageError::InvalidKernelLength`]
-    /// if dimensions are zero or overflow.
+    /// A [`Kernel`] struct on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImageError::InvalidKernelLength`] if any dimension is zero
+    /// or `width * height` overflows `usize`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use kornia_imgproc::morphology::{Kernel, KernelShape};
+    ///
+    /// # fn main() -> Result<(), kornia_image::ImageError> {
+    /// let kernel = Kernel::try_new(KernelShape::Box { size: 3 })?;
+    /// assert!(kernel.is_valid());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn try_new(shape: KernelShape) -> Result<Self, ImageError> {
         match shape {
             KernelShape::Box { size } => try_box_kernel(size),
@@ -88,7 +107,7 @@ impl Kernel {
     ///
     /// # Arguments
     ///
-    /// * `shape` - The shape of the kernel (Box, Cross, or Ellipse).
+    /// * `shape` - The shape of the kernel (`Box`, `Cross`, or `Ellipse`).
     ///
     /// # Returns
     ///
@@ -97,12 +116,29 @@ impl Kernel {
     /// # Panics
     ///
     /// Panics if dimensions are 0 or overflow. For a fallible constructor, use [`Kernel::try_new`].
+    #[deprecated(
+        since = "0.2.0",
+        note = "use `Kernel::try_new` instead; this wrapper panics on zero or overflowing dimensions"
+    )]
     pub fn new(shape: KernelShape) -> Self {
         Self::try_new(shape).expect("Invalid kernel length")
     }
 
     /// Check whether the kernel is valid (non-empty dimensions, matched data length,
     /// and at least one active tap).
+    ///
+    /// # Arguments
+    ///
+    /// * `&self` - The morphological kernel to inspect.
+    ///
+    /// # Returns
+    ///
+    /// A `bool` that is `true` when both dimensions are non-zero, `data.len() == width * height`,
+    /// and at least one element equals `1`.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error; returns a `bool` directly.
     pub fn is_valid(&self) -> bool {
         if self.width == 0 || self.height == 0 {
             return false;
@@ -138,12 +174,27 @@ impl Kernel {
 ///
 /// # Arguments
 ///
-/// * `size` - The size of the kernel (size x size).
+/// * `size` - The size of the kernel (`size x size`).
 ///
 /// # Returns
 ///
-/// A [`Kernel`] filled with 1s, or [`ImageError::InvalidKernelLength`] if `size == 0`
-/// or multiplication overflows.
+/// A [`Kernel`] filled with `1`s.
+///
+/// # Errors
+///
+/// Returns [`ImageError::InvalidKernelLength`] if `size == 0` or `size * size` overflows `usize`.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_imgproc::morphology::try_box_kernel;
+///
+/// # fn main() -> Result<(), kornia_image::ImageError> {
+/// let kernel = try_box_kernel(3)?;
+/// assert_eq!(kernel.data(), &[1; 9]);
+/// # Ok(())
+/// # }
+/// ```
 pub fn try_box_kernel(size: usize) -> Result<Kernel, ImageError> {
     if size == 0 {
         return Err(ImageError::InvalidKernelLength(size, size));
@@ -163,15 +214,19 @@ pub fn try_box_kernel(size: usize) -> Result<Kernel, ImageError> {
 ///
 /// # Arguments
 ///
-/// * `size` - The size of the kernel (size x size).
+/// * `size` - The size of the kernel (`size x size`).
 ///
 /// # Returns
 ///
-/// A [`Kernel`] filled with 1s.
+/// A [`Kernel`] filled with `1`s.
 ///
 /// # Panics
 ///
 /// Panics if `size == 0` or multiplication overflows. Use [`try_box_kernel`] for fallible creation.
+#[deprecated(
+    since = "0.2.0",
+    note = "use `try_box_kernel` instead; this wrapper panics on zero or overflowing dimensions"
+)]
 pub fn box_kernel(size: usize) -> Kernel {
     try_box_kernel(size).expect("Invalid kernel length")
 }
@@ -180,12 +235,27 @@ pub fn box_kernel(size: usize) -> Kernel {
 ///
 /// # Arguments
 ///
-/// * `size` - The size of the kernel (size x size).
+/// * `size` - The size of the kernel (`size x size`).
 ///
 /// # Returns
 ///
-/// A [`Kernel`] with 1s along the horizontal and vertical center lines,
-/// or [`ImageError::InvalidKernelLength`] if `size == 0` or multiplication overflows.
+/// A [`Kernel`] with `1`s along the horizontal and vertical center lines.
+///
+/// # Errors
+///
+/// Returns [`ImageError::InvalidKernelLength`] if `size == 0` or `size * size` overflows `usize`.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_imgproc::morphology::try_cross_kernel;
+///
+/// # fn main() -> Result<(), kornia_image::ImageError> {
+/// let kernel = try_cross_kernel(3)?;
+/// assert_eq!(kernel.data(), &[0, 1, 0, 1, 1, 1, 0, 1, 0]);
+/// # Ok(())
+/// # }
+/// ```
 pub fn try_cross_kernel(size: usize) -> Result<Kernel, ImageError> {
     if size == 0 {
         return Err(ImageError::InvalidKernelLength(size, size));
@@ -217,15 +287,19 @@ pub fn try_cross_kernel(size: usize) -> Result<Kernel, ImageError> {
 ///
 /// # Arguments
 ///
-/// * `size` - The size of the kernel (size x size).
+/// * `size` - The size of the kernel (`size x size`).
 ///
 /// # Returns
 ///
-/// A [`Kernel`] with 1s along the horizontal and vertical center lines.
+/// A [`Kernel`] with `1`s along the horizontal and vertical center lines.
 ///
 /// # Panics
 ///
 /// Panics if `size == 0` or multiplication overflows. Use [`try_cross_kernel`] for fallible creation.
+#[deprecated(
+    since = "0.2.0",
+    note = "use `try_cross_kernel` instead; this wrapper panics on zero or overflowing dimensions"
+)]
 pub fn cross_kernel(size: usize) -> Kernel {
     try_cross_kernel(size).expect("Invalid kernel length")
 }
@@ -239,8 +313,24 @@ pub fn cross_kernel(size: usize) -> Kernel {
 ///
 /// # Returns
 ///
-/// A [`Kernel`] with 1s inside the ellipse boundary, or [`ImageError::InvalidKernelLength`]
-/// if width or height is 0 or multiplication overflows.
+/// A [`Kernel`] with `1`s inside the ellipse boundary (at least the center tap active).
+///
+/// # Errors
+///
+/// Returns [`ImageError::InvalidKernelLength`] if `width == 0`, `height == 0`,
+/// or `width * height` overflows `usize`.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_imgproc::morphology::try_ellipse_kernel;
+///
+/// # fn main() -> Result<(), kornia_image::ImageError> {
+/// let kernel = try_ellipse_kernel(5, 5)?;
+/// assert_eq!(kernel.data()[12], 1);
+/// # Ok(())
+/// # }
+/// ```
 pub fn try_ellipse_kernel(width: usize, height: usize) -> Result<Kernel, ImageError> {
     if width == 0 || height == 0 {
         return Err(ImageError::InvalidKernelLength(width, height));
@@ -300,11 +390,15 @@ pub fn try_ellipse_kernel(width: usize, height: usize) -> Result<Kernel, ImageEr
 ///
 /// # Returns
 ///
-/// A [`Kernel`] with 1s inside the ellipse boundary.
+/// A [`Kernel`] with `1`s inside the ellipse boundary.
 ///
 /// # Panics
 ///
-/// Panics if width or height is 0 or multiplication overflows. Use [`try_ellipse_kernel`] for fallible creation.
+/// Panics if `width == 0`, `height == 0`, or multiplication overflows. Use [`try_ellipse_kernel`] for fallible creation.
+#[deprecated(
+    since = "0.2.0",
+    note = "use `try_ellipse_kernel` instead; this wrapper panics on zero or overflowing dimensions"
+)]
 pub fn ellipse_kernel(width: usize, height: usize) -> Kernel {
     try_ellipse_kernel(width, height).expect("Invalid kernel length")
 }

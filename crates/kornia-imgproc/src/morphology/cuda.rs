@@ -56,7 +56,7 @@ pub(super) fn morphology_device<T: 'static, const C: usize>(
     constant_value: [T; C],
     op: MorphOp,
 ) -> Result<(), ImageError> {
-    super::ops::validate_kernel(kernel)?;
+    // Caller (`dilate` / `erode`) already validated `kernel` upfront.
     let op_name = match op {
         MorphOp::Dilate => "dilate",
         MorphOp::Erode => "erode",
@@ -221,12 +221,13 @@ mod tests {
             }
         }
 
-        let box3 = Kernel::new(KernelShape::Box { size: 3 });
-        let cross5 = Kernel::new(KernelShape::Cross { size: 5 });
-        let ellipse = Kernel::new(KernelShape::Ellipse {
+        let box3 = Kernel::try_new(KernelShape::Box { size: 3 }).unwrap();
+        let cross5 = Kernel::try_new(KernelShape::Cross { size: 5 }).unwrap();
+        let ellipse = Kernel::try_new(KernelShape::Ellipse {
             width: 5,
             height: 3,
-        });
+        })
+        .unwrap();
 
         for mode in [
             PaddingMode::Constant,
@@ -250,7 +251,7 @@ mod tests {
             &stream,
         );
         // Even-sized box: the pad = size/2 asymmetric-offset case.
-        let box4 = Kernel::new(KernelShape::Box { size: 4 });
+        let box4 = Kernel::try_new(KernelShape::Box { size: 4 }).unwrap();
         run::<3>(40, 30, &box4, PaddingMode::Reflect101, [0, 0, 0], &stream);
     }
 
@@ -266,12 +267,76 @@ mod tests {
         let src = Image::<u16, 1>::new(size, vec![0u16; 16 * 16]).unwrap();
         let d_src = src.to_cuda(&stream).unwrap();
         let mut d_dst = Image::<u16, 1>::zeros_cuda(size, &stream).unwrap();
-        let kernel = Kernel::new(KernelShape::Box { size: 3 });
+        let kernel = Kernel::try_new(KernelShape::Box { size: 3 }).unwrap();
         let err = dilate(&d_src, &mut d_dst, &kernel, PaddingMode::Replicate, [0]).unwrap_err();
         assert!(
             matches!(&err, kornia_image::ImageError::Cuda(m) if m.contains("u8")),
             "got {err:?}"
         );
+    }
+
+    /// Device morphology rejects invalid structuring elements and supports
+    /// the 1x1 ellipse identity kernel; the public CUDA launcher rejects
+    /// empty tap slices directly with `CudaMorphologyError::Cuda`.
+    #[test]
+    fn public_morphology_u8_device_kernel_validation_and_identity() {
+        use crate::cuda::morphology::{
+            launch_morphology_u8_cuda, CudaMorphologyError, MorphBorder, MorphOp,
+        };
+
+        let stream = default_stream();
+        let ctx = stream.context();
+        let size = ImageSize {
+            width: 8,
+            height: 8,
+        };
+        let src = Image::<u8, 1>::new(size, pattern_u8(64)).unwrap();
+        let d_src = src.to_cuda(&stream).unwrap();
+        let mut d_dst = Image::<u8, 1>::zeros_cuda(size, &stream).unwrap();
+
+        let ellipse_1x1 = Kernel::try_new(KernelShape::Ellipse {
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
+        dilate(&d_src, &mut d_dst, &ellipse_1x1, PaddingMode::Constant, [0]).unwrap();
+        assert_eq!(d_dst.to_host_owned().unwrap().as_slice(), src.as_slice());
+
+        let zero_tap = Kernel {
+            data: vec![0u8; 9],
+            width: 3,
+            height: 3,
+        };
+        assert!(matches!(
+            dilate(&d_src, &mut d_dst, &zero_tap, PaddingMode::Constant, [0]),
+            Err(kornia_image::ImageError::InvalidKernelLength(3, 3))
+        ));
+        assert!(matches!(
+            erode(&d_src, &mut d_dst, &zero_tap, PaddingMode::Constant, [0]),
+            Err(kornia_image::ImageError::InvalidKernelLength(3, 3))
+        ));
+
+        let cval = stream.clone_htod(&[0u8]).unwrap();
+        let d_src_slice = d_src.0.as_cudaslice().expect("expected CUDA source slice");
+        let d_dst_slice = d_dst
+            .0
+            .as_cudaslice_mut()
+            .expect("expected CUDA destination slice");
+        let res = launch_morphology_u8_cuda(
+            ctx,
+            &stream,
+            d_src_slice,
+            d_dst_slice,
+            8,
+            8,
+            1,
+            &[],
+            &cval,
+            MorphOp::Dilate,
+            MorphBorder::Constant,
+            None,
+        );
+        assert!(matches!(res, Err(CudaMorphologyError::Cuda(_))));
     }
 }
 
@@ -300,7 +365,7 @@ mod bench_probe {
         let src = Image::<u8, 1>::new(size, pattern_u8(1920 * 1080)).unwrap();
         let d_src = src.to_cuda(&stream).unwrap();
         let mut d_dst = Image::<u8, 1>::zeros_cuda(size, &stream).unwrap();
-        let se = Kernel::new(KernelShape::Box { size: 3 });
+        let se = Kernel::try_new(KernelShape::Box { size: 3 }).unwrap();
 
         for _ in 0..30 {
             dilate(&d_src, &mut d_dst, &se, PaddingMode::Replicate, [0]).unwrap();

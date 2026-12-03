@@ -475,7 +475,7 @@ fn cpu_erode_ms(w: u32, h: u32) -> f64 {
         0,
     )
     .expect("dst");
-    let kernel = Kernel::new(KernelShape::Box { size: 3 });
+    let kernel = Kernel::try_new(KernelShape::Box { size: 3 }).expect("3x3 box kernel");
     for _ in 0..5 {
         erode(&src, &mut dst, &kernel, PaddingMode::Constant, [0, 0, 0]).expect("warmup");
     }
@@ -505,7 +505,7 @@ fn cpu_dilate_ms(w: u32, h: u32) -> f64 {
         0,
     )
     .expect("dst");
-    let kernel = Kernel::new(KernelShape::Box { size: 3 });
+    let kernel = Kernel::try_new(KernelShape::Box { size: 3 }).expect("3x3 box kernel");
     for _ in 0..5 {
         dilate(&src, &mut dst, &kernel, PaddingMode::Constant, [0, 0, 0]).expect("warmup");
     }

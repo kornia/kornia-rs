@@ -6,6 +6,11 @@ use crate::image::{alloc_output_pyarray, numpy_as_image, to_pyerr};
 use kornia_imgproc::morphology::{self, Kernel, KernelShape};
 use kornia_imgproc::padding::PaddingMode;
 
+/// Parse a Python structuring element specification (`shape`, `(height, width)`)
+/// into a validated [`Kernel`].
+///
+/// Rejects non-square dimensions for `"box"` and `"cross"`, unknown shape names,
+/// and zero or overflowing dimensions via [`Kernel::try_new`].
 fn parse_kernel(shape: &str, size: (usize, usize)) -> PyResult<Kernel> {
     let (h, w) = size;
     match shape {

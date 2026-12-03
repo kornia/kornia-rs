@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             size: args.kernel_size,
         },
     };
-    let kernel = morphology::Kernel::new(kernel_shape);
+    let kernel = morphology::Kernel::try_new(kernel_shape)?;
 
     let mut dilated = Image::<u8, 1>::new(ImageSize { width, height }, vec![0u8; width * height])?;
 

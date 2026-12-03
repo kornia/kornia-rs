@@ -45,7 +45,9 @@ pub enum ImageError {
     #[error("Cannot compute the determinant: matrix is singular")]
     CannotComputeDeterminant,
 
-    /// Error when the kernel length is invalid.
+    /// Error when the kernel length is invalid (e.g., zero dimensions, size
+    /// multiplication overflow, buffer length mismatch, or a structuring
+    /// element with no active tap).
     #[error("Invalid kernel length {0} and {1}")]
     InvalidKernelLength(usize, usize),
 
