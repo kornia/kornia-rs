@@ -13,7 +13,7 @@ fn hash_slots(capacity: usize) -> usize {
     (2 * capacity).next_power_of_two().max(MIN_HASH_SLOTS)
 }
 
-/// The block index of one volume: which keys exist and where
+/// The block index of one volume (or submap): which keys exist and where
 /// their voxels live. Local pool indices are dense, append-only and
 /// assigned in ascending key order per step.
 #[derive(Debug, Clone)]
@@ -204,6 +204,12 @@ impl Pools {
             self.rgbw.reserve_exact(extra);
         }
         self.capacity = capacity;
+    }
+
+    /// Bytes of `pages` pages.
+    pub(crate) fn page_bytes(&self, pages: usize) -> usize {
+        // tsdf f32 + weight u16 (+ rgbw u32), as in `bytes`
+        pages * tc::BLOCK_VOXELS * (4 + 2 + if self.color { 4 } else { 0 })
     }
 
     pub(crate) fn bytes(&self) -> usize {

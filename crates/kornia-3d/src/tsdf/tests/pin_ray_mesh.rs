@@ -1,6 +1,7 @@
 //! Pins of the raycast march and the marching-cubes rules: stop rule, step
 //! rule, hit interpolation, normal validity, edge vertices, vertex and
-//! triangle order, validity gates, the dirty set of incremental meshing.
+//! triangle order, validity gates, the dirty set of incremental meshing,
+//! tie-breaking over submaps and the world frame of submap meshes.
 
 use super::*;
 use crate::tsdf::mesh::mesh_block;
@@ -404,13 +405,6 @@ fn tsdf_raycast_params_and_outputs() -> R {
     Ok(())
 }
 
-fn mirror_pose() -> Pose3d {
-    Pose3d::new(
-        Mat3F64::from_cols_array(&[-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-        Vec3F64::ZERO,
-    )
-}
-
 #[test]
 fn tsdf_raycast_miss_and_colour_outputs() -> R {
     let cam = pinhole(32, 24, 30.0, (0.1, 4.0));
@@ -497,6 +491,92 @@ fn tsdf_raycast_miss_and_colour_outputs() -> R {
             ..
         }
     ));
+    Ok(())
+}
+
+#[test]
+fn tsdf_raycast_multi_submap_tie_is_lower_id() -> R {
+    let size = ImageSize {
+        width: 48,
+        height: 36,
+    };
+    let cam = pinhole(48, 36, 45.0, (0.1, 4.0));
+    let ps = &cam.sensor;
+    let d = DepthImage::from_size_val(size, 1.25f32, 1.0)?;
+    let colour_of =
+        |c: [u8; 3]| Image::<u8, 3>::new(size, c.repeat(size.width * size.height)).unwrap();
+    let (red, blue) = (colour_of([200, 10, 10]), colour_of([10, 10, 200]));
+    let centre = (size.height / 2) * size.width + size.width / 2;
+    let p = RaycastParams {
+        colors: true,
+        ..RaycastParams::new(&submap_params(true).layout, 0.1, 4.0)?
+    };
+    // identical geometry, different colours; integrate in either order
+    for order in [[0u32, 1], [1, 0]] {
+        let mut map = SubmapTsdf::new(submap_params(true))?;
+        for a in [0, 1] {
+            map.add_agent(
+                AgentId(a),
+                rig(&vec![(
+                    SensorId(0),
+                    pinhole(48, 36, 45.0, (0.1, 4.0)),
+                    Pose3d::IDENTITY,
+                )]),
+                SpawnPolicy::default(),
+            )?;
+        }
+        let mut ws = TsdfWorkspace::default();
+        for (n, a) in order.iter().enumerate() {
+            let f = [SensorFrame {
+                sensor: SensorId(0),
+                depth: (&d).into(),
+                color: Some(if *a == 0 { &red } else { &blue }),
+            }];
+            map.integrate(
+                &mut ws,
+                &AgentStep {
+                    agent: AgentId(*a),
+                    stamp: n as u64 + 1,
+                    world_from_body: Pose3d::IDENTITY,
+                    frames: &f,
+                },
+            )?;
+        }
+        let mut cast = |filter: SubmapFilter<'_>| -> Result<(f32, [u8; 3]), TsdfError> {
+            let mut maps = RaycastMaps::new(size, true)?;
+            map.raycast_into(
+                &mut ws,
+                ps.camera(),
+                &Pose3d::IDENTITY,
+                filter,
+                &p,
+                &mut maps,
+            )?;
+            let c = maps.colors().unwrap().as_slice();
+            Ok((
+                maps.depth().as_slice()[centre],
+                [c[3 * centre], c[3 * centre + 1], c[3 * centre + 2]],
+            ))
+        };
+        let (z0, c0) = cast(SubmapFilter::Agents(&[AgentId(0)]))?;
+        let (z1, c1) = cast(SubmapFilter::Agents(&[AgentId(1)]))?;
+        assert!(
+            z0 > 1.0 && z0.to_bits() == z1.to_bits(),
+            "an exact tie: {z0} {z1}"
+        );
+        assert_eq!((c0, c1), ([200, 10, 10], [10, 10, 200]));
+        let (z, c) = cast(SubmapFilter::All)?;
+        assert_eq!(
+            (z.to_bits(), c),
+            (z0.to_bits(), [200, 10, 10]),
+            "the lower id wins a tie ({order:?})"
+        );
+        let (_, c) = cast(SubmapFilter::Submaps(&[SubmapId {
+            agent: AgentId(1),
+            seq: 0,
+        }]))?;
+        assert_eq!(c, [10, 10, 200]);
+    }
     Ok(())
 }
 
@@ -914,5 +994,55 @@ fn tsdf_mesh_cache_dirty_set_covers_normal_neighbours() -> R {
             "block J's normals depend on K only with normals on"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn tsdf_submap_mesh_world_frame_bits() -> R {
+    let w = world();
+    let data = steps(&w);
+    let fr: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
+    let mut map = SubmapTsdf::new(submap_params(false))?;
+    map.add_agent(AgentId(0), rig(&w.rig_a), SpawnPolicy::default())?;
+    let mut ws = TsdfWorkspace::default();
+    for i in 0..2 {
+        map.integrate(&mut ws, &agent_step(&data[i], &fr[i]))?;
+    }
+    let sid = SubmapId {
+        agent: AgentId(0),
+        seq: 0,
+    };
+    let at = |map: &mut SubmapTsdf, p: Pose3d| {
+        map.set_submap_poses(&[SubmapPose {
+            id: sid,
+            world_from_submap: p,
+        }])
+    };
+    let mut mesh_at = |map: &mut SubmapTsdf, p: Pose3d| -> Result<TriangleMesh, TsdfError> {
+        at(map, p)?;
+        let mut m = TriangleMesh::new();
+        map.extract_mesh_into(&mut ws, SubmapFilter::All, &MeshParams::default(), &mut m)?;
+        Ok(m)
+    };
+    let local = mesh_at(&mut map, Pose3d::IDENTITY)?;
+    assert!(local.vertices.len() > 100);
+    let pz = pose(0.3, 0.2, 0.1, [1.0, -2.0, 0.5]);
+    let world = mesh_at(&mut map, pz)?;
+    // the world mesh is xform / rot of the local one, rounded once, no renormalisation
+    let x = rigid_from_pose(&pz)?;
+    assert_eq!(world.triangles, local.triangles);
+    let mut renormalised = 0;
+    for ((lv, ln), (wv, wn)) in local
+        .vertices
+        .iter()
+        .zip(&local.normals)
+        .zip(world.vertices.iter().zip(&world.normals))
+    {
+        assert_eq!(bits3(*wv), bits3(tc::xform::<StdOps>(&x.r, &x.t, *lv)));
+        let rotated = tc::rot::<StdOps>(&x.r, *ln);
+        assert_eq!(bits3(*wn), bits3(rotated));
+        renormalised += (bits3(tc::normalize::<StdOps>(rotated)) != bits3(rotated)) as usize;
+    }
+    witness("renormalised world normals", renormalised);
     Ok(())
 }

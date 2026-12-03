@@ -1,5 +1,6 @@
 //! Truncated signed distance fields on a sparse block grid, fused from
-//! several pinhole depth cameras per step, raycast and meshed.
+//! several pinhole depth cameras per step, raycast and meshed, alone or as
+//! submaps of several agents.
 //!
 //! [`TsdfVolume`] stores voxels in 8³ blocks, allocated on demand from a
 //! block hash, and fuses pinhole depth cameras ([`PinholeSensor`]) with the
@@ -10,7 +11,9 @@
 //! ([`TsdfVolume::raycast_into`]) and extracts its zero level set with
 //! marching cubes (Lorensen & Cline, SIGGRAPH 1987), in full
 //! ([`TsdfVolume::extract_mesh_into`]) or per changed block
-//! ([`TsdfVolume::update_mesh_cache`]).
+//! ([`TsdfVolume::update_mesh_cache`]). [`SubmapTsdf`] keeps one active
+//! submap per agent; a loop closure moves submaps rigidly
+//! ([`SubmapTsdf::set_submap_poses`]) without re-integrating.
 //!
 //! # Conventions
 //!
@@ -28,9 +31,13 @@
 //! `kornia_oxide_kernels::tsdf_core`): each `+ - * /` is one IEEE op, fused
 //! multiply-adds are explicit and correctly rounded, no transcendental runs
 //! per voxel. Block pool indices are assigned in ascending key order, block
-//! iteration and meshes are in ascending key order, and the observations of
-//! a step are applied in slice order, so the stored bits do not depend on
-//! the kernel, thread count or hash layout.
+//! iteration and meshes are in ascending key order, the observations of a
+//! step are applied in slice order, and a multi-agent batch in `(stamp,
+//! agent, sensor)` order, so the stored bits do not depend on the kernel,
+//! thread count, hash layout or the order of steps within one batch.
+//! Across batches nothing is reordered: an agent's stamps must increase
+//! ([`TsdfError::StaleStamp`]), and when agents compete for shared capacity
+//! the call boundaries can change the result.
 //!
 //! Departures from VoxelBlockGrid: the weight is an integer count (`u16`)
 //! and colour is stored as `u8` with its own capped weight; a voxel is
@@ -42,6 +49,8 @@
 //! [`TsdfVolume::raycast_into`]: crate::tsdf::TsdfVolume::raycast_into
 //! [`TsdfVolume::extract_mesh_into`]: crate::tsdf::TsdfVolume::extract_mesh_into
 //! [`TsdfVolume::update_mesh_cache`]: crate::tsdf::TsdfVolume::update_mesh_cache
+//! [`SubmapTsdf`]: crate::tsdf::SubmapTsdf
+//! [`SubmapTsdf::set_submap_poses`]: crate::tsdf::SubmapTsdf::set_submap_poses
 //! [`Pose3d::transform_point`]: crate::pose::Pose3d::transform_point
 //! [`TsdfParams::max_weight`]: crate::tsdf::TsdfParams::max_weight
 
@@ -52,6 +61,7 @@ mod integrate_neon;
 mod mesh;
 mod raycast;
 mod sensor;
+mod submap;
 mod volume;
 mod workspace;
 
@@ -61,6 +71,10 @@ mod tests;
 pub use mesh::{BlockMeshCache, MeshParams, MeshUpdateStats};
 pub use raycast::{RaycastMaps, RaycastParams};
 pub use sensor::{DepthRef, PinholeSensor, SensorObservation};
+pub use submap::{
+    AgentStep, BatchReport, MemoryReport, RigSensor, SensorFrame, SensorRig, SpawnPolicy,
+    StepReport, SubmapFilter, SubmapFrame, SubmapMeshCache, SubmapParams, SubmapPose, SubmapTsdf,
+};
 pub use volume::{BlockView, TsdfVolume, Voxel};
 pub use workspace::{TsdfWorkspace, WorkspaceHint};
 
@@ -132,9 +146,49 @@ pub enum TsdfError {
         z: i32,
     },
 
+    /// A frame names a sensor that is not in its agent's rig.
+    #[error("sensor {0:?} is not in the rig")]
+    UnknownSensor(SensorId),
+
     /// The block index names a page past the voxel pool: a bug, not bad input.
     #[error("block index names a page past the voxel pool")]
     CorruptIndex,
+
+    /// A sensor appears twice (in a rig or in one step).
+    #[error("sensor {0:?} given twice")]
+    DuplicateSensor(SensorId),
+
+    /// The agent was never added.
+    #[error("agent {0:?} is not registered")]
+    UnknownAgent(AgentId),
+
+    /// The agent was added twice.
+    #[error("agent {0:?} registered twice")]
+    DuplicateAgent(AgentId),
+
+    /// No submap has this id.
+    #[error("submap {0:?} not found")]
+    UnknownSubmap(SubmapId),
+
+    /// Two steps of a batch share `(agent, stamp)`.
+    #[error("step ({agent:?}, {stamp}) given twice")]
+    DuplicateStep {
+        /// Agent of the step.
+        agent: AgentId,
+        /// Stamp of the step.
+        stamp: u64,
+    },
+
+    /// A step's stamp does not exceed the agent's last applied stamp.
+    #[error("agent {agent:?}: stamp {got} <= last applied {last}")]
+    StaleStamp {
+        /// Agent of the step.
+        agent: AgentId,
+        /// Last applied stamp.
+        last: u64,
+        /// Stamp of the rejected step.
+        got: u64,
+    },
 
     /// The block pool is full under [`PoolGrowth::Fixed`] (or would exceed
     /// `u32` indices).
@@ -144,6 +198,13 @@ pub enum TsdfError {
         capacity: usize,
         /// Blocks the step needs.
         needed: usize,
+    },
+
+    /// Every submap slot is in use under [`PoolGrowth::Fixed`].
+    #[error("all {max} submap slots are in use")]
+    TooManySubmaps {
+        /// Submap slots.
+        max: usize,
     },
 
     /// The mesh has more vertices than `u32` indices address.
@@ -156,6 +217,34 @@ pub enum TsdfError {
     /// The calling thread does not round to nearest, or flushes subnormals.
     #[error("floating-point environment is not round-to-nearest without flush-to-zero")]
     FpEnvironment,
+
+    /// A step of [`SubmapTsdf::integrate_batch`] failed.
+    #[error("batch step {index} failed: {source}")]
+    Batch {
+        /// Index of the failing step in the input slice.
+        index: usize,
+        /// The step's error.
+        #[source]
+        source: Box<TsdfError>,
+    },
+}
+
+/// Opaque agent (robot, rig) id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AgentId(pub u32);
+
+/// Opaque sensor id, unique within a rig.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SensorId(pub u32);
+
+/// Submap id: its agent and its spawn sequence number; ordered by agent,
+/// then sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubmapId {
+    /// Agent that owns (and alone writes) the submap.
+    pub agent: AgentId,
+    /// Spawn order within the agent, from 0.
+    pub seq: u32,
 }
 
 /// Packed block coordinates; ascending order is ascending `(x, y, z)`.
@@ -402,7 +491,7 @@ impl DepthRange {
 /// What happens when a step needs more blocks than the pool holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolGrowth {
-    /// Fail with [`TsdfError::PoolFull`].
+    /// Fail with [`TsdfError::PoolFull`] (or [`TsdfError::TooManySubmaps`]).
     Fixed,
     /// Double the capacity (an allocating, cold frame).
     Geometric,
@@ -485,7 +574,7 @@ pub const BLOCK_VOXELS: usize = tc::BLOCK_VOXELS;
 /// Largest pool (in blocks) whose voxel indices fit `u32`.
 pub(crate) const MAX_BLOCKS: usize = u32::MAX as usize / BLOCK_VOXELS;
 
-/// Counters of one integration step.
+/// Counters of one integration step (or the sum over a batch).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IntegrateStats {
     /// Pixels with a kept depth sample, over all observations.
@@ -498,6 +587,16 @@ pub struct IntegrateStats {
     pub updated_voxels: u64,
     /// Valid pixels whose truncation band leaves the voxel domain.
     pub out_of_range: u64,
+}
+
+impl IntegrateStats {
+    pub(crate) fn accumulate(&mut self, o: &IntegrateStats) {
+        self.valid_pixels = self.valid_pixels.saturating_add(o.valid_pixels);
+        self.touched_blocks = self.touched_blocks.saturating_add(o.touched_blocks);
+        self.new_blocks = self.new_blocks.saturating_add(o.new_blocks);
+        self.updated_voxels = self.updated_voxels.saturating_add(o.updated_voxels);
+        self.out_of_range = self.out_of_range.saturating_add(o.out_of_range);
+    }
 }
 
 /// Host impl of the shared core's ops: correctly rounded `fma` and `sqrt`

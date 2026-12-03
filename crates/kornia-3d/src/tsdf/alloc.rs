@@ -33,6 +33,18 @@ pub(crate) fn prepare<'a>(
     color: Option<&'a Image<u8, 3>>,
 ) -> Result<Obs<'a>, TsdfError> {
     check_pose(volume_from_sensor)?;
+    prepare_composed(sensor, volume_from_sensor, depth, color)
+}
+
+/// [`prepare`] of a pose composed from validated factors: a product's
+/// rotation defect grows with its factors, so only its `f32` rows are
+/// checked.
+pub(crate) fn prepare_composed<'a>(
+    sensor: &PinholeSensor,
+    volume_from_sensor: &Pose3d,
+    depth: DepthRef<'a>,
+    color: Option<&'a Image<u8, 3>>,
+) -> Result<Obs<'a>, TsdfError> {
     check_observation(sensor, &depth, color)?;
     let vfs = rigid_from_pose(volume_from_sensor)?;
     let sfv = rigid_from_pose(&volume_from_sensor.inverse())?;

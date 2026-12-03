@@ -153,7 +153,7 @@ impl RaycastMaps {
 }
 
 /// Output slices of one raycast.
-struct RayOut<'a> {
+pub(crate) struct RayOut<'a> {
     depth: Option<&'a mut [f32]>,
     vertices: &'a mut [f32],
     normals: &'a mut [f32],
@@ -168,6 +168,17 @@ fn core_params(
     p: &RaycastParams,
 ) -> Result<tc::RaycastParams, TsdfError> {
     check_pose(volume_from_camera)?;
+    core_params_composed(layout, k, volume_from_camera, p)
+}
+
+/// [`core_params`] of a pose composed from validated factors: only its
+/// `f32` rows are checked, as in integration.
+pub(crate) fn core_params_composed(
+    layout: &TsdfLayout,
+    k: &Intrinsics32,
+    volume_from_camera: &Pose3d,
+    p: &RaycastParams,
+) -> Result<tc::RaycastParams, TsdfError> {
     let vfc = rigid_from_pose(volume_from_camera)?;
     let cfv = rigid_from_pose(&volume_from_camera.inverse())?;
     let vs = layout.voxel_size();
@@ -189,8 +200,15 @@ fn core_params(
     })
 }
 
-/// Raycasts one view into `out`; pixels without a hit are zero.
-fn raycast_view(size: ImageSize, rp: &tc::RaycastParams, view: &VolumeRef<'_>, out: RayOut<'_>) {
+/// Raycasts volumes `view(v)`, with constants `rps[v]`, into `out`: per
+/// pixel the smallest hit `z` wins, the lower `v` on a tie; pixels without
+/// a hit are zero.
+pub(crate) fn raycast_views<'v>(
+    size: ImageSize,
+    rps: &[tc::RaycastParams],
+    view: impl Fn(usize) -> VolumeRef<'v>,
+    out: RayOut<'_>,
+) {
     let RayOut {
         mut depth,
         vertices,
@@ -200,9 +218,16 @@ fn raycast_view(size: ImageSize, rp: &tc::RaycastParams, view: &VolumeRef<'_>, o
     let w = size.width;
     for i in 0..size.width * size.height {
         let (px, py) = ((i % w) as u32, (i / w) as u32);
-        let hit = tc::raycast_pixel::<StdOps, _>(rp, view, px, py);
-        let (z, vert, norm) = match &hit {
-            Some(h) => (h.z, h.vertex, h.normal),
+        let mut best: Option<(tc::RayHit, usize)> = None;
+        for (v, rp) in rps.iter().enumerate() {
+            if let Some(h) = tc::raycast_pixel::<StdOps, _>(rp, &view(v), px, py)
+                && best.as_ref().is_none_or(|(b, _)| h.z < b.z)
+            {
+                best = Some((h, v));
+            }
+        }
+        let (z, vert, norm) = match &best {
+            Some((h, _)) => (h.z, h.vertex, h.normal),
             None => (0.0, [0.0; 3], [0.0; 3]),
         };
         if let Some(d) = depth.as_deref_mut() {
@@ -211,8 +236,8 @@ fn raycast_view(size: ImageSize, rp: &tc::RaycastParams, view: &VolumeRef<'_>, o
         vertices[3 * i..3 * i + 3].copy_from_slice(&vert);
         normals[3 * i..3 * i + 3].copy_from_slice(&norm);
         if let Some(c) = colors.as_deref_mut() {
-            let rgb = match &hit {
-                Some(h) => hit_color(view, rp, h.point),
+            let rgb = match &best {
+                Some((h, v)) => hit_color(&view(*v), &rps[*v], h.point),
                 None => [0; 3],
             };
             c[3 * i..3 * i + 3].copy_from_slice(&rgb);
@@ -237,7 +262,7 @@ fn hit_color(view: &VolumeRef<'_>, rp: &tc::RaycastParams, p: [f32; 3]) -> [u8; 
 }
 
 /// Shared checks of a raycast call; returns the camera constants.
-fn check_raycast(
+pub(crate) fn check_raycast(
     camera: &PinholeCamera,
     size: ImageSize,
     params: &RaycastParams,
@@ -257,7 +282,7 @@ fn check_raycast(
 
 /// Splits `maps` (host images, built by [`RaycastMaps::new`]) into output
 /// slices.
-fn maps_out<'a>(
+pub(crate) fn maps_out<'a>(
     params: &RaycastParams,
     maps: &'a mut RaycastMaps,
 ) -> Result<RayOut<'a>, TsdfError> {
@@ -289,7 +314,7 @@ fn maps_out<'a>(
 
 /// Output slices of an ICP level (vertices and normals only); drops its
 /// sensor depth sigmas, which do not describe the model view.
-fn level_out(level: &mut RgbdLevel) -> Result<RayOut<'_>, TsdfError> {
+pub(crate) fn level_out(level: &mut RgbdLevel) -> Result<RayOut<'_>, TsdfError> {
     level.depth_sigmas = None;
     check_host(&level.vertices)?;
     check_host(&level.normals)?;
@@ -342,7 +367,8 @@ impl TsdfVolume {
         let k = check_raycast(camera, size, params, self.pools.color)?;
         let rp = core_params(&self.layout, &k, volume_from_camera, params)?;
         let out = maps_out(params, maps)?;
-        raycast_view(size, &rp, &self.view(), out);
+        let view = self.view();
+        raycast_views(size, &[rp], |_| view, out);
         Ok(())
     }
 
@@ -379,7 +405,8 @@ impl TsdfVolume {
         let size = level.size();
         let k = check_raycast(level.camera(), size, &params, self.pools.color)?;
         let rp = core_params(&self.layout, &k, volume_from_camera, &params)?;
-        raycast_view(size, &rp, &self.view(), level_out(level)?);
+        let view = self.view();
+        raycast_views(size, &[rp], |_| view, level_out(level)?);
         Ok(())
     }
 

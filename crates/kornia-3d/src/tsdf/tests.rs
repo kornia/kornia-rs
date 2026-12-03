@@ -21,6 +21,7 @@ mod neon;
 mod pin_core;
 mod pin_integrate;
 mod pin_ray_mesh;
+mod pin_submap;
 mod touch_par;
 
 const VOXEL: f32 = 0.02;
@@ -132,6 +133,14 @@ fn mat(rx: f64, ry: f64, rz: f64) -> Mat3F64 {
 
 fn pose(rx: f64, ry: f64, rz: f64, t: [f64; 3]) -> Pose3d {
     Pose3d::new(mat(rx, ry, rz), Vec3F64::new(t[0], t[1], t[2]))
+}
+
+/// A reflection (det -1), never a valid pose.
+fn mirror_pose() -> Pose3d {
+    Pose3d::new(
+        Mat3F64::from_cols_array(&[-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+        Vec3F64::ZERO,
+    )
 }
 
 /// A sensor plus the f64 ray direction (`z = 1`) of each pixel.
@@ -922,6 +931,495 @@ fn tsdf_multi_sensor_step_equals_sequential() -> R {
     assert_eq!(s.updated_voxels, updated);
     assert_eq!(s.valid_pixels, valid);
     assert_eq!(s.new_blocks as usize, fused.num_blocks());
+    Ok(())
+}
+
+// ------------------------------------------------- submaps and agents ----
+
+fn submap_params(color: bool) -> SubmapParams {
+    SubmapParams {
+        layout: TsdfLayout::new(VOXEL, 4.0).unwrap(),
+        volume: TsdfParams {
+            color,
+            ..params(2048)
+        },
+        arena_blocks: 16384,
+        max_submaps: 16,
+    }
+}
+
+type Rig = Vec<(SensorId, TestSensor, Pose3d)>;
+
+struct World {
+    rig_a: Rig,
+    rig_b: Rig,
+    scene: Vec<Surface>,
+}
+
+fn world() -> World {
+    World {
+        rig_a: vec![
+            (
+                SensorId(3),
+                pinhole(56, 40, 50.0, (0.2, 4.0)),
+                pose(0.05, 0.12, 0.0, [0.0, -0.05, 0.0]),
+            ),
+            (
+                SensorId(1),
+                pinhole(64, 48, 60.0, (0.1, 4.0)),
+                Pose3d::IDENTITY,
+            ),
+        ],
+        rig_b: vec![(
+            SensorId(0),
+            pinhole(48, 36, 45.0, (0.1, 4.0)),
+            pose(0.0, -0.1, 0.0, [0.0; 3]),
+        )],
+        scene: vec![
+            tilted_plane(),
+            Surface::Sphere {
+                centre: [0.2, 0.0, 1.0],
+                radius: 0.25,
+            },
+        ],
+    }
+}
+
+fn rig(sensors: &Rig) -> SensorRig {
+    SensorRig::new(
+        sensors
+            .iter()
+            .map(|(id, s, p)| RigSensor {
+                id: *id,
+                sensor: s.sensor.clone(),
+                body_from_sensor: *p,
+            })
+            .collect(),
+    )
+    .unwrap()
+}
+
+/// Rendered frames of one agent step, owned.
+struct StepData {
+    agent: AgentId,
+    stamp: u64,
+    body: Pose3d,
+    depth: Vec<(SensorId, DepthImage<f32>)>,
+}
+
+/// Agent 0: stamps 10..50 (indices 0..5); agent 1: 15, 20, 35, 45, 55
+/// (indices 5..10); stamp 20 is shared.
+fn steps(w: &World) -> Vec<StepData> {
+    let mut out = Vec::new();
+    let a_stamps = [10u64, 20, 30, 40, 50];
+    let b_stamps = [15u64, 20, 35, 45, 55];
+    for (agent, stamps, rig) in [
+        (AgentId(0), a_stamps, &w.rig_a),
+        (AgentId(1), b_stamps, &w.rig_b),
+    ] {
+        for (k, &stamp) in stamps.iter().enumerate() {
+            let f = k as f64;
+            let off = if agent.0 == 0 { 0.0 } else { 0.15 };
+            let body = pose(
+                0.0,
+                0.03 * f - off,
+                0.0,
+                [0.02 * f + off, 0.01 * f, -0.01 * f],
+            );
+            let depth = rig
+                .iter()
+                .map(|(id, s, mount)| (*id, render(s, &body.compose(mount), &w.scene)))
+                .collect();
+            out.push(StepData {
+                agent,
+                stamp,
+                body,
+                depth,
+            });
+        }
+    }
+    out
+}
+
+fn new_map(w: &World) -> SubmapTsdf {
+    let mut map = SubmapTsdf::new(submap_params(false)).unwrap();
+    let spawn = SpawnPolicy {
+        max_steps: 2,
+        ..SpawnPolicy::default()
+    };
+    map.add_agent(AgentId(0), rig(&w.rig_a), spawn).unwrap();
+    map.add_agent(AgentId(1), rig(&w.rig_b), spawn).unwrap();
+    map
+}
+
+/// Frames in the rig's declared order (agent 0: sensors 3, 1).
+fn frames(s: &StepData) -> Vec<SensorFrame<'_>> {
+    s.depth
+        .iter()
+        .map(|(id, d)| SensorFrame {
+            sensor: *id,
+            depth: d.into(),
+            color: None,
+        })
+        .collect()
+}
+
+fn agent_step<'a>(d: &StepData, f: &'a [SensorFrame<'a>]) -> AgentStep<'a> {
+    AgentStep {
+        agent: d.agent,
+        stamp: d.stamp,
+        world_from_body: d.body,
+        frames: f,
+    }
+}
+
+fn snapshot(map: &SubmapTsdf) -> Vec<(SubmapId, u64, Pose3d)> {
+    map.submap_ids()
+        .map(|id| {
+            (
+                id,
+                map.content_hash(id).unwrap(),
+                map.submap_pose(id).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn tsdf_multi_agent_interleave_bitwise() -> R {
+    let w = world();
+    let data = steps(&w);
+    // the replays below get agent 0's frames as 3, 1; the reference as 1, 3
+    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
+    assert_eq!(frames[0][0].sensor, SensorId(3));
+    let sorted: Vec<Vec<SensorFrame<'_>>> = frames
+        .iter()
+        .map(|f| {
+            let mut f = f.clone();
+            f.sort_by_key(|f| f.sensor);
+            f
+        })
+        .collect();
+    let step = |i: usize| agent_step(&data[i], &frames[i]);
+    let mut ws = TsdfWorkspace::default();
+    // serial reference in (stamp, agent, sensor) order
+    let mut order: Vec<usize> = (0..data.len()).collect();
+    order.sort_by_key(|&i| (data[i].stamp, data[i].agent));
+    let mut serial = new_map(&w);
+    let mut spawned = 0;
+    for &i in &order {
+        let s = agent_step(&data[i], &sorted[i]);
+        spawned += serial.integrate(&mut ws, &s)?.spawned as usize;
+    }
+    assert_eq!(spawned, 6, "max_steps 2: 3 submaps per agent");
+    // shuffled arrival in three batches, each agent's steps in order
+    let batches: [&[usize]; 3] = [&[6, 1, 0, 5], &[8, 3, 2, 7], &[9, 4]];
+    let mut shuffled = new_map(&w);
+    let mut ws2 = TsdfWorkspace::default();
+    let mut n = 0;
+    for b in batches {
+        let s: Vec<AgentStep<'_>> = b.iter().map(|&i| step(i)).collect();
+        n += shuffled.integrate_batch(&mut ws2, &s)?.steps;
+    }
+    assert_eq!(n, 10);
+    // agent 1 runs ahead of agent 0 (legal: stamps only increase per
+    // agent), so the global order, arena pages and slots all differ
+    let mut ahead = new_map(&w);
+    for i in (5..10).chain(0..5) {
+        ahead.integrate(&mut ws2, &step(i))?;
+    }
+    let (a, b) = (snapshot(&serial), snapshot(&shuffled));
+    assert_eq!(a.len(), 6);
+    assert_eq!(a, b);
+    assert_eq!(a, snapshot(&ahead));
+    let mut mesh_a = TriangleMesh::new();
+    let mut mesh_b = TriangleMesh::new();
+    let mp = MeshParams::default();
+    serial.extract_mesh_into(&mut ws, SubmapFilter::All, &mp, &mut mesh_a)?;
+    shuffled.extract_mesh_into(&mut ws, SubmapFilter::All, &mp, &mut mesh_b)?;
+    assert!(!mesh_a.triangles.is_empty());
+    assert_eq!(mesh_bits(&mesh_a), mesh_bits(&mesh_b));
+    ahead.extract_mesh_into(&mut ws, SubmapFilter::All, &mp, &mut mesh_b)?;
+    assert_eq!(mesh_bits(&mesh_a), mesh_bits(&mesh_b));
+    Ok(())
+}
+
+#[test]
+fn tsdf_submap_pose_update_moves_only_target_agent() -> R {
+    let w = world();
+    let data = steps(&w);
+    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
+    let all: Vec<AgentStep<'_>> = (0..data.len())
+        .map(|i| agent_step(&data[i], &frames[i]))
+        .collect();
+    let mut map = new_map(&w);
+    let mut ws = TsdfWorkspace::default();
+    map.integrate_batch(&mut ws, &all)?;
+    let mp = MeshParams::default();
+    let mut cache = SubmapMeshCache::new();
+    map.update_mesh_cache(&mut ws, &mp, &mut cache)?;
+    let mesh = |map: &SubmapTsdf, ws: &mut TsdfWorkspace, a: u32| {
+        let mut m = TriangleMesh::new();
+        map.extract_mesh_into(ws, SubmapFilter::Agents(&[AgentId(a)]), &mp, &mut m)
+            .unwrap();
+        m
+    };
+    let (a0, b0) = (mesh(&map, &mut ws, 0), mesh(&map, &mut ws, 1));
+    assert!(!a0.triangles.is_empty() && !b0.triangles.is_empty());
+    let hashes: Vec<_> = snapshot(&map).iter().map(|s| s.1).collect();
+    // move agent 1's submaps by +1 m in x
+    let moved: Vec<SubmapPose> = map
+        .submap_ids()
+        .filter(|id| id.agent == AgentId(1))
+        .map(|id| {
+            let mut p = map.submap_pose(id).unwrap();
+            p.translation.x += 1.0;
+            SubmapPose {
+                id,
+                world_from_submap: p,
+            }
+        })
+        .collect();
+    assert_eq!(moved.len(), 3);
+    // an unknown id rejects the whole update
+    let mut bad = moved.clone();
+    bad.push(SubmapPose {
+        id: SubmapId {
+            agent: AgentId(1),
+            seq: 99,
+        },
+        world_from_submap: Pose3d::IDENTITY,
+    });
+    assert!(matches!(
+        map.set_submap_poses(&bad),
+        Err(TsdfError::UnknownSubmap(_))
+    ));
+    assert_eq!(mesh_bits(&mesh(&map, &mut ws, 1)), mesh_bits(&b0));
+    map.set_submap_poses(&moved)?;
+    let (a1, b1) = (mesh(&map, &mut ws, 0), mesh(&map, &mut ws, 1));
+    assert_eq!(mesh_bits(&a0), mesh_bits(&a1));
+    assert_eq!(b0.vertices.len(), b1.vertices.len());
+    assert!(b0.vertices.iter().zip(&b1.vertices).all(|(p, q)| {
+        (q[0] - p[0] - 1.0).abs() < 1e-5 && (q[1] - p[1]).abs() < 1e-5 && (q[2] - p[2]).abs() < 1e-5
+    }));
+    // poses never touch the voxels
+    let after: Vec<_> = snapshot(&map).iter().map(|s| s.1).collect();
+    assert_eq!(hashes, after);
+    // the cached meshes follow the new poses without re-meshing
+    let st = map.update_mesh_cache(&mut ws, &mp, &mut cache)?;
+    assert_eq!(st.remeshed_blocks, 0);
+    let mut cached = TriangleMesh::new();
+    cache.write_into(&map, SubmapFilter::Agents(&[AgentId(1)]), &mut cached)?;
+    assert_eq!(mesh_bits(&cached), mesh_bits(&b1));
+    Ok(())
+}
+
+#[test]
+fn tsdf_submap_cache_with_capacity_matches_new() -> R {
+    let w = world();
+    let data = steps(&w);
+    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
+    let all: Vec<AgentStep<'_>> = (0..data.len())
+        .map(|i| agent_step(&data[i], &frames[i]))
+        .collect();
+    let mut map = new_map(&w);
+    let mut ws = TsdfWorkspace::default();
+    map.integrate_batch(&mut ws, &all)?;
+    let mp = MeshParams::default();
+    let mut plain = SubmapMeshCache::new();
+    let mut reserved = SubmapMeshCache::with_capacity(16, 1 << 12, 1 << 12, 64);
+    let (mut a, mut b) = (TriangleMesh::new(), TriangleMesh::new());
+    for cache in [&mut plain, &mut reserved] {
+        let st = map.update_mesh_cache(&mut ws, &mp, cache)?;
+        assert!(st.remeshed_blocks > 0);
+    }
+    plain.write_into(&map, SubmapFilter::All, &mut a)?;
+    reserved.write_into(&map, SubmapFilter::All, &mut b)?;
+    assert!(!a.triangles.is_empty());
+    assert_eq!(mesh_bits(&a), mesh_bits(&b));
+    // a second update finds nothing to re-mesh
+    let st = map.update_mesh_cache(&mut ws, &mp, &mut reserved)?;
+    assert_eq!(st.remeshed_blocks, 0);
+    Ok(())
+}
+
+#[test]
+fn tsdf_raycast_multi_submap_nearest() -> R {
+    let cam = pinhole(48, 36, 45.0, (0.1, 4.0));
+    let size = cam.sensor.size();
+    let mut map = SubmapTsdf::new(submap_params(false))?;
+    let one = vec![(
+        SensorId(0),
+        pinhole(48, 36, 45.0, (0.1, 4.0)),
+        Pose3d::IDENTITY,
+    )];
+    map.add_agent(AgentId(0), rig(&one), SpawnPolicy::default())?;
+    map.add_agent(AgentId(1), rig(&one), SpawnPolicy::default())?;
+    // 1.2: a fixed block skip from an unallocated sample would land behind
+    // the plane; the exit jump stops at the first step inside its block
+    let far = DepthImage::from_size_val(size, 1.2f32, 1.0)?;
+    let near = DepthImage::from_size_val(size, 1.0f32, 1.0)?;
+    let mut ws = TsdfWorkspace::default();
+    for (agent, d) in [(AgentId(0), &far), (AgentId(1), &near)] {
+        let f = [SensorFrame {
+            sensor: SensorId(0),
+            depth: d.into(),
+            color: None,
+        }];
+        let step = AgentStep {
+            agent,
+            stamp: 1,
+            world_from_body: Pose3d::IDENTITY,
+            frames: &f,
+        };
+        map.integrate(&mut ws, &step)?;
+    }
+    let ps = &cam.sensor;
+    let rp = RaycastParams::new(&submap_params(false).layout, 0.1, 4.0)?;
+    let centre = (size.height / 2) * size.width + size.width / 2;
+    let mut cast = |filter: SubmapFilter<'_>| -> Result<f32, TsdfError> {
+        let mut maps = RaycastMaps::new(size, false)?;
+        map.raycast_into(
+            &mut ws,
+            ps.camera(),
+            &Pose3d::IDENTITY,
+            filter,
+            &rp,
+            &mut maps,
+        )?;
+        Ok(maps.depth().as_slice()[centre])
+    };
+    let all = cast(SubmapFilter::All)?;
+    let a0 = cast(SubmapFilter::Agents(&[AgentId(0)]))?;
+    assert!((all - 1.0).abs() < VOXEL, "nearest submap wins: {all}");
+    assert!((a0 - 1.2).abs() < VOXEL, "filtered to agent 0: {a0}");
+    let unknown = SubmapId {
+        agent: AgentId(0),
+        seq: 7,
+    };
+    assert!(matches!(
+        cast(SubmapFilter::Submaps(&[unknown])),
+        Err(TsdfError::UnknownSubmap(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn tsdf_submap_isolation_and_spawn() -> R {
+    let w = world();
+    let data = steps(&w);
+    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
+    let mut map = new_map(&w);
+    let mut ws = TsdfWorkspace::default();
+    // only agent 0 integrates
+    for i in 0..5 {
+        let r = map.integrate(&mut ws, &agent_step(&data[i], &frames[i]))?;
+        assert_eq!(r.spawned, i % 2 == 0);
+        assert_eq!(r.submap.seq as usize, i / 2);
+        assert_eq!(r.submap.agent, AgentId(0));
+    }
+    assert_eq!(map.active_submap(AgentId(1)), None);
+    let (m0, m1) = (
+        map.memory_bytes(Some(AgentId(0))),
+        map.memory_bytes(Some(AgentId(1))),
+    );
+    assert_eq!((m1.blocks, m1.bytes), (0, 0));
+    assert!(m0.blocks > 0 && m0.bytes > 0);
+    // the agent's report sums its submaps; the whole map holds at least that
+    let blocks: usize = map
+        .submap_ids()
+        .map(|id| map.submap_blocks(id).unwrap_or(0))
+        .sum();
+    assert_eq!(blocks, m0.blocks);
+    let all = map.memory_bytes(None);
+    assert!(all.blocks == m0.blocks && all.bytes >= m0.bytes);
+    // TranslationAtSpawn: identity rotation at the spawning body position
+    let id = SubmapId {
+        agent: AgentId(0),
+        seq: 1,
+    };
+    let p = map.submap_pose(id).unwrap();
+    assert_eq!(p.rotation, Mat3F64::IDENTITY);
+    assert_eq!(p.translation, data[2].body.translation);
+    Ok(())
+}
+
+#[test]
+fn tsdf_stale_and_duplicate_steps_rejected() -> R {
+    let w = world();
+    let data = steps(&w);
+    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
+    let step = |i: usize, stamp: u64| AgentStep {
+        stamp,
+        ..agent_step(&data[i], &frames[i])
+    };
+    let mut map = new_map(&w);
+    let mut ws = TsdfWorkspace::default();
+    map.integrate(&mut ws, &step(0, 10))?;
+    let before = snapshot(&map);
+    assert!(matches!(
+        map.integrate(&mut ws, &step(1, 10)),
+        Err(TsdfError::StaleStamp {
+            last: 10,
+            got: 10,
+            ..
+        })
+    ));
+    let r = map.integrate_batch(&mut ws, &[step(1, 30), step(2, 30)]);
+    assert!(
+        matches!(r, Err(TsdfError::Batch { source, .. }) if matches!(*source, TsdfError::DuplicateStep { stamp: 30, .. }))
+    );
+    assert_eq!(snapshot(&map), before, "a rejected batch applies nothing");
+    // unknown sensor and duplicated sensor
+    let d = &data[0].depth[0].1;
+    let f = [SensorFrame {
+        sensor: SensorId(9),
+        depth: d.into(),
+        color: None,
+    }];
+    let r = map.integrate(
+        &mut ws,
+        &AgentStep {
+            frames: &f,
+            ..step(0, 99)
+        },
+    );
+    assert!(matches!(r, Err(TsdfError::UnknownSensor(SensorId(9)))));
+    let f = [frames[0][0], frames[0][0]];
+    let r = map.integrate(
+        &mut ws,
+        &AgentStep {
+            frames: &f,
+            ..step(0, 99)
+        },
+    );
+    assert!(matches!(r, Err(TsdfError::DuplicateSensor(_))));
+    assert_eq!(snapshot(&map), before);
+    Ok(())
+}
+
+#[test]
+fn tsdf_batch_prefix_applied() -> R {
+    let w = world();
+    let data = steps(&w);
+    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
+    let mut p = submap_params(false);
+    p.max_submaps = 1;
+    p.volume.growth = PoolGrowth::Fixed;
+    let mut map = SubmapTsdf::new(p)?;
+    let spawn = SpawnPolicy {
+        max_steps: 1,
+        ..SpawnPolicy::default()
+    };
+    map.add_agent(AgentId(0), rig(&w.rig_a), spawn)?;
+    let s0 = agent_step(&data[0], &frames[0]);
+    let s1 = agent_step(&data[1], &frames[1]);
+    // input order reversed: the later step (by stamp) fails, the earlier stays
+    let r = map.integrate_batch(&mut TsdfWorkspace::default(), &[s1, s0]);
+    assert!(
+        matches!(r, Err(TsdfError::Batch { index: 0, source }) if matches!(*source, TsdfError::TooManySubmaps { max: 1 }))
+    );
+    assert_eq!(map.submap_ids().count(), 1);
     Ok(())
 }
 

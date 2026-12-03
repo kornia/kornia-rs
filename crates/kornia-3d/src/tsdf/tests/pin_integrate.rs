@@ -14,13 +14,6 @@ fn range(min: f32, max: f32) -> DepthRange {
     DepthRange::new(min, max).unwrap()
 }
 
-fn mirror() -> Pose3d {
-    Pose3d::new(
-        Mat3F64::from_cols_array(&[-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-        Vec3F64::new(0.0, 0.0, 0.0),
-    )
-}
-
 fn at_z(z: f64) -> Pose3d {
     Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.0, 0.0, z))
 }
@@ -124,6 +117,30 @@ fn tsdf_sensor_validation() -> R {
         p(&|q| q.block_capacity = (u32::MAX as usize / 512) + 1),
         "indices must fit u32"
     );
+    // rigs: ascending ids, no duplicates, valid mounts
+    let mk = |id: u32, p: Pose3d| RigSensor {
+        id: SensorId(id),
+        sensor: ok.clone(),
+        body_from_sensor: p,
+    };
+    let rig = SensorRig::new(vec![
+        mk(5, Pose3d::IDENTITY),
+        mk(2, Pose3d::IDENTITY),
+        mk(9, Pose3d::IDENTITY),
+    ])?;
+    assert_eq!(
+        rig.sensors().iter().map(|r| r.id.0).collect::<Vec<_>>(),
+        [2, 5, 9]
+    );
+    assert!(rig.get(SensorId(5)).is_some() && rig.get(SensorId(4)).is_none());
+    assert!(matches!(
+        SensorRig::new(vec![mk(1, Pose3d::IDENTITY), mk(1, Pose3d::IDENTITY)]),
+        Err(TsdfError::DuplicateSensor(SensorId(1)))
+    ));
+    assert!(matches!(
+        SensorRig::new(vec![mk(1, mirror_pose())]),
+        Err(TsdfError::InvalidTransform)
+    ));
     // poses: finite, rotation defect <= 1e-5, det > 0
     let rot = |e: f64| {
         Pose3d::new(
@@ -161,7 +178,7 @@ fn tsdf_integrate_all_or_nothing() -> R {
     let empty = vol.content_hash();
     let good = obs(&cam, Pose3d::IDENTITY, &d);
     let cases: Vec<(&str, SensorObservation<'_>)> = vec![
-        ("mirror pose", obs(&cam, mirror(), &d)),
+        ("mirror pose", obs(&cam, mirror_pose(), &d)),
         ("NaN pose", obs(&cam, nan_pose, &d)),
         ("depth size", obs(&cam, Pose3d::IDENTITY, &small)),
         (

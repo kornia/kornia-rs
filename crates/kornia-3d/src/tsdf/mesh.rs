@@ -38,7 +38,7 @@ impl Default for MeshParams {
 }
 
 impl MeshParams {
-    fn validate(&self, has_color: bool) -> Result<(), TsdfError> {
+    pub(crate) fn validate(&self, has_color: bool) -> Result<(), TsdfError> {
         if self.weight_threshold == 0 {
             return Err(TsdfError::InvalidParameter {
                 field: "weight_threshold",
@@ -55,7 +55,8 @@ impl MeshParams {
     }
 }
 
-/// Counters of [`TsdfVolume::update_mesh_cache`].
+/// Counters of [`TsdfVolume::update_mesh_cache`] (summed over the submaps
+/// for [`super::SubmapTsdf::update_mesh_cache`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MeshUpdateStats {
     /// Blocks re-meshed by this update.
@@ -64,6 +65,14 @@ pub struct MeshUpdateStats {
     pub vertices: u64,
     /// Triangles in the cache after the update.
     pub triangles: u64,
+}
+
+impl MeshUpdateStats {
+    pub(crate) fn accumulate(&mut self, o: &MeshUpdateStats) {
+        self.remeshed_blocks = self.remeshed_blocks.saturating_add(o.remeshed_blocks);
+        self.vertices = self.vertices.saturating_add(o.vertices);
+        self.triangles = self.triangles.saturating_add(o.triangles);
+    }
 }
 
 /// Block offsets whose meshes read a block: `{-1, 0, 1}^3` with normals
@@ -317,23 +326,30 @@ pub(crate) fn mesh_block(
     }
 }
 
-/// Appends the workspace's block mesh to `mesh`.
-fn append_block(mesh: &mut TriangleMesh, ws: &TsdfWorkspace) -> Result<(), TsdfError> {
+/// Appends the workspace's block mesh to `mesh`, mapped by `xf` when given.
+fn append_block(
+    mesh: &mut TriangleMesh,
+    ws: &TsdfWorkspace,
+    xf: Option<&tc::Rigid>,
+) -> Result<(), TsdfError> {
     append_parts(
         mesh,
         &ws.block_vertices,
         &ws.block_normals,
         &ws.block_colors,
         &ws.block_triangles,
+        xf,
     )
 }
 
+/// Appends one mesh, mapped by `xf` (`v = R v + t`, `n = R n`) when given.
 fn append_parts(
     mesh: &mut TriangleMesh,
     vertices: &[[f32; 3]],
     normals: &[[f32; 3]],
     colors: &[[u8; 3]],
     triangles: &[[u32; 3]],
+    xf: Option<&tc::Rigid>,
 ) -> Result<(), TsdfError> {
     if vertices.is_empty() {
         return Ok(());
@@ -344,12 +360,38 @@ fn append_parts(
     if total - 1 > u32::MAX as usize {
         return Err(TsdfError::MeshTooLarge { vertices: total });
     }
-    mesh.vertices.extend_from_slice(vertices);
-    mesh.normals.extend_from_slice(normals);
+    match xf {
+        None => {
+            mesh.vertices.extend_from_slice(vertices);
+            mesh.normals.extend_from_slice(normals);
+        }
+        Some(x) => {
+            mesh.vertices
+                .extend(vertices.iter().map(|&v| tc::xform::<StdOps>(&x.r, &x.t, v)));
+            mesh.normals
+                .extend(normals.iter().map(|&n| tc::rot::<StdOps>(&x.r, n)));
+        }
+    }
     mesh.colors.extend_from_slice(colors);
     let b = base as u32;
     mesh.triangles
         .extend(triangles.iter().map(|t| [t[0] + b, t[1] + b, t[2] + b]));
+    Ok(())
+}
+
+/// Full extraction of one volume, blocks in ascending key order, mapped by
+/// `xf` when given.
+pub(crate) fn extract_view(
+    view: &VolumeRef<'_>,
+    params: &MeshParams,
+    ws: &mut TsdfWorkspace,
+    mesh: &mut TriangleMesh,
+    xf: Option<&tc::Rigid>,
+) -> Result<(), TsdfError> {
+    for &(key, _) in &view.index.sorted {
+        mesh_block(view, key, params, ws);
+        append_block(mesh, ws, xf)?;
+    }
     Ok(())
 }
 
@@ -572,6 +614,15 @@ impl BlockMeshCache {
     /// [`TsdfError::MeshTooLarge`] beyond `u32` vertex indices.
     pub fn write_into(&self, mesh: &mut TriangleMesh) -> Result<(), TsdfError> {
         mesh.clear();
+        self.append_to(mesh, None)
+    }
+
+    /// Appends the cached mesh to `mesh`, mapped by `xf` when given.
+    pub(crate) fn append_to(
+        &self,
+        mesh: &mut TriangleMesh,
+        xf: Option<&tc::Rigid>,
+    ) -> Result<(), TsdfError> {
         for &(_, p) in &self.order {
             let s = &self.slots[p as usize];
             let vr = s.v_off..s.v_off + s.v_len;
@@ -591,6 +642,7 @@ impl BlockMeshCache {
                 normals,
                 colors,
                 &self.triangles[s.t_off..s.t_off + s.t_len],
+                xf,
             )?;
         }
         Ok(())
@@ -599,7 +651,7 @@ impl BlockMeshCache {
 
 /// Re-meshes the blocks of `view` modified since `cache`'s last update and
 /// their affected neighbours.
-fn update_cache(
+pub(crate) fn update_cache(
     view: &VolumeRef<'_>,
     ws: &mut TsdfWorkspace,
     params: &MeshParams,
@@ -707,12 +759,7 @@ impl TsdfVolume {
         check_fp_env()?;
         params.validate(self.pools.color)?;
         mesh.clear();
-        let view = self.view();
-        for &(key, _) in &view.index.sorted {
-            mesh_block(&view, key, params, ws);
-            append_block(mesh, ws)?;
-        }
-        Ok(())
+        extract_view(&self.view(), params, ws, mesh, None)
     }
 
     /// Re-meshes only the blocks whose mesh may have changed since the

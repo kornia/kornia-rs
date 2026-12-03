@@ -200,6 +200,64 @@ fn block_pass<D: RawDepth>(b: &Block<'_>, depth: &[D], page: PageMut<'_>, simd: 
     updated
 }
 
+/// Runs one step over `n` observations, validated by the caller, into
+/// `index`/`pools`; `obs(s)` yields observation `s` in fold order.
+pub(crate) fn integrate_step<'o>(
+    index: &mut BlockIndex,
+    pools: &mut Pools,
+    grid: &tc::Grid,
+    params: &TsdfParams,
+    ws: &mut TsdfWorkspace,
+    n: usize,
+    obs: impl Fn(usize) -> Result<Obs<'o>, TsdfError>,
+) -> Result<IntegrateStats, TsdfError> {
+    let mut stats = IntegrateStats::default();
+    ws.begin_step();
+    // parallel only inside a pool of >1 thread (same output either way)
+    let par = ws.kernel() == TsdfKernel::Simd
+        && rayon::current_thread_index().is_some()
+        && rayon::current_num_threads() > 1;
+    for s in 0..n {
+        let o = obs(s)?;
+        let r = if par {
+            touch_par(&o, grid, index, ws, &mut stats)
+        } else {
+            touch(&o, grid, index, ws, &mut stats)
+        };
+        ws.ranges.push(r);
+    }
+    stats.new_blocks = allocate(index, pools, params.growth, ws)?;
+    index.epoch += 1;
+    let epoch = index.epoch;
+    for &p in ws.visible.iter().chain(ws.visible_new.iter()) {
+        let m = &mut index.modified[p as usize];
+        if *m != epoch {
+            *m = epoch;
+            stats.touched_blocks += 1;
+        }
+    }
+    for (s, r) in ws.ranges.iter().enumerate() {
+        let o = obs(s)?;
+        let pass = Pass {
+            obs: &o,
+            grid,
+            params,
+            index,
+            hits: &ws.visible[r.visible.0..r.visible.1],
+            new: &ws.visible_new[r.new.0..r.new.1],
+        };
+        stats.updated_voxels += match ws.kernel() {
+            TsdfKernel::Scalar => pass.serial(pools, false)?,
+            // outside a pool rayon's injector would allocate: run serially
+            TsdfKernel::Simd if rayon::current_thread_index().is_none() => {
+                pass.serial(pools, true)?
+            }
+            TsdfKernel::Simd => pass.parallel(pools)?,
+        };
+    }
+    Ok(stats)
+}
+
 impl TsdfVolume {
     /// Integrates one step of observations.
     ///
@@ -263,51 +321,19 @@ impl TsdfVolume {
         for o in observations {
             prepare(o.sensor, &o.volume_from_sensor, o.depth, o.color)?;
         }
+        let obs = |s: usize| {
+            let o = &observations[s];
+            prepare(o.sensor, &o.volume_from_sensor, o.depth, o.color)
+        };
         let grid = self.layout.grid();
-        let mut stats = IntegrateStats::default();
-        ws.begin_step();
-        // parallel only inside a pool of >1 thread (same output either way)
-        let par = ws.kernel() == TsdfKernel::Simd
-            && rayon::current_thread_index().is_some()
-            && rayon::current_num_threads() > 1;
-        for o in observations {
-            let o = prepare(o.sensor, &o.volume_from_sensor, o.depth, o.color)?;
-            let r = if par {
-                touch_par(&o, &grid, &mut self.index, ws, &mut stats)
-            } else {
-                touch(&o, &grid, &mut self.index, ws, &mut stats)
-            };
-            ws.ranges.push(r);
-        }
-        stats.new_blocks = allocate(&mut self.index, &mut self.pools, self.params.growth, ws)?;
-        self.index.epoch += 1;
-        let epoch = self.index.epoch;
-        for &p in ws.visible.iter().chain(ws.visible_new.iter()) {
-            let m = &mut self.index.modified[p as usize];
-            if *m != epoch {
-                *m = epoch;
-                stats.touched_blocks += 1;
-            }
-        }
-        for (o, r) in observations.iter().zip(&ws.ranges) {
-            let o = prepare(o.sensor, &o.volume_from_sensor, o.depth, o.color)?;
-            let pass = Pass {
-                obs: &o,
-                grid: &grid,
-                params: &self.params,
-                index: &self.index,
-                hits: &ws.visible[r.visible.0..r.visible.1],
-                new: &ws.visible_new[r.new.0..r.new.1],
-            };
-            stats.updated_voxels += match ws.kernel() {
-                TsdfKernel::Scalar => pass.serial(&mut self.pools, false)?,
-                // outside a pool rayon's injector would allocate: run serially
-                TsdfKernel::Simd if rayon::current_thread_index().is_none() => {
-                    pass.serial(&mut self.pools, true)?
-                }
-                TsdfKernel::Simd => pass.parallel(&mut self.pools)?,
-            };
-        }
-        Ok(stats)
+        integrate_step(
+            &mut self.index,
+            &mut self.pools,
+            &grid,
+            &self.params,
+            ws,
+            observations.len(),
+            obs,
+        )
     }
 }
