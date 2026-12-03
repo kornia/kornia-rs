@@ -270,7 +270,7 @@ impl Pose3d {
     /// Because projection delegates to [`SO3F64::from_matrix_nearest`] (backed by
     /// `Mat3F64::nearest_rotation`):
     /// - An all-zero `self.rotation` yields `Some(SE3F64::new(SO3F64::IDENTITY, self.translation))`.
-    /// - A reflected matrix (`det < 0`) is projected to `Some` of its nearest proper (`det = +1`) rotation.
+    /// - A reflected matrix (`det < 0`) is projected to `Some` of a nearest proper (`det = +1`) rotation (not unique for an exact reflection).
     ///
     /// # Example
     ///
