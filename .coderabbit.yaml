@@ -169,7 +169,7 @@ issue_enrichment:
   planning:
     enabled: true
     auto_planning:
-      enabled: false               # plans only on `@coderabbitai plan` or the Create Plan box
+      enabled: false               # plans only on `@coderabbitai plan`
   labeling:
     auto_apply_labels: true
     labeling_instructions:
@@ -182,7 +182,7 @@ issue_enrichment:
       - label: "question"
         instructions: "The issue asks how to use kornia-rs and reports no bug and requests no change."
       - label: "crate: 3d"
-        instructions: "The issue is about kornia-3d: point clouds, PnP, RANSAC, registration/ICP, bundle adjustment, pose graphs, stereo, voxel grids, camera models. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+        instructions: "The issue is about kornia-3d: point clouds, PnP, RANSAC, registration/ICP, bundle adjustment, pose graphs, stereo, depth, voxel grids, meshes/PLY, camera models. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
       - label: "crate: algebra"
         instructions: "The issue is about kornia-algebra: linear algebra, Lie groups (SO3/SE3), small fixed-size matrices, optimizers. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
       - label: "crate: apriltag"
