@@ -101,6 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 *   **`io`**: Input/Output for 3D file formats.
 *   **`linalg`**: Linear algebra utilities.
+*   **`mesh`**: Indexed triangle meshes (`mesh::TriangleMesh`), written as binary PLY by `io::ply::write_ply_mesh`.
 *   **`ops`**: Operations on 3D data processing.
 *   **`pointcloud`**: Point cloud data structures and operations.
 *   **`pnp`**: Perspective-n-Point solvers.
