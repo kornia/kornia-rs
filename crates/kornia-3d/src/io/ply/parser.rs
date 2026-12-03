@@ -654,7 +654,49 @@ mod tests {
         let path = dir.path().join("no_end_header.ply");
         std::fs::write(&path, b"ply\nformat binary_little_endian 1.0\n")?;
         let result = read_ply_binary(&path, PlyType::XYZRgbNormals);
-        assert!(matches!(result, Err(PlyError::MalformedHeader(_))));
+        assert!(matches!(
+            result,
+            Err(PlyError::MalformedHeader("missing end_header"))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_an_empty_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("empty.ply");
+        std::fs::write(&path, b"")?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(
+                result,
+                Err(PlyError::MalformedHeader("missing 'ply' magic"))
+            ),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_invalid_utf8_in_the_header() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("invalid_utf8.ply");
+        let mut bytes = b"ply\nformat ascii 1.0\ncomment ".to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(
+            b"\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+        );
+        std::fs::write(&path, bytes)?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(
+                result,
+                Err(PlyError::MalformedHeader("invalid UTF-8 in header"))
+            ),
+            "got {result:?}"
+        );
         Ok(())
     }
 
