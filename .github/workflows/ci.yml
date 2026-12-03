@@ -36,6 +36,7 @@ jobs:
       security_audit: ${{ steps.filter.outputs.security_audit }}
       python_linux_wheels: ${{ steps.filter.outputs.python_linux_wheels }}
       ai_policy: ${{ steps.filter.outputs.ai_policy }}
+      semver_checks: ${{ steps.filter.outputs.semver_checks }}
     steps:
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
@@ -113,6 +114,14 @@ jobs:
               - ".github/scripts/check_ai_policy.sh"
               - ".github/workflows/ai_policy.yml"
               - ".github/workflows/ci.yml"
+            semver_checks:
+              - "crates/**"
+              - "changelog.d/**"
+              - "scripts/release_rust.sh"
+              - "scripts/semver_checks.py"
+              - "scripts/test_semver_checks.py"
+              - ".github/workflows/semver_checks.yml"
+              - ".github/workflows/ci.yml"
 
   rust-test:
     name: Rust Test
@@ -156,6 +165,12 @@ jobs:
     if: needs.changes.outputs.ai_policy == 'true'
     uses: ./.github/workflows/ai_policy.yml
 
+  semver-checks:
+    name: Semver Checks
+    needs: changes
+    if: needs.changes.outputs.semver_checks == 'true'
+    uses: ./.github/workflows/semver_checks.yml
+
   lint:
     name: Lint
     uses: ./.github/workflows/lint.yml
@@ -167,10 +182,10 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, rust-test, rust-lint, cpp-test, python-test, security-audit, python-linux-wheels, ai-policy, lint, skills-check]
+    needs: [changes, rust-test, rust-lint, cpp-test, python-test, security-audit, python-linux-wheels, ai-policy, semver-checks, lint, skills-check]
     runs-on: ubuntu-latest
     steps:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
-          allowed-skips: rust-test, rust-lint, cpp-test, python-test, security-audit, python-linux-wheels, ai-policy
+          allowed-skips: rust-test, rust-lint, cpp-test, python-test, security-audit, python-linux-wheels, ai-policy, semver-checks
           jobs: ${{ toJSON(needs) }}
