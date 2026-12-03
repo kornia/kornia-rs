@@ -26,6 +26,7 @@ Choose local pre-PR checks by change type in `kornia-workflow` (`pixi run pr-che
 | `kornia-code-review` | mandatory self-review before every PR, in a fresh session; reviewing a PR: scope, copies, latency, benchmarks |
 | `kornia-curation` | changing a fact the guidance describes; editing skills |
 | `kornia-simd` | SIMD / performance work in `kornia-imgproc` |
+| `kornia-cuda-kernel-dev` | CUDA kernels, launchers or device caches (cuda-oxide, NVRTC fallback) |
 | `kornia-bindings` | Python / C++ binding changes |
 | `release` | cutting a release |
 

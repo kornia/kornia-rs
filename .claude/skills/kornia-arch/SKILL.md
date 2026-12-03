@@ -28,7 +28,10 @@ The publish set is `PUBLISH_ORDER` / `NOT_PUBLISHED` in `scripts/release_rust.sh
 ## Feature flags
 
 `ci` = `arrow`, `bincode`, `gstreamer`, `kornia-image/dlpack`, `serde`,
-`turbojpeg` (needs `nasm`), `v4l` (needs `clang`). `cuda` is **not** in `ci`: it needs hardware to run, and, in a checkout, needs the cuda-oxide PTX built first (`docs/cuda-oxide.md`). OpenCV
+`turbojpeg` (needs `nasm`), `v4l` (needs `clang`). `cuda` is **not** in `ci`:
+its tests run on a GPU or in the opt-in GPU Sim workflow
+(`.github/workflows/gpu-sim.yml`); in a checkout it needs the cuda-oxide PTX
+built first (`docs/cuda-oxide.md`). OpenCV
 comparison code in `kornia-imgproc` is behind `opencv_bench` and is not built
 by the lint workflow.
 
