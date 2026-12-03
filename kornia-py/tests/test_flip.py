@@ -36,3 +36,12 @@ def test_flip_rgb(flip, expected):
 
     assert result.dtype == np.uint8
     np.testing.assert_array_equal(result, expected)
+
+
+def test_horizontal_flip_rgb_width_17():
+    image = np.arange(2 * 17 * 3, dtype=np.uint8).reshape(2, 17, 3)
+
+    result = K.imgproc.horizontal_flip(image)
+
+    assert result.dtype == np.uint8
+    np.testing.assert_array_equal(result, image[:, ::-1])
