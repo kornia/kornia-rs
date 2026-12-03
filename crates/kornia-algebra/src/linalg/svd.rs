@@ -700,7 +700,11 @@ mod impl_f64 {
             std::mem::swap(&mut g.sin_theta, &mut g.cos_theta);
         }
 
-        let w = g.cos_theta.hypot(g.sin_theta).recip();
+        // Both terms are bounded after the divide above, so the plain sum of
+        // squares can neither overflow nor underflow.
+        let w = (g.cos_theta * g.cos_theta + g.sin_theta * g.sin_theta)
+            .sqrt()
+            .recip();
         g.cos_theta *= w;
         g.sin_theta *= w;
         g
@@ -849,6 +853,10 @@ mod impl_f64 {
     /// builds hit the quaternion-drift `debug_assert`. Below 1e-154 AᵀA is
     /// subnormal and accuracy degrades; below about 1e-162 it underflows to
     /// zero, so `V` stays the identity and `S` is neither diagonal nor sorted.
+    ///
+    /// # Errors
+    ///
+    /// This function is infallible.
     pub fn svd3(mat: &Mat3F64) -> SVD3Set {
         // `from_mat3x3` already forms the Gram matrix AᵀA from the columns of A.
         let mut s_mat = Symmetric3x3::from_mat3x3(mat);
@@ -1159,7 +1167,9 @@ mod tests {
             let a = u
                 * Mat3F64::from_diagonal(Vec3F64::new(s_ref[0], s_ref[1], s_ref[2]))
                 * v.transpose();
-            for scale in [1e-100, 1e-13, 1e-6, 1e-3, 1.0, 1e3, 1e50, 1e100] {
+            for scale in [
+                1e-150, 1e-100, 1e-13, 1e-6, 1e-3, 1.0, 1e3, 1e50, 1e100, 1e150,
+            ] {
                 let m = a * scale;
                 let svd = svd3_f64(&m);
                 let diff = *svd.u() * *svd.s() * svd.v().transpose() - m;
