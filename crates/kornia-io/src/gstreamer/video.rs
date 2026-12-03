@@ -1711,6 +1711,7 @@ mod tests {
         assert_eq!(frame_values(&path)?, values);
         Ok(())
     }
+
     /// Buffered frames from the old segment must not survive seek/reset for either format.
     #[test]
     fn video_reader_flushing_seek_discards_old_frames() -> Result<(), Box<dyn std::error::Error>> {
