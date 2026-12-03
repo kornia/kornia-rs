@@ -298,18 +298,19 @@ impl SmolVision {
             patch_embeddings + position_embeddings
         }?;
 
-        let patch_attention_masks = {
-            let expanded_masks = patch_attention_masks
-                .unsqueeze(1)?
-                .unsqueeze(1)?
-                .expand(&[batch, 1, 27 * 27, 27 * 27])?; // batch, head_dim, subpatches, subpatches
+        let patch_attention_masks =
+            {
+                let expanded_masks = patch_attention_masks
+                    .unsqueeze(1)?
+                    .unsqueeze(1)?
+                    .expand(&[batch, 1, 27 * 27, 27 * 27])?; // batch, head_dim, subpatches, subpatches
 
-            // built once, in F32, with -inf (same as the original)
-            let inverted_mask = Tensor::ones_like(&expanded_masks)?.sub(&expanded_masks)?;
-            let neg_infs = Tensor::full(f32::NEG_INFINITY, inverted_mask.shape(), device)?;
-            let zeros = Tensor::zeros(inverted_mask.shape(), DType::F32, device)?;
-            inverted_mask.where_cond(&neg_infs, &zeros)?
-        };
+                // built once, in F32, with -inf (same as the original)
+                let inverted_mask = Tensor::ones_like(&expanded_masks)?.sub(&expanded_masks)?;
+                let neg_infs = Tensor::full(f32::NEG_INFINITY, inverted_mask.shape(), device)?;
+                let zeros = Tensor::zeros(inverted_mask.shape(), DType::F32, device)?;
+                inverted_mask.where_cond(&neg_infs, &zeros)?
+            };
 
         ctx.vis_introspector.start_tracking_depth()?;
         for block in &self.blocks {
