@@ -45,8 +45,8 @@ An applicable section with no finding still gets one line saying what was
 checked: `§<n> — no finding — <what you checked> — [measured|inferred]`.
 `pr-validation.yml` fails a Self-review with no tagged line, with a
 blocking finding, with `Verdict: request changes`, or, when library source
-code adds lines (or copies/moves into library source), without a command in
-`Reuse searches`.
+code adds lines other than `//` comments (or copies/moves into library
+source), without a command in `Reuse searches`.
 
 **Review of someone else's PR** (only when your submitter is a maintainer,
 AGENTS.md › Review; otherwise give the review to your submitter as text) — a
