@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use argh::FromArgs;
+use kornia_3d::io::ply::write_ply_binary;
 use kornia_calib::build_tracks;
 
 #[derive(FromArgs)]
@@ -470,13 +471,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // 6. Export the point cloud to PLY (XYZ + RGB + normals).
-    eprintln!("[6/6] building vertices and writing PLY");
+    eprintln!("[6/6] building point cloud and writing PLY");
     let t = Instant::now();
-    let vertices = ply_writer::build_vertices(&reconstruction, &observation_colors);
-    ply_writer::write_ply(&args.output, &vertices)?;
+    let cloud = ply_writer::build_point_cloud(&reconstruction, &observation_colors);
+    write_ply_binary(&args.output, &cloud)?;
     eprintln!(
         "[6/6] wrote {} vertices to {} in {:.1}s",
-        vertices.len(),
+        cloud.len(),
         args.output.display(),
         t.elapsed().as_secs_f64(),
     );
@@ -491,7 +492,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => (args.fx, args.fy),
         };
         ply_viewer::view_world(
-            &vertices,
+            &cloud,
             &reconstruction.views,
             view_fx,
             view_fy,

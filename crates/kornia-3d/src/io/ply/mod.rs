@@ -49,4 +49,24 @@ pub enum PlyError {
         /// Zero-based index of the offending vertex.
         index: usize,
     },
+
+    /// The cloud's colors or normals do not have one entry per point.
+    #[error("{attribute} has {len} entries for {expected} points")]
+    AttributeLengthMismatch {
+        /// `"colors"` or `"normals"`.
+        attribute: &'static str,
+        /// Number of entries in the attribute.
+        len: usize,
+        /// Number of points in the cloud.
+        expected: usize,
+    },
+
+    /// A coordinate or normal is not finite as `f32`.
+    #[error("{attribute} {index} is not finite as f32")]
+    NonFiniteValue {
+        /// `"point"` or `"normal"`.
+        attribute: &'static str,
+        /// Index of the offending point or normal.
+        index: usize,
+    },
 }

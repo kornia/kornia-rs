@@ -12,7 +12,7 @@
 
 ## 🔑 Key Features
 
-*   **Point Cloud I/O:** Read and write support for standard 3D formats (e.g., PLY, PCD, XYZ).
+*   **Point Cloud I/O:** PLY read/write and PCD read support.
 *   **Geometric Transforms:** Apply rigid body transformations (rotation + translation) to point clouds.
 *   **Rigid Poses:** `pose::Pose3d` is a world-to-camera `(R, t)`. `Pose3d::rotation_defect` reports how far a composed rotation has drifted off SO(3), and `Pose3d::orthonormalized` projects it back to the nearest proper rotation; `Pose3d::inverse` assumes a rigid pose, `Pose3d::camera_centre` returns the camera position in the world frame, and `Pose3d` converts to and from `Mat4F64` (`from_matrix`/`to_matrix`/`From`) and `SE3F64` (`From<SE3F64>`/`to_se3`).
 *   **Lie Algebra Integration:** Built on `kornia-algebra` for robust SE(3) and SO(3) manipulations.
@@ -69,7 +69,8 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kornia-3d = "0.1.0"
+# Use the git revision until a release includes read_ply and write_ply_*.
+kornia-3d = { git = "https://github.com/kornia/kornia-rs", package = "kornia-3d" }
 ```
 
 ## 🛠️ Usage
@@ -96,6 +97,27 @@ not decoded; for a binary OpenSplat file, use `read_ply_binary` with
 `PlyType::OpenSplat`. `read_ply_binary` supports only those fixed layouts;
 for an ASCII or differently laid-out file, use `read_ply`. It reads fixed
 records until EOF, so its file must not contain elements after `vertex`.
+
+### Writing a Point Cloud
+
+```rust
+use kornia_3d::io::ply::write_ply_binary;
+use kornia_3d::pointcloud::PointCloud;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cloud = PointCloud::new(
+        vec![[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]],
+        Some(vec![[255, 0, 0], [0, 255, 0]]),
+        Some(vec![[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]),
+    );
+    write_ply_binary("cloud.ply", &cloud)?;
+    Ok(())
+}
+```
+
+Use `write_ply_ascii` for a text file. Colors and normals are optional; the
+header declares only the properties present. Coordinates and normals are
+written as `f32`, colors as `u8`.
 
 ## 🧩 Modules
 
