@@ -287,7 +287,7 @@ or claims (validator, CI step, lint, hook):
 - Workflows: note which ref they run from (`pull_request_target` runs from
   `main`, so a PR cannot show its own new logic working).
 - Docs/policy PRs (no check): grep each new rule's key terms across
-  AGENTS.md, CONTRIBUTING.md, AI_POLICY.md and `.claude/skills`. A rule that
+  AGENTS.md, CONTRIBUTING.md, AI_POLICY.md, `.claude/skills` and `.github/`. A rule that
   contradicts an instruction elsewhere (e.g. allows what a skill forbids
   agents to do) ⇒ major.
 
