@@ -69,7 +69,8 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kornia-3d = "0.1.0"
+# Use the git revision until a release includes read_ply and write_ply_*.
+kornia-3d = { git = "https://github.com/kornia/kornia-rs", package = "kornia-3d" }
 ```
 
 ## 🛠️ Usage

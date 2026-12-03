@@ -347,6 +347,7 @@ mod tests {
     fn pca_normals_axis_is_finite_for_degenerate_input() {
         for points in [vec![Vec3F64::ZERO], vec![Vec3F64::ZERO, Vec3F64::ZERO]] {
             let normals = pca_normals_axis(&points);
+            assert_eq!(normals.len(), points.len());
             assert!(normals
                 .iter()
                 .all(|n| n.x.is_finite() && n.y.is_finite() && n.z.is_finite()));

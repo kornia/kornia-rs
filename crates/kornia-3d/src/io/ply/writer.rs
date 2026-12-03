@@ -11,7 +11,8 @@
 //! Coordinates and normals are narrowed from the cloud's `f64` to the `f32`
 //! PLY stores. A value that is not finite as `f32` (including a finite `f64`
 //! that overflows `f32`) is rejected instead of writing a vertex with an
-//! invalid value.
+//! invalid value. The cloud's coordinate frame, axes, handedness and units are
+//! written unchanged; no conversion is applied.
 //!
 //! [`write_ply_mesh`] writes a binary little-endian triangle mesh with
 //! optional normals and colors and a face list.
@@ -163,6 +164,30 @@ impl Format {
 /// * [`PlyError::NonFiniteValue`] if a coordinate or normal is not finite as
 ///   `f32`.
 /// * [`PlyError::Io`] if the file cannot be created or written.
+///
+/// Coordinates and normals are written in the cloud's own coordinate
+/// convention and units; no axis, handedness or scale conversion is applied.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::io::ply::{read_ply, write_ply_ascii};
+/// use kornia_3d::pointcloud::PointCloud;
+///
+/// let cloud = PointCloud::new(
+///     vec![[1.0, 2.0, 3.0]],
+///     Some(vec![[10, 20, 30]]),
+///     None,
+/// );
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("cloud.ply");
+/// write_ply_ascii(&path, &cloud)?;
+///
+/// let read_back = read_ply(&path)?;
+/// assert_eq!(read_back.points(), cloud.points());
+/// assert_eq!(read_back.colors(), cloud.colors());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn write_ply_ascii(path: impl AsRef<Path>, cloud: &PointCloud) -> Result<(), PlyError> {
     write_ply(path.as_ref(), cloud, Format::Ascii)
 }
@@ -177,7 +202,8 @@ pub fn write_ply_ascii(path: impl AsRef<Path>, cloud: &PointCloud) -> Result<(),
 /// reads every layout, including the shorter records.
 ///
 /// Coordinates and normals are narrowed to `f32`; values that are not finite
-/// as `f32` are rejected rather than written.
+/// as `f32` are rejected rather than written. The cloud's coordinate frame,
+/// axes, handedness and units are written unchanged.
 ///
 /// # Arguments
 ///
