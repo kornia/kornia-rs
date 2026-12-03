@@ -140,6 +140,7 @@ fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
     let mut is_finished = false;
 
     if let AppState::Playing(video_reader, ..) = &app.app_state {
+        // Keep the drag target until release so the advancing playback position cannot overwrite it.
         if let Some(current_pos) = video_reader.get_pos().filter(|_| !app.seeking) {
             app.slider_pos = current_pos.as_secs();
         }
@@ -149,6 +150,7 @@ fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
         is_finished = app.finished;
     }
 
+    // After release, a successful seek clears EOS; otherwise a pending EOS finishes on the next update.
     if is_finished && (!app.seeking || app.error.is_some()) {
         app.seeking = false;
         let app_state = match std::mem::take(&mut app.app_state) {

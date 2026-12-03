@@ -191,7 +191,9 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
                             }
                         }
                         VideoSamplingMethod::Indices(_) => {
-                            take = indices_set.contains(&frame_idx);
+                            if indices_set.contains(&frame_idx) {
+                                take = true;
+                            }
                         }
                         _ => {}
                     }
@@ -337,7 +339,7 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
     log::debug!("[kornia-io] ============================");
 
     let mut video_sample = VideoSample::new();
-    for (frame, timestamp) in frames.into_iter().zip(timestamps) {
+    for (frame, timestamp) in frames.into_iter().zip(timestamps.into_iter()) {
         video_sample.add_frame(frame, timestamp);
     }
     Ok(video_sample)
