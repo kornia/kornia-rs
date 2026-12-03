@@ -20,14 +20,6 @@ Two uses, same procedure:
   where the self-review looks thin, and records what it missed (section 7).
   It is posted as a GitHub review (see Output), not as a Self-review block.
 
-**Who runs what.** The self-review runs the change locally: the tests and
-benches it touches, the PR's own probes, and every check whose output the PR
-claims. An external reviewer does not have to build or run anything: the
-diff, CI at the PR head and the author's quoted output are enough, and a
-finding from reading is `[inferred]`. When a claim needs a run the PR does
-not show, ask the author for it. §0b reuse searches stay measured in both
-uses: they are greps, not builds.
-
 Judge the change, not its author: do not speculate about whether or how AI
 was used (disclosure belongs to the author, `AI_POLICY.md`). A defect is a
 defect whoever wrote it.
@@ -101,8 +93,8 @@ Both formats:
   output is inferred. **Inferred** = from reading code only. Inferred is
   enough to block on scope and on correctness the code shows conclusively.
   Perf claims need the author's measurement; the burden is on the PR, not
-  the reviewer. An external reviewer may run a bench or test when it is
-  cheap and settles a disagreement; it is never required.
+  the reviewer. Run a bench or test yourself when it is cheap and settles a
+  disagreement.
 - Never write "should be faster" or "tests pass" without output. "Tests
   pass" is no evidence for a path no test exercises: check one exists, and
   that it ran (name or count in the output). `#[ignore]`, unmet
@@ -276,8 +268,7 @@ filters, features, SIMD, CUDA, tensor ops):
 ## 4b. Checks, scripts and CI (tooling PRs)
 
 A check is only as good as the input it rejects. For every check the PR adds
-or claims (validator, CI step, lint, hook), the self-review runs the steps
-below; an external reviewer may ask the author for their output instead:
+or claims (validator, CI step, lint, hook):
 
 - Re-run the PR's own negative probes, then try the exact bug the PR says it
   fixes, plus a rephrasing of it. A check that passes the original bug ⇒
