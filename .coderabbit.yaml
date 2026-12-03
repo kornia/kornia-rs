@@ -6,11 +6,26 @@ language: en-US
 early_access: false
 
 reviews:
-  # true makes CodeRabbit submit APPROVED once its threads resolve, and the
-  # app's write access lets that satisfy main's required approval. Off, it
-  # only comments; required conversation resolution keeps its threads blocking.
-  request_changes_workflow: false
-  allow_author_approval: false   # backstop in case the workflow is ever re-enabled
+  # On, CodeRabbit submits APPROVED once its threads resolve, and the app's
+  # write access lets that satisfy main's required approval. Off, it only
+  # comments; required conversation resolution keeps its threads blocking.
+  # (Replaces the legacy request_changes_workflow / allow_author_approval keys.)
+  auto_approvals:
+    enabled: false
+    allow_author_approval: false     # authors can't run @coderabbitai approve/resolve on their own PRs
+    approve_on_skipped_review: false
+    # enabled: false stops automatic approval only; anyone else could still run
+    # `@coderabbitai approve`. A disabled override with no teams/paths matches
+    # every PR and also withholds command approvals.
+    overrides:
+      - enabled: false
+  fail_commit_status: false          # a CodeRabbit error must not block merges
+
+  # Flags likely spam / low-effort PRs from new contributors for maintainer triage.
+  slop_detection:
+    enabled: true
+    include_all_authors: false
+    label: "needs-triage"
 
   profile: assertive             # second reviewer: catch more, humans filter
   high_level_summary: true
@@ -30,7 +45,7 @@ reviews:
     auto_incremental_review: true
     base_branches: []            # default branch only
     ignore_title_keywords: ["WIP", "[skip review]"]
-    ignore_usernames: ["dependabot[bot]"]
+    ignore_usernames: ["dependabot[bot]", "github-actions[bot]"]
 
   path_filters:
     - "!**/Cargo.lock"
@@ -83,13 +98,32 @@ reviews:
       instructions: "Benchmarks: report best-of-N, black_box inputs, no allocation inside the timed loop."
     - path: ".github/workflows/**"
       instructions: "Pin third-party actions to a SHA or major tag; least-privilege `permissions:`; no secrets in pull_request_target jobs."
+    - path: "kornia-py/python/**/*.pyi"
+      instructions: "Type stubs: must match the PyO3 signatures exactly (names, defaults, return types). Where a stub has docstrings, keep them in sync with the Rust docs (Args:/Returns: format)."
+    - path: "changelog.d/{[0-9]*,+*}.md"
+      instructions: |
+        Changelog fragment (see changelog.d/README.md): <PR>.<type>.md, or +short-name.<type>.md
+        until the PR number is known, with type one of breaking, added, perf, fixed. User-facing
+        wording; a numbered fragment must use this PR's number. Internal-only paths are skipped
+        by the check automatically, so flag a fragment that describes only internal changes.
+    - path: "{AGENTS.md,.claude/skills/**}"
+      instructions: |
+        Contributor and agent rules. Flag edits that contradict AGENTS.md or another skill, weaken
+        the review or self-review rules, or tell agents to bypass required checks or human approval.
+        A fact restated here (MSRV, commands, paths) must match its source.
 
+  # All "warning": "error" would only block through auto-approvals, which are off.
   pre_merge_checks:
-    docstrings:
-      mode: "off"
+    title:
+      mode: "warning"
+      requirements: "Conventional Commits, as AGENTS.md describes: type(scope): summary, with `!` before the colon for a breaking change."
+    description:
+      mode: "warning"
+    issue_assessment:
+      mode: "warning"
     custom_checks:
       - name: "Docstring coverage (non-test code)"
-        mode: "warning"          # "error" would only block via the approve workflow, which is off
+        mode: "warning"
         instructions: |
           Count the functions and methods that this pull request adds or modifies, excluding test code.
           Test code is: Rust functions marked #[test] or another test attribute, any item inside a
@@ -109,13 +143,27 @@ reviews:
     gitleaks: { enabled: true }
     osvScanner: { enabled: true }
     markdownlint: { enabled: false }   # noisy on docs prose; enable if wanted
-    github-checks: { enabled: true, timeout_ms: 300000 }  # read CI clippy/test failures
+    github-checks: { enabled: true }   # read CI clippy/test failures
+    zizmor: { enabled: true }          # GitHub Actions security (pull_request_target, pins)
+    cppcheck: { enabled: true }        # kornia-cpp
+    skillspector: { enabled: true }    # security scan of .claude/skills
+
+  # Bot-written code on contributors' PRs is unreviewed code: keep it off.
+  finishing_touches:
+    unit_tests: { enabled: false }
+    autofix: { enabled: false }
+    fix_ci: { enabled: false }
+    resolve_merge_conflict: { enabled: false }
+    simplify: { enabled: false }
 
 chat:
   auto_reply: true
 
 knowledge_base:
   learnings: { scope: local }     # public repo: don't learn from or leak other repos
+  issues: { scope: local }
+  pull_requests: { scope: local }
+  web_search: { enabled: false }  # answers come from the repo and its guidelines
   code_guidelines:
     enabled: true
     # AGENTS.md and .github/copilot-instructions.md are picked up by default.
