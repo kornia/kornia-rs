@@ -1,4 +1,4 @@
-use std::io::{BufRead, ErrorKind, Read};
+use std::io::{BufRead, ErrorKind, Read, Seek};
 use std::path::Path;
 
 use super::{properties::PlyType, PlyError, PlyPropertyTrait};
@@ -157,8 +157,20 @@ fn property_index(properties: &[Property], names: &[&str]) -> Option<usize> {
 }
 
 /// Find `preferred`, falling back to `alias`.
-fn property_index_prefer(properties: &[Property], preferred: &str, alias: &str) -> Option<usize> {
-    property_index(properties, &[preferred]).or_else(|| property_index(properties, &[alias]))
+fn property_triple(
+    properties: &[Property],
+    canonical: [&str; 3],
+    aliases: [&str; 3],
+) -> Option<[usize; 3]> {
+    let canonical_indices = canonical.map(|name| property_index(properties, &[name]));
+    if let [Some(first), Some(second), Some(third)] = canonical_indices {
+        return Some([first, second, third]);
+    }
+    let alias_indices = aliases.map(|name| property_index(properties, &[name]));
+    if let [Some(first), Some(second), Some(third)] = alias_indices {
+        return Some([first, second, third]);
+    }
+    None
 }
 
 /// Read one line into `bytes`, up to `max` bytes including the newline.
@@ -175,7 +187,13 @@ fn read_line_bounded(
     bytes.clear();
     let mut read = 0usize;
     loop {
-        let available = reader.fill_buf()?;
+        let available = loop {
+            match reader.fill_buf() {
+                Ok(buffer) => break buffer,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        };
         if available.is_empty() {
             return Ok(read > 0);
         }
@@ -385,22 +403,12 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
     for (slot, names) in coordinates.iter_mut().zip(coordinate_names) {
         *slot = property_index(&properties, names).ok_or(PlyError::MissingProperty(names[0]))?;
     }
-    let colors = match (
-        property_index_prefer(&properties, "red", "r"),
-        property_index_prefer(&properties, "green", "g"),
-        property_index_prefer(&properties, "blue", "b"),
-    ) {
-        (Some(red), Some(green), Some(blue)) => Some([red, green, blue]),
-        _ => None,
-    };
-    let normals = match (
-        property_index_prefer(&properties, "nx", "normal_x"),
-        property_index_prefer(&properties, "ny", "normal_y"),
-        property_index_prefer(&properties, "nz", "normal_z"),
-    ) {
-        (Some(nx), Some(ny), Some(nz)) => Some([nx, ny, nz]),
-        _ => None,
-    };
+    let colors = property_triple(&properties, ["red", "green", "blue"], ["r", "g", "b"]);
+    let normals = property_triple(
+        &properties,
+        ["nx", "ny", "nz"],
+        ["normal_x", "normal_y", "normal_z"],
+    );
 
     Ok(Header {
         format,
@@ -425,8 +433,13 @@ fn initial_capacity(vertex_count: usize) -> usize {
 }
 
 /// Read exactly `header.vertex_count` binary records.
-fn read_binary_vertices(reader: &mut impl Read, header: &Header) -> Result<PointCloud, PlyError> {
-    let capacity = initial_capacity(header.vertex_count);
+fn read_binary_vertices(
+    reader: &mut impl Read,
+    header: &Header,
+    remaining: usize,
+) -> Result<PointCloud, PlyError> {
+    let records_available = remaining / header.vertex_bytes.max(1);
+    let capacity = initial_capacity(header.vertex_count.min(records_available));
     let mut record = vec![0u8; header.vertex_bytes];
     let mut points = Vec::with_capacity(capacity);
     let mut colors = header.colors.map(|_| Vec::with_capacity(capacity));
@@ -537,6 +550,10 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 /// Coordinates and normals are returned in the file's own coordinate
 /// convention and units; no axis, handedness or scale conversion is applied.
 ///
+/// ASCII vertex records are read one per line; a blank or short line is
+/// rejected as [`PlyError::MalformedVertex`]. Non-finite ASCII values (for
+/// example `nan`, `inf` and `-inf`) are passed through as `f64`.
+///
 /// # Arguments
 ///
 /// * `path` - Path to the PLY file.
@@ -563,10 +580,10 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 /// * [`PlyError::UnsupportedProperty`] if the vertex element uses a list
 ///   property.
 /// * [`PlyError::MissingProperty`] if `x`, `y` or `z` is not declared.
-/// * [`PlyError::MalformedVertex`] if a vertex record is truncated, has the
-///   wrong number of ASCII values, exceeds the 64 KiB ASCII row limit, or
-///   contains a value that cannot be parsed as its declared type (including an
-///   out-of-range integer).
+/// * [`PlyError::MalformedVertex`] if a vertex record is truncated, a blank
+///   or short ASCII line is found, the row has the wrong number of values,
+///   exceeds the 64 KiB ASCII row limit, or contains a value that cannot be
+///   parsed as its declared type (including an out-of-range integer).
 /// * [`PlyError::Io`] if the file cannot be read.
 ///
 /// # Example
@@ -591,11 +608,14 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 /// ```
 pub fn read_ply(path: impl AsRef<Path>) -> Result<PointCloud, PlyError> {
     let file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
     let mut reader = std::io::BufReader::new(file);
     let header = read_header(&mut reader)?;
+    let position = reader.stream_position()?;
+    let remaining = usize::try_from(file_len.saturating_sub(position)).unwrap_or(usize::MAX);
     match header.format {
         Format::Ascii => read_ascii_vertices(&mut reader, &header),
-        Format::BinaryLittleEndian => read_binary_vertices(&mut reader, &header),
+        Format::BinaryLittleEndian => read_binary_vertices(&mut reader, &header, remaining),
     }
 }
 
@@ -619,17 +639,20 @@ pub fn read_ply_binary(path: impl AsRef<Path>, property: PlyType) -> Result<Poin
     let file = std::fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
 
-    // Skip the header; this fixed-layout reader does not use it.
-    let mut line = String::new();
+    // read the header
+    // TODO: parse automatically the header
+    let mut header = String::new();
     loop {
-        line.clear();
+        let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
             // EOF before `end_header`: previously this looped forever.
             return Err(PlyError::MalformedHeader("missing end_header"));
         }
         if line.starts_with("end_header") {
+            header.push_str(&line);
             break;
         }
+        header.push_str(&line);
     }
 
     // create a buffer for the points
@@ -874,6 +897,26 @@ mod tests {
 
         let cloud = read_ply(&path)?;
         assert_eq!(cloud.normals().unwrap(), &vec![[10.0, 20.0, 30.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_mixed_color_and_normal_triples() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mixed_triples.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\n\
+             property float x\nproperty float y\nproperty float z\n\
+             property uchar r\nproperty uchar green\nproperty uchar blue\n\
+             property float normal_x\nproperty float ny\nproperty float nz\n\
+             end_header\n1 2 3 7 20 30 7 8 9\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert!(cloud.colors().is_none());
+        assert!(cloud.normals().is_none());
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
         Ok(())
     }
 
