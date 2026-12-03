@@ -48,7 +48,9 @@ blocking finding, with `Verdict: request changes`, or, when library source
 code adds lines (or copies/moves into library source), without a command in
 `Reuse searches`.
 
-**Review of someone else's PR** — a GitHub review, never the block above:
+**Review of someone else's PR** (only when your submitter is a maintainer,
+AGENTS.md › Review; otherwise give the review to your submitter as text) — a
+GitHub review, never the block above:
 no fenced Self-review block and no `§<n> — no finding` lines in the PR
 conversation.
 
@@ -284,6 +286,10 @@ or claims (validator, CI step, lint, hook):
 - Check what the docs claim the check covers against what it actually matches.
 - Workflows: note which ref they run from (`pull_request_target` runs from
   `main`, so a PR cannot show its own new logic working).
+- Docs/policy PRs (no check): grep each new rule's key terms across
+  AGENTS.md, CONTRIBUTING.md, AI_POLICY.md, `.claude/skills` and `.github/`. A rule that
+  contradicts an instruction elsewhere (e.g. allows what a skill forbids
+  agents to do) ⇒ major.
 
 ## 5. Skill compliance
 

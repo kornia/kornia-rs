@@ -177,12 +177,12 @@ index d3a3ce78..56fef8d7 100644
      /// Quaternion representing rotation, scale = ||q||²
      pub quaternion: QuatF32,
 diff --git a/crates/kornia-algebra/src/lie/se3.rs b/crates/kornia-algebra/src/lie/se3.rs
-index 3567c6bb..514c5314 100644
+index b55cfe0..531bd2c 100644
 --- a/crates/kornia-algebra/src/lie/se3.rs
 +++ b/crates/kornia-algebra/src/lie/se3.rs
-@@ -7,7 +7,11 @@ use rand::Rng;
- 
- const SMALL_ANGLE_EPSILON: f32 = 1.0e-8;
+@@ -9,7 +9,11 @@ use rand::RngExt;
+ /// coefficients, whose closed forms lose digits to cancellation there.
+ const SERIES_THETA2_F64: f64 = 1.0e-4;
  
 -#[derive(Debug, Clone, Copy)]
 +/// Note regarding `PartialEq`:
@@ -236,4 +236,4 @@ new file mode 100644
 +`SO3F32`, `RxSO3F32`, `SE3F32` and `Sim3F32` derive `PartialEq`, so `kornia-algebra` builds with `--all-features`.
 ```
 
-<!-- skill_evals.py sync: 7d4901eeca5eab83 -->
+<!-- skill_evals.py sync: 1d9f6bae59cac6a1 -->
