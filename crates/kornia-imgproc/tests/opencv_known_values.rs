@@ -3,7 +3,7 @@
 //! `rgb_from_bayer`. An identity, nearest-neighbour or pattern-swapped
 //! implementation passes their smoke and CPU == GPU tests, but not these.
 //!
-//! The inputs come from the seeded LCG of `opencv_median.rs`: `scene` is a
+//! The inputs come from the seeded LCG of `tests/common`: `scene` is a
 //! gradient plus noise plus a step edge, so its histogram is skewed and the
 //! bilateral filter has an edge to keep; `mosaic` is plain LCG bytes. The
 //! outputs are `cv2` results, generated on aarch64 (macOS) with
@@ -48,6 +48,9 @@
 //! bilateral path for radius <= 2, and some CLAHE pixels (#1445, #1486). The
 //! pins are the aarch64 values, which kornia matches exactly.
 
+mod common;
+
+use common::lcg;
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::clahe::clahe;
 use kornia_imgproc::color::{rgb_from_bayer, BayerPattern};
@@ -165,19 +168,6 @@ const BAYER_6X6_GBRG: [u8; 108] = [
     179, 137, 77, 179, 137, 77,
 ];
 
-/// Deterministic LCG, the same as `lcg` in the generator script.
-fn lcg(seed: u64, n: usize) -> Vec<u32> {
-    let mut s = seed;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (s >> 33) as u32
-        })
-        .collect()
-}
-
 fn size(w: usize, h: usize) -> ImageSize {
     ImageSize {
         width: w,
@@ -254,9 +244,9 @@ fn pyrup_f32_matches_opencv() -> Result<(), ImageError> {
     Ok(())
 }
 
-/// `pyrup_u8` differs from `cv2.pyrUp` on its last output row and column
-/// and by rounding (#1387), so it is held to `pyrup_f32` (pinned above)
-/// within one level away from those, which no nearest-neighbour or
+/// `pyrup_u8` differs from `cv2.pyrUp` on its last two output rows and
+/// columns and by rounding (#1387), so it is held to `pyrup_f32` (pinned
+/// above) within one level away from those, which no nearest-neighbour or
 /// shifted upsampling meets.
 #[test]
 fn pyrup_u8_tracks_pyrup_f32_inside() -> Result<(), ImageError> {

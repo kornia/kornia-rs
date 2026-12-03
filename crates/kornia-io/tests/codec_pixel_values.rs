@@ -16,7 +16,8 @@
 //! Lossless formats must match exactly. Lossy decoders may round differently
 //! from libjpeg-turbo and libwebp, so they get [`LOSSY_TOL`].
 
-use kornia_image::{Image, ImageSize};
+use kornia_image::color_spaces::{Gray8, Rgb16, Rgb8, Rgbf32};
+use kornia_image::{Image, ImageError, ImageSize};
 use kornia_io::{jpeg, png, tiff, webp};
 
 const DATA: &str = "../../tests/data";
@@ -113,9 +114,17 @@ fn path(name: &str) -> String {
     format!("{DATA}/{name}")
 }
 
-fn pixel<T: Copy, const C: usize>(img: &Image<T, C>, x: usize, y: usize) -> [T; C] {
-    let i = (y * img.width() + x) * C;
-    std::array::from_fn(|c| img.as_slice()[i + c])
+/// All `C` channels of pixel `(x, y)`; an out-of-image pin is an error.
+fn pixel<T: Copy, const C: usize>(
+    img: &Image<T, C>,
+    x: usize,
+    y: usize,
+) -> Result<[T; C], ImageError> {
+    let mut out = [*img.get_pixel(x, y, 0)?; C];
+    for (c, v) in out.iter_mut().enumerate().skip(1) {
+        *v = *img.get_pixel(x, y, c)?;
+    }
+    Ok(out)
 }
 
 /// Asserts every pin of `pins` within `tol` levels per channel.
@@ -124,9 +133,9 @@ fn assert_u8_pins<const C: usize>(
     pins: &[(usize, usize, [u8; C])],
     tol: i32,
     what: &str,
-) {
+) -> Result<(), ImageError> {
     for &(x, y, want) in pins {
-        let got = pixel(img, x, y);
+        let got = pixel(img, x, y)?;
         let off = got
             .iter()
             .zip(want)
@@ -138,6 +147,19 @@ fn assert_u8_pins<const C: usize>(
             "{what} at ({x}, {y}): got {got:?}, want {want:?} (tolerance {tol})"
         );
     }
+    Ok(())
+}
+
+/// Asserts every pin of `pins` exactly.
+fn assert_exact_pins<T: Copy + PartialEq + std::fmt::Debug, const C: usize>(
+    img: &Image<T, C>,
+    pins: &[(usize, usize, [T; C])],
+    what: &str,
+) -> Result<(), ImageError> {
+    for &(x, y, want) in pins {
+        assert_eq!(pixel(img, x, y)?, want, "{what} at ({x}, {y})");
+    }
+    Ok(())
 }
 
 fn gray_pins<const N: usize>(pins: &[(usize, usize, u8); N]) -> [(usize, usize, [u8; 1]); N] {
@@ -147,86 +169,87 @@ fn gray_pins<const N: usize>(pins: &[(usize, usize, u8); N]) -> [(usize, usize, 
 #[test]
 fn jpeg_decoders_match_libjpeg_turbo() -> Result<(), Box<dyn std::error::Error>> {
     let rgb = jpeg::read_image_jpeg_rgb8(path("dog.jpeg"))?;
-    assert_u8_pins(&rgb, &DOG_RGB, LOSSY_TOL, "read_image_jpeg_rgb8(dog.jpeg)");
+    assert_u8_pins(&rgb, &DOG_RGB, LOSSY_TOL, "read_image_jpeg_rgb8")?;
 
     let bytes = std::fs::read(path("dog.jpeg"))?;
     let mut dst = Image::<u8, 3>::from_size_val(rgb.size(), 0)?;
     jpeg::decode_image_jpeg_rgb8(&bytes, &mut dst)?;
-    assert_u8_pins(
-        &dst,
-        &DOG_RGB,
-        LOSSY_TOL,
-        "decode_image_jpeg_rgb8(dog.jpeg)",
-    );
+    assert_u8_pins(&dst, &DOG_RGB, LOSSY_TOL, "decode_image_jpeg_rgb8")?;
 
     let gray = jpeg::read_image_jpeg_mono8(path("dog-gray.jpeg"))?;
     let pins = gray_pins(&DOG_GRAY_JPEG);
-    assert_u8_pins(&gray, &pins, LOSSY_TOL, "read_image_jpeg_mono8");
+    assert_u8_pins(&gray, &pins, LOSSY_TOL, "read_image_jpeg_mono8")?;
 
     let bytes = std::fs::read(path("dog-gray.jpeg"))?;
     let mut dst = Image::<u8, 1>::from_size_val(gray.size(), 0)?;
     jpeg::decode_image_jpeg_mono8(&bytes, &mut dst)?;
-    assert_u8_pins(&dst, &pins, LOSSY_TOL, "decode_image_jpeg_mono8");
+    assert_u8_pins(&dst, &pins, LOSSY_TOL, "decode_image_jpeg_mono8")?;
     Ok(())
 }
+
+// The `read_*` and the byte-slice `decode_*` functions run separate code, so
+// each fixture goes through both.
 
 #[test]
 fn png_decoders_match_opencv() -> Result<(), Box<dyn std::error::Error>> {
     let rgb = png::read_image_png_rgb8(path("dog-rgb8.png"))?;
-    assert_u8_pins(&rgb, &DOG_RGB, 0, "read_image_png_rgb8");
+    assert_u8_pins(&rgb, &DOG_RGB, 0, "read_image_png_rgb8")?;
+    let mut dst = Rgb8::from_size_val(rgb.size(), 0)?;
+    png::decode_image_png_rgb8(&std::fs::read(path("dog-rgb8.png"))?, &mut dst)?;
+    assert_u8_pins(&dst, &DOG_RGB, 0, "decode_image_png_rgb8")?;
 
+    let pins = gray_pins(&DOG_GRAY_PNG);
     let gray = png::read_image_png_mono8(path("dog.png"))?;
-    assert_u8_pins(&gray, &gray_pins(&DOG_GRAY_PNG), 0, "read_image_png_mono8");
+    assert_u8_pins(&gray, &pins, 0, "read_image_png_mono8")?;
+    let mut dst = Gray8::from_size_val(gray.size(), 0)?;
+    png::decode_image_png_mono8(&std::fs::read(path("dog.png"))?, &mut dst)?;
+    assert_u8_pins(&dst, &pins, 0, "decode_image_png_mono8")?;
 
     let rgb16 = png::read_image_png_rgb16(path("rgb16.png"))?;
-    for &(x, y, want) in &RGB16 {
-        assert_eq!(
-            pixel(&rgb16, x, y),
-            want,
-            "read_image_png_rgb16 at ({x}, {y})"
-        );
-    }
+    assert_exact_pins(&rgb16, &RGB16, "read_image_png_rgb16")?;
+    let mut dst = Rgb16::from_size_val(rgb16.size(), 0)?;
+    png::decode_image_png_rgb16(&std::fs::read(path("rgb16.png"))?, &mut dst)?;
+    assert_exact_pins(&dst, &RGB16, "decode_image_png_rgb16")?;
     Ok(())
 }
 
 #[test]
 fn tiff_decoders_match_opencv() -> Result<(), Box<dyn std::error::Error>> {
     let rgb = tiff::read_image_tiff_rgb8(path("dog.tiff"))?;
-    assert_u8_pins(&rgb, &DOG_TIFF_RGB, 0, "read_image_tiff_rgb8");
+    assert_u8_pins(&rgb, &DOG_TIFF_RGB, 0, "read_image_tiff_rgb8")?;
+    let mut dst = Rgb8::from_size_val(rgb.size(), 0)?;
+    tiff::decode_image_tiff_rgb8(&std::fs::read(path("dog.tiff"))?, &mut dst)?;
+    assert_u8_pins(&dst, &DOG_TIFF_RGB, 0, "decode_image_tiff_rgb8")?;
 
     let rgb16 = tiff::read_image_tiff_rgb16(path("rgb16.tiff"))?;
-    for &(x, y, want) in &RGB16 {
-        assert_eq!(
-            pixel(&rgb16, x, y),
-            want,
-            "read_image_tiff_rgb16 at ({x}, {y})"
-        );
-    }
+    assert_exact_pins(&rgb16, &RGB16, "read_image_tiff_rgb16")?;
+    let mut dst = Rgb16::from_size_val(rgb16.size(), 0)?;
+    tiff::decode_image_tiff_rgb16(&std::fs::read(path("rgb16.tiff"))?, &mut dst)?;
+    assert_exact_pins(&dst, &RGB16, "decode_image_tiff_rgb16")?;
 
     let rgb32 = tiff::read_image_tiff_rgb32f(path("rgb32.tiff"))?;
-    for &(x, y, want) in &RGB32F {
-        assert_eq!(
-            pixel(&rgb32, x, y),
-            want,
-            "read_image_tiff_rgb32f at ({x}, {y})"
-        );
-    }
+    assert_exact_pins(&rgb32, &RGB32F, "read_image_tiff_rgb32f")?;
+    let mut dst = Rgbf32::from_size_val(rgb32.size(), 0.0)?;
+    tiff::decode_image_tiff_rgb32f(&std::fs::read(path("rgb32.tiff"))?, &mut dst)?;
+    assert_exact_pins(&dst, &RGB32F, "decode_image_tiff_rgb32f")?;
     Ok(())
 }
 
 #[test]
 fn webp_decoders_match_libwebp() -> Result<(), Box<dyn std::error::Error>> {
-    let rgb = webp::read_image_webp_rgb8(path("fire.webp"))?;
-    assert_u8_pins(&rgb, &FIRE_RGB, LOSSY_TOL, "read_image_webp_rgb8");
-
-    let gray = webp::read_image_webp_gray8(path("fire.webp"))?;
-    let pins = gray_pins(&FIRE_GRAY);
-    assert_u8_pins(&gray, &pins, LOSSY_TOL + GRAY_TOL, "read_image_webp_gray8");
-
     let bytes = std::fs::read(path("fire.webp"))?;
+    let rgb = webp::read_image_webp_rgb8(path("fire.webp"))?;
+    assert_u8_pins(&rgb, &FIRE_RGB, LOSSY_TOL, "read_image_webp_rgb8")?;
+    let mut dst = Image::<u8, 3>::from_size_val(rgb.size(), 0)?;
+    webp::decode_image_webp_rgb8(&bytes, &mut dst)?;
+    assert_u8_pins(&dst, &FIRE_RGB, LOSSY_TOL, "decode_image_webp_rgb8")?;
+
+    let pins = gray_pins(&FIRE_GRAY);
+    let gray = webp::read_image_webp_gray8(path("fire.webp"))?;
+    assert_u8_pins(&gray, &pins, LOSSY_TOL + GRAY_TOL, "read_image_webp_gray8")?;
     let mut dst = Image::<u8, 1>::from_size_val(gray.size(), 0)?;
     webp::decode_image_webp_gray8(&bytes, &mut dst)?;
-    assert_u8_pins(&dst, &pins, LOSSY_TOL + GRAY_TOL, "decode_image_webp_gray8");
+    assert_u8_pins(&dst, &pins, LOSSY_TOL + GRAY_TOL, "decode_image_webp_gray8")?;
     Ok(())
 }
 
@@ -251,13 +274,13 @@ fn color_blocks() -> Result<Image<u8, 3>, Box<dyn std::error::Error>> {
     Ok(Image::new(size, data)?)
 }
 
-fn assert_block_colors(decoded: &Image<u8, 3>, what: &str) {
+fn assert_block_colors(decoded: &Image<u8, 3>, what: &str) -> Result<(), ImageError> {
     let pins: Vec<_> = COLORS
         .iter()
         .enumerate()
         .map(|(i, &c)| (i * BLOCK + BLOCK / 2, BLOCK / 2, c))
         .collect();
-    assert_u8_pins(decoded, &pins, ENCODE_TOL, what);
+    assert_u8_pins(decoded, &pins, ENCODE_TOL, what)
 }
 
 #[test]
@@ -268,7 +291,7 @@ fn jpeg_encoders_keep_channel_order() -> Result<(), Box<dyn std::error::Error>> 
     jpeg::encode_image_jpeg_rgb8(&rgb, 95, &mut buffer)?;
     let mut decoded = Image::<u8, 3>::from_size_val(rgb.size(), 0)?;
     jpeg::decode_image_jpeg_rgb8(&buffer, &mut decoded)?;
-    assert_block_colors(&decoded, "encode_image_jpeg_rgb8");
+    assert_block_colors(&decoded, "encode_image_jpeg_rgb8")?;
 
     // The same colors laid out as B, G, R, A.
     let bgra_data = rgb
@@ -280,7 +303,7 @@ fn jpeg_encoders_keep_channel_order() -> Result<(), Box<dyn std::error::Error>> 
     buffer.clear();
     jpeg::encode_image_jpeg_bgra8(&bgra, 95, &mut buffer)?;
     jpeg::decode_image_jpeg_rgb8(&buffer, &mut decoded)?;
-    assert_block_colors(&decoded, "encode_image_jpeg_bgra8");
+    assert_block_colors(&decoded, "encode_image_jpeg_bgra8")?;
     Ok(())
 }
 
@@ -304,7 +327,7 @@ mod turbo {
         let bytes = std::fs::read(path("dog.jpeg"))?;
         let decoder = JpegTurboDecoder::new()?;
         let rgb = decoder.decode_rgb8(&bytes)?;
-        assert_u8_pins(&rgb, &DOG_RGB, LOSSY_TOL, "JpegTurboDecoder::decode_rgb8");
+        assert_u8_pins(&rgb, &DOG_RGB, LOSSY_TOL, "JpegTurboDecoder::decode_rgb8")?;
         // libjpeg-turbo's own color-to-gray path on a color JPEG.
         let gray = decoder.decode_gray8(&bytes)?;
         assert_u8_pins(
@@ -312,7 +335,7 @@ mod turbo {
             &gray_pins(&DOG_GRAY),
             LOSSY_TOL,
             "JpegTurboDecoder::decode_gray8",
-        );
+        )?;
         Ok(())
     }
 
@@ -326,7 +349,7 @@ mod turbo {
         // decoder cannot cancel out.
         let mut decoded = Image::<u8, 3>::from_size_val(rgb.size(), 0)?;
         jpeg::decode_image_jpeg_rgb8(&buffer, &mut decoded)?;
-        assert_block_colors(&decoded, "JpegTurboEncoder::encode_rgb8");
+        assert_block_colors(&decoded, "JpegTurboEncoder::encode_rgb8")?;
         Ok(())
     }
 }

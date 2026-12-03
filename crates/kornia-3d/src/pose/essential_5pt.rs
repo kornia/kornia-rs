@@ -1154,6 +1154,7 @@ pub(crate) fn __test_gauss_jordan_eliminate_deg3(m: &mut [[f64; 20]; 10]) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linalg::frobenius_norm33;
 
     fn skew(t: Vec3F64) -> Mat3F64 {
         Mat3F64::from_cols(
@@ -1458,8 +1459,7 @@ mod tests {
                 );
             }
 
-            let norm = e.to_cols_array().iter().map(|v| v * v).sum::<f64>().sqrt();
-            let e_n = (1.0 / norm) * *e;
+            let e_n = (1.0 / frobenius_norm33(&e.to_cols_array_2d())) * *e;
             let det = e_n.determinant();
             assert!(det.abs() < 1e-6, "candidate {idx}: det E = {det:.3e}");
             let eet = e_n * e_n.transpose();

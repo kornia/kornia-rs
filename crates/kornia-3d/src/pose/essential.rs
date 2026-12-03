@@ -142,6 +142,7 @@ pub fn decompose_essential(e: &Mat3F64) -> Option<[(Mat3F64, Vec3F64); 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linalg::frobenius_norm33;
     use kornia_algebra::Vec2F64;
 
     fn skew(t: Vec3F64) -> Mat3F64 {
@@ -160,11 +161,11 @@ mod tests {
             .fold(0.0, f64::max)
     }
 
-    /// Asserts the structure of a decomposition of `e`: the candidates are
-    /// `(Ra, t), (Ra, -t), (Rb, t), (Rb, -t)` with proper rotations, each gives
-    /// back `[t]ₓ R = ±E` for `E` scaled to `‖E‖_F = √2`, and `(r_true, t_true)`
-    /// is one of them, sign included. A wrong sign or component of `t` fails
-    /// the last two checks.
+    /// Asserts the structure of a decomposition of `e`, in any order: two
+    /// distinct proper rotations, each paired with `t` and `-t`; every
+    /// candidate gives back `[t]ₓ R = ±E` for `E` scaled to `‖E‖_F = √2`; and
+    /// `(r_true, t_true)` is one of them, sign included. A wrong sign or
+    /// component of `t` fails the last two checks.
     fn assert_decomposition(
         candidates: &[(Mat3F64, Vec3F64); 4],
         e: &Mat3F64,
@@ -172,12 +173,21 @@ mod tests {
         t_true: Vec3F64,
         tol: f64,
     ) {
-        let [(ra, t), (ra2, t_neg), (rb, t2), (rb2, t_neg2)] = *candidates;
-        assert_eq!((ra2, rb2), (ra, rb), "candidates pair up by rotation");
-        assert_eq!((t2, t_neg, t_neg2), (t, -t, -t), "candidates pair up by ±t");
+        for (r, tc) in candidates {
+            let partners = candidates
+                .iter()
+                .filter(|(r2, t2)| max_abs_diff(r, r2) < tol && (*t2 + *tc).length() < tol)
+                .count();
+            assert_eq!(partners, 1, "({r:?}, {tc:?}) has no single (R, -t) partner");
+        }
+        let (ra, _) = candidates[0];
+        let same_rotation = candidates
+            .iter()
+            .filter(|(r, _)| max_abs_diff(r, &ra) < tol)
+            .count();
+        assert_eq!(same_rotation, 2, "two distinct rotations: {candidates:?}");
 
-        let e_arr: [f64; 9] = (*e).into();
-        let e_unit = (2f64.sqrt() / e_arr.iter().map(|v| v * v).sum::<f64>().sqrt()) * *e;
+        let e_unit = (2f64.sqrt() / frobenius_norm33(&e.to_cols_array_2d())) * *e;
         for (r, tc) in candidates {
             assert!(
                 (r.determinant() - 1.0).abs() < tol,
