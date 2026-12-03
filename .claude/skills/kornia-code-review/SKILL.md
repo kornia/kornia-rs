@@ -128,10 +128,13 @@ code:
    extra features, "while I was here" fixes) ⇒ blocking: out of scope — not
    required by #<issue>; move to its own PR.
 3. More than one concern (e.g. feature + refactor, two ops, tooling + policy)
-   ⇒ blocking: split required, with the proposed split.
+   ⇒ blocking: split required, with the proposed split. Skill rules from the
+   PR's own self-review that land under §7 are not a second concern.
 4. Over ~400 changed lines (docs count; lockfiles and generated files do not)
    needs a stated reason why it cannot be split; without one ⇒ blocking:
-   split required.
+   split required. Lines in wholly deleted files do not count toward ~400;
+   grep the tree for their paths and names instead, and a dangling
+   reference ⇒ major.
 5. The description matches the diff against `main`, not against earlier
    commits of the same PR. A claimed change missing from the diff, or a
    change the description does not mention ⇒ major.
