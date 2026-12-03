@@ -322,3 +322,51 @@ impl SmolVision {
         self.post_layernorm.forward(&hidden_states)
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    #[test]
+    fn attention_runs_in_every_dtype() -> Result<()> {
+        let cpu = Device::Cpu;
+        let h = NUM_OF_HEADS * HEAD_DIM;
+        let ws: Vec<Tensor> = (0..4)
+            .map(|_| Tensor::randn(0f32, 0.02, (h, h), &cpu))
+            .collect::<Result<_>>()?;
+        let x = Tensor::randn(0f32, 1.0, (1, 8, h), &cpu)?;
+        let mask = Tensor::zeros((1, 1, 8, 8), DType::F32, &cpu)?; // use the real mask builder here
+
+        let run = |dev: &Device, dt: DType| -> Result<Tensor> {
+            let l = |i: usize| -> Result<Linear> {
+                Ok(Linear::new(
+                    ws[i].to_dtype(dt)?.to_device(dev)?,
+                    Some(Tensor::zeros(h, dt, dev)?),
+                ))
+            };
+            let out = Attention::new(l(0)?, l(1)?, l(2)?, l(3)?)?
+                .forward(&x.to_dtype(dt)?.to_device(dev)?, &mask.to_device(dev)?)?;
+            assert_eq!(out.dtype(), dt);
+            out.to_dtype(DType::F32)?.to_device(&cpu)
+        };
+
+        let reference = run(&cpu, DType::F32)?;
+
+        let mut cases = vec![(Device::Cpu, DType::F16, 1e-2f32)];
+        // candle's CPU backend has no BF16 matmul, so BF16 is only tested on a GPU
+        if let Ok(gpu) = Device::new_cuda(0) {
+            cases.push((gpu, DType::BF16, 5e-2));
+        }
+
+        for (dev, dt, tol) in cases {
+            let diff = (run(&dev, dt)? - &reference)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(diff < tol, "{dt:?}: max abs diff {diff}");
+        }
+        Ok(())
+    }
+}
