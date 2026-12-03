@@ -139,7 +139,8 @@ impl<S: crate::ransac::Sampler, R> MinimalSampler<R> for OwnRngSampler<'_, S> {
 pub(crate) struct VerifyContext {
     /// Draws made so far, including the current one.
     pub draws: usize,
-    /// Support of the incumbent.
+    /// Support of the incumbent, or of the best raw candidate when the
+    /// schedule sets [`Schedule::TRACKS_RAW_BEST`].
     pub best_support: usize,
 }
 
@@ -307,10 +308,13 @@ pub(crate) trait LocalOptimizer<P: Problem, Sc: Scorer<P>, T, R> {
 /// draw is scored and before the termination policy sees the draw. The
 /// polished models compete with the polished incumbent, so the adaptive cap
 /// tightens with the polished support, while a later raw candidate only has
-/// to beat the earlier raw ones to be polished in turn. This is PoseLib's
-/// trigger (`ransac_impl.h`, `best_minimal_*`), not the so-far-the-best
-/// trigger of Chum, Matas and Kittler (DAGM 2003), under which a raw model
-/// must beat the polished one.
+/// to beat the earlier raw ones to be polished in turn. Adapted from
+/// PoseLib's trigger (`ransac_impl.h`, `score_models`), which keeps the best
+/// minimal inlier count and the best minimal MSAC score apart and polishes a
+/// model that beats either; here a single raw best, ranked by the run's
+/// objective, plays that role. Under the so-far-the-best trigger of Chum,
+/// Matas and Kittler (DAGM 2003), a raw model must instead beat the polished
+/// one.
 ///
 /// `inner` keeps its own hooks and runs after the optimizer on each draw.
 pub(crate) struct LoOnNewBest<L, M, O, S> {
@@ -616,7 +620,9 @@ mod tests {
         reject_samples: bool,
         fit_nothing: bool,
         fits: usize,
-        candidate: Option<f64>,
+        /// A second candidate proposed by every draw, after the sampled one.
+        extra: Option<f64>,
+        candidates: Vec<f64>,
     }
 
     impl Values {
@@ -626,7 +632,8 @@ mod tests {
                 reject_samples: false,
                 fit_nothing: false,
                 fits: 0,
-                candidate: None,
+                extra: None,
+                candidates: Vec::new(),
             }
         }
     }
@@ -648,19 +655,38 @@ mod tests {
 
         fn fit_minimal(&mut self, sample: &[usize]) {
             self.fits += 1;
-            self.candidate = (!self.fit_nothing).then(|| self.values[sample[0]]);
+            self.candidates.clear();
+            if !self.fit_nothing {
+                self.candidates.push(self.values[sample[0]]);
+                self.candidates.extend(self.extra);
+            }
         }
 
         fn candidates(&self) -> &[f64] {
-            self.candidate.as_slice()
+            &self.candidates
         }
     }
 
-    /// Strict `|x - m| < 0.5` inlier count.
+    /// Strict `|x - m| < 0.5` inlier count. Raw candidates are pruned exactly:
+    /// one that cannot beat the bound is not scored.
     struct Count;
 
     impl Scorer<Values> for Count {
         type Objective = InlierCount;
+
+        fn score_raw(
+            &mut self,
+            problem: &Values,
+            model: &f64,
+            bound: Option<&Score<InlierCount>>,
+            ws: &mut Workspace,
+        ) -> Option<Score<InlierCount>> {
+            let score = self.score_full(problem, model, ws);
+            match bound {
+                Some(bound) if !score.objective.beats(&bound.objective, Ties::Strict) => None,
+                _ => Some(score),
+            }
+        }
 
         fn score_full(
             &mut self,
@@ -769,6 +795,23 @@ mod tests {
             _: &mut R,
         ) -> bool {
             false
+        }
+    }
+
+    /// Passes every candidate and records the support it was told about.
+    struct RecordSupport<'a>(&'a mut Vec<usize>);
+
+    impl<P: Problem, R> Verifier<P, R> for RecordSupport<'_> {
+        fn verify(
+            &mut self,
+            _: &P,
+            _: &P::Model,
+            cx: &VerifyContext,
+            _: &mut Workspace,
+            _: &mut R,
+        ) -> bool {
+            self.0.push(cx.best_support);
+            true
         }
     }
 
@@ -1096,10 +1139,12 @@ mod tests {
         // two; the polished 0.4 explains 0.0 and 0.8. Once a one-value model
         // is polished, a two-value raw model beats every earlier raw model
         // but only ties the polished incumbent: it is polished all the same,
-        // and does not replace the incumbent.
+        // and does not replace the incumbent. `Count` prunes against the
+        // bound it is given, so this also needs the raw best as that bound.
+        let mut supports = Vec::new();
         let (best, _, lo, _) = run_lo(
             vec![0.0, 0.8, 3.0, 5.0, 7.0, 9.0, 20.0, 20.1],
-            NoVerifier,
+            RecordSupport(&mut supports),
             PolishTo {
                 model: 0.4,
                 ..Default::default()
@@ -1112,6 +1157,30 @@ mod tests {
         assert!(seed == 20.0 || seed == 20.1);
         assert_eq!((seed_support, best_support), (2, 2));
         assert_eq!(best.model, Some(0.4));
+        // The verifier, too, is told the raw best's support: 1 on the second
+        // draw, although the polished incumbent already explains 2.
+        assert_eq!(supports[..2], [0, 1]);
+    }
+
+    #[test]
+    fn lo_polishes_the_last_raw_best_of_a_draw() {
+        // Each draw proposes its sampled value (support 1), then 20.3, which
+        // explains 20.0 and 20.6. The first draw's raw best is thus 20.3, and
+        // later draws never beat it.
+        let mut problem = Values::new(vec![0.0, 3.0, 5.0, 7.0, 20.0, 20.6]);
+        problem.extra = Some(20.3);
+        let lo = PolishTo {
+            model: 100.0,
+            ..Default::default()
+        };
+        let (_, _, _, schedule) = run_schedule(
+            &mut problem,
+            NoVerifier,
+            LoOnNewBest::new(lo, NoSchedule),
+            5,
+        );
+        let LoOnNewBest { lo, .. } = schedule;
+        assert_eq!(lo.seeds, [(20.3, 2, 2)]);
     }
 
     #[test]

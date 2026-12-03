@@ -275,13 +275,7 @@ pub(super) fn fundamental_with_draws<const SAMPLE_SIZE: usize>(
         });
     }
     let mut rng = engine::run_rng(params.random_seed);
-    let problem = FundamentalProblem::<SAMPLE_SIZE> {
-        points: PointPairs::new(x1, x2),
-        threshold: params.threshold,
-        thresh_sq: params.threshold * params.threshold,
-        roots: [Mat3F64::ZERO; 3],
-        num_roots: 0,
-    };
+    let problem = FundamentalProblem::<SAMPLE_SIZE>::new(x1, x2, params.threshold);
     // Confidence applies to minimal samples, rather than individual roots.
     let termination = TwoViewCap::new(params.max_iterations, x1.len(), SAMPLE_SIZE, confidence);
     if !params.refit {
@@ -319,6 +313,20 @@ pub(super) struct FundamentalProblem<'a, const SAMPLE_SIZE: usize> {
     /// Roots of the last minimal sample: up to three for seven points.
     roots: [Mat3F64; 3],
     num_roots: usize,
+}
+
+impl<'a, const SAMPLE_SIZE: usize> FundamentalProblem<'a, SAMPLE_SIZE> {
+    /// The problem for the matches `x1[i] ↔ x2[i]`, with an inlier threshold
+    /// of `threshold` pixels.
+    pub(super) fn new(x1: &'a [Vec2F64], x2: &'a [Vec2F64], threshold: f64) -> Self {
+        Self {
+            points: PointPairs::new(x1, x2),
+            threshold,
+            thresh_sq: threshold * threshold,
+            roots: [Mat3F64::ZERO; 3],
+            num_roots: 0,
+        }
+    }
 }
 
 impl<const SAMPLE_SIZE: usize> Problem for FundamentalProblem<'_, SAMPLE_SIZE> {
@@ -362,8 +370,9 @@ impl<const SAMPLE_SIZE: usize> Problem for FundamentalProblem<'_, SAMPLE_SIZE> {
 }
 
 /// Inclusive Sampson scoring. Seven-point roots are scored with pruning
-/// against the incumbent; the eight-point path keeps its full scorer.
-struct SampsonScorer;
+/// against the bound the loop passes (the incumbent, or the best raw score
+/// when LO runs during sampling); the eight-point path keeps its full scorer.
+pub(super) struct SampsonScorer;
 
 impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for SampsonScorer {
     type Objective = CountThenResidual;

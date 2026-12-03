@@ -1,5 +1,11 @@
+use super::local_optimization::LoPlusFundamental;
 use super::ransac::*;
 use super::*;
+use crate::pose::fundamental::fundamental_8point;
+use crate::ransac::engine::{
+    CountThenResidual, Incumbent, LocalOptimizer, Score, Scorer, StageContext, Termination,
+    Workspace,
+};
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Points, Soa};
 
 // Adapters from the former two-view kernel names to the shared residual
@@ -1745,6 +1751,95 @@ fn fundamental_refit_polishes_during_sampling() -> Result<(), TwoViewError> {
             plain_res.inlier_count
         );
     }
+    Ok(())
+}
+
+/// Sampson scoring that records every score it hands out.
+struct RecordingSampson(Vec<CountThenResidual>);
+
+impl<'p> Scorer<FundamentalProblem<'p, 7>> for RecordingSampson {
+    type Objective = CountThenResidual;
+
+    fn score_full(
+        &mut self,
+        problem: &FundamentalProblem<'p, 7>,
+        model: &Mat3F64,
+        ws: &mut Workspace,
+    ) -> Score<CountThenResidual> {
+        let score = SampsonScorer.score_full(problem, model, ws);
+        self.0.push(score.objective);
+        score
+    }
+}
+
+/// Never stops; LO+ only reports new bests to it.
+struct NeverStop;
+
+impl Termination for NeverStop {
+    fn done(&self, _draws: usize) -> bool {
+        false
+    }
+
+    fn on_new_best(&mut self, _support: usize, _draws: usize) {}
+}
+
+/// LO+ starts from its seed and moves on its own running best, even when the
+/// incumbent is out of reach: a stronger incumbent neither replaces the seed
+/// nor stops the chain from improving on it.
+#[test]
+fn lo_plus_polishes_a_seed_weaker_than_the_incumbent() -> Result<(), Box<dyn std::error::Error>> {
+    let (x1, x2) = two_view_with_outliers(150, 150, 0.8, 0x10);
+    let n = x1.len();
+    let problem = FundamentalProblem::<7>::new(&x1, &x2, 1.0);
+    // A rough seed: the eight-point fit of the first eight (noisy) inliers.
+    let seed = fundamental_8point(&x1[..8], &x2[..8])?;
+    let mut scorer = RecordingSampson(Vec::new());
+    let mut ws = Workspace::new(vec![false; n]);
+    let seed_score = SampsonScorer.score_full(&problem, &seed, &mut ws);
+    // An incumbent that no model can beat, holding an unrelated model.
+    let unrelated = Mat3F64::from_cols(
+        Vec3F64::new(0.0, 1.0, -0.2),
+        Vec3F64::new(-1.0, 0.0, 0.3),
+        Vec3F64::new(0.2, -0.3, 0.0),
+    );
+    let mut best = Incumbent::new(vec![false; n]);
+    best.model = Some(unrelated);
+    best.score = Score {
+        objective: CountThenResidual {
+            count: n + 1,
+            residual: 0.0,
+        },
+        support: n,
+    };
+    let mut stage = StageContext {
+        problem: &problem,
+        scorer: &mut scorer,
+        termination: &mut NeverStop,
+        best: &mut best,
+        ws: &mut ws,
+        // LO+ draws no random numbers.
+        rng: &mut (),
+        draws: 1,
+        improved: false,
+    };
+    LoPlusFundamental::default().optimize(&mut stage, &seed, seed_score);
+    assert!(!stage.improved);
+    assert_eq!(best.model, Some(unrelated));
+
+    let scored = &scorer.0;
+    let polished = scored.iter().map(|s| s.count).max().unwrap_or(0);
+    assert!(
+        polished > seed_score.support + 20,
+        "the chain did not polish the seed ({polished} vs {} inliers)",
+        seed_score.support
+    );
+    // A pass that improves on the chain's best starts another; the first pass
+    // has one refit per multiplier.
+    assert!(
+        scored.len() > 6,
+        "the chain stopped after one pass ({} refits)",
+        scored.len()
+    );
     Ok(())
 }
 

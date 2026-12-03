@@ -162,9 +162,9 @@ pub struct RansacParams {
     /// (LO-RANSAC), so the adaptive bound uses the polished support, and runs
     /// DEGENSAC on the winner after sampling. Because the polished support
     /// stops sampling earlier, a fundamental run with `refit` can end with
-    /// fewer inliers than the same run without it. Homography RANSAC refits the winner once with the DLT
-    /// after the main loop. Essential RANSAC ignores it. Default `false`, for
-    /// backward compatibility.
+    /// fewer inliers than the same run without it. Homography RANSAC refits
+    /// the winner once with the DLT after the main loop. Essential RANSAC
+    /// ignores it. Default `false`, for backward compatibility.
     pub refit: bool,
 }
 
