@@ -94,7 +94,7 @@ kornia-cpp/         ← C++ bindings
 | `kornia-apriltag` | (standalone) | AprilTag detection |
 | `kornia-calib` | (standalone) | Multi-camera extrinsic calibration (AprilTag BA) |
 | `kornia-bow` | (standalone) | Bag of words |
-| `kornia-oxide-kernels` | (not re-exported; dependency of `kornia-imgproc` `cuda`) | CUDA kernels written in Rust (cuda-oxide), shipped as PTX, with its loader behind `cuda` |
+| `kornia-oxide-kernels` | (not re-exported; dependency of `kornia-3d` (shared TSDF core) and `kornia-imgproc` `cuda`) | CUDA kernels written in Rust (cuda-oxide), shipped as PTX, with its loader behind `cuda`; the shared no_std TSDF core |
 
 ### Feature Flags
 
