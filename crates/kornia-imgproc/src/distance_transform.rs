@@ -70,9 +70,9 @@ impl DistanceTransformExecutor {
     /// empty image of the same size.
     ///
     /// If the image has no foreground pixels, every output value is `1e10`
-    /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Distances are
-    /// computed in `f32`, so they are inexact when the width or height exceeds
-    /// 4096 pixels.
+    /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Each 1D pass is
+    /// computed in `f64` and stored as `f32` between the passes, so the result
+    /// is the exact distance rounded to `f32`.
     ///
     /// # Errors
     ///
@@ -93,6 +93,8 @@ impl DistanceTransformExecutor {
         // Parallelize over rows and fuse binary-to-INF conversion with the transform.
         // The 1D pass runs in f64 so intersections stay exact above 2^24; rows are
         // stored back as f32 because f64 buffers were ~20-40% slower at 7680x4320.
+        // Two candidates whose f32-rounded values tie differ by at most one f32
+        // step, so a different pick in the column pass stays within output rounding.
         par_rows_exact_mut(&mut self.grid, width)
             .zip(par_row_chunks(src_slice, width, 1))
             .for_each_init(
