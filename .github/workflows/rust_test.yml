@@ -13,17 +13,8 @@ on:
       - "pixi.toml"
       - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/rust_test.yml"
-  pull_request:
-    branches:
-      - main
-    paths:
-      - "crates/**"
-      - "examples/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "pixi.toml"
-      - ".github/actions/setup-rust-cache/**"
-      - ".github/workflows/rust_test.yml"
+  # Pull requests run this through ci.yml (path filters live there).
+  workflow_call:
 
 permissions:
   contents: read

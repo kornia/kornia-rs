@@ -1,15 +1,8 @@
 name: Python Linux Wheels
 
 on:
+  # Pull requests run this through ci.yml (and python_test.yml calls it on main).
   workflow_call:
-  pull_request:
-    branches:
-      - main
-    paths:
-      - "crates/kornia-imgproc/src/**"
-      - "kornia-py/scripts/verify_simd_kernels.sh"
-      - "kornia-py/scripts/verify_simd_kernels_selftest.py"
-      - ".github/workflows/python_linux_wheels.yml"
 
 permissions:
   contents: read

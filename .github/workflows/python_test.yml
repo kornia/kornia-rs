@@ -23,41 +23,14 @@ on:
       - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/python_test.yml"
       - ".github/workflows/python_linux_wheels.yml"
-  pull_request:
-    branches:
-      - main
-    paths:
-      - "kornia-py/**"
-      # Workspace dependencies of kornia-py with default features
-      # (cargo tree -p kornia-py --target all -e normal,build).
-      # Keep in sync with kornia-py/Cargo.toml [dependencies].
-      - "crates/kornia-3d/**"
-      - "crates/kornia-algebra/**"
-      - "crates/kornia-apriltag/**"
-      - "crates/kornia-image/**"
-      - "crates/kornia-imgproc/**"
-      - "crates/kornia-io/**"
-      - "crates/kornia-tensor/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "pixi.toml"
-      - "pixi.lock"
-      - ".cargo/**"
-      - "scripts/build-py314t.sh"
-      - "scripts/build-py315t.sh"
-      - "scripts/activate-rust.sh"
-      - "scripts/activate-py314t.sh"
-      - "scripts/activate-py315t.sh"
-      - ".gitmodules"
-      - "tests/data/**"
-      - ".github/actions/setup-rust-cache/**"
-      - ".github/workflows/python_test.yml"
+  # Pull requests run this through ci.yml (path filters live there).
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: python-test-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

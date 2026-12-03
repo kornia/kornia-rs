@@ -12,16 +12,8 @@ on:
       - "Cargo.lock"
       - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/cpp_test.yml"
-  pull_request:
-    branches:
-      - main
-    paths:
-      - "kornia-cpp/**"
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/actions/setup-rust-cache/**"
-      - ".github/workflows/cpp_test.yml"
+  # Pull requests run this through ci.yml (path filters live there).
+  workflow_call:
 
 permissions:
   contents: read

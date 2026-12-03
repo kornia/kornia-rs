@@ -16,20 +16,8 @@ on:
       - ".github/actions/cuda-oxide-ptx/**"
       - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/rust_lint.yml"
-  pull_request:
-    branches:
-      - main
-    paths:
-      - "crates/**"
-      - "examples/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "pixi.toml"
-      - ".cargo/config.toml"
-      - "scripts/cuda-oxide/**"
-      - ".github/actions/cuda-oxide-ptx/**"
-      - ".github/actions/setup-rust-cache/**"
-      - ".github/workflows/rust_lint.yml"
+  # Pull requests run this through ci.yml (path filters live there).
+  workflow_call:
 
 permissions:
   contents: read

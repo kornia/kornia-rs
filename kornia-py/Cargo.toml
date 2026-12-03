@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 name = "kornia_rs"
 
 [dependencies]
-# Keep the default-feature workspace dependency paths in .github/workflows/python_test.yml in sync.
+# Keep the default-feature workspace dependency paths in the python_test filter of .github/workflows/ci.yml in sync.
 cudarc = { workspace = true, optional = true }
 dlpack-rs = { version = "0.4.0", features = ["pyo3"] }
 half = { workspace = true }

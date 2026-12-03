@@ -11,19 +11,14 @@ on:
       - "Cargo.lock"
       - "**/Cargo.toml"
       - ".github/workflows/security_audit.yml"
-  pull_request:
-    branches:
-      - main
-    paths:
-      - "Cargo.lock"
-      - "**/Cargo.toml"
-      - ".github/workflows/security_audit.yml"
+  # Pull requests run this through ci.yml (path filters live there).
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: security-audit-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
