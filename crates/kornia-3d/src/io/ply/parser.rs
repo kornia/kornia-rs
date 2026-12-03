@@ -700,6 +700,23 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn read_ply_rejects_invalid_utf8_in_the_magic() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("invalid_magic.ply");
+        std::fs::write(&path, [0xff, b'\n'])?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(
+                result,
+                Err(PlyError::MalformedHeader("invalid UTF-8 in header"))
+            ),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
     /// Build a one-vertex binary PLY from `(type, name)` properties and raw
     /// little-endian values, in declaration order.
     fn binary_ply(vertex_count: usize, properties: &[(&str, &str)], values: &[u8]) -> Vec<u8> {
@@ -1085,7 +1102,12 @@ mod tests {
 
         let result = read_ply(&path);
         assert!(
-            matches!(result, Err(PlyError::MalformedHeader(_))),
+            matches!(
+                result,
+                Err(PlyError::MalformedHeader(
+                    "duplicate or trailing vertex property"
+                ))
+            ),
             "got {result:?}"
         );
         Ok(())
@@ -1123,7 +1145,10 @@ mod tests {
 
         let result = read_ply(&path);
         assert!(
-            matches!(result, Err(PlyError::MalformedHeader(_))),
+            matches!(
+                result,
+                Err(PlyError::MalformedHeader("header line exceeds 4096 bytes"))
+            ),
             "got {result:?}"
         );
         Ok(())
@@ -1280,7 +1305,10 @@ mod tests {
 
         let result = read_ply(&path);
         assert!(
-            matches!(result, Err(PlyError::MalformedHeader(_))),
+            matches!(
+                result,
+                Err(PlyError::MalformedHeader("unsupported format version"))
+            ),
             "got {result:?}"
         );
         Ok(())
@@ -1294,22 +1322,25 @@ mod tests {
             (
                 "format",
                 "ply\nformat ascii 1.0 extra\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+                "trailing tokens on format line",
             ),
             (
                 "element",
                 "ply\nformat ascii 1.0\nelement vertex 0 extra\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
+                "trailing tokens on element line",
             ),
             (
                 "property",
                 "ply\nformat ascii 1.0\nelement vertex 0\nproperty float x extra\nproperty float y\nproperty float z\nend_header\n",
+                "duplicate or trailing vertex property",
             ),
         ];
-        for (name, contents) in cases {
+        for (name, contents, reason) in cases {
             let path = dir.path().join(format!("{name}.ply"));
             std::fs::write(&path, contents)?;
             let result = read_ply(&path);
             assert!(
-                matches!(result, Err(PlyError::MalformedHeader(_))),
+                matches!(result, Err(PlyError::MalformedHeader(got)) if got == reason),
                 "{name}: got {result:?}"
             );
         }
