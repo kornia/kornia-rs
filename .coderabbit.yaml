@@ -160,6 +160,66 @@ reviews:
 chat:
   auto_reply: true
 
+# Free on the OSS plan. Labels a maintainer decides (status:*, size:*, agent-ready,
+# good first issue, duplicate, wontfix, triage) are left to humans.
+issue_enrichment:
+  auto_enrich:
+    enabled: true                  # context comment: related code, similar issues, duplicates
+  planning:
+    enabled: true
+    auto_planning:
+      enabled: true
+      labels: []                   # no label triggers a plan; ask with `@coderabbitai plan`
+  labeling:
+    auto_apply_labels: true
+    labeling_instructions:
+      - label: "bug"
+        instructions: "The issue reports wrong output, a crash, a panic, a build failure or a regression in existing behaviour."
+      - label: "enhancement"
+        instructions: "The issue asks for a new feature, op, API, binding or a performance improvement, not a fix to existing behaviour."
+      - label: "documentation"
+        instructions: "The issue is only about docs: rustdoc, README, docs site, examples' text or the changelog."
+      - label: "question"
+        instructions: "The issue asks how to use kornia-rs and reports no bug and requests no change."
+      - label: "crate: 3d"
+        instructions: "The issue is about kornia-3d: point clouds, PnP, RANSAC, registration/ICP, pose graphs, stereo, TSDF, camera models. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: algebra"
+        instructions: "The issue is about kornia-algebra: linear algebra, Lie groups (SO3/SE3), small fixed-size matrices, optimizers. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: apriltag"
+        instructions: "The issue is about kornia-apriltag: AprilTag detection. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: bow"
+        instructions: "The issue is about kornia-bow: bag-of-words vocabularies and place recognition. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: calib"
+        instructions: "The issue is about kornia-calib: camera calibration. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: cpp"
+        instructions: "The issue is about kornia-cpp: the C++ bindings. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: image"
+        instructions: "The issue is about kornia-image: the Image type, allocators, image errors. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: imgproc"
+        instructions: "The issue is about kornia-imgproc: image processing (color, resize, filters, warps, features, pyramids, morphology, thresholding) on CPU or CUDA. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: io"
+        instructions: "The issue is about kornia-io: image and video I/O (JPEG, PNG, TIFF, WebP, GStreamer, V4L2, RTSP). Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: oxide-kernels"
+        instructions: "The issue is about kornia-oxide-kernels: CUDA kernels written in Rust with cuda-oxide. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: tensor"
+        instructions: "The issue is about kornia-tensor: the Tensor type and storage. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: tensor-ops"
+        instructions: "The issue is about kornia-tensor-ops: element-wise and reduction ops on tensors. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: vlm"
+        instructions: "The issue is about kornia-vlm: vision-language models (SmolVLM and similar). Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "python"
+        instructions: "The issue concerns the Python package (kornia-py, the kornia_rs module, wheels or the .pyi stubs)."
+      - label: "lane:geometry"
+        instructions: "Roadmap lane: apply when the issue's main topic is poses, PnP, RANSAC, PGO, ICP, stereo, cameras, Lie groups or calibration. Apply at most one lane label."
+      - label: "lane:gpu-ml"
+        instructions: "Roadmap lane: apply when the issue's main topic is the CUDA backend, cuda-oxide kernels, or VLM/ONNX inference. Apply at most one lane label."
+      - label: "lane:imgproc"
+        instructions: "Roadmap lane: apply when the issue's main topic is image ops and features, OpenCV parity, or SIMD. Apply at most one lane label."
+      - label: "lane:infra"
+        instructions: "Roadmap lane: apply when the issue's main topic is CI, tests, benchmarks, releases, docs or the agent skills. Apply at most one lane label."
+      - label: "lane:io-bindings"
+        instructions: "Roadmap lane: apply when the issue's main topic is image/video I/O, the Python or C++ bindings, or examples. Apply at most one lane label."
+
 knowledge_base:
   learnings: { scope: local }     # public repo: don't learn from or leak other repos
   issues: { scope: local }
