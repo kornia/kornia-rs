@@ -170,16 +170,17 @@ def test_from_numpy_strided_single_gather_bypasses_ascontiguousarray(monkeypatch
     def _forbid_ascontiguousarray(*_args, **_kwargs):
         raise RuntimeError("np.ascontiguousarray fallback invoked")
 
-    monkeypatch.setattr(np, "ascontiguousarray", _forbid_ascontiguousarray)
+    with monkeypatch.context() as mp:
+        mp.setattr(np, "ascontiguousarray", _forbid_ascontiguousarray)
 
-    for view, expected in aligned_cases:
-        out = Image.from_numpy(view, copy=False).numpy()
-        np.testing.assert_array_equal(out, expected)
-        out_ctor = Image(view).numpy()
-        np.testing.assert_array_equal(out_ctor, expected)
+        for view, expected in aligned_cases:
+            out = Image.from_numpy(view, copy=False).numpy()
+            np.testing.assert_array_equal(out, expected)
+            out_ctor = Image(view).numpy()
+            np.testing.assert_array_equal(out_ctor, expected)
 
-    with pytest.raises(RuntimeError, match="np.ascontiguousarray fallback invoked"):
-        Image.from_numpy(misaligned, copy=False)
+        with pytest.raises(RuntimeError, match="np.ascontiguousarray fallback invoked"):
+            Image.from_numpy(misaligned, copy=False)
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32, np.int32])
