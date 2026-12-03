@@ -381,7 +381,9 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
                 vertex_bytes = vertex_bytes
                     .checked_add(ty.size())
                     .ok_or(PlyError::MalformedHeader("vertex record is too large"))?;
-                if vertex_bytes > MAX_VERTEX_BYTES {
+                if matches!(format, Some(Format::BinaryLittleEndian))
+                    && vertex_bytes > MAX_VERTEX_BYTES
+                {
                     return Err(PlyError::MalformedHeader(
                         "vertex record exceeds 4096 bytes",
                     ));
@@ -433,13 +435,18 @@ fn initial_capacity(vertex_count: usize) -> usize {
 }
 
 /// Read exactly `header.vertex_count` binary records.
+/// Initial capacity for a binary attribute, bounded by the records that fit.
+fn binary_capacity(vertex_count: usize, vertex_bytes: usize, remaining: usize) -> usize {
+    let records_available = remaining / vertex_bytes.max(1);
+    initial_capacity(vertex_count.min(records_available))
+}
+
 fn read_binary_vertices(
     reader: &mut impl Read,
     header: &Header,
     remaining: usize,
 ) -> Result<PointCloud, PlyError> {
-    let records_available = remaining / header.vertex_bytes.max(1);
-    let capacity = initial_capacity(header.vertex_count.min(records_available));
+    let capacity = binary_capacity(header.vertex_count, header.vertex_bytes, remaining);
     let mut record = vec![0u8; header.vertex_bytes];
     let mut points = Vec::with_capacity(capacity);
     let mut colors = header.colors.map(|_| Vec::with_capacity(capacity));
@@ -476,8 +483,12 @@ fn read_binary_vertices(
 }
 
 /// Read exactly `header.vertex_count` ASCII rows.
-fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<PointCloud, PlyError> {
-    let capacity = initial_capacity(header.vertex_count);
+fn read_ascii_vertices(
+    reader: &mut impl BufRead,
+    header: &Header,
+    remaining: usize,
+) -> Result<PointCloud, PlyError> {
+    let capacity = initial_capacity(header.vertex_count.min(remaining));
     let mut points = Vec::with_capacity(capacity);
     let mut colors = header.colors.map(|_| Vec::with_capacity(capacity));
     let mut normals = header.normals.map(|_| Vec::with_capacity(capacity));
@@ -536,8 +547,8 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 /// properties are required, in any order; colors are read when `red`, `green`
 /// and `blue` (or `r`, `g`, `b`) are all present, and normals when `nx`, `ny`
 /// and `nz` (or `normal_x`, `normal_y`, `normal_z`) are all present. Other
-/// scalar vertex properties are skipped; a list property in the vertex element
-/// is rejected. Exactly the declared number of vertices is read; any trailing
+/// scalar vertex properties are parsed but not returned; a list property in the
+/// vertex element is rejected. Exactly the declared number of vertices is read; any trailing
 /// elements (such as faces) are ignored.
 ///
 /// Colors are returned as `u8`: numeric values are rounded and clamped to
@@ -569,9 +580,9 @@ fn read_ascii_vertices(reader: &mut impl BufRead, header: &Header) -> Result<Poi
 ///   `property` lines are missing or malformed; if a vertex property is
 ///   repeated; if a header line exceeds 4096 bytes; if `end_header` is
 ///   missing; if the format version is not 1.0; if the vertex element is
-///   missing; or if a vertex record would exceed 4096 bytes. The error string
-///   names the fault. Duplicate properties on trailing elements are ignored
-///   with those elements.
+///   missing; or if a binary vertex record would exceed 4096 bytes. The error
+///   string names the fault. Duplicate properties on trailing elements are
+///   ignored with those elements.
 /// * [`PlyError::VertexNotFirst`] if an element with records precedes
 ///   `vertex`.
 /// * [`PlyError::UnsupportedFormat`] if the file is not ASCII or binary
@@ -614,7 +625,7 @@ pub fn read_ply(path: impl AsRef<Path>) -> Result<PointCloud, PlyError> {
     let position = reader.stream_position()?;
     let remaining = usize::try_from(file_len.saturating_sub(position)).unwrap_or(usize::MAX);
     match header.format {
-        Format::Ascii => read_ascii_vertices(&mut reader, &header),
+        Format::Ascii => read_ascii_vertices(&mut reader, &header, remaining),
         Format::BinaryLittleEndian => read_binary_vertices(&mut reader, &header, remaining),
     }
 }
@@ -1339,6 +1350,98 @@ mod tests {
     }
 
     #[test]
+    fn binary_capacity_uses_remaining_bytes() {
+        assert_eq!(binary_capacity(1_000_000, 27, 27 * 3), 3);
+        assert_eq!(binary_capacity(1_000_000, 27, 0), 0);
+        assert_eq!(binary_capacity(2, 27, usize::MAX), 2);
+        assert_eq!(
+            binary_capacity(usize::MAX, 27, usize::MAX),
+            INITIAL_CAPACITY
+        );
+        assert_eq!(binary_capacity(1, 0, usize::MAX), 1);
+    }
+
+    #[test]
+    fn read_ply_accepts_crlf_line_endings() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let ascii = dir.path().join("crlf_ascii.ply");
+        std::fs::write(
+            &ascii,
+            b"ply\r\nformat ascii 1.0\r\nelement vertex 1\r\n\
+              property float x\r\nproperty float y\r\nproperty float z\r\n\
+              end_header\r\n1 2 3\r\n",
+        )?;
+        assert_eq!(read_ply(&ascii)?.points(), &vec![[1.0, 2.0, 3.0]]);
+
+        let binary = dir.path().join("crlf_binary.ply");
+        let mut bytes = b"ply\r\nformat binary_little_endian 1.0\r\n\
+                          element vertex 1\r\nproperty float x\r\n\
+                          property float y\r\nproperty float z\r\n\
+                          end_header\r\n"
+            .to_vec();
+        for value in [1.0f32, 2.0, 3.0] {
+            bytes.extend(value.to_le_bytes());
+        }
+        std::fs::write(&binary, bytes)?;
+        assert_eq!(read_ply(&binary)?.points(), &vec![[1.0, 2.0, 3.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_passes_through_non_finite_ascii_values() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("non_finite.ply");
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 1\n\
+             property float x\nproperty float y\nproperty float z\n\
+             end_header\nnan inf -inf\n",
+        )?;
+
+        let cloud = read_ply(&path)?;
+        assert!(cloud.points()[0][0].is_nan());
+        assert_eq!(cloud.points()[0][1], f64::INFINITY);
+        assert_eq!(cloud.points()[0][2], f64::NEG_INFINITY);
+        Ok(())
+    }
+
+    #[test]
+    fn read_line_bounded_retries_an_interrupted_refill() {
+        struct Interrupted<R> {
+            inner: R,
+            pending: bool,
+        }
+
+        impl<R: std::io::Read> std::io::Read for Interrupted<R> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.inner.read(buffer)
+            }
+        }
+
+        impl<R: std::io::BufRead> std::io::BufRead for Interrupted<R> {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                if self.pending {
+                    self.pending = false;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                self.inner.fill_buf()
+            }
+
+            fn consume(&mut self, amount: usize) {
+                self.inner.consume(amount);
+            }
+        }
+
+        let mut reader = Interrupted {
+            inner: std::io::Cursor::new(b"hello\n".to_vec()),
+            pending: true,
+        };
+        let mut bytes = Vec::new();
+        assert!(read_line_bounded(&mut reader, &mut bytes, MAX_HEADER_LINE).unwrap());
+        assert_eq!(bytes, b"hello\n");
+    }
+
+    #[test]
     fn read_line_bounded_accepts_a_split_utf8_character() {
         // A one-byte BufReader splits the two bytes of `é` across fill_buf
         // calls; validation must happen after the whole line is assembled.
@@ -1633,6 +1736,56 @@ mod tests {
                 "ply\nformat ascii 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\n".to_owned(),
                 "missing end_header",
             ),
+            (
+                "missing_format",
+                "ply\nend_header\n".to_owned(),
+                "missing format line",
+            ),
+            (
+                "missing_vertex",
+                "ply\nformat ascii 1.0\nend_header\n".to_owned(),
+                "missing vertex element",
+            ),
+            (
+                "property_before_element",
+                "ply\nformat ascii 1.0\nproperty float x\nend_header\n".to_owned(),
+                "property before element",
+            ),
+            (
+                "malformed_format",
+                "ply\nformat ascii\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+                "malformed format line",
+            ),
+            (
+                "malformed_element",
+                "ply\nformat ascii 1.0\nelement\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+                "malformed element line",
+            ),
+            (
+                "missing_element_count",
+                "ply\nformat ascii 1.0\nelement vertex\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+                "missing element count",
+            ),
+            (
+                "invalid_element_count",
+                "ply\nformat ascii 1.0\nelement vertex nope\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+                "invalid element count",
+            ),
+            (
+                "malformed_property",
+                "ply\nformat ascii 1.0\nelement vertex 0\nproperty\nproperty float y\nproperty float z\nend_header\n".to_owned(),
+                "malformed property line",
+            ),
+            (
+                "malformed_list_property",
+                "ply\nformat ascii 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nproperty list uchar\nend_header\n".to_owned(),
+                "malformed list property",
+            ),
+            (
+                "trailing_property_tokens",
+                "ply\nformat ascii 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nelement face 0\nproperty float area extra\nend_header\n".to_owned(),
+                "trailing tokens on property line",
+            ),
         ];
 
         for (name, contents, reason) in cases {
@@ -1645,9 +1798,9 @@ mod tests {
             );
         }
 
-        // A vertex record wider than MAX_VERTEX_BYTES is rejected.
+        // A binary vertex record wider than MAX_VERTEX_BYTES is rejected.
         let path = dir.path().join("wide_record.ply");
-        let mut header = String::from("ply\nformat ascii 1.0\nelement vertex 0\n");
+        let mut header = String::from("ply\nformat binary_little_endian 1.0\nelement vertex 0\n");
         header.push_str("property float x\nproperty float y\nproperty float z\n");
         for index in 0..1022 {
             header.push_str(&format!("property float p{index}\n"));
