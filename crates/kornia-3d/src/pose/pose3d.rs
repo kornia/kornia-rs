@@ -263,9 +263,14 @@ impl Pose3d {
     ///
     /// # Returns
     ///
-    /// `Some(se3)` with unit rotation and `self.translation`, or `None` if
-    /// `self.rotation` or `self.translation` has a non-finite entry, or if the
-    /// polar-projection SVD does not converge.
+    /// `Some(se3)` with nearest proper `SO(3)` rotation and `self.translation`, or
+    /// `None` if `self.rotation` or `self.translation` has a non-finite entry, or if
+    /// the polar-projection SVD does not converge.
+    ///
+    /// Because projection delegates to [`SO3F64::from_matrix_nearest`] (backed by
+    /// `Mat3F64::nearest_rotation`):
+    /// - An all-zero `self.rotation` yields `Some(SE3F64::new(SO3F64::IDENTITY, self.translation))`.
+    /// - A reflected matrix (`det < 0`) is projected to `Some` of its nearest proper (`det = +1`) rotation.
     ///
     /// # Example
     ///
@@ -478,14 +483,25 @@ mod tests {
         assert_eq!(back.translation, t);
 
         // Drifted scale, reflection, and matrix where `svd3_f64` leaves ~3e-4 asymmetry all project via #1411.
+        let scaled_proj = Pose3d::new(rotation() * 1.05, t).to_se3().unwrap();
+        assert!((scaled_proj.r.q.length() - 1.0).abs() < 1e-12);
+        assert!((scaled_proj.r.matrix().determinant() - 1.0).abs() < 1e-12);
+        assert!(scaled_proj.r.matrix().abs_diff_eq(rotation().0, 1e-12));
+        assert_eq!(scaled_proj.t, t);
+
         let mirror = Mat3F64::from_diagonal(Vec3F64::new(1.0, 1.0, -1.0));
         let asym = Mat3F64::from_cols_array(&[-0.2, 0.6, -0.6, -0.3, 0.6, -0.3, 0.0, 0.9, -0.8]);
-        for m in [rotation() * 1.05, rotation() * mirror, asym] {
+        for m in [rotation() * mirror, asym] {
             let proj = Pose3d::new(m, t).to_se3().unwrap();
             assert!((proj.r.q.length() - 1.0).abs() < 1e-12);
             assert!((proj.r.matrix().determinant() - 1.0).abs() < 1e-12);
             assert_eq!(proj.t, t);
         }
+
+        // Zero rotation inherits `Mat3F64::nearest_rotation` fallback to `IDENTITY`.
+        let zero_proj = Pose3d::new(Mat3F64::ZERO, t).to_se3().unwrap();
+        assert_eq!(zero_proj.r.matrix(), Mat3F64::IDENTITY);
+        assert_eq!(zero_proj.t, t);
 
         // Non-finite rotation or translation must return None instead of silent NaN.
         let mut bad_r = pose;
