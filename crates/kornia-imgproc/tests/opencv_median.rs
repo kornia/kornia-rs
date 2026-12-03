@@ -229,11 +229,7 @@ fn median_blur_matches_sort_oracle_on_strip_crossing_shapes() {
         v
     };
     for (w, h) in [(300, 4), (40, 5), (257, 3), (1, 6)] {
-        // u8 C1 at widths 1 (mod 16) hits the aarch64 NEON 5x5 tail bug
-        // pinned by `u8_neon_5x5_tail_at_width_1_mod_16` below.
-        if !(cfg!(target_arch = "aarch64") && w % 16 == 1) {
-            check_oracle::<u8, u8, 1>(gen_u8(21, w * h), w, h, |v| v, b8);
-        }
+        check_oracle::<u8, u8, 1>(gen_u8(21, w * h), w, h, |v| v, b8);
         check_oracle::<u8, u8, 3>(gen_u8(22, w * h * 3), w, h, |v| v, b8);
         check_oracle::<u16, u16, 1>(gen_u16(23, w * h), w, h, |v| v, b16);
         check_oracle::<u16, u16, 3>(gen_u16(24, w * h * 3), w, h, |v| v, b16);
@@ -242,16 +238,16 @@ fn median_blur_matches_sort_oracle_on_strip_crossing_shapes() {
     }
 }
 
-/// The `u8` single-channel 5×5 NEON kernel (aarch64, unchanged by this
-/// PR, on `main` as well) gets the column `w - 2` wrong when `w % 16 == 1`
-/// and `w >= 49`: its gap block at `w - 17` reads two columns past the row
-/// end instead of replicating the edge. Fails on aarch64, passes on x86;
-/// ignored until the kernel is fixed in its own PR.
+/// Every remainder `w % 16` of the `u8` single-channel kernels (the aarch64
+/// NEON 5×5 one runs from `w >= 48`), against the brute-force oracle. At
+/// `w % 16 == 1` the 5×5 gap block at `w - 17` used to read column `w`, one
+/// past the row end, instead of replicating the edge, so its column `w - 2`
+/// was wrong (#1465).
 #[test]
-#[ignore = "u8 NEON 5x5 tail bug on aarch64 (pre-existing, see the doc comment)"]
-fn u8_neon_5x5_tail_at_width_1_mod_16() {
+fn u8_c1_every_width_remainder() {
     let b8: fn(u8) -> u32 = u32::from;
-    for (w, h) in [(49, 3), (257, 3)] {
-        check_oracle::<u8, u8, 1>(gen_u8(21, w * h), w, h, |v| v, b8);
+    for w in 48..=64 {
+        check_oracle::<u8, u8, 1>(gen_u8(21, w * 3), w, 3, |v| v, b8);
     }
+    check_oracle::<u8, u8, 1>(gen_u8(21, 257 * 3), 257, 3, |v| v, b8);
 }
