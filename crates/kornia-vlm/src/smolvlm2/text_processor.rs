@@ -263,9 +263,13 @@ impl TextProcessor {
             .decode(&encodings, false)?)
     }
 
+    /// Clears the conversation, including a pending generation prompt, so the next
+    /// message may come from any role.
     pub fn clear_history(&mut self) {
         self.message_history.clear();
         self.formatted_history.clear();
+        self.token_history.clear();
+        self.previously_added_generation_prompt = false;
     }
 
     pub fn sample_logits(&mut self, raw_logits: &Tensor) -> Result<u32, SmolVlm2Error> {
@@ -324,22 +328,26 @@ impl Default for TextProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::smolvlm2::SmolVlm2;
+
+    /// A one-token tokenizer: `reformat_*` tokenizes what it renders, and these
+    /// tests assert only on the rendered text.
+    const STUB_TOKENIZER: &str = r#"{"version": "1.0", "truncation": null, "padding": null,
+        "added_tokens": [], "normalizer": null, "pre_tokenizer": null, "post_processor": null,
+        "decoder": null, "model": {"type": "WordLevel", "vocab": {"<unk>": 0}, "unk_token": "<unk>"}}"#;
+
+    /// The processor `SmolVlm2` builds, with its chat template and a stub tokenizer.
+    fn processor() -> TextProcessor {
+        let mut processor = TextProcessor::default()
+            .with_template_string(SmolVlm2::<1>::UPDATED_VIDEO_CHAT_TEMPLATE.to_string())
+            .unwrap();
+        processor.tokenizer = Some(Tokenizer::from_bytes(STUB_TOKENIZER).unwrap());
+        processor
+    }
 
     #[test]
-    #[ignore = "Requires downloading config files from HuggingFace"]
     fn test_text_rendering() {
-        let mut preprocessor = TextProcessor::new(
-            "HuggingFaceTB/SmolVLM2-2.2B-Instruct".to_string(),
-            SmolVlm2Config {
-                do_sample: false,
-                seed: 42,
-                temp: 1.0,
-                top_p: 0.9,
-                repeat_penalty: 1.0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut preprocessor = processor();
 
         let formatted = preprocessor
             .reformat_with_additional_prompts(
@@ -495,20 +503,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires downloading config files from HuggingFace"]
     fn test_add_generation_prompt_after_assistant() {
-        let mut preprocessor = TextProcessor::new(
-            "HuggingFaceTB/SmolVLM2-2.2B-Instruct".to_string(),
-            SmolVlm2Config {
-                seed: 42,
-                temp: 1.0,
-                top_p: 0.9,
-                repeat_penalty: 1.0,
-                do_sample: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut preprocessor = processor();
 
         let formatted = preprocessor
             .reformat_with_additional_prompts(
@@ -529,20 +525,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires downloading config files from HuggingFace"]
     fn test_add_no_message() {
-        let mut preprocessor = TextProcessor::new(
-            "HuggingFaceTB/SmolVLM2-2.2B-Instruct".to_string(),
-            SmolVlm2Config {
-                seed: 42,
-                temp: 1.0,
-                top_p: 0.9,
-                repeat_penalty: 1.0,
-                do_sample: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut preprocessor = processor();
 
         let formatted = preprocessor
             .reformat_with_additional_prompts(vec![], true)
@@ -552,20 +536,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires downloading config files from HuggingFace"]
     fn test_add_non_assistant_after_generation_prompt() {
-        let mut preprocessor = TextProcessor::new(
-            "HuggingFaceTB/SmolVLM2-2.2B-Instruct".to_string(),
-            SmolVlm2Config {
-                seed: 42,
-                temp: 1.0,
-                top_p: 0.9,
-                repeat_penalty: 1.0,
-                do_sample: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut preprocessor = processor();
 
         let formatted = preprocessor
             .reformat_with_additional_prompts(

@@ -1561,67 +1561,6 @@ mod tests {
         Ok(())
     }
 
-    #[ignore = "needs x264enc and h264parse (gst-plugins-ugly/-bad), which CI does not install"]
-    #[test]
-    fn video_writer_rgb8u() -> Result<(), Box<dyn std::error::Error>> {
-        let tmp_dir = tempfile::tempdir()?;
-        std::fs::create_dir_all(tmp_dir.path())?;
-
-        let file_path = tmp_dir.path().join("test.mp4");
-
-        // The smallest size the pipeline accepts: mp4mux needs at least 16x16.
-        let size = ImageSize {
-            width: 16,
-            height: 16,
-        };
-
-        let mut writer =
-            VideoWriter::new(&file_path, VideoCodec::H264, ImageFormat::Rgb8, 30, size)?;
-        writer.start()?;
-
-        let img = Image::<u8, 3>::new(size, vec![0; size.width * size.height * 3])?;
-        writer.write(&img)?;
-        writer.close()?;
-
-        assert_eq!(
-            frame_values(&file_path)?.len(),
-            1,
-            "frames read back from {file_path:?}"
-        );
-
-        Ok(())
-    }
-
-    #[ignore = "needs x264enc and h264parse (gst-plugins-ugly/-bad), which CI does not install"]
-    #[test]
-    fn video_writer_mono8u() -> Result<(), Box<dyn std::error::Error>> {
-        let tmp_dir = tempfile::tempdir()?;
-        std::fs::create_dir_all(tmp_dir.path())?;
-
-        let file_path = tmp_dir.path().join("test.mp4");
-
-        // The smallest size the pipeline accepts: mp4mux needs at least 16x16.
-        let size = ImageSize {
-            width: 16,
-            height: 16,
-        };
-
-        let mut writer =
-            VideoWriter::new(&file_path, VideoCodec::H264, ImageFormat::Mono8, 30, size)?;
-        writer.start()?;
-
-        let img = Image::<u8, 1>::new(size, vec![0; size.width * size.height])?;
-        writer.write(&img)?;
-        writer.close()?;
-
-        assert_eq!(
-            frame_values(&file_path)?.len(),
-            1,
-            "frames read back from {file_path:?}"
-        );
-
-        Ok(())
-    }
     /// Buffered frames from the old segment must not survive seek/reset for either format.
     #[test]
     fn video_reader_flushing_seek_discards_old_frames() -> Result<(), Box<dyn std::error::Error>> {

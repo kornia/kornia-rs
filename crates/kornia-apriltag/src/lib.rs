@@ -429,7 +429,11 @@ impl AprilTagDecoder {
 mod tests {
     use kornia_io::png::read_image_png_mono8;
 
-    use crate::{errors::AprilTagError, family::TagFamilyKind, AprilTagDecoder, DecodeTagsConfig};
+    use crate::{
+        errors::AprilTagError,
+        family::{TagFamily, TagFamilyKind},
+        AprilTagDecoder, DecodeTagsConfig,
+    };
     use kornia_algebra::Vec2F32;
 
     /// Seeded ids decoded per large family, on top of its first, middle and last id.
@@ -475,9 +479,13 @@ mod tests {
         file_name_starts_with: &str,
         sample: Option<usize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // The tag images come from the `apriltag-imgs` git submodule; skip cleanly
-        // when it isn't initialized rather than failing with a NotFound error.
+        // The tag images come from the `apriltag-imgs` git submodule. A local checkout
+        // without it skips; CI checks it out, so there a missing dir fails.
         if !std::path::Path::new(images_dir).exists() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "tag image dir '{images_dir}' not found; CI must check out the apriltag-imgs submodule"
+            );
             eprintln!("skipping: tag image dir '{images_dir}' not found (run `git submodule update --init`)");
             return Ok(());
         }
@@ -508,13 +516,17 @@ mod tests {
             tags.push((expected_id, file_name.to_owned(), img.path()));
         }
         tags.sort_unstable_by_key(|t| t.0);
+        // One image per code, up to the ids a `u16` can return.
+        let n_codes = TagFamily::try_from(&expected_tag)?.code_data.len();
+        let n_decodable = n_codes.min(u16::MAX as usize);
+        assert_eq!(
+            tags.len(),
+            n_decodable,
+            "'{file_name_starts_with}' images in {images_dir}"
+        );
         if let Some(n) = sample {
             tags = sample_tags(tags, n);
         }
-        assert!(
-            !tags.is_empty(),
-            "no '{file_name_starts_with}' images in {images_dir}"
-        );
 
         for (expected_id, file_name, file_path) in tags {
             let original_img = read_image_png_mono8(file_path)?;
