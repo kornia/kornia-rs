@@ -82,13 +82,12 @@ use crate::pose::{
 };
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
-mod kernels;
 mod local_optimization;
 mod ransac;
 #[cfg(test)]
 mod tests;
 
-use kernels::score_inliers_f;
+use crate::ransac::residuals::{coeffs, sampson, Soa};
 pub use ransac::{
     ransac_essential_5pt, ransac_fundamental, ransac_fundamental_8point, ransac_homography,
 };
@@ -460,14 +459,9 @@ impl PoseRefiner for LmRefiner {
             let tight_t = ctx.residual_threshold * mult;
             let tight_t_sq = tight_t * tight_t;
             let f_cur = fundamental_from_rt(&r_cur, &t_cur, &k1_inv, &k2_inv_t);
-            // score_inliers_f only sets `true`; reset the reused mask.
-            tight_mask.fill(false);
-            let (n_tight, _) = score_inliers_f(
-                &f_cur,
-                &x1i_x,
-                &x1i_y,
-                &x2i_x,
-                &x2i_y,
+            let (n_tight, _) = sampson::score_inclusive(
+                &coeffs(&f_cur),
+                Soa::new(&x1i_x, &x1i_y, &x2i_x, &x2i_y),
                 tight_t_sq,
                 &mut tight_mask,
             );
@@ -722,10 +716,10 @@ impl TwoViewEstimator {
     ///    sum. The epipolar arm runs whichever solver was registered on the
     ///    builder ([`Fundamental8ptSolver`] by default, or
     ///    [`EssentialNister5ptSolver`]).
-    /// 2. **NEON-vectorized inner scorers**. Sampson (`score_inliers_f`) and
-    ///    homography reprojection (`score_inliers_h`) run a 2-lane f64 path
-    ///    on aarch64 over SoA `x_x[]` / `x_y[]` arrays — Vec2F64s are
-    ///    flattened once outside the RANSAC loops.
+    /// 2. **SIMD inner scorers**. Sampson and homography transfer error run
+    ///    the crate's shared residual kernels (NEON on aarch64, AVX2+FMA on
+    ///    x86_64) over SoA `x_x[]` / `x_y[]` arrays — Vec2F64s are flattened
+    ///    once outside the RANSAC loops.
     /// 3. **Stagnation early-exit** on H. The standard adaptive cap
     ///    `log(1-p)/log(1-w^s)` shrinks fast when w is high but stays at the
     ///    ceiling on non-planar scenes (where H's job is just to lose the

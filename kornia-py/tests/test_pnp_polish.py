@@ -18,6 +18,10 @@ import pytest
 
 from kornia_rs.k3d import PnPSolverMethod, solve_pnp_ransac
 
+# Pure numerics on objects private to each call: the stress run's 8 threads still
+# run every test at once, but 50 iterations each only repeat that work (#1466).
+pytestmark = pytest.mark.iterations(1)
+
 K = np.array([[800.0, 0, 640.0], [0, 800.0, 480.0], [0, 0, 1]], dtype=np.float64)
 
 

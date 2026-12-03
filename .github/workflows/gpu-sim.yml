@@ -50,7 +50,7 @@ jobs:
 
       # Before the build: cudarc reads the CUDA version from this toolkit.
       - name: Set up the simulated H100 and CUDA 13.0
-        uses: pantheongpu/setup-pantheonsim@a1b9d4237411f9b2b0e0bb895b4d83377f336a7b # v0.1.9
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
         with:
           gpu: nvidia/h100
           cuda-toolkit: "13.0"
@@ -63,15 +63,12 @@ jobs:
         run: cargo test --release --locked --no-run --lib $CRATES --features $FEATURES
 
       # The CUDA tests unwrap CudaContext::new(0), so a missing device fails them
-      # rather than skipping. `requires a CUDA device` tests are #[ignore]d; run
-      # them too. The other #[ignore]d tests are timing probes.
+      # rather than skipping.
       - name: Run tests
         run: |
           set -o pipefail
           vgpu run cargo test --release --locked --lib $CRATES --features $FEATURES \
             -- --test-threads=4 2>&1 | tee "$RUNNER_TEMP/test.log"
-          vgpu run cargo test --release --locked --lib $CRATES --features $FEATURES \
-            -- --ignored preprocess::tests:: --test-threads=4 2>&1 | tee -a "$RUNNER_TEMP/test.log"
 
       # cargo skips targets with unmet features silently, so check names, not
       # only "ok" (the same checks as scripts/cuda-oxide/orin-test-bench.sh).
@@ -96,4 +93,4 @@ jobs:
             ((n > 0)) || die "no passing test under ${m}"
             echo "${m} ${n} passed"
           done
-          echo "#[ignore]d in the first run (timing probes, plus the preprocess tests run above): $(grep -c ' \.\.\. ignored' "$log" || true)"
+          echo "#[ignore]d: $(grep -c ' \.\.\. ignored' "$log" || true)"

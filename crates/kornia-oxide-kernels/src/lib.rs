@@ -1,7 +1,8 @@
 //! kornia's CUDA kernels written in Rust (`device/`), compiled to one PTX
 //! module by [cuda-oxide](https://github.com/NVIDIA/cuda-rust) ahead of time
-//! and shipped in this crate (`ptx` feature). Without `cuda` this is
-//! host-only, `no_std` data; the `cuda` feature adds [`OxideError`] and the
+//! and shipped in this crate (`ptx` feature), plus the `no_std` TSDF math
+//! that kornia-3d's CPU path uses. Without `cuda` this is host-only,
+//! `no_std` code and data; the `cuda` feature adds [`OxideError`] and the
 //! loader, which only kornia's own launchers call (hidden `__private` path:
 //! a loaded kernel's launch takes unchecked arguments). See `docs/cuda-oxide.md`.
 #![cfg_attr(not(feature = "cuda"), no_std)]
@@ -29,6 +30,12 @@ pub const IS_STUB: bool = PTX.is_empty();
 
 // `ENTRIES` and `entry::<NAME>`, generated from device/src.
 include!(concat!(env!("OUT_DIR"), "/entries.rs"));
+
+/// Not public API: the TSDF per-voxel math, kept in `device/src` so the
+/// CPU path and device builds share one source.
+#[doc(hidden)]
+#[path = "../device/src/tsdf_core.rs"]
+pub mod tsdf_core;
 
 #[cfg(test)]
 mod tests {

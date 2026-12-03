@@ -6,16 +6,17 @@ This project is part of the Kornia ecosystem. Join the community on [Discord](ht
 
 ## Policies and Guidelines
 
-- **AI Policy & Authorship**: See [AI_POLICY.md](AI_POLICY.md) for the complete policy. Summary:
-    - Kornia-rs accepts AI-assisted code but strictly rejects AI-generated contributions where the submitter acts as a proxy.
-    - **Proof of Verification**: PRs must include local test logs proving execution (e.g., `pixi run rust-test` or `cargo test`).
-    - **Linked issue**: Every PR links a GitHub issue opened before implementation (Discord can lead to one, not replace it).
-    - **Library References**: Implementations must be based on existing library references (Rust crates, OpenCV, etc.).
-    - **Hallucination & Redundancy Ban**: Use existing `kornia-rs` utilities and never reinvent the wheel, except when the utility is not available.
-    - **The "Explain It" Standard**: You must be able to explain any code you submit.
-    - Violations result in immediate closure or rejection.
+- **AI policy**: [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy (an identical copy of [kornia/.github](https://github.com/kornia/.github/blob/main/AI_POLICY.md); change it there). In short: a human submitter answers for every contribution and can explain it without a tool; disclose AI use in the PR template and with an `Assisted-by: <agent>:<model>` commit trailer (a tool-added `Co-Authored-By:` is also accepted); no AI on `good first issue`; bug reports need a human-reproduced minimal reproducer on current `main`; claim an issue before you work on it.
 
-- **15-Day Rule**: PRs with no activity for 15+ days will be automatically closed.
+- **PR requirements** (every PR, AI-assisted or not; see [Pull Request](#pull-request)):
+    - **Proof of verification**: PRs with functional changes include pasted local test logs (e.g., `pixi run rust-test` or `cargo test`), especially from first-time contributors. A PR with complex logic and no execution proof is flagged as **Unverified**.
+    - **Linked issue**: Every PR links a GitHub issue opened before implementation (Discord can lead to one, not replace it).
+    - **Library reference**: Implementations are based on an existing library reference (Rust crates, OpenCV, existing Rust CV libraries), given in the PR description.
+    - **Reuse**: Use existing `kornia-rs` utilities; write a new helper only when no equivalent exists.
+    - **No ghost or redundant comments**: Comments describe code that exists and say why, not what (not "This function returns the input image").
+    - **Error handling**: No `unwrap()` or `expect()` in library code (outside tests or where explicitly documented); use `Result<T, E>`.
+
+- **Inactive PRs**: After 15 days without activity a PR gets the `stale` label (draft PRs are exempt). It is never closed automatically.
 
 - **Transparency**: All discussions must be public.
 
@@ -34,13 +35,69 @@ We're all volunteers. These policies help us focus on high-impact work.
    - Include: clear description, reproduction steps, toolchain versions, and code sample.
 
 3. **Fix bugs or add features:**
-   - Check [help wanted issues](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22help%20wanted%22) for starting points.
+   - Check the work queues in [ROADMAP.md](ROADMAP.md) and the [help wanted issues](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22help%20wanted%22) for starting points.
    - Follow the [development setup](#developing-kornia-rs) below.
    - See [Pull Request](#pull-request) section for PR requirements.
 
 4. **Donate resources:**
    - [Open Collective](https://opencollective.com/kornia)
    - [GitHub Sponsors](https://github.com/sponsors/kornia)
+
+## Agents and maintainers
+
+Agents and people follow the same rules. GitHub issues, their labels and their native
+"blocked by" links are the single source of truth for what is open, claimed or blocked.
+The goal and lanes live in [ROADMAP.md](ROADMAP.md). An agent works for a named human
+submitter, who answers for every line ([AI_POLICY.md](AI_POLICY.md), sections 1 and 3).
+
+### Find work
+
+Open the work queues in [ROADMAP.md](ROADMAP.md) or search:
+
+```bash
+gh issue list --repo kornia/kornia-rs --search "is:open label:agent-ready -is:blocked no:assignee"
+gh issue list --repo kornia/kornia-rs --search "is:open label:lane:imgproc label:status:ready -is:blocked no:assignee"
+```
+
+- `lane:*`: the roadmap lane (geometry, imgproc, io-bindings, gpu-ml, infra, upstream).
+  `crate: <name>` gives the area.
+- `status:ready`: sorted by a maintainer; can be claimed once nothing blocks it.
+- `status:blocked`: waits on the issues in its "blocked by" links (`is:blocked` in search).
+- `status:in-progress`: claimed, with a draft PR open or coming.
+- `status:needs-data`: the decision needs benchmark or dataset runs; a maintainer runs or
+  schedules them.
+- `size:S/M/L`: under a day, a few days, a week or more.
+- `agent-ready`: acceptance criteria and verify commands are written and no decision is
+  pending, so an agent can start without asking. Never on a `good first issue`
+  ([AI_POLICY.md](AI_POLICY.md), section 5).
+- `triage`: not yet sorted. You may still work on it, but a maintainer may close a PR that
+  does not fit the project's direction.
+
+New roadmap work uses the **Roadmap item** issue form. Record dependencies as native
+"blocked by" links on the issue, not only in the text.
+
+### Claim and land
+
+- Claim as [AI_POLICY.md](AI_POLICY.md) section 6 says: a comment with a one-line plan, then
+  a draft PR with `Closes #N` within 7 days, or the claim lapses.
+- Land as [Development Workflow](#development-workflow) and [Pull Request](#pull-request)
+  say: the local checks for your change in `kornia-workflow` (`pixi run pr-check` for Rust; `pixi run skills-check` for docs/skills-only), a `kornia-code-review` self-review in a fresh session, the PR template
+  with the AI disclosure, and a `changelog.d/` fragment or the `no-changelog` label.
+- Performance changes carry before and after criterion numbers; name the reference and its
+  contract (bit-exact, byte-exact or a tolerance) with a test.
+- The `stale` label marks a quiet PR (drafts are exempt); it never closes it.
+
+### Stop and ask
+
+Comment on the issue and wait for a maintainer before you:
+
+- break a public API, or change numerical output that users may depend on;
+- add a dependency;
+- decide a `status:needs-data` question, or anything the issue marks as open;
+- need hardware you cannot run (CUDA GPU, Jetson): say what you could not verify;
+- change skills, CI workflows or release automation beyond what `kornia-curation` requires
+  for your change;
+- do anything outside the issue's scope. Open a new issue for it instead.
 
 # Developing kornia-rs
 
@@ -111,7 +168,7 @@ We're all volunteers. These policies help us focus on high-impact work.
    pixi run py-build          # Build kornia-py for development
    pixi run py-build-release  # Build kornia-py for release
    pixi run py-test           # Run pytest
-   pixi run py-test-threaded  # Run pytest with free-threading
+   pixi run py-test-threaded  # Run pytest with free-threading (optimized build)
    pixi run py-clean          # Clean Python build artifacts
 
    # C++ bindings
@@ -194,7 +251,7 @@ We're all volunteers. These policies help us focus on high-impact work.
   - Address all clippy warnings before submitting PRs
 
 - **Edition and MSRV:**
-  - Rust edition 2021
+  - Rust edition 2024
   - Minimum supported Rust version (MSRV): 1.89 (as declared in the workspace `Cargo.toml`)
 
 - **Error handling:**
@@ -215,17 +272,18 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 
 3. **Understand the Codebase**: Take time to explore existing code patterns, architecture, and conventions before implementing new features.
 
-4. **Review Existing Utilities**: Before implementing new functionality, search the codebase for existing utilities in `kornia-rs` crates. This aligns with the AI Policy's Hallucination & Redundancy Ban (see [Policies and Guidelines](#policies-and-guidelines)).
+4. **Review Existing Utilities**: Before implementing new functionality, search the codebase for existing utilities in `kornia-rs` crates. This is the reuse requirement in [Policies and Guidelines](#policies-and-guidelines).
 
 ## Development Workflow
 
-0. **Read the Skills First**: Project skills in [`.claude/skills/`](.claude/skills) (architecture, workflow, coding style, API design, code review, curation, SIMD, bindings) are mandatory reading for contributors and AI agents. Start with `kornia-arch` and `kornia-workflow`; see [AGENTS.md](AGENTS.md#required-skills). `skills_check.yml` checks their structure and the facts they restate; it does not check that they were applied.
+0. **Read the Skills First**: Project skills in [`.claude/skills/`](.claude/skills) (architecture, workflow, coding style, API design, code review, curation, SIMD, CUDA kernels, bindings) are mandatory reading for contributors and AI agents. Start with `kornia-arch` and `kornia-workflow`; see [AGENTS.md](AGENTS.md#required-skills). `skills_check.yml` checks their structure and the facts they restate; it does not check that they were applied.
 
 1. **Keep PRs Focused**: Each PR should address a single concern. If you're working on multiple features, create separate PRs for each.
 
-2. **Test Locally First**: Always run all relevant tests locally before submitting (see [Pull Request](#pull-request) for requirements):
+2. **Test Locally First**: Run the checks for your change in [`kornia-workflow`](.claude/skills/kornia-workflow/SKILL.md) before submitting (see [Pull Request](#pull-request) for requirements):
    ```bash
-   pixi run pr-check     # Gate: skills + fmt-check + clippy + check + tests
+   pixi run pr-check     # Rust changes: skills + fmt-check + clippy + check + tests
+   pixi run skills-check # Docs/skills-only changes (+ python3 scripts/test_check_skills.py if checker changed)
    ```
    Then run the `kornia-code-review` skill on your diff (`git diff main...HEAD`) in a fresh session or a subagent with no authoring context (not a fork) and paste its output in the PR's **Self-review** section (required: the PR check fails without it). Reviewers may ask you about specific lines.
 
@@ -274,7 +332,7 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 
 ## Review Process
 
-- Review your own PR first: check for typos/formatting, verify tests pass, ensure documentation is updated, and confirm AI policy compliance
+- Review your own PR first: check for typos/formatting, verify tests pass, ensure documentation is updated, and check the PR requirements in [Policies and Guidelines](#policies-and-guidelines)
 - Respond promptly to review feedback
 - Be open to feedback and explain your decisions when questioned
 - See [Pull Request](#pull-request) section for review requirements
@@ -327,21 +385,16 @@ The automated PR validation checks that an issue is linked and that the Self-rev
 
 **Requirements:**
 - Link PR to an issue (use "Closes #123" or "Fixes #123")
-- Pass all local tests before submission
+- Pass the local checks for your change before submission (see [`kornia-workflow`](.claude/skills/kornia-workflow/SKILL.md))
 - For first time contributors, provide proof of local test execution in the PR description
-- **AI Policy Compliance**: Must comply with [AI_POLICY.md](AI_POLICY.md). This includes:
-  - Using existing `kornia-rs` utilities instead of reinventing
-  - Using `Result<T, E>` for error handling (avoid `unwrap()`/`expect()` in library code)
-  - Being able to explain all submitted code
-  - Providing proof of local test execution (test logs)
-  - Linking to pre-discussion (Discord/GitHub issue)
-  - Providing library reference for implementations
-- 15-Day Rule: Inactive PRs (>15 days) will be closed
+- Meet the PR requirements in [Policies and Guidelines](#policies-and-guidelines): reuse existing utilities, `Result<T, E>` error handling, test logs, linked issue, library reference
+- Follow [AI_POLICY.md](AI_POLICY.md): be able to explain all submitted code, and fill in the AI usage disclosure
+- Inactive PRs (>15 days) get the `stale` label (draft PRs are exempt); they are not closed automatically
 - Transparency: Keep discussions public
 
 **Code review:**
-- By default, @copilot will check the PR against the AI Policy and the coding standards.
-- Code must be reviewed by the repository owner or a senior contributor to finally decide over the quality of the PR.
+- Copilot reviews the PR against the coding standards and the linked issue. AI review is advisory; it judges the change, not whether AI was used.
+- Code is reviewed by maintainers (code owners in CODEOWNERS), who decide on the quality of the PR. Unless you are a maintainer, please do not post reviews or approvals on other contributors' pull requests; if you found a problem in one, describe it on the linked issue instead.
 - The project owners have the final say on whether the PR is accepted or not.
 
 **Note:** Tickets may be closed during cleanup. Feel free to reopen if you plan to finish the work.
@@ -359,10 +412,10 @@ Fix any failing checks before your PR will be considered.
 
 - Create feature branches from `main` and open PRs against `main`.
 - Keep PRs focused and small when possible (see [Best Practices](#best-practices)); include tests and documentation updates.
-- Ensure all local checks pass before pushing:
+- Ensure the local checks for your change pass before pushing (see [`kornia-workflow`](.claude/skills/kornia-workflow/SKILL.md)):
   - `pre-commit run -a`
-  - `pixi run rust-lint`
-  - `pixi run rust-test` (and `pixi run test-all` for all features if relevant)
+  - Rust changes: `pixi run pr-check` (and `pixi run test-all` for all features if relevant)
+  - Docs/skills-only changes: `pixi run skills-check`
 - Commit style: conventional commits are recommended (e.g., `feat:`, `fix:`, `docs:`). This helps with changelog and release notes.
 
 ## Cross-compilation

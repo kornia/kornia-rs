@@ -141,19 +141,31 @@ pub(crate) fn find_correspondences(
     (points_in_src, points_in_dst, distances_vec)
 }
 
+/// Accumulate an incremental rigid transform fitted in the current moved frame.
+///
+/// Because `p_next = R_delta * (R * p + t) + t_delta`, the composed transform
+/// updates on the left as `R ← R_delta * R` and `t ← R_delta * t + t_delta`.
+///
+/// # Arguments
+///
+/// * `rr` - Accumulated 3x3 rotation matrix, updated in place.
+/// * `tt` - Accumulated 3D translation vector, updated in place.
+/// * `rr_delta` - Incremental 3x3 rotation applied to the moved points.
+/// * `tt_delta` - Incremental 3D translation applied after `rr_delta`.
 pub(crate) fn update_transformation(
     rr: &mut [[f64; 3]; 3],
     tt: &mut [f64; 3],
     rr_delta: &[[f64; 3]; 3],
     tt_delta: &[f64; 3],
 ) {
-    // Avoid cloning by passing a mutable reference directly
-    linalg::matmul33(&rr.clone(), rr_delta, rr);
+    let r_prev = *rr;
+    linalg::matmul33(rr_delta, &r_prev, rr);
 
-    // Update translation vector
-    tt[0] += tt_delta[0];
-    tt[1] += tt_delta[1];
-    tt[2] += tt_delta[2];
+    let t_prev = *tt;
+    linalg::mat33_mul_vec3(rr_delta, &t_prev, tt);
+    for (dst, delta) in tt.iter_mut().zip(tt_delta) {
+        *dst += delta;
+    }
 }
 
 #[cfg(test)]
@@ -330,6 +342,31 @@ mod tests {
         assert_eq!(distances[2], 1.0);
         assert_eq!(distances[3], 0.0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_update_transformation_composes_on_left() -> Result<(), Box<dyn std::error::Error>> {
+        let mut rr = axis_angle_to_rotation_matrix(&[0.0, 1.0, 0.0], 0.7)?;
+        let mut tt = [1.2, -0.5, 0.3];
+        let rr_delta = axis_angle_to_rotation_matrix(&[0.0, 0.0, 1.0], 0.4)?;
+        let tt_delta = [-0.2, 0.8, 0.1];
+
+        let pts = vec![[1.0, -2.0, 0.5], [-0.3, 0.7, 1.4], [2.1, 0.0, -1.2]];
+        let mut moved_once = vec![[0.0; 3]; pts.len()];
+        let mut moved_twice = vec![[0.0; 3]; pts.len()];
+        transform_points3d(&pts, &rr, &tt, &mut moved_once)?;
+        transform_points3d(&moved_once, &rr_delta, &tt_delta, &mut moved_twice)?;
+
+        update_transformation(&mut rr, &mut tt, &rr_delta, &tt_delta);
+
+        let mut moved_composed = vec![[0.0; 3]; pts.len()];
+        transform_points3d(&pts, &rr, &tt, &mut moved_composed)?;
+        for (composed, sequential) in moved_composed.iter().zip(moved_twice.iter()) {
+            for (a, b) in composed.iter().zip(sequential.iter()) {
+                assert_relative_eq!(a, b, epsilon = 1e-12);
+            }
+        }
         Ok(())
     }
 }

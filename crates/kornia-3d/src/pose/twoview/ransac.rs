@@ -7,10 +7,6 @@
 //! refit. Candidates are ranked by inlier count, then by the lower sum of
 //! inlier residuals, with an inclusive `residual <= threshold²` test.
 
-use super::kernels::{
-    score_inliers_f, score_inliers_f_bounded_masked, score_inliers_f_upper_bound, score_inliers_h,
-    split_xy,
-};
 use super::local_optimization::{degensac_recover_fundamental, lo_plus_fundamental};
 use super::{RansacParams, RansacResult, TwoViewError};
 use crate::pose::fundamental::fundamental_8point;
@@ -21,6 +17,7 @@ use crate::ransac::engine::{
     Schedule, Score, Scorer, StageContext, Termination, Ties, TwoViewCap, UniformDraw, Workspace,
 };
 use crate::ransac::is_valid_confidence;
+use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Points, Soa};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::rngs::StdRng;
 
@@ -49,7 +46,7 @@ pub(super) struct PointPairs<'a> {
 
 impl<'a> PointPairs<'a> {
     /// Flatten `x1` and `x2`, which must have equal lengths, once per run.
-    fn new(x1: &'a [Vec2F64], x2: &'a [Vec2F64]) -> Self {
+    pub(super) fn new(x1: &'a [Vec2F64], x2: &'a [Vec2F64]) -> Self {
         debug_assert_eq!(x1.len(), x2.len());
         let (x1_x, x1_y) = split_xy(x1);
         let (x2_x, x2_y) = split_xy(x2);
@@ -69,21 +66,24 @@ impl<'a> PointPairs<'a> {
         self.x1.len()
     }
 
-    /// Sampson inliers of `f` at `thresh_sq`: sets their entries of the
-    /// all-false `mask` and returns their count and residual sum.
+    /// The coordinate slices, for the shared residual kernels.
+    #[inline]
+    pub(super) fn soa(&self) -> Soa<'_> {
+        Soa::new(&self.x1_x, &self.x1_y, &self.x2_x, &self.x2_y)
+    }
+
+    /// Sampson inliers of `f` at `thresh_sq` (`d <= thresh_sq`): writes the
+    /// inlier flag of every correspondence into `mask` and returns the count
+    /// and residual sum.
     #[inline]
     pub(super) fn sampson(&self, f: &Mat3F64, thresh_sq: f64, mask: &mut [bool]) -> (usize, f64) {
-        score_inliers_f(
-            f, &self.x1_x, &self.x1_y, &self.x2_x, &self.x2_y, thresh_sq, mask,
-        )
+        sampson::score_inclusive(&coeffs(f), self.soa(), thresh_sq, mask)
     }
 
     /// Transfer-error inliers of `h`, like [`Self::sampson`].
     #[inline]
     pub(super) fn transfer(&self, h: &Mat3F64, thresh_sq: f64, mask: &mut [bool]) -> (usize, f64) {
-        score_inliers_h(
-            h, &self.x1_x, &self.x1_y, &self.x2_x, &self.x2_y, thresh_sq, mask,
-        )
+        transfer::score_inclusive(&coeffs(h), self.soa(), thresh_sq, mask)
     }
 }
 
@@ -356,13 +356,11 @@ impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for S
         // cannot win. A division-free pass bounds each root's support from
         // above; roots that cannot even tie the incumbent are dropped before
         // any exact scoring or mask traffic.
+        let f = coeffs(f);
         if best.count > 0
-            && score_inliers_f_upper_bound(
-                f,
-                &points.x1_x,
-                &points.x1_y,
-                &points.x2_x,
-                &points.x2_y,
+            && sampson::support_upper_bound(
+                &f,
+                Points::Soa(points.soa()),
                 problem.thresh_sq,
                 best.count - 1,
             )
@@ -373,13 +371,9 @@ impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for S
         // Survivors usually win or tie, so score them exactly in fixed,
         // SIMD-aligned chunks while materializing the mask, stopping only
         // when the exact bound cannot beat the incumbent.
-        ws.mask.fill(false);
-        score_inliers_f_bounded_masked(
-            f,
-            &points.x1_x,
-            &points.x1_y,
-            &points.x2_x,
-            &points.x2_y,
+        sampson::score_inclusive_bounded(
+            &f,
+            points.soa(),
             problem.thresh_sq,
             &mut ws.mask,
             best.count,
@@ -395,7 +389,6 @@ impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for S
         f: &Mat3F64,
         ws: &mut Workspace,
     ) -> Score<CountThenResidual> {
-        ws.mask.fill(false);
         count_then_residual(problem.points.sampson(f, problem.thresh_sq, &mut ws.mask))
     }
 }
@@ -598,7 +591,6 @@ impl Scorer<EssentialProblem<'_>> for EssentialSampsonScorer {
         ws: &mut Workspace,
     ) -> Score<CountThenResidual> {
         let f = problem.k2_inv_t * *e * problem.k1_inv;
-        ws.mask.fill(false);
         count_then_residual(problem.points.sampson(&f, problem.thresh_sq, &mut ws.mask))
     }
 }
@@ -758,7 +750,6 @@ impl Scorer<HomographyProblem<'_>> for TransferScorer {
         h: &Mat3F64,
         ws: &mut Workspace,
     ) -> Score<CountThenResidual> {
-        ws.mask.fill(false);
         count_then_residual(problem.points.transfer(h, problem.thresh_sq, &mut ws.mask))
     }
 }
@@ -797,10 +788,11 @@ where
         else {
             return;
         };
+        let hc = coeffs(&h_refit);
         let mut refit_score = 0.0;
         for (i, &keep) in best.inliers.iter().enumerate() {
             if keep {
-                refit_score += homography_reproj_error(&h_refit, &points.x1[i], &points.x2[i]);
+                refit_score += transfer::transfer(&hc, points.x1[i], points.x2[i]);
             }
         }
         let objective = CountThenResidual {
@@ -853,18 +845,4 @@ pub(super) fn sample_is_degenerate(pts: &[[f64; 2]; 4]) -> bool {
         }
     }
     false
-}
-
-/// Computes the squared reprojection error for mapping `x1` to `x2` via the homography `h`.
-pub(super) fn homography_reproj_error(h: &Mat3F64, x1: &Vec2F64, x2: &Vec2F64) -> f64 {
-    let x1h = Vec3F64::new(x1.x, x1.y, 1.0);
-    let hx = *h * x1h;
-    if hx.z.abs() < 1e-12 {
-        return f64::INFINITY;
-    }
-    let u = hx.x / hx.z;
-    let v = hx.y / hx.z;
-    let dx = u - x2.x;
-    let dy = v - x2.y;
-    dx * dx + dy * dy
 }

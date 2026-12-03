@@ -1,0 +1,65 @@
+name: Semver Checks
+
+on:
+  workflow_dispatch:
+    inputs:
+      crates:
+        description: "Space-separated publishable crates to check (empty = touched crates vs origin/main)"
+        type: string
+        default: ""
+  # Pull requests run this through ci.yml (path filters live there).
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  semver-checks:
+    name: cargo-semver-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # compute merge-base and baseline rustdoc against target branch
+          persist-credentials: false
+      # Matches rust_lint.yml; 1.96.0 emits rustdoc JSON v57 (supported by 0.52.0).
+      - uses: dtolnay/rust-toolchain@ebb3d1676050bfd0971c36c1e215b5751473994d # 1.96.0
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          with-sccache: "true"
+      - name: Install nasm for kornia-io turbojpeg feature
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm
+      - name: Install cargo-semver-checks v0.52.0
+        env:
+          SEMVER_CHECKS_VERSION: "0.52.0"
+          SEMVER_CHECKS_SHA256: "3240d156a489369b42e17dddced9cb4bb3e976dc4a84ab1d93e46e47115e0e4b"
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tarball="cargo-semver-checks-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "$tmp/$tarball" \
+            "https://github.com/obi1kenobi/cargo-semver-checks/releases/download/v${SEMVER_CHECKS_VERSION}/${tarball}"
+          echo "${SEMVER_CHECKS_SHA256}  ${tmp}/${tarball}" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          tar -xzf "$tmp/$tarball" -C "$HOME/.cargo/bin" cargo-semver-checks
+          chmod +x "$HOME/.cargo/bin/cargo-semver-checks"
+          cargo semver-checks --version
+      - name: Run semver_checks unit tests
+        run: python3 scripts/test_semver_checks.py
+      - name: Check touched publishable crates for SemVer breaks
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'origin/main' }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CRATES_INPUT: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.crates || '' }}
+        run: |
+          args=(--base-ref "$BASE_REF")
+          if [[ -n "${PR_NUMBER:-}" ]]; then args+=(--pr-number "$PR_NUMBER"); fi
+          if [[ -n "${CRATES_INPUT:-}" ]]; then
+            read -r -a crates <<< "$CRATES_INPUT"
+            args+=(--crates "${crates[@]}")
+          fi
+          python3 scripts/semver_checks.py "${args[@]}"

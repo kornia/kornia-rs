@@ -467,18 +467,18 @@ impl StereoMatcher {
             }
         }
 
-        if let Some(factor) = cfg.sad.and_then(|s| s.median_factor) {
-            if !accepted.is_empty() {
-                let mut sads: Vec<i32> = accepted.iter().map(|a| a.0).collect();
-                let k = sads.len() / 2;
-                let (_, median, _) = sads.select_nth_unstable(k);
-                let th = median_threshold(factor, *median);
-                for &(sad, il) in &accepted {
-                    if median_rejects(sad, th) {
-                        out.u_right[il] = -1.0;
-                        out.depth[il] = -1.0;
-                        out.right_idx[il] = -1;
-                    }
+        if let Some(factor) = cfg.sad.and_then(|s| s.median_factor)
+            && !accepted.is_empty()
+        {
+            let mut sads: Vec<i32> = accepted.iter().map(|a| a.0).collect();
+            let k = sads.len() / 2;
+            let (_, median, _) = sads.select_nth_unstable(k);
+            let th = median_threshold(factor, *median);
+            for &(sad, il) in &accepted {
+                if median_rejects(sad, th) {
+                    out.u_right[il] = -1.0;
+                    out.depth[il] = -1.0;
+                    out.right_idx[il] = -1;
                 }
             }
         }
@@ -514,15 +514,15 @@ impl StereoMatcher {
 /// Checks descriptor width and per-keypoint array lengths, labelling errors with `side`.
 fn check_keypoints(k: &StereoKeypoints, side: &'static str) -> Result<(), StereoMatchError> {
     let n = k.xy.len();
-    if let Some(o) = k.octaves {
-        if o.len() != n {
-            return Err(StereoMatchError::Length {
-                side,
-                what: "octaves",
-                got: o.len(),
-                expected: n,
-            });
-        }
+    if let Some(o) = k.octaves
+        && o.len() != n
+    {
+        return Err(StereoMatchError::Length {
+            side,
+            what: "octaves",
+            got: o.len(),
+            expected: n,
+        });
     }
     let (what, width, len) = match k.descriptors {
         StereoDescriptors::Binary { data, bytes } => ("descriptor bytes", bytes, data.len()),

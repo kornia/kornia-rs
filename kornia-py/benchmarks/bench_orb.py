@@ -2,13 +2,12 @@
 
 Timing target: 640x480 and 1920x1080 (set via ORB_BENCH_SIZES). Primary
 image is a natural SLAM frame (set via ORB_BENCH_IMG, defaults to dog.jpeg
-which has rich outdoor-like texture and matches the Rust-side quality test
-`test_orb_compare_with_opencv`).
+which has rich outdoor-like texture).
 
 Reports:
   * kornia-rs vs OpenCV vs VPI(CPU) vs VPI(CUDA) wall-time (ms per call).
-  * Keypoint overlap @ 1/3/5 px — quality vs OpenCV. The Rust test floor is
-    15% at 3 px; natural images typically land in the 40–75% band.
+  * Keypoint overlap @ 1/3/5 px — quality vs OpenCV; natural images typically
+    land in the 40–75% band.
 
 Tip: drop a KITTI odometry frame into tests/data/ and point ORB_BENCH_IMG
 at it for true outdoor imagery.

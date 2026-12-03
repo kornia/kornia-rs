@@ -219,10 +219,10 @@ mod cuda_bench {
 
         let mut seen: Vec<f32> = Vec::new();
         for _ in 0..20 {
-            if let Ok(v) = ops::reduce(&dev, ReduceOp::Sum) {
-                if !seen.contains(&v) {
-                    seen.push(v);
-                }
+            if let Ok(v) = ops::reduce(&dev, ReduceOp::Sum)
+                && !seen.contains(&v)
+            {
+                seen.push(v);
             }
         }
         println!("\n── reduce sum determinism (n = {N}, 20 runs) ──");
