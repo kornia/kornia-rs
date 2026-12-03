@@ -1381,51 +1381,62 @@ impl PyImageApi {
                 dst_row.copy_from_slice(src_row);
             }
         } else {
-            // SAFETY (for `c` in `1..=4`): `dst.len() == h * w * c` (`!b.is_empty()`) and
-            // `elems_aligned` keep all `(y < h, x < w, ch < c)` reads in-bounds and `T`-aligned
-            // inside numpy's live buffer while the caller guarantees no concurrent writes during
-            // ingest (`gil_used = false`).
+            // For `c` in `1..=4`, `dst.len() == h * w * c` (`!b.is_empty()`) and `elems_aligned`
+            // keep all `(y < h, x < w, ch < c)` reads in-bounds and `T`-aligned inside numpy's
+            // live buffer while the caller guarantees no concurrent writes (`gil_used = false`).
             match c {
-                1 => unsafe {
-                    gather_fixed_channels::<T, 1>(
-                        dst,
-                        src_base,
-                        w,
-                        elem_stride_0,
-                        elem_stride_1,
-                        elem_stride_2,
-                    )
-                },
-                2 => unsafe {
-                    gather_fixed_channels::<T, 2>(
-                        dst,
-                        src_base,
-                        w,
-                        elem_stride_0,
-                        elem_stride_1,
-                        elem_stride_2,
-                    )
-                },
-                3 => unsafe {
-                    gather_fixed_channels::<T, 3>(
-                        dst,
-                        src_base,
-                        w,
-                        elem_stride_0,
-                        elem_stride_1,
-                        elem_stride_2,
-                    )
-                },
-                4 => unsafe {
-                    gather_fixed_channels::<T, 4>(
-                        dst,
-                        src_base,
-                        w,
-                        elem_stride_0,
-                        elem_stride_1,
-                        elem_stride_2,
-                    )
-                },
+                1 => {
+                    // SAFETY: `c == 1`; bounds, alignment, and no-concurrent-write preconditions hold (above).
+                    unsafe {
+                        gather_fixed_channels::<T, 1>(
+                            dst,
+                            src_base,
+                            w,
+                            elem_stride_0,
+                            elem_stride_1,
+                            elem_stride_2,
+                        );
+                    }
+                }
+                2 => {
+                    // SAFETY: `c == 2`; bounds, alignment, and no-concurrent-write preconditions hold (above).
+                    unsafe {
+                        gather_fixed_channels::<T, 2>(
+                            dst,
+                            src_base,
+                            w,
+                            elem_stride_0,
+                            elem_stride_1,
+                            elem_stride_2,
+                        );
+                    }
+                }
+                3 => {
+                    // SAFETY: `c == 3`; bounds, alignment, and no-concurrent-write preconditions hold (above).
+                    unsafe {
+                        gather_fixed_channels::<T, 3>(
+                            dst,
+                            src_base,
+                            w,
+                            elem_stride_0,
+                            elem_stride_1,
+                            elem_stride_2,
+                        );
+                    }
+                }
+                4 => {
+                    // SAFETY: `c == 4`; bounds, alignment, and no-concurrent-write preconditions hold (above).
+                    unsafe {
+                        gather_fixed_channels::<T, 4>(
+                            dst,
+                            src_base,
+                            w,
+                            elem_stride_0,
+                            elem_stride_1,
+                            elem_stride_2,
+                        );
+                    }
+                }
                 _ => {
                     // General element-aligned arbitrary striding for `c > 4`.
                     for (y, dst_row) in dst.chunks_exact_mut(w * c).enumerate() {
