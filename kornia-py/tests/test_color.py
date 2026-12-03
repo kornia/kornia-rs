@@ -129,9 +129,23 @@ def test_bayer_rggb_known_values():
     mosaic = ((np.arange(36).reshape(6, 6) * 53 + 17) % 256).astype(np.uint8)
     out = imgproc.rgb_from_bayer(mosaic[..., None], "rggb")
     assert out.shape == (6, 6, 3)
-    # The interior 2x2 covers all four sites of the RGGB tile.
-    want = [[[247, 119, 119], [172, 44, 172]], [[181, 53, 53], [170, 106, 106]]]
-    np.testing.assert_array_equal(out[2:-2, 2:-2], np.array(want, dtype=np.uint8))
+    # Every pixel, border included: like cv2, the 1-px frame copies its interior
+    # neighbour, so rows 0/5 and columns 0/5 repeat rows 1/4 and columns 1/4.
+    want = [
+        [[132, 132, 132], [132, 132, 132], [185, 185, 185],
+         [174, 110, 238], [163, 35, 163], [163, 35, 163]],
+        [[132, 132, 132], [132, 132, 132], [185, 185, 185],
+         [174, 110, 238], [163, 35, 163], [163, 35, 163]],
+        [[194, 194, 66], [194, 194, 66], [247, 119, 119],
+         [172, 44, 172], [97, 97, 161], [97, 97, 161]],
+        [[128, 128, 0], [128, 128, 0], [181, 53, 53],
+         [170, 106, 106], [159, 159, 159], [159, 159, 159]],
+        [[62, 62, 62], [62, 62, 62], [115, 115, 115],
+         [168, 168, 168], [221, 93, 157], [221, 93, 157]],
+        [[62, 62, 62], [62, 62, 62], [115, 115, 115],
+         [168, 168, 168], [221, 93, 157], [221, 93, 157]],
+    ]
+    np.testing.assert_array_equal(out, np.array(want, dtype=np.uint8))
 
 
 @pytest.mark.parametrize(

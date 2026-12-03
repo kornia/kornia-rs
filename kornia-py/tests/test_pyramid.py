@@ -31,7 +31,7 @@ def test_pyrdown_u8(dummy_image):
 
 @pytest.mark.xfail(
     strict=True,
-    reason="pyrup_u8 reflects at the right and bottom borders unlike cv2.pyrUp (#1387)",
+    reason="pyrup_u8 differs from cv2.pyrUp at the right/bottom borders and in rounding (#1387)",
 )
 def test_pyrup_u8(dummy_image):
     cv2 = _get_cv2()
@@ -122,7 +122,7 @@ def test_pyrdown_u8_known_values():
 
 @pytest.mark.xfail(
     strict=True,
-    reason="pyrup_u8 reflects at the right and bottom borders unlike cv2.pyrUp (#1387)",
+    reason="pyrup_u8 differs from cv2.pyrUp at the right/bottom borders and in rounding (#1387)",
 )
 def test_pyrup_u8_known_values():
     out = kornia_rs.imgproc.pyrup(Image(_PYRUP_IN[..., None])).numpy()

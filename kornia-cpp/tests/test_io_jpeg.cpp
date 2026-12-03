@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <filesystem>
 #include <kornia/io.hpp>
 
@@ -34,7 +35,10 @@ TEST_CASE("Read JPEG Mono8", "[io][jpeg]") {
 }
 
 TEST_CASE("Read JPEG Mono8 rejects a color JPEG", "[io][jpeg][error]") {
-    REQUIRE_THROWS(jpeg::read_image_jpeg_mono8(get_test_image_path()));
+    // Resolved outside the assertion: a missing file must fail the test, not satisfy it.
+    const std::string path = get_test_image_path();
+    REQUIRE_THROWS_WITH(jpeg::read_image_jpeg_mono8(path),
+                        Catch::Matchers::ContainsSubstring("Channel mismatch"));
 }
 
 TEST_CASE("Read JPEG - Error Handling", "[io][jpeg][error]") {
