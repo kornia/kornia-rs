@@ -45,8 +45,9 @@ An applicable section with no finding still gets one line saying what was
 checked: `§<n> — no finding — <what you checked> — [measured|inferred]`.
 `pr-validation.yml` fails a Self-review with no tagged line, with a
 blocking finding, with `Verdict: request changes`, or, when library source
-code adds lines other than blank lines or `//` comments (or copies/moves
-into library source), without a command in `Reuse searches`.
+code adds lines (in a non-Python file, lines other than blank lines or `//`
+comments; or copies/moves into library source), without a command in
+`Reuse searches`.
 
 **Review of someone else's PR** (only when your submitter is a maintainer,
 AGENTS.md › Review; otherwise give the review to your submitter as text) — a
@@ -132,8 +133,8 @@ helper), push back on the issue instead of approving it.
 Sections 0b–4 apply to library source code (`crates/`, `kornia-py/src`,
 `kornia-py/python/kornia_rs` `.py` modules, `kornia-cpp/src`,
 `kornia-cpp/include`). For tooling, CI or docs PRs (including Markdown docs
-under `crates/`, `.pyi` typing stubs, and library files that only gain blank
-or `//` comment lines), skip them and do section 4b.
+under `crates/`, `.pyi` typing stubs, and non-Python library files that only
+gain blank or `//` comment lines), skip them and do section 4b.
 
 ## 0b. Reuse, duplication and novelty (library code)
 
