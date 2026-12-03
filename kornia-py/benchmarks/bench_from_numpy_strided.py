@@ -1,7 +1,7 @@
 """Benchmark strided & 2D NumPy array ingestion in ``Image.from_numpy``.
 
 Measures single-pass strided gather against contiguous-copy baselines across
-single-channel (2D / ``[:, :, :1]``) and multi-channel (3ch / 4ch, u8 / f32)
+single-channel (2D / ``[:, :, :1]``) and multi-channel (2ch / 3ch / 4ch, u8 / f32)
 NumPy views, using ``_bench.bench`` with GC disabled and ``RAYON_NUM_THREADS=1``.
 
 Usage::
@@ -58,6 +58,7 @@ def _git_head(ext_path: str) -> str:
 def _build_cases() -> list[tuple[str, np.ndarray]]:
     rng = np.random.default_rng(0)
     gray_1080 = rng.integers(0, 256, (1080, 1920), dtype=np.uint8)
+    c2_1080 = rng.integers(0, 256, (1080, 1920, 2), dtype=np.uint8)
     rgb_1080 = rng.integers(0, 256, (1080, 1920, 3), dtype=np.uint8)
     rgba_1080 = rng.integers(0, 256, (1080, 1920, 4), dtype=np.uint8)
     chw_1080 = rng.integers(0, 256, (3, 1080, 1920), dtype=np.uint8)
@@ -71,6 +72,9 @@ def _build_cases() -> list[tuple[str, np.ndarray]]:
         ("1080p gray[:,::-1]", gray_1080[:, ::-1]),
         ("1080p gray[:,::2]", gray_1080[:, ::2]),
         ("1080p gray[::2,:]", gray_1080[::2, :]),
+        # 2-channel cases.
+        ("1080p c2[:,::2,:]", c2_1080[:, ::2, :]),
+        ("1080p c2[:,:,::-1]", c2_1080[:, :, ::-1]),
         # Multi-channel & wider-dtype cases.
         ("1080p rgb[::2,:,:]", rgb_1080[::2, :, :]),
         ("1080p rgb[::-1,:,:]", rgb_1080[::-1, :, :]),

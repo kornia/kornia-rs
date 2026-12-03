@@ -143,6 +143,43 @@ def test_from_numpy_strided_misaligned_borrow():
     assert out[0, 0, 0] == 0.0
 
 
+def test_from_numpy_strided_single_gather_bypasses_ascontiguousarray(monkeypatch):
+    """Verify aligned strided views use the Rust single-pass gather while misaligned views fall back."""
+    gray = np.arange(8 * 12, dtype=np.uint8).reshape(8, 12)
+    c2 = np.arange(8 * 12 * 2, dtype=np.uint8).reshape(8, 12, 2)
+    rgb = np.arange(8 * 12 * 3, dtype=np.uint8).reshape(8, 12, 3)
+    rgba = np.arange(8 * 12 * 4, dtype=np.uint8).reshape(8, 12, 4)
+    chw3 = np.arange(3 * 8 * 12, dtype=np.uint8).reshape(3, 8, 12)
+
+    aligned_cases = [
+        (gray.T, np.ascontiguousarray(gray.T).reshape(12, 8, 1)),
+        (gray[:, ::-1], np.ascontiguousarray(gray[:, ::-1]).reshape(8, 12, 1)),
+        (c2[:, ::2, :], np.ascontiguousarray(c2[:, ::2, :])),
+        (rgb[:, :, ::-1], np.ascontiguousarray(rgb[:, :, ::-1])),
+        (rgba[:, ::2, :], np.ascontiguousarray(rgba[:, ::2, :])),
+        (chw3.transpose(1, 2, 0), np.ascontiguousarray(chw3.transpose(1, 2, 0))),
+    ]
+
+    rec = np.zeros((3, 4, 3), dtype=np.dtype([("val", "<f4"), ("pad", "u1")], align=False))
+    rec["val"] = np.arange(36, dtype=np.float32).reshape(3, 4, 3)
+    misaligned = rec["val"]
+    assert not misaligned.flags.aligned
+
+    def _forbid_ascontiguousarray(*_args, **_kwargs):
+        raise RuntimeError("np.ascontiguousarray fallback invoked")
+
+    monkeypatch.setattr(np, "ascontiguousarray", _forbid_ascontiguousarray)
+
+    for view, expected in aligned_cases:
+        out = Image.from_numpy(view, copy=False).numpy()
+        np.testing.assert_array_equal(out, expected)
+        out_ctor = Image(view).numpy()
+        np.testing.assert_array_equal(out_ctor, expected)
+
+    with pytest.raises(RuntimeError, match="np.ascontiguousarray fallback invoked"):
+        Image.from_numpy(misaligned, copy=False)
+
+
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32, np.int32])
 @pytest.mark.parametrize(
     "branch_case",

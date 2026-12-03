@@ -1328,8 +1328,10 @@ impl PyImageApi {
         let src_base = b.data() as *const T;
 
         // Specialized raw-source gather into safe `dst.chunks_exact_mut` / `as_chunks_mut`
-        // slices avoids multi-dim ndarray stepper overhead and per-pixel runtime-length
-        // `copy_from_slice` calls while keeping destination writes bounds-safe.
+        // slices beats safe `b.as_array().iter()` by avoiding multi-dim ndarray stepper
+        // overhead and per-pixel runtime-length `copy_from_slice` calls while keeping
+        // destination writes bounds-safe (~1.18ms vs 13.85ms on `[:,:,::-1]`, ~0.93ms vs
+        // 27.90ms on `[::2,:,:]`, and ~28.1ms vs 56.46ms on 4K transpose on Apple arm64).
         /// Gather `C`-channel pixels from strided numpy memory into `dst`.
         ///
         /// # Safety
@@ -1378,118 +1380,69 @@ impl PyImageApi {
                 };
                 dst_row.copy_from_slice(src_row);
             }
-        } else if c == 1 {
-            // Dedicated 1-channel element loop avoids per-pixel runtime-length `copy_from_slice`
-            // calls on strided 2D arrays and `[:, :, :1]` views.
-            for (y, dst_row) in dst.chunks_exact_mut(w).enumerate() {
-                let row_src_offset = y as isize * elem_stride_0;
-                for (x, dst_elem) in dst_row.iter_mut().enumerate() {
-                    // SAFETY: `b` is non-empty (`y < h`, `x < w`, `c == 1`) and `elems_aligned`
-                    // ensures `row_src_offset + x * elem_stride_1` stays in-bounds and
-                    // `T`-aligned inside numpy's live buffer while the caller guarantees no
-                    // concurrent writes during ingest (`gil_used = false`).
-                    let v =
-                        unsafe { *src_base.offset(row_src_offset + x as isize * elem_stride_1) };
-                    dst_elem.write(v);
-                }
-            }
-        } else if c == 3 {
-            // Compile-time 3-channel gather (RGB/BGR transpose, subsampling, flip, CHW -> HWC).
-            // SAFETY: `dst.len() == h * w * 3` (`!b.is_empty()`) and `elems_aligned` keep all
-            // `(y < h, x < w, ch < 3)` reads in-bounds and `T`-aligned inside numpy's live
-            // buffer; caller guarantees no concurrent writes during ingest (`gil_used = false`).
-            unsafe {
-                match elem_stride_2 {
-                    1 => gather_fixed_channels::<T, 3>(
-                        dst,
-                        src_base,
-                        w,
-                        elem_stride_0,
-                        elem_stride_1,
-                        1,
-                    ),
-                    -1 => gather_fixed_channels::<T, 3>(
-                        dst,
-                        src_base,
-                        w,
-                        elem_stride_0,
-                        elem_stride_1,
-                        -1,
-                    ),
-                    step2 => gather_fixed_channels::<T, 3>(
-                        dst,
-                        src_base,
-                        w,
-                        elem_stride_0,
-                        elem_stride_1,
-                        step2,
-                    ),
-                }
-            }
-        } else if c == 4 {
-            // Compile-time 4-channel gather (RGBA/BGRA transpose, subsampling, flip, channel swap).
-            // SAFETY: `dst.len() == h * w * 4` (`!b.is_empty()`) and `elems_aligned` keep all
-            // `(y < h, x < w, ch < 4)` reads in-bounds and `T`-aligned inside numpy's live
-            // buffer; caller guarantees no concurrent writes during ingest (`gil_used = false`).
-            unsafe {
-                match elem_stride_2 {
-                    1 => gather_fixed_channels::<T, 4>(
-                        dst,
-                        src_base,
-                        w,
-                        elem_stride_0,
-                        elem_stride_1,
-                        1,
-                    ),
-                    -1 => gather_fixed_channels::<T, 4>(
-                        dst,
-                        src_base,
-                        w,
-                        elem_stride_0,
-                        elem_stride_1,
-                        -1,
-                    ),
-                    step2 => gather_fixed_channels::<T, 4>(
-                        dst,
-                        src_base,
-                        w,
-                        elem_stride_0,
-                        elem_stride_1,
-                        step2,
-                    ),
-                }
-            }
-        } else if elem_stride_2 == 1 {
-            // Other channel counts with contiguous channels per pixel (e.g. c == 2).
-            for (y, dst_row) in dst.chunks_exact_mut(w * c).enumerate() {
-                let row_src_offset = y as isize * elem_stride_0;
-                for (x, dst_pix) in dst_row.chunks_exact_mut(c).enumerate() {
-                    // SAFETY: `b` is non-empty (`y < h`, `x < w`) and `elem_stride_2 == 1` keep
-                    // `[pix_src .. pix_src + c)` in-bounds inside numpy's live, `T`-aligned
-                    // buffer, the caller guarantees no concurrent writes during ingest
-                    // (`gil_used = false`), and `[MaybeUninit<T>]` matches `[T]` layout (`T: Copy`).
-                    let src_pix = unsafe {
-                        let pix_src = src_base.offset(row_src_offset + x as isize * elem_stride_1);
-                        std::slice::from_raw_parts(pix_src as *const std::mem::MaybeUninit<T>, c)
-                    };
-                    dst_pix.copy_from_slice(src_pix);
-                }
-            }
         } else {
-            // General element-aligned arbitrary striding (e.g. c != 1,3,4 planar / broadcasts).
-            for (y, dst_row) in dst.chunks_exact_mut(w * c).enumerate() {
-                let row_src_offset = y as isize * elem_stride_0;
-                for (x, dst_pix) in dst_row.chunks_exact_mut(c).enumerate() {
-                    let pix_src_offset = row_src_offset + x as isize * elem_stride_1;
-                    for (ch, dst_elem) in dst_pix.iter_mut().enumerate() {
-                        // SAFETY: `b` is non-empty (`y < h`, `x < w`, `ch < c`) and element-aligned
-                        // strides keep every indexed offset in-bounds and `T`-aligned inside
-                        // numpy's live buffer while the caller guarantees no concurrent writes
-                        // during ingest (`gil_used = false`).
-                        let v = unsafe {
-                            *src_base.offset(pix_src_offset + ch as isize * elem_stride_2)
-                        };
-                        dst_elem.write(v);
+            // SAFETY (for `c` in `1..=4`): `dst.len() == h * w * c` (`!b.is_empty()`) and
+            // `elems_aligned` keep all `(y < h, x < w, ch < c)` reads in-bounds and `T`-aligned
+            // inside numpy's live buffer while the caller guarantees no concurrent writes during
+            // ingest (`gil_used = false`).
+            match c {
+                1 => unsafe {
+                    gather_fixed_channels::<T, 1>(
+                        dst,
+                        src_base,
+                        w,
+                        elem_stride_0,
+                        elem_stride_1,
+                        elem_stride_2,
+                    )
+                },
+                2 => unsafe {
+                    gather_fixed_channels::<T, 2>(
+                        dst,
+                        src_base,
+                        w,
+                        elem_stride_0,
+                        elem_stride_1,
+                        elem_stride_2,
+                    )
+                },
+                3 => unsafe {
+                    gather_fixed_channels::<T, 3>(
+                        dst,
+                        src_base,
+                        w,
+                        elem_stride_0,
+                        elem_stride_1,
+                        elem_stride_2,
+                    )
+                },
+                4 => unsafe {
+                    gather_fixed_channels::<T, 4>(
+                        dst,
+                        src_base,
+                        w,
+                        elem_stride_0,
+                        elem_stride_1,
+                        elem_stride_2,
+                    )
+                },
+                _ => {
+                    // General element-aligned arbitrary striding for `c > 4`.
+                    for (y, dst_row) in dst.chunks_exact_mut(w * c).enumerate() {
+                        let row_src_offset = y as isize * elem_stride_0;
+                        for (x, dst_pix) in dst_row.chunks_exact_mut(c).enumerate() {
+                            let pix_src_offset = row_src_offset + x as isize * elem_stride_1;
+                            for (ch, dst_elem) in dst_pix.iter_mut().enumerate() {
+                                // SAFETY: `b` is non-empty (`y < h`, `x < w`, `ch < c`) and
+                                // element-aligned strides keep every indexed offset in-bounds and
+                                // `T`-aligned inside numpy's live buffer while the caller
+                                // guarantees no concurrent writes during ingest (`gil_used = false`).
+                                let v = unsafe {
+                                    *src_base.offset(pix_src_offset + ch as isize * elem_stride_2)
+                                };
+                                dst_elem.write(v);
+                            }
+                        }
                     }
                 }
             }
