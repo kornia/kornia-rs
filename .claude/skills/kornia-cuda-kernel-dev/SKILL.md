@@ -13,8 +13,9 @@ decisions: [#1135](https://github.com/kornia/kornia-rs/issues/1135).
 ## Policy
 
 - **cuda-oxide first (#1135 D1).** A new GPU op or a port is written in
-  cuda-oxide and keeps a tested NVRTC fallback, following the port steps in
-  `docs/cuda-oxide.md`. Model: `crates/kornia-imgproc/src/cuda/color/gray.rs`
+  cuda-oxide. A port keeps its NVRTC source as the fallback; a new op also
+  writes one. Both are tested by `<entry>_nvrtc_fallback_bit_exact`; port
+  steps in `docs/cuda-oxide.md`. Model: `crates/kornia-imgproc/src/cuda/color/gray.rs`
   (`GrayU8Kernel`).
 - **NVRTC is dropped once cuda-oxide is mature (#1135 N1).** The maturity
   criteria are in #1135 "Final milestone"; removal is maintainer-led, one
@@ -22,15 +23,16 @@ decisions: [#1135](https://github.com/kornia/kornia-rs/issues/1135).
 - NVRTC stays the only path for unported families; for the fusion engine
   (`crates/kornia-imgproc/src/cuda/fusion.rs`) and the kornia-tensor kernels
   (`crates/kornia-tensor/src/cuda.rs`, `crates/kornia-tensor/src/ops.rs`; why
-  in `docs/cuda-oxide.md`, #1135 D2); and for any kernel whose CPU twin uses
-  `mul_add`, f32 or u8 with f32 intermediates (bilateral, clahe): whether the
-  pinned cuda-oxide lowers it to a native FMA is unmeasured (#1135 E1), and
-  the FMA policy is D4.
+  in `docs/cuda-oxide.md`, #1135 D2). A port whose CPU twin (f32, or u8
+  with f32 intermediates such as bilateral and clahe) uses `mul_add` waits
+  until #1135 E1 shows the pinned cuda-oxide emits a native `fma`; it then
+  follows the `FMA_ALLOWED` step in `docs/cuda-oxide.md` (policy: D4).
 - Parity gate a contributor can run without a GPU: the opt-in GPU Sim
   workflow (`.github/workflows/gpu-sim.yml`, not in `ci-ok`). Every PTX entry needs a passing test
   whose name starts with the entry name and ends in `bit_exact`; the
   `_nvrtc_fallback_` test does not count for it. Timing needs real hardware:
-  `scripts/cuda-oxide/orin-test-bench.sh`.
+  `scripts/cuda-oxide/orin-test-bench.sh`, which `docs/cuda-oxide.md` still
+  names as the gate; it stays the timing gate.
 
 ## Contract: CPU == GPU
 
