@@ -10,8 +10,8 @@ pub use writer::*;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PlyError {
-    /// Failed to access the PLY file
-    #[error("Failed to access PLY file: {0}")]
+    /// Failed to read or write a PLY file
+    #[error("PLY I/O error: {0}")]
     Io(#[from] std::io::Error),
 
     /// Failed to deserialize PLY file
