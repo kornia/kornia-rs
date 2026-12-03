@@ -1421,8 +1421,9 @@ impl<T, const N: usize> Tensor<T, N> {
     /// * [`TensorError::InvalidLayout`] if the row-major path is taken and either layout
     ///   addresses elements outside its storage.
     /// * [`TensorError::ShapeOverflow`] if the logical element count overflows `usize`,
-    ///   or the row-major output's byte length cannot be reserved (`usize` overflow or
-    ///   `Vec`'s `isize::MAX` byte limit).
+    ///   or the row-major output cannot be reserved. `try_reserve_exact` reports both
+    ///   a byte-length overflow and an allocator failure, and `TryReserveError::kind`
+    ///   is still unstable, so both come back as `ShapeOverflow`.
     ///
     /// # Example
     ///
@@ -1490,11 +1491,12 @@ impl<T, const N: usize> Tensor<T, N> {
         self.check_layout()?;
         other.check_layout()?;
         let total = checked_numel(&self.shape)?;
-        // `with_capacity` panics when `total * size_of::<T>()` exceeds what `Vec` can
-        // reserve. A stride-0 axis can pass `check_layout` with a tiny buffer and a
-        // logical shape that large, so reject it as `ShapeOverflow` instead.
-        checked_len_bytes::<T, N>(&self.shape)?;
+        // `Vec::with_capacity` panics when the byte length overflows `usize` or
+        // exceeds `isize::MAX`. A stride-0 axis can pass `check_layout` with a tiny
+        // buffer and a logical shape that large, so reserve fallibly instead.
         let mut data = Vec::new();
+        // `TryReserveError::kind` is unstable (rust-lang/rust#48043), so an
+        // allocator failure cannot be told apart from a capacity overflow here.
         data.try_reserve_exact(total)
             .map_err(|_| TensorError::ShapeOverflow(self.shape.to_vec()))?;
         let (lhs, rhs) = (self.as_slice(), other.as_slice());
@@ -2584,8 +2586,7 @@ mod tests {
 
     #[test]
     fn element_wise_op_rejects_out_of_bounds_layout() -> Result<(), TensorError> {
-        // Strides [3, 1] over 4 elements reach offset 4. Main zipped the buffers
-        // and returned Ok([2, 4, 6, 8]); the logical walk has to reject it.
+        // Strides [3, 1] over 4 elements reach offset 4, past the buffer.
         let a = Tensor::<i32, 2>::from_shape_vec([2, 2], vec![1, 2, 3, 4])?;
         let mut b = Tensor::<i32, 2>::from_shape_vec([2, 2], vec![1, 2, 3, 4])?;
         b.strides = [3, 1];
@@ -2683,9 +2684,8 @@ mod tests {
 
     #[test]
     fn element_wise_op_keeps_broadcast_when_unit_axis_stride_differs() -> Result<(), TensorError> {
-        // CodeRabbit's shape: strides [0, 0] and [0, 1] differ only on the extent-1
-        // axis, and both address offset 0. The zip path returns one element instead
-        // of trying to allocate the logical shape.
+        // Strides [0, 0] and [0, 1] differ only on the extent-1 axis, so both
+        // address offset 0. The zip path returns one element.
         let n = usize::MAX / std::mem::size_of::<u64>() + 1;
         let mut lhs = Tensor::<u64, 2>::from_shape_vec([1, 1], vec![1])?;
         lhs.shape = [n, 1];
