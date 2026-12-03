@@ -523,40 +523,28 @@ blocking `cuMemcpyDtoHAsync` calls per frame were found.
 
 ## How to debug numerics
 
-The contract is **bitwise** equality with `cv::SIFT`, so a tolerance is never the
-answer — a mismatch is a bug to root-cause.
+CI holds both backends to OpenCV within tolerances, not bit for bit:
+`features/sift/opencv_fixture.rs` checks a pipeline's keypoints and descriptors
+against `cv2.SIFT` on the 96x72 crop in `tests/data/sift_opencv.bin`, which
+`crates/kornia-imgproc/benches/opencv_sift_fixtures.py` regenerates. The CPU
+(`features::sift::pipeline::tests::matches_opencv_within_tolerance`) and CUDA
+(`cuda::sift::plan::tests::matches_opencv_within_tolerance`, gpu-sim) pipelines
+run it. On aarch64 every keypoint matches within 2e-4 px and the descriptors
+within one quantisation level; the tolerances leave room for x86, where
+`magnitude` takes a real square root, and for float atomics in the CUDA
+descriptor kernel. A failure there is still a bug to root-cause.
 
-### Oracle harness
-
-Dumps of the reference's own internals live in the scratchpad and are selected by
-a colon-separated list:
-
-```bash
-ALL=$S/or_dog:$S/or_mh01:$S/or_tags:$S/or_tiny:$S/or_sat:\
-$S/or_flat:$S/or_noise:$S/or_checker:$S/or_grad:$S/or_frame2
-KORNIA_SIFT_ORACLE="$ALL" KORNIA_SIFT_HALREF=$S/halref.bin \
-  cargo test --release -p kornia-imgproc --features cuda --lib sift
-```
-
-Ten images, including adversarial ones (saturated, flat, pure noise,
-checkerboard, gradient, all with odd dimensions). Every bitwise test **skips
-silently** without `KORNIA_SIFT_ORACLE` — so a green run proves nothing unless
-the variable is set. Tests that must run unconditionally exist too; that
-distinction is deliberate.
+The bitwise oracle the kernels were developed against (dumps of OpenCV's own
+internals on Linux aarch64) is not in the repository and no test reads it.
 
 ### Debug knobs
 
 | variable | effect |
 |---|---|
-| `KORNIA_SIFT_ORACLE` | oracle dirs for the bitwise tests |
-| `KORNIA_SIFT_HALREF` | reference vectors for `exp`/`atan2`/`magnitude` |
 | `KORNIA_SIFT_STAGES=1` | per-stage timing |
-| `KORNIA_SIFT_ORIDBG=1` | print mismatching orientation cases |
-| `KORNIA_SIFT_ORIDUMP=layer,cc,rr` | dump one keypoint's 36 histogram bins |
 | `KORNIA_SIFT_DESC=exact` | the sequential, bit-exact descriptor kernel |
 | `KORNIA_SIFT_DESC_T=<n>` | descriptor block size; power of two in 32..1024, default 512 |
 | `KORNIA_SIFT_DESC_OSTRIDE=<n>` | descriptor output stride, for the padding sweep |
-| `KORNIA_SIFT_DUMP_SRC=<path>` | write generated NVRTC source to disk |
 
 The two `KORNIA_SIFT_DESC_*` sweep knobs are what produced the block-size and
 padding numbers above; they are read once and default to the tuned values, so
@@ -582,9 +570,9 @@ Two traps worth knowing before generating a reference:
 
 ### Cross-compilation
 
-Bit-exactness is an aarch64 property — off aarch64 the estimate instructions the
-reference backend composes do not exist, and `magnitude` falls back to a real
-square root. The scalar paths must still *compile*:
+Bit-exactness with OpenCV is an aarch64 property — off aarch64 the estimate
+instructions the reference backend composes do not exist, and `magnitude` falls
+back to a real square root. The scalar paths must still *compile*:
 
 ```bash
 cargo clippy -p kornia-imgproc --tests --target x86_64-unknown-linux-gnu -- -D warnings

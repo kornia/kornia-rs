@@ -61,7 +61,9 @@
 //!
 //! ## Where the default build steps outside that contract
 //!
-//! Scale space, detection and orientation are bit-exact as shipped. The
+//! Scale space, detection and orientation were bit-exact with the reference
+//! when developed; CI holds the pipeline to OpenCV within tolerances
+//! (`plan::tests::matches_opencv_within_tolerance`). The
 //! **descriptor is not**: the default kernel accumulates its histogram with
 //! shared-memory float atomics, so the summation order varies run to run and
 //! the last bits of a descriptor with it (an order of magnitude faster than the
@@ -291,8 +293,7 @@ mod tests {
         // differ by 1 ULP in this f64 intermediate. That difference is absorbed
         // when the sigma is narrowed into f32 kernel coefficients, which are the
         // actual contract — those are pinned bitwise in
-        // `kernels::tests::gaussian_kernel_matches_reference_bitwise` and
-        // verified end-to-end by the bit-exact pyramid test.
+        // `kernels::tests::gaussian_kernel_matches_reference_bitwise`.
         for (got, want) in sig.iter().zip(expected.iter()) {
             assert!((got - want).abs() < 1e-9, "got {got}, want {want}");
         }

@@ -1,0 +1,167 @@
+//! OpenCV's SIFT on a small crop, and the check the CPU and CUDA pipelines are
+//! held to against it.
+//!
+//! `tests/data/sift_opencv.bin` is written by `benches/opencv_sift_fixtures.py`:
+//! `cv2.SIFT_create().detectAndCompute` with its defaults on a 96x72 crop of
+//! `mh01_frame1.png`, which the file also stores. The comparison uses
+//! tolerances, not bit equality: OpenCV's own keypoints move by a few ULP
+//! between builds and platforms (compiler contraction, math backends), and off
+//! aarch64 `magnitude` takes a real square root where OpenCV's aarch64 build
+//! uses estimate instructions.
+
+use super::{SiftKeypoint, DESCR_LEN};
+
+/// A keypoint matches when its octave and layer equal the reference's and its
+/// position and angle are this close. On aarch64 the pipeline is within
+/// 2e-4 px and 2e-4 degrees of OpenCV 5.1.
+const POS_TOL_PX: f32 = 0.01;
+const ANGLE_TOL_DEG: f32 = 0.1;
+/// Relative size and response error allowed on a matched keypoint (measured:
+/// below 4e-5).
+const SCALAR_REL_TOL: f32 = 1e-3;
+/// L2 distance between matched descriptors, relative to the reference's norm.
+/// One quantisation level on one bin is about 2e-3; on aarch64 three of the
+/// 106 descriptors differ by that much and the rest are equal.
+const DESC_REL_TOL: f32 = 0.02;
+/// Reference keypoints allowed to go unmatched, and the most the keypoint count
+/// may differ from the reference's 106. On aarch64 both are 0; raising the
+/// contrast threshold from 0.04 to 0.045 loses 3 keypoints.
+const MAX_UNMATCHED: usize = 2;
+const MAX_COUNT_DIFF: usize = 2;
+
+/// The crop and OpenCV's keypoints and descriptors for it.
+pub(crate) struct OpencvSift {
+    pub w: usize,
+    pub h: usize,
+    /// The crop's 8-bit values as `f32`, the input the pipelines take.
+    pub image: Vec<f32>,
+    pub keypoints: Vec<SiftKeypoint>,
+    /// Row-major `keypoints.len() * DESCR_LEN`.
+    pub descriptors: Vec<f32>,
+}
+
+/// Reads `tests/data/sift_opencv.bin`.
+pub(crate) fn load() -> OpencvSift {
+    let path = crate::test_fixtures::data_dir().join("sift_opencv.bin");
+    let b = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    let f32_at = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+
+    let (w, h) = (u32_at(0), u32_at(4));
+    let image = b[8..8 + w * h].iter().map(|&v| v as f32).collect();
+    let mut o = 8 + w * h;
+    let n = u32_at(o);
+    o += 4;
+    let keypoints = (0..n)
+        .map(|i| {
+            let r = o + i * 24;
+            SiftKeypoint {
+                x: f32_at(r),
+                y: f32_at(r + 4),
+                size: f32_at(r + 8),
+                angle: f32_at(r + 12),
+                response: f32_at(r + 16),
+                octave: i32::from_le_bytes(b[r + 20..r + 24].try_into().unwrap()),
+            }
+        })
+        .collect();
+    o += n * 24;
+    let descriptors = (0..n * DESCR_LEN).map(|i| f32_at(o + 4 * i)).collect();
+    assert_eq!(
+        o + n * DESCR_LEN * 4,
+        b.len(),
+        "{}: trailing bytes",
+        path.display()
+    );
+    OpencvSift {
+        w,
+        h,
+        image,
+        keypoints,
+        descriptors,
+    }
+}
+
+fn angle_diff(a: f32, b: f32) -> f32 {
+    let d = (a - b).abs() % 360.0;
+    d.min(360.0 - d)
+}
+
+/// Asserts that `got` (keypoints and their row-major descriptors) reproduces
+/// `want` within the tolerances above.
+pub(crate) fn assert_close(got: &[SiftKeypoint], got_desc: &[f32], want: &OpencvSift, label: &str) {
+    assert_eq!(
+        got_desc.len(),
+        got.len() * DESCR_LEN,
+        "{label}: descriptor rows"
+    );
+    let n_ref = want.keypoints.len();
+    assert!(
+        got.len().abs_diff(n_ref) <= MAX_COUNT_DIFF,
+        "{label}: {} keypoints against OpenCV's {n_ref}",
+        got.len()
+    );
+
+    let mut used = vec![false; got.len()];
+    let (mut matched, mut worst_desc) = (0usize, 0.0f32);
+    for (i, r) in want.keypoints.iter().enumerate() {
+        // Octave and layer; the packed sub-layer offset above them moves with
+        // the refinement's last bits.
+        let candidate = got
+            .iter()
+            .enumerate()
+            .filter(|(j, g)| {
+                !used[*j]
+                    && (g.octave & 0xffff) == (r.octave & 0xffff)
+                    && (g.x - r.x).hypot(g.y - r.y) <= POS_TOL_PX
+                    && angle_diff(g.angle, r.angle) <= ANGLE_TOL_DEG
+            })
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.x - r.x).hypot(a.y - r.y);
+                let db = (b.x - r.x).hypot(b.y - r.y);
+                da.total_cmp(&db)
+            });
+        let Some((j, g)) = candidate else {
+            continue;
+        };
+        used[j] = true;
+        matched += 1;
+
+        let rel = |a: f32, b: f32| (a - b).abs() / b.abs();
+        assert!(
+            rel(g.size, r.size) <= SCALAR_REL_TOL,
+            "{label}: keypoint {i} size {} against {}",
+            g.size,
+            r.size
+        );
+        assert!(
+            rel(g.response, r.response) <= SCALAR_REL_TOL,
+            "{label}: keypoint {i} response {} against {}",
+            g.response,
+            r.response
+        );
+        let gd = &got_desc[j * DESCR_LEN..(j + 1) * DESCR_LEN];
+        let rd = &want.descriptors[i * DESCR_LEN..(i + 1) * DESCR_LEN];
+        let dist = gd
+            .iter()
+            .zip(rd)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            .sqrt();
+        let norm = rd.iter().map(|a| a * a).sum::<f32>().sqrt();
+        let desc_rel = dist / norm;
+        assert!(
+            desc_rel <= DESC_REL_TOL,
+            "{label}: keypoint {i} descriptor is {desc_rel} (relative L2) from OpenCV's"
+        );
+        worst_desc = worst_desc.max(desc_rel);
+    }
+    eprintln!(
+        "  {label}: {} keypoints, {matched} of OpenCV's {n_ref} matched, worst descriptor {worst_desc:.1e}",
+        got.len()
+    );
+    assert!(
+        n_ref - matched <= MAX_UNMATCHED,
+        "{label}: only {matched} of OpenCV's {n_ref} keypoints matched"
+    );
+}
