@@ -92,9 +92,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `read_ply` skips unknown scalar properties, so OpenSplat's `f_dc_*` colors are
 not decoded; for a binary OpenSplat file, use `read_ply_binary` with
-`PlyType::OpenSplat`. An ASCII or differently laid-out file must be converted
-first. `read_ply_binary` reads fixed records until EOF, so its file must not
-contain elements after `vertex`.
+`PlyType::OpenSplat`. `read_ply_binary` supports only those fixed layouts;
+for an ASCII or differently laid-out file, use `read_ply`. It reads fixed
+records until EOF, so its file must not contain elements after `vertex`.
 
 ## 🧩 Modules
 

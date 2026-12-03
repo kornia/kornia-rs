@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{BufRead, ErrorKind, Read, Seek};
 use std::path::Path;
 
@@ -17,6 +18,11 @@ const MAX_HEADER_LINE: usize = 4096;
 /// Largest ASCII vertex row. Wider than the binary record cap so a row with
 /// many `double` properties still fits.
 const MAX_ASCII_ROW: usize = 64 * 1024;
+
+/// Largest number of vertex properties. A one-byte property plus a separator
+/// cannot put more than this many tokens in one ASCII row; binary records are
+/// bounded more tightly by [`MAX_VERTEX_BYTES`].
+const MAX_VERTEX_PROPERTIES: usize = MAX_ASCII_ROW / 2;
 
 /// PLY scalar types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +249,7 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
     let mut format = None;
     let mut vertex_count = None;
     let mut properties: Vec<Property> = Vec::new();
+    let mut property_names: HashSet<String> = HashSet::new();
     let mut vertex_bytes = 0usize;
     let mut current_element: Option<String> = None;
     let mut elements_seen = 0usize;
@@ -366,14 +373,21 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
                     }
                     continue;
                 }
+                if properties.len() >= MAX_VERTEX_PROPERTIES {
+                    return Err(PlyError::MalformedHeader("too many vertex properties"));
+                }
                 let ty = ScalarType::from_name(type_or_list)
                     .ok_or_else(|| PlyError::UnsupportedType(type_or_list.to_owned()))?;
                 let name = tokens
                     .next()
                     .ok_or(PlyError::MalformedHeader("malformed property line"))?;
-                if tokens.next().is_some()
-                    || properties.iter().any(|property| property.name == name)
-                {
+                if tokens.next().is_some() {
+                    return Err(PlyError::MalformedHeader(
+                        "duplicate or trailing vertex property",
+                    ));
+                }
+                let name = name.to_owned();
+                if !property_names.insert(name.clone()) {
                     return Err(PlyError::MalformedHeader(
                         "duplicate or trailing vertex property",
                     ));
@@ -389,7 +403,7 @@ fn read_header(reader: &mut impl BufRead) -> Result<Header, PlyError> {
                     ));
                 }
                 properties.push(Property {
-                    name: name.to_owned(),
+                    name,
                     ty,
                     offset: vertex_bytes - ty.size(),
                 });
@@ -434,13 +448,13 @@ fn initial_capacity(vertex_count: usize) -> usize {
     vertex_count.min(INITIAL_CAPACITY)
 }
 
-/// Read exactly `header.vertex_count` binary records.
 /// Initial capacity for a binary attribute, bounded by the records that fit.
 fn binary_capacity(vertex_count: usize, vertex_bytes: usize, remaining: usize) -> usize {
     let records_available = remaining / vertex_bytes.max(1);
     initial_capacity(vertex_count.min(records_available))
 }
 
+/// Read exactly `header.vertex_count` binary records.
 fn read_binary_vertices(
     reader: &mut impl Read,
     header: &Header,
@@ -555,7 +569,8 @@ fn read_ascii_vertices(
 /// `0..=255`, so float color properties are expected in that range. This
 /// function does not decode OpenSplat's `f_dc_*` color properties; for a
 /// binary OpenSplat file, use [`read_ply_binary`] with [`PlyType::OpenSplat`].
-/// Other layouts must be converted first. `read_ply_binary` reads fixed
+/// `read_ply_binary` supports only the fixed OpenSplat and XYZRgbNormals
+/// layouts; convert other layouts with this function first. It reads fixed
 /// records until EOF, so it expects a body with no elements after `vertex`.
 ///
 /// Coordinates and normals are returned in the file's own coordinate
@@ -1206,6 +1221,28 @@ mod tests {
                 Err(PlyError::MalformedHeader(
                     "duplicate or trailing vertex property"
                 ))
+            ),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_rejects_too_many_vertex_properties() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("too_many_properties.ply");
+        let mut header = String::from("ply\nformat ascii 1.0\nelement vertex 0\n");
+        for index in 0..=MAX_VERTEX_PROPERTIES {
+            header.push_str(&format!("property char p{index}\n"));
+        }
+        header.push_str("end_header\n");
+        std::fs::write(&path, header)?;
+
+        let result = read_ply(&path);
+        assert!(
+            matches!(
+                result,
+                Err(PlyError::MalformedHeader("too many vertex properties"))
             ),
             "got {result:?}"
         );
