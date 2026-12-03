@@ -2,7 +2,8 @@
 //!
 //! Both detectors are configured identically:
 //!   - Tag family: Tag36H11 with 2 bits corrected
-//!   - Decimation: 2× (C: `set_decimation(2.0)`, kornia: default `downscale_factor=2`)
+//!   - Decimation: 2× (C: `set_decimation(2.0)`, kornia: default `downscale_factor=2`), except
+//!     1× on the 30×30 `apriltag.png`, which neither detector finds after decimation
 //!   - quad_sigma / Gaussian blur: 0 (default for both)
 //!   - refine_edges: enabled (default for both)
 //!
@@ -37,6 +38,9 @@ use kornia_image::{Image, ImageSize};
 /// ≤0.6 px, so a 1.0 px tolerance comfortably covers real FP precision differences.
 const CORNER_TOLERANCE: f32 = 1.0;
 
+/// Number of codes in Tag36H11, one image each in `apriltag-imgs/tag36h11`.
+const TAG36H11_CODES: usize = 587;
+
 /// The 8 valid corner permutations (4 CW-rotation starts × 2 winding directions).
 /// Entry `CORNER_PERMS[p][c_i]` gives the kornia corner index that corresponds to C corner `c_i`
 /// under permutation `p`.
@@ -66,27 +70,28 @@ fn load_gray(path: &PathBuf) -> (Vec<u8>, usize, usize) {
     (img.into_raw(), w, h)
 }
 
-/// Build a C `apriltag` detector configured to match kornia defaults.
-fn build_c_detector() -> apriltag::Detector {
+/// Build a C `apriltag` detector configured to match kornia defaults, decimating by
+/// `decimation` (kornia's `downscale_factor`; its default is 2).
+fn build_c_detector(decimation: usize) -> apriltag::Detector {
     let mut det = DetectorBuilder::new()
         .add_family_bits(apriltag::Family::tag_36h11(), 2)
         .build()
         .unwrap();
-    // Match kornia's default downscale_factor = 2
-    det.set_decimation(2.0);
+    det.set_decimation(decimation as f32);
     // quad_sigma stays at 0 (default) — no set_sigma() call
     det
 }
 
-/// Build a kornia `AprilTagDecoder` for the given image dimensions.
-fn build_kornia_detector(width: usize, height: usize) -> AprilTagDecoder {
+/// Build a kornia `AprilTagDecoder` for the given image dimensions and `downscale_factor`.
+fn build_kornia_detector(width: usize, height: usize, downscale_factor: usize) -> AprilTagDecoder {
     let mut config = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11]).unwrap();
     // Pin the classic 0.5 midpoint split so this test measures algorithmic parity
     // with the reference C AprilTag (which uses `min + (max - min) / 2`). The
     // library default (0.33) intentionally biases toward white for small/glary
     // tags and is exercised separately, not against the C corners here.
     config.threshold_split = 0.5;
-    // downscale_factor = 2 and refine_edges = true by default
+    config.downscale_factor = downscale_factor;
+    // refine_edges = true by default
     AprilTagDecoder::new(config, ImageSize { width, height }).unwrap()
 }
 
@@ -282,8 +287,8 @@ fn test_parity_tag36h11_apriltags_jpg() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/apriltags_tag36h11.jpg");
 
     let (gray, w, h) = load_gray(&path);
-    let mut c_det = build_c_detector();
-    let mut k_det = build_kornia_detector(w, h);
+    let mut c_det = build_c_detector(2);
+    let mut k_det = build_kornia_detector(w, h, 2);
 
     let (c_count, k_count, max_delta) = check_image(
         "apriltags_tag36h11.jpg",
@@ -327,15 +332,15 @@ fn test_parity_tag36h11_apriltags_jpg() {
 
 /// Parity check on `apriltag.png` — a 30×30 single-tag image.
 ///
-/// With decimation=2 the internal processing runs on a 15×15 image, which is tiny.
-/// Neither detector may detect the tag; if C detects it, kornia must too.
+/// Run without decimation: at 2× the 15×15 working image is too small and neither
+/// detector finds the tag, so the comparison would check nothing.
 #[test]
 fn test_parity_tag36h11_apriltag_png() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/apriltag.png");
 
     let (gray, w, h) = load_gray(&path);
-    let mut c_det = build_c_detector();
-    let mut k_det = build_kornia_detector(w, h);
+    let mut c_det = build_c_detector(1);
+    let mut k_det = build_kornia_detector(w, h, 1);
 
     let (c_count, k_count, max_delta) = check_image(
         "apriltag.png",
@@ -348,11 +353,13 @@ fn test_parity_tag36h11_apriltag_png() {
     );
 
     println!(
-        "apriltag.png summary: C={} kornia={} max_corner_delta={:.3} px \
-         (small image; zero detections acceptable with decimation=2)",
+        "apriltag.png summary: C={} kornia={} max_corner_delta={:.3} px",
         c_count, k_count, max_delta
     );
-    // No mandatory detection assertion — the image may be too small after decimation.
+    assert_eq!(
+        c_count, 1,
+        "C detector must find the one tag in apriltag.png"
+    );
 }
 
 /// Parity check on all `tag36_11_*.png` images in the apriltag-imgs submodule.
@@ -365,6 +372,12 @@ fn test_parity_tag36h11_submodule_images() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/apriltag-imgs/tag36h11");
 
     if !tag_dir.exists() {
+        // CI (GitHub Actions sets `CI=true`) checks out the submodule, so there a
+        // missing dir fails.
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "{tag_dir:?} not found; CI must check out the apriltag-imgs submodule"
+        );
         println!(
             "Submodule directory not found at {:?}; skipping.\n\
              Run `git submodule update --init` to populate.",
@@ -377,8 +390,8 @@ fn test_parity_tag36h11_submodule_images() {
     const W: usize = 60;
     const H: usize = 60;
 
-    let mut c_det = build_c_detector();
-    let mut k_det = build_kornia_detector(W, H);
+    let mut c_det = build_c_detector(2);
+    let mut k_det = build_kornia_detector(W, H, 2);
 
     let mut entries: Vec<_> = std::fs::read_dir(&tag_dir)
         .unwrap()
@@ -417,6 +430,8 @@ fn test_parity_tag36h11_submodule_images() {
             &mut k_det,
             CORNER_TOLERANCE,
         );
+        // Each image holds one tag: an image where C finds none compares nothing.
+        assert_eq!(c_count, 1, "C detections in {file_name_str}");
 
         total_c += c_count;
         total_k += k_count;
@@ -431,9 +446,9 @@ fn test_parity_tag36h11_submodule_images() {
         images_tested, total_c, total_k, max_delta_global
     );
 
-    assert!(
-        images_tested > 0,
-        "No tag36_11_*.png files found in {:?}",
-        tag_dir
+    // One image per Tag36H11 code (and the loop asserts one C detection in each).
+    assert_eq!(
+        images_tested, TAG36H11_CODES,
+        "tag36_11_*.png images in {tag_dir:?}"
     );
 }

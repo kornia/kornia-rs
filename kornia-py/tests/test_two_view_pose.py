@@ -79,8 +79,8 @@ def mh01_matches():
         max_ratio=0.75,
         cross_check=True,
     )
-    if len(matches) < 15:
-        pytest.skip(f"too few ORB matches on MH01: {len(matches)} (need ≥ 15)")
+    # A skip here would turn an ORB or matcher regression into five skipped tests.
+    assert len(matches) >= 15, f"too few ORB matches on MH01: {len(matches)} (need ≥ 15)"
 
     pts1 = np.ascontiguousarray(feat1.keypoints_xy[matches[:, 0]], dtype=np.float64)
     pts2 = np.ascontiguousarray(feat2.keypoints_xy[matches[:, 1]], dtype=np.float64)

@@ -1570,12 +1570,11 @@ fn try_bootstrap_pair(
                 &pb,
                 idcam,
                 &tvote,
-            ) {
-                if let Some(p) = pts.first() {
-                    if p.position.z > 0.0 && pb.transform_point(&p.position).z > 0.0 {
-                        cnt += 1;
-                    }
-                }
+            ) && let Some(p) = pts.first()
+                && p.position.z > 0.0
+                && pb.transform_point(&p.position).z > 0.0
+            {
+                cnt += 1;
             }
         }
         if cnt > best.0 {
@@ -1774,10 +1773,9 @@ fn triangulate_new(
             &poses[cb].unwrap(),
             idcam,
             tcfg,
-        ) {
-            if pts.len() == 1 {
-                point3d.insert(ti, pts[0].position);
-            }
+        ) && pts.len() == 1
+        {
+            point3d.insert(ti, pts[0].position);
         }
     }
 }
@@ -1832,10 +1830,9 @@ fn tag_scale(
         };
         if let Ok(pts) =
             triangulate_matched_points(&[na], &[nb], &poses_w2c[ca], &poses_w2c[cb], idcam, tcfg)
+            && pts.len() == 1
         {
-            if pts.len() == 1 {
-                world[k] = Some(pts[0].position);
-            }
+            world[k] = Some(pts[0].position);
         }
     }
     // Aruco winding (TL,TR,BR,BL): all four edges are one tag side. Average the available edges.

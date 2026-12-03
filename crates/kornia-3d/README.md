@@ -12,9 +12,9 @@
 
 ## 🔑 Key Features
 
-*   **Point Cloud I/O:** Read and write support for standard 3D formats (e.g., PLY, PCD, XYZ).
+*   **Point Cloud I/O:** PLY read/write and PCD read support.
 *   **Geometric Transforms:** Apply rigid body transformations (rotation + translation) to point clouds.
-*   **Rigid Poses:** `pose::Pose3d` is a world-to-camera `(R, t)`. `Pose3d::rotation_defect` reports how far a composed rotation has drifted off SO(3), and `Pose3d::orthonormalized` projects it back through its renormalised quaternion; `Pose3d::inverse` assumes a rigid pose, and `Pose3d::camera_centre` returns the camera position in the world frame.
+*   **Rigid Poses:** `pose::Pose3d` is a world-to-camera `(R, t)`. `Pose3d::rotation_defect` reports how far a composed rotation has drifted off SO(3), and `Pose3d::orthonormalized` projects it back to the nearest proper rotation; `Pose3d::inverse` assumes a rigid pose, `Pose3d::camera_centre` returns the camera position in the world frame, and `Pose3d` converts to and from `Mat4F64` (`from_matrix`/`to_matrix`/`From`) and `SE3F64` (`From<SE3F64>`/`to_se3`).
 *   **Lie Algebra Integration:** Built on `kornia-algebra` for robust SE(3) and SO(3) manipulations.
 *   **Registration:** Algorithms like Iterative Closest Point (ICP) for aligning point clouds.
 *   **Fundamental RANSAC:** Seven-point minimal hypotheses (every real solution that satisfies the oriented epipolar constraint on its sample, as in DEGENSAC), with eight-point inlier refinement. `pose::fundamental_7point` exposes the minimal solver; `ransac::estimators::Fundamental8PointEstimator` and `pose::ransac_fundamental_8point` retain the original sampling path for comparisons. The two-view builder also accepts `Fundamental7ptSolver`; its existing `Fundamental8ptSolver` default is preserved.
@@ -27,6 +27,7 @@
 *   **Camera Models:** `camera::Fisheye624Camera` is Aria's radial-tangential thin-prism fisheye (projectaria-tools `FISHEYE624`), also as `Camera::Fisheye624`.
 *   **Triangulation:** `pose::triangulate_matched_points_two_cameras` triangulates pairs seen by two different camera models, with optional per-pair reprojection thresholds per view.
 *   **Depth Images:** `depth::DepthImage` (a `u16` / `f32` depth image with its `meter`, units per metre) with `to_pointcloud`, which unprojects it into a point cloud, and `register` / `register_into`, which reproject it into a second pinhole camera with a z-buffer and an optional splat. CUDA twins (`depth::CudaDepthProjector`, feature `cuda`) give identical results on device-resident depth images.
+*   **TSDF fusion:** `tsdf::TsdfVolume` is a block-hashed truncated signed distance field (8³ blocks) that fuses several pinhole depth cameras (`u16` or `f32` depth, optional colour) in one step, with a scalar kernel and a `Simd` kernel (blocks in parallel inside a rayon pool, NEON per block on aarch64) that store identical bits. It raycasts depth, vertex, normal and colour maps of a pinhole view (also into the RGB-D ICP's `registration::RgbdPyramid`) and extracts marching-cubes meshes (`mesh::TriangleMesh`), in full or incrementally (changed blocks and their neighbours, every block after a `MeshParams` change). A warmed step or raycast allocates nothing while the volume and workspace capacity cover it (`TsdfVolume::reserve`, `TsdfWorkspace::reserve`). A warmed `update_mesh_cache` also needs the cache's capacity (`BlockMeshCache::with_capacity`; compaction moves rows in place); `extract_mesh_into` and `BlockMeshCache::write_into` need the output mesh's capacity.
 *   **Voxel Grids and Outlier Filters:** `voxel::VoxelGrid` is a sparse hash voxel grid with 6/18/26-neighbour iteration; `voxel::VoxelView` groups a cloud by voxel without copying it and reduces it to one point per voxel (`first` / `nearest` as a zero-copy `pointcloud::PointCloudView`, `centroids` as a new cloud) in a deterministic key order, `voxel::voxel_downsample` is the one-call owned form; `voxel::remove_sparse_voxels` drops points in voxels with few occupied neighbours. `PointCloud::select` gives a `PointCloudView` of the points at given indices. `pointcloud::filter` has radius and statistical outlier removal, which drop non-finite points (as PCL does), with a reusable `OutlierFilter` scratch for repeated calls. With the `cuda` feature, `voxel::CudaVoxelFilter` downsamples and counts voxel neighbours on the device with results identical to the CPU, in the same order; it needs a GPU of compute capability 7.0 (sm_70) or newer and reports `VoxelError::UnsupportedComputeCapability` on older ones, where the host `VoxelDownsampler` is the fallback.
 
 ### Affine cameras
@@ -68,7 +69,8 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kornia-3d = "0.1.0"
+# Use the git revision until a release includes read_ply and write_ply_*.
+kornia-3d = { git = "https://github.com/kornia/kornia-rs", package = "kornia-3d" }
 ```
 
 ## 🛠️ Usage
@@ -76,37 +78,59 @@ kornia-3d = "0.1.0"
 ### Reading a Point Cloud
 
 ```rust
-use kornia_3d::io::ply::{read_ply_binary, PlyType};
+use kornia_3d::io::ply::read_ply;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Load point cloud
-    // This expects a PLY file in the specified binary format
-    let pc = read_ply_binary("tests/data/box_stack.ply", PlyType::XYZRgbNormals);
-
-    match pc {
-        Ok(pc) => {
-             println!("Loaded {} points", pc.len());
-             if let Some(p) = pc.points().first() {
-                 println!("First point: {:?}", p);
-             }
-        }
-        Err(e) => println!("Could not load point cloud: {}", e),
+    // The vertex layout is read from the header: ASCII or binary
+    // little-endian, with optional colors and normals.
+    let pc = read_ply("cloud.ply")?;
+    println!("Loaded {} points", pc.len());
+    if let Some(p) = pc.points().first() {
+        println!("First point: {:?}", p);
     }
-
     Ok(())
 }
 ```
+
+`read_ply` skips unknown scalar properties, so OpenSplat's `f_dc_*` colors are
+not decoded; for a binary OpenSplat file, use `read_ply_binary` with
+`PlyType::OpenSplat`. `read_ply_binary` supports only those fixed layouts;
+for an ASCII or differently laid-out file, use `read_ply`. It reads fixed
+records until EOF, so its file must not contain elements after `vertex`.
+
+### Writing a Point Cloud
+
+```rust
+use kornia_3d::io::ply::write_ply_binary;
+use kornia_3d::pointcloud::PointCloud;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cloud = PointCloud::new(
+        vec![[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]],
+        Some(vec![[255, 0, 0], [0, 255, 0]]),
+        Some(vec![[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]),
+    );
+    write_ply_binary("cloud.ply", &cloud)?;
+    Ok(())
+}
+```
+
+Use `write_ply_ascii` for a text file. Colors and normals are optional; the
+header declares only the properties present. Coordinates and normals are
+written as `f32`, colors as `u8`.
 
 ## 🧩 Modules
 
 *   **`io`**: Input/Output for 3D file formats.
 *   **`linalg`**: Linear algebra utilities.
+*   **`mesh`**: Indexed triangle meshes (`mesh::TriangleMesh`), written as binary PLY by `io::ply::write_ply_mesh`.
 *   **`ops`**: Operations on 3D data processing.
 *   **`pointcloud`**: Point cloud data structures and operations.
 *   **`pnp`**: Perspective-n-Point solvers.
 *   **`pose`**: Pose estimation algorithms.
 *   **`registration`**: Point cloud alignment (ICP).
 *   **`transforms`**: Geometric transformations for 3D points.
+*   **`tsdf`**: TSDF volumes, multi-camera depth integration, raycasting and marching cubes.
 
 ## 💡 Related Examples
 

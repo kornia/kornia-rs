@@ -427,7 +427,7 @@ mod tests {
             // 4x4 generator [[Omega + sigma*I, upsilon], [0, 0]], row-major in f64.
             let (wx, wy, wz) = (w[0] as f64, w[1] as f64, w[2] as f64);
             let s = sig as f64;
-            let gen = [
+            let generator = [
                 [s, -wz, wy, u[0] as f64],
                 [wz, s, -wx, u[1] as f64],
                 [-wy, wx, s, u[2] as f64],
@@ -445,7 +445,7 @@ mod tests {
                 for i in 0..4 {
                     for j in 0..4 {
                         let mut v = 0.0;
-                        for (m, gm) in gen.iter().enumerate() {
+                        for (m, gm) in generator.iter().enumerate() {
                             v += term[i][m] * gm[j];
                         }
                         next[i][j] = v / k as f64;

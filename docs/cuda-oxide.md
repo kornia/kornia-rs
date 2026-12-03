@@ -28,7 +28,7 @@ without the toolchain.
 
 | Path | Role |
 |---|---|
-| `crates/kornia-oxide-kernels/device/src/<family>.rs` | Kernel source, one module per family (`color`, `resize`, ...). Own `[workspace]`, pinned nightly, manifest shipped as `Cargo.toml.in` so `cargo package` keeps the directory. |
+| `crates/kornia-oxide-kernels/device/src/<family>.rs` | Kernel source, one module per family (`color`, `resize`, ...). Own `[workspace]`, pinned toolchain, manifest shipped as `Cargo.toml.in` so `cargo package` keeps the directory. |
 | `crates/kornia-oxide-kernels/examples/build_ptx.rs` | Builds `device/` with cuda-oxide, gates the PTX and writes the stamped `kernels.ptx` (gitignored; the published crate ships it). |
 | `crates/kornia-oxide-kernels/build.rs` | Scans `device/src` for `#[kernel]` items; with `ptx`, checks the stamp of `kernels.ptx` against `device/` and gates it. Writes `$OUT_DIR/kernels.ptx` + `$OUT_DIR/entries.rs`. Needs no toolchain. |
 | `crates/kornia-oxide-kernels/src/lib.rs` | `PTX`, `IS_STUB`, `ENTRIES` and `entry::<NAME>` (the PTX entry name). |
@@ -42,14 +42,15 @@ without the toolchain.
 ## How it builds
 
 - `examples/build_ptx.rs` (kernel authors, CI, the release):
-  1. checks the toolchain: the pinned nightly via rustup, the backend `.so`
-     and its `.backend` stamp (`<rev> <nightly>`, written by the install
+  1. checks the toolchain: the pinned toolchain via rustup, the backend `.so`
+     and its `.backend` stamp (`<rev> <toolchain>`, written by the install
      script) against `device/`'s pins;
   2. stages `device/` under `target/kornia-oxide-kernels/` (as `Cargo.toml`;
      `device/` itself never holds one, or `cargo package` would drop it) and
-     runs `cargo build --release --locked` there under the pinned nightly and
-     the backend, with the caller's `CARGO_*`/`RUSTC*`/`RUSTFLAGS` removed (home,
-     jobs and network settings kept);
+     runs `cargo build --release --locked` there under the pinned toolchain
+     (`RUSTC_BOOTSTRAP=1` for `-Z codegen-backend`) and the backend, with the
+     caller's `CARGO_*`/`RUSTC*`/`RUSTFLAGS` removed (home, jobs and network
+     settings kept);
   3. gates the PTX (below) and writes `crates/kornia-oxide-kernels/kernels.ptx`,
      whose first line is a stamp: an FNV-1a hash of `device/src`,
      `Cargo.toml.in`, `Cargo.lock`, `rust-toolchain.toml`, `sm_75` and the
@@ -94,17 +95,18 @@ covers it in the plain (non-CUDA) test suite.
 `scripts/cuda-oxide/install-toolchain.sh [PREFIX]` installs everything into
 `PREFIX` (default `~/.cargo/cuda-oxide`) and writes `PREFIX/env.sh`; source it
 before cargo when `PREFIX` is not the default. A backend already in `PREFIX` at
-the right rev is reused, so CI caches `PREFIX`; the nightly goes to rustup's
+the right rev is reused, so CI caches `PREFIX`; the toolchain goes to rustup's
 `RUSTUP_HOME`. It needs rustup; the backend archive is pinned and
 sha256-checked. What it installs:
 
-1. the nightly pinned in `device/rust-toolchain.toml`
-   (`nightly-2026-10-11`, with `rust-src`, `rustc-dev`, `llvm-tools`). The
-   backend runs the nightly's own `llc`/`opt` (LLVM 23), so no system LLVM;
+1. the toolchain pinned in `device/rust-toolchain.toml` (stable `1.99.1`,
+   the one cuda-oxide v0.5.0 pins, run with `RUSTC_BOOTSTRAP=1`; with
+   `rust-src`, `rustc-dev`, `llvm-tools`). The backend runs that
+   toolchain's own `llc`/`opt` (LLVM 23), so no system LLVM;
 2. the codegen backend `librustc_codegen_cuda.so`, built at the rev pinned in
-   `device/Cargo.toml.in` (NVIDIA/cuda-rust `6d47ae4`; the script pins
-   the archive's sha256 too). `build_ptx` refuses a backend whose `.backend`
-   stamp names another rev or nightly.
+   `device/Cargo.toml.in` (NVIDIA/cuda-rust `cuda-oxide/v0.5.0`, `32b93c1`;
+   the script pins the archive's sha256 too). `build_ptx` refuses a backend
+   whose `.backend` stamp names another rev or toolchain.
 
 The kernel crate is **device-only**: it depends on `cuda-device` and on
 `cuda-macros` with `default-features = false`, so `#[kernel]` emits no host
@@ -121,7 +123,7 @@ it) and the gate still rejects any `fma`.
 ### Compile-checking `cuda` without the toolchain
 
 To run `cargo check`/`clippy` with `--features cuda` on a machine without the
-nightly toolchain, point `KORNIA_OXIDE_PTX` at a placeholder: the stamp that
+pinned toolchain, point `KORNIA_OXIDE_PTX` at a placeholder: the stamp that
 `build.rs` reports as expected, then one `ret`-only entry per `#[kernel]`.
 **Compile and lint only**: on a GPU these kernels do nothing, so never run
 tests or benches with it. Regenerate it after any change under `device/`.

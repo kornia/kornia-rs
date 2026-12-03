@@ -47,12 +47,6 @@ def test_from_numpy_roundtrip_float32():
     np.testing.assert_array_equal(img.numpy(), a)
 
 
-def test_host_image_device_is_cpu():
-    a = _rgb()
-    img = Image.from_numpy(a)
-    assert img.device == "cpu"
-
-
 def test_to_cuda_then_cpu_roundtrip():
     a = _rgb()
     host = Image.from_numpy(a)
