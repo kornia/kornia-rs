@@ -1226,72 +1226,60 @@ fn test_cheirality_ambiguity_guard_permissive_default() {
         .expect("default 0.7 ambiguity threshold must accept well-conditioned motion");
 }
 
-/// With the threshold driven to 0.0, ANY runner-up candidate (even a
-/// single borderline triangulated point) trips the guard. Used to
-/// confirm the error path is reachable and the reported counts are sane.
-/// On clean synthetic data the runner-up is usually 0, so we force the
-/// degenerate case via a fronto-parallel plane + tiny translation —
-/// the classic two-E-candidates-both-pass configuration.
+/// Forward motion towards a dominant plane is the textbook pose ambiguity:
+/// two decompositions of its homography put nearly every plane point in front
+/// of both cameras. 40 points on a tilted plane plus 6 off it: the off-plane
+/// points let the 8-point F-RANSAC pass its rank check (a purely planar scene
+/// fails there with `RansacFailure`, before the guard runs), and H still holds
+/// 40/46 > 0.8 of F's inliers, so the pose comes from the homography. The two
+/// decompositions then pass 37 and 36 of the 40 plane points, and the 37 is
+/// the wrong one (3.3° off the true rotation): without the guard this scene
+/// returns that pose as `Ok`.
 #[test]
-fn test_cheirality_ambiguity_guard_fires_on_degenerate_motion() {
-    // Fronto-parallel plane at Z=5, points spread over a 2×2 m patch.
+fn test_cheirality_ambiguity_guard_fires_on_dominant_plane() {
     let k = Mat3F64::from_cols(
         Vec3F64::new(500.0, 0.0, 0.0),
         Vec3F64::new(0.0, 500.0, 0.0),
         Vec3F64::new(320.0, 240.0, 1.0),
     );
-    // Small rotation about Y, near-zero translation. Pure rotation makes
-    // E ≈ 0; a tiny bit of translation gives RANSAC enough signal to find
-    // *some* F, but the resulting E's decomposition is poorly conditioned
-    // and commonly produces two candidates with similar cheirality.
-    let angle = 1.0_f64.to_radians();
+    let angle = 3.0_f64.to_radians();
     let (s, c) = angle.sin_cos();
     let r = Mat3F64::from_cols(
         Vec3F64::new(c, 0.0, -s),
         Vec3F64::new(0.0, 1.0, 0.0),
         Vec3F64::new(s, 0.0, c),
     );
-    let t = Vec3F64::new(0.02, 0.0, 0.0);
+    let t = Vec3F64::new(0.0, 0.0, 1.0);
 
-    // Generate 30 points on the plane Z=5.
-    let mut x1 = Vec::new();
-    let mut x2 = Vec::new();
-    for i in 0..30 {
-        let xc = -1.0 + 0.1 * i as f64;
-        let yc = 0.4 * (i as f64 * 0.7).sin();
-        let p1 = Vec3F64::new(xc, yc, 5.0);
-        let p2 = r * p1 + t;
-        let u1 = 500.0 * p1.x / p1.z + 320.0;
-        let v1 = 500.0 * p1.y / p1.z + 240.0;
-        let u2 = 500.0 * p2.x / p2.z + 320.0;
-        let v2 = 500.0 * p2.y / p2.z + 240.0;
-        x1.push(Vec2F64::new(u1, v1));
-        x2.push(Vec2F64::new(u2, v2));
+    let mut points = Vec::new();
+    // Plane z = 5 + 0.3 x - 0.2 y over a 4 x 3 m patch.
+    for i in 0..40 {
+        let x = -2.0 + 4.0 * ((i * 7) % 40) as f64 / 40.0;
+        let y = -1.5 + 3.0 * ((i * 13) % 40) as f64 / 40.0;
+        points.push(Vec3F64::new(x, y, 5.0 + 0.3 * x - 0.2 * y));
     }
+    // Off-plane points, 1-2 m in front of or behind the plane.
+    for (x, y, dz) in [
+        (-1.5, -1.0, -1.5),
+        (1.2, -0.8, 1.8),
+        (-0.7, 1.1, 1.2),
+        (1.6, 1.0, -1.1),
+        (0.2, -0.3, 2.0),
+        (-1.9, 0.4, -1.7),
+    ] {
+        points.push(Vec3F64::new(x, y, 5.0 + 0.3 * x - 0.2 * y + dz));
+    }
+    let project = |p: Vec3F64| Vec2F64::new(500.0 * p.x / p.z + 320.0, 500.0 * p.y / p.z + 240.0);
+    let x1: Vec<Vec2F64> = points.iter().map(|&p| project(p)).collect();
+    let x2: Vec<Vec2F64> = points.iter().map(|&p| project(r * p + t)).collect();
 
-    // Strict threshold: any non-zero runner-up trips it. If the scene
-    // ends up with second=0 (unambiguous), we'll take that as a signal
-    // to document that this path needs a stronger synthetic case — but
-    // typical runs of this near-pure-rotation setup produce multiple
-    // cheirality-passing candidates.
+    let seeded = RansacParams {
+        random_seed: Some(0),
+        ..RansacParams::default()
+    };
     let est = TwoViewEstimator::builder()
-        .epipolar_solver(Fundamental8ptSolver {
-            ransac: RansacParams {
-                min_inliers: 8,
-                random_seed: Some(0),
-                ..RansacParams::default()
-            },
-        })
-        .homography_ransac(RansacParams {
-            min_inliers: 8,
-            random_seed: Some(0),
-            ..RansacParams::default()
-        })
-        .triangulation(TriangulationConfig {
-            min_parallax_deg: 0.0,
-            cheirality_ambiguity_max: 0.0,
-            ..TriangulationConfig::default()
-        })
+        .epipolar_solver(Fundamental8ptSolver { ransac: seeded })
+        .homography_ransac(seeded)
         .build();
 
     match est.estimate(&x1, &x2, &k, &k) {
@@ -1301,19 +1289,17 @@ fn test_cheirality_ambiguity_guard_fires_on_degenerate_motion() {
             ratio,
             max_ratio,
         }) => {
-            assert!(best >= second);
-            assert!(ratio > max_ratio);
-            assert_eq!(max_ratio, 0.0);
+            assert_eq!(
+                max_ratio,
+                TriangulationConfig::default().cheirality_ambiguity_max
+            );
+            assert!(
+                best >= second && ratio > max_ratio,
+                "{best} {second} {ratio}"
+            );
+            assert!(best >= 30, "most plane points pass cheirality: {best}");
         }
-        Err(TwoViewError::RansacFailure) => {
-            // Acceptable: RANSAC may reject the F entirely when
-            // t is this small — the whole pipeline correctly bails.
-        }
-        Err(other) => panic!("unexpected error variant: {other:?}"),
-        Ok(r) => panic!(
-            "degenerate motion must not produce a confident pose; got inliers={}",
-            r.inliers.iter().filter(|b| **b).count()
-        ),
+        other => panic!("a dominant plane must be ambiguous, got {other:?}"),
     }
 }
 
