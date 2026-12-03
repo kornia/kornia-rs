@@ -1,4 +1,4 @@
-use super::so3::{SO3F32, SO3F64};
+use super::so3::{jacobian_coefficients_f32, JACOBIAN_TAYLOR_THRESHOLD_F32, SO3F32, SO3F64};
 use crate::{
     param::{Param, ParamError},
     Mat3AF32, Mat3F64, Mat4F32, Mat4F64, Mat6F64, QuatF32, QuatF64, Vec3AF32, Vec3F64,
@@ -8,8 +8,6 @@ use rand::RngExt;
 /// θ² below which [`SE3F64`] uses the Taylor series of the `V⁻¹` and `Q`
 /// coefficients, whose closed forms lose digits to cancellation there.
 const SERIES_THETA2_F64: f64 = 1.0e-4;
-
-const SMALL_ANGLE_EPSILON: f32 = 1.0e-8;
 
 /// Note regarding `PartialEq`:
 /// This struct derives `PartialEq` which performs an exact element-wise comparison.
@@ -175,48 +173,101 @@ impl SE3F32 {
         ]
     }
 
+    /// Exponential map: the pose for the tangent vector `(upsilon, omega)` (`[υ; ω]`).
+    ///
+    /// The rotation is [`SO3F32::exp`] and the translation is
+    /// `SO3F32::left_jacobian(ω) · υ`. Below `θ² = 1e-2` (`θ < 0.1` rad),
+    /// [`SO3F32::left_jacobian`] uses its `f32` Taylor series so `(1 − cos θ)/θ²`
+    /// does not cancel to `0`. At `ω = 0`, rotation is identity and translation is `υ`.
+    ///
+    /// # Arguments
+    ///
+    /// * `upsilon` - Translational tangent component `υ`.
+    /// * `omega` - Rotational tangent component `ω` (axis-angle vector, radians).
+    ///
+    /// # Returns
+    ///
+    /// The rigid-body transform `Exp(υ, ω)`.
+    ///
+    /// # Errors
+    ///
+    /// None. This method is infallible.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_algebra::{SE3F32, Vec3AF32};
+    ///
+    /// let u = Vec3AF32::new(1.0, 2.0, 0.0);
+    /// let w = Vec3AF32::new(0.0, 0.0, 1e-4);
+    /// let pose = SE3F32::exp(u, w);
+    /// // V(ω) ≈ I + ½ω× for small ω, so V·u ≈ (0.9999, 2.00005, 0.0).
+    /// assert!((pose.t.x - 0.9999).abs() < 1e-6);
+    /// assert!((pose.t.y - 2.00005).abs() < 1e-6);
+    /// ```
     pub fn exp(upsilon: Vec3AF32, omega: Vec3AF32) -> Self {
-        let theta2 = omega.dot(omega);
-        let theta = theta2.sqrt();
-
         Self {
             r: SO3F32::exp(omega),
-            t: if theta > SMALL_ANGLE_EPSILON {
-                let omega_hat = SO3F32::hat(omega);
-                let omega_hat_sq = omega_hat * omega_hat;
-
-                let a = (1.0 - theta.cos()) / theta2;
-                let b = (theta - theta.sin()) / (theta2 * theta);
-
-                let mat_v = Mat3AF32::IDENTITY + a * omega_hat + b * omega_hat_sq;
-
-                mat_v * upsilon
-            } else {
-                // Small-angle approximation: t = I * upsilon
-                upsilon
-            },
+            t: SO3F32::left_jacobian(omega) * upsilon,
         }
     }
 
-    /// returns translation, rotation
+    /// Scalar coefficient `c(θ²) = (1 − (θ/2)·cot(θ/2)) / θ²` of `ω×²` in `V(ω)⁻¹`.
+    ///
+    /// Below [`JACOBIAN_TAYLOR_THRESHOLD_F32`] (`θ² < 1e-2`, `θ < 0.1` rad),
+    /// `(1 − (θ/2)·cot(θ/2))/θ²` cancels in `f32`. Inverting `V = I + u·ω× + v·ω×²`
+    /// via `V · V⁻¹ = I` (and `ω×³ = −θ²·ω×`) yields `c = (½u − v) / (1 − θ²·v)`
+    /// from [`jacobian_coefficients_f32`], where `½u − v = 1/12 − θ²/80 + ...` has no
+    /// small-angle cancellation and `1 − θ²·v > 0.998`. At or above the threshold,
+    /// the closed form avoids dividing by `sin θ` near `θ = π`.
+    #[inline]
+    fn v_inv_coeff(theta2: f32) -> f32 {
+        if theta2 < JACOBIAN_TAYLOR_THRESHOLD_F32 {
+            let (u, v) = jacobian_coefficients_f32(theta2);
+            (0.5 * u - v) / (1.0 - theta2 * v)
+        } else {
+            let half = 0.5 * theta2.sqrt();
+            (1.0 - half * half.cos() / half.sin()) / theta2
+        }
+    }
+
+    /// Logarithm map: the tangent vector `(upsilon, omega)` (`[υ; ω]`), inverse of [`Self::exp`].
+    ///
+    /// `ω` is [`SO3F32::log`] (axis-angle in radians) and `υ = V(ω)⁻¹ · t`, where
+    /// `V(ω)⁻¹ = I − ½ω× + c(θ²)·ω×²`. Below `θ² = 1e-2` (`θ < 0.1` rad), `c`
+    /// comes from `SO(3)`'s small-angle Taylor series (`c → 1/12` as `θ → 0`).
+    /// At `ω = 0`, `υ = t`.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - The rigid-body transform.
+    ///
+    /// # Returns
+    ///
+    /// Tuple `(upsilon, omega)` in `[υ; ω]` order, with `omega` in radians.
+    ///
+    /// # Errors
+    ///
+    /// None. This method is infallible.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_algebra::{SE3F32, Vec3AF32};
+    ///
+    /// let u = Vec3AF32::new(1.0, 2.0, -0.5);
+    /// let w = Vec3AF32::new(0.0, 0.0, 1e-4);
+    /// let (u_back, w_back) = SE3F32::exp(u, w).log();
+    /// assert!((u_back - u).length() < 1e-6);
+    /// assert!((w_back - w).length() < 1e-6);
+    /// ```
     pub fn log(&self) -> (Vec3AF32, Vec3AF32) {
         let omega = self.r.log();
         let theta2 = omega.dot(omega);
-        let theta = theta2.sqrt();
-        (
-            if theta > SMALL_ANGLE_EPSILON {
-                let omega_hat = SO3F32::hat(omega);
-                let omega_hat_sq = omega_hat * omega_hat;
-                let mat_v_inv = Mat3AF32::IDENTITY - 0.5 * omega_hat
-                    + ((1.0 - theta * (theta / 2.0).cos() / (2.0 * (theta / 2.0).sin())) / theta2)
-                        * omega_hat_sq;
-
-                mat_v_inv * self.t
-            } else {
-                self.t
-            },
-            omega,
-        )
+        let omega_hat = SO3F32::hat(omega);
+        let mat_v_inv = Mat3AF32::IDENTITY - 0.5 * omega_hat
+            + Self::v_inv_coeff(theta2) * (omega_hat * omega_hat);
+        (mat_v_inv * self.t, omega)
     }
 
     pub fn hat(upsilon: Vec3AF32, omega: Vec3AF32) -> Mat4F32 {
@@ -1566,6 +1617,172 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_v_inv_coeff_continuity_and_small_angles() {
+        let ref_c = |t2: f64| -> f64 {
+            if t2 < 1.0e-4 {
+                1.0 / 12.0 + t2 / 720.0 + (t2 * t2) / 30_240.0 + (t2 * t2 * t2) / 1_209_600.0
+            } else {
+                let half = 0.5 * t2.sqrt();
+                (1.0 - half * half.cos() / half.sin()) / t2
+            }
+        };
+
+        let samples = [
+            0.0f32,
+            1e-16,
+            1e-14,
+            1e-12,
+            1e-10,
+            1e-8,
+            2.5e-7,
+            1e-6,
+            1e-4,
+            1e-3,
+            5e-3,
+            JACOBIAN_TAYLOR_THRESHOLD_F32 * 0.99,
+            JACOBIAN_TAYLOR_THRESHOLD_F32 * 1.01,
+            0.25,
+            std::f32::consts::FRAC_PI_2.powi(2),
+            (std::f32::consts::PI - 1e-3).powi(2),
+        ];
+        for theta2 in samples {
+            let got = SE3F32::v_inv_coeff(theta2);
+            let want = ref_c(f64::from(theta2));
+            // Below the cutoff the Taylor branch has < 1e-6 error; just above theta2 = 1e-2
+            // subtracting near-1.0 terms and dividing by theta2 has ~1 ULP / 1e-2 = ~6e-6 error
+            // (matching `so3::tests::jacobian_coefficients_continuity`).
+            let tol = if theta2 < JACOBIAN_TAYLOR_THRESHOLD_F32 {
+                1e-6
+            } else {
+                6e-6
+            };
+            assert!(
+                (f64::from(got) - want).abs() < tol,
+                "v_inv_coeff mismatch at θ²={theta2:e}: got={got}, want={want}"
+            );
+        }
+
+        let t2_below = JACOBIAN_TAYLOR_THRESHOLD_F32 * 0.99;
+        let t2_above = JACOBIAN_TAYLOR_THRESHOLD_F32 * 1.01;
+        let c_below = SE3F32::v_inv_coeff(t2_below);
+        let c_above = SE3F32::v_inv_coeff(t2_above);
+        let jump_got = f64::from(c_below - c_above);
+        let jump_ref = ref_c(f64::from(t2_below)) - ref_c(f64::from(t2_above));
+        assert!(
+            (jump_got - jump_ref).abs() < 6e-6,
+            "threshold continuity jump at θ²={JACOBIAN_TAYLOR_THRESHOLD_F32:e}: {jump_got:e} vs {jump_ref:e}"
+        );
+    }
+
+    #[test]
+    fn test_exp_log_small_angles_match_f64() {
+        let upsilons = [
+            [0.1f32, -0.2, 0.3],
+            [0.7, -10.0, 2.3],
+            [100.0, -200.0, 300.0],
+        ];
+        let axes = [
+            [1.0f32, 0.0, 0.0],
+            [-0.267_261_24, 0.534_522_5, -0.801_783_7],
+            [0.267_261_24, -0.534_522_5, 0.801_783_7],
+        ];
+        let thetas = [
+            0.0f32, 1e-8, 1e-7, 1e-6, 1e-5, 5e-5, 1e-4, 2e-4, 3e-4, 5e-4, 1e-3, 5e-3, 1e-2, 5e-2,
+            0.099, 0.1, 0.101, 0.25,
+        ];
+
+        for theta in thetas {
+            for axis in axes {
+                let omega32 = Vec3AF32::from_array(axis) * theta;
+                let omega64 = Vec3F64::new(
+                    f64::from(omega32.x),
+                    f64::from(omega32.y),
+                    f64::from(omega32.z),
+                );
+                for u_arr in upsilons {
+                    let u32 = Vec3AF32::from_array(u_arr);
+                    let u64 = Vec3F64::new(f64::from(u32.x), f64::from(u32.y), f64::from(u32.z));
+                    let u_scale = u64.length().max(1.0);
+
+                    let pose32 = SE3F32::exp(u32, omega32);
+                    let pose64 = SE3F64::exp(u64, omega64);
+
+                    let exp_t_err = (Vec3F64::new(
+                        f64::from(pose32.t.x),
+                        f64::from(pose32.t.y),
+                        f64::from(pose32.t.z),
+                    ) - pose64.t)
+                        .length()
+                        / u_scale;
+                    assert!(
+                        exp_t_err < 1e-6,
+                        "exp translation mismatch at θ={theta:e}, u={u_arr:?}: rel_err={exp_t_err:e}"
+                    );
+
+                    // Feed exact f64 pose rounded to f32 into SE3F32::log so exp errors cannot hide log bugs.
+                    let pose_exact_32 = SE3F32::new(
+                        SO3F32::from_quaternion(QuatF32::from_xyzw(
+                            pose64.r.q.x as f32,
+                            pose64.r.q.y as f32,
+                            pose64.r.q.z as f32,
+                            pose64.r.q.w as f32,
+                        )),
+                        Vec3AF32::new(pose64.t.x as f32, pose64.t.y as f32, pose64.t.z as f32),
+                    );
+                    let (log_u32, _log_w32) = pose_exact_32.log();
+                    let (log_u64, _) = pose64.log();
+                    let log_u_err = (Vec3F64::new(
+                        f64::from(log_u32.x),
+                        f64::from(log_u32.y),
+                        f64::from(log_u32.z),
+                    ) - log_u64)
+                        .length()
+                        / u_scale;
+                    assert!(
+                        log_u_err < 2e-6,
+                        "log upsilon mismatch at θ={theta:e}, u={u_arr:?}: rel_err={log_u_err:e}"
+                    );
+
+                    // Roundtrip SE3F32::exp -> SE3F32::log
+                    let (rt_u32, rt_w32) = pose32.log();
+                    let rt_u_err = (rt_u32 - u32).length() / (u_scale as f32);
+                    let rt_w_err = (rt_w32 - omega32).length();
+                    assert!(
+                        rt_u_err < 2e-6 && rt_w_err < 1e-6,
+                        "roundtrip mismatch at θ={theta:e}, u={u_arr:?}: u_err={rt_u_err:e}, w_err={rt_w_err:e}"
+                    );
+                }
+            }
+        }
+
+        // Near-π guard: closed form must stay finite and match f64 without dividing by sin(θ) → 0.
+        let near_pi = Vec3AF32::from_array(axes[1]) * (std::f32::consts::PI - 1e-3);
+        let near_pi_64 = Vec3F64::new(
+            f64::from(near_pi.x),
+            f64::from(near_pi.y),
+            f64::from(near_pi.z),
+        );
+        let u32 = Vec3AF32::from_array(upsilons[1]);
+        let u64 = Vec3F64::new(f64::from(u32.x), f64::from(u32.y), f64::from(u32.z));
+        let (u_back, w_back) = SE3F32::exp(u32, near_pi).log();
+        let (u_ref, _) = SE3F64::exp(u64, near_pi_64).log();
+        assert!([u_back.x, u_back.y, u_back.z, w_back.x, w_back.y, w_back.z]
+            .into_iter()
+            .all(f32::is_finite));
+        let near_pi_err = (Vec3F64::new(
+            f64::from(u_back.x),
+            f64::from(u_back.y),
+            f64::from(u_back.z),
+        ) - u_ref)
+            .length()
+            / u64.length();
+        assert!(
+            near_pi_err < 1e-4,
+            "near-π mismatch: rel_err={near_pi_err:e}"
+        );
     }
 }
 

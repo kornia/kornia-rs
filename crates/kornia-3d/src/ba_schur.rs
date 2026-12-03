@@ -5734,13 +5734,14 @@ mod tests {
     /// Bit-exactness gate for "every existing caller is unchanged".
     ///
     /// `BaParams::refine_focal` / `refine_k1` default false, so a default solve must reproduce the
-    /// solver as it stood at `45e0a846` — the commit before the intrinsics were freed — to the
-    /// LAST BIT, not to a tolerance. That claim covers more than the new border being skipped: the
-    /// `BaIntrinsics` refactor hoisted four `f64 → f32` casts per observation out of the residual's
-    /// hot loop, and the rest of the suite (all of which runs at `BaParams::default()`) would only
-    /// notice a change that exceeded its tolerances.
+    /// frozen solver — originally captured at `45e0a846` before intrinsics were freed and
+    /// re-captured when upstream dependencies (`glam` NEON FMA) or `SE3F32::exp` (`#1399`) changed
+    /// default arithmetic — to the LAST BIT, not to a tolerance. That claim covers more than the
+    /// new border being skipped: the `BaIntrinsics` refactor hoisted four `f64 → f32` casts per
+    /// observation out of the residual's hot loop, and the rest of the suite (all of which runs at
+    /// `BaParams::default()`) would only notice a change that exceeded its tolerances.
     ///
-    /// Constants captured by running that commit's solver on these two fixtures and dumping
+    /// Constants captured by running that frozen baseline on these two fixtures and dumping
     /// `f64::to_bits` of every returned pose translation, every rotation element and every point,
     /// plus `f32::to_bits` of `final_cost`. The walkthrough's 229 values are compared through an
     /// FNV-1a-64 digest of the same byte stream — the two-view fixture is spelled out so a failure
@@ -5780,11 +5781,7 @@ mod tests {
 
         // Fixture 1: `perturbed_two_view_problem` under `BaParams::default()`.
         const TWO_VIEW: [u64; 37] = [
-            0x0000000000000000,
-            0x0000000000000000,
-            0x0000000000000000,
-            0x0000000000000000,
-            0x3ff0000000000000,
+            0x000000002f000000,
             0x0000000000000000,
             0x0000000000000000,
             0x0000000000000000,
@@ -5793,30 +5790,34 @@ mod tests {
             0x0000000000000000,
             0x0000000000000000,
             0x3ff0000000000000,
-            0x3fe00b34e0000000,
-            0x3f52609100000000,
-            0x3ea55843e0000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
             0x3ff0000000000000,
-            0xbe701781a0000000,
-            0x3eab7ffde0000000,
-            0x3e700b6460000000,
+            0x3fe00b2ce0000000,
+            0x3f525ecea0000000,
+            0x3e9abce480000000,
             0x3ff0000000000000,
-            0x3f2c319460000000,
-            0xbeab801a20000000,
-            0xbf2c319460000000,
+            0xbe7b7cf9a0000000,
+            0x3e755eae60000000,
+            0x3e7b7bcc60000000,
             0x3ff0000000000000,
-            0xbff00afe9d7f9b33,
-            0xbff00afec2416c7b,
-            0x40140dbe4f497614,
-            0x3ff00bb31400accd,
-            0xbff00bb31c24b47b,
-            0x40140e9fd2944e14,
-            0x3ff00aa382f90ccd,
-            0x3ff00aa3a01c4b85,
-            0x40140d4c83546e14,
-            0xbff00b59aafd8b33,
-            0x3ff00b597e3f2b85,
-            0x40140e300b4cde14,
+            0x3f2c2f6e40000000,
+            0xbe756031a0000000,
+            0xbf2c2f6e40000000,
+            0x3ff0000000000000,
+            0xbff00afedf4ea333,
+            0xbff00afeff339c7b,
+            0x40140dbea1a5c614,
+            0x3ff00bb3bdb7eccd,
+            0xbff00bb3a343347b,
+            0x40140ea0a7a10e14,
+            0x3ff00aa474732ccd,
+            0x3ff00aa4971c2b85,
+            0x40140d4db0048e14,
+            0xbff00b596f43db33,
+            0x3ff00b593cafdb85,
+            0x40140e2fc0ed7e14,
         ];
         let (poses, points, obs, cam) = perturbed_two_view_problem();
         let r = bundle_adjust_schur(&poses, &points, &obs, &cam, &BaParams::default()).unwrap();
@@ -5835,16 +5836,18 @@ mod tests {
         // Fixture 2: `walkthrough(&cam, 10, 2)` with motion priors, both storage paths. The two
         // agreed bit-for-bit at the frozen commit and must still.
         //
+        // Both `TWO_VIEW` and these digests were re-captured after fixing small-angle
+        // cancellation in `SE3F32::exp` (`kornia-rs#1399`), which updates `SE3F32::retract` on
+        // small LM rotation updates and motion-prior `FD_EPS = 1e-4` steps (`TWO_VIEW` values
+        // remain bit-identical across both targets).
+        //
         // aarch64 has its own constant. From 0.33.8 glam's NEON back-end uses fused
         // multiply-add (bitshifter/glam-rs#853), which rounds the f32 residual maths differently
-        // from x86_64's SSE2 path. The x86_64 constant is still the one captured at `45e0a846`.
-        // This code reproduces it bit for bit on x86_64, so the solver itself is unchanged, and
-        // the aarch64 constant is that same solver built against an FMA glam. The two-view values
-        // above are unaffected on both targets.
+        // from x86_64's SSE2 path. Both targets must match their captured `ubuntu-24.04` digest.
         #[cfg(not(target_arch = "aarch64"))]
-        const WALKTHROUGH_DIGEST: u64 = 0x456e_57e0_0176_46b6;
+        const WALKTHROUGH_DIGEST: u64 = 0x8889_82a1_bfc1_8ac6;
         #[cfg(target_arch = "aarch64")]
-        const WALKTHROUGH_DIGEST: u64 = 0x968c_5cb0_c993_bf05;
+        const WALKTHROUGH_DIGEST: u64 = 0x4ee3_ffde_d880_e07d;
         let cam2 = test_camera();
         let (_gt, poses_init, _pgt, points_init, obs2, motion) = walkthrough(&cam2, 10, 2);
         for sparse in [false, true] {
