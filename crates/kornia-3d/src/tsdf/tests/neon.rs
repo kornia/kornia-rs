@@ -2,8 +2,9 @@
 //! scalar elsewhere) against the serial scalar reference, bit for bit: block
 //! keys, every voxel's bits, counters. Scenes: analytic renders,
 //! stress inputs where fused and unfused arithmetic differ, image widths of
-//! every residue mod 4, multi-sensor steps and (ignored by default, needs
-//! `KORNIA_TSDF_REPLICA`) 20 Replica room0 frames.
+//! every residue mod 4, multi-sensor steps, multi-agent batches and
+//! (ignored by default, needs `KORNIA_TSDF_REPLICA`) 20 Replica room0
+//! frames.
 
 use super::*;
 
@@ -269,6 +270,31 @@ fn tsdf_integrate_neon_matches_scalar_multi_sensor() -> R {
         .collect();
     let n = same("multi-sensor", || volume(8192), &steps)?;
     assert!(n > 50_000, "multi-sensor: {n} updates");
+    Ok(())
+}
+
+/// Two agents' batches: every submap's bits and pose, per kernel.
+#[test]
+fn tsdf_integrate_neon_matches_scalar_multi_agent() -> R {
+    let w = world();
+    let data = steps(&w);
+    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
+    let all: Vec<AgentStep<'_>> = (0..data.len())
+        .map(|i| agent_step(&data[i], &frames[i]))
+        .collect();
+    let run = |kernel| -> Result<_, TsdfError> {
+        let mut map = new_map(&w);
+        let mut ws = TsdfWorkspace::new(kernel);
+        let r = map.integrate_batch(&mut ws, &all)?;
+        Ok((snapshot(&map), r))
+    };
+    let (a, ra) = run(TsdfKernel::Scalar)?;
+    let (b, rb) = run(TsdfKernel::Simd)?;
+    let (c, rc) = shared_pool().install(|| run(TsdfKernel::Simd))?;
+    assert_eq!(a.len(), 6);
+    assert!(ra.stats.updated_voxels > 10_000);
+    assert_eq!((&ra, &a), (&rb, &b), "serial");
+    assert_eq!((&ra, &a), (&rc, &c), "pool");
     Ok(())
 }
 

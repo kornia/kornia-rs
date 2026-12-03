@@ -1,5 +1,6 @@
-//! A warmed TSDF frame must not allocate: integration with one sensor and with several
-//! sensors, raycast and meshing into reused buffers, for both CPU kernels.
+//! A warmed TSDF frame must not allocate: integration (one sensor, several sensors, several
+//! agents), raycast, meshing into reused buffers and a submap spawn within its reserved budget,
+//! for both CPU kernels.
 //!
 //! Its own test binary with ONE test function, because it installs a counting global
 //! allocator. The count is process-wide, so a rayon worker that
@@ -18,9 +19,10 @@ use kornia_3d::mesh::TriangleMesh;
 use kornia_3d::pose::Pose3d;
 use kornia_3d::registration::RgbdPyramid;
 use kornia_3d::tsdf::{
-    BlockMeshCache, DepthRange, MeshParams, PinholeSensor, PoolGrowth, RaycastMaps, RaycastParams,
-    SensorObservation, TsdfError, TsdfKernel, TsdfLayout, TsdfParams, TsdfVolume, TsdfWorkspace,
-    WorkspaceHint, BLOCK_VOXELS,
+    AgentId, AgentStep, BlockMeshCache, DepthRange, MeshParams, PinholeSensor, PoolGrowth,
+    RaycastMaps, RaycastParams, RigSensor, SensorFrame, SensorId, SensorObservation, SensorRig,
+    SpawnPolicy, SubmapFilter, SubmapMeshCache, SubmapParams, SubmapTsdf, TsdfError, TsdfKernel,
+    TsdfLayout, TsdfParams, TsdfVolume, TsdfWorkspace, WorkspaceHint, BLOCK_VOXELS,
 };
 use kornia_algebra::{Mat3F64, Vec3F64};
 use kornia_image::{Image, ImageSize};
@@ -155,7 +157,7 @@ fn tilted(x: f64) -> Pose3d {
     Pose3d::new(rotation, Vec3F64::new(x, 0.0, 0.0))
 }
 
-/// Blocks per volume: room for the warm-up and the measured steps, so that
+/// Blocks per volume (or submap): room for the warm-up and the measured steps, so that
 /// `PoolGrowth::Fixed` never fails and a regrowth is a bug, not a policy.
 fn capacity() -> usize {
     2_000_000 / BLOCK_VOXELS
@@ -174,6 +176,7 @@ fn hint(blocks: usize) -> WorkspaceHint {
         pixels_per_step: 3 * SIZE.width * SIZE.height + SMALL_SIZE.width * SMALL_SIZE.height,
         observations_per_step: 4,
         blocks,
+        steps_per_batch: 4,
     }
 }
 
@@ -347,6 +350,178 @@ fn volume_cases(kernel: TsdfKernel, audit: &mut Audit) -> R {
     Ok(())
 }
 
+fn submap_params() -> SubmapParams {
+    SubmapParams {
+        layout: TsdfLayout::new(VOXEL, 4.0).unwrap_or_else(|e| panic!("{e}")),
+        volume: params(),
+        arena_blocks: 3 * capacity(),
+        max_submaps: 8,
+    }
+}
+
+fn rig_a() -> R<SensorRig> {
+    Ok(SensorRig::new(vec![
+        RigSensor {
+            id: SensorId(2),
+            sensor: small_pinhole()?,
+            body_from_sensor: Pose3d::IDENTITY,
+        },
+        RigSensor {
+            id: SensorId(1),
+            sensor: pinhole()?,
+            body_from_sensor: Pose3d::IDENTITY,
+        },
+    ])?)
+}
+
+fn rig_b() -> R<SensorRig> {
+    Ok(SensorRig::new(vec![RigSensor {
+        id: SensorId(0),
+        sensor: pinhole()?,
+        body_from_sensor: at(0.1),
+    }])?)
+}
+
+/// `SubmapTsdf`: `integrate` and `integrate_batch` with two agents, queries, and spawns.
+fn submap_cases(kernel: TsdfKernel, audit: &mut Audit) -> R {
+    let f = frames()?;
+    let mut ws = workspace(kernel);
+    let frames_a = [
+        SensorFrame {
+            sensor: SensorId(1),
+            depth: (&f.depth_f32).into(),
+            color: None,
+        },
+        SensorFrame {
+            sensor: SensorId(2),
+            depth: (&f.small).into(),
+            color: None,
+        },
+    ];
+    let frames_b = [SensorFrame {
+        sensor: SensorId(0),
+        depth: (&f.depth_f32).into(),
+        color: None,
+    }];
+    let step_a = |stamp: u64| AgentStep {
+        agent: AgentId(0),
+        stamp,
+        world_from_body: at(STRIDE * stamp as f64),
+        frames: &frames_a,
+    };
+    let step_b = |stamp: u64| AgentStep {
+        agent: AgentId(1),
+        stamp,
+        world_from_body: at(2.0 + STRIDE * stamp as f64),
+        frames: &frames_b,
+    };
+
+    let mut map = SubmapTsdf::new(submap_params())?;
+    map.add_agent(AgentId(0), rig_a()?, SpawnPolicy::default())?;
+    map.add_agent(AgentId(1), rig_b()?, SpawnPolicy::default())?;
+    // warm-up: the first steps spawn the submaps
+    map.integrate_batch(&mut ws, &[step_b(1), step_a(1)])?;
+    map.integrate(&mut ws, &step_a(2))?;
+    for stamp in 3..5 {
+        let s = audit.call(name(kernel, "SubmapTsdf::integrate"), || {
+            map.integrate(&mut ws, &step_a(stamp))
+        })?;
+        assert!(s.stats.new_blocks > 0 && !s.spawned);
+    }
+    for stamp in 5..7 {
+        let steps = [step_a(stamp), step_b(stamp)];
+        let r = audit.call(name(kernel, "integrate_batch, 2 agents"), || {
+            map.integrate_batch(&mut ws, &steps)
+        })?;
+        assert!(r.stats.new_blocks > 0 && r.spawned == 0);
+    }
+
+    // queries over the union of the submaps
+    let layout = TsdfLayout::new(VOXEL, 4.0)?;
+    let rp = RaycastParams::new(&layout, 0.1, 3.0)?;
+    let mut maps = RaycastMaps::new(SIZE, false)?;
+    let mut pyramid = RgbdPyramid::zeroed(&camera(), SIZE, 3)?;
+    let all = SubmapFilter::All;
+    map.raycast_into(&mut ws, &camera(), &at(0.1), all, &rp, &mut maps)?;
+    map.raycast_pyramid_into(&mut ws, &at(0.1), all, &rp, &mut pyramid)?;
+    for x in [0.3, 0.4] {
+        audit.call(name(kernel, "SubmapTsdf::raycast_into"), || {
+            map.raycast_into(&mut ws, &camera(), &at(x), all, &rp, &mut maps)
+        })?;
+        audit.call(name(kernel, "SubmapTsdf::raycast_pyramid_into"), || {
+            map.raycast_pyramid_into(&mut ws, &at(x), all, &rp, &mut pyramid)
+        })?;
+    }
+    let mp = MeshParams::default();
+    let mut mesh = TriangleMesh::new();
+    mesh.vertices.reserve(1 << 20);
+    mesh.normals.reserve(1 << 20);
+    mesh.triangles.reserve(1 << 20);
+    map.extract_mesh_into(&mut ws, all, &mp, &mut mesh)?;
+    audit.call(name(kernel, "SubmapTsdf::extract_mesh_into"), || {
+        map.extract_mesh_into(&mut ws, all, &mp, &mut mesh)
+    })?;
+    assert!(!mesh.triangles.is_empty(), "the mesh is empty");
+
+    // incremental mesh of the map, each submap slab reserved up front
+    let mut cache = SubmapMeshCache::with_capacity(2, 1 << 19, 1 << 19, capacity());
+    map.update_mesh_cache(&mut ws, &mp, &mut cache)?;
+    cache.write_into(&map, all, &mut mesh)?;
+    for stamp in 7..9 {
+        map.integrate(&mut ws, &step_a(stamp))?;
+        let st = audit.call(name(kernel, "SubmapTsdf::update_mesh_cache"), || {
+            map.update_mesh_cache(&mut ws, &mp, &mut cache)
+        })?;
+        assert!(st.remeshed_blocks > 0, "nothing was re-meshed");
+        audit.call(name(kernel, "SubmapMeshCache::write_into"), || {
+            cache.write_into(&map, all, &mut mesh)
+        })?;
+    }
+
+    spawn_cases(kernel, audit)
+}
+
+/// A new submap every step (`max_steps = 1`): after two spawns, the next ones and a
+/// raycast over the grown union stay in the budget.
+fn spawn_cases(kernel: TsdfKernel, audit: &mut Audit) -> R {
+    let f = frames()?;
+    let mut ws = workspace(kernel);
+    let frames_b = [SensorFrame {
+        sensor: SensorId(0),
+        depth: (&f.depth_f32).into(),
+        color: None,
+    }];
+    let step = |stamp: u64| AgentStep {
+        agent: AgentId(1),
+        stamp,
+        world_from_body: at(0.5 * stamp as f64),
+        frames: &frames_b,
+    };
+    let spawn = SpawnPolicy {
+        max_steps: 1,
+        ..SpawnPolicy::default()
+    };
+    let mut map = SubmapTsdf::new(submap_params())?;
+    map.add_agent(AgentId(1), rig_b()?, spawn)?;
+    map.integrate(&mut ws, &step(1))?;
+    map.integrate(&mut ws, &step(2))?;
+    let rp = RaycastParams::new(&TsdfLayout::new(VOXEL, 4.0)?, 0.1, 3.0)?;
+    let mut maps = RaycastMaps::new(SIZE, false)?;
+    let all = SubmapFilter::All;
+    map.raycast_into(&mut ws, &camera(), &at(0.1), all, &rp, &mut maps)?;
+    for stamp in 3..6 {
+        let s = audit.call(name(kernel, "submap spawn"), || {
+            map.integrate(&mut ws, &step(stamp))
+        })?;
+        assert!(s.spawned, "the step did not spawn");
+        audit.call(name(kernel, "raycast after a spawn"), || {
+            map.raycast_into(&mut ws, &camera(), &at(0.1), all, &rp, &mut maps)
+        })?;
+    }
+    assert_eq!(map.submap_ids().count(), 5);
+    Ok(())
+}
+
 /// Workers of the pool the `Simd` rows run in.
 const SIMD_THREADS: usize = 4;
 /// Warmed single-sensor `Simd` steps measured from outside any pool.
@@ -392,11 +567,15 @@ fn warmed_tsdf_frame_does_not_allocate() -> R {
     });
     assert!(total >= 1 && local >= 1, "the counter does not count");
 
-    volume_cases(TsdfKernel::Scalar, &mut audit)?;
+    let cases = |kernel: TsdfKernel, audit: &mut Audit| -> R {
+        volume_cases(kernel, audit)?;
+        submap_cases(kernel, audit)
+    };
+    cases(TsdfKernel::Scalar, &mut audit)?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(SIMD_THREADS)
         .build()?;
-    pool.install(|| volume_cases(TsdfKernel::Simd, &mut audit).map_err(|e| e.to_string()))?;
+    pool.install(|| cases(TsdfKernel::Simd, &mut audit).map_err(|e| e.to_string()))?;
 
     // outside a pool the kernel stays on this thread: entering rayon's pool would allocate
     let (total, local) = outside_pool_steps()?;

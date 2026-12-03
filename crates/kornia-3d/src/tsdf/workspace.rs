@@ -1,4 +1,4 @@
-//! Reusable scratch for integration and meshing.
+//! Reusable scratch for integration, meshing and raycasting.
 
 use std::cell::Cell;
 
@@ -49,6 +49,9 @@ pub struct TsdfWorkspace {
     pub(crate) ranges: Vec<ObsRange>,
     pub(crate) miss_filter: Vec<u64>,
     pub(crate) touch_chunks: Vec<super::alloc::TouchChunk>,
+    // submap steps and batches
+    pub(crate) frame_order: Vec<u32>,
+    pub(crate) batch_order: Vec<usize>,
     // meshing
     pub(crate) grid_f: Vec<f32>,
     pub(crate) grid_ok: Vec<bool>,
@@ -64,6 +67,9 @@ pub struct TsdfWorkspace {
     pub(crate) dirty: Vec<u32>,
     pub(crate) dirty_mark: Vec<u32>,
     pub(crate) dirty_epoch: u32,
+    // raycast over submaps
+    pub(crate) ray_params: Vec<tc::RaycastParams>,
+    pub(crate) ray_slots: Vec<u32>,
 }
 
 /// Expected sizes for [`TsdfWorkspace::reserve`].
@@ -75,6 +81,8 @@ pub struct WorkspaceHint {
     pub observations_per_step: usize,
     /// Blocks touched per step.
     pub blocks: usize,
+    /// Steps per [`super::SubmapTsdf::integrate_batch`] call.
+    pub steps_per_batch: usize,
 }
 
 impl TsdfWorkspace {
@@ -143,6 +151,8 @@ impl TsdfWorkspace {
         if self.kernel == TsdfKernel::Simd {
             super::alloc::reserve_chunks(&mut self.touch_chunks, hint.pixels_per_step);
         }
+        self.frame_order.reserve(obs);
+        self.batch_order.reserve(hint.steps_per_batch);
         self.dirty.reserve(blocks);
         self.dirty_mark.reserve(blocks);
     }
