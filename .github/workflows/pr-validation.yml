@@ -109,9 +109,10 @@ jobs:
              * copies a file into library source, renames a non-library file into
              * library source (or lacks a `previous_filename`), or lacks a numeric
              * `additions` count (failing closed). Non-source files such as Markdown
-             * docs under `crates/`, `.pyi` typing stubs, and pure deletions or
-             * intra-library renames (`additions === 0`) do not require a
-             * `Reuse searches` block.
+             * docs under `crates/`, `.pyi` typing stubs, pure deletions or
+             * intra-library renames (`additions === 0`), and edits that add only
+             * `//` comments (`addsOnlyComments`) do not require a `Reuse searches`
+             * block.
              */
             function touchesLibrarySource(file) {
               if (!LIBRARY_SOURCE.test(file.filename)) return false;
@@ -119,7 +120,20 @@ jobs:
               if (file.status === 'renamed' && (!file.previous_filename || !LIBRARY_SOURCE.test(file.previous_filename))) {
                 return true;
               }
-              return typeof file.additions !== 'number' || file.additions > 0;
+              if (typeof file.additions !== 'number') return true;
+              return file.additions > 0 && !addsOnlyComments(file);
+            }
+            /**
+             * Return true when every added line of a non-Python library file is
+             * blank or a `//` comment (`//`, `///`, `//!`), so a rustdoc-only edit
+             * counts as docs. Fails closed (returns false) for Python files, when
+             * the API omits the patch (large diffs), or on any other added line,
+             * block comments included.
+             */
+            function addsOnlyComments(file) {
+              if (/\.py$/i.test(file.filename) || typeof file.patch !== 'string') return false;
+              const added = file.patch.split('\n').filter(l => l.startsWith('+'));
+              return added.length > 0 && added.every(l => /^\+\s*(?:\/\/.*)?$/.test(l));
             }
             if (failures.length === 0) {
               const files = await github.paginate(github.rest.pulls.listFiles, {
