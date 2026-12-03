@@ -15,8 +15,9 @@
 //! invalid value. The cloud's coordinate frame, axes, handedness and units are
 //! written unchanged; no conversion is applied.
 //!
-//! [`write_ply_mesh`] writes a binary little-endian triangle mesh with
-//! optional normals (before colors) and a face list.
+//! [`write_ply_mesh`] writes a binary little-endian triangle mesh with the
+//! same vertex order (position, colors, normals) and the same finite and
+//! attribute-length policy, plus a face list.
 
 use std::fs::File;
 use std::io::{BufWriter, Error, ErrorKind, Write};
@@ -31,11 +32,13 @@ use crate::pointcloud::PointCloud;
 /// Writes a triangle mesh as a binary little-endian PLY file
 /// (<https://paulbourke.net/dataformats/ply/>).
 ///
-/// Vertices carry `float x y z`, plus `float nx ny nz` when the mesh has
-/// normals and `uchar red green blue` when it has colors; faces are
-/// `list uchar uint vertex_indices`. Output is deterministic; values are
-/// written as given (non-finite ones included). The vertex
-/// layout differs from what [`super::read_ply_binary`] reads.
+/// Vertices carry `float x y z`, then `uchar red green blue` when the mesh has
+/// colors, then `float nx ny nz` when it has normals; faces are
+/// `list uchar uint vertex_indices`. The vertex layout matches
+/// [`write_ply_binary`] and the full-layout reader.
+///
+/// Coordinates and normals are narrowed to `f32`; a value that is not finite
+/// as `f32` is rejected. Attribute lengths must be empty or one per vertex.
 ///
 /// # Arguments
 ///
@@ -49,9 +52,11 @@ use crate::pointcloud::PointCloud;
 ///
 /// # Errors
 ///
-/// [`PlyError::Io`] on a write failure (the file may be left partly
-/// written), or with [`std::io::ErrorKind::InvalidInput`] for an
-/// inconsistent mesh, before the file is created.
+/// [`PlyError::AttributeLengthMismatch`] if colors or normals do not have one
+/// entry per vertex, [`PlyError::NonFiniteValue`] if a vertex or normal is not
+/// finite as `f32`, or [`PlyError::Io`] on a write failure (the file may be
+/// left partly written) or with [`std::io::ErrorKind::InvalidInput`] for a
+/// triangle index out of range. Validation runs before the file is created.
 ///
 /// # Example
 ///
@@ -69,47 +74,66 @@ use crate::pointcloud::PointCloud;
 /// ```
 pub fn write_ply_mesh(path: impl AsRef<Path>, mesh: &TriangleMesh) -> Result<(), PlyError> {
     let n = mesh.vertices.len();
-    let invalid = |msg: &str| PlyError::Io(Error::new(ErrorKind::InvalidInput, msg));
-    let normals = !mesh.normals.is_empty();
-    let colors = !mesh.colors.is_empty();
-    if normals && mesh.normals.len() != n {
-        return Err(invalid("normals must be empty or one per vertex"));
+    let has_normals = !mesh.normals.is_empty();
+    let has_colors = !mesh.colors.is_empty();
+    if has_normals && mesh.normals.len() != n {
+        return Err(PlyError::AttributeLengthMismatch {
+            attribute: "normals",
+            len: mesh.normals.len(),
+            expected: n,
+        });
     }
-    if colors && mesh.colors.len() != n {
-        return Err(invalid("colors must be empty or one per vertex"));
+    if has_colors && mesh.colors.len() != n {
+        return Err(PlyError::AttributeLengthMismatch {
+            attribute: "colors",
+            len: mesh.colors.len(),
+            expected: n,
+        });
     }
     if mesh.triangles.iter().flatten().any(|&i| i as usize >= n) {
-        return Err(invalid("triangle index out of range"));
+        return Err(PlyError::Io(Error::new(
+            ErrorKind::InvalidInput,
+            "triangle index out of range",
+        )));
+    }
+    for (index, vertex) in mesh.vertices.iter().enumerate() {
+        if vertex.iter().any(|coord| !coord.is_finite()) {
+            return Err(PlyError::NonFiniteValue {
+                attribute: "point",
+                index,
+            });
+        }
+    }
+    if has_normals {
+        for (index, normal) in mesh.normals.iter().enumerate() {
+            if normal.iter().any(|coord| !coord.is_finite()) {
+                return Err(PlyError::NonFiniteValue {
+                    attribute: "normal",
+                    index,
+                });
+            }
+        }
     }
 
     let mut w = BufWriter::new(std::fs::File::create(path)?);
-    let mut header = format!(
-        "ply\nformat binary_little_endian 1.0\nelement vertex {n}\n\
-         property float x\nproperty float y\nproperty float z\n"
-    );
-    if normals {
-        header += "property float nx\nproperty float ny\nproperty float nz\n";
-    }
-    if colors {
-        header += "property uchar red\nproperty uchar green\nproperty uchar blue\n";
-    }
-    header += &format!(
-        "element face {}\nproperty list uchar uint vertex_indices\nend_header\n",
-        mesh.triangles.len()
-    );
-    w.write_all(header.as_bytes())?;
+    write_vertex_header(
+        &mut w,
+        n,
+        has_colors,
+        has_normals,
+        Format::BinaryLittleEndian,
+    )?;
+    writeln!(w, "element face {}", mesh.triangles.len())?;
+    writeln!(w, "property list uchar uint vertex_indices")?;
+    writeln!(w, "end_header")?;
     for i in 0..n {
-        for v in mesh.vertices[i] {
-            w.write_all(&v.to_le_bytes())?;
-        }
-        if normals {
-            for v in mesh.normals[i] {
-                w.write_all(&v.to_le_bytes())?;
-            }
-        }
-        if colors {
-            w.write_all(&mesh.colors[i])?;
-        }
+        write_vertex_record(
+            &mut w,
+            mesh.vertices[i],
+            has_colors.then(|| mesh.colors[i]),
+            has_normals.then(|| mesh.normals[i]),
+            Format::BinaryLittleEndian,
+        )?;
     }
     for t in &mesh.triangles {
         w.write_all(&[3u8])?;
@@ -129,6 +153,70 @@ impl Format {
             Format::BinaryLittleEndian => "binary_little_endian",
         }
     }
+}
+
+/// Write the vertex portion of the PLY header shared by the point-cloud and
+/// mesh writers. The caller appends any remaining elements and `end_header`.
+fn write_vertex_header(
+    w: &mut impl Write,
+    vertex_count: usize,
+    has_colors: bool,
+    has_normals: bool,
+    format: Format,
+) -> std::io::Result<()> {
+    writeln!(w, "ply")?;
+    writeln!(w, "format {} 1.0", format.name())?;
+    writeln!(w, "element vertex {vertex_count}")?;
+    writeln!(w, "property float x")?;
+    writeln!(w, "property float y")?;
+    writeln!(w, "property float z")?;
+    if has_colors {
+        writeln!(w, "property uchar red")?;
+        writeln!(w, "property uchar green")?;
+        writeln!(w, "property uchar blue")?;
+    }
+    if has_normals {
+        writeln!(w, "property float nx")?;
+        writeln!(w, "property float ny")?;
+        writeln!(w, "property float nz")?;
+    }
+    Ok(())
+}
+
+/// Write one vertex in the shared order: position, color, normal.
+fn write_vertex_record(
+    w: &mut impl Write,
+    position: [f32; 3],
+    color: Option<[u8; 3]>,
+    normal: Option<[f32; 3]>,
+    format: Format,
+) -> std::io::Result<()> {
+    match format {
+        Format::BinaryLittleEndian => {
+            for coord in position {
+                w.write_all(&coord.to_le_bytes())?;
+            }
+            if let Some(color) = color {
+                w.write_all(&color)?;
+            }
+            if let Some(normal) = normal {
+                for coord in normal {
+                    w.write_all(&coord.to_le_bytes())?;
+                }
+            }
+        }
+        Format::Ascii => {
+            write!(w, "{} {} {}", position[0], position[1], position[2])?;
+            if let Some(color) = color {
+                write!(w, " {} {} {}", color[0], color[1], color[2])?;
+            }
+            if let Some(normal) = normal {
+                write!(w, " {} {} {}", normal[0], normal[1], normal[2])?;
+            }
+            writeln!(w)?;
+        }
+    }
+    Ok(())
 }
 
 /// Write a point cloud as an ASCII PLY file
@@ -254,82 +342,33 @@ fn write_ply(path: &Path, cloud: &PointCloud, format: Format) -> Result<(), PlyE
     }
     validate_finite(cloud)?;
 
+    let colors = cloud.colors();
+    let normals = cloud.normals();
     let mut writer = BufWriter::new(File::create(path)?);
-    write_header(&mut writer, cloud, format)?;
-    match format {
-        Format::Ascii => write_ascii_vertices(&mut writer, cloud)?,
-        Format::BinaryLittleEndian => write_binary_vertices(&mut writer, cloud)?,
+    write_vertex_header(
+        &mut writer,
+        cloud.len(),
+        colors.is_some(),
+        normals.is_some(),
+        format,
+    )?;
+    writeln!(writer, "end_header")?;
+    for (index, point) in cloud.points().iter().enumerate() {
+        write_vertex_record(
+            &mut writer,
+            [point[0] as f32, point[1] as f32, point[2] as f32],
+            colors.map(|colors| colors[index]),
+            normals.map(|normals| {
+                [
+                    normals[index][0] as f32,
+                    normals[index][1] as f32,
+                    normals[index][2] as f32,
+                ]
+            }),
+            format,
+        )?;
     }
     writer.flush()?;
-    Ok(())
-}
-
-/// Write the PLY header for the properties present in `cloud`.
-fn write_header(w: &mut impl Write, cloud: &PointCloud, format: Format) -> std::io::Result<()> {
-    writeln!(w, "ply")?;
-    writeln!(w, "format {} 1.0", format.name())?;
-    writeln!(w, "element vertex {}", cloud.len())?;
-    writeln!(w, "property float x")?;
-    writeln!(w, "property float y")?;
-    writeln!(w, "property float z")?;
-    if cloud.colors().is_some() {
-        writeln!(w, "property uchar red")?;
-        writeln!(w, "property uchar green")?;
-        writeln!(w, "property uchar blue")?;
-    }
-    if cloud.normals().is_some() {
-        writeln!(w, "property float nx")?;
-        writeln!(w, "property float ny")?;
-        writeln!(w, "property float nz")?;
-    }
-    writeln!(w, "end_header")?;
-    Ok(())
-}
-
-/// Write one fixed-width little-endian record per vertex.
-fn write_binary_vertices(w: &mut impl Write, cloud: &PointCloud) -> std::io::Result<()> {
-    let colors = cloud.colors();
-    let normals = cloud.normals();
-    for (i, point) in cloud.points().iter().enumerate() {
-        for coord in point {
-            w.write_all(&(*coord as f32).to_le_bytes())?;
-        }
-        if let Some(colors) = colors {
-            w.write_all(&colors[i])?;
-        }
-        if let Some(normals) = normals {
-            for coord in &normals[i] {
-                w.write_all(&(*coord as f32).to_le_bytes())?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Write one space-separated line per vertex.
-fn write_ascii_vertices(w: &mut impl Write, cloud: &PointCloud) -> std::io::Result<()> {
-    let colors = cloud.colors();
-    let normals = cloud.normals();
-    for (i, point) in cloud.points().iter().enumerate() {
-        write!(
-            w,
-            "{} {} {}",
-            point[0] as f32, point[1] as f32, point[2] as f32
-        )?;
-        if let Some(colors) = colors {
-            let color = colors[i];
-            write!(w, " {} {} {}", color[0], color[1], color[2])?;
-        }
-        if let Some(normals) = normals {
-            let normal = normals[i];
-            write!(
-                w,
-                " {} {} {}",
-                normal[0] as f32, normal[1] as f32, normal[2] as f32
-            )?;
-        }
-        writeln!(w)?;
-    }
     Ok(())
 }
 
@@ -458,22 +497,22 @@ mod mesh_tests {
         write_ply_mesh(&path, &mesh)?;
         let mut want = b"ply\nformat binary_little_endian 1.0\nelement vertex 3\n\
             property float x\nproperty float y\nproperty float z\n\
-            property float nx\nproperty float ny\nproperty float nz\n\
             property uchar red\nproperty uchar green\nproperty uchar blue\n\
+            property float nx\nproperty float ny\nproperty float nz\n\
             element face 1\nproperty list uchar uint vertex_indices\nend_header\n"
             .to_vec();
-        // per vertex: x y z nx ny nz (f32 LE), then r g b; then one face
+        // per vertex: x y z (f32 LE), r g b, nx ny nz (f32 LE); then one face
         #[rustfmt::skip]
         want.extend([
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x40,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f,
             1, 2, 3,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f,
             0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0x80, 0x40, 0x00, 0x00, 0xa0, 0x40,
-            0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             4, 5, 6,
+            0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x80, 0xbf, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x80, 0x3e,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xbf, 0x00, 0x00, 0x00, 0x00,
             7, 8, 9,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xbf, 0x00, 0x00, 0x00, 0x00,
             0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
         ]);
         assert_eq!(std::fs::read(path)?, want);
@@ -488,6 +527,16 @@ mod mesh_tests {
         assert!(!path.exists());
     }
 
+    fn assert_attribute_mismatch(mesh: &TriangleMesh, attribute: &'static str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.ply");
+        let r = write_ply_mesh(&path, mesh);
+        assert!(
+            matches!(r, Err(PlyError::AttributeLengthMismatch { attribute: got, .. }) if got == attribute)
+        );
+        assert!(!path.exists());
+    }
+
     #[test]
     fn ply_mesh_rejects_bad_index() {
         let mut mesh = sample_mesh();
@@ -499,10 +548,40 @@ mod mesh_tests {
     fn ply_mesh_rejects_attribute_lengths() {
         let mut mesh = sample_mesh();
         mesh.normals = vec![[0.0, 0.0, 1.0]];
-        assert_rejected(&mesh);
+        assert_attribute_mismatch(&mesh, "normals");
         let mut mesh = sample_mesh();
         mesh.colors = vec![[255, 0, 0]];
-        assert_rejected(&mesh);
+        assert_attribute_mismatch(&mesh, "colors");
+    }
+
+    #[test]
+    fn ply_mesh_rejects_non_finite() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mesh = sample_mesh();
+        mesh.vertices[0][0] = f32::NAN;
+        let path = dir.path().join("point.ply");
+        let r = write_ply_mesh(&path, &mesh);
+        assert!(matches!(
+            r,
+            Err(PlyError::NonFiniteValue {
+                attribute: "point",
+                index: 0
+            })
+        ));
+        assert!(!path.exists());
+
+        let mut mesh = sample_mesh();
+        mesh.normals[1][2] = f32::INFINITY;
+        let path = dir.path().join("normal.ply");
+        let r = write_ply_mesh(&path, &mesh);
+        assert!(matches!(
+            r,
+            Err(PlyError::NonFiniteValue {
+                attribute: "normal",
+                index: 1
+            })
+        ));
+        assert!(!path.exists());
     }
 
     #[test]
