@@ -27,11 +27,14 @@
 //! (US 6,711,293, filed 1999) has expired, which is why OpenCV moved SIFT out
 //! of its `nonfree` module and into the main tree in 4.4.0.
 //!
-//! # Numerical contract: bit equality with the reference implementation
+//! # Numerical design: written for bit equality with the reference
 //!
-//! Unlike the rest of this crate, SIFT has no CPU twin in kornia-rs. The
-//! contract is therefore **bit equality with the reference implementation**
-//! (`assert_eq!` on descriptor bytes and keypoint fields), not a tolerance.
+//! The kernels were written to reproduce the reference implementation bit for
+//! bit, checked with `assert_eq!` on descriptor bytes and keypoint fields
+//! against dumps that are not in the repository. CI holds the assembled
+//! pipeline to OpenCV within tolerances instead
+//! (`plan::tests::matches_opencv_within_tolerance`), so a change that breaks
+//! bit equality but stays within them is not caught.
 //!
 //! Matching bit-for-bit means matching the reference's *expression trees*, not
 //! just its formulas:

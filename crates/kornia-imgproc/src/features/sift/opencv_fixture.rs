@@ -32,9 +32,10 @@ const SCALAR_REL_TOL: f32 = 1e-3;
 /// `0..=255`.
 const DESC_REL_TOL: f32 = 0.01;
 /// Keypoints allowed to go unmatched on each side: reference keypoints with no
-/// match, and returned keypoints that match none. On aarch64 both are 0;
-/// raising the contrast threshold from 0.04 to 0.045 loses 3 keypoints.
-const MAX_UNMATCHED: usize = 2;
+/// match, and returned keypoints that match none. Every measured run (aarch64,
+/// x86_64, CUDA) has 0 on both; one leaves room for a borderline keypoint,
+/// while a 6-pixel detection border (OpenCV's is 5) loses 2 and fails.
+const MAX_UNMATCHED: usize = 1;
 
 /// The crop and OpenCV's keypoints and descriptors for it.
 pub(crate) struct OpencvSift {
@@ -204,7 +205,12 @@ mod tests {
     #[test]
     fn reference_passes() {
         let want = load();
-        assert_close(&want.keypoints, &want.descriptors, &want, "reference");
+        assert_close(
+            &want.keypoints,
+            &want.descriptors,
+            &want,
+            "checker self-test (reference)",
+        );
     }
 
     /// Descriptors that lost their rounding: 0.25 per bin is about 0.6% of the
@@ -214,25 +220,30 @@ mod tests {
     fn rejects_unrounded_descriptors() {
         let want = load();
         let desc: Vec<f32> = want.descriptors.iter().map(|v| v + 0.25).collect();
-        assert_close(&want.keypoints, &desc, &want, "unrounded");
+        assert_close(
+            &want.keypoints,
+            &desc,
+            &want,
+            "checker self-test (unrounded)",
+        );
     }
 
-    /// Two keypoints dropped and four spurious ones added: the count is off by
-    /// two and all but two of the reference's keypoints match, so only the
+    /// One keypoint dropped and three spurious ones added: the count is off by
+    /// two and all but one of the reference's keypoints match, so only the
     /// check on returned keypoints that match none sees it.
     #[test]
-    #[should_panic(expected = "4 of 109 keypoints match none of OpenCV's")]
+    #[should_panic(expected = "3 of 109 keypoints match none of OpenCV's")]
     fn rejects_spurious_keypoints() {
         let want = load();
-        let mut keypoints = want.keypoints[2..].to_vec();
-        let mut desc = want.descriptors[2 * DESCR_LEN..].to_vec();
-        for i in 0..4 {
+        let mut keypoints = want.keypoints[1..].to_vec();
+        let mut desc = want.descriptors[DESCR_LEN..].to_vec();
+        for i in 0..3 {
             keypoints.push(SiftKeypoint {
                 x: -10.0 - i as f32,
                 ..want.keypoints[0]
             });
             desc.extend_from_slice(&want.descriptors[..DESCR_LEN]);
         }
-        assert_close(&keypoints, &desc, &want, "spurious");
+        assert_close(&keypoints, &desc, &want, "checker self-test (spurious)");
     }
 }
