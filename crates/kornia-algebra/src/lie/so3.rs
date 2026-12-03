@@ -177,8 +177,8 @@ impl SO3F32 {
     ///
     /// For any finite, non-zero quaternion, the calculated angle is invariant under common non-zero
     /// rescaling, provided the scaled quaternion remains finite and non-zero. Components are
-    /// scaled by their maximum magnitude and the vector norm is computed via `hypot`, avoiding
-    /// intermediate overflow or underflow even at extreme or mixed magnitudes.
+    /// scaled by their maximum magnitude to guard against intermediate overflow, and the vector
+    /// norm is computed via `hypot` to avoid underflow caused by squaring small vector components.
     ///
     /// Uses the numerically stable quaternion-based formula:
     /// `2.0 * atan2(|v|, |w|)`, where `v` is the quaternion's vector part and `w` is its scalar part.
@@ -588,8 +588,8 @@ impl SO3F64 {
     ///
     /// For any finite, non-zero quaternion, the calculated angle is invariant under common non-zero
     /// rescaling, provided the scaled quaternion remains finite and non-zero. Components are
-    /// scaled by their maximum magnitude and the vector norm is computed via `hypot`, avoiding
-    /// intermediate overflow or underflow even at extreme or mixed magnitudes.
+    /// scaled by their maximum magnitude to guard against intermediate overflow, and the vector
+    /// norm is computed via `hypot` to avoid underflow caused by squaring small vector components.
     ///
     /// Uses the numerically stable quaternion-based formula:
     /// `2.0 * atan2(|v|, |w|)`, where `v` is the quaternion's vector part and `w` is its scalar part.
