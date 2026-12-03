@@ -34,13 +34,28 @@ const NORMAL_K: usize = 20;
 ///
 /// # Returns
 ///
-/// A cloud with one point per reconstructed point, all colored and with unit
-/// normals.
+/// A cloud with one point per finite reconstructed point, all colored and with
+/// unit normals.
 pub(crate) fn build_point_cloud(
     reconstruction: &Reconstruction,
     observation_colors: &[Vec<(usize, [u8; 3])>],
 ) -> PointCloud {
-    let points: Vec<Vec3F64> = reconstruction.points.iter().map(|p| p.position).collect();
+    let is_finite =
+        |point: Vec3F64| point.x.is_finite() && point.y.is_finite() && point.z.is_finite();
+    let finite_indices: Vec<usize> = reconstruction
+        .points
+        .iter()
+        .enumerate()
+        .filter_map(|(index, point)| is_finite(point.position).then_some(index))
+        .collect();
+    let dropped = reconstruction.points.len() - finite_indices.len();
+    if dropped > 0 {
+        eprintln!("[6/6] dropped {dropped} non-finite reconstructed points");
+    }
+    let points: Vec<Vec3F64> = finite_indices
+        .iter()
+        .map(|&index| reconstruction.points[index].position)
+        .collect();
     let axes = pca_normals_axis(&points);
 
     // Group surviving observations by the point they belong to.
@@ -53,13 +68,14 @@ pub(crate) fn build_point_cloud(
 
     // One scratch buffer reused across points instead of one Vec per point.
     let mut observers: Vec<(Vec3F64, Option<[u8; 3]>)> = Vec::new();
-    let mut positions = Vec::with_capacity(reconstruction.points.len());
-    let mut colors = Vec::with_capacity(reconstruction.points.len());
-    let mut normals = Vec::with_capacity(reconstruction.points.len());
+    let mut positions = Vec::with_capacity(finite_indices.len());
+    let mut colors = Vec::with_capacity(finite_indices.len());
+    let mut normals = Vec::with_capacity(finite_indices.len());
 
-    for (pi, pt) in reconstruction.points.iter().enumerate() {
-        let p = points[pi];
-        let axis = axes[pi];
+    for (axis_index, &pi) in finite_indices.iter().enumerate() {
+        let pt = &reconstruction.points[pi];
+        let p = points[axis_index];
+        let axis = axes[axis_index];
         let track_id = pt.track_id;
 
         // Observers that actually saw this point (surviving observations).
@@ -86,6 +102,31 @@ pub(crate) fn build_point_cloud(
     }
 
     PointCloud::new(positions, Some(colors), Some(normals))
+}
+
+/// Drop points with a non-finite coordinate, keeping colors and normals aligned.
+pub(crate) fn retain_finite(cloud: PointCloud) -> PointCloud {
+    let colors = cloud.colors();
+    let normals = cloud.normals();
+    let mut points = Vec::with_capacity(cloud.len());
+    let mut kept_colors = colors.map(|_| Vec::with_capacity(cloud.len()));
+    let mut kept_normals = normals.map(|_| Vec::with_capacity(cloud.len()));
+    for (index, point) in cloud.points().iter().enumerate() {
+        if point.iter().all(|coordinate| coordinate.is_finite()) {
+            points.push(*point);
+            if let (Some(colors), Some(kept)) = (colors, kept_colors.as_mut()) {
+                kept.push(colors[index]);
+            }
+            if let (Some(normals), Some(kept)) = (normals, kept_normals.as_mut()) {
+                kept.push(normals[index]);
+            }
+        }
+    }
+    let dropped = cloud.len() - points.len();
+    if dropped > 0 {
+        eprintln!("[6/6] dropped {dropped} non-finite reconstructed points");
+    }
+    PointCloud::new(points, kept_colors, kept_normals)
 }
 
 /// Sample the RGB colour at a (sub-pixel) observation in a video frame.
@@ -231,12 +272,6 @@ fn pca_normals_axis(points: &[Vec3F64]) -> Vec<Vec3F64> {
 /// vectors; the right singular vector of the smallest singular value is the
 /// plane normal. Uses kornia-algebra's SVD instead of a local Jacobi solver.
 fn pca_normal(neighbours: &[Vec3F64]) -> Vec3F64 {
-    if neighbours
-        .iter()
-        .any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite())
-    {
-        return Vec3F64::new(0.0, 0.0, 1.0);
-    }
     let m = mean(neighbours);
     let mut cov = [[0.0f64; 3]; 3];
     for p in neighbours {
@@ -327,20 +362,28 @@ mod tests {
     }
 
     #[test]
+    fn retain_finite_keeps_attributes_aligned() {
+        let cloud = PointCloud::new(
+            vec![[0.0, 0.0, 0.0], [f64::NAN, 0.0, 0.0], [1.0, 2.0, 3.0]],
+            Some(vec![[1, 2, 3], [4, 5, 6], [7, 8, 9]]),
+            Some(vec![[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]),
+        );
+
+        let kept = retain_finite(cloud);
+        assert_eq!(kept.points(), &vec![[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]]);
+        assert_eq!(kept.colors().unwrap(), &vec![[1, 2, 3], [7, 8, 9]]);
+        assert_eq!(
+            kept.normals().unwrap(),
+            &vec![[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]
+        );
+    }
+
+    #[test]
     fn finite_normal_rejects_a_non_finite_axis() {
         assert_eq!(
             finite_normal(Vec3F64::new(f64::NAN, 0.0, 0.0)),
             Vec3F64::new(0.0, 0.0, 1.0)
         );
-    }
-
-    #[test]
-    fn pca_normal_returns_a_finite_axis_for_non_finite_input() {
-        let normal = pca_normal(&[
-            Vec3F64::new(f64::NAN, 0.0, 0.0),
-            Vec3F64::new(1.0, 0.0, 0.0),
-        ]);
-        assert_eq!(normal, Vec3F64::new(0.0, 0.0, 1.0));
     }
 
     #[test]
@@ -469,6 +512,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn build_point_cloud_skips_non_finite_positions() {
+        let tracks = test_util::synthetic_tracks();
+        let mut recon = run_sfm(
+            &tracks,
+            test_util::FX,
+            test_util::FY,
+            test_util::CX,
+            test_util::CY,
+            test_util::N_FRAMES,
+            None,
+            crate::reconstruction::ReconstructionOverrides::default(),
+        )
+        .expect("synthetic scene must reconstruct");
+        let expected = recon.points.len() - 1;
+        recon.points[0].position = Vec3F64::new(f64::NAN, 0.0, 0.0);
+
+        let cloud = build_point_cloud(&recon, &sample_observation_colors(&tracks, &[]));
+        assert_eq!(cloud.len(), expected);
+        assert!(cloud
+            .points()
+            .iter()
+            .all(|p| p.iter().all(|c| c.is_finite())));
     }
 
     #[test]

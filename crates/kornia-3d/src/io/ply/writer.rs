@@ -165,6 +165,12 @@ impl Format {
 ///   `f32`.
 /// * [`PlyError::Io`] if the file cannot be created or written.
 ///
+/// Validation runs before the file is created, so a rejected cloud leaves an
+/// existing file untouched. For a valid cloud, `File::create` truncates the
+/// destination before the first write; a write or flush error can leave a
+/// truncated or incomplete file. Write to a temporary path first if the
+/// original must be preserved.
+///
 /// Coordinates and normals are written in the cloud's own coordinate
 /// convention and units; no axis, handedness or scale conversion is applied.
 ///
@@ -596,6 +602,20 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn full_layout_round_trips_through_read_ply_binary() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("full_binary.ply");
+        let cloud = full_cloud();
+        write_ply_binary(&path, &cloud)?;
+
+        let read_back = super::super::read_ply_binary(&path, super::super::PlyType::XYZRgbNormals)?;
+        assert_eq!(read_back.points(), cloud.points());
+        assert_eq!(read_back.colors(), cloud.colors());
+        assert_eq!(read_back.normals(), cloud.normals());
         Ok(())
     }
 

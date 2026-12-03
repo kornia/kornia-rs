@@ -474,6 +474,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     eprintln!("[6/6] building point cloud and writing PLY");
     let t = Instant::now();
     let cloud = ply_writer::build_point_cloud(&reconstruction, &observation_colors);
+    let cloud = ply_writer::retain_finite(cloud);
     write_ply_binary(&args.output, &cloud)?;
     eprintln!(
         "[6/6] wrote {} vertices to {} in {:.1}s",
