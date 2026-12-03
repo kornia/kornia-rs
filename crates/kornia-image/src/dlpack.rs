@@ -36,7 +36,7 @@ pub fn image_to_dlpack<T, const C: usize>(img: Image<T, C>) -> *mut DLManagedTen
 where
     T: DlpackElem + 'static + Send,
 {
-    // Image<T,C,A> is a newtype over Tensor<T,3,A>; delegate directly.
+    // Image<T, C> is a newtype over Tensor<T, 3>; delegate directly.
     tensor_to_dlpack(img.0)
 }
 

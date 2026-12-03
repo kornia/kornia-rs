@@ -1,24 +1,36 @@
 ---
 name: kornia-code-review
-description: Use when reviewing a kornia-rs PR or diff, and as the mandatory self-review before opening one — scope and size against the linked issue (blocking), performance (copies, allocations, latency, system load), benchmark obligations, correctness traps, probing claimed checks, skill compliance, and reporting findings as measured vs inferred. Trigger on "review this PR", "review my diff", "is this ready", "self-review", "open a PR".
+description: Use when reviewing a kornia-rs PR or diff, and as the mandatory self-review before opening one. If you wrote the diff, do not run it in your own context. Start a fresh session or a subagent with no authoring context (not a fork) and have it run this skill. Covers scope and size against the linked issue (blocking), performance (copies, allocations, latency, system load), benchmark obligations, correctness traps, probing claimed checks, skill compliance, and reporting findings as measured vs inferred. Trigger on "review this PR", "review my diff", "is this ready", "self-review", "open a PR".
 ---
 
 # Reviewing kornia-rs changes
 
 Two uses, same procedure:
 
-- **Self-review (mandatory before opening a PR).** The author, or the
-  author's agent, runs this skill on `git diff main...HEAD`, fixes what it
-  finds, and pastes the final output in the PR's **Self-review** section.
-- **Review.** A maintainer starts from the author's self-review: checks its
-  findings against the diff, then runs this skill where the self-review looks
-  thin, and records what it missed (section 7).
+- **Self-review (mandatory before opening a PR).** Run this skill in a fresh
+  session, or in a subagent with no authoring context (not a fork), that works from `git diff main...HEAD`, the linked issue
+  (its text may be pasted, but §0 step 1 still blocks an issue the reviewer cannot
+  read itself) and this skill — never in the authoring session, which grades
+  reasoning it has already committed to (the eval harness runs reviewers fresh
+  and is run with a different judge model, for the same reason; see
+  `evals/README.md`). Fix what it finds, and paste the final output in the
+  PR's **Self-review** section.
+- **Review** of someone else's PR. A maintainer starts from the author's
+  self-review: checks its findings against the diff, then runs this skill
+  where the self-review looks thin, and records what it missed (section 7).
+  It is posted as a GitHub review (see Output), not as a Self-review block.
 
 Judge the change, not its author: do not speculate about whether or how AI
 was used (disclosure belongs to the author, `AI_POLICY.md`). A defect is a
 defect whoever wrote it.
 
 ## Output
+
+The checks and evidence rules apply to every review; the format depends on
+where the review goes.
+
+**Self-review** — only in the PR's **Self-review** section, which
+`pr-validation.yml` parses:
 
 ```
 Verdict: approve | request changes | comment
@@ -32,8 +44,34 @@ Every finding, scope findings included, is one line:
 An applicable section with no finding still gets one line saying what was
 checked: `§<n> — no finding — <what you checked> — [measured|inferred]`.
 `pr-validation.yml` fails a Self-review with no tagged line, with a
-blocking finding, with `Verdict: request changes`, or, when library code
-changed, without a command in `Reuse searches`.
+blocking finding, with `Verdict: request changes`, or, when library source
+code adds lines (or copies/moves into library source), without a command in
+`Reuse searches`.
+
+**Review of someone else's PR** — a GitHub review, never the block above:
+no fenced Self-review block and no `§<n> — no finding` lines in the PR
+conversation.
+
+- A finding on a line in the diff is an inline comment on that line:
+  severity first, then problem, fix and the `[measured|inferred]` tag. A
+  measured one quotes its command and output.
+- The body opens with `Verdict:`, then states the findings that have no diff
+  line (split, size, missing test or bench, unreadable issue, `PR body`) and
+  names the inline ones in a line each (an out-of-scope hunk is inline). What
+  you checked without a finding is one sentence, not a line per section. It
+  ends with `Reuse searches` (library code; a long log goes in `<details>`),
+  `Skill gaps` and the `Posted on behalf of` line (`kornia-workflow` rule 10).
+- Post body and inline comments as one review, event `REQUEST_CHANGES` for
+  request changes and `COMMENT` otherwise; an agent never posts `APPROVE`
+  (a human approves, `AI_POLICY.md`):
+  `gh api repos/kornia/kornia-rs/pulls/<n>/reviews --input <json>`
+  (`commit_id`, `event`, `body`, `comments[]` of `path`/`line`/`side`/`body`).
+  GitHub rejects the whole review if an inline comment is on a line outside
+  the diff hunks: put that finding in the body.
+- No way to post (no `gh` or network): write the review as text, the body
+  first, then each inline comment under its `path:line`.
+
+Both formats:
 
 - `path:line`: line in the new file at the PR head (old file for deleted
   lines). Findings about the PR description use `PR body`.
@@ -41,7 +79,7 @@ changed, without a command in `Reuse searches`.
   change), **minor** (worth changing), **nit** (optional). Any blocking ⇒
   verdict is request changes. Severity is per finding, as the section
   that raises it says; never lower one because other blockers already decide
-  the verdict. One problem per line: never merge findings of different
+  the verdict. One problem per finding: never merge findings of different
   severities into one.
 - Always blocking: no linked issue or an unreadable one, an out-of-scope
   hunk, a needed split, a missing Self-review. A finding whose fix is "split it out", "drop the
@@ -89,8 +127,10 @@ Being in scope does not make a change acceptable. If the issue itself asks
 for something that breaks a skill rule (e.g. reimplementing an existing
 helper), push back on the issue instead of approving it.
 
-Sections 0b–4 apply to library code (`crates/`, `kornia-py/src`,
-`kornia-cpp/src`). For tooling, CI or docs PRs, skip them and do section 4b.
+Sections 0b–4 apply to library source code (`crates/`, `kornia-py/src`,
+`kornia-py/python/kornia_rs` `.py` modules, `kornia-cpp/src`,
+`kornia-cpp/include`). For tooling, CI or docs PRs (including Markdown docs
+under `crates/` and `.pyi` typing stubs), skip them and do section 4b.
 
 ## 0b. Reuse, duplication and novelty (library code)
 
@@ -108,7 +148,7 @@ Reuse searches:
   <hit lines, path:line: text — or "no hits">
 ```
 
-Every 0b finding is its own line (separate from a section 4 finding on the
+Every 0b finding is its own finding (separate from a section 4 finding on the
 same hunk), names its search entry and is tagged `[measured]`. A reuse
 finding, or a claim that nothing existing fits, without a pasted search is
 incomplete: run it before writing the finding. Reading the code is enough to
@@ -118,7 +158,7 @@ incomplete: run it before writing the finding. Reading the code is enough to
    image with reflected borders", "rotate a vector by a quaternion"), then
    search by verb, by math and by signature, not only by the new name:
    `rg -n "fn \w*<verb>\w*" crates/`, `rg -n "<InputType>.*-> .*<OutputType>" crates/`,
-   and the owning crate from the `kornia-arch` table. Check `pub(crate)` and
+   and the owning crate in the `AGENTS.md` crate table. Check `pub(crate)` and
    private items in the same crate too. A helper on vectors, matrices or point
    sets is searched as methods of the owning crate's types too
    (`rg -n "pub fn (dot|cross|normalize|mean)" crates/kornia-algebra`). An entry
@@ -261,8 +301,15 @@ were already policy.
   section (0–6, or 0 and 4b for tooling), or, for library code, no
   `Reuse searches` block. `Verdict: approve` + `Skill gaps: none` alone is a
   placeholder.
+- A Self-review that only restates the PR body's reasoning and shows no
+  search, probe or command of its own is a placeholder: treat it as not run
+  fresh (§0b searches for library code, §4b probes for tooling; a diff with
+  nothing to probe quotes the commands it did run). Ask for it to be re-run
+  in a fresh session before reviewing the code; CI cannot see the session,
+  so the reviewer enforces this by hand.
 - Reviewers ask the author at least one concrete question about a non-obvious hunk
-  (why this bound, what happens on empty input, why this copy). No answer,
+  (why this bound, what happens on empty input, why this copy), as an inline
+  comment on that hunk. No answer,
   or an answer that contradicts the code ⇒ blocking until resolved or the
   hunk is removed. Judge the answer by its content, never by whether it
   "reads as" AI-written.

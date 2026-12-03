@@ -26,6 +26,17 @@ pub enum PnPSolverMethod {
     AP3P = 1,
 }
 
+/// The `ValueError` text for a RANSAC run that returned no pose.
+fn no_model_message(method: &str, use_sprt: bool) -> String {
+    let hint = if use_sprt {
+        "check threshold + iter budget; with use_sprt=True, an sprt_epsilon well above \
+         the inlier ratio can reject every pose"
+    } else {
+        "check threshold + iter budget"
+    };
+    format!("solve_pnp_ransac ({method}): no model recovered ({hint})")
+}
+
 /// `cv2.solvePnPRansac` analog. Recovers `(R, t)` from 3D-2D correspondences.
 ///
 /// Args:
@@ -42,7 +53,11 @@ pub enum PnPSolverMethod {
 ///     use_sprt: enable Wald's Sequential Probability Ratio Test to reject bad
 ///         hypotheses early without scanning all points (default `False`).
 ///     sprt_epsilon: expected inlier ratio passed to SPRT when `use_sprt=True`
-///         (default 0.5).
+///         (default 0.5, capped at 0.3), used until SPRT has a model to
+///         measure the ratio from. A value well above the true ratio (with
+///         the default, below about 15% inliers) makes SPRT reject good poses
+///         too, often every one, and the call raises ValueError; at or below
+///         0.05 SPRT rejects nothing until then.
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
 ///
 /// Returns:
@@ -101,16 +116,7 @@ pub fn solve_pnp_ransac_py<'py>(
         ));
     }
     crate::pyutils::require_valid_confidence(confidence)?;
-    if !(sprt_epsilon.is_finite() && sprt_epsilon > 0.0 && sprt_epsilon < 1.0) {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "sprt_epsilon must be a finite number in (0, 1)",
-        ));
-    }
-    if !(sprt_delta.is_finite() && sprt_delta > 0.0 && sprt_delta < 1.0) {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "sprt_delta must be a finite number in (0, 1)",
-        ));
-    }
+    crate::pyutils::require_valid_sprt(sprt_epsilon, sprt_delta)?;
 
     let n = world_shape[0];
 
@@ -244,9 +250,7 @@ pub fn solve_pnp_ransac_py<'py>(
                 &mut sprt_rng,
             );
             let model = result.model.ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(
-                    "solve_pnp_ransac (EPnP): no model recovered (check threshold + iter budget)",
-                )
+                pyo3::exceptions::PyValueError::new_err(no_model_message("EPnP", use_sprt))
             })?;
             (model.rotation, model.translation, result.inliers)
         }
@@ -262,9 +266,7 @@ pub fn solve_pnp_ransac_py<'py>(
                 &mut sprt_rng,
             );
             let model = result.model.ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(
-                    "solve_pnp_ransac (AP3P): no model recovered (check threshold + iter budget)",
-                )
+                pyo3::exceptions::PyValueError::new_err(no_model_message("AP3P", use_sprt))
             })?;
             (model.rotation, model.translation, result.inliers)
         }

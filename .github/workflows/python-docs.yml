@@ -20,7 +20,7 @@ jobs:
         uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
           environments: dev
 
       - name: Build kornia_rs

@@ -22,6 +22,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Match the rustfmt used by the Pixi Rustfmt check.
+      - uses: dtolnay/rust-toolchain@ebb3d1676050bfd0971c36c1e215b5751473994d # 1.96.0
+        with:
+          components: rustfmt
+
       - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
 
   toml-fmt:
@@ -33,7 +38,8 @@ jobs:
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
+          environments: dev
 
       - name: Check TOML formatting
         run: pixi run -e dev toml-fmt-check
