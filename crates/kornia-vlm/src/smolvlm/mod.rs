@@ -17,7 +17,7 @@ use crate::{
 };
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_transformers::generation::{LogitsProcessor, Sampling};
-use hf_hub::api::sync::Api;
+use hf_hub::{split_id, HFClientSync};
 use kornia_image::Image;
 use log::debug;
 use preprocessor::get_prompt_split_image;
@@ -333,9 +333,15 @@ impl SmolVlm {
     // utility function to load the model
     fn load_model(dtype: DType, device: &Device) -> Result<(SmolModel, Tokenizer), SmolVlmError> {
         let tokenizer = Tokenizer::from_pretrained("HuggingFaceTB/SmolVLM-Instruct", None)?;
-        let api = Api::new()?;
-        let repo = api.model("HuggingFaceTB/SmolVLM-Instruct".to_string());
-        let weights = repo.get("model.safetensors")?;
+        let client =
+            HFClientSync::new().map_err(|e| SmolVlmError::FailedToLoadModel(e.to_string()))?;
+        let (owner, name) = split_id("HuggingFaceTB/SmolVLM-Instruct");
+        let repo = client.model(owner, name);
+        let weights = repo
+            .download_file()
+            .filename("model.safetensors")
+            .send()
+            .map_err(|e| SmolVlmError::FailedToLoadModel(e.to_string()))?;
         let mut weights = candle_core::safetensors::load(weights, device)?;
 
         for value in weights.values_mut() {

@@ -18,7 +18,7 @@ candle-nn = { workspace = true }
 candle-transformers = { workspace = true }
 circular-buffer = { workspace = true }
 cudarc = { workspace = true, optional = true }
-hf-hub = { workspace = true }
+hf-hub = { workspace = true, features = ["blocking"] }
 kornia-image = { workspace = true }
 kornia-imgproc = { workspace = true }
 kornia-tensor = { workspace = true }

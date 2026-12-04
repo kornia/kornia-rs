@@ -1,10 +1,19 @@
 // Taken from candle-examples
-use hf_hub::api::sync::ApiRepo;
+use hf_hub::{HFRepositorySync, RepoTypeModel};
 use std::{collections::HashSet, fs, path::PathBuf};
 
 /// Loads the safetensors files for a model from the hub based on a json index file.
-pub fn hub_load_safetensors(repo: &ApiRepo, json_file: &str) -> candle_core::Result<Vec<PathBuf>> {
-    let json_file = repo.get(json_file).map_err(candle_core::Error::wrap)?;
+pub fn hub_load_safetensors(
+    repo: &HFRepositorySync<RepoTypeModel>,
+    revision: &str,
+    json_file: &str,
+) -> candle_core::Result<Vec<PathBuf>> {
+    let json_file = repo
+        .download_file()
+        .filename(json_file)
+        .revision(revision)
+        .send()
+        .map_err(candle_core::Error::wrap)?;
     let json_file = fs::File::open(json_file)?;
     let json: serde_json::Value =
         serde_json::from_reader(&json_file).map_err(candle_core::Error::wrap)?;
@@ -32,7 +41,13 @@ pub fn hub_load_safetensors(repo: &ApiRepo, json_file: &str) -> candle_core::Res
 
     let safetensors_files = safetensors_files
         .iter()
-        .map(|v| repo.get(v).map_err(candle_core::Error::wrap))
+        .map(|v| {
+            repo.download_file()
+                .filename(v)
+                .revision(revision)
+                .send()
+                .map_err(candle_core::Error::wrap)
+        })
         .collect::<candle_core::Result<Vec<_>>>()?;
 
     Ok(safetensors_files)

@@ -7,7 +7,7 @@ use std::fs;
 
 use candle_core::{DType, IndexOp, Tensor};
 use candle_transformers::generation::{LogitsProcessor, Sampling};
-use hf_hub::api::sync::Api;
+use hf_hub::{split_id, HFClientSync};
 use minijinja::{context, AutoEscape, Environment};
 use serde::Serialize;
 use tokenizers::Tokenizer;
@@ -64,10 +64,16 @@ impl TextProcessor {
             LogitsProcessor::from_sampling(config.seed, Sampling::ArgMax)
         };
 
-        let api = Api::new()?;
-        let repo = api.model(identifier.clone());
+        let client =
+            HFClientSync::new().map_err(|e| SmolVlm2Error::FailedToLoadModel(e.to_string()))?;
+        let (owner, name) = split_id(&identifier);
+        let repo = client.model(owner, name);
 
-        let path = repo.get("tokenizer_config.json")?;
+        let path = repo
+            .download_file()
+            .filename("tokenizer_config.json")
+            .send()
+            .map_err(|e| SmolVlm2Error::FailedToLoadModel(e.to_string()))?;
         let data = fs::read_to_string(path.clone())?;
         let tokenizer_config = serde_json::from_str::<serde_json::Value>(&data)?;
         let template_str = tokenizer_config["chat_template"]

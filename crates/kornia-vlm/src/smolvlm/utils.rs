@@ -24,8 +24,8 @@ impl Default for SmolVlmConfig {
 
 #[derive(thiserror::Error, Debug)]
 pub enum SmolVlmError {
-    #[error(transparent)]
-    FailedToLoadModel(#[from] hf_hub::api::sync::ApiError),
+    #[error("Failed to load model from Hugging Face Hub: {0}")]
+    FailedToLoadModel(String),
 
     #[error(transparent)]
     CandleError(#[from] candle_core::Error),

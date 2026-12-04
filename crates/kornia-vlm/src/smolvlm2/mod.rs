@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
-use hf_hub::api::sync::Api;
+use hf_hub::{split_id, HFClientSync};
 
 use crate::context::InferenceContext;
 use crate::smolvlm2::image_processor::{ImageProcessor, ImageProcessorConfig};
@@ -26,8 +26,8 @@ pub use crate::smolvlm2::text_processor::{Line, Message, Role};
 /// Utilities for the SmolVLM2 module.
 #[derive(thiserror::Error, Debug)]
 pub enum SmolVlm2Error {
-    #[error(transparent)]
-    FailedToLoadModel(#[from] hf_hub::api::sync::ApiError),
+    #[error("Failed to load model from Hugging Face Hub: {0}")]
+    FailedToLoadModel(String),
 
     #[error(transparent)]
     CandleError(#[from] candle_core::Error),
@@ -436,11 +436,21 @@ impl<const N: usize> SmolVlm2<N> {
                 Self::MODEL_IDENTIFIER
             );
 
-            let api = Api::new()?;
-            let repo = api.model(Self::MODEL_IDENTIFIER.to_string());
+            let client =
+                HFClientSync::new().map_err(|e| SmolVlm2Error::FailedToLoadModel(e.to_string()))?;
+            let (owner, name) = split_id(Self::MODEL_IDENTIFIER);
+            let repo = client.model(owner, name);
 
-            let w1 = repo.get("model-00001-of-00002.safetensors")?;
-            let w2 = repo.get("model-00002-of-00002.safetensors")?;
+            let w1 = repo
+                .download_file()
+                .filename("model-00001-of-00002.safetensors")
+                .send()
+                .map_err(|e| SmolVlm2Error::FailedToLoadModel(e.to_string()))?;
+            let w2 = repo
+                .download_file()
+                .filename("model-00002-of-00002.safetensors")
+                .send()
+                .map_err(|e| SmolVlm2Error::FailedToLoadModel(e.to_string()))?;
 
             // SAFETY: the files live in the local HF hub cache and are memory-mapped read-only.
             // Soundness requires that no other process truncates or modifies them while loaded.
