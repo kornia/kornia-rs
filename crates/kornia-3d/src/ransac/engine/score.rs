@@ -104,9 +104,10 @@ pub(crate) struct Score<O> {
 
 /// The best hypothesis so far: model, score and inlier mask.
 ///
-/// The engine replaces it only through [`Incumbent::consider`], which installs
-/// a model together with its own score and mask, so `score.support` is always
-/// the support of [`Self::inliers`] and both describe [`Self::model`].
+/// The engine replaces it only through [`Incumbent::consider`] and
+/// [`Incumbent::install`], which install a model together with its own score
+/// and mask, so `score.support` is always the support of [`Self::inliers`] and
+/// both describe [`Self::model`].
 #[derive(Debug, Clone)]
 pub(crate) struct Incumbent<M, O> {
     /// Best model, or `None` before the first accepted candidate.
@@ -152,10 +153,17 @@ impl<M: Clone, O: Objective> Incumbent<M, O> {
         if !score.objective.beats(&self.score.objective, ties) {
             return false;
         }
+        self.install(model, score, mask);
+        true
+    }
+
+    /// Replace the incumbent unconditionally, swapping `mask` into place as
+    /// [`Self::consider`] does.
+    #[inline]
+    pub(crate) fn install(&mut self, model: &M, score: Score<O>, mask: &mut Vec<bool>) {
         self.model = Some(model.clone());
         self.score = score;
         std::mem::swap(&mut self.inliers, mask);
-        true
     }
 }
 

@@ -104,17 +104,18 @@ pub trait Estimator {
     ///
     /// [`run`] and [`run_with_rng`] call this once at the end, after
     /// [`Self::refit`], with the incumbent model and its inlier samples (there
-    /// may be no more than `SAMPLE_SIZE`). Push 0 or more candidates into
-    /// `out`; the driver clears it first, scores each candidate on all samples
-    /// and keeps one only if it scores at least as well as the incumbent (with
-    /// [`ThresholdConsensus`], has at least as many inliers), so the returned
-    /// mask belongs to the returned model. [`run_parallel`] does not call it.
+    /// may be no more than `SAMPLE_SIZE`). A returned model becomes the result
+    /// whatever its score: the driver scores it on all samples and returns its
+    /// own inlier mask and score, which may count fewer inliers than `model`
+    /// had. Return `None` when the refinement fails. [`run_parallel`] does not
+    /// call it.
     ///
-    /// The default pushes nothing. The PnP estimators start Levenberg–Marquardt
+    /// The default returns `None`. The PnP estimators run Levenberg–Marquardt
     /// from `model`, which also works where their refit from scratch fails,
     /// such as on coplanar points.
-    fn polish(&self, model: &Self::Model, inliers: &[Self::Sample], out: &mut Vec<Self::Model>) {
-        let _ = (model, inliers, out);
+    fn polish(&self, model: &Self::Model, inliers: &[Self::Sample]) -> Option<Self::Model> {
+        let _ = (model, inliers);
+        None
     }
 
     /// Compute residuals for an entire sample slice in one call.

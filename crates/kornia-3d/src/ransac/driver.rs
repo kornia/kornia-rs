@@ -4,8 +4,9 @@
 //! produce a [`RansacResult`]. [`run_with_rng`] is a preset of the staged
 //! engine (`super::engine`): an [`Estimator`] adapted as the problem, a
 //! consensus scorer, optional SPRT verification, LO-RANSAC every
-//! `lo_every` accepted hypotheses, and a final non-minimal refit that wins
-//! ties. [`run_parallel`] keeps its own loop.
+//! `lo_every` accepted hypotheses, a final non-minimal refit that wins ties,
+//! and the estimator's [`Estimator::polish`]. [`run_parallel`] keeps its own
+//! loop.
 //!
 //! Pre-allocates every per-iteration scratch buffer (residuals, inlier
 //! masks, sample-index slots, model out-vec) so the hot loop performs
@@ -136,7 +137,11 @@ where
 ///   replaces it if it scores strictly higher.
 /// - **Final refit:** the best model's inliers are refit once more (when there
 ///   are more than `E::SAMPLE_SIZE`); a refit that scores at least as high
-///   replaces it. The returned mask is always that of the returned model.
+///   replaces it.
+/// - **Polish:** [`Estimator::polish`] then refines the best model on its own
+///   inliers, and a polished model replaces it whatever its score.
+///
+/// The returned mask and score are always those of the returned model.
 pub fn run_with_rng<E, C, S, R>(
     estimator: &E,
     consensus: &C,
@@ -465,8 +470,9 @@ where
         }
     }
 
-    /// Refit on the final inliers, then polish the incumbent on its own
-    /// inliers ([`Estimator::polish`]); both win ties.
+    /// Refit on the final inliers (the refit wins ties), then polish the
+    /// incumbent on its own inliers ([`Estimator::polish`]) and return the
+    /// polished model with its own mask, whatever its score.
     fn final_fit(&mut self, stage: &mut StageContext<'_, EstimatorProblem<'a, E>, Sc, T, R>) {
         if stage.best.model.is_none() {
             return;
@@ -488,16 +494,11 @@ where
                 .problem
                 .collect_inliers(&stage.best.inliers, &mut self.inlier_samples);
         }
-        let Some(model) = stage.best.model.clone() else {
+        let Some(model) = stage.best.model.as_ref() else {
             return;
         };
-        self.models.clear();
-        stage
-            .problem
-            .estimator
-            .polish(&model, &self.inlier_samples, &mut self.models);
-        for model in &self.models {
-            stage.consider_derived(model, Ties::AcceptTies);
+        if let Some(polished) = stage.problem.estimator.polish(model, &self.inlier_samples) {
+            stage.install_derived(&polished);
         }
     }
 }
@@ -1440,9 +1441,11 @@ mod tests {
     }
 
     /// One-dimensional model through one sample, whose polish shifts the
-    /// model by `shift` and records the inliers it was handed.
+    /// model by `shift` and records the inliers it was handed. Its refit
+    /// returns `refit_to`, if set.
     struct ShiftPolish {
         shift: f64,
+        refit_to: Option<f64>,
         polished_on: std::cell::RefCell<Vec<f64>>,
     }
 
@@ -1459,20 +1462,26 @@ mod tests {
             (sample - model) * (sample - model)
         }
 
-        // No refit, so the final fit's only derived candidate is the polish.
-        fn refit(&self, _inliers: &[f64], _out: &mut Vec<f64>) {}
+        fn refit(&self, _inliers: &[f64], out: &mut Vec<f64>) {
+            out.extend(self.refit_to);
+        }
 
-        fn polish(&self, model: &f64, inliers: &[f64], out: &mut Vec<f64>) {
+        fn polish(&self, model: &f64, inliers: &[f64]) -> Option<f64> {
             self.polished_on.replace(inliers.to_vec());
-            out.push(model + self.shift);
+            Some(model + self.shift)
         }
     }
 
     /// Run `run` with a unit threshold; returns the result and the inliers the
     /// polish saw.
-    fn run_shift_polish(samples: &[f64], shift: f64) -> (RansacResult<f64>, Vec<f64>) {
+    fn run_shift_polish(
+        samples: &[f64],
+        shift: f64,
+        refit_to: Option<f64>,
+    ) -> (RansacResult<f64>, Vec<f64>) {
         let est = ShiftPolish {
             shift,
+            refit_to,
             polished_on: Default::default(),
         };
         let cfg = RansacConfig {
@@ -1498,27 +1507,38 @@ mod tests {
     /// all five and is returned with its own mask and score.
     #[test]
     fn final_fit_keeps_a_polish_that_gains_inliers() {
-        let (result, polished_on) = run_shift_polish(&[0.0, 0.0, 0.0, 1.5, 1.5], 0.75);
+        let (result, polished_on) = run_shift_polish(&[0.0, 0.0, 0.0, 1.5, 1.5], 0.75, None);
         assert_eq!(polished_on, [0.0, 0.0, 0.0]);
         assert_eq!(result.model, Some(0.75));
         assert_eq!(result.inliers, [true; 5]);
         assert_eq!(result.score, 5.0);
     }
 
-    /// The polish from 0 to 2 covers only the two samples at 1.5: rejected.
+    /// The polish from 0 to 2 covers only the two samples at 1.5. It is still
+    /// returned, with that mask and score.
     #[test]
-    fn final_fit_rejects_a_polish_that_loses_inliers() {
-        let (result, polished_on) = run_shift_polish(&[0.0, 0.0, 0.0, 1.5, 1.5], 2.0);
+    fn final_fit_installs_a_polish_that_loses_inliers() {
+        let (result, polished_on) = run_shift_polish(&[0.0, 0.0, 0.0, 1.5, 1.5], 2.0, None);
         assert_eq!(polished_on, [0.0, 0.0, 0.0]);
-        assert_eq!(result.model, Some(0.0));
-        assert_eq!(result.inliers, [true, true, true, false, false]);
-        assert_eq!(result.score, 3.0);
+        assert_eq!(result.model, Some(2.0));
+        assert_eq!(result.inliers, [false, false, false, true, true]);
+        assert_eq!(result.score, 2.0);
+    }
+
+    /// A refit to 0.75 replaces the three-inlier incumbent at 0 with all five
+    /// samples; the polish then starts from the refit, on its inliers.
+    #[test]
+    fn final_fit_polishes_the_refit_on_its_own_inliers() {
+        let (result, polished_on) = run_shift_polish(&[0.0, 0.0, 0.0, 1.5, 1.5], 0.0, Some(0.75));
+        assert_eq!(polished_on, [0.0, 0.0, 0.0, 1.5, 1.5]);
+        assert_eq!(result.model, Some(0.75));
+        assert_eq!(result.inliers, [true; 5]);
     }
 
     /// The polish from 0 to 0.5 keeps the same three inliers: it wins the tie.
     #[test]
     fn final_fit_keeps_a_polish_at_equal_support() {
-        let (result, _) = run_shift_polish(&[0.0, 0.0, 0.0, 5.0], 0.5);
+        let (result, _) = run_shift_polish(&[0.0, 0.0, 0.0, 5.0], 0.5, None);
         assert_eq!(result.model, Some(0.5));
         assert_eq!(result.inliers, [true, true, true, false]);
         assert_eq!(result.score, 3.0);
@@ -1528,7 +1548,7 @@ mod tests {
     /// polish still runs.
     #[test]
     fn final_fit_polishes_a_minimal_inlier_set() {
-        let (result, polished_on) = run_shift_polish(&[0.0, 5.0, 10.0], 0.5);
+        let (result, polished_on) = run_shift_polish(&[0.0, 5.0, 10.0], 0.5, None);
         assert_eq!(polished_on.len(), 1);
         assert_eq!(result.model, Some(polished_on[0] + 0.5));
         assert_eq!(result.score, 1.0);

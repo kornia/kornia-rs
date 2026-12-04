@@ -24,13 +24,14 @@
 //! (local optimization, repairs, final fits) never pass the verifier;
 //! schedules offer them through [`StageContext::consider_derived`], which
 //! scores them exhaustively and replaces the incumbent through
-//! [`Incumbent::consider`] under an explicit [`Ties`] rule, so a returned
-//! model always comes with its own mask and score.
+//! [`Incumbent::consider`] under an explicit [`Ties`] rule, or install them
+//! unconditionally through [`StageContext::install_derived`]. Either way a
+//! returned model always comes with its own mask and score.
 //!
 //! This is phase A of #1171: each public entry point plugs in *legacy*
 //! components that reproduce its previous loop exactly, including its RNG
 //! stream, tie rules and draw accounting. Deliberate behaviour changes come
-//! later, one at a time.
+//! later, one at a time; #1463 phase 1 changed the final fits.
 
 mod score;
 mod sprt;
@@ -345,6 +346,15 @@ impl<P: Problem, Sc: Scorer<P>, T: Termination, R> StageContext<'_, P, Sc, T, R>
             self.improved = true;
         }
         accepted
+    }
+
+    /// Score a derived candidate exhaustively and make it the incumbent
+    /// whatever its score, with its own mask.
+    pub(crate) fn install_derived(&mut self, model: &P::Model) {
+        let score = self.scorer.score_full(self.problem, model, self.ws);
+        self.best.install(model, score, &mut self.ws.mask);
+        self.termination.on_new_best(score.support, self.draws);
+        self.improved = true;
     }
 }
 

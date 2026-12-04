@@ -271,7 +271,7 @@ pub fn solve_pnp_ransac_py<'py>(
         }
     };
 
-    // 2. Return the driver's result as it is: its final refit is the only
-    //    refinement, so the mask belongs to the returned pose.
+    // 2. Return the driver's result as it is: it ends with a refit and an LM
+    //    polish, and its mask belongs to the returned pose.
     process_model(rotation, translation, &inliers)
 }

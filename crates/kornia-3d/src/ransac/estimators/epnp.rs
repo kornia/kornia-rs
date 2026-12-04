@@ -184,19 +184,18 @@ impl Estimator for EPnPEstimator {
     /// Levenberg–Marquardt (20 iterations) from `model` over `inliers`; needs
     /// at least four. Unlike [`Self::refit`], which solves EPnP from scratch,
     /// it also works on coplanar points.
-    fn polish(&self, model: &Self::Model, inliers: &[Self::Sample], out: &mut Vec<Self::Model>) {
-        if let Some(pose) = super::polish_pnp_pose(
+    fn polish(&self, model: &Self::Model, inliers: &[Self::Sample]) -> Option<Self::Model> {
+        super::polish_pnp_pose(
             &self.k,
             self.distortion.as_ref(),
             &model.rotation,
             &model.translation,
             inliers,
-        ) {
-            out.push(EPnPModel {
-                rotation: pose.rotation,
-                translation: pose.translation,
-            });
-        }
+        )
+        .map(|pose| EPnPModel {
+            rotation: pose.rotation,
+            translation: pose.translation,
+        })
     }
 
     fn residual(&self, model: &Self::Model, sample: &Self::Sample) -> f64 {
@@ -332,18 +331,15 @@ mod tests {
             translation,
         };
         let est = EPnPEstimator::new(scene.k);
-        let mut out = Vec::new();
-        est.polish(&model, &scene.matches, &mut out);
-        assert_eq!(out.len(), 1);
-        let (rotation_deg, translation_m) = scene.pose_error(&out[0].rotation, &out[0].translation);
+        let polished = est
+            .polish(&model, &scene.matches)
+            .expect("polish on 20 points");
+        let (rotation_deg, translation_m) =
+            scene.pose_error(&polished.rotation, &polished.translation);
         assert!(rotation_deg < 0.01, "rotation error {rotation_deg} deg");
         assert!(translation_m < 1e-3, "translation error {translation_m} m");
 
-        out.clear();
-        est.polish(&model, &scene.matches[..4], &mut out);
-        assert_eq!(out.len(), 1);
-        out.clear();
-        est.polish(&model, &scene.matches[..3], &mut out);
-        assert!(out.is_empty());
+        assert!(est.polish(&model, &scene.matches[..4]).is_some());
+        assert!(est.polish(&model, &scene.matches[..3]).is_none());
     }
 }
