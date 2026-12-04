@@ -30,8 +30,10 @@ import time
 
 import numpy as np
 
-# Replica: 1200x680, fx=fy=600, cx=599.5, cy=339.5, depth scale 6553.5
-INTR = dict(w=1200, h=680, fx=600.0, fy=600.0, cx=599.5, cy=339.5, depth_scale=6553.5)
+# Replica: 1200x680, fx=fy=600, published cx=599.5, cy=339.5 (pixel centres at
+# half-integers); with rint (centres at integers) that is 599.0, 339.0, as in
+# examples/tsdf_replica. Depth scale 6553.5.
+INTR = dict(w=1200, h=680, fx=600.0, fy=600.0, cx=599.0, cy=339.0, depth_scale=6553.5)
 SEED_PRED, SEED_GT = 0, 1
 CULL_DMIN, CULL_DMAX, CULL_MARGIN = 0.1, 7.0, 0.05
 DEFAULT_CACHE = os.path.join(os.path.expanduser("~"), ".cache", "kornia-tsdf-score")
