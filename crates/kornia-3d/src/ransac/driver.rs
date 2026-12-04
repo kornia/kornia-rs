@@ -136,13 +136,7 @@ where
 {
     let n = samples.len();
     if n < E::SAMPLE_SIZE || cfg.max_iterations == 0 {
-        return RansacResult {
-            model: None,
-            inliers: Vec::new(),
-            num_iterations: 0,
-            score: f64::NEG_INFINITY,
-            termination_reason: TerminationReason::InsufficientSamples,
-        };
+        return result_without_model(0, TerminationReason::InsufficientSamples);
     }
 
     let mut problem = EstimatorProblem {
@@ -185,19 +179,28 @@ where
     // A hypothesis with no inliers can still outscore the empty incumbent;
     // it is not returned as a model.
     if best.score.support == 0 {
-        return RansacResult {
-            model: None,
-            inliers: Vec::new(),
-            num_iterations: draws,
-            score: f64::NEG_INFINITY,
-            termination_reason,
-        };
+        return result_without_model(draws, termination_reason);
     }
     RansacResult {
         model: best.model,
         inliers: best.inliers,
         num_iterations: draws,
         score: best.score.objective.0,
+        termination_reason,
+    }
+}
+
+/// The result of a run that returns no model: an empty mask and the worst
+/// score.
+fn result_without_model<M>(
+    num_iterations: usize,
+    termination_reason: TerminationReason,
+) -> RansacResult<M> {
+    RansacResult {
+        model: None,
+        inliers: Vec::new(),
+        num_iterations,
+        score: f64::NEG_INFINITY,
         termination_reason,
     }
 }

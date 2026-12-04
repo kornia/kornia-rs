@@ -264,7 +264,7 @@ impl Sampler for PrefixSampler {
 /// # Returns
 ///
 /// The best pose with its inlier mask over `matches`, or `Ok(None)` when no
-/// draw gives a pose.
+/// draw gives a pose with at least one inlier.
 ///
 /// # Errors
 ///

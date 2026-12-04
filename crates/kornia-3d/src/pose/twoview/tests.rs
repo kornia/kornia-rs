@@ -2137,16 +2137,23 @@ fn two_view_fails_on_a_plane_without_parallax() {
 /// Forward motion towards a plane: the homography wins and its two best poses
 /// tie, and no epipolar inlier lies off the plane, so there is no epipolar
 /// pose to fall back to. The estimate reports the homography's ambiguity.
-/// Falling back here returns a pose 8.4° off in rotation and 61° in
-/// translation direction.
+///
+/// - At ±0.3 px, falling back returns a pose 8.4° off in rotation and 61° in
+///   translation direction.
+/// - At ±0.7 px, many plane points miss the 1 px homography threshold while
+///   staying epipolar inliers. Counting them as off the plane (a factor of 1
+///   instead of [`OFF_PLANE_THRESHOLD_FACTOR`]) would fall back to a pose 25°
+///   off in translation direction.
 #[test]
 fn two_view_on_a_plane_reports_the_ambiguous_homography() {
-    let s = plane_scene(2, 3.0, Vec3F64::new(0.0, 0.0, 0.4), 0.3);
-    let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
-    assert!(
-        matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
-        "expected AmbiguousCheirality, got {result:?}"
-    );
+    for (seed, noise_px) in [(2, 0.3), (21, 0.7)] {
+        let s = plane_scene(seed, 3.0, Vec3F64::new(0.0, 0.0, 0.4), noise_px);
+        let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
+        assert!(
+            matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
+            "±{noise_px} px: expected AmbiguousCheirality, got {result:?}"
+        );
+    }
 }
 
 /// The epipolar pose's runner-up passes nearly as many points as the winner:
