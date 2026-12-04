@@ -213,6 +213,121 @@ class TestSemverChecks(unittest.TestCase):
                 rc_pass = semver_checks.run_semver_checks(pr_number=77, **kw)
                 self.assertEqual(rc_pass, 0)
 
+    def test_removed_crate_and_publish_order_drop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir(parents=True)
+            rel_script = root / "scripts" / "release_rust.sh"
+            rel_script.write_text(
+                "PUBLISH_ORDER=(\n  kornia-algebra\n  kornia-gone\n)\n", encoding="utf-8",
+            )
+            c_alg = root / "crates" / "kornia-algebra"
+            c_alg.mkdir(parents=True)
+            (c_alg / "Cargo.toml").write_text('[package]\nname = "kornia-algebra"\n', "utf-8")
+            (root / "changelog.d").mkdir()
+            (root / "changelog.d" / "88.breaking.md").write_text("Removed crate.\n", "utf-8")
+
+            base_release = "PUBLISH_ORDER=(\n  kornia-algebra\n  kornia-gone\n)\n"
+            base_release_rc = 0
+            diff_text = "crates/kornia-gone/Cargo.toml\n"
+            missing_at_base: set[str] = set()
+            cargo_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd: list[str], **_kw) -> subprocess.CompletedProcess[str]:
+                sub = cmd[1] if cmd[0] == "git" else None
+                if sub == "merge-base":
+                    return subprocess.CompletedProcess(cmd, 0, "deadbeef12345678\n", "")
+                if sub == "diff":
+                    return subprocess.CompletedProcess(cmd, 0, diff_text, "")
+                if sub == "cat-file":
+                    missing = any(c in cmd[3] for c in missing_at_base)
+                    return subprocess.CompletedProcess(cmd, int(missing), "", "")
+                if sub == "show":
+                    if cmd[2].endswith(":scripts/release_rust.sh"):
+                        return subprocess.CompletedProcess(cmd, base_release_rc, base_release, "")
+                    return subprocess.CompletedProcess(cmd, 0, '[package]\nname = "a"\n', "")
+                cargo_cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            kw = dict(base_ref="origin/main", root=root, release_script=rel_script)
+            buf = io.StringIO()
+            with (
+                mock.patch("semver_checks.subprocess.run", side_effect=fake_subproc),
+                contextlib.redirect_stdout(buf),
+                contextlib.redirect_stderr(buf),
+            ):
+                # 1. Cargo.toml removed in HEAD -> fails without breaking.md, passes with it.
+                self.assertEqual(semver_checks.run_semver_checks(pr_number=99, **kw), 1)
+                self.assertIn(
+                    "SemVer break in kornia-gone: publishable crate removed or dropped",
+                    buf.getvalue(),
+                )
+                diff_text = "crates/kornia-gone/Cargo.toml\nchangelog.d/88.breaking.md\n"
+                self.assertEqual(semver_checks.run_semver_checks(pr_number=88, **kw), 0)
+                self.assertEqual(cargo_cmds, [])
+
+                # 2. Dropped from PUBLISH_ORDER (Cargo.toml still exists, crate untouched).
+                c_gone = root / "crates" / "kornia-gone"
+                c_gone.mkdir(parents=True)
+                (c_gone / "Cargo.toml").write_text('[package]\nname = "kornia-gone"\n', "utf-8")
+                rel_script.write_text("PUBLISH_ORDER=(\n  kornia-algebra\n)\n", encoding="utf-8")
+                diff_text = "scripts/release_rust.sh\n"
+                self.assertEqual(semver_checks.run_semver_checks(pr_number=99, **kw), 1)
+                diff_text = "scripts/release_rust.sh\nchangelog.d/88.breaking.md\n"
+                self.assertEqual(semver_checks.run_semver_checks(pr_number=88, **kw), 0)
+
+                # 3. --crates override: unrelated crate does not flag drop; dropped crate works.
+                diff_text = "scripts/release_rust.sh\n"
+                self.assertEqual(
+                    semver_checks.run_semver_checks(
+                        pr_number=99, crates_override=["kornia-algebra"], **kw,
+                    ),
+                    0,
+                )
+                self.assertEqual(len(cargo_cmds), 1)
+                cargo_cmds.clear()
+                self.assertEqual(
+                    semver_checks.run_semver_checks(
+                        pr_number=99, crates_override=["kornia-gone"], **kw,
+                    ),
+                    1,
+                )
+                self.assertEqual(cargo_cmds, [])
+
+                # 4. Both dropped from PUBLISH_ORDER and Cargo.toml missing in HEAD.
+                (c_gone / "Cargo.toml").unlink()
+                diff_text = "scripts/release_rust.sh\ncrates/kornia-gone/Cargo.toml\n"
+                self.assertEqual(semver_checks.run_semver_checks(pr_number=99, **kw), 1)
+                diff_text = (
+                    "scripts/release_rust.sh\ncrates/kornia-gone/Cargo.toml\n"
+                    "changelog.d/88.breaking.md\n"
+                )
+                self.assertEqual(semver_checks.run_semver_checks(pr_number=88, **kw), 0)
+
+                # 5. Fallback when scripts/release_rust.sh did not exist at baseline_rev.
+                base_release_rc = 128
+                base_release = ""
+                rel_script.write_text(
+                    "PUBLISH_ORDER=(\n  kornia-algebra\n  kornia-gone\n)\n", encoding="utf-8",
+                )
+                diff_text = "crates/kornia-algebra/src/lib.rs\n"
+                self.assertEqual(semver_checks.run_semver_checks(pr_number=99, **kw), 0)
+                self.assertEqual(len(cargo_cmds), 1)
+                cargo_cmds.clear()
+
+                # 6. Brand-new crate still skipped cleanly.
+                missing_at_base.add("kornia-new")
+                rel_script.write_text(
+                    "PUBLISH_ORDER=(\n  kornia-algebra\n  kornia-new\n)\n", encoding="utf-8",
+                )
+                c_new = root / "crates" / "kornia-new"
+                c_new.mkdir(parents=True)
+                (c_new / "Cargo.toml").write_text('[package]\nname = "kornia-new"\n', "utf-8")
+                diff_text = "scripts/release_rust.sh\ncrates/kornia-new/Cargo.toml\n"
+                self.assertEqual(semver_checks.run_semver_checks(pr_number=99, **kw), 0)
+                self.assertIn("Skipping kornia-new: did not exist at", buf.getvalue())
+                self.assertEqual(cargo_cmds, [])
+
 
 if __name__ == "__main__":
     unittest.main()
