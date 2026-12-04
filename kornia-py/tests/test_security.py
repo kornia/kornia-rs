@@ -90,12 +90,30 @@ def test_pose_graph_optimize_contiguous_still_works():
     np.testing.assert_allclose(t_out, t)
 
 
-def test_ransac_homography_rejects_misaligned_points():
+def test_find_homography_and_essential_reject_misaligned_points():
     buf = np.zeros(20 * 2 * 8 + 1, np.uint8)
     pts = np.frombuffer(buf.data, dtype=np.float64, count=40, offset=1).reshape(20, 2)
     assert not pts.flags.aligned
     with pytest.raises(ValueError, match="aligned"):
-        K.k3d.ransac_homography(pts, pts)
+        K.k3d.find_homography(pts, pts, method=8)
+    with pytest.raises(ValueError, match="aligned"):
+        K.k3d.find_essential_normalized(pts, pts)
+
+
+def test_solve_pnp_ransac_rejects_unaligned_stride_packed_record():
+    # Base pointer is 8-byte aligned, but element strides (27, 9) are not
+    # multiples of sizeof(f64) = 8 — ndarray::as_array would miscompute offsets.
+    dt = np.dtype([("b", "<f8"), ("a", "u1")], align=False)
+    rec = np.zeros((10, 3), dtype=dt)
+    world_view = rec["b"]
+    assert world_view.ctypes.data % 8 == 0
+    assert not world_view.flags.aligned
+    img = np.zeros((10, 2), dtype=np.float64)
+    k_mat = np.eye(3, dtype=np.float64)
+    with pytest.raises(ValueError, match="aligned"):
+        K.k3d.solve_pnp_ransac(world_view, img, k_mat)
+    with pytest.raises(ValueError, match="aligned"):
+        K.k3d.solve_pnp_ransac_normalized(world_view, img)
 
 
 def test_match_descriptors_rejects_strided_input():

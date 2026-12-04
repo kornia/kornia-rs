@@ -214,8 +214,8 @@ fn bench_ransac_homography_refit(c: &mut Criterion) {
             threshold: H_REFIT_THRESHOLD_PX,
             min_inliers: H_REFIT_MIN_INLIERS,
             random_seed: Some(42),
-            confidence: None,
             refit: true,
+            ..Default::default()
         };
         // The refit only runs on a winner that passes the support gate.
         let res = ransac_homography(&x1, &x2, &params).expect("setup: RANSAC must find H");

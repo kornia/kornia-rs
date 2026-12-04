@@ -1,5 +1,5 @@
-"""Affine BA, ``find_fundamental`` and TSDF types, and a permissive fallback for
-other ``kornia_rs.k3d`` APIs."""
+"""Affine BA, two-view RANSAC, PnP RANSAC, and TSDF types, with a permissive
+fallback for other ``kornia_rs.k3d`` APIs."""
 
 from typing import Any, Literal, Optional, Sequence
 
@@ -41,19 +41,103 @@ def bundle_adjust_affine(
     max_trials: int = 30,
 ) -> AffineBaResult: ...
 
-def find_fundamental(
+class PnPSolverMethod:
+    EPnP: PnPSolverMethod
+    AP3P: PnPSolverMethod
+
+def find_homography(
     pts1: npt.NDArray[np.float64],
     pts2: npt.NDArray[np.float64],
     method: int = 0,
     ransac_threshold: float = 3.0,
     max_iterations: int = 2000,
+    min_inliers: int = 4,
+    seed: Optional[int] = 0,
+    *,
+    confidence: float = 0.9999,
+    refit: bool = True,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
+
+def find_fundamental(
+    pts1: npt.NDArray[np.float64],
+    pts2: npt.NDArray[np.float64],
+    method: int = 8,
+    ransac_threshold: float = 1.0,
+    max_iterations: int = 2000,
     min_inliers: int = 8,
-    seed: Optional[int] = None,
+    seed: Optional[int] = 0,
     *,
     solver: Literal["7point", "8point"] = "7point",
     confidence: float = 0.9999,
     refit: bool = False,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
+
+def find_essential(
+    pts1: npt.NDArray[np.float64],
+    pts2: npt.NDArray[np.float64],
+    k1: npt.NDArray[np.float64],
+    k2: Optional[npt.NDArray[np.float64]] = None,
+    *,
+    ransac_threshold: float = 1.0,
+    max_iterations: int = 2000,
+    min_inliers: int = 5,
+    seed: Optional[int] = 0,
+    confidence: float = 0.9999,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
+
+def find_essential_normalized(
+    pts1: npt.NDArray[np.float64],
+    pts2: npt.NDArray[np.float64],
+    *,
+    ransac_threshold: float = 0.001,
+    max_iterations: int = 2000,
+    min_inliers: int = 5,
+    seed: Optional[int] = 0,
+    confidence: float = 0.9999,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
+
+def solve_pnp_ransac(
+    world: npt.NDArray[np.float64],
+    image: npt.NDArray[np.float64],
+    k: npt.NDArray[np.float64],
+    method: PnPSolverMethod = ...,
+    threshold: float = 4.0,
+    max_iterations: int = 1000,
+    confidence: float = 0.999,
+    lo_every: int = 0,
+    seed: Optional[int] = 0,
+    use_sprt: bool = False,
+    sprt_epsilon: float = 0.5,
+    sprt_delta: float = 0.01,
+    *,
+    refine: bool = True,
+) -> tuple[
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.uint8],
+    int,
+]: ...
+
+def solve_pnp_ransac_normalized(
+    world: npt.NDArray[np.float64],
+    normalized_image: npt.NDArray[np.float64],
+    method: PnPSolverMethod = ...,
+    threshold: float = 0.01,
+    max_iterations: int = 1000,
+    confidence: float = 0.999,
+    lo_every: int = 0,
+    seed: Optional[int] = 0,
+    use_sprt: bool = False,
+    sprt_epsilon: float = 0.5,
+    sprt_delta: float = 0.01,
+    *,
+    refine: bool = True,
+) -> tuple[
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.uint8],
+    int,
+]: ...
 
 class TsdfVolume:
     """Sparse TSDF volume (8^3 voxel blocks) fused from pinhole depth images.

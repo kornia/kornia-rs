@@ -178,7 +178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // RANSAC mode: robust estimation
         let ransac_params = kpnp::RansacParams {
             max_iterations: 100,
-            reproj_threshold_px: 2.0,
+            threshold: 2.0,
             confidence: 0.99,
             random_seed: Some(42),
             refine: true,
@@ -196,6 +196,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             },
+            ..Default::default()
         };
 
         let ransac_result = kpnp::solve_pnp_ransac(

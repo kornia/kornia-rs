@@ -1,103 +1,81 @@
 //! Generic RANSAC infrastructure shared by all robust geometry estimators.
 //!
-//! The module is split into three orthogonal traits so that each axis can vary
-//! independently:
+//! For built-in geometry problems use the canonical presets directly:
+//! - Fundamental, essential and homography: [`crate::pose::ransac_fundamental`],
+//!   [`crate::pose::ransac_fundamental_8point`], [`crate::pose::ransac_essential_5pt`],
+//!   [`crate::pose::ransac_essential_5pt_normalized`], [`crate::pose::ransac_homography`],
+//!   and [`crate::pose::TwoViewEstimator`].
+//! - Perspective-n-Point: [`crate::pnp::solve_pnp_ransac`] and
+//!   [`crate::pnp::solve_pnp_ransac_normalized`].
 //!
-//! - [`Estimator`] knows how to fit a model from a minimal sample and how to
-//!   compute the per-sample residual under that model. One impl per geometric
-//!   problem (fundamental, essential, homography, PnP, triangulation, ...).
+//! For custom geometric models (such as multi-camera rig PnP in
+//! [`crate::pnp::rig`] or generalized P3P), compose three orthogonal traits:
+//!
+//! - [`Estimator`] knows how to fit a model from a minimal sample and compute
+//!   the per-sample residual under that model.
 //! - [`Consensus`] turns a vector of residuals into a scalar score plus an
-//!   inlier mask. Swap [`ThresholdConsensus`] for vanilla RANSAC or a future
-//!   MAGSAC++ scorer for threshold-free σ-consensus, without touching the
-//!   estimator.
-//! - [`Sampler`] draws minimal subsets. [`UniformSampler`] is the default;
-//!   PROSAC-style guided sampling can plug in later.
+//!   inlier mask ([`ThresholdConsensus`] for hard-threshold RANSAC).
+//! - [`Sampler`] draws minimal subsets ([`UniformSampler`] is the default).
 //!
 //! [`run`](crate::ransac::run) / [`run_with_rng`](crate::ransac::run_with_rng)
 //! consume one of each and emit a [`RansacResult`](crate::ransac::RansacResult).
 //!
 //! # One loop
-//! Every robust estimator in this crate runs on the same crate-private
-//! staged loop: [`run`](crate::ransac::run) here, the two-view entry points in [`crate::pose`]
-//! (`ransac_fundamental`, `ransac_essential_5pt`, `ransac_homography`) and
-//! [`crate::pnp::solve_pnp_ransac`]. Each plugs its own sampling, scoring,
-//! termination and refinement components into that loop, so improvements
-//! such as LO-RANSAC, SPRT or σ-consensus land once instead of per
-//! estimator. [`run_parallel`](crate::ransac::run_parallel) is still a
-//! separate loop.
+//! Every robust estimator in this crate runs on the same crate-private staged
+//! serial loop: [`run`](crate::ransac::run) here, the two-view entry points in
+//! [`crate::pose`], and [`crate::pnp::solve_pnp_ransac`].
 
 mod config;
 mod driver;
 pub(crate) mod engine;
-pub mod estimators;
 pub mod kernels;
-pub mod magsac;
 pub(crate) mod residuals;
 mod result;
 pub mod samples;
 pub mod sprt;
 
-pub use config::{is_valid_confidence, ConsensusKind, RansacConfig};
-pub use driver::{run, run_parallel, run_with_rng};
+pub use config::{is_valid_confidence, RansacConfig};
+pub use driver::{run, run_with_rng};
+pub use engine::TerminationReason;
 pub use kernels::{
     CauchyKernel, HuberKernel, IdentityKernel, RobustKernel, RobustKernelKind, TukeyKernel,
 };
-pub use magsac::MagsacConsensus;
 pub use result::RansacResult;
 pub use samples::{Match2d2d, Match2d3d};
 pub use sprt::{SPRTConfig, SPRTState};
 
 use rand::{Rng, RngExt};
 
-/// A minimal-sample model fitter and residual evaluator.
-///
-/// Implementations are typically zero-sized config carriers (e.g. a
-/// `FundamentalEstimator` with a normalisation flag) — the `&self` receiver
-/// keeps the door open for tunable solver parameters without leaking them
-/// through a thread-local.
+/// A minimal-sample model fitter and residual evaluator for custom RANSAC compositions.
 pub trait Estimator {
-    /// The fitted geometric model (e.g. `Mat3F64` for F/E/H).
+    /// The fitted geometric model.
     type Model;
 
-    /// One observation consumed by the estimator (e.g. a 2D-2D match for
-    /// two-view geometry, a 2D-3D pair for PnP).
+    /// One observation consumed by the estimator.
     type Sample;
 
-    /// Number of samples a minimal solver needs (7 for F7pt, 8 for F8pt, 5 for E5pt,
-    /// 4 for H, 3 for P3P).
+    /// Number of samples a minimal solver needs (e.g. 3 for P3P, 4 for H, 5 for E, 7 for F).
     const SAMPLE_SIZE: usize;
 
-    /// Fit candidate models from exactly `SAMPLE_SIZE` samples.
+    /// Fit candidate models from `SAMPLE_SIZE` samples.
     ///
-    /// Pushes 0 or more candidate models into `out`. Most solvers produce
-    /// at most one (F-8pt, H-4pt, EPnP); F-7pt returns up to three, while
-    /// Nistér's 5-point essential or P3P may produce up to ~10. The driver
-    /// clears `out` before each call and scores every candidate it returns.
-    ///
-    /// A degenerate sample (collinear points, numerical collapse) should
-    /// leave `out` empty so the driver skips the hypothesis without
-    /// polluting the score distribution.
+    /// Pushes 0 or more candidate models into `out`. The driver clears `out`
+    /// before each call and scores every candidate it returns. A degenerate
+    /// sample should leave `out` empty.
     fn fit(&self, samples: &[Self::Sample], out: &mut Vec<Self::Model>);
 
     /// Per-sample residual under `model`. Lower is better. The numeric scale
-    /// is estimator-defined (Sampson distance squared, reprojection error
-    /// squared, ...) — see each impl for details.
+    /// is estimator-defined.
     fn residual(&self, model: &Self::Model, sample: &Self::Sample) -> f64;
 
     /// Non-minimal refit on a (typically larger) inlier subset.
     ///
-    /// Used by the LO-RANSAC step: after a hypothesis lands, the driver
-    /// collects its inlier set and calls `refit` to produce a polished
-    /// model from the full inlier population. Estimators backed by a
-    /// least-squares solver that scales with N (`fundamental_8point`,
-    /// `homography_dlt`) override this to call the over-determined path;
-    /// the default implementation calls [`Self::fit`] on the first
-    /// `SAMPLE_SIZE` inliers, which is correct but loses the LO benefit.
+    /// Used by the LO-RANSAC step and final refit: after a hypothesis lands,
+    /// the driver collects its inlier set and calls `refit` to produce a
+    /// refined model from the full inlier population. The default
+    /// implementation does nothing unless overridden.
     fn refit(&self, inliers: &[Self::Sample], out: &mut Vec<Self::Model>) {
-        if inliers.len() < Self::SAMPLE_SIZE {
-            return;
-        }
-        self.fit(&inliers[..Self::SAMPLE_SIZE], out);
+        let _ = (inliers, out);
     }
 
     /// Locally refine `model` on its own inliers.
@@ -107,12 +85,7 @@ pub trait Estimator {
     /// may be no more than `SAMPLE_SIZE`). A returned model becomes the result
     /// whatever its score: the driver scores it on all samples and returns its
     /// own inlier mask and score, which may count fewer inliers than `model`
-    /// had. Return `None` when the refinement fails. [`run_parallel`] does not
-    /// call it.
-    ///
-    /// The default returns `None`. The PnP estimators run Levenberg–Marquardt
-    /// from `model`, which also works where their refit from scratch fails,
-    /// such as on coplanar points.
+    /// had. Return `None` when no polish applies or refinement fails.
     fn polish(&self, model: &Self::Model, inliers: &[Self::Sample]) -> Option<Self::Model> {
         let _ = (model, inliers);
         None
@@ -120,72 +93,14 @@ pub trait Estimator {
 
     /// Compute residuals for an entire sample slice in one call.
     ///
-    /// Default impl loops [`Self::residual`]. Estimators with non-trivial
-    /// per-hypothesis precomputation (transpose, intrinsics caching, etc.)
-    /// should override to hoist that work out of the inner loop — the RANSAC
-    /// driver calls this once per scored model, so any setup amortises across
-    /// all `samples.len()` evaluations.
-    ///
-    /// `out.len() == samples.len()` is expected (the driver pre-sizes the
-    /// scratch buffer). If the lengths differ, only the first
-    /// `min(out.len(), samples.len())` residuals are written; implementations
-    /// must never write past either slice.
+    /// Default impl loops [`Self::residual`]. Estimators with per-hypothesis
+    /// precomputation can override to hoist that work out of the inner loop.
+    /// Only the first `min(out.len(), samples.len())` residuals are written.
     fn residual_batch(&self, model: &Self::Model, samples: &[Self::Sample], out: &mut [f64]) {
         for (o, s) in out.iter_mut().zip(samples) {
             *o = self.residual(model, s);
         }
     }
-
-    /// Evaluate a hard inlier threshold while producing its mask.
-    ///
-    /// Estimators with a vectorized residual kernel can override this hook to
-    /// fuse residual evaluation and thresholding, and may stop once the
-    /// remaining observations cannot beat `best_inlier_count`. Returning
-    /// `None` requests the portable `residual_batch` plus [`Consensus`]
-    /// path. This hook is only used with [`ThresholdConsensus`] and without
-    /// SPRT, so custom consensus strategies retain their exact behavior.
-    ///
-    /// `residuals` is reusable driver scratch and is provided so an override
-    /// can batch residual evaluation without allocating. On
-    /// [`ThresholdInlierResult::Complete`], `inliers_out` must contain one
-    /// entry per sample. Its contents are ignored after `Pruned`.
-    ///
-    /// # Arguments
-    ///
-    /// * `model` - Hypothesis being evaluated.
-    /// * `samples` - All observations, in their original scoring order.
-    /// * `threshold` - Strict residual cutoff, in the estimator's units.
-    /// * `best_inlier_count` - Support of the incumbent hypothesis.
-    /// * `residuals` - Reusable scratch with one entry per observation.
-    /// * `inliers_out` - Reusable mask, complete only on `Complete`.
-    ///
-    /// # Returns
-    ///
-    /// `None` to use the generic path, or a completed count or exact rejection.
-    ///
-    /// # Errors
-    ///
-    /// This method is infallible; unsupported inputs should return `None`.
-    fn threshold_inliers(
-        &self,
-        _model: &Self::Model,
-        _samples: &[Self::Sample],
-        _threshold: f64,
-        _best_inlier_count: usize,
-        _residuals: &mut [f64],
-        _inliers_out: &mut Vec<bool>,
-    ) -> Option<ThresholdInlierResult> {
-        None
-    }
-}
-
-/// Result of an estimator-specific hard-threshold scoring pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThresholdInlierResult {
-    /// All samples were evaluated and this many satisfy the strict threshold.
-    Complete(usize),
-    /// The unevaluated suffix cannot beat the current best inlier count.
-    Pruned,
 }
 
 /// Reduces a vector of residuals to a scalar score plus an inlier mask.
@@ -201,22 +116,8 @@ pub trait Consensus {
 
     /// Return the strict hard threshold when this consensus is plain RANSAC.
     ///
-    /// The default keeps arbitrary consensus implementations on the generic
-    /// residual-vector path. [`ThresholdConsensus`] exposes its threshold so
-    /// estimators with an opt-in fused kernel can avoid a second pass.
-    ///
-    /// # Arguments
-    ///
-    /// This method takes no arguments beyond the consensus strategy.
-    ///
-    /// # Returns
-    ///
-    /// A strict residual cutoff, or `None` for any other scoring strategy.
-    /// Returning `Some` promises a score equal to the strict inlier count.
-    ///
-    /// # Errors
-    ///
-    /// This method is infallible.
+    /// [`ThresholdConsensus`] exposes its threshold so SPRT verification uses
+    /// the exact same cutoff as consensus scoring.
     ///
     /// # Example
     ///
@@ -234,8 +135,7 @@ pub trait Consensus {
 pub struct ConsensusOutcome {
     /// Hypothesis quality. Higher is better.
     pub score: f64,
-    /// Number of samples flagged as inliers (informational; redundant with
-    /// the mask but cached to avoid a second scan in the driver).
+    /// Number of samples flagged as inliers.
     pub inlier_count: usize,
 }
 
@@ -251,8 +151,7 @@ pub trait Sampler {
 /// Hard-threshold consensus — classic RANSAC.
 ///
 /// Inlier iff `residual < threshold`; score = inlier count. The threshold is
-/// in the same units the [`Estimator::residual`] returns (commonly squared
-/// pixels for Sampson / reprojection).
+/// in the same units the [`Estimator::residual`] returns.
 #[derive(Debug, Clone, Copy)]
 pub struct ThresholdConsensus {
     /// Inlier acceptance threshold (residual units defined by the estimator).
@@ -338,7 +237,6 @@ const FLOYD_MAX_AMOUNT: usize = 12;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kornia_algebra::{Mat3F64, Vec2F64};
 
     /// The allocation-free sampler must reproduce `rand::seq::index::sample`
     /// exactly, including the RNG state it leaves behind, so seeded RANSAC
@@ -367,30 +265,5 @@ mod tests {
             }
             assert_eq!(ours_rng.random::<u64>(), rand_rng.random::<u64>());
         }
-    }
-
-    /// Regression: `out.len() == samples.len()` was only a debug_assert, so in
-    /// release builds the SIMD kernels wrote past a short `out` slice.
-    fn check_residual_batch_stays_in_bounds<E>(est: &E)
-    where
-        E: Estimator<Sample = Match2d2d, Model = Mat3F64>,
-    {
-        let samples = vec![Match2d2d::new(Vec2F64::new(1.0, 2.0), Vec2F64::new(3.0, 4.0)); 64];
-        let sentinel = -12345.0;
-        let mut buf = vec![sentinel; 68];
-        est.residual_batch(&Mat3F64::IDENTITY, &samples, &mut buf[..4]);
-        assert!(buf[..4].iter().all(|&r| r != sentinel));
-        assert!(buf[4..].iter().all(|&r| r == sentinel), "wrote past `out`");
-
-        // Longer `out` than `samples`: only the prefix is written.
-        let mut buf = vec![sentinel; 8];
-        est.residual_batch(&Mat3F64::IDENTITY, &samples[..3], &mut buf);
-        assert!(buf[3..].iter().all(|&r| r == sentinel));
-    }
-
-    #[test]
-    fn residual_batch_short_out_stays_in_bounds() {
-        check_residual_batch_stays_in_bounds(&estimators::FundamentalEstimator);
-        check_residual_batch_stays_in_bounds(&estimators::HomographyEstimator);
     }
 }

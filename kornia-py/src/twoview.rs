@@ -28,7 +28,7 @@ use kornia_3d::pose::{
 };
 use kornia_algebra::{Mat3F64, Vec2F64};
 
-use crate::pyutils::{mask_to_py, mat3_to_py, unpack_mat3, unpack_pts};
+use crate::pyutils::{mask_to_py, mat3_to_py, unpack_mat3, unpack_point_pair};
 
 /// Result of a two-view pose estimate. Field access mirrors the Rust
 /// `TwoViewResult`; all matrices are row-major float64.
@@ -88,21 +88,7 @@ fn unpack_two_view_inputs(
     k1: &Bound<'_, PyArray2<f64>>,
     k2: Option<&Bound<'_, PyArray2<f64>>>,
 ) -> PyResult<(Vec<Vec2F64>, Vec<Vec2F64>, Mat3F64, Mat3F64)> {
-    if !pts1.is_c_contiguous() || !pts2.is_c_contiguous() {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "point arrays must be C-contiguous",
-        ));
-    }
-    let s1 = pts1.shape();
-    let s2 = pts2.shape();
-    if s1[1] != 2 || s2[1] != 2 || s1[0] != s2[0] {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-            "expected (N, 2) float64 arrays with matching length, got ({}, {}) and ({}, {})",
-            s1[0], s1[1], s2[0], s2[1]
-        )));
-    }
-    let x1 = unpack_pts(pts1)?;
-    let x2 = unpack_pts(pts2)?;
+    let (x1, x2) = unpack_point_pair(pts1, pts2)?;
     let k1_mat = unpack_mat3(k1)?;
     let k2_mat = match k2 {
         Some(k) => unpack_mat3(k)?,
@@ -229,8 +215,8 @@ impl PyFundamental8ptSolver {
                     threshold,
                     min_inliers,
                     random_seed: seed,
-                    confidence: None,
                     refit,
+                    ..RansacParams::DEFAULT
                 },
             },
         }
@@ -301,8 +287,8 @@ impl PyEssentialNister5ptSolver {
                     threshold,
                     min_inliers,
                     random_seed: seed,
-                    confidence: None,
                     refit,
+                    ..RansacParams::DEFAULT
                 },
             },
         }

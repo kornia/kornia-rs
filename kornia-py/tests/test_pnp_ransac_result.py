@@ -1,18 +1,17 @@
-"""What `kornia_rs.k3d.solve_pnp_ransac` returns.
+"""What `kornia_rs.k3d.solve_pnp_ransac` and `solve_pnp_ransac_normalized` return.
 
-The binding returns the generic RANSAC driver's result as it is: the pose, its
-inlier mask and its count. The driver ends with a refit (EPnP with LM over the
-inliers), kept only if it does not lose inliers, and then a polish (LM from the
-RANSAC pose over its inliers), kept whenever it succeeds. Both are rescored on
-all points, so the mask always belongs to the returned pose (kornia-rs#1463
-phase 1). The binding used to run that polish itself, after the driver, and
-return the mask of the pose before it.
+The bindings route directly to `kornia_3d::pnp::solve_pnp_ransac` and
+`solve_pnp_ransac_normalized`: same engine, 4-point EPnP / 3-point AP3P minimal
+solvers, adaptive without-replacement cap, optional SPRT/LO, and post-sampling
+EPnP refit + incumbent LM polish (disabled when `refine=False`). Both refit and
+polish are rescored on all points, so the mask always belongs to the returned
+pose.
 """
 
 import numpy as np
 import pytest
 
-from kornia_rs.k3d import PnPSolverMethod, solve_pnp_ransac
+from kornia_rs.k3d import PnPSolverMethod, solve_pnp_ransac, solve_pnp_ransac_normalized
 
 # Pure numerics on objects private to each call: the stress run's 8 threads still
 # run every test at once, but 50 iterations each only repeat that work (#1466).
@@ -185,3 +184,27 @@ def test_returned_pose_is_a_local_minimum_on_its_inliers(method):
             dt = np.zeros(3)
             dt[axis] = step * 0.1
             assert cost(R, t + dt) >= base * (1 - 1e-4)
+
+
+def test_solve_pnp_ransac_refine_false_skips_polish():
+    world, image = _four_point_scene()
+    R_raw, t_raw, _, count_raw = solve_pnp_ransac(
+        world, image, K, method=PnPSolverMethod.EPnP, threshold=20.0, seed=1, refine=False
+    )
+    R_ref, t_ref, _, count_ref = solve_pnp_ransac(
+        world, image, K, method=PnPSolverMethod.EPnP, threshold=20.0, seed=1, refine=True
+    )
+    assert count_raw == 4 and count_ref == 4
+    assert _cost(world, image, R_ref, t_ref) < _cost(world, image, R_raw, t_raw)
+
+
+def test_solve_pnp_ransac_normalized_recovers_pose():
+    world, image = _scene(seed=5)
+    norm_image = np.ascontiguousarray((image - K[:2, 2]) / np.array([K[0, 0], K[1, 1]]))
+    R, t, mask, count = solve_pnp_ransac_normalized(
+        world, norm_image, method=PnPSolverMethod.EPnP, threshold=4.0 / 800.0, seed=2
+    )
+    assert count >= 55
+    assert int(mask.sum()) == count
+    assert _rotation_error_deg(R) < 0.5
+    assert np.linalg.norm(t - T_TRUE) < 0.1

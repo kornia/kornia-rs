@@ -28,10 +28,9 @@
 //! unconditionally through [`StageContext::install_derived`]. Either way a
 //! returned model always comes with its own mask and score.
 //!
-//! This is phase A of #1171: each public entry point plugs in *legacy*
-//! components that reproduce its previous loop exactly, including its RNG
-//! stream, tie rules and draw accounting. Deliberate behaviour changes come
-//! later, one at a time; #1463 phase 1 changed the final fits.
+//! Every public RANSAC entry point in `kornia-3d` (the generic driver,
+//! two-view F/E/H presets, and PnP presets) runs through this engine and
+//! shares [`AdaptiveCap`] and [`TerminationReason`].
 
 mod score;
 mod sprt;
@@ -41,7 +40,10 @@ pub(crate) use score::{
     CountThenResidual, Incumbent, InlierCount, MaxScore, Objective, Score, Ties,
 };
 pub(crate) use sprt::SprtVerifier;
-pub(crate) use termination::{adaptive_max_iters, GenericCap, TwoViewCap};
+#[cfg(test)]
+pub(crate) use termination::adaptive_max_iters;
+pub(crate) use termination::AdaptiveCap;
+pub use termination::TerminationReason;
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -230,6 +232,12 @@ pub(crate) trait Termination {
     /// counts rejected samples, reads `draws` in [`Self::done`] instead.
     #[inline]
     fn after_draw(&mut self, _draws: usize, _improved: bool, _best_support: usize) {}
+
+    /// Why the loop stopped after `draws` draws.
+    #[inline]
+    fn reason(&self, _draws: usize) -> TerminationReason {
+        TerminationReason::MaxIterations
+    }
 }
 
 /// When local optimization, degeneracy recovery and final fits run.
@@ -358,17 +366,20 @@ impl<P: Problem, Sc: Scorer<P>, T: Termination, R> StageContext<'_, P, Sc, T, R>
     }
 }
 
-/// Run the staged loop and return the number of draws made.
+/// Run the staged loop and return `(draws, termination_reason)`.
 ///
-/// `best` is the initial (normally empty) incumbent and receives the result;
-/// `ws` holds the scratch buffers the components expect.
+/// `termination_reason` is captured immediately when the sampling loop exits,
+/// before post-sampling hooks (`after_sampling` / `final_fit`) can update the
+/// incumbent or notify termination. `best` is the initial (normally empty)
+/// incumbent and receives the result; `ws` holds the scratch buffers the
+/// components expect.
 pub(crate) fn run<P, S, V, Sc, Sch, T, R>(
     problem: &mut P,
     parts: &mut Components<S, V, Sc, Sch, T>,
     best: &mut Incumbent<P::Model, Sc::Objective>,
     ws: &mut Workspace,
     rng: &mut R,
-) -> usize
+) -> (usize, TerminationReason)
 where
     P: Problem,
     S: MinimalSampler<R>,
@@ -437,6 +448,10 @@ where
             .after_draw(draws, improved, best.score.support);
     }
 
+    // Capture why the sampling loop stopped before post-sampling refinement
+    // can touch `termination` via `consider_derived` / `install_derived`.
+    let reason = parts.termination.reason(draws);
+
     let mut stage = StageContext {
         problem,
         scorer: &mut parts.scorer,
@@ -449,7 +464,7 @@ where
     };
     parts.schedule.after_sampling(&mut stage);
     parts.schedule.final_fit(&mut stage);
-    draws
+    (draws, reason)
 }
 
 #[cfg(test)]
@@ -562,22 +577,22 @@ mod tests {
     }
 
     impl Recorder {
-        fn note_residuals<R>(&mut self, stage: &StageContext<'_, Values, Count, Budget, R>) {
+        fn note_residuals<T, R>(&mut self, stage: &StageContext<'_, Values, Count, T, R>) {
             self.complete_residuals_seen += stage.ws.residuals_complete as usize;
         }
     }
 
-    impl<R> Schedule<Values, Count, Budget, R> for Recorder {
+    impl<T: Termination, R> Schedule<Values, Count, T, R> for Recorder {
         fn on_raw_accept(&mut self) {
             self.log.push("accept");
         }
 
-        fn after_draw(&mut self, stage: &mut StageContext<'_, Values, Count, Budget, R>) {
+        fn after_draw(&mut self, stage: &mut StageContext<'_, Values, Count, T, R>) {
             self.log.push("draw");
             self.note_residuals(stage);
         }
 
-        fn after_sampling(&mut self, stage: &mut StageContext<'_, Values, Count, Budget, R>) {
+        fn after_sampling(&mut self, stage: &mut StageContext<'_, Values, Count, T, R>) {
             self.log.push("after_sampling");
             self.note_residuals(stage);
             if let Some(model) = self.derived {
@@ -586,7 +601,7 @@ mod tests {
             }
         }
 
-        fn final_fit(&mut self, stage: &mut StageContext<'_, Values, Count, Budget, R>) {
+        fn final_fit(&mut self, stage: &mut StageContext<'_, Values, Count, T, R>) {
             self.log.push("final_fit");
             self.note_residuals(stage);
             if let Some(model) = self.derived {
@@ -681,7 +696,7 @@ mod tests {
         };
         let mut best = Incumbent::new(vec![false; n]);
         let mut ws = Workspace::new(vec![false; n]);
-        let draws = run(
+        let (draws, _) = run(
             problem,
             &mut parts,
             &mut best,
@@ -832,5 +847,63 @@ mod tests {
             parts.termination.draws_seen,
             [(1, true, 3), (2, false, 3), (3, false, 3)]
         );
+    }
+
+    #[test]
+    fn stagnation_reason_is_preserved_after_post_sampling_refit() {
+        // Sampling rejects all raw candidates and stagnates after 5 draws;
+        // `final_fit` then improves the incumbent via `consider_derived`.
+        let mut problem = Values::new(vec![0.0, 0.1, 0.2, 5.0]);
+        let mut parts = Components {
+            sampler: UniformDraw,
+            verifier: RejectAll,
+            scorer: Count,
+            schedule: Recorder {
+                derived: Some(0.1),
+                ..Default::default()
+            },
+            termination: AdaptiveCap::new(100, 4, 1, 0.99).with_stagnation(5),
+        };
+        let mut best = Incumbent::new(vec![false; 4]);
+        let mut ws = Workspace::new(vec![false; 4]);
+        let (draws, reason) = run(
+            &mut problem,
+            &mut parts,
+            &mut best,
+            &mut ws,
+            &mut StdRng::seed_from_u64(3),
+        );
+        assert_eq!(draws, 5);
+        assert_eq!(best.score.support, 3);
+        assert_eq!(reason, TerminationReason::Stagnation);
+    }
+
+    #[test]
+    fn max_iterations_reason_is_preserved_when_final_fit_reaches_full_support() {
+        // Sampling rejects all raw candidates and exhausts `max_draws = 4`;
+        // `final_fit` then finds a model matching all 3 observations.
+        let mut problem = Values::new(vec![0.0, 0.1, 0.2]);
+        let mut parts = Components {
+            sampler: UniformDraw,
+            verifier: RejectAll,
+            scorer: Count,
+            schedule: Recorder {
+                derived: Some(0.1),
+                ..Default::default()
+            },
+            termination: AdaptiveCap::new(4, 3, 1, 0.99),
+        };
+        let mut best = Incumbent::new(vec![false; 3]);
+        let mut ws = Workspace::new(vec![false; 3]);
+        let (draws, reason) = run(
+            &mut problem,
+            &mut parts,
+            &mut best,
+            &mut ws,
+            &mut StdRng::seed_from_u64(3),
+        );
+        assert_eq!(draws, 4);
+        assert_eq!(best.score.support, 3);
+        assert_eq!(reason, TerminationReason::MaxIterations);
     }
 }

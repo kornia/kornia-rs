@@ -78,15 +78,31 @@ pub(crate) fn require_ptr_aligned(
     )))
 }
 
-/// Require the data pointer of `arr` to be aligned for `T`.
+/// Require the data pointer and every byte stride of `arr` to be aligned for `T`.
 ///
-/// Needed before `as_array()` (ndarray views, which honour arbitrary strides
-/// but assume aligned elements) on arrays that may be misaligned views.
+/// Needed before `as_array()`: `rust-numpy` converts NumPy byte strides into
+/// element strides by integer-dividing by `size_of::<T>()`, so a strided view
+/// whose byte stride is not a multiple of `size_of::<T>()` (for example a
+/// field view into a packed structured array) would silently miscompute element
+/// addresses even when the base pointer itself is aligned.
 pub(crate) fn require_aligned<T: Element, D: Dimension>(
     arr: &Bound<'_, PyArray<T, D>>,
     what: impl std::fmt::Display,
 ) -> PyResult<()> {
-    require_ptr_aligned(arr.data() as *const u8, std::mem::align_of::<T>(), what)
+    let elem_size = std::mem::size_of::<T>();
+    require_ptr_aligned(arr.data() as *const u8, std::mem::align_of::<T>(), &what)?;
+    if elem_size > 0
+        && !arr
+            .strides()
+            .iter()
+            .all(|&s| s.unsigned_abs().is_multiple_of(elem_size))
+    {
+        return Err(PyValueError::new_err(format!(
+            "{what} has byte strides not aligned to {elem_size} bytes for its dtype; pass a copy \
+             (np.ascontiguousarray(...) / .copy())"
+        )));
+    }
+    Ok(())
 }
 
 /// Require `arr` to be C-contiguous with a data pointer aligned for `T`.
@@ -271,6 +287,27 @@ pub(crate) fn unpack_pts(arr: &Bound<'_, PyArray2<f64>>) -> PyResult<Vec<Vec2F64
         .chunks_exact(2)
         .map(|p| Vec2F64::new(p[0], p[1]))
         .collect())
+}
+
+/// Validate and copy two matching `(N, 2)` C-contiguous float64 point arrays.
+pub(crate) fn unpack_point_pair(
+    pts1: &Bound<'_, PyArray2<f64>>,
+    pts2: &Bound<'_, PyArray2<f64>>,
+) -> PyResult<(Vec<Vec2F64>, Vec<Vec2F64>)> {
+    if !pts1.is_c_contiguous() || !pts2.is_c_contiguous() {
+        return Err(PyValueError::new_err("point arrays must be C-contiguous"));
+    }
+    let s1 = pts1.shape();
+    let s2 = pts2.shape();
+    if s1[1] != 2 || s2[1] != 2 || s1[0] != s2[0] {
+        return Err(PyValueError::new_err(format!(
+            "expected (N, 2) float64 arrays with matching length, got ({}, {}) and ({}, {})",
+            s1[0], s1[1], s2[0], s2[1]
+        )));
+    }
+    let x1 = unpack_pts(pts1)?;
+    let x2 = unpack_pts(pts2)?;
+    Ok((x1, x2))
 }
 
 /// Validate and copy a `(3, 3)` C-contiguous float64 numpy array into a

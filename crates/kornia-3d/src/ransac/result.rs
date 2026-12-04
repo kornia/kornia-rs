@@ -1,11 +1,12 @@
 //! RANSAC driver output.
 
-/// Result of a RANSAC run.
+use super::TerminationReason;
+
+/// Result of a generic RANSAC run ([`super::run`] / [`super::run_with_rng`]).
 ///
-/// Holds owned data only — no borrows, no trait objects — so the type can be
-/// returned from `kornia-py` bindings as a `#[pyclass(frozen)]` without
-/// lifetime gymnastics.
+/// Holds owned data only — no borrows, no trait objects.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RansacResult<M> {
     /// The returned model, or `None` if no hypothesis produced any inliers:
     /// the best-scoring model after the final refit, then replaced by the
@@ -15,13 +16,14 @@ pub struct RansacResult<M> {
     /// Inlier mask of [`Self::model`], aligned to the input sample slice.
     /// Empty iff `model` is `None`.
     pub inliers: Vec<bool>,
-    /// Number of hypotheses actually evaluated (may be < `max_iters` due to
-    /// early termination from the confidence bound).
+    /// Number of minimal samples drawn before the sampling loop stopped.
     pub num_iters: u32,
-    /// Consensus score of [`Self::model`]. Higher is better. Units depend on
-    /// the active consensus strategy (inlier count for threshold, σ-weighted
-    /// sum for MAGSAC++).
+    /// Consensus score of [`Self::model`]. Higher is better. Units are defined
+    /// by the active [`super::Consensus`] strategy (inlier count for
+    /// [`super::ThresholdConsensus`]).
     pub score: f64,
+    /// Why the sampling loop stopped.
+    pub termination_reason: TerminationReason,
 }
 
 impl<M> RansacResult<M> {
