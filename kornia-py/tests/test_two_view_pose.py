@@ -276,3 +276,38 @@ def test_solver_repr_round_trips():
     assert "[0.4]" in repr(lm)
 
     assert repr(K.k3d.NoopRefiner()) == "NoopRefiner()"
+
+
+def _planar_pair(seed: int = 0, n: int = 120, n_outliers: int = 20, noise: float = 0.3):
+    """Matches on the plane z = 5 m in camera 1, seen from a camera turned 5°
+    about y and moved 0.5 m along x, with pixel noise and random outliers."""
+    rng = np.random.default_rng(seed)
+    world = np.column_stack([rng.uniform(-2, 2, n), rng.uniform(-1.5, 1.5, n), np.full(n, 5.0)])
+    a = np.deg2rad(5.0)
+    r = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    t = np.array([0.5, 0.0, 0.0])
+
+    def project(p):
+        uv = p[:, :2] / p[:, 2:] * np.array([K_MH01[0, 0], K_MH01[1, 1]]) + K_MH01[:2, 2]
+        return uv + rng.normal(scale=noise, size=uv.shape)
+
+    pts1, pts2 = project(world), project(world @ r.T + t)
+    out = rng.choice(n, size=n_outliers, replace=False)
+    pts2[out] = rng.uniform([0, 0], [752, 480], size=(n_outliers, 2))
+    return np.ascontiguousarray(pts1), np.ascontiguousarray(pts2)
+
+
+def test_homography_arm_does_not_refit():
+    """The homography arm runs with the Rust builder's defaults, no refit, in
+    both Python entry points: on a planar scene the winning H is exactly what
+    `ransac_homography` (which never refits) returns for the same settings."""
+    pts1, pts2 = _planar_pair(seed=1, noise=0.1)
+    h_plain, _, _ = K.k3d.ransac_homography(
+        pts1, pts2, threshold=1.0, max_iterations=2000, min_inliers=8, seed=7
+    )
+
+    via_class = K.k3d.TwoViewEstimator(seed=7).estimate(pts1, pts2, K_MH01)
+    via_fn = K.k3d.two_view_estimate(pts1, pts2, K_MH01, seed=7)
+    for pose in (via_class, via_fn):
+        assert pose.model_type == "homography"
+        np.testing.assert_array_equal(pose.model, h_plain)

@@ -427,6 +427,8 @@ impl PyNoopRefiner {
 ///     homography_max_iterations: H-arm RANSAC iteration cap. Default 2000.
 ///     homography_threshold: H-arm reprojection threshold (px). Default 1.0.
 ///     homography_min_inliers: required inliers to accept H. Default 8.
+///         The H arm does not refit its inliers, as in the Rust builder's
+///         default.
 ///     homography_inlier_ratio: prefer H when
 ///         `H_inliers > ratio * epipolar_inliers`. Default 0.8.
 ///     min_parallax_deg: triangulation-time parallax floor. Default 1.0.
@@ -464,13 +466,13 @@ impl PyTwoViewEstimator {
         min_parallax_deg: f64,
         seed: Option<u64>,
     ) -> PyResult<Self> {
+        // The rest, no refit included, as in the Rust builder's default.
         let homography_ransac = RansacParams {
             max_iterations: homography_max_iterations,
             threshold: homography_threshold,
             min_inliers: homography_min_inliers,
             random_seed: seed,
-            confidence: None,
-            refit: true,
+            ..RansacParams::default()
         };
         let triangulation = TriangulationConfig {
             min_parallax_deg,
@@ -557,6 +559,8 @@ impl PyTwoViewEstimator {
 ///                       reprojection for H). Default 1.0.
 ///     max_iterations: RANSAC iteration cap. Default 2000.
 ///     min_inliers_f / min_inliers_h: required inliers to accept each model.
+///         The H arm does not refit its inliers, as in the Rust builder's
+///         default.
 ///     homography_inlier_ratio: prefer H when
 ///         `H_inliers > homography_inlier_ratio * F_inliers`. Default 0.8.
 ///     min_parallax_deg: minimum parallax for triangulation. Default 1.0.
@@ -615,13 +619,13 @@ pub fn two_view_estimate_py(
         confidence: None,
         refit: true,
     };
+    // The rest, no refit included, as in the Rust builder's default.
     let ransac_h = RansacParams {
         max_iterations,
         threshold: ransac_threshold,
         min_inliers: min_inliers_h,
         random_seed: seed,
-        confidence: None,
-        refit: true,
+        ..RansacParams::default()
     };
     let triangulation = TriangulationConfig {
         min_parallax_deg,
