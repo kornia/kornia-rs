@@ -97,15 +97,29 @@ const BOOTSTRAP_CANDIDATES: usize = 12;
 /// shorter-baseline one fitted to plenty.
 const MIN_SEED_PARALLAX_DEG: f64 = 1.5;
 
+/// Correspondences a view pair must share before a two-view solve can produce a model.
+///
+/// This is `TvRp::min_inliers` in [`try_bootstrap_pair`], not a statistical threshold: a pair
+/// below it is not a weak candidate, it is an unsolvable one. The bootstrap selector and the loop
+/// front-end share the constant so the two cannot drift apart.
+const MIN_PAIR_CORRESPONDENCES: usize = 8;
+
+/// Loop candidates verified per reconstruction.
+///
+/// A cost budget, not a quality threshold: each verification runs three RANSAC fits (essential,
+/// homography and fundamental), so this bounds a reconstruction at three passes per candidate.
+const LOOP_VERIFY_BUDGET: usize = 32;
+
 /// COLMAP's `Mapper.init_max_forward_motion`, same value: a pair whose unit translation points
 /// nearly along the optical axis triangulates everything near the epipole, where depth is barely
 /// observable. A walkthrough is forward-motion dominated, so this DEMOTES rather than rejects —
 /// rejecting outright would empty the candidate list on exactly the clips that need a seed most.
 const MAX_SEED_FORWARD: f64 = 0.95;
 
-/// Reporting threshold on the homography-vs-fundamental ratio (ORB-SLAM2's value), above which the
-/// pair is planar or rotation-dominated enough that the essential decomposition is ambiguous.
-/// Flagged through `KORNIA_CALIB_DEBUG`, never enforced; see `homography_vs_fundamental_ratio`.
+/// Bound on the homography-vs-fundamental ratio (ORB-SLAM2's value), above which the pair is planar
+/// or rotation-dominated enough that the essential decomposition is ambiguous. The bootstrap only
+/// flags it; [`loop_accepts`] rejects on it, because a loop edge is load-bearing where a seed
+/// candidate is merely ranked.
 const MAX_SEED_H_RATIO: f64 = 0.45;
 
 /// Filter threshold as a multiple of [`ReconstructionConfig::max_reprojection_error`].
@@ -302,6 +316,225 @@ fn covisible_window(
     let mut out: HashSet<usize> = HashSet::from([focus]);
     out.extend(ranked.into_iter().take(neighbours).map(|(c, _)| c));
     out
+}
+
+/// Tracks that bridge a gap: for each track, only its **adjacent registered** observations in
+/// camera order can be a revisit.
+///
+/// Adjacency is taken over the pristine observations, not the working set: under drift
+/// `filter_points` sheds the seam sightings, so reading the filtered list would hide exactly the
+/// pairs this search exists for. A registered sighting strictly between the two endpoints means
+/// the point was continuously visible, so the pair is ordinary covisibility.
+///
+/// Unregistered views are dropped before adjacency is taken, so a view that never registered is
+/// bridged and cannot hide a seam behind a hole.
+fn count_loop_tracks(
+    norm0: &[Vec<(usize, Vec2F64)>],
+    tracks: &[FeatureTrack],
+    poses: &[Option<Pose3d>],
+) -> HashMap<(usize, usize), usize> {
+    let mut pair_count: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut cams: Vec<usize> = Vec::new();
+    for (ti, obs) in norm0.iter().enumerate() {
+        cams.clear();
+        cams.extend(obs.iter().map(|(c, _)| *c).filter(|c| poses[*c].is_some()));
+        cams.sort_unstable();
+        cams.dedup();
+        for w in cams.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            // Intervening visibility is read from the RAW track, because `norm0` has already
+            // dropped sightings whose pixels could not be undistorted — and a dropped sighting is
+            // still a registered view that saw the point.
+            let seen_between = tracks.get(ti).is_some_and(|t| {
+                t.obs
+                    .iter()
+                    .any(|(c, _)| poses[*c].is_some() && *c > a && *c < b)
+            });
+            if !seen_between {
+                *pair_count.entry((a, b)).or_insert(0) += 1;
+            }
+        }
+    }
+    pair_count
+}
+
+/// One view pair that may revisit the same place.
+struct LoopCandidate {
+    /// Lower view index.
+    a: usize,
+    /// Higher view index.
+    b: usize,
+    /// Tracks that bridge the gap: observed by both views and by none of the registered views
+    /// between them.
+    shared: usize,
+}
+
+/// A [`LoopCandidate`] whose two-view geometry survived verification.
+struct VerifiedLoop {
+    /// Lower view index.
+    a: usize,
+    /// Higher view index.
+    b: usize,
+    /// `T_a_to_b`: camera `a`'s frame to camera `b`'s frame, with a unit translation.
+    ///
+    /// The direction of motion is all a monocular pair can measure; the pose graph rescales it
+    /// against the map it is correcting.
+    t_a_to_b: Pose3d,
+    /// Correspondences in front of both cameras under `t_a_to_b`.
+    support: usize,
+    /// Median triangulation angle over the model's epipolar inliers, in degrees.
+    parallax_deg: f64,
+}
+
+/// Propose non-consecutive view pairs that share enough tracks to be worth a two-view solve.
+///
+/// This is the detection half of loop closure: it produces candidates, not corrections, and never
+/// touches the map. Three filters, each with a different job:
+///
+/// * both views registered — a pair with an unplaced view has no pose to correct;
+/// * `index gap > local_gap` — neighbouring views are not a loop. This is the one place the file
+///   assumes view index follows capture order, which is true for the video walkthroughs this path
+///   serves; a caller whose view order is not temporal gets harmless extra constraints, because
+///   verification still has to accept them;
+/// * at least [`MIN_PAIR_CORRESPONDENCES`] **gap-bridging** tracks ([`count_loop_tracks`]) — the
+///   pair must see points the views between them do not. Continuous visibility is covisibility, not
+///   a revisit. Below the minimum the solver cannot run anyway.
+///
+/// Ordered by shared count descending, then `(a, b)`, and truncated to [`LOOP_VERIFY_BUDGET`]. The
+/// total order is load-bearing: `HashMap` iteration is randomised per process, so an unstable
+/// ranking would make the reconstruction irreproducible.
+fn loop_candidates(
+    norm0: &[Vec<(usize, Vec2F64)>],
+    tracks: &[FeatureTrack],
+    poses: &[Option<Pose3d>],
+    local_gap: usize,
+) -> Vec<LoopCandidate> {
+    let mut out: Vec<LoopCandidate> = count_loop_tracks(norm0, tracks, poses)
+        .into_iter()
+        .filter(|((a, b), shared)| {
+            poses[*a].is_some()
+                && poses[*b].is_some()
+                && b.saturating_sub(*a) > local_gap
+                && *shared >= MIN_PAIR_CORRESPONDENCES
+        })
+        .map(|((a, b), shared)| LoopCandidate { a, b, shared })
+        .collect();
+    out.sort_unstable_by(|x, y| {
+        y.shared
+            .cmp(&x.shared)
+            .then_with(|| (x.a, x.b).cmp(&(y.a, y.b)))
+    });
+    out.truncate(LOOP_VERIFY_BUDGET);
+    out
+}
+
+/// Solve one candidate pair and keep it only if a loop edge could trust it.
+///
+/// Reuses [`try_bootstrap_pair`], so a loop pair is measured exactly the way the seed pair is: the
+/// same calibrated 5-point RANSAC, the same cheirality vote, and the same twofold-ambiguity guard
+/// (which returns `None`, rejecting a mirrored decomposition).
+///
+/// Two gates follow the solve. Neither is a tuning knob:
+///
+/// * **Inlier ratio** — at least half of the correspondences the solver could use must be
+///   epipolar inliers of the returned model, and half must survive the cheirality vote. A ratio
+///   rather than a count, so a pair with many shared tracks is held to the same standard as a thin
+///   one. The solver reads every observation, so the denominator can exceed `candidate.shared`,
+///   which only makes the gate stricter.
+/// * **Parallax floor** — [`MIN_SEED_PARALLAX_DEG`]: a pair whose rays barely diverge triangulates
+///   nothing usable, and a pose graph should not be handed a direction it cannot trust.
+///
+/// A third gate rejects degenerate geometry: [`MAX_SEED_H_RATIO`], the homography-vs-fundamental
+/// ratio. A high ratio means a homography explains the correspondences as well as the epipolar
+/// geometry, which is what a planar scene or a pair with **no baseline** looks like — the case in
+/// which the essential decomposition is ambiguous and any accepted translation is noise. The
+/// bootstrap flags that ratio; here it rejects.
+///
+/// No other threshold. Anything tighter is a dataset-tuned value, and those belong in the
+/// configuration of the stage that consumes the edge, not here.
+fn verify_loop_pair(
+    candidate: &LoopCandidate,
+    tracks: &[FeatureTrack],
+    cameras: &[PinholeCamera],
+    idcam: &PinholeCamera,
+) -> Option<VerifiedLoop> {
+    // The homography ratio is measured here (the bootstrap only measures it for diagnostics) so a
+    // planar or rotation-dominated pair is rejected before its arbitrary translation can become an
+    // edge. A no-baseline pair is exactly this case: the essential matrix is degenerate and a
+    // spurious fit can otherwise pass the ratios and the parallax floor.
+    let solve = try_bootstrap_pair(candidate.a, candidate.b, tracks, cameras, idcam, true)?;
+    loop_accepts(&solve).then_some(VerifiedLoop {
+        a: candidate.a,
+        b: candidate.b,
+        t_a_to_b: solve.pose,
+        support: solve.support,
+        parallax_deg: solve.inlier_parallax_deg,
+    })
+}
+
+/// Whether a two-view solve is trustworthy enough to become a loop edge.
+///
+/// Split from [`verify_loop_pair`] so each gate can be exercised on its own: a real pair usually
+/// fails the first gate that applies, which hides the others.
+fn loop_accepts(solve: &TwoViewSolve) -> bool {
+    // A high homography ratio means a homography explains the correspondences as well as the
+    // epipolar geometry: a planar scene or a pair with no baseline, where any accepted translation
+    // is noise. [`MAX_SEED_H_RATIO`] is this file's existing bound for that regime; the bootstrap
+    // only flags it, whereas a loop edge has to reject it.
+    match solve.h_ratio {
+        // Measured and below the bound: usable.
+        Some(r) if r < MAX_SEED_H_RATIO => {}
+        // Measured and above it: planar or rotation-dominated.
+        Some(_) => return false,
+        // Not measured because the model selection broke down. A gate that admits edges must fail
+        // closed, so an unmeasurable ratio rejects the pair.
+        None => return false,
+    }
+    // Epipolar inliers test the essential model; cheirality support tests the decomposition chosen
+    // from it. They fail differently (a bad E vs a mirrored/behind-camera t), so both must pass.
+    if solve.inliers * 2 < solve.correspondences {
+        return false;
+    }
+    if solve.inlier_support * 2 < solve.correspondences {
+        return false;
+    }
+    solve.inlier_parallax_deg >= MIN_SEED_PARALLAX_DEG
+}
+
+/// Report the loop front-end's verdicts when `KORNIA_CALIB_DEBUG` is set.
+///
+/// Diagnostic only: it changes no pose, no point and no statistic. It exists so the front-end is
+/// exercised in a normal build instead of waiting for the pose-graph stage, and so its thresholds
+/// can be inspected on real footage (`[calib] loop:` lines on stderr) before anything consumes
+/// them. The pose-graph stage replaces this call site.
+fn debug_loop_candidates(
+    norm0: &[Vec<(usize, Vec2F64)>],
+    poses: &[Option<Pose3d>],
+    tracks: &[FeatureTrack],
+    cameras: &[PinholeCamera],
+    idcam: &PinholeCamera,
+) {
+    if std::env::var_os("KORNIA_CALIB_DEBUG").is_none() {
+        return;
+    }
+    let candidates = loop_candidates(norm0, tracks, poses, LOCAL_BA_NEIGHBOURS);
+    eprintln!("[calib] loop: {} candidate(s)", candidates.len());
+    for c in &candidates {
+        match verify_loop_pair(c, tracks, cameras, idcam) {
+            Some(v) => eprintln!(
+                "[calib] loop: ({},{}) shared={} support={} parallax={:.1} t_dir=({:.2},{:.2},{:.2}) accepted",
+                v.a,
+                v.b,
+                c.shared,
+                v.support,
+                v.parallax_deg,
+                v.t_a_to_b.translation.x,
+                v.t_a_to_b.translation.y,
+                v.t_a_to_b.translation.z
+            ),
+            None => eprintln!("[calib] loop: ({},{}) shared={} rejected", c.a, c.b, c.shared),
+        }
+    }
 }
 
 /// Bundle-adjust and write the result back into the growing state.
@@ -817,6 +1050,10 @@ fn reconstruct_inner(
     } else {
         None
     };
+
+    // Loop front-end: propose and verify revisits on the finished map. Diagnostic only for now —
+    // the pose-graph stage consumes these edges and replaces this call site.
+    debug_loop_candidates(&norm0, &poses, tracks, cameras, &idcam);
 
     let registered: Vec<bool> = poses.iter().map(|p| p.is_some()).collect();
 
@@ -1365,11 +1602,18 @@ fn select_bootstrap_pair(
     let mut seeds: Vec<(usize, usize, Pose3d, usize, f64, Option<f64>)> = Vec::new();
     for ((ca, cb), n_shared) in &by_count[..n_candidates] {
         // The 5-point RANSAC needs 8 correspondences; a pair below that cannot be solved at all.
-        if *n_shared < 8 {
+        if *n_shared < MIN_PAIR_CORRESPONDENCES {
             continue;
         }
-        if let Some((pose, cnt, par, rh)) = try_bootstrap_pair(*ca, *cb, tracks, cameras, idcam) {
-            seeds.push((*ca, *cb, pose, cnt, par, rh));
+        if let Some(solve) = try_bootstrap_pair(*ca, *cb, tracks, cameras, idcam, false) {
+            seeds.push((
+                *ca,
+                *cb,
+                solve.pose,
+                solve.support,
+                solve.parallax_deg,
+                solve.h_ratio,
+            ));
         }
     }
     if seeds.is_empty() {
@@ -1458,25 +1702,52 @@ fn normalize_tracks(
         .unzip()
 }
 
+/// Result of one two-view solve.
+#[derive(Clone, Copy)]
+struct TwoViewSolve {
+    /// `T_a_to_b`, unit translation.
+    pose: Pose3d,
+    /// Correspondences the solver could use: seen by both views and undistortable.
+    correspondences: usize,
+    /// Epipolar inliers of the returned model.
+    inliers: usize,
+    /// Correspondences in front of both cameras under `pose`, over every correspondence.
+    support: usize,
+    /// The same count restricted to the model's epipolar inliers. The loop gate uses this one, so
+    /// it does not repeat the inlier ratio.
+    inlier_support: usize,
+    /// Median triangulation angle over every correspondence, in degrees. The bootstrap ranks on
+    /// this one.
+    parallax_deg: f64,
+    /// Median triangulation angle over the model's epipolar inliers, in degrees. The loop gate uses
+    /// this one: outliers can carry the median above the floor while the inliers sit below it.
+    inlier_parallax_deg: f64,
+    /// Homography-vs-fundamental ratio; `None` when the caller did not ask for it, or when the
+    /// model selection could not be measured.
+    h_ratio: Option<f64>,
+}
+
 /// Solve one candidate bootstrap pair.
 ///
-/// Returns `(T_a_to_b with unit translation, cheirality-valid count, median triangulation angle in
-/// degrees, homography-vs-fundamental ratio)`, or `None` when the pair has too few
-/// correspondences, no decomposition survives the cheirality vote, or two decompositions survive it
-/// about equally well.
+/// Returns a [`TwoViewSolve`] — `T_a_to_b` with unit translation plus the counts and angles the
+/// callers rank and gate on — or `None` when the pair has too few correspondences, no
+/// decomposition survives the cheirality vote, or two decompositions survive it about equally
+/// well.
 ///
 /// The median angle is what distinguishes a usable seed from a degenerate one: two nearly
 /// coincident views still produce a confident-looking essential matrix, whose triangulated depths
 /// are meaningless.
 ///
-/// The RH ratio is `None` unless `KORNIA_CALIB_DEBUG` is set — see the note at its computation.
+/// The RH ratio is measured only when the caller asks for it or `KORNIA_CALIB_DEBUG` is set; the
+/// bootstrap flags it, and [`loop_accepts`] rejects on it.
 fn try_bootstrap_pair(
     a0: usize,
     b0: usize,
     tracks: &[FeatureTrack],
     cameras: &[PinholeCamera],
     idcam: &PinholeCamera,
-) -> Option<(Pose3d, usize, f64, Option<f64>)> {
+    measure_h_ratio: bool,
+) -> Option<TwoViewSolve> {
     // Undistorted pixels and normalized coords, pushed together so the four stay index-paired;
     // a pair either camera cannot undistort is skipped.
     let (mut x1u, mut x2u) = (Vec::new(), Vec::new());
@@ -1506,7 +1777,7 @@ fn try_bootstrap_pair(
         x1u.push(ua_u);
         x2u.push(ub_u);
     }
-    if x1u.len() < 8 {
+    if x1u.len() < MIN_PAIR_CORRESPONDENCES {
         return None;
     }
 
@@ -1518,24 +1789,25 @@ fn try_bootstrap_pair(
     // (cheirality vote, triangulation, BA); K⁻¹·undistort(px) == normalize(px). The 2.0 px threshold
     // stays valid in undistorted pixel space. (Raw pixels here would bias R/t on a distorted lens.)
 
-    // Model-selection score: DIAGNOSTIC ONLY, and computed only when someone is looking.
+    // Model-selection score, computed only when asked or when someone is looking.
     //
-    // It is not a ranking criterion — among pairs that are all somewhat planar, "least planar" is
-    // not "best conditioned", and enforcing it as a hard reject fails outright on handheld
-    // sequences whose every pair is near-degenerate. What it does do is identify that regime, which
-    // is the single most useful thing to know when a map comes out mirrored, so it is worth
-    // reporting. Since it costs two extra RANSAC fits per candidate and cannot change the outcome,
-    // it is skipped entirely outside a debug run. The per-pair RNG seed keeps it reproducible
-    // without making every pair share one sampler sequence.
-    let rh = std::env::var_os("KORNIA_CALIB_DEBUG").and_then(|_| {
+    // The bootstrap only FLAGS it: among pairs that are all somewhat planar, "least planar" is not
+    // "best conditioned", and rejecting on it would fail outright on handheld sequences whose every
+    // pair is near-degenerate. The loop gate asks for it explicitly and rejects on it, because
+    // there the pair has to be trusted, not ranked. The per-pair RNG seed keeps the diagnostic
+    // reproducible without making every pair share one sampler sequence.
+    let measure_h = measure_h_ratio || std::env::var_os("KORNIA_CALIB_DEBUG").is_some();
+    let rh = if measure_h {
         let seed_rng = 0xB007 ^ ((a0 as u64) << 16) ^ b0 as u64;
         homography_vs_fundamental_ratio(&x1u, &x2u, seed_rng)
-    });
+    } else {
+        None
+    };
 
     let rp = TvRp {
         max_iterations: 2000,
         threshold: 2.0,
-        min_inliers: 8,
+        min_inliers: MIN_PAIR_CORRESPONDENCES,
         random_seed: Some(0),
         refit: true,
         ..Default::default()
@@ -1558,10 +1830,12 @@ fn try_bootstrap_pair(
         ..Default::default()
     };
     let mut best = (0usize, Pose3d::IDENTITY);
+    let mut best_inliers = 0usize;
     let mut runner_up = 0usize;
     for (r, t) in cands {
         let pb = Pose3d::new(r, t); // world(=a0) → b, unit translation
         let mut cnt = 0usize;
+        let mut cnt_inliers = 0usize;
         for k in 0..n1.len() {
             if let Ok(pts) = triangulate_matched_points(
                 &[n1[k]],
@@ -1575,11 +1849,15 @@ fn try_bootstrap_pair(
                 && pb.transform_point(&p.position).z > 0.0
             {
                 cnt += 1;
+                if ess.inliers.get(k).copied().unwrap_or(false) {
+                    cnt_inliers += 1;
+                }
             }
         }
         if cnt > best.0 {
             runner_up = best.0;
             best = (cnt, pb);
+            best_inliers = cnt_inliers;
         } else if cnt > runner_up {
             runner_up = cnt;
         }
@@ -1617,16 +1895,35 @@ fn try_bootstrap_pair(
     // the second rotated into the first camera's frame.
     let r_t = best.1.rotation.transpose();
     let mut angles: Vec<f64> = Vec::with_capacity(n1.len());
+    let mut inlier_angles: Vec<f64> = Vec::with_capacity(n1.len());
     for k in 0..n1.len() {
         let d1 = Vec3F64::new(n1[k].x, n1[k].y, 1.0).normalize();
         let d2 = r_t * Vec3F64::new(n2[k].x, n2[k].y, 1.0).normalize();
         let c = d1.dot(d2).clamp(-1.0, 1.0);
-        angles.push(c.acos().to_degrees());
+        let angle = c.acos().to_degrees();
+        angles.push(angle);
+        if ess.inliers.get(k).copied().unwrap_or(false) {
+            inlier_angles.push(angle);
+        }
     }
     angles.sort_by(|p, q| p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal));
+    inlier_angles.sort_by(|p, q| p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal));
     let median = angles.get(angles.len() / 2).copied().unwrap_or(0.0);
+    let inlier_median = inlier_angles
+        .get(inlier_angles.len() / 2)
+        .copied()
+        .unwrap_or(0.0);
 
-    Some((best.1, best.0, median, rh))
+    Some(TwoViewSolve {
+        pose: best.1,
+        correspondences: n1.len(),
+        inliers: ess.inlier_count,
+        support: best.0,
+        inlier_support: best_inliers,
+        parallax_deg: median,
+        inlier_parallax_deg: inlier_median,
+        h_ratio: rh,
+    })
 }
 
 /// ORB-SLAM2's homography-vs-fundamental model-selection score, `RH = SH / (SH + SF)`.
@@ -1644,7 +1941,14 @@ fn try_bootstrap_pair(
 /// committing to one of its decompositions can produce a mirrored reconstruction that bundle
 /// adjustment then makes internally self-consistent — undetectable from reprojection error alone.
 ///
-/// Returns `None` when either model cannot be estimated, or when neither explains anything.
+/// Returns `None` when the fundamental model cannot be estimated or neither model explains
+/// anything. A homography that cannot be estimated is not a failure: it means the pair is not
+/// planar, so the ratio is `0.0`.
+///
+/// `TwoViewError` has a single `RansacFailure` variant, so "fewer than `min_inliers` fit a
+/// homography" cannot be told apart from a broken-down fit. Reading both as "not planar" is
+/// bounded: the fundamental fit already reached `min_inliers` on the same correspondences, and only
+/// the loop gate and the debug report consult this ratio.
 fn homography_vs_fundamental_ratio(x1: &[Vec2F64], x2: &[Vec2F64], seed: u64) -> Option<f64> {
     /// Chi-square 95% bound at 2 DOF: the homography's point-to-point transfer error.
     const TH_H: f64 = 5.991;
@@ -1669,8 +1973,14 @@ fn homography_vs_fundamental_ratio(x1: &[Vec2F64], x2: &[Vec2F64], seed: u64) ->
         ..Default::default()
     };
 
-    let h = ransac_homography(x1, x2, &rp).ok()?;
+    // Fit the fundamental first: a pair with no usable epipolar model is unmeasurable, and must
+    // not be reported as "not planar" just because the homography also failed.
     let f = ransac_fundamental(x1, x2, &rp).ok()?;
+    let Ok(h) = ransac_homography(x1, x2, &rp) else {
+        // The epipolar model fits and the homography does not: the pair is not planar, which is
+        // the opposite of the degeneracy this ratio measures.
+        return Some(0.0);
+    };
 
     // --- Homography score: symmetric transfer error, both directions. ---
     let hm = h.model;
@@ -1949,6 +2259,554 @@ mod tests {
     fn project(pw: Vec3F64, pose_w2c: &Pose3d, k: &PinholeCamera) -> Vec2F64 {
         let pc = pose_w2c.transform_point(&pw);
         Vec2F64::new(k.fx * pc.x / pc.z + k.cx, k.fy * pc.y / pc.z + k.cy)
+    }
+
+    fn registered(n: usize) -> Vec<Option<Pose3d>> {
+        vec![Some(Pose3d::IDENTITY); n]
+    }
+
+    /// `per_pair` two-observation tracks for every pair, with distinct dummy pixels.
+    fn norm_from_pairs(pairs: &[(usize, usize)], per_pair: usize) -> Vec<Vec<(usize, Vec2F64)>> {
+        let mut norm = Vec::with_capacity(pairs.len() * per_pair);
+        for (a, b) in pairs {
+            for k in 0..per_pair {
+                let f = k as f64 * 0.01;
+                norm.push(vec![
+                    (*a, Vec2F64::new(f, f)),
+                    (*b, Vec2F64::new(f + 0.5, f + 0.5)),
+                ]);
+            }
+        }
+        norm
+    }
+
+    /// World→camera pose of a camera on a circle of radius `r`, looking at the origin.
+    fn orbit_pose(r: f64, phi: f64) -> Pose3d {
+        let center = Vec3F64::new(r * phi.cos(), r * phi.sin(), 0.0);
+        let z = Vec3F64::new(-phi.cos(), -phi.sin(), 0.0); // forward, unit
+        let x = z.cross(Vec3F64::new(0.0, 0.0, 1.0)).normalize(); // right
+        let y = z.cross(x); // down
+                            // Rows of the world→camera rotation are the camera axes in the world frame.
+        let rotation = Mat3F64::from_cols(x, y, z).transpose();
+        let t = rotation * center;
+        Pose3d::new(rotation, Vec3F64::new(-t.x, -t.y, -t.z))
+    }
+
+    /// Angle of a rotation matrix, in degrees, from its trace.
+    fn rotation_angle_deg(r: &Mat3F64) -> f64 {
+        let m = r.to_cols_array();
+        ((m[0] + m[4] + m[8] - 1.0) * 0.5)
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees()
+    }
+
+    /// `n` cameras on a circle looking at a small sphere at the origin.
+    ///
+    /// Points are kept only for cameras that face them (the sphere occludes the far side), so each
+    /// track covers an arc of views. Consecutive views therefore share points — a connected chain —
+    /// while the two ends of an arc that wraps the index boundary sit on opposite sides of the
+    /// seam with every other view between them: a genuine loop edge, not a chain edge.
+    fn orbit_scene(n: usize, radius: f64) -> (Vec<PinholeCamera>, Vec<Pose3d>, Vec<FeatureTrack>) {
+        let cams = vec![pinhole(500.0); n];
+        let gt: Vec<Pose3d> = (0..n)
+            .map(|i| orbit_pose(radius, i as f64 * std::f64::consts::TAU / n as f64))
+            .collect();
+        let mut tracks = Vec::new();
+        for k in 0..240 {
+            let theta = k as f64 * std::f64::consts::TAU / 240.0;
+            let p = Vec3F64::new(
+                0.5 * theta.cos(),
+                0.5 * theta.sin(),
+                0.3 * ((k % 7) as f64 / 6.0 - 0.5),
+            );
+            let normal = p.normalize();
+            let obs: Vec<(usize, Vec2F64)> = (0..n)
+                .filter_map(|c| {
+                    let centre = gt[c].inverse().translation;
+                    // A 60-degree cone: the point faces this camera, and the sphere hides it from
+                    // the views on the other side.
+                    if normal.dot((centre - p).normalize()) <= 0.5 {
+                        return None;
+                    }
+                    let pc = gt[c].transform_point(&p);
+                    if pc.z <= 0.1 {
+                        return None;
+                    }
+                    let uv = project(p, &gt[c], &cams[c]);
+                    ((0.0..640.0).contains(&uv.x) && (0.0..480.0).contains(&uv.y))
+                        .then_some((c, uv))
+                })
+                .collect();
+            if obs.len() >= 2 {
+                tracks.push(FeatureTrack { obs });
+            }
+        }
+        (cams, gt, tracks)
+    }
+
+    #[test]
+    fn verify_loop_pair_rejects_correspondences_the_essential_cannot_explain() {
+        // View 0 sees a real grid; view 1's pixels are unrelated. The essential model must find too
+        // few inliers for the ratio gate, so the pair cannot become a pose-graph edge.
+        let cams = vec![pinhole(500.0); 2];
+        let pose = orbit_pose(2.0, 0.0);
+        let mut seed = 0x5EEDu64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as f64) / ((1u64 << 31) as f64)
+        };
+        let tracks: Vec<FeatureTrack> = (0..60)
+            .map(|k| {
+                let p = Vec3F64::new(
+                    0.4 + 0.02 * k as f64,
+                    -0.3 + 0.01 * (k * 7 % 60) as f64,
+                    0.1 * ((k * 13 % 7) as f64 - 3.0),
+                );
+                FeatureTrack {
+                    obs: vec![
+                        (0, project(p, &pose, &cams[0])),
+                        (
+                            1,
+                            Vec2F64::new(40.0 + 560.0 * next(), 30.0 + 420.0 * next()),
+                        ),
+                    ],
+                }
+            })
+            .collect();
+        let candidate = LoopCandidate {
+            a: 0,
+            b: 1,
+            shared: tracks.len(),
+        };
+
+        // The solver still returns a model; the inlier ratio is what must reject it.
+        let solve = try_bootstrap_pair(0, 1, &tracks, &cams, &PinholeCamera::IDENTITY, true)
+            .expect("the unrelated pair must still solve");
+        assert!(
+            solve.inliers * 2 < solve.correspondences,
+            "unrelated pixels must fail the inlier ratio: {}/{}",
+            solve.inliers,
+            solve.correspondences
+        );
+        assert!(
+            verify_loop_pair(&candidate, &tracks, &cams, &PinholeCamera::IDENTITY).is_none(),
+            "unrelated pixels must not verify"
+        );
+    }
+
+    #[test]
+    fn verify_loop_pair_rejects_a_planar_pair_with_a_baseline() {
+        // A wall seen from two positions with a real baseline. The solve succeeds and the epipolar
+        // gates pass, but a homography explains the points just as well, so only the RH gate
+        // rejects — the case the no-baseline test cannot reach.
+        let cams = vec![pinhole(500.0); 2];
+        let a = Pose3d::IDENTITY;
+        let yaw = rot(0.15, 0.0);
+        let centre = yaw * Vec3F64::new(0.5, 0.0, 0.0);
+        let b = Pose3d::new(yaw, Vec3F64::new(-centre.x, -centre.y, -centre.z));
+        let mut seed = 0x5EEDu64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as f64) / ((1u64 << 31) as f64)
+        };
+        let mut tracks = Vec::new();
+        for _ in 0..64 {
+            let p = Vec3F64::new(-0.5 + next(), -0.4 + 0.8 * next(), 3.0);
+            tracks.push(FeatureTrack {
+                obs: vec![(0, project(p, &a, &cams[0])), (1, project(p, &b, &cams[1]))],
+            });
+        }
+        let candidate = LoopCandidate {
+            a: 0,
+            b: 1,
+            shared: tracks.len(),
+        };
+
+        let solve = try_bootstrap_pair(0, 1, &tracks, &cams, &PinholeCamera::IDENTITY, true)
+            .expect("the planar pair must solve");
+        assert!(
+            solve.h_ratio.is_some_and(|r| r >= MAX_SEED_H_RATIO),
+            "a plane must explain the pair: {:?}",
+            solve.h_ratio
+        );
+        // The epipolar gates pass on their own...
+        assert!(solve.inliers * 2 >= solve.correspondences);
+        assert!(solve.inlier_support * 2 >= solve.correspondences);
+        assert!(solve.inlier_parallax_deg >= MIN_SEED_PARALLAX_DEG);
+        // ...so with the ratio below the bound the same solve would be accepted.
+        let mut would_pass = solve;
+        would_pass.h_ratio = Some(0.0);
+        assert!(loop_accepts(&would_pass));
+
+        assert!(
+            verify_loop_pair(&candidate, &tracks, &cams, &PinholeCamera::IDENTITY).is_none(),
+            "only the homography ratio may reject this pair"
+        );
+    }
+
+    #[test]
+    fn verify_loop_pair_rejects_a_no_baseline_pair() {
+        // Same camera centre, ten degrees of yaw: a homography explains the correspondences exactly,
+        // the essential decomposition is ambiguous, and the pair must not become an edge.
+        let cams = vec![pinhole(500.0); 2];
+        let pose = orbit_pose(2.0, 0.0);
+        let (sin, cos) = (10f64.to_radians().sin(), 10f64.to_radians().cos());
+        let yaw = Mat3F64::from_cols(
+            Vec3F64::new(cos, 0.0, -sin),
+            Vec3F64::new(0.0, 1.0, 0.0),
+            Vec3F64::new(sin, 0.0, cos),
+        );
+        // Same camera centre: rotating the camera about its own axis means recomputing t = -R C.
+        let centre = pose.inverse().translation;
+        let rotation = pose.rotation * yaw;
+        let t = rotation * centre;
+        let rotated = Pose3d::new(rotation, Vec3F64::new(-t.x, -t.y, -t.z));
+        let mut tracks = Vec::new();
+        for i in 0..6 {
+            for j in 0..6 {
+                let p = Vec3F64::new(
+                    0.4 + 0.1 * i as f64,
+                    -0.25 + 0.1 * j as f64,
+                    -0.2 + 0.05 * (i * j) as f64,
+                );
+                let a = project(p, &pose, &cams[0]);
+                let b = project(p, &rotated, &cams[1]);
+                if (0.0..640.0).contains(&a.x)
+                    && (0.0..480.0).contains(&a.y)
+                    && (0.0..640.0).contains(&b.x)
+                    && (0.0..480.0).contains(&b.y)
+                {
+                    tracks.push(FeatureTrack {
+                        obs: vec![(0, a), (1, b)],
+                    });
+                }
+            }
+        }
+        let candidate = LoopCandidate {
+            a: 0,
+            b: 1,
+            shared: tracks.len(),
+        };
+
+        // A no-baseline pair is degenerate: the two-view solve itself refuses it, before any of
+        // the loop gates. The RH gate's own case is the planar pair *with* a baseline, tested in
+        // `verify_loop_pair_rejects_a_planar_pair_with_a_baseline`.
+        assert!(tracks.len() >= MIN_PAIR_CORRESPONDENCES);
+        assert!(
+            try_bootstrap_pair(0, 1, &tracks, &cams, &PinholeCamera::IDENTITY, true).is_none(),
+            "the solver must refuse a pair with no baseline"
+        );
+        assert!(
+            verify_loop_pair(&candidate, &tracks, &cams, &PinholeCamera::IDENTITY).is_none(),
+            "a pair with no baseline must not verify"
+        );
+    }
+
+    #[test]
+    fn loop_candidates_finds_the_orbit_seam_and_skips_neighbours() {
+        let mut pairs: Vec<(usize, usize)> = (0..7).map(|i| (i, i + 1)).collect();
+        pairs.push((0, 7));
+        let norm = norm_from_pairs(&pairs, 20);
+        let poses = registered(8);
+
+        let cands = loop_candidates(&norm, &[], &poses, LOCAL_BA_NEIGHBOURS);
+
+        assert_eq!(cands.len(), 1, "only the seam pair is non-local");
+        assert_eq!((cands[0].a, cands[0].b, cands[0].shared), (0, 7, 20));
+    }
+
+    #[test]
+    fn loop_candidates_is_empty_when_no_view_revisits_another() {
+        let pairs: Vec<(usize, usize)> = (0..7).map(|i| (i, i + 1)).collect();
+        let norm = norm_from_pairs(&pairs, 20);
+        let poses = registered(8);
+
+        assert!(loop_candidates(&norm, &[], &poses, LOCAL_BA_NEIGHBOURS).is_empty());
+    }
+
+    #[test]
+    fn loop_candidates_drops_pairs_below_the_solver_minimum() {
+        let consecutive: Vec<(usize, usize)> = (0..7).map(|i| (i, i + 1)).collect();
+        let mut norm = norm_from_pairs(&consecutive, 20);
+        // A revisit the 5-point solver cannot be run on: below `MIN_PAIR_CORRESPONDENCES` shared
+        // tracks.
+        norm.extend(norm_from_pairs(&[(0, 7)], MIN_PAIR_CORRESPONDENCES - 3));
+        let poses = registered(8);
+
+        assert!(loop_candidates(&norm, &[], &poses, LOCAL_BA_NEIGHBOURS).is_empty());
+    }
+
+    #[test]
+    fn loop_candidates_is_empty_on_a_forward_walkthrough() {
+        // The motivating false positive: points stay visible for a run of consecutive views, so a
+        // fixed index gap fills the budget with near neighbours that never left. Capture order is
+        // temporal here, and the walk never returns, so no pair spans half the trajectory.
+        let (cams, _, tracks) = walkthrough(72, 300, 0.4);
+        let (norm, _) = normalize_tracks(&cams, &tracks, None);
+        let poses: Vec<Option<Pose3d>> = (0..72).map(|_| Some(Pose3d::IDENTITY)).collect();
+
+        assert!(loop_candidates(&norm, &[], &poses, LOCAL_BA_NEIGHBOURS).is_empty());
+    }
+
+    #[test]
+    fn loop_candidates_skips_pairs_with_an_unregistered_view() {
+        let mut pairs: Vec<(usize, usize)> = (0..7).map(|i| (i, i + 1)).collect();
+        pairs.push((0, 7));
+        let norm = norm_from_pairs(&pairs, 20);
+        let mut poses = registered(8);
+        poses[7] = None;
+
+        assert!(loop_candidates(&norm, &[], &poses, LOCAL_BA_NEIGHBOURS).is_empty());
+    }
+
+    #[test]
+    fn loop_candidates_orders_and_caps_deterministically() {
+        // Every pair among 40 views shares ten tracks, so the cap and the tie-break are the only
+        // things deciding which 32 survive.
+        let mut pairs = Vec::new();
+        for a in 0..40 {
+            for b in (a + 1)..40 {
+                pairs.push((a, b));
+            }
+        }
+        let norm = norm_from_pairs(&pairs, 10);
+        let poses = registered(40);
+
+        let cands = loop_candidates(&norm, &[], &poses, LOCAL_BA_NEIGHBOURS);
+
+        assert_eq!(cands.len(), LOOP_VERIFY_BUDGET);
+        // The local gap is 6, so the first eligible pair is (0, 7); the tie-break fills the budget
+        // in `(a, b)` order.
+        assert_eq!((cands[0].a, cands[0].b), (0, 7));
+        assert_eq!((cands[31].a, cands[31].b), (0, 38));
+        // Two runs over identical input agree element for element.
+        assert_eq!(
+            cands
+                .iter()
+                .map(|c| (c.a, c.b, c.shared))
+                .collect::<Vec<_>>(),
+            loop_candidates(&norm, &[], &poses, LOCAL_BA_NEIGHBOURS)
+                .iter()
+                .map(|c| (c.a, c.b, c.shared))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn loop_accepts_rejects_each_gate_in_isolation() {
+        let good = TwoViewSolve {
+            pose: Pose3d::IDENTITY,
+            correspondences: 40,
+            inliers: 30,
+            support: 30,
+            inlier_support: 30,
+            parallax_deg: 10.0,
+            inlier_parallax_deg: 10.0,
+            h_ratio: Some(0.1),
+        };
+        assert!(loop_accepts(&good), "baseline case must pass");
+
+        let mut high_h = good;
+        high_h.h_ratio = Some(MAX_SEED_H_RATIO);
+        assert!(!loop_accepts(&high_h), "planar / no-baseline");
+
+        let mut unmeasured = good;
+        unmeasured.h_ratio = None;
+        assert!(
+            !loop_accepts(&unmeasured),
+            "an unmeasurable model selection must reject"
+        );
+
+        let mut few_inliers = good;
+        few_inliers.inliers = 19;
+        assert!(!loop_accepts(&few_inliers), "epipolar inlier ratio");
+
+        let mut few_support = good;
+        few_support.inlier_support = 19;
+        assert!(!loop_accepts(&few_support), "cheirality support ratio");
+
+        let mut low_parallax = good;
+        low_parallax.inlier_parallax_deg = MIN_SEED_PARALLAX_DEG / 2.0;
+        assert!(!loop_accepts(&low_parallax), "parallax floor");
+    }
+
+    #[test]
+    fn homography_ratio_reports_zero_when_only_the_epipolar_model_fits() {
+        // Eight random 3D points seen by two widely separated views: the fundamental fits all of
+        // them, while no homography can put eight non-coplanar points within the 2 px threshold.
+        // The ratio must then be `Some(0.0)` (measured, not planar) rather than `None`.
+        let (_cams, _poses, tracks) = walkthrough(24, 300, 0.0);
+        let mut x1 = Vec::new();
+        let mut x2 = Vec::new();
+        for track in &tracks {
+            let (Some((_, ua)), Some((_, ub))) = (
+                track.obs.iter().find(|(c, _)| *c == 0),
+                track.obs.iter().find(|(c, _)| *c == 12),
+            ) else {
+                continue;
+            };
+            x1.push(*ua);
+            x2.push(*ub);
+            if x1.len() == 8 {
+                break;
+            }
+        }
+        assert_eq!(x1.len(), 8, "the scene must provide eight shared points");
+
+        assert_eq!(
+            homography_vs_fundamental_ratio(&x1, &x2, 0xB007),
+            Some(0.0),
+            "the epipolar model fits and the homography does not"
+        );
+    }
+
+    #[test]
+    fn verify_loop_pair_recovers_the_seam_pose() {
+        let (cams, gt, tracks) = orbit_scene(12, 2.0);
+        let (norm, _) = normalize_tracks(&cams, &tracks, None);
+        let poses = registered(12);
+        let candidate = loop_candidates(&norm, &[], &poses, LOCAL_BA_NEIGHBOURS)
+            .into_iter()
+            .next()
+            .expect("the orbit has a seam");
+
+        let verified = verify_loop_pair(&candidate, &tracks, &cams, &PinholeCamera::IDENTITY)
+            .expect("the seam pair must verify");
+
+        let expected = Pose3d::between(&gt[verified.a], &gt[verified.b]);
+        let error =
+            rotation_angle_deg(&(verified.t_a_to_b.rotation * expected.rotation.transpose()));
+        assert!(error < 0.5, "rotation error {error:.2} deg");
+        let got = verified.t_a_to_b.translation.normalize();
+        let want = expected.translation.normalize();
+        assert!(got.dot(want) > 0.99, "translation direction off");
+        assert!(verified.parallax_deg > MIN_SEED_PARALLAX_DEG);
+    }
+
+    #[test]
+    fn loop_candidates_bridges_an_unregistered_view_in_the_middle() {
+        // Seen at 0 and 9 with 5 unregistered: the sorted registered list is [0, 9], so the pair
+        // bridges the hole instead of being hidden by it.
+        let norm: Vec<Vec<(usize, Vec2F64)>> = (0..20)
+            .map(|k| {
+                let f = k as f64 * 0.01;
+                vec![
+                    (0, Vec2F64::new(f, 0.0)),
+                    (5, Vec2F64::new(f, 1.0)),
+                    (9, Vec2F64::new(f, 2.0)),
+                ]
+            })
+            .collect();
+        let mut poses = registered(12);
+        poses[5] = None;
+
+        let cands = loop_candidates(&norm, &[], &poses, LOCAL_BA_NEIGHBOURS);
+
+        assert_eq!(cands.len(), 1);
+        assert_eq!((cands[0].a, cands[0].b, cands[0].shared), (0, 9, 20));
+    }
+
+    #[test]
+    fn loop_candidates_does_not_treat_a_continuously_visible_track_as_a_gap() {
+        // View 3 is registered and saw every point. Adjacency is judged on the pristine track, so
+        // 0 <-> 9 is continuous visibility, not a revisit.
+        let norm0: Vec<Vec<(usize, Vec2F64)>> = (0..20)
+            .map(|k| {
+                let f = k as f64 * 0.01;
+                vec![
+                    (0, Vec2F64::new(f, 0.0)),
+                    (3, Vec2F64::new(f, 0.5)),
+                    (9, Vec2F64::new(f, 1.0)),
+                ]
+            })
+            .collect();
+        let poses = registered(12);
+
+        assert!(loop_candidates(&norm0, &[], &poses, LOCAL_BA_NEIGHBOURS).is_empty());
+    }
+
+    #[test]
+    fn loop_candidates_bridges_a_sighting_pruned_at_an_endpoint() {
+        // The working set lost view 0's sighting; the pristine track still has 0 and 9 adjacent, so
+        // the pair is proposed and verification (which reads the raw tracks) can settle it.
+        let norm0: Vec<Vec<(usize, Vec2F64)>> = (0..20)
+            .map(|k| {
+                let f = k as f64 * 0.01;
+                vec![(0, Vec2F64::new(f, 0.0)), (9, Vec2F64::new(f, 1.0))]
+            })
+            .collect();
+        let poses = registered(12);
+
+        let cands = loop_candidates(&norm0, &[], &poses, LOCAL_BA_NEIGHBOURS);
+
+        assert_eq!(cands.len(), 1);
+        assert_eq!((cands[0].a, cands[0].b), (0, 9));
+    }
+
+    #[test]
+    fn loop_candidates_uses_raw_visibility_for_an_undistortable_sighting() {
+        // View 3's pixels cannot be undistorted, so `normalize_tracks` dropped them before `norm0`.
+        // The raw track still shows view 3 saw the point, so 0 <-> 9 is not a revisit.
+        let norm0: Vec<Vec<(usize, Vec2F64)>> = (0..20)
+            .map(|k| {
+                let f = k as f64 * 0.01;
+                vec![(0, Vec2F64::new(f, 0.0)), (9, Vec2F64::new(f, 1.0))]
+            })
+            .collect();
+        let tracks: Vec<FeatureTrack> = (0..20)
+            .map(|k| {
+                let f = k as f64 * 0.01;
+                FeatureTrack {
+                    obs: vec![
+                        (0, Vec2F64::new(f, 0.0)),
+                        (3, Vec2F64::new(f, 0.5)),
+                        (9, Vec2F64::new(f, 1.0)),
+                    ],
+                }
+            })
+            .collect();
+        let poses = registered(12);
+
+        assert!(loop_candidates(&norm0, &tracks, &poses, LOCAL_BA_NEIGHBOURS).is_empty());
+    }
+
+    #[test]
+    fn loop_candidates_ranks_by_shared_track_count() {
+        // Two far pairs, the stronger one listed second in input order: the primary sort key must
+        // still put it first.
+        let mut norm = norm_from_pairs(&[(1, 8)], 10);
+        norm.extend(norm_from_pairs(&[(0, 7)], 20));
+        let poses = registered(12);
+
+        let cands = loop_candidates(&norm, &[], &poses, LOCAL_BA_NEIGHBOURS);
+
+        let order: Vec<(usize, usize)> = cands.iter().map(|c| (c.a, c.b)).collect();
+        assert_eq!(order, [(0, 7), (1, 8)]);
+        assert_eq!(cands[0].shared, 20);
+    }
+
+    #[test]
+    fn verify_loop_pair_rejects_a_pair_below_the_solver_minimum() {
+        let cams = vec![pinhole(500.0); 2];
+        let tracks: Vec<FeatureTrack> = (0..MIN_PAIR_CORRESPONDENCES - 3)
+            .map(|k| FeatureTrack {
+                obs: vec![
+                    (0, Vec2F64::new(k as f64 * 0.01, 0.0)),
+                    (1, Vec2F64::new(k as f64 * 0.01 + 0.5, 0.5)),
+                ],
+            })
+            .collect();
+        let candidate = LoopCandidate {
+            a: 0,
+            b: 1,
+            shared: tracks.len(),
+        };
+
+        assert!(
+            verify_loop_pair(&candidate, &tracks, &cams, &PinholeCamera::IDENTITY).is_none(),
+            "a pair the 5-point solver cannot run on must not verify"
+        );
     }
 
     #[test]
