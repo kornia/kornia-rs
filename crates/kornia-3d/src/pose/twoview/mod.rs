@@ -19,7 +19,7 @@
 //!     │   ────────────────────────────────────────────────────────────
 //!     ▼
 //! Model selection: H wins iff H_inliers > 0.8 × epipolar_inliers (planar scene);
-//! an H with no unambiguous pose falls back to the epipolar pose
+//! an H whose pose is ambiguous falls back to the epipolar pose
 //!     │
 //!     ▼
 //! Cheirality vote (4 candidates from E, ≥4 from H):
@@ -779,15 +779,15 @@ impl TwoViewEstimator {
     /// Returns [`TwoViewError::InvalidInput`] or
     /// [`TwoViewError::InvalidConfidence`] from either RANSAC stage,
     /// [`TwoViewError::RansacFailure`] if the epipolar RANSAC finds no model or
-    /// no cheirality-passing pose, [`TwoViewError::NumericalFailure`] if
-    /// projecting onto or decomposing the essential matrix fails, and
-    /// [`TwoViewError::AmbiguousCheirality`] if the epipolar pose's runner-up
-    /// passes more than `cheirality_ambiguity_max` times the winner's
-    /// cheirality count; the caller should then try another frame pair. A
-    /// homography RANSAC that finds no model is not an error (the homography
-    /// cannot win), and a homography that wins but has no unambiguous pose
-    /// falls back to the epipolar pose. Errors from a custom [`EpipolarSolver`]
-    /// are returned unchanged.
+    /// the selected model has no cheirality-passing pose,
+    /// [`TwoViewError::NumericalFailure`] if projecting onto or decomposing the
+    /// essential matrix fails, and [`TwoViewError::AmbiguousCheirality`] if the
+    /// epipolar pose's runner-up passes more than `cheirality_ambiguity_max`
+    /// times the winner's cheirality count; the caller should then try another
+    /// frame pair. A homography RANSAC that finds no model is not an error (the
+    /// homography cannot win), and a homography that wins with an ambiguous
+    /// pose falls back to the epipolar pose. Errors from a custom
+    /// [`EpipolarSolver`] are returned unchanged.
     pub fn estimate(
         &self,
         x1: &[Vec2F64],
@@ -845,10 +845,11 @@ impl TwoViewEstimator {
                 residual_threshold: self.homography_ransac.threshold,
                 model: TwoViewModel::Homography(h.model),
             };
-            // A homography with no unambiguous pose falls back to the
-            // epipolar model.
+            // A homography whose two best poses tie falls back to the
+            // epipolar model. One with no pose in front of both cameras does
+            // not: on a plane without parallax the epipolar pose is no better.
             match self.pose_from(&views, candidate) {
-                Err(TwoViewError::AmbiguousCheirality { .. } | TwoViewError::RansacFailure) => {}
+                Err(TwoViewError::AmbiguousCheirality { .. }) => {}
                 result => return result,
             }
         }

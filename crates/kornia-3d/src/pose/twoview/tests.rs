@@ -1837,11 +1837,7 @@ fn two_view_uses_the_epipolar_pose_when_homography_ransac_fails() {
         .estimate(&s.x1, &s.x2, &s.k, &s.k)
         .expect("epipolar pose");
     assert!(matches!(result.model, TwoViewModel::Fundamental(_)));
-    let rt = result.rotation.transpose() * s.r;
-    let rot_err = ((rt.col(0).x + rt.col(1).y + rt.col(2).z - 1.0) / 2.0)
-        .clamp(-1.0, 1.0)
-        .acos()
-        .to_degrees();
+    let rot_err = rot_err_deg(&result.rotation, &s.r);
     assert!(rot_err < 0.5, "rotation error {rot_err} deg");
 }
 
@@ -1889,14 +1885,20 @@ fn two_view_falls_back_to_the_epipolar_pose_when_the_homography_is_ambiguous() {
 
 /// Two views of a tilted plane 5 m away (camera 2 turned 4° about y and moved
 /// 0.4 m along x), 160 inliers with ±0.5 px noise and 40 random outliers.
-fn noisy_plane_scene(mut lcg: u64) -> Ry5Scene {
-    let (s, c) = 4.0_f64.to_radians().sin_cos();
+fn noisy_plane_scene(lcg: u64) -> Ry5Scene {
+    plane_scene(lcg, 4.0, Vec3F64::new(-0.4, 0.05, 0.02), 0.5)
+}
+
+/// Two views of the plane z = 5 + 0.2x + 0.1y: camera 2 turned `turn_deg`
+/// about y and moved by `t`, 160 inliers with ±`noise_px` noise and 40 random
+/// outliers.
+fn plane_scene(mut lcg: u64, turn_deg: f64, t: Vec3F64, noise_px: f64) -> Ry5Scene {
+    let (s, c) = turn_deg.to_radians().sin_cos();
     let r = Mat3F64::from_cols(
         Vec3F64::new(c, 0.0, -s),
         Vec3F64::new(0.0, 1.0, 0.0),
         Vec3F64::new(s, 0.0, c),
     );
-    let t = Vec3F64::new(-0.4, 0.05, 0.02);
     let k = Mat3F64::from_cols(
         Vec3F64::new(1000.0, 0.0, 0.0),
         Vec3F64::new(0.0, 1000.0, 0.0),
@@ -1918,14 +1920,9 @@ fn noisy_plane_scene(mut lcg: u64) -> Ry5Scene {
         if i % 5 == 0 {
             b = Vec2F64::new(lcg_next(&mut lcg) * 1000.0, lcg_next(&mut lcg) * 800.0);
         } else {
-            a = Vec2F64::new(
-                a.x + lcg_next(&mut lcg) - 0.5,
-                a.y + lcg_next(&mut lcg) - 0.5,
-            );
-            b = Vec2F64::new(
-                b.x + lcg_next(&mut lcg) - 0.5,
-                b.y + lcg_next(&mut lcg) - 0.5,
-            );
+            let mut jitter = |x: f64| x + lcg_next(&mut lcg) * 2.0 * noise_px - noise_px;
+            a = Vec2F64::new(jitter(a.x), jitter(a.y));
+            b = Vec2F64::new(jitter(b.x), jitter(b.y));
         }
         x1.push(a);
         x2.push(b);
@@ -1943,10 +1940,17 @@ fn default_estimator_picks_the_homography_on_a_noisy_plane() {
         .estimate(&s.x1, &s.x2, &s.k, &s.k)
         .expect("planar pose");
     assert!(matches!(result.model, TwoViewModel::Homography(_)));
-    let rt = result.rotation.transpose() * s.r;
-    let rot_err = ((rt.col(0).x + rt.col(1).y + rt.col(2).z - 1.0) / 2.0)
-        .clamp(-1.0, 1.0)
-        .acos()
-        .to_degrees();
+    let rot_err = rot_err_deg(&result.rotation, &s.r);
     assert!(rot_err < 0.5, "rotation error {rot_err} deg");
+}
+
+/// On a plane seen with almost no parallax (2 cm of baseline at 5 m) no
+/// homography pose has points clearly in front of both cameras. The estimate
+/// fails, as it did before the fallback, instead of returning the epipolar
+/// pose, which here comes back turned 180°.
+#[test]
+fn two_view_fails_on_a_plane_without_parallax() {
+    let s = plane_scene(2, 2.0, Vec3F64::new(0.02, 0.0, 0.0), 0.2);
+    let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
+    assert!(result.is_err(), "expected an error, got a pose");
 }
