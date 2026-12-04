@@ -49,7 +49,7 @@ pub struct EPnPEstimator {
     pub cx: f32,
     /// Pre-extracted principal point Y to bypass inner-loop matrix copies.
     pub cy: f32,
-    /// Optional lens distortion model. Used only by the fit step today.
+    /// Optional lens distortion model, used by the fit, refit and polish steps (scoring ignores it).
     pub distortion: Option<PolynomialDistortion>,
     /// Solver hyperparameters (LM refine, tolerances).
     pub params: EPnPParams,
@@ -70,7 +70,7 @@ impl EPnPEstimator {
         }
     }
 
-    /// Attach a polynomial distortion model. Used by the fit step.
+    /// Attach a polynomial distortion model. Used by the fit, refit and polish steps.
     pub fn with_distortion(mut self, distortion: PolynomialDistortion) -> Self {
         self.distortion = Some(distortion);
         self
@@ -177,6 +177,24 @@ impl Estimator for EPnPEstimator {
             out.push(EPnPModel {
                 rotation: result.rotation,
                 translation: result.translation,
+            });
+        }
+    }
+
+    /// Levenberg–Marquardt (20 iterations) from `model` over `inliers`; needs
+    /// at least four. Unlike [`Self::refit`], which solves EPnP from scratch,
+    /// it also works on coplanar points.
+    fn polish(&self, model: &Self::Model, inliers: &[Self::Sample], out: &mut Vec<Self::Model>) {
+        if let Some(pose) = super::polish_pnp_pose(
+            &self.k,
+            self.distortion.as_ref(),
+            &model.rotation,
+            &model.translation,
+            inliers,
+        ) {
+            out.push(EPnPModel {
+                rotation: pose.rotation,
+                translation: pose.translation,
             });
         }
     }
@@ -301,5 +319,31 @@ mod tests {
         let mut models = Vec::new();
         est.fit(&[], &mut models);
         assert!(models.is_empty());
+    }
+
+    /// On coplanar points, where the EPnP refit fails, the polish moves a
+    /// disturbed pose onto the true one. It needs four inliers.
+    #[test]
+    fn polish_corrects_a_disturbed_pose_on_coplanar_points() {
+        let scene = crate::ransac::estimators::test_support::CoplanarScene::new();
+        let (rotation, translation) = scene.disturbed_pose();
+        let model = EPnPModel {
+            rotation,
+            translation,
+        };
+        let est = EPnPEstimator::new(scene.k);
+        let mut out = Vec::new();
+        est.polish(&model, &scene.matches, &mut out);
+        assert_eq!(out.len(), 1);
+        let (rotation_deg, translation_m) = scene.pose_error(&out[0].rotation, &out[0].translation);
+        assert!(rotation_deg < 0.01, "rotation error {rotation_deg} deg");
+        assert!(translation_m < 1e-3, "translation error {translation_m} m");
+
+        out.clear();
+        est.polish(&model, &scene.matches[..4], &mut out);
+        assert_eq!(out.len(), 1);
+        out.clear();
+        est.polish(&model, &scene.matches[..3], &mut out);
+        assert!(out.is_empty());
     }
 }

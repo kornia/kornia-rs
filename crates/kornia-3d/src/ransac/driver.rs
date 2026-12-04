@@ -233,21 +233,26 @@ impl<E: Estimator> EstimatorProblem<'_, E>
 where
     E::Sample: Copy,
 {
-    /// Refit on the samples flagged in `inliers`, gathered into `buf`, if
-    /// there are more of them than a minimal sample. Returns whether the
-    /// refit ran.
-    fn fit_nonminimal(
-        &self,
-        inliers: &[bool],
-        buf: &mut Vec<E::Sample>,
-        out: &mut Vec<E::Model>,
-    ) -> bool {
+    /// Gather the samples flagged in `inliers` into `buf`.
+    fn collect_inliers(&self, inliers: &[bool], buf: &mut Vec<E::Sample>) {
         buf.clear();
         for (sample, &is_inlier) in self.samples.iter().zip(inliers) {
             if is_inlier {
                 buf.push(*sample);
             }
         }
+    }
+
+    /// Refit on the samples flagged in `inliers`, gathered into `buf`, if
+    /// there are more of them than a minimal sample. Returns whether the
+    /// refit ran; `buf` holds the inliers either way.
+    fn fit_nonminimal(
+        &self,
+        inliers: &[bool],
+        buf: &mut Vec<E::Sample>,
+        out: &mut Vec<E::Model>,
+    ) -> bool {
+        self.collect_inliers(inliers, buf);
         // Refitting needs a minimal sample, and only more than that can
         // improve on the minimal fit.
         if buf.len() <= E::SAMPLE_SIZE {
@@ -460,17 +465,37 @@ where
         }
     }
 
-    /// Refit on the final inliers; the refit wins ties.
+    /// Refit on the final inliers, then polish the incumbent on its own
+    /// inliers ([`Estimator::polish`]); both win ties.
     fn final_fit(&mut self, stage: &mut StageContext<'_, EstimatorProblem<'a, E>, Sc, T, R>) {
-        if stage.best.model.is_none()
-            || !stage.problem.fit_nonminimal(
-                &stage.best.inliers,
-                &mut self.inlier_samples,
-                &mut self.models,
-            )
-        {
+        if stage.best.model.is_none() {
             return;
         }
+        let mut replaced = false;
+        if stage.problem.fit_nonminimal(
+            &stage.best.inliers,
+            &mut self.inlier_samples,
+            &mut self.models,
+        ) {
+            for model in &self.models {
+                replaced |= stage.consider_derived(model, Ties::AcceptTies);
+            }
+        }
+        // `inlier_samples` holds the inliers the refit was offered; a refit
+        // that replaced the incumbent brought its own.
+        if replaced {
+            stage
+                .problem
+                .collect_inliers(&stage.best.inliers, &mut self.inlier_samples);
+        }
+        let Some(model) = stage.best.model.clone() else {
+            return;
+        };
+        self.models.clear();
+        stage
+            .problem
+            .estimator
+            .polish(&model, &self.inlier_samples, &mut self.models);
         for model in &self.models {
             stage.consider_derived(model, Ties::AcceptTies);
         }
@@ -1412,5 +1437,100 @@ mod tests {
             matches.push(Match2d2d::new(Vec2F64::new(u1, v1), Vec2F64::new(u2, v2)));
         }
         Pair { matches }
+    }
+
+    /// One-dimensional model through one sample, whose polish shifts the
+    /// model by `shift` and records the inliers it was handed.
+    struct ShiftPolish {
+        shift: f64,
+        polished_on: std::cell::RefCell<Vec<f64>>,
+    }
+
+    impl Estimator for ShiftPolish {
+        type Model = f64;
+        type Sample = f64;
+        const SAMPLE_SIZE: usize = 1;
+
+        fn fit(&self, samples: &[f64], out: &mut Vec<f64>) {
+            out.push(samples[0]);
+        }
+
+        fn residual(&self, model: &f64, sample: &f64) -> f64 {
+            (sample - model) * (sample - model)
+        }
+
+        // No refit, so the final fit's only derived candidate is the polish.
+        fn refit(&self, _inliers: &[f64], _out: &mut Vec<f64>) {}
+
+        fn polish(&self, model: &f64, inliers: &[f64], out: &mut Vec<f64>) {
+            self.polished_on.replace(inliers.to_vec());
+            out.push(model + self.shift);
+        }
+    }
+
+    /// Run `run` with a unit threshold; returns the result and the inliers the
+    /// polish saw.
+    fn run_shift_polish(samples: &[f64], shift: f64) -> (RansacResult<f64>, Vec<f64>) {
+        let est = ShiftPolish {
+            shift,
+            polished_on: Default::default(),
+        };
+        let cfg = RansacConfig {
+            max_iters: 100,
+            confidence: 0.999,
+            inlier_threshold: 1.0,
+            lo_every: 0,
+            sprt: None,
+            ..Default::default()
+        };
+        let mut sampler = UniformSampler::new(StdRng::seed_from_u64(0));
+        let result = run(
+            &est,
+            &ThresholdConsensus { threshold: 1.0 },
+            &mut sampler,
+            samples,
+            &cfg,
+        );
+        (result, est.polished_on.into_inner())
+    }
+
+    /// Three samples at 0 beat two at 1.5; the polish from 0 to 0.75 covers
+    /// all five and is returned with its own mask and score.
+    #[test]
+    fn final_fit_keeps_a_polish_that_gains_inliers() {
+        let (result, polished_on) = run_shift_polish(&[0.0, 0.0, 0.0, 1.5, 1.5], 0.75);
+        assert_eq!(polished_on, [0.0, 0.0, 0.0]);
+        assert_eq!(result.model, Some(0.75));
+        assert_eq!(result.inliers, [true; 5]);
+        assert_eq!(result.score, 5.0);
+    }
+
+    /// The polish from 0 to 2 covers only the two samples at 1.5: rejected.
+    #[test]
+    fn final_fit_rejects_a_polish_that_loses_inliers() {
+        let (result, polished_on) = run_shift_polish(&[0.0, 0.0, 0.0, 1.5, 1.5], 2.0);
+        assert_eq!(polished_on, [0.0, 0.0, 0.0]);
+        assert_eq!(result.model, Some(0.0));
+        assert_eq!(result.inliers, [true, true, true, false, false]);
+        assert_eq!(result.score, 3.0);
+    }
+
+    /// The polish from 0 to 0.5 keeps the same three inliers: it wins the tie.
+    #[test]
+    fn final_fit_keeps_a_polish_at_equal_support() {
+        let (result, _) = run_shift_polish(&[0.0, 0.0, 0.0, 5.0], 0.5);
+        assert_eq!(result.model, Some(0.5));
+        assert_eq!(result.inliers, [true, true, true, false]);
+        assert_eq!(result.score, 3.0);
+    }
+
+    /// With no more inliers than a minimal sample there is no refit, but the
+    /// polish still runs.
+    #[test]
+    fn final_fit_polishes_a_minimal_inlier_set() {
+        let (result, polished_on) = run_shift_polish(&[0.0, 5.0, 10.0], 0.5);
+        assert_eq!(polished_on.len(), 1);
+        assert_eq!(result.model, Some(polished_on[0] + 0.5));
+        assert_eq!(result.score, 1.0);
     }
 }

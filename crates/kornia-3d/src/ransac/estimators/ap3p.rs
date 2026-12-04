@@ -50,7 +50,7 @@ pub struct AP3PEstimator {
     pub cx: f32,
     /// Pre-extracted principal point Y to bypass inner-loop matrix copies.
     pub cy: f32,
-    /// Optional lens distortion model. Currently utilized only during the LO refit step.
+    /// Optional lens distortion model, used by the refit and polish steps (scoring ignores it).
     pub distortion: Option<PolynomialDistortion>,
     /// Tuning parameters for the AP3P algebraic solver.
     pub params: AP3PParams,
@@ -76,7 +76,7 @@ impl AP3PEstimator {
 
     /// Attaches a polynomial distortion model to the estimator.
     ///
-    /// *Note:* This distortion model is applied during the overdetermined EPnP LO refit phase.
+    /// *Note:* This distortion model is applied by the overdetermined EPnP refit and the polish.
     pub fn with_distortion(mut self, distortion: PolynomialDistortion) -> Self {
         self.distortion = Some(distortion);
         self
@@ -163,6 +163,24 @@ impl Estimator for AP3PEstimator {
             out.push(AP3PModel {
                 rotation: result.rotation,
                 translation: result.translation,
+            });
+        }
+    }
+
+    /// Levenberg–Marquardt (20 iterations) from `model` over `inliers`; needs
+    /// at least four. Unlike [`Self::refit`], which solves EPnP from scratch,
+    /// it also works on coplanar points.
+    fn polish(&self, model: &Self::Model, inliers: &[Self::Sample], out: &mut Vec<Self::Model>) {
+        if let Some(pose) = super::polish_pnp_pose(
+            &self.k,
+            self.distortion.as_ref(),
+            &model.rotation,
+            &model.translation,
+            inliers,
+        ) {
+            out.push(AP3PModel {
+                rotation: pose.rotation,
+                translation: pose.translation,
             });
         }
     }
@@ -284,5 +302,31 @@ mod tests {
 
         // Should successfully delegate to EPnP rather than panicking on length checks
         est.refit(&oversampled, &mut models);
+    }
+
+    /// On coplanar points, where the EPnP refit fails, the polish moves a
+    /// disturbed pose onto the true one. It needs four inliers.
+    #[test]
+    fn polish_corrects_a_disturbed_pose_on_coplanar_points() {
+        let scene = crate::ransac::estimators::test_support::CoplanarScene::new();
+        let (rotation, translation) = scene.disturbed_pose();
+        let model = AP3PModel {
+            rotation,
+            translation,
+        };
+        let est = AP3PEstimator::new(scene.k);
+        let mut out = Vec::new();
+        est.polish(&model, &scene.matches, &mut out);
+        assert_eq!(out.len(), 1);
+        let (rotation_deg, translation_m) = scene.pose_error(&out[0].rotation, &out[0].translation);
+        assert!(rotation_deg < 0.01, "rotation error {rotation_deg} deg");
+        assert!(translation_m < 1e-3, "translation error {translation_m} m");
+
+        out.clear();
+        est.polish(&model, &scene.matches[..4], &mut out);
+        assert_eq!(out.len(), 1);
+        out.clear();
+        est.polish(&model, &scene.matches[..3], &mut out);
+        assert!(out.is_empty());
     }
 }
