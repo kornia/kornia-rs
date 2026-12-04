@@ -8,11 +8,11 @@
 #[derive(Debug, Clone)]
 pub struct RansacConfig {
     /// Hard cap on hypotheses drawn before the driver returns the best so far.
-    pub max_iters: u32,
+    pub max_iterations: usize,
     /// Target probability that at least one drawn sample is all-inlier.
-    /// Used to adapt `max_iters` downwards once a high-inlier hypothesis lands.
+    /// Used to adapt `max_iterations` downwards once a high-inlier hypothesis lands.
     /// A value outside `(0, 1)`, or NaN, disables adaptive stopping, so the
-    /// driver draws all `max_iters` samples.
+    /// driver draws all `max_iterations` samples.
     pub confidence: f64,
     /// Fallback inlier residual cutoff for SPRT when the passed [`super::Consensus`]
     /// does not expose a hard threshold via [`super::Consensus::threshold`].
@@ -69,7 +69,7 @@ pub fn is_valid_confidence(confidence: f64) -> bool {
 impl Default for RansacConfig {
     fn default() -> Self {
         Self {
-            max_iters: 1000,
+            max_iterations: 1000,
             confidence: 0.999,
             inlier_threshold: 1.0,
             lo_every: 0,

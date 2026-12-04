@@ -54,7 +54,7 @@ def find_homography(
     min_inliers: int = 4,
     seed: Optional[int] = 0,
     *,
-    confidence: float = 0.9999,
+    confidence: float = 0.999,
     refit: bool = True,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
 
@@ -68,7 +68,7 @@ def find_fundamental(
     seed: Optional[int] = 0,
     *,
     solver: Literal["7point", "8point"] = "7point",
-    confidence: float = 0.9999,
+    confidence: float = 0.999,
     refit: bool = False,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
 
@@ -82,7 +82,7 @@ def find_essential(
     max_iterations: int = 2000,
     min_inliers: int = 5,
     seed: Optional[int] = 0,
-    confidence: float = 0.9999,
+    confidence: float = 0.999,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
 
 def find_essential_normalized(
@@ -93,7 +93,7 @@ def find_essential_normalized(
     max_iterations: int = 2000,
     min_inliers: int = 5,
     seed: Optional[int] = 0,
-    confidence: float = 0.9999,
+    confidence: float = 0.999,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
 
 def solve_pnp_ransac(
@@ -110,7 +110,7 @@ def solve_pnp_ransac(
     sprt_epsilon: float = 0.5,
     sprt_delta: float = 0.01,
     *,
-    refine: bool = True,
+    refit: bool = True,
 ) -> tuple[
     npt.NDArray[np.float64],
     npt.NDArray[np.float64],
@@ -131,7 +131,7 @@ def solve_pnp_ransac_normalized(
     sprt_epsilon: float = 0.5,
     sprt_delta: float = 0.01,
     *,
-    refine: bool = True,
+    refit: bool = True,
 ) -> tuple[
     npt.NDArray[np.float64],
     npt.NDArray[np.float64],

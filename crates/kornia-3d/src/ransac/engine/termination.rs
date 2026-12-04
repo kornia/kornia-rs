@@ -14,9 +14,10 @@ use crate::ransac::is_valid_confidence;
 pub enum TerminationReason {
     /// Fewer observations than a minimal sample, or a zero draw budget.
     InsufficientSamples,
-    /// Every observation matched the incumbent (100% inlier support).
+    /// An accepted model during sampling matched every observation (100% inlier support).
     FullSupport,
-    /// The adaptive without-replacement confidence bound was met before `max_iterations`.
+    /// The adaptive without-replacement confidence bound, tightened by accepted
+    /// models during sampling, was met before `max_iterations`.
     ConfidenceReached,
     /// Stopped after the configured number of consecutive draws without a new best.
     Stagnation,
@@ -106,6 +107,44 @@ impl AdaptiveCap {
     pub(crate) fn with_stagnation(mut self, limit: usize) -> Self {
         self.stagnation = Some(limit);
         self
+    }
+
+    /// Update the cap when sampling draws uniformly without replacement from a
+    /// valid subset of size `self.population` out of `total_population`
+    /// observations.
+    ///
+    /// `valid_support` (inliers inside the sampling subset) drives the
+    /// without-replacement confidence bound so un-sampleable observations do
+    /// not make stopping optimistic, while `total_support == total_population`
+    /// triggers [`TerminationReason::FullSupport`].
+    #[inline]
+    pub(crate) fn on_new_best_filtered(
+        &mut self,
+        total_support: usize,
+        valid_support: usize,
+        total_population: usize,
+        draws: usize,
+    ) {
+        self.last_improvement = draws;
+        if !is_valid_confidence(self.confidence) {
+            return;
+        }
+        if total_support == total_population && self.population >= self.sample_size {
+            self.full_support = true;
+            self.cap = self.cap.min(draws.max(1));
+            return;
+        }
+        let tightened = adaptive_max_iters(
+            valid_support,
+            self.population,
+            self.sample_size,
+            self.confidence,
+            self.cap,
+        );
+        if tightened < self.cap {
+            self.cap = tightened;
+            self.confidence_tightened = true;
+        }
     }
 }
 
@@ -235,5 +274,28 @@ mod tests {
         assert!(!cap.done(349));
         assert!(cap.done(350));
         assert_eq!(cap.reason(350), TerminationReason::Stagnation);
+    }
+
+    #[test]
+    fn adaptive_cap_filtered_uses_valid_support_and_distinguishes_full_support() {
+        // 10 total points, 6 sampleable (4 un-sampleable), sample_size = 4.
+        let mut cap = AdaptiveCap::new(1000, 6, 4, 0.999);
+        // 7 total inliers, but only 3 of them are sampleable (< sample_size = 4):
+        // must NOT tighten the cap.
+        cap.on_new_best_filtered(7, 3, 10, 1);
+        assert!(!cap.done(999));
+        assert_eq!(cap.reason(1000), TerminationReason::MaxIterations);
+
+        // All 6 sampleable points are inliers, but 2 un-sampleable points are not
+        // (total_support = 8 < 10): stops via ConfidenceReached, not FullSupport.
+        cap.on_new_best_filtered(8, 6, 10, 2);
+        assert!(cap.done(2));
+        assert_eq!(cap.reason(2), TerminationReason::ConfidenceReached);
+
+        // When all 10 observations are inliers, reports FullSupport.
+        let mut cap_full = AdaptiveCap::new(1000, 6, 4, 0.999);
+        cap_full.on_new_best_filtered(10, 6, 10, 2);
+        assert!(cap_full.done(2));
+        assert_eq!(cap_full.reason(2), TerminationReason::FullSupport);
     }
 }

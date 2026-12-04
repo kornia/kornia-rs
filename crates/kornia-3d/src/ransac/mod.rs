@@ -140,6 +140,12 @@ pub struct ConsensusOutcome {
 }
 
 /// Strategy for drawing minimal samples from `[0, n)`.
+///
+/// Note: the driver's adaptive stopping bound assumes uniform sampling without
+/// replacement over `[0, n)`. Custom samplers that bias draws toward a subset
+/// or quality-ordered prefix should disable adaptive stopping (for example, by
+/// setting `RansacConfig::confidence` to `1.0`) if early stopping under the
+/// uniform bound would be optimistic.
 pub trait Sampler {
     /// Fill `out` with `out.len()` distinct indices in `[0, n)`.
     ///

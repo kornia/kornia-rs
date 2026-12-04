@@ -129,7 +129,7 @@ fn build_pnp_params(
     use_sprt: bool,
     sprt_epsilon: f64,
     sprt_delta: f64,
-    refine: bool,
+    refit: bool,
 ) -> PyResult<PnpRansacParams> {
     require_valid_confidence(confidence)?;
     require_valid_sprt(sprt_epsilon, sprt_delta)?;
@@ -138,7 +138,7 @@ fn build_pnp_params(
         threshold,
         confidence,
         random_seed: seed,
-        refine,
+        refit,
         lo_every,
         sprt: if use_sprt {
             Some(SPRTConfig {
@@ -234,8 +234,8 @@ fn pack_pnp_result<'py>(
 ///     sprt_epsilon: expected inlier ratio passed to SPRT when `use_sprt=True`
 ///         (default 0.5).
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
-///     refine: run non-minimal EPnP refit and incumbent LM polish after sampling
-///         (default `True`).
+///     refit: run final non-minimal EPnP refit and incumbent LM polish after
+///         sampling (default `True`).
 ///
 /// Returns:
 ///     `(R, t, inlier_mask, inlier_count)` where:
@@ -249,7 +249,7 @@ fn pack_pnp_result<'py>(
 ///         insufficient correspondences, or when RANSAC recovers no model.
 #[pyfunction(name = "solve_pnp_ransac")]
 #[pyo3(
-    text_signature = "(world, image, k, method=..., threshold=4.0, max_iterations=1000, confidence=0.999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refine=True)"
+    text_signature = "(world, image, k, method=..., threshold=4.0, max_iterations=1000, confidence=0.999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True)"
 )]
 #[pyo3(signature = (
     world,
@@ -265,7 +265,7 @@ fn pack_pnp_result<'py>(
     sprt_epsilon=0.5,
     sprt_delta=0.01,
     *,
-    refine=PnpRansacParams::DEFAULT.refine,
+    refit=PnpRansacParams::DEFAULT.refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn solve_pnp_ransac_py<'py>(
@@ -282,7 +282,7 @@ pub fn solve_pnp_ransac_py<'py>(
     use_sprt: bool,
     sprt_epsilon: f64,
     sprt_delta: f64,
-    refine: bool,
+    refit: bool,
 ) -> PyResult<(
     Bound<'py, PyArray2<f64>>,
     Bound<'py, PyArray1<f64>>,
@@ -300,7 +300,7 @@ pub fn solve_pnp_ransac_py<'py>(
         use_sprt,
         sprt_epsilon,
         sprt_delta,
-        refine,
+        refit,
     )?;
     let base = method.to_pnp_method();
 
@@ -330,8 +330,8 @@ pub fn solve_pnp_ransac_py<'py>(
 ///     use_sprt: enable Wald's SPRT (default `False`).
 ///     sprt_epsilon: expected inlier ratio for SPRT (default 0.5).
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
-///     refine: run non-minimal EPnP refit and incumbent LM polish after sampling
-///         (default `True`).
+///     refit: run final non-minimal EPnP refit and incumbent LM polish after
+///         sampling (default `True`).
 ///
 /// Returns:
 ///     `(R, t, inlier_mask, inlier_count)` with the same shapes as
@@ -342,7 +342,7 @@ pub fn solve_pnp_ransac_py<'py>(
 ///         insufficient correspondences, or when RANSAC recovers no model.
 #[pyfunction(name = "solve_pnp_ransac_normalized")]
 #[pyo3(
-    text_signature = "(world, normalized_image, method=..., threshold=0.01, max_iterations=1000, confidence=0.999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refine=True)"
+    text_signature = "(world, normalized_image, method=..., threshold=0.01, max_iterations=1000, confidence=0.999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True)"
 )]
 #[pyo3(signature = (
     world,
@@ -357,7 +357,7 @@ pub fn solve_pnp_ransac_py<'py>(
     sprt_epsilon=0.5,
     sprt_delta=0.01,
     *,
-    refine=PnpRansacParams::DEFAULT_NORMALIZED.refine,
+    refit=PnpRansacParams::DEFAULT_NORMALIZED.refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn solve_pnp_ransac_normalized_py<'py>(
@@ -373,7 +373,7 @@ pub fn solve_pnp_ransac_normalized_py<'py>(
     use_sprt: bool,
     sprt_epsilon: f64,
     sprt_delta: f64,
-    refine: bool,
+    refit: bool,
 ) -> PyResult<(
     Bound<'py, PyArray2<f64>>,
     Bound<'py, PyArray1<f64>>,
@@ -390,7 +390,7 @@ pub fn solve_pnp_ransac_normalized_py<'py>(
         use_sprt,
         sprt_epsilon,
         sprt_delta,
-        refine,
+        refit,
     )?;
     let base = method.to_pnp_method();
 

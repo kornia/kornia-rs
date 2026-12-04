@@ -93,9 +93,10 @@ pub(crate) fn require_aligned<T: Element, D: Dimension>(
     require_ptr_aligned(arr.data() as *const u8, std::mem::align_of::<T>(), &what)?;
     if elem_size > 0
         && !arr
-            .strides()
+            .shape()
             .iter()
-            .all(|&s| s.unsigned_abs().is_multiple_of(elem_size))
+            .zip(arr.strides())
+            .all(|(&dim, &s)| dim <= 1 || s.unsigned_abs().is_multiple_of(elem_size))
     {
         return Err(PyValueError::new_err(format!(
             "{what} has byte strides not aligned to {elem_size} bytes for its dtype; pass a copy \

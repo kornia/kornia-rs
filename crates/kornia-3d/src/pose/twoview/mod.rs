@@ -168,7 +168,7 @@ pub struct RansacParams {
     /// `None` draws a random seed).
     pub random_seed: Option<u64>,
     /// Probability of sampling at least one all-inlier minimal set, finite
-    /// and strictly in `(0, 1)`. Default `0.9999`.
+    /// and strictly in `(0, 1)`. Default `0.999`.
     pub confidence: f64,
     /// If true, after the main RANSAC loop refit the model across all inliers
     /// (LO+ and DEGENSAC for fundamental; DLT for homography). The refit is
@@ -180,13 +180,13 @@ pub struct RansacParams {
 
 impl RansacParams {
     /// Pixel-space defaults: 2000 iterations, 1 px, 15 inliers, seed 0,
-    /// confidence 0.9999, no refit.
+    /// confidence 0.999, no refit.
     pub const DEFAULT: Self = Self {
         max_iterations: 2000,
         threshold: 1.0,
         min_inliers: 15,
         random_seed: Some(0),
-        confidence: 0.9999,
+        confidence: 0.999,
         refit: false,
     };
 

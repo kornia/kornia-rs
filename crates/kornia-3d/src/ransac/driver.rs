@@ -25,9 +25,25 @@ use rand::Rng;
 /// `estimator.fit` to obtain candidate models, scores each candidate's
 /// per-sample residuals through `consensus`, and tracks the best.
 ///
-/// Returns a [`RansacResult`] with the returned model (the best one, refit
-/// and then polished as described on [`run_with_rng`]), its inlier mask,
-/// score, draw count, and [`TerminationReason`].
+/// # Arguments
+///
+/// * `estimator` - Fits candidate models and scores per-sample residuals.
+/// * `consensus` - Turns residuals into a score plus inlier mask.
+/// * `sampler` - Draws minimal samples from `samples`.
+/// * `samples` - The full input correspondence set.
+/// * `cfg` - RANSAC hyperparameters, including the optional SPRT config.
+///
+/// # Returns
+///
+/// A [`RansacResult`] with the returned model (the best one, refit and then
+/// polished as described on [`run_with_rng`]), its inlier mask, score, draw
+/// count, and [`TerminationReason`].
+///
+/// # Errors
+///
+/// This function is infallible; when `samples.len() < E::SAMPLE_SIZE` or
+/// `cfg.max_iterations == 0`, it returns `model: None` with
+/// [`TerminationReason::InsufficientSamples`].
 pub fn run<E, C, S>(
     estimator: &E,
     consensus: &C,
@@ -79,9 +95,10 @@ where
 ///   estimator's residuals; [`super::ThresholdConsensus`] counts strict
 ///   `residual < threshold` inliers in the estimator's units. A candidate
 ///   replaces the best one only with a strictly higher score.
-/// - **Stopping:** after `cfg.max_iters` draws, at full support, or once the
-///   exact adaptive bound for sampling without replacement at `cfg.confidence`
-///   is met. A draw that yields no model still counts. `num_iters` is the
+/// - **Stopping:** after `cfg.max_iterations` draws, or — when
+///   `cfg.confidence` is valid (`(0, 1)`) — at full support or once the exact
+///   adaptive bound for sampling without replacement at `cfg.confidence` is
+///   met. A draw that yields no model still counts. `num_iterations` is the
 ///   number of draws.
 /// - **SPRT:** with a valid `cfg.sprt`, each minimal-sample candidate is
 ///   first tested against `consensus.threshold().unwrap_or(cfg.inlier_threshold)`
@@ -114,11 +131,11 @@ where
     R: Rng,
 {
     let n = samples.len();
-    if n < E::SAMPLE_SIZE || cfg.max_iters == 0 {
+    if n < E::SAMPLE_SIZE || cfg.max_iterations == 0 {
         return RansacResult {
             model: None,
             inliers: Vec::new(),
-            num_iters: 0,
+            num_iterations: 0,
             score: f64::NEG_INFINITY,
             termination_reason: TerminationReason::InsufficientSamples,
         };
@@ -130,13 +147,13 @@ where
         sample_buf: Vec::with_capacity(E::SAMPLE_SIZE),
         candidates: Vec::with_capacity(MAX_MINIMAL_MODELS),
     };
-    let termination = AdaptiveCap::new(cfg.max_iters as usize, n, E::SAMPLE_SIZE, cfg.confidence);
+    let termination = AdaptiveCap::new(cfg.max_iterations, n, E::SAMPLE_SIZE, cfg.confidence);
     let schedule = GenericSchedule {
         lo_every: cfg.lo_every,
         accepted_since_lo: 0,
         unchecked_accept: false,
-        inlier_samples: Vec::new(),
-        models: Vec::new(),
+        inlier_samples: Vec::with_capacity(n),
+        models: Vec::with_capacity(MAX_MINIMAL_MODELS),
     };
     let sprt = cfg.sprt.filter(|s| s.is_valid());
     let scorer = ConsensusScorer { consensus };
@@ -164,7 +181,7 @@ where
     RansacResult {
         model: best.model,
         inliers: best.inliers,
-        num_iters: draws as u32,
+        num_iterations: draws,
         score: best.score.objective.0,
         termination_reason,
     }
@@ -495,7 +512,7 @@ mod tests {
             &RansacConfig::default(),
         );
         assert!(result.model.is_none());
-        assert_eq!(result.num_iters, 0);
+        assert_eq!(result.num_iterations, 0);
         assert!(result.inliers.is_empty());
         assert_eq!(
             result.termination_reason,
@@ -510,7 +527,7 @@ mod tests {
         let consensus = ThresholdConsensus { threshold: 0.25 };
         let mut sampler = UniformSampler::new(StdRng::seed_from_u64(0xC0FFEE));
         let cfg = RansacConfig {
-            max_iters: 1000,
+            max_iterations: 1000,
             confidence: 0.999,
             inlier_threshold: 0.25,
             ..Default::default()
@@ -518,7 +535,7 @@ mod tests {
         let result = run(&est, &consensus, &mut sampler, &samples, &cfg);
         assert!(result.model.is_some());
         assert!(result.inlier_count() >= 55);
-        assert!(result.num_iters < cfg.max_iters);
+        assert!(result.num_iterations < cfg.max_iterations);
         assert_eq!(
             result.termination_reason,
             TerminationReason::ConfidenceReached
@@ -532,7 +549,7 @@ mod tests {
         let threshold = 0.5;
         let consensus = ThresholdConsensus { threshold };
         let cfg = RansacConfig {
-            max_iters: 300,
+            max_iterations: 300,
             confidence: 0.999,
             inlier_threshold: threshold,
             lo_every: 1,
@@ -561,7 +578,7 @@ mod tests {
         // hypothesis. Using consensus.threshold() = 1.0 recovers the line.
         let consensus = ThresholdConsensus { threshold: 1.0 };
         let cfg = RansacConfig {
-            max_iters: 500,
+            max_iterations: 500,
             confidence: 0.999,
             inlier_threshold: 1e-9,
             sprt: Some(SPRTConfig::new(0.5, 0.01)),
@@ -580,7 +597,7 @@ mod tests {
         let est = LineEstimator::default();
         let consensus = ThresholdConsensus { threshold: 0.5 };
         let cfg = RansacConfig {
-            max_iters: 200,
+            max_iterations: 200,
             confidence: 0.99,
             inlier_threshold: 0.5,
             sprt: Some(SPRTConfig::new(0.5, 0.01)),
@@ -595,7 +612,7 @@ mod tests {
         let r2 = run_with_rng(&est, &consensus, &mut s2, &samples, &cfg, &mut r2_rng);
 
         assert!(r1.model.is_some());
-        assert_eq!(r1.num_iters, r2.num_iters);
+        assert_eq!(r1.num_iterations, r2.num_iterations);
         assert_eq!(r1.score, r2.score);
         assert_eq!(r1.inliers, r2.inliers);
         assert_eq!(r1.termination_reason, r2.termination_reason);
@@ -607,7 +624,7 @@ mod tests {
         let est = LineEstimator::default();
         for epsilon in [0.01, 0.04, 0.05] {
             let cfg = RansacConfig {
-                max_iters: 40,
+                max_iterations: 40,
                 inlier_threshold: 0.5,
                 sprt: Some(SPRTConfig::new(epsilon, 0.01)),
                 ..Default::default()
@@ -646,14 +663,14 @@ mod tests {
         let samples = vec![0.0; 20];
         let consensus = ThresholdConsensus { threshold: 1.0 };
         let cfg = RansacConfig {
-            max_iters: 137,
+            max_iterations: 137,
             lo_every: 1,
             ..Default::default()
         };
         let mut sampler = UniformSampler::new(StdRng::seed_from_u64(5));
         let result = run(&NoRoots, &consensus, &mut sampler, &samples, &cfg);
         assert!(result.model.is_none());
-        assert_eq!(result.num_iters, 137);
+        assert_eq!(result.num_iterations, 137);
         assert!(result.inliers.is_empty());
         assert_eq!(result.score, f64::NEG_INFINITY);
         assert_eq!(result.termination_reason, TerminationReason::MaxIterations);
@@ -702,7 +719,7 @@ mod tests {
             polished_on: Default::default(),
         };
         let cfg = RansacConfig {
-            max_iters: 100,
+            max_iterations: 100,
             confidence: 0.999,
             inlier_threshold: 1.0,
             lo_every: 0,

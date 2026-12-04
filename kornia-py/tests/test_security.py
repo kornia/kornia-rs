@@ -116,6 +116,27 @@ def test_solve_pnp_ransac_rejects_unaligned_stride_packed_record():
         K.k3d.solve_pnp_ransac_normalized(world_view, img)
 
 
+def test_solve_pnp_ransac_rejects_all_nan_inputs_without_hanging():
+    world_nan = np.full((6, 3), np.nan, dtype=np.float64)
+    img_ok = np.zeros((6, 2), dtype=np.float64)
+    k_mat = np.eye(3, dtype=np.float64)
+    for method in (K.k3d.PnPSolverMethod.EPnP, K.k3d.PnPSolverMethod.AP3P):
+        with pytest.raises(ValueError):
+            K.k3d.solve_pnp_ransac(
+                world_nan, img_ok, k_mat, method=method, max_iterations=1, refit=False
+            )
+        with pytest.raises(ValueError):
+            K.k3d.solve_pnp_ransac_normalized(
+                world_nan, img_ok, method=method, max_iterations=1, refit=False
+            )
+
+    k_nan = np.eye(3, dtype=np.float64)
+    k_nan[0, 0] = np.nan
+    world_ok = np.zeros((6, 3), dtype=np.float64)
+    with pytest.raises(ValueError):
+        K.k3d.solve_pnp_ransac(world_ok, img_ok, k_nan, max_iterations=1, refit=False)
+
+
 def test_match_descriptors_rejects_strided_input():
     d = np.zeros((10, 64), np.uint8)[:, ::2]
     assert d.shape == (10, 32) and not d.flags.c_contiguous

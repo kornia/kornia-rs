@@ -3,7 +3,7 @@
 The bindings route directly to `kornia_3d::pnp::solve_pnp_ransac` and
 `solve_pnp_ransac_normalized`: same engine, 4-point EPnP / 3-point AP3P minimal
 solvers, adaptive without-replacement cap, optional SPRT/LO, and post-sampling
-EPnP refit + incumbent LM polish (disabled when `refine=False`). Both refit and
+EPnP refit + incumbent LM polish (disabled when `refit=False`). Both refit and
 polish are rescored on all points, so the mask always belongs to the returned
 pose.
 """
@@ -186,13 +186,13 @@ def test_returned_pose_is_a_local_minimum_on_its_inliers(method):
             assert cost(R, t + dt) >= base * (1 - 1e-4)
 
 
-def test_solve_pnp_ransac_refine_false_skips_polish():
+def test_solve_pnp_ransac_refit_false_skips_polish():
     world, image = _four_point_scene()
     R_raw, t_raw, _, count_raw = solve_pnp_ransac(
-        world, image, K, method=PnPSolverMethod.EPnP, threshold=20.0, seed=1, refine=False
+        world, image, K, method=PnPSolverMethod.EPnP, threshold=20.0, seed=1, refit=False
     )
     R_ref, t_ref, _, count_ref = solve_pnp_ransac(
-        world, image, K, method=PnPSolverMethod.EPnP, threshold=20.0, seed=1, refine=True
+        world, image, K, method=PnPSolverMethod.EPnP, threshold=20.0, seed=1, refit=True
     )
     assert count_raw == 4 and count_ref == 4
     assert _cost(world, image, R_ref, t_ref) < _cost(world, image, R_raw, t_raw)

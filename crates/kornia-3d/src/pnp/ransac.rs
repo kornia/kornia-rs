@@ -6,12 +6,12 @@ use super::refine::refine_pose_lm;
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
 use crate::ransac::engine::{
-    self, AdaptiveCap, Components, Incumbent, InlierCount, NoVerifier, PointResidual, Problem,
-    Schedule, Score, Scorer, SprtVerifier, StageContext, Termination, TerminationReason, Ties,
-    UniformDraw, Workspace,
+    self, AdaptiveCap, Components, Incumbent, InlierCount, MinimalSampler, NoVerifier,
+    PointResidual, Problem, Schedule, Score, Scorer, SprtVerifier, StageContext, Termination,
+    TerminationReason, Ties, Workspace,
 };
-use crate::ransac::is_valid_confidence;
 use crate::ransac::sprt::SPRTConfig;
+use crate::ransac::{is_valid_confidence, sample_distinct_indices};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use kornia_imgproc::calibration::{
     distortion::{
@@ -20,6 +20,7 @@ use kornia_imgproc::calibration::{
     },
     CameraIntrinsic,
 };
+use rand::Rng;
 use thiserror::Error;
 
 /// Exact minimal sample size for AP3P.
@@ -137,10 +138,12 @@ pub struct RansacParams {
     /// Optional fixed seed for reproducible sampling (`Some(0)` by default;
     /// `None` draws a random seed).
     pub random_seed: Option<u64>,
-    /// Whether to run non-minimal EPnP refit and final incumbent-based LM
-    /// polish over the consensus inliers. Set to `false` to return the raw
-    /// minimal-sample pose (e.g. when the caller owns downstream refinement).
-    pub refine: bool,
+    /// Whether to run the final non-minimal EPnP refit and incumbent-based LM
+    /// polish over the consensus inliers. Set to `false` (together with the
+    /// default `lo_every: 0`) to return the raw minimal-sample pose (e.g. when
+    /// the caller owns downstream refinement). Does not disable periodic LO
+    /// when `lo_every > 0`.
+    pub refit: bool,
     /// Run a local-optimisation non-minimal refit every `lo_every` *accepted*
     /// minimal-sample hypotheses (`0` disables periodic LO).
     pub lo_every: u32,
@@ -158,12 +161,14 @@ impl RansacParams {
         threshold: DEFAULT_THRESHOLD_PX,
         confidence: DEFAULT_CONFIDENCE,
         random_seed: Some(0),
-        refine: true,
+        refit: true,
         lo_every: 0,
         sprt: None,
     };
 
-    /// Canonical normalized-coordinate defaults for [`solve_pnp_ransac_normalized`].
+    /// Canonical normalized-coordinate defaults for [`solve_pnp_ransac_normalized`]:
+    /// threshold `0.01` in normalized image units (matching SfM's normalized
+    /// reprojection bound, ≈ 8 px at f = 800 px).
     pub const DEFAULT_NORMALIZED: Self = Self {
         threshold: DEFAULT_THRESHOLD_NORMALIZED,
         ..Self::DEFAULT
@@ -181,9 +186,10 @@ impl Default for RansacParams {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Refinement {
-    /// `RansacParams::refine` was `false`; the pose is the best minimal-sample estimate.
+    /// `RansacParams::refit` was `false`; final refinement did not run (when
+    /// `lo_every == 0`, the pose is the best minimal-sample estimate).
     Skipped,
-    /// `RansacParams::refine` was `true`, but the consensus had fewer than 4
+    /// `RansacParams::refit` was `true`, but the consensus had fewer than 4
     /// inliers (e.g. 3-point AP3P), so non-minimal refit and LM polish could not run.
     InsufficientInliers,
     /// The consensus set was refit with this method and kept (possibly followed
@@ -240,17 +246,17 @@ pub struct PnPRansacResult {
 /// - **Local optimization:** When `params.lo_every > 0`, refits on the
 ///   incumbent's inliers every `lo_every` accepted minimal hypotheses (strict
 ///   improvement only).
-/// - **Final refinement (`params.refine`):** When the consensus has at least 4
+/// - **Final refinement (`params.refit`):** When the consensus has at least 4
 ///   inliers, runs a guarded non-minimal EPnP refit (kept only if it does not
 ///   lose support, ties to the refit), followed by incumbent-based
 ///   Levenberg–Marquardt polish (20 iterations, starting from the incumbent
 ///   pose over its inliers, which also works on coplanar scenes and 4-point
-///   EPnP). The polished pose is rescored on all observations and installed as
-///   long as it preserves at least the minimum correspondence support; the
-///   returned [`PnPRansacResult::inliers`], [`PnPRansacResult::inlier_mask`],
-///   and `pose.reproj_rmse` always describe the returned pose. For 3-point
-///   AP3P with fewer than 4 inliers, refinement is skipped cleanly
-///   ([`Refinement::InsufficientInliers`]).
+///   EPnP). The polished pose is rescored on all observations and installed
+///   only if it does not lose inlier support relative to the pre-polish
+///   incumbent; the returned [`PnPRansacResult::inliers`],
+///   [`PnPRansacResult::inlier_mask`], and `pose.reproj_rmse` always describe
+///   the returned pose. For 3-point AP3P with fewer than 4 inliers, refinement
+///   is skipped cleanly ([`Refinement::InsufficientInliers`]).
 ///
 /// # Arguments
 ///
@@ -270,9 +276,9 @@ pub struct PnPRansacResult {
 ///
 /// Returns [`PnPRansacError::InvalidConfidence`] for confidence outside `(0, 1)`,
 /// [`PnPRansacError::InvalidThreshold`] for negative or non-finite threshold,
-/// [`PnPRansacError::Base`] for length mismatch or fewer than the minimal sample
-/// count (3 for AP3P, 4 for EPnP), or [`PnPRansacError::InsufficientInliers`]
-/// if no pose meets the minimum support.
+/// [`PnPRansacError::Base`] for length mismatch, non-finite camera intrinsics
+/// `k`, or fewer than the minimal sample count (3 for AP3P, 4 for EPnP), or
+/// [`PnPRansacError::InsufficientInliers`] if no pose meets the minimum support.
 ///
 /// # Example
 ///
@@ -395,6 +401,13 @@ fn solve_pnp_ransac_impl(
         .into());
     }
 
+    if !k.is_finite() {
+        return Err(PnPError::InvalidInput(
+            "camera intrinsics matrix contains non-finite values".to_string(),
+        )
+        .into());
+    }
+
     let (intr_x, intr_y) = intrinsics_as_vectors(k);
     let cam_intr = CameraIntrinsic {
         fx: f64::from(k.x_axis().x),
@@ -405,26 +418,57 @@ fn solve_pnp_ransac_impl(
 
     // Undistort once up front when distortion is supplied so minimal solvers
     // (AP3P and EPnP) generate hypotheses in ideal-pinhole space while scoring
-    // and refinement evaluate exact distorted pixels.
-    let (image_undistorted, valid_undistorted) = if let Some(d) = distortion {
-        let mut undist = Vec::with_capacity(n);
-        let mut valid = Vec::with_capacity(n);
-        for &uv in image {
-            match undistort_point_polynomial(uv, &cam_intr, d) {
-                Some(u) => {
+    // and refinement evaluate exact distorted pixels. Also filter out any
+    // non-finite observations so minimal solvers (especially EPnP SVD) never
+    // see NaN/Inf.
+    let (image_undistorted, valid_sampleable, valid_indices, num_valid) =
+        if let Some(d) = distortion {
+            let mut undist = Vec::with_capacity(n);
+            let mut valid = Vec::with_capacity(n);
+            let mut indices = Vec::with_capacity(n);
+            for (idx, (&w, &uv)) in world.iter().zip(image).enumerate() {
+                let finite = vec3_is_finite(w) && vec2_is_finite(uv);
+                if finite && let Some(u) = undistort_point_polynomial(uv, &cam_intr, d) {
                     undist.push(u);
                     valid.push(true);
-                }
-                None => {
+                    indices.push(idx);
+                } else {
                     undist.push(uv);
                     valid.push(false);
                 }
             }
-        }
-        (Some(undist), Some(valid))
-    } else {
-        (None, None)
-    };
+            let num_valid = indices.len();
+            if num_valid == n {
+                (Some(undist), None, None, n)
+            } else {
+                (Some(undist), Some(valid), Some(indices), num_valid)
+            }
+        } else if world
+            .iter()
+            .zip(image)
+            .all(|(&w, &uv)| vec3_is_finite(w) && vec2_is_finite(uv))
+        {
+            (None, None, None, n)
+        } else {
+            let mut valid = Vec::with_capacity(n);
+            let mut indices = Vec::with_capacity(n);
+            for (idx, (&w, &uv)) in world.iter().zip(image).enumerate() {
+                let ok = vec3_is_finite(w) && vec2_is_finite(uv);
+                valid.push(ok);
+                if ok {
+                    indices.push(idx);
+                }
+            }
+            let num_valid = indices.len();
+            (None, Some(valid), Some(indices), num_valid)
+        };
+
+    if num_valid < sample_size {
+        return Err(PnPRansacError::InsufficientInliers {
+            required: min_correspondences,
+            actual: 0,
+        });
+    }
 
     // Minimal EPnP solves skip inner LM (minimal 4-point samples are exact and
     // refit/polish handle LM on the consensus set).
@@ -441,7 +485,7 @@ fn solve_pnp_ransac_impl(
         world,
         image,
         image_undistorted,
-        valid_undistorted,
+        valid_sampleable,
         k,
         cam_intr,
         distortion,
@@ -457,19 +501,21 @@ fn solve_pnp_ransac_impl(
         candidates: Vec::new(),
     };
 
-    let threshold_sq = (threshold * threshold) as f32;
+    let threshold_sq = threshold * threshold;
     let scorer = ReprojectionScorer { threshold_sq };
-    let termination = AdaptiveCap::new(params.max_iterations, n, sample_size, confidence);
+    let termination =
+        PnpTermination::new(params.max_iterations, n, num_valid, sample_size, confidence);
     let schedule = PnpSchedule {
-        refine: params.refine,
+        refit: params.refit,
         lo_every: params.lo_every,
         min_support: min_correspondences,
         accepted_since_lo: 0,
+        best_updated_this_draw: false,
         refinement: Refinement::Skipped,
         scratch: RefitScratch::default(),
     };
     let mut parts = Components {
-        sampler: UniformDraw,
+        sampler: ValidIndexSampler { valid_indices },
         verifier: NoVerifier,
         scorer,
         schedule,
@@ -479,8 +525,7 @@ fn solve_pnp_ransac_impl(
     let mut ws = Workspace::new(vec![false; n]);
     let (draws, termination_reason, refinement) = match params.sprt.filter(SPRTConfig::is_valid) {
         Some(sprt) => {
-            let verifier =
-                SprtVerifier::<true>::new(sprt, f64::from(threshold_sq), n, sample_size, 0);
+            let verifier = SprtVerifier::<true>::new(sprt, threshold_sq, n, sample_size, 0);
             let mut parts = parts.with_verifier(verifier);
             let (draws, reason) =
                 engine::run(&mut problem, &mut parts, &mut best, &mut ws, &mut rng);
@@ -541,6 +586,16 @@ fn solve_pnp_ransac_impl(
     })
 }
 
+#[inline]
+fn vec3_is_finite(v: Vec3AF32) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+#[inline]
+fn vec2_is_finite(v: Vec2F32) -> bool {
+    v.x.is_finite() && v.y.is_finite()
+}
+
 /// Invert `distort_point_polynomial` for one pixel using
 /// [`undistort_normalized_point_iter`], returning the undistorted pixel
 /// coordinate or `None` if inversion fails to converge to a finite preimage.
@@ -584,14 +639,100 @@ fn sample_all_positive_depths(
     })
 }
 
+/// Uniform without-replacement sampler over all observations (`valid_indices`
+/// is `None`), or over the subset of finite / validly-undistorted observations
+/// when some observations cannot form valid minimal samples.
+struct ValidIndexSampler {
+    valid_indices: Option<Vec<usize>>,
+}
+
+impl<R: Rng> MinimalSampler<R> for ValidIndexSampler {
+    #[inline]
+    fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]) {
+        match &self.valid_indices {
+            None => sample_distinct_indices(rng, population, out),
+            Some(indices) => {
+                sample_distinct_indices(rng, indices.len(), out);
+                for slot in out.iter_mut() {
+                    *slot = indices[*slot];
+                }
+            }
+        }
+    }
+}
+
+/// Extension hook allowing [`PnpSchedule`] to feed valid-subset support into
+/// [`PnpTermination`] while remaining compatible with test termination types.
+trait PnpCap: Termination {
+    fn on_valid_best(&mut self, _total_support: usize, _valid_support: usize, _draws: usize) {}
+}
+
+/// Termination wrapper around [`AdaptiveCap`] that keeps the adaptive bound
+/// exact when sampling is restricted to a valid subset of size `num_valid < n`.
+struct PnpTermination {
+    cap: AdaptiveCap,
+    total_population: usize,
+    filtered: bool,
+}
+
+impl PnpTermination {
+    fn new(
+        max_draws: usize,
+        total_population: usize,
+        num_valid: usize,
+        sample_size: usize,
+        confidence: f64,
+    ) -> Self {
+        Self {
+            cap: AdaptiveCap::new(max_draws, num_valid, sample_size, confidence),
+            total_population,
+            filtered: num_valid < total_population,
+        }
+    }
+}
+
+impl Termination for PnpTermination {
+    #[inline]
+    fn done(&self, draws: usize) -> bool {
+        self.cap.done(draws)
+    }
+
+    #[inline]
+    fn on_new_best(&mut self, support: usize, draws: usize) {
+        if !self.filtered {
+            self.cap.on_new_best(support, draws);
+        }
+    }
+
+    #[inline]
+    fn reason(&self, draws: usize) -> TerminationReason {
+        self.cap.reason(draws)
+    }
+}
+
+impl PnpCap for PnpTermination {
+    #[inline]
+    fn on_valid_best(&mut self, total_support: usize, valid_support: usize, draws: usize) {
+        if self.filtered {
+            self.cap.on_new_best_filtered(
+                total_support,
+                valid_support,
+                self.total_population,
+                draws,
+            );
+        }
+    }
+}
+
 /// PnP over 2D-3D correspondences, as an engine [`Problem`].
 struct PnpProblem<'a> {
     world: &'a [Vec3AF32],
     image: &'a [Vec2F32],
     /// Undistorted pixel coordinates when `distortion` is `Some`.
     image_undistorted: Option<Vec<Vec2F32>>,
-    /// Per-point undistortion validity mask when `distortion` is `Some`.
-    valid_undistorted: Option<Vec<bool>>,
+    /// Per-point sampleability mask when any observation is non-finite or fails
+    /// up-front undistortion (`None` when all `n` observations are valid).
+    valid_sampleable: Option<Vec<bool>>,
     k: &'a Mat3AF32,
     cam_intr: CameraIntrinsic,
     distortion: Option<&'a PolynomialDistortion>,
@@ -625,13 +766,19 @@ struct RefitScratch {
 
 impl PnpProblem<'_> {
     /// Squared reprojection error in the observation's coordinate units, or
-    /// `None` if the point lies behind the camera (`z <= 0`). Applies
-    /// `self.distortion` when present so scoring matches refinement.
+    /// `None` if the observation is non-finite or lies behind the camera
+    /// (`z <= 0`). Applies `self.distortion` when present so scoring matches
+    /// refinement.
     #[inline]
     fn squared_error(&self, pose: &PnPResult, index: usize) -> Option<f32> {
-        if let Some(d) = self.distortion {
-            let pc = pose.rotation * self.world[index] + pose.translation;
-            if pc.z <= 0.0 {
+        let w = self.world[index];
+        let uv = self.image[index];
+        if !(vec3_is_finite(w) && vec2_is_finite(uv)) {
+            return None;
+        }
+        let sq = if let Some(d) = self.distortion {
+            let pc = pose.rotation * w + pose.translation;
+            if !vec3_is_finite(pc) || pc.z <= 0.0 {
                 return None;
             }
             let inv_z = 1.0 / pc.z;
@@ -643,20 +790,24 @@ impl PnpProblem<'_> {
                 &self.cam_intr,
                 d,
             );
-            let du = u_hat as f32 - self.image[index].x;
-            let dv = v_hat as f32 - self.image[index].y;
-            Some(du.mul_add(du, dv * dv))
+            if !(u_hat.is_finite() && v_hat.is_finite()) {
+                return None;
+            }
+            let du = u_hat as f32 - uv.x;
+            let dv = v_hat as f32 - uv.y;
+            du.mul_add(du, dv * dv)
         } else {
             project_sq_error(
-                &self.world[index],
-                &self.image[index],
+                &w,
+                &uv,
                 &pose.rotation,
                 &pose.translation,
                 &self.intr_x,
                 &self.intr_y,
                 true,
-            )
-        }
+            )?
+        };
+        sq.is_finite().then_some(sq)
     }
 
     /// Populate `scratch` with inliers for `mask`.
@@ -670,16 +821,14 @@ impl PnpProblem<'_> {
         scratch.i_obs.clear();
         scratch.w_undist.clear();
         scratch.i_undist.clear();
-        let undist = self
-            .image_undistorted
-            .as_deref()
-            .zip(self.valid_undistorted.as_deref());
+        let img_undist = self.image_undistorted.as_deref();
+        let valid_sampleable = self.valid_sampleable.as_deref();
         for (idx, &is_inlier) in mask.iter().enumerate() {
             if is_inlier {
                 scratch.w_all.push(self.world[idx]);
                 scratch.i_obs.push(self.image[idx]);
-                if let Some((img_u, valid_u)) = undist
-                    && valid_u[idx]
+                if let Some(img_u) = img_undist
+                    && valid_sampleable.is_none_or(|v| v[idx])
                 {
                     scratch.w_undist.push(self.world[idx]);
                     scratch.i_undist.push(img_u[idx]);
@@ -776,7 +925,7 @@ impl Problem for PnpProblem<'_> {
 
     #[inline]
     fn check_sample(&self, sample: &[usize]) -> bool {
-        match &self.valid_undistorted {
+        match &self.valid_sampleable {
             Some(valid) => sample.iter().all(|&idx| valid[idx]),
             None => true,
         }
@@ -818,8 +967,9 @@ impl Problem for PnpProblem<'_> {
 
     #[inline]
     fn check_model(&self, sample: &[usize], pose: &PnPResult) -> bool {
-        let passed =
-            sample_all_positive_depths(&pose.rotation, &pose.translation, self.world, sample);
+        let finite = pose.rotation.is_finite() && vec3_is_finite(pose.translation);
+        let passed = finite
+            && sample_all_positive_depths(&pose.rotation, &pose.translation, self.world, sample);
         if !passed {
             log::debug!("Cheirality check failed on fit {}", self.minimal_fits);
         }
@@ -834,9 +984,11 @@ impl PointResidual for PnpProblem<'_> {
     }
 }
 
-/// Counts inclusive inliers, `squared_error <= threshold_sq`.
+/// Counts inclusive inliers, `squared_error <= threshold_sq`, keeping
+/// `threshold_sq` in `f64` so values near exact boundaries do not suffer `f32`
+/// rounding drift.
 struct ReprojectionScorer {
-    threshold_sq: f32,
+    threshold_sq: f64,
 }
 
 impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
@@ -855,8 +1007,7 @@ impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
         }
         let mut count = 0;
         for (is_inlier, &squared_error) in ws.mask.iter_mut().zip(&ws.residuals) {
-            let sq = squared_error as f32;
-            *is_inlier = sq.is_finite() && sq <= self.threshold_sq;
+            *is_inlier = squared_error.is_finite() && squared_error <= self.threshold_sq;
             count += *is_inlier as usize;
         }
         Some(Score {
@@ -875,7 +1026,7 @@ impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
         for (index, is_inlier) in ws.mask.iter_mut().enumerate() {
             *is_inlier = problem
                 .squared_error(pose, index)
-                .is_some_and(|sq| sq.is_finite() && sq <= self.threshold_sq);
+                .is_some_and(|sq| sq.is_finite() && f64::from(sq) <= self.threshold_sq);
             count += *is_inlier as usize;
         }
         Score {
@@ -888,20 +1039,22 @@ impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
 /// PnP schedule: optional periodic LO every `lo_every` accepted hypotheses
 /// (running the same non-minimal EPnP+LM refit over the incumbent inliers with
 /// reused scratch buffers), followed by a guarded non-minimal EPnP refit and
-/// incumbent-based LM polish.
+/// guarded incumbent-based LM polish.
 struct PnpSchedule {
-    refine: bool,
+    refit: bool,
     lo_every: u32,
     min_support: usize,
     accepted_since_lo: u32,
+    best_updated_this_draw: bool,
     refinement: Refinement,
     scratch: RefitScratch,
 }
 
-impl<'a, T: Termination, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for PnpSchedule {
+impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for PnpSchedule {
     #[inline]
     fn on_raw_accept(&mut self) {
         self.accepted_since_lo += 1;
+        self.best_updated_this_draw = true;
     }
 
     #[inline]
@@ -909,18 +1062,34 @@ impl<'a, T: Termination, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> f
         &mut self,
         stage: &mut StageContext<'_, PnpProblem<'a>, ReprojectionScorer, T, R>,
     ) {
-        if self.lo_every == 0 || self.accepted_since_lo < self.lo_every {
-            return;
+        if self.lo_every > 0
+            && self.accepted_since_lo >= self.lo_every
+            && stage.best.score.support >= REFIT_MIN_INLIERS
+        {
+            self.accepted_since_lo = 0;
+            let (refit, _, _) = stage
+                .problem
+                .run_nonminimal_refit(&stage.best.inliers, &mut self.scratch);
+            if let Ok(pose) = refit {
+                stage.consider_derived(&pose, Ties::Strict);
+            }
         }
-        if stage.best.score.support < REFIT_MIN_INLIERS {
-            return;
-        }
-        self.accepted_since_lo = 0;
-        let (refit, _, _) = stage
-            .problem
-            .run_nonminimal_refit(&stage.best.inliers, &mut self.scratch);
-        if let Ok(pose) = refit {
-            stage.consider_derived(&pose, Ties::Strict);
+        if self.best_updated_this_draw || stage.improved {
+            self.best_updated_this_draw = false;
+            if let Some(valid) = stage.problem.valid_sampleable.as_deref() {
+                let valid_support = stage
+                    .best
+                    .inliers
+                    .iter()
+                    .zip(valid)
+                    .filter(|&(&inlier, &ok)| inlier && ok)
+                    .count();
+                stage.termination.on_valid_best(
+                    stage.best.score.support,
+                    valid_support,
+                    stage.draws,
+                );
+            }
         }
     }
 
@@ -928,7 +1097,7 @@ impl<'a, T: Termination, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> f
         &mut self,
         stage: &mut StageContext<'_, PnpProblem<'a>, ReprojectionScorer, T, R>,
     ) {
-        if !self.refine {
+        if !self.refit {
             self.refinement = Refinement::Skipped;
             return;
         }
@@ -956,7 +1125,8 @@ impl<'a, T: Termination, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> f
         if refit_applied && refit_ran_lm && mask_unchanged {
             return;
         }
-        if stage.best.score.support < REFIT_MIN_INLIERS {
+        let pre_polish_support = stage.best.score.support;
+        if pre_polish_support < REFIT_MIN_INLIERS {
             return;
         }
         let Some(incumbent_pose) = stage.best.model.as_ref() else {
@@ -978,7 +1148,7 @@ impl<'a, T: Termination, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> f
             &lm_params,
         ) {
             let score = stage.scorer.score_full(stage.problem, &polished, stage.ws);
-            if score.support >= self.min_support {
+            if score.support >= pre_polish_support {
                 stage.best.install(&polished, score, &mut stage.ws.mask);
                 if !refit_applied {
                     self.refinement = Refinement::Polished;
@@ -993,7 +1163,7 @@ mod tests {
     use super::super::ap3p::AP3PParams;
     use super::super::epnp::EPnPParams;
     use super::*;
-    use crate::ransac::engine::NoSchedule;
+    use crate::ransac::engine::{NoSchedule, UniformDraw};
 
     fn k_default() -> Mat3AF32 {
         // Column-major: [fx, 0, 0,  0, fy, 0,  cx, cy, 1]
@@ -1033,7 +1203,7 @@ mod tests {
             threshold: 1000.0,
             confidence: 0.99,
             random_seed: Some(42),
-            refine: false,
+            refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -1076,7 +1246,7 @@ mod tests {
             threshold: 8.0,
             confidence: 0.99,
             random_seed: Some(42),
-            refine: true,
+            refit: true,
             lo_every: 0,
             sprt: None,
         };
@@ -1112,7 +1282,7 @@ mod tests {
             threshold: 8.0,
             confidence: 0.99,
             random_seed: Some(42),
-            refine: true,
+            refit: true,
             lo_every: 0,
             sprt: None,
         };
@@ -1190,7 +1360,7 @@ mod tests {
             threshold: 8.0,
             confidence: 0.99,
             random_seed: Some(42),
-            refine: false,
+            refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -1284,7 +1454,7 @@ mod tests {
                 threshold: 1.0,
                 confidence: 0.99,
                 random_seed: Some(seed),
-                refine: false,
+                refit: false,
                 lo_every: 0,
                 sprt: None,
             };
@@ -1309,7 +1479,7 @@ mod tests {
             threshold: 1.0,
             confidence: 0.99,
             random_seed: Some(42),
-            refine: true,
+            refit: true,
             lo_every: 0,
             sprt: None,
         };
@@ -1479,7 +1649,7 @@ mod tests {
                 threshold: 1.0,
                 confidence: 0.99,
                 random_seed: Some(42),
-                refine: true,
+                refit: true,
                 lo_every: 0,
                 sprt: None,
             },
@@ -1541,7 +1711,7 @@ mod tests {
             threshold: 1.0,
             confidence: 0.999,
             random_seed: Some(7),
-            refine: true,
+            refit: true,
             lo_every: 0,
             sprt: None,
         };
@@ -1574,13 +1744,13 @@ mod tests {
         let image = project_exact(&world, &r_gt, &t_gt);
         let k = k_default();
 
-        for (refine, expected_refinement) in [(false, "skipped"), (true, "insufficient")] {
+        for (refit, expected_refinement) in [(false, "skipped"), (true, "insufficient")] {
             let params = RansacParams {
                 max_iterations: 5,
                 threshold: 1.0,
                 confidence: 0.99,
                 random_seed: Some(42),
-                refine,
+                refit,
                 lo_every: 0,
                 sprt: None,
             };
@@ -1605,7 +1775,7 @@ mod tests {
             None,
             PnPMethod::EPnPDefault,
             &RansacParams {
-                refine: false,
+                refit: false,
                 ..Default::default()
             },
         )
@@ -1656,7 +1826,7 @@ mod tests {
             threshold: 4.0,
             confidence: 0.999,
             random_seed: Some(7),
-            refine: true,
+            refit: true,
             lo_every: 1,
             sprt: None,
         };
@@ -1735,7 +1905,7 @@ mod tests {
             threshold: 8.0,
             confidence: 0.99,
             random_seed: Some(7),
-            refine: true,
+            refit: true,
             lo_every: 0,
             sprt: None,
         };
@@ -1772,7 +1942,7 @@ mod tests {
             threshold: 1.5,
             confidence: 0.99,
             random_seed: Some(0),
-            refine: false,
+            refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -1795,7 +1965,7 @@ mod tests {
             threshold: 8.0,
             confidence: 0.99,
             random_seed: Some(42),
-            refine: false,
+            refit: false,
             lo_every: 0,
             sprt: Some(SPRTConfig {
                 epsilon: 0.0,
@@ -1849,7 +2019,7 @@ mod tests {
             threshold: 8.0,
             confidence: 0.99,
             random_seed: Some(42),
-            refine: true,
+            refit: true,
             lo_every: 0,
             sprt: None,
         };
@@ -1909,7 +2079,7 @@ mod tests {
             threshold: 8.0,
             confidence: 0.99,
             random_seed: Some(3),
-            refine: false,
+            refit: false,
             lo_every: 0,
             sprt: Some(SPRTConfig::new(0.9, 0.01)),
         };
@@ -1992,6 +2162,8 @@ mod tests {
         fn on_new_best(&mut self, _support: usize, _draws: usize) {}
     }
 
+    impl PnpCap for Draws {}
+
     #[test]
     fn scoring_from_sprt_residuals_matches_exhaustive_scoring() {
         let (r, t) = pose_gt();
@@ -2046,7 +2218,7 @@ mod tests {
             world,
             image,
             image_undistorted: None,
-            valid_undistorted: None,
+            valid_sampleable: None,
             k,
             cam_intr: CameraIntrinsic {
                 fx: f64::from(k.x_axis().x),
@@ -2114,7 +2286,7 @@ mod tests {
     fn pnp_mask(problem: &PnpProblem<'_>, pose: &PnPResult) -> (Vec<bool>, usize) {
         let mut ws = Workspace::new(vec![false; problem.world.len()]);
         let s = ReprojectionScorer {
-            threshold_sq: (REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX) as f32,
+            threshold_sq: REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX,
         }
         .score_full(problem, pose, &mut ws);
         (ws.mask, s.support)
@@ -2130,7 +2302,7 @@ mod tests {
         let problem = pnp_problem(world, image, &k, &base);
         let n = world.len();
         let mut scorer = ReprojectionScorer {
-            threshold_sq: (REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX) as f32,
+            threshold_sq: REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX,
         };
         let mut ws = Workspace::new(vec![false; n]);
         let mut best = Incumbent::new(vec![false; n]);
@@ -2139,10 +2311,11 @@ mod tests {
         let mut termination = Draws(1);
         let mut rng = engine::run_rng(Some(0));
         let mut schedule = PnpSchedule {
-            refine: true,
+            refit: true,
             lo_every: 0,
             min_support: EPNP_MIN_SAMPLE_SIZE,
             accepted_since_lo: 0,
+            best_updated_this_draw: false,
             refinement: Refinement::Skipped,
             scratch: RefitScratch::default(),
         };
@@ -2186,23 +2359,337 @@ mod tests {
         assert_eq!(support, support_before);
     }
 
-    /// When the non-minimal refit loses a borderline point and is rejected,
-    /// the subsequent LM polish still brings the pose to the local minimum
-    /// and updates the mask to match the returned pose.
+    /// When both the non-minimal refit and LM polish would drop a borderline
+    /// inlier and reduce support below the incumbent, both are rejected so
+    /// final refinement never loses inlier support.
     #[test]
-    fn pnp_polish_runs_when_refit_rejected_and_rescores_mask() {
+    fn pnp_polish_rejects_regression_below_incumbent_support() {
         let (world, image) = refit_scene(&[POINT_A]);
         let incumbent = shifted_pose_gt(INCUMBENT_SHIFT_M);
         let k = k_default();
         let base = PnPMethod::EPnPDefault;
         let problem = pnp_problem(&world, &image, &k, &base);
+        let (before, support_before) = pnp_mask(&problem, &incumbent);
 
         let (best, refinement) = run_pnp_refit(&world, &image, &incumbent);
-        assert!(matches!(refinement, Refinement::Polished));
-        let pose = best.model.expect("polished pose");
+        assert!(matches!(refinement, Refinement::RejectedWorse));
+        let pose = best.model.expect("incumbent pose");
         let (mask, support) = pnp_mask(&problem, &pose);
+        assert_eq!(support, support_before);
+        assert_eq!(best.inliers, before);
         assert_eq!(best.inliers, mask);
         assert_eq!(best.score.support, support);
+    }
+
+    /// On a coplanar scene where non-minimal EPnP degrades and loses support
+    /// (so EPnP refit is rejected), incumbent-based LM polish preserves
+    /// support, improves accuracy, and exclusively reports
+    /// `Refinement::Polished` with a consistent mask.
+    #[test]
+    fn pnp_polish_runs_when_refit_rejected_and_preserves_support() {
+        // Coplanar points with small pixel jitter at z = 0: linear EPnP refit
+        // without LM degrades badly on planar points and loses support, while
+        // incumbent-based LM polish starting from the shifted pose recovers the
+        // ground-truth pose with full support.
+        let (r, t) = pose_gt();
+        let mut world = Vec::with_capacity(20);
+        for iy in 0..4 {
+            for ix in 0..5 {
+                world.push(Vec3AF32::new(
+                    -0.25 + ix as f32 * 0.125,
+                    -0.20 + iy as f32 * 0.133,
+                    0.0,
+                ));
+            }
+        }
+        let image = project_exact(&world, &r, &t);
+        let incumbent = shifted_pose_gt(0.0005);
+        let k = k_default();
+        let base = PnPMethod::EPnP(EPnPParams {
+            refine_lm: None,
+            ..Default::default()
+        });
+        let problem = pnp_problem(&world, &image, &k, &base);
+        let n = world.len();
+        let mut scorer = ReprojectionScorer {
+            threshold_sq: REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX,
+        };
+        let mut ws = Workspace::new(vec![false; n]);
+        let mut best = Incumbent::new(vec![false; n]);
+        let s_before = scorer.score_full(&problem, &incumbent, &mut ws);
+        assert_eq!(s_before.support, n);
+        assert!(best.consider(&incumbent, s_before, &mut ws.mask, Ties::Strict));
+
+        let mut termination = Draws(1);
+        let mut rng = engine::run_rng(Some(0));
+        let mut schedule = PnpSchedule {
+            refit: true,
+            lo_every: 0,
+            min_support: EPNP_MIN_SAMPLE_SIZE,
+            accepted_since_lo: 0,
+            best_updated_this_draw: false,
+            refinement: Refinement::Skipped,
+            scratch: RefitScratch::default(),
+        };
+        let mut stage = StageContext {
+            problem: &problem,
+            scorer: &mut scorer,
+            termination: &mut termination,
+            best: &mut best,
+            ws: &mut ws,
+            rng: &mut rng,
+            draws: 1,
+            improved: false,
+        };
+        schedule.final_fit(&mut stage);
+
+        assert!(
+            matches!(schedule.refinement, Refinement::Polished),
+            "expected Refinement::Polished, got {:?}",
+            schedule.refinement
+        );
+        let pose = best.model.expect("polished pose");
+        let (mask, support) = pnp_mask(&problem, &pose);
+        assert_eq!(support, n);
+        assert_eq!(best.inliers, mask);
+        assert_eq!(best.score.support, support);
+        let (dr, dt) = pose_deviation(&pose, &r, &t);
+        assert!(dr < 1e-3 && dt < 1e-3, "drift ({dr}, {dt})");
+    }
+
+    /// Keeping `threshold_sq` in `f64` preserves exact comparisons near
+    /// boundaries where `f32` rounding would otherwise include an outlier.
+    #[test]
+    fn threshold_sq_keeps_f64_precision_near_boundary() {
+        let k = k_default();
+        let world = vec![Vec3AF32::new(0.0, 0.0, 0.0); 2];
+        let image = vec![
+            Vec2F32::new(640.0, 480.0), // exact error = 0.0
+            Vec2F32::new(642.0, 480.0), // exact error = 2.0 (sq = 4.0)
+        ];
+        let problem = pnp_problem(&world, &image, &k, &PnPMethod::EPnPDefault);
+        let pose = PnPResult {
+            rotation: Mat3AF32::IDENTITY,
+            translation: Vec3AF32::new(0.0, 0.0, 4.0),
+            rvec: Vec3AF32::ZERO,
+            reproj_rmse: None,
+            num_iterations: None,
+            converged: None,
+        };
+        let mut ws = Workspace::new(vec![false; 2]);
+        let below = 1.999_999_99_f64;
+        assert_eq!(
+            (below * below) as f32,
+            4.0_f32,
+            "f32 truncation would round up to 4.0"
+        );
+        let score_below = ReprojectionScorer {
+            threshold_sq: below * below,
+        }
+        .score_full(&problem, &pose, &mut ws);
+        assert_eq!(score_below.support, 1);
+        assert!(!ws.mask[1], "2.0 px error must fail threshold 1.99999999");
+
+        let score_exact = ReprojectionScorer {
+            threshold_sq: 2.0 * 2.0,
+        }
+        .score_full(&problem, &pose, &mut ws);
+        assert_eq!(score_exact.support, 2);
+        assert!(ws.mask[1], "2.0 px error must pass threshold 2.0");
+    }
+
+    /// Non-finite inputs (all-NaN world/image or non-finite K) must return an
+    /// error immediately without invoking EPnP SVD on NaN matrices.
+    #[test]
+    fn non_finite_inputs_fail_fast_without_hanging() {
+        let k = k_default();
+        let nan_world = vec![Vec3AF32::new(f32::NAN, f32::NAN, f32::NAN); 6];
+        let ok_image = vec![Vec2F32::new(640.0, 480.0); 6];
+        let params = RansacParams {
+            max_iterations: 5,
+            refit: false,
+            ..Default::default()
+        };
+        for base in [PnPMethod::EPnPDefault, PnPMethod::AP3PDefault] {
+            let err = solve_pnp_ransac(&nan_world, &ok_image, &k, None, base.clone(), &params)
+                .unwrap_err();
+            assert!(matches!(err, PnPRansacError::InsufficientInliers { .. }));
+
+            let ok_world = scene_non_planar();
+            let nan_image = vec![Vec2F32::new(f32::NAN, 480.0); 6];
+            let err = solve_pnp_ransac(&ok_world, &nan_image, &k, None, base.clone(), &params)
+                .unwrap_err();
+            assert!(matches!(err, PnPRansacError::InsufficientInliers { .. }));
+        }
+
+        // Non-finite intrinsics matrix is rejected immediately.
+        let mut bad_k = k.to_cols_array();
+        bad_k[0] = f32::NAN;
+        let bad_k = Mat3AF32::from_cols_array(&bad_k);
+        let ok_world = scene_non_planar();
+        let err = solve_pnp_ransac(
+            &ok_world,
+            &ok_image,
+            &bad_k,
+            None,
+            PnPMethod::EPnPDefault,
+            &params,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            PnPRansacError::Base(PnPError::InvalidInput(_))
+        ));
+
+        // Mixed finite + NaN observations still recover the pose from finite points.
+        let (r_gt, t_gt) = pose_gt();
+        let mut world = scene_non_planar().to_vec();
+        let mut image = project_exact(&world, &r_gt, &t_gt);
+        for _ in 0..4 {
+            world.push(Vec3AF32::new(f32::NAN, 0.0, 1.0));
+            image.push(Vec2F32::new(640.0, 480.0));
+        }
+        let res = solve_pnp_ransac(&world, &image, &k, None, PnPMethod::EPnPDefault, &params)
+            .expect("mixed finite + NaN must still recover pose");
+        assert_eq!(res.inliers.len(), 6);
+        assert!(res.inliers.iter().all(|&i| i < 6));
+        assert_ne!(res.termination_reason, TerminationReason::FullSupport);
+    }
+
+    /// When some distorted observations fail up-front undistortion, sampling
+    /// draws only from valid observations and `AdaptiveCap` does not report
+    /// `FullSupport` unless all `n` observations are inliers.
+    #[test]
+    fn failed_undistortion_points_do_not_break_recovery_or_termination(
+    ) -> Result<(), PnPRansacError> {
+        let (r_gt, t_gt) = pose_gt();
+        let distortion = PolynomialDistortion {
+            k1: -0.35,
+            k2: 0.08,
+            k3: 0.0,
+            k4: 0.0,
+            k5: 0.0,
+            k6: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        };
+        let k = k_default();
+        let intr = CameraIntrinsic {
+            fx: 800.0,
+            fy: 800.0,
+            cx: 640.0,
+            cy: 480.0,
+        };
+        let mut world: Vec<Vec3AF32> = (0..12)
+            .map(|i| {
+                Vec3AF32::new(
+                    -0.25 + (i % 4) as f32 * 0.16,
+                    -0.2 + ((i / 4) % 3) as f32 * 0.2,
+                    if i < 6 { -0.08 } else { 0.08 },
+                )
+            })
+            .collect();
+        let mut image: Vec<Vec2F32> = project_exact(&world, &r_gt, &t_gt)
+            .into_iter()
+            .map(|uv| {
+                let (ud, vd) =
+                    distort_point_polynomial(f64::from(uv.x), f64::from(uv.y), &intr, &distortion);
+                Vec2F32::new(ud as f32, vd as f32)
+            })
+            .collect();
+        // Append extreme far-off-axis outliers whose polynomial undistortion fails to converge.
+        for j in 0..8 {
+            world.push(Vec3AF32::new(0.1 * j as f32, 0.2, 0.5));
+            image.push(Vec2F32::new(1.0e7 + j as f32 * 100.0, 1.0e7));
+        }
+        assert!(
+            undistort_point_polynomial(image[12], &intr, &distortion).is_none(),
+            "test expects extreme outlier pixel to fail undistortion"
+        );
+
+        let res = solve_pnp_ransac(
+            &world,
+            &image,
+            &k,
+            Some(&distortion),
+            PnPMethod::EPnPDefault,
+            &RansacParams {
+                max_iterations: 100,
+                threshold: 1.0,
+                confidence: 0.999,
+                random_seed: Some(7),
+                refit: true,
+                lo_every: 0,
+                sprt: None,
+            },
+        )?;
+        assert_eq!(res.inliers.len(), 12);
+        assert_eq!(res.termination_reason, TerminationReason::ConfidenceReached);
+        Ok(())
+    }
+
+    /// Periodic LO (`lo_every: 1`) must fire during sampling even when final
+    /// refinement is disabled (`refit: false`), improving an incumbent whose
+    /// inlier set admits a higher-support refit.
+    #[test]
+    fn periodic_lo_fires_when_refit_is_false() {
+        // 40 exact points + 4 points with -0.7 px offset: under the shifted
+        // incumbent (+0.6 px), all 40 base points are inliers (0.6 <= 1.0)
+        // while the 4 extra points are outliers (1.3 > 1.0). Periodic LO fits
+        // the 40 base points, recovers ground truth, and brings all 4 extra
+        // points inside the 1.0 px threshold (40 -> 44).
+        let extra = [
+            ([-0.05, -0.1, 0.0], -0.7),
+            ([0.05, -0.1, 0.0], -0.7),
+            ([-0.05, 0.1, 0.0], -0.7),
+            ([0.05, 0.1, 0.0], -0.7),
+        ];
+        let (world, image) = refit_scene(&extra);
+        let k = k_default();
+        let base = PnPMethod::EPnPDefault;
+        let problem = pnp_problem(&world, &image, &k, &base);
+        let n = world.len();
+        let mut scorer = ReprojectionScorer {
+            threshold_sq: REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX,
+        };
+        let mut ws = Workspace::new(vec![false; n]);
+        let mut best = Incumbent::new(vec![false; n]);
+        let worse = shifted_pose_gt(INCUMBENT_SHIFT_M);
+        let s_worse = scorer.score_full(&problem, &worse, &mut ws);
+        let (_, s_gt) = pnp_mask(&problem, &shifted_pose_gt(0.0));
+        assert_eq!(s_worse.support, 40);
+        assert_eq!(s_gt, 44);
+        assert!(best.consider(&worse, s_worse, &mut ws.mask, Ties::Strict));
+
+        let mut termination = Draws(1);
+        let mut rng = engine::run_rng(Some(0));
+        let mut schedule = PnpSchedule {
+            refit: false,
+            lo_every: 1,
+            min_support: EPNP_MIN_SAMPLE_SIZE,
+            accepted_since_lo: 0,
+            best_updated_this_draw: false,
+            refinement: Refinement::Skipped,
+            scratch: RefitScratch::default(),
+        };
+        <PnpSchedule as Schedule<PnpProblem<'_>, ReprojectionScorer, Draws, rand::rngs::StdRng>>::on_raw_accept(
+            &mut schedule,
+        );
+        let mut stage = StageContext {
+            problem: &problem,
+            scorer: &mut scorer,
+            termination: &mut termination,
+            best: &mut best,
+            ws: &mut ws,
+            rng: &mut rng,
+            draws: 1,
+            improved: false,
+        };
+        schedule.after_draw(&mut stage);
+        assert!(stage.improved, "periodic LO must fire and improve support");
+        assert!(stage.best.score.support > s_worse.support);
+        schedule.final_fit(&mut stage);
+        assert!(matches!(schedule.refinement, Refinement::Skipped));
     }
 
     #[test]
@@ -2228,7 +2715,7 @@ mod tests {
             threshold: REFIT_THRESHOLD_PX,
             confidence: 0.99,
             random_seed: Some(3),
-            refine: true,
+            refit: true,
             lo_every: 0,
             sprt: None,
         };

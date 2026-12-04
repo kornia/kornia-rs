@@ -17,7 +17,7 @@ pub struct RansacResult<M> {
     /// Empty iff `model` is `None`.
     pub inliers: Vec<bool>,
     /// Number of minimal samples drawn before the sampling loop stopped.
-    pub num_iters: u32,
+    pub num_iterations: usize,
     /// Consensus score of [`Self::model`]. Higher is better. Units are defined
     /// by the active [`super::Consensus`] strategy (inlier count for
     /// [`super::ThresholdConsensus`]).

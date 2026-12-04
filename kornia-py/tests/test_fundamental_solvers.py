@@ -57,7 +57,7 @@ def test_find_fundamental_defaults_to_ransac_7point():
     f_default, mask_default = kr.k3d.find_fundamental(a, b)
     f_explicit, mask_explicit = kr.k3d.find_fundamental(
         a, b, method=8, ransac_threshold=1.0, max_iterations=2000,
-        min_inliers=8, seed=0, solver="7point", confidence=0.9999, refit=False,
+        min_inliers=8, seed=0, solver="7point", confidence=0.999, refit=False,
     )
     np.testing.assert_array_equal(f_default, f_explicit)
     np.testing.assert_array_equal(mask_default, mask_explicit)
@@ -141,6 +141,28 @@ def test_find_essential_pixel_and_normalized():
     assert abs(s_norm[0] - s_norm[1]) / s_norm[0] < 1e-4
     assert s_norm[2] / s_norm[0] < 1e-6
     assert np.max(residuals(e_norm, a_norm[:60], b_norm[:60])) < 1e-6
+
+
+def test_find_essential_distinct_k1_k2():
+    _, _, a_norm, b_norm = correspondences()
+    k1 = np.array([[650.0, 0.0, 300.0], [0.0, 660.0, 210.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    k2 = np.array([[950.0, 0.0, 410.0], [0.0, 920.0, 290.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    a_px = np.ascontiguousarray(a_norm * [650.0, 660.0] + [300.0, 210.0])
+    b_px = np.ascontiguousarray(b_norm * [950.0, 920.0] + [410.0, 290.0])
+    rng = np.random.default_rng(13)
+    b_px[60:] = rng.uniform([0, 0], [820, 580], (20, 2))
+
+    e, mask = kr.k3d.find_essential(a_px, b_px, k1, k2, ransac_threshold=1.0, seed=0)
+    assert np.all(mask[:60].astype(bool))
+    assert np.count_nonzero(mask[60:]) == 0
+    assert np.max(residuals(e, a_norm[:60], b_norm[:60])) < 1e-6
+
+    # Swapping k1 and k2 must fail to recover all 60 true inliers.
+    try:
+        _, swapped_mask = kr.k3d.find_essential(a_px, b_px, k2, k1, ransac_threshold=1.0, seed=0)
+        assert np.count_nonzero(swapped_mask[:60]) < 60
+    except ValueError:
+        pass
 
 
 def test_find_essential_validates_inputs():

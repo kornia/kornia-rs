@@ -415,17 +415,28 @@ mod tests {
 
     #[test]
     fn score_inclusive_is_inclusive_and_writes_false() {
-        let m = scene(300, 5);
+        // Exact dyadic inputs under H = I so scalar and SIMD (FMA/non-FMA)
+        // produce bit-identical squared residuals at the threshold boundary.
+        let eye: Coeffs = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let mut m = Vec::with_capacity(17);
+        for i in 0..17 {
+            let dx = match i % 3 {
+                0 => 0.0, // residual = 0.0 < 4.0
+                1 => 2.0, // residual = 4.0 == 4.0 (exact boundary)
+                _ => 3.0, // residual = 9.0 > 4.0
+            };
+            m.push(Match2d2d::new(Vec2F64::ZERO, Vec2F64::new(dx, 0.0)));
+        }
         let [a, b, c, d] = soa_of(&m);
-        let residuals: Vec<f64> = m.iter().map(|s| transfer(&h(), s.x1, s.x2)).collect();
-        let t = residuals[11];
+        let t = 4.0;
         let mut mask = vec![true; m.len()];
-        let (count, sum) = score_inclusive(&h(), Soa::new(&a, &b, &c, &d), t, &mut mask);
+        let (count, sum) = score_inclusive(&eye, Soa::new(&a, &b, &c, &d), t, &mut mask);
+        let residuals: Vec<f64> = m.iter().map(|s| transfer(&eye, s.x1, s.x2)).collect();
         let expect: Vec<bool> = residuals.iter().map(|&r| r <= t).collect();
         assert_eq!(mask, expect);
         assert_eq!(count, expect.iter().filter(|&&k| k).count());
         let s: f64 = residuals.iter().filter(|&&r| r <= t).sum();
-        assert!((sum - s).abs() <= 1e-9 * s.max(1.0));
+        assert_eq!(sum, s);
     }
 
     #[test]

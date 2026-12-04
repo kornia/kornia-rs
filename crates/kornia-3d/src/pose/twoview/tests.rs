@@ -351,7 +351,7 @@ fn test_ransac_fundamental_invalid_input() {
 #[test]
 fn test_ransac_confidence_validation_and_defaults() {
     let (x1, x2, _, _, _) = synthetic_two_view(20, 0.0, 0);
-    assert_eq!(RansacParams::default().confidence, 0.9999);
+    assert_eq!(RansacParams::default().confidence, 0.999);
     assert_eq!(TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.confidence, 0.99);
 
     for confidence in [0.0, 1.0, f64::NAN, f64::INFINITY] {
@@ -839,20 +839,18 @@ fn test_ransac_homography_adaptive_stops_early_on_clean_data() {
         refit: false,
         ..Default::default()
     };
-    let start = std::time::Instant::now();
     let res = ransac_homography(&x1, &x2, &params).unwrap();
-    let elapsed = start.elapsed();
     assert_eq!(res.inlier_count, x1.len(), "should find all inliers");
     assert_eq!(
         res.termination_reason,
         crate::ransac::TerminationReason::FullSupport
     );
-    // Generous bound — even with collinearity-rejection overhead, 30 points
-    // on clean data is well under 10ms on any dev machine. A runaway loop
-    // (e.g., adaptive termination broken) would be orders of magnitude slower.
+    // Clean data must hit full support in a handful of draws rather than
+    // burning through the 2000-draw budget.
     assert!(
-        elapsed.as_millis() < 50,
-        "adaptive termination should be fast on clean data, took {elapsed:?}"
+        res.num_iterations < 50,
+        "adaptive termination should stop early on clean data, ran {} draws",
+        res.num_iterations
     );
 }
 
@@ -1873,7 +1871,7 @@ fn standalone_homography_does_not_apply_model_selection_stagnation() {
     let mut next = || lcg_next(&mut lcg);
     // 25 exact planar inliers (shift by (10, -5)) + 75 random outliers: the
     // exact H is found well before draw 200 and cannot be beaten, while the
-    // adaptive without-replacement cap for 25/100 at 0.9999 is > 2500 draws.
+    // adaptive without-replacement cap for 25/100 at 0.999 is > 2000 draws.
     let mut x1 = Vec::with_capacity(100);
     let mut x2 = Vec::with_capacity(100);
     for _ in 0..25 {

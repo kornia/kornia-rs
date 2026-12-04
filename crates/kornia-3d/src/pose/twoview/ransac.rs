@@ -9,9 +9,10 @@
 
 use super::local_optimization::{degensac_recover_fundamental, lo_plus_fundamental};
 use super::{RansacParams, RansacResult, TwoViewError};
+use crate::pose::essential_5pt::essential_5pt_into;
 use crate::pose::fundamental::fundamental_8point;
 use crate::pose::fundamental_7pt::fundamental_7point_oriented_into;
-use crate::pose::{essential_5pt, homography_4pt2d, homography_dlt};
+use crate::pose::{homography_4pt2d, homography_dlt};
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, CountThenResidual, Incumbent, NoSchedule, NoVerifier, Objective,
     Problem, Schedule, Score, Scorer, StageContext, Termination, Ties, UniformDraw, Workspace,
@@ -174,7 +175,7 @@ fn count_then_residual((count, residual): (usize, f64)) -> Score<CountThenResidu
 ///   (inclusive).
 /// - **Ranking:** more inliers wins, then the lower sum of inlier distances.
 /// - **Stopping:** after `max_iterations` draws, or once the adaptive bound
-///   for sampling without replacement reaches `confidence` (default 0.9999).
+///   for sampling without replacement reaches `confidence` (default 0.999).
 ///   A draw whose sample yields no consistent root still counts. Full support
 ///   stops after the current draw.
 /// - **Minimum support:** the winner must have `min_inliers` inliers before
@@ -227,7 +228,7 @@ pub fn ransac_fundamental(
 ///   (inclusive).
 /// - **Ranking:** more inliers wins, then the lower sum of inlier distances.
 /// - **Stopping:** after `max_iterations` draws, or once the adaptive bound
-///   for sampling without replacement reaches `confidence` (default 0.9999).
+///   for sampling without replacement reaches `confidence` (default 0.999).
 ///   A draw whose sample is degenerate still counts. Full support
 ///   stops after the current draw.
 /// - **Minimum support:** the winner must have `min_inliers` inliers before
@@ -477,7 +478,7 @@ where
 ///   `d ≤ threshold²` (inclusive).
 /// - **Ranking:** more inliers wins, then the lower sum of inlier distances.
 /// - **Stopping:** after `max_iterations` draws, or once the adaptive bound
-///   for sampling without replacement reaches `confidence` (default 0.9999).
+///   for sampling without replacement reaches `confidence` (default 0.999).
 ///   Full support stops after the current draw.
 /// - **Minimum support:** the winner must have `min_inliers` inliers.
 /// - **Refit:** none.
@@ -503,7 +504,7 @@ pub fn ransac_essential_5pt(
         return Err(TwoViewError::InvalidInput { required: 5 });
     }
     let mut rng = engine::run_rng(params.random_seed);
-    let problem = EssentialProblem::new(x1, x2, k1, k2, params.threshold)?;
+    let problem = EssentialProblem::new_pixel(x1, x2, k1, k2, params.threshold)?;
     let termination = AdaptiveCap::new(params.max_iterations, x1.len(), 5, params.confidence);
     run_two_view(
         problem,
@@ -563,15 +564,11 @@ pub fn ransac_essential_5pt_normalized(
         return Err(TwoViewError::InvalidInput { required: 5 });
     }
     let mut rng = engine::run_rng(params.random_seed);
-    let problem = NormalizedEssentialProblem {
-        points: PointPairs::new(x1, x2),
-        thresh_sq: params.threshold * params.threshold,
-        candidates: Vec::new(),
-    };
+    let problem = EssentialProblem::new_normalized(x1, x2, params.threshold);
     let termination = AdaptiveCap::new(params.max_iterations, x1.len(), 5, params.confidence);
     run_two_view(
         problem,
-        NormalizedEssentialSampsonScorer,
+        EssentialSampsonScorer,
         NoSchedule,
         termination,
         params.min_inliers,
@@ -579,75 +576,76 @@ pub fn ransac_essential_5pt_normalized(
     )
 }
 
-/// Five-point essential matrix estimation in calibrated normalized coordinates.
-struct NormalizedEssentialProblem<'a> {
-    points: PointPairs<'a>,
-    thresh_sq: f64,
-    candidates: Vec<Mat3F64>,
+/// Capacity reserved for up to ten algebraic roots of one 5-point sample.
+const MAX_ESSENTIAL_5PT_CANDIDATES: usize = 10;
+
+/// Coordinate-space adapter shared by pixel-space and normalized 5-point
+/// essential RANSAC so minimal sampling, buffer reuse, and Sampson scoring live
+/// in one implementation with zero per-candidate branching.
+trait EssentialSpace {
+    fn sample_points<'a>(&'a self, points: &'a PointPairs<'a>) -> (&'a [Vec2F64], &'a [Vec2F64]);
+    fn to_scoring_matrix(&self, e: &Mat3F64) -> Mat3F64;
 }
 
-impl Problem for NormalizedEssentialProblem<'_> {
-    type Model = Mat3F64;
+/// Direct scoring in calibrated normalized image coordinates.
+struct NormalizedSpace;
 
+impl EssentialSpace for NormalizedSpace {
     #[inline]
-    fn num_observations(&self) -> usize {
-        self.points.len()
+    fn sample_points<'a>(&'a self, points: &'a PointPairs<'a>) -> (&'a [Vec2F64], &'a [Vec2F64]) {
+        (points.x1, points.x2)
     }
 
     #[inline]
-    fn sample_size(&self) -> usize {
-        5
-    }
-
-    #[inline]
-    fn fit_minimal(&mut self, sample: &[usize]) {
-        let mut s1 = [Vec2F64::ZERO; 5];
-        let mut s2 = [Vec2F64::ZERO; 5];
-        for (i, &idx) in sample.iter().enumerate() {
-            s1[i] = self.points.x1[idx];
-            s2[i] = self.points.x2[idx];
-        }
-        self.candidates = essential_5pt(&s1, &s2);
-    }
-
-    #[inline]
-    fn candidates(&self) -> &[Mat3F64] {
-        &self.candidates
+    fn to_scoring_matrix(&self, e: &Mat3F64) -> Mat3F64 {
+        *e
     }
 }
 
-/// Direct Sampson scoring of `E` in calibrated normalized coordinates.
-struct NormalizedEssentialSampsonScorer;
-
-impl Scorer<NormalizedEssentialProblem<'_>> for NormalizedEssentialSampsonScorer {
-    type Objective = CountThenResidual;
-
-    #[inline]
-    fn score_full(
-        &mut self,
-        problem: &NormalizedEssentialProblem<'_>,
-        e: &Mat3F64,
-        ws: &mut Workspace,
-    ) -> Score<CountThenResidual> {
-        count_then_residual(problem.points.sampson(e, problem.thresh_sq, &mut ws.mask))
-    }
-}
-
-/// Five-point essential matrix estimation, scored in pixel space.
-struct EssentialProblem<'a> {
-    points: PointPairs<'a>,
-    /// Calibrated coordinates `K⁻¹ x` for the five-point solver.
+/// Pixel-space scoring: fits in calibrated `K⁻¹ x` space and lifts each
+/// candidate via `F = K2⁻ᵀ E K1⁻¹`.
+struct PixelSpace {
     x1n: Vec<Vec2F64>,
     x2n: Vec<Vec2F64>,
     k1_inv: Mat3F64,
     k2_inv_t: Mat3F64,
+}
+
+impl EssentialSpace for PixelSpace {
+    #[inline]
+    fn sample_points<'a>(&'a self, _points: &'a PointPairs<'a>) -> (&'a [Vec2F64], &'a [Vec2F64]) {
+        (&self.x1n, &self.x2n)
+    }
+
+    #[inline]
+    fn to_scoring_matrix(&self, e: &Mat3F64) -> Mat3F64 {
+        self.k2_inv_t * *e * self.k1_inv
+    }
+}
+
+/// Five-point essential matrix estimation shared by [`ransac_essential_5pt`]
+/// and [`ransac_essential_5pt_normalized`].
+struct EssentialProblem<'a, Sp> {
+    points: PointPairs<'a>,
+    space: Sp,
     thresh_sq: f64,
-    /// Up to ten candidate Es of the last minimal sample.
+    /// Up to ten candidate Es of the last minimal sample (reused across draws).
     candidates: Vec<Mat3F64>,
 }
 
-impl<'a> EssentialProblem<'a> {
-    fn new(
+impl<'a> EssentialProblem<'a, NormalizedSpace> {
+    fn new_normalized(x1: &'a [Vec2F64], x2: &'a [Vec2F64], threshold: f64) -> Self {
+        Self {
+            points: PointPairs::new(x1, x2),
+            space: NormalizedSpace,
+            thresh_sq: threshold * threshold,
+            candidates: Vec::with_capacity(MAX_ESSENTIAL_5PT_CANDIDATES),
+        }
+    }
+}
+
+impl<'a> EssentialProblem<'a, PixelSpace> {
+    fn new_pixel(
         x1: &'a [Vec2F64],
         x2: &'a [Vec2F64],
         k1: &Mat3F64,
@@ -671,17 +669,19 @@ impl<'a> EssentialProblem<'a> {
         }
         Ok(Self {
             points: PointPairs::new(x1, x2),
-            x1n,
-            x2n,
-            k1_inv,
-            k2_inv_t: k2_inv.transpose(),
+            space: PixelSpace {
+                x1n,
+                x2n,
+                k1_inv,
+                k2_inv_t: k2_inv.transpose(),
+            },
             thresh_sq: threshold * threshold,
-            candidates: Vec::new(),
+            candidates: Vec::with_capacity(MAX_ESSENTIAL_5PT_CANDIDATES),
         })
     }
 }
 
-impl Problem for EssentialProblem<'_> {
+impl<Sp: EssentialSpace> Problem for EssentialProblem<'_, Sp> {
     type Model = Mat3F64;
 
     #[inline]
@@ -696,13 +696,14 @@ impl Problem for EssentialProblem<'_> {
 
     #[inline]
     fn fit_minimal(&mut self, sample: &[usize]) {
+        let (x1n, x2n) = self.space.sample_points(&self.points);
         let mut s1 = [Vec2F64::ZERO; 5];
         let mut s2 = [Vec2F64::ZERO; 5];
         for (i, &idx) in sample.iter().enumerate() {
-            s1[i] = self.x1n[idx];
-            s2[i] = self.x2n[idx];
+            s1[i] = x1n[idx];
+            s2[i] = x2n[idx];
         }
-        self.candidates = essential_5pt(&s1, &s2);
+        essential_5pt_into(&s1, &s2, &mut self.candidates);
     }
 
     #[inline]
@@ -711,21 +712,22 @@ impl Problem for EssentialProblem<'_> {
     }
 }
 
-/// Sampson scoring of `F = K2⁻ᵀ E K1⁻¹`, the same scorer as for F.
+/// Sampson scoring for 5-point essential candidates in either pixel or
+/// normalized space.
 struct EssentialSampsonScorer;
 
-impl Scorer<EssentialProblem<'_>> for EssentialSampsonScorer {
+impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonScorer {
     type Objective = CountThenResidual;
 
     #[inline]
     fn score_full(
         &mut self,
-        problem: &EssentialProblem<'_>,
+        problem: &EssentialProblem<'_, Sp>,
         e: &Mat3F64,
         ws: &mut Workspace,
     ) -> Score<CountThenResidual> {
-        let f = problem.k2_inv_t * *e * problem.k1_inv;
-        count_then_residual(problem.points.sampson(&f, problem.thresh_sq, &mut ws.mask))
+        let m = problem.space.to_scoring_matrix(e);
+        count_then_residual(problem.points.sampson(&m, problem.thresh_sq, &mut ws.mask))
     }
 }
 
@@ -740,7 +742,8 @@ impl Scorer<EssentialProblem<'_>> for EssentialSampsonScorer {
 ///
 /// # Returns
 ///
-/// The best homography, its inlier mask, count and transfer-error score.
+/// The best homography, its inlier mask, count, transfer-error `residual_sum`,
+/// iteration count, and termination reason.
 ///
 /// # Behaviour
 ///
@@ -749,7 +752,7 @@ impl Scorer<EssentialProblem<'_>> for EssentialSampsonScorer {
 /// - **Ranking:** more inliers wins, then the lower sum of inlier errors.
 /// - **Stopping:** after `max_iterations` draws, at full support, or once the
 ///   exact without-replacement adaptive bound reaches `params.confidence`
-///   (default `0.9999`). Samples with three collinear points are rejected
+///   (default `0.999`). Samples with three collinear points are rejected
 ///   before fitting and still count as draws. (Unlike the internal H arm of
 ///   [`super::TwoViewEstimator`], standalone `ransac_homography` does not
 ///   apply a 200-draw stagnation early exit.)
