@@ -74,7 +74,9 @@ const DEPTH_SCALE: f32 = 6553.5;
 const TRUNC_VOXELS: f32 = 4.0;
 const DEPTH_MIN: f32 = 0.1;
 const DEPTH_MAX: f32 = 7.0;
-const MAX_WEIGHT: u16 = 64;
+// Effectively uncapped, like Open3D's float weight (2000 frames never
+// reach 65535).
+const MAX_WEIGHT: u16 = u16::MAX;
 const BLOCK_CAPACITY: usize = 1 << 14;
 const RAYCAST_WARM: usize = 5;
 const MEMORY_EVERY: usize = 50;
