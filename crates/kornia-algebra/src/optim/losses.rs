@@ -83,11 +83,13 @@ impl CauchyLoss {
     ///
     /// # Errors
     ///
-    /// [`FactorError::InvalidParameters`] if `scale` is NaN, infinite, zero or negative.
+    /// [`FactorError::InvalidParameters`] if `scale` is non-positive or
+    /// if squaring it in `f32` yields zero or a non-finite value.
     pub fn new(scale: f32) -> Result<Self, FactorError> {
-        if !scale.is_finite() || scale <= 0.0 {
+        let scale_sq = scale * scale;
+        if scale <= 0.0 || !scale_sq.is_finite() || scale_sq == 0.0 {
             return Err(FactorError::InvalidParameters(
-                "Cauchy scale must be finite and positive".into(),
+                "Cauchy scale must be positive and its square finite and non-zero".into(),
             ));
         }
         Ok(CauchyLoss { scale })
@@ -197,11 +199,45 @@ mod tests {
     }
 
     #[test]
-    fn positive_finite_scale_extremes_are_accepted() {
+    fn huber_accepts_positive_finite_scale_extremes() {
         for scale in [f32::from_bits(1), f32::MIN_POSITIVE, f32::MAX] {
             assert!(HuberLoss::new(scale).is_ok());
-            assert!(CauchyLoss::new(scale).is_ok());
         }
+    }
+
+    #[test]
+    fn cauchy_rejects_scale_square_overflow() {
+        let scale = f32::MAX;
+        assert!((scale * scale).is_infinite());
+        assert!(matches!(
+            CauchyLoss::new(scale),
+            Err(FactorError::InvalidParameters(_))
+        ));
+    }
+
+    #[test]
+    fn cauchy_rejects_scale_square_underflow_to_zero() {
+        for scale in [f32::from_bits(1), f32::MIN_POSITIVE] {
+            assert_eq!(scale * scale, 0.0);
+            assert!(matches!(
+                CauchyLoss::new(scale),
+                Err(FactorError::InvalidParameters(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn cauchy_accepts_positive_finite_squared_scales() -> Result<(), FactorError> {
+        for scale in [1e-22_f32, 1.0, 1e19] {
+            let scale_sq = scale * scale;
+            let loss = CauchyLoss::new(scale)?;
+            assert_eq!(loss.weight(scale_sq).to_bits(), 0.5_f32.to_bits());
+            assert_eq!(
+                loss.rho(scale_sq).to_bits(),
+                (scale_sq * 1.0_f32.ln_1p()).to_bits()
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -74,7 +74,8 @@ pub struct LmPoseConfig {
     /// `robust = Identity`. For Sampson distance residuals (already
     /// squared), `c² = (a few px)²` is a sensible default. Defaults to
     /// `f64::INFINITY` so any non-Identity choice with default scale acts
-    /// as Identity until the user picks a real scale.
+    /// as Identity until the user picks a real scale. A NaN scale with an
+    /// active robust kernel causes refinement to return the input pose.
     pub robust_scale_sq: f64,
 }
 
@@ -199,7 +200,8 @@ fn residuals(f: &Mat3F64, x1: &[Vec2F64], x2: &[Vec2F64], out: &mut [f64]) {
 /// Parameterized on SO(3) × S² — translation magnitude is unobservable from
 /// two-view geometry alone. Returns the refined `(R, t_unit)` or the input
 /// unchanged if the optimization failed to improve the cost (safety net — LM
-/// must never regress the cheirality winner).
+/// must never regress the cheirality winner). A NaN scale with an active
+/// robust kernel logs a warning and returns the input pose unchanged.
 ///
 /// `k1` / `k2` are the intrinsic matrices; inliers are in pixel coordinates.
 pub fn refine_pose_lm(
@@ -211,6 +213,11 @@ pub fn refine_pose_lm(
     k2: &Mat3F64,
     cfg: &LmPoseConfig,
 ) -> (Mat3F64, Vec3F64) {
+    if cfg.robust != RobustKernelKind::Identity && cfg.robust_scale_sq.is_nan() {
+        log::warn!("Skipping pose refinement: robust_scale_sq is NaN");
+        return (r, t);
+    }
+
     let n = x1_inl.len();
     if n < 6 || x2_inl.len() != n {
         // 5 DOF — need at least 5 equations; take 6 for a tiny margin. Bail out

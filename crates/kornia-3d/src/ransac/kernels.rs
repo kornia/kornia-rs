@@ -47,6 +47,9 @@ fn has_positive_scale(c_sq: f64) -> bool {
 pub trait RobustKernel {
     /// Compute the weight for a residual whose squared magnitude is `r_sq`,
     /// given the kernel's squared scale parameter `c_sq`.
+    ///
+    /// For finite residuals, the built-in kernels return weight 1 at NaN,
+    /// non-positive, or infinite scales, so no robustification is applied.
     fn weight(&self, r_sq: f64, c_sq: f64) -> f64;
 
     /// Robust objective `ρ(s)` at `s = r_sq`, in squared units, given the
