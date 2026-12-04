@@ -41,6 +41,10 @@ name = "bench_voxel"
 
 [[bench]]
 harness = false
+name = "bench_tsdf"
+
+[[bench]]
+harness = false
 name = "bench_affine_camera"
 
 [[bench]]
@@ -59,6 +63,7 @@ kiddo = { workspace = true }
 kornia-algebra = { workspace = true }
 kornia-image = { workspace = true }
 kornia-imgproc = { workspace = true }
+kornia-oxide-kernels = { workspace = true }
 kornia-tensor = { workspace = true, optional = true }
 log = { workspace = true }
 nalgebra = { workspace = true }
@@ -72,18 +77,22 @@ approx = { workspace = true }
 criterion = { workspace = true }
 kornia-io = { workspace = true }
 kornia-tensor = { workspace = true }
+libm = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
 # CUDA-resident rectification and stereo matching. Rectification uploads the remap tables once and serves device frames through
 # kornia-imgproc's residency-dispatched remap — see CudaStereoRectifier's doc for the
 # CPU<->CUDA byte-exact contract. Also enables depth::CudaDepthProjector (device depth unprojection and
-# registration, bit-identical to the CPU).
+# registration, bit-identical to the CPU) and tsdf::CudaTsdfVolume / CudaSubmapTsdf (cuda-oxide
+# kernels, bit-identical to the CPU TSDF).
 cuda = [
   "dep:cudarc",
   "dep:kornia-tensor",
   "kornia-image/cuda",
   "kornia-imgproc/cuda",
+  "kornia-oxide-kernels/cuda",
+  "kornia-oxide-kernels/ptx",
   "kornia-tensor/cuda",
 ]
 

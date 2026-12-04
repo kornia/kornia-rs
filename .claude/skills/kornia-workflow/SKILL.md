@@ -76,7 +76,8 @@ Without pixi: `python3 scripts/check_skills.py` (stdlib only), `cargo test --fea
 9. New/changed public API needs doc comments; bug fixes need a regression test.
 10. An agent posting a comment or review on someone's behalf ends it with
     `Posted on behalf of @<handle> by <Agent> (<actual model>).` (not
-    `Co-Authored-By:`). The PR body is never committed (`/PR.md` is ignored).
+    `Co-Authored-By:`). The PR body is never committed (`/PR.md` is ignored),
+    and neither are agent specs, plans or handoffs (see AGENTS.md › Commit Style).
 
 ## Debugging CI
 

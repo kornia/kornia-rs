@@ -155,6 +155,11 @@ required-features = ["opencv_bench"]
 
 [[bench]]
 harness = false
+name = "bench_threshold"
+required-features = ["opencv_bench"]
+
+[[bench]]
+harness = false
 name = "bench_remap_table"
 
 [[bench]]

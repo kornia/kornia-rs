@@ -345,6 +345,36 @@ mod tests {
         Ok(())
     }
 
+    /// The gate keeps squared distances up to `median + 3 · 1.4826 · MAD`.
+    /// With squared distances {4, 5, 8, 9, 10, 13, 16, 32, 34} (integer
+    /// coordinates, so exact): median 10, MAD 5, threshold 32.24. 32 stays
+    /// and 34 goes; without the 1.4826 factor (25), at 2σ (24.8) or at
+    /// 3.5σ (35.9) one of them flips.
+    #[test]
+    fn test_find_correspondences_mad_gate() {
+        let points_src = [
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [5.0, 3.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [3.0, 1.0, 0.0],
+            [4.0, 4.0, 0.0],
+            [3.0, 2.0, 0.0],
+            [4.0, 0.0, 0.0],
+        ];
+        let points_dst = [[0.0, 0.0, 0.0], [100.0, 100.0, 100.0]];
+        let kdtree = ImmutableKdTree::new_from_slice(&points_dst);
+
+        let (points_in_src, points_in_dst, distances) =
+            find_correspondences(&points_src, &points_dst, &kdtree);
+
+        let kept: Vec<[f64; 3]> = points_src.iter().filter(|p| p[0] != 5.0).copied().collect();
+        assert_eq!(points_in_src, kept);
+        assert_eq!(points_in_dst, vec![[0.0, 0.0, 0.0]; kept.len()]);
+        assert_eq!(distances, [4.0, 5.0, 8.0, 9.0, 10.0, 32.0, 13.0, 16.0]);
+    }
+
     #[test]
     fn test_update_transformation_composes_on_left() -> Result<(), Box<dyn std::error::Error>> {
         let mut rr = axis_angle_to_rotation_matrix(&[0.0, 1.0, 0.0], 0.7)?;

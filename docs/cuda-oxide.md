@@ -22,7 +22,7 @@ kornia-tensor, kornia-tensor itself cannot use oxide kernels (that would be a
 cycle); tensor kernels that migrate go to a crate above it. The PTX is real
 only when a crate in the build turns on `kornia-oxide-kernels/ptx`. Rule: a
 crate's `cuda` feature turns on `kornia-oxide-kernels/cuda` and `ptx` exactly
-when that crate ships oxide kernels (kornia-imgproc today). Users only ever
+when that crate ships oxide kernels (kornia-imgproc and kornia-3d today). Users only ever
 set `cuda`; crates using kornia-tensor for device memory alone stay on stable
 without the toolchain.
 
@@ -37,7 +37,8 @@ without the toolchain.
 | `crates/kornia-imgproc/benches/bench_cuda_oxide.rs` | Every oxide kernel vs its CPU path; one `CASES` row per op and size. |
 | `scripts/cuda-oxide/install-toolchain.sh` | Installs the toolchain below (local and CI share it). |
 | `.github/actions/cuda-oxide-ptx` | CI: cached toolchain + `build_ptx`; used by the lint, wheel and Rust release workflows. |
-| `scripts/cuda-oxide/orin-test-bench.sh` | Jetson: parity tests (names derived from the PTX) + bench; `--base <ref>` A/B. |
+| `scripts/cuda-oxide/orin-test-bench.sh` | Jetson: kornia-imgproc and kornia-3d parity tests (names derived from the PTX) + bench; `--base <ref>` A/B. |
+| `crates/kornia-oxide-kernels/device/src/tsdf.rs`, `tsdf_ops.rs` | TSDF kernels (allocation, integration, raycast, marching cubes) over the shared `tsdf_core.rs` with `PtxOps` (inline `fma.rn`/`sqrt.rn`); launchers in `crates/kornia-3d/src/tsdf/cuda.rs`. No NVRTC fallback (see below). |
 
 ## How it builds
 
@@ -62,7 +63,7 @@ without the toolchain.
   for a git dependency), fails if its stamp does not match `device/` (an
   edited kernel without a rebuilt PTX), and gates it again. If the file is
   missing in a checkout or git dependency it warns and builds the stub, so
-  launchers fall back to NVRTC; a packaged crate (the publish verify build,
+  launchers fall back to NVRTC (the TSDF family has none, see below); a packaged crate (the publish verify build,
   crates.io) or an explicit `$KORNIA_OXIDE_PTX` still fails.
 - Release: the Rust release workflow builds the PTX, and
   `scripts/release_rust.sh` publishes the crate with `--features ptx
@@ -73,6 +74,11 @@ without the toolchain.
   Turing-or-newer GPU and any host CPU, so one file serves every wheel and
   platform. On Maxwell/Pascal (Jetson Nano/TX2) the loader refuses the
   module and each ported op runs its NVRTC fallback.
+- Exception: the TSDF kernels are new, not ported, and have no NVRTC twin.
+  `CudaTsdfVolume::new` / `CudaSubmapTsdf::new` return
+  `TsdfError::KernelsUnavailable` on the stub PTX and
+  `TsdfError::UnsupportedComputeCapability` below sm_75; callers keep the CPU
+  `TsdfVolume` / `SubmapTsdf`.
 - Nothing in a plain workspace build enables kornia-imgproc's `cuda`: the CUDA examples
   (`cuda-fusion`, `cuda-camera-sift`, `cuda-camera-preprocess`) have their own
   `cuda` feature and build only with `--features cuda`.
@@ -83,9 +89,20 @@ without the toolchain.
   `.extern .shared`; the `.entry` set equals the scanned `#[kernel]` set;
 - per `.entry` and per non-inlined `.func`: every `ld`/`st` names a state
   space (a generic access means address-space inference was lost); no
-  `fma`/float `mad` unless it is an entry in `FMA_ALLOWED` (empty); no
-  libdevice (`__nv_*`) calls. A helper that trips this should be
-  `#[inline(always)]`.
+  `fma`/float `mad` unless it is an entry in `FMA_ALLOWED` (the TSDF
+  kernels whose CPU twin calls `F32Ops::fma`); no libdevice (`__nv_*`)
+  calls. A helper that trips this should be `#[inline(always)]`;
+- float rules: every float `add`/`sub`/`mul` carries a rounding modifier
+  (G1: a bare one may be fused by ptxas or the JIT); no `.ftz`, `.approx`,
+  `div.full`, `rsqrt`/`sin`/`cos`/`ex2`/`lg2`/`tanh`, float `min`/`max` or
+  `.sat` (G2; `rcp.rn` is allowed, it is how LLVM lowers `1.0 / x`); no
+  float `atom`/`red` (G3); every `fma` of an allowed entry is `fma.rn.f32`
+  between the `// begin inline asm` markers, i.e. an explicit `fma.rn` from
+  `PtxOps`, never a contraction or another rounding (G4); each statement of
+  a braced line (`{ .reg ..; add.f32 ..; }`) is checked;
+- `tsdf_*` entries declare `.reqntid 256, 1, 1`
+  (`#[launch_contract(domain = 1, block = (256, 1, 1))]`): the driver fails
+  any other block shape (`.maxntid` is only an upper bound).
 
 Errors read `gate: <function>: <reason>`. `kornia-oxide-kernels/tests/ptx_gate.rs`
 covers it in the plain (non-CUDA) test suite.
@@ -118,7 +135,9 @@ bench.
 **`CUDA_OXIDE_NO_FMA=1`.** This cuda-oxide contracts `fmul`+`fadd` into `fma`
 by default (like `nvcc --fmad=true`); the CPU twins round each op, so
 `build_ptx` always sets it on the nested build (an outer value cannot change
-it) and the gate still rejects any `fma`.
+it) and the gate still rejects any `fma`. `f32::mul_add`/`sqrt` lower to
+libdevice (`__nv_fmaf`), which the gate forbids: keep `PtxOps`' inline
+`fma.rn`/`sqrt.rn` (`options(register_only)`).
 
 ### Compile-checking `cuda` without the toolchain
 
@@ -140,6 +159,23 @@ stamp=$(KORNIA_OXIDE_PTX=$ph cargo check -q -p kornia-oxide-kernels --features p
 export KORNIA_OXIDE_PTX=$ph
 ```
 
+### Guards on the shared TSDF core
+
+`device/src/tsdf_core.rs` is compiled twice, by the device crate and, through
+`#[path]`, by this crate's host library (kornia-3d's CPU path), so it must stay
+`no_std`, free of `alloc` and of any float op whose bits differ between the two.
+Two guards, neither needing the toolchain or a GPU:
+
+- `no_std`: `rustup target add aarch64-unknown-none` once, then
+  `cargo build -p kornia-oxide-kernels --target aarch64-unknown-none`. A host
+  build accepts `extern crate std;`, a bare-metal one does not (CI: the "CUDA
+  features" job of `rust_lint.yml`).
+- clippy `disallowed-methods` in `crates/kornia-oxide-kernels/clippy.toml`:
+  `f32::{min, max, clamp, mul_add, sqrt, floor}`. `cargo clippy -p
+  kornia-oxide-kernels -- -D warnings` covers min/max/clamp, and the
+  `--features cuda` run (CI) the std-only `mul_add`/`sqrt`/`floor`. The fused
+  multiply-add and square root come from `F32Ops`, the floor from `floor_i32`.
+
 ## Adding a kernel / migrating an NVRTC family
 
 A second kernel PR (e.g. bicubic resize) does exactly this; nothing else:
@@ -155,9 +191,25 @@ A second kernel PR (e.g. bicubic resize) does exactly this; nothing else:
    - **all loads before the first store**: cuda-oxide emits `noalias` only for
      slice parameters, so raw-pointer loads/stores still serialize when
      interleaved (2x on resize upscale);
+   - constants by value: a `#[repr(C)]` struct parameter is one byval
+     `.param`, read in place (no upload, no dependent global load);
+   - **zero stack frame**: no runtime-indexed local array (a `SharedArray`
+     copied into `[T; N]`, `a[axis] = ..`, `f[i] = ..` in a loop); use
+     selects or array literals. Check with `ptxas -v -arch=sm_87` on
+     `kernels.ptx` (the build never runs ptxas);
+   - `#[launch_contract(domain = 1, block = (256, 1, 1))]`, above
+     `#[kernel]`, on any kernel sized for 256 threads (`SharedArray<_, 256>`,
+     8-warp loops); the gate requires its `.reqntid` on `tsdf_*` entries;
+   - shared memory: index `S[i]` or use `SharedArray::as_raw_mut_ptr(&raw mut
+     S)`; never hold `&T`/`&[T]` into a slot across `sync_threads()` (reads
+     merge). Block-wide ordered scans: `shuffle_up_sync` prefix sums per warp
+     plus a shared per-warp total scan (`thread_scan`/`block_scan` in
+     `tsdf.rs`), not a tid-0 loop;
    - mirror each constant with a comment naming the CPU constant it copies;
-   - backend gaps: `Ord::min` and `f32::min`/`max` work; `to_int_unchecked`
-     does not compile (use `as`); no `__ldg` (a no-op on sm_87 anyway).
+   - backend gaps: `Ord::min` works; `f32::min`/`max` compile but the gate
+     (G2) rejects them; `to_int_unchecked` does not compile (use `as`); no
+     `__ldg` (a no-op on sm_87 anyway); `redux.sync` needs sm_80 (not in the
+     sm_75 PTX); `SharedArray` indexing is checked at v0.5.0.
 2. **Launcher.** In the family's public launcher replace the NVRTC kernel fetch
    with `oxide::__private::kernel(stream, oxide::entry::<NAME>)` (`use
    kornia_oxide_kernels as oxide`; a crate other than kornia-imgproc also enables
@@ -180,7 +232,8 @@ A second kernel PR (e.g. bicubic resize) does exactly this; nothing else:
    the branch). Merge bar: at 4K on an Orin with clocks locked, no regression
    beyond ~2%.
 6. **FMA.** Add the entry to `FMA_ALLOWED` only if its CPU twin uses an
-   explicit `mul_add`/`fmaf`.
+   explicit `mul_add`/`fmaf`; on the device that fma must be inline
+   `fma.rn` (the TSDF core's `PtxOps`), which the gate checks.
 7. **Never commit PTX** (`*.ptx`/`*.cubin`); CI fails if one is tracked.
 
 The old spike layout (root-level `oxide-kernels/`, committed `.ptx`, a

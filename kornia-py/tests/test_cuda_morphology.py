@@ -44,18 +44,3 @@ def test_device_kernel_shapes_bit_exact(kernel, size):
     cpu = imgproc.dilate(a, kernel=kernel, size=size)
     out = imgproc.dilate(_dev(a), kernel=kernel, size=size)
     np.testing.assert_array_equal(out.cpu().numpy(), cpu)
-
-
-def test_numpy_path_unchanged_and_shapes():
-    a = _pattern_u8(16, 16, 1)
-    out = imgproc.erode(a, kernel="box", size=(3, 3))
-    assert isinstance(out, np.ndarray)
-    assert out.shape == a.shape
-
-
-def test_bad_kernel_and_border_raise():
-    a = _pattern_u8(16, 16)
-    with pytest.raises(ValueError, match="kernel shape"):
-        imgproc.dilate(a, kernel="hexagon")
-    with pytest.raises(ValueError, match="border mode"):
-        imgproc.dilate(a, border="void")

@@ -20,6 +20,16 @@ Two uses, same procedure:
   where the self-review looks thin, and records what it missed (section 7).
   It is posted as a GitHub review (see Output), not as a Self-review block.
 
+**Who runs what.** The self-review runs the change locally: the tests and
+benches it touches, the PR's own probes, and every check whose output the PR
+claims, as far as this machine can. What it could not run (CUDA GPU, Jetson)
+it names in the Self-review and, per CONTRIBUTING.md › Stop and ask, on the
+issue. An external reviewer does not have to build the change or run its
+tests and benches: the diff, CI at the PR head and the author's quoted output
+are enough, a finding from reading is `[inferred]`, and a missing run is
+asked of the author. Scripts that need no build still run in both uses: §0b
+reuse searches and §4b check probes.
+
 Judge the change, not its author: do not speculate about whether or how AI
 was used (disclosure belongs to the author, `AI_POLICY.md`). A defect is a
 defect whoever wrote it.
@@ -93,8 +103,8 @@ Both formats:
   output is inferred. **Inferred** = from reading code only. Inferred is
   enough to block on scope and on correctness the code shows conclusively.
   Perf claims need the author's measurement; the burden is on the PR, not
-  the reviewer. Run a bench or test yourself when it is cheap and settles a
-  disagreement.
+  the reviewer. An external reviewer may run a bench or test when it is
+  cheap and settles a disagreement; it is never required.
 - Never write "should be faster" or "tests pass" without output. "Tests
   pass" is no evidence for a path no test exercises: check one exists, and
   that it ran (name or count in the output). `#[ignore]`, unmet
@@ -118,10 +128,13 @@ code:
    extra features, "while I was here" fixes) ⇒ blocking: out of scope — not
    required by #<issue>; move to its own PR.
 3. More than one concern (e.g. feature + refactor, two ops, tooling + policy)
-   ⇒ blocking: split required, with the proposed split.
+   ⇒ blocking: split required, with the proposed split. Skill rules from the
+   PR's own self-review that land under §7 are not a second concern.
 4. Over ~400 changed lines (docs count; lockfiles and generated files do not)
    needs a stated reason why it cannot be split; without one ⇒ blocking:
-   split required.
+   split required. Lines in wholly deleted files do not count toward ~400;
+   grep the tree for their paths and names instead, and a dangling
+   reference ⇒ major.
 5. The description matches the diff against `main`, not against earlier
    commits of the same PR. A claimed change missing from the diff, or a
    change the description does not mention ⇒ major.
@@ -268,7 +281,7 @@ filters, features, SIMD, CUDA, tensor ops):
 ## 4b. Checks, scripts and CI (tooling PRs)
 
 A check is only as good as the input it rejects. For every check the PR adds
-or claims (validator, CI step, lint, hook):
+or claims (validator, CI step, lint, hook), every review runs these steps:
 
 - Re-run the PR's own negative probes, then try the exact bug the PR says it
   fixes, plus a rephrasing of it. A check that passes the original bug ⇒
