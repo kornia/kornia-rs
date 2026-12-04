@@ -1,0 +1,1 @@
+`ransac::Estimator::polish`, an optional hook that refines the final model starting from itself, on its inliers. `ransac::run` and `run_with_rng` call it after the refit and keep its result only if it scores at least as well; the default does nothing. `EPnPEstimator` and `AP3PEstimator` implement it with Levenberg–Marquardt.

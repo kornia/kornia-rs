@@ -106,7 +106,8 @@ pub trait Estimator {
     /// [`Self::refit`], with the incumbent model and its inlier samples (there
     /// may be no more than `SAMPLE_SIZE`). Push 0 or more candidates into
     /// `out`; the driver clears it first, scores each candidate on all samples
-    /// and keeps one only if it has at least as many inliers, so the returned
+    /// and keeps one only if it scores at least as well as the incumbent (with
+    /// [`ThresholdConsensus`], has at least as many inliers), so the returned
     /// mask belongs to the returned model. [`run_parallel`] does not call it.
     ///
     /// The default pushes nothing. The PnP estimators start Levenberg–Marquardt
