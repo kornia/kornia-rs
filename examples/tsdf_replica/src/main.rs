@@ -256,6 +256,7 @@ impl FreeMin {
     }
 }
 
+/// Fuses a Replica sequence and prints the JSON timing summary.
 fn main() -> Res<()> {
     let a: Args = argh::from_env();
     let poses = poses(&a.scene)?;
@@ -265,11 +266,14 @@ fn main() -> Res<()> {
     if poses.len() < a.frames {
         return Err(format!("{} poses for {} frames", poses.len(), a.frames).into());
     }
+    // Replica's published cx/cy (599.5, 339.5) put pixel centres at
+    // half-integers; kornia's at integers, hence -0.5. Open3D's truncating
+    // projection applies the same shift.
     let camera = PinholeCamera {
         fx: 600.0,
         fy: 600.0,
-        cx: 599.5,
-        cy: 339.5,
+        cx: 599.0,
+        cy: 339.0,
         ..PinholeCamera::IDENTITY
     };
     let size = ImageSize {

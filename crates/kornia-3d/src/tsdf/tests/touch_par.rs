@@ -1,6 +1,8 @@
-//! The parallel touch pass (`TsdfKernel::Simd`) against the serial one: after
-//! every step the hit list, the new-pool list (both in order), the miss set
-//! and the counters match. Images span several chunks with a partial last one.
+//! The parallel CPU paths against the serial ones, bit for bit.
+//! Touch (`TsdfKernel::Simd`): after every step the hit list, the new-pool
+//! list (both in order), the miss set and the counters match; images span
+//! several chunks with a partial last one. Raycast: rows split inside a
+//! 4-thread pool, with an odd height.
 
 use super::*;
 
@@ -75,5 +77,71 @@ fn tsdf_touch_par_matches_serial() -> R {
         assert!(a.block_keys().eq(b.block_keys()), "block keys");
         Ok(())
     })?;
+    Ok(())
+}
+
+// the row-parallel raycast inside a pool against the serial one outside it:
+// colour maps and an RGB-D pyramid (no depth map)
+#[test]
+fn tsdf_raycast_par_matches_serial() -> R {
+    let cam = pinhole(241, 173, 200.0, (0.1, 4.0));
+    let scene = [
+        tilted_plane(),
+        Surface::Sphere {
+            centre: [0.0, 0.1, 1.0],
+            radius: 0.2,
+        },
+    ];
+    let p = pose(0.0, 0.05, 0.0, [0.02, 0.0, 0.0]);
+    let d = render(&cam, &p, &scene);
+    let c = color_image(cam.sensor.size(), 3);
+    let mut vol = volume(16384);
+    let mut ws = TsdfWorkspace::default();
+    let o = SensorObservation {
+        color: Some(&c),
+        ..obs(&cam, p, &d)
+    };
+    vol.integrate(&mut ws, &[o])?;
+    let rp = RaycastParams {
+        colors: true,
+        ..RaycastParams::new(vol.layout(), 0.1, 4.0)?
+    };
+    let view = pose(0.02, 0.0, 0.0, [0.03, -0.02, 0.0]);
+    let (ps, size) = (&cam.sensor, cam.sensor.size());
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+    let bits = |s: &[f32]| s.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+
+    let mut serial = RaycastMaps::new(size, true)?;
+    vol.raycast_into(ps.camera(), &view, &rp, &mut serial)?;
+    let mut par = RaycastMaps::new(size, true)?;
+    pool.install(|| {
+        assert!(rayon::current_num_threads() > 1);
+        vol.raycast_into(ps.camera(), &view, &rp, &mut par)
+    })?;
+    assert!(serial.depth().as_slice().iter().any(|&z| z > 0.0));
+    assert_eq!(
+        bits(serial.depth().as_slice()),
+        bits(par.depth().as_slice())
+    );
+    assert_eq!(
+        bits(serial.vertices().as_slice()),
+        bits(par.vertices().as_slice())
+    );
+    assert_eq!(
+        bits(serial.normals().as_slice()),
+        bits(par.normals().as_slice())
+    );
+    let colors = |m: &RaycastMaps| m.colors().map(|c| c.as_slice().to_vec());
+    assert!(colors(&serial).is_some_and(|c| c.iter().any(|&v| v > 0)));
+    assert_eq!(colors(&serial), colors(&par));
+
+    let mut ps_serial = RgbdPyramid::zeroed(ps.camera(), size, 3)?;
+    vol.raycast_pyramid_into(&view, &rp, &mut ps_serial)?;
+    let mut ps_par = RgbdPyramid::zeroed(ps.camera(), size, 3)?;
+    pool.install(|| vol.raycast_pyramid_into(&view, &rp, &mut ps_par))?;
+    for (a, b) in ps_serial.levels().iter().zip(ps_par.levels()) {
+        assert_eq!(bits(a.vertices().as_slice()), bits(b.vertices().as_slice()));
+        assert_eq!(bits(a.normals().as_slice()), bits(b.normals().as_slice()));
+    }
     Ok(())
 }
