@@ -15,13 +15,13 @@ publish = false
 
 [dependencies]
 argh = { workspace = true }
+cudarc = { workspace = true, optional = true }
 kornia-3d = { workspace = true }
 kornia-algebra = { workspace = true }
 kornia-image = { workspace = true }
 kornia-io = { workspace = true }
 rayon = { workspace = true }
 serde_json = { workspace = true }
-cudarc = { workspace = true, optional = true }
 
 [features]
-cuda = ["kornia-3d/cuda", "dep:cudarc"]
+cuda = ["dep:cudarc", "kornia-3d/cuda"]
