@@ -193,9 +193,9 @@ fn result_to_py(py: Python<'_>, result: TwoViewResult) -> PyTwoViewPose {
 ///     max_iterations: RANSAC iteration cap. Default 2000.
 ///     threshold: inlier threshold in pixels (Sampson). Default 1.0.
 ///     min_inliers: required inliers to accept the model. Default 15.
-///     seed: optional RNG seed for deterministic runs.
-///     refit: re-fit across all inliers after the main loop (LO-RANSAC).
-///         Default True. Only the homography arm honors this today.
+///     seed: RNG seed. Default 0; `None` draws a random one.
+///     refit: after sampling, run LO+ threshold annealing and DEGENSAC on the
+///         inliers. Default False.
 #[pyclass(name = "Fundamental8ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyFundamental8ptSolver {
@@ -206,11 +206,11 @@ pub struct PyFundamental8ptSolver {
 impl PyFundamental8ptSolver {
     #[new]
     #[pyo3(signature = (
-        max_iterations = 2000,
-        threshold = 1.0,
-        min_inliers = 15,
-        seed = None,
-        refit = true,
+        max_iterations = RansacParams::DEFAULT.max_iterations,
+        threshold = RansacParams::DEFAULT.threshold,
+        min_inliers = RansacParams::DEFAULT.min_inliers,
+        seed = RansacParams::DEFAULT.random_seed,
+        refit = RansacParams::DEFAULT.refit,
     ))]
     fn new(
         max_iterations: usize,
@@ -275,11 +275,11 @@ pub struct PyEssentialNister5ptSolver {
 impl PyEssentialNister5ptSolver {
     #[new]
     #[pyo3(signature = (
-        max_iterations = 2000,
-        threshold = 1.0,
-        min_inliers = 15,
-        seed = None,
-        refit = true,
+        max_iterations = RansacParams::DEFAULT.max_iterations,
+        threshold = RansacParams::DEFAULT.threshold,
+        min_inliers = RansacParams::DEFAULT.min_inliers,
+        seed = RansacParams::DEFAULT.random_seed,
+        refit = RansacParams::DEFAULT.refit,
     ))]
     fn new(
         max_iterations: usize,
@@ -426,13 +426,13 @@ impl PyNoopRefiner {
 ///         [`PyNoopRefiner`].
 ///     homography_max_iterations: H-arm RANSAC iteration cap. Default 2000.
 ///     homography_threshold: H-arm reprojection threshold (px). Default 1.0.
-///     homography_min_inliers: required inliers to accept H. Default 8.
-///         The H arm does not refit its inliers, as in the Rust builder's
-///         default.
+///     homography_min_inliers: required inliers to accept H. Default 15.
+///         The H arm refits its inliers, as in Rust.
 ///     homography_inlier_ratio: prefer H when
 ///         `H_inliers > ratio * epipolar_inliers`. Default 0.8.
 ///     min_parallax_deg: triangulation-time parallax floor. Default 1.0.
-///     seed: RNG seed for the **homography RANSAC arm only**. The epipolar
+///     seed: RNG seed for the **homography RANSAC arm only**. Default 0;
+///         `None` draws a random one. The epipolar
 ///         RANSAC seed lives on the solver itself
 ///         (`Fundamental8ptSolver(seed=...)` or
 ///         `EssentialNister5ptSolver(seed=...)`); pass both to make the whole
@@ -448,12 +448,12 @@ impl PyTwoViewEstimator {
     #[pyo3(signature = (
         solver = None,
         refiner = None,
-        homography_max_iterations = 2000,
-        homography_threshold = 1.0,
-        homography_min_inliers = 8,
-        homography_inlier_ratio = 0.8,
-        min_parallax_deg = 1.0,
-        seed = None,
+        homography_max_iterations = TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.max_iterations,
+        homography_threshold = TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.threshold,
+        homography_min_inliers = TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.min_inliers,
+        homography_inlier_ratio = TwoViewEstimator::DEFAULT_HOMOGRAPHY_INLIER_RATIO,
+        min_parallax_deg = TriangulationConfig::default().min_parallax_deg,
+        seed = TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.random_seed,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -466,13 +466,13 @@ impl PyTwoViewEstimator {
         min_parallax_deg: f64,
         seed: Option<u64>,
     ) -> PyResult<Self> {
-        // The rest, no refit included, as in the Rust builder's default.
+        // The rest, refit included, from the Rust builder's default.
         let homography_ransac = RansacParams {
             max_iterations: homography_max_iterations,
             threshold: homography_threshold,
             min_inliers: homography_min_inliers,
             random_seed: seed,
-            ..RansacParams::default()
+            ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
         };
         let triangulation = TriangulationConfig {
             min_parallax_deg,
@@ -559,12 +559,12 @@ impl PyTwoViewEstimator {
 ///                       reprojection for H). Default 1.0.
 ///     max_iterations: RANSAC iteration cap. Default 2000.
 ///     min_inliers_f / min_inliers_h: required inliers to accept each model.
-///         The H arm does not refit its inliers, as in the Rust builder's
-///         default.
+///         Default 15 each. The H arm refits its inliers and the F arm does
+///         not, as in Rust.
 ///     homography_inlier_ratio: prefer H when
 ///         `H_inliers > homography_inlier_ratio * F_inliers`. Default 0.8.
 ///     min_parallax_deg: minimum parallax for triangulation. Default 1.0.
-///     seed: RNG seed.
+///     seed: RNG seed. Default 0; `None` draws a random one.
 ///     solver: epipolar solver — `"fundamental_8pt"` (default; faster pose,
 ///         cleaner rotation) or `"essential_5pt"` (on-manifold;
 ///         translation-direction priority).
@@ -582,13 +582,13 @@ impl PyTwoViewEstimator {
     pts2,
     k1,
     k2=None,
-    ransac_threshold=1.0,
-    max_iterations=2000,
-    min_inliers_f=15,
-    min_inliers_h=8,
-    homography_inlier_ratio=0.8,
-    min_parallax_deg=1.0,
-    seed=None,
+    ransac_threshold=RansacParams::DEFAULT.threshold,
+    max_iterations=RansacParams::DEFAULT.max_iterations,
+    min_inliers_f=RansacParams::DEFAULT.min_inliers,
+    min_inliers_h=TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.min_inliers,
+    homography_inlier_ratio=TwoViewEstimator::DEFAULT_HOMOGRAPHY_INLIER_RATIO,
+    min_parallax_deg=TriangulationConfig::default().min_parallax_deg,
+    seed=RansacParams::DEFAULT.random_seed,
     solver="fundamental_8pt",
     refine="lm",
 ))]
@@ -611,21 +611,20 @@ pub fn two_view_estimate_py(
 ) -> PyResult<PyTwoViewPose> {
     let (x1, x2, k1_mat, k2_mat) = unpack_two_view_inputs(&pts1, &pts2, &k1, k2.as_ref())?;
 
+    // The rest of each arm's settings from the Rust defaults.
     let ransac_f = RansacParams {
         max_iterations,
         threshold: ransac_threshold,
         min_inliers: min_inliers_f,
         random_seed: seed,
-        confidence: None,
-        refit: true,
+        ..RansacParams::DEFAULT
     };
-    // The rest, no refit included, as in the Rust builder's default.
     let ransac_h = RansacParams {
         max_iterations,
         threshold: ransac_threshold,
         min_inliers: min_inliers_h,
         random_seed: seed,
-        ..RansacParams::default()
+        ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
     };
     let triangulation = TriangulationConfig {
         min_parallax_deg,

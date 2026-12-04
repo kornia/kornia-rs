@@ -297,17 +297,20 @@ def _planar_pair(seed: int = 0, n: int = 120, n_outliers: int = 20, noise: float
     return np.ascontiguousarray(pts1), np.ascontiguousarray(pts2)
 
 
-def test_homography_arm_does_not_refit():
-    """The homography arm runs with the Rust builder's defaults, no refit, in
-    both Python entry points: on a planar scene the winning H is exactly what
-    `ransac_homography` (which never refits) returns for the same settings."""
+def test_two_view_defaults_are_the_rust_defaults():
+    """Python runs the Rust defaults: the homography arm refits its inliers, so
+    on a planar scene its H equals `find_homography(method=8)` (which refits)
+    at the default settings, 1 px, 2000 iterations, 15 inliers and seed 0; the
+    F solver does not refit."""
     pts1, pts2 = _planar_pair(seed=1, noise=0.1)
-    h_plain, _, _ = K.k3d.ransac_homography(
-        pts1, pts2, threshold=1.0, max_iterations=2000, min_inliers=8, seed=7
+    h_refit, _ = K.k3d.find_homography(
+        pts1, pts2, method=8, ransac_threshold=1.0, max_iterations=2000, min_inliers=15, seed=0
     )
-
-    via_class = K.k3d.TwoViewEstimator(seed=7).estimate(pts1, pts2, K_MH01)
-    via_fn = K.k3d.two_view_estimate(pts1, pts2, K_MH01, seed=7)
+    via_class = K.k3d.TwoViewEstimator().estimate(pts1, pts2, K_MH01)
+    via_fn = K.k3d.two_view_estimate(pts1, pts2, K_MH01)
     for pose in (via_class, via_fn):
         assert pose.model_type == "homography"
-        np.testing.assert_array_equal(pose.model, h_plain)
+        np.testing.assert_array_equal(pose.model, h_refit)
+    assert repr(K.k3d.Fundamental8ptSolver()) == (
+        "Fundamental8ptSolver(max_iterations=2000, threshold=1, min_inliers=15, seed=Some(0), refit=false)"
+    )
