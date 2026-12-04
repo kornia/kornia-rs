@@ -1,5 +1,13 @@
 """Affine BA, two-view RANSAC, PnP RANSAC, and TSDF types, with a permissive
-fallback for other ``kornia_rs.k3d`` APIs."""
+fallback for other ``kornia_rs.k3d`` APIs.
+
+Post-sampling refinement semantics across RANSAC entry points:
+``find_fundamental`` runs LO+ and DEGENSAC when ``refit=True``;
+``find_homography`` runs DLT on inliers when ``refit=True``;
+``solve_pnp_ransac`` / ``solve_pnp_ransac_normalized`` run non-minimal EPnP
+refit and guarded incumbent LM polish when ``refit=True``; and
+``two_view_estimate`` controls final LM pose refinement via ``refine='lm'``.
+"""
 
 from typing import Any, Literal, Optional, Sequence
 

@@ -10,8 +10,8 @@ use super::TerminationReason;
 pub struct RansacResult<M> {
     /// The returned model, or `None` if no hypothesis produced any inliers:
     /// the best-scoring model after the final refit, then replaced by the
-    /// estimator's [`super::Estimator::polish`] if it returns one. A polished
-    /// model can score below the model it came from.
+    /// estimator's [`super::Estimator::polish`] if it returns one that does not
+    /// lose inlier support.
     pub model: Option<M>,
     /// Inlier mask of [`Self::model`], aligned to the input sample slice.
     /// Empty iff `model` is `None`.

@@ -82,10 +82,11 @@ pub trait Estimator {
     ///
     /// [`run`] and [`run_with_rng`] call this once at the end, after
     /// [`Self::refit`], with the incumbent model and its inlier samples (there
-    /// may be no more than `SAMPLE_SIZE`). A returned model becomes the result
-    /// whatever its score: the driver scores it on all samples and returns its
-    /// own inlier mask and score, which may count fewer inliers than `model`
-    /// had. Return `None` when no polish applies or refinement fails.
+    /// may be no more than `SAMPLE_SIZE`). The driver scores a returned model
+    /// on all samples and installs it — with its own inlier mask and score —
+    /// only if it does not lose inlier support (`support >= pre_polish_support`),
+    /// matching the PnP preset contract. Return `None` when no polish applies
+    /// or refinement fails.
     fn polish(&self, model: &Self::Model, inliers: &[Self::Sample]) -> Option<Self::Model> {
         let _ = (model, inliers);
         None
@@ -271,5 +272,31 @@ mod tests {
             }
             assert_eq!(ours_rng.random::<u64>(), rand_rng.random::<u64>());
         }
+    }
+
+    #[test]
+    fn residual_batch_short_out_stays_in_bounds() {
+        struct AbsEstimator;
+        impl Estimator for AbsEstimator {
+            type Model = f64;
+            type Sample = f64;
+            const SAMPLE_SIZE: usize = 1;
+
+            fn fit(&self, samples: &[f64], out: &mut Vec<f64>) {
+                out.push(samples[0]);
+            }
+
+            fn residual(&self, model: &f64, sample: &f64) -> f64 {
+                (sample - model).abs()
+            }
+        }
+
+        let samples = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let mut out = [f64::NAN; 3];
+        AbsEstimator.residual_batch(&1.0, &samples, &mut out);
+        assert_eq!(out, [0.0, 1.0, 2.0]);
+
+        let mut empty: [f64; 0] = [];
+        AbsEstimator.residual_batch(&1.0, &samples, &mut empty);
     }
 }

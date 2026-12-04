@@ -277,7 +277,8 @@ pub struct PnPRansacResult {
 /// Returns [`PnPRansacError::InvalidConfidence`] for confidence outside `(0, 1)`,
 /// [`PnPRansacError::InvalidThreshold`] for negative or non-finite threshold,
 /// [`PnPRansacError::Base`] for length mismatch, non-finite camera intrinsics
-/// `k`, or fewer than the minimal sample count (3 for AP3P, 4 for EPnP), or
+/// `k`, fewer than the minimal sample count (3 for AP3P, 4 for EPnP) of total
+/// or finite/undistortable correspondences, or
 /// [`PnPRansacError::InsufficientInliers`] if no pose meets the minimum support.
 ///
 /// # Example
@@ -464,10 +465,10 @@ fn solve_pnp_ransac_impl(
         };
 
     if num_valid < sample_size {
-        return Err(PnPRansacError::InsufficientInliers {
-            required: min_correspondences,
-            actual: 0,
-        });
+        return Err(PnPError::InvalidInput(format!(
+            "fewer than {sample_size} finite, validly undistorted correspondences ({num_valid} valid out of {n})"
+        ))
+        .into());
     }
 
     // Minimal EPnP solves skip inner LM (minimal 4-point samples are exact and
@@ -773,12 +774,9 @@ impl PnpProblem<'_> {
     fn squared_error(&self, pose: &PnPResult, index: usize) -> Option<f32> {
         let w = self.world[index];
         let uv = self.image[index];
-        if !(vec3_is_finite(w) && vec2_is_finite(uv)) {
-            return None;
-        }
         let sq = if let Some(d) = self.distortion {
             let pc = pose.rotation * w + pose.translation;
-            if !vec3_is_finite(pc) || pc.z <= 0.0 {
+            if !pc.z.is_finite() || pc.z <= 0.0 {
                 return None;
             }
             let inv_z = 1.0 / pc.z;
@@ -790,9 +788,6 @@ impl PnpProblem<'_> {
                 &self.cam_intr,
                 d,
             );
-            if !(u_hat.is_finite() && v_hat.is_finite()) {
-                return None;
-            }
             let du = u_hat as f32 - uv.x;
             let dv = v_hat as f32 - uv.y;
             du.mul_add(du, dv * dv)
@@ -1146,14 +1141,10 @@ impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for Pn
             &incumbent_pose.translation,
             stage.problem.distortion,
             &lm_params,
-        ) {
-            let score = stage.scorer.score_full(stage.problem, &polished, stage.ws);
-            if score.support >= pre_polish_support {
-                stage.best.install(&polished, score, &mut stage.ws.mask);
-                if !refit_applied {
-                    self.refinement = Refinement::Polished;
-                }
-            }
+        ) && stage.consider_polish(&polished)
+            && !refit_applied
+        {
+            self.refinement = Refinement::Polished;
         }
     }
 }
@@ -2513,13 +2504,68 @@ mod tests {
         for base in [PnPMethod::EPnPDefault, PnPMethod::AP3PDefault] {
             let err = solve_pnp_ransac(&nan_world, &ok_image, &k, None, base.clone(), &params)
                 .unwrap_err();
-            assert!(matches!(err, PnPRansacError::InsufficientInliers { .. }));
+            assert!(matches!(
+                err,
+                PnPRansacError::Base(PnPError::InvalidInput(_))
+            ));
 
             let ok_world = scene_non_planar();
             let nan_image = vec![Vec2F32::new(f32::NAN, 480.0); 6];
             let err = solve_pnp_ransac(&ok_world, &nan_image, &k, None, base.clone(), &params)
                 .unwrap_err();
-            assert!(matches!(err, PnPRansacError::InsufficientInliers { .. }));
+            assert!(matches!(
+                err,
+                PnPRansacError::Base(PnPError::InvalidInput(_))
+            ));
+        }
+
+        // Non-finite world/image points (including +Inf z with cx = cy = 0)
+        // must evaluate to `None` in `squared_error` on both pinhole and
+        // distorted paths without redundant per-point input checks.
+        let bad_world = [
+            Vec3AF32::new(f32::NAN, 0.0, 1.0),
+            Vec3AF32::new(f32::INFINITY, 0.0, 1.0),
+            Vec3AF32::new(0.0, 0.0, f32::INFINITY),
+            Vec3AF32::new(0.0, 0.0, 1.0),
+        ];
+        let bad_image = [
+            Vec2F32::new(0.0, 0.0),
+            Vec2F32::new(0.0, 0.0),
+            Vec2F32::new(0.0, 0.0),
+            Vec2F32::new(f32::INFINITY, 0.0),
+        ];
+        let pose_id = PnPResult {
+            rotation: Mat3AF32::IDENTITY,
+            translation: Vec3AF32::new(0.0, 0.0, 1.0),
+            rvec: Vec3AF32::ZERO,
+            reproj_rmse: None,
+            num_iterations: None,
+            converged: None,
+        };
+        let eye = Mat3AF32::IDENTITY;
+        let base_epnp = PnPMethod::EPnPDefault;
+        let pinhole_prob = pnp_problem(&bad_world, &bad_image, &eye, &base_epnp);
+        let dist = PolynomialDistortion {
+            k1: -0.2,
+            k2: 0.05,
+            k3: 0.0,
+            k4: 0.0,
+            k5: 0.0,
+            k6: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        };
+        let mut dist_prob = pnp_problem(&bad_world, &bad_image, &eye, &base_epnp);
+        dist_prob.distortion = Some(&dist);
+        for i in 0..bad_world.len() {
+            assert!(
+                pinhole_prob.squared_error(&pose_id, i).is_none(),
+                "pinhole squared_error must reject non-finite entry {i}"
+            );
+            assert!(
+                dist_prob.squared_error(&pose_id, i).is_none(),
+                "distorted squared_error must reject non-finite entry {i}"
+            );
         }
 
         // Non-finite intrinsics matrix is rejected immediately.

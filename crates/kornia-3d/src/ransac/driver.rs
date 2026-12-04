@@ -111,7 +111,8 @@ where
 ///   are more than `E::SAMPLE_SIZE`); a refit that scores at least as high
 ///   replaces it.
 /// - **Polish:** [`Estimator::polish`] then refines the best model on its own
-///   inliers, and a polished model replaces it whatever its score.
+///   inliers, and a polished model replaces it only if it preserves or
+///   increases inlier support (`support >= pre_polish_support`).
 ///
 /// The returned mask and score are always those of the returned model.
 pub fn run_with_rng<E, C, S, R>(
@@ -421,7 +422,7 @@ where
             return;
         };
         if let Some(polished) = stage.problem.estimator.polish(model, &self.inlier_samples) {
-            stage.install_derived(&polished);
+            stage.consider_polish(&polished);
         }
     }
 }
@@ -565,6 +566,102 @@ mod tests {
             .collect();
         assert_eq!(result.inliers, expected);
         assert_eq!(result.score, result.inlier_count() as f64);
+    }
+
+    /// LO-RANSAC (`lo_every = 5`) must not regress relative to plain RANSAC
+    /// under the same sampler seed on noisy outlier-laden data.
+    #[test]
+    fn lo_ransac_does_not_regress_plain_ransac() {
+        let samples = line_samples(60, 40, 0.3, 0xBEEF);
+        let est_plain = LineEstimator::default();
+        let est_lo = LineEstimator::default();
+        let consensus = ThresholdConsensus { threshold: 0.5 };
+        let cfg_plain = RansacConfig {
+            max_iterations: 500,
+            confidence: 0.999,
+            inlier_threshold: 0.5,
+            lo_every: 0,
+            ..Default::default()
+        };
+        let cfg_lo = RansacConfig {
+            lo_every: 5,
+            ..cfg_plain.clone()
+        };
+
+        let mut s_plain = UniformSampler::new(StdRng::seed_from_u64(7));
+        let plain = run(&est_plain, &consensus, &mut s_plain, &samples, &cfg_plain);
+        let mut s_lo = UniformSampler::new(StdRng::seed_from_u64(7));
+        let lo = run(&est_lo, &consensus, &mut s_lo, &samples, &cfg_lo);
+
+        assert!(lo.model.is_some());
+        assert!(
+            lo.score >= plain.score,
+            "LO regressed: plain.score={} lo.score={}",
+            plain.score,
+            lo.score
+        );
+    }
+
+    /// SPRT must accept good hypotheses and update best-model tracking on
+    /// outlier-laden data.
+    #[test]
+    fn test_sprt_updates_best_model() {
+        let samples = line_samples(60, 40, 0.2, 0xCAFE);
+        let est = LineEstimator::default();
+        let consensus = ThresholdConsensus { threshold: 0.5 };
+        let cfg = RansacConfig {
+            max_iterations: 500,
+            confidence: 0.99,
+            inlier_threshold: 0.5,
+            sprt: Some(SPRTConfig {
+                epsilon: 0.6,
+                delta: 0.01,
+                t_M: 1.0,
+                t_m: 0.1,
+            }),
+            ..Default::default()
+        };
+        let mut sampler = UniformSampler::new(StdRng::seed_from_u64(0xBABE));
+        let mut rng = StdRng::seed_from_u64(0xCAFE);
+        let result = run_with_rng(&est, &consensus, &mut sampler, &samples, &cfg, &mut rng);
+
+        assert!(result.model.is_some());
+        assert!(
+            result.inlier_count() >= 42,
+            "SPRT only kept {} of 60 inliers",
+            result.inlier_count()
+        );
+    }
+
+    /// A grossly optimistic SPRT prior (0.9 on a 40%-inlier scene) must not
+    /// starve the run before the first accepted model.
+    #[test]
+    fn test_sprt_wrong_prior_recovers_model() {
+        let samples = line_samples(40, 60, 0.2, 0x5EED);
+        let est = LineEstimator::default();
+        let consensus = ThresholdConsensus { threshold: 0.5 };
+        let cfg = RansacConfig {
+            max_iterations: 4000,
+            confidence: 0.999,
+            inlier_threshold: 0.5,
+            sprt: Some(SPRTConfig {
+                epsilon: 0.9,
+                delta: 0.01,
+                t_M: 1.0,
+                t_m: 1.0,
+            }),
+            ..Default::default()
+        };
+        let mut sampler = UniformSampler::new(StdRng::seed_from_u64(0xF00D));
+        let mut rng = StdRng::seed_from_u64(0xBEEF);
+        let result = run_with_rng(&est, &consensus, &mut sampler, &samples, &cfg, &mut rng);
+
+        assert!(result.model.is_some(), "wrong-prior SPRT starved the run");
+        assert!(
+            result.inlier_count() >= 32,
+            "wrong-prior SPRT only kept {} of 40 true inliers",
+            result.inlier_count()
+        );
     }
 
     /// Regression: SPRT used to verify against `cfg.inlier_threshold` even
@@ -746,12 +843,12 @@ mod tests {
     }
 
     #[test]
-    fn final_fit_installs_a_polish_that_loses_inliers() {
+    fn final_fit_rejects_a_polish_that_loses_inliers() {
         let (result, polished_on) = run_shift_polish(&[0.0, 0.0, 0.0, 1.5, 1.5], 2.0, None);
         assert_eq!(polished_on, [0.0, 0.0, 0.0]);
-        assert_eq!(result.model, Some(2.0));
-        assert_eq!(result.inliers, [false, false, false, true, true]);
-        assert_eq!(result.score, 2.0);
+        assert_eq!(result.model, Some(0.0));
+        assert_eq!(result.inliers, [true, true, true, false, false]);
+        assert_eq!(result.score, 3.0);
     }
 
     #[test]

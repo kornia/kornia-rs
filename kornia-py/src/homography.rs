@@ -31,9 +31,11 @@ const METHOD_RANSAC: i32 = 8;
 ///         rejection; default), `8` (alias for `cv2.RANSAC`) for RANSAC with
 ///         forward transfer error in pixels.
 ///     ransac_threshold: inlier reprojection-error threshold in pixels,
-///         inclusive (RANSAC only; default 3.0).
+///         inclusive (RANSAC only; default 3.0 for OpenCV `findHomography` parity).
 ///     max_iterations: RANSAC iteration cap (default 2000).
-///     min_inliers: minimum inliers required for a valid RANSAC fit (default 4).
+///     min_inliers: minimum inliers required for a valid RANSAC fit (default 4,
+///         the minimal sample size for OpenCV parity; Rust `RansacParams::DEFAULT`
+///         uses 15).
 ///     seed: RNG seed for deterministic RANSAC runs (default `0`). Pass `None`
 ///         to draw a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier minimal sample, finite
@@ -128,8 +130,10 @@ pub fn find_homography_py(
 ///     ransac_threshold: inlier Sampson-distance threshold in pixels, inclusive
 ///         (RANSAC only; default 1.0).
 ///     max_iterations: RANSAC iteration cap (default 2000).
-///     min_inliers: minimum inliers required for a valid RANSAC fit (default 8);
-///         set to 7 when passing exactly seven matches with `solver="7point"`.
+///     min_inliers: minimum inliers required for a valid RANSAC fit (default 8
+///         for OpenCV `findFundamentalMat` parity; Rust `RansacParams::DEFAULT`
+///         uses 15). Set to 7 when passing exactly seven matches with
+///         `solver="7point"`.
 ///     seed: RNG seed for deterministic RANSAC runs (default `0`). Pass `None`
 ///         to draw a random seed from the OS RNG.
 ///     solver: `"7point"` (default; minimal solutions violating the oriented
@@ -245,7 +249,9 @@ pub fn find_fundamental_py(
 ///     ransac_threshold: inlier Sampson-distance threshold in pixels, inclusive
 ///         (default 1.0).
 ///     max_iterations: RANSAC iteration cap (default 2000).
-///     min_inliers: minimum inliers required for a valid fit (default 5).
+///     min_inliers: minimum inliers required for a valid fit (default 5, the
+///         minimal sample size for OpenCV parity; Rust `RansacParams::DEFAULT`
+///         uses 15).
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier 5-point sample, finite
@@ -322,7 +328,9 @@ pub fn find_essential_py(
 ///     ransac_threshold: inlier Sampson-distance threshold in normalized image
 ///         units, inclusive (default `0.001`).
 ///     max_iterations: RANSAC iteration cap (default 2000).
-///     min_inliers: minimum inliers required for a valid fit (default 5).
+///     min_inliers: minimum inliers required for a valid fit (default 5, the
+///         minimal sample size for OpenCV parity; Rust `RansacParams::DEFAULT`
+///         uses 15).
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier 5-point sample, finite

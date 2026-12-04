@@ -24,9 +24,10 @@
 //! (local optimization, repairs, final fits) never pass the verifier;
 //! schedules offer them through [`StageContext::consider_derived`], which
 //! scores them exhaustively and replaces the incumbent through
-//! [`Incumbent::consider`] under an explicit [`Ties`] rule, or install them
-//! unconditionally through [`StageContext::install_derived`]. Either way a
-//! returned model always comes with its own mask and score.
+//! [`Incumbent::consider`] under an explicit [`Ties`] rule, or through
+//! [`StageContext::consider_polish`], which installs a polished model only if
+//! it preserves or increases inlier support. Either way a returned model
+//! always comes with its own mask and score.
 //!
 //! Every public RANSAC entry point in `kornia-3d` (the generic driver,
 //! two-view F/E/H presets, and PnP presets) runs through this engine and
@@ -356,13 +357,20 @@ impl<P: Problem, Sc: Scorer<P>, T: Termination, R> StageContext<'_, P, Sc, T, R>
         accepted
     }
 
-    /// Score a derived candidate exhaustively and make it the incumbent
-    /// whatever its score, with its own mask.
-    pub(crate) fn install_derived(&mut self, model: &P::Model) {
+    /// Score a polished candidate exhaustively and install it (with its own
+    /// mask and score) only if it preserves or increases inlier support
+    /// relative to the current incumbent.
+    pub(crate) fn consider_polish(&mut self, model: &P::Model) -> bool {
+        let pre_support = self.best.score.support;
         let score = self.scorer.score_full(self.problem, model, self.ws);
-        self.best.install(model, score, &mut self.ws.mask);
-        self.termination.on_new_best(score.support, self.draws);
-        self.improved = true;
+        if score.support >= pre_support {
+            self.best.install(model, score, &mut self.ws.mask);
+            self.termination.on_new_best(score.support, self.draws);
+            self.improved = true;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -449,7 +457,7 @@ where
     }
 
     // Capture why the sampling loop stopped before post-sampling refinement
-    // can touch `termination` via `consider_derived` / `install_derived`.
+    // can touch `termination` via `consider_derived` / `consider_polish`.
     let reason = parts.termination.reason(draws);
 
     let mut stage = StageContext {
