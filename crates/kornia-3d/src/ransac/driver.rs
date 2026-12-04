@@ -113,6 +113,11 @@ where
 /// - **Polish:** [`Estimator::polish`] then refines the best model on its own
 ///   inliers, and a polished model replaces it only if it preserves or
 ///   increases inlier support (`support >= pre_polish_support`).
+/// - **No inliers:** a model without inliers is never accepted, from
+///   sampling, local optimization or the final refit, whatever score
+///   `consensus` gives it. If no hypothesis has an inlier, the result has
+///   `model: None`, an empty mask and score `f64::NEG_INFINITY`, and neither
+///   the final refit nor the polish runs.
 ///
 /// The returned mask and score are always those of the returned model.
 pub fn run_with_rng<E, C, S, R>(
@@ -152,7 +157,6 @@ where
     let schedule = GenericSchedule {
         lo_every: cfg.lo_every,
         accepted_since_lo: 0,
-        unchecked_accept: false,
         inlier_samples: Vec::with_capacity(n),
         models: Vec::with_capacity(MAX_MINIMAL_MODELS),
     };
@@ -326,8 +330,17 @@ impl<C: Consensus> ConsensusScorer<'_, C> {
     #[inline]
     fn consensus_score(&self, ws: &mut Workspace) -> Score<MaxScore> {
         let outcome = self.consensus.consensus(&ws.residuals, &mut ws.mask);
+        // A hypothesis without inliers is not a model, whatever score the
+        // consensus gives it. A NaN objective never beats the incumbent under
+        // either tie rule, so it cannot enter through sampling, local
+        // optimization or the final refit.
+        let objective = if outcome.inlier_count == 0 {
+            MaxScore(f64::NAN)
+        } else {
+            MaxScore(outcome.score)
+        };
         Score {
-            objective: MaxScore(outcome.score),
+            objective,
             support: outcome.inlier_count,
         }
     }
@@ -338,10 +351,6 @@ impl<C: Consensus> ConsensusScorer<'_, C> {
 struct GenericSchedule<S, M> {
     lo_every: u32,
     accepted_since_lo: u32,
-    /// Whether a raw candidate was accepted since local optimization last
-    /// found the incumbent without inliers. Until then the incumbent is
-    /// unchanged, so the mask need not be scanned again.
-    unchecked_accept: bool,
     /// Refit scratch: the incumbent's inlier samples and the refit models.
     inlier_samples: Vec<S>,
     models: Vec<M>,
@@ -357,13 +366,6 @@ impl<S: Copy, M> GenericSchedule<S, M> {
         Sc: Scorer<EstimatorProblem<'a, E>>,
         T: Termination,
     {
-        if !self.unchecked_accept {
-            return;
-        }
-        if !stage.best.inliers.iter().any(|&b| b) {
-            self.unchecked_accept = false;
-            return;
-        }
         self.accepted_since_lo = 0;
         if stage.problem.fit_nonminimal(
             &stage.best.inliers,
@@ -389,7 +391,6 @@ where
     #[inline]
     fn on_raw_accept(&mut self) {
         self.accepted_since_lo += 1;
-        self.unchecked_accept = true;
     }
 
     #[inline]
@@ -810,6 +811,131 @@ mod tests {
         assert!(result.inliers.is_empty());
         assert_eq!(result.score, f64::NEG_INFINITY);
         assert_eq!(result.termination_reason, TerminationReason::MaxIterations);
+    }
+
+    /// Every hypothesis fits but none has an inlier: the result has no model,
+    /// and the polish, which would have moved the model, never runs.
+    #[test]
+    fn hypotheses_without_inliers_return_no_model() {
+        struct NoInliers {
+            polish_calls: std::cell::Cell<usize>,
+        }
+
+        impl Estimator for NoInliers {
+            type Model = f64;
+            type Sample = f64;
+            const SAMPLE_SIZE: usize = 2;
+
+            fn fit(&self, _samples: &[f64], out: &mut Vec<f64>) {
+                out.push(0.0);
+            }
+
+            fn residual(&self, _model: &f64, _sample: &f64) -> f64 {
+                10.0
+            }
+
+            fn polish(&self, _model: &f64, _inliers: &[f64]) -> Option<f64> {
+                self.polish_calls.set(self.polish_calls.get() + 1);
+                Some(42.0)
+            }
+        }
+
+        let est = NoInliers {
+            polish_calls: Default::default(),
+        };
+        let samples = vec![0.0; 20];
+        let consensus = ThresholdConsensus { threshold: 1.0 };
+        let cfg = RansacConfig {
+            max_iterations: 50,
+            ..Default::default()
+        };
+        let mut sampler = UniformSampler::new(StdRng::seed_from_u64(5));
+        let result = run(&est, &consensus, &mut sampler, &samples, &cfg);
+        assert!(result.model.is_none());
+        assert!(result.inliers.is_empty());
+        assert_eq!(result.score, f64::NEG_INFINITY);
+        assert_eq!(result.num_iterations, 50);
+        assert_eq!(est.polish_calls.get(), 0);
+    }
+
+    /// A consensus whose score is not monotonic in the inlier count: inliers
+    /// within 0.25 (squared residual), score `-Σ residuals` over all samples.
+    struct NegativeResidualSum;
+
+    impl Consensus for NegativeResidualSum {
+        fn consensus(
+            &self,
+            residuals: &[f64],
+            inliers_out: &mut Vec<bool>,
+        ) -> crate::ransac::ConsensusOutcome {
+            inliers_out.clear();
+            inliers_out.extend(residuals.iter().map(|&r| r <= 0.25));
+            crate::ransac::ConsensusOutcome {
+                score: -residuals.iter().sum::<f64>(),
+                inlier_count: inliers_out.iter().filter(|&&b| b).count(),
+            }
+        }
+    }
+
+    /// One-dimensional model. Each sample proposes itself and, with
+    /// `propose_one`, also the model `1.0`; the refit returns `refit_to`. The
+    /// polish records the inliers it was handed and changes nothing.
+    struct ProposesOne {
+        propose_one: bool,
+        refit_to: Option<f64>,
+        polished_on: std::cell::RefCell<Option<Vec<f64>>>,
+    }
+
+    impl Estimator for ProposesOne {
+        type Model = f64;
+        type Sample = f64;
+        const SAMPLE_SIZE: usize = 1;
+
+        fn fit(&self, samples: &[f64], out: &mut Vec<f64>) {
+            out.push(samples[0]);
+            if self.propose_one {
+                out.push(1.0);
+            }
+        }
+
+        fn residual(&self, model: &f64, sample: &f64) -> f64 {
+            (sample - model) * (sample - model)
+        }
+
+        fn refit(&self, _inliers: &[f64], out: &mut Vec<f64>) {
+            out.extend(self.refit_to);
+        }
+
+        fn polish(&self, _model: &f64, inliers: &[f64]) -> Option<f64> {
+            self.polished_on.replace(Some(inliers.to_vec()));
+            None
+        }
+    }
+
+    /// On `[0, 0, 0, 2, 2]` the model `1.0` has no inliers but scores −5 under
+    /// [`NegativeResidualSum`], above the −8 of `0.0` and its three inliers.
+    /// It must not replace `0.0`, neither as a sampled candidate nor as the
+    /// final refit, and the polish must see `0.0`'s inliers.
+    #[test]
+    fn a_model_without_inliers_never_replaces_one_with_inliers() {
+        let samples = [0.0, 0.0, 0.0, 2.0, 2.0];
+        let cfg = RansacConfig {
+            max_iterations: 50,
+            confidence: 0.0,
+            ..Default::default()
+        };
+        for (propose_one, refit_to) in [(true, None), (false, Some(1.0))] {
+            let est = ProposesOne {
+                propose_one,
+                refit_to,
+                polished_on: Default::default(),
+            };
+            let mut sampler = UniformSampler::new(StdRng::seed_from_u64(1));
+            let result = run(&est, &NegativeResidualSum, &mut sampler, &samples, &cfg);
+            assert_eq!(result.model, Some(0.0), "propose_one {propose_one}");
+            assert_eq!(result.inliers, [true, true, true, false, false]);
+            assert_eq!(est.polished_on.take(), Some(vec![0.0, 0.0, 0.0]));
+        }
     }
 
     /// One-dimensional model through one sample, whose polish shifts the
