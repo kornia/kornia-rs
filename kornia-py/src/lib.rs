@@ -42,6 +42,7 @@ mod ransac;
 mod resize;
 mod segmentation;
 mod sift;
+mod tsdf;
 mod twoview;
 mod warp;
 
@@ -598,6 +599,9 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
         &k3d_mod
     )?)?;
     k3d_mod.add_function(wrap_pyfunction!(pgo::pose_graph_optimize_py, &k3d_mod)?)?;
+    k3d_mod.add_class::<tsdf::PyTsdfVolume>()?;
+    k3d_mod.add_class::<tsdf::PyTsdfSensor>()?;
+    k3d_mod.add_class::<tsdf::PySubmapTsdf>()?;
     m.add_submodule(&k3d_mod)?;
 
     // Apriltag submodule

@@ -17083,6 +17083,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "tsdf_replica"
+version = "0.2.0"
+dependencies = [
+ "argh",
+ "cudarc 0.19.10",
+ "kornia-3d",
+ "kornia-algebra",
+ "kornia-image",
+ "kornia-io",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
+name = "tsdf_submaps"
+version = "0.2.0"
+dependencies = [
+ "argh",
+ "kornia-3d",
+ "kornia-algebra",
+ "kornia-image",
+ "kornia-io",
+ "rayon",
+ "rerun",
+]
+
+[[package]]
 name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
