@@ -111,7 +111,7 @@ def test_default_calls_match_explicit_defaults():
     h_def, m_def = kr.k3d.find_homography(x1, x2, method=8)
     h_exp, m_exp = kr.k3d.find_homography(
         x1, x2, method=8, ransac_threshold=3.0, max_iterations=2000,
-        min_inliers=4, seed=0, confidence=0.999, refit=True,
+        min_inliers=4, seed=0, confidence=0.9999, refit=True,
     )
     np.testing.assert_array_equal(h_def, h_exp)
     np.testing.assert_array_equal(m_def, m_exp)
@@ -123,7 +123,7 @@ def test_default_calls_match_explicit_defaults():
     e_def, me_def = kr.k3d.find_essential(a, b, K_MAT)
     e_exp, me_exp = kr.k3d.find_essential(
         a, b, K_MAT, None, ransac_threshold=1.0, max_iterations=2000,
-        min_inliers=5, seed=0, confidence=0.999,
+        min_inliers=5, seed=0, confidence=0.9999,
     )
     np.testing.assert_array_equal(e_def, e_exp)
     np.testing.assert_array_equal(me_def, me_exp)
@@ -131,7 +131,7 @@ def test_default_calls_match_explicit_defaults():
     en_def, men_def = kr.k3d.find_essential_normalized(a_norm, b_norm)
     en_exp, men_exp = kr.k3d.find_essential_normalized(
         a_norm, b_norm, ransac_threshold=0.001, max_iterations=2000,
-        min_inliers=5, seed=0, confidence=0.999,
+        min_inliers=5, seed=0, confidence=0.9999,
     )
     np.testing.assert_array_equal(en_def, en_exp)
     np.testing.assert_array_equal(men_def, men_exp)
@@ -144,7 +144,7 @@ def test_default_calls_match_explicit_defaults():
     r_def, t_def, mp_def, c_def = kr.k3d.solve_pnp_ransac(world, img_px, K_MAT)
     r_exp, t_exp, mp_exp, c_exp = kr.k3d.solve_pnp_ransac(
         world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.EPnP, threshold=4.0,
-        max_iterations=1000, confidence=0.999, lo_every=0, seed=0,
+        max_iterations=1000, confidence=0.9999, lo_every=0, seed=0,
         use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, refit=True,
     )
     np.testing.assert_array_equal(r_def, r_exp)
@@ -155,7 +155,7 @@ def test_default_calls_match_explicit_defaults():
     rn_def, tn_def, mpn_def, cn_def = kr.k3d.solve_pnp_ransac_normalized(world, img_norm)
     rn_exp, tn_exp, mpn_exp, cn_exp = kr.k3d.solve_pnp_ransac_normalized(
         world, img_norm, method=kr.k3d.PnPSolverMethod.EPnP, threshold=0.01,
-        max_iterations=1000, confidence=0.999, lo_every=0, seed=0,
+        max_iterations=1000, confidence=0.9999, lo_every=0, seed=0,
         use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, refit=True,
     )
     np.testing.assert_array_equal(rn_def, rn_exp)
@@ -179,7 +179,7 @@ def test_canonical_signatures_expose_shared_defaults():
         "min_inliers": 8,
         "seed": 0,
         "solver": "7point",
-        "confidence": 0.999,
+        "confidence": 0.9999,
         "refit": False,
     }
     assert defaults(kr.k3d.find_homography) == {
@@ -188,7 +188,7 @@ def test_canonical_signatures_expose_shared_defaults():
         "max_iterations": 2000,
         "min_inliers": 4,
         "seed": 0,
-        "confidence": 0.999,
+        "confidence": 0.9999,
         "refit": True,
     }
     assert defaults(kr.k3d.find_essential) == {
@@ -197,20 +197,20 @@ def test_canonical_signatures_expose_shared_defaults():
         "max_iterations": 2000,
         "min_inliers": 5,
         "seed": 0,
-        "confidence": 0.999,
+        "confidence": 0.9999,
     }
     assert defaults(kr.k3d.find_essential_normalized) == {
         "ransac_threshold": 0.001,
         "max_iterations": 2000,
         "min_inliers": 5,
         "seed": 0,
-        "confidence": 0.999,
+        "confidence": 0.9999,
     }
     assert defaults(kr.k3d.solve_pnp_ransac) == {
         "method": ...,
         "threshold": 4.0,
         "max_iterations": 1000,
-        "confidence": 0.999,
+        "confidence": 0.9999,
         "lo_every": 0,
         "seed": 0,
         "use_sprt": False,
@@ -222,7 +222,7 @@ def test_canonical_signatures_expose_shared_defaults():
         "method": ...,
         "threshold": 0.01,
         "max_iterations": 1000,
-        "confidence": 0.999,
+        "confidence": 0.9999,
         "lo_every": 0,
         "seed": 0,
         "use_sprt": False,
@@ -230,3 +230,35 @@ def test_canonical_signatures_expose_shared_defaults():
         "sprt_delta": 0.01,
         "refit": True,
     }
+
+
+def test_inputs_may_be_strided_views_or_fortran_order():
+    # `matches[:, :2]` and `np.asfortranarray(K)` are copied like contiguous
+    # arrays by every k3d RANSAC entry point, with identical results.
+    a, b = _noisy_fundamental_scene()
+    matches = np.hstack([a, b])
+    x1, x2 = matches[:, :2], matches[:, 2:]
+    assert not x1.flags.c_contiguous and not x2.flags.c_contiguous
+    k_f = np.asfortranarray(K_MAT)
+    assert not k_f.flags.c_contiguous
+
+    for view, copy in [
+        (kr.k3d.find_fundamental(x1, x2), kr.k3d.find_fundamental(a, b)),
+        (kr.k3d.find_homography(x1, x2, method=8), kr.k3d.find_homography(a, b, method=8)),
+        (kr.k3d.find_essential(x1, x2, k_f), kr.k3d.find_essential(a, b, K_MAT)),
+    ]:
+        for got, want in zip(view, copy):
+            np.testing.assert_array_equal(got, want)
+
+    rng = np.random.default_rng(11)
+    world = rng.uniform([-1.0, -1.0, 3.0], [1.0, 1.0, 7.0], (40, 3))
+    img = world[:, :2] / world[:, 2:] * 800.0 + [320.0, 240.0]
+    packed = np.hstack([world, img])
+    world_v, img_v = packed[:, :3], packed[:, 3:]
+    assert not world_v.flags.c_contiguous and not img_v.flags.c_contiguous
+    got = kr.k3d.solve_pnp_ransac(world_v, img_v, k_f)
+    want = kr.k3d.solve_pnp_ransac(
+        np.ascontiguousarray(world), np.ascontiguousarray(img), K_MAT
+    )
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(g, w)

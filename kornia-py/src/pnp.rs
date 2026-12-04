@@ -6,16 +6,18 @@
 //! cap, optional SPRT, optional LO, and incumbent-based LM polish.
 
 use kornia_3d::pnp::{
-    solve_pnp_ransac, solve_pnp_ransac_normalized, EPnPParams, LMRefineParams, PnPMethod,
-    PnPRansacError, PnPRansacResult, RansacParams as PnpRansacParams,
+    solve_pnp_ransac, solve_pnp_ransac_normalized, PnPMethod, PnPRansacError, PnPRansacResult,
+    RansacParams as PnpRansacParams,
 };
 use kornia_3d::ransac::SPRTConfig;
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyUntypedArrayMethods, ToPyArray};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, ToPyArray};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::pyutils::{mask_to_py, require_aligned, require_valid_confidence, require_valid_sprt};
+use crate::pyutils::{
+    mask_to_py, read_rows, require_valid_confidence, require_valid_sprt, unpack_mat3,
+};
 
 /// Defines the underlying algebraic kernel used by the PnP RANSAC estimator.
 #[pyclass(eq, eq_int, from_py_object)]
@@ -37,85 +39,40 @@ impl PnPSolverMethod {
 
     fn to_pnp_method(self) -> PnPMethod {
         match self {
-            Self::EPnP => PnPMethod::EPnP(EPnPParams {
-                refine_lm: Some(LMRefineParams::default()),
-                ..Default::default()
-            }),
+            Self::EPnP => PnPMethod::EPnPDefault,
             Self::AP3P => PnPMethod::AP3PDefault,
         }
     }
 }
 
-/// Validate and copy `(N, 3)` world points and `(N, 2)` image points into
-/// kornia-algebra f32 slices.
+/// Validate and copy `(N, 3)` world points and `(N, 2)` image points
+/// (C-contiguous or aligned strided) into kornia-algebra f32 slices.
 fn unpack_pnp_points(
     world: &Bound<'_, PyArray2<f64>>,
     image: &Bound<'_, PyArray2<f64>>,
 ) -> PyResult<(Vec<Vec3AF32>, Vec<Vec2F32>)> {
-    let world_shape = world.shape();
-    let image_shape = image.shape();
-    if world_shape.len() != 2 || world_shape[1] != 3 {
-        return Err(PyValueError::new_err("world must be (N, 3) float64"));
-    }
-    if image_shape.len() != 2 || image_shape[1] != 2 {
-        return Err(PyValueError::new_err("image must be (N, 2) float64"));
-    }
-    if world_shape[0] != image_shape[0] {
+    let world_rows = read_rows::<3>(world, "world")?;
+    let image_rows = read_rows::<2>(image, "image")?;
+    if world_rows.len() != image_rows.len() {
         return Err(PyValueError::new_err(
             "world and image must have matching N",
         ));
     }
-    require_aligned(world, "world")?;
-    require_aligned(image, "image")?;
-    // SAFETY: read-only views copied into Vec below; element alignment was
-    // checked above and ndarray honours arbitrary strides.
-    let world_ro = unsafe { world.as_array() };
-    let image_ro = unsafe { image.as_array() };
-
-    let n = world_shape[0];
-    let mut world_pts = Vec::with_capacity(n);
-    let mut image_pts = Vec::with_capacity(n);
-    for i in 0..n {
-        world_pts.push(Vec3AF32::new(
-            world_ro[[i, 0]] as f32,
-            world_ro[[i, 1]] as f32,
-            world_ro[[i, 2]] as f32,
-        ));
-        image_pts.push(Vec2F32::new(
-            image_ro[[i, 0]] as f32,
-            image_ro[[i, 1]] as f32,
-        ));
-    }
+    let world_pts = world_rows
+        .iter()
+        .map(|&[x, y, z]| Vec3AF32::new(x as f32, y as f32, z as f32))
+        .collect();
+    let image_pts = image_rows
+        .iter()
+        .map(|&[u, v]| Vec2F32::new(u as f32, v as f32))
+        .collect();
     Ok((world_pts, image_pts))
 }
 
-/// Validate and copy a `(3, 3)` row-major float64 intrinsics matrix into a
-/// column-major `Mat3AF32`.
+/// Validate and copy a `(3, 3)` float64 intrinsics matrix into a `Mat3AF32`.
 fn unpack_k_f32(k: &Bound<'_, PyArray2<f64>>) -> PyResult<Mat3AF32> {
-    let k_shape = k.shape();
-    if k_shape.len() != 2 || k_shape[0] != 3 || k_shape[1] != 3 {
-        return Err(PyValueError::new_err("k must be (3, 3) float64"));
-    }
-    require_aligned(k, "k")?;
-    // SAFETY: read-only view; element alignment checked above.
-    let k_ro = unsafe { k.as_array() };
-    Ok(Mat3AF32::from_cols(
-        Vec3AF32::new(
-            k_ro[[0, 0]] as f32,
-            k_ro[[1, 0]] as f32,
-            k_ro[[2, 0]] as f32,
-        ),
-        Vec3AF32::new(
-            k_ro[[0, 1]] as f32,
-            k_ro[[1, 1]] as f32,
-            k_ro[[2, 1]] as f32,
-        ),
-        Vec3AF32::new(
-            k_ro[[0, 2]] as f32,
-            k_ro[[1, 2]] as f32,
-            k_ro[[2, 2]] as f32,
-        ),
-    ))
+    let cols = unpack_mat3(k)?.to_cols_array();
+    Ok(Mat3AF32::from_cols_array(&cols.map(|v| v as f32)))
 }
 
 /// Validate RANSAC options and construct [`PnpRansacParams`].
@@ -225,7 +182,7 @@ fn pack_pnp_result<'py>(
 ///     threshold: reprojection-error threshold in pixels, inclusive (default 4.0).
 ///     max_iterations: RANSAC iteration cap (default 1000).
 ///     confidence: target probability of an all-inlier sample, finite and
-///         strictly between 0 and 1 (default 0.999).
+///         strictly between 0 and 1 (default 0.9999).
 ///     lo_every: frequency of local optimization passes; 0 disables LO (default 0).
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
@@ -249,7 +206,7 @@ fn pack_pnp_result<'py>(
 ///         insufficient correspondences, or when RANSAC recovers no model.
 #[pyfunction(name = "solve_pnp_ransac")]
 #[pyo3(
-    text_signature = "(world, image, k, method=..., threshold=4.0, max_iterations=1000, confidence=0.999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True)"
+    text_signature = "(world, image, k, method=..., threshold=4.0, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True)"
 )]
 #[pyo3(signature = (
     world,
@@ -323,7 +280,7 @@ pub fn solve_pnp_ransac_py<'py>(
 ///         (default 0.01).
 ///     max_iterations: RANSAC iteration cap (default 1000).
 ///     confidence: target probability of an all-inlier sample, finite and
-///         strictly between 0 and 1 (default 0.999).
+///         strictly between 0 and 1 (default 0.9999).
 ///     lo_every: frequency of local optimization passes; 0 disables LO (default 0).
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
@@ -342,7 +299,7 @@ pub fn solve_pnp_ransac_py<'py>(
 ///         insufficient correspondences, or when RANSAC recovers no model.
 #[pyfunction(name = "solve_pnp_ransac_normalized")]
 #[pyo3(
-    text_signature = "(world, normalized_image, method=..., threshold=0.01, max_iterations=1000, confidence=0.999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True)"
+    text_signature = "(world, normalized_image, method=..., threshold=0.01, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True)"
 )]
 #[pyo3(signature = (
     world,

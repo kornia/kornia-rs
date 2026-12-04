@@ -106,7 +106,7 @@ def test_two_view_pose_recovers_mh01_ground_truth(mh01_matches):
 
     # Monocular frame-to-frame motion on the MH01 warehouse: general 3D
     # motion, not a planar scene — the epipolar branch (E or F) must win
-    # over the homography branch. Default config uses the 8-point fundamental
+    # over the homography branch. Default config uses the 7-point fundamental
     # solver so we expect "fundamental"; allow "essential" for callers that
     # pass `solver="essential_5pt"` explicitly.
     assert pose.model_type in ("essential", "fundamental"), (
@@ -180,7 +180,7 @@ def test_two_view_pose_rejects_bad_intrinsics():
 
 
 def test_estimator_default_matches_convenience_function(mh01_matches):
-    """`TwoViewEstimator(solver=Fundamental8ptSolver(seed=X), seed=X)` is the
+    """`TwoViewEstimator(solver=Fundamental7ptSolver(seed=X), seed=X)` is the
     same pipeline the convenience wrapper picks by default. The solver kwarg
     seeds the F-arm, the top-level `seed` kwarg seeds the H-arm — both must
     match `seed=X` on the convenience function for bit-equal results."""
@@ -188,7 +188,7 @@ def test_estimator_default_matches_convenience_function(mh01_matches):
 
     via_fn = K.k3d.two_view_estimate(pts1, pts2, K_MH01, seed=42)
     est = K.k3d.TwoViewEstimator(
-        solver=K.k3d.Fundamental8ptSolver(seed=42),
+        solver=K.k3d.Fundamental7ptSolver(seed=42),
         seed=42,
     )
     via_class = est.estimate(pts1, pts2, K_MH01)
@@ -245,7 +245,7 @@ def test_estimator_with_noop_refiner_skips_lm(mh01_matches):
 
 def test_estimator_rejects_bad_solver_type():
     """Passing a non-solver object as `solver` raises TypeError."""
-    with pytest.raises(TypeError, match="must be a Fundamental8ptSolver"):
+    with pytest.raises(TypeError, match="must be a Fundamental7ptSolver"):
         K.k3d.TwoViewEstimator(solver="fundamental_8pt")  # str, not a solver
 
     with pytest.raises(TypeError, match="LmRefiner or NoopRefiner"):
@@ -267,6 +267,9 @@ def test_solver_repr_round_trips():
     r = repr(s)
     assert "Fundamental8ptSolver" in r
     assert "max_iterations=1500" in r
+
+    f7 = K.k3d.Fundamental7ptSolver(max_iterations=900, seed=3)
+    assert repr(f7).startswith("Fundamental7ptSolver(max_iterations=900")
 
     e = K.k3d.EssentialNister5ptSolver(seed=99)
     assert "EssentialNister5pt" in repr(e)
@@ -325,6 +328,7 @@ def test_two_view_signatures_show_the_defaults():
                 if p.default is not inspect.Parameter.empty}
 
     solver = {"max_iterations": 2000, "threshold": 1.0, "min_inliers": 15, "seed": 0, "refit": False}
+    assert defaults(K.k3d.Fundamental7ptSolver) == solver
     assert defaults(K.k3d.Fundamental8ptSolver) == solver
     assert defaults(K.k3d.EssentialNister5ptSolver) == solver
     assert defaults(K.k3d.TwoViewEstimator) == {
@@ -335,5 +339,32 @@ def test_two_view_signatures_show_the_defaults():
     assert defaults(K.k3d.two_view_estimate) == {
         "k2": None, "ransac_threshold": 1.0, "max_iterations": 2000, "min_inliers_f": 15,
         "min_inliers_h": 15, "homography_inlier_ratio": 0.8, "min_parallax_deg": 1.0,
-        "seed": 0, "solver": "fundamental_8pt", "refine": "lm",
+        "seed": 0, "solver": "fundamental_7pt", "refine": "lm",
     }
+
+
+def test_default_epipolar_solver_is_the_seven_point_solver():
+    """`TwoViewEstimator()` and `two_view_estimate` run the seven-point F solver
+    by default: the same pose as passing it explicitly, on a non-planar scene."""
+    rng = np.random.default_rng(3)
+    world = rng.uniform([-2.0, -1.5, 4.0], [2.0, 1.5, 9.0], (150, 3))
+    a = np.deg2rad(4.0)
+    r = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    t = np.array([0.4, 0.05, 0.1])
+
+    def project(p):
+        uv = p[:, :2] / p[:, 2:] * np.array([K_MH01[0, 0], K_MH01[1, 1]]) + K_MH01[:2, 2]
+        return uv + rng.normal(scale=0.3, size=uv.shape)
+
+    pts1 = np.ascontiguousarray(project(world))
+    pts2 = np.ascontiguousarray(project(world @ r.T + t))
+    default = K.k3d.TwoViewEstimator().estimate(pts1, pts2, K_MH01)
+    explicit = K.k3d.TwoViewEstimator(solver=K.k3d.Fundamental7ptSolver()).estimate(
+        pts1, pts2, K_MH01
+    )
+    via_fn = K.k3d.two_view_estimate(pts1, pts2, K_MH01)
+    via_fn_explicit = K.k3d.two_view_estimate(pts1, pts2, K_MH01, solver="fundamental_7pt")
+    assert default.model_type == "fundamental"
+    for pose in (explicit, via_fn, via_fn_explicit):
+        np.testing.assert_array_equal(pose.rotation, default.rotation)
+        np.testing.assert_array_equal(pose.translation, default.translation)

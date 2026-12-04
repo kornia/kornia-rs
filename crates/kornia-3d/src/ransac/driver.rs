@@ -562,7 +562,7 @@ mod tests {
         let model = result.model.expect("model");
         let expected: Vec<bool> = samples
             .iter()
-            .map(|s| est.residual(&model, s) < threshold)
+            .map(|s| est.residual(&model, s) <= threshold)
             .collect();
         assert_eq!(result.inliers, expected);
         assert_eq!(result.score, result.inlier_count() as f64);

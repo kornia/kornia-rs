@@ -175,7 +175,7 @@ fn count_then_residual((count, residual): (usize, f64)) -> Score<CountThenResidu
 ///   (inclusive).
 /// - **Ranking:** more inliers wins, then the lower sum of inlier distances.
 /// - **Stopping:** after `max_iterations` draws, or once the adaptive bound
-///   for sampling without replacement reaches `confidence` (default 0.999).
+///   for sampling without replacement reaches `confidence` (default 0.9999).
 ///   A draw whose sample yields no consistent root still counts. Full support
 ///   stops after the current draw.
 /// - **Minimum support:** the winner must have `min_inliers` inliers before
@@ -228,7 +228,7 @@ pub fn ransac_fundamental(
 ///   (inclusive).
 /// - **Ranking:** more inliers wins, then the lower sum of inlier distances.
 /// - **Stopping:** after `max_iterations` draws, or once the adaptive bound
-///   for sampling without replacement reaches `confidence` (default 0.999).
+///   for sampling without replacement reaches `confidence` (default 0.9999).
 ///   A draw whose sample is degenerate still counts. Full support
 ///   stops after the current draw.
 /// - **Minimum support:** the winner must have `min_inliers` inliers before
@@ -478,7 +478,7 @@ where
 ///   `d ≤ threshold²` (inclusive).
 /// - **Ranking:** more inliers wins, then the lower sum of inlier distances.
 /// - **Stopping:** after `max_iterations` draws, or once the adaptive bound
-///   for sampling without replacement reaches `confidence` (default 0.999).
+///   for sampling without replacement reaches `confidence` (default 0.9999).
 ///   Full support stops after the current draw.
 /// - **Minimum support:** the winner must have `min_inliers` inliers.
 /// - **Refit:** none.
@@ -752,7 +752,7 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 /// - **Ranking:** more inliers wins, then the lower sum of inlier errors.
 /// - **Stopping:** after `max_iterations` draws, at full support, or once the
 ///   exact without-replacement adaptive bound reaches `params.confidence`
-///   (default `0.999`). Samples with three collinear points are rejected
+///   (default `0.9999`). Samples with three collinear points are rejected
 ///   before fitting and still count as draws. (Unlike the internal H arm of
 ///   [`super::TwoViewEstimator`], standalone `ransac_homography` does not
 ///   apply a 200-draw stagnation early exit.)

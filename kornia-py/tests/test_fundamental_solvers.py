@@ -57,7 +57,7 @@ def test_find_fundamental_defaults_to_ransac_7point():
     f_default, mask_default = kr.k3d.find_fundamental(a, b)
     f_explicit, mask_explicit = kr.k3d.find_fundamental(
         a, b, method=8, ransac_threshold=1.0, max_iterations=2000,
-        min_inliers=8, seed=0, solver="7point", confidence=0.999, refit=False,
+        min_inliers=8, seed=0, solver="7point", confidence=0.9999, refit=False,
     )
     np.testing.assert_array_equal(f_default, f_explicit)
     np.testing.assert_array_equal(mask_default, mask_explicit)

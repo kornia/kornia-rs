@@ -16,6 +16,7 @@
 // Fixed-size matrix loops read as the math they implement.
 #![allow(clippy::needless_range_loop)]
 
+use super::ops::{vec2_is_finite, vec3_is_finite};
 use super::{LMRefineParams, PnPError, PnPResult};
 use crate::ransac::{RobustKernel, RobustKernelKind};
 use kornia_algebra::{
@@ -306,21 +307,17 @@ pub fn refine_pose_lm_analytic(
     // As the generic solver: a non-finite input is the caller's data, not a
     // numerical failure of the solve. NaN would otherwise pass `cost` (where
     // `NaN <= 0.0` is false) and surface as a failed damped step.
-    let finite3 = |p: &Vec3AF32| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
-    if let Some(i) = points_world.iter().position(|p| !finite3(p)) {
+    if let Some(i) = points_world.iter().position(|&p| !vec3_is_finite(p)) {
         return Err(PnPError::InvalidInput(format!(
             "world point {i} is not finite"
         )));
     }
-    if let Some(i) = points_image
-        .iter()
-        .position(|p| !(p.x.is_finite() && p.y.is_finite()))
-    {
+    if let Some(i) = points_image.iter().position(|&p| !vec2_is_finite(p)) {
         return Err(PnPError::InvalidInput(format!(
             "image point {i} is not finite"
         )));
     }
-    if !(rotation.is_finite() && finite3(translation)) {
+    if !(rotation.is_finite() && vec3_is_finite(*translation)) {
         return Err(PnPError::InvalidInput(
             "the initial pose is not finite".to_string(),
         ));

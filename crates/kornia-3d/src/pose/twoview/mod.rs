@@ -8,7 +8,7 @@
 //! Correspondences (pixel space)
 //!     │
 //!     │   ── rayon::join ──────────────────────────────────────────────
-//!     ├─→ RANSAC + 8-point fundamental → F → enforce(σ,σ,0) → E (default)
+//!     ├─→ RANSAC + 7-point fundamental → F → enforce(σ,σ,0) → E (default)
 //!     │   (NEON Sampson scoring in pixel space; LO+ refit on inliers)
 //!     │   *or* 5-point Nistér → E (on-manifold by construction) if the
 //!     │   builder is given an [`EssentialNister5ptSolver`] (translation-
@@ -39,10 +39,14 @@
 //! ## Solver choice
 //!
 //! Three epipolar solvers ship with this crate; the builder picks one:
-//! - [`Fundamental7ptSolver`] — seven-point pixel-space hypotheses,
+//! - [`Fundamental7ptSolver`] (default) — seven-point pixel-space hypotheses,
 //!   scoring all real roots and refining with the eight-point solver. Returns
-//!   [`TwoViewModel::Fundamental`].
-//! - [`Fundamental8ptSolver`] (default) — the original eight-point sampling strategy.
+//!   [`TwoViewModel::Fundamental`]. A seven-match sample is all-inlier more
+//!   often than an eight-match one, so it needs fewer draws: on the 4950 St
+//!   Peter's Square pairs of the CVPR 2020 RANSAC tutorial (3 seeds) the
+//!   estimator reaches pose mAA@10° 0.451 in 0.87 ms (median), against 0.425
+//!   in 1.25 ms with the eight-point solver.
+//! - [`Fundamental8ptSolver`] — the original eight-point sampling strategy.
 //! - [`EssentialNister5ptSolver`] — stays on the E manifold by construction (no
 //!   σ-projection round-trip), preserving translation-direction accuracy at the
 //!   cost of a slower per-sample polynomial solve. Returns
@@ -51,7 +55,7 @@
 //! ```ignore
 //! use kornia_3d::pose::{TwoViewEstimator, EssentialNister5ptSolver};
 //!
-//! // Default — 8-point fundamental + LM refinement.
+//! // Default — 7-point fundamental + LM refinement.
 //! let est = TwoViewEstimator::default();
 //!
 //! // Translation-priority — opt into the 5-point essential solver.
@@ -168,7 +172,7 @@ pub struct RansacParams {
     /// `None` draws a random seed).
     pub random_seed: Option<u64>,
     /// Probability of sampling at least one all-inlier minimal set, finite
-    /// and strictly in `(0, 1)`. Default `0.999`.
+    /// and strictly in `(0, 1)`. Default `0.9999`.
     pub confidence: f64,
     /// If true, after the main RANSAC loop refit the model across all inliers
     /// (LO+ and DEGENSAC for fundamental; DLT for homography). The refit is
@@ -180,13 +184,13 @@ pub struct RansacParams {
 
 impl RansacParams {
     /// Pixel-space defaults: 2000 iterations, 1 px, 15 inliers, seed 0,
-    /// confidence 0.999, no refit.
+    /// confidence 0.9999, no refit.
     pub const DEFAULT: Self = Self {
         max_iterations: 2000,
         threshold: 1.0,
         min_inliers: 15,
         random_seed: Some(0),
-        confidence: 0.999,
+        confidence: 0.9999,
         refit: false,
     };
 
@@ -282,7 +286,8 @@ pub trait EpipolarSolver: Send + Sync {
 /// Eight-point fundamental matrix solver. Pixel-space normalization and
 /// σ-equalization on the F → E lift. Faster linear solve than the 5-point
 /// path; cleaner rotation; translation absorbs some noise from the
-/// `(σ, σ, 0)` clipping. Default solver in [`TwoViewEstimator::builder`].
+/// `(σ, σ, 0)` clipping. Opt in via [`TwoViewEstimatorBuilder::epipolar_solver`];
+/// the default is [`Fundamental7ptSolver`].
 #[derive(Clone, Debug, Default)]
 pub struct Fundamental8ptSolver {
     /// RANSAC parameters for the F-fit.
@@ -313,7 +318,7 @@ impl EpipolarSolver for Fundamental8ptSolver {
 
 /// Seven-point fundamental matrix strategy with eight-point inlier refinement.
 ///
-/// Opt in via [`TwoViewEstimatorBuilder::epipolar_solver`]. Hypotheses are fitted
+/// Default solver in [`TwoViewEstimator::builder`]. Hypotheses are fitted
 /// in pixel space, screened with the oriented epipolar constraint as in
 /// [`ransac_fundamental`], and the resulting fundamental matrix is lifted to
 /// the essential manifold using the supplied intrinsics.
@@ -577,7 +582,7 @@ impl TwoViewEstimator {
     /// when its inlier count exceeds this fraction of the epipolar one.
     pub const DEFAULT_HOMOGRAPHY_INLIER_RATIO: f64 = 0.8;
 
-    /// Start a builder with default settings: 8-point fundamental solver with
+    /// Start a builder with default settings: 7-point fundamental solver with
     /// [`RansacParams::DEFAULT`], homography arm with
     /// [`Self::DEFAULT_HOMOGRAPHY_RANSAC`], LM refinement with `[0.5, 0.25]`
     /// annealing, default triangulation parameters.
@@ -599,7 +604,7 @@ pub struct TwoViewEstimatorBuilder {
 impl Default for TwoViewEstimatorBuilder {
     fn default() -> Self {
         Self {
-            epipolar: Box::new(Fundamental8ptSolver::default()),
+            epipolar: Box::new(Fundamental7ptSolver::default()),
             homography_ransac: TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC,
             homography_inlier_ratio: TwoViewEstimator::DEFAULT_HOMOGRAPHY_INLIER_RATIO,
             triangulation: TriangulationConfig::default(),
@@ -768,8 +773,8 @@ impl TwoViewEstimator {
     /// 1. **Parallel epipolar + homography RANSAC** (`rayon::join`). Both
     ///    consume the same correspondences; runtime = max(F, H) instead of
     ///    sum. The epipolar arm runs whichever solver was registered on the
-    ///    builder ([`Fundamental8ptSolver`] by default, or
-    ///    [`EssentialNister5ptSolver`]).
+    ///    builder ([`Fundamental7ptSolver`] by default,
+    ///    [`Fundamental8ptSolver`] or [`EssentialNister5ptSolver`]).
     /// 2. **SIMD inner scorers**. Sampson and homography transfer error run
     ///    the crate's shared residual kernels (NEON on aarch64, AVX2+FMA on
     ///    x86_64) over SoA `x_x[]` / `x_y[]` arrays — Vec2F64s are flattened

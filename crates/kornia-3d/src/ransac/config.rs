@@ -70,7 +70,7 @@ impl Default for RansacConfig {
     fn default() -> Self {
         Self {
             max_iterations: 1000,
-            confidence: 0.999,
+            confidence: 0.9999,
             inlier_threshold: 1.0,
             lo_every: 0,
             sprt: None,

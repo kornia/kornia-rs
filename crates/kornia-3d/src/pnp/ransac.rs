@@ -1,9 +1,9 @@
 //! RANSAC-based robust wrapper for PnP solvers.
 
 use super::ap3p::solve_ap3p_multi;
-use super::ops::{intrinsics_as_vectors, project_sq_error};
+use super::ops::{intrinsics_as_vectors, project_sq_error, vec2_is_finite, vec3_is_finite};
 use super::refine::refine_pose_lm;
-use super::refine_analytic::refine_pose_lm_analytic;
+use super::refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
 use crate::ransac::engine::{
@@ -50,7 +50,7 @@ const UNDISTORT_CRITERIA: TermCriteria = TermCriteria {
 const DEFAULT_MAX_ITERATIONS: usize = 1000;
 const DEFAULT_THRESHOLD_PX: f64 = 4.0;
 const DEFAULT_THRESHOLD_NORMALIZED: f64 = 0.01;
-const DEFAULT_CONFIDENCE: f64 = 0.999;
+const DEFAULT_CONFIDENCE: f64 = 0.9999;
 
 /// Error type for the RANSAC-based PnP solver.
 ///
@@ -124,7 +124,7 @@ fn keep_better_of(
 ///
 /// Shared defaults for both Rust and Python: 1000 iterations, 4.0 px inclusive
 /// threshold (or 0.01 in normalized coordinates via [`Self::DEFAULT_NORMALIZED`]),
-/// 0.999 confidence, deterministic seed `Some(0)` (pass `None` for randomness),
+/// 0.9999 confidence, deterministic seed `Some(0)` (pass `None` for randomness),
 /// refinement on, no periodic LO (`lo_every = 0`), SPRT off.
 #[derive(Debug, Clone, Copy)]
 pub struct RansacParams {
@@ -143,8 +143,9 @@ pub struct RansacParams {
     /// Optional fixed seed for reproducible sampling (`Some(0)` by default;
     /// `None` draws a random seed).
     pub random_seed: Option<u64>,
-    /// Whether to run the final non-minimal EPnP refit and incumbent-based LM
-    /// polish over the consensus inliers. Set to `false` (together with the
+    /// Whether to refit the pose on the consensus inliers (linear EPnP, then
+    /// Levenberg–Marquardt from that pose) and, unless that refit was kept with
+    /// LM on an unchanged inlier set, polish the incumbent with LM. Set to `false` (together with the
     /// default `lo_every: 0`) to return the raw minimal-sample pose (e.g. when
     /// the caller owns downstream refinement). Does not disable periodic LO
     /// when `lo_every > 0`.
@@ -252,17 +253,17 @@ pub struct PnPRansacResult {
 ///   incumbent's inliers every `lo_every` accepted minimal hypotheses (strict
 ///   improvement only).
 /// - **Final refinement (`params.refit`):** When the consensus has at least 4
-///   inliers, runs a guarded non-minimal EPnP refit (kept only if it does not
-///   lose support, ties to the refit), followed by incumbent-based
-///   Levenberg–Marquardt polish (20 iterations, starting from the incumbent
-///   pose over its inliers, which also works on coplanar scenes and 4-point
-///   EPnP). Without distortion the polish is
-///   [`refine_pose_lm_analytic`](super::refine_pose_lm_analytic) (closed-form
-///   Jacobian, no allocation); with distortion it is
-///   [`refine_pose_lm`](super::refine_pose_lm), the solver that models it.
-///   The polished pose is rescored on all observations and installed
-///   only if it does not lose inlier support relative to the pre-polish
-///   incumbent; the returned [`PnPRansacResult::inliers`],
+///   inliers, refits the pose on them: linear EPnP on their undistorted
+///   pixels, then Levenberg–Marquardt from that pose over every raw inlier
+///   (skipped only when `base` is `PnPMethod::EPnP` with `refine_lm: None`).
+///   The refit is kept only if it does not lose support (ties go to the
+///   refit). When the refit is rejected, fails (EPnP on coplanar points), ran
+///   without LM, or changed the inlier set, LM then polishes the incumbent over its inliers
+///   (20 iterations). Without distortion both LM steps use
+///   [`refine_pose_lm_analytic`] (closed-form Jacobian, no allocation); with
+///   distortion they use [`refine_pose_lm`], which models it. The polished
+///   pose is rescored on all observations and installed only if it does not
+///   lose inlier support; the returned [`PnPRansacResult::inliers`],
 ///   [`PnPRansacResult::inlier_mask`], and `pose.reproj_rmse` always describe
 ///   the returned pose. For 3-point AP3P with fewer than 4 inliers, refinement
 ///   is skipped cleanly ([`Refinement::InsufficientInliers`]).
@@ -596,16 +597,6 @@ fn solve_pnp_ransac_impl(
     })
 }
 
-#[inline]
-fn vec3_is_finite(v: Vec3AF32) -> bool {
-    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
-}
-
-#[inline]
-fn vec2_is_finite(v: Vec2F32) -> bool {
-    v.x.is_finite() && v.y.is_finite()
-}
-
 /// Invert `distort_point_polynomial` for one pixel using
 /// [`undistort_normalized_point_iter`], returning the undistorted pixel
 /// coordinate or `None` if inversion fails to converge to a finite preimage.
@@ -772,6 +763,8 @@ struct RefitScratch {
     w_undist: Vec<Vec3AF32>,
     /// Valid undistorted inlier 2D points (used by linear pinhole EPnP when distorted).
     i_undist: Vec<Vec2F32>,
+    /// The incumbent's inlier mask before the final refit.
+    pre_refit_mask: Vec<bool>,
 }
 
 impl PnpProblem<'_> {
@@ -843,72 +836,81 @@ impl PnpProblem<'_> {
 
     /// Run a non-minimal EPnP refit over `mask` using reusable `scratch`
     /// buffers, returning `(pose, method_reported, ran_lm)`.
+    ///
+    /// The refit is linear EPnP on the inliers' undistorted pixels, then (unless
+    /// `base` is `PnPMethod::EPnP` with `refine_lm: None`) Levenberg–Marquardt
+    /// from that pose over every raw inlier. Starting LM from the all-inlier
+    /// linear pose rather than the minimal-sample pose reaches the better of the
+    /// two minima a planar target can have.
     fn run_nonminimal_refit(
         &self,
         mask: &[bool],
         scratch: &mut RefitScratch,
     ) -> (Result<PnPResult, PnPError>, PnPMethod, bool) {
-        let refit_method = if self.is_ap3p {
-            PnPMethod::EPnP(EPnPParams {
+        let refit_method = match self.base {
+            PnPMethod::EPnP(_) => self.base.clone(),
+            _ => PnPMethod::EPnP(EPnPParams {
                 refine_lm: Some(LMRefineParams::default()),
                 ..Default::default()
-            })
-        } else {
-            self.base.clone()
+            }),
         };
         self.collect_inliers_into(mask, scratch);
-        let refit_lm = match &refit_method {
-            PnPMethod::EPnP(p) => p.refine_lm.clone(),
-            _ => None,
+        let (linear_params, refit_lm) = match &refit_method {
+            PnPMethod::EPnP(p) => (
+                EPnPParams {
+                    refine_lm: None,
+                    ..p.clone()
+                },
+                p.refine_lm.clone(),
+            ),
+            _ => (EPnPParams::default(), None),
         };
         let ran_lm = refit_lm.is_some();
-        let refit_result = if self.image_undistorted.is_some() {
-            // Linear EPnP on validly undistorted inliers, then optional LM on
-            // all raw distorted inliers with the distortion model.
-            if scratch.w_undist.len() < REFIT_MIN_INLIERS {
-                Err(PnPError::InsufficientCorrespondences {
-                    required: REFIT_MIN_INLIERS,
-                    actual: scratch.w_undist.len(),
-                })
-            } else {
-                let linear_params = match &refit_method {
-                    PnPMethod::EPnP(p) => EPnPParams {
-                        refine_lm: None,
-                        ..p.clone()
-                    },
-                    _ => EPnPParams::default(),
-                };
-                solve_pnp(
-                    &scratch.w_undist,
-                    &scratch.i_undist,
-                    self.k,
-                    None,
-                    PnPMethod::EPnP(linear_params),
-                )
-                .and_then(|pose| {
-                    if let Some(ref lm_params) = refit_lm {
-                        refine_pose_lm(
-                            &scratch.w_all,
-                            &scratch.i_obs,
-                            self.k,
-                            &pose.rotation,
-                            &pose.translation,
-                            self.distortion,
-                            lm_params,
-                        )
-                    } else {
-                        Ok(pose)
-                    }
-                })
-            }
+        // Linear EPnP needs undistorted pixels: with a distortion model only the
+        // inliers whose up-front undistortion succeeded, otherwise every inlier.
+        let (linear_world, linear_image) = if self.image_undistorted.is_some() {
+            (&scratch.w_undist, &scratch.i_undist)
+        } else {
+            (&scratch.w_all, &scratch.i_obs)
+        };
+        let refit_result = if linear_world.len() < REFIT_MIN_INLIERS {
+            Err(PnPError::InsufficientCorrespondences {
+                required: REFIT_MIN_INLIERS,
+                actual: linear_world.len(),
+            })
         } else {
             solve_pnp(
-                &scratch.w_all,
-                &scratch.i_obs,
+                linear_world,
+                linear_image,
                 self.k,
                 None,
-                refit_method.clone(),
+                PnPMethod::EPnP(linear_params),
             )
+            .and_then(|pose| match &refit_lm {
+                None => Ok(pose),
+                // Pinhole: the closed-form-Jacobian solver, unless the requested
+                // robust kernel is one it does not implement.
+                Some(lm) if self.distortion.is_none() && refine_pose_lm_analytic_supports(lm) => {
+                    refine_pose_lm_analytic(
+                        &scratch.w_all,
+                        &scratch.i_obs,
+                        self.k,
+                        &pose.rotation,
+                        &pose.translation,
+                        lm,
+                        POLISH_MONOTONE,
+                    )
+                }
+                Some(lm) => refine_pose_lm(
+                    &scratch.w_all,
+                    &scratch.i_obs,
+                    self.k,
+                    &pose.rotation,
+                    &pose.translation,
+                    self.distortion,
+                    lm,
+                ),
+            })
         };
         (refit_result, refit_method, ran_lm)
     }
@@ -1114,7 +1116,7 @@ impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for Pn
         }
 
         // 1. Guarded non-minimal EPnP refit over all inliers (ties to the refit).
-        let pre_refit_mask = stage.best.inliers.clone();
+        self.scratch.pre_refit_mask.clone_from(&stage.best.inliers);
         let (refit, refit_method_reported, refit_ran_lm) = stage
             .problem
             .run_nonminimal_refit(&stage.best.inliers, &mut self.scratch);
@@ -1125,7 +1127,7 @@ impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for Pn
         // 2. Incumbent-based LM polish over the incumbent's own inliers.
         //    Skip only when the refit just ran LM on the exact same inlier set.
         let refit_applied = matches!(self.refinement, Refinement::Applied(_));
-        let mask_unchanged = refit_applied && stage.best.inliers == pre_refit_mask;
+        let mask_unchanged = refit_applied && stage.best.inliers == self.scratch.pre_refit_mask;
         if refit_applied && refit_ran_lm && mask_unchanged {
             return;
         }
@@ -2470,6 +2472,101 @@ mod tests {
         assert_eq!(support, n);
         assert_eq!(best.inliers, mask);
         assert_eq!(best.score.support, support);
+        let (dr, dt) = pose_deviation(&pose, &r, &t);
+        assert!(dr < 1e-3 && dt < 1e-3, "drift ({dr}, {dt})");
+    }
+
+    /// The distorted twin of `pnp_polish_runs_when_refit_rejected_and_preserves_support`:
+    /// with a distortion model the polish must run the distortion-aware LM
+    /// (the analytic solver has no distortion model) and still recover the
+    /// pose on coplanar points where the linear refit fails.
+    #[test]
+    fn pnp_polish_with_distortion_recovers_a_coplanar_pose() {
+        let (r, t) = pose_gt();
+        let mut world = Vec::with_capacity(20);
+        for iy in 0..4 {
+            for ix in 0..5 {
+                world.push(Vec3AF32::new(
+                    -0.25 + ix as f32 * 0.125,
+                    -0.20 + iy as f32 * 0.133,
+                    0.0,
+                ));
+            }
+        }
+        let undistorted = project_exact(&world, &r, &t);
+        let distortion = PolynomialDistortion {
+            k1: -0.35,
+            k2: 0.08,
+            k3: 0.0,
+            k4: 0.0,
+            k5: 0.0,
+            k6: 0.0,
+            p1: 0.002,
+            p2: -0.001,
+        };
+        let k = k_default();
+        let base = PnPMethod::EPnP(EPnPParams {
+            refine_lm: None,
+            ..Default::default()
+        });
+        let mut problem = pnp_problem(&world, &undistorted, &k, &base);
+        let image: Vec<Vec2F32> = undistorted
+            .iter()
+            .map(|uv| {
+                let (u, v) = distort_point_polynomial(
+                    f64::from(uv.x),
+                    f64::from(uv.y),
+                    &problem.cam_intr,
+                    &distortion,
+                );
+                Vec2F32::new(u as f32, v as f32)
+            })
+            .collect();
+        problem.image = &image;
+        problem.image_undistorted = Some(undistorted.clone());
+        problem.distortion = Some(&distortion);
+
+        let incumbent = shifted_pose_gt(0.0005);
+        let n = world.len();
+        let mut scorer = ReprojectionScorer {
+            threshold_sq: REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX,
+        };
+        let mut ws = Workspace::new(vec![false; n]);
+        let mut best = Incumbent::new(vec![false; n]);
+        let s_before = scorer.score_full(&problem, &incumbent, &mut ws);
+        assert_eq!(s_before.support, n);
+        assert!(best.consider(&incumbent, s_before, &mut ws.mask, Ties::Strict));
+
+        let mut termination = Draws(1);
+        let mut rng = engine::run_rng(Some(0));
+        let mut schedule = PnpSchedule {
+            refit: true,
+            lo_every: 0,
+            min_support: EPNP_MIN_SAMPLE_SIZE,
+            accepted_since_lo: 0,
+            best_updated_this_draw: false,
+            refinement: Refinement::Skipped,
+            scratch: RefitScratch::default(),
+        };
+        let mut stage = StageContext {
+            problem: &problem,
+            scorer: &mut scorer,
+            termination: &mut termination,
+            best: &mut best,
+            ws: &mut ws,
+            rng: &mut rng,
+            draws: 1,
+            improved: false,
+        };
+        schedule.final_fit(&mut stage);
+
+        assert!(
+            matches!(schedule.refinement, Refinement::Polished),
+            "expected Refinement::Polished, got {:?}",
+            schedule.refinement
+        );
+        let pose = best.model.expect("polished pose");
+        assert_eq!(best.score.support, n);
         let (dr, dt) = pose_deviation(&pose, &r, &t);
         assert!(dr < 1e-3 && dt < 1e-3, "drift ({dr}, {dt})");
     }

@@ -351,7 +351,7 @@ fn test_ransac_fundamental_invalid_input() {
 #[test]
 fn test_ransac_confidence_validation_and_defaults() {
     let (x1, x2, _, _, _) = synthetic_two_view(20, 0.0, 0);
-    assert_eq!(RansacParams::default().confidence, 0.999);
+    assert_eq!(RansacParams::default().confidence, 0.9999);
     assert_eq!(TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.confidence, 0.99);
 
     for confidence in [0.0, 1.0, f64::NAN, f64::INFINITY] {

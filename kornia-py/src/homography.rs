@@ -39,7 +39,7 @@ const METHOD_RANSAC: i32 = 8;
 ///     seed: RNG seed for deterministic RANSAC runs (default `0`). Pass `None`
 ///         to draw a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier minimal sample, finite
-///         and strictly in `(0, 1)` (RANSAC only; default 0.999).
+///         and strictly in `(0, 1)` (RANSAC only; default 0.9999).
 ///     refit: after sampling, re-fit H with DLT on the inliers and rescore
 ///         (RANSAC only; default `True`).
 ///
@@ -54,7 +54,7 @@ const METHOD_RANSAC: i32 = 8;
 ///         `ransac_threshold`, unknown `method`, or RANSAC failure.
 #[pyfunction(name = "find_homography")]
 #[pyo3(
-    text_signature = "(pts1, pts2, method=0, ransac_threshold=3.0, max_iterations=2000, min_inliers=4, seed=0, *, confidence=0.999, refit=True)"
+    text_signature = "(pts1, pts2, method=0, ransac_threshold=3.0, max_iterations=2000, min_inliers=4, seed=0, *, confidence=0.9999, refit=True)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -140,7 +140,7 @@ pub fn find_homography_py(
 ///         epipolar constraint are skipped) or `"8point"` for RANSAC;
 ///         `method=0` uses 8-point DLT.
 ///     confidence: target probability of an all-inlier minimal sample, finite
-///         and strictly in `(0, 1)` (RANSAC only; default 0.999).
+///         and strictly in `(0, 1)` (RANSAC only; default 0.9999).
 ///     refit: after sampling, refine the winner with LO+ threshold annealing
 ///         and DEGENSAC dominant-plane recovery (RANSAC only; ignored for
 ///         `method=0`). Default `False`.
@@ -162,7 +162,7 @@ pub fn find_homography_py(
 ///     ```
 #[pyfunction(name = "find_fundamental")]
 #[pyo3(
-    text_signature = "(pts1, pts2, method=8, ransac_threshold=1.0, max_iterations=2000, min_inliers=8, seed=0, *, solver='7point', confidence=0.999, refit=False)"
+    text_signature = "(pts1, pts2, method=8, ransac_threshold=1.0, max_iterations=2000, min_inliers=8, seed=0, *, solver='7point', confidence=0.9999, refit=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -255,7 +255,7 @@ pub fn find_fundamental_py(
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier 5-point sample, finite
-///         and strictly in `(0, 1)` (default 0.999).
+///         and strictly in `(0, 1)` (default 0.9999).
 ///
 /// Returns:
 ///     `(E, inlier_mask)` where `E` is `(3, 3)` float64 and `inlier_mask` is
@@ -266,7 +266,7 @@ pub fn find_fundamental_py(
 ///         or `ransac_threshold`, insufficient points, or RANSAC failure.
 #[pyfunction(name = "find_essential")]
 #[pyo3(
-    text_signature = "(pts1, pts2, k1, k2=None, *, ransac_threshold=1.0, max_iterations=2000, min_inliers=5, seed=0, confidence=0.999)"
+    text_signature = "(pts1, pts2, k1, k2=None, *, ransac_threshold=1.0, max_iterations=2000, min_inliers=5, seed=0, confidence=0.9999)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -334,7 +334,7 @@ pub fn find_essential_py(
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier 5-point sample, finite
-///         and strictly in `(0, 1)` (default 0.999).
+///         and strictly in `(0, 1)` (default 0.9999).
 ///
 /// Returns:
 ///     `(E, inlier_mask)` where `E` is `(3, 3)` float64 and `inlier_mask` is
@@ -345,7 +345,7 @@ pub fn find_essential_py(
 ///         or `ransac_threshold`, insufficient points, or RANSAC failure.
 #[pyfunction(name = "find_essential_normalized")]
 #[pyo3(
-    text_signature = "(pts1, pts2, *, ransac_threshold=0.001, max_iterations=2000, min_inliers=5, seed=0, confidence=0.999)"
+    text_signature = "(pts1, pts2, *, ransac_threshold=0.001, max_iterations=2000, min_inliers=5, seed=0, confidence=0.9999)"
 )]
 #[pyo3(signature = (
     pts1,

@@ -3,7 +3,8 @@
 //! Two surfaces are exposed on `kornia_rs.k3d`:
 //!
 //! 1. The [`PyTwoViewEstimator`] pyclass + plug-in solver/refiner pyclasses
-//!    ([`PyFundamental8ptSolver`], [`PyEssentialNister5ptSolver`],
+//!    ([`PyFundamental7ptSolver`], [`PyFundamental8ptSolver`],
+//!    [`PyEssentialNister5ptSolver`],
 //!    [`PyLmRefiner`], [`PyNoopRefiner`]) that mirror the Rust trait/builder
 //!    API — for callers that want to swap epipolar solvers or refinement
 //!    strategies without restringifying.
@@ -23,8 +24,8 @@ use numpy::{PyArray, PyArray1, PyArray2, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
 use kornia_3d::pose::{
-    EssentialNister5ptSolver, Fundamental8ptSolver, LmPoseConfig, LmRefiner, NoopRefiner,
-    RansacParams, TriangulationConfig, TwoViewEstimator, TwoViewModel, TwoViewResult,
+    EssentialNister5ptSolver, Fundamental7ptSolver, Fundamental8ptSolver, LmPoseConfig, LmRefiner,
+    NoopRefiner, RansacParams, TriangulationConfig, TwoViewEstimator, TwoViewModel, TwoViewResult,
 };
 use kornia_algebra::{Mat3F64, Vec2F64};
 
@@ -159,9 +160,74 @@ fn result_to_py(py: Python<'_>, result: TwoViewResult) -> PyTwoViewPose {
 
 // --- solver pyclasses -----------------------------------------------------
 
+/// Seven-point fundamental solver — every real root of a seven-match sample
+/// that passes the oriented epipolar constraint is scored, the inliers are
+/// refit with the eight-point solver, and F is lifted to E. Default in
+/// [`PyTwoViewEstimator`] and `two_view_estimate`.
+///
+/// A seven-match sample is all-inlier more often than an eight-match one, so
+/// it needs fewer draws: on the 4950 St Peter's Square pairs of the CVPR 2020
+/// RANSAC tutorial (3 seeds), `TwoViewEstimator` reaches pose mAA@10° 0.451 in
+/// 0.87 ms (median) with it, against 0.425 in 1.25 ms with
+/// [`PyFundamental8ptSolver`].
+///
+/// Args mirror [`PyFundamental8ptSolver`].
+#[pyclass(name = "Fundamental7ptSolver", module = "kornia_rs.k3d", frozen)]
+#[derive(Clone)]
+pub struct PyFundamental7ptSolver {
+    inner: Fundamental7ptSolver,
+}
+
+#[pymethods]
+impl PyFundamental7ptSolver {
+    #[new]
+    #[pyo3(
+        text_signature = "(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=False)"
+    )]
+    #[pyo3(signature = (
+        max_iterations = RansacParams::DEFAULT.max_iterations,
+        threshold = RansacParams::DEFAULT.threshold,
+        min_inliers = RansacParams::DEFAULT.min_inliers,
+        seed = RansacParams::DEFAULT.random_seed,
+        refit = RansacParams::DEFAULT.refit,
+    ))]
+    fn new(
+        max_iterations: usize,
+        threshold: f64,
+        min_inliers: usize,
+        seed: Option<u64>,
+        refit: bool,
+    ) -> Self {
+        Self {
+            inner: Fundamental7ptSolver {
+                ransac: RansacParams {
+                    max_iterations,
+                    threshold,
+                    min_inliers,
+                    random_seed: seed,
+                    refit,
+                    ..RansacParams::DEFAULT
+                },
+            },
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Fundamental7ptSolver(max_iterations={}, threshold={}, min_inliers={}, seed={:?}, refit={})",
+            self.inner.ransac.max_iterations,
+            self.inner.ransac.threshold,
+            self.inner.ransac.min_inliers,
+            self.inner.ransac.random_seed,
+            self.inner.ransac.refit,
+        )
+    }
+}
+
 /// Eight-point fundamental solver — F via DLT, σ-equalized lift to E. Faster
-/// than the 5-point path; cleaner rotation. Default in
-/// [`PyTwoViewEstimator`].
+/// than the 5-point path; cleaner rotation. The default in
+/// [`PyTwoViewEstimator`] is [`PyFundamental7ptSolver`], which needs fewer
+/// draws.
 ///
 /// **Accuracy tradeoff vs [`EssentialNister5ptSolver`]** (EuRoC MH_01,
 /// median over 20 RANSAC seeds):
@@ -412,8 +478,8 @@ impl PyNoopRefiner {
 /// + refiner, then reuse `estimate(...)` across many image pairs.
 ///
 /// Args:
-///     solver: epipolar solver instance — [`PyFundamental8ptSolver`] (default)
-///         or [`PyEssentialNister5ptSolver`].
+///     solver: epipolar solver instance — [`PyFundamental7ptSolver`] (default),
+///         [`PyFundamental8ptSolver`] or [`PyEssentialNister5ptSolver`].
 ///     refiner: post-cheirality refiner — [`PyLmRefiner`] (default) or
 ///         [`PyNoopRefiner`].
 ///     homography_max_iterations: H-arm RANSAC iteration cap. Default 2000.
@@ -426,8 +492,8 @@ impl PyNoopRefiner {
 ///     seed: RNG seed for the **homography RANSAC arm only**. Default 0;
 ///         `None` draws a random one. The epipolar
 ///         RANSAC seed lives on the solver itself
-///         (`Fundamental8ptSolver(seed=...)` or
-///         `EssentialNister5ptSolver(seed=...)`); pass both to make the whole
+///         (`Fundamental7ptSolver(seed=...)`, `Fundamental8ptSolver(seed=...)`
+///         or `EssentialNister5ptSolver(seed=...)`); pass both to make the whole
 ///         pipeline deterministic.
 #[pyclass(name = "TwoViewEstimator", module = "kornia_rs.k3d", frozen)]
 pub struct PyTwoViewEstimator {
@@ -479,16 +545,18 @@ impl PyTwoViewEstimator {
             .homography_inlier_ratio(homography_inlier_ratio)
             .triangulation(triangulation);
 
-        // Try-extract the solver pyclass; default Fundamental8pt is already on
-        // the builder so `None` is a no-op.
+        // Try-extract the solver pyclass; the default Fundamental7pt is already
+        // on the builder so `None` is a no-op.
         if let Some(s) = solver {
-            if let Ok(f) = s.extract::<PyRef<PyFundamental8ptSolver>>() {
+            if let Ok(f) = s.extract::<PyRef<PyFundamental7ptSolver>>() {
+                builder = builder.epipolar_solver(f.inner.clone());
+            } else if let Ok(f) = s.extract::<PyRef<PyFundamental8ptSolver>>() {
                 builder = builder.epipolar_solver(f.inner.clone());
             } else if let Ok(e) = s.extract::<PyRef<PyEssentialNister5ptSolver>>() {
                 builder = builder.epipolar_solver(e.inner.clone());
             } else {
                 return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                    "solver must be a Fundamental8ptSolver or EssentialNister5ptSolver instance",
+                    "solver must be a Fundamental7ptSolver, Fundamental8ptSolver or EssentialNister5ptSolver instance",
                 ));
             }
         }
@@ -560,9 +628,9 @@ impl PyTwoViewEstimator {
 ///         `H_inliers > homography_inlier_ratio * F_inliers`. Default 0.8.
 ///     min_parallax_deg: minimum parallax for triangulation. Default 1.0.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
-///     solver: epipolar solver — `"fundamental_8pt"` (default; faster pose,
-///         cleaner rotation) or `"essential_5pt"` (on-manifold;
-///         translation-direction priority).
+///     solver: epipolar solver — `"fundamental_7pt"` (default; fewest draws),
+///         `"fundamental_8pt"` (eight-point sampling) or `"essential_5pt"`
+///         (on-manifold; translation-direction priority).
 ///     refine: post-cheirality refinement — `"lm"` (default; LM on Σ Sampson²
 ///         with `[0.5, 0.25]` annealing) or `"none"` (skip refinement).
 ///
@@ -573,7 +641,7 @@ impl PyTwoViewEstimator {
 /// Raises ValueError on bad shapes, unknown `solver`/`refine` value, or RANSAC failure.
 #[pyfunction(name = "two_view_estimate")]
 #[pyo3(
-    text_signature = "(pts1, pts2, k1, k2=None, ransac_threshold=1.0, max_iterations=2000, min_inliers_f=15, min_inliers_h=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0, solver='fundamental_8pt', refine='lm')"
+    text_signature = "(pts1, pts2, k1, k2=None, ransac_threshold=1.0, max_iterations=2000, min_inliers_f=15, min_inliers_h=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0, solver='fundamental_7pt', refine='lm')"
 )]
 #[pyo3(signature = (
     pts1,
@@ -587,7 +655,7 @@ impl PyTwoViewEstimator {
     homography_inlier_ratio=TwoViewEstimator::DEFAULT_HOMOGRAPHY_INLIER_RATIO,
     min_parallax_deg=TriangulationConfig::default().min_parallax_deg,
     seed=RansacParams::DEFAULT.random_seed,
-    solver="fundamental_8pt",
+    solver="fundamental_7pt",
     refine="lm",
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -635,11 +703,12 @@ pub fn two_view_estimate_py(
         .triangulation(triangulation);
 
     builder = match solver {
+        "fundamental_7pt" => builder.epipolar_solver(Fundamental7ptSolver { ransac: ransac_f }),
         "fundamental_8pt" => builder.epipolar_solver(Fundamental8ptSolver { ransac: ransac_f }),
         "essential_5pt" => builder.epipolar_solver(EssentialNister5ptSolver { ransac: ransac_f }),
         other => {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "unknown solver '{other}': expected 'fundamental_8pt' or 'essential_5pt'"
+                "unknown solver '{other}': expected 'fundamental_7pt', 'fundamental_8pt' or 'essential_5pt'"
             )))
         }
     };

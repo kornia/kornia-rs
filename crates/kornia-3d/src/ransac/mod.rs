@@ -115,7 +115,7 @@ pub trait Consensus {
     /// references after the call.
     fn consensus(&self, residuals: &[f64], inliers_out: &mut Vec<bool>) -> ConsensusOutcome;
 
-    /// Return the strict hard threshold when this consensus is plain RANSAC.
+    /// Return the hard threshold when this consensus is plain RANSAC.
     ///
     /// [`ThresholdConsensus`] exposes its threshold so SPRT verification uses
     /// the exact same cutoff as consensus scoring.
@@ -157,8 +157,9 @@ pub trait Sampler {
 
 /// Hard-threshold consensus — classic RANSAC.
 ///
-/// Inlier iff `residual <= threshold` (inclusive, like every RANSAC preset in
-/// this crate); score = inlier count. The threshold is in the same units the
+/// Inlier iff the residual is finite and `residual <= threshold` (inclusive,
+/// like every RANSAC preset in this crate, and the same test SPRT applies);
+/// score = inlier count. The threshold is in the same units the
 /// [`Estimator::residual`] returns.
 #[derive(Debug, Clone, Copy)]
 pub struct ThresholdConsensus {
@@ -172,7 +173,7 @@ impl Consensus for ThresholdConsensus {
         inliers_out.reserve(residuals.len());
         let mut count = 0usize;
         for &r in residuals {
-            let is_in = r <= self.threshold;
+            let is_in = r.is_finite() && r <= self.threshold;
             inliers_out.push(is_in);
             count += is_in as usize;
         }
@@ -309,5 +310,16 @@ mod tests {
         assert_eq!(mask, [true, true, false]);
         assert_eq!(out.inlier_count, 2);
         assert_eq!(out.score, 2.0);
+    }
+
+    #[test]
+    fn threshold_consensus_never_counts_a_non_finite_residual() {
+        let residuals = [f64::NEG_INFINITY, f64::INFINITY, f64::NAN, 0.0];
+        for threshold in [1.0, f64::INFINITY] {
+            let mut mask = Vec::new();
+            let out = ThresholdConsensus { threshold }.consensus(&residuals, &mut mask);
+            assert_eq!(mask, [false, false, false, true], "threshold {threshold}");
+            assert_eq!(out.inlier_count, 1);
+        }
     }
 }

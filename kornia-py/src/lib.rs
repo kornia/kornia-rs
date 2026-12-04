@@ -578,6 +578,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     k3d_mod.add_class::<PyICPConvergenceCriteria>()?;
     k3d_mod.add_class::<PyICPResult>()?;
     k3d_mod.add_class::<twoview::PyTwoViewPose>()?;
+    k3d_mod.add_class::<twoview::PyFundamental7ptSolver>()?;
     k3d_mod.add_class::<twoview::PyFundamental8ptSolver>()?;
     k3d_mod.add_class::<twoview::PyEssentialNister5ptSolver>()?;
     k3d_mod.add_class::<twoview::PyLmRefiner>()?;
