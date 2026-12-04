@@ -1467,6 +1467,44 @@ fn test_lm_pose_refine_synthetic_perfect() {
     );
 }
 
+#[test]
+fn test_lm_pose_refine_skips_nan_scale_for_active_kernel() {
+    use crate::ransac::RobustKernelKind;
+
+    let (x1, x2, r_gt, t_gt, k) = synthetic_two_view(60, 0.0, 7);
+    let (r0, t0) = perturb_pose(r_gt, t_gt, 1.0, 5.0);
+    let refine = |cfg| refine_pose_lm(r0, t0, &x1, &x2, &k, &k, &cfg);
+
+    let least_squares = refine(LmPoseConfig::default());
+    assert_ne!(least_squares, (r0, t0));
+    for robust in [
+        RobustKernelKind::Huber,
+        RobustKernelKind::Cauchy,
+        RobustKernelKind::Tukey,
+    ] {
+        let cfg = LmPoseConfig {
+            robust,
+            robust_scale_sq: f64::NAN,
+            ..LmPoseConfig::default()
+        };
+        assert_eq!(refine(cfg), (r0, t0));
+        assert_eq!(
+            refine(LmPoseConfig {
+                robust_scale_sq: f64::INFINITY,
+                ..cfg
+            }),
+            least_squares
+        );
+    }
+    assert_eq!(
+        refine(LmPoseConfig {
+            robust_scale_sq: f64::NAN,
+            ..LmPoseConfig::default()
+        }),
+        least_squares
+    );
+}
+
 /// Noisy synthetic setup: LM must strictly reduce the Sampson cost and
 /// never regress the rotation / translation error.
 #[test]
