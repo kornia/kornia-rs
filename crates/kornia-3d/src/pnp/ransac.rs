@@ -27,8 +27,9 @@ use thiserror::Error;
 /// Exact minimal sample size for AP3P.
 const AP3P_SAMPLE_SIZE: usize = 3;
 /// Minimal sample size for EPnP. Against 5-point samples under the same
-/// defaults it recovers as many or more poses (15%–90% inliers and planar
-/// scenes) with fewer draws, since an all-inlier sample is likelier.
+/// defaults it recovers as many or more synthetic poses (15%–90% inliers and
+/// planar scenes) in as many or fewer draws, since an all-inlier sample is
+/// likelier, and on real data stays within 0.006 recall for 13–33% less time.
 const EPNP_MIN_SAMPLE_SIZE: usize = 4;
 /// Fewest inliers required for non-minimal EPnP refit and 6-DOF LM polish.
 const REFIT_MIN_INLIERS: usize = 4;
@@ -536,7 +537,7 @@ fn solve_pnp_ransac_impl(
     let mut ws = Workspace::new(vec![false; n]);
     let (draws, termination_reason, refinement) = match params.sprt.filter(SPRTConfig::is_valid) {
         Some(sprt) => {
-            let verifier = SprtVerifier::<true>::new(sprt, threshold_sq, n, sample_size, 0);
+            let verifier = SprtVerifier::new(sprt, threshold_sq, n, sample_size, 0);
             let mut parts = parts.with_verifier(verifier);
             let (draws, reason) =
                 engine::run(&mut problem, &mut parts, &mut best, &mut ws, &mut rng);
@@ -1622,6 +1623,44 @@ mod tests {
         Ok(())
     }
 
+    /// `EPnPDefault` refits like AP3P: linear EPnP on the inliers, then LM from
+    /// that pose. The applied refit reports an EPnP method with `refine_lm`
+    /// set, and its pose carries LM's iteration count.
+    #[test]
+    fn epnp_default_refit_runs_lm_from_the_linear_pose() -> Result<(), PnPRansacError> {
+        let (r_gt, t_gt) = pose_gt();
+        let (world, mut image) = refit_scene(&[]);
+        for (i, uv) in image.iter_mut().enumerate() {
+            let jitter = 0.4 * (((i * 7) % 11) as f32 / 10.0 - 0.5);
+            *uv = Vec2F32::new(uv.x + jitter, uv.y - jitter);
+        }
+        let k = k_default();
+        let res = solve_pnp_ransac(
+            &world,
+            &image,
+            &k,
+            None,
+            PnPMethod::EPnPDefault,
+            &RansacParams::DEFAULT,
+        )?;
+        assert!(
+            matches!(
+                res.refinement,
+                Refinement::Applied(PnPMethod::EPnP(EPnPParams {
+                    refine_lm: Some(_),
+                    ..
+                }))
+            ),
+            "expected an EPnP + LM refit, got {:?}",
+            res.refinement
+        );
+        assert!(res.pose.num_iterations.is_some(), "LM did not run");
+        assert_eq!(res.inliers.len(), world.len());
+        let (dr, dt) = pose_deviation(&res.pose, &r_gt, &t_gt);
+        assert!(dr < 1e-2 && dt < 1e-2, "deviation ({dr}, {dt})");
+        Ok(())
+    }
+
     #[test]
     fn an_epnp_refit_on_exact_points_is_applied() -> Result<(), PnPRansacError> {
         let (r_gt, t_gt) = pose_gt();
@@ -2204,7 +2243,7 @@ mod tests {
         let sprt = SPRTConfig::new(0.5, 0.01);
         let mut parts = Components {
             sampler: UniformDraw,
-            verifier: SprtVerifier::<true>::new(sprt, 64.0, n, AP3P_SAMPLE_SIZE, 0),
+            verifier: SprtVerifier::new(sprt, 64.0, n, AP3P_SAMPLE_SIZE, 0),
             scorer: CheckedReuse {
                 scorer: ReprojectionScorer { threshold_sq: 64.0 },
                 reused: 0,

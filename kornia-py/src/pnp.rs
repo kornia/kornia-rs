@@ -191,8 +191,10 @@ fn pack_pnp_result<'py>(
 ///     sprt_epsilon: expected inlier ratio passed to SPRT when `use_sprt=True`
 ///         (default 0.5).
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
-///     refit: run final non-minimal EPnP refit and incumbent LM polish after
-///         sampling (default `True`).
+///     refit: after sampling, refit the pose on the inliers (linear EPnP,
+///         then Levenberg-Marquardt from that pose) and, unless that refit was
+///         kept with LM on an unchanged inlier set, polish the incumbent with
+///         LM, keeping a polish only if it loses no inliers (default `True`).
 ///
 /// Returns:
 ///     `(R, t, inlier_mask, inlier_count)` where:
@@ -287,8 +289,10 @@ pub fn solve_pnp_ransac_py<'py>(
 ///     use_sprt: enable Wald's SPRT (default `False`).
 ///     sprt_epsilon: expected inlier ratio for SPRT (default 0.5).
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
-///     refit: run final non-minimal EPnP refit and incumbent LM polish after
-///         sampling (default `True`).
+///     refit: after sampling, refit the pose on the inliers (linear EPnP,
+///         then Levenberg-Marquardt from that pose) and, unless that refit was
+///         kept with LM on an unchanged inlier set, polish the incumbent with
+///         LM, keeping a polish only if it loses no inliers (default `True`).
 ///
 /// Returns:
 ///     `(R, t, inlier_mask, inlier_count)` with the same shapes as

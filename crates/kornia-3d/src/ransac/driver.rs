@@ -172,7 +172,7 @@ where
             // Prefer the consensus strategy's own threshold so SPRT and
             // scoring cannot disagree when a caller sets only `ThresholdConsensus`.
             let sprt_threshold = consensus.threshold().unwrap_or(cfg.inlier_threshold);
-            let verifier = SprtVerifier::<true>::new(sprt, sprt_threshold, n, E::SAMPLE_SIZE, 1);
+            let verifier = SprtVerifier::new(sprt, sprt_threshold, n, E::SAMPLE_SIZE, 1);
             let mut parts = parts.with_verifier(verifier);
             engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng)
         }

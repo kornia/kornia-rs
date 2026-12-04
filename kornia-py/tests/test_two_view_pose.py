@@ -268,8 +268,10 @@ def test_solver_repr_round_trips():
     assert "Fundamental8ptSolver" in r
     assert "max_iterations=1500" in r
 
-    f7 = K.k3d.Fundamental7ptSolver(max_iterations=900, seed=3)
-    assert repr(f7).startswith("Fundamental7ptSolver(max_iterations=900")
+    f7 = K.k3d.Fundamental7ptSolver(max_iterations=900, seed=None, refit=True)
+    assert repr(f7) == (
+        "Fundamental7ptSolver(max_iterations=900, threshold=1.0, min_inliers=15, seed=None, refit=True)"
+    )
 
     e = K.k3d.EssentialNister5ptSolver(seed=99)
     assert "EssentialNister5pt" in repr(e)
@@ -315,7 +317,7 @@ def test_two_view_defaults_are_the_rust_defaults():
         assert pose.model_type == "homography"
         np.testing.assert_array_equal(pose.model, h_refit)
     assert repr(K.k3d.Fundamental8ptSolver()) == (
-        "Fundamental8ptSolver(max_iterations=2000, threshold=1, min_inliers=15, seed=Some(0), refit=false)"
+        "Fundamental8ptSolver(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=False)"
     )
 
 

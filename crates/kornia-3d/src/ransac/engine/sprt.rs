@@ -35,7 +35,7 @@ const RESHUFFLE_PERIOD: usize = 16;
 /// the true inlier ratio therefore rejects good models (at the default
 /// prior, capped at 0.3, once that ratio is below about 15 %); a lower prior
 /// avoids it.
-pub(crate) struct SprtVerifier<const INCLUSIVE: bool> {
+pub(crate) struct SprtVerifier {
     config: SPRTConfig,
     threshold: f64,
     sample_size: usize,
@@ -53,9 +53,10 @@ pub(crate) struct SprtVerifier<const INCLUSIVE: bool> {
     reject_above: f64,
 }
 
-impl<const INCLUSIVE: bool> SprtVerifier<INCLUSIVE> {
-    /// Verify candidates against `config` with an inclusive (`<=`) or strict
-    /// (`<`) residual test matching the active scorer.
+impl SprtVerifier {
+    /// Verify candidates against `config` with the inclusive residual test
+    /// every scorer in this crate uses: a finite `residual <= threshold` is an
+    /// inlier.
     ///
     /// The point order is reshuffled on draws where
     /// `draws % RESHUFFLE_PERIOD == reshuffle_phase`: the generic driver
@@ -128,7 +129,7 @@ impl<const INCLUSIVE: bool> SprtVerifier<INCLUSIVE> {
     }
 }
 
-impl<P: PointResidual, R: Rng, const INCLUSIVE: bool> Verifier<P, R> for SprtVerifier<INCLUSIVE> {
+impl<P: PointResidual, R: Rng> Verifier<P, R> for SprtVerifier {
     const USES_RESIDUALS: bool = true;
 
     fn verify(
@@ -172,11 +173,7 @@ impl<P: PointResidual, R: Rng, const INCLUSIVE: bool> Verifier<P, R> for SprtVer
             // Lazy residuals: a rejected hypothesis never touches the rest.
             let residual = problem.residual(model, index);
             residuals[index] = residual;
-            let is_inlier = if INCLUSIVE {
-                residual.is_finite() && residual <= self.threshold
-            } else {
-                residual < self.threshold
-            };
+            let is_inlier = residual.is_finite() && residual <= self.threshold;
             llr += if is_inlier { inlier_step } else { outlier_step };
             // The LLR keeps accumulating through the grace period; the
             // decision applies from its last point on. (`SPRTState` stops
@@ -229,8 +226,7 @@ mod tests {
     fn verify_first(residuals: &[f64], epsilon: f64, delta: f64, seed: u64) -> bool {
         let n = residuals.len();
         let problem = Fixed(residuals.to_vec());
-        let mut verifier =
-            SprtVerifier::<false>::new(SPRTConfig::new(epsilon, delta), 1.0, n, 4, 1);
+        let mut verifier = SprtVerifier::new(SPRTConfig::new(epsilon, delta), 1.0, n, 4, 1);
         let mut ws = Workspace::new(Vec::new());
         ws.residuals = vec![0.0; n];
         let cx = VerifyContext {

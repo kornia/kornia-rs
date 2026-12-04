@@ -135,7 +135,9 @@ pub trait PnPSolver {
 pub enum PnPMethod {
     /// Efficient PnP solver with a user-supplied parameter object.
     EPnP(EPnPParams),
-    /// Efficient PnP solver with the module's default parameters.
+    /// Efficient PnP solver with the module's default parameters. Inside
+    /// [`solve_pnp_ransac`] its non-minimal refit is linear EPnP followed by
+    /// Levenberg–Marquardt from that pose, as for AP3P.
     EPnPDefault,
     /// Algebraic Perspective-3-Point solver with a user-supplied parameter object.
     AP3P(AP3PParams),

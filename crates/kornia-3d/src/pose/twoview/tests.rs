@@ -2059,3 +2059,36 @@ fn two_view_fails_on_a_plane_without_parallax() {
     let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
     assert!(result.is_err(), "expected an error, got a pose");
 }
+
+/// `TwoViewEstimator::default()` runs the seven-point fundamental solver: it
+/// returns exactly the explicit `Fundamental7ptSolver` pose on a scene with
+/// outliers where the eight-point solver returns a different one.
+#[test]
+fn default_epipolar_solver_is_the_seven_point_solver() -> Result<(), TwoViewError> {
+    let (x1, mut x2, _, _, k) = synthetic_two_view(150, 0.5, 11);
+    let mut lcg = 0x5EED_u64;
+    for p in x2.iter_mut().skip(105) {
+        *p = Vec2F64::new(lcg_next(&mut lcg) * 640.0, lcg_next(&mut lcg) * 480.0);
+    }
+    let run = |est: TwoViewEstimator| est.estimate(&x1, &x2, &k, &k);
+    let default = run(TwoViewEstimator::default())?;
+    let seven = run(TwoViewEstimator::builder()
+        .epipolar_solver(Fundamental7ptSolver::default())
+        .build())?;
+    let eight = run(TwoViewEstimator::builder()
+        .epipolar_solver(Fundamental8ptSolver::default())
+        .build())?;
+    assert!(matches!(default.model, TwoViewModel::Fundamental(_)));
+    assert_eq!(
+        default.rotation.to_cols_array(),
+        seven.rotation.to_cols_array()
+    );
+    assert_eq!(default.translation.to_array(), seven.translation.to_array());
+    assert_eq!(default.inliers, seven.inliers);
+    assert_ne!(
+        seven.rotation.to_cols_array(),
+        eight.rotation.to_cols_array(),
+        "the scene must tell the seven- and eight-point solvers apart"
+    );
+    Ok(())
+}

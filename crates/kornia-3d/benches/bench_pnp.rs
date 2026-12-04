@@ -1,7 +1,9 @@
-//! Default-call PnP RANSAC benchmarks: `solve_pnp_ransac` with
-//! `RansacParams::DEFAULT`, EPnP and AP3P, across inlier ratios and a planar
+//! Default-call PnP RANSAC benchmarks: `solve_pnp_ransac` with the default
+//! `RansacParams` (seed 0), EPnP and AP3P, across inlier ratios and a planar
 //! target, so changes to the PnP defaults or refinement can be A/B'd with
 //! `cargo bench -p kornia-3d --bench bench_pnp -- --save-baseline <name>`.
+//! It only uses API that predates the PnP default changes, so the same file
+//! also builds on older revisions for a before/after.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::pnp::{solve_pnp_ransac, PnPMethod, RansacParams};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
@@ -53,6 +55,10 @@ fn scene(inlier_ratio: f32, planar: bool, seed: u64) -> (Vec<Vec3AF32>, Vec<Vec2
 fn bench_pnp_ransac(c: &mut Criterion) {
     let mut group = c.benchmark_group("pnp_ransac_default");
     group.sample_size(20);
+    let params = RansacParams {
+        random_seed: Some(0),
+        ..RansacParams::default()
+    };
     for (name, ratio, planar) in [
         ("inliers15", 0.15, false),
         ("inliers50", 0.5, false),
@@ -73,7 +79,7 @@ fn bench_pnp_ransac(c: &mut Criterion) {
                         &k,
                         None,
                         method.clone(),
-                        &RansacParams::DEFAULT,
+                        &params,
                     ))
                 })
             });

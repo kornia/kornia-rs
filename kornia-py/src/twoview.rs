@@ -160,18 +160,56 @@ fn result_to_py(py: Python<'_>, result: TwoViewResult) -> PyTwoViewPose {
 
 // --- solver pyclasses -----------------------------------------------------
 
-/// Seven-point fundamental solver — every real root of a seven-match sample
+/// RANSAC parameters of an epipolar solver pyclass: its five Python arguments
+/// over [`RansacParams::DEFAULT`].
+fn solver_ransac(
+    max_iterations: usize,
+    threshold: f64,
+    min_inliers: usize,
+    seed: Option<u64>,
+    refit: bool,
+) -> RansacParams {
+    RansacParams {
+        max_iterations,
+        threshold,
+        min_inliers,
+        random_seed: seed,
+        refit,
+        ..RansacParams::DEFAULT
+    }
+}
+
+/// `name(max_iterations=…, threshold=…, min_inliers=…, seed=…, refit=…)` with
+/// Python literals (`1.0`, `None`, `False`), as the constructor accepts them.
+fn solver_repr(name: &str, ransac: &RansacParams) -> String {
+    let seed = ransac
+        .random_seed
+        .map_or_else(|| "None".to_string(), |s| s.to_string());
+    let refit = if ransac.refit { "True" } else { "False" };
+    format!(
+        "{name}(max_iterations={}, threshold={:?}, min_inliers={}, seed={seed}, refit={refit})",
+        ransac.max_iterations, ransac.threshold, ransac.min_inliers
+    )
+}
+
+/// Seven-point fundamental solver: every real root of a seven-match sample
 /// that passes the oriented epipolar constraint is scored, the inliers are
 /// refit with the eight-point solver, and F is lifted to E. Default in
-/// [`PyTwoViewEstimator`] and `two_view_estimate`.
+/// `TwoViewEstimator` and `two_view_estimate`.
 ///
 /// A seven-match sample is all-inlier more often than an eight-match one, so
 /// it needs fewer draws: on the 4950 St Peter's Square pairs of the CVPR 2020
 /// RANSAC tutorial (3 seeds), `TwoViewEstimator` reaches pose mAA@10° 0.451 in
 /// 0.87 ms (median) with it, against 0.425 in 1.25 ms with
-/// [`PyFundamental8ptSolver`].
+/// `Fundamental8ptSolver`.
 ///
-/// Args mirror [`PyFundamental8ptSolver`].
+/// Args:
+///     max_iterations: RANSAC iteration cap. Default 2000.
+///     threshold: inlier Sampson threshold in pixels, inclusive. Default 1.0.
+///     min_inliers: required inliers to accept the model. Default 15.
+///     seed: RNG seed. Default 0; `None` draws a random one.
+///     refit: after sampling, run LO+ threshold annealing and DEGENSAC on the
+///         inliers. Default False.
 #[pyclass(name = "Fundamental7ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyFundamental7ptSolver {
@@ -200,50 +238,32 @@ impl PyFundamental7ptSolver {
     ) -> Self {
         Self {
             inner: Fundamental7ptSolver {
-                ransac: RansacParams {
-                    max_iterations,
-                    threshold,
-                    min_inliers,
-                    random_seed: seed,
-                    refit,
-                    ..RansacParams::DEFAULT
-                },
+                ransac: solver_ransac(max_iterations, threshold, min_inliers, seed, refit),
             },
         }
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "Fundamental7ptSolver(max_iterations={}, threshold={}, min_inliers={}, seed={:?}, refit={})",
-            self.inner.ransac.max_iterations,
-            self.inner.ransac.threshold,
-            self.inner.ransac.min_inliers,
-            self.inner.ransac.random_seed,
-            self.inner.ransac.refit,
-        )
+        solver_repr("Fundamental7ptSolver", &self.inner.ransac)
     }
 }
 
-/// Eight-point fundamental solver — F via DLT, σ-equalized lift to E. Faster
-/// than the 5-point path; cleaner rotation. The default in
-/// [`PyTwoViewEstimator`] is [`PyFundamental7ptSolver`], which needs fewer
-/// draws.
+/// Eight-point fundamental solver: F via DLT, σ-equalized lift to E. Opt in
+/// to reproduce the eight-point pipeline; the default is
+/// `Fundamental7ptSolver`, which needs fewer draws.
 ///
-/// **Accuracy tradeoff vs [`EssentialNister5ptSolver`]** (EuRoC MH_01,
-/// median over 20 RANSAC seeds):
-/// - 8pt: rot ≈ 0.04°, t ≈ 3.7° — *best rotation*
-/// - 5pt: rot ≈ 0.15°, t ≈ 3.1° — *best translation direction*
+/// Accuracy tradeoff against `EssentialNister5ptSolver` (EuRoC MH_01, median
+/// over 20 RANSAC seeds):
+/// - 8pt: rot ≈ 0.04°, t ≈ 3.7°, best rotation
+/// - 5pt: rot ≈ 0.15°, t ≈ 3.1°, best translation direction
 ///
 /// 8pt+lift solves F in pixel space then projects onto the E-manifold via
 /// σ-equalization. The projection noise lands in `t` (the right null space
-/// of the SVD clip) while leaving `R` clean. Pick 8pt when downstream
-/// cares about rotation accuracy first (visual odometry rotation drift,
-/// IMU-camera alignment); pick 5pt when translation direction matters
-/// most (sparse SLAM bootstrap, structure-from-motion baselines).
+/// of the SVD clip) while leaving `R` clean.
 ///
 /// Args:
 ///     max_iterations: RANSAC iteration cap. Default 2000.
-///     threshold: inlier threshold in pixels (Sampson). Default 1.0.
+///     threshold: inlier Sampson threshold in pixels, inclusive. Default 1.0.
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
 ///     refit: after sampling, run LO+ threshold annealing and DEGENSAC on the
@@ -276,50 +296,36 @@ impl PyFundamental8ptSolver {
     ) -> Self {
         Self {
             inner: Fundamental8ptSolver {
-                ransac: RansacParams {
-                    max_iterations,
-                    threshold,
-                    min_inliers,
-                    random_seed: seed,
-                    refit,
-                    ..RansacParams::DEFAULT
-                },
+                ransac: solver_ransac(max_iterations, threshold, min_inliers, seed, refit),
             },
         }
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "Fundamental8ptSolver(max_iterations={}, threshold={}, min_inliers={}, seed={:?}, refit={})",
-            self.inner.ransac.max_iterations,
-            self.inner.ransac.threshold,
-            self.inner.ransac.min_inliers,
-            self.inner.ransac.random_seed,
-            self.inner.ransac.refit,
-        )
+        solver_repr("Fundamental8ptSolver", &self.inner.ransac)
     }
 }
 
-/// Nistér five-point essential solver — calibrated rays, on-manifold by
+/// Nistér five-point essential solver: calibrated rays, on-manifold by
 /// construction. Preserves translation-direction accuracy at the cost of a
 /// 10-degree polynomial solve per RANSAC sample.
 ///
-/// **Accuracy tradeoff vs [`PyFundamental8ptSolver`]** (EuRoC MH_01,
-/// median over 20 RANSAC seeds):
-/// - 5pt: rot ≈ 0.15°, t ≈ 3.1° — *best translation direction*
-/// - 8pt: rot ≈ 0.04°, t ≈ 3.7° — *best rotation*
+/// Accuracy tradeoff against `Fundamental8ptSolver` (EuRoC MH_01, median over
+/// 20 RANSAC seeds):
+/// - 5pt: rot ≈ 0.15°, t ≈ 3.1°, best translation direction
+/// - 8pt: rot ≈ 0.04°, t ≈ 3.7°, best rotation
 ///
-/// 5pt stays on the E-manifold without a σ-clipping projection round-trip,
-/// so `t`-direction stays clean; the polynomial-root branch landing has
-/// slightly more rotation jitter than 8pt+lift. Pick 5pt for sparse-SLAM
-/// bootstrap and SfM baselines where translation direction is the
-/// downstream signal; pick 8pt when rotation dominates downstream cost
-/// (visual-odometry drift, IMU-camera calibration).
+/// Pick 5pt for sparse-SLAM bootstrap and SfM baselines where translation
+/// direction is the downstream signal. Pose-stage cost: ~3.2 ms vs 8pt's
+/// ~1.4 ms on this image pair (Jetson Orin), dominated by the polynomial solve.
 ///
-/// Pose-stage cost: ~3.2 ms vs 8pt's ~1.4 ms on this image pair (Jetson
-/// Orin) — the 10-degree polynomial solve is the dominant factor.
-///
-/// Args mirror [`PyFundamental8ptSolver`].
+/// Args:
+///     max_iterations: RANSAC iteration cap. Default 2000.
+///     threshold: inlier Sampson threshold in pixels, inclusive. Default 1.0.
+///     min_inliers: required inliers to accept the model. Default 15.
+///     seed: RNG seed. Default 0; `None` draws a random one.
+///     refit: after sampling, run LO+ threshold annealing and DEGENSAC on the
+///         inliers. Default False.
 #[pyclass(name = "EssentialNister5ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyEssentialNister5ptSolver {
@@ -348,27 +354,13 @@ impl PyEssentialNister5ptSolver {
     ) -> Self {
         Self {
             inner: EssentialNister5ptSolver {
-                ransac: RansacParams {
-                    max_iterations,
-                    threshold,
-                    min_inliers,
-                    random_seed: seed,
-                    refit,
-                    ..RansacParams::DEFAULT
-                },
+                ransac: solver_ransac(max_iterations, threshold, min_inliers, seed, refit),
             },
         }
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "EssentialNister5ptSolver(max_iterations={}, threshold={}, min_inliers={}, seed={:?}, refit={})",
-            self.inner.ransac.max_iterations,
-            self.inner.ransac.threshold,
-            self.inner.ransac.min_inliers,
-            self.inner.ransac.random_seed,
-            self.inner.ransac.refit,
-        )
+        solver_repr("EssentialNister5ptSolver", &self.inner.ransac)
     }
 }
 
