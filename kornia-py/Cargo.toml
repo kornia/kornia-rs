@@ -40,9 +40,11 @@ default = ["turbojpeg"]
 # CUDA path of Tensor/Preprocessor (cudarc dynamic-loading: builds without
 # CUDA; activates at runtime when libcuda/libnvrtc are present). Tensor and
 # Preprocessor themselves are NOT gated by this — they run CPU-only without
-# it — only their device-resident branches are.
+# it — only their device-resident branches are. Also the CUDA TSDF
+# (`k3d.TsdfVolume(stream=...)`).
 cuda = [
   "dep:cudarc",
+  "kornia-3d/cuda",
   "kornia-image/cuda",
   "kornia-imgproc/cuda",
   "kornia-tensor/cuda",

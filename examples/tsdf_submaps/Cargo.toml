@@ -1,0 +1,23 @@
+[package]
+name = "tsdf_submaps"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+description = { workspace = true }
+readme = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+license = { workspace = true }
+categories = { workspace = true }
+include = { workspace = true }
+publish = false
+
+[dependencies]
+argh = { workspace = true }
+kornia-3d = { workspace = true }
+kornia-algebra = { workspace = true }
+kornia-image = { workspace = true }
+kornia-io = { workspace = true }
+rayon = { workspace = true }
+rerun = { workspace = true }
