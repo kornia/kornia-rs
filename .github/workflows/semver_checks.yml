@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       crates:
-        description: "Space-separated publishable crates to check (empty = touched crates vs origin/main)"
+        description: "Space-separated publishable crates to check (empty = touched crates vs base-ref)"
         type: string
         default: ""
+      base-ref:
+        description: "Git ref whose merge-base with HEAD is used as the baseline when dispatching (e.g., origin/main, a release tag like v0.2.0, or a commit SHA)"
+        type: string
+        default: "origin/main"
   # Pull requests run this through ci.yml (path filters live there).
   workflow_call:
 
@@ -52,14 +56,18 @@ jobs:
         run: python3 scripts/test_semver_checks.py
       - name: Check touched publishable crates for SemVer breaks
         env:
-          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'origin/main' }}
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || (github.event.inputs['base-ref'] != '' && github.event.inputs['base-ref'] || 'origin/main') }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           CRATES_INPUT: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.crates || '' }}
         run: |
+          read -r BASE_REF <<< "${BASE_REF:-}" || true
+          BASE_REF="${BASE_REF:-origin/main}"
           args=(--base-ref "$BASE_REF")
           if [[ -n "${PR_NUMBER:-}" ]]; then args+=(--pr-number "$PR_NUMBER"); fi
           if [[ -n "${CRATES_INPUT:-}" ]]; then
             read -r -a crates <<< "$CRATES_INPUT"
-            args+=(--crates "${crates[@]}")
+            if (( ${#crates[@]} > 0 )); then
+              args+=(--crates "${crates[@]}")
+            fi
           fi
           python3 scripts/semver_checks.py "${args[@]}"
