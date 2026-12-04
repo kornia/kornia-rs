@@ -1012,4 +1012,25 @@ mod tests {
         assert_eq!(after.support, 20);
         assert_describes_its_model(&x1, &x2, &after);
     }
+
+    /// A refit whose DLT fails leaves the incumbent as it was. Every second
+    /// point sits at (100, 100), which makes the DLT system singular; the rank-1
+    /// `h0` maps every first point there, so all 20 matches are inliers.
+    #[test]
+    fn homography_refit_that_fails_keeps_the_incumbent() {
+        let (x1, _) = lattice();
+        let x2 = vec![Vec2F64::new(100.0, 100.0); x1.len()];
+        let h0 = Mat3F64::from_cols(
+            Vec3F64::new(0.0, 0.0, 0.0),
+            Vec3F64::new(0.0, 0.0, 0.0),
+            Vec3F64::new(100.0, 100.0, 1.0),
+        );
+        assert!(homography_dlt(&x1, &x2).is_err());
+        let (before, after) = refit(&x1, &x2, h0);
+        assert_eq!(before.support, 20);
+
+        assert_eq!(after.model, h0);
+        assert_eq!(after.inliers, before.inliers);
+        assert_eq!(after.support, before.support);
+    }
 }
