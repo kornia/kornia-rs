@@ -325,4 +325,27 @@ mod tests {
         assert!(est.polish(&model, &scene.matches[..4]).is_some());
         assert!(est.polish(&model, &scene.matches[..3]).is_none());
     }
+
+    /// The scorer ignores lens distortion and the polish uses it. On a camera
+    /// with `k1 = -0.5` the polish brings the pose to within millimetres of the
+    /// truth, while the unpolished best hypothesis is over 10 cm off.
+    #[test]
+    fn polish_recovers_the_pose_under_lens_distortion() {
+        use crate::ransac::estimators::test_support::{
+            distorted_scene, run_distorted, Unpolished, DISTORTED_SCENE_T, DISTORTION,
+        };
+        let (k, matches) = distorted_scene(0);
+        let est = AP3PEstimator::new(k).with_distortion(DISTORTION);
+        let error_mm = |m: AP3PModel| {
+            let d = m.translation - Vec3AF32::from(DISTORTED_SCENE_T);
+            (d.x * d.x + d.y * d.y + d.z * d.z).sqrt() * 1000.0
+        };
+        let polished = error_mm(run_distorted(&est, &matches).expect("pose"));
+        let unpolished = error_mm(run_distorted(&Unpolished(est), &matches).expect("pose"));
+        assert!(polished < 20.0, "polished translation error {polished} mm");
+        assert!(
+            unpolished > 50.0,
+            "unpolished translation error {unpolished} mm"
+        );
+    }
 }

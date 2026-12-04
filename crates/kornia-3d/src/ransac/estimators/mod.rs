@@ -71,8 +71,107 @@ fn polish_pnp_pose(
 #[cfg(test)]
 pub(crate) mod test_support {
     use kornia_algebra::{Mat3AF32, Vec2F64, Vec3AF32, Vec3F64};
+    use kornia_imgproc::calibration::distortion::PolynomialDistortion;
+    use rand::{rngs::StdRng, SeedableRng};
 
-    use crate::ransac::Match2d3d;
+    use crate::ransac::{
+        run_with_rng, Estimator, Match2d3d, RansacConfig, ThresholdConsensus, UniformSampler,
+    };
+
+    /// `E` with the default (no-op) polish.
+    pub(crate) struct Unpolished<E>(pub E);
+
+    impl<E: Estimator> Estimator for Unpolished<E> {
+        type Model = E::Model;
+        type Sample = E::Sample;
+        const SAMPLE_SIZE: usize = E::SAMPLE_SIZE;
+
+        fn fit(&self, samples: &[Self::Sample], out: &mut Vec<Self::Model>) {
+            self.0.fit(samples, out);
+        }
+
+        fn residual(&self, model: &Self::Model, sample: &Self::Sample) -> f64 {
+            self.0.residual(model, sample)
+        }
+
+        fn refit(&self, inliers: &[Self::Sample], out: &mut Vec<Self::Model>) {
+            self.0.refit(inliers, out);
+        }
+    }
+
+    /// Radial distortion of the [`distorted_scene`] camera.
+    pub(crate) const DISTORTION: PolynomialDistortion = PolynomialDistortion {
+        k1: -0.5,
+        k2: 0.0,
+        k3: 0.0,
+        k4: 0.0,
+        k5: 0.0,
+        k6: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    };
+
+    /// Ground-truth translation of [`distorted_scene`] (rotation is identity).
+    pub(crate) const DISTORTED_SCENE_T: [f32; 3] = [0.2, -0.1, 4.0];
+
+    /// 30 points uniform in [-1, 1)³ seen 4 m away through f = 800 px with
+    /// radial distortion `k1 = -0.5` and ±1 px noise.
+    pub(crate) fn distorted_scene(mut seed: u64) -> (Mat3AF32, Vec<Match2d3d>) {
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        let [tx, ty, tz] = DISTORTED_SCENE_T.map(f64::from);
+        let matches = (0..30)
+            .map(|_| {
+                let p = Vec3F64::new(next(), next(), next());
+                let (x, y) = ((p.x + tx) / (p.z + tz), (p.y + ty) / (p.z + tz));
+                let radial = 1.0 + DISTORTION.k1 * (x * x + y * y);
+                Match2d3d::new(
+                    p,
+                    Vec2F64::new(
+                        800.0 * x * radial + 640.0 + next(),
+                        800.0 * y * radial + 480.0 + next(),
+                    ),
+                )
+            })
+            .collect();
+        let k = Mat3AF32::from_cols(
+            Vec3AF32::new(800.0, 0.0, 0.0),
+            Vec3AF32::new(0.0, 800.0, 0.0),
+            Vec3AF32::new(640.0, 480.0, 1.0),
+        );
+        (k, matches)
+    }
+
+    /// Run the generic driver at a 4 px threshold, sampler and SPRT seed 42.
+    pub(crate) fn run_distorted<E: Estimator<Sample = Match2d3d>>(
+        est: &E,
+        matches: &[Match2d3d],
+    ) -> Option<E::Model>
+    where
+        E::Model: Clone,
+    {
+        let threshold = 16.0;
+        let cfg = RansacConfig {
+            max_iters: 200,
+            inlier_threshold: threshold,
+            ..Default::default()
+        };
+        let mut sampler = UniformSampler::new(StdRng::seed_from_u64(42));
+        let mut rng = StdRng::seed_from_u64(42);
+        run_with_rng(
+            est,
+            &ThresholdConsensus { threshold },
+            &mut sampler,
+            matches,
+            &cfg,
+            &mut rng,
+        )
+        .model
+    }
 
     /// A 5 × 4 lattice on the plane z = 0, projected without noise by a camera
     /// 4 m away and rotated 12° about y (f = 800 px, principal point (640, 480)).
