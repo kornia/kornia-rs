@@ -28,7 +28,7 @@ pub use crate::smolvlm2::text_processor::{Line, Message, Role};
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum SmolVlm2Error {
-    #[error("Failed to load model from Hugging Face Hub: {0}")]
+    #[error("Failed to load model from Hugging Face Hub")]
     FailedToLoadModel(#[from] HubError),
 
     #[error(transparent)]

@@ -26,7 +26,7 @@ impl Default for SmolVlmConfig {
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum SmolVlmError {
-    #[error("Failed to load model from Hugging Face Hub: {0}")]
+    #[error("Failed to load model from Hugging Face Hub")]
     FailedToLoadModel(#[from] crate::HubError),
 
     #[error(transparent)]

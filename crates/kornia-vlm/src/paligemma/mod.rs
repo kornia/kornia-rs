@@ -16,7 +16,7 @@ use utils::hub_load_safetensors;
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum PaligemmaError {
-    #[error("Failed to load model from Hugging Face Hub: {0}")]
+    #[error("Failed to load model from Hugging Face Hub")]
     FailedToLoadModel(#[from] HubError),
 
     #[error(transparent)]

@@ -59,7 +59,7 @@ impl HubClient {
 
         match cached {
             Ok(path) => Ok(path),
-            Err(HFError::LocalEntryNotFound { .. }) => repo
+            Err(HFError::LocalEntryNotFound { .. } | HFError::EntryNotFound { .. }) => repo
                 .download_file()
                 .filename(filename)
                 .maybe_revision(revision)
@@ -121,7 +121,10 @@ mod tests {
         let err = client
             .download_file("owner/name", "missing.json", Some("main"))
             .unwrap_err();
-        assert!(err.source().is_some());
+        assert!(err
+            .source()
+            .and_then(|s| s.downcast_ref::<HFError>())
+            .is_some_and(|e| !matches!(e, HFError::LocalEntryNotFound { .. })));
         assert!(!err.to_string().is_empty());
 
         Ok(())
