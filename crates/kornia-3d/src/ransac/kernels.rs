@@ -26,6 +26,13 @@
 //!   gross outliers but needs a decent initialisation or it can lock into
 //!   a wrong basin.
 
+// An ordered comparison excludes NaN and non-positive scales while accepting
+// positive infinity, which disables robustification for finite residuals.
+#[inline]
+fn has_positive_scale(c_sq: f64) -> bool {
+    c_sq > 0.0
+}
+
 /// A pluggable robust weight function and its objective.
 ///
 /// `weight(r², c²)` returns a non-negative scalar in `[0, 1]` that scales
@@ -47,7 +54,8 @@ pub trait RobustKernel {
     ///
     /// Defined by `ρ(0) = 0` and `dρ/ds = weight(s, c_sq)`, so `ρ(s) ≤ s`
     /// and `ρ(s) = s` while the weight stays 1 (Huber inside the knee, and
-    /// every kernel at a degenerate `c² ≤ 0` or infinite scale).
+    /// the built-in kernels for finite residuals with a NaN, non-positive,
+    /// or infinite scale).
     ///
     /// The reweighted cost `½·w·s` is NOT this objective: for Huber past
     /// the knee it is `½√(c² s)`, with half the slope of `½ρ`.
@@ -107,9 +115,7 @@ pub struct HuberKernel;
 impl RobustKernel for HuberKernel {
     #[inline]
     fn weight(&self, r_sq: f64, c_sq: f64) -> f64 {
-        if r_sq <= c_sq {
-            1.0
-        } else if c_sq <= 0.0 {
+        if r_sq <= c_sq || !has_positive_scale(c_sq) {
             // Degenerate scale → treat all residuals as inliers; matches
             // IdentityKernel behaviour rather than NaN'ing.
             1.0
@@ -121,7 +127,7 @@ impl RobustKernel for HuberKernel {
 
     #[inline]
     fn rho(&self, r_sq: f64, c_sq: f64) -> f64 {
-        if r_sq <= c_sq || c_sq <= 0.0 {
+        if r_sq <= c_sq || !has_positive_scale(c_sq) {
             r_sq
         } else {
             // `c·|r|` from separate roots, and no doubling: `c² · r²` and
@@ -144,7 +150,7 @@ pub struct CauchyKernel;
 impl RobustKernel for CauchyKernel {
     #[inline]
     fn weight(&self, r_sq: f64, c_sq: f64) -> f64 {
-        if c_sq <= 0.0 {
+        if !has_positive_scale(c_sq) {
             return 1.0;
         }
         1.0 / (1.0 + r_sq / c_sq)
@@ -153,7 +159,7 @@ impl RobustKernel for CauchyKernel {
     #[inline]
     fn rho(&self, r_sq: f64, c_sq: f64) -> f64 {
         // `c² = ∞` has weight 1, but `∞ · ln_1p(0)` is NaN.
-        if c_sq <= 0.0 || c_sq == f64::INFINITY {
+        if !has_positive_scale(c_sq) || c_sq == f64::INFINITY {
             return r_sq;
         }
         let t = r_sq / c_sq;
@@ -182,10 +188,10 @@ pub struct TukeyKernel;
 impl RobustKernel for TukeyKernel {
     #[inline]
     fn weight(&self, r_sq: f64, c_sq: f64) -> f64 {
-        if c_sq <= 0.0 || r_sq >= c_sq {
-            if c_sq <= 0.0 {
-                return 1.0;
-            }
+        if !has_positive_scale(c_sq) {
+            return 1.0;
+        }
+        if r_sq >= c_sq {
             return 0.0;
         }
         let u = 1.0 - r_sq / c_sq;
@@ -194,7 +200,7 @@ impl RobustKernel for TukeyKernel {
 
     #[inline]
     fn rho(&self, r_sq: f64, c_sq: f64) -> f64 {
-        if c_sq <= 0.0 {
+        if !has_positive_scale(c_sq) {
             return r_sq;
         }
         if r_sq >= c_sq {
@@ -432,13 +438,17 @@ mod tests {
         }
     }
 
-    /// A degenerate (`c² ≤ 0`) or infinite scale weights every residual 1,
-    /// so `ρ(s) = s`, never NaN.
+    /// NaN, non-positive, and infinite scales use the identity objective.
     #[test]
-    fn rho_degenerate_and_infinite_scale_is_squared_residual() {
+    fn degenerate_and_infinite_scales_use_identity_loss() {
         for kernel in ALL_KERNELS {
-            for c_sq in [0.0, -1.0, f64::INFINITY] {
+            for c_sq in [0.0, -1.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
                 for s in [0.0, 0.5, 4.0, 1e6] {
+                    assert_eq!(
+                        kernel.weight(s, c_sq),
+                        1.0,
+                        "{kernel:?} at s={s}, c²={c_sq}"
+                    );
                     let rho = kernel.rho(s, c_sq);
                     assert_eq!(rho, s, "{kernel:?} at s={s}, c²={c_sq}: ρ={rho}");
                 }

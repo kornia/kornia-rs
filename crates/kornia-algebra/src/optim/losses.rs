@@ -37,11 +37,15 @@ pub struct HuberLoss {
 }
 
 impl HuberLoss {
-    /// Create new Huber loss. Returns error if delta <= 0.
+    /// Create new Huber loss.
+    ///
+    /// # Errors
+    ///
+    /// [`FactorError::InvalidParameters`] if `delta` is NaN, infinite, zero or negative.
     pub fn new(delta: f32) -> Result<Self, FactorError> {
-        if delta <= 0.0 {
+        if !delta.is_finite() || delta <= 0.0 {
             return Err(FactorError::InvalidParameters(
-                "Huber delta must be positive".into(),
+                "Huber delta must be finite and positive".into(),
             ));
         }
         Ok(HuberLoss { delta })
@@ -75,11 +79,15 @@ pub struct CauchyLoss {
 }
 
 impl CauchyLoss {
-    /// Create new Cauchy loss. Returns error if scale <= 0.
+    /// Create new Cauchy loss.
+    ///
+    /// # Errors
+    ///
+    /// [`FactorError::InvalidParameters`] if `scale` is NaN, infinite, zero or negative.
     pub fn new(scale: f32) -> Result<Self, FactorError> {
-        if scale <= 0.0 {
+        if !scale.is_finite() || scale <= 0.0 {
             return Err(FactorError::InvalidParameters(
-                "Cauchy scale must be positive".into(),
+                "Cauchy scale must be finite and positive".into(),
             ));
         }
         Ok(CauchyLoss { scale })
@@ -166,6 +174,34 @@ mod tests {
     #[test]
     fn test_cauchy_loss_negative_scale_error() {
         assert!(CauchyLoss::new(-1.0).is_err());
+    }
+
+    #[test]
+    fn non_finite_scales_return_invalid_parameters() {
+        for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                matches!(
+                    HuberLoss::new(scale),
+                    Err(FactorError::InvalidParameters(_))
+                ),
+                "Huber scale={scale}"
+            );
+            assert!(
+                matches!(
+                    CauchyLoss::new(scale),
+                    Err(FactorError::InvalidParameters(_))
+                ),
+                "Cauchy scale={scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn positive_finite_scale_extremes_are_accepted() {
+        for scale in [f32::from_bits(1), f32::MIN_POSITIVE, f32::MAX] {
+            assert!(HuberLoss::new(scale).is_ok());
+            assert!(CauchyLoss::new(scale).is_ok());
+        }
     }
 
     #[test]
