@@ -53,6 +53,7 @@ def stats(x):
 
 
 def main():
+    """Run the sequence through Open3D's VoxelBlockGrid and print the JSON summary."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--scene", required=True, help="scene directory holding traj.txt and results/")
     ap.add_argument("--voxel", type=float, default=0.02, help="voxel edge in metres")
@@ -146,15 +147,20 @@ def main():
 
     # one view at the last frame's pose, over the last frame's frustum blocks
     attrs = ["depth", "normal", "color"]
-    ray_ms = []
+    ray_ms, ray_host_ms = [], []
     for k in range(RAYCAST_WARM + a.raycast_reps):
         sync()
         t = time.perf_counter()
         out = vbg.ray_cast(fb, K, ext, WIDTH, HEIGHT, attrs, DEPTH_SCALE, DEPTH_MIN, DEPTH_MAX,
                            WEIGHT_THRESHOLD, TRUNC_VOXELS, RANGE_MAP_DOWN)
         sync()
+        t_dev = time.perf_counter()
+        host = [out[name].cpu() for name in attrs]
+        t_host = time.perf_counter()
         if k >= RAYCAST_WARM:
-            ray_ms.append((time.perf_counter() - t) * 1e3)
+            ray_ms.append((t_dev - t) * 1e3)
+            ray_host_ms.append((t_host - t) * 1e3)
+        del host
         sample()
     valid = float((out["depth"].cpu().numpy() > 0).mean())
     del out
@@ -173,7 +179,8 @@ def main():
         mesh_incremental_ms=None, mesh_incremental_every=0, mesh_vertices=nv, mesh_triangles=nt,
         raycast=dict(view=f"frame {a.frames - 1} pose, {WIDTH}x{HEIGHT}", attrs=attrs,
                      blocks="frustum of the last frame", includes_d2h=False,
-                     warmup_calls_discarded=RAYCAST_WARM, ms=stats(ray_ms), valid_px_frac=valid),
+                     warmup_calls_discarded=RAYCAST_WARM, ms=stats(ray_ms),
+                     ms_to_host=stats(ray_host_ms) if is_cuda else None, valid_px_frac=valid),
         blocks=int(hm.size()), volume_memory_mb=hm.capacity() * voxel_bytes / 2**20,
         device_peak_delta_mb=peak,
         open3d=dict(version=o3d.__version__, block_count=a.block_count, hash_capacity_end=int(hm.capacity()),

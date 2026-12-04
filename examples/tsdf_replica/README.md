@@ -24,7 +24,8 @@ Replica/
 ## Run
 
 Config: truncation 4 voxels, depth range [0.1, 7) m, weight cap 64, colour,
-mesh weight threshold 1. The full three-cycle protocol is in
+mesh weight threshold 1. The camera uses cx, cy = 599.0, 339.0: Replica's
+published values put pixel centres at half-integers, kornia's at integers. The full three-cycle protocol is in
 [`docs/benchmark-tsdf.md`](../../docs/benchmark-tsdf.md#reproduce).
 
 ```bash
@@ -61,8 +62,9 @@ $PY_SCORE scripts/tsdf/score_mesh.py room0_cuda.ply --gt $D/room0_mesh.ply \
   stay on the device (its copy is `open3d.mesh_d2h_ms`).
 * Raycast: the last frame's view, 5 untimed calls then `--raycast-reps`.
   Ours marches every block and returns host maps; Open3D marches the last
-  frame's frustum blocks and keeps the result on the device. The CPU
-  raycast runs on one thread (`--threads` does not apply).
+  frame's frustum blocks and returns device maps, timed with and without
+  `.cpu()` (`raycast.ms_to_host`, `raycast.ms`). The CPU raycast runs its
+  rows in parallel in the `--threads` pool, serially with `--threads 1`.
 * Blocks are 8³ voxels here and 16³ in Open3D, so `blocks` counts differ.
   `volume_memory_mb` is ours `memory_bytes()` (on CUDA with index and
   scratch) and Open3D's hash capacity times its voxel bytes.

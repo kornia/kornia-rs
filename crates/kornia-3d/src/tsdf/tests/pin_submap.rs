@@ -878,3 +878,57 @@ fn tsdf_submap_fp_environment_rejected_by_every_entry() {
         .unwrap();
     }
 }
+
+// two overlapping submaps (nearest hit wins): the row-parallel raycast
+// inside a pool matches the serial one bit for bit
+#[test]
+fn tsdf_submap_raycast_par_matches_serial() -> R {
+    let mut map = mini(
+        sparams(4, PoolGrowth::Geometric, 256),
+        &[(0, SpawnPolicy::default()), (1, SpawnPolicy::default())],
+    );
+    let mut ws = TsdfWorkspace::default();
+    let d = full_frame();
+    run(&mut map, &mut ws, 0, 1, at_x(0.0), &d)?;
+    run(&mut map, &mut ws, 1, 1, at_x(0.05).compose(&yaw(0.1)), &d)?;
+    assert_eq!(map.submap_ids().count(), 2);
+    let ps = pinhole(32, 24, 30.0, (0.1, 4.0)).sensor;
+    let rp = RaycastParams::new(&map.params().layout, 0.1, 4.0)?;
+    let view = at_x(0.02);
+    let mut serial = RaycastMaps::new(ps.size(), false)?;
+    map.raycast_into(
+        &mut ws,
+        ps.camera(),
+        &view,
+        SubmapFilter::All,
+        &rp,
+        &mut serial,
+    )?;
+    let mut par = RaycastMaps::new(ps.size(), false)?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+    pool.install(|| {
+        map.raycast_into(
+            &mut ws,
+            ps.camera(),
+            &view,
+            SubmapFilter::All,
+            &rp,
+            &mut par,
+        )
+    })?;
+    let bits = |s: &[f32]| s.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    assert!(serial.depth().as_slice().iter().any(|&z| z > 0.0));
+    assert_eq!(
+        bits(serial.depth().as_slice()),
+        bits(par.depth().as_slice())
+    );
+    assert_eq!(
+        bits(serial.vertices().as_slice()),
+        bits(par.vertices().as_slice())
+    );
+    assert_eq!(
+        bits(serial.normals().as_slice()),
+        bits(par.normals().as_slice())
+    );
+    Ok(())
+}

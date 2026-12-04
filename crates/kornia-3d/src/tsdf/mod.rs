@@ -222,7 +222,8 @@ pub enum TsdfError {
         vertices: usize,
     },
 
-    /// The calling thread does not round to nearest, or flushes subnormals.
+    /// The calling thread, or a worker of the rayon pool it runs in, does
+    /// not round to nearest, or flushes subnormals.
     #[error("floating-point environment is not round-to-nearest without flush-to-zero")]
     FpEnvironment,
 
@@ -542,7 +543,8 @@ pub enum PoolGrowth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum TsdfKernel {
-    /// Portable scalar reference, single-threaded.
+    /// Portable scalar reference, single-threaded integration (raycasts
+    /// follow the calling pool, see `TsdfVolume::raycast_into`).
     Scalar,
     /// NEON on aarch64 (scalar elsewhere), the same bits as `Scalar`. Inside
     /// a rayon pool (`ThreadPool::install`) each observation's blocks run

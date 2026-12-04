@@ -5,7 +5,8 @@
 //! block is allocated and the time is the steady per-frame cost.
 //!
 //! On the volume those steps build, `raycast` times `raycast_into` from the
-//! integration pose and `mesh` times a full `extract_mesh_into` (normals and
+//! integration pose (serial) and `raycast_pool` the same call inside the
+//! pool (rows in parallel); `mesh` times a full `extract_mesh_into` (normals and
 //! colours on) into a reused mesh; `mesh_update` times `update_mesh_cache`
 //! after one more integration step on a warm cache.
 //!
@@ -106,6 +107,7 @@ fn bench_integrate(c: &mut Criterion) {
     group.finish();
 }
 
+/// Serial and pooled `raycast`, full `mesh` and `mesh_update` on a warm volume.
 fn bench_raycast_mesh(c: &mut Criterion) {
     let camera = camera();
     let range = DepthRange::new(0.1, 4.0).expect("range");
@@ -118,6 +120,7 @@ fn bench_raycast_mesh(c: &mut Criterion) {
         depth: (&depth).into(),
         color: Some(&color),
     }];
+    let pool = rayon::ThreadPoolBuilder::new().build().expect("pool");
     let mut group = c.benchmark_group("tsdf_view_640x480");
     for voxel in VOXELS_M {
         let layout = TsdfLayout::new(voxel, 4.0).expect("layout");
@@ -134,6 +137,14 @@ fn bench_raycast_mesh(c: &mut Criterion) {
             b.iter(|| {
                 vol.raycast_into(&camera, black_box(&Pose3d::IDENTITY), &params, &mut maps)
                     .expect("raycast")
+            })
+        });
+        group.bench_function(BenchmarkId::new("raycast_pool", &cm), |b| {
+            pool.install(|| {
+                b.iter(|| {
+                    vol.raycast_into(&camera, black_box(&Pose3d::IDENTITY), &params, &mut maps)
+                        .expect("raycast")
+                })
             })
         });
 

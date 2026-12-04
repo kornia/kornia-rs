@@ -10,6 +10,7 @@
 //! - Device-resident counts drive grid-stride loops, so no launch waits on
 //!   the host.
 
+use core::cell::Cell;
 use core::slice;
 
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32, DeviceAtomicU64};
@@ -770,7 +771,8 @@ pub unsafe fn tsdf_integrate_pinhole(
 // ------------------------------------------------------------- raycast ----
 
 /// One volume's voxels for the raycast: its hash, page table and the pools.
-#[derive(Clone, Copy)]
+/// `last` caches the most recent block lookup `(key, page base)`, `NONE`
+/// base for an unallocated block: a ray takes several samples per block.
 struct View {
     keys: *const u64,
     vals: *const u32,
@@ -778,6 +780,7 @@ struct View {
     pages: *const u32,
     tsdf: *const f32,
     weight: *const u16,
+    last: Cell<(u64, u32)>,
 }
 
 impl View {
@@ -786,15 +789,26 @@ impl View {
     unsafe fn slot(&self, g: [i32; 3]) -> Option<usize> {
         let l = tc::BLOCK_LOG2;
         let key = tc::pack_block_key([g[0] >> l, g[1] >> l, g[2] >> l]);
-        let keys = self.keys;
-        // SAFETY: slots and pools come from the hash, pages from the table.
-        unsafe {
-            let s = tc::hash_find(self.log2_cap, key, |i| *keys.add(i))?;
-            let p = *self.vals.add(s);
-            let m = (1 << l) - 1;
-            let base = (*self.pages.add(p as usize) as usize) << (3 * l);
-            Some(base + tc::local_index([g[0] & m, g[1] & m, g[2] & m]))
+        let (k, b) = self.last.get();
+        let base = if k == key {
+            b
+        } else {
+            let keys = self.keys;
+            // SAFETY: slots come from the hash, pages from the table.
+            let b = unsafe {
+                match tc::hash_find(self.log2_cap, key, |i| *keys.add(i)) {
+                    Some(s) => *self.pages.add(*self.vals.add(s) as usize) << (3 * l),
+                    None => NONE,
+                }
+            };
+            self.last.set((key, b));
+            b
+        };
+        if base == NONE {
+            return None;
         }
+        let m = (1 << l) - 1;
+        Some(base as usize + tc::local_index([g[0] & m, g[1] & m, g[2] & m]))
     }
 }
 
@@ -857,6 +871,7 @@ pub unsafe fn tsdf_raycast(
                 pages: pages.add(h * pool_stride as usize),
                 tsdf,
                 weight,
+                last: Cell::new((tc::EMPTY_KEY, NONE)),
             }
         };
         let n = width * height;
