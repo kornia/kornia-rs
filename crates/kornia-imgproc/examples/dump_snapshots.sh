@@ -38,6 +38,8 @@ write_cv2() {
 import json, sys, cv2
 fixture, mode_s, method_s, out = sys.argv[1:]
 img = cv2.imread(f"crates/kornia-imgproc/examples/data/{fixture}.png", cv2.IMREAD_COLOR)  # BGR
+# Match Kornia's gray_from_rgb_u8 before thresholding. A one-level difference
+# near 127 can flip a pixel in the mask and change the contour count on pic4.
 gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 _, bw = cv2.threshold(gray, 127, 1, cv2.THRESH_BINARY)
 mode = {"external": cv2.RETR_EXTERNAL, "list": cv2.RETR_LIST}[mode_s]
