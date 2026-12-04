@@ -558,8 +558,9 @@ fn reconstruct_inner(
         );
         // PnP returning `Ok` is not acceptance: `solve_pnp_ransac_normalized` succeeds on *any*
         // consensus, and `triangulate_new` builds points FROM the pose which feed the next
-        // camera's PnP. Measured on EuRoC MH01, global RMSE rose WITH the registered count:
-        // 34 cams 10.4 px, 38 at 23.2.
+        // camera's PnP. Measured on EuRoC MH01 with the PnP RANSAC before #1602 (100 draws,
+        // 5-point EPnP, no LM polish), global RMSE rose WITH the registered count: 34 cams
+        // 10.4 px, 38 at 23.2.
         let accepted = pnp.as_ref().ok().and_then(|r| {
             let pose = pose_from_pnp(r.pose.rotation, r.pose.translation);
             // Score the returned pose in f64 too and keep the larger count: `inliers` is the
