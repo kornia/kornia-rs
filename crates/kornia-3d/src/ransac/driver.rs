@@ -62,9 +62,10 @@ type ChunkBest<M> = Option<(M, f64, usize, Vec<bool>)>;
 /// `estimator.fit` to obtain candidate models, scores each candidate's
 /// per-sample residuals through `consensus`, and tracks the best.
 ///
-/// Returns a [`RansacResult`] with the best model, its inlier mask,
-/// the score, and the number of iterations actually consumed (which can
-/// be well below `cfg.max_iters` once the adaptive cap kicks in).
+/// Returns a [`RansacResult`] with the returned model (the best one, refit
+/// and then polished as described on [`run_with_rng`]), its inlier mask and
+/// score, and the number of iterations actually consumed (which can be well
+/// below `cfg.max_iters` once the adaptive cap kicks in).
 ///
 /// # Bounds
 /// `E::Sample: Copy` lets the driver index-copy minimal samples into a

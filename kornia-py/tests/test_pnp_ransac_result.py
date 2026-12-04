@@ -2,10 +2,11 @@
 
 The binding returns the generic RANSAC driver's result as it is: the pose, its
 inlier mask and its count. The driver ends with a refit (EPnP with LM over the
-inliers) and a polish (LM from the RANSAC pose over its inliers), each kept
-only if it does not lose inliers, so the mask always belongs to the returned
-pose (kornia-rs#1463 phase 1). The binding used to run that polish itself,
-after the driver, and return the mask of the pose before it.
+inliers), kept only if it does not lose inliers, and then a polish (LM from the
+RANSAC pose over its inliers), kept whenever it succeeds. Both are rescored on
+all points, so the mask always belongs to the returned pose (kornia-rs#1463
+phase 1). The binding used to run that polish itself, after the driver, and
+return the mask of the pose before it.
 """
 
 import numpy as np
