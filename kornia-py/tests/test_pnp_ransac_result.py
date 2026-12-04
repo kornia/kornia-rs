@@ -4,7 +4,8 @@ The binding returns the generic RANSAC driver's result as it is: the pose, its
 inlier mask and its count. The driver's final refit (EPnP with LM over the
 inliers, kept only if it does not lose support) is the only refinement; there
 is no unchecked polish after it, so the mask always belongs to the returned
-pose (kornia-rs#1463 phase 1).
+pose (kornia-rs#1463 phase 1). That polish made the pose more accurate on
+planar points and with exactly four EPnP inliers; phase 2 revisits refinement.
 """
 
 import numpy as np
@@ -31,7 +32,7 @@ def _project(world, R, t):
     return pc[:, :2] / pc[:, 2:] * np.array([K[0, 0], K[1, 1]]) + K[:2, 2]
 
 
-def _scene(seed: int, n: int = 80, n_outliers: int = 20, noise: float = 0.7):
+def _scene(seed: int, n: int = 80, n_outliers: int = 20, noise: float = 0.7, planar: bool = False):
     rng = np.random.default_rng(seed)
     angle = np.deg2rad(12.0)
     R = np.array(
@@ -39,6 +40,8 @@ def _scene(seed: int, n: int = 80, n_outliers: int = 20, noise: float = 0.7):
     )
     t = np.array([0.2, -0.1, 4.0])
     world = rng.uniform(-1.0, 1.0, size=(n, 3))
+    if planar:
+        world[:, 2] = 0.0
     image = _project(world, R, t)
     image += rng.normal(scale=noise, size=image.shape)
     outliers = rng.choice(n, size=n_outliers, replace=False)
@@ -54,52 +57,20 @@ def _cost(world, image, R, t):
     return float(np.sum(_reprojection(world, image, R, t) ** 2))
 
 
-def _minimum_cost(world, image, R, t, iterations=50):
-    """Reprojection cost at the minimum nearest `(R, t)`, by float64 Gauss-Newton."""
-
-    def step(R_, t_, d):
-        angle = np.linalg.norm(d[:3])
-        if angle > 0:
-            k = d[:3] / angle
-            kx = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
-            R_ = (np.eye(3) + np.sin(angle) * kx + (1 - np.cos(angle)) * kx @ kx) @ R_
-        return R_, t_ + d[3:]
-
-    def residuals(R_, t_):
-        return (_project(world, R_, t_) - image).ravel()
-
-    for _ in range(iterations):
-        r = residuals(R, t)
-        J = np.empty((r.size, 6))
-        for j in range(6):
-            d = np.zeros(6)
-            d[j] = 1e-7
-            J[:, j] = (residuals(*step(R, t, d)) - residuals(*step(R, t, -d))) / 2e-7
-        delta = np.linalg.lstsq(J, -r, rcond=None)[0]
-        R, t = step(R, t, delta)
-        if np.linalg.norm(delta) < 1e-12:
-            break
-    return _cost(world, image, R, t)
-
-
-def test_four_point_epnp_returns_the_minimal_pose():
-    # With exactly four inliers the driver does not refit (it needs more than
-    # its four-point EPnP sample), so the minimal EPnP pose comes back with its
-    # own full mask. The binding used to LM-polish it to within 1.1x of the
-    # minimum without re-checking the mask; that polish is gone, and phase 2 of
-    # kornia-rs#1463 revisits refinement. Measured on this fixture: the bare
-    # minimal pose costs 1.95x the minimum, the polished one cost 1.002x.
-    world, image = _scene(seed=1, n=4, n_outliers=0, noise=1.0)
-    R, t, mask, count = solve_pnp_ransac(
-        world, image, K, method=PnPSolverMethod.EPnP, threshold=20.0, seed=1
-    )
-    assert count == 4 and mask.all()
-    assert np.isfinite(R).all() and np.isfinite(t).all()
-    assert _cost(world, image, R, t) > 1.5 * _minimum_cost(world, image, R, t)
-
-
 def _three_point_scene():
     return _scene(seed=7, n=3, n_outliers=0, noise=0.3)
+
+
+def _four_point_scene():
+    # Too few points for the driver's refit, which needs more than the
+    # four-point EPnP sample: the minimal pose comes back.
+    return _scene(seed=1, n=4, n_outliers=0, noise=1.0)
+
+
+def _planar_scene():
+    # On main the LM polish moved the pose off its mask here (EPnP: 45
+    # inliers reported, 60 under the returned pose).
+    return _scene(seed=7, planar=True)
 
 
 @pytest.mark.parametrize("use_sprt", [False, True])
@@ -108,9 +79,12 @@ def _three_point_scene():
     [
         (PnPSolverMethod.EPnP, lambda: _scene(seed=5)),
         (PnPSolverMethod.AP3P, lambda: _scene(seed=5)),
+        (PnPSolverMethod.EPnP, _planar_scene),
+        (PnPSolverMethod.AP3P, _planar_scene),
+        (PnPSolverMethod.EPnP, _four_point_scene),
         (PnPSolverMethod.AP3P, _three_point_scene),
     ],
-    ids=["epnp", "ap3p", "ap3p-3pt"],
+    ids=["epnp", "ap3p", "epnp-planar", "ap3p-planar", "epnp-4pt", "ap3p-3pt"],
 )
 def test_mask_matches_the_returned_pose(method, make_scene, use_sprt):
     world, image = make_scene()
