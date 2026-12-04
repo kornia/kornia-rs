@@ -621,10 +621,10 @@ impl Scorer<EssentialProblem<'_>> for EssentialSampsonScorer {
 ///   support stops after the current draw.
 /// - **Minimum support:** the winner must have `min_inliers` inliers before
 ///   the refit, otherwise the call fails.
-/// - **Refit:** with `refit`, a DLT over the inliers replaces the model when
-///   it lowers the summed squared error over the *same* inliers. It is not
-///   re-thresholded: `inliers` and `inlier_count` stay those of the
-///   four-point winner, while `model` and `score` are the refit's.
+/// - **Refit:** with `refit`, a DLT over the inliers is scored on all matches
+///   at the threshold and replaces the model only if it has more inliers, or
+///   as many with a lower residual sum. `inliers`, `inlier_count` and `score`
+///   always describe the returned `model`.
 ///
 /// # Errors
 ///
@@ -763,17 +763,17 @@ struct HomographyRefit {
 impl<'a, Sc, T> Schedule<HomographyProblem<'a>, Sc, T, StdRng> for HomographyRefit
 where
     Sc: Scorer<HomographyProblem<'a>, Objective = CountThenResidual>,
+    T: Termination,
 {
     /// The best 4-point sample passes many inliers, but those 4 points may
     /// not be a well-conditioned basis for H. A DLT across the full inlier
-    /// set averages out that variance. The refit is kept only if the summed
-    /// squared error over the same inliers improves, since the DLT may have
-    /// overfit a borderline inlier.
-    ///
-    /// The refit is not rescored at the threshold: it keeps the pre-refit
-    /// inlier mask and count (#1171 phase A preserves this stale mask).
+    /// set averages out that variance. The refit is scored on all matches at
+    /// the run's threshold and kept only if it beats the incumbent strictly
+    /// (more inliers, or as many with a lower residual sum), since the DLT may
+    /// have overfit a borderline inlier. A kept refit brings its own mask,
+    /// count and score.
     fn final_fit(&mut self, stage: &mut StageContext<'_, HomographyProblem<'a>, Sc, T, StdRng>) {
-        let best = &mut *stage.best;
+        let best = &*stage.best;
         if !refit_allowed(self.refit, best, self.min_support) || best.score.support < 4 {
             return;
         }
@@ -788,18 +788,7 @@ where
         else {
             return;
         };
-        let hc = coeffs(&h_refit);
-        let mut refit_score = 0.0;
-        for (i, &keep) in best.inliers.iter().enumerate() {
-            if keep {
-                refit_score += transfer::transfer(&hc, points.x1[i], points.x2[i]);
-            }
-        }
-        let objective = CountThenResidual {
-            count: best.score.support,
-            residual: refit_score,
-        };
-        best.consider_keeping_mask(&h_refit, objective, Ties::Strict);
+        stage.consider_derived(&h_refit, Ties::Strict);
     }
 }
 
@@ -845,4 +834,203 @@ pub(super) fn sample_is_degenerate(pts: &[[f64; 2]; 4]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+
+    /// Inclusive inlier threshold (px) of the refit fixtures.
+    const THRESHOLD: f64 = 1.0;
+
+    fn h_true() -> Mat3F64 {
+        Mat3F64::from_cols(
+            Vec3F64::new(1.0, 0.02, 0.0),
+            Vec3F64::new(0.01, 1.0, 0.0),
+            Vec3F64::new(5.0, -3.0, 1.0),
+        )
+    }
+
+    /// `h` followed by a shift of `dx` pixels along x in the second image.
+    fn shifted(h: Mat3F64, dx: f64) -> Mat3F64 {
+        let shift = Mat3F64::from_cols(
+            Vec3F64::new(1.0, 0.0, 0.0),
+            Vec3F64::new(0.0, 1.0, 0.0),
+            Vec3F64::new(dx, 0.0, 1.0),
+        );
+        shift * h
+    }
+
+    fn map(h: &Mat3F64, p: Vec2F64) -> Vec2F64 {
+        let q = *h * Vec3F64::new(p.x, p.y, 1.0);
+        Vec2F64::new(q.x / q.z, q.y / q.z)
+    }
+
+    /// A 5×4 lattice over [0, 400] × [0, 300], mapped exactly by `h_true`.
+    fn lattice() -> (Vec<Vec2F64>, Vec<Vec2F64>) {
+        let x1: Vec<Vec2F64> = (0..20)
+            .map(|i| Vec2F64::new((i % 5) as f64 * 100.0, (i / 5) as f64 * 100.0))
+            .collect();
+        let x2 = x1.iter().map(|&p| map(&h_true(), p)).collect();
+        (x1, x2)
+    }
+
+    /// Add a match whose second point is `h_true(at) + (dx, 0)`; returns its index.
+    fn push(x1: &mut Vec<Vec2F64>, x2: &mut Vec<Vec2F64>, at: (f64, f64), dx: f64) -> usize {
+        let p = Vec2F64::new(at.0, at.1);
+        let q = map(&h_true(), p);
+        x1.push(p);
+        x2.push(Vec2F64::new(q.x + dx, q.y));
+        x1.len() - 1
+    }
+
+    /// A model with the mask, support and residual sum the run would report.
+    #[derive(Debug, PartialEq)]
+    struct Fit {
+        model: Mat3F64,
+        inliers: Vec<bool>,
+        support: usize,
+        residual: f64,
+    }
+
+    fn problem<'a>(x1: &'a [Vec2F64], x2: &'a [Vec2F64]) -> HomographyProblem<'a> {
+        HomographyProblem {
+            points: PointPairs::new(x1, x2),
+            thresh_sq: THRESHOLD * THRESHOLD,
+            candidate: None,
+        }
+    }
+
+    /// `h` scored on every match by the production scorer.
+    fn score(x1: &[Vec2F64], x2: &[Vec2F64], h: Mat3F64) -> Fit {
+        let mut ws = Workspace::new(vec![false; x1.len()]);
+        let s = TransferScorer.score_full(&problem(x1, x2), &h, &mut ws);
+        Fit {
+            model: h,
+            inliers: ws.mask,
+            support: s.support,
+            residual: s.objective.residual,
+        }
+    }
+
+    /// Run the refit schedule on an incumbent `h0` scored on all matches;
+    /// returns the incumbent before and after the final fit.
+    fn refit(x1: &[Vec2F64], x2: &[Vec2F64], h0: Mat3F64) -> (Fit, Fit) {
+        let n = x1.len();
+        let problem = problem(x1, x2);
+        let mut scorer = TransferScorer;
+        let mut ws = Workspace::new(vec![false; n]);
+        let mut best = Incumbent::new(vec![false; n]);
+        let s = scorer.score_full(&problem, &h0, &mut ws);
+        assert!(best.consider(&h0, s, &mut ws.mask, Ties::Strict));
+        let before = score(x1, x2, h0);
+        let mut termination = TwoViewCap::new(1, n, 4, 0.99);
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut stage = StageContext {
+            problem: &problem,
+            scorer: &mut scorer,
+            termination: &mut termination,
+            best: &mut best,
+            ws: &mut ws,
+            rng: &mut rng,
+            draws: 1,
+            improved: false,
+        };
+        HomographyRefit {
+            refit: true,
+            min_support: 4,
+        }
+        .final_fit(&mut stage);
+        let after = Fit {
+            model: best.model.expect("the incumbent keeps a model"),
+            inliers: best.inliers,
+            support: best.score.support,
+            residual: best.score.objective.residual,
+        };
+        (before, after)
+    }
+
+    /// The returned mask, support and residual sum are those of the returned model.
+    fn assert_describes_its_model(x1: &[Vec2F64], x2: &[Vec2F64], fit: &Fit) {
+        assert_eq!(fit, &score(x1, x2, fit.model));
+    }
+
+    #[test]
+    fn homography_refit_swaps_one_inlier_at_equal_count() {
+        let (mut x1, mut x2) = lattice();
+        let a = push(&mut x1, &mut x2, (200.0, 150.0), 1.4);
+        let b = push(&mut x1, &mut x2, (100.0, 250.0), -0.7);
+        let h0 = shifted(h_true(), 0.6);
+        let (before, after) = refit(&x1, &x2, h0);
+        assert_eq!(before.support, 21);
+        assert!(before.inliers[a] && !before.inliers[b]);
+
+        assert_ne!(after.model, h0, "the DLT refit must be kept");
+        assert!(!after.inliers[a] && after.inliers[b]);
+        assert_eq!(after.support, 21);
+        assert_describes_its_model(&x1, &x2, &after);
+    }
+
+    #[test]
+    fn homography_refit_that_loses_an_inlier_is_rejected() {
+        let (mut x1, mut x2) = lattice();
+        let a = push(&mut x1, &mut x2, (200.0, 150.0), 1.4);
+        let h0 = shifted(h_true(), 0.6);
+        let (before, after) = refit(&x1, &x2, h0);
+        assert_eq!(before.support, 21);
+        assert!(before.inliers[a]);
+        // The refit lowers the residual over the old inliers but drops `a`.
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn homography_refit_with_more_inliers_wins_despite_a_higher_residual() {
+        let (mut x1, mut x2) = lattice();
+        for i in 0..12 {
+            let at = (50.0 + (i % 4) as f64 * 100.0, 50.0 + (i / 4) as f64 * 100.0);
+            push(&mut x1, &mut x2, at, -0.9);
+        }
+        let h0 = shifted(h_true(), 0.6);
+        let (before, after) = refit(&x1, &x2, h0);
+        assert_eq!(before.support, 20);
+
+        assert_eq!(after.support, 32);
+        assert!(after.residual > before.residual);
+        assert_describes_its_model(&x1, &x2, &after);
+    }
+
+    #[test]
+    fn homography_refit_on_full_support_keeps_the_full_mask() {
+        let (x1, x2) = lattice();
+        let h0 = shifted(h_true(), 0.2);
+        let (before, after) = refit(&x1, &x2, h0);
+        assert_eq!(before.support, 20);
+
+        assert_ne!(after.model, h0, "the DLT refit must be kept");
+        assert_eq!(after.inliers, vec![true; 20]);
+        assert_eq!(after.support, 20);
+        assert_describes_its_model(&x1, &x2, &after);
+    }
+
+    /// A refit whose DLT fails leaves the incumbent as it was. Every second
+    /// point sits at (100, 100), which makes the DLT system singular; the rank-1
+    /// `h0` maps every first point there, so all 20 matches are inliers.
+    #[test]
+    fn homography_refit_that_fails_keeps_the_incumbent() {
+        let (x1, _) = lattice();
+        let x2 = vec![Vec2F64::new(100.0, 100.0); x1.len()];
+        let h0 = Mat3F64::from_cols(
+            Vec3F64::new(0.0, 0.0, 0.0),
+            Vec3F64::new(0.0, 0.0, 0.0),
+            Vec3F64::new(100.0, 100.0, 1.0),
+        );
+        assert!(homography_dlt(&x1, &x2).is_err());
+        let (before, after) = refit(&x1, &x2, h0);
+        assert_eq!(before.support, 20);
+
+        assert_eq!(after.model, h0);
+        assert_eq!(after.inliers, before.inliers);
+        assert_eq!(after.support, before.support);
+    }
 }

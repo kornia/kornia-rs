@@ -64,12 +64,11 @@ pub enum PnPRansacError {
     },
 }
 
-/// The non-minimal refit over the consensus set.
-///
 /// Which pose survives when the non-minimal refit has been attempted.
 ///
-/// The refit is only kept if it does not LOSE support against the pose RANSAC already selected.
-/// Two separate reasons:
+/// A successful refit is passed to `offer`, which scores it on every observation at the run's
+/// threshold and installs it, with its own inlier set, only if it does not LOSE support against
+/// the pose RANSAC already selected. Two separate reasons for the guard:
 ///
 /// - A refit that errors must not sink a run that already found a consensus. With an AP3P kernel
 ///   the consensus set was chosen by a solver that never validated EPnP on it, so a
@@ -84,22 +83,16 @@ pub enum PnPRansacError {
 /// way. Ties go to the refit, since with equal support the non-minimal fit uses more data.
 fn keep_better_of(
     refit: Result<PnPResult, PnPError>,
-    refit_inliers: usize,
-    best: &mut Incumbent<PnPResult, InlierCount>,
     method: PnPMethod,
+    offer: impl FnOnce(&PnPResult) -> bool,
 ) -> Refinement {
     match refit {
         Ok(pose) => {
-            // The legacy refit keeps the minimal pose's inlier set and its
-            // support (#1171 phase A preserves that stale mask); only the
-            // refit's own count ranks it.
-            if best.consider_keeping_mask(&pose, InlierCount(refit_inliers), Ties::AcceptTies) {
+            if offer(&pose) {
                 Refinement::Applied(method)
             } else {
                 log::debug!(
-                    "RANSAC refit scored {refit_inliers} inliers against the minimal-sample pose's \
-                     {}; keeping the latter",
-                    best.score.support
+                    "RANSAC refit scored fewer inliers than the minimal-sample pose; keeping the latter"
                 );
                 Refinement::RejectedWorse
             }
@@ -175,9 +168,9 @@ pub enum Refinement {
 pub struct PnPRansacResult {
     /// Best pose found by RANSAC.
     pub pose: PnPResult,
-    /// Indices of inlier correspondences, in increasing order. These are the
-    /// inliers of the best minimal-sample pose: an applied refit (see
-    /// [`Self::refinement`]) changes [`Self::pose`] but not this set.
+    /// Indices of the inlier correspondences of [`Self::pose`], in increasing
+    /// order, at the run's threshold. After an applied refit (see
+    /// [`Self::refinement`]) they are the refit's own inliers.
     pub inliers: Vec<usize>,
     /// Which solver produced [`Self::pose`] -- see [`Refinement`]. With an AP3P kernel and
     /// `refine: true` this is `Applied(EPnP(..))`, not the AP3P you passed in.
@@ -221,7 +214,8 @@ pub struct PnPRansacResult {
 ///   A refit that errors, or that scores fewer inliers, leaves the minimal-sample pose in place.
 ///   [`PnPRansacResult::refinement`] reports which of those happened, so the caller can see that
 ///   an AP3P request was answered by an EPnP fit rather than having to infer it. The returned
-///   [`PnPRansacResult::inliers`] are the minimal-sample pose's either way.
+///   [`PnPRansacResult::inliers`] are always the returned pose's own, scored on all observations
+///   at the threshold: the refit's after an applied refit, the minimal-sample pose's otherwise.
 /// - Minimum correspondence count is kernel- and refine-aware: AP3P with `refine: false` needs
 ///   only 3, everything else needs 4 because the EPnP refit does.
 ///
@@ -383,8 +377,7 @@ pub fn solve_pnp_ransac(
         }
     };
 
-    // An applied refit replaces the score but keeps the minimal pose's mask,
-    // so gate on the mask: that is the consensus set the refit started from.
+    // The mask is the returned pose's own inlier set, refit or not.
     let best_inliers: Vec<usize> = best
         .inliers
         .iter()
@@ -408,8 +401,8 @@ pub fn solve_pnp_ransac(
         }
     };
 
-    // Recompute reprojection error on inliers only; points the returned pose
-    // puts behind the camera are skipped.
+    // Reprojection RMSE over the returned pose's own inliers. The scorer never
+    // counts a point the pose puts behind the camera, so each has an error.
     let mut sum_sq_inliers: f32 = 0.0;
     for &index in &best_inliers {
         if let Some(squared_error) = problem.squared_error(&final_pose, index) {
@@ -662,7 +655,7 @@ struct PnpRefit {
     refinement: Refinement,
 }
 
-impl<'a, T, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for PnpRefit {
+impl<'a, T: Termination, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for PnpRefit {
     /// Refit on all inliers. A minimal solver cannot do this — AP3P rejects
     /// any count other than 3 — so the non-minimal refit always uses EPnP,
     /// the standard minimal-kernel / non-minimal-refit split. LM refinement is
@@ -696,12 +689,11 @@ impl<'a, T, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for PnpRefit {
         }
         let refit_method_reported = refit_method.clone();
         let refit = solve_pnp(&w_all, &i_all, problem.k, problem.distortion, refit_method);
-        // Score the refit on the SAME points and threshold that chose the
-        // consensus set, so the comparison in `keep_better_of` is like for like.
-        let refit_inliers = refit.as_ref().map_or(0, |pose| {
-            stage.scorer.score_full(problem, pose, stage.ws).support
+        // The refit is scored on the SAME observations and threshold that chose
+        // the consensus set; if kept, its own inlier set replaces the old one.
+        self.refinement = keep_better_of(refit, refit_method_reported, |pose| {
+            stage.consider_derived(pose, Ties::AcceptTies)
         });
-        self.refinement = keep_better_of(refit, refit_inliers, stage.best, refit_method_reported);
     }
 }
 
@@ -1102,67 +1094,90 @@ mod tests {
             converged: None,
         };
         let minimal = pose(Vec3AF32::new(1.0, 2.0, 3.0), 0.25);
-        let incumbent = |support: usize| {
-            let mut best = Incumbent::<PnPResult, InlierCount>::new(vec![true; support]);
+        // Six inliers out of eight observations.
+        let incumbent = || {
+            let mut best = Incumbent::<PnPResult, InlierCount>::new(
+                [[true; 6].as_slice(), &[false; 2]].concat(),
+            );
             best.model = Some(minimal.clone());
             best.score = Score {
-                objective: InlierCount(support),
-                support,
+                objective: InlierCount(6),
+                support: 6,
             };
             best
         };
+        // `offer` as `consider_derived` would make it: the refit scored on all
+        // observations, with `support` inliers in `mask`.
+        fn offer<'b>(
+            best: &'b mut Incumbent<PnPResult, InlierCount>,
+            support: usize,
+            mask: &[bool],
+        ) -> impl FnOnce(&PnPResult) -> bool + 'b {
+            let mut mask = mask.to_vec();
+            let score = Score {
+                objective: InlierCount(support),
+                support,
+            };
+            move |pose| best.consider(pose, score, &mut mask, Ties::AcceptTies)
+        }
 
-        // Refit failed: the minimal-sample pose comes back UNTOUCHED.
-        let mut best = incumbent(6);
+        // Refit failed: the minimal-sample pose comes back UNTOUCHED, and nothing is offered.
+        let mut best = incumbent();
         let how = keep_better_of(
             Err(PnPError::SvdFailed("degenerate consensus set".to_string())),
-            0,
-            &mut best,
             PnPMethod::EPnPDefault,
+            |_| unreachable!("a failed refit must not be offered"),
         );
+        assert!(matches!(how, Refinement::Failed));
         let kept = best
             .model
+            .take()
             .expect("a failed refit must not discard the minimal-sample pose");
-        assert!(matches!(how, Refinement::Failed));
         assert_eq!(kept.rotation, minimal.rotation);
         assert_eq!(kept.translation, minimal.translation);
 
-        // Refit succeeded with equal support: ties go to the refit, but the
-        // minimal pose's inlier mask stays (the phase-A stale mask).
+        // Refit succeeded with equal support: ties go to the refit, which brings
+        // its own inlier set (one observation in, one out).
         let refined = pose(Vec3AF32::new(9.0, 9.0, 9.0), 0.01);
-        let mut best = incumbent(6);
-        let how = keep_better_of(Ok(refined.clone()), 6, &mut best, PnPMethod::EPnPDefault);
+        let swapped = [false, true, true, true, true, true, true, false];
+        let mut best = incumbent();
+        let how = keep_better_of(
+            Ok(refined.clone()),
+            PnPMethod::EPnPDefault,
+            offer(&mut best, 6, &swapped),
+        );
+        assert!(matches!(how, Refinement::Applied(_)));
         assert_eq!(
             best.model
+                .as_ref()
                 .expect("a successful refit must be used")
                 .translation,
             refined.translation
         );
-        assert!(matches!(how, Refinement::Applied(_)));
-        assert_eq!(best.inliers, vec![true; 6]);
+        assert_eq!(best.inliers, swapped);
 
         // ...but a refit that LOSES support is discarded. This is the case that silently undid an
         // AP3P caller's choice of kernel: EPnP succeeds, scores worse, and won anyway.
-        let mut best = incumbent(6);
-        let how = keep_better_of(Ok(refined.clone()), 4, &mut best, PnPMethod::EPnPDefault);
+        let mut best = incumbent();
+        let how = keep_better_of(
+            Ok(refined.clone()),
+            PnPMethod::EPnPDefault,
+            offer(
+                &mut best,
+                4,
+                &[true, true, true, true, false, false, false, false],
+            ),
+        );
+        assert!(matches!(how, Refinement::RejectedWorse));
         assert_eq!(
             best.model
+                .as_ref()
                 .expect("losing support must fall back, not fail")
                 .translation,
             minimal.translation,
             "a refit with fewer inliers must not replace the minimal-sample pose"
         );
-        assert!(matches!(how, Refinement::RejectedWorse));
-
-        // Nothing to fall back to: still nothing, and the caller turns that into an error.
-        let mut best = Incumbent::<PnPResult, InlierCount>::new(Vec::new());
-        keep_better_of(
-            Err(PnPError::SvdFailed("x".to_string())),
-            0,
-            &mut best,
-            PnPMethod::EPnPDefault,
-        );
-        assert!(best.model.is_none());
+        assert_eq!(best.inliers, [[true; 6].as_slice(), &[false; 2]].concat());
     }
 
     /// An equal-support refit wins the tie: the returned pose is the EPnP refit
@@ -1875,23 +1890,8 @@ mod tests {
             image.push(Vec2F32::new(image[1].x + dx, image[1].y));
         }
         let k = k_default();
-        let (intr_x, intr_y) = intrinsics_as_vectors(&k);
         let base = PnPMethod::AP3PDefault;
-        let mut problem = PnpProblem {
-            world: &world,
-            image: &image,
-            k: &k,
-            distortion: None,
-            base: &base,
-            is_ap3p: true,
-            sample_size: AP3P_SAMPLE_SIZE,
-            intr_x,
-            intr_y,
-            w_min: Vec::new(),
-            i_min: Vec::new(),
-            draws: 0,
-            candidates: Vec::new(),
-        };
+        let mut problem = pnp_problem(&world, &image, &k, &base);
         let n = world.len();
         let sprt = SPRTConfig {
             epsilon: 0.5,
@@ -1920,5 +1920,222 @@ mod tests {
         );
         assert!(parts.scorer.reused > 0, "no pose passed SPRT");
         assert!(!best.inliers[13], "a point behind the camera is an outlier");
+    }
+
+    /// A `PnpProblem` over `world`/`image` for schedule-level tests.
+    fn pnp_problem<'a>(
+        world: &'a [Vec3AF32],
+        image: &'a [Vec2F32],
+        k: &'a Mat3AF32,
+        base: &'a PnPMethod,
+    ) -> PnpProblem<'a> {
+        let (intr_x, intr_y) = intrinsics_as_vectors(k);
+        let is_ap3p = matches!(base, PnPMethod::AP3P(_) | PnPMethod::AP3PDefault);
+        PnpProblem {
+            world,
+            image,
+            k,
+            distortion: None,
+            base,
+            is_ap3p,
+            sample_size: if is_ap3p {
+                AP3P_SAMPLE_SIZE
+            } else {
+                EPNP_MIN_SAMPLE_SIZE
+            },
+            intr_x,
+            intr_y,
+            w_min: Vec::new(),
+            i_min: Vec::new(),
+            draws: 0,
+            candidates: Vec::new(),
+        }
+    }
+
+    /// Inlier threshold (px, strict) of the refit fixtures.
+    const REFIT_THRESHOLD_PX: f32 = 1.0;
+
+    /// A 5×4×2 lattice seen exactly by [`pose_gt`], plus `extra` points whose
+    /// image is their exact projection shifted by `dx` pixels along x.
+    fn refit_scene(extra: &[([f32; 3], f32)]) -> (Vec<Vec3AF32>, Vec<Vec2F32>) {
+        let (r, t) = pose_gt();
+        let mut world: Vec<Vec3AF32> = (0..40)
+            .map(|i| {
+                Vec3AF32::new(
+                    -0.2 + (i % 5) as f32 * 0.1,
+                    -0.15 + ((i / 5) % 4) as f32 * 0.1,
+                    if i < 20 { -0.05 } else { 0.05 },
+                )
+            })
+            .collect();
+        let mut image = project_exact(&world, &r, &t);
+        for &(p, dx) in extra {
+            let p = Vec3AF32::new(p[0], p[1], p[2]);
+            let q = project_exact(&[p], &r, &t)[0];
+            world.push(p);
+            image.push(Vec2F32::new(q.x + dx, q.y));
+        }
+        (world, image)
+    }
+
+    /// [`pose_gt`] with its translation shifted by `dx` metres along x.
+    fn shifted_pose_gt(dx: f32) -> PnPResult {
+        let (r, t) = pose_gt();
+        PnPResult {
+            rotation: Mat3AF32::from_cols(
+                Vec3AF32::new(r[0][0], r[1][0], r[2][0]),
+                Vec3AF32::new(r[0][1], r[1][1], r[2][1]),
+                Vec3AF32::new(r[0][2], r[1][2], r[2][2]),
+            ),
+            translation: Vec3AF32::new(t[0] + dx, t[1], t[2]),
+            rvec: Vec3AF32::ZERO,
+            reproj_rmse: None,
+            num_iterations: None,
+            converged: None,
+        }
+    }
+
+    /// `pose` scored on every observation by the production scorer.
+    fn pnp_mask(problem: &PnpProblem<'_>, pose: &PnPResult) -> (Vec<bool>, usize) {
+        let mut ws = Workspace::new(vec![false; problem.world.len()]);
+        let s = ReprojectionScorer {
+            threshold_px: REFIT_THRESHOLD_PX,
+        }
+        .score_full(problem, pose, &mut ws);
+        (ws.mask, s.support)
+    }
+
+    /// Run the EPnP refit schedule on `incumbent`, scored on all observations.
+    /// Returns the incumbent after the final fit and the reported refinement.
+    fn run_pnp_refit(
+        world: &[Vec3AF32],
+        image: &[Vec2F32],
+        incumbent: &PnPResult,
+    ) -> (Incumbent<PnPResult, InlierCount>, Refinement) {
+        let k = k_default();
+        let base = PnPMethod::EPnPDefault;
+        let problem = pnp_problem(world, image, &k, &base);
+        let n = world.len();
+        let mut scorer = ReprojectionScorer {
+            threshold_px: REFIT_THRESHOLD_PX,
+        };
+        let mut ws = Workspace::new(vec![false; n]);
+        let mut best = Incumbent::new(vec![false; n]);
+        let s = scorer.score_full(&problem, incumbent, &mut ws);
+        assert!(best.consider(incumbent, s, &mut ws.mask, Ties::Strict));
+        let mut termination = Draws(1);
+        let mut rng = engine::run_rng(Some(0));
+        let mut schedule = PnpRefit {
+            refine: true,
+            min_support: MIN_CORRESPONDENCES,
+            refinement: Refinement::Skipped,
+        };
+        let mut stage = StageContext {
+            problem: &problem,
+            scorer: &mut scorer,
+            termination: &mut termination,
+            best: &mut best,
+            ws: &mut ws,
+            rng: &mut rng,
+            draws: 1,
+            improved: false,
+        };
+        schedule.final_fit(&mut stage);
+        (best, schedule.refinement)
+    }
+
+    /// Shift (m) of the incumbent's translation: about 0.6 px at this depth.
+    const INCUMBENT_SHIFT_M: f32 = 0.001_125;
+    /// A: in for the shifted incumbent (~0.8 px), out for the refit (~1.4 px).
+    const POINT_A: ([f32; 3], f32) = ([0.05, 0.05, 0.0], 1.4);
+    /// B: out for the shifted incumbent (~1.3 px), in for the refit (~0.7 px).
+    const POINT_B: ([f32; 3], f32) = ([-0.05, -0.1, 0.0], -0.7);
+
+    #[test]
+    fn pnp_refit_swaps_one_inlier_at_equal_count() {
+        let (world, image) = refit_scene(&[POINT_A, POINT_B]);
+        let (a, b) = (40, 41);
+        let incumbent = shifted_pose_gt(INCUMBENT_SHIFT_M);
+        let k = k_default();
+        let base = PnPMethod::EPnPDefault;
+        let problem = pnp_problem(&world, &image, &k, &base);
+        let (before, support_before) = pnp_mask(&problem, &incumbent);
+        assert_eq!(support_before, 41);
+        assert!(before[a] && !before[b]);
+
+        let (best, refinement) = run_pnp_refit(&world, &image, &incumbent);
+        assert!(matches!(refinement, Refinement::Applied(_)));
+        let pose = best.model.expect("the refit pose is returned");
+        let (mask, support) = pnp_mask(&problem, &pose);
+        assert!(!mask[a] && mask[b], "the refit must move A out and B in");
+        assert_eq!(best.inliers, mask);
+        assert_eq!(best.score.support, support);
+        assert_eq!(support, support_before);
+    }
+
+    #[test]
+    fn pnp_refit_with_fewer_inliers_is_rejected() {
+        let (world, image) = refit_scene(&[POINT_A]);
+        let incumbent = shifted_pose_gt(INCUMBENT_SHIFT_M);
+        let k = k_default();
+        let base = PnPMethod::EPnPDefault;
+        let problem = pnp_problem(&world, &image, &k, &base);
+        let (before, support_before) = pnp_mask(&problem, &incumbent);
+        assert_eq!(support_before, 41);
+
+        let (best, refinement) = run_pnp_refit(&world, &image, &incumbent);
+        assert!(matches!(refinement, Refinement::RejectedWorse));
+        let pose = best.model.expect("the incumbent pose is kept");
+        assert_eq!(pose.rotation, incumbent.rotation);
+        assert_eq!(pose.translation, incumbent.translation);
+        assert_eq!(best.inliers, before);
+        assert_eq!(best.score.support, support_before);
+    }
+
+    /// Through the public entry point, with noise and outliers: the returned
+    /// inliers are exactly the returned pose's, and its RMSE is over them.
+    #[test]
+    fn solve_pnp_ransac_result_describes_its_pose() -> Result<(), PnPRansacError> {
+        let (mut world, mut image) = refit_scene(&[]);
+        let mut state: u64 = 0x504E_5052;
+        let mut uniform = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        // ±0.8 px against a 1 px threshold: the refit moves points across it.
+        for q in image.iter_mut() {
+            *q = Vec2F32::new(q.x + (uniform() - 0.5) * 1.6, q.y + (uniform() - 0.5) * 1.6);
+        }
+        for j in 0..10 {
+            world.push(Vec3AF32::new(-0.2 + j as f32 * 0.04, 0.1, 0.0));
+            image.push(Vec2F32::new(uniform() * 1280.0, uniform() * 960.0));
+        }
+        let k = k_default();
+        let params = RansacParams {
+            max_iterations: 200,
+            reproj_threshold_px: REFIT_THRESHOLD_PX,
+            confidence: 0.99,
+            random_seed: Some(3),
+            refine: true,
+            sprt: None,
+        };
+        let res = solve_pnp_ransac(&world, &image, &k, None, PnPMethod::EPnPDefault, &params)?;
+        assert!(matches!(res.refinement, Refinement::Applied(_)));
+
+        let base = PnPMethod::EPnPDefault;
+        let problem = pnp_problem(&world, &image, &k, &base);
+        let (mask, _) = pnp_mask(&problem, &res.pose);
+        let expected: Vec<usize> = (0..world.len()).filter(|&i| mask[i]).collect();
+        assert_eq!(res.inliers, expected);
+        let sum: f32 = res
+            .inliers
+            .iter()
+            .filter_map(|&i| problem.squared_error(&res.pose, i))
+            .sum();
+        let rmse = (sum / res.inliers.len() as f32).sqrt();
+        assert_eq!(res.pose.reproj_rmse, Some(rmse));
+        Ok(())
     }
 }
