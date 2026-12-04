@@ -1231,10 +1231,11 @@ fn test_cheirality_ambiguity_guard_permissive_default() {
 /// of both cameras. 40 points on a tilted plane plus 6 off it: the off-plane
 /// points let the 8-point F-RANSAC pass its rank check (a purely planar scene
 /// fails there with `RansacFailure`, before the guard runs), and H still holds
-/// 40/46 > 0.8 of F's inliers, so the pose comes from the homography. The two
-/// decompositions then pass 37 and 36 of the 40 plane points, and the 37 is
+/// 40/46 > 0.8 of F's inliers, so the homography wins the model selection. Its
+/// two decompositions then pass 37 and 36 of the 40 plane points, and the 37 is
 /// the wrong one (3.3° off the true rotation): without the guard this scene
-/// returns that pose as `Ok`.
+/// returns that pose. The guard rejects it, and the estimator falls back to the
+/// epipolar pose, which is the true one.
 #[test]
 fn test_cheirality_ambiguity_guard_fires_on_dominant_plane() {
     let k = Mat3F64::from_cols(
@@ -1282,25 +1283,17 @@ fn test_cheirality_ambiguity_guard_fires_on_dominant_plane() {
         .homography_ransac(seeded)
         .build();
 
-    match est.estimate(&x1, &x2, &k, &k) {
-        Err(TwoViewError::AmbiguousCheirality {
-            best,
-            second,
-            ratio,
-            max_ratio,
-        }) => {
-            assert_eq!(
-                max_ratio,
-                TriangulationConfig::default().cheirality_ambiguity_max
-            );
-            assert!(
-                best >= second && ratio > max_ratio,
-                "{best} {second} {ratio}"
-            );
-            assert!(best >= 30, "most plane points pass cheirality: {best}");
-        }
-        other => panic!("a dominant plane must be ambiguous, got {other:?}"),
-    }
+    let result = est
+        .estimate(&x1, &x2, &k, &k)
+        .expect("the epipolar pose after the ambiguous homography");
+    assert!(
+        matches!(result.model, TwoViewModel::Fundamental(_)),
+        "the ambiguous homography pose must not be returned"
+    );
+    let rot_err = rot_err_deg(&result.rotation, &r);
+    let t_err = t_err_deg(&result.translation, &t);
+    assert!(rot_err < 0.5, "rotation error {rot_err} deg");
+    assert!(t_err < 2.0, "translation direction error {t_err} deg");
 }
 
 // -------- LM refinement tests --------
