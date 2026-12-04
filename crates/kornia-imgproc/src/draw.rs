@@ -13,8 +13,9 @@ use kornia_image::Image;
 /// the order of `p0` and `p1`: `draw_line(a, b)` and `draw_line(b, a)` set the same pixels.
 /// Vertical lines (equal `x`) are not swapped; they are symmetric anyway.
 ///
-/// With `thickness == 1` the output is meant to match OpenCV's `cv2.line` with `LINE_8`. Thick
-/// lines (`thickness > 1`) use a different, axis-aligned span and are not meant to match OpenCV's
+/// With `thickness == 1` the output follows OpenCV's `cv2.line` with `LINE_8`, but the match is
+/// approximate: it is not guaranteed to be pixel-identical for every segment. Thick lines
+/// (`thickness > 1`) use a different, axis-aligned span and are not meant to match OpenCV's
 /// thick-line rasteriser.
 ///
 /// # Arguments
