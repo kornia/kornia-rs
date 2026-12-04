@@ -22,10 +22,12 @@ impl Default for SmolVlmConfig {
     }
 }
 
+/// Errors returned by [`super::SmolVlm`] model loading and inference.
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum SmolVlmError {
     #[error("Failed to load model from Hugging Face Hub: {0}")]
-    FailedToLoadModel(String),
+    FailedToLoadModel(#[from] crate::HubError),
 
     #[error(transparent)]
     CandleError(#[from] candle_core::Error),

@@ -82,11 +82,10 @@ numpy = "0.30"
 pyo3 = "0.30"
 rand = "0.10"
 rayon = "1.12"
-# Use native-tls (OS TLS) instead of reqwest's default rustls+aws-lc-rs: aws-lc-sys
-# fails to C-build on macOS-arm64 CI. native-tls/openssl-sys is ALREADY in the
-# workspace graph (via hf-hub), so this reuses an existing dependency with no new
-# build deps. (reqwest is a dev-dependency, used by the gstreamer bench to download
-# a test video.)
+# Use native-tls (OS TLS) instead of reqwest's default rustls+aws-lc-rs for
+# kornia-io's dev-dependency (used by the gstreamer bench to download a test
+# video); aws-lc-sys fails to C-build on macOS-arm64 CI. Note that hf-hub 1.0
+# now pulls in rustls (no longer native-tls).
 reqwest = { version = "0.13", default-features = false, features = [
   "blocking",
   "native-tls"

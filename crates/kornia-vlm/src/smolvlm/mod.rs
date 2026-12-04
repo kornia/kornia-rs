@@ -9,6 +9,7 @@ use std::io::Write;
 
 use crate::{
     context::InferenceContext,
+    hub::HubClient,
     smolvlm::{
         model::SmolModel,
         preprocessor::SmolVlmImagePreprocessor,
@@ -17,7 +18,6 @@ use crate::{
 };
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_transformers::generation::{LogitsProcessor, Sampling};
-use hf_hub::{split_id, HFClientSync};
 use kornia_image::Image;
 use log::debug;
 use preprocessor::get_prompt_split_image;
@@ -330,18 +330,12 @@ impl SmolVlm {
         self.image_history.len()
     }
 
-    // utility function to load the model
+    /// Loads the SmolVLM model weights and tokenizer from the Hugging Face Hub.
     fn load_model(dtype: DType, device: &Device) -> Result<(SmolModel, Tokenizer), SmolVlmError> {
         let tokenizer = Tokenizer::from_pretrained("HuggingFaceTB/SmolVLM-Instruct", None)?;
-        let client =
-            HFClientSync::new().map_err(|e| SmolVlmError::FailedToLoadModel(e.to_string()))?;
-        let (owner, name) = split_id("HuggingFaceTB/SmolVLM-Instruct");
-        let repo = client.model(owner, name);
-        let weights = repo
-            .download_file()
-            .filename("model.safetensors")
-            .send()
-            .map_err(|e| SmolVlmError::FailedToLoadModel(e.to_string()))?;
+        let client = HubClient::new()?;
+        let weights =
+            client.download_file("HuggingFaceTB/SmolVLM-Instruct", "model.safetensors", None)?;
         let mut weights = candle_core::safetensors::load(weights, device)?;
 
         for value in weights.values_mut() {

@@ -7,11 +7,11 @@ use std::fs;
 
 use candle_core::{DType, IndexOp, Tensor};
 use candle_transformers::generation::{LogitsProcessor, Sampling};
-use hf_hub::{split_id, HFClientSync};
 use minijinja::{context, AutoEscape, Environment};
 use serde::Serialize;
 use tokenizers::Tokenizer;
 
+use crate::hub::HubClient;
 use crate::smolvlm2::{SmolVlm2Config, SmolVlm2Error};
 
 #[allow(dead_code)] // TODO: implement System role support
@@ -57,23 +57,20 @@ pub struct TextProcessor {
 impl TextProcessor {
     const EPSILON: f32 = 1e-5;
 
-    pub fn new(identifier: String, config: SmolVlm2Config) -> Result<Self, SmolVlm2Error> {
+    /// Creates a new `TextProcessor` by loading `tokenizer_config.json` and the tokenizer
+    /// for `identifier` via `client`.
+    pub(crate) fn new(
+        identifier: String,
+        config: SmolVlm2Config,
+        client: &HubClient,
+    ) -> Result<Self, SmolVlm2Error> {
         let logits_processor = if config.do_sample {
             LogitsProcessor::new(config.seed, Some(config.temp), Some(config.top_p))
         } else {
             LogitsProcessor::from_sampling(config.seed, Sampling::ArgMax)
         };
 
-        let client =
-            HFClientSync::new().map_err(|e| SmolVlm2Error::FailedToLoadModel(e.to_string()))?;
-        let (owner, name) = split_id(&identifier);
-        let repo = client.model(owner, name);
-
-        let path = repo
-            .download_file()
-            .filename("tokenizer_config.json")
-            .send()
-            .map_err(|e| SmolVlm2Error::FailedToLoadModel(e.to_string()))?;
+        let path = client.download_file(&identifier, "tokenizer_config.json", None)?;
         let data = fs::read_to_string(path.clone())?;
         let tokenizer_config = serde_json::from_str::<serde_json::Value>(&data)?;
         let template_str = tokenizer_config["chat_template"]
