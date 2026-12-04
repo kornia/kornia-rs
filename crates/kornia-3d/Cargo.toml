@@ -55,6 +55,11 @@ name = "bench_affine_ba"
 harness = false
 name = "bench_dense_llt"
 
+[[bench]]
+harness = false
+name = "bench_pnp"
+required-features = ["testing"]
+
 [dependencies]
 bincode = { workspace = true }
 cudarc = { workspace = true, optional = true }
@@ -95,6 +100,8 @@ cuda = [
   "kornia-oxide-kernels/ptx",
   "kornia-tensor/cuda",
 ]
+# Exposes `test_utils` so the benchmarks use the same scenes as the unit tests.
+testing = []
 
 [lints.rust]
 # Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
