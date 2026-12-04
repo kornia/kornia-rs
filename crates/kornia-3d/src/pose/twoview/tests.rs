@@ -1291,7 +1291,14 @@ fn test_cheirality_ambiguity_guard_fires_on_dominant_plane() {
         "the ambiguous homography pose must not be returned"
     );
     let rot_err = rot_err_deg(&result.rotation, &r);
-    let t_err = t_err_deg(&result.translation, &t);
+    // Signed: the opposite translation is a different pose.
+    let t_err = result
+        .translation
+        .normalize()
+        .dot(t.normalize())
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
     assert!(rot_err < 0.5, "rotation error {rot_err} deg");
     assert!(t_err < 2.0, "translation direction error {t_err} deg");
 }
