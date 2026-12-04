@@ -1183,14 +1183,22 @@ impl SubmapTsdf {
         Ok(())
     }
 
-    fn cast(&self, ws: &TsdfWorkspace, size: ImageSize, out: RayOut<'_>) {
+    /// Raycasts the views the workspace holds into `out`, rows in parallel
+    /// inside a pool (see `raycast_into`).
+    fn cast(&self, ws: &TsdfWorkspace, size: ImageSize, out: RayOut<'_>) -> Result<(), TsdfError> {
         let slots = &ws.ray_slots;
-        raycast_views(size, &ws.ray_params, |i| self.view(slots[i] as usize), out);
+        raycast_views(size, &ws.ray_params, |i| self.view(slots[i] as usize), out)
     }
 
     /// Raycasts a pinhole view of the selected submaps: each submap is
     /// marched in its own frame, ascending id, and the smallest hit depth
     /// wins (the lower id on a tie). Outputs are in the camera frame.
+    ///
+    /// Inside a rayon pool of more than one thread (`pool.install`) the
+    /// rows run in parallel, with the same bits; elsewhere serially. Each
+    /// pool's workers are checked once, on its first call, so they must
+    /// keep the default FP environment for the pool's lifetime (any
+    /// `TsdfKernel`).
     ///
     /// # Arguments
     ///
@@ -1222,13 +1230,18 @@ impl SubmapTsdf {
         let size = maps.size();
         self.collect_rays(ws, camera, size, world_from_camera, &filter, params)?;
         let out = maps_out(params, maps)?;
-        self.cast(ws, size, out);
-        Ok(())
+        self.cast(ws, size, out)
     }
 
     /// Raycasts every level of an RGB-D ICP pyramid (vertex and normal
     /// maps at each level's camera) from the selected submaps. The levels'
     /// depth sigmas are dropped.
+    ///
+    /// Inside a rayon pool of more than one thread (`pool.install`) the
+    /// rows run in parallel, with the same bits; elsewhere serially. Each
+    /// pool's workers are checked once, on its first call, so they must
+    /// keep the default FP environment for the pool's lifetime (any
+    /// `TsdfKernel`).
     ///
     /// # Arguments
     ///
@@ -1268,7 +1281,7 @@ impl SubmapTsdf {
                 &filter,
                 &params,
             )?;
-            self.cast(ws, size, level_out(level)?);
+            self.cast(ws, size, level_out(level)?)?;
         }
         Ok(())
     }

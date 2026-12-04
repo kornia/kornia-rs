@@ -223,6 +223,7 @@ fn median_p95(x: &[f64]) -> (f64, f64) {
     (pct(0.5), pct(0.95))
 }
 
+/// Maps the two CP-SLAM agents into submaps and writes a Rerun `.rrd` file.
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
     let kernel = match args.kernel.as_str() {
@@ -255,11 +256,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let last = frames.last().copied().unwrap_or(0).max(1) as f64;
     let pivot = agents[1].poses[0].translation;
 
+    // Replica's published cx/cy (599.5, 339.5) put pixel centres at
+    // half-integers; kornia's at integers, hence -0.5. Open3D's truncating
+    // projection applies the same shift.
     let camera = PinholeCamera {
         fx: 600.0,
         fy: 600.0,
-        cx: 599.5,
-        cy: 339.5,
+        cx: 599.0,
+        cy: 339.0,
         ..PinholeCamera::IDENTITY
     };
     let size = ImageSize {

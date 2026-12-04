@@ -6,6 +6,7 @@ use kornia_oxide_kernels::tsdf_core::{self as tc, VoxelSampler};
 
 use super::sensor::{check_image_size, pinhole_constants};
 use super::volume::VolumeRef;
+use super::workspace::check_pool_fp_env;
 use super::{check_fp_env, check_pose, rigid_from_pose, StdOps, TsdfError, TsdfLayout, TsdfVolume};
 use crate::camera::PinholeCamera;
 use crate::depth::check_host;
@@ -200,34 +201,72 @@ pub(crate) fn core_params_composed(
     })
 }
 
+/// Rows per serial task of the parallel raycast.
+const RAY_ROWS: usize = 8;
+
 /// Raycasts volumes `view(v)`, with constants `rps[v]`, into `out`: per
 /// pixel the smallest hit `z` wins, the lower `v` on a tie; pixels without
-/// a hit are zero.
+/// a hit are zero. Rows run in parallel inside a rayon pool of more than
+/// one thread (same bits either way; `rayon::join` does not allocate here).
+///
+/// # Errors
+///
+/// [`TsdfError::FpEnvironment`] when a pool worker's FP environment is not
+/// the default.
 pub(crate) fn raycast_views<'v>(
     size: ImageSize,
     rps: &[tc::RaycastParams],
-    view: impl Fn(usize) -> VolumeRef<'v>,
+    view: impl Fn(usize) -> VolumeRef<'v> + Sync,
+    out: RayOut<'_>,
+) -> Result<(), TsdfError> {
+    let par = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1;
+    if par {
+        check_pool_fp_env()?;
+    }
+    let grain = if par { RAY_ROWS } else { size.height };
+    ray_rows(size.width, 0, size.height, grain, rps, &view, out);
+    Ok(())
+}
+
+/// Rows `[y0, y0 + h)` into `out` (which holds exactly those rows), halved
+/// with `rayon::join` down to `grain` rows.
+fn ray_rows<'v>(
+    w: usize,
+    y0: usize,
+    h: usize,
+    grain: usize,
+    rps: &[tc::RaycastParams],
+    view: &(impl Fn(usize) -> VolumeRef<'v> + Sync),
     out: RayOut<'_>,
 ) {
+    if h > grain {
+        let m = h / 2;
+        let (a, b) = out.split_at(m * w);
+        rayon::join(
+            || ray_rows(w, y0, m, grain, rps, view, a),
+            || ray_rows(w, y0 + m, h - m, grain, rps, view, b),
+        );
+        return;
+    }
     let RayOut {
         mut depth,
         vertices,
         normals,
         mut colors,
     } = out;
-    let w = size.width;
-    for i in 0..size.width * size.height {
-        let (px, py) = ((i % w) as u32, (i / w) as u32);
+    for i in 0..w * h {
+        let g = y0 * w + i;
+        let (px, py) = ((g % w) as u32, (g / w) as u32);
         let mut best: Option<(tc::RayHit, usize)> = None;
         for (v, rp) in rps.iter().enumerate() {
-            if let Some(h) = tc::raycast_pixel::<StdOps, _>(rp, &view(v), px, py)
-                && best.as_ref().is_none_or(|(b, _)| h.z < b.z)
+            if let Some(hit) = tc::raycast_pixel::<StdOps, _>(rp, &view(v), px, py)
+                && best.as_ref().is_none_or(|(b, _)| hit.z < b.z)
             {
-                best = Some((h, v));
+                best = Some((hit, v));
             }
         }
         let (z, vert, norm) = match &best {
-            Some((h, _)) => (h.z, h.vertex, h.normal),
+            Some((hit, _)) => (hit.z, hit.vertex, hit.normal),
             None => (0.0, [0.0; 3], [0.0; 3]),
         };
         if let Some(d) = depth.as_deref_mut() {
@@ -237,11 +276,47 @@ pub(crate) fn raycast_views<'v>(
         normals[3 * i..3 * i + 3].copy_from_slice(&norm);
         if let Some(c) = colors.as_deref_mut() {
             let rgb = match &best {
-                Some((h, v)) => hit_color(&view(*v), &rps[*v], h.point),
+                Some((hit, v)) => hit_color(&view(*v), &rps[*v], hit.point),
                 None => [0; 3],
             };
             c[3 * i..3 * i + 3].copy_from_slice(&rgb);
         }
+    }
+}
+
+impl<'a> RayOut<'a> {
+    /// The first `px` pixels and the rest.
+    fn split_at(self, px: usize) -> (RayOut<'a>, RayOut<'a>) {
+        let (d0, d1) = match self.depth {
+            Some(d) => {
+                let (a, b) = d.split_at_mut(px);
+                (Some(a), Some(b))
+            }
+            None => (None, None),
+        };
+        let (v0, v1) = self.vertices.split_at_mut(3 * px);
+        let (n0, n1) = self.normals.split_at_mut(3 * px);
+        let (c0, c1) = match self.colors {
+            Some(c) => {
+                let (a, b) = c.split_at_mut(3 * px);
+                (Some(a), Some(b))
+            }
+            None => (None, None),
+        };
+        (
+            RayOut {
+                depth: d0,
+                vertices: v0,
+                normals: n0,
+                colors: c0,
+            },
+            RayOut {
+                depth: d1,
+                vertices: v1,
+                normals: n1,
+                colors: c1,
+            },
+        )
     }
 }
 
@@ -338,6 +413,12 @@ impl TsdfVolume {
     /// The normal is the trilinear gradient of the 8 surrounding voxels
     /// (zero unless all are valid), in the camera frame, facing the camera.
     ///
+    /// Inside a rayon pool of more than one thread (`pool.install`) the
+    /// rows run in parallel, with the same bits; elsewhere serially. Each
+    /// pool's workers are checked once, on its first call, so they must
+    /// keep the default FP environment for the pool's lifetime (any
+    /// `TsdfKernel`).
+    ///
     /// # Arguments
     ///
     /// * `camera` - Intrinsics of the view, without distortion; the maps
@@ -368,13 +449,14 @@ impl TsdfVolume {
         let rp = core_params(&self.layout, &k, volume_from_camera, params)?;
         let out = maps_out(params, maps)?;
         let view = self.view();
-        raycast_views(size, &[rp], |_| view, out);
-        Ok(())
+        raycast_views(size, &[rp], |_| view, out)
     }
 
     /// Raycasts into an RGB-D ICP level (vertex and normal maps, at the
     /// level's camera), so frame-to-model ICP consumes the model view. The
     /// level's depth sigmas are dropped.
+    ///
+    /// Rows run in parallel inside a rayon pool, as in [`Self::raycast_into`].
     ///
     /// # Arguments
     ///
@@ -406,11 +488,12 @@ impl TsdfVolume {
         let k = check_raycast(level.camera(), size, &params, self.pools.color)?;
         let rp = core_params(&self.layout, &k, volume_from_camera, &params)?;
         let view = self.view();
-        raycast_views(size, &[rp], |_| view, level_out(level)?);
-        Ok(())
+        raycast_views(size, &[rp], |_| view, level_out(level)?)
     }
 
     /// Raycasts every level of an RGB-D ICP pyramid at its own camera.
+    ///
+    /// Rows run in parallel inside a rayon pool, as in [`Self::raycast_into`].
     ///
     /// # Arguments
     ///
