@@ -9,9 +9,9 @@ pure-Rust, `cuda`, and `turbojpeg` optional features enabled. Breaking changes
 require `changelog.d/<PR>.breaking.md`; tool/build errors always fail.
 
 Scope limits:
-- Only changes under `crates/<crate>/` (for crates listed in `PUBLISH_ORDER`)
-  trigger checks; root `Cargo.toml` / `Cargo.lock`-only edits are not mapped
-  to dependent crates.
+- Only changes under `crates/<crate>/` (or `PUBLISH_ORDER` removals in
+  `scripts/release_rust.sh`) trigger checks; root `Cargo.toml` /
+  `Cargo.lock`-only edits are not mapped to dependent crates.
 - Optional feature surfaces excluded from `cargo semver-checks` builds:
   `gstreamer` and `v4l` (`kornia-io`), `opencv_bench` (`kornia-imgproc`), and
   `ptx` (`kornia-oxide-kernels`). Removal of any non-`default` feature
@@ -42,11 +42,11 @@ def _git(args: Sequence[str], root: Path = ROOT, check: bool = True):
     return subprocess.run(["git", *args], cwd=root, check=check, capture_output=True, text=True)
 
 
-def parse_publish_order(release_script: Path = RELEASE_SCRIPT) -> list[str]:
-    """Parse `PUBLISH_ORDER=(...)` line-by-line from `scripts/release_rust.sh`."""
+def parse_publish_order_text(text: str, source: str | Path = "<text>") -> list[str]:
+    """Parse `PUBLISH_ORDER=(...)` line-by-line from `release_rust.sh` text."""
     crates: list[str] = []
     in_block = closed = False
-    for raw in release_script.read_text(encoding="utf-8").splitlines():
+    for raw in text.splitlines():
         if not in_block:
             if not raw.lstrip().startswith("PUBLISH_ORDER=("):
                 continue
@@ -58,8 +58,36 @@ def parse_publish_order(release_script: Path = RELEASE_SCRIPT) -> list[str]:
         if closed:
             break
     if not in_block or not closed or not crates:
-        raise ValueError(f"Could not parse non-empty PUBLISH_ORDER=(...) in {release_script}")
+        raise ValueError(f"Could not parse non-empty PUBLISH_ORDER=(...) in {source}")
     return crates
+
+
+def parse_publish_order(release_script: Path = RELEASE_SCRIPT) -> list[str]:
+    """Parse `PUBLISH_ORDER=(...)` line-by-line from `scripts/release_rust.sh`."""
+    return parse_publish_order_text(
+        release_script.read_text(encoding="utf-8"), source=release_script,
+    )
+
+
+def baseline_publish_order(
+    baseline_rev: str, current_publish_order: list[str],
+    root: Path = ROOT, release_script: Path = RELEASE_SCRIPT,
+) -> list[str]:
+    """Parse `PUBLISH_ORDER` at `baseline_rev`, falling back to `current_publish_order`."""
+    try:
+        rel_script = release_script.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        rel_script = "scripts/release_rust.sh"
+    res = _git(["show", f"{baseline_rev}:{rel_script}"], root, check=False)
+    warn = f"warning: could not read PUBLISH_ORDER at {baseline_rev[:12]}; drop detection disabled"
+    if res.returncode != 0:
+        print(warn, file=sys.stderr)
+        return list(current_publish_order)
+    try:
+        return parse_publish_order_text(res.stdout, source=f"{baseline_rev}:{rel_script}")
+    except ValueError:
+        print(warn, file=sys.stderr)
+        return list(current_publish_order)
 
 
 def touched_publishable_crates(paths: set[str], publish_order: list[str]) -> list[str]:
@@ -166,36 +194,58 @@ def run_semver_checks(
 ) -> int:
     """Discover touched publishable crates, run `cargo semver-checks`, and gate the result."""
     publish_order = parse_publish_order(release_script)
+    publish_order_set = set(publish_order)
     baseline_rev = _git(["merge-base", base_ref, "HEAD"], root).stdout.strip()
+    base_publish_order = baseline_publish_order(
+        baseline_rev, publish_order, root=root, release_script=release_script,
+    )
+    known_order = list(dict.fromkeys([*publish_order, *base_publish_order]))
     diff_out = _git(["diff", "--no-renames", "--name-only", f"{baseline_rev}...HEAD"], root).stdout
     paths = {line.replace("\\", "/") for line in diff_out.splitlines() if line.strip()}
     if crates_override is not None:
-        unknown = [c for c in crates_override if c not in publish_order]
+        known_set = set(known_order)
+        unknown = [c for c in crates_override if c not in known_set]
         if unknown:
             raise ValueError(f"Unknown/non-publishable crate(s): {', '.join(unknown)}")
-        target_crates = [c for c in publish_order if c in set(crates_override)]
+        selected = set(crates_override)
+        target_crates = [c for c in known_order if c in selected]
     else:
-        target_crates = touched_publishable_crates(paths, publish_order)
+        touched = set(touched_publishable_crates(paths, known_order))
+        dropped = set(base_publish_order) - publish_order_set
+        target_crates = [c for c in known_order if c in (touched | dropped)]
 
     commands: list[tuple[str, list[str], list[str]]] = []
+    removed_crates: list[str] = []
     for crate in target_crates:
         rev_path = f"{baseline_rev}:crates/{crate}/Cargo.toml"
         if _git(["cat-file", "-e", rev_path], root, False).returncode != 0:
             print(f"Skipping {crate}: did not exist at {baseline_rev[:12]} (new crate).")
-        elif not (root / "crates" / crate / "Cargo.toml").is_file():
-            print(f"Skipping {crate}: crates/{crate}/Cargo.toml missing in HEAD.")
+        elif (
+            crate not in publish_order_set
+            or not (root / "crates" / crate / "Cargo.toml").is_file()
+        ):
+            removed_crates.append(crate)
         else:
             shared, cur_only, removed = discover_crate_features(crate, baseline_rev, root)
             cmd = build_semver_command(crate, baseline_rev, shared, cur_only)
             commands.append((crate, cmd, removed))
-    if not commands or dry_run:
-        if not commands:
-            print("No existing publishable crates to check; skipping cargo-semver-checks.")
+    if not commands and not removed_crates:
+        print("No existing publishable crates to check; skipping cargo-semver-checks.")
+        return 0
+    if dry_run:
+        for crate in removed_crates:
+            print(f"DRY RUN: SemVer break in {crate}: publishable crate removed or dropped.")
         for _, cmd, _ in commands:
             print("DRY RUN:", " ".join(cmd))
         return 0
     has_frag = breaking_fragment_present or has_breaking_fragment(paths, pr_number, root)
     results: dict[str, int] = {}
+    for crate in removed_crates:
+        print(
+            f"SemVer break in {crate}: publishable crate removed or dropped from PUBLISH_ORDER",
+            file=sys.stderr,
+        )
+        results[crate] = 100
     for crate, cmd, removed in commands:
         print(f"==> Running: {' '.join(cmd)}", flush=True)
         try:
