@@ -71,7 +71,7 @@ jobs:
             -- --test-threads=4 2>&1 | tee "$RUNNER_TEMP/test.log"
 
       # cargo skips targets with unmet features silently, so check names, not
-      # only "ok" (the same checks as scripts/cuda-oxide/orin-test-bench.sh).
+      # only "ok".
       - name: Check that the device tests ran
         run: |
           log="$RUNNER_TEMP/test.log"
@@ -93,4 +93,6 @@ jobs:
             ((n > 0)) || die "no passing test under ${m}"
             echo "${m} ${n} passed"
           done
+          sift_parity='cuda::sift::plan::tests::matches_opencv_within_tolerance'
+          grep -Fxq "test $sift_parity ... ok" "$log" || die "$sift_parity did not pass"
           echo "#[ignore]d: $(grep -c ' \.\.\. ignored' "$log" || true)"
