@@ -1821,3 +1821,132 @@ fn homography_on_collinear_points_fails() {
         Err(TwoViewError::RansacFailure)
     ));
 }
+
+/// A homography RANSAC that finds no model only means the homography cannot
+/// win: the estimate returns the epipolar pose instead of failing.
+#[test]
+fn two_view_uses_the_epipolar_pose_when_homography_ransac_fails() {
+    let s = ry5_scene_with_outliers();
+    let est = TwoViewEstimator::builder()
+        .homography_ransac(RansacParams {
+            min_inliers: 10_000,
+            ..RansacParams::default()
+        })
+        .build();
+    let result = est
+        .estimate(&s.x1, &s.x2, &s.k, &s.k)
+        .expect("epipolar pose");
+    assert!(matches!(result.model, TwoViewModel::Fundamental(_)));
+    let rt = result.rotation.transpose() * s.r;
+    let rot_err = ((rt.col(0).x + rt.col(1).y + rt.col(2).z - 1.0) / 2.0)
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
+    assert!(rot_err < 0.5, "rotation error {rot_err} deg");
+}
+
+/// When the homography wins but none of its poses is unambiguous, the estimate
+/// returns the epipolar pose. On the MH01 matches the homography, forced to
+/// win, ends in `AmbiguousCheirality` (22 against 19 points in front).
+#[test]
+fn two_view_falls_back_to_the_epipolar_pose_when_the_homography_is_ambiguous() {
+    let pts1: Vec<Vec2F64> = MH01_ORB_MATCHES
+        .iter()
+        .map(|m| Vec2F64::new(m[0] as f64, m[1] as f64))
+        .collect();
+    let pts2: Vec<Vec2F64> = MH01_ORB_MATCHES
+        .iter()
+        .map(|m| Vec2F64::new(m[2] as f64, m[3] as f64))
+        .collect();
+    let k = Mat3F64::from_cols(
+        Vec3F64::new(458.654, 0.0, 0.0),
+        Vec3F64::new(0.0, 457.296, 0.0),
+        Vec3F64::new(367.215, 248.375, 1.0),
+    );
+    let estimator = |homography_inlier_ratio: f64| {
+        TwoViewEstimator::builder()
+            .homography_ransac(RansacParams {
+                min_inliers: 8,
+                threshold: 4.0,
+                random_seed: Some(2),
+                refit: true,
+                ..RansacParams::default()
+            })
+            .homography_inlier_ratio(homography_inlier_ratio)
+            .build()
+    };
+    let forced_h = estimator(0.0)
+        .estimate(&pts1, &pts2, &k, &k)
+        .expect("fallback pose");
+    let forced_f = estimator(f64::INFINITY)
+        .estimate(&pts1, &pts2, &k, &k)
+        .expect("epipolar pose");
+    assert!(matches!(forced_h.model, TwoViewModel::Fundamental(_)));
+    assert_eq!(forced_h.rotation, forced_f.rotation);
+    assert_eq!(forced_h.translation, forced_f.translation);
+    assert_eq!(forced_h.inliers, forced_f.inliers);
+}
+
+/// Two views of a tilted plane 5 m away (camera 2 turned 4° about y and moved
+/// 0.4 m along x), 160 inliers with ±0.5 px noise and 40 random outliers.
+fn noisy_plane_scene(mut lcg: u64) -> Ry5Scene {
+    let (s, c) = 4.0_f64.to_radians().sin_cos();
+    let r = Mat3F64::from_cols(
+        Vec3F64::new(c, 0.0, -s),
+        Vec3F64::new(0.0, 1.0, 0.0),
+        Vec3F64::new(s, 0.0, c),
+    );
+    let t = Vec3F64::new(-0.4, 0.05, 0.02);
+    let k = Mat3F64::from_cols(
+        Vec3F64::new(1000.0, 0.0, 0.0),
+        Vec3F64::new(0.0, 1000.0, 0.0),
+        Vec3F64::new(500.0, 400.0, 1.0),
+    );
+    let project = |p: Vec3F64| {
+        let q = k * p;
+        Vec2F64::new(q.x / q.z, q.y / q.z)
+    };
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    for i in 0..200 {
+        let (u, v) = (
+            lcg_next(&mut lcg) * 4.0 - 2.0,
+            lcg_next(&mut lcg) * 3.0 - 1.5,
+        );
+        let p = Vec3F64::new(u, v, 5.0 + 0.2 * u + 0.1 * v);
+        let mut a = project(p);
+        let mut b = project(r * p + t);
+        if i % 5 == 0 {
+            b = Vec2F64::new(lcg_next(&mut lcg) * 1000.0, lcg_next(&mut lcg) * 800.0);
+        } else {
+            a = Vec2F64::new(
+                a.x + lcg_next(&mut lcg) - 0.5,
+                a.y + lcg_next(&mut lcg) - 0.5,
+            );
+            b = Vec2F64::new(
+                b.x + lcg_next(&mut lcg) - 0.5,
+                b.y + lcg_next(&mut lcg) - 0.5,
+            );
+        }
+        x1.push(a);
+        x2.push(b);
+    }
+    Ry5Scene { x1, x2, r, t, k }
+}
+
+/// The default estimator refits the homography arm. Without the refit the
+/// four-point homography counts too few of this plane's inliers, F wins and
+/// comes back turned 180°; with it the homography wins and is within 0.1°.
+#[test]
+fn default_estimator_picks_the_homography_on_a_noisy_plane() {
+    let s = noisy_plane_scene(2);
+    let result = TwoViewEstimator::default()
+        .estimate(&s.x1, &s.x2, &s.k, &s.k)
+        .expect("planar pose");
+    assert!(matches!(result.model, TwoViewModel::Homography(_)));
+    let rt = result.rotation.transpose() * s.r;
+    let rot_err = ((rt.col(0).x + rt.col(1).y + rt.col(2).z - 1.0) / 2.0)
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
+    assert!(rot_err < 0.5, "rotation error {rot_err} deg");
+}
