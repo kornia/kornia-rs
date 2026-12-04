@@ -50,7 +50,7 @@ pub struct AP3PEstimator {
     pub cx: f32,
     /// Pre-extracted principal point Y to bypass inner-loop matrix copies.
     pub cy: f32,
-    /// Optional lens distortion model. Currently utilized only during the LO refit step.
+    /// Optional lens distortion model, used by the refit and polish steps (scoring ignores it).
     pub distortion: Option<PolynomialDistortion>,
     /// Tuning parameters for the AP3P algebraic solver.
     pub params: AP3PParams,
@@ -76,7 +76,7 @@ impl AP3PEstimator {
 
     /// Attaches a polynomial distortion model to the estimator.
     ///
-    /// *Note:* This distortion model is applied during the overdetermined EPnP LO refit phase.
+    /// *Note:* This distortion model is applied by the overdetermined EPnP refit and the polish.
     pub fn with_distortion(mut self, distortion: PolynomialDistortion) -> Self {
         self.distortion = Some(distortion);
         self
@@ -165,6 +165,23 @@ impl Estimator for AP3PEstimator {
                 translation: result.translation,
             });
         }
+    }
+
+    /// Levenberg–Marquardt (20 iterations) from `model` over `inliers`; needs
+    /// at least four. Unlike [`Self::refit`], which solves EPnP from scratch,
+    /// it also works on coplanar points.
+    fn polish(&self, model: &Self::Model, inliers: &[Self::Sample]) -> Option<Self::Model> {
+        super::polish_pnp_pose(
+            &self.k,
+            self.distortion.as_ref(),
+            &model.rotation,
+            &model.translation,
+            inliers,
+        )
+        .map(|pose| AP3PModel {
+            rotation: pose.rotation,
+            translation: pose.translation,
+        })
     }
 
     /// Scores a sample against a hypothesis model.
@@ -284,5 +301,51 @@ mod tests {
 
         // Should successfully delegate to EPnP rather than panicking on length checks
         est.refit(&oversampled, &mut models);
+    }
+
+    /// On coplanar points, where the EPnP refit fails, the polish moves a
+    /// disturbed pose onto the true one. It needs four inliers.
+    #[test]
+    fn polish_corrects_a_disturbed_pose_on_coplanar_points() {
+        let scene = crate::ransac::estimators::test_support::CoplanarScene::new();
+        let (rotation, translation) = scene.disturbed_pose();
+        let model = AP3PModel {
+            rotation,
+            translation,
+        };
+        let est = AP3PEstimator::new(scene.k);
+        let polished = est
+            .polish(&model, &scene.matches)
+            .expect("polish on 20 points");
+        let (rotation_deg, translation_m) =
+            scene.pose_error(&polished.rotation, &polished.translation);
+        assert!(rotation_deg < 0.01, "rotation error {rotation_deg} deg");
+        assert!(translation_m < 1e-3, "translation error {translation_m} m");
+
+        assert!(est.polish(&model, &scene.matches[..4]).is_some());
+        assert!(est.polish(&model, &scene.matches[..3]).is_none());
+    }
+
+    /// The scorer ignores lens distortion and the polish uses it. On a camera
+    /// with `k1 = -0.5` the polish brings the pose to within millimetres of the
+    /// truth, while the unpolished best hypothesis is over 10 cm off.
+    #[test]
+    fn polish_recovers_the_pose_under_lens_distortion() {
+        use crate::ransac::estimators::test_support::{
+            distorted_scene, run_distorted, Unpolished, DISTORTED_SCENE_T, DISTORTION,
+        };
+        let (k, matches) = distorted_scene(0);
+        let est = AP3PEstimator::new(k).with_distortion(DISTORTION);
+        let error_mm = |m: AP3PModel| {
+            let d = m.translation - Vec3AF32::from(DISTORTED_SCENE_T);
+            (d.x * d.x + d.y * d.y + d.z * d.z).sqrt() * 1000.0
+        };
+        let polished = error_mm(run_distorted(&est, &matches).expect("pose"));
+        let unpolished = error_mm(run_distorted(&Unpolished(est), &matches).expect("pose"));
+        assert!(polished < 20.0, "polished translation error {polished} mm");
+        assert!(
+            unpolished > 50.0,
+            "unpolished translation error {unpolished} mm"
+        );
     }
 }
