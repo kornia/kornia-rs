@@ -27,7 +27,9 @@ use kornia_oxide_kernels::{self as oxide, tsdf_core as tc, OxideError};
 
 use super::alloc::{prepare, Obs};
 use super::mesh::{BlockMeshCache, MeshParams, MeshUpdateStats};
-use super::raycast::{check_raycast, core_params_composed, level_out, maps_out, RayOut};
+use super::raycast::{
+    check_raycast, core_params_composed, level_out, maps_out, range_tile_words, RayOut,
+};
 use super::sensor::{DepthRef, SensorObservation};
 use super::submap::{
     observation, AgentStep, BatchReport, Book, MemoryReport, SensorRig, SlotIndex, SpawnPolicy,
@@ -123,6 +125,7 @@ struct Kernels {
     merge: Func,
     rehash: Func,
     integrate_pinhole: Func,
+    ray_range: Func,
     raycast: Func,
     mc_count: Func,
     mc_emit: Func,
@@ -161,6 +164,7 @@ impl Dev {
             merge: f(e::TSDF_MERGE_KEYS)?,
             rehash: f(e::TSDF_REHASH)?,
             integrate_pinhole: f(e::TSDF_INTEGRATE_PINHOLE)?,
+            ray_range: f(e::TSDF_RAY_RANGE)?,
             raycast: f(e::TSDF_RAYCAST)?,
             mc_count: f(e::TSDF_MC_COUNT)?,
             mc_emit: f(e::TSDF_MC_EMIT)?,
@@ -563,6 +567,7 @@ struct Scratch {
     ray_vertices: DevBuf<f32>,
     ray_normals: DevBuf<f32>,
     ray_colors: DevBuf<u8>,
+    ray_tiles: DevBuf<u32>,
     // meshing
     mesh_params: DevBuf<u8>,
     nv: DevBuf<u32>,
@@ -622,6 +627,7 @@ impl Scratch {
             ray_vertices: dev.alloc(0)?,
             ray_normals: dev.alloc(0)?,
             ray_colors: dev.alloc(0)?,
+            ray_tiles: dev.alloc(0)?,
             mesh_params: dev.alloc(PARAM_STRIDE)?,
             nv: dev.alloc(0)?,
             nt: dev.alloc(0)?,
@@ -672,6 +678,7 @@ impl Scratch {
             self.ray_vertices.bytes(),
             self.ray_normals.bytes(),
             self.ray_colors.bytes(),
+            self.ray_tiles.bytes(),
             self.mesh_params.bytes(),
             self.nv.bytes(),
             self.nt.bytes(),
@@ -1152,6 +1159,14 @@ impl Engine {
         out: RayOut<'_>,
     ) -> Result<(), TsdfError> {
         let px = width * height;
+        // tsdf_ray_range indexes `nviews * slots` threads in u32
+        let lanes = nviews * self.index.slots;
+        if lanes > u32::MAX as usize {
+            return Err(TsdfError::InvalidParameter {
+                field: "nviews",
+                value: nviews as f64,
+            });
+        }
         let dev = &self.dev;
         let want_depth = out.depth.is_some();
         let want_colors = out.colors.is_some();
@@ -1163,6 +1178,8 @@ impl Engine {
         if want_colors {
             ensure(dev, &mut self.s.ray_colors, 3 * px)?;
         }
+        let words = range_tile_words(kornia_image::ImageSize { width, height });
+        ensure(dev, &mut self.s.ray_tiles, words)?;
         let s = &self.s;
         let ix = &self.index;
         let (views, view_headers, nviews) = (s.views.ptr, s.view_headers.ptr, nviews as u32);
@@ -1178,9 +1195,26 @@ impl Engine {
         let out_depth = if want_depth { s.ray_depth.ptr } else { 0 };
         let out_colors = if want_colors { s.ray_colors.ptr } else { 0 };
         let (out_v, out_n) = (s.ray_vertices.ptr, s.ray_normals.ptr);
-        // SAFETY: tsdf_raycast's signature; views/headers hold `nviews`
-        // entries, outputs `px` pixels.
+        let tiles = s.ray_tiles.ptr;
+        dev.fill(tiles, 0, 4 * words)?;
+        // SAFETY: tsdf_ray_range's and tsdf_raycast's signatures;
+        // views/headers hold `nviews` entries, `tiles` the range map,
+        // outputs `px` pixels.
         unsafe {
+            dev.launch(
+                dev.k.ray_range,
+                dev.grid_for(lanes),
+                &mut args![
+                    views,
+                    view_headers,
+                    nviews,
+                    keys,
+                    hash_stride,
+                    w,
+                    hgt,
+                    tiles
+                ],
+            )?;
             dev.launch(
                 dev.k.raycast,
                 dev.grid_for(px),
@@ -1199,6 +1233,7 @@ impl Engine {
                     rgbw,
                     w,
                     hgt,
+                    tiles,
                     out_depth,
                     out_v,
                     out_n,
@@ -1211,6 +1246,7 @@ impl Engine {
             vertices,
             normals,
             colors,
+            tiles: _,
         } = out;
         if let Some(d) = depth {
             dev.dtoh(&mut d[..px], out_depth)?;

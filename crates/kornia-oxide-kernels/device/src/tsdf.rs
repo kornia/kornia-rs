@@ -823,9 +823,68 @@ impl VoxelSampler for View {
     }
 }
 
+/// Range map of `nviews` views on a `width x height` image
+/// ([`tc::block_range`]): one thread per hash slot of each view, merged with
+/// atomic max into `tiles` (zeroed by the launcher).
+///
+/// # Safety
+///
+/// As [`tsdf_raycast`] for the views and hash, `nviews * hash_stride`
+/// fits a `u32`; `tiles` holds the `2 * tiles_x * tiles_y` words of
+/// [`tc::range_tiles`].
+///
+/// The block is exactly `(256, 1, 1)` (`.reqntid`; the launch fails
+/// otherwise).
+#[launch_contract(domain = 1, block = (256, 1, 1))]
+#[kernel]
+pub unsafe fn tsdf_ray_range(
+    views: *const tc::RaycastParams,
+    view_headers: *const u32,
+    nviews: u32,
+    keys: *const u64,
+    hash_stride: u32,
+    width: u32,
+    height: u32,
+    tiles: *mut u32,
+) {
+    // SAFETY: the launcher upholds the layout above.
+    unsafe {
+        let tw = tc::range_tiles(width, height).0;
+        let n = nviews * hash_stride;
+        let mut i = gtid();
+        while i < n {
+            let (v, slot) = (i / hash_stride, i % hash_stride);
+            let h = *view_headers.add(v as usize) as usize;
+            let key = *keys.add(h * hash_stride as usize + slot as usize);
+            if key != tc::EMPTY_KEY {
+                let rp = *views.add(v as usize);
+                if let Some((r, e)) = tc::block_range::<O>(&rp, key, width, height) {
+                    let mut ty = r[1];
+                    while ty <= r[3] {
+                        let mut tx = r[0];
+                        while tx <= r[2] {
+                            let t = tiles.add(tc::range_tile_index(
+                                tx * tc::RANGE_TILE,
+                                ty * tc::RANGE_TILE,
+                                tw,
+                            ));
+                            DeviceAtomicU32::from_ptr(t).fetch_max(e[0], R);
+                            DeviceAtomicU32::from_ptr(t.add(1)).fetch_max(e[1], R);
+                            tx += 1;
+                        }
+                        ty += 1;
+                    }
+                }
+            }
+            i += gstride();
+        }
+    }
+}
+
 /// Raycasts `nviews` volumes (submaps) into one pinhole view: per pixel
-/// each view marches with its own parameters, the smallest hit `z` wins
-/// (the lower view on a tie). A miss writes zeros.
+/// each view marches with its own parameters over its tile's span of the
+/// range map `tiles` ([`tsdf_ray_range`]), the smallest hit `z` wins (the
+/// lower view on a tie). A miss writes zeros.
 /// `view_headers[v]` is the header (hash and page-table block) of view
 /// `v`; `out_depth`/`out_colors` may be null.
 ///
@@ -833,8 +892,9 @@ impl VoxelSampler for View {
 ///
 /// `views`/`view_headers` hold `nviews` entries; header `h`'s hash is at
 /// `keys/vals + h * hash_stride` (`2^log2_cap` slots), its page table at
-/// `pages + h * pool_stride`; outputs hold `width * height` pixels (3
-/// values each for vertices, normals and colours).
+/// `pages + h * pool_stride`; `tiles` is the range map
+/// [`tsdf_ray_range`] wrote for this image; outputs hold `width * height`
+/// pixels (3 values each for vertices, normals and colours).
 ///
 /// The block is exactly `(256, 1, 1)` (`.reqntid`; the launch fails
 /// otherwise).
@@ -855,6 +915,7 @@ pub unsafe fn tsdf_raycast(
     rgbw: *const u32,
     width: u32,
     height: u32,
+    tiles: *const u32,
     out_depth: *mut f32,
     out_vertices: *mut f32,
     out_normals: *mut f32,
@@ -875,14 +936,23 @@ pub unsafe fn tsdf_raycast(
             }
         };
         let n = width * height;
+        let tw = tc::range_tiles(width, height).0;
         let mut i = gtid();
         while i < n {
             let (px, py) = (i % width, i / width);
+            let t = tc::range_tile_index(px, py, tw);
+            let e = [*tiles.add(t), *tiles.add(t + 1)];
             let mut best: Option<(tc::RayHit, u32)> = None;
             let mut v = 0u32;
             while v < nviews {
                 let rp = *views.add(v as usize);
-                if let Some(h) = tc::raycast_pixel::<O, View>(&rp, &view(v), px, py) {
+                let hit = match tc::tile_span::<O>(&rp, e) {
+                    Some((z0, z1)) => {
+                        tc::raycast_pixel_span::<O, View>(&rp, &view(v), px, py, z0, z1)
+                    }
+                    None => None,
+                };
+                if let Some(h) = hit {
                     let better = match &best {
                         Some((b, _)) => h.z < b.z,
                         None => true,

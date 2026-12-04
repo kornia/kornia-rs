@@ -248,6 +248,7 @@ fn fma_allowed_is_the_tsdf_set() {
         [
             "tsdf_integrate_pinhole",
             "tsdf_mc_emit",
+            "tsdf_ray_range",
             "tsdf_raycast",
             "tsdf_touch_pinhole",
         ]

@@ -75,6 +75,7 @@ mod tests;
 #[cfg(feature = "cuda")]
 pub use cuda::{CudaSubmapTsdf, CudaTsdfVolume};
 pub use mesh::{BlockMeshCache, MeshParams, MeshUpdateStats};
+pub(crate) use raycast::range_tile_words;
 pub use raycast::{RaycastMaps, RaycastParams};
 pub use sensor::{DepthRef, PinholeSensor, SensorObservation};
 pub use submap::{

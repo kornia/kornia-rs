@@ -1102,11 +1102,26 @@ pub fn raycast_normal<O: F32Ops, S: VoxelSampler>(
 /// Marches the ray of pixel `(px, py)` from `depth_min` to the first
 /// `+ -> -` zero crossing of valid voxels; `None` on a miss.
 #[inline(always)]
+/// (The full-range march: the reference [`raycast_pixel_span`] is tested
+/// against.)
 pub fn raycast_pixel<O: F32Ops, S: VoxelSampler>(
     rp: &RaycastParams,
     s: &S,
     px: u32,
     py: u32,
+) -> Option<RayHit> {
+    raycast_pixel_span::<O, S>(rp, s, px, py, rp.depth_min, rp.depth_max)
+}
+
+/// [`raycast_pixel`] marching camera z over `[z0, z1)` only.
+#[inline(always)]
+pub fn raycast_pixel_span<O: F32Ops, S: VoxelSampler>(
+    rp: &RaycastParams,
+    s: &S,
+    px: u32,
+    py: u32,
+    z0: f32,
+    z1: f32,
 ) -> Option<RayHit> {
     let xn = (px as f32 - rp.cx) * rp.inv_fx;
     let yn = (py as f32 - rp.cy) * rp.inv_fy;
@@ -1123,12 +1138,12 @@ pub fn raycast_pixel<O: F32Ops, S: VoxelSampler>(
     let inv = |d: f32| if d == 0.0 { 0.0 } else { 1.0 / d };
     let inv_dir = [inv(dir[0]), inv(dir[1]), inv(dir[2])];
     let edge = 1i32 << rp.block_log2;
-    let mut z = rp.depth_min;
+    let mut z = z0;
     // (f, z) of the previous valid sample
     let mut prev: Option<(f32, f32)> = None;
     let mut hit: Option<(f32, f32, f32, f32)> = None;
     for _ in 0..rp.max_steps {
-        if !(z < rp.depth_max) {
+        if !(z < z1) {
             break;
         }
         let p = ray(z);
@@ -1176,6 +1191,154 @@ pub fn raycast_pixel<O: F32Ops, S: VoxelSampler>(
         normal,
         point,
     })
+}
+
+// ------------------------------------------------------------ range map ----
+
+// Before a raycast each allocated block marks the camera-z range it covers
+// in the `RANGE_TILE`-pixel tiles it projects onto; a ray then marches only
+// its tile's range (Open3D `VoxelBlockGrid::RayCast`'s range map, InfiniTAM's
+// min/max depth image). Unlike those, the near plane is clipped
+// conservatively, the hull gets a pixel of slack and the range a voxel each
+// way. A tile is two `u32`, merged with `max`: `!bits(z_min)` and
+// `bits(z_max) + 1` (0, 0 = no block) of z >= +0, so all-zero is empty.
+
+/// Pixel edge of a range-map tile.
+pub const RANGE_TILE: u32 = 8;
+
+/// Nearest camera z a footprint is projected at.
+const RANGE_NEAR: f32 = 1.0e-3;
+
+/// Tiles across and down a `width x height` image.
+#[inline(always)]
+pub fn range_tiles(width: u32, height: u32) -> (u32, u32) {
+    (width.div_ceil(RANGE_TILE), height.div_ceil(RANGE_TILE))
+}
+
+/// Index of pixel `(px, py)`'s entry in a range map `tw` tiles wide.
+#[inline(always)]
+pub fn range_tile_index(px: u32, py: u32, tw: u32) -> usize {
+    2 * ((py / RANGE_TILE) * tw + px / RANGE_TILE) as usize
+}
+
+/// Footprint of block `key` in the range map of view `rp` on a
+/// `width x height` image: inclusive tiles `[tx0, ty0, tx1, ty1]` and the
+/// tile entry of its camera-z range clamped to `[depth_min, depth_max]`;
+/// `None` when it is outside that range or the image. Conservative: a ray
+/// through a pixel that meets the block at camera z in range lies in the
+/// tiles, at z in the range.
+#[inline(always)]
+pub fn block_range<O: F32Ops>(
+    rp: &RaycastParams,
+    key: u64,
+    width: u32,
+    height: u32,
+) -> Option<([u32; 4], [u32; 2])> {
+    // compare-and-select min/max (a float min/max differs on +-0 and NaN)
+    let mn = |a: f32, b: f32| O::lt_select(a, b);
+    let mx = |a: f32, b: f32| -O::lt_select(-a, -b);
+    let o = block_origin(key);
+    let edge = (1i32 << BLOCK_LOG2) as f32;
+    let t = rp.volume_from_camera.t;
+    // camera coordinates of corner `i` (bit `a` set: far face along `a`)
+    let corner = |i: u32| {
+        let g = |a: u32, o: i32| o as f32 + if (i >> a) & 1 != 0 { edge } else { 0.0 };
+        let p = [
+            g(0, o[0]) * rp.voxel_size - t[0],
+            g(1, o[1]) * rp.voxel_size - t[1],
+            g(2, o[2]) * rp.voxel_size - t[2],
+        ];
+        rot::<O>(&rp.camera_from_volume_r, p)
+    };
+    let (mut z0, mut z1) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut i = 0;
+    while i < 8 {
+        let z = corner(i)[2];
+        z0 = mn(z, z0);
+        z1 = mx(z, z1);
+        i += 1;
+    }
+    if !(z1 >= rp.depth_min && z0 < rp.depth_max) {
+        return None;
+    }
+    let (tw, th) = range_tiles(width, height);
+    let near = mx(rp.depth_min, RANGE_NEAR);
+    let rect = if z0 < near && rp.depth_min < RANGE_NEAR {
+        // samples nearer than `RANGE_NEAR` may project anywhere
+        [0, 0, tw - 1, th - 1]
+    } else {
+        // the hull of the corners in front and of the near-plane crossings
+        // of the edges
+        let (mut u0, mut v0) = (f32::INFINITY, f32::INFINITY);
+        let (mut u1, mut v1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut add = |q: [f32; 3]| {
+            let u = q[0] / q[2] / rp.inv_fx + rp.cx;
+            let v = q[1] / q[2] / rp.inv_fy + rp.cy;
+            u0 = mn(u, u0);
+            v0 = mn(v, v0);
+            u1 = mx(u, u1);
+            v1 = mx(v, v1);
+        };
+        let mut i = 0;
+        while i < 8 {
+            let p = corner(i);
+            if p[2] >= near {
+                add(p);
+            }
+            let mut bit = 1;
+            while bit < 8 {
+                if i & bit == 0 {
+                    let q = corner(i | bit);
+                    if (p[2] < near) != (q[2] < near) {
+                        let a = (near - p[2]) / (q[2] - p[2]);
+                        add([p[0] + a * (q[0] - p[0]), p[1] + a * (q[1] - p[1]), near]);
+                    }
+                }
+                bit <<= 1;
+            }
+            i += 1;
+        }
+        // one pixel of slack around the hull of pixel centres
+        if !(u1 >= -1.0 && v1 >= -1.0 && u0 <= width as f32 && v0 <= height as f32) {
+            return None;
+        }
+        let tile = |x: f32, n: u32| {
+            let i = floor_i32(mn(mx(x, 0.0), (n * RANGE_TILE) as f32)) as u32 / RANGE_TILE;
+            if i < n {
+                i
+            } else {
+                n - 1
+            }
+        };
+        [
+            tile(u0 - 1.0, tw),
+            tile(v0 - 1.0, th),
+            tile(u1 + 1.0, tw),
+            tile(v1 + 1.0, th),
+        ]
+    };
+    // `+ 0.0` turns -0 into +0 (the encoding orders z >= +0 only)
+    let lo = mx(z0, rp.depth_min) + 0.0;
+    let hi = mn(z1, rp.depth_max) + 0.0;
+    Some((rect, [!lo.to_bits(), hi.to_bits() + 1]))
+}
+
+/// Camera-z span `[z0, z1)` a pixel of tile entry `e` marches: the range
+/// widened by a voxel each way within `[depth_min, depth_max)`, `z0` rounded
+/// down to `depth_min + k * voxel_size`; `None` for an empty tile.
+#[inline(always)]
+pub fn tile_span<O: F32Ops>(rp: &RaycastParams, e: [u32; 2]) -> Option<(f32, f32)> {
+    if e[1] == 0 {
+        return None;
+    }
+    let z0 = f32::from_bits(!e[0]) - rp.voxel_size;
+    let z1 = f32::from_bits(e[1] - 1) + rp.voxel_size;
+    let z0 = -O::lt_select(-z0, -rp.depth_min);
+    // down onto the full march's lattice (`depth_min + k * voxel`), so the
+    // samples keep its phase
+    let k = floor_i32((z0 - rp.depth_min) * rp.inv_voxel) as f32;
+    let z0 = O::fma(k, rp.voxel_size, rp.depth_min);
+    Some((z0, O::lt_select(z1, rp.depth_max)))
 }
 
 // --------------------------------------------------------- device ABI ----

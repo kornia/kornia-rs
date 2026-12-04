@@ -1636,3 +1636,131 @@ fn tsdf_image_pixel_count_fits_u32() {
         );
     }
 }
+
+// Every pixel the full march (from depth_min) hits is hit within its range
+// map span, at most a voxel away: blocks straddle the near plane (the
+// sphere around z = 0.1) and leave the image (the sphere past the left edge).
+// The span may also hit where the full march misses (its samples differ).
+#[test]
+fn tsdf_raycast_range_map_is_conservative() -> R {
+    for depth_min in [0.1, 0.0] {
+        range_map_is_conservative(depth_min)?;
+    }
+    Ok(())
+}
+
+fn range_map_is_conservative(depth_min: f32) -> R {
+    let cam = pinhole(160, 120, 140.0, (0.1, 4.0));
+    let scene = [
+        tilted_plane(),
+        Surface::Sphere {
+            centre: [-0.45, 0.0, 0.9],
+            radius: 0.2,
+        },
+        Surface::Sphere {
+            centre: [0.05, 0.03, 0.12],
+            radius: 0.06,
+        },
+    ];
+    let mut vol = volume(16384);
+    let mut ws = TsdfWorkspace::default();
+    for p in [
+        pose(0.0, 0.0, 0.0, [0.0, 0.0, -0.3]),
+        pose(0.0, 0.1, 0.0, [0.05, 0.0, -0.2]),
+        Pose3d::IDENTITY,
+    ] {
+        let d = render(&cam, &p, &scene);
+        vol.integrate(&mut ws, &[obs(&cam, p, &d)])?;
+    }
+    let ps = &cam.sensor;
+    let rp = RaycastParams::new(vol.layout(), depth_min, 4.0)?;
+    let mut maps = RaycastMaps::new(ps.size(), false)?;
+    vol.raycast_into(ps.camera(), &Pose3d::IDENTITY, &rp, &mut maps)?;
+    let k = raycast::check_raycast(ps.camera(), ps.size(), &rp, false)?;
+    let core = raycast::core_params_composed(vol.layout(), &k, &Pose3d::IDENTITY, &rp)?;
+    let w = ps.size().width;
+    let (mut hits, mut near, mut edge) = (0, 0, 0);
+    for (i, &z) in maps.depth().as_slice().iter().enumerate() {
+        let (px, py) = ((i % w) as u32, (i / w) as u32);
+        let Some(full) = tc::raycast_pixel::<StdOps, _>(&core, &vol.view(), px, py) else {
+            continue;
+        };
+        assert!(
+            (z - full.z).abs() <= VOXEL,
+            "pixel ({px}, {py}): {z} vs {}",
+            full.z
+        );
+        hits += 1;
+        near += usize::from(full.z < 0.2);
+        edge += usize::from(px == 0);
+    }
+    assert!(hits > 0 && near > 0 && edge > 0, "{hits} {near} {edge}");
+    Ok(())
+}
+
+// `block_range` bounds every march sample: a sample of pixel (px, py) at
+// camera z lies in a block whose footprint holds the pixel's tile and z.
+// Random pixels and depths, so blocks straddle the near plane and leave the
+// image; `depth_min` 0 takes the whole-image branch, and a camera on a block
+// corner looking down -z gives -0 corner depths.
+#[test]
+fn tsdf_block_range_bounds_samples() -> R {
+    for depth_min in [0.1, 0.0] {
+        block_range_bounds_samples(depth_min)?;
+    }
+    Ok(())
+}
+
+fn block_range_bounds_samples(depth_min: f32) -> R {
+    let (w, h) = (97u32, 61u32);
+    let cam = pinhole(w as usize, h as usize, 70.0, (0.1, 4.0));
+    let layout = TsdfLayout::new(VOXEL, 4.0)?;
+    let rp = RaycastParams::new(&layout, depth_min, 3.0)?;
+    let k = raycast::check_raycast(cam.sensor.camera(), cam.sensor.size(), &rp, false)?;
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let mut checked = 0;
+    for p in [
+        Pose3d::IDENTITY,
+        pose(0.3, -0.2, 0.1, [0.13, -0.07, 0.31]),
+        pose(-0.5, 0.9, 0.2, [-0.4, 0.2, 0.05]),
+        pose(3.0, 0.2, 0.1, [0.0, 0.0, 0.0]),
+    ] {
+        let core = raycast::core_params_composed(&layout, &k, &p, &rp)?;
+        for _ in 0..20_000 {
+            let (px, py) = ((rnd() * w as f32) as u32, (rnd() * h as f32) as u32);
+            let z = depth_min + (3.0 - depth_min) * rnd() * rnd();
+            let xn = (px as f32 - core.cx) * core.inv_fx;
+            let yn = (py as f32 - core.cy) * core.inv_fy;
+            let d = tc::rot::<StdOps>(&core.volume_from_camera.r, [xn, yn, 1.0]);
+            let t = core.volume_from_camera.t;
+            let q = [0, 1, 2].map(|a| d[a].mul_add(z, t[a]));
+            let g = tc::voxel_from_point(q, core.inv_voxel).unwrap();
+            let l = tc::BLOCK_LOG2;
+            let key = tc::pack_block_key([g[0] >> l, g[1] >> l, g[2] >> l]);
+            let (r, e) = tc::block_range::<StdOps>(&core, key, w, h).unwrap();
+            let (tx, ty) = (px / tc::RANGE_TILE, py / tc::RANGE_TILE);
+            assert!(
+                r[0] <= tx && tx <= r[2] && r[1] <= ty && ty <= r[3],
+                "{px} {py} {z}"
+            );
+            // the raw range, clamped to [depth_min, depth_max] (1e-4: f32
+            // rounding of the sample's own camera z)
+            let (lo, hi) = (f32::from_bits(!e[0]), f32::from_bits(e[1] - 1));
+            assert!(lo.is_sign_positive() && hi.is_sign_positive());
+            assert!(lo - 1e-4 <= z && z <= hi + 1e-4, "{z} not in [{lo}, {hi}]");
+            // the span starts on the full march's lattice, below the range
+            let (z0, _) = tc::tile_span::<StdOps>(&core, e).unwrap();
+            let k = (z0 - depth_min) / VOXEL;
+            assert!((k - k.round()).abs() < 1e-3 && z0 <= lo, "{z0} {lo}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 80_000);
+    Ok(())
+}

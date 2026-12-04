@@ -436,8 +436,8 @@ impl PyTsdfVolume {
     ///     world_from_camera: `(4, 4)` float64 camera pose in the volume frame.
     ///     width: View width.
     ///     height: View height.
-    ///     depth_min: March start (metres).
-    ///     depth_max: March end (metres).
+    ///     depth_min: Nearest camera z a ray marches (metres).
+    ///     depth_max: Farthest camera z a ray marches, exclusive (metres).
     ///     weight_threshold: Smallest weight of a voxel the ray uses, `>= 1`.
     ///
     /// Returns:
