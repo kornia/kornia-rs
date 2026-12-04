@@ -302,7 +302,7 @@ pub fn ransac_lifted_ap3p(
     matches: &[RayMatch],
     hypothesis_count: usize,
     threshold_px: f64,
-    max_iterations: u32,
+    max_iterations: usize,
     seed: u64,
 ) -> Result<Option<RigPnPResult>, PnPError> {
     let prefix = hypothesis_count.min(matches.len());
@@ -326,7 +326,7 @@ pub fn ransac_lifted_ap3p(
     let threshold_sq = threshold_px * threshold_px;
     // No adaptive stop: see the rustdoc.
     let config = RansacConfig {
-        max_iterations: max_iterations as usize,
+        max_iterations,
         inlier_threshold: threshold_sq,
         confidence: 1.0,
         ..RansacConfig::default()

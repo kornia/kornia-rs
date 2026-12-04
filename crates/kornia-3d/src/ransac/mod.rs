@@ -157,8 +157,9 @@ pub trait Sampler {
 
 /// Hard-threshold consensus — classic RANSAC.
 ///
-/// Inlier iff `residual < threshold`; score = inlier count. The threshold is
-/// in the same units the [`Estimator::residual`] returns.
+/// Inlier iff `residual <= threshold` (inclusive, like every RANSAC preset in
+/// this crate); score = inlier count. The threshold is in the same units the
+/// [`Estimator::residual`] returns.
 #[derive(Debug, Clone, Copy)]
 pub struct ThresholdConsensus {
     /// Inlier acceptance threshold (residual units defined by the estimator).
@@ -171,7 +172,7 @@ impl Consensus for ThresholdConsensus {
         inliers_out.reserve(residuals.len());
         let mut count = 0usize;
         for &r in residuals {
-            let is_in = r < self.threshold;
+            let is_in = r <= self.threshold;
             inliers_out.push(is_in);
             count += is_in as usize;
         }
@@ -298,5 +299,15 @@ mod tests {
 
         let mut empty: [f64; 0] = [];
         AbsEstimator.residual_batch(&1.0, &samples, &mut empty);
+    }
+
+    #[test]
+    fn threshold_consensus_counts_the_threshold_as_inlier() {
+        let mut mask = Vec::new();
+        let out = ThresholdConsensus { threshold: 1.0 }
+            .consensus(&[0.5, 1.0, 1.0 + 2.0 * f64::EPSILON], &mut mask);
+        assert_eq!(mask, [true, true, false]);
+        assert_eq!(out.inlier_count, 2);
+        assert_eq!(out.score, 2.0);
     }
 }

@@ -92,8 +92,8 @@ where
 /// # Behaviour
 ///
 /// - **Inliers and score:** whatever `consensus` computes from the
-///   estimator's residuals; [`super::ThresholdConsensus`] counts strict
-///   `residual < threshold` inliers in the estimator's units. A candidate
+///   estimator's residuals; [`super::ThresholdConsensus`] counts inclusive
+///   `residual <= threshold` inliers in the estimator's units. A candidate
 ///   replaces the best one only with a strictly higher score.
 /// - **Stopping:** after `cfg.max_iterations` draws, or — when
 ///   `cfg.confidence` is valid (`(0, 1)`) — at full support or once the exact
@@ -102,7 +102,7 @@ where
 ///   number of draws.
 /// - **SPRT:** with a valid `cfg.sprt`, each minimal-sample candidate is
 ///   first tested against `consensus.threshold().unwrap_or(cfg.inlier_threshold)`
-///   with a strict `<`; an invalid config falls back to plain scoring.
+///   with an inclusive `<=`; an invalid config falls back to plain scoring.
 /// - **LO-RANSAC:** with `cfg.lo_every > 0`, after every `lo_every` accepted
 ///   minimal-sample candidates (checked once all roots of a draw are
 ///   scored), the estimator refits the best model's inliers and each refit
@@ -172,7 +172,7 @@ where
             // Prefer the consensus strategy's own threshold so SPRT and
             // scoring cannot disagree when a caller sets only `ThresholdConsensus`.
             let sprt_threshold = consensus.threshold().unwrap_or(cfg.inlier_threshold);
-            let verifier = SprtVerifier::<false>::new(sprt, sprt_threshold, n, E::SAMPLE_SIZE, 1);
+            let verifier = SprtVerifier::<true>::new(sprt, sprt_threshold, n, E::SAMPLE_SIZE, 1);
             let mut parts = parts.with_verifier(verifier);
             engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng)
         }
@@ -630,6 +630,45 @@ mod tests {
             result.inlier_count() >= 42,
             "SPRT only kept {} of 60 inliers",
             result.inlier_count()
+        );
+    }
+
+    /// With a correct prior (0.4 on a 40%-inlier scene) SPRT must not regress
+    /// against exhaustive scoring under the same sampler seed: good hypotheses
+    /// pass, only clearly bad ones are dropped.
+    #[test]
+    fn test_sprt_correct_prior_does_not_regress() {
+        let samples = line_samples(40, 60, 0.2, 0xABCD);
+        let est = LineEstimator::default();
+        let consensus = ThresholdConsensus { threshold: 0.5 };
+        let cfg_off = RansacConfig {
+            max_iterations: 4000,
+            confidence: 0.999,
+            inlier_threshold: 0.5,
+            ..Default::default()
+        };
+        let cfg_on = RansacConfig {
+            sprt: Some(SPRTConfig {
+                epsilon: 0.4,
+                delta: 0.01,
+                t_M: 1.0,
+                t_m: 1.0,
+            }),
+            ..cfg_off.clone()
+        };
+
+        let mut s_off = UniformSampler::new(StdRng::seed_from_u64(77));
+        let off = run(&est, &consensus, &mut s_off, &samples, &cfg_off);
+        let mut s_on = UniformSampler::new(StdRng::seed_from_u64(77));
+        let mut rng = StdRng::seed_from_u64(78);
+        let on = run_with_rng(&est, &consensus, &mut s_on, &samples, &cfg_on, &mut rng);
+
+        assert!(off.model.is_some() && on.model.is_some());
+        assert!(
+            on.score >= 0.85 * off.score,
+            "SPRT regressed: off.score={} on.score={}",
+            off.score,
+            on.score
         );
     }
 
