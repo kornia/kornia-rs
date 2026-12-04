@@ -92,7 +92,7 @@ mod ransac;
 #[cfg(test)]
 mod tests;
 
-use crate::ransac::residuals::{coeffs, sampson, Soa};
+use crate::ransac::residuals::{coeffs, sampson, transfer, Soa};
 use crate::ransac::TerminationReason;
 pub use ransac::{
     ransac_essential_5pt, ransac_essential_5pt_normalized, ransac_fundamental,
@@ -822,8 +822,11 @@ impl TwoViewEstimator {
     /// epipolar pose's runner-up passes more than `cheirality_ambiguity_max`
     /// times the winner's cheirality count; the caller should then try another
     /// frame pair. A homography RANSAC that finds no model is not an error (the
-    /// homography cannot win), and a homography that wins with an ambiguous
-    /// pose falls back to the epipolar pose. Errors from a custom
+    /// homography cannot win). A homography that wins with an ambiguous pose
+    /// falls back to the epipolar pose when at least 5 epipolar inliers lie off
+    /// its plane (transfer error above twice the homography threshold), and
+    /// otherwise returns its own [`TwoViewError::AmbiguousCheirality`]: on a
+    /// plane the epipolar pose is undetermined. Errors from a custom
     /// [`EpipolarSolver`] are returned unchanged.
     pub fn estimate(
         &self,
@@ -875,18 +878,31 @@ impl TwoViewEstimator {
         if let Some(h) = res_h.filter(|h| {
             (h.inlier_count as f64) > self.homography_inlier_ratio * (epi.inlier_count as f64)
         }) {
+            let homography = h.model;
             let candidate = Candidate {
-                poses: decompose_homography(&h.model, k1, k2),
+                poses: decompose_homography(&homography, k1, k2),
                 inliers: h.inliers,
                 inlier_count: h.inlier_count,
                 residual_threshold: self.homography_ransac.threshold,
-                model: TwoViewModel::Homography(h.model),
+                model: TwoViewModel::Homography(homography),
             };
             // A homography whose two best poses tie falls back to the
-            // epipolar model. One with no pose in front of both cameras does
-            // not: on a plane without parallax the epipolar pose is no better.
+            // epipolar model, if that model has support off the plane. One
+            // with no pose in front of both cameras does not: on a plane
+            // without parallax the epipolar pose is no better.
             match self.pose_from(&views, candidate) {
-                Err(TwoViewError::AmbiguousCheirality { .. }) => {}
+                Err(err @ TwoViewError::AmbiguousCheirality { .. }) => {
+                    let off_plane = count_off_plane_inliers(
+                        x1,
+                        x2,
+                        &epi.inliers,
+                        &homography,
+                        self.homography_ransac.threshold,
+                    );
+                    if off_plane < MIN_FALLBACK_OFF_PLANE_INLIERS {
+                        return Err(err);
+                    }
+                }
                 result => return result,
             }
         }
@@ -993,6 +1009,52 @@ impl TwoViewEstimator {
             inliers,
         })
     }
+}
+
+/// Fewest epipolar inliers off the winning homography's plane for an ambiguous
+/// homography pose to fall back to the epipolar pose.
+///
+/// On a plane the fundamental matrix is `[e']ₓ H` for any epipole `e'`, so its
+/// pose rests on the few correspondences the plane does not explain. Measured
+/// on synthetic dominant-plane scenes (200 matches: 40 outliers, the rest on a
+/// plane 5 m away except 0 to 32 moved 1–2.5 m off it; ±0.3 or ±0.7 px noise;
+/// 0.05–0.8 m of sideways, forward or diagonal motion; 100 seeds each):
+///
+/// - 489 of the 1455 fallbacks returned a pose more than 2° (rotation) or 10°
+///   (translation direction) off.
+/// - With no point off the plane, chance outliers put at most 4 epipolar
+///   inliers off it.
+/// - Requiring 5 turns 471 of the 489 into errors and keeps 652 of the 966
+///   correct fallbacks; scenes with 32 off-plane points keep all of theirs.
+///
+/// On the 4950 St Peter's Square pairs of the CVPR 2020 RANSAC tutorial
+/// (3 seeds), 81 of 14850 runs become errors and pose mAA@10° goes from 0.4505
+/// to 0.4492.
+const MIN_FALLBACK_OFF_PLANE_INLIERS: usize = 5;
+
+/// Multiple of the homography threshold beyond which a correspondence's
+/// transfer error puts it off the homography's plane. Twice the inlier
+/// threshold, so plane points that only just miss it under noise do not
+/// count as parallax.
+const OFF_PLANE_THRESHOLD_FACTOR: f64 = 2.0;
+
+/// Number of `epipolar_inliers` whose transfer error under `homography`
+/// exceeds [`OFF_PLANE_THRESHOLD_FACTOR`] times `homography_threshold` (in
+/// pixels): the epipolar support that the homography's plane does not explain.
+fn count_off_plane_inliers(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    epipolar_inliers: &[bool],
+    homography: &Mat3F64,
+    homography_threshold: f64,
+) -> usize {
+    let h = coeffs(homography);
+    let cutoff_sq = (OFF_PLANE_THRESHOLD_FACTOR * homography_threshold).powi(2);
+    x1.iter()
+        .zip(x2)
+        .zip(epipolar_inliers)
+        .filter(|&((&a, &b), &inlier)| inlier && transfer::transfer(&h, a, b) > cutoff_sq)
+        .count()
 }
 
 /// The two views shared by every candidate model of one

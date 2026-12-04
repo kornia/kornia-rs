@@ -113,6 +113,9 @@ where
 /// - **Polish:** [`Estimator::polish`] then refines the best model on its own
 ///   inliers, and a polished model replaces it only if it preserves or
 ///   increases inlier support (`support >= pre_polish_support`).
+/// - **No inliers:** if the best model has no inliers, neither the final refit
+///   nor the polish runs, and the result has `model: None`, an empty mask and
+///   score `f64::NEG_INFINITY`.
 ///
 /// The returned mask and score are always those of the returned model.
 pub fn run_with_rng<E, C, S, R>(
@@ -179,6 +182,17 @@ where
         None => engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng),
     };
 
+    // A hypothesis with no inliers can still outscore the empty incumbent;
+    // it is not returned as a model.
+    if best.score.support == 0 {
+        return RansacResult {
+            model: None,
+            inliers: Vec::new(),
+            num_iterations: draws,
+            score: f64::NEG_INFINITY,
+            termination_reason,
+        };
+    }
     RansacResult {
         model: best.model,
         inliers: best.inliers,
@@ -400,7 +414,8 @@ where
     }
 
     fn final_fit(&mut self, stage: &mut StageContext<'_, EstimatorProblem<'a, E>, Sc, T, R>) {
-        if stage.best.model.is_none() {
+        // No inliers: nothing to refit or polish on, and no model is returned.
+        if stage.best.score.support == 0 {
             return;
         }
         let mut replaced = false;
@@ -810,6 +825,51 @@ mod tests {
         assert!(result.inliers.is_empty());
         assert_eq!(result.score, f64::NEG_INFINITY);
         assert_eq!(result.termination_reason, TerminationReason::MaxIterations);
+    }
+
+    /// Every hypothesis fits but none has an inlier: the result has no model,
+    /// and the polish, which would have moved the model, never runs.
+    #[test]
+    fn hypotheses_without_inliers_return_no_model() {
+        struct NoInliers {
+            polish_calls: std::cell::Cell<usize>,
+        }
+
+        impl Estimator for NoInliers {
+            type Model = f64;
+            type Sample = f64;
+            const SAMPLE_SIZE: usize = 2;
+
+            fn fit(&self, _samples: &[f64], out: &mut Vec<f64>) {
+                out.push(0.0);
+            }
+
+            fn residual(&self, _model: &f64, _sample: &f64) -> f64 {
+                10.0
+            }
+
+            fn polish(&self, _model: &f64, _inliers: &[f64]) -> Option<f64> {
+                self.polish_calls.set(self.polish_calls.get() + 1);
+                Some(42.0)
+            }
+        }
+
+        let est = NoInliers {
+            polish_calls: Default::default(),
+        };
+        let samples = vec![0.0; 20];
+        let consensus = ThresholdConsensus { threshold: 1.0 };
+        let cfg = RansacConfig {
+            max_iterations: 50,
+            ..Default::default()
+        };
+        let mut sampler = UniformSampler::new(StdRng::seed_from_u64(5));
+        let result = run(&est, &consensus, &mut sampler, &samples, &cfg);
+        assert!(result.model.is_none());
+        assert!(result.inliers.is_empty());
+        assert_eq!(result.score, f64::NEG_INFINITY);
+        assert_eq!(result.num_iterations, 50);
+        assert_eq!(est.polish_calls.get(), 0);
     }
 
     /// One-dimensional model through one sample, whose polish shifts the

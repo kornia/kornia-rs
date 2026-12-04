@@ -1966,21 +1966,57 @@ fn homography_on_collinear_points_fails() {
 }
 
 /// A homography RANSAC that finds no model only means the homography cannot
-/// win: the estimate returns the epipolar pose instead of failing.
+/// win: the estimate returns the epipolar pose instead of failing (#1203). The
+/// scene is the issue's: 60 noise-free matches at depths of 4–12 m and a
+/// 0.7 m baseline, where no plane holds the homography arm's 15 inliers.
 #[test]
 fn two_view_uses_the_epipolar_pose_when_homography_ransac_fails() {
-    let s = ry5_scene_with_outliers();
-    let est = TwoViewEstimator::builder()
-        .homography_ransac(RansacParams {
-            min_inliers: 10_000,
-            ..RansacParams::default()
-        })
-        .build();
-    let result = est
-        .estimate(&s.x1, &s.x2, &s.k, &s.k)
+    let (f, cx, cy) = (800.0, 320.0, 240.0);
+    let (s, c) = 0.1f64.sin_cos();
+    let t = [-0.7, 0.0, 0.05];
+    let mut state = 7u64;
+    let mut uniform = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    while x1.len() < 60 {
+        let (u, v, z) = (
+            20.0 + 600.0 * uniform(),
+            20.0 + 440.0 * uniform(),
+            4.0 + 8.0 * uniform(),
+        );
+        let p = [(u - cx) / f * z, (v - cy) / f * z, z];
+        let q = [
+            c * p[0] + s * p[2] + t[0],
+            p[1] + t[1],
+            -s * p[0] + c * p[2] + t[2],
+        ];
+        let (u2, v2) = (f * q[0] / q[2] + cx, f * q[1] / q[2] + cy);
+        if (0.0..640.0).contains(&u2) && (0.0..480.0).contains(&v2) {
+            x1.push(Vec2F64::new(u, v));
+            x2.push(Vec2F64::new(u2, v2));
+        }
+    }
+    let k = Mat3F64::from_cols_array(&[f, 0.0, 0.0, 0.0, f, 0.0, cx, cy, 1.0]);
+    let r_gt = Mat3F64::from_cols_array(&[c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c]);
+
+    // The estimator's own homography arm finds no model on this scene.
+    assert!(matches!(
+        ransac_homography_for_model_selection(
+            &x1,
+            &x2,
+            &TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
+        ),
+        Err(TwoViewError::RansacFailure)
+    ));
+    let result = TwoViewEstimator::default()
+        .estimate(&x1, &x2, &k, &k)
         .expect("epipolar pose");
     assert!(matches!(result.model, TwoViewModel::Fundamental(_)));
-    let rot_err = rot_err_deg(&result.rotation, &s.r);
+    let rot_err = rot_err_deg(&result.rotation, &r_gt);
     assert!(rot_err < 0.5, "rotation error {rot_err} deg");
 }
 
@@ -2096,6 +2132,76 @@ fn two_view_fails_on_a_plane_without_parallax() {
     let s = plane_scene(2, 2.0, Vec3F64::new(0.02, 0.0, 0.0), 0.2);
     let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
     assert!(result.is_err(), "expected an error, got a pose");
+}
+
+/// Forward motion towards a plane: the homography wins and its two best poses
+/// tie, and no epipolar inlier lies off the plane, so there is no epipolar
+/// pose to fall back to. The estimate reports the homography's ambiguity.
+/// Falling back here returns a pose 8.4° off in rotation and 61° in
+/// translation direction.
+#[test]
+fn two_view_on_a_plane_reports_the_ambiguous_homography() {
+    let s = plane_scene(2, 3.0, Vec3F64::new(0.0, 0.0, 0.4), 0.3);
+    let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
+    assert!(
+        matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
+        "expected AmbiguousCheirality, got {result:?}"
+    );
+}
+
+/// The epipolar pose's runner-up passes nearly as many points as the winner:
+/// 60 points lie in front of both cameras and 45 behind both, which the flipped
+/// translation puts in front. The estimate reports the ambiguity instead of
+/// committing to one; with the guard off it returns the winner.
+#[test]
+fn two_view_reports_an_ambiguous_epipolar_pose() {
+    let (s, c) = 5.0_f64.to_radians().sin_cos();
+    let r = Mat3F64::from_cols(
+        Vec3F64::new(c, 0.0, -s),
+        Vec3F64::new(0.0, 1.0, 0.0),
+        Vec3F64::new(s, 0.0, c),
+    );
+    let t = Vec3F64::new(0.5, 0.1, 0.2);
+    let k = Mat3F64::from_cols(
+        Vec3F64::new(500.0, 0.0, 0.0),
+        Vec3F64::new(0.0, 500.0, 0.0),
+        Vec3F64::new(320.0, 240.0, 1.0),
+    );
+    let project = |p: Vec3F64| Vec2F64::new(500.0 * p.x / p.z + 320.0, 500.0 * p.y / p.z + 240.0);
+    let mut lcg = 0xA11B_u64;
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    for (count, side) in [(60, 1.0), (45, -1.0)] {
+        let mut added = 0;
+        while added < count {
+            let p1 = Vec3F64::new(
+                (lcg_next(&mut lcg) - 0.5) * 3.0,
+                (lcg_next(&mut lcg) - 0.5) * 2.0,
+                side * (3.0 + 3.0 * lcg_next(&mut lcg)),
+            );
+            let p2 = r * p1 + t;
+            if p2.z * side > 0.0 {
+                x1.push(project(p1));
+                x2.push(project(p2));
+                added += 1;
+            }
+        }
+    }
+
+    let result = TwoViewEstimator::default().estimate(&x1, &x2, &k, &k);
+    assert!(
+        matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
+        "expected AmbiguousCheirality, got {result:?}"
+    );
+    let unguarded = TwoViewEstimator::builder()
+        .triangulation(TriangulationConfig {
+            cheirality_ambiguity_max: 1.0,
+            ..TriangulationConfig::default()
+        })
+        .build()
+        .estimate(&x1, &x2, &k, &k)
+        .expect("the winning pose without the guard");
+    assert!(matches!(unguarded.model, TwoViewModel::Fundamental(_)));
+    assert!(rot_err_deg(&unguarded.rotation, &r) < 0.5);
 }
 
 /// `TwoViewEstimator::default()` runs the seven-point fundamental solver: it
