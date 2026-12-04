@@ -13,7 +13,9 @@
 //! ([`TsdfVolume::extract_mesh_into`]) or per changed block
 //! ([`TsdfVolume::update_mesh_cache`]). [`SubmapTsdf`] keeps one active
 //! submap per agent; a loop closure moves submaps rigidly
-//! ([`SubmapTsdf::set_submap_poses`]) without re-integrating.
+//! ([`SubmapTsdf::set_submap_poses`]) without re-integrating. With the
+//! `cuda` feature, `CudaTsdfVolume` and `CudaSubmapTsdf` run the same
+//! integration, raycast and meshing on the GPU with bit-identical results.
 //!
 //! # Conventions
 //!
@@ -27,7 +29,7 @@
 //!
 //! # Determinism
 //!
-//! Every kernel evaluates the same `f32` op sequence (from
+//! Every kernel, CPU or CUDA, evaluates the same `f32` op sequence (from
 //! `kornia_oxide_kernels::tsdf_core`): each `+ - * /` is one IEEE op, fused
 //! multiply-adds are explicit and correctly rounded, no transcendental runs
 //! per voxel. Block pool indices are assigned in ascending key order, block
@@ -55,6 +57,8 @@
 //! [`TsdfParams::max_weight`]: crate::tsdf::TsdfParams::max_weight
 
 mod alloc;
+#[cfg(feature = "cuda")]
+mod cuda;
 mod integrate;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod integrate_neon;
@@ -68,6 +72,8 @@ mod workspace;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "cuda")]
+pub use cuda::{CudaSubmapTsdf, CudaTsdfVolume};
 pub use mesh::{BlockMeshCache, MeshParams, MeshUpdateStats};
 pub use raycast::{RaycastMaps, RaycastParams};
 pub use sensor::{DepthRef, PinholeSensor, SensorObservation};
@@ -196,7 +202,9 @@ pub enum TsdfError {
     PoolFull {
         /// Pool capacity in blocks.
         capacity: usize,
-        /// Blocks the step needs.
+        /// Blocks the step needs (the CUDA backend reports a lower bound
+        /// once a step's misses overflow its `2^16`-slot miss set and the
+        /// pool cannot hold them).
         needed: usize,
     },
 
@@ -226,6 +234,39 @@ pub enum TsdfError {
         /// The step's error.
         #[source]
         source: Box<TsdfError>,
+    },
+
+    /// A CUDA driver call failed; the device volume is unspecified.
+    #[cfg(feature = "cuda")]
+    #[error("CUDA error: {0}")]
+    Cuda(String),
+
+    /// The device is older than the kernels' PTX target.
+    #[cfg(feature = "cuda")]
+    #[error(
+        "CUDA device has compute capability {major}.{minor}; the TSDF kernels need 7.5 or newer"
+    )]
+    UnsupportedComputeCapability {
+        /// Major compute capability.
+        major: i32,
+        /// Minor compute capability.
+        minor: i32,
+    },
+
+    /// Built with the stub PTX (`kornia-oxide-kernels` without its `ptx`
+    /// feature's prebuilt module).
+    #[cfg(feature = "cuda")]
+    #[error("built without the cuda-oxide PTX (stub)")]
+    KernelsUnavailable,
+
+    /// A device block-hash insert found no free slot. Tables hold at least
+    /// twice their block capacity, so this is an internal sizing error; the
+    /// step or growth that hit it is not applied.
+    #[cfg(feature = "cuda")]
+    #[error("device block hash full ({slots} slots)")]
+    HashFull {
+        /// Slots of the full table.
+        slots: usize,
     },
 }
 

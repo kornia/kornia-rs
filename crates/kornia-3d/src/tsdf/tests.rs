@@ -17,6 +17,8 @@ use crate::registration::RgbdPyramid;
 
 type R = Result<(), Box<dyn std::error::Error>>;
 
+#[cfg(feature = "cuda")]
+mod cuda_tests;
 mod neon;
 mod pin_core;
 mod pin_integrate;

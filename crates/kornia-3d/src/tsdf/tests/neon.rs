@@ -8,8 +8,9 @@
 
 use super::*;
 
-/// The first voxel whose bits differ, for the failure message.
-fn first_diff(a: &TsdfVolume, b: &TsdfVolume) -> Option<String> {
+/// The first voxel whose bits differ between `a` and `b` (labelled
+/// `names`), for the failure message.
+pub(super) fn first_diff(a: &TsdfVolume, b: &TsdfVolume, names: [&str; 2]) -> Option<String> {
     if !a.block_keys().eq(b.block_keys()) {
         return Some("block keys differ".into());
     }
@@ -24,11 +25,13 @@ fn first_diff(a: &TsdfVolume, b: &TsdfVolume) -> Option<String> {
                 || rgb(&va) != rgb(&vb)
             {
                 return Some(format!(
-                    "block {:?} voxel {i}: scalar ({}, {}, {:?}) simd ({}, {}, {:?})",
+                    "block {:?} voxel {i}: {} ({}, {}, {:?}) {} ({}, {}, {:?})",
                     key.coords(),
+                    names[0],
                     va.tsdf[i],
                     va.weight[i],
                     rgb(&va),
+                    names[1],
                     vb.tsdf[i],
                     vb.weight[i],
                     rgb(&vb)
@@ -73,7 +76,7 @@ fn same(
         updated += sa.updated_voxels;
     }
     for (name, v) in [("serial", &b), ("pool", &c)] {
-        if let Some(d) = first_diff(&a, v) {
+        if let Some(d) = first_diff(&a, v, ["scalar", "simd"]) {
             panic!("{label} {name}: {d}");
         }
         assert_eq!(a.content_hash(), v.content_hash(), "{label} {name}");
@@ -86,7 +89,10 @@ fn same(
     Ok(updated)
 }
 
-fn with_color<'a>(o: SensorObservation<'a>, c: &'a Image<u8, 3>) -> SensorObservation<'a> {
+pub(super) fn with_color<'a>(
+    o: SensorObservation<'a>,
+    c: &'a Image<u8, 3>,
+) -> SensorObservation<'a> {
     SensorObservation {
         color: Some(c),
         ..o
@@ -300,20 +306,20 @@ fn tsdf_integrate_neon_matches_scalar_multi_agent() -> R {
 
 /// Root of the NICE-SLAM Replica export (holding `room0/` and
 /// `cam_params.json`).
-const REPLICA_ENV: &str = "KORNIA_TSDF_REPLICA";
+pub(super) const REPLICA_ENV: &str = "KORNIA_TSDF_REPLICA";
 /// Frames used: every fifth of the first 100.
 const REPLICA_FRAMES: usize = 20;
 const REPLICA_STRIDE: usize = 5;
 
 /// Room0 frame `k`: depth (u16, `scale` units per metre), colour and
 /// `world_from_camera` (traj.txt is row-major camera-to-world).
-struct ReplicaFrame {
-    depth: DepthImage<u16>,
-    color: Image<u8, 3>,
-    world_from_camera: Pose3d,
+pub(super) struct ReplicaFrame {
+    pub(super) depth: DepthImage<u16>,
+    pub(super) color: Image<u8, 3>,
+    pub(super) world_from_camera: Pose3d,
 }
 
-fn replica_frames(
+pub(super) fn replica_frames(
     root: &std::path::Path,
     size: ImageSize,
     scale: f32,

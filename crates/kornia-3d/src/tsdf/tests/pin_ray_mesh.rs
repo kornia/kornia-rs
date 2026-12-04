@@ -839,14 +839,17 @@ fn tsdf_mc_gradient_fallbacks() {
     assert_eq!(tc::grad_axis(None, 2.0, Some(1.0)), 1.0);
     assert_eq!(tc::grad_axis(None, 2.0, None).to_bits(), 0);
     // cube index: bit c is set for f_c < 0 (strict)
+    let ci = |f: &[f32; 8]| tc::cube_index_with(|c| Some(f[c]));
     let mut f = [0.5f32; 8];
-    assert_eq!(tc::cube_index(&f), 0);
+    assert_eq!(ci(&f), 0);
     f[0] = -0.0;
     f[3] = 0.0;
-    assert_eq!(tc::cube_index(&f), 0, "zeros are outside");
+    assert_eq!(ci(&f), 0, "zeros are outside");
     f[0] = -1e-30;
     f[7] = -0.5;
-    assert_eq!(tc::cube_index(&f), 0b1000_0001);
+    assert_eq!(ci(&f), 0b1000_0001);
+    let one_invalid = tc::cube_index_with(|c| (c != 7).then_some(-1.0));
+    assert_eq!(one_invalid, 0, "an invalid corner voids the cube");
     // edge ownership: the owner is the lower end along the axis
     assert_eq!(tc::edge_key([1, 2, 3], 1), 3 * (1 + 9 * (2 + 9 * 3)) + 1);
 }

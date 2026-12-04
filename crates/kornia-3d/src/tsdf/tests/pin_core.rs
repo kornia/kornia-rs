@@ -365,6 +365,7 @@ fn unit_pinhole(w: u32, h: u32) -> tc::PinholeParams {
         inv_fx: 1.0,
         inv_fy: 1.0,
         width: w,
+        height: h,
         width_f: w as f32,
         height_f: h as f32,
         mpu: 1.0,
