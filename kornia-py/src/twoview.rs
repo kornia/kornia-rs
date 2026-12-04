@@ -205,6 +205,9 @@ pub struct PyFundamental8ptSolver {
 #[pymethods]
 impl PyFundamental8ptSolver {
     #[new]
+    #[pyo3(
+        text_signature = "(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=False)"
+    )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
         threshold = RansacParams::DEFAULT.threshold,
@@ -274,6 +277,9 @@ pub struct PyEssentialNister5ptSolver {
 #[pymethods]
 impl PyEssentialNister5ptSolver {
     #[new]
+    #[pyo3(
+        text_signature = "(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=False)"
+    )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
         threshold = RansacParams::DEFAULT.threshold,
@@ -445,6 +451,9 @@ pub struct PyTwoViewEstimator {
 #[pymethods]
 impl PyTwoViewEstimator {
     #[new]
+    #[pyo3(
+        text_signature = "(solver=None, refiner=None, homography_max_iterations=2000, homography_threshold=1.0, homography_min_inliers=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0)"
+    )]
     #[pyo3(signature = (
         solver = None,
         refiner = None,
@@ -577,6 +586,9 @@ impl PyTwoViewEstimator {
 ///
 /// Raises ValueError on bad shapes, unknown `solver`/`refine` value, or RANSAC failure.
 #[pyfunction(name = "two_view_estimate")]
+#[pyo3(
+    text_signature = "(pts1, pts2, k1, k2=None, ransac_threshold=1.0, max_iterations=2000, min_inliers_f=15, min_inliers_h=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0, solver='fundamental_8pt', refine='lm')"
+)]
 #[pyo3(signature = (
     pts1,
     pts2,

@@ -314,3 +314,26 @@ def test_two_view_defaults_are_the_rust_defaults():
     assert repr(K.k3d.Fundamental8ptSolver()) == (
         "Fundamental8ptSolver(max_iterations=2000, threshold=1, min_inliers=15, seed=Some(0), refit=false)"
     )
+
+
+def test_two_view_signatures_show_the_defaults():
+    """`help()` and `inspect` show the same defaults the calls run."""
+    import inspect
+
+    def defaults(f):
+        return {n: p.default for n, p in inspect.signature(f).parameters.items()
+                if p.default is not inspect.Parameter.empty}
+
+    solver = {"max_iterations": 2000, "threshold": 1.0, "min_inliers": 15, "seed": 0, "refit": False}
+    assert defaults(K.k3d.Fundamental8ptSolver) == solver
+    assert defaults(K.k3d.EssentialNister5ptSolver) == solver
+    assert defaults(K.k3d.TwoViewEstimator) == {
+        "solver": None, "refiner": None, "homography_max_iterations": 2000,
+        "homography_threshold": 1.0, "homography_min_inliers": 15,
+        "homography_inlier_ratio": 0.8, "min_parallax_deg": 1.0, "seed": 0,
+    }
+    assert defaults(K.k3d.two_view_estimate) == {
+        "k2": None, "ransac_threshold": 1.0, "max_iterations": 2000, "min_inliers_f": 15,
+        "min_inliers_h": 15, "homography_inlier_ratio": 0.8, "min_parallax_deg": 1.0,
+        "seed": 0, "solver": "fundamental_8pt", "refine": "lm",
+    }
