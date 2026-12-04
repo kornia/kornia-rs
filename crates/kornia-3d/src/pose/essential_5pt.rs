@@ -1113,26 +1113,37 @@ fn back_substitute(mz: &[[f64; 10]; 10], z: f64) -> Option<(f64, f64)> {
 /// 6. For each real z, recover `(x, y)` from the right null-vector of
 ///    `M_z − z·I`, then assemble `E = x·X + y·Y + z·Z + W`.
 pub fn essential_5pt(x1_norm: &[Vec2F64; 5], x2_norm: &[Vec2F64; 5]) -> Vec<Mat3F64> {
-    let basis = match null_space_5x9(x1_norm, x2_norm) {
-        Some(b) => b,
-        None => return Vec::new(),
+    let mut out = Vec::new();
+    essential_5pt_into(x1_norm, x2_norm, &mut out);
+    out
+}
+
+/// Variant of [`essential_5pt`] that clears and fills a caller-owned `out`
+/// buffer so RANSAC loops can reuse its capacity across minimal draws.
+pub(crate) fn essential_5pt_into(
+    x1_norm: &[Vec2F64; 5],
+    x2_norm: &[Vec2F64; 5],
+    out: &mut Vec<Mat3F64>,
+) {
+    out.clear();
+    let Some(basis) = null_space_5x9(x1_norm, x2_norm) else {
+        return;
     };
 
     let mut cm = build_constraint_matrix(&basis);
     if !gauss_jordan_eliminate_deg3(&mut cm) {
-        return Vec::new();
+        return;
     }
 
     let mz = build_action_matrix(&cm);
     let real_zs = real_eigenvalues_10(&mz);
 
-    let mut out = Vec::with_capacity(real_zs.len());
+    out.reserve(real_zs.len());
     for z in real_zs {
         if let Some((x, y)) = back_substitute(&mz, z) {
             out.push(assemble_e(&basis, x, y, z));
         }
     }
-    out
 }
 
 // Re-export helpers for tests without leaking them into the public API.

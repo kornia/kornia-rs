@@ -9,28 +9,37 @@
 
 use super::local_optimization::{degensac_recover_fundamental, lo_plus_fundamental};
 use super::{RansacParams, RansacResult, TwoViewError};
+use crate::pose::essential_5pt::essential_5pt_into;
 use crate::pose::fundamental::fundamental_8point;
 use crate::pose::fundamental_7pt::fundamental_7point_oriented_into;
-use crate::pose::{essential_5pt, homography_4pt2d, homography_dlt};
+use crate::pose::{homography_4pt2d, homography_dlt};
 use crate::ransac::engine::{
-    self, Components, CountThenResidual, Incumbent, NoSchedule, NoVerifier, Objective, Problem,
-    Schedule, Score, Scorer, StageContext, Termination, Ties, TwoViewCap, UniformDraw, Workspace,
+    self, AdaptiveCap, Components, CountThenResidual, Incumbent, NoSchedule, NoVerifier, Objective,
+    Problem, Schedule, Score, Scorer, StageContext, Termination, Ties, UniformDraw, Workspace,
 };
 use crate::ransac::is_valid_confidence;
-use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Points, Soa};
+use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Soa};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::rngs::StdRng;
 
-/// Draws without a new best after which homography RANSAC stops.
+/// Draws without a new best after which the model-selection homography arm in
+/// [`super::TwoViewEstimator`] stops. Standalone [`ransac_homography`] does
+/// not apply this stagnation cutoff.
 const HOMOGRAPHY_STAGNATION_LIMIT: usize = 200;
 
 #[inline]
-pub(super) fn ransac_confidence(params: &RansacParams, default: f64) -> Result<f64, TwoViewError> {
-    match params.confidence {
-        Some(confidence) if is_valid_confidence(confidence) => Ok(confidence),
-        Some(confidence) => Err(TwoViewError::InvalidConfidence { confidence }),
-        None => Ok(default),
+fn validate_params(params: &RansacParams) -> Result<(), TwoViewError> {
+    if !is_valid_confidence(params.confidence) {
+        return Err(TwoViewError::InvalidConfidence {
+            confidence: params.confidence,
+        });
     }
+    if !params.threshold.is_finite() || params.threshold < 0.0 {
+        return Err(TwoViewError::InvalidThreshold {
+            threshold: params.threshold,
+        });
+    }
+    Ok(())
 }
 
 /// Correspondences in both layouts: AoS for the solvers, SoA for the SIMD
@@ -92,14 +101,14 @@ fn run_two_view<P, Sc, Sch>(
     mut problem: P,
     scorer: Sc,
     schedule: Sch,
-    termination: TwoViewCap,
+    termination: AdaptiveCap,
     min_support: usize,
     rng: &mut StdRng,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError>
 where
     P: Problem<Model = Mat3F64>,
     Sc: Scorer<P, Objective = CountThenResidual>,
-    Sch: Schedule<P, Sc, TwoViewCap, StdRng>,
+    Sch: Schedule<P, Sc, AdaptiveCap, StdRng>,
 {
     let n = problem.num_observations();
     let mut parts = Components {
@@ -111,13 +120,16 @@ where
     };
     let mut best = Incumbent::new(vec![false; n]);
     let mut ws = Workspace::new(vec![false; n]);
-    engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
+    let (draws, termination_reason) =
+        engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
     match best.model {
         Some(model) if best.score.support >= min_support => Ok(RansacResult {
             model,
             inliers: best.inliers,
             inlier_count: best.score.support,
-            score: best.score.objective.residual,
+            residual_sum: best.score.objective.residual,
+            num_iterations: draws,
+            termination_reason,
         }),
         _ => Err(TwoViewError::RansacFailure),
     }
@@ -154,7 +166,8 @@ fn count_then_residual((count, residual): (usize, f64)) -> Score<CountThenResidu
 ///
 /// # Returns
 ///
-/// The best fundamental matrix, its inlier mask, count and Sampson score.
+/// The best fundamental matrix, its inlier mask, count, Sampson `residual_sum`,
+/// iteration count, and termination reason.
 ///
 /// # Behaviour
 ///
@@ -169,15 +182,16 @@ fn count_then_residual((count, residual): (usize, f64)) -> Score<CountThenResidu
 ///   any refit, otherwise the call fails.
 /// - **Refit:** with `refit`, LO+ threshold annealing and then DEGENSAC; each
 ///   only replaces the winner with a strictly better model, and the returned
-///   mask, count and score are those of the returned model.
+///   mask, count and `residual_sum` are those of the returned model.
 ///
 /// # Errors
 ///
 /// Returns [`TwoViewError::InvalidInput`] for unequal lengths or fewer than
 /// seven matches, [`TwoViewError::InvalidConfidence`] if `params.confidence` is
-/// not finite and strictly between zero and one, or
-/// [`TwoViewError::RansacFailure`] if no model meets the requested minimum
-/// support.
+/// not finite and strictly between zero and one,
+/// [`TwoViewError::InvalidThreshold`] if `params.threshold` is negative or
+/// non-finite, or [`TwoViewError::RansacFailure`] if no model meets the
+/// requested minimum support.
 ///
 /// # Example
 ///
@@ -205,7 +219,8 @@ pub fn ransac_fundamental(
 ///
 /// # Returns
 ///
-/// The best fundamental matrix, its inlier mask, count and Sampson score.
+/// The best fundamental matrix, its inlier mask, count, Sampson `residual_sum`,
+/// iteration count, and termination reason.
 ///
 /// # Behaviour
 ///
@@ -220,15 +235,16 @@ pub fn ransac_fundamental(
 ///   any refit, otherwise the call fails.
 /// - **Refit:** with `refit`, LO+ threshold annealing and then DEGENSAC; each
 ///   only replaces the winner with a strictly better model, and the returned
-///   mask, count and score are those of the returned model.
+///   mask, count and `residual_sum` are those of the returned model.
 ///
 /// # Errors
 ///
 /// Returns [`TwoViewError::InvalidInput`] for unequal lengths or fewer than
 /// eight matches, [`TwoViewError::InvalidConfidence`] if `params.confidence` is
-/// not finite and strictly between zero and one, or
-/// [`TwoViewError::RansacFailure`] if no model meets the requested minimum
-/// support.
+/// not finite and strictly between zero and one,
+/// [`TwoViewError::InvalidThreshold`] if `params.threshold` is negative or
+/// non-finite, or [`TwoViewError::RansacFailure`] if no model meets the
+/// requested minimum support.
 ///
 /// # Example
 ///
@@ -251,7 +267,7 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize>(
     x2: &[Vec2F64],
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    let confidence = ransac_confidence(params, 0.9999)?;
+    validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < SAMPLE_SIZE {
         return Err(TwoViewError::InvalidInput {
             required: SAMPLE_SIZE,
@@ -266,7 +282,12 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize>(
         num_roots: 0,
     };
     // Confidence applies to minimal samples, rather than individual roots.
-    let termination = TwoViewCap::new(params.max_iterations, x1.len(), SAMPLE_SIZE, confidence);
+    let termination = AdaptiveCap::new(
+        params.max_iterations,
+        x1.len(),
+        SAMPLE_SIZE,
+        params.confidence,
+    );
     let schedule = FundamentalRefinement {
         refit: params.refit,
         min_support: params.min_inliers,
@@ -358,13 +379,8 @@ impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for S
         // any exact scoring or mask traffic.
         let f = coeffs(f);
         if best.count > 0
-            && sampson::support_upper_bound(
-                &f,
-                Points::Soa(points.soa()),
-                problem.thresh_sq,
-                best.count - 1,
-            )
-            .is_none()
+            && sampson::support_upper_bound(&f, points.soa(), problem.thresh_sq, best.count - 1)
+                .is_none()
         {
             return None;
         }
@@ -453,7 +469,8 @@ where
 ///
 /// # Returns
 ///
-/// The best essential matrix, its inlier mask, count and pixel Sampson score.
+/// The best essential matrix, its inlier mask, count, pixel Sampson
+/// `residual_sum`, iteration count, and termination reason.
 ///
 /// # Behaviour
 ///
@@ -469,10 +486,12 @@ where
 /// # Errors
 ///
 /// Returns [`TwoViewError::InvalidConfidence`] if `params.confidence` is not
-/// finite and strictly between zero and one, [`TwoViewError::InvalidInput`]
-/// for unequal lengths, fewer than five matches or a point mapped to infinity
-/// by an inverse intrinsics matrix, or [`TwoViewError::RansacFailure`] if no
-/// model meets the requested minimum support.
+/// finite and strictly between zero and one,
+/// [`TwoViewError::InvalidThreshold`] if `params.threshold` is negative or
+/// non-finite, [`TwoViewError::InvalidInput`] for unequal lengths, fewer than
+/// five matches or a point mapped to infinity by an inverse intrinsics matrix,
+/// or [`TwoViewError::RansacFailure`] if no model meets the requested minimum
+/// support.
 pub fn ransac_essential_5pt(
     x1: &[Vec2F64],
     x2: &[Vec2F64],
@@ -480,15 +499,13 @@ pub fn ransac_essential_5pt(
     k2: &Mat3F64,
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    let confidence = ransac_confidence(params, 0.9999)?;
+    validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < 5 {
         return Err(TwoViewError::InvalidInput { required: 5 });
     }
     let mut rng = engine::run_rng(params.random_seed);
-    let problem = EssentialProblem::new(x1, x2, k1, k2, params.threshold)?;
-    // The default confidence is 0.9999, matching fundamental estimation;
-    // callers can override it through `RansacParams::confidence`.
-    let termination = TwoViewCap::new(params.max_iterations, x1.len(), 5, confidence);
+    let problem = EssentialProblem::new_pixel(x1, x2, k1, k2, params.threshold)?;
+    let termination = AdaptiveCap::new(params.max_iterations, x1.len(), 5, params.confidence);
     run_two_view(
         problem,
         EssentialSampsonScorer,
@@ -499,21 +516,136 @@ pub fn ransac_essential_5pt(
     )
 }
 
-/// Five-point essential matrix estimation, scored in pixel space.
-struct EssentialProblem<'a> {
-    points: PointPairs<'a>,
-    /// Calibrated coordinates `K⁻¹ x` for the five-point solver.
+/// Estimate an **essential matrix** with RANSAC using the Nistér 5-point
+/// solver on calibrated **normalized** correspondences (`x̂ = K⁻¹ · [u, v, 1]ᵀ`).
+///
+/// Unlike [`ransac_essential_5pt`], no camera intrinsics are applied: minimal
+/// hypotheses are fitted and scored directly in normalized image coordinates,
+/// with inclusive Sampson threshold `d ≤ params.threshold²` in squared
+/// normalized units (see [`RansacParams::DEFAULT_NORMALIZED`]).
+///
+/// Non-minimal refitting is skipped (`params.refit` is ignored) until a
+/// whole-inlier-set essential refit is implemented.
+///
+/// # Arguments
+///
+/// * `x1` - Calibrated normalized coordinates in the first camera (at least five).
+/// * `x2` - Corresponding calibrated normalized coordinates in the second camera.
+/// * `params` - Sampling budget, normalized Sampson threshold, minimum support,
+///   seed and confidence.
+///
+/// # Returns
+///
+/// The best essential matrix, its inlier mask, count, normalized Sampson
+/// residual sum, iteration count, and termination reason.
+///
+/// # Errors
+///
+/// Returns [`TwoViewError::InvalidConfidence`] for invalid confidence,
+/// [`TwoViewError::InvalidThreshold`] for negative/non-finite threshold,
+/// [`TwoViewError::InvalidInput`] for unequal lengths or fewer than five
+/// matches, or [`TwoViewError::RansacFailure`] if no model meets `min_inliers`.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::pose::{ransac_essential_5pt_normalized, RansacParams};
+/// use kornia_algebra::Vec2F64;
+/// let x1 = vec![Vec2F64::ZERO; 4];
+/// assert!(ransac_essential_5pt_normalized(&x1, &x1, &RansacParams::DEFAULT_NORMALIZED).is_err());
+/// ```
+pub fn ransac_essential_5pt_normalized(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    validate_params(params)?;
+    if x1.len() != x2.len() || x1.len() < 5 {
+        return Err(TwoViewError::InvalidInput { required: 5 });
+    }
+    let mut rng = engine::run_rng(params.random_seed);
+    let problem = EssentialProblem::new_normalized(x1, x2, params.threshold);
+    let termination = AdaptiveCap::new(params.max_iterations, x1.len(), 5, params.confidence);
+    run_two_view(
+        problem,
+        EssentialSampsonScorer,
+        NoSchedule,
+        termination,
+        params.min_inliers,
+        &mut rng,
+    )
+}
+
+/// Capacity reserved for up to ten algebraic roots of one 5-point sample.
+const MAX_ESSENTIAL_5PT_CANDIDATES: usize = 10;
+
+/// Coordinate-space adapter shared by pixel-space and normalized 5-point
+/// essential RANSAC so minimal sampling, buffer reuse, and Sampson scoring live
+/// in one implementation with zero per-candidate branching.
+trait EssentialSpace {
+    fn sample_points<'a>(&'a self, points: &'a PointPairs<'a>) -> (&'a [Vec2F64], &'a [Vec2F64]);
+    fn to_scoring_matrix(&self, e: &Mat3F64) -> Mat3F64;
+}
+
+/// Direct scoring in calibrated normalized image coordinates.
+struct NormalizedSpace;
+
+impl EssentialSpace for NormalizedSpace {
+    #[inline]
+    fn sample_points<'a>(&'a self, points: &'a PointPairs<'a>) -> (&'a [Vec2F64], &'a [Vec2F64]) {
+        (points.x1, points.x2)
+    }
+
+    #[inline]
+    fn to_scoring_matrix(&self, e: &Mat3F64) -> Mat3F64 {
+        *e
+    }
+}
+
+/// Pixel-space scoring: fits in calibrated `K⁻¹ x` space and lifts each
+/// candidate via `F = K2⁻ᵀ E K1⁻¹`.
+struct PixelSpace {
     x1n: Vec<Vec2F64>,
     x2n: Vec<Vec2F64>,
     k1_inv: Mat3F64,
     k2_inv_t: Mat3F64,
+}
+
+impl EssentialSpace for PixelSpace {
+    #[inline]
+    fn sample_points<'a>(&'a self, _points: &'a PointPairs<'a>) -> (&'a [Vec2F64], &'a [Vec2F64]) {
+        (&self.x1n, &self.x2n)
+    }
+
+    #[inline]
+    fn to_scoring_matrix(&self, e: &Mat3F64) -> Mat3F64 {
+        self.k2_inv_t * *e * self.k1_inv
+    }
+}
+
+/// Five-point essential matrix estimation shared by [`ransac_essential_5pt`]
+/// and [`ransac_essential_5pt_normalized`].
+struct EssentialProblem<'a, Sp> {
+    points: PointPairs<'a>,
+    space: Sp,
     thresh_sq: f64,
-    /// Up to ten candidate Es of the last minimal sample.
+    /// Up to ten candidate Es of the last minimal sample (reused across draws).
     candidates: Vec<Mat3F64>,
 }
 
-impl<'a> EssentialProblem<'a> {
-    fn new(
+impl<'a> EssentialProblem<'a, NormalizedSpace> {
+    fn new_normalized(x1: &'a [Vec2F64], x2: &'a [Vec2F64], threshold: f64) -> Self {
+        Self {
+            points: PointPairs::new(x1, x2),
+            space: NormalizedSpace,
+            thresh_sq: threshold * threshold,
+            candidates: Vec::with_capacity(MAX_ESSENTIAL_5PT_CANDIDATES),
+        }
+    }
+}
+
+impl<'a> EssentialProblem<'a, PixelSpace> {
+    fn new_pixel(
         x1: &'a [Vec2F64],
         x2: &'a [Vec2F64],
         k1: &Mat3F64,
@@ -537,17 +669,19 @@ impl<'a> EssentialProblem<'a> {
         }
         Ok(Self {
             points: PointPairs::new(x1, x2),
-            x1n,
-            x2n,
-            k1_inv,
-            k2_inv_t: k2_inv.transpose(),
+            space: PixelSpace {
+                x1n,
+                x2n,
+                k1_inv,
+                k2_inv_t: k2_inv.transpose(),
+            },
             thresh_sq: threshold * threshold,
-            candidates: Vec::new(),
+            candidates: Vec::with_capacity(MAX_ESSENTIAL_5PT_CANDIDATES),
         })
     }
 }
 
-impl Problem for EssentialProblem<'_> {
+impl<Sp: EssentialSpace> Problem for EssentialProblem<'_, Sp> {
     type Model = Mat3F64;
 
     #[inline]
@@ -562,13 +696,14 @@ impl Problem for EssentialProblem<'_> {
 
     #[inline]
     fn fit_minimal(&mut self, sample: &[usize]) {
+        let (x1n, x2n) = self.space.sample_points(&self.points);
         let mut s1 = [Vec2F64::ZERO; 5];
         let mut s2 = [Vec2F64::ZERO; 5];
         for (i, &idx) in sample.iter().enumerate() {
-            s1[i] = self.x1n[idx];
-            s2[i] = self.x2n[idx];
+            s1[i] = x1n[idx];
+            s2[i] = x2n[idx];
         }
-        self.candidates = essential_5pt(&s1, &s2);
+        essential_5pt_into(&s1, &s2, &mut self.candidates);
     }
 
     #[inline]
@@ -577,21 +712,22 @@ impl Problem for EssentialProblem<'_> {
     }
 }
 
-/// Sampson scoring of `F = K2⁻ᵀ E K1⁻¹`, the same scorer as for F.
+/// Sampson scoring for 5-point essential candidates in either pixel or
+/// normalized space.
 struct EssentialSampsonScorer;
 
-impl Scorer<EssentialProblem<'_>> for EssentialSampsonScorer {
+impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonScorer {
     type Objective = CountThenResidual;
 
     #[inline]
     fn score_full(
         &mut self,
-        problem: &EssentialProblem<'_>,
+        problem: &EssentialProblem<'_, Sp>,
         e: &Mat3F64,
         ws: &mut Workspace,
     ) -> Score<CountThenResidual> {
-        let f = problem.k2_inv_t * *e * problem.k1_inv;
-        count_then_residual(problem.points.sampson(&f, problem.thresh_sq, &mut ws.mask))
+        let m = problem.space.to_scoring_matrix(e);
+        count_then_residual(problem.points.sampson(&m, problem.thresh_sq, &mut ws.mask))
     }
 }
 
@@ -606,39 +742,60 @@ impl Scorer<EssentialProblem<'_>> for EssentialSampsonScorer {
 ///
 /// # Returns
 ///
-/// The best homography, its inlier mask, count and transfer-error score.
+/// The best homography, its inlier mask, count, transfer-error `residual_sum`,
+/// iteration count, and termination reason.
 ///
 /// # Behaviour
 ///
 /// - **Inliers:** squared transfer error `‖H x1 − x2‖² ≤ threshold²` in
 ///   pixels (inclusive).
 /// - **Ranking:** more inliers wins, then the lower sum of inlier errors.
-/// - **Stopping:** after `max_iterations` draws, once the adaptive bound
-///   reaches `confidence` (default 0.99: the homography mainly arbitrates
-///   model selection in [`super::TwoViewEstimator`]), or after 200
-///   consecutive draws without a new best. Samples with three collinear
-///   points are rejected before fitting and still count as draws. Full
-///   support stops after the current draw.
+/// - **Stopping:** after `max_iterations` draws, at full support, or once the
+///   exact without-replacement adaptive bound reaches `params.confidence`
+///   (default `0.9999`). Samples with three collinear points are rejected
+///   before fitting and still count as draws. (Unlike the internal H arm of
+///   [`super::TwoViewEstimator`], standalone `ransac_homography` does not
+///   apply a 200-draw stagnation early exit.)
 /// - **Minimum support:** the winner must have `min_inliers` inliers before
 ///   the refit, otherwise the call fails.
 /// - **Refit:** with `refit`, a DLT over the inliers is scored on all matches
 ///   at the threshold and replaces the model only if it has more inliers, or
-///   as many with a lower residual sum. `inliers`, `inlier_count` and `score`
-///   always describe the returned `model`.
+///   as many with a lower residual sum. `inliers`, `inlier_count` and
+///   `residual_sum` always describe the returned `model`.
 ///
 /// # Errors
 ///
 /// Returns [`TwoViewError::InvalidConfidence`] if `params.confidence` is not
-/// finite and strictly between zero and one, [`TwoViewError::InvalidInput`]
-/// for unequal lengths or fewer than four matches, or
-/// [`TwoViewError::RansacFailure`] if no model meets the requested minimum
-/// support.
+/// finite and strictly between zero and one, [`TwoViewError::InvalidThreshold`]
+/// for negative or non-finite threshold, [`TwoViewError::InvalidInput`] for
+/// unequal lengths or fewer than four matches, or [`TwoViewError::RansacFailure`]
+/// if no model meets the requested minimum support.
 pub fn ransac_homography(
     x1: &[Vec2F64],
     x2: &[Vec2F64],
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    let confidence = ransac_confidence(params, 0.99)?;
+    ransac_homography_impl(x1, x2, params, None)
+}
+
+/// Homography RANSAC configured for the F-vs-H model-selection arm of
+/// [`super::TwoViewEstimator`], with a 200-draw stagnation early exit so
+/// non-planar scenes do not burn the full iteration budget.
+pub(super) fn ransac_homography_for_model_selection(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_homography_impl(x1, x2, params, Some(HOMOGRAPHY_STAGNATION_LIMIT))
+}
+
+fn ransac_homography_impl(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    stagnation: Option<usize>,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < 4 {
         return Err(TwoViewError::InvalidInput { required: 4 });
     }
@@ -648,21 +805,10 @@ pub fn ransac_homography(
         thresh_sq: params.threshold * params.threshold,
         candidate: None,
     };
-    // **Why p=0.99 instead of 0.999.** H here is a *model-selection oracle*,
-    // not a final-product matrix — its only job is "is H_count meaningfully
-    // larger than F_count?" If the scene is genuinely planar, H_count grows
-    // fast and we converge in tens of iterations. If non-planar, H_count
-    // never crosses the 0.8 × F_count gate no matter how long we run, so the
-    // extra confidence buys us nothing but wall time. Lowering p to 0.99
-    // shaves ~33% off the bound at low inlier ratios.
-    //
-    // **Stagnation early-exit.** If `HOMOGRAPHY_STAGNATION_LIMIT` draws pass
-    // without improvement, the running best is almost certainly the local
-    // optimum for this random seed and continued sampling is wasted work.
-    // Belt-and-braces with the adaptive cap: adaptive shrinks fast at high
-    // w; stagnation shrinks fast at low w (where adaptive can't tighten).
-    let termination = TwoViewCap::new(params.max_iterations, x1.len(), 4, confidence)
-        .with_stagnation(HOMOGRAPHY_STAGNATION_LIMIT);
+    let mut termination = AdaptiveCap::new(params.max_iterations, x1.len(), 4, params.confidence);
+    if let Some(limit) = stagnation {
+        termination = termination.with_stagnation(limit);
+    }
     let schedule = HomographyRefit {
         refit: params.refit,
         min_support: params.min_inliers,
@@ -925,7 +1071,7 @@ mod tests {
         let s = scorer.score_full(&problem, &h0, &mut ws);
         assert!(best.consider(&h0, s, &mut ws.mask, Ties::Strict));
         let before = score(x1, x2, h0);
-        let mut termination = TwoViewCap::new(1, n, 4, 0.99);
+        let mut termination = AdaptiveCap::new(1, n, 4, 0.99);
         let mut rng = StdRng::seed_from_u64(0);
         let mut stage = StageContext {
             problem: &problem,

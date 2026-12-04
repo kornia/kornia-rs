@@ -1,6 +1,6 @@
 use super::ransac::*;
 use super::*;
-use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Points, Soa};
+use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Soa};
 
 // Adapters from the former two-view kernel names to the shared residual
 // kernels, so the scenario tests below keep their original form.
@@ -37,7 +37,7 @@ fn score_inliers_f_upper_bound(
     t: f64,
     prune_at: usize,
 ) -> Option<usize> {
-    sampson::support_upper_bound(&coeffs(f), Points::Soa(Soa::new(a, b, c, d)), t, prune_at)
+    sampson::support_upper_bound(&coeffs(f), Soa::new(a, b, c, d), t, prune_at)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,8 +176,8 @@ fn test_ransac_fundamental_basic() {
         threshold: 1.0,
         min_inliers: 10,
         random_seed: Some(0),
-        confidence: None,
         refit: false,
+        ..Default::default()
     };
     let res = ransac_fundamental(&x1, &x2, &params).unwrap();
     assert!(res.inlier_count >= params.min_inliers);
@@ -191,8 +191,8 @@ fn test_ransac_fundamental_seven_matches_and_all_roots() -> Result<(), TwoViewEr
         threshold: 1e-4,
         min_inliers: 7,
         random_seed: Some(0),
-        confidence: None,
         refit: true,
+        ..Default::default()
     };
     let minimal = ransac_fundamental(&x1[..7], &x2[..7], &params)?;
     assert_eq!(minimal.inlier_count, 7);
@@ -206,7 +206,7 @@ fn test_ransac_fundamental_seven_matches_and_all_roots() -> Result<(), TwoViewEr
         x1.len(),
         "all roots of the sample must be scored"
     );
-    assert!(full.score.is_finite());
+    assert!(full.residual_sum.is_finite());
     Ok(())
 }
 
@@ -226,8 +226,8 @@ fn test_ransac_fundamental_refit_improves_accuracy() {
         threshold: 2.0,
         min_inliers: 15,
         random_seed: Some(42),
-        confidence: None,
         refit: false,
+        ..Default::default()
     };
     let refit_params = RansacParams {
         refit: true,
@@ -283,8 +283,8 @@ fn test_ransac_essential_5pt_recovers_known_e() {
         threshold: 2.0,
         min_inliers: 30,
         random_seed: Some(42),
-        confidence: None,
         refit: false,
+        ..Default::default()
     };
     let res = ransac_essential_5pt(&x1, &x2, &k, &k, &params).unwrap();
     // First 100 are inliers; we expect to flag the vast majority.
@@ -350,17 +350,77 @@ fn test_ransac_fundamental_invalid_input() {
 
 #[test]
 fn test_ransac_confidence_validation_and_defaults() {
-    let mut params = RansacParams::default();
-    assert_eq!(ransac_confidence(&params, 0.9999).unwrap(), 0.9999);
-    assert_eq!(ransac_confidence(&params, 0.99).unwrap(), 0.99);
+    let (x1, x2, _, _, _) = synthetic_two_view(20, 0.0, 0);
+    assert_eq!(RansacParams::default().confidence, 0.9999);
+    assert_eq!(TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.confidence, 0.99);
 
     for confidence in [0.0, 1.0, f64::NAN, f64::INFINITY] {
-        params.confidence = Some(confidence);
+        let params = RansacParams {
+            confidence,
+            ..Default::default()
+        };
         assert!(matches!(
-            ransac_confidence(&params, 0.9999),
+            ransac_fundamental(&x1, &x2, &params),
             Err(TwoViewError::InvalidConfidence { .. })
         ));
     }
+    for threshold in [-1.0, f64::NAN, f64::INFINITY] {
+        let params = RansacParams {
+            threshold,
+            ..Default::default()
+        };
+        assert!(matches!(
+            ransac_fundamental(&x1, &x2, &params),
+            Err(TwoViewError::InvalidThreshold { .. })
+        ));
+    }
+}
+
+#[test]
+fn test_ransac_essential_5pt_normalized_recovers_known_e() {
+    let Ry5Scene { x1, x2, r, t, k } = ry5_scene_with_outliers();
+    let k_inv = k.inverse();
+    let norm = |pts: &[Vec2F64]| -> Vec<Vec2F64> {
+        pts.iter()
+            .map(|p| {
+                let h = k_inv * Vec3F64::new(p.x, p.y, 1.0);
+                Vec2F64::new(h.x / h.z, h.y / h.z)
+            })
+            .collect()
+    };
+    let x1n = norm(&x1);
+    let x2n = norm(&x2);
+    let tx = Mat3F64::from_cols(
+        Vec3F64::new(0.0, t.z, -t.y),
+        Vec3F64::new(-t.z, 0.0, t.x),
+        Vec3F64::new(t.y, -t.x, 0.0),
+    );
+    let e_true = tx * r;
+
+    let params = RansacParams {
+        max_iterations: 500,
+        threshold: 2.0 / 500.0,
+        min_inliers: 30,
+        random_seed: Some(42),
+        ..RansacParams::DEFAULT_NORMALIZED
+    };
+    let res = ransac_essential_5pt_normalized(&x1n, &x2n, &params).unwrap();
+    let inl_in_first_100 = res.inliers[..100].iter().filter(|&&b| b).count();
+    assert!(
+        inl_in_first_100 >= 90,
+        "expected >=90/100 true inliers, got {inl_in_first_100}"
+    );
+    let flat_true = e_true.to_cols_array();
+    let norm_true: f64 = flat_true.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let flat_est = res.model.to_cols_array();
+    let norm_est: f64 = flat_est.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let cos: f64 = flat_true
+        .iter()
+        .zip(&flat_est)
+        .map(|(a, b)| (a / norm_true) * (b / norm_est))
+        .sum::<f64>()
+        .abs();
+    assert!(cos > 0.99, "essential matrix cosine similarity {cos}");
 }
 
 #[test]
@@ -776,19 +836,21 @@ fn test_ransac_homography_adaptive_stops_early_on_clean_data() {
         threshold: 0.1,
         min_inliers: 25,
         random_seed: Some(42),
-        confidence: None,
         refit: false,
+        ..Default::default()
     };
-    let start = std::time::Instant::now();
     let res = ransac_homography(&x1, &x2, &params).unwrap();
-    let elapsed = start.elapsed();
     assert_eq!(res.inlier_count, x1.len(), "should find all inliers");
-    // Generous bound — even with collinearity-rejection overhead, 30 points
-    // on clean data is well under 10ms on any dev machine. A runaway loop
-    // (e.g., adaptive termination broken) would be orders of magnitude slower.
+    assert_eq!(
+        res.termination_reason,
+        crate::ransac::TerminationReason::FullSupport
+    );
+    // Clean data must hit full support in a handful of draws rather than
+    // burning through the 2000-draw budget.
     assert!(
-        elapsed.as_millis() < 50,
-        "adaptive termination should be fast on clean data, took {elapsed:?}"
+        res.num_iterations < 50,
+        "adaptive termination should stop early on clean data, ran {} draws",
+        res.num_iterations
     );
 }
 
@@ -818,8 +880,8 @@ fn test_ransac_homography_basic() {
         threshold: 1e-6,
         min_inliers: 12,
         random_seed: Some(0),
-        confidence: None,
         refit: false,
+        ..Default::default()
     };
     let res = ransac_homography(&x1, &x2, &params).unwrap();
     assert!(res.inlier_count >= params.min_inliers);
@@ -947,8 +1009,8 @@ fn assert_mh01_pose(pts1: &[Vec2F64], pts2: &[Vec2F64]) {
                 threshold: 1.0,
                 min_inliers: 15,
                 random_seed: Some(42),
-                confidence: None,
                 refit: true,
+                ..Default::default()
             },
         })
         .homography_ransac(RansacParams {
@@ -956,8 +1018,8 @@ fn assert_mh01_pose(pts1: &[Vec2F64], pts2: &[Vec2F64]) {
             threshold: 1.0,
             min_inliers: 8,
             random_seed: Some(42),
-            confidence: None,
             refit: false,
+            ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
         })
         .triangulation(TriangulationConfig {
             min_parallax_deg: 0.5,
@@ -1126,8 +1188,8 @@ fn test_two_view_estimate_with_5pt_essential() {
                 threshold: 2.0,
                 min_inliers: 30,
                 random_seed: Some(42),
-                confidence: None,
                 refit: false,
+                ..Default::default()
             },
         })
         .homography_ransac(RansacParams {
@@ -1135,8 +1197,8 @@ fn test_two_view_estimate_with_5pt_essential() {
             threshold: 2.0,
             min_inliers: 8,
             random_seed: Some(42),
-            confidence: None,
             refit: false,
+            ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
         })
         // Force the epipolar branch even if H scores comparably.
         .homography_inlier_ratio(1.5)
@@ -1767,13 +1829,13 @@ fn fundamental_refit_returns_the_mask_of_its_model() -> Result<(), TwoViewError>
         );
         assert_eq!(res.inliers, mask);
         assert_eq!(res.inlier_count, count);
-        assert_eq!(res.score.to_bits(), score.to_bits());
+        assert_eq!(res.residual_sum.to_bits(), score.to_bits());
     }
     Ok(())
 }
 
 /// The homography DLT refit is kept when it beats the four-point winner on all
-/// matches, and the result describes it: mask, count and score are the refit's.
+/// matches, and the result describes it: mask, count and residual sum are the refit's.
 #[test]
 fn homography_refit_returns_its_own_mask() -> Result<(), TwoViewError> {
     let h_true = Mat3F64::from_cols(
@@ -1818,9 +1880,10 @@ fn homography_refit_returns_its_own_mask() -> Result<(), TwoViewError> {
     assert_ne!(refit.model, plain.model, "DLT refit was not kept");
     assert!(
         refit.inlier_count > plain.inlier_count
-            || (refit.inlier_count == plain.inlier_count && refit.score < plain.score)
+            || (refit.inlier_count == plain.inlier_count
+                && refit.residual_sum < plain.residual_sum)
     );
-    // The mask, count and score are the refit's own, at the inclusive threshold.
+    // The mask, count and residual sum are the refit's own, at the inclusive threshold.
     let thresh_sq = plain_params.threshold * plain_params.threshold;
     let errors: Vec<f64> = x1
         .iter()
@@ -1834,8 +1897,50 @@ fn homography_refit_returns_its_own_mask() -> Result<(), TwoViewError> {
     assert_eq!(refit.inliers, mask);
     assert_eq!(refit.inlier_count, mask.iter().filter(|&&b| b).count());
     let residual: f64 = errors.iter().filter(|&&e| e <= thresh_sq).sum();
-    assert!((refit.score - residual).abs() <= 1e-9 * residual.max(1.0));
+    assert!((refit.residual_sum - residual).abs() <= 1e-9 * residual.max(1.0));
     Ok(())
+}
+
+/// Standalone `ransac_homography` does not apply `TwoViewEstimator`'s 200-draw
+/// stagnation cutoff, so on low-inlier data it keeps sampling up to its budget.
+#[test]
+fn standalone_homography_does_not_apply_model_selection_stagnation() {
+    let mut lcg: u64 = 0x57A6_4A71;
+    let mut next = || lcg_next(&mut lcg);
+    // 25 exact planar inliers (shift by (10, -5)) + 75 random outliers: the
+    // exact H is found well before draw 200 and cannot be beaten, while the
+    // adaptive without-replacement cap for 25/100 at 0.999 is > 2000 draws.
+    let mut x1 = Vec::with_capacity(100);
+    let mut x2 = Vec::with_capacity(100);
+    for _ in 0..25 {
+        let p = Vec2F64::new(50.0 + next() * 540.0, 50.0 + next() * 380.0);
+        x1.push(p);
+        x2.push(Vec2F64::new(p.x + 10.0, p.y - 5.0));
+    }
+    for _ in 0..75 {
+        x1.push(Vec2F64::new(next() * 640.0, next() * 480.0));
+        x2.push(Vec2F64::new(next() * 640.0, next() * 480.0));
+    }
+    let params = RansacParams {
+        max_iterations: 1000,
+        threshold: 1.0,
+        min_inliers: 4,
+        random_seed: Some(0),
+        ..Default::default()
+    };
+    let standalone = ransac_homography(&x1, &x2, &params).unwrap();
+    assert_eq!(standalone.num_iterations, 1000);
+    assert_eq!(
+        standalone.termination_reason,
+        crate::ransac::TerminationReason::MaxIterations
+    );
+
+    let model_sel = ransac::ransac_homography_for_model_selection(&x1, &x2, &params).unwrap();
+    assert!(model_sel.num_iterations < 1000);
+    assert_eq!(
+        model_sel.termination_reason,
+        crate::ransac::TerminationReason::Stagnation
+    );
 }
 
 /// Every sample of a collinear input is rejected before fitting, so no draw
@@ -1904,7 +2009,7 @@ fn two_view_falls_back_to_the_epipolar_pose_when_the_homography_is_ambiguous() {
                 threshold: 4.0,
                 random_seed: Some(2),
                 refit: true,
-                ..RansacParams::default()
+                ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
             })
             .homography_inlier_ratio(homography_inlier_ratio)
             .build()
@@ -1991,4 +2096,37 @@ fn two_view_fails_on_a_plane_without_parallax() {
     let s = plane_scene(2, 2.0, Vec3F64::new(0.02, 0.0, 0.0), 0.2);
     let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
     assert!(result.is_err(), "expected an error, got a pose");
+}
+
+/// `TwoViewEstimator::default()` runs the seven-point fundamental solver: it
+/// returns exactly the explicit `Fundamental7ptSolver` pose on a scene with
+/// outliers where the eight-point solver returns a different one.
+#[test]
+fn default_epipolar_solver_is_the_seven_point_solver() -> Result<(), TwoViewError> {
+    let (x1, mut x2, _, _, k) = synthetic_two_view(150, 0.5, 11);
+    let mut lcg = 0x5EED_u64;
+    for p in x2.iter_mut().skip(105) {
+        *p = Vec2F64::new(lcg_next(&mut lcg) * 640.0, lcg_next(&mut lcg) * 480.0);
+    }
+    let run = |est: TwoViewEstimator| est.estimate(&x1, &x2, &k, &k);
+    let default = run(TwoViewEstimator::default())?;
+    let seven = run(TwoViewEstimator::builder()
+        .epipolar_solver(Fundamental7ptSolver::default())
+        .build())?;
+    let eight = run(TwoViewEstimator::builder()
+        .epipolar_solver(Fundamental8ptSolver::default())
+        .build())?;
+    assert!(matches!(default.model, TwoViewModel::Fundamental(_)));
+    assert_eq!(
+        default.rotation.to_cols_array(),
+        seven.rotation.to_cols_array()
+    );
+    assert_eq!(default.translation.to_array(), seven.translation.to_array());
+    assert_eq!(default.inliers, seven.inliers);
+    assert_ne!(
+        seven.rotation.to_cols_array(),
+        eight.rotation.to_cols_array(),
+        "the scene must tell the seven- and eight-point solvers apart"
+    );
+    Ok(())
 }

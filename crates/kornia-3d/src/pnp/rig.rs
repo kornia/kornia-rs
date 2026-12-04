@@ -164,10 +164,9 @@ pub fn ray_residual_sq(pose_world_to_rig: &Pose3d, m: &RayMatch) -> f64 {
 
 /// [`ap3p_lifted`] as a RANSAC [`Estimator`], with [`ray_residual_sq`] as its residual.
 ///
-/// It has no non-minimal solver: the driver's refit (the final one, and
-/// LO-RANSAC's) falls back to the default, a minimal fit on the first three
-/// inliers, which gives no pose when they come from different cameras. So
-/// the refit does not polish the pose as it does for least-squares estimators.
+/// It has no non-minimal solver: the default [`Estimator::refit`] is a no-op,
+/// so LO-RANSAC and final refit do not refine the pose beyond the best minimal
+/// sample.
 pub struct LiftedAp3pEstimator;
 
 impl Estimator for LiftedAp3pEstimator {
@@ -303,7 +302,7 @@ pub fn ransac_lifted_ap3p(
     matches: &[RayMatch],
     hypothesis_count: usize,
     threshold_px: f64,
-    max_iterations: u32,
+    max_iterations: usize,
     seed: u64,
 ) -> Result<Option<RigPnPResult>, PnPError> {
     let prefix = hypothesis_count.min(matches.len());
@@ -327,7 +326,7 @@ pub fn ransac_lifted_ap3p(
     let threshold_sq = threshold_px * threshold_px;
     // No adaptive stop: see the rustdoc.
     let config = RansacConfig {
-        max_iters: max_iterations,
+        max_iterations,
         inlier_threshold: threshold_sq,
         confidence: 1.0,
         ..RansacConfig::default()

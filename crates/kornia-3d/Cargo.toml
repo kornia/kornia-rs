@@ -25,6 +25,14 @@ name = "bench_fundamental"
 
 [[bench]]
 harness = false
+name = "bench_pnp"
+
+[[bench]]
+harness = false
+name = "bench_ransac_driver"
+
+[[bench]]
+harness = false
 name = "bench_icp"
 
 [[bench]]

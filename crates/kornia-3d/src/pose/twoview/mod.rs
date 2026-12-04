@@ -8,7 +8,7 @@
 //! Correspondences (pixel space)
 //!     │
 //!     │   ── rayon::join ──────────────────────────────────────────────
-//!     ├─→ RANSAC + 8-point fundamental → F → enforce(σ,σ,0) → E (default)
+//!     ├─→ RANSAC + 7-point fundamental → F → enforce(σ,σ,0) → E (default)
 //!     │   (NEON Sampson scoring in pixel space; LO+ refit on inliers)
 //!     │   *or* 5-point Nistér → E (on-manifold by construction) if the
 //!     │   builder is given an [`EssentialNister5ptSolver`] (translation-
@@ -39,10 +39,14 @@
 //! ## Solver choice
 //!
 //! Three epipolar solvers ship with this crate; the builder picks one:
-//! - [`Fundamental7ptSolver`] — seven-point pixel-space hypotheses,
+//! - [`Fundamental7ptSolver`] (default) — seven-point pixel-space hypotheses,
 //!   scoring all real roots and refining with the eight-point solver. Returns
-//!   [`TwoViewModel::Fundamental`].
-//! - [`Fundamental8ptSolver`] (default) — the original eight-point sampling strategy.
+//!   [`TwoViewModel::Fundamental`]. A seven-match sample is all-inlier more
+//!   often than an eight-match one, so it needs fewer draws: on the 4950 St
+//!   Peter's Square pairs of the CVPR 2020 RANSAC tutorial (3 seeds) the
+//!   estimator reaches pose mAA@10° 0.451 in 0.87 ms (median), against 0.425
+//!   in 1.25 ms with the eight-point solver.
+//! - [`Fundamental8ptSolver`] — the original eight-point sampling strategy.
 //! - [`EssentialNister5ptSolver`] — stays on the E manifold by construction (no
 //!   σ-projection round-trip), preserving translation-direction accuracy at the
 //!   cost of a slower per-sample polynomial solve. Returns
@@ -51,7 +55,7 @@
 //! ```ignore
 //! use kornia_3d::pose::{TwoViewEstimator, EssentialNister5ptSolver};
 //!
-//! // Default — 8-point fundamental + LM refinement.
+//! // Default — 7-point fundamental + LM refinement.
 //! let est = TwoViewEstimator::default();
 //!
 //! // Translation-priority — opt into the 5-point essential solver.
@@ -89,12 +93,15 @@ mod ransac;
 mod tests;
 
 use crate::ransac::residuals::{coeffs, sampson, Soa};
+use crate::ransac::TerminationReason;
 pub use ransac::{
-    ransac_essential_5pt, ransac_fundamental, ransac_fundamental_8point, ransac_homography,
+    ransac_essential_5pt, ransac_essential_5pt_normalized, ransac_fundamental,
+    ransac_fundamental_8point, ransac_homography,
 };
 
 /// Errors returned by two-view estimation utilities.
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum TwoViewError {
     /// Input correspondences are invalid or insufficient.
     #[error("Need at least {required} correspondences and equal lengths")]
@@ -112,6 +119,12 @@ pub enum TwoViewError {
     InvalidConfidence {
         /// Invalid requested confidence.
         confidence: f64,
+    },
+    /// Requested RANSAC threshold is negative or non-finite.
+    #[error("RANSAC threshold must be finite and non-negative, got {threshold}")]
+    InvalidThreshold {
+        /// Invalid requested threshold.
+        threshold: f64,
     },
     /// Two of the four E-decomposition candidates triangulate similar inlier
     /// counts (within `cheirality_ambiguity_max`), so the recovered pose is
@@ -145,37 +158,47 @@ pub enum TwoViewError {
 /// Parameters for RANSAC model estimation.
 #[derive(Clone, Copy, Debug)]
 pub struct RansacParams {
-    /// Maximum number of RANSAC iterations.
+    /// Maximum number of RANSAC minimal-sample draws.
     pub max_iterations: usize,
-    /// Inlier threshold (pixel error). Compared against squared errors internally.
+    /// Inclusive inlier threshold (`error <= threshold`, unsquared) in the
+    /// entry point's coordinate units: pixels for [`ransac_fundamental`],
+    /// [`ransac_fundamental_8point`], [`ransac_essential_5pt`], and
+    /// [`ransac_homography`]; normalized image units for
+    /// [`ransac_essential_5pt_normalized`].
     pub threshold: f64,
     /// Minimum number of inliers required for acceptance.
     pub min_inliers: usize,
-    /// Optional RNG seed for deterministic runs.
+    /// Optional RNG seed for deterministic runs (`Some(0)` by default;
+    /// `None` draws a random seed).
     pub random_seed: Option<u64>,
-    /// Optional probability of sampling at least one all-inlier minimal set.
-    /// When `None`, each estimator family preserves its historical default:
-    /// 0.9999 for fundamental and essential estimation, 0.99 for homography.
-    pub confidence: Option<f64>,
-    /// If true, after the main RANSAC loop refit the model across ALL inliers
-    /// using a least-squares solver (LO-RANSAC). The refit is scored on all
-    /// matches and kept only if it has more inliers, or as many with a lower
-    /// residual sum; the result's mask, count and score are then the refit's.
-    /// Fundamental and homography RANSAC honor this flag; default is `false`
-    /// for backward compatibility.
+    /// Probability of sampling at least one all-inlier minimal set, finite
+    /// and strictly in `(0, 1)`. Default `0.9999`.
+    pub confidence: f64,
+    /// If true, after the main RANSAC loop refit the model across all inliers
+    /// (LO+ and DEGENSAC for fundamental; DLT for homography). The refit is
+    /// scored on all matches and kept only if it strictly improves the
+    /// `(inlier_count, -residual_sum)` objective; the result's mask, count and
+    /// residual sum are then the refit's. Ignored by essential estimation.
     pub refit: bool,
 }
 
 impl RansacParams {
-    /// The defaults, as a constant: 2000 iterations, 1 px, 15 inliers, seed 0,
-    /// the estimator family's own confidence, no refit.
+    /// Pixel-space defaults: 2000 iterations, 1 px, 15 inliers, seed 0,
+    /// confidence 0.9999, no refit.
     pub const DEFAULT: Self = Self {
         max_iterations: 2000,
         threshold: 1.0,
         min_inliers: 15,
         random_seed: Some(0),
-        confidence: None,
+        confidence: 0.9999,
         refit: false,
+    };
+
+    /// Normalized-coordinate defaults for [`ransac_essential_5pt_normalized`]:
+    /// threshold `1e-3` in normalized image units (≈ 1 px at f = 1000 px).
+    pub const DEFAULT_NORMALIZED: Self = Self {
+        threshold: 1e-3,
+        ..Self::DEFAULT
     };
 }
 
@@ -185,17 +208,27 @@ impl Default for RansacParams {
     }
 }
 
-/// Result of a RANSAC model fit.
+/// Result of a two-view RANSAC model fit.
+///
+/// Candidates are ranked lexicographically by higher [`Self::inlier_count`]
+/// first, then lower [`Self::residual_sum`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct RansacResult<M> {
     /// Estimated model.
     pub model: M,
     /// Per-point inlier mask of [`Self::model`].
     pub inliers: Vec<bool>,
-    /// Total inlier count, of the same model as [`Self::inliers`].
+    /// Total inlier count of [`Self::model`] (higher is better).
     pub inlier_count: usize,
-    /// Sum of inlier errors (lower is better).
-    pub score: f64,
+    /// Sum of squared inlier residuals of [`Self::model`] in the entry point's
+    /// squared coordinate units (lower is better; tie-breaker for equal
+    /// [`Self::inlier_count`]).
+    pub residual_sum: f64,
+    /// Number of minimal-sample draws actually executed before stopping.
+    pub num_iterations: usize,
+    /// Why the sampling loop stopped.
+    pub termination_reason: TerminationReason,
 }
 
 /// Two-view model selected during estimation.
@@ -253,7 +286,8 @@ pub trait EpipolarSolver: Send + Sync {
 /// Eight-point fundamental matrix solver. Pixel-space normalization and
 /// σ-equalization on the F → E lift. Faster linear solve than the 5-point
 /// path; cleaner rotation; translation absorbs some noise from the
-/// `(σ, σ, 0)` clipping. Default solver in [`TwoViewEstimator::builder`].
+/// `(σ, σ, 0)` clipping. Opt in via [`TwoViewEstimatorBuilder::epipolar_solver`];
+/// the default is [`Fundamental7ptSolver`].
 #[derive(Clone, Debug, Default)]
 pub struct Fundamental8ptSolver {
     /// RANSAC parameters for the F-fit.
@@ -284,7 +318,7 @@ impl EpipolarSolver for Fundamental8ptSolver {
 
 /// Seven-point fundamental matrix strategy with eight-point inlier refinement.
 ///
-/// Opt in via [`TwoViewEstimatorBuilder::epipolar_solver`]. Hypotheses are fitted
+/// Default solver in [`TwoViewEstimator::builder`]. Hypotheses are fitted
 /// in pixel space, screened with the oriented epipolar constraint as in
 /// [`ransac_fundamental`], and the resulting fundamental matrix is lifted to
 /// the essential manifold using the supplied intrinsics.
@@ -533,10 +567,13 @@ impl Default for TwoViewEstimator {
 
 impl TwoViewEstimator {
     /// RANSAC settings of the homography arm in [`Self::builder`]:
-    /// [`RansacParams::DEFAULT`] with `refit` on. Without the refit the
-    /// four-point homography undercounts a noisy plane's inliers and loses the
-    /// model selection to F.
+    /// [`RansacParams::DEFAULT`] with `confidence: 0.99` and `refit: true`.
+    /// Without the refit the four-point homography undercounts a noisy plane's
+    /// inliers and loses the model selection to F. The homography arm also
+    /// applies a 200-draw stagnation early exit (not applied to standalone
+    /// [`ransac_homography`]).
     pub const DEFAULT_HOMOGRAPHY_RANSAC: RansacParams = RansacParams {
+        confidence: 0.99,
         refit: true,
         ..RansacParams::DEFAULT
     };
@@ -545,7 +582,7 @@ impl TwoViewEstimator {
     /// when its inlier count exceeds this fraction of the epipolar one.
     pub const DEFAULT_HOMOGRAPHY_INLIER_RATIO: f64 = 0.8;
 
-    /// Start a builder with default settings: 8-point fundamental solver with
+    /// Start a builder with default settings: 7-point fundamental solver with
     /// [`RansacParams::DEFAULT`], homography arm with
     /// [`Self::DEFAULT_HOMOGRAPHY_RANSAC`], LM refinement with `[0.5, 0.25]`
     /// annealing, default triangulation parameters.
@@ -567,7 +604,7 @@ pub struct TwoViewEstimatorBuilder {
 impl Default for TwoViewEstimatorBuilder {
     fn default() -> Self {
         Self {
-            epipolar: Box::new(Fundamental8ptSolver::default()),
+            epipolar: Box::new(Fundamental7ptSolver::default()),
             homography_ransac: TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC,
             homography_inlier_ratio: TwoViewEstimator::DEFAULT_HOMOGRAPHY_INLIER_RATIO,
             triangulation: TriangulationConfig::default(),
@@ -736,8 +773,8 @@ impl TwoViewEstimator {
     /// 1. **Parallel epipolar + homography RANSAC** (`rayon::join`). Both
     ///    consume the same correspondences; runtime = max(F, H) instead of
     ///    sum. The epipolar arm runs whichever solver was registered on the
-    ///    builder ([`Fundamental8ptSolver`] by default, or
-    ///    [`EssentialNister5ptSolver`]).
+    ///    builder ([`Fundamental7ptSolver`] by default,
+    ///    [`Fundamental8ptSolver`] or [`EssentialNister5ptSolver`]).
     /// 2. **SIMD inner scorers**. Sampson and homography transfer error run
     ///    the crate's shared residual kernels (NEON on aarch64, AVX2+FMA on
     ///    x86_64) over SoA `x_x[]` / `x_y[]` arrays — Vec2F64s are flattened
@@ -802,7 +839,7 @@ impl TwoViewEstimator {
         // so this win is real.
         let (epi_res, h_res) = rayon::join(
             || self.epipolar.estimate(x1, x2, k1, k2),
-            || ransac_homography(x1, x2, &self.homography_ransac),
+            || ransac::ransac_homography_for_model_selection(x1, x2, &self.homography_ransac),
         );
         let epi = epi_res?;
         // A homography RANSAC that finds no model only means H cannot win.
