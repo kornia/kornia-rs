@@ -25,8 +25,9 @@ jobs:
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
         python-version: ${{ matrix.python-version }}
+        activate-environment: true
 
     - name: Install kornia-rs from pypi
       run: |
-        uv pip install --system kornia_rs
+        uv pip install kornia_rs
         python -c "import kornia_rs"
