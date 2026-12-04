@@ -3,6 +3,7 @@
 use super::ap3p::solve_ap3p_multi;
 use super::ops::{intrinsics_as_vectors, project_sq_error};
 use super::refine::refine_pose_lm;
+use super::refine_analytic::refine_pose_lm_analytic;
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
 use crate::ransac::engine::{
@@ -25,8 +26,9 @@ use thiserror::Error;
 
 /// Exact minimal sample size for AP3P.
 const AP3P_SAMPLE_SIZE: usize = 3;
-/// Minimal sample size for EPnP (measured to beat 5-point sampling on pose
-/// error at equal wall time across 15%–70% inlier ratios and planar scenes).
+/// Minimal sample size for EPnP. Against 5-point samples under the same
+/// defaults it recovers as many or more poses (15%–90% inliers and planar
+/// scenes) with fewer draws, since an all-inlier sample is likelier.
 const EPNP_MIN_SAMPLE_SIZE: usize = 4;
 /// Fewest inliers required for non-minimal EPnP refit and 6-DOF LM polish.
 const REFIT_MIN_INLIERS: usize = 4;
@@ -35,6 +37,9 @@ const REFIT_MIN_INLIERS: usize = 4;
 const POLISH_MAX_ITERATIONS: usize = 20;
 /// Cost-change convergence tolerance for the final incumbent polish.
 const POLISH_COST_TOLERANCE: f32 = 1e-6;
+/// The pinhole polish keeps a last step below the cost tolerance only if it
+/// does not raise the cost (see [`refine_pose_lm_analytic`]).
+const POLISH_MONOTONE: bool = true;
 
 /// Termination criteria when undistorting image points up front.
 const UNDISTORT_CRITERIA: TermCriteria = TermCriteria {
@@ -251,7 +256,11 @@ pub struct PnPRansacResult {
 ///   lose support, ties to the refit), followed by incumbent-based
 ///   Levenberg–Marquardt polish (20 iterations, starting from the incumbent
 ///   pose over its inliers, which also works on coplanar scenes and 4-point
-///   EPnP). The polished pose is rescored on all observations and installed
+///   EPnP). Without distortion the polish is
+///   [`refine_pose_lm_analytic`](super::refine_pose_lm_analytic) (closed-form
+///   Jacobian, no allocation); with distortion it is
+///   [`refine_pose_lm`](super::refine_pose_lm), the solver that models it.
+///   The polished pose is rescored on all observations and installed
 ///   only if it does not lose inlier support relative to the pre-polish
 ///   incumbent; the returned [`PnPRansacResult::inliers`],
 ///   [`PnPRansacResult::inlier_mask`], and `pose.reproj_rmse` always describe
@@ -1133,15 +1142,32 @@ impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for Pn
         let lm_params = LMRefineParams::default()
             .with_max_iterations(POLISH_MAX_ITERATIONS)
             .with_cost_tolerance(POLISH_COST_TOLERANCE);
-        if let Ok(polished) = refine_pose_lm(
-            &self.scratch.w_all,
-            &self.scratch.i_obs,
-            stage.problem.k,
-            &incumbent_pose.rotation,
-            &incumbent_pose.translation,
-            stage.problem.distortion,
-            &lm_params,
-        ) && stage.consider_polish(&polished)
+        // Pinhole: the closed-form-Jacobian LM does not allocate and costs a
+        // small fraction of the generic solver's numerical Jacobian, which
+        // otherwise dominates a high-inlier-ratio call. It has no distortion
+        // model, so distorted runs keep the generic solver.
+        let polished = match stage.problem.distortion {
+            None => refine_pose_lm_analytic(
+                &self.scratch.w_all,
+                &self.scratch.i_obs,
+                stage.problem.k,
+                &incumbent_pose.rotation,
+                &incumbent_pose.translation,
+                &lm_params,
+                POLISH_MONOTONE,
+            ),
+            Some(distortion) => refine_pose_lm(
+                &self.scratch.w_all,
+                &self.scratch.i_obs,
+                stage.problem.k,
+                &incumbent_pose.rotation,
+                &incumbent_pose.translation,
+                Some(distortion),
+                &lm_params,
+            ),
+        };
+        if let Ok(polished) = polished
+            && stage.consider_polish(&polished)
             && !refit_applied
         {
             self.refinement = Refinement::Polished;
