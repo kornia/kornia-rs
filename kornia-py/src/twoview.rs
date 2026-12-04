@@ -324,8 +324,8 @@ impl PyFundamental8ptSolver {
 ///     threshold: inlier Sampson threshold in pixels, inclusive. Default 1.0.
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
-///     refit: after sampling, run LO+ threshold annealing and DEGENSAC on the
-///         inliers. Default False.
+///     refit: accepted so the three solvers share one signature; essential
+///         estimation ignores it. Default False.
 #[pyclass(name = "EssentialNister5ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyEssentialNister5ptSolver {
@@ -367,7 +367,7 @@ impl PyEssentialNister5ptSolver {
 // --- refiner pyclasses ----------------------------------------------------
 
 /// Levenberg-Marquardt pose refiner with optional threshold-annealed polish
-/// (OpenCV USAC LO+ pattern). Default refiner in [`PyTwoViewEstimator`].
+/// (OpenCV USAC LO+ pattern). Default refiner in `TwoViewEstimator`.
 ///
 /// Args:
 ///     max_iters: hard cap on LM iterations. Default 10.
@@ -466,14 +466,14 @@ impl PyNoopRefiner {
 // --- estimator pyclass ----------------------------------------------------
 
 /// Configured two-view pose estimator — Python mirror of
-/// [`kornia_3d::pose::TwoViewEstimator`]. Build once with the desired solver
+/// `kornia_3d::pose::TwoViewEstimator`. Build once with the desired solver
 /// + refiner, then reuse `estimate(...)` across many image pairs.
 ///
 /// Args:
-///     solver: epipolar solver instance — [`PyFundamental7ptSolver`] (default),
-///         [`PyFundamental8ptSolver`] or [`PyEssentialNister5ptSolver`].
-///     refiner: post-cheirality refiner — [`PyLmRefiner`] (default) or
-///         [`PyNoopRefiner`].
+///     solver: epipolar solver instance — `Fundamental7ptSolver` (default),
+///         `Fundamental8ptSolver` or `EssentialNister5ptSolver`.
+///     refiner: post-cheirality refiner — `LmRefiner` (default) or
+///         `NoopRefiner`.
 ///     homography_max_iterations: H-arm RANSAC iteration cap. Default 2000.
 ///     homography_threshold: H-arm reprojection threshold (px). Default 1.0.
 ///     homography_min_inliers: required inliers to accept H. Default 15.
@@ -578,7 +578,7 @@ impl PyTwoViewEstimator {
     ///     k2: `(3, 3)` float64 intrinsics for view 2. If `None`, reuses `k1`.
     ///
     /// Returns:
-    ///     [`PyTwoViewPose`] with rotation, unit translation direction, the
+    ///     `TwoViewPose` with rotation, unit translation direction, the
     ///     winning model matrix, inlier mask, and triangulated inlier 3D
     ///     points.
     ///
@@ -604,7 +604,7 @@ impl PyTwoViewEstimator {
 // --- one-shot convenience function ---------------------------------------
 
 /// Estimate the relative camera pose between two views — convenience wrapper
-/// around [`PyTwoViewEstimator`] that picks solver/refiner from string kwargs.
+/// around `TwoViewEstimator` that picks solver/refiner from string kwargs.
 ///
 /// Args:
 ///     pts1, pts2: `(N, 2)` float64 matched pixel coordinates (N ≥ 8).
@@ -627,7 +627,7 @@ impl PyTwoViewEstimator {
 ///         with `[0.5, 0.25]` annealing) or `"none"` (skip refinement).
 ///
 /// Returns:
-///     [`TwoViewPose`] with rotation, unit translation direction, inlier mask,
+///     `TwoViewPose` with rotation, unit translation direction, inlier mask,
 ///     triangulated inlier 3D points, and the selected model matrix.
 ///
 /// Raises ValueError on bad shapes, unknown `solver`/`refine` value, or RANSAC failure.

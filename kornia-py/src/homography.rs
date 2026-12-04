@@ -17,7 +17,7 @@ use kornia_3d::pose::{
 };
 
 use crate::pyutils::{
-    mask_to_py, mat3_to_py, require_valid_confidence, unpack_mat3, unpack_point_pair,
+    mask_to_py, mat3_to_py, require_valid_confidence, unpack_mat3, unpack_point_pair, value_err,
 };
 
 const METHOD_RANSAC: i32 = 8;
@@ -88,7 +88,7 @@ pub fn find_homography_py(
         0 => {
             let h = py
                 .detach(|| homography_dlt_fn(&x1, &x2))
-                .map_err(|e| PyValueError::new_err(format!("{e}")))?;
+                .map_err(value_err)?;
             (h, vec![true; n])
         }
         METHOD_RANSAC => {
@@ -103,7 +103,7 @@ pub fn find_homography_py(
             };
             let res = py
                 .detach(|| ransac_homography_fn(&x1, &x2, &params))
-                .map_err(|e| PyValueError::new_err(format!("{e}")))?;
+                .map_err(value_err)?;
             (res.model, res.inliers)
         }
         _ => {
@@ -205,7 +205,7 @@ pub fn find_fundamental_py(
         0 => {
             let f = py
                 .detach(|| fundamental_8point_fn(&x1, &x2))
-                .map_err(|e| PyValueError::new_err(format!("{e}")))?;
+                .map_err(value_err)?;
             (f, vec![true; n])
         }
         METHOD_RANSAC => {
@@ -220,7 +220,7 @@ pub fn find_fundamental_py(
             };
             let res = py
                 .detach(|| ransac_solver(&x1, &x2, &params))
-                .map_err(|e| PyValueError::new_err(format!("{e}")))?;
+                .map_err(value_err)?;
             (res.model, res.inliers)
         }
         _ => {
@@ -310,7 +310,7 @@ pub fn find_essential_py(
     };
     let res = py
         .detach(|| ransac_essential_5pt_fn(&x1, &x2, &k1_mat, &k2_mat, &params))
-        .map_err(|e| PyValueError::new_err(format!("{e}")))?;
+        .map_err(value_err)?;
 
     let e_arr = mat3_to_py(py, &res.model);
     let mask_arr = mask_to_py(py, &res.inliers);
@@ -380,7 +380,7 @@ pub fn find_essential_normalized_py(
     };
     let res = py
         .detach(|| ransac_essential_5pt_normalized_fn(&x1, &x2, &params))
-        .map_err(|e| PyValueError::new_err(format!("{e}")))?;
+        .map_err(value_err)?;
 
     let e_arr = mat3_to_py(py, &res.model);
     let mask_arr = mask_to_py(py, &res.inliers);
