@@ -23,8 +23,9 @@ Replica/
 
 ## Run
 
-Config: truncation 4 voxels, depth range [0.1, 7) m, weight cap 64, colour,
-mesh weight threshold 1. The camera uses cx, cy = 599.0, 339.0: Replica's
+Config: truncation 4 voxels, depth range [0.1, 7) m, weight cap `u16::MAX`
+(65535 updates, never reached in 2000 frames), colour, mesh weight
+threshold 1. The camera uses cx, cy = 599.0, 339.0: Replica's
 published values put pixel centres at half-integers, kornia's at integers. The full three-cycle protocol is in
 [`docs/benchmark-tsdf.md`](../../docs/benchmark-tsdf.md#reproduce).
 

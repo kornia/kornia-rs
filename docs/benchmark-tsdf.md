@@ -15,7 +15,7 @@ and [`scripts/tsdf`](../scripts/tsdf).
 | Power mode | MAXN_SUPER (nvpmodel 2) |
 | GPU clock | 1020 MHz (cur = max), checked before every run and after the last one |
 | rustc | 1.99.1, release build, `--features cuda` |
-| Code | kornia-rs `main` plus #1605 (raycast range map) |
+| Code | kornia-rs `main` with #1605 (raycast range map); accuracy rows with #1609 (no weight cap) |
 | Open3D | 0.20.0+b6c5e19, CUDA build |
 | Dataset | Replica `room0` and `office0` (NICE-SLAM layout), 1200x680, first 2000 frames |
 
@@ -27,7 +27,7 @@ fused, mesh weight threshold 1. Differences:
 | Block | 8³ voxels | 16³ voxels |
 | Voxel storage | tsdf `f32`, weight `u16`, colour `u8` x3 + `u8` weight | tsdf, weight, colour all `f32` |
 | Depth range (integrate) | [0.1, 7) m | (0, 7) m; `integrate` has no minimum, 0.1 m applies to its raycast only. No valid depth pixel is below 0.1 m in either scene's 2000 frames (2026-11-15 count) |
-| Weight cap | 64 | none |
+| Weight cap | accuracy: none (`u16::MAX`, not reached in 2000 frames); timing tables: 64 (the cap only clamps). Colour weight capped at 16 | none (colour too) |
 | Principal point | Replica's cx/cy - 0.5 (599.0, 339.0), pixel centres at integers | Replica's cx/cy (599.5, 339.5) with a truncating `int(u)` projection, which is the same projection |
 | Raycast | every block; depth, vertex, normal, colour | last frame's frustum blocks; depth, normal, colour |
 | Timing scope | mesh and raycast include the copy to host | device time, plus the copy to host timed apart (`.cpu()`) |
@@ -115,18 +115,29 @@ Peak device memory (drop in free unified memory, system-wide) swung up to
 samples per mesh, GT culled to what frames 0-1999 see (`--cull-to-frustum`;
 86.7% of room0 and 78.3% of office0 kept), 5 cm threshold. Distances in cm.
 The `surf` columns use point-to-surface distances. Our CUDA mesh is scored;
-it is byte-identical to the simd mesh.
+the CUDA and simd paths are tested bit-identical, so the simd mesh scores
+the same (compared byte for byte in the capped sitting).
 
 | Cell | | Accuracy | Completeness | Precision % | Recall % | F-score % | Accuracy surf | Completeness surf |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| room0 2 cm | kornia-rs | 1.492 | 1.395 | 99.71 | 99.79 | 99.75 | 0.100 | 0.102 |
+| room0 2 cm | kornia-rs | 1.487 | 1.391 | 99.75 | 99.79 | 99.77 | 0.090 | 0.101 |
 | | Open3D | 1.484 | 1.392 | 99.80 | 99.80 | 99.80 | 0.087 | 0.100 |
-| room0 5 cm | kornia-rs | 1.874 | 1.549 | 96.12 | 98.78 | 97.43 | 0.513 | 0.341 |
+| room0 5 cm | kornia-rs | 1.824 | 1.545 | 96.65 | 98.81 | 97.72 | 0.455 | 0.339 |
 | | Open3D | 1.801 | 1.548 | 96.80 | 98.86 | 97.82 | 0.448 | 0.347 |
-| office0 2 cm | kornia-rs | 1.194 | 1.054 | 99.79 | 99.85 | 99.82 | 0.133 | 0.126 |
+| office0 2 cm | kornia-rs | 1.189 | 1.053 | 99.81 | 99.86 | 99.84 | 0.129 | 0.129 |
 | | Open3D | 1.187 | 1.060 | 99.83 | 99.83 | 99.83 | 0.128 | 0.133 |
-| office0 5 cm | kornia-rs | 1.689 | 1.307 | 95.12 | 98.35 | 96.70 | 0.674 | 0.472 |
+| office0 5 cm | kornia-rs | 1.663 | 1.316 | 95.29 | 98.23 | 96.74 | 0.656 | 0.486 |
 | | Open3D | 1.678 | 1.302 | 95.09 | 98.37 | 96.70 | 0.677 | 0.473 |
+
+Our rows are from a later sitting with the weight cap lifted from 64 to
+`u16::MAX`, matching Open3D's uncapped weight (the cap only clamps, so
+integrate cost should not change, by that argument rather than a same-sitting
+A/B; the timing tables above were run with the cap at 64). With the cap
+at 64, surface accuracy was 0.100 / 0.513 / 0.133 / 0.674 cm (room0 2 cm,
+room0 5 cm, office0 2 cm, office0 5 cm): the cap explains most of the
+earlier gap to Open3D. Lifting it made office0 completeness slightly worse
+(5 cm 1.307 -> 1.316 cm, surface 0.472 -> 0.486; 2 cm surface 0.126 ->
+0.129).
 
 With Replica's published principal point taken as is (pixel centres half a
 pixel off), our surface accuracy at 2 cm was 1.7-3.1x worse (room0 0.267,
@@ -141,12 +152,15 @@ office0 0.214 cm); the principal-point row above is what closes most of it.
   the two were level (88-90 vs 88 ms). The range map took ours from 229 to
   94 ms at room0 2 cm. Each ray's march is still a serial chain of
   dependent loads; interleaving rays per thread is the next step.
-* **Accuracy:** Open3D's point accuracy is better in every cell, by under
-  0.01 cm at 2 cm and 0.07 cm at room0 5 cm; its F-score is higher in 3
-  cells, by at most 0.39 points (room0 5 cm). Surface accuracy is worse in
-  3 cells: 0.100 vs 0.087 cm (room0 2 cm), 0.513 vs 0.448 cm (room0 5 cm),
-  0.133 vs 0.128 cm (office0 2 cm). Our surface completeness is better in 3
-  cells and worse at room0 2 cm (0.102 vs 0.100 cm).
+* **Accuracy:** Open3D's point accuracy is better in 3 cells, by at most
+  0.003 cm at 2 cm and 0.023 cm at room0 5 cm; its F-score is higher at
+  room0 (by 0.03 and 0.10 points). Surface accuracy is worse in 3 cells:
+  0.090 vs 0.087 cm (room0 2 cm), 0.455 vs 0.448 cm (room0 5 cm), 0.129 vs
+  0.128 cm (office0 2 cm). Completeness is worse at office0 5 cm (1.316 vs
+  1.302 cm; surface 0.486 vs 0.473) and surface completeness at room0 2 cm
+  (0.101 vs 0.100 cm, within rounding). Open3D's precision is higher in 3
+  cells (by at most 0.15 points, room0 5 cm) and its recall in 3 (by at most
+  0.14 points, office0 5 cm).
 * **Volume memory, office0 5 cm:** 41.8 vs 39.1 MB.
 
 ## Not compared
