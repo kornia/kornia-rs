@@ -1,6 +1,8 @@
 //! Block storage: the per-volume block index (hash, sorted keys, page
 //! table, epochs) and the SoA voxel pools, plus [`TsdfVolume`].
 
+use std::cell::Cell;
+
 use kornia_oxide_kernels::tsdf_core as tc;
 
 use super::{BlockKey, PoolGrowth, TsdfError, TsdfLayout, TsdfParams, MAX_BLOCKS};
@@ -299,6 +301,40 @@ pub(crate) struct VolumeRef<'a> {
     pub(crate) index: &'a BlockIndex,
     pub(crate) pools: &'a Pools,
     pub(crate) grid: tc::Grid,
+}
+
+/// A [`VolumeRef`] that keeps its last block lookup, for one ray.
+pub(crate) struct RaySampler<'a, 'v> {
+    view: &'a VolumeRef<'v>,
+    last: Cell<(u64, Option<usize>)>,
+}
+
+impl<'a, 'v> RaySampler<'a, 'v> {
+    pub(crate) fn new(view: &'a VolumeRef<'v>) -> Self {
+        Self {
+            view,
+            last: Cell::new((tc::EMPTY_KEY, None)),
+        }
+    }
+}
+
+impl tc::VoxelSampler for RaySampler<'_, '_> {
+    #[inline(always)]
+    fn sample(&self, g: [i32; 3]) -> Option<(f32, u16)> {
+        let l = tc::BLOCK_LOG2;
+        let key = tc::pack_block_key([g[0] >> l, g[1] >> l, g[2] >> l]);
+        let base = match self.last.get() {
+            (k, b) if k == key => b,
+            _ => {
+                let b = self.view.index.block_base(key);
+                self.last.set((key, b));
+                b
+            }
+        }?;
+        let m = (1 << l) - 1;
+        let i = base + tc::local_index([g[0] & m, g[1] & m, g[2] & m]);
+        Some((self.view.pools.tsdf[i], self.view.pools.weight[i]))
+    }
 }
 
 impl tc::VoxelSampler for VolumeRef<'_> {

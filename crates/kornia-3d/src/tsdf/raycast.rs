@@ -5,7 +5,7 @@ use kornia_image::{Image, ImageSize};
 use kornia_oxide_kernels::tsdf_core::{self as tc, VoxelSampler};
 
 use super::sensor::{check_image_size, pinhole_constants};
-use super::volume::VolumeRef;
+use super::volume::{RaySampler, VolumeRef};
 use super::workspace::check_pool_fp_env;
 use super::{check_fp_env, check_pose, rigid_from_pose, StdOps, TsdfError, TsdfLayout, TsdfVolume};
 use crate::camera::PinholeCamera;
@@ -21,9 +21,9 @@ const EXTRA_STEPS: f64 = 2.0;
 /// Raycast parameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RaycastParams {
-    /// March start, camera z in metres, `>= 0`.
+    /// Nearest camera z a ray marches, metres, `>= 0`.
     pub depth_min: f32,
-    /// March end (exclusive), camera z in metres, `> depth_min`.
+    /// Farthest camera z a ray marches (exclusive), metres, `> depth_min`.
     pub depth_max: f32,
     /// Smallest weight of a voxel the ray may use, `>= 1`.
     pub weight_threshold: u16,
@@ -40,8 +40,9 @@ impl RaycastParams {
     /// # Arguments
     ///
     /// * `layout` - The volume's layout (voxel size).
-    /// * `depth_min` - March start (metres), finite, `>= 0`.
-    /// * `depth_max` - March end (metres), finite, `> depth_min`.
+    /// * `depth_min` - Nearest camera z a ray marches (metres), finite, `>= 0`.
+    /// * `depth_max` - Farthest camera z a ray marches (exclusive, metres),
+    ///   finite, `> depth_min`.
     ///
     /// # Returns
     ///
@@ -95,6 +96,8 @@ pub struct RaycastMaps {
     pub(crate) vertices: Image<f32, 3>,
     pub(crate) normals: Image<f32, 3>,
     pub(crate) colors: Option<Image<u8, 3>>,
+    /// Range-map scratch of a CPU raycast.
+    pub(crate) tiles: Vec<u32>,
 }
 
 impl RaycastMaps {
@@ -124,6 +127,7 @@ impl RaycastMaps {
             } else {
                 None
             },
+            tiles: vec![0; range_tile_words(size)],
         })
     }
 
@@ -153,12 +157,27 @@ impl RaycastMaps {
     }
 }
 
-/// Output slices of one raycast.
+/// Output slices of one raycast, and its range-map scratch.
 pub(crate) struct RayOut<'a> {
     pub(crate) depth: Option<&'a mut [f32]>,
     pub(crate) vertices: &'a mut [f32],
     pub(crate) normals: &'a mut [f32],
     pub(crate) colors: Option<&'a mut [u8]>,
+    pub(crate) tiles: &'a mut Vec<u32>,
+}
+
+/// The output slices of a band of rows.
+struct Rows<'a> {
+    depth: Option<&'a mut [f32]>,
+    vertices: &'a mut [f32],
+    normals: &'a mut [f32],
+    colors: Option<&'a mut [u8]>,
+}
+
+/// `u32` words of the range map of a `size` image.
+pub(crate) fn range_tile_words(size: ImageSize) -> usize {
+    let (tw, th) = tc::range_tiles(size.width as u32, size.height as u32);
+    2 * tw as usize * th as usize
 }
 
 /// Core constants of a view of one volume.
@@ -206,8 +225,10 @@ const RAY_ROWS: usize = 8;
 
 /// Raycasts volumes `view(v)`, with constants `rps[v]`, into `out`: per
 /// pixel the smallest hit `z` wins, the lower `v` on a tie; pixels without
-/// a hit are zero. Rows run in parallel inside a rayon pool of more than
-/// one thread (same bits either way; `rayon::join` does not allocate here).
+/// a hit are zero. A ray marches only the camera-z range of the blocks
+/// projecting onto its tile ([`tc::block_range`], all views merged). Rows
+/// run in parallel inside a rayon pool of more than one thread (same bits
+/// either way; `rayon::join` does not allocate here).
 ///
 /// # Errors
 ///
@@ -223,43 +244,95 @@ pub(crate) fn raycast_views<'v>(
     if par {
         check_pool_fp_env()?;
     }
+    let RayOut {
+        depth,
+        vertices,
+        normals,
+        colors,
+        tiles,
+    } = out;
+    range_map(size, rps, &view, tiles);
     let grain = if par { RAY_ROWS } else { size.height };
-    ray_rows(size.width, 0, size.height, grain, rps, &view, out);
+    let rows = Rows {
+        depth,
+        vertices,
+        normals,
+        colors,
+    };
+    ray_rows(size.width, 0, size.height, grain, rps, tiles, &view, rows);
     Ok(())
+}
+
+/// Range map of views `rps` on a `size` image into `tiles`.
+fn range_map<'v>(
+    size: ImageSize,
+    rps: &[tc::RaycastParams],
+    view: &impl Fn(usize) -> VolumeRef<'v>,
+    tiles: &mut Vec<u32>,
+) {
+    let (w, h) = (size.width as u32, size.height as u32);
+    let tw = tc::range_tiles(w, h).0;
+    tiles.clear();
+    tiles.resize(range_tile_words(size), 0);
+    for (v, rp) in rps.iter().enumerate() {
+        for &(key, _) in &view(v).index.sorted {
+            let Some((r, e)) = tc::block_range::<StdOps>(rp, key, w, h) else {
+                continue;
+            };
+            for ty in r[1]..=r[3] {
+                for tx in r[0]..=r[2] {
+                    let i = tc::range_tile_index(tx * tc::RANGE_TILE, ty * tc::RANGE_TILE, tw);
+                    let t = &mut tiles[i..i + 2];
+                    t[0] = t[0].max(e[0]);
+                    t[1] = t[1].max(e[1]);
+                }
+            }
+        }
+    }
 }
 
 /// Rows `[y0, y0 + h)` into `out` (which holds exactly those rows), halved
 /// with `rayon::join` down to `grain` rows.
+#[allow(clippy::too_many_arguments)]
 fn ray_rows<'v>(
     w: usize,
     y0: usize,
     h: usize,
     grain: usize,
     rps: &[tc::RaycastParams],
+    tiles: &[u32],
     view: &(impl Fn(usize) -> VolumeRef<'v> + Sync),
-    out: RayOut<'_>,
+    out: Rows<'_>,
 ) {
     if h > grain {
         let m = h / 2;
         let (a, b) = out.split_at(m * w);
         rayon::join(
-            || ray_rows(w, y0, m, grain, rps, view, a),
-            || ray_rows(w, y0 + m, h - m, grain, rps, view, b),
+            || ray_rows(w, y0, m, grain, rps, tiles, view, a),
+            || ray_rows(w, y0 + m, h - m, grain, rps, tiles, view, b),
         );
         return;
     }
-    let RayOut {
+    let Rows {
         mut depth,
         vertices,
         normals,
         mut colors,
     } = out;
+    let tw = tc::range_tiles(w as u32, 1).0;
     for i in 0..w * h {
         let g = y0 * w + i;
         let (px, py) = ((g % w) as u32, (g / w) as u32);
+        let t = tc::range_tile_index(px, py, tw);
+        let e = [tiles[t], tiles[t + 1]];
         let mut best: Option<(tc::RayHit, usize)> = None;
         for (v, rp) in rps.iter().enumerate() {
-            if let Some(hit) = tc::raycast_pixel::<StdOps, _>(rp, &view(v), px, py)
+            let Some((z0, z1)) = tc::tile_span::<StdOps>(rp, e) else {
+                continue;
+            };
+            let vv = view(v);
+            let s = RaySampler::new(&vv);
+            if let Some(hit) = tc::raycast_pixel_span::<StdOps, _>(rp, &s, px, py, z0, z1)
                 && best.as_ref().is_none_or(|(b, _)| hit.z < b.z)
             {
                 best = Some((hit, v));
@@ -284,9 +357,9 @@ fn ray_rows<'v>(
     }
 }
 
-impl<'a> RayOut<'a> {
+impl<'a> Rows<'a> {
     /// The first `px` pixels and the rest.
-    fn split_at(self, px: usize) -> (RayOut<'a>, RayOut<'a>) {
+    fn split_at(self, px: usize) -> (Rows<'a>, Rows<'a>) {
         let (d0, d1) = match self.depth {
             Some(d) => {
                 let (a, b) = d.split_at_mut(px);
@@ -304,13 +377,13 @@ impl<'a> RayOut<'a> {
             None => (None, None),
         };
         (
-            RayOut {
+            Rows {
                 depth: d0,
                 vertices: v0,
                 normals: n0,
                 colors: c0,
             },
-            RayOut {
+            Rows {
                 depth: d1,
                 vertices: v1,
                 normals: n1,
@@ -384,6 +457,7 @@ pub(crate) fn maps_out<'a>(
         vertices: maps.vertices.as_slice_mut(),
         normals: maps.normals.as_slice_mut(),
         colors,
+        tiles: &mut maps.tiles,
     })
 }
 
@@ -398,13 +472,19 @@ pub(crate) fn level_out(level: &mut RgbdLevel) -> Result<RayOut<'_>, TsdfError> 
         vertices: level.vertices.as_slice_mut(),
         normals: level.normals.as_slice_mut(),
         colors: None,
+        tiles: &mut level.ray_tiles,
     })
 }
 
 impl TsdfVolume {
     /// Raycasts a pinhole view of the volume.
     ///
-    /// Each pixel's ray starts at camera z `depth_min` and marches: in an
+    /// Before marching, every allocated block marks its camera-z range in
+    /// the 8x8-pixel tiles it projects onto; each ray marches its tile's
+    /// range widened by a voxel, within `[depth_min, depth_max)`, and an
+    /// empty tile misses. All views of one call share the map, so a view's
+    /// hit bits can depend on the others (within a voxel). Along the ray it
+    /// steps: in an
     /// unallocated block, to the first one-voxel step past it (at least
     /// one step), so it never jumps a block the ray crosses; one voxel
     /// over voxels below the weight threshold, else

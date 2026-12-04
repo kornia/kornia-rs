@@ -523,6 +523,9 @@ pub struct RgbdLevel {
     /// Per-pixel one-sigma depth error in metres, the size of the maps; `None` when the frame
     /// carries none.
     pub(crate) depth_sigmas: Option<Image<f32, 1>>,
+    /// Range-map scratch of a CPU TSDF raycast into this level
+    /// (TSDF-private).
+    pub(crate) ray_tiles: Vec<u32>,
 }
 
 // Fields stay crate-private so the maps always share one size and match `camera`: the
@@ -585,6 +588,7 @@ impl RgbdLevel {
             vertices: Image::from_size_val(size, 0.0)?,
             normals: Image::from_size_val(size, 0.0)?,
             depth_sigmas: None,
+            ray_tiles: vec![0; crate::tsdf::range_tile_words(size)],
         })
     }
 }
@@ -864,11 +868,13 @@ impl RgbdPyramid {
             unproject(cur, &level_camera, &mut vertices)?;
             let mut normals = Image::from_size_val(size, 0.0f32)?;
             normal_map_from_vertex_map(&vertices, &mut normals)?;
+            let ray_tiles = vec![0; crate::tsdf::range_tile_words(vertices.size())];
             levels.push(RgbdLevel {
                 camera: level_camera.clone(),
                 vertices,
                 normals,
                 depth_sigmas: cur_sigma.cloned(),
+                ray_tiles,
             });
         }
 

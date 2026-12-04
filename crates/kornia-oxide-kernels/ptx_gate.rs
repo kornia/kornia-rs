@@ -11,6 +11,7 @@ pub const PTX_VERSION: &str = "6.3";
 pub const FMA_ALLOWED: &[&str] = &[
     "tsdf_integrate_pinhole",
     "tsdf_mc_emit",
+    "tsdf_ray_range",
     "tsdf_raycast",
     "tsdf_touch_pinhole",
 ];
