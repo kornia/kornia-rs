@@ -39,9 +39,11 @@
 //! numerical stability and prevent catastrophic cancellation.
 
 use crate::{
+    math,
     param::{Param, ParamError},
     Mat3AF32, Mat3F64, Mat4F32, Mat4F64, QuatF32, QuatF64, Vec3AF32, Vec3F64,
 };
+#[cfg(feature = "rand")]
 use rand::RngExt;
 const SMALL_ANGLE_EPSILON: f32 = 1.0e-8;
 const SMALL_ANGLE_EPSILON_F64: f64 = 1.0e-10;
@@ -114,6 +116,7 @@ impl SO3F32 {
         }
     }
 
+    #[cfg(feature = "rand")]
     pub fn from_random() -> Self {
         let mut rng = rand::rng();
 
@@ -122,13 +125,13 @@ impl SO3F32 {
         let r3: f32 = rng.random();
 
         // Correct uniform random quaternion generation (Shoemake method)
-        let one_minus_r1_sqrt = (1.0 - r1).sqrt();
-        let r1_sqrt = r1.sqrt();
+        let one_minus_r1_sqrt = math::sqrt(1.0 - r1);
+        let r1_sqrt = math::sqrt(r1);
 
-        let w = one_minus_r1_sqrt * (2.0 * std::f32::consts::PI * r2).cos();
-        let x = one_minus_r1_sqrt * (2.0 * std::f32::consts::PI * r2).sin();
-        let y = r1_sqrt * (2.0 * std::f32::consts::PI * r3).cos();
-        let z = r1_sqrt * (2.0 * std::f32::consts::PI * r3).sin();
+        let w = one_minus_r1_sqrt * math::cos(2.0 * core::f32::consts::PI * r2);
+        let x = one_minus_r1_sqrt * math::sin(2.0 * core::f32::consts::PI * r2);
+        let y = r1_sqrt * math::cos(2.0 * core::f32::consts::PI * r3);
+        let z = r1_sqrt * math::sin(2.0 * core::f32::consts::PI * r3);
 
         Self {
             q: QuatF32::from_xyzw(x, y, z, w).normalize(),
@@ -171,14 +174,14 @@ impl SO3F32 {
 
     pub fn exp(v: Vec3AF32) -> Self {
         let theta_sq = v.dot(v);
-        let theta = theta_sq.sqrt();
+        let theta = math::sqrt(theta_sq);
         let theta_half: f32 = 0.5 * theta;
 
         let (w, b) = if theta < SMALL_ANGLE_EPSILON {
             // using the taylor series expansion of cos(x/2) and sin(x/2)/x around 0
             (1.0 - theta_sq / 8.0, 0.5 - theta_sq / 48.0)
         } else {
-            (theta_half.cos(), theta_half.sin() / theta)
+            (math::cos(theta_half), math::sin(theta_half) / theta)
         };
 
         let xyz = b * v;
@@ -199,12 +202,12 @@ impl SO3F32 {
         }
 
         let theta_sq = vec.dot(vec);
-        let theta = theta_sq.sqrt();
+        let theta = math::sqrt(theta_sq);
 
         if theta > SMALL_ANGLE_EPSILON {
             // Use atan2 rather than acos(w): near identity w rounds to 1.0 and
             // acos(1.0) = 0 collapses the result, whereas atan2 stays accurate.
-            let half_theta = theta.atan2(w);
+            let half_theta = math::atan2(theta, w);
             let scale = 2.0 * half_theta / theta;
             vec * scale
         } else {
@@ -262,15 +265,15 @@ pub(crate) fn jacobian_coefficients_f32(theta2: f32) -> (f32, f32) {
             (1.0 / 6.0) - theta2 / 120.0 + theta4 / 5040.0,
         )
     } else {
-        let theta = theta2.sqrt();
+        let theta = math::sqrt(theta2);
         (
-            (1.0 - theta.cos()) / theta2,
-            (theta - theta.sin()) / (theta2 * theta),
+            (1.0 - math::cos(theta)) / theta2,
+            (theta - math::sin(theta)) / (theta2 * theta),
         )
     }
 }
 
-impl std::ops::Mul<SO3F32> for SO3F32 {
+impl core::ops::Mul<SO3F32> for SO3F32 {
     type Output = SO3F32;
 
     fn mul(self, rhs: Self) -> Self::Output {
@@ -312,14 +315,14 @@ impl Param for SO3F32 {
     }
 }
 
-impl std::ops::MulAssign<SO3F32> for SO3F32 {
+impl core::ops::MulAssign<SO3F32> for SO3F32 {
     #[inline]
     fn mul_assign(&mut self, rhs: SO3F32) {
         *self = *self * rhs;
     }
 }
 
-impl std::ops::Mul<Vec3AF32> for SO3F32 {
+impl core::ops::Mul<Vec3AF32> for SO3F32 {
     type Output = Vec3AF32;
 
     fn mul(self, rhs: Vec3AF32) -> Self::Output {
@@ -452,6 +455,7 @@ impl SO3F64 {
     }
 
     /// Uniformly-random rotation (Shoemake's method).
+    #[cfg(feature = "rand")]
     pub fn from_random() -> Self {
         let mut rng = rand::rng();
 
@@ -460,13 +464,13 @@ impl SO3F64 {
         let r3: f64 = rng.random();
 
         // Correct uniform random quaternion generation (Shoemake method)
-        let one_minus_r1_sqrt = (1.0 - r1).sqrt();
-        let r1_sqrt = r1.sqrt();
+        let one_minus_r1_sqrt = math::sqrt(1.0 - r1);
+        let r1_sqrt = math::sqrt(r1);
 
-        let w = one_minus_r1_sqrt * (2.0 * std::f64::consts::PI * r2).cos();
-        let x = one_minus_r1_sqrt * (2.0 * std::f64::consts::PI * r2).sin();
-        let y = r1_sqrt * (2.0 * std::f64::consts::PI * r3).cos();
-        let z = r1_sqrt * (2.0 * std::f64::consts::PI * r3).sin();
+        let w = one_minus_r1_sqrt * math::cos(2.0 * core::f64::consts::PI * r2);
+        let x = one_minus_r1_sqrt * math::sin(2.0 * core::f64::consts::PI * r2);
+        let y = r1_sqrt * math::cos(2.0 * core::f64::consts::PI * r3);
+        let z = r1_sqrt * math::sin(2.0 * core::f64::consts::PI * r3);
 
         Self {
             q: QuatF64::from_xyzw(x, y, z, w).normalize(),
@@ -517,14 +521,14 @@ impl SO3F64 {
     /// Exponential map so(3) → SO(3): axis-angle vector → rotation.
     pub fn exp(v: Vec3F64) -> Self {
         let theta_sq = v.dot(v);
-        let theta = theta_sq.sqrt();
+        let theta = math::sqrt(theta_sq);
         let theta_half: f64 = 0.5 * theta;
 
         let (w, b) = if theta < SMALL_ANGLE_EPSILON_F64 {
             // using the taylor series expansion of cos(x/2) and sin(x/2)/x around 0
             (1.0 - theta_sq / 8.0, 0.5 - theta_sq / 48.0)
         } else {
-            (theta_half.cos(), theta_half.sin() / theta)
+            (math::cos(theta_half), math::sin(theta_half) / theta)
         };
 
         let xyz = b * v;
@@ -545,14 +549,14 @@ impl SO3F64 {
         }
 
         let theta_sq = vec.dot(vec);
-        let theta = theta_sq.sqrt();
+        let theta = math::sqrt(theta_sq);
 
         if theta > SMALL_ANGLE_EPSILON_F64 {
             // `vec = sin(θ/2)·axis` and `w = cos(θ/2)`, so the half-angle is
             // `atan2(|vec|, w)`. We use atan2 rather than `acos(w)`: near the
             // identity `w` rounds to 1.0 and `acos(1.0) = 0` collapses the
             // result, whereas atan2 stays accurate for small `|vec|`.
-            let half_theta = theta.atan2(w);
+            let half_theta = math::atan2(theta, w);
             let scale = 2.0 * half_theta / theta;
             vec * scale
         } else {
@@ -610,15 +614,15 @@ fn jacobian_coefficients_f64(theta2: f64) -> (f64, f64) {
             1.0 / 6.0 - theta2 / 120.0 + theta4 / 5040.0,
         )
     } else {
-        let theta = theta2.sqrt();
+        let theta = math::sqrt(theta2);
         (
-            (1.0 - theta.cos()) / theta2,
-            (theta - theta.sin()) / (theta2 * theta),
+            (1.0 - math::cos(theta)) / theta2,
+            (theta - math::sin(theta)) / (theta2 * theta),
         )
     }
 }
 
-impl std::ops::Mul<SO3F64> for SO3F64 {
+impl core::ops::Mul<SO3F64> for SO3F64 {
     type Output = SO3F64;
 
     fn mul(self, rhs: Self) -> Self::Output {
@@ -626,14 +630,14 @@ impl std::ops::Mul<SO3F64> for SO3F64 {
     }
 }
 
-impl std::ops::MulAssign<SO3F64> for SO3F64 {
+impl core::ops::MulAssign<SO3F64> for SO3F64 {
     #[inline]
     fn mul_assign(&mut self, rhs: SO3F64) {
         *self = *self * rhs;
     }
 }
 
-impl std::ops::Mul<Vec3F64> for SO3F64 {
+impl core::ops::Mul<Vec3F64> for SO3F64 {
     type Output = Vec3F64;
 
     fn mul(self, rhs: Vec3F64) -> Self::Output {
@@ -738,6 +742,7 @@ mod tests {
         assert_relative_eq!(s6.q.length(), 1.0, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_so3_rplus_rminus_roundtrip() {
         let x = SO3F32::from_random();
@@ -749,6 +754,7 @@ mod tests {
         assert_relative_eq!(diff.z, tau.z, epsilon = ROUNDTRIP_EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_so3_lplus_lminus_consistency() {
         let x = SO3F32::from_random();
@@ -914,6 +920,7 @@ mod tests {
         assert_relative_eq!(identity_result.q.w.abs(), s1.q.w.abs(), epsilon = 1e-5);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_mul_assign() {
         let mut s = SO3F32::IDENTITY;
@@ -1212,6 +1219,7 @@ mod tests {
         assert_relative_eq!(b_below - b_above, b_ref_below - b_ref_above, epsilon = 6e-6);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_random() {
         // Test that random rotations are valid
@@ -1396,6 +1404,7 @@ mod tests_f64 {
         assert_mat_eq(&jl, &jr.transpose(), 1e-12);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn mul_and_inverse() {
         let x = SO3F64::from_random();

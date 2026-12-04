@@ -5,7 +5,7 @@
 //!
 //! Reference: Sophus library (https://github.com/strasdat/Sophus)
 
-use crate::{Mat3AF32, QuatF32, Vec3AF32};
+use crate::{math, Mat3AF32, QuatF32, Vec3AF32};
 
 /// Minimum allowed scale to prevent numerical issues
 const MIN_SCALE: f32 = 1.0e-6;
@@ -39,7 +39,7 @@ impl RxSO3F32 {
     pub fn from_scale_quaternion(scale: f32, rotation: QuatF32) -> Self {
         // Normalize quaternion and incorporate scale into its norm
         let rot_norm = rotation.length();
-        let combined_norm = (scale * rot_norm).sqrt();
+        let combined_norm = math::sqrt(scale * rot_norm);
         let q_normalized = rotation.0 / rot_norm;
         let q_scaled = q_normalized * combined_norm;
 
@@ -92,7 +92,7 @@ impl RxSO3F32 {
         let rot_q = so3.q;
 
         // Scale factor from exponential: exp(sigma)
-        let scale_factor = sigma.exp();
+        let scale_factor = math::exp(sigma);
 
         Self::from_scale_quaternion(scale_factor, rot_q)
     }
@@ -107,14 +107,14 @@ impl RxSO3F32 {
         let omega = so3.log();
 
         // Log of scale: log(s)
-        let sigma = scale.ln();
+        let sigma = math::ln(scale);
 
         (omega, sigma)
     }
 }
 
 /// RxSO3F32 * RxSO3F32 composition
-impl std::ops::Mul for RxSO3F32 {
+impl core::ops::Mul for RxSO3F32 {
     type Output = RxSO3F32;
 
     fn mul(self, rhs: RxSO3F32) -> Self::Output {
@@ -124,7 +124,7 @@ impl std::ops::Mul for RxSO3F32 {
         if result_q.length_squared() < MIN_SCALE {
             // Saturation: keep minimum scale
             let current_norm = result_q.length();
-            let target_norm = MIN_SCALE.sqrt();
+            let target_norm = math::sqrt(MIN_SCALE);
             Self {
                 quaternion: QuatF32::from(result_q.0 * (target_norm / current_norm)),
             }

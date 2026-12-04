@@ -1,5 +1,5 @@
 // Reference: https://github.com/wi-re/tbtSVD/blob/master/source/SVD.h
-use crate::{Mat3AF32, Mat3F32, Mat3F64, QuatF32, QuatF64, Vec3F32, Vec3F64};
+use crate::{math, Mat3AF32, Mat3F32, Mat3F64, QuatF32, QuatF64, Vec3F32, Vec3F64};
 
 // Re-export the SVD result types for public use
 pub use impl_f32::{sort_singular_values, svd3 as svd3_f32, SVD3Set as SVD3SetF32};
@@ -109,7 +109,7 @@ mod impl_f32 {
         let sin_theta2 = sin_theta_val * sin_theta_val;
 
         if GAMMA * sin_theta2 < cos_theta2 {
-            let w = 1.0 / ((cos_theta2 + sin_theta2).sqrt());
+            let w = 1.0 / math::sqrt(cos_theta2 + sin_theta2);
             Givens {
                 cos_theta: w * cos_theta_val,
                 sin_theta: w * sin_theta_val,
@@ -342,19 +342,17 @@ mod impl_f32 {
     #[inline(always)]
     fn qr_givens_quaternion(a1: f32, a2: f32) -> Givens {
         let epsilon = SVD3_EPSILON;
-        let rho = (a1 * a1 + a2 * a2).sqrt();
+        let rho = math::sqrt(a1 * a1 + a2 * a2);
 
         let mut g = Givens {
-            cos_theta: a1.abs() + f32::max(rho, epsilon),
+            cos_theta: math::abs(a1) + f32::max(rho, epsilon),
             sin_theta: if rho > epsilon { a2 } else { 0.0 },
         };
 
         let b = a1 < 0.0;
         cond_swap(b, &mut g.sin_theta, &mut g.cos_theta);
 
-        let w = (g.cos_theta * g.cos_theta + g.sin_theta * g.sin_theta)
-            .sqrt()
-            .recip();
+        let w = math::sqrt(g.cos_theta * g.cos_theta + g.sin_theta * g.sin_theta).recip();
         g.cos_theta *= w;
         g.sin_theta *= w;
         g
@@ -484,9 +482,9 @@ mod impl_f32 {
         cond_negate_vec3(cond_z, &mut u_z);
         u = Mat3F32::from_cols(u_x, u_y, u_z);
 
-        s_x.x = s_x.x.abs();
-        s_y.y = s_y.y.abs();
-        s_z.z = s_z.z.abs();
+        s_x.x = math::abs(s_x.x);
+        s_y.y = math::abs(s_y.y);
+        s_z.z = math::abs(s_z.z);
         s = Mat3F32::from_cols(s_x, s_y, s_z);
 
         // Return the SVD result
@@ -531,16 +529,16 @@ mod impl_f64 {
 
     #[inline(always)]
     fn exact_givens(app: f64, aqq: f64, apq: f64) -> (f64, f64) {
-        if apq.abs() < EPSILON {
+        if math::abs(apq) < EPSILON {
             return (1.0, 0.0);
         }
         let tau = (aqq - app) / (2.0 * apq);
         let t = if tau >= 0.0 {
-            1.0 / (tau + tau.hypot(1.0))
+            1.0 / (tau + math::hypot(tau, 1.0))
         } else {
-            -1.0 / (-tau + tau.hypot(1.0))
+            -1.0 / (-tau + math::hypot(tau, 1.0))
         };
-        let c = 1.0 / t.hypot(1.0);
+        let c = 1.0 / math::hypot(t, 1.0);
         let s = c * t;
         (c, s)
     }
@@ -585,7 +583,7 @@ mod impl_f64 {
                 s_mat.m_10 = 0.0;
                 s_mat.m_20 = c * s02 - si * s12;
                 s_mat.m_21 = si * s02 + c * s12;
-                let ch = ((1.0 + c) / 2.0).sqrt();
+                let ch = math::sqrt((1.0 + c) / 2.0);
                 let sh = -si / (2.0 * ch);
                 let q = q_accum.to_array();
                 q_accum = QuatF64::from_xyzw(
@@ -607,7 +605,7 @@ mod impl_f64 {
                 s_mat.m_21 = 0.0;
                 s_mat.m_10 = c * s01 - si * s02;
                 s_mat.m_20 = si * s01 + c * s02;
-                let ch = ((1.0 + c) / 2.0).sqrt();
+                let ch = math::sqrt((1.0 + c) / 2.0);
                 let sh = -si / (2.0 * ch);
                 let q = q_accum.to_array();
                 q_accum = QuatF64::from_xyzw(
@@ -629,7 +627,7 @@ mod impl_f64 {
                 s_mat.m_20 = 0.0;
                 s_mat.m_10 = c * s01 - si * s12;
                 s_mat.m_21 = si * s01 + c * s12;
-                let ch = ((1.0 + c) / 2.0).sqrt();
+                let ch = math::sqrt((1.0 + c) / 2.0);
                 let sh = si / (2.0 * ch);
                 let q = q_accum.to_array();
                 q_accum = QuatF64::from_xyzw(
@@ -643,7 +641,7 @@ mod impl_f64 {
             // Normalize quaternion once per sweep to balance orthogonality and performance
             let len = q_accum.length();
             debug_assert!(
-                (len - 1.0).abs() < 0.1,
+                math::abs(len - 1.0) < 0.1,
                 "Quaternion drift detected in compute_v_quat: length={}",
                 len
             );
@@ -673,19 +671,17 @@ mod impl_f64 {
 
     #[inline(always)]
     fn qr_givens_quaternion(a1: f64, a2: f64) -> GivensF64 {
-        let rho = (a1 * a1 + a2 * a2).sqrt();
+        let rho = math::sqrt(a1 * a1 + a2 * a2);
         let mut g = GivensF64 {
-            cos_theta: a1.abs() + f64::max(rho, EPSILON),
+            cos_theta: math::abs(a1) + f64::max(rho, EPSILON),
             sin_theta: if rho > EPSILON { a2 } else { 0.0 },
         };
 
         if a1 < 0.0 {
-            std::mem::swap(&mut g.sin_theta, &mut g.cos_theta);
+            core::mem::swap(&mut g.sin_theta, &mut g.cos_theta);
         }
 
-        let w = (g.cos_theta * g.cos_theta + g.sin_theta * g.sin_theta)
-            .sqrt()
-            .recip();
+        let w = math::sqrt(g.cos_theta * g.cos_theta + g.sin_theta * g.sin_theta).recip();
         g.cos_theta *= w;
         g.sin_theta *= w;
         g
@@ -791,22 +787,22 @@ mod impl_f64 {
         let mut rho3 = b_z.dot(b_z);
 
         if rho1 < rho2 {
-            std::mem::swap(&mut rho1, &mut rho2);
-            std::mem::swap(&mut b_x, &mut b_y);
-            std::mem::swap(&mut v_x, &mut v_y);
+            core::mem::swap(&mut rho1, &mut rho2);
+            core::mem::swap(&mut b_x, &mut b_y);
+            core::mem::swap(&mut v_x, &mut v_y);
             b_y = -b_y;
             v_y = -v_y;
         }
         if rho1 < rho3 {
-            std::mem::swap(&mut rho1, &mut rho3);
-            std::mem::swap(&mut b_x, &mut b_z);
-            std::mem::swap(&mut v_x, &mut v_z);
+            core::mem::swap(&mut rho1, &mut rho3);
+            core::mem::swap(&mut b_x, &mut b_z);
+            core::mem::swap(&mut v_x, &mut v_z);
             b_z = -b_z;
             v_z = -v_z;
         }
         if rho2 < rho3 {
-            std::mem::swap(&mut b_y, &mut b_z);
-            std::mem::swap(&mut v_y, &mut v_z);
+            core::mem::swap(&mut b_y, &mut b_z);
+            core::mem::swap(&mut v_y, &mut v_z);
             b_z = -b_z;
             v_z = -v_z;
         }
@@ -848,9 +844,9 @@ mod impl_f64 {
 
         u = Mat3F64::from_cols(u_x.into(), u_y.into(), u_z.into());
         s = Mat3F64::from_cols(
-            Vec3F64::new(s_x.x.abs(), s_y.x, s_z.x),
-            Vec3F64::new(s_x.y, s_y.y.abs(), s_z.y),
-            Vec3F64::new(s_x.z, s_y.z, s_z.z.abs()),
+            Vec3F64::new(math::abs(s_x.x), s_y.x, s_z.x),
+            Vec3F64::new(s_x.y, math::abs(s_y.y), s_z.y),
+            Vec3F64::new(s_x.z, s_y.z, math::abs(s_z.z)),
         );
 
         SVD3Set { u, s, v: v_mat }
@@ -861,6 +857,7 @@ mod impl_f64 {
 mod tests {
     use super::*;
     use crate::{Mat3F32, Mat3F64, Vec3F32, Vec3F64};
+    use std::vec::Vec;
 
     const TEST_EPSILON_F32: f32 = 1e-5;
     const TEST_EPSILON_F32_STRICT: f32 = 1e-6;

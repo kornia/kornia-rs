@@ -1,8 +1,10 @@
 use super::so3::{jacobian_coefficients_f32, JACOBIAN_TAYLOR_THRESHOLD_F32, SO3F32, SO3F64};
 use crate::{
+    math,
     param::{Param, ParamError},
     Mat3AF32, Mat3F64, Mat4F32, Mat4F64, Mat6F64, QuatF32, QuatF64, Vec3AF32, Vec3F64,
 };
+#[cfg(feature = "rand")]
 use rand::RngExt;
 
 /// θ² below which [`SE3F64`] uses the Taylor series of the `V⁻¹` and `Q`
@@ -52,6 +54,7 @@ impl SE3F32 {
         }
     }
 
+    #[cfg(feature = "rand")]
     pub fn from_random() -> Self {
         let mut rng = rand::rng();
 
@@ -226,8 +229,8 @@ impl SE3F32 {
             let (u, v) = jacobian_coefficients_f32(theta2);
             (0.5 * u - v) / (1.0 - theta2 * v)
         } else {
-            let half = 0.5 * theta2.sqrt();
-            (1.0 - half * half.cos() / half.sin()) / theta2
+            let half = 0.5 * math::sqrt(theta2);
+            (1.0 - half * math::cos(half) / math::sin(half)) / theta2
         }
     }
 
@@ -334,8 +337,8 @@ impl SE3F32 {
         let [c1, c2, c3] = if theta2 < Q_SERIES_THETA2 {
             Q_SERIES.map(|k| k[0] + theta2 * (k[1] + theta2 * k[2]))
         } else {
-            let theta = theta2.sqrt();
-            let (s, c) = theta.sin_cos();
+            let theta = math::sqrt(theta2);
+            let (s, c) = math::sin_cos(theta);
             [
                 (theta - s) / (theta2 * theta),
                 (theta2 + 2.0 * c - 2.0) / (2.0 * theta2 * theta2),
@@ -421,7 +424,7 @@ impl Param for SE3F32 {
     }
 }
 
-impl std::ops::Mul<SE3F32> for SE3F32 {
+impl core::ops::Mul<SE3F32> for SE3F32 {
     type Output = SE3F32;
 
     fn mul(self, rhs: SE3F32) -> Self::Output {
@@ -431,14 +434,14 @@ impl std::ops::Mul<SE3F32> for SE3F32 {
     }
 }
 
-impl std::ops::MulAssign<SE3F32> for SE3F32 {
+impl core::ops::MulAssign<SE3F32> for SE3F32 {
     #[inline]
     fn mul_assign(&mut self, rhs: SE3F32) {
         *self = *self * rhs;
     }
 }
 
-impl std::ops::Mul<Vec3AF32> for SE3F32 {
+impl core::ops::Mul<Vec3AF32> for SE3F32 {
     type Output = Vec3AF32;
 
     fn mul(self, rhs: Vec3AF32) -> Self::Output {
@@ -528,6 +531,7 @@ impl SE3F64 {
     }
 
     /// Uniformly random rotation and a translation in `[0, 1)³`.
+    #[cfg(feature = "rand")]
     pub fn from_random() -> Self {
         let mut rng = rand::rng();
         Self {
@@ -636,8 +640,8 @@ impl SE3F64 {
         let c = if theta2 < SERIES_THETA2_F64 {
             C_SERIES[0] + theta2 * C_SERIES[1]
         } else {
-            let half = 0.5 * theta2.sqrt();
-            (1.0 - half * half.cos() / half.sin()) / theta2
+            let half = 0.5 * math::sqrt(theta2);
+            (1.0 - half * math::cos(half) / math::sin(half)) / theta2
         };
         let w = SO3F64::hat(omega);
         let v_inv = Mat3F64::IDENTITY - 0.5 * w + c * (w * w);
@@ -752,8 +756,8 @@ fn q_block(rho: Vec3F64, omega: Vec3F64) -> Mat3F64 {
     let [c1, c2, c3] = if theta2 < SERIES_THETA2_F64 {
         Q_SERIES.map(|k| k[0] + theta2 * k[1])
     } else {
-        let theta = theta2.sqrt();
-        let (s, c) = theta.sin_cos();
+        let theta = math::sqrt(theta2);
+        let (s, c) = math::sin_cos(theta);
         [
             (theta - s) / (theta2 * theta),
             (theta2 + 2.0 * c - 2.0) / (2.0 * theta2 * theta2),
@@ -778,7 +782,7 @@ fn block_upper_triangular(a: &Mat3F64, b: &Mat3F64) -> Mat6F64 {
     m
 }
 
-impl std::ops::Mul<SE3F64> for SE3F64 {
+impl core::ops::Mul<SE3F64> for SE3F64 {
     type Output = SE3F64;
 
     fn mul(self, rhs: SE3F64) -> Self::Output {
@@ -789,14 +793,14 @@ impl std::ops::Mul<SE3F64> for SE3F64 {
     }
 }
 
-impl std::ops::MulAssign<SE3F64> for SE3F64 {
+impl core::ops::MulAssign<SE3F64> for SE3F64 {
     #[inline]
     fn mul_assign(&mut self, rhs: SE3F64) {
         *self = *self * rhs;
     }
 }
 
-impl std::ops::Mul<Vec3F64> for SE3F64 {
+impl core::ops::Mul<Vec3F64> for SE3F64 {
     type Output = Vec3F64;
 
     fn mul(self, rhs: Vec3F64) -> Self::Output {
@@ -845,10 +849,12 @@ mod tests {
 
     const EPSILON: f32 = 1e-5;
 
+    #[cfg(feature = "rand")]
     fn make_random_se3() -> SE3F32 {
         SE3F32::from_random()
     }
 
+    #[cfg(feature = "rand")]
     fn make_random_vec3() -> Vec3AF32 {
         let mut rng = rand::rng();
         Vec3AF32::new(rng.random(), rng.random(), rng.random())
@@ -922,6 +928,7 @@ mod tests {
         assert_relative_eq!(se3.t.z, xyz.z);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_se3_rplus_rminus_roundtrip() {
         let x = make_random_se3();
@@ -940,6 +947,7 @@ mod tests {
         assert_relative_eq!(dw.z, tau_w.z, epsilon = L_EPS);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_se3_lplus_lminus_consistency() {
         let x = make_random_se3();
@@ -977,16 +985,19 @@ mod tests {
         assert_relative_eq!(inv.t.z, -3.0);
 
         // Test inverse property: se3 * se3.inverse() = identity
-        let se3 = make_random_se3();
-        let inv = se3.inverse();
-        let result = se3 * inv;
-        assert_relative_eq!(result.r.q.x, SE3F32::IDENTITY.r.q.x, epsilon = EPSILON);
-        assert_relative_eq!(result.r.q.y, SE3F32::IDENTITY.r.q.y, epsilon = EPSILON);
-        assert_relative_eq!(result.r.q.z, SE3F32::IDENTITY.r.q.z, epsilon = EPSILON);
-        assert_relative_eq!(result.r.q.w, SE3F32::IDENTITY.r.q.w, epsilon = EPSILON);
-        assert_relative_eq!(result.t.x, SE3F32::IDENTITY.t.x, epsilon = EPSILON);
-        assert_relative_eq!(result.t.y, SE3F32::IDENTITY.t.y, epsilon = EPSILON);
-        assert_relative_eq!(result.t.z, SE3F32::IDENTITY.t.z, epsilon = EPSILON);
+        #[cfg(feature = "rand")]
+        {
+            let se3 = make_random_se3();
+            let inv = se3.inverse();
+            let result = se3 * inv;
+            assert_relative_eq!(result.r.q.x, SE3F32::IDENTITY.r.q.x, epsilon = EPSILON);
+            assert_relative_eq!(result.r.q.y, SE3F32::IDENTITY.r.q.y, epsilon = EPSILON);
+            assert_relative_eq!(result.r.q.z, SE3F32::IDENTITY.r.q.z, epsilon = EPSILON);
+            assert_relative_eq!(result.r.q.w, SE3F32::IDENTITY.r.q.w, epsilon = EPSILON);
+            assert_relative_eq!(result.t.x, SE3F32::IDENTITY.t.x, epsilon = EPSILON);
+            assert_relative_eq!(result.t.y, SE3F32::IDENTITY.t.y, epsilon = EPSILON);
+            assert_relative_eq!(result.t.z, SE3F32::IDENTITY.t.z, epsilon = EPSILON);
+        }
     }
 
     #[test]
@@ -1017,6 +1028,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_multiplication_identity() {
         let se3 = make_random_se3();
@@ -1043,6 +1055,7 @@ mod tests {
         assert_relative_eq!(result2.t.z, se3.t.z);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_mul_assign() {
         let mut s = SE3F32::IDENTITY;
@@ -1070,6 +1083,7 @@ mod tests {
         assert_relative_eq!(s3.t.z, expected.t.z, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_multiplication_point() {
         let se3_1 = make_random_se3();
@@ -1221,6 +1235,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_adjoint_properties() {
         let se3_1 = make_random_se3();
@@ -1250,6 +1265,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_from_random() {
         let se3 = SE3F32::from_random();
@@ -1274,6 +1290,7 @@ mod tests {
         assert_relative_eq!(result.t.z, SE3F32::IDENTITY.t.z, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_matrix_from_matrix_roundtrip() {
         let se3 = make_random_se3();
@@ -1299,6 +1316,7 @@ mod tests {
         assert_relative_eq!(se3.t.z, se3_reconstructed.t.z);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_local_param_plus_matches_retract() {
         let se3 = make_random_se3();
@@ -1319,6 +1337,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_composition_associativity() {
         let se3_1 = make_random_se3();

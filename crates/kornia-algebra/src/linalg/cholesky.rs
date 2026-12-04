@@ -1,4 +1,4 @@
-use crate::{Mat3F32, Vec3F32};
+use crate::{math, Mat3F32, Vec3F32};
 
 /// Computes the Cholesky decomposition of a symmetric positive definite 3x3 matrix.
 ///
@@ -18,7 +18,7 @@ pub fn cholesky_3x3(mat: &Mat3F32) -> Option<Mat3F32> {
     if a.x_axis.x <= 0.0 {
         return None;
     }
-    l.x_axis.x = a.x_axis.x.sqrt();
+    l.x_axis.x = math::sqrt(a.x_axis.x);
 
     l.x_axis.y = a.x_axis.y / l.x_axis.x;
     l.x_axis.z = a.x_axis.z / l.x_axis.x;
@@ -27,7 +27,7 @@ pub fn cholesky_3x3(mat: &Mat3F32) -> Option<Mat3F32> {
     if val_l22 <= 0.0 {
         return None;
     }
-    l.y_axis.y = val_l22.sqrt();
+    l.y_axis.y = math::sqrt(val_l22);
 
     l.y_axis.z = (a.y_axis.z - l.x_axis.z * l.x_axis.y) / l.y_axis.y;
 
@@ -35,7 +35,7 @@ pub fn cholesky_3x3(mat: &Mat3F32) -> Option<Mat3F32> {
     if val_l33 <= 0.0 {
         return None;
     }
-    l.z_axis.z = val_l33.sqrt();
+    l.z_axis.z = math::sqrt(val_l33);
 
     Some(l)
 }

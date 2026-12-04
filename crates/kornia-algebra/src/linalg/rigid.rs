@@ -3,7 +3,7 @@
 //! outlier-robust fit (Huber IRLS + MAD rejection).
 
 use crate::linalg::svd::svd3_f64;
-use crate::{Mat3AF32, Mat3F32, Mat3F64, Vec3AF32, Vec3F32, Vec3F64, SO3F64};
+use crate::{math, Mat3AF32, Mat3F32, Mat3F64, Vec3AF32, Vec3F32, Vec3F64, SO3F64};
 use nalgebra::{Matrix3, SVD};
 use thiserror::Error;
 
@@ -387,11 +387,9 @@ pub fn umeyama_yaw_f64(
     if !gravity_axis.x.is_finite() || !gravity_axis.y.is_finite() || !gravity_axis.z.is_finite() {
         return Err(UmeyamaError::InvalidGravityAxis { axis: gravity_axis });
     }
-    let max_abs = gravity_axis
-        .x
-        .abs()
-        .max(gravity_axis.y.abs())
-        .max(gravity_axis.z.abs());
+    let max_abs = math::abs(gravity_axis.x)
+        .max(math::abs(gravity_axis.y))
+        .max(math::abs(gravity_axis.z));
     if max_abs == 0.0 {
         return Err(UmeyamaError::InvalidGravityAxis { axis: gravity_axis });
     }
@@ -445,11 +443,11 @@ pub fn umeyama_yaw_f64(
 
     let has_in_plane_spread =
         var_src_perp > DEGENERATE_YAW_TOL * var_src && var_dst_perp > DEGENERATE_YAW_TOL * var_dst;
-    let has_correlation =
-        a.hypot(b) > DEGENERATE_YAW_TOL * var_src_perp.sqrt() * var_dst_perp.sqrt();
+    let has_correlation = math::hypot(a, b)
+        > DEGENERATE_YAW_TOL * math::sqrt(var_src_perp) * math::sqrt(var_dst_perp);
     let r = if !all_src_coincident && !all_dst_coincident && has_in_plane_spread && has_correlation
     {
-        SO3F64::exp(u * b.atan2(a)).matrix()
+        SO3F64::exp(u * math::atan2(b, a)).matrix()
     } else {
         Mat3F64::IDENTITY
     };
@@ -460,6 +458,7 @@ pub fn umeyama_yaw_f64(
     })
 }
 
+#[cfg(feature = "std")]
 /// σ̂ = MAD / Φ⁻¹(3/4): the MAD → pseudo-σ consistency factor for Gaussian
 /// residuals (`Φ⁻¹(3/4) = 0.6744897501960817…`, so the factor is
 /// `1.4826022185056018…`). Distribution-dependent for non-Gaussian data.
@@ -467,11 +466,13 @@ const MAD_TO_SIGMA: f64 = 1.0 / 0.674_489_750_196_081_7;
 
 /// Hard-rejection threshold in units of the MAD pseudo-σ: residuals farther
 /// than this from the median residual are dropped before the final refit.
+#[cfg(feature = "std")]
 const OUTLIER_SIGMA_MULT: f64 = 3.5;
 
 /// One-sided MAD rejection: a residual is an inlier when it is at or below
 /// `med + 3.5·σ̂`. Residuals are norms, so a residual below the median is a
 /// better fit, never an outlier.
+#[cfg(feature = "std")]
 fn keep_residual(residual: f64, med: f64, sigma: f64) -> bool {
     residual <= med + OUTLIER_SIGMA_MULT * sigma
 }
@@ -479,6 +480,7 @@ fn keep_residual(residual: f64, med: f64, sigma: f64) -> bool {
 /// Median of a mutable slice, selected in place with [`f64::total_cmp`]
 /// (positive NaN sorts above `+∞`, negative NaN below `-∞`). Reorders the
 /// slice; empty input yields `0.0`.
+#[cfg(feature = "std")]
 fn median_in_place(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -499,6 +501,7 @@ fn median_in_place(values: &mut [f64]) -> f64 {
 }
 
 /// Configuration for the robust weighted Umeyama fit.
+#[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy)]
 pub struct RobustUmeyamaConfig {
     /// Huber threshold as an absolute residual distance, in the units of the
@@ -514,6 +517,7 @@ pub struct RobustUmeyamaConfig {
     pub tol: f64,
 }
 
+#[cfg(feature = "std")]
 impl Default for RobustUmeyamaConfig {
     /// Huber threshold 1.0, 20 IRLS iterations, tolerance 1e-6.
     fn default() -> Self {
@@ -525,6 +529,7 @@ impl Default for RobustUmeyamaConfig {
     }
 }
 
+#[cfg(feature = "std")]
 impl RobustUmeyamaConfig {
     /// Validates the config fields, one specific error variant per field.
     fn validate(&self) -> Result<(), UmeyamaError> {
@@ -625,6 +630,7 @@ impl RobustUmeyamaConfig {
 /// assert!(good_res < 0.5 && bad_res > 20.0 && (out.s - 2.0).abs() < 0.5);
 /// # Ok::<(), kornia_algebra::linalg::rigid::UmeyamaError>(())
 /// ```
+#[cfg(feature = "std")]
 pub fn umeyama_f64_robust(
     src: &[Vec3F64],
     dst: &[Vec3F64],
@@ -862,7 +868,9 @@ fn moments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "rand")]
     use rand::{rngs::StdRng, RngExt, SeedableRng};
+    use std::{vec, vec::Vec};
 
     /// 90° rotation about Z, column-major (`[[0, -1, 0], [1, 0, 0], [0, 0, 1]]`).
     fn rot_z90() -> Mat3F64 {
@@ -1637,6 +1645,7 @@ mod tests {
     }
 
     /// `n` seeded-random points in `[-half, half]^3` (deterministic per seed).
+    #[cfg(feature = "rand")]
     fn random_points(seed: u64, n: usize, half: f64) -> Vec<Vec3F64> {
         let mut rng = StdRng::seed_from_u64(seed);
         (0..n)
@@ -1651,6 +1660,7 @@ mod tests {
     }
 
     /// Adds seeded uniform noise in `[-amp, amp]^3` to each point.
+    #[cfg(feature = "rand")]
     fn add_noise(seed: u64, points: &mut [Vec3F64], amp: f64) {
         let mut rng = StdRng::seed_from_u64(seed);
         for p in points {
@@ -1662,10 +1672,12 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "std")]
     fn median_of(values: &[f64]) -> f64 {
         median_in_place(&mut values.to_vec())
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn test_median() {
         assert_eq!(median_of(&[]), 0.0);
@@ -1681,6 +1693,7 @@ mod tests {
         assert_eq!(median_of(&[f64::INFINITY, 1.0, 2.0]), 2.0);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn test_umeyama_f64_robust_invalid_config() {
         let src = [
@@ -1807,6 +1820,7 @@ mod tests {
         assert!(matches!(err, UmeyamaError::EmptyInput), "got {err:?}");
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_exact_recovery_equals_unweighted() -> Result<(), UmeyamaError> {
         let src = random_points(0x9e37_79b9_7f4a_7c15, 12, 2.0);
@@ -1831,6 +1845,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_clean_data_is_stable_across_iteration_budgets(
     ) -> Result<(), UmeyamaError> {
@@ -1856,6 +1871,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn test_umeyama_f64_robust_coplanar_corners() -> Result<(), UmeyamaError> {
         // Eight tag-like corners on the z = 0 plane (rank-deficient
@@ -1884,6 +1900,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_rejects_gross_outliers() -> Result<(), UmeyamaError> {
         let mut src = random_points(0x1001, 20, 2.0);
@@ -1923,6 +1940,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_is_order_invariant() -> Result<(), UmeyamaError> {
         let mut src = random_points(0x2001, 24, 2.0);
@@ -1955,6 +1973,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_is_deterministic() -> Result<(), UmeyamaError> {
         let mut src = random_points(0x3001, 16, 2.0);
@@ -1980,6 +1999,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_mad_refit_rejects_heavy_outliers() -> Result<(), UmeyamaError> {
         // 40% gross outliers: the IRLS-only Huber fixpoint stays visibly
@@ -2010,6 +2030,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_rigid_rejects_gross_outliers() -> Result<(), UmeyamaError> {
         // Rigid mode (`with_scale = false`): the true scale is 1, so the fit
@@ -2045,6 +2066,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_zero_mad_exact_inliers_reject_outlier() -> Result<(), UmeyamaError> {
         // Six ±e basis points; only +e_x is displaced in dst. Exact inliers
@@ -2078,6 +2100,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_near_zero_translation_converges() -> Result<(), UmeyamaError> {
         // Near-zero true translation: a valid scenario where the translation
@@ -2101,6 +2124,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn test_keep_residual_is_one_sided() {
         // A residual below the median is a better fit: a two-sided test
@@ -2113,6 +2137,7 @@ mod tests {
         assert!(keep_residual(2.35, 2.0, 0.1));
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_two_and_three_points_are_supported() -> Result<(), UmeyamaError> {
         // Too few survivors for the refit: the call must still return a valid
@@ -2137,6 +2162,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_uniform_residuals_do_not_refit() -> Result<(), UmeyamaError> {
         // Every correspondence is identical, so every residual is identical:
@@ -2155,6 +2181,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_single_iteration_budget_still_recovers() -> Result<(), UmeyamaError>
     {
@@ -2187,8 +2214,8 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "std", feature = "rand", debug_assertions))]
     #[test]
-    #[cfg(debug_assertions)]
     #[should_panic]
     fn test_umeyama_f64_robust_non_finite_inputs_trip_the_debug_assert() {
         // Documented contract: non-finite coordinates are not validated. Debug
@@ -2199,6 +2226,7 @@ mod tests {
         let _ = umeyama_f64_robust(&src, &dst, &RobustUmeyamaConfig::default(), true);
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_tiny_scale_falls_back_to_unit_scale() -> Result<(), UmeyamaError> {
         // At 1e-8 coordinates `var_src` is below the core's 1e-15 guard, so the
@@ -2217,6 +2245,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "std", feature = "rand"))]
     #[test]
     fn test_umeyama_f64_robust_seeded_stress_sweep() -> Result<(), UmeyamaError> {
         // Deterministic stress across sizes, transforms and outlier fractions:
@@ -2253,6 +2282,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_umeyama_reflection_case_matches_kabsch() -> Result<(), UmeyamaError> {
         // dst mirrored in z plus noise gives det(U·Vᵀ) < 0. The optimum under
@@ -2438,25 +2468,29 @@ mod tests {
 
         // Full-3D src mapped onto a dst collinear with a tilted gravity axis:
         // 1-ULP projection rounding in `dc_perp` must not trigger an arbitrary yaw.
-        let tilted = Vec3F64::new(1.0, 1.0, 1.0);
-        let u_tilted = tilted.normalize();
-        let src_full = random_points(0x7A06, 4, 2.0);
-        let dst_collinear: Vec<Vec3F64> = [-2.0, -0.5, 1.0, 3.5]
-            .iter()
-            .map(|&k| u_tilted * k + t_true)
-            .collect();
-        let out_dst_col = umeyama_yaw_f64(&src_full, &dst_collinear, tilted, None)?;
-        for (a, b) in out_dst_col
-            .r
-            .to_cols_array()
-            .iter()
-            .zip(Mat3F64::IDENTITY.to_cols_array())
+        #[cfg(feature = "rand")]
         {
-            assert!((a - b).abs() < 1e-12, "expected R = I, got {a} vs {b}");
+            let tilted = Vec3F64::new(1.0, 1.0, 1.0);
+            let u_tilted = tilted.normalize();
+            let src_full = random_points(0x7A06, 4, 2.0);
+            let dst_collinear: Vec<Vec3F64> = [-2.0, -0.5, 1.0, 3.5]
+                .iter()
+                .map(|&k| u_tilted * k + t_true)
+                .collect();
+            let out_dst_col = umeyama_yaw_f64(&src_full, &dst_collinear, tilted, None)?;
+            for (a, b) in out_dst_col
+                .r
+                .to_cols_array()
+                .iter()
+                .zip(Mat3F64::IDENTITY.to_cols_array())
+            {
+                assert!((a - b).abs() < 1e-12, "expected R = I, got {a} vs {b}");
+            }
         }
         Ok(())
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_umeyama_yaw_f64_weighted_is_stationary() -> Result<(), UmeyamaError> {
         // First-order stationarity: Σ wᵢ rᵢ = 0 and u · Σ wᵢ ((R·srcᵢ) × rᵢ) = 0.
@@ -2497,6 +2531,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_umeyama_yaw_f64_weight_invariance_and_zero_weight() -> Result<(), UmeyamaError> {
         let src = random_points(0x7A03, 4, 2.0);
@@ -2563,6 +2598,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_umeyama_yaw_f64_small_scale_cloud_recovers_yaw() -> Result<(), UmeyamaError> {
         // Coordinates ~1e-8 give length² variances ~1e-16 (below an absolute 1e-15
@@ -2583,6 +2619,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_umeyama_yaw_f64_extreme_gravity_axis_magnitudes() -> Result<(), UmeyamaError> {
         let src = random_points(0x7A05, 5, 2.0);
