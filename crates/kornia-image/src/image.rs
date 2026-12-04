@@ -365,7 +365,8 @@ impl<T, const C: usize> Image<T, C> {
     ///
     /// `data` must be non-null, aligned for `T`, and valid for reads and writes of
     /// `len` bytes for the whole lifetime of the image (the image does not keep the
-    /// memory alive).
+    /// memory alive). The caller must also prevent conflicting access through
+    /// other aliases while the image is alive.
     pub unsafe fn from_raw_parts(
         size: ImageSize,
         data: *const T,
@@ -375,9 +376,11 @@ impl<T, const C: usize> Image<T, C> {
     where
         T: Clone,
     {
-        unsafe {
-            Tensor::from_raw_parts([size.height, size.width, C], data, len, alloc)?.try_into()
-        }
+        // SAFETY: the caller guarantees alignment and exclusive access to the
+        // `len` bytes for the lifetime of the returned image.
+        let tensor =
+            unsafe { Tensor::from_raw_parts([size.height, size.width, C], data, len, alloc) }?;
+        tensor.try_into()
     }
 
     /// Create a new image from a slice of pixel data.
@@ -436,8 +439,11 @@ impl<T, const C: usize> Image<T, C> {
     ) -> Result<Self, ImageError> {
         let len = size.checked_len(C)?;
 
-        let tensor =
-            Tensor3::from_borrowed([size.height, size.width, C], data, len, domain, keepalive)?;
+        // SAFETY: the caller guarantees that the buffer holds `len` elements in
+        // `domain` and stays valid for the lifetime of `keepalive`.
+        let tensor = unsafe {
+            Tensor3::from_borrowed([size.height, size.width, C], data, len, domain, keepalive)
+        }?;
 
         Ok(Self(tensor))
     }
@@ -464,13 +470,17 @@ impl<T, const C: usize> Image<T, C> {
     ) -> Result<Self, ImageError> {
         let len = size.checked_len(C)?;
 
-        let tensor = Tensor3::from_borrowed_readonly(
-            [size.height, size.width, C],
-            data,
-            len,
-            domain,
-            keepalive,
-        )?;
+        // SAFETY: the caller guarantees that `len` elements in `domain` remain
+        // readable for the lifetime of `keepalive`.
+        let tensor = unsafe {
+            Tensor3::from_borrowed_readonly(
+                [size.height, size.width, C],
+                data,
+                len,
+                domain,
+                keepalive,
+            )
+        }?;
 
         Ok(Self(tensor))
     }
@@ -493,12 +503,16 @@ impl<T, const C: usize> Image<T, C> {
         data: *const T,
         keepalive: Arc<dyn Any + Send + Sync>,
     ) -> Result<Self, ImageError> {
-        Self::from_borrowed(
-            size,
-            data,
-            kornia_tensor::resource::MemoryDomain::Host,
-            keepalive,
-        )
+        // SAFETY: the caller supplies a host buffer valid for the full image
+        // and we forward its size, pointer, and keepalive together.
+        unsafe {
+            Self::from_borrowed(
+                size,
+                data,
+                kornia_tensor::resource::MemoryDomain::Host,
+                keepalive,
+            )
+        }
     }
 
     /// Wrap a foreign host buffer without copying and ensures Read-only access. `keepalive` must own whatever
@@ -519,12 +533,16 @@ impl<T, const C: usize> Image<T, C> {
         data: *const T,
         keepalive: Arc<dyn Any + Send + Sync>,
     ) -> Result<Self, ImageError> {
-        Self::from_borrowed_readonly(
-            size,
-            data,
-            kornia_tensor::resource::MemoryDomain::Host,
-            keepalive,
-        )
+        // SAFETY: the caller supplies a host buffer valid for the full image
+        // and we forward its size, pointer, and keepalive together.
+        unsafe {
+            Self::from_borrowed_readonly(
+                size,
+                data,
+                kornia_tensor::resource::MemoryDomain::Host,
+                keepalive,
+            )
+        }
     }
 
     /// Map the pixel data of the image to a different type.
