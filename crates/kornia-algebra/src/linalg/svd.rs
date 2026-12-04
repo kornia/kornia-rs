@@ -1,5 +1,9 @@
 // Reference: https://github.com/wi-re/tbtSVD/blob/master/source/SVD.h
-use crate::{math, Mat3AF32, Mat3F32, Mat3F64, QuatF32, QuatF64, Vec3F32, Vec3F64};
+use crate::{Mat3AF32, Mat3F32, Mat3F64, QuatF32, QuatF64, Vec3F32, Vec3F64};
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 
 // Re-export the SVD result types for public use
 pub use impl_f32::{sort_singular_values, svd3 as svd3_f32, SVD3Set as SVD3SetF32};
@@ -109,7 +113,7 @@ mod impl_f32 {
         let sin_theta2 = sin_theta_val * sin_theta_val;
 
         if GAMMA * sin_theta2 < cos_theta2 {
-            let w = 1.0 / math::sqrt(cos_theta2 + sin_theta2);
+            let w = 1.0 / (cos_theta2 + sin_theta2).sqrt();
             Givens {
                 cos_theta: w * cos_theta_val,
                 sin_theta: w * sin_theta_val,
@@ -342,17 +346,19 @@ mod impl_f32 {
     #[inline(always)]
     fn qr_givens_quaternion(a1: f32, a2: f32) -> Givens {
         let epsilon = SVD3_EPSILON;
-        let rho = math::sqrt(a1 * a1 + a2 * a2);
+        let rho = (a1 * a1 + a2 * a2).sqrt();
 
         let mut g = Givens {
-            cos_theta: math::abs(a1) + f32::max(rho, epsilon),
+            cos_theta: a1.abs() + f32::max(rho, epsilon),
             sin_theta: if rho > epsilon { a2 } else { 0.0 },
         };
 
         let b = a1 < 0.0;
         cond_swap(b, &mut g.sin_theta, &mut g.cos_theta);
 
-        let w = math::sqrt(g.cos_theta * g.cos_theta + g.sin_theta * g.sin_theta).recip();
+        let w = (g.cos_theta * g.cos_theta + g.sin_theta * g.sin_theta)
+            .sqrt()
+            .recip();
         g.cos_theta *= w;
         g.sin_theta *= w;
         g
@@ -482,9 +488,9 @@ mod impl_f32 {
         cond_negate_vec3(cond_z, &mut u_z);
         u = Mat3F32::from_cols(u_x, u_y, u_z);
 
-        s_x.x = math::abs(s_x.x);
-        s_y.y = math::abs(s_y.y);
-        s_z.z = math::abs(s_z.z);
+        s_x.x = s_x.x.abs();
+        s_y.y = s_y.y.abs();
+        s_z.z = s_z.z.abs();
         s = Mat3F32::from_cols(s_x, s_y, s_z);
 
         // Return the SVD result
@@ -529,16 +535,16 @@ mod impl_f64 {
 
     #[inline(always)]
     fn exact_givens(app: f64, aqq: f64, apq: f64) -> (f64, f64) {
-        if math::abs(apq) < EPSILON {
+        if apq.abs() < EPSILON {
             return (1.0, 0.0);
         }
         let tau = (aqq - app) / (2.0 * apq);
         let t = if tau >= 0.0 {
-            1.0 / (tau + math::hypot(tau, 1.0))
+            1.0 / (tau + tau.hypot(1.0))
         } else {
-            -1.0 / (-tau + math::hypot(tau, 1.0))
+            -1.0 / (-tau + tau.hypot(1.0))
         };
-        let c = 1.0 / math::hypot(t, 1.0);
+        let c = 1.0 / t.hypot(1.0);
         let s = c * t;
         (c, s)
     }
@@ -583,7 +589,7 @@ mod impl_f64 {
                 s_mat.m_10 = 0.0;
                 s_mat.m_20 = c * s02 - si * s12;
                 s_mat.m_21 = si * s02 + c * s12;
-                let ch = math::sqrt((1.0 + c) / 2.0);
+                let ch = ((1.0 + c) / 2.0).sqrt();
                 let sh = -si / (2.0 * ch);
                 let q = q_accum.to_array();
                 q_accum = QuatF64::from_xyzw(
@@ -605,7 +611,7 @@ mod impl_f64 {
                 s_mat.m_21 = 0.0;
                 s_mat.m_10 = c * s01 - si * s02;
                 s_mat.m_20 = si * s01 + c * s02;
-                let ch = math::sqrt((1.0 + c) / 2.0);
+                let ch = ((1.0 + c) / 2.0).sqrt();
                 let sh = -si / (2.0 * ch);
                 let q = q_accum.to_array();
                 q_accum = QuatF64::from_xyzw(
@@ -627,7 +633,7 @@ mod impl_f64 {
                 s_mat.m_20 = 0.0;
                 s_mat.m_10 = c * s01 - si * s12;
                 s_mat.m_21 = si * s01 + c * s12;
-                let ch = math::sqrt((1.0 + c) / 2.0);
+                let ch = ((1.0 + c) / 2.0).sqrt();
                 let sh = si / (2.0 * ch);
                 let q = q_accum.to_array();
                 q_accum = QuatF64::from_xyzw(
@@ -641,7 +647,7 @@ mod impl_f64 {
             // Normalize quaternion once per sweep to balance orthogonality and performance
             let len = q_accum.length();
             debug_assert!(
-                math::abs(len - 1.0) < 0.1,
+                (len - 1.0).abs() < 0.1,
                 "Quaternion drift detected in compute_v_quat: length={}",
                 len
             );
@@ -671,9 +677,9 @@ mod impl_f64 {
 
     #[inline(always)]
     fn qr_givens_quaternion(a1: f64, a2: f64) -> GivensF64 {
-        let rho = math::sqrt(a1 * a1 + a2 * a2);
+        let rho = (a1 * a1 + a2 * a2).sqrt();
         let mut g = GivensF64 {
-            cos_theta: math::abs(a1) + f64::max(rho, EPSILON),
+            cos_theta: a1.abs() + f64::max(rho, EPSILON),
             sin_theta: if rho > EPSILON { a2 } else { 0.0 },
         };
 
@@ -681,7 +687,9 @@ mod impl_f64 {
             core::mem::swap(&mut g.sin_theta, &mut g.cos_theta);
         }
 
-        let w = math::sqrt(g.cos_theta * g.cos_theta + g.sin_theta * g.sin_theta).recip();
+        let w = (g.cos_theta * g.cos_theta + g.sin_theta * g.sin_theta)
+            .sqrt()
+            .recip();
         g.cos_theta *= w;
         g.sin_theta *= w;
         g
@@ -844,9 +852,9 @@ mod impl_f64 {
 
         u = Mat3F64::from_cols(u_x.into(), u_y.into(), u_z.into());
         s = Mat3F64::from_cols(
-            Vec3F64::new(math::abs(s_x.x), s_y.x, s_z.x),
-            Vec3F64::new(s_x.y, math::abs(s_y.y), s_z.y),
-            Vec3F64::new(s_x.z, s_y.z, math::abs(s_z.z)),
+            Vec3F64::new(s_x.x.abs(), s_y.x, s_z.x),
+            Vec3F64::new(s_x.y, s_y.y.abs(), s_z.y),
+            Vec3F64::new(s_x.z, s_y.z, s_z.z.abs()),
         );
 
         SVD3Set { u, s, v: v_mat }

@@ -1,9 +1,12 @@
 use super::so3::{jacobian_coefficients_f32, JACOBIAN_TAYLOR_THRESHOLD_F32, SO3F32, SO3F64};
 use crate::{
-    math,
     param::{Param, ParamError},
     Mat3AF32, Mat3F64, Mat4F32, Mat4F64, Mat6F64, QuatF32, QuatF64, Vec3AF32, Vec3F64,
 };
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 #[cfg(feature = "rand")]
 use rand::RngExt;
 
@@ -229,8 +232,8 @@ impl SE3F32 {
             let (u, v) = jacobian_coefficients_f32(theta2);
             (0.5 * u - v) / (1.0 - theta2 * v)
         } else {
-            let half = 0.5 * math::sqrt(theta2);
-            (1.0 - half * math::cos(half) / math::sin(half)) / theta2
+            let half = 0.5 * theta2.sqrt();
+            (1.0 - half * half.cos() / half.sin()) / theta2
         }
     }
 
@@ -337,8 +340,8 @@ impl SE3F32 {
         let [c1, c2, c3] = if theta2 < Q_SERIES_THETA2 {
             Q_SERIES.map(|k| k[0] + theta2 * (k[1] + theta2 * k[2]))
         } else {
-            let theta = math::sqrt(theta2);
-            let (s, c) = math::sin_cos(theta);
+            let theta = theta2.sqrt();
+            let (s, c) = theta.sin_cos();
             [
                 (theta - s) / (theta2 * theta),
                 (theta2 + 2.0 * c - 2.0) / (2.0 * theta2 * theta2),
@@ -640,8 +643,8 @@ impl SE3F64 {
         let c = if theta2 < SERIES_THETA2_F64 {
             C_SERIES[0] + theta2 * C_SERIES[1]
         } else {
-            let half = 0.5 * math::sqrt(theta2);
-            (1.0 - half * math::cos(half) / math::sin(half)) / theta2
+            let half = 0.5 * theta2.sqrt();
+            (1.0 - half * half.cos() / half.sin()) / theta2
         };
         let w = SO3F64::hat(omega);
         let v_inv = Mat3F64::IDENTITY - 0.5 * w + c * (w * w);
@@ -756,8 +759,8 @@ fn q_block(rho: Vec3F64, omega: Vec3F64) -> Mat3F64 {
     let [c1, c2, c3] = if theta2 < SERIES_THETA2_F64 {
         Q_SERIES.map(|k| k[0] + theta2 * k[1])
     } else {
-        let theta = math::sqrt(theta2);
-        let (s, c) = math::sin_cos(theta);
+        let theta = theta2.sqrt();
+        let (s, c) = theta.sin_cos();
         [
             (theta - s) / (theta2 * theta),
             (theta2 + 2.0 * c - 2.0) / (2.0 * theta2 * theta2),
@@ -847,6 +850,7 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
 
+    #[cfg(feature = "rand")]
     const EPSILON: f32 = 1e-5;
 
     #[cfg(feature = "rand")]

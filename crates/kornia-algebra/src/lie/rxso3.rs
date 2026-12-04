@@ -5,7 +5,11 @@
 //!
 //! Reference: Sophus library (https://github.com/strasdat/Sophus)
 
-use crate::{math, Mat3AF32, QuatF32, Vec3AF32};
+use crate::{Mat3AF32, QuatF32, Vec3AF32};
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 
 /// Minimum allowed scale to prevent numerical issues
 const MIN_SCALE: f32 = 1.0e-6;
@@ -39,7 +43,7 @@ impl RxSO3F32 {
     pub fn from_scale_quaternion(scale: f32, rotation: QuatF32) -> Self {
         // Normalize quaternion and incorporate scale into its norm
         let rot_norm = rotation.length();
-        let combined_norm = math::sqrt(scale * rot_norm);
+        let combined_norm = (scale * rot_norm).sqrt();
         let q_normalized = rotation.0 / rot_norm;
         let q_scaled = q_normalized * combined_norm;
 
@@ -92,7 +96,7 @@ impl RxSO3F32 {
         let rot_q = so3.q;
 
         // Scale factor from exponential: exp(sigma)
-        let scale_factor = math::exp(sigma);
+        let scale_factor = sigma.exp();
 
         Self::from_scale_quaternion(scale_factor, rot_q)
     }
@@ -107,7 +111,7 @@ impl RxSO3F32 {
         let omega = so3.log();
 
         // Log of scale: log(s)
-        let sigma = math::ln(scale);
+        let sigma = scale.ln();
 
         (omega, sigma)
     }
@@ -124,7 +128,7 @@ impl core::ops::Mul for RxSO3F32 {
         if result_q.length_squared() < MIN_SCALE {
             // Saturation: keep minimum scale
             let current_norm = result_q.length();
-            let target_norm = math::sqrt(MIN_SCALE);
+            let target_norm = MIN_SCALE.sqrt();
             Self {
                 quaternion: QuatF32::from(result_q.0 * (target_norm / current_norm)),
             }

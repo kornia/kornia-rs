@@ -1,10 +1,13 @@
 use super::so2::SO2F32;
 use super::so3::{jacobian_coefficients_f32, JACOBIAN_TAYLOR_THRESHOLD_F32};
 use crate::{
-    math,
     param::{Param, ParamError},
     Mat2F32, Mat3AF32, Vec2F32, Vec3AF32,
 };
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 #[cfg(feature = "rand")]
 use rand::RngExt;
 
@@ -307,8 +310,8 @@ impl SE2F32 {
             Some((s, c, u, w)) => (s, c, -p2 * u + p1 * w, p1 * u + p2 * w),
             None => {
                 let theta_sq = theta * theta;
-                let sin_t = math::sin(theta);
-                let cos_t = math::cos(theta);
+                let sin_t = theta.sin();
+                let cos_t = theta.cos();
                 (
                     sin_t / theta,
                     (1.0 - cos_t) / theta,
@@ -371,8 +374,8 @@ impl SE2F32 {
             Some((s, c, u, w)) => (s, c, p2 * u + p1 * w, -p1 * u + p2 * w),
             None => {
                 let theta_sq = theta * theta;
-                let sin_t = math::sin(theta);
-                let cos_t = math::cos(theta);
+                let sin_t = theta.sin();
+                let cos_t = theta.cos();
                 (
                     sin_t / theta,
                     (1.0 - cos_t) / theta,

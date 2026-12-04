@@ -9,7 +9,11 @@
 //!
 //! Reference: Sophus library (https://github.com/strasdat/Sophus)
 
-use crate::{math, Mat3AF32, Mat4F32, QuatF32, Vec3AF32};
+use crate::{Mat3AF32, Mat4F32, QuatF32, Vec3AF32};
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 
 /// Small angle threshold for Taylor series approximations.
 /// Must be large enough that f32 catastrophic cancellation is avoided in the
@@ -196,14 +200,14 @@ impl Sim3F32 {
         // small-sigma branch (as this once did) drops the s/2 term and puts a ~5e-4 RELATIVE step
         // in every translation at the threshold, which no round-trip test can see because `log`
         // inverts the same wrong W.
-        let c = if math::abs(sigma) < SERIES_EPS {
+        let c = if sigma.abs() < SERIES_EPS {
             1.0 + sigma / 2.0 + sigma * sigma / 6.0 + sigma * sigma * sigma / 24.0
         } else {
-            math::exp_m1(sigma) / sigma
+            sigma.exp_m1() / sigma
         };
 
         let theta_small = theta < SMALL_ANGLE_EPSILON as f64;
-        let sigma_small = math::abs(sigma) < SERIES_EPS;
+        let sigma_small = sigma.abs() < SERIES_EPS;
 
         let (a, b) = match (theta_small, sigma_small) {
             // Both vanish: the SE(3) limits.
@@ -212,8 +216,8 @@ impl Sim3F32 {
             (false, true) => {
                 let th2 = theta * theta;
                 (
-                    (1.0 - math::cos(theta)) / th2,
-                    (theta - math::sin(theta)) / (th2 * theta),
+                    (1.0 - theta.cos()) / th2,
+                    (theta - theta.sin()) / (th2 * theta),
                 )
             }
             // Scale only. The theta -> 0 limits, which are NOT the sigma -> 0 limits above.
@@ -221,8 +225,8 @@ impl Sim3F32 {
             // the series runs to the order that leaves the residual under f64 noise at SERIES_EPS.
             (true, false) => {
                 let s = sigma;
-                let e = math::exp(sigma);
-                if math::abs(s) < SERIES_EPS {
+                let e = sigma.exp();
+                if s.abs() < SERIES_EPS {
                     (
                         0.5 + s / 3.0 + s * s / 8.0 + s * s * s / 30.0,
                         1.0 / 6.0 + s / 8.0 + s * s / 20.0,
@@ -230,8 +234,8 @@ impl Sim3F32 {
                 } else {
                     let s2 = s * s;
                     (
-                        (s * e - math::exp_m1(sigma)) / s2,
-                        (e * 0.5 * s2 - s * e + math::exp_m1(sigma)) / (s2 * s),
+                        (s * e - sigma.exp_m1()) / s2,
+                        (e * 0.5 * s2 - s * e + sigma.exp_m1()) / (s2 * s),
                     )
                 }
             }
@@ -240,9 +244,9 @@ impl Sim3F32 {
             (false, false) => {
                 let th2 = theta * theta;
                 let s2 = sigma * sigma;
-                let scale = math::exp(sigma);
-                let sin_t = scale * math::sin(theta);
-                let cos_t = scale * math::cos(theta);
+                let scale = sigma.exp();
+                let sin_t = scale * theta.sin();
+                let cos_t = scale * theta.cos();
                 let denom = th2 + s2;
                 (
                     (sin_t * sigma + (1.0 - cos_t) * theta) / (theta * denom),

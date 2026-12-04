@@ -3,8 +3,12 @@
 //! outlier-robust fit (Huber IRLS + MAD rejection).
 
 use crate::linalg::svd::svd3_f64;
-use crate::{math, Mat3AF32, Mat3F32, Mat3F64, Vec3AF32, Vec3F32, Vec3F64, SO3F64};
+use crate::{Mat3AF32, Mat3F32, Mat3F64, Vec3AF32, Vec3F32, Vec3F64, SO3F64};
 use nalgebra::{Matrix3, SVD};
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 use thiserror::Error;
 
 /// Rotation (R), translation (t), and scale (s) output of Umeyama without scaling (s = 1).
@@ -387,9 +391,11 @@ pub fn umeyama_yaw_f64(
     if !gravity_axis.x.is_finite() || !gravity_axis.y.is_finite() || !gravity_axis.z.is_finite() {
         return Err(UmeyamaError::InvalidGravityAxis { axis: gravity_axis });
     }
-    let max_abs = math::abs(gravity_axis.x)
-        .max(math::abs(gravity_axis.y))
-        .max(math::abs(gravity_axis.z));
+    let max_abs = gravity_axis
+        .x
+        .abs()
+        .max(gravity_axis.y.abs())
+        .max(gravity_axis.z.abs());
     if max_abs == 0.0 {
         return Err(UmeyamaError::InvalidGravityAxis { axis: gravity_axis });
     }
@@ -443,11 +449,11 @@ pub fn umeyama_yaw_f64(
 
     let has_in_plane_spread =
         var_src_perp > DEGENERATE_YAW_TOL * var_src && var_dst_perp > DEGENERATE_YAW_TOL * var_dst;
-    let has_correlation = math::hypot(a, b)
-        > DEGENERATE_YAW_TOL * math::sqrt(var_src_perp) * math::sqrt(var_dst_perp);
+    let has_correlation =
+        a.hypot(b) > DEGENERATE_YAW_TOL * var_src_perp.sqrt() * var_dst_perp.sqrt();
     let r = if !all_src_coincident && !all_dst_coincident && has_in_plane_spread && has_correlation
     {
-        SO3F64::exp(u * math::atan2(b, a)).matrix()
+        SO3F64::exp(u * b.atan2(a)).matrix()
     } else {
         Mat3F64::IDENTITY
     };

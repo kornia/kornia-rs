@@ -39,10 +39,13 @@
 //! numerical stability and prevent catastrophic cancellation.
 
 use crate::{
-    math,
     param::{Param, ParamError},
     Mat3AF32, Mat3F64, Mat4F32, Mat4F64, QuatF32, QuatF64, Vec3AF32, Vec3F64,
 };
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 #[cfg(feature = "rand")]
 use rand::RngExt;
 const SMALL_ANGLE_EPSILON: f32 = 1.0e-8;
@@ -125,13 +128,13 @@ impl SO3F32 {
         let r3: f32 = rng.random();
 
         // Correct uniform random quaternion generation (Shoemake method)
-        let one_minus_r1_sqrt = math::sqrt(1.0 - r1);
-        let r1_sqrt = math::sqrt(r1);
+        let one_minus_r1_sqrt = (1.0 - r1).sqrt();
+        let r1_sqrt = r1.sqrt();
 
-        let w = one_minus_r1_sqrt * math::cos(2.0 * core::f32::consts::PI * r2);
-        let x = one_minus_r1_sqrt * math::sin(2.0 * core::f32::consts::PI * r2);
-        let y = r1_sqrt * math::cos(2.0 * core::f32::consts::PI * r3);
-        let z = r1_sqrt * math::sin(2.0 * core::f32::consts::PI * r3);
+        let w = one_minus_r1_sqrt * (2.0 * core::f32::consts::PI * r2).cos();
+        let x = one_minus_r1_sqrt * (2.0 * core::f32::consts::PI * r2).sin();
+        let y = r1_sqrt * (2.0 * core::f32::consts::PI * r3).cos();
+        let z = r1_sqrt * (2.0 * core::f32::consts::PI * r3).sin();
 
         Self {
             q: QuatF32::from_xyzw(x, y, z, w).normalize(),
@@ -174,14 +177,14 @@ impl SO3F32 {
 
     pub fn exp(v: Vec3AF32) -> Self {
         let theta_sq = v.dot(v);
-        let theta = math::sqrt(theta_sq);
+        let theta = theta_sq.sqrt();
         let theta_half: f32 = 0.5 * theta;
 
         let (w, b) = if theta < SMALL_ANGLE_EPSILON {
             // using the taylor series expansion of cos(x/2) and sin(x/2)/x around 0
             (1.0 - theta_sq / 8.0, 0.5 - theta_sq / 48.0)
         } else {
-            (math::cos(theta_half), math::sin(theta_half) / theta)
+            (theta_half.cos(), theta_half.sin() / theta)
         };
 
         let xyz = b * v;
@@ -202,12 +205,12 @@ impl SO3F32 {
         }
 
         let theta_sq = vec.dot(vec);
-        let theta = math::sqrt(theta_sq);
+        let theta = theta_sq.sqrt();
 
         if theta > SMALL_ANGLE_EPSILON {
             // Use atan2 rather than acos(w): near identity w rounds to 1.0 and
             // acos(1.0) = 0 collapses the result, whereas atan2 stays accurate.
-            let half_theta = math::atan2(theta, w);
+            let half_theta = theta.atan2(w);
             let scale = 2.0 * half_theta / theta;
             vec * scale
         } else {
@@ -265,10 +268,10 @@ pub(crate) fn jacobian_coefficients_f32(theta2: f32) -> (f32, f32) {
             (1.0 / 6.0) - theta2 / 120.0 + theta4 / 5040.0,
         )
     } else {
-        let theta = math::sqrt(theta2);
+        let theta = theta2.sqrt();
         (
-            (1.0 - math::cos(theta)) / theta2,
-            (theta - math::sin(theta)) / (theta2 * theta),
+            (1.0 - theta.cos()) / theta2,
+            (theta - theta.sin()) / (theta2 * theta),
         )
     }
 }
@@ -464,13 +467,13 @@ impl SO3F64 {
         let r3: f64 = rng.random();
 
         // Correct uniform random quaternion generation (Shoemake method)
-        let one_minus_r1_sqrt = math::sqrt(1.0 - r1);
-        let r1_sqrt = math::sqrt(r1);
+        let one_minus_r1_sqrt = (1.0 - r1).sqrt();
+        let r1_sqrt = r1.sqrt();
 
-        let w = one_minus_r1_sqrt * math::cos(2.0 * core::f64::consts::PI * r2);
-        let x = one_minus_r1_sqrt * math::sin(2.0 * core::f64::consts::PI * r2);
-        let y = r1_sqrt * math::cos(2.0 * core::f64::consts::PI * r3);
-        let z = r1_sqrt * math::sin(2.0 * core::f64::consts::PI * r3);
+        let w = one_minus_r1_sqrt * (2.0 * core::f64::consts::PI * r2).cos();
+        let x = one_minus_r1_sqrt * (2.0 * core::f64::consts::PI * r2).sin();
+        let y = r1_sqrt * (2.0 * core::f64::consts::PI * r3).cos();
+        let z = r1_sqrt * (2.0 * core::f64::consts::PI * r3).sin();
 
         Self {
             q: QuatF64::from_xyzw(x, y, z, w).normalize(),
@@ -521,14 +524,14 @@ impl SO3F64 {
     /// Exponential map so(3) → SO(3): axis-angle vector → rotation.
     pub fn exp(v: Vec3F64) -> Self {
         let theta_sq = v.dot(v);
-        let theta = math::sqrt(theta_sq);
+        let theta = theta_sq.sqrt();
         let theta_half: f64 = 0.5 * theta;
 
         let (w, b) = if theta < SMALL_ANGLE_EPSILON_F64 {
             // using the taylor series expansion of cos(x/2) and sin(x/2)/x around 0
             (1.0 - theta_sq / 8.0, 0.5 - theta_sq / 48.0)
         } else {
-            (math::cos(theta_half), math::sin(theta_half) / theta)
+            (theta_half.cos(), theta_half.sin() / theta)
         };
 
         let xyz = b * v;
@@ -549,14 +552,14 @@ impl SO3F64 {
         }
 
         let theta_sq = vec.dot(vec);
-        let theta = math::sqrt(theta_sq);
+        let theta = theta_sq.sqrt();
 
         if theta > SMALL_ANGLE_EPSILON_F64 {
             // `vec = sin(θ/2)·axis` and `w = cos(θ/2)`, so the half-angle is
             // `atan2(|vec|, w)`. We use atan2 rather than `acos(w)`: near the
             // identity `w` rounds to 1.0 and `acos(1.0) = 0` collapses the
             // result, whereas atan2 stays accurate for small `|vec|`.
-            let half_theta = math::atan2(theta, w);
+            let half_theta = theta.atan2(w);
             let scale = 2.0 * half_theta / theta;
             vec * scale
         } else {
@@ -614,10 +617,10 @@ fn jacobian_coefficients_f64(theta2: f64) -> (f64, f64) {
             1.0 / 6.0 - theta2 / 120.0 + theta4 / 5040.0,
         )
     } else {
-        let theta = math::sqrt(theta2);
+        let theta = theta2.sqrt();
         (
-            (1.0 - math::cos(theta)) / theta2,
-            (theta - math::sin(theta)) / (theta2 * theta),
+            (1.0 - theta.cos()) / theta2,
+            (theta - theta.sin()) / (theta2 * theta),
         )
     }
 }
@@ -688,6 +691,7 @@ mod tests {
     // Roundtrip tests (rplus/rminus, lplus/lminus) compose exp + log on random inputs, which
     // accumulates ~1 ULP per cos/sin/atan2 call and can land right at EPSILON under --release
     // FMA fusion. Use a slightly looser tolerance for those to avoid intermittent f32 boundary flakes.
+    #[cfg(feature = "rand")]
     const ROUNDTRIP_EPSILON: f32 = 5e-6;
 
     #[test]

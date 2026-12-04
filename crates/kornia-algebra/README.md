@@ -83,6 +83,10 @@ fn main() {
 
 ### Feature Flags
 
+`kornia-algebra` supports `#![no_std]` when default features are disabled (`default-features = false`).
+
+*   **`std`** *(enabled by default)*: Enables standard-library float math and `std`-dependent APIs (`optim`, dynamic `DMat*`/`DVec*` aliases, `RobustUmeyamaConfig`, and `umeyama_f64_robust`).
+*   **`rand`** *(enabled by default, implies `std`)*: Enables `from_random()` constructors on Lie groups.
 *   **`approx`**: Enable approximate equality comparisons for algebraic types.
 
 ## 💡 Related Examples

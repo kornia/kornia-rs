@@ -1,10 +1,13 @@
 use crate::{
-    math,
     param::{Param, ParamError},
     Mat2F32, Mat3AF32, Vec2F32,
 };
 #[cfg(feature = "rand")]
 use core::f32::consts::TAU;
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 #[cfg(feature = "rand")]
 use rand::RngExt;
 
@@ -90,12 +93,12 @@ impl SO2F32 {
 
     pub fn exp(theta: f32) -> Self {
         Self {
-            z: Vec2F32::new(math::cos(theta), math::sin(theta)),
+            z: Vec2F32::new(theta.cos(), theta.sin()),
         }
     }
 
     pub fn log(&self) -> f32 {
-        math::atan2(self.z.y, self.z.x)
+        self.z.y.atan2(self.z.x)
     }
 
     pub fn hat(theta: f32) -> Mat2F32 {

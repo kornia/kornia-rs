@@ -30,6 +30,16 @@
 //!   - Jacobians (left and right) for optimization.
 //! - **Differentiation**: Analytical Jacobians for Lie group operations, essential for non-linear least squares and Kalman filtering.
 //!
+//! ## Feature Flags and `no_std`
+//!
+//! `kornia-algebra` supports `#![no_std]` when default features are disabled (`default-features = false`).
+//!
+//! - **`std`** (enabled by default): Enables standard-library float math and `std`-dependent APIs:
+//!   [`optim`], dynamic matrices/vectors (`DMatF32`, `DMatF64`, `DVecF32`, `DVecF64`), and
+//!   [`linalg::rigid::RobustUmeyamaConfig`] / [`linalg::rigid::umeyama_f64_robust`].
+//! - **`rand`** (enabled by default, implies `std`): Enables `from_random()` constructors on Lie groups.
+//! - **`approx`**: Enables `approx` relative-equality trait implementations.
+//!
 //! ## Usage
 //!
 //! Add this to your `Cargo.toml`:
@@ -152,9 +162,6 @@
 
 #[cfg(test)]
 extern crate std;
-
-// Scalar float math shim (std vs libm in no_std)
-mod math;
 
 // Algebraic types and Lie groups
 mod lie;
