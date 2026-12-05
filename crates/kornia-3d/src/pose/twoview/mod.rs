@@ -86,6 +86,7 @@ use crate::pose::{
     essential_from_fundamental, HomographyError,
 };
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
+use rand::{rngs::ChaCha12Rng, Rng, SeedableRng};
 
 mod lo_lm;
 mod local_optimization;
@@ -96,8 +97,10 @@ mod tests;
 use crate::ransac::residuals::{coeffs, sampson, transfer, Soa};
 use crate::ransac::TerminationReason;
 pub use ransac::{
-    ransac_essential_5pt, ransac_essential_5pt_normalized, ransac_fundamental,
-    ransac_fundamental_8point, ransac_homography,
+    ransac_essential_5pt, ransac_essential_5pt_normalized,
+    ransac_essential_5pt_normalized_with_rng, ransac_essential_5pt_with_rng, ransac_fundamental,
+    ransac_fundamental_8point, ransac_fundamental_8point_with_rng, ransac_fundamental_with_rng,
+    ransac_homography, ransac_homography_with_rng,
 };
 
 /// Errors returned by two-view estimation utilities.
@@ -308,6 +311,44 @@ pub trait EpipolarSolver: Send + Sync {
         k1: &Mat3F64,
         k2: &Mat3F64,
     ) -> Result<EpipolarFit, TwoViewError>;
+
+    /// [`Self::estimate`] drawing every RANSAC sample from `rng` instead of
+    /// the solver's own seed.
+    ///
+    /// The default ignores `rng` and calls [`Self::estimate`], so a custom
+    /// solver keeps working, with its own seeding, until it overrides this.
+    /// The built-in solvers override it with their `_with_rng` RANSAC. A
+    /// caller holding a typed RNG passes `&mut rng`.
+    fn estimate_with_rng(
+        &self,
+        x1: &[Vec2F64],
+        x2: &[Vec2F64],
+        k1: &Mat3F64,
+        k2: &Mat3F64,
+        _rng: &mut dyn Rng,
+    ) -> Result<EpipolarFit, TwoViewError> {
+        self.estimate(x1, x2, k1, k2)
+    }
+}
+
+/// The epipolar fit of a fundamental-matrix RANSAC result, lifted to the
+/// essential manifold with the intrinsics.
+fn fundamental_fit(
+    res: RansacResult<Mat3F64>,
+    k1: &Mat3F64,
+    k2: &Mat3F64,
+    residual_threshold: f64,
+) -> Result<EpipolarFit, TwoViewError> {
+    let f = res.model;
+    let e_raw = essential_from_fundamental(&f, k1, k2);
+    let e = enforce_essential_constraints(&e_raw).ok_or(TwoViewError::NumericalFailure)?;
+    Ok(EpipolarFit {
+        e,
+        model: TwoViewModel::Fundamental(f),
+        inliers: res.inliers,
+        inlier_count: res.inlier_count,
+        residual_threshold,
+    })
 }
 
 /// Eight-point fundamental matrix solver. Pixel-space normalization and
@@ -330,16 +371,19 @@ impl EpipolarSolver for Fundamental8ptSolver {
         k2: &Mat3F64,
     ) -> Result<EpipolarFit, TwoViewError> {
         let res = ransac_fundamental_8point(x1, x2, &self.ransac)?;
-        let f = res.model;
-        let e_raw = essential_from_fundamental(&f, k1, k2);
-        let e = enforce_essential_constraints(&e_raw).ok_or(TwoViewError::NumericalFailure)?;
-        Ok(EpipolarFit {
-            e,
-            model: TwoViewModel::Fundamental(f),
-            inliers: res.inliers,
-            inlier_count: res.inlier_count,
-            residual_threshold: self.ransac.threshold,
-        })
+        fundamental_fit(res, k1, k2, self.ransac.threshold)
+    }
+
+    fn estimate_with_rng(
+        &self,
+        x1: &[Vec2F64],
+        x2: &[Vec2F64],
+        k1: &Mat3F64,
+        k2: &Mat3F64,
+        mut rng: &mut dyn Rng,
+    ) -> Result<EpipolarFit, TwoViewError> {
+        let res = ransac_fundamental_8point_with_rng(x1, x2, &self.ransac, &mut rng)?;
+        fundamental_fit(res, k1, k2, self.ransac.threshold)
     }
 }
 
@@ -364,16 +408,19 @@ impl EpipolarSolver for Fundamental7ptSolver {
         k2: &Mat3F64,
     ) -> Result<EpipolarFit, TwoViewError> {
         let res = ransac_fundamental(x1, x2, &self.ransac)?;
-        let f = res.model;
-        let e_raw = essential_from_fundamental(&f, k1, k2);
-        let e = enforce_essential_constraints(&e_raw).ok_or(TwoViewError::NumericalFailure)?;
-        Ok(EpipolarFit {
-            e,
-            model: TwoViewModel::Fundamental(f),
-            inliers: res.inliers,
-            inlier_count: res.inlier_count,
-            residual_threshold: self.ransac.threshold,
-        })
+        fundamental_fit(res, k1, k2, self.ransac.threshold)
+    }
+
+    fn estimate_with_rng(
+        &self,
+        x1: &[Vec2F64],
+        x2: &[Vec2F64],
+        k1: &Mat3F64,
+        k2: &Mat3F64,
+        mut rng: &mut dyn Rng,
+    ) -> Result<EpipolarFit, TwoViewError> {
+        let res = ransac_fundamental_with_rng(x1, x2, &self.ransac, &mut rng)?;
+        fundamental_fit(res, k1, k2, self.ransac.threshold)
     }
 }
 
@@ -396,17 +443,34 @@ impl EpipolarSolver for EssentialNister5ptSolver {
         k2: &Mat3F64,
     ) -> Result<EpipolarFit, TwoViewError> {
         let res = ransac_essential_5pt(x1, x2, k1, k2, &self.ransac)?;
-        let e = res.model;
-        // 5pt produces an E that already satisfies the manifold constraints
-        // exactly (algebraic by construction). Skip enforce_essential_constraints
-        // to avoid an SVD round-trip that can only add noise.
-        Ok(EpipolarFit {
-            e,
-            model: TwoViewModel::Essential(e),
-            inliers: res.inliers,
-            inlier_count: res.inlier_count,
-            residual_threshold: self.ransac.threshold,
-        })
+        Ok(essential_fit(res, self.ransac.threshold))
+    }
+
+    fn estimate_with_rng(
+        &self,
+        x1: &[Vec2F64],
+        x2: &[Vec2F64],
+        k1: &Mat3F64,
+        k2: &Mat3F64,
+        mut rng: &mut dyn Rng,
+    ) -> Result<EpipolarFit, TwoViewError> {
+        let res = ransac_essential_5pt_with_rng(x1, x2, k1, k2, &self.ransac, &mut rng)?;
+        Ok(essential_fit(res, self.ransac.threshold))
+    }
+}
+
+/// The epipolar fit of a five-point essential RANSAC result.
+fn essential_fit(res: RansacResult<Mat3F64>, residual_threshold: f64) -> EpipolarFit {
+    let e = res.model;
+    // 5pt produces an E that already satisfies the manifold constraints
+    // exactly (algebraic by construction). Skip enforce_essential_constraints
+    // to avoid an SVD round-trip that can only add noise.
+    EpipolarFit {
+        e,
+        model: TwoViewModel::Essential(e),
+        inliers: res.inliers,
+        inlier_count: res.inlier_count,
+        residual_threshold,
     }
 }
 
@@ -807,10 +871,13 @@ impl TwoViewEstimator {
     ///
     /// # Implementation outline
     ///
-    /// 1. **Parallel epipolar + homography RANSAC** (`rayon::join`). Both
-    ///    consume the same correspondences; runtime = max(F, H) instead of
-    ///    sum. The epipolar arm runs whichever solver was registered on the
-    ///    builder ([`Fundamental7ptSolver`] by default,
+    /// 1. **Parallel epipolar + homography RANSAC** (`rayon::join`; one
+    ///    after the other without the `rayon` feature). Both consume the same
+    ///    correspondences; runtime = max(F, H) instead of sum. Each arm draws
+    ///    from its own `RansacParams::random_seed`; see
+    ///    [`Self::estimate_with_rng`] for a caller-supplied RNG. The epipolar
+    ///    arm runs whichever solver was registered on the builder
+    ///    ([`Fundamental7ptSolver`] by default,
     ///    [`Fundamental8ptSolver`] or [`EssentialNister5ptSolver`]).
     /// 2. **SIMD inner scorers**. Sampson and homography transfer error run
     ///    the crate's shared residual kernels (NEON on aarch64, AVX2+FMA on
@@ -878,10 +945,83 @@ impl TwoViewEstimator {
         // = max(F, H) instead of sum. On non-planar scenes H dominates (it
         // can't shrink its adaptive cap because the inlier ratio stays low),
         // so this win is real.
-        let (epi_res, h_res) = rayon::join(
+        let (epi_res, h_res) = crate::parallel::join(
             || self.epipolar.estimate(x1, x2, k1, k2),
             || ransac::ransac_homography_for_model_selection(x1, x2, &self.homography_ransac),
         );
+        self.select_model(x1, x2, k1, k2, epi_res, h_res)
+    }
+
+    /// [`Self::estimate`] drawing every RANSAC sample from `rng`.
+    ///
+    /// Two child generators are seeded from `rng` (`ChaCha12Rng::from_rng`,
+    /// the epipolar arm's first, then the homography arm's), so both arms
+    /// still run in parallel and the result is reproducible for a given RNG
+    /// state. `ChaCha12Rng` names its algorithm, so the children do not change
+    /// when a rand release picks another algorithm for `StdRng`, which rand
+    /// documents as non-portable. The arms' `RansacParams::random_seed`
+    /// values are ignored, and the result differs from [`Self::estimate`] with
+    /// the same seed value.
+    ///
+    /// A custom [`EpipolarSolver`] that does not override
+    /// [`EpipolarSolver::estimate_with_rng`] keeps its own seeding: with
+    /// `random_seed: None` it draws from OS entropy and the run does not
+    /// replay. For replay, override that method or give the solver a fixed
+    /// seed.
+    ///
+    /// # Arguments
+    ///
+    /// * `x1` - Pixel coordinates in the first image.
+    /// * `x2` - Corresponding pixel coordinates in the second image.
+    /// * `k1` - Intrinsics of the first camera.
+    /// * `k2` - Intrinsics of the second camera.
+    /// * `rng` - Source of the two arms' seeds; advanced by two seed draws.
+    ///
+    /// # Returns
+    ///
+    /// The same as [`Self::estimate`].
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::estimate`].
+    pub fn estimate_with_rng<R: Rng>(
+        &self,
+        x1: &[Vec2F64],
+        x2: &[Vec2F64],
+        k1: &Mat3F64,
+        k2: &Mat3F64,
+        rng: &mut R,
+    ) -> Result<TwoViewResult, TwoViewError> {
+        let mut epipolar_rng = ChaCha12Rng::from_rng(rng);
+        let mut homography_rng = ChaCha12Rng::from_rng(rng);
+        let (epi_res, h_res) = crate::parallel::join(
+            || {
+                self.epipolar
+                    .estimate_with_rng(x1, x2, k1, k2, &mut epipolar_rng)
+            },
+            || {
+                ransac::ransac_homography_for_model_selection_with_rng(
+                    x1,
+                    x2,
+                    &self.homography_ransac,
+                    &mut homography_rng,
+                )
+            },
+        );
+        self.select_model(x1, x2, k1, k2, epi_res, h_res)
+    }
+
+    /// Model selection, cheirality vote and refinement on the two arms'
+    /// RANSAC results.
+    fn select_model(
+        &self,
+        x1: &[Vec2F64],
+        x2: &[Vec2F64],
+        k1: &Mat3F64,
+        k2: &Mat3F64,
+        epi_res: Result<EpipolarFit, TwoViewError>,
+        h_res: Result<RansacResult<Mat3F64>, TwoViewError>,
+    ) -> Result<TwoViewResult, TwoViewError> {
         let epi = epi_res?;
         // A homography RANSAC that finds no model only means H cannot win.
         let res_h = match h_res {

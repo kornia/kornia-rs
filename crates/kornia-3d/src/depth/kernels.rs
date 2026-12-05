@@ -8,8 +8,8 @@
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
+use crate::parallel::prelude::*;
 use kornia_imgproc::simd::cpu_features;
-use rayon::prelude::*;
 
 use super::{DepthError, DepthImage, DepthSample};
 use crate::camera::PinholeCamera;

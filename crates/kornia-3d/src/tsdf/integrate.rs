@@ -7,8 +7,8 @@
 
 use std::marker::PhantomData;
 
+use crate::parallel::prelude::*;
 use kornia_oxide_kernels::tsdf_core::{self as tc, RawDepth};
-use rayon::prelude::*;
 
 use super::alloc::{allocate, prepare, touch, touch_par, Obs};
 use super::sensor::{DepthRef, SensorObservation};
@@ -120,7 +120,7 @@ impl Pass<'_, '_> {
             .par_iter()
             .chain(self.new.par_iter())
             .map(task)
-            .try_reduce(|| 0, |a, b| Ok(a + b))
+            .par_try_reduce(|| 0, |a, b| Ok(a + b))
     }
 
     /// Updates the voxels of local pool `p`; returns how many it updated.
@@ -215,8 +215,8 @@ pub(crate) fn integrate_step<'o>(
     ws.begin_step();
     // parallel only inside a pool of >1 thread (same output either way)
     let par = ws.kernel() == TsdfKernel::Simd
-        && rayon::current_thread_index().is_some()
-        && rayon::current_num_threads() > 1;
+        && crate::parallel::current_thread_index().is_some()
+        && crate::parallel::current_num_threads() > 1;
     for s in 0..n {
         let o = obs(s)?;
         let r = if par {
@@ -249,7 +249,7 @@ pub(crate) fn integrate_step<'o>(
         stats.updated_voxels += match ws.kernel() {
             TsdfKernel::Scalar => pass.serial(pools, false)?,
             // outside a pool rayon's injector would allocate: run serially
-            TsdfKernel::Simd if rayon::current_thread_index().is_none() => {
+            TsdfKernel::Simd if crate::parallel::current_thread_index().is_none() => {
                 pass.serial(pools, true)?
             }
             TsdfKernel::Simd => pass.parallel(pools)?,

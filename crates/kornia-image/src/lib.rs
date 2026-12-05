@@ -1,3 +1,4 @@
+#![cfg_attr(not(any(feature = "std", test)), no_std)]
 #![deny(missing_docs)]
 #![doc = env!("CARGO_PKG_DESCRIPTION")]
 //!
@@ -25,6 +26,16 @@
 //!
 //! `new`/`new_in`, `from_size_val`/`_in`, and `from_size_slice`/`_in` follow the same
 //! host-default + `_in` pattern as `kornia_tensor`.
+//!
+//! # Features
+//!
+//! - `std` (default): the standard library. Without it the crate builds with
+//!   `core` + `alloc` only (for example `thumbv7em-none-eabihf`); the optional
+//!   `arrow`, `cuda` and `dlpack` features turn `std` back on.
+//! - `rayon` (default, implies `std`): data-parallel loops on the rayon pool.
+//!   Without it they run on the calling thread and return the same values.
+
+extern crate alloc;
 
 /// image representation for computer vision purposes.
 pub mod image;

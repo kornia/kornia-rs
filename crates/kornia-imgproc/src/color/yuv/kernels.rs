@@ -782,7 +782,7 @@ pub fn rgb_from_packed422(src: &[u8], dst: &mut [u8], width: usize, height: usiz
         }
         return;
     }
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     dst.par_chunks_mut(dst_row)
         .enumerate()
         .for_each(|(row, drow)| {
@@ -1021,7 +1021,7 @@ pub fn rgb_from_planar420(
         }
         return;
     }
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     dst.par_chunks_mut(2 * dst_row)
         .enumerate()
         .for_each(|(cy, two_rows)| {
@@ -1268,7 +1268,7 @@ pub fn yuyv_from_rgb(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
         }
         return;
     }
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     dst.par_chunks_mut(dst_row)
         .enumerate()
         .for_each(|(row, d)| {
@@ -1505,7 +1505,7 @@ pub fn nv12_from_rgb(src: &[u8], y_out: &mut [u8], uv_out: &mut [u8], width: usi
         }
         return;
     }
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     y_out
         .par_chunks_mut(2 * width)
         .zip(uv_out.par_chunks_mut(width))

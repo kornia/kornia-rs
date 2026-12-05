@@ -26,8 +26,8 @@ pub use epnp::{EPnP, EPnPParams};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use kornia_imgproc::calibration::distortion::PolynomialDistortion;
 pub use ransac::{
-    solve_pnp_ransac, solve_pnp_ransac_normalized, PnPRansacError, PnPRansacResult, RansacParams,
-    Refinement,
+    solve_pnp_ransac, solve_pnp_ransac_normalized, solve_pnp_ransac_normalized_with_rng,
+    solve_pnp_ransac_with_rng, PnPRansacError, PnPRansacResult, RansacParams, Refinement,
 };
 pub use refine::{refine_pose_lm, LMRefineParams};
 pub use refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};

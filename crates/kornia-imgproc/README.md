@@ -27,6 +27,7 @@
 *   **Table Remap:** `interpolation::RemapTable` precomputes a constant map's taps and weights once; `interpolation::remap_u8_table` applies it to a mono `u8` image without allocating, byte-identical to `remap_u8` or with OpenCV's `CV_16SC2` quantisation.
 *   **Window LK:** `optical_flow_pyr_lk::{LkFrame, extract_template, track_template}` track one window at a time with the fixed-point LK, computing gradients on each template's patch only; one level equals `calc_optical_flow_pyr_lk_u8` bit for bit.
 *   **Contours:** Find image contours and compute their properties.
+*   **Serial builds:** the default `rayon` feature runs the kernels on the rayon pool; with `default-features = false` they run on the calling thread with the same results and rayon leaves the dependency tree.
 
 ## 📦 Installation
 

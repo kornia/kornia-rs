@@ -1,9 +1,6 @@
+use crate::parallel::prelude::*;
 use kornia_algebra::simd::F32x8;
 use kornia_image::{Image, ImageError, ImageSize};
-use rayon::{
-    iter::{IndexedParallelIterator, ParallelIterator},
-    slice::ParallelSliceMut,
-};
 
 use super::{fast_horizontal_filter, kernels, separable_filter};
 use crate::try_device;
@@ -1013,14 +1010,12 @@ fn separable_blur_u8_striped(
     kernel_y: &[u8],
     half_y: usize,
 ) {
-    use rayon::prelude::*;
-
     let stride = cols * channels;
     let ksize_y = kernel_y.len();
     let padded_stride = (cols + 2 * half_x) * channels;
 
     // One strip per rayon worker — pure parallel partition.
-    let nthreads = rayon::current_num_threads().max(1);
+    let nthreads = crate::parallel::current_num_threads().max(1);
     let strip_h = rows.div_ceil(nthreads).max(1).min(rows);
 
     let strips: Vec<(usize, usize)> = (0..rows)
@@ -1268,9 +1263,6 @@ fn gaussian_blur_3x3_binomial_u8<const C: usize>(
     rows: usize,
     cols: usize,
 ) {
-    use rayon::iter::{IndexedParallelIterator, ParallelIterator};
-    use rayon::slice::ParallelSliceMut;
-
     let stride = cols * C;
 
     // Small image: single-thread to skip rayon overhead.
@@ -1281,7 +1273,7 @@ fn gaussian_blur_3x3_binomial_u8<const C: usize>(
 
     // Row-chunked parallelism. Each chunk does its own H-pass with 2-row overlap
     // at boundaries (redundant work is O(rows/chunk), negligible).
-    let n_threads = rayon::current_num_threads().max(1);
+    let n_threads = crate::parallel::current_num_threads().max(1);
     let chunk_rows = rows.div_ceil(n_threads).max(16);
 
     dst.par_chunks_mut(chunk_rows * stride)
@@ -1452,8 +1444,6 @@ fn gaussian_blur_7x7_sym_u8<const C: usize>(
     kx: &[u8],
     ky: &[u8],
 ) {
-    use rayon::prelude::*;
-
     debug_assert_eq!(kx.len(), 7);
     debug_assert_eq!(ky.len(), 7);
 
@@ -1462,7 +1452,7 @@ fn gaussian_blur_7x7_sym_u8<const C: usize>(
     const HALF: usize = 3;
     let padded_stride = (cols + 2 * HALF) * C;
 
-    let nthreads = rayon::current_num_threads().max(1);
+    let nthreads = crate::parallel::current_num_threads().max(1);
     let strip_h = rows.div_ceil(nthreads).max(1).min(rows);
     let strips: Vec<(usize, usize)> = (0..rows)
         .step_by(strip_h)
@@ -1696,9 +1686,6 @@ fn gaussian_blur_3x3_binomial_u8_avx2<const C: usize>(
     rows: usize,
     cols: usize,
 ) {
-    use rayon::iter::{IndexedParallelIterator, ParallelIterator};
-    use rayon::slice::ParallelSliceMut;
-
     let stride = cols * C;
 
     if rows * cols < 256 * 1024 {
@@ -1706,7 +1693,7 @@ fn gaussian_blur_3x3_binomial_u8_avx2<const C: usize>(
         return;
     }
 
-    let n_threads = rayon::current_num_threads().max(1);
+    let n_threads = crate::parallel::current_num_threads().max(1);
     let chunk_rows = rows.div_ceil(n_threads).max(16);
 
     dst.par_chunks_mut(chunk_rows * stride)
@@ -1851,8 +1838,6 @@ fn gaussian_blur_7x7_sym_u8_avx2<const C: usize>(
     kx: &[u8],
     ky: &[u8],
 ) {
-    use rayon::prelude::*;
-
     debug_assert_eq!(kx.len(), 7);
     debug_assert_eq!(ky.len(), 7);
 
@@ -1861,7 +1846,7 @@ fn gaussian_blur_7x7_sym_u8_avx2<const C: usize>(
     const HALF: usize = 3;
     let padded_stride = (cols + 2 * HALF) * C;
 
-    let nthreads = rayon::current_num_threads().max(1);
+    let nthreads = crate::parallel::current_num_threads().max(1);
     let strip_h = rows.div_ceil(nthreads).max(1).min(rows);
     let strips: Vec<(usize, usize)> = (0..rows)
         .step_by(strip_h)

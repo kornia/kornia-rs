@@ -25,8 +25,8 @@
 //! stages below (NVRTC `fmad=false`, mirrored expression trees), so device
 //! output is byte-identical to the CPU's.
 
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
-use rayon::prelude::*;
 
 /// `cv::borderInterpolate(p, len, BORDER_REFLECT_101)` — iterative form so
 /// degenerate cases (padding wider than the image) fold repeatedly exactly

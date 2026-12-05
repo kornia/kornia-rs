@@ -1,8 +1,9 @@
 use crate::error::ImageError;
+use alloc::{sync::Arc, vec, vec::Vec};
+use core::any::Any;
 use kornia_tensor::{host_alloc, AllocHandle, Tensor, Tensor2, Tensor3};
+#[cfg(feature = "rayon")]
 use rayon::prelude::*;
-use std::any::Any;
-use std::sync::Arc;
 
 /// Image size in pixels
 ///
@@ -90,8 +91,8 @@ impl ImageLayout {
     }
 }
 
-impl std::fmt::Display for ImageSize {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+impl core::fmt::Display for ImageSize {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         write!(
             f,
             "ImageSize {{ width: {}, height: {} }}",
@@ -166,7 +167,8 @@ impl ImageSize {
     }
 }
 
-/// Maps `src` element-wise into a new vector in parallel, stopping at the first error.
+/// Maps `src` element-wise into a new vector in parallel (serially without the
+/// `rayon` feature), stopping at the first error.
 ///
 /// The output is pre-sized and zipped with the input, so rayon splits both sides by
 /// index and writes in place. (Collecting a `Result<Vec<_>, _>` from a parallel
@@ -179,8 +181,13 @@ where
 {
     let zero = U::from(0u8).ok_or(ImageError::CastError)?;
     let mut dst = vec![zero; src.len()];
+    #[cfg(feature = "rayon")]
     src.par_iter()
         .zip(dst.par_iter_mut())
+        .try_for_each(|(&x, d)| f(x).map(|v| *d = v))?;
+    #[cfg(not(feature = "rayon"))]
+    src.iter()
+        .zip(dst.iter_mut())
         .try_for_each(|(&x, d)| f(x).map(|v| *d = v))?;
     Ok(dst)
 }
@@ -192,7 +199,7 @@ where
 pub struct Image<T, const C: usize>(pub Tensor3<T>);
 
 /// helper to deference the inner tensor
-impl<T, const C: usize> std::ops::Deref for Image<T, C> {
+impl<T, const C: usize> core::ops::Deref for Image<T, C> {
     type Target = Tensor3<T>;
 
     // Define the deref method to return a reference to the inner Tensor3<T>.
@@ -202,7 +209,7 @@ impl<T, const C: usize> std::ops::Deref for Image<T, C> {
 }
 
 /// helper to deference the inner tensor
-impl<T, const C: usize> std::ops::DerefMut for Image<T, C> {
+impl<T, const C: usize> core::ops::DerefMut for Image<T, C> {
     // Define the deref_mut method to return a mutable reference to the inner Tensor3<T>.
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
@@ -749,7 +756,7 @@ impl<T, const C: usize> Image<T, C> {
     /// ```
     pub fn cast_and_scale<U>(self, scale: U) -> Result<Image<U, C>, ImageError>
     where
-        U: num_traits::NumCast + std::ops::Mul<Output = U> + Clone + Copy + Send + Sync,
+        U: num_traits::NumCast + core::ops::Mul<Output = U> + Clone + Copy + Send + Sync,
         T: num_traits::NumCast + Clone + Copy + Send + Sync,
     {
         let casted_data = par_map_try(self.as_slice(), |x| {
@@ -776,7 +783,7 @@ impl<T, const C: usize> Image<T, C> {
     pub fn scale_and_cast<U>(&self, scale: T) -> Result<Image<U, C>, ImageError>
     where
         U: num_traits::NumCast + Clone + Copy + Send + Sync,
-        T: num_traits::NumCast + std::ops::Mul<Output = T> + Clone + Copy + Send + Sync,
+        T: num_traits::NumCast + core::ops::Mul<Output = T> + Clone + Copy + Send + Sync,
     {
         let casted_data = par_map_try(self.as_slice(), |x| {
             U::from(x * scale).ok_or(ImageError::CastError)
@@ -920,9 +927,9 @@ mod tests {
     use crate::image::{Image, ImageError, ImageSize};
     use kornia_tensor::{host_alloc, Tensor};
 
-    use std::any::Any;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use alloc::sync::Arc;
+    use core::any::Any;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     struct MockForeignBuffer {
         ptr: *mut f32,
@@ -935,7 +942,7 @@ mod tests {
 
     impl MockForeignBuffer {
         fn new(data: Vec<f32>, flag: Arc<AtomicBool>) -> Self {
-            let mut leaked_data = std::mem::ManuallyDrop::new(data);
+            let mut leaked_data = core::mem::ManuallyDrop::new(data);
 
             Self {
                 ptr: leaked_data.as_mut_ptr(),
@@ -1309,7 +1316,7 @@ mod tests {
             Image::<f32, 1>::from_raw_parts(
                 [2, 3].into(),
                 data.as_ptr(),
-                data.len() * std::mem::size_of::<f32>(),
+                data.len() * core::mem::size_of::<f32>(),
                 host_alloc(),
             )
         };
@@ -1337,7 +1344,7 @@ mod tests {
         let image = unsafe {
             Image::<_, 1>::from_raw_parts([2, 3].into(), data.as_ptr(), data.len(), host_alloc())?
         };
-        std::mem::forget(data);
+        core::mem::forget(data);
         assert_eq!(image.size().width, 2);
         assert_eq!(image.size().height, 3);
         assert_eq!(image.num_channels(), 1);
