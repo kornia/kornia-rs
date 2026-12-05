@@ -43,6 +43,12 @@ fn bench_lidar(c: &mut Criterion) {
     group.bench_function("deskew_constant_velocity_120k", |b| {
         b.iter(|| scan.deskew_constant_velocity(delta, 0.1, 0.1, 0.0..=f64::INFINITY))
     });
+    let mut dst = Scan::default();
+    group.bench_function("deskew_constant_velocity_into_120k", |b| {
+        b.iter(|| {
+            scan.deskew_constant_velocity_into(delta, 0.1, 0.1, 0.0..=f64::INFINITY, &mut dst)
+        })
+    });
     group.bench_function("deskew_generic_constant_velocity_120k", |b| {
         b.iter(|| scan.deskew(0.1, constant_velocity(delta, 0.0, 0.1)))
     });

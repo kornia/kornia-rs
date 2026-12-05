@@ -365,3 +365,42 @@ fn closed_form_empty_or_negative_end_keeps_nothing() {
     let out = scan.deskew_constant_velocity(SE3F64::IDENTITY, 1.0, 0.0, 3.0..=3.0);
     assert_eq!(out.points(), &[[3.0, 0.0, 0.0]]);
 }
+
+/// The `_into` forms equal the owned ones and reuse a dirty `dst`.
+#[test]
+fn into_forms_reuse_dst() {
+    let scan = Scan::new(
+        vec![
+            [2.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [0.1, 0.0, 0.0],
+            [5.0, 5.0, 1.0],
+        ],
+        vec![0.0, 0.03, 0.06, 0.1],
+        Some(vec![1.0, 2.0, 3.0, 4.0]),
+    )
+    .unwrap();
+    let delta = SE3F64::exp(v([1.0, 0.2, 0.0]), v([0.0, 0.0, 0.3]));
+    let mut dst = Scan::new(vec![[9.0; 3]; 7], vec![1.0; 7], None).unwrap();
+    scan.deskew_constant_velocity_into(delta, 0.1, 0.1, 0.5..=100.0, &mut dst);
+    assert_eq!(
+        dst,
+        scan.deskew_constant_velocity(delta, 0.1, 0.1, 0.5..=100.0)
+    );
+    assert_eq!(dst.len(), 3);
+    let cap = dst.points.capacity();
+    scan.deskew_into(0.1, constant_velocity(delta, 0.0, 0.1), &mut dst);
+    assert_eq!(dst, scan.deskew(0.1, constant_velocity(delta, 0.0, 0.1)));
+    assert_eq!(dst.points.capacity(), cap);
+    let plain = Scan::new(vec![[1.0, 0.0, 0.0]], vec![0.0], None).unwrap();
+    plain.deskew_into(0.0, |_| SE3F64::IDENTITY, &mut dst);
+    assert_eq!(dst, plain);
+}
+
+/// Points exactly on either bound are kept (KISS-ICP drops them).
+#[test]
+fn closed_form_keeps_points_on_bounds() {
+    let scan = Scan::new(vec![[1.0, 0.0, 0.0], [4.0, 0.0, 0.0]], vec![0.0; 2], None).unwrap();
+    let out = scan.deskew_constant_velocity(SE3F64::IDENTITY, 1.0, 0.0, 1.0..=4.0);
+    assert_eq!(out.len(), 2);
+}

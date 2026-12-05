@@ -162,21 +162,39 @@ impl Scan {
     where
         F: Fn(f64) -> SE3F64 + Sync,
     {
+        let mut out = Self::default();
+        self.deskew_into(t_ref, pose_at, &mut out);
+        out
+    }
+
+    /// [`Self::deskew`] into `dst`, reusing its buffers: no allocation once
+    /// `dst` has held a scan this large.
+    pub fn deskew_into<F>(&self, t_ref: f64, pose_at: F, dst: &mut Scan)
+    where
+        F: Fn(f64) -> SE3F64 + Sync,
+    {
+        self.reset_like(dst);
         let ref_inv = pose_at(t_ref).inverse();
-        let points = self
-            .points
-            .par_iter()
-            .zip(self.times.par_iter())
-            .with_min_len(PAR_CHUNK)
-            .map(|(p, &t)| {
-                let q = (ref_inv * pose_at(t)) * Vec3F64::from_array(*p);
-                [q.x, q.y, q.z]
-            })
-            .collect();
-        Self {
-            points,
-            times: self.times.clone(),
-            intensities: self.intensities.clone(),
+        dst.points.par_extend(
+            self.points
+                .par_iter()
+                .zip(self.times.par_iter())
+                .with_min_len(PAR_CHUNK)
+                .map(|(p, &t)| ((ref_inv * pose_at(t)) * Vec3F64::from_array(*p)).to_array()),
+        );
+        dst.times.extend_from_slice(&self.times);
+        if let (Some(d), Some(src)) = (&mut dst.intensities, &self.intensities) {
+            d.extend_from_slice(src);
+        }
+    }
+
+    /// Empties `dst` (capacity kept), with intensities iff `self` has them.
+    fn reset_like(&self, dst: &mut Scan) {
+        dst.points.clear();
+        dst.times.clear();
+        match &self.intensities {
+            Some(_) => dst.intensities.get_or_insert_with(Vec::new).clear(),
+            None => dst.intensities = None,
         }
     }
 
@@ -188,8 +206,12 @@ impl Scan {
     ///
     /// Closed form: the SE(3) exponential of `τ · Log(delta)` is applied to
     /// each point directly (a series for its coefficients at small angles),
-    /// with no pose built per point. This is KISS-ICP's deskew and range crop
-    /// (Vizzo et al., RA-L 2023; `DeSkewScan` then `Preprocess`).
+    /// with no pose built per point. This follows KISS-ICP's deskew and
+    /// range crop (Vizzo et al., RA-L 2023; `DeSkewScan` then `Preprocess`)
+    /// with two departures: the crop keeps both bounds (KISS-ICP drops a
+    /// point exactly on either), and times are taken as given with an
+    /// explicit `duration` and `t_ref` (KISS-ICP normalises them by the
+    /// sweep's own min and max and always deskews to the end).
     ///
     /// # Arguments
     ///
@@ -227,6 +249,23 @@ impl Scan {
         t_ref: f64,
         range: RangeInclusive<f64>,
     ) -> Self {
+        let mut out = Self::default();
+        self.deskew_constant_velocity_into(delta, duration, t_ref, range, &mut out);
+        out
+    }
+
+    /// [`Self::deskew_constant_velocity`] into `dst`, reusing its buffers:
+    /// once `dst` has held a scan this large, the only allocations are the
+    /// per-chunk scratch (one per 4096 points).
+    pub fn deskew_constant_velocity_into(
+        &self,
+        delta: SE3F64,
+        duration: f64,
+        t_ref: f64,
+        range: RangeInclusive<f64>,
+        dst: &mut Scan,
+    ) {
+        self.reset_like(dst);
         let (u, w) = delta.log();
         let inv_dt = if duration.is_finite() && duration > 0.0 {
             1.0 / duration
@@ -238,17 +277,10 @@ impl Scan {
         let lo = range.start().max(0.0);
         let hi = *range.end();
         if range.start().is_nan() || hi.is_nan() || hi < lo {
-            return Self {
-                points: Vec::new(),
-                times: Vec::new(),
-                intensities: self.intensities.as_ref().map(|_| Vec::new()),
-            };
+            return;
         }
         let (lo2, hi2) = (lo * lo, hi * hi);
-        let with_i = self.intensities.is_some();
         let n = self.len();
-        // Per-chunk buffers keep input order under a parallel filter; the
-        // copy into `out` is a small share of the 2 ms per 120k sweep.
         let parts: Vec<(Vec<[f64; 3]>, Vec<usize>)> = (0..n)
             .into_par_iter()
             .step_by(PAR_CHUNK)
@@ -296,19 +328,15 @@ impl Scan {
             })
             .collect();
         let total = parts.iter().map(|(p, _)| p.len()).sum();
-        let mut out = Self {
-            points: Vec::with_capacity(total),
-            times: Vec::with_capacity(total),
-            intensities: with_i.then(|| Vec::with_capacity(total)),
-        };
+        dst.points.reserve(total);
+        dst.times.reserve(total);
         for (pts, kept) in parts {
-            out.points.extend_from_slice(&pts);
-            out.times.extend(kept.iter().map(|&i| self.times[i]));
-            if let (Some(dst), Some(src)) = (&mut out.intensities, &self.intensities) {
-                dst.extend(kept.iter().map(|&i| src[i]));
+            dst.points.extend_from_slice(&pts);
+            dst.times.extend(kept.iter().map(|&i| self.times[i]));
+            if let (Some(d), Some(src)) = (&mut dst.intensities, &self.intensities) {
+                d.extend(kept.iter().map(|&i| src[i]));
             }
         }
-        out
     }
 
     /// This scan expressed in another frame, times and intensities kept.
@@ -381,7 +409,8 @@ impl Scan {
     }
 }
 
-/// Appends `pose · p` for every point, in order.
+/// Appends `pose · p` for every point, in order. Not `linalg::transform_points3d`:
+/// that one is serial and needs a pre-sized output.
 fn transform_into(dst: &mut Vec<[f64; 3]>, points: &[[f64; 3]], pose: SE3F64) {
     dst.par_extend(
         points
@@ -523,8 +552,8 @@ impl LaserScan {
 /// `θ²` to `θ¹⁰`: below `θ² = 1/16` the truncation is under 1e-17, and it
 /// costs no `sin_cos` or division. kornia-algebra's SO3 Jacobian
 /// coefficients switch to a series only below `θ² = 1e-4` and call `sin`/`cos`
-/// above it; a lidar sweep's per-point angles stay under 1/16, so here every
-/// point takes the series.
+/// above it; within a sweep the per-point angle stays under 0.25 rad, so
+/// unless `t_ref` lies far outside the sweep every point takes the series.
 #[inline(always)]
 fn series_abc(th2: f64) -> (f64, f64, f64) {
     // 1/n! for n = 1..=13.
