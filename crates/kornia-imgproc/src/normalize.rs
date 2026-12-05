@@ -162,8 +162,8 @@ where
 ///
 /// # Returns
 ///
-/// The normalized image of shape (height, width, C). If every pixel of `src`
-/// has the same value, every pixel of `dst` is set to `min`.
+/// The normalized image of shape (height, width, C). If every value of `src`,
+/// over all channels, is equal, every value of `dst` is set to `min`.
 ///
 /// # Example
 ///
@@ -210,9 +210,12 @@ where
     let (min_val, max_val) = find_min_max(src)?;
 
     // A constant image has no range to stretch: map it to `min`, as OpenCV's
-    // NORM_MINMAX does, instead of dividing by zero and writing NaN.
+    // NORM_MINMAX does, instead of dividing by zero and writing NaN. A NaN
+    // value stays NaN, as in OpenCV.
     if max_val <= min_val {
-        dst.as_slice_mut().fill(min);
+        for (src_val, dst_val) in src.as_slice().iter().zip(dst.as_slice_mut().iter_mut()) {
+            *dst_val = if src_val.is_nan() { *src_val } else { min };
+        }
         return Ok(());
     }
 
@@ -561,6 +564,28 @@ mod tests {
         super::normalize_min_max(&image, &mut normalized, 2.0, 7.0)?;
 
         assert_eq!(normalized.as_slice(), &[2.0f32; 12]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_min_max_constant_image_keeps_nan() -> Result<(), ImageError> {
+        // cv2.normalize(np.array([[5.0, np.nan]], np.float32), None, 2.0, 7.0,
+        // cv2.NORM_MINMAX) returns [2.0, nan] (OpenCV 5.1.0): the range of the
+        // non-NaN values is empty, and the NaN pixel stays NaN.
+        let image = Image::<f32, 1>::new(
+            ImageSize {
+                width: 2,
+                height: 1,
+            },
+            vec![5.0, f32::NAN],
+        )?;
+        let mut normalized = Image::<f32, 1>::from_size_val(image.size(), 0.0)?;
+
+        super::normalize_min_max(&image, &mut normalized, 2.0, 7.0)?;
+
+        assert_eq!(normalized.as_slice()[0], 2.0);
+        assert!(normalized.as_slice()[1].is_nan());
 
         Ok(())
     }
