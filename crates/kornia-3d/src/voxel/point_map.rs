@@ -10,7 +10,7 @@ use crate::pointcloud::dist2;
 pub const MAX_POINTS_PER_VOXEL: usize = 1 << 16;
 
 /// Slack of the pruning bound in `closest_within`, in voxel sides: far above
-/// the rounding of `query - c·s` and of voxel membership (`2⁻²⁰·s` at most
+/// the rounding of `query - c·s` and of voxel membership (under `2⁻³³·s`
 /// inside the key range), far below any spacing that matters.
 const PRUNE_SLACK: f64 = 1e-9;
 
