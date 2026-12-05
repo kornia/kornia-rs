@@ -30,8 +30,8 @@ $ gh api repos/kornia/REPO/contents/.github/workflows/issue-assignment.yml \
   is read-only for you: report only.
 - **Assignment open:** without `assign-open`, skip the request marking in
   section 2 and the gate check in section 4; report that the policy has not
-  synced. Without the workflow file, skip the gate check and the `CORE`
-  comparison below.
+  synced. Without the workflow file, skip the gate check, the reserved-line
+  mismatch report and the `CORE` comparison below.
 - **Policy open:** without `policy-open`, the older AI_POLICY.md section 3
   applies in REPO: an unattended run posts nothing and reports what it would
   post, and no run approves.
@@ -96,11 +96,11 @@ labelled `triage`, or with no labels.
    then reply with one sentence saying why. Otherwise post nothing. Remove the
    label 14 days after it was added if no one was assigned. Never set
    `status:in-progress` on an issue: the issue assignment workflow keeps it.
-5. Reserved issues. An issue assigned to a core maintainer is reserved; the
-   workflow writes its `**Reserved for maintainer**` line. Never mark a
-   request on it, and the 7-day lapse does not apply to core assignees.
-   Report a mismatch: the line without a core assignee, or a core assignee
-   without the line.
+5. Reserved issues. An open issue assigned only to core maintainers is
+   reserved; the workflow writes its `**Reserved for maintainer**` line.
+   Never mark a request on it, and the 7-day lapse does not apply to core
+   assignees. Report a mismatch: the line on an issue not assigned only to
+   core maintainers, or such an issue without the line.
 6. `agent-ready` only on a well-specified issue with an acceptance test, never
    on a `good first issue`; never add `good first issue` yourself.
 
@@ -127,8 +127,10 @@ maintainers and the workflow's `BOTS` list, check every issue it closes
 (`Part of #N` links count only when it closes nothing), in the repository the
 link names: the author is an assignee, and the latest `assigned` event for
 the author (`gh api repos/kornia/LINKREPO/issues/N/events`) has a core
-maintainer as `assigner`. If not, do not review it; report `gate missed`
-(URL, which issue).
+maintainer as `assigner`. A PR whose latest `reopened` event has a core
+maintainer as actor is exempt: a hand reopen turns the gate off. Otherwise,
+if the check fails, do not review it; report `gate missed` (URL, which
+issue).
 
 For each other open PR, find the latest review or comment by any
 core maintainer of REPO (Gates) and its time T. The PR needs a review when there is
