@@ -12,7 +12,7 @@ use super::{RansacParams, RansacResult, TwoViewError};
 use crate::pose::essential_5pt::{essential_5pt_into, MAX_ESSENTIAL_5PT_CANDIDATES};
 use crate::pose::fundamental::fundamental_8point;
 use crate::pose::fundamental_7pt::fundamental_7point_oriented_into;
-use crate::pose::normalize::has_near_collinear_triplet;
+use crate::pose::normalize::{has_near_collinear_triplet, signed_triangle_areas};
 use crate::pose::{homography_4pt2d, homography_dlt};
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, CountThenResidual, Incumbent, NoSchedule, NoVerifier, Objective,
@@ -780,8 +780,9 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 /// - **Ranking:** more inliers wins, then the lower sum of inlier errors.
 /// - **Stopping:** after `max_iterations` draws, at full support, or once the
 ///   exact without-replacement adaptive bound reaches `params.confidence`
-///   (default `0.9999`). Samples with three collinear points are rejected
-///   before fitting and still count as draws. (Unlike the internal H arm of
+///   (default `0.9999`). Samples with near-collinear triples or inconsistent
+///   triangle orientations are rejected before fitting and still count as
+///   draws. (Unlike the internal H arm of
 ///   [`super::TwoViewEstimator`], standalone `ransac_homography` does not
 ///   apply a 200-draw stagnation early exit.)
 /// - **Minimum support:** the winner must have `min_inliers` inliers before
@@ -884,12 +885,12 @@ impl Problem for HomographyProblem<'_> {
         4
     }
 
-    /// DEGENSAC-style collinearity check: a 4-point sample with 3+ collinear
-    /// points produces a wildly-wrong H. Reject it before the solve.
+    /// Reject near-collinear samples and samples that straddle the projective
+    /// horizon before fitting a homography.
     #[inline]
     fn check_sample(&self, sample: &[usize]) -> bool {
         let (s1, s2) = self.minimal_sample(sample);
-        !(sample_is_degenerate(&s1) || sample_is_degenerate(&s2))
+        homography_sample_is_consistent(&s1, &s2)
     }
 
     #[inline]
@@ -973,6 +974,42 @@ where
 /// scales with the sample's bounding-box area to avoid false positives at small
 /// scales and false negatives at large scales.
 pub(super) fn sample_is_degenerate(pts: &[[f64; 2]; 4]) -> bool {
+    has_near_collinear_triplet(pts, sample_area_tolerance(pts))
+}
+
+/// The VSAC/OpenCV homography same-side test via signed triangle areas.
+/// As in OpenCV's legacy homography estimator, a common reversal also passes
+/// so a reflected image can still be registered. The orientation change
+/// of each triangle has the sign of `det(H) / (w0 * w1 * w2)`, where `w`
+/// is the projective denominator. A mix of signs puts the sample on both
+/// sides of the projective horizon.
+#[inline]
+fn homography_sample_is_consistent(first: &[[f64; 2]; 4], second: &[[f64; 2]; 4]) -> bool {
+    let Some(first) = triangle_orientations(first) else {
+        return false;
+    };
+    let Some(second) = triangle_orientations(second) else {
+        return false;
+    };
+    first
+        .into_iter()
+        .zip(second)
+        .all(|(a, b)| (a == b) == (first[0] == second[0]))
+}
+
+fn triangle_orientations(pts: &[[f64; 2]; 4]) -> Option<[bool; 4]> {
+    let tolerance = sample_area_tolerance(pts);
+    let mut orientations = [false; 4];
+    for (orientation, area) in orientations.iter_mut().zip(signed_triangle_areas(pts)) {
+        if !area.is_finite() || area.abs() < tolerance {
+            return None;
+        }
+        *orientation = area > 0.0;
+    }
+    Some(orientations)
+}
+
+fn sample_area_tolerance(pts: &[[f64; 2]; 4]) -> f64 {
     let mut xmin = pts[0][0];
     let mut xmax = pts[0][0];
     let mut ymin = pts[0][1];
@@ -994,14 +1031,44 @@ pub(super) fn sample_is_degenerate(pts: &[[f64; 2]; 4]) -> bool {
     let span = (xmax - xmin).max(ymax - ymin).max(1.0);
     // Area threshold: 1% of the sample's bounding square. Well below any
     // non-degenerate sample but reliably nonzero for genuine triangles.
-    let eps = 0.01 * span * span;
-    has_near_collinear_triplet(pts, eps)
+    0.01 * span * span
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rand::SeedableRng;
+
+    #[test]
+    fn homography_sample_requires_consistent_orientation() -> Result<(), TwoViewError> {
+        let square =
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|[x, y]| Vec2F64::new(x, y));
+        let reflected = square.map(|p| Vec2F64::new(-p.x, p.y));
+        let crossed = [square[0], square[1], square[3], square[2]];
+        let thin = [square[0], square[1], Vec2F64::new(1.0, 0.001), square[3]];
+        let params = RansacParams {
+            max_iterations: 1,
+            min_inliers: 4,
+            random_seed: Some(0),
+            refit: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            ransac_homography(&square, &square, &params)?.inlier_count,
+            4
+        );
+        assert_eq!(
+            ransac_homography(&square, &reflected, &params)?.inlier_count,
+            4
+        );
+        for destination in [crossed, thin] {
+            assert!(matches!(
+                ransac_homography(&square, &destination, &params),
+                Err(TwoViewError::RansacFailure)
+            ));
+        }
+        Ok(())
+    }
 
     /// Inclusive inlier threshold (px) of the refit fixtures.
     const THRESHOLD: f64 = 1.0;

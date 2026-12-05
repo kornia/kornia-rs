@@ -1,0 +1,1 @@
+Reject inconsistent homography samples before solving and pinhole EPnP candidates with large sample reprojection errors before scoring. On an Apple M1 at 10,000 draws, homography ran 3.3–3.4× faster on EVD and HPatchesSeq, and EPnP took 13% less time on T-LESS and 12% less on YCB-V, with the same mAA at that budget.

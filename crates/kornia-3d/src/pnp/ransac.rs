@@ -36,6 +36,8 @@ const MAX_AP3P_SOLUTIONS: usize = 4;
 /// planar scenes) in as many or fewer draws, since an all-inlier sample is
 /// likelier, and on real data stays within 0.006 recall for 13–33% less time.
 const EPNP_MIN_SAMPLE_SIZE: usize = 4;
+/// Loose sample reprojection limit for pinhole EPnP hypotheses before scoring.
+const EPNP_SAMPLE_REPROJECTION_FACTOR: f64 = 4.0;
 /// Fewest inliers required for non-minimal EPnP refit and 6-DOF LM polish.
 const REFIT_MIN_INLIERS: usize = 4;
 
@@ -243,6 +245,9 @@ pub struct PnPRansacResult {
 ///
 /// - **Minimal sample size:** 3 for AP3P (scoring every algebraic root that
 ///   passes cheirality), 4 for EPnP.
+/// - **Model rejection:** With pinhole EPnP and a positive threshold, each
+///   sample point must reproject within four times `params.threshold` before
+///   consensus scoring.
 /// - **Camera model consistency:** When `distortion` is `Some`, image points
 ///   are undistorted once up front for minimal hypothesis generation (so both
 ///   AP3P and EPnP generate undistorted hypotheses), while scoring, SPRT,
@@ -508,6 +513,8 @@ fn solve_pnp_ransac_impl(
         distortion,
         base: &base,
         minimal_epnp_params,
+        sample_reprojection_bound: (!is_ap3p && distortion.is_none() && threshold > 0.0)
+            .then(|| (EPNP_SAMPLE_REPROJECTION_FACTOR * threshold).powi(2)),
         is_ap3p,
         sample_size,
         intr_x,
@@ -750,6 +757,8 @@ struct PnpProblem<'a> {
     distortion: Option<&'a PolynomialDistortion>,
     base: &'a PnPMethod,
     minimal_epnp_params: EPnPParams,
+    /// Squared error bound for the pinhole EPnP sample before consensus scoring.
+    sample_reprojection_bound: Option<f64>,
     is_ap3p: bool,
     sample_size: usize,
     intr_x: Vec3AF32,
@@ -994,8 +1003,16 @@ impl Problem for PnpProblem<'_> {
             && sample_all_positive_depths(&pose.rotation, &pose.translation, self.world, sample);
         if !passed {
             log::debug!("Cheirality check failed on fit {}", self.minimal_fits);
+            return false;
         }
-        passed
+        // EPnP's algebraic fit can have large reprojection errors even on
+        // its own sample. Use a loose bound to allow noise in minimal fits.
+        self.sample_reprojection_bound.is_none_or(|bound| {
+            sample.iter().all(|&idx| {
+                self.squared_error(pose, idx)
+                    .is_some_and(|err| f64::from(err) <= bound)
+            })
+        })
     }
 }
 
@@ -2363,6 +2380,7 @@ mod tests {
             distortion: None,
             base,
             minimal_epnp_params: EPnPParams::default(),
+            sample_reprojection_bound: None,
             is_ap3p,
             sample_size: if is_ap3p {
                 AP3P_SAMPLE_SIZE
@@ -2416,6 +2434,20 @@ mod tests {
             num_iterations: None,
             converged: None,
         }
+    }
+
+    #[test]
+    fn pinhole_epnp_model_check_rejects_large_sample_residuals() {
+        let (world, image) = refit_scene(&[]);
+        let k = k_default();
+        let mut problem = pnp_problem(&world, &image, &k, &PnPMethod::EPnPDefault);
+        let sample = [0, 1, 6, 20];
+        let inaccurate = shifted_pose_gt(0.02);
+        assert!(problem.check_model(&sample, &inaccurate));
+
+        problem.sample_reprojection_bound = Some(EPNP_SAMPLE_REPROJECTION_FACTOR.powi(2));
+        assert!(problem.check_model(&sample, &shifted_pose_gt(0.001)));
+        assert!(!problem.check_model(&sample, &inaccurate));
     }
 
     fn pnp_mask(problem: &PnpProblem<'_>, pose: &PnPResult) -> (Vec<bool>, usize) {
