@@ -4,7 +4,9 @@ use super::ap3p::solve_ap3p_multi_into;
 use super::ops::{intrinsics_as_vectors, project_sq_error, vec2_is_finite, vec3_is_finite};
 use super::refine::refine_pose_lm;
 use super::refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
-use super::reprojection::{f32_bound_at_most, score_pinhole, PinholePoints};
+use super::reprojection::{
+    f32_bound_at_most, has_simd_kernel, is_pinhole_inlier, score_pinhole, PinholePoints,
+};
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
 use crate::ransac::engine::{
@@ -514,9 +516,10 @@ fn solve_pnp_ransac_impl(
         i_min: Vec::with_capacity(sample_size),
         minimal_fits: 0,
         candidates: Vec::with_capacity(if is_ap3p { MAX_AP3P_SOLUTIONS } else { 1 }),
-        // Only the aarch64 NEON kernel reads the coordinate arrays; other targets
-        // score from `world` and `image` directly.
-        pinhole: (cfg!(target_arch = "aarch64") && distortion.is_none())
+        // Only the SIMD kernels (aarch64 NEON, x86_64 AVX2+FMA) read the
+        // coordinate arrays; without one, scoring from `world` and `image`
+        // directly is faster.
+        pinhole: (distortion.is_none() && has_simd_kernel())
             .then(|| PinholePoints::new(world, image)),
     };
 
@@ -759,7 +762,8 @@ struct PnpProblem<'a> {
     /// Its poses: up to four for AP3P, one for EPnP.
     candidates: Vec<PnPResult>,
     /// The correspondences as coordinate arrays for [`score_pinhole`], when
-    /// there is no distortion model.
+    /// there is no distortion model and a SIMD kernel runs
+    /// ([`has_simd_kernel`]).
     pinhole: Option<PinholePoints>,
 }
 
@@ -995,6 +999,44 @@ impl Problem for PnpProblem<'_> {
     }
 }
 
+impl PnpProblem<'_> {
+    /// Write into `mask` whether each correspondence is an inclusive inlier,
+    /// [`Self::squared_error`] `<= bound`, and return the inlier count. `bound`
+    /// is the squared threshold as [`f32_bound_at_most`] gives it, so the
+    /// decisions are those of the `f64` threshold. `mask` has one entry per
+    /// correspondence.
+    ///
+    /// Without distortion, this is [`is_pinhole_inlier`] over the zipped
+    /// slices, so the loop has no bounds checks and no distortion branch.
+    fn score_per_point(&self, pose: &PnPResult, bound: f32, mask: &mut [bool]) -> usize {
+        debug_assert!(mask.len() == self.world.len() && mask.len() == self.image.len());
+        let mut count = 0;
+        if self.distortion.is_none() {
+            for ((is_inlier, w), uv) in mask.iter_mut().zip(self.world).zip(self.image) {
+                *is_inlier = is_pinhole_inlier(
+                    w,
+                    uv,
+                    &pose.rotation,
+                    &pose.translation,
+                    &self.intr_x,
+                    &self.intr_y,
+                    bound,
+                );
+                count += *is_inlier as usize;
+            }
+        } else {
+            for (index, is_inlier) in mask.iter_mut().enumerate() {
+                // `squared_error` returns finite errors only.
+                *is_inlier = self
+                    .squared_error(pose, index)
+                    .is_some_and(|sq| sq <= bound);
+                count += *is_inlier as usize;
+            }
+        }
+        count
+    }
+}
+
 impl PointResidual for PnpProblem<'_> {
     #[inline]
     fn residual(&self, pose: &PnPResult, index: usize) -> f64 {
@@ -1068,16 +1110,7 @@ impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
                     &mut ws.mask,
                 )
             }
-            None => {
-                let mut count = 0;
-                for (index, is_inlier) in ws.mask.iter_mut().enumerate() {
-                    *is_inlier = problem
-                        .squared_error(pose, index)
-                        .is_some_and(|sq| sq.is_finite() && f64::from(sq) <= self.threshold_sq);
-                    count += *is_inlier as usize;
-                }
-                count
-            }
+            None => problem.score_per_point(pose, self.bound, &mut ws.mask),
         };
         Score {
             objective: InlierCount(count),
@@ -2390,6 +2423,57 @@ mod tests {
         let s = ReprojectionScorer::new(REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX)
             .score_full(problem, pose, &mut ws);
         (ws.mask, s.support)
+    }
+
+    /// Both routes of `ReprojectionScorer::score_full`, the coordinate arrays
+    /// (`pinhole: Some`) and the per-point loop (`pinhole: None`, taken when
+    /// no SIMD kernel runs), decide every point as `squared_error` does: at a
+    /// threshold equal to a point's own error and one float below it, and for
+    /// behind-camera and non-finite points.
+    #[test]
+    fn score_full_routes_decide_like_squared_error() {
+        let (mut world, mut image) = refit_scene(&[]);
+        // Sub-pixel offsets, so that the errors differ from point to point.
+        for (i, uv) in image.iter_mut().enumerate() {
+            uv.x += 0.37 * (i % 7) as f32 - 1.1;
+            uv.y -= 0.23 * (i % 5) as f32;
+        }
+        // Behind the camera (t.z = 1.5), then a non-finite world and image point.
+        world.push(Vec3AF32::new(0.0, 0.0, -2.0));
+        image.push(Vec2F32::new(640.0, 480.0));
+        world.push(Vec3AF32::new(f32::NAN, 0.0, 0.0));
+        image.push(Vec2F32::new(640.0, 480.0));
+        world.push(Vec3AF32::new(0.0, 0.0, 0.0));
+        image.push(Vec2F32::new(f32::INFINITY, 480.0));
+        let k = k_default();
+        let base = PnPMethod::EPnPDefault;
+        let arrays = pnp_problem(&world, &image, &k, &base);
+        let mut per_point = pnp_problem(&world, &image, &k, &base);
+        per_point.pinhole = None;
+        let pose = shifted_pose_gt(0.0);
+        let n = world.len();
+        assert!((n - 3..n).all(|i| arrays.squared_error(&pose, i).is_none()));
+
+        let mut thresholds = vec![0.0, 1.0, 1e6];
+        for i in 0..n - 3 {
+            let e = arrays.squared_error(&pose, i).expect("finite, in front");
+            thresholds.extend([f64::from(e), f64::from(e.next_down())]);
+        }
+        for thr in thresholds {
+            let expected: Vec<bool> = (0..n)
+                .map(|j| {
+                    arrays
+                        .squared_error(&pose, j)
+                        .is_some_and(|e| f64::from(e) <= thr)
+                })
+                .collect();
+            for (route, problem) in [("arrays", &arrays), ("per point", &per_point)] {
+                let mut ws = Workspace::new(vec![false; n]);
+                let s = ReprojectionScorer::new(thr).score_full(problem, &pose, &mut ws);
+                assert_eq!(ws.mask, expected, "{route}, threshold {thr}");
+                assert_eq!(s.support, expected.iter().filter(|&&b| b).count());
+            }
+        }
     }
 
     fn run_pnp_refit(
