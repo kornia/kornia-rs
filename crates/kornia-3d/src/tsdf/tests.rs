@@ -1775,6 +1775,40 @@ fn range_map_is_conservative(depth_min: f32) -> R {
         won[0] > 0 && won[1] > 0 && won[2] == 0 && seen > 0,
         "{won:?} {seen}"
     );
+    // Step caps that cut rays short take `ray_step`'s limit exit.
+    for cap in [1, 2, 5, 17] {
+        let rps = rps.map(|mut r| {
+            r.max_steps = cap;
+            r
+        });
+        raycast::raycast_views(
+            ps.size(),
+            &rps,
+            |v| views[v],
+            raycast::maps_out(&rp, &mut maps)?,
+        )?;
+        for (i, &z) in maps.depth().as_slice().iter().enumerate() {
+            let (px, py) = ((i % w) as u32, (i / w) as u32);
+            let t = tc::range_tile_index(px, py, tw);
+            let e = [maps.tiles[t], maps.tiles[t + 1]];
+            let mut best: Option<f32> = None;
+            for (v, rpv) in rps.iter().enumerate() {
+                let Some((z0, z1)) = tc::tile_span::<StdOps>(rpv, e) else {
+                    continue;
+                };
+                if let Some(h) = tc::raycast_pixel_span::<StdOps, _>(rpv, &views[v], px, py, z0, z1)
+                    && best.is_none_or(|b| h.z < b)
+                {
+                    best = Some(h.z);
+                }
+            }
+            assert_eq!(
+                z.to_bits(),
+                best.unwrap_or(0.0).to_bits(),
+                "cap {cap} ({px}, {py})"
+            );
+        }
+    }
     Ok(())
 }
 
