@@ -119,6 +119,7 @@ written as `f32`, colors as `u8`.
 ## 🧩 Modules
 
 *   **`io`**: Input/Output for 3D file formats.
+*   **`lidar`**: LiDAR sweeps with per-point time, deskew (generic and constant-velocity), multi-lidar merge, 2D `LaserScan`.
 *   **`linalg`**: Linear algebra utilities.
 *   **`mesh`**: Indexed triangle meshes (`mesh::TriangleMesh`), written as binary PLY by `io::ply::write_ply_mesh`.
 *   **`ops`**: Operations on 3D data processing.

@@ -43,7 +43,7 @@ fn scan_new_checks_lengths() {
 #[test]
 fn deskew_recovers_the_rigid_scan() {
     let delta = SE3F64::exp(v([1.2, -0.3, 0.1]), v([0.05, -0.02, 0.4]));
-    let pose_at = constant_velocity(&delta, 0.0, 0.1);
+    let pose_at = constant_velocity(delta, 0.0, 0.1);
     let world: Vec<[f64; 3]> = (0..500)
         .map(|i| {
             let a = i as f64 * 0.0126;
@@ -69,24 +69,38 @@ fn deskew_recovers_the_rigid_scan() {
                 [q.x, q.y, q.z]
             })
             .collect();
-        assert_pts(&scan.deskew(t_ref, &pose_at), &expected, 1e-9);
+        assert_pts(scan.deskew(t_ref, &pose_at).points(), &expected, 1e-9);
+        assert_eq!(scan.deskew(t_ref, &pose_at).times(), scan.times());
     }
     // A static sensor changes nothing.
-    assert_pts(&scan.deskew(0.05, |_| SE3F64::IDENTITY), scan.points(), 0.0);
+    assert_pts(
+        scan.deskew(0.05, |_| SE3F64::IDENTITY).points(),
+        scan.points(),
+        0.0,
+    );
 }
 
 #[test]
 fn constant_velocity_endpoints() {
     let delta = SE3F64::exp(v([0.4, 0.1, -0.2]), v([0.1, 0.2, -0.3]));
-    let f = constant_velocity(&delta, 2.0, 2.5);
+    let f = constant_velocity(delta, 2.0, 2.5);
     let m0 = f(2.0).matrix().to_cols_array();
     let m1 = f(2.5).matrix().to_cols_array();
     let id = SE3F64::IDENTITY.matrix().to_cols_array();
     let d = delta.matrix().to_cols_array();
+    // The midpoint composed with itself is `delta` (on the geodesic).
+    let mid = f(2.25);
+    let m2 = (mid * mid).matrix().to_cols_array();
     for k in 0..16 {
         assert!((m0[k] - id[k]).abs() < 1e-12);
         assert!((m1[k] - d[k]).abs() < 1e-12);
+        assert!((m2[k] - d[k]).abs() < 1e-12);
     }
+    // No time span: no motion.
+    let still = constant_velocity(delta, 1.0, 1.0)(7.0)
+        .matrix()
+        .to_cols_array();
+    assert_eq!(still, id);
 }
 
 #[test]
@@ -114,6 +128,21 @@ fn merge_maps_each_sensor_and_keeps_times() {
 
     let no_i = Scan::new(vec![[0.0; 3]], vec![0.0], None).unwrap();
     assert_eq!(Scan::merge(&[(&a, ta), (&no_i, ta)]).intensities(), None);
+    // An empty scan without intensities does not drop the others'.
+    let empty = Scan::default();
+    assert_eq!(
+        Scan::merge(&[(&a, ta), (&empty, ta)]).intensities(),
+        Some(&[5.0][..])
+    );
+    assert_eq!(Scan::merge(&[]), Scan::default());
+}
+
+#[test]
+fn scan_new_rejects_non_finite_times() {
+    assert_eq!(
+        Scan::new(vec![[0.0; 3]; 3], vec![0.0, f64::NAN, 1.0], None),
+        Err(LidarError::NonFiniteTime { index: 1 })
+    );
 }
 
 fn laser(ranges: Vec<f32>, intensities: Vec<f32>) -> LaserScan {
@@ -172,7 +201,8 @@ fn planar_deskew_stays_planar() {
     let s = laser(vec![5.0; 360], vec![]).to_scan().unwrap();
     let delta = SE3F64::exp(v([0.3, 0.1, 0.0]), v([0.0, 0.0, 0.5]));
     let (t0, t1) = s.time_span().unwrap();
-    let out = s.deskew(t1, constant_velocity(&delta, t0, t1));
+    let out = s.deskew(t1, constant_velocity(delta, t0, t1));
+    let out = out.points();
     assert!(out.iter().all(|p| p[2].abs() < 1e-12));
     assert!(out
         .iter()
@@ -180,8 +210,8 @@ fn planar_deskew_stays_planar() {
         .any(|(p, q)| (p[0] - q[0]).abs() > 1e-3));
 }
 
-/// The closed form equals the generic deskew with [`constant_velocity`],
-/// and crops on the deskewed range.
+/// The closed form equals the generic deskew with [`constant_velocity`] for
+/// any reference time, crops on the deskewed range and keeps attributes.
 #[test]
 fn constant_velocity_closed_form_matches_generic() {
     let pts: Vec<[f64; 3]> = (0..2000)
@@ -194,30 +224,51 @@ fn constant_velocity_closed_form_matches_generic() {
             ]
         })
         .collect();
-    let times: Vec<f64> = (0..pts.len())
-        .map(|i| 0.3 + 0.1 * i as f64 / 1999.0)
-        .collect();
-    let scan = Scan::new(pts, times, None).unwrap();
+    let n = pts.len();
+    let times: Vec<f64> = (0..n).map(|i| 0.3 + 0.1 * i as f64 / 1999.0).collect();
+    let intens: Vec<f32> = (0..n).map(|i| i as f32).collect();
+    let scan = Scan::new(pts, times, Some(intens)).unwrap();
     let (t0, t1) = scan.time_span().unwrap();
     for (u, w) in [
         ([1.2, -0.3, 0.1], [0.05, -0.02, 0.4]),
         ([0.8, 0.0, 0.0], [0.0; 3]),
         ([0.0; 3], [1e-6, 0.0, 2e-6]),
+        ([0.3, 0.1, 0.0], [0.0, 0.0, 2.5]),
     ] {
         let delta = SE3F64::exp(v(u), v(w));
-        let generic = scan.deskew(t1, constant_velocity(&delta, t0, t1));
-        let closed = scan.deskew_constant_velocity(&delta, t0, t1, t1, 0.0, f64::INFINITY);
-        assert_pts(&closed, &generic, 1e-12);
-        let cropped = scan.deskew_constant_velocity(&delta, t0, t1, t1, 4.0, 15.0);
-        let want: Vec<[f64; 3]> = generic
-            .into_iter()
-            .filter(|p| {
-                let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-                r > 4.0 && r < 15.0
-            })
-            .collect();
-        assert!(!want.is_empty() && want.len() < scan.len());
-        assert_pts(&cropped, &want, 1e-12);
+        for t_ref in [t0, 0.5 * (t0 + t1), t1, t1 + 0.07] {
+            let generic = scan.deskew(t_ref, constant_velocity(delta, t0, t1));
+            let closed = scan.deskew_constant_velocity(delta, t1 - t0, t_ref, 0.0..=f64::INFINITY);
+            assert_pts(closed.points(), generic.points(), 1e-12);
+            assert_eq!(closed.times(), scan.times());
+            let cropped = scan.deskew_constant_velocity(delta, t1 - t0, t_ref, 4.0..=15.0);
+            let keep: Vec<usize> = (0..n)
+                .filter(|&i| {
+                    let p = generic.points()[i];
+                    let r2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+                    (16.0..=225.0).contains(&r2)
+                })
+                .collect();
+            assert!(!keep.is_empty() && keep.len() < n);
+            let want: Vec<[f64; 3]> = keep.iter().map(|&i| generic.points()[i]).collect();
+            assert_pts(cropped.points(), &want, 1e-12);
+            let want_t: Vec<f64> = keep.iter().map(|&i| scan.times()[i]).collect();
+            assert_eq!(cropped.times(), &want_t[..]);
+            let want_i: Vec<f32> = keep.iter().map(|&i| i as f32).collect();
+            assert_eq!(cropped.intensities(), Some(&want_i[..]));
+        }
+    }
+}
+
+/// No sweep duration (e.g. a laser scan with `time_increment = 0`): no motion,
+/// not NaN or an empty scan. A negative `min_range` means no minimum.
+#[test]
+fn closed_form_without_duration_is_identity() {
+    let scan = Scan::new(vec![[1.0, 2.0, 3.0], [0.1, 0.0, 0.0]], vec![0.0, 0.0], None).unwrap();
+    let delta = SE3F64::exp(v([1.0, 0.0, 0.0]), v([0.0, 0.0, 0.3]));
+    for d in [0.0, -1.0, f64::NAN] {
+        let out = scan.deskew_constant_velocity(delta, d, 0.0, -1.0..=100.0);
+        assert_eq!(out.points(), scan.points());
     }
 }
 
@@ -232,7 +283,9 @@ fn series_matches_closed_form() {
             assert!((b - (1.0 - c) / th2).abs() < 1e-12, "{th}");
             assert!((cc - (th - s) / (th2 * th)).abs() < 1e-9, "{th}");
         } else {
-            assert!((b - 0.5).abs() < 1e-6 && (cc - 1.0 / 6.0).abs() < 1e-6);
+            let t4 = th2 * th2;
+            assert!((b - (0.5 - th2 / 24.0 + t4 / 720.0)).abs() < 1e-15);
+            assert!((cc - (1.0 / 6.0 - th2 / 120.0 + t4 / 5040.0)).abs() < 1e-15);
         }
     }
 }

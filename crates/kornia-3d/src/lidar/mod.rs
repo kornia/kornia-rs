@@ -5,14 +5,24 @@
 //! lidar through [`LaserScan::to_scan`] (points at `z = 0`). Registration and
 //! maps then treat both the same way.
 
+use std::ops::RangeInclusive;
+
 use kornia_algebra::{Vec3F64, SE3F64};
 use rayon::prelude::*;
+
+use crate::pointcloud::PointCloud;
 
 #[cfg(test)]
 mod tests;
 
+/// Below this `θ²` the deskew uses the series of its coefficients.
+const SERIES_THETA2: f64 = 1.0 / 16.0;
+/// Points per parallel task.
+const PAR_CHUNK: usize = 4096;
+
 /// Errors of scan construction.
-#[derive(Debug, thiserror::Error, PartialEq)]
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LidarError {
     /// A per-point attribute does not have one value per point.
     #[error("{name} has {got} values for {expected} points")]
@@ -24,12 +34,20 @@ pub enum LidarError {
         /// Number of values given.
         got: usize,
     },
+    /// A point time is NaN or infinite.
+    #[error("time of point {index} is not finite")]
+    NonFiniteTime {
+        /// Index of the first such point.
+        index: usize,
+    },
 }
 
-/// One lidar sweep in the sensor frame.
+/// One lidar sweep: points with a capture time each.
 ///
-/// `times[i]` is the capture time of `points[i]` in seconds, relative to any
-/// fixed reference the caller picks (usually the sweep start).
+/// Points are in the sensor frame unless the scan came from
+/// [`Scan::transformed`] or [`Scan::merge`]. `times[i]` is the capture time of
+/// `points[i]` in seconds, relative to any fixed reference the caller picks
+/// (usually the sweep start).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Scan {
     points: Vec<[f64; 3]>,
@@ -43,7 +61,8 @@ impl Scan {
     /// # Errors
     ///
     /// [`LidarError::LengthMismatch`] if `times` or `intensities` does not
-    /// have one value per point.
+    /// have one value per point; [`LidarError::NonFiniteTime`] for a NaN or
+    /// infinite time.
     pub fn new(
         points: Vec<[f64; 3]>,
         times: Vec<f64>,
@@ -64,6 +83,9 @@ impl Scan {
         if let Some(i) = &intensities {
             check("intensities", i.len())?;
         }
+        if let Some(index) = times.iter().position(|t| !t.is_finite()) {
+            return Err(LidarError::NonFiniteTime { index });
+        }
         Ok(Self {
             points,
             times,
@@ -81,7 +103,7 @@ impl Scan {
         self.points.is_empty()
     }
 
-    /// The points, sensor frame.
+    /// The points.
     pub fn points(&self) -> &[[f64; 3]] {
         &self.points
     }
@@ -103,61 +125,99 @@ impl Scan {
         Some(it.fold((first, first), |(lo, hi), t| (lo.min(t), hi.max(t))))
     }
 
-    /// The points moved to the pose at `t_ref`: point `i` becomes
+    /// The points as a [`PointCloud`] (no colours or normals), for the
+    /// voxel and filter ops.
+    pub fn to_pointcloud(&self) -> PointCloud {
+        PointCloud::new(self.points.clone(), None, None)
+    }
+
+    /// The scan moved to the pose at `t_ref`: point `i` becomes
     /// `pose_at(t_ref)⁻¹ · pose_at(times[i]) · points[i]`, i.e. where the
     /// sensor would have seen it had the whole sweep been taken at `t_ref`.
+    /// Times and intensities are kept.
     ///
     /// `pose_at` maps a time to the sensor pose in any fixed frame (from IMU
-    /// or wheel odometry, or [`constant_velocity`]). It is called once per
-    /// point, in parallel.
-    pub fn deskew<F>(&self, t_ref: f64, pose_at: F) -> Vec<[f64; 3]>
+    /// or wheel odometry, or [`constant_velocity`]). It is called once for
+    /// `t_ref` and once per point, in parallel.
+    pub fn deskew<F>(&self, t_ref: f64, pose_at: F) -> Self
     where
         F: Fn(f64) -> SE3F64 + Sync,
     {
         let ref_inv = pose_at(t_ref).inverse();
-        self.points
+        let points = self
+            .points
             .par_iter()
             .zip(self.times.par_iter())
-            .with_min_len(1024)
+            .with_min_len(PAR_CHUNK)
             .map(|(p, &t)| {
                 let q = (ref_inv * pose_at(t)) * Vec3F64::from_array(*p);
                 [q.x, q.y, q.z]
             })
-            .collect()
+            .collect();
+        Self {
+            points,
+            times: self.times.clone(),
+            intensities: self.intensities.clone(),
+        }
     }
 
-    /// [`Self::deskew`] with [`constant_velocity`]`(delta, t0, t1)` (`t0 != t1`),
-    /// in closed form, fused with a range crop: a point is kept when its
-    /// deskewed range `r` has `min_range < r < max_range`, input order kept.
-    /// No pose exponential per point: the SE(3) exponential is applied to the
-    /// point directly, with a series for its coefficients at small angles.
+    /// [`Self::deskew`] for a constant twist, fused with a range crop: the
+    /// sensor moves by `delta` (pose at the end of a span of `duration`
+    /// seconds in the frame of its start, as [`constant_velocity`]), and
+    /// a point is kept when its deskewed range is in `range`. Kept points
+    /// keep their times and intensities, in input order.
+    ///
+    /// Closed form: the SE(3) exponential of `τ · Log(delta)` is applied to
+    /// each point directly (a series for its coefficients at small angles),
+    /// with no pose built per point. A `duration` that is not finite and
+    /// positive means no motion (a scan without per-beam times).
+    ///
+    /// ```
+    /// use kornia_3d::lidar::Scan;
+    /// use kornia_algebra::{Vec3F64, SE3F64};
+    ///
+    /// let scan = Scan::new(vec![[2.0, 0.0, 0.0], [0.0, 3.0, 0.0]], vec![0.0, 0.1], None)?;
+    /// // 1 m forward over the 0.1 s sweep; deskew to the sweep end.
+    /// let delta = SE3F64::exp(Vec3F64::new(1.0, 0.0, 0.0), Vec3F64::ZERO);
+    /// let out = scan.deskew_constant_velocity(delta, 0.1, 0.1, 0.5..=100.0);
+    /// // The first point was seen 1 m earlier: it is now 1 m closer.
+    /// assert!((out.points()[0][0] - 1.0).abs() < 1e-12);
+    /// assert_eq!(out.points()[1], [0.0, 3.0, 0.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn deskew_constant_velocity(
         &self,
-        delta: &SE3F64,
-        t0: f64,
-        t1: f64,
+        delta: SE3F64,
+        duration: f64,
         t_ref: f64,
-        min_range: f64,
-        max_range: f64,
-    ) -> Vec<[f64; 3]> {
+        range: RangeInclusive<f64>,
+    ) -> Self {
         let (u, w) = delta.log();
-        let inv_dt = 1.0 / (t1 - t0);
-        let (lo2, hi2) = (min_range * min_range, max_range * max_range);
-        const CHUNK: usize = 8192;
-        let parts: Vec<Vec<[f64; 3]>> = self
-            .points
-            .par_chunks(CHUNK)
-            .zip(self.times.par_chunks(CHUNK))
-            .map(|(ps, ts)| {
-                let mut out = Vec::with_capacity(ps.len());
-                for (p, &t) in ps.iter().zip(ts) {
-                    // exp(tau * [u; w]) applied to p, tau = (t - t_ref) / (t1 - t0).
-                    let tau = (t - t_ref) * inv_dt;
+        let inv_dt = if duration.is_finite() && duration > 0.0 {
+            1.0 / duration
+        } else {
+            0.0
+        };
+        let lo = range.start().max(0.0);
+        let (lo2, hi2) = (lo * lo, range.end() * range.end());
+        let with_i = self.intensities.is_some();
+        let n = self.len();
+        let parts: Vec<(Vec<[f64; 3]>, Vec<usize>)> = (0..n)
+            .into_par_iter()
+            .step_by(PAR_CHUNK)
+            .map(|start| {
+                let end = (start + PAR_CHUNK).min(n);
+                let mut pts = Vec::with_capacity(end - start);
+                let mut kept = Vec::with_capacity(end - start);
+                for i in start..end {
+                    let p = &self.points[i];
+                    // exp(tau * [u; w]) applied to p.
+                    let tau = (self.times[i] - t_ref) * inv_dt;
                     let (wx, wy, wz) = (w.x * tau, w.y * tau, w.z * tau);
-                    let (ux, uy, uz) = (u.x * tau, u.y * tau, u.z * tau);
+                    let uu = [u.x * tau, u.y * tau, u.z * tau];
                     let th2 = wx * wx + wy * wy + wz * wz;
                     // a = sin θ / θ, b = (1 − cos θ) / θ², c = (θ − sin θ) / θ³.
-                    let (a, b, c) = if th2 < 0.0625 {
+                    let (a, b, c) = if th2 < SERIES_THETA2 {
                         series_abc(th2)
                     } else {
                         let th = th2.sqrt();
@@ -174,60 +234,81 @@ impl Scan {
                     // R p = p + a (w × p) + b w × (w × p); V u = u + b (w × u) + c w × (w × u).
                     let wp = cross(*p);
                     let wwp = cross(wp);
-                    let uu = [ux, uy, uz];
                     let wu = cross(uu);
                     let wwu = cross(wu);
-                    let q = [
-                        p[0] + a * wp[0] + b * wwp[0] + uu[0] + b * wu[0] + c * wwu[0],
-                        p[1] + a * wp[1] + b * wwp[1] + uu[1] + b * wu[1] + c * wwu[1],
-                        p[2] + a * wp[2] + b * wwp[2] + uu[2] + b * wu[2] + c * wwu[2],
-                    ];
+                    let q: [f64; 3] = std::array::from_fn(|k| {
+                        p[k] + a * wp[k] + b * wwp[k] + uu[k] + b * wu[k] + c * wwu[k]
+                    });
                     let r2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
-                    if r2 > lo2 && r2 < hi2 {
-                        out.push(q);
+                    if r2 >= lo2 && r2 <= hi2 {
+                        pts.push(q);
+                        kept.push(i);
                     }
                 }
-                out
+                (pts, kept)
             })
             .collect();
-        parts.concat()
+        let total = parts.iter().map(|(p, _)| p.len()).sum();
+        let mut out = Self {
+            points: Vec::with_capacity(total),
+            times: Vec::with_capacity(total),
+            intensities: with_i.then(|| Vec::with_capacity(total)),
+        };
+        for (pts, kept) in parts {
+            out.points.extend_from_slice(&pts);
+            out.times.extend(kept.iter().map(|&i| self.times[i]));
+            if let (Some(dst), Some(src)) = (&mut out.intensities, &self.intensities) {
+                dst.extend(kept.iter().map(|&i| src[i]));
+            }
+        }
+        out
     }
 
     /// This scan expressed in another frame: points mapped by `base_t_sensor`,
     /// times and intensities kept.
-    pub fn transformed(&self, base_t_sensor: &SE3F64) -> Self {
-        let points = self
-            .points
-            .par_iter()
-            .with_min_len(4096)
-            .map(|p| {
-                let q = *base_t_sensor * Vec3F64::from_array(*p);
-                [q.x, q.y, q.z]
-            })
-            .collect();
+    pub fn transformed(&self, base_t_sensor: SE3F64) -> Self {
         Self {
-            points,
+            points: transform(&self.points, base_t_sensor),
             times: self.times.clone(),
             intensities: self.intensities.clone(),
         }
     }
 
     /// Several sensors' scans in one frame: each scan is mapped by its
-    /// `base_t_sensor` extrinsic and appended in order. Intensities are kept
-    /// only if every scan has them. All times must share one clock.
+    /// `base_t_sensor` extrinsic and appended in order. All times must share
+    /// one clock. Intensities are kept when every non-empty scan has them.
+    ///
+    /// ```
+    /// use kornia_3d::lidar::Scan;
+    /// use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
+    ///
+    /// let front = Scan::new(vec![[1.0, 0.0, 0.0]], vec![0.0], None)?;
+    /// let rear = Scan::new(vec![[1.0, 0.0, 0.0]], vec![0.05], None)?;
+    /// let yaw_pi = SO3F64::exp(Vec3F64::new(0.0, 0.0, std::f64::consts::PI));
+    /// let both = Scan::merge(&[
+    ///     (&front, SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(0.5, 0.0, 0.0))),
+    ///     (&rear, SE3F64::new(yaw_pi, Vec3F64::new(-0.5, 0.0, 0.0))),
+    /// ]);
+    /// assert_eq!(both.len(), 2);
+    /// assert!((both.points()[1][0] + 1.5).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn merge(scans: &[(&Scan, SE3F64)]) -> Self {
         let n = scans.iter().map(|(s, _)| s.len()).sum();
-        let keep_i = scans.iter().all(|(s, _)| s.intensities.is_some());
+        let keep_i = n > 0
+            && scans
+                .iter()
+                .all(|(s, _)| s.is_empty() || s.intensities.is_some());
         let mut out = Self {
             points: Vec::with_capacity(n),
             times: Vec::with_capacity(n),
             intensities: keep_i.then(|| Vec::with_capacity(n)),
         };
         for (scan, base_t_sensor) in scans {
-            let moved = scan.transformed(base_t_sensor);
-            out.points.extend_from_slice(&moved.points);
-            out.times.extend_from_slice(&moved.times);
-            if let (Some(dst), Some(src)) = (&mut out.intensities, &moved.intensities) {
+            out.points
+                .extend_from_slice(&transform(&scan.points, *base_t_sensor));
+            out.times.extend_from_slice(&scan.times);
+            if let (Some(dst), Some(src)) = (&mut out.intensities, &scan.intensities) {
                 dst.extend_from_slice(src);
             }
         }
@@ -235,25 +316,42 @@ impl Scan {
     }
 }
 
+/// `pose · p` for every point.
+fn transform(points: &[[f64; 3]], pose: SE3F64) -> Vec<[f64; 3]> {
+    points
+        .par_iter()
+        .with_min_len(PAR_CHUNK)
+        .map(|p| (pose * Vec3F64::from_array(*p)).to_array())
+        .collect()
+}
+
 /// Pose at time `t` for a constant twist that moves the sensor from the
-/// identity at `t0` to `delta` at `t1` (`t0 != t1`): `Exp(s · Log(delta))`
-/// with `s = (t − t0) / (t1 − t0)`. The usual deskew model when no IMU is
-/// available: `delta` is the previous sweep's motion.
-pub fn constant_velocity(delta: &SE3F64, t0: f64, t1: f64) -> impl Fn(f64) -> SE3F64 + Sync {
+/// identity at `t0` to `delta` at `t1`: `Exp(s · Log(delta))` with
+/// `s = (t − t0) / (t1 − t0)`. `delta` is the pose at `t1` in the frame of
+/// the pose at `t0` (`pose(t0)⁻¹ · pose(t1)`); with no IMU the usual choice
+/// is the previous sweep's motion. If `t1 == t0` there is no motion
+/// (`s = 0`).
+pub fn constant_velocity(delta: SE3F64, t0: f64, t1: f64) -> impl Fn(f64) -> SE3F64 + Sync {
     let (upsilon, omega) = delta.log();
-    let inv_dt = 1.0 / (t1 - t0);
+    let dt = t1 - t0;
+    let inv_dt = if dt.is_finite() && dt != 0.0 {
+        1.0 / dt
+    } else {
+        0.0
+    };
     move |t| {
         let s = (t - t0) * inv_dt;
         SE3F64::exp(upsilon * s, omega * s)
     }
 }
 
-/// A planar laser scan, ROS `sensor_msgs/LaserScan` layout.
+/// A planar laser scan: the fields of ROS `sensor_msgs/LaserScan` that
+/// geometry needs (no ROS types).
 ///
 /// Beam `i` points at `angle_min + i · angle_increment` (counter-clockwise
 /// from +x, in the sensor's xy plane) and is taken at `i · time_increment`
 /// seconds after the scan start.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LaserScan {
     /// Angle of the first beam, radians.
     pub angle_min: f32,
@@ -277,10 +375,30 @@ impl LaserScan {
     /// A beam is valid when its range is finite and in
     /// `[range_min, range_max]`.
     ///
+    /// ```
+    /// use kornia_3d::lidar::LaserScan;
+    ///
+    /// let laser = LaserScan {
+    ///     angle_min: 0.0,
+    ///     angle_increment: std::f32::consts::FRAC_PI_2,
+    ///     time_increment: 0.001,
+    ///     range_min: 0.1,
+    ///     range_max: 10.0,
+    ///     ranges: vec![1.0, f32::NAN, 2.0],
+    ///     intensities: vec![],
+    /// };
+    /// let scan = laser.to_scan()?;
+    /// assert_eq!(scan.len(), 2); // the NaN beam is dropped
+    /// assert!((scan.points()[1][0] + 2.0).abs() < 1e-6); // beam 2 at 180°
+    /// assert_eq!(scan.times()[1], 2.0 * 0.001f32 as f64);
+    /// # Ok::<(), kornia_3d::lidar::LidarError>(())
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`LidarError::LengthMismatch`] if `intensities` is neither empty nor
-    /// one per beam.
+    /// one per beam; [`LidarError::NonFiniteTime`] if `time_increment` is
+    /// not finite.
     pub fn to_scan(&self) -> Result<Scan, LidarError> {
         let n = self.ranges.len();
         let with_i = !self.intensities.is_empty();
@@ -290,6 +408,9 @@ impl LaserScan {
                 expected: n,
                 got: self.intensities.len(),
             });
+        }
+        if !self.time_increment.is_finite() && n > 0 {
+            return Err(LidarError::NonFiniteTime { index: 0 });
         }
         let mut points = Vec::with_capacity(n);
         let mut times = Vec::with_capacity(n);
