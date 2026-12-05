@@ -2,7 +2,8 @@
 
 use kornia_oxide_kernels::tsdf_core as tc;
 
-use super::VoxelError;
+use super::{VoxelError, VoxelLayout};
+use crate::pointcloud::dist2;
 
 /// Largest per-voxel cap of [`VoxelPointMap`]: every voxel preallocates its
 /// cap, 24 B a point, so this bounds a voxel at 1.5 MB.
@@ -63,6 +64,7 @@ const SHIFTS: [[i32; 3]; 27] = {
 /// ```
 #[derive(Debug, Clone)]
 pub struct VoxelPointMap {
+    layout: VoxelLayout,
     voxel_size: f64,
     max_points: usize,
     min_dist2: f64,
@@ -102,6 +104,7 @@ impl VoxelPointMap {
             });
         }
         Ok(Self {
+            layout: VoxelLayout::new(voxel_size, [0.0; 3])?,
             voxel_size,
             max_points,
             min_dist2: voxel_size * voxel_size / max_points as f64,
@@ -117,7 +120,7 @@ impl VoxelPointMap {
         })
     }
 
-    /// Voxel side, metres.
+    /// Voxel side, in the units of the points.
     pub fn voxel_size(&self) -> f64 {
         self.voxel_size
     }
@@ -148,17 +151,13 @@ impl VoxelPointMap {
         out
     }
 
+    /// The module's key rule (`VoxelLayout::key_from_point`), limited to
+    /// the hash's key range.
     #[inline(always)]
     fn voxel_of(&self, p: &[f64; 3]) -> Option<[i32; 3]> {
-        let mut v = [0i32; 3];
-        for k in 0..3 {
-            let f = (p[k] / self.voxel_size).floor();
-            if !(f >= -(tc::KEY_BIAS as f64) && f < tc::KEY_BIAS as f64) {
-                return None;
-            }
-            v[k] = f as i32;
-        }
-        Some(v)
+        let v = self.layout.key_from_point(p)?;
+        let ok = |k: i32| (-tc::KEY_BIAS..tc::KEY_BIAS).contains(&k);
+        (ok(v[0]) && ok(v[1]) && ok(v[2])).then_some(v)
     }
 
     #[inline(always)]
@@ -220,8 +219,9 @@ impl VoxelPointMap {
 
     /// Adds points (map frame) in order, as KISS-ICP's `AddPoints`: a point
     /// goes to its voxel unless the voxel is full or holds a point closer
-    /// than `sqrt(voxel_size² / max_points)`. Points outside the key range or
-    /// not finite are skipped.
+    /// than `sqrt(voxel_size² / max_points)` (compared squared, so a point a few
+    /// ulps from that radius may go the other way than in KISS-ICP). Points
+    /// outside the key range or not finite are skipped.
     pub fn add_points(&mut self, points: &[[f64; 3]]) {
         let m = self.max_points;
         for p in points {
@@ -266,20 +266,23 @@ impl VoxelPointMap {
             if 2 * (self.len + 1) > self.keys.len() {
                 self.grow();
             }
-            tc::hash_insert(
+            let inserted = tc::hash_insert(
                 &mut self.keys,
                 &mut self.vals,
                 self.log2_cap,
                 key,
                 id as u32,
             );
+            // The load stays at most 1/2, so a free slot always exists.
+            debug_assert!(inserted);
             self.len += 1;
         }
     }
 
     /// Drops every voxel whose first point is `max_distance` or more from
     /// `origin`, as KISS-ICP's `RemovePointsFarFromLocation` (so a NaN
-    /// argument drops nothing). Freed slabs are reused by later voxels.
+    /// argument drops nothing; a negative one acts as its magnitude). Freed
+    /// slabs are reused by later voxels.
     pub fn remove_far(&mut self, origin: &[f64; 3], max_distance: f64) {
         let max2 = max_distance * max_distance;
         for id in 0..self.voxel_keys.len() {
@@ -295,7 +298,8 @@ impl VoxelPointMap {
     /// The stored point closest to `query` among the 27 voxels around it
     /// (KISS-ICP's neighbourhood), if one is closer than `max_distance`, with
     /// its squared distance. Ties keep the first point met, centre voxel
-    /// first. `None` for a query outside the key range or not finite.
+    /// first. `None` for a query outside the key range or not finite; a
+    /// negative `max_distance` acts as its magnitude.
     ///
     /// Voxels whose box is already farther than the best point so far are
     /// skipped, so a small `max_distance` makes the query cheaper.
@@ -340,12 +344,6 @@ impl VoxelPointMap {
     }
 }
 
-#[inline(always)]
-fn dist2(a: &[f64; 3], b: &[f64; 3]) -> f64 {
-    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +355,14 @@ mod tests {
             s ^= s << 17;
             (s >> 11) as f64 / (1u64 << 53) as f64
         }
+    }
+
+    fn sq(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+        (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+    }
+
+    fn norm(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+        sq(a, b).sqrt()
     }
 
     /// KISS-ICP's `VoxelHashMap`, written independently: `floor(p / s)`
@@ -380,11 +386,7 @@ mod tests {
                 let k = Self::key(p, s);
                 match self.voxels.iter_mut().find(|(vk, _)| *vk == k) {
                     Some((_, v)) => {
-                        let near = v.iter().any(|q| {
-                            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2))
-                                .sqrt()
-                                < res
-                        });
+                        let near = v.iter().any(|q| norm(p, q) < res);
                         if v.len() < cap && !near {
                             v.push(*p);
                         }
@@ -394,7 +396,7 @@ mod tests {
             }
         }
         fn remove_far(&mut self, o: &[f64; 3], max: f64) {
-            self.voxels.retain(|(_, v)| dist2(&v[0], o) < max * max);
+            self.voxels.retain(|(_, v)| sq(&v[0], o) < max * max);
         }
         fn points(&self) -> Vec<[f64; 3]> {
             self.voxels.iter().flat_map(|(_, v)| v.clone()).collect()
@@ -405,7 +407,7 @@ mod tests {
             for (k, v) in &self.voxels {
                 if (0..3).all(|a| (k[a] - c[a]).abs() <= 1) {
                     for p in v {
-                        let d2 = dist2(p, q);
+                        let d2 = sq(p, q);
                         if d2 < max * max && best.is_none_or(|b| d2 < b) {
                             best = Some(d2);
                         }
@@ -459,10 +461,19 @@ mod tests {
         map.add_points(&[[0.1 + 0.5001, 0.1, 0.1]]); // just beyond: kept
         assert_eq!(map.num_points(), 2);
         map.add_points(&[[0.1, 0.7, 0.1], [0.1, 0.1, 0.7], [0.7, 0.7, 0.7]]);
-        assert_eq!(map.num_points(), 4); // the cap drops the 5th
-                                         // NaN and out-of-range points are skipped.
+        // The cap drops the 5th.
+        assert_eq!(map.num_points(), 4);
+        // NaN and out-of-range points are skipped.
         map.add_points(&[[f64::NAN, 0.0, 0.0], [1e300, 0.0, 0.0]]);
         assert_eq!((map.num_points(), map.num_voxels()), (4, 1));
+    }
+
+    /// A point exactly at the resolution is kept (KISS: `norm < res`).
+    #[test]
+    fn spacing_exactly_at_resolution_is_kept() {
+        let mut map = VoxelPointMap::new(1.0, 4).unwrap();
+        map.add_points(&[[0.25, 0.25, 0.25], [0.75, 0.25, 0.25]]);
+        assert_eq!(map.num_points(), 2);
     }
 
     /// Keys divide, as KISS-ICP: 0.3 with 0.1 m voxels is voxel 2
