@@ -10,8 +10,8 @@
 //! The [`FindContoursExecutor`] reuses internal buffers across multiple calls,
 //! making it suitable for processing video streams with minimal allocation overhead.
 
+use crate::parallel::prelude::*;
 use kornia_image::Image;
-use rayon::prelude::*;
 use std::ops::Range;
 
 // `trace_border` uses its 8-direction encoding inline; no module-level tables needed.

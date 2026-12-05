@@ -290,6 +290,7 @@ mod tests {
     /// threaded factor. faer may keep a 150×150 factor on one thread below its
     /// parallel cutover; then this pins only that the threaded entry point does
     /// not change the bits.
+    #[cfg(feature = "rayon")]
     #[test]
     fn sequential_and_threaded_factor_to_the_same_bits() {
         let a = spd();

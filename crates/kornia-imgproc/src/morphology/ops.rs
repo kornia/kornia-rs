@@ -1,7 +1,7 @@
 use super::kernels::Kernel;
 use crate::padding::{spatial_padding, Padding2D, PaddingMode};
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError, ImageSize};
-use rayon::prelude::*;
 
 /// Dilate an image using a [`Kernel`].
 ///

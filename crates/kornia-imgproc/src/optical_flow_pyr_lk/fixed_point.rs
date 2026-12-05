@@ -8,9 +8,9 @@
 //! window leaves the image, as `cv::calcOpticalFlowPyrLK` does.
 
 use super::{PyrLKParams, PyrLKResult, TermCriteria, PYR_LK_MAX_LEVEL};
+use crate::parallel::prelude::*;
 use crate::pyramid::{pyrdown_c1_u8_strided, reflect_101};
 use kornia_image::{Image, ImageSize};
-use rayon::prelude::*;
 use thiserror::Error;
 
 /// Fractional bits of the bilinear weights.

@@ -240,7 +240,8 @@ pub(crate) fn raycast_views<'v>(
     view: impl Fn(usize) -> VolumeRef<'v> + Sync,
     out: RayOut<'_>,
 ) -> Result<(), TsdfError> {
-    let par = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1;
+    let par = crate::parallel::current_thread_index().is_some()
+        && crate::parallel::current_num_threads() > 1;
     if par {
         check_pool_fp_env()?;
     }
@@ -307,7 +308,7 @@ fn ray_rows<'v>(
     if h > grain {
         let m = h / 2;
         let (a, b) = out.split_at(m * w);
-        rayon::join(
+        crate::parallel::join(
             || ray_rows(w, y0, m, grain, rps, tiles, view, a),
             || ray_rows(w, y0 + m, h - m, grain, rps, tiles, view, b),
         );

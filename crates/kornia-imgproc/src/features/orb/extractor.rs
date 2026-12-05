@@ -1,5 +1,5 @@
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError, ImageSize};
-use rayon::prelude::*;
 
 use crate::{
     features::{FastDetector, HarrisResponse},
@@ -678,7 +678,7 @@ impl OrbDetector {
 
         let mut build_err: Option<ImageError> = None;
 
-        rayon::scope(|s| {
+        crate::parallel::scope(|s| {
             // Kick level-0 process immediately — its detect is the heaviest
             // single task and can run in parallel with reduce(1..n).
             let arc0 = pyramid_arcs[0].clone();

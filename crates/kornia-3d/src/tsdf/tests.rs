@@ -24,6 +24,8 @@ mod pin_core;
 mod pin_integrate;
 mod pin_ray_mesh;
 mod pin_submap;
+// Asserts the touch pass runs on more than one worker.
+#[cfg(feature = "rayon")]
 mod touch_par;
 
 const VOXEL: f32 = 0.02;

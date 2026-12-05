@@ -1,4 +1,5 @@
-use std::alloc::Layout;
+use alloc::{boxed::Box, string::String};
+use core::alloc::Layout;
 
 use thiserror::Error;
 
@@ -61,7 +62,7 @@ pub enum TensorAllocatorError {
 /// Using the default CPU allocator:
 ///
 /// ```rust
-/// use std::alloc::Layout;
+/// use core::alloc::Layout;
 /// use kornia_tensor::{CpuAllocator, TensorAllocator};
 ///
 /// let allocator = CpuAllocator;
@@ -96,7 +97,7 @@ pub trait TensorAllocator: Send + Sync {
 /// # Examples
 ///
 /// ```rust
-/// use std::alloc::Layout;
+/// use core::alloc::Layout;
 /// use kornia_tensor::{CpuAllocator, TensorAllocator};
 ///
 /// let layout = Layout::from_size_align(1024, 8).unwrap();
@@ -126,7 +127,7 @@ impl TensorAllocator for CpuAllocator {
 
 // ── Runtime allocator handle ──────────────────────────────────────────────────
 
-use std::sync::{Arc, LazyLock};
+use alloc::sync::Arc;
 
 /// A cheaply-cloneable runtime allocator reference.
 ///
@@ -138,17 +139,31 @@ pub type AllocHandle = Arc<dyn TensorAllocator>;
 ///
 /// `CpuAllocator` is a stateless ZST, so a single shared `Arc` is safe to hand out to
 /// every host tensor; cloning it is one atomic increment with no per-tensor heap box.
-static HOST_ALLOC: LazyLock<AllocHandle> = LazyLock::new(|| Arc::new(CpuAllocator));
+#[cfg(feature = "std")]
+static HOST_ALLOC: std::sync::LazyLock<AllocHandle> =
+    std::sync::LazyLock::new(|| Arc::new(CpuAllocator));
 
-/// Returns the process-global host allocator handle.
+/// Returns the host allocator handle.
+///
+/// With the `std` feature this is one process-global handle (cloning it is one
+/// atomic increment). Without `std` there is no lazy global, so each call
+/// returns a new handle to the same stateless [`CpuAllocator`] (one small
+/// reference-count allocation).
 pub fn host_alloc() -> AllocHandle {
-    HOST_ALLOC.clone()
+    #[cfg(feature = "std")]
+    {
+        HOST_ALLOC.clone()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        Arc::new(CpuAllocator)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::alloc::Layout;
+    use core::alloc::Layout;
 
     /// Verify that `CpuAllocator::allocate` returns a zeroed, host-accessible buffer.
     #[test]

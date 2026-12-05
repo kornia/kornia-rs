@@ -55,6 +55,29 @@ jobs:
       - name: Run ${{ matrix.name }}
         run: pixi run ${{ matrix.command }}
 
+      - name: Builds without rayon
+        # With default features off, rayon must leave the normal dependency
+        # tree of each crate that makes it optional, and the serial code must
+        # lint clean.
+        if: matrix.name == 'Clippy'
+        run: |
+          for spec in "kornia-tensor --features std" "kornia-image --features std" kornia-imgproc kornia-3d; do
+            # `cargo tree -i rayon` exits 0 and prints nothing when rayon is absent.
+            tree=$(pixi run cargo tree -e normal --no-default-features -p $spec -i rayon 2>&1) || {
+              echo "$tree"
+              exit 1
+            }
+            if echo "$tree" | grep -q '^rayon v'; then
+              echo "::error::rayon is still a dependency of $spec without default features"
+              echo "$tree"
+              exit 1
+            fi
+          done
+          # Two runs: imgproc and 3d dev-depend on kornia-io, which turns
+          # tensor/image `rayon` back on in a shared feature resolution.
+          pixi run cargo clippy -p kornia-tensor -p kornia-image --all-targets --no-default-features --features kornia-tensor/std,kornia-image/std -- -D warnings
+          pixi run cargo clippy -p kornia-imgproc -p kornia-3d --all-targets --no-default-features -- -D warnings
+
       - name: Clippy sfm with the cuda feature
         # The example enables kornia-io/gstreamer, so it needs the pixi
         # environment's glib/gstreamer headers (the bare CUDA job has none).
@@ -91,7 +114,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@ebb3d1676050bfd0971c36c1e215b5751473994d # 1.96.0
         with:
           components: clippy
-          targets: aarch64-unknown-none
+          targets: aarch64-unknown-none,thumbv7em-none-eabihf
 
       - uses: ./.github/actions/cuda-oxide-ptx
 
@@ -110,6 +133,12 @@ jobs:
       - name: Shared TSDF core builds without std
         # A host build accepts `std`; a target without one does not.
         run: cargo build -p kornia-oxide-kernels --target aarch64-unknown-none
+
+      - name: kornia-tensor and kornia-image build without std
+        # `--no-default-features` drops `std` and `rayon`: core + alloc only.
+        run: |
+          cargo check -p kornia-tensor -p kornia-image --no-default-features --target aarch64-unknown-none
+          cargo check -p kornia-tensor -p kornia-image --no-default-features --target thumbv7em-none-eabihf
 
   cross-platform-check-macos:
     name: Check - macOS

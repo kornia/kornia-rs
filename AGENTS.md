@@ -108,6 +108,8 @@ kornia-cpp/         ← C++ bindings
 | `cuda` | CUDA for VLM + kornia-3d (stereo rectifier, via imgproc remap; depth projector; TSDF) | In a checkout, `cargo run -p kornia-oxide-kernels --example build_ptx` builds the cuda-oxide PTX; without it the build warns and the ported kernels run their NVRTC fallback, while the CUDA TSDF types (no fallback) return `KernelsUnavailable` (`docs/cuda-oxide.md`) |
 | `ci` | All CI-compatible features | Excludes `cuda` |
 | `serde`, `bincode`, `arrow` | Serialization formats | — |
+| `rayon` | Data-parallel kernels in kornia-tensor, -image, -imgproc, -3d (and faer's) | On by default; without it the same code runs serially. Workspace members request it explicitly |
+| `std` | Standard library in kornia-tensor and kornia-image | On by default; without it both build with `core` + `alloc` (CI: `thumbv7em-none-eabihf`, `aarch64-unknown-none`) |
 
 ### Key Patterns
 

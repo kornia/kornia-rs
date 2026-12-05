@@ -40,6 +40,17 @@ jobs:
           - name: Test Debug - aarch64
             runner: ubuntu-24.04-arm
             command: rust-test
+          # The serial build: tensor, image, imgproc and 3d without `rayon`
+          # (tensor and image keep `std`). Two cargo runs: imgproc and 3d
+          # dev-depend on kornia-io, which turns tensor/image `rayon` back on
+          # when they share one feature resolution.
+          - name: Test Debug - x86_64, no rayon
+            runner: ubuntu-latest
+            command: >-
+              bash -c 'cargo test -p kornia-tensor -p kornia-image --no-default-features
+              --features kornia-tensor/std,kornia-image/std
+              && cargo test -p kornia-imgproc -p kornia-3d --no-default-features
+              --features kornia-algebra/approx'
           # kornia-algebra picks its F32x8 backend by cfg(target_feature): only
           # an +avx2 build compiles and tests the AVX2 one
           - name: Test Release AVX2 - kornia-algebra x86_64

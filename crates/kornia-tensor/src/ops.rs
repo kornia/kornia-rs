@@ -29,6 +29,7 @@ use crate::{
     resource::MemoryDomain,
     tensor::{Tensor, TensorError},
 };
+use alloc::{format, string::String};
 
 // ── Op enums ──────────────────────────────────────────────────────────────────
 
@@ -1001,7 +1002,7 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     mod cuda_parity {
-        use std::sync::Arc;
+        use alloc::sync::Arc;
 
         use cudarc::driver::CudaContext;
 
@@ -1018,7 +1019,7 @@ mod tests {
 
         fn zeros_dev(
             n: usize,
-            stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+            stream: &alloc::sync::Arc<cudarc::driver::CudaStream>,
         ) -> Tensor<f32, 1> {
             zeros_cuda::<f32, 1>([n], stream).unwrap()
         }

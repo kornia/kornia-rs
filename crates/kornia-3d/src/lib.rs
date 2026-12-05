@@ -1,5 +1,22 @@
 #![deny(missing_docs)]
 #![doc = env!("CARGO_PKG_DESCRIPTION")]
+//!
+//! # Features
+//!
+//! - `rayon` (default): data-parallel kernels on the rayon pool, faer's
+//!   included. Without it every operation runs on the calling thread, computes
+//!   the same result, and rayon leaves the dependency tree.
+//!
+//! # Reproducible RANSAC
+//!
+//! Each seeded RANSAC entry point has a `_with_rng` twin that draws every
+//! sample from a caller-supplied `rand::Rng` instead of
+//! `RansacParams::random_seed`, for example a replay RNG seeded once per run:
+//! [`pose::ransac_fundamental_with_rng`], [`pose::ransac_homography_with_rng`],
+//! [`pnp::solve_pnp_ransac_with_rng`],
+//! [`pose::TwoViewEstimator::estimate_with_rng`] and the others next to their
+//! seeded functions. Seeded with `StdRng::seed_from_u64(s)`, a twin returns
+//! what its seeded function returns for `random_seed: Some(s)`.
 
 /// Bundle adjustment solver.
 pub mod ba;
@@ -42,6 +59,9 @@ pub mod pnp;
 
 /// SE(3) pose graph optimization (loop-closure backend).
 pub mod pgo;
+
+/// Data parallelism with or without rayon (the `rayon` feature).
+mod parallel;
 
 /// Generic RANSAC traits and config shared by all robust estimators.
 pub mod ransac;

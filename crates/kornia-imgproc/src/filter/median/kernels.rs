@@ -22,7 +22,7 @@
 //! totalOrder key of its bits (the order of [`f32::total_cmp`]), so the
 //! median is exact and is always one of the window's samples, bit for bit.
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 /// Output columns per strip; a multiple of every lane width used here.
 const STRIP: usize = 256;
@@ -367,7 +367,9 @@ fn median_blur_ks<T: MedianKey, const C: usize, const KS: usize, const L: usize>
 ) {
     #[cfg(target_arch = "x86_64")]
     let avx2 = crate::simd::cpu_features().has_avx2;
-    let min_rows = h.div_ceil(rayon::current_num_threads() * 4).max(16);
+    let min_rows = h
+        .div_ceil(crate::parallel::current_num_threads() * 4)
+        .max(16);
     dst.par_chunks_mut(w * C)
         .enumerate()
         .with_min_len(min_rows)

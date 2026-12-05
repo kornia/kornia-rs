@@ -6,7 +6,8 @@
 //!
 //! The [`MemoryDomain`] enum describes where a buffer can be legally dereferenced.
 
-use std::{alloc::Layout, any::Any, ptr::NonNull, sync::Arc};
+use alloc::sync::Arc;
+use core::{alloc::Layout, any::Any, ptr::NonNull};
 
 use crate::allocator::TensorAllocatorError;
 
@@ -97,8 +98,8 @@ pub trait MemoryResource: Send + Sync {
 
 /// Host memory owned by kornia (allocated here, freed here on drop).
 ///
-/// The backing buffer is allocated with [`std::alloc::alloc_zeroed`] and freed with
-/// [`std::alloc::dealloc`].  A zero-sized layout produces a dangling (but valid) pointer
+/// The backing buffer is allocated with [`alloc::alloc::alloc_zeroed`] and freed with
+/// [`alloc::alloc::dealloc`].  A zero-sized layout produces a dangling (but valid) pointer
 /// and no allocation / deallocation is performed.
 pub struct HostResource {
     ptr: NonNull<u8>,
@@ -113,7 +114,7 @@ impl HostResource {
     /// # Examples
     ///
     /// ```rust
-    /// use std::alloc::Layout;
+    /// use core::alloc::Layout;
     /// use kornia_tensor::resource::HostResource;
     ///
     /// let layout = Layout::from_size_align(64, 8).unwrap();
@@ -128,7 +129,7 @@ impl HostResource {
             });
         }
         // SAFETY: layout.size() > 0 checked above.
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
         let ptr = NonNull::new(ptr).ok_or(TensorAllocatorError::NullPointer)?;
         Ok(Self { ptr, layout })
     }
@@ -139,7 +140,7 @@ impl HostResource {
     ///
     /// `ptr` must have been returned by the global allocator using this exact `layout`.
     /// Ownership is transferred; this resource's [`Drop`] will call
-    /// `std::alloc::dealloc(ptr, layout)`.
+    /// `alloc::alloc::dealloc(ptr, layout)`.
     pub unsafe fn from_raw(ptr: *mut u8, layout: Layout) -> Result<Self, TensorAllocatorError> {
         Ok(Self {
             ptr: NonNull::new(ptr).ok_or(TensorAllocatorError::NullPointer)?,
@@ -173,11 +174,11 @@ impl HostResource {
     ///
     /// # Safety
     ///
-    /// The caller must free the returned pointer with `std::alloc::dealloc(ptr, layout)`
+    /// The caller must free the returned pointer with `alloc::alloc::dealloc(ptr, layout)`
     /// when it is no longer needed (e.g. by converting it into a `Vec` with `from_raw_parts`
     /// and a matching capacity, which will free on drop).
     pub unsafe fn into_raw_parts(self) -> (*mut u8, Layout) {
-        let this = std::mem::ManuallyDrop::new(self);
+        let this = core::mem::ManuallyDrop::new(self);
         // SAFETY: we are reading the fields out of a ManuallyDrop, so Drop will not run.
         let ptr = this.ptr.as_ptr();
         let layout = this.layout;
@@ -211,7 +212,7 @@ impl Drop for HostResource {
     fn drop(&mut self) {
         if self.layout.size() != 0 {
             // SAFETY: ptr was allocated with this exact layout.
-            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) }
+            unsafe { alloc::alloc::dealloc(self.ptr.as_ptr(), self.layout) }
         }
     }
 }
@@ -354,7 +355,7 @@ mod tests {
         assert!(r.domain().is_host_accessible());
         assert!(!r.domain().is_device_accessible());
         // Must be zeroed.
-        let slice = unsafe { std::slice::from_raw_parts(r.as_ptr(), 128) };
+        let slice = unsafe { core::slice::from_raw_parts(r.as_ptr(), 128) };
         assert!(slice.iter().all(|&b| b == 0));
     }
 

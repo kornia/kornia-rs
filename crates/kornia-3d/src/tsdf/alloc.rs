@@ -2,9 +2,9 @@
 //! observation's measurements, look each up first, and sort only the
 //! misses; new blocks get pool indices in ascending key order.
 
+use crate::parallel::prelude::*;
 use kornia_image::Image;
 use kornia_oxide_kernels::tsdf_core::{self as tc, RawDepth};
-use rayon::prelude::*;
 
 use super::sensor::{check_observation, DepthRef, PinholeSensor};
 use super::volume::{ensure_capacity, insert_blocks, BlockIndex, Pools};

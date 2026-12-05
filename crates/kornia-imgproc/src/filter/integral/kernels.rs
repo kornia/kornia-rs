@@ -1,5 +1,5 @@
+use crate::parallel::prelude::*;
 use kornia_image::Image;
-use rayon::prelude::*;
 
 #[inline(always)]
 fn integral_image_two_pass<T, const C: usize>(src: &Image<T, C>, dst: &mut Image<f32, C>)

@@ -35,9 +35,9 @@
 use std::borrow::Cow;
 use std::num::NonZero;
 
+use crate::parallel::prelude::*;
 use kiddo::immutable::float::kdtree::ImmutableKdTree;
 use kiddo::SquaredEuclidean;
-use rayon::prelude::*;
 
 use super::{PointCloud, PointCloudView};
 use grid::CellGrid;
