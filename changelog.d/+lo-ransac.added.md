@@ -1,2 +1,2 @@
-- `kornia_3d::pose::RansacParams::{DEFAULT_FUNDAMENTAL, DEFAULT_ESSENTIAL, DEFAULT_HOMOGRAPHY}`: per-preset defaults with tuned LO-RANSAC thresholds (0.5 px, 0.5 px, 4 px), read by the Python functions.
+- `kornia_3d::pose::RansacParams::DEFAULT_HOMOGRAPHY`: defaults for `ransac_homography` with the tuned LO-RANSAC threshold (4 px), read by Python `find_homography`.
 - Python `kornia_rs.k3d.find_essential` and `find_essential_normalized` take `refit` (default `True`).

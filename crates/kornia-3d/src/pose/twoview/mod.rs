@@ -190,40 +190,27 @@ pub struct RansacParams {
 }
 
 impl RansacParams {
-    /// Pixel-space defaults: 2000 iterations, 1 px, 15 inliers, seed 0,
-    /// confidence 0.9999, LO-RANSAC (`refit`). [`TwoViewEstimator`] starts
-    /// from these; the presets have tuned thresholds in
-    /// [`Self::DEFAULT_FUNDAMENTAL`], [`Self::DEFAULT_ESSENTIAL`] and
-    /// [`Self::DEFAULT_HOMOGRAPHY`].
+    /// Pixel-space defaults: 2000 iterations, 0.5 px, 15 inliers, seed 0,
+    /// confidence 0.9999, LO-RANSAC (`refit`). The threshold is the best
+    /// LO-RANSAC threshold for [`ransac_fundamental`] and
+    /// [`ransac_essential_5pt`] on the St Peter's Square tuning pairs of the
+    /// CVPR 2020 RANSAC tutorial (#1463), and [`TwoViewEstimator`] uses it in
+    /// its epipolar arm. Homographies have their own thresholds:
+    /// [`Self::DEFAULT_HOMOGRAPHY`] for [`ransac_homography`] and
+    /// [`TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC`] for the estimator's
+    /// homography arm.
     pub const DEFAULT: Self = Self {
         max_iterations: 2000,
-        threshold: 1.0,
+        threshold: 0.5,
         min_inliers: 15,
         random_seed: Some(0),
         confidence: 0.9999,
         refit: true,
     };
 
-    /// Defaults for [`ransac_fundamental`] and [`ransac_fundamental_8point`]:
-    /// [`Self::DEFAULT`] with a 0.5 px threshold, the best seven-point
-    /// LO-RANSAC threshold on the CVPR 2020 RANSAC tutorial's St Peter's
-    /// Square tuning pairs (#1463).
-    pub const DEFAULT_FUNDAMENTAL: Self = Self {
-        threshold: 0.5,
-        ..Self::DEFAULT
-    };
-
-    /// Defaults for [`ransac_essential_5pt`]: [`Self::DEFAULT`] with a
-    /// 0.5 px threshold, the best LO-RANSAC threshold on the same tuning
-    /// pairs.
-    pub const DEFAULT_ESSENTIAL: Self = Self {
-        threshold: 0.5,
-        ..Self::DEFAULT
-    };
-
     /// Defaults for [`ransac_homography`]: [`Self::DEFAULT`] with a 4 px
-    /// threshold, the best LO-RANSAC threshold on the HPatchesSeq
-    /// validation pairs of the same tutorial.
+    /// threshold, the best LO-RANSAC threshold on the HPatchesSeq validation
+    /// pairs of the same tutorial.
     pub const DEFAULT_HOMOGRAPHY: Self = Self {
         threshold: 4.0,
         ..Self::DEFAULT
@@ -231,7 +218,7 @@ impl RansacParams {
 
     /// Normalized-coordinate defaults for [`ransac_essential_5pt_normalized`]:
     /// threshold `5e-4` in normalized image units (≈ 0.5 px at f = 1000 px,
-    /// matching [`Self::DEFAULT_ESSENTIAL`]).
+    /// matching [`Self::DEFAULT`]).
     pub const DEFAULT_NORMALIZED: Self = Self {
         threshold: 5e-4,
         ..Self::DEFAULT
@@ -603,12 +590,17 @@ impl Default for TwoViewEstimator {
 
 impl TwoViewEstimator {
     /// RANSAC settings of the homography arm in [`Self::builder`]:
-    /// [`RansacParams::DEFAULT`] with `confidence: 0.99` and `refit: true`.
-    /// Without the refit the four-point homography undercounts a noisy plane's
-    /// inliers and loses the model selection to F. The homography arm also
-    /// applies a 200-draw stagnation early exit (not applied to standalone
+    /// [`RansacParams::DEFAULT`] with a 1 px threshold, `confidence: 0.99`
+    /// and `refit: true`. Without the refit the four-point homography
+    /// undercounts a noisy plane's inliers and loses the model selection to
+    /// F; at the epipolar arm's 0.5 px it does too. A larger threshold, such
+    /// as [`RansacParams::DEFAULT_HOMOGRAPHY`]'s 4 px, makes it win on
+    /// non-planar scenes instead (58 of 300 St Peter's Square tuning pairs,
+    /// pose mAA@10° 0.31 against 0.53). The homography arm also applies a
+    /// 200-draw stagnation early exit (not applied to standalone
     /// [`ransac_homography`]).
     pub const DEFAULT_HOMOGRAPHY_RANSAC: RansacParams = RansacParams {
+        threshold: 1.0,
         confidence: 0.99,
         refit: true,
         ..RansacParams::DEFAULT

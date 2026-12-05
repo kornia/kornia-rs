@@ -206,7 +206,7 @@ def test_estimator_with_essential_5pt_solver(mh01_matches):
     pts1, pts2 = mh01_matches
 
     solver = K.k3d.EssentialNister5ptSolver(
-        max_iterations=2000, threshold=1.0, min_inliers=15, seed=42
+        max_iterations=2000, threshold=0.5, min_inliers=15, seed=42
     )
     est = K.k3d.TwoViewEstimator(solver=solver, seed=42)
     pose = est.estimate(pts1, pts2, K_MH01)
@@ -270,7 +270,7 @@ def test_solver_repr_round_trips():
 
     f7 = K.k3d.Fundamental7ptSolver(max_iterations=900, seed=None, refit=True)
     assert repr(f7) == (
-        "Fundamental7ptSolver(max_iterations=900, threshold=1.0, min_inliers=15, seed=None, refit=True)"
+        "Fundamental7ptSolver(max_iterations=900, threshold=0.5, min_inliers=15, seed=None, refit=True)"
     )
 
     e = K.k3d.EssentialNister5ptSolver(seed=99)
@@ -305,7 +305,7 @@ def _planar_pair(seed: int = 0, n: int = 120, n_outliers: int = 20, noise: float
 def test_two_view_defaults_are_the_rust_defaults():
     """Python runs the Rust defaults: the homography arm refits its inliers, so
     on a planar scene its H equals `find_homography(method=8)` (which refits)
-    at the default settings, 1 px, 2000 iterations, 15 inliers and seed 0; the
+    at the arm's default settings, 1 px, 2000 iterations, 15 inliers and seed 0; the
     F solver runs LO-RANSAC too (`refit=True`)."""
     pts1, pts2 = _planar_pair(seed=1, noise=0.1)
     h_refit, _ = K.k3d.find_homography(
@@ -317,7 +317,7 @@ def test_two_view_defaults_are_the_rust_defaults():
         assert pose.model_type == "homography"
         np.testing.assert_array_equal(pose.model, h_refit)
     assert repr(K.k3d.Fundamental8ptSolver()) == (
-        "Fundamental8ptSolver(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=True)"
+        "Fundamental8ptSolver(max_iterations=2000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
     )
 
 
@@ -329,7 +329,7 @@ def test_two_view_signatures_show_the_defaults():
         return {n: p.default for n, p in inspect.signature(f).parameters.items()
                 if p.default is not inspect.Parameter.empty}
 
-    solver = {"max_iterations": 2000, "threshold": 1.0, "min_inliers": 15, "seed": 0, "refit": True}
+    solver = {"max_iterations": 2000, "threshold": 0.5, "min_inliers": 15, "seed": 0, "refit": True}
     assert defaults(K.k3d.Fundamental7ptSolver) == solver
     assert defaults(K.k3d.Fundamental8ptSolver) == solver
     assert defaults(K.k3d.EssentialNister5ptSolver) == solver
@@ -339,7 +339,8 @@ def test_two_view_signatures_show_the_defaults():
         "homography_inlier_ratio": 0.8, "min_parallax_deg": 1.0, "seed": 0,
     }
     assert defaults(K.k3d.two_view_estimate) == {
-        "k2": None, "ransac_threshold": 1.0, "max_iterations": 2000, "min_inliers_f": 15,
+        "k2": None, "ransac_threshold": 0.5, "homography_threshold": 1.0, "max_iterations": 2000,
+        "min_inliers_f": 15,
         "min_inliers_h": 15, "homography_inlier_ratio": 0.8, "min_parallax_deg": 1.0,
         "seed": 0, "solver": "fundamental_7pt", "refine": "lm",
     }

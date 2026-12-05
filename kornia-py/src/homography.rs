@@ -130,8 +130,8 @@ pub fn find_homography_py(
 ///         for direct 8-point DLT (least-squares over all points, no outlier
 ///         rejection).
 ///     ransac_threshold: inlier Sampson-distance threshold in pixels, inclusive
-///         (RANSAC only; default 0.5, Rust `RansacParams::DEFAULT_FUNDAMENTAL`,
-///         tuned for LO-RANSAC).
+///         (RANSAC only; default 0.5, Rust `RansacParams::DEFAULT`, tuned for
+///         LO-RANSAC).
 ///     max_iterations: RANSAC iteration cap (default 2000).
 ///     min_inliers: minimum inliers required for a valid RANSAC fit (default 8
 ///         for OpenCV `findFundamentalMat` parity; Rust `RansacParams::DEFAULT`
@@ -172,14 +172,14 @@ pub fn find_homography_py(
     pts1,
     pts2,
     method=METHOD_RANSAC,
-    ransac_threshold=RansacParams::DEFAULT_FUNDAMENTAL.threshold,
-    max_iterations=RansacParams::DEFAULT_FUNDAMENTAL.max_iterations,
+    ransac_threshold=RansacParams::DEFAULT.threshold,
+    max_iterations=RansacParams::DEFAULT.max_iterations,
     min_inliers=8,
-    seed=RansacParams::DEFAULT_FUNDAMENTAL.random_seed,
+    seed=RansacParams::DEFAULT.random_seed,
     *,
     solver="7point",
-    confidence=RansacParams::DEFAULT_FUNDAMENTAL.confidence,
-    refit=RansacParams::DEFAULT_FUNDAMENTAL.refit,
+    confidence=RansacParams::DEFAULT.confidence,
+    refit=RansacParams::DEFAULT.refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_fundamental_py(
@@ -251,7 +251,7 @@ pub fn find_fundamental_py(
 ///     k2: optional `(3, 3)` float64 row-major intrinsics for view 2; defaults
 ///         to `k1` when `None`.
 ///     ransac_threshold: inlier Sampson-distance threshold in pixels, inclusive
-///         (default 0.5, Rust `RansacParams::DEFAULT_ESSENTIAL`, tuned for
+///         (default 0.5, Rust `RansacParams::DEFAULT`, tuned for
 ///         LO-RANSAC).
 ///     max_iterations: RANSAC iteration cap (default 2000).
 ///     min_inliers: minimum inliers required for a valid fit (default 5, the
@@ -283,12 +283,12 @@ pub fn find_fundamental_py(
     k1,
     k2=None,
     *,
-    ransac_threshold=RansacParams::DEFAULT_ESSENTIAL.threshold,
-    max_iterations=RansacParams::DEFAULT_ESSENTIAL.max_iterations,
+    ransac_threshold=RansacParams::DEFAULT.threshold,
+    max_iterations=RansacParams::DEFAULT.max_iterations,
     min_inliers=5,
-    seed=RansacParams::DEFAULT_ESSENTIAL.random_seed,
-    confidence=RansacParams::DEFAULT_ESSENTIAL.confidence,
-    refit=RansacParams::DEFAULT_ESSENTIAL.refit,
+    seed=RansacParams::DEFAULT.random_seed,
+    confidence=RansacParams::DEFAULT.confidence,
+    refit=RansacParams::DEFAULT.refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_essential_py(

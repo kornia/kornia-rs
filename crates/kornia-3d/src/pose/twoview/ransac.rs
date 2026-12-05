@@ -887,7 +887,8 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 /// * `x1` - Pixel coordinates in the first image (at least four points).
 /// * `x2` - Corresponding pixel coordinates in the second image.
 /// * `params` - Sampling budget, pixel threshold, minimum support, seed,
-///   confidence and refit flag.
+///   confidence and refit flag; [`RansacParams::DEFAULT_HOMOGRAPHY`] has the
+///   tuned 4 px threshold.
 ///
 /// # Returns
 ///
