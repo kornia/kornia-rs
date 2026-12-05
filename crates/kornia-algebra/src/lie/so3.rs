@@ -62,7 +62,8 @@ pub(crate) const JACOBIAN_TAYLOR_THRESHOLD_F32: f32 = 1.0e-2;
 /// - [`from_matrix`](SO3F32::from_matrix) chooses one of the two possible quaternions.
 ///   There is no globally continuous way to make this choice — discontinuities
 ///   (quaternion sign flips) are unavoidable over the full rotation group.
-/// - After repeated multiplications, call `q.normalize()` to prevent drift off S³.
+/// - Composition (`*`) keeps `|q|` at 1 to second order (Sophus's rule); call
+///   `q.normalize()` after building from a raw, non-unit quaternion.
 ///
 /// Note regarding `PartialEq`:
 ///   Quaternions form a double cover for SO3, meaning `q` and `-q` represent the
@@ -349,8 +350,19 @@ pub(crate) fn jacobian_coefficients_f32(theta2: f32) -> (f32, f32) {
 impl std::ops::Mul<SO3F32> for SO3F32 {
     type Output = SO3F32;
 
+    /// Quaternion product with Sophus's renormalization `q · 2 / (1 + |q|²)`,
+    /// so composition chains stay on the group. Inputs are assumed unit: this
+    /// corrects round-off drift, it does not project far-off quaternions.
     fn mul(self, rhs: Self) -> Self::Output {
-        Self { q: self.q * rhs.q }
+        let q = self.q * rhs.q;
+        let n2 = q.length_squared();
+        // Fast path only (Sophus parity): `s` would be exactly 1.
+        if n2 == 1.0 {
+            return Self { q };
+        }
+        Self {
+            q: QuatF32(q.0 * (2.0 / (1.0 + n2))),
+        }
     }
 }
 
@@ -773,8 +785,19 @@ fn jacobian_coefficients_f64(theta2: f64) -> (f64, f64) {
 impl std::ops::Mul<SO3F64> for SO3F64 {
     type Output = SO3F64;
 
+    /// Quaternion product with Sophus's renormalization `q · 2 / (1 + |q|²)`,
+    /// so composition chains stay on the group. Inputs are assumed unit: this
+    /// corrects round-off drift, it does not project far-off quaternions.
     fn mul(self, rhs: Self) -> Self::Output {
-        Self { q: self.q * rhs.q }
+        let q = self.q * rhs.q;
+        let n2 = q.length_squared();
+        // Fast path only (Sophus parity): `s` would be exactly 1.
+        if n2 == 1.0 {
+            return Self { q };
+        }
+        Self {
+            q: QuatF64(q.0 * (2.0 / (1.0 + n2))),
+        }
     }
 }
 
@@ -831,6 +854,19 @@ impl approx::RelativeEq for SO3F64 {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    /// f32 twin of `tests_f64::long_composition_chain_stays_unit`.
+    #[test]
+    fn long_composition_chain_stays_unit_f32() {
+        let step = SO3F32::exp(Vec3AF32::new(0.013, -0.021, 0.034));
+        let (mut prev, mut cur) = (SO3F32::IDENTITY, step);
+        for _ in 0..5000 {
+            let delta = prev.inverse() * cur;
+            prev = cur;
+            cur = cur * delta * step * step.inverse();
+        }
+        assert!((cur.q.length_squared() - 1.0).abs() < 1e-5);
+    }
 
     const EPSILON: f32 = 1e-6;
     // Roundtrip tests (rplus/rminus, lplus/lminus) compose exp + log on random inputs, which
@@ -1917,5 +1953,38 @@ mod tests_f64 {
                 }
             }
         }
+    }
+
+    /// Constant-velocity chain: `delta = prev⁻¹ · cur`, `cur ← cur · delta`
+    /// (plus a `step · step⁻¹` round trip). Without renormalization `|q|`
+    /// grows geometrically and the chain overflows to NaN.
+    #[test]
+    fn long_composition_chain_stays_unit() {
+        let step = SO3F64::exp(Vec3F64::new(0.013, -0.021, 0.034));
+        let (mut prev, mut cur) = (SO3F64::IDENTITY, step);
+        let (mut prev_n, mut cur_n) = (SO3F64::IDENTITY, step);
+        let normalized = |r: SO3F64| SO3F64::new(r.q.normalize());
+        for _ in 0..5000 {
+            let delta = prev.inverse() * cur;
+            prev = cur;
+            cur = cur * delta * step * step.inverse();
+            // Reference: same chain, explicitly normalized each product.
+            let delta_n = normalized(prev_n.inverse() * cur_n);
+            prev_n = cur_n;
+            cur_n = normalized(normalized(normalized(cur_n * delta_n) * step) * step.inverse());
+        }
+        assert!((cur.q.length_squared() - 1.0).abs() < 1e-12);
+        let m = cur.matrix();
+        assert_mat_eq(&(m.transpose() * m), &Mat3F64::IDENTITY, 1e-12);
+        assert_mat_eq(&m, &cur_n.matrix(), 1e-9);
+        // Same through SE3 composition.
+        let s = crate::lie::se3::SE3F64::new(step, Vec3F64::new(0.1, 0.0, 0.02));
+        let (mut p, mut c) = (crate::lie::se3::SE3F64::IDENTITY, s);
+        for _ in 0..5000 {
+            let d = p.inverse() * c;
+            p = c;
+            c *= d;
+        }
+        assert!((c.r.q.length_squared() - 1.0).abs() < 1e-12);
     }
 }
