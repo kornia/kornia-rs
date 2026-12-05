@@ -22,6 +22,7 @@
 use super::{
     LocalOptimizer, Objective, Problem, Score, Scorer, Seed, StageContext, Termination, Ties,
 };
+use crate::ransac::kernels::{GemanMcClureKernel, HuberKernel, RobustKernel, RobustKernelKind};
 use rand::Rng;
 
 /// No local optimization runs before this many draws (Lebeda, Matas and
@@ -70,65 +71,45 @@ pub(crate) trait RobustRefine: LocalFit {
     ) -> Option<Self::Model>;
 }
 
-/// M-estimator of a [`RobustLm`] step.
+/// M-estimator of a [`RobustLm`] step: a selector over the kernels of
+/// [`crate::ransac::kernels`], whose `rho` and `weight` it forwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Loss {
-    /// Geman-McClure: `ρ(r²) = r² / (1 + r²/c²)`, weight `(1 + r²/c²)⁻²`.
+    /// [`GemanMcClureKernel`]: `ρ(r²) = r² / (1 + r²/c²)`.
     GemanMcClure,
-    /// Huber: quadratic up to `c`, linear beyond.
+    /// [`HuberKernel`]: quadratic up to `c`, linear beyond.
     Huber,
 }
 
 impl Loss {
-    /// Robust cost of a residual with `r2 = r²` at squared width `c2`.
-    /// Non-finite residuals cost a constant.
+    /// Robust cost `ρ` of a residual with `r2 = r²` at squared width `c2`.
     #[inline]
     pub(crate) fn rho(self, r2: f64, c2: f64) -> f64 {
-        if !r2.is_finite() {
-            return match self {
-                Loss::GemanMcClure => c2,
-                Loss::Huber => HUBER_NON_FINITE_COST * c2,
-            };
-        }
-        let u = r2 / c2;
         match self {
-            Loss::GemanMcClure => r2 / (1.0 + u),
-            Loss::Huber => {
-                if u <= 1.0 {
-                    r2
-                } else {
-                    2.0 * (c2 * r2).sqrt() - c2
-                }
-            }
+            Loss::GemanMcClure => GemanMcClureKernel.rho(r2, c2),
+            Loss::Huber => HuberKernel.rho(r2, c2),
         }
     }
 
-    /// Weight `dρ/d(r²)` of a residual with `r2 = r²` at squared width
-    /// `c2`; zero for non-finite residuals.
+    /// Weight `dρ/d(r²)` of a residual with `r2 = r²` at squared width `c2`.
     #[inline]
     pub(crate) fn weight(self, r2: f64, c2: f64) -> f64 {
-        if !r2.is_finite() {
-            return 0.0;
-        }
-        let u = r2 / c2;
         match self {
-            Loss::GemanMcClure => {
-                let d = 1.0 + u;
-                1.0 / (d * d)
-            }
-            Loss::Huber => {
-                if u <= 1.0 {
-                    1.0
-                } else {
-                    1.0 / u.sqrt()
-                }
-            }
+            Loss::GemanMcClure => GemanMcClureKernel.weight(r2, c2),
+            Loss::Huber => HuberKernel.weight(r2, c2),
+        }
+    }
+
+    /// The [`RobustKernelKind`] of this loss, for refiners configured by
+    /// one; `None` when that enum has no such kernel.
+    #[inline]
+    pub(crate) fn kernel_kind(self) -> Option<RobustKernelKind> {
+        match self {
+            Loss::GemanMcClure => None,
+            Loss::Huber => Some(RobustKernelKind::Huber),
         }
     }
 }
-
-/// Cost of a non-finite residual under [`Loss::Huber`], in squared widths.
-const HUBER_NON_FINITE_COST: f64 = 30.0;
 
 /// Buffers shared by the local optimizers.
 struct Scratch {
@@ -408,10 +389,11 @@ pub(crate) enum Width {
     /// `k` times the run's threshold.
     Threshold(f64),
     /// `k` times the seed's noise scale, estimated from its inliers as
-    /// `ŝ² = Σ r² / (|I| − min_fit)` (Pritts and Köser, "Robust Local
-    /// Optimization Done Right", arXiv:2610.05743: a width tied to the
-    /// seed's inlier partition degrades less when the threshold is too
-    /// large).
+    /// `ŝ² = Σ r² / (|I| − min_fit)`. Adapted from Pritts and Köser, "Robust
+    /// Local Optimization Done Right", arXiv:2610.05743, where a width tied
+    /// to an inlier partition degrades less when the threshold is too large;
+    /// they choose the partition by a profile-marginal score, while this
+    /// uses the seed's inliers at the run's threshold.
     Anchored(f64),
 }
 
@@ -774,19 +756,21 @@ mod tests {
     }
 
     #[test]
-    fn loss_weight_is_the_derivative_of_rho() {
-        for loss in [Loss::GemanMcClure, Loss::Huber] {
-            for &r2 in &[0.0, 0.3, 1.0, 2.5, 40.0] {
-                let h = 1e-6;
-                let num = (loss.rho(r2 + h, 2.0) - loss.rho((r2 - h).max(0.0), 2.0))
-                    / (r2 + h - (r2 - h).max(0.0));
-                assert!(
-                    (num - loss.weight(r2, 2.0)).abs() < 1e-4,
-                    "{loss:?} at {r2}"
-                );
-            }
-            assert_eq!(loss.weight(f64::INFINITY, 1.0), 0.0);
+    fn loss_forwards_to_its_kernel() {
+        for &r2 in &[0.0, 0.3, 1.0, 2.5, 40.0, f64::INFINITY] {
+            assert_eq!(
+                Loss::GemanMcClure.rho(r2, 2.0),
+                GemanMcClureKernel.rho(r2, 2.0)
+            );
+            assert_eq!(
+                Loss::GemanMcClure.weight(r2, 2.0),
+                GemanMcClureKernel.weight(r2, 2.0)
+            );
+            assert_eq!(Loss::Huber.rho(r2, 2.0), HuberKernel.rho(r2, 2.0));
+            assert_eq!(Loss::Huber.weight(r2, 2.0), HuberKernel.weight(r2, 2.0));
         }
+        assert_eq!(Loss::Huber.kernel_kind(), Some(RobustKernelKind::Huber));
+        assert_eq!(Loss::GemanMcClure.kernel_kind(), None);
     }
 
     #[test]

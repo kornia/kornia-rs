@@ -5,6 +5,7 @@
 //! threshold) and weighted by an M-estimator [`Loss`], as in PoseLib's
 //! robust refinement (`refine_relpose`) with its loss swapped.
 
+use crate::pose::lm_pose::{hat, so3_exp, tangent_basis};
 use crate::ransac::engine::lo::Loss;
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use nalgebra::{SMatrix, SVector};
@@ -34,7 +35,10 @@ pub(super) trait LmFit<const D: usize> {
     fn retract(&self, s: &Self::State, delta: &[f64; D]) -> Self::State;
 }
 
-/// Total robust cost of `idx` at `s`.
+/// Total robust cost of `idx` at `s`. An invalid point, or one with a
+/// non-finite residual, costs the loss's limit at infinity: `c²` under
+/// Geman-McClure, so the step is judged on the other points, and `∞` under
+/// Huber, which rejects the step.
 fn cost<const D: usize, F: LmFit<D>>(
     fit: &F,
     s: &F::State,
@@ -47,10 +51,11 @@ fn cost<const D: usize, F: LmFit<D>>(
     let mut total = 0.0;
     for &i in idx {
         let rows = fit.eval(&prep, i, &mut r, &mut j, false);
-        let r2 = if rows == 0 {
+        let r2: f64 = r[..rows].iter().map(|x| x * x).sum();
+        let r2 = if rows == 0 || !r2.is_finite() {
             f64::INFINITY
         } else {
-            r[..rows].iter().map(|x| x * x).sum()
+            r2
         };
         total += loss.rho(r2, c2);
     }
@@ -101,7 +106,8 @@ pub(super) fn lm<const D: usize, F: LmFit<D>>(
             }
             let r2: f64 = r[..rows].iter().map(|x| x * x).sum();
             let w = loss.weight(r2, c2);
-            if w <= 0.0 {
+            // Also skips non-finite residuals, whose weight is 0 or NaN.
+            if !(w > 0.0 && r2.is_finite()) {
                 continue;
             }
             for row in 0..rows {
@@ -158,28 +164,6 @@ pub(super) fn lm<const D: usize, F: LmFit<D>>(
         }
     }
     s
-}
-
-#[inline]
-fn skew(v: Vec3F64) -> Mat3F64 {
-    Mat3F64::from_cols(
-        Vec3F64::new(0.0, v.z, -v.y),
-        Vec3F64::new(-v.z, 0.0, v.x),
-        Vec3F64::new(v.y, -v.x, 0.0),
-    )
-}
-
-/// Rotation `exp([w]×)` (Rodrigues).
-#[inline]
-fn so3_exp(w: Vec3F64) -> Mat3F64 {
-    let theta2 = w.dot(w);
-    let k = skew(w);
-    if theta2 < 1e-24 {
-        return Mat3F64::IDENTITY + k;
-    }
-    let theta = theta2.sqrt();
-    let (s, c) = theta.sin_cos();
-    Mat3F64::IDENTITY + k * (s / theta) + (k * k) * ((1.0 - c) / theta2)
 }
 
 const E_BASIS: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -255,17 +239,8 @@ pub(super) struct Pose {
 impl Pose {
     /// The essential matrix `[t]× R`.
     pub(super) fn essential(&self) -> Mat3F64 {
-        skew(self.t) * self.r
+        hat(self.t) * self.r
     }
-}
-
-/// Two unit vectors orthogonal to `t` and to each other.
-#[inline]
-fn tangent_basis(t: Vec3F64) -> (Vec3F64, Vec3F64) {
-    let a = if t.x.abs() < 0.9 { basis(0) } else { basis(1) };
-    let b1 = t.cross(a).normalize();
-    let b2 = t.cross(b1);
-    (b1, b2)
 }
 
 impl<'a> LmFit<5> for EssentialLm<'a> {
@@ -273,16 +248,16 @@ impl<'a> LmFit<5> for EssentialLm<'a> {
     type Prep = (Mat3F64, [Mat3F64; 5]);
 
     fn prepare(&self, s: &Pose, jacobian: bool) -> Self::Prep {
-        let tx = skew(s.t);
+        let tx = hat(s.t);
         let f = self.a * tx * s.r * self.b;
         let mut dfs = [Mat3F64::ZERO; 5];
         if jacobian {
             for k in 0..3 {
-                dfs[k] = self.a * tx * s.r * skew(basis(k)) * self.b;
+                dfs[k] = self.a * tx * s.r * hat(basis(k)) * self.b;
             }
             let (b1, b2) = tangent_basis(s.t);
-            dfs[3] = self.a * skew(b1) * s.r * self.b;
-            dfs[4] = self.a * skew(b2) * s.r * self.b;
+            dfs[3] = self.a * hat(b1) * s.r * self.b;
+            dfs[4] = self.a * hat(b2) * s.r * self.b;
         }
         (f, dfs)
     }

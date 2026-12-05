@@ -3,7 +3,8 @@
 //! [`run`] and [`run_with_rng`] drive any custom [`Estimator`] on the crate's
 //! shared serial engine (`super::engine`): optional SPRT verification,
 //! LO-RANSAC with the estimator's [`Estimator::refit`] (on every new best
-//! minimal model, and every `lo_every` accepted hypotheses), a final
+//! minimal model with more inliers than any model refit before, and every
+//! `lo_every` accepted hypotheses), a final
 //! non-minimal refit that wins ties, and the estimator's
 //! [`Estimator::polish`].
 //!
@@ -107,7 +108,8 @@ where
 ///   first tested against `consensus.threshold().unwrap_or(cfg.inlier_threshold)`
 ///   with an inclusive `<=`; an invalid config falls back to plain scoring.
 /// - **LO-RANSAC:** each minimal-sample candidate that scores strictly
-///   higher than every earlier minimal-sample candidate is refit on its own
+///   higher than every earlier minimal-sample candidate, and has more
+///   inliers than any candidate refit before, is refit on its own
 ///   inliers ([`Estimator::refit`]) from draw `min(50, cfg.max_iterations)`
 ///   on (a candidate found earlier at that draw, or when sampling stops), and
 ///   each refit replaces the best model if it scores strictly higher.
@@ -174,7 +176,8 @@ where
     // Prefer the consensus strategy's own threshold so SPRT and scoring
     // cannot disagree when a caller sets only `ThresholdConsensus`.
     let sprt_threshold = consensus.threshold().unwrap_or(cfg.inlier_threshold);
-    // LO-RANSAC: the estimator's refit polishes every new best minimal model.
+    // LO-RANSAC: the estimator's refit polishes every new best minimal model
+    // that gains support. It always runs: `lo_every` only adds periodic LO.
     let schedule = LoOnNewBest::new(
         EstimatorRefitLo {
             inlier_samples: Vec::with_capacity(n),
@@ -615,6 +618,35 @@ mod tests {
             .collect();
         assert_eq!(result.inliers, expected);
         assert_eq!(result.score, result.inlier_count() as f64);
+    }
+
+    /// `lo_every: 0` still runs LO-RANSAC: the estimator's refit polishes
+    /// the new best minimal models, besides the final refit.
+    #[test]
+    fn lo_ransac_refits_new_best_minimal_models_without_lo_every() {
+        let samples = line_samples(40, 80, 0.3, 0xBEEF);
+        let est = LineEstimator::default();
+        let threshold = 0.5;
+        let consensus = ThresholdConsensus { threshold };
+        let cfg = RansacConfig {
+            max_iterations: 500,
+            confidence: 0.999,
+            inlier_threshold: threshold,
+            lo_every: 0,
+            ..Default::default()
+        };
+        let mut sampler = UniformSampler::new(StdRng::seed_from_u64(7));
+        let result = run(&est, &consensus, &mut sampler, &samples, &cfg);
+        assert!(result.model.is_some());
+        assert!(
+            result.num_iterations > lo_start(cfg.max_iterations),
+            "the run must pass the LO gate"
+        );
+        assert!(
+            est.refits.get() >= 2,
+            "expected LO refits besides the final refit: {}",
+            est.refits.get()
+        );
     }
 
     /// LO-RANSAC (`lo_every = 5`) must not regress relative to plain RANSAC

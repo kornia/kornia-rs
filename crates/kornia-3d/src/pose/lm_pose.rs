@@ -113,7 +113,7 @@ pub(crate) fn hat(v: Vec3F64) -> Mat3F64 {
 /// Small-angle guard (`θ < 1e-8`) falls back to the first-order expansion
 /// `exp(ω̂) ≈ I + ω̂` to avoid 0/0 in the sin/(1−cos) terms.
 #[inline]
-fn so3_exp(w: Vec3F64) -> Mat3F64 {
+pub(crate) fn so3_exp(w: Vec3F64) -> Mat3F64 {
     let theta_sq = w.x * w.x + w.y * w.y + w.z * w.z;
     let theta = theta_sq.sqrt();
     let wx = hat(w);
@@ -142,7 +142,7 @@ fn cross(a: Vec3F64, b: Vec3F64) -> Vec3F64 {
 /// `t` is assumed unit-length. Uses a Gram-Schmidt step against the world axis
 /// least aligned with `t` to keep the basis well-conditioned.
 #[inline]
-fn tangent_basis(t: Vec3F64) -> (Vec3F64, Vec3F64) {
+pub(crate) fn tangent_basis(t: Vec3F64) -> (Vec3F64, Vec3F64) {
     // Pick the world axis with the smallest |component| along t — cross products
     // with the *most perpendicular* axis are the best-conditioned.
     let ax = t.x.abs();

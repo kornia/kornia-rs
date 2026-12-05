@@ -38,7 +38,8 @@ pub use config::{is_valid_confidence, RansacConfig};
 pub use driver::{run, run_with_rng};
 pub use engine::TerminationReason;
 pub use kernels::{
-    CauchyKernel, HuberKernel, IdentityKernel, RobustKernel, RobustKernelKind, TukeyKernel,
+    CauchyKernel, GemanMcClureKernel, HuberKernel, IdentityKernel, RobustKernel, RobustKernelKind,
+    TukeyKernel,
 };
 pub use result::RansacResult;
 pub use samples::{Match2d2d, Match2d3d};

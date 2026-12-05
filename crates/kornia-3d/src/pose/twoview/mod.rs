@@ -9,7 +9,7 @@
 //!     │
 //!     │   ── rayon::join ──────────────────────────────────────────────
 //!     ├─→ RANSAC + 7-point fundamental → F → enforce(σ,σ,0) → E (default)
-//!     │   (NEON Sampson scoring in pixel space; LO+ refit on inliers)
+//!     │   (NEON Sampson scoring in pixel space; LO-RANSAC)
 //!     │   *or* 5-point Nistér → E (on-manifold by construction) if the
 //!     │   builder is given an [`EssentialNister5ptSolver`] (translation-
 //!     │   priority path)
@@ -87,7 +87,6 @@ use crate::pose::{
 };
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
-mod lo_fit;
 mod lo_lm;
 mod local_optimization;
 mod ransac;
@@ -177,7 +176,8 @@ pub struct RansacParams {
     /// and strictly in `(0, 1)`. Default `0.9999`.
     pub confidence: f64,
     /// If true (default), run LO-RANSAC: each minimal model that beats all
-    /// earlier minimal models is locally optimized, from draw
+    /// earlier minimal models and has more inliers than any model optimized
+    /// before is locally optimized, from draw
     /// `min(50, max_iterations)` on, with the preset's local optimization
     /// (inner-RANSAC least squares for fundamental, robust
     /// Levenberg–Marquardt in `(R, t)` for essential, annealed DLT refits for
@@ -282,7 +282,7 @@ pub struct EpipolarFit {
     /// Cached inlier popcount.
     pub inlier_count: usize,
     /// Residual threshold the solver classified inliers at — fed to a
-    /// downstream [`PoseRefiner`] for derived sub-thresholds (e.g. LO+ anneal).
+    /// downstream [`PoseRefiner`] for derived sub-thresholds (e.g. its annealing).
     pub residual_threshold: f64,
 }
 

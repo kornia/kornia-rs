@@ -2,8 +2,9 @@
 fallback for other ``kornia_rs.k3d`` APIs.
 
 With ``refit=True`` (the default) every RANSAC entry point runs LO-RANSAC:
-each minimal model that beats all earlier minimal models is locally
-optimized from draw ``min(50, max_iterations)`` on. ``find_fundamental``
+each minimal model that beats all earlier minimal models and has more
+inliers than any model optimized before is locally optimized from draw
+``min(50, max_iterations)`` on. ``find_fundamental``
 uses least squares on random samples of its inliers with annealed
 eight-point refits, then DEGENSAC; ``find_essential`` /
 ``find_essential_normalized`` robust Levenberg-Marquardt in ``(R, t)``;

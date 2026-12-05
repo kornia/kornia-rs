@@ -16,7 +16,6 @@ use crate::ransac::engine::{
     TerminationReason, Ties, Workspace,
 };
 use crate::ransac::sprt::SPRTConfig;
-use crate::ransac::RobustKernelKind;
 use crate::ransac::{is_valid_confidence, sample_distinct_indices};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use kornia_imgproc::calibration::{
@@ -849,7 +848,8 @@ impl RobustRefine for PnpProblem<'_> {
     /// Levenberg–Marquardt over `idx` from `seed`: the closed-form-Jacobian
     /// solver without distortion, [`refine_pose_lm`] with it. A
     /// [`Loss::Huber`] maps to their Huber kernel of scale
-    /// `sqrt(width_sq)` thresholds; any other loss to plain least squares.
+    /// `sqrt(width_sq)` thresholds; a loss without a [`crate::ransac::RobustKernelKind`]
+    /// (Geman-McClure) returns `None`.
     fn refine(
         &self,
         seed: &PnPResult,
@@ -865,13 +865,14 @@ impl RobustRefine for PnpProblem<'_> {
             scratch.w_all.push(self.world[i]);
             scratch.i_obs.push(self.image[i]);
         }
+        // The PnP LM takes its kernel as a `RobustKernelKind`; a loss without
+        // one (Geman-McClure) is not supported here.
+        let kind = loss.kernel_kind()?;
         let mut lm = LMRefineParams::default()
             .with_max_iterations(iterations)
             .with_cost_tolerance(POLISH_COST_TOLERANCE);
-        if loss == Loss::Huber {
-            lm.robust = RobustKernelKind::Huber;
-            lm.robust_scale_sq = (width_sq * self.threshold_sq) as f32;
-        }
+        lm.robust = kind;
+        lm.robust_scale_sq = (width_sq * self.threshold_sq) as f32;
         match self.distortion {
             None => refine_pose_lm_analytic(
                 &scratch.w_all,

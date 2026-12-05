@@ -209,7 +209,7 @@ fn solver_repr(name: &str, ransac: &RansacParams) -> String {
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
 ///     refit: LO-RANSAC (local optimization of every new best minimal
-///         model, then DEGENSAC once). Default True.
+///         model that gains support, then DEGENSAC once). Default True.
 #[pyclass(name = "Fundamental7ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyFundamental7ptSolver {
@@ -267,7 +267,7 @@ impl PyFundamental7ptSolver {
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
 ///     refit: LO-RANSAC (local optimization of every new best minimal
-///         model, then DEGENSAC once). Default True.
+///         model that gains support, then DEGENSAC once). Default True.
 #[pyclass(name = "Fundamental8ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyFundamental8ptSolver {
@@ -612,12 +612,9 @@ impl PyTwoViewEstimator {
 ///     k2: `(3, 3)` float64 intrinsics for view 2. If `None`, reuses `k1`.
 ///     ransac_threshold: epipolar-arm inlier threshold in pixels (Sampson
 ///                       distance). Default 0.5.
-///     homography_threshold: homography-arm inlier threshold in pixels
-///                       (transfer error). Default 1.0.
 ///     max_iterations: RANSAC iteration cap. Default 2000.
 ///     min_inliers_f / min_inliers_h: required inliers to accept each model.
-///         Default 15 each. The H arm refits its inliers and the F arm does
-///         not, as in Rust.
+///         Default 15 each. Both arms run LO-RANSAC, as in Rust.
 ///     homography_inlier_ratio: prefer H when
 ///         `H_inliers > homography_inlier_ratio * F_inliers`. Default 0.8.
 ///     min_parallax_deg: minimum parallax for triangulation. Default 1.0.
@@ -627,6 +624,8 @@ impl PyTwoViewEstimator {
 ///         (on-manifold; translation-direction priority).
 ///     refine: post-cheirality refinement — `"lm"` (default; LM on Σ Sampson²
 ///         with `[0.5, 0.25]` annealing) or `"none"` (skip refinement).
+///     homography_threshold: keyword-only; homography-arm inlier threshold
+///         in pixels (transfer error). Default 1.0.
 ///
 /// Returns:
 ///     `TwoViewPose` with rotation, unit translation direction, inlier mask,
@@ -635,7 +634,7 @@ impl PyTwoViewEstimator {
 /// Raises ValueError on bad shapes, unknown `solver`/`refine` value, or RANSAC failure.
 #[pyfunction(name = "two_view_estimate")]
 #[pyo3(
-    text_signature = "(pts1, pts2, k1, k2=None, ransac_threshold=0.5, homography_threshold=1.0, max_iterations=2000, min_inliers_f=15, min_inliers_h=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0, solver='fundamental_7pt', refine='lm')"
+    text_signature = "(pts1, pts2, k1, k2=None, ransac_threshold=0.5, max_iterations=2000, min_inliers_f=15, min_inliers_h=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0, solver='fundamental_7pt', refine='lm', *, homography_threshold=1.0)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -643,7 +642,6 @@ impl PyTwoViewEstimator {
     k1,
     k2=None,
     ransac_threshold=RansacParams::DEFAULT.threshold,
-    homography_threshold=TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.threshold,
     max_iterations=RansacParams::DEFAULT.max_iterations,
     min_inliers_f=RansacParams::DEFAULT.min_inliers,
     min_inliers_h=TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.min_inliers,
@@ -652,6 +650,8 @@ impl PyTwoViewEstimator {
     seed=RansacParams::DEFAULT.random_seed,
     solver="fundamental_7pt",
     refine="lm",
+    *,
+    homography_threshold=TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.threshold,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn two_view_estimate_py(
@@ -661,7 +661,6 @@ pub fn two_view_estimate_py(
     k1: Bound<'_, PyArray2<f64>>,
     k2: Option<Bound<'_, PyArray2<f64>>>,
     ransac_threshold: f64,
-    homography_threshold: f64,
     max_iterations: usize,
     min_inliers_f: usize,
     min_inliers_h: usize,
@@ -670,6 +669,7 @@ pub fn two_view_estimate_py(
     seed: Option<u64>,
     solver: &str,
     refine: &str,
+    homography_threshold: f64,
 ) -> PyResult<PyTwoViewPose> {
     let (x1, x2, k1_mat, k2_mat) = unpack_two_view_inputs(&pts1, &pts2, &k1, k2.as_ref())?;
 

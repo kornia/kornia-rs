@@ -2215,6 +2215,9 @@ fn two_view_reports_an_ambiguous_epipolar_pose() {
 /// `TwoViewEstimator::default()` runs the seven-point fundamental solver: it
 /// returns exactly the explicit `Fundamental7ptSolver` pose on a scene with
 /// outliers where the eight-point solver returns a different one.
+/// The scene (seed 2) is one where the two solvers still differ under
+/// LO-RANSAC: with local optimization both reach the same pose on many
+/// scenes, including the earlier seed 11.
 #[test]
 fn default_epipolar_solver_is_the_seven_point_solver() -> Result<(), TwoViewError> {
     let (x1, mut x2, _, _, k) = synthetic_two_view(150, 0.5, 2);

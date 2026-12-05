@@ -8,16 +8,16 @@
 //! ranked by inlier count, then by the lower sum of inlier residuals, with an
 //! inclusive `residual <= threshold²` test.
 
-use super::lo_fit::{fit_fundamental, fit_homography};
 use super::lo_lm::{lm, EssentialLm, Pose};
 use super::local_optimization::degensac_recover_fundamental;
 use super::{RansacParams, RansacResult, TwoViewError};
 use crate::pose::essential::decompose_essential;
 use crate::pose::essential_5pt::{essential_5pt_into, MAX_ESSENTIAL_5PT_CANDIDATES};
-use crate::pose::fundamental::fundamental_8point;
+use crate::pose::fundamental::{fundamental_8point, fundamental_8point_indices};
 use crate::pose::fundamental_7pt::fundamental_7point_oriented_into;
+use crate::pose::homography::homography_dlt_indices;
+use crate::pose::homography_4pt2d;
 use crate::pose::normalize::{has_near_collinear_triplet, signed_triangle_areas};
-use crate::pose::{homography_4pt2d, homography_dlt};
 use crate::ransac::engine::lo::{
     lo_start, AnnealedLsq, InnerRansac, LeastSquaresFit, LocalFit, Loss, RobustLm, RobustRefine,
 };
@@ -209,7 +209,8 @@ fn score_sampson_pruned(
 /// - **Minimum support:** the returned model must have `min_inliers`
 ///   inliers, otherwise the call fails.
 /// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
-///   beats all earlier minimal models is locally optimized, from draw
+///   beats all earlier minimal models and has more inliers than any model
+///   optimized before is locally optimized, from draw
 ///   `min(50, max_iterations)` on (a model found earlier at that draw, or
 ///   when sampling stops): five least-squares fits on random samples of
 ///   24 of its inliers, each followed by four eight-point refits on at most
@@ -269,7 +270,8 @@ pub fn ransac_fundamental(
 /// - **Minimum support:** the returned model must have `min_inliers`
 ///   inliers, otherwise the call fails.
 /// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
-///   beats all earlier minimal models is locally optimized, from draw
+///   beats all earlier minimal models and has more inliers than any model
+///   optimized before is locally optimized, from draw
 ///   `min(50, max_iterations)` on (a model found earlier at that draw, or
 ///   when sampling stops): five least-squares fits on random samples of
 ///   24 of its inliers, each followed by four eight-point refits on at most
@@ -378,7 +380,7 @@ impl<const SAMPLE_SIZE: usize> LocalFit for FundamentalProblem<'_, SAMPLE_SIZE> 
 
 impl<const SAMPLE_SIZE: usize> LeastSquaresFit for FundamentalProblem<'_, SAMPLE_SIZE> {
     fn fit(&self, idx: &[usize], out: &mut Vec<Mat3F64>) {
-        out.extend(fit_fundamental(self.points.x1, self.points.x2, idx));
+        out.extend(fundamental_8point_indices(self.points.x1, self.points.x2, idx).ok());
     }
 }
 
@@ -540,7 +542,8 @@ where
 ///   Full support stops after the current draw.
 /// - **Minimum support:** the returned model must have `min_inliers` inliers.
 /// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
-///   beats all earlier minimal models is refined, from draw
+///   beats all earlier minimal models and has more inliers than any model
+///   refined before is refined, from draw
 ///   `min(50, max_iterations)` on (a model found earlier at that draw, or
 ///   when sampling stops), by robust Levenberg–Marquardt in `(R, t)` on the
 ///   Sampson error of all matches: Geman-McClure loss, width three times the
@@ -912,7 +915,8 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 /// - **Minimum support:** the returned model must have `min_inliers`
 ///   inliers, otherwise the call fails.
 /// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
-///   beats all earlier minimal models is locally optimized, from draw
+///   beats all earlier minimal models and has more inliers than any model
+///   optimized before is locally optimized, from draw
 ///   `min(50, max_iterations)` on (a model found earlier at that draw, or
 ///   when sampling stops): four DLT refits on its inliers at thresholds
 ///   annealed from 4× the threshold down to it, each on at most 512 of them.
@@ -1032,7 +1036,7 @@ impl LocalFit for HomographyProblem<'_> {
 
 impl LeastSquaresFit for HomographyProblem<'_> {
     fn fit(&self, idx: &[usize], out: &mut Vec<Mat3F64>) {
-        out.extend(fit_homography(self.points.x1, self.points.x2, idx));
+        out.extend(homography_dlt_indices(self.points.x1, self.points.x2, idx).ok());
     }
 }
 

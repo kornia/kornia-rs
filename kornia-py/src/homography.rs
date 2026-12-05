@@ -41,7 +41,8 @@ const METHOD_RANSAC: i32 = 8;
 ///         to draw a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier minimal sample, finite
 ///         and strictly in `(0, 1)` (RANSAC only; default 0.9999).
-///     refit: LO-RANSAC: refine every new best minimal model with DLT refits
+///     refit: LO-RANSAC: refine every new best minimal model that has more
+///         inliers than any model refined before with DLT refits
 ///         on its inliers at annealed thresholds; a refit replaces the model
 ///         only if it scores strictly better (RANSAC only; default `True`).
 ///
@@ -144,7 +145,8 @@ pub fn find_homography_py(
 ///         `method=0` uses 8-point DLT.
 ///     confidence: target probability of an all-inlier minimal sample, finite
 ///         and strictly in `(0, 1)` (RANSAC only; default 0.9999).
-///     refit: LO-RANSAC: refine every new best minimal model with least
+///     refit: LO-RANSAC: refine every new best minimal model that has more
+///         inliers than any model refined before with least
 ///         squares on random samples of its inliers followed by annealed
 ///         eight-point refits, then run DEGENSAC dominant-plane recovery once
 ///         (RANSAC only; ignored for `method=0`). Default `True`.
@@ -261,7 +263,8 @@ pub fn find_fundamental_py(
 ///         a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier 5-point sample, finite
 ///         and strictly in `(0, 1)` (default 0.9999).
-///     refit: LO-RANSAC: refine every new best minimal model by robust
+///     refit: LO-RANSAC: refine every new best minimal model that has more
+///         inliers than any model refined before by robust
 ///         Levenberg–Marquardt in `(R, t)` on the Sampson error (Geman-McClure
 ///         loss); a refined model replaces it only if it scores strictly
 ///         better. Default `True`.
