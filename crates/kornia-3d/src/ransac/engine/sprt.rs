@@ -54,8 +54,9 @@ pub(crate) struct SprtVerifier {
 }
 
 impl SprtVerifier {
-    /// Verify candidates against `config` with a strict `residual < threshold`
-    /// inlier test.
+    /// Verify candidates against `config` with the inclusive residual test
+    /// every scorer in this crate uses: a finite `residual <= threshold` is an
+    /// inlier.
     ///
     /// The point order is reshuffled on draws where
     /// `draws % RESHUFFLE_PERIOD == reshuffle_phase`: the generic driver
@@ -172,11 +173,8 @@ impl<P: PointResidual, R: Rng> Verifier<P, R> for SprtVerifier {
             // Lazy residuals: a rejected hypothesis never touches the rest.
             let residual = problem.residual(model, index);
             residuals[index] = residual;
-            llr += if residual < self.threshold {
-                inlier_step
-            } else {
-                outlier_step
-            };
+            let is_inlier = residual.is_finite() && residual <= self.threshold;
+            llr += if is_inlier { inlier_step } else { outlier_step };
             // The LLR keeps accumulating through the grace period; the
             // decision applies from its last point on. (`SPRTState` stops
             // at the first crossing, which would let a candidate that

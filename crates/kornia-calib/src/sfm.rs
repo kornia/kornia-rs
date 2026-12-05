@@ -13,7 +13,7 @@
 //!
 //! Everything except the incremental orchestration is reused: `ransac_essential_5pt` +
 //! `decompose_essential` (bootstrap relative pose), [`kornia_3d::pose::triangulate_matched_points`],
-//! [`kornia_3d::pnp::solve_pnp_ransac`] (register a new camera into the cloud), and
+//! [`kornia_3d::pnp::solve_pnp_ransac_normalized`] (register a new camera into the cloud), and
 //! [`kornia_3d::ba_schur::bundle_adjust_schur`].
 
 use std::collections::{HashMap, HashSet};
@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use kornia_3d::ba::{BaMotionPrior, BaObservation, BaParams, BaPosePrior, BaResult};
 use kornia_3d::ba_schur::bundle_adjust_schur_with_all_priors;
 use kornia_3d::camera::PinholeCamera;
-use kornia_3d::pnp::{solve_pnp_ransac, PnPMethod, RansacParams as PnpRansacParams};
+use kornia_3d::pnp::{solve_pnp_ransac_normalized, PnPMethod, RansacParams as PnpRansacParams};
 use kornia_3d::pose::{
     decompose_essential, ransac_essential_5pt, ransac_fundamental, ransac_homography,
     triangulate_matched_points, Pose3d, RansacParams as TvRp, TriangulationConfig,
@@ -542,34 +542,30 @@ fn reconstruct_inner(
             .iter()
             .map(|p| Vec2F32::new(p.x as f32, p.y as f32))
             .collect();
-        let pnp = solve_pnp_ransac(
+        let pnp = solve_pnp_ransac_normalized(
             &world,
             &image,
-            &Mat3AF32::IDENTITY, // normalized coords ⇒ identity intrinsics
-            None,
             PnPMethod::EPnPDefault,
             &PnpRansacParams {
-                // Normalized units: the pipeline's own outlier bound, defaulting to the 0.01 this
-                // was hardcoded to.
-                reproj_threshold_px: config.max_reprojection_error as f32,
-                // Seed the sampler; `RansacParams::default()` leaves `random_seed: None`, which
-                // made registration NONDETERMINISTIC — 12 / 30 / 39 cameras over three runs of the
-                // same command on EuRoC MH01. A transient PnP failure marks a camera
-                // unregisterable, so that randomness changes the map, not merely its timing.
+                // Normalized units: the pipeline's own outlier bound, defaulting to 0.01.
+                threshold: config.max_reprojection_error,
+                // Per-camera deterministic seed so each camera gets a distinct reproducible
+                // draw sequence without making map registration nondeterministic.
                 random_seed: Some(0x00C0_FFEE ^ c as u64),
                 sprt: config.sprt,
-                ..Default::default()
+                ..PnpRansacParams::DEFAULT_NORMALIZED
             },
         );
-        // PnP returning `Ok` is not acceptance: `solve_pnp_ransac` succeeds on *any* consensus, and
-        // `triangulate_new` builds points FROM the pose which feed the next camera's PnP. Measured
-        // on EuRoC MH01, global RMSE rose WITH the registered count: 34 cams 10.4 px, 38 at 23.2.
+        // PnP returning `Ok` is not acceptance: `solve_pnp_ransac_normalized` succeeds on *any*
+        // consensus, and `triangulate_new` builds points FROM the pose which feed the next
+        // camera's PnP. Measured on EuRoC MH01 with the PnP RANSAC before #1602 (100 draws,
+        // 5-point EPnP, no LM polish), global RMSE rose WITH the registered count: 34 cams
+        // 10.4 px, 38 at 23.2.
         let accepted = pnp.as_ref().ok().and_then(|r| {
             let pose = pose_from_pnp(r.pose.rotation, r.pose.translation);
-            // Score BOTH the refit pose and the RANSAC consensus, keep the larger: `inliers` is
-            // classified against the PRE-refit minimal-sample model, so it under-counts — a
-            // 107-inlier consensus has been seen reclassifying to under 30 against its own refit.
-            // Same threshold for both.
+            // Score the returned pose in f64 too and keep the larger count: `inliers` is the
+            // returned pose's own set, but PnP projects in f32 while this recount is in f64,
+            // so the two can differ by rounding at the threshold. Same threshold for both.
             let n_refit = wp
                 .iter()
                 .zip(ip.iter())
@@ -1570,12 +1566,11 @@ fn try_bootstrap_pair(
                 &pb,
                 idcam,
                 &tvote,
-            ) {
-                if let Some(p) = pts.first() {
-                    if p.position.z > 0.0 && pb.transform_point(&p.position).z > 0.0 {
-                        cnt += 1;
-                    }
-                }
+            ) && let Some(p) = pts.first()
+                && p.position.z > 0.0
+                && pb.transform_point(&p.position).z > 0.0
+            {
+                cnt += 1;
             }
         }
         if cnt > best.0 {
@@ -1774,10 +1769,9 @@ fn triangulate_new(
             &poses[cb].unwrap(),
             idcam,
             tcfg,
-        ) {
-            if pts.len() == 1 {
-                point3d.insert(ti, pts[0].position);
-            }
+        ) && pts.len() == 1
+        {
+            point3d.insert(ti, pts[0].position);
         }
     }
 }
@@ -1832,10 +1826,9 @@ fn tag_scale(
         };
         if let Ok(pts) =
             triangulate_matched_points(&[na], &[nb], &poses_w2c[ca], &poses_w2c[cb], idcam, tcfg)
+            && pts.len() == 1
         {
-            if pts.len() == 1 {
-                world[k] = Some(pts[0].position);
-            }
+            world[k] = Some(pts[0].position);
         }
     }
     // Aruco winding (TL,TR,BR,BL): all four edges are one tag side. Average the available edges.

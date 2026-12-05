@@ -462,10 +462,10 @@ mod tests {
         (531, 6),
     ];
 
-    /// Runs `run` on random images from `gen` and compares keys (a
+    /// Runs `run` on random images from `sample` and compares keys (a
     /// bijection of the bits, so NaNs compare exactly) with [`naive`].
     fn check<T: MedianKey, const C: usize>(
-        gen: impl Fn(u32) -> T,
+        sample: impl Fn(u32) -> T,
         run: impl Fn(&[T], &mut [T], usize, usize, usize),
     ) where
         T::Key: std::fmt::Debug,
@@ -473,9 +473,9 @@ mod tests {
         let keys = |v: &[T]| v.iter().map(|s| s.key()).collect::<Vec<_>>();
         let mut state = 0x5eed_u64;
         for (w, h) in SHAPES {
-            let src: Vec<T> = (0..w * h * C).map(|_| gen(lcg(&mut state))).collect();
+            let src: Vec<T> = (0..w * h * C).map(|_| sample(lcg(&mut state))).collect();
             for ksize in [3, 5] {
-                let mut dst = vec![gen(0); src.len()];
+                let mut dst = vec![sample(0); src.len()];
                 run(&src, &mut dst, w, h, ksize);
                 assert_eq!(
                     keys(&dst),
@@ -506,15 +506,15 @@ mod tests {
             f32::NAN,
             -f32::NAN,
         ];
-        let gen = |r: u32| {
+        let sample = |r: u32| {
             if r.is_multiple_of(7) {
                 SPECIAL[(r as usize / 7) % SPECIAL.len()]
             } else {
                 (r as f32 / u32::MAX as f32 - 0.5) * 100.0
             }
         };
-        check::<f32, 1>(gen, median_blur_f32::<1>);
-        check::<f32, 3>(gen, median_blur_f32::<3>);
+        check::<f32, 1>(sample, median_blur_f32::<1>);
+        check::<f32, 3>(sample, median_blur_f32::<3>);
         // Narrow range: many ties, signed zeros among them.
         check::<f32, 1>(
             |r| SPECIAL[r as usize % 2] + (r % 3) as f32,

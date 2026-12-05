@@ -675,8 +675,14 @@ mod neon {
         if w < 48 {
             return false;
         }
-        // SAFETY: aligned blocks read [x, x+16) with x+16 <= w; unaligned
-        // tail blocks read within [w-18, w); rows are clamp-mapped.
+        // SAFETY: the caller (`par_c1`) passes the whole `w * h` source image
+        // and one `w`-wide output row. Every `sort_cols(off)` reads columns
+        // [off, off+16) of five clamp-mapped rows, so it is in bounds iff
+        // off + 16 <= w. The aligned loop reads off = x + 16 with x + 32 <= w;
+        // the tail block reads off = w-16 and w-18 (w >= 48); the gap block at
+        // xg = w-16-r (r = w % 16 >= 1) reads xg-2, xg, and xg+2 only when
+        // xg + 18 <= w. Stores write 16 columns at x, w-16 and xg, all
+        // ending at or before w.
         unsafe {
             let mut rows: [*const u8; 5] = [std::ptr::null(); 5];
             for (dy, row) in rows.iter_mut().enumerate() {
@@ -1011,14 +1017,15 @@ mod neon {
                 vextq_u8(p[3], p[3], 2),
                 vextq_u8(p[4], p[4], 2),
             ];
-            let n = dup_lane15(&c);
-            vst1q_u8(drow.as_mut_ptr().add(xt), run_block(&p_sh, &c, &n));
-            // Cover any gap between the aligned loop and the tail block.
-            let mut xg = x;
-            while xg < xt {
+            // Every lane is column w-1: the replicated right edge.
+            let edge = dup_lane15(&c);
+            vst1q_u8(drow.as_mut_ptr().add(xt), run_block(&p_sh, &c, &edge));
+            // Cover the gap between the aligned loop and the tail block: at
+            // most one block, at xg = w-16-r with r = w % 16.
+            let xg = x;
+            if xg < xt {
                 let c = sort_cols(xg);
                 let p = sort_cols(xg - 2);
-                let n = sort_cols(xg + 2);
                 // vext(p, c, 14/15) needs p's lanes 14,15 = cols xg-2, xg-1:
                 // p loaded at xg-2 gives lanes 0..15 = cols xg-2..xg+13 —
                 // wrong alignment for the shared run_block; recompute via
@@ -1031,15 +1038,22 @@ mod neon {
                     vextq_u8(p[3], p[3], 2),
                     vextq_u8(p[4], p[4], 2),
                 ];
-                let n_sh = [
-                    vextq_u8(n[0], n[0], 14),
-                    vextq_u8(n[1], n[1], 14),
-                    vextq_u8(n[2], n[2], 14),
-                    vextq_u8(n[3], n[3], 14),
-                    vextq_u8(n[4], n[4], 14),
-                ];
+                // run_block reads next's lanes 0,1 as cols xg+16, xg+17.
+                let n_sh = if xg + 18 <= w {
+                    let n = sort_cols(xg + 2);
+                    [
+                        vextq_u8(n[0], n[0], 14),
+                        vextq_u8(n[1], n[1], 14),
+                        vextq_u8(n[2], n[2], 14),
+                        vextq_u8(n[3], n[3], 14),
+                        vextq_u8(n[4], n[4], 14),
+                    ]
+                } else {
+                    // r == 1: col xg+16 is w-1 and col xg+17 lies past the
+                    // row end, so both are the replicated edge.
+                    edge
+                };
                 vst1q_u8(drow.as_mut_ptr().add(xg), run_block(&p_sh, &c, &n_sh));
-                xg += 16;
             }
         }
         true
@@ -1238,7 +1252,7 @@ mod cuda_wide_tests {
     use crate::cuda::color::test_utils::default_stream;
     use kornia_image::ImageSize;
 
-    fn device_equals_host<T, const C: usize>(gen: impl Fn(usize) -> T, bits: impl Fn(T) -> u32)
+    fn device_equals_host<T, const C: usize>(sample: impl Fn(usize) -> T, bits: impl Fn(T) -> u32)
     where
         T: MedianBlur + Default + cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits,
     {
@@ -1248,7 +1262,7 @@ mod cuda_wide_tests {
                 width: w,
                 height: h,
             };
-            let data: Vec<T> = (0..w * h * C).map(&gen).collect();
+            let data: Vec<T> = (0..w * h * C).map(&sample).collect();
             let src = Image::<T, C>::new(size, data).unwrap();
             for ksize in [3usize, 5] {
                 let mut cpu = Image::<T, C>::from_size_val(size, T::default()).unwrap();
@@ -1286,58 +1300,14 @@ mod cuda_wide_tests {
             f32::NAN,
             -f32::NAN,
         ];
-        let gen = |i: usize| {
+        let sample = |i: usize| {
             if i.is_multiple_of(7) {
                 special[(i / 7) % special.len()]
             } else {
                 (((i * 2654435761) >> 16) as u16) as f32 * 1e-3 - 30.0
             }
         };
-        device_equals_host::<f32, 1>(gen, f32::to_bits);
-        device_equals_host::<f32, 3>(gen, f32::to_bits);
-    }
-}
-
-#[cfg(test)]
-mod probe_tests {
-    use super::*;
-    use kornia_image::ImageSize;
-
-    #[test]
-    #[ignore]
-    fn median_bilateral_probe() {
-        let (w, h) = (1920usize, 1080usize);
-        let data: Vec<u8> = (0..w * h)
-            .map(|i| ((i * 2654435761usize) >> 24) as u8)
-            .collect();
-        let src = Image::<u8, 1>::new(
-            ImageSize {
-                width: w,
-                height: h,
-            },
-            data,
-        )
-        .unwrap();
-        let mut dst = Image::<u8, 1>::from_size_val(src.size(), 0).unwrap();
-        for (name, k) in [("median3", 3usize), ("median5", 5)] {
-            let mut best = f64::INFINITY;
-            for _ in 0..5 {
-                let t = std::time::Instant::now();
-                for _ in 0..10 {
-                    median_blur(&src, &mut dst, k).unwrap();
-                }
-                best = best.min(t.elapsed().as_secs_f64() / 10.0);
-            }
-            println!("{name}: {:.3} ms", best * 1e3);
-        }
-        let mut best = f64::INFINITY;
-        for _ in 0..3 {
-            let t = std::time::Instant::now();
-            for _ in 0..5 {
-                crate::filter::bilateral_filter(&src, &mut dst, 5, 50.0, 50.0).unwrap();
-            }
-            best = best.min(t.elapsed().as_secs_f64() / 5.0);
-        }
-        println!("bilateral: {:.3} ms", best * 1e3);
+        device_equals_host::<f32, 1>(sample, f32::to_bits);
+        device_equals_host::<f32, 3>(sample, f32::to_bits);
     }
 }

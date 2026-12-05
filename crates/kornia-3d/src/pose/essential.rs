@@ -142,6 +142,7 @@ pub fn decompose_essential(e: &Mat3F64) -> Option<[(Mat3F64, Vec3F64); 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linalg::frobenius_norm33;
     use kornia_algebra::Vec2F64;
 
     fn skew(t: Vec3F64) -> Mat3F64 {
@@ -152,36 +153,69 @@ mod tests {
         )
     }
 
+    fn max_abs_diff(a: &Mat3F64, b: &Mat3F64) -> f64 {
+        let (a, b): ([f64; 9], [f64; 9]) = ((*a).into(), (*b).into());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f64::max)
+    }
+
+    /// Asserts the structure of a decomposition of `e`, in any order: two
+    /// distinct proper rotations, each paired with `t` and `-t`; every
+    /// candidate gives back `[t]ₓ R = ±E` for `E` scaled to `‖E‖_F = √2`; and
+    /// `(r_true, t_true)` is one of them, sign included. A wrong sign or
+    /// component of `t` fails the last two checks.
+    fn assert_decomposition(
+        candidates: &[(Mat3F64, Vec3F64); 4],
+        e: &Mat3F64,
+        r_true: &Mat3F64,
+        t_true: Vec3F64,
+        tol: f64,
+    ) {
+        for (r, tc) in candidates {
+            let partners = candidates
+                .iter()
+                .filter(|(r2, t2)| max_abs_diff(r, r2) < tol && (*t2 + *tc).length() < tol)
+                .count();
+            assert_eq!(partners, 1, "({r:?}, {tc:?}) has no single (R, -t) partner");
+        }
+        let (ra, _) = candidates[0];
+        let same_rotation = candidates
+            .iter()
+            .filter(|(r, _)| max_abs_diff(r, &ra) < tol)
+            .count();
+        assert_eq!(same_rotation, 2, "two distinct rotations: {candidates:?}");
+
+        let e_unit = (2f64.sqrt() / frobenius_norm33(&e.to_cols_array_2d())) * *e;
+        for (r, tc) in candidates {
+            assert!(
+                (r.determinant() - 1.0).abs() < tol,
+                "det {}",
+                r.determinant()
+            );
+            assert!(max_abs_diff(&(r.transpose() * *r), &Mat3F64::IDENTITY) < tol);
+            let te = skew(*tc) * *r;
+            let d = max_abs_diff(&te, &e_unit).min(max_abs_diff(&te, &(-1.0 * e_unit)));
+            assert!(d < tol, "[t]x R of ({r:?}, {tc:?}) is {d:.3e} off ±E");
+        }
+        assert!(
+            candidates
+                .iter()
+                .any(|(r, tc)| max_abs_diff(r, r_true) < tol && (*tc - t_true).length() < tol),
+            "no candidate is (R, t) = ({r_true:?}, {t_true:?}): {candidates:?}"
+        );
+    }
+
     #[test]
     fn test_decompose_essential_identity_rotation() -> Result<(), &'static str> {
         let r = Mat3F64::IDENTITY;
-        let t = Vec3F64::new(1.0, 0.0, 0.0);
+        // Every component of t non-zero, so a sign error in any of them shows.
+        let t = Vec3F64::new(1.0, 0.3, 0.5).normalize();
         let e = skew(t) * r;
 
         let candidates = decompose_essential(&e).ok_or("SVD failed")?;
-        assert_eq!(candidates.len(), 4);
-
-        let mut found = false;
-        for (rc, tc) in candidates {
-            let det = rc.determinant();
-            assert!((det - 1.0).abs() < 1e-3);
-
-            let dot = (tc.x * t.x + tc.y * t.y + tc.z * t.z).abs();
-            if dot > 0.9 {
-                let mut diff = 0.0;
-                let ra: [f64; 9] = rc.into();
-                let rb: [f64; 9] = r.into();
-                for i in 0..9 {
-                    diff += (ra[i] - rb[i]).abs();
-                }
-                if diff < 1e-2 {
-                    found = true;
-                    break;
-                }
-            }
-        }
-
-        assert!(found);
+        assert_decomposition(&candidates, &e, &r, t, 1e-12);
         Ok(())
     }
 
@@ -206,7 +240,7 @@ mod tests {
             Vec3F64::new(0.0, 1.0, 0.0),
             Vec3F64::new(angle.sin(), 0.0, angle.cos()),
         );
-        let t_true = Vec3F64::new(1.0, 0.0, 0.2);
+        let t_true = Vec3F64::new(1.0, -0.15, 0.2);
         let t_true_norm = t_true.length();
         let t_true_unit = Vec3F64::new(
             t_true.x / t_true_norm,
@@ -269,31 +303,8 @@ mod tests {
             .ok_or("SVD failed in enforce_essential_constraints")?;
         let candidates = decompose_essential(&e).ok_or("SVD failed in decompose_essential")?;
 
-        // One of the 4 candidates should match the known R and t
-        let rt_arr: [f64; 9] = r_true.into();
-        let mut found = false;
-        for (rc, tc) in &candidates {
-            // Check rotation: R_candidate ≈ R_true
-            let rc_arr: [f64; 9] = (*rc).into();
-            let rot_diff: f64 = rc_arr
-                .iter()
-                .zip(rt_arr.iter())
-                .map(|(a, b)| (a - b).abs())
-                .sum();
-
-            // Check translation direction: |t_candidate . t_true_unit| ≈ 1
-            let t_dot = (tc.x * t_true_unit.x + tc.y * t_true_unit.y + tc.z * t_true_unit.z).abs();
-
-            if rot_diff < 0.1 && t_dot > 0.9 {
-                found = true;
-                break;
-            }
-        }
-
-        assert!(
-            found,
-            "no decomposed (R, t) candidate matched the ground truth"
-        );
+        // Exact data: the candidates hold (R_true, t_true) to round-off.
+        assert_decomposition(&candidates, &e, &r_true, t_true_unit, 1e-9);
         Ok(())
     }
 

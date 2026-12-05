@@ -44,6 +44,8 @@ zlib = "*"
 gstreamer = "*"
 gst-plugins-base = "*"
 gst-plugins-good = "*"
+gst-plugins-bad = "*"  # h264parse, for VideoWriter::new's tests
+gst-plugins-ugly = "*"  # x264enc, for VideoWriter::new's tests
 nasm = "*"
 
 [feature.rust.activation]
@@ -76,9 +78,9 @@ pr-check = { depends-on = [
   "rust-check",
   "rust-test"
 ], description = "Pre-PR gate: skills, fmt check, clippy, check, tests (CI also runs release and cross-arch)" }
-# No doctests and no examples: in release each doctest is its own thin-LTO,
-# codegen-units=1 binary (about 5 min in CI), and both debug test jobs already
-# build the examples and run the doctests (#1466).
+# No doctests and no examples: both debug test jobs already build the examples
+# and run the doctests, and in release each crate's doctests are one more
+# thin-LTO, codegen-units=1 binary (#1466).
 rust-test-release = { cmd = "cargo test --release --features ci --lib --bins --tests", description = "Run Rust tests (release, no doctests or examples)" }
 rust-test-algebra-avx2 = { cmd = "cargo test --release -p kornia-algebra", env = { RUSTFLAGS = "-Ctarget-feature=+avx2,+fma" }, description = "Run kornia-algebra tests (release) with AVX2 and FMA enabled at compile time, the only build that compiles its AVX2 lane backend" }
 rust-test-package = { cmd = "cargo test -p", description = "Run tests for a specific package (usage: pixi run rust-test-package <package>)" }

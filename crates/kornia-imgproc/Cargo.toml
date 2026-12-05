@@ -155,6 +155,11 @@ required-features = ["opencv_bench"]
 
 [[bench]]
 harness = false
+name = "bench_threshold"
+required-features = ["opencv_bench"]
+
+[[bench]]
+harness = false
 name = "bench_remap_table"
 
 [[bench]]
@@ -178,7 +183,7 @@ kornia-image = { workspace = true }
 kornia-oxide-kernels = { workspace = true, features = ["cuda", "ptx"], optional = true }
 kornia-tensor = { workspace = true }
 num-traits = { workspace = true }
-opencv = { version = "0.100", optional = true }
+opencv = { version = "0.102", optional = true }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 wide = { workspace = true }
@@ -212,3 +217,10 @@ cuda = [
   "kornia-tensor/cuda",
 ]
 opencv_bench = ["dep:opencv"]
+
+[lints.rust]
+# Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
+# `unsafe {}` block. Allowed to keep the edition 2021 meaning of the existing
+# `unsafe fn` bodies; giving each operation its own block and SAFETY comment
+# is a separate change (#1498).
+unsafe_op_in_unsafe_fn = "allow"

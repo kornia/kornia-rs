@@ -60,6 +60,22 @@ loads, one u32 store, byte tail. Replaces main's NVRTC kernel of the same name.
   2026-10-16, clocks unlocked): parity tests pass; same loads/stores (three
   u32 + byte tail), slightly shorter index math (PTX ISA 6.3, sm_75); 4K GPU min 0.3462 ms / median 0.3467 ms (95.8
   GB/s, spread 0.2%), 1080p 0.133 ms at a 306-1020 MHz clock: unchanged.
+- **After the bump to cuda-oxide v0.5.0** (`32b93c1`, stable 1.99.1, LLVM
+  23.1.1, 2026-12-03, clocks locked, GPU 1020 MHz): the `gray_from_rgb_u8`
+  PTX is instruction-identical to `6d47ae4`'s (14 registers, no stack) and
+  parity tests pass. Rerun of `bench_cuda_oxide` against main (`1ccf397`),
+  separate target dirs, binaries alternated, 3 cycles; min / median of the
+  cycle minima, ms:
+
+  | | head | main | head/main (median) |
+  |---|---:|---:|---:|
+  | 3840x2160 | 0.3601 / 0.3606 | 0.3548 / 0.3582 | 1.007 |
+  | 1920x1080 | 0.0940 / 0.0942 | 0.0918 / 0.0929 | 1.014 |
+  | 320x240 | 0.0055 / 0.0055 | 0.0054 / 0.0055 | launch-bound |
+
+  Same code, so the gap is noise. Build with `nvcc` on `PATH`: without it
+  cudarc binds the latest CUDA API and the 12.6 driver lacks
+  `cuEventElapsedTime_v2`.
 - **Variants tried, not kept** (same sittings, byte-exact): 1 px/thread is
   2.19x slower at 4K (0.761 ms) and 2.1x at 1080p; 8 px/thread (three u64 or
   six u32 loads, all loads first) is 0.99x at 4K and 0.99-1.00x at 1080p,

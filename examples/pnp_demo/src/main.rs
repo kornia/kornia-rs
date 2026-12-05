@@ -178,10 +178,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // RANSAC mode: robust estimation
         let ransac_params = kpnp::RansacParams {
             max_iterations: 100,
-            reproj_threshold_px: 2.0,
+            threshold: 2.0,
             confidence: 0.99,
             random_seed: Some(42),
-            refine: true,
+            refit: args.refine,
             // SPRT cuts hypothesis evaluation short on bad models before
             // the full inlier scan. Disabled by default; opt-in via CLI.
             sprt: if args.use_sprt {
@@ -196,6 +196,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             },
+            ..Default::default()
         };
 
         let ransac_result = kpnp::solve_pnp_ransac(

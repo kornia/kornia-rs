@@ -111,29 +111,52 @@ pub enum FilterError {
 /// Largest cloud the filters accept: indices are `u32`.
 pub const MAX_FILTER_POINTS: usize = u32::MAX as usize;
 
+/// A color or normal attribute whose length does not match the point count.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AttributeLengthMismatch {
+    /// `"colors"` or `"normals"`.
+    pub(crate) attribute: &'static str,
+    /// Entries of the attribute.
+    pub(crate) len: usize,
+    /// Points in the cloud.
+    pub(crate) expected: usize,
+}
+
+/// Returns the first attribute whose length does not match the point count.
+pub(crate) fn attribute_length_mismatch(cloud: &PointCloud) -> Option<AttributeLengthMismatch> {
+    let expected = cloud.len();
+    if let Some(colors) = cloud.colors()
+        && colors.len() != expected
+    {
+        return Some(AttributeLengthMismatch {
+            attribute: "colors",
+            len: colors.len(),
+            expected,
+        });
+    }
+    if let Some(normals) = cloud.normals()
+        && normals.len() != expected
+    {
+        return Some(AttributeLengthMismatch {
+            attribute: "normals",
+            len: normals.len(),
+            expected,
+        });
+    }
+    None
+}
+
 /// Checks that `cloud`'s colors and normals, when present, have one entry
 /// per point.
 pub(crate) fn check_attributes(cloud: &PointCloud) -> Result<(), FilterError> {
-    let expected = cloud.len();
-    if let Some(c) = cloud.colors() {
-        if c.len() != expected {
-            return Err(FilterError::AttributeLengthMismatch {
-                attribute: "colors",
-                len: c.len(),
-                expected,
-            });
-        }
+    match attribute_length_mismatch(cloud) {
+        Some(mismatch) => Err(FilterError::AttributeLengthMismatch {
+            attribute: mismatch.attribute,
+            len: mismatch.len,
+            expected: mismatch.expected,
+        }),
+        None => Ok(()),
     }
-    if let Some(n) = cloud.normals() {
-        if n.len() != expected {
-            return Err(FilterError::AttributeLengthMismatch {
-                attribute: "normals",
-                len: n.len(),
-                expected,
-            });
-        }
-    }
-    Ok(())
 }
 
 /// The finite points of a cloud that has non-finite ones, compacted in
