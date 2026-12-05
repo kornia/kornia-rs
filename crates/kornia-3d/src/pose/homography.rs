@@ -48,7 +48,9 @@ pub enum HomographyError {
 /// Returns [`HomographyError::SingularMatrix`] when the configuration is
 /// degenerate: the points of one image coincide, `homo[2][2]` cannot be
 /// normalized to one, the result is not finite, or its determinant is below
-/// `1e-8` (for example three collinear points).
+/// `1e-8` (for example three collinear points). The `h[2][2]` test is relative
+/// to the largest entry of `homo`, so very large coordinates (around 1e12 and
+/// beyond) can be rejected although an 8×8 solve would succeed.
 pub fn homography_4pt2d(
     x1: &[[f64; 2]; 4],
     x2: &[[f64; 2]; 4],

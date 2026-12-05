@@ -1050,15 +1050,21 @@ impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
         ws: &mut Workspace,
     ) -> Score<InlierCount> {
         let count = match &problem.pinhole {
-            Some(points) => score_pinhole(
-                points,
-                &pose.rotation,
-                &pose.translation,
-                &problem.intr_x,
-                &problem.intr_y,
-                self.bound,
-                &mut ws.mask,
-            ),
+            Some(points) => {
+                debug_assert!(
+                    problem.distortion.is_none(),
+                    "pinhole scoring ignores distortion"
+                );
+                score_pinhole(
+                    points,
+                    &pose.rotation,
+                    &pose.translation,
+                    &problem.intr_x,
+                    &problem.intr_y,
+                    self.bound,
+                    &mut ws.mask,
+                )
+            }
             None => {
                 let mut count = 0;
                 for (index, is_inlier) in ws.mask.iter_mut().enumerate() {
@@ -2593,6 +2599,8 @@ mod tests {
         problem.image = &image;
         problem.image_undistorted = Some(undistorted.clone());
         problem.distortion = Some(&distortion);
+        // Distorted scoring goes through the per-point path, as in `solve_pnp_ransac`.
+        problem.pinhole = None;
 
         let incumbent = shifted_pose_gt(0.0005);
         let n = world.len();

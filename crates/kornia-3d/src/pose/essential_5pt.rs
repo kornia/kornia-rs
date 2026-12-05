@@ -43,7 +43,7 @@
 //! ## Monomial ordering
 //!
 //! The 20 monomials of degree ≤ 3 in three variables are indexed below.
-//! This order is used consistently across [`Poly3D`] multiplication and the
+//! This order is used consistently across the polynomial products and the
 //! 10×20 constraint-matrix rows.
 //!
 //! | idx | monomial |
@@ -196,7 +196,7 @@ unsafe fn row20_fma_sub_avx2(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) 
 /// Degrees `[a, b, c]` of each monomial `xᵃ yᵇ zᶜ` in our 20-element basis.
 ///
 /// Indexed by the monomial order declared in the module docs. Used by
-/// [`Poly3D::mul`] to look up the product-monomial index.
+/// `Poly3D::mul` to look up the product-monomial index.
 #[cfg(test)]
 const DEGREES: [[u8; 3]; 20] = [
     [0, 0, 0], // 1
@@ -573,7 +573,7 @@ fn build_constraint_matrix(null_basis: &[[f64; 9]; 4]) -> [[f64; 20]; 10] {
     mat
 }
 
-/// Product of two degree-1 polynomials (coefficients `1, x, y, z`), summed in [`Poly3D::mul`]'s loop order.
+/// Product of two degree-1 polynomials (coefficients `1, x, y, z`), summed in `Poly3D::mul`'s loop order.
 #[inline(always)]
 fn mul_linear_linear(a: &[f64; 4], b: &[f64; 4]) -> [f64; 10] {
     [
@@ -590,7 +590,7 @@ fn mul_linear_linear(a: &[f64; 4], b: &[f64; 4]) -> [f64; 10] {
     ]
 }
 
-/// Product of a degree-2 and a degree-1 polynomial, summed in [`Poly3D::mul`]'s loop order.
+/// Product of a degree-2 and a degree-1 polynomial, summed in `Poly3D::mul`'s loop order.
 #[inline(always)]
 fn mul_quadratic_linear(q: &[f64; 10], l: &[f64; 4]) -> [f64; 20] {
     [
@@ -617,7 +617,7 @@ fn mul_quadratic_linear(q: &[f64; 10], l: &[f64; 4]) -> [f64; 20] {
     ]
 }
 
-/// Product of a degree-1 and a degree-2 polynomial, summed in [`Poly3D::mul`]'s loop order.
+/// Product of a degree-1 and a degree-2 polynomial, summed in `Poly3D::mul`'s loop order.
 #[inline(always)]
 fn mul_linear_quadratic(l: &[f64; 4], q: &[f64; 10]) -> [f64; 20] {
     [
@@ -864,9 +864,9 @@ fn dsign(a: f64, b: f64) -> f64 {
 /// `goto`s as loops. Departures: there is no balancing (`low = 1`, `igh = n`,
 /// as for a matrix that `balanc` did not touch), and the eigenvalues are
 /// returned bottom-up, in the order the iteration isolates them, rather than
-/// indexed by position. As in EISPACK, a complex conjugate pair lists the
-/// positive imaginary part first, and the iteration stops after `30·n`
-/// double-shift steps in total, returning `None`.
+/// indexed by position, so a complex conjugate pair lists the negative
+/// imaginary part first (EISPACK's order, reversed). As in EISPACK, the
+/// iteration stops after `30·n` double-shift steps in total, returning `None`.
 fn hqr_10(h: &mut [[f64; 10]; 10]) -> Option<[(f64, f64); 10]> {
     const N: usize = 10;
     let mut wr = [0.0f64; N];

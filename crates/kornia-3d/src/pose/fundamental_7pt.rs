@@ -337,7 +337,7 @@ impl<const N: usize> Hartley<N> {
     }
 }
 
-/// Sum of `v` in a fixed order: for seven terms exactly [`sum7`]'s reduction
+/// Sum of `v` in a fixed order: for seven terms exactly `sum7`'s reduction
 /// tree, `((v0+v1)+(v2+v3)) + ((v4+v5)+v6)`, for four `(v0+v1)+(v2+v3)`, and
 /// left to right for any other length.
 #[inline(always)]
