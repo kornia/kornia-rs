@@ -291,7 +291,9 @@ fn series_matches_closed_form() {
 }
 
 /// Pinned to KISS-ICP 1.3.0's `Preprocessor.preprocess` (times normalised to
-/// [0, 1], deskew to the end): yaw 0.3 rad, t = (1.5, 0.2, 0.05).
+/// [0, 1], deskew to the end): yaw 0.3 rad, t = (1.5, 0.2, 0.05). Generated
+/// with `kiss_icp.preprocess.Preprocessor(1e9, 0.0, True, 1).preprocess(pts,
+/// times, delta)`, `delta` the 4x4 of that motion (script in PR #1635).
 #[test]
 fn closed_form_matches_kiss_icp_preprocess() {
     let pts = vec![
@@ -332,4 +334,15 @@ fn laser_scan_rejects_non_finite_time_increment() {
         assert_eq!(l.to_scan(), Err(LidarError::NonFiniteTime { index: 0 }));
     }
     assert_eq!(laser(vec![1.0; 4], vec![]).to_scan().unwrap().len(), 4);
+}
+
+#[test]
+fn closed_form_empty_or_negative_end_keeps_nothing() {
+    let scan = Scan::new(vec![[1.0, 0.0, 0.0], [3.0, 0.0, 0.0]], vec![0.0; 2], None).unwrap();
+    for r in [0.0..=-5.0, 2.0..=1.0, -3.0..=-1.0] {
+        let out = scan.deskew_constant_velocity(SE3F64::IDENTITY, 1.0, 0.0, r.clone());
+        assert!(out.is_empty(), "{r:?}");
+    }
+    let out = scan.deskew_constant_velocity(SE3F64::IDENTITY, 1.0, 0.0, 3.0..=3.0);
+    assert_eq!(out.points(), &[[3.0, 0.0, 0.0]]);
 }

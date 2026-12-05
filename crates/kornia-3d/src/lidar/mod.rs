@@ -144,7 +144,8 @@ impl Scan {
     ///
     /// # Arguments
     ///
-    /// * `t_ref` - Reference time, seconds.
+    /// * `t_ref` - Reference time, seconds, finite (a NaN one gives NaN
+    ///   points).
     /// * `pose_at` - Sensor pose at a time, in any fixed frame (from IMU or
     ///   wheel odometry, or [`constant_velocity`]). Called once for `t_ref`
     ///   and once per point, in parallel.
@@ -190,9 +191,11 @@ impl Scan {
     ///   frame of the start.
     /// * `duration` - Seconds `delta` spans. Not finite and positive means no
     ///   motion (a scan without per-beam times).
-    /// * `t_ref` - Reference time, seconds.
+    /// * `t_ref` - Reference time, seconds, finite (a NaN one keeps
+    ///   nothing).
     /// * `range` - Kept deskewed ranges, metres. A negative start is no lower
-    ///   bound; a NaN bound keeps nothing.
+    ///   bound; a NaN bound, or an end below the start or below 0, keeps
+    ///   nothing.
     ///
     /// # Returns
     ///
@@ -224,13 +227,18 @@ impl Scan {
         } else {
             0.0
         };
-        // A negative lower bound is no bound; a NaN bound keeps nothing.
-        let lo = if range.start().is_nan() {
-            f64::NAN
-        } else {
-            range.start().max(0.0)
-        };
-        let (lo2, hi2) = (lo * lo, range.end() * range.end());
+        // A negative lower bound is no bound; a NaN bound or an end below
+        // the start (or below 0) keeps nothing.
+        let lo = range.start().max(0.0);
+        let hi = *range.end();
+        if range.start().is_nan() || hi.is_nan() || hi < lo {
+            return Self {
+                points: Vec::new(),
+                times: Vec::new(),
+                intensities: self.intensities.as_ref().map(|_| Vec::new()),
+            };
+        }
+        let (lo2, hi2) = (lo * lo, hi * hi);
         let with_i = self.intensities.is_some();
         let n = self.len();
         let parts: Vec<(Vec<[f64; 3]>, Vec<usize>)> = (0..n)
@@ -306,7 +314,11 @@ impl Scan {
     /// The scan with every point mapped by `base_t_sensor`.
     pub fn transformed(&self, base_t_sensor: SE3F64) -> Self {
         Self {
-            points: transform(&self.points, base_t_sensor),
+            points: {
+                let mut v = Vec::with_capacity(self.len());
+                transform_into(&mut v, &self.points, base_t_sensor);
+                v
+            },
             times: self.times.clone(),
             intensities: self.intensities.clone(),
         }
@@ -351,8 +363,7 @@ impl Scan {
             intensities: keep_i.then(|| Vec::with_capacity(n)),
         };
         for (scan, base_t_sensor) in scans {
-            out.points
-                .extend_from_slice(&transform(&scan.points, *base_t_sensor));
+            transform_into(&mut out.points, &scan.points, *base_t_sensor);
             out.times.extend_from_slice(&scan.times);
             if let (Some(dst), Some(src)) = (&mut out.intensities, &scan.intensities) {
                 dst.extend_from_slice(src);
@@ -362,13 +373,14 @@ impl Scan {
     }
 }
 
-/// `pose · p` for every point.
-fn transform(points: &[[f64; 3]], pose: SE3F64) -> Vec<[f64; 3]> {
-    points
-        .par_iter()
-        .with_min_len(PAR_CHUNK)
-        .map(|p| (pose * Vec3F64::from_array(*p)).to_array())
-        .collect()
+/// Appends `pose · p` for every point, in order.
+fn transform_into(dst: &mut Vec<[f64; 3]>, points: &[[f64; 3]], pose: SE3F64) {
+    dst.par_extend(
+        points
+            .par_iter()
+            .with_min_len(PAR_CHUNK)
+            .map(|p| (pose * Vec3F64::from_array(*p)).to_array()),
+    );
 }
 
 /// Pose at time `t` for a constant twist that moves the sensor from the
@@ -497,7 +509,10 @@ impl LaserScan {
 
 /// Taylor series of `sin θ / θ`, `(1 − cos θ) / θ²`, `(θ − sin θ) / θ³` in
 /// `θ²` to `θ¹⁰`: below `θ² = 1/16` the truncation is under 1e-17, and it
-/// costs no `sin_cos` or division.
+/// costs no `sin_cos` or division. kornia-algebra's SO3 Jacobian
+/// coefficients switch to a series only below `θ² = 1e-4` and call `sin_cos`
+/// above it; a lidar sweep's per-point angles stay under 1/16, so here every
+/// point takes the series.
 #[inline(always)]
 fn series_abc(th2: f64) -> (f64, f64, f64) {
     // 1/n! for n = 1..=13.

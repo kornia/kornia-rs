@@ -49,6 +49,10 @@ name = "bench_voxel"
 
 [[bench]]
 harness = false
+name = "bench_lidar"
+
+[[bench]]
+harness = false
 name = "bench_tsdf"
 
 [[bench]]
