@@ -12,6 +12,7 @@ use super::{RansacParams, RansacResult, TwoViewError};
 use crate::pose::essential_5pt::{essential_5pt_into, MAX_ESSENTIAL_5PT_CANDIDATES};
 use crate::pose::fundamental::fundamental_8point;
 use crate::pose::fundamental_7pt::fundamental_7point_oriented_into;
+use crate::pose::normalize::has_near_collinear_triplet;
 use crate::pose::{homography_4pt2d, homography_dlt};
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, CountThenResidual, Incumbent, NoSchedule, NoVerifier, Objective,
@@ -965,12 +966,6 @@ where
     }
 }
 
-/// Twice the signed area of the triangle (a, b, c) — zero iff collinear.
-#[inline]
-fn triangle_area2(a: &[f64; 2], b: &[f64; 2], c: &[f64; 2]) -> f64 {
-    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-}
-
 /// True if any 3 of the 4 points are (near-)collinear.
 ///
 /// Uses a scale-aware threshold: points spread over a 100-px patch and a 10-px
@@ -1000,13 +995,7 @@ pub(super) fn sample_is_degenerate(pts: &[[f64; 2]; 4]) -> bool {
     // Area threshold: 1% of the sample's bounding square. Well below any
     // non-degenerate sample but reliably nonzero for genuine triangles.
     let eps = 0.01 * span * span;
-    let triples = [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)];
-    for (i, j, k) in triples {
-        if triangle_area2(&pts[i], &pts[j], &pts[k]).abs() < eps {
-            return true;
-        }
-    }
-    false
+    has_near_collinear_triplet(pts, eps)
 }
 
 #[cfg(test)]

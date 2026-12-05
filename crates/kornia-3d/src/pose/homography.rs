@@ -1,6 +1,6 @@
 #![allow(clippy::needless_range_loop)]
 
-use super::normalize::Hartley;
+use super::normalize::{has_near_collinear_triplet, Hartley};
 use crate::linalg;
 use faer::prelude::Solve;
 use kornia_algebra::{linalg::svd::svd3_f64, Mat3F64, Vec2F64, Vec3F64};
@@ -48,9 +48,10 @@ pub enum HomographyError {
 /// Returns [`HomographyError::SingularMatrix`] when the configuration is
 /// degenerate: the points of one image coincide, a coordinate is not finite,
 /// `homo[2][2]` cannot be normalized to one, the result is not finite, or its
-/// determinant is below `1e-8` (for example three collinear points). The `h[2][2]` test is relative
-/// to the largest entry of `homo`, so very large coordinates (around 1e12 and
-/// beyond) can be rejected although an 8×8 solve would succeed.
+/// determinant is below `1e-8` (for example three collinear points). The
+/// `h[2][2]` test is relative to the projective row and the source
+/// denormalization terms, so a large destination translation does not reject
+/// an otherwise valid fit.
 pub fn homography_4pt2d(
     x1: &[[f64; 2]; 4],
     x2: &[[f64; 2]; 4],
@@ -59,11 +60,19 @@ pub fn homography_4pt2d(
     // Each point set is Hartley-normalized (x̂ = σ (x − c)) so the inverses
     // keep their precision far from the origin; H = T2⁻¹ Ĥ T1 undoes it.
     let to_vec = |x: &[[f64; 2]; 4]| -> [Vec2F64; 4] { x.map(|p| Vec2F64::new(p[0], p[1])) };
-    let (Some(n1), Some(n2)) = (Hartley::new(&to_vec(x1)), Hartley::new(&to_vec(x2))) else {
+    let (Some(n1), Some(n2)) = (
+        Hartley::new_noncoincident(&to_vec(x1)),
+        Hartley::new_noncoincident(&to_vec(x2)),
+    ) else {
         return Err(HomographyError::SingularMatrix);
     };
     let y1: [[f64; 2]; 4] = std::array::from_fn(|i| [n1.x[i], n1.y[i]]);
     let y2: [[f64; 2]; 4] = std::array::from_fn(|i| [n2.x[i], n2.y[i]]);
+    if has_near_collinear_triplet(&y1, COLLINEAR_AREA_TOL)
+        || has_near_collinear_triplet(&y2, COLLINEAR_AREA_TOL)
+    {
+        return Err(HomographyError::SingularMatrix);
+    }
     // P = [p0 p1 p2] and Q = [q0 q1 q2] in homogeneous form. P λ = p3 and
     // Q μ = q3 give H ∝ Q diag(μ / λ) P⁻¹, scaled here by λ0 λ1 λ2 so that no
     // λ is divided by: λi = 0 (p3 on the line through two others) leaves a
@@ -99,9 +108,18 @@ pub fn homography_4pt2d(
         h[2][c] = ht1[2][c];
     }
 
-    let scale = h.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
+    // `h[2][2]` is formed while undoing the source normalization. Compare it
+    // only with the terms in that subtraction and the projective row; a large
+    // destination translation affects the first two rows but not whether this
+    // normalization is well-defined.
+    let h22_scale = hn[2][2]
+        .abs()
+        .max((hn[2][0] * n1.cx * n1.scale).abs())
+        .max((hn[2][1] * n1.cy * n1.scale).abs())
+        .max(hn[2][0].abs())
+        .max(hn[2][1].abs());
     let h22 = h[2][2].abs();
-    if h22.is_nan() || h22 <= H22_NORMALIZE_TOL * scale {
+    if h22.is_nan() || h22 <= H22_NORMALIZE_TOL * h22_scale {
         return Err(HomographyError::SingularMatrix);
     }
     let inv = 1.0 / h[2][2];
@@ -120,9 +138,13 @@ pub fn homography_4pt2d(
     Ok(())
 }
 
-/// `h[2][2]` relative to the largest entry of the unnormalized four-point
-/// homography below which it cannot be normalized to one.
+/// `h[2][2]` relative to its source-denormalization terms below which it
+/// cannot be normalized to one.
 const H22_NORMALIZE_TOL: f64 = 1e-12;
+
+// Hartley-normalized coordinates are O(1). This absorbs the two subtracts
+// and two products in the area calculation without an input-scale cutoff.
+const COLLINEAR_AREA_TOL: f64 = 32.0 * f64::EPSILON;
 
 /// Hartley-normalize a point set: translate centroid to origin, scale so the mean
 /// distance to origin is sqrt(2). Returns the normalized points and the 3x3 transform
@@ -513,6 +535,41 @@ mod tests {
     }
 
     #[test]
+    fn test_homography_4pt2d_accepts_identity_squares_across_scales() -> Result<(), HomographyError>
+    {
+        // The small square bypasses the seven-point spread cutoff, and the
+        // extreme scales need rescaling before squaring the centred distances.
+        for side in [2.0f64.powi(-54), 2.0f64.powi(-600), 2.0f64.powi(600)] {
+            let points = [[0.0, 0.0], [side, 0.0], [side, side], [0.0, side]];
+            let mut homo = [[0.0; 3]; 3];
+            homography_4pt2d(&points, &points, &mut homo)?;
+            for (r, row) in homo.iter().enumerate() {
+                for (c, &value) in row.iter().enumerate() {
+                    let expected = if r == c { 1.0 } else { 0.0 };
+                    assert_relative_eq!(value, expected, epsilon = 1e-12);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_homography_4pt2d_accepts_large_destination_translation() -> Result<(), HomographyError>
+    {
+        let x1 = [[0.0, 0.0], [2.0, 0.0], [2.0, 3.0], [0.0, 3.0]];
+        let translation = 2.0f64.powi(40);
+        let x2 = x1.map(|p| [p[0] + translation, p[1] - translation]);
+        let mut homo = [[0.0; 3]; 3];
+        homography_4pt2d(&x1, &x2, &mut homo)?;
+
+        assert_relative_eq!(homo[0][0], 1.0, epsilon = 1e-12);
+        assert_relative_eq!(homo[1][1], 1.0, epsilon = 1e-12);
+        assert_relative_eq!(homo[0][2], translation, epsilon = 1e-12);
+        assert_relative_eq!(homo[1][2], -translation, epsilon = 1e-12);
+        Ok(())
+    }
+
+    #[test]
     fn test_homography_4pt2d_rejects_three_collinear_points() {
         let x1 = [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [0.0, 3.0]];
         let x2 = [[1.0, 0.0], [2.0, 1.0], [3.0, 5.0], [0.0, 4.0]];
@@ -529,6 +586,18 @@ mod tests {
         let mut homo = [[0.0; 3]; 3];
         assert!(matches!(
             homography_4pt2d(&x1, &x2, &mut homo),
+            Err(HomographyError::SingularMatrix)
+        ));
+    }
+
+    /// This ordering makes the closed form's barycentric coefficient round
+    /// away from zero without an explicit all-triples degeneracy check.
+    #[test]
+    fn test_homography_4pt2d_rejects_collinear_triple_after_normalization() {
+        let points = [[1.0, 3.0], [0.0, 0.0], [1.0, 1.0], [2.0, 2.0]];
+        let mut homo = [[0.0; 3]; 3];
+        assert!(matches!(
+            homography_4pt2d(&points, &points, &mut homo),
             Err(HomographyError::SingularMatrix)
         ));
     }

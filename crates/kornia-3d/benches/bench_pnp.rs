@@ -93,6 +93,11 @@ fn bench_epnp(c: &mut Criterion) {
     let (world, image, k) = scene(1.0, false, 7);
     let params = EPnPParams::default();
     for n in [4, 20, N_POINTS] {
+        let fit = solve_epnp(&world[..n], &image[..n], &k, None, &params);
+        assert!(
+            fit.is_ok_and(|pose| pose.reproj_rmse.is_some_and(f32::is_finite)),
+            "EPnP benchmark fixture with {n} points must produce finite reprojection RMSE",
+        );
         group.bench_function(BenchmarkId::from_parameter(n), |bench| {
             bench.iter(|| {
                 std::hint::black_box(solve_epnp(

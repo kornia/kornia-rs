@@ -1660,14 +1660,18 @@ mod tests {
         assert_eq!(real_eigenvalues_10(&companion(&roots)).count(), 6);
     }
 
-    /// Francis double-shift QR agrees with nalgebra's Schur-based eigenvalues.
+    /// Francis double-shift QR converges and agrees with nalgebra on these fixtures.
     #[test]
-    fn test_eigenvalues_10_matches_nalgebra() {
+    fn test_hqr_10_matches_nalgebra_without_fallback() {
         use rand::SeedableRng;
         let mut rng = rand::rngs::StdRng::seed_from_u64(3);
         for _ in 0..200 {
             let a: [[f64; 10]; 10] = std::array::from_fn(|_| random_array(&mut rng));
-            let got = sorted_eigs(eigenvalues_10(&a).to_vec());
+            let mut h = a;
+            hessenberg_reduce_10(&mut h);
+            let eigenvalues = hqr_10(&mut h, HQR_MAX_ITERATIONS)
+                .expect("hqr should converge at the production iteration limit");
+            let got = sorted_eigs(eigenvalues.to_vec());
             let m = nalgebra::SMatrix::<f64, 10, 10>::from_fn(|r, c| a[r][c]);
             let want = sorted_eigs(
                 m.complex_eigenvalues()
