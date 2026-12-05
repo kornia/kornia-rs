@@ -337,17 +337,26 @@ impl<const N: usize> Hartley<N> {
     }
 }
 
-/// Pairwise sum splitting at `⌈n/2⌉`: for seven terms it is exactly [`sum7`]'s
-/// reduction tree, `((v0+v1)+(v2+v3)) + ((v4+v5)+v6)`.
+/// Pairwise sum splitting at `⌈n/2⌉`, straight-line for the sizes in use: for
+/// seven terms it is exactly [`sum7`]'s reduction tree,
+/// `((v0+v1)+(v2+v3)) + ((v4+v5)+v6)`, and for four `(v0+v1)+(v2+v3)`.
 #[inline(always)]
 fn pairwise_sum(v: &[f64]) -> f64 {
+    match v {
+        [a, b, c, d, e, f, g] => ((a + b) + (c + d)) + ((e + f) + g),
+        [a, b, c, d] => (a + b) + (c + d),
+        _ => pairwise_sum_any(v),
+    }
+}
+
+/// [`pairwise_sum`] for other lengths.
+fn pairwise_sum_any(v: &[f64]) -> f64 {
     match v.len() {
         0 => 0.0,
         1 => v[0],
-        2 => v[0] + v[1],
         n => {
             let m = n.div_ceil(2);
-            pairwise_sum(&v[..m]) + pairwise_sum(&v[m..])
+            pairwise_sum_any(&v[..m]) + pairwise_sum_any(&v[m..])
         }
     }
 }
