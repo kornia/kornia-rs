@@ -1,22 +1,23 @@
 //! Pose-only Levenberg-Marquardt with an analytic Jacobian.
 //!
-//! Same objective and control flow as [`refine_pose_lm`](crate::pnp::refine_pose_lm) on
-//! kornia-algebra's LM (Huber or L2 reprojection cost, the same damping,
-//! tolerances and step rejection), but the 2x6 Jacobian of each residual is
-//! closed-form and accumulated straight into a 6x6 normal matrix in `f64`. The
-//! generic solver's numerical `f32` Jacobian projects each correspondence 12
-//! more times and allocates per factor in every iteration; a tracker's
-//! per-frame hot path needs the closed form.
+//! [`refine_pose_lm`](crate::pnp::refine_pose_lm) runs this solver when there
+//! is no distortion model and the kernel is Identity or Huber; with a
+//! distortion model or another kernel it falls back to the generic path on
+//! kornia-algebra's LM. Both minimise the same reprojection cost with the same
+//! damping, tolerances and step rejection, but here the 2x6 Jacobian of each
+//! residual is closed-form and accumulated straight into a 6x6 normal matrix
+//! in `f64`. The generic path's numerical `f32` Jacobian projects each
+//! correspondence 12 more times and allocates per factor in every iteration.
 //!
-//! Departures from [`refine_pose_lm`](crate::pnp::refine_pose_lm): no distortion model (pixels must
-//! be undistorted), no work-frame recentring, only the Identity and Huber
+//! Departures from the generic path: no distortion model (pixels must be
+//! undistorted), no work-frame recentring, only the Identity and Huber
 //! kernels, no allocation on a successful solve, and an optional `monotone`
 //! rule for the last step.
 
 // Fixed-size matrix loops read as the math they implement.
 #![allow(clippy::needless_range_loop)]
 
-use super::ops::{vec2_is_finite, vec3_is_finite};
+use super::ops::{vec2_is_finite, vec3_is_finite, vec3f64_is_finite};
 use super::{LMRefineParams, PnPError, PnPResult};
 use crate::camera::PinholeCamera;
 use crate::pose::Pose3d;
@@ -348,8 +349,9 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 /// Refine a PnP pose by Levenberg-Marquardt with an analytic Jacobian.
 ///
 /// Minimises the (Huber or L2) pinhole reprojection error over the
-/// world-to-camera pose, like [`super::refine_pose_lm`] with the same damping
-/// schedule and tolerances, but with the closed-form 2x6 Jacobian and normal
+/// world-to-camera pose, like the generic path of [`super::refine_pose_lm`]
+/// (taken with a distortion model or an unsupported kernel) with the same
+/// damping schedule and tolerances, but with the closed-form 2x6 Jacobian and normal
 /// equations in `f64`. A successful solve does not allocate; an error may
 /// (its message). The start rotation is projected onto SO(3) through its unit
 /// quaternion first, as the generic solver does.
@@ -381,8 +383,8 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 /// [`PnPError::CheiralityCheckFailed`] if a point is not in front of the
 /// initial camera or of the refined pose rounded to `f32`, and
 /// [`PnPError::SvdFailed`] if the robust kernel is not supported or a damped
-/// system is not positive definite (the variant [`super::refine_pose_lm`]
-/// reports both with).
+/// system is not positive definite (the variant the generic path of
+/// [`super::refine_pose_lm`] reports both with).
 ///
 /// # Example
 ///
@@ -536,11 +538,12 @@ pub struct RigRefineResult {
 /// intrinsics. The cost, kernels, damping schedule, tolerances and `monotone`
 /// rule are those of [`refine_pose_lm_analytic`], and so is the Jacobian, with
 /// the observing camera's world rotation `R_CP · R` in place of `R`. With every
-/// `camera_from_primary` `None` and one camera, the solve is the same as
-/// [`refine_pose_lm_analytic`]'s, operation for operation; only the result is
-/// returned in `f64` rather than rounded to `f32`. A successful solve does not
-/// allocate. The start rotation is projected onto SO(3) through its unit
-/// quaternion first.
+/// `camera_from_primary` `None` and one camera, the result agrees with
+/// [`refine_pose_lm_analytic`]'s to `f32` rounding: the start rotation is
+/// projected onto SO(3) through an `f64` unit quaternion here and an `f32` one
+/// there, so the two are bit-identical only from an identity start rotation.
+/// The result is returned in `f64` rather than rounded to `f32`. A successful
+/// solve does not allocate.
 ///
 /// # Arguments
 ///
@@ -613,11 +616,10 @@ pub fn refine_rig_pose_lm(
             actual: observations.len(),
         });
     }
-    let finite3 = |v: Vec3F64| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
-    let pose_is_finite = |p: &Pose3d| p.rotation.is_finite() && finite3(p.translation);
+    let pose_is_finite = |p: &Pose3d| p.rotation.is_finite() && vec3f64_is_finite(p.translation);
     for (i, o) in observations.iter().enumerate() {
         let c = o.camera;
-        let ok = finite3(o.point_world)
+        let ok = vec3f64_is_finite(o.point_world)
             && o.pixel.iter().all(|v| v.is_finite())
             && [c.fx, c.fy, c.cx, c.cy].iter().all(|v| v.is_finite())
             && o.camera_from_primary.is_none_or(pose_is_finite);
@@ -659,7 +661,7 @@ pub fn refine_rig_pose_lm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pnp::refine_pose_lm;
+    use crate::pnp::refine::refine_pose_lm_numeric;
     use kornia_algebra::SO3F64;
 
     /// Independent reference implementations used as oracles.
@@ -992,7 +994,8 @@ mod tests {
         .unwrap();
         let (r, t) = (refined.rotation, refined.translation);
         let generic =
-            refine_pose_lm(&world, &image, &k, &start, &Vec3AF32::ZERO, None, &params()).unwrap();
+            refine_pose_lm_numeric(&world, &image, &k, &start, &Vec3AF32::ZERO, None, &params())
+                .unwrap();
         assert!((t - generic.translation).length() < 1e-3);
         for (a, b) in [
             (r.x_axis(), generic.rotation.x_axis()),
@@ -1120,7 +1123,7 @@ mod tests {
         };
         let mut bad_world = world.clone();
         bad_world[7].y = f32::NAN;
-        let generic = refine_pose_lm(
+        let generic = refine_pose_lm_numeric(
             &bad_world,
             &image,
             &k,
@@ -1355,8 +1358,10 @@ mod tests {
         SO3F64::exp(Vec3F64::new(0.0, deg.to_radians(), 0.0)).matrix()
     }
 
-    /// One camera and no extrinsic: the rig solve is the mono solve, so the
-    /// rig pose rounded to `f32` is the mono result bit for bit.
+    /// One camera and no extrinsic: the rig solve is the mono solve. From an
+    /// identity start the rig pose rounded to `f32` is the mono result bit for
+    /// bit; from any other start the two project the start rotation through
+    /// an `f64` and an `f32` quaternion, and agree to `f32` rounding.
     #[test]
     fn one_camera_rig_equals_the_mono_refine() {
         let camera = PinholeCamera {
@@ -1401,23 +1406,37 @@ mod tests {
             })
             .collect();
         let params = params();
-        let start = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::ZERO);
-        for monotone in [false, true] {
-            let mono = refine_pose_lm_analytic(
-                &world,
-                &image,
-                &k,
-                &Mat3AF32::IDENTITY,
-                &Vec3AF32::ZERO,
-                &params,
-                monotone,
-            )
-            .unwrap();
-            let rig = refine_rig_pose_lm(&observations, &start, &params, monotone).unwrap();
-            assert_eq!(rig.pose.rotation.as_mat3af32(), mono.rotation);
-            assert_eq!(rig.pose.translation.as_vec3af32(), mono.translation);
-            assert_eq!(Some(rig.num_iterations), mono.num_iterations);
-            assert_eq!(Some(rig.converged), mono.converged);
+        for (start_yaw, exact) in [(0.0, true), (2.0, false), (-7.0, false)] {
+            let start = Pose3d::new(yaw(start_yaw), Vec3F64::ZERO);
+            for monotone in [false, true] {
+                let mono = refine_pose_lm_analytic(
+                    &world,
+                    &image,
+                    &k,
+                    &start.rotation.as_mat3af32(),
+                    &Vec3AF32::ZERO,
+                    &params,
+                    monotone,
+                )
+                .unwrap();
+                let rig = refine_rig_pose_lm(&observations, &start, &params, monotone).unwrap();
+                let (r, t) = (
+                    rig.pose.rotation.as_mat3af32(),
+                    rig.pose.translation.as_vec3af32(),
+                );
+                if exact {
+                    assert_eq!(r, mono.rotation);
+                    assert_eq!(t, mono.translation);
+                    assert_eq!(Some(rig.num_iterations), mono.num_iterations);
+                } else {
+                    assert!(
+                        (0..3).all(|c| (r.col(c) - mono.rotation.col(c)).length() < 1e-6),
+                        "{r:?}"
+                    );
+                    assert!((t - mono.translation).length() < 1e-6, "{t:?}");
+                }
+                assert_eq!(Some(rig.converged), mono.converged);
+            }
         }
     }
 
@@ -1463,47 +1482,56 @@ mod tests {
         assert!(dr.length() < 1e-8);
     }
 
-    /// The extrinsic Jacobian `R_CP · R` agrees with central differences of
-    /// the residual through the extrinsic.
+    /// The rig Jacobian, `pose_jacobian_2x6` with `R_CP · R`, read entry by
+    /// entry against central differences of the pixel through the extrinsic.
     #[test]
     fn the_rig_jacobian_matches_central_differences() {
         let camera = rig_camera();
-        let extrinsic = Pose3d::new(yaw(40.0), Vec3F64::new(-0.1, 0.02, 0.05));
-        let obs = [RigObservation {
-            point_world: Vec3F64::new(0.4, -0.3, 3.0),
-            pixel: [300.0, 250.0],
-            camera: &camera,
-            camera_from_primary: Some(&extrinsic),
-        }];
-        let problem = Problem {
-            obs: &obs[..],
-            kernel: (RobustKernelKind::Identity, 0.0),
-        };
         let pose = Pose {
             r: rotation([0.1, -0.2, 0.05]),
             t: Vec3F64::new(0.1, 0.0, 0.2),
         };
-        let residual = |pose: &Pose| {
-            let pc = extrinsic.transform_point(&pose.transform(obs[0].point_world));
-            [
-                240.0 * pc.x / pc.z + 320.0 - 300.0,
-                240.0 * pc.y / pc.z + 240.0 - 250.0,
-            ]
-        };
-        let r0 = residual(&pose);
-        let (_, g) = problem.normal_equations(&pose);
-        for k in 0..6 {
-            let mut d = Vec6F64::zeros();
-            d[k] = 1e-6;
-            let plus = residual(&pose.right_update(&d));
-            d[k] = -1e-6;
-            let minus = residual(&pose.right_update(&d));
-            let gk = ((plus[0] - minus[0]) * r0[0] + (plus[1] - minus[1]) * r0[1]) / 2e-6;
-            assert!(
-                (gk - g[k]).abs() < 1e-3 * (1.0 + gk.abs()),
-                "g[{k}] {} vs {gk}",
-                g[k]
+        for (deg, offset) in [
+            (40.0, Vec3F64::new(-0.1, 0.02, 0.05)),
+            (-70.0, Vec3F64::new(0.11, 0.0, -0.03)),
+            (10.0, Vec3F64::new(0.0, -0.2, 0.1)),
+        ] {
+            let extrinsic = Pose3d::new(yaw(deg), offset);
+            let rig = [RigObservation {
+                point_world: Vec3F64::new(0.4, -0.3, 3.0),
+                pixel: [300.0, 250.0],
+                camera: &camera,
+                camera_from_primary: Some(&extrinsic),
+            }];
+            let Some(o) = rig[..].observations().next() else {
+                panic!("one observation");
+            };
+            let pixel = |pose: &Pose| {
+                let pc = o.in_camera(pose);
+                [240.0 * pc.x / pc.z, 240.0 * pc.y / pc.z]
+            };
+            let jacobian = pose_jacobian_2x6(
+                &o.rotation(&pose),
+                o.point,
+                o.in_camera(&pose),
+                240.0,
+                240.0,
             );
+            for k in 0..6 {
+                let mut d = Vec6F64::zeros();
+                d[k] = 1e-6;
+                let plus = pixel(&pose.right_update(&d));
+                d[k] = -1e-6;
+                let minus = pixel(&pose.right_update(&d));
+                for row in 0..2 {
+                    let numeric = (plus[row] - minus[row]) / 2e-6;
+                    let analytic = jacobian[(row, k)];
+                    assert!(
+                        (numeric - analytic).abs() < 1e-6 * (1.0 + analytic.abs()),
+                        "yaw {deg}: J[{row}][{k}] {analytic} vs {numeric}"
+                    );
+                }
+            }
         }
     }
 

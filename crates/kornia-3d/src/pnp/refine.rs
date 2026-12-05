@@ -739,6 +739,25 @@ mod tests {
     use kornia_algebra::optim::Factor;
     use kornia_algebra::{Mat3F64, Vec3F64, SO3F64};
 
+    /// The signature shared by `refine_pose_lm` and `refine_pose_lm_numeric`.
+    type Refine = fn(
+        &[Vec3AF32],
+        &[Vec2F32],
+        &Mat3AF32,
+        &Mat3AF32,
+        &Vec3AF32,
+        Option<&PolynomialDistortion>,
+        &LMRefineParams,
+    ) -> Result<PnPResult, PnPError>;
+
+    /// Both paths: the routed entry point (analytic for these inputs) and the
+    /// generic one that distorted callers and other kernels still take, so the
+    /// work-frame fixes stay tested on it.
+    const PATHS: [(&str, Refine); 2] = [
+        ("refine_pose_lm", refine_pose_lm),
+        ("refine_pose_lm_numeric", refine_pose_lm_numeric),
+    ];
+
     fn k_default() -> Mat3AF32 {
         Mat3AF32::from_cols(
             Vec3AF32::new(800.0, 0.0, 0.0),
@@ -829,8 +848,7 @@ mod tests {
     // TEMP verification test (Claude): checks that `robust: Huber` actually
     // suppresses a gross outlier's influence on the LM solve, vs. plain L2.
     // Not part of the requested scaffold — delete or keep at your discretion.
-    #[test]
-    fn temp_huber_suppresses_outlier_influence() -> Result<(), PnPError> {
+    fn temp_huber_suppresses_outlier_influence_with(refine: Refine) -> Result<(), PnPError> {
         let points_world: [Vec3AF32; 6] = [
             Vec3AF32::new(0.0315, 0.03333, -0.10409),
             Vec3AF32::new(-0.0315, 0.03333, -0.10409),
@@ -852,7 +870,7 @@ mod tests {
         let initial_translation = Vec3AF32::new(0.0, 0.0, 1.0);
 
         // Baseline: LM on the 6 clean correspondences only.
-        let clean = refine_pose_lm(
+        let clean = refine(
             &points_world,
             &points_image,
             &k,
@@ -872,7 +890,7 @@ mod tests {
             points_image[0].y - 300.0,
         ));
 
-        let no_robust = refine_pose_lm(
+        let no_robust = refine(
             &points_world_out,
             &points_image_out,
             &k,
@@ -887,7 +905,7 @@ mod tests {
             robust_scale_sq: 25.0, // delta = 5px
             ..LMRefineParams::default()
         };
-        let with_huber = refine_pose_lm(
+        let with_huber = refine(
             &points_world_out,
             &points_image_out,
             &k,
@@ -947,6 +965,15 @@ mod tests {
     }
 
     #[test]
+    fn temp_huber_suppresses_outlier_influence() -> Result<(), PnPError> {
+        for (path, refine) in PATHS {
+            eprintln!("path: {path}");
+            temp_huber_suppresses_outlier_influence_with(refine)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_refine_pose_lm_insufficient_correspondences() {
         let k = k_default();
         let points_world = vec![Vec3AF32::new(0.1, 0.0, 1.0)];
@@ -1000,6 +1027,7 @@ mod tests {
         depth: f64,
         size: f64,
         outlier: Option<f64>,
+        refine: Refine,
     ) -> Result<MovedSceneResult, PnPError> {
         let rotation = SO3F64::exp(Vec3F64::new(0.2, -0.4, 0.7)).matrix();
         let centre = Vec3F64::new(1.0, 0.5, 0.25).normalize() * offset;
@@ -1031,7 +1059,7 @@ mod tests {
             camera_centre + Vec3F64::new(0.3, -0.5, 0.8).normalize() * (0.01 * depth);
         let start_translation = -(start_rotation * start_centre);
 
-        let result = refine_pose_lm(
+        let result = refine(
             &world,
             &image,
             &k_default(),
@@ -1067,40 +1095,42 @@ mod tests {
     /// keep working.
     #[test]
     fn refinement_does_not_depend_on_the_world_origin_or_scale() -> Result<(), PnPError> {
-        for (offset, depth, size) in [
-            (0.0, 6.0, 1.0),
-            (100.0, 6.0, 1.0),
-            (1_000.0, 6.0, 1.0),
-            (10_000.0, 6.0, 1.0),
-            (0.0, 100.0, 10.0),
-            (0.0, 300.0, 30.0),
-            (10_000.0, 300.0, 30.0),
-            (0.0, 6_000.0, 1_000.0),
-            (0.0, 0.3, 0.05),
-        ] {
-            let MovedSceneResult {
-                pose: result,
-                rotation_deg,
-                centre,
-                returned_rmse,
-                floor_rmse,
-            } = refine_moved_scene(offset, depth, size, None)?;
-            let scene = format!("scene {depth} away, {offset} from the origin");
-            assert!(
-                rotation_deg < 1e-3 && centre < 1e-3,
-                "{scene}: {rotation_deg}°, centre off by {centre} of the depth"
-            );
-            assert_eq!(result.converged, Some(true), "{scene}");
-            // The reported error is that of the returned pose, and the data is exact, so it is as
-            // small as an f32 pose allows: within one f32 step of the translation, in pixels.
-            assert_eq!(result.reproj_rmse, Some(returned_rmse), "{scene}");
-            let f32_step_px =
-                (800.0 * f64::from(f32::EPSILON) * Vec3F64::from(result.translation).length()
-                    / depth) as f32;
-            assert!(
-                returned_rmse < floor_rmse + f32_step_px + 1e-2,
-                "{scene}: RMSE {returned_rmse} px, true pose in f32 {floor_rmse} px"
-            );
+        for (path, refine) in PATHS {
+            for (offset, depth, size) in [
+                (0.0, 6.0, 1.0),
+                (100.0, 6.0, 1.0),
+                (1_000.0, 6.0, 1.0),
+                (10_000.0, 6.0, 1.0),
+                (0.0, 100.0, 10.0),
+                (0.0, 300.0, 30.0),
+                (10_000.0, 300.0, 30.0),
+                (0.0, 6_000.0, 1_000.0),
+                (0.0, 0.3, 0.05),
+            ] {
+                let MovedSceneResult {
+                    pose: result,
+                    rotation_deg,
+                    centre,
+                    returned_rmse,
+                    floor_rmse,
+                } = refine_moved_scene(offset, depth, size, None, refine)?;
+                let scene = format!("{path}: scene {depth} away, {offset} from the origin");
+                assert!(
+                    rotation_deg < 1e-3 && centre < 1e-3,
+                    "{scene}: {rotation_deg}°, centre off by {centre} of the depth"
+                );
+                assert_eq!(result.converged, Some(true), "{scene}");
+                // The reported error is that of the returned pose, and the data is exact, so it is as
+                // small as an f32 pose allows: within one f32 step of the translation, in pixels.
+                assert_eq!(result.reproj_rmse, Some(returned_rmse), "{scene}");
+                let f32_step_px =
+                    (800.0 * f64::from(f32::EPSILON) * Vec3F64::from(result.translation).length()
+                        / depth) as f32;
+                assert!(
+                    returned_rmse < floor_rmse + f32_step_px + 1e-2,
+                    "{scene}: RMSE {returned_rmse} px, true pose in f32 {floor_rmse} px"
+                );
+            }
         }
         Ok(())
     }
@@ -1115,7 +1145,7 @@ mod tests {
                 rotation_deg,
                 centre,
                 ..
-            } = refine_moved_scene(0.0, 6.0, 1.0, Some(distance))?;
+            } = refine_moved_scene(0.0, 6.0, 1.0, Some(distance), refine_pose_lm)?;
             assert!(
                 rotation_deg < 1e-2 && centre < 1e-3,
                 "outlier {distance} m away: {rotation_deg}°, centre off by {centre} of the depth"
@@ -1128,8 +1158,9 @@ mod tests {
     /// Half of the points 1 m from the camera and half 500 m away, as in an outdoor view of the
     /// ground and far buildings. A frame centred on all the points sits among the far ones and
     /// costs the near ones their f32 precision; LM then stalls short of the pose.
-    #[test]
-    fn near_points_keep_their_precision_next_to_far_ones() -> Result<(), PnPError> {
+    fn near_points_keep_their_precision_next_to_far_ones_with(
+        refine: Refine,
+    ) -> Result<(), PnPError> {
         let rotation = SO3F64::exp(Vec3F64::new(0.2, -0.4, 0.7)).matrix();
         let camera_centre = Vec3F64::new(0.3, -0.2, 0.1);
         let translation = -(rotation * camera_centre);
@@ -1149,7 +1180,7 @@ mod tests {
         let start_rotation =
             SO3F64::exp(Vec3F64::new(0.0, 0.5f64.to_radians(), 0.0)).matrix() * rotation;
         let start_centre = camera_centre + Vec3F64::new(0.6, -0.48, 0.64) * 0.01;
-        let result = refine_pose_lm(
+        let result = refine(
             &world,
             &image,
             &k_default(),
@@ -1171,11 +1202,21 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn near_points_keep_their_precision_next_to_far_ones() -> Result<(), PnPError> {
+        for (path, refine) in PATHS {
+            eprintln!("path: {path}");
+            near_points_keep_their_precision_next_to_far_ones_with(refine)?;
+        }
+        Ok(())
+    }
+
     /// Near points at 1 m and far ones from 1 km, with a start only 0.5 mm off: the frame must
     /// follow the near points, or LM's fixed step tolerance mistakes the needed step for
     /// convergence and returns the start. Half, and then only a fifth, of the points are near.
-    #[test]
-    fn a_small_start_error_next_to_far_points_is_corrected() -> Result<(), PnPError> {
+    fn a_small_start_error_next_to_far_points_is_corrected_with(
+        refine: Refine,
+    ) -> Result<(), PnPError> {
         for depths in [&[1.0, 1000.0][..], &[1.0, 1000.0, 1200.0, 1400.0, 1600.0]] {
             let mut world = Vec::new();
             for &z in depths {
@@ -1187,7 +1228,7 @@ mod tests {
                 .iter()
                 .map(|p| Vec2F32::new(800.0 * p.x / p.z + 640.0, 800.0 * p.y / p.z + 480.0))
                 .collect();
-            let result = refine_pose_lm(
+            let result = refine(
                 &world,
                 &image,
                 &k_default(),
@@ -1207,10 +1248,18 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_small_start_error_next_to_far_points_is_corrected() -> Result<(), PnPError> {
+        for (path, refine) in PATHS {
+            eprintln!("path: {path}");
+            a_small_start_error_next_to_far_points_is_corrected_with(refine)?;
+        }
+        Ok(())
+    }
+
     /// Points all at the same distance from the start camera: the near set used for the centre
     /// must still hold the third-nearest point, not be empty.
-    #[test]
-    fn points_at_one_distance_from_the_camera() -> Result<(), PnPError> {
+    fn points_at_one_distance_from_the_camera_with(refine: Refine) -> Result<(), PnPError> {
         let world = [
             Vec3AF32::new(1.0, 0.0, 5.0),
             Vec3AF32::new(-1.0, 0.0, 5.0),
@@ -1221,7 +1270,7 @@ mod tests {
             .iter()
             .map(|p| Vec2F32::new(800.0 * p.x / p.z + 640.0, 800.0 * p.y / p.z + 480.0))
             .collect();
-        let result = refine_pose_lm(
+        let result = refine(
             &world,
             &image,
             &k_default(),
@@ -1235,11 +1284,19 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn points_at_one_distance_from_the_camera() -> Result<(), PnPError> {
+        for (path, refine) in PATHS {
+            eprintln!("path: {path}");
+            points_at_one_distance_from_the_camera_with(refine)?;
+        }
+        Ok(())
+    }
+
     /// The work frame must map the pose back to f32 rounding: with no LM iteration the start
     /// translation comes back, also 10 km from the origin and for a start rotation that is not quite
     /// orthonormal (the frame must use the normalised rotation the solver uses).
-    #[test]
-    fn zero_iterations_return_the_start_translation() -> Result<(), PnPError> {
+    fn zero_iterations_return_the_start_translation_with(refine: Refine) -> Result<(), PnPError> {
         let rotation = SO3F64::exp(Vec3F64::new(0.2, -0.4, 0.7)).matrix();
         let centre = Vec3F64::new(1.0, 0.5, 0.25).normalize() * 10_000.0;
         let translation = Vec3F64::new(0.0, 0.0, 6.0) - rotation * centre;
@@ -1250,7 +1307,7 @@ mod tests {
         let image = vec![Vec2F32::new(640.0, 480.0); world.len()];
         for stretch in [1.0, 1.01] {
             let start = Mat3F64::from_cols_array(&rotation.to_cols_array().map(|v| v * stretch));
-            let result = refine_pose_lm(
+            let result = refine(
                 &world,
                 &image,
                 &k_default(),
@@ -1265,6 +1322,15 @@ mod tests {
                 moved < 0.05,
                 "stretch {stretch}: the translation moved by {moved} m"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_iterations_return_the_start_translation() -> Result<(), PnPError> {
+        for (path, refine) in PATHS {
+            eprintln!("path: {path}");
+            zero_iterations_return_the_start_translation_with(refine)?;
         }
         Ok(())
     }

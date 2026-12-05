@@ -1,8 +1,14 @@
-use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
+use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, Vec3F64};
 
 /// Whether every component of `v` is finite.
 #[inline]
 pub(crate) fn vec3_is_finite(v: Vec3AF32) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Whether every component of `v` is finite.
+#[inline]
+pub(crate) fn vec3f64_is_finite(v: Vec3F64) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
