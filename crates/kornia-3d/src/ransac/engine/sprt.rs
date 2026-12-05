@@ -1,7 +1,7 @@
 //! Wald's SPRT as a [`Verifier`] for raw minimal candidates.
 
 use super::{PointResidual, Verifier, VerifyContext, Workspace};
-use crate::ransac::sprt::{SPRTConfig, SPRTState, DEFAULT_BETA, DEFAULT_CHANCE_PROB};
+use crate::ransac::sprt::{SPRTConfig, DEFAULT_BETA, DEFAULT_CHANCE_PROB};
 use rand::{seq::SliceRandom, Rng, RngExt};
 
 /// Draws between reshuffles of the base evaluation order.
@@ -27,24 +27,36 @@ const RESHUFFLE_PERIOD: usize = 16;
 ///
 /// The decision threshold is fixed for the run, and the LLR steps change
 /// only with the incumbent's support, so both are computed once and cached.
+///
+/// Before a reliable incumbent exists, a candidate is not rejected within
+/// its first `grace` points, but the evidence from them counts: from the
+/// end of the grace period on, the candidate is rejected as soon as its LLR
+/// is above the threshold, wherever the walk first crossed it. A prior above
+/// the true inlier ratio therefore rejects good models (at the default
+/// prior, capped at 0.3, once that ratio is below about 15 %); a lower prior
+/// avoids it.
 pub(crate) struct SprtVerifier {
     config: SPRTConfig,
     threshold: f64,
     sample_size: usize,
     order: Vec<usize>,
     reshuffle_phase: usize,
-    /// A fresh walk's state, carrying the decision threshold.
-    initial: SPRTState,
+    /// Wald's decision threshold `A`, fixed for the run.
+    decision_threshold: f64,
     /// The support the cached steps were computed for: the incumbent's once
     /// it is reliable, 0 while the prior is used.
     steps_support: Option<usize>,
     inlier_step: f64,
     outlier_step: f64,
+    /// The LLR above which the cached steps reject: `decision_threshold`,
+    /// or `+∞` when they cannot tell a good model from a bad one.
+    reject_above: f64,
 }
 
 impl SprtVerifier {
-    /// Verify candidates against `config` with a strict `residual < threshold`
-    /// inlier test.
+    /// Verify candidates against `config` with the inclusive residual test
+    /// every scorer in this crate uses: a finite `residual <= threshold` is an
+    /// inlier.
     ///
     /// The point order is reshuffled on draws where
     /// `draws % RESHUFFLE_PERIOD == reshuffle_phase`: the generic driver
@@ -67,15 +79,17 @@ impl SprtVerifier {
             sample_size,
             order: (0..population).collect(),
             reshuffle_phase,
-            initial: SPRTState::new(&config, DEFAULT_BETA),
+            decision_threshold: config.calculate_threshold(DEFAULT_BETA),
             steps_support: None,
             inlier_step: 0.0,
             outlier_step: 0.0,
+            reject_above: f64::INFINITY,
         }
     }
 
-    /// The LLR steps for an incumbent with `best_support` inliers, cached
-    /// until the support they depend on changes.
+    /// The LLR steps for an incumbent with `best_support` inliers and the
+    /// LLR above which they reject, cached until the support they depend on
+    /// changes.
     ///
     /// They need the inlier ratio `eps`. Once a model with at least a
     /// minimal sample's support exists, use its *observed* ratio, never
@@ -83,8 +97,13 @@ impl SprtVerifier {
     /// good hypothesis look bad. Before that, cap the caller's prior at 0.3:
     /// an optimistic prior gives good hypotheses a positive LLR drift, so
     /// SPRT would reject the very models it should find.
+    ///
+    /// The test needs `eps` above the chance that a bad model matches a
+    /// point ([`DEFAULT_CHANCE_PROB`]). At or below it, an inlier would count
+    /// as evidence *against* the model, so a perfect model would be the first
+    /// rejected; such steps never reject, and every candidate is scored.
     #[inline]
-    fn llr_steps(&mut self, best_support: usize, reliable: bool) -> (f64, f64) {
+    fn llr_steps(&mut self, best_support: usize, reliable: bool) -> (f64, f64, f64) {
         let support = if reliable { best_support } else { 0 };
         if self.steps_support != Some(support) {
             let n = self.order.len();
@@ -95,11 +114,18 @@ impl SprtVerifier {
             };
             let eps = eps.clamp(1e-10, 1.0 - 1e-10);
             let delta = DEFAULT_CHANCE_PROB.clamp(1e-10, 1.0 - 1e-10);
-            self.inlier_step = (delta / eps).ln();
-            self.outlier_step = ((1.0 - delta) / (1.0 - eps)).ln();
+            if eps > delta {
+                self.inlier_step = (delta / eps).ln();
+                self.outlier_step = ((1.0 - delta) / (1.0 - eps)).ln();
+                self.reject_above = self.decision_threshold;
+            } else {
+                self.inlier_step = 0.0;
+                self.outlier_step = 0.0;
+                self.reject_above = f64::INFINITY;
+            }
             self.steps_support = Some(support);
         }
-        (self.inlier_step, self.outlier_step)
+        (self.inlier_step, self.outlier_step, self.reject_above)
     }
 }
 
@@ -121,10 +147,11 @@ impl<P: PointResidual, R: Rng> Verifier<P, R> for SprtVerifier {
             "SPRT was built for another population"
         );
         let reliable = cx.best_support >= self.sample_size;
-        let (inlier_step, outlier_step) = self.llr_steps(cx.best_support, reliable);
+        let (inlier_step, outlier_step, reject_above) = self.llr_steps(cx.best_support, reliable);
         // Before a reliable incumbent exists the prior is unverified: every
         // hypothesis gets a minimum look at the data before rejection, so a
-        // mismatched prior cannot starve the run of its first good model.
+        // few early outliers cannot reject a good model. The look does not
+        // help against a prior far above the true inlier ratio.
         let grace = if reliable {
             0
         } else {
@@ -140,18 +167,123 @@ impl<P: PointResidual, R: Rng> Verifier<P, R> for SprtVerifier {
         // cover both the residual and the observation lookup. `run` gives
         // this verifier one slot per observation, so the slice is in bounds.
         let residuals = &mut ws.residuals[..problem.num_observations()];
-        let mut state = self.initial;
+        let mut llr = 0.0;
         for k in 0..n {
             let index = self.order[(start + k) % n];
             // Lazy residuals: a rejected hypothesis never touches the rest.
             let residual = problem.residual(model, index);
             residuals[index] = residual;
-            state.update_with_steps(residual < self.threshold, inlier_step, outlier_step);
-            if state.is_rejected() && state.num_tested >= grace {
+            let is_inlier = residual.is_finite() && residual <= self.threshold;
+            llr += if is_inlier { inlier_step } else { outlier_step };
+            // The LLR keeps accumulating through the grace period; the
+            // decision applies from its last point on. (`SPRTState` stops
+            // at the first crossing, which would let a candidate that
+            // crossed early pass.)
+            if llr > reject_above && k + 1 >= grace {
                 return false;
             }
         }
         ws.residuals_complete = true;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ransac::engine::Problem;
+    use rand::{rngs::StdRng, SeedableRng};
+
+    /// Fixed residuals per observation; the model is ignored.
+    struct Fixed(Vec<f64>);
+
+    impl Problem for Fixed {
+        type Model = ();
+
+        fn num_observations(&self) -> usize {
+            self.0.len()
+        }
+
+        fn sample_size(&self) -> usize {
+            4
+        }
+
+        fn fit_minimal(&mut self, _sample: &[usize]) {}
+
+        fn candidates(&self) -> &[()] {
+            &[]
+        }
+    }
+
+    impl PointResidual for Fixed {
+        fn residual(&self, _model: &(), index: usize) -> f64 {
+            self.0[index]
+        }
+    }
+
+    /// Verifies one candidate before any incumbent exists (threshold 1, a
+    /// minimal sample of 4), visiting the points in the order `seed` draws.
+    fn verify_first(residuals: &[f64], epsilon: f64, delta: f64, seed: u64) -> bool {
+        let n = residuals.len();
+        let problem = Fixed(residuals.to_vec());
+        let mut verifier = SprtVerifier::new(SPRTConfig::new(epsilon, delta), 1.0, n, 4, 1);
+        let mut ws = Workspace::new(Vec::new());
+        ws.residuals = vec![0.0; n];
+        let cx = VerifyContext {
+            draws: 1,
+            best_support: 0,
+        };
+        let mut rng = StdRng::seed_from_u64(seed);
+        verifier.verify(&problem, &(), &cx, &mut ws, &mut rng)
+    }
+
+    /// 32 points give a 16-point grace period. A candidate with no inlier
+    /// crosses every boundary below within it (the default δ = 0.01 at the
+    /// 15th point); the walk used to stop there, so the candidate passed.
+    #[test]
+    fn crossing_during_grace_still_rejects() {
+        let outliers = [10.0; 32];
+        for delta in [0.01, 0.1, 0.5, 0.9] {
+            for seed in 0..8 {
+                assert!(
+                    !verify_first(&outliers, 0.5, delta, seed),
+                    "δ = {delta}, seed {seed}"
+                );
+            }
+        }
+    }
+
+    /// A larger δ lowers the decision boundary, so it rejects at least what a
+    /// smaller one rejects (same visiting order).
+    #[test]
+    fn rejection_is_monotone_in_delta() {
+        let mut residuals = [10.0; 32];
+        residuals[..4].fill(0.0);
+        let mut rejected_strict = 0;
+        for seed in 0..64 {
+            let strict = !verify_first(&residuals, 0.5, 0.1, seed);
+            let loose = !verify_first(&residuals, 0.5, 0.9, seed);
+            assert!(
+                !strict || loose,
+                "seed {seed}: δ = 0.1 rejects, δ = 0.9 admits"
+            );
+            rejected_strict += strict as usize;
+        }
+        assert!(rejected_strict > 0);
+    }
+
+    /// With a prior at or below the chance that a bad model matches a point,
+    /// inliers would count against a model; such a prior never rejects, and
+    /// every residual is written for exact scoring.
+    #[test]
+    fn prior_at_or_below_chance_never_rejects() {
+        for epsilon in [0.01, 0.04, DEFAULT_CHANCE_PROB] {
+            for r in [[0.0; 32], [10.0; 32]] {
+                assert!(verify_first(&r, epsilon, 0.01, 0), "ε = {epsilon}");
+            }
+        }
+        // Just above the chance rate, inliers count for the model again.
+        assert!(verify_first(&[0.0; 32], 0.06, 0.01, 0));
+        assert!(!verify_first(&[10.0; 32], 0.06, 0.9, 0));
     }
 }

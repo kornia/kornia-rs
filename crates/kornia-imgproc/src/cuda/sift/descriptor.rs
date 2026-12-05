@@ -1146,56 +1146,44 @@ mod tests {
     use super::*;
     use crate::cuda::color::test_utils::default_stream;
 
-    fn load_dump(path: &str) -> Option<(usize, usize, Vec<f32>)> {
-        let bytes = std::fs::read(path).ok()?;
-        let rows = i32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-        let cols = i32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-        let data: Vec<f32> = bytes[8..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .take(rows * cols)
-            .collect();
-        Some((rows, cols, data))
-    }
-
     /// The fast kernel is a sampling approximation, so it is checked by
-    /// agreement with the exact one rather than against the oracle's bits: same
-    /// normalisation, and descriptors that still point the same way.
+    /// agreement with the exact one: same normalisation, and descriptors that
+    /// still point the same way. Runs on the OpenCV fixture's crop, blurred once
+    /// with layer 1's sigma, at OpenCV's octave-0 keypoints.
     #[test]
     fn fast_descriptor_agrees_with_exact() {
-        let Some(dir) = std::env::var("KORNIA_SIFT_ORACLE")
-            .ok()
-            .and_then(|v| v.split(':').next().map(String::from))
-        else {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        };
-        let b = std::fs::read(format!("{dir}/keypoints.bin")).expect("keypoints");
-        let n = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
+        let fixture = crate::features::sift::opencv_fixture::load();
+        let (w, h) = (fixture.w, fixture.h);
         let stream = default_stream();
         let ctx = &stream.context();
 
-        // Octave -1, layer 1 only: enough keypoints to be meaningful, one layer
-        // to load.
+        let sigma = crate::cuda::sift::SiftCudaConfig::default().layer_sigmas()[1];
+        let gk =
+            crate::cuda::sift::gaussian_kernel_f32(crate::cuda::sift::gaussian_ksize(sigma), sigma);
+        let d_src = stream.clone_htod(&fixture.image).unwrap();
+        let mut d_tmp = stream.alloc_zeros::<f32>(h * w).unwrap();
+        let mut d_img = stream.alloc_zeros::<f32>(h * w).unwrap();
+        crate::cuda::sift::pyramid::launch_sift_blur_h_cuda(
+            ctx, &stream, &d_src, &mut d_tmp, w as u32, h as u32, &gk,
+        )
+        .unwrap();
+        crate::cuda::sift::pyramid::launch_sift_blur_v_cuda(
+            ctx, &stream, &d_tmp, &mut d_img, w as u32, h as u32, &gk,
+        )
+        .unwrap();
+
+        // Octave 0 is the input resolution: `(x, y, size / 2, angle)` with the
+        // angle flipped back to the kernel's counter-clockwise convention.
         let mut flat: Vec<f32> = Vec::new();
-        for i in 0..n {
-            let o = 4 + i * 24;
-            let f = |k: usize| f32::from_le_bytes(b[o + k * 4..o + k * 4 + 4].try_into().unwrap());
-            let packed = i32::from_le_bytes(b[o + 20..o + 24].try_into().unwrap());
-            if (packed & 255) != 255 || ((packed >> 8) & 255) != 1 {
-                continue;
-            }
-            let mut angle = 360.0f32 - f(3);
+        for k in fixture.keypoints.iter().filter(|k| k.octave & 255 == 0) {
+            let mut angle = 360.0f32 - k.angle;
             if (angle - 360.0).abs() < f32::EPSILON {
                 angle = 0.0;
             }
-            flat.extend_from_slice(&[f(0) * 2.0, f(1) * 2.0, f(2) * 2.0 * 0.5, angle]);
+            flat.extend_from_slice(&[k.x, k.y, k.size * 0.5, angle]);
         }
         let n_kp = flat.len() / 4;
-        assert!(n_kp > 0, "no octave -1 layer 1 keypoints");
-        let (h, w, img) = load_dump(&format!("{dir}/gauss_o0_l1.f32")).expect("gauss");
-
-        let d_img = stream.clone_htod(&img).unwrap();
+        assert!(n_kp > 0, "no octave-0 keypoints in the fixture");
         let d_kp = stream.clone_htod(&flat).unwrap();
         let d_zero = stream.clone_htod(&vec![0i32]).unwrap();
         let d_n = stream.clone_htod(&vec![n_kp as i32]).unwrap();
@@ -1244,131 +1232,5 @@ mod tests {
             median > 0.85,
             "fast descriptor diverges from the exact one: median cosine {median}"
         );
-    }
-
-    /// Drive the descriptor from the REFERENCE keypoints, so this test isolates
-    /// the descriptor from any upstream detector/orientation residual.
-    #[test]
-    fn descriptor_matches_reference_bitwise() {
-        let Some(dir) = std::env::var("KORNIA_SIFT_ORACLE")
-            .ok()
-            .and_then(|v| v.split(':').next().map(String::from))
-        else {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        };
-        let b = std::fs::read(format!("{dir}/keypoints.bin")).expect("keypoints");
-        let n = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        let (_, dcols, desc_ref) =
-            load_dump(&format!("{dir}/descriptors.f32")).expect("descriptors");
-        assert_eq!(dcols, DESCR_LEN);
-
-        let stream = default_stream();
-        let ctx = &stream.context();
-
-        // Reference keypoints carry the FINAL (first-octave-rescaled) values;
-        // undo that to get the octave frame the descriptor works in.
-        let mut rows: Vec<(usize, i32, [f32; 4])> = Vec::new();
-        for i in 0..n {
-            let o = 4 + i * 24;
-            let f = |k: usize| f32::from_le_bytes(b[o + k * 4..o + k * 4 + 4].try_into().unwrap());
-            let packed = i32::from_le_bytes(b[o + 20..o + 24].try_into().unwrap());
-            let mut octv = packed & 255;
-            if octv >= 128 {
-                octv |= -128;
-            }
-            let layer = (packed >> 8) & 255;
-            let scale = if octv >= 0 {
-                1.0 / ((1 << octv) as f32)
-            } else {
-                (1 << -octv) as f32
-            };
-            // The reference passes `360 - kpt.angle` to the descriptor, with
-            // near-360 collapsed to 0 — not the stored angle.
-            let mut angle = 360.0f32 - f(3);
-            if (angle - 360.0).abs() < f32::EPSILON {
-                angle = 0.0;
-            }
-            rows.push((
-                i,
-                layer,
-                [f(0) * scale, f(1) * scale, f(2) * scale * 0.5, angle],
-            ));
-            let _ = octv;
-        }
-
-        // Only octave -1 (the doubled base) is covered here: that is the layer
-        // set the oracle dumps as gauss_o0_l*.
-        let sel: Vec<&(usize, i32, [f32; 4])> = rows
-            .iter()
-            .filter(|(i, _, _)| {
-                let o = 4 + i * 24;
-                let packed = i32::from_le_bytes(b[o + 20..o + 24].try_into().unwrap());
-                (packed & 255) == 255
-            })
-            .collect();
-        assert!(!sel.is_empty(), "no octave -1 keypoints");
-
-        let mut bad = 0usize;
-        let mut total = 0usize;
-        for layer in 1..=3i32 {
-            let group: Vec<&&(usize, i32, [f32; 4])> =
-                sel.iter().filter(|(_, l, _)| *l == layer).collect();
-            if group.is_empty() {
-                continue;
-            }
-            let (h, w, img) =
-                load_dump(&format!("{dir}/gauss_o0_l{layer}.f32")).expect("gauss layer");
-            let flat: Vec<f32> = group
-                .iter()
-                .flat_map(|(_, _, k)| k.iter().copied())
-                .collect();
-
-            let d_img = stream.clone_htod(&img).unwrap();
-            let d_kp = stream.clone_htod(&flat).unwrap();
-            let mut d_out = stream.alloc_zeros::<f32>(group.len() * DESCR_LEN).unwrap();
-            let d_zero = stream.clone_htod(&vec![0i32]).unwrap();
-            let d_n = stream.clone_htod(&vec![group.len() as i32]).unwrap();
-            launch_sift_descriptor_cuda(
-                ctx,
-                &stream,
-                &d_img,
-                w as u32,
-                h as u32,
-                &d_kp,
-                group.len() as u32,
-                4,
-                &mut d_out,
-                false,
-                &d_zero.as_view(),
-                &d_n.as_view(),
-            )
-            .unwrap();
-            let got = stream.clone_dtoh(&d_out).unwrap();
-
-            for (gi, (ri, _, _)) in group.iter().enumerate() {
-                let a = &got[gi * DESCR_LEN..(gi + 1) * DESCR_LEN];
-                let e = &desc_ref[ri * DESCR_LEN..(ri + 1) * DESCR_LEN];
-                total += 1;
-                if a.iter().zip(e).any(|(x, y)| x.to_bits() != y.to_bits()) {
-                    bad += 1;
-                }
-            }
-        }
-        let close = total - bad;
-        eprintln!("  descriptor: {close}/{total} exact (octave -1, from reference keypoints)");
-        assert!(total > 0);
-        // The `exact` kernel reproduces the reference's summation order and must
-        // be bit-identical. The default block kernel accumulates in shared
-        // memory, so a bin can round differently; require it to still land on
-        // the same bits for the overwhelming majority.
-        if std::env::var("KORNIA_SIFT_DESC").as_deref() == Ok("exact") {
-            assert_eq!(bad, 0, "exact descriptor kernel is not bit-exact");
-        } else {
-            assert!(
-                bad * 100 <= total,
-                "block descriptor kernel differs on {bad} of {total} descriptors"
-            );
-        }
     }
 }

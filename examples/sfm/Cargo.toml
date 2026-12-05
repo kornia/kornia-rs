@@ -18,6 +18,8 @@ rayon = { workspace = true }
 rerun = { workspace = true }
 
 [dev-dependencies]
+gstreamer = { workspace = true }
+gstreamer-app = { workspace = true }
 tempfile = { workspace = true }
 
 # CUDA is opt-in so a plain `cargo build/clippy --workspace` does not enable

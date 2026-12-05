@@ -12,7 +12,7 @@ default-members = ["crates/*"]
 [workspace.package]
 version = "0.2.0"
 authors = ["kornia.org <edgar@kornia.org>"]
-edition = "2021"
+edition = "2024"
 rust-version = "1.89"
 description = "Low-level 3D computer vision library in Rust"
 readme = "README.md"
@@ -36,10 +36,10 @@ candle-transformers = { version = "0.11.0" }
 circular-buffer = "2.0"
 criterion = "0.8"
 ctrlc = "3.5"
-cudarc = "0.19"
+cudarc = "0.19.10"
 env_logger = "0.11"
 faer = "=0.24.4"
-glam = "0.33"
+glam = "0.34"
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-video = "0.25"
@@ -71,6 +71,7 @@ kornia-oxide-kernels = { path = "crates/kornia-oxide-kernels", version = "0.2.0"
 kornia-tensor = { path = "crates/kornia-tensor", version = "0.2.0" }
 kornia-tensor-ops = { path = "crates/kornia-tensor-ops", version = "0.2.0" }
 kornia-vlm = { path = "crates/kornia-vlm", version = "0.2.0" }
+libm = "0.2"
 log = "0.4"
 minijinja = { version = "2.20", features = ["loader"] }
 nalgebra = "0.35"
@@ -111,3 +112,13 @@ unsafe_code = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Free-threaded stress run (`py-test-threaded`, every test 8 threads x 50
+# iterations): optimized so it finishes in minutes, but keeps debug assertions
+# and overflow checks, and skips LTO to build fast (#1456).
+[profile.py-threaded]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+lto = false
+codegen-units = 16

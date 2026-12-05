@@ -1,6 +1,66 @@
-use super::kernels::*;
 use super::ransac::*;
 use super::*;
+use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Soa};
+
+// Adapters from the former two-view kernel names to the shared residual
+// kernels, so the scenario tests below keep their original form.
+fn score_inliers_f(
+    f: &Mat3F64,
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    t: f64,
+    mask: &mut [bool],
+) -> (usize, f64) {
+    sampson::score_inclusive(&coeffs(f), Soa::new(a, b, c, d), t, mask)
+}
+
+fn score_inliers_h(
+    h: &Mat3F64,
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    t: f64,
+    mask: &mut [bool],
+) -> (usize, f64) {
+    transfer::score_inclusive(&coeffs(h), Soa::new(a, b, c, d), t, mask)
+}
+
+fn score_inliers_f_upper_bound(
+    f: &Mat3F64,
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    t: f64,
+    prune_at: usize,
+) -> Option<usize> {
+    sampson::support_upper_bound(&coeffs(f), Soa::new(a, b, c, d), t, prune_at)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_inliers_f_bounded_masked(
+    f: &Mat3F64,
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    t: f64,
+    mask: &mut [bool],
+    best_count: usize,
+    best_sum: f64,
+) -> Option<(usize, f64)> {
+    sampson::score_inclusive_bounded(
+        &coeffs(f),
+        Soa::new(a, b, c, d),
+        t,
+        mask,
+        best_count,
+        best_sum,
+    )
+}
 
 /// Next value in `[0, 1)` of the tests' 64-bit LCG (Knuth's MMIX constants),
 /// for deterministic data without extra RNG dependencies.
@@ -66,6 +126,47 @@ fn ry5_scene_with_outliers() -> Ry5Scene {
     Ry5Scene { x1, x2, r, t, k }
 }
 
+/// The two-view scorers reuse one mask across candidates. Scoring a weak
+/// model after a strong one, without clearing, must leave exactly the weak
+/// model's inliers marked: no stale `true` from the previous candidate.
+#[test]
+fn reused_mask_carries_no_stale_inliers() {
+    let scene = ry5_scene_with_outliers();
+    let k_inv = scene.k.inverse();
+    let strong =
+        crate::pose::lm_pose::fundamental_from_rt(&scene.r, &scene.t, &k_inv, &k_inv.transpose());
+    let weak = crate::pose::lm_pose::fundamental_from_rt(
+        &scene.r,
+        &Vec3F64::new(0.0, 0.5, 0.0),
+        &k_inv,
+        &k_inv.transpose(),
+    );
+    let points = PointPairs::new(&scene.x1, &scene.x2);
+    let thresh_sq = 1.0;
+    let mut mask = vec![false; points.len()];
+    let (strong_count, _) = points.sampson(&strong, thresh_sq, &mut mask);
+    let (weak_count, _) = points.sampson(&weak, thresh_sq, &mut mask);
+    let expect: Vec<bool> = scene
+        .x1
+        .iter()
+        .zip(&scene.x2)
+        .map(|(a, b)| crate::pose::sampson_distance(&weak, a, b) <= thresh_sq)
+        .collect();
+    assert!(strong_count > weak_count, "{strong_count} vs {weak_count}");
+    assert_eq!(mask, expect);
+    assert_eq!(weak_count, expect.iter().filter(|&&k| k).count());
+    // The same reuse through the transfer scorer, with H = I.
+    let h = Mat3F64::IDENTITY;
+    let _ = points.transfer(&h, 4.0, &mut mask);
+    let expect: Vec<bool> = scene
+        .x1
+        .iter()
+        .zip(&scene.x2)
+        .map(|(a, b)| (a.x - b.x).powi(2) + (a.y - b.y).powi(2) <= 4.0)
+        .collect();
+    assert_eq!(mask, expect);
+}
+
 #[test]
 fn test_ransac_fundamental_basic() {
     let (x1, x2, _, _, _) = synthetic_two_view(50, 0.0, 0);
@@ -75,8 +176,8 @@ fn test_ransac_fundamental_basic() {
         threshold: 1.0,
         min_inliers: 10,
         random_seed: Some(0),
-        confidence: None,
         refit: false,
+        ..Default::default()
     };
     let res = ransac_fundamental(&x1, &x2, &params).unwrap();
     assert!(res.inlier_count >= params.min_inliers);
@@ -90,8 +191,8 @@ fn test_ransac_fundamental_seven_matches_and_all_roots() -> Result<(), TwoViewEr
         threshold: 1e-4,
         min_inliers: 7,
         random_seed: Some(0),
-        confidence: None,
         refit: true,
+        ..Default::default()
     };
     let minimal = ransac_fundamental(&x1[..7], &x2[..7], &params)?;
     assert_eq!(minimal.inlier_count, 7);
@@ -105,7 +206,7 @@ fn test_ransac_fundamental_seven_matches_and_all_roots() -> Result<(), TwoViewEr
         x1.len(),
         "all roots of the sample must be scored"
     );
-    assert!(full.score.is_finite());
+    assert!(full.residual_sum.is_finite());
     Ok(())
 }
 
@@ -125,8 +226,8 @@ fn test_ransac_fundamental_refit_improves_accuracy() {
         threshold: 2.0,
         min_inliers: 15,
         random_seed: Some(42),
-        confidence: None,
         refit: false,
+        ..Default::default()
     };
     let refit_params = RansacParams {
         refit: true,
@@ -182,8 +283,8 @@ fn test_ransac_essential_5pt_recovers_known_e() {
         threshold: 2.0,
         min_inliers: 30,
         random_seed: Some(42),
-        confidence: None,
         refit: false,
+        ..Default::default()
     };
     let res = ransac_essential_5pt(&x1, &x2, &k, &k, &params).unwrap();
     // First 100 are inliers; we expect to flag the vast majority.
@@ -249,17 +350,77 @@ fn test_ransac_fundamental_invalid_input() {
 
 #[test]
 fn test_ransac_confidence_validation_and_defaults() {
-    let mut params = RansacParams::default();
-    assert_eq!(ransac_confidence(&params, 0.9999).unwrap(), 0.9999);
-    assert_eq!(ransac_confidence(&params, 0.99).unwrap(), 0.99);
+    let (x1, x2, _, _, _) = synthetic_two_view(20, 0.0, 0);
+    assert_eq!(RansacParams::default().confidence, 0.9999);
+    assert_eq!(TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.confidence, 0.99);
 
     for confidence in [0.0, 1.0, f64::NAN, f64::INFINITY] {
-        params.confidence = Some(confidence);
+        let params = RansacParams {
+            confidence,
+            ..Default::default()
+        };
         assert!(matches!(
-            ransac_confidence(&params, 0.9999),
+            ransac_fundamental(&x1, &x2, &params),
             Err(TwoViewError::InvalidConfidence { .. })
         ));
     }
+    for threshold in [-1.0, f64::NAN, f64::INFINITY] {
+        let params = RansacParams {
+            threshold,
+            ..Default::default()
+        };
+        assert!(matches!(
+            ransac_fundamental(&x1, &x2, &params),
+            Err(TwoViewError::InvalidThreshold { .. })
+        ));
+    }
+}
+
+#[test]
+fn test_ransac_essential_5pt_normalized_recovers_known_e() {
+    let Ry5Scene { x1, x2, r, t, k } = ry5_scene_with_outliers();
+    let k_inv = k.inverse();
+    let norm = |pts: &[Vec2F64]| -> Vec<Vec2F64> {
+        pts.iter()
+            .map(|p| {
+                let h = k_inv * Vec3F64::new(p.x, p.y, 1.0);
+                Vec2F64::new(h.x / h.z, h.y / h.z)
+            })
+            .collect()
+    };
+    let x1n = norm(&x1);
+    let x2n = norm(&x2);
+    let tx = Mat3F64::from_cols(
+        Vec3F64::new(0.0, t.z, -t.y),
+        Vec3F64::new(-t.z, 0.0, t.x),
+        Vec3F64::new(t.y, -t.x, 0.0),
+    );
+    let e_true = tx * r;
+
+    let params = RansacParams {
+        max_iterations: 500,
+        threshold: 2.0 / 500.0,
+        min_inliers: 30,
+        random_seed: Some(42),
+        ..RansacParams::DEFAULT_NORMALIZED
+    };
+    let res = ransac_essential_5pt_normalized(&x1n, &x2n, &params).unwrap();
+    let inl_in_first_100 = res.inliers[..100].iter().filter(|&&b| b).count();
+    assert!(
+        inl_in_first_100 >= 90,
+        "expected >=90/100 true inliers, got {inl_in_first_100}"
+    );
+    let flat_true = e_true.to_cols_array();
+    let norm_true: f64 = flat_true.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let flat_est = res.model.to_cols_array();
+    let norm_est: f64 = flat_est.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let cos: f64 = flat_true
+        .iter()
+        .zip(&flat_est)
+        .map(|(a, b)| (a / norm_true) * (b / norm_est))
+        .sum::<f64>()
+        .abs();
+    assert!(cos > 0.99, "essential matrix cosine similarity {cos}");
 }
 
 #[test]
@@ -321,7 +482,7 @@ fn test_score_inliers_h_matches_scalar() {
     let mut count_ref = 0usize;
     let mut score_ref = 0.0f64;
     for i in 0..x1.len() {
-        let d = homography_reproj_error(&h, &x1[i], &x2[i]);
+        let d = transfer::transfer(&coeffs(&h), x1[i], x2[i]);
         if d <= thresh_sq {
             inl_ref[i] = true;
             count_ref += 1;
@@ -636,26 +797,13 @@ fn test_f_upper_bound_never_undercounts_exact_scorer() {
             let mut mask = vec![false; n];
             let (exact, _) =
                 score_inliers_f(&f_mat, &x1_x, &x1_y, &x2_x, &x2_y, threshold, &mut mask);
-            let scalar = |prune_at| {
-                score_inliers_f_upper_bound_scalar(
-                    f_score_coefficients(&f_mat),
-                    &x1_x,
-                    &x1_y,
-                    &x2_x,
-                    &x2_y,
-                    threshold,
-                    prune_at,
-                )
-            };
-            let dispatched = |prune_at| {
+            let bound = |prune_at| {
                 score_inliers_f_upper_bound(&f_mat, &x1_x, &x1_y, &x2_x, &x2_y, threshold, prune_at)
             };
-            for bound in [&scalar as &dyn Fn(usize) -> Option<usize>, &dispatched] {
-                assert!(bound(0).unwrap_or(0) >= exact, "n={n} t={threshold}");
-                for prune_at in [exact.saturating_sub(1), exact, exact + 1] {
-                    if bound(prune_at).is_none() {
-                        assert!(exact <= prune_at, "pruned a winner: n={n} t={threshold}");
-                    }
+            assert!(bound(0).unwrap_or(0) >= exact, "n={n} t={threshold}");
+            for prune_at in [exact.saturating_sub(1), exact, exact + 1] {
+                if bound(prune_at).is_none() {
+                    assert!(exact <= prune_at, "pruned a winner: n={n} t={threshold}");
                 }
             }
         }
@@ -688,19 +836,21 @@ fn test_ransac_homography_adaptive_stops_early_on_clean_data() {
         threshold: 0.1,
         min_inliers: 25,
         random_seed: Some(42),
-        confidence: None,
         refit: false,
+        ..Default::default()
     };
-    let start = std::time::Instant::now();
     let res = ransac_homography(&x1, &x2, &params).unwrap();
-    let elapsed = start.elapsed();
     assert_eq!(res.inlier_count, x1.len(), "should find all inliers");
-    // Generous bound — even with collinearity-rejection overhead, 30 points
-    // on clean data is well under 10ms on any dev machine. A runaway loop
-    // (e.g., adaptive termination broken) would be orders of magnitude slower.
+    assert_eq!(
+        res.termination_reason,
+        crate::ransac::TerminationReason::FullSupport
+    );
+    // Clean data must hit full support in a handful of draws rather than
+    // burning through the 2000-draw budget.
     assert!(
-        elapsed.as_millis() < 50,
-        "adaptive termination should be fast on clean data, took {elapsed:?}"
+        res.num_iterations < 50,
+        "adaptive termination should stop early on clean data, ran {} draws",
+        res.num_iterations
     );
 }
 
@@ -730,8 +880,8 @@ fn test_ransac_homography_basic() {
         threshold: 1e-6,
         min_inliers: 12,
         random_seed: Some(0),
-        confidence: None,
         refit: false,
+        ..Default::default()
     };
     let res = ransac_homography(&x1, &x2, &params).unwrap();
     assert!(res.inlier_count >= params.min_inliers);
@@ -768,19 +918,187 @@ fn test_default_triangulation_config_values() {
     assert_eq!(tri.cheirality_ambiguity_max, 0.7);
 }
 
-/// End-to-end two-view pose estimation on real EuRoC MH_01_easy images.
+/// The ORB matches of the EuRoC MH_01_easy pair, as `[x1, y1, x2, y2]` pixels.
 ///
-/// Reads two grayscale frames, runs ORB detection + matching, estimates
-/// the relative pose via `TwoViewEstimator::estimate`, and compares
-/// against ground truth camera-frame pose.
+/// Frozen from [`mh01_orb_matches`] (kornia-imgproc's ORB on `tests/data/mh01_frame{1,2}.png`)
+/// on aarch64: detecting cost seconds in a debug build and tested nothing of the pose. The live
+/// matches still run through the same checks in `test_two_view_euroc_mh01_orb`, release only;
+/// they are not compared with these, since ORB's `f32` SIMD paths may differ across targets.
+const MH01_ORB_MATCHES: [[f32; 4]; 38] = [
+    [92.0, 402.0, 31.0, 458.0],
+    [410.0, 373.0, 403.2, 396.00003],
+    [540.0, 299.0, 545.0, 294.0],
+    [616.0, 237.0, 624.0, 224.40001],
+    [618.0, 126.0, 618.0, 106.0],
+    [498.0, 425.0, 505.2, 440.40002],
+    [384.0, 203.0, 357.6, 207.6],
+    [698.0, 94.0, 701.0, 70.0],
+    [244.8, 104.4, 180.0, 99.36],
+    [357.6, 164.40001, 330.04803, 162.43202],
+    [540.0, 298.80002, 544.80005, 294.0],
+    [520.80005, 177.6, 518.4, 163.20001],
+    [568.80005, 205.20001, 571.2, 192.0],
+    [399.6, 81.600006, 384.0, 66.0],
+    [188.64001, 264.96002, 120.960014, 298.94403],
+    [457.92, 407.52002, 457.92004, 426.81604],
+    [273.6, 210.24, 226.36803, 224.64001],
+    [470.88, 253.44, 468.28806, 255.74402],
+    [540.0, 298.08002, 544.32, 293.76],
+    [548.64, 220.32, 551.52, 210.24],
+    [616.32, 126.72, 617.76, 106.560005],
+    [561.60004, 198.72, 563.32806, 184.89601],
+    [540.0, 397.44, 549.504, 409.53604],
+    [456.19205, 407.80804, 458.26563, 425.088],
+    [549.504, 221.18402, 551.23206, 210.81602],
+    [437.5296, 149.29921, 424.00974, 137.35527],
+    [549.504, 219.8016, 551.57764, 209.43361],
+    [642.81604, 157.5936, 644.8896, 138.9312],
+    [456.19202, 406.4256, 457.8509, 427.99106],
+    [475.26913, 149.29921, 468.7995, 137.35527],
+    [674.3348, 126.90433, 677.81836, 107.49543],
+    [634.5216, 174.1824, 637.00995, 156.76416],
+    [232.90675, 101.52346, 164.82634, 96.74589],
+    [594.2108, 86.59354, 591.22485, 65.69165],
+    [671.84644, 128.39731, 677.81836, 107.49543],
+    [465.8135, 394.1499, 465.81354, 408.48264],
+    [652.139, 121.828156, 652.139, 100.32907],
+    [472.97992, 146.91043, 465.81354, 136.16089],
+];
+
+/// The fixture printed and checked by `kornia-py/scripts/derive_mh01_gt.py`.
+/// The first three rows hold the rotation in the estimator's `X_cam2 = R · X_cam1 + t`
+/// convention. The last row holds the camera 2 centre direction in camera 1.
+fn mh01_gt_pose() -> (Mat3F64, Vec3F64) {
+    let values = include_str!("../../../tests/data/mh01_gt_pose.txt")
+        .split_ascii_whitespace()
+        .map(str::parse)
+        .collect::<Result<Vec<f64>, _>>()
+        .expect("MH01 pose fixture must contain numbers");
+    let [r00, r01, r02, r10, r11, r12, r20, r21, r22, tx, ty, tz] =
+        <[f64; 12]>::try_from(values).expect("MH01 pose fixture must contain 12 values");
+    (
+        Mat3F64::from_cols_array(&[r00, r10, r20, r01, r11, r21, r02, r12, r22]),
+        Vec3F64::new(tx, ty, tz).normalize(),
+    )
+}
+
+/// Checks the two-view pose of the EuRoC MH_01_easy pair estimated from `pts1` ↔ `pts2` against
+/// ground truth.
 ///
 /// Frame pair: 1403636633263555584 → 1403636634263555584 (20 frames apart).
-/// Ground truth camera-frame relative pose (Vicon-derived; see
-/// `kornia-py/scripts/derive_mh01_gt.py` — Δ=0 ns match at both frames):
-///   - Rotation: 2.7021°
+/// Post-processed EuRoC ground-truth estimate (from `state_groundtruth_estimate0`; see
+/// `kornia-py/scripts/derive_mh01_gt.py` — Δ=0 ns match at both frames), as camera 2 in camera 1:
+///   - Rotation: 2.7021° about [-0.419, 0.014, 0.908]; [`mh01_gt_pose`] loads its transpose,
+///     the estimator's convention
 ///   - Translation: 658.5mm, direction [0.2422, -0.2330, 0.9418]
+///
+/// The inverse pose fails both checks: its rotation is 5.40° from the GT, and its camera centre
+/// points the other way.
+fn assert_mh01_pose(pts1: &[Vec2F64], pts2: &[Vec2F64]) {
+    // EuRoC MH_01_easy cam0 intrinsics.
+    let k = Mat3F64::from_cols(
+        Vec3F64::new(458.654, 0.0, 0.0),
+        Vec3F64::new(0.0, 457.296, 0.0),
+        Vec3F64::new(367.215, 248.375, 1.0),
+    );
+
+    let est = TwoViewEstimator::builder()
+        .epipolar_solver(Fundamental8ptSolver {
+            ransac: RansacParams {
+                max_iterations: 2000,
+                threshold: 1.0,
+                min_inliers: 15,
+                random_seed: Some(42),
+                refit: true,
+                ..Default::default()
+            },
+        })
+        .homography_ransac(RansacParams {
+            max_iterations: 2000,
+            threshold: 1.0,
+            min_inliers: 8,
+            random_seed: Some(42),
+            refit: false,
+            ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
+        })
+        .triangulation(TriangulationConfig {
+            min_parallax_deg: 0.5,
+            ..TriangulationConfig::default()
+        })
+        .build();
+
+    let result = est
+        .estimate(pts1, pts2, &k, &k)
+        .unwrap_or_else(|e| panic!("MH01 estimate on {} matches failed: {e:?}", pts1.len()));
+
+    // Should select fundamental model (general motion, not planar).
+    assert!(
+        matches!(result.model, TwoViewModel::Fundamental(_)),
+        "expected fundamental model"
+    );
+
+    // Geodesic rotation error against the GT rotation, axis included. The estimate is 0.17° off
+    // (frozen and live ORB matches alike); the inverse pose is 5.40° off, and a 2.70° rotation
+    // about an axis more than about 10.6° from the GT one is over the bound.
+    let (gt_rotation, gt_centre_dir) = mh01_gt_pose();
+    let rot_err = rot_err_deg(&result.rotation, &gt_rotation);
+    assert!(
+        rot_err < 0.5,
+        "rotation error too large: {rot_err:.2}° from the GT rotation"
+    );
+
+    // Check the direction to camera 2's centre in camera 1, `-Rᵀ t` in the estimate's
+    // `X_cam2 = R · X_cam1 + t` convention: GT is [0.242, -0.233, 0.942]. Signed, so the inverse
+    // pose, whose centre points the other way, fails it. Pre-LM the error was ~8°; post-LM
+    // Sampson refinement pulls it under 5° on this pair.
+    let centre = -(result.rotation.transpose() * result.translation).normalize();
+    let t_err_deg = centre
+        .dot(gt_centre_dir)
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
+    assert!(
+        t_err_deg < 5.0,
+        "camera-centre direction error too large: {t_err_deg:.2}°"
+    );
+
+    // Should have triangulated some points.
+    assert!(
+        !result.points3d.is_empty(),
+        "expected triangulated 3D points"
+    );
+}
+
+/// End-to-end two-view pose estimation on real EuRoC MH_01_easy matches: [`MH01_ORB_MATCHES`].
 #[test]
 fn test_two_view_euroc_mh01() {
+    let pts1: Vec<Vec2F64> = MH01_ORB_MATCHES
+        .iter()
+        .map(|m| Vec2F64::new(m[0] as f64, m[1] as f64))
+        .collect();
+    let pts2: Vec<Vec2F64> = MH01_ORB_MATCHES
+        .iter()
+        .map(|m| Vec2F64::new(m[2] as f64, m[3] as f64))
+        .collect();
+    assert_mh01_pose(&pts1, &pts2);
+}
+
+/// The same check on matches ORB computes now, from the two frames.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "about 4 s of ORB in a debug build; runs in the release test job"
+)]
+fn test_two_view_euroc_mh01_orb() {
+    let (pts1, pts2) = mh01_orb_matches();
+    assert_mh01_pose(&pts1, &pts2);
+}
+
+/// ORB detection and matching on `tests/data/mh01_frame{1,2}.png`, as pixel pairs (x = col,
+/// y = row): `OrbDetector::default()` on the frames scaled to 0..1, border-masked descriptors, and
+/// `match_orb_descriptors` with `nn_ratio: 0.6, th_low: 50, check_orientation: true,
+/// histo_length: 30`.
+fn mh01_orb_matches() -> (Vec<Vec2F64>, Vec<Vec2F64>) {
     use kornia_imgproc::features::{match_orb_descriptors, OrbDetector, OrbMatchConfig};
 
     // Load images.
@@ -844,76 +1162,7 @@ fn test_two_view_euroc_mh01() {
             Vec2F64::new(col as f64, row as f64)
         })
         .collect();
-
-    // EuRoC MH_01_easy cam0 intrinsics.
-    let k = Mat3F64::from_cols(
-        Vec3F64::new(458.654, 0.0, 0.0),
-        Vec3F64::new(0.0, 457.296, 0.0),
-        Vec3F64::new(367.215, 248.375, 1.0),
-    );
-
-    let est = TwoViewEstimator::builder()
-        .epipolar_solver(Fundamental8ptSolver {
-            ransac: RansacParams {
-                max_iterations: 2000,
-                threshold: 1.0,
-                min_inliers: 15,
-                random_seed: Some(42),
-                confidence: None,
-                refit: true,
-            },
-        })
-        .homography_ransac(RansacParams {
-            max_iterations: 2000,
-            threshold: 1.0,
-            min_inliers: 8,
-            random_seed: Some(42),
-            confidence: None,
-            refit: false,
-        })
-        .triangulation(TriangulationConfig {
-            min_parallax_deg: 0.5,
-            ..TriangulationConfig::default()
-        })
-        .build();
-
-    let result = est.estimate(&pts1, &pts2, &k, &k).unwrap();
-
-    // Should select fundamental model (general motion, not planar).
-    assert!(
-        matches!(result.model, TwoViewModel::Fundamental(_)),
-        "expected fundamental model"
-    );
-
-    // Check rotation angle: GT is 2.7021°. With LM polishing the
-    // post-cheirality pose, rotation error stays well below 1°.
-    let r = result.rotation;
-    let trace = r.col(0).x + r.col(1).y + r.col(2).z;
-    let est_angle_rad = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
-    let est_angle_deg = est_angle_rad.to_degrees();
-    let gt_angle_deg = 2.7021;
-    assert!(
-        (est_angle_deg - gt_angle_deg).abs() < 1.0,
-        "rotation error too large: estimated {est_angle_deg:.2}°, GT {gt_angle_deg}°"
-    );
-
-    // Check translation direction: GT is [0.242, -0.233, 0.942].
-    // Translation can be recovered up to sign. Pre-LM the error was ~8°;
-    // post-LM Sampson refinement pulls it under 5° on this pair.
-    let t = result.translation.normalize();
-    let gt_t = Vec3F64::new(0.2422, -0.2330, 0.9418).normalize();
-    let cos_angle = t.dot(gt_t).clamp(-1.0, 1.0);
-    let t_err_deg = cos_angle.abs().acos().to_degrees();
-    assert!(
-        t_err_deg < 5.0,
-        "translation direction error too large: {t_err_deg:.2}°"
-    );
-
-    // Should have triangulated some points.
-    assert!(
-        !result.points3d.is_empty(),
-        "expected triangulated 3D points"
-    );
+    (pts1, pts2)
 }
 
 /// Plugging in [`EssentialNister5ptSolver`] via the builder must:
@@ -939,8 +1188,8 @@ fn test_two_view_estimate_with_5pt_essential() {
                 threshold: 2.0,
                 min_inliers: 30,
                 random_seed: Some(42),
-                confidence: None,
                 refit: false,
+                ..Default::default()
             },
         })
         .homography_ransac(RansacParams {
@@ -948,8 +1197,8 @@ fn test_two_view_estimate_with_5pt_essential() {
             threshold: 2.0,
             min_inliers: 8,
             random_seed: Some(42),
-            confidence: None,
             refit: false,
+            ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
         })
         // Force the epipolar branch even if H scores comparably.
         .homography_inlier_ratio(1.5)
@@ -1039,95 +1288,81 @@ fn test_cheirality_ambiguity_guard_permissive_default() {
         .expect("default 0.7 ambiguity threshold must accept well-conditioned motion");
 }
 
-/// With the threshold driven to 0.0, ANY runner-up candidate (even a
-/// single borderline triangulated point) trips the guard. Used to
-/// confirm the error path is reachable and the reported counts are sane.
-/// On clean synthetic data the runner-up is usually 0, so we force the
-/// degenerate case via a fronto-parallel plane + tiny translation —
-/// the classic two-E-candidates-both-pass configuration.
+/// Forward motion towards a dominant plane is the textbook pose ambiguity:
+/// two decompositions of its homography put nearly every plane point in front
+/// of both cameras. 40 points on a tilted plane plus 6 off it: the off-plane
+/// points let the 8-point F-RANSAC pass its rank check (a purely planar scene
+/// fails there with `RansacFailure`, before the guard runs), and H still holds
+/// 40/46 > 0.8 of F's inliers, so the homography wins the model selection. Its
+/// two decompositions then pass 37 and 36 of the 40 plane points, and the 37 is
+/// the wrong one (3.3° off the true rotation): without the guard this scene
+/// returns that pose. The guard rejects it, and the estimator falls back to the
+/// epipolar pose, which is the true one.
 #[test]
-fn test_cheirality_ambiguity_guard_fires_on_degenerate_motion() {
-    // Fronto-parallel plane at Z=5, points spread over a 2×2 m patch.
+fn test_cheirality_ambiguity_guard_fires_on_dominant_plane() {
     let k = Mat3F64::from_cols(
         Vec3F64::new(500.0, 0.0, 0.0),
         Vec3F64::new(0.0, 500.0, 0.0),
         Vec3F64::new(320.0, 240.0, 1.0),
     );
-    // Small rotation about Y, near-zero translation. Pure rotation makes
-    // E ≈ 0; a tiny bit of translation gives RANSAC enough signal to find
-    // *some* F, but the resulting E's decomposition is poorly conditioned
-    // and commonly produces two candidates with similar cheirality.
-    let angle = 1.0_f64.to_radians();
+    let angle = 3.0_f64.to_radians();
     let (s, c) = angle.sin_cos();
     let r = Mat3F64::from_cols(
         Vec3F64::new(c, 0.0, -s),
         Vec3F64::new(0.0, 1.0, 0.0),
         Vec3F64::new(s, 0.0, c),
     );
-    let t = Vec3F64::new(0.02, 0.0, 0.0);
+    let t = Vec3F64::new(0.0, 0.0, 1.0);
 
-    // Generate 30 points on the plane Z=5.
-    let mut x1 = Vec::new();
-    let mut x2 = Vec::new();
-    for i in 0..30 {
-        let xc = -1.0 + 0.1 * i as f64;
-        let yc = 0.4 * (i as f64 * 0.7).sin();
-        let p1 = Vec3F64::new(xc, yc, 5.0);
-        let p2 = r * p1 + t;
-        let u1 = 500.0 * p1.x / p1.z + 320.0;
-        let v1 = 500.0 * p1.y / p1.z + 240.0;
-        let u2 = 500.0 * p2.x / p2.z + 320.0;
-        let v2 = 500.0 * p2.y / p2.z + 240.0;
-        x1.push(Vec2F64::new(u1, v1));
-        x2.push(Vec2F64::new(u2, v2));
+    let mut points = Vec::new();
+    // Plane z = 5 + 0.3 x - 0.2 y over a 4 x 3 m patch.
+    for i in 0..40 {
+        let x = -2.0 + 4.0 * ((i * 7) % 40) as f64 / 40.0;
+        let y = -1.5 + 3.0 * ((i * 13) % 40) as f64 / 40.0;
+        points.push(Vec3F64::new(x, y, 5.0 + 0.3 * x - 0.2 * y));
     }
+    // Off-plane points, 1-2 m in front of or behind the plane.
+    for (x, y, dz) in [
+        (-1.5, -1.0, -1.5),
+        (1.2, -0.8, 1.8),
+        (-0.7, 1.1, 1.2),
+        (1.6, 1.0, -1.1),
+        (0.2, -0.3, 2.0),
+        (-1.9, 0.4, -1.7),
+    ] {
+        points.push(Vec3F64::new(x, y, 5.0 + 0.3 * x - 0.2 * y + dz));
+    }
+    let project = |p: Vec3F64| Vec2F64::new(500.0 * p.x / p.z + 320.0, 500.0 * p.y / p.z + 240.0);
+    let x1: Vec<Vec2F64> = points.iter().map(|&p| project(p)).collect();
+    let x2: Vec<Vec2F64> = points.iter().map(|&p| project(r * p + t)).collect();
 
-    // Strict threshold: any non-zero runner-up trips it. If the scene
-    // ends up with second=0 (unambiguous), we'll take that as a signal
-    // to document that this path needs a stronger synthetic case — but
-    // typical runs of this near-pure-rotation setup produce multiple
-    // cheirality-passing candidates.
+    let seeded = RansacParams {
+        random_seed: Some(0),
+        ..RansacParams::default()
+    };
     let est = TwoViewEstimator::builder()
-        .epipolar_solver(Fundamental8ptSolver {
-            ransac: RansacParams {
-                min_inliers: 8,
-                random_seed: Some(0),
-                ..RansacParams::default()
-            },
-        })
-        .homography_ransac(RansacParams {
-            min_inliers: 8,
-            random_seed: Some(0),
-            ..RansacParams::default()
-        })
-        .triangulation(TriangulationConfig {
-            min_parallax_deg: 0.0,
-            cheirality_ambiguity_max: 0.0,
-            ..TriangulationConfig::default()
-        })
+        .epipolar_solver(Fundamental8ptSolver { ransac: seeded })
+        .homography_ransac(seeded)
         .build();
 
-    match est.estimate(&x1, &x2, &k, &k) {
-        Err(TwoViewError::AmbiguousCheirality {
-            best,
-            second,
-            ratio,
-            max_ratio,
-        }) => {
-            assert!(best >= second);
-            assert!(ratio > max_ratio);
-            assert_eq!(max_ratio, 0.0);
-        }
-        Err(TwoViewError::RansacFailure) => {
-            // Acceptable: RANSAC may reject the F entirely when
-            // t is this small — the whole pipeline correctly bails.
-        }
-        Err(other) => panic!("unexpected error variant: {other:?}"),
-        Ok(r) => panic!(
-            "degenerate motion must not produce a confident pose; got inliers={}",
-            r.inliers.iter().filter(|b| **b).count()
-        ),
-    }
+    let result = est
+        .estimate(&x1, &x2, &k, &k)
+        .expect("the epipolar pose after the ambiguous homography");
+    assert!(
+        matches!(result.model, TwoViewModel::Fundamental(_)),
+        "the ambiguous homography pose must not be returned"
+    );
+    let rot_err = rot_err_deg(&result.rotation, &r);
+    // Signed: the opposite translation is a different pose.
+    let t_err = result
+        .translation
+        .normalize()
+        .dot(t.normalize())
+        .clamp(-1.0, 1.0)
+        .acos()
+        .to_degrees();
+    assert!(rot_err < 0.5, "rotation error {rot_err} deg");
+    assert!(t_err < 2.0, "translation direction error {t_err} deg");
 }
 
 // -------- LM refinement tests --------
@@ -1291,6 +1526,44 @@ fn test_lm_pose_refine_synthetic_perfect() {
     assert!(
         t_err < 1e-2,
         "perfect-noise LM should recover t_dir to ≤1e-2°, got {t_err:.6}°"
+    );
+}
+
+#[test]
+fn test_lm_pose_refine_skips_nan_scale_for_active_kernel() {
+    use crate::ransac::RobustKernelKind;
+
+    let (x1, x2, r_gt, t_gt, k) = synthetic_two_view(60, 0.0, 7);
+    let (r0, t0) = perturb_pose(r_gt, t_gt, 1.0, 5.0);
+    let refine = |cfg| refine_pose_lm(r0, t0, &x1, &x2, &k, &k, &cfg);
+
+    let least_squares = refine(LmPoseConfig::default());
+    assert_ne!(least_squares, (r0, t0));
+    for robust in [
+        RobustKernelKind::Huber,
+        RobustKernelKind::Cauchy,
+        RobustKernelKind::Tukey,
+    ] {
+        let cfg = LmPoseConfig {
+            robust,
+            robust_scale_sq: f64::NAN,
+            ..LmPoseConfig::default()
+        };
+        assert_eq!(refine(cfg), (r0, t0));
+        assert_eq!(
+            refine(LmPoseConfig {
+                robust_scale_sq: f64::INFINITY,
+                ..cfg
+            }),
+            least_squares
+        );
+    }
+    assert_eq!(
+        refine(LmPoseConfig {
+            robust_scale_sq: f64::NAN,
+            ..LmPoseConfig::default()
+        }),
+        least_squares
     );
 }
 
@@ -1556,15 +1829,15 @@ fn fundamental_refit_returns_the_mask_of_its_model() -> Result<(), TwoViewError>
         );
         assert_eq!(res.inliers, mask);
         assert_eq!(res.inlier_count, count);
-        assert_eq!(res.score.to_bits(), score.to_bits());
+        assert_eq!(res.residual_sum.to_bits(), score.to_bits());
     }
     Ok(())
 }
 
-/// The homography DLT refit replaces the model and the residual sum but, as
-/// before the staged engine, keeps the pre-refit inlier mask and count.
+/// The homography DLT refit is kept when it beats the four-point winner on all
+/// matches, and the result describes it: mask, count and residual sum are the refit's.
 #[test]
-fn homography_refit_keeps_the_pre_refit_mask() -> Result<(), TwoViewError> {
+fn homography_refit_returns_its_own_mask() -> Result<(), TwoViewError> {
     let h_true = Mat3F64::from_cols(
         Vec3F64::new(1.1, 0.05, 1e-4),
         Vec3F64::new(-0.04, 0.95, 2e-4),
@@ -1601,12 +1874,73 @@ fn homography_refit_keeps_the_pre_refit_mask() -> Result<(), TwoViewError> {
     };
     let plain = ransac_homography(&x1, &x2, &plain_params)?;
     let refit = ransac_homography(&x1, &x2, &refit_params)?;
-    // The noisy minimal fit leaves room for the DLT to lower the residual sum.
-    assert!(refit.score < plain.score, "DLT refit was not kept");
-    assert_ne!(refit.model, plain.model);
-    assert_eq!(refit.inliers, plain.inliers);
-    assert_eq!(refit.inlier_count, plain.inlier_count);
+    // The noisy minimal fit leaves room for the DLT: it is kept because it
+    // beats the four-point winner on all matches (more inliers, or as many
+    // with a lower residual sum).
+    assert_ne!(refit.model, plain.model, "DLT refit was not kept");
+    assert!(
+        refit.inlier_count > plain.inlier_count
+            || (refit.inlier_count == plain.inlier_count
+                && refit.residual_sum < plain.residual_sum)
+    );
+    // The mask, count and residual sum are the refit's own, at the inclusive threshold.
+    let thresh_sq = plain_params.threshold * plain_params.threshold;
+    let errors: Vec<f64> = x1
+        .iter()
+        .zip(&x2)
+        .map(|(p, q)| {
+            let h = refit.model * Vec3F64::new(p.x, p.y, 1.0);
+            (h.x / h.z - q.x).powi(2) + (h.y / h.z - q.y).powi(2)
+        })
+        .collect();
+    let mask: Vec<bool> = errors.iter().map(|&e| e <= thresh_sq).collect();
+    assert_eq!(refit.inliers, mask);
+    assert_eq!(refit.inlier_count, mask.iter().filter(|&&b| b).count());
+    let residual: f64 = errors.iter().filter(|&&e| e <= thresh_sq).sum();
+    assert!((refit.residual_sum - residual).abs() <= 1e-9 * residual.max(1.0));
     Ok(())
+}
+
+/// Standalone `ransac_homography` does not apply `TwoViewEstimator`'s 200-draw
+/// stagnation cutoff, so on low-inlier data it keeps sampling up to its budget.
+#[test]
+fn standalone_homography_does_not_apply_model_selection_stagnation() {
+    let mut lcg: u64 = 0x57A6_4A71;
+    let mut next = || lcg_next(&mut lcg);
+    // 25 exact planar inliers (shift by (10, -5)) + 75 random outliers: the
+    // exact H is found well before draw 200 and cannot be beaten, while the
+    // adaptive without-replacement cap for 25/100 at 0.999 is > 2000 draws.
+    let mut x1 = Vec::with_capacity(100);
+    let mut x2 = Vec::with_capacity(100);
+    for _ in 0..25 {
+        let p = Vec2F64::new(50.0 + next() * 540.0, 50.0 + next() * 380.0);
+        x1.push(p);
+        x2.push(Vec2F64::new(p.x + 10.0, p.y - 5.0));
+    }
+    for _ in 0..75 {
+        x1.push(Vec2F64::new(next() * 640.0, next() * 480.0));
+        x2.push(Vec2F64::new(next() * 640.0, next() * 480.0));
+    }
+    let params = RansacParams {
+        max_iterations: 1000,
+        threshold: 1.0,
+        min_inliers: 4,
+        random_seed: Some(0),
+        ..Default::default()
+    };
+    let standalone = ransac_homography(&x1, &x2, &params).unwrap();
+    assert_eq!(standalone.num_iterations, 1000);
+    assert_eq!(
+        standalone.termination_reason,
+        crate::ransac::TerminationReason::MaxIterations
+    );
+
+    let model_sel = ransac::ransac_homography_for_model_selection(&x1, &x2, &params).unwrap();
+    assert!(model_sel.num_iterations < 1000);
+    assert_eq!(
+        model_sel.termination_reason,
+        crate::ransac::TerminationReason::Stagnation
+    );
 }
 
 /// Every sample of a collinear input is rejected before fitting, so no draw
@@ -1629,4 +1963,283 @@ fn homography_on_collinear_points_fails() {
         ransac_homography(&x1, &x2, &params),
         Err(TwoViewError::RansacFailure)
     ));
+}
+
+/// A homography RANSAC that finds no model only means the homography cannot
+/// win: the estimate returns the epipolar pose instead of failing (#1203). The
+/// scene is the issue's: 60 noise-free matches at depths of 4–12 m and a
+/// 0.7 m baseline, where no plane holds the homography arm's 15 inliers.
+#[test]
+fn two_view_uses_the_epipolar_pose_when_homography_ransac_fails() {
+    let (f, cx, cy) = (800.0, 320.0, 240.0);
+    let (s, c) = 0.1f64.sin_cos();
+    let t = [-0.7, 0.0, 0.05];
+    let mut state = 7u64;
+    let mut uniform = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    while x1.len() < 60 {
+        let (u, v, z) = (
+            20.0 + 600.0 * uniform(),
+            20.0 + 440.0 * uniform(),
+            4.0 + 8.0 * uniform(),
+        );
+        let p = [(u - cx) / f * z, (v - cy) / f * z, z];
+        let q = [
+            c * p[0] + s * p[2] + t[0],
+            p[1] + t[1],
+            -s * p[0] + c * p[2] + t[2],
+        ];
+        let (u2, v2) = (f * q[0] / q[2] + cx, f * q[1] / q[2] + cy);
+        if (0.0..640.0).contains(&u2) && (0.0..480.0).contains(&v2) {
+            x1.push(Vec2F64::new(u, v));
+            x2.push(Vec2F64::new(u2, v2));
+        }
+    }
+    let k = Mat3F64::from_cols_array(&[f, 0.0, 0.0, 0.0, f, 0.0, cx, cy, 1.0]);
+    let r_gt = Mat3F64::from_cols_array(&[c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c]);
+
+    // The estimator's own homography arm finds no model on this scene.
+    assert!(matches!(
+        ransac_homography_for_model_selection(
+            &x1,
+            &x2,
+            &TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
+        ),
+        Err(TwoViewError::RansacFailure)
+    ));
+    let result = TwoViewEstimator::default()
+        .estimate(&x1, &x2, &k, &k)
+        .expect("epipolar pose");
+    assert!(matches!(result.model, TwoViewModel::Fundamental(_)));
+    let rot_err = rot_err_deg(&result.rotation, &r_gt);
+    assert!(rot_err < 0.5, "rotation error {rot_err} deg");
+}
+
+/// When the homography wins but none of its poses is unambiguous, the estimate
+/// returns the epipolar pose. On the MH01 matches the homography, forced to
+/// win, ends in `AmbiguousCheirality` (22 against 19 points in front).
+#[test]
+fn two_view_falls_back_to_the_epipolar_pose_when_the_homography_is_ambiguous() {
+    let pts1: Vec<Vec2F64> = MH01_ORB_MATCHES
+        .iter()
+        .map(|m| Vec2F64::new(m[0] as f64, m[1] as f64))
+        .collect();
+    let pts2: Vec<Vec2F64> = MH01_ORB_MATCHES
+        .iter()
+        .map(|m| Vec2F64::new(m[2] as f64, m[3] as f64))
+        .collect();
+    let k = Mat3F64::from_cols(
+        Vec3F64::new(458.654, 0.0, 0.0),
+        Vec3F64::new(0.0, 457.296, 0.0),
+        Vec3F64::new(367.215, 248.375, 1.0),
+    );
+    let estimator = |homography_inlier_ratio: f64| {
+        TwoViewEstimator::builder()
+            .homography_ransac(RansacParams {
+                min_inliers: 8,
+                threshold: 4.0,
+                random_seed: Some(2),
+                refit: true,
+                ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
+            })
+            .homography_inlier_ratio(homography_inlier_ratio)
+            .build()
+    };
+    let forced_h = estimator(0.0)
+        .estimate(&pts1, &pts2, &k, &k)
+        .expect("fallback pose");
+    let forced_f = estimator(f64::INFINITY)
+        .estimate(&pts1, &pts2, &k, &k)
+        .expect("epipolar pose");
+    assert!(matches!(forced_h.model, TwoViewModel::Fundamental(_)));
+    assert_eq!(forced_h.rotation, forced_f.rotation);
+    assert_eq!(forced_h.translation, forced_f.translation);
+    assert_eq!(forced_h.inliers, forced_f.inliers);
+}
+
+/// Two views of a tilted plane 5 m away (camera 2 turned 4° about y and moved
+/// 0.4 m along x), 160 inliers with ±0.5 px noise and 40 random outliers.
+fn noisy_plane_scene(lcg: u64) -> Ry5Scene {
+    plane_scene(lcg, 4.0, Vec3F64::new(-0.4, 0.05, 0.02), 0.5)
+}
+
+/// Two views of the plane z = 5 + 0.2x + 0.1y: camera 2 turned `turn_deg`
+/// about y and moved by `t`, 160 inliers with ±`noise_px` noise and 40 random
+/// outliers.
+fn plane_scene(mut lcg: u64, turn_deg: f64, t: Vec3F64, noise_px: f64) -> Ry5Scene {
+    let (s, c) = turn_deg.to_radians().sin_cos();
+    let r = Mat3F64::from_cols(
+        Vec3F64::new(c, 0.0, -s),
+        Vec3F64::new(0.0, 1.0, 0.0),
+        Vec3F64::new(s, 0.0, c),
+    );
+    let k = Mat3F64::from_cols(
+        Vec3F64::new(1000.0, 0.0, 0.0),
+        Vec3F64::new(0.0, 1000.0, 0.0),
+        Vec3F64::new(500.0, 400.0, 1.0),
+    );
+    let project = |p: Vec3F64| {
+        let q = k * p;
+        Vec2F64::new(q.x / q.z, q.y / q.z)
+    };
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    for i in 0..200 {
+        let (u, v) = (
+            lcg_next(&mut lcg) * 4.0 - 2.0,
+            lcg_next(&mut lcg) * 3.0 - 1.5,
+        );
+        let p = Vec3F64::new(u, v, 5.0 + 0.2 * u + 0.1 * v);
+        let mut a = project(p);
+        let mut b = project(r * p + t);
+        if i % 5 == 0 {
+            b = Vec2F64::new(lcg_next(&mut lcg) * 1000.0, lcg_next(&mut lcg) * 800.0);
+        } else {
+            let mut jitter = |x: f64| x + lcg_next(&mut lcg) * 2.0 * noise_px - noise_px;
+            a = Vec2F64::new(jitter(a.x), jitter(a.y));
+            b = Vec2F64::new(jitter(b.x), jitter(b.y));
+        }
+        x1.push(a);
+        x2.push(b);
+    }
+    Ry5Scene { x1, x2, r, t, k }
+}
+
+/// The default estimator refits the homography arm. Without the refit the
+/// four-point homography counts too few of this plane's inliers, F wins and
+/// comes back turned 180°; with it the homography wins and is within 0.1°.
+#[test]
+fn default_estimator_picks_the_homography_on_a_noisy_plane() {
+    let s = noisy_plane_scene(2);
+    let result = TwoViewEstimator::default()
+        .estimate(&s.x1, &s.x2, &s.k, &s.k)
+        .expect("planar pose");
+    assert!(matches!(result.model, TwoViewModel::Homography(_)));
+    let rot_err = rot_err_deg(&result.rotation, &s.r);
+    assert!(rot_err < 0.5, "rotation error {rot_err} deg");
+}
+
+/// On a plane seen with almost no parallax (2 cm of baseline at 5 m) no
+/// homography pose has points clearly in front of both cameras. The estimate
+/// fails, as it did before the fallback, instead of returning the epipolar
+/// pose, which here comes back turned 180°.
+#[test]
+fn two_view_fails_on_a_plane_without_parallax() {
+    let s = plane_scene(2, 2.0, Vec3F64::new(0.02, 0.0, 0.0), 0.2);
+    let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
+    assert!(result.is_err(), "expected an error, got a pose");
+}
+
+/// Forward motion towards a plane: the homography wins and its two best poses
+/// tie, and no epipolar inlier lies off the plane, so there is no epipolar
+/// pose to fall back to. The estimate reports the homography's ambiguity.
+///
+/// - At ±0.3 px, falling back returns a pose 8.4° off in rotation and 61° in
+///   translation direction.
+/// - At ±0.7 px, many plane points miss the 1 px homography threshold while
+///   staying epipolar inliers. Counting them as off the plane (a factor of 1
+///   instead of [`OFF_PLANE_THRESHOLD_FACTOR`]) would fall back to a pose 25°
+///   off in translation direction.
+#[test]
+fn two_view_on_a_plane_reports_the_ambiguous_homography() {
+    for (seed, noise_px) in [(2, 0.3), (21, 0.7)] {
+        let s = plane_scene(seed, 3.0, Vec3F64::new(0.0, 0.0, 0.4), noise_px);
+        let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
+        assert!(
+            matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
+            "±{noise_px} px: expected AmbiguousCheirality, got {result:?}"
+        );
+    }
+}
+
+/// The epipolar pose's runner-up passes nearly as many points as the winner:
+/// 60 points lie in front of both cameras and 45 behind both, which the flipped
+/// translation puts in front. The estimate reports the ambiguity instead of
+/// committing to one; with the guard off it returns the winner.
+#[test]
+fn two_view_reports_an_ambiguous_epipolar_pose() {
+    let (s, c) = 5.0_f64.to_radians().sin_cos();
+    let r = Mat3F64::from_cols(
+        Vec3F64::new(c, 0.0, -s),
+        Vec3F64::new(0.0, 1.0, 0.0),
+        Vec3F64::new(s, 0.0, c),
+    );
+    let t = Vec3F64::new(0.5, 0.1, 0.2);
+    let k = Mat3F64::from_cols(
+        Vec3F64::new(500.0, 0.0, 0.0),
+        Vec3F64::new(0.0, 500.0, 0.0),
+        Vec3F64::new(320.0, 240.0, 1.0),
+    );
+    let project = |p: Vec3F64| Vec2F64::new(500.0 * p.x / p.z + 320.0, 500.0 * p.y / p.z + 240.0);
+    let mut lcg = 0xA11B_u64;
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    for (count, side) in [(60, 1.0), (45, -1.0)] {
+        let mut added = 0;
+        while added < count {
+            let p1 = Vec3F64::new(
+                (lcg_next(&mut lcg) - 0.5) * 3.0,
+                (lcg_next(&mut lcg) - 0.5) * 2.0,
+                side * (3.0 + 3.0 * lcg_next(&mut lcg)),
+            );
+            let p2 = r * p1 + t;
+            if p2.z * side > 0.0 {
+                x1.push(project(p1));
+                x2.push(project(p2));
+                added += 1;
+            }
+        }
+    }
+
+    let result = TwoViewEstimator::default().estimate(&x1, &x2, &k, &k);
+    assert!(
+        matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
+        "expected AmbiguousCheirality, got {result:?}"
+    );
+    let unguarded = TwoViewEstimator::builder()
+        .triangulation(TriangulationConfig {
+            cheirality_ambiguity_max: 1.0,
+            ..TriangulationConfig::default()
+        })
+        .build()
+        .estimate(&x1, &x2, &k, &k)
+        .expect("the winning pose without the guard");
+    assert!(matches!(unguarded.model, TwoViewModel::Fundamental(_)));
+    assert!(rot_err_deg(&unguarded.rotation, &r) < 0.5);
+}
+
+/// `TwoViewEstimator::default()` runs the seven-point fundamental solver: it
+/// returns exactly the explicit `Fundamental7ptSolver` pose on a scene with
+/// outliers where the eight-point solver returns a different one.
+#[test]
+fn default_epipolar_solver_is_the_seven_point_solver() -> Result<(), TwoViewError> {
+    let (x1, mut x2, _, _, k) = synthetic_two_view(150, 0.5, 11);
+    let mut lcg = 0x5EED_u64;
+    for p in x2.iter_mut().skip(105) {
+        *p = Vec2F64::new(lcg_next(&mut lcg) * 640.0, lcg_next(&mut lcg) * 480.0);
+    }
+    let run = |est: TwoViewEstimator| est.estimate(&x1, &x2, &k, &k);
+    let default = run(TwoViewEstimator::default())?;
+    let seven = run(TwoViewEstimator::builder()
+        .epipolar_solver(Fundamental7ptSolver::default())
+        .build())?;
+    let eight = run(TwoViewEstimator::builder()
+        .epipolar_solver(Fundamental8ptSolver::default())
+        .build())?;
+    assert!(matches!(default.model, TwoViewModel::Fundamental(_)));
+    assert_eq!(
+        default.rotation.to_cols_array(),
+        seven.rotation.to_cols_array()
+    );
+    assert_eq!(default.translation.to_array(), seven.translation.to_array());
+    assert_eq!(default.inliers, seven.inliers);
+    assert_ne!(
+        seven.rotation.to_cols_array(),
+        eight.rotation.to_cols_array(),
+        "the scene must tell the seven- and eight-point solvers apart"
+    );
+    Ok(())
 }

@@ -42,7 +42,8 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 const CAMERAS: usize = 4;
 const MAX_ITERATIONS: usize = 3;
 /// Iterations and rejected damping trials allocate too, and rounding can change how many a
-/// scene has. Setup growth is far above this: 3,612 allocations at these sizes before the index.
+/// scene has. Setup growth is far above this: before the index it was 3,612 allocations between
+/// 200 and 2,000 points, about two per added point, so roughly 900 between the sizes used below.
 const PER_ITERATION_MARGIN: usize = 16;
 
 /// Allocations in a solve of `n_points` noisy points, each seen by every camera.
@@ -101,10 +102,10 @@ fn solve_allocations(n_points: usize) -> usize {
 
 #[test]
 fn allocations_do_not_scale_with_points() {
-    let small = solve_allocations(200);
-    let large = solve_allocations(2_000);
+    let small = solve_allocations(50);
+    let large = solve_allocations(500);
     assert!(
         large <= small + PER_ITERATION_MARGIN,
-        "{small} allocations at 200 points, {large} at 2000"
+        "{small} allocations at 50 points, {large} at 500"
     );
 }

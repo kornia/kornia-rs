@@ -305,11 +305,11 @@ fn roots_in(c: &[f64], lo: f64, hi: f64, out: &mut [f64; MAX_COEFFS]) -> usize {
     let mut count = 0;
     let mut a = lo;
     for b in critical[..n_critical].iter().copied().chain([hi]) {
-        if b > a {
-            if let Some(root) = monotone_root(c, dc, a, b) {
-                out[count] = root;
-                count += 1;
-            }
+        if b > a
+            && let Some(root) = monotone_root(c, dc, a, b)
+        {
+            out[count] = root;
+            count += 1;
         }
         a = b;
     }

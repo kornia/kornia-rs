@@ -5,25 +5,29 @@ use kornia_3d::pose::{
 };
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
-/// Generate synthetic point correspondences satisfying a fundamental matrix.
-fn generate_fundamental_data(n: usize) -> (Vec<Vec2F64>, Vec<Vec2F64>, Mat3F64) {
-    let f_true = Mat3F64::from_cols(
-        Vec3F64::new(0.0, -0.001, 0.01),
-        Vec3F64::new(0.0015, 0.0, -0.02),
-        Vec3F64::new(-0.01, 0.02, 1.0),
-    );
-    let mut x1 = Vec::with_capacity(n);
-    let mut x2 = Vec::with_capacity(n);
-    for i in 0..n {
-        let xi = i as f64 * 1.2 - (n as f64 / 2.0);
-        let yi = i as f64 * -0.8 + (n as f64 / 4.0);
-        let x = Vec3F64::new(xi, yi, 1.0);
-        let l = f_true * x;
-        let xp = if l.x.abs() > 1e-12 { -l.z / l.x } else { 0.0 };
-        x1.push(Vec2F64::new(xi, yi));
-        x2.push(Vec2F64::new(xp, 0.0));
-    }
-    (x1, x2, f_true)
+mod common;
+use common::{two_view_scene, TwoViewScene};
+
+/// Uniform pixel noise on view-2 inliers in the realistic RANSAC scene.
+const NOISE_PX: f64 = 0.3;
+/// Fraction of true matches in the realistic RANSAC scene.
+const INLIER_RATIO: f64 = 0.7;
+/// Setup guard: largest Sampson error (px²) of the true F on clean matches.
+const CLEAN_SAMPSON_TOL: f64 = 1e-9;
+/// Uniform pixel noise (±) on the inliers of the noisy homography scene.
+const H_NOISE_PX: f64 = 0.5;
+/// Inlier threshold (px) of the refit-on homography benchmark.
+const H_REFIT_THRESHOLD_PX: f64 = 1.5;
+/// Minimum support of the refit-on homography benchmark; the refit runs only
+/// on a winner that reaches it.
+const H_REFIT_MIN_INLIERS: usize = 15;
+/// Setup guard: RANSAC must keep at least this percentage of the true matches
+/// and accept at most `100 - RANSAC_MIN_PERCENT` percent of the outliers.
+const RANSAC_MIN_PERCENT: usize = 90;
+
+/// Noise-free, outlier-free matches: the solvers' clean input.
+fn clean_scene(n: usize) -> TwoViewScene {
+    two_view_scene(n, 1.0, 0.0)
 }
 
 /// Generate synthetic point correspondences satisfying a homography.
@@ -47,10 +51,50 @@ fn generate_homography_data(n: usize) -> (Vec<Vec2F64>, Vec<Vec2F64>) {
     (x1, x2)
 }
 
+/// `generate_homography_data`'s grid with `inlier_ratio` of the matches kept
+/// (±`H_NOISE_PX` uniform noise on `x2`) and the rest replaced by uniform
+/// outliers over the inliers' bounding box. A fixed-seed LCG keeps the scene
+/// identical across runs without a dev-dependency.
+fn noisy_homography_data(n: usize, inlier_ratio: f64, seed: u64) -> (Vec<Vec2F64>, Vec<Vec2F64>) {
+    let (x1, mut x2) = generate_homography_data(n);
+    let mut state = seed;
+    let mut uniform = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let (mut lo, mut hi) = (
+        Vec2F64::new(f64::MAX, f64::MAX),
+        Vec2F64::new(f64::MIN, f64::MIN),
+    );
+    for p in &x2 {
+        lo = Vec2F64::new(lo.x.min(p.x), lo.y.min(p.y));
+        hi = Vec2F64::new(hi.x.max(p.x), hi.y.max(p.y));
+    }
+    let n_inliers = (n as f64 * inlier_ratio).round() as usize;
+    for (i, p) in x2.iter_mut().enumerate() {
+        *p = if i < n_inliers {
+            Vec2F64::new(
+                p.x + (uniform() * 2.0 - 1.0) * H_NOISE_PX,
+                p.y + (uniform() * 2.0 - 1.0) * H_NOISE_PX,
+            )
+        } else {
+            Vec2F64::new(
+                lo.x + uniform() * (hi.x - lo.x),
+                lo.y + uniform() * (hi.y - lo.y),
+            )
+        };
+    }
+    (x1, x2)
+}
+
+/// Times `fundamental_8point` on clean matches (exact projections, no outliers).
 fn bench_fundamental_8point(c: &mut Criterion) {
     let mut group = c.benchmark_group("fundamental_8point");
     for &n in &[8, 50, 200] {
-        let (x1, x2, _) = generate_fundamental_data(n);
+        let TwoViewScene { x1, x2, .. } = clean_scene(n);
+        assert!(fundamental_8point(&x1, &x2).is_ok());
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             b.iter(|| {
                 let _ = std::hint::black_box(fundamental_8point(&x1, &x2));
@@ -60,11 +104,16 @@ fn bench_fundamental_8point(c: &mut Criterion) {
     group.finish();
 }
 
+/// Times one `sampson_distance` evaluation of the true F on a clean match.
 fn bench_sampson_distance(c: &mut Criterion) {
-    let (x1, x2, f_true) = generate_fundamental_data(1);
+    let TwoViewScene { x1, x2, f, .. } = clean_scene(50);
+    assert!(x1
+        .iter()
+        .zip(&x2)
+        .all(|(a, b)| sampson_distance(&f, a, b) < CLEAN_SAMPSON_TOL));
     c.bench_function("sampson_distance", |b| {
         b.iter(|| {
-            std::hint::black_box(sampson_distance(&f_true, &x1[0], &x2[0]));
+            std::hint::black_box(sampson_distance(&f, &x1[0], &x2[0]));
         });
     });
 }
@@ -83,14 +132,11 @@ fn bench_decompose_essential(c: &mut Criterion) {
     });
 }
 
+/// Times E from F, the essential constraints and the decomposition, with F
+/// estimated from 50 clean matches.
 fn bench_essential_pipeline(c: &mut Criterion) {
-    let (x1, x2, _) = generate_fundamental_data(50);
+    let TwoViewScene { x1, x2, k, .. } = clean_scene(50);
     let f = fundamental_8point(&x1, &x2).unwrap();
-    let k = Mat3F64::from_cols(
-        Vec3F64::new(500.0, 0.0, 0.0),
-        Vec3F64::new(0.0, 500.0, 0.0),
-        Vec3F64::new(320.0, 240.0, 1.0),
-    );
     c.bench_function("essential_pipeline", |b| {
         b.iter(|| {
             let e = essential_from_fundamental(&f, &k, &k);
@@ -100,10 +146,17 @@ fn bench_essential_pipeline(c: &mut Criterion) {
     });
 }
 
+/// Times `ransac_fundamental` on realistic matches: 0.3 px noise and 30%
+/// outliers.
 fn bench_ransac_fundamental(c: &mut Criterion) {
     let mut group = c.benchmark_group("ransac_fundamental");
     for &n in &[50, 200, 500] {
-        let (x1, x2, _) = generate_fundamental_data(n);
+        let TwoViewScene {
+            x1,
+            x2,
+            num_inliers,
+            ..
+        } = two_view_scene(n, INLIER_RATIO, NOISE_PX);
         let params = RansacParams {
             max_iterations: 500,
             threshold: 1.0,
@@ -112,6 +165,13 @@ fn bench_ransac_fundamental(c: &mut Criterion) {
             refit: false,
             ..Default::default()
         };
+        // Setup guard, in exact integer arithmetic so the bound itself passes.
+        let found = ransac_fundamental(&x1, &x2, &params).unwrap();
+        let (true_m, outliers) = found.inliers.split_at(num_inliers);
+        let kept = true_m.iter().filter(|&&b| b).count();
+        let false_pos = outliers.iter().filter(|&&b| b).count();
+        assert!(kept * 100 >= RANSAC_MIN_PERCENT * num_inliers);
+        assert!(false_pos * 100 <= (100 - RANSAC_MIN_PERCENT) * outliers.len());
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             b.iter(|| {
                 let _ = std::hint::black_box(ransac_fundamental(&x1, &x2, &params));
@@ -142,6 +202,36 @@ fn bench_ransac_homography(c: &mut Criterion) {
     group.finish();
 }
 
+/// Times `ransac_homography` with its DLT refit on noisy matches with
+/// outliers, so the refit is scored against a mixed consensus.
+fn bench_ransac_homography_refit(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ransac_homography_refit");
+    let n = 500;
+    for &(label, ratio) in &[("inliers_50", 0.5), ("inliers_25", 0.25)] {
+        let (x1, x2) = noisy_homography_data(n, ratio, 0x4844_5246);
+        let params = RansacParams {
+            max_iterations: 2000,
+            threshold: H_REFIT_THRESHOLD_PX,
+            min_inliers: H_REFIT_MIN_INLIERS,
+            random_seed: Some(42),
+            refit: true,
+            ..Default::default()
+        };
+        // The refit only runs on a winner that passes the support gate.
+        let res = ransac_homography(&x1, &x2, &params).expect("setup: RANSAC must find H");
+        assert!(
+            res.inlier_count >= H_REFIT_MIN_INLIERS,
+            "setup: the final fit must be reached"
+        );
+        group.bench_with_input(BenchmarkId::new(label, n), &n, |b, _| {
+            b.iter(|| {
+                let _ = std::hint::black_box(ransac_homography(&x1, &x2, &params));
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_fundamental_8point,
@@ -150,5 +240,6 @@ criterion_group!(
     bench_essential_pipeline,
     bench_ransac_fundamental,
     bench_ransac_homography,
+    bench_ransac_homography_refit,
 );
 criterion_main!(benches);

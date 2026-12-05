@@ -259,16 +259,14 @@ impl SmolVlm {
             }
         }
 
-        if debug {
-            if let Some(start_gen) = start_gen {
-                let dt = start_gen.elapsed();
-                println!(
-                    "\n{generated_tokens} tokens generated ({:.2} token/s)",
-                    generated_tokens as f64 / dt.as_secs_f64(),
-                );
+        if debug && let Some(start_gen) = start_gen {
+            let dt = start_gen.elapsed();
+            println!(
+                "\n{generated_tokens} tokens generated ({:.2} token/s)",
+                generated_tokens as f64 / dt.as_secs_f64(),
+            );
 
-                debug!("Generated text: {:?}", self.response);
-            }
+            debug!("Generated text: {:?}", self.response);
         }
 
         ctx.text_introspector

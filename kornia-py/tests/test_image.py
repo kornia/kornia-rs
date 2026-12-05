@@ -1079,6 +1079,9 @@ def _worker_process_image(data_tuple):
     return result.data
 
 
+# Each test spawns a process pool; repeating that 50x per thread only adds
+# time (#1456).
+@pytest.mark.iterations(2)
 class TestMultiprocessing:
     """Verify Image works safely across process boundaries."""
 
@@ -1131,3 +1134,8 @@ def test_wrap_vec_preserves_color_space():
     flipped = img.flip_horizontal()
     assert flipped.color_space == ColorSpace.Bgr, \
         f"flip_horizontal reset color_space from Bgr to {flipped.color_space}"
+
+
+def test_host_image_device_is_cpu():
+    img = Image.from_numpy(np.zeros((4, 6, 3), dtype=np.uint8))
+    assert img.device == "cpu"

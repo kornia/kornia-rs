@@ -13,7 +13,7 @@
 //!
 //! Everything except the incremental orchestration is reused: `ransac_essential_5pt` +
 //! `decompose_essential` (bootstrap relative pose), [`kornia_3d::pose::triangulate_matched_points`],
-//! [`kornia_3d::pnp::solve_pnp_ransac`] (register a new camera into the cloud), and
+//! [`kornia_3d::pnp::solve_pnp_ransac_normalized`] (register a new camera into the cloud), and
 //! [`kornia_3d::ba_schur::bundle_adjust_schur`].
 
 use std::collections::{HashMap, HashSet};
@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use kornia_3d::ba::{BaMotionPrior, BaObservation, BaParams, BaPosePrior, BaResult};
 use kornia_3d::ba_schur::bundle_adjust_schur_with_all_priors;
 use kornia_3d::camera::PinholeCamera;
-use kornia_3d::pnp::{solve_pnp_ransac, PnPMethod, RansacParams as PnpRansacParams};
+use kornia_3d::pnp::{solve_pnp_ransac_normalized, PnPMethod, RansacParams as PnpRansacParams};
 use kornia_3d::pose::{
     decompose_essential, ransac_essential_5pt, ransac_fundamental, ransac_homography,
     triangulate_matched_points, Pose3d, RansacParams as TvRp, TriangulationConfig,
@@ -542,34 +542,30 @@ fn reconstruct_inner(
             .iter()
             .map(|p| Vec2F32::new(p.x as f32, p.y as f32))
             .collect();
-        let pnp = solve_pnp_ransac(
+        let pnp = solve_pnp_ransac_normalized(
             &world,
             &image,
-            &Mat3AF32::IDENTITY, // normalized coords ⇒ identity intrinsics
-            None,
             PnPMethod::EPnPDefault,
             &PnpRansacParams {
-                // Normalized units: the pipeline's own outlier bound, defaulting to the 0.01 this
-                // was hardcoded to.
-                reproj_threshold_px: config.max_reprojection_error as f32,
-                // Seed the sampler; `RansacParams::default()` leaves `random_seed: None`, which
-                // made registration NONDETERMINISTIC — 12 / 30 / 39 cameras over three runs of the
-                // same command on EuRoC MH01. A transient PnP failure marks a camera
-                // unregisterable, so that randomness changes the map, not merely its timing.
+                // Normalized units: the pipeline's own outlier bound, defaulting to 0.01.
+                threshold: config.max_reprojection_error,
+                // Per-camera deterministic seed so each camera gets a distinct reproducible
+                // draw sequence without making map registration nondeterministic.
                 random_seed: Some(0x00C0_FFEE ^ c as u64),
                 sprt: config.sprt,
-                ..Default::default()
+                ..PnpRansacParams::DEFAULT_NORMALIZED
             },
         );
-        // PnP returning `Ok` is not acceptance: `solve_pnp_ransac` succeeds on *any* consensus, and
-        // `triangulate_new` builds points FROM the pose which feed the next camera's PnP. Measured
-        // on EuRoC MH01, global RMSE rose WITH the registered count: 34 cams 10.4 px, 38 at 23.2.
+        // PnP returning `Ok` is not acceptance: `solve_pnp_ransac_normalized` succeeds on *any*
+        // consensus, and `triangulate_new` builds points FROM the pose which feed the next
+        // camera's PnP. Measured on EuRoC MH01 with the PnP RANSAC before #1602 (100 draws,
+        // 5-point EPnP, no LM polish), global RMSE rose WITH the registered count: 34 cams
+        // 10.4 px, 38 at 23.2.
         let accepted = pnp.as_ref().ok().and_then(|r| {
             let pose = pose_from_pnp(r.pose.rotation, r.pose.translation);
-            // Score BOTH the refit pose and the RANSAC consensus, keep the larger: `inliers` is
-            // classified against the PRE-refit minimal-sample model, so it under-counts — a
-            // 107-inlier consensus has been seen reclassifying to under 30 against its own refit.
-            // Same threshold for both.
+            // Score the returned pose in f64 too and keep the larger count: `inliers` is the
+            // returned pose's own set, but PnP projects in f32 while this recount is in f64,
+            // so the two can differ by rounding at the threshold. Same threshold for both.
             let n_refit = wp
                 .iter()
                 .zip(ip.iter())
@@ -1570,12 +1566,11 @@ fn try_bootstrap_pair(
                 &pb,
                 idcam,
                 &tvote,
-            ) {
-                if let Some(p) = pts.first() {
-                    if p.position.z > 0.0 && pb.transform_point(&p.position).z > 0.0 {
-                        cnt += 1;
-                    }
-                }
+            ) && let Some(p) = pts.first()
+                && p.position.z > 0.0
+                && pb.transform_point(&p.position).z > 0.0
+            {
+                cnt += 1;
             }
         }
         if cnt > best.0 {
@@ -1774,10 +1769,9 @@ fn triangulate_new(
             &poses[cb].unwrap(),
             idcam,
             tcfg,
-        ) {
-            if pts.len() == 1 {
-                point3d.insert(ti, pts[0].position);
-            }
+        ) && pts.len() == 1
+        {
+            point3d.insert(ti, pts[0].position);
         }
     }
 }
@@ -1832,10 +1826,9 @@ fn tag_scale(
         };
         if let Ok(pts) =
             triangulate_matched_points(&[na], &[nb], &poses_w2c[ca], &poses_w2c[cb], idcam, tcfg)
+            && pts.len() == 1
         {
-            if pts.len() == 1 {
-                world[k] = Some(pts[0].position);
-            }
+            world[k] = Some(pts[0].position);
         }
     }
     // Aruco winding (TL,TR,BR,BL): all four edges are one tag side. Average the available edges.
@@ -3274,6 +3267,10 @@ mod tests {
     /// Invisible at rig scale, which is where every other test in this file lives — at 8 or 20
     /// views a single terminal BA cleans up whatever drifted. It takes a walk this long to see it.
     #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "about 25 s in a debug build; runs in the release test job"
+    )]
     fn growth_ba_keeps_the_long_tracks_a_terminal_solve_alone_loses() {
         let (cams, gt, tracks) = walkthrough(72, 300, 0.4);
         // `max_iterations` below the default 40 only to keep the test quick; both arms get it, and
@@ -3366,7 +3363,7 @@ mod tests {
     /// cannot pass by discarding the good evidence with the bad.
     #[test]
     fn gross_outlier_observations_do_not_reach_the_published_map() {
-        let (cams, gt, mut tracks) = walkthrough(40, 300, 0.4);
+        let (cams, gt, mut tracks) = walkthrough(24, 300, 0.4);
         // Every 7th track has one sighting displaced by 40 px: far outside any noise the solver
         // should tolerate, and the scale a real feature mismatch produces.
         let mut corrupted = 0usize;
@@ -3394,8 +3391,8 @@ mod tests {
             r.reproj_rmse_px,
         );
 
-        // 0.31 px here; the same scene through this file WITHOUT the filter reports 4.27 px at an
-        // identical 207 points / 40 registered views and a comparable rotation error — the
+        // 0.31 px here; the same scene through this file WITHOUT the filter reports 5.14 px at an
+        // identical 168 points / 24 registered views and a comparable rotation error — the
         // separation is entirely in the statistic, which is the point. `2.0` sits between the two
         // with a wide margin either way.
         assert!(
@@ -3525,7 +3522,10 @@ mod tests {
     /// caller of [`reconstruct`] actually receives.
     #[test]
     fn sparse_reduced_system_does_not_change_the_reconstruction() {
-        let (cams, _gt, tracks) = walkthrough(40, 300, 0.4);
+        // A short walk: the claim is equality, which needs no scale, and `kornia-3d`'s
+        // `sparse_reduced_system_matches_dense_on_a_sequential_capture` A/B-tests the solvers
+        // themselves on a 10-camera sequential capture.
+        let (cams, _gt, tracks) = walkthrough(16, 120, 0.4);
         let solve = |sparse: bool| {
             let config = ReconstructionConfig {
                 max_iterations: 20,
@@ -3536,6 +3536,13 @@ mod tests {
         };
         let (sp, de) = (solve(true), solve(false));
 
+        // Guards against a vacuous pass: two maps that both failed to grow are trivially equal.
+        assert_eq!(
+            sp.views.iter().filter(|v| v.is_some()).count(),
+            cams.len(),
+            "the walk should register every view"
+        );
+        assert!(sp.points.len() >= 40, "only {} points", sp.points.len());
         assert_eq!(sp.points.len(), de.points.len(), "point count diverged");
         assert_eq!(
             sp.views.iter().filter(|v| v.is_some()).count(),

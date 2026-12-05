@@ -104,7 +104,7 @@ def median_ms(fn, n: int = N_ITERS, warmup: int = N_WARMUP) -> float:
 def bench_kornia(
     img1: np.ndarray,
     img2: np.ndarray,
-    solver: str = "fundamental_8pt",
+    solver: str = "fundamental_7pt",
     label: str = "kornia-rs",
 ) -> Result:
     # Single run for inlier counts (any seed will do — accuracy is reported
@@ -319,13 +319,13 @@ def main() -> None:
         ("opencv-usac-pro",  cv2.USAC_PROSAC),   # quality-ordered sampling
         ("opencv-usac-par",  cv2.USAC_PARALLEL), # multithreaded
     ]
-    # Default config uses the 8-point fundamental solver — faster pose
-    # (1.4 ms vs 3.2 ms) and cleaner rotation (0.04° vs 0.16°) on this
-    # bench. The 5-point row stays for direct comparison: callers pass
+    # Default config uses the 7-point fundamental solver. The 8-point row is
+    # the previous default, and the 5-point row is for callers that pass
     # `solver="essential_5pt"` when translation-direction accuracy is the
-    # priority (3.39° vs 4.17°).
+    # priority.
     results = [
-        bench_kornia(img1, img2, solver="fundamental_8pt", label="kornia-rs"),
+        bench_kornia(img1, img2, solver="fundamental_7pt", label="kornia-rs"),
+        bench_kornia(img1, img2, solver="fundamental_8pt", label="kornia-rs-8pt"),
         bench_kornia(img1, img2, solver="essential_5pt",   label="kornia-rs-5pt"),
     ]
     results.extend(

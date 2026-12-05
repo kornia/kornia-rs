@@ -90,12 +90,51 @@ def test_pose_graph_optimize_contiguous_still_works():
     np.testing.assert_allclose(t_out, t)
 
 
-def test_ransac_homography_rejects_misaligned_points():
+def test_find_homography_and_essential_reject_misaligned_points():
     buf = np.zeros(20 * 2 * 8 + 1, np.uint8)
     pts = np.frombuffer(buf.data, dtype=np.float64, count=40, offset=1).reshape(20, 2)
     assert not pts.flags.aligned
     with pytest.raises(ValueError, match="aligned"):
-        K.k3d.ransac_homography(pts, pts)
+        K.k3d.find_homography(pts, pts, method=8)
+    with pytest.raises(ValueError, match="aligned"):
+        K.k3d.find_essential_normalized(pts, pts)
+
+
+def test_solve_pnp_ransac_rejects_unaligned_stride_packed_record():
+    # Base pointer is 8-byte aligned, but element strides (27, 9) are not
+    # multiples of sizeof(f64) = 8 — ndarray::as_array would miscompute offsets.
+    dt = np.dtype([("b", "<f8"), ("a", "u1")], align=False)
+    rec = np.zeros((10, 3), dtype=dt)
+    world_view = rec["b"]
+    assert world_view.ctypes.data % 8 == 0
+    assert not world_view.flags.aligned
+    img = np.zeros((10, 2), dtype=np.float64)
+    k_mat = np.eye(3, dtype=np.float64)
+    with pytest.raises(ValueError, match="aligned"):
+        K.k3d.solve_pnp_ransac(world_view, img, k_mat)
+    with pytest.raises(ValueError, match="aligned"):
+        K.k3d.solve_pnp_ransac_normalized(world_view, img)
+
+
+def test_solve_pnp_ransac_rejects_all_nan_inputs_without_hanging():
+    world_nan = np.full((6, 3), np.nan, dtype=np.float64)
+    img_ok = np.zeros((6, 2), dtype=np.float64)
+    k_mat = np.eye(3, dtype=np.float64)
+    for method in (K.k3d.PnPSolverMethod.EPnP, K.k3d.PnPSolverMethod.AP3P):
+        with pytest.raises(ValueError):
+            K.k3d.solve_pnp_ransac(
+                world_nan, img_ok, k_mat, method=method, max_iterations=1, refit=False
+            )
+        with pytest.raises(ValueError):
+            K.k3d.solve_pnp_ransac_normalized(
+                world_nan, img_ok, method=method, max_iterations=1, refit=False
+            )
+
+    k_nan = np.eye(3, dtype=np.float64)
+    k_nan[0, 0] = np.nan
+    world_ok = np.zeros((6, 3), dtype=np.float64)
+    with pytest.raises(ValueError):
+        K.k3d.solve_pnp_ransac(world_ok, img_ok, k_nan, max_iterations=1, refit=False)
 
 
 def test_match_descriptors_rejects_strided_input():
@@ -347,6 +386,9 @@ class _CtypesProducer:
 # ---------------------------------------------------------------------------
 
 
+# gc.collect() stops every thread in a free-threaded build, so 50 iterations per
+# thread of it dominated this module in the stress run; one is enough (#1466).
+@pytest.mark.iterations(1)
 @pytest.mark.parametrize("versioned", [False, True])
 def test_from_dlpack_calls_deleter_exactly_once(versioned):
     prod = _CtypesProducer(versioned)
@@ -360,6 +402,7 @@ def test_from_dlpack_calls_deleter_exactly_once(versioned):
     assert prod.deleted == 1
 
 
+@pytest.mark.iterations(1)
 def test_from_dlpack_releases_numpy_source():
     arr = np.ones((64, 64, 3), np.uint8)
     ref = weakref.ref(arr)
@@ -372,6 +415,7 @@ def test_from_dlpack_releases_numpy_source():
     assert ref() is None  # ...and releases it afterwards (used to leak forever)
 
 
+@pytest.mark.iterations(1)
 def test_from_dlpack_no_refcount_growth():
     arr = np.ones((16, 16, 3), np.uint8)
     before = sys.getrefcount(arr)
@@ -387,6 +431,7 @@ def test_from_dlpack_no_refcount_growth():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.iterations(1)
 def test_non_host_dlpack_image_refuses_host_access():
     # kDLOneAPI (14) is not CPU: the imported backing must never be read on
     # the host (the audit found host kernels reading such device pointers).
@@ -408,6 +453,9 @@ def test_non_host_dlpack_image_refuses_host_access():
 # ---------------------------------------------------------------------------
 
 
+# The zero refill makes one run catch the pre-#1142 use-after-free (20/20
+# runs with that bug restored), so 2 iterations per thread are plenty (#1456).
+@pytest.mark.iterations(2)
 def test_sample_depth_concurrent_list_mutation():
     depth = np.full((256, 256), 1000, np.uint16)
     masks = [np.ones((256, 256), np.uint8) for _ in range(32)]
@@ -416,7 +464,11 @@ def test_sample_depth_concurrent_list_mutation():
     def mutate():
         while not stop.is_set():
             masks.clear()
+            # Refill the freed mask memory with zeros, so a read after free
+            # returns (0, False) instead of passing silently on stale ones.
+            junk = [np.zeros((256, 256), np.uint8) for _ in range(32)]
             masks.extend(np.ones((256, 256), np.uint8) for _ in range(32))
+            del junk
 
     t = threading.Thread(target=mutate)
     t.start()
@@ -424,7 +476,8 @@ def test_sample_depth_concurrent_list_mutation():
         for _ in range(200):
             res = K.depth.sample_depth(depth, list(masks) or [np.ones((1, 1), np.uint8)])
             assert all(v == (1000, True) for v in res)
-            K.depth.sample_depth(depth, masks)
+            res = K.depth.sample_depth(depth, masks)
+            assert all(v == (1000, True) for v in res)
     finally:
         stop.set()
         t.join()

@@ -411,18 +411,7 @@ fn smallest_eigenvector_9x9_sym(m: &[[f64; 9]; 9]) -> Result<[f64; 9], Fundament
 
 /// Compute the Sampson distance for a correspondence.
 pub fn sampson_distance(f: &Mat3F64, x1: &Vec2F64, x2: &Vec2F64) -> f64 {
-    let x1h = Vec3F64::new(x1.x, x1.y, 1.0);
-    let x2h = Vec3F64::new(x2.x, x2.y, 1.0);
-
-    let fx1 = *f * x1h;
-    let ftx2 = f.transpose() * x2h;
-
-    let err = x2h.dot(fx1);
-    let denom = fx1.x * fx1.x + fx1.y * fx1.y + ftx2.x * ftx2.x + ftx2.y * ftx2.y;
-    if denom <= 1e-12 {
-        return err * err;
-    }
-    (err * err) / denom
+    crate::ransac::residuals::sampson::sampson(&crate::ransac::residuals::coeffs(f), *x1, *x2)
 }
 
 fn normalize_points_2d(x: &[Vec2F64]) -> (Vec<Vec2F64>, Mat3F64) {

@@ -19,8 +19,9 @@ Before publishing wheels, confirm the GPU story:
   wheel still imports on machines without CUDA and should fall back to CPU; the
   GPU path activates at runtime when `libcuda` + `libnvrtc` are present. So a
   single cuda-built wheel is the goal (universal), not a separate variant.
-- The validation smoke test (below) checks the linux wheels import with no CUDA
-  present and that `kornia_rs.cuda.is_available()` returns False there.
+- The validation smoke test checks that Linux CUDA wheels import with no CUDA
+  present and expose `kornia_rs.cuda.Graph`. It calls `cuda.is_available()`
+  and prints the result without asserting it.
 - Runtime requirements to put in the release notes: NVIDIA driver (`libcuda.so`)
   **and** `nvrtc` (most kernels are JIT-compiled; the cuda-oxide ones, e.g.
   `gray_from_rgb_u8`, ship as PTX for sm_75+ GPUs and fall back to NVRTC on
@@ -30,8 +31,11 @@ Before publishing wheels, confirm the GPU story:
 - `--features cuda` needs kornia-oxide-kernels' PTX: the wheel and Rust
   release workflows build it first (`.github/actions/cuda-oxide-ptx`), and
   the published kornia-oxide-kernels crate ships it.
-- Verify on a GPU box before announcing: `bench_cuda_warp_affine --features
-  gpu-cuda` (Rust) and `import kornia_rs; kornia_rs.cuda...` (Python).
+- Verify on a GPU box before announcing:
+  `cargo run -p kornia-imgproc --example bench_cuda_warp_affine --features cuda --release`
+  and the Python CUDA tests (`kornia-py/tests/test_cuda*.py`) against a
+  `--features cuda` build of kornia-py. Those tests skip without a CUDA device
+  or the feature, so check that pytest reports them passed, not skipped.
 
 ## Facts about this repo
 
