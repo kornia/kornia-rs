@@ -870,9 +870,9 @@ fn dsign(a: f64, b: f64) -> f64 {
 /// translation of the Algol procedure of Martin, Peters and Wilkinson, Num.
 /// Math. 14, 219–231, 1970).
 ///
-/// netlib's EISPACK carries no licence text. The same routine, with the same
-/// statements, ships in the SLATEC library (netlib `slatec/lin/hqr.f`), whose
-/// guide declares the library public domain.
+/// netlib's EISPACK carries no licence text. The single-precision version of
+/// the same routine, with the same steps, ships in the SLATEC library (netlib
+/// `slatec/lin/hqr.f`), whose guide declares the library public domain.
 ///
 /// The port keeps EISPACK's statements and order, with indices from zero and
 /// `goto`s as loops. Departures: there is no balancing (`low = 1`, `igh = n`,
@@ -1757,14 +1757,29 @@ mod tests {
             Vec3F64::new(0.0, 1.0, 0.0),
             Vec3F64::new(ang.sin(), 0.0, ang.cos()),
         );
-        let (mut x1, mut x2) = synthetic_sample(r, Vec3F64::new(1.0, 0.1, 0.2));
+        let (x1, x2) = synthetic_sample(r, Vec3F64::new(1.0, 0.1, 0.2));
         assert!(null_space_5x9(&x1, &x2).is_some());
-        x1[4] = x1[1];
-        x2[4] = x2[1];
-        assert!(null_space_5x9(&x1, &x2).is_none());
-        assert!(essential_5pt(&x1, &x2).is_empty());
-        x1[4].x += 1e-12;
-        assert!(null_space_5x9(&x1, &x2).is_none());
+        // A repeat of the last correspondence leaves the rank deficiency in the
+        // last QR column even without pivoting; a repeat of the first two needs
+        // the column pivoting to move it there.
+        for (dup, src) in [(4, 1), (1, 0)] {
+            let (mut x1, mut x2) = (x1, x2);
+            x1[dup] = x1[src];
+            x2[dup] = x2[src];
+            assert!(
+                null_space_5x9(&x1, &x2).is_none(),
+                "{src} repeated at {dup}"
+            );
+            assert!(
+                essential_5pt(&x1, &x2).is_empty(),
+                "{src} repeated at {dup}"
+            );
+            x1[dup].x += 1e-12;
+            assert!(
+                null_space_5x9(&x1, &x2).is_none(),
+                "{src} nearly repeated at {dup}"
+            );
+        }
     }
 
     /// A non-finite correspondence is rejected before the QR, so it never

@@ -28,15 +28,15 @@ pub enum HomographyError {
 /// Compute the homography matrix from four 2d point correspondences.
 ///
 /// Closed form through the projective basis: with `P = [p0 p1 p2]` and
-/// `λ = adj(P) p3`, the matrix `A = P diag(λ)` maps the canonical basis and
-/// `(1, 1, 1)` to the four source points; `B = Q diag(μ)` with `μ = adj(Q) q3`
-/// does the same for the destination, and `H ∝ B adj(A) = Q diag(μᵢ Λᵢ) adj(P)`
+/// `λ = P⁻¹ p3`, the matrix `A = P diag(λ)` maps the canonical basis and
+/// `(1, 1, 1)` to the four source points; `B = Q diag(μ)` with `μ = Q⁻¹ q3`
+/// does the same for the destination, and `H ∝ B A⁻¹ = Q diag(μᵢ Λᵢ) P⁻¹`
 /// with `Λ = (λ1 λ2, λ0 λ2, λ0 λ1)` (the quadrilateral-to-quadrilateral
 /// mapping of P. Heckbert, *Fundamentals of Texture Mapping and Image
 /// Warping*, UC Berkeley, 1989). Both point sets are Hartley-normalized
-/// first, so precision does not depend on where the points sit. About 150
-/// multiply-adds on the stack, against an 8×8 LU solve, for the same `H` up
-/// to rounding.
+/// first, so precision does not depend on where the points sit. Two 3×3
+/// inverses and products on the stack, against an 8×8 LU solve, for the same
+/// `H` up to rounding.
 ///
 /// * `x1` - The source 2d points with shape (4, 2).
 /// * `x2` - The destination 2d points with shape (4, 2).
@@ -46,9 +46,9 @@ pub enum HomographyError {
 /// # Errors
 ///
 /// Returns [`HomographyError::SingularMatrix`] when the configuration is
-/// degenerate: the points of one image coincide, `homo[2][2]` cannot be
-/// normalized to one, the result is not finite, or its determinant is below
-/// `1e-8` (for example three collinear points). The `h[2][2]` test is relative
+/// degenerate: the points of one image coincide, a coordinate is not finite,
+/// `homo[2][2]` cannot be normalized to one, the result is not finite, or its
+/// determinant is below `1e-8` (for example three collinear points). The `h[2][2]` test is relative
 /// to the largest entry of `homo`, so very large coordinates (around 1e12 and
 /// beyond) can be rejected although an 8×8 solve would succeed.
 pub fn homography_4pt2d(
@@ -56,7 +56,7 @@ pub fn homography_4pt2d(
     x2: &[[f64; 2]; 4],
     homo: &mut [[f64; 3]; 3],
 ) -> Result<(), HomographyError> {
-    // Each point set is Hartley-normalized (x̂ = σ (x − c)) so the adjugates
+    // Each point set is Hartley-normalized (x̂ = σ (x − c)) so the inverses
     // keep their precision far from the origin; H = T2⁻¹ Ĥ T1 undoes it.
     let to_vec = |x: &[[f64; 2]; 4]| -> [Vec2F64; 4] { x.map(|p| Vec2F64::new(p[0], p[1])) };
     let (Some(n1), Some(n2)) = (Hartley::new(&to_vec(x1)), Hartley::new(&to_vec(x2))) else {
@@ -64,34 +64,26 @@ pub fn homography_4pt2d(
     };
     let y1: [[f64; 2]; 4] = std::array::from_fn(|i| [n1.x[i], n1.y[i]]);
     let y2: [[f64; 2]; 4] = std::array::from_fn(|i| [n2.x[i], n2.y[i]]);
-    // Columns p0, p1, p2 (and q0, q1, q2) in homogeneous form.
-    let cols = |x: &[[f64; 2]; 4]| -> [[f64; 3]; 3] {
-        [
-            [x[0][0], x[1][0], x[2][0]],
-            [x[0][1], x[1][1], x[2][1]],
-            [1.0, 1.0, 1.0],
-        ]
-    };
-    let p = cols(&y1);
-    let q = cols(&y2);
-    let adj_p = adj33(&p);
-    let adj_q = adj33(&q);
-    let lambda: [f64; 3] =
-        std::array::from_fn(|i| adj_p[i][0] * y1[3][0] + adj_p[i][1] * y1[3][1] + adj_p[i][2]);
-    let mu: [f64; 3] =
-        std::array::from_fn(|i| adj_q[i][0] * y2[3][0] + adj_q[i][1] * y2[3][1] + adj_q[i][2]);
-    let d = [
-        mu[0] * lambda[1] * lambda[2],
-        mu[1] * lambda[0] * lambda[2],
-        mu[2] * lambda[0] * lambda[1],
-    ];
-    let mut hn = [[0.0f64; 3]; 3];
-    for r in 0..3 {
-        let qd = [q[r][0] * d[0], q[r][1] * d[1], q[r][2] * d[2]];
-        for c in 0..3 {
-            hn[r][c] = qd[0] * adj_p[0][c] + qd[1] * adj_p[1][c] + qd[2] * adj_p[2][c];
-        }
-    }
+    // P = [p0 p1 p2] and Q = [q0 q1 q2] in homogeneous form. P λ = p3 and
+    // Q μ = q3 give H ∝ Q diag(μ / λ) P⁻¹, scaled here by λ0 λ1 λ2 so that no
+    // λ is divided by: λi = 0 (p3 on the line through two others) leaves a
+    // rank-deficient H that the determinant check rejects. A singular P or Q
+    // gives a non-finite inverse, which the checks below reject.
+    let hom = |p: [f64; 2]| Vec3F64::new(p[0], p[1], 1.0);
+    let p = Mat3F64::from_cols(hom(y1[0]), hom(y1[1]), hom(y1[2]));
+    let (q0, q1, q2) = (hom(y2[0]), hom(y2[1]), hom(y2[2]));
+    let q = Mat3F64::from_cols(q0, q1, q2);
+    let p_inv = p.inverse();
+    let lambda = p_inv * hom(y1[3]);
+    let mu = q.inverse() * hom(y2[3]);
+    let d = Vec3F64::new(
+        mu.x * lambda.y * lambda.z,
+        mu.y * lambda.x * lambda.z,
+        mu.z * lambda.x * lambda.y,
+    );
+    let qd = Mat3F64::from_cols(q0 * d.x, q1 * d.y, q2 * d.z);
+    let hn_cols = (qd * p_inv).to_cols_array();
+    let hn: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| hn_cols[3 * c + r]));
     // H = T2⁻¹ Ĥ T1 with T = [[σ, 0, −σ cx], [0, σ, −σ cy], [0, 0, 1]].
     let mut ht1 = [[0.0f64; 3]; 3];
     for r in 0..3 {
@@ -131,33 +123,6 @@ pub fn homography_4pt2d(
 /// `h[2][2]` relative to the largest entry of the unnormalized four-point
 /// homography below which it cannot be normalized to one.
 const H22_NORMALIZE_TOL: f64 = 1e-12;
-
-/// Adjugate of a 3×3 matrix: `m · adj33(m) = det(m) · I`.
-///
-/// [`homography_4pt2d`] needs `H` only up to scale, so the adjugate replaces
-/// the inverse there: no division by `det`, and a singular `P` gives a
-/// rank-deficient `H` that the determinant check rejects instead of a
-/// division by zero.
-#[inline(always)]
-fn adj33(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    [
-        [
-            m[1][1] * m[2][2] - m[1][2] * m[2][1],
-            m[0][2] * m[2][1] - m[0][1] * m[2][2],
-            m[0][1] * m[1][2] - m[0][2] * m[1][1],
-        ],
-        [
-            m[1][2] * m[2][0] - m[1][0] * m[2][2],
-            m[0][0] * m[2][2] - m[0][2] * m[2][0],
-            m[0][2] * m[1][0] - m[0][0] * m[1][2],
-        ],
-        [
-            m[1][0] * m[2][1] - m[1][1] * m[2][0],
-            m[0][1] * m[2][0] - m[0][0] * m[2][1],
-            m[0][0] * m[1][1] - m[0][1] * m[1][0],
-        ],
-    ]
-}
 
 /// Hartley-normalize a point set: translate centroid to origin, scale so the mean
 /// distance to origin is sqrt(2). Returns the normalized points and the 3x3 transform
@@ -553,6 +518,50 @@ mod tests {
         let x2 = [[1.0, 0.0], [2.0, 1.0], [3.0, 5.0], [0.0, 4.0]];
         let mut homo = [[0.0; 3]; 3];
         assert!(homography_4pt2d(&x1, &x2, &mut homo).is_err());
+    }
+
+    /// Three collinear points among p1, p2, p3 (λ0 = 0 in the closed form)
+    /// rather than p0, p1, p2 (a singular P).
+    #[test]
+    fn test_homography_4pt2d_rejects_collinear_points_including_the_fourth() {
+        let x1 = [[0.0, 3.0], [0.0, 0.0], [1.0, 1.0], [2.0, 2.0]];
+        let x2 = [[1.0, 0.0], [2.0, 1.0], [3.0, 5.0], [0.0, 4.0]];
+        let mut homo = [[0.0; 3]; 3];
+        assert!(matches!(
+            homography_4pt2d(&x1, &x2, &mut homo),
+            Err(HomographyError::SingularMatrix)
+        ));
+    }
+
+    /// Coincident points and non-finite coordinates are rejected; main's LU
+    /// solve returned `Ok` with a NaN matrix for each.
+    #[test]
+    fn test_homography_4pt2d_rejects_coincident_and_non_finite_points() {
+        let x2 = [[1.0, 0.0], [2.0, 1.0], [3.0, 5.0], [0.0, 4.0]];
+        let square = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let mut cases = vec![[[2.0, 3.0]; 4]];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut x1 = square;
+            x1[2][1] = bad;
+            cases.push(x1);
+        }
+        for x1 in cases {
+            let mut homo = [[0.0; 3]; 3];
+            assert!(
+                matches!(
+                    homography_4pt2d(&x1, &x2, &mut homo),
+                    Err(HomographyError::SingularMatrix)
+                ),
+                "{x1:?}"
+            );
+            assert!(
+                matches!(
+                    homography_4pt2d(&x2, &x1, &mut homo),
+                    Err(HomographyError::SingularMatrix)
+                ),
+                "{x1:?} as destination"
+            );
+        }
     }
 
     #[test]
