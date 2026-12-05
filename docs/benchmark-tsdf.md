@@ -85,10 +85,10 @@ against `main` on the GPU, ours and Open3D's on the CPU), min of the medians
 sitting. On the device alone (nsys kernel time, with #1605 only) our
 room0 2 cm raycast was 6.4 ms (range map 0.19 ms + march 6.20 ms) against
 Open3D's 13.8 ms. The CPU column predates sharing the march between CPU and
-GPU; re-timed after it, ours stays within 1.5% (77.5 / 74.6 / 68.3 / 58.3
-ms). Volume MB: ours is `memory_bytes()` (with the device index and
-scratch); Open3D's is hash capacity x voxel bytes. Block counts are not
-comparable (8³ vs 16³).
+GPU; re-timed after it, ours stays within 2% (77.5 / 74.6 / 68.3 / 58.3 ms).
+Volume MB: ours is `memory_bytes()` (with the device index and scratch);
+Open3D's is hash capacity x voxel bytes. Block counts are not comparable (8³
+vs 16³).
 
 CPU, 6 cores:
 
