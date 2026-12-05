@@ -28,7 +28,7 @@ publish = true
 
 [dependencies]
 cudarc = { workspace = true, optional = true }
-kornia-tensor = { workspace = true, optional = true, features = ["std"] }
+kornia-tensor = { workspace = true, features = ["std"], optional = true }
 thiserror = { workspace = true, optional = true }
 
 [features]

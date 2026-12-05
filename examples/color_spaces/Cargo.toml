@@ -19,7 +19,7 @@ cudarc = { version = "0.19", default-features = false, features = [
   "nvrtc",
   "std",
 ], optional = true }
-kornia-image = { workspace = true, features = ["std", "rayon"] }
+kornia-image = { workspace = true, features = ["rayon", "std"] }
 kornia-imgproc = { workspace = true, features = ["rayon"] }
 kornia-io = { workspace = true }
 

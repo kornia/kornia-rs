@@ -208,9 +208,6 @@ libc = "0.2"
 
 [features]
 default = ["rayon"]
-# Data-parallel kernels on the rayon pool. Without it every operation runs
-# serially on the calling thread and computes the same result.
-rayon = ["dep:rayon", "kornia-image/rayon", "kornia-tensor/rayon"]
 # CUDA device backend + custom CUDA kernels (via the cudarc crate). Enables the
 # `preprocess` and `cuda` modules. The kornia-oxide-kernels kernels ship as PTX
 # in that crate (a checkout builds it with cuda-oxide, docs/cuda-oxide.md); the
@@ -223,6 +220,9 @@ cuda = [
   "kornia-tensor/cuda",
 ]
 opencv_bench = ["dep:opencv"]
+# Data-parallel kernels on the rayon pool. Without it every operation runs
+# serially on the calling thread and computes the same result.
+rayon = ["dep:rayon", "kornia-image/rayon", "kornia-tensor/rayon"]
 
 [lints.rust]
 # Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an

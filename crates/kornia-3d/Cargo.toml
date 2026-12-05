@@ -78,7 +78,7 @@ kornia-algebra = { workspace = true }
 kornia-image = { workspace = true, features = ["std"] }
 kornia-imgproc = { workspace = true }
 kornia-oxide-kernels = { workspace = true }
-kornia-tensor = { workspace = true, optional = true, features = ["std"] }
+kornia-tensor = { workspace = true, features = ["std"], optional = true }
 log = { workspace = true }
 nalgebra = { workspace = true }
 rand = { workspace = true }
@@ -99,15 +99,6 @@ tempfile = { workspace = true }
 
 [features]
 default = ["rayon"]
-# Data-parallel kernels on the rayon pool (also faer's). Without it every
-# operation runs serially on the calling thread and computes the same result.
-rayon = [
-  "dep:rayon",
-  "faer/rayon",
-  "kornia-image/rayon",
-  "kornia-imgproc/rayon",
-  "kornia-tensor?/rayon",
-]
 # CUDA-resident rectification and stereo matching. Rectification uploads the remap tables once and serves device frames through
 # kornia-imgproc's residency-dispatched remap — see CudaStereoRectifier's doc for the
 # CPU<->CUDA byte-exact contract. Also enables depth::CudaDepthProjector (device depth unprojection and
@@ -121,6 +112,15 @@ cuda = [
   "kornia-oxide-kernels/cuda",
   "kornia-oxide-kernels/ptx",
   "kornia-tensor/cuda",
+]
+# Data-parallel kernels on the rayon pool (also faer's). Without it every
+# operation runs serially on the calling thread and computes the same result.
+rayon = [
+  "dep:rayon",
+  "faer/rayon",
+  "kornia-image/rayon",
+  "kornia-imgproc/rayon",
+  "kornia-tensor?/rayon",
 ]
 
 [lints.rust]

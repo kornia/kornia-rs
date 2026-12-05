@@ -45,18 +45,18 @@ criterion = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
-default = ["std", "rayon"]
-# Data-parallel tensor ops on the rayon pool; implies `std`.
-rayon = ["std", "dep:rayon"]
-# The standard library. Without it the crate builds with `core` + `alloc` only.
-std = ["num-traits/std", "thiserror/std"]
+default = ["rayon", "std"]
 bincode = ["dep:bincode", "std"]
 # CUDA device-memory integration (via the cudarc crate) — default OFF.
 # Enables CudaResource / CudaAllocator and Tensor::to_cuda / to_host etc.
 # Verify absence: `cargo tree -p kornia-tensor -e features | grep -i cudarc`
 cuda = ["dep:cudarc", "std"]
 dlpack = ["dep:dlpack-rs", "std"]
+# Data-parallel tensor ops on the rayon pool; implies `std`.
+rayon = ["dep:rayon", "std"]
 serde = ["dep:serde", "std"]
+# The standard library. Without it the crate builds with `core` + `alloc` only.
+std = ["num-traits/std", "thiserror/std"]
 
 [lints.rust]
 # Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an

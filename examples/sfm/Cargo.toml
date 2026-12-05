@@ -11,7 +11,7 @@ kiddo = { workspace = true }
 kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }
 kornia-calib = { workspace = true }
-kornia-image = { workspace = true, features = ["std", "rayon"] }
+kornia-image = { workspace = true, features = ["rayon", "std"] }
 kornia-imgproc = { workspace = true, features = ["rayon"] }
 kornia-io = { workspace = true, features = ["gstreamer"] }
 rayon = { workspace = true }

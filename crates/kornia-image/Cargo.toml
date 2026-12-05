@@ -35,14 +35,14 @@ criterion = { workspace = true }
 half = { workspace = true }
 
 [features]
-default = ["std", "rayon"]
-# Data-parallel image ops on the rayon pool; implies `std`.
-rayon = ["std", "dep:rayon", "kornia-tensor/rayon"]
-# The standard library. Without it the crate builds with `core` + `alloc` only.
-std = ["kornia-tensor/std", "num-traits/std", "thiserror/std"]
+default = ["rayon", "std"]
 arrow = ["dep:arrow", "std"]
 # CUDA device-memory integration (via the cudarc crate) — default OFF.
 # Enables Image::to_cuda for H2D uploads.
 # Verify absence: `cargo tree -p kornia-image -e features | grep -i cudarc`
 cuda = ["dep:cudarc", "kornia-tensor/cuda", "std"]
 dlpack = ["dep:dlpack-rs", "kornia-tensor/dlpack", "std"]
+# Data-parallel image ops on the rayon pool; implies `std`.
+rayon = ["dep:rayon", "kornia-tensor/rayon", "std"]
+# The standard library. Without it the crate builds with `core` + `alloc` only.
+std = ["kornia-tensor/std", "num-traits/std", "thiserror/std"]

@@ -27,7 +27,7 @@ name = "bench_tagfamily"
 [dependencies]
 kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }
-kornia-image = { workspace = true, features = ["std", "rayon"] }
+kornia-image = { workspace = true, features = ["rayon", "std"] }
 kornia-imgproc = { workspace = true, features = ["rayon"] }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }

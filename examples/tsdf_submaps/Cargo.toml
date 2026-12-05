@@ -17,7 +17,7 @@ publish = false
 argh = { workspace = true }
 kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }
-kornia-image = { workspace = true, features = ["std", "rayon"] }
+kornia-image = { workspace = true, features = ["rayon", "std"] }
 kornia-io = { workspace = true }
 rayon = { workspace = true }
 rerun = { workspace = true }

@@ -22,7 +22,7 @@ half = { workspace = true }
 kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }
 kornia-apriltag = { workspace = true }
-kornia-image = { workspace = true, features = ["std", "rayon"] }
+kornia-image = { workspace = true, features = ["rayon", "std"] }
 kornia-imgproc = { workspace = true, features = ["rayon"] }
 kornia-io = { workspace = true }
 # Base (host) Tensor + DLPack support is unconditional — `Tensor`/`Preprocessor`

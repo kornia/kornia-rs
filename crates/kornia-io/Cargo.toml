@@ -38,8 +38,8 @@ gstreamer-app = { workspace = true, optional = true }
 gstreamer-video = { workspace = true, optional = true }
 image-webp = "0.2.4"
 jpeg-encoder = "0.7"
-kornia-image = { workspace = true, features = ["std", "rayon"] }
-kornia-tensor = { workspace = true, features = ["std", "rayon"] }
+kornia-image = { workspace = true, features = ["rayon", "std"] }
+kornia-tensor = { workspace = true, features = ["rayon", "std"] }
 little_exif = "0.6"
 log = { workspace = true }
 png = "0.18"
