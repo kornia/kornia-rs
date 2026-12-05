@@ -4,11 +4,16 @@ use kornia_oxide_kernels::tsdf_core as tc;
 
 use super::VoxelError;
 
-/// Largest per-voxel cap of [`VoxelPointMap`] (slabs are preallocated).
-const MAX_POINTS_PER_VOXEL: usize = 1 << 16;
+/// Largest per-voxel cap of [`VoxelPointMap`]: every voxel preallocates its
+/// cap, 24 B a point, so this bounds a voxel at 1.5 MB.
+pub const MAX_POINTS_PER_VOXEL: usize = 1 << 16;
 
-/// Neighbour voxels in visiting order: the centre first, then the 6 face,
-/// 12 edge and 8 corner neighbours (nearest voxels first).
+/// Relative slack of the lower-bound pruning in `closest_within`.
+const PRUNE_SLACK: f64 = 1.0 + 1e-9;
+
+/// The 27 neighbour offsets in visiting order: the centre, then the 6 face,
+/// 12 edge and 8 corner neighbours. Nearest-first (unlike the lexicographic
+/// `neighbour_offsets`) so the lower-bound pruning skips more voxels.
 const SHIFTS: [[i32; 3]; 27] = {
     let mut out = [[0; 3]; 27];
     let mut n = 0;
@@ -29,16 +34,36 @@ const SHIFTS: [[i32; 3]; 27] = {
     out
 };
 
-/// Points kept in a voxel hash with at most `max_points` per voxel and a
-/// minimum spacing between them, the local map of KISS-ICP-style odometry.
+/// The local map of KISS-ICP-style lidar odometry (Vizzo et al., RA-L 2023;
+/// `kiss_icp::VoxelHashMap`): points in a voxel hash, at most `max_points`
+/// per voxel and, within a voxel, no two closer than
+/// `sqrt(voxel_size² / max_points)`.
 ///
-/// Voxels are keyed in the TSDF block-key range (±2²⁰ voxels per axis). Each
-/// voxel's points live in one contiguous slab, so a neighbour query touches
-/// at most 27 slabs and never allocates.
+/// Voxel keys are `floor(p / voxel_size)` per axis (grid origin at 0, a
+/// division as in the module's indexing rule and KISS-ICP), limited to
+/// `±2²⁰` voxels per axis; points outside that range or not finite are
+/// skipped (lidar returns carry NaNs). Each voxel's points live in one
+/// preallocated slab, so a query touches at most 27 slabs and never
+/// allocates, and evicted slabs are reused.
+///
+/// ```
+/// use kornia_3d::voxel::VoxelPointMap;
+///
+/// let mut map = VoxelPointMap::new(1.0, 20)?;
+/// map.add_points(&[[0.2, 0.2, 0.2], [5.5, 0.0, 0.0], [f64::NAN, 0.0, 0.0]]);
+/// assert_eq!(map.num_points(), 2);
+///
+/// let (p, d2) = map.closest_within(&[0.9, 0.2, 0.2], 1.0).unwrap();
+/// assert_eq!(p, [0.2, 0.2, 0.2]);
+/// assert!((d2 - 0.49).abs() < 1e-12);
+///
+/// map.remove_far(&[0.0; 3], 3.0); // drops the voxel at x = 5.5
+/// assert_eq!(map.num_voxels(), 1);
+/// # Ok::<(), kornia_3d::voxel::VoxelError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct VoxelPointMap {
     voxel_size: f64,
-    inv_size: f64,
     max_points: usize,
     min_dist2: f64,
     // Linear-probe table: key -> voxel id (backward-shift deletion).
@@ -58,18 +83,14 @@ pub struct VoxelPointMap {
 }
 
 impl VoxelPointMap {
-    /// An empty map.
-    ///
-    /// `max_points` points at most per voxel of side `voxel_size`; a new point
-    /// closer than `sqrt(voxel_size² / max_points)` to a stored one in its
-    /// voxel is dropped (KISS-ICP's map resolution). Each voxel reserves
-    /// `max_points` slots (24 B each) up front.
+    /// An empty map of voxels of side `voxel_size` holding at most
+    /// `max_points` points each (KISS-ICP uses 1.0 m and 20).
     ///
     /// # Errors
     ///
     /// [`VoxelError::InvalidVoxelSize`] if `voxel_size` is not finite and
-    /// positive; [`VoxelError::InvalidMaxPoints`] unless `1 <= max_points <=
-    /// 65536`.
+    /// positive; [`VoxelError::InvalidMaxPoints`] unless
+    /// `1 <= max_points <=` [`MAX_POINTS_PER_VOXEL`].
     pub fn new(voxel_size: f64, max_points: usize) -> Result<Self, VoxelError> {
         if !(voxel_size.is_finite() && voxel_size > 0.0) {
             return Err(VoxelError::InvalidVoxelSize(voxel_size));
@@ -82,7 +103,6 @@ impl VoxelPointMap {
         }
         Ok(Self {
             voxel_size,
-            inv_size: 1.0 / voxel_size,
             max_points,
             min_dist2: voxel_size * voxel_size / max_points as f64,
             keys: vec![tc::EMPTY_KEY; 2],
@@ -112,12 +132,13 @@ impl VoxelPointMap {
         self.len == 0
     }
 
-    /// Number of stored points.
+    /// Number of stored points (a pass over the voxels).
     pub fn num_points(&self) -> usize {
         self.counts.iter().map(|&c| c as usize).sum()
     }
 
-    /// Every stored point, voxel by voxel.
+    /// A copy of every stored point, voxel by voxel in slab order, each
+    /// voxel's points in insertion order.
     pub fn points(&self) -> Vec<[f64; 3]> {
         let mut out = Vec::with_capacity(self.num_points());
         for (v, &c) in self.counts.iter().enumerate() {
@@ -131,7 +152,7 @@ impl VoxelPointMap {
     fn voxel_of(&self, p: &[f64; 3]) -> Option<[i32; 3]> {
         let mut v = [0i32; 3];
         for k in 0..3 {
-            let f = (p[k] * self.inv_size).floor();
+            let f = (p[k] / self.voxel_size).floor();
             if !(f >= -(tc::KEY_BIAS as f64) && f < tc::KEY_BIAS as f64) {
                 return None;
             }
@@ -197,8 +218,10 @@ impl VoxelPointMap {
         self.keys[i] = tc::EMPTY_KEY;
     }
 
-    /// Adds points (map frame), in order; points outside the key range or not
-    /// finite are skipped.
+    /// Adds points (map frame) in order, as KISS-ICP's `AddPoints`: a point
+    /// goes to its voxel unless the voxel is full or holds a point closer
+    /// than `sqrt(voxel_size² / max_points)`. Points outside the key range or
+    /// not finite are skipped.
     pub fn add_points(&mut self, points: &[[f64; 3]]) {
         let m = self.max_points;
         for p in points {
@@ -229,6 +252,9 @@ impl VoxelPointMap {
                 }
                 None => {
                     let id = self.voxel_keys.len();
+                    // Ids are u32 in the table; 2³² voxels would need
+                    // terabytes of slabs first.
+                    debug_assert!(id < u32::MAX as usize);
                     self.voxel_keys.push(key);
                     self.counts.push(1);
                     self.anchors.push(*p);
@@ -252,48 +278,50 @@ impl VoxelPointMap {
     }
 
     /// Drops every voxel whose first point is `max_distance` or more from
-    /// `origin` (KISS-ICP's rule). Freed slabs are reused by later voxels.
+    /// `origin`, as KISS-ICP's `RemovePointsFarFromLocation` (so a NaN
+    /// argument drops nothing). Freed slabs are reused by later voxels.
     pub fn remove_far(&mut self, origin: &[f64; 3], max_distance: f64) {
         let max2 = max_distance * max_distance;
         for id in 0..self.voxel_keys.len() {
-            if self.counts[id] == 0 || dist2(&self.anchors[id], origin) < max2 {
-                continue;
+            if self.counts[id] > 0 && dist2(&self.anchors[id], origin) >= max2 {
+                self.unlink(self.voxel_keys[id]);
+                self.counts[id] = 0;
+                self.free.push(id as u32);
+                self.len -= 1;
             }
-            self.unlink(self.voxel_keys[id]);
-            self.counts[id] = 0;
-            self.free.push(id as u32);
-            self.len -= 1;
         }
     }
 
-    /// The stored point closest to `query` among the 27 voxels around it,
-    /// if one is closer than `max_distance`, with its squared distance.
+    /// The stored point closest to `query` among the 27 voxels around it
+    /// (KISS-ICP's neighbourhood), if one is closer than `max_distance`, with
+    /// its squared distance. Ties keep the first point met, centre voxel
+    /// first. `None` for a query outside the key range or not finite.
     ///
-    /// Voxels that cannot hold a point closer than the best so far are
+    /// Voxels whose box is already farther than the best point so far are
     /// skipped, so a small `max_distance` makes the query cheaper.
     #[inline]
     pub fn closest_within(&self, query: &[f64; 3], max_distance: f64) -> Option<([f64; 3], f64)> {
         let c = self.voxel_of(query)?;
+        let s = self.voxel_size;
         let mut best_d2 = max_distance * max_distance;
         let mut best = None;
-        // Offset of the query inside its voxel, in metres from the min corner.
-        let lo = [
-            query[0] - c[0] as f64 * self.voxel_size,
-            query[1] - c[1] as f64 * self.voxel_size,
-            query[2] - c[2] as f64 * self.voxel_size,
-        ];
+        // Query offset from its voxel's min corner, clamped so the bounds
+        // below never overestimate (`floor` and `c · s` round separately).
+        let lo: [f64; 3] = std::array::from_fn(|k| (query[k] - c[k] as f64 * s).clamp(0.0, s));
         for d in SHIFTS {
             // Lower bound of the distance from the query to voxel c + d.
             let mut lb = 0.0;
             for k in 0..3 {
                 let g = match d[k] {
                     -1 => lo[k],
-                    1 => self.voxel_size - lo[k],
+                    1 => s - lo[k],
                     _ => 0.0,
                 };
                 lb += g * g;
             }
-            if lb >= best_d2 {
+            // The bound and the true distances round differently: a slack
+            // keeps a point that is closer by a few ulps.
+            if lb > best_d2 * PRUNE_SLACK {
                 continue;
             }
             let Some(key) = tc::neighbour_key(c, d) else {
@@ -312,57 +340,6 @@ impl VoxelPointMap {
     }
 }
 
-/// The first point (input order) of each voxel of side `voxel_size` (grid
-/// origin at 0), returned in hash-table order: deterministic and spatially
-/// decorrelated, as KISS-ICP's downsampling. Input order would bias a second,
-/// coarser pass towards the voxel edge the scan enters first (KITTI 07 drift
-/// 0.79 % vs 0.75 %). Points outside the key range or not finite are dropped.
-///
-/// # Errors
-///
-/// [`VoxelError::InvalidVoxelSize`] if `voxel_size` is not finite and positive.
-pub fn first_per_voxel(points: &[[f64; 3]], voxel_size: f64) -> Result<Vec<[f64; 3]>, VoxelError> {
-    if !(voxel_size.is_finite() && voxel_size > 0.0) {
-        return Err(VoxelError::InvalidVoxelSize(voxel_size));
-    }
-    let inv = 1.0 / voxel_size;
-    let slots = (2 * points.len()).next_power_of_two().max(2);
-    let log2 = slots.trailing_zeros();
-    let mut keys = vec![tc::EMPTY_KEY; slots];
-    let mut first = vec![0usize; slots];
-    let mask = slots - 1;
-    'points: for (n, p) in points.iter().enumerate() {
-        let mut v = [0i32; 3];
-        for k in 0..3 {
-            let f = (p[k] * inv).floor();
-            if !(f >= -(tc::KEY_BIAS as f64) && f < tc::KEY_BIAS as f64) {
-                continue 'points;
-            }
-            v[k] = f as i32;
-        }
-        let key = tc::pack_block_key(v);
-        let mut i = tc::hash_slot(key, log2);
-        loop {
-            let k = keys[i];
-            if k == key {
-                continue 'points;
-            }
-            if k == tc::EMPTY_KEY {
-                keys[i] = key;
-                first[i] = n;
-                continue 'points;
-            }
-            i = (i + 1) & mask;
-        }
-    }
-    Ok(keys
-        .iter()
-        .zip(&first)
-        .filter(|(k, _)| **k != tc::EMPTY_KEY)
-        .map(|(_, &n)| points[n])
-        .collect())
-}
-
 #[inline(always)]
 fn dist2(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -373,50 +350,69 @@ fn dist2(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 mod tests {
     use super::*;
 
-    /// KISS-ICP semantics without pruning: closest point over the 27 voxels.
-    fn brute(map: &VoxelPointMap, pts: &[[f64; 3]], q: &[f64; 3], max_d: f64) -> Option<f64> {
-        let c = map.voxel_of(q)?;
-        let mut best: Option<f64> = None;
-        for p in pts {
-            let v = map.voxel_of(p)?;
-            if (0..3).all(|k| (v[k] - c[k]).abs() <= 1) {
-                let d2 = dist2(p, q);
-                if d2 < max_d * max_d && best.is_none_or(|b| d2 < b) {
-                    best = Some(d2);
-                }
-            }
-        }
-        best
-    }
-
-    #[test]
-    fn closest_within_matches_brute_force() {
-        let mut s = 12345u64;
-        let mut rnd = || {
+    fn rng(mut s: u64) -> impl FnMut() -> f64 {
+        move || {
             s ^= s << 13;
             s ^= s >> 7;
             s ^= s << 17;
             (s >> 11) as f64 / (1u64 << 53) as f64
-        };
-        let pts: Vec<[f64; 3]> = (0..4000)
-            .map(|_| [rnd() * 20.0 - 10.0, rnd() * 20.0 - 10.0, rnd() * 4.0 - 2.0])
-            .collect();
-        let mut map = VoxelPointMap::new(1.0, 1000).unwrap();
-        map.min_dist2 = 0.0;
-        assert!(matches!(
-            VoxelPointMap::new(1.0, 0),
-            Err(VoxelError::InvalidMaxPoints { got: 0, .. })
-        ));
-        assert!(VoxelPointMap::new(f64::NAN, 5).is_err());
-        map.add_points(&pts);
-        assert_eq!(map.num_points(), pts.len());
-        for _ in 0..3000 {
-            let q = [rnd() * 22.0 - 11.0, rnd() * 22.0 - 11.0, rnd() * 5.0 - 2.5];
-            for max_d in [0.3, 1.0, 3.0] {
-                let got = map.closest_within(&q, max_d).map(|(_, d)| d);
-                let want = brute(&map, &pts, &q, max_d);
-                assert_eq!(got, want, "query {q:?} max {max_d}");
+        }
+    }
+
+    /// KISS-ICP's `VoxelHashMap`, written independently: `floor(p / s)`
+    /// keys, Euclidean `norm < resolution` spacing, first-point eviction.
+    #[derive(Default)]
+    struct Kiss {
+        voxels: Vec<([i64; 3], Vec<[f64; 3]>)>,
+    }
+
+    impl Kiss {
+        fn key(p: &[f64; 3], s: f64) -> [i64; 3] {
+            [
+                (p[0] / s).floor() as i64,
+                (p[1] / s).floor() as i64,
+                (p[2] / s).floor() as i64,
+            ]
+        }
+        fn add(&mut self, pts: &[[f64; 3]], s: f64, cap: usize) {
+            let res = (s * s / cap as f64).sqrt();
+            for p in pts {
+                let k = Self::key(p, s);
+                match self.voxels.iter_mut().find(|(vk, _)| *vk == k) {
+                    Some((_, v)) => {
+                        let near = v.iter().any(|q| {
+                            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2))
+                                .sqrt()
+                                < res
+                        });
+                        if v.len() < cap && !near {
+                            v.push(*p);
+                        }
+                    }
+                    None => self.voxels.push((k, vec![*p])),
+                }
             }
+        }
+        fn remove_far(&mut self, o: &[f64; 3], max: f64) {
+            self.voxels.retain(|(_, v)| dist2(&v[0], o) < max * max);
+        }
+        fn points(&self) -> Vec<[f64; 3]> {
+            self.voxels.iter().flat_map(|(_, v)| v.clone()).collect()
+        }
+        fn closest(&self, q: &[f64; 3], s: f64, max: f64) -> Option<f64> {
+            let c = Self::key(q, s);
+            let mut best: Option<f64> = None;
+            for (k, v) in &self.voxels {
+                if (0..3).all(|a| (k[a] - c[a]).abs() <= 1) {
+                    for p in v {
+                        let d2 = dist2(p, q);
+                        if d2 < max * max && best.is_none_or(|b| d2 < b) {
+                            best = Some(d2);
+                        }
+                    }
+                }
+            }
+            best
         }
     }
 
@@ -425,74 +421,127 @@ mod tests {
         v
     }
 
-    /// Eviction rounds with slab reuse and backward-shift deletion keep the
-    /// map equal to a fresh map of the surviving points.
-    #[test]
-    fn remove_far_matches_a_rebuilt_map() {
-        let mut s = 99u64;
-        let mut rnd = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            (s >> 11) as f64 / (1u64 << 53) as f64
-        };
-        let mut map = VoxelPointMap::new(0.5, 3).unwrap();
-        let mut origin = [0.0; 3];
-        for round in 0..40 {
-            origin[0] = round as f64 * 0.7;
-            let batch: Vec<[f64; 3]> = (0..800)
-                .map(|_| {
-                    [
-                        origin[0] + rnd() * 16.0 - 8.0,
-                        rnd() * 16.0 - 8.0,
-                        rnd() * 2.0,
-                    ]
-                })
-                .collect();
-            map.add_points(&batch);
-            map.remove_far(&origin, 6.0);
-            let mut fresh = VoxelPointMap::new(0.5, 3).unwrap();
-            fresh.add_points(&map.points());
-            assert_eq!(fresh.num_voxels(), map.num_voxels(), "round {round}");
-            assert_eq!(
-                sorted(fresh.points()),
-                sorted(map.points()),
-                "round {round}"
-            );
-            for _ in 0..200 {
-                let q = [
-                    origin[0] + rnd() * 14.0 - 7.0,
-                    rnd() * 14.0 - 7.0,
-                    rnd() * 2.0,
-                ];
-                assert_eq!(map.closest_within(&q, 1.0), fresh.closest_within(&q, 1.0));
-            }
+    /// Every live voxel is reachable through the table, and only those.
+    fn check_table(map: &VoxelPointMap) {
+        let live = (0..map.voxel_keys.len()).filter(|&i| map.counts[i] > 0);
+        for id in live {
+            assert_eq!(map.find(map.voxel_keys[id]), Some(id));
         }
-        // Slabs were reused, not appended forever.
-        assert!(map.voxel_keys.len() < 3 * map.num_voxels());
+        let used = map.keys.iter().filter(|&&k| k != tc::EMPTY_KEY).count();
+        assert_eq!(used, map.len);
     }
 
     #[test]
-    fn first_per_voxel_keeps_the_first_point_of_each_voxel() {
-        let pts = [
-            [0.1, 0.1, 0.1],
-            [5.0, 0.0, 0.0],
-            [0.4, 0.2, 0.3],
-            [-0.1, 0.0, 0.0],
-            [5.2, 0.1, 0.0],
-            [f64::NAN, 0.0, 0.0],
-            [-0.3, 0.0, 0.0],
-        ];
-        assert_eq!(
-            sorted(first_per_voxel(&pts, 0.5).unwrap()),
-            sorted(vec![[0.1, 0.1, 0.1], [5.0, 0.0, 0.0], [-0.1, 0.0, 0.0]])
-        );
-        // Deterministic.
-        assert_eq!(
-            first_per_voxel(&pts, 0.5).unwrap(),
-            first_per_voxel(&pts, 0.5).unwrap()
-        );
-        assert!(first_per_voxel(&pts, 0.0).is_err());
-        assert!(first_per_voxel(&[], 1.0).unwrap().is_empty());
+    fn new_checks_arguments() {
+        assert!(matches!(
+            VoxelPointMap::new(1.0, 0),
+            Err(VoxelError::InvalidMaxPoints { got: 0, .. })
+        ));
+        assert!(matches!(
+            VoxelPointMap::new(1.0, MAX_POINTS_PER_VOXEL + 1),
+            Err(VoxelError::InvalidMaxPoints { .. })
+        ));
+        for s in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                VoxelPointMap::new(s, 5),
+                Err(VoxelError::InvalidVoxelSize(_))
+            ));
+        }
+    }
+
+    /// Spacing and cap, pinned by hand (voxel 1 m, cap 4: resolution 0.5 m).
+    #[test]
+    fn spacing_and_cap_follow_kiss() {
+        let mut map = VoxelPointMap::new(1.0, 4).unwrap();
+        map.add_points(&[[0.1, 0.1, 0.1]]);
+        map.add_points(&[[0.1 + 0.4999, 0.1, 0.1]]); // too close: dropped
+        assert_eq!(map.num_points(), 1);
+        map.add_points(&[[0.1 + 0.5001, 0.1, 0.1]]); // just beyond: kept
+        assert_eq!(map.num_points(), 2);
+        map.add_points(&[[0.1, 0.7, 0.1], [0.1, 0.1, 0.7], [0.7, 0.7, 0.7]]);
+        assert_eq!(map.num_points(), 4); // the cap drops the 5th
+                                         // NaN and out-of-range points are skipped.
+        map.add_points(&[[f64::NAN, 0.0, 0.0], [1e300, 0.0, 0.0]]);
+        assert_eq!((map.num_points(), map.num_voxels()), (4, 1));
+    }
+
+    /// Keys divide, as KISS-ICP: 0.3 with 0.1 m voxels is voxel 2
+    /// (0.3 / 0.1 = 2.999…), where a multiply by 1 / 0.1 would give 3.
+    #[test]
+    fn keys_divide_like_kiss() {
+        let map = VoxelPointMap::new(0.1, 5).unwrap();
+        assert_eq!(map.voxel_of(&[0.3, -0.05, 0.0]), Some([2, -1, 0]));
+        assert_eq!(Kiss::key(&[0.3, -0.05, 0.0], 0.1), [2, -1, 0]);
+    }
+
+    /// Against the independent model: same points after every add/evict
+    /// round, same nearest distances, and a consistent table.
+    #[test]
+    fn matches_an_independent_kiss_model() {
+        let mut rnd = rng(99);
+        for (s, cap) in [(0.5, 3), (1.0, 20)] {
+            let mut map = VoxelPointMap::new(s, cap).unwrap();
+            let mut kiss = Kiss::default();
+            for round in 0..30 {
+                let ox = round as f64 * 0.7;
+                let batch: Vec<[f64; 3]> = (0..600)
+                    .map(|_| [ox + rnd() * 16.0 - 8.0, rnd() * 16.0 - 8.0, rnd() * 2.0])
+                    .collect();
+                map.add_points(&batch);
+                kiss.add(&batch, s, cap);
+                map.remove_far(&[ox, 0.0, 0.0], 6.0);
+                kiss.remove_far(&[ox, 0.0, 0.0], 6.0);
+                assert_eq!(sorted(map.points()), sorted(kiss.points()), "round {round}");
+                assert_eq!(map.num_voxels(), kiss.voxels.len());
+                check_table(&map);
+                for _ in 0..100 {
+                    let q = [ox + rnd() * 14.0 - 7.0, rnd() * 14.0 - 7.0, rnd() * 2.0];
+                    let got = map.closest_within(&q, s).map(|(_, d)| d);
+                    assert_eq!(got, kiss.closest(&q, s, s));
+                }
+            }
+            // Slabs were reused, not appended forever.
+            assert!(map.voxel_keys.len() < 3 * map.num_voxels());
+        }
+    }
+
+    /// Grid-quantised points and queries on voxel faces (where `floor` and
+    /// the pruning bounds round), compared point and distance.
+    #[test]
+    fn closest_within_on_voxel_boundaries() {
+        let s = 0.1;
+        let pts: Vec<[f64; 3]> = (0..12)
+            .flat_map(|i| {
+                (0..12).map(move |j| [i as f64 * 0.1, j as f64 * 0.1, (i * j % 3) as f64 * 0.1])
+            })
+            .collect();
+        let mut map = VoxelPointMap::new(s, 100).unwrap();
+        let mut kiss = Kiss::default();
+        map.add_points(&pts);
+        kiss.add(&pts, s, 100);
+        for i in 0..24 {
+            for j in 0..24 {
+                let q = [i as f64 * 0.05, j as f64 * 0.05, 0.1];
+                for max_d in [s, 0.5 * s, 2.0 * s] {
+                    let got = map.closest_within(&q, max_d);
+                    let want = kiss.closest(&q, s, max_d);
+                    assert_eq!(got.map(|(_, d)| d), want, "query {q:?} max {max_d}");
+                    if let Some((p, d)) = got {
+                        assert_eq!(dist2(&p, &q), d);
+                    }
+                }
+            }
+        }
+        assert_eq!(map.closest_within(&[f64::NAN, 0.0, 0.0], 1.0), None);
+    }
+
+    /// NaN arguments drop nothing (KISS's `>=` with NaN is false).
+    #[test]
+    fn remove_far_with_nan_keeps_everything() {
+        let mut map = VoxelPointMap::new(1.0, 5).unwrap();
+        map.add_points(&[[0.5, 0.5, 0.5], [9.5, 0.5, 0.5]]);
+        map.remove_far(&[0.0; 3], f64::NAN);
+        map.remove_far(&[f64::NAN, 0.0, 0.0], 1.0);
+        assert_eq!(map.num_voxels(), 2);
     }
 }

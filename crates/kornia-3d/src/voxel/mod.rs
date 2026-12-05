@@ -9,7 +9,10 @@
 //! neighbour-count filter
 //! ([`remove_sparse_voxels`](crate::voxel::remove_sparse_voxels)), designed
 //! after the public APIs of Open3D (`geometry.VoxelGrid`,
-//! `PointCloud.voxel_down_sample`) and PCL (`pcl::VoxelGrid`).
+//! `PointCloud.voxel_down_sample`) and PCL (`pcl::VoxelGrid`); and the
+//! scan-to-map local map of lidar odometry
+//! ([`VoxelPointMap`](crate::voxel::VoxelPointMap), after KISS-ICP's
+//! `VoxelHashMap`).
 //!
 //! # Voxel indexing
 //!
@@ -31,6 +34,10 @@
 //! gives the same output bit for bit, on the host and on the device
 //! (feature `cuda`, `CudaVoxelFilter`), unlike a hash-map reduction whose
 //! output order depends on the hash table.
+//! [`VoxelPointMap`](crate::voxel::VoxelPointMap) is an incremental map, not
+//! a reduction: its [`points`](crate::voxel::VoxelPointMap::points) come in
+//! slab order, which depends only on the sequence of calls, never on the
+//! hash table.
 
 mod downsample;
 mod grid;
@@ -44,7 +51,7 @@ pub use downsample::{
     VoxelDownsampler, VoxelView,
 };
 pub use grid::VoxelGrid;
-pub use point_map::{first_per_voxel, VoxelPointMap};
+pub use point_map::{VoxelPointMap, MAX_POINTS_PER_VOXEL};
 
 #[cfg(feature = "cuda")]
 pub use cuda::{CudaNeighbourCounts, CudaVoxelCloud, CudaVoxelFilter, MAX_CUDA_VOXEL_POINTS};
@@ -68,7 +75,7 @@ pub enum VoxelError {
     #[error("voxel size must be finite and positive, got {0}")]
     InvalidVoxelSize(f64),
 
-    /// A per-voxel point cap of 0, or one whose slab size overflows.
+    /// A per-voxel point cap outside `1..=max`.
     #[error("max points per voxel must be in 1..={max}, got {got}")]
     InvalidMaxPoints {
         /// Cap given.
