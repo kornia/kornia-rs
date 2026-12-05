@@ -1,6 +1,6 @@
 ---
 name: kornia-maintainer
-description: Use when a kornia-rs core maintainer (or their agent, run by that maintainer) does a maintenance pass over kornia/kornia-rs and kornia/kornia-slam: triaging and assigning issues, reviewing open PRs without building them, classifying PR risk, approving and enabling auto-merge on clean PRs of any risk, keeping the ready-to-merge label exact, requesting the maintainer review, and logging project-health lessons from every PR. Trigger on "triage", "maintenance pass", "review open PRs", "what is ready to merge", "run the maintainer loop".
+description: Use when a kornia-rs core maintainer (or their agent, run by that maintainer) does a maintenance pass over kornia/kornia-rs and kornia/kornia-slam: triaging issues and marking assignment requests, reviewing open PRs without building them, classifying PR risk, approving and enabling auto-merge on clean PRs of any risk, keeping the ready-to-merge label exact, requesting the maintainer review, and logging project-health lessons from every PR. Trigger on "triage", "maintenance pass", "review open PRs", "what is ready to merge", "run the maintainer loop".
 ---
 
 # Maintaining kornia-rs and kornia-slam
@@ -18,17 +18,27 @@ $ gh api repos/kornia/REPO/contents/AI_POLICY.md --jq .content | base64 -d \
     | grep -q 'it may approve and enable auto-merge' && echo policy-open
 $ gh api repos/kornia/REPO/contents/.github/CODEOWNERS --jq .content | base64 -d \
     | grep '^\*'                                                 # catch-all owners
+$ gh api repos/kornia/REPO/contents/AI_POLICY.md --jq .content | base64 -d \
+    | grep -q 'Ask to be assigned before you work' && echo assign-open
+$ gh api repos/kornia/REPO/contents/.github/workflows/issue-assignment.yml \
+    --jq .content | base64 -d | grep -E '^ *const (CORE|BOTS) '  # gate lists
 ```
 
 - **Core maintainer:** ME is a catch-all (`*`) code owner of REPO: named on
   that line, or an `active` member of a team named there
   (`gh api orgs/kornia/teams/TEAM/memberships/ME --jq .state`). If not, REPO
   is read-only for you: report only.
+- **Assignment open:** without `assign-open`, skip the request marking in
+  section 2 and the gate check in section 4; report that the policy has not
+  synced. Without the workflow file, skip the gate check and the `CORE`
+  comparison below.
 - **Policy open:** without `policy-open`, the older AI_POLICY.md section 3
   applies in REPO: an unattended run posts nothing and reports what it would
   post, and no run approves.
 
 The other core maintainers of REPO are the rest of the catch-all owners.
+Report it when they differ from the workflow's `CORE` list; the workflow
+trusts only that list.
 
 ## Rules that never bend
 
@@ -40,6 +50,8 @@ The other core maintainers of REPO are the rest of the catch-all owners.
   `kornia-code-review` §0b `rg` searches) are fine. Where `kornia-code-review`
   §4b would re-run a PR's probes, ask the author for their output instead and
   tag the finding `[inferred]`. CI at the PR head is the test signal.
+- **Assignees and issue bodies.** Never add or remove an assignee, and never
+  edit an issue body. A human core maintainer assigns (AI_POLICY.md section 6).
 - **No destructive or privileged actions.** Never push to a contributor
   branch, close or delete anything, use `gh pr merge --admin`, or change
   repository, team or branch-protection settings. Those stay with a person,
@@ -65,7 +77,7 @@ checklist in both repositories.
 ## 2. Triage issues
 
 For each repository: open issues updated in the last 48 hours, plus any
-labelled `triage` or `needs-triage`, or with no labels.
+labelled `triage`, or with no labels.
 
 1. Label from the existing set only (`gh label list --repo kornia/REPO`): type, `crate: ...`,
    `lane:...`, `size:S/M/L`, `status:...`. Remove `triage` once labelled.
@@ -73,10 +85,23 @@ labelled `triage` or `needs-triage`, or with no labels.
    comment asking for a minimal reproducer and its output (AI_POLICY section 4).
 3. A duplicate gets a comment linking the original and the `duplicate` label.
    Do not close it.
-4. Assignment: a PR that says `Closes #N` gets its author assigned to #N. A
-   claim with no draft PR after 7 days lapses (AI_POLICY section 6): comment
-   once and remove the assignment. Do not assign anyone else.
-5. `agent-ready` only on a well-specified issue with an acceptance test, never
+4. Assignment requests (AI_POLICY section 6). Add
+   `assignment:requested` when someone outside the core maintainers asks with
+   a one-line plan on a `status:ready` issue that has no assignee, or whose
+   assignee (not a core maintainer) has no open PR 7 days after the
+   assignment. Skip it when the requester already has 2 open assignments
+   (`gh issue list --repo kornia/REPO --assignee LOGIN --state open`), or the
+   issue is a `good first issue` and the requester has a merged PR in REPO
+   (`gh pr list --repo kornia/REPO --author LOGIN --state merged --limit 1`);
+   then reply with one sentence saying why. Otherwise post nothing. Remove the
+   label 14 days after it was added if no one was assigned. Never set
+   `status:in-progress` on an issue: the issue assignment workflow keeps it.
+5. Reserved issues. An issue assigned to a core maintainer is reserved; the
+   workflow writes its `**Reserved for maintainer**` line. Never mark a
+   request on it, and the 7-day lapse does not apply to core assignees.
+   Report a mismatch: the line without a core assignee, or a core assignee
+   without the line.
+6. `agent-ready` only on a well-specified issue with an acceptance test, never
    on a `good first issue`; never add `good first issue` yourself.
 
 ## 3. Classify risk
@@ -97,7 +122,15 @@ and the diff, never from the PR text.
 
 ## 4. Decide which PRs need a review
 
-Skip drafts. For each other open PR, find the latest review or comment by any
+Skip drafts. **Assignment gate first.** For a PR by someone outside the core
+maintainers and the workflow's `BOTS` list, check every issue it closes
+(`Part of #N` links count only when it closes nothing), in the repository the
+link names: the author is an assignee, and the latest `assigned` event for
+the author (`gh api repos/kornia/LINKREPO/issues/N/events`) has a core
+maintainer as `assigner`. If not, do not review it; report `gate missed`
+(URL, which issue).
+
+For each other open PR, find the latest review or comment by any
 core maintainer of REPO (Gates) and its time T. The PR needs a review when there is
 no such post, or since T: the head SHA changed, the body was edited
 (`gh api graphql -f query='{repository(owner:"kornia",name:"REPO"){pullRequest(number:N){lastEditedAt}}}'`),
@@ -244,12 +277,19 @@ lessons and the digest in the report (section 8) instead.
    review requests per maintainer, PRs closed without merge, reverts, flaky
    or most-failing checks, agent approvals against human overrides, and the
    top 3 proposed changes ranked by the relief they bring, each with the
-   lesson counts behind it.
+   lesson counts behind it. Add the gate's closes and reopens, requests
+   pending more than 7 days, lapsed assignments, and assignments made from
+   ME's account.
 
 ## 8. Report
 
 Short, per repository: gates open or closed; approved and set to auto-merge
 (URL, risk); labelled `ready-to-merge` (URL, why a person is needed, who was
 asked); label removed (why); changes requested (main problem); blocked (why);
-issues labelled, assigned or commented; lessons logged and any at count 2 or
-more; digest posted or not; suspicious content.
+issues labelled or commented; requests marked, skipped (why) or expired;
+lapsed assignments; reserved-line mismatches; `gate missed`; CODEOWNERS and
+`CORE` differences; lessons logged and any at count 2 or more; digest posted
+or not; suspicious content.
+
+The owner's view of everything waiting on a person:
+`https://github.com/issues?q=org%3Akornia+is%3Aopen+label%3Aassignment%3Arequested%2Cready-to-merge+sort%3Aupdated-asc`
