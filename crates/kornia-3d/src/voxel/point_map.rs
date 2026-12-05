@@ -363,6 +363,27 @@ fn hash_voxel(layout: &VoxelLayout, p: &[f64; 3]) -> Option<[i32; 3]> {
 /// (ATE 0.520 m), against 0.749 % (ATE 0.412 m) for this order. Points outside
 /// the key range or not finite are dropped.
 ///
+/// # Arguments
+///
+/// * `points` - Input points; the first one met in a voxel is kept.
+/// * `voxel_size` - Voxel side, metres.
+///
+/// # Returns
+///
+/// One point per occupied voxel, in hash-table order.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::voxel::first_per_voxel;
+///
+/// let pts = [[0.1, 0.1, 0.1], [0.2, 0.2, 0.2], [5.0, 0.0, 0.0]];
+/// let mut out = first_per_voxel(&pts, 1.0).unwrap();
+/// // The first point of each voxel; the order is the hash table's.
+/// out.sort_by(|a, b| a[0].total_cmp(&b[0]));
+/// assert_eq!(out, vec![[0.1, 0.1, 0.1], [5.0, 0.0, 0.0]]);
+/// ```
+///
 /// # Errors
 ///
 /// [`VoxelError::InvalidVoxelSize`] if `voxel_size` is not finite and positive.

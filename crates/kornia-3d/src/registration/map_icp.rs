@@ -34,7 +34,7 @@ impl Default for MapIcpParams {
 pub struct MapIcpResult {
     /// Map-from-scan pose.
     pub pose: SE3F64,
-    /// Gauss-Newton steps taken.
+    /// Gauss-Newton steps applied.
     pub iterations: usize,
     /// Correspondences in the last step.
     pub num_correspondences: usize,
@@ -102,9 +102,49 @@ fn unpack(acc: &[f64; ACC]) -> (Mat6F64, Vec6F64) {
 /// returns a finite pose; read which motions were observed from
 /// `information`.
 ///
+/// # Arguments
+///
+/// * `scan` - Scan points in the scan frame, metres.
+/// * `map` - The local map, in the map frame.
+/// * `initial` - Starting map-from-scan pose.
+/// * `max_distance` - Correspondence gate, metres.
+/// * `kernel` - Geman-McClure `k`, positive.
+/// * `params` - Stopping rule and planar mode.
+///
+/// # Returns
+///
+/// The refined pose, the steps applied, the last correspondence count and
+/// `information`. An empty scan or map returns `initial` with zero steps.
+///
 /// # Panics
 ///
 /// In debug builds, if `kernel` is not positive.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::registration::{align_to_map, MapIcpParams};
+/// use kornia_3d::voxel::VoxelPointMap;
+/// use kornia_algebra::{Vec3F64, SE3F64};
+///
+/// // Three walls sampled at irregular spots (a regular grid would let the
+/// // scan slide by one grid step at zero cost); the scan is the map seen
+/// // 5 cm further along x.
+/// let mut s = 1u64;
+/// let mut rnd = || {
+///     s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+///     (s >> 11) as f64 / (1u64 << 53) as f64 * 2.0
+/// };
+/// let mut pts = Vec::new();
+/// for _ in 0..1500 {
+///     pts.extend([[rnd(), rnd(), 0.0], [rnd(), 0.0, rnd()], [0.0, rnd(), rnd()]]);
+/// }
+/// let mut map = VoxelPointMap::new(0.5, 1000).unwrap();
+/// map.add_points(&pts);
+/// let scan: Vec<[f64; 3]> = pts.iter().map(|p| [p[0] - 0.05, p[1], p[2]]).collect();
+/// let res = align_to_map(&scan, &map, &SE3F64::IDENTITY, 1.0, 0.3, &MapIcpParams::default());
+/// assert!((res.pose.t.x - 0.05).abs() < 1e-3);
+/// ```
 pub fn align_to_map(
     scan: &[[f64; 3]],
     map: &VoxelPointMap,
@@ -161,7 +201,6 @@ pub fn align_to_map(
                 }
             }
         }
-        out.iterations = it + 1;
         out.num_correspondences = acc[27] as usize;
         out.information = std::array::from_fn(|a| std::array::from_fn(|b| h[(a, b)]));
         let dx = if params.planar {
@@ -190,6 +229,7 @@ pub fn align_to_map(
             Vec3F64::new(dx[3], dx[4], dx[5]),
         );
         pose = step * pose;
+        out.iterations = it + 1;
         if dx.norm() < params.convergence {
             break;
         }
@@ -212,6 +252,13 @@ pub struct AdaptiveThreshold {
 impl AdaptiveThreshold {
     /// Starts at `initial` metres; `max_range` turns rotation error into
     /// metres at the scan's edge.
+    ///
+    /// # Arguments
+    ///
+    /// * `initial` - First threshold, metres, positive (KISS-ICP: 2.0).
+    /// * `min_motion` - Model errors at or below this are not counted, metres
+    ///   (KISS-ICP: 0.1).
+    /// * `max_range` - Sensor max range, metres.
     pub fn new(initial: f64, min_motion: f64, max_range: f64) -> Self {
         Self {
             min_motion,

@@ -34,6 +34,7 @@ use kornia_3d::voxel::{
     VoxelDownsampler, VoxelLayout, VoxelPointMap, VoxelView,
 };
 use kornia_algebra::{Vec3F64, SE3F64};
+use std::hint::black_box;
 
 const SIZES: [usize; 2] = [100_000, 1_000_000];
 const EXTENT_M: f64 = 4.0;
@@ -319,7 +320,7 @@ fn bench_point_map(c: &mut Criterion) {
             )
         });
         group.bench_function(BenchmarkId::new("first_per_voxel", &id), |b| {
-            b.iter(|| first_per_voxel(&pts, VOXEL_M).unwrap())
+            b.iter(|| first_per_voxel(black_box(&pts), black_box(VOXEL_M)).unwrap())
         });
         // Ten Gauss-Newton steps of a 10 % subsample, 2 cm / 0.5° off.
         let scan: Vec<[f64; 3]> = pts.iter().step_by(10).copied().collect();
@@ -333,7 +334,16 @@ fn bench_point_map(c: &mut Criterion) {
             planar: false,
         };
         group.bench_function(BenchmarkId::new("align_to_map_10it", &id), |b| {
-            b.iter(|| align_to_map(&scan, &map, &start, 3.0 * VOXEL_M, VOXEL_M, &params))
+            b.iter(|| {
+                align_to_map(
+                    black_box(&scan),
+                    &map,
+                    black_box(&start),
+                    3.0 * VOXEL_M,
+                    VOXEL_M,
+                    &params,
+                )
+            })
         });
     }
     group.finish();
