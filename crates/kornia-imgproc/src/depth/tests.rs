@@ -332,3 +332,152 @@ fn invalidate_masked_depth_writes_invalid_marker() -> TestResult {
     assert!(d[0].is_nan() && d[1] == 2.0 && d[2].is_nan());
     Ok(())
 }
+
+#[test]
+fn cuda_validate_dims_empty() {
+    use super::cuda_host::validate_dims;
+
+    assert_eq!(validate_dims(0, 0).unwrap(), None);
+    assert_eq!(validate_dims(0, 100).unwrap(), None);
+    assert_eq!(validate_dims(100, 0).unwrap(), None);
+}
+
+#[test]
+fn cuda_validate_dims_valid() {
+    use super::cuda_host::validate_dims;
+
+    let (w, h, count) = validate_dims(64, 48).unwrap().unwrap();
+    assert_eq!(w, 64);
+    assert_eq!(h, 48);
+    assert_eq!(count, 3072);
+}
+
+#[test]
+fn cuda_validate_dims_exceeding_i32_pixels() {
+    use super::cuda_host::validate_dims;
+
+    // Dimensions that fit in i32 and CUDA grid-Y individually, while total pixel count exceeds i32::MAX.
+    // 50,000 * 50,000 = 2,500,000,000 > 2,147,483,647 (i32::MAX).
+    let (w, h, count) = validate_dims(50_000, 50_000).unwrap().unwrap();
+    assert_eq!(w, 50_000);
+    assert_eq!(h, 50_000);
+    assert_eq!(count, 2_500_000_000);
+}
+
+#[test]
+fn cuda_validate_dims_element_count_overflow() {
+    use super::cuda_host::{validate_dims, CudaDepthError};
+
+    let err = validate_dims(usize::MAX, 2).unwrap_err();
+    assert!(matches!(
+        err,
+        CudaDepthError::ElementCountOverflow { width, height }
+            if width == usize::MAX && height == 2
+    ));
+}
+
+#[test]
+fn cuda_validate_dims_width_near_i32_max() {
+    use super::cuda_host::validate_dims;
+
+    let (w, h, count) = validate_dims(i32::MAX as usize, 1).unwrap().unwrap();
+    assert_eq!(w, i32::MAX);
+    assert_eq!(h, 1);
+    assert_eq!(count, i32::MAX as usize);
+}
+
+#[test]
+fn cuda_validate_dims_width_exceeds_i32() {
+    use super::cuda_host::{validate_dims, CudaDepthError};
+
+    let err_w = validate_dims(i32::MAX as usize + 1, 10).unwrap_err();
+    assert!(matches!(err_w, CudaDepthError::Cuda(msg) if msg.contains("width exceeds i32")));
+}
+
+#[test]
+fn cuda_validate_dims_grid_y_boundary() {
+    use super::cuda_host::{validate_dims, CudaDepthError, MAX_GRID_DIM_Y, MAX_LAUNCH_HEIGHT};
+
+    // Maximum supported height: 65,535 * 8 = 524,280 rows.
+    let (w, h, count) = validate_dims(1, MAX_LAUNCH_HEIGHT).unwrap().unwrap();
+    assert_eq!(w, 1);
+    assert_eq!(h, MAX_LAUNCH_HEIGHT as i32);
+    assert_eq!(count, MAX_LAUNCH_HEIGHT);
+
+    // First unsupported height: 524,281 rows -> div_ceil(8) = 65,536 > 65,535.
+    let err = validate_dims(1, MAX_LAUNCH_HEIGHT + 1).unwrap_err();
+    assert!(matches!(
+        err,
+        CudaDepthError::HeightExceedsGridLimit {
+            height,
+            max_height,
+            max_grid_y,
+        } if height == MAX_LAUNCH_HEIGHT + 1
+            && max_height == MAX_LAUNCH_HEIGHT
+            && max_grid_y == MAX_GRID_DIM_Y
+    ));
+}
+
+#[test]
+fn cuda_check_slice_large_buffer() {
+    use super::cuda_host::CudaDepthError;
+
+    // Verify check_slice works with large element counts exceeding i32::MAX without allocating.
+    let need = 2_500_000_000;
+    assert!(CudaDepthError::check_slice("src", need, need).is_ok());
+    let err = CudaDepthError::check_slice("src", need - 1, need).unwrap_err();
+    assert!(matches!(
+        err,
+        CudaDepthError::SliceTooSmall {
+            what: "src",
+            got,
+            need: n
+        } if got == need - 1 && n == need
+    ));
+}
+
+#[test]
+fn cuda_kernel_src_64bit_indexing() {
+    use super::cuda_host::{kernel_src, Kind, F32_PRELUDE, U16_PRELUDE};
+
+    let (_mask_name, mask_src) = kernel_src("u16", U16_PRELUDE, Kind::FlyingMask);
+    assert!(
+        mask_src.contains("size_t idx = ((size_t)sy * w + sx) * 1 + c;"),
+        "median_tile should use 64-bit size_t indexing"
+    );
+    assert!(
+        mask_src.contains("size_t idx = (size_t)y * w + x;"),
+        "flying_pixel_mask should use 64-bit size_t indexing"
+    );
+    assert!(
+        !mask_src.contains("src[y * w + x]"),
+        "flying_pixel_mask should not use 32-bit indexing for src"
+    );
+    assert!(
+        !mask_src.contains("mask[y * w + x]"),
+        "flying_pixel_mask should not use 32-bit indexing for mask"
+    );
+    assert!(mask_src.contains("long long x = (long long)blockIdx.x"));
+    assert!(mask_src.contains("long long x0 = (long long)blockIdx.x"));
+    assert!(mask_src.contains("long long sx = min(max(x0"));
+    assert!(mask_src.contains("long long sy = min(max(y"));
+
+    let (_rem_name, rem_src) = kernel_src("u16", U16_PRELUDE, Kind::RemoveFlagged);
+    assert!(
+        rem_src.contains("size_t i = (size_t)y * w + x;"),
+        "remove_flagged should use 64-bit size_t indexing"
+    );
+    assert!(
+        !rem_src.contains("int i = y * w + x;"),
+        "remove_flagged should not use 32-bit indexing"
+    );
+    assert!(rem_src.contains("long long x = (long long)blockIdx.x"));
+    assert!(rem_src.contains("long long y = (long long)blockIdx.y"));
+
+    // Also verify f32
+    let (_mask_f32_name, mask_f32_src) = kernel_src("f32", F32_PRELUDE, Kind::FlyingMask);
+    assert!(mask_f32_src.contains("size_t idx = ((size_t)sy * w + sx) * 1 + c;"));
+    assert!(mask_f32_src.contains("size_t idx = (size_t)y * w + x;"));
+    let (_rem_f32_name, rem_f32_src) = kernel_src("f32", F32_PRELUDE, Kind::RemoveFlagged);
+    assert!(rem_f32_src.contains("size_t i = (size_t)y * w + x;"));
+}
