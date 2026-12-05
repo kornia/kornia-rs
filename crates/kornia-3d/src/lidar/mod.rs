@@ -7,8 +7,8 @@
 
 use std::ops::RangeInclusive;
 
+use crate::parallel::prelude::*;
 use kornia_algebra::{Vec3F64, SE3F64};
-use rayon::prelude::*;
 
 use crate::pointcloud::PointCloud;
 
