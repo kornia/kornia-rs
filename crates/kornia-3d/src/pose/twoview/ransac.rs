@@ -974,10 +974,12 @@ where
 /// scales with the sample's bounding-box area to avoid false positives at small
 /// scales and false negatives at large scales.
 pub(super) fn sample_is_degenerate(pts: &[[f64; 2]; 4]) -> bool {
-    has_near_collinear_triplet(pts, sample_area_tolerance(pts))
+    has_near_collinear_triplet(pts, sample_area_tolerance(sample_span(pts).max(1.0)))
 }
 
 /// The VSAC/OpenCV homography same-side test via signed triangle areas.
+/// See Márquez-Neila et al., "Speeding-up homography estimation in mobile
+/// devices", JRTIP, doi:10.1007/s11554-012-0314-1.
 /// As in OpenCV's legacy homography estimator, a common reversal also passes
 /// so a reflected image can still be registered. The orientation change
 /// of each triangle has the sign of `det(H) / (w0 * w1 * w2)`, where `w`
@@ -997,8 +999,23 @@ fn homography_sample_is_consistent(first: &[[f64; 2]; 4], second: &[[f64; 2]; 4]
         .all(|(a, b)| (a == b) == (first[0] == second[0]))
 }
 
+/// Return the sign of each triangle area, or `None` if an area is non-finite
+/// or below the near-collinearity tolerance.
 fn triangle_orientations(pts: &[[f64; 2]; 4]) -> Option<[bool; 4]> {
-    let tolerance = sample_area_tolerance(pts);
+    const MAX_UNSCALED_SPAN: f64 = 1e150;
+    const LARGE_SAMPLE_SCALE: f64 = 1e-160;
+    let span = sample_span(pts);
+    let scaled;
+    let (pts, span) = if span > MAX_UNSCALED_SPAN {
+        // Scale the coordinates before subtracting or multiplying. The
+        // original span already exceeds the one-pixel floor, so use the
+        // scaled span without a floor to keep the same relative tolerance.
+        scaled = pts.map(|[x, y]| [x * LARGE_SAMPLE_SCALE, y * LARGE_SAMPLE_SCALE]);
+        (&scaled, sample_span(&scaled))
+    } else {
+        (pts, span.max(1.0))
+    };
+    let tolerance = sample_area_tolerance(span);
     let mut orientations = [false; 4];
     for (orientation, area) in orientations.iter_mut().zip(signed_triangle_areas(pts)) {
         if !area.is_finite() || area.abs() < tolerance {
@@ -1009,7 +1026,8 @@ fn triangle_orientations(pts: &[[f64; 2]; 4]) -> Option<[bool; 4]> {
     Some(orientations)
 }
 
-fn sample_area_tolerance(pts: &[[f64; 2]; 4]) -> f64 {
+/// Return the longer side of the points' bounding box.
+fn sample_span(pts: &[[f64; 2]; 4]) -> f64 {
     let mut xmin = pts[0][0];
     let mut xmax = pts[0][0];
     let mut ymin = pts[0][1];
@@ -1028,9 +1046,12 @@ fn sample_area_tolerance(pts: &[[f64; 2]; 4]) -> f64 {
             ymax = p[1];
         }
     }
-    let span = (xmax - xmin).max(ymax - ymin).max(1.0);
-    // Area threshold: 1% of the sample's bounding square. Well below any
-    // non-degenerate sample but reliably nonzero for genuine triangles.
+    (xmax - xmin).max(ymax - ymin)
+}
+
+/// Area tolerance equal to 1% of the squared span in the coordinates being
+/// tested. Callers apply the one-pixel floor in the original coordinates.
+fn sample_area_tolerance(span: f64) -> f64 {
     0.01 * span * span
 }
 
@@ -1041,11 +1062,10 @@ mod tests {
 
     #[test]
     fn homography_sample_requires_consistent_orientation() -> Result<(), TwoViewError> {
-        let square =
-            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|[x, y]| Vec2F64::new(x, y));
-        let reflected = square.map(|p| Vec2F64::new(-p.x, p.y));
+        let square = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let reflected = square.map(|[x, y]| [-x, y]);
         let crossed = [square[0], square[1], square[3], square[2]];
-        let thin = [square[0], square[1], Vec2F64::new(1.0, 0.001), square[3]];
+        let thin = [square[0], square[1], [1.0, 0.001], square[3]];
         let params = RansacParams {
             max_iterations: 1,
             min_inliers: 4,
@@ -1053,20 +1073,51 @@ mod tests {
             refit: false,
             ..Default::default()
         };
-        assert_eq!(
-            ransac_homography(&square, &square, &params)?.inlier_count,
-            4
-        );
-        assert_eq!(
-            ransac_homography(&square, &reflected, &params)?.inlier_count,
-            4
-        );
-        for destination in [crossed, thin] {
-            assert!(matches!(
-                ransac_homography(&square, &destination, &params),
-                Err(TwoViewError::RansacFailure)
-            ));
+        let source = square.map(|[x, y]| Vec2F64::new(x, y));
+        // OpenCV 5.0.0 findHomography with legacy RANSAC and a 1e-5 px
+        // threshold returned 8/8 inliers for identity and reflection, and no
+        // model for the crossed sample. Each match was repeated twice so
+        // OpenCV runs RANSAC instead of its exactly-four-points shortcut.
+        for (destination, accepted) in [(square, true), (reflected, true), (crossed, false)] {
+            assert_eq!(
+                homography_sample_is_consistent(&square, &destination),
+                accepted
+            );
+            let destination = destination.map(|[x, y]| Vec2F64::new(x, y));
+            let result = ransac_homography(&source, &destination, &params);
+            if accepted {
+                assert_eq!(result?.inlier_count, 4);
+            } else {
+                assert!(matches!(result, Err(TwoViewError::RansacFailure)));
+            }
         }
+        // Kornia's scale-aware area tolerance also rejects the thin sample.
+        assert!(!homography_sample_is_consistent(&square, &thin));
+        Ok(())
+    }
+
+    #[test]
+    fn homography_sample_orientation_survives_extreme_scale() -> Result<(), TwoViewError> {
+        let side = 2.0_f64.powi(600);
+        let square = [[0.0, 0.0], [side, 0.0], [side, side], [0.0, side]];
+        let thin = [square[0], square[1], [side, side / 1024.0], square[3]];
+        let crossed = [square[0], square[1], square[3], square[2]];
+        assert!(!homography_sample_is_consistent(&square, &thin));
+        assert!(!homography_sample_is_consistent(&square, &crossed));
+
+        let points = square.map(|[x, y]| Vec2F64::new(x, y));
+        let params = RansacParams {
+            threshold: 1.0,
+            max_iterations: 1,
+            min_inliers: 4,
+            random_seed: Some(0),
+            refit: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            ransac_homography(&points, &points, &params)?.inlier_count,
+            4
+        );
         Ok(())
     }
 

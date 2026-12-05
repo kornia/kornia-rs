@@ -36,7 +36,8 @@ const MAX_AP3P_SOLUTIONS: usize = 4;
 /// planar scenes) in as many or fewer draws, since an all-inlier sample is
 /// likelier, and on real data stays within 0.006 recall for 13–33% less time.
 const EPNP_MIN_SAMPLE_SIZE: usize = 4;
-/// Loose sample reprojection limit for pinhole EPnP hypotheses before scoring.
+/// Multiple of the inlier threshold allowed for each pinhole EPnP sample
+/// point before scoring. Screening for #1463 favored 4× over 2× at low budgets.
 const EPNP_SAMPLE_REPROJECTION_FACTOR: f64 = 4.0;
 /// Fewest inliers required for non-minimal EPnP refit and 6-DOF LM polish.
 const REFIT_MIN_INLIERS: usize = 4;
@@ -247,7 +248,8 @@ pub struct PnPRansacResult {
 ///   passes cheirality), 4 for EPnP.
 /// - **Model rejection:** With pinhole EPnP and a positive threshold, each
 ///   sample point must reproject within four times `params.threshold` before
-///   consensus scoring.
+///   consensus scoring. This bound was benchmarked for pinhole cameras and
+///   is only applied when no distortion model is supplied.
 /// - **Camera model consistency:** When `distortion` is `Some`, image points
 ///   are undistorted once up front for minimal hypothesis generation (so both
 ///   AP3P and EPnP generate undistorted hypotheses), while scoring, SPRT,
@@ -513,8 +515,7 @@ fn solve_pnp_ransac_impl(
         distortion,
         base: &base,
         minimal_epnp_params,
-        sample_reprojection_bound: (!is_ap3p && distortion.is_none() && threshold > 0.0)
-            .then(|| (EPNP_SAMPLE_REPROJECTION_FACTOR * threshold).powi(2)),
+        sample_reprojection_bound: epnp_sample_bound(is_ap3p, distortion.is_some(), threshold),
         is_ap3p,
         sample_size,
         intr_x,
@@ -644,6 +645,13 @@ fn undistort_point_polynomial(
     } else {
         None
     }
+}
+
+/// Return the squared reprojection limit for pinhole EPnP samples with a
+/// positive inlier threshold.
+fn epnp_sample_bound(is_ap3p: bool, has_distortion: bool, threshold: f64) -> Option<f64> {
+    (!is_ap3p && !has_distortion && threshold > 0.0)
+        .then(|| (EPNP_SAMPLE_REPROJECTION_FACTOR * threshold).powi(2))
 }
 
 fn sample_all_positive_depths(
@@ -996,6 +1004,9 @@ impl Problem for PnpProblem<'_> {
         &self.candidates
     }
 
+    /// Require a finite pose and positive sample depths. For pinhole EPnP
+    /// with a positive inlier threshold, also check the sample reprojection
+    /// errors against the bound before consensus scoring.
     #[inline]
     fn check_model(&self, sample: &[usize], pose: &PnPResult) -> bool {
         let finite = pose.rotation.is_finite() && vec3_is_finite(pose.translation);
@@ -2437,6 +2448,14 @@ mod tests {
     }
 
     #[test]
+    fn epnp_sample_bound_requires_pinhole_epnp_and_positive_threshold() {
+        assert_eq!(epnp_sample_bound(false, false, 2.5), Some(100.0));
+        assert_eq!(epnp_sample_bound(true, false, 2.5), None);
+        assert_eq!(epnp_sample_bound(false, true, 2.5), None);
+        assert_eq!(epnp_sample_bound(false, false, 0.0), None);
+    }
+
+    #[test]
     fn pinhole_epnp_model_check_rejects_large_sample_residuals() {
         let (world, image) = refit_scene(&[]);
         let k = k_default();
@@ -2445,7 +2464,7 @@ mod tests {
         let inaccurate = shifted_pose_gt(0.02);
         assert!(problem.check_model(&sample, &inaccurate));
 
-        problem.sample_reprojection_bound = Some(EPNP_SAMPLE_REPROJECTION_FACTOR.powi(2));
+        problem.sample_reprojection_bound = epnp_sample_bound(false, false, 1.0);
         assert!(problem.check_model(&sample, &shifted_pose_gt(0.001)));
         assert!(!problem.check_model(&sample, &inaccurate));
     }
