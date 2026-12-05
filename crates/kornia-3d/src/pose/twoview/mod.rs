@@ -167,7 +167,9 @@ pub struct RansacParams {
     /// [`ransac_homography`]; normalized image units for
     /// [`ransac_essential_5pt_normalized`].
     pub threshold: f64,
-    /// Minimum number of inliers required for acceptance.
+    /// Minimum number of inliers required for acceptance. A best model with
+    /// fewer does not tighten the adaptive stopping cap, so sampling goes on
+    /// (up to `max_iterations`) while no model would be accepted.
     pub min_inliers: usize,
     /// Optional RNG seed for deterministic runs (`Some(0)` by default;
     /// `None` draws a random seed).
@@ -656,8 +658,13 @@ impl TwoViewEstimatorBuilder {
         self
     }
 
-    /// Skip nonlinear refinement entirely. Equivalent to
+    /// Skip the post-cheirality pose refinement. Equivalent to
     /// `.refiner(NoopRefiner)`.
+    ///
+    /// The RANSAC arms keep their LO-RANSAC, which for
+    /// [`EssentialNister5ptSolver`] is a robust Levenberg–Marquardt during
+    /// sampling. To run no nonlinear refinement at all, also pass solvers and
+    /// homography parameters with `refit: false`.
     pub fn no_refinement(self) -> Self {
         self.refiner(NoopRefiner)
     }

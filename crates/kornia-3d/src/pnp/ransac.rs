@@ -9,7 +9,7 @@ use super::reprojection::{
 };
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
-use crate::ransac::engine::lo::{lo_start, LocalFit, Loss, RobustLm, RobustRefine};
+use crate::ransac::engine::lo::{lo_start, LocalFit, Loss, ResidualScale, RobustLm, RobustRefine};
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, NoVerifier,
     PointResidual, Problem, Schedule, Score, Scorer, SprtVerifier, StageContext, Termination,
@@ -835,11 +835,11 @@ impl LocalFit for PnpProblem<'_> {
     }
 
     fn scaled_residuals(&self, pose: &PnPResult, out: &mut [f64]) {
-        let inv = 1.0 / self.threshold_sq;
+        let scale = ResidualScale::new(self.threshold_sq);
         for (i, o) in out.iter_mut().enumerate() {
             *o = self
                 .squared_error(pose, i)
-                .map_or(f64::INFINITY, |sq| f64::from(sq) * inv);
+                .map_or(f64::INFINITY, |sq| scale.apply(f64::from(sq)));
         }
     }
 }

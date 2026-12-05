@@ -49,6 +49,48 @@ pub(crate) trait LocalFit: Problem {
     fn scaled_residuals(&self, model: &Self::Model, out: &mut [f64]);
 }
 
+/// Divides squared residuals by the squared inlier threshold for
+/// [`LocalFit::scaled_residuals`].
+///
+/// It multiplies by the reciprocal while that is finite. For a squared
+/// threshold of zero, or one so small that its reciprocal overflows, it
+/// divides instead, so an exact match (residual 0) scales to 0 and stays an
+/// inlier, as the raw scorer's inclusive `residual <= threshold²` counts it;
+/// `0 · ∞` would make it NaN.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResidualScale {
+    thresh_sq: f64,
+    inv: f64,
+}
+
+impl ResidualScale {
+    /// The scale of a run whose squared inlier threshold is `thresh_sq`.
+    #[inline]
+    pub(crate) fn new(thresh_sq: f64) -> Self {
+        Self {
+            thresh_sq,
+            inv: 1.0 / thresh_sq,
+        }
+    }
+
+    /// `residual_sq / thresh_sq`, with a non-finite result as infinity.
+    #[inline]
+    pub(crate) fn apply(self, residual_sq: f64) -> f64 {
+        let d = if self.inv.is_finite() {
+            residual_sq * self.inv
+        } else if residual_sq == 0.0 {
+            0.0
+        } else {
+            residual_sq / self.thresh_sq
+        };
+        if d.is_finite() {
+            d
+        } else {
+            f64::INFINITY
+        }
+    }
+}
+
 /// A non-minimal least-squares fit, for [`AnnealedLsq`] and [`InnerRansac`].
 pub(crate) trait LeastSquaresFit: LocalFit {
     /// Fit models to the observations `idx` and push them into `out`
@@ -315,7 +357,7 @@ where
             model: seed.model.clone(),
             score: seed.score,
         };
-        let count = self
+        let mut count = self
             .anneal
             .scratch
             .inliers_at(stage.problem, &chain.model, 1.0);
@@ -324,14 +366,15 @@ where
             self.anneal.run(stage, &mut chain);
             return;
         }
+        // The chain's inliers, kept in `pool` until the chain advances
+        // (`AnnealedLsq::run` uses only `idx` and `residuals`).
+        std::mem::swap(&mut self.anneal.scratch.pool, &mut self.anneal.scratch.idx);
         for _ in 0..self.reps {
             let scratch = &mut self.anneal.scratch;
-            let count = scratch.inliers_at(stage.problem, &chain.model, 1.0);
             let size = (self.sample_mult * min_fit).min(count / 2);
             if size < min_fit {
                 break;
             }
-            std::mem::swap(&mut scratch.pool, &mut scratch.idx);
             scratch.idx.resize(size, 0);
             crate::ransac::sample_distinct_indices(&mut *stage.rng, count, &mut scratch.idx);
             for slot in scratch.idx.iter_mut() {
@@ -355,6 +398,9 @@ where
                 .beats(&chain.score.objective, Ties::Strict)
             {
                 chain = inner;
+                let scratch = &mut self.anneal.scratch;
+                count = scratch.inliers_at(stage.problem, &chain.model, 1.0);
+                std::mem::swap(&mut scratch.pool, &mut scratch.idx);
             }
         }
     }
@@ -492,6 +538,26 @@ mod tests {
     use crate::ransac::engine::{CountThenResidual, Incumbent, Workspace};
     use rand::{rngs::StdRng, SeedableRng};
     use std::cell::RefCell;
+
+    #[test]
+    fn residual_scale_keeps_exact_matches_at_tiny_thresholds() {
+        // A normal threshold multiplies by the reciprocal.
+        let s = ResidualScale::new(0.25);
+        assert_eq!(s.apply(0.5), 2.0);
+        assert_eq!(s.apply(f64::NAN), f64::INFINITY);
+        // Threshold 0: only an exact match is an inlier.
+        let s = ResidualScale::new(0.0);
+        assert_eq!(s.apply(0.0), 0.0);
+        assert_eq!(s.apply(1e-300), f64::INFINITY);
+        // A threshold of 1e-155 squares to a subnormal whose reciprocal
+        // overflows; exact matches and residuals below it still scale.
+        let t = 1e-155_f64 * 1e-155;
+        assert!(t > 0.0 && !(1.0 / t).is_finite());
+        let s = ResidualScale::new(t);
+        assert_eq!(s.apply(0.0), 0.0);
+        assert!((s.apply(t / 2.0) - 0.5).abs() < 1e-3);
+        assert_eq!(s.apply(1.0), f64::INFINITY);
+    }
 
     /// Observations are values; a model is a location with inliers within
     /// one unit (the threshold) of it.

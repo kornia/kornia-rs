@@ -529,6 +529,26 @@ mod tests {
         let tiny: Vec<Vec2F64> = x1.iter().map(|p| *p * 1e-5).collect();
         assert!(homography_dlt_indices(&x1, &tiny, &idx).is_err());
     }
+
+    /// A fit whose entries overflow is an error, not a matrix of NaNs.
+    /// Source points at 1e-200 scale and destinations at 1e200 normalize to
+    /// a well-conditioned system (the Hartley scale now applies to any
+    /// spread above zero), but undoing the normalization (`T2⁻¹ · Hn · T1`)
+    /// multiplies scales of 1e202 and 1e198. With the finiteness check
+    /// removed, this fixture returns `Ok` with NaN entries.
+    #[test]
+    fn homography_dlt_rejects_a_fit_that_overflows() {
+        let x1: Vec<Vec2F64> = (0..12)
+            .map(|i| Vec2F64::new((i % 4) as f64 + 0.3 * (i / 4) as f64, (i / 4) as f64) * 1e-200)
+            .collect();
+        let x2: Vec<Vec2F64> = (0..12)
+            .map(|i| Vec2F64::new((i % 4) as f64 * 1.1, (i / 4) as f64 * 0.9 + 0.2) * 1e200)
+            .collect();
+        assert!(matches!(
+            homography_dlt(&x1, &x2),
+            Err(HomographyError::SingularMatrix)
+        ));
+    }
     use approx::assert_relative_eq;
 
     /// The closed form agrees with the 8×8 LU solve it replaced on random

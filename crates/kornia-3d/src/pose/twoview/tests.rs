@@ -2336,30 +2336,86 @@ fn lo_ransac_polishes_during_sampling_and_stops_earlier() -> Result<(), TwoViewE
     Ok(())
 }
 
-/// Below the start draw, LO runs once, on the best minimal model, when
-/// sampling stops: a short run is never left unpolished.
+/// A run that stops before the start draw is polished once, when sampling
+/// stops: a short run is never left unpolished. The budget is far above the
+/// start draw, so only the adaptive stop ends these runs before LO could run
+/// during sampling.
 #[test]
 fn lo_ransac_polishes_a_short_run_once_sampling_stops() -> Result<(), TwoViewError> {
-    let (x1, x2) = two_view_with_outliers(180, 120, 1.0, 7);
-    let base = RansacParams {
-        threshold: 1.0,
-        min_inliers: 8,
-        max_iterations: 20,
-        confidence: 0.9999,
-        random_seed: Some(3),
-        refit: false,
-    };
-    let plain = ransac_fundamental(&x1, &x2, &base)?;
-    let polished = ransac_fundamental(
-        &x1,
-        &x2,
-        &RansacParams {
-            refit: true,
-            ..base
-        },
-    )?;
-    assert_eq!(plain.num_iterations, 20);
-    assert_eq!(polished.num_iterations, 20);
-    assert!(polished.inlier_count > plain.inlier_count);
+    let (x1, x2) = two_view_with_outliers(270, 30, 1.0, 7);
+    for seed in 0..3 {
+        let base = RansacParams {
+            threshold: 1.0,
+            min_inliers: 8,
+            max_iterations: 2000,
+            confidence: 0.99,
+            random_seed: Some(seed),
+            refit: false,
+        };
+        let plain = ransac_fundamental(&x1, &x2, &base)?;
+        let polished = ransac_fundamental(
+            &x1,
+            &x2,
+            &RansacParams {
+                refit: true,
+                ..base
+            },
+        )?;
+        assert!(
+            plain.num_iterations < crate::ransac::engine::lo::LO_START_DRAWS,
+            "seed {seed}: the run must stop before LO can start ({} draws)",
+            plain.num_iterations
+        );
+        assert_eq!(polished.num_iterations, plain.num_iterations, "seed {seed}");
+        assert!(
+            polished.inlier_count > plain.inlier_count,
+            "seed {seed}: {} vs {}",
+            polished.inlier_count,
+            plain.inlier_count
+        );
+    }
     Ok(())
+}
+
+/// Two exact planar motions: 32 matches shifted by (40, 0) px, then 33 shifted
+/// by (-40, 10) px. No match fits both.
+fn two_motion_scene() -> (Vec<Vec2F64>, Vec<Vec2F64>) {
+    let mut lcg = 11u64;
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    for i in 0..65 {
+        let a = Vec2F64::new(lcg_next(&mut lcg) * 1000.0, lcg_next(&mut lcg) * 800.0);
+        let shift = if i < 32 {
+            Vec2F64::new(40.0, 0.0)
+        } else {
+            Vec2F64::new(-40.0, 10.0)
+        };
+        x1.push(a);
+        x2.push(a + shift);
+    }
+    (x1, x2)
+}
+
+/// A model below `min_inliers` does not stop sampling. Here the 32-match
+/// motion tightened the cap at confidence 0.5 before the 33-match one was
+/// drawn, and 9 of these 24 seeds failed, with `refit` on and off; every
+/// seed now finds the 33-match motion.
+#[test]
+fn homography_keeps_sampling_while_the_best_model_is_below_min_inliers() {
+    let (x1, x2) = two_motion_scene();
+    for refit in [false, true] {
+        for seed in 0..24u64 {
+            let params = RansacParams {
+                random_seed: Some(seed),
+                min_inliers: 33,
+                confidence: 0.5,
+                threshold: 1.0,
+                refit,
+                ..RansacParams::DEFAULT_HOMOGRAPHY
+            };
+            let res = ransac_homography(&x1, &x2, &params)
+                .unwrap_or_else(|e| panic!("refit={refit} seed={seed}: {e:?}"));
+            assert_eq!(res.inlier_count, 33, "refit={refit} seed={seed}");
+            assert!(res.inliers[32..].iter().all(|&b| b));
+        }
+    }
 }

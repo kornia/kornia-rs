@@ -338,8 +338,8 @@ pub(crate) trait LocalOptimizer<P: Problem, Sc: Scorer<P>, T, R> {
 /// PoseLib's `ransac_impl.h`, which keeps the best minimal score apart).
 ///
 /// No local optimization runs before draw `start`: a seed found earlier
-/// waits, and is replaced by any later raw best, until the first draw at or
-/// after `start`. A seed still waiting when sampling stops is polished then,
+/// waits, and is replaced by any later raw best with more support than the
+/// last polished seed, until the first draw at or after `start`. A seed still waiting when sampling stops is polished then,
 /// before `inner`'s own post-sampling hook.
 ///
 /// `inner` keeps its own hooks and runs after the optimizer on each draw.
@@ -399,9 +399,11 @@ where
 
     #[inline]
     fn on_raw_best(&mut self, model: &P::Model, score: &Score<Sc::Objective>, mask: &[bool]) {
-        // A waiting seed is always replaced by the better raw model; a new
-        // seed needs more support than the last polished one.
-        if self.seed.is_none() && score.support <= self.polished_support {
+        // A seed needs more support than the last polished one. A better raw
+        // model without it leaves a waiting seed in place: under a consensus
+        // whose score is not monotone in support, a later root of the same
+        // draw can outscore the seed with fewer inliers.
+        if score.support <= self.polished_support {
             self.inner.on_raw_best(model, score, mask);
             return;
         }
@@ -1336,6 +1338,35 @@ mod tests {
         let LoOnNewBest { lo, .. } = parts.schedule;
         assert_eq!(lo.0.last(), Some(&first_full), "{:?}", lo.0);
         assert!(lo.0.len() <= 2, "{:?}", lo.0);
+    }
+
+    /// A consensus whose score is not monotone in support (the generic
+    /// driver accepts any) can rank a raw model with fewer inliers above one
+    /// with more, within one draw's roots. The later raw best must not take
+    /// the waiting seed's place when its support does not exceed that of
+    /// the last polished seed.
+    #[test]
+    fn a_waiting_seed_keeps_its_place_against_a_raw_best_with_too_little_support() {
+        let mut schedule = LoOnNewBest::new(PolishTo::default(), NoSchedule, 1);
+        schedule.polished_support = 10;
+        let mut raw_best = |model: f64, support: usize| {
+            let score = Score {
+                objective: InlierCount(support),
+                support,
+            };
+            let mask: Vec<bool> = (0..20).map(|i| i < support).collect();
+            <LoOnNewBest<PolishTo, f64, InlierCount, NoSchedule> as Schedule<
+                Values,
+                Count,
+                Budget,
+                StdRng,
+            >>::on_raw_best(&mut schedule, &model, &score, &mask);
+        };
+        raw_best(1.0, 12);
+        raw_best(2.0, 8);
+        let seed = schedule.seed.as_ref().expect("the support-12 seed waits");
+        assert_eq!((seed.model, seed.score.support), (1.0, 12));
+        assert_eq!(seed.mask.iter().filter(|&&m| m).count(), 12);
     }
 
     #[test]

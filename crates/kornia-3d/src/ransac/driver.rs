@@ -107,12 +107,13 @@ where
 /// - **SPRT:** with a valid `cfg.sprt`, each minimal-sample candidate is
 ///   first tested against `consensus.threshold().unwrap_or(cfg.inlier_threshold)`
 ///   with an inclusive `<=`; an invalid config falls back to plain scoring.
-/// - **LO-RANSAC:** each minimal-sample candidate that scores strictly
-///   higher than every earlier minimal-sample candidate, and has more
-///   inliers than any candidate refit before, is refit on its own
-///   inliers ([`Estimator::refit`]) from draw `min(50, cfg.max_iterations)`
-///   on (a candidate found earlier at that draw, or when sampling stops), and
-///   each refit replaces the best model if it scores strictly higher.
+/// - **LO-RANSAC** (with `cfg.local_optimization`, the default): each
+///   minimal-sample candidate that scores strictly higher than every earlier
+///   minimal-sample candidate, and has more inliers than any candidate refit
+///   before, is refit on its own inliers ([`Estimator::refit`]) from draw
+///   `min(50, cfg.max_iterations)` on (a candidate found earlier at that
+///   draw, or when sampling stops), and each refit replaces the best model if
+///   it scores strictly higher. Without it the run is plain RANSAC.
 ///   Independently, with `cfg.lo_every > 0`, after every `lo_every` accepted
 ///   minimal-sample candidates (checked once all roots of a draw are
 ///   scored), the estimator refits the best model's inliers the same way.
@@ -169,37 +170,44 @@ where
         inlier_samples: Vec::with_capacity(n),
         models: Vec::with_capacity(MAX_MINIMAL_MODELS),
     };
-    let sprt = cfg.sprt.filter(|s| s.is_valid());
-    let scorer = ConsensusScorer { consensus };
-    let mut best = Incumbent::new(Vec::with_capacity(n));
-    let mut ws = Workspace::new(Vec::with_capacity(n));
     // Prefer the consensus strategy's own threshold so SPRT and scoring
     // cannot disagree when a caller sets only `ThresholdConsensus`.
     let sprt_threshold = consensus.threshold().unwrap_or(cfg.inlier_threshold);
-    // LO-RANSAC: the estimator's refit polishes every new best minimal model
-    // that gains support. It always runs: `lo_every` only adds periodic LO.
-    let schedule = LoOnNewBest::new(
-        EstimatorRefitLo {
-            inlier_samples: Vec::with_capacity(n),
-            models: Vec::with_capacity(MAX_MINIMAL_MODELS),
-        },
-        schedule,
-        lo_start(cfg.max_iterations),
-    );
-    let mut parts = Components {
-        sampler: OwnRngSampler(sampler),
-        verifier: NoVerifier,
-        scorer,
-        schedule,
-        termination,
-    };
-    let (draws, termination_reason) = match sprt {
-        Some(sprt) => {
-            let verifier = SprtVerifier::new(sprt, sprt_threshold, n, E::SAMPLE_SIZE, 1);
-            let mut parts = parts.with_verifier(verifier);
-            engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng)
-        }
-        None => engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng),
+    let sprt = cfg
+        .sprt
+        .filter(|s| s.is_valid())
+        .map(|s| SprtVerifier::new(s, sprt_threshold, n, E::SAMPLE_SIZE, 1));
+    let scorer = ConsensusScorer { consensus };
+    let mut best = Incumbent::new(Vec::with_capacity(n));
+    let mut ws = Workspace::new(Vec::with_capacity(n));
+    let (draws, termination_reason) = if cfg.local_optimization {
+        // LO-RANSAC: the estimator's refit polishes every new best minimal
+        // model that gains support; `lo_every` adds periodic LO on top.
+        let schedule = LoOnNewBest::new(
+            EstimatorRefitLo {
+                inlier_samples: Vec::with_capacity(n),
+                models: Vec::with_capacity(MAX_MINIMAL_MODELS),
+            },
+            schedule,
+            lo_start(cfg.max_iterations),
+        );
+        let parts = Components {
+            sampler: OwnRngSampler(sampler),
+            verifier: NoVerifier,
+            scorer,
+            schedule,
+            termination,
+        };
+        run_engine(&mut problem, parts, sprt, &mut best, &mut ws, rng)
+    } else {
+        let parts = Components {
+            sampler: OwnRngSampler(sampler),
+            verifier: NoVerifier,
+            scorer,
+            schedule,
+            termination,
+        };
+        run_engine(&mut problem, parts, sprt, &mut best, &mut ws, rng)
     };
 
     RansacResult {
@@ -208,6 +216,32 @@ where
         num_iterations: draws,
         score: best.score.objective.0,
         termination_reason,
+    }
+}
+
+/// [`engine::run`] with `parts`, verified by `sprt` when there is one.
+fn run_engine<P, S, Sc, Sch, R>(
+    problem: &mut P,
+    mut parts: Components<S, NoVerifier, Sc, Sch, AdaptiveCap>,
+    sprt: Option<SprtVerifier>,
+    best: &mut Incumbent<P::Model, Sc::Objective>,
+    ws: &mut Workspace,
+    rng: &mut R,
+) -> (usize, TerminationReason)
+where
+    P: Problem,
+    S: engine::MinimalSampler<R>,
+    NoVerifier: engine::Verifier<P, R>,
+    SprtVerifier: engine::Verifier<P, R>,
+    Sc: Scorer<P>,
+    Sch: Schedule<P, Sc, AdaptiveCap, R>,
+{
+    match sprt {
+        Some(verifier) => {
+            let mut parts = parts.with_verifier(verifier);
+            engine::run(problem, &mut parts, best, ws, rng)
+        }
+        None => engine::run(problem, &mut parts, best, ws, rng),
     }
 }
 
@@ -649,6 +683,32 @@ mod tests {
         );
     }
 
+    /// `local_optimization: false` is plain RANSAC: with `lo_every: 0` the
+    /// estimator's refit runs once, in the final refit.
+    #[test]
+    fn plain_ransac_refits_only_at_the_end() {
+        let samples = line_samples(40, 80, 0.3, 0xBEEF);
+        let est = LineEstimator::default();
+        let threshold = 0.5;
+        let consensus = ThresholdConsensus { threshold };
+        let cfg = RansacConfig {
+            max_iterations: 500,
+            confidence: 0.999,
+            inlier_threshold: threshold,
+            local_optimization: false,
+            lo_every: 0,
+            ..Default::default()
+        };
+        let mut sampler = UniformSampler::new(StdRng::seed_from_u64(7));
+        let result = run(&est, &consensus, &mut sampler, &samples, &cfg);
+        assert!(result.model.is_some());
+        assert!(
+            result.num_iterations > lo_start(cfg.max_iterations),
+            "the run must pass the LO gate"
+        );
+        assert_eq!(est.refits.get(), 1, "only the final refit may run");
+    }
+
     /// LO-RANSAC (`lo_every = 5`) must not regress relative to plain RANSAC
     /// under the same sampler seed on noisy outlier-laden data.
     #[test]
@@ -1064,6 +1124,7 @@ mod tests {
             max_iterations: 100,
             confidence: 0.999,
             inlier_threshold: 1.0,
+            local_optimization: true,
             lo_every: 0,
             sprt: None,
         };

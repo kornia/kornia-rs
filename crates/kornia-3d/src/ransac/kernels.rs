@@ -235,6 +235,14 @@ impl RobustKernel for GemanMcClureKernel {
         if !has_positive_scale(c_sq) {
             return 1.0;
         }
+        if r_sq > c_sq {
+            // In q = c²/r² < 1: `(q / (1 + q))²`. Neither `r²/c²` nor its
+            // square can overflow, so a huge residual keeps its tiny weight
+            // (0 only for r² = ∞).
+            let q = c_sq / r_sq;
+            let s = q / (1.0 + q);
+            return s * s;
+        }
         let d = 1.0 + r_sq / c_sq;
         1.0 / (d * d)
     }
@@ -247,6 +255,10 @@ impl RobustKernel for GemanMcClureKernel {
         if r_sq == f64::INFINITY {
             // The limit; `∞ / ∞` would be NaN. For `c² = ∞` too.
             return c_sq;
+        }
+        if r_sq > c_sq {
+            // `c² / (1 + c²/r²)`: `r²/c²` could overflow and give 0.
+            return c_sq / (1.0 + c_sq / r_sq);
         }
         // `r² / (1 + r²/c²)` rather than `r² c² / (c² + r²)`, whose product
         // can overflow; it is `r²` for `c² = ∞`.
@@ -324,6 +336,14 @@ mod tests {
         assert_eq!(k.rho(f64::INFINITY, 2.0), 2.0);
         assert_eq!(k.weight(f64::INFINITY, 2.0), 0.0);
         assert!((k.rho(1e300, 1e10) - 1e10).abs() < 1.0);
+        // `r²/c²` overflows here; the objective is still ≈ c² and the weight
+        // ≈ (c²/r²)², not 0.
+        assert!((k.rho(1e300, 1e-12) / 1e-12 - 1.0).abs() < 1e-12);
+        let w = k.weight(1e160, 1.0);
+        assert!(w > 0.0 && (w / 1e-320 - 1.0).abs() < 1e-3, "{w:e}");
+        // The two branches meet at r² = c².
+        assert!((k.rho(4.0, 4.0) - 2.0).abs() < 1e-15);
+        assert!((k.weight(4.0 * (1.0 + 1e-15), 4.0) - 0.25).abs() < 1e-14);
         // Degenerate and infinite scales use the identity loss.
         for c_sq in [0.0, -1.0, f64::NAN] {
             assert_eq!(k.weight(3.0, c_sq), 1.0);

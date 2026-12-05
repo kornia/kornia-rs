@@ -494,6 +494,64 @@ fn enforce_rank2(f: &Mat3F64) -> Result<Mat3F64, FundamentalError> {
 mod tests {
     use super::*;
 
+    /// Pinned to OpenCV 5.0.0 (4.12.0 gives the same values):
+    /// `cv2.findFundamentalMat(x1[idx], x2[idx], cv2.FM_8POINT)` on the 30
+    /// inliers of this 36-match LCG scene (every sixth match is an outlier,
+    /// left out of `idx`), scaled to F[2][2] = 1. Values from
+    /// `opencv_f8_indices_pin.py` (kornia-ai-docs `scratch/`, same
+    /// generator). On noisy matches the normalized eight-point solutions of
+    /// different libraries differ slightly (here 5.3e-6 of the largest entry
+    /// from OpenCV; scikit-image 0.26 differs more), so the gate is 1e-5 of
+    /// it: a transposed or mis-indexed fit is off by order one.
+    #[test]
+    fn fundamental_8point_indices_matches_opencv() -> Result<(), FundamentalError> {
+        let mut state = 9u64;
+        let mut rnd = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f64) / (1u64 << 31) as f64
+        };
+        let (mut x1, mut x2) = (Vec::new(), Vec::new());
+        for i in 0..36 {
+            let (u, v) = (rnd() * 640.0, rnd() * 480.0);
+            let d = 2.0 + rnd() * 6.0;
+            let mut up = u + 40.0 / d + (rnd() - 0.5);
+            let mut vp = v + 0.02 * u - 15.0 / d + (rnd() - 0.5);
+            if i % 6 == 5 {
+                (up, vp) = (rnd() * 640.0, rnd() * 480.0);
+            }
+            x1.push(Vec2F64::new(u, v));
+            x2.push(Vec2F64::new(up, vp));
+        }
+        let idx: Vec<usize> = (0..36).filter(|i| i % 6 != 5).collect();
+        let opencv: [f64; 9] = [
+            -4.845198730161141e-06,
+            0.00014831012841001214,
+            -2.977751301330864,
+            -0.00014184702637978224,
+            8.059726027633685e-05,
+            -8.595997043220155,
+            3.1485203541280185,
+            8.557911700874246,
+            1.0,
+        ];
+        let f = fundamental_8point_indices(&x1, &x2, &idx)?;
+        let f22 = f.z_axis.z;
+        let rows = [f.row(0), f.row(1), f.row(2)];
+        let largest = opencv.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
+        for (k, &want) in opencv.iter().enumerate() {
+            let got = rows[k / 3][k % 3] / f22;
+            assert!(
+                (got - want).abs() <= 1e-5 * largest,
+                "F[{}][{}] = {got:e}, OpenCV {want:e}",
+                k / 3,
+                k % 3
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn fundamental_8point_indices_is_the_non_minimal_fit_on_a_subset() {
         let (x1, x2, _) = make_test_correspondences();

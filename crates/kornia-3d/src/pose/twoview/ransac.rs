@@ -19,7 +19,8 @@ use crate::pose::homography::homography_dlt_indices;
 use crate::pose::homography_4pt2d;
 use crate::pose::normalize::{has_near_collinear_triplet, signed_triangle_areas};
 use crate::ransac::engine::lo::{
-    lo_start, AnnealedLsq, InnerRansac, LeastSquaresFit, LocalFit, Loss, RobustLm, RobustRefine,
+    lo_start, AnnealedLsq, InnerRansac, LeastSquaresFit, LocalFit, Loss, ResidualScale, RobustLm,
+    RobustRefine,
 };
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, CountThenResidual, Incumbent, LoOnNewBest, NoSchedule,
@@ -125,7 +126,8 @@ where
         verifier: NoVerifier,
         scorer,
         schedule,
-        termination,
+        // Stopping on a model below `min_support` would only fail the run.
+        termination: termination.with_min_support(min_support),
     };
     let mut best = Incumbent::new(vec![false; n]);
     let mut ws = Workspace::new(vec![false; n]);
@@ -207,7 +209,8 @@ fn score_sampson_pruned(
 ///   A draw whose sample yields no consistent root still counts. Full support
 ///   stops after the current draw.
 /// - **Minimum support:** the returned model must have `min_inliers`
-///   inliers, otherwise the call fails.
+///   inliers, otherwise the call fails. A best model with fewer does not
+///   tighten the adaptive cap.
 /// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
 ///   beats all earlier minimal models and has more inliers than any model
 ///   optimized before is locally optimized, from draw
@@ -268,7 +271,8 @@ pub fn ransac_fundamental(
 ///   A draw whose sample is degenerate still counts. Full support
 ///   stops after the current draw.
 /// - **Minimum support:** the returned model must have `min_inliers`
-///   inliers, otherwise the call fails.
+///   inliers, otherwise the call fails. A best model with fewer does not
+///   tighten the adaptive cap.
 /// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
 ///   beats all earlier minimal models and has more inliers than any model
 ///   optimized before is locally optimized, from draw
@@ -387,10 +391,9 @@ impl<const SAMPLE_SIZE: usize> LeastSquaresFit for FundamentalProblem<'_, SAMPLE
 /// Sampson distances of `f` divided by `thresh_sq`, non-finite as infinity.
 fn scaled_sampson(f: &Mat3F64, points: &PointPairs<'_>, thresh_sq: f64, out: &mut [f64]) {
     let c = coeffs(f);
-    let inv = 1.0 / thresh_sq;
+    let scale = ResidualScale::new(thresh_sq);
     for (o, (&p1, &p2)) in out.iter_mut().zip(points.x1.iter().zip(points.x2)) {
-        let d = sampson::sampson(&c, p1, p2) * inv;
-        *o = if d.is_finite() { d } else { f64::INFINITY };
+        *o = scale.apply(sampson::sampson(&c, p1, p2));
     }
 }
 
@@ -541,6 +544,7 @@ where
 ///   for sampling without replacement reaches `confidence` (default 0.9999).
 ///   Full support stops after the current draw.
 /// - **Minimum support:** the returned model must have `min_inliers` inliers.
+///   A best model with fewer does not tighten the adaptive cap.
 /// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
 ///   beats all earlier minimal models and has more inliers than any model
 ///   refined before is refined, from draw
@@ -794,13 +798,19 @@ impl<Sp: EssentialSpace> RobustRefine for EssentialProblem<'_, Sp> {
         width_sq: f64,
         iterations: usize,
     ) -> Option<Mat3F64> {
+        // The LM works in threshold units; at a zero (or underflowed)
+        // threshold there are none, so the seed stays as it is.
+        let inv_thr = 1.0 / self.thresh_sq.sqrt();
+        if !inv_thr.is_finite() {
+            return None;
+        }
         let (a, b) = self.space.lift();
         let fit = EssentialLm {
             x1: self.points.x1,
             x2: self.points.x2,
             a,
             b,
-            inv_thr: 1.0 / self.thresh_sq.sqrt(),
+            inv_thr,
         };
         // Any of the four decompositions gives the same epipolar residuals.
         let (r, t) = decompose_essential(seed)?[0];
@@ -916,7 +926,8 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 ///   [`super::TwoViewEstimator`], standalone `ransac_homography` does not
 ///   apply a 200-draw stagnation early exit.)
 /// - **Minimum support:** the returned model must have `min_inliers`
-///   inliers, otherwise the call fails.
+///   inliers, otherwise the call fails. A best model with fewer does not
+///   tighten the adaptive cap.
 /// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
 ///   beats all earlier minimal models and has more inliers than any model
 ///   optimized before is locally optimized, from draw
@@ -1026,13 +1037,12 @@ impl LocalFit for HomographyProblem<'_> {
 
     fn scaled_residuals(&self, h: &Mat3F64, out: &mut [f64]) {
         let c = coeffs(h);
-        let inv = 1.0 / self.thresh_sq;
+        let scale = ResidualScale::new(self.thresh_sq);
         for (o, (&p1, &p2)) in out
             .iter_mut()
             .zip(self.points.x1.iter().zip(self.points.x2))
         {
-            let d = transfer::transfer(&c, p1, p2) * inv;
-            *o = if d.is_finite() { d } else { f64::INFINITY };
+            *o = scale.apply(transfer::transfer(&c, p1, p2));
         }
     }
 }

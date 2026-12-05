@@ -426,6 +426,100 @@ mod tests {
         }
     }
 
+    /// Pinned to PoseLib 2.0.5: `refine_relative_pose` with `loss_type`
+    /// `HUBER`, `loss_scale` 1e-3, unit-focal `SIMPLE_PINHOLE` cameras and
+    /// tolerances 1e-16, from the perturbed pose below, on 40 correspondences
+    /// with ±1e-3 noise plus 6 outliers in normalized coordinates (same LCG
+    /// and scene). PoseLib stopped at gradient norm 2.7e-11; the values come
+    /// from `poselib_relpose_huber_pin.py` (kornia-ai-docs `scratch/`). Both
+    /// minimize the Huber cost of the Sampson error, so they must reach the
+    /// same optimum.
+    #[test]
+    fn essential_lm_matches_poselib_huber_refinement() {
+        let truth = Pose {
+            r: so3_exp(Vec3F64::new(0.04, -0.12, 0.03)),
+            t: Vec3F64::new(0.8, 0.15, 0.25).normalize(),
+        };
+        let mut seed = 5u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64) / (1u64 << 31) as f64
+        };
+        let (mut x1, mut x2) = (Vec::new(), Vec::new());
+        for i in 0..46 {
+            let p = Vec3F64::new(rnd() * 4.0 - 2.0, rnd() * 3.0 - 1.5, rnd() * 4.0 + 4.0);
+            let q = truth.r * p + truth.t;
+            let mut a = Vec2F64::new(p.x / p.z, p.y / p.z);
+            let mut b = Vec2F64::new(q.x / q.z, q.y / q.z);
+            if i % 8 == 7 {
+                b = Vec2F64::new(rnd() * 0.8 - 0.4, rnd() * 0.6 - 0.3);
+            } else {
+                a += Vec2F64::new(rnd() * 2e-3 - 1e-3, rnd() * 2e-3 - 1e-3);
+                b += Vec2F64::new(rnd() * 2e-3 - 1e-3, rnd() * 2e-3 - 1e-3);
+            }
+            x1.push(a);
+            x2.push(b);
+        }
+        // Residuals in units of the 1e-3 Huber width.
+        let fit = EssentialLm {
+            x1: &x1,
+            x2: &x2,
+            a: Mat3F64::IDENTITY,
+            b: Mat3F64::IDENTITY,
+            inv_thr: 1e3,
+        };
+        let s0 = Pose {
+            r: truth.r * so3_exp(Vec3F64::new(0.01, -0.008, 0.012)),
+            t: (truth.t + Vec3F64::new(0.03, -0.02, 0.02)).normalize(),
+        };
+        let poselib_r = Mat3F64::from_cols(
+            Vec3F64::new(0.9915693383848054, 0.028196604873310657, 0.1264721259754008),
+            Vec3F64::new(
+                -0.03315596235391154,
+                0.9987546473743443,
+                0.037280511108823786,
+            ),
+            Vec3F64::new(
+                -0.1252634397400345,
+                -0.041159516782483335,
+                0.9912693704754159,
+            ),
+        );
+        let poselib_t = Vec3F64::new(0.945335353050402, 0.16726268940265399, 0.27993617666686693);
+        let idx: Vec<usize> = (0..x1.len()).collect();
+        // The objective: our cost at PoseLib's pose is PoseLib's reported
+        // final cost (0.0012345488472163798 in normalized units, ×1e6 here).
+        let at_poselib = cost(
+            &fit,
+            &Pose {
+                r: poselib_r,
+                t: poselib_t,
+            },
+            &idx,
+            Loss::Huber,
+            1.0,
+        );
+        assert!(
+            (at_poselib / 1234.5488472163798 - 1.0).abs() < 1e-12,
+            "{at_poselib}"
+        );
+        // The optimum: the refinement reaches PoseLib's cost (to 1e-10; it
+        // stops about 1e-11 above it, relative) and its pose.
+        let s = lm(&fit, &s0, &idx, Loss::Huber, 1.0, 200);
+        assert!(cost(&fit, &s, &idx, Loss::Huber, 1.0) < at_poselib * (1.0 + 1e-10));
+        let dr = s.r.transpose() * poselib_r;
+        let angle = ((dr.x_axis.x + dr.y_axis.y + dr.z_axis.z - 1.0) / 2.0)
+            .clamp(-1.0, 1.0)
+            .acos();
+        let dt = (s.t - poselib_t).length();
+        assert!(angle < 1e-6, "rotation off PoseLib's by {angle:e} rad");
+        assert!(dt < 1e-5, "translation off PoseLib's by {dt:e}");
+        // The start is far enough off that the refinement has to move.
+        assert!((s0.t - poselib_t).length() > 1e-2);
+    }
+
     #[test]
     fn essential_lm_lowers_the_robust_cost() {
         let (x1, x2) = points();
