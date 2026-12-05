@@ -64,8 +64,9 @@ gh issue list --repo kornia/kornia-rs --search "is:open label:lane:imgproc label
 - `status:ready`: sorted and unblocked; ask on the issue to be assigned.
 - `status:blocked`: waits on the issues in its "blocked by" links (`is:blocked` in search).
 - `status:in-progress`: on an issue, assigned; on a PR, a draft. On issues the assignment
-  workflow keeps it: assigning replaces `triage`, `assignment:requested` and every other
-  `status:*` label with it, and removing the last assignee turns it into `status:ready`.
+  workflow keeps it: assigning replaces `triage`, `assignment:requested` and `status:ready`
+  with it, and removing the last assignee turns it into `status:ready`. `status:blocked` and
+  `status:needs-data` stay on an assigned issue and take its place.
 - `assignment:requested`: someone asked to be assigned; a core maintainer decides. No answer
   after 14 days means not now.
 - `status:needs-data`: the decision needs benchmark or dataset runs; a maintainer runs or

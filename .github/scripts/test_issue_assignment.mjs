@@ -282,6 +282,17 @@ for (const live of [false, true]) {
   check('unassign with one assignee left: 0 writes', W(w) === '[]', W(w));
   await unassign(w, 40, 'alice');
   check('last unassign: in-progress becomes ready', W(w) === '["removeLabel #40 status:in-progress","addLabels #40 status:ready"]', W(w)); }
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#42', [], { labels: ['status:blocked', 'assignment:requested', 'bug'] });
+  await assign(w, 42, 'alice');
+  check('assigned while blocked: blocked kept, no in-progress', W(w) === '["removeLabel #42 assignment:requested"]', W(w));
+  w.writes = []; await unassign(w, 42, 'alice');
+  check('unassigned while blocked: 0 writes', W(w) === '[]', W(w)); }
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#43', [], { labels: ['status:needs-data', 'status:in-progress'] });
+  await assign(w, 43, 'alice');
+  check('assigned with needs-data: stray in-progress dropped, needs-data kept', W(w) === '["removeLabel #43 status:in-progress"]', W(w)); }
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#44', ['alice'], { labels: ['status:blocked', 'status:in-progress'] });
+  await unassign(w, 44, 'alice');
+  check('last unassign while blocked: in-progress dropped, no ready', W(w) === '["removeLabel #44 status:in-progress"]', W(w)); }
 { const w = world(); const text = 'First line\r\n\r\nSecond line'; addIssue(w, 'kornia/kornia-rs#41', [], { body: text });
   await assign(w, 41, 'cjpurackal');
   check('core assignee: reserved line added', issue(w, 41).body === LINE(['cjpurackal']) + text && W(w).includes('update #41 body'), W(w));

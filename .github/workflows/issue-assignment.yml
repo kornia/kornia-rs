@@ -86,12 +86,13 @@ jobs:
               const names = issue.labels.map(l => typeof l === 'string' ? l : l.name);
               const logins = issue.assignees.map(a => a.login);
               const drop = [], add = [];
+              const held = names.some(l => l === 'status:blocked' || l === 'status:needs-data'); // kept: they outrank the assignment
               if (logins.length > 0) {
-                drop.push(...names.filter(l => l === 'assignment:requested' || l === 'triage' || (l.startsWith('status:') && l !== 'status:in-progress')));
-                if (!names.includes('status:in-progress')) add.push('status:in-progress');
+                drop.push(...names.filter(l => l === 'assignment:requested' || l === 'triage' || l === 'status:ready' || (held && l === 'status:in-progress')));
+                if (!held && !names.includes('status:in-progress')) add.push('status:in-progress');
               } else if (names.includes('status:in-progress')) {
                 drop.push('status:in-progress');
-                if (!names.includes('status:ready')) add.push('status:ready');
+                if (!held && !names.includes('status:ready')) add.push('status:ready');
               }
               if (drop.length + add.length > 0) report.relabel.add(n);
               for (const name of drop) {
