@@ -719,6 +719,38 @@ struct EssentialSampsonScorer;
 impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonScorer {
     type Objective = CountThenResidual;
 
+    /// As in [`SampsonScorer`]: a five-point sample yields up to ten roots
+    /// and most cannot win, so a division-free upper bound drops those that
+    /// cannot even tie the incumbent, and survivors are scored exactly in
+    /// chunks that stop once they cannot beat it. A returned score and mask
+    /// equal [`Self::score_full`]'s.
+    #[inline]
+    fn score_raw(
+        &mut self,
+        problem: &EssentialProblem<'_, Sp>,
+        e: &Mat3F64,
+        bound: Option<&Score<CountThenResidual>>,
+        ws: &mut Workspace,
+    ) -> Option<Score<CountThenResidual>> {
+        let best = bound.map_or(CountThenResidual::worst(), |b| b.objective);
+        let m = coeffs(&problem.space.to_scoring_matrix(e));
+        let soa = problem.points.soa();
+        if best.count > 0
+            && sampson::support_upper_bound(&m, soa, problem.thresh_sq, best.count - 1).is_none()
+        {
+            return None;
+        }
+        sampson::score_inclusive_bounded(
+            &m,
+            soa,
+            problem.thresh_sq,
+            &mut ws.mask,
+            best.count,
+            best.residual,
+        )
+        .map(count_then_residual)
+    }
+
     #[inline]
     fn score_full(
         &mut self,
