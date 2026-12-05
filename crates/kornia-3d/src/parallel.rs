@@ -1,19 +1,23 @@
 //! Data parallelism with or without rayon.
 //!
-//! A copy of `kornia_imgproc`'s `parallel` stand-in, extended with the rayon
-//! calls this crate makes (`broadcast`, `try_reduce`, `par_extend`,
-//! `par_sort_unstable`, `current_thread_index`); keep the two in step.
+//! The same design as `kornia_imgproc`'s `parallel` module, but each module
+//! stands in only for the rayon names its own crate calls: this one has
+//! `join`, `broadcast`, `try_reduce`, `par_extend`, `par_sort_unstable` and
+//! `collect_into_vec`, which imgproc does not call, and lacks imgproc's
+//! `scope`, `par_chunks_exact_mut`, `zip_eq`, `reduce_with`, `flat_map_iter`
+//! and two-argument `reduce`/`fold`. A kernel that moves between the crates
+//! brings its stand-ins along.
 //!
 //! Kernels in this crate import [`prelude`] and call rayon's names
 //! (`par_chunks_mut`, `par_iter`, `with_min_len`, `for_each_init`, ...) and the
-//! free functions here ([`join`], [`scope`], [`current_num_threads`]). With the
-//! `rayon` feature these *are* rayon's. Without it the same names run on the
-//! calling thread: the slice and iterator methods return the matching std
+//! free functions here ([`join`], [`broadcast`], [`current_num_threads`]). With
+//! the `rayon` feature these *are* rayon's. Without it the same names run on
+//! the calling thread: the slice and iterator methods return the matching std
 //! iterators, rayon-only adaptors become their serial equivalents, [`join`]
-//! runs both closures in order and [`scope`] runs each spawned closure as it
-//! is spawned. A kernel therefore has one body for both builds and computes
-//! the same result, except where rayon's own result already depends on how it
-//! splits the work (floating-point reductions).
+//! runs both closures in order and [`broadcast`] runs its closure once. A
+//! kernel therefore has one body for both builds and computes the same
+//! result, except where rayon's own result already depends on how it splits
+//! the work (floating-point reductions).
 //!
 //! Rayon's two-argument `reduce` and its `fold` (which yields one accumulator
 //! per split) take different arguments from std's `Iterator::reduce` and

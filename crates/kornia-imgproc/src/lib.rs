@@ -3,9 +3,10 @@
 //!
 //! # Features
 //!
-//! - `rayon` (default): data-parallel kernels on the rayon pool. Without it
-//!   every operation runs on the calling thread, computes the same result, and
-//!   rayon leaves the dependency tree.
+//! - `rayon` (default): data-parallel CPU kernels on the rayon pool. Without
+//!   it every CPU kernel runs on the calling thread, computes the same result,
+//!   and rayon leaves the dependency tree. With `cuda`, device-resident images
+//!   still run on the GPU.
 /// One-line residency arm: run `$body(stream)` on the device when the pair
 /// is device-resident, else fall through to the CPU path below the call.
 /// Defined at crate root (not inside the cfg-gated `cuda` module) so

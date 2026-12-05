@@ -9,14 +9,19 @@
 //!
 //! # Reproducible RANSAC
 //!
-//! Each seeded RANSAC entry point has a `_with_rng` twin that draws every
-//! sample from a caller-supplied `rand::Rng` instead of
+//! Each `rand`-seeded RANSAC entry point has a `_with_rng` twin that draws
+//! every sample from a caller-supplied `rand::Rng` instead of
 //! `RansacParams::random_seed`, for example a replay RNG seeded once per run:
 //! [`pose::ransac_fundamental_with_rng`], [`pose::ransac_homography_with_rng`],
-//! [`pnp::solve_pnp_ransac_with_rng`],
-//! [`pose::TwoViewEstimator::estimate_with_rng`] and the others next to their
-//! seeded functions. Seeded with `StdRng::seed_from_u64(s)`, a twin returns
-//! what its seeded function returns for `random_seed: Some(s)`.
+//! [`pnp::solve_pnp_ransac_with_rng`] and the others next to their seeded
+//! functions. Seeded with `StdRng::seed_from_u64(s)`, each of these twins
+//! returns what its seeded function returns for `random_seed: Some(s)`.
+//!
+//! [`pose::TwoViewEstimator::estimate_with_rng`] runs both arms from the
+//! injected RNG too, through two child generators drawn from it, so it does
+//! not return what `estimate` returns for the same seed value.
+//! [`pnp::rig::ransac_lifted_ap3p`] has no twin: its explicit `u64` seed
+//! drives its own splitmix64 stream, so it already replays without `rand`.
 
 /// Bundle adjustment solver.
 pub mod ba;

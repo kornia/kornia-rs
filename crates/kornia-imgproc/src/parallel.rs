@@ -1,5 +1,9 @@
 //! Data parallelism with or without rayon.
 //!
+//! `kornia_3d` has a module of the same design; each stands in only for the
+//! rayon names its own crate calls, so a kernel that moves between the crates
+//! brings its stand-ins along.
+//!
 //! Kernels in this crate import [`prelude`] and call rayon's names
 //! (`par_chunks_mut`, `par_iter`, `with_min_len`, `for_each_init`, ...) and the
 //! free functions here ([`scope`], [`current_num_threads`]). With the
@@ -219,7 +223,9 @@ mod serial {
             B::IntoIter: ExactSizeIterator,
         {
             let other = other.into_iter();
-            debug_assert_eq!(self.len(), other.len(), "zip_eq of unequal lengths");
+            // A length check per call, as rayon's `zip_eq` panics on unequal
+            // lengths in every build profile.
+            assert_eq!(self.len(), other.len(), "zip_eq of unequal lengths");
             self.zip(other)
         }
 

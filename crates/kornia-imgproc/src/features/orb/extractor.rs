@@ -1064,7 +1064,8 @@ impl OrbDetector {
     /// `scratch` and `out` across same-sized frames makes the call
     /// allocation-free after the first frame (see [`OrbScratch`]). Levels
     /// run one after the other on the calling thread; use
-    /// [`Self::detect_and_extract_u8`] to spread them over rayon.
+    /// [`Self::detect_and_extract_u8`] to spread them over rayon (with the
+    /// `rayon` feature, the default; without it that call is serial too).
     ///
     /// # Arguments
     ///

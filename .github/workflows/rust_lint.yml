@@ -75,7 +75,7 @@ jobs:
           done
           # Two runs: imgproc and 3d dev-depend on kornia-io, which turns
           # tensor/image `rayon` back on in a shared feature resolution.
-          pixi run cargo clippy -p kornia-tensor -p kornia-image --all-targets --no-default-features --features kornia-tensor/std,kornia-image/std -- -D warnings
+          pixi run cargo clippy -p kornia-tensor -p kornia-image --all-targets --no-default-features -- -D warnings
           pixi run cargo clippy -p kornia-imgproc -p kornia-3d --all-targets --no-default-features -- -D warnings
 
       - name: Clippy sfm with the cuda feature

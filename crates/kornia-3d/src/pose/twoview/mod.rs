@@ -86,7 +86,7 @@ use crate::pose::{
     essential_from_fundamental, HomographyError,
 };
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::ChaCha12Rng, Rng, SeedableRng};
 
 mod local_optimization;
 mod ransac;
@@ -916,12 +916,20 @@ impl TwoViewEstimator {
 
     /// [`Self::estimate`] drawing every RANSAC sample from `rng`.
     ///
-    /// Two child generators are seeded from `rng` (`StdRng::from_rng`, the
-    /// epipolar arm's first, then the homography arm's), so both arms still
-    /// run in parallel and the result is reproducible for a given RNG state.
-    /// The arms' `RansacParams::random_seed` values are ignored. A custom
-    /// [`EpipolarSolver`] that does not override
-    /// [`EpipolarSolver::estimate_with_rng`] keeps its own seeding.
+    /// Two child generators are seeded from `rng` (`ChaCha12Rng::from_rng`,
+    /// the epipolar arm's first, then the homography arm's), so both arms
+    /// still run in parallel and the result is reproducible for a given RNG
+    /// state. `ChaCha12Rng` names its algorithm, so the children do not change
+    /// when a rand release picks another algorithm for `StdRng`, which rand
+    /// documents as non-portable. The arms' `RansacParams::random_seed`
+    /// values are ignored, and the result differs from [`Self::estimate`] with
+    /// the same seed value.
+    ///
+    /// A custom [`EpipolarSolver`] that does not override
+    /// [`EpipolarSolver::estimate_with_rng`] keeps its own seeding: with
+    /// `random_seed: None` it draws from OS entropy and the run does not
+    /// replay. For replay, override that method or give the solver a fixed
+    /// seed.
     ///
     /// # Arguments
     ///
@@ -946,8 +954,8 @@ impl TwoViewEstimator {
         k2: &Mat3F64,
         rng: &mut R,
     ) -> Result<TwoViewResult, TwoViewError> {
-        let mut epipolar_rng = StdRng::from_rng(rng);
-        let mut homography_rng = StdRng::from_rng(rng);
+        let mut epipolar_rng = ChaCha12Rng::from_rng(rng);
+        let mut homography_rng = ChaCha12Rng::from_rng(rng);
         let (epi_res, h_res) = crate::parallel::join(
             || {
                 self.epipolar

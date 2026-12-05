@@ -81,7 +81,9 @@ kornia-oxide-kernels = { workspace = true }
 kornia-tensor = { workspace = true, features = ["std"], optional = true }
 log = { workspace = true }
 nalgebra = { workspace = true }
-rand = { workspace = true }
+# `chacha`: `ChaCha12Rng`, the portable generator behind the two-view
+# estimator's child RNGs (`StdRng` may change algorithm in any rand release).
+rand = { workspace = true, features = ["chacha"] }
 rayon = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

@@ -198,7 +198,8 @@ fn grid_dims(image_w: usize, image_h: usize, cell_size: usize) -> (usize, usize)
 /// Basalt-style trackers to suppress cells that already contain tracked
 /// points without rebuilding the image.
 ///
-/// Cells are processed in parallel via rayon.
+/// Cells are processed in parallel via rayon with the `rayon` feature (the
+/// default), and one after the other on the calling thread without it.
 pub fn fast_detect_cells_u8(
     image: &Image<u8, 1>,
     cfg: &CellDetectConfig,

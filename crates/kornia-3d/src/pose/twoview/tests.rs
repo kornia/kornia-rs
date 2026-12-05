@@ -2,7 +2,10 @@ use super::ransac::*;
 use super::*;
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Soa};
 use crate::ransac::test_rng::XorShift;
-use rand::{rngs::StdRng, SeedableRng};
+use rand::{
+    rngs::{ChaCha12Rng, StdRng},
+    SeedableRng,
+};
 
 // Adapters from the former two-view kernel names to the shared residual
 // kernels, so the scenario tests below keep their original form.
@@ -2438,8 +2441,8 @@ fn built_in_solvers_draw_from_the_injected_rng() -> Result<(), TwoViewError> {
     Ok(())
 }
 
-/// `estimate_with_rng` seeds the epipolar arm with the first child `StdRng`
-/// drawn from the caller's RNG.
+/// `estimate_with_rng` seeds the epipolar arm with the first child
+/// `ChaCha12Rng` drawn from the caller's RNG.
 #[test]
 fn estimate_with_rng_seeds_the_epipolar_arm_from_the_injected_rng() -> Result<(), TwoViewError> {
     let sc = ry5_scene_with_outliers();
@@ -2448,7 +2451,7 @@ fn estimate_with_rng_seeds_the_epipolar_arm_from_the_injected_rng() -> Result<()
         .epipolar_solver(Fundamental7ptSolver { ransac: own })
         .build();
     let mut parent = StdRng::seed_from_u64(5);
-    let mut epipolar = StdRng::from_rng(&mut parent);
+    let mut epipolar = ChaCha12Rng::from_rng(&mut parent);
     let expected = ransac_fundamental_with_rng(&sc.x1, &sc.x2, &own, &mut epipolar)?.inliers;
     assert_ne!(
         expected,
@@ -2458,5 +2461,38 @@ fn estimate_with_rng_seeds_the_epipolar_arm_from_the_injected_rng() -> Result<()
     let res = est.estimate_with_rng(&sc.x1, &sc.x2, &sc.k, &sc.k, &mut StdRng::seed_from_u64(5))?;
     assert!(matches!(res.model, TwoViewModel::Fundamental(_)));
     assert_eq!(res.inliers, expected);
+    Ok(())
+}
+
+/// `estimate_with_rng` seeds the homography arm with the second child
+/// `ChaCha12Rng` drawn from the caller's RNG, not with the arm's configured
+/// seed. With an inlier ratio of 0.5 the homography wins on this plane.
+#[test]
+fn estimate_with_rng_seeds_the_homography_arm_from_the_injected_rng() -> Result<(), TwoViewError> {
+    let s = plane_scene(2, 4.0, Vec3F64::new(-0.4, 0.05, 0.02), 0.2);
+    let own = seed_sensitive(Some(99));
+    let est = TwoViewEstimator::builder()
+        .epipolar_solver(Fundamental7ptSolver { ransac: own })
+        .homography_ransac(own)
+        .homography_inlier_ratio(0.5)
+        .build();
+    let mut parent = StdRng::seed_from_u64(5);
+    let _epipolar = ChaCha12Rng::from_rng(&mut parent);
+    let mut homography = ChaCha12Rng::from_rng(&mut parent);
+    let expected =
+        ransac_homography_for_model_selection_with_rng(&s.x1, &s.x2, &own, &mut homography)?;
+    assert_ne!(
+        expected.inliers,
+        ransac_homography_for_model_selection(&s.x1, &s.x2, &own)?.inliers,
+        "the scene does not tell the RNGs apart"
+    );
+    let res = est.estimate_with_rng(&s.x1, &s.x2, &s.k, &s.k, &mut StdRng::seed_from_u64(5))?;
+    let TwoViewModel::Homography(h) = res.model else {
+        panic!("the homography did not win: {:?}", res.model);
+    };
+    assert_eq!(
+        h.to_cols_array().map(f64::to_bits),
+        expected.model.to_cols_array().map(f64::to_bits)
+    );
     Ok(())
 }
