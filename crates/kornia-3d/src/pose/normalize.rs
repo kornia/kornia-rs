@@ -44,11 +44,16 @@ impl<const N: usize> Hartley<N> {
         if magnitude == 0.0 || !magnitude.is_finite() {
             return None;
         }
-        let scaled_points = points.map(|p| Vec2F64::new(p.x / magnitude, p.y / magnitude));
+        // A power-of-two rescaling preserves coordinate differences when a
+        // large common offset would make division by the magnitude lossy.
+        // Use the smallest normal power of two for subnormal coordinates.
+        const EXPONENT_MASK: u64 = 0x7ff0_0000_0000_0000;
+        let divisor = f64::from_bits(magnitude.to_bits() & EXPONENT_MASK).max(f64::MIN_POSITIVE);
+        let scaled_points = points.map(|p| Vec2F64::new(p.x / divisor, p.y / divisor));
         let mut normalization = Self::new_with_minimum_distance(&scaled_points, 0.0)?;
-        normalization.scale /= magnitude;
-        normalization.cx *= magnitude;
-        normalization.cy *= magnitude;
+        normalization.scale /= divisor;
+        normalization.cx *= divisor;
+        normalization.cy *= divisor;
         (normalization.scale > 0.0 && normalization.scale.is_finite()).then_some(normalization)
     }
 
@@ -162,5 +167,19 @@ mod tests {
         assert!(Hartley::new(&points).is_none());
         points[2].y = f64::INFINITY;
         assert!(Hartley::new(&points).is_none());
+    }
+
+    #[test]
+    fn hartley_rescaling_preserves_the_transform_at_large_offsets() {
+        let offset = 2.0_f64.powi(600);
+        let unit = 2.0_f64.powi(549);
+        let points = [[-19.0, 4.0], [-26.0, -32.0], [-3.0, 13.0], [25.0, 18.0]]
+            .map(|[x, y]| Vec2F64::new(offset + unit * x, offset + unit * y));
+        assert!(Hartley::new(&points).is_none());
+        let h = Hartley::new_noncoincident(&points).expect("rescaling keeps the spread");
+        for (i, p) in points.iter().enumerate() {
+            assert!((h.scale * (p.x - h.cx) - h.x[i]).abs() < 1e-12);
+            assert!((h.scale * (p.y - h.cy) - h.y[i]).abs() < 1e-12);
+        }
     }
 }
