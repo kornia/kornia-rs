@@ -43,9 +43,10 @@ fused, mesh weight threshold 1. Differences:
 * Raycast: the frame-1999 view, 5 untimed calls then 50 timed (20 on the
   CPU).
 * Order per cell: ours cuda, Open3D cuda, three cycles interleaved, then
-  ours simd and Open3D CPU once each. No compiler or cargo process ran
-  during the sitting. CPU runs use all 6 cores (a 6-thread rayon pool for
-  ours, Open3D's default threading).
+  ours simd and Open3D CPU once each (the CPU raycast column: see the note
+  under the GPU table). No compiler or cargo process ran during the
+  sitting. CPU runs use all 6 cores (a 6-thread rayon pool for ours,
+  Open3D's default threading).
 * Reported: the min over the 3 cycles of the median. The p95 is from that
   same cycle, with its range over cycles in brackets. Open3D mesh to host is
   device time + D2H per cycle, then the min; its raycast to host is timed
@@ -70,22 +71,22 @@ in brackets, its device time:
 | office0 5 cm | kornia-rs | **1.95** | **2.04** [2.04-2.05] | **2.3** | **8.1** | 41.8 | 1114 | 79228 |
 | | Open3D | 2.32 | 2.53 [2.53-2.67] | 5.7 (3.9) | 21.8 (10.9) | **39.1** | 216 | 74205 |
 
-Open3D's mesh to host is device time + `.cpu()` per cycle, then the min;
-its raycast to host is timed per call with `.cpu()` of each map, then the
-min, and the bracket is the min device time. `ray_cast` returns new device
+Open3D's mesh to host is device time + `.cpu()` per cycle, then the min; its
+raycast to host is timed per call with `.cpu()` of each map, then the min,
+and the bracket is the min device time. `ray_cast` returns new device
 tensors, so each `.cpu()` also allocates new host memory (about 4.7 ms per
 9.8 MB map in these runs); its API has no output buffer to reuse. Ours
 copies into reused `RaycastMaps`. Our GPU raycast column is from a later
 sitting than the rest of the table (the range-map change touches only the
-raycast), at a 1-minute load average of 4-10 from unrelated builds: room0
-2 cm is the min over 3 interleaved cycles, every other cell one run. The
-CPU raycast column, ours and Open3D's, is from a third, quiet sitting: no
-compiler running, 1-minute load average under 1.5 at each run's start, 3
-interleaved cycles per cell, min of the medians (cycle spread at most 1.7%). On the device alone (nsys kernel time) our room0 2 cm
-raycast is 6.4 ms (range map 0.19 ms + march 6.20 ms) against Open3D's
-13.8 ms. Volume MB: ours is `memory_bytes()` (with the device index and
-scratch); Open3D's is hash capacity x voxel bytes.
-Block counts are not comparable (8³ vs 16³).
+raycast), at a 1-minute load average of 4-10 from unrelated builds:
+room0 2 cm is the min over 3 interleaved cycles, every other cell one run.
+The CPU raycast column, ours and Open3D's, is from a third, quiet sitting:
+no compiler running, 1-minute load average under 1.5 at each run's start, 3
+interleaved cycles per cell, min of the medians (cycle spread at most 1.7%).
+On the device alone (nsys kernel time) our room0 2 cm raycast is 6.4 ms
+(range map 0.19 ms + march 6.20 ms) against Open3D's 13.8 ms. Volume MB:
+ours is `memory_bytes()` (with the device index and scratch); Open3D's is
+hash capacity x voxel bytes. Block counts are not comparable (8³ vs 16³).
 
 CPU, 6 cores:
 

@@ -1114,6 +1114,10 @@ pub fn raycast_pixel<O: F32Ops, S: VoxelSampler>(
 }
 
 /// [`raycast_pixel`] marching camera z over `[z0, z1)` only.
+///
+/// [`RayState`], [`ray_step`] and [`ray_finish`] repeat this march a step at
+/// a time for the CPU (sharing them made the device kernel 3% slower): change
+/// both; `tsdf_raycast_range_map_is_conservative` checks they agree bitwise.
 #[inline(always)]
 pub fn raycast_pixel_span<O: F32Ops, S: VoxelSampler>(
     rp: &RaycastParams,
@@ -1251,7 +1255,7 @@ impl RayState {
 
 /// What a [`ray_step`] left the ray at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RayStep {
+pub enum RayStatus {
     /// Still marching.
     Marching,
     /// Left its span or ran out of steps: no hit.
@@ -1267,9 +1271,9 @@ pub fn ray_step<O: F32Ops, S: VoxelSampler>(
     rp: &RaycastParams,
     s: &S,
     r: &mut RayState,
-) -> RayStep {
+) -> RayStatus {
     if r.steps >= rp.max_steps || !(r.z < r.z1) {
-        return RayStep::Miss;
+        return RayStatus::Miss;
     }
     r.steps += 1;
     let z = r.z;
@@ -1296,7 +1300,7 @@ pub fn ray_step<O: F32Ops, S: VoxelSampler>(
             if r.has_prev && r.fp >= 0.0 && f < 0.0 {
                 r.fc = f;
                 r.zc = z;
-                return RayStep::Hit;
+                return RayStatus::Hit;
             }
             r.has_prev = true;
             r.fp = f;
@@ -1309,28 +1313,25 @@ pub fn ray_step<O: F32Ops, S: VoxelSampler>(
             };
         }
     }
-    RayStep::Marching
+    RayStatus::Marching
 }
 
-/// The hit of a ray [`ray_step`] returned [`RayStep::Hit`] for.
+/// The hit of a ray [`ray_step`] returned [`RayStatus::Hit`] for (any
+/// other ray gives garbage).
 #[inline(always)]
-pub fn ray_finish<O: F32Ops, S: VoxelSampler>(
-    rp: &RaycastParams,
-    s: &S,
-    r: &RayState,
-) -> Option<RayHit> {
+pub fn ray_finish<O: F32Ops, S: VoxelSampler>(rp: &RaycastParams, s: &S, r: &RayState) -> RayHit {
     let (fp, zp, f, zc) = (r.fp, r.zp, r.fc, r.zc);
     let a = fp / (fp - f);
     let z_hit = O::fma(a, zc - zp, zp);
     let vertex = [r.xn * z_hit, r.yn * z_hit, z_hit];
     let point = r.at::<O>(rp, z_hit);
     let normal = raycast_normal::<O, S>(rp, s, point, vertex);
-    Some(RayHit {
+    RayHit {
         z: z_hit,
         vertex,
         normal,
         point,
-    })
+    }
 }
 
 // ------------------------------------------------------------ range map ----

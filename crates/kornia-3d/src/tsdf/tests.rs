@@ -1711,6 +1711,51 @@ fn range_map_is_conservative(depth_min: f32) -> R {
             assert_eq!(normals[3 * i + a].to_bits(), wn[a].to_bits());
         }
     }
+    // Several views: a second volume, and `vol` again (ties, lower view wins).
+    let mut vol2 = volume(16384);
+    let p2 = pose(0.0, -0.1, 0.0, [-0.05, 0.02, -0.25]);
+    vol2.integrate(&mut ws, &[obs(&cam, p2, &render(&cam, &p2, &scene[..2]))])?;
+    let shift = pose(0.0, 0.0, 0.0, [0.0, 0.0, 0.03]);
+    let rps = [
+        core,
+        raycast::core_params_composed(vol2.layout(), &k, &shift, &rp)?,
+        core,
+    ];
+    let views = [vol.view(), vol2.view(), vol.view()];
+    raycast::raycast_views(
+        ps.size(),
+        &rps,
+        |v| views[v],
+        raycast::maps_out(&rp, &mut maps)?,
+    )?;
+    let (verts, normals) = (maps.vertices().as_slice(), maps.normals().as_slice());
+    let mut won = [0usize; 3];
+    for (i, &z) in maps.depth().as_slice().iter().enumerate() {
+        let (px, py) = ((i % w) as u32, (i / w) as u32);
+        let t = tc::range_tile_index(px, py, tw);
+        let e = [maps.tiles[t], maps.tiles[t + 1]];
+        let mut best: Option<(tc::RayHit, usize)> = None;
+        for (v, rpv) in rps.iter().enumerate() {
+            let Some((z0, z1)) = tc::tile_span::<StdOps>(rpv, e) else {
+                continue;
+            };
+            if let Some(h) = tc::raycast_pixel_span::<StdOps, _>(rpv, &views[v], px, py, z0, z1)
+                && best.as_ref().is_none_or(|(b, _)| h.z < b.z)
+            {
+                best = Some((h, v));
+            }
+        }
+        let (wz, wv, wn) = best.map_or((0.0, [0.0; 3], [0.0; 3]), |(h, v)| {
+            won[v] += 1;
+            (h.z, h.vertex, h.normal)
+        });
+        assert_eq!(z.to_bits(), wz.to_bits(), "pixel ({px}, {py})");
+        for a in 0..3 {
+            assert_eq!(verts[3 * i + a].to_bits(), wv[a].to_bits());
+            assert_eq!(normals[3 * i + a].to_bits(), wn[a].to_bits());
+        }
+    }
+    assert!(won[0] > 0 && won[1] > 0 && won[2] == 0, "{won:?}");
     Ok(())
 }
 

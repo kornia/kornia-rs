@@ -384,9 +384,9 @@ fn ray_rows<'v>(
             let Some(l) = slot else { continue };
             let rp = &rps[l.v];
             let hit = match tc::ray_step::<StdOps, _>(rp, &l.s, &mut l.r) {
-                tc::RayStep::Marching => continue,
-                tc::RayStep::Miss => None,
-                tc::RayStep::Hit => tc::ray_finish::<StdOps, _>(rp, &l.s, &l.r),
+                tc::RayStatus::Marching => continue,
+                tc::RayStatus::Miss => None,
+                tc::RayStatus::Hit => Some(tc::ray_finish::<StdOps, _>(rp, &l.s, &l.r)),
             };
             if let Some(hit) = hit
                 && l.best.as_ref().is_none_or(|(b, _)| hit.z < b.z)
