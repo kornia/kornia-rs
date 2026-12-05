@@ -93,13 +93,12 @@ fn score_pinhole_scalar(
     start: usize,
 ) -> usize {
     let mut count = 0;
-    for i in start..points.len() {
+    for (i, keep) in mask.iter_mut().enumerate().take(points.len()).skip(start) {
         let w = Vec3AF32::new(points.x[i], points.y[i], points.z[i]);
         let uv = Vec2F32::new(points.u[i], points.v[i]);
-        let inlier = project_sq_error(&w, &uv, r, t, intr_x, intr_y, true)
+        *keep = project_sq_error(&w, &uv, r, t, intr_x, intr_y, true)
             .is_some_and(|sq| sq.is_finite() && sq <= bound);
-        mask[i] = inlier;
-        count += inlier as usize;
+        count += *keep as usize;
     }
     count
 }
@@ -137,9 +136,27 @@ unsafe fn score_pinhole_neon(
             let z = vld1q_f32(points.z.as_ptr().add(i));
             // glam's Mat3A × Vec3A: x_axis·x, then + y_axis·y, then + z_axis·z
             // (separate multiplies and adds), then + t.
-            let px = vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(r00, x), vmulq_f32(r01, y)), vmulq_f32(r02, z)), tx);
-            let py = vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(r10, x), vmulq_f32(r11, y)), vmulq_f32(r12, z)), ty);
-            let pz = vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(r20, x), vmulq_f32(r21, y)), vmulq_f32(r22, z)), tz);
+            let px = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(vmulq_f32(r00, x), vmulq_f32(r01, y)),
+                    vmulq_f32(r02, z),
+                ),
+                tx,
+            );
+            let py = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(vmulq_f32(r10, x), vmulq_f32(r11, y)),
+                    vmulq_f32(r12, z),
+                ),
+                ty,
+            );
+            let pz = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(vmulq_f32(r20, x), vmulq_f32(r21, y)),
+                    vmulq_f32(r22, z),
+                ),
+                tz,
+            );
             let inv_z = vdivq_f32(one, pz);
             // intr_x · pc = (fx·px + 0·py) + cx·pz and intr_y · pc =
             // (0·px + fy·py) + cy·pz; the zero products drop out exactly.
@@ -218,15 +235,21 @@ mod tests {
             if case % 5 == 0 {
                 image[0] = Vec2F32::new(f32::NAN, 1.0);
             }
-            let r = rotation_about_y(rng.random_range(-0.6..0.6)) * rotation_about_x(rng.random_range(-0.6..0.6));
-            let t = Vec3AF32::new(rng.random_range(-50.0..50.0), rng.random_range(-50.0..50.0), rng.random_range(20.0..400.0));
+            let r = rotation_about_y(rng.random_range(-0.6..0.6))
+                * rotation_about_x(rng.random_range(-0.6..0.6));
+            let t = Vec3AF32::new(
+                rng.random_range(-50.0..50.0),
+                rng.random_range(-50.0..50.0),
+                rng.random_range(20.0..400.0),
+            );
             let points = PinholePoints::new(&world, &image);
             for thr in [1.0f64, 36.0, 1e4, 1e6] {
                 let bound = f32_bound_at_most(thr);
                 let mut fast = vec![false; n];
                 let mut slow = vec![false; n];
                 let cf = score_pinhole(&points, &r, &t, &intr_x, &intr_y, bound, &mut fast);
-                let cs = score_pinhole_scalar(&points, &r, &t, &intr_x, &intr_y, bound, &mut slow, 0);
+                let cs =
+                    score_pinhole_scalar(&points, &r, &t, &intr_x, &intr_y, bound, &mut slow, 0);
                 assert_eq!(fast, slow, "case {case}, threshold {thr}");
                 assert_eq!(cf, cs);
             }

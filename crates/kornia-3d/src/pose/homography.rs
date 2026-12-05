@@ -56,7 +56,11 @@ pub fn homography_4pt2d(
     let (y2, c2, s2) = centre_and_scale(x2);
     // Columns p0, p1, p2 (and q0, q1, q2) in homogeneous form.
     let cols = |x: &[[f64; 2]; 4]| -> [[f64; 3]; 3] {
-        [[x[0][0], x[1][0], x[2][0]], [x[0][1], x[1][1], x[2][1]], [1.0, 1.0, 1.0]]
+        [
+            [x[0][0], x[1][0], x[2][0]],
+            [x[0][1], x[1][1], x[2][1]],
+            [1.0, 1.0, 1.0],
+        ]
     };
     let p = cols(&y1);
     let q = cols(&y2);
@@ -79,7 +83,7 @@ pub fn homography_4pt2d(
         }
     }
     // H = T2⁻¹ Ĥ T1 with T = [[1/s, 0, −cx/s], [0, 1/s, −cy/s], [0, 0, 1]].
-    let (i1, i2) = (1.0 / s1, 1.0 / s2);
+    let i1 = 1.0 / s1;
     let mut ht1 = [[0.0f64; 3]; 3];
     for r in 0..3 {
         ht1[r][0] = hn[r][0] * i1;
@@ -94,7 +98,8 @@ pub fn homography_4pt2d(
     }
 
     let scale = h.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
-    if !(h[2][2].abs() > H22_NORMALIZE_TOL * scale) {
+    let h22 = h[2][2].abs();
+    if h22.is_nan() || h22 <= H22_NORMALIZE_TOL * scale {
         return Err(HomographyError::SingularMatrix);
     }
     let inv = 1.0 / h[2][2];
@@ -125,8 +130,10 @@ fn centre_and_scale(x: &[[f64; 2]; 4]) -> ([[f64; 2]; 4], [f64; 2], f64) {
         0.25 * (x[0][0] + x[1][0] + x[2][0] + x[3][0]),
         0.25 * (x[0][1] + x[1][1] + x[2][1] + x[3][1]),
     ];
-    let mean_dist =
-        0.25 * x.iter().map(|p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt()).sum::<f64>();
+    let mean_dist = 0.25
+        * x.iter()
+            .map(|p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt())
+            .sum::<f64>();
     let s = if mean_dist > 0.0 { mean_dist } else { 1.0 };
     let inv = 1.0 / s;
     (x.map(|p| [(p[0] - c[0]) * inv, (p[1] - c[1]) * inv]), c, s)
@@ -505,14 +512,23 @@ mod tests {
         let mut rng = rand::rngs::StdRng::seed_from_u64(5);
         let mut compared = 0;
         for _ in 0..5000 {
-            let x1: [[f64; 2]; 4] = std::array::from_fn(|_| [rng.random_range(0.0..1000.0), rng.random_range(0.0..800.0)]);
-            let x2: [[f64; 2]; 4] = std::array::from_fn(|_| [rng.random_range(0.0..1000.0), rng.random_range(0.0..800.0)]);
+            let x1: [[f64; 2]; 4] = std::array::from_fn(|_| {
+                [rng.random_range(0.0..1000.0), rng.random_range(0.0..800.0)]
+            });
+            let x2: [[f64; 2]; 4] = std::array::from_fn(|_| {
+                [rng.random_range(0.0..1000.0), rng.random_range(0.0..800.0)]
+            });
             let (mut a, mut b) = ([[0.0; 3]; 3], [[0.0; 3]; 3]);
-            let (ra, rb) = (homography_4pt2d(&x1, &x2, &mut a), homography_4pt2d_lu(&x1, &x2, &mut b));
+            let (ra, rb) = (
+                homography_4pt2d(&x1, &x2, &mut a),
+                homography_4pt2d_lu(&x1, &x2, &mut b),
+            );
             if ra.is_err() || rb.is_err() || !b.iter().flatten().all(|v| v.is_finite()) {
                 continue;
             }
-            let num: f64 = (0..9).map(|k| (a[k / 3][k % 3] - b[k / 3][k % 3]).powi(2)).sum();
+            let num: f64 = (0..9)
+                .map(|k| (a[k / 3][k % 3] - b[k / 3][k % 3]).powi(2))
+                .sum();
             let den: f64 = (0..9).map(|k| b[k / 3][k % 3].powi(2)).sum();
             assert!((num / den).sqrt() < 1e-6, "closed form {a:?} vs LU {b:?}");
             compared += 1;

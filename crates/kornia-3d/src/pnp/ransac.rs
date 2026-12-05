@@ -3,8 +3,8 @@
 use super::ap3p::solve_ap3p_multi;
 use super::ops::{intrinsics_as_vectors, project_sq_error, vec2_is_finite, vec3_is_finite};
 use super::refine::refine_pose_lm;
-use super::reprojection::{f32_bound_at_most, score_pinhole, PinholePoints};
 use super::refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
+use super::reprojection::{f32_bound_at_most, score_pinhole, PinholePoints};
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
 use crate::ransac::engine::{
@@ -512,7 +512,9 @@ fn solve_pnp_ransac_impl(
         i_min: Vec::with_capacity(sample_size),
         minimal_fits: 0,
         candidates: Vec::new(),
-        pinhole: distortion.is_none().then(|| PinholePoints::new(world, image)),
+        pinhole: distortion
+            .is_none()
+            .then(|| PinholePoints::new(world, image)),
     };
 
     let threshold_sq = threshold * threshold;
@@ -2376,7 +2378,7 @@ mod tests {
     fn pnp_mask(problem: &PnpProblem<'_>, pose: &PnPResult) -> (Vec<bool>, usize) {
         let mut ws = Workspace::new(vec![false; problem.world.len()]);
         let s = ReprojectionScorer::new(REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX)
-        .score_full(problem, pose, &mut ws);
+            .score_full(problem, pose, &mut ws);
         (ws.mask, s.support)
     }
 
@@ -2660,13 +2662,12 @@ mod tests {
             4.0_f32,
             "f32 truncation would round up to 4.0"
         );
-        let score_below = ReprojectionScorer::new(below * below)
-        .score_full(&problem, &pose, &mut ws);
+        let score_below =
+            ReprojectionScorer::new(below * below).score_full(&problem, &pose, &mut ws);
         assert_eq!(score_below.support, 1);
         assert!(!ws.mask[1], "2.0 px error must fail threshold 1.99999999");
 
-        let score_exact = ReprojectionScorer::new(2.0 * 2.0)
-        .score_full(&problem, &pose, &mut ws);
+        let score_exact = ReprojectionScorer::new(2.0 * 2.0).score_full(&problem, &pose, &mut ws);
         assert_eq!(score_exact.support, 2);
         assert!(ws.mask[1], "2.0 px error must pass threshold 2.0");
     }

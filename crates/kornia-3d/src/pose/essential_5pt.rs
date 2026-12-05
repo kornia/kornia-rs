@@ -725,7 +725,12 @@ fn build_constraint_matrix(null_basis: &[[f64; 9]; 4]) -> [[f64; 20]; 10] {
     let e: [[[f64; 4]; 3]; 3] = std::array::from_fn(|i| {
         std::array::from_fn(|j| {
             let idx = 3 * i + j;
-            [null_basis[3][idx], null_basis[0][idx], null_basis[1][idx], null_basis[2][idx]]
+            [
+                null_basis[3][idx],
+                null_basis[0][idx],
+                null_basis[1][idx],
+                null_basis[2][idx],
+            ]
         })
     });
 
@@ -868,7 +873,6 @@ fn mul_linear_quadratic(l: &[f64; 4], q: &[f64; 10]) -> [f64; 20] {
         l[3] * q[9],
     ]
 }
-
 
 /// In-place Gauss-Jordan reduction of a 10×20 matrix, pivoting on columns
 /// 10..20 (the 10 degree-3 monomial columns). After success, the rightmost
@@ -1138,7 +1142,11 @@ const HQR_MAX_ITERATIONS: usize = 30;
 /// `|a|` with the sign of `b`, treating `b = -0.0` as positive (Fortran `SIGN`).
 #[inline(always)]
 fn sign_of(a: f64, b: f64) -> f64 {
-    if b >= 0.0 { a.abs() } else { -a.abs() }
+    if b >= 0.0 {
+        a.abs()
+    } else {
+        -a.abs()
+    }
 }
 
 /// Eigenvalues of an upper-Hessenberg 10×10 matrix by the Francis
@@ -1317,7 +1325,6 @@ fn hqr_10(a: &mut [[f64; 10]; 10]) -> Option<[(f64, f64); 10]> {
 /// The single-shift explicit QR iteration [`eigenvalues_10`] used before
 /// [`hqr_10`]; kept as its fallback. `h` must be upper Hessenberg.
 fn eigenvalues_10_single_shift(mut h: [[f64; 10]; 10]) -> [(f64, f64); 10] {
-
     let mut eigs = [(0.0f64, 0.0f64); 10];
     let mut found = 0;
     let mut n = 10usize; // active sub-block is h[0..n][0..n]
@@ -1909,7 +1916,10 @@ mod tests {
         let mut rng = rand::rngs::StdRng::seed_from_u64(2);
         for _ in 0..200 {
             let basis: [[f64; 9]; 4] = std::array::from_fn(|_| random_array(&mut rng));
-            assert_eq!(build_constraint_matrix(&basis), build_constraint_matrix_generic(&basis));
+            assert_eq!(
+                build_constraint_matrix(&basis),
+                build_constraint_matrix_generic(&basis)
+            );
         }
         let ang: f64 = 0.2;
         let r = Mat3F64::from_cols(
@@ -1919,7 +1929,10 @@ mod tests {
         );
         let (x1, x2) = synthetic_sample(r, Vec3F64::new(1.0, 0.1, 0.2));
         let basis = null_space_5x9(&x1, &x2).expect("non-degenerate sample");
-        assert_eq!(build_constraint_matrix(&basis), build_constraint_matrix_generic(&basis));
+        assert_eq!(
+            build_constraint_matrix(&basis),
+            build_constraint_matrix_generic(&basis)
+        );
     }
 
     fn sorted_eigs(mut v: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
@@ -1969,7 +1982,10 @@ mod tests {
         let got = sorted_eigs(eigenvalues_10(&companion(&roots)).to_vec());
         let want = sorted_eigs(roots.to_vec());
         for (g, w) in got.iter().zip(&want) {
-            assert!((g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9, "{g:?} vs {w:?}");
+            assert!(
+                (g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9,
+                "{g:?} vs {w:?}"
+            );
         }
         let real = real_eigenvalues_10(&companion(&roots));
         assert_eq!(real.len(), 6);
@@ -1984,9 +2000,17 @@ mod tests {
             let a: [[f64; 10]; 10] = std::array::from_fn(|_| random_array(&mut rng));
             let got = sorted_eigs(eigenvalues_10(&a).to_vec());
             let m = nalgebra::SMatrix::<f64, 10, 10>::from_fn(|r, c| a[r][c]);
-            let want = sorted_eigs(m.complex_eigenvalues().iter().map(|z| (z.re, z.im)).collect());
+            let want = sorted_eigs(
+                m.complex_eigenvalues()
+                    .iter()
+                    .map(|z| (z.re, z.im))
+                    .collect(),
+            );
             for (g, w) in got.iter().zip(&want) {
-                assert!((g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9, "{g:?} vs {w:?}");
+                assert!(
+                    (g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9,
+                    "{g:?} vs {w:?}"
+                );
             }
         }
     }
