@@ -289,3 +289,47 @@ fn series_matches_closed_form() {
         }
     }
 }
+
+/// Pinned to KISS-ICP 1.3.0's `Preprocessor.preprocess` (times normalised to
+/// [0, 1], deskew to the end): yaw 0.3 rad, t = (1.5, 0.2, 0.05).
+#[test]
+fn closed_form_matches_kiss_icp_preprocess() {
+    let pts = vec![
+        [10.0, 0.0, 0.5],
+        [0.0, 8.0, -1.0],
+        [-6.0, -3.0, 2.0],
+        [4.0, -9.0, 0.0],
+        [1.0, 1.0, 1.0],
+    ];
+    let scan = Scan::new(pts, vec![0.0, 0.25, 0.5, 0.75, 1.0], None).unwrap();
+    let delta = SE3F64::new(SO3F64::exp(v([0.0, 0.0, 0.3])), v([1.5, 0.2, 0.05]));
+    let kiss = [
+        [8.061256116235382, -2.702989054446507, 0.45],
+        [0.6576142254402508, 7.945665674184893, -1.0375],
+        [-7.136471014223006, -1.9996371624395548, 1.975],
+        [2.935308829969899, -9.25356738827364, -0.0125],
+        [1.0, 1.0, 1.0],
+    ];
+    let out = scan.deskew_constant_velocity(delta, 1.0, 1.0, 0.0..=f64::INFINITY);
+    assert_pts(out.points(), &kiss, 1e-12);
+}
+
+#[test]
+fn closed_form_nan_bound_keeps_nothing() {
+    let scan = Scan::new(vec![[1.0, 0.0, 0.0]], vec![0.0], None).unwrap();
+    for r in [f64::NAN..=10.0, 0.0..=f64::NAN] {
+        assert!(scan
+            .deskew_constant_velocity(SE3F64::IDENTITY, 1.0, 0.0, r)
+            .is_empty());
+    }
+}
+
+#[test]
+fn laser_scan_rejects_non_finite_time_increment() {
+    for dt in [f32::NAN, f32::INFINITY] {
+        let mut l = laser(vec![1.0; 4], vec![]);
+        l.time_increment = dt;
+        assert_eq!(l.to_scan(), Err(LidarError::NonFiniteTime { index: 0 }));
+    }
+    assert_eq!(laser(vec![1.0; 4], vec![]).to_scan().unwrap().len(), 4);
+}

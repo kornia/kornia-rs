@@ -58,6 +58,12 @@ pub struct Scan {
 impl Scan {
     /// A scan from points, their times and optional intensities.
     ///
+    /// # Arguments
+    ///
+    /// * `points` - Points, metres.
+    /// * `times` - Capture time of each point, seconds, finite.
+    /// * `intensities` - One intensity per point, if the sensor gives them.
+    ///
     /// # Errors
     ///
     /// [`LidarError::LengthMismatch`] if `times` or `intensities` does not
@@ -136,9 +142,16 @@ impl Scan {
     /// sensor would have seen it had the whole sweep been taken at `t_ref`.
     /// Times and intensities are kept.
     ///
-    /// `pose_at` maps a time to the sensor pose in any fixed frame (from IMU
-    /// or wheel odometry, or [`constant_velocity`]). It is called once for
-    /// `t_ref` and once per point, in parallel.
+    /// # Arguments
+    ///
+    /// * `t_ref` - Reference time, seconds.
+    /// * `pose_at` - Sensor pose at a time, in any fixed frame (from IMU or
+    ///   wheel odometry, or [`constant_velocity`]). Called once for `t_ref`
+    ///   and once per point, in parallel.
+    ///
+    /// # Returns
+    ///
+    /// The deskewed scan, one point per input point.
     pub fn deskew<F>(&self, t_ref: f64, pose_at: F) -> Self
     where
         F: Fn(f64) -> SE3F64 + Sync,
@@ -169,8 +182,21 @@ impl Scan {
     ///
     /// Closed form: the SE(3) exponential of `τ · Log(delta)` is applied to
     /// each point directly (a series for its coefficients at small angles),
-    /// with no pose built per point. A `duration` that is not finite and
-    /// positive means no motion (a scan without per-beam times).
+    /// with no pose built per point.
+    ///
+    /// # Arguments
+    ///
+    /// * `delta` - Sensor motion over `duration`: the pose at the end in the
+    ///   frame of the start.
+    /// * `duration` - Seconds `delta` spans. Not finite and positive means no
+    ///   motion (a scan without per-beam times).
+    /// * `t_ref` - Reference time, seconds.
+    /// * `range` - Kept deskewed ranges, metres. A negative start is no lower
+    ///   bound; a NaN bound keeps nothing.
+    ///
+    /// # Returns
+    ///
+    /// The kept points, deskewed, with their times and intensities.
     ///
     /// ```
     /// use kornia_3d::lidar::Scan;
@@ -198,7 +224,12 @@ impl Scan {
         } else {
             0.0
         };
-        let lo = range.start().max(0.0);
+        // A negative lower bound is no bound; a NaN bound keeps nothing.
+        let lo = if range.start().is_nan() {
+            f64::NAN
+        } else {
+            range.start().max(0.0)
+        };
         let (lo2, hi2) = (lo * lo, range.end() * range.end());
         let with_i = self.intensities.is_some();
         let n = self.len();
@@ -264,8 +295,15 @@ impl Scan {
         out
     }
 
-    /// This scan expressed in another frame: points mapped by `base_t_sensor`,
-    /// times and intensities kept.
+    /// This scan expressed in another frame, times and intensities kept.
+    ///
+    /// # Arguments
+    ///
+    /// * `base_t_sensor` - Pose of the scan's frame in the target frame.
+    ///
+    /// # Returns
+    ///
+    /// The scan with every point mapped by `base_t_sensor`.
     pub fn transformed(&self, base_t_sensor: SE3F64) -> Self {
         Self {
             points: transform(&self.points, base_t_sensor),
@@ -277,6 +315,14 @@ impl Scan {
     /// Several sensors' scans in one frame: each scan is mapped by its
     /// `base_t_sensor` extrinsic and appended in order. All times must share
     /// one clock. Intensities are kept when every non-empty scan has them.
+    ///
+    /// # Arguments
+    ///
+    /// * `scans` - Each scan with its `base_t_sensor` extrinsic.
+    ///
+    /// # Returns
+    ///
+    /// One scan in the base frame, inputs in order.
     ///
     /// ```
     /// use kornia_3d::lidar::Scan;
@@ -331,6 +377,15 @@ fn transform(points: &[[f64; 3]], pose: SE3F64) -> Vec<[f64; 3]> {
 /// the pose at `t0` (`pose(t0)⁻¹ · pose(t1)`); with no IMU the usual choice
 /// is the previous sweep's motion. If `t1 == t0` there is no motion
 /// (`s = 0`).
+///
+/// # Arguments
+///
+/// * `delta` - Pose at `t1` in the frame of the pose at `t0`.
+/// * `t0`, `t1` - Start and end times of `delta`, seconds.
+///
+/// # Returns
+///
+/// The pose at a time, relative to the pose at `t0`.
 pub fn constant_velocity(delta: SE3F64, t0: f64, t1: f64) -> impl Fn(f64) -> SE3F64 + Sync {
     let (upsilon, omega) = delta.log();
     let dt = t1 - t0;
@@ -374,6 +429,11 @@ impl LaserScan {
     ///
     /// A beam is valid when its range is finite and in
     /// `[range_min, range_max]`.
+    ///
+    /// # Returns
+    ///
+    /// One point per valid beam, timed from the scan start, with its
+    /// intensity if the scan has them.
     ///
     /// ```
     /// use kornia_3d::lidar::LaserScan;
