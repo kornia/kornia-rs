@@ -1695,6 +1695,22 @@ fn range_map_is_conservative(depth_min: f32) -> R {
         edge += usize::from(px == 0);
     }
     assert!(hits > 0 && near > 0 && edge > 0, "{hits} {near} {edge}");
+    // The interleaved march is bit-for-bit the per-pixel serial one.
+    let tw = tc::range_tiles(w as u32, 1).0;
+    let normals = maps.normals().as_slice();
+    for (i, &z) in maps.depth().as_slice().iter().enumerate() {
+        let (px, py) = ((i % w) as u32, (i / w) as u32);
+        let t = tc::range_tile_index(px, py, tw);
+        let e = [maps.tiles[t], maps.tiles[t + 1]];
+        let want = tc::tile_span::<StdOps>(&core, e).and_then(|(z0, z1)| {
+            tc::raycast_pixel_span::<StdOps, _>(&core, &vol.view(), px, py, z0, z1)
+        });
+        let (wz, wn) = want.map_or((0.0, [0.0; 3]), |h| (h.z, h.normal));
+        assert_eq!(z.to_bits(), wz.to_bits(), "pixel ({px}, {py})");
+        for a in 0..3 {
+            assert_eq!(normals[3 * i + a].to_bits(), wn[a].to_bits());
+        }
+    }
     Ok(())
 }
 

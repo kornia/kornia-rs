@@ -15,7 +15,7 @@ and [`scripts/tsdf`](../scripts/tsdf).
 | Power mode | MAXN_SUPER (nvpmodel 2) |
 | GPU clock | 1020 MHz (cur = max), checked before every run and after the last one |
 | rustc | 1.99.1, release build, `--features cuda` |
-| Code | kornia-rs `main` with #1605 (raycast range map); accuracy rows with #1609 (no weight cap) |
+| Code | kornia-rs `main` with #1605 (raycast range map); accuracy rows with #1609 (no weight cap); CPU raycast column with interleaved rays (this PR) |
 | Open3D | 0.20.0+b6c5e19, CUDA build |
 | Dataset | Replica `room0` and `office0` (NICE-SLAM layout), 1200x680, first 2000 frames |
 
@@ -75,11 +75,13 @@ its raycast to host is timed per call with `.cpu()` of each map, then the
 min, and the bracket is the min device time. `ray_cast` returns new device
 tensors, so each `.cpu()` also allocates new host memory (about 4.7 ms per
 9.8 MB map in these runs); its API has no output buffer to reuse. Ours
-copies into reused `RaycastMaps`. Our raycast columns (GPU and CPU) are
-from a later sitting than the rest of the table (the range-map change
-touches only the raycast), at a 1-minute load average of 4-10 from
-unrelated builds: GPU room0 2 cm is the min over 3 interleaved cycles, every
-other cell one run. On the device alone (nsys kernel time) our room0 2 cm
+copies into reused `RaycastMaps`. Our GPU raycast column is from a later
+sitting than the rest of the table (the range-map change touches only the
+raycast), at a 1-minute load average of 4-10 from unrelated builds: room0
+2 cm is the min over 3 interleaved cycles, every other cell one run. The
+CPU raycast column, ours and Open3D's, is from a third, quiet sitting: no
+compiler running, 1-minute load average under 1.5 at each run's start, 3
+interleaved cycles per cell, min of the medians (cycle spread at most 1.7%). On the device alone (nsys kernel time) our room0 2 cm
 raycast is 6.4 ms (range map 0.19 ms + march 6.20 ms) against Open3D's
 13.8 ms. Volume MB: ours is `memory_bytes()` (with the device index and
 scratch); Open3D's is hash capacity x voxel bytes.
@@ -89,14 +91,14 @@ CPU, 6 cores:
 
 | Cell | Backend | Integrate | Integrate p95 | Mesh full, warm | Raycast |
 |---|---|---:|---:|---:|---:|
-| room0 2 cm | kornia-rs | **11.6** | **15.6** | **260** | 94 |
-| | Open3D | 35.3 | 50.7 | 325 | **88** |
-| room0 5 cm | kornia-rs | **5.6** | **7.2** | **41.7** | 128 |
-| | Open3D | 11.7 | 17.8 | 44.9 | **83** |
-| office0 2 cm | kornia-rs | **8.2** | **12.4** | **155** | 115 |
-| | Open3D | 21.8 | 37.5 | 182 | **95** |
-| office0 5 cm | kornia-rs | **4.7** | **6.2** | **23.9** | 117 |
-| | Open3D | 8.9 | 14.5 | 26.7 | **78** |
+| room0 2 cm | kornia-rs | **11.6** | **15.6** | **260** | **77** |
+| | Open3D | 35.3 | 50.7 | 325 | 87 |
+| room0 5 cm | kornia-rs | **5.6** | **7.2** | **41.7** | **76** |
+| | Open3D | 11.7 | 17.8 | 44.9 | 83 |
+| office0 2 cm | kornia-rs | **8.2** | **12.4** | **155** | **69** |
+| | Open3D | 21.8 | 37.5 | 182 | 89 |
+| office0 5 cm | kornia-rs | **4.7** | **6.2** | **23.9** | **59** |
+| | Open3D | 8.9 | 14.5 | 26.7 | 78 |
 
 Integrate ratio, Open3D / ours: GPU 1.47 / 1.24 / 1.37 / 1.19, CPU 3.0 /
 2.1 / 2.6 / 1.9 (room0 2 cm, room0 5 cm, office0 2 cm, office0 5 cm).
@@ -145,13 +147,6 @@ office0 0.214 cm); the principal-point row above is what closes most of it.
 
 ## Where kornia-rs loses or ties
 
-* **CPU raycast:** 1.1-1.5x slower than Open3D's CPU raycast (94 / 128 /
-  115 / 117 ms against 88 / 83 / 95 / 78 ms). Ours was measured under a
-  1-minute load average of 4-7 from unrelated builds, Open3D's on a quiet
-  board, so the gap is an upper bound; in one quiet sitting at room0 2 cm
-  the two were level (88-90 vs 88 ms). The range map took ours from 229 to
-  94 ms at room0 2 cm. Each ray's march is still a serial chain of
-  dependent loads; interleaving rays per thread is the next step.
 * **Accuracy:** Open3D's point accuracy is better in 3 cells, by at most
   0.003 cm at 2 cm and 0.023 cm at room0 5 cm; its F-score is higher at
   room0 (by 0.03 and 0.10 points). Surface accuracy is worse in 3 cells:

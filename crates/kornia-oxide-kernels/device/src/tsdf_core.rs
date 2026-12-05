@@ -1193,6 +1193,146 @@ pub fn raycast_pixel_span<O: F32Ops, S: VoxelSampler>(
     })
 }
 
+/// One ray of [`raycast_pixel_span`], marched a step at a time by
+/// [`ray_step`] so a caller can interleave independent rays.
+#[derive(Debug, Clone, Copy)]
+pub struct RayState {
+    xn: f32,
+    yn: f32,
+    dir: [f32; 3],
+    inv_dir: [f32; 3],
+    z: f32,
+    z1: f32,
+    steps: u32,
+    // (f, z) of the previous valid sample, valid when `has_prev`
+    has_prev: bool,
+    fp: f32,
+    zp: f32,
+    // the sample past the zero crossing, set at a hit
+    fc: f32,
+    zc: f32,
+}
+
+impl RayState {
+    /// The ray of pixel `(px, py)` over camera z `[z0, z1)`.
+    #[inline(always)]
+    pub fn new<O: F32Ops>(rp: &RaycastParams, px: u32, py: u32, z0: f32, z1: f32) -> Self {
+        let xn = (px as f32 - rp.cx) * rp.inv_fx;
+        let yn = (py as f32 - rp.cy) * rp.inv_fy;
+        let dir = rot::<O>(&rp.volume_from_camera.r, [xn, yn, 1.0]);
+        // Per-axis `1 / dir_i`, 0 for an axis the ray does not move along.
+        let inv = |d: f32| if d == 0.0 { 0.0 } else { 1.0 / d };
+        Self {
+            xn,
+            yn,
+            dir,
+            inv_dir: [inv(dir[0]), inv(dir[1]), inv(dir[2])],
+            z: z0,
+            z1,
+            steps: 0,
+            has_prev: false,
+            fp: 0.0,
+            zp: 0.0,
+            fc: 0.0,
+            zc: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn at<O: F32Ops>(&self, rp: &RaycastParams, z: f32) -> [f32; 3] {
+        let t = rp.volume_from_camera.t;
+        [
+            O::fma(self.dir[0], z, t[0]),
+            O::fma(self.dir[1], z, t[1]),
+            O::fma(self.dir[2], z, t[2]),
+        ]
+    }
+}
+
+/// What a [`ray_step`] left the ray at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RayStep {
+    /// Still marching.
+    Marching,
+    /// Left its span or ran out of steps: no hit.
+    Miss,
+    /// Crossed the surface: [`ray_finish`] gives the hit.
+    Hit,
+}
+
+/// One sample of a ray's march: the loop body of [`raycast_pixel_span`],
+/// which the CPU raycast steps several rays through in turn.
+#[inline(always)]
+pub fn ray_step<O: F32Ops, S: VoxelSampler>(
+    rp: &RaycastParams,
+    s: &S,
+    r: &mut RayState,
+) -> RayStep {
+    if r.steps >= rp.max_steps || !(r.z < r.z1) {
+        return RayStep::Miss;
+    }
+    r.steps += 1;
+    let z = r.z;
+    let p = r.at::<O>(rp, z);
+    let g = voxel_from_point(p, rp.inv_voxel);
+    match g.and_then(|g| s.sample(g)) {
+        None => {
+            // Unallocated block: jump to the first one-voxel step past
+            // it, so no sample a voxel-step march takes in another block
+            // is skipped (exit DDA).
+            let edge = 1i32 << rp.block_log2;
+            let steps = match g {
+                Some(g) => block_exit_steps::<O>(p, g, &r.inv_dir, edge, rp.inv_voxel),
+                None => edge as f32,
+            };
+            r.z = O::fma(steps, rp.voxel_size, z);
+            r.has_prev = false;
+        }
+        Some((_, w)) if (w as u32) < rp.weight_threshold => {
+            r.z = z + rp.voxel_size;
+            r.has_prev = false;
+        }
+        Some((f, _)) => {
+            if r.has_prev && r.fp >= 0.0 && f < 0.0 {
+                r.fc = f;
+                r.zc = z;
+                return RayStep::Hit;
+            }
+            r.has_prev = true;
+            r.fp = f;
+            r.zp = z;
+            let st = f * rp.trunc;
+            r.z = z + if st > rp.voxel_size {
+                st
+            } else {
+                rp.voxel_size
+            };
+        }
+    }
+    RayStep::Marching
+}
+
+/// The hit of a ray [`ray_step`] returned [`RayStep::Hit`] for.
+#[inline(always)]
+pub fn ray_finish<O: F32Ops, S: VoxelSampler>(
+    rp: &RaycastParams,
+    s: &S,
+    r: &RayState,
+) -> Option<RayHit> {
+    let (fp, zp, f, zc) = (r.fp, r.zp, r.fc, r.zc);
+    let a = fp / (fp - f);
+    let z_hit = O::fma(a, zc - zp, zp);
+    let vertex = [r.xn * z_hit, r.yn * z_hit, z_hit];
+    let point = r.at::<O>(rp, z_hit);
+    let normal = raycast_normal::<O, S>(rp, s, point, vertex);
+    Some(RayHit {
+        z: z_hit,
+        vertex,
+        normal,
+        point,
+    })
+}
+
 // ------------------------------------------------------------ range map ----
 
 // Before a raycast each allocated block marks the camera-z range it covers
