@@ -2,7 +2,7 @@ use crate::parallel::{par_row_chunks, par_rows_exact_mut};
 use kornia_image::{Image, ImageError, ImageSize};
 use rayon::prelude::*;
 
-const INF: f32 = 1e20;
+const INF: f64 = 1e20;
 
 pub(crate) fn euclidean_distance(x1: Vec<f32>, x2: Vec<f32>) -> f32 {
     ((x1[0] - x2[0]).powi(2) + (x1[1] - x2[1]).powi(2)).sqrt()
@@ -91,15 +91,27 @@ impl DistanceTransformExecutor {
         let src_slice = image.as_slice();
 
         // Parallelize over rows and fuse binary-to-INF conversion with the transform.
+        // The 1D pass runs in f64 so intersections stay exact above 2^24; rows are
+        // stored back as f32 because f64 buffers were ~20-40% slower at 7680x4320.
         par_rows_exact_mut(&mut self.grid, width)
             .zip(par_row_chunks(src_slice, width, 1))
             .for_each_init(
-                || (vec![0.0; width], vec![0usize; width], vec![0.0; width + 1]),
-                |(f, v, z), (grid_row, src_row)| {
+                || {
+                    (
+                        vec![0.0; width],
+                        vec![0.0; width],
+                        vec![0usize; width],
+                        vec![0.0; width + 1],
+                    )
+                },
+                |(f, d, v, z), (grid_row, src_row)| {
                     for (i, &val) in src_row.iter().enumerate() {
                         f[i] = if val > 0.0 { 0.0 } else { INF };
                     }
-                    distance_transform_1d(f, grid_row, v, z);
+                    distance_transform_1d(f, d, v, z);
+                    for (dst, &val) in grid_row.iter_mut().zip(d.iter()) {
+                        *dst = val as f32;
+                    }
                 },
             );
 
@@ -109,13 +121,19 @@ impl DistanceTransformExecutor {
             || {
                 (
                     vec![0.0; height],
+                    vec![0.0; height],
                     vec![0usize; height],
                     vec![0.0; height + 1],
                 )
             },
-            |(f, v, z), row| {
-                f.copy_from_slice(row);
-                distance_transform_1d(f, row, v, z);
+            |(f, d, v, z), row| {
+                for (dst, &val) in f.iter_mut().zip(row.iter()) {
+                    *dst = val as f64;
+                }
+                distance_transform_1d(f, d, v, z);
+                for (dst, &val) in row.iter_mut().zip(d.iter()) {
+                    *dst = val as f32;
+                }
             },
         );
 
@@ -128,7 +146,7 @@ impl DistanceTransformExecutor {
 }
 
 /// 1D Parabolic Distance Transform (Safe Rust)
-fn distance_transform_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
+fn distance_transform_1d(f: &[f64], d: &mut [f64], v: &mut [usize], z: &mut [f64]) {
     let n = f.len();
     if n == 0 {
         return;
@@ -142,8 +160,8 @@ fn distance_transform_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32
     for q in 1..n {
         loop {
             let r = v[k];
-            let numerator = (f[q] + (q * q) as f32) - (f[r] + (r * r) as f32);
-            let denominator = 2.0 * (q as f32 - r as f32);
+            let numerator = (f[q] - f[r]) + (q as f64 - r as f64) * (q as f64 + r as f64);
+            let denominator = 2.0 * (q as f64 - r as f64);
             let s = numerator / denominator;
 
             if s <= z[k] {
@@ -163,11 +181,11 @@ fn distance_transform_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32
 
     k = 0;
     for (q, d_val) in d.iter_mut().enumerate().take(n) {
-        while z[k + 1] < q as f32 {
+        while z[k + 1] < q as f64 {
             k += 1;
         }
         let r = v[k];
-        let dist = q as f32 - r as f32;
+        let dist = q as f64 - r as f64;
         *d_val = dist * dist + f[r];
     }
 }
@@ -231,6 +249,76 @@ mod tests {
         assert_eq!(output.size().width, 3);
         assert_eq!(output.size().height, 4);
         assert_eq!(output.as_slice()[2], 0.0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn distance_transform_foreground_is_zero_at_large_sizes() -> Result<(), ImageError> {
+        let mut executor = DistanceTransformExecutor::new();
+
+        // Common video resolutions, plus single rows/columns longer than 4096 px.
+        let sizes = [
+            (1920, 1080),
+            (2048, 1080),
+            (3840, 2160),
+            (4096, 2160),
+            (7680, 4320),
+            (4200, 1),
+            (1, 4200),
+        ];
+
+        let mut failures = Vec::new();
+        for (width, height) in sizes {
+            // The first row and the first column are foreground, so every pixel
+            // in them must have distance 0. This exercises both the row pass and
+            // the column pass over their full length.
+            let mut image = Image::<f32, 1>::from_size_val(ImageSize { width, height }, 0.0)?;
+            let data = image.as_slice_mut();
+            data[..width].fill(1.0);
+            for y in 0..height {
+                data[y * width] = 1.0;
+            }
+
+            let output = executor.execute(&image)?;
+            let out = output.as_slice();
+
+            let bad_row: Vec<usize> = (0..width).filter(|&x| out[x] != 0.0).collect();
+            let bad_col: Vec<usize> = (0..height).filter(|&y| out[y * width] != 0.0).collect();
+            if !bad_row.is_empty() || !bad_col.is_empty() {
+                failures.push(format!(
+                    "{width}x{height}: {} pixels in row 0 and {} in column 0 have a non-zero \
+                     distance (first x = {:?}, first y = {:?})",
+                    bad_row.len(),
+                    bad_col.len(),
+                    bad_row.first(),
+                    bad_col.first(),
+                ));
+            }
+        }
+
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn distance_transform_foreground_is_zero_beyond_f32_integer_range() -> Result<(), ImageError> {
+        // q + r exceeds 2^24 here, where f32 can no longer represent every integer.
+        let width = 8_388_614;
+        let image = Image::<f32, 1>::from_size_val(ImageSize { width, height: 1 }, 1.0)?;
+
+        let output = DistanceTransformExecutor::new().execute(&image)?;
+
+        let bad: Vec<usize> = (0..width)
+            .filter(|&x| output.as_slice()[x] != 0.0)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{} foreground pixels have a non-zero distance (first x = {:?})",
+            bad.len(),
+            bad.first()
+        );
 
         Ok(())
     }
