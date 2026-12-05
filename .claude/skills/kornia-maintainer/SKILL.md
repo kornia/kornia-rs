@@ -188,7 +188,7 @@ Stacked PRs wait until their base merges; confirm the retarget with
    check's link in `gh pr checks N --repo kornia/REPO`.
 4. **`ready-to-merge` label** marks a PR a human maintainer can approve or
    merge right now. Add it
-   (`gh pr edit N --repo kornia/REPO --add-label ready-to-merge`) only when the
+   (`gh api -X POST repos/kornia/REPO/issues/N/labels -f 'labels[]=ready-to-merge'`; `gh pr edit` fails on the Projects (classic) deprecation, so labels go through the REST issues API, removal with `gh api -X DELETE repos/kornia/REPO/issues/N/labels/NAME`) only when the
    PR is clean and you could not approve it (step 2 above). Remove it from every PR you
    approved, and from every open PR that no longer meets that (new head, check failing or
    pending, conflict, new thread or change request, back to draft); check all
