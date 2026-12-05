@@ -1787,8 +1787,10 @@ pub fn calc_optical_flow_pyr_lk_with_precomputed(
 /// * `next` - Pyramid of the next image (gradients not needed).
 /// * `prev_pts` - Feature points to track (N x 2).
 /// * `next_pts_in` - Optional initial guess for the next points.
-/// * `params` - LK parameters; both pyramids must have `params.max_level + 1`
-///   levels.
+/// * `params` - LK parameters; both pyramids need at least
+///   `params.max_level + 1` levels. Only the first `params.max_level + 1` are
+///   used, so a pyramid built with more levels can track with fewer, with the
+///   same result as a pyramid built with exactly that many.
 ///
 /// # Returns
 ///
@@ -1799,9 +1801,10 @@ pub fn calc_optical_flow_pyr_lk_with_precomputed(
 /// * [`PyrLKError::InvalidWindowSize`] if `params.win_size != 21`.
 /// * [`PyrLKError::InvalidMaxLevel`] if `params.max_level` exceeds
 ///   [`PYR_LK_MAX_LEVEL`].
-/// * [`PyrLKError::InvalidPrecomputedLevels`] if a pyramid does not have
-///   `params.max_level + 1` levels, or `prev` has no gradients (reported as
-///   zero gradient levels).
+/// * [`PyrLKError::InvalidPrecomputedLevels`] if a pyramid has fewer than
+///   `params.max_level + 1` levels. It is also returned with
+///   `grad_x_levels: 0` and `grad_y_levels: 0` when [`LkPyramid::compute_gradients`]
+///   was not called on `prev` after its last build or rebuild: call it first.
 /// * [`PyrLKError::InvalidPrecomputedSizes`] if the two pyramids' level sizes
 ///   differ.
 /// * [`PyrLKError::InitialFlowMissing`] or
@@ -1814,18 +1817,30 @@ pub fn calc_optical_flow_pyr_lk_with_pyramids(
     next_pts_in: Option<&[[f32; 2]]>,
     params: &PyrLKParams,
 ) -> Result<PyrLKResult, PyrLKError> {
+    check_max_level(params.max_level)?;
+    // Level `k` of a pyramid depends only on the levels below it, so the
+    // first `max_level + 1` levels of a taller pyramid equal a pyramid built
+    // with exactly that many. A shorter pyramid keeps its length and is
+    // rejected by `flow_on_levels`.
+    let n = params.max_level + 1;
+    let first = |levels| first_levels(levels, n);
     let (grad_x, grad_y): (&[Image<f32, 1>], &[Image<f32, 1>]) = if prev.has_gradients {
-        (&prev.grad_x, &prev.grad_y)
+        (first(&prev.grad_x), first(&prev.grad_y))
     } else {
         (&[], &[])
     };
     let levels = LkLevels {
-        prev: &prev.levels,
-        next: &next.levels,
+        prev: first(&prev.levels),
+        next: first(&next.levels),
         grad_x,
         grad_y,
     };
     flow_on_levels(levels, prev_pts, next_pts_in, params)
+}
+
+/// The first `n` levels of `levels`, or all of them if there are fewer.
+fn first_levels(levels: &[Image<f32, 1>], n: usize) -> &[Image<f32, 1>] {
+    &levels[..n.min(levels.len())]
 }
 
 /// Validates `levels` against `params` and tracks every point.
@@ -3215,6 +3230,32 @@ mod pyramid_tests {
             let next = build_lk_pyramid(&b, params.max_level)?;
             let split =
                 calc_optical_flow_pyr_lk_with_pyramids(&prev, &next, &pts, Some(&guess), &params)?;
+            assert_same_result(&one_call, &split);
+            assert!(split.status.contains(&1));
+        }
+        Ok(())
+    }
+
+    /// Pyramids built taller than `params.max_level + 1` track on their
+    /// first levels with the one-call result for that `max_level`, as
+    /// kornia-slam's prediction path needs.
+    #[test]
+    fn taller_pyramids_track_with_fewer_levels() -> Result<(), PyrLKError> {
+        let a = texture(160, 120, 0.0, 0.0)?;
+        let b = texture(160, 120, 2.6, -1.7)?;
+        let pts: Vec<[f32; 2]> = (0..40)
+            .map(|i| [(i * 37 % 160) as f32 + 0.3, (i * 23 % 120) as f32 + 0.6])
+            .collect();
+        let mut prev = build_lk_pyramid(&a, 3)?;
+        prev.compute_gradients()?;
+        let next = build_lk_pyramid(&b, 3)?;
+        for max_level in 0..=3 {
+            let params = PyrLKParams {
+                max_level,
+                ..PyrLKParams::default()
+            };
+            let one_call = calc_optical_flow_pyr_lk(&a, &b, &pts, None, &params)?;
+            let split = calc_optical_flow_pyr_lk_with_pyramids(&prev, &next, &pts, None, &params)?;
             assert_same_result(&one_call, &split);
             assert!(split.status.contains(&1));
         }
