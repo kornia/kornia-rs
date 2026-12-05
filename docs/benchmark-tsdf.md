@@ -15,7 +15,7 @@ and [`scripts/tsdf`](../scripts/tsdf).
 | Power mode | MAXN_SUPER (nvpmodel 2) |
 | GPU clock | 1020 MHz (cur = max), checked before every run and after the last one |
 | rustc | 1.99.1, release build, `--features cuda` |
-| Code | kornia-rs `main` with #1605 (raycast range map); accuracy rows with #1609 (no weight cap); CPU raycast column with interleaved rays (this PR) |
+| Code | kornia-rs `main` with #1605 (raycast range map); accuracy rows with #1609 (no weight cap); CPU raycast column with #1613 (interleaved rays) |
 | Open3D | 0.20.0+b6c5e19, CUDA build |
 | Dataset | Replica `room0` and `office0` (NICE-SLAM layout), 1200x680, first 2000 frames |
 
