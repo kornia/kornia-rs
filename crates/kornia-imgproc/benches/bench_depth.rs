@@ -4,7 +4,10 @@
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_image::{Image, ImageSize};
-use kornia_imgproc::depth::{flying_pixel_mask, invalidate_masked_depth};
+use kornia_imgproc::depth::flying_pixel_mask;
+
+#[cfg(feature = "cuda")]
+use kornia_imgproc::depth::invalidate_masked_depth;
 
 const SIZES: [(usize, usize); 2] = [(640, 480), (1280, 720)];
 
