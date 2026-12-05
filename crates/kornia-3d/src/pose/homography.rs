@@ -26,49 +26,132 @@ pub enum HomographyError {
 
 /// Compute the homography matrix from four 2d point correspondences.
 ///
+/// Closed form through the projective basis: with `P = [p0 p1 p2]` and
+/// `λ = adj(P) p3`, the matrix `A = P diag(λ)` maps the canonical basis and
+/// `(1, 1, 1)` to the four source points; `B = Q diag(μ)` with `μ = adj(Q) q3`
+/// does the same for the destination, and `H ∝ B adj(A) = Q diag(μᵢ Λᵢ) adj(P)`
+/// with `Λ = (λ1 λ2, λ0 λ2, λ0 λ1)`. Both point sets are centred and scaled
+/// first, so precision does not depend on where the points sit. About 150
+/// multiply-adds on the stack, against an 8×8 LU solve, for the same `H` up
+/// to rounding.
+///
 /// * `x1` - The source 2d points with shape (4, 2).
 /// * `x2` - The destination 2d points with shape (4, 2).
-/// * `homo` - The output homography matrix from src to dst with shape (3, 3).
+/// * `homo` - The output homography matrix from src to dst with shape (3, 3),
+///   normalized to `homo[2][2] = 1`.
+///
+/// # Errors
+///
+/// Returns [`HomographyError::SingularMatrix`] when the configuration is
+/// degenerate: `homo[2][2]` cannot be normalized to one, the result is not
+/// finite, or its determinant is below `1e-8`.
 pub fn homography_4pt2d(
     x1: &[[f64; 2]; 4],
     x2: &[[f64; 2]; 4],
     homo: &mut [[f64; 3]; 3],
 ) -> Result<(), HomographyError> {
-    // Fix h[2][2]=1 and solve the resulting 8×8 system via LU — a minimal 4-point
-    // sample has a 1-D null space, so fixing one scale gives an exactly-determined
-    // linear system. ~10× cheaper than the full 8×9 SVD for the same H.
-    // This is the hot path inside `ransac_homography`.
-    let mut mat_a = faer::Mat::<f64>::zeros(8, 8);
-    let mut rhs = faer::Mat::<f64>::zeros(8, 1);
-    for i in 0..4 {
-        let (u, v) = (x1[i][0], x1[i][1]);
-        let (up, vp) = (x2[i][0], x2[i][1]);
-        mat_a[(2 * i, 0)] = u;
-        mat_a[(2 * i, 1)] = v;
-        mat_a[(2 * i, 2)] = 1.0;
-        mat_a[(2 * i, 6)] = -up * u;
-        mat_a[(2 * i, 7)] = -up * v;
-        rhs[(2 * i, 0)] = up;
-        mat_a[(2 * i + 1, 3)] = u;
-        mat_a[(2 * i + 1, 4)] = v;
-        mat_a[(2 * i + 1, 5)] = 1.0;
-        mat_a[(2 * i + 1, 6)] = -vp * u;
-        mat_a[(2 * i + 1, 7)] = -vp * v;
-        rhs[(2 * i + 1, 0)] = vp;
+    // Each point set is centred and scaled (x̂ = (x − c) / s) so the adjugates
+    // keep their precision far from the origin; H = T2⁻¹ Ĥ T1 undoes it.
+    let (y1, c1, s1) = centre_and_scale(x1);
+    let (y2, c2, s2) = centre_and_scale(x2);
+    // Columns p0, p1, p2 (and q0, q1, q2) in homogeneous form.
+    let cols = |x: &[[f64; 2]; 4]| -> [[f64; 3]; 3] {
+        [[x[0][0], x[1][0], x[2][0]], [x[0][1], x[1][1], x[2][1]], [1.0, 1.0, 1.0]]
+    };
+    let p = cols(&y1);
+    let q = cols(&y2);
+    let adj_p = adj33(&p);
+    let adj_q = adj33(&q);
+    let lambda: [f64; 3] =
+        std::array::from_fn(|i| adj_p[i][0] * y1[3][0] + adj_p[i][1] * y1[3][1] + adj_p[i][2]);
+    let mu: [f64; 3] =
+        std::array::from_fn(|i| adj_q[i][0] * y2[3][0] + adj_q[i][1] * y2[3][1] + adj_q[i][2]);
+    let d = [
+        mu[0] * lambda[1] * lambda[2],
+        mu[1] * lambda[0] * lambda[2],
+        mu[2] * lambda[0] * lambda[1],
+    ];
+    let mut hn = [[0.0f64; 3]; 3];
+    for r in 0..3 {
+        let qd = [q[r][0] * d[0], q[r][1] * d[1], q[r][2] * d[2]];
+        for c in 0..3 {
+            hn[r][c] = qd[0] * adj_p[0][c] + qd[1] * adj_p[1][c] + qd[2] * adj_p[2][c];
+        }
+    }
+    // H = T2⁻¹ Ĥ T1 with T = [[1/s, 0, −cx/s], [0, 1/s, −cy/s], [0, 0, 1]].
+    let (i1, i2) = (1.0 / s1, 1.0 / s2);
+    let mut ht1 = [[0.0f64; 3]; 3];
+    for r in 0..3 {
+        ht1[r][0] = hn[r][0] * i1;
+        ht1[r][1] = hn[r][1] * i1;
+        ht1[r][2] = hn[r][2] - (hn[r][0] * c1[0] + hn[r][1] * c1[1]) * i1;
+    }
+    let mut h = [[0.0f64; 3]; 3];
+    for c in 0..3 {
+        h[0][c] = s2 * ht1[0][c] + c2[0] * ht1[2][c];
+        h[1][c] = s2 * ht1[1][c] + c2[1] * ht1[2][c];
+        h[2][c] = ht1[2][c];
     }
 
-    let sol = mat_a.partial_piv_lu().solve(&rhs);
-    let h = sol.col(0);
+    let scale = h.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
+    if !(h[2][2].abs() > H22_NORMALIZE_TOL * scale) {
+        return Err(HomographyError::SingularMatrix);
+    }
+    let inv = 1.0 / h[2][2];
+    for row in h.iter_mut() {
+        for v in row.iter_mut() {
+            *v *= inv;
+        }
+    }
+    h[2][2] = 1.0;
+    *homo = h;
 
-    homo[0] = [h[0], h[1], h[2]];
-    homo[1] = [h[3], h[4], h[5]];
-    homo[2] = [h[6], h[7], 1.0];
-
-    if linalg::det_mat33(homo).abs() < 1e-8 {
+    if !homo.iter().flatten().all(|v| v.is_finite()) || linalg::det_mat33(homo).abs() < 1e-8 {
         return Err(HomographyError::SingularMatrix);
     }
 
     Ok(())
+}
+
+/// `h[2][2]` relative to the largest entry of the unnormalized four-point
+/// homography below which it cannot be normalized to one.
+const H22_NORMALIZE_TOL: f64 = 1e-12;
+
+/// Four points centred on their centroid and scaled by their mean distance to
+/// it: returns `((x − c) / s, c, s)`, with `s = 1` for coincident points.
+#[inline(always)]
+fn centre_and_scale(x: &[[f64; 2]; 4]) -> ([[f64; 2]; 4], [f64; 2], f64) {
+    let c = [
+        0.25 * (x[0][0] + x[1][0] + x[2][0] + x[3][0]),
+        0.25 * (x[0][1] + x[1][1] + x[2][1] + x[3][1]),
+    ];
+    let mean_dist =
+        0.25 * x.iter().map(|p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt()).sum::<f64>();
+    let s = if mean_dist > 0.0 { mean_dist } else { 1.0 };
+    let inv = 1.0 / s;
+    (x.map(|p| [(p[0] - c[0]) * inv, (p[1] - c[1]) * inv]), c, s)
+}
+
+/// Adjugate of a 3×3 matrix: `m · adj33(m) = det(m) · I`.
+#[inline(always)]
+fn adj33(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    [
+        [
+            m[1][1] * m[2][2] - m[1][2] * m[2][1],
+            m[0][2] * m[2][1] - m[0][1] * m[2][2],
+            m[0][1] * m[1][2] - m[0][2] * m[1][1],
+        ],
+        [
+            m[1][2] * m[2][0] - m[1][0] * m[2][2],
+            m[0][0] * m[2][2] - m[0][2] * m[2][0],
+            m[0][2] * m[1][0] - m[0][0] * m[1][2],
+        ],
+        [
+            m[1][0] * m[2][1] - m[1][1] * m[2][0],
+            m[0][1] * m[2][0] - m[0][0] * m[2][1],
+            m[0][0] * m[1][1] - m[0][1] * m[1][0],
+        ],
+    ]
 }
 
 /// Hartley-normalize a point set: translate centroid to origin, scale so the mean
@@ -362,9 +445,88 @@ pub fn decompose_homography(h: &Mat3F64, k1: &Mat3F64, k2: &Mat3F64) -> Vec<(Mat
 }
 
 #[cfg(test)]
+/// The 8×8 LU solver [`homography_4pt2d`] replaced; the reference in tests.
+///
+/// * `x1` - The source 2d points with shape (4, 2).
+/// * `x2` - The destination 2d points with shape (4, 2).
+/// * `homo` - The output homography matrix from src to dst with shape (3, 3).
+fn homography_4pt2d_lu(
+    x1: &[[f64; 2]; 4],
+    x2: &[[f64; 2]; 4],
+    homo: &mut [[f64; 3]; 3],
+) -> Result<(), HomographyError> {
+    // Fix h[2][2]=1 and solve the resulting 8×8 system via LU — a minimal 4-point
+    // sample has a 1-D null space, so fixing one scale gives an exactly-determined
+    // linear system. ~10× cheaper than the full 8×9 SVD for the same H.
+    // This is the hot path inside `ransac_homography`.
+    let mut mat_a = faer::Mat::<f64>::zeros(8, 8);
+    let mut rhs = faer::Mat::<f64>::zeros(8, 1);
+    for i in 0..4 {
+        let (u, v) = (x1[i][0], x1[i][1]);
+        let (up, vp) = (x2[i][0], x2[i][1]);
+        mat_a[(2 * i, 0)] = u;
+        mat_a[(2 * i, 1)] = v;
+        mat_a[(2 * i, 2)] = 1.0;
+        mat_a[(2 * i, 6)] = -up * u;
+        mat_a[(2 * i, 7)] = -up * v;
+        rhs[(2 * i, 0)] = up;
+        mat_a[(2 * i + 1, 3)] = u;
+        mat_a[(2 * i + 1, 4)] = v;
+        mat_a[(2 * i + 1, 5)] = 1.0;
+        mat_a[(2 * i + 1, 6)] = -vp * u;
+        mat_a[(2 * i + 1, 7)] = -vp * v;
+        rhs[(2 * i + 1, 0)] = vp;
+    }
+
+    let sol = mat_a.partial_piv_lu().solve(&rhs);
+    let h = sol.col(0);
+
+    homo[0] = [h[0], h[1], h[2]];
+    homo[1] = [h[3], h[4], h[5]];
+    homo[2] = [h[6], h[7], 1.0];
+
+    if linalg::det_mat33(homo).abs() < 1e-8 {
+        return Err(HomographyError::SingularMatrix);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    /// The closed form agrees with the 8×8 LU solve it replaced on random
+    /// pixel-scale samples (a generic H plus noise-free and perturbed points).
+    #[test]
+    fn test_homography_4pt2d_matches_lu_reference() {
+        use rand::{RngExt, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+        let mut compared = 0;
+        for _ in 0..5000 {
+            let x1: [[f64; 2]; 4] = std::array::from_fn(|_| [rng.random_range(0.0..1000.0), rng.random_range(0.0..800.0)]);
+            let x2: [[f64; 2]; 4] = std::array::from_fn(|_| [rng.random_range(0.0..1000.0), rng.random_range(0.0..800.0)]);
+            let (mut a, mut b) = ([[0.0; 3]; 3], [[0.0; 3]; 3]);
+            let (ra, rb) = (homography_4pt2d(&x1, &x2, &mut a), homography_4pt2d_lu(&x1, &x2, &mut b));
+            if ra.is_err() || rb.is_err() || !b.iter().flatten().all(|v| v.is_finite()) {
+                continue;
+            }
+            let num: f64 = (0..9).map(|k| (a[k / 3][k % 3] - b[k / 3][k % 3]).powi(2)).sum();
+            let den: f64 = (0..9).map(|k| b[k / 3][k % 3].powi(2)).sum();
+            assert!((num / den).sqrt() < 1e-6, "closed form {a:?} vs LU {b:?}");
+            compared += 1;
+        }
+        assert!(compared > 4900, "only {compared} samples compared");
+    }
+
+    #[test]
+    fn test_homography_4pt2d_rejects_three_collinear_points() {
+        let x1 = [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [0.0, 3.0]];
+        let x2 = [[1.0, 0.0], [2.0, 1.0], [3.0, 5.0], [0.0, 4.0]];
+        let mut homo = [[0.0; 3]; 3];
+        assert!(homography_4pt2d(&x1, &x2, &mut homo).is_err());
+    }
 
     #[test]
     fn test_homography_4pt2d_identity() -> Result<(), HomographyError> {
