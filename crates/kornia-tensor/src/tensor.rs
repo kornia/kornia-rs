@@ -240,6 +240,78 @@ pub fn get_strides_from_shape<const N: usize>(shape: [usize; N]) -> [usize; N] {
     strides
 }
 
+/// True when `a` and `b` produce the same offset for every index inside `shape`.
+///
+/// An axis of extent 0 or 1 contributes nothing to the offset, so its stride is
+/// ignored. The remaining axes have to match exactly.
+fn strides_agree_on_addressed_axes<const N: usize>(
+    shape: &[usize; N],
+    a: &[usize; N],
+    b: &[usize; N],
+) -> bool {
+    shape
+        .iter()
+        .zip(a.iter().zip(b.iter()))
+        .all(|(&extent, (&stride_a, &stride_b))| extent <= 1 || stride_a == stride_b)
+}
+
+/// Storage offsets of every logical index, visited in row-major order.
+///
+/// The running offset uses wrapping arithmetic. For an index that is inside
+/// `shape`, a layout whose elements sit in a real buffer has an offset that
+/// fits in `usize`, so the wrapped sum equals that offset. The value produced
+/// while an axis wraps is not yielded.
+struct RowMajorOffsets<const N: usize> {
+    shape: [usize; N],
+    strides: [usize; N],
+    index: [usize; N],
+    offset: usize,
+    remaining: usize,
+}
+
+impl<const N: usize> Iterator for RowMajorOffsets<N> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let current = self.offset;
+        self.remaining -= 1;
+        for axis in (0..N).rev() {
+            self.index[axis] += 1;
+            self.offset = self.offset.wrapping_add(self.strides[axis]);
+            if self.index[axis] < self.shape[axis] {
+                break;
+            }
+            self.offset = self
+                .offset
+                .wrapping_sub(self.shape[axis].wrapping_mul(self.strides[axis]));
+            self.index[axis] = 0;
+        }
+        Some(current)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+/// Walk `(shape, strides)` in row-major order and yield `len` storage offsets.
+fn row_major_offsets<const N: usize>(
+    shape: [usize; N],
+    strides: [usize; N],
+    len: usize,
+) -> RowMajorOffsets<N> {
+    RowMajorOffsets {
+        shape,
+        strides,
+        index: [0; N],
+        offset: 0,
+        remaining: len,
+    }
+}
+
 /// Computes `product(shape)` and panics with a descriptive message on overflow.
 ///
 /// Used by the infallible constructors (`from_shape_val`, `from_shape_fn`, `zeros`),
@@ -1274,27 +1346,11 @@ impl<T, const N: usize> Tensor<T, N> {
 
         let total_elems: usize = checked_numel(&self.shape)?;
         let mut flat = Vec::with_capacity(total_elems);
-        let mut idx = [0; N];
         let slice = self.storage.as_slice();
 
-        for _ in 0..total_elems {
-            let offset = idx
-                .iter()
-                .zip(self.strides.iter())
-                .map(|(&i, &s)| i * s)
-                .sum::<usize>();
-
+        for offset in row_major_offsets(self.shape, self.strides, total_elems) {
+            // `check_layout` put every yielded offset inside `slice`.
             flat.push(slice[offset].clone());
-
-            // increment index
-            for dim in (0..N).rev() {
-                idx[dim] += 1;
-                if idx[dim] < self.shape[dim] {
-                    break;
-                } else {
-                    idx[dim] = 0;
-                }
-            }
         }
 
         Tensor::from_shape_vec_in(self.shape, flat, alloc).map_err(|_| {
@@ -1341,6 +1397,13 @@ impl<T, const N: usize> Tensor<T, N> {
 
     /// Perform an element-wise operation on two tensors.
     ///
+    /// Elements are paired by logical index. When the strides agree on every axis
+    /// whose extent is greater than 1 and both storages have the same length, the
+    /// storages are zipped and the output keeps `self`'s layout. Otherwise each
+    /// operand is read at its own offset and the output is row-major. A stride on
+    /// an axis of extent 0 or 1 does not change the offset, so it does not by
+    /// itself force the row-major path.
+    ///
     /// # Arguments
     ///
     /// * `other` - The other tensor to perform the operation with.
@@ -1349,6 +1412,20 @@ impl<T, const N: usize> Tensor<T, N> {
     /// # Returns
     ///
     /// A new `Tensor` instance.
+    ///
+    /// # Errors
+    ///
+    /// * [`TensorError::DimensionMismatch`] if the shapes differ.
+    /// * [`TensorError::UnsupportedOperation`] if the tensors live in different memory
+    ///   domains.
+    /// * [`TensorError::InvalidLayout`] if the row-major path is taken and either layout
+    ///   addresses elements outside its storage.
+    /// * [`TensorError::ShapeOverflow`] if the logical element count overflows `usize`,
+    ///   or the row-major output cannot be reserved. `try_reserve_exact` reports both
+    ///   a byte-length overflow and an allocator failure, and `TryReserveError::kind`
+    ///   is still unstable, so both come back as `ShapeOverflow`.
+    /// * [`TensorError::IndexOutOfBounds`] only if the offset walk disagrees with
+    ///   `check_layout`. That is a logic error in the walk, not a caller error.
     ///
     /// # Example
     ///
@@ -1387,28 +1464,63 @@ impl<T, const N: usize> Tensor<T, N> {
             )));
         }
 
-        // The output reuses `self.strides`, so it must hold as many elements as `self`.
-        if self.numel() != other.numel() {
-            return Err(TensorError::DimensionMismatch(format!(
-                "element-wise op on tensors with different storage sizes: {} vs {}",
-                self.numel(),
-                other.numel()
-            )));
+        // Zip only when storage slot `i` is the same logical element in both tensors
+        // and the output can keep `self`'s strides, which requires the same length.
+        // Axes of extent 0 or 1 do not affect the offset, so their strides are not
+        // compared. A length mismatch falls through to the logical walk: the extra
+        // elements are outside the shape, same as a padded stride.
+        if self.numel() == other.numel()
+            && strides_agree_on_addressed_axes(&self.shape, &self.strides, &other.strides)
+        {
+            let data = self
+                .as_slice()
+                .iter()
+                .zip(other.as_slice().iter())
+                .map(|(a, b)| op(a, b))
+                .collect();
+
+            let storage = TensorStorage::from_vec(data, self.storage.alloc().clone());
+
+            return Ok(Tensor {
+                storage,
+                shape: self.shape,
+                strides: self.strides,
+            });
         }
 
-        let data = self
-            .as_slice()
-            .iter()
-            .zip(other.as_slice().iter())
-            .map(|(a, b)| op(a, b))
-            .collect();
+        // The storages are not the same layout. Read each logical index at its own
+        // offset and return a standard (row-major) layout.
+        self.check_layout()?;
+        other.check_layout()?;
+        let total = checked_numel(&self.shape)?;
+        // `Vec::with_capacity` panics when the byte length overflows `usize` or
+        // exceeds `isize::MAX`. A stride-0 axis can pass `check_layout` with a tiny
+        // buffer and a logical shape that large, so reserve fallibly instead.
+        let mut data = Vec::new();
+        // `TryReserveError::kind` is unstable (rust-lang/rust#48043), so an
+        // allocator failure cannot be told apart from a capacity overflow here.
+        data.try_reserve_exact(total)
+            .map_err(|_| TensorError::ShapeOverflow(self.shape.to_vec()))?;
+        let (lhs, rhs) = (self.as_slice(), other.as_slice());
+        let offsets = row_major_offsets(self.shape, self.strides, total).zip(row_major_offsets(
+            self.shape,
+            other.strides,
+            total,
+        ));
+        for (off_a, off_b) in offsets {
+            // `check_layout` put both offsets inside their buffers. Checked access
+            // keeps a logic error in the offset walk from panicking.
+            let a = lhs.get(off_a).ok_or(TensorError::IndexOutOfBounds(off_a))?;
+            let b = rhs.get(off_b).ok_or(TensorError::IndexOutOfBounds(off_b))?;
+            data.push(op(a, b));
+        }
 
         let storage = TensorStorage::from_vec(data, self.storage.alloc().clone());
 
         Ok(Tensor {
             storage,
             shape: self.shape,
-            strides: self.strides,
+            strides: get_strides_from_shape(self.shape),
         })
     }
 }
@@ -1506,7 +1618,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::allocator::host_alloc;
-    use crate::tensor::{Tensor, TensorError};
+    use crate::tensor::{get_strides_from_shape, Tensor, TensorError};
 
     struct MockForeignBuffer {
         ptr: *mut f32,
@@ -2414,11 +2526,181 @@ mod tests {
     }
 
     #[test]
-    fn element_wise_op_rejects_storage_size_mismatch() -> Result<(), TensorError> {
+    fn element_wise_op_reads_logical_prefix_when_storage_is_longer() -> Result<(), TensorError> {
+        // Same strides, but `b` has two trailing elements outside the shape.
+        // Those elements are not part of the tensor, so the op reads the logical
+        // prefix instead of rejecting the length mismatch.
         let a = Tensor::<u8, 1>::from_shape_vec([2], vec![1, 2])?;
-        let mut b = Tensor::<u8, 1>::from_shape_vec([4], vec![1, 2, 3, 4])?;
+        let mut b = Tensor::<u8, 1>::from_shape_vec([4], vec![10, 20, 30, 40])?;
         b.shape = [2];
-        assert!(a.element_wise_op(&b, |x, y| x + y).is_err());
+        assert_eq!(b.strides, [1]);
+        let c = a.element_wise_op(&b, |x, y| x + y)?;
+        assert_eq!(c.as_slice(), &[11, 22]);
+        assert_eq!(c.strides, [1]);
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_keeps_layout_when_only_unit_axis_strides_differ() -> Result<(), TensorError>
+    {
+        // Shape [1, 4]. Strides [1, 1] and [4, 1] differ on the extent-1 axis only,
+        // so both address offsets 0, 1, 2, 3. The zip path keeps `self`'s strides.
+        let a = Tensor::<i32, 2>::from_shape_strides_vec([1, 4], [1, 1], vec![1, 2, 3, 4])?;
+        let b = Tensor::<i32, 2>::from_shape_vec([1, 4], vec![10, 20, 30, 40])?;
+        assert_eq!(b.strides, [4, 1]);
+        let c = a.element_wise_op(&b, |x, y| x + y)?;
+        assert_eq!(c.as_slice(), &[11, 22, 33, 44]);
+        assert_eq!(c.strides, [1, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_pairs_logical_elements_across_strides() -> Result<(), TensorError> {
+        // a = [[1, 2], [3, 4]] row-major; b = [[10, 20], [30, 40]] stored column-major.
+        let a = Tensor::<i32, 2>::from_shape_vec([2, 2], vec![1, 2, 3, 4])?;
+        let b = Tensor::<i32, 2>::from_shape_strides_vec([2, 2], [1, 2], vec![10, 30, 20, 40])?;
+        let c = a.element_wise_op(&b, |x, y| x + y)?;
+        for (i, j, want) in [(0, 0, 11), (0, 1, 22), (1, 0, 33), (1, 1, 44)] {
+            assert_eq!(c.get([i, j]), Some(&want), "c[{i}, {j}]");
+        }
+        // The other operand order must agree.
+        let d = b.element_wise_op(&a, |x, y| x + y)?;
+        for (i, j, want) in [(0, 0, 11), (0, 1, 22), (1, 0, 33), (1, 1, 44)] {
+            assert_eq!(d.get([i, j]), Some(&want), "d[{i}, {j}]");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_accepts_padded_layout() -> Result<(), TensorError> {
+        // e = [[10, 20], [30, 40]] with a row stride of 3: 6 storage slots, 2 unused.
+        let a = Tensor::<i32, 2>::from_shape_vec([2, 2], vec![1, 2, 3, 4])?;
+        let mut e = Tensor::<i32, 2>::from_shape_vec([2, 3], vec![10, 20, 0, 30, 40, 0])?;
+        e.shape = [2, 2];
+        assert_eq!(e.strides, [3, 1]);
+        e.check_layout()?;
+        let c = a.element_wise_op(&e, |x, y| x + y)?;
+        for (i, j, want) in [(0, 0, 11), (0, 1, 22), (1, 0, 33), (1, 1, 44)] {
+            assert_eq!(c.get([i, j]), Some(&want), "c[{i}, {j}]");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_rejects_out_of_bounds_layout() -> Result<(), TensorError> {
+        // Strides [3, 1] over 4 elements reach offset 4, past the buffer.
+        let a = Tensor::<i32, 2>::from_shape_vec([2, 2], vec![1, 2, 3, 4])?;
+        let mut b = Tensor::<i32, 2>::from_shape_vec([2, 2], vec![1, 2, 3, 4])?;
+        b.strides = [3, 1];
+        assert!(matches!(
+            a.element_wise_op(&b, |x, y| x + y),
+            Err(TensorError::InvalidLayout(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_broadcasts_zero_stride() -> Result<(), TensorError> {
+        // `b` strides [0, 1] over [100, 200] is the column vector broadcast across
+        // both rows: logical [[100, 200], [100, 200]].
+        let a = Tensor::<i32, 2>::from_shape_vec([2, 2], vec![1, 2, 3, 4])?;
+        let mut b = Tensor::<i32, 2>::from_shape_vec([1, 2], vec![100, 200])?;
+        b.shape = [2, 2];
+        b.strides = [0, 1];
+        b.check_layout()?;
+        let c = a.element_wise_op(&b, |x, y| x + y)?;
+        assert_eq!(c.as_slice(), &[101, 202, 103, 204]);
+        assert_eq!(c.strides, get_strides_from_shape([2, 2]));
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_pairs_permuted_3d() -> Result<(), TensorError> {
+        // `b` is stored with strides [1, 2, 4]. Logical value at [i, j, k] is
+        // 100 + 4*i + 2*j + k, and `a` is the same index in row-major order.
+        let a = Tensor::<i32, 3>::from_shape_vec([2, 2, 2], (0..8).collect())?;
+        let b_strides = [1, 2, 4];
+        let mut b_data = vec![0; 8];
+        for i in 0..2 {
+            for j in 0..2 {
+                for k in 0..2 {
+                    let offset = i * b_strides[0] + j * b_strides[1] + k * b_strides[2];
+                    b_data[offset] = 100 + (4 * i + 2 * j + k) as i32;
+                }
+            }
+        }
+        let b = Tensor::<i32, 3>::from_shape_strides_vec([2, 2, 2], b_strides, b_data)?;
+        let c = a.element_wise_op(&b, |x, y| x + y)?;
+        for i in 0..2 {
+            for j in 0..2 {
+                for k in 0..2 {
+                    let logical = (4 * i + 2 * j + k) as i32;
+                    assert_eq!(c.get([i, j, k]), Some(&(logical + 100 + logical)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_rejects_unallocatable_broadcast_result() -> Result<(), TensorError> {
+        // Stride 0 on the long axis keeps both layouts inside a tiny buffer, and the
+        // strides differ on an axis of extent 2, so the result has to be materialized.
+        // `long * 2 * size_of::<u64>()` does not fit in `usize`.
+        let long = usize::MAX / (2 * std::mem::size_of::<u64>()) + 1;
+        let mut lhs = Tensor::<u64, 2>::from_shape_vec([1, 1], vec![1])?;
+        lhs.shape = [long, 2];
+        lhs.strides = [0, 0];
+        let mut rhs = Tensor::<u64, 2>::from_shape_vec([1, 2], vec![3, 4])?;
+        rhs.shape = [long, 2];
+        rhs.strides = [0, 1];
+        lhs.check_layout()?;
+        rhs.check_layout()?;
+        assert!(matches!(
+            lhs.element_wise_op(&rhs, |x, y| x + y),
+            Err(TensorError::ShapeOverflow(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_rejects_result_over_isize_max() -> Result<(), TensorError> {
+        // The byte length fits in `usize` but not in `isize`, which is the limit
+        // `Vec` reserves against. Same broadcast shape as the overflow test, with
+        // `u8` so the product itself does not wrap.
+        let rows = (isize::MAX as usize) / 2 + 1;
+        let mut lhs = Tensor::<u8, 2>::from_shape_vec([1, 1], vec![1])?;
+        lhs.shape = [2, rows];
+        lhs.strides = [0, 0];
+        let mut rhs = Tensor::<u8, 2>::from_shape_vec([2, 1], vec![2, 3])?;
+        rhs.shape = [2, rows];
+        rhs.strides = [1, 0];
+        lhs.check_layout()?;
+        rhs.check_layout()?;
+        assert!(matches!(
+            lhs.element_wise_op(&rhs, |x, y| x + y),
+            Err(TensorError::ShapeOverflow(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_keeps_broadcast_when_unit_axis_stride_differs() -> Result<(), TensorError> {
+        // Strides [0, 0] and [0, 1] differ only on the extent-1 axis, so both
+        // address offset 0. The zip path returns one element.
+        let n = usize::MAX / std::mem::size_of::<u64>() + 1;
+        let mut lhs = Tensor::<u64, 2>::from_shape_vec([1, 1], vec![1])?;
+        lhs.shape = [n, 1];
+        lhs.strides = [0, 0];
+        let mut rhs = Tensor::<u64, 2>::from_shape_vec([1, 1], vec![2])?;
+        rhs.shape = [n, 1];
+        rhs.strides = [0, 1];
+        lhs.check_layout()?;
+        rhs.check_layout()?;
+        let out = lhs.element_wise_op(&rhs, |x, y| x + y)?;
+        assert_eq!(out.as_slice(), &[3]);
+        assert_eq!(out.shape, [n, 1]);
+        assert_eq!(out.strides, [0, 0]);
         Ok(())
     }
 }
