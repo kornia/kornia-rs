@@ -457,7 +457,7 @@ impl<'a> Rows<'a> {
 }
 
 /// Colour of the voxel containing `p` if it is valid, else zero.
-fn hit_color(view: &VolumeRef<'_>, rp: &tc::RaycastParams, p: [f32; 3]) -> [u8; 3] {
+pub(crate) fn hit_color(view: &VolumeRef<'_>, rp: &tc::RaycastParams, p: [f32; 3]) -> [u8; 3] {
     if !view.pools.color {
         return [0; 3];
     }

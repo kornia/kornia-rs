@@ -1662,7 +1662,8 @@ fn range_map_is_conservative(depth_min: f32) -> R {
             radius: 0.06,
         },
     ];
-    let mut vol = volume(16384);
+    // `vol` and `twin`: same geometry, different colours.
+    let (mut vol, mut twin) = (volume(16384), volume(16384));
     let mut ws = TsdfWorkspace::default();
     for p in [
         pose(0.0, 0.0, 0.0, [0.0, 0.0, -0.3]),
@@ -1670,7 +1671,14 @@ fn range_map_is_conservative(depth_min: f32) -> R {
         Pose3d::IDENTITY,
     ] {
         let d = render(&cam, &p, &scene);
-        vol.integrate(&mut ws, &[obs(&cam, p, &d)])?;
+        for (v, seed) in [(&mut vol, 0), (&mut twin, 7)] {
+            let c = color_image(cam.sensor.size(), seed);
+            let o = SensorObservation {
+                color: Some(&c),
+                ..obs(&cam, p, &d)
+            };
+            v.integrate(&mut ws, &[o])?;
+        }
     }
     let ps = &cam.sensor;
     let rp = RaycastParams::new(vol.layout(), depth_min, 4.0)?;
@@ -1711,7 +1719,8 @@ fn range_map_is_conservative(depth_min: f32) -> R {
             assert_eq!(normals[3 * i + a].to_bits(), wn[a].to_bits());
         }
     }
-    // Several views: a second volume, and `vol` again (ties, lower view wins).
+    // Several views: a second volume, and `twin` (ties with `vol`: the lower
+    // view wins, seen in the colour).
     let mut vol2 = volume(16384);
     let p2 = pose(0.0, -0.1, 0.0, [-0.05, 0.02, -0.25]);
     vol2.integrate(&mut ws, &[obs(&cam, p2, &render(&cam, &p2, &scene[..2]))])?;
@@ -1721,15 +1730,18 @@ fn range_map_is_conservative(depth_min: f32) -> R {
         raycast::core_params_composed(vol2.layout(), &k, &shift, &rp)?,
         core,
     ];
-    let views = [vol.view(), vol2.view(), vol.view()];
+    let views = [vol.view(), vol2.view(), twin.view()];
+    let rpc = RaycastParams { colors: true, ..rp };
+    let mut maps = RaycastMaps::new(ps.size(), true)?;
     raycast::raycast_views(
         ps.size(),
         &rps,
         |v| views[v],
-        raycast::maps_out(&rp, &mut maps)?,
+        raycast::maps_out(&rpc, &mut maps)?,
     )?;
     let (verts, normals) = (maps.vertices().as_slice(), maps.normals().as_slice());
-    let mut won = [0usize; 3];
+    let colors = maps.colors().ok_or("colors")?.as_slice();
+    let (mut won, mut seen) = ([0usize; 3], 0);
     for (i, &z) in maps.depth().as_slice().iter().enumerate() {
         let (px, py) = ((i % w) as u32, (i / w) as u32);
         let t = tc::range_tile_index(px, py, tw);
@@ -1745,17 +1757,24 @@ fn range_map_is_conservative(depth_min: f32) -> R {
                 best = Some((h, v));
             }
         }
-        let (wz, wv, wn) = best.map_or((0.0, [0.0; 3], [0.0; 3]), |(h, v)| {
+        let (wz, wv, wn, wc) = best.map_or((0.0, [0.0; 3], [0.0; 3], [0; 3]), |(h, v)| {
             won[v] += 1;
-            (h.z, h.vertex, h.normal)
+            let c = raycast::hit_color(&views[v], &rps[v], h.point);
+            seen += usize::from(v == 0 && c != raycast::hit_color(&views[2], &rps[2], h.point));
+            (h.z, h.vertex, h.normal, c)
         });
         assert_eq!(z.to_bits(), wz.to_bits(), "pixel ({px}, {py})");
+        assert_eq!(colors[3 * i..3 * i + 3], wc, "pixel ({px}, {py})");
         for a in 0..3 {
             assert_eq!(verts[3 * i + a].to_bits(), wv[a].to_bits());
             assert_eq!(normals[3 * i + a].to_bits(), wn[a].to_bits());
         }
     }
-    assert!(won[0] > 0 && won[1] > 0 && won[2] == 0, "{won:?}");
+    // `seen`: ties where view 2 winning would change the colour
+    assert!(
+        won[0] > 0 && won[1] > 0 && won[2] == 0 && seen > 0,
+        "{won:?} {seen}"
+    );
     Ok(())
 }
 
