@@ -25,9 +25,6 @@
 //! - [`TukeyKernel`] — hard redescender, weight reaches 0 at `c`. Best for
 //!   gross outliers but needs a decent initialisation or it can lock into
 //!   a wrong basin.
-//! - [`GemanMcClureKernel`] — smooth redescender with a bounded objective
-//!   (`ρ → c²`); the loss of the essential-matrix local optimization in
-//!   LO-RANSAC.
 
 // An ordered comparison excludes NaN and non-positive scales while accepting
 // positive infinity, which disables robustification for finite residuals.
@@ -227,17 +224,10 @@ impl RobustKernel for TukeyKernel {
 /// Objective: `ρ = r² / (1 + r²/c²)`, which tends to `c²`: an infinite
 /// residual costs `c²` and has weight 0.
 ///
-/// # Example
-///
-/// ```
-/// use kornia_3d::ransac::{GemanMcClureKernel, RobustKernel};
-///
-/// assert_eq!(GemanMcClureKernel.rho(4.0, 4.0), 2.0);
-/// assert_eq!(GemanMcClureKernel.weight(4.0, 4.0), 0.25);
-/// assert_eq!(GemanMcClureKernel.rho(f64::INFINITY, 4.0), 4.0);
-/// ```
+/// Crate-internal: the loss of the essential-matrix local optimization in
+/// LO-RANSAC. It has no [`RobustKernelKind`] variant and no binding.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GemanMcClureKernel;
+pub(crate) struct GemanMcClureKernel;
 
 impl RobustKernel for GemanMcClureKernel {
     #[inline]

@@ -1,6 +1,6 @@
 #![allow(clippy::needless_range_loop)]
 
-use super::normalize::{has_near_collinear_triplet, Hartley};
+use super::normalize::{hartley_of, hartley_transform, has_near_collinear_triplet, Hartley};
 use crate::linalg;
 use faer::prelude::Solve;
 use kornia_algebra::{linalg::svd::svd3_f64, Mat3F64, Vec2F64, Vec3F64};
@@ -146,36 +146,6 @@ const H22_NORMALIZE_TOL: f64 = 1e-12;
 // and two products in the area calculation without an input-scale cutoff.
 const COLLINEAR_AREA_TOL: f64 = 32.0 * f64::EPSILON;
 
-/// Hartley normalization `(cx, cy, s)` of `pts[i]` for `i` in `idx`:
-/// `p_normalized = s · (p − c)` has its centroid at the origin and mean
-/// distance √2 from it.
-fn hartley_normalization<I: Iterator<Item = usize> + Clone>(
-    pts: &[Vec2F64],
-    idx: I,
-) -> (f64, f64, f64) {
-    let mut count = 0usize;
-    let (mut sx, mut sy) = (0.0, 0.0);
-    for i in idx.clone() {
-        sx += pts[i].x;
-        sy += pts[i].y;
-        count += 1;
-    }
-    let n = count as f64;
-    let (cx, cy) = (sx / n, sy / n);
-    let mut sum_dist = 0.0;
-    for i in idx {
-        sum_dist += ((pts[i].x - cx).powi(2) + (pts[i].y - cy).powi(2)).sqrt();
-    }
-    let mean_dist = sum_dist / n;
-    // If all points coincide, skip scaling — let the DLT error downstream.
-    let s = if mean_dist > 1e-12 {
-        std::f64::consts::SQRT_2 / mean_dist
-    } else {
-        1.0
-    };
-    (cx, cy, s)
-}
-
 /// Compute the homography matrix from N≥4 2D point correspondences using the
 /// Direct Linear Transform (DLT) with Hartley normalization.
 ///
@@ -232,8 +202,8 @@ fn homography_dlt_core<I: Iterator<Item = usize> + Clone>(
     // condition number back to sensible levels and is standard practice
     // (Hartley 1997, "In defense of the 8-point algorithm" — same trick applies here).
     // The normalized coordinates are formed on the fly.
-    let (c1x, c1y, s1) = hartley_normalization(x1, idx.clone());
-    let (c2x, c2y, s2) = hartley_normalization(x2, idx.clone());
+    let (c1x, c1y, s1) = hartley_of(x1, idx.clone());
+    let (c2x, c2y, s2) = hartley_of(x2, idx.clone());
 
     // DLT system: 2N rows × 9 cols, minimize ‖A h‖ subject to ‖h‖ = 1.
     //
@@ -285,15 +255,8 @@ fn homography_dlt_core<I: Iterator<Item = usize> + Clone>(
         Vec3F64::new(h[1], h[4], h[7]),
         Vec3F64::new(h[2], h[5], h[8]),
     );
-    // T = [[s, 0, -s*cx], [0, s, -s*cy], [0, 0, 1]] — column-major for Mat3F64.
-    let t = |cx: f64, cy: f64, s: f64| {
-        Mat3F64::from_cols(
-            Vec3F64::new(s, 0.0, 0.0),
-            Vec3F64::new(0.0, s, 0.0),
-            Vec3F64::new(-s * cx, -s * cy, 1.0),
-        )
-    };
-    let h_pixel = t(c2x, c2y, s2).inverse() * hn * t(c1x, c1y, s1);
+    let h_pixel =
+        hartley_transform((c2x, c2y, s2)).inverse() * hn * hartley_transform((c1x, c1y, s1));
 
     // Normalize so H[2][2] = 1 (matches the 4pt2d solver output convention).
     // cols[c * 3 + r] = H[r][c] (column-major glam storage).

@@ -184,8 +184,10 @@ pub struct RansacParams {
     /// homography); fundamental estimation then runs DEGENSAC. A polished
     /// model replaces the winner only if it strictly improves the
     /// `(inlier_count, -residual_sum)` objective, and the result's mask,
-    /// count and residual sum are the returned model's. `false` returns the
-    /// best minimal-sample model.
+    /// count and residual sum are the returned model's. The adaptive stopping
+    /// bound tightens with the polished support, so a run with `refit` can
+    /// stop earlier than one without and, on some seeds, return fewer
+    /// inliers. `false` returns the best minimal-sample model.
     pub refit: bool,
 }
 
@@ -813,9 +815,10 @@ impl TwoViewEstimator {
     ///    selection vote). A 200-iter no-improvement break shortcuts the
     ///    wasted work; confidence dropped to 0.99 since H is a model-
     ///    selection oracle, not a final-product matrix.
-    /// 4. **LO+ for F** (Lebeda 2012). Outer-iterated expand-then-contract
-    ///    schedule (4×, 3.4×, …, 1×) × 3 outer rounds; strict-improve gate at
-    ///    the base threshold. **DEGENSAC** (Chum 2004) recovers from
+    /// 4. **LO-RANSAC** in both arms (Lebeda et al. 2012): from draw
+    ///    `min(50, max_iterations)` on, each new best minimal model that gains
+    ///    support is locally optimized (inner-RANSAC least squares for F,
+    ///    annealed DLT refits for H). **DEGENSAC** (Chum 2004) recovers from
     ///    dominant-plane degeneracy via F = [e′]ₓ H when ≥75% of F's inliers
     ///    are explained by a single plane.
     /// 5. **Two-stage cheirality vote**. `count_cheirality_fast` runs a

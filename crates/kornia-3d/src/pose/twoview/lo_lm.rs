@@ -4,6 +4,12 @@
 //! Residuals are in threshold units (a residual of 1 is at the inlier
 //! threshold) and weighted by an M-estimator [`Loss`], as in PoseLib's
 //! robust refinement (`refine_relpose`) with its loss swapped.
+//!
+//! [`crate::pose::refine_pose_lm`] refines the same `(R, t)` on SO(3) × S²
+//! for [`super::TwoViewEstimator`]'s final pose. This one differs where local
+//! optimization needs it: it accepts a step by the robust cost `Σρ` rather
+//! than the plain Sampson sum, uses the analytic Jacobian, and allocates
+//! nothing per call. Folding the two into one LM is a #1463 follow-up.
 
 use crate::pose::lm_pose::{hat, so3_exp, tangent_basis};
 use crate::ransac::engine::lo::Loss;
@@ -360,6 +366,63 @@ mod tests {
                     j[0][k]
                 );
             }
+        }
+    }
+
+    /// From a perturbed pose on exact correspondences, the refinement
+    /// converges to the ground-truth `(R, t)` in pixel space.
+    #[test]
+    fn essential_lm_converges_to_the_true_pose() {
+        let k = Mat3F64::from_cols(
+            Vec3F64::new(500.0, 0.0, 0.0),
+            Vec3F64::new(0.0, 500.0, 0.0),
+            Vec3F64::new(320.0, 240.0, 1.0),
+        );
+        let k_inv = k.inverse();
+        let truth = Pose {
+            r: so3_exp(Vec3F64::new(0.04, -0.12, 0.03)),
+            t: Vec3F64::new(0.8, 0.15, 0.25).normalize(),
+        };
+        let (mut x1, mut x2) = (Vec::new(), Vec::new());
+        let mut seed = 5u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64) / (1u64 << 31) as f64
+        };
+        for _ in 0..40 {
+            let p = Vec3F64::new(rnd() * 4.0 - 2.0, rnd() * 3.0 - 1.5, rnd() * 4.0 + 4.0);
+            let q = truth.r * p + truth.t;
+            let (a, b) = (k * p, k * q);
+            x1.push(Vec2F64::new(a.x / a.z, a.y / a.z));
+            x2.push(Vec2F64::new(b.x / b.z, b.y / b.z));
+        }
+        let fit = EssentialLm {
+            x1: &x1,
+            x2: &x2,
+            a: k_inv.transpose(),
+            b: k_inv,
+            inv_thr: 1.0,
+        };
+        let s0 = Pose {
+            r: truth.r * so3_exp(Vec3F64::new(0.01, -0.008, 0.012)),
+            t: (truth.t + Vec3F64::new(0.03, -0.02, 0.02)).normalize(),
+        };
+        let idx: Vec<usize> = (0..x1.len()).collect();
+        for loss in [Loss::GemanMcClure, Loss::Huber] {
+            let s = lm(&fit, &s0, &idx, loss, 4.0, 50);
+            let dr = s.r.transpose() * truth.r;
+            let angle = ((dr.x_axis.x + dr.y_axis.y + dr.z_axis.z - 1.0) / 2.0)
+                .clamp(-1.0, 1.0)
+                .acos();
+            assert!(angle < 1e-7, "{loss:?}: rotation off by {angle} rad");
+            assert!(
+                (s.t - truth.t).length() < 1e-7,
+                "{loss:?}: translation {:?} vs {:?}",
+                s.t,
+                truth.t
+            );
         }
     }
 

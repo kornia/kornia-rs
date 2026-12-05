@@ -887,6 +887,9 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 
 /// Estimate a homography with RANSAC using the 4-point solver.
 ///
+/// Pass [`RansacParams::DEFAULT_HOMOGRAPHY`] for the tuned defaults:
+/// [`RansacParams::default`] has the epipolar presets' 0.5 px threshold.
+///
 /// # Arguments
 ///
 /// * `x1` - Pixel coordinates in the first image (at least four points).

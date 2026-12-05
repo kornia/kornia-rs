@@ -302,6 +302,18 @@ def _planar_pair(seed: int = 0, n: int = 120, n_outliers: int = 20, noise: float
     return np.ascontiguousarray(pts1), np.ascontiguousarray(pts2)
 
 
+def test_two_view_estimate_passes_homography_threshold_through():
+    """`homography_threshold` reaches the H arm: the function matches the class
+    at the same threshold, and a tight threshold changes the homography."""
+    pts1, pts2 = _planar_pair(seed=1, noise=0.1)
+    default = K.k3d.two_view_estimate(pts1, pts2, K_MH01)
+    tight = K.k3d.two_view_estimate(pts1, pts2, K_MH01, homography_threshold=0.2)
+    via_class = K.k3d.TwoViewEstimator(homography_threshold=0.2).estimate(pts1, pts2, K_MH01)
+    assert tight.model_type == via_class.model_type
+    np.testing.assert_array_equal(tight.model, via_class.model)
+    assert tight.model_type != default.model_type or not np.array_equal(tight.model, default.model)
+
+
 def test_two_view_defaults_are_the_rust_defaults():
     """Python runs the Rust defaults: the homography arm refits its inliers, so
     on a planar scene its H equals `find_homography(method=8)` (which refits)

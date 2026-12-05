@@ -189,12 +189,10 @@ where
 /// Matas and Chum 2012). Each fit takes the chain's current inliers at that
 /// step's threshold, at most `cap` of them (an even stride).
 pub(crate) struct AnnealedLsq<M> {
-    /// Fits per pass, the last at the run's threshold.
+    /// Fits, the last at the run's threshold.
     pub steps: usize,
     /// Threshold multiplier of the first fit.
     pub start: f64,
-    /// Passes; a pass that does not advance the chain ends the run early.
-    pub passes: usize,
     /// At most this many inliers per fit; zero for all.
     pub cap: usize,
     scratch: Scratch,
@@ -202,56 +200,23 @@ pub(crate) struct AnnealedLsq<M> {
 }
 
 impl<M: Clone> AnnealedLsq<M> {
-    /// Homography local optimization: one pass of four DLT refits from 4× the
-    /// threshold, at most 512 inliers each.
-    pub(crate) const HOMOGRAPHY: Self = Self::new(4, 4.0, 1, 512);
+    /// Homography local optimization: four DLT refits from 4× the threshold,
+    /// at most 512 inliers each.
+    pub(crate) const HOMOGRAPHY: Self = Self::new(4, 4.0, 512);
 
-    /// `passes` passes of `steps` fits from `start` × the threshold down to
-    /// it, at most `cap` inliers per fit.
-    pub(crate) const fn new(steps: usize, start: f64, passes: usize, cap: usize) -> Self {
+    /// `steps` fits from `start` × the threshold down to it, at most `cap`
+    /// inliers per fit.
+    pub(crate) const fn new(steps: usize, start: f64, cap: usize) -> Self {
         Self {
             steps,
             start,
-            passes,
             cap,
             scratch: Scratch::new(),
             models: Vec::new(),
         }
     }
 
-    /// One pass from the chain's model. Returns whether the chain advanced.
-    fn pass<P, Sc, T, R>(
-        &mut self,
-        stage: &mut StageContext<'_, P, Sc, T, R>,
-        chain: &mut Chain<M, Sc::Objective>,
-    ) -> bool
-    where
-        P: LeastSquaresFit<Model = M>,
-        Sc: Scorer<P>,
-        T: Termination,
-    {
-        let mut advanced = false;
-        for step in 0..self.steps {
-            let mult = if self.steps <= 1 {
-                1.0
-            } else {
-                self.start - (self.start - 1.0) * step as f64 / (self.steps - 1) as f64
-            };
-            let model = chain.model.clone();
-            if self.scratch.inliers_at(stage.problem, &model, mult) < stage.problem.min_fit() {
-                break;
-            }
-            self.scratch.thin(self.cap);
-            self.models.clear();
-            stage.problem.fit(&self.scratch.idx, &mut self.models);
-            for k in 0..self.models.len() {
-                let candidate = self.models[k].clone();
-                advanced |= offer(stage, chain, &candidate);
-            }
-        }
-        advanced
-    }
-
+    /// The annealed fits from the chain's model.
     fn run<P, Sc, T, R>(
         &mut self,
         stage: &mut StageContext<'_, P, Sc, T, R>,
@@ -261,9 +226,21 @@ impl<M: Clone> AnnealedLsq<M> {
         Sc: Scorer<P>,
         T: Termination,
     {
-        for pass in 0..self.passes.max(1) {
-            if !self.pass(stage, chain) && pass + 1 < self.passes {
+        for step in 0..self.steps {
+            let mult = if self.steps <= 1 {
+                1.0
+            } else {
+                self.start - (self.start - 1.0) * step as f64 / (self.steps - 1) as f64
+            };
+            if self.scratch.inliers_at(stage.problem, &chain.model, mult) < stage.problem.min_fit()
+            {
                 break;
+            }
+            self.scratch.thin(self.cap);
+            self.models.clear();
+            stage.problem.fit(&self.scratch.idx, &mut self.models);
+            for candidate in &self.models {
+                offer(stage, chain, candidate);
             }
         }
     }
@@ -314,7 +291,7 @@ impl<M: Clone> InnerRansac<M> {
     pub(crate) const FUNDAMENTAL: Self = Self {
         reps: 5,
         sample_mult: 3,
-        anneal: AnnealedLsq::new(4, 2.0, 1, 128),
+        anneal: AnnealedLsq::new(4, 2.0, 128),
     };
 }
 
@@ -341,15 +318,15 @@ where
         let count = self
             .anneal
             .scratch
-            .inliers_at(stage.problem, &chain.model.clone(), 1.0);
+            .inliers_at(stage.problem, &chain.model, 1.0);
         if (self.sample_mult * min_fit).min(count / 2) < min_fit {
             // Too few inliers for a non-minimal sample: anneal directly.
-            self.anneal.pass(stage, &mut chain);
+            self.anneal.run(stage, &mut chain);
             return;
         }
         for _ in 0..self.reps {
             let scratch = &mut self.anneal.scratch;
-            let count = scratch.inliers_at(stage.problem, &chain.model.clone(), 1.0);
+            let count = scratch.inliers_at(stage.problem, &chain.model, 1.0);
             let size = (self.sample_mult * min_fit).min(count / 2);
             if size < min_fit {
                 break;
@@ -371,7 +348,7 @@ where
                 model: first,
                 score,
             };
-            self.anneal.pass(stage, &mut inner);
+            self.anneal.run(stage, &mut inner);
             if inner
                 .score
                 .objective
@@ -671,7 +648,7 @@ mod tests {
     fn annealed_lsq_polishes_a_seed_weaker_than_the_incumbent() {
         let line = Line::new(two_clusters());
         // The incumbent explains cluster B; the seed only part of cluster A.
-        let best = polish(&mut AnnealedLsq::new(4, 4.0, 1, 0), &line, 20.0, 0.8);
+        let best = polish(&mut AnnealedLsq::new(4, 4.0, 0), &line, 20.0, 0.8);
         assert_eq!(best.model, Some(20.0), "the stronger incumbent stays");
         // The chain started from the seed: its first fit is cluster A's mean.
         let scored = line.scored.borrow();
@@ -682,7 +659,7 @@ mod tests {
     #[test]
     fn annealed_lsq_returns_a_strictly_better_model_with_its_own_mask() {
         let line = Line::new(two_clusters());
-        let best = polish(&mut AnnealedLsq::new(4, 4.0, 1, 0), &line, 0.8, 0.8);
+        let best = polish(&mut AnnealedLsq::new(4, 4.0, 0), &line, 0.8, 0.8);
         let model = best.model.expect("model");
         assert!(model.abs() < 1e-9, "{model}");
         assert_eq!(best.score.support, 10);
@@ -700,7 +677,7 @@ mod tests {
         let mut lo = InnerRansac {
             reps: 3,
             sample_mult: 2,
-            anneal: AnnealedLsq::new(4, 2.0, 1, 0),
+            anneal: AnnealedLsq::new(4, 2.0, 0),
         };
         let best = polish(&mut lo, &line, 0.8, 0.8);
         assert_eq!(best.score.support, 10);

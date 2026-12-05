@@ -39,6 +39,8 @@
 use kornia_algebra::{linalg::svd::svd3_f64, Mat3F64, Vec2F64, Vec3F64};
 use nalgebra::SMatrix;
 
+use super::normalize::{hartley_of, hartley_transform};
+
 /// Error type for fundamental matrix estimation.
 #[derive(thiserror::Error, Debug)]
 pub enum FundamentalError {
@@ -157,9 +159,9 @@ fn fundamental_lsq<I: Iterator<Item = usize> + Clone>(
     x2: &[Vec2F64],
     idx: I,
 ) -> Result<Mat3F64, FundamentalError> {
-    let n1 = normalization(x1, idx.clone());
-    let n2 = normalization(x2, idx.clone());
-    let (t1, t2) = (normalization_transform(n1), normalization_transform(n2));
+    let n1 = hartley_of(x1, idx.clone());
+    let n2 = hartley_of(x2, idx.clone());
+    let (t1, t2) = (hartley_transform(n1), hartley_transform(n2));
     if !matrix_is_finite(&t1) || !matrix_is_finite(&t2) {
         return Err(FundamentalError::InvalidInput);
     }
@@ -459,51 +461,12 @@ pub fn sampson_distance(f: &Mat3F64, x1: &Vec2F64, x2: &Vec2F64) -> f64 {
 }
 
 fn normalize_points_2d(x: &[Vec2F64]) -> (Vec<Vec2F64>, Mat3F64) {
-    let (mx, my, scale) = normalization(x, 0..x.len());
+    let (mx, my, scale) = hartley_of(x, 0..x.len());
     let xn = x
         .iter()
         .map(|p| Vec2F64::new((p.x - mx) * scale, (p.y - my) * scale))
         .collect();
-    (xn, normalization_transform((mx, my, scale)))
-}
-
-/// Hartley normalization `(mx, my, scale)` of `pts[i]` for `i` in `idx`:
-/// `p_n = scale · (p − m)` has its centroid at the origin and mean distance
-/// √2 from it (scale 1 when every point coincides).
-fn normalization<I: Iterator<Item = usize> + Clone>(pts: &[Vec2F64], idx: I) -> (f64, f64, f64) {
-    let mut count = 0usize;
-    let mut mx = 0.0;
-    let mut my = 0.0;
-    for i in idx.clone() {
-        mx += pts[i].x;
-        my += pts[i].y;
-        count += 1;
-    }
-    let n = count as f64;
-    mx /= n;
-    my /= n;
-    let mut mean_dist = 0.0;
-    for i in idx {
-        let dx = pts[i].x - mx;
-        let dy = pts[i].y - my;
-        mean_dist += (dx * dx + dy * dy).sqrt();
-    }
-    mean_dist /= n;
-    let scale = if mean_dist > 0.0 {
-        std::f64::consts::SQRT_2 / mean_dist
-    } else {
-        1.0
-    };
-    (mx, my, scale)
-}
-
-/// `T` with `p_n = T p` for the normalization `(mx, my, scale)`.
-fn normalization_transform((mx, my, scale): (f64, f64, f64)) -> Mat3F64 {
-    Mat3F64::from_cols(
-        Vec3F64::new(scale, 0.0, 0.0),
-        Vec3F64::new(0.0, scale, 0.0),
-        Vec3F64::new(-scale * mx, -scale * my, 1.0),
-    )
+    (xn, hartley_transform((mx, my, scale)))
 }
 
 #[inline]

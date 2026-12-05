@@ -198,7 +198,9 @@ fn residuals(f: &Mat3F64, x1: &[Vec2F64], x2: &[Vec2F64], out: &mut [f64]) {
 /// Refine (R, t) by LM on the Sampson cost over `x1_inl` / `x2_inl` inliers.
 ///
 /// Parameterized on SO(3) × S² — translation magnitude is unobservable from
-/// two-view geometry alone. Returns the refined `(R, t_unit)` or the input
+/// two-view geometry alone. The essential-matrix local optimization of LO-RANSAC
+/// runs its own robust LM in the same parametrization (`twoview::lo_lm`);
+/// unifying the two is a #1463 follow-up. Returns the refined `(R, t_unit)` or the input
 /// unchanged if the optimization failed to improve the cost (safety net — LM
 /// must never regress the cheirality winner). A NaN scale with an active
 /// robust kernel logs a warning and returns the input pose unchanged.

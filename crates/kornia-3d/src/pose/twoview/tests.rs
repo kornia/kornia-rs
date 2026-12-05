@@ -1787,7 +1787,7 @@ fn two_view_with_outliers(
     (x1, x2)
 }
 
-/// With `refit`, LO+ and DEGENSAC only replace the winner through the
+/// With `refit`, LO-RANSAC and DEGENSAC only replace the winner through the
 /// incumbent, so the returned mask, count and score are exactly those of the
 /// returned model.
 #[test]
@@ -1834,7 +1834,7 @@ fn fundamental_refit_returns_the_mask_of_its_model() -> Result<(), TwoViewError>
     Ok(())
 }
 
-/// The homography DLT refit is kept when it beats the four-point winner on all
+/// A homography local optimization is kept when it beats the four-point winner on all
 /// matches, and the result describes it: mask, count and residual sum are the refit's.
 #[test]
 fn homography_refit_returns_its_own_mask() -> Result<(), TwoViewError> {
