@@ -12,7 +12,8 @@
 //!
 //! 1. **Null-space**: each correspondence `x̂2ᵀ E x̂1 = 0` is a linear
 //!    constraint in the 9 entries of E. Five correspondences give a 5×9
-//!    matrix whose null-space is 4-dimensional. Write
+//!    matrix whose null-space is 4-dimensional, taken from a Householder QR
+//!    of its transpose with column pivoting. Write
 //!    `E(x, y, z, w) = x·X + y·Y + z·Z + w·W` for four basis vec9s `X,Y,Z,W`.
 //! 2. **Essential constraints**: any valid E must satisfy
 //!    (a) `det(E) = 0` — one cubic in `(x, y, z, w)`.
@@ -29,7 +30,7 @@
 //!    Every solution of the system appears as a **right eigenvector** of
 //!    `M_z` with eigenvalue = the solution's `z*` coordinate.
 //! 5. **Eigendecomposition**: Householder reduction to upper Hessenberg,
-//!    then Wilkinson-shifted QR iteration (operating on the matrix
+//!    then the Francis double-shift QR iteration of EISPACK `hqr` (operating on the matrix
 //!    directly, **never** forming its characteristic polynomial — the
 //!    coefficients can span 10³² in magnitude in bad parameterizations,
 //!    which Faddeev-Leverrier cannot survive in f64). Each real eigenvalue
@@ -82,6 +83,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use super::fundamental::apply_reflector_col;
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -229,7 +231,7 @@ fn row20_fma_sub(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) {
 /// the full 20 lanes (20 = 5 × 4). One factored helper per op so each
 /// dispatch site can return early on the AVX2 path; scalar fallback covers
 /// non-AVX2 x86_64.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn row20_add_assign_avx2(dst: &mut [f64; 20], src: &[f64; 20]) {
     use std::arch::x86_64::*;
@@ -244,7 +246,7 @@ unsafe fn row20_add_assign_avx2(dst: &mut [f64; 20], src: &[f64; 20]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn row20_sub_assign_avx2(dst: &mut [f64; 20], src: &[f64; 20]) {
     use std::arch::x86_64::*;
@@ -288,122 +290,6 @@ unsafe fn row20_fma_sub_avx2(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) 
         // d - factor * s == fnmadd(factor, s, d)
         _mm256_storeu_pd(dp.add(k), _mm256_fnmadd_pd(fv, s, d));
         k += 4;
-    }
-}
-
-/// Rotate two rows of a 10×10 matrix by a Givens factor `(c, s)` over a
-/// variable-length column span `[start..end)`:
-///   h_k[j]  ← c·h_k[j] + s·h_{k+1}[j]
-///   h_{k+1}[j] ← −s·h_k[j] + c·h_{k+1}[j]
-/// The QR step applies ~n of these per iteration and iterates ~30-50 times
-/// per 10×10 eigendecomp, so this pair-rotate is the densest hotspot.
-///
-/// NEON: loads two f64 from each row into `float64x2_t`, computes the two
-/// outputs with `vfmaq_f64`, stores. Scalar tail for odd-length spans.
-#[inline(always)]
-fn givens_row_pair_10(
-    h: &mut [[f64; 10]; 10],
-    row_k: usize,
-    start: usize,
-    end: usize,
-    c: f64,
-    s: f64,
-) {
-    debug_assert!(row_k + 1 < 10 && end <= 10 && start <= end);
-    // The NEON path below indexes the rows through raw pointers up to `end`, so
-    // clamp in release builds too (no-op for valid inputs).
-    let end = end.min(10);
-    let start = start.min(end);
-    // Safely disjoint-borrow the two rows.
-    let (top, bot) = {
-        let (hi, lo) = h.split_at_mut(row_k + 1);
-        (&mut hi[row_k], &mut lo[0])
-    };
-
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let tp = top.as_mut_ptr();
-        let bp = bot.as_mut_ptr();
-        let cv = vdupq_n_f64(c);
-        let sv = vdupq_n_f64(s);
-        let neg_sv = vdupq_n_f64(-s);
-        let mut j = start;
-        while j + 2 <= end {
-            let x = vld1q_f64(tp.add(j));
-            let y = vld1q_f64(bp.add(j));
-            // new_x = c*x + s*y
-            let nx = vfmaq_f64(vmulq_f64(x, cv), y, sv);
-            // new_y = -s*x + c*y
-            let ny = vfmaq_f64(vmulq_f64(y, cv), x, neg_sv);
-            vst1q_f64(tp.add(j), nx);
-            vst1q_f64(bp.add(j), ny);
-            j += 2;
-        }
-        while j < end {
-            let x = *tp.add(j);
-            let y = *bp.add(j);
-            *tp.add(j) = c * x + s * y;
-            *bp.add(j) = -s * x + c * y;
-            j += 1;
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if kornia_imgproc::simd::cpu_features().has_avx2 {
-            unsafe { givens_row_pair_10_avx2(top, bot, start, end, c, s) };
-            return;
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        for j in start..end {
-            let x = top[j];
-            let y = bot[j];
-            top[j] = c * x + s * y;
-            bot[j] = -s * x + c * y;
-        }
-    }
-}
-
-/// AVX2 mirror of the Givens row-pair update. 4-lane f64 batch + scalar
-/// tail. `_mm256_fmadd_pd(c, x, mul(s, y))` form covers the
-/// `c·x + s·y` step in one rounded operation; same shape as the NEON
-/// `vfmaq_f64(vmulq_f64(...), ..., ...)` chain.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn givens_row_pair_10_avx2(
-    top: &mut [f64],
-    bot: &mut [f64],
-    start: usize,
-    end: usize,
-    c: f64,
-    s: f64,
-) {
-    use std::arch::x86_64::*;
-    let tp = top.as_mut_ptr();
-    let bp = bot.as_mut_ptr();
-    let cv = _mm256_set1_pd(c);
-    let sv = _mm256_set1_pd(s);
-    let neg_sv = _mm256_set1_pd(-s);
-    let mut j = start;
-    while j + 4 <= end {
-        let x = _mm256_loadu_pd(tp.add(j));
-        let y = _mm256_loadu_pd(bp.add(j));
-        // new_x = c*x + s*y
-        let nx = _mm256_fmadd_pd(y, sv, _mm256_mul_pd(x, cv));
-        // new_y = -s*x + c*y
-        let ny = _mm256_fmadd_pd(x, neg_sv, _mm256_mul_pd(y, cv));
-        _mm256_storeu_pd(tp.add(j), nx);
-        _mm256_storeu_pd(bp.add(j), ny);
-        j += 4;
-    }
-    while j < end {
-        let x = *tp.add(j);
-        let y = *bp.add(j);
-        *tp.add(j) = c * x + s * y;
-        *bp.add(j) = -s * x + c * y;
-        j += 1;
     }
 }
 
@@ -633,12 +519,13 @@ fn null_space_5x9(x1: &[Vec2F64; 5], x2: &[Vec2F64; 5]) -> Option<[[f64; 9]; 4]>
         [u1 * u2, v1 * u2, u2, u1 * v2, v1 * v2, v2, u1, v1, 1.0]
     });
 
-    // Householder QR with column pivoting, Aᵀ P = Q R. The last four columns
-    // of Q span ker(A) when rank(A) = 5; pivoting only reorders the five
-    // correspondences, which leaves ker(A) unchanged, and makes |r₄₄| / |r₀₀|
-    // a rank-revealing estimate of σ₄ / σ₀.
-    let mut vs = [[0.0f64; 9]; 5];
-    let mut betas = [0.0f64; 5];
+    // Householder QR with column pivoting, Aᵀ P = Q R, with unit-norm
+    // reflectors H = I − 2 u uᵀ applied by the eight-point solver's
+    // `apply_reflector_col`. The last four columns of Q span ker(A) when
+    // rank(A) = 5; pivoting only reorders the five correspondences, which
+    // leaves ker(A) unchanged, and makes |r₄₄| / |r₀₀| a rank-revealing
+    // estimate of σ₄ / σ₀.
+    let mut us = [[0.0f64; 9]; 5];
     let mut r_diag = [0.0f64; 5];
     for k in 0..5 {
         let tail_norm2 = |c: &[f64; 9]| c[k..].iter().map(|v| v * v).sum::<f64>();
@@ -658,21 +545,19 @@ fn null_space_5x9(x1: &[Vec2F64; 5], x2: &[Vec2F64; 5]) -> Option<[[f64; 9]; 4]>
         }
         let x0 = cols[k][k];
         let alpha = if x0 >= 0.0 { -norm } else { norm };
-        let mut v = [0.0f64; 9];
-        v[k] = x0 - alpha;
-        v[(k + 1)..].copy_from_slice(&cols[k][(k + 1)..]);
-        let vtv = v[k] * v[k] + (best - x0 * x0);
-        let beta = if vtv > 0.0 { 2.0 / vtv } else { 0.0 };
+        let mut u = [0.0f64; 9];
+        u[k..].copy_from_slice(&cols[k][k..]);
+        u[k] = x0 - alpha;
+        // ||u||² = 2·norm·(norm + |x0|), as in the eight-point solver.
+        let inv_unorm = 1.0 / (2.0 * norm * (norm + x0.abs())).sqrt();
+        for v in &mut u[k..] {
+            *v *= inv_unorm;
+        }
         r_diag[k] = alpha;
         for col in cols.iter_mut().skip(k + 1) {
-            let dot: f64 = (k..9).map(|i| v[i] * col[i]).sum();
-            let f = beta * dot;
-            for i in k..9 {
-                col[i] -= f * v[i];
-            }
+            apply_reflector_col(col, &u, k);
         }
-        vs[k] = v;
-        betas[k] = beta;
+        us[k] = u;
     }
 
     // A degenerate sample (the null space has dimension > 4) is rejected.
@@ -685,11 +570,7 @@ fn null_space_5x9(x1: &[Vec2F64; 5], x2: &[Vec2F64; 5]) -> Option<[[f64; 9]; 4]>
     for (t, q) in basis.iter_mut().enumerate() {
         q[5 + t] = 1.0;
         for k in (0..5).rev() {
-            let dot: f64 = (k..9).map(|i| vs[k][i] * q[i]).sum();
-            let f = betas[k] * dot;
-            for i in k..9 {
-                q[i] -= f * vs[k][i];
-            }
+            apply_reflector_col(q, &us[k], k);
         }
     }
     Some(basis)
@@ -1032,97 +913,11 @@ fn hessenberg_reduce_10(a: &mut [[f64; 10]; 10]) {
     }
 }
 
-/// Eigenvalues of a 2×2 real matrix `[[a, b], [c, d]]`, returned as two
-/// `(re, im)` pairs. Complex conjugate pairs carry `im = ±√discriminant`.
-fn eigs_2x2(a: f64, b: f64, c: f64, d: f64) -> ((f64, f64), (f64, f64)) {
-    let tr = a + d;
-    let det = a * d - b * c;
-    let disc = tr * tr / 4.0 - det;
-    if disc >= 0.0 {
-        let s = disc.sqrt();
-        ((tr / 2.0 + s, 0.0), (tr / 2.0 - s, 0.0))
-    } else {
-        let s = (-disc).sqrt();
-        ((tr / 2.0, s), (tr / 2.0, -s))
-    }
-}
-
-/// One explicit-shift QR step on an active upper-Hessenberg sub-block
-/// `h[0..n][0..n]` using Wilkinson shift. Applies Givens rotations to zero
-/// the subdiagonal (Q-factor), then right-multiplies to re-Hessenberg-ify
-/// (= RQ + μI). Touches only rows/columns 0..n.
-fn qr_step_shifted(h: &mut [[f64; 10]; 10], n: usize) {
-    if n < 2 {
-        return;
-    }
-    // Wilkinson shift: eigenvalue of trailing 2×2 closer to h[n-1][n-1].
-    let hnn = h[n - 1][n - 1];
-    let p = (h[n - 2][n - 2] - hnn) * 0.5;
-    let q = h[n - 1][n - 2] * h[n - 2][n - 1];
-    let disc = p * p + q;
-    let shift = if disc >= 0.0 {
-        let r = disc.sqrt();
-        let denom = if p >= 0.0 { p + r } else { p - r };
-        if denom.abs() < 1e-300 {
-            hnn
-        } else {
-            hnn - q / denom
-        }
-    } else {
-        // Complex shift: use real part (single-shift variant; Francis double-shift
-        // would be stricter, but this is sufficient for converging to the real
-        // Schur form with 2×2 blocks for complex conjugate pairs).
-        hnn - p
-    };
-
-    // Subtract shift.
-    for i in 0..n {
-        h[i][i] -= shift;
-    }
-
-    // Forward sweep: Givens rotations to triangularize H. Store (c, s) per
-    // rotation on a stack so we can apply them from the right.
-    let mut cs = [(0.0f64, 0.0f64); 9];
-    for k in 0..(n - 1) {
-        let a = h[k][k];
-        let b = h[k + 1][k];
-        let r = (a * a + b * b).sqrt();
-        let (c, s) = if r < 1e-300 {
-            (1.0, 0.0)
-        } else {
-            (a / r, b / r)
-        };
-        cs[k] = (c, s);
-        // Apply Gᵀ to rows k, k+1 across columns k..n (NEON pair-rotate,
-        // 2 columns per cycle). Dense hotspot — each QR iteration invokes
-        // n-1 of these, and we iterate ~30-50 times per 10×10 eigendecomp.
-        givens_row_pair_10(h, k, k, n, c, s);
-    }
-
-    // Backward sweep: apply each rotation from the right.
-    for k in 0..(n - 1) {
-        let (c, s) = cs[k];
-        // Apply G to columns k, k+1 across rows 0..min(k+2, n).
-        let lim = (k + 2).min(n);
-        for i in 0..lim {
-            let x = h[i][k];
-            let y = h[i][k + 1];
-            h[i][k] = c * x + s * y;
-            h[i][k + 1] = -s * x + c * y;
-        }
-    }
-
-    // Add shift back.
-    for i in 0..n {
-        h[i][i] += shift;
-    }
-}
-
-/// Compute all 10 eigenvalues of a 10×10 real matrix via Hessenberg reduction
-/// and Francis double-shift QR ([`hqr_10`]), returning `(re, im)` pairs in
-/// bottom-up deflation order. Falls back to the single-shift iteration of
-/// [`eigenvalues_10_single_shift`] in the rare case the double-shift
-/// iteration does not converge.
+/// Compute all 10 eigenvalues of a 10×10 real matrix as `(re, im)` pairs:
+/// Hessenberg reduction, then the double-shift QR iteration of EISPACK `hqr`
+/// ([`hqr_10`]). If that iteration exhausts its iteration limit, nalgebra's
+/// Schur decomposition of `a` supplies the eigenvalues instead; if that fails
+/// too, every entry is NaN, which [`real_eigenvalues_10`] discards.
 ///
 /// Operating on the matrix directly (rather than its characteristic
 /// polynomial) sidesteps the catastrophic precision loss Faddeev-Leverrier
@@ -1132,16 +927,28 @@ fn qr_step_shifted(h: &mut [[f64; 10]; 10], n: usize) {
 fn eigenvalues_10(a: &[[f64; 10]; 10]) -> [(f64, f64); 10] {
     let mut h = *a;
     hessenberg_reduce_10(&mut h);
-    let mut work = h;
-    hqr_10(&mut work).unwrap_or_else(|| eigenvalues_10_single_shift(h))
+    hqr_10(&mut h).unwrap_or_else(|| eigenvalues_10_schur(a))
 }
 
-/// Maximum double-shift iterations spent on one eigenvalue (EISPACK `hqr`).
-const HQR_MAX_ITERATIONS: usize = 30;
+/// Eigenvalues of `a` from nalgebra's real Schur decomposition, the fallback
+/// of [`eigenvalues_10`]; all NaN when the decomposition does not converge.
+fn eigenvalues_10_schur(a: &[[f64; 10]; 10]) -> [(f64, f64); 10] {
+    let m = nalgebra::SMatrix::<f64, 10, 10>::from_fn(|r, c| a[r][c]);
+    match nalgebra::linalg::Schur::try_new(m, f64::EPSILON, SCHUR_MAX_ITERATIONS) {
+        Some(schur) => {
+            let eigs = schur.complex_eigenvalues();
+            std::array::from_fn(|i| (eigs[i].re, eigs[i].im))
+        }
+        None => [(f64::NAN, f64::NAN); 10],
+    }
+}
 
-/// `|a|` with the sign of `b`, treating `b = -0.0` as positive (Fortran `SIGN`).
+/// Iteration limit of the nalgebra Schur fallback in [`eigenvalues_10_schur`].
+const SCHUR_MAX_ITERATIONS: usize = 1000;
+
+/// Fortran `SIGN(a, b)`: `|a|` carrying the sign of `b`, with `b = 0` positive.
 #[inline(always)]
-fn sign_of(a: f64, b: f64) -> f64 {
+fn dsign(a: f64, b: f64) -> f64 {
     if b >= 0.0 {
         a.abs()
     } else {
@@ -1149,103 +956,117 @@ fn sign_of(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Eigenvalues of an upper-Hessenberg 10×10 matrix by the Francis
-/// double-shift QR iteration (EISPACK `hqr`), destroying `a`.
+/// Eigenvalues of the upper-Hessenberg 10×10 matrix `h` (destroyed), ported
+/// from EISPACK `hqr` (netlib `eispack/hqr.f`, version of September 1989; a
+/// translation of the Algol procedure of Martin, Peters and Wilkinson, Num.
+/// Math. 14, 219–231, 1970).
 ///
-/// Each step applies an implicit double shift from the trailing 2×2 block, so
-/// complex conjugate pairs converge quadratically like real eigenvalues, and
-/// every step works only on the active, undeflated block. Returns `None` if
-/// an eigenvalue needs more than [`HQR_MAX_ITERATIONS`] steps.
-fn hqr_10(a: &mut [[f64; 10]; 10]) -> Option<[(f64, f64); 10]> {
+/// The port keeps EISPACK's statements and order, with indices from zero and
+/// `goto`s as loops. Departures: there is no balancing (`low = 1`, `igh = n`,
+/// as for a matrix that `balanc` did not touch), and the eigenvalues are
+/// returned bottom-up, in the order the iteration isolates them, rather than
+/// indexed by position. As in EISPACK, a complex conjugate pair lists the
+/// positive imaginary part first, and the iteration stops after `30·n`
+/// double-shift steps in total, returning `None`.
+fn hqr_10(h: &mut [[f64; 10]; 10]) -> Option<[(f64, f64); 10]> {
     const N: usize = 10;
     let mut wr = [0.0f64; N];
     let mut wi = [0.0f64; N];
-    let mut anorm = 0.0f64;
+    let mut norm = 0.0f64;
     for i in 0..N {
         for j in i.saturating_sub(1)..N {
-            anorm += a[i][j].abs();
+            norm += h[i][j].abs();
         }
     }
-    // `nn` is the last row of the active block; it counts down past zero.
-    let mut nn = N as isize - 1;
+    // `en` is the last row of the active block (label 60); it counts below zero.
+    let mut en = N as isize - 1;
     let mut t = 0.0f64;
-    while nn >= 0 {
+    let mut itn = 30 * N;
+    while en >= 0 {
+        let e = en as usize;
         let mut its = 0usize;
+        // Label 70: look for a single small sub-diagonal element.
         loop {
-            let n = nn as usize;
-            // Look for a single small subdiagonal element.
-            let mut l = n;
-            while l >= 1 {
-                let mut s = a[l - 1][l - 1].abs() + a[l][l].abs();
+            let mut l = e;
+            while l > 0 {
+                let mut s = h[l - 1][l - 1].abs() + h[l][l].abs();
                 if s == 0.0 {
-                    s = anorm;
+                    s = norm;
                 }
-                if a[l][l - 1].abs() + s == s {
-                    a[l][l - 1] = 0.0;
+                let tst1 = s;
+                let tst2 = tst1 + h[l][l - 1].abs();
+                if tst2 == tst1 {
                     break;
                 }
                 l -= 1;
             }
-            let x = a[n][n];
-            if l == n {
-                // One real root.
-                wr[n] = x + t;
-                wi[n] = 0.0;
-                nn -= 1;
+            // Label 100: form the shift.
+            let mut x = h[e][e];
+            if l == e {
+                // Label 270: one root found.
+                wr[e] = x + t;
+                wi[e] = 0.0;
+                en -= 1;
                 break;
             }
-            let y = a[n - 1][n - 1];
-            let w = a[n][n - 1] * a[n - 1][n];
-            if l == n - 1 {
-                // Two roots: a real pair or a complex conjugate pair.
-                let p = 0.5 * (y - x);
+            let na = e - 1;
+            let mut y = h[na][na];
+            let mut w = h[e][na] * h[na][e];
+            if l == na {
+                // Label 280: two roots found.
+                let p = (y - x) / 2.0;
                 let q = p * p + w;
-                let z = q.abs().sqrt();
-                let x = x + t;
-                if q >= 0.0 {
-                    let z = p + sign_of(z, p);
-                    wr[n - 1] = x + z;
-                    wr[n] = x + z;
-                    if z != 0.0 {
-                        wr[n] = x - w / z;
-                    }
-                    wi[n - 1] = 0.0;
-                    wi[n] = 0.0;
+                let mut zz = q.abs().sqrt();
+                x += t;
+                if q < 0.0 {
+                    // Label 320: complex pair.
+                    wr[na] = x + p;
+                    wr[e] = x + p;
+                    wi[na] = zz;
+                    wi[e] = -zz;
                 } else {
-                    wr[n - 1] = x + p;
-                    wr[n] = x + p;
-                    wi[n - 1] = -z;
-                    wi[n] = z;
+                    // Real pair.
+                    zz = p + dsign(zz, p);
+                    wr[na] = x + zz;
+                    wr[e] = wr[na];
+                    if zz != 0.0 {
+                        wr[e] = x - w / zz;
+                    }
+                    wi[na] = 0.0;
+                    wi[e] = 0.0;
                 }
-                nn -= 2;
+                en -= 2;
                 break;
             }
-            if its == HQR_MAX_ITERATIONS {
+            if itn == 0 {
+                // Label 1000: all eigenvalues have not converged after 30·n iterations.
                 return None;
             }
-            let (mut x, mut y, mut w) = (x, y, w);
+            let enm2 = na - 1;
             if its == 10 || its == 20 {
-                // Exceptional shift.
+                // Form an exceptional shift.
                 t += x;
-                for i in 0..=n {
-                    a[i][i] -= x;
+                for i in 0..=e {
+                    h[i][i] -= x;
                 }
-                let s = a[n][n - 1].abs() + a[n - 1][n - 2].abs();
+                let s = h[e][na].abs() + h[na][enm2].abs();
                 x = 0.75 * s;
                 y = x;
                 w = -0.4375 * s * s;
             }
+            // Label 130.
             its += 1;
-            // Form the shift and look for two consecutive small subdiagonal elements.
-            let mut m = n - 2;
+            itn -= 1;
+            // Look for two consecutive small sub-diagonal elements, m = en-2 down to l.
+            let mut m = enm2;
             let (mut p, mut q, mut r);
             loop {
-                let z = a[m][m];
-                let r0 = x - z;
-                let s0 = y - z;
-                p = (r0 * s0 - w) / a[m + 1][m] + a[m][m + 1];
-                q = a[m + 1][m + 1] - z - r0 - s0;
-                r = a[m + 2][m + 1];
+                let zz = h[m][m];
+                let r0 = x - zz;
+                let s0 = y - zz;
+                p = (r0 * s0 - w) / h[m + 1][m] + h[m][m + 1];
+                q = h[m + 1][m + 1] - zz - r0 - s0;
+                r = h[m + 2][m + 1];
                 let s = p.abs() + q.abs() + r.abs();
                 p /= s;
                 q /= s;
@@ -1253,152 +1074,86 @@ fn hqr_10(a: &mut [[f64; 10]; 10]) -> Option<[(f64, f64); 10]> {
                 if m == l {
                     break;
                 }
-                let u = a[m][m - 1].abs() * (q.abs() + r.abs());
-                let v = p.abs() * (a[m - 1][m - 1].abs() + z.abs() + a[m + 1][m + 1].abs());
-                if u + v == v {
+                let tst1 = p.abs() * (h[m - 1][m - 1].abs() + zz.abs() + h[m + 1][m + 1].abs());
+                let tst2 = tst1 + h[m][m - 1].abs() * (q.abs() + r.abs());
+                if tst2 == tst1 {
                     break;
                 }
                 m -= 1;
             }
-            for i in (m + 2)..=n {
-                a[i][i - 2] = 0.0;
-                if i != m + 2 {
-                    a[i][i - 3] = 0.0;
+            // Label 150.
+            let mp2 = m + 2;
+            for i in mp2..=e {
+                h[i][i - 2] = 0.0;
+                if i != mp2 {
+                    h[i][i - 3] = 0.0;
                 }
             }
-            // Double QR step on rows l..=n and columns m..=n.
-            for k in m..n {
+            // Double QR step involving rows l to en and columns m to en.
+            for k in m..=na {
+                let notlas = k != na;
                 if k != m {
-                    p = a[k][k - 1];
-                    q = a[k + 1][k - 1];
-                    r = if k + 1 != n { a[k + 2][k - 1] } else { 0.0 };
+                    p = h[k][k - 1];
+                    q = h[k + 1][k - 1];
+                    r = if notlas { h[k + 2][k - 1] } else { 0.0 };
                     x = p.abs() + q.abs() + r.abs();
-                    if x != 0.0 {
-                        p /= x;
-                        q /= x;
-                        r /= x;
+                    if x == 0.0 {
+                        continue;
                     }
+                    p /= x;
+                    q /= x;
+                    r /= x;
                 }
-                let s = sign_of((p * p + q * q + r * r).sqrt(), p);
-                if s == 0.0 {
-                    continue;
+                // Label 170.
+                let s = dsign((p * p + q * q + r * r).sqrt(), p);
+                if k != m {
+                    h[k][k - 1] = -s * x;
+                } else if l != m {
+                    // Label 180.
+                    h[k][k - 1] = -h[k][k - 1];
                 }
-                if k == m {
-                    if l != m {
-                        a[k][k - 1] = -a[k][k - 1];
-                    }
-                } else {
-                    a[k][k - 1] = -s * x;
-                }
+                // Label 190.
                 p += s;
                 x = p / s;
                 y = q / s;
-                let z = r / s;
+                let zz = r / s;
                 q /= p;
                 r /= p;
-                for j in k..=n {
-                    let mut pj = a[k][j] + q * a[k + 1][j];
-                    if k + 1 != n {
-                        pj += r * a[k + 2][j];
-                        a[k + 2][j] -= pj * z;
+                let jmax = e.min(k + 3);
+                if notlas {
+                    // Label 225: row modification.
+                    for j in k..=e {
+                        let pj = h[k][j] + q * h[k + 1][j] + r * h[k + 2][j];
+                        h[k][j] -= pj * x;
+                        h[k + 1][j] -= pj * y;
+                        h[k + 2][j] -= pj * zz;
                     }
-                    a[k + 1][j] -= pj * y;
-                    a[k][j] -= pj * x;
-                }
-                let mmin = if n < k + 3 { n } else { k + 3 };
-                for i in l..=mmin {
-                    let mut pi = x * a[i][k] + y * a[i][k + 1];
-                    if k + 1 != n {
-                        pi += z * a[i][k + 2];
-                        a[i][k + 2] -= pi * r;
+                    // Column modification.
+                    for row in h.iter_mut().take(jmax + 1).skip(l) {
+                        let pi = x * row[k] + y * row[k + 1] + zz * row[k + 2];
+                        row[k] -= pi;
+                        row[k + 1] -= pi * q;
+                        row[k + 2] -= pi * r;
                     }
-                    a[i][k + 1] -= pi * q;
-                    a[i][k] -= pi;
+                } else {
+                    // Row modification.
+                    for j in k..=e {
+                        let pj = h[k][j] + q * h[k + 1][j];
+                        h[k][j] -= pj * x;
+                        h[k + 1][j] -= pj * y;
+                    }
+                    // Column modification.
+                    for row in h.iter_mut().take(jmax + 1).skip(l) {
+                        let pi = x * row[k] + y * row[k + 1];
+                        row[k] -= pi;
+                        row[k + 1] -= pi * q;
+                    }
                 }
             }
         }
     }
-    // Bottom-up, the order in which the iteration deflates.
+    // Bottom-up, the order in which the iteration isolates the eigenvalues.
     Some(std::array::from_fn(|i| (wr[N - 1 - i], wi[N - 1 - i])))
-}
-
-/// The single-shift explicit QR iteration [`eigenvalues_10`] used before
-/// [`hqr_10`]; kept as its fallback. `h` must be upper Hessenberg.
-fn eigenvalues_10_single_shift(mut h: [[f64; 10]; 10]) -> [(f64, f64); 10] {
-    let mut eigs = [(0.0f64, 0.0f64); 10];
-    let mut found = 0;
-    let mut n = 10usize; // active sub-block is h[0..n][0..n]
-    let mut iters = 0usize;
-    const MAX_ITERS: usize = 500;
-
-    while n > 0 && iters < MAX_ITERS {
-        iters += 1;
-
-        // Check for a small subdiagonal near the bottom to deflate.
-        let mut split = 0usize;
-        for k in (1..n).rev() {
-            let sub = h[k][k - 1].abs();
-            let diag = h[k - 1][k - 1].abs() + h[k][k].abs();
-            if sub <= 1e-13 * diag.max(1e-300) {
-                split = k;
-                break;
-            }
-        }
-
-        // Trailing 1×1 or 2×2 block can be read off directly.
-        if split == n - 1 {
-            eigs[found] = (h[n - 1][n - 1], 0.0);
-            found += 1;
-            n -= 1;
-            continue;
-        }
-        if split == n - 2 {
-            let (e1, e2) = eigs_2x2(
-                h[n - 2][n - 2],
-                h[n - 2][n - 1],
-                h[n - 1][n - 2],
-                h[n - 1][n - 1],
-            );
-            eigs[found] = e1;
-            found += 1;
-            eigs[found] = e2;
-            found += 1;
-            n -= 2;
-            continue;
-        }
-
-        // Otherwise run a QR step on h[split..n][split..n]. We ignore `split`
-        // and operate on h[0..n][0..n] — the rotations leave h[0..split] alone
-        // because Givens on row split..split+1 only touches columns ≥ split in
-        // upper-Hessenberg form.
-        qr_step_shifted(&mut h, n);
-    }
-
-    // Edge case: iteration cap hit. Try reading the trailing 2×2 block just
-    // to make progress, then fill the remaining eigs as zero sentinels.
-    while n > 0 && found < 10 {
-        if n == 1 {
-            eigs[found] = (h[0][0], 0.0);
-            found += 1;
-            n -= 1;
-        } else {
-            let (e1, e2) = eigs_2x2(
-                h[n - 2][n - 2],
-                h[n - 2][n - 1],
-                h[n - 1][n - 2],
-                h[n - 1][n - 1],
-            );
-            eigs[found] = e1;
-            found += 1;
-            if found < 10 {
-                eigs[found] = e2;
-                found += 1;
-            }
-            n = n.saturating_sub(2);
-        }
-    }
-
-    eigs
 }
 
 /// Extract the real eigenvalues (filtered by relative imaginary threshold)
@@ -1496,15 +1251,16 @@ fn back_substitute(mz: &[[f64; 10]; 10], z: f64) -> Option<(f64, f64)> {
 ///
 /// # Algorithm
 ///
-/// 1. SVD of the 5×9 linear constraint → 4D null basis `{X, Y, Z, W}`.
+/// 1. Pivoted Householder QR of the 5×9 linear constraint's transpose → 4D
+///    orthonormal null basis `{X, Y, Z, W}`.
 /// 2. Expand `det(E) = 0` and `2 E Eᵀ E − tr(E Eᵀ) E = 0` to a 10×20
 ///    cubic-monomial matrix.
 /// 3. Gauss-Jordan on the 10 degree-3 columns → reduced form expressing
 ///    every degree-3 monomial in the quotient basis `{1, x, y, z, x², xy,
 ///    xz, y², yz, z²}`.
 /// 4. Build the 10×10 multiplication-by-z action matrix `M_z` in that basis.
-/// 5. Real eigenvalues of `M_z` via Hessenberg reduction + Wilkinson-shifted
-///    QR iteration on the matrix directly (no characteristic polynomial —
+/// 5. Real eigenvalues of `M_z` via Hessenberg reduction + Francis
+///    double-shift QR on the matrix directly (no characteristic polynomial —
 ///    see [`eigenvalues_10`] for why).
 /// 6. For each real z, recover `(x, y)` from the right null-vector of
 ///    `M_z − z·I`, then assemble `E = x·X + y·Y + z·Z + W`.
@@ -1648,7 +1404,7 @@ mod tests {
             cols[0], cols[3], cols[6], cols[1], cols[4], cols[7], cols[2], cols[5], cols[8],
         ];
 
-        // Project E_true onto the 4D basis (orthonormal from SVD).
+        // Project E_true onto the 4D basis (orthonormal from the QR).
         let mut coeffs = [0.0; 4];
         for k in 0..4 {
             for row in 0..9 {
@@ -2013,5 +1769,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The Schur fallback of `eigenvalues_10` recovers the same known roots.
+    #[test]
+    fn test_eigenvalues_10_schur_fallback_recovers_known_roots() {
+        let roots = [
+            (-3.0, 0.0),
+            (-1.5, 0.0),
+            (0.25, 0.0),
+            (1.0, 0.0),
+            (2.75, 0.0),
+            (0.5, 1.2),
+            (0.5, -1.2),
+            (-2.0, 0.3),
+            (-2.0, -0.3),
+            (4.0, 0.0),
+        ];
+        let got = sorted_eigs(eigenvalues_10_schur(&companion(&roots)).to_vec());
+        let want = sorted_eigs(roots.to_vec());
+        for (g, w) in got.iter().zip(&want) {
+            assert!(
+                (g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9,
+                "{g:?} vs {w:?}"
+            );
+        }
+    }
+
+    /// A non-finite action matrix yields no real eigenvalue and terminates.
+    #[test]
+    fn test_eigenvalues_10_of_nan_matrix_returns_no_real_roots() {
+        let mut a = [[0.5f64; 10]; 10];
+        a[3][4] = f64::NAN;
+        assert!(real_eigenvalues_10(&a).is_empty());
+    }
+
+    /// A repeated correspondence, or one moved by 1e-12, leaves a null space
+    /// of more than four dimensions, which the rank test rejects.
+    #[test]
+    fn test_null_space_5x9_rejects_repeated_correspondences() {
+        let ang: f64 = 0.2;
+        let r = Mat3F64::from_cols(
+            Vec3F64::new(ang.cos(), 0.0, -ang.sin()),
+            Vec3F64::new(0.0, 1.0, 0.0),
+            Vec3F64::new(ang.sin(), 0.0, ang.cos()),
+        );
+        let (mut x1, mut x2) = synthetic_sample(r, Vec3F64::new(1.0, 0.1, 0.2));
+        assert!(null_space_5x9(&x1, &x2).is_some());
+        x1[4] = x1[1];
+        x2[4] = x2[1];
+        assert!(null_space_5x9(&x1, &x2).is_none());
+        assert!(essential_5pt(&x1, &x2).is_empty());
+        x1[4].x += 1e-12;
+        assert!(null_space_5x9(&x1, &x2).is_none());
     }
 }

@@ -1,5 +1,6 @@
 #![allow(clippy::needless_range_loop)]
 
+use super::fundamental_7pt::Hartley;
 use crate::linalg;
 use faer::prelude::Solve;
 use kornia_algebra::{linalg::svd::svd3_f64, Mat3F64, Vec2F64, Vec3F64};
@@ -30,7 +31,9 @@ pub enum HomographyError {
 /// `λ = adj(P) p3`, the matrix `A = P diag(λ)` maps the canonical basis and
 /// `(1, 1, 1)` to the four source points; `B = Q diag(μ)` with `μ = adj(Q) q3`
 /// does the same for the destination, and `H ∝ B adj(A) = Q diag(μᵢ Λᵢ) adj(P)`
-/// with `Λ = (λ1 λ2, λ0 λ2, λ0 λ1)`. Both point sets are centred and scaled
+/// with `Λ = (λ1 λ2, λ0 λ2, λ0 λ1)` (the quadrilateral-to-quadrilateral
+/// mapping of P. Heckbert, *Fundamentals of Texture Mapping and Image
+/// Warping*, UC Berkeley, 1989). Both point sets are Hartley-normalized
 /// first, so precision does not depend on where the points sit. About 150
 /// multiply-adds on the stack, against an 8×8 LU solve, for the same `H` up
 /// to rounding.
@@ -43,17 +46,22 @@ pub enum HomographyError {
 /// # Errors
 ///
 /// Returns [`HomographyError::SingularMatrix`] when the configuration is
-/// degenerate: `homo[2][2]` cannot be normalized to one, the result is not
-/// finite, or its determinant is below `1e-8`.
+/// degenerate: the points of one image coincide, `homo[2][2]` cannot be
+/// normalized to one, the result is not finite, or its determinant is below
+/// `1e-8` (for example three collinear points).
 pub fn homography_4pt2d(
     x1: &[[f64; 2]; 4],
     x2: &[[f64; 2]; 4],
     homo: &mut [[f64; 3]; 3],
 ) -> Result<(), HomographyError> {
-    // Each point set is centred and scaled (x̂ = (x − c) / s) so the adjugates
+    // Each point set is Hartley-normalized (x̂ = σ (x − c)) so the adjugates
     // keep their precision far from the origin; H = T2⁻¹ Ĥ T1 undoes it.
-    let (y1, c1, s1) = centre_and_scale(x1);
-    let (y2, c2, s2) = centre_and_scale(x2);
+    let to_vec = |x: &[[f64; 2]; 4]| -> [Vec2F64; 4] { x.map(|p| Vec2F64::new(p[0], p[1])) };
+    let (Some(n1), Some(n2)) = (Hartley::new(&to_vec(x1)), Hartley::new(&to_vec(x2))) else {
+        return Err(HomographyError::SingularMatrix);
+    };
+    let y1: [[f64; 2]; 4] = std::array::from_fn(|i| [n1.x[i], n1.y[i]]);
+    let y2: [[f64; 2]; 4] = std::array::from_fn(|i| [n2.x[i], n2.y[i]]);
     // Columns p0, p1, p2 (and q0, q1, q2) in homogeneous form.
     let cols = |x: &[[f64; 2]; 4]| -> [[f64; 3]; 3] {
         [
@@ -82,18 +90,18 @@ pub fn homography_4pt2d(
             hn[r][c] = qd[0] * adj_p[0][c] + qd[1] * adj_p[1][c] + qd[2] * adj_p[2][c];
         }
     }
-    // H = T2⁻¹ Ĥ T1 with T = [[1/s, 0, −cx/s], [0, 1/s, −cy/s], [0, 0, 1]].
-    let i1 = 1.0 / s1;
+    // H = T2⁻¹ Ĥ T1 with T = [[σ, 0, −σ cx], [0, σ, −σ cy], [0, 0, 1]].
     let mut ht1 = [[0.0f64; 3]; 3];
     for r in 0..3 {
-        ht1[r][0] = hn[r][0] * i1;
-        ht1[r][1] = hn[r][1] * i1;
-        ht1[r][2] = hn[r][2] - (hn[r][0] * c1[0] + hn[r][1] * c1[1]) * i1;
+        ht1[r][0] = hn[r][0] * n1.scale;
+        ht1[r][1] = hn[r][1] * n1.scale;
+        ht1[r][2] = hn[r][2] - (hn[r][0] * n1.cx + hn[r][1] * n1.cy) * n1.scale;
     }
+    let inv_s2 = 1.0 / n2.scale;
     let mut h = [[0.0f64; 3]; 3];
     for c in 0..3 {
-        h[0][c] = s2 * ht1[0][c] + c2[0] * ht1[2][c];
-        h[1][c] = s2 * ht1[1][c] + c2[1] * ht1[2][c];
+        h[0][c] = ht1[0][c] * inv_s2 + n2.cx * ht1[2][c];
+        h[1][c] = ht1[1][c] * inv_s2 + n2.cy * ht1[2][c];
         h[2][c] = ht1[2][c];
     }
 
@@ -121,23 +129,6 @@ pub fn homography_4pt2d(
 /// `h[2][2]` relative to the largest entry of the unnormalized four-point
 /// homography below which it cannot be normalized to one.
 const H22_NORMALIZE_TOL: f64 = 1e-12;
-
-/// Four points centred on their centroid and scaled by their mean distance to
-/// it: returns `((x − c) / s, c, s)`, with `s = 1` for coincident points.
-#[inline(always)]
-fn centre_and_scale(x: &[[f64; 2]; 4]) -> ([[f64; 2]; 4], [f64; 2], f64) {
-    let c = [
-        0.25 * (x[0][0] + x[1][0] + x[2][0] + x[3][0]),
-        0.25 * (x[0][1] + x[1][1] + x[2][1] + x[3][1]),
-    ];
-    let mean_dist = 0.25
-        * x.iter()
-            .map(|p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt())
-            .sum::<f64>();
-    let s = if mean_dist > 0.0 { mean_dist } else { 1.0 };
-    let inv = 1.0 / s;
-    (x.map(|p| [(p[0] - c[0]) * inv, (p[1] - c[1]) * inv]), c, s)
-}
 
 /// Adjugate of a 3×3 matrix: `m · adj33(m) = det(m) · I`.
 #[inline(always)]

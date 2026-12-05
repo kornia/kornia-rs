@@ -18,7 +18,7 @@ use crate::ransac::engine::{
     Problem, Schedule, Score, Scorer, StageContext, Termination, Ties, UniformDraw, Workspace,
 };
 use crate::ransac::is_valid_confidence;
-use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Soa};
+use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Coeffs, Soa};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::rngs::StdRng;
 
@@ -149,6 +149,31 @@ fn count_then_residual((count, residual): (usize, f64)) -> Score<CountThenResidu
         objective: CountThenResidual { count, residual },
         support: count,
     }
+}
+
+/// Inclusive Sampson score of a raw root against the incumbent `bound`, or
+/// `None` when the root provably cannot beat it under [`Ties::Strict`].
+///
+/// Minimal samples yield several roots and most cannot win. A division-free
+/// pass bounds the root's support from above and drops roots that cannot
+/// even tie the incumbent before any exact scoring or mask traffic;
+/// survivors are scored exactly in fixed, SIMD-aligned chunks while the mask
+/// is written, stopping only once the exact bound cannot beat the incumbent.
+/// A returned score and mask equal [`PointPairs::sampson`]'s.
+#[inline]
+fn score_sampson_pruned(
+    m: &Coeffs,
+    soa: Soa<'_>,
+    thresh_sq: f64,
+    bound: Option<&Score<CountThenResidual>>,
+    mask: &mut [bool],
+) -> Option<Score<CountThenResidual>> {
+    let best = bound.map_or(CountThenResidual::worst(), |b| b.objective);
+    if best.count > 0 && sampson::support_upper_bound(m, soa, thresh_sq, best.count - 1).is_none() {
+        return None;
+    }
+    sampson::score_inclusive_bounded(m, soa, thresh_sq, mask, best.count, best.residual)
+        .map(count_then_residual)
 }
 
 /// Estimate a fundamental matrix with seven-point RANSAC hypotheses.
@@ -371,31 +396,13 @@ impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for S
         if SAMPLE_SIZE != 7 {
             return Some(self.score_full(problem, f, ws));
         }
-        let best = bound.map_or(CountThenResidual::worst(), |b| b.objective);
-        let points = &problem.points;
-        // A seven-point sample yields up to three roots, and most of them
-        // cannot win. A division-free pass bounds each root's support from
-        // above; roots that cannot even tie the incumbent are dropped before
-        // any exact scoring or mask traffic.
-        let f = coeffs(f);
-        if best.count > 0
-            && sampson::support_upper_bound(&f, points.soa(), problem.thresh_sq, best.count - 1)
-                .is_none()
-        {
-            return None;
-        }
-        // Survivors usually win or tie, so score them exactly in fixed,
-        // SIMD-aligned chunks while materializing the mask, stopping only
-        // when the exact bound cannot beat the incumbent.
-        sampson::score_inclusive_bounded(
-            &f,
-            points.soa(),
+        score_sampson_pruned(
+            &coeffs(f),
+            problem.points.soa(),
             problem.thresh_sq,
+            bound,
             &mut ws.mask,
-            best.count,
-            best.residual,
         )
-        .map(count_then_residual)
     }
 
     #[inline]
@@ -732,23 +739,14 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
         bound: Option<&Score<CountThenResidual>>,
         ws: &mut Workspace,
     ) -> Option<Score<CountThenResidual>> {
-        let best = bound.map_or(CountThenResidual::worst(), |b| b.objective);
         let m = coeffs(&problem.space.to_scoring_matrix(e));
-        let soa = problem.points.soa();
-        if best.count > 0
-            && sampson::support_upper_bound(&m, soa, problem.thresh_sq, best.count - 1).is_none()
-        {
-            return None;
-        }
-        sampson::score_inclusive_bounded(
+        score_sampson_pruned(
             &m,
-            soa,
+            problem.points.soa(),
             problem.thresh_sq,
+            bound,
             &mut ws.mask,
-            best.count,
-            best.residual,
         )
-        .map(count_then_residual)
     }
 
     #[inline]
@@ -1210,5 +1208,98 @@ mod tests {
         assert_eq!(after.model, h0);
         assert_eq!(after.inliers, before.inliers);
         assert_eq!(after.support, before.support);
+    }
+
+    /// Scores every root in full: the reference for the pruning scorers.
+    struct FullEssentialScorer;
+
+    impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for FullEssentialScorer {
+        type Objective = CountThenResidual;
+
+        fn score_full(
+            &mut self,
+            problem: &EssentialProblem<'_, Sp>,
+            e: &Mat3F64,
+            ws: &mut Workspace,
+        ) -> Score<CountThenResidual> {
+            EssentialSampsonScorer.score_full(problem, e, ws)
+        }
+    }
+
+    /// Pruning roots against the incumbent changes nothing the run returns:
+    /// the same model, mask, score and draw count as scoring every root.
+    #[test]
+    fn essential_pruning_returns_what_full_scoring_returns() {
+        use rand::RngExt;
+        let k = Mat3F64::from_cols(
+            Vec3F64::new(800.0, 0.0, 0.0),
+            Vec3F64::new(0.0, 800.0, 0.0),
+            Vec3F64::new(320.0, 240.0, 1.0),
+        );
+        let (s, c) = 0.1f64.sin_cos();
+        let r = Mat3F64::from_cols(
+            Vec3F64::new(c, 0.0, -s),
+            Vec3F64::new(0.0, 1.0, 0.0),
+            Vec3F64::new(s, 0.0, c),
+        );
+        let t = Vec3F64::new(1.0, 0.05, 0.1);
+        for seed in 0..8u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let (mut x1, mut x2) = (Vec::new(), Vec::new());
+            for i in 0..150 {
+                let p = Vec3F64::new(
+                    rng.random_range(-2.0..2.0),
+                    rng.random_range(-1.5..1.5),
+                    rng.random_range(4.0..9.0),
+                );
+                let project = |q: Vec3F64| {
+                    let h = k * q;
+                    Vec2F64::new(h.x / h.z, h.y / h.z)
+                };
+                let n1 = Vec2F64::new(rng.random_range(-0.4..0.4), rng.random_range(-0.4..0.4));
+                let n2 = Vec2F64::new(rng.random_range(-0.4..0.4), rng.random_range(-0.4..0.4));
+                x1.push(project(p) + n1);
+                x2.push(if i % 3 == 0 {
+                    Vec2F64::new(rng.random_range(0.0..640.0), rng.random_range(0.0..480.0))
+                } else {
+                    project(r * p + t) + n2
+                });
+            }
+            for threshold in [0.5, 1.0, 2.0] {
+                let run = |pruning: bool| {
+                    let problem = EssentialProblem::new_pixel(&x1, &x2, &k, &k, threshold).unwrap();
+                    let termination = AdaptiveCap::new(300, x1.len(), 5, 0.99999999);
+                    let mut rng = engine::run_rng(Some(seed));
+                    if pruning {
+                        run_two_view(
+                            problem,
+                            EssentialSampsonScorer,
+                            NoSchedule,
+                            termination,
+                            5,
+                            &mut rng,
+                        )
+                    } else {
+                        run_two_view(
+                            problem,
+                            FullEssentialScorer,
+                            NoSchedule,
+                            termination,
+                            5,
+                            &mut rng,
+                        )
+                    }
+                };
+                let (pruned, full) = (run(true).unwrap(), run(false).unwrap());
+                assert_eq!(
+                    pruned.model, full.model,
+                    "seed {seed}, threshold {threshold}"
+                );
+                assert_eq!(pruned.inliers, full.inliers);
+                assert_eq!(pruned.inlier_count, full.inlier_count);
+                assert_eq!(pruned.residual_sum.to_bits(), full.residual_sum.to_bits());
+                assert_eq!(pruned.num_iterations, full.num_iterations);
+            }
+        }
     }
 }

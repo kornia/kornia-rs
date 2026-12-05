@@ -183,7 +183,7 @@ fn dot9<const FMA: bool>(a: &[f64; 9], b: &[f64; 9]) -> f64 {
     fma::<FMA>(a[8], b[8], (s0 + s1) + (s2 + s3))
 }
 
-#[inline(always)]
+#[cfg(test)]
 fn sum7(v: &[f64; 7]) -> f64 {
     ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + v[6])
 }
@@ -291,37 +291,39 @@ fn conditioned_roots<const FMA: bool>([a, b, c, d]: [f64; 4]) -> ([(f64, f64, f6
     (keyed, count)
 }
 
-/// Hartley normalization of seven points: centroid at the origin and mean
-/// distance √2, represented by `T = [[s, 0, -s c_x], [0, s, -s c_y], [0, 0, 1]]`.
-struct Hartley {
-    x: [f64; 7],
-    y: [f64; 7],
-    scale: f64,
-    cx: f64,
-    cy: f64,
+/// Hartley normalization of `N` points: centred on their centroid and scaled
+/// so the mean distance to it is √2. Shared by the seven-point fundamental
+/// solver and the four-point homography.
+pub(super) struct Hartley<const N: usize> {
+    pub(super) x: [f64; N],
+    pub(super) y: [f64; N],
+    pub(super) scale: f64,
+    pub(super) cx: f64,
+    pub(super) cy: f64,
 }
 
-impl Hartley {
+impl<const N: usize> Hartley<N> {
+    /// `None` for coincident (or non-finite) points.
     #[inline(always)]
-    fn new(points: &[Vec2F64; 7]) -> Option<Self> {
-        let xs: [f64; 7] = std::array::from_fn(|i| points[i].x);
-        let ys: [f64; 7] = std::array::from_fn(|i| points[i].y);
-        let cx = sum7(&xs) / 7.0;
-        let cy = sum7(&ys) / 7.0;
-        let mut x = [0.0; 7];
-        let mut y = [0.0; 7];
-        let mut distance = [0.0; 7];
-        for i in 0..7 {
+    pub(super) fn new(points: &[Vec2F64; N]) -> Option<Self> {
+        let xs: [f64; N] = std::array::from_fn(|i| points[i].x);
+        let ys: [f64; N] = std::array::from_fn(|i| points[i].y);
+        let cx = pairwise_sum(&xs) / N as f64;
+        let cy = pairwise_sum(&ys) / N as f64;
+        let mut x = [0.0; N];
+        let mut y = [0.0; N];
+        let mut distance = [0.0; N];
+        for i in 0..N {
             x[i] = xs[i] - cx;
             y[i] = ys[i] - cy;
             distance[i] = (x[i] * x[i] + y[i] * y[i]).sqrt();
         }
-        let mean_distance = sum7(&distance) / 7.0;
+        let mean_distance = pairwise_sum(&distance) / N as f64;
         if !mean_distance.is_finite() || mean_distance <= f64::EPSILON {
             return None;
         }
         let scale = std::f64::consts::SQRT_2 / mean_distance;
-        for i in 0..7 {
+        for i in 0..N {
             x[i] *= scale;
             y[i] *= scale;
         }
@@ -332,6 +334,21 @@ impl Hartley {
             cx,
             cy,
         })
+    }
+}
+
+/// Pairwise sum splitting at `⌈n/2⌉`: for seven terms it is exactly [`sum7`]'s
+/// reduction tree, `((v0+v1)+(v2+v3)) + ((v4+v5)+v6)`.
+#[inline(always)]
+fn pairwise_sum(v: &[f64]) -> f64 {
+    match v.len() {
+        0 => 0.0,
+        1 => v[0],
+        2 => v[0] + v[1],
+        n => {
+            let m = n.div_ceil(2);
+            pairwise_sum(&v[..m]) + pairwise_sum(&v[m..])
+        }
     }
 }
 
@@ -347,7 +364,7 @@ impl Hartley {
 /// resulting null vectors are orthonormalized so the determinant pencil is
 /// well scaled.
 #[inline(always)]
-fn null_space_7x9<const FMA: bool>(h1: &Hartley, h2: &Hartley) -> Option<[[f64; 9]; 2]> {
+fn null_space_7x9<const FMA: bool>(h1: &Hartley<7>, h2: &Hartley<7>) -> Option<[[f64; 9]; 2]> {
     // Rows are padded to three full four-lane vectors: every update is then
     // stored and reloaded with the same widths, which avoids store-forwarding
     // stalls between elimination steps.
@@ -459,7 +476,7 @@ fn null_space_7x9<const FMA: bool>(h1: &Hartley, h2: &Hartley) -> Option<[[f64; 
 /// for all seven. Sides within their rounding error (a point at an epipole)
 /// do not vote.
 #[inline(always)]
-fn oriented_epipolar_consistent(f: &[f64; 9], h1: &Hartley, h2: &Hartley) -> bool {
+fn oriented_epipolar_consistent(f: &[f64; 9], h1: &Hartley<7>, h2: &Hartley<7>) -> bool {
     let rows = [[f[0], f[1], f[2]], [f[3], f[4], f[5]], [f[6], f[7], f[8]]];
     let cross = |a: [f64; 3], b: [f64; 3]| {
         [
@@ -505,7 +522,11 @@ fn oriented_epipolar_consistent(f: &[f64; 9], h1: &Hartley, h2: &Hartley) -> boo
 
 /// Validate one root of the pencil and map it to a pixel-space matrix.
 #[inline(always)]
-fn validated_model<const FMA: bool>(f: &[f64; 9], t1: &Hartley, t2: &Hartley) -> Option<Mat3F64> {
+fn validated_model<const FMA: bool>(
+    f: &[f64; 9],
+    t1: &Hartley<7>,
+    t2: &Hartley<7>,
+) -> Option<Mat3F64> {
     let fnorm = vector_norm::<FMA>(f);
     if !fnorm.is_finite()
         || fnorm <= f64::MIN_POSITIVE
@@ -715,7 +736,7 @@ fn cubic_roots(a: f64, b: f64, c: f64, d: f64) -> ([f64; 3], usize) {
 
 /// Expand T2^T F T1 using the scale/translation structure of Hartley transforms.
 #[inline(always)]
-fn denormalize(f: &[f64; 9], t1: &Hartley, t2: &Hartley) -> [f64; 9] {
+fn denormalize(f: &[f64; 9], t1: &Hartley<7>, t2: &Hartley<7>) -> [f64; 9] {
     let (s1, tx1, ty1) = (t1.scale, -t1.scale * t1.cx, -t1.scale * t1.cy);
     let (s2, tx2, ty2) = (t2.scale, -t2.scale * t2.cx, -t2.scale * t2.cy);
     let row0 = [s2 * f[0], s2 * f[1], s2 * f[2]];
@@ -795,6 +816,20 @@ fn matrices_proportional(left: &Mat3F64, right: &Mat3F64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairwise_sum_matches_sum7_bit_for_bit() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..1000 {
+            let v: [f64; 7] = std::array::from_fn(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 1e3
+            });
+            assert_eq!(pairwise_sum(&v).to_bits(), sum7(&v).to_bits());
+        }
+    }
 
     fn sample() -> ([Vec2F64; 8], [Vec2F64; 8]) {
         let angle = 0.23_f64;

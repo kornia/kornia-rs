@@ -22,16 +22,25 @@ pub(crate) struct PinholePoints {
 }
 
 impl PinholePoints {
-    /// Split `world` and `image`, which must have equal lengths.
+    /// Split the correspondences `world[i] ↔ image[i]`, up to the shorter of
+    /// the two slices, so the five arrays always have the same length.
     pub(crate) fn new(world: &[Vec3AF32], image: &[Vec2F32]) -> Self {
-        debug_assert_eq!(world.len(), image.len());
-        Self {
-            x: world.iter().map(|p| p.x).collect(),
-            y: world.iter().map(|p| p.y).collect(),
-            z: world.iter().map(|p| p.z).collect(),
-            u: image.iter().map(|p| p.x).collect(),
-            v: image.iter().map(|p| p.y).collect(),
+        let n = world.len().min(image.len());
+        let mut points = Self {
+            x: Vec::with_capacity(n),
+            y: Vec::with_capacity(n),
+            z: Vec::with_capacity(n),
+            u: Vec::with_capacity(n),
+            v: Vec::with_capacity(n),
+        };
+        for (w, uv) in world.iter().zip(image) {
+            points.x.push(w.x);
+            points.y.push(w.y);
+            points.z.push(w.z);
+            points.u.push(uv.x);
+            points.v.push(uv.y);
         }
+        points
     }
 
     /// Number of correspondences.
@@ -70,8 +79,8 @@ pub(crate) fn score_pinhole(
     let mask = &mut mask[..n];
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: NEON is part of the aarch64 baseline; every slice has `n`
-        // entries, and the kernel reads and writes only indices below `n`.
+        // SAFETY: NEON is part of the aarch64 baseline, so the `neon` target
+        // feature the kernel enables is always available.
         unsafe { score_pinhole_neon(points, r, t, intr_x, intr_y, bound, mask) }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -104,8 +113,9 @@ fn score_pinhole_scalar(
 }
 
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn score_pinhole_neon(
+fn score_pinhole_neon(
     points: &PinholePoints,
     r: &Mat3AF32,
     t: &Vec3AF32,
@@ -117,71 +127,70 @@ unsafe fn score_pinhole_neon(
     use std::arch::aarch64::*;
     let n = points.len();
     let (c0, c1, c2) = (r.x_axis(), r.y_axis(), r.z_axis());
+    let dup = |s: f32| vdupq_n_f32(s);
+    let (r00, r10, r20) = (dup(c0.x), dup(c0.y), dup(c0.z));
+    let (r01, r11, r21) = (dup(c1.x), dup(c1.y), dup(c1.z));
+    let (r02, r12, r22) = (dup(c2.x), dup(c2.y), dup(c2.z));
+    let (tx, ty, tz) = (dup(t.x), dup(t.y), dup(t.z));
+    let (fx, cx) = (dup(intr_x.x), dup(intr_x.z));
+    let (fy, cy) = (dup(intr_y.y), dup(intr_y.z));
+    let (zero, one, inf, bound_v) = (dup(0.0), dup(1.0), dup(f32::INFINITY), dup(bound));
+    // Four lanes of `v` starting at `i`; callers keep `i + 4 <= n`.
+    let load = |v: &[f32], i: usize| {
+        debug_assert!(i + 4 <= v.len());
+        // SAFETY: every coordinate array holds `n` entries and the loop below
+        // only loads at `i` with `i + 4 <= n`.
+        unsafe { vld1q_f32(v.as_ptr().add(i)) }
+    };
     let mut count = 0usize;
     let mut i = 0usize;
-    // SAFETY (whole block): `i + 4 <= n` bounds every 4-lane load from the
-    // five `n`-long coordinate arrays and every mask write below.
-    unsafe {
-        let dup = |s: f32| vdupq_n_f32(s);
-        let (r00, r10, r20) = (dup(c0.x), dup(c0.y), dup(c0.z));
-        let (r01, r11, r21) = (dup(c1.x), dup(c1.y), dup(c1.z));
-        let (r02, r12, r22) = (dup(c2.x), dup(c2.y), dup(c2.z));
-        let (tx, ty, tz) = (dup(t.x), dup(t.y), dup(t.z));
-        let (fx, cx) = (dup(intr_x.x), dup(intr_x.z));
-        let (fy, cy) = (dup(intr_y.y), dup(intr_y.z));
-        let (zero, one, inf, bound_v) = (dup(0.0), dup(1.0), dup(f32::INFINITY), dup(bound));
-        while i + 4 <= n {
-            let x = vld1q_f32(points.x.as_ptr().add(i));
-            let y = vld1q_f32(points.y.as_ptr().add(i));
-            let z = vld1q_f32(points.z.as_ptr().add(i));
-            // glam's Mat3A × Vec3A: x_axis·x, then + y_axis·y, then + z_axis·z
-            // (separate multiplies and adds), then + t.
-            let px = vaddq_f32(
-                vaddq_f32(
-                    vaddq_f32(vmulq_f32(r00, x), vmulq_f32(r01, y)),
-                    vmulq_f32(r02, z),
-                ),
-                tx,
-            );
-            let py = vaddq_f32(
-                vaddq_f32(
-                    vaddq_f32(vmulq_f32(r10, x), vmulq_f32(r11, y)),
-                    vmulq_f32(r12, z),
-                ),
-                ty,
-            );
-            let pz = vaddq_f32(
-                vaddq_f32(
-                    vaddq_f32(vmulq_f32(r20, x), vmulq_f32(r21, y)),
-                    vmulq_f32(r22, z),
-                ),
-                tz,
-            );
-            let inv_z = vdivq_f32(one, pz);
-            // intr_x · pc = (fx·px + 0·py) + cx·pz and intr_y · pc =
-            // (0·px + fy·py) + cy·pz; the zero products drop out exactly.
-            let u_hat = vmulq_f32(vaddq_f32(vmulq_f32(fx, px), vmulq_f32(cx, pz)), inv_z);
-            let v_hat = vmulq_f32(vaddq_f32(vmulq_f32(fy, py), vmulq_f32(cy, pz)), inv_z);
-            let du = vsubq_f32(u_hat, vld1q_f32(points.u.as_ptr().add(i)));
-            let dv = vsubq_f32(v_hat, vld1q_f32(points.v.as_ptr().add(i)));
-            // du.mul_add(du, dv * dv), fused.
-            let sq = vfmaq_f32(vmulq_f32(dv, dv), du, du);
-            let in_front = vcgtq_f32(pz, zero);
-            let finite = vcltq_f32(vabsq_f32(sq), inf);
-            let within = vcleq_f32(sq, bound_v);
-            let keep = vandq_u32(vandq_u32(in_front, finite), within);
-            let lanes = [
-                vgetq_lane_u32(keep, 0) != 0,
-                vgetq_lane_u32(keep, 1) != 0,
-                vgetq_lane_u32(keep, 2) != 0,
-                vgetq_lane_u32(keep, 3) != 0,
-            ];
-            for (k, &lane) in lanes.iter().enumerate() {
-                *mask.get_unchecked_mut(i + k) = lane;
-                count += lane as usize;
-            }
-            i += 4;
-        }
+    while i + 4 <= n {
+        let (x, y, z) = (load(&points.x, i), load(&points.y, i), load(&points.z, i));
+        // glam's Mat3A × Vec3A: x_axis·x, then + y_axis·y, then + z_axis·z
+        // (separate multiplies and adds), then + t.
+        let px = vaddq_f32(
+            vaddq_f32(
+                vaddq_f32(vmulq_f32(r00, x), vmulq_f32(r01, y)),
+                vmulq_f32(r02, z),
+            ),
+            tx,
+        );
+        let py = vaddq_f32(
+            vaddq_f32(
+                vaddq_f32(vmulq_f32(r10, x), vmulq_f32(r11, y)),
+                vmulq_f32(r12, z),
+            ),
+            ty,
+        );
+        let pz = vaddq_f32(
+            vaddq_f32(
+                vaddq_f32(vmulq_f32(r20, x), vmulq_f32(r21, y)),
+                vmulq_f32(r22, z),
+            ),
+            tz,
+        );
+        let inv_z = vdivq_f32(one, pz);
+        // intr_x · pc = (fx·px + 0·py) + cx·pz and intr_y · pc =
+        // (0·px + fy·py) + cy·pz; the zero products drop out exactly.
+        let u_hat = vmulq_f32(vaddq_f32(vmulq_f32(fx, px), vmulq_f32(cx, pz)), inv_z);
+        let v_hat = vmulq_f32(vaddq_f32(vmulq_f32(fy, py), vmulq_f32(cy, pz)), inv_z);
+        let du = vsubq_f32(u_hat, load(&points.u, i));
+        let dv = vsubq_f32(v_hat, load(&points.v, i));
+        // du.mul_add(du, dv * dv), fused.
+        let sq = vfmaq_f32(vmulq_f32(dv, dv), du, du);
+        let in_front = vcgtq_f32(pz, zero);
+        let finite = vcltq_f32(vabsq_f32(sq), inf);
+        let within = vcleq_f32(sq, bound_v);
+        let keep = vandq_u32(vandq_u32(in_front, finite), within);
+        let lanes = [
+            vgetq_lane_u32(keep, 0) != 0,
+            vgetq_lane_u32(keep, 1) != 0,
+            vgetq_lane_u32(keep, 2) != 0,
+            vgetq_lane_u32(keep, 3) != 0,
+        ];
+        mask[i..i + 4].copy_from_slice(&lanes);
+        count += lanes.iter().filter(|&&lane| lane).count();
+        i += 4;
     }
     count + score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, i)
 }
@@ -211,8 +220,7 @@ mod tests {
     }
 
     /// The SIMD kernel and the per-point scalar path give the same mask on
-    /// random poses with points behind the camera, boundary errors and
-    /// non-finite coordinates.
+    /// random poses with points behind the camera and non-finite coordinates.
     #[test]
     fn score_pinhole_matches_scalar_path() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(9);
@@ -252,6 +260,51 @@ mod tests {
                     score_pinhole_scalar(&points, &r, &t, &intr_x, &intr_y, bound, &mut slow, 0);
                 assert_eq!(fast, slow, "case {case}, threshold {thr}");
                 assert_eq!(cf, cs);
+            }
+        }
+    }
+
+    /// At a threshold equal to a point's own scalar squared error, the point
+    /// is an inlier, and one float below it an outlier, in the vector body as
+    /// in the scalar path; any change in operation order flips such a bit.
+    #[test]
+    fn score_pinhole_decides_like_scalar_at_each_points_own_error() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        let intr_x = Vec3AF32::new(572.4, 0.0, 325.3);
+        let intr_y = Vec3AF32::new(0.0, 573.6, 242.0);
+        let r = rotation_about_y(0.3) * rotation_about_x(-0.2);
+        let t = Vec3AF32::new(12.0, -7.0, 450.0);
+        let n = 64;
+        let world: Vec<Vec3AF32> = (0..n)
+            .map(|_| {
+                Vec3AF32::new(
+                    rng.random_range(-80.0..80.0),
+                    rng.random_range(-80.0..80.0),
+                    rng.random_range(-80.0..80.0),
+                )
+            })
+            .collect();
+        let image: Vec<Vec2F32> = world
+            .iter()
+            .map(|w| {
+                let pc = r * *w + t;
+                Vec2F32::new(
+                    intr_x.dot(pc) / pc.z + rng.random_range(-3.0..3.0),
+                    intr_y.dot(pc) / pc.z + rng.random_range(-3.0..3.0),
+                )
+            })
+            .collect();
+        let points = PinholePoints::new(&world, &image);
+        for i in 0..n {
+            let sq = project_sq_error(&world[i], &image[i], &r, &t, &intr_x, &intr_y, true)
+                .expect("in front of the camera");
+            for (bound, inlier) in [(sq, true), (sq.next_down(), false)] {
+                let mut fast = vec![false; n];
+                let mut slow = vec![false; n];
+                score_pinhole(&points, &r, &t, &intr_x, &intr_y, bound, &mut fast);
+                score_pinhole_scalar(&points, &r, &t, &intr_x, &intr_y, bound, &mut slow, 0);
+                assert_eq!(fast[i], inlier, "point {i}, bound {bound}");
+                assert_eq!(fast, slow, "point {i}, bound {bound}");
             }
         }
     }
