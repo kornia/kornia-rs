@@ -39,11 +39,10 @@ pub struct LMRefineParams {
     pub robust: RobustKernelKind,
     /// Squared scale for `robust`; its square root is the linear delta fed
     /// to `HuberLoss::new`/`CauchyLoss::new`. Any non-finite (e.g., default
-    /// `f32::INFINITY`), non-positive (`<= 0.0`), or subnormal (`< f32::MIN_POSITIVE`)
-    /// value silently collapses to plain L2 for supported kernels (`Huber` and
-    /// `Cauchy` in `refine_pose_lm`; `Huber` in `refine_pose_lm_analytic`);
-    /// unsupported kernels (`Tukey`, and `Cauchy` in `refine_pose_lm_analytic`)
-    /// always return an error.
+    /// `f32::INFINITY`) or non-positive (`<= 0.0`) value silently collapses to
+    /// plain L2 for supported kernels (`Huber` and `Cauchy` in `refine_pose_lm`;
+    /// `Huber` in `refine_pose_lm_analytic`); unsupported kernels (`Tukey`, and
+    /// `Cauchy` in `refine_pose_lm_analytic`) always return an error.
     pub robust_scale_sq: f32,
 }
 
@@ -331,28 +330,31 @@ impl Factor for ReprojectionFactor {
 /// Translate `LMRefineParams::robust`/`robust_scale_sq` into a concrete
 /// `RobustLoss` shared across all reprojection factors, or `None` for plain L2.
 fn build_robust_loss(params: &LMRefineParams) -> Result<Option<Arc<dyn RobustLoss>>, PnPError> {
-    if params.robust == RobustKernelKind::Tukey {
-        return Err(PnPError::SvdFailed(
-            "Tukey robust kernel is not supported for LM pose refinement".to_string(),
-        ));
-    }
+    let delta = match params.robust {
+        RobustKernelKind::Tukey => {
+            return Err(PnPError::SvdFailed(
+                "Tukey robust kernel is not supported for LM pose refinement".to_string(),
+            ))
+        }
+        RobustKernelKind::Identity => return Ok(None),
+        _ if !params.robust_scale_sq.is_finite() || params.robust_scale_sq <= 0.0 => {
+            return Ok(None)
+        }
+        _ => params.robust_scale_sq.sqrt(),
+    };
 
-    if params.robust == RobustKernelKind::Identity
-        || !params.robust_scale_sq.is_finite()
-        || params.robust_scale_sq < f32::MIN_POSITIVE
-    {
-        return Ok(None);
-    }
-
-    let delta = params.robust_scale_sq.sqrt();
     let loss: Arc<dyn RobustLoss> = match params.robust {
-        RobustKernelKind::Identity | RobustKernelKind::Tukey => unreachable!("handled above"),
         RobustKernelKind::Huber => Arc::new(HuberLoss::new(delta).map_err(|e| {
             PnPError::SvdFailed(format!("Invalid Huber robust loss parameters: {e}"))
         })?),
         RobustKernelKind::Cauchy => Arc::new(CauchyLoss::new(delta).map_err(|e| {
             PnPError::SvdFailed(format!("Invalid Cauchy robust loss parameters: {e}"))
         })?),
+        RobustKernelKind::Identity | RobustKernelKind::Tukey => {
+            return Err(PnPError::SvdFailed(
+                "unreachable robust kernel after scale validation".to_string(),
+            ))
+        }
     };
 
     Ok(Some(loss))
@@ -791,11 +793,8 @@ mod tests {
         Ok(())
     }
 
-    // TEMP verification test (Claude): checks that `robust: Huber` actually
-    // suppresses a gross outlier's influence on the LM solve, vs. plain L2.
-    // Not part of the requested scaffold — delete or keep at your discretion.
     #[test]
-    fn temp_huber_suppresses_outlier_influence() -> Result<(), PnPError> {
+    fn huber_suppresses_outlier_influence() -> Result<(), PnPError> {
         let points_world: [Vec3AF32; 6] = [
             Vec3AF32::new(0.0315, 0.03333, -0.10409),
             Vec3AF32::new(-0.0315, 0.03333, -0.10409),
@@ -1289,7 +1288,8 @@ mod tests {
         }
     }
 
-    // Verify non-positive and subnormal scales fall back to L2 (converging to R = I, t = 0) for Huber/Cauchy while still erroring for Tukey.
+    // Verify non-finite and non-positive scales fall back to L2 (converging to R = I, t = 0)
+    // for Huber/Cauchy while still erroring for Tukey.
     #[test]
     fn test_negative_and_zero_robust_scale_sq() {
         let points_world = vec![
@@ -1312,7 +1312,7 @@ mod tests {
         let identity_cols = initial_rotation.to_cols_array();
 
         for kernel in [RobustKernelKind::Huber, RobustKernelKind::Cauchy] {
-            for scale in [-25.0, 0.0, f32::from_bits(1), f32::INFINITY, f32::NAN] {
+            for scale in [-25.0, 0.0, f32::INFINITY, f32::NAN] {
                 let params = LMRefineParams {
                     robust: kernel,
                     robust_scale_sq: scale,
@@ -1365,7 +1365,7 @@ mod tests {
             }
         }
 
-        for scale in [25.0, -25.0, 0.0, f32::from_bits(1), f32::INFINITY, f32::NAN] {
+        for scale in [25.0, -25.0, 0.0, f32::INFINITY, f32::NAN] {
             let params = LMRefineParams {
                 robust: RobustKernelKind::Tukey,
                 robust_scale_sq: scale,

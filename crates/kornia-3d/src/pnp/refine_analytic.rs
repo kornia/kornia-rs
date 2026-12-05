@@ -34,7 +34,7 @@ fn kernel_from_params(params: &LMRefineParams) -> Option<(RobustKernelKind, f64)
     match params.robust {
         RobustKernelKind::Identity => Some((RobustKernelKind::Identity, 0.0)),
         RobustKernelKind::Huber => {
-            if !params.robust_scale_sq.is_finite() || params.robust_scale_sq < f32::MIN_POSITIVE {
+            if !params.robust_scale_sq.is_finite() || params.robust_scale_sq <= 0.0 {
                 Some((RobustKernelKind::Identity, 0.0))
             } else {
                 Some((RobustKernelKind::Huber, f64::from(params.robust_scale_sq)))
@@ -43,6 +43,7 @@ fn kernel_from_params(params: &LMRefineParams) -> Option<(RobustKernelKind, f64)
         RobustKernelKind::Cauchy | RobustKernelKind::Tukey => None,
     }
 }
+
 /// `m` in `f32`, each entry rounded once.
 fn mat_to_f32(m: Mat3F64) -> Mat3AF32 {
     Mat3AF32::from_cols(
@@ -217,10 +218,10 @@ fn damped_step(h: &Mat6F64, g: &Vec6F64, lambda: f64) -> Option<Vec6F64> {
 ///
 /// # Returns
 ///
-/// `true` for `Identity` and `Huber` (for `Huber`, non-finite, non-positive,
-/// or subnormal `< f32::MIN_POSITIVE` values of `robust_scale_sq` silently
-/// fall back to plain L2, matching [`super::refine_pose_lm`]); `false` for
-/// unsupported kernels (`Cauchy`, `Tukey`) regardless of `robust_scale_sq`.
+/// `true` for `Identity` and `Huber` (for `Huber`, non-finite or non-positive
+/// (`<= 0.0`) values of `robust_scale_sq` silently fall back to plain L2,
+/// matching [`super::refine_pose_lm`]); `false` for unsupported kernels
+/// (`Cauchy`, `Tukey`) regardless of `robust_scale_sq`.
 ///
 /// # Errors
 ///
@@ -825,7 +826,7 @@ mod tests {
     fn unsupported_kernels_are_declined() {
         let (world, image, k, _) = scene(true);
         for kernel in [RobustKernelKind::Cauchy, RobustKernelKind::Tukey] {
-            for scale in [25.0, -25.0, 0.0, f32::from_bits(1), f32::INFINITY, f32::NAN] {
+            for scale in [25.0, -25.0, 0.0, f32::INFINITY, f32::NAN] {
                 let params = LMRefineParams {
                     robust: kernel,
                     robust_scale_sq: scale,
@@ -1114,7 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_non_positive_and_subnormal_huber_scales_fall_back_to_l2() {
+    fn non_finite_and_non_positive_huber_scales_fall_back_to_l2() {
         let (world, image, k, truth) = scene(false);
         let l2 = refine_pose_lm_analytic(
             &world,
@@ -1127,7 +1128,7 @@ mod tests {
         )
         .unwrap();
 
-        for scale in [-25.0, 0.0, f32::from_bits(1), f32::INFINITY, f32::NAN] {
+        for scale in [-25.0, 0.0, f32::INFINITY, f32::NAN] {
             let params = LMRefineParams {
                 robust: RobustKernelKind::Huber,
                 robust_scale_sq: scale,
