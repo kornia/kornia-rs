@@ -38,7 +38,9 @@
 //! OpenCV and COLMAP run EPnP entirely in `f64`. Here the design coefficients
 //! and pose fit use `f32`, but accumulation and eigendecomposition of `MᵀM`
 //! use `f64`: the normal matrix squares the condition number, and rounding
-//! its entries to `f32` can obscure the smallest eigenvalues.
+//! its entries to `f32` can obscure the smallest eigenvalues. For four
+//! noncoplanar points, the solver can instead derive the null space directly
+//! from the viewing rays, with equal depth as the first basis direction.
 //! Workarounds for callers stuck in this regime: (1) feed EPnP through
 //! `LMRefineParams` (already supported via `EPnPParams::refine_lm`) which
 //! polishes any pose to sub-pixel given enough iterations; (2) prefer
@@ -123,21 +125,15 @@ pub fn solve_epnp(
 
     let weights = barycentric_weights(&cw, params.tol.eps);
     let alpha0 = weights(points_world[0]);
-    let alphas = core::iter::once(alpha0).chain(points_world[1..].iter().copied().map(weights));
-
-    // Feed the accumulated lower triangle of MᵀM straight into the eigensolver.
-    let eig = normal_matrix(alphas.zip(points_image.iter().copied()), k).symmetric_eigen();
-    let mut order: [usize; 12] = core::array::from_fn(|i| i);
-    // Keep the original index order when absolute eigenvalues compare equal.
-    order.sort_unstable_by(|&a, &b| {
-        eig.eigenvalues[a]
-            .abs()
-            .total_cmp(&eig.eigenvalues[b].abs())
-            .then(a.cmp(&b))
-    });
-
-    // Smallest eigenvalue first: column i goes with beta[i] everywhere below (as in OpenCV).
-    let null4 = SMatrix::<f32, 12, 4>::from_fn(|r, c| eig.eigenvectors[(r, order[c])] as f32);
+    let null4 = <&[_; 4]>::try_from(points_world)
+        .ok()
+        .zip(<&[_; 4]>::try_from(points_image).ok())
+        .and_then(|(world, image)| four_point_basis(world, image, k, &weights))
+        .unwrap_or_else(|| {
+            let alphas =
+                core::iter::once(alpha0).chain(points_world[1..].iter().copied().map(weights));
+            eigenbasis(alphas.zip(points_image.iter().copied()), k)
+        });
     let pair_diffs = control_pair_diffs(&null4);
     let l = build_l6x10(&pair_diffs);
     let rho = SVector::from(rho_ctrlpts(&cw));
@@ -191,6 +187,99 @@ pub fn solve_epnp(
         num_iterations: None,
         converged: Some(true),
     })
+}
+
+/// Lift a basis of control-point depths through four calibrated projection rays.
+///
+/// With A the square barycentric weight matrix and x, y the normalized image
+/// coordinates, control-point depths z give horizontal coordinates
+/// A⁻¹ diag(x) A z and vertical coordinates A⁻¹ diag(y) A z. Use equal depth
+/// first, then independent changes to the last three control depths. This
+/// fixes the directions used by the beta approximations in the control frame.
+fn four_point_basis(
+    world: &[Vec3AF32; 4],
+    image: &[Vec2F32; 4],
+    k: &Mat3AF32,
+    weights: impl Fn(Vec3AF32) -> [f32; 4],
+) -> Option<SMatrix<f32, 12, 4>> {
+    // A flat sample cannot encode four independent depths. Use the existing
+    // eigensolve when the tetrahedron is too thin for inversion.
+    const MIN_RELATIVE_VOLUME: f32 = 1e-4;
+    const MIN_RELATIVE_ALPHA_DET: f64 = 1e-6;
+    let edges = [
+        world[1] - world[0],
+        world[2] - world[0],
+        world[3] - world[0],
+    ];
+    let scale = CP_PAIRS
+        .iter()
+        .map(|&(i, j)| {
+            let edge = world[i] - world[j];
+            edge.dot(edge)
+        })
+        .fold(0.0, f32::max)
+        .sqrt();
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let [a, b, c] = edges.map(|edge| edge / scale);
+    let volume = a.dot(b.cross(c)).abs();
+    if !volume.is_finite() || volume <= MIN_RELATIVE_VOLUME {
+        return None;
+    }
+
+    let fx = f64::from(k.x_axis().x);
+    let fy = f64::from(k.y_axis().y);
+    if fx == 0.0 || fy == 0.0 {
+        return None;
+    }
+    let cx = f64::from(k.z_axis().x);
+    let cy = f64::from(k.z_axis().y);
+    let alphas = world.map(weights);
+    let a = SMatrix::<f64, 4, 4>::from_fn(|r, c| f64::from(alphas[r][c]));
+    let lu = a.lu();
+    // At very small scales the control frame can come from a pseudoinverse.
+    // Check the resulting weights before treating them as a change of basis.
+    let determinant = lu.determinant().abs();
+    if !determinant.is_finite() || determinant <= MIN_RELATIVE_ALPHA_DET * a.norm_squared().powi(2)
+    {
+        return None;
+    }
+    let mut depths = SMatrix::<f64, 4, 4>::identity();
+    depths.column_mut(0).fill(1.0);
+    let sample_depths = a * depths;
+    let x = lu.solve(&SMatrix::<f64, 4, 4>::from_fn(|r, c| {
+        sample_depths[(r, c)] * (f64::from(image[r].x) - cx) / fx
+    }))?;
+    let y = lu.solve(&SMatrix::<f64, 4, 4>::from_fn(|r, c| {
+        sample_depths[(r, c)] * (f64::from(image[r].y) - cy) / fy
+    }))?;
+    let basis = SMatrix::<f64, 12, 4>::from_fn(|r, c| {
+        [x[(r / 3, c)], y[(r / 3, c)], depths[(r / 3, c)]][r % 3]
+    });
+    basis.iter().all(|v| v.is_finite()).then(|| {
+        SMatrix::from_columns(&core::array::from_fn::<_, 4, _>(|c| {
+            basis.column(c).normalize()
+        }))
+        .cast()
+    })
+}
+
+/// Recover the four eigenvectors with the smallest absolute eigenvalues.
+fn eigenbasis(
+    correspondences: impl Iterator<Item = ([f32; 4], Vec2F32)>,
+    k: &Mat3AF32,
+) -> SMatrix<f32, 12, 4> {
+    let eig = normal_matrix(correspondences, k).symmetric_eigen();
+    let mut order: [usize; 12] = core::array::from_fn(|i| i);
+    // Keep the original index order when absolute eigenvalues compare equal.
+    order.sort_unstable_by(|&a, &b| {
+        eig.eigenvalues[a]
+            .abs()
+            .total_cmp(&eig.eigenvalues[b].abs())
+            .then(a.cmp(&b))
+    });
+    SMatrix::from_fn(|r, c| eig.eigenvectors[(r, order[c])] as f32)
 }
 
 /// Reconstruct the four camera-frame control points from the null-space basis.
@@ -706,6 +795,60 @@ mod solve_epnp_tests {
             assert!((result.rvec - rvec).length() < 1e-3, "{n} points");
         }
         Ok(())
+    }
+
+    #[test]
+    fn epnp_four_point_pose_from_ray_depths() -> Result<(), PnPError> {
+        let k = Mat3AF32::from_cols_array(&[800.0, 0.0, 0.0, 0.0, 780.0, 0.0, 640.0, 480.0, 1.0]);
+        let rvec = Vec3AF32::new(0.26, -0.21, 0.1);
+        let r = SO3F32::exp(rvec).matrix();
+        let t = Vec3AF32::new(0.02, -0.01, 6.0);
+        let world = [
+            Vec3AF32::new(-0.35950935, -0.30840933, -0.9685267),
+            Vec3AF32::new(-0.0016657114, 0.2856747, 0.93842316),
+            Vec3AF32::new(0.097358465, 0.98594785, -0.2259407),
+            Vec3AF32::new(0.94938755, 0.8352573, -0.062097788),
+        ];
+        let image = world.map(|p| {
+            let pc = r * p + t;
+            Vec2F32::new(800.0 * pc.x / pc.z + 640.0, 780.0 * pc.y / pc.z + 480.0)
+        });
+        let params = EPnPParams::default();
+        let result = solve_epnp(&world, &image, &k, None, &params)?;
+        assert!(result.reproj_rmse.is_some_and(|rmse| rmse < 0.01));
+        assert!((result.translation - t).length() < 0.001);
+        assert!((result.rvec - rvec).length() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    fn four_point_depth_basis_skips_flat_samples_at_different_scales_and_orders() {
+        let k = Mat3AF32::from_cols_array(&[800.0, 0.0, 0.0, 0.0, 780.0, 0.0, 640.0, 480.0, 1.0]);
+        let image = [
+            Vec2F32::new(600.0, 450.0),
+            Vec2F32::new(680.0, 460.0),
+            Vec2F32::new(630.0, 520.0),
+            Vec2F32::new(675.0, 540.0),
+        ];
+        let r = SO3F32::exp(Vec3AF32::new(0.26, -0.21, 0.1)).matrix();
+        for scale in [0.01, 1000.0] {
+            for height in [0.0, 1e-6, 2e-4] {
+                let world = [
+                    Vec3AF32::ZERO,
+                    Vec3AF32::new(1.0, 0.0, 0.0),
+                    Vec3AF32::new(0.0, 1.0, 0.0),
+                    Vec3AF32::new(0.9, 0.8, height),
+                ]
+                .map(|p| r * (p * scale));
+                for order in [[0, 1, 2, 3], [1, 0, 2, 3]] {
+                    let world = order.map(|idx| world[idx]);
+                    let image = order.map(|idx| image[idx]);
+                    let cw = select_control_points(&world);
+                    let weights = barycentric_weights(&cw, NumericTol::default().eps);
+                    assert!(four_point_basis(&world, &image, &k, weights).is_none());
+                }
+            }
+        }
     }
 
     #[test]
