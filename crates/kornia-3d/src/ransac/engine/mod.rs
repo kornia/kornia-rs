@@ -326,7 +326,12 @@ pub(crate) trait LocalOptimizer<P: Problem, Sc: Scorer<P>, T, R> {
 /// Raw and polished models are ranked apart ([`Schedule::TRACKS_RAW_BEST`]):
 /// a raw candidate that beats the best raw score so far becomes the seed,
 /// and `lo` polishes the draw's last seed once, after every candidate of the
-/// draw is scored and before the termination policy sees the draw. The
+/// draw is scored and before the termination policy sees the draw. A seed is
+/// polished only if its support exceeds that of every seed polished before
+/// (Lebeda et al., "Fixing the Locally Optimized RANSAC", BMVC 2012, Alg. 1:
+/// a new maximum of support): a raw best that only wins a residual tie-break
+/// would rerun LO from the same inliers, which on an easy scene happens on
+/// nearly every draw after `start`. The
 /// polished models compete with the polished incumbent, so the adaptive cap
 /// tightens with the polished support, while a later raw candidate only has
 /// to beat the earlier raw ones to be polished in turn (adapted from
@@ -344,6 +349,8 @@ pub(crate) struct LoOnNewBest<L, M, O, S> {
     start: usize,
     /// The latest raw best not yet polished.
     seed: Option<Seed<M, O>>,
+    /// Largest support of a seed polished so far.
+    polished_support: usize,
     /// Spare mask buffer, so seeds do not allocate per raw best.
     spare: Vec<bool>,
 }
@@ -357,6 +364,7 @@ impl<L, M, O, S> LoOnNewBest<L, M, O, S> {
             inner,
             start,
             seed: None,
+            polished_support: 0,
             spare: Vec::new(),
         }
     }
@@ -373,6 +381,7 @@ impl<L, M, O, S> LoOnNewBest<L, M, O, S> {
         L: LocalOptimizer<P, Sc, T, R>,
     {
         if let Some(seed) = self.seed.take() {
+            self.polished_support = seed.score.support;
             self.lo.optimize(stage, &seed);
             self.spare = seed.mask;
         }
@@ -390,6 +399,12 @@ where
 
     #[inline]
     fn on_raw_best(&mut self, model: &P::Model, score: &Score<Sc::Objective>, mask: &[bool]) {
+        // A waiting seed is always replaced by the better raw model; a new
+        // seed needs more support than the last polished one.
+        if self.seed.is_none() && score.support <= self.polished_support {
+            self.inner.on_raw_best(model, score, mask);
+            return;
+        }
         let mut buf = match self.seed.take() {
             Some(old) => old.mask,
             None => std::mem::take(&mut self.spare),
@@ -1234,6 +1249,93 @@ mod tests {
         raw_best_draws.dedup();
         assert!(raw_best_draws.len() > 1, "the run needs several raw bests");
         assert_eq!(lo.calls, raw_best_draws);
+    }
+
+    /// [`Count`] with the summed absolute residual of the inliers as the
+    /// tie-break.
+    struct CountThenSum;
+
+    impl Scorer<Values> for CountThenSum {
+        type Objective = CountThenResidual;
+
+        fn score_full(
+            &mut self,
+            problem: &Values,
+            model: &f64,
+            ws: &mut Workspace,
+        ) -> Score<CountThenResidual> {
+            let (mut count, mut residual) = (0, 0.0);
+            for (keep, &x) in ws.mask.iter_mut().zip(&problem.values) {
+                *keep = (x - model).abs() < 0.5;
+                count += *keep as usize;
+                residual += if *keep { (x - model).abs() } else { 0.0 };
+            }
+            Score {
+                objective: CountThenResidual { count, residual },
+                support: count,
+            }
+        }
+    }
+
+    /// Records the draw of every polish and offers nothing.
+    #[derive(Default)]
+    struct LogDraws(Vec<usize>);
+
+    impl<R> LocalOptimizer<Values, CountThenSum, Budget, R> for LogDraws {
+        fn optimize(
+            &mut self,
+            stage: &mut StageContext<'_, Values, CountThenSum, Budget, R>,
+            _seed: &Seed<f64, CountThenResidual>,
+        ) {
+            self.0.push(stage.draws);
+        }
+    }
+
+    #[test]
+    fn lo_skips_a_raw_best_that_only_wins_the_residual_tie_break() {
+        // 0.0, 0.1 and 0.2 each explain all three of the first values; 0.1
+        // has the smallest residual sum, so it can be a raw best after
+        // another of them without more support. 5.0 alone has support 1.
+        let mut problem = Values::new(vec![0.0, 0.1, 0.2, 5.0]);
+        let mut parts = Components {
+            sampler: UniformDraw,
+            verifier: NoVerifier,
+            scorer: CountThenSum,
+            schedule: LoOnNewBest::new(LogDraws::default(), NoSchedule, 1),
+            termination: Budget {
+                max: 40,
+                ..Default::default()
+            },
+        };
+        let mut best = Incumbent::new(vec![false; 4]);
+        let mut ws = Workspace::new(vec![false; 4]);
+        run(
+            &mut problem,
+            &mut parts,
+            &mut best,
+            &mut ws,
+            &mut StdRng::seed_from_u64(3),
+        );
+        assert_eq!(best.model, Some(0.1));
+        let supports: Vec<usize> = parts.termination.new_bests.iter().map(|b| b.0).collect();
+        let first_full =
+            parts.termination.new_bests[supports.iter().position(|&s| s == 3).unwrap()].1;
+        assert!(
+            parts
+                .termination
+                .new_bests
+                .iter()
+                .filter(|b| b.0 == 3)
+                .count()
+                > 1,
+            "the run needs a tie-break raw best: {:?}",
+            parts.termination.new_bests
+        );
+        // One polish per support increase: never again after the first
+        // three-inlier model.
+        let LoOnNewBest { lo, .. } = parts.schedule;
+        assert_eq!(lo.0.last(), Some(&first_full), "{:?}", lo.0);
+        assert!(lo.0.len() <= 2, "{:?}", lo.0);
     }
 
     #[test]
