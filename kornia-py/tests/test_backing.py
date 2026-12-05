@@ -154,6 +154,7 @@ def test_from_numpy_strided_single_gather_bypasses_ascontiguousarray(monkeypatch
 
     aligned_cases = [
         (gray.T, np.ascontiguousarray(gray.T).reshape(12, 8, 1)),
+        (gray[:, ::2], np.ascontiguousarray(gray[:, ::2]).reshape(8, 6, 1)),
         (gray[:, ::-1], np.ascontiguousarray(gray[:, ::-1]).reshape(8, 12, 1)),
         (c2[:, ::2, :], np.ascontiguousarray(c2[:, ::2, :])),
         (rgb[:, :, ::-1], np.ascontiguousarray(rgb[:, :, ::-1])),
@@ -191,6 +192,10 @@ def test_from_numpy_strided_single_gather_bypasses_ascontiguousarray(monkeypatch
         "c1_row_flip",
         "c1_row_broadcast",
         "c1_col_slice",
+        "c1_col_slice_odd",
+        "c1_col_slice_w1",
+        "c1_col_slice_row_flip",
+        "c1_col_slice_row_broadcast",
         "c1_col_flip",
         "c1_transpose",
         "c1_rgb_ch0",
@@ -217,6 +222,8 @@ def test_from_numpy_gather_branches_wider_dtypes(dtype, branch_case):
         return (np.arange(n, dtype=np.int64) % mod).astype(dtype).reshape(shape)
 
     gray = make_arr((8, 12))
+    gray_odd = make_arr((5, 7))
+    gray_w2 = make_arr((4, 2))
     c2 = make_arr((8, 12, 2))
     rgb = make_arr((8, 12, 3))
     rgba = make_arr((8, 12, 4))
@@ -230,6 +237,10 @@ def test_from_numpy_gather_branches_wider_dtypes(dtype, branch_case):
         "c1_row_flip": (gray[::-1, :], (8, 12, 1)),
         "c1_row_broadcast": (np.broadcast_to(gray[:1, :], (8, 12)), (8, 12, 1)),
         "c1_col_slice": (gray[:, ::2], (8, 6, 1)),
+        "c1_col_slice_odd": (gray_odd[:, ::2], (5, 4, 1)),
+        "c1_col_slice_w1": (gray_w2[:, ::2], (4, 1, 1)),
+        "c1_col_slice_row_flip": (gray_odd[::-1, ::2], (5, 4, 1)),
+        "c1_col_slice_row_broadcast": (np.broadcast_to(gray_odd[:1, ::2], (5, 4)), (5, 4, 1)),
         "c1_col_flip": (gray[:, ::-1], (8, 12, 1)),
         "c1_transpose": (gray.T, (12, 8, 1)),
         "c1_rgb_ch0": (rgb[:, :, :1], (8, 12, 1)),

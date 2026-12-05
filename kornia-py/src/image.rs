@@ -1385,6 +1385,33 @@ impl PyImageApi {
             // keep all `(y < h, x < w, ch < c)` reads in-bounds and `T`-aligned inside numpy's
             // live buffer while the caller guarantees no concurrent writes (`gil_used = false`).
             match c {
+                1 if elem_stride_1 == 2 => {
+                    // Constant stride-2 single-channel gather (e.g. `gray[:, ::2]`): exposing the
+                    // compile-time pair step lets LLVM vectorize de-interleave on x86_64 SSE2 and
+                    // arm64 NEON while stopping before the final pixel so odd-width sources never
+                    // read past the last in-bounds element.
+                    for (y, dst_row) in dst.chunks_exact_mut(w).enumerate() {
+                        // SAFETY: `b` is non-empty (`y < h`, `w >= 1`), `elem_stride_1 == 2`, and
+                        // `elems_aligned` keeps `[row_src ..= row_src + 2 * (w - 1)]` in-bounds
+                        // and `T`-aligned inside numpy's live buffer with no concurrent writes
+                        // (`gil_used = false`). Viewing `w - 1` `[MaybeUninit<T>; 2]` pairs spans
+                        // `[0 .. 2 * (w - 1))` without reading past the final pixel or assuming
+                        // skipped odd elements are initialised.
+                        unsafe {
+                            let row_src = src_base.offset(y as isize * elem_stride_0);
+                            if w > 1 {
+                                let src_pairs = std::slice::from_raw_parts(
+                                    row_src as *const [std::mem::MaybeUninit<T>; 2],
+                                    w - 1,
+                                );
+                                for (dst_elem, pair) in dst_row[..w - 1].iter_mut().zip(src_pairs) {
+                                    *dst_elem = pair[0];
+                                }
+                            }
+                            dst_row[w - 1].write(*row_src.add(2 * (w - 1)));
+                        }
+                    }
+                }
                 1 => {
                     // SAFETY: `c == 1`; bounds, alignment, and no-concurrent-write preconditions hold (above).
                     unsafe {
