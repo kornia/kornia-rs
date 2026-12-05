@@ -9,7 +9,7 @@
 
 use super::local_optimization::{degensac_recover_fundamental, lo_plus_fundamental};
 use super::{RansacParams, RansacResult, TwoViewError};
-use crate::pose::essential_5pt::essential_5pt_into;
+use crate::pose::essential_5pt::{essential_5pt_into, MAX_ESSENTIAL_5PT_CANDIDATES};
 use crate::pose::fundamental::fundamental_8point;
 use crate::pose::fundamental_7pt::fundamental_7point_oriented_into;
 use crate::pose::{homography_4pt2d, homography_dlt};
@@ -582,9 +582,6 @@ pub fn ransac_essential_5pt_normalized(
         &mut rng,
     )
 }
-
-/// Capacity reserved for up to ten algebraic roots of one 5-point sample.
-const MAX_ESSENTIAL_5PT_CANDIDATES: usize = 10;
 
 /// Coordinate-space adapter shared by pixel-space and normalized 5-point
 /// essential RANSAC so minimal sampling, buffer reuse, and Sampson scoring live

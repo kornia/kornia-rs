@@ -9,9 +9,9 @@
 //! and only 5–6 points are given, the PCA-derived control points placed at
 //! `centroid + sqrt(λᵢ)·axisᵢ` project close together, the 12-column design
 //! matrix M approaches rank-deficiency and the null-space extraction in `MᵀM`'s
-//! eigendecomposition becomes poorly conditioned. Plain EPnP can then miss the
-//! noise-free pose by up to about 10 px reprojection RMSE; with 20 or more points
-//! this is rare. Larger errors at milder ratios (e.g. 1 m at 5 m) came from pairing
+//! eigendecomposition becomes poorly conditioned. Plain EPnP can still miss the
+//! pose, especially with very few points. Larger errors at milder ratios
+//! (e.g. 1 m at 5 m) came from pairing
 //! the null-space vectors with the wrong betas (kornia-rs#1181), now fixed; the
 //! `epnp_long_range_scene_is_exact` test pins that scene.
 //!
@@ -35,17 +35,17 @@
 //! control points when the reference points' moment matrix has one very small eigenvalue) is
 //! absent here, but it is equally absent from OpenCV and COLMAP.
 //!
-//! The real divergence is precision: OpenCV and COLMAP run EPnP in `f64` throughout, this module
-//! in `f32`. Forming `MᵀM` squares the condition number, and the paper puts the four smallest
-//! eigenvalues of exactly that matrix on top of each other in this regime — so f32 is the first
-//! hypothesis to test before concluding the algorithm is at fault.
+//! OpenCV and COLMAP run EPnP entirely in `f64`. Here the design coefficients
+//! and pose fit use `f32`, but accumulation and eigendecomposition of `MᵀM`
+//! use `f64`: the normal matrix squares the condition number, and rounding
+//! its entries to `f32` can obscure the smallest eigenvalues.
 //! Workarounds for callers stuck in this regime: (1) feed EPnP through
 //! `LMRefineParams` (already supported via `EPnPParams::refine_lm`) which
 //! polishes any pose to sub-pixel given enough iterations; (2) prefer
 //! P3P-RANSAC when N ≥ 4 — its minimal solver doesn't rely on
 //! control-point conditioning.
 
-use super::ops::{compute_centroid, gauss_newton, intrinsics_as_vectors};
+use super::ops::{compute_centroid, intrinsics_as_vectors};
 use super::refine::{refine_pose_lm, LMRefineParams};
 use super::{NumericTol, PnPError, PnPResult, PnPSolver};
 use kornia_algebra::linalg::rigid::umeyama;
@@ -55,7 +55,7 @@ use kornia_imgproc::calibration::{
     distortion::{distort_point_polynomial, PolynomialDistortion},
     CameraIntrinsic,
 };
-use nalgebra::{DMatrix, DVector, Vector4};
+use nalgebra::{linalg::SVD, SMatrix, SVector, Vector4};
 
 /// Marker type representing the Efficient PnP algorithm.
 pub struct EPnP;
@@ -121,69 +121,47 @@ pub fn solve_epnp(
 
     let cw = select_control_points(points_world);
 
-    let alphas = compute_barycentric(points_world, &cw, params.tol.eps);
+    let weights = barycentric_weights(&cw, params.tol.eps);
+    let alpha0 = weights(points_world[0]);
+    let alphas = core::iter::once(alpha0).chain(points_world[1..].iter().copied().map(weights));
 
-    // Build the 2N×12 design matrix M
-    let m_rows = build_m(&alphas, points_image, k)?;
-
-    let m_flat: Vec<f32> = m_rows.iter().flat_map(|row| row.iter()).cloned().collect();
-    let m_mat = DMatrix::<f32>::from_row_slice(2 * n, 12, &m_flat);
-
-    // Null-space of M via eigen decomposition of MtM (12×12)
-    // TODO: mtm is always symmetric; look into more efficient multiplication for this case.
-    let mtm = m_mat.transpose() * &m_mat; // 12×12
-    let eig = mtm.symmetric_eigen();
-
-    let eigenvalues = eig.eigenvalues;
-    let eigenvectors = eig.eigenvectors;
-
-    let mut value_index_pairs: Vec<(f32, usize)> = eigenvalues
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(index, value)| (value.abs(), index))
-        .collect();
-
-    value_index_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Feed the accumulated lower triangle of MᵀM straight into the eigensolver.
+    let eig = normal_matrix(alphas.zip(points_image.iter().copied()), k).symmetric_eigen();
+    let mut order: [usize; 12] = core::array::from_fn(|i| i);
+    // Keep the original index order when absolute eigenvalues compare equal.
+    order.sort_unstable_by(|&a, &b| {
+        eig.eigenvalues[a]
+            .abs()
+            .total_cmp(&eig.eigenvalues[b].abs())
+            .then(a.cmp(&b))
+    });
 
     // Smallest eigenvalue first: column i goes with beta[i] everywhere below (as in OpenCV).
-    let null4 = DMatrix::from_columns(&[
-        eigenvectors.column(value_index_pairs[0].1),
-        eigenvectors.column(value_index_pairs[1].1),
-        eigenvectors.column(value_index_pairs[2].1),
-        eigenvectors.column(value_index_pairs[3].1),
-    ]);
-
-    // Build helper matrices for beta initialisation
-    let l = build_l6x10(&null4);
-    let rho = rho_ctrlpts(&cw);
-
-    // Convert L and rho to nalgebra types once.
-    let rho_vec = DVector::<f32>::from_column_slice(&rho);
-
-    let mut betas: Vec<[f32; 4]> = Vec::new();
-
-    betas.extend(
-        [
-            estimate_beta([0, 1, 3, 6], &l, &rho_vec, params.tol.svd),
-            estimate_beta([0, 1, 2], &l, &rho_vec, params.tol.svd),
-            estimate_beta([0, 1, 2, 3, 4], &l, &rho_vec, params.tol.svd),
-        ]
-        .into_iter()
-        .flatten(),
-    );
-
-    let betas_refined: Vec<[f32; 4]> = betas
-        .iter()
-        .map(|&b| gauss_newton(b, &null4, &rho))
-        .collect();
+    let null4 = SMatrix::<f32, 12, 4>::from_fn(|r, c| eig.eigenvectors[(r, order[c])] as f32);
+    let pair_diffs = control_pair_diffs(&null4);
+    let l = build_l6x10(&pair_diffs);
+    let rho = SVector::from(rho_ctrlpts(&cw));
+    let tol = params.tol.svd;
+    // A least-squares solve does not need the singular values sorted.
+    let guesses = [
+        betas_from_solution(
+            SVD::new_unordered(l_submatrix(&l, [0, 1, 3, 6]), true, true).solve(&rho, tol),
+        ),
+        betas_from_solution(
+            SVD::new_unordered(l_submatrix(&l, [0, 1, 2]), true, true).solve(&rho, tol),
+        ),
+        betas_from_solution(
+            SVD::new_unordered(l_submatrix(&l, [0, 1, 2, 3, 4]), true, true).solve(&rho, tol),
+        ),
+    ];
 
     let mut best_err = f32::INFINITY;
     let mut best_r = Mat3AF32::IDENTITY;
     let mut best_t = Vec3AF32::ZERO;
 
-    for bet in &betas_refined {
-        let (r_c, t_c) = pose_from_betas(bet, &null4, &cw, &alphas)?;
+    for guess in guesses.into_iter().flatten() {
+        let bet = gauss_newton(guess, &null4, &pair_diffs, &rho);
+        let (r_c, t_c) = pose_from_betas(&bet, &null4, &cw, alpha0)?;
         let err = rmse_px(points_world, points_image, &r_c, &t_c, k, distortion)?;
         if err < best_err {
             best_err = err;
@@ -191,8 +169,6 @@ pub fn solve_epnp(
             best_t = t_c;
         }
     }
-
-    let rvec = SO3F32::from_matrix(&best_r).log();
 
     // Optionally refine pose using LM optimization
     if let Some(ref lm_params) = params.refine_lm {
@@ -210,32 +186,30 @@ pub fn solve_epnp(
     Ok(PnPResult {
         rotation: best_r,
         translation: best_t,
-        rvec,
+        rvec: SO3F32::from_matrix(&best_r).log(),
         reproj_rmse: Some(best_err),
         num_iterations: None,
         converged: Some(true),
     })
 }
 
+/// Reconstruct the four camera-frame control points from the null-space basis.
+fn camera_control_points(null4: &SMatrix<f32, 12, 4>, betas: &Vector4<f32>) -> [Vec3AF32; 4] {
+    let cc = null4 * betas;
+    core::array::from_fn(|i| Vec3AF32::new(cc[3 * i], cc[3 * i + 1], cc[3 * i + 2]))
+}
+
 /// Compute pose (R, t) from a set of betas using the null-space vectors.
 fn pose_from_betas(
     betas: &[f32; 4],
-    null4: &DMatrix<f32>, // 12×4 matrix (V)
-    cw: &[Vec3AF32; 4],   // control points in world frame
-    alphas: &[[f32; 4]],  // barycentric coordinates for each world point
+    null4: &SMatrix<f32, 12, 4>,
+    cw: &[Vec3AF32; 4],
+    alpha0: [f32; 4],
 ) -> Result<(Mat3AF32, Vec3AF32), PnPError> {
-    let beta_vec = Vector4::from_column_slice(betas);
-    let cc_flat = null4 * beta_vec; // 12×1 vector
-
-    let mut cc: [Vec3AF32; 4] = [Vec3AF32::ZERO; 4];
-    for i in 0..4 {
-        cc[i] = Vec3AF32::new(cc_flat[3 * i], cc_flat[3 * i + 1], cc_flat[3 * i + 2]);
-    }
-
-    let a0 = alphas[0];
+    let mut cc = camera_control_points(null4, &Vector4::from(*betas));
     let mut pc0_vec = Vec3AF32::ZERO;
     for j in 0..4 {
-        pc0_vec += cc[j] * a0[j];
+        pc0_vec += cc[j] * alpha0[j];
     }
 
     if pc0_vec.z < 0.0 {
@@ -332,7 +306,7 @@ fn select_control_points(points_world: &[Vec3AF32]) -> [Vec3AF32; 4] {
     let v_x = v.x_axis();
     let v_y = v.y_axis();
     let v_z = v.z_axis();
-    let mut axes_sig: Vec<(f32, Vec3AF32)> = vec![
+    let mut axes_sig = [
         (s_diag[0].sqrt(), Vec3AF32::new(v_x.x, v_x.y, v_x.z)),
         (s_diag[1].sqrt(), Vec3AF32::new(v_y.x, v_y.y, v_y.z)),
         (s_diag[2].sqrt(), Vec3AF32::new(v_z.x, v_z.y, v_z.z)),
@@ -350,19 +324,8 @@ fn select_control_points(points_world: &[Vec3AF32]) -> [Vec3AF32; 4] {
     cw
 }
 
-/// Compute barycentric coordinates of world-space points with respect to the
-/// 4 control points returned by `select_control_points`.
-///
-/// # Arguments
-/// - `points_world`: World points, shape `(N, 3)`.
-/// - `cw`: Control points, shape `(4, 3)`.
-/// - `eps`: Degeneracy threshold for the control-point tetrahedron. If `det(B) < eps`,
-///   a Moore–Penrose pseudo-inverse is used instead of the exact inverse.
-///
-/// # Returns
-/// `Vec<[f32; 4]>` of length `N`. For each point, the weights `[a0, a1, a2, a3]` satisfy
-/// `a0 + a1 + a2 + a3 = 1` and `pw_i = sum_j(a_j * Cw_j)`.
-fn compute_barycentric(points_world: &[Vec3AF32], cw: &[Vec3AF32; 4], eps: f32) -> Vec<[f32; 4]> {
+/// Prepare the mapping from world points to barycentric weights.
+fn barycentric_weights(cw: &[Vec3AF32; 4], eps: f32) -> impl Fn(Vec3AF32) -> [f32; 4] + use<> {
     // Build B = [C1 - C0, C2 - C0, C3 - C0].
     // Keep the linear algebra here on Mat3F32 for simplicity (svd3 and friends are Mat3F32-based).
     let c0 = Vec3F32::new(cw[0].x, cw[0].y, cw[0].z);
@@ -407,179 +370,121 @@ fn compute_barycentric(points_world: &[Vec3AF32], cw: &[Vec3AF32; 4], eps: f32) 
         v_mat * sigma_inv * u.transpose()
     };
 
-    // Compute barycentric coordinates.
-    points_world
-        .iter()
-        .map(|&p| {
-            let diff = Vec3F32::new(p.x - c0.x, p.y - c0.y, p.z - c0.z);
-            let lamb = b_inv * diff;
-            [1.0 - (lamb.x + lamb.y + lamb.z), lamb.x, lamb.y, lamb.z]
-        })
-        .collect()
+    move |p| {
+        let diff = Vec3F32::new(p.x - c0.x, p.y - c0.y, p.z - c0.z);
+        let lamb = b_inv * diff;
+        [1.0 - (lamb.x + lamb.y + lamb.z), lamb.x, lamb.y, lamb.z]
+    }
 }
 
-/// Construct the 2N x 12 design matrix `M` used by EPnP.
-///
-/// # Arguments
-/// - `alphas`: Barycentric coordinates for each world point, produced by [`compute_barycentric`]; shape `(N, 4)`.
-/// - `points_image`: Pixel coordinates for each correspondence; shape `(N, 2)`.
-/// - `k`: Camera intrinsics 3 x 3 matrix.
-///
-/// # Returns
-/// `Result<Vec<[f32; 12]>, PnPError>`: a vector of length `2*N` where each element is the 12-vector
-/// corresponding to a row of `M` (two rows per correspondence). Returns an error if the input slices differ in length.
-fn build_m(
-    alphas: &[[f32; 4]],
-    points_image: &[Vec2F32],
+/// Accumulate the lower triangle of MᵀM without storing EPnP's 2N × 12 design matrix.
+fn normal_matrix(
+    correspondences: impl Iterator<Item = ([f32; 4], Vec2F32)>,
     k: &Mat3AF32,
-) -> Result<Vec<[f32; 12]>, PnPError> {
-    if alphas.len() != points_image.len() {
-        return Err(PnPError::MismatchedArrayLengths {
-            left_name: "barycentric alphas",
-            left_len: alphas.len(),
-            right_name: "image points",
-            right_len: points_image.len(),
-        });
-    }
-    let n = alphas.len();
-
+) -> SMatrix<f64, 12, 12> {
+    // Each projection equation has eight nonzero entries. The x and y
+    // equations share the depth columns but never touch each other's axes.
+    const X_COLS: [usize; 8] = [0, 2, 3, 5, 6, 8, 9, 11];
+    const Y_COLS: [usize; 8] = [1, 2, 4, 5, 7, 8, 10, 11];
     let fu = k.x_axis().x;
     let fv = k.y_axis().y;
     let uc = k.z_axis().x;
     let vc = k.z_axis().y;
-
-    // Pre-allocate 2N rows of zeros.
-    let mut m = vec![[0.0f32; 12]; 2 * n];
-
-    for (i, (a, &points_image_i)) in alphas.iter().zip(points_image.iter()).enumerate() {
-        let u = points_image_i.x;
-        let v = points_image_i.y;
-
-        let row_x = 2 * i;
-        let row_y = row_x + 1;
-
-        for (j, &alpha) in a.iter().enumerate() {
-            let base = 3 * j;
-            m[row_x][base] = alpha * fu;
-            m[row_x][base + 2] = alpha * (uc - u);
-            m[row_y][base + 1] = alpha * fv;
-            m[row_y][base + 2] = alpha * (vc - v);
+    let mut mtm = SMatrix::zeros();
+    for (alpha, uv) in correspondences {
+        let du = uc - uv.x;
+        let dv = vc - uv.y;
+        let mut x = [0.0; 8];
+        let mut y = [0.0; 8];
+        for (i, a) in alpha.into_iter().enumerate() {
+            x[2 * i] = a * fu;
+            x[2 * i + 1] = a * du;
+            y[2 * i] = a * fv;
+            y[2 * i + 1] = a * dv;
+        }
+        for j in 0..8 {
+            for i in j..8 {
+                mtm[(X_COLS[i], X_COLS[j])] += f64::from(x[i]) * f64::from(x[j]);
+                mtm[(Y_COLS[i], Y_COLS[j])] += f64::from(y[i]) * f64::from(y[j]);
+            }
         }
     }
-
-    Ok(m)
+    mtm
 }
 
-/// Build the 6×10 matrix **L** used in EPnP from the 4-dimensional null-space matrix `V` (shape 12×4).
-fn build_l6x10(null4: &DMatrix<f32>) -> [[f32; 10]; 6] {
-    // Columns in the stored order, so d[k] goes with beta[k].
-    let mut l = [[0.0f32; 10]; 6];
-
-    let c0 = null4.column(0);
-    let c1 = null4.column(1);
-    let c2 = null4.column(2);
-    let c3 = null4.column(3);
-
-    let cols: [&[f32]; 4] = [c0.as_slice(), c1.as_slice(), c2.as_slice(), c3.as_slice()];
-
-    for (j, &(a, b)) in CP_PAIRS.iter().enumerate() {
-        let mut d = [[0.0; 3]; 4];
-
-        for (k, col) in cols.iter().enumerate() {
-            let base_a = 3 * a;
-            let base_b = 3 * b;
-            d[k][0] = col[base_a] - col[base_b];
-            d[k][1] = col[base_a + 1] - col[base_b + 1];
-            d[k][2] = col[base_a + 2] - col[base_b + 2];
-        }
-
-        #[inline(always)]
-        fn dot(a: &[f32; 3], b: &[f32; 3]) -> f32 {
-            a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-        }
-
-        l[j] = [
-            dot(&d[0], &d[0]),
-            2.0 * dot(&d[0], &d[1]),
-            dot(&d[1], &d[1]),
-            2.0 * dot(&d[0], &d[2]),
-            2.0 * dot(&d[1], &d[2]),
-            dot(&d[2], &d[2]),
-            2.0 * dot(&d[0], &d[3]),
-            2.0 * dot(&d[1], &d[3]),
-            2.0 * dot(&d[2], &d[3]),
-            dot(&d[3], &d[3]),
-        ];
-    }
-    l
+/// Differences of the four null-space vectors' control points for each pair.
+fn control_pair_diffs(null4: &SMatrix<f32, 12, 4>) -> [[Vec3AF32; 4]; 6] {
+    CP_PAIRS.map(|(i, j)| {
+        core::array::from_fn(|k| {
+            let col = null4.column(k);
+            Vec3AF32::new(
+                col[3 * i] - col[3 * j],
+                col[3 * i + 1] - col[3 * j + 1],
+                col[3 * i + 2] - col[3 * j + 2],
+            )
+        })
+    })
 }
 
-/// Extracts a 6×k `DMatrix` by picking the specified columns from the 6×10 `L` matrix.
-fn l_submatrix(l: &[[f32; 10]; 6], cols: &[usize]) -> DMatrix<f32> {
-    let data: Vec<f32> = cols
-        .iter()
-        .flat_map(|&c| (0..6).map(move |r| l[r][c]))
-        .collect();
-    DMatrix::<f32>::from_column_slice(6, cols.len(), &data)
+/// Build EPnP's 6×10 distance-constraint matrix from the null-space
+/// differences of each control-point pair.
+fn build_l6x10(pair_diffs: &[[Vec3AF32; 4]; 6]) -> [[f32; 10]; 6] {
+    pair_diffs.map(|[a, b, c, d]| {
+        [
+            a.dot(a),
+            2.0 * a.dot(b),
+            b.dot(b),
+            2.0 * a.dot(c),
+            2.0 * b.dot(c),
+            c.dot(c),
+            2.0 * a.dot(d),
+            2.0 * b.dot(d),
+            2.0 * c.dot(d),
+            d.dot(d),
+        ]
+    })
 }
 
-/// Solve for a beta vector given a column subset of the 6×10 L matrix.
-/// Returns `None` if the least-squares solve fails.
-fn estimate_beta<const K: usize>(
-    cols: [usize; K],
-    l: &[[f32; 10]; 6],
-    rho: &DVector<f32>,
-    tol_svd: f32,
-) -> Option<[f32; 4]> {
-    let l_sub = l_submatrix(l, &cols);
-    let sol = l_sub.svd(true, true).solve(rho, tol_svd).ok()?;
-    let x = sol.column(0);
+/// Pick the columns of the distance system for one beta approximation.
+fn l_submatrix<const K: usize>(l: &[[f32; 10]; 6], cols: [usize; K]) -> SMatrix<f32, 6, K> {
+    SMatrix::from_fn(|r, c| l[r][cols[c]])
+}
 
+/// Decode the beta approximation from its least-squares solution.
+fn betas_from_solution<const K: usize>(sol: Result<SVector<f32, K>, &str>) -> Option<[f32; 4]> {
+    let x = sol.ok()?;
     match K {
-        4 => Some([
-            x[0].abs().sqrt().copysign(1.0), // sign handled below
-            x[1] / x[0].abs().sqrt(),
-            x[2] / x[0].abs().sqrt(),
-            x[3] / x[0].abs().sqrt(),
-        ])
-        .map(|mut b| {
-            if x[0] < 0.0 {
-                for v in &mut b {
-                    *v = -*v;
-                }
-            }
-            b
-        }),
-        3 => {
-            let mut beta = [0.0; 4];
-            // x = [B11, B12, B22], so sqrt(B22) is beta[1] (OpenCV find_betas_approx_2).
-            if x[0] < 0.0 {
-                beta[0] = (-x[0]).sqrt();
-                beta[1] = if x[2] > 0.0 { 0.0 } else { (-x[2]).sqrt() };
-            } else {
-                beta[0] = x[0].sqrt();
-                beta[1] = if x[2] < 0.0 { 0.0 } else { x[2].sqrt() };
-            }
-            if x[1] < 0.0 {
-                beta[0] = -beta[0];
-            }
-            Some(beta)
+        4 => {
+            let b0 = x[0].abs().sqrt();
+            let sign = if x[0] < 0.0 { -1.0 } else { 1.0 };
+            Some([
+                b0 * sign,
+                (x[1] / b0) * sign,
+                (x[2] / b0) * sign,
+                (x[3] / b0) * sign,
+            ])
         }
-        5 => {
-            let mut beta = [0.0; 4];
-            if x[0] < 0.0 {
-                beta[0] = (-x[0]).sqrt();
-                beta[1] = if x[2] > 0.0 { 0.0 } else { (-x[2]).sqrt() };
-                beta[2] = x[3] / (-x[0]).sqrt();
+        3 | 5 => {
+            // x starts with [B11, B12, B22] (OpenCV find_betas_approx_2 and _3).
+            let negative = x[0] < 0.0;
+            let b0 = if negative {
+                (-x[0]).sqrt()
             } else {
-                beta[0] = x[0].sqrt();
-                beta[1] = if x[2] < 0.0 { 0.0 } else { x[2].sqrt() };
-                beta[2] = x[3] / x[0].sqrt();
-            }
-            if x[1] < 0.0 {
-                beta[0] = -beta[0];
-            }
-            Some(beta)
+                x[0].sqrt()
+            };
+            let b1 = if negative {
+                if x[2] > 0.0 {
+                    0.0
+                } else {
+                    (-x[2]).sqrt()
+                }
+            } else if x[2] < 0.0 {
+                0.0
+            } else {
+                x[2].sqrt()
+            };
+            let b2 = if K == 5 { x[3] / b0 } else { 0.0 };
+            Some([if x[1] < 0.0 { -b0 } else { b0 }, b1, b2, 0.0])
         }
         _ => None,
     }
@@ -597,10 +502,111 @@ fn rho_ctrlpts(cw: &[Vec3AF32; 4]) -> [f32; 6] {
     })
 }
 
+/// Refine the control-point distance constraints with damped Gauss–Newton.
+fn gauss_newton(
+    beta_init: [f32; 4],
+    null4: &SMatrix<f32, 12, 4>,
+    pair_diffs: &[[Vec3AF32; 4]; 6],
+    rho: &SVector<f32, 6>,
+) -> [f32; 4] {
+    const ITERATIONS: usize = 6;
+    const DAMPING: f32 = 1e-9;
+    const STEP_TOL: f32 = 1e-8;
+
+    let mut bet = Vector4::from(beta_init);
+    for _ in 0..ITERATIONS {
+        // Compute each control point once, not once for every pair it belongs to.
+        let cc = camera_control_points(null4, &bet);
+        let diffs = CP_PAIRS.map(|(i, j)| cc[i] - cc[j]);
+        let residual = SVector::<f32, 6>::from_fn(|r, _| diffs[r].dot(diffs[r]) - rho[r]);
+        let jac = SMatrix::<f32, 6, 4>::from_fn(|r, k| 2.0 * pair_diffs[r][k].dot(diffs[r]));
+        let mut normal = jac.tr_mul(&jac);
+        for i in 0..4 {
+            normal[(i, i)] += DAMPING;
+        }
+        let Some(delta) = normal.lu().solve(&jac.tr_mul(&residual)) else {
+            break;
+        };
+        bet -= delta;
+        if delta.norm() < STEP_TOL {
+            break;
+        }
+    }
+    bet.into()
+}
+
 #[cfg(test)]
 mod solve_epnp_tests {
     use super::*;
     use approx::assert_relative_eq;
+    use nalgebra::DMatrix;
+
+    #[test]
+    fn streaming_normal_matrix_matches_dense_design() {
+        let k = Mat3AF32::from_cols_array(&[800.0, 0.0, 0.0, 0.0, 760.0, 0.0, 611.0, 457.0, 1.0]);
+        let alphas = [
+            [0.1, -0.5, 0.6, 0.8],
+            [0.4, 0.2, 0.1, 0.3],
+            [0.25, 0.5, 0.75, -0.5],
+            [-0.5, 0.0, 0.75, 0.75],
+            [0.25, 0.25, 0.25, 0.25],
+        ];
+        let pixels = [
+            Vec2F32::new(602.0, 501.0),
+            Vec2F32::new(307.0, 180.0),
+            Vec2F32::new(460.0, 711.0),
+            Vec2F32::new(712.0, 199.0),
+            Vec2F32::new(538.0, 581.0),
+        ];
+        let actual = normal_matrix(alphas.into_iter().zip(pixels), &k);
+        let mut design = DMatrix::zeros(2 * alphas.len(), 12);
+        for (i, (alpha, pixel)) in alphas.into_iter().zip(pixels).enumerate() {
+            for (j, a) in alpha.into_iter().enumerate() {
+                design[(2 * i, 3 * j)] = f64::from(a * 800.0);
+                design[(2 * i, 3 * j + 2)] = f64::from(a * (611.0 - pixel.x));
+                design[(2 * i + 1, 3 * j + 1)] = f64::from(a * 760.0);
+                design[(2 * i + 1, 3 * j + 2)] = f64::from(a * (457.0 - pixel.y));
+            }
+        }
+        let expected = design.tr_mul(&design);
+        for j in 0..12 {
+            for i in j..12 {
+                assert_relative_eq!(
+                    actual[(i, j)],
+                    expected[(i, j)],
+                    epsilon = 1e-9,
+                    max_relative = 1e-12
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gauss_newton_recovers_control_point_scale() {
+        let control = [
+            Vec3AF32::ZERO,
+            Vec3AF32::new(1.0, 0.3, 0.2),
+            Vec3AF32::new(0.0, 2.0, 0.5),
+            Vec3AF32::new(-0.2, 0.5, 1.0),
+        ];
+        // Only beta[0] affects the pair distances; the true scale is 2.
+        let basis = SMatrix::<f32, 12, 4>::from_fn(|r, c| {
+            if c == 0 {
+                control[r / 3].to_array()[r % 3]
+            } else {
+                0.0
+            }
+        });
+        let rho = SVector::from(rho_ctrlpts(&control.map(|p| p * 2.0)));
+        let beta = gauss_newton(
+            [1.0, 0.0, 0.0, 0.0],
+            &basis,
+            &control_pair_diffs(&basis),
+            &rho,
+        );
+        assert_relative_eq!(beta[0], 2.0, epsilon = 1e-6);
+        assert_eq!(beta[1..], [0.0; 3]);
+    }
 
     /// 6 noise-free world points spanning ~1 m, centred at ~5 m depth, focal length 600 px.
     /// Plain EPnP (no LM) must fit them exactly; before kornia-rs#1181 it was ~15 px off even
@@ -702,6 +708,85 @@ mod solve_epnp_tests {
         Ok(())
     }
 
+    #[test]
+    fn epnp_fits_noisy_nearly_planar_points() -> Result<(), PnPError> {
+        let k = Mat3AF32::from_cols_array(&[800.0, 0.0, 0.0, 0.0, 780.0, 0.0, 640.0, 480.0, 1.0]);
+        let rvec = Vec3AF32::new(0.26, -0.21, 0.1);
+        let r = SO3F32::exp(rvec).matrix();
+        let t = Vec3AF32::new(0.02, -0.01, 6.0);
+        // The depth span is 4 cm, against ~2 m in the plane.
+        let world = [
+            Vec3AF32::new(-1.0, -0.8, -0.015),
+            Vec3AF32::new(0.9, -0.7, 0.009),
+            Vec3AF32::new(-0.6, 0.9, 0.024),
+            Vec3AF32::new(0.7, 0.6, -0.018),
+            Vec3AF32::new(0.1, -0.2, 0.01),
+            Vec3AF32::new(-0.9, 0.2, -0.006),
+        ];
+        let noise = [
+            (0.03, -0.04),
+            (-0.08, 0.05),
+            (0.06, 0.07),
+            (-0.02, -0.09),
+            (0.02, 0.08),
+            (0.04, -0.03),
+        ];
+        let image: [_; 6] = std::array::from_fn(|i| {
+            let pc = r * world[i] + t;
+            Vec2F32::new(
+                800.0 * pc.x / pc.z + 640.0 + noise[i].0,
+                780.0 * pc.y / pc.z + 480.0 + noise[i].1,
+            )
+        });
+
+        let result = solve_epnp(&world, &image, &k, None, &EPnPParams::default())?;
+        let rmse = result.reproj_rmse.unwrap_or(f32::INFINITY);
+        assert!(rmse < 0.15, "near-planar reprojection RMSE {rmse} px");
+        assert!((result.translation - t).length() < 0.02);
+        assert!((result.rvec - rvec).length() < 0.02);
+        Ok(())
+    }
+
+    #[test]
+    fn epnp_fits_small_object_at_long_range() -> Result<(), PnPError> {
+        let k = Mat3AF32::from_cols_array(&[800.0, 0.0, 0.0, 0.0, 780.0, 0.0, 640.0, 480.0, 1.0]);
+        let rvec = Vec3AF32::new(0.26, -0.21, 0.1);
+        let r = SO3F32::exp(rvec).matrix();
+        let t = Vec3AF32::new(0.02, -0.01, 6.0);
+        // A roughly 4 cm object at 6 m. Accumulating and diagonalizing MᵀM
+        // in f32 moves this thin null space enough to miss the pose.
+        let world = [
+            Vec3AF32::new(0.02147017, 0.011_539_5, 0.02726244),
+            Vec3AF32::new(0.01239722, 0.02569041, -0.00671976),
+            Vec3AF32::new(0.01429265, -0.01802947, 0.00274402),
+            Vec3AF32::new(0.00526627, 0.01722716, 0.00290346),
+            Vec3AF32::new(-0.01935274, -0.012_935_3, 0.00681037),
+            Vec3AF32::new(-0.00320319, 0.01959811, -0.00987162),
+        ];
+        let noise = [
+            (-0.0475329, -0.0076037),
+            (-0.0169243, -0.0101097),
+            (0.0486782, -0.0100821),
+            (0.0435476, 0.0321274),
+            (-0.0369180, 0.0344227),
+            (-0.0269313, 0.0014763),
+        ];
+        let image: [_; 6] = std::array::from_fn(|i| {
+            let pc = r * world[i] + t;
+            Vec2F32::new(
+                800.0 * pc.x / pc.z + 640.0 + noise[i].0,
+                780.0 * pc.y / pc.z + 480.0 + noise[i].1,
+            )
+        });
+
+        let result = solve_epnp(&world, &image, &k, None, &EPnPParams::default())?;
+        let rmse = result.reproj_rmse.unwrap_or(f32::INFINITY);
+        assert!(rmse < 0.1, "long-range reprojection RMSE {rmse} px");
+        assert!((result.translation - t).length() < 0.1);
+        assert!((result.rvec - rvec).length() < 0.08);
+        Ok(())
+    }
+
     /// The 3-column guess solves for [B11, B12, B22] and must put sqrt(B22) into beta[1].
     #[test]
     fn two_beta_guess_fills_beta_0_and_1() {
@@ -715,12 +800,14 @@ mod solve_epnp_tests {
             [0.7, 1.3, 0.1],
             [0.4, -0.8, -0.6],
         ];
-        let mut rho = DVector::<f32>::zeros(6);
+        let mut rho = SVector::<f32, 6>::zeros();
         for (i, r) in rows.iter().enumerate() {
             l[i][..3].copy_from_slice(r);
             rho[i] = 4.0 * r[0] + r[1] + 0.25 * r[2];
         }
-        let beta = estimate_beta([0, 1, 2], &l, &rho, EPnPParams::default().tol.svd);
+        let sol = SVD::new_unordered(l_submatrix(&l, [0, 1, 2]), true, true)
+            .solve(&rho, EPnPParams::default().tol.svd);
+        let beta = betas_from_solution(sol);
         let beta = beta.unwrap_or([f32::NAN; 4]);
         for (got, want) in beta.iter().zip([2.0, 0.5, 0.0, 0.0]) {
             assert_relative_eq!(*got, want, epsilon = 1e-4);
@@ -757,7 +844,7 @@ mod solve_epnp_tests {
 
         let cw = select_control_points(&points_world);
 
-        let alphas = compute_barycentric(&points_world, &cw, EPnPParams::default().tol.eps);
+        let alphas = points_world.map(barycentric_weights(&cw, EPnPParams::default().tol.eps));
 
         for (p, alpha) in points_world.iter().zip(alphas.iter()) {
             let mut recon = Vec3AF32::ZERO;
@@ -769,37 +856,6 @@ mod solve_epnp_tests {
             }
 
             assert_relative_eq!(alpha.iter().sum::<f32>(), 1.0, epsilon = 1e-6);
-        }
-
-        let m = build_m(&alphas, &points_image, &k)?;
-        assert_eq!(m.len(), 2 * points_world.len());
-        for row in &m {
-            assert_eq!(row.len(), 12);
-        }
-
-        let fu = k.x_axis().x;
-        let fv = k.y_axis().y;
-        let uc = k.z_axis().x;
-        let vc = k.z_axis().y;
-
-        let u0 = points_image[0].x;
-        let v0 = points_image[0].y;
-
-        let mut expected_x = [0.0; 12];
-        let mut expected_y = [0.0; 12];
-
-        #[allow(clippy::needless_range_loop)]
-        for j in 0..4 {
-            let base = 3 * j;
-            expected_x[base] = alphas[0][j] * fu;
-            expected_x[base + 2] = alphas[0][j] * (uc - u0);
-            expected_y[base + 1] = alphas[0][j] * fv;
-            expected_y[base + 2] = alphas[0][j] * (vc - v0);
-        }
-
-        for k in 0..12 {
-            assert_relative_eq!(m[0][k], expected_x[k], epsilon = 1e-9);
-            assert_relative_eq!(m[1][k], expected_y[k], epsilon = 1e-9);
         }
 
         let result = EPnP::solve(

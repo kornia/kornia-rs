@@ -1070,17 +1070,12 @@ fn hqr_10(h: &mut [[f64; 10]; 10], max_iterations: usize) -> Option<[(f64, f64);
     Some(std::array::from_fn(|i| (wr[N - 1 - i], wi[N - 1 - i])))
 }
 
-/// Extract the real eigenvalues (filtered by relative imaginary threshold)
+/// Iterate over real eigenvalues (filtered by relative imaginary threshold)
 /// of a 10×10 matrix.
-fn real_eigenvalues_10(a: &[[f64; 10]; 10]) -> Vec<f64> {
-    let all = eigenvalues_10(a);
-    let mut out = Vec::new();
-    for (re, im) in all.iter() {
-        if im.abs() < 1e-8 * (1.0 + re.abs()) {
-            out.push(*re);
-        }
-    }
-    out
+fn real_eigenvalues_10(a: &[[f64; 10]; 10]) -> impl Iterator<Item = f64> + Clone {
+    eigenvalues_10(a)
+        .into_iter()
+        .filter_map(|(re, im)| (im.abs() < 1e-8 * (1.0 + re.abs())).then_some(re))
 }
 
 /// Solve a 9×9 linear system via Gaussian elimination with partial pivoting.
@@ -1184,6 +1179,9 @@ pub fn essential_5pt(x1_norm: &[Vec2F64; 5], x2_norm: &[Vec2F64; 5]) -> Vec<Mat3
     out
 }
 
+/// Maximum number of candidates from the five-point essential solver.
+pub(crate) const MAX_ESSENTIAL_5PT_CANDIDATES: usize = 10;
+
 /// Variant of [`essential_5pt`] that clears and fills a caller-owned `out`
 /// buffer so RANSAC loops can reuse its capacity across minimal draws.
 pub(crate) fn essential_5pt_into(
@@ -1202,10 +1200,12 @@ pub(crate) fn essential_5pt_into(
     }
 
     let mz = build_action_matrix(&cm);
-    let real_zs = real_eigenvalues_10(&mz);
-
-    out.reserve(real_zs.len());
-    for z in real_zs {
+    let roots = real_eigenvalues_10(&mz);
+    if out.capacity() < MAX_ESSENTIAL_5PT_CANDIDATES {
+        // The allocating wrapper still reserves at most once.
+        out.reserve(roots.clone().count());
+    }
+    for z in roots {
         if let Some((x, y)) = back_substitute(&mz, z) {
             out.push(assemble_e(&basis, x, y, z));
         }
@@ -1657,8 +1657,7 @@ mod tests {
                 "{g:?} vs {w:?}"
             );
         }
-        let real = real_eigenvalues_10(&companion(&roots));
-        assert_eq!(real.len(), 6);
+        assert_eq!(real_eigenvalues_10(&companion(&roots)).count(), 6);
     }
 
     /// Francis double-shift QR agrees with nalgebra's Schur-based eigenvalues.
@@ -1744,7 +1743,7 @@ mod tests {
     fn test_eigenvalues_10_of_nan_matrix_returns_no_real_roots() {
         let mut a = [[0.5f64; 10]; 10];
         a[3][4] = f64::NAN;
-        assert!(real_eigenvalues_10(&a).is_empty());
+        assert!(real_eigenvalues_10(&a).next().is_none());
     }
 
     /// A repeated correspondence, or one moved by 1e-12, leaves a null space
