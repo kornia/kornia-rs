@@ -35,9 +35,10 @@ The authoritative guide is `crates/kornia-imgproc/SIMD.md`; read it first.
 - Test cross-arch with qemu/binfmt as described in SIMD.md or
   `pixi run rust-cross-test-aarch64`. Use qemu for correctness and dispatch,
   then collect performance numbers on native hardware.
-- Benchmark before and after (`cargo bench`, best-of-N rounds). Report numbers
-  in the PR. iai-callgrind runner version must exactly match the
-  `iai-callgrind` dev-dependency version.
+- Benchmark every kernel change before and after on native hardware with
+  `cargo bench` (best-of-N rounds). Report the numbers in the PR.
+  iai-callgrind runner version must exactly match the `iai-callgrind`
+  dev-dependency version.
 - Avoid allocations in hot paths; mind rayon row chunking.
 - Lane types in kornia-algebra (`F32x8`) pick their backend by
   `cfg(target_feature)` at compile time, so a default build never compiles the

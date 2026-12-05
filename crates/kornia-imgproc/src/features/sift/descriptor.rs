@@ -902,28 +902,15 @@ pub fn descriptor_inputs(kp: &OrientedKeypoint, octv: i32) -> (f32, f32, f32, f3
     (kp.x * scale, kp.y * scale, (kp.size * scale) * 0.5, angle)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
-
-    fn load_dump(path: &str) -> Option<(usize, usize, Vec<f32>)> {
-        let b = std::fs::read(path).ok()?;
-        let rows = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        let cols = i32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
-        let data: Vec<f32> = b[8..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .take(rows * cols)
-            .collect();
-        Some((rows, cols, data))
-    }
 
     /// A NaN gradient angle, as a non-finite pixel produces, inside full
     /// eight-sample AVX2 blocks. `cvttps` makes its bin `i32::MIN`, which the
     /// AVX2 scatter once added to the histogram offset and wrote through. The
     /// end-to-end test only shows some descriptor saw a NaN; this pins the
     /// block itself against the scalar scatter, bin for bin.
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn scatter_nan_angle_matches_scalar() {
         use super::super::hal::{avx2_fma, FORCE_SCALAR};
@@ -971,72 +958,5 @@ mod tests {
                 "bin {i}: AVX2 {a} vs scalar {b}"
             );
         }
-    }
-
-    /// Driven from the REFERENCE keypoints so this isolates the descriptor from
-    /// any upstream detector or orientation residual.
-    #[test]
-    fn descriptor_matches_reference_bitwise() {
-        let Some(dir) = std::env::var("KORNIA_SIFT_ORACLE")
-            .ok()
-            .and_then(|v| v.split(':').next().map(String::from))
-        else {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        };
-        let b = std::fs::read(format!("{dir}/keypoints.bin")).expect("keypoints");
-        let n = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        let Some((_, dcols, want)) = load_dump(&format!("{dir}/descriptors.f32")) else {
-            eprintln!("no descriptor dump; skipping");
-            return;
-        };
-        assert_eq!(dcols, DESCR_LEN);
-
-        let mut sc = DescriptorScratch::new();
-        let (mut total, mut bad) = (0usize, 0usize);
-        for layer in 1..=3usize {
-            let Some((h, w, img)) = load_dump(&format!("{dir}/gauss_o0_l{layer}.f32")) else {
-                return;
-            };
-
-            for i in 0..n {
-                let o = 4 + i * 24;
-                let packed = i32::from_le_bytes(b[o + 20..o + 24].try_into().unwrap());
-                if (packed & 255) != 255 || ((packed >> 8) & 255) != layer as i32 {
-                    continue;
-                }
-                let f =
-                    |k: usize| f32::from_le_bytes(b[o + k * 4..o + k * 4 + 4].try_into().unwrap());
-                // Octave -1: undo the stored halving, then flip the angle.
-                let mut angle = 360.0f32 - f(3);
-                if (angle - 360.0).abs() < f32::EPSILON {
-                    angle = 0.0;
-                }
-                let mut got = [0.0f32; DESCR_LEN];
-                compute_descriptor(
-                    &img,
-                    w,
-                    h,
-                    f(0) * 2.0,
-                    f(1) * 2.0,
-                    f(2) * 2.0 * 0.5,
-                    angle,
-                    &mut got,
-                    &mut sc,
-                );
-                let e = &want[i * DESCR_LEN..(i + 1) * DESCR_LEN];
-                total += 1;
-                if got.iter().zip(e).any(|(a, b)| a.to_bits() != b.to_bits()) {
-                    bad += 1;
-                }
-            }
-        }
-        eprintln!(
-            "  cpu descriptor: {}/{} exact (octave -1)",
-            total - bad,
-            total
-        );
-        assert!(total > 0, "no octave -1 keypoints");
-        assert_eq!(bad, 0, "{bad} of {total} descriptors differ");
     }
 }

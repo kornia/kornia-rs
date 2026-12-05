@@ -1558,7 +1558,6 @@ mod tests {
     // branch (nearest / bilinear / lanczos), including letterbox padding.
     #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "requires a CUDA device"]
     fn cuda_solid_all_sampling() {
         use cudarc::driver::CudaContext;
         use kornia_tensor::zeros_cuda;
@@ -1592,7 +1591,6 @@ mod tests {
     // step by pitch and never read the padding.
     #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "requires a CUDA device"]
     fn pitched_surface_matches_tight() {
         use cudarc::driver::CudaContext;
         use kornia_tensor::zeros_cuda;
@@ -1642,7 +1640,6 @@ mod tests {
     // half crate's from_f32 of the f32 kernel result, bit for bit.
     #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "requires a CUDA device"]
     fn f16_matches_f32_rounded() {
         use cudarc::driver::CudaContext;
         use kornia_tensor::zeros_cuda;
@@ -1681,7 +1678,6 @@ mod tests {
     // transposes, normalize or pad errors), which show up as O(0.5) diffs.
     #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "requires a CUDA device"]
     fn cpu_close_to_cuda() {
         use cudarc::driver::CudaContext;
         use kornia_tensor::zeros_cuda;
@@ -1773,7 +1769,6 @@ mod tests {
     // arithmetic sees identical inputs and the outputs match bit-for-bit.
     #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "requires a CUDA device"]
     fn cuda_fused_formats_match_chained() {
         use crate::color::{bgr_from_rgb, rgb_from_gray, rgb_from_nv12, rgb_from_yuyv};
         use cudarc::driver::CudaContext;
@@ -1851,7 +1846,6 @@ mod tests {
     // single-image tensor would; batch-dim mismatch errors out.
     #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "requires a CUDA device"]
     fn cuda_run_raw_batch_matches_single() {
         use cudarc::driver::CudaContext;
         use kornia_tensor::zeros_cuda;
@@ -1898,7 +1892,6 @@ mod tests {
     // run_raw validates buffer length and subsampling dims before launching.
     #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "requires a CUDA device"]
     fn cuda_run_raw_validates_source() {
         use cudarc::driver::CudaContext;
         use kornia_tensor::zeros_cuda;

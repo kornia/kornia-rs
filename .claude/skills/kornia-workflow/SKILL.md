@@ -8,11 +8,25 @@ description: Use before committing, opening a PR, or debugging CI in kornia-rs �
 All commands are mirrored in CI. Run them through `pixi` (preferred) so the
 toolchain matches CI.
 
-## Mandatory pre-PR gate
+## Pre-PR local checks
 
-```bash
-pixi run pr-check       # skills-check + rust-fmt-check + rust-clippy + rust-check + rust-test
-```
+Pick the checks that match the files and behavior you changed (combine rows for mixed changes):
+
+| Change | Local checks |
+|---|---|
+| Rust code or Rust build inputs (the `rust_lint` and `rust_test` path filters in `.github/workflows/ci.yml`: `crates/**` code, `Cargo.toml`, `Cargo.lock`, `pixi.toml`, `.cargo/config.toml`, `scripts/cuda-oxide/**`, `.github/actions/cuda-oxide-ptx/**`, `.github/actions/setup-rust-cache/**`, and those workflow files) | `pixi run pr-check` (`skills-check` + `rust-fmt-check` + `rust-clippy` + `rust-check` + `rust-test`). Use `pixi run rust-test-package <crate>` while iterating. |
+| Doc comments, `crates/kornia/README.md`, or `examples/**` (without library code or Rust build inputs from row 1) | Replaces `pixi run pr-check`: run `cargo test --doc -p <crate>` for each affected crate (`crates/kornia/README.md` → `cargo test --doc -p kornia`), build and run each changed example (and `cargo test -p <example>` if it has unit tests), plus `pixi run rust-fmt-check` and `pixi run rust-clippy` for `.rs` edits. If row 1 also matches, run `pixi run pr-check`. |
+| Python or C++ bindings (or Rust APIs they expose) | Add `pixi run py-test` (builds with maturin first) or `pixi run cpp-test` (`cpp-fmt-check` for C++ formatting). |
+| Skills, checkers, workflows, or contributor scripts | Add `pixi run skills-check` (and `python3 scripts/test_check_skills.py` when changing the skills checker); exercise any changed workflow or script and run its test if one exists. |
+| Docs only (none of the rows above changed) | `pixi run skills-check`. |
+| Edition, `rustfmt.toml` or `.pre-commit-config.yaml` changes | Add `pre-commit run --all-files` with the rustfmt that `.github/workflows/lint.yml` pins (its `fmt` hook runs cargo fmt differently from `pixi run rust-fmt-check`), and probe a changed hook with a defect in each kind of file it covered, including files outside the cargo workspace (`crates/kornia-oxide-kernels/device/`). |
+| Workspace dependency or version changes | Add `python3 scripts/check_version_pins.py` and `bash scripts/release_rust.sh --check` (also pre-commit hooks). Check advisories for new dependencies (`security_audit.yml` runs in CI). |
+
+`pixi run pr-check` on Apple-silicon macOS compiles no `v4l`, `cuda` or x86_64
+code; a lint- or edition-driven rewrite also runs the `cuda-feature-check`
+clippy commands of `.github/workflows/rust_lint.yml` (the kornia-tensor, -image,
+-imgproc and -3d ones build on macOS), clippy `--target x86_64-apple-darwin`,
+and a grep of `crates/kornia-io/src/v4l/` (Linux only).
 
 Then self-review: run `kornia-code-review` in a fresh session or
 a subagent with no authoring context (not a fork) on
@@ -21,9 +35,10 @@ a subagent with no authoring context (not a fork) on
 `pr-validation.yml` fails while it is empty.
 Be ready to explain any line when a reviewer asks.
 
-Equivalent pieces:
+Commands:
 
 ```bash
+pixi run pr-check                     # skills-check + rust-fmt-check + rust-clippy + rust-check + rust-test
 pixi run skills-check                 # validate .claude/skills (scripts/check_skills.py)
 pixi run rust-fmt-check               # cargo fmt --all -- --check
 pixi run rust-clippy                  # clippy --workspace --no-deps --all-targets --features ci -D warnings
@@ -32,16 +47,8 @@ pixi run rust-test-package <crate>    # single crate (cargo test -p)
 cargo test --doc -p <crate>           # doctests for public docs
 ```
 
-Conditional gates:
-
-- Python code touched: `pixi run py-test` (builds with maturin first).
-- C++ code touched: `pixi run cpp-test` (`cpp-fmt-check` for formatting).
-- Cargo.toml version/deps touched: `python3 scripts/check_version_pins.py`
-  and `bash scripts/release_rust.sh --check` (also pre-commit hooks).
-- New dependency: check advisories (`security_audit.yml` runs in CI).
-
-Without pixi: `cargo test --features ci,kornia-algebra/approx`, `cargo test -p kornia-imgproc`,
-`cargo clippy --workspace --no-deps --all-targets --features ci -- -D warnings`.
+Without pixi: `python3 scripts/check_skills.py` (stdlib only), `cargo test --features ci,kornia-algebra/approx`, `cargo test -p kornia-imgproc`,
+`cargo clippy --workspace --no-deps --all-targets --features ci -- -D warnings`. For Python bindings without pixi (requires `uv`, `maturin`, `pytest`), run `maturin develop --uv -m Cargo.toml --extras dev && python -m pytest` from `kornia-py/`.
 
 ## PR rules (checked in review; `pr-validation.yml` fails on a missing Self-review and warns on missing fields)
 
@@ -69,14 +76,27 @@ Without pixi: `cargo test --features ci,kornia-algebra/approx`, `cargo test -p k
 9. New/changed public API needs doc comments; bug fixes need a regression test.
 10. An agent posting a comment or review on someone's behalf ends it with
     `Posted on behalf of @<handle> by <Agent> (<actual model>).` (not
-    `Co-Authored-By:`). The PR body is never committed (`/PR.md` is ignored).
+    `Co-Authored-By:`). The PR body is never committed (`/PR.md` is ignored),
+    and neither are agent specs, plans or handoffs (see AGENTS.md › Commit Style).
 
 ## Debugging CI
 
 Reproduce with the exact job command from `.github/workflows/rust_lint.yml`
 or `rust_test.yml`. Clippy warnings are errors.
 
-A stacked PR gets no test or lint CI: those workflows filter on `branches: main`,
-and retargeting alone does not start them (no `edited` trigger). Push after
-retargeting, then check that `gh pr checks --json workflow,name,state` lists the
-workflows whose path filters match the diff; piped plain output omits workflow names.
+Pull requests run CI through `.github/workflows/ci.yml`: it calls the other
+workflows, skips the ones whose path filter misses the diff, and its `ci-ok` job
+aggregates them into one check for branch protection to require. Changelog and
+PR Validation run outside it; require them by name. A new workflow that
+should gate merges goes in `ci.yml`: `workflow_call:` in place of its
+`pull_request:` trigger, a job that `uses:` it, and an entry in `ci-ok`'s
+`needs:`. If path-gated, it also needs a filter in the `changes` job, an `if:`
+on that output, and an entry in `allowed-skips` (or `ci-ok` fails on every PR
+the filter misses). Never give it its own path-filtered `pull_request:`
+trigger: a required check that never starts blocks the merge.
+
+A stacked PR gets no test or lint CI: `ci.yml` filters on `branches: main`,
+and retargeting alone does not start it (no `edited` trigger). Push after
+retargeting, then check that `gh pr checks --json workflow,name,state` shows
+`ci-ok` and that the jobs whose filters match the diff are not skipped; piped
+plain output omits workflow names.

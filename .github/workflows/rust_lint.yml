@@ -14,20 +14,10 @@ on:
       - ".cargo/config.toml"
       - "scripts/cuda-oxide/**"
       - ".github/actions/cuda-oxide-ptx/**"
+      - ".github/actions/setup-rust-cache/**"
       - ".github/workflows/rust_lint.yml"
-  pull_request:
-    branches:
-      - main
-    paths:
-      - "crates/**"
-      - "examples/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "pixi.toml"
-      - ".cargo/config.toml"
-      - "scripts/cuda-oxide/**"
-      - ".github/actions/cuda-oxide-ptx/**"
-      - ".github/workflows/rust_lint.yml"
+  # Pull requests run this through ci.yml (path filters live there).
+  workflow_call:
 
 permissions:
   contents: read
@@ -60,7 +50,7 @@ jobs:
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
 
       - name: Run ${{ matrix.name }}
         run: pixi run ${{ matrix.command }}
@@ -101,6 +91,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@ebb3d1676050bfd0971c36c1e215b5751473994d # 1.96.0
         with:
           components: clippy
+          targets: aarch64-unknown-none
 
       - uses: ./.github/actions/cuda-oxide-ptx
 
@@ -116,6 +107,10 @@ jobs:
           cargo clippy --tests -p kornia-3d --features cuda -- -D warnings
           cargo clippy -p cuda-fusion -p cuda-camera-sift -p cuda-camera-preprocess --features cuda -- -D warnings
 
+      - name: Shared TSDF core builds without std
+        # A host build accepts `std`; a target without one does not.
+        run: cargo build -p kornia-oxide-kernels --target aarch64-unknown-none
+
   cross-platform-check-macos:
     name: Check - macOS
     # Pinned to macOS 15 (Sequoia) to avoid the macOS 26 (Tahoe) beta runner, where
@@ -129,7 +124,7 @@ jobs:
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
-          cache: true
+          cache: false
 
       - name: Run cargo check
         # The pixi/conda cxx-compiler has no SDKROOT, so its clang can't find the

@@ -6,11 +6,27 @@ language: en-US
 early_access: false
 
 reviews:
-  # true makes CodeRabbit submit APPROVED once its threads resolve, and the
-  # app's write access lets that satisfy main's required approval. Off, it
-  # only comments; required conversation resolution keeps its threads blocking.
-  request_changes_workflow: false
-  allow_author_approval: false   # backstop in case the workflow is ever re-enabled
+  # On, CodeRabbit submits APPROVED once its threads resolve, and the app's
+  # write access lets that satisfy main's required approval. Off, it only
+  # comments; required conversation resolution keeps its threads blocking.
+  # (Replaces the legacy request_changes_workflow / allow_author_approval keys.)
+  auto_approvals:
+    enabled: false
+    allow_author_approval: false     # authors can't run @coderabbitai approve/resolve on their own PRs
+    approve_on_skipped_review: false
+    # enabled: false stops automatic approval only; anyone else could still run
+    # `@coderabbitai approve`. A disabled override matching every path also
+    # withholds command approvals (an override must name teams or paths).
+    overrides:
+      - paths: ["**"]
+        enabled: false
+  fail_commit_status: false          # a CodeRabbit error must not block merges
+
+  # Flags likely spam / low-effort PRs from new contributors for maintainer triage.
+  slop_detection:
+    enabled: true
+    include_all_authors: false
+    label: "needs-triage"
 
   profile: assertive             # second reviewer: catch more, humans filter
   high_level_summary: true
@@ -30,7 +46,7 @@ reviews:
     auto_incremental_review: true
     base_branches: []            # default branch only
     ignore_title_keywords: ["WIP", "[skip review]"]
-    ignore_usernames: ["dependabot[bot]"]
+    ignore_usernames: ["dependabot[bot]", "github-actions[bot]"]
 
   path_filters:
     - "!**/Cargo.lock"
@@ -83,13 +99,32 @@ reviews:
       instructions: "Benchmarks: report best-of-N, black_box inputs, no allocation inside the timed loop."
     - path: ".github/workflows/**"
       instructions: "Pin third-party actions to a SHA or major tag; least-privilege `permissions:`; no secrets in pull_request_target jobs."
+    - path: "kornia-py/python/**/*.pyi"
+      instructions: "Type stubs: must match the PyO3 signatures exactly (names, defaults, return types). Where a stub has docstrings, keep them in sync with the Rust docs (Args:/Returns: format)."
+    - path: "changelog.d/{[0-9]*,+*}.md"
+      instructions: |
+        Changelog fragment (see changelog.d/README.md): <PR>.<type>.md, or +short-name.<type>.md
+        until the PR number is known, with type one of breaking, added, perf, fixed. User-facing
+        wording; a numbered fragment must use this PR's number. Internal-only paths are skipped
+        by the check automatically, so flag a fragment that describes only internal changes.
+    - path: "{AGENTS.md,.claude/skills/**}"
+      instructions: |
+        Contributor and agent rules. Flag edits that contradict AGENTS.md or another skill, weaken
+        the review or self-review rules, or tell agents to bypass required checks or human approval.
+        A fact restated here (MSRV, commands, paths) must match its source.
 
+  # All "warning": "error" would only block through auto-approvals, which are off.
   pre_merge_checks:
-    docstrings:
-      mode: "off"
+    title:
+      mode: "warning"
+      requirements: "Conventional Commits, as AGENTS.md describes: type(scope): summary, with `!` before the colon for a breaking change."
+    description:
+      mode: "warning"
+    issue_assessment:
+      mode: "warning"
     custom_checks:
       - name: "Docstring coverage (non-test code)"
-        mode: "warning"          # "error" would only block via the approve workflow, which is off
+        mode: "warning"
         instructions: |
           Count the functions and methods that this pull request adds or modifies, excluding test code.
           Test code is: Rust functions marked #[test] or another test attribute, any item inside a
@@ -109,20 +144,83 @@ reviews:
     gitleaks: { enabled: true }
     osvScanner: { enabled: true }
     markdownlint: { enabled: false }   # noisy on docs prose; enable if wanted
-    github-checks: { enabled: true, timeout_ms: 300000 }  # read CI clippy/test failures
+    github-checks: { enabled: true }   # read CI clippy/test failures
+    zizmor: { enabled: true }          # GitHub Actions security (pull_request_target, pins)
+    cppcheck: { enabled: true }        # kornia-cpp
+    skillspector: { enabled: true }    # security scan of .claude/skills
+
+  # Bot-written code on contributors' PRs is unreviewed code: keep it off.
+  finishing_touches:
+    unit_tests: { enabled: false }
+    autofix: { enabled: false }
+    fix_ci: { enabled: false }
+    resolve_merge_conflict: { enabled: false }
+    simplify: { enabled: false }
 
 chat:
   auto_reply: true
 
+# Free on the OSS plan. Labels a maintainer decides (lane:*, status:*, size:*,
+# agent-ready, good first issue, duplicate, wontfix, triage) are left to humans.
+# Config v3 manages issue_enrichment outside this file; move it there on migration.
+issue_enrichment:
+  auto_enrich:
+    enabled: true                  # context comment: related code, similar issues, duplicates
+  planning:
+    enabled: true
+    auto_planning:
+      enabled: false               # plans only on `@coderabbitai plan`
+  labeling:
+    auto_apply_labels: true
+    labeling_instructions:
+      - label: "bug"
+        instructions: "The issue reports wrong output, a crash, a panic, a build failure or a regression in existing behaviour."
+      - label: "enhancement"
+        instructions: "The issue asks for a new feature, op, API, binding or a performance improvement, not a fix to existing behaviour."
+      - label: "documentation"
+        instructions: "The issue is only about docs: rustdoc, README, docs site, examples' text or the changelog."
+      - label: "question"
+        instructions: "The issue asks how to use kornia-rs and reports no bug and requests no change."
+      - label: "crate: 3d"
+        instructions: "The issue is about kornia-3d: point clouds, PnP, RANSAC, registration/ICP, bundle adjustment, pose graphs, stereo, depth, voxel grids, meshes/PLY, camera models. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: algebra"
+        instructions: "The issue is about kornia-algebra: linear algebra, Lie groups (SO3/SE3), small fixed-size matrices, optimizers. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: apriltag"
+        instructions: "The issue is about kornia-apriltag: AprilTag detection. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: bow"
+        instructions: "The issue is about kornia-bow: bag-of-words vocabularies and place recognition. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: calib"
+        instructions: "The issue is about kornia-calib: multi-camera extrinsic calibration and focal self-calibration (lens distortion and undistortion belong to kornia-imgproc). Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: cpp"
+        instructions: "The issue is about kornia-cpp: the C++ bindings. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: image"
+        instructions: "The issue is about kornia-image: the Image type, allocators, color spaces, Arrow/DLPack interop, image errors. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: imgproc"
+        instructions: "The issue is about kornia-imgproc: image processing (color, resize, filters, warps, features, pyramids, morphology, thresholding) on CPU or CUDA. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: io"
+        instructions: "The issue is about kornia-io: image and video I/O (JPEG, PNG, TIFF, WebP, BMP, RVL, GStreamer, V4L2, RTSP). Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: oxide-kernels"
+        instructions: "The issue is about kornia-oxide-kernels: CUDA kernels written in Rust with cuda-oxide. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: tensor"
+        instructions: "The issue is about kornia-tensor: the Tensor type and storage. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: tensor-ops"
+        instructions: "The issue is about kornia-tensor-ops: element-wise and reduction ops on tensors. Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "crate: vlm"
+        instructions: "The issue is about kornia-vlm: vision-language models (SmolVLM and similar). Apply one crate label per crate the issue names or clearly concerns; none if no crate is concerned."
+      - label: "python"
+        instructions: "The issue concerns the Python package (kornia-py, the kornia_rs module, wheels or the .pyi stubs)."
+
 knowledge_base:
   learnings: { scope: local }     # public repo: don't learn from or leak other repos
+  issues: { scope: local }
+  pull_requests: { scope: local }
+  web_search: { enabled: false }  # answers come from the repo and its guidelines
   code_guidelines:
     enabled: true
-    # AGENTS.md and .github/copilot-instructions.md are picked up by default.
+    # Read by default, so not listed: AGENTS.md, CLAUDE.md, .github/copilot-instructions.md
+    # and every root Agent Skill (.claude/skills/<name>/SKILL.md, all of them).
     filePatterns:
       - "CONTRIBUTING.md"
       - "AI_POLICY.md"
       - "best_practices.md"
       - "crates/kornia-imgproc/SIMD.md"
-      - ".claude/skills/kornia-code-review/SKILL.md"
-      - ".claude/skills/kornia-coding-style/SKILL.md"

@@ -1023,8 +1023,8 @@ mod tests {
     /// What it does catch is budget-*specific* breakage: a survivor paired with
     /// another's row, a permutation that only misbehaves on a sparse set, or a
     /// grouping that depends on which keypoints survive — the code paths the
-    /// reorder actually added. Descriptor *values* are the bitwise oracle's job
-    /// (`descriptor_matches_reference_bitwise`), which runs at `n_features = 0`.
+    /// reorder actually added. Descriptor *values* are checked against OpenCV by
+    /// `matches_opencv_within_tolerance`, which runs at `n_features = 0`.
     #[test]
     fn budget_keeps_the_best_and_their_own_descriptors() {
         let (w, h) = (192usize, 144usize);
@@ -1102,6 +1102,35 @@ mod tests {
                     .zip(want)
                     .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "keypoint {i} got a different descriptor under the budget"
+            );
+        }
+    }
+
+    /// Quality gate against OpenCV: both blur modes reproduce `cv2.SIFT`'s
+    /// keypoints and descriptors on `tests/data/sift_opencv.bin` within the
+    /// tolerances of [`super::super::opencv_fixture`].
+    #[test]
+    fn matches_opencv_within_tolerance() {
+        let want = super::super::opencv_fixture::load();
+        let cfg = SiftConfig::default();
+        for fast in [false, true] {
+            let got = detect_and_compute(
+                &mut SiftWorkspace::new(),
+                &want.image,
+                want.w,
+                want.h,
+                &cfg,
+                FirstOctave::Double,
+                usize::MAX,
+                fast,
+            )
+            .unwrap();
+            let label = format!("cpu sift, fast={fast}");
+            super::super::opencv_fixture::assert_close(
+                &got.keypoints,
+                &got.descriptors,
+                &want,
+                &label,
             );
         }
     }

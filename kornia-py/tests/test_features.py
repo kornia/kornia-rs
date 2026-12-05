@@ -2,7 +2,6 @@
 - `kornia_rs.features.match_descriptors` — brute-force Hamming matcher.
 - `kornia_rs.features.match_smnn` — Hamming matcher with kornia's SMNN contract.
 - `kornia_rs.k3d.find_homography` — DLT / RANSAC+refit homography solver.
-- `kornia_rs.k3d.ransac_homography` — legacy 4-point RANSAC (kept for back-compat).
 
 The goal is to pin the public contract: input shapes, dtypes, error paths, and
 rough numerical behavior against known-good synthetic data. We don't compare
@@ -290,19 +289,3 @@ def test_find_homography_ransac_deterministic_with_seed():
     H2, m2 = K.k3d.find_homography(src, dst, method=8, seed=123)
     np.testing.assert_array_equal(H1, H2)
     np.testing.assert_array_equal(m1, m2)
-
-
-# ---------- ransac_homography (backward-compat surface) ----------
-
-
-def test_ransac_homography_still_works():
-    """Legacy entry point must keep its (H, mask, count) return shape."""
-    src, dst, _ = _make_known_homography_pair(n=40, seed=4)
-    H, mask, count = K.k3d.ransac_homography(
-        src, dst, threshold=3.0, min_inliers=10, seed=0
-    )
-    assert H.shape == (3, 3)
-    assert mask.shape == (40,)
-    assert mask.dtype == np.uint8
-    assert count == int(mask.sum())
-    assert count >= 30

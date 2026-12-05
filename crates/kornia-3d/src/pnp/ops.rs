@@ -3,6 +3,18 @@
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use nalgebra::{DMatrix, DVector, Vector4};
 
+/// Whether every component of `v` is finite.
+#[inline]
+pub(crate) fn vec3_is_finite(v: Vec3AF32) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Whether both components of `v` are finite.
+#[inline]
+pub(crate) fn vec2_is_finite(v: Vec2F32) -> bool {
+    v.x.is_finite() && v.y.is_finite()
+}
+
 /// Compute the centroid of a set of points.
 pub(crate) fn compute_centroid(pts: &[Vec3AF32]) -> Vec3AF32 {
     let n = pts.len() as f32;

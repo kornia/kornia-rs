@@ -343,7 +343,7 @@ pub fn triangulate_matched_points_two_cameras<
         if let Some((index, &[a, b])) = thresholds
             .iter()
             .enumerate()
-            .find(|(_, &[a, b])| invalid(a) || invalid(b))
+            .find(|&(_, &[a, b])| invalid(a) || invalid(b))
         {
             let value = if invalid(a) { a } else { b };
             return Err(TriangulationError::InvalidThreshold { index, value });

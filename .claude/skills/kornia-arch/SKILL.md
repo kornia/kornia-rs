@@ -5,7 +5,7 @@ description: Use first when learning or navigating kornia-rs — workspace layou
 
 # kornia-rs architecture
 
-Low-level 3D computer vision library in Rust (edition 2021, MSRV 1.89), with
+Low-level 3D computer vision library in Rust (edition 2024, MSRV 1.89), with
 PyO3/Maturin Python bindings and C++ bindings.
 
 ## Layout
@@ -18,27 +18,20 @@ PyO3/Maturin Python bindings and C++ bindings.
 
 ## Crates
 
-| Crate | Purpose |
-|---|---|
-| `kornia-tensor` | N-dimensional tensor |
-| `kornia-tensor-ops` | Tensor operations |
-| `kornia-image` | `Image<T, C>` built on tensors (`ImageError`) |
-| `kornia-imgproc` | resize, color, filters, warp, features, SIMD kernels |
-| `kornia-oxide-kernels` | CUDA kernels written in Rust (cuda-oxide), shipped as PTX (`ptx` feature); loaded by its own `cuda` feature (hidden `kornia_oxide_kernels::__private::kernel`; NVRTC fallback below sm_75 or without PTX), see `docs/cuda-oxide.md` |
-| `kornia-io` | image/video I/O (turbojpeg, gstreamer, v4l) |
-| `kornia-3d` | ICP, point clouds, stereo |
-| `kornia-algebra` | linear algebra |
-| `kornia-calib` | multi-camera extrinsic calibration (AprilTag BA) |
-| `kornia-apriltag`, `kornia-bow`, `kornia-vlm` | detection, bag of words, VLM (candle) |
-| `kornia` | umbrella crate that re-exports the others |
+The Core Crates table in `AGENTS.md` is the workspace map. Read the target
+crate's `Cargo.toml`, module documentation, and nearby public APIs before
+choosing a home for new code.
 
 The publish set is `PUBLISH_ORDER` / `NOT_PUBLISHED` in `scripts/release_rust.sh`
 (crates with `publish = false` are skipped). Read it there; do not restate it.
 
 ## Feature flags
 
-`ci` = `arrow`, `bincode`, `gstreamer`, `serde`, `turbojpeg` (needs `nasm`),
-`v4l` (needs `clang`). `cuda` is **not** in `ci`: it needs hardware to run, and, in a checkout, needs the cuda-oxide PTX built first (`docs/cuda-oxide.md`). OpenCV
+`ci` = `arrow`, `bincode`, `gstreamer`, `kornia-image/dlpack`, `serde`,
+`turbojpeg` (needs `nasm`), `v4l` (needs `clang`). `cuda` is **not** in `ci`:
+its tests run on a GPU or in the opt-in GPU Sim workflow
+(`.github/workflows/gpu-sim.yml`); in a checkout it needs the cuda-oxide PTX
+built first (`docs/cuda-oxide.md`). OpenCV
 comparison code in `kornia-imgproc` is behind `opencv_bench` and is not built
 by the lint workflow.
 
@@ -55,5 +48,11 @@ by the lint workflow.
   `kornia-algebra` (glam-backed), decompositions from
   `crates/kornia-algebra/src/linalg/` (SVD, Cholesky, rigid), other solvers
   on nalgebra. No hand-rolled inverses, eigen-solvers or `dot`/`cross` helpers.
+  For a nearest rotation see the next line.
+- Nearest rotation to a 3x3 matrix: `Mat3F64::nearest_rotation` (nalgebra SVD). nalgebra's
+  3x3 SVD works on `MᵀM`, so it loses accuracy on thin input, e.g. the covariance of nearly
+  collinear points (kornia-rs#1262). `svd3_f64` is less accurate on general matrices, wrong on
+  small-scale input (absolute Jacobi tolerance, kornia-rs#1283) and wrong on nearly rank-1
+  input; cost of both in `crates/kornia-algebra/benches/bench_linalg.rs`.
 
 See also: `kornia-workflow`, `kornia-coding-style`, `kornia-api-flavor`.
