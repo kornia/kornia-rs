@@ -15,7 +15,7 @@ and [`scripts/tsdf`](../scripts/tsdf).
 | Power mode | MAXN_SUPER (nvpmodel 2) |
 | GPU clock | 1020 MHz (cur = max), checked before every run and after the last one |
 | rustc | 1.99.1, release build, `--features cuda` |
-| Code | kornia-rs `main` with #1605 (raycast range map); accuracy rows with #1609 (no weight cap); CPU raycast column with #1613 (interleaved rays) |
+| Code | kornia-rs `main` with #1605 (raycast range map); accuracy rows with #1609 (no weight cap); raycast columns with #1613 (interleaved CPU rays, shared march) |
 | Open3D | 0.20.0+b6c5e19, CUDA build |
 | Dataset | Replica `room0` and `office0` (NICE-SLAM layout), 1200x680, first 2000 frames |
 
@@ -62,13 +62,13 @@ in brackets, its device time:
 
 | Cell | Backend | Integrate | Integrate p95 | Mesh full, warm | Raycast | Volume MB | Blocks | Triangles |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| room0 2 cm | kornia-rs | **2.63** | **2.98** [2.95-2.98] | **21.2** | **10.4** | **142.9** | 12326 | 792297 |
+| room0 2 cm | kornia-rs | **2.63** | **2.98** [2.95-2.98] | **21.2** | **9.3** | **142.9** | 12326 | 792297 |
 | | Open3D | 3.85 | 4.93 [4.93-5.07] | 32.9 (18.5) | 24.5 (13.8) | 273.4 | 2143 | 789019 |
-| room0 5 cm | kornia-rs | **2.06** | **2.13** [2.13-2.16] | **3.9** | **9.6** | **43.3** | 2033 | 130936 |
+| room0 5 cm | kornia-rs | **2.06** | **2.13** [2.13-2.16] | **3.9** | **9.1** | **43.3** | 2033 | 130936 |
 | | Open3D | 2.55 | 2.94 [2.86-2.94] | 7.4 (4.6) | 20.6 (10.4) | 78.1 | 340 | 130125 |
-| office0 2 cm | kornia-rs | **2.30** | **2.50** [2.50-2.52] | **13.2** | **10.1** | **87.3** | 7133 | 460545 |
+| office0 2 cm | kornia-rs | **2.30** | **2.50** [2.50-2.52] | **13.2** | **8.8** | **87.3** | 7133 | 460545 |
 | | Open3D | 3.13 | 3.80 [3.80-4.10] | 21.1 (13.6) | 25.9 (16.2) | 156.3 | 1216 | 458461 |
-| office0 5 cm | kornia-rs | **1.95** | **2.04** [2.04-2.05] | **2.3** | **8.1** | 41.8 | 1114 | 79228 |
+| office0 5 cm | kornia-rs | **1.95** | **2.04** [2.04-2.05] | **2.3** | **7.5** | 41.8 | 1114 | 79228 |
 | | Open3D | 2.32 | 2.53 [2.53-2.67] | 5.7 (3.9) | 21.8 (10.9) | **39.1** | 216 | 74205 |
 
 Open3D's mesh to host is device time + `.cpu()` per cycle, then the min; its
@@ -76,17 +76,19 @@ raycast to host is timed per call with `.cpu()` of each map, then the min,
 and the bracket is the min device time. `ray_cast` returns new device
 tensors, so each `.cpu()` also allocates new host memory (about 4.7 ms per
 9.8 MB map in these runs); its API has no output buffer to reuse. Ours
-copies into reused `RaycastMaps`. Our GPU raycast column is from a later
-sitting than the rest of the table (the range-map change touches only the
-raycast), at a 1-minute load average of 4-10 from unrelated builds:
-room0 2 cm is the min over 3 interleaved cycles, every other cell one run.
-The CPU raycast column, ours and Open3D's, is from a third, quiet sitting:
-no compiler running, 1-minute load average under 1.5 at each run's start, 3
-interleaved cycles per cell, min of the medians (cycle spread at most 1.7%).
-On the device alone (nsys kernel time) our room0 2 cm raycast is 6.4 ms
-(range map 0.19 ms + march 6.20 ms) against Open3D's 13.8 ms. Volume MB:
-ours is `memory_bytes()` (with the device index and scratch); Open3D's is
-hash capacity x voxel bytes. Block counts are not comparable (8³ vs 16³).
+copies into reused `RaycastMaps`. Our raycast columns (GPU and CPU) are from
+a later, quiet sitting than the rest of the table (#1605 and #1613 touch
+only the raycast): no compiler running, 1-minute load average under 1.5 at
+each CPU run's start, GPU clock locked, 3 interleaved cycles per cell (ours
+against `main` on the GPU, ours and Open3D's on the CPU), min of the medians
+(cycle spread at most 1.7%). Open3D's GPU raycast is from the original
+sitting. On the device alone (nsys kernel time, with #1605 only) our
+room0 2 cm raycast was 6.4 ms (range map 0.19 ms + march 6.20 ms) against
+Open3D's 13.8 ms. The CPU column predates sharing the march between CPU and
+GPU; re-timed after it, ours stays within 1.5% (77.5 / 74.6 / 68.3 / 58.3
+ms). Volume MB: ours is `memory_bytes()` (with the device index and
+scratch); Open3D's is hash capacity x voxel bytes. Block counts are not
+comparable (8³ vs 16³).
 
 CPU, 6 cores:
 

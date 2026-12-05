@@ -1114,10 +1114,6 @@ pub fn raycast_pixel<O: F32Ops, S: VoxelSampler>(
 }
 
 /// [`raycast_pixel`] marching camera z over `[z0, z1)` only.
-///
-/// [`RayState`], [`ray_step`] and [`ray_finish`] repeat this march a step at
-/// a time for the CPU (sharing them made the device kernel 3% slower): change
-/// both; `tsdf_raycast_range_map_is_conservative` checks they agree bitwise.
 #[inline(always)]
 pub fn raycast_pixel_span<O: F32Ops, S: VoxelSampler>(
     rp: &RaycastParams,
@@ -1127,74 +1123,67 @@ pub fn raycast_pixel_span<O: F32Ops, S: VoxelSampler>(
     z0: f32,
     z1: f32,
 ) -> Option<RayHit> {
-    let xn = (px as f32 - rp.cx) * rp.inv_fx;
-    let yn = (py as f32 - rp.cy) * rp.inv_fy;
-    let dir = rot::<O>(&rp.volume_from_camera.r, [xn, yn, 1.0]);
-    let t = rp.volume_from_camera.t;
-    let ray = |z: f32| {
-        [
-            O::fma(dir[0], z, t[0]),
-            O::fma(dir[1], z, t[1]),
-            O::fma(dir[2], z, t[2]),
-        ]
-    };
-    // Per-axis `1 / dir_i`, 0 for an axis the ray does not move along.
-    let inv = |d: f32| if d == 0.0 { 0.0 } else { 1.0 / d };
-    let inv_dir = [inv(dir[0]), inv(dir[1]), inv(dir[2])];
-    let edge = 1i32 << rp.block_log2;
+    let r = RayState::new::<O>(rp, px, py, z0, z1);
     let mut z = z0;
-    // (f, z) of the previous valid sample
     let mut prev: Option<(f32, f32)> = None;
-    let mut hit: Option<(f32, f32, f32, f32)> = None;
+    let mut hit: Option<[f32; 4]> = None;
     for _ in 0..rp.max_steps {
         if !(z < z1) {
             break;
         }
-        let p = ray(z);
-        let g = voxel_from_point(p, rp.inv_voxel);
-        match g.and_then(|g| s.sample(g)) {
-            None => {
-                // Unallocated block: jump to the first one-voxel step past
-                // it, so no sample a voxel-step march takes in another block
-                // is skipped (exit DDA).
-                let steps = match g {
-                    Some(g) => block_exit_steps::<O>(p, g, &inv_dir, edge, rp.inv_voxel),
-                    None => edge as f32,
-                };
-                z = O::fma(steps, rp.voxel_size, z);
-                prev = None;
-            }
-            Some((_, w)) if (w as u32) < rp.weight_threshold => {
-                z += rp.voxel_size;
-                prev = None;
-            }
-            Some((f, _)) => {
-                if let Some((fp, zp)) = prev.filter(|&(fp, _)| fp >= 0.0 && f < 0.0) {
-                    hit = Some((fp, zp, f, z));
-                    break;
-                }
-                prev = Some((f, z));
-                let st = f * rp.trunc;
-                z += if st > rp.voxel_size {
-                    st
-                } else {
-                    rp.voxel_size
-                };
+        match march_sample::<O, S>(rp, s, &r, z, &mut prev) {
+            Ok(next) => z = next,
+            Err(h) => {
+                hit = Some(h);
+                break;
             }
         }
     }
-    let (fp, zp, f, zc) = hit?;
-    let a = fp / (fp - f);
-    let z_hit = O::fma(a, zc - zp, zp);
-    let vertex = [xn * z_hit, yn * z_hit, z_hit];
-    let point = ray(z_hit);
-    let normal = raycast_normal::<O, S>(rp, s, point, vertex);
-    Some(RayHit {
-        z: z_hit,
-        vertex,
-        normal,
-        point,
-    })
+    Some(r.hit::<O, S>(rp, s, hit?))
+}
+
+/// One sample of a march at camera z: the next z, or `Err([fp, zp, f, z])`
+/// at a zero crossing. `prev` is the (f, z) of the previous valid sample.
+#[inline(always)]
+fn march_sample<O: F32Ops, S: VoxelSampler>(
+    rp: &RaycastParams,
+    s: &S,
+    r: &RayState,
+    z: f32,
+    prev: &mut Option<(f32, f32)>,
+) -> Result<f32, [f32; 4]> {
+    let p = r.at::<O>(rp, z);
+    let g = voxel_from_point(p, rp.inv_voxel);
+    match g.and_then(|g| s.sample(g)) {
+        None => {
+            // Unallocated block: jump to the first one-voxel step past
+            // it, so no sample a voxel-step march takes in another block
+            // is skipped (exit DDA).
+            let edge = 1i32 << rp.block_log2;
+            let steps = match g {
+                Some(g) => block_exit_steps::<O>(p, g, &r.inv_dir, edge, rp.inv_voxel),
+                None => edge as f32,
+            };
+            *prev = None;
+            Ok(O::fma(steps, rp.voxel_size, z))
+        }
+        Some((_, w)) if (w as u32) < rp.weight_threshold => {
+            *prev = None;
+            Ok(z + rp.voxel_size)
+        }
+        Some((f, _)) => {
+            if let Some((fp, zp)) = prev.filter(|&(fp, _)| fp >= 0.0 && f < 0.0) {
+                return Err([fp, zp, f, z]);
+            }
+            *prev = Some((f, z));
+            let st = f * rp.trunc;
+            Ok(z + if st > rp.voxel_size {
+                st
+            } else {
+                rp.voxel_size
+            })
+        }
+    }
 }
 
 /// One ray of [`raycast_pixel_span`], marched a step at a time by
@@ -1208,13 +1197,10 @@ pub struct RayState {
     z: f32,
     z1: f32,
     steps: u32,
-    // (f, z) of the previous valid sample, valid when `has_prev`
-    has_prev: bool,
-    fp: f32,
-    zp: f32,
-    // the sample past the zero crossing, set at a hit
-    fc: f32,
-    zc: f32,
+    // (f, z) of the previous valid sample
+    prev: Option<(f32, f32)>,
+    // [fp, zp, f, z] of the zero crossing, set at a hit
+    cross: [f32; 4],
 }
 
 impl RayState {
@@ -1234,11 +1220,8 @@ impl RayState {
             z: z0,
             z1,
             steps: 0,
-            has_prev: false,
-            fp: 0.0,
-            zp: 0.0,
-            fc: 0.0,
-            zc: 0.0,
+            prev: None,
+            cross: [0.0; 4],
         }
     }
 
@@ -1250,6 +1233,23 @@ impl RayState {
             O::fma(self.dir[1], z, t[1]),
             O::fma(self.dir[2], z, t[2]),
         ]
+    }
+
+    /// The hit interpolated across the zero crossing `[fp, zp, f, z]`.
+    #[inline(always)]
+    fn hit<O: F32Ops, S: VoxelSampler>(&self, rp: &RaycastParams, s: &S, c: [f32; 4]) -> RayHit {
+        let [fp, zp, f, zc] = c;
+        let a = fp / (fp - f);
+        let z_hit = O::fma(a, zc - zp, zp);
+        let vertex = [self.xn * z_hit, self.yn * z_hit, z_hit];
+        let point = self.at::<O>(rp, z_hit);
+        let normal = raycast_normal::<O, S>(rp, s, point, vertex);
+        RayHit {
+            z: z_hit,
+            vertex,
+            normal,
+            point,
+        }
     }
 }
 
@@ -1264,8 +1264,8 @@ pub enum RayStatus {
     Hit,
 }
 
-/// One sample of a ray's march: the loop body of [`raycast_pixel_span`],
-/// which the CPU raycast steps several rays through in turn.
+/// One sample of [`raycast_pixel_span`]'s march, so the CPU raycast can
+/// step several rays in turn.
 #[inline(always)]
 pub fn ray_step<O: F32Ops, S: VoxelSampler>(
     rp: &RaycastParams,
@@ -1276,62 +1276,26 @@ pub fn ray_step<O: F32Ops, S: VoxelSampler>(
         return RayStatus::Miss;
     }
     r.steps += 1;
-    let z = r.z;
-    let p = r.at::<O>(rp, z);
-    let g = voxel_from_point(p, rp.inv_voxel);
-    match g.and_then(|g| s.sample(g)) {
-        None => {
-            // Unallocated block: jump to the first one-voxel step past
-            // it, so no sample a voxel-step march takes in another block
-            // is skipped (exit DDA).
-            let edge = 1i32 << rp.block_log2;
-            let steps = match g {
-                Some(g) => block_exit_steps::<O>(p, g, &r.inv_dir, edge, rp.inv_voxel),
-                None => edge as f32,
-            };
-            r.z = O::fma(steps, rp.voxel_size, z);
-            r.has_prev = false;
+    let mut prev = r.prev;
+    let out = march_sample::<O, S>(rp, s, r, r.z, &mut prev);
+    r.prev = prev;
+    match out {
+        Ok(next) => {
+            r.z = next;
+            RayStatus::Marching
         }
-        Some((_, w)) if (w as u32) < rp.weight_threshold => {
-            r.z = z + rp.voxel_size;
-            r.has_prev = false;
-        }
-        Some((f, _)) => {
-            if r.has_prev && r.fp >= 0.0 && f < 0.0 {
-                r.fc = f;
-                r.zc = z;
-                return RayStatus::Hit;
-            }
-            r.has_prev = true;
-            r.fp = f;
-            r.zp = z;
-            let st = f * rp.trunc;
-            r.z = z + if st > rp.voxel_size {
-                st
-            } else {
-                rp.voxel_size
-            };
+        Err(c) => {
+            r.cross = c;
+            RayStatus::Hit
         }
     }
-    RayStatus::Marching
 }
 
 /// The hit of a ray [`ray_step`] returned [`RayStatus::Hit`] for (any
 /// other ray gives garbage).
 #[inline(always)]
 pub fn ray_finish<O: F32Ops, S: VoxelSampler>(rp: &RaycastParams, s: &S, r: &RayState) -> RayHit {
-    let (fp, zp, f, zc) = (r.fp, r.zp, r.fc, r.zc);
-    let a = fp / (fp - f);
-    let z_hit = O::fma(a, zc - zp, zp);
-    let vertex = [r.xn * z_hit, r.yn * z_hit, z_hit];
-    let point = r.at::<O>(rp, z_hit);
-    let normal = raycast_normal::<O, S>(rp, s, point, vertex);
-    RayHit {
-        z: z_hit,
-        vertex,
-        normal,
-        point,
-    }
+    r.hit::<O, S>(rp, s, r.cross)
 }
 
 // ------------------------------------------------------------ range map ----
