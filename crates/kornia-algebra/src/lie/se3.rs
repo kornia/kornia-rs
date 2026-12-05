@@ -111,6 +111,14 @@ impl SE3F32 {
         (self.inverse() * *other).log()
     }
 
+    /// Geodesic (screw) interpolation `self · Exp(t · Log(self⁻¹ · other))`;
+    /// see [`SE3F64::interpolate`].
+    #[inline]
+    pub fn interpolate(&self, other: &Self, t: f32) -> Self {
+        let (upsilon, omega) = self.rminus(other);
+        self.rplus(upsilon * t, omega * t)
+    }
+
     #[inline]
     pub fn lplus(upsilon: Vec3AF32, omega: Vec3AF32, x: &Self) -> Self {
         SE3F32::exp(upsilon, omega) * *x
@@ -554,8 +562,10 @@ impl SE3F64 {
     }
 
     /// Geodesic interpolation `self · Exp(t · Log(self⁻¹ · other))`: the pose
-    /// at fraction `t` of a constant-twist motion from `self` to `other`.
-    /// `t` outside `[0, 1]` extrapolates with the same twist.
+    /// at fraction `t` of a constant-twist (screw) motion from `self` to
+    /// `other`, so the translation is a helix unless the rotation is fixed.
+    /// `t` outside `[0, 1]` extrapolates with the same twist (Solà et al.
+    /// 2018, "A micro Lie theory").
     #[inline]
     pub fn interpolate(&self, other: &Self, t: f64) -> Self {
         let (upsilon, omega) = self.rminus(other);
@@ -2023,10 +2033,72 @@ mod tests_f64 {
             let m = got.matrix().to_cols_array();
             assert_close(&m, &expected.matrix().to_cols_array(), 1e-12);
         }
-        // Pure translation interpolates linearly.
+        // Half the motion twice is the whole motion.
+        let half = a.inverse() * a.interpolate(&b, 0.5);
+        let twice = (a * half * half).matrix().to_cols_array();
+        assert_close(&twice, &b.matrix().to_cols_array(), 1e-11);
+        // Near identity (small-angle branches of log and exp).
+        let (u, w) = twist([2e-9, -1e-9, 3e-9, 1e-9, 2e-9, -1e-9]);
+        let near = a * SE3F64::exp(u, w);
+        let got = a.interpolate(&near, 0.5).matrix().to_cols_array();
+        let want = (a * SE3F64::exp(u * 0.5, w * 0.5)).matrix().to_cols_array();
+        assert_close(&got, &want, 1e-12);
+
+        // Pure translation interpolates linearly, rotation stays identity.
         let p = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(1.0, 2.0, 3.0));
         let q = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(-3.0, 0.0, 5.0));
         let mid = p.interpolate(&q, 0.25);
-        assert_close(&mid.t.to_array(), &[0.0, 1.5, 3.5], 1e-12);
+        let want = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(0.0, 1.5, 3.5));
+        assert_close(
+            &mid.matrix().to_cols_array(),
+            &want.matrix().to_cols_array(),
+            1e-12,
+        );
+    }
+
+    /// Closed form: a quarter turn about the z axis through `c = (1, 0, 0)`
+    /// is a screw; halfway it is the eighth turn about the same axis,
+    /// `x ↦ R(45°)(x − c) + c`, not a straight-line translation.
+    #[test]
+    fn interpolate_is_the_screw_motion() {
+        let rz = |th: f64| SO3F64::exp(Vec3F64::new(0.0, 0.0, th));
+        let c = Vec3F64::new(1.0, 0.0, 0.0);
+        let about_c = |th: f64| SE3F64::new(rz(th), c - rz(th) * c);
+        let quarter = about_c(std::f64::consts::FRAC_PI_2);
+        let got = SE3F64::IDENTITY.interpolate(&quarter, 0.5);
+        let want = about_c(std::f64::consts::FRAC_PI_4);
+        assert_close(
+            &got.matrix().to_cols_array(),
+            &want.matrix().to_cols_array(),
+            1e-12,
+        );
+        // Near π: same axis, angle linear in t.
+        let near_pi = SE3F64::IDENTITY.interpolate(&about_c(3.1), 0.5);
+        assert_close(
+            &near_pi.matrix().to_cols_array(),
+            &about_c(1.55).matrix().to_cols_array(),
+            1e-12,
+        );
+    }
+
+    #[test]
+    fn interpolate_f32_matches_f64() {
+        let xis = [
+            [0.4, -1.0, 2.0, 0.3, -0.5, 0.8],
+            [0.7, 0.1, -0.3, -0.2, 0.9, 0.4],
+            [-2.0, 0.5, 1.0, 1.1, 0.0, -0.6],
+        ];
+        let f = |v: Vec3F64| Vec3AF32::new(v.x as f32, v.y as f32, v.z as f32);
+        for k in 0..2 {
+            let ((ua, wa), (ub, wb)) = (twist(xis[k]), twist(xis[k + 1]));
+            let (a64, b64) = (SE3F64::exp(ua, wa), SE3F64::exp(ub, wb));
+            let (a32, b32) = (SE3F32::exp(f(ua), f(wa)), SE3F32::exp(f(ub), f(wb)));
+            for t in [-0.5, 0.3, 1.0] {
+                let m64 = a64.interpolate(&b64, t).matrix().to_cols_array();
+                let m32 = a32.interpolate(&b32, t as f32).matrix().to_cols_array();
+                let m32: [f64; 16] = std::array::from_fn(|i| m32[i] as f64);
+                assert_close(&m64, &m32, 1e-4);
+            }
+        }
     }
 }

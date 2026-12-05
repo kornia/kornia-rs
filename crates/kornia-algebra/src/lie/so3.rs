@@ -145,6 +145,16 @@ impl SO3F32 {
         (self.inverse() * *other).log()
     }
 
+    /// Geodesic interpolation `self ∘ exp(t · log(self⁻¹ ∘ other))` (slerp)
+    /// along the shortest arc; at exactly π the direction is arbitrary.
+    /// `t = 0` gives `self`, `t = 1` gives `other` up to round-off, other
+    /// values of `t` extrapolate at the same rate (Solà et al. 2018, "A micro
+    /// Lie theory").
+    #[inline]
+    pub fn interpolate(&self, other: &Self, t: f32) -> Self {
+        self.rplus(self.rminus(other) * t)
+    }
+
     #[inline]
     pub fn lplus(tau: Vec3AF32, x: &Self) -> Self {
         SO3F32::exp(tau) * *x
@@ -551,6 +561,16 @@ impl SO3F64 {
         (self.inverse() * *other).log()
     }
 
+    /// Geodesic interpolation `self ∘ exp(t · log(self⁻¹ ∘ other))` (slerp)
+    /// along the shortest arc; at exactly π the direction is arbitrary.
+    /// `t = 0` gives `self`, `t = 1` gives `other` up to round-off, other
+    /// values of `t` extrapolate at the same rate (Solà et al. 2018, "A micro
+    /// Lie theory").
+    #[inline]
+    pub fn interpolate(&self, other: &Self, t: f64) -> Self {
+        self.rplus(self.rminus(other) * t)
+    }
+
     /// Left-plus retraction: `exp(tau) ∘ x`.
     #[inline]
     pub fn lplus(tau: Vec3F64, x: &Self) -> Self {
@@ -728,14 +748,6 @@ impl SO3F64 {
         let skew = Self::hat(v);
         let (a, b) = jacobian_coefficients_f64(v.dot(v));
         Mat3F64::IDENTITY - a * skew + b * (skew * skew)
-    }
-
-    /// Geodesic interpolation `self · Exp(t · Log(self⁻¹ · other))` along the
-    /// shortest arc. `t = 0` gives `self`, `t = 1` gives `other`; other `t`
-    /// extrapolate at the same angular rate.
-    #[inline]
-    pub fn slerp(&self, other: &Self, t: f64) -> Self {
-        self.rplus(self.rminus(other) * t)
     }
 }
 
@@ -1839,30 +1851,71 @@ mod tests_f64 {
     }
 
     #[test]
-    fn slerp_endpoints_rate_and_shortest_arc() {
+    fn interpolate_endpoints_rate_and_shortest_arc() {
         let a = SO3F64::exp(Vec3F64::new(0.3, -0.5, 0.8));
         let b = SO3F64::exp(Vec3F64::new(-0.6, 0.2, 0.4));
-        assert_mat_eq(&a.slerp(&b, 0.0).matrix(), &a.matrix(), EPS);
-        assert_mat_eq(&a.slerp(&b, 1.0).matrix(), &b.matrix(), EPS);
+        assert_mat_eq(&a.interpolate(&b, 0.0).matrix(), &a.matrix(), EPS);
+        assert_mat_eq(&a.interpolate(&b, 1.0).matrix(), &b.matrix(), EPS);
 
         // Same axis: the angle is linear in t, extrapolation included.
         let z = |th: f64| SO3F64::exp(Vec3F64::new(0.0, 0.0, th));
         for (t, th) in [(0.25, 0.5), (-0.5, -0.4), (1.5, 2.0)] {
-            assert_mat_eq(&z(0.2).slerp(&z(1.4), t).matrix(), &z(th).matrix(), EPS);
+            assert_mat_eq(
+                &z(0.2).interpolate(&z(1.4), t).matrix(),
+                &z(th).matrix(),
+                EPS,
+            );
         }
 
         // Half the motion twice is the whole motion.
-        let half = a.inverse() * a.slerp(&b, 0.5);
+        let half = a.inverse() * a.interpolate(&b, 0.5);
         assert_mat_eq(&(a * half * half).matrix(), &b.matrix(), 1e-11);
 
         // `-q` is the same rotation and takes the same (shortest) arc.
         let b_neg = SO3F64::from_array(b.to_array().map(|c| -c));
         for t in [0.1, 0.5, 0.9] {
-            assert_mat_eq(&a.slerp(&b_neg, t).matrix(), &a.slerp(&b, t).matrix(), EPS);
+            assert_mat_eq(
+                &a.interpolate(&b_neg, t).matrix(),
+                &a.interpolate(&b, t).matrix(),
+                EPS,
+            );
         }
         // Near π the arc is still the short one: angle grows as t·θ.
         let far = z(3.1);
-        let mid = SO3F64::IDENTITY.slerp(&far, 0.5);
+        let mid = SO3F64::IDENTITY.interpolate(&far, 0.5);
         assert!((mid.log().length() - 1.55).abs() < EPS);
+
+        // Near identity (log's small-angle branch): still the scaled tangent.
+        let tau = Vec3F64::new(3e-9, -1e-9, 2e-9);
+        let near = a * SO3F64::exp(tau);
+        assert_mat_eq(
+            &a.interpolate(&near, 0.5).matrix(),
+            &(a * SO3F64::exp(tau * 0.5)).matrix(),
+            EPS,
+        );
+    }
+
+    #[test]
+    fn interpolate_f32_matches_f64() {
+        let pairs = [
+            ([0.3, -0.5, 0.8], [-0.6, 0.2, 0.4]),
+            ([1.2, 0.1, -0.7], [0.0, -2.5, 0.3]),
+            ([0.0, 0.0, 0.1], [0.0, 0.0, 3.0]),
+        ];
+        for (u, w) in pairs {
+            let (a64, b64) = (
+                SO3F64::exp(Vec3F64::from_array(u)),
+                SO3F64::exp(Vec3F64::from_array(w)),
+            );
+            let f = |v: [f64; 3]| Vec3AF32::new(v[0] as f32, v[1] as f32, v[2] as f32);
+            let (a32, b32) = (SO3F32::exp(f(u)), SO3F32::exp(f(w)));
+            for t in [-0.5, 0.3, 0.5, 1.0] {
+                let m64 = a64.interpolate(&b64, t).matrix().to_cols_array();
+                let m32 = a32.interpolate(&b32, t as f32).matrix().to_cols_array();
+                for (x, y) in m64.iter().zip(m32.iter()) {
+                    assert!((x - *y as f64).abs() < 1e-5, "{x} vs {y}");
+                }
+            }
+        }
     }
 }
