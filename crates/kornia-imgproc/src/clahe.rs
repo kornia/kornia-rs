@@ -26,9 +26,11 @@
 //! that blend, and against them some pixels differ by 1 (measured with
 //! opencv-python-headless 5.1.0, with or without IPP). How many depends on
 //! the input: a small fraction on noise, whole rows or columns on smooth
-//! gradients, which can be several percent of a small image. The aarch64
-//! parity was not re-measured for these notes. kornia-rs's own output does
-//! not depend on the platform (`f32::mul_add` everywhere).
+//! gradients, which can be several percent of a small image. On aarch64,
+//! against opencv-python-headless 5.1.0, every configuration measured is
+//! byte-identical: noise, ramps, blurred noise and checkerboards, 40×30 to
+//! 1920×1080, clip limits 1 to 40, tile grids 4×4 to 32×32. kornia-rs's own
+//! output does not depend on the platform (`f32::mul_add` everywhere).
 //!
 //! The CUDA path (`cuda/clahe.rs`) is the textual twin of the two host
 //! stages below (NVRTC `fmad=false`, mirrored expression trees), so device

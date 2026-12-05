@@ -28,8 +28,15 @@
 //! rest of the library.
 //!
 //! The `d = 5` tap order ([`BilateralTables::simd_order`]) was calibrated on
-//! OpenCV's aarch64 (NEON) build; OpenCV's non-IPP x86_64 path matches it
-//! too. Measured with opencv-python-headless 5.1.0 on x86_64:
+//! OpenCV's aarch64 (NEON) build. It applies inside the SIMD region, which
+//! ends at the last 16-pixel block boundary (`simd_region_end`), as OpenCV's
+//! NEON loop does. Measured with opencv-python-headless 5.1.0:
+//!
+//! * on aarch64 (carotene and KleidiCV HAL, no IPP), byte-identical in every
+//!   configuration measured: noise, ramps, blurred noise and checkerboards,
+//!   64×15 to 1920×1080, `d` = 3, 5, 7, 9 and `d = 0`;
+//!
+//! and on x86_64:
 //!
 //! * with Intel IPP (enabled by default in the x86_64 wheels), every
 //!   `radius <= 2` (`d <= 5`, or `d <= 0` with
@@ -40,11 +47,14 @@
 //!   to most of the pixels on some smooth ramps. Larger radii differ by 1 on
 //!   a few isolated pixels;
 //! * with `cv2.ipp.setUseIPP(False)`, every radius matches byte for byte,
-//!   except rare isolated pixels.
+//!   except rare isolated pixels. OpenCV's AVX2 loop ends its SIMD region at
+//!   a 32-pixel boundary, so when `width % 32 >= 16` the 16 columns from
+//!   `32 * (width / 32)` run in the SIMD tap order here but in the scalar
+//!   order in OpenCV. Every `radius = 2` difference measured sits in those
+//!   columns.
 //!
-//! The aarch64 parity was not re-measured for these notes. kornia-rs's own
-//! output does not depend on the platform (the NEON row kernel reproduces
-//! the scalar loop).
+//! kornia-rs's own output does not depend on the platform (the NEON row
+//! kernel reproduces the scalar loop).
 //!
 //! [`BilateralTables::simd_order`]: crate::filter::bilateral::BilateralTables::simd_order
 

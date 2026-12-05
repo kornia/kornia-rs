@@ -16,7 +16,8 @@ pub use ops::*;
 mod separable_filter;
 pub use separable_filter::*;
 
-/// Bilateral filter (byte-exact with cv2 without Intel IPP, see module docs).
+/// Bilateral filter (byte-exact with cv2 without Intel IPP, bar rare isolated
+/// pixels; see module docs).
 pub mod bilateral;
 pub use bilateral::bilateral_filter;
 
