@@ -1,10 +1,10 @@
-//! Depth ops: the flying-pixel mask, u16 and f32, CPU and (with
-//! `--features cuda`) device-resident CUDA. The mask has no third-party
-//! equivalent to compare against.
+//! Depth ops: the flying-pixel mask and masked depth invalidation, u16 and f32,
+//! CPU and (with `--features cuda`) device-resident CUDA. These ops have no
+//! third-party equivalent to compare against.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_image::{Image, ImageSize};
-use kornia_imgproc::depth::flying_pixel_mask;
+use kornia_imgproc::depth::{flying_pixel_mask, invalidate_masked_depth};
 
 const SIZES: [(usize, usize); 2] = [(640, 480), (1280, 720)];
 
@@ -92,6 +92,20 @@ fn bench_depth(c: &mut Criterion) {
             group.bench_function(BenchmarkId::new("flying_mask_f32_cuda", &id), |b| {
                 queued(b, &mut || {
                     flying_pixel_mask(&d_src_f32, &mut d_mask, 0.025, 0.02, 4).unwrap()
+                })
+            });
+            let mut d_dst = Image::<u16, 1>::zeros_cuda(size, &stream).unwrap();
+            let mut d_dst_f32 = Image::<f32, 1>::zeros_cuda(size, &stream).unwrap();
+            flying_pixel_mask(&d_src, &mut d_mask, 30.0, 0.02, 4).unwrap();
+            group.bench_function(BenchmarkId::new("remove_flagged_u16_cuda", &id), |b| {
+                queued(b, &mut || {
+                    invalidate_masked_depth(&d_src, &d_mask, &mut d_dst).unwrap()
+                })
+            });
+            flying_pixel_mask(&d_src_f32, &mut d_mask, 0.025, 0.02, 4).unwrap();
+            group.bench_function(BenchmarkId::new("remove_flagged_f32_cuda", &id), |b| {
+                queued(b, &mut || {
+                    invalidate_masked_depth(&d_src_f32, &d_mask, &mut d_dst_f32).unwrap()
                 })
             });
         }
