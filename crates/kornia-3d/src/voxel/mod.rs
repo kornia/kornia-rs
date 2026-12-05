@@ -34,6 +34,7 @@
 
 mod downsample;
 mod grid;
+mod point_map;
 
 #[cfg(feature = "cuda")]
 mod cuda;
@@ -43,6 +44,7 @@ pub use downsample::{
     VoxelDownsampler, VoxelView,
 };
 pub use grid::VoxelGrid;
+pub use point_map::{first_per_voxel, VoxelPointMap};
 
 #[cfg(feature = "cuda")]
 pub use cuda::{CudaNeighbourCounts, CudaVoxelCloud, CudaVoxelFilter, MAX_CUDA_VOXEL_POINTS};
@@ -65,6 +67,15 @@ pub enum VoxelError {
     /// The voxel size is not finite and positive.
     #[error("voxel size must be finite and positive, got {0}")]
     InvalidVoxelSize(f64),
+
+    /// A per-voxel point cap of 0, or one whose slab size overflows.
+    #[error("max points per voxel must be in 1..={max}, got {got}")]
+    InvalidMaxPoints {
+        /// Cap given.
+        got: usize,
+        /// Largest supported cap.
+        max: usize,
+    },
 
     /// The grid origin has a non-finite coordinate.
     #[error("voxel grid origin must be finite, got {0:?}")]
