@@ -15,8 +15,8 @@
 //!
 //! Returns are all named structs ([`FastCorner`], [`CellKeypoint`],
 //! [`PyramidKeypoint`]) so adding fields later is non-breaking.
+use crate::parallel::prelude::*;
 use kornia_image::Image;
-use rayon::prelude::*;
 
 use super::fast::fast_detect_rows_u8_serial;
 

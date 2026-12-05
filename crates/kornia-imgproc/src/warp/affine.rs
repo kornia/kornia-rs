@@ -1,7 +1,9 @@
 use std::f32::consts::PI;
 
 use kornia_image::{Image, ImageError};
-use rayon::prelude::*;
+// Rayon's iterator traits; the serial build needs none of the stand-in's.
+#[cfg(feature = "rayon")]
+use crate::parallel::prelude::*;
 
 use super::kernels::process_affine_span;
 use crate::interpolation::{validate_interpolation, InterpolationMode};
@@ -373,8 +375,6 @@ pub fn warp_affine_u8<const C: usize>(
     dst: &mut Image<u8, C>,
     m: &[f32; 6],
 ) -> Result<(), ImageError> {
-    use rayon::prelude::*;
-
     // Device pairs route to the CUDA u8 kernel (bit-identical output — the
     // kernel mirrors this function's span + Q16/Q10 arithmetic; see
     // `cuda::warp_affine_u8`). Mixed host/device pairs are a typed error;

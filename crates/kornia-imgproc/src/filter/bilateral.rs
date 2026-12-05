@@ -25,8 +25,8 @@
 //! rest of the library.
 
 use crate::clahe::reflect_101;
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
-use rayon::prelude::*;
 
 /// OpenCV's `v_exp_default_32f` polynomial (core/hal/intrin_math.hpp),
 /// transcribed operation-for-operation with `f32::mul_add` standing in for

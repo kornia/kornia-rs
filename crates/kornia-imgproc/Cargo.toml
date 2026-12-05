@@ -199,6 +199,8 @@ imageproc = { workspace = true }
 kornia-io = { workspace = true }
 ndarray = { workspace = true, features = ["rayon"] }
 rand = { workspace = true }
+# Benches that pin pool sizes; the library's own `rayon` feature is separate.
+rayon = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Process CPU clock for `bench_frontend`.

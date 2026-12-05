@@ -3,7 +3,7 @@
 //! Algorithm file: LUT precompute + row parallelism only — the per-row gather
 //! lives in [`super::kernels::nearest_row_u8`] (the per-arch seam).
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use super::kernels::{nearest_row_u8, NearestXMap};
 

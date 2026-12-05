@@ -1,7 +1,7 @@
 use std::ops::ControlFlow;
 
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError, ImageSize};
-use rayon::prelude::*;
 
 #[derive(Clone, Copy, PartialEq)]
 enum PixelType {
