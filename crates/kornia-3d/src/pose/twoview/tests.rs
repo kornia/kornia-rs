@@ -1787,7 +1787,7 @@ fn two_view_with_outliers(
     (x1, x2)
 }
 
-/// With `refit`, LO+ and DEGENSAC only replace the winner through the
+/// With `refit`, LO-RANSAC and DEGENSAC only replace the winner through the
 /// incumbent, so the returned mask, count and score are exactly those of the
 /// returned model.
 #[test]
@@ -1834,7 +1834,7 @@ fn fundamental_refit_returns_the_mask_of_its_model() -> Result<(), TwoViewError>
     Ok(())
 }
 
-/// The homography DLT refit is kept when it beats the four-point winner on all
+/// A homography local optimization is kept when it beats the four-point winner on all
 /// matches, and the result describes it: mask, count and residual sum are the refit's.
 #[test]
 fn homography_refit_returns_its_own_mask() -> Result<(), TwoViewError> {
@@ -1866,6 +1866,7 @@ fn homography_refit_returns_its_own_mask() -> Result<(), TwoViewError> {
 
     let plain_params = RansacParams {
         threshold: 2.0,
+        refit: false,
         ..Default::default()
     };
     let refit_params = RansacParams {
@@ -2021,8 +2022,8 @@ fn two_view_uses_the_epipolar_pose_when_homography_ransac_fails() {
 }
 
 /// When the homography wins but none of its poses is unambiguous, the estimate
-/// returns the epipolar pose. On the MH01 matches the homography, forced to
-/// win, ends in `AmbiguousCheirality` (22 against 19 points in front).
+/// returns the epipolar pose. On the MH01 matches the minimal-sample
+/// homography of seed 2, forced to win, ends in `AmbiguousCheirality`.
 #[test]
 fn two_view_falls_back_to_the_epipolar_pose_when_the_homography_is_ambiguous() {
     let pts1: Vec<Vec2F64> = MH01_ORB_MATCHES
@@ -2044,7 +2045,7 @@ fn two_view_falls_back_to_the_epipolar_pose_when_the_homography_is_ambiguous() {
                 min_inliers: 8,
                 threshold: 4.0,
                 random_seed: Some(2),
-                refit: true,
+                refit: false,
                 ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
             })
             .homography_inlier_ratio(homography_inlier_ratio)
@@ -2214,10 +2215,13 @@ fn two_view_reports_an_ambiguous_epipolar_pose() {
 /// `TwoViewEstimator::default()` runs the seven-point fundamental solver: it
 /// returns exactly the explicit `Fundamental7ptSolver` pose on a scene with
 /// outliers where the eight-point solver returns a different one.
+/// The scene (seed 2) is one where the two solvers still differ under
+/// LO-RANSAC: with local optimization both reach the same pose on many
+/// scenes, including the earlier seed 11.
 #[test]
 fn default_epipolar_solver_is_the_seven_point_solver() -> Result<(), TwoViewError> {
-    let (x1, mut x2, _, _, k) = synthetic_two_view(150, 0.5, 11);
-    let mut lcg = 0x5EED_u64;
+    let (x1, mut x2, _, _, k) = synthetic_two_view(150, 0.5, 2);
+    let mut lcg = 0x5EED_u64 ^ 2;
     for p in x2.iter_mut().skip(105) {
         *p = Vec2F64::new(lcg_next(&mut lcg) * 640.0, lcg_next(&mut lcg) * 480.0);
     }
@@ -2241,5 +2245,121 @@ fn default_epipolar_solver_is_the_seven_point_solver() -> Result<(), TwoViewErro
         eight.rotation.to_cols_array(),
         "the scene must tell the seven- and eight-point solvers apart"
     );
+    Ok(())
+}
+
+/// Whether `result`'s mask, count and residual sum are those of its model at
+/// the inclusive `thresh_sq`, under `residual`.
+fn describes_its_model(
+    result: &RansacResult<Mat3F64>,
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    thresh_sq: f64,
+    residual: impl Fn(&Mat3F64, Vec2F64, Vec2F64) -> f64,
+) -> bool {
+    let errors: Vec<f64> = x1
+        .iter()
+        .zip(x2)
+        .map(|(&p, &q)| residual(&result.model, p, q))
+        .collect();
+    let mask: Vec<bool> = errors.iter().map(|&e| e <= thresh_sq).collect();
+    let sum: f64 = errors.iter().filter(|&&e| e <= thresh_sq).sum();
+    result.inliers == mask
+        && result.inlier_count == mask.iter().filter(|&&b| b).count()
+        && (result.residual_sum - sum).abs() <= 1e-9 * sum.max(1.0)
+}
+
+/// With `refit`, local optimization runs during sampling: its polished
+/// support tightens the adaptive cap, so the run stops earlier than plain
+/// RANSAC with the same seed, and returns at least as many inliers.
+#[test]
+fn lo_ransac_polishes_during_sampling_and_stops_earlier() -> Result<(), TwoViewError> {
+    let (x1, x2) = two_view_with_outliers(180, 120, 1.0, 7);
+    let (_, _, _, _, k) = synthetic_two_view(1, 0.0, 7);
+    let base = RansacParams {
+        threshold: 1.0,
+        min_inliers: 8,
+        max_iterations: 20_000,
+        confidence: 0.9999,
+        random_seed: Some(3),
+        refit: false,
+    };
+    let lo = RansacParams {
+        refit: true,
+        ..base
+    };
+    let sampson_px = |f: &Mat3F64, p: Vec2F64, q: Vec2F64| sampson::sampson(&coeffs(f), p, q);
+    let k_inv = k.inverse();
+    let sampson_e = |e: &Mat3F64, p: Vec2F64, q: Vec2F64| {
+        sampson::sampson(&coeffs(&(k_inv.transpose() * *e * k_inv)), p, q)
+    };
+    for (name, plain, polished) in [
+        (
+            "F7",
+            ransac_fundamental(&x1, &x2, &base)?,
+            ransac_fundamental(&x1, &x2, &lo)?,
+        ),
+        (
+            "F8",
+            ransac_fundamental_8point(&x1, &x2, &base)?,
+            ransac_fundamental_8point(&x1, &x2, &lo)?,
+        ),
+    ] {
+        assert!(
+            plain.num_iterations > 50,
+            "{name}: LO must start during sampling"
+        );
+        assert!(polished.inlier_count >= plain.inlier_count, "{name}");
+        assert!(
+            polished.num_iterations < plain.num_iterations,
+            "{name}: the cap did not see LO ({} vs {} draws)",
+            polished.num_iterations,
+            plain.num_iterations
+        );
+        assert!(
+            describes_its_model(&polished, &x1, &x2, 1.0, sampson_px),
+            "{name}"
+        );
+    }
+    let plain = ransac_essential_5pt(&x1, &x2, &k, &k, &base)?;
+    let polished = ransac_essential_5pt(&x1, &x2, &k, &k, &lo)?;
+    assert!(
+        plain.num_iterations > 50,
+        "E: LO must start during sampling"
+    );
+    assert!(polished.inlier_count >= plain.inlier_count);
+    assert!(
+        polished.num_iterations < plain.num_iterations,
+        "E: the cap did not see LO"
+    );
+    assert!(describes_its_model(&polished, &x1, &x2, 1.0, sampson_e));
+    Ok(())
+}
+
+/// Below the start draw, LO runs once, on the best minimal model, when
+/// sampling stops: a short run is never left unpolished.
+#[test]
+fn lo_ransac_polishes_a_short_run_once_sampling_stops() -> Result<(), TwoViewError> {
+    let (x1, x2) = two_view_with_outliers(180, 120, 1.0, 7);
+    let base = RansacParams {
+        threshold: 1.0,
+        min_inliers: 8,
+        max_iterations: 20,
+        confidence: 0.9999,
+        random_seed: Some(3),
+        refit: false,
+    };
+    let plain = ransac_fundamental(&x1, &x2, &base)?;
+    let polished = ransac_fundamental(
+        &x1,
+        &x2,
+        &RansacParams {
+            refit: true,
+            ..base
+        },
+    )?;
+    assert_eq!(plain.num_iterations, 20);
+    assert_eq!(polished.num_iterations, 20);
+    assert!(polished.inlier_count > plain.inlier_count);
     Ok(())
 }

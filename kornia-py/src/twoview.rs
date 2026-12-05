@@ -205,11 +205,11 @@ fn solver_repr(name: &str, ransac: &RansacParams) -> String {
 ///
 /// Args:
 ///     max_iterations: RANSAC iteration cap. Default 2000.
-///     threshold: inlier Sampson threshold in pixels, inclusive. Default 1.0.
+///     threshold: inlier Sampson threshold in pixels, inclusive. Default 0.5.
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
-///     refit: after sampling, run LO+ threshold annealing and DEGENSAC on the
-///         inliers. Default False.
+///     refit: LO-RANSAC (local optimization of every new best minimal
+///         model that gains support, then DEGENSAC once). Default True.
 #[pyclass(name = "Fundamental7ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyFundamental7ptSolver {
@@ -220,7 +220,7 @@ pub struct PyFundamental7ptSolver {
 impl PyFundamental7ptSolver {
     #[new]
     #[pyo3(
-        text_signature = "(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=False)"
+        text_signature = "(max_iterations=2000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
     )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
@@ -263,11 +263,11 @@ impl PyFundamental7ptSolver {
 ///
 /// Args:
 ///     max_iterations: RANSAC iteration cap. Default 2000.
-///     threshold: inlier Sampson threshold in pixels, inclusive. Default 1.0.
+///     threshold: inlier Sampson threshold in pixels, inclusive. Default 0.5.
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
-///     refit: after sampling, run LO+ threshold annealing and DEGENSAC on the
-///         inliers. Default False.
+///     refit: LO-RANSAC (local optimization of every new best minimal
+///         model that gains support, then DEGENSAC once). Default True.
 #[pyclass(name = "Fundamental8ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyFundamental8ptSolver {
@@ -278,7 +278,7 @@ pub struct PyFundamental8ptSolver {
 impl PyFundamental8ptSolver {
     #[new]
     #[pyo3(
-        text_signature = "(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=False)"
+        text_signature = "(max_iterations=2000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
     )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
@@ -321,11 +321,11 @@ impl PyFundamental8ptSolver {
 ///
 /// Args:
 ///     max_iterations: RANSAC iteration cap. Default 2000.
-///     threshold: inlier Sampson threshold in pixels, inclusive. Default 1.0.
+///     threshold: inlier Sampson threshold in pixels, inclusive. Default 0.5.
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
-///     refit: accepted so the three solvers share one signature; essential
-///         estimation ignores it. Default False.
+///     refit: LO-RANSAC (robust Levenberg–Marquardt in `(R, t)` of every new
+///         best minimal model). Default True.
 #[pyclass(name = "EssentialNister5ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyEssentialNister5ptSolver {
@@ -336,7 +336,7 @@ pub struct PyEssentialNister5ptSolver {
 impl PyEssentialNister5ptSolver {
     #[new]
     #[pyo3(
-        text_signature = "(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=False)"
+        text_signature = "(max_iterations=2000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
     )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
@@ -610,12 +610,11 @@ impl PyTwoViewEstimator {
 ///     pts1, pts2: `(N, 2)` float64 matched pixel coordinates (N ≥ 8).
 ///     k1: `(3, 3)` float64 intrinsics for view 1.
 ///     k2: `(3, 3)` float64 intrinsics for view 2. If `None`, reuses `k1`.
-///     ransac_threshold: inlier threshold in pixels (Sampson for F,
-///                       reprojection for H). Default 1.0.
+///     ransac_threshold: epipolar-arm inlier threshold in pixels (Sampson
+///                       distance). Default 0.5.
 ///     max_iterations: RANSAC iteration cap. Default 2000.
 ///     min_inliers_f / min_inliers_h: required inliers to accept each model.
-///         Default 15 each. The H arm refits its inliers and the F arm does
-///         not, as in Rust.
+///         Default 15 each. Both arms run LO-RANSAC, as in Rust.
 ///     homography_inlier_ratio: prefer H when
 ///         `H_inliers > homography_inlier_ratio * F_inliers`. Default 0.8.
 ///     min_parallax_deg: minimum parallax for triangulation. Default 1.0.
@@ -625,6 +624,8 @@ impl PyTwoViewEstimator {
 ///         (on-manifold; translation-direction priority).
 ///     refine: post-cheirality refinement — `"lm"` (default; LM on Σ Sampson²
 ///         with `[0.5, 0.25]` annealing) or `"none"` (skip refinement).
+///     homography_threshold: keyword-only; homography-arm inlier threshold
+///         in pixels (transfer error). Default 1.0.
 ///
 /// Returns:
 ///     `TwoViewPose` with rotation, unit translation direction, inlier mask,
@@ -633,7 +634,7 @@ impl PyTwoViewEstimator {
 /// Raises ValueError on bad shapes, unknown `solver`/`refine` value, or RANSAC failure.
 #[pyfunction(name = "two_view_estimate")]
 #[pyo3(
-    text_signature = "(pts1, pts2, k1, k2=None, ransac_threshold=1.0, max_iterations=2000, min_inliers_f=15, min_inliers_h=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0, solver='fundamental_7pt', refine='lm')"
+    text_signature = "(pts1, pts2, k1, k2=None, ransac_threshold=0.5, max_iterations=2000, min_inliers_f=15, min_inliers_h=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0, solver='fundamental_7pt', refine='lm', *, homography_threshold=1.0)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -649,6 +650,8 @@ impl PyTwoViewEstimator {
     seed=RansacParams::DEFAULT.random_seed,
     solver="fundamental_7pt",
     refine="lm",
+    *,
+    homography_threshold=TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.threshold,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn two_view_estimate_py(
@@ -666,6 +669,7 @@ pub fn two_view_estimate_py(
     seed: Option<u64>,
     solver: &str,
     refine: &str,
+    homography_threshold: f64,
 ) -> PyResult<PyTwoViewPose> {
     let (x1, x2, k1_mat, k2_mat) = unpack_two_view_inputs(&pts1, &pts2, &k1, k2.as_ref())?;
 
@@ -679,7 +683,7 @@ pub fn two_view_estimate_py(
     };
     let ransac_h = RansacParams {
         max_iterations,
-        threshold: ransac_threshold,
+        threshold: homography_threshold,
         min_inliers: min_inliers_h,
         random_seed: seed,
         ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC

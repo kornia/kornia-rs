@@ -183,7 +183,9 @@ fn pack_pnp_result<'py>(
 ///     max_iterations: RANSAC iteration cap (default 1000).
 ///     confidence: target probability of an all-inlier sample, finite and
 ///         strictly between 0 and 1 (default 0.9999).
-///     lo_every: frequency of local optimization passes; 0 disables LO (default 0).
+///     lo_every: also refit the best pose after every `lo_every` minimal poses
+///         that replace it; 0 disables this periodic refit (default 0). It
+///         does not disable LO-RANSAC, which `refit` controls.
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
 ///     use_sprt: enable Wald's Sequential Probability Ratio Test to reject bad
@@ -191,10 +193,15 @@ fn pack_pnp_result<'py>(
 ///     sprt_epsilon: expected inlier ratio passed to SPRT when `use_sprt=True`
 ///         (default 0.5).
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
-///     refit: after sampling, refit the pose on the inliers (linear EPnP,
-///         then Levenberg-Marquardt from that pose) and, unless that refit was
-///         kept with LM on an unchanged inlier set, polish the incumbent with
-///         LM, keeping a polish only if it loses no inliers (default `True`).
+///     refit: LO-RANSAC, and a final refit (default `True`). During
+///         sampling, from draw `min(50, max_iterations)` on, every minimal
+///         pose with more inliers than any before is refined by Huber
+///         Levenberg-Marquardt on at most 128 correspondences within 1.5
+///         thresholds of it. After sampling, the pose is refit on the inliers
+///         (linear EPnP, then Levenberg-Marquardt from that pose) and, unless
+///         that refit was kept with LM on an unchanged inlier set, the
+///         incumbent is polished with LM, keeping a polish only if it loses
+///         no inliers.
 ///
 /// Returns:
 ///     `(R, t, inlier_mask, inlier_count)` where:
@@ -283,16 +290,23 @@ pub fn solve_pnp_ransac_py<'py>(
 ///     max_iterations: RANSAC iteration cap (default 1000).
 ///     confidence: target probability of an all-inlier sample, finite and
 ///         strictly between 0 and 1 (default 0.9999).
-///     lo_every: frequency of local optimization passes; 0 disables LO (default 0).
+///     lo_every: also refit the best pose after every `lo_every` minimal poses
+///         that replace it; 0 disables this periodic refit (default 0). It
+///         does not disable LO-RANSAC, which `refit` controls.
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
 ///     use_sprt: enable Wald's SPRT (default `False`).
 ///     sprt_epsilon: expected inlier ratio for SPRT (default 0.5).
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
-///     refit: after sampling, refit the pose on the inliers (linear EPnP,
-///         then Levenberg-Marquardt from that pose) and, unless that refit was
-///         kept with LM on an unchanged inlier set, polish the incumbent with
-///         LM, keeping a polish only if it loses no inliers (default `True`).
+///     refit: LO-RANSAC, and a final refit (default `True`). During
+///         sampling, from draw `min(50, max_iterations)` on, every minimal
+///         pose with more inliers than any before is refined by Huber
+///         Levenberg-Marquardt on at most 128 correspondences within 1.5
+///         thresholds of it. After sampling, the pose is refit on the inliers
+///         (linear EPnP, then Levenberg-Marquardt from that pose) and, unless
+///         that refit was kept with LM on an unchanged inlier set, the
+///         incumbent is polished with LM, keeping a polish only if it loses
+///         no inliers.
 ///
 /// Returns:
 ///     `(R, t, inlier_mask, inlier_count)` with the same shapes as

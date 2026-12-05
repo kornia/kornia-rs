@@ -39,6 +39,8 @@
 use kornia_algebra::{linalg::svd::svd3_f64, Mat3F64, Vec2F64, Vec3F64};
 use nalgebra::SMatrix;
 
+use super::normalize::{hartley_of, hartley_transform};
+
 /// Error type for fundamental matrix estimation.
 #[derive(thiserror::Error, Debug)]
 pub enum FundamentalError {
@@ -109,6 +111,13 @@ pub fn fundamental_8point(x1: &[Vec2F64], x2: &[Vec2F64]) -> Result<Mat3F64, Fun
         return Err(FundamentalError::InvalidInput);
     }
 
+    // The Householder kernel is an exact eight-row solver: its eight
+    // reflections intentionally leave the ninth coordinate as the null
+    // vector. Non-minimal fits form AᵀA so every correspondence contributes
+    // to the least-squares estimate.
+    if x1.len() != 8 {
+        return fundamental_lsq(x1, x2, 0..x1.len());
+    }
     let (x1n, t1) = normalize_points_2d(x1);
     let (x2n, t2) = normalize_points_2d(x2);
     if !points_are_finite(&x1n)
@@ -118,17 +127,91 @@ pub fn fundamental_8point(x1: &[Vec2F64], x2: &[Vec2F64]) -> Result<Mat3F64, Fun
     {
         return Err(FundamentalError::InvalidInput);
     }
+    let fvec = null_vector_householder(&x1n, &x2n)?;
+    denormalized_rank2(&fvec, &t1, &t2)
+}
 
-    // Null-vector of A (the n×9 design matrix). The Householder kernel is an
-    // exact eight-row solver: its eight reflections intentionally leave the
-    // ninth coordinate as the null vector. For non-minimal fits, form AᵀA so
-    // every correspondence contributes to the least-squares estimate.
-    let fvec = if x1n.len() == 8 {
-        null_vector_householder(&x1n, &x2n)
-    } else {
-        null_vector_mtm(&x1n, &x2n)
-    }?;
+/// Least-squares eight-point fundamental matrix of the correspondences
+/// `x1[i] ↔ x2[i]` for `i` in `idx`, in pixels and of rank two: the
+/// non-minimal path of [`fundamental_8point`], on a subset and without
+/// allocating, for local optimization.
+///
+/// # Errors
+///
+/// [`FundamentalError::InvalidInput`] for fewer than eight indices or
+/// non-finite points, and the errors of [`fundamental_8point`] for
+/// degenerate correspondences.
+pub(crate) fn fundamental_8point_indices(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    idx: &[usize],
+) -> Result<Mat3F64, FundamentalError> {
+    if idx.len() < 8 {
+        return Err(FundamentalError::InvalidInput);
+    }
+    fundamental_lsq(x1, x2, idx.iter().copied())
+}
 
+/// Hartley-normalized AᵀA fit of the correspondences `idx`, then rank two
+/// and denormalization. Normalized coordinates are formed on the fly.
+fn fundamental_lsq<I: Iterator<Item = usize> + Clone>(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    idx: I,
+) -> Result<Mat3F64, FundamentalError> {
+    let n1 = hartley_of(x1, idx.clone());
+    let n2 = hartley_of(x2, idx.clone());
+    let (t1, t2) = (hartley_transform(n1), hartley_transform(n2));
+    if !matrix_is_finite(&t1) || !matrix_is_finite(&t2) {
+        return Err(FundamentalError::InvalidInput);
+    }
+    let normalized = |p: Vec2F64, (mx, my, scale): (f64, f64, f64)| {
+        Vec2F64::new((p.x - mx) * scale, (p.y - my) * scale)
+    };
+    let fvec = null_vector_mtm(idx.map(|i| (normalized(x1[i], n1), normalized(x2[i], n2))))?;
+    denormalized_rank2(&fvec, &t1, &t2)
+}
+
+/// Least-squares null vector of the design matrix of the normalized
+/// correspondences `pairs`: accumulate M = AᵀA (9×9 symmetric) via rank-1
+/// outer products, then take the eigenvector of the smallest eigenvalue.
+#[inline]
+fn null_vector_mtm(
+    pairs: impl Iterator<Item = (Vec2F64, Vec2F64)>,
+) -> Result<[f64; 9], FundamentalError> {
+    let mut m = [[0.0f64; 9]; 9];
+    for (p1, p2) in pairs {
+        let (x, y) = (p1.x, p1.y);
+        let (xp, yp) = (p2.x, p2.y);
+        let row = [xp * x, xp * y, xp, yp * x, yp * y, yp, x, y, 1.0];
+        if row.iter().any(|value| !value.is_finite()) {
+            return Err(FundamentalError::InvalidInput);
+        }
+        for a in 0..9 {
+            let ra = row[a];
+            for b in a..9 {
+                m[a][b] += ra * row[b];
+            }
+        }
+    }
+    for a in 0..9 {
+        for b in 0..a {
+            m[a][b] = m[b][a];
+        }
+    }
+    if m.iter().flatten().any(|value| !value.is_finite()) {
+        return Err(FundamentalError::InvalidInput);
+    }
+    smallest_eigenvector_9x9_sym(&m)
+}
+
+/// The fundamental matrix of the normalized-frame null vector `fvec`: rank
+/// two enforced, then `F = T2ᵀ F T1`.
+fn denormalized_rank2(
+    fvec: &[f64; 9],
+    t1: &Mat3F64,
+    t2: &Mat3F64,
+) -> Result<Mat3F64, FundamentalError> {
     let f = Mat3F64::from_cols(
         Vec3F64::new(fvec[0], fvec[3], fvec[6]),
         Vec3F64::new(fvec[1], fvec[4], fvec[7]),
@@ -137,11 +220,7 @@ pub fn fundamental_8point(x1: &[Vec2F64], x2: &[Vec2F64]) -> Result<Mat3F64, Fun
     if !matrix_is_finite(&f) {
         return Err(FundamentalError::SvdFailure);
     }
-
-    let f_rank2 = enforce_rank2(&f)?;
-
-    // Denormalize: F = T2^T * F * T1
-    let f_denorm = t2.transpose() * f_rank2 * t1;
+    let f_denorm = t2.transpose() * enforce_rank2(&f)? * *t1;
     if matrix_is_finite(&f_denorm) {
         Ok(f_denorm)
     } else {
@@ -343,38 +422,6 @@ unsafe fn apply_reflector_col_avx2(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
     }
 }
 
-/// Least-squares null-vector path for more than eight correspondences:
-/// accumulate M = AᵀA (9×9 symmetric) via rank-1 outer products, then take
-/// the eigenvector of the smallest eigenvalue.
-#[inline]
-fn null_vector_mtm(x1n: &[Vec2F64], x2n: &[Vec2F64]) -> Result<[f64; 9], FundamentalError> {
-    let mut m = [[0.0f64; 9]; 9];
-    for i in 0..x1n.len() {
-        let (x, y) = (x1n[i].x, x1n[i].y);
-        let (xp, yp) = (x2n[i].x, x2n[i].y);
-        let row = [xp * x, xp * y, xp, yp * x, yp * y, yp, x, y, 1.0];
-        if row.iter().any(|value| !value.is_finite()) {
-            return Err(FundamentalError::InvalidInput);
-        }
-        for a in 0..9 {
-            let ra = row[a];
-            for b in a..9 {
-                m[a][b] += ra * row[b];
-            }
-        }
-    }
-    for a in 0..9 {
-        for b in 0..a {
-            m[a][b] = m[b][a];
-        }
-    }
-
-    if m.iter().flatten().any(|value| !value.is_finite()) {
-        return Err(FundamentalError::InvalidInput);
-    }
-    smallest_eigenvector_9x9_sym(&m)
-}
-
 /// Smallest-eigenvector of a 9×9 symmetric PSD matrix.
 ///
 /// Non-minimal fits are noisy, so their smallest eigenvalue is generally not
@@ -414,42 +461,12 @@ pub fn sampson_distance(f: &Mat3F64, x1: &Vec2F64, x2: &Vec2F64) -> f64 {
 }
 
 fn normalize_points_2d(x: &[Vec2F64]) -> (Vec<Vec2F64>, Mat3F64) {
-    let n = x.len() as f64;
-    let mut mx = 0.0;
-    let mut my = 0.0;
-    for p in x {
-        mx += p.x;
-        my += p.y;
-    }
-    mx /= n;
-    my /= n;
-
-    let mut mean_dist = 0.0;
-    for p in x {
-        let dx = p.x - mx;
-        let dy = p.y - my;
-        mean_dist += (dx * dx + dy * dy).sqrt();
-    }
-    mean_dist /= n;
-
-    let scale = if mean_dist > 0.0 {
-        std::f64::consts::SQRT_2 / mean_dist
-    } else {
-        1.0
-    };
-
-    let mut xn = Vec::with_capacity(x.len());
-    for p in x {
-        xn.push(Vec2F64::new((p.x - mx) * scale, (p.y - my) * scale));
-    }
-
-    let t = Mat3F64::from_cols(
-        Vec3F64::new(scale, 0.0, 0.0),
-        Vec3F64::new(0.0, scale, 0.0),
-        Vec3F64::new(-scale * mx, -scale * my, 1.0),
-    );
-
-    (xn, t)
+    let (mx, my, scale) = hartley_of(x, 0..x.len());
+    let xn = x
+        .iter()
+        .map(|p| Vec2F64::new((p.x - mx) * scale, (p.y - my) * scale))
+        .collect();
+    (xn, hartley_transform((mx, my, scale)))
 }
 
 #[inline]
@@ -476,6 +493,19 @@ fn enforce_rank2(f: &Mat3F64) -> Result<Mat3F64, FundamentalError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fundamental_8point_indices_is_the_non_minimal_fit_on_a_subset() {
+        let (x1, x2, _) = make_test_correspondences();
+        let mut x2_bad = x2.clone();
+        // An outlier outside `idx` is ignored.
+        x2_bad[0] = Vec2F64::new(1e4, -1e4);
+        let idx: Vec<usize> = (1..x1.len()).collect();
+        let sub = fundamental_8point_indices(&x1, &x2_bad, &idx).unwrap();
+        let all = fundamental_8point(&x1[1..], &x2[1..]).unwrap();
+        assert_eq!(<[f64; 9]>::from(sub), <[f64; 9]>::from(all));
+        assert!(fundamental_8point_indices(&x1, &x2, &idx[..7]).is_err());
+    }
 
     /// Shared test setup: well-conditioned correspondences from a known two-camera geometry.
     /// Returns (x1, x2, F_true) where x2^T * F_true * x1 = 0 for all pairs.
@@ -693,7 +723,7 @@ mod tests {
         let (x1n, _) = normalize_points_2d(&x1);
         let (x2n, _) = normalize_points_2d(&x2);
 
-        let v = null_vector_mtm(&x1n, &x2n).unwrap();
+        let v = null_vector_mtm(x1n.iter().copied().zip(x2n.iter().copied())).unwrap();
         let norm = vec9_norm(&v);
         assert!((norm - 1.0).abs() < 1e-8, "null vector not unit: {norm}");
 
@@ -710,7 +740,7 @@ mod tests {
         let (x2n, _) = normalize_points_2d(&x2[..8]);
 
         let vh = null_vector_householder(&x1n, &x2n).unwrap();
-        let vm = null_vector_mtm(&x1n, &x2n).unwrap();
+        let vm = null_vector_mtm(x1n.iter().copied().zip(x2n.iter().copied())).unwrap();
 
         // Align signs by the largest-magnitude entry so comparison is direction-agnostic.
         let mut k = 0;

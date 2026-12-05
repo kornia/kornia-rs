@@ -18,8 +18,8 @@ const CLEAN_SAMPSON_TOL: f64 = 1e-9;
 const H_NOISE_PX: f64 = 0.5;
 /// Inlier threshold (px) of the refit-on homography benchmark.
 const H_REFIT_THRESHOLD_PX: f64 = 1.5;
-/// Minimum support of the refit-on homography benchmark; the refit runs only
-/// on a winner that reaches it.
+/// Minimum support of the refit-on homography benchmark; the returned model
+/// must reach it.
 const H_REFIT_MIN_INLIERS: usize = 15;
 /// Setup guard: RANSAC must keep at least this percentage of the true matches
 /// and accept at most `100 - RANSAC_MIN_PERCENT` percent of the outliers.
@@ -202,8 +202,9 @@ fn bench_ransac_homography(c: &mut Criterion) {
     group.finish();
 }
 
-/// Times `ransac_homography` with its DLT refit on noisy matches with
-/// outliers, so the refit is scored against a mixed consensus.
+/// Times `ransac_homography` with `refit` (LO-RANSAC: annealed DLT refits of
+/// new best minimal models) on noisy matches with outliers, so the refits
+/// are scored against a mixed consensus.
 fn bench_ransac_homography_refit(c: &mut Criterion) {
     let mut group = c.benchmark_group("ransac_homography_refit");
     let n = 500;
@@ -217,7 +218,6 @@ fn bench_ransac_homography_refit(c: &mut Criterion) {
             refit: true,
             ..Default::default()
         };
-        // The refit only runs on a winner that passes the support gate.
         let res = ransac_homography(&x1, &x2, &params).expect("setup: RANSAC must find H");
         assert!(
             res.inlier_count >= H_REFIT_MIN_INLIERS,
