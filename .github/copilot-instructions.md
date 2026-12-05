@@ -4,7 +4,7 @@ This file provides instructions for GitHub Copilot when working with code in thi
 
 ## Skills
 
-Before any task, read the relevant skill in [`.claude/skills/`](../.claude/skills) (see the table in [AGENTS.md](../AGENTS.md#required-skills)). Before opening a PR, self-review in a fresh session or a subagent with no authoring context (not a fork) with `kornia-code-review` and paste its output in the Self-review section of `.github/pull_request_template.md`, which the PR body must follow. When reviewing, follow `kornia-code-review` (out-of-scope changes and missing benchmarks are blocking). When a change touches a fact the skills describe, follow `kornia-curation`. `pixi run pr-check` is the pre-PR gate.
+Before any task, read the relevant skill in [`.claude/skills/`](../.claude/skills) (see the table in [AGENTS.md](../AGENTS.md#required-skills)). Before opening a PR, self-review in a fresh session or a subagent with no authoring context (not a fork) with `kornia-code-review` and paste its output in the Self-review section of `.github/pull_request_template.md`, which the PR body must follow. When reviewing, follow `kornia-code-review` (out-of-scope changes and missing benchmarks are blocking). When a change touches a fact the skills describe, follow `kornia-curation`. Choose pre-PR checks by change type in `kornia-workflow` (`pixi run pr-check` for Rust; `pixi run skills-check` for docs/skills-only).
 
 ## Coding Standards
 
@@ -20,7 +20,7 @@ Follow the [`kornia-code-review`](../.claude/skills/kornia-code-review/SKILL.md)
 
 ## Key Guidelines
 
-- **Code style**: Follow Rust conventions, use rustfmt for formatting, and clippy for linting. Edition 2021, MSRV 1.89.
+- **Code style**: Follow Rust conventions, use rustfmt for formatting, and clippy for linting. Edition 2024, MSRV 1.89.
 - **Type system**: Leverage Rust's type system for safety. Use clear, descriptive types. Avoid unnecessary type annotations where inference is clear.
 - **Documentation**: Follow rustdoc guidelines (`///` for public items, `//!` for crate-level docs) and match the existing codebase style. See [CONTRIBUTING.md](../CONTRIBUTING.md#coding-standards) for details.
 - **Testing**: Write unit tests (in `#[cfg(test)]` modules) and integration tests. Keep tests deterministic and focused.
@@ -52,7 +52,7 @@ When reviewing code changes, verify:
 - Code follows guidelines in [CONTRIBUTING.md](../CONTRIBUTING.md)
 - Code meets the PR requirements in [CONTRIBUTING.md](../CONTRIBUTING.md#policies-and-guidelines)
 - Tests are included for new functionality
-- Code passes `pixi run rust-lint` and `pixi run rust-test`
+- Applicable checks from `kornia-workflow` pass (`pixi run pr-check` for Rust changes)
 - PR includes proof of local test execution (test logs)
 - Code uses `kornia-rs` utilities instead of reinventing existing functionality
 - Error handling uses `Result<T, E>` appropriately

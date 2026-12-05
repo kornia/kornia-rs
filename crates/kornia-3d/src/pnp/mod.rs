@@ -24,7 +24,10 @@ pub use ap3p::{AP3PParams, AP3P};
 pub use epnp::{EPnP, EPnPParams};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use kornia_imgproc::calibration::distortion::PolynomialDistortion;
-pub use ransac::{solve_pnp_ransac, PnPRansacError, PnPRansacResult, RansacParams};
+pub use ransac::{
+    solve_pnp_ransac, solve_pnp_ransac_normalized, PnPRansacError, PnPRansacResult, RansacParams,
+    Refinement,
+};
 pub use refine::{refine_pose_lm, LMRefineParams};
 pub use refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
 use thiserror::Error;
@@ -132,7 +135,9 @@ pub trait PnPSolver {
 pub enum PnPMethod {
     /// Efficient PnP solver with a user-supplied parameter object.
     EPnP(EPnPParams),
-    /// Efficient PnP solver with the module's default parameters.
+    /// Efficient PnP solver with the module's default parameters. Inside
+    /// [`solve_pnp_ransac`] its non-minimal refit is linear EPnP followed by
+    /// Levenberg–Marquardt from that pose, as for AP3P.
     EPnPDefault,
     /// Algebraic Perspective-3-Point solver with a user-supplied parameter object.
     AP3P(AP3PParams),

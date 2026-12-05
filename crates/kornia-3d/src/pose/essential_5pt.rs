@@ -1113,26 +1113,37 @@ fn back_substitute(mz: &[[f64; 10]; 10], z: f64) -> Option<(f64, f64)> {
 /// 6. For each real z, recover `(x, y)` from the right null-vector of
 ///    `M_z − z·I`, then assemble `E = x·X + y·Y + z·Z + W`.
 pub fn essential_5pt(x1_norm: &[Vec2F64; 5], x2_norm: &[Vec2F64; 5]) -> Vec<Mat3F64> {
-    let basis = match null_space_5x9(x1_norm, x2_norm) {
-        Some(b) => b,
-        None => return Vec::new(),
+    let mut out = Vec::new();
+    essential_5pt_into(x1_norm, x2_norm, &mut out);
+    out
+}
+
+/// Variant of [`essential_5pt`] that clears and fills a caller-owned `out`
+/// buffer so RANSAC loops can reuse its capacity across minimal draws.
+pub(crate) fn essential_5pt_into(
+    x1_norm: &[Vec2F64; 5],
+    x2_norm: &[Vec2F64; 5],
+    out: &mut Vec<Mat3F64>,
+) {
+    out.clear();
+    let Some(basis) = null_space_5x9(x1_norm, x2_norm) else {
+        return;
     };
 
     let mut cm = build_constraint_matrix(&basis);
     if !gauss_jordan_eliminate_deg3(&mut cm) {
-        return Vec::new();
+        return;
     }
 
     let mz = build_action_matrix(&cm);
     let real_zs = real_eigenvalues_10(&mz);
 
-    let mut out = Vec::with_capacity(real_zs.len());
+    out.reserve(real_zs.len());
     for z in real_zs {
         if let Some((x, y)) = back_substitute(&mz, z) {
             out.push(assemble_e(&basis, x, y, z));
         }
     }
-    out
 }
 
 // Re-export helpers for tests without leaking them into the public API.
@@ -1154,6 +1165,7 @@ pub(crate) fn __test_gauss_jordan_eliminate_deg3(m: &mut [[f64; 20]; 10]) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linalg::frobenius_norm33;
 
     fn skew(t: Vec3F64) -> Mat3F64 {
         Mat3F64::from_cols(
@@ -1429,7 +1441,11 @@ mod tests {
     /// All returned candidates should satisfy the epipolar constraint on
     /// every input correspondence — a candidate that doesn't kill x2ᵀ E x1
     /// means the solver emitted a spurious root that back-substitution
-    /// didn't catch.
+    /// didn't catch. Every vector of the 4-D null space kills x2ᵀ E x1, so
+    /// each candidate must also be essential: `det E = 0` and
+    /// `2·E·Eᵀ·E − tr(E·Eᵀ)·E = 0` (Nistér's cubic constraints), checked on
+    /// `E / ‖E‖_F`. The solver's roots meet them to ~1e-8; a null-space
+    /// vector that is not essential misses by ~0.1.
     #[test]
     fn test_essential_5pt_candidates_satisfy_epipolar() {
         let angle = 0.12_f64;
@@ -1453,6 +1469,19 @@ mod tests {
                     "candidate {idx} fails epipolar on pt {i}: |x2ᵀ E x1| = {r_val:.3e}"
                 );
             }
+
+            let e_n = (1.0 / frobenius_norm33(&e.to_cols_array_2d())) * *e;
+            let det = e_n.determinant();
+            assert!(det.abs() < 1e-6, "candidate {idx}: det E = {det:.3e}");
+            let eet = e_n * e_n.transpose();
+            let eet_arr = eet.to_cols_array();
+            let trace = eet_arr[0] + eet_arr[4] + eet_arr[8];
+            let cubic = (2.0 * eet * e_n - trace * e_n).to_cols_array();
+            let worst = cubic.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            assert!(
+                worst < 1e-6,
+                "candidate {idx}: |2·E·Eᵀ·E − tr(E·Eᵀ)·E| = {worst:.3e}"
+            );
         }
     }
 }

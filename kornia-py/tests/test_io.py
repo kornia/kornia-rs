@@ -120,6 +120,8 @@ def test_decode_image_png_u16():
     # check the image properties
     assert img.shape == (32, 32, 3)
     assert img.dtype == np.uint16
+    # PyPNG reference sample with distinct RGB channels and nonzero low bytes.
+    np.testing.assert_array_equal(img[19, 13], [38053, 25368, 2114])
 
     img_t = torch.from_numpy(img)
     assert img_t.shape == (32, 32, 3)

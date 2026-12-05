@@ -9,7 +9,7 @@ Covers the Phase 4 additions:
   - ``img.crop((left, upper, right, lower))`` — PIL 4-tuple signature
 
 Each test asserts a memory or correctness property — perf is covered by
-``test_zero_copy_io.py``.
+``benchmarks/test_image_benchmarks.py``.
 """
 
 import io

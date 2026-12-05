@@ -46,7 +46,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Args = argh::from_env();
 
     // set the ort dylib path
-    std::env::set_var("ORT_DYLIB_PATH", &args.ort_dylib_path);
+    // SAFETY: no other thread exists yet, so nothing reads the environment
+    // while it is written.
+    unsafe { std::env::set_var("ORT_DYLIB_PATH", &args.ort_dylib_path) };
 
     // read the image
     let image = F::read_image_any_rgb8(&args.image_path)?;

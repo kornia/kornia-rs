@@ -354,104 +354,104 @@ fn log_frame(
         colors.push(tag_color(det.tag_family_kind.clone()));
 
         // 3D pose for each tag.
-        if let Some((ref cam, tag_size, n_iters)) = pose_args {
-            if let Ok(pair) = det.estimate_pose(cam, tag_size, n_iters) {
-                // Best candidate (lower reprojection error) in the planar ambiguity.
-                let q_best = dquat_from_mat3(&pair.best.pose.rotation);
-                let tb = pair.best.pose.translation;
-                let (mut q, mut t) = (q_best, glam::DVec3::new(tb.x, tb.y, tb.z));
+        if let Some((ref cam, tag_size, n_iters)) = pose_args
+            && let Ok(pair) = det.estimate_pose(cam, tag_size, n_iters)
+        {
+            // Best candidate (lower reprojection error) in the planar ambiguity.
+            let q_best = dquat_from_mat3(&pair.best.pose.rotation);
+            let tb = pair.best.pose.translation;
+            let (mut q, mut t) = (q_best, glam::DVec3::new(tb.x, tb.y, tb.z));
 
-                // Temporal disambiguation: when we've seen this tag before, choose the
-                // candidate whose orientation is closest to last frame (|dot| is
-                // hemisphere-agnostic), then low-pass toward it to damp noise. On the
-                // first sighting we trust the lower-reprojection "best" as-is.
-                if let Some(&(q_prev, t_prev)) = pose_state.get(&det.id) {
-                    // Near-frontal tags make the two reprojection errors nearly equal,
-                    // so the raw "best" flip-flops; pick the one matching last frame.
-                    // `second` is absent unless it is physically possible, so this no longer
-                    // risks locking onto a pose behind the camera.
-                    if let Some(second) = &pair.second {
-                        let q_second = dquat_from_mat3(&second.pose.rotation);
-                        if q_second.dot(q_prev).abs() > q_best.dot(q_prev).abs() {
-                            q = q_second;
-                            let ts = second.pose.translation;
-                            t = glam::DVec3::new(ts.x, ts.y, ts.z);
-                        }
+            // Temporal disambiguation: when we've seen this tag before, choose the
+            // candidate whose orientation is closest to last frame (|dot| is
+            // hemisphere-agnostic), then low-pass toward it to damp noise. On the
+            // first sighting we trust the lower-reprojection "best" as-is.
+            if let Some(&(q_prev, t_prev)) = pose_state.get(&det.id) {
+                // Near-frontal tags make the two reprojection errors nearly equal,
+                // so the raw "best" flip-flops; pick the one matching last frame.
+                // `second` is absent unless it is physically possible, so this no longer
+                // risks locking onto a pose behind the camera.
+                if let Some(second) = &pair.second {
+                    let q_second = dquat_from_mat3(&second.pose.rotation);
+                    if q_second.dot(q_prev).abs() > q_best.dot(q_prev).abs() {
+                        q = q_second;
+                        let ts = second.pose.translation;
+                        t = glam::DVec3::new(ts.x, ts.y, ts.z);
                     }
-                    // Align hemispheres before slerp, then low-pass orientation + position.
-                    let q_prev = if q_prev.dot(q) < 0.0 {
-                        glam::DQuat::from_xyzw(-q_prev.x, -q_prev.y, -q_prev.z, -q_prev.w)
-                    } else {
-                        q_prev
-                    };
-                    q = q_prev.slerp(q, smooth_alpha).normalize();
-                    t = t_prev.lerp(t, smooth_alpha);
                 }
-                pose_state.insert(det.id, (q, t));
-
-                let (qx, qy, qz, qw) = (q.x as f32, q.y as f32, q.z as f32, q.w as f32);
-
-                let tag_path = format!("world/tag_{}", det.id);
-                let tag_face_path = format!("world/tag_{}/face", det.id);
-                let tag_plane_path = format!("world/tag_{}/plane", det.id);
-                let tag_axes_path = format!("world/tag_{}/axes", det.id);
-                // Transform: tag (child) → world/camera (parent) frame.
-                // p_camera = R * p_tag + t maps child→parent, i.e. ParentFromChild.
-                // (The camera sits at the world origin, so p_world == p_camera.)
-                rec.log(
-                    tag_path.as_str(),
-                    &rerun::Transform3D::from_translation_rotation(
-                        [t.x as f32, t.y as f32, t.z as f32],
-                        rerun::Quaternion::from_wxyz([qw, qx, qy, qz]),
-                    )
-                    .with_relation(rerun::TransformRelation::ParentFromChild),
-                )?;
-
-                // Tag corners in the tag frame (planar, z = 0).
-                let h = (tag_size / 2.0) as f32;
-                let corners3d = [[-h, -h, 0.0f32], [h, -h, 0.0], [h, h, 0.0], [-h, h, 0.0]];
-                let col = tag_color(det.tag_family_kind.clone());
-
-                // Filled planar surface (two triangles) so the tag shows as a full plane.
-                rec.log(
-                    tag_plane_path.as_str(),
-                    &rerun::Mesh3D::new(corners3d)
-                        .with_triangle_indices([[0, 1, 2], [0, 2, 3]])
-                        .with_vertex_colors([col, col, col, col]),
-                )?;
-
-                // Crisp outline + id label on top of the plane.
-                rec.log(
-                    tag_face_path.as_str(),
-                    &rerun::LineStrips3D::new([[
-                        corners3d[0],
-                        corners3d[1],
-                        corners3d[2],
-                        corners3d[3],
-                        corners3d[0],
-                    ]])
-                    .with_colors([col])
-                    .with_labels([format!("{}", det.id)]),
-                )?;
-
-                // Draw the tag's coordinate frame (X=red, Y=green, Z=blue) so the
-                // 6-DOF orientation is readable in 3D. Arrows inherit the tag pose.
-                let axis = tag_size as f32; // one tag-side long
-                rec.log(
-                    tag_axes_path.as_str(),
-                    &rerun::Arrows3D::from_vectors([
-                        [axis, 0.0, 0.0],
-                        [0.0, axis, 0.0],
-                        [0.0, 0.0, axis],
-                    ])
-                    .with_origins([[0.0f32, 0.0, 0.0]; 3])
-                    .with_colors([
-                        rerun::Color::from_rgb(255, 0, 0),
-                        rerun::Color::from_rgb(0, 255, 0),
-                        rerun::Color::from_rgb(0, 0, 255),
-                    ]),
-                )?;
+                // Align hemispheres before slerp, then low-pass orientation + position.
+                let q_prev = if q_prev.dot(q) < 0.0 {
+                    glam::DQuat::from_xyzw(-q_prev.x, -q_prev.y, -q_prev.z, -q_prev.w)
+                } else {
+                    q_prev
+                };
+                q = q_prev.slerp(q, smooth_alpha).normalize();
+                t = t_prev.lerp(t, smooth_alpha);
             }
+            pose_state.insert(det.id, (q, t));
+
+            let (qx, qy, qz, qw) = (q.x as f32, q.y as f32, q.z as f32, q.w as f32);
+
+            let tag_path = format!("world/tag_{}", det.id);
+            let tag_face_path = format!("world/tag_{}/face", det.id);
+            let tag_plane_path = format!("world/tag_{}/plane", det.id);
+            let tag_axes_path = format!("world/tag_{}/axes", det.id);
+            // Transform: tag (child) → world/camera (parent) frame.
+            // p_camera = R * p_tag + t maps child→parent, i.e. ParentFromChild.
+            // (The camera sits at the world origin, so p_world == p_camera.)
+            rec.log(
+                tag_path.as_str(),
+                &rerun::Transform3D::from_translation_rotation(
+                    [t.x as f32, t.y as f32, t.z as f32],
+                    rerun::Quaternion::from_wxyz([qw, qx, qy, qz]),
+                )
+                .with_relation(rerun::TransformRelation::ParentFromChild),
+            )?;
+
+            // Tag corners in the tag frame (planar, z = 0).
+            let h = (tag_size / 2.0) as f32;
+            let corners3d = [[-h, -h, 0.0f32], [h, -h, 0.0], [h, h, 0.0], [-h, h, 0.0]];
+            let col = tag_color(det.tag_family_kind.clone());
+
+            // Filled planar surface (two triangles) so the tag shows as a full plane.
+            rec.log(
+                tag_plane_path.as_str(),
+                &rerun::Mesh3D::new(corners3d)
+                    .with_triangle_indices([[0, 1, 2], [0, 2, 3]])
+                    .with_vertex_colors([col, col, col, col]),
+            )?;
+
+            // Crisp outline + id label on top of the plane.
+            rec.log(
+                tag_face_path.as_str(),
+                &rerun::LineStrips3D::new([[
+                    corners3d[0],
+                    corners3d[1],
+                    corners3d[2],
+                    corners3d[3],
+                    corners3d[0],
+                ]])
+                .with_colors([col])
+                .with_labels([format!("{}", det.id)]),
+            )?;
+
+            // Draw the tag's coordinate frame (X=red, Y=green, Z=blue) so the
+            // 6-DOF orientation is readable in 3D. Arrows inherit the tag pose.
+            let axis = tag_size as f32; // one tag-side long
+            rec.log(
+                tag_axes_path.as_str(),
+                &rerun::Arrows3D::from_vectors([
+                    [axis, 0.0, 0.0],
+                    [0.0, axis, 0.0],
+                    [0.0, 0.0, axis],
+                ])
+                .with_origins([[0.0f32, 0.0, 0.0]; 3])
+                .with_colors([
+                    rerun::Color::from_rgb(255, 0, 0),
+                    rerun::Color::from_rgb(0, 255, 0),
+                    rerun::Color::from_rgb(0, 0, 255),
+                ]),
+            )?;
         }
     }
 

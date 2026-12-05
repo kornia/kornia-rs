@@ -8,33 +8,19 @@ Covers:
   - Per-call independence: re-decoding produces an array with a different
     backing buffer (no internal cache aliasing).
 
-Performance smoke checks at 1080p / 4K confirm the encode path is dominated
-by the codec, not by an extra full-image memcpy. The perf-only tests are
-skipped on CI (ceilings tuned to dev hardware; runners vary too much).
+Encode/decode timings live in ``benchmarks/test_image_benchmarks.py``.
 """
 
 import io
-import os
 
 import numpy as np
-import pytest
 
 from kornia_rs.image import Image
-
-# Shared best-of-N bench helper. ``benchmarks/`` is on the pythonpath
-# via ``pyproject.toml [tool.pytest.ini_options]``.
-from _bench import bench as _bench_fn  # noqa: E402
-
-skip_on_ci = pytest.mark.skipif(
-    os.getenv("CI") == "true",
-    reason="perf ceilings are tuned to dev hardware; CI runners vary too much",
-)
 
 
 # --------------------------------------------------------------------- helpers
 
 
-# Seed-pinned so the perf smoke checks don't flap on a pathological draw.
 _RNG = np.random.default_rng(0)
 
 
@@ -44,13 +30,6 @@ def _rand_u8(h, w, c=3):
 
 def _rand_u16(h, w, c=3):
     return _RNG.integers(0, 65536, (h, w, c), dtype=np.uint16)
-
-
-def _bench(fn, *, iters=None, warmup=None):
-    """Min ms per call (best-of-N). `iters` / `warmup` accepted for
-    backwards compatibility with existing call sites — the bench module
-    auto-tunes iteration count to a 0.3s budget."""
-    return _bench_fn(fn, target_seconds=0.3).min_ms
 
 
 # ----------------------------------------------------------- write/encode side
@@ -169,50 +148,3 @@ def test_save_to_bytesio_zero_copy_input():
     img.save(bio, format="png")
     np.testing.assert_array_equal(arr, arr_before)
     assert bio.getvalue().startswith(b"\x89PNG")
-
-
-# ------------------------------------------------------------------ perf smoke
-
-
-@skip_on_ci
-@pytest.mark.parametrize("size", [(1080, 1920), (2160, 3840)])
-def test_perf_encode_png_u8(size):
-    h, w = size
-    arr = _rand_u8(h, w, 3)
-    img = Image(arr)
-    per_call_ms = _bench(lambda: img.encode("png"), iters=3, warmup=1)
-    print(f"\n[bench] encode png u8 ({h}x{w}): {per_call_ms:6.1f} ms/call")
-    # Loose ceiling — catches >2× regression vs hand-tuned encode.
-    assert per_call_ms < 5000.0
-
-
-@skip_on_ci
-@pytest.mark.parametrize("size", [(1080, 1920)])
-def test_perf_encode_png_u16(size):
-    h, w = size
-    arr = _rand_u16(h, w, 1)
-    img = Image(arr)
-    per_call_ms = _bench(lambda: img.encode("png"), iters=3, warmup=1)
-    print(f"\n[bench] encode png-16 gray ({h}x{w}): {per_call_ms:6.1f} ms/call")
-    assert per_call_ms < 5000.0
-
-
-@skip_on_ci
-@pytest.mark.parametrize("size", [(1080, 1920)])
-def test_perf_encode_jpeg(size):
-    h, w = size
-    arr = _rand_u8(h, w, 3)
-    img = Image(arr)
-    per_call_ms = _bench(lambda: img.encode("jpeg"), iters=5, warmup=1)
-    print(f"\n[bench] encode jpeg ({h}x{w}): {per_call_ms:6.1f} ms/call")
-    assert per_call_ms < 1000.0
-
-
-@skip_on_ci
-@pytest.mark.parametrize("size", [(1080, 1920)])
-def test_perf_decode_png_u8(size):
-    h, w = size
-    blob = Image(_rand_u8(h, w, 3)).encode("png")
-    per_call_ms = _bench(lambda: Image.decode(blob), iters=5, warmup=1)
-    print(f"\n[bench] decode png u8 ({h}x{w}): {per_call_ms:6.1f} ms/call")
-    assert per_call_ms < 2000.0

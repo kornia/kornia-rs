@@ -513,22 +513,23 @@ pub fn match_descriptors<const N: usize>(
     // Build matches applying all filters in one pass.
     let mut matches = Vec::new();
     for (i, &(j, best_dist, second_dist)) in fwd.iter().enumerate() {
-        if let Some(max_dist) = max_distance {
-            if best_dist == u32::MAX || best_dist > max_dist {
-                continue;
-            }
+        if let Some(max_dist) = max_distance
+            && (best_dist == u32::MAX || best_dist > max_dist)
+        {
+            continue;
         }
 
-        if let Some(ref rev) = rev_best_i {
-            if rev[j] != i {
-                continue;
-            }
+        if let Some(ref rev) = rev_best_i
+            && rev[j] != i
+        {
+            continue;
         }
 
-        if let Some(ratio) = max_ratio {
-            if ratio < 1.0 && (second_dist == 0 || best_dist as f32 / second_dist as f32 >= ratio) {
-                continue;
-            }
+        if let Some(ratio) = max_ratio
+            && ratio < 1.0
+            && (second_dist == 0 || best_dist as f32 / second_dist as f32 >= ratio)
+        {
+            continue;
         }
 
         matches.push((i, j));
@@ -1403,28 +1404,29 @@ pub fn match_descriptors_f32<const D: usize>(
     // Build matches applying all filters in one pass.
     let mut matches = Vec::new();
     for (i, &(j, best_cos, second_cos)) in fwd.iter().enumerate() {
-        if let Some(min_cs) = min_cossim {
-            if best_cos < min_cs {
-                continue;
-            }
+        if let Some(min_cs) = min_cossim
+            && best_cos < min_cs
+        {
+            continue;
         }
 
-        if let Some(ref rev) = rev_best_i {
-            if rev[j] != i {
-                continue;
-            }
+        if let Some(ref rev) = rev_best_i
+            && rev[j] != i
+        {
+            continue;
         }
 
-        if let Some(ratio) = max_ratio_cos {
-            if ratio < 1.0 && second_cos > f32::NEG_INFINITY {
-                // Cosine-space Lowe ratio: (1 - best) / (1 - second).
-                // Smaller ratio = more discriminative (best much closer to 1
-                // than second).
-                let denom = (1.0 - second_cos).max(1e-6);
-                let r = (1.0 - best_cos) / denom;
-                if r > ratio {
-                    continue;
-                }
+        if let Some(ratio) = max_ratio_cos
+            && ratio < 1.0
+            && second_cos > f32::NEG_INFINITY
+        {
+            // Cosine-space Lowe ratio: (1 - best) / (1 - second).
+            // Smaller ratio = more discriminative (best much closer to 1
+            // than second).
+            let denom = (1.0 - second_cos).max(1e-6);
+            let r = (1.0 - best_cos) / denom;
+            if r > ratio {
+                continue;
             }
         }
 
