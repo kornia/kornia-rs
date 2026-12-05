@@ -1,8 +1,9 @@
 //! KISS-ICP-style LiDAR odometry from kornia-3d primitives, timed per stage.
 //!
 //! Input: a directory of `NNNNNN.bin` scans, each `[x, y, z, t]` f64 rows in
-//! the sensor frame. Output: `poses.txt` (one row-major 3x4 pose per line,
-//! KITTI format), `stages_ms.csv` and `summary.json`.
+//! the sensor frame (see README.md to make them from KITTI). Output:
+//! `poses.txt` (one row-major 3x4 pose per line, KITTI format),
+//! `stages_ms.csv` and `summary.json`.
 
 use std::error::Error;
 use std::io::Write;
@@ -11,10 +12,10 @@ use std::time::Instant;
 
 use argh::FromArgs;
 use kornia_3d::lidar::Scan;
+use kornia_3d::linalg::transform_points3d;
 use kornia_3d::registration::{align_to_map, AdaptiveThreshold, MapIcpParams};
 use kornia_3d::voxel::{first_per_voxel, VoxelPointMap};
 use kornia_algebra::SE3F64;
-use rayon::prelude::*;
 
 #[derive(FromArgs)]
 /// KISS-ICP-style odometry on xyzt scans.
@@ -44,6 +45,14 @@ struct Args {
 
 fn read_scan(path: &Path) -> Result<Scan, Box<dyn Error>> {
     let bytes = std::fs::read(path)?;
+    if bytes.len() % 32 != 0 {
+        return Err(format!(
+            "{}: {} bytes is not whole xyzt f64 rows",
+            path.display(),
+            bytes.len()
+        )
+        .into());
+    }
     let mut pts = Vec::with_capacity(bytes.len() / 32);
     let mut ts = Vec::with_capacity(bytes.len() / 32);
     for r in bytes.chunks_exact(32) {
@@ -52,22 +61,6 @@ fn read_scan(path: &Path) -> Result<Scan, Box<dyn Error>> {
         ts.push(f(3));
     }
     Ok(Scan::new(pts, ts, None)?)
-}
-
-/// `pose * p` for every point.
-fn transform_points(pose: &SE3F64, pts: &[[f64; 3]]) -> Vec<[f64; 3]> {
-    let r = pose.r.matrix().to_cols_array();
-    let t = pose.t.to_array();
-    pts.par_iter()
-        .with_min_len(4096)
-        .map(|p| {
-            [
-                r[0] * p[0] + r[3] * p[1] + r[6] * p[2] + t[0],
-                r[1] * p[0] + r[4] * p[1] + r[7] * p[2] + t[1],
-                r[2] * p[0] + r[5] * p[1] + r[8] * p[2] + t[2],
-            ]
-        })
-        .collect()
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -111,7 +104,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         let res = align_to_map(&source, &map, &guess, 3.0 * sigma, sigma, &params);
         let t3 = Instant::now();
         threshold.update(&(guess.inverse() * res.pose));
-        map.add_points(&transform_points(&res.pose, &down));
+        let m = res.pose.r.matrix().to_cols_array();
+        let rot = [[m[0], m[3], m[6]], [m[1], m[4], m[7]], [m[2], m[5], m[8]]];
+        let mut moved = vec![[0.0; 3]; down.len()];
+        transform_points3d(&down, &rot, &res.pose.t.to_array(), &mut moved)?;
+        map.add_points(&moved);
         map.remove_far(&res.pose.t.to_array(), a.max_range);
         let t4 = Instant::now();
         last_delta = last_pose.inverse() * res.pose;

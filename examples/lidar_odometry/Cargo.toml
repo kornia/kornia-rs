@@ -17,5 +17,4 @@ publish = false
 argh = { workspace = true }
 kornia-3d = { workspace = true }
 kornia-algebra = { workspace = true }
-rayon = { workspace = true }
 serde_json = { workspace = true }

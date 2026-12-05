@@ -28,10 +28,12 @@ use kornia_3d::pointcloud::filter::{
     radius_inlier_indices, statistical_inlier_indices, OutlierFilter,
 };
 use kornia_3d::pointcloud::PointCloud;
+use kornia_3d::registration::{align_to_map, MapIcpParams};
 use kornia_3d::voxel::{
-    remove_sparse_voxels, voxel_downsample, DownsampleMode, VoxelConnectivity, VoxelDownsampler,
-    VoxelLayout, VoxelPointMap, VoxelView,
+    first_per_voxel, remove_sparse_voxels, voxel_downsample, DownsampleMode, VoxelConnectivity,
+    VoxelDownsampler, VoxelLayout, VoxelPointMap, VoxelView,
 };
+use kornia_algebra::{Vec3F64, SE3F64};
 
 const SIZES: [usize; 2] = [100_000, 1_000_000];
 const EXTENT_M: f64 = 4.0;
@@ -315,6 +317,23 @@ fn bench_point_map(c: &mut Criterion) {
                 },
                 BatchSize::LargeInput,
             )
+        });
+        group.bench_function(BenchmarkId::new("first_per_voxel", &id), |b| {
+            b.iter(|| first_per_voxel(&pts, VOXEL_M).unwrap())
+        });
+        // Ten Gauss-Newton steps of a 10 % subsample, 2 cm / 0.5° off.
+        let scan: Vec<[f64; 3]> = pts.iter().step_by(10).copied().collect();
+        let start = SE3F64::exp(
+            Vec3F64::new(0.02, -0.01, 0.0),
+            Vec3F64::new(0.0, 0.0, 0.0087),
+        );
+        let params = MapIcpParams {
+            max_iterations: 10,
+            convergence: 0.0,
+            planar: false,
+        };
+        group.bench_function(BenchmarkId::new("align_to_map_10it", &id), |b| {
+            b.iter(|| align_to_map(&scan, &map, &start, 3.0 * VOXEL_M, VOXEL_M, &params))
         });
     }
     group.finish();

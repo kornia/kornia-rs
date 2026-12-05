@@ -8827,7 +8827,6 @@ dependencies = [
  "argh",
  "kornia-3d",
  "kornia-algebra",
- "rayon",
  "serde_json",
 ]
 
