@@ -137,6 +137,11 @@ impl Scan {
         PointCloud::new(self.points.clone(), None, None)
     }
 
+    /// [`Self::to_pointcloud`] without copying: the point buffer moves.
+    pub fn into_pointcloud(self) -> PointCloud {
+        PointCloud::new(self.points, None, None)
+    }
+
     /// The scan moved to the pose at `t_ref`: point `i` becomes
     /// `pose_at(t_ref)⁻¹ · pose_at(times[i]) · points[i]`, i.e. where the
     /// sensor would have seen it had the whole sweep been taken at `t_ref`.
@@ -183,7 +188,8 @@ impl Scan {
     ///
     /// Closed form: the SE(3) exponential of `τ · Log(delta)` is applied to
     /// each point directly (a series for its coefficients at small angles),
-    /// with no pose built per point.
+    /// with no pose built per point. This is KISS-ICP's deskew and range crop
+    /// (Vizzo et al., RA-L 2023; `DeSkewScan` then `Preprocess`).
     ///
     /// # Arguments
     ///
@@ -241,6 +247,8 @@ impl Scan {
         let (lo2, hi2) = (lo * lo, hi * hi);
         let with_i = self.intensities.is_some();
         let n = self.len();
+        // Per-chunk buffers keep input order under a parallel filter; the
+        // copy into `out` is a small share of the 2 ms per 120k sweep.
         let parts: Vec<(Vec<[f64; 3]>, Vec<usize>)> = (0..n)
             .into_par_iter()
             .step_by(PAR_CHUNK)
@@ -387,8 +395,12 @@ fn transform_into(dst: &mut Vec<[f64; 3]>, points: &[[f64; 3]], pose: SE3F64) {
 /// identity at `t0` to `delta` at `t1`: `Exp(s · Log(delta))` with
 /// `s = (t − t0) / (t1 − t0)`. `delta` is the pose at `t1` in the frame of
 /// the pose at `t0` (`pose(t0)⁻¹ · pose(t1)`); with no IMU the usual choice
-/// is the previous sweep's motion. If `t1 == t0` there is no motion
-/// (`s = 0`).
+/// is the previous sweep's motion. Unless `t1 > t0` (both finite) there is
+/// no motion (`s = 0`), the same rule as the `duration` of
+/// [`Scan::deskew_constant_velocity`].
+///
+/// The same pose as `SE3F64::interpolate(&SE3F64::IDENTITY, &delta, s)`,
+/// with `Log(delta)` computed once instead of per call.
 ///
 /// # Arguments
 ///
@@ -401,7 +413,7 @@ fn transform_into(dst: &mut Vec<[f64; 3]>, points: &[[f64; 3]], pose: SE3F64) {
 pub fn constant_velocity(delta: SE3F64, t0: f64, t1: f64) -> impl Fn(f64) -> SE3F64 + Sync {
     let (upsilon, omega) = delta.log();
     let dt = t1 - t0;
-    let inv_dt = if dt.is_finite() && dt != 0.0 {
+    let inv_dt = if dt.is_finite() && dt > 0.0 {
         1.0 / dt
     } else {
         0.0
@@ -510,7 +522,7 @@ impl LaserScan {
 /// Taylor series of `sin θ / θ`, `(1 − cos θ) / θ²`, `(θ − sin θ) / θ³` in
 /// `θ²` to `θ¹⁰`: below `θ² = 1/16` the truncation is under 1e-17, and it
 /// costs no `sin_cos` or division. kornia-algebra's SO3 Jacobian
-/// coefficients switch to a series only below `θ² = 1e-4` and call `sin_cos`
+/// coefficients switch to a series only below `θ² = 1e-4` and call `sin`/`cos`
 /// above it; a lidar sweep's per-point angles stay under 1/16, so here every
 /// point takes the series.
 #[inline(always)]

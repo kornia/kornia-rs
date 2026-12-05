@@ -264,12 +264,31 @@ fn constant_velocity_closed_form_matches_generic() {
 /// not NaN or an empty scan. A negative `min_range` means no minimum.
 #[test]
 fn closed_form_without_duration_is_identity() {
-    let scan = Scan::new(vec![[1.0, 2.0, 3.0], [0.1, 0.0, 0.0]], vec![0.0, 0.0], None).unwrap();
+    // Times differ from t_ref, so only the duration guard keeps points still.
+    let scan = Scan::new(vec![[1.0, 2.0, 3.0], [0.1, 0.0, 0.0]], vec![0.0, 0.1], None).unwrap();
     let delta = SE3F64::exp(v([1.0, 0.0, 0.0]), v([0.0, 0.0, 0.3]));
-    for d in [0.0, -1.0, f64::NAN] {
-        let out = scan.deskew_constant_velocity(delta, d, 0.0, -1.0..=100.0);
-        assert_eq!(out.points(), scan.points());
+    for d in [0.0, -0.1, f64::NAN, f64::INFINITY] {
+        let out = scan.deskew_constant_velocity(delta, d, 0.05, -1.0..=100.0);
+        assert_eq!(out.points(), scan.points(), "duration {d}");
     }
+}
+
+/// A reversed or empty span means no motion in both deskew paths.
+#[test]
+fn reversed_span_is_no_motion_in_both_paths() {
+    let scan = Scan::new(vec![[1.0, 2.0, 3.0], [4.0, 0.0, 1.0]], vec![0.0, 0.1], None).unwrap();
+    let delta = SE3F64::exp(v([1.0, 0.0, 0.0]), v([0.0, 0.0, 0.3]));
+    let generic = scan.deskew(0.0, constant_velocity(delta, 0.1, 0.0));
+    let closed = scan.deskew_constant_velocity(delta, -0.1, 0.0, 0.0..=f64::INFINITY);
+    assert_eq!(generic.points(), scan.points());
+    assert_eq!(closed.points(), scan.points());
+}
+
+#[test]
+fn into_pointcloud_moves_the_points() {
+    let scan = Scan::new(vec![[1.0, 2.0, 3.0]], vec![0.0], None).unwrap();
+    let pts = scan.points().to_vec();
+    assert_eq!(scan.into_pointcloud().points(), &pts);
 }
 
 #[test]
