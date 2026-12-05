@@ -361,17 +361,58 @@ mod tests {
     use super::*;
     use candle_core::Device;
 
-    /// The mask dtype must equal the attention compute dtype for every weight dtype,
-    /// with 0.0 on valid keys and -inf on padded keys.
+    fn make_inputs() -> Result<(Vec<Tensor>, Tensor, Tensor)> {
+        let cpu = Device::Cpu;
+        let h = NUM_OF_HEADS * HEAD_DIM;
+
+        let ws = (0..4)
+            .map(|_| Tensor::randn(0f32, 0.02, (h, h), &cpu))
+            .collect::<Result<Vec<_>>>()?;
+
+        let x = Tensor::randn(0f32, 1.0, (1, 8, h), &cpu)?;
+        let patch_mask = Tensor::new(&[[1u32, 1, 1, 1, 1, 1, 0, 0]], &cpu)?;
+
+        Ok((ws, x, patch_mask))
+    }
+
+    fn run_attention(
+        ws: &[Tensor],
+        x: &Tensor,
+        patch_mask: &Tensor,
+        device: &Device,
+        weight_dtype: DType,
+    ) -> Result<Tensor> {
+        let h = NUM_OF_HEADS * HEAD_DIM;
+        let compute_dtype = attention_compute_dtype(weight_dtype);
+
+        let mask = build_attention_mask(patch_mask, compute_dtype)?.to_device(device)?;
+
+        let linear = |i: usize| -> Result<Linear> {
+            Ok(Linear::new(
+                ws[i].to_dtype(weight_dtype)?.to_device(device)?,
+                Some(Tensor::zeros(h, weight_dtype, device)?),
+            ))
+        };
+
+        let out = Attention::new(linear(0)?, linear(1)?, linear(2)?, linear(3)?)?
+            .forward(&x.to_dtype(weight_dtype)?.to_device(device)?, &mask)?;
+
+        assert_eq!(out.dtype(), weight_dtype);
+
+        out.to_dtype(DType::F32)?.to_device(&Device::Cpu)
+    }
+
+    fn max_abs_diff(a: &Tensor, b: &Tensor) -> Result<f32> {
+        (a - b)?.abs()?.max_all()?.to_scalar::<f32>()
+    }
+
     #[test]
     fn attention_mask_matches_compute_dtype_with_neg_inf_on_padding() -> Result<()> {
-        // F16 weights compute in F32, so their mask must be F32 (the original crash)
         assert_eq!(attention_compute_dtype(DType::F16), DType::F32);
         assert_eq!(attention_compute_dtype(DType::F32), DType::F32);
         assert_eq!(attention_compute_dtype(DType::BF16), DType::BF16);
 
         let cpu = Device::Cpu;
-        // 3 patches, the last one is padding
         let patch_mask = Tensor::new(&[[1u32, 1, 0]], &cpu)?;
 
         for weight_dtype in [DType::F32, DType::F16, DType::BF16] {
@@ -386,59 +427,48 @@ mod tests {
                 .squeeze(0)?
                 .squeeze(0)?
                 .to_vec2::<f32>()?;
+
             for row in rows {
                 assert_eq!(row[0], 0.0);
                 assert_eq!(row[1], 0.0);
                 assert_eq!(row[2], f32::NEG_INFINITY);
             }
         }
+
         Ok(())
     }
 
-    /// Regression test: F16 weights used to fail with a dtype mismatch because the
-    /// mask was built in F16 while the attention scores were F32.
     #[test]
-    fn attention_runs_in_every_dtype() -> Result<()> {
+    fn attention_runs_in_f16() -> Result<()> {
         let cpu = Device::Cpu;
-        let h = NUM_OF_HEADS * HEAD_DIM;
-        let ws: Vec<Tensor> = (0..4)
-            .map(|_| Tensor::randn(0f32, 0.02, (h, h), &cpu))
-            .collect::<Result<_>>()?;
-        let x = Tensor::randn(0f32, 1.0, (1, 8, h), &cpu)?;
+        let (ws, x, patch_mask) = make_inputs()?;
 
-        // 8 patches, the last 2 are padding. The mask goes through the real builder with
-        // the real compute dtype, so a mask that doesn't match the scores fails here.
-        let patch_mask = Tensor::new(&[[1u32, 1, 1, 1, 1, 1, 0, 0]], &cpu)?;
+        let reference = run_attention(&ws, &x, &patch_mask, &cpu, DType::F32)?;
+        let output = run_attention(&ws, &x, &patch_mask, &cpu, DType::F16)?;
 
-        let run = |dev: &Device, dt: DType| -> Result<Tensor> {
-            let mask = build_attention_mask(&patch_mask, attention_compute_dtype(dt))?;
-            let l = |i: usize| -> Result<Linear> {
-                Ok(Linear::new(
-                    ws[i].to_dtype(dt)?.to_device(dev)?,
-                    Some(Tensor::zeros(h, dt, dev)?),
-                ))
-            };
-            let out = Attention::new(l(0)?, l(1)?, l(2)?, l(3)?)?
-                .forward(&x.to_dtype(dt)?.to_device(dev)?, &mask.to_device(dev)?)?;
-            assert_eq!(out.dtype(), dt);
-            out.to_dtype(DType::F32)?.to_device(&cpu)
-        };
+        let diff = max_abs_diff(&output, &reference)?;
+        println!("F16: max abs diff = {diff}");
 
-        let reference = run(&cpu, DType::F32)?;
+        assert!(diff < 1e-2, "F16: max abs diff {diff}");
 
-        let mut cases = vec![(Device::Cpu, DType::F16, 1e-2f32)];
-        // candle's CPU backend has no BF16 matmul, so BF16 is only tested on a GPU
-        if let Ok(gpu) = Device::new_cuda(0) {
-            cases.push((gpu, DType::BF16, 5e-2));
-        }
+        Ok(())
+    }
 
-        for (dev, dt, tol) in cases {
-            let diff = (run(&dev, dt)? - &reference)?
-                .abs()?
-                .max_all()?
-                .to_scalar::<f32>()?;
-            assert!(diff < tol, "{dt:?}: max abs diff {diff}");
-        }
+    #[test]
+    #[ignore = "Requires CUDA GPU with native BF16 support"]
+    fn attention_runs_in_bf16_cuda() -> Result<()> {
+        let cpu = Device::Cpu;
+        let gpu = Device::new_cuda(0)?;
+        let (ws, x, patch_mask) = make_inputs()?;
+
+        let reference = run_attention(&ws, &x, &patch_mask, &cpu, DType::F32)?;
+        let output = run_attention(&ws, &x, &patch_mask, &gpu, DType::BF16)?;
+
+        let diff = max_abs_diff(&output, &reference)?;
+        println!("BF16 CUDA: max abs diff = {diff}");
+
+        assert!(diff < 5e-2, "BF16 CUDA: max abs diff {diff}");
+
         Ok(())
     }
 }
