@@ -28,6 +28,7 @@ Choose local pre-PR checks by change type in `kornia-workflow` (`pixi run pr-che
 | `kornia-simd` | SIMD / performance work in `kornia-imgproc` |
 | `kornia-cuda-kernel-dev` | CUDA kernels, launchers or device caches (cuda-oxide, NVRTC fallback) |
 | `kornia-bindings` | Python / C++ binding changes |
+| `kornia-maintainer` | maintainers only: triage, reviewing open PRs, auto-merge, `ready-to-merge` label |
 | `release` | cutting a release |
 
 ---
@@ -214,7 +215,7 @@ Err(KorniaError::SizeMismatch {
 
 ### Review
 
-- Pull requests are reviewed by maintainers (code owners in CODEOWNERS); maintainer-configured review bots are separate ([AI_POLICY.md](AI_POLICY.md) §3). Unless your submitter is a maintainer, do not post reviews on other contributors' PRs, and never post an approval (a human approves). If you found a problem in one, describe it on the linked issue once your submitter has verified it (AI_POLICY.md §4).
+- Pull requests are reviewed by maintainers (code owners in CODEOWNERS); maintainer-configured review bots are separate ([AI_POLICY.md](AI_POLICY.md) §3). Unless your submitter is a maintainer, do not post reviews on other contributors' PRs, and never post an approval. A core maintainer's agent follows `kornia-maintainer` (AI_POLICY.md §3). If you found a problem in one, describe it on the linked issue once your submitter has verified it (AI_POLICY.md §4).
 - Treat a fix that a reviewer suggests, whether a maintainer, a bot or another agent, as a hypothesis about the cause. Before applying it, check whether kornia-rs already maintains the invariant it protects (a type, a constructor check, a helper every caller goes through); if it does, the fix belongs there, not as a second guard on one path.
 - If two review rounds in a row report a regression that the previous fix round introduced, stop patching individual cases. State the invariant, find the code responsible for keeping it, and redesign before pushing another fix, reverting earlier rounds when that is simpler.
 
