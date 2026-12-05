@@ -157,9 +157,7 @@ impl VoxelPointMap {
     /// the hash's key range.
     #[inline(always)]
     fn voxel_of(&self, p: &[f64; 3]) -> Option<[i32; 3]> {
-        let v = self.layout.key_from_point(p)?;
-        let ok = |k: i32| (-tc::KEY_BIAS..tc::KEY_BIAS).contains(&k);
-        (ok(v[0]) && ok(v[1]) && ok(v[2])).then_some(v)
+        hash_voxel(&self.layout, p)
     }
 
     #[inline(always)]
@@ -348,12 +346,22 @@ impl VoxelPointMap {
     }
 }
 
+/// `layout`'s key of `p`, if the hash can pack it.
+#[inline(always)]
+fn hash_voxel(layout: &VoxelLayout, p: &[f64; 3]) -> Option<[i32; 3]> {
+    let v = layout.key_from_point(p)?;
+    let ok = |k: i32| (-tc::KEY_BIAS..tc::KEY_BIAS).contains(&k);
+    (ok(v[0]) && ok(v[1]) && ok(v[2])).then_some(v)
+}
+
 /// The first point (input order) of each voxel of side `voxel_size` (grid
 /// origin at 0, keys as [`VoxelLayout::key_from_point`]), returned in
 /// hash-table order: deterministic and spatially decorrelated, like KISS-ICP's
-/// downsampling. Input order would bias a second, coarser pass towards the
-/// voxel edge the scan enters first (KITTI 07 drift 0.79 % vs 0.75 %). Points
-/// outside the key range or not finite are dropped.
+/// downsampling. A sorted order biases a second, coarser pass towards one voxel
+/// edge: in `examples/lidar_odometry` on KITTI 07, input (scan) order gives
+/// drift 0.79 % and [`super::voxel_downsample`]'s ascending-key order 0.835 %
+/// (ATE 0.520 m), against 0.749 % (ATE 0.412 m) for this order. Points outside
+/// the key range or not finite are dropped.
 ///
 /// # Errors
 ///
@@ -365,14 +373,10 @@ pub fn first_per_voxel(points: &[[f64; 3]], voxel_size: f64) -> Result<Vec<[f64;
     let mask = slots - 1;
     let mut keys = vec![tc::EMPTY_KEY; slots];
     let mut first = vec![0usize; slots];
-    let ok = |k: i32| (-tc::KEY_BIAS..tc::KEY_BIAS).contains(&k);
     for (n, p) in points.iter().enumerate() {
-        let Some(v) = layout.key_from_point(p) else {
+        let Some(v) = hash_voxel(&layout, p) else {
             continue;
         };
-        if !(ok(v[0]) && ok(v[1]) && ok(v[2])) {
-            continue;
-        }
         let key = tc::pack_block_key(v);
         let mut i = tc::hash_slot(key, log2);
         while keys[i] != key {
@@ -645,9 +649,10 @@ mod tests {
             sorted(first_per_voxel(&pts, 0.5).unwrap()),
             sorted(vec![[0.1, 0.1, 0.1], [5.0, 0.0, 0.0], [-0.1, 0.0, 0.0]])
         );
+        // Hash-table order is the contract (it changes KITTI drift): pinned.
         assert_eq!(
             first_per_voxel(&pts, 0.5).unwrap(),
-            first_per_voxel(&pts, 0.5).unwrap()
+            vec![[5.0, 0.0, 0.0], [-0.1, 0.0, 0.0], [0.1, 0.1, 0.1]]
         );
         assert!(first_per_voxel(&pts, 0.0).is_err());
         assert!(first_per_voxel(&[], 1.0).unwrap().is_empty());

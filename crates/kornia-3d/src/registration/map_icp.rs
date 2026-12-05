@@ -1,8 +1,7 @@
 //! Point-to-point ICP of a scan against a [`VoxelPointMap`], with the
 //! adaptive correspondence threshold of KISS-ICP (Vizzo et al., RA-L 2023).
 
-use kornia_algebra::{Mat6F64, Vec3F64, Vec6F64, SE3F64};
-use nalgebra::{Matrix3, Vector3};
+use kornia_algebra::{Mat6F64, SMatF64, SVecF64, Vec3F64, Vec6F64, SE3F64};
 use rayon::prelude::*;
 
 use crate::voxel::VoxelPointMap;
@@ -12,7 +11,8 @@ use crate::voxel::VoxelPointMap;
 pub struct MapIcpParams {
     /// Most Gauss-Newton steps.
     pub max_iterations: usize,
-    /// Stop once the step's norm (`[υ; ω]`) drops below this.
+    /// Stop once the step's norm (`[υ; ω]`, metres and radians mixed, absolute,
+    /// as KISS-ICP) drops below this.
     pub convergence: f64,
     /// Solve only `x`, `y` and yaw (a 2D lidar in the `z = 0` plane): the
     /// other rows of the step are zero and of `information` exactly zero.
@@ -53,9 +53,8 @@ const CHUNK: usize = 256;
 
 #[inline(always)]
 fn accumulate(acc: &mut [f64; ACC], p: &[f64; 3], q: &[f64; 3], w: f64) {
-    // r = p - q, J = [I, -[p]x] (left perturbation of the moved point p).
+    // r = p - q, J = [I, -[p]×] (left perturbation of the moved point p).
     let r = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
-    // The ω block of J is -[p]×.
     let j: [[f64; 6]; 3] = [
         [1.0, 0.0, 0.0, 0.0, p[2], -p[1]],
         [0.0, 1.0, 0.0, -p[2], 0.0, p[0]],
@@ -91,12 +90,17 @@ fn unpack(acc: &[f64; ACC]) -> (Mat6F64, Vec6F64) {
 ///
 /// Each step moves the scan, pairs every point with its closest map point
 /// within `max_distance` ([`VoxelPointMap::closest_within`]), weights the pair
-/// with the Geman-McClure kernel `k² / (k + |r|²)²` of scale `kernel`, and
-/// solves the 6×6 normal equations. Association and accumulation run in one
-/// parallel pass; nothing per point is stored. The result does not depend on
-/// the thread count. `kernel` must be positive: at `0` a zero residual weighs
-/// `0 / 0` and the pose comes back NaN. KISS-ICP passes `3σ` and `σ` of
-/// [`AdaptiveThreshold::threshold`].
+/// with the Geman-McClure weight `k² / (k + |r|²)²` with `k = kernel`, and
+/// solves the 6×6 normal equations. As in KISS-ICP, `k` is added to the
+/// squared residual as is (it acts as GM's squared scale), and KISS-ICP passes
+/// `3σ` and `σ` of [`AdaptiveThreshold::threshold`]. Association and
+/// accumulation run in one parallel pass; nothing per point is stored. The
+/// result does not depend on the thread count.
+///
+/// `kernel` must be positive: at `0` a zero residual weighs `0 / 0` and the
+/// pose comes back NaN. A degenerate scan (a single plane, a corridor) still
+/// returns a finite pose; read which motions were observed from
+/// `information`.
 pub fn align_to_map(
     scan: &[[f64; 3]],
     map: &VoxelPointMap,
@@ -105,6 +109,7 @@ pub fn align_to_map(
     kernel: f64,
     params: &MapIcpParams,
 ) -> MapIcpResult {
+    debug_assert!(kernel > 0.0, "kernel must be positive, got {kernel}");
     let mut pose = *initial;
     let mut out = MapIcpResult {
         pose,
@@ -157,8 +162,8 @@ pub fn align_to_map(
         out.information = std::array::from_fn(|a| std::array::from_fn(|b| h[(a, b)]));
         let dx = if params.planar {
             let ix = [0, 1, 5];
-            let h3 = Matrix3::from_fn(|a, b| h[(ix[a], ix[b])]);
-            let g3 = Vector3::from_fn(|a, _| -g[ix[a]]);
+            let h3 = SMatF64::<3, 3>::from_fn(|a, b| h[(ix[a], ix[b])]);
+            let g3 = SVecF64::<3>::from_fn(|a, _| -g[ix[a]]);
             let Some(d) = h3
                 .cholesky()
                 .map(|c| c.solve(&g3))
@@ -455,5 +460,89 @@ mod tests {
         let (robust, flat) = (err(0.02), err(1e6));
         assert!(flat > 0.02, "flat kernel error {flat}");
         assert!(robust < 0.2 * flat, "robust {robust} vs flat {flat}");
+    }
+
+    /// Values from KISS-ICP's `AdaptiveThreshold` (threshold.cpp: sse starts at
+    /// `initial²` with one sample; `|t| + 2·R·sin(θ/2)`, counted when strictly
+    /// above `min_motion`), evaluated by hand in Python for R = 100 m.
+    #[test]
+    fn adaptive_threshold_matches_kiss() {
+        let mut th = AdaptiveThreshold::new(2.0, 0.1, 100.0);
+        assert_eq!(th.threshold(), 2.0);
+        // |t| = 0.3, θ = 0.01: err = 0.3 + 200·sin(0.005) = 1.2999958333385415.
+        let d = SE3F64::new(
+            SO3F64::exp(Vec3F64::new(0.0, 0.0, 0.01)),
+            Vec3F64::new(0.3, 0.0, 0.0),
+        );
+        th.update(&d);
+        assert!(
+            (th.threshold() - 1.686_711_173_659_789_5).abs() < 1e-12,
+            "{}",
+            th.threshold()
+        );
+        // Below and exactly at min_motion: not counted.
+        th.update(&SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(0.05, 0.0, 0.0)));
+        th.update(&SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(0.1, 0.0, 0.0)));
+        assert!((th.threshold() - 1.686_711_173_659_789_5).abs() < 1e-12);
+    }
+
+    /// The same scene 1 km from the origin, where `-[p]×` dominates `J`.
+    #[test]
+    fn recovers_a_pose_far_from_the_origin() {
+        let near = scene();
+        let off = [1000.0, -500.0, 20.0];
+        let pts: Vec<[f64; 3]> = near
+            .points()
+            .iter()
+            .map(|p| [p[0] + off[0], p[1] + off[1], p[2] + off[2]])
+            .collect();
+        let mut map = VoxelPointMap::new(0.5, 1000).unwrap();
+        map.add_points(&pts);
+        let truth = SE3F64::new(
+            SO3F64::exp(Vec3F64::new(0.0, 0.0, 0.01)),
+            Vec3F64::new(1000.1, -499.95, 20.02),
+        );
+        let start = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(1000.0, -500.0, 20.0));
+        let scan = scan_from(&map, &truth);
+        let res = align_to_map(&scan, &map, &start, 1.0, 0.3, &MapIcpParams::default());
+        let (u, w) = (truth.inverse() * res.pose).log();
+        assert!(u.length() < 1e-6 && w.length() < 1e-9, "{u:?} {w:?}");
+        assert!(res.iterations <= ITER_BOUND);
+    }
+
+    /// A single plane leaves in-plane motion weakly observed: the pose stays
+    /// finite and the normal offset is recovered.
+    #[test]
+    fn degenerate_plane_stays_finite() {
+        let mut rnd = rng(5);
+        let pts: Vec<[f64; 3]> = (0..4000)
+            .map(|_| [rnd() * 10.0 - 5.0, rnd() * 10.0 - 5.0, 0.0])
+            .collect();
+        let mut map = VoxelPointMap::new(0.5, 1000).unwrap();
+        map.add_points(&pts);
+        let scan: Vec<[f64; 3]> = map
+            .points()
+            .iter()
+            .step_by(3)
+            .map(|p| [p[0], p[1], p[2] - 0.05])
+            .collect();
+        let res = align_to_map(
+            &scan,
+            &map,
+            &SE3F64::IDENTITY,
+            1.0,
+            0.3,
+            &MapIcpParams::default(),
+        );
+        assert!(res.pose.t.to_array().iter().all(|v| v.is_finite()));
+        assert!(res
+            .pose
+            .r
+            .matrix()
+            .to_cols_array()
+            .iter()
+            .all(|v| v.is_finite()));
+        // The offset along the normal is observed and recovered.
+        assert!((res.pose.t.z - 0.05).abs() < 1e-3, "{:?}", res.pose.t);
     }
 }
