@@ -19,7 +19,7 @@ harness = false
 name = "bench_kernels"
 
 [dependencies]
-kornia-tensor = { workspace = true }
+kornia-tensor = { workspace = true, features = ["std", "rayon"] }
 num-traits = { workspace = true }
 thiserror = { workspace = true }
 

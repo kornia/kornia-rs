@@ -15,9 +15,9 @@ publish = false
 
 [dependencies]
 argh = { workspace = true }
-kornia-3d = { workspace = true }
+kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }
-kornia-image = { workspace = true }
+kornia-image = { workspace = true, features = ["std", "rayon"] }
 kornia-io = { workspace = true }
 rayon = { workspace = true }
 rerun = { workspace = true }

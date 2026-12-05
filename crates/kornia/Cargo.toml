@@ -14,12 +14,12 @@ publish = true
 doctest = false
 
 [dependencies]
-kornia-3d = { workspace = true }
+kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }
-kornia-image = { workspace = true }
-kornia-imgproc = { workspace = true }
+kornia-image = { workspace = true, features = ["std", "rayon"] }
+kornia-imgproc = { workspace = true, features = ["rayon"] }
 kornia-io = { workspace = true }
-kornia-tensor = { workspace = true }
+kornia-tensor = { workspace = true, features = ["std", "rayon"] }
 kornia-tensor-ops = { workspace = true }
 kornia-vlm = { workspace = true }
 

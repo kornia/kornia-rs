@@ -13,9 +13,9 @@ gstreamer = { workspace = true }
 gstreamer-app = { workspace = true }
 gstreamer-video = { workspace = true }
 kornia = { workspace = true, features = ["v4l"] }
-kornia-image = { workspace = true }
+kornia-image = { workspace = true, features = ["std", "rayon"] }
 kornia-io = { workspace = true }
-kornia-tensor = { workspace = true }
+kornia-tensor = { workspace = true, features = ["std", "rayon"] }
 kornia-vlm = { workspace = true }
 log = { workspace = true }
 reqwest = { workspace = true }

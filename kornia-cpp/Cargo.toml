@@ -14,7 +14,7 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 cxx = "1.0"
-kornia-image = { workspace = true }
+kornia-image = { workspace = true, features = ["std", "rayon"] }
 kornia-io = { workspace = true }
 paste = "1.0"
 

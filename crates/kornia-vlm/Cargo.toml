@@ -19,9 +19,9 @@ candle-transformers = { workspace = true }
 circular-buffer = { workspace = true }
 cudarc = { workspace = true, optional = true }
 hf-hub = { workspace = true, features = ["blocking"] }
-kornia-image = { workspace = true }
-kornia-imgproc = { workspace = true }
-kornia-tensor = { workspace = true }
+kornia-image = { workspace = true, features = ["std", "rayon"] }
+kornia-imgproc = { workspace = true, features = ["rayon"] }
+kornia-tensor = { workspace = true, features = ["std", "rayon"] }
 log = { workspace = true }
 minijinja = { workspace = true }
 num2words = { workspace = true }
