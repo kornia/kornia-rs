@@ -21,7 +21,7 @@ use crate::ransac::engine::{
 use crate::ransac::is_valid_confidence;
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Coeffs, Soa};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
-use rand::rngs::StdRng;
+use rand::Rng;
 
 /// Draws without a new best after which the model-selection homography arm in
 /// [`super::TwoViewEstimator`] stops. Standalone [`ransac_homography`] does
@@ -98,18 +98,19 @@ impl<'a> PointPairs<'a> {
 }
 
 /// Run a two-view preset and apply the minimum-support gate.
-fn run_two_view<P, Sc, Sch>(
+fn run_two_view<P, Sc, Sch, R>(
     mut problem: P,
     scorer: Sc,
     schedule: Sch,
     termination: AdaptiveCap,
     min_support: usize,
-    rng: &mut StdRng,
+    rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError>
 where
     P: Problem<Model = Mat3F64>,
     Sc: Scorer<P, Objective = CountThenResidual>,
-    Sch: Schedule<P, Sc, AdaptiveCap, StdRng>,
+    Sch: Schedule<P, Sc, AdaptiveCap, R>,
+    R: Rng,
 {
     let n = problem.num_observations();
     let mut parts = Components {
@@ -232,7 +233,51 @@ pub fn ransac_fundamental(
     x2: &[Vec2F64],
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    ransac_fundamental_impl::<7>(x1, x2, params)
+    ransac_fundamental_impl::<7, _>(x1, x2, params, &mut engine::run_rng(params.random_seed))
+}
+
+/// [`ransac_fundamental`] drawing its samples from `rng`.
+///
+/// `params.random_seed` is ignored: every random draw comes from `rng`, so a
+/// run is reproducible for a given RNG state (for example a replay RNG seeded
+/// once per run). With `rng = StdRng::seed_from_u64(s)` the result is
+/// identical to [`ransac_fundamental`] with `random_seed: Some(s)`.
+///
+/// # Arguments
+///
+/// * `x1` - Pixel coordinates in the first image (at least seven points).
+/// * `x2` - Corresponding pixel coordinates in the second image.
+/// * `params` - Sampling budget, pixel threshold, minimum support and refit flag.
+/// * `rng` - Source of every random draw; advanced by the run.
+///
+/// # Returns
+///
+/// The same as [`ransac_fundamental`].
+///
+/// # Errors
+///
+/// The same as [`ransac_fundamental`].
+///
+/// # Example
+///
+/// Any `rand::Rng` works, including a `&mut dyn Rng` passed as `&mut rng`:
+///
+/// ```
+/// use kornia_3d::pose::{ransac_fundamental_with_rng, RansacParams};
+/// use kornia_algebra::Vec2F64;
+/// use rand::{rngs::StdRng, Rng, SeedableRng};
+/// let mut seeded = StdRng::seed_from_u64(7);
+/// let mut rng: &mut dyn Rng = &mut seeded;
+/// let x1 = vec![Vec2F64::ZERO; 6];
+/// assert!(ransac_fundamental_with_rng(&x1, &x1, &RansacParams::default(), &mut rng).is_err());
+/// ```
+pub fn ransac_fundamental_with_rng<R: Rng>(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_fundamental_impl::<7, R>(x1, x2, params, rng)
 }
 
 /// Estimate a fundamental matrix with the original eight-point RANSAC solver.
@@ -285,13 +330,44 @@ pub fn ransac_fundamental_8point(
     x2: &[Vec2F64],
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    ransac_fundamental_impl::<8>(x1, x2, params)
+    ransac_fundamental_impl::<8, _>(x1, x2, params, &mut engine::run_rng(params.random_seed))
 }
 
-fn ransac_fundamental_impl<const SAMPLE_SIZE: usize>(
+/// [`ransac_fundamental_8point`] drawing its samples from `rng`.
+///
+/// `params.random_seed` is ignored: every random draw comes from `rng`, so a
+/// run is reproducible for a given RNG state. With
+/// `rng = StdRng::seed_from_u64(s)` the result is identical to
+/// [`ransac_fundamental_8point`] with `random_seed: Some(s)`.
+///
+/// # Arguments
+///
+/// * `x1` - Pixel coordinates in the first image (at least eight points).
+/// * `x2` - Corresponding pixel coordinates in the second image.
+/// * `params` - Sampling budget, pixel threshold, minimum support and refit flag.
+/// * `rng` - Source of every random draw; advanced by the run.
+///
+/// # Returns
+///
+/// The same as [`ransac_fundamental_8point`].
+///
+/// # Errors
+///
+/// The same as [`ransac_fundamental_8point`].
+pub fn ransac_fundamental_8point_with_rng<R: Rng>(
     x1: &[Vec2F64],
     x2: &[Vec2F64],
     params: &RansacParams,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_fundamental_impl::<8, R>(x1, x2, params, rng)
+}
+
+fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
     validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < SAMPLE_SIZE {
@@ -299,7 +375,6 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize>(
             required: SAMPLE_SIZE,
         });
     }
-    let mut rng = engine::run_rng(params.random_seed);
     let problem = FundamentalProblem::<SAMPLE_SIZE> {
         points: PointPairs::new(x1, x2),
         threshold: params.threshold,
@@ -324,7 +399,7 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize>(
         schedule,
         termination,
         params.min_inliers,
-        &mut rng,
+        rng,
     )
 }
 
@@ -424,15 +499,16 @@ struct FundamentalRefinement {
     min_support: usize,
 }
 
-impl<'a, const SAMPLE_SIZE: usize, Sc, T>
-    Schedule<FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, StdRng> for FundamentalRefinement
+impl<'a, const SAMPLE_SIZE: usize, Sc, T, R> Schedule<FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, R>
+    for FundamentalRefinement
 where
     Sc: Scorer<FundamentalProblem<'a, SAMPLE_SIZE>, Objective = CountThenResidual>,
     T: Termination,
+    R: Rng,
 {
     fn after_sampling(
         &mut self,
-        stage: &mut StageContext<'_, FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, StdRng>,
+        stage: &mut StageContext<'_, FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, R>,
     ) {
         if !refit_allowed(self.refit, stage.best, self.min_support) {
             return;
@@ -507,11 +583,51 @@ pub fn ransac_essential_5pt(
     k2: &Mat3F64,
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_essential_5pt_with_rng(
+        x1,
+        x2,
+        k1,
+        k2,
+        params,
+        &mut engine::run_rng(params.random_seed),
+    )
+}
+
+/// [`ransac_essential_5pt`] drawing its samples from `rng`.
+///
+/// `params.random_seed` is ignored: every random draw comes from `rng`, so a
+/// run is reproducible for a given RNG state. With
+/// `rng = StdRng::seed_from_u64(s)` the result is identical to
+/// [`ransac_essential_5pt`] with `random_seed: Some(s)`.
+///
+/// # Arguments
+///
+/// * `x1` - Pixel coordinates in the first image (at least five points).
+/// * `x2` - Corresponding pixel coordinates in the second image.
+/// * `k1` - Intrinsics of the first camera.
+/// * `k2` - Intrinsics of the second camera.
+/// * `params` - Sampling budget, pixel threshold, minimum support and confidence.
+/// * `rng` - Source of every random draw; advanced by the run.
+///
+/// # Returns
+///
+/// The same as [`ransac_essential_5pt`].
+///
+/// # Errors
+///
+/// The same as [`ransac_essential_5pt`].
+pub fn ransac_essential_5pt_with_rng<R: Rng>(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    k1: &Mat3F64,
+    k2: &Mat3F64,
+    params: &RansacParams,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
     validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < 5 {
         return Err(TwoViewError::InvalidInput { required: 5 });
     }
-    let mut rng = engine::run_rng(params.random_seed);
     let problem = EssentialProblem::new_pixel(x1, x2, k1, k2, params.threshold)?;
     let termination = AdaptiveCap::new(params.max_iterations, x1.len(), 5, params.confidence);
     run_two_view(
@@ -520,7 +636,7 @@ pub fn ransac_essential_5pt(
         NoSchedule,
         termination,
         params.min_inliers,
-        &mut rng,
+        rng,
     )
 }
 
@@ -567,11 +683,46 @@ pub fn ransac_essential_5pt_normalized(
     x2: &[Vec2F64],
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_essential_5pt_normalized_with_rng(
+        x1,
+        x2,
+        params,
+        &mut engine::run_rng(params.random_seed),
+    )
+}
+
+/// [`ransac_essential_5pt_normalized`] drawing its samples from `rng`.
+///
+/// `params.random_seed` is ignored: every random draw comes from `rng`, so a
+/// run is reproducible for a given RNG state. With
+/// `rng = StdRng::seed_from_u64(s)` the result is identical to
+/// [`ransac_essential_5pt_normalized`] with `random_seed: Some(s)`.
+///
+/// # Arguments
+///
+/// * `x1` - Calibrated normalized coordinates in the first camera (at least five).
+/// * `x2` - Corresponding calibrated normalized coordinates in the second camera.
+/// * `params` - Sampling budget, normalized Sampson threshold, minimum support
+///   and confidence.
+/// * `rng` - Source of every random draw; advanced by the run.
+///
+/// # Returns
+///
+/// The same as [`ransac_essential_5pt_normalized`].
+///
+/// # Errors
+///
+/// The same as [`ransac_essential_5pt_normalized`].
+pub fn ransac_essential_5pt_normalized_with_rng<R: Rng>(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
     validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < 5 {
         return Err(TwoViewError::InvalidInput { required: 5 });
     }
-    let mut rng = engine::run_rng(params.random_seed);
     let problem = EssentialProblem::new_normalized(x1, x2, params.threshold);
     let termination = AdaptiveCap::new(params.max_iterations, x1.len(), 5, params.confidence);
     run_two_view(
@@ -580,7 +731,7 @@ pub fn ransac_essential_5pt_normalized(
         NoSchedule,
         termination,
         params.min_inliers,
-        &mut rng,
+        rng,
     )
 }
 
@@ -804,7 +955,44 @@ pub fn ransac_homography(
     x2: &[Vec2F64],
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    ransac_homography_impl(x1, x2, params, None)
+    ransac_homography_impl(
+        x1,
+        x2,
+        params,
+        None,
+        &mut engine::run_rng(params.random_seed),
+    )
+}
+
+/// [`ransac_homography`] drawing its samples from `rng`.
+///
+/// `params.random_seed` is ignored: every random draw comes from `rng`, so a
+/// run is reproducible for a given RNG state. With
+/// `rng = StdRng::seed_from_u64(s)` the result is identical to
+/// [`ransac_homography`] with `random_seed: Some(s)`.
+///
+/// # Arguments
+///
+/// * `x1` - Pixel coordinates in the first image (at least four points).
+/// * `x2` - Corresponding pixel coordinates in the second image.
+/// * `params` - Sampling budget, pixel threshold, minimum support, confidence
+///   and refit flag.
+/// * `rng` - Source of every random draw; advanced by the run.
+///
+/// # Returns
+///
+/// The same as [`ransac_homography`].
+///
+/// # Errors
+///
+/// The same as [`ransac_homography`].
+pub fn ransac_homography_with_rng<R: Rng>(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_homography_impl(x1, x2, params, None, rng)
 }
 
 /// Homography RANSAC configured for the F-vs-H model-selection arm of
@@ -815,20 +1003,31 @@ pub(super) fn ransac_homography_for_model_selection(
     x2: &[Vec2F64],
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    ransac_homography_impl(x1, x2, params, Some(HOMOGRAPHY_STAGNATION_LIMIT))
+    let mut rng = engine::run_rng(params.random_seed);
+    ransac_homography_for_model_selection_with_rng(x1, x2, params, &mut rng)
 }
 
-fn ransac_homography_impl(
+/// [`ransac_homography_for_model_selection`] drawing its samples from `rng`.
+pub(super) fn ransac_homography_for_model_selection_with_rng<R: Rng>(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_homography_impl(x1, x2, params, Some(HOMOGRAPHY_STAGNATION_LIMIT), rng)
+}
+
+fn ransac_homography_impl<R: Rng>(
     x1: &[Vec2F64],
     x2: &[Vec2F64],
     params: &RansacParams,
     stagnation: Option<usize>,
+    rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
     validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < 4 {
         return Err(TwoViewError::InvalidInput { required: 4 });
     }
-    let mut rng = engine::run_rng(params.random_seed);
     let problem = HomographyProblem {
         points: PointPairs::new(x1, x2),
         thresh_sq: params.threshold * params.threshold,
@@ -848,7 +1047,7 @@ fn ransac_homography_impl(
         schedule,
         termination,
         params.min_inliers,
-        &mut rng,
+        rng,
     )
 }
 
@@ -935,7 +1134,7 @@ struct HomographyRefit {
     min_support: usize,
 }
 
-impl<'a, Sc, T> Schedule<HomographyProblem<'a>, Sc, T, StdRng> for HomographyRefit
+impl<'a, Sc, T, R> Schedule<HomographyProblem<'a>, Sc, T, R> for HomographyRefit
 where
     Sc: Scorer<HomographyProblem<'a>, Objective = CountThenResidual>,
     T: Termination,
@@ -947,7 +1146,7 @@ where
     /// (more inliers, or as many with a lower residual sum), since the DLT may
     /// have overfit a borderline inlier. A kept refit brings its own mask,
     /// count and score.
-    fn final_fit(&mut self, stage: &mut StageContext<'_, HomographyProblem<'a>, Sc, T, StdRng>) {
+    fn final_fit(&mut self, stage: &mut StageContext<'_, HomographyProblem<'a>, Sc, T, R>) {
         let best = &*stage.best;
         if !refit_allowed(self.refit, best, self.min_support) || best.score.support < 4 {
             return;
@@ -1058,7 +1257,7 @@ fn sample_area_tolerance(span: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::SeedableRng;
+    use rand::{rngs::StdRng, SeedableRng};
 
     #[test]
     fn homography_sample_requires_consistent_orientation() -> Result<(), TwoViewError> {

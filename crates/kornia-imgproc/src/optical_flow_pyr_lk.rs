@@ -1,10 +1,10 @@
 /// Lucas–Kanade optical flow with pyramids.
 use crate::filter::scharr_spatial_gradient_float;
 use crate::interpolation::{interpolate_pixel_fast, InterpolationMode};
+use crate::parallel::prelude::*;
 use crate::pyramid::pyrdown_f32;
 use kornia_algebra::simd::F32x4;
 use kornia_image::{Image, ImageError, ImageSize};
-use rayon::prelude::*;
 use thiserror::Error;
 
 mod fixed_point;

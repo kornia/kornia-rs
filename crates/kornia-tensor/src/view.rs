@@ -4,6 +4,8 @@ use crate::{
     tensor::{checked_numel, checked_offset, validate_layout},
     Tensor, TensorError,
 };
+use alloc::vec::Vec;
+#[cfg(feature = "rayon")]
 use rayon::prelude::*;
 
 /// A non-owning view into tensor data.
@@ -223,16 +225,17 @@ impl<T: Send, const N: usize> TensorView<'_, T, N> {
         let storage_len = self.storage.num_elements();
         validate_layout(&self.shape, &self.strides, storage_len)?;
 
-        let data: Vec<T> = (0..numel)
-            .into_par_iter()
-            .map(|flat_idx| {
-                let index = self.flat_index_to_multi_index(flat_idx);
-                // SAFETY: `flat_idx < numel = product(shape)`, so every `index[i] <
-                // shape[i]`; `validate_layout` proved that every such index maps to an
-                // offset `< storage_len` without overflow.
-                unsafe { self.get_unchecked(index) }.clone()
-            })
-            .collect();
+        let gather = |flat_idx: usize| {
+            let index = self.flat_index_to_multi_index(flat_idx);
+            // SAFETY: `flat_idx < numel = product(shape)`, so every `index[i] <
+            // shape[i]`; `validate_layout` proved that every such index maps to an
+            // offset `< storage_len` without overflow.
+            unsafe { self.get_unchecked(index) }.clone()
+        };
+        #[cfg(feature = "rayon")]
+        let data: Vec<T> = (0..numel).into_par_iter().map(gather).collect();
+        #[cfg(not(feature = "rayon"))]
+        let data: Vec<T> = (0..numel).map(gather).collect();
 
         let strides = get_strides_from_shape(self.shape);
         Ok(Tensor {

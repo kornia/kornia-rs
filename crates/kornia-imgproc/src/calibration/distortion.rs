@@ -1,9 +1,9 @@
 use super::{CameraExtrinsic, CameraIntrinsic};
 use crate::interpolation::grid::meshgrid_from_fn;
+use crate::parallel::prelude::*;
 use kornia_algebra::{Mat3F64, Mat4F64, Vec3F64, Vec4F64};
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_tensor::{Tensor, TensorError};
-use rayon::prelude::*;
 
 /// Represents the polynomial distortion parameters of a camera using the Brown-Conrady model.
 ///
@@ -586,7 +586,7 @@ pub fn undistort_points(
                 }
             }
         })
-        .reduce(UndistortResults::default, |a, b| UndistortResults {
+        .par_reduce(UndistortResults::default, |a, b| UndistortResults {
             total_points: a.total_points + b.total_points,
             converged: a.converged + b.converged,
             max_iterations_hit: a.max_iterations_hit + b.max_iterations_hit,

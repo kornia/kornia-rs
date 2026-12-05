@@ -5,7 +5,7 @@
 //! buffer fits L2: **global two-pass** for small dst_w, **strip-fused H→V**
 //! for larger outputs (so `hbuf` stays L2-hot across H and V).
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use super::common::{build_xsrc_lut, pack_xw_i16, precompute_contribs, FilterKind};
 use super::kernels::{horizontal_row_rgb_u8, vertical_row};
@@ -167,7 +167,7 @@ pub(super) fn resize_separable_u8<const C: usize>(
     let hbuf_row_len = dst_w * C;
     let round1: i32 = 1 << (Q - 1);
     let round2: i32 = 1 << (Q - 1);
-    let nthreads = rayon::current_num_threads().max(1);
+    let nthreads = crate::parallel::current_num_threads().max(1);
     let per_row = hbuf_row_len * 2;
 
     // Per-thread hbuf slice (global plan) = (src_h / nthreads) * per_row.

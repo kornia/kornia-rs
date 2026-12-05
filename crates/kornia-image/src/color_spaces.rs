@@ -8,8 +8,9 @@ use crate::{
     error::ImageError,
     image::{Image, ImageSize},
 };
+use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
 use kornia_tensor::AllocHandle;
-use std::ops::{Deref, DerefMut};
 
 // ===== Runtime color-space vocabulary ===========================================
 
@@ -201,7 +202,7 @@ impl<T> DynImage<T> {
 
 macro_rules! impl_try_from_dyn {
     ($newtype:ident, $t:ty, C1, $space:expr_2021) => {
-        impl std::convert::TryFrom<DynImage<$t>> for crate::color_spaces::$newtype {
+        impl core::convert::TryFrom<DynImage<$t>> for crate::color_spaces::$newtype {
             type Error = ImageError;
             fn try_from(d: DynImage<$t>) -> Result<Self, ImageError> {
                 match d {
@@ -215,7 +216,7 @@ macro_rules! impl_try_from_dyn {
         }
     };
     ($newtype:ident, $t:ty, C3, $space:expr_2021) => {
-        impl std::convert::TryFrom<DynImage<$t>> for crate::color_spaces::$newtype {
+        impl core::convert::TryFrom<DynImage<$t>> for crate::color_spaces::$newtype {
             type Error = ImageError;
             fn try_from(d: DynImage<$t>) -> Result<Self, ImageError> {
                 match d {
@@ -229,7 +230,7 @@ macro_rules! impl_try_from_dyn {
         }
     };
     ($newtype:ident, $t:ty, C4, $space:expr_2021) => {
-        impl std::convert::TryFrom<DynImage<$t>> for crate::color_spaces::$newtype {
+        impl core::convert::TryFrom<DynImage<$t>> for crate::color_spaces::$newtype {
             type Error = ImageError;
             fn try_from(d: DynImage<$t>) -> Result<Self, ImageError> {
                 match d {
@@ -931,7 +932,7 @@ mod tests {
 
     use crate::color_spaces::{Grayf32, Rgbf32};
     use crate::{ColorSpace as CS, DynImage, ImageSize};
-    use std::convert::TryFrom;
+    use core::convert::TryFrom;
 
     #[test]
     fn dyn_image_tag_size_and_recovery() {

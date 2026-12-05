@@ -675,11 +675,11 @@ fn voxel_reductions_do_not_depend_on_the_thread_count() -> TestResult {
         c.points().iter().map(|p| p.map(f64::to_bits)).collect()
     };
     for mode in [DownsampleMode::Centroid, DownsampleMode::First] {
-        let serial = rayon::ThreadPoolBuilder::new()
+        let serial = crate::parallel::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()?
             .install(|| voxel_downsample(&cloud, &l, mode))?;
-        let parallel = rayon::ThreadPoolBuilder::new()
+        let parallel = crate::parallel::ThreadPoolBuilder::new()
             .num_threads(4)
             .build()?
             .install(|| voxel_downsample(&cloud, &l, mode))?;

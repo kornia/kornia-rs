@@ -22,17 +22,17 @@ thread_local! {
 /// verified, so later calls from that pool are free. A worker whose
 /// environment changes after that is not detected.
 pub(crate) fn check_pool_fp_env() -> Result<(), TsdfError> {
-    if rayon::current_thread_index().is_none() || POOL_VERIFIED.with(Cell::get) {
+    if crate::parallel::current_thread_index().is_none() || POOL_VERIFIED.with(Cell::get) {
         return Ok(());
     }
-    if !rayon::broadcast(|_| fp_env_is_default())
+    if !crate::parallel::broadcast(|_| fp_env_is_default())
         .iter()
         .all(|&ok| ok)
     {
         return Err(TsdfError::FpEnvironment);
     }
     // marked only after every worker passed
-    rayon::broadcast(|_| POOL_VERIFIED.with(|v| v.set(true)));
+    crate::parallel::broadcast(|_| POOL_VERIFIED.with(|v| v.set(true)));
     Ok(())
 }
 

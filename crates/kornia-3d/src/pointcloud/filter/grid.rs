@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use crate::pointcloud::dist2;
 use crate::voxel::{CellRuns, VoxelLayout};

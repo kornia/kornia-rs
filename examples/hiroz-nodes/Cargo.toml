@@ -16,8 +16,8 @@ foxglove = "0.31.0"
 hiroz = { git = "https://github.com/ZettaScaleLabs/hiroz.git", rev = "cb66390366fff0dd501ad471303c06d92dbc21d9", features = [
   "protobuf",
 ] }
-kornia-image = { workspace = true }
-kornia-imgproc = { workspace = true }
+kornia-image = { workspace = true, features = ["rayon", "std"] }
+kornia-imgproc = { workspace = true, features = ["rayon"] }
 kornia-io = { workspace = true }
 log = { workspace = true }
 nix = { version = "0.32.0", features = ["time"] }

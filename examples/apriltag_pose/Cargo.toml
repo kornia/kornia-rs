@@ -20,5 +20,5 @@ path = "src/main.rs"
 [dependencies]
 argh = { workspace = true }
 kornia = { workspace = true }
-kornia-3d = { workspace = true }
+kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-apriltag = { workspace = true }

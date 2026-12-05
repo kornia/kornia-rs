@@ -10,7 +10,7 @@
 //!
 //! `f32::mul_add` is the exact twin of the fused ops the reference's build emits.
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use super::params::SiftConfig;
 
@@ -624,7 +624,7 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         {
             use super::super::hal::FORCE_SCALAR;
-            let pool = rayon::ThreadPoolBuilder::new()
+            let pool = crate::parallel::ThreadPoolBuilder::new()
                 .num_threads(1)
                 .build()
                 .expect("thread pool");
