@@ -87,6 +87,31 @@ New roadmap work uses the **Roadmap item** issue form. Record dependencies as na
   contract (bit-exact, byte-exact or a tolerance) with a test.
 - The `stale` label marks a quiet PR (drafts are exempt); it never closes it.
 
+### After you open a PR
+
+A core maintainer's agent goes over open PRs regularly ([AI_POLICY.md](AI_POLICY.md),
+section 3). Its posts end in `Posted on behalf of @<maintainer> by <Agent> (<model>).` It
+reads the diff and never builds or runs your code: CI at your PR's head is the test signal.
+
+- **Whose turn.** Every PR carries one of `waiting:author` (a change request, failing
+  check, conflict or unresolved thread is yours to fix), `waiting:maintainer` (we owe you
+  an answer) or `status:in-progress` (draft; drafts are not reviewed).
+- **Review.** One line per problem, `path:line: problem. Fix: ...`, or a few lines when it
+  is clean. A failing check gets one comment with its first error line.
+- **Fix and push.** The next pass checks the earlier points and the lines you changed. It
+  raises nothing new on unchanged code except a correctness bug. Nits never block.
+- **Merge.** A PR is clean when its base is `main`, checks are green, and it has no
+  conflicts, open change requests or unresolved threads. A stacked PR waits until its base
+  merges. The agent approves a clean PR and enables auto-merge. It does not approve a PR
+  that loosens a CI, review or merge gate, edits AI_POLICY.md, CODEOWNERS or `.claude/`, or
+  that its maintainer wrote, nor any PR when its maintainer's gates are closed. Those get the
+  `ready-to-merge` label and a review request to another maintainer.
+- **Limits.** After three agent change requests, a human maintainer takes over. A reply
+  without a new commit gets at most one answer a day, only to a question, and bot comments
+  get none. Your agent, if you use one, fixes or explains each finding once and does not
+  reopen one a maintainer resolved.
+- **Disagree?** Reply on the thread. A maintainer decides.
+
 ### Stop and ask
 
 Comment on the issue and wait for a maintainer before you:
