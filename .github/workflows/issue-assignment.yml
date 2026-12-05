@@ -11,11 +11,12 @@ on:
     types: [opened, reopened, edited]
   issues:
     types: [assigned, unassigned]
-  # One-time sweep of the open issues and pull requests; the dry run only logs.
+  # One-time cleanup sweep of the open issues and pull requests when the rule starts;
+  # the dry run only logs. Its close comment says the pull request predates the rule.
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Only log what would change
+        description: Only log what the one-time cleanup would change
         type: boolean
         default: true
 
@@ -162,14 +163,15 @@ jobs:
 
             const closedText = (bad, sweep) => {
               const head = [`Closed automatically: ${bad.map(b => b.text).join('; ')}.`, ''];
+              const reserved = bad.some(b => b.reserved);
               // Pull requests opened before the rule get a gentler note from the one-time sweep.
-              if (sweep) return [...head, SWEPT,
+              if (sweep && !reserved) return [...head, SWEPT,
                 `Thank you for this pull request. It was opened before Kornia asked contributors to be assigned to an issue first ([AI_POLICY.md, section 6](${POLICY})), so it is closed in a one-time cleanup. Your branch and commits are untouched.`,
                 '',
                 'If you are still interested, comment on the linked issue (or open one) with a one-line plan and ask a maintainer to assign it to you. This pull request reopens by itself once a core maintainer assigns the issue to you; please do not open a new one for it.',
               ].join('\n');
               const tail = ['', 'Do not open a new pull request for this; it is closed the same way.'];
-              if (bad.some(b => b.reserved)) return [...head,
+              if (reserved) return [...head,
                 `An issue assigned to a core maintainer is reserved for them ([AI_POLICY.md, section 6](${POLICY})). Your branch and commits are untouched. To contribute, pick a \`status:ready\` issue with no assignee and ask there to be assigned.`,
                 ...tail].join('\n');
               return [...head,
@@ -187,7 +189,8 @@ jobs:
               if (pr.merged) return;
               if (BOTS.includes(pr.user.login)) return;
               if (isCore(pr.user.login)) {
-                if (pr.state === 'open') await assignCore(pr);
+                // Not on issue events: that would undo a core maintainer unassigning themselves.
+                if (pr.state === 'open' && context.eventName !== 'issues') await assignCore(pr);
                 return;
               }
               const events = await github.paginate(github.rest.issues.listEvents, { owner, repo, issue_number: number, per_page: 100 });
@@ -221,12 +224,12 @@ jobs:
                 const swept = pr.state === 'open' ? SWEEP : Boolean(mine && mine.body.includes(SWEPT));
                 await say(closedText(bad, swept));
                 if (pr.state === 'open') {
-                  report.close.push(`#${number} @${pr.user.login} ${bad.map(b => b.text).join('; ')}`);
                   await write(`close #${number}`, () => github.rest.pulls.update({ owner, repo, pull_number: number, state: 'closed' }));
                   core.notice(`#${number} ${DRY ? 'would close' : 'closed'}: ${bad.map(b => b.text).join('; ')}`);
                   // An assignment run that read the pull request before this close saw nothing
                   // to reopen; check again so it cannot stay closed with its issue assigned.
                   if (!DRY && (await problems(pr)).length === 0) await reopen();
+                  else report.close.push(`#${number} @${pr.user.login} ${bad.map(b => b.text).join('; ')}`);
                 }
               } else if (closedByGate && mine) {
                 await reopen();
