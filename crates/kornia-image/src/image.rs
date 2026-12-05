@@ -429,7 +429,9 @@ impl<T, const C: usize> Image<T, C> {
     ///
     /// # Safety
     ///
+    /// - `data` must be non-null and aligned for `T`.
     /// - `data` must be valid for `size.width * size.height * C` elements of `T`
+    /// - `domain` must correctly describe where `data` lives.
     /// - the memory must stay valid for as long as `keepalive` is alive
     pub unsafe fn from_borrowed(
         size: ImageSize,
@@ -460,7 +462,9 @@ impl<T, const C: usize> Image<T, C> {
     ///
     /// # Safety
     ///
+    /// - `data` must be non-null and aligned for `T`.
     /// - `data` must be valid for `size.width * size.height * C` elements of `T`
+    /// - `domain` must correctly describe where `data` lives.
     /// - the memory must stay valid for as long as `keepalive` is alive
     pub unsafe fn from_borrowed_readonly(
         size: ImageSize,
@@ -496,6 +500,7 @@ impl<T, const C: usize> Image<T, C> {
     ///
     /// # Safety
     ///
+    /// - `data` must be non-null and aligned for `T`.
     /// - `data` must be valid for `size.width * size.height * C` elements of `T`
     /// - the memory must stay valid for as long as `keepalive` is alive
     pub unsafe fn from_borrowed_host(
@@ -526,6 +531,7 @@ impl<T, const C: usize> Image<T, C> {
     ///
     /// # Safety
     ///
+    /// - `data` must be non-null and aligned for `T`.
     /// - `data` must be valid for `size.width * size.height * C` elements of `T`
     /// - the memory must stay valid for as long as `keepalive` is alive
     pub unsafe fn from_borrowed_host_readonly(
