@@ -304,13 +304,13 @@ pub(crate) struct VolumeRef<'a> {
 }
 
 /// A [`VolumeRef`] that keeps its last block lookup, for one ray.
-pub(crate) struct RaySampler<'a, 'v> {
-    view: &'a VolumeRef<'v>,
+pub(crate) struct RaySampler<'v> {
+    view: VolumeRef<'v>,
     last: Cell<(u64, Option<usize>)>,
 }
 
-impl<'a, 'v> RaySampler<'a, 'v> {
-    pub(crate) fn new(view: &'a VolumeRef<'v>) -> Self {
+impl<'v> RaySampler<'v> {
+    pub(crate) fn new(view: VolumeRef<'v>) -> Self {
         Self {
             view,
             last: Cell::new((tc::EMPTY_KEY, None)),
@@ -318,7 +318,7 @@ impl<'a, 'v> RaySampler<'a, 'v> {
     }
 }
 
-impl tc::VoxelSampler for RaySampler<'_, '_> {
+impl tc::VoxelSampler for RaySampler<'_> {
     #[inline(always)]
     fn sample(&self, g: [i32; 3]) -> Option<(f32, u16)> {
         let l = tc::BLOCK_LOG2;

@@ -1662,7 +1662,8 @@ fn range_map_is_conservative(depth_min: f32) -> R {
             radius: 0.06,
         },
     ];
-    let mut vol = volume(16384);
+    // `vol` and `twin`: same geometry, different colours.
+    let (mut vol, mut twin) = (volume(16384), volume(16384));
     let mut ws = TsdfWorkspace::default();
     for p in [
         pose(0.0, 0.0, 0.0, [0.0, 0.0, -0.3]),
@@ -1670,7 +1671,14 @@ fn range_map_is_conservative(depth_min: f32) -> R {
         Pose3d::IDENTITY,
     ] {
         let d = render(&cam, &p, &scene);
-        vol.integrate(&mut ws, &[obs(&cam, p, &d)])?;
+        for (v, seed) in [(&mut vol, 0), (&mut twin, 7)] {
+            let c = color_image(cam.sensor.size(), seed);
+            let o = SensorObservation {
+                color: Some(&c),
+                ..obs(&cam, p, &d)
+            };
+            v.integrate(&mut ws, &[o])?;
+        }
     }
     let ps = &cam.sensor;
     let rp = RaycastParams::new(vol.layout(), depth_min, 4.0)?;
@@ -1695,6 +1703,112 @@ fn range_map_is_conservative(depth_min: f32) -> R {
         edge += usize::from(px == 0);
     }
     assert!(hits > 0 && near > 0 && edge > 0, "{hits} {near} {edge}");
+    // The interleaved march is bit-for-bit the per-pixel serial one.
+    let tw = tc::range_tiles(w as u32, 1).0;
+    let normals = maps.normals().as_slice();
+    for (i, &z) in maps.depth().as_slice().iter().enumerate() {
+        let (px, py) = ((i % w) as u32, (i / w) as u32);
+        let t = tc::range_tile_index(px, py, tw);
+        let e = [maps.tiles[t], maps.tiles[t + 1]];
+        let want = tc::tile_span::<StdOps>(&core, e).and_then(|(z0, z1)| {
+            tc::raycast_pixel_span::<StdOps, _>(&core, &vol.view(), px, py, z0, z1)
+        });
+        let (wz, wn) = want.map_or((0.0, [0.0; 3]), |h| (h.z, h.normal));
+        assert_eq!(z.to_bits(), wz.to_bits(), "pixel ({px}, {py})");
+        for a in 0..3 {
+            assert_eq!(normals[3 * i + a].to_bits(), wn[a].to_bits());
+        }
+    }
+    // Several views: a second volume, and `twin` (ties with `vol`: the lower
+    // view wins, seen in the colour).
+    let mut vol2 = volume(16384);
+    let p2 = pose(0.0, -0.1, 0.0, [-0.05, 0.02, -0.25]);
+    vol2.integrate(&mut ws, &[obs(&cam, p2, &render(&cam, &p2, &scene[..2]))])?;
+    let shift = pose(0.0, 0.0, 0.0, [0.0, 0.0, 0.03]);
+    let rps = [
+        core,
+        raycast::core_params_composed(vol2.layout(), &k, &shift, &rp)?,
+        core,
+    ];
+    let views = [vol.view(), vol2.view(), twin.view()];
+    let rpc = RaycastParams { colors: true, ..rp };
+    let mut maps = RaycastMaps::new(ps.size(), true)?;
+    raycast::raycast_views(
+        ps.size(),
+        &rps,
+        |v| views[v],
+        raycast::maps_out(&rpc, &mut maps)?,
+    )?;
+    let (verts, normals) = (maps.vertices().as_slice(), maps.normals().as_slice());
+    let colors = maps.colors().ok_or("colors")?.as_slice();
+    let (mut won, mut seen) = ([0usize; 3], 0);
+    for (i, &z) in maps.depth().as_slice().iter().enumerate() {
+        let (px, py) = ((i % w) as u32, (i / w) as u32);
+        let t = tc::range_tile_index(px, py, tw);
+        let e = [maps.tiles[t], maps.tiles[t + 1]];
+        let mut best: Option<(tc::RayHit, usize)> = None;
+        for (v, rpv) in rps.iter().enumerate() {
+            let Some((z0, z1)) = tc::tile_span::<StdOps>(rpv, e) else {
+                continue;
+            };
+            if let Some(h) = tc::raycast_pixel_span::<StdOps, _>(rpv, &views[v], px, py, z0, z1)
+                && best.as_ref().is_none_or(|(b, _)| h.z < b.z)
+            {
+                best = Some((h, v));
+            }
+        }
+        let (wz, wv, wn, wc) = best.map_or((0.0, [0.0; 3], [0.0; 3], [0; 3]), |(h, v)| {
+            won[v] += 1;
+            let c = raycast::hit_color(&views[v], &rps[v], h.point);
+            seen += usize::from(v == 0 && c != raycast::hit_color(&views[2], &rps[2], h.point));
+            (h.z, h.vertex, h.normal, c)
+        });
+        assert_eq!(z.to_bits(), wz.to_bits(), "pixel ({px}, {py})");
+        assert_eq!(colors[3 * i..3 * i + 3], wc, "pixel ({px}, {py})");
+        for a in 0..3 {
+            assert_eq!(verts[3 * i + a].to_bits(), wv[a].to_bits());
+            assert_eq!(normals[3 * i + a].to_bits(), wn[a].to_bits());
+        }
+    }
+    // `seen`: ties where view 2 winning would change the colour
+    assert!(
+        won[0] > 0 && won[1] > 0 && won[2] == 0 && seen > 0,
+        "{won:?} {seen}"
+    );
+    // Step caps that cut rays short take `ray_step`'s limit exit.
+    for cap in [1, 2, 5, 17] {
+        let rps = rps.map(|mut r| {
+            r.max_steps = cap;
+            r
+        });
+        raycast::raycast_views(
+            ps.size(),
+            &rps,
+            |v| views[v],
+            raycast::maps_out(&rp, &mut maps)?,
+        )?;
+        for (i, &z) in maps.depth().as_slice().iter().enumerate() {
+            let (px, py) = ((i % w) as u32, (i / w) as u32);
+            let t = tc::range_tile_index(px, py, tw);
+            let e = [maps.tiles[t], maps.tiles[t + 1]];
+            let mut best: Option<f32> = None;
+            for (v, rpv) in rps.iter().enumerate() {
+                let Some((z0, z1)) = tc::tile_span::<StdOps>(rpv, e) else {
+                    continue;
+                };
+                if let Some(h) = tc::raycast_pixel_span::<StdOps, _>(rpv, &views[v], px, py, z0, z1)
+                    && best.is_none_or(|b| h.z < b)
+                {
+                    best = Some(h.z);
+                }
+            }
+            assert_eq!(
+                z.to_bits(),
+                best.unwrap_or(0.0).to_bits(),
+                "cap {cap} ({px}, {py})"
+            );
+        }
+    }
     Ok(())
 }
 
