@@ -9,12 +9,13 @@ use std::time::Instant;
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
-use hf_hub::api::sync::Api;
 
 use crate::context::InferenceContext;
+use crate::hub::HubClient;
 use crate::smolvlm2::image_processor::{ImageProcessor, ImageProcessorConfig};
 use crate::smolvlm2::text_processor::TextProcessor;
 use crate::smolvlm2::video_processor::{VideoProcessor, VideoProcessorConfig};
+use crate::HubError;
 
 use kornia_image::Image;
 
@@ -25,9 +26,10 @@ pub use crate::smolvlm2::text_processor::{Line, Message, Role};
 
 /// Utilities for the SmolVLM2 module.
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum SmolVlm2Error {
-    #[error(transparent)]
-    FailedToLoadModel(#[from] hf_hub::api::sync::ApiError),
+    #[error("Failed to load model from Hugging Face Hub")]
+    FailedToLoadModel(#[from] HubError),
 
     #[error(transparent)]
     CandleError(#[from] candle_core::Error),
@@ -403,6 +405,7 @@ impl<const N: usize> SmolVlm2<N> {
         Ok(self.response.clone())
     }
 
+    /// Loads the SmolVLM2 model weights, text processor, and media processors.
     fn load_model(
         config: &SmolVlm2Config,
         dtype: DType,
@@ -416,8 +419,10 @@ impl<const N: usize> SmolVlm2<N> {
         ),
         SmolVlm2Error,
     > {
-        let txt_processor = TextProcessor::new(Self::MODEL_IDENTIFIER.into(), config.clone())?
-            .with_template_string(Self::UPDATED_VIDEO_CHAT_TEMPLATE.into())?;
+        let client = HubClient::new()?;
+        let txt_processor =
+            TextProcessor::new(Self::MODEL_IDENTIFIER.into(), config.clone(), &client)?
+                .with_template_string(Self::UPDATED_VIDEO_CHAT_TEMPLATE.into())?;
         let img_processor =
             ImageProcessor::new(Self::IMG_PROCESSOR_CONFIG, dtype, device, &txt_processor)?;
         let vid_processor =
@@ -436,11 +441,16 @@ impl<const N: usize> SmolVlm2<N> {
                 Self::MODEL_IDENTIFIER
             );
 
-            let api = Api::new()?;
-            let repo = api.model(Self::MODEL_IDENTIFIER.to_string());
-
-            let w1 = repo.get("model-00001-of-00002.safetensors")?;
-            let w2 = repo.get("model-00002-of-00002.safetensors")?;
+            let w1 = client.download_file(
+                Self::MODEL_IDENTIFIER,
+                "model-00001-of-00002.safetensors",
+                None,
+            )?;
+            let w2 = client.download_file(
+                Self::MODEL_IDENTIFIER,
+                "model-00002-of-00002.safetensors",
+                None,
+            )?;
 
             // SAFETY: the files live in the local HF hub cache and are memory-mapped read-only.
             // Soundness requires that no other process truncates or modifies them while loaded.
