@@ -28,7 +28,7 @@ Choose local pre-PR checks by change type in `kornia-workflow` (`pixi run pr-che
 | `kornia-simd` | SIMD / performance work in `kornia-imgproc` |
 | `kornia-cuda-kernel-dev` | CUDA kernels, launchers or device caches (cuda-oxide, NVRTC fallback) |
 | `kornia-bindings` | Python / C++ binding changes |
-| `kornia-maintainer` | maintainers only: triage, reviewing open PRs, auto-merge, `ready-to-merge` label |
+| `kornia-maintainer` | maintainers only: triage, reviewing open PRs, auto-merge, `ready-to-merge` label, project-health lessons |
 | `release` | cutting a release |
 
 ---

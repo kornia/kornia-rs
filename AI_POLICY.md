@@ -41,7 +41,8 @@ for the work, not about how much AI was used. There are no approved or forbidden
 - AI review (Copilot, CodeRabbit, review skills) is advisory. A merge needs approval from a
   maintainer, given in person or by a core maintainer's agent (below).
 - A core maintainer (a catch-all code owner in a repository's CODEOWNERS) may run an agent, attended
-  or scheduled, that triages issues and reviews pull requests with the repository's review skill. On
+  or scheduled, that triages issues, reviews pull requests with the repository's review skill, and
+  keeps a project-health log (lessons from pull requests and a weekly digest, on one tracking issue). On
   a pull request it finds clean (not a draft, required checks green, no conflicts, no open change
   requests or unresolved threads), it may approve and enable auto-merge. It acts through that
   maintainer's account and discloses on every post (section 2). It never uses admin merge, never
