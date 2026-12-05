@@ -823,6 +823,39 @@ mod tests {
         );
     }
 
+    /// `householder_step` reflects the tail of column `k` onto `α e_k`, with
+    /// `α` of the opposite sign to the leading entry so that a column nearly
+    /// parallel to `e_k` does not cancel, and applies the same reflector to
+    /// the later columns.
+    #[test]
+    fn test_householder_step_reflects_onto_e_k_without_cancellation() {
+        let later = [0.5, 0.25, -1.0, 2.0, 0.75, -0.5, 1.5, -2.0, 1.0];
+        for k in [0, 3] {
+            for lead in [1.0, -1.0] {
+                let mut cols = [[0.0f64; 9]; 5];
+                cols[k][k] = lead;
+                cols[k][k + 1] = 1e-9;
+                cols[4] = later;
+                let column = cols[k];
+                let mut u = [0.0; 9];
+                let alpha = householder_step(&mut cols, k, 0.0, &mut u)
+                    .expect("a non-zero column has a reflector");
+                // ‖column‖ = √(1 + 1e-18) rounds to 1.
+                assert_eq!(alpha, -lead, "k {k}, lead {lead}");
+                let mut reflected = column;
+                apply_reflector_col(&mut reflected, &u, k);
+                assert!((reflected[k] - alpha).abs() < 1e-15, "{reflected:?}");
+                assert!(
+                    reflected[k + 1..].iter().all(|v| v.abs() < 1e-15),
+                    "{reflected:?}"
+                );
+                let tail_norm = |c: &[f64; 9]| c[k..].iter().map(|v| v * v).sum::<f64>().sqrt();
+                assert!((tail_norm(&cols[4]) - tail_norm(&later)).abs() < 1e-12);
+                assert_eq!(cols[4][..k], later[..k]);
+            }
+        }
+    }
+
     #[test]
     fn test_apply_reflector_col_is_involution() {
         // H = I - 2uuᵀ for unit u is its own inverse — applying twice returns

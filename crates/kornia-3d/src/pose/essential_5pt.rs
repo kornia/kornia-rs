@@ -88,8 +88,9 @@ use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Row kernels for the Gauss-Jordan elimination of the 10×20 constraint
-// matrix, which runs once per RANSAC draw: NEON on aarch64, AVX2 on x86_64
-// when the CPU has it, and a scalar loop otherwise.
+// matrix, which runs once per RANSAC draw: NEON on aarch64, AVX2 (with FMA
+// for the fused subtract) on x86_64 when the CPU reports AVX2, and a scalar
+// loop otherwise.
 // ──────────────────────────────────────────────────────────────────────────
 
 /// `out[k] = s * src[k]` for k in 0..20 (NEON-vectorized).
