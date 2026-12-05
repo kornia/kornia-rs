@@ -7,7 +7,7 @@
 //! ```text
 //! Correspondences (pixel space)
 //!     │
-//!     │   ── rayon::join ──────────────────────────────────────────────
+//!     │   ── crate::parallel::join ──────────────────────────────────────────────
 //!     ├─→ RANSAC + 7-point fundamental → F → enforce(σ,σ,0) → E (default)
 //!     │   (NEON Sampson scoring in pixel space; LO+ refit on inliers)
 //!     │   *or* 5-point Nistér → E (on-manifold by construction) if the
@@ -71,7 +71,7 @@
 //! ## Performance
 //!
 //! The pipeline composes four independent wins over a serial scalar baseline:
-//! parallel F+H RANSAC (`rayon::join`), NEON 2-lane f64 inner scorers (Sampson +
+//! parallel F+H RANSAC (`crate::parallel::join`), NEON 2-lane f64 inner scorers (Sampson +
 //! H-reproj on SoA-laid x/y arrays), a stagnation early-exit on H-RANSAC (which
 //! can't tighten its adaptive cap on non-planar scenes), and a cheap-then-full
 //! cheirality vote that replaces 4 × N SVDs with 1 × M SVDs (M = winner inliers).
@@ -770,7 +770,7 @@ impl TwoViewEstimator {
     ///
     /// # Implementation outline
     ///
-    /// 1. **Parallel epipolar + homography RANSAC** (`rayon::join`). Both
+    /// 1. **Parallel epipolar + homography RANSAC** (`crate::parallel::join`). Both
     ///    consume the same correspondences; runtime = max(F, H) instead of
     ///    sum. The epipolar arm runs whichever solver was registered on the
     ///    builder ([`Fundamental7ptSolver`] by default,
@@ -836,11 +836,11 @@ impl TwoViewEstimator {
         k2: &Mat3F64,
     ) -> Result<TwoViewResult, TwoViewError> {
         // F-RANSAC and H-RANSAC are independent — same correspondences,
-        // different models. `rayon::join` runs them on two cores so wall time
+        // different models. `crate::parallel::join` runs them on two cores so wall time
         // = max(F, H) instead of sum. On non-planar scenes H dominates (it
         // can't shrink its adaptive cap because the inlier ratio stays low),
         // so this win is real.
-        let (epi_res, h_res) = rayon::join(
+        let (epi_res, h_res) = crate::parallel::join(
             || self.epipolar.estimate(x1, x2, k1, k2),
             || ransac::ransac_homography_for_model_selection(x1, x2, &self.homography_ransac),
         );

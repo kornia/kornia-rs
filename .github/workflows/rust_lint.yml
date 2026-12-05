@@ -55,6 +55,22 @@ jobs:
       - name: Run ${{ matrix.name }}
         run: pixi run ${{ matrix.command }}
 
+      - name: Builds without rayon
+        # With default features off, rayon must leave the normal dependency
+        # tree of each crate that makes it optional, and the serial code must
+        # lint clean.
+        if: matrix.name == 'Clippy'
+        run: |
+          for spec in "kornia-tensor --features std" "kornia-image --features std" kornia-imgproc kornia-3d; do
+            tree=$(pixi run cargo tree -e normal --no-default-features -p $spec -i rayon 2>&1 || true)
+            if echo "$tree" | grep -q '^rayon v'; then
+              echo "::error::rayon is still a dependency of $spec without default features"
+              echo "$tree"
+              exit 1
+            fi
+          done
+          pixi run cargo clippy -p kornia-tensor -p kornia-image -p kornia-imgproc -p kornia-3d --all-targets --no-default-features --features kornia-tensor/std,kornia-image/std -- -D warnings
+
       - name: Clippy sfm with the cuda feature
         # The example enables kornia-io/gstreamer, so it needs the pixi
         # environment's glib/gstreamer headers (the bare CUDA job has none).

@@ -228,7 +228,7 @@ const RAY_ROWS: usize = 8;
 /// a hit are zero. A ray marches only the camera-z range of the blocks
 /// projecting onto its tile ([`tc::block_range`], all views merged). Rows
 /// run in parallel inside a rayon pool of more than one thread (same bits
-/// either way; `rayon::join` does not allocate here).
+/// either way; `crate::parallel::join` does not allocate here).
 ///
 /// # Errors
 ///
@@ -240,7 +240,8 @@ pub(crate) fn raycast_views<'v>(
     view: impl Fn(usize) -> VolumeRef<'v> + Sync,
     out: RayOut<'_>,
 ) -> Result<(), TsdfError> {
-    let par = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1;
+    let par = crate::parallel::current_thread_index().is_some()
+        && crate::parallel::current_num_threads() > 1;
     if par {
         check_pool_fp_env()?;
     }
@@ -292,7 +293,7 @@ fn range_map<'v>(
 }
 
 /// Rows `[y0, y0 + h)` into `out` (which holds exactly those rows), halved
-/// with `rayon::join` down to `grain` rows.
+/// with `crate::parallel::join` down to `grain` rows.
 #[allow(clippy::too_many_arguments)]
 fn ray_rows<'v>(
     w: usize,
@@ -307,7 +308,7 @@ fn ray_rows<'v>(
     if h > grain {
         let m = h / 2;
         let (a, b) = out.split_at(m * w);
-        rayon::join(
+        crate::parallel::join(
             || ray_rows(w, y0, m, grain, rps, tiles, view, a),
             || ray_rows(w, y0 + m, h - m, grain, rps, tiles, view, b),
         );

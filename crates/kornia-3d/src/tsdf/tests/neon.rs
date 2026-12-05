@@ -43,10 +43,10 @@ pub(super) fn first_diff(a: &TsdfVolume, b: &TsdfVolume, names: [&str; 2]) -> Op
 }
 
 /// A shared 4-worker pool: `Simd` runs one block per task inside it.
-fn shared_pool() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+fn shared_pool() -> &'static crate::parallel::ThreadPool {
+    static POOL: std::sync::OnceLock<crate::parallel::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
+        crate::parallel::ThreadPoolBuilder::new()
             .num_threads(4)
             .build()
             .expect("rayon pool")
@@ -491,6 +491,7 @@ mod lanes {
 }
 
 /// A pool of `n` workers; `start` runs on each worker thread first.
+#[cfg(all(target_arch = "aarch64", feature = "rayon"))]
 fn pool(
     n: usize,
     start: impl Fn(usize) + Send + Sync + 'static,
@@ -507,7 +508,9 @@ fn pool(
 fn tsdf_corrupt_page_table_errors_in_both_kernels() -> R {
     let cam = pinhole(32, 24, 30.0, (0.1, 4.0));
     let d = render(&cam, &Pose3d::IDENTITY, &[tilted_plane()]);
-    let pool = pool(2, |_| {})?;
+    let pool = crate::parallel::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()?;
     for kernel in [TsdfKernel::Scalar, TsdfKernel::Simd] {
         let mut vol = volume(256);
         let mut ws = TsdfWorkspace::new(kernel);
@@ -523,7 +526,8 @@ fn tsdf_corrupt_page_table_errors_in_both_kernels() -> R {
     Ok(())
 }
 
-#[cfg(target_arch = "aarch64")]
+// Worker FP environments are set through rayon's start handler.
+#[cfg(all(target_arch = "aarch64", feature = "rayon"))]
 mod fp_env {
     use super::*;
     use std::sync::Mutex;

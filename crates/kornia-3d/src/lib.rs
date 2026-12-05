@@ -43,6 +43,9 @@ pub mod pnp;
 /// SE(3) pose graph optimization (loop-closure backend).
 pub mod pgo;
 
+/// Data parallelism with or without rayon (the `rayon` feature).
+mod parallel;
+
 /// Generic RANSAC traits and config shared by all robust estimators.
 pub mod ransac;
 
