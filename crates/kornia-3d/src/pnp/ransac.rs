@@ -512,8 +512,9 @@ fn solve_pnp_ransac_impl(
         i_min: Vec::with_capacity(sample_size),
         minimal_fits: 0,
         candidates: Vec::new(),
-        pinhole: distortion
-            .is_none()
+        // Only the aarch64 NEON kernel reads the coordinate arrays; other targets
+        // score from `world` and `image` directly.
+        pinhole: (cfg!(target_arch = "aarch64") && distortion.is_none())
             .then(|| PinholePoints::new(world, image)),
     };
 

@@ -131,6 +131,11 @@ pub fn homography_4pt2d(
 const H22_NORMALIZE_TOL: f64 = 1e-12;
 
 /// Adjugate of a 3×3 matrix: `m · adj33(m) = det(m) · I`.
+///
+/// [`homography_4pt2d`] needs `H` only up to scale, so the adjugate replaces
+/// the inverse there: no division by `det`, and a singular `P` gives a
+/// rank-deficient `H` that the determinant check rejects instead of a
+/// division by zero.
 #[inline(always)]
 fn adj33(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     [
@@ -525,6 +530,19 @@ mod tests {
             compared += 1;
         }
         assert!(compared > 4900, "only {compared} samples compared");
+    }
+
+    /// A homography whose `h[2][2]` is zero cannot be normalized to one.
+    #[test]
+    fn test_homography_4pt2d_rejects_a_homography_with_zero_h22() {
+        // H = [[0, 0, 1], [0, 1, 0], [1, 0, 0]] maps (x, y) to (1/x, y/x).
+        let x1 = [[1.0, 2.0], [2.0, -1.0], [4.0, 3.0], [-3.0, 1.5]];
+        let x2 = x1.map(|p| [1.0 / p[0], p[1] / p[0]]);
+        let mut homo = [[0.0; 3]; 3];
+        assert!(matches!(
+            homography_4pt2d(&x1, &x2, &mut homo),
+            Err(HomographyError::SingularMatrix)
+        ));
     }
 
     #[test]

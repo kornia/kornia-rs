@@ -8,6 +8,10 @@
 //! column by column, one division by the depth and a fused multiply-add for
 //! the squared error), so the masks are bit-identical.
 
+// On targets without the NEON kernel the PnP scorer never builds
+// `PinholePoints`; the module still compiles there for its tests.
+#![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+
 use super::ops::project_sq_error;
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 

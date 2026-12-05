@@ -152,11 +152,100 @@ pub fn fundamental_8point(x1: &[Vec2F64], x2: &[Vec2F64]) -> Result<Mat3F64, Fun
 /// Return the 9-vector spanning the null space of an eight-row design matrix A
 /// built from the normalized correspondences `x1n` and `x2n` (both length 8).
 ///
+/// Builds the eight columns of Aᵀ, runs 8 Householder reflections
+/// ([`householder_step`]), and extracts the null vector as `Q·e₈` via
+/// reverse-order application of the reflectors.
+#[inline]
+fn null_vector_householder(x1n: &[Vec2F64], x2n: &[Vec2F64]) -> Result<[f64; 9], FundamentalError> {
+    debug_assert_eq!(x1n.len(), 8);
+    let mut cols = [[0.0f64; 9]; 8];
+    for (col, (p1, p2)) in cols.iter_mut().zip(x1n.iter().zip(x2n)) {
+        let (x, y) = (p1.x, p1.y);
+        let (xp, yp) = (p2.x, p2.y);
+        *col = [xp * x, xp * y, xp, yp * x, yp * y, yp, x, y, 1.0];
+    }
+    if cols.iter().flatten().any(|value| !value.is_finite()) {
+        return Err(FundamentalError::InvalidInput);
+    }
+    let design_scale = cols
+        .iter()
+        .flatten()
+        .fold(0.0f64, |scale, value| scale.max(value.abs()));
+    if design_scale == 0.0 {
+        return Err(FundamentalError::DegenerateConfiguration);
+    }
+    let pivot_tolerance = 1e-12 * design_scale;
+
+    let mut us = [[0.0f64; 9]; 8];
+    for (k, u) in us.iter_mut().enumerate() {
+        (*u, _) = householder_step(&mut cols, k, pivot_tolerance)
+            .ok_or(FundamentalError::DegenerateConfiguration)?;
+    }
+
+    // Null vector = Q·e₈ = H₀·H₁·…·H₇·e₈. Apply right-to-left.
+    let mut v = [0.0f64; 9];
+    v[8] = 1.0;
+    for k in (0..8).rev() {
+        apply_reflector_col(&mut v, &us[k], k);
+    }
+    Ok(v)
+}
+
+/// One step of a Householder QR on nine-row columns: the unit reflector
+/// `u` (`H = I − 2 u uᵀ`, non-zero in `k..9`) that maps `cols[k][k..]` onto
+/// `α e_k`, applied to the columns after `k`. Returns `(u, α)`, or `None` when
+/// the tail of `cols[k]` has norm at most `tol`. Shared by the eight-point and
+/// five-point solvers.
+#[inline]
+pub(super) fn householder_step(
+    cols: &mut [[f64; 9]],
+    k: usize,
+    tol: f64,
+) -> Option<([f64; 9], f64)> {
+    let mut u = [0.0f64; 9];
+    let mut norm_sq = 0.0;
+    for i in k..9 {
+        let v = cols[k][i];
+        u[i] = v;
+        norm_sq += v * v;
+    }
+    let norm = norm_sq.sqrt();
+    if norm <= tol {
+        return None;
+    }
+    let x0 = u[k];
+    let alpha = if x0 >= 0.0 { -norm } else { norm };
+    u[k] = x0 - alpha;
+    // ||u||² = 2·norm·(norm ± x0) analytically — avoids a second pass.
+    let unorm_sq = 2.0 * norm * (norm - alpha.signum() * x0);
+    if unorm_sq <= tol * tol {
+        return None;
+    }
+    let inv_unorm = 1.0 / unorm_sq.sqrt();
+    for v in &mut u[k..] {
+        *v *= inv_unorm;
+    }
+    for col in cols.iter_mut().skip(k + 1) {
+        apply_reflector_col(col, &u, k);
+    }
+    Some((u, alpha))
+}
+
+#[cfg(test)]
+/// The flat-array version [`null_vector_householder`] replaced; the bit-equality
+/// reference in tests.
+///
+/// Return the 9-vector spanning the null space of an eight-row design matrix A
+/// built from the normalized correspondences `x1n` and `x2n` (both length 8).
+///
 /// Builds Aᵀ in column-major layout (9 rows × n cols, each column 9 contiguous
 /// f64), runs 8 Householder reflections, and extracts the null vector as
 /// `Q·e₈` via reverse-order application of the reflectors.
 #[inline]
-fn null_vector_householder(x1n: &[Vec2F64], x2n: &[Vec2F64]) -> Result<[f64; 9], FundamentalError> {
+fn null_vector_householder_reference(
+    x1n: &[Vec2F64],
+    x2n: &[Vec2F64],
+) -> Result<[f64; 9], FundamentalError> {
     let n = x1n.len();
 
     debug_assert_eq!(n, 8);
@@ -220,7 +309,7 @@ fn null_vector_householder(x1n: &[Vec2F64], x2n: &[Vec2F64]) -> Result<[f64; 9],
         u[k] = u_full;
 
         for j in k..n {
-            let col = &mut at[j * 9..j * 9 + 9];
+            let col: &mut [f64; 9] = (&mut at[j * 9..j * 9 + 9]).try_into().unwrap();
             apply_reflector_col(col, &u_full, k);
         }
     }
@@ -234,13 +323,13 @@ fn null_vector_householder(x1n: &[Vec2F64], x2n: &[Vec2F64]) -> Result<[f64; 9],
     Ok(v)
 }
 
-/// Apply H = I - 2·u·uᵀ to a 9-element slice `col` in place; `u` is non-zero
-/// only in indices `k..9`, so we skip `col[0..k]`.
+/// Apply H = I - 2·u·uᵀ to the nine-element column `col` in place; `u` is
+/// non-zero only in indices `k..9`, so we skip `col[0..k]`.
 ///
 /// aarch64 path: 2-lane f64 `vfmaq_f64` for both the dot and AXPY passes, one
 /// scalar tail at the end. 9-k ∈ {1..9} gives up to 4 vector iters + 1 scalar.
 #[inline(always)]
-pub(super) fn apply_reflector_col(col: &mut [f64], u: &[f64; 9], k: usize) {
+pub(super) fn apply_reflector_col(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is baseline on aarch64. Both slices contain nine entries;
     // vector accesses are bounded by i + 2 <= 9 and the scalar tail by i < 9.
@@ -307,7 +396,7 @@ pub(super) fn apply_reflector_col(col: &mut [f64], u: &[f64; 9], k: usize) {
 /// `vaddvq_f64`-equivalent reduction primitive).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn apply_reflector_col_avx2(col: &mut [f64], u: &[f64; 9], k: usize) {
+unsafe fn apply_reflector_col_avx2(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
     use std::arch::x86_64::*;
     let u_ptr = u.as_ptr();
     let c_ptr = col.as_mut_ptr();
@@ -822,6 +911,26 @@ mod tests {
             old[0].abs() < 0.8,
             "three inverse steps unexpectedly resolved the close eigengap"
         );
+    }
+
+    /// The column version of the eight-point null vector reproduces the
+    /// flat-array version it replaced, bit for bit.
+    #[test]
+    fn test_null_vector_householder_matches_reference() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        };
+        for _ in 0..500 {
+            let x1: Vec<Vec2F64> = (0..8).map(|_| Vec2F64::new(next(), next())).collect();
+            let x2: Vec<Vec2F64> = (0..8).map(|_| Vec2F64::new(next(), next())).collect();
+            let new = null_vector_householder(&x1, &x2).map(|v| v.map(f64::to_bits));
+            let old = null_vector_householder_reference(&x1, &x2).map(|v| v.map(f64::to_bits));
+            assert_eq!(new.ok(), old.ok());
+        }
     }
 
     #[test]

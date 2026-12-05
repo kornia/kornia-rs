@@ -83,7 +83,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use super::fundamental::apply_reflector_col;
+use super::fundamental::{apply_reflector_col, householder_step};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -93,72 +93,6 @@ use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 // loop level. Scalar fallbacks live alongside each aarch64 path so the file
 // still builds (and stays testable) on x86 dev boxes.
 // ──────────────────────────────────────────────────────────────────────────
-
-/// `dst[k] += src[k]` for k in 0..20. NEON-vectorized: 10 `vaddq_f64` on
-/// aarch64, tight scalar loop elsewhere. Small (80-byte) rows so alignment
-/// and prefetching don't matter.
-#[cfg(test)]
-#[inline(always)]
-fn row20_add_assign(dst: &mut [f64; 20], src: &[f64; 20]) {
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let dp = dst.as_mut_ptr();
-        let sp = src.as_ptr();
-        let mut k = 0usize;
-        while k < 20 {
-            let a = vld1q_f64(dp.add(k));
-            let b = vld1q_f64(sp.add(k));
-            vst1q_f64(dp.add(k), vaddq_f64(a, b));
-            k += 2;
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if kornia_imgproc::simd::cpu_features().has_avx2 {
-            unsafe { row20_add_assign_avx2(dst, src) };
-            return;
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        for k in 0..20 {
-            dst[k] += src[k];
-        }
-    }
-}
-
-/// `dst[k] -= src[k]` for k in 0..20 (NEON-vectorized; see [`row20_add_assign`]).
-#[cfg(test)]
-#[inline(always)]
-fn row20_sub_assign(dst: &mut [f64; 20], src: &[f64; 20]) {
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let dp = dst.as_mut_ptr();
-        let sp = src.as_ptr();
-        let mut k = 0usize;
-        while k < 20 {
-            let a = vld1q_f64(dp.add(k));
-            let b = vld1q_f64(sp.add(k));
-            vst1q_f64(dp.add(k), vsubq_f64(a, b));
-            k += 2;
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if kornia_imgproc::simd::cpu_features().has_avx2 {
-            unsafe { row20_sub_assign_avx2(dst, src) };
-            return;
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        for k in 0..20 {
-            dst[k] -= src[k];
-        }
-    }
-}
 
 /// `out[k] = s * src[k]` for k in 0..20 (NEON-vectorized).
 #[inline(always)]
@@ -224,40 +158,6 @@ fn row20_fma_sub(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) {
         for k in 0..20 {
             dst[k] -= factor * src[k];
         }
-    }
-}
-
-/// AVX2 row-20 helpers — 4-lane f64 (`__m256d`), 5 unrolled iterations cover
-/// the full 20 lanes (20 = 5 × 4). One factored helper per op so each
-/// dispatch site can return early on the AVX2 path; scalar fallback covers
-/// non-AVX2 x86_64.
-#[cfg(all(test, target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn row20_add_assign_avx2(dst: &mut [f64; 20], src: &[f64; 20]) {
-    use std::arch::x86_64::*;
-    let dp = dst.as_mut_ptr();
-    let sp = src.as_ptr();
-    let mut k = 0usize;
-    while k < 20 {
-        let a = _mm256_loadu_pd(dp.add(k));
-        let b = _mm256_loadu_pd(sp.add(k));
-        _mm256_storeu_pd(dp.add(k), _mm256_add_pd(a, b));
-        k += 4;
-    }
-}
-
-#[cfg(all(test, target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn row20_sub_assign_avx2(dst: &mut [f64; 20], src: &[f64; 20]) {
-    use std::arch::x86_64::*;
-    let dp = dst.as_mut_ptr();
-    let sp = src.as_ptr();
-    let mut k = 0usize;
-    while k < 20 {
-        let a = _mm256_loadu_pd(dp.add(k));
-        let b = _mm256_loadu_pd(sp.add(k));
-        _mm256_storeu_pd(dp.add(k), _mm256_sub_pd(a, b));
-        k += 4;
     }
 }
 
@@ -346,14 +246,16 @@ impl Poly3D {
         p
     }
 
-    #[inline(always)]
     fn add_assign(&mut self, other: &Poly3D) {
-        row20_add_assign(&mut self.c, &other.c);
+        for (a, b) in self.c.iter_mut().zip(&other.c) {
+            *a += b;
+        }
     }
 
-    #[inline(always)]
     fn sub_assign(&mut self, other: &Poly3D) {
-        row20_sub_assign(&mut self.c, &other.c);
+        for (a, b) in self.c.iter_mut().zip(&other.c) {
+            *a -= b;
+        }
     }
 
     #[inline(always)]
@@ -518,10 +420,15 @@ fn null_space_5x9(x1: &[Vec2F64; 5], x2: &[Vec2F64; 5]) -> Option<[[f64; 9]; 4]>
         let (u2, v2) = (x2[i].x, x2[i].y);
         [u1 * u2, v1 * u2, u2, u1 * v2, v1 * v2, v2, u1, v1, 1.0]
     });
+    // A non-finite correspondence has no null space to find; rejecting it here
+    // keeps it out of the iterative eigenvalue solve, as the eight-point
+    // solver does.
+    if cols.iter().flatten().any(|v| !v.is_finite()) {
+        return None;
+    }
 
-    // Householder QR with column pivoting, Aᵀ P = Q R, with unit-norm
-    // reflectors H = I − 2 u uᵀ applied by the eight-point solver's
-    // `apply_reflector_col`. The last four columns of Q span ker(A) when
+    // Householder QR with column pivoting, Aᵀ P = Q R, through the
+    // eight-point solver's `householder_step` (unit reflectors H = I − 2 u uᵀ). The last four columns of Q span ker(A) when
     // rank(A) = 5; pivoting only reorders the five correspondences, which
     // leaves ker(A) unchanged, and makes |r₄₄| / |r₀₀| a rank-revealing
     // estimate of σ₄ / σ₀.
@@ -539,25 +446,7 @@ fn null_space_5x9(x1: &[Vec2F64; 5], x2: &[Vec2F64; 5]) -> Option<[[f64; 9]; 4]>
             }
         }
         cols.swap(k, piv);
-        let norm = best.sqrt();
-        if norm == 0.0 {
-            return None;
-        }
-        let x0 = cols[k][k];
-        let alpha = if x0 >= 0.0 { -norm } else { norm };
-        let mut u = [0.0f64; 9];
-        u[k..].copy_from_slice(&cols[k][k..]);
-        u[k] = x0 - alpha;
-        // ||u||² = 2·norm·(norm + |x0|), as in the eight-point solver.
-        let inv_unorm = 1.0 / (2.0 * norm * (norm + x0.abs())).sqrt();
-        for v in &mut u[k..] {
-            *v *= inv_unorm;
-        }
-        r_diag[k] = alpha;
-        for col in cols.iter_mut().skip(k + 1) {
-            apply_reflector_col(col, &u, k);
-        }
-        us[k] = u;
+        (us[k], r_diag[k]) = householder_step(&mut cols, k, 0.0)?;
     }
 
     // A degenerate sample (the null space has dimension > 4) is rejected.
@@ -917,7 +806,14 @@ fn hessenberg_reduce_10(a: &mut [[f64; 10]; 10]) {
 /// Hessenberg reduction, then the double-shift QR iteration of EISPACK `hqr`
 /// ([`hqr_10`]). If that iteration exhausts its iteration limit, nalgebra's
 /// Schur decomposition of `a` supplies the eigenvalues instead; if that fails
-/// too, every entry is NaN, which [`real_eigenvalues_10`] discards.
+/// too, or `a` has a non-finite entry, every entry is NaN, which
+/// [`real_eigenvalues_10`] discards.
+///
+/// The hand-rolled iteration is kept over nalgebra's Schur decomposition for
+/// speed: on 20 000 action matrices from real five-point samples (Apple M1),
+/// Hessenberg reduction plus `hqr_10` takes 5.1 µs and
+/// `Schur::try_new` + `complex_eigenvalues` 7.1 µs per matrix, about a quarter
+/// of a five-point draw.
 ///
 /// Operating on the matrix directly (rather than its characteristic
 /// polynomial) sidesteps the catastrophic precision loss Faddeev-Leverrier
@@ -925,6 +821,9 @@ fn hessenberg_reduce_10(a: &mut [[f64; 10]; 10]) {
 /// parameters blow up — coefficient magnitudes can span 10³² in that regime,
 /// but the matrix itself stays moderately conditioned.
 fn eigenvalues_10(a: &[[f64; 10]; 10]) -> [(f64, f64); 10] {
+    if a.iter().flatten().any(|v| !v.is_finite()) {
+        return [(f64::NAN, f64::NAN); 10];
+    }
     let mut h = *a;
     hessenberg_reduce_10(&mut h);
     hqr_10(&mut h).unwrap_or_else(|| eigenvalues_10_schur(a))
@@ -1822,5 +1721,28 @@ mod tests {
         assert!(essential_5pt(&x1, &x2).is_empty());
         x1[4].x += 1e-12;
         assert!(null_space_5x9(&x1, &x2).is_none());
+    }
+
+    /// A non-finite correspondence is rejected before the QR, so it never
+    /// reaches the iterative eigenvalue solve.
+    #[test]
+    fn test_null_space_5x9_rejects_non_finite_correspondences() {
+        let ang: f64 = 0.2;
+        let r = Mat3F64::from_cols(
+            Vec3F64::new(ang.cos(), 0.0, -ang.sin()),
+            Vec3F64::new(0.0, 1.0, 0.0),
+            Vec3F64::new(ang.sin(), 0.0, ang.cos()),
+        );
+        let (mut x1, x2) = synthetic_sample(r, Vec3F64::new(1.0, 0.1, 0.2));
+        x1[0].x = f64::NAN;
+        assert!(null_space_5x9(&x1, &x2).is_none());
+        assert!(essential_5pt(&x1, &x2).is_empty());
+        x1[0].x = f64::INFINITY;
+        assert!(null_space_5x9(&x1, &x2).is_none());
+        let mut a = [[0.5f64; 10]; 10];
+        a[3][4] = f64::NAN;
+        assert!(eigenvalues_10(&a)
+            .iter()
+            .all(|(re, im)| re.is_nan() && im.is_nan()));
     }
 }
