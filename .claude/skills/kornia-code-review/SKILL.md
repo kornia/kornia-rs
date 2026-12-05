@@ -75,8 +75,8 @@ conversation.
   ends with `Reuse searches` (library code; a long log goes in `<details>`),
   `Skill gaps` and the `Posted on behalf of` line (`kornia-workflow` rule 10).
 - Post body and inline comments as one review, event `REQUEST_CHANGES` for
-  request changes and `COMMENT` otherwise; an agent never posts `APPROVE`
-  (a human approves, `AI_POLICY.md`):
+  request changes and `COMMENT` otherwise; an agent posts `APPROVE` only as a
+  core maintainer's agent under `kornia-maintainer` (`AI_POLICY.md` §3):
   `gh api repos/kornia/kornia-rs/pulls/<n>/reviews --input <json>`
   (`commit_id`, `event`, `body`, `comments[]` of `path`/`line`/`side`/`body`).
   GitHub rejects the whole review if an inline comment is on a line outside

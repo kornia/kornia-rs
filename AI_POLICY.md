@@ -33,12 +33,27 @@ for the work, not about how much AI was used. There are no approved or forbidden
 ## 3. Agents
 
 - An agent opens a pull request, issue or comment only when a named human started that task and is
-  the submitter. Unattended agents do not post in Kornia repositories. The exception is bots that
-  maintainers configure on a labelled account (CI, labelling, automated review).
+  the submitter. Unattended agents do not post in Kornia repositories. The exceptions are bots that
+  maintainers configure on a labelled account (CI, labelling, automated review), and a core
+  maintainer's agent (below).
 - The `agent-ready` label means an agent may implement the issue. The human submitter still
   verifies, explains and answers for the result (section 1). Labels are managed per repository.
-- AI review (Copilot, CodeRabbit, review skills) is advisory. A merge needs approval from a human
-  maintainer.
+- AI review (Copilot, CodeRabbit, review skills) is advisory. A merge needs approval from a
+  maintainer, given in person or by a core maintainer's agent (below).
+- A core maintainer (a catch-all code owner in a repository's CODEOWNERS) may run an agent, attended
+  or scheduled, that triages issues and reviews pull requests with the repository's review skill. On
+  a pull request it finds clean (not a draft, required checks green, no conflicts, no open change
+  requests or unresolved threads), it may approve and enable auto-merge. It acts through that
+  maintainer's account and discloses on every post (section 2). It never uses admin merge, never
+  approves a pull request its own maintainer wrote, and never executes code from the pull request.
+  Its approval counts as that maintainer's. The maintainer answers for it in place of the reading in
+  section 1, and reverts a merge that turns out wrong.
+- Agent review converges. On one pull request, agents get at most three review rounds that request
+  changes; after that a human maintainer takes over and decides. A re-review checks the earlier
+  findings and the lines changed since, and raises nothing new on unchanged code except a
+  correctness bug. Nits never block. An agent answers a reply that brings no new commit at most once
+  a day, and never answers a bot. An author's agent fixes or explains each finding once and does not
+  reopen one a human maintainer resolved.
 - Maintainers follow the same rules, including disclosure, when they run agents. A maintainer who
   ran an agent may approve and admin-merge that pull request alone, provided the disclosure is
   filled in.
