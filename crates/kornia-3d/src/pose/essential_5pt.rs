@@ -87,11 +87,9 @@ use super::fundamental::{apply_reflector_col, householder_step};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
 // ──────────────────────────────────────────────────────────────────────────
-// NEON micro-kernels for hot inner loops. The 5-point solver is called once
-// per RANSAC draw (hundreds of times per pose estimate), so every μs in
-// build_constraint_matrix / Gauss-Jordan / QR iteration pays back at the
-// loop level. Scalar fallbacks live alongside each aarch64 path so the file
-// still builds (and stays testable) on x86 dev boxes.
+// Row kernels for the Gauss-Jordan elimination of the 10×20 constraint
+// matrix, which runs once per RANSAC draw: NEON on aarch64, AVX2 on x86_64
+// when the CPU has it, and a scalar loop otherwise.
 // ──────────────────────────────────────────────────────────────────────────
 
 /// `out[k] = s * src[k]` for k in 0..20 (NEON-vectorized).
@@ -812,8 +810,9 @@ fn hessenberg_reduce_10(a: &mut [[f64; 10]; 10]) {
 /// The hand-rolled iteration is kept over nalgebra's Schur decomposition for
 /// speed: on 20 000 action matrices from real five-point samples (Apple M1),
 /// Hessenberg reduction plus `hqr_10` takes 5.1 µs and
-/// `Schur::try_new` + `complex_eigenvalues` 7.1 µs per matrix, about a quarter
-/// of a five-point draw.
+/// `Schur::try_new` + `complex_eigenvalues` 7.1 µs per matrix. The 2 µs
+/// difference is about a quarter of a whole [`essential_5pt`] call (7.4 µs on
+/// the same machine), most of which is this eigenvalue step.
 ///
 /// Operating on the matrix directly (rather than its characteristic
 /// polynomial) sidesteps the catastrophic precision loss Faddeev-Leverrier

@@ -233,98 +233,6 @@ pub(super) fn householder_step<const N: usize>(
     Some(alpha)
 }
 
-#[cfg(test)]
-/// The flat-array version [`null_vector_householder`] replaced; the bit-equality
-/// reference in tests.
-///
-/// Return the 9-vector spanning the null space of an eight-row design matrix A
-/// built from the normalized correspondences `x1n` and `x2n` (both length 8).
-///
-/// Builds Aᵀ in column-major layout (9 rows × n cols, each column 9 contiguous
-/// f64), runs 8 Householder reflections, and extracts the null vector as
-/// `Q·e₈` via reverse-order application of the reflectors.
-#[inline]
-fn null_vector_householder_reference(
-    x1n: &[Vec2F64],
-    x2n: &[Vec2F64],
-) -> Result<[f64; 9], FundamentalError> {
-    let n = x1n.len();
-
-    debug_assert_eq!(n, 8);
-    let mut at = [0.0f64; 9 * 8];
-
-    for i in 0..n {
-        let (x, y) = (x1n[i].x, x1n[i].y);
-        let (xp, yp) = (x2n[i].x, x2n[i].y);
-        let base = i * 9;
-        at[base] = xp * x;
-        at[base + 1] = xp * y;
-        at[base + 2] = xp;
-        at[base + 3] = yp * x;
-        at[base + 4] = yp * y;
-        at[base + 5] = yp;
-        at[base + 6] = x;
-        at[base + 7] = y;
-        at[base + 8] = 1.0;
-    }
-    if at.iter().any(|value| !value.is_finite()) {
-        return Err(FundamentalError::InvalidInput);
-    }
-    let design_scale = at
-        .iter()
-        .fold(0.0f64, |scale, value| scale.max(value.abs()));
-    if design_scale == 0.0 {
-        return Err(FundamentalError::DegenerateConfiguration);
-    }
-    let pivot_tolerance = 1e-12 * design_scale;
-
-    let mut u = [[0.0f64; 9]; 8];
-
-    for k in 0..8 {
-        let m = 9 - k;
-        let col_k = &at[k * 9..k * 9 + 9];
-        // Build u_full[k..k+m] in place: raw column → sign-flipped Householder
-        // vector → normalize, all in one buffer.
-        let mut u_full = [0.0f64; 9];
-        let mut norm_sq = 0.0;
-        for i in 0..m {
-            let v = col_k[k + i];
-            u_full[k + i] = v;
-            norm_sq += v * v;
-        }
-        let norm = norm_sq.sqrt();
-        if norm <= pivot_tolerance {
-            return Err(FundamentalError::DegenerateConfiguration);
-        }
-        let x0 = u_full[k];
-        let alpha = if x0 >= 0.0 { -norm } else { norm };
-        u_full[k] = x0 - alpha;
-        // ||u||² = 2·norm·(norm ± x0) analytically — avoids a second pass.
-        let unorm_sq = 2.0 * norm * (norm - alpha.signum() * x0);
-        if unorm_sq <= pivot_tolerance * pivot_tolerance {
-            return Err(FundamentalError::DegenerateConfiguration);
-        }
-        let inv_unorm = 1.0 / unorm_sq.sqrt();
-        for i in 0..m {
-            u_full[k + i] *= inv_unorm;
-        }
-        u[k] = u_full;
-
-        for j in k..n {
-            let col: &mut [f64; 9] = (&mut at[j * 9..j * 9 + 9]).try_into().unwrap();
-            apply_reflector_col(col, &u_full, k);
-        }
-    }
-
-    // Null vector = Q·e₈ = H₀·H₁·…·H₇·e₈. Apply right-to-left.
-    let mut v = [0.0f64; 9];
-    v[8] = 1.0;
-    for k in (0..8).rev() {
-        apply_reflector_col(&mut v, &u[k], k);
-    }
-    Ok(v)
-}
-
 /// Apply H = I - 2·u·uᵀ to the nine-element column `col` in place; `u` is
 /// non-zero only in indices `k..9`, so we skip `col[0..k]`.
 ///
@@ -913,26 +821,6 @@ mod tests {
             old[0].abs() < 0.8,
             "three inverse steps unexpectedly resolved the close eigengap"
         );
-    }
-
-    /// The column version of the eight-point null vector reproduces the
-    /// flat-array version it replaced, bit for bit.
-    #[test]
-    fn test_null_vector_householder_matches_reference() {
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
-        };
-        for _ in 0..500 {
-            let x1: Vec<Vec2F64> = (0..8).map(|_| Vec2F64::new(next(), next())).collect();
-            let x2: Vec<Vec2F64> = (0..8).map(|_| Vec2F64::new(next(), next())).collect();
-            let new = null_vector_householder(&x1, &x2).map(|v| v.map(f64::to_bits));
-            let old = null_vector_householder_reference(&x1, &x2).map(|v| v.map(f64::to_bits));
-            assert_eq!(new.ok(), old.ok());
-        }
     }
 
     #[test]

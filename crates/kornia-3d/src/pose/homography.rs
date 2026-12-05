@@ -1,6 +1,6 @@
 #![allow(clippy::needless_range_loop)]
 
-use super::fundamental_7pt::Hartley;
+use super::normalize::Hartley;
 use crate::linalg;
 use faer::prelude::Solve;
 use kornia_algebra::{linalg::svd::svd3_f64, Mat3F64, Vec2F64, Vec3F64};

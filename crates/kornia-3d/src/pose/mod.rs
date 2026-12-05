@@ -16,6 +16,8 @@ pub use homography::*;
 mod fundamental_7pt;
 pub use fundamental_7pt::fundamental_7point;
 
+mod normalize;
+
 mod fundamental;
 pub use fundamental::*;
 
