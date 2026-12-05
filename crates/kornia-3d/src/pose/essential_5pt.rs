@@ -423,7 +423,7 @@ fn null_space_5x9(x1: &[Vec2F64; 5], x2: &[Vec2F64; 5]) -> Option<[[f64; 9]; 4]>
     // A non-finite correspondence has no null space to find; rejecting it here
     // keeps it out of the iterative eigenvalue solve, as the eight-point
     // solver does.
-    if cols.iter().flatten().any(|v| !v.is_finite()) {
+    if cols.as_flattened().iter().any(|v| !v.is_finite()) {
         return None;
     }
 
@@ -446,7 +446,7 @@ fn null_space_5x9(x1: &[Vec2F64; 5], x2: &[Vec2F64; 5]) -> Option<[[f64; 9]; 4]>
             }
         }
         cols.swap(k, piv);
-        (us[k], r_diag[k]) = householder_step(&mut cols, k, 0.0)?;
+        r_diag[k] = householder_step(&mut cols, k, 0.0, &mut us[k])?;
     }
 
     // A degenerate sample (the null space has dimension > 4) is rejected.

@@ -164,12 +164,12 @@ fn null_vector_householder(x1n: &[Vec2F64], x2n: &[Vec2F64]) -> Result<[f64; 9],
         let (xp, yp) = (p2.x, p2.y);
         *col = [xp * x, xp * y, xp, yp * x, yp * y, yp, x, y, 1.0];
     }
-    if cols.iter().flatten().any(|value| !value.is_finite()) {
+    if cols.as_flattened().iter().any(|value| !value.is_finite()) {
         return Err(FundamentalError::InvalidInput);
     }
     let design_scale = cols
+        .as_flattened()
         .iter()
-        .flatten()
         .fold(0.0f64, |scale, value| scale.max(value.abs()));
     if design_scale == 0.0 {
         return Err(FundamentalError::DegenerateConfiguration);
@@ -178,7 +178,7 @@ fn null_vector_householder(x1n: &[Vec2F64], x2n: &[Vec2F64]) -> Result<[f64; 9],
 
     let mut us = [[0.0f64; 9]; 8];
     for (k, u) in us.iter_mut().enumerate() {
-        (*u, _) = householder_step(&mut cols, k, pivot_tolerance)
+        householder_step(&mut cols, k, pivot_tolerance, u)
             .ok_or(FundamentalError::DegenerateConfiguration)?;
     }
 
@@ -191,18 +191,20 @@ fn null_vector_householder(x1n: &[Vec2F64], x2n: &[Vec2F64]) -> Result<[f64; 9],
     Ok(v)
 }
 
-/// One step of a Householder QR on nine-row columns: the unit reflector
-/// `u` (`H = I − 2 u uᵀ`, non-zero in `k..9`) that maps `cols[k][k..]` onto
-/// `α e_k`, applied to the columns after `k`. Returns `(u, α)`, or `None` when
-/// the tail of `cols[k]` has norm at most `tol`. Shared by the eight-point and
-/// five-point solvers.
-#[inline]
-pub(super) fn householder_step(
-    cols: &mut [[f64; 9]],
+/// One step of a Householder QR on nine-row columns: writes into `u` the unit
+/// reflector (`H = I − 2 u uᵀ`, non-zero in `k..9`) that maps `cols[k][k..]`
+/// onto `α e_k`, and applies it to the columns after `k`. Returns `α`, or
+/// `None` when the tail of `cols[k]` has norm at most `tol`. Shared by the
+/// eight-point and five-point solvers, inlined and generic over the column
+/// count so each keeps its fixed-size, unrolled loops.
+#[inline(always)]
+pub(super) fn householder_step<const N: usize>(
+    cols: &mut [[f64; 9]; N],
     k: usize,
     tol: f64,
-) -> Option<([f64; 9], f64)> {
-    let mut u = [0.0f64; 9];
+    u: &mut [f64; 9],
+) -> Option<f64> {
+    *u = [0.0f64; 9];
     let mut norm_sq = 0.0;
     for i in k..9 {
         let v = cols[k][i];
@@ -226,9 +228,9 @@ pub(super) fn householder_step(
         *v *= inv_unorm;
     }
     for col in cols.iter_mut().skip(k + 1) {
-        apply_reflector_col(col, &u, k);
+        apply_reflector_col(col, u, k);
     }
-    Some((u, alpha))
+    Some(alpha)
 }
 
 #[cfg(test)]
