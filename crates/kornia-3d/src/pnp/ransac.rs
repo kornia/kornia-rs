@@ -328,7 +328,65 @@ pub fn solve_pnp_ransac(
     base: PnPMethod,
     params: &RansacParams,
 ) -> Result<PnPRansacResult, PnPRansacError> {
-    solve_pnp_ransac_impl(world, image, k, distortion, base, params)
+    let mut rng = engine::run_rng(params.random_seed);
+    solve_pnp_ransac_impl(world, image, k, distortion, base, params, &mut rng)
+}
+
+/// [`solve_pnp_ransac`] drawing its samples from `rng`.
+///
+/// `params.random_seed` is ignored: every random draw (minimal samples and,
+/// with SPRT, the evaluation order) comes from `rng`, so a run is
+/// reproducible for a given RNG state, for example a replay RNG seeded once
+/// per run. With `rng = StdRng::seed_from_u64(s)` the result is identical to
+/// [`solve_pnp_ransac`] with `random_seed: Some(s)`.
+///
+/// # Arguments
+///
+/// * `world` - 3D points in world coordinates.
+/// * `image` - Corresponding 2D points in pixel coordinates.
+/// * `k` - Camera intrinsics.
+/// * `distortion` - Optional polynomial lens distortion.
+/// * `base` - Kernel for minimal samples (`PnPMethod::EPnP*` or `PnPMethod::AP3P*`).
+/// * `params` - RANSAC parameters (`params.threshold` in pixels).
+/// * `rng` - Source of every random draw; advanced by the run.
+///
+/// # Returns
+///
+/// The same as [`solve_pnp_ransac`].
+///
+/// # Errors
+///
+/// The same as [`solve_pnp_ransac`].
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::pnp::{solve_pnp_ransac_with_rng, PnPMethod, RansacParams};
+/// use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
+/// use rand::{rngs::StdRng, SeedableRng};
+/// let world = [Vec3AF32::ZERO; 3];
+/// let image = [Vec2F32::ZERO; 3];
+/// let mut rng = StdRng::seed_from_u64(0);
+/// assert!(solve_pnp_ransac_with_rng(
+///     &world,
+///     &image,
+///     &Mat3AF32::IDENTITY,
+///     None,
+///     PnPMethod::EPnPDefault,
+///     &RansacParams::DEFAULT,
+///     &mut rng,
+/// ).is_err());
+/// ```
+pub fn solve_pnp_ransac_with_rng<R: Rng>(
+    world: &[Vec3AF32],
+    image: &[Vec2F32],
+    k: &Mat3AF32,
+    distortion: Option<&PolynomialDistortion>,
+    base: PnPMethod,
+    params: &RansacParams,
+    rng: &mut R,
+) -> Result<PnPRansacResult, PnPRansacError> {
+    solve_pnp_ransac_impl(world, image, k, distortion, base, params, rng)
 }
 
 /// Solve PnP robustly using RANSAC on calibrated **normalized** image coordinates.
@@ -373,6 +431,39 @@ pub fn solve_pnp_ransac_normalized(
     base: PnPMethod,
     params: &RansacParams,
 ) -> Result<PnPRansacResult, PnPRansacError> {
+    let mut rng = engine::run_rng(params.random_seed);
+    solve_pnp_ransac_normalized_with_rng(world, normalized_image, base, params, &mut rng)
+}
+
+/// [`solve_pnp_ransac_normalized`] drawing its samples from `rng`.
+///
+/// `params.random_seed` is ignored: every random draw comes from `rng`, so a
+/// run is reproducible for a given RNG state. With
+/// `rng = StdRng::seed_from_u64(s)` the result is identical to
+/// [`solve_pnp_ransac_normalized`] with `random_seed: Some(s)`.
+///
+/// # Arguments
+///
+/// * `world` - 3D points in world coordinates.
+/// * `normalized_image` - Calibrated normalized image coordinates `(x/z, y/z)`.
+/// * `base` - Kernel for minimal samples (`PnPMethod::EPnP*` or `PnPMethod::AP3P*`).
+/// * `params` - RANSAC parameters (`params.threshold` in normalized units).
+/// * `rng` - Source of every random draw; advanced by the run.
+///
+/// # Returns
+///
+/// The same as [`solve_pnp_ransac_normalized`].
+///
+/// # Errors
+///
+/// The same as [`solve_pnp_ransac`].
+pub fn solve_pnp_ransac_normalized_with_rng<R: Rng>(
+    world: &[Vec3AF32],
+    normalized_image: &[Vec2F32],
+    base: PnPMethod,
+    params: &RansacParams,
+    rng: &mut R,
+) -> Result<PnPRansacResult, PnPRansacError> {
     solve_pnp_ransac_impl(
         world,
         normalized_image,
@@ -380,16 +471,18 @@ pub fn solve_pnp_ransac_normalized(
         None,
         base,
         params,
+        rng,
     )
 }
 
-fn solve_pnp_ransac_impl(
+fn solve_pnp_ransac_impl<R: Rng>(
     world: &[Vec3AF32],
     image: &[Vec2F32],
     k: &Mat3AF32,
     distortion: Option<&PolynomialDistortion>,
     base: PnPMethod,
     params: &RansacParams,
+    rng: &mut R,
 ) -> Result<PnPRansacResult, PnPRansacError> {
     let n = world.len();
     if n != image.len() {
@@ -504,7 +597,6 @@ fn solve_pnp_ransac_impl(
         _ => EPnPParams::default(),
     };
 
-    let mut rng = engine::run_rng(params.random_seed);
     let mut problem = PnpProblem {
         world,
         image,
@@ -557,13 +649,11 @@ fn solve_pnp_ransac_impl(
         Some(sprt) => {
             let verifier = SprtVerifier::new(sprt, threshold_sq, n, sample_size, 0);
             let mut parts = parts.with_verifier(verifier);
-            let (draws, reason) =
-                engine::run(&mut problem, &mut parts, &mut best, &mut ws, &mut rng);
+            let (draws, reason) = engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
             (draws, reason, parts.schedule.refinement)
         }
         None => {
-            let (draws, reason) =
-                engine::run(&mut problem, &mut parts, &mut best, &mut ws, &mut rng);
+            let (draws, reason) = engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
             (draws, reason, parts.schedule.refinement)
         }
     };
@@ -1288,6 +1378,8 @@ mod tests {
     use super::super::epnp::EPnPParams;
     use super::*;
     use crate::ransac::engine::{NoSchedule, UniformDraw};
+    use crate::ransac::test_rng::XorShift;
+    use rand::{rngs::StdRng, SeedableRng};
 
     fn k_default() -> Mat3AF32 {
         // Column-major: [fx, 0, 0,  0, fy, 0,  cx, cy, 1]
@@ -3112,6 +3204,130 @@ mod tests {
             .sum();
         let rmse = (sum / res.inliers.len() as f32).sqrt();
         assert_eq!(res.pose.reproj_rmse, Some(rmse));
+        Ok(())
+    }
+
+    /// 40 exact projections of a non-planar grid under `pose_gt`, 10 of them
+    /// replaced by far-off outliers: enough draws that RNG plumbing changes would show.
+    fn grid_scene_with_outliers() -> (Vec<Vec3AF32>, Vec<Vec2F32>) {
+        let (r_gt, t_gt) = pose_gt();
+        let world: Vec<Vec3AF32> = (0..40)
+            .map(|i| {
+                let (x, y) = ((i % 8) as f32 * 0.04 - 0.14, (i / 8) as f32 * 0.05 - 0.1);
+                Vec3AF32::new(x, y, ((i * 7) % 5) as f32 * 0.03 - 0.06)
+            })
+            .collect();
+        let mut image = project_exact(&world, &r_gt, &t_gt);
+        for (j, p) in image.iter_mut().enumerate().step_by(4) {
+            *p = Vec2F32::new(100.0 + 37.0 * j as f32, 900.0 - 23.0 * j as f32);
+        }
+        (world, image)
+    }
+
+    fn assert_same_result(a: &PnPRansacResult, b: &PnPRansacResult) {
+        assert_eq!(
+            a.pose.rotation.to_cols_array().map(f32::to_bits),
+            b.pose.rotation.to_cols_array().map(f32::to_bits)
+        );
+        assert_eq!(
+            a.pose.translation.to_array().map(f32::to_bits),
+            b.pose.translation.to_array().map(f32::to_bits)
+        );
+        assert_eq!(a.inlier_mask, b.inlier_mask);
+        assert_eq!(a.num_iterations, b.num_iterations);
+        assert_eq!(a.termination_reason, b.termination_reason);
+    }
+
+    #[test]
+    fn with_rng_matches_seeded_solve_pnp_ransac() -> Result<(), PnPRansacError> {
+        let (world, image) = grid_scene_with_outliers();
+        let k = k_default();
+        let normalized: Vec<Vec2F32> = image
+            .iter()
+            .map(|p| Vec2F32::new((p.x - 640.0) / 800.0, (p.y - 480.0) / 800.0))
+            .collect();
+        for method in [PnPMethod::EPnPDefault, PnPMethod::AP3PDefault] {
+            for seed in 0..4u64 {
+                let params = RansacParams {
+                    random_seed: Some(seed),
+                    ..RansacParams::DEFAULT
+                };
+                let seeded = solve_pnp_ransac(&world, &image, &k, None, method.clone(), &params)?;
+                let mut rng = StdRng::seed_from_u64(seed);
+                let injected = solve_pnp_ransac_with_rng(
+                    &world,
+                    &image,
+                    &k,
+                    None,
+                    method.clone(),
+                    &params,
+                    &mut rng,
+                )?;
+                assert_same_result(&seeded, &injected);
+
+                let params_n = RansacParams {
+                    random_seed: Some(seed),
+                    ..RansacParams::DEFAULT_NORMALIZED
+                };
+                let seeded =
+                    solve_pnp_ransac_normalized(&world, &normalized, method.clone(), &params_n)?;
+                let mut rng = StdRng::seed_from_u64(seed);
+                let injected = solve_pnp_ransac_normalized_with_rng(
+                    &world,
+                    &normalized,
+                    method.clone(),
+                    &params_n,
+                    &mut rng,
+                )?;
+                assert_same_result(&seeded, &injected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn with_rng_ignores_random_seed() -> Result<(), PnPRansacError> {
+        let (world, image) = grid_scene_with_outliers();
+        let params = RansacParams {
+            random_seed: None,
+            ..RansacParams::DEFAULT
+        };
+        let run = || {
+            solve_pnp_ransac_with_rng(
+                &world,
+                &image,
+                &k_default(),
+                None,
+                PnPMethod::EPnPDefault,
+                &params,
+                &mut StdRng::seed_from_u64(7),
+            )
+        };
+        assert_same_result(&run()?, &run()?);
+        Ok(())
+    }
+
+    #[test]
+    fn with_rng_accepts_other_rng() -> Result<(), PnPRansacError> {
+        let (r_gt, t_gt) = pose_gt();
+        let (world, image) = grid_scene_with_outliers();
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let res = solve_pnp_ransac_with_rng(
+            &world,
+            &image,
+            &k_default(),
+            None,
+            PnPMethod::AP3PDefault,
+            &RansacParams::DEFAULT,
+            &mut rng,
+        )?;
+        let (dr, dt) = pose_deviation(&res.pose, &r_gt, &t_gt);
+        assert!(dr < 1e-3 && dt < 1e-3, "pose deviates by ({dr}, {dt})");
+        assert_eq!(res.inliers.len(), 30);
+        assert_ne!(
+            rng.0, 0x9E37_79B9_7F4A_7C15,
+            "the injected RNG was not used"
+        );
         Ok(())
     }
 }

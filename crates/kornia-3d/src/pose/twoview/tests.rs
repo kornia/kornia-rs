@@ -1,6 +1,8 @@
 use super::ransac::*;
 use super::*;
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Soa};
+use crate::ransac::test_rng::XorShift;
+use rand::{rngs::StdRng, SeedableRng};
 
 // Adapters from the former two-view kernel names to the shared residual
 // kernels, so the scenario tests below keep their original form.
@@ -2241,5 +2243,183 @@ fn default_epipolar_solver_is_the_seven_point_solver() -> Result<(), TwoViewErro
         eight.rotation.to_cols_array(),
         "the scene must tell the seven- and eight-point solvers apart"
     );
+    Ok(())
+}
+
+/// Points on the plane `z = 3` of the ry5 cameras with ±0.25 px noise, then
+/// 15 uniformly random outliers.
+fn plane_scene_with_outliers() -> (Vec<Vec2F64>, Vec<Vec2F64>) {
+    let sc = ry5_scene_with_outliers();
+    let project = |p: Vec3F64| {
+        let q = sc.k * (p / p.z);
+        Vec2F64::new(q.x, q.y)
+    };
+    let mut lcg: u64 = 987654321;
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    for _ in 0..60 {
+        let p1 = Vec3F64::new(
+            (lcg_next(&mut lcg) - 0.5) * 3.0,
+            (lcg_next(&mut lcg) - 0.5) * 2.0,
+            3.0,
+        );
+        let noise = Vec2F64::new(lcg_next(&mut lcg) - 0.5, lcg_next(&mut lcg) - 0.5) * 0.5;
+        x1.push(project(p1));
+        x2.push(project(sc.r * p1 + sc.t) + noise);
+    }
+    for _ in 0..15 {
+        x1.push(Vec2F64::new(
+            lcg_next(&mut lcg) * 640.0,
+            lcg_next(&mut lcg) * 480.0,
+        ));
+        x2.push(Vec2F64::new(
+            lcg_next(&mut lcg) * 640.0,
+            lcg_next(&mut lcg) * 480.0,
+        ));
+    }
+    (x1, x2)
+}
+
+fn assert_same_fit(a: &RansacResult<Mat3F64>, b: &RansacResult<Mat3F64>) {
+    assert_eq!(
+        a.model.to_cols_array().map(f64::to_bits),
+        b.model.to_cols_array().map(f64::to_bits)
+    );
+    assert_eq!(a.inliers, b.inliers);
+    assert_eq!(a.residual_sum.to_bits(), b.residual_sum.to_bits());
+    assert_eq!(a.num_iterations, b.num_iterations);
+    assert_eq!(a.termination_reason, b.termination_reason);
+}
+
+/// Each `_with_rng` entry point fed `StdRng::seed_from_u64(s)` returns
+/// exactly what its seeded twin returns for `random_seed: Some(s)`.
+#[test]
+fn with_rng_matches_seeded_two_view() -> Result<(), TwoViewError> {
+    let sc = ry5_scene_with_outliers();
+    let k_inv = sc.k.inverse();
+    let normalize = |x: &[Vec2F64]| -> Vec<Vec2F64> {
+        x.iter()
+            .map(|p| {
+                let r = k_inv * Vec3F64::new(p.x, p.y, 1.0);
+                Vec2F64::new(r.x / r.z, r.y / r.z)
+            })
+            .collect()
+    };
+    let (n1, n2) = (normalize(&sc.x1), normalize(&sc.x2));
+    let (h1, h2) = plane_scene_with_outliers();
+    for seed in 0..4u64 {
+        let p = RansacParams {
+            random_seed: Some(seed),
+            ..RansacParams::default()
+        };
+        let pn = RansacParams {
+            threshold: 1.0 / 500.0,
+            ..p
+        };
+        let rng = || StdRng::seed_from_u64(seed);
+        assert_same_fit(
+            &ransac_fundamental(&sc.x1, &sc.x2, &p)?,
+            &ransac_fundamental_with_rng(&sc.x1, &sc.x2, &p, &mut rng())?,
+        );
+        assert_same_fit(
+            &ransac_fundamental_8point(&sc.x1, &sc.x2, &p)?,
+            &ransac_fundamental_8point_with_rng(&sc.x1, &sc.x2, &p, &mut rng())?,
+        );
+        assert_same_fit(
+            &ransac_essential_5pt(&sc.x1, &sc.x2, &sc.k, &sc.k, &p)?,
+            &ransac_essential_5pt_with_rng(&sc.x1, &sc.x2, &sc.k, &sc.k, &p, &mut rng())?,
+        );
+        assert_same_fit(
+            &ransac_essential_5pt_normalized(&n1, &n2, &pn)?,
+            &ransac_essential_5pt_normalized_with_rng(&n1, &n2, &pn, &mut rng())?,
+        );
+        assert_same_fit(
+            &ransac_homography(&h1, &h2, &p)?,
+            &ransac_homography_with_rng(&h1, &h2, &p, &mut rng())?,
+        );
+    }
+    Ok(())
+}
+
+/// `params.random_seed` plays no part once an RNG is injected.
+#[test]
+fn with_rng_ignores_random_seed_two_view() -> Result<(), TwoViewError> {
+    let sc = ry5_scene_with_outliers();
+    let params = RansacParams {
+        random_seed: None,
+        ..RansacParams::default()
+    };
+    let run =
+        || ransac_fundamental_with_rng(&sc.x1, &sc.x2, &params, &mut StdRng::seed_from_u64(7));
+    assert_same_fit(&run()?, &run()?);
+    Ok(())
+}
+
+#[test]
+fn with_rng_accepts_other_rng_two_view() -> Result<(), TwoViewError> {
+    let sc = ry5_scene_with_outliers();
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+    let res = ransac_fundamental_with_rng(&sc.x1, &sc.x2, &RansacParams::default(), &mut rng)?;
+    assert!(res.inlier_count >= 90, "only {} inliers", res.inlier_count);
+    assert_ne!(
+        rng.0, 0x9E37_79B9_7F4A_7C15,
+        "the injected RNG was not used"
+    );
+    Ok(())
+}
+
+/// The same injected seed gives the same pose and mask.
+#[test]
+fn estimate_with_rng_is_deterministic() -> Result<(), TwoViewError> {
+    let sc = ry5_scene_with_outliers();
+    let est = TwoViewEstimator::default();
+    let run = || est.estimate_with_rng(&sc.x1, &sc.x2, &sc.k, &sc.k, &mut StdRng::seed_from_u64(3));
+    let (a, b) = (run()?, run()?);
+    assert_eq!(
+        a.rotation.to_cols_array().map(f64::to_bits),
+        b.rotation.to_cols_array().map(f64::to_bits)
+    );
+    assert_eq!(
+        a.translation.to_array().map(f64::to_bits),
+        b.translation.to_array().map(f64::to_bits)
+    );
+    assert_eq!(a.inliers, b.inliers);
+    Ok(())
+}
+
+/// An [`EpipolarSolver`] that implements only `estimate`.
+struct CountingSolver {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    inner: Fundamental7ptSolver,
+}
+
+impl EpipolarSolver for CountingSolver {
+    fn estimate(
+        &self,
+        x1: &[Vec2F64],
+        x2: &[Vec2F64],
+        k1: &Mat3F64,
+        k2: &Mat3F64,
+    ) -> Result<EpipolarFit, TwoViewError> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.estimate(x1, x2, k1, k2)
+    }
+}
+
+/// A custom solver without an `estimate_with_rng` override still runs, once,
+/// through its own `estimate`.
+#[test]
+fn estimate_with_rng_falls_back_to_a_custom_solvers_estimate() -> Result<(), TwoViewError> {
+    let sc = ry5_scene_with_outliers();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let est = TwoViewEstimator::builder()
+        .epipolar_solver(CountingSolver {
+            calls: calls.clone(),
+            inner: Fundamental7ptSolver::default(),
+        })
+        .build();
+    let res = est.estimate_with_rng(&sc.x1, &sc.x2, &sc.k, &sc.k, &mut StdRng::seed_from_u64(3))?;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(res.inliers.iter().filter(|&&b| b).count() >= 90);
     Ok(())
 }

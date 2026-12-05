@@ -244,7 +244,7 @@ mod serial {
 
     impl<I: Iterator> ParIterExt for I {}
 
-    /// Test-only stand-in for `crate::parallel::ThreadPoolBuilder`: the pool it builds
+    /// Test-only stand-in for `rayon::ThreadPoolBuilder`: the pool it builds
     /// runs work on the calling thread whatever size is asked for, so the
     /// tests that sweep pool sizes exercise the serial path.
     #[cfg(test)]

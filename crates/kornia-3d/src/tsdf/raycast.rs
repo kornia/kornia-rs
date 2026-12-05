@@ -228,7 +228,7 @@ const RAY_ROWS: usize = 8;
 /// a hit are zero. A ray marches only the camera-z range of the blocks
 /// projecting onto its tile ([`tc::block_range`], all views merged). Rows
 /// run in parallel inside a rayon pool of more than one thread (same bits
-/// either way; `crate::parallel::join` does not allocate here).
+/// either way; `rayon::join` does not allocate here).
 ///
 /// # Errors
 ///
@@ -293,7 +293,7 @@ fn range_map<'v>(
 }
 
 /// Rows `[y0, y0 + h)` into `out` (which holds exactly those rows), halved
-/// with `crate::parallel::join` down to `grain` rows.
+/// with `rayon::join` down to `grain` rows.
 #[allow(clippy::too_many_arguments)]
 fn ray_rows<'v>(
     w: usize,
