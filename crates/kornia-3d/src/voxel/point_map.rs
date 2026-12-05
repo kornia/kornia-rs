@@ -9,8 +9,10 @@ use crate::pointcloud::dist2;
 /// cap, 24 B a point, so this bounds a voxel at 1.5 MB.
 pub const MAX_POINTS_PER_VOXEL: usize = 1 << 16;
 
-/// Relative slack of the lower-bound pruning in `closest_within`.
-const PRUNE_SLACK: f64 = 1.0 + 1e-9;
+/// Slack of the pruning bound in `closest_within`, in voxel sides: far above
+/// the rounding of `query - c·s` and of voxel membership (`2⁻²⁰·s` at most
+/// inside the key range), far below any spacing that matters.
+const PRUNE_SLACK: f64 = 1e-9;
 
 /// The 27 neighbour offsets in visiting order: the centre, then the 6 face,
 /// 12 edge and 8 corner neighbours. Nearest-first (unlike the lexicographic
@@ -162,7 +164,7 @@ impl VoxelPointMap {
 
     #[inline(always)]
     fn find(&self, key: u64) -> Option<usize> {
-        tc::hash_find(self.log2_cap, key, |i| self.keys[i]).map(|i| self.vals[i] as usize)
+        tc::hash_lookup(&self.keys, &self.vals, self.log2_cap, key).map(|v| v as usize)
     }
 
     #[inline(always)]
@@ -298,8 +300,8 @@ impl VoxelPointMap {
     /// The stored point closest to `query` among the 27 voxels around it
     /// (KISS-ICP's neighbourhood), if one is closer than `max_distance`, with
     /// its squared distance. Ties keep the first point met, centre voxel
-    /// first. `None` for a query outside the key range or not finite; a
-    /// negative `max_distance` acts as its magnitude.
+    /// first. `None` for a query outside the key range or not finite, or a
+    /// NaN `max_distance`; a negative `max_distance` acts as its magnitude.
     ///
     /// Voxels whose box is already farther than the best point so far are
     /// skipped, so a small `max_distance` makes the query cheaper.
@@ -311,9 +313,12 @@ impl VoxelPointMap {
         let mut best = None;
         // Query offset from its voxel's min corner, clamped so the bounds
         // below never overestimate (`floor` and `c · s` round separately).
+        let slack = PRUNE_SLACK * s;
         let lo: [f64; 3] = std::array::from_fn(|k| (query[k] - c[k] as f64 * s).clamp(0.0, s));
         for d in SHIFTS {
-            // Lower bound of the distance from the query to voxel c + d.
+            // Lower bound of the distance from the query to voxel c + d,
+            // each gap shrunk by the slack so rounding never prunes a point
+            // that is closer.
             let mut lb = 0.0;
             for k in 0..3 {
                 let g = match d[k] {
@@ -321,11 +326,10 @@ impl VoxelPointMap {
                     1 => s - lo[k],
                     _ => 0.0,
                 };
+                let g = (g - slack).max(0.0);
                 lb += g * g;
             }
-            // The bound and the true distances round differently: a slack
-            // keeps a point that is closer by a few ulps.
-            if lb > best_d2 * PRUNE_SLACK {
+            if lb >= best_d2 {
                 continue;
             }
             let Some(key) = tc::neighbour_key(c, d) else {
@@ -544,6 +548,32 @@ mod tests {
             }
         }
         assert_eq!(map.closest_within(&[f64::NAN, 0.0, 0.0], 1.0), None);
+    }
+
+    /// Far from the origin `query - c·s` rounds by ~1e-11 m, more than the gap
+    /// to a face a few nm away: the nearest point just across the face must
+    /// still win over one in the query's own voxel.
+    #[test]
+    fn closest_within_across_faces_far_from_origin() {
+        let s = 0.1;
+        let mut rnd = rng(7);
+        for _ in 0..2000 {
+            let face = 104_000.0 + (rnd() * 500.0).floor() * s;
+            let g = 1e-9 + rnd() * 1e-8;
+            let h = 1e-9 + rnd() * 1e-8;
+            let q = [face - g, 0.05, 0.05];
+            let b = [face + h, 0.05, 0.05];
+            // A in the query's voxel, farther than B by less than the
+            // rounding of `lo` (y has fine resolution near 0.05).
+            let d_b = b[0] - q[0];
+            let a = [q[0], 0.05 + d_b + 1e-13 + rnd() * 3e-11, 0.05];
+            let mut map = VoxelPointMap::new(s, 20).unwrap();
+            let mut kiss = Kiss::default();
+            map.add_points(&[a, b]);
+            kiss.add(&[a, b], s, 20);
+            let got = map.closest_within(&q, s).map(|(_, d)| d);
+            assert_eq!(got, kiss.closest(&q, s, s), "face {face} g {g} h {h}");
+        }
     }
 
     /// NaN arguments drop nothing (KISS's `>=` with NaN is false).
