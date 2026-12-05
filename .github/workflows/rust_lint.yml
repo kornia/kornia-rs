@@ -91,7 +91,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@ebb3d1676050bfd0971c36c1e215b5751473994d # 1.96.0
         with:
           components: clippy
-          targets: aarch64-unknown-none
+          targets: aarch64-unknown-none,thumbv7em-none-eabihf
 
       - uses: ./.github/actions/cuda-oxide-ptx
 
@@ -110,6 +110,12 @@ jobs:
       - name: Shared TSDF core builds without std
         # A host build accepts `std`; a target without one does not.
         run: cargo build -p kornia-oxide-kernels --target aarch64-unknown-none
+
+      - name: kornia-tensor and kornia-image build without std
+        # `--no-default-features` drops `std` and `rayon`: core + alloc only.
+        run: |
+          cargo check -p kornia-tensor -p kornia-image --no-default-features --target aarch64-unknown-none
+          cargo check -p kornia-tensor -p kornia-image --no-default-features --target thumbv7em-none-eabihf
 
   cross-platform-check-macos:
     name: Check - macOS
