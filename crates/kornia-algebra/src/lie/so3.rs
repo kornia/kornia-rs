@@ -349,8 +349,20 @@ pub(crate) fn jacobian_coefficients_f32(theta2: f32) -> (f32, f32) {
 impl std::ops::Mul<SO3F32> for SO3F32 {
     type Output = SO3F32;
 
+    /// Quaternion product, pulled back towards unit norm as Sophus does
+    /// (`q · 2 / (1 + |q|²)`, a first-order renormalization) so that long
+    /// chains of compositions and inverses (odometry) do not drift off the
+    /// group. Exactly-unit products are returned unchanged.
     fn mul(self, rhs: Self) -> Self::Output {
-        Self { q: self.q * rhs.q }
+        let q = self.q * rhs.q;
+        let n2 = q.length_squared();
+        if n2 == 1.0 {
+            return Self { q };
+        }
+        let s = 2.0 / (1.0 + n2);
+        Self {
+            q: QuatF32::from_array(q.to_array().map(|c| c * s)),
+        }
     }
 }
 
@@ -773,8 +785,20 @@ fn jacobian_coefficients_f64(theta2: f64) -> (f64, f64) {
 impl std::ops::Mul<SO3F64> for SO3F64 {
     type Output = SO3F64;
 
+    /// Quaternion product, pulled back towards unit norm as Sophus does
+    /// (`q · 2 / (1 + |q|²)`, a first-order renormalization) so that long
+    /// chains of compositions and inverses (odometry) do not drift off the
+    /// group. Exactly-unit products are returned unchanged.
     fn mul(self, rhs: Self) -> Self::Output {
-        Self { q: self.q * rhs.q }
+        let q = self.q * rhs.q;
+        let n2 = q.length_squared();
+        if n2 == 1.0 {
+            return Self { q };
+        }
+        let s = 2.0 / (1.0 + n2);
+        Self {
+            q: QuatF64::from_array(q.to_array().map(|c| c * s)),
+        }
     }
 }
 
@@ -1917,5 +1941,24 @@ mod tests_f64 {
                 }
             }
         }
+    }
+
+    /// Odometry-style chain: `delta = prev⁻¹ · next`, `next = prev · delta · step`.
+    /// Without renormalization the norm error compounds every frame.
+    #[test]
+    fn long_composition_chain_stays_unit() {
+        let step = SO3F64::exp(Vec3F64::new(0.013, -0.021, 0.034));
+        let (mut prev, mut cur) = (SO3F64::IDENTITY, step);
+        for _ in 0..5000 {
+            let delta = prev.inverse() * cur;
+            prev = cur;
+            cur = cur * delta * step * step.inverse();
+        }
+        assert!((cur.q.length_squared() - 1.0).abs() < 1e-12);
+        let m = cur.matrix();
+        let should_be_id = m.transpose() * m;
+        assert_mat_eq(&should_be_id, &Mat3F64::IDENTITY, 1e-12);
+        // Exactly-unit products are untouched.
+        assert_eq!(SO3F64::IDENTITY * SO3F64::IDENTITY, SO3F64::IDENTITY);
     }
 }
