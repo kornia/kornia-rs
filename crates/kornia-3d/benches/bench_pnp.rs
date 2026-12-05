@@ -5,7 +5,11 @@
 //! It only uses API that predates the PnP default changes, so the same file
 //! also builds on older revisions for a before/after.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use kornia_3d::pnp::{epnp::solve_epnp, solve_pnp_ransac, EPnPParams, PnPMethod, RansacParams};
+use kornia_3d::pnp::{
+    epnp::solve_epnp, refine_pose_lm, solve_pnp_ransac, EPnPParams, LMRefineParams, PnPMethod,
+    RansacParams,
+};
+use kornia_3d::ransac::RobustKernelKind;
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
@@ -113,5 +117,61 @@ fn bench_epnp(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_pnp_ransac, bench_epnp);
+/// `refine_pose_lm` (no distortion) from a start 2° and 5 cm off the truth,
+/// on all-inlier observations (L2) and with 25% outliers (Huber).
+fn bench_refine_pose_lm(c: &mut Criterion) {
+    let mut group = c.benchmark_group("refine_pose_lm");
+    let (s, co) = 14.0f32.to_radians().sin_cos();
+    let start_r = Mat3AF32::from_cols(
+        Vec3AF32::new(co, 0.0, -s),
+        Vec3AF32::new(0.0, 1.0, 0.0),
+        Vec3AF32::new(s, 0.0, co),
+    );
+    let start_t = Vec3AF32::new(0.25, -0.1, 4.0);
+    for (name, ratio, params) in [
+        ("l2_inliers100", 1.0, LMRefineParams::default()),
+        (
+            "huber_inliers75",
+            0.75,
+            LMRefineParams {
+                robust: RobustKernelKind::Huber,
+                robust_scale_sq: 4.0,
+                ..LMRefineParams::default()
+            },
+        ),
+    ] {
+        let (world, image, k) = scene(ratio, false, 7);
+        for n in [20, N_POINTS] {
+            assert!(
+                refine_pose_lm(
+                    &world[..n],
+                    &image[..n],
+                    &k,
+                    &start_r,
+                    &start_t,
+                    None,
+                    &params
+                )
+                .is_ok(),
+                "refine benchmark fixture {name}/{n} must refine",
+            );
+            group.bench_function(BenchmarkId::new(name, n), |bench| {
+                bench.iter(|| {
+                    std::hint::black_box(refine_pose_lm(
+                        std::hint::black_box(&world[..n]),
+                        std::hint::black_box(&image[..n]),
+                        &k,
+                        &start_r,
+                        &start_t,
+                        None,
+                        &params,
+                    ))
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_pnp_ransac, bench_epnp, bench_refine_pose_lm);
 criterion_main!(benches);

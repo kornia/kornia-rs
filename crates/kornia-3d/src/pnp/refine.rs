@@ -17,6 +17,7 @@ use kornia_imgproc::calibration::{
 use std::sync::Arc;
 
 use super::ops::vec3_is_finite;
+use super::refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
 use super::{PnPError, PnPResult};
 
 const DEFAULT_MIN_Z_DEPTH: f32 = 1e-10;
@@ -467,7 +468,14 @@ fn median(values: &mut [f32]) -> f32 {
 /// This function takes an initial pose estimate (typically from EPnP or similar)
 /// and refines it by minimizing the reprojection error across all correspondences.
 ///
-/// The solver works in a frame centred on the points nearest the initial camera and scaled by their
+/// Without a distortion model and with a kernel [`refine_pose_lm_analytic_supports`]
+/// accepts (Identity, plain L2 or Huber), this runs [`refine_pose_lm_analytic`] (closed-form
+/// Jacobian in `f64`, no allocation per iteration) with `monotone = false`, and adds
+/// `reproj_rmse`. That path works in the world frame, so `initial_lambda` and
+/// `gradient_tolerance` act in world units there, and a point that is not in front of the
+/// initial camera is [`PnPError::CheiralityCheckFailed`].
+///
+/// Otherwise it runs the generic LM with central-difference Jacobians: that solver works in a frame centred on the points nearest the initial camera and scaled by their
 /// distance from that camera, so large world coordinates (points far from the origin, a far camera,
 /// or millimetre units) do not break its `f32` steps. The returned pose is in the original world
 /// frame. The LM settings that depend on the pose units (`initial_lambda`, `gradient_tolerance`)
@@ -491,10 +499,55 @@ fn median(values: &mut [f32]) -> f32 {
 ///
 /// Returns [`PnPError::MismatchedArrayLengths`] if the slices differ in length,
 /// [`PnPError::InsufficientCorrespondences`] for fewer than 3 points, [`PnPError::InvalidInput`]
-/// if a world point or the initial pose is not finite or most points sit on the initial camera,
-/// and [`PnPError::SvdFailed`] if the robust loss is invalid or not supported, or the
-/// optimization fails.
+/// if a world point or the initial pose is not finite (on the analytic path also an image point
+/// or the intrinsics), or on the generic path if most points sit on the initial camera,
+/// [`PnPError::CheiralityCheckFailed`] on the analytic path if a point is not in front of the
+/// initial or the refined camera, and [`PnPError::SvdFailed`] if the robust loss is invalid or
+/// not supported, or the optimization fails.
 pub fn refine_pose_lm(
+    points_world: &[Vec3AF32],
+    points_image: &[Vec2F32],
+    k: &Mat3AF32,
+    initial_rotation: &Mat3AF32,
+    initial_translation: &Vec3AF32,
+    distortion: Option<&PolynomialDistortion>,
+    params: &LMRefineParams,
+) -> Result<PnPResult, PnPError> {
+    if distortion.is_none() && refine_pose_lm_analytic_supports(params) {
+        let mut result = refine_pose_lm_analytic(
+            points_world,
+            points_image,
+            k,
+            initial_rotation,
+            initial_translation,
+            params,
+            false,
+        )?;
+        result.reproj_rmse = Some(compute_rmse(
+            points_world,
+            points_image,
+            &result.rotation,
+            &result.translation,
+            k,
+            None,
+        )?);
+        return Ok(result);
+    }
+    refine_pose_lm_numeric(
+        points_world,
+        points_image,
+        k,
+        initial_rotation,
+        initial_translation,
+        distortion,
+        params,
+    )
+}
+
+/// [`refine_pose_lm`] on kornia-algebra's generic LM with central-difference
+/// Jacobians, in the recentred work frame: the path for a distortion model or
+/// a robust kernel the analytic refine does not implement.
+pub(crate) fn refine_pose_lm_numeric(
     points_world: &[Vec3AF32],
     points_image: &[Vec2F32],
     k: &Mat3AF32,
@@ -1249,7 +1302,8 @@ mod tests {
             (&on_camera, identity, zero, no_distance),
             (&most_on_camera, identity, zero, no_distance),
         ] {
-            let result = refine_pose_lm(
+            // The work-frame check is the numeric path's; both paths check finiteness.
+            let numeric = refine_pose_lm_numeric(
                 points,
                 &image,
                 &k_default(),
@@ -1259,9 +1313,80 @@ mod tests {
                 &LMRefineParams::default(),
             );
             assert!(
-                matches!(&result, Err(PnPError::InvalidInput(r)) if r == reason),
-                "{reason}: {result:?}"
+                matches!(&numeric, Err(PnPError::InvalidInput(r)) if r == reason),
+                "{reason}: {numeric:?}"
             );
+            let routed = refine_pose_lm(
+                points,
+                &image,
+                &k_default(),
+                &rotation,
+                &translation,
+                None,
+                &LMRefineParams::default(),
+            );
+            if reason == no_distance {
+                // The analytic path: a point on the camera centre is not in front of it.
+                assert!(
+                    matches!(routed, Err(PnPError::CheiralityCheckFailed)),
+                    "{reason}: {routed:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&routed, Err(PnPError::InvalidInput(r)) if r == reason),
+                    "{reason}: {routed:?}"
+                );
+            }
         }
+    }
+
+    /// The routed (analytic) path and the numeric path reach the same pose on
+    /// a one-camera problem with pixel noise and 25% outliers, Huber kernel.
+    #[test]
+    fn analytic_route_matches_the_numeric_path_with_noise_and_outliers() {
+        let k = k_default();
+        let truth_r = SO3F64::exp(Vec3F64::new(0.02, 0.035, -0.01)).matrix();
+        let truth_t = Vec3F64::new(0.05, -0.02, 0.1);
+        let mut seed = 7u64;
+        let mut noise = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+        };
+        let (mut world, mut image) = (Vec::new(), Vec::new());
+        for i in 0..200 {
+            let p = Vec3F64::new(
+                (i % 20) as f64 * 0.3 - 3.0,
+                (i / 20) as f64 * 0.3 - 1.5,
+                4.0 + (i % 7) as f64,
+            );
+            let pc = truth_r * p + truth_t;
+            let scale = if i % 4 == 0 { 40.0 } else { 1.0 };
+            world.push(Vec3AF32::new(p.x as f32, p.y as f32, p.z as f32));
+            image.push(Vec2F32::new(
+                (800.0 * pc.x / pc.z + 640.0 + noise() * scale) as f32,
+                (800.0 * pc.y / pc.z + 480.0 + noise() * scale) as f32,
+            ));
+        }
+        let params = LMRefineParams {
+            robust: RobustKernelKind::Huber,
+            robust_scale_sq: 4.0,
+            ..LMRefineParams::default()
+        };
+        let start_r = SO3F32::exp(Vec3AF32::new(0.0, 0.08, 0.0)).matrix();
+        let start_t = Vec3AF32::new(0.1, -0.05, 0.0);
+        let routed = refine_pose_lm(&world, &image, &k, &start_r, &start_t, None, &params).unwrap();
+        let numeric =
+            refine_pose_lm_numeric(&world, &image, &k, &start_r, &start_t, None, &params).unwrap();
+        let dt = (routed.translation - numeric.translation).length();
+        let dr = SO3F32::from_matrix(&(routed.rotation * numeric.rotation.transpose()))
+            .log()
+            .length();
+        assert!(dt < 1e-3, "translation differs by {dt}");
+        assert!(dr < 1e-4, "rotation differs by {dr} rad");
+        assert!((routed.translation - truth_t.as_vec3af32()).length() < 0.02);
+        let (a, b) = (routed.reproj_rmse.unwrap(), numeric.reproj_rmse.unwrap());
+        assert!((a - b).abs() < 1e-2 * b, "rmse {a} vs {b}");
     }
 }

@@ -3,11 +3,14 @@
 //! The global allocator's count is per thread so the harness's other threads
 //! cannot affect it.
 
+use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pnp::{
-    epnp::solve_epnp, refine_pose_lm_analytic, EPnPParams, LMRefineParams, PnPError,
+    epnp::solve_epnp, refine_pose_lm_analytic, refine_rig_pose_lm, EPnPParams, LMRefineParams,
+    PnPError, RigObservation,
 };
+use kornia_3d::pose::Pose3d;
 use kornia_3d::ransac::RobustKernelKind;
-use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
+use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -119,4 +122,52 @@ fn unrefined_epnp_does_not_allocate() -> Result<(), PnPError> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn refine_rig_pose_lm_does_not_allocate() {
+    let camera = PinholeCamera {
+        fx: 450.0,
+        fy: 450.0,
+        cx: 376.0,
+        cy: 240.0,
+        k1: 0.0,
+        k2: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    };
+    // A second camera 12 cm to the right of the primary.
+    let right_from_primary = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-0.12, 0.0, 0.0));
+    let truth = Vec3F64::new(0.05, -0.02, 0.1);
+    let mut observations = Vec::new();
+    for i in 0..60 {
+        let p = Vec3F64::new(
+            ((i * 37) % 17) as f64 * 0.1 - 0.8,
+            ((i * 11) % 13) as f64 * 0.08 - 0.5,
+            1.0 + ((i * 7) % 5) as f64 * 0.3,
+        );
+        let extrinsic = (i % 2 == 1).then_some(&right_from_primary);
+        let pp = p + truth;
+        let pc = extrinsic.map_or(pp, |e| e.transform_point(&pp));
+        observations.push(RigObservation {
+            point_world: p,
+            pixel: [450.0 * pc.x / pc.z + 376.0, 450.0 * pc.y / pc.z + 240.0],
+            camera: &camera,
+            camera_from_primary: extrinsic,
+        });
+    }
+    let params = LMRefineParams {
+        robust: RobustKernelKind::Huber,
+        robust_scale_sq: 25.0,
+        ..LMRefineParams::default()
+    };
+    let start = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::ZERO);
+
+    let before = allocs();
+    let result = refine_rig_pose_lm(&observations, &start, &params, false);
+    let used = allocs() - before;
+    let result = result.unwrap();
+    assert!((result.pose.translation - truth).length() < 1e-6);
+    assert!(result.num_iterations > 1);
+    assert_eq!(used, 0, "refine_rig_pose_lm allocated {used} times");
 }

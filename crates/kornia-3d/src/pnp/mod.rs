@@ -30,7 +30,10 @@ pub use ransac::{
     Refinement,
 };
 pub use refine::{refine_pose_lm, LMRefineParams};
-pub use refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
+pub use refine_analytic::{
+    refine_pose_lm_analytic, refine_pose_lm_analytic_supports, refine_rig_pose_lm, RigObservation,
+    RigRefineResult,
+};
 use thiserror::Error;
 
 /// Error types for PnP solvers.

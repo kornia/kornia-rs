@@ -18,9 +18,12 @@
 
 use super::ops::{vec2_is_finite, vec3_is_finite};
 use super::{LMRefineParams, PnPError, PnPResult};
+use crate::camera::PinholeCamera;
+use crate::pose::Pose3d;
 use crate::ransac::{RobustKernel, RobustKernelKind};
 use kornia_algebra::{
     Mat3AF32, Mat3F64, Mat6F64, SMatF64, Vec2F32, Vec3AF32, Vec3F64, Vec6F64, SE3F64, SO3F32,
+    SO3F64,
 };
 
 const LAMBDA_FACTOR: f64 = 10.0;
@@ -68,58 +71,114 @@ impl Pose {
     }
 }
 
-/// The residuals, on the caller's `f32` slices: each point and pixel is widened
-/// to `f64` (exactly) where it is used, so a solve allocates nothing.
-struct Problem<'a> {
+/// One residual's data in `f64`: a world point, the pixel it was seen at,
+/// the observing camera's intrinsics and its optional camera-from-primary
+/// extrinsic.
+#[derive(Clone, Copy)]
+struct Obs {
+    point: Vec3F64,
+    uv: [f64; 2],
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    camera_from_primary: Option<Pose>,
+}
+
+impl Obs {
+    /// The point in the observing camera's frame at the primary pose `pose`.
+    fn in_camera(&self, pose: &Pose) -> Vec3F64 {
+        let p = pose.transform(self.point);
+        match &self.camera_from_primary {
+            Some(e) => e.transform(p),
+            None => p,
+        }
+    }
+
+    /// The world-to-camera rotation of the observing camera at `pose`.
+    fn rotation(&self, pose: &Pose) -> Mat3F64 {
+        match &self.camera_from_primary {
+            Some(e) => e.r * pose.r,
+            None => pose.r,
+        }
+    }
+}
+
+/// A set of residuals the solver iterates over without allocating.
+trait Observations {
+    fn observations(&self) -> impl Iterator<Item = Obs> + '_;
+}
+
+/// One pinhole camera, on the caller's `f32` slices: each point and pixel is
+/// widened to `f64` (exactly) where it is used.
+struct Mono<'a> {
     points: &'a [Vec3AF32],
     pixels: &'a [Vec2F32],
     fx: f64,
     fy: f64,
     cx: f64,
     cy: f64,
+}
+
+impl Observations for Mono<'_> {
+    fn observations(&self) -> impl Iterator<Item = Obs> + '_ {
+        self.points.iter().zip(self.pixels).map(|(p, uv)| Obs {
+            point: Vec3F64::from(*p),
+            uv: [f64::from(uv.x), f64::from(uv.y)],
+            fx: self.fx,
+            fy: self.fy,
+            cx: self.cx,
+            cy: self.cy,
+            camera_from_primary: None,
+        })
+    }
+}
+
+impl Observations for [RigObservation<'_>] {
+    fn observations(&self) -> impl Iterator<Item = Obs> + '_ {
+        self.iter().map(|o| Obs {
+            point: o.point_world,
+            uv: o.pixel,
+            fx: o.camera.fx,
+            fy: o.camera.fy,
+            cx: o.camera.cx,
+            cy: o.camera.cy,
+            camera_from_primary: o.camera_from_primary.map(|e| Pose {
+                r: e.rotation,
+                t: e.translation,
+            }),
+        })
+    }
+}
+
+/// The residuals and the robust kernel.
+struct Problem<'a, O: Observations + ?Sized> {
+    obs: &'a O,
     kernel: (RobustKernelKind, f64),
 }
 
-impl Problem<'_> {
-    /// Robust cost at `pose`; `None` when a point is not in front of the
+impl<O: Observations + ?Sized> Problem<'_, O> {
+    /// Robust cost at `pose`; `None` when a point is not in front of its
     /// camera, which the generic solver treats as an infeasible step.
     fn cost(&self, pose: &Pose) -> Option<f64> {
         let (kernel, c_sq) = self.kernel;
         let mut total = 0.0;
-        for (p, uv) in self.points.iter().zip(self.pixels) {
-            let pc = pose.transform(Vec3F64::from(*p));
-            let uv = [f64::from(uv.x), f64::from(uv.y)];
+        for o in self.obs.observations() {
+            let pc = o.in_camera(pose);
             if pc.z <= 0.0 {
                 return None;
             }
-            let ru = self.fx * pc.x / pc.z + self.cx - uv[0];
-            let rv = self.fy * pc.y / pc.z + self.cy - uv[1];
+            let ru = o.fx * pc.x / pc.z + o.cx - o.uv[0];
+            let rv = o.fy * pc.y / pc.z + o.cy - o.uv[1];
             total += kernel.rho(ru * ru + rv * rv, c_sq);
         }
         Some(total)
     }
 
-    /// Whether every point is strictly in front of the camera at `pose`
+    /// Whether every point is strictly in front of its camera at `pose`
     /// (`false` for a non-finite depth).
     fn in_front(&self, pose: &Pose) -> bool {
-        self.points
-            .iter()
-            .all(|p| pose.transform(Vec3F64::from(*p)).z > 0.0)
-    }
-
-    /// `pose` rounded to `f32`, checked again for depth: near `|t| = 2^24`
-    /// the rounding can move a point that was in front onto or behind the
-    /// camera.
-    fn export(&self, pose: &Pose) -> Result<(Mat3AF32, Vec3AF32), PnPError> {
-        let (rotation, translation) = (pose.r.as_mat3af32(), pose.t.as_vec3af32());
-        let rounded = Pose {
-            r: Mat3F64::from(rotation),
-            t: Vec3F64::from(translation),
-        };
-        if !self.in_front(&rounded) {
-            return Err(PnPError::CheiralityCheckFailed);
-        }
-        Ok((rotation, translation))
+        self.obs.observations().all(|o| o.in_camera(pose).z > 0.0)
     }
 
     /// Weighted normal equations `(J^T W J, J^T W r)` at `pose`.
@@ -127,17 +186,15 @@ impl Problem<'_> {
         let (kernel, c_sq) = self.kernel;
         let mut h = Mat6F64::zeros();
         let mut g = Vec6F64::zeros();
-        for (p, uv) in self.points.iter().zip(self.pixels) {
-            let p = Vec3F64::from(*p);
-            let pc = pose.transform(p);
-            let uv = [f64::from(uv.x), f64::from(uv.y)];
+        for o in self.obs.observations() {
+            let pc = o.in_camera(pose);
             let iz = 1.0 / pc.z;
             let r = [
-                self.fx * pc.x * iz + self.cx - uv[0],
-                self.fy * pc.y * iz + self.cy - uv[1],
+                o.fx * pc.x * iz + o.cx - o.uv[0],
+                o.fy * pc.y * iz + o.cy - o.uv[1],
             ];
             let w = kernel.weight(r[0] * r[0] + r[1] * r[1], c_sq);
-            let jac = pose_jacobian_2x6(&pose.r, p, pc, self.fx, self.fy);
+            let jac = pose_jacobian_2x6(&o.rotation(pose), o.point, pc, o.fx, o.fy);
             let (ju, jv): ([f64; 6], [f64; 6]) = (
                 std::array::from_fn(|i| jac[(0, i)]),
                 std::array::from_fn(|i| jac[(1, i)]),
@@ -155,6 +212,81 @@ impl Problem<'_> {
             }
         }
         (h, g)
+    }
+
+    /// Damped LM from `pose`, with [`refine_pose_lm_analytic`]'s schedule.
+    /// Returns the final pose, the iterations run and whether a tolerance
+    /// ended the solve.
+    fn solve(
+        &self,
+        mut pose: Pose,
+        params: &LMRefineParams,
+        monotone: bool,
+    ) -> Result<(Pose, usize, bool), PnPError> {
+        let mut cost = self.cost(&pose).ok_or(PnPError::CheiralityCheckFailed)?;
+        let mut lambda = params.initial_lambda as f64;
+        let mut converged = false;
+        let mut iterations = 0;
+        for _ in 0..params.max_iterations {
+            iterations += 1;
+            let (h, g) = self.normal_equations(&pose);
+            if g.norm() < params.gradient_tolerance as f64 {
+                converged = true;
+                break;
+            }
+            let delta = damped_step(&h, &g, lambda).ok_or_else(|| {
+                PnPError::SvdFailed("damped normal equations are not positive definite".to_string())
+            })?;
+            if delta.norm() < STEP_TOLERANCE {
+                converged = true;
+                break;
+            }
+            let candidate = pose.right_update(&delta);
+            let new_cost = self.cost(&candidate).unwrap_or(f64::INFINITY);
+            let relative_change = if cost > 0.0 {
+                (cost - new_cost).abs() / cost
+            } else {
+                (cost - new_cost).abs()
+            };
+            if relative_change < params.cost_tolerance as f64 {
+                // The generic solver keeps this last step even uphill;
+                // `monotone` keeps it only downhill, so a converged pose never
+                // costs more than its start.
+                if new_cost.is_finite() && (!monotone || new_cost <= cost) {
+                    pose = candidate;
+                }
+                converged = true;
+                break;
+            }
+            if new_cost < cost {
+                pose = candidate;
+                cost = new_cost;
+                lambda = (lambda / LAMBDA_FACTOR).max(LAMBDA_MIN);
+            } else {
+                lambda *= LAMBDA_FACTOR;
+                if lambda > LAMBDA_MAX {
+                    break;
+                }
+            }
+        }
+        Ok((pose, iterations, converged))
+    }
+}
+
+impl Problem<'_, Mono<'_>> {
+    /// `pose` rounded to `f32`, checked again for depth: near `|t| = 2^24`
+    /// the rounding can move a point that was in front onto or behind the
+    /// camera.
+    fn export(&self, pose: &Pose) -> Result<(Mat3AF32, Vec3AF32), PnPError> {
+        let (rotation, translation) = (pose.r.as_mat3af32(), pose.t.as_vec3af32());
+        let rounded = Pose {
+            r: Mat3F64::from(rotation),
+            t: Vec3F64::from(translation),
+        };
+        if !self.in_front(&rounded) {
+            return Err(PnPError::CheiralityCheckFailed);
+        }
+        Ok((rotation, translation))
     }
 }
 
@@ -332,70 +464,25 @@ pub fn refine_pose_lm_analytic(
     let kernel = kernel_from_params(params).ok_or_else(|| {
         PnPError::SvdFailed("robust kernel not supported by the analytic refine".to_string())
     })?;
-    let problem = Problem {
+    let mono = Mono {
         points: points_world,
         pixels: points_image,
         fx: fx as f64,
         fy: fy as f64,
         cx: cx as f64,
         cy: cy as f64,
-        kernel,
     };
+    let problem = Problem { obs: &mono, kernel };
     // The generic solver starts from the start rotation's unit quaternion,
     // which projects a not-quite-orthonormal prediction back onto SO(3).
     // The quaternion of a scaled matrix is not unit: normalize it, or the
     // scale survives into the result and compounds through the motion model.
     let rotation = SO3F32::from_quaternion(SO3F32::from_matrix(rotation).q.normalize()).matrix();
-    let mut pose = Pose {
+    let start = Pose {
         r: Mat3F64::from(rotation),
         t: Vec3F64::from(*translation),
     };
-    let mut cost = problem.cost(&pose).ok_or(PnPError::CheiralityCheckFailed)?;
-    let mut lambda = params.initial_lambda as f64;
-    let mut converged = false;
-    let mut iterations = 0;
-    for _ in 0..params.max_iterations {
-        iterations += 1;
-        let (h, g) = problem.normal_equations(&pose);
-        if g.norm() < params.gradient_tolerance as f64 {
-            converged = true;
-            break;
-        }
-        let delta = damped_step(&h, &g, lambda).ok_or_else(|| {
-            PnPError::SvdFailed("damped normal equations are not positive definite".to_string())
-        })?;
-        if delta.norm() < STEP_TOLERANCE {
-            converged = true;
-            break;
-        }
-        let candidate = pose.right_update(&delta);
-        let new_cost = problem.cost(&candidate).unwrap_or(f64::INFINITY);
-        let relative_change = if cost > 0.0 {
-            (cost - new_cost).abs() / cost
-        } else {
-            (cost - new_cost).abs()
-        };
-        if relative_change < params.cost_tolerance as f64 {
-            // The generic solver keeps this last step even uphill; `monotone`
-            // keeps it only downhill, so a converged pose never costs more
-            // than its start.
-            if new_cost.is_finite() && (!monotone || new_cost <= cost) {
-                pose = candidate;
-            }
-            converged = true;
-            break;
-        }
-        if new_cost < cost {
-            pose = candidate;
-            cost = new_cost;
-            lambda = (lambda / LAMBDA_FACTOR).max(LAMBDA_MIN);
-        } else {
-            lambda *= LAMBDA_FACTOR;
-            if lambda > LAMBDA_MAX {
-                break;
-            }
-        }
-    }
+    let (pose, iterations, converged) = problem.solve(start, params, monotone)?;
     let (rotation, translation) = problem.export(&pose)?;
     Ok(PnPResult {
         rotation,
@@ -404,6 +491,168 @@ pub fn refine_pose_lm_analytic(
         reproj_rmse: None,
         num_iterations: Some(iterations),
         converged: Some(converged),
+    })
+}
+
+/// One 3D-2D match seen by one camera of a rig: a world point, the
+/// undistorted pixel the camera observed it at, that camera's intrinsics and
+/// its extrinsic relative to the rig's primary camera.
+///
+/// With `camera_from_primary: None` the observing camera is the primary one,
+/// so a slice of such observations with one `camera` is the single-camera
+/// problem of [`refine_pose_lm_analytic`]; a different `camera` or extrinsic
+/// per observation covers a multi-camera rig or a generalized camera.
+#[derive(Debug, Clone, Copy)]
+pub struct RigObservation<'a> {
+    /// The point in world coordinates.
+    pub point_world: Vec3F64,
+    /// The undistorted pixel `[u, v]` the camera observed the point at.
+    pub pixel: [f64; 2],
+    /// The observing camera; only `fx`, `fy`, `cx` and `cy` are read.
+    pub camera: &'a PinholeCamera,
+    /// The primary-to-camera transform `T_CP` of the observing camera, or
+    /// `None` for the primary camera itself.
+    pub camera_from_primary: Option<&'a Pose3d>,
+}
+
+/// Result of [`refine_rig_pose_lm`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RigRefineResult {
+    /// The refined world-to-primary-camera pose.
+    pub pose: Pose3d,
+    /// LM iterations run.
+    pub num_iterations: usize,
+    /// Whether a tolerance, not the iteration cap or the damping limit, ended
+    /// the solve.
+    pub converged: bool,
+}
+
+/// Refine the pose of a camera rig by Levenberg-Marquardt with an analytic
+/// Jacobian, from matches seen by any of its cameras.
+///
+/// Each residual takes its world point through the world-to-primary pose being
+/// refined, then through the observing camera's fixed `camera_from_primary`
+/// (when it is `Some`), and projects it with that camera's pinhole
+/// intrinsics. The cost, kernels, damping schedule, tolerances and `monotone`
+/// rule are those of [`refine_pose_lm_analytic`], and so is the Jacobian, with
+/// the observing camera's world rotation `R_CP · R` in place of `R`. With every
+/// `camera_from_primary` `None` and one camera, the solve is the same as
+/// [`refine_pose_lm_analytic`]'s, operation for operation; only the result is
+/// returned in `f64` rather than rounded to `f32`. A successful solve does not
+/// allocate. The start rotation is projected onto SO(3) through its unit
+/// quaternion first.
+///
+/// # Arguments
+///
+/// * `observations` - The matches, at least 3.
+/// * `initial` - Initial world-to-primary-camera pose.
+/// * `params` - LM refinement parameters; see [`refine_pose_lm_analytic_supports`].
+/// * `monotone` - As in [`refine_pose_lm_analytic`].
+///
+/// # Returns
+///
+/// The refined world-to-primary pose, the LM iterations run and whether the
+/// solve converged.
+///
+/// # Errors
+///
+/// Returns [`PnPError::InsufficientCorrespondences`] for fewer than 3
+/// observations, [`PnPError::InvalidInput`] if a point, a pixel, an
+/// intrinsic, an extrinsic or the initial pose is not finite,
+/// [`PnPError::CheiralityCheckFailed`] if a point is not in front of its
+/// camera at the initial or the refined pose, and [`PnPError::SvdFailed`] if
+/// the robust kernel is not supported or a damped system is not positive
+/// definite.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_3d::camera::PinholeCamera;
+/// use kornia_3d::pnp::{refine_rig_pose_lm, LMRefineParams, RigObservation};
+/// use kornia_3d::pose::Pose3d;
+/// use kornia_algebra::{Mat3F64, Vec3F64};
+///
+/// let camera = PinholeCamera {
+///     fx: 450.0, fy: 450.0, cx: 320.0, cy: 240.0, k1: 0.0, k2: 0.0, p1: 0.0, p2: 0.0,
+/// };
+/// // A second camera 20 cm to the right of the primary, same orientation.
+/// let right_from_primary = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-0.2, 0.0, 0.0));
+/// let points = [
+///     Vec3F64::new(-0.5, -0.4, 2.0),
+///     Vec3F64::new(0.6, -0.3, 2.5),
+///     Vec3F64::new(0.1, 0.5, 3.0),
+///     Vec3F64::new(-0.3, 0.2, 1.5),
+/// ];
+/// // The rig's primary camera sits at the world origin.
+/// let mut observations = Vec::new();
+/// for p in &points {
+///     for extrinsic in [None, Some(&right_from_primary)] {
+///         let pc = extrinsic.map_or(*p, |e| e.transform_point(p));
+///         observations.push(RigObservation {
+///             point_world: *p,
+///             pixel: [450.0 * pc.x / pc.z + 320.0, 450.0 * pc.y / pc.z + 240.0],
+///             camera: &camera,
+///             camera_from_primary: extrinsic,
+///         });
+///     }
+/// }
+/// let start = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.05, -0.02, 0.1));
+/// let result = refine_rig_pose_lm(&observations, &start, &LMRefineParams::default(), false)?;
+/// assert!(result.pose.translation.length() < 1e-6);
+/// # Ok::<(), kornia_3d::pnp::PnPError>(())
+/// ```
+pub fn refine_rig_pose_lm(
+    observations: &[RigObservation<'_>],
+    initial: &Pose3d,
+    params: &LMRefineParams,
+    monotone: bool,
+) -> Result<RigRefineResult, PnPError> {
+    if observations.len() < 3 {
+        return Err(PnPError::InsufficientCorrespondences {
+            required: 3,
+            actual: observations.len(),
+        });
+    }
+    let finite3 = |v: Vec3F64| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    let pose_is_finite = |p: &Pose3d| p.rotation.is_finite() && finite3(p.translation);
+    for (i, o) in observations.iter().enumerate() {
+        let c = o.camera;
+        let ok = finite3(o.point_world)
+            && o.pixel.iter().all(|v| v.is_finite())
+            && [c.fx, c.fy, c.cx, c.cy].iter().all(|v| v.is_finite())
+            && o.camera_from_primary.is_none_or(pose_is_finite);
+        if !ok {
+            return Err(PnPError::InvalidInput(format!(
+                "observation {i} is not finite"
+            )));
+        }
+    }
+    if !pose_is_finite(initial) {
+        return Err(PnPError::InvalidInput(
+            "the initial pose is not finite".to_string(),
+        ));
+    }
+    let kernel = kernel_from_params(params).ok_or_else(|| {
+        PnPError::SvdFailed("robust kernel not supported by the analytic refine".to_string())
+    })?;
+    let problem = Problem {
+        obs: observations,
+        kernel,
+    };
+    let rotation =
+        SO3F64::from_quaternion(SO3F64::from_matrix(&initial.rotation).q.normalize()).matrix();
+    let start = Pose {
+        r: rotation,
+        t: initial.translation,
+    };
+    let (pose, num_iterations, converged) = problem.solve(start, params, monotone)?;
+    if !problem.in_front(&pose) {
+        return Err(PnPError::CheiralityCheckFailed);
+    }
+    Ok(RigRefineResult {
+        pose: Pose3d::new(pose.r, pose.t),
+        num_iterations,
+        converged,
     })
 }
 
@@ -549,12 +798,14 @@ mod tests {
         let point = [Vec3AF32::new(0.4, -0.3, 2.0)];
         let pixel = [Vec2F32::new(100.0, 80.0)];
         let problem = Problem {
-            points: &point,
-            pixels: &pixel,
-            fx: 450.0,
-            fy: 440.0,
-            cx: 376.0,
-            cy: 240.0,
+            obs: &Mono {
+                points: &point,
+                pixels: &pixel,
+                fx: 450.0,
+                fy: 440.0,
+                cx: 376.0,
+                cy: 240.0,
+            },
             kernel: (RobustKernelKind::Identity, 0.0),
         };
         let residual = |pose: &Pose| {
@@ -925,12 +1176,14 @@ mod tests {
         let points = [Vec3AF32::new(0.0, 0.0, -16_777_215.0); 3];
         let pixels = [Vec2F32::new(376.0, 240.0); 3];
         let problem = Problem {
-            points: &points,
-            pixels: &pixels,
-            fx: 450.0,
-            fy: 450.0,
-            cx: 376.0,
-            cy: 240.0,
+            obs: &Mono {
+                points: &points,
+                pixels: &pixels,
+                fx: 450.0,
+                fy: 450.0,
+                cx: 376.0,
+                cy: 240.0,
+            },
             kernel: (RobustKernelKind::Identity, 0.0),
         };
         let pose = Pose {
@@ -984,12 +1237,14 @@ mod tests {
 
     fn cost_at(world: &[Vec3AF32], image: &[Vec2F32], k: &Mat3AF32, pose: &Pose) -> f64 {
         let problem = Problem {
-            points: world,
-            pixels: image,
-            fx: k.x_axis().x as f64,
-            fy: k.y_axis().y as f64,
-            cx: k.z_axis().x as f64,
-            cy: k.z_axis().y as f64,
+            obs: &Mono {
+                points: world,
+                pixels: image,
+                fx: k.x_axis().x as f64,
+                fy: k.y_axis().y as f64,
+                cx: k.z_axis().x as f64,
+                cy: k.z_axis().y as f64,
+            },
             kernel: kernel_from_params(&params()).unwrap(),
         };
         problem.cost(pose).unwrap()
@@ -1081,5 +1336,218 @@ mod tests {
                 [0x3d4cf2f1, 0xbca9563d, 0x3dc9cda7],
             )
         );
+    }
+
+    fn rig_camera() -> PinholeCamera {
+        PinholeCamera {
+            fx: 240.0,
+            fy: 240.0,
+            cx: 320.0,
+            cy: 240.0,
+            k1: 0.0,
+            k2: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        }
+    }
+
+    fn yaw(deg: f64) -> Mat3F64 {
+        SO3F64::exp(Vec3F64::new(0.0, deg.to_radians(), 0.0)).matrix()
+    }
+
+    /// One camera and no extrinsic: the rig solve is the mono solve, so the
+    /// rig pose rounded to `f32` is the mono result bit for bit.
+    #[test]
+    fn one_camera_rig_equals_the_mono_refine() {
+        let camera = PinholeCamera {
+            fx: 450.0,
+            fy: 440.0,
+            cx: 376.0,
+            cy: 240.0,
+            k1: 0.0,
+            k2: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        };
+        let k = Mat3AF32::from_cols(
+            Vec3AF32::new(450.0, 0.0, 0.0),
+            Vec3AF32::new(0.0, 440.0, 0.0),
+            Vec3AF32::new(376.0, 240.0, 1.0),
+        );
+        let truth = Pose3d::new(yaw(3.0), Vec3F64::new(0.05, -0.02, 0.1));
+        let (mut world, mut image) = (Vec::new(), Vec::new());
+        for i in 0..60 {
+            let p = Vec3AF32::new(
+                ((i * 37) % 17) as f32 * 0.1 - 0.8,
+                ((i * 11) % 13) as f32 * 0.08 - 0.5,
+                2.0 + ((i * 7) % 5) as f32 * 0.3,
+            );
+            let pc = truth.transform_point(&Vec3F64::from(p));
+            let outlier = if i % 5 == 0 { 9.0 } else { 0.0 };
+            world.push(p);
+            image.push(Vec2F32::new(
+                (450.0 * pc.x / pc.z + 376.0 + outlier) as f32,
+                (440.0 * pc.y / pc.z + 240.0) as f32,
+            ));
+        }
+        let observations: Vec<RigObservation> = world
+            .iter()
+            .zip(&image)
+            .map(|(p, uv)| RigObservation {
+                point_world: Vec3F64::from(*p),
+                pixel: [f64::from(uv.x), f64::from(uv.y)],
+                camera: &camera,
+                camera_from_primary: None,
+            })
+            .collect();
+        let params = params();
+        let start = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::ZERO);
+        for monotone in [false, true] {
+            let mono = refine_pose_lm_analytic(
+                &world,
+                &image,
+                &k,
+                &Mat3AF32::IDENTITY,
+                &Vec3AF32::ZERO,
+                &params,
+                monotone,
+            )
+            .unwrap();
+            let rig = refine_rig_pose_lm(&observations, &start, &params, monotone).unwrap();
+            assert_eq!(rig.pose.rotation.as_mat3af32(), mono.rotation);
+            assert_eq!(rig.pose.translation.as_vec3af32(), mono.translation);
+            assert_eq!(Some(rig.num_iterations), mono.num_iterations);
+            assert_eq!(Some(rig.converged), mono.converged);
+        }
+    }
+
+    /// Ported from kornia-slam's `recovers_the_rig_pose_from_both_cameras`: a
+    /// second camera looking 70 degrees to the side, 11 cm from the primary.
+    #[test]
+    fn recovers_the_rig_pose_from_both_cameras() {
+        let camera = rig_camera();
+        let camera1_from_primary = Pose3d::new(yaw(70.0), Vec3F64::new(0.11, 0.0, 0.0)).inverse();
+        let truth = Pose3d::new(yaw(5.0), Vec3F64::new(0.2, -0.1, 0.3));
+        let mut points = Vec::new();
+        for i in 0..40 {
+            let (x, y) = ((i % 8) as f64 * 0.5 - 2.0, (i / 8) as f64 * 0.4 - 1.0);
+            points.push((Vec3F64::new(x, y, 5.0 + (i % 3) as f64), None));
+            points.push((
+                Vec3F64::new(6.0 + (i % 3) as f64, y, x),
+                Some(&camera1_from_primary),
+            ));
+        }
+        let observations: Vec<RigObservation> = points
+            .iter()
+            .filter_map(|(p_primary, extrinsic)| {
+                let pc = extrinsic.map_or(*p_primary, |e| e.transform_point(p_primary));
+                let (u, v) = (240.0 * pc.x / pc.z + 320.0, 240.0 * pc.y / pc.z + 240.0);
+                (pc.z > 0.1 && (0.0..640.0).contains(&u) && (0.0..480.0).contains(&v)).then(|| {
+                    RigObservation {
+                        point_world: truth.inverse().transform_point(p_primary),
+                        pixel: [u, v],
+                        camera: &camera,
+                        camera_from_primary: *extrinsic,
+                    }
+                })
+            })
+            .collect();
+        assert!(observations.iter().any(|o| o.camera_from_primary.is_some()));
+        assert!(observations.iter().any(|o| o.camera_from_primary.is_none()));
+        let start = Pose3d::new(yaw(8.0), Vec3F64::new(0.25, -0.05, 0.2));
+        let result =
+            refine_rig_pose_lm(&observations, &start, &LMRefineParams::default(), true).unwrap();
+        assert!(result.converged);
+        assert!((result.pose.translation - truth.translation).length() < 1e-6);
+        let dr = SO3F64::from_matrix(&(result.pose.rotation * truth.rotation.transpose())).log();
+        assert!(dr.length() < 1e-8);
+    }
+
+    /// The extrinsic Jacobian `R_CP · R` agrees with central differences of
+    /// the residual through the extrinsic.
+    #[test]
+    fn the_rig_jacobian_matches_central_differences() {
+        let camera = rig_camera();
+        let extrinsic = Pose3d::new(yaw(40.0), Vec3F64::new(-0.1, 0.02, 0.05));
+        let obs = [RigObservation {
+            point_world: Vec3F64::new(0.4, -0.3, 3.0),
+            pixel: [300.0, 250.0],
+            camera: &camera,
+            camera_from_primary: Some(&extrinsic),
+        }];
+        let problem = Problem {
+            obs: &obs[..],
+            kernel: (RobustKernelKind::Identity, 0.0),
+        };
+        let pose = Pose {
+            r: rotation([0.1, -0.2, 0.05]),
+            t: Vec3F64::new(0.1, 0.0, 0.2),
+        };
+        let residual = |pose: &Pose| {
+            let pc = extrinsic.transform_point(&pose.transform(obs[0].point_world));
+            [
+                240.0 * pc.x / pc.z + 320.0 - 300.0,
+                240.0 * pc.y / pc.z + 240.0 - 250.0,
+            ]
+        };
+        let r0 = residual(&pose);
+        let (_, g) = problem.normal_equations(&pose);
+        for k in 0..6 {
+            let mut d = Vec6F64::zeros();
+            d[k] = 1e-6;
+            let plus = residual(&pose.right_update(&d));
+            d[k] = -1e-6;
+            let minus = residual(&pose.right_update(&d));
+            let gk = ((plus[0] - minus[0]) * r0[0] + (plus[1] - minus[1]) * r0[1]) / 2e-6;
+            assert!(
+                (gk - g[k]).abs() < 1e-3 * (1.0 + gk.abs()),
+                "g[{k}] {} vs {gk}",
+                g[k]
+            );
+        }
+    }
+
+    #[test]
+    fn rig_input_errors() {
+        let camera = rig_camera();
+        let good = RigObservation {
+            point_world: Vec3F64::new(0.0, 0.0, 4.0),
+            pixel: [320.0, 240.0],
+            camera: &camera,
+            camera_from_primary: None,
+        };
+        let params = LMRefineParams::default();
+        let id = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::ZERO);
+        assert!(matches!(
+            refine_rig_pose_lm(&[good, good], &id, &params, false),
+            Err(PnPError::InsufficientCorrespondences { actual: 2, .. })
+        ));
+        let mut nan = good;
+        nan.pixel[1] = f64::NAN;
+        assert!(matches!(
+            refine_rig_pose_lm(&[good, good, nan], &id, &params, false),
+            Err(PnPError::InvalidInput(m)) if m == "observation 2 is not finite"
+        ));
+        let bad_extrinsic = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(f64::INFINITY, 0.0, 0.0));
+        let mut ext = good;
+        ext.camera_from_primary = Some(&bad_extrinsic);
+        assert!(matches!(
+            refine_rig_pose_lm(&[ext, good, good], &id, &params, false),
+            Err(PnPError::InvalidInput(m)) if m == "observation 0 is not finite"
+        ));
+        let behind = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.0, 0.0, -10.0));
+        assert!(matches!(
+            refine_rig_pose_lm(&[good, good, good], &behind, &params, false),
+            Err(PnPError::CheiralityCheckFailed)
+        ));
+        let tukey = LMRefineParams {
+            robust: RobustKernelKind::Tukey,
+            robust_scale_sq: 4.0,
+            ..LMRefineParams::default()
+        };
+        assert!(matches!(
+            refine_rig_pose_lm(&[good, good, good], &id, &tukey, false),
+            Err(PnPError::SvdFailed(_))
+        ));
     }
 }
