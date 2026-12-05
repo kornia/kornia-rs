@@ -19,6 +19,9 @@ pub mod depth;
 /// I/O utilities for reading and writing 3D data.
 pub mod io;
 
+/// LiDAR scan types, motion compensation (deskew), multi-sensor merge, and 2D laser scan conversion.
+pub mod lidar;
+
 /// Linear algebra utilities.
 pub mod linalg;
 

@@ -1,0 +1,1 @@
+Added `kornia_3d::lidar` with `Scan` (3D points with per-point capture times and optional intensities), parallel `Scan::deskew` and `constant_velocity` SE(3) motion compensation, `Scan::transformed` / `Scan::merge` for multi-LiDAR fusion, and `LaserScan` conversion to `Scan` at `z = 0`.
