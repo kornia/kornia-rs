@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "std"), no_std)]
 #![deny(missing_docs)]
 #![doc = env!("CARGO_PKG_DESCRIPTION")]
 //!
@@ -134,6 +135,16 @@
 //! - [`Tensor3`]: Three-dimensional tensor
 //! - [`Tensor4`]: Four-dimensional tensor
 //! - [`CpuTensor2`]: Two-dimensional tensor backed by CPU memory
+//!
+//! # Features
+//!
+//! - `std` (default): the standard library. Without it the crate builds with
+//!   `core` + `alloc` only (for example `thumbv7em-none-eabihf`); the optional
+//!   `cuda`, `dlpack`, `serde` and `bincode` features turn `std` back on.
+//! - `rayon` (default, implies `std`): data-parallel loops on the rayon pool.
+//!   Without it they run on the calling thread and return the same values.
+
+extern crate alloc;
 
 /// Allocator module containing memory management utilities.
 ///

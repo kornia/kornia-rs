@@ -1,4 +1,5 @@
-use std::{alloc::Layout, marker::PhantomData, ptr::NonNull};
+use alloc::{boxed::Box, vec::Vec};
+use core::{alloc::Layout, marker::PhantomData, ptr::NonNull};
 
 use crate::allocator::AllocHandle;
 use crate::resource::{ForeignResource, HostResource, MemoryResource};
@@ -109,7 +110,7 @@ impl<T> TensorStorage<T> {
         // SAFETY: `ptr` is non-null, aligned and valid for `len` bytes of host-accessible
         // memory (storage invariant, domain checked above); `num_elements()` elements
         // of `T` fit in those bytes.
-        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.num_elements()) }
+        unsafe { core::slice::from_raw_parts(self.as_ptr(), self.num_elements()) }
     }
 
     /// Returns the storage data as a mutable slice.
@@ -134,13 +135,13 @@ impl<T> TensorStorage<T> {
         // SAFETY: `ptr` is non-null, aligned and valid for `len` bytes of writable,
         // host-accessible memory (storage invariant, domain/readonly checked above);
         // `&mut self` guarantees exclusive access.
-        unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr(), n) }
+        unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr(), n) }
     }
 
     /// Returns the number of bytes in this storage.
     ///
     /// Note: This returns the size in bytes, not the number of elements.
-    /// To get the number of elements, divide by `std::mem::size_of::<T>()`.
+    /// To get the number of elements, divide by `core::mem::size_of::<T>()`.
     #[inline]
     pub fn len(&self) -> usize {
         self.len
@@ -156,7 +157,7 @@ impl<T> TensorStorage<T> {
     /// The number of elements.
     #[inline]
     pub fn num_elements(&self) -> usize {
-        self.len.checked_div(std::mem::size_of::<T>()).unwrap_or(0)
+        self.len.checked_div(core::mem::size_of::<T>()).unwrap_or(0)
     }
 
     /// Returns true if the storage has a length of 0.
@@ -174,12 +175,12 @@ impl<T> TensorStorage<T> {
     ///
     /// # Errors
     ///
-    /// Returns a [`std::alloc::LayoutError`] if the byte length rounded up to the
+    /// Returns a [`core::alloc::LayoutError`] if the byte length rounded up to the
     /// alignment of `T` overflows `isize::MAX` (possible only for a foreign resource
     /// reporting a bogus length).
     #[inline]
-    pub fn layout(&self) -> Result<Layout, std::alloc::LayoutError> {
-        Layout::from_size_align(self.owner.len_bytes(), std::mem::align_of::<T>())
+    pub fn layout(&self) -> Result<Layout, core::alloc::LayoutError> {
+        Layout::from_size_align(self.owner.len_bytes(), core::mem::align_of::<T>())
     }
 
     /// Returns a reference to the allocator handle used by this storage.
@@ -203,12 +204,12 @@ impl<T> TensorStorage<T> {
         // SAFETY: Vec::as_ptr is non-null for non-zero-capacity vecs; for cap == 0
         // the pointer is dangling but len == 0 so we never dereference it.
         let ptr = unsafe { NonNull::new_unchecked(value.as_ptr() as *mut T) };
-        let len = value.len() * std::mem::size_of::<T>();
+        let len = value.len() * core::mem::size_of::<T>();
         // Layout::array::<T>(cap) matches what Vec's RawVec uses.
         let capacity = value.capacity();
         let layout = unsafe { Layout::array::<T>(capacity).unwrap_unchecked() };
         // Prevent Vec from freeing the memory when it goes out of scope.
-        std::mem::forget(value);
+        core::mem::forget(value);
 
         // Build a HostResource that owns this allocation and will free it on drop.
         // SAFETY: ptr came from the global allocator via Vec with this exact layout.
@@ -282,7 +283,7 @@ impl<T> TensorStorage<T> {
     /// - `layout` must exactly match the layout used when `data` was allocated via the
     ///   global allocator.
     /// - Ownership is transferred; `HostResource::Drop` will call
-    ///   `std::alloc::dealloc(data, layout)` on drop.
+    ///   `alloc::alloc::dealloc(data, layout)` on drop.
     pub unsafe fn from_raw_host(
         data: *mut T,
         len_bytes: usize,
@@ -343,7 +344,7 @@ impl<T> TensorStorage<T> {
         len_bytes: usize,
         alloc: AllocHandle,
         domain: MemoryDomain,
-        keepalive: std::sync::Arc<dyn core::any::Any + Send + Sync>,
+        keepalive: alloc::sync::Arc<dyn core::any::Any + Send + Sync>,
     ) -> Self {
         unsafe { Self::make_borrowed(data, len_bytes, alloc, domain, keepalive, false) }
     }
@@ -378,7 +379,7 @@ impl<T> TensorStorage<T> {
         len_bytes: usize,
         alloc: AllocHandle,
         domain: MemoryDomain,
-        keepalive: std::sync::Arc<dyn core::any::Any + Send + Sync>,
+        keepalive: alloc::sync::Arc<dyn core::any::Any + Send + Sync>,
     ) -> Self {
         unsafe { Self::make_borrowed(data, len_bytes, alloc, domain, keepalive, true) }
     }
@@ -388,7 +389,7 @@ impl<T> TensorStorage<T> {
         len_bytes: usize,
         alloc: AllocHandle,
         domain: MemoryDomain,
-        keepalive: std::sync::Arc<dyn core::any::Any + Send + Sync>,
+        keepalive: alloc::sync::Arc<dyn core::any::Any + Send + Sync>,
         readonly: bool,
     ) -> Self {
         unsafe {
@@ -434,11 +435,11 @@ impl<T> TensorStorage<T> {
         // allocate-path with an over-aligned layout could trip this.
         assert_eq!(
             host.layout().align(),
-            std::mem::align_of::<T>(),
+            core::mem::align_of::<T>(),
             "into_vec: backing allocation alignment ({}) != align_of::<T>() ({}); \
              over-aligned storage is not Vec-reconstructable without a copy",
             host.layout().align(),
-            std::mem::align_of::<T>(),
+            core::mem::align_of::<T>(),
         );
 
         let vec_len = self.num_elements();
@@ -448,7 +449,7 @@ impl<T> TensorStorage<T> {
         // We take the `owner` out manually so we can call `HostResource::into_raw_parts`
         // (which suppresses the HostResource destructor and transfers allocation ownership
         // to the Vec we are about to build).
-        let this = std::mem::ManuallyDrop::new(self);
+        let this = core::mem::ManuallyDrop::new(self);
 
         // SAFETY: We verified above that `owner` is a `Box<HostResource>`.
         // `Box::into_raw` gives us the raw fat pointer; we then convert the data pointer
@@ -457,9 +458,9 @@ impl<T> TensorStorage<T> {
         // same memory representation for the concrete type.
         let vec_capacity = unsafe {
             // Read the Box and alloc out of the ManuallyDrop (does NOT run their Drop).
-            let owner_box: Box<dyn MemoryResource> = std::ptr::read(&this.owner);
+            let owner_box: Box<dyn MemoryResource> = core::ptr::read(&this.owner);
             // Drop the allocator handle (Arc).
-            drop(std::ptr::read(&this.alloc));
+            drop(core::ptr::read(&this.alloc));
             // Convert the Box<dyn MemoryResource> into a raw fat pointer.
             let raw: *mut dyn MemoryResource = Box::into_raw(owner_box);
             // Cast the data portion to *mut HostResource (safe: we asserted the type above).
@@ -476,7 +477,7 @@ impl<T> TensorStorage<T> {
             // valid empty Vec.
             layout
                 .size()
-                .checked_div(std::mem::size_of::<T>())
+                .checked_div(core::mem::size_of::<T>())
                 .unwrap_or(0)
         };
 
@@ -522,11 +523,11 @@ mod tests {
     use crate::allocator::{host_alloc, TensorAllocatorError};
     use crate::resource::{ForeignResource, HostResource, MemoryDomain, MemoryResource};
     use crate::TensorAllocator;
-    use std::alloc::Layout;
-    use std::marker::PhantomData;
-    use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use core::alloc::Layout;
+    use core::marker::PhantomData;
+    use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use alloc::sync::Arc;
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -550,10 +551,10 @@ mod tests {
             fn domain(&self) -> MemoryDomain {
                 MemoryDomain::Device { id: 0 }
             }
-            fn as_any(&self) -> &dyn std::any::Any {
+            fn as_any(&self) -> &dyn core::any::Any {
                 self
             }
-            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
                 self
             }
         }
@@ -579,7 +580,7 @@ mod tests {
     fn test_from_raw_parts_null_panics_before_nonnull() {
         // Regression (F8): `NonNull::new_unchecked(null)` was formed before the null check.
         // SAFETY: the call must fail on the null check before anything is dereferenced.
-        let _ = unsafe { TensorStorage::<u8>::from_raw_parts(std::ptr::null(), 0, host_alloc()) };
+        let _ = unsafe { TensorStorage::<u8>::from_raw_parts(core::ptr::null(), 0, host_alloc()) };
     }
 
     #[test]
@@ -612,7 +613,7 @@ mod tests {
 
         let buffer = TensorStorage {
             alloc: host_alloc(),
-            len: size * std::mem::size_of::<u8>(),
+            len: size * core::mem::size_of::<u8>(),
             owner,
             ptr,
             _marker: PhantomData,
@@ -622,7 +623,7 @@ mod tests {
         assert!(!ptr_raw.is_null());
         assert_eq!(buffer.len(), size);
         assert!(!buffer.is_empty());
-        assert_eq!(buffer.len(), size * std::mem::size_of::<u8>());
+        assert_eq!(buffer.len(), size * core::mem::size_of::<u8>());
 
         Ok(())
     }
@@ -635,7 +636,7 @@ mod tests {
 
         // check alignment
         let ptr_raw = r.as_ptr() as usize;
-        let alignment = std::mem::align_of::<u8>();
+        let alignment = core::mem::align_of::<u8>();
         assert_eq!(ptr_raw % alignment, 0);
 
         Ok(())
@@ -647,8 +648,8 @@ mod tests {
         // Manually allocate a 64-byte-aligned buffer; align_of::<f32>() is 4.
         // into_vec must refuse: handing a 64-byte-aligned allocation to Vec would cause
         // it to dealloc with align_of::<f32>()==4 — a mismatched layout (undefined behaviour).
-        let layout = Layout::from_size_align(4 * std::mem::size_of::<f32>(), 64).unwrap();
-        let raw_ptr = unsafe { std::alloc::alloc(layout) } as *mut f32;
+        let layout = Layout::from_size_align(4 * core::mem::size_of::<f32>(), 64).unwrap();
+        let raw_ptr = unsafe { alloc::alloc::alloc(layout) } as *mut f32;
         assert!(!raw_ptr.is_null(), "allocation failed");
         // SAFETY: raw_ptr is non-null, valid for len_bytes, allocated with `layout` above.
         // from_raw_host takes ownership and will store the 64-byte-aligned layout in
@@ -722,7 +723,7 @@ mod tests {
             assert_eq!(allocator.bytes_allocated.load(Ordering::SeqCst), 0);
 
             assert_eq!(result_vec.capacity(), vec_capacity);
-            assert!(std::ptr::eq(result_vec.as_ptr(), vec_ptr));
+            assert!(core::ptr::eq(result_vec.as_ptr(), vec_ptr));
         }
         assert_eq!(allocator.bytes_allocated.load(Ordering::SeqCst), 0);
 
@@ -739,11 +740,11 @@ mod tests {
 
         // check NO copy
         let buffer_ptr = buffer.as_ptr();
-        assert!(std::ptr::eq(buffer_ptr, vec_ptr));
+        assert!(core::ptr::eq(buffer_ptr, vec_ptr));
 
         // check alignment
         let buffer_ptr_usize = buffer.as_ptr() as usize;
-        let alignment = std::mem::align_of::<i32>();
+        let alignment = core::mem::align_of::<i32>();
         assert_eq!(buffer_ptr_usize % alignment, 0);
 
         // check accessors
@@ -784,7 +785,7 @@ mod tests {
 
         // check NO copy
         let buffer_ptr = buffer.as_ptr();
-        assert!(std::ptr::eq(buffer_ptr, vec_ptr));
+        assert!(core::ptr::eq(buffer_ptr, vec_ptr));
 
         // check accessors
         let data = buffer.as_slice();
@@ -805,7 +806,7 @@ mod tests {
         let result_vec = buffer.into_vec();
 
         assert_eq!(result_vec.capacity(), vec_cap);
-        assert!(std::ptr::eq(result_vec.as_ptr(), vec_ptr));
+        assert!(core::ptr::eq(result_vec.as_ptr(), vec_ptr));
 
         Ok(())
     }
@@ -916,7 +917,7 @@ mod tests {
     /// as the owner directly.
     #[test]
     fn owned_host_no_double_free_no_leak() {
-        use std::alloc::Layout;
+        use core::alloc::Layout;
 
         /// Counting MemoryResource wrapper: increments counter on alloc, decrements on drop.
         struct CountingResource {
@@ -933,10 +934,10 @@ mod tests {
             fn domain(&self) -> MemoryDomain {
                 MemoryDomain::Host
             }
-            fn as_any(&self) -> &dyn std::any::Any {
+            fn as_any(&self) -> &dyn core::any::Any {
                 self
             }
-            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
                 self
             }
         }
@@ -988,7 +989,7 @@ mod tests {
         let recovered = storage.into_vec();
 
         // Same pointer, same capacity (no copy, no realloc)
-        assert!(std::ptr::eq(recovered.as_ptr(), original_ptr));
+        assert!(core::ptr::eq(recovered.as_ptr(), original_ptr));
         assert_eq!(recovered.capacity(), original_cap);
         assert_eq!(recovered, vec![1u32, 2, 3, 4, 5, 6, 7, 8]);
         // `recovered` drops here — Vec frees the memory exactly once.

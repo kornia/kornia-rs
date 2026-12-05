@@ -25,6 +25,7 @@
 //! - [`MemoryDomain::Device`] → NVRTC GPU kernels (requires `cuda` feature;
 //!   returns [`OpsError::CudaNotEnabled`] otherwise).
 
+use alloc::{format, string::String};
 use crate::{
     resource::MemoryDomain,
     tensor::{Tensor, TensorError},
@@ -1001,7 +1002,7 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     mod cuda_parity {
-        use std::sync::Arc;
+        use alloc::sync::Arc;
 
         use cudarc::driver::CudaContext;
 
@@ -1018,7 +1019,7 @@ mod tests {
 
         fn zeros_dev(
             n: usize,
-            stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+            stream: &alloc::sync::Arc<cudarc::driver::CudaStream>,
         ) -> Tensor<f32, 1> {
             zeros_cuda::<f32, 1>([n], stream).unwrap()
         }
