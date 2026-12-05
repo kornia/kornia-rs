@@ -131,9 +131,12 @@ fn test_integral_image_f32_channels() {
         .unwrap();
         let mut dst = Image::<f32, C>::from_size_val(src.size(), 0.0).unwrap();
         crate::filter::integral_image_f32(&src, &mut dst).unwrap();
-        let want = integral_u64(&data, w, h, C);
-        let got: Vec<u64> = dst.as_slice().iter().map(|&v| v as u64).collect();
-        assert_eq!(got, want, "{w}x{h}x{C}");
+        // The sums stay below 2^24, so each is exact in f32.
+        let want: Vec<f32> = integral_u64(&data, w, h, C)
+            .iter()
+            .map(|&v| v as f32)
+            .collect();
+        assert_eq!(dst.as_slice(), want.as_slice(), "{w}x{h}x{C}");
     }
     check::<1>(37, 23);
     check::<3>(37, 23);
