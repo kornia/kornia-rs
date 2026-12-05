@@ -1,8 +1,8 @@
 //! Point-to-point ICP of a scan against a [`VoxelPointMap`], with the
 //! adaptive correspondence threshold of KISS-ICP (Vizzo et al., RA-L 2023).
 
+use crate::parallel::prelude::*;
 use kornia_algebra::{Mat6F64, SMatF64, SVecF64, Vec3F64, Vec6F64, SE3F64};
-use rayon::prelude::*;
 
 use crate::voxel::VoxelPointMap;
 
@@ -363,7 +363,7 @@ mod tests {
             );
             // Bit-identical whatever the thread count.
             let on = |n: usize| {
-                rayon::ThreadPoolBuilder::new()
+                crate::parallel::ThreadPoolBuilder::new()
                     .num_threads(n)
                     .build()
                     .unwrap()
@@ -595,5 +595,22 @@ mod tests {
             .all(|v| v.is_finite()));
         // The offset along the normal is observed and recovered.
         assert!((res.pose.t.z - 0.05).abs() < 1e-3, "{:?}", res.pose.t);
+    }
+
+    /// No correspondence within the gate: the solve fails before any step,
+    /// so the pose is `initial` and zero steps are reported.
+    #[test]
+    fn no_correspondences_takes_no_step() {
+        let map = scene();
+        let far: Vec<[f64; 3]> = map
+            .points()
+            .iter()
+            .map(|p| [p[0] + 100.0, p[1], p[2]])
+            .collect();
+        let start = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(0.0, 0.0, 0.0));
+        let res = align_to_map(&far, &map, &start, 1.0, 0.3, &MapIcpParams::default());
+        assert_eq!(res.iterations, 0);
+        assert_eq!(res.num_correspondences, 0);
+        assert_eq!(res.pose.t.to_array(), [0.0; 3]);
     }
 }
