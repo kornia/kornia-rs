@@ -821,12 +821,22 @@ fn hessenberg_reduce_10(a: &mut [[f64; 10]; 10]) {
 /// parameters blow up — coefficient magnitudes can span 10³² in that regime,
 /// but the matrix itself stays moderately conditioned.
 fn eigenvalues_10(a: &[[f64; 10]; 10]) -> [(f64, f64); 10] {
+    eigenvalues_10_with_limit(a, HQR_MAX_ITERATIONS)
+}
+
+/// EISPACK's limit on the total number of `hqr` double-shift steps, `30·n`.
+const HQR_MAX_ITERATIONS: usize = 30 * 10;
+
+/// [`eigenvalues_10`] with the `hqr` iteration limit as an argument, so that
+/// tests can force the Schur fallback.
+#[inline(always)]
+fn eigenvalues_10_with_limit(a: &[[f64; 10]; 10], hqr_max_iterations: usize) -> [(f64, f64); 10] {
     if a.iter().flatten().any(|v| !v.is_finite()) {
         return [(f64::NAN, f64::NAN); 10];
     }
     let mut h = *a;
     hessenberg_reduce_10(&mut h);
-    hqr_10(&mut h).unwrap_or_else(|| eigenvalues_10_schur(a))
+    hqr_10(&mut h, hqr_max_iterations).unwrap_or_else(|| eigenvalues_10_schur(a))
 }
 
 /// Eigenvalues of `a` from nalgebra's real Schur decomposition, the fallback
@@ -860,14 +870,19 @@ fn dsign(a: f64, b: f64) -> f64 {
 /// translation of the Algol procedure of Martin, Peters and Wilkinson, Num.
 /// Math. 14, 219–231, 1970).
 ///
+/// netlib's EISPACK carries no licence text. The same routine, with the same
+/// statements, ships in the SLATEC library (netlib `slatec/lin/hqr.f`), whose
+/// guide declares the library public domain.
+///
 /// The port keeps EISPACK's statements and order, with indices from zero and
 /// `goto`s as loops. Departures: there is no balancing (`low = 1`, `igh = n`,
 /// as for a matrix that `balanc` did not touch), and the eigenvalues are
 /// returned bottom-up, in the order the iteration isolates them, rather than
 /// indexed by position, so a complex conjugate pair lists the negative
-/// imaginary part first (EISPACK's order, reversed). As in EISPACK, the
-/// iteration stops after `30·n` double-shift steps in total, returning `None`.
-fn hqr_10(h: &mut [[f64; 10]; 10]) -> Option<[(f64, f64); 10]> {
+/// imaginary part first (EISPACK's order, reversed). The iteration stops after
+/// `max_iterations` double-shift steps in total (EISPACK's `30·n` is
+/// [`HQR_MAX_ITERATIONS`]), returning `None`.
+fn hqr_10(h: &mut [[f64; 10]; 10], max_iterations: usize) -> Option<[(f64, f64); 10]> {
     const N: usize = 10;
     let mut wr = [0.0f64; N];
     let mut wi = [0.0f64; N];
@@ -880,7 +895,7 @@ fn hqr_10(h: &mut [[f64; 10]; 10]) -> Option<[(f64, f64); 10]> {
     // `en` is the last row of the active block (label 60); it counts below zero.
     let mut en = N as isize - 1;
     let mut t = 0.0f64;
-    let mut itn = 30 * N;
+    let mut itn = max_iterations;
     while en >= 0 {
         let e = en as usize;
         let mut its = 0usize;
@@ -938,7 +953,7 @@ fn hqr_10(h: &mut [[f64; 10]; 10]) -> Option<[(f64, f64); 10]> {
                 break;
             }
             if itn == 0 {
-                // Label 1000: all eigenvalues have not converged after 30·n iterations.
+                // Label 1000: all eigenvalues have not converged within the limit.
                 return None;
             }
             let enm2 = na - 1;
@@ -1693,6 +1708,35 @@ mod tests {
                 "{g:?} vs {w:?}"
             );
         }
+    }
+
+    /// When `hqr` exhausts its iteration limit, `eigenvalues_10` returns the
+    /// Schur fallback's eigenvalues. A limit of zero forces it: the companion
+    /// matrix has no zero subdiagonal, so `hqr` needs at least one step.
+    #[test]
+    fn test_eigenvalues_10_falls_back_to_schur_when_hqr_does_not_converge() {
+        let a = companion(&[
+            (-3.0, 0.0),
+            (-1.5, 0.0),
+            (0.25, 0.0),
+            (1.0, 0.0),
+            (2.75, 0.0),
+            (0.5, 1.2),
+            (0.5, -1.2),
+            (-2.0, 0.3),
+            (-2.0, -0.3),
+            (4.0, 0.0),
+        ]);
+        let mut h = a;
+        hessenberg_reduce_10(&mut h);
+        assert!(hqr_10(&mut h, 0).is_none());
+        let got = eigenvalues_10_with_limit(&a, 0);
+        let want = eigenvalues_10_schur(&a);
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(g.0.to_bits(), w.0.to_bits(), "{got:?} vs {want:?}");
+            assert_eq!(g.1.to_bits(), w.1.to_bits(), "{got:?} vs {want:?}");
+        }
+        assert!(got.iter().all(|(re, im)| re.is_finite() && im.is_finite()));
     }
 
     /// A non-finite action matrix yields no real eigenvalue and terminates.
