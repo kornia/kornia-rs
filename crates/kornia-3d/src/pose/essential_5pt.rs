@@ -95,6 +95,7 @@ use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 /// `dst[k] += src[k]` for k in 0..20. NEON-vectorized: 10 `vaddq_f64` on
 /// aarch64, tight scalar loop elsewhere. Small (80-byte) rows so alignment
 /// and prefetching don't matter.
+#[cfg(test)]
 #[inline(always)]
 fn row20_add_assign(dst: &mut [f64; 20], src: &[f64; 20]) {
     #[cfg(target_arch = "aarch64")]
@@ -126,6 +127,7 @@ fn row20_add_assign(dst: &mut [f64; 20], src: &[f64; 20]) {
 }
 
 /// `dst[k] -= src[k]` for k in 0..20 (NEON-vectorized; see [`row20_add_assign`]).
+#[cfg(test)]
 #[inline(always)]
 fn row20_sub_assign(dst: &mut [f64; 20], src: &[f64; 20]) {
     #[cfg(target_arch = "aarch64")]
@@ -409,6 +411,7 @@ unsafe fn givens_row_pair_10_avx2(
 ///
 /// Indexed by the monomial order declared in the module docs. Used by
 /// [`Poly3D::mul`] to look up the product-monomial index.
+#[cfg(test)]
 const DEGREES: [[u8; 3]; 20] = [
     [0, 0, 0], // 1
     [1, 0, 0], // x
@@ -437,11 +440,13 @@ const DEGREES: [[u8; 3]; 20] = [
 /// Stored as 20 f64 coefficients in the order declared by [`DEGREES`].
 /// Enough to express every polynomial that appears in Nistér's 10 cubic
 /// constraints — the input bases are degree-1 and all products stay ≤ 3.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 struct Poly3D {
     c: [f64; 20],
 }
 
+#[cfg(test)]
 impl Poly3D {
     const ZERO: Poly3D = Poly3D { c: [0.0; 20] };
 
@@ -507,72 +512,10 @@ impl Poly3D {
     }
 }
 
-/// Compute the 4-dimensional null-space of the 5×9 epipolar constraint
-/// matrix built from 5 normalized correspondences.
-///
-/// Returns `None` when the sample is degenerate (e.g. all five correspondences
-/// lie on a common epipolar plane or are duplicated) so the null-space has
-/// rank < 4. Each returned basis vector is a 9-tuple of row-major E entries
-/// `[E₀₀, E₀₁, E₀₂, E₁₀, E₁₁, E₁₂, E₂₀, E₂₁, E₂₂]`.
-fn null_space_5x9(x1: &[Vec2F64; 5], x2: &[Vec2F64; 5]) -> Option<[[f64; 9]; 4]> {
-    // Build the 5×9 constraint matrix: row i encodes x̂2ᵀ E x̂1 = 0.
-    // For x̂1 = (u1, v1, 1), x̂2 = (u2, v2, 1):
-    //   [u1 u2, v1 u2, u2, u1 v2, v1 v2, v2, u1, v1, 1] · vec(E) = 0.
-    let mut mat = faer::Mat::<f64>::zeros(5, 9);
-    for i in 0..5 {
-        let (u1, v1) = (x1[i].x, x1[i].y);
-        let (u2, v2) = (x2[i].x, x2[i].y);
-        mat[(i, 0)] = u1 * u2;
-        mat[(i, 1)] = v1 * u2;
-        mat[(i, 2)] = u2;
-        mat[(i, 3)] = u1 * v2;
-        mat[(i, 4)] = v1 * v2;
-        mat[(i, 5)] = v2;
-        mat[(i, 6)] = u1;
-        mat[(i, 7)] = v1;
-        mat[(i, 8)] = 1.0;
-    }
-
-    // Null-space via SVD: the last 4 right singular vectors span ker(A)
-    // when rank(A) = 5. We use the full-V SVD and grab columns 5..9.
-    let svd = mat.svd().ok()?;
-    let v = svd.V(); // 9×9 orthogonal (real)
-
-    // Sanity check: if the 5th singular value is very small the sample is
-    // degenerate and the null-space rank is > 4. Reject.
-    let s = svd.S();
-    let s4 = s[4].abs();
-    let s0 = s[0].abs().max(1e-30);
-    if s4 / s0 < 1e-8 {
-        return None;
-    }
-
-    let mut basis = [[0.0f64; 9]; 4];
-    for (k, col) in (5..9).enumerate() {
-        for row in 0..9 {
-            basis[k][row] = v[(row, col)];
-        }
-    }
-    Some(basis)
-}
-
-/// View a 9-vec in row-major order as the 9 entries of a 3×3 matrix.
-#[inline]
-fn vec9_to_mat3(e: &[f64; 9]) -> Mat3F64 {
-    // Mat3F64 is column-major via from_cols; entries e00, e01, e02, ...
-    // become columns as (e00, e10, e20), (e01, e11, e21), (e02, e12, e22).
-    Mat3F64::from_cols(
-        Vec3F64::new(e[0], e[3], e[6]),
-        Vec3F64::new(e[1], e[4], e[7]),
-        Vec3F64::new(e[2], e[5], e[8]),
-    )
-}
-
-/// Build the 10×20 cubic-constraint matrix whose rows encode the
-/// essential-manifold identities
-///   det(E(x,y,z,1)) = 0  and  2·E Eᵀ E − tr(E Eᵀ)·E = 0
-/// in the 20 monomials of degree ≤ 3 in `(x, y, z)`.
-fn build_constraint_matrix(null_basis: &[[f64; 9]; 4]) -> [[f64; 20]; 10] {
+/// The generic `Poly3D` construction [`build_constraint_matrix`] replaced;
+/// the reference for the bit-equality test.
+#[cfg(test)]
+fn build_constraint_matrix_generic(null_basis: &[[f64; 9]; 4]) -> [[f64; 20]; 10] {
     // Each entry E[i][j] is a degree-1 polynomial in (x, y, z):
     //   E[i][j] = X[i][j]·x + Y[i][j]·y + Z[i][j]·z + W[i][j]·1.
     // The null-space basis is stored as row-major [e00, e01, e02, e10, ...]
@@ -671,6 +614,261 @@ fn build_constraint_matrix(null_basis: &[[f64; 9]; 4]) -> [[f64; 20]; 10] {
     }
     mat
 }
+
+/// Compute the 4-dimensional null-space of the 5×9 epipolar constraint
+/// matrix built from 5 normalized correspondences.
+///
+/// Returns `None` when the sample is degenerate (e.g. all five correspondences
+/// lie on a common epipolar plane or are duplicated) so the null-space has
+/// rank < 4. Each returned basis vector is a 9-tuple of row-major E entries
+/// `[E₀₀, E₀₁, E₀₂, E₁₀, E₁₁, E₁₂, E₂₀, E₂₁, E₂₂]`.
+fn null_space_5x9(x1: &[Vec2F64; 5], x2: &[Vec2F64; 5]) -> Option<[[f64; 9]; 4]> {
+    // Row i of the 5×9 constraint matrix A encodes x̂2ᵀ E x̂1 = 0. For
+    // x̂1 = (u1, v1, 1), x̂2 = (u2, v2, 1):
+    //   [u1 u2, v1 u2, u2, u1 v2, v1 v2, v2, u1, v1, 1] · vec(E) = 0.
+    // Stored as the five columns of Aᵀ (9×5).
+    let mut cols: [[f64; 9]; 5] = std::array::from_fn(|i| {
+        let (u1, v1) = (x1[i].x, x1[i].y);
+        let (u2, v2) = (x2[i].x, x2[i].y);
+        [u1 * u2, v1 * u2, u2, u1 * v2, v1 * v2, v2, u1, v1, 1.0]
+    });
+
+    // Householder QR with column pivoting, Aᵀ P = Q R. The last four columns
+    // of Q span ker(A) when rank(A) = 5; pivoting only reorders the five
+    // correspondences, which leaves ker(A) unchanged, and makes |r₄₄| / |r₀₀|
+    // a rank-revealing estimate of σ₄ / σ₀.
+    let mut vs = [[0.0f64; 9]; 5];
+    let mut betas = [0.0f64; 5];
+    let mut r_diag = [0.0f64; 5];
+    for k in 0..5 {
+        let tail_norm2 = |c: &[f64; 9]| c[k..].iter().map(|v| v * v).sum::<f64>();
+        let mut piv = k;
+        let mut best = tail_norm2(&cols[k]);
+        for j in (k + 1)..5 {
+            let n2 = tail_norm2(&cols[j]);
+            if n2 > best {
+                best = n2;
+                piv = j;
+            }
+        }
+        cols.swap(k, piv);
+        let norm = best.sqrt();
+        if norm == 0.0 {
+            return None;
+        }
+        let x0 = cols[k][k];
+        let alpha = if x0 >= 0.0 { -norm } else { norm };
+        let mut v = [0.0f64; 9];
+        v[k] = x0 - alpha;
+        v[(k + 1)..].copy_from_slice(&cols[k][(k + 1)..]);
+        let vtv = v[k] * v[k] + (best - x0 * x0);
+        let beta = if vtv > 0.0 { 2.0 / vtv } else { 0.0 };
+        r_diag[k] = alpha;
+        for col in cols.iter_mut().skip(k + 1) {
+            let dot: f64 = (k..9).map(|i| v[i] * col[i]).sum();
+            let f = beta * dot;
+            for i in k..9 {
+                col[i] -= f * v[i];
+            }
+        }
+        vs[k] = v;
+        betas[k] = beta;
+    }
+
+    // A degenerate sample (the null space has dimension > 4) is rejected.
+    if r_diag[4].abs() < NULL_SPACE_RANK_TOL * r_diag[0].abs().max(1e-30) {
+        return None;
+    }
+
+    // Basis vector t is Q e_{5+t} = H₀ H₁ H₂ H₃ H₄ e_{5+t}.
+    let mut basis = [[0.0f64; 9]; 4];
+    for (t, q) in basis.iter_mut().enumerate() {
+        q[5 + t] = 1.0;
+        for k in (0..5).rev() {
+            let dot: f64 = (k..9).map(|i| vs[k][i] * q[i]).sum();
+            let f = betas[k] * dot;
+            for i in k..9 {
+                q[i] -= f * vs[k][i];
+            }
+        }
+    }
+    Some(basis)
+}
+
+/// Rank tolerance of [`null_space_5x9`]: a sample whose |r₄₄| / |r₀₀| falls
+/// below it has a null space larger than four dimensions.
+const NULL_SPACE_RANK_TOL: f64 = 1e-8;
+
+/// View a 9-vec in row-major order as the 9 entries of a 3×3 matrix.
+#[inline]
+fn vec9_to_mat3(e: &[f64; 9]) -> Mat3F64 {
+    // Mat3F64 is column-major via from_cols; entries e00, e01, e02, ...
+    // become columns as (e00, e10, e20), (e01, e11, e21), (e02, e12, e22).
+    Mat3F64::from_cols(
+        Vec3F64::new(e[0], e[3], e[6]),
+        Vec3F64::new(e[1], e[4], e[7]),
+        Vec3F64::new(e[2], e[5], e[8]),
+    )
+}
+
+/// Build the 10×20 cubic-constraint matrix whose rows encode the
+/// essential-manifold identities
+///   det(E(x,y,z,1)) = 0  and  2·E Eᵀ E − tr(E Eᵀ)·E = 0
+/// in the 20 monomials of degree ≤ 3 in `(x, y, z)`.
+fn build_constraint_matrix(null_basis: &[[f64; 9]; 4]) -> [[f64; 20]; 10] {
+    // Each entry E[i][j] is a degree-1 polynomial in (x, y, z):
+    //   E[i][j] = X[i][j]·x + Y[i][j]·y + Z[i][j]·z + W[i][j]·1,
+    // stored as [W, X, Y, Z] (the first four monomials). The null-space basis
+    // is row-major, so null_basis[k][3*i + j] is the k-th basis vector's
+    // (i, j) entry. Products use the degree-specialised kernels, which sum
+    // in the same order as the generic `Poly3D::mul`.
+    let e: [[[f64; 4]; 3]; 3] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let idx = 3 * i + j;
+            [null_basis[3][idx], null_basis[0][idx], null_basis[1][idx], null_basis[2][idx]]
+        })
+    });
+
+    // EEt[i][j] = Σ_k E[i][k] * E[j][k]  (degree 2).
+    let mut eet = [[[0.0f64; 10]; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            for k in 0..3 {
+                let prod = mul_linear_linear(&e[i][k], &e[j][k]);
+                for t in 0..10 {
+                    eet[i][j][t] += prod[t];
+                }
+            }
+        }
+    }
+
+    // trace(E Eᵀ) / 2.
+    let mut half_trace = [0.0f64; 10];
+    for i in 0..3 {
+        for t in 0..10 {
+            half_trace[t] += eet[i][i][t];
+        }
+    }
+    for v in half_trace.iter_mut() {
+        *v *= 0.5;
+    }
+
+    // B[i][j] = (E Eᵀ - 0.5 tr(E Eᵀ) I) E ; the trace constraint is
+    //   2 E Eᵀ E - tr(E Eᵀ) E = 0  ⇔  B = 0 (factor of 2 divided out).
+    let mut mat = [[0.0f64; 20]; 10];
+    for i in 0..3 {
+        for j in 0..3 {
+            let row = &mut mat[1 + 3 * i + j];
+            for k in 0..3 {
+                let mut m = eet[i][k];
+                if i == k {
+                    for t in 0..10 {
+                        m[t] -= half_trace[t];
+                    }
+                }
+                let prod = mul_quadratic_linear(&m, &e[k][j]);
+                for t in 0..20 {
+                    row[t] += prod[t];
+                }
+            }
+        }
+    }
+
+    // det(E) by cofactor expansion across row 0.
+    let minor = |a: (usize, usize), b: (usize, usize), c: (usize, usize), d: (usize, usize)| {
+        let mut m = mul_linear_linear(&e[a.0][a.1], &e[b.0][b.1]);
+        let n = mul_linear_linear(&e[c.0][c.1], &e[d.0][d.1]);
+        for t in 0..10 {
+            m[t] -= n[t];
+        }
+        m
+    };
+    let minor0 = minor((1, 1), (2, 2), (1, 2), (2, 1));
+    let minor1 = minor((1, 0), (2, 2), (1, 2), (2, 0));
+    let minor2 = minor((1, 0), (2, 1), (1, 1), (2, 0));
+    let t0 = mul_linear_quadratic(&e[0][0], &minor0);
+    let t1 = mul_linear_quadratic(&e[0][1], &minor1);
+    let t2 = mul_linear_quadratic(&e[0][2], &minor2);
+    // Row 0 is the det; rows 1..10 are the nine entries of B in row-major
+    // order. The Gauss-Jordan below fully row-reduces, so the order matters
+    // only for the numerics of ill-conditioned inputs.
+    for t in 0..20 {
+        mat[0][t] = t0[t] - t1[t] + t2[t];
+    }
+    mat
+}
+
+/// Product of two degree-1 polynomials (coefficients `1, x, y, z`), summed in [`Poly3D::mul`]'s loop order.
+#[inline(always)]
+fn mul_linear_linear(a: &[f64; 4], b: &[f64; 4]) -> [f64; 10] {
+    [
+        a[0] * b[0],
+        a[0] * b[1] + a[1] * b[0],
+        a[0] * b[2] + a[2] * b[0],
+        a[0] * b[3] + a[3] * b[0],
+        a[1] * b[1],
+        a[1] * b[2] + a[2] * b[1],
+        a[1] * b[3] + a[3] * b[1],
+        a[2] * b[2],
+        a[2] * b[3] + a[3] * b[2],
+        a[3] * b[3],
+    ]
+}
+
+/// Product of a degree-2 and a degree-1 polynomial, summed in [`Poly3D::mul`]'s loop order.
+#[inline(always)]
+fn mul_quadratic_linear(q: &[f64; 10], l: &[f64; 4]) -> [f64; 20] {
+    [
+        q[0] * l[0],
+        q[0] * l[1] + q[1] * l[0],
+        q[0] * l[2] + q[2] * l[0],
+        q[0] * l[3] + q[3] * l[0],
+        q[1] * l[1] + q[4] * l[0],
+        q[1] * l[2] + q[2] * l[1] + q[5] * l[0],
+        q[1] * l[3] + q[3] * l[1] + q[6] * l[0],
+        q[2] * l[2] + q[7] * l[0],
+        q[2] * l[3] + q[3] * l[2] + q[8] * l[0],
+        q[3] * l[3] + q[9] * l[0],
+        q[4] * l[1],
+        q[4] * l[2] + q[5] * l[1],
+        q[4] * l[3] + q[6] * l[1],
+        q[5] * l[2] + q[7] * l[1],
+        q[5] * l[3] + q[6] * l[2] + q[8] * l[1],
+        q[6] * l[3] + q[9] * l[1],
+        q[7] * l[2],
+        q[7] * l[3] + q[8] * l[2],
+        q[8] * l[3] + q[9] * l[2],
+        q[9] * l[3],
+    ]
+}
+
+/// Product of a degree-1 and a degree-2 polynomial, summed in [`Poly3D::mul`]'s loop order.
+#[inline(always)]
+fn mul_linear_quadratic(l: &[f64; 4], q: &[f64; 10]) -> [f64; 20] {
+    [
+        l[0] * q[0],
+        l[0] * q[1] + l[1] * q[0],
+        l[0] * q[2] + l[2] * q[0],
+        l[0] * q[3] + l[3] * q[0],
+        l[0] * q[4] + l[1] * q[1],
+        l[0] * q[5] + l[1] * q[2] + l[2] * q[1],
+        l[0] * q[6] + l[1] * q[3] + l[3] * q[1],
+        l[0] * q[7] + l[2] * q[2],
+        l[0] * q[8] + l[2] * q[3] + l[3] * q[2],
+        l[0] * q[9] + l[3] * q[3],
+        l[1] * q[4],
+        l[1] * q[5] + l[2] * q[4],
+        l[1] * q[6] + l[3] * q[4],
+        l[1] * q[7] + l[2] * q[5],
+        l[1] * q[8] + l[2] * q[6] + l[3] * q[5],
+        l[1] * q[9] + l[3] * q[6],
+        l[2] * q[7],
+        l[2] * q[8] + l[3] * q[7],
+        l[2] * q[9] + l[3] * q[8],
+        l[3] * q[9],
+    ]
+}
+
 
 /// In-place Gauss-Jordan reduction of a 10×20 matrix, pivoting on columns
 /// 10..20 (the 10 degree-3 monomial columns). After success, the rightmost
@@ -916,9 +1114,11 @@ fn qr_step_shifted(h: &mut [[f64; 10]; 10], n: usize) {
     }
 }
 
-/// Compute all 10 eigenvalues of a 10×10 real matrix via Hessenberg + shifted
-/// QR, returning `(re, im)` pairs. Complex conjugate pairs come out of 2×2
-/// diagonal blocks that don't fully deflate.
+/// Compute all 10 eigenvalues of a 10×10 real matrix via Hessenberg reduction
+/// and Francis double-shift QR ([`hqr_10`]), returning `(re, im)` pairs in
+/// bottom-up deflation order. Falls back to the single-shift iteration of
+/// [`eigenvalues_10_single_shift`] in the rare case the double-shift
+/// iteration does not converge.
 ///
 /// Operating on the matrix directly (rather than its characteristic
 /// polynomial) sidesteps the catastrophic precision loss Faddeev-Leverrier
@@ -928,6 +1128,195 @@ fn qr_step_shifted(h: &mut [[f64; 10]; 10], n: usize) {
 fn eigenvalues_10(a: &[[f64; 10]; 10]) -> [(f64, f64); 10] {
     let mut h = *a;
     hessenberg_reduce_10(&mut h);
+    let mut work = h;
+    hqr_10(&mut work).unwrap_or_else(|| eigenvalues_10_single_shift(h))
+}
+
+/// Maximum double-shift iterations spent on one eigenvalue (EISPACK `hqr`).
+const HQR_MAX_ITERATIONS: usize = 30;
+
+/// `|a|` with the sign of `b`, treating `b = -0.0` as positive (Fortran `SIGN`).
+#[inline(always)]
+fn sign_of(a: f64, b: f64) -> f64 {
+    if b >= 0.0 { a.abs() } else { -a.abs() }
+}
+
+/// Eigenvalues of an upper-Hessenberg 10×10 matrix by the Francis
+/// double-shift QR iteration (EISPACK `hqr`), destroying `a`.
+///
+/// Each step applies an implicit double shift from the trailing 2×2 block, so
+/// complex conjugate pairs converge quadratically like real eigenvalues, and
+/// every step works only on the active, undeflated block. Returns `None` if
+/// an eigenvalue needs more than [`HQR_MAX_ITERATIONS`] steps.
+fn hqr_10(a: &mut [[f64; 10]; 10]) -> Option<[(f64, f64); 10]> {
+    const N: usize = 10;
+    let mut wr = [0.0f64; N];
+    let mut wi = [0.0f64; N];
+    let mut anorm = 0.0f64;
+    for i in 0..N {
+        for j in i.saturating_sub(1)..N {
+            anorm += a[i][j].abs();
+        }
+    }
+    // `nn` is the last row of the active block; it counts down past zero.
+    let mut nn = N as isize - 1;
+    let mut t = 0.0f64;
+    while nn >= 0 {
+        let mut its = 0usize;
+        loop {
+            let n = nn as usize;
+            // Look for a single small subdiagonal element.
+            let mut l = n;
+            while l >= 1 {
+                let mut s = a[l - 1][l - 1].abs() + a[l][l].abs();
+                if s == 0.0 {
+                    s = anorm;
+                }
+                if a[l][l - 1].abs() + s == s {
+                    a[l][l - 1] = 0.0;
+                    break;
+                }
+                l -= 1;
+            }
+            let x = a[n][n];
+            if l == n {
+                // One real root.
+                wr[n] = x + t;
+                wi[n] = 0.0;
+                nn -= 1;
+                break;
+            }
+            let y = a[n - 1][n - 1];
+            let w = a[n][n - 1] * a[n - 1][n];
+            if l == n - 1 {
+                // Two roots: a real pair or a complex conjugate pair.
+                let p = 0.5 * (y - x);
+                let q = p * p + w;
+                let z = q.abs().sqrt();
+                let x = x + t;
+                if q >= 0.0 {
+                    let z = p + sign_of(z, p);
+                    wr[n - 1] = x + z;
+                    wr[n] = x + z;
+                    if z != 0.0 {
+                        wr[n] = x - w / z;
+                    }
+                    wi[n - 1] = 0.0;
+                    wi[n] = 0.0;
+                } else {
+                    wr[n - 1] = x + p;
+                    wr[n] = x + p;
+                    wi[n - 1] = -z;
+                    wi[n] = z;
+                }
+                nn -= 2;
+                break;
+            }
+            if its == HQR_MAX_ITERATIONS {
+                return None;
+            }
+            let (mut x, mut y, mut w) = (x, y, w);
+            if its == 10 || its == 20 {
+                // Exceptional shift.
+                t += x;
+                for i in 0..=n {
+                    a[i][i] -= x;
+                }
+                let s = a[n][n - 1].abs() + a[n - 1][n - 2].abs();
+                x = 0.75 * s;
+                y = x;
+                w = -0.4375 * s * s;
+            }
+            its += 1;
+            // Form the shift and look for two consecutive small subdiagonal elements.
+            let mut m = n - 2;
+            let (mut p, mut q, mut r);
+            loop {
+                let z = a[m][m];
+                let r0 = x - z;
+                let s0 = y - z;
+                p = (r0 * s0 - w) / a[m + 1][m] + a[m][m + 1];
+                q = a[m + 1][m + 1] - z - r0 - s0;
+                r = a[m + 2][m + 1];
+                let s = p.abs() + q.abs() + r.abs();
+                p /= s;
+                q /= s;
+                r /= s;
+                if m == l {
+                    break;
+                }
+                let u = a[m][m - 1].abs() * (q.abs() + r.abs());
+                let v = p.abs() * (a[m - 1][m - 1].abs() + z.abs() + a[m + 1][m + 1].abs());
+                if u + v == v {
+                    break;
+                }
+                m -= 1;
+            }
+            for i in (m + 2)..=n {
+                a[i][i - 2] = 0.0;
+                if i != m + 2 {
+                    a[i][i - 3] = 0.0;
+                }
+            }
+            // Double QR step on rows l..=n and columns m..=n.
+            for k in m..n {
+                if k != m {
+                    p = a[k][k - 1];
+                    q = a[k + 1][k - 1];
+                    r = if k + 1 != n { a[k + 2][k - 1] } else { 0.0 };
+                    x = p.abs() + q.abs() + r.abs();
+                    if x != 0.0 {
+                        p /= x;
+                        q /= x;
+                        r /= x;
+                    }
+                }
+                let s = sign_of((p * p + q * q + r * r).sqrt(), p);
+                if s == 0.0 {
+                    continue;
+                }
+                if k == m {
+                    if l != m {
+                        a[k][k - 1] = -a[k][k - 1];
+                    }
+                } else {
+                    a[k][k - 1] = -s * x;
+                }
+                p += s;
+                x = p / s;
+                y = q / s;
+                let z = r / s;
+                q /= p;
+                r /= p;
+                for j in k..=n {
+                    let mut pj = a[k][j] + q * a[k + 1][j];
+                    if k + 1 != n {
+                        pj += r * a[k + 2][j];
+                        a[k + 2][j] -= pj * z;
+                    }
+                    a[k + 1][j] -= pj * y;
+                    a[k][j] -= pj * x;
+                }
+                let mmin = if n < k + 3 { n } else { k + 3 };
+                for i in l..=mmin {
+                    let mut pi = x * a[i][k] + y * a[i][k + 1];
+                    if k + 1 != n {
+                        pi += z * a[i][k + 2];
+                        a[i][k + 2] -= pi * r;
+                    }
+                    a[i][k + 1] -= pi * q;
+                    a[i][k] -= pi;
+                }
+            }
+        }
+    }
+    // Bottom-up, the order in which the iteration deflates.
+    Some(std::array::from_fn(|i| (wr[N - 1 - i], wi[N - 1 - i])))
+}
+
+/// The single-shift explicit QR iteration [`eigenvalues_10`] used before
+/// [`hqr_10`]; kept as its fallback. `h` must be upper Hessenberg.
+fn eigenvalues_10_single_shift(mut h: [[f64; 10]; 10]) -> [(f64, f64); 10] {
 
     let mut eigs = [(0.0f64, 0.0f64); 10];
     let mut found = 0;
@@ -1482,6 +1871,123 @@ mod tests {
                 worst < 1e-6,
                 "candidate {idx}: |2·E·Eᵀ·E − tr(E·Eᵀ)·E| = {worst:.3e}"
             );
+        }
+    }
+
+    fn random_array<const N: usize>(rng: &mut rand::rngs::StdRng) -> [f64; N] {
+        use rand::RngExt;
+        std::array::from_fn(|_| rng.random_range(-1.0..1.0))
+    }
+
+    /// The degree-specialised products sum in the generic `Poly3D::mul`'s
+    /// order, so they agree with it exactly.
+    #[test]
+    fn test_specialised_products_match_generic_mul() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        for _ in 0..500 {
+            let a: [f64; 4] = random_array(&mut rng);
+            let b: [f64; 4] = random_array(&mut rng);
+            let q: [f64; 10] = random_array(&mut rng);
+            let pa = Poly3D::linear(a[1], a[2], a[3], a[0]);
+            let pb = Poly3D::linear(b[1], b[2], b[3], b[0]);
+            let mut pq = Poly3D::ZERO;
+            pq.c[..10].copy_from_slice(&q);
+            let ab = pa.mul(&pb).c;
+            assert_eq!(mul_linear_linear(&a, &b)[..], ab[..10]);
+            assert!(ab[10..].iter().all(|&v| v == 0.0));
+            assert_eq!(mul_quadratic_linear(&q, &a), pq.mul(&pa).c);
+            assert_eq!(mul_linear_quadratic(&a, &q), pa.mul(&pq).c);
+        }
+    }
+
+    /// The array-based constraint builder reproduces the generic `Poly3D`
+    /// construction bit for bit, on random bases and on a real null space.
+    #[test]
+    fn test_build_constraint_matrix_matches_generic() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(2);
+        for _ in 0..200 {
+            let basis: [[f64; 9]; 4] = std::array::from_fn(|_| random_array(&mut rng));
+            assert_eq!(build_constraint_matrix(&basis), build_constraint_matrix_generic(&basis));
+        }
+        let ang: f64 = 0.2;
+        let r = Mat3F64::from_cols(
+            Vec3F64::new(ang.cos(), 0.0, -ang.sin()),
+            Vec3F64::new(0.0, 1.0, 0.0),
+            Vec3F64::new(ang.sin(), 0.0, ang.cos()),
+        );
+        let (x1, x2) = synthetic_sample(r, Vec3F64::new(1.0, 0.1, 0.2));
+        let basis = null_space_5x9(&x1, &x2).expect("non-degenerate sample");
+        assert_eq!(build_constraint_matrix(&basis), build_constraint_matrix_generic(&basis));
+    }
+
+    fn sorted_eigs(mut v: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+        v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        v
+    }
+
+    /// Companion matrix (upper Hessenberg) of the monic polynomial with the
+    /// given roots; its eigenvalues are exactly those roots.
+    fn companion(roots: &[(f64, f64); 10]) -> [[f64; 10]; 10] {
+        // Multiply out Π (x - r) with complex coefficients.
+        let mut c = vec![(1.0f64, 0.0f64)];
+        for &(re, im) in roots {
+            let mut next = vec![(0.0, 0.0); c.len() + 1];
+            for (k, &(a, b)) in c.iter().enumerate() {
+                next[k].0 += a;
+                next[k].1 += b;
+                next[k + 1].0 -= a * re - b * im;
+                next[k + 1].1 -= a * im + b * re;
+            }
+            c = next;
+        }
+        let mut m = [[0.0f64; 10]; 10];
+        for j in 0..10 {
+            m[0][j] = -c[j + 1].0;
+        }
+        for i in 1..10 {
+            m[i][i - 1] = 1.0;
+        }
+        m
+    }
+
+    #[test]
+    fn test_eigenvalues_10_recovers_known_real_and_complex_roots() {
+        let roots = [
+            (-3.0, 0.0),
+            (-1.5, 0.0),
+            (0.25, 0.0),
+            (1.0, 0.0),
+            (2.75, 0.0),
+            (0.5, 1.2),
+            (0.5, -1.2),
+            (-2.0, 0.3),
+            (-2.0, -0.3),
+            (4.0, 0.0),
+        ];
+        let got = sorted_eigs(eigenvalues_10(&companion(&roots)).to_vec());
+        let want = sorted_eigs(roots.to_vec());
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9, "{g:?} vs {w:?}");
+        }
+        let real = real_eigenvalues_10(&companion(&roots));
+        assert_eq!(real.len(), 6);
+    }
+
+    /// Francis double-shift QR agrees with nalgebra's Schur-based eigenvalues.
+    #[test]
+    fn test_eigenvalues_10_matches_nalgebra() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        for _ in 0..200 {
+            let a: [[f64; 10]; 10] = std::array::from_fn(|_| random_array(&mut rng));
+            let got = sorted_eigs(eigenvalues_10(&a).to_vec());
+            let m = nalgebra::SMatrix::<f64, 10, 10>::from_fn(|r, c| a[r][c]);
+            let want = sorted_eigs(m.complex_eigenvalues().iter().map(|z| (z.re, z.im)).collect());
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9, "{g:?} vs {w:?}");
+            }
         }
     }
 }
