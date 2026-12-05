@@ -16,9 +16,11 @@
 //!   weights (last row as the last column) and rounds once with
 //!   `(sum + 32) >> 6` — byte-exact, no intermediate buffer.
 //!
-//! Launchers take caller-provided scratch so `PyramidPlan` can own every
-//! buffer (zero-alloc steady state, graph-capturable); they validate all
-//! slice lengths and channel counts (pub-launcher hygiene).
+//! Launchers that need an intermediate buffer take caller-provided scratch,
+//! so `PyramidPlan` can own every buffer (zero-alloc steady state,
+//! graph-capturable). `launch_pyrup_u8` is the exception: its fused kernel
+//! needs no scratch. All launchers validate slice lengths and channel counts
+//! (pub-launcher hygiene).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};

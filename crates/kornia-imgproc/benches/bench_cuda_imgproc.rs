@@ -70,6 +70,7 @@ use kornia_imgproc::{
 
 use kornia_imgproc::cuda::filter::{launch_integral_image_cuda, launch_laplacian_u8_cuda};
 use kornia_imgproc::filter::{integral_image_u8, laplacian_u8};
+use kornia_imgproc::{cuda::pyramid::launch_pyrup_u8, pyramid::pyrup_u8};
 
 const WARMUP: u32 = 30;
 const ITERS: u32 = 100;
@@ -541,6 +542,33 @@ fn cpu_laplacian_ms(w: u32, h: u32) -> f64 {
     let t = Instant::now();
     for _ in 0..ITERS {
         laplacian_u8(&src, &mut dst).expect("laplacian");
+        std::hint::black_box(dst.as_slice());
+    }
+    t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
+}
+
+/// CPU `pyrup_u8` on a `w`×`h` source (output `2w`×`2h`).
+fn cpu_pyrup_u8_ms<const C: usize>(w: u32, h: u32) -> f64 {
+    let size = ImageSize {
+        width: w as usize,
+        height: h as usize,
+    };
+    let n = size.width * size.height * C;
+    let src = Image::<u8, C>::new(size, (0..n).map(|i| (i % 256) as u8).collect()).expect("src");
+    let mut dst = Image::<u8, C>::from_size_val(
+        ImageSize {
+            width: 2 * size.width,
+            height: 2 * size.height,
+        },
+        0,
+    )
+    .expect("dst");
+    for _ in 0..5 {
+        pyrup_u8(&src, &mut dst).expect("warmup");
+    }
+    let t = Instant::now();
+    for _ in 0..ITERS {
+        pyrup_u8(&src, &mut dst).expect("pyrup_u8");
         std::hint::black_box(dst.as_slice());
     }
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
@@ -2050,5 +2078,42 @@ fn main() {
             cpu_ms,
             &seg,
         );
+    }
+
+    // ── pyramid: pyrup_u8 (source size; output is 2× each side) ───────────────
+
+    for &(sw, sh) in &[(960u32, 540u32), (1920, 1080)] {
+        for channels in [1usize, 3] {
+            let n_src = sw as usize * sh as usize * channels;
+            let src_host: Vec<u8> = (0..n_src).map(|i| (i % 256) as u8).collect();
+            let mut dst_host = vec![0u8; 4 * n_src];
+            let mut src_dev = stream.clone_htod(&src_host).expect("H→D src");
+            let mut dst_dev = stream.alloc_zeros::<u8>(4 * n_src).expect("alloc dst");
+            let (ctx2, stream2) = (ctx.clone(), stream.clone());
+            let cpu_ms = if channels == 1 {
+                cpu_pyrup_u8_ms::<1>(sw, sh)
+            } else {
+                cpu_pyrup_u8_ms::<3>(sw, sh)
+            };
+            let seg = bench_segments(
+                &ctx,
+                &stream,
+                &src_host,
+                &mut dst_host,
+                &mut src_dev,
+                &mut dst_dev,
+                |src, dst| {
+                    launch_pyrup_u8(&ctx2, &stream2, src, dst, sw, sh, channels as u32)
+                        .expect("pyrup_u8");
+                },
+            );
+            print_row(
+                &format!("pyrup_u8 ({channels}c)"),
+                "n/a",
+                &format!("{sw}×{sh}"),
+                cpu_ms,
+                &seg,
+            );
+        }
     }
 }
