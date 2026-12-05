@@ -382,7 +382,9 @@ fn null_vector_mtm(x1n: &[Vec2F64], x2n: &[Vec2F64]) -> Result<[f64; 9], Fundame
 /// inverse iteration only converges to the least-squares solution when the
 /// smallest eigengap happens to be sufficiently large.
 #[inline]
-fn smallest_eigenvector_9x9_sym(m: &[[f64; 9]; 9]) -> Result<[f64; 9], FundamentalError> {
+pub(crate) fn smallest_eigenvector_9x9_sym(
+    m: &[[f64; 9]; 9],
+) -> Result<[f64; 9], FundamentalError> {
     let eig = SMatrix::<f64, 9, 9>::from_fn(|r, c| m[r][c]).symmetric_eigen();
     let mut min_idx = 0;
     for i in 1..9 {
@@ -465,7 +467,7 @@ fn matrix_is_finite(matrix: &Mat3F64) -> bool {
     values.iter().all(|value| value.is_finite())
 }
 
-fn enforce_rank2(f: &Mat3F64) -> Result<Mat3F64, FundamentalError> {
+pub(crate) fn enforce_rank2(f: &Mat3F64) -> Result<Mat3F64, FundamentalError> {
     let svd = svd3_f64(f);
     let mut s = *svd.s();
     s.z_axis.z = 0.0;

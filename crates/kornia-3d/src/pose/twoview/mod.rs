@@ -87,6 +87,8 @@ use crate::pose::{
 };
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
+mod lo_fit;
+mod lo_lm;
 mod local_optimization;
 mod ransac;
 #[cfg(test)]
@@ -174,30 +176,64 @@ pub struct RansacParams {
     /// Probability of sampling at least one all-inlier minimal set, finite
     /// and strictly in `(0, 1)`. Default `0.9999`.
     pub confidence: f64,
-    /// If true, after the main RANSAC loop refit the model across all inliers
-    /// (LO+ and DEGENSAC for fundamental; DLT for homography). The refit is
-    /// scored on all matches and kept only if it strictly improves the
-    /// `(inlier_count, -residual_sum)` objective; the result's mask, count and
-    /// residual sum are then the refit's. Ignored by essential estimation.
+    /// If true (default), run LO-RANSAC: each minimal model that beats all
+    /// earlier minimal models is locally optimized, from draw
+    /// `min(50, max_iterations)` on, with the preset's local optimization
+    /// (inner-RANSAC least squares for fundamental, robust
+    /// Levenberg–Marquardt in `(R, t)` for essential, annealed DLT refits for
+    /// homography); fundamental estimation then runs DEGENSAC. A polished
+    /// model replaces the winner only if it strictly improves the
+    /// `(inlier_count, -residual_sum)` objective, and the result's mask,
+    /// count and residual sum are the returned model's. `false` returns the
+    /// best minimal-sample model.
     pub refit: bool,
 }
 
 impl RansacParams {
     /// Pixel-space defaults: 2000 iterations, 1 px, 15 inliers, seed 0,
-    /// confidence 0.9999, no refit.
+    /// confidence 0.9999, LO-RANSAC (`refit`). [`TwoViewEstimator`] starts
+    /// from these; the presets have tuned thresholds in
+    /// [`Self::DEFAULT_FUNDAMENTAL`], [`Self::DEFAULT_ESSENTIAL`] and
+    /// [`Self::DEFAULT_HOMOGRAPHY`].
     pub const DEFAULT: Self = Self {
         max_iterations: 2000,
         threshold: 1.0,
         min_inliers: 15,
         random_seed: Some(0),
         confidence: 0.9999,
-        refit: false,
+        refit: true,
+    };
+
+    /// Defaults for [`ransac_fundamental`] and [`ransac_fundamental_8point`]:
+    /// [`Self::DEFAULT`] with a 0.5 px threshold, the best seven-point
+    /// LO-RANSAC threshold on the CVPR 2020 RANSAC tutorial's St Peter's
+    /// Square tuning pairs (#1463).
+    pub const DEFAULT_FUNDAMENTAL: Self = Self {
+        threshold: 0.5,
+        ..Self::DEFAULT
+    };
+
+    /// Defaults for [`ransac_essential_5pt`]: [`Self::DEFAULT`] with a
+    /// 0.5 px threshold, the best LO-RANSAC threshold on the same tuning
+    /// pairs.
+    pub const DEFAULT_ESSENTIAL: Self = Self {
+        threshold: 0.5,
+        ..Self::DEFAULT
+    };
+
+    /// Defaults for [`ransac_homography`]: [`Self::DEFAULT`] with a 4 px
+    /// threshold, the best LO-RANSAC threshold on the HPatchesSeq
+    /// validation pairs of the same tutorial.
+    pub const DEFAULT_HOMOGRAPHY: Self = Self {
+        threshold: 4.0,
+        ..Self::DEFAULT
     };
 
     /// Normalized-coordinate defaults for [`ransac_essential_5pt_normalized`]:
-    /// threshold `1e-3` in normalized image units (≈ 1 px at f = 1000 px).
+    /// threshold `5e-4` in normalized image units (≈ 0.5 px at f = 1000 px,
+    /// matching [`Self::DEFAULT_ESSENTIAL`]).
     pub const DEFAULT_NORMALIZED: Self = Self {
-        threshold: 1e-3,
+        threshold: 5e-4,
         ..Self::DEFAULT
     };
 }

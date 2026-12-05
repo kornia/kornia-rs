@@ -1,11 +1,15 @@
 """Affine BA, two-view RANSAC, PnP RANSAC, and TSDF types, with a permissive
 fallback for other ``kornia_rs.k3d`` APIs.
 
-Post-sampling refinement semantics across RANSAC entry points:
-``find_fundamental`` runs LO+ and DEGENSAC when ``refit=True``;
-``find_homography`` runs DLT on inliers when ``refit=True``;
-``solve_pnp_ransac`` / ``solve_pnp_ransac_normalized`` run non-minimal EPnP
-refit and guarded incumbent LM polish when ``refit=True``; and
+With ``refit=True`` (the default) every RANSAC entry point runs LO-RANSAC:
+each minimal model that beats all earlier minimal models is locally
+optimized from draw ``min(50, max_iterations)`` on. ``find_fundamental``
+uses least squares on random samples of its inliers with annealed
+eight-point refits, then DEGENSAC; ``find_essential`` /
+``find_essential_normalized`` robust Levenberg-Marquardt in ``(R, t)``;
+``find_homography`` annealed DLT refits; ``solve_pnp_ransac`` /
+``solve_pnp_ransac_normalized`` Huber Levenberg-Marquardt, followed by the
+non-minimal EPnP refit and guarded incumbent LM polish.
 ``two_view_estimate`` controls final LM pose refinement via ``refine='lm'``.
 """
 
@@ -57,7 +61,7 @@ def find_homography(
     pts1: npt.NDArray[np.float64],
     pts2: npt.NDArray[np.float64],
     method: int = 0,
-    ransac_threshold: float = 3.0,
+    ransac_threshold: float = 4.0,
     max_iterations: int = 2000,
     min_inliers: int = 4,
     seed: Optional[int] = 0,
@@ -70,14 +74,14 @@ def find_fundamental(
     pts1: npt.NDArray[np.float64],
     pts2: npt.NDArray[np.float64],
     method: int = 8,
-    ransac_threshold: float = 1.0,
+    ransac_threshold: float = 0.5,
     max_iterations: int = 2000,
     min_inliers: int = 8,
     seed: Optional[int] = 0,
     *,
     solver: Literal["7point", "8point"] = "7point",
     confidence: float = 0.9999,
-    refit: bool = False,
+    refit: bool = True,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
 
 def find_essential(
@@ -86,22 +90,24 @@ def find_essential(
     k1: npt.NDArray[np.float64],
     k2: Optional[npt.NDArray[np.float64]] = None,
     *,
-    ransac_threshold: float = 1.0,
+    ransac_threshold: float = 0.5,
     max_iterations: int = 2000,
     min_inliers: int = 5,
     seed: Optional[int] = 0,
     confidence: float = 0.9999,
+    refit: bool = True,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
 
 def find_essential_normalized(
     pts1: npt.NDArray[np.float64],
     pts2: npt.NDArray[np.float64],
     *,
-    ransac_threshold: float = 0.001,
+    ransac_threshold: float = 0.0005,
     max_iterations: int = 2000,
     min_inliers: int = 5,
     seed: Optional[int] = 0,
     confidence: float = 0.9999,
+    refit: bool = True,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
 
 def solve_pnp_ransac(

@@ -306,7 +306,7 @@ def test_two_view_defaults_are_the_rust_defaults():
     """Python runs the Rust defaults: the homography arm refits its inliers, so
     on a planar scene its H equals `find_homography(method=8)` (which refits)
     at the default settings, 1 px, 2000 iterations, 15 inliers and seed 0; the
-    F solver does not refit."""
+    F solver runs LO-RANSAC too (`refit=True`)."""
     pts1, pts2 = _planar_pair(seed=1, noise=0.1)
     h_refit, _ = K.k3d.find_homography(
         pts1, pts2, method=8, ransac_threshold=1.0, max_iterations=2000, min_inliers=15, seed=0
@@ -317,7 +317,7 @@ def test_two_view_defaults_are_the_rust_defaults():
         assert pose.model_type == "homography"
         np.testing.assert_array_equal(pose.model, h_refit)
     assert repr(K.k3d.Fundamental8ptSolver()) == (
-        "Fundamental8ptSolver(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=False)"
+        "Fundamental8ptSolver(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=True)"
     )
 
 
@@ -329,7 +329,7 @@ def test_two_view_signatures_show_the_defaults():
         return {n: p.default for n, p in inspect.signature(f).parameters.items()
                 if p.default is not inspect.Parameter.empty}
 
-    solver = {"max_iterations": 2000, "threshold": 1.0, "min_inliers": 15, "seed": 0, "refit": False}
+    solver = {"max_iterations": 2000, "threshold": 1.0, "min_inliers": 15, "seed": 0, "refit": True}
     assert defaults(K.k3d.Fundamental7ptSolver) == solver
     assert defaults(K.k3d.Fundamental8ptSolver) == solver
     assert defaults(K.k3d.EssentialNister5ptSolver) == solver

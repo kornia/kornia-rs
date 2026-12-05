@@ -208,8 +208,8 @@ fn solver_repr(name: &str, ransac: &RansacParams) -> String {
 ///     threshold: inlier Sampson threshold in pixels, inclusive. Default 1.0.
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
-///     refit: after sampling, run LO+ threshold annealing and DEGENSAC on the
-///         inliers. Default False.
+///     refit: LO-RANSAC (local optimization of every new best minimal
+///         model, then DEGENSAC once). Default True.
 #[pyclass(name = "Fundamental7ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyFundamental7ptSolver {
@@ -220,7 +220,7 @@ pub struct PyFundamental7ptSolver {
 impl PyFundamental7ptSolver {
     #[new]
     #[pyo3(
-        text_signature = "(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=False)"
+        text_signature = "(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=True)"
     )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
@@ -266,8 +266,8 @@ impl PyFundamental7ptSolver {
 ///     threshold: inlier Sampson threshold in pixels, inclusive. Default 1.0.
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
-///     refit: after sampling, run LO+ threshold annealing and DEGENSAC on the
-///         inliers. Default False.
+///     refit: LO-RANSAC (local optimization of every new best minimal
+///         model, then DEGENSAC once). Default True.
 #[pyclass(name = "Fundamental8ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyFundamental8ptSolver {
@@ -278,7 +278,7 @@ pub struct PyFundamental8ptSolver {
 impl PyFundamental8ptSolver {
     #[new]
     #[pyo3(
-        text_signature = "(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=False)"
+        text_signature = "(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=True)"
     )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
@@ -324,8 +324,8 @@ impl PyFundamental8ptSolver {
 ///     threshold: inlier Sampson threshold in pixels, inclusive. Default 1.0.
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
-///     refit: accepted so the three solvers share one signature; essential
-///         estimation ignores it. Default False.
+///     refit: LO-RANSAC (robust Levenberg–Marquardt in `(R, t)` of every new
+///         best minimal model). Default True.
 #[pyclass(name = "EssentialNister5ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyEssentialNister5ptSolver {
@@ -336,7 +336,7 @@ pub struct PyEssentialNister5ptSolver {
 impl PyEssentialNister5ptSolver {
     #[new]
     #[pyo3(
-        text_signature = "(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=False)"
+        text_signature = "(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=True)"
     )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,

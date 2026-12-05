@@ -9,12 +9,14 @@ use super::reprojection::{
 };
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
+use crate::ransac::engine::lo::{lo_start, LocalFit, Loss, RobustLm, RobustRefine};
 use crate::ransac::engine::{
-    self, AdaptiveCap, Components, Incumbent, InlierCount, MinimalSampler, NoVerifier,
+    self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, NoVerifier,
     PointResidual, Problem, Schedule, Score, Scorer, SprtVerifier, StageContext, Termination,
     TerminationReason, Ties, Workspace,
 };
 use crate::ransac::sprt::SPRTConfig;
+use crate::ransac::RobustKernelKind;
 use crate::ransac::{is_valid_confidence, sample_distinct_indices};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use kornia_imgproc::calibration::{
@@ -25,6 +27,7 @@ use kornia_imgproc::calibration::{
     CameraIntrinsic,
 };
 use rand::Rng;
+use std::cell::RefCell;
 use thiserror::Error;
 
 /// Exact minimal sample size for AP3P.
@@ -152,12 +155,14 @@ pub struct RansacParams {
     /// Optional fixed seed for reproducible sampling (`Some(0)` by default;
     /// `None` draws a random seed).
     pub random_seed: Option<u64>,
-    /// Whether to refit the pose on the consensus inliers (linear EPnP, then
-    /// Levenberg–Marquardt from that pose) and, unless that refit was kept with
-    /// LM on an unchanged inlier set, polish the incumbent with LM. Set to `false` (together with the
-    /// default `lo_every: 0`) to return the raw minimal-sample pose (e.g. when
-    /// the caller owns downstream refinement). Does not disable periodic LO
-    /// when `lo_every > 0`.
+    /// Whether to run LO-RANSAC (a Huber Levenberg–Marquardt refinement of
+    /// every new best minimal pose from draw `min(50, max_iterations)` on),
+    /// then refit the pose on the consensus inliers (linear EPnP, then
+    /// Levenberg–Marquardt from that pose) and, unless that refit was kept
+    /// with LM on an unchanged inlier set, polish the incumbent with LM. Set
+    /// to `false` (together with the default `lo_every: 0`) to return the raw
+    /// minimal-sample pose (e.g. when the caller owns downstream
+    /// refinement). Does not disable periodic LO when `lo_every > 0`.
     pub refit: bool,
     /// Run a local-optimisation non-minimal refit every `lo_every` *accepted*
     /// minimal-sample hypotheses (`0` disables periodic LO).
@@ -262,8 +267,14 @@ pub struct PnPRansacResult {
 /// - **Stopping:** Exact adaptive without-replacement bound in `f64` at
 ///   `params.confidence`, stopping immediately at full support or once
 ///   `params.max_iterations` draws are reached.
-/// - **Local optimization:** When `params.lo_every > 0`, refits on the
-///   incumbent's inliers every `lo_every` accepted minimal hypotheses (strict
+/// - **Local optimization (LO-RANSAC, with `params.refit`):** every minimal
+///   pose that beats all earlier minimal poses is refined, from draw
+///   `min(50, max_iterations)` on (a pose found earlier at that draw, or when
+///   sampling stops), by Levenberg–Marquardt with a Huber loss at the
+///   threshold over at most 128 correspondences within 1.5 thresholds of it
+///   (ten iterations); the refined pose replaces the incumbent only if it has
+///   more inliers. Independently, when `params.lo_every > 0`, the incumbent's
+///   inliers are refit every `lo_every` accepted minimal hypotheses (strict
 ///   improvement only).
 /// - **Final refinement (`params.refit`):** When the consensus has at least 4
 ///   inliers, refits the pose on them: linear EPnP on their undistorted
@@ -529,6 +540,8 @@ fn solve_pnp_ransac_impl(
         // directly is faster.
         pinhole: (distortion.is_none() && has_simd_kernel())
             .then(|| PinholePoints::new(world, image)),
+        threshold_sq: threshold * threshold,
+        lo_scratch: RefCell::new(RefitScratch::default()),
     };
 
     let threshold_sq = threshold * threshold;
@@ -544,27 +557,55 @@ fn solve_pnp_ransac_impl(
         refinement: Refinement::Skipped,
         scratch: RefitScratch::default(),
     };
-    let mut parts = Components {
-        sampler: ValidIndexSampler { valid_indices },
-        verifier: NoVerifier,
-        scorer,
-        schedule,
-        termination,
-    };
+    let sampler = ValidIndexSampler { valid_indices };
     let mut best = Incumbent::new(vec![false; n]);
     let mut ws = Workspace::new(vec![false; n]);
-    let (draws, termination_reason, refinement) = match params.sprt.filter(SPRTConfig::is_valid) {
-        Some(sprt) => {
-            let verifier = SprtVerifier::new(sprt, threshold_sq, n, sample_size, 0);
-            let mut parts = parts.with_verifier(verifier);
-            let (draws, reason) =
-                engine::run(&mut problem, &mut parts, &mut best, &mut ws, &mut rng);
-            (draws, reason, parts.schedule.refinement)
-        }
-        None => {
-            let (draws, reason) =
-                engine::run(&mut problem, &mut parts, &mut best, &mut ws, &mut rng);
-            (draws, reason, parts.schedule.refinement)
+    let sprt = params
+        .sprt
+        .filter(SPRTConfig::is_valid)
+        .map(|sprt| SprtVerifier::new(sprt, threshold_sq, n, sample_size, 0));
+    let (draws, termination_reason, refinement) = if params.refit {
+        let schedule = LoOnNewBest::new(RobustLm::PNP, schedule, lo_start(params.max_iterations));
+        let parts = Components {
+            sampler,
+            verifier: NoVerifier,
+            scorer,
+            schedule,
+            termination,
+        };
+        let (draws, reason, schedule) = match sprt {
+            Some(verifier) => {
+                let mut parts = parts.with_verifier(verifier);
+                let (d, r) = engine::run(&mut problem, &mut parts, &mut best, &mut ws, &mut rng);
+                (d, r, parts.schedule)
+            }
+            None => {
+                let mut parts = parts;
+                let (d, r) = engine::run(&mut problem, &mut parts, &mut best, &mut ws, &mut rng);
+                (d, r, parts.schedule)
+            }
+        };
+        (draws, reason, schedule.inner().refinement.clone())
+    } else {
+        let mut parts = Components {
+            sampler,
+            verifier: NoVerifier,
+            scorer,
+            schedule,
+            termination,
+        };
+        match sprt {
+            Some(verifier) => {
+                let mut parts = parts.with_verifier(verifier);
+                let (draws, reason) =
+                    engine::run(&mut problem, &mut parts, &mut best, &mut ws, &mut rng);
+                (draws, reason, parts.schedule.refinement)
+            }
+            None => {
+                let (draws, reason) =
+                    engine::run(&mut problem, &mut parts, &mut best, &mut ws, &mut rng);
+                (draws, reason, parts.schedule.refinement)
+            }
         }
     };
 
@@ -782,6 +823,77 @@ struct PnpProblem<'a> {
     /// there is no distortion model and a SIMD kernel runs
     /// ([`has_simd_kernel`]).
     pinhole: Option<PinholePoints>,
+    /// Squared inlier threshold.
+    threshold_sq: f64,
+    /// Inlier buffers of the local optimization's refinements.
+    lo_scratch: RefCell<RefitScratch>,
+}
+
+impl LocalFit for PnpProblem<'_> {
+    #[inline]
+    fn min_fit(&self) -> usize {
+        REFIT_MIN_INLIERS
+    }
+
+    fn scaled_residuals(&self, pose: &PnPResult, out: &mut [f64]) {
+        let inv = 1.0 / self.threshold_sq;
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = self
+                .squared_error(pose, i)
+                .map_or(f64::INFINITY, |sq| f64::from(sq) * inv);
+        }
+    }
+}
+
+impl RobustRefine for PnpProblem<'_> {
+    /// Levenberg–Marquardt over `idx` from `seed`: the closed-form-Jacobian
+    /// solver without distortion, [`refine_pose_lm`] with it. A
+    /// [`Loss::Huber`] maps to their Huber kernel of scale
+    /// `sqrt(width_sq)` thresholds; any other loss to plain least squares.
+    fn refine(
+        &self,
+        seed: &PnPResult,
+        idx: &[usize],
+        loss: Loss,
+        width_sq: f64,
+        iterations: usize,
+    ) -> Option<PnPResult> {
+        let mut scratch = self.lo_scratch.borrow_mut();
+        scratch.w_all.clear();
+        scratch.i_obs.clear();
+        for &i in idx {
+            scratch.w_all.push(self.world[i]);
+            scratch.i_obs.push(self.image[i]);
+        }
+        let mut lm = LMRefineParams::default()
+            .with_max_iterations(iterations)
+            .with_cost_tolerance(POLISH_COST_TOLERANCE);
+        if loss == Loss::Huber {
+            lm.robust = RobustKernelKind::Huber;
+            lm.robust_scale_sq = (width_sq * self.threshold_sq) as f32;
+        }
+        match self.distortion {
+            None => refine_pose_lm_analytic(
+                &scratch.w_all,
+                &scratch.i_obs,
+                self.k,
+                &seed.rotation,
+                &seed.translation,
+                &lm,
+                POLISH_MONOTONE,
+            ),
+            Some(d) => refine_pose_lm(
+                &scratch.w_all,
+                &scratch.i_obs,
+                self.k,
+                &seed.rotation,
+                &seed.translation,
+                Some(d),
+                &lm,
+            ),
+        }
+        .ok()
+    }
 }
 
 /// Reusable scratch buffers for non-minimal refits and LM polish in [`PnpSchedule`].
@@ -2006,6 +2118,62 @@ mod tests {
         Ok(())
     }
 
+    /// With `refit`, the Huber LM local optimization runs during sampling:
+    /// its polished support tightens the adaptive cap, so the run stops
+    /// earlier than without it (the final refit does not change the draw
+    /// count).
+    #[test]
+    fn lo_ransac_tightens_the_cap_during_sampling() -> Result<(), PnPRansacError> {
+        let (r_gt, t_gt) = pose_gt();
+        let mut lcg = 0x9E37_79B9_u64;
+        let mut next = || {
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (lcg >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let world: Vec<Vec3AF32> = (0..150)
+            .map(|_| Vec3AF32::new(next() - 0.5, next() - 0.5, 0.3 * next() - 0.15))
+            .collect();
+        let mut image = project_exact(&world, &r_gt, &t_gt);
+        for (i, uv) in image.iter_mut().enumerate() {
+            if i % 10 < 7 {
+                *uv = Vec2F32::new(1280.0 * next(), 960.0 * next());
+            } else {
+                *uv += Vec2F32::new(3.6 * (next() - 0.5), 3.6 * (next() - 0.5));
+            }
+        }
+        let params = RansacParams {
+            max_iterations: 20_000,
+            threshold: 2.0,
+            confidence: 0.9999,
+            random_seed: Some(3),
+            refit: false,
+            lo_every: 0,
+            sprt: None,
+        };
+        let run = |refit| {
+            solve_pnp_ransac(
+                &world,
+                &image,
+                &k_default(),
+                None,
+                PnPMethod::AP3PDefault,
+                &RansacParams { refit, ..params },
+            )
+        };
+        let (plain, polished) = (run(false)?, run(true)?);
+        assert!(plain.num_iterations > 50, "LO must start during sampling");
+        assert!(
+            polished.num_iterations < plain.num_iterations,
+            "the cap did not see LO ({} vs {} draws)",
+            polished.num_iterations,
+            plain.num_iterations
+        );
+        assert!(polished.inliers.len() >= plain.inliers.len());
+        Ok(())
+    }
+
     /// Inclusive threshold boundary: a point with exact reprojection error
     /// equal to `threshold` counts as an inlier, and one slightly above does not.
     #[test]
@@ -2405,6 +2573,8 @@ mod tests {
             minimal_fits: 0,
             candidates: Vec::new(),
             pinhole: Some(PinholePoints::new(world, image)),
+            threshold_sq: 1.0,
+            lo_scratch: RefCell::new(RefitScratch::default()),
         }
     }
 
