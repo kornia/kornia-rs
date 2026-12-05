@@ -68,7 +68,9 @@ pub(crate) fn adaptive_max_iters(
 /// (without-replacement) probability of drawing an all-inlier minimal sample
 /// at `confidence`. Full support stops immediately after the current draw (when
 /// `confidence` is valid). An optional `stagnation` limit additionally stops
-/// after `limit` consecutive draws without a new best.
+/// after `limit` consecutive draws without a new best. With a minimum
+/// support ([`Self::with_min_support`]), a new best below it does not tighten
+/// the cap: stopping on a model the caller would reject only fails the run.
 #[derive(Debug, Clone)]
 pub(crate) struct AdaptiveCap {
     max_draws: usize,
@@ -77,6 +79,7 @@ pub(crate) struct AdaptiveCap {
     sample_size: usize,
     confidence: f64,
     stagnation: Option<usize>,
+    min_support: usize,
     last_improvement: usize,
     full_support: bool,
     confidence_tightened: bool,
@@ -97,6 +100,7 @@ impl AdaptiveCap {
             sample_size,
             confidence,
             stagnation: None,
+            min_support: 0,
             last_improvement: 0,
             full_support: false,
             confidence_tightened: false,
@@ -106,6 +110,13 @@ impl AdaptiveCap {
     /// Also stop after `limit` consecutive draws without a new best.
     pub(crate) fn with_stagnation(mut self, limit: usize) -> Self {
         self.stagnation = Some(limit);
+        self
+    }
+
+    /// Tighten the cap only for a new best with at least `min_support`
+    /// inliers, the support the caller requires of the returned model.
+    pub(crate) fn with_min_support(mut self, min_support: usize) -> Self {
+        self.min_support = min_support;
         self
     }
 
@@ -132,6 +143,9 @@ impl AdaptiveCap {
         if total_support == total_population && self.population >= self.sample_size {
             self.full_support = true;
             self.cap = self.cap.min(draws.max(1));
+            return;
+        }
+        if total_support < self.min_support {
             return;
         }
         let tightened = adaptive_max_iters(
@@ -167,6 +181,9 @@ impl Termination for AdaptiveCap {
             self.full_support = true;
             // Finish this draw's remaining candidates, then stop.
             self.cap = self.cap.min(draws.max(1));
+            return;
+        }
+        if support < self.min_support {
             return;
         }
         let tightened = adaptive_max_iters(
@@ -262,6 +279,19 @@ mod tests {
         cap2.on_new_best(9, 3);
         assert!(!cap2.done(61) && cap2.done(62));
         assert_eq!(cap2.reason(62), TerminationReason::ConfidenceReached);
+    }
+
+    #[test]
+    fn adaptive_cap_keeps_drawing_below_the_minimum_support() {
+        let mut cap = AdaptiveCap::new(1000, 10, 8, 0.999_999).with_min_support(9);
+        // Support 8 would cap the run at 615 draws; below the minimum it
+        // leaves the cap alone.
+        cap.on_new_best(8, 1);
+        assert!(!cap.done(999) && cap.done(1000));
+        // At the minimum the cap tightens as without one.
+        cap.on_new_best(9, 3);
+        assert!(!cap.done(61) && cap.done(62));
+        assert_eq!(cap.reason(62), TerminationReason::ConfidenceReached);
     }
 
     #[test]

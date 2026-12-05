@@ -1,6 +1,7 @@
 //! Generic RANSAC driver benchmarks: `ransac::run_with_rng` on a bench-local
-//! 2D line estimator, plain, with LO-RANSAC every accepted hypothesis, and with
-//! SPRT verification, so changes to the shared engine's generic path stay
+//! 2D line estimator, by default (the `plain` case: LO-RANSAC on new best
+//! minimal models, no periodic LO), with periodic LO every accepted
+//! hypothesis, and with SPRT verification, so changes to the shared engine's generic path stay
 //! measured now that no built-in estimator uses it.
 use criterion::{criterion_group, criterion_main, Criterion};
 use kornia_3d::ransac::{

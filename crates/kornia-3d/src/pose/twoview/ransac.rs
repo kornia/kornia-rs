@@ -3,20 +3,29 @@
 //!
 //! Each entry point is a preset of the crate's staged RANSAC engine: a
 //! [`Problem`] holding the prepared correspondences, an exact [`Scorer`] in
-//! pixel units, the two-view adaptive cap and a [`Schedule`] for the optional
-//! refit. Candidates are ranked by inlier count, then by the lower sum of
-//! inlier residuals, with an inclusive `residual <= threshold²` test.
+//! pixel units, the two-view adaptive cap and, with `refit`, LO-RANSAC
+//! ([`LoOnNewBest`]) with the problem's local optimization. Candidates are
+//! ranked by inlier count, then by the lower sum of inlier residuals, with an
+//! inclusive `residual <= threshold²` test.
 
-use super::local_optimization::{degensac_recover_fundamental, lo_plus_fundamental};
+use super::lo_lm::{lm, EssentialLm, Pose};
+use super::local_optimization::degensac_recover_fundamental;
 use super::{RansacParams, RansacResult, TwoViewError};
+use crate::pose::essential::decompose_essential;
 use crate::pose::essential_5pt::{essential_5pt_into, MAX_ESSENTIAL_5PT_CANDIDATES};
-use crate::pose::fundamental::fundamental_8point;
+use crate::pose::fundamental::{fundamental_8point, fundamental_8point_indices};
 use crate::pose::fundamental_7pt::fundamental_7point_oriented_into;
+use crate::pose::homography::homography_dlt_indices;
+use crate::pose::homography_4pt2d;
 use crate::pose::normalize::{has_near_collinear_triplet, signed_triangle_areas};
-use crate::pose::{homography_4pt2d, homography_dlt};
+use crate::ransac::engine::lo::{
+    lo_start, AnnealedLsq, InnerRansac, LeastSquaresFit, LocalFit, Loss, ResidualScale, RobustLm,
+    RobustRefine,
+};
 use crate::ransac::engine::{
-    self, AdaptiveCap, Components, CountThenResidual, Incumbent, NoSchedule, NoVerifier, Objective,
-    Problem, Schedule, Score, Scorer, StageContext, Termination, Ties, UniformDraw, Workspace,
+    self, AdaptiveCap, Components, CountThenResidual, Incumbent, LoOnNewBest, NoSchedule,
+    NoVerifier, Objective, Problem, Schedule, Score, Scorer, StageContext, Termination,
+    UniformDraw, Workspace,
 };
 use crate::ransac::is_valid_confidence;
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Coeffs, Soa};
@@ -118,7 +127,8 @@ where
         verifier: NoVerifier,
         scorer,
         schedule,
-        termination,
+        // Stopping on a model below `min_support` would only fail the run.
+        termination: termination.with_min_support(min_support),
     };
     let mut best = Incumbent::new(vec![false; n]);
     let mut ws = Workspace::new(vec![false; n]);
@@ -137,13 +147,6 @@ where
     }
 }
 
-/// Whether a post-sampling refit may run: the schedule only refines a
-/// winner that already passes the minimum-support gate.
-#[inline]
-fn refit_allowed<O>(refit: bool, best: &Incumbent<Mat3F64, O>, min_support: usize) -> bool {
-    refit && best.model.is_some() && best.score.support >= min_support
-}
-
 /// A two-view score from a kernel's `(count, residual sum)`.
 #[inline]
 fn count_then_residual((count, residual): (usize, f64)) -> Score<CountThenResidual> {
@@ -154,7 +157,8 @@ fn count_then_residual((count, residual): (usize, f64)) -> Score<CountThenResidu
 }
 
 /// Inclusive Sampson score of a raw root against the incumbent `bound`, or
-/// `None` when the root provably cannot beat it under [`Ties::Strict`].
+/// `None` when the root provably cannot beat it under
+/// [`Ties::Strict`](crate::ransac::engine::Ties::Strict).
 ///
 /// Minimal samples yield several roots and most cannot win. A division-free
 /// pass bounds the root's support from above and drops roots that cannot
@@ -205,11 +209,20 @@ fn score_sampson_pruned(
 ///   for sampling without replacement reaches `confidence` (default 0.9999).
 ///   A draw whose sample yields no consistent root still counts. Full support
 ///   stops after the current draw.
-/// - **Minimum support:** the winner must have `min_inliers` inliers before
-///   any refit, otherwise the call fails.
-/// - **Refit:** with `refit`, LO+ threshold annealing and then DEGENSAC; each
-///   only replaces the winner with a strictly better model, and the returned
-///   mask, count and `residual_sum` are those of the returned model.
+/// - **Minimum support:** the returned model must have `min_inliers`
+///   inliers, otherwise the call fails. A best model with fewer does not
+///   tighten the adaptive cap.
+/// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
+///   beats all earlier minimal models and has more inliers than any model
+///   optimized before is locally optimized, from draw
+///   `min(50, max_iterations)` on (a model found earlier at that draw, or
+///   when sampling stops): five least-squares fits on random samples of
+///   24 of its inliers, each followed by four eight-point refits on at most
+///   128 inliers annealed from 2× the threshold down to it. DEGENSAC runs
+///   once after sampling.
+///   A polished model replaces the winner only if it is strictly better, and
+///   the returned mask, count and `residual_sum` are those of the returned
+///   model.
 ///
 /// # Errors
 ///
@@ -302,11 +315,20 @@ pub fn ransac_fundamental_with_rng<R: Rng>(
 ///   for sampling without replacement reaches `confidence` (default 0.9999).
 ///   A draw whose sample is degenerate still counts. Full support
 ///   stops after the current draw.
-/// - **Minimum support:** the winner must have `min_inliers` inliers before
-///   any refit, otherwise the call fails.
-/// - **Refit:** with `refit`, LO+ threshold annealing and then DEGENSAC; each
-///   only replaces the winner with a strictly better model, and the returned
-///   mask, count and `residual_sum` are those of the returned model.
+/// - **Minimum support:** the returned model must have `min_inliers`
+///   inliers, otherwise the call fails. A best model with fewer does not
+///   tighten the adaptive cap.
+/// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
+///   beats all earlier minimal models and has more inliers than any model
+///   optimized before is locally optimized, from draw
+///   `min(50, max_iterations)` on (a model found earlier at that draw, or
+///   when sampling stops): five least-squares fits on random samples of
+///   24 of its inliers, each followed by four eight-point refits on at most
+///   128 inliers annealed from 2× the threshold down to it. DEGENSAC runs
+///   once after sampling.
+///   A polished model replaces the winner only if it is strictly better, and
+///   the returned mask, count and `residual_sum` are those of the returned
+///   model.
 ///
 /// # Errors
 ///
@@ -377,7 +399,6 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
     }
     let problem = FundamentalProblem::<SAMPLE_SIZE> {
         points: PointPairs::new(x1, x2),
-        threshold: params.threshold,
         thresh_sq: params.threshold * params.threshold,
         roots: [Mat3F64::ZERO; 3],
         num_roots: 0,
@@ -389,10 +410,23 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
         SAMPLE_SIZE,
         params.confidence,
     );
-    let schedule = FundamentalRefinement {
-        refit: params.refit,
-        min_support: params.min_inliers,
-    };
+    if !params.refit {
+        return run_two_view(
+            problem,
+            SampsonScorer,
+            NoSchedule,
+            termination,
+            params.min_inliers,
+            rng,
+        );
+    }
+    let schedule = LoOnNewBest::new(
+        InnerRansac::FUNDAMENTAL,
+        DegensacRecovery {
+            min_support: params.min_inliers,
+        },
+        lo_start(params.max_iterations),
+    );
     run_two_view(
         problem,
         SampsonScorer,
@@ -406,12 +440,36 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
 /// Seven- or eight-point fundamental matrix estimation in pixel space.
 pub(super) struct FundamentalProblem<'a, const SAMPLE_SIZE: usize> {
     pub(super) points: PointPairs<'a>,
-    /// Inlier threshold in pixels; LO+ anneals multiples of it.
-    pub(super) threshold: f64,
     pub(super) thresh_sq: f64,
     /// Roots of the last minimal sample: up to three for seven points.
     roots: [Mat3F64; 3],
     num_roots: usize,
+}
+
+impl<const SAMPLE_SIZE: usize> LocalFit for FundamentalProblem<'_, SAMPLE_SIZE> {
+    #[inline]
+    fn min_fit(&self) -> usize {
+        8
+    }
+
+    fn scaled_residuals(&self, f: &Mat3F64, out: &mut [f64]) {
+        scaled_sampson(f, &self.points, self.thresh_sq, out);
+    }
+}
+
+impl<const SAMPLE_SIZE: usize> LeastSquaresFit for FundamentalProblem<'_, SAMPLE_SIZE> {
+    fn fit(&self, idx: &[usize], out: &mut Vec<Mat3F64>) {
+        out.extend(fundamental_8point_indices(self.points.x1, self.points.x2, idx).ok());
+    }
+}
+
+/// Sampson distances of `f` divided by `thresh_sq`, non-finite as infinity.
+fn scaled_sampson(f: &Mat3F64, points: &PointPairs<'_>, thresh_sq: f64, out: &mut [f64]) {
+    let c = coeffs(f);
+    let scale = ResidualScale::new(thresh_sq);
+    for (o, (&p1, &p2)) in out.iter_mut().zip(points.x1.iter().zip(points.x2)) {
+        *o = scale.apply(sampson::sampson(&c, p1, p2));
+    }
 }
 
 impl<const SAMPLE_SIZE: usize> Problem for FundamentalProblem<'_, SAMPLE_SIZE> {
@@ -492,15 +550,14 @@ impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for S
     }
 }
 
-/// The fundamental-matrix refit: LO+ threshold annealing, then DEGENSAC,
-/// once after sampling.
-struct FundamentalRefinement {
-    refit: bool,
+/// DEGENSAC once after LO-RANSAC, on a winner that passes the
+/// minimum-support gate.
+struct DegensacRecovery {
     min_support: usize,
 }
 
 impl<'a, const SAMPLE_SIZE: usize, Sc, T, R> Schedule<FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, R>
-    for FundamentalRefinement
+    for DegensacRecovery
 where
     Sc: Scorer<FundamentalProblem<'a, SAMPLE_SIZE>, Objective = CountThenResidual>,
     T: Termination,
@@ -510,14 +567,12 @@ where
         &mut self,
         stage: &mut StageContext<'_, FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, R>,
     ) {
-        if !refit_allowed(self.refit, stage.best, self.min_support) {
+        if stage.best.model.is_none() || stage.best.score.support < self.min_support {
             return;
         }
-        lo_plus_fundamental(stage);
-        // DEGENSAC safety net: if the LO+ winner sits on a dominant-plane
-        // local optimum (Chum'04), recover the true F via [e']× H. No-op when
-        // the scene is non-planar; the strict-improve gate guarantees we
-        // never regress from the polished F.
+        // If the winner sits on a dominant-plane local optimum (Chum'04),
+        // recover the true F via [e']× H. No-op when the scene is non-planar;
+        // the strict-improve gate guarantees we never regress.
         degensac_recover_fundamental(stage);
     }
 }
@@ -548,8 +603,8 @@ where
 /// * `x2` - Corresponding pixel coordinates in the second image.
 /// * `k1` - Intrinsics of the first camera.
 /// * `k2` - Intrinsics of the second camera.
-/// * `params` - Sampling budget, pixel threshold, minimum support, seed and
-///   confidence. `refit` is ignored.
+/// * `params` - Sampling budget, pixel threshold, minimum support, seed,
+///   confidence and `refit` (LO-RANSAC).
 ///
 /// # Returns
 ///
@@ -564,8 +619,16 @@ where
 /// - **Stopping:** after `max_iterations` draws, or once the adaptive bound
 ///   for sampling without replacement reaches `confidence` (default 0.9999).
 ///   Full support stops after the current draw.
-/// - **Minimum support:** the winner must have `min_inliers` inliers.
-/// - **Refit:** none.
+/// - **Minimum support:** the returned model must have `min_inliers` inliers.
+///   A best model with fewer does not tighten the adaptive cap.
+/// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
+///   beats all earlier minimal models and has more inliers than any model
+///   refined before is refined, from draw
+///   `min(50, max_iterations)` on (a model found earlier at that draw, or
+///   when sampling stops), by robust Levenberg–Marquardt in `(R, t)` on the
+///   Sampson error of all matches: Geman-McClure loss, width three times the
+///   model's inlier noise scale, at most ten iterations. A refined model
+///   replaces the winner only if it is strictly better.
 ///
 /// # Errors
 ///
@@ -630,14 +693,7 @@ pub fn ransac_essential_5pt_with_rng<R: Rng>(
     }
     let problem = EssentialProblem::new_pixel(x1, x2, k1, k2, params.threshold)?;
     let termination = AdaptiveCap::new(params.max_iterations, x1.len(), 5, params.confidence);
-    run_two_view(
-        problem,
-        EssentialSampsonScorer,
-        NoSchedule,
-        termination,
-        params.min_inliers,
-        rng,
-    )
+    run_essential(problem, termination, params, rng)
 }
 
 /// Estimate an **essential matrix** with RANSAC using the Nistér 5-point
@@ -648,8 +704,8 @@ pub fn ransac_essential_5pt_with_rng<R: Rng>(
 /// with inclusive Sampson threshold `d ≤ params.threshold²` in squared
 /// normalized units (see [`RansacParams::DEFAULT_NORMALIZED`]).
 ///
-/// Non-minimal refitting is skipped (`params.refit` is ignored) until a
-/// whole-inlier-set essential refit is implemented.
+/// With `params.refit` (default) it runs LO-RANSAC as
+/// [`ransac_essential_5pt`] does, in normalized units.
 ///
 /// # Arguments
 ///
@@ -725,10 +781,35 @@ pub fn ransac_essential_5pt_normalized_with_rng<R: Rng>(
     }
     let problem = EssentialProblem::new_normalized(x1, x2, params.threshold);
     let termination = AdaptiveCap::new(params.max_iterations, x1.len(), 5, params.confidence);
+    run_essential(problem, termination, params, rng)
+}
+
+/// Run a five-point essential preset, with LO-RANSAC when `params.refit`.
+fn run_essential<Sp: EssentialSpace, R: Rng>(
+    problem: EssentialProblem<'_, Sp>,
+    termination: AdaptiveCap,
+    params: &RansacParams,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    if !params.refit {
+        return run_two_view(
+            problem,
+            EssentialSampsonScorer,
+            NoSchedule,
+            termination,
+            params.min_inliers,
+            rng,
+        );
+    }
+    let schedule = LoOnNewBest::new(
+        RobustLm::ESSENTIAL,
+        NoSchedule,
+        lo_start(params.max_iterations),
+    );
     run_two_view(
         problem,
         EssentialSampsonScorer,
-        NoSchedule,
+        schedule,
         termination,
         params.min_inliers,
         rng,
@@ -741,6 +822,8 @@ pub fn ransac_essential_5pt_normalized_with_rng<R: Rng>(
 trait EssentialSpace {
     fn sample_points<'a>(&'a self, points: &'a PointPairs<'a>) -> (&'a [Vec2F64], &'a [Vec2F64]);
     fn to_scoring_matrix(&self, e: &Mat3F64) -> Mat3F64;
+    /// `(A, B)` with scoring matrix `A E B`.
+    fn lift(&self) -> (Mat3F64, Mat3F64);
 }
 
 /// Direct scoring in calibrated normalized image coordinates.
@@ -755,6 +838,10 @@ impl EssentialSpace for NormalizedSpace {
     #[inline]
     fn to_scoring_matrix(&self, e: &Mat3F64) -> Mat3F64 {
         *e
+    }
+
+    fn lift(&self) -> (Mat3F64, Mat3F64) {
+        (Mat3F64::IDENTITY, Mat3F64::IDENTITY)
     }
 }
 
@@ -776,6 +863,10 @@ impl EssentialSpace for PixelSpace {
     #[inline]
     fn to_scoring_matrix(&self, e: &Mat3F64) -> Mat3F64 {
         self.k2_inv_t * *e * self.k1_inv
+    }
+
+    fn lift(&self) -> (Mat3F64, Mat3F64) {
+        (self.k2_inv_t, self.k1_inv)
     }
 }
 
@@ -834,6 +925,51 @@ impl<'a> EssentialProblem<'a, PixelSpace> {
             thresh_sq: threshold * threshold,
             candidates: Vec::with_capacity(MAX_ESSENTIAL_5PT_CANDIDATES),
         })
+    }
+}
+
+impl<Sp: EssentialSpace> LocalFit for EssentialProblem<'_, Sp> {
+    #[inline]
+    fn min_fit(&self) -> usize {
+        8
+    }
+
+    fn scaled_residuals(&self, e: &Mat3F64, out: &mut [f64]) {
+        let f = self.space.to_scoring_matrix(e);
+        scaled_sampson(&f, &self.points, self.thresh_sq, out);
+    }
+}
+
+impl<Sp: EssentialSpace> RobustRefine for EssentialProblem<'_, Sp> {
+    fn refine(
+        &self,
+        seed: &Mat3F64,
+        idx: &[usize],
+        loss: Loss,
+        width_sq: f64,
+        iterations: usize,
+    ) -> Option<Mat3F64> {
+        // The LM works in threshold units; at a zero (or underflowed)
+        // threshold there are none, so the seed stays as it is.
+        let inv_thr = 1.0 / self.thresh_sq.sqrt();
+        if !inv_thr.is_finite() {
+            return None;
+        }
+        let (a, b) = self.space.lift();
+        let fit = EssentialLm {
+            x1: self.points.x1,
+            x2: self.points.x2,
+            a,
+            b,
+            inv_thr,
+        };
+        // Any of the four decompositions gives the same epipolar residuals.
+        let (r, t) = decompose_essential(seed)?[0];
+        let t = t.normalize();
+        if !(t.x.is_finite() && t.y.is_finite() && t.z.is_finite()) {
+            return None;
+        }
+        Some(lm(&fit, &Pose { r, t }, idx, loss, width_sq, iterations).essential())
     }
 }
 
@@ -912,12 +1048,16 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 
 /// Estimate a homography with RANSAC using the 4-point solver.
 ///
+/// Pass [`RansacParams::DEFAULT_HOMOGRAPHY`] for the tuned defaults:
+/// [`RansacParams::default`] has the epipolar presets' 0.5 px threshold.
+///
 /// # Arguments
 ///
 /// * `x1` - Pixel coordinates in the first image (at least four points).
 /// * `x2` - Corresponding pixel coordinates in the second image.
 /// * `params` - Sampling budget, pixel threshold, minimum support, seed,
-///   confidence and refit flag.
+///   confidence and refit flag; [`RansacParams::DEFAULT_HOMOGRAPHY`] has the
+///   tuned 4 px threshold.
 ///
 /// # Returns
 ///
@@ -936,12 +1076,18 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 ///   draws. (Unlike the internal H arm of
 ///   [`super::TwoViewEstimator`], standalone `ransac_homography` does not
 ///   apply a 200-draw stagnation early exit.)
-/// - **Minimum support:** the winner must have `min_inliers` inliers before
-///   the refit, otherwise the call fails.
-/// - **Refit:** with `refit`, a DLT over the inliers is scored on all matches
-///   at the threshold and replaces the model only if it has more inliers, or
-///   as many with a lower residual sum. `inliers`, `inlier_count` and
-///   `residual_sum` always describe the returned `model`.
+/// - **Minimum support:** the returned model must have `min_inliers`
+///   inliers, otherwise the call fails. A best model with fewer does not
+///   tighten the adaptive cap.
+/// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
+///   beats all earlier minimal models and has more inliers than any model
+///   optimized before is locally optimized, from draw
+///   `min(50, max_iterations)` on (a model found earlier at that draw, or
+///   when sampling stops): four DLT refits on its inliers at thresholds
+///   annealed from 4× the threshold down to it, each on at most 512 of them.
+///   A refit replaces the model only if it has more inliers, or as many with
+///   a lower residual sum. `inliers`, `inlier_count` and `residual_sum`
+///   always describe the returned `model`.
 ///
 /// # Errors
 ///
@@ -1037,10 +1183,21 @@ fn ransac_homography_impl<R: Rng>(
     if let Some(limit) = stagnation {
         termination = termination.with_stagnation(limit);
     }
-    let schedule = HomographyRefit {
-        refit: params.refit,
-        min_support: params.min_inliers,
-    };
+    if !params.refit {
+        return run_two_view(
+            problem,
+            TransferScorer,
+            NoSchedule,
+            termination,
+            params.min_inliers,
+            rng,
+        );
+    }
+    let schedule = LoOnNewBest::new(
+        AnnealedLsq::HOMOGRAPHY,
+        NoSchedule,
+        lo_start(params.max_iterations),
+    );
     run_two_view(
         problem,
         TransferScorer,
@@ -1068,6 +1225,30 @@ impl HomographyProblem<'_> {
             s2[i] = [self.points.x2[idx].x, self.points.x2[idx].y];
         }
         (s1, s2)
+    }
+}
+
+impl LocalFit for HomographyProblem<'_> {
+    #[inline]
+    fn min_fit(&self) -> usize {
+        4
+    }
+
+    fn scaled_residuals(&self, h: &Mat3F64, out: &mut [f64]) {
+        let c = coeffs(h);
+        let scale = ResidualScale::new(self.thresh_sq);
+        for (o, (&p1, &p2)) in out
+            .iter_mut()
+            .zip(self.points.x1.iter().zip(self.points.x2))
+        {
+            *o = scale.apply(transfer::transfer(&c, p1, p2));
+        }
+    }
+}
+
+impl LeastSquaresFit for HomographyProblem<'_> {
+    fn fit(&self, idx: &[usize], out: &mut Vec<Mat3F64>) {
+        out.extend(homography_dlt_indices(self.points.x1, self.points.x2, idx).ok());
     }
 }
 
@@ -1125,44 +1306,6 @@ impl Scorer<HomographyProblem<'_>> for TransferScorer {
         ws: &mut Workspace,
     ) -> Score<CountThenResidual> {
         count_then_residual(problem.points.transfer(h, problem.thresh_sq, &mut ws.mask))
-    }
-}
-
-/// The homography refit: a DLT over the final inliers.
-struct HomographyRefit {
-    refit: bool,
-    min_support: usize,
-}
-
-impl<'a, Sc, T, R> Schedule<HomographyProblem<'a>, Sc, T, R> for HomographyRefit
-where
-    Sc: Scorer<HomographyProblem<'a>, Objective = CountThenResidual>,
-    T: Termination,
-{
-    /// The best 4-point sample passes many inliers, but those 4 points may
-    /// not be a well-conditioned basis for H. A DLT across the full inlier
-    /// set averages out that variance. The refit is scored on all matches at
-    /// the run's threshold and kept only if it beats the incumbent strictly
-    /// (more inliers, or as many with a lower residual sum), since the DLT may
-    /// have overfit a borderline inlier. A kept refit brings its own mask,
-    /// count and score.
-    fn final_fit(&mut self, stage: &mut StageContext<'_, HomographyProblem<'a>, Sc, T, R>) {
-        let best = &*stage.best;
-        if !refit_allowed(self.refit, best, self.min_support) || best.score.support < 4 {
-            return;
-        }
-        let points = &stage.problem.points;
-        let inlier_points = |pts: &[Vec2F64]| -> Vec<Vec2F64> {
-            pts.iter()
-                .zip(&best.inliers)
-                .filter_map(|(p, &keep)| keep.then_some(*p))
-                .collect()
-        };
-        let Ok(h_refit) = homography_dlt(&inlier_points(points.x1), &inlier_points(points.x2))
-        else {
-            return;
-        };
-        stage.consider_derived(&h_refit, Ties::Strict);
     }
 }
 
@@ -1257,6 +1400,8 @@ fn sample_area_tolerance(span: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pose::homography_dlt;
+    use crate::ransac::engine::{LocalOptimizer, Seed, Ties};
     use rand::{rngs::StdRng, SeedableRng};
 
     #[test]
@@ -1393,8 +1538,9 @@ mod tests {
         }
     }
 
-    /// Run the refit schedule on an incumbent `h0` scored on all matches;
-    /// returns the incumbent before and after the final fit.
+    /// Run the homography's local optimization from a seed `h0` that is
+    /// also the incumbent (scored on all matches); returns the incumbent
+    /// before and after.
     fn refit(x1: &[Vec2F64], x2: &[Vec2F64], h0: Mat3F64) -> (Fit, Fit) {
         let n = x1.len();
         let problem = problem(x1, x2);
@@ -1402,6 +1548,11 @@ mod tests {
         let mut ws = Workspace::new(vec![false; n]);
         let mut best = Incumbent::new(vec![false; n]);
         let s = scorer.score_full(&problem, &h0, &mut ws);
+        let seed = Seed {
+            model: h0,
+            score: s,
+            mask: ws.mask.clone(),
+        };
         assert!(best.consider(&h0, s, &mut ws.mask, Ties::Strict));
         let before = score(x1, x2, h0);
         let mut termination = AdaptiveCap::new(1, n, 4, 0.99);
@@ -1416,11 +1567,8 @@ mod tests {
             draws: 1,
             improved: false,
         };
-        HomographyRefit {
-            refit: true,
-            min_support: 4,
-        }
-        .final_fit(&mut stage);
+        let mut lo = AnnealedLsq::HOMOGRAPHY;
+        LocalOptimizer::optimize(&mut lo, &mut stage, &seed);
         let after = Fit {
             model: best.model.expect("the incumbent keeps a model"),
             inliers: best.inliers,
@@ -1436,7 +1584,7 @@ mod tests {
     }
 
     #[test]
-    fn homography_refit_swaps_one_inlier_at_equal_count() {
+    fn homography_lo_swaps_one_inlier_at_equal_count() {
         let (mut x1, mut x2) = lattice();
         let a = push(&mut x1, &mut x2, (200.0, 150.0), 1.4);
         let b = push(&mut x1, &mut x2, (100.0, 250.0), -0.7);
@@ -1445,14 +1593,14 @@ mod tests {
         assert_eq!(before.support, 21);
         assert!(before.inliers[a] && !before.inliers[b]);
 
-        assert_ne!(after.model, h0, "the DLT refit must be kept");
+        assert_ne!(after.model, h0, "a DLT refit must be kept");
         assert!(!after.inliers[a] && after.inliers[b]);
         assert_eq!(after.support, 21);
         assert_describes_its_model(&x1, &x2, &after);
     }
 
     #[test]
-    fn homography_refit_that_loses_an_inlier_is_rejected() {
+    fn homography_lo_refit_that_loses_an_inlier_is_rejected() {
         let (mut x1, mut x2) = lattice();
         let a = push(&mut x1, &mut x2, (200.0, 150.0), 1.4);
         let h0 = shifted(h_true(), 0.6);
@@ -1463,8 +1611,10 @@ mod tests {
         assert_eq!(after, before);
     }
 
+    /// The seed misses twelve matches 1.5 px from it; the first refit, at
+    /// 4× the threshold, takes them in, and the result keeps all 32.
     #[test]
-    fn homography_refit_with_more_inliers_wins_despite_a_higher_residual() {
+    fn homography_lo_gains_the_inliers_the_seed_missed() {
         let (mut x1, mut x2) = lattice();
         for i in 0..12 {
             let at = (50.0 + (i % 4) as f64 * 100.0, 50.0 + (i / 4) as f64 * 100.0);
@@ -1475,28 +1625,27 @@ mod tests {
         assert_eq!(before.support, 20);
 
         assert_eq!(after.support, 32);
-        assert!(after.residual > before.residual);
         assert_describes_its_model(&x1, &x2, &after);
     }
 
     #[test]
-    fn homography_refit_on_full_support_keeps_the_full_mask() {
+    fn homography_lo_on_full_support_keeps_the_full_mask() {
         let (x1, x2) = lattice();
         let h0 = shifted(h_true(), 0.2);
         let (before, after) = refit(&x1, &x2, h0);
         assert_eq!(before.support, 20);
 
-        assert_ne!(after.model, h0, "the DLT refit must be kept");
+        assert_ne!(after.model, h0, "a DLT refit must be kept");
         assert_eq!(after.inliers, vec![true; 20]);
         assert_eq!(after.support, 20);
         assert_describes_its_model(&x1, &x2, &after);
     }
 
-    /// A refit whose DLT fails leaves the incumbent as it was. Every second
+    /// Local optimization whose DLT fails leaves the incumbent as it was. Every second
     /// point sits at (100, 100), which makes the DLT system singular; the rank-1
     /// `h0` maps every first point there, so all 20 matches are inliers.
     #[test]
-    fn homography_refit_that_fails_keeps_the_incumbent() {
+    fn homography_lo_refit_that_fails_keeps_the_incumbent() {
         let (x1, _) = lattice();
         let x2 = vec![Vec2F64::new(100.0, 100.0); x1.len()];
         let h0 = Mat3F64::from_cols(

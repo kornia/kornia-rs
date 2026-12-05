@@ -1,98 +1,12 @@
-//! Post-sampling refinement of a fundamental-matrix winner: LO+ threshold
-//! annealing and DEGENSAC dominant-plane recovery.
+//! Post-sampling DEGENSAC dominant-plane recovery of a fundamental-matrix
+//! winner.
 
 use super::ransac::{sample_is_degenerate, FundamentalProblem};
-use crate::pose::fundamental::fundamental_8point;
 use crate::pose::homography_4pt2d;
 use crate::ransac::engine::{CountThenResidual, Scorer, StageContext, Termination, Ties};
 use crate::ransac::residuals::{coeffs, transfer, Soa};
-use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
+use kornia_algebra::{Mat3F64, Vec3F64};
 use rand::Rng;
-
-/// OpenCV USAC-style LO+ inner refit (Lebeda 2012 +
-/// `cv::usac::InnerIterativeLocalOptimizationImpl`). Polishes a fundamental-
-/// matrix candidate via *expand-then-contract* threshold annealing and
-/// returns whichever model beats the input under a strict-improve gate at the
-/// base threshold.
-///
-/// One pass schedule: 4.0×, 3.4×, 2.8×, 2.2×, 1.6×, 1.0× — matches OpenCV's
-/// `threshold_multiplier=4`, `lo_inner_iters=5`, ending at base. The full LO+
-/// loop runs the schedule **`LO_OUTER_ITERS=3`** times back-to-back — each
-/// outer iteration starts from the previous winner, so successive refits
-/// converge from increasingly clean inlier sets. OpenCV's USAC default is 5
-/// outer iters; 3 is the empirical sweet spot for our pipeline (extra iters
-/// past 3 plateau on accuracy but still pay the 8-pt cost).
-///
-/// Every refit is a derived candidate: scored exhaustively at the base
-/// threshold and offered to the incumbent under [`Ties::Strict`], so the
-/// result is never worse than the input.
-pub(super) fn lo_plus_fundamental<'p, const SAMPLE_SIZE: usize, Sc, T, R>(
-    stage: &mut StageContext<'_, FundamentalProblem<'p, SAMPLE_SIZE>, Sc, T, R>,
-) where
-    Sc: Scorer<FundamentalProblem<'p, SAMPLE_SIZE>, Objective = CountThenResidual>,
-    T: Termination,
-{
-    const LO_MULTIPLIERS: [f64; 6] = [4.0, 3.4, 2.8, 2.2, 1.6, 1.0];
-    const LO_OUTER_ITERS: usize = 3;
-    let Some(mut model) = stage.best.model else {
-        return;
-    };
-    if stage.best.score.support < 8 {
-        return;
-    }
-    let problem = stage.problem;
-    let points = &problem.points;
-    let base_threshold = problem.threshold;
-    let n = points.len();
-    let mut fit_mask = vec![false; n];
-    let mut inl_x1: Vec<Vec2F64> = Vec::with_capacity(n);
-    let mut inl_x2: Vec<Vec2F64> = Vec::with_capacity(n);
-    for outer in 0..LO_OUTER_ITERS {
-        let prev = stage.best.score.objective;
-        for &mult in &LO_MULTIPLIERS {
-            // Recompute the fit mask from the *current best* model at this
-            // multiplier so each step picks up correspondences matching the
-            // polished F, not a previous step's F. The last multiplier, 1.0,
-            // re-scores the running best at the base threshold: the inlier
-            // set has drifted as `model` evolved, so the cached incumbent
-            // mask would be stale. (`threshold * 1.0` squares to exactly the
-            // base threshold squared.)
-            let virt_t = base_threshold * mult;
-            let (virt_count, _) = points.sampson(&model, virt_t * virt_t, &mut fit_mask);
-            if virt_count < 8 {
-                break;
-            }
-
-            inl_x1.clear();
-            inl_x2.clear();
-            for (i, &keep) in fit_mask.iter().enumerate() {
-                if keep {
-                    inl_x1.push(points.x1[i]);
-                    inl_x2.push(points.x2[i]);
-                }
-            }
-            let Ok(f_refit) = fundamental_8point(&inl_x1, &inl_x2) else {
-                break;
-            };
-
-            // Strict-improve at base threshold — never let a polished F drift
-            // onto a dominant-plane local optimum that scores well on count
-            // but produces a wrong (R, t) downstream.
-            if stage.consider_derived(&f_refit, Ties::Strict) {
-                model = f_refit;
-            }
-        }
-        // Convergence: if this outer pass produced no improvement, further
-        // passes will only repeat the same fixed-point. Save the work.
-        let current = stage.best.score.objective;
-        if outer + 1 < LO_OUTER_ITERS
-            && current.count == prev.count
-            && current.residual >= prev.residual
-        {
-            break;
-        }
-    }
-}
 
 /// DEGENSAC (Chum 2004) post-RANSAC degeneracy recovery for fundamental
 /// matrices.

@@ -9,7 +9,7 @@
 //!     │
 //!     │   ── rayon::join ──────────────────────────────────────────────
 //!     ├─→ RANSAC + 7-point fundamental → F → enforce(σ,σ,0) → E (default)
-//!     │   (NEON Sampson scoring in pixel space; LO+ refit on inliers)
+//!     │   (NEON Sampson scoring in pixel space; LO-RANSAC)
 //!     │   *or* 5-point Nistér → E (on-manifold by construction) if the
 //!     │   builder is given an [`EssentialNister5ptSolver`] (translation-
 //!     │   priority path)
@@ -88,6 +88,7 @@ use crate::pose::{
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::{rngs::ChaCha12Rng, Rng, SeedableRng};
 
+mod lo_lm;
 mod local_optimization;
 mod ransac;
 #[cfg(test)]
@@ -169,7 +170,9 @@ pub struct RansacParams {
     /// [`ransac_homography`]; normalized image units for
     /// [`ransac_essential_5pt_normalized`].
     pub threshold: f64,
-    /// Minimum number of inliers required for acceptance.
+    /// Minimum number of inliers required for acceptance. A best model with
+    /// fewer does not tighten the adaptive stopping cap, so sampling goes on
+    /// (up to `max_iterations`) while no model would be accepted.
     pub min_inliers: usize,
     /// Optional RNG seed for deterministic runs (`Some(0)` by default;
     /// `None` draws a random seed).
@@ -177,30 +180,54 @@ pub struct RansacParams {
     /// Probability of sampling at least one all-inlier minimal set, finite
     /// and strictly in `(0, 1)`. Default `0.9999`.
     pub confidence: f64,
-    /// If true, after the main RANSAC loop refit the model across all inliers
-    /// (LO+ and DEGENSAC for fundamental; DLT for homography). The refit is
-    /// scored on all matches and kept only if it strictly improves the
-    /// `(inlier_count, -residual_sum)` objective; the result's mask, count and
-    /// residual sum are then the refit's. Ignored by essential estimation.
+    /// If true (default), run LO-RANSAC: each minimal model that beats all
+    /// earlier minimal models and has more inliers than any model optimized
+    /// before is locally optimized, from draw
+    /// `min(50, max_iterations)` on, with the preset's local optimization
+    /// (inner-RANSAC least squares for fundamental, robust
+    /// Levenberg–Marquardt in `(R, t)` for essential, annealed DLT refits for
+    /// homography); fundamental estimation then runs DEGENSAC. A polished
+    /// model replaces the winner only if it strictly improves the
+    /// `(inlier_count, -residual_sum)` objective, and the result's mask,
+    /// count and residual sum are the returned model's. The adaptive stopping
+    /// bound tightens with the polished support, so a run with `refit` can
+    /// stop earlier than one without and, on some seeds, return fewer
+    /// inliers. `false` returns the best minimal-sample model.
     pub refit: bool,
 }
 
 impl RansacParams {
-    /// Pixel-space defaults: 2000 iterations, 1 px, 15 inliers, seed 0,
-    /// confidence 0.9999, no refit.
+    /// Pixel-space defaults: 2000 iterations, 0.5 px, 15 inliers, seed 0,
+    /// confidence 0.9999, LO-RANSAC (`refit`). The threshold is the best
+    /// LO-RANSAC threshold for [`ransac_fundamental`] and
+    /// [`ransac_essential_5pt`] on the St Peter's Square tuning pairs of the
+    /// CVPR 2020 RANSAC tutorial (#1463), and [`TwoViewEstimator`] uses it in
+    /// its epipolar arm. Homographies have their own thresholds:
+    /// [`Self::DEFAULT_HOMOGRAPHY`] for [`ransac_homography`] and
+    /// [`TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC`] for the estimator's
+    /// homography arm.
     pub const DEFAULT: Self = Self {
         max_iterations: 2000,
-        threshold: 1.0,
+        threshold: 0.5,
         min_inliers: 15,
         random_seed: Some(0),
         confidence: 0.9999,
-        refit: false,
+        refit: true,
+    };
+
+    /// Defaults for [`ransac_homography`]: [`Self::DEFAULT`] with a 4 px
+    /// threshold, the best LO-RANSAC threshold on the HPatchesSeq validation
+    /// pairs of the same tutorial.
+    pub const DEFAULT_HOMOGRAPHY: Self = Self {
+        threshold: 4.0,
+        ..Self::DEFAULT
     };
 
     /// Normalized-coordinate defaults for [`ransac_essential_5pt_normalized`]:
-    /// threshold `1e-3` in normalized image units (≈ 1 px at f = 1000 px).
+    /// threshold `5e-4` in normalized image units (≈ 0.5 px at f = 1000 px,
+    /// matching [`Self::DEFAULT`]).
     pub const DEFAULT_NORMALIZED: Self = Self {
-        threshold: 1e-3,
+        threshold: 5e-4,
         ..Self::DEFAULT
     };
 }
@@ -262,7 +289,7 @@ pub struct EpipolarFit {
     /// Cached inlier popcount.
     pub inlier_count: usize,
     /// Residual threshold the solver classified inliers at — fed to a
-    /// downstream [`PoseRefiner`] for derived sub-thresholds (e.g. LO+ anneal).
+    /// downstream [`PoseRefiner`] for derived sub-thresholds (e.g. its annealing).
     pub residual_threshold: f64,
 }
 
@@ -631,12 +658,17 @@ impl Default for TwoViewEstimator {
 
 impl TwoViewEstimator {
     /// RANSAC settings of the homography arm in [`Self::builder`]:
-    /// [`RansacParams::DEFAULT`] with `confidence: 0.99` and `refit: true`.
-    /// Without the refit the four-point homography undercounts a noisy plane's
-    /// inliers and loses the model selection to F. The homography arm also
-    /// applies a 200-draw stagnation early exit (not applied to standalone
+    /// [`RansacParams::DEFAULT`] with a 1 px threshold, `confidence: 0.99`
+    /// and `refit: true`. Without the refit the four-point homography
+    /// undercounts a noisy plane's inliers and loses the model selection to
+    /// F; at the epipolar arm's 0.5 px it does too. A larger threshold, such
+    /// as [`RansacParams::DEFAULT_HOMOGRAPHY`]'s 4 px, makes it win on
+    /// non-planar scenes instead (57 of 300 St Peter's Square tuning pairs,
+    /// pose mAA@10° 0.30 against 0.54). The homography arm also applies a
+    /// 200-draw stagnation early exit (not applied to standalone
     /// [`ransac_homography`]).
     pub const DEFAULT_HOMOGRAPHY_RANSAC: RansacParams = RansacParams {
+        threshold: 1.0,
         confidence: 0.99,
         refit: true,
         ..RansacParams::DEFAULT
@@ -690,8 +722,13 @@ impl TwoViewEstimatorBuilder {
         self
     }
 
-    /// Skip nonlinear refinement entirely. Equivalent to
+    /// Skip the post-cheirality pose refinement. Equivalent to
     /// `.refiner(NoopRefiner)`.
+    ///
+    /// The RANSAC arms keep their LO-RANSAC, which for
+    /// [`EssentialNister5ptSolver`] is a robust Levenberg–Marquardt during
+    /// sampling. To run no nonlinear refinement at all, also pass solvers and
+    /// homography parameters with `refit: false`.
     pub fn no_refinement(self) -> Self {
         self.refiner(NoopRefiner)
     }
@@ -852,9 +889,10 @@ impl TwoViewEstimator {
     ///    selection vote). A 200-iter no-improvement break shortcuts the
     ///    wasted work; confidence dropped to 0.99 since H is a model-
     ///    selection oracle, not a final-product matrix.
-    /// 4. **LO+ for F** (Lebeda 2012). Outer-iterated expand-then-contract
-    ///    schedule (4×, 3.4×, …, 1×) × 3 outer rounds; strict-improve gate at
-    ///    the base threshold. **DEGENSAC** (Chum 2004) recovers from
+    /// 4. **LO-RANSAC** in both arms (Lebeda et al. 2012): from draw
+    ///    `min(50, max_iterations)` on, each new best minimal model that gains
+    ///    support is locally optimized (inner-RANSAC least squares for F,
+    ///    annealed DLT refits for H). **DEGENSAC** (Chum 2004) recovers from
     ///    dominant-plane degeneracy via F = [e′]ₓ H when ≥75% of F's inliers
     ///    are explained by a single plane.
     /// 5. **Two-stage cheirality vote**. `count_cheirality_fast` runs a
