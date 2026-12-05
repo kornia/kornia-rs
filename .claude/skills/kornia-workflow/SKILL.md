@@ -54,8 +54,9 @@ Without pixi: `python3 scripts/check_skills.py` (stdlib only), `cargo test --fea
 
 1. Start the PR body from `.github/pull_request_template.md` and fill every
    section (`gh pr create --body-file`; `--body` text skips the template).
-   Linked issue: `Fixes #123` / `Closes #123`; say on the issue that you are
-   working on it.
+   Linked issue: `Fixes #123` / `Closes #123`; the issue must be assigned to
+   you by a core maintainer first, or `.github/workflows/issue-assignment.yml`
+   closes the PR.
 2. Small, one concern, only what the issue asks. Out-of-scope hunks block
    review (`kornia-code-review`); split them into their own PRs.
 3. Paste the commands you actually ran and their output, including failures
