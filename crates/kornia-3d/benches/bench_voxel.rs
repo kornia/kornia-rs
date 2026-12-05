@@ -23,14 +23,14 @@
 //! Single-thread numbers: `RAYON_NUM_THREADS=1`.
 //! Baselines on the same inputs: `benches/bench_voxel_baselines.py`.
 
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
 use kornia_3d::pointcloud::filter::{
     radius_inlier_indices, statistical_inlier_indices, OutlierFilter,
 };
 use kornia_3d::pointcloud::PointCloud;
 use kornia_3d::voxel::{
     remove_sparse_voxels, voxel_downsample, DownsampleMode, VoxelConnectivity, VoxelDownsampler,
-    VoxelLayout, VoxelView,
+    VoxelLayout, VoxelPointMap, VoxelView,
 };
 
 const SIZES: [usize; 2] = [100_000, 1_000_000];
@@ -273,5 +273,52 @@ fn bench_voxel(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_voxel);
+/// KISS-ICP-style local map (20 points a voxel, at `VOXEL_M` so the 4 m cube
+/// spans 64k voxels as an outdoor scan does at 1 m): build, one nearest-point
+/// query per point within a voxel, and a frame-like add + evict.
+fn bench_point_map(c: &mut Criterion) {
+    let mut group = c.benchmark_group("VoxelPointMap");
+    group.sample_size(10);
+    for n in SIZES {
+        let id = format!("{}k", n / 1000);
+        let pts = points(n);
+        group.bench_function(BenchmarkId::new("build", &id), |b| {
+            b.iter(|| {
+                let mut map = VoxelPointMap::new(VOXEL_M, 20).unwrap();
+                map.add_points(&pts);
+                map
+            })
+        });
+        let mut map = VoxelPointMap::new(VOXEL_M, 20).unwrap();
+        map.add_points(&pts);
+        // Queries off the stored points, as ICP correspondences are.
+        let shifted: Vec<[f64; 3]> = pts
+            .iter()
+            .map(|p| [p[0] + 0.37 * VOXEL_M, p[1] - 0.21 * VOXEL_M, p[2]])
+            .collect();
+        group.bench_function(BenchmarkId::new("closest_within_voxel", &id), |b| {
+            b.iter(|| {
+                shifted
+                    .iter()
+                    .filter_map(|q| map.closest_within(q, VOXEL_M))
+                    .count()
+            })
+        });
+        let origin = [EXTENT_M * 0.5; 3];
+        group.bench_function(BenchmarkId::new("add_and_remove_far", &id), |b| {
+            b.iter_batched(
+                || map.clone(),
+                |mut m| {
+                    m.add_points(&shifted);
+                    m.remove_far(&origin, EXTENT_M * 0.4);
+                    m
+                },
+                BatchSize::LargeInput,
+            )
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_voxel, bench_point_map);
 criterion_main!(benches);
