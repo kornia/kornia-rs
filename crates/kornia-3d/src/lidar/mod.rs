@@ -19,14 +19,18 @@
 //! p_ref = T(t_ref)⁻¹ · T(t_i) · p_i
 //! ```
 
-use kornia_algebra::{Mat3F64, Vec3F64, SE3F64};
+use kornia_algebra::{Vec3F64, SE3F64};
 use rayon::prelude::*;
 
+use crate::linalg::transform_points3d_slice;
 use crate::pointcloud::PointCloud;
 
-/// Minimum point count before parallelizing per-point transforms across Rayon threads,
-/// and minimum chunk size per Rayon task to prevent over-splitting.
+/// Minimum point count before parallelizing per-point transforms across Rayon threads.
 const PAR_MIN_POINTS: usize = 2048;
+
+/// Chunk length per Rayon task (`PAR_MIN_POINTS / 2`), allowing Rayon to split scans
+/// into at least two tasks as soon as `len >= PAR_MIN_POINTS`.
+const PAR_CHUNK_LEN: usize = PAR_MIN_POINTS / 2;
 
 /// Errors returned by [`crate::lidar`] constructors and conversions.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -80,28 +84,24 @@ pub enum LidarError {
     InvalidPose,
 }
 
-/// Apply a precomputed rigid `(R, t)` transform to a single `[f64; 3]` point.
-#[inline]
-fn apply_rt(rot: Mat3F64, trans: Vec3F64, p: [f64; 3]) -> [f64; 3] {
-    (rot * Vec3F64::from_array(p) + trans).to_array()
-}
-
 /// Transform `src` points by rigid `extrinsic` directly into `dst` (which must have
-/// `dst.len() == src.len()`), using Rayon when the slice is at least [`PAR_MIN_POINTS`].
+/// `dst.len() == src.len()`), delegating the per-slice rigid point action to
+/// [`transform_points3d_slice`].
+///
+/// Dispatches disjoint [`PAR_CHUNK_LEN`]-point chunks across Rayon when
+/// `src.len() >= PAR_MIN_POINTS`.
 fn transform_points_into(src: &[[f64; 3]], extrinsic: SE3F64, dst: &mut [[f64; 3]]) {
-    let rot = extrinsic.r.matrix();
-    let trans = extrinsic.t;
+    debug_assert_eq!(dst.len(), src.len());
+    let rot_rows = extrinsic.r.matrix().transpose().to_cols_array_2d();
+    let trans = extrinsic.t.to_array();
     if src.len() >= PAR_MIN_POINTS {
-        src.par_iter()
-            .zip(dst.par_iter_mut())
-            .with_min_len(PAR_MIN_POINTS)
-            .for_each(|(&p, out)| {
-                *out = apply_rt(rot, trans, p);
+        src.par_chunks(PAR_CHUNK_LEN)
+            .zip(dst.par_chunks_mut(PAR_CHUNK_LEN))
+            .for_each(|(src_chunk, dst_chunk)| {
+                transform_points3d_slice(src_chunk, &rot_rows, &trans, dst_chunk);
             });
     } else {
-        for (&p, out) in src.iter().zip(dst.iter_mut()) {
-            *out = apply_rt(rot, trans, p);
-        }
+        transform_points3d_slice(src, &rot_rows, &trans, dst);
     }
 }
 
@@ -128,6 +128,10 @@ impl Scan {
     /// * `points` - 3D point coordinates `[x, y, z]` in metres.
     /// * `times` - Capture timestamps in seconds, one per point.
     /// * `intensities` - Optional per-point return intensities, one per point if present.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`Scan`] owning `points`, `times`, and `intensities`.
     ///
     /// # Errors
     ///
@@ -227,12 +231,29 @@ impl Scan {
     /// making repeated deskewing composable and idempotent. If the scan is empty,
     /// `pose_at` is not invoked.
     ///
-    /// Runs in parallel via Rayon when the scan has at least `2048` points.
+    /// # Trajectory consistency
+    ///
+    /// `pose_at` must evaluate one consistent, stable trajectory for every lookup in a
+    /// `deskew` call, including `t_ref` and all per-point capture times `t_i`. If the
+    /// pose source is backed by live odometry or a SLAM backend that updates world-frame
+    /// poses concurrently (for example on loop closure), take a trajectory snapshot
+    /// before calling `deskew`; mixing poses from different trajectory revisions inside
+    /// `pose_at(t_ref)⁻¹ · pose_at(t_i)` introduces spurious frame jumps even for
+    /// stationary points.
+    ///
+    /// Runs in parallel via Rayon when the scan has at least `2048` points (splitting
+    /// into chunks of at least `1024` points).
     ///
     /// # Arguments
     ///
     /// * `t_ref` - Reference timestamp in seconds (must be finite for finite outputs).
-    /// * `pose_at` - Pose evaluator returning `T(t) ∈ SE(3)` for any capture time `t`.
+    /// * `pose_at` - Pose evaluator returning `T(t) ∈ SE(3)` from one stable trajectory
+    ///   for any capture time `t` in seconds.
+    ///
+    /// # Returns
+    ///
+    /// A new [`Scan`] with all points expressed in the sensor frame at `t_ref` (metres),
+    /// all timestamps set to `t_ref` (seconds), and intensities cloned from `self`.
     ///
     /// # Example
     ///
@@ -276,7 +297,7 @@ impl Scan {
             self.points
                 .par_iter()
                 .zip(self.times.par_iter())
-                .with_min_len(PAR_MIN_POINTS)
+                .with_min_len(PAR_CHUNK_LEN)
                 .map(transform_one)
                 .collect()
         } else {
@@ -294,12 +315,21 @@ impl Scan {
         }
     }
 
-    /// Transform all points by rigid extrinsic `extrinsic` (`p_out = extrinsic · p_in`),
+    /// Transform all points by rigid `extrinsic` (`p_out = extrinsic · p_in`),
     /// preserving per-point capture timestamps and intensities.
+    ///
+    /// Points are in metres and timestamps remain unchanged in seconds. Runs in parallel
+    /// via Rayon across disjoint `1024`-point chunks when `self.len() >= 2048`.
     ///
     /// # Arguments
     ///
-    /// * `extrinsic` - Rigid transform mapping points from this scan's frame into the target frame.
+    /// * `extrinsic` - Rigid transform `T_target_sensor ∈ SE(3)` mapping points from this
+    ///   scan's frame into the target frame.
+    ///
+    /// # Returns
+    ///
+    /// A new [`Scan`] in the target frame (metres) with cloned timestamps (seconds) and
+    /// intensities.
     pub fn transformed(&self, extrinsic: SE3F64) -> Self {
         let mut points = vec![[0.0; 3]; self.points.len()];
         transform_points_into(&self.points, extrinsic, &mut points);
@@ -313,14 +343,33 @@ impl Scan {
     /// Merge multiple sensor scans into one common base frame using their extrinsics,
     /// preserving every point's original capture timestamp.
     ///
+    /// # Coordinate convention and units
+    ///
+    /// Each input `scan` holds 3D points in its own sensor frame (metres) and per-point
+    /// timestamps in seconds. Each `extrinsic` (`T_base_sensor ∈ SE(3)`) maps points from
+    /// that sensor frame into the common base frame (`p_base = extrinsic · p_sensor`).
+    ///
     /// Each entry `(scan, extrinsic)` writes transformed points directly into the output
     /// buffer (no intermediate per-scan allocations) and concatenates timestamps in input
     /// order. Intensities are preserved if and only if `scans` is non-empty and every
     /// input scan provides intensities (`Some`); otherwise intensities are `None`.
     ///
+    /// # Clock synchronization and deskewing
+    ///
+    /// `merge` copies timestamps verbatim and does **not** perform clock synchronization
+    /// between sensors. If the merged scan will be passed to [`Scan::deskew`], callers
+    /// must synchronize all input scan timestamps to the pose source's time base before
+    /// merging, and the `pose_at` evaluator passed to [`Scan::deskew`] must map the
+    /// merged **base** frame to the world/odometry frame
+    /// (`p_world = pose_at(t) · p_base`).
+    ///
     /// # Arguments
     ///
-    /// * `scans` - Slice of `(scan, sensor_to_base_extrinsic)` pairs to merge.
+    /// * `scans` - Slice of `(scan, T_base_sensor)` pairs to merge into the common base frame.
+    ///
+    /// # Returns
+    ///
+    /// A merged [`Scan`] in the base frame (metres) with concatenated timestamps (seconds).
     pub fn merge(scans: &[(&Scan, SE3F64)]) -> Self {
         let keep_intensities =
             !scans.is_empty() && scans.iter().all(|(s, _)| s.intensities.is_some());
@@ -355,12 +404,17 @@ impl Scan {
 /// Build a constant-velocity (constant-twist) `SE(3)` pose interpolator over `[t0, t1]`.
 ///
 /// Given the relative rigid motion `delta = T(t0)⁻¹ · T(t1)` across `[t0, t1]`, this
-/// computes the Lie-algebra twist `(υ, ω) = log(delta)` once and returns a closure
-/// evaluating:
+/// computes the Lie-algebra twist `(υ, ω) = Log(delta)` once and returns a closure
+/// evaluating the `SE(3)` geodesic interpolation:
 ///
 /// ```text
 /// pose_at(t) = Exp(((t - t0) / (t1 - t0)) · (υ, ω))
 /// ```
+///
+/// This matches the matrix exponential/logarithm formulation `expm(α · logm(delta))` on
+/// 4×4 homogeneous transforms in Barfoot, *State Estimation for Robotics* (Cambridge
+/// University Press, 2017), §7.1.3, and Solà, Deray, and Atchuthan, *A micro Lie theory
+/// for state estimation in robotics* (arXiv:1812.01537), §2.8.
 ///
 /// At `t = t0` the pose is [`SE3F64::IDENTITY`]; at `t = t1` it equals `delta`.
 /// Both forward (`t1 > t0`) and reversed (`t1 < t0`) time windows are supported as long
@@ -371,6 +425,11 @@ impl Scan {
 /// * `delta` - Relative sensor motion over `[t0, t1]` (must be finite with a non-zero quaternion).
 /// * `t0` - Start timestamp in seconds.
 /// * `t1` - End timestamp in seconds (must be finite and distinct from `t0`).
+///
+/// # Returns
+///
+/// A thread-safe closure mapping a timestamp `t` (seconds) to the interpolated relative
+/// pose `SE3F64` from `t0` to `t`.
 ///
 /// # Errors
 ///
@@ -436,6 +495,11 @@ impl LaserScan {
     ///
     /// Beams whose range is `NaN`, infinite, `< range_min`, or `> range_max` are dropped,
     /// while surviving beams keep their exact per-beam azimuth, timestamp, and intensity.
+    ///
+    /// # Returns
+    ///
+    /// A 3D [`Scan`] containing all valid beams projected onto `z = 0` (metres) with their
+    /// capture timestamps (seconds) and optional intensities.
     ///
     /// # Errors
     ///
@@ -559,7 +623,7 @@ impl TryFrom<&LaserScan> for Scan {
 mod tests {
     use std::f64::consts::{FRAC_PI_2, PI};
 
-    use kornia_algebra::{Vec3F64, SO3F64};
+    use kornia_algebra::{Mat4F64, Vec3F64, SO3F64};
 
     use super::*;
 
@@ -626,28 +690,80 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let t0 = 10.0;
         let t1 = 10.2;
-        let upsilon = Vec3F64::new(1.2, -0.45, 0.3);
-        let omega = Vec3F64::new(0.12, -0.18, 0.35);
-        let delta = SE3F64::exp(upsilon, omega);
+
+        // Pinned external reference values generated independently with scipy 1.18.1
+        // (matching Barfoot, State Estimation for Robotics, §7.1.3 and Solà et al., §2.8):
+        //   xi = [1.2, -0.45, 0.3, 0.12, -0.18, 0.35]  # [upsilon; omega]
+        //   T1 = scipy.linalg.expm(hat(xi))
+        //   T_alpha = scipy.linalg.expm(alpha * scipy.linalg.logm(T1))  for alpha in {0.25, 0.5}
+        // Constructing `delta` directly from the 4x4 matrix avoids sharing `SE3F64::exp`
+        // between input generation and expected outputs.
+        #[rustfmt::skip]
+        let t1_cols: [f64; 16] = [
+            0.9236365426077895,   0.329558942123693,   0.19566921276951427, 0.0,
+            -0.3508559166836897,  0.9325102820077882,  0.08558445932412753, 0.0,
+            -0.15425842890285393, -0.147700635124118,  0.9769282775600036,  0.0,
+            1.223993829467767,    -0.2579196450719773, 0.3905577267168915,  1.0,
+        ];
+        #[rustfmt::skip]
+        let expected_half_cols: [f64; 16] = [
+            0.9807056968735752,   0.17107764036834247, 0.09459797611849316,  0.0,
+            -0.1764586209691269,  0.9829477721239019,  0.051730381424564625, 0.0,
+            -0.08413495828363393, -0.06742490817685341, 0.9941706043491498,  0.0,
+            0.6094916365486027,   -0.17682011310721582, 0.1715239521567679,  1.0,
+        ];
+        #[rustfmt::skip]
+        let expected_quarter_cols: [f64; 16] = [
+            0.9951636418167518,   0.08667136670860294,  0.0462320256843952,  0.0,
+            -0.08802017673775923, 0.9957256459955668,   0.02798010710780899, 0.0,
+            -0.04360933951659106, -0.03191413635951517, 0.9985387891350805,  0.0,
+            0.30280581181898125,  -0.1004668897011025,  0.08022646410149657, 1.0,
+        ];
+        let delta = SE3F64::from_matrix(&Mat4F64::from_cols_array(&t1_cols));
         let pose_at = constant_velocity(delta, t0, t1)?;
 
-        // Check t0 (identity), midpoint, t1 (delta), and genuine extrapolation before t0 / after t1.
+        for (alpha, expected_cols) in [(0.25, expected_quarter_cols), (0.5, expected_half_cols)] {
+            let actual_cols = pose_at(t0 + alpha * (t1 - t0)).matrix().to_cols_array();
+            for (idx, (&got, &want)) in actual_cols.iter().zip(&expected_cols).enumerate() {
+                assert!(
+                    (got - want).abs() < 1e-13,
+                    "alpha={alpha}, entry={idx}: got={got}, want={want}"
+                );
+            }
+        }
+        // Check action of the pinned midpoint pose on a probe point against scipy's (T_half @ p)[:3].
+        let p_probe = Vec3F64::new(3.0, -2.0, 1.5);
+        let p_half = (pose_at(10.1) * p_probe).to_array();
+        assert!(
+            max_point_error(
+                &[p_half],
+                &[[3.7783235316821315, -1.7306200985152724, 1.8431130241868428]]
+            ) < 1e-13
+        );
+
+        // Check t0 (identity), endpoints, and genuine extrapolation before t0 / after t1.
+        let upsilon = Vec3F64::new(1.2, -0.45, 0.3);
+        let omega = Vec3F64::new(0.12, -0.18, 0.35);
         for alpha in [-0.25, 0.0, 0.25, 0.5, 1.0, 1.25] {
             let t = t0 + alpha * (t1 - t0);
             let actual = pose_at(t);
             let expected = SE3F64::exp(upsilon * alpha, omega * alpha);
-            let p_probe = Vec3F64::new(3.0, -2.0, 1.5);
             let err = ((actual * p_probe) - (expected * p_probe)).length();
             assert!(err < 1e-12, "alpha={alpha}: err={err:e}");
         }
 
         // Reversed time window (t1 < t0) interpolates consistently between t0 and t1.
         let rev = constant_velocity(delta, 10.2, 10.0)?;
-        let p_probe = Vec3F64::new(1.0, 2.0, -1.0);
-        assert!(((rev(10.2) * p_probe) - p_probe).length() < 1e-12);
-        assert!(((rev(10.0) * p_probe) - (delta * p_probe)).length() < 1e-12);
-        let mid_expected = SE3F64::exp(upsilon * 0.5, omega * 0.5);
-        assert!(((rev(10.1) * p_probe) - (mid_expected * p_probe)).length() < 1e-12);
+        let p_rev = Vec3F64::new(1.0, 2.0, -1.0);
+        assert!(((rev(10.2) * p_rev) - p_rev).length() < 1e-12);
+        assert!(((rev(10.0) * p_rev) - (delta * p_rev)).length() < 1e-12);
+        let rev_mid_cols = rev(10.1).matrix().to_cols_array();
+        for (idx, (&got, &want)) in rev_mid_cols.iter().zip(&expected_half_cols).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-13,
+                "reversed alpha=0.5, entry={idx}: got={got}, want={want}"
+            );
+        }
 
         // Large rotation near pi remains accurate without singularity.
         let near_pi = SE3F64::exp(
@@ -655,7 +771,7 @@ mod tests {
             Vec3F64::new(0.0, 0.0, PI - 1e-4),
         );
         let cv_pi = constant_velocity(near_pi, 0.0, 1.0)?;
-        assert!(((cv_pi(1.0) * p_probe) - (near_pi * p_probe)).length() < 1e-10);
+        assert!(((cv_pi(1.0) * p_rev) - (near_pi * p_rev)).length() < 1e-10);
         Ok(())
     }
 
@@ -683,8 +799,9 @@ mod tests {
         // Pose source passed to deskew composes T_init with constant_velocity.
         let pose_at = |t: f64| t_init * cv(t);
 
-        // Exercise serial (< PAR_MIN_POINTS), boundary (2047 vs 2048), and parallel (3000) paths.
-        for n in [64usize, PAR_MIN_POINTS - 1, PAR_MIN_POINTS, 3000] {
+        // Exercise serial (< PAR_MIN_POINTS), boundary (2047 vs 2048 = 2 Rayon chunks),
+        // and multi-chunk parallel (5000 = 4 Rayon chunks of 1250 points).
+        for n in [64usize, PAR_MIN_POINTS - 1, PAR_MIN_POINTS, 5000] {
             let mut world_pts = Vec::with_capacity(n);
             let mut distorted_pts = Vec::with_capacity(n);
             let mut times = Vec::with_capacity(n);
@@ -724,6 +841,21 @@ mod tests {
                 );
                 assert_eq!(deskewed.times(), vec![t_ref; n].as_slice());
                 assert_eq!(deskewed.intensities(), Some(intensities.as_slice()));
+
+                // For parallel scans (>= PAR_MIN_POINTS), confirm multi-chunk Rayon execution
+                // matches serial sub-threshold deskew bit-for-bit.
+                if n >= PAR_MIN_POINTS && t_ref == 0.5 * (t0 + t1) {
+                    let mut serial_points = Vec::with_capacity(n);
+                    for (p_chunk, t_chunk) in skewed
+                        .points()
+                        .chunks(PAR_MIN_POINTS - 1)
+                        .zip(skewed.times().chunks(PAR_MIN_POINTS - 1))
+                    {
+                        let sub = Scan::new(p_chunk.to_vec(), t_chunk.to_vec(), None)?;
+                        serial_points.extend_from_slice(sub.deskew(t_ref, pose_at).points());
+                    }
+                    assert_eq!(deskewed.points(), serial_points.as_slice());
+                }
             }
 
             // Idempotence and two-step composability.
@@ -861,18 +993,27 @@ mod tests {
         assert_eq!(out_small.times(), &[0.1, 0.2]);
         assert_eq!(out_small.intensities(), Some(&[5.0, 6.0][..]));
 
-        // Parallel path (>= PAR_MIN_POINTS) vs independent exact formula.
-        let n = 2500usize;
-        let pts: Vec<[f64; 3]> = (0..n)
-            .map(|i| [i as f64 * 0.01, -(i as f64) * 0.02, 0.5])
-            .collect();
-        let expected_par: Vec<[f64; 3]> = pts
-            .iter()
-            .map(|&[x, y, z]| [-y + 10.0, x - 2.0, z + 3.0])
-            .collect();
-        let big = Scan::new(pts, vec![0.0; n], None)?;
-        let out_par = big.transformed(ext);
-        assert!(max_point_error(out_par.points(), &expected_par) < 1e-12);
+        // Serial boundary (2047) and multi-chunk parallel paths (2048 = 2 chunks,
+        // 5000 = 4 full chunks of 1024 + 904-point tail) verified against both the
+        // analytical rigid action and serial `linalg::transform_points3d`.
+        let rot_rows = ext.r.matrix().transpose().to_cols_array_2d();
+        let trans = ext.t.to_array();
+        for n in [PAR_MIN_POINTS - 1, PAR_MIN_POINTS, 5000] {
+            let pts: Vec<[f64; 3]> = (0..n)
+                .map(|i| [i as f64 * 0.01, -(i as f64) * 0.02, 0.5])
+                .collect();
+            let expected_analytical: Vec<[f64; 3]> = pts
+                .iter()
+                .map(|&[x, y, z]| [-y + 10.0, x - 2.0, z + 3.0])
+                .collect();
+            let mut serial_dst = vec![[0.0; 3]; n];
+            crate::linalg::transform_points3d(&pts, &rot_rows, &trans, &mut serial_dst)?;
+
+            let scan = Scan::new(pts, vec![0.0; n], None)?;
+            let out = scan.transformed(ext);
+            assert!(max_point_error(out.points(), &expected_analytical) < 1e-12);
+            assert_eq!(out.points(), serial_dst.as_slice());
+        }
         Ok(())
     }
 
@@ -959,6 +1100,30 @@ mod tests {
         assert!(
             max_point_error(base_deskewed.points(), &[pw_a.to_array(), pw_b.to_array()]) < 1e-12
         );
+
+        // Multi-chunk parallel merge into a non-zero output slice offset matches serial linalg.
+        let big_n = 5000usize;
+        let big_pts: Vec<[f64; 3]> = (0..big_n)
+            .map(|i| [i as f64 * 0.005, (i as f64 * 0.1).sin(), -0.25])
+            .collect();
+        let big_scan = Scan::new(big_pts.clone(), vec![0.05; big_n], None)?;
+        let merged_large = Scan::merge(&[(&s1, ext1), (&big_scan, ext2)]);
+        let mut expected_large = vec![[0.0; 3]; s1.len() + big_n];
+        let r1 = ext1.r.matrix().transpose().to_cols_array_2d();
+        let r2 = ext2.r.matrix().transpose().to_cols_array_2d();
+        crate::linalg::transform_points3d(
+            s1.points(),
+            &r1,
+            &ext1.t.to_array(),
+            &mut expected_large[..s1.len()],
+        )?;
+        crate::linalg::transform_points3d(
+            &big_pts,
+            &r2,
+            &ext2.t.to_array(),
+            &mut expected_large[s1.len()..],
+        )?;
+        assert_eq!(merged_large.points(), expected_large.as_slice());
         Ok(())
     }
 

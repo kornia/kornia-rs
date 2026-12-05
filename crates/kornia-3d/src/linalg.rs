@@ -4,6 +4,26 @@ pub mod dense_llt;
 /// Schur complement of a quadratic, the prior left by marginalization.
 pub mod schur;
 
+/// Apply rigid transform `dst_r_src * p + dst_t_src` to each point in `src_points`,
+/// writing into `dst_points`.
+///
+/// Callers must ensure `dst_points.len() == src_points.len()` (enforced by
+/// [`transform_points3d`] and checked in debug builds here).
+#[inline]
+pub(crate) fn transform_points3d_slice(
+    src_points: &[[f64; 3]],
+    dst_r_src: &[[f64; 3]; 3],
+    dst_t_src: &[f64; 3],
+    dst_points: &mut [[f64; 3]],
+) {
+    debug_assert_eq!(dst_points.len(), src_points.len());
+    for (point_dst, point_src) in dst_points.iter_mut().zip(src_points.iter()) {
+        point_dst[0] = dot_product3(&dst_r_src[0], point_src) + dst_t_src[0];
+        point_dst[1] = dot_product3(&dst_r_src[1], point_src) + dst_t_src[1];
+        point_dst[2] = dot_product3(&dst_r_src[2], point_src) + dst_t_src[2];
+    }
+}
+
 /// Transform a set of 3D points using a rotation and translation.
 ///
 /// # Arguments
@@ -36,11 +56,7 @@ pub fn transform_points3d(
         return Err("dst_points must have the same length as src_points".into());
     }
 
-    for (point_dst, point_src) in dst_points.iter_mut().zip(src_points.iter()) {
-        point_dst[0] = dot_product3(&dst_r_src[0], point_src) + dst_t_src[0];
-        point_dst[1] = dot_product3(&dst_r_src[1], point_src) + dst_t_src[1];
-        point_dst[2] = dot_product3(&dst_r_src[2], point_src) + dst_t_src[2];
-    }
+    transform_points3d_slice(src_points, dst_r_src, dst_t_src, dst_points);
 
     Ok(())
 }
