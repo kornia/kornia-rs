@@ -209,7 +209,8 @@ mod serial {
             self.for_each(|item| op(&mut state, item));
         }
 
-        /// `Iterator::zip`; rayon's version requires equal lengths.
+        /// `Iterator::zip`. Rayon's version panics on unequal lengths; this
+        /// one checks them only in debug builds (callers zip equal splits).
         #[inline]
         fn zip_eq<B>(self, other: B) -> core::iter::Zip<Self, B::IntoIter>
         where

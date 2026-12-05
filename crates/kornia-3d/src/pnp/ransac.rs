@@ -3207,17 +3207,10 @@ mod tests {
         Ok(())
     }
 
-    /// 40 exact projections of a non-planar grid under `pose_gt`, 10 of them
-    /// replaced by far-off outliers: enough draws that RNG plumbing changes would show.
+    /// `refit_scene`'s 40 exact projections with every fourth one replaced
+    /// by a far-off outlier: enough draws that RNG plumbing changes would show.
     fn grid_scene_with_outliers() -> (Vec<Vec3AF32>, Vec<Vec2F32>) {
-        let (r_gt, t_gt) = pose_gt();
-        let world: Vec<Vec3AF32> = (0..40)
-            .map(|i| {
-                let (x, y) = ((i % 8) as f32 * 0.04 - 0.14, (i / 8) as f32 * 0.05 - 0.1);
-                Vec3AF32::new(x, y, ((i * 7) % 5) as f32 * 0.03 - 0.06)
-            })
-            .collect();
-        let mut image = project_exact(&world, &r_gt, &t_gt);
+        let (world, mut image) = refit_scene(&[]);
         for (j, p) in image.iter_mut().enumerate().step_by(4) {
             *p = Vec2F32::new(100.0 + 37.0 * j as f32, 900.0 - 23.0 * j as f32);
         }

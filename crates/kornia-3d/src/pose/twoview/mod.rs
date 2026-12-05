@@ -838,8 +838,9 @@ impl TwoViewEstimator {
     ///    after the other without the `rayon` feature). Both consume the same
     ///    correspondences; runtime = max(F, H) instead of sum. Each arm draws
     ///    from its own `RansacParams::random_seed`; see
-    ///    [`Self::estimate_with_rng`] for a caller-supplied RNG. The epipolar arm runs whichever solver was registered on the
-    ///    builder ([`Fundamental7ptSolver`] by default,
+    ///    [`Self::estimate_with_rng`] for a caller-supplied RNG. The epipolar
+    ///    arm runs whichever solver was registered on the builder
+    ///    ([`Fundamental7ptSolver`] by default,
     ///    [`Fundamental8ptSolver`] or [`EssentialNister5ptSolver`]).
     /// 2. **SIMD inner scorers**. Sampson and homography transfer error run
     ///    the crate's shared residual kernels (NEON on aarch64, AVX2+FMA on

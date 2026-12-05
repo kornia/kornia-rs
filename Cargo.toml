@@ -38,8 +38,8 @@ criterion = "0.8"
 ctrlc = "3.5"
 cudarc = "0.19.10"
 env_logger = "0.11"
-# Without default features: `npy`, `rand` and `sparse-linalg` defaults we do not
-# use stay out, and faer's rayon is enabled only through kornia-3d's `rayon`.
+# Without default features, so the `npy` and `rand` defaults we do not use stay
+# out and faer's rayon is enabled only through kornia-3d's `rayon`.
 faer = { version = "=0.24.4", default-features = false, features = [
   "linalg",
   "sparse-linalg",

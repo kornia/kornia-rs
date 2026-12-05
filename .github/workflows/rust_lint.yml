@@ -62,14 +62,21 @@ jobs:
         if: matrix.name == 'Clippy'
         run: |
           for spec in "kornia-tensor --features std" "kornia-image --features std" kornia-imgproc kornia-3d; do
-            tree=$(pixi run cargo tree -e normal --no-default-features -p $spec -i rayon 2>&1 || true)
+            # `cargo tree -i rayon` exits 0 and prints nothing when rayon is absent.
+            tree=$(pixi run cargo tree -e normal --no-default-features -p $spec -i rayon 2>&1) || {
+              echo "$tree"
+              exit 1
+            }
             if echo "$tree" | grep -q '^rayon v'; then
               echo "::error::rayon is still a dependency of $spec without default features"
               echo "$tree"
               exit 1
             fi
           done
-          pixi run cargo clippy -p kornia-tensor -p kornia-image -p kornia-imgproc -p kornia-3d --all-targets --no-default-features --features kornia-tensor/std,kornia-image/std -- -D warnings
+          # Two runs: imgproc and 3d dev-depend on kornia-io, which turns
+          # tensor/image `rayon` back on in a shared feature resolution.
+          pixi run cargo clippy -p kornia-tensor -p kornia-image --all-targets --no-default-features --features kornia-tensor/std,kornia-image/std -- -D warnings
+          pixi run cargo clippy -p kornia-imgproc -p kornia-3d --all-targets --no-default-features -- -D warnings
 
       - name: Clippy sfm with the cuda feature
         # The example enables kornia-io/gstreamer, so it needs the pixi
