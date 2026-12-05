@@ -553,6 +553,15 @@ impl SE3F64 {
         (self.inverse() * *other).log()
     }
 
+    /// Geodesic interpolation `self · Exp(t · Log(self⁻¹ · other))`: the pose
+    /// at fraction `t` of a constant-twist motion from `self` to `other`.
+    /// `t` outside `[0, 1]` extrapolates with the same twist.
+    #[inline]
+    pub fn interpolate(&self, other: &Self, t: f64) -> Self {
+        let (upsilon, omega) = self.rminus(other);
+        self.rplus(upsilon * t, omega * t)
+    }
+
     #[inline]
     pub fn lplus(upsilon: Vec3F64, omega: Vec3F64, x: &Self) -> Self {
         SE3F64::exp(upsilon, omega) * *x
@@ -2001,5 +2010,23 @@ mod tests_f64 {
             let t32: [f64; 16] = std::array::from_fn(|k| t32[k] as f64);
             assert_close(&t, &t32, 1e-5);
         }
+    }
+
+    #[test]
+    fn interpolate_follows_the_constant_twist() {
+        let a = SE3F64::exp(Vec3F64::new(0.4, -1.0, 2.0), Vec3F64::new(0.3, -0.5, 0.8));
+        let (u, w) = twist([0.7, 0.1, -0.3, -0.2, 0.9, 0.4]);
+        let b = a * SE3F64::exp(u, w);
+        for t in [0.0, 0.25, 0.5, 1.0, -0.5, 1.5] {
+            let expected = a * SE3F64::exp(u * t, w * t);
+            let got = a.interpolate(&b, t);
+            let m = got.matrix().to_cols_array();
+            assert_close(&m, &expected.matrix().to_cols_array(), 1e-12);
+        }
+        // Pure translation interpolates linearly.
+        let p = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(1.0, 2.0, 3.0));
+        let q = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(-3.0, 0.0, 5.0));
+        let mid = p.interpolate(&q, 0.25);
+        assert_close(&mid.t.to_array(), &[0.0, 1.5, 3.5], 1e-12);
     }
 }

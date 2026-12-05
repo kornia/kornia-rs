@@ -729,6 +729,14 @@ impl SO3F64 {
         let (a, b) = jacobian_coefficients_f64(v.dot(v));
         Mat3F64::IDENTITY - a * skew + b * (skew * skew)
     }
+
+    /// Geodesic interpolation `self · Exp(t · Log(self⁻¹ · other))` along the
+    /// shortest arc. `t = 0` gives `self`, `t = 1` gives `other`; other `t`
+    /// extrapolate at the same angular rate.
+    #[inline]
+    pub fn slerp(&self, other: &Self, t: f64) -> Self {
+        self.rplus(self.rminus(other) * t)
+    }
 }
 
 /// `(1 − cos θ)/θ²` and `(θ − sin θ)/θ³`, the coefficients of the SO(3)
@@ -1828,5 +1836,33 @@ mod tests_f64 {
             q: QuatF64::from_xyzw(0.0, 0.0, 0.0, 0.0),
         };
         assert!(rot_zero.angle().is_nan());
+    }
+
+    #[test]
+    fn slerp_endpoints_rate_and_shortest_arc() {
+        let a = SO3F64::exp(Vec3F64::new(0.3, -0.5, 0.8));
+        let b = SO3F64::exp(Vec3F64::new(-0.6, 0.2, 0.4));
+        assert_mat_eq(&a.slerp(&b, 0.0).matrix(), &a.matrix(), EPS);
+        assert_mat_eq(&a.slerp(&b, 1.0).matrix(), &b.matrix(), EPS);
+
+        // Same axis: the angle is linear in t, extrapolation included.
+        let z = |th: f64| SO3F64::exp(Vec3F64::new(0.0, 0.0, th));
+        for (t, th) in [(0.25, 0.5), (-0.5, -0.4), (1.5, 2.0)] {
+            assert_mat_eq(&z(0.2).slerp(&z(1.4), t).matrix(), &z(th).matrix(), EPS);
+        }
+
+        // Half the motion twice is the whole motion.
+        let half = a.inverse() * a.slerp(&b, 0.5);
+        assert_mat_eq(&(a * half * half).matrix(), &b.matrix(), 1e-11);
+
+        // `-q` is the same rotation and takes the same (shortest) arc.
+        let b_neg = SO3F64::from_array(b.to_array().map(|c| -c));
+        for t in [0.1, 0.5, 0.9] {
+            assert_mat_eq(&a.slerp(&b_neg, t).matrix(), &a.slerp(&b, t).matrix(), EPS);
+        }
+        // Near π the arc is still the short one: angle grows as t·θ.
+        let far = z(3.1);
+        let mid = SO3F64::IDENTITY.slerp(&far, 0.5);
+        assert!((mid.log().length() - 1.55).abs() < EPS);
     }
 }
