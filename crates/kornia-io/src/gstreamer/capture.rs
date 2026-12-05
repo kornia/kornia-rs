@@ -112,6 +112,7 @@ impl From<gstreamer::State> for StreamerState {
 /// Frames retained when a custom pipeline leaves max-buffers unbounded.
 pub(super) const DEFAULT_MAX_BUFFERS: u32 = 5;
 const CLOSE_EOS_TIMEOUT: Duration = Duration::from_secs(3);
+const CLOSE_PREROLL_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_FLUSH_GRACE: Duration = Duration::from_millis(250);
 
 /// Represents a stream capture pipeline using GStreamer.
@@ -566,6 +567,8 @@ impl StreamCapture {
     /// Closes capture and lets any recording branches finish writing.
     ///
     /// An active stream is sent EOS with appsink backpressure and clock pacing disabled.
+    /// If startup is still in progress, close gives the pipeline up to one second to
+    /// finish prerolling within the EOS finalization deadline.
     /// If EOS stalls past the deadline and flush grace period, close returns an error
     /// and the EOS worker stops the pipeline when dispatch returns. Start and seek
     /// return an error while that shutdown is pending.
@@ -653,6 +656,7 @@ impl StreamCapture {
         pending: gstreamer::State,
         send_eos: impl FnOnce(&gstreamer::Pipeline) -> bool + Send + 'static,
     ) -> Result<(), StreamCaptureError> {
+        let deadline = Instant::now() + CLOSE_EOS_TIMEOUT;
         // Pipeline EOS is only posted in Playing, including if close follows pause.
         if pending != gstreamer::State::Playing
             && (current != gstreamer::State::Playing || pending == gstreamer::State::Paused)
@@ -660,7 +664,6 @@ impl StreamCapture {
             self.pipeline.set_state(gstreamer::State::Playing)?;
         }
 
-        let deadline = Instant::now() + CLOSE_EOS_TIMEOUT;
         let sink_pads: Vec<_> = self
             .pipeline
             .iterate_recurse()
@@ -680,6 +683,19 @@ impl StreamCapture {
                 let _ = pad.send_event(gstreamer::event::FlushStart::new());
             }
         };
+        if current != gstreamer::State::Playing || pending != gstreamer::State::VoidPending {
+            // Sending EOS during startup can interrupt the first buffer before every sink
+            // has prerolled. Reserve time to still send EOS if a source needs it to preroll.
+            let wait =
+                CLOSE_PREROLL_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+            let timeout = gstreamer::ClockTime::from_nseconds(wait.as_nanos() as u64);
+            if let Err(error) = self.pipeline.state(timeout).0 {
+                return Err(self.stream_error().map_or_else(|| error.into(), Into::into));
+            }
+            if self.is_eos() {
+                return Ok(());
+            }
+        }
         let (sent, result) = std::sync::mpsc::sync_channel(0);
         let shutdown_pending = Arc::clone(&self.shutdown_pending);
         // A dropped rendezvous receiver hands the final NULL transition to this worker.
@@ -1214,6 +1230,36 @@ mod tests {
             }
         }
         capture.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn close_after_start_waits_for_async_preroll() -> Result<(), Box<dyn std::error::Error>> {
+        let capture = StreamCapture::new(
+            "videotestsrc is-live=true ! video/x-raw,format=RGB,width=4,height=4 ! \
+             identity sleep-time=100000 ! appsink name=sink sync=false",
+        )?;
+        capture.start()?;
+        capture.close_with_eos(|pipeline| {
+            let (_, current, pending) = pipeline.state(gstreamer::ClockTime::ZERO);
+            (current, pending) == (gstreamer::State::Playing, gstreamer::State::VoidPending)
+                && pipeline.send_event(gstreamer::event::Eos::new())
+        })?;
+        assert_eq!(capture.pipeline.current_state(), gstreamer::State::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn close_after_start_sends_eos_without_a_first_frame() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let capture = StreamCapture::new(
+            "appsrc name=src is-live=true format=time ! video/x-raw,format=RGB,width=4,height=4 ! \
+             appsink name=sink sync=false wait-on-eos=false",
+        )?;
+        let source = source(&capture)?;
+        capture.start()?;
+        capture.close_with_eos(move |_| source.end_of_stream().is_ok())?;
+        assert_eq!(capture.pipeline.current_state(), gstreamer::State::Null);
         Ok(())
     }
 
