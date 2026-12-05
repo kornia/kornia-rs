@@ -523,11 +523,11 @@ mod tests {
     use crate::allocator::{host_alloc, TensorAllocatorError};
     use crate::resource::{ForeignResource, HostResource, MemoryDomain, MemoryResource};
     use crate::TensorAllocator;
+    use alloc::sync::Arc;
     use core::alloc::Layout;
     use core::marker::PhantomData;
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-    use alloc::sync::Arc;
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 

@@ -25,11 +25,11 @@
 //! - [`MemoryDomain::Device`] → NVRTC GPU kernels (requires `cuda` feature;
 //!   returns [`OpsError::CudaNotEnabled`] otherwise).
 
-use alloc::{format, string::String};
 use crate::{
     resource::MemoryDomain,
     tensor::{Tensor, TensorError},
 };
+use alloc::{format, string::String};
 
 // ── Op enums ──────────────────────────────────────────────────────────────────
 

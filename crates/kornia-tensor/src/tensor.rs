@@ -1507,9 +1507,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    use alloc::sync::Arc;
     use core::any::Any;
     use core::sync::atomic::{AtomicBool, Ordering};
-    use alloc::sync::Arc;
 
     use crate::allocator::host_alloc;
     use crate::tensor::{Tensor, TensorError};

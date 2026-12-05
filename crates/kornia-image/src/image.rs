@@ -1,9 +1,9 @@
 use crate::error::ImageError;
+use alloc::{sync::Arc, vec, vec::Vec};
+use core::any::Any;
 use kornia_tensor::{host_alloc, AllocHandle, Tensor, Tensor2, Tensor3};
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
-use alloc::{sync::Arc, vec, vec::Vec};
-use core::any::Any;
 
 /// Image size in pixels
 ///
@@ -927,9 +927,9 @@ mod tests {
     use crate::image::{Image, ImageError, ImageSize};
     use kornia_tensor::{host_alloc, Tensor};
 
+    use alloc::sync::Arc;
     use core::any::Any;
     use core::sync::atomic::{AtomicBool, Ordering};
-    use alloc::sync::Arc;
 
     struct MockForeignBuffer {
         ptr: *mut f32,
