@@ -212,8 +212,9 @@ fn score_sampson_pruned(
 ///   beats all earlier minimal models is locally optimized, from draw
 ///   `min(50, max_iterations)` on (a model found earlier at that draw, or
 ///   when sampling stops): five least-squares fits on random samples of
-///   24 of its inliers, each followed by four eight-point refits annealed
-///   from 2× the threshold down to it. DEGENSAC runs once after sampling.
+///   24 of its inliers, each followed by four eight-point refits on at most
+///   128 inliers annealed from 2× the threshold down to it. DEGENSAC runs
+///   once after sampling.
 ///   A polished model replaces the winner only if it is strictly better, and
 ///   the returned mask, count and `residual_sum` are those of the returned
 ///   model.
@@ -271,8 +272,9 @@ pub fn ransac_fundamental(
 ///   beats all earlier minimal models is locally optimized, from draw
 ///   `min(50, max_iterations)` on (a model found earlier at that draw, or
 ///   when sampling stops): five least-squares fits on random samples of
-///   24 of its inliers, each followed by four eight-point refits annealed
-///   from 2× the threshold down to it. DEGENSAC runs once after sampling.
+///   24 of its inliers, each followed by four eight-point refits on at most
+///   128 inliers annealed from 2× the threshold down to it. DEGENSAC runs
+///   once after sampling.
 ///   A polished model replaces the winner only if it is strictly better, and
 ///   the returned mask, count and `residual_sum` are those of the returned
 ///   model.
