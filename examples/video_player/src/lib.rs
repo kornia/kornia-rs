@@ -2,6 +2,7 @@ use eframe::egui::{self, CentralPanel, Grid, TextEdit};
 use humanize_duration::{prelude::*, Truncate};
 use kornia::image::{Image, ImageSize};
 use kornia::imgproc::resize::resize_fast_rgb;
+use kornia::io::stream::error::VideoReaderError;
 use kornia::io::stream::video::{ImageFormat, SeekFlags, VideoReader};
 use kornia::io::stream::Grab;
 use std::path::PathBuf;
@@ -13,6 +14,7 @@ pub struct MyApp {
     file_path: String,
     slider_pos: u64,
     playback_speed: u32,
+    restore_restart_speed: bool,
     fps: f64,
     /// Set when `try_grab_rgb8` reports `Grab::Eos`, i.e. after every buffered frame was drawn.
     finished: bool,
@@ -78,6 +80,7 @@ impl Default for MyApp {
             file_path: String::new(),
             slider_pos: 0,
             playback_speed: 1,
+            restore_restart_speed: false,
             fps: 8.,
             finished: false,
             error: None,
@@ -120,6 +123,7 @@ fn render_navbar(app: &mut MyApp, ui: &mut eframe::egui::Ui) {
                 let file_path = PathBuf::from(&app.file_path);
                 let mut video_reader = VideoReader::new(&file_path, ImageFormat::Rgb8).unwrap();
                 video_reader.start().unwrap();
+                app.restore_restart_speed = false;
                 app.finished = false;
                 app.error = None;
 
@@ -187,15 +191,18 @@ fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
                             app.app_state = AppState::Paused(video_reader, texture_store);
                         }
                         AppState::Paused(mut video_reader, texture_store) => {
-                            video_reader
-                                .start()
-                                .expect("Failed to start/resume the video");
+                            if !app.restore_restart_speed {
+                                video_reader
+                                    .start()
+                                    .expect("Failed to start/resume the video");
+                            }
                             app.app_state =
                                 AppState::Playing(video_reader, Instant::now(), texture_store);
                         }
                         AppState::Finished(mut video_reader, _) => {
-                            video_reader.reset().expect("Failed to reset video");
-                            video_reader.start().expect("Failed to start the video");
+                            app.restore_restart_speed =
+                                restart_video(&mut video_reader, app.playback_speed)
+                                    .expect("Failed to restart the video");
                             app.finished = false;
                             app.app_state = AppState::Playing(video_reader, Instant::now(), None);
                         }
@@ -229,6 +236,7 @@ fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
                                     }
                                     app.finished = false;
                                     app.error = None;
+                                    app.restore_restart_speed = false;
                                     app.slider_pos = 0;
                                     // Keep the last frame visible until the new pipeline delivers
                                     // the first one; a later failure keeps it too.
@@ -320,6 +328,42 @@ fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
     });
 }
 
+/// Restarts at 1×, or prerolls while paused so the selected rate can be applied at the beginning.
+fn restart_video(reader: &mut VideoReader, speed: u32) -> Result<bool, VideoReaderError> {
+    let restore_speed = speed != 1;
+    if restore_speed {
+        reader.pause()?;
+    }
+    reader.reset()?;
+    if !restore_speed {
+        reader.start()?;
+    }
+    Ok(restore_speed)
+}
+
+fn grab_player_frame(
+    reader: &mut VideoReader,
+    speed: &mut u32,
+    restore_speed: &mut bool,
+) -> Result<Grab<3>, VideoReaderError> {
+    if *restore_speed {
+        if *speed != 1 {
+            match reader.set_playback_speed(f64::from(*speed)) {
+                Ok(()) => {}
+                // The paused pipeline reports its position once the reset has prerolled.
+                Err(VideoReaderError::CurrentPosError) => return reader.try_grab_rgb8(),
+                Err(error) => {
+                    log::error!("Failed to restore playback speed on restart: {error}");
+                    *speed = 1;
+                }
+            }
+        }
+        reader.start()?;
+        *restore_speed = false;
+    }
+    reader.try_grab_rgb8()
+}
+
 /// Draws the current frame, grabbing a new one when it is time.
 fn render_image(app: &mut MyApp, ui: &mut eframe::egui::Ui) {
     match &mut app.app_state {
@@ -335,7 +379,11 @@ fn render_image(app: &mut MyApp, ui: &mut eframe::egui::Ui) {
                 && texture_store.is_some()
             {
                 // Don't grab the new image, load the previous one instead
-            } else if let Some(image_frame) = match video_reader.try_grab_rgb8() {
+            } else if let Some(image_frame) = match grab_player_frame(
+                video_reader,
+                &mut app.playback_speed,
+                &mut app.restore_restart_speed,
+            ) {
                 Ok(Grab::Frame(image)) => Some(image),
                 // Finish only after every buffered frame has been drawn.
                 Ok(Grab::Eos) => {
@@ -468,5 +516,68 @@ fn render_image(app: &mut MyApp, ui: &mut eframe::egui::Ui) {
             ui.image(sized_texture);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_preserves_selected_speed() -> Result<(), Box<dyn std::error::Error>> {
+        // Five raw RGB frames at one frame per second. The last frame is at 4 seconds.
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/five-frames.mov");
+        let mut reader = VideoReader::new(path, ImageFormat::Rgb8)?;
+        reader.start()?;
+        let mut speed = 1;
+        let mut restore_speed = false;
+        play_to_end(&mut reader, &mut speed, &mut restore_speed)?;
+
+        speed = 4;
+        for replay in 0..2 {
+            restore_speed = restart_video(&mut reader, speed)?;
+            if replay == 0 {
+                // A late UI update must still replay from the beginning.
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+            let start = Instant::now();
+            play_to_end(&mut reader, &mut speed, &mut restore_speed)?;
+            assert_eq!(speed, 4);
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "expected 4× replay"
+            );
+        }
+
+        let start = Instant::now();
+        speed = 1;
+        restore_speed = restart_video(&mut reader, speed)?;
+        play_to_end(&mut reader, &mut speed, &mut restore_speed)?;
+        assert!(
+            start.elapsed() >= Duration::from_secs(3),
+            "expected 1× replay"
+        );
+        reader.close()?;
+        Ok(())
+    }
+
+    fn play_to_end(
+        reader: &mut VideoReader,
+        speed: &mut u32,
+        restore_speed: &mut bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut frames = 0;
+        loop {
+            match grab_player_frame(reader, speed, restore_speed)? {
+                Grab::Frame(_) => frames += 1,
+                Grab::Eos => {
+                    assert_eq!(frames, 5);
+                    return Ok(());
+                }
+                Grab::Pending => std::thread::sleep(Duration::from_millis(5)),
+            }
+            assert!(Instant::now() < deadline, "playback did not finish");
+        }
     }
 }
