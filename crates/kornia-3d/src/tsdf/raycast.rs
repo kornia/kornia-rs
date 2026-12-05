@@ -333,10 +333,10 @@ fn ray_rows<'v>(
         (v..rps.len()).find_map(|v| {
             let (z0, z1) = tc::tile_span::<StdOps>(&rps[v], e)?;
             Some(Lane {
-                i,
-                v,
-                r: tc::RayState::new::<StdOps>(&rps[v], px, py, z0, z1),
-                s: RaySampler::new(view(v)),
+                pixel: i,
+                view: v,
+                ray: tc::RayState::new::<StdOps>(&rps[v], px, py, z0, z1),
+                sampler: RaySampler::new(view(v)),
                 best: None,
             })
         })
@@ -382,18 +382,17 @@ fn ray_rows<'v>(
     while lanes.iter().any(Option::is_some) {
         for slot in lanes.iter_mut() {
             let Some(l) = slot else { continue };
-            let rp = &rps[l.v];
-            let hit = match tc::ray_step::<StdOps, _>(rp, &l.s, &mut l.r) {
+            let hit = match tc::ray_step::<StdOps, _>(&rps[l.view], &l.sampler, &mut l.ray) {
                 tc::RayStatus::Marching => continue,
                 tc::RayStatus::Miss => None,
-                tc::RayStatus::Hit => Some(tc::ray_finish::<StdOps, _>(rp, &l.s, &l.r)),
+                tc::RayStatus::Hit(hit) => Some(hit),
             };
             if let Some(hit) = hit
                 && l.best.as_ref().is_none_or(|(b, _)| hit.z < b.z)
             {
-                l.best = Some((hit, l.v));
+                l.best = Some((hit, l.view));
             }
-            let (i, v, best) = (l.i, l.v, l.best);
+            let (i, v, best) = (l.pixel, l.view, l.best);
             *slot = match ray_from(i, v + 1) {
                 Some(mut nl) => {
                     nl.best = best;
@@ -411,12 +410,12 @@ fn ray_rows<'v>(
 /// Rays marched together by one [`ray_rows`] leaf.
 const LANES: usize = 2;
 
-/// One in-flight ray of [`ray_rows`]: pixel `i` in view `v`.
+/// One in-flight ray of [`ray_rows`]: `pixel` (leaf index) in `view`.
 struct Lane<'v> {
-    i: usize,
-    v: usize,
-    r: tc::RayState,
-    s: RaySampler<'v>,
+    pixel: usize,
+    view: usize,
+    ray: tc::RayState,
+    sampler: RaySampler<'v>,
     best: Option<(tc::RayHit, usize)>,
 }
 

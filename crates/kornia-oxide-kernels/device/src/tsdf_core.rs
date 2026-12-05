@@ -1199,8 +1199,6 @@ pub struct RayState {
     steps: u32,
     // (f, z) of the previous valid sample
     prev: Option<(f32, f32)>,
-    // [fp, zp, f, z] of the zero crossing, set at a hit
-    cross: [f32; 4],
 }
 
 impl RayState {
@@ -1221,7 +1219,6 @@ impl RayState {
             z1,
             steps: 0,
             prev: None,
-            cross: [0.0; 4],
         }
     }
 
@@ -1254,14 +1251,14 @@ impl RayState {
 }
 
 /// What a [`ray_step`] left the ray at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RayStatus {
     /// Still marching.
     Marching,
     /// Left its span or ran out of steps: no hit.
     Miss,
-    /// Crossed the surface: [`ray_finish`] gives the hit.
-    Hit,
+    /// Crossed the surface here.
+    Hit(RayHit),
 }
 
 /// One sample of [`raycast_pixel_span`]'s march, so the CPU raycast can
@@ -1284,18 +1281,8 @@ pub fn ray_step<O: F32Ops, S: VoxelSampler>(
             r.z = next;
             RayStatus::Marching
         }
-        Err(c) => {
-            r.cross = c;
-            RayStatus::Hit
-        }
+        Err(c) => RayStatus::Hit(r.hit::<O, S>(rp, s, c)),
     }
-}
-
-/// The hit of a ray [`ray_step`] returned [`RayStatus::Hit`] for (any
-/// other ray gives garbage).
-#[inline(always)]
-pub fn ray_finish<O: F32Ops, S: VoxelSampler>(rp: &RaycastParams, s: &S, r: &RayState) -> RayHit {
-    r.hit::<O, S>(rp, s, r.cross)
 }
 
 // ------------------------------------------------------------ range map ----
