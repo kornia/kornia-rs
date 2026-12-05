@@ -212,11 +212,12 @@ fn planar_deskew_stays_planar() {
 
 /// The closed form equals the generic deskew with [`constant_velocity`] for
 /// any reference time, crops on the deskewed range and keeps attributes.
+/// 10k points span 3 parallel chunks, so the per-chunk stitching is covered.
 #[test]
 fn constant_velocity_closed_form_matches_generic() {
-    let pts: Vec<[f64; 3]> = (0..2000)
+    let pts: Vec<[f64; 3]> = (0..10_000)
         .map(|i| {
-            let a = i as f64 * 0.01;
+            let a = i as f64 * 0.002;
             [
                 (3.0 + a) * a.cos(),
                 (2.0 + a) * a.sin(),
@@ -225,7 +226,9 @@ fn constant_velocity_closed_form_matches_generic() {
         })
         .collect();
     let n = pts.len();
-    let times: Vec<f64> = (0..n).map(|i| 0.3 + 0.1 * i as f64 / 1999.0).collect();
+    let times: Vec<f64> = (0..n)
+        .map(|i| 0.3 + 0.1 * i as f64 / (n - 1) as f64)
+        .collect();
     let intens: Vec<f32> = (0..n).map(|i| i as f32).collect();
     let scan = Scan::new(pts, times, Some(intens)).unwrap();
     let (t0, t1) = scan.time_span().unwrap();

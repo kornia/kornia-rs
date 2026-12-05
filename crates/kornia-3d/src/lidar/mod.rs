@@ -168,7 +168,7 @@ impl Scan {
     }
 
     /// [`Self::deskew`] into `dst`, reusing its buffers: no allocation once
-    /// `dst` has held a scan this large.
+    /// `dst` has held a scan this large, with the same intensity presence.
     pub fn deskew_into<F>(&self, t_ref: f64, pose_at: F, dst: &mut Scan)
     where
         F: Fn(f64) -> SE3F64 + Sync,
@@ -255,8 +255,9 @@ impl Scan {
     }
 
     /// [`Self::deskew_constant_velocity`] into `dst`, reusing its buffers:
-    /// once `dst` has held a scan this large, the only allocations are the
-    /// per-chunk scratch (one per 4096 points).
+    /// once `dst` has held a scan this large (with the same intensity
+    /// presence), the only allocations are two scratch vectors per 4096-point
+    /// chunk and their list.
     pub fn deskew_constant_velocity_into(
         &self,
         delta: SE3F64,
@@ -552,8 +553,8 @@ impl LaserScan {
 /// `θ²` to `θ¹⁰`: below `θ² = 1/16` the truncation is under 1e-17, and it
 /// costs no `sin_cos` or division. kornia-algebra's SO3 Jacobian
 /// coefficients switch to a series only below `θ² = 1e-4` and call `sin`/`cos`
-/// above it; within a sweep the per-point angle stays under 0.25 rad, so
-/// unless `t_ref` lies far outside the sweep every point takes the series.
+/// above it; for a sweep rotating under 0.25 rad every point takes the series
+/// unless `t_ref` lies far outside the sweep.
 #[inline(always)]
 fn series_abc(th2: f64) -> (f64, f64, f64) {
     // 1/n! for n = 1..=13.
