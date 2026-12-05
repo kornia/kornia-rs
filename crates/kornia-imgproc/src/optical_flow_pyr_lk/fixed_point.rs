@@ -50,6 +50,12 @@ pub enum PyrLkU8Error {
     /// `max_level` exceeds [`PYR_LK_MAX_LEVEL`].
     #[error("invalid LK max_level {0}: at most {PYR_LK_MAX_LEVEL} is supported")]
     InvalidMaxLevel(usize),
+    /// A source image has a zero width or height.
+    #[error("LK image dimensions must be nonzero, got {size:?}")]
+    EmptyImage {
+        /// Geometry of the image.
+        size: ImageSize,
+    },
     /// The previous pyramid was built without derivatives.
     #[error("the previous pyramid has no derivatives; build it with `with_derivatives = true`")]
     MissingDerivatives,
@@ -170,6 +176,17 @@ struct Level {
     deriv: Option<(Plane<i16>, Plane<i16>)>,
 }
 
+impl Level {
+    fn prepare_derivatives(&mut self) {
+        let (w, h) = (self.image.width, self.image.height);
+        let pad = self.image.pad;
+        let deriv = self
+            .deriv
+            .get_or_insert_with(|| (Plane::new(w, h, pad), Plane::new(w, h, pad)));
+        scharr_deriv_i16(&self.image, &mut deriv.0, &mut deriv.1);
+    }
+}
+
 /// u8 image pyramid for [`calc_optical_flow_pyr_lk_u8`], laid out as
 /// `cv::buildOpticalFlowPyramid` does: every level padded by (at least) the
 /// window size with reflect-101, optional i16 Scharr derivatives per level
@@ -250,7 +267,8 @@ impl LkPyramidU8 {
     ///
     /// # Errors
     ///
-    /// [`PyrLkU8Error::InvalidWindowSize`] or [`PyrLkU8Error::InvalidMaxLevel`].
+    /// [`PyrLkU8Error::InvalidWindowSize`], [`PyrLkU8Error::InvalidMaxLevel`] or
+    /// [`PyrLkU8Error::EmptyImage`].
     pub fn new(
         image: &Image<u8, 1>,
         win_size: usize,
@@ -292,8 +310,12 @@ impl LkPyramidU8 {
         if max_level > PYR_LK_MAX_LEVEL {
             return Err(PyrLkU8Error::InvalidMaxLevel(max_level));
         }
+        let size = image.size();
+        if size.width == 0 || size.height == 0 {
+            return Err(PyrLkU8Error::EmptyImage { size });
+        }
         let pad = WinShape::new(win_size).pad();
-        let (sizes, count) = level_sizes(image.size(), win_size, max_level);
+        let (sizes, count) = level_sizes(size, win_size, max_level);
         let sizes = &sizes[..count];
         let reuse = self.win_size == win_size
             && self.levels.len() == sizes.len()
@@ -321,11 +343,7 @@ impl LkPyramidU8 {
             }
             level.image.reflect_border();
             if with_derivatives {
-                let (w, h) = (level.image.width, level.image.height);
-                let deriv = level
-                    .deriv
-                    .get_or_insert_with(|| (Plane::new(w, h, pad), Plane::new(w, h, pad)));
-                scharr_deriv_i16(&level.image, &mut deriv.0, &mut deriv.1);
+                level.prepare_derivatives();
             } else {
                 level.deriv = None;
             }
@@ -904,29 +922,72 @@ fn track_point(
     params: &PyrLKParams,
     win: &mut Window,
 ) -> TrackOut {
-    let shape = win.shape;
-    let half_win = (shape.win as f32 - 1.0) * 0.5;
     let max_level = params.max_level.min(prev.levels.len() - 1);
-    let use_eps = matches!(params.term_criteria, TermCriteria::Eps | TermCriteria::Both);
-    let eps2 = f64::from(params.epsilon) * f64::from(params.epsilon);
-    let area = (shape.win * shape.win) as f32;
-    let mut out = TrackOut {
-        pt: [0.0; 2],
-        status: 1,
-        error: 0.0,
-    };
+    let mut out = TrackOut::new();
     for level in (0..=max_level).rev() {
+        let (lp, ln) = (&prev.levels[level], &next.levels[level]);
+        let Some(deriv) = lp.deriv.as_ref() else {
+            out.status = 0;
+            return out;
+        };
+        Step {
+            lp,
+            ln,
+            deriv,
+            level,
+            max_level,
+        }
+        .run(p0, guess, params, win, &mut out);
+    }
+    out
+}
+
+impl TrackOut {
+    fn new() -> Self {
+        Self {
+            pt: [0.0; 2],
+            status: 1,
+            error: 0.0,
+        }
+    }
+}
+
+struct Step<'a> {
+    lp: &'a Level,
+    ln: &'a Level,
+    deriv: &'a (Plane<i16>, Plane<i16>),
+    level: usize,
+    max_level: usize,
+}
+
+impl Step<'_> {
+    #[inline]
+    fn run(
+        &self,
+        p0: [f32; 2],
+        guess: Option<[f32; 2]>,
+        params: &PyrLKParams,
+        win: &mut Window,
+        out: &mut TrackOut,
+    ) {
+        let Self {
+            lp,
+            ln,
+            deriv,
+            level,
+            max_level,
+        } = *self;
+        let shape = win.shape;
+        let half_win = (shape.win as f32 - 1.0) * 0.5;
+        let use_eps = matches!(params.term_criteria, TermCriteria::Eps | TermCriteria::Both);
+        let eps2 = f64::from(params.epsilon) * f64::from(params.epsilon);
+        let area = (shape.win * shape.win) as f32;
         let scale = 1.0 / (1u32 << level) as f32;
         let prev_pt = [p0[0] * scale, p0[1] * scale];
         out.pt = if level == max_level {
             guess.map_or(prev_pt, |g| [g[0] * scale, g[1] * scale])
         } else {
             [out.pt[0] * 2.0, out.pt[1] * 2.0]
-        };
-        let (lp, ln) = (&prev.levels[level], &next.levels[level]);
-        let Some(deriv) = lp.deriv.as_ref() else {
-            out.status = 0;
-            return out;
         };
         let (lw, lh) = (lp.image.width, lp.image.height);
         let tl = [prev_pt[0] - half_win, prev_pt[1] - half_win];
@@ -935,7 +996,7 @@ fn track_point(
                 out.status = 0;
                 out.error = 0.0;
             }
-            continue;
+            return;
         };
         let w = q14_weights(tl[0] - ix0 as f32, tl[1] - iy0 as f32);
         let (ia11, ia12, ia22) = win.extract(lp, deriv, ix0, iy0, w);
@@ -951,7 +1012,7 @@ fn track_point(
             if level == 0 {
                 out.status = 0;
             }
-            continue;
+            return;
         }
         let inv_det = 1.0 / det;
         let mut np = [out.pt[0] - half_win, out.pt[1] - half_win];
@@ -990,14 +1051,13 @@ fn track_point(
             let tl = [out.pt[0] - half_win, out.pt[1] - half_win];
             let Some([jx, jy]) = corner(tl, shape.win, lw, lh) else {
                 out.status = 0;
-                continue;
+                return;
             };
             let w = q14_weights(tl[0] - jx as f32, tl[1] - jy as f32);
             let sum = abs_error(&ln.image, ln.image.index(jx, jy), w, win);
             out.error = sum as f32 / (SAMPLE_UNIT * area);
         }
     }
-    out
 }
 
 /// Sparse pyramidal Lucas-Kanade on u8 pyramids with OpenCV's fixed-point
@@ -1057,7 +1117,7 @@ pub fn calc_optical_flow_pyr_lk_u8(
     next_pts_in: Option<&[[f32; 2]]>,
     params: &PyrLKParams,
 ) -> Result<PyrLKResult, PyrLkU8Error> {
-    check_inputs(prev, next, prev_pts, next_pts_in, params)?;
+    check_inputs(prev, next, prev_pts, next_pts_in, params, true)?;
     let guesses = next_pts_in.filter(|_| params.use_initial_flow);
     let shape = WinShape::new(prev.win_size);
     let mut tracked: Vec<TrackOut> = Vec::with_capacity(prev_pts.len());
@@ -1077,11 +1137,136 @@ pub fn calc_optical_flow_pyr_lk_u8(
         .collect::<Vec<_>>()
         .into_iter()
         .for_each(|chunk| tracked.extend(chunk));
-    Ok(PyrLKResult {
+    Ok(result_from_tracks(&tracked))
+}
+
+/// Tracks sparse points between two grayscale u8 images using fresh pyramids.
+///
+/// Previous-frame Scharr derivatives are computed and consumed one level at a
+/// time. When the geometry supports only one level, tracking uses the prepared
+/// pyramid implementation. Use [`LkPyramidU8`] with [`calc_optical_flow_pyr_lk_u8`] to retain
+/// pyramids across calls.
+///
+/// # Arguments
+///
+/// * `prev` - Previous grayscale frame in host-accessible memory.
+/// * `next` - Next grayscale frame of the same size in host-accessible memory.
+/// * `points` - Points in the previous frame in level-zero pixel coordinates.
+/// * `guesses` - Initial estimates when `params.use_initial_flow` is set.
+/// * `params` - Window, pyramid and termination settings.
+///
+/// # Returns
+///
+/// Tracked points, status and residuals in input order.
+///
+/// # Errors
+///
+/// Returns [`PyrLkU8Error`] if the image dimensions differ or are empty, the pyramid or
+/// window settings are invalid, or the required initial estimates are missing
+/// or have the wrong length.
+///
+/// # Panics
+///
+/// Panics if either image is in device-only memory. Transfer it to host memory
+/// before calling this CPU tracker.
+///
+/// # Example
+///
+/// ```
+/// use kornia_image::{Image, ImageSize};
+/// use kornia_imgproc::optical_flow_pyr_lk::{
+///     calc_optical_flow_pyr_lk_u8_from_images, PyrLKParams,
+/// };
+///
+/// let image = Image::new(ImageSize { width: 32, height: 32 }, vec![0u8; 32 * 32])?;
+/// let result = calc_optical_flow_pyr_lk_u8_from_images(
+///     &image, &image, &[[16.0, 16.0]], None, &PyrLKParams::default(),
+/// )?;
+/// assert_eq!(result.status, [0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn calc_optical_flow_pyr_lk_u8_from_images(
+    prev: &Image<u8, 1>,
+    next: &Image<u8, 1>,
+    points: &[[f32; 2]],
+    guesses: Option<&[[f32; 2]]>,
+    params: &PyrLKParams,
+) -> Result<PyrLKResult, PyrLkU8Error> {
+    let mut previous = LkPyramidU8::new(prev, params.win_size, params.max_level, false)?;
+    let single_level = previous.num_levels() == 1;
+    if single_level {
+        previous.levels[0].prepare_derivatives();
+    }
+    let next = LkPyramidU8::new(next, params.win_size, params.max_level, false)?;
+    if single_level {
+        return calc_optical_flow_pyr_lk_u8(&previous, &next, points, guesses, params);
+    }
+    check_inputs(&previous, &next, points, guesses, params, false)?;
+    let shape = WinShape::new(params.win_size);
+    let guesses = guesses.filter(|_| params.use_initial_flow);
+    let max_level = params.max_level.min(previous.levels.len() - 1);
+    let image = &previous.levels[0].image;
+    let mut deriv = (
+        Plane::new(image.width, image.height, image.pad),
+        Plane::new(image.width, image.height, image.pad),
+    );
+    let mut tracked: Vec<_> = (0..points.len()).map(|_| TrackOut::new()).collect();
+    let mut windows: Vec<_> = (0..points.len().div_ceil(POINTS_PER_TASK))
+        .map(|_| Window::new(shape))
+        .collect();
+    for level in (0..=max_level).rev() {
+        let lp = &previous.levels[level];
+        let ln = &next.levels[level];
+        reset_derivative_halo(&mut deriv.0, &lp.image);
+        reset_derivative_halo(&mut deriv.1, &lp.image);
+        scharr_deriv_i16(&lp.image, &mut deriv.0, &mut deriv.1);
+        let step = Step {
+            lp,
+            ln,
+            deriv: &deriv,
+            level,
+            max_level,
+        };
+        tracked
+            .par_chunks_mut(POINTS_PER_TASK)
+            .zip(windows.par_iter_mut())
+            .enumerate()
+            .for_each(|(chunk, (outputs, window))| {
+                for (i, out) in outputs.iter_mut().enumerate() {
+                    let i = chunk * POINTS_PER_TASK + i;
+                    let guess = guesses.map(|g| g[i]);
+                    step.run(points[i], guess, params, window, out);
+                }
+            });
+    }
+    Ok(result_from_tracks(&tracked))
+}
+
+fn result_from_tracks(tracked: &[TrackOut]) -> PyrLKResult {
+    PyrLKResult {
         next_pts: tracked.iter().map(|t| t.pt).collect(),
         status: tracked.iter().map(|t| t.status).collect(),
         error: tracked.iter().map(|t| t.error).collect(),
-    })
+    }
+}
+
+fn reset_derivative_halo(plane: &mut Plane<i16>, image: &Plane<u8>) {
+    let pad = image.pad;
+    let stride = image.stride;
+    let width = image.width;
+    let height = image.height;
+    let top = pad * stride;
+    let bottom = (pad + height) * stride;
+    let end = (height + 2 * pad) * stride;
+    plane.width = width;
+    plane.height = height;
+    plane.stride = stride;
+    plane.data[..top].fill(0);
+    plane.data[bottom..end].fill(0);
+    for row in plane.data[top..bottom].chunks_exact_mut(stride) {
+        row[..pad].fill(0);
+        row[pad + width..].fill(0);
+    }
 }
 
 fn check_inputs(
@@ -1090,6 +1275,7 @@ fn check_inputs(
     prev_pts: &[[f32; 2]],
     next_pts_in: Option<&[[f32; 2]]>,
     params: &PyrLKParams,
+    require_derivatives: bool,
 ) -> Result<(), PyrLkU8Error> {
     let same = prev.win_size == next.win_size
         && prev.levels.len() == next.levels.len()
@@ -1114,7 +1300,7 @@ fn check_inputs(
             pyramid: prev.win_size,
         });
     }
-    if prev.levels.iter().any(|l| l.deriv.is_none()) {
+    if require_derivatives && prev.levels.iter().any(|l| l.deriv.is_none()) {
         return Err(PyrLkU8Error::MissingDerivatives);
     }
     if params.use_initial_flow {
@@ -1200,6 +1386,80 @@ mod tests {
         let p = LkPyramidU8::new(prev, params.win_size, params.max_level, true).unwrap();
         let q = LkPyramidU8::new(next, params.win_size, params.max_level, false).unwrap();
         calc_optical_flow_pyr_lk_u8(&p, &q, pts, None, &params).unwrap()
+    }
+
+    #[test]
+    fn fresh_rejects_empty_images() -> Result<(), Box<dyn std::error::Error>> {
+        let image = textured(64, 64, 0);
+        let params = PyrLKParams::default();
+        for size in [
+            ImageSize {
+                width: 0,
+                height: 64,
+            },
+            ImageSize {
+                width: 64,
+                height: 0,
+            },
+        ] {
+            let empty = Image::new(size, Vec::new())?;
+            for (a, b) in [(&image, &empty), (&empty, &image)] {
+                assert!(matches!(
+                    calc_optical_flow_pyr_lk_u8_from_images(a, b, &[], None, &params),
+                    Err(PyrLkU8Error::EmptyImage { size: rejected }) if rejected == size
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn level_major_fresh_matches_prepared() -> Result<(), PyrLkU8Error> {
+        let prev = textured(145, 119, 0);
+        let next = textured(145, 119, 2);
+        let mut points = vec![
+            [-0.25, 13.375],
+            [3.125, 7.625],
+            [95.875, 67.75],
+            [143.375, 116.125],
+            [f32::NAN, 51.0],
+            [-90.0, 16.0],
+        ];
+        points.extend((0..20).map(|i| [9.375 + i as f32 * 6.25, 19.625 + i as f32 * 3.875]));
+        let guesses: Vec<_> = points.iter().map(|&[x, y]| [x + 2.25, y - 0.375]).collect();
+        for (win_size, max_level) in [
+            (3, 0),
+            (21, 0),
+            (21, 3),
+            (35, 4),
+            (61, 3),
+            (21, PYR_LK_MAX_LEVEL),
+        ] {
+            let params = PyrLKParams {
+                win_size,
+                max_level,
+                use_initial_flow: true,
+                ..Default::default()
+            };
+            let a = LkPyramidU8::new(&prev, win_size, max_level, true)?;
+            let b = LkPyramidU8::new(&next, win_size, max_level, false)?;
+            let expected = calc_optical_flow_pyr_lk_u8(&a, &b, &points, Some(&guesses), &params)?;
+            let actual = calc_optical_flow_pyr_lk_u8_from_images(
+                &prev,
+                &next,
+                &points,
+                Some(&guesses),
+                &params,
+            )?;
+            assert_eq!(expected.status, actual.status);
+            for (a, b) in expected.next_pts.iter().zip(&actual.next_pts) {
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+            }
+            for (a, b) in expected.error.iter().zip(&actual.error) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+        Ok(())
     }
 
     /// A window corner with a NaN coordinate is not on the level, so a NaN

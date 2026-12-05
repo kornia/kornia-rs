@@ -217,6 +217,22 @@ fn bench_optical_flow(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("u8_cached", case.name), |b| {
             b.iter(|| black_box(solve_fixed(&u)))
         });
+        group.bench_function(BenchmarkId::new("u8_streamed_end_to_end", case.name), |b| {
+            use kornia_imgproc::optical_flow_pyr_lk::calc_optical_flow_pyr_lk_u8_from_images;
+
+            b.iter(|| {
+                black_box(
+                    calc_optical_flow_pyr_lk_u8_from_images(
+                        &u1,
+                        &u2,
+                        black_box(&points),
+                        None,
+                        &fixed_params,
+                    )
+                    .expect("u8 streamed LK"),
+                )
+            })
+        });
         // Preparation does not visit feature points, so report time per pair.
         group.throughput(Throughput::Elements(1));
         group.bench_function(BenchmarkId::new("f32_prepare_pair", case.name), |b| {

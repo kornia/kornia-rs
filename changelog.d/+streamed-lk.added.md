@@ -1,0 +1,1 @@
+Add `calc_optical_flow_pyr_lk_u8_from_images` for tracking directly between two grayscale frames. The fresh fixed-point path builds the image pyramids and reuses one Scharr derivative buffer across pyramid levels.
