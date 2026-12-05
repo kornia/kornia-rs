@@ -37,7 +37,11 @@
 //! [`VoxelPointMap`](crate::voxel::VoxelPointMap) is an incremental map, not
 //! a reduction: its [`points`](crate::voxel::VoxelPointMap::points) come in
 //! slab order, which depends only on the sequence of calls, never on the
-//! hash table.
+//! hash table. The one exception is
+//! [`first_per_voxel`](crate::voxel::first_per_voxel), KISS-ICP's
+//! downsampling, which returns hash-table order on purpose: a sorted order
+//! biases a second, coarser downsampling pass towards one voxel edge. It is
+//! still deterministic.
 
 mod downsample;
 mod grid;
@@ -51,7 +55,7 @@ pub use downsample::{
     VoxelDownsampler, VoxelView,
 };
 pub use grid::VoxelGrid;
-pub use point_map::{VoxelPointMap, MAX_POINTS_PER_VOXEL};
+pub use point_map::{first_per_voxel, VoxelPointMap, MAX_POINTS_PER_VOXEL};
 
 #[cfg(feature = "cuda")]
 pub use cuda::{CudaNeighbourCounts, CudaVoxelCloud, CudaVoxelFilter, MAX_CUDA_VOXEL_POINTS};

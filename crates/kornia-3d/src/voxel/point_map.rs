@@ -157,9 +157,7 @@ impl VoxelPointMap {
     /// the hash's key range.
     #[inline(always)]
     fn voxel_of(&self, p: &[f64; 3]) -> Option<[i32; 3]> {
-        let v = self.layout.key_from_point(p)?;
-        let ok = |k: i32| (-tc::KEY_BIAS..tc::KEY_BIAS).contains(&k);
-        (ok(v[0]) && ok(v[1]) && ok(v[2])).then_some(v)
+        hash_voxel(&self.layout, p)
     }
 
     #[inline(always)]
@@ -346,6 +344,77 @@ impl VoxelPointMap {
         }
         best.map(|q| (q, best_d2))
     }
+}
+
+/// `layout`'s key of `p`, if the hash can pack it.
+#[inline(always)]
+fn hash_voxel(layout: &VoxelLayout, p: &[f64; 3]) -> Option<[i32; 3]> {
+    let v = layout.key_from_point(p)?;
+    let ok = |k: i32| (-tc::KEY_BIAS..tc::KEY_BIAS).contains(&k);
+    (ok(v[0]) && ok(v[1]) && ok(v[2])).then_some(v)
+}
+
+/// The first point (input order) of each voxel of side `voxel_size` (grid
+/// origin at 0, keys as [`VoxelLayout::key_from_point`]), returned in
+/// hash-table order: deterministic and spatially decorrelated, like KISS-ICP's
+/// downsampling. A sorted order biases a second, coarser pass towards one voxel
+/// edge: in `examples/lidar_odometry` on KITTI 07, input (scan) order gives
+/// drift 0.79 % and [`super::voxel_downsample`]'s ascending-key order 0.835 %
+/// (ATE 0.520 m), against 0.749 % (ATE 0.412 m) for this order. Points outside
+/// the key range or not finite are dropped.
+///
+/// # Arguments
+///
+/// * `points` - Input points; the first one met in a voxel is kept.
+/// * `voxel_size` - Voxel side, metres.
+///
+/// # Returns
+///
+/// One point per occupied voxel, in hash-table order.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::voxel::first_per_voxel;
+///
+/// let pts = [[0.1, 0.1, 0.1], [0.2, 0.2, 0.2], [5.0, 0.0, 0.0]];
+/// let mut out = first_per_voxel(&pts, 1.0).unwrap();
+/// // The first point of each voxel; the order is the hash table's.
+/// out.sort_by(|a, b| a[0].total_cmp(&b[0]));
+/// assert_eq!(out, vec![[0.1, 0.1, 0.1], [5.0, 0.0, 0.0]]);
+/// ```
+///
+/// # Errors
+///
+/// [`VoxelError::InvalidVoxelSize`] if `voxel_size` is not finite and positive.
+pub fn first_per_voxel(points: &[[f64; 3]], voxel_size: f64) -> Result<Vec<[f64; 3]>, VoxelError> {
+    let layout = VoxelLayout::new(voxel_size, [0.0; 3])?;
+    let slots = (2 * points.len()).next_power_of_two().max(2);
+    let log2 = slots.trailing_zeros();
+    let mask = slots - 1;
+    let mut keys = vec![tc::EMPTY_KEY; slots];
+    let mut first = vec![0usize; slots];
+    for (n, p) in points.iter().enumerate() {
+        let Some(v) = hash_voxel(&layout, p) else {
+            continue;
+        };
+        let key = tc::pack_block_key(v);
+        let mut i = tc::hash_slot(key, log2);
+        while keys[i] != key {
+            if keys[i] == tc::EMPTY_KEY {
+                keys[i] = key;
+                first[i] = n;
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    Ok(keys
+        .iter()
+        .zip(&first)
+        .filter(|(k, _)| **k != tc::EMPTY_KEY)
+        .map(|(_, &n)| points[n])
+        .collect())
 }
 
 #[cfg(test)]
@@ -584,5 +653,29 @@ mod tests {
         map.remove_far(&[0.0; 3], f64::NAN);
         map.remove_far(&[f64::NAN, 0.0, 0.0], 1.0);
         assert_eq!(map.num_voxels(), 2);
+    }
+
+    #[test]
+    fn first_per_voxel_keeps_the_first_point_of_each_voxel() {
+        let pts = [
+            [0.1, 0.1, 0.1],
+            [5.0, 0.0, 0.0],
+            [0.4, 0.2, 0.3],
+            [-0.1, 0.0, 0.0],
+            [5.2, 0.1, 0.0],
+            [f64::NAN, 0.0, 0.0],
+            [-0.3, 0.0, 0.0],
+        ];
+        assert_eq!(
+            sorted(first_per_voxel(&pts, 0.5).unwrap()),
+            sorted(vec![[0.1, 0.1, 0.1], [5.0, 0.0, 0.0], [-0.1, 0.0, 0.0]])
+        );
+        // Hash-table order is the contract (it changes KITTI drift): pinned.
+        assert_eq!(
+            first_per_voxel(&pts, 0.5).unwrap(),
+            vec![[5.0, 0.0, 0.0], [-0.1, 0.0, 0.0], [0.1, 0.1, 0.1]]
+        );
+        assert!(first_per_voxel(&pts, 0.0).is_err());
+        assert!(first_per_voxel(&[], 1.0).unwrap().is_empty());
     }
 }

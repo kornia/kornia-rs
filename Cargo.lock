@@ -8821,6 +8821,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lidar_odometry"
+version = "0.2.0"
+dependencies = [
+ "argh",
+ "kornia-3d",
+ "kornia-algebra",
+ "serde_json",
+]
+
+[[package]]
 name = "line-clipping"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
