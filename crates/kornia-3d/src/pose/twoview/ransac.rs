@@ -999,8 +999,8 @@ fn homography_sample_is_consistent(first: &[[f64; 2]; 4], second: &[[f64; 2]; 4]
         .all(|(a, b)| (a == b) == (first[0] == second[0]))
 }
 
-/// Return the sign of each triangle area, or `None` if an area is non-finite
-/// or below the near-collinearity tolerance.
+/// Return whether each signed triangle area is positive, or `None` if any
+/// area is non-finite or its magnitude is below the near-collinearity tolerance.
 fn triangle_orientations(pts: &[[f64; 2]; 4]) -> Option<[bool; 4]> {
     const MAX_UNSCALED_SPAN: f64 = 1e150;
     const LARGE_SAMPLE_SCALE: f64 = 1e-160;
