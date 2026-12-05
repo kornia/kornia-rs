@@ -101,6 +101,10 @@ fn unpack(acc: &[f64; ACC]) -> (Mat6F64, Vec6F64) {
 /// pose comes back NaN. A degenerate scan (a single plane, a corridor) still
 /// returns a finite pose; read which motions were observed from
 /// `information`.
+///
+/// # Panics
+///
+/// In debug builds, if `kernel` is not positive.
 pub fn align_to_map(
     scan: &[[f64; 3]],
     map: &VoxelPointMap,
