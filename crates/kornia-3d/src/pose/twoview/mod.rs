@@ -597,8 +597,8 @@ impl TwoViewEstimator {
     /// undercounts a noisy plane's inliers and loses the model selection to
     /// F; at the epipolar arm's 0.5 px it does too. A larger threshold, such
     /// as [`RansacParams::DEFAULT_HOMOGRAPHY`]'s 4 px, makes it win on
-    /// non-planar scenes instead (58 of 300 St Peter's Square tuning pairs,
-    /// pose mAA@10° 0.31 against 0.53). The homography arm also applies a
+    /// non-planar scenes instead (57 of 300 St Peter's Square tuning pairs,
+    /// pose mAA@10° 0.30 against 0.54). The homography arm also applies a
     /// 200-draw stagnation early exit (not applied to standalone
     /// [`ransac_homography`]).
     pub const DEFAULT_HOMOGRAPHY_RANSAC: RansacParams = RansacParams {
