@@ -19,6 +19,9 @@ pub mod depth;
 /// I/O utilities for reading and writing 3D data.
 pub mod io;
 
+/// LiDAR sweeps: per-point time, planar laser scans, deskew and multi-sensor merge.
+pub mod lidar;
+
 /// Linear algebra utilities.
 pub mod linalg;
 
