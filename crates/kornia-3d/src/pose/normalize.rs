@@ -97,11 +97,16 @@ impl<const N: usize> Hartley<N> {
 /// homography solver only absorbs floating-point roundoff after normalization.
 #[inline(always)]
 pub(super) fn has_near_collinear_triplet(points: &[[f64; 2]; 4], area_tolerance: f64) -> bool {
+    signed_triangle_areas(points).any(|area| area.abs() < area_tolerance)
+}
+
+/// Iterate over twice the signed area of each of the four triangles.
+#[inline]
+pub(super) fn signed_triangle_areas(points: &[[f64; 2]; 4]) -> impl Iterator<Item = f64> + '_ {
     const TRIPLES: [(usize, usize, usize); 4] = [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)];
-    TRIPLES.into_iter().any(|(i, j, k)| {
-        let area2 = (points[j][0] - points[i][0]) * (points[k][1] - points[i][1])
-            - (points[j][1] - points[i][1]) * (points[k][0] - points[i][0]);
-        area2.abs() < area_tolerance
+    TRIPLES.into_iter().map(|(i, j, k)| {
+        (points[j][0] - points[i][0]) * (points[k][1] - points[i][1])
+            - (points[j][1] - points[i][1]) * (points[k][0] - points[i][0])
     })
 }
 
