@@ -3,6 +3,7 @@
 use super::ap3p::solve_ap3p_multi;
 use super::ops::{intrinsics_as_vectors, project_sq_error, vec2_is_finite, vec3_is_finite};
 use super::refine::refine_pose_lm;
+use super::reprojection::{f32_bound_at_most, score_pinhole, PinholePoints};
 use super::refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
@@ -511,10 +512,11 @@ fn solve_pnp_ransac_impl(
         i_min: Vec::with_capacity(sample_size),
         minimal_fits: 0,
         candidates: Vec::new(),
+        pinhole: distortion.is_none().then(|| PinholePoints::new(world, image)),
     };
 
     let threshold_sq = threshold * threshold;
-    let scorer = ReprojectionScorer { threshold_sq };
+    let scorer = ReprojectionScorer::new(threshold_sq);
     let termination =
         PnpTermination::new(params.max_iterations, n, num_valid, sample_size, confidence);
     let schedule = PnpSchedule {
@@ -751,6 +753,9 @@ struct PnpProblem<'a> {
     minimal_fits: usize,
     /// Its poses: up to four for AP3P, one for EPnP.
     candidates: Vec<PnPResult>,
+    /// The correspondences as coordinate arrays for [`score_pinhole`], when
+    /// there is no distortion model.
+    pinhole: Option<PinholePoints>,
 }
 
 /// Reusable scratch buffers for non-minimal refits and LM polish in [`PnpSchedule`].
@@ -996,6 +1001,18 @@ impl PointResidual for PnpProblem<'_> {
 /// rounding drift.
 struct ReprojectionScorer {
     threshold_sq: f64,
+    /// `threshold_sq` as the largest `f32` with the same decisions.
+    bound: f32,
+}
+
+impl ReprojectionScorer {
+    /// Inclusive inliers at squared threshold `threshold_sq` (not NaN).
+    fn new(threshold_sq: f64) -> Self {
+        Self {
+            threshold_sq,
+            bound: f32_bound_at_most(threshold_sq),
+        }
+    }
 }
 
 impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
@@ -1029,13 +1046,27 @@ impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
         pose: &PnPResult,
         ws: &mut Workspace,
     ) -> Score<InlierCount> {
-        let mut count = 0;
-        for (index, is_inlier) in ws.mask.iter_mut().enumerate() {
-            *is_inlier = problem
-                .squared_error(pose, index)
-                .is_some_and(|sq| sq.is_finite() && f64::from(sq) <= self.threshold_sq);
-            count += *is_inlier as usize;
-        }
+        let count = match &problem.pinhole {
+            Some(points) => score_pinhole(
+                points,
+                &pose.rotation,
+                &pose.translation,
+                &problem.intr_x,
+                &problem.intr_y,
+                self.bound,
+                &mut ws.mask,
+            ),
+            None => {
+                let mut count = 0;
+                for (index, is_inlier) in ws.mask.iter_mut().enumerate() {
+                    *is_inlier = problem
+                        .squared_error(pose, index)
+                        .is_some_and(|sq| sq.is_finite() && f64::from(sq) <= self.threshold_sq);
+                    count += *is_inlier as usize;
+                }
+                count
+            }
+        };
         Score {
             objective: InlierCount(count),
             support: count,
@@ -1929,7 +1960,7 @@ mod tests {
             converged: None,
         };
         let mut ws = Workspace::new(vec![false; world.len()]);
-        let score = ReprojectionScorer { threshold_sq: 4.0 }.score_full(&problem, &pose, &mut ws);
+        let score = ReprojectionScorer::new(4.0).score_full(&problem, &pose, &mut ws);
         assert_eq!(score.support, 2);
         assert!(ws.mask[0]);
         assert!(ws.mask[1], "error == threshold must be an inlier");
@@ -2245,7 +2276,7 @@ mod tests {
             sampler: UniformDraw,
             verifier: SprtVerifier::new(sprt, 64.0, n, AP3P_SAMPLE_SIZE, 0),
             scorer: CheckedReuse {
-                scorer: ReprojectionScorer { threshold_sq: 64.0 },
+                scorer: ReprojectionScorer::new(64.0),
                 reused: 0,
             },
             schedule: NoSchedule,
@@ -2299,6 +2330,7 @@ mod tests {
             i_min: Vec::new(),
             minimal_fits: 0,
             candidates: Vec::new(),
+            pinhole: Some(PinholePoints::new(world, image)),
         }
     }
 
@@ -2343,9 +2375,7 @@ mod tests {
 
     fn pnp_mask(problem: &PnpProblem<'_>, pose: &PnPResult) -> (Vec<bool>, usize) {
         let mut ws = Workspace::new(vec![false; problem.world.len()]);
-        let s = ReprojectionScorer {
-            threshold_sq: REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX,
-        }
+        let s = ReprojectionScorer::new(REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX)
         .score_full(problem, pose, &mut ws);
         (ws.mask, s.support)
     }
@@ -2359,9 +2389,7 @@ mod tests {
         let base = PnPMethod::EPnPDefault;
         let problem = pnp_problem(world, image, &k, &base);
         let n = world.len();
-        let mut scorer = ReprojectionScorer {
-            threshold_sq: REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX,
-        };
+        let mut scorer = ReprojectionScorer::new(REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX);
         let mut ws = Workspace::new(vec![false; n]);
         let mut best = Incumbent::new(vec![false; n]);
         let s = scorer.score_full(&problem, incumbent, &mut ws);
@@ -2469,9 +2497,7 @@ mod tests {
         });
         let problem = pnp_problem(&world, &image, &k, &base);
         let n = world.len();
-        let mut scorer = ReprojectionScorer {
-            threshold_sq: REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX,
-        };
+        let mut scorer = ReprojectionScorer::new(REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX);
         let mut ws = Workspace::new(vec![false; n]);
         let mut best = Incumbent::new(vec![false; n]);
         let s_before = scorer.score_full(&problem, &incumbent, &mut ws);
@@ -2567,9 +2593,7 @@ mod tests {
 
         let incumbent = shifted_pose_gt(0.0005);
         let n = world.len();
-        let mut scorer = ReprojectionScorer {
-            threshold_sq: REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX,
-        };
+        let mut scorer = ReprojectionScorer::new(REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX);
         let mut ws = Workspace::new(vec![false; n]);
         let mut best = Incumbent::new(vec![false; n]);
         let s_before = scorer.score_full(&problem, &incumbent, &mut ws);
@@ -2636,16 +2660,12 @@ mod tests {
             4.0_f32,
             "f32 truncation would round up to 4.0"
         );
-        let score_below = ReprojectionScorer {
-            threshold_sq: below * below,
-        }
+        let score_below = ReprojectionScorer::new(below * below)
         .score_full(&problem, &pose, &mut ws);
         assert_eq!(score_below.support, 1);
         assert!(!ws.mask[1], "2.0 px error must fail threshold 1.99999999");
 
-        let score_exact = ReprojectionScorer {
-            threshold_sq: 2.0 * 2.0,
-        }
+        let score_exact = ReprojectionScorer::new(2.0 * 2.0)
         .score_full(&problem, &pose, &mut ws);
         assert_eq!(score_exact.support, 2);
         assert!(ws.mask[1], "2.0 px error must pass threshold 2.0");
@@ -2857,9 +2877,7 @@ mod tests {
         let base = PnPMethod::EPnPDefault;
         let problem = pnp_problem(&world, &image, &k, &base);
         let n = world.len();
-        let mut scorer = ReprojectionScorer {
-            threshold_sq: REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX,
-        };
+        let mut scorer = ReprojectionScorer::new(REFIT_THRESHOLD_PX * REFIT_THRESHOLD_PX);
         let mut ws = Workspace::new(vec![false; n]);
         let mut best = Incumbent::new(vec![false; n]);
         let worse = shifted_pose_gt(INCUMBENT_SHIFT_M);
