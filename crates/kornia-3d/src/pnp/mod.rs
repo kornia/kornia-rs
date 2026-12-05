@@ -19,6 +19,7 @@ pub mod ap3p;
 pub mod rig;
 
 mod ops;
+mod reprojection;
 
 pub use ap3p::{AP3PParams, AP3P};
 pub use epnp::{EPnP, EPnPParams};

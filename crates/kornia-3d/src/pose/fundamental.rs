@@ -152,34 +152,23 @@ pub fn fundamental_8point(x1: &[Vec2F64], x2: &[Vec2F64]) -> Result<Mat3F64, Fun
 /// Return the 9-vector spanning the null space of an eight-row design matrix A
 /// built from the normalized correspondences `x1n` and `x2n` (both length 8).
 ///
-/// Builds Aᵀ in column-major layout (9 rows × n cols, each column 9 contiguous
-/// f64), runs 8 Householder reflections, and extracts the null vector as
-/// `Q·e₈` via reverse-order application of the reflectors.
+/// Builds the eight columns of Aᵀ, runs 8 Householder reflections
+/// ([`householder_step`]), and extracts the null vector as `Q·e₈` via
+/// reverse-order application of the reflectors.
 #[inline]
 fn null_vector_householder(x1n: &[Vec2F64], x2n: &[Vec2F64]) -> Result<[f64; 9], FundamentalError> {
-    let n = x1n.len();
-
-    debug_assert_eq!(n, 8);
-    let mut at = [0.0f64; 9 * 8];
-
-    for i in 0..n {
-        let (x, y) = (x1n[i].x, x1n[i].y);
-        let (xp, yp) = (x2n[i].x, x2n[i].y);
-        let base = i * 9;
-        at[base] = xp * x;
-        at[base + 1] = xp * y;
-        at[base + 2] = xp;
-        at[base + 3] = yp * x;
-        at[base + 4] = yp * y;
-        at[base + 5] = yp;
-        at[base + 6] = x;
-        at[base + 7] = y;
-        at[base + 8] = 1.0;
+    debug_assert_eq!(x1n.len(), 8);
+    let mut cols = [[0.0f64; 9]; 8];
+    for (col, (p1, p2)) in cols.iter_mut().zip(x1n.iter().zip(x2n)) {
+        let (x, y) = (p1.x, p1.y);
+        let (xp, yp) = (p2.x, p2.y);
+        *col = [xp * x, xp * y, xp, yp * x, yp * y, yp, x, y, 1.0];
     }
-    if at.iter().any(|value| !value.is_finite()) {
+    if cols.as_flattened().iter().any(|value| !value.is_finite()) {
         return Err(FundamentalError::InvalidInput);
     }
-    let design_scale = at
+    let design_scale = cols
+        .as_flattened()
         .iter()
         .fold(0.0f64, |scale, value| scale.max(value.abs()));
     if design_scale == 0.0 {
@@ -187,60 +176,70 @@ fn null_vector_householder(x1n: &[Vec2F64], x2n: &[Vec2F64]) -> Result<[f64; 9],
     }
     let pivot_tolerance = 1e-12 * design_scale;
 
-    let mut u = [[0.0f64; 9]; 8];
-
-    for k in 0..8 {
-        let m = 9 - k;
-        let col_k = &at[k * 9..k * 9 + 9];
-        // Build u_full[k..k+m] in place: raw column → sign-flipped Householder
-        // vector → normalize, all in one buffer.
-        let mut u_full = [0.0f64; 9];
-        let mut norm_sq = 0.0;
-        for i in 0..m {
-            let v = col_k[k + i];
-            u_full[k + i] = v;
-            norm_sq += v * v;
-        }
-        let norm = norm_sq.sqrt();
-        if norm <= pivot_tolerance {
-            return Err(FundamentalError::DegenerateConfiguration);
-        }
-        let x0 = u_full[k];
-        let alpha = if x0 >= 0.0 { -norm } else { norm };
-        u_full[k] = x0 - alpha;
-        // ||u||² = 2·norm·(norm ± x0) analytically — avoids a second pass.
-        let unorm_sq = 2.0 * norm * (norm - alpha.signum() * x0);
-        if unorm_sq <= pivot_tolerance * pivot_tolerance {
-            return Err(FundamentalError::DegenerateConfiguration);
-        }
-        let inv_unorm = 1.0 / unorm_sq.sqrt();
-        for i in 0..m {
-            u_full[k + i] *= inv_unorm;
-        }
-        u[k] = u_full;
-
-        for j in k..n {
-            let col = &mut at[j * 9..j * 9 + 9];
-            apply_reflector_col(col, &u_full, k);
-        }
+    let mut us = [[0.0f64; 9]; 8];
+    for (k, u) in us.iter_mut().enumerate() {
+        householder_step(&mut cols, k, pivot_tolerance, u)
+            .ok_or(FundamentalError::DegenerateConfiguration)?;
     }
 
     // Null vector = Q·e₈ = H₀·H₁·…·H₇·e₈. Apply right-to-left.
     let mut v = [0.0f64; 9];
     v[8] = 1.0;
     for k in (0..8).rev() {
-        apply_reflector_col(&mut v, &u[k], k);
+        apply_reflector_col(&mut v, &us[k], k);
     }
     Ok(v)
 }
 
-/// Apply H = I - 2·u·uᵀ to a 9-element slice `col` in place; `u` is non-zero
-/// only in indices `k..9`, so we skip `col[0..k]`.
+/// One step of a Householder QR on nine-row columns: writes into `u` the unit
+/// reflector (`H = I − 2 u uᵀ`, non-zero in `k..9`) that maps `cols[k][k..]`
+/// onto `α e_k`, and applies it to the columns after `k`. Returns `α`, or
+/// `None` when the tail of `cols[k]` has norm at most `tol`. Shared by the
+/// eight-point and five-point solvers, inlined and generic over the column
+/// count so each keeps its fixed-size, unrolled loops.
+#[inline(always)]
+pub(super) fn householder_step<const N: usize>(
+    cols: &mut [[f64; 9]; N],
+    k: usize,
+    tol: f64,
+    u: &mut [f64; 9],
+) -> Option<f64> {
+    *u = [0.0f64; 9];
+    let mut norm_sq = 0.0;
+    for i in k..9 {
+        let v = cols[k][i];
+        u[i] = v;
+        norm_sq += v * v;
+    }
+    let norm = norm_sq.sqrt();
+    if norm <= tol {
+        return None;
+    }
+    let x0 = u[k];
+    let alpha = if x0 >= 0.0 { -norm } else { norm };
+    u[k] = x0 - alpha;
+    // ||u||² = 2·norm·(norm ± x0) analytically — avoids a second pass.
+    let unorm_sq = 2.0 * norm * (norm - alpha.signum() * x0);
+    if unorm_sq <= tol * tol {
+        return None;
+    }
+    let inv_unorm = 1.0 / unorm_sq.sqrt();
+    for v in &mut u[k..] {
+        *v *= inv_unorm;
+    }
+    for col in cols.iter_mut().skip(k + 1) {
+        apply_reflector_col(col, u, k);
+    }
+    Some(alpha)
+}
+
+/// Apply H = I - 2·u·uᵀ to the nine-element column `col` in place; `u` is
+/// non-zero only in indices `k..9`, so we skip `col[0..k]`.
 ///
 /// aarch64 path: 2-lane f64 `vfmaq_f64` for both the dot and AXPY passes, one
 /// scalar tail at the end. 9-k ∈ {1..9} gives up to 4 vector iters + 1 scalar.
 #[inline(always)]
-fn apply_reflector_col(col: &mut [f64], u: &[f64; 9], k: usize) {
+pub(super) fn apply_reflector_col(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is baseline on aarch64. Both slices contain nine entries;
     // vector accesses are bounded by i + 2 <= 9 and the scalar tail by i < 9.
@@ -307,7 +306,7 @@ fn apply_reflector_col(col: &mut [f64], u: &[f64; 9], k: usize) {
 /// `vaddvq_f64`-equivalent reduction primitive).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn apply_reflector_col_avx2(col: &mut [f64], u: &[f64; 9], k: usize) {
+unsafe fn apply_reflector_col_avx2(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
     use std::arch::x86_64::*;
     let u_ptr = u.as_ptr();
     let c_ptr = col.as_mut_ptr();
@@ -822,6 +821,39 @@ mod tests {
             old[0].abs() < 0.8,
             "three inverse steps unexpectedly resolved the close eigengap"
         );
+    }
+
+    /// `householder_step` reflects the tail of column `k` onto `α e_k`, with
+    /// `α` of the opposite sign to the leading entry so that a column nearly
+    /// parallel to `e_k` does not cancel, and applies the same reflector to
+    /// the later columns.
+    #[test]
+    fn test_householder_step_reflects_onto_e_k_without_cancellation() {
+        let later = [0.5, 0.25, -1.0, 2.0, 0.75, -0.5, 1.5, -2.0, 1.0];
+        for k in [0, 3] {
+            for lead in [1.0, -1.0] {
+                let mut cols = [[0.0f64; 9]; 5];
+                cols[k][k] = lead;
+                cols[k][k + 1] = 1e-9;
+                cols[4] = later;
+                let column = cols[k];
+                let mut u = [0.0; 9];
+                let alpha = householder_step(&mut cols, k, 0.0, &mut u)
+                    .expect("a non-zero column has a reflector");
+                // ‖column‖ = √(1 + 1e-18) rounds to 1.
+                assert_eq!(alpha, -lead, "k {k}, lead {lead}");
+                let mut reflected = column;
+                apply_reflector_col(&mut reflected, &u, k);
+                assert!((reflected[k] - alpha).abs() < 1e-15, "{reflected:?}");
+                assert!(
+                    reflected[k + 1..].iter().all(|v| v.abs() < 1e-15),
+                    "{reflected:?}"
+                );
+                let tail_norm = |c: &[f64; 9]| c[k..].iter().map(|v| v * v).sum::<f64>().sqrt();
+                assert!((tail_norm(&cols[4]) - tail_norm(&later)).abs() < 1e-12);
+                assert_eq!(cols[4][..k], later[..k]);
+            }
+        }
     }
 
     #[test]

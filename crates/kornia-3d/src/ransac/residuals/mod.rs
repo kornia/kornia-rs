@@ -39,10 +39,11 @@ pub(crate) fn use_avx2_fma(has_avx2: bool, has_fma: bool) -> bool {
     has_avx2 && has_fma
 }
 
-/// Whether this CPU runs the x86_64 AVX2+FMA kernels.
+/// Whether this CPU runs the x86_64 AVX2+FMA kernels (these and the PnP
+/// reprojection scorer's).
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn x86_simd() -> bool {
+pub(crate) fn x86_simd() -> bool {
     let f = kornia_imgproc::simd::cpu_features();
     use_avx2_fma(f.has_avx2, f.has_fma)
 }
