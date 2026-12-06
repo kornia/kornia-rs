@@ -2159,13 +2159,10 @@ unsafe fn hpass_sym_row_avx2<const C: usize, const HALF: usize>(
 mod tests {
     use super::*;
 
-    /// The AVX2 symmetric 3x3 and 7x7 paths (one generic implementation) must
-    /// give the general Q8 path's bytes, for widths below and above one 32-byte
-    /// vector, 1-px rows/columns, C = 1/3/4.
-    #[cfg(target_arch = "x86_64")]
     /// Through the public entry point, on a frame above `SERIAL_BLUR_PIXELS`
     /// (so the frame is split into strips, each priming its own ring): the
     /// symmetric AVX2 dispatch gives the general path's bytes.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn gaussian_blur_u8_sym_dispatch_matches_general_on_large_frames() -> Result<(), ImageError> {
         fn check<const C: usize>(k: usize, sx: f32, sy: f32) -> Result<(), ImageError> {
@@ -2207,6 +2204,10 @@ mod tests {
         Ok(())
     }
 
+    /// The AVX2 symmetric 3x3 and 7x7 paths (one generic implementation) must
+    /// give the general Q8 path's bytes, for widths below and above one 32-byte
+    /// vector, 1-px rows/columns, C = 1/3/4.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn gaussian_blur_sym_avx2_matches_general_q8() {
         if !crate::simd::cpu_features().has_avx2 {
