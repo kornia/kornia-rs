@@ -2,10 +2,17 @@
 //! 1.2 m and 2 deg of motion): the closed-form constant-velocity deskew with
 //! its range crop against the generic `deskew` with `constant_velocity`
 //! (one `SE3::exp` per point), and an extrinsic `transformed`.
+//!
+//! `Lidar2d`: Karto-style correlative matching of a 181-beam scan against a
+//! 10 m x 8 m room seen by 70 buffered scans (1 cm grid, 3 cm smear): the
+//! grid build (new and in-place rebuild) and `correlative_match` with
+//! Karto's windows.
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use kornia_3d::lidar::{constant_velocity, Scan};
+use kornia_3d::registration::{correlative_match, CorrelativeParams, LikelihoodGrid2d};
 use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
+use std::hint::black_box;
 
 const N: usize = 120_000;
 
@@ -56,5 +63,72 @@ fn bench_lidar(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_lidar);
+/// Beam endpoints of a 181-beam, 180° scan from `(x, y, yaw)` in a box room
+/// `[-4, 6] x [-3, 5]` with a pillar, in the sensor frame.
+fn scan2d(x: f64, y: f64, yaw: f64) -> Vec<[f64; 2]> {
+    (0..181)
+        .map(|i| {
+            let a = yaw - std::f64::consts::FRAC_PI_2 + i as f64 * std::f64::consts::PI / 180.0;
+            let (dx, dy) = (a.cos(), a.sin());
+            let mut t = f64::INFINITY;
+            for (lo, hi, d, o) in [(-4.0, 6.0, dx, x), (-3.0, 5.0, dy, y)] {
+                if d > 1e-12 {
+                    t = t.min((hi - o) / d);
+                } else if d < -1e-12 {
+                    t = t.min((lo - o) / d);
+                }
+            }
+            // Pillar: the disc of radius 0.4 at (2, 1).
+            let (px, py) = (x - 2.0, y - 1.0);
+            let b = px * dx + py * dy;
+            let disc = b * b - (px * px + py * py - 0.16);
+            if disc > 0.0 && -b - disc.sqrt() > 0.0 {
+                t = t.min(-b - disc.sqrt());
+            }
+            let a_local = a - yaw;
+            [t * a_local.cos(), t * a_local.sin()]
+        })
+        .collect()
+}
+
+fn bench_lidar2d(c: &mut Criterion) {
+    let mut group = c.benchmark_group("Lidar2d");
+    group.sample_size(20);
+    let mut map = Vec::new();
+    for k in 0..70 {
+        let (x, y, yaw) = (-2.0 + k as f64 * 0.05, 0.3, k as f64 * 0.09);
+        let (s, c) = yaw.sin_cos();
+        map.extend(
+            scan2d(x, y, yaw)
+                .into_iter()
+                .map(|p| [c * p[0] - s * p[1] + x, s * p[0] + c * p[1] + y]),
+        );
+    }
+    let truth = SE3F64::new(
+        SO3F64::exp(Vec3F64::new(0.0, 0.0, 0.5)),
+        Vec3F64::new(1.5, 0.3, 0.0),
+    );
+    let scan = scan2d(1.5, 0.3, 0.5);
+    let guess = SE3F64::new(
+        SO3F64::exp(Vec3F64::new(0.0, 0.0, 0.45)),
+        Vec3F64::new(1.45, 0.33, 0.0),
+    );
+    let anchor = [guess.t.x, guess.t.y];
+    group.bench_function("grid_build_12k_points", |b| {
+        b.iter(|| LikelihoodGrid2d::new(black_box(&map), 0.01, 0.03, anchor).unwrap())
+    });
+    let mut grid = LikelihoodGrid2d::new(&map, 0.01, 0.03, anchor).unwrap();
+    group.bench_function("grid_rebuild_12k_points", |b| {
+        b.iter(|| grid.rebuild(black_box(&map), anchor).unwrap())
+    });
+    let params = CorrelativeParams::default();
+    let res = correlative_match(&grid, &scan, &guess, &params).unwrap();
+    assert!((res.pose.t - truth.t).length() < 0.02);
+    group.bench_function("correlative_match_181", |b| {
+        b.iter(|| correlative_match(&grid, black_box(&scan), black_box(&guess), &params).unwrap())
+    });
+    group.finish();
+}
+
+criterion_group!(benches, bench_lidar, bench_lidar2d);
 criterion_main!(benches);
