@@ -225,6 +225,12 @@ pub struct PyFundamental7ptSolver {
 
 #[pymethods]
 impl PyFundamental7ptSolver {
+    /// Build the seven-point fundamental solver from its RANSAC arguments over
+    /// [`RansacParams::DEFAULT`] (see the class docstring).
+    ///
+    /// # Errors
+    ///
+    /// `ValueError` when `confidence` is not finite and strictly in `(0, 1)`.
     #[new]
     #[pyo3(
         text_signature = "(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True, *, confidence=0.999999)"
@@ -295,6 +301,12 @@ pub struct PyFundamental8ptSolver {
 
 #[pymethods]
 impl PyFundamental8ptSolver {
+    /// Build the eight-point fundamental solver from its RANSAC arguments over
+    /// [`RansacParams::DEFAULT`] (see the class docstring).
+    ///
+    /// # Errors
+    ///
+    /// `ValueError` when `confidence` is not finite and strictly in `(0, 1)`.
     #[new]
     #[pyo3(
         text_signature = "(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True, *, confidence=0.999999)"
@@ -365,6 +377,12 @@ pub struct PyEssentialNister5ptSolver {
 
 #[pymethods]
 impl PyEssentialNister5ptSolver {
+    /// Build the five-point essential solver from its RANSAC arguments over
+    /// [`RansacParams::DEFAULT`] (see the class docstring).
+    ///
+    /// # Errors
+    ///
+    /// `ValueError` when `confidence` is not finite and strictly in `(0, 1)`.
     #[new]
     #[pyo3(
         text_signature = "(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True, *, confidence=0.999999)"
