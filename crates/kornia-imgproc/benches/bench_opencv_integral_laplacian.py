@@ -28,11 +28,11 @@ def run_laplacian(label, w, h, data):
 
 def run_integral(label, w, h, data):
     for _ in range(WARMUP):
-        cv2.integral(data, sdepth=cv2.CV_32F)
+        cv2.integral(data, sdepth=cv2.CV_32S)
     samples = []
     for _ in range(REPS):
         t = time.perf_counter()
-        cv2.integral(data, sdepth=cv2.CV_32F)
+        cv2.integral(data, sdepth=cv2.CV_32S)
         samples.append(time.perf_counter() - t)
 
     mn, md = min(samples), median(samples)
