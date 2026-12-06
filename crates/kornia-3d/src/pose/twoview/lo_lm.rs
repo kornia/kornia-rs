@@ -1,5 +1,6 @@
 //! Robust Levenberg–Marquardt refinement of essential matrices in `(R, t)`
-//! on the Sampson error, for local optimization.
+//! and of rank-two fundamental matrices on the Sampson error, for local
+//! optimization and the final polish.
 //!
 //! Residuals are in threshold units (a residual of 1 is at the inlier
 //! threshold) and weighted by an M-estimator [`Loss`], as in PoseLib's
@@ -42,9 +43,8 @@ pub(super) trait LmFit<const D: usize> {
 }
 
 /// Total robust cost of `idx` at `s`. An invalid point, or one with a
-/// non-finite residual, costs the loss's limit at infinity: `c²` under
-/// Geman-McClure, so the step is judged on the other points, and `∞` under
-/// Huber, which rejects the step.
+/// non-finite residual, costs the loss's limit at infinity, `∞` under the
+/// Huber and Cauchy losses, which rejects the step.
 fn cost<const D: usize, F: LmFit<D>>(
     fit: &F,
     s: &F::State,
@@ -298,6 +298,111 @@ impl<'a> LmFit<5> for EssentialLm<'a> {
     }
 }
 
+/// Rank-two fundamental matrix `F = A · U diag(cos φ, sin φ, 0) Vᵀ · B`,
+/// Bartoli and Sturm's minimal parametrization ("Non-linear estimation of the
+/// fundamental matrix with minimal parameters", PAMI 2004; also SupeRANSAC's F
+/// refinement), scored by the Sampson error on pixel points. `A = T₂ᵀ` and
+/// `B = T₁` are Hartley normalizations of the refined observations, so the
+/// rotations are well conditioned.
+pub(super) struct FundamentalLm<'a> {
+    /// Points in the first image (pixels).
+    pub x1: &'a [Vec2F64],
+    /// Corresponding points in the second image.
+    pub x2: &'a [Vec2F64],
+    /// Left factor `T₂ᵀ`.
+    pub a: Mat3F64,
+    /// Right factor `T₁`.
+    pub b: Mat3F64,
+    /// Inverse inlier threshold, so residuals are in threshold units.
+    pub inv_thr: f64,
+}
+
+/// `(U, V, φ)` of a rank-two fundamental matrix.
+#[derive(Clone)]
+pub(super) struct RankTwo {
+    /// Left rotation.
+    pub u: Mat3F64,
+    /// Right rotation.
+    pub v: Mat3F64,
+    /// Singular-value angle: `σ₁ : σ₂ = cos φ : sin φ`.
+    pub phi: f64,
+}
+
+impl FundamentalLm<'_> {
+    /// The pixel-space fundamental matrix of `s`.
+    pub(super) fn fundamental(&self, s: &RankTwo) -> Mat3F64 {
+        let d = Mat3F64::from_diagonal(Vec3F64::new(s.phi.cos(), s.phi.sin(), 0.0));
+        self.a * s.u * d * s.v.transpose() * self.b
+    }
+
+    /// The parametrization of the pixel-space `f`, projected to rank two;
+    /// `None` when its SVD fails.
+    pub(super) fn state_of(&self, f: &Mat3F64) -> Option<RankTwo> {
+        let normalized = self.a.inverse() * *f * self.b.inverse();
+        let (mut u, sv, mut v) = crate::pose::essential::svd3_robust(&normalized)?;
+        if u.determinant() < 0.0 {
+            u = Mat3F64::from_cols(u.x_axis.into(), u.y_axis.into(), (-u.z_axis).into());
+        }
+        if v.determinant() < 0.0 {
+            v = Mat3F64::from_cols(v.x_axis.into(), v.y_axis.into(), (-v.z_axis).into());
+        }
+        let phi = sv.y.atan2(sv.x);
+        phi.is_finite().then_some(RankTwo { u, v, phi })
+    }
+}
+
+impl LmFit<7> for FundamentalLm<'_> {
+    type State = RankTwo;
+    type Prep = (Mat3F64, [Mat3F64; 7]);
+
+    fn prepare(&self, s: &RankTwo, jacobian: bool) -> Self::Prep {
+        let (c, sn) = (s.phi.cos(), s.phi.sin());
+        let d = Mat3F64::from_diagonal(Vec3F64::new(c, sn, 0.0));
+        let vt = s.v.transpose();
+        let f = self.a * s.u * d * vt * self.b;
+        let mut dfs = [Mat3F64::ZERO; 7];
+        if jacobian {
+            for k in 0..3 {
+                // U exp([δ]×) and V exp([δ]×): ∂/∂δₖ at 0.
+                dfs[k] = self.a * s.u * hat(basis(k)) * d * vt * self.b;
+                dfs[k + 3] = self.a * s.u * d * hat(basis(k)).transpose() * vt * self.b;
+            }
+            let dd = Mat3F64::from_diagonal(Vec3F64::new(-sn, c, 0.0));
+            dfs[6] = self.a * s.u * dd * vt * self.b;
+        }
+        (f, dfs)
+    }
+
+    #[inline]
+    fn eval(
+        &self,
+        prep: &Self::Prep,
+        i: usize,
+        r: &mut [f64; 2],
+        j: &mut [[f64; 7]; 2],
+        jacobian: bool,
+    ) -> usize {
+        sampson_rows(
+            &prep.0,
+            &prep.1,
+            self.x1[i],
+            self.x2[i],
+            self.inv_thr,
+            r,
+            j,
+            jacobian,
+        )
+    }
+
+    fn retract(&self, s: &RankTwo, d: &[f64; 7]) -> RankTwo {
+        RankTwo {
+            u: s.u * so3_exp(Vec3F64::new(d[0], d[1], d[2])),
+            v: s.v * so3_exp(Vec3F64::new(d[3], d[4], d[5])),
+            phi: s.phi + d[6],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,7 +515,7 @@ mod tests {
             t: (truth.t + Vec3F64::new(0.03, -0.02, 0.02)).normalize(),
         };
         let idx: Vec<usize> = (0..x1.len()).collect();
-        for loss in [Loss::GemanMcClure, Loss::Huber] {
+        for loss in [Loss::Cauchy, Loss::Huber] {
             let s = lm(&fit, &s0, &idx, loss, 4.0, 50);
             let dr = s.r.transpose() * truth.r;
             let angle = ((dr.x_axis.x + dr.y_axis.y + dr.z_axis.z - 1.0) / 2.0)
@@ -535,10 +640,111 @@ mod tests {
             t: Vec3F64::new(1.0, -0.5, 0.0).normalize(),
         };
         let idx: Vec<usize> = (0..x1.len()).collect();
-        for loss in [Loss::GemanMcClure, Loss::Huber] {
+        for loss in [Loss::Cauchy, Loss::Huber] {
             let c0 = cost(&fit, &s0, &idx, loss, 1e4);
             let s1 = lm(&fit, &s0, &idx, loss, 1e4, 25);
             assert!(cost(&fit, &s1, &idx, loss, 1e4) < c0, "{loss:?}");
+        }
+    }
+
+    /// Exact correspondences of a two-camera scene, in pixels.
+    fn epipolar_points() -> (Vec<Vec2F64>, Vec<Vec2F64>) {
+        let r = so3_exp(Vec3F64::new(0.05, -0.1, 0.02));
+        let t = Vec3F64::new(0.3, 0.05, 0.02);
+        let k = Mat3F64::from_cols(
+            Vec3F64::new(800.0, 0.0, 0.0),
+            Vec3F64::new(0.0, 800.0, 0.0),
+            Vec3F64::new(320.0, 240.0, 1.0),
+        );
+        let (mut x1, mut x2) = (Vec::new(), Vec::new());
+        for i in 0..40 {
+            let p = Vec3F64::new(
+                -2.0 + 0.1 * i as f64,
+                -1.5 + 0.075 * ((i * 7) % 40) as f64,
+                4.0 + 0.15 * ((i * 13) % 40) as f64,
+            );
+            let (a, b) = (k * p, k * (r * p + t));
+            x1.push(Vec2F64::new(a.x / a.z, a.y / a.z));
+            x2.push(Vec2F64::new(b.x / b.z, b.y / b.z));
+        }
+        (x1, x2)
+    }
+
+    fn fundamental_fit<'a>(x1: &'a [Vec2F64], x2: &'a [Vec2F64]) -> FundamentalLm<'a> {
+        use crate::pose::normalize::{hartley_of, hartley_transform};
+        FundamentalLm {
+            x1,
+            x2,
+            a: hartley_transform(hartley_of(x2, 0..x2.len())).transpose(),
+            b: hartley_transform(hartley_of(x1, 0..x1.len())),
+            inv_thr: 2.0,
+        }
+    }
+
+    /// The rank-two Sampson Jacobian matches central differences through
+    /// `retract`.
+    #[test]
+    fn fundamental_jacobian_matches_finite_differences() {
+        let (x1, x2) = epipolar_points();
+        let fit = fundamental_fit(&x1, &x2);
+        let f = crate::pose::fundamental_8point(&x1, &x2).expect("eight-point fit");
+        let s0 = fit.state_of(&f).expect("rank-two state");
+        let s = fit.retract(&s0, &[0.01, -0.02, 0.005, 0.01, 0.0, -0.01, 0.02]);
+        let prep = fit.prepare(&s, true);
+        for i in 0..x1.len() {
+            let (mut r, mut j) = ([0.0; 2], [[0.0; 7]; 2]);
+            assert_eq!(fit.eval(&prep, i, &mut r, &mut j, true), 1);
+            for k in 0..7 {
+                let h = 1e-6;
+                let mut d = [0.0; 7];
+                d[k] = h;
+                let (mut rp, mut rm, mut jj) = ([0.0; 2], [0.0; 2], [[0.0; 7]; 2]);
+                fit.eval(
+                    &fit.prepare(&fit.retract(&s, &d), false),
+                    i,
+                    &mut rp,
+                    &mut jj,
+                    false,
+                );
+                d[k] = -h;
+                fit.eval(
+                    &fit.prepare(&fit.retract(&s, &d), false),
+                    i,
+                    &mut rm,
+                    &mut jj,
+                    false,
+                );
+                let fd = (rp[0] - rm[0]) / (2.0 * h);
+                assert!(
+                    (fd - j[0][k]).abs() <= 1e-5 * (1.0 + fd.abs()),
+                    "{i} {k}: {fd} vs {}",
+                    j[0][k]
+                );
+            }
+        }
+    }
+
+    /// From a perturbed start, LM returns to the exact rank-two F under both
+    /// L2 and Cauchy losses.
+    #[test]
+    fn fundamental_lm_converges_to_the_exact_matrix() {
+        let (x1, x2) = epipolar_points();
+        let fit = fundamental_fit(&x1, &x2);
+        let f = crate::pose::fundamental_8point(&x1, &x2).expect("eight-point fit");
+        let s0 = fit.state_of(&f).expect("rank-two state");
+        let max_sampson = |f: &Mat3F64| {
+            x1.iter()
+                .zip(&x2)
+                .map(|(a, b)| crate::pose::sampson_distance(f, a, b))
+                .fold(0.0, f64::max)
+        };
+        assert!(max_sampson(&fit.fundamental(&s0)) < 1e-8);
+        let off = fit.retract(&s0, &[0.01, -0.02, 0.005, 0.01, 0.0, -0.01, 0.02]);
+        assert!(max_sampson(&fit.fundamental(&off)) > 1e-2);
+        let idx: Vec<usize> = (0..x1.len()).collect();
+        for loss in [Loss::Huber, Loss::Cauchy] {
+            let back = lm(&fit, &off, &idx, loss, 1.0, 50);
+            assert!(max_sampson(&fit.fundamental(&back)) < 1e-8, "{loss:?}");
         }
     }
 }

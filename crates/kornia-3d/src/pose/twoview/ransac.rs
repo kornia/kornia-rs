@@ -8,19 +8,21 @@
 //! ranked by inlier count, then by the lower sum of inlier residuals, with an
 //! inclusive `residual <= threshold²` test.
 
-use super::lo_lm::{lm, EssentialLm, Pose};
+use super::lo_lm::{lm, EssentialLm, FundamentalLm, Pose};
 use super::local_optimization::degensac_recover_fundamental;
 use super::{RansacParams, RansacResult, TwoViewError};
-use crate::pose::essential::decompose_essential;
+use crate::pose::essential::{decompose_essential, enforce_essential_constraints};
 use crate::pose::essential_5pt::{essential_5pt_into, MAX_ESSENTIAL_5PT_CANDIDATES};
 use crate::pose::fundamental::{fundamental_8point, fundamental_8point_indices};
 use crate::pose::fundamental_7pt::fundamental_7point_oriented_into;
 use crate::pose::homography::homography_dlt_indices;
 use crate::pose::homography_4pt2d;
-use crate::pose::normalize::{has_near_collinear_triplet, signed_triangle_areas};
+use crate::pose::normalize::{
+    hartley_of, hartley_transform, has_near_collinear_triplet, signed_triangle_areas,
+};
 use crate::ransac::engine::lo::{
-    lo_start, AnnealedLsq, InnerRansac, LeastSquaresFit, LocalFit, Loss, ResidualScale, RobustLm,
-    RobustRefine,
+    lo_start, AnnealedLsq, FinalPolish, InnerRansac, LeastSquaresFit, LeastSquaresPolish, LocalFit,
+    Loss, ResidualScale, RobustPolish, RobustRefine,
 };
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, CountThenResidual, Incumbent, LoOnNewBest, NoSchedule,
@@ -218,10 +220,14 @@ fn score_sampson_pruned(
 ///   `min(50, max_iterations)` on (a model found earlier at that draw, or
 ///   when sampling stops): five least-squares fits on random samples of
 ///   24 of its inliers, each followed by four eight-point refits on at most
-///   128 inliers annealed from 2× the threshold down to it. DEGENSAC runs
-///   once after sampling.
-///   A polished model replaces the winner only if it is strictly better, and
-///   the returned mask, count and `residual_sum` are those of the returned
+///   128 inliers annealed from 2× the threshold down to it. A locally
+///   optimized model replaces the winner only if it is strictly better.
+///   DEGENSAC runs once after sampling. Last, the winner is polished by
+///   Levenberg–Marquardt on the Sampson error of the matches within 4× the
+///   threshold (rank-two parametrization, Cauchy loss of width one threshold,
+///   at most five iterations) and the polished matrix is returned whether or
+///   not it has more inliers, unless it keeps fewer than `min_inliers`.
+///   The returned mask, count and `residual_sum` are those of the returned
 ///   model.
 ///
 /// # Errors
@@ -324,10 +330,14 @@ pub fn ransac_fundamental_with_rng<R: Rng>(
 ///   `min(50, max_iterations)` on (a model found earlier at that draw, or
 ///   when sampling stops): five least-squares fits on random samples of
 ///   24 of its inliers, each followed by four eight-point refits on at most
-///   128 inliers annealed from 2× the threshold down to it. DEGENSAC runs
-///   once after sampling.
-///   A polished model replaces the winner only if it is strictly better, and
-///   the returned mask, count and `residual_sum` are those of the returned
+///   128 inliers annealed from 2× the threshold down to it. A locally
+///   optimized model replaces the winner only if it is strictly better.
+///   DEGENSAC runs once after sampling. Last, the winner is polished by
+///   Levenberg–Marquardt on the Sampson error of the matches within 4× the
+///   threshold (rank-two parametrization, Cauchy loss of width one threshold,
+///   at most five iterations) and the polished matrix is returned whether or
+///   not it has more inliers, unless it keeps fewer than `min_inliers`.
+///   The returned mask, count and `residual_sum` are those of the returned
 ///   model.
 ///
 /// # Errors
@@ -420,12 +430,16 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
             rng,
         );
     }
-    let schedule = LoOnNewBest::new(
-        InnerRansac::FUNDAMENTAL,
-        DegensacRecovery {
-            min_support: params.min_inliers,
-        },
-        lo_start(params.max_iterations),
+    let schedule = FinalPolish::new(
+        LoOnNewBest::new(
+            InnerRansac::FUNDAMENTAL,
+            DegensacRecovery {
+                min_support: params.min_inliers,
+            },
+            lo_start(params.max_iterations),
+        ),
+        RobustPolish::FUNDAMENTAL,
+        params.min_inliers,
     );
     run_two_view(
         problem,
@@ -460,6 +474,36 @@ impl<const SAMPLE_SIZE: usize> LocalFit for FundamentalProblem<'_, SAMPLE_SIZE> 
 impl<const SAMPLE_SIZE: usize> LeastSquaresFit for FundamentalProblem<'_, SAMPLE_SIZE> {
     fn fit(&self, idx: &[usize], out: &mut Vec<Mat3F64>) {
         out.extend(fundamental_8point_indices(self.points.x1, self.points.x2, idx).ok());
+    }
+}
+
+impl<const SAMPLE_SIZE: usize> RobustRefine for FundamentalProblem<'_, SAMPLE_SIZE> {
+    /// Levenberg–Marquardt in the rank-two parametrization
+    /// ([`FundamentalLm`]) on the Sampson error of `idx`, Hartley-normalized
+    /// over those observations.
+    fn refine(
+        &self,
+        seed: &Mat3F64,
+        idx: &[usize],
+        loss: Loss,
+        width_sq: f64,
+        iterations: usize,
+    ) -> Option<Mat3F64> {
+        let inv_thr = 1.0 / self.thresh_sq.sqrt();
+        if !inv_thr.is_finite() {
+            return None;
+        }
+        let (x1, x2) = (self.points.x1, self.points.x2);
+        let fit = FundamentalLm {
+            x1,
+            x2,
+            a: hartley_transform(hartley_of(x2, idx.iter().copied())).transpose(),
+            b: hartley_transform(hartley_of(x1, idx.iter().copied())),
+            inv_thr,
+        };
+        let s0 = fit.state_of(seed)?;
+        let f = fit.fundamental(&lm(&fit, &s0, idx, loss, width_sq, iterations));
+        f.to_cols_array().iter().all(|v| v.is_finite()).then_some(f)
     }
 }
 
@@ -604,7 +648,8 @@ where
 /// * `k1` - Intrinsics of the first camera.
 /// * `k2` - Intrinsics of the second camera.
 /// * `params` - Sampling budget, pixel threshold, minimum support, seed,
-///   confidence and `refit` (LO-RANSAC).
+///   confidence and `refit` (LO-RANSAC); [`RansacParams::DEFAULT_ESSENTIAL`]
+///   has the tuned 0.75 px threshold.
 ///
 /// # Returns
 ///
@@ -623,12 +668,17 @@ where
 ///   A best model with fewer does not tighten the adaptive cap.
 /// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
 ///   beats all earlier minimal models and has more inliers than any model
-///   refined before is refined, from draw
+///   optimized before is locally optimized, from draw
 ///   `min(50, max_iterations)` on (a model found earlier at that draw, or
-///   when sampling stops), by robust Levenberg–Marquardt in `(R, t)` on the
-///   Sampson error of all matches: Geman-McClure loss, width three times the
-///   model's inlier noise scale, at most ten iterations. A refined model
-///   replaces the winner only if it is strictly better.
+///   when sampling stops): three fits on random samples of 24 of its inliers,
+///   each followed by two refits on at most 128 inliers annealed from 2× the
+///   threshold down to it. Every fit is a linear eight-point estimate in
+///   calibrated coordinates, projected to the essential manifold and refined
+///   by five Levenberg–Marquardt iterations in `(R, t)` on the Sampson error.
+///   A locally optimized model replaces the winner only if it is strictly
+///   better. Last, the winner is polished by two Cauchy Levenberg–Marquardt
+///   iterations (width one threshold) on its inliers and returned whether or
+///   not it has more inliers, unless it keeps fewer than `min_inliers`.
 ///
 /// # Errors
 ///
@@ -801,10 +851,14 @@ fn run_essential<Sp: EssentialSpace, R: Rng>(
             rng,
         );
     }
-    let schedule = LoOnNewBest::new(
-        RobustLm::ESSENTIAL,
-        NoSchedule,
-        lo_start(params.max_iterations),
+    let schedule = FinalPolish::new(
+        LoOnNewBest::new(
+            InnerRansac::ESSENTIAL,
+            NoSchedule,
+            lo_start(params.max_iterations),
+        ),
+        RobustPolish::ESSENTIAL,
+        params.min_inliers,
     );
     run_two_view(
         problem,
@@ -973,6 +1027,36 @@ impl<Sp: EssentialSpace> RobustRefine for EssentialProblem<'_, Sp> {
     }
 }
 
+/// Levenberg–Marquardt iterations of each local-optimization fit of the
+/// essential preset ([`InnerRansac::ESSENTIAL`]).
+const ESSENTIAL_FIT_LM_ITERATIONS: usize = 5;
+
+impl<Sp: EssentialSpace> LeastSquaresFit for EssentialProblem<'_, Sp> {
+    /// The eight-point least-squares fit in calibrated coordinates, projected
+    /// to singular values `(1, 1, 0)`, then [`ESSENTIAL_FIT_LM_ITERATIONS`]
+    /// Levenberg–Marquardt iterations in `(R, t)` on the Sampson error of the
+    /// same observations (as SupeRANSAC's nonminimal essential solver). The
+    /// linear start on a fresh subset, rather than the chain's model, is what
+    /// lets the inner samples leave the seed's basin.
+    fn fit(&self, idx: &[usize], out: &mut Vec<Mat3F64>) {
+        let (x1n, x2n) = self.space.sample_points(&self.points);
+        let Some(e) = fundamental_8point_indices(x1n, x2n, idx)
+            .ok()
+            .and_then(|f| enforce_essential_constraints(&f))
+        else {
+            return;
+        };
+        let refined = self.refine(
+            &e,
+            idx,
+            Loss::Huber,
+            f64::INFINITY,
+            ESSENTIAL_FIT_LM_ITERATIONS,
+        );
+        out.push(refined.unwrap_or(e));
+    }
+}
+
 impl<Sp: EssentialSpace> Problem for EssentialProblem<'_, Sp> {
     type Model = Mat3F64;
 
@@ -1048,7 +1132,7 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 
 /// Estimate a homography with RANSAC using the 4-point solver.
 ///
-/// Pass [`RansacParams::DEFAULT_HOMOGRAPHY`] for the tuned defaults (4 px,
+/// Pass [`RansacParams::DEFAULT_HOMOGRAPHY`] for the tuned defaults (16 px,
 /// 2000 draws, confidence `0.9999`): [`RansacParams::default`] has the
 /// epipolar presets' 0.5 px threshold, 1000 draws and confidence `0.999999`.
 ///
@@ -1058,7 +1142,7 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 /// * `x2` - Corresponding pixel coordinates in the second image.
 /// * `params` - Sampling budget, pixel threshold, minimum support, seed,
 ///   confidence and refit flag; [`RansacParams::DEFAULT_HOMOGRAPHY`] has the
-///   tuned 4 px threshold.
+///   tuned 16 px threshold.
 ///
 /// # Returns
 ///
@@ -1087,7 +1171,11 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 ///   when sampling stops): four DLT refits on its inliers at thresholds
 ///   annealed from 4× the threshold down to it, each on at most 512 of them.
 ///   A refit replaces the model only if it has more inliers, or as many with
-///   a lower residual sum. `inliers`, `inlier_count` and `residual_sum`
+///   a lower residual sum. Last, the winner is refit once by DLT on the
+///   matches within half the threshold and that homography is returned
+///   whether or not it has more inliers, unless it keeps fewer than
+///   `min_inliers`; with the default 16 px threshold this selects loosely and
+///   fits on the tight core. `inliers`, `inlier_count` and `residual_sum`
 ///   always describe the returned `model`.
 ///
 /// # Errors
@@ -1194,10 +1282,14 @@ fn ransac_homography_impl<R: Rng>(
             rng,
         );
     }
-    let schedule = LoOnNewBest::new(
-        AnnealedLsq::HOMOGRAPHY,
-        NoSchedule,
-        lo_start(params.max_iterations),
+    let schedule = FinalPolish::new(
+        LoOnNewBest::new(
+            AnnealedLsq::HOMOGRAPHY,
+            NoSchedule,
+            lo_start(params.max_iterations),
+        ),
+        LeastSquaresPolish::HOMOGRAPHY,
+        params.min_inliers,
     );
     run_two_view(
         problem,

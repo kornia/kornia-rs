@@ -185,25 +185,29 @@ pub struct RansacParams {
     /// earlier minimal models and has more inliers than any model optimized
     /// before is locally optimized, from draw
     /// `min(50, max_iterations)` on, with the preset's local optimization
-    /// (inner-RANSAC least squares for fundamental, robust
-    /// Levenberg–Marquardt in `(R, t)` for essential, annealed DLT refits for
-    /// homography); fundamental estimation then runs DEGENSAC. A polished
-    /// model replaces the winner only if it strictly improves the
-    /// `(inlier_count, -residual_sum)` objective, and the result's mask,
-    /// count and residual sum are the returned model's. The adaptive stopping
-    /// bound tightens with the polished support, so a run with `refit` can
-    /// stop earlier than one without and, on some seeds, return fewer
-    /// inliers. `false` returns the best minimal-sample model.
+    /// (inner-RANSAC least squares for fundamental, inner-RANSAC linear fits
+    /// refined by Levenberg–Marquardt in `(R, t)` for essential, annealed DLT
+    /// refits for homography); fundamental estimation then runs DEGENSAC. A
+    /// locally optimized model replaces the winner only if it strictly
+    /// improves the `(inlier_count, -residual_sum)` objective. Last, the
+    /// winner is polished once (Cauchy Levenberg–Marquardt for fundamental and
+    /// essential, a DLT on the tight core for homography) and the polished
+    /// model is returned unless it keeps fewer than `min_inliers`. The
+    /// result's mask, count and residual sum are the returned model's. The
+    /// adaptive stopping bound tightens with the polished support, so a run
+    /// with `refit` can stop earlier than one without and, on some seeds,
+    /// return fewer inliers. `false` returns the best minimal-sample model.
     pub refit: bool,
 }
 
 impl RansacParams {
     /// Pixel-space defaults: 1000 iterations, 0.5 px, 15 inliers, seed 0,
     /// confidence 0.999999, LO-RANSAC (`refit`). The threshold is the best
-    /// LO-RANSAC threshold for [`ransac_fundamental`] and
-    /// [`ransac_essential_5pt`] on the St Peter's Square tuning pairs of the
-    /// CVPR 2020 RANSAC tutorial (#1463), and [`TwoViewEstimator`] uses it in
-    /// its epipolar arm.
+    /// LO-RANSAC threshold for [`ransac_fundamental`] on the St Peter's Square
+    /// tuning pairs of the CVPR 2020 RANSAC tutorial (#1463), and
+    /// [`TwoViewEstimator`] uses it in its epipolar arm.
+    /// [`ransac_essential_5pt`] has its own threshold,
+    /// [`Self::DEFAULT_ESSENTIAL`].
     ///
     /// The confidence is above the textbook `0.9999` because, with LO-RANSAC,
     /// the polished support tightens the adaptive bound after the first
@@ -224,23 +228,35 @@ impl RansacParams {
         refit: true,
     };
 
-    /// Defaults for [`ransac_homography`]: a 4 px threshold, the best
-    /// LO-RANSAC threshold on the HPatchesSeq validation pairs of the same
-    /// tutorial, with 2000 iterations and confidence `0.9999`. On those pairs
-    /// a higher confidence costs time and gains nothing, unlike
+    /// Defaults for [`ransac_homography`]: a 16 px threshold with 2000
+    /// iterations and confidence `0.9999`. The final polish refits on the
+    /// matches within half the threshold, so the loose threshold selects and
+    /// the 8 px core fits: on the HPatchesSeq and HEB Yorkminster evaluation
+    /// pairs (#1463) this is more accurate at equal time than the previous
+    /// 4 px without the polish, while 16 px without it collapses. A higher
+    /// confidence costs time and gains nothing there, unlike
     /// [`Self::DEFAULT`]'s fundamental and essential presets.
     pub const DEFAULT_HOMOGRAPHY: Self = Self {
         max_iterations: 2000,
-        threshold: 4.0,
+        threshold: 16.0,
         confidence: 0.9999,
         ..Self::DEFAULT
     };
 
+    /// Defaults for [`ransac_essential_5pt`]: [`Self::DEFAULT`] with a
+    /// 0.75 px threshold, the best one for the essential preset's inner-RANSAC
+    /// local optimization and final polish on the St Peter's Square tuning
+    /// pairs (#1463).
+    pub const DEFAULT_ESSENTIAL: Self = Self {
+        threshold: 0.75,
+        ..Self::DEFAULT
+    };
+
     /// Normalized-coordinate defaults for [`ransac_essential_5pt_normalized`]:
-    /// threshold `5e-4` in normalized image units (≈ 0.5 px at f = 1000 px,
-    /// matching [`Self::DEFAULT`]).
+    /// threshold `7.5e-4` in normalized image units (≈ 0.75 px at
+    /// f = 1000 px, matching [`Self::DEFAULT_ESSENTIAL`]).
     pub const DEFAULT_NORMALIZED: Self = Self {
-        threshold: 5e-4,
+        threshold: 7.5e-4,
         ..Self::DEFAULT
     };
 }
@@ -675,7 +691,7 @@ impl TwoViewEstimator {
     /// `confidence: 0.99` and `refit: true`. Without the refit the four-point homography
     /// undercounts a noisy plane's inliers and loses the model selection to
     /// F; at the epipolar arm's 0.5 px it does too. A larger threshold, such
-    /// as [`RansacParams::DEFAULT_HOMOGRAPHY`]'s 4 px, makes it win on
+    /// as 4 px, makes it win on
     /// non-planar scenes instead (57 of 300 St Peter's Square tuning pairs,
     /// pose mAA@10° 0.30 against 0.54). The homography arm also applies a
     /// 200-draw stagnation early exit (not applied to standalone

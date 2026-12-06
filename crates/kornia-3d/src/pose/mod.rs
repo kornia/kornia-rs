@@ -18,6 +18,8 @@ pub use fundamental_7pt::fundamental_7point;
 
 mod normalize;
 
+mod null_vector;
+
 mod fundamental;
 pub use fundamental::*;
 

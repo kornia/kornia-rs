@@ -46,6 +46,9 @@ const REFIT_MIN_INLIERS: usize = 4;
 
 /// Maximum Levenberg–Marquardt iterations for the final incumbent polish.
 const POLISH_MAX_ITERATIONS: usize = 20;
+/// The final polish refines on the correspondences within this many
+/// thresholds of the winner (#1463: 1.5–2 beat the inliers alone on EPOS).
+const POLISH_RADIUS: f64 = 1.5;
 /// Cost-change convergence tolerance for the final incumbent polish.
 const POLISH_COST_TOLERANCE: f32 = 1e-6;
 /// The pinhole polish keeps a last step below the cost tolerance only if it
@@ -100,37 +103,6 @@ pub enum PnPRansacError {
     },
 }
 
-/// Which pose survives when the non-minimal refit has been attempted.
-///
-/// A successful refit is passed to `offer`, which scores it on every observation at the run's
-/// threshold and installs it, with its own inlier set, only if it does not lose support against
-/// the pose RANSAC already selected. Ties go to the refit, since with equal support the
-/// non-minimal fit uses more data.
-fn keep_better_of(
-    refit: Result<PnPResult, PnPError>,
-    method: PnPMethod,
-    offer: impl FnOnce(&PnPResult) -> bool,
-) -> Refinement {
-    match refit {
-        Ok(pose) => {
-            if offer(&pose) {
-                Refinement::Applied(method)
-            } else {
-                log::debug!(
-                    "RANSAC refit scored fewer inliers than the minimal-sample pose; keeping the latter"
-                );
-                Refinement::RejectedWorse
-            }
-        }
-        Err(e) => {
-            log::debug!(
-                "RANSAC refit on the consensus set failed ({e}); keeping the best minimal-sample pose"
-            );
-            Refinement::Failed
-        }
-    }
-}
-
 /// Parameters for RANSAC over PnP.
 ///
 /// Shared defaults for both Rust and Python: 1000 iterations, 4.0 px inclusive
@@ -156,12 +128,11 @@ pub struct RansacParams {
     pub random_seed: Option<u64>,
     /// Whether to run LO-RANSAC (a Huber Levenberg–Marquardt refinement of
     /// every new best minimal pose from draw `min(50, max_iterations)` on),
-    /// then refit the pose on the consensus inliers (linear EPnP, then
-    /// Levenberg–Marquardt from that pose) and, unless that refit was kept
-    /// with LM on an unchanged inlier set, polish the incumbent with LM. Set
-    /// to `false` (together with the default `lo_every: 0`) to return the raw
-    /// minimal-sample pose (e.g. when the caller owns downstream
-    /// refinement). Does not disable periodic LO when `lo_every > 0`.
+    /// then polish the winner once with Huber Levenberg–Marquardt on the
+    /// correspondences within 1.5 thresholds of it. Set to `false` (together
+    /// with the default `lo_every: 0`) to return the raw minimal-sample pose
+    /// (e.g. when the caller owns downstream refinement). Does not disable
+    /// periodic LO when `lo_every > 0`.
     pub refit: bool,
     /// Run a local-optimisation non-minimal refit every `lo_every` *accepted*
     /// minimal-sample hypotheses (`0` disables periodic LO).
@@ -208,18 +179,20 @@ pub enum Refinement {
     /// `RansacParams::refit` was `false`; final refinement did not run (when
     /// `lo_every == 0`, the pose is the best minimal-sample estimate).
     Skipped,
-    /// `RansacParams::refit` was `true`, but the consensus had fewer than 4
-    /// inliers (e.g. 3-point AP3P), so non-minimal refit and LM polish could not run.
+    /// `RansacParams::refit` was `true`, but fewer than 4 correspondences lay
+    /// within the polish radius (e.g. 3-point AP3P), so the polish could not run.
     InsufficientInliers,
-    /// The consensus set was refit with this method and kept (possibly followed
-    /// by incumbent-based LM polish on the updated inlier set).
+    /// Not produced by [`solve_pnp_ransac`] since the final non-minimal refit
+    /// was replaced by the Levenberg–Marquardt polish ([`Self::Polished`]);
+    /// kept so that matching code still compiles.
     Applied(PnPMethod),
-    /// The non-minimal EPnP refit failed or lost support (e.g. on coplanar
-    /// points), and incumbent-based LM polish refined the RANSAC pose directly.
+    /// The Levenberg–Marquardt polish of the winner was returned.
     Polished,
-    /// The refit ran but scored fewer inliers, and LM polish did not replace the pose.
+    /// The polish kept fewer than `max(min support, 4)` inliers, so the
+    /// RANSAC pose was returned.
     RejectedWorse,
-    /// The refit errored, and LM polish did not replace the pose.
+    /// The polish failed (non-finite or degenerate input), so the RANSAC pose
+    /// was returned.
     Failed,
 }
 
@@ -275,21 +248,20 @@ pub struct PnPRansacResult {
 ///   more inliers. Independently, when `params.lo_every > 0`, the incumbent's
 ///   inliers are refit every `lo_every` accepted minimal hypotheses (strict
 ///   improvement only).
-/// - **Final refinement (`params.refit`):** When the consensus has at least 4
-///   inliers, refits the pose on them: linear EPnP on their undistorted
-///   pixels, then Levenberg–Marquardt from that pose over every raw inlier
-///   (skipped only when `base` is `PnPMethod::EPnP` with `refine_lm: None`).
-///   The refit is kept only if it does not lose support (ties go to the
-///   refit). When the refit is rejected, fails (EPnP on coplanar points), ran
-///   without LM, or changed the inlier set, LM then polishes the incumbent over its inliers
-///   (20 iterations). Without distortion both LM steps use
-///   [`refine_pose_lm_analytic`] (closed-form Jacobian, no allocation); with
-///   distortion they use [`refine_pose_lm`], which models it. The polished
-///   pose is rescored on all observations and installed only if it does not
-///   lose inlier support; the returned [`PnPRansacResult::inliers`],
+/// - **Final refinement (`params.refit`):** the winner is polished once by
+///   Levenberg–Marquardt with a Huber loss at the threshold over the
+///   correspondences within 1.5 thresholds of it (at most 20 iterations):
+///   [`refine_pose_lm_analytic`] without distortion (closed-form Jacobian, no
+///   allocation), [`refine_pose_lm`] with it. The polished pose is rescored on
+///   all observations and returned whether or not it has more inliers,
+///   unless it keeps fewer than `max(min support, 4)` (#1463: on the EPOS
+///   T-LESS and YCB-V records this single polish is more accurate at equal
+///   time than the previous EPnP refit followed by an LM polish installed only
+///   when support held). The returned [`PnPRansacResult::inliers`],
 ///   [`PnPRansacResult::inlier_mask`], and `pose.reproj_rmse` always describe
-///   the returned pose. For 3-point AP3P with fewer than 4 inliers, refinement
-///   is skipped cleanly ([`Refinement::InsufficientInliers`]).
+///   the returned pose. With fewer than 4 correspondences within the radius
+///   (e.g. 3-point AP3P), refinement is skipped cleanly
+///   ([`Refinement::InsufficientInliers`]).
 ///
 /// # Arguments
 ///
@@ -938,10 +910,10 @@ impl LocalFit for PnpProblem<'_> {
 
 impl RobustRefine for PnpProblem<'_> {
     /// Levenberg–Marquardt over `idx` from `seed`: the closed-form-Jacobian
-    /// solver without distortion, [`refine_pose_lm`] with it. A
-    /// [`Loss::Huber`] maps to their Huber kernel of scale
-    /// `sqrt(width_sq)` thresholds; a loss without a [`crate::ransac::RobustKernelKind`]
-    /// (Geman-McClure) returns `None`.
+    /// solver without distortion, [`refine_pose_lm`] with it. The loss maps
+    /// to the [`crate::ransac::RobustKernelKind`] of the same name, of scale
+    /// `sqrt(width_sq)` thresholds; the closed-form solver implements Huber
+    /// only, so a Cauchy loss without distortion returns `None`.
     fn refine(
         &self,
         seed: &PnPResult,
@@ -957,9 +929,7 @@ impl RobustRefine for PnpProblem<'_> {
             scratch.w_all.push(self.world[i]);
             scratch.i_obs.push(self.image[i]);
         }
-        // The PnP LM takes its kernel as a `RobustKernelKind`; a loss without
-        // one (Geman-McClure) is not supported here.
-        let kind = loss.kernel_kind()?;
+        let kind = loss.kernel_kind();
         let mut lm = LMRefineParams::default()
             .with_max_iterations(iterations)
             .with_cost_tolerance(POLISH_COST_TOLERANCE);
@@ -1000,8 +970,10 @@ struct RefitScratch {
     w_undist: Vec<Vec3AF32>,
     /// Valid undistorted inlier 2D points (used by linear pinhole EPnP when distorted).
     i_undist: Vec<Vec2F32>,
-    /// The incumbent's inlier mask before the final refit.
-    pre_refit_mask: Vec<bool>,
+    /// Scaled residuals of the winner, for the final polish.
+    polish_residuals: Vec<f64>,
+    /// Correspondences within the final polish radius.
+    polish_idx: Vec<usize>,
 }
 
 impl PnpProblem<'_> {
@@ -1353,9 +1325,8 @@ impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
 }
 
 /// PnP schedule: optional periodic LO every `lo_every` accepted hypotheses
-/// (running the same non-minimal EPnP+LM refit over the incumbent inliers with
-/// reused scratch buffers), followed by a guarded non-minimal EPnP refit and
-/// guarded incumbent-based LM polish.
+/// (a non-minimal EPnP+LM refit over the incumbent inliers with reused
+/// scratch buffers), followed by the final Huber LM polish.
 struct PnpSchedule {
     refit: bool,
     lo_every: u32,
@@ -1425,64 +1396,38 @@ impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for Pn
             return;
         }
 
-        // 1. Guarded non-minimal EPnP refit over all inliers (ties to the refit).
-        self.scratch.pre_refit_mask.clone_from(&stage.best.inliers);
-        let (refit, refit_method_reported, refit_ran_lm) = stage
-            .problem
-            .run_nonminimal_refit(&stage.best.inliers, &mut self.scratch);
-        self.refinement = keep_better_of(refit, refit_method_reported, |pose| {
-            stage.consider_derived(pose, Ties::AcceptTies)
-        });
-
-        // 2. Incumbent-based LM polish over the incumbent's own inliers.
-        //    Skip only when the refit just ran LM on the exact same inlier set.
-        let refit_applied = matches!(self.refinement, Refinement::Applied(_));
-        let mask_unchanged = refit_applied && stage.best.inliers == self.scratch.pre_refit_mask;
-        if refit_applied && refit_ran_lm && mask_unchanged {
-            return;
-        }
-        let pre_polish_support = stage.best.score.support;
-        if pre_polish_support < REFIT_MIN_INLIERS {
-            return;
-        }
-        let Some(incumbent_pose) = stage.best.model.as_ref() else {
+        // Huber LM on the correspondences within POLISH_RADIUS thresholds of
+        // the winner, returned with its own mask unless it loses the minimum
+        // support.
+        let Some(pose) = stage.best.model.clone() else {
             return;
         };
-        stage
-            .problem
-            .collect_inliers_into(&stage.best.inliers, &mut self.scratch);
-        let lm_params = LMRefineParams::default()
-            .with_max_iterations(POLISH_MAX_ITERATIONS)
-            .with_cost_tolerance(POLISH_COST_TOLERANCE);
-        // Pinhole: the closed-form-Jacobian LM does not allocate and costs a
-        // small fraction of the generic solver's numerical Jacobian, which
-        // otherwise dominates a high-inlier-ratio call. It has no distortion
-        // model, so distorted runs keep the generic solver.
-        let polished = match stage.problem.distortion {
-            None => refine_pose_lm_analytic(
-                &self.scratch.w_all,
-                &self.scratch.i_obs,
-                stage.problem.k,
-                &incumbent_pose.rotation,
-                &incumbent_pose.translation,
-                &lm_params,
-                POLISH_MONOTONE,
-            ),
-            Some(distortion) => refine_pose_lm(
-                &self.scratch.w_all,
-                &self.scratch.i_obs,
-                stage.problem.k,
-                &incumbent_pose.rotation,
-                &incumbent_pose.translation,
-                Some(distortion),
-                &lm_params,
-            ),
+        let problem = stage.problem;
+        let residuals = &mut self.scratch.polish_residuals;
+        residuals.resize(problem.num_observations(), 0.0);
+        problem.scaled_residuals(&pose, residuals);
+        let bound = POLISH_RADIUS * POLISH_RADIUS;
+        let idx = &mut self.scratch.polish_idx;
+        idx.clear();
+        idx.extend((0..residuals.len()).filter(|&i| residuals[i] <= bound));
+        if idx.len() < REFIT_MIN_INLIERS {
+            self.refinement = Refinement::InsufficientInliers;
+            return;
+        }
+        let Some(polished) = problem.refine(&pose, idx, Loss::Huber, 1.0, POLISH_MAX_ITERATIONS)
+        else {
+            log::debug!("RANSAC final LM polish failed; keeping the best pose");
+            self.refinement = Refinement::Failed;
+            return;
         };
-        if let Ok(polished) = polished
-            && stage.consider_polish(&polished)
-            && !refit_applied
-        {
+        let score = stage.score_derived(&polished);
+        if score.support >= self.min_support.max(REFIT_MIN_INLIERS) {
+            stage.best.install(&polished, score, &mut stage.ws.mask);
+            stage.improved = true;
             self.refinement = Refinement::Polished;
+        } else {
+            log::debug!("RANSAC final LM polish lost support; keeping the best pose");
+            self.refinement = Refinement::RejectedWorse;
         }
     }
 }
@@ -1586,9 +1531,9 @@ mod tests {
         let res = solve_pnp_ransac(&points_world, &points_image, &k, None, base, &params)?;
         assert_eq!(res.inliers.len(), 6);
         assert_eq!(res.termination_reason, TerminationReason::FullSupport);
-        assert!(matches!(res.refinement, Refinement::Applied(_)));
+        assert!(matches!(res.refinement, Refinement::Polished));
         let rmse = res.pose.reproj_rmse.unwrap();
-        assert!(rmse < 1e-2, "refit reprojects at {rmse} px");
+        assert!(rmse < 1e-2, "polished pose reprojects at {rmse} px");
         Ok(())
     }
 
@@ -1799,7 +1744,7 @@ mod tests {
     }
 
     #[test]
-    fn ap3p_ransac_refit_is_lm_refined() -> Result<(), PnPRansacError> {
+    fn ap3p_ransac_final_pose_is_lm_polished() -> Result<(), PnPRansacError> {
         let (r_gt, t_gt) = pose_gt();
         let world = scene_non_planar();
         let image = project_exact(&world, &r_gt, &t_gt);
@@ -1822,13 +1767,7 @@ mod tests {
             .reproj_rmse
             .expect("RANSAC always fills in the inlier RMSE");
         assert!(rmse < 0.01, "refined pose reprojects at {rmse} px");
-        assert!(matches!(
-            res.refinement,
-            Refinement::Applied(PnPMethod::EPnP(EPnPParams {
-                refine_lm: Some(_),
-                ..
-            }))
-        ));
+        assert!(matches!(res.refinement, Refinement::Polished));
         assert!(res.pose.num_iterations.is_some(), "LM did not run");
         let (dr, dt) = pose_deviation(&res.pose, &r_gt, &t_gt);
         assert!(dr < 1e-3, "refined rotation deviates by {dr}");
@@ -1837,86 +1776,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_refit_keeps_the_minimal_sample_pose() {
-        let pose = |t: Vec3AF32, rmse: f32| PnPResult {
-            rotation: Mat3AF32::IDENTITY,
-            translation: t,
-            rvec: Vec3AF32::ZERO,
-            reproj_rmse: Some(rmse),
-            num_iterations: None,
-            converged: None,
-        };
-        let minimal = pose(Vec3AF32::new(1.0, 2.0, 3.0), 0.25);
-        let incumbent = || {
-            let mut best = Incumbent::<PnPResult, InlierCount>::new(
-                [[true; 6].as_slice(), &[false; 2]].concat(),
-            );
-            best.model = Some(minimal.clone());
-            best.score = Score {
-                objective: InlierCount(6),
-                support: 6,
-            };
-            best
-        };
-        fn offer<'b>(
-            best: &'b mut Incumbent<PnPResult, InlierCount>,
-            support: usize,
-            mask: &[bool],
-        ) -> impl FnOnce(&PnPResult) -> bool + 'b {
-            let mut mask = mask.to_vec();
-            let score = Score {
-                objective: InlierCount(support),
-                support,
-            };
-            move |pose| best.consider(pose, score, &mut mask, Ties::AcceptTies)
-        }
-
-        let mut best = incumbent();
-        let how = keep_better_of(
-            Err(PnPError::SvdFailed("degenerate consensus set".to_string())),
-            PnPMethod::EPnPDefault,
-            |_| unreachable!("a failed refit must not be offered"),
-        );
-        assert!(matches!(how, Refinement::Failed));
-        let kept = best.model.take().unwrap();
-        assert_eq!(kept.rotation, minimal.rotation);
-        assert_eq!(kept.translation, minimal.translation);
-
-        let refined = pose(Vec3AF32::new(9.0, 9.0, 9.0), 0.01);
-        let swapped = [false, true, true, true, true, true, true, false];
-        let mut best = incumbent();
-        let how = keep_better_of(
-            Ok(refined.clone()),
-            PnPMethod::EPnPDefault,
-            offer(&mut best, 6, &swapped),
-        );
-        assert!(matches!(how, Refinement::Applied(_)));
-        assert_eq!(
-            best.model.as_ref().unwrap().translation,
-            refined.translation
-        );
-        assert_eq!(best.inliers, swapped);
-
-        let mut best = incumbent();
-        let how = keep_better_of(
-            Ok(refined.clone()),
-            PnPMethod::EPnPDefault,
-            offer(
-                &mut best,
-                4,
-                &[true, true, true, true, false, false, false, false],
-            ),
-        );
-        assert!(matches!(how, Refinement::RejectedWorse));
-        assert_eq!(
-            best.model.as_ref().unwrap().translation,
-            minimal.translation
-        );
-        assert_eq!(best.inliers, [[true; 6].as_slice(), &[false; 2]].concat());
-    }
-
-    #[test]
-    fn an_equal_support_refit_is_applied() -> Result<(), PnPRansacError> {
+    fn an_exact_scene_is_polished() -> Result<(), PnPRansacError> {
         let (r_gt, t_gt) = pose_gt();
         let world = &scene_non_planar();
         let image = project_exact(world, &r_gt, &t_gt);
@@ -1927,18 +1787,17 @@ mod tests {
             ..Default::default()
         };
         let res = solve_pnp_ransac(world, &image, &k, None, PnPMethod::EPnPDefault, &params)?;
-        assert!(matches!(res.refinement, Refinement::Applied(_)));
+        assert!(matches!(res.refinement, Refinement::Polished));
         assert_eq!(res.inliers, [0, 1, 2, 3, 4, 5]);
         let (dr, dt) = pose_deviation(&res.pose, &r_gt, &t_gt);
         assert!(dr < 1e-3 && dt < 1e-3, "drift ({dr}, {dt})");
         Ok(())
     }
 
-    /// `EPnPDefault` refits like AP3P: linear EPnP on the inliers, then LM from
-    /// that pose. The applied refit reports an EPnP method with `refine_lm`
-    /// set, and its pose carries LM's iteration count.
+    /// The final polish runs LM from the RANSAC pose on a jittered scene: the
+    /// result reports [`Refinement::Polished`] and carries LM's iteration count.
     #[test]
-    fn epnp_default_refit_runs_lm_from_the_linear_pose() -> Result<(), PnPRansacError> {
+    fn epnp_default_final_polish_runs_lm() -> Result<(), PnPRansacError> {
         let (r_gt, t_gt) = pose_gt();
         let (world, mut image) = refit_scene(&[]);
         for (i, uv) in image.iter_mut().enumerate() {
@@ -1955,14 +1814,8 @@ mod tests {
             &RansacParams::DEFAULT,
         )?;
         assert!(
-            matches!(
-                res.refinement,
-                Refinement::Applied(PnPMethod::EPnP(EPnPParams {
-                    refine_lm: Some(_),
-                    ..
-                }))
-            ),
-            "expected an EPnP + LM refit, got {:?}",
+            matches!(res.refinement, Refinement::Polished),
+            "expected the LM polish, got {:?}",
             res.refinement
         );
         assert!(res.pose.num_iterations.is_some(), "LM did not run");
@@ -1973,7 +1826,7 @@ mod tests {
     }
 
     #[test]
-    fn an_epnp_refit_on_exact_points_is_applied() -> Result<(), PnPRansacError> {
+    fn exact_points_are_polished_without_epnp_lm() -> Result<(), PnPRansacError> {
         let (r_gt, t_gt) = pose_gt();
         let world: Vec<Vec3AF32> = (0..27)
             .map(|i| {
@@ -1992,7 +1845,7 @@ mod tests {
             ..Default::default()
         };
         let res = solve_pnp_ransac(&world, &image, &k, None, epnp, &params)?;
-        assert!(matches!(res.refinement, Refinement::Applied(_)));
+        assert!(matches!(res.refinement, Refinement::Polished));
         assert_eq!(res.inliers.len(), world.len());
         let (dr, dt) = pose_deviation(&res.pose, &r_gt, &t_gt);
         assert!(dr < 1e-3, "rotation deviates by {dr}");
@@ -2797,6 +2650,15 @@ mod tests {
         image: &[Vec2F32],
         incumbent: &PnPResult,
     ) -> (Incumbent<PnPResult, InlierCount>, Refinement) {
+        run_pnp_refit_with(world, image, incumbent, EPNP_MIN_SAMPLE_SIZE)
+    }
+
+    fn run_pnp_refit_with(
+        world: &[Vec3AF32],
+        image: &[Vec2F32],
+        incumbent: &PnPResult,
+        min_support: usize,
+    ) -> (Incumbent<PnPResult, InlierCount>, Refinement) {
         let k = k_default();
         let base = PnPMethod::EPnPDefault;
         let problem = pnp_problem(world, image, &k, &base);
@@ -2811,7 +2673,7 @@ mod tests {
         let mut schedule = PnpSchedule {
             refit: true,
             lo_every: 0,
-            min_support: EPNP_MIN_SAMPLE_SIZE,
+            min_support,
             accepted_since_lo: 0,
             best_updated_this_draw: false,
             refinement: Refinement::Skipped,
@@ -2835,33 +2697,33 @@ mod tests {
     const POINT_A: ([f32; 3], f32) = ([0.05, 0.05, 0.0], 1.4);
     const POINT_B: ([f32; 3], f32) = ([-0.05, -0.1, 0.0], -0.7);
 
+    /// The polish of a shifted incumbent is returned with its own mask and
+    /// lies closer to the ground truth.
     #[test]
-    fn pnp_refit_swaps_one_inlier_at_equal_count() {
+    fn pnp_polish_returns_its_own_pose_and_mask() {
         let (world, image) = refit_scene(&[POINT_A, POINT_B]);
-        let (a, b) = (40, 41);
         let incumbent = shifted_pose_gt(INCUMBENT_SHIFT_M);
         let k = k_default();
         let base = PnPMethod::EPnPDefault;
         let problem = pnp_problem(&world, &image, &k, &base);
-        let (before, support_before) = pnp_mask(&problem, &incumbent);
-        assert_eq!(support_before, 41);
-        assert!(before[a] && !before[b]);
 
         let (best, refinement) = run_pnp_refit(&world, &image, &incumbent);
-        assert!(matches!(refinement, Refinement::Applied(_)));
-        let pose = best.model.expect("the refit pose is returned");
+        assert!(matches!(refinement, Refinement::Polished));
+        let pose = best.model.expect("the polished pose is returned");
         let (mask, support) = pnp_mask(&problem, &pose);
-        assert!(!mask[a] && mask[b], "the refit must move A out and B in");
         assert_eq!(best.inliers, mask);
         assert_eq!(best.score.support, support);
-        assert_eq!(support, support_before);
+        let (r_gt, t_gt) = pose_gt();
+        let (_, dt_before) = pose_deviation(&incumbent, &r_gt, &t_gt);
+        let (_, dt_after) = pose_deviation(&pose, &r_gt, &t_gt);
+        assert!(dt_after < dt_before, "{dt_after} vs {dt_before}");
     }
 
-    /// When both the non-minimal refit and LM polish would drop a borderline
-    /// inlier and reduce support below the incumbent, both are rejected so
-    /// final refinement never loses inlier support.
+    /// A polish that keeps fewer inliers than the minimum support is
+    /// discarded: the incumbent and its mask are returned, and the result
+    /// reports [`Refinement::RejectedWorse`].
     #[test]
-    fn pnp_polish_rejects_regression_below_incumbent_support() {
+    fn pnp_polish_below_the_minimum_support_is_rejected() {
         let (world, image) = refit_scene(&[POINT_A]);
         let incumbent = shifted_pose_gt(INCUMBENT_SHIFT_M);
         let k = k_default();
@@ -2869,26 +2731,28 @@ mod tests {
         let problem = pnp_problem(&world, &image, &k, &base);
         let (before, support_before) = pnp_mask(&problem, &incumbent);
 
-        let (best, refinement) = run_pnp_refit(&world, &image, &incumbent);
-        assert!(matches!(refinement, Refinement::RejectedWorse));
-        let pose = best.model.expect("incumbent pose");
-        let (mask, support) = pnp_mask(&problem, &pose);
-        assert_eq!(support, support_before);
+        // At its own minimum support the incumbent's polish drops the
+        // borderline point A and is rejected.
+        let (best, refinement) = run_pnp_refit_with(&world, &image, &incumbent, support_before);
+        assert!(
+            matches!(refinement, Refinement::RejectedWorse),
+            "{refinement:?}"
+        );
         assert_eq!(best.inliers, before);
-        assert_eq!(best.inliers, mask);
-        assert_eq!(best.score.support, support);
+        assert_eq!(best.score.support, support_before);
+        // With the default minimum it is returned, one inlier fewer.
+        let (best, refinement) = run_pnp_refit(&world, &image, &incumbent);
+        assert!(matches!(refinement, Refinement::Polished));
+        assert!(best.score.support < support_before);
     }
 
-    /// On a coplanar scene where non-minimal EPnP degrades and loses support
-    /// (so EPnP refit is rejected), incumbent-based LM polish preserves
-    /// support, improves accuracy, and exclusively reports
+    /// On a coplanar scene, where linear EPnP degrades, the LM polish of a
+    /// shifted incumbent preserves support, improves accuracy and reports
     /// `Refinement::Polished` with a consistent mask.
     #[test]
-    fn pnp_polish_runs_when_refit_rejected_and_preserves_support() {
-        // Coplanar points with small pixel jitter at z = 0: linear EPnP refit
-        // without LM degrades badly on planar points and loses support, while
-        // incumbent-based LM polish starting from the shifted pose recovers the
-        // ground-truth pose with full support.
+    fn pnp_polish_on_a_coplanar_scene_preserves_support() {
+        // Coplanar points at z = 0: the LM polish starting from the shifted
+        // pose recovers the ground-truth pose with full support.
         let (r, t) = pose_gt();
         let mut world = Vec::with_capacity(20);
         for iy in 0..4 {

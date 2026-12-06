@@ -29,15 +29,18 @@
 //!    in the quotient-algebra basis `{1, x, y, z, x², xy, xz, y², yz, z²}`.
 //!    Every solution of the system appears as a **right eigenvector** of
 //!    `M_z` with eigenvalue = the solution's `z*` coordinate.
-//! 5. **Eigendecomposition**: Householder reduction to upper Hessenberg,
-//!    then the Francis double-shift QR iteration of EISPACK `hqr` (operating on the matrix
-//!    directly, **never** forming its characteristic polynomial — the
-//!    coefficients can span 10³² in magnitude in bad parameterizations,
-//!    which Faddeev-Leverrier cannot survive in f64). Each real eigenvalue
-//!    is a candidate `z*`.
-//! 6. **Back-substitute**: for each real `z*`, recover `(x, y)` from a
-//!    single row of the eigenvector of `M_z − z*·I` (fix `v[0] = 1`, solve
-//!    the bottom 9×9).
+//! 5. **Real roots**: Householder reduction to upper Hessenberg form, then the
+//!    characteristic polynomial of that form by the Hessenberg determinant
+//!    recursion (not Faddeev–Leverrier, whose cancellation fails when the
+//!    null-basis orientation spreads the coefficients over 10³²), with `z`
+//!    rescaled by a root bound; its real roots by Sturm bracketing and
+//!    safeguarded Newton. If that cannot run, the Francis double-shift QR
+//!    iteration of EISPACK `hqr` on the Hessenberg form supplies the real
+//!    eigenvalues instead. Each real root is a candidate `z*`.
+//! 6. **Back-substitute**: for each real `z*`, recover `(x, y)` from the
+//!    eigenvector of `M_z − z*·I`: its four trivial rows fix
+//!    `(z, xz, yz, z²)`, leaving a 6×5 least-squares solve (the full 9×9
+//!    solve as fallback).
 //! 7. **Assemble**: `E = x·X + y·Y + z·Z + W` for each real solution.
 //!
 //! ## Monomial ordering
@@ -1145,6 +1148,284 @@ fn back_substitute(mz: &[[f64; 10]; 10], z: f64) -> Option<(f64, f64)> {
     Some((v[0], v[1]))
 }
 
+/// Relative size below which a Sturm remainder (or its leading coefficient)
+/// counts as zero.
+const STURM_REMAINDER_TOL: f64 = 1e-13;
+/// Bisection/Newton steps refining one isolated root at most.
+const STURM_REFINE_MAX_ITERATIONS: usize = 80;
+/// Relative step (or bracket width) at which a refined root is final.
+const STURM_ROOT_REL_TOL: f64 = 1e-15;
+/// Interval halvings at most while isolating roots; a cluster still unsplit
+/// there is taken as a multiple root.
+const STURM_MAX_DEPTH: u8 = 50;
+
+/// Real eigenvalues of the action matrix as the real roots of its
+/// characteristic polynomial, by Sturm bracketing (as in Nistér's solver and
+/// PoseLib's `relpose_5pt`, here on the action matrix's polynomial).
+///
+/// The polynomial comes from the Hessenberg form by the determinant recursion
+/// `p_k = (h_kk − z) p_{k−1} + Σ_i (−1)^(k−i) h_ik (Π_{j=i+1..k} h_{j,j−1}) p_{i−1}` (not
+/// Faddeev–Leverrier),
+/// with z rescaled by a root-magnitude bound so the coefficients stay in range. Real roots are
+/// isolated by Sturm counts on `[−R, R]` and refined by Newton safeguarded by bisection.
+/// About twice as fast as the QR iteration of [`eigenvalues_10`], which stays
+/// as the fallback: `None` (non-finite data, an overflowing scale) sends the
+/// caller there. On 3000 synthetic samples the two agree on the real roots to
+/// 1e-6 relative in all but two.
+fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
+    if mz.iter().flatten().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut h = *mz;
+    hessenberg_reduce_10(&mut h);
+    // Characteristic polynomial det(H − zI) = Σ c[k] z^k, by the Hessenberg recursion.
+    let mut p: [[f64; 11]; 11] = [[0.0; 11]; 11];
+    p[0][0] = 1.0;
+    for k in 1..=10 {
+        let hkk = h[k - 1][k - 1];
+        // (h_kk − z) p_{k−1}
+        for d in 0..k {
+            p[k][d] += hkk * p[k - 1][d];
+            p[k][d + 1] -= p[k - 1][d];
+        }
+        let mut prod = 1.0;
+        for i in (1..k).rev() {
+            prod *= h[i][i - 1];
+            // Expansion along the last column: sign (−1)^(k−i).
+            let sign = if (k - i) % 2 == 1 { -1.0 } else { 1.0 };
+            let coef = sign * h[i - 1][k - 1] * prod;
+            if coef != 0.0 {
+                for d in 0..i {
+                    p[k][d] += coef * p[i - 1][d];
+                }
+            }
+        }
+    }
+    let c = p[10];
+    if !c.iter().all(|v| v.is_finite()) || c[10] == 0.0 {
+        return None;
+    }
+    // Scale z = s·u with s from the Fujiwara bound, so roots satisfy |u| ≤ 2.
+    let lead = c[10];
+    let mut s = 0.0f64;
+    for k in 1..=10 {
+        let a = (c[10 - k] / lead).abs();
+        if a > 0.0 {
+            s = s.max(a.powf(1.0 / k as f64));
+        }
+    }
+    if !(s.is_finite() && s > 0.0) {
+        return None;
+    }
+    // q(u) = p(s u) / (lead s^10): coefficients q[k] = c[k] s^(k−10) / lead.
+    let mut q = [0.0f64; 11];
+    for (k, qk) in q.iter_mut().enumerate() {
+        *qk = c[k] / lead * s.powi(k as i32 - 10);
+    }
+    if !q.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    // Sturm sequence.
+    let mut seq: [[f64; 11]; 11] = [[0.0; 11]; 11];
+    let mut deg = [0usize; 11];
+    seq[0] = q;
+    deg[0] = 10;
+    for k in 0..10 {
+        seq[1][k] = (k + 1) as f64 * q[k + 1];
+    }
+    deg[1] = 9;
+    let mut len = 2;
+    while deg[len - 1] > 0 {
+        let (a, b) = (seq[len - 2], seq[len - 1]);
+        let (da, db) = (deg[len - 2], deg[len - 1]);
+        // r = −rem(a, b)
+        let mut r = a;
+        let lb = b[db];
+        for shift in (0..=da - db).rev() {
+            let f = r[db + shift] / lb;
+            for t in 0..=db {
+                r[t + shift] -= f * b[t];
+            }
+            r[db + shift] = 0.0;
+        }
+        let mut dr = db - 1;
+        let scale = r.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let ref_scale = a.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if scale.is_nan() || scale <= STURM_REMAINDER_TOL * ref_scale {
+            break; // b divides a (repeated roots): the sequence ends at b
+        }
+        while dr > 0 && r[dr].abs() <= STURM_REMAINDER_TOL * scale {
+            r[dr] = 0.0;
+            dr -= 1;
+        }
+        for v in r.iter_mut() {
+            *v = -*v / scale;
+        }
+        seq[len] = r;
+        deg[len] = dr;
+        len += 1;
+    }
+    let eval = |poly: &[f64; 11], d: usize, u: f64| -> f64 {
+        let mut acc = poly[d];
+        for k in (0..d).rev() {
+            acc = acc * u + poly[k];
+        }
+        acc
+    };
+    let changes = |u: f64| -> usize {
+        let mut n = 0;
+        let mut last = 0.0f64;
+        for i in 0..len {
+            let v = eval(&seq[i], deg[i], u);
+            if v != 0.0 {
+                if last != 0.0 && (v > 0.0) != (last > 0.0) {
+                    n += 1;
+                }
+                last = v;
+            }
+        }
+        n
+    };
+    let refine = |mut lo: f64, mut hi: f64| -> f64 {
+        let (mut flo, fhi) = (eval(&q, 10, lo), eval(&q, 10, hi));
+        if flo == 0.0 {
+            return lo;
+        }
+        if fhi == 0.0 {
+            return hi;
+        }
+        if (flo > 0.0) == (fhi > 0.0) {
+            return 0.5 * (lo + hi); // even-multiplicity root: no sign change
+        }
+        let mut u = 0.5 * (lo + hi);
+        for _ in 0..STURM_REFINE_MAX_ITERATIONS {
+            let fu = eval(&q, 10, u);
+            if fu == 0.0 {
+                return u;
+            }
+            if (fu > 0.0) == (flo > 0.0) {
+                lo = u;
+                flo = fu;
+            } else {
+                hi = u;
+            }
+            // Newton step, kept inside the bracket.
+            let du = eval(&seq[1], 9, u);
+            let mut next = if du != 0.0 { u - fu / du } else { f64::NAN };
+            if !(next > lo && next < hi) {
+                next = 0.5 * (lo + hi);
+            }
+            if (next - u).abs() <= STURM_ROOT_REL_TOL * u.abs().max(1e-300)
+                || hi - lo <= STURM_ROOT_REL_TOL * u.abs().max(1e-300)
+            {
+                return next;
+            }
+            u = next;
+        }
+        u
+    };
+    let mut roots = [0.0f64; 10];
+    let mut n = 0;
+    // Explicit stack of (lo, hi, V(lo), V(hi)).
+    let mut stack: [(f64, f64, usize, usize, u8); 64] = [(0.0, 0.0, 0, 0, 0); 64];
+    let mut top = 0;
+    let (a0, b0) = (-2.0, 2.0);
+    stack[0] = (a0, b0, changes(a0), changes(b0), 0);
+    top += 1;
+    while top > 0 {
+        top -= 1;
+        let (lo, hi, vlo, vhi, depth) = stack[top];
+        let count = vlo.saturating_sub(vhi);
+        if count == 0 {
+            continue;
+        }
+        if count == 1 || depth >= STURM_MAX_DEPTH {
+            let u = refine(lo, hi);
+            for _ in 0..count.min(10 - n) {
+                roots[n] = u * s;
+                n += 1;
+            }
+            if n == 10 {
+                break;
+            }
+            continue;
+        }
+        let mid = 0.5 * (lo + hi);
+        let vm = changes(mid);
+        if top + 2 > stack.len() {
+            return None;
+        }
+        stack[top] = (mid, hi, vm, vhi, depth + 1);
+        stack[top + 1] = (lo, mid, vlo, vm, depth + 1);
+        top += 2;
+    }
+    roots[..n]
+        .iter()
+        .all(|z| z.is_finite())
+        .then_some((roots, n))
+}
+
+/// [`back_substitute`] using the trivial rows of `M_z`. With
+/// `v = (1, x, y, z, x², xy, xz, y², yz, z²)`, rows 0–3 give `v₃ = z`, `v₆ = z·x`, `v₈ = z·y`,
+/// `v₉ = z²`; rows 4–9 are then six linear equations in `(x, y, x², xy, y²)`, solved in least
+/// squares (5×5 normal equations). `None` when singular.
+fn back_substitute_reduced(mz: &[[f64; 10]; 10], z: f64) -> Option<(f64, f64)> {
+    // Unknown order: u = (v1, v2, v4, v5, v7).
+    let mut ata = [[0.0f64; 5]; 5];
+    let mut atb = [0.0f64; 5];
+    for r in 4..10 {
+        let m = &mz[r];
+        // Σ_j m[j] v_j − z v_r = 0 with the known v's moved to the right.
+        let mut a = [m[1] + z * m[6], m[2] + z * m[8], m[4], m[5], m[7]];
+        let mut b = -(m[0] + z * m[3] + z * z * m[9]);
+        match r {
+            4 => a[2] -= z,
+            5 => a[3] -= z,
+            6 => a[0] -= z * z, // v6 = z·x
+            7 => a[4] -= z,
+            8 => a[1] -= z * z,  // v8 = z·y
+            9 => b += z * z * z, // v9 = z²
+            _ => {}
+        }
+        for i in 0..5 {
+            atb[i] += a[i] * b;
+            for j in 0..5 {
+                ata[i][j] += a[i] * a[j];
+            }
+        }
+    }
+    // Gaussian elimination with partial pivoting on the 5×5 system.
+    for c in 0..5 {
+        let mut p = c;
+        for r in c + 1..5 {
+            if ata[r][c].abs() > ata[p][c].abs() {
+                p = r;
+            }
+        }
+        if ata[p][c].is_nan() || ata[p][c].abs() <= 1e-300 {
+            return None;
+        }
+        ata.swap(c, p);
+        atb.swap(c, p);
+        for r in c + 1..5 {
+            let f = ata[r][c] / ata[c][c];
+            for k in c..5 {
+                ata[r][k] -= f * ata[c][k];
+            }
+            atb[r] -= f * atb[c];
+        }
+    }
+    let mut u = [0.0f64; 5];
+    for c in (0..5).rev() {
+        let mut acc = atb[c];
+        for k in c + 1..5 {
+            acc -= ata[c][k] * u[k];
+        }
+        u[c] = acc / ata[c][c];
+    }
+    (u[0].is_finite() && u[1].is_finite()).then_some((u[0], u[1]))
+}
+
 /// Nistér 5-point essential-matrix solver.
 ///
 /// Takes 5 pre-normalized correspondences `x̂_i = K⁻¹ x_i` (inhomogeneous
@@ -1168,9 +1449,9 @@ fn back_substitute(mz: &[[f64; 10]; 10], z: f64) -> Option<(f64, f64)> {
 ///    every degree-3 monomial in the quotient basis `{1, x, y, z, x², xy,
 ///    xz, y², yz, z²}`.
 /// 4. Build the 10×10 multiplication-by-z action matrix `M_z` in that basis.
-/// 5. Real eigenvalues of `M_z` via Hessenberg reduction + Francis
-///    double-shift QR on the matrix directly (no characteristic polynomial —
-///    see [`eigenvalues_10`] for why).
+/// 5. Real eigenvalues of `M_z`: Sturm bracketing of its characteristic
+///    polynomial (from the Hessenberg form), with the Francis double-shift QR
+///    iteration as fallback (see [`real_roots_sturm`] and [`eigenvalues_10`]).
 /// 6. For each real z, recover `(x, y)` from the right null-vector of
 ///    `M_z − z·I`, then assemble `E = x·X + y·Y + z·Z + W`.
 pub fn essential_5pt(x1_norm: &[Vec2F64; 5], x2_norm: &[Vec2F64; 5]) -> Vec<Mat3F64> {
@@ -1200,6 +1481,17 @@ pub(crate) fn essential_5pt_into(
     }
 
     let mz = build_action_matrix(&cm);
+    if let Some((roots, n)) = real_roots_sturm(&mz) {
+        out.reserve(n);
+        for &z in &roots[..n] {
+            if let Some((x, y)) =
+                back_substitute_reduced(&mz, z).or_else(|| back_substitute(&mz, z))
+            {
+                out.push(assemble_e(&basis, x, y, z));
+            }
+        }
+        return;
+    }
     let roots = real_eigenvalues_10(&mz);
     if out.capacity() < MAX_ESSENTIAL_5PT_CANDIDATES {
         // The allocating wrapper still reserves at most once.
@@ -1806,5 +2098,86 @@ mod tests {
         assert!(eigenvalues_10(&a)
             .iter()
             .all(|(re, im)| re.is_nan() && im.is_nan()));
+    }
+
+    /// The action matrix of a noisy synthetic five-point sample.
+    fn sample_action_matrix(seed: &mut u64, noise: f64) -> Option<[[f64; 10]; 10]> {
+        let mut rnd = || {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((*seed >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+        };
+        let (ax, ay, az) = (rnd() * 0.6, rnd() * 0.6, rnd() * 0.6);
+        let r = crate::pose::lm_pose::so3_exp(Vec3F64::new(ax, ay, az));
+        let t = Vec3F64::new(rnd(), rnd(), rnd()).normalize();
+        let mut x1 = [Vec2F64::ZERO; 5];
+        let mut x2 = [Vec2F64::ZERO; 5];
+        for i in 0..5 {
+            let p = Vec3F64::new(rnd() * 4.0, rnd() * 3.0, 4.0 + (rnd() + 0.5) * 6.0);
+            let q = r * p + t;
+            x1[i] = Vec2F64::new(p.x / p.z + noise * rnd(), p.y / p.z + noise * rnd());
+            x2[i] = Vec2F64::new(q.x / q.z + noise * rnd(), q.y / q.z + noise * rnd());
+        }
+        let basis = null_space_5x9(&x1, &x2)?;
+        let mut cm = build_constraint_matrix(&basis);
+        gauss_jordan_eliminate_deg3(&mut cm).then(|| build_action_matrix(&cm))
+    }
+
+    #[test]
+    fn sturm_roots_match_the_qr_iteration() {
+        let mut seed = 11u64;
+        let (mut agree, mut total) = (0, 0);
+        for case in 0..3000 {
+            let noise = if case % 2 == 0 { 0.0 } else { 2e-3 };
+            let Some(mz) = sample_action_matrix(&mut seed, noise) else {
+                continue;
+            };
+            let mut qr: Vec<f64> = real_eigenvalues_10(&mz).collect();
+            qr.sort_by(f64::total_cmp);
+            let (roots, n) = real_roots_sturm(&mz).expect("finite action matrix");
+            let mut st = roots[..n].to_vec();
+            st.sort_by(f64::total_cmp);
+            total += 1;
+            let same = st.len() == qr.len()
+                && st
+                    .iter()
+                    .zip(&qr)
+                    .all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0));
+            agree += usize::from(same);
+        }
+        assert!(total >= 2900, "{total} samples");
+        assert!(agree * 100 >= total * 99, "{agree}/{total} root sets agree");
+    }
+
+    #[test]
+    fn reduced_back_substitution_matches_the_full_one() {
+        let mut seed = 5u64;
+        let (mut ok, mut n) = (0, 0);
+        for _ in 0..1000 {
+            let Some(mz) = sample_action_matrix(&mut seed, 1e-3) else {
+                continue;
+            };
+            for z in real_eigenvalues_10(&mz) {
+                let (Some((xa, ya)), Some((xb, yb))) =
+                    (back_substitute(&mz, z), back_substitute_reduced(&mz, z))
+                else {
+                    continue;
+                };
+                n += 1;
+                let d =
+                    ((xa - xb).abs() / xa.abs().max(1.0)).max((ya - yb).abs() / ya.abs().max(1.0));
+                ok += usize::from(d <= 1e-6);
+            }
+        }
+        assert!(n >= 2000, "{n} roots");
+        assert!(ok * 100 >= n * 99, "{ok}/{n} within 1e-6");
+    }
+
+    #[test]
+    fn sturm_declines_non_finite_matrices() {
+        let mut mz = [[0.0f64; 10]; 10];
+        mz[4][4] = f64::NAN;
+        assert!(real_roots_sturm(&mz).is_none());
     }
 }

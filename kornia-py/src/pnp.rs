@@ -202,11 +202,10 @@ fn pack_pnp_result<'py>(
 ///         sampling, from draw `min(50, max_iterations)` on, every minimal
 ///         pose with more inliers than any before is refined by Huber
 ///         Levenberg-Marquardt on at most 128 correspondences within 1.5
-///         thresholds of it. After sampling, the pose is refit on the inliers
-///         (linear EPnP, then Levenberg-Marquardt from that pose) and, unless
-///         that refit was kept with LM on an unchanged inlier set, the
-///         incumbent is polished with LM, keeping a polish only if it loses
-///         no inliers.
+///         thresholds of it. After sampling, the winner is polished once by
+///         Huber Levenberg-Marquardt on the correspondences within 1.5
+///         thresholds of it and returned unless it keeps fewer than 4
+///         inliers (or the minimum support).
 ///
 /// Returns:
 ///     `(R, t, inlier_mask, inlier_count)` where:
@@ -312,11 +311,10 @@ pub fn solve_pnp_ransac_py<'py>(
 ///         sampling, from draw `min(50, max_iterations)` on, every minimal
 ///         pose with more inliers than any before is refined by Huber
 ///         Levenberg-Marquardt on at most 128 correspondences within 1.5
-///         thresholds of it. After sampling, the pose is refit on the inliers
-///         (linear EPnP, then Levenberg-Marquardt from that pose) and, unless
-///         that refit was kept with LM on an unchanged inlier set, the
-///         incumbent is polished with LM, keeping a polish only if it loses
-///         no inliers.
+///         thresholds of it. After sampling, the winner is polished once by
+///         Huber Levenberg-Marquardt on the correspondences within 1.5
+///         thresholds of it and returned unless it keeps fewer than 4
+///         inliers (or the minimum support).
 ///
 /// Returns:
 ///     `(R, t, inlier_mask, inlier_count)` with the same shapes as
