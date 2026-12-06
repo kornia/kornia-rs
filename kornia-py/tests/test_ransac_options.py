@@ -185,6 +185,23 @@ def test_default_calls_match_explicit_defaults():
     assert cn_def == cn_exp
 
 
+def test_default_pnp_method_is_ap3p():
+    # AP3P needs three correspondences where EPnP needs four, so a three-point
+    # default call succeeds only with the AP3P default.
+    rng = np.random.default_rng(5)
+    world = np.ascontiguousarray(rng.uniform([-1.0, -1.0, 3.0], [1.0, 1.0, 7.0], (3, 3)))
+    img_norm = np.ascontiguousarray(world[:, :2] / world[:, 2:])
+    img_px = np.ascontiguousarray(img_norm * 800.0 + [320.0, 240.0])
+    *_, count = kr.k3d.solve_pnp_ransac(world, img_px, K_MAT)
+    assert count == 3
+    *_, count_n = kr.k3d.solve_pnp_ransac_normalized(world, img_norm)
+    assert count_n == 3
+    with pytest.raises(ValueError):
+        kr.k3d.solve_pnp_ransac(world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.EPnP)
+    with pytest.raises(ValueError):
+        kr.k3d.solve_pnp_ransac_normalized(world, img_norm, method=kr.k3d.PnPSolverMethod.EPnP)
+
+
 def test_canonical_signatures_expose_shared_defaults():
     def defaults(fn):
         return {
