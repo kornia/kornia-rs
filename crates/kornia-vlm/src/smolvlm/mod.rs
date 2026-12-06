@@ -9,6 +9,7 @@ use std::io::Write;
 
 use crate::{
     context::InferenceContext,
+    hub::HubClient,
     smolvlm::{
         model::SmolModel,
         preprocessor::SmolVlmImagePreprocessor,
@@ -17,7 +18,6 @@ use crate::{
 };
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_transformers::generation::{LogitsProcessor, Sampling};
-use hf_hub::api::sync::Api;
 use kornia_image::Image;
 use log::debug;
 use preprocessor::get_prompt_split_image;
@@ -259,16 +259,14 @@ impl SmolVlm {
             }
         }
 
-        if debug {
-            if let Some(start_gen) = start_gen {
-                let dt = start_gen.elapsed();
-                println!(
-                    "\n{generated_tokens} tokens generated ({:.2} token/s)",
-                    generated_tokens as f64 / dt.as_secs_f64(),
-                );
+        if debug && let Some(start_gen) = start_gen {
+            let dt = start_gen.elapsed();
+            println!(
+                "\n{generated_tokens} tokens generated ({:.2} token/s)",
+                generated_tokens as f64 / dt.as_secs_f64(),
+            );
 
-                debug!("Generated text: {:?}", self.response);
-            }
+            debug!("Generated text: {:?}", self.response);
         }
 
         ctx.text_introspector
@@ -332,12 +330,12 @@ impl SmolVlm {
         self.image_history.len()
     }
 
-    // utility function to load the model
+    /// Loads the SmolVLM model weights and tokenizer from the Hugging Face Hub.
     fn load_model(dtype: DType, device: &Device) -> Result<(SmolModel, Tokenizer), SmolVlmError> {
         let tokenizer = Tokenizer::from_pretrained("HuggingFaceTB/SmolVLM-Instruct", None)?;
-        let api = Api::new()?;
-        let repo = api.model("HuggingFaceTB/SmolVLM-Instruct".to_string());
-        let weights = repo.get("model.safetensors")?;
+        let client = HubClient::new()?;
+        let weights =
+            client.download_file("HuggingFaceTB/SmolVLM-Instruct", "model.safetensors", None)?;
         let mut weights = candle_core::safetensors::load(weights, device)?;
 
         for value in weights.values_mut() {

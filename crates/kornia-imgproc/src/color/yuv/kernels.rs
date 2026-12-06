@@ -782,7 +782,7 @@ pub fn rgb_from_packed422(src: &[u8], dst: &mut [u8], width: usize, height: usiz
         }
         return;
     }
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     dst.par_chunks_mut(dst_row)
         .enumerate()
         .for_each(|(row, drow)| {
@@ -1021,7 +1021,7 @@ pub fn rgb_from_planar420(
         }
         return;
     }
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     dst.par_chunks_mut(2 * dst_row)
         .enumerate()
         .for_each(|(cy, two_rows)| {
@@ -1268,7 +1268,7 @@ pub fn yuyv_from_rgb(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
         }
         return;
     }
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     dst.par_chunks_mut(dst_row)
         .enumerate()
         .for_each(|(row, d)| {
@@ -1505,7 +1505,7 @@ pub fn nv12_from_rgb(src: &[u8], y_out: &mut [u8], uv_out: &mut [u8], width: usi
         }
         return;
     }
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     y_out
         .par_chunks_mut(2 * width)
         .zip(uv_out.par_chunks_mut(width))
@@ -2146,60 +2146,6 @@ mod tests {
                 assert_eq!(dst, exp, "planar420 NEON mismatch (w={w}, h={h})");
             }
         }
-    }
-
-    // Ignored timing helper (not a correctness gate): `cargo test ... -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn bench_throughput() {
-        use std::time::Instant;
-        let (w, h) = (1920usize, 1080usize);
-        let npix = w * h;
-        let rgb = ramp_u8(npix * 3);
-        let yuyv = ramp_u8(npix * 2);
-        let mut out3 = vec![0u8; npix * 3];
-        let iters = 50;
-
-        let t = Instant::now();
-        for _ in 0..iters {
-            ycc_from_rgb_u8(&rgb, &mut out3, npix, ChromaOrder::YCrCb);
-        }
-        let neon = t.elapsed().as_secs_f64() / iters as f64;
-        let t = Instant::now();
-        for _ in 0..iters {
-            ycc_from_rgb_u8_scalar(&rgb, &mut out3, npix, ChromaOrder::YCrCb);
-        }
-        let scalar = t.elapsed().as_secs_f64() / iters as f64;
-        println!(
-            "ycbcr_from_rgb u8 1080p: neon {:.3} ms, scalar {:.3} ms, speedup {:.2}x",
-            neon * 1e3,
-            scalar * 1e3,
-            scalar / neon
-        );
-
-        let t = Instant::now();
-        for _ in 0..iters {
-            rgb_from_packed422(&yuyv, &mut out3, w, h, Packed422::Yuyv);
-        }
-        let neon = t.elapsed().as_secs_f64() / iters as f64;
-        let t = Instant::now();
-        for _ in 0..iters {
-            for row in 0..h {
-                rgb_from_packed422_row_scalar(
-                    &yuyv[row * w * 2..row * w * 2 + w * 2],
-                    &mut out3[row * w * 3..row * w * 3 + w * 3],
-                    w,
-                    Packed422::Yuyv,
-                );
-            }
-        }
-        let scalar = t.elapsed().as_secs_f64() / iters as f64;
-        println!(
-            "yuyv->rgb 1080p: neon {:.3} ms, scalar {:.3} ms, speedup {:.2}x",
-            neon * 1e3,
-            scalar * 1e3,
-            scalar / neon
-        );
     }
 
     #[test]

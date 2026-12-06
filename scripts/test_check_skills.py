@@ -140,7 +140,11 @@ class TestLibraryDiff(unittest.TestCase):
                 for source, target, library in (
                     ("docs/a", "crates/x/b", True),
                     ("kornia-py/src/a", "docs/b", True),
+                    ("docs/a", "kornia-py/python/kornia_rs/a.py", True),
+                    ("docs/a", "kornia-py/python/kornia_rs/sub/a.py", True),
+                    ("docs/a", "kornia-py/python/kornia_rs/a.pyi", False),
                     ("docs/a", "kornia-cpp/src/b", True),
+                    ("docs/a", "kornia-cpp/include/kornia/b.hpp", True),
                     ("docs/a", "docs/b", False),
                 ):
                     with self.subTest(operation=operation, source=source, target=target):
@@ -189,6 +193,78 @@ class TestEvalsStrict(unittest.TestCase):
         self.assertTrue(self.strict({"crates/x.rs"}, {"SKILLS_STRICT_EVALS": "1"}))
         self.assertFalse(self.strict({".claude/skills/x/SKILL.md"}, {"SKILLS_STRICT_EVALS": "0"}))
         self.assertFalse(self.strict({"crates/x.rs"}, {"SKILLS_STRICT_EVALS": ""}), "empty means: decide from the diff")
+
+
+class TestCoreCratesTable(unittest.TestCase):
+    SAMPLE = (
+        "### Core Crates\n\n"
+        "| Crate | Re-exported as | Purpose |\n"
+        "|---|---|---|\n"
+        "| `kornia` | — | Umbrella crate |\n"
+        "| `kornia-image` | `kornia::image` | Image type |\n\n"
+        "### Feature Flags\n\n"
+        "| Flag | Description | Notes |\n"
+        "|---|---|---|\n"
+        "| `kornia-bogus` | Ignored outside Core Crates | — |\n"
+    )
+    CRATES = {"kornia", "kornia-image"}
+
+    def test_repository_agents_table_passes(self):
+        agents = (check_skills.ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        crates = {p.name for p in (check_skills.ROOT / "crates").iterdir() if (p / "Cargo.toml").is_file()}
+        self.assertEqual(check_skills.core_crates_table_errors(agents, crates), [])
+
+    def test_accepts_valid_table_and_ignores_other_tables(self):
+        self.assertEqual(check_skills.core_crates_table_errors(self.SAMPLE, self.CRATES), [])
+
+    def test_rejects_missing_crate_row(self):
+        missing = self.SAMPLE.replace("| `kornia` | — | Umbrella crate |\n", "")
+        self.assertEqual(
+            check_skills.core_crates_table_errors(missing, self.CRATES),
+            ["AGENTS.md: crates/kornia missing from crate table"],
+        )
+
+    def test_rejects_unknown_crate_row(self):
+        bogus = self.SAMPLE.replace(
+            "| `kornia-image` | `kornia::image` | Image type |\n",
+            "| `kornia-image` | `kornia::image` | Image type |\n| `kornia-bogus` | — | Bogus |\n",
+        )
+        self.assertEqual(
+            check_skills.core_crates_table_errors(bogus, self.CRATES),
+            ["AGENTS.md: crate table lists kornia-bogus, not in crates/"],
+        )
+
+    def test_renamed_or_trailing_space_heading_fails_closed(self):
+        for heading in ("### Crates", "### Core Crates "):
+            with self.subTest(heading=heading):
+                renamed = self.SAMPLE.replace("### Core Crates", heading, 1)
+                self.assertEqual(
+                    check_skills.core_crates_table_errors(renamed, self.CRATES),
+                    [
+                        "AGENTS.md: crates/kornia missing from crate table",
+                        "AGENTS.md: crates/kornia-image missing from crate table",
+                    ],
+                )
+
+
+
+class TestEdition(unittest.TestCase):
+    def test_reads_the_workspace_package_edition(self):
+        cargo = (check_skills.ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertRegex(check_skills.workspace_edition(cargo) or "", r"^\d{4}$")
+        self.assertEqual(check_skills.workspace_edition('[package]\nedition = "2021"\n'), None)
+        self.assertEqual(
+            check_skills.workspace_edition('[workspace.package]\nversion = "1"\nedition = "2024"\n'), "2024")
+
+    def test_flags_a_stale_edition_but_not_a_style_edition(self):
+        docs = {"a": "Rust edition **2024**", "b": "rustfmt style edition 2021", "c": "(edition 2021, MSRV 1.89)",
+                "d": "the Rust 2021 edition"}
+        self.assertEqual(check_skills.edition_errors(docs, "2024"),
+                         ["c: edition 2021 != Cargo.toml [workspace.package] edition 2024",
+                          "d: edition 2021 != Cargo.toml [workspace.package] edition 2024"])
+
+    def test_missing_edition_fails_closed(self):
+        self.assertEqual(len(check_skills.edition_errors({}, None)), 1)
 
 
 if __name__ == "__main__":

@@ -91,7 +91,7 @@ impl eframe::App for MyApp {
         let ctx = &ui.ctx().clone();
         ctx.request_repaint();
 
-        CentralPanel::default().show_inside(ui, |ui| {
+        CentralPanel::default().show(ui, |ui| {
             render_navbar(self, ui);
 
             if self.app_state.inner().is_some() {

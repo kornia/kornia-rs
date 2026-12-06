@@ -154,8 +154,9 @@ fn homography_to_pose(h: &[[f64; 3]; 3], fx: f64, fy: f64, cx: f64, cy: f64) -> 
 /// Centring and rescaling are therefore conditioning, not correctness — this is the standard DLT
 /// normalisation. Measured: disabling either one on its own leaves every case in
 /// `seed_is_independent_of_corner_order` passing, so neither is load-bearing for the inputs
-/// tested. They are kept because they cost four sums and make the 8x8 system
-/// [`homography_4pt2d`] solves independent of the unit the caller's object frame is expressed in.
+/// tested. They are kept because they cost four sums and make the input [`homography_4pt2d`]
+/// sees independent of the unit the caller's object frame is expressed in (it Hartley-normalizes
+/// internally as well).
 fn normalized_object_seed(object_pts: &[Vec3F64; 4]) -> Option<[[f64; 2]; 4]> {
     let cx = object_pts.iter().map(|p| p.x).sum::<f64>() * 0.25;
     let cy = object_pts.iter().map(|p| p.y).sum::<f64>() * 0.25;

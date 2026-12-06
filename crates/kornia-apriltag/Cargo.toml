@@ -25,10 +25,10 @@ harness = false
 name = "bench_tagfamily"
 
 [dependencies]
-kornia-3d = { workspace = true }
+kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }
-kornia-image = { workspace = true }
-kornia-imgproc = { workspace = true }
+kornia-image = { workspace = true, features = ["rayon", "std"] }
+kornia-imgproc = { workspace = true, features = ["rayon"] }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
 thiserror = { workspace = true }
@@ -39,3 +39,10 @@ apriltag = "0.4"
 criterion = { workspace = true }
 image = { workspace = true }
 kornia-io = { workspace = true }
+
+[lints.rust]
+# Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
+# `unsafe {}` block. Allowed to keep the edition 2021 meaning of the existing
+# `unsafe fn` bodies; giving each operation its own block and SAFETY comment
+# is a separate change (#1498).
+unsafe_op_in_unsafe_fn = "allow"

@@ -33,7 +33,7 @@
 //! `CudaDepthProjector`); the device kernels mirror the host expressions
 //! and produce identical results.
 
-mod kernels;
+pub(crate) mod kernels;
 
 #[cfg(feature = "cuda")]
 mod cuda;
@@ -750,11 +750,11 @@ fn register_checks<T: DepthSample>(
 
 /// Host paths read images as slices; device images go through
 /// `CudaDepthProjector` instead.
-fn check_host<T, const C: usize>(img: &Image<T, C>) -> Result<(), DepthError> {
+pub(crate) fn check_host<T, const C: usize>(img: &Image<T, C>) -> Result<(), ImageError> {
     if img.storage.domain().is_host_accessible() {
         Ok(())
     } else {
-        Err(ImageError::UnsupportedDevice.into())
+        Err(ImageError::UnsupportedDevice)
     }
 }
 

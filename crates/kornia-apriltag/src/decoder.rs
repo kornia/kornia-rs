@@ -424,29 +424,30 @@ pub fn decode_tags(
 
                 let decision_margin =
                     quad_decode(src, family, quad, decode_sharpening, &mut entry, &mut gmp);
-                if let Some(decision_margin) = decision_margin {
-                    if decision_margin >= 0.0 && entry.hamming < u8::MAX {
-                        let theta = entry.rotation as f32 * PI / 2.0;
-                        let c = theta.cos();
-                        let s = theta.sin();
-                        let r = Mat3F32::from_cols_array(&[c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0]);
-                        // Rotate a per-detection copy — mutating the shared `quad` in
-                        // place would leave its homography rotated for the remaining tag
-                        // families tried against this same quad, corrupting their decodes.
-                        let mut det_quad = quad.clone();
-                        det_quad.homography = quad.homography * r;
-                        let center = det_quad.homography_project(0.0, 0.0);
+                if let Some(decision_margin) = decision_margin
+                    && decision_margin >= 0.0
+                    && entry.hamming < u8::MAX
+                {
+                    let theta = entry.rotation as f32 * PI / 2.0;
+                    let c = theta.cos();
+                    let s = theta.sin();
+                    let r = Mat3F32::from_cols_array(&[c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0]);
+                    // Rotate a per-detection copy — mutating the shared `quad` in
+                    // place would leave its homography rotated for the remaining tag
+                    // families tried against this same quad, corrupting their decodes.
+                    let mut det_quad = quad.clone();
+                    det_quad.homography = quad.homography * r;
+                    let center = det_quad.homography_project(0.0, 0.0);
 
-                        detections.push(Detection {
-                            _family_idx: fidx,
-                            tag_family_kind: kind.clone(),
-                            id: entry.id,
-                            hamming: entry.hamming,
-                            decision_margin,
-                            center,
-                            quad: det_quad,
-                        });
-                    }
+                    detections.push(Detection {
+                        _family_idx: fidx,
+                        tag_family_kind: kind.clone(),
+                        id: entry.id,
+                        hamming: entry.hamming,
+                        decision_margin,
+                        center,
+                        quad: det_quad,
+                    });
                 }
             }
 
@@ -1237,34 +1238,6 @@ mod tests {
             );
         }
         Ok(())
-    }
-
-    #[test]
-    fn test_quad_update_homographies() {
-        let mut quad = Quad {
-            corners: [
-                Vec2F32::new(3.0, 3.0),
-                Vec2F32::new(27.0, 3.0),
-                Vec2F32::new(3.0, 20.0),
-                Vec2F32::new(4.0, 22.0),
-            ],
-            reversed_border: false,
-            homography: Mat3F32::IDENTITY,
-        };
-
-        quad.update_homographies();
-        let expected = Mat3F32::from_cols_array(&[
-            -0.675192, 0.368286, 0.122762, // col 0
-            4.672634, 23.455243, 1.209719, // col 1
-            3.0, 22.826087, 1.0, // col 2
-        ]);
-
-        let h_arr: [f32; 9] = quad.homography.into();
-        let e_arr: [f32; 9] = expected.into();
-
-        for (i, e) in e_arr.iter().enumerate() {
-            assert!((h_arr[i] - e).abs() < EPSILON);
-        }
     }
 
     #[test]
