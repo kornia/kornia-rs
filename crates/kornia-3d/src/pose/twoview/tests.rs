@@ -1896,9 +1896,11 @@ fn homography_refit_returns_its_own_mask() -> Result<(), TwoViewError> {
     };
     let plain = ransac_homography(&x1, &x2, &plain_params)?;
     let refit = ransac_homography(&x1, &x2, &refit_params)?;
-    // The noisy minimal fit leaves room for the DLT: it is kept because it
-    // beats the four-point winner on all matches (more inliers, or as many
-    // with a lower residual sum).
+    // The noisy minimal fit leaves room for the refits (annealed DLT local
+    // optimization, then the final DLT on the tight set, which is returned
+    // whether or not it scores better); on these matches the result beats
+    // the four-point winner (more inliers, or as many with a lower residual
+    // sum).
     assert_ne!(refit.model, plain.model, "DLT refit was not kept");
     assert!(
         refit.inlier_count > plain.inlier_count

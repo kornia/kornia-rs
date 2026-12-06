@@ -725,7 +725,7 @@ mod tests {
     }
 
     /// From a perturbed start, LM returns to the exact rank-two F under both
-    /// L2 and Cauchy losses.
+    /// Huber and Cauchy losses.
     #[test]
     fn fundamental_lm_converges_to_the_exact_matrix() {
         let (x1, x2) = epipolar_points();

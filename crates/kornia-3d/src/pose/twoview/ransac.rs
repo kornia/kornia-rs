@@ -1771,8 +1771,10 @@ mod tests {
         }
     }
 
-    /// Pruning roots against the incumbent changes nothing the run returns:
-    /// the same model, mask, score and draw count as scoring every root.
+    /// Pruning roots against the incumbent, and LO candidates against their
+    /// chain, changes nothing the run returns: the same model, mask, score and
+    /// draw count as scoring every candidate, with no schedule and with the
+    /// essential preset's (inner-RANSAC LO and final polish).
     #[test]
     fn essential_pruning_returns_what_full_scoring_returns() {
         use rand::RngExt;
@@ -1835,15 +1837,48 @@ mod tests {
                         )
                     }
                 };
-                let (pruned, full) = (run(true).unwrap(), run(false).unwrap());
-                assert_eq!(
-                    pruned.model, full.model,
-                    "seed {seed}, threshold {threshold}"
-                );
-                assert_eq!(pruned.inliers, full.inliers);
-                assert_eq!(pruned.inlier_count, full.inlier_count);
-                assert_eq!(pruned.residual_sum.to_bits(), full.residual_sum.to_bits());
-                assert_eq!(pruned.num_iterations, full.num_iterations);
+                let preset = |pruning: bool| {
+                    let problem = EssentialProblem::new_pixel(&x1, &x2, &k, &k, threshold).unwrap();
+                    let termination = AdaptiveCap::new(300, x1.len(), 5, 0.99999999);
+                    let mut rng = engine::run_rng(Some(seed));
+                    let schedule = FinalPolish::new(
+                        LoOnNewBest::new(InnerRansac::ESSENTIAL, NoSchedule, lo_start(300)),
+                        RobustPolish::ESSENTIAL,
+                        5,
+                    );
+                    if pruning {
+                        run_two_view(
+                            problem,
+                            EssentialSampsonScorer,
+                            schedule,
+                            termination,
+                            5,
+                            &mut rng,
+                        )
+                    } else {
+                        run_two_view(
+                            problem,
+                            FullEssentialScorer,
+                            schedule,
+                            termination,
+                            5,
+                            &mut rng,
+                        )
+                    }
+                };
+                for (lo, (pruned, full)) in [
+                    (false, (run(true).unwrap(), run(false).unwrap())),
+                    (true, (preset(true).unwrap(), preset(false).unwrap())),
+                ] {
+                    assert_eq!(
+                        pruned.model, full.model,
+                        "seed {seed}, threshold {threshold}, preset schedule {lo}"
+                    );
+                    assert_eq!(pruned.inliers, full.inliers);
+                    assert_eq!(pruned.inlier_count, full.inlier_count);
+                    assert_eq!(pruned.residual_sum.to_bits(), full.residual_sum.to_bits());
+                    assert_eq!(pruned.num_iterations, full.num_iterations);
+                }
             }
         }
     }

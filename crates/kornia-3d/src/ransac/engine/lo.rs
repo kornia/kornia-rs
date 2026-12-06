@@ -176,15 +176,7 @@ impl Scratch {
     /// Indices whose scaled residual under `model` is at most `mult²`, into
     /// `self.idx`; returns how many.
     fn inliers_at<P: LocalFit>(&mut self, problem: &P, model: &P::Model, mult: f64) -> usize {
-        self.residuals.resize(problem.num_observations(), 0.0);
-        problem.scaled_residuals(model, &mut self.residuals);
-        let bound = mult * mult;
-        self.idx.clear();
-        for (i, &r) in self.residuals.iter().enumerate() {
-            if r <= bound {
-                self.idx.push(i);
-            }
-        }
+        near(problem, model, mult, &mut self.residuals, &mut self.idx);
         self.idx.len()
     }
 
@@ -568,6 +560,11 @@ impl RobustPolish {
             idx: Vec::new(),
         }
     }
+
+    /// How many observations the last [`PolishStep::polish`] selected.
+    pub(crate) fn selected(&self) -> usize {
+        self.idx.len()
+    }
 }
 
 impl<P: RobustRefine> PolishStep<P> for RobustPolish {
@@ -687,18 +684,14 @@ where
         let Some(polished) = self.step.polish(stage.problem, &model) else {
             return;
         };
-        let score = stage.score_derived(&polished);
-        if score.support >= self.min_support {
-            stage.best.install(&polished, score, &mut stage.ws.mask);
-            stage.improved = true;
-        }
+        stage.install_refit(&polished, self.min_support);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ransac::engine::{CountThenResidual, Incumbent, Workspace};
+    use crate::ransac::engine::{CountThenResidual, Incumbent, NoSchedule, Workspace};
     use rand::{rngs::StdRng, SeedableRng};
     use std::cell::RefCell;
 
@@ -944,6 +937,80 @@ mod tests {
         }
         assert_eq!(Loss::Huber.kernel_kind(), RobustKernelKind::Huber);
         assert_eq!(Loss::Cauchy.kernel_kind(), RobustKernelKind::Cauchy);
+    }
+
+    /// Run `fp`'s final fit with `incumbent` installed; returns the incumbent
+    /// afterwards.
+    fn final_fit_with<Q: PolishStep<Line>>(
+        fp: &mut FinalPolish<NoSchedule, Q>,
+        line: &Line,
+        incumbent: f64,
+    ) -> Incumbent<f64, CountThenResidual> {
+        let n = line.values.len();
+        let mut scorer = Count;
+        let mut ws = Workspace::new(vec![false; n]);
+        let mut best = Incumbent::new(vec![false; n]);
+        let s = scorer.score_full(line, &incumbent, &mut ws);
+        assert!(best.consider(&incumbent, s, &mut ws.mask, Ties::Strict));
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut stage = StageContext {
+            problem: line,
+            scorer: &mut scorer,
+            termination: &mut Forever,
+            best: &mut best,
+            ws: &mut ws,
+            rng: &mut rng,
+            draws: 1,
+            improved: false,
+        };
+        Schedule::<Line, Count, Forever, StdRng>::final_fit(fp, &mut stage);
+        best
+    }
+
+    /// Five values within one unit of 0 and one at 3: the winner 0 has
+    /// support 5; the mean of all six, 0.35, keeps only the four zeros.
+    fn weaker_mean() -> Vec<f64> {
+        vec![0.0, 0.0, 0.0, 0.0, -0.9, 3.0]
+    }
+
+    #[test]
+    fn final_polish_installs_a_weaker_refit_with_its_own_mask() {
+        let line = Line::new(weaker_mean());
+        let mut fp = FinalPolish::new(NoSchedule, LeastSquaresPolish::new(4.0), 2);
+        let best = final_fit_with(&mut fp, &line, 0.0);
+        let model = best.model.expect("model");
+        assert!((model - 0.35).abs() < 1e-12, "{model}");
+        assert_eq!(best.score.support, 4);
+        assert_eq!(best.inliers, [true, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn final_polish_keeps_the_winner_when_the_refit_loses_min_support() {
+        let line = Line::new(weaker_mean());
+        let mut fp = FinalPolish::new(NoSchedule, LeastSquaresPolish::new(4.0), 5);
+        let best = final_fit_with(&mut fp, &line, 0.0);
+        assert_eq!(best.model, Some(0.0));
+        assert_eq!(best.score.support, 5);
+        assert_eq!(best.inliers, [true, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn final_polish_skips_a_winner_below_min_support() {
+        let line = Line::new(weaker_mean());
+        let mut fp = FinalPolish::new(NoSchedule, RobustPolish::new(Loss::Huber, 1.0, 4.0, 5), 6);
+        let best = final_fit_with(&mut fp, &line, 0.0);
+        assert_eq!(best.model, Some(0.0));
+        assert!(line.refined.borrow().is_empty(), "the polish must not run");
+    }
+
+    #[test]
+    fn robust_polish_refines_on_its_set_with_its_width() {
+        let line = Line::new(weaker_mean());
+        let mut fp = FinalPolish::new(NoSchedule, RobustPolish::new(Loss::Cauchy, 2.0, 1.0, 5), 2);
+        final_fit_with(&mut fp, &line, 0.0);
+        let refined = line.refined.borrow();
+        assert_eq!(refined.len(), 1);
+        assert_eq!(refined[0], (vec![0, 1, 2, 3, 4], 4.0), "set 1×, width² 4");
     }
 
     #[test]

@@ -1158,6 +1158,16 @@ const STURM_ROOT_REL_TOL: f64 = 1e-15;
 /// Interval halvings at most while isolating roots; a cluster still unsplit
 /// there is taken as a multiple root.
 const STURM_MAX_DEPTH: u8 = 50;
+/// Floor of `|u|` in the relative stopping tests, so a root at zero stops.
+const STURM_ROOT_FLOOR: f64 = 1e-300;
+/// Pending intervals at most. Each split pops one interval and pushes two,
+/// so depth [`STURM_MAX_DEPTH`] with ten roots fits; an overflow falls back
+/// to the QR iteration.
+const STURM_STACK: usize = 64;
+/// Pivot of the reduced back-substitution's 5×5 normal equations, relative
+/// to their largest diagonal entry, below which the system counts as
+/// singular and the full 9×9 back-substitution runs instead.
+const REDUCED_PIVOT_TOL: f64 = 1e-12;
 
 /// Real eigenvalues of the action matrix as the real roots of its
 /// characteristic polynomial, by Sturm bracketing (as in Nistér's solver and
@@ -1286,22 +1296,25 @@ fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
         }
         n
     };
-    let refine = |mut lo: f64, mut hi: f64| -> f64 {
+    // `None` when the interval holds no sign change: an even-multiplicity
+    // root, or a near-double one the truncated sequence counted once, which
+    // bisection cannot locate; the caller then falls back to QR.
+    let refine = |mut lo: f64, mut hi: f64| -> Option<f64> {
         let (mut flo, fhi) = (eval(&q, 10, lo), eval(&q, 10, hi));
         if flo == 0.0 {
-            return lo;
+            return Some(lo);
         }
         if fhi == 0.0 {
-            return hi;
+            return Some(hi);
         }
         if (flo > 0.0) == (fhi > 0.0) {
-            return 0.5 * (lo + hi); // even-multiplicity root: no sign change
+            return None;
         }
         let mut u = 0.5 * (lo + hi);
         for _ in 0..STURM_REFINE_MAX_ITERATIONS {
             let fu = eval(&q, 10, u);
             if fu == 0.0 {
-                return u;
+                return Some(u);
             }
             if (fu > 0.0) == (flo > 0.0) {
                 lo = u;
@@ -1315,19 +1328,19 @@ fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
             if !(next > lo && next < hi) {
                 next = 0.5 * (lo + hi);
             }
-            if (next - u).abs() <= STURM_ROOT_REL_TOL * u.abs().max(1e-300)
-                || hi - lo <= STURM_ROOT_REL_TOL * u.abs().max(1e-300)
+            if (next - u).abs() <= STURM_ROOT_REL_TOL * u.abs().max(STURM_ROOT_FLOOR)
+                || hi - lo <= STURM_ROOT_REL_TOL * u.abs().max(STURM_ROOT_FLOOR)
             {
-                return next;
+                return Some(next);
             }
             u = next;
         }
-        u
+        Some(u)
     };
     let mut roots = [0.0f64; 10];
     let mut n = 0;
     // Explicit stack of (lo, hi, V(lo), V(hi)).
-    let mut stack: [(f64, f64, usize, usize, u8); 64] = [(0.0, 0.0, 0, 0, 0); 64];
+    let mut stack = [(0.0f64, 0.0f64, 0usize, 0usize, 0u8); STURM_STACK];
     let mut top = 0;
     let (a0, b0) = (-2.0, 2.0);
     stack[0] = (a0, b0, changes(a0), changes(b0), 0);
@@ -1340,7 +1353,7 @@ fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
             continue;
         }
         if count == 1 || depth >= STURM_MAX_DEPTH {
-            let u = refine(lo, hi);
+            let u = refine(lo, hi)?;
             for _ in 0..count.min(10 - n) {
                 roots[n] = u * s;
                 n += 1;
@@ -1368,7 +1381,10 @@ fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
 /// [`back_substitute`] using the trivial rows of `M_z`. With
 /// `v = (1, x, y, z, x², xy, xz, y², yz, z²)`, rows 0–3 give `v₃ = z`, `v₆ = z·x`, `v₈ = z·y`,
 /// `v₉ = z²`; rows 4–9 are then six linear equations in `(x, y, x², xy, y²)`, solved in least
-/// squares (5×5 normal equations). `None` when singular.
+/// squares (5×5 normal equations). `None` when a pivot falls below
+/// [`REDUCED_PIVOT_TOL`] of the largest diagonal entry (the normal equations
+/// square the condition number), so the caller runs the full 9×9
+/// back-substitution.
 fn back_substitute_reduced(mz: &[[f64; 10]; 10], z: f64) -> Option<(f64, f64)> {
     // Unknown order: u = (v1, v2, v4, v5, v7).
     let mut ata = [[0.0f64; 5]; 5];
@@ -1395,6 +1411,7 @@ fn back_substitute_reduced(mz: &[[f64; 10]; 10], z: f64) -> Option<(f64, f64)> {
         }
     }
     // Gaussian elimination with partial pivoting on the 5×5 system.
+    let floor = REDUCED_PIVOT_TOL * (0..5).map(|i| ata[i][i]).fold(0.0, f64::max);
     for c in 0..5 {
         let mut p = c;
         for r in c + 1..5 {
@@ -1402,7 +1419,7 @@ fn back_substitute_reduced(mz: &[[f64; 10]; 10], z: f64) -> Option<(f64, f64)> {
                 p = r;
             }
         }
-        if ata[p][c].is_nan() || ata[p][c].abs() <= 1e-300 {
+        if ata[p][c].is_nan() || ata[p][c].abs() <= floor {
             return None;
         }
         ata.swap(c, p);
@@ -2127,7 +2144,7 @@ mod tests {
     #[test]
     fn sturm_roots_match_the_qr_iteration() {
         let mut seed = 11u64;
-        let (mut agree, mut total) = (0, 0);
+        let (mut agree, mut total, mut declined) = (0, 0, 0);
         for case in 0..3000 {
             let noise = if case % 2 == 0 { 0.0 } else { 2e-3 };
             let Some(mz) = sample_action_matrix(&mut seed, noise) else {
@@ -2135,10 +2152,15 @@ mod tests {
             };
             let mut qr: Vec<f64> = real_eigenvalues_10(&mz).collect();
             qr.sort_by(f64::total_cmp);
-            let (roots, n) = real_roots_sturm(&mz).expect("finite action matrix");
+            total += 1;
+            // A declined matrix goes to the QR iteration.
+            let Some((roots, n)) = real_roots_sturm(&mz) else {
+                declined += 1;
+                agree += 1;
+                continue;
+            };
             let mut st = roots[..n].to_vec();
             st.sort_by(f64::total_cmp);
-            total += 1;
             let same = st.len() == qr.len()
                 && st
                     .iter()
@@ -2148,6 +2170,44 @@ mod tests {
         }
         assert!(total >= 2900, "{total} samples");
         assert!(agree * 100 >= total * 99, "{agree}/{total} root sets agree");
+        assert!(declined * 100 <= total, "{declined}/{total} declined");
+    }
+
+    /// `Q diag(d) Qᵀ` for a fixed Householder reflection `Q`.
+    fn symmetric_with_eigenvalues(d: &[f64; 10]) -> [[f64; 10]; 10] {
+        let v = [0.3, -0.5, 0.2, 0.7, -0.1, 0.4, -0.6, 0.25, 0.15, -0.35];
+        let vv: f64 = v.iter().map(|a| a * a).sum();
+        let q = |i: usize, j: usize| f64::from(u8::from(i == j)) - 2.0 * v[i] * v[j] / vv;
+        let mut m = [[0.0f64; 10]; 10];
+        for (i, row) in m.iter_mut().enumerate() {
+            for (j, mij) in row.iter_mut().enumerate() {
+                *mij = (0..10).map(|k| q(i, k) * d[k] * q(j, k)).sum();
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn sturm_never_reports_a_far_root_for_a_double_one() {
+        // A double (or near-double) root has no sign change in its interval;
+        // the solver must decline (QR fallback) rather than return a
+        // bracket midpoint far from it.
+        for second in [0.5, 0.5 + 1e-7, 0.5 + 1e-5] {
+            let d = [-3.0, -1.5, -0.7, 0.2, 0.5, second, 1.4, 2.2, 3.1, 4.0];
+            let m = symmetric_with_eigenvalues(&d);
+            if let Some((roots, n)) = real_roots_sturm(&m) {
+                for &z in &roots[..n] {
+                    let near = d
+                        .iter()
+                        .map(|e| (z - e).abs())
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(
+                        near <= 1e-4,
+                        "second root {second}: {z} is {near} from any eigenvalue"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

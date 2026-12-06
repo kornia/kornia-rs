@@ -8,98 +8,43 @@
 //! gap) find the one that is needed in a fraction of the time. The result is
 //! verified, and callers fall back to their eigendecomposition when the
 //! verification fails, so the returned vector is always the smallest
-//! eigenvalue's, to rounding.
+//! eigenvalue's, to rounding. The solves and the definiteness checks use
+//! nalgebra's fixed-size Cholesky and LU factorizations.
 
-/// Lower Cholesky factor of `m + shift·I`, or `None` if that is not positive
-/// definite.
-fn cholesky(m: &[[f64; 9]; 9], shift: f64) -> Option<[[f64; 9]; 9]> {
-    let mut l = [[0.0f64; 9]; 9];
+use nalgebra::{SMatrix, SVector};
+
+type Mat9 = SMatrix<f64, 9, 9>;
+type Vec9 = SVector<f64, 9>;
+
+/// `m + shift·I`.
+fn shifted(m: &Mat9, shift: f64) -> Mat9 {
+    let mut s = *m;
     for i in 0..9 {
-        for j in 0..=i {
-            let dot: f64 = l[i][..j].iter().zip(&l[j][..j]).map(|(a, b)| a * b).sum();
-            let acc = m[i][j] + if i == j { shift } else { 0.0 } - dot;
-            if i == j {
-                // Not positive definite (or NaN).
-                if acc.is_nan() || acc <= 0.0 {
-                    return None;
-                }
-                l[i][i] = acc.sqrt();
-            } else {
-                l[i][j] = acc / l[j][j];
-            }
-        }
+        s[(i, i)] += shift;
     }
-    Some(l)
+    s
 }
 
-/// Solve `L Lᵀ x = b` in place.
-fn cholesky_solve(l: &[[f64; 9]; 9], x: &mut [f64; 9]) {
-    for i in 0..9 {
-        let mut acc = x[i];
-        for k in 0..i {
-            acc -= l[i][k] * x[k];
-        }
-        x[i] = acc / l[i][i];
-    }
-    for i in (0..9).rev() {
-        let mut acc = x[i];
-        for k in i + 1..9 {
-            acc -= l[k][i] * x[k];
-        }
-        x[i] = acc / l[i][i];
-    }
-}
-
-/// Solve `a y = x` in place by Gaussian elimination with partial pivoting;
-/// `false` if `a` is singular or the solution is not finite.
-fn lu_solve(mut a: [[f64; 9]; 9], x: &mut [f64; 9]) -> bool {
-    for c in 0..9 {
-        let mut p = c;
-        for r in c + 1..9 {
-            if a[r][c].abs() > a[p][c].abs() {
-                p = r;
-            }
-        }
-        if a[p][c] == 0.0 || a[p][c].is_nan() {
-            return false;
-        }
-        a.swap(c, p);
-        x.swap(c, p);
-        let pivot = a[c];
-        for r in c + 1..9 {
-            let f = a[r][c] / pivot[c];
-            for (v, p) in a[r][c..].iter_mut().zip(&pivot[c..]) {
-                *v -= f * p;
-            }
-            x[r] -= f * x[c];
-        }
-    }
-    for c in (0..9).rev() {
-        let mut acc = x[c];
-        for k in c + 1..9 {
-            acc -= a[c][k] * x[k];
-        }
-        x[c] = acc / a[c][c];
-    }
-    x.iter().all(|v| v.is_finite())
+/// Whether `m + shift·I` is positive definite (its Cholesky factor exists).
+fn positive_definite(m: &Mat9, shift: f64) -> bool {
+    shifted(m, shift).cholesky().is_some()
 }
 
 /// Scale `x` to unit length; `false` if its norm is zero or not finite.
-fn normalize(x: &mut [f64; 9]) -> bool {
-    let n = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+fn normalize(x: &mut Vec9) -> bool {
+    let n = x.norm();
     if !(n.is_finite() && n > 0.0) {
         return false;
     }
-    x.iter_mut().for_each(|v| *v /= n);
+    *x /= n;
     true
 }
 
-fn mat_vec(m: &[[f64; 9]; 9], x: &[f64; 9]) -> [f64; 9] {
-    let mut y = [0.0; 9];
-    for (yi, row) in y.iter_mut().zip(m) {
-        *yi = row.iter().zip(x).map(|(a, b)| a * b).sum();
-    }
-    y
+/// Rayleigh quotient `xᵀ m x` of the unit `x` and the residual `‖m x − λ x‖`.
+fn rayleigh(m: &Mat9, x: &Vec9) -> (f64, f64) {
+    let y = m * x;
+    let lambda = x.dot(&y);
+    (lambda, (y - x * lambda).norm())
 }
 
 /// Shift of the starting Cholesky factor, relative to the trace.
@@ -111,6 +56,12 @@ const RESIDUAL_TOL: f64 = 1e-12;
 const ORDER_MARGIN: f64 = 1e-12;
 /// Rayleigh-quotient iterations at most.
 const MAX_RQI: usize = 8;
+/// Inverse iterations with the shifted Cholesky factor before the
+/// Rayleigh-quotient iterations.
+const INVERSE_ITERATIONS: usize = 3;
+/// The Rayleigh-quotient iterations stop early once the residual is this
+/// fraction of [`RESIDUAL_TOL`].
+const EARLY_STOP_FRACTION: f64 = 0.01;
 
 /// Unit eigenvector of the smallest eigenvalue of the symmetric positive
 /// semidefinite `m`, by Rayleigh-quotient iteration.
@@ -125,78 +76,64 @@ const MAX_RQI: usize = 8;
 /// or when a check fails; callers then use a full eigendecomposition. The
 /// sign is normalized so the largest-magnitude entry is positive.
 pub(super) fn smallest_eigenvector_9(m: &[[f64; 9]; 9], min_gap: Option<f64>) -> Option<[f64; 9]> {
-    let tr: f64 = (0..9).map(|i| m[i][i]).sum();
+    let m = Mat9::from_fn(|r, c| m[r][c]);
+    let tr = m.trace();
     if !(tr.is_finite() && tr > 0.0) {
         return None;
     }
-    let l = cholesky(m, START_SHIFT * tr)?;
+    let start = shifted(&m, START_SHIFT * tr).cholesky()?;
     // A fixed start with every direction present.
-    let mut x = [1.0, -0.73, 0.51, 0.37, -0.29, 0.23, -0.19, 0.17, 0.13];
-    for _ in 0..3 {
-        cholesky_solve(&l, &mut x);
+    let mut x = Vec9::from_column_slice(&[1.0, -0.73, 0.51, 0.37, -0.29, 0.23, -0.19, 0.17, 0.13]);
+    for _ in 0..INVERSE_ITERATIONS {
+        start.solve_mut(&mut x);
         if !normalize(&mut x) {
             return None;
         }
     }
     for _ in 0..MAX_RQI {
-        let y = mat_vec(m, &x);
-        let lambda: f64 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
-        let res = y
-            .iter()
-            .zip(&x)
-            .map(|(a, b)| (a - lambda * b).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        if res <= 0.01 * RESIDUAL_TOL * tr {
+        let (lambda, res) = rayleigh(&m, &x);
+        if res <= EARLY_STOP_FRACTION * RESIDUAL_TOL * tr {
             break;
         }
-        let mut shifted = *m;
-        for (i, row) in shifted.iter_mut().enumerate() {
-            row[i] -= lambda;
-        }
-        let mut z = x;
-        if !lu_solve(shifted, &mut z) {
-            break; // exactly singular at λ: x is the eigenvector
+        // `None`: exactly singular at λ, so x is the eigenvector.
+        let Some(mut z) = shifted(&m, -lambda).lu().solve(&x) else {
+            break;
+        };
+        if !z.iter().all(|v| v.is_finite()) {
+            break;
         }
         if !normalize(&mut z) {
             return None;
         }
         x = z;
     }
-    let y = mat_vec(m, &x);
-    let lambda: f64 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
-    let res = y
-        .iter()
-        .zip(&x)
-        .map(|(a, b)| (a - lambda * b).powi(2))
-        .sum::<f64>()
-        .sqrt();
+    let (lambda, res) = rayleigh(&m, &x);
     if res.is_nan() || res > RESIDUAL_TOL * tr {
         return None;
     }
-    cholesky(m, ORDER_MARGIN * tr - lambda)?;
+    if !positive_definite(&m, ORDER_MARGIN * tr - lambda) {
+        return None;
+    }
     if let Some(gap) = min_gap {
         // `m + tr x xᵀ` moves the smallest eigenvalue above the others, so
         // its smallest eigenvalue is m's second.
-        let mut d = *m;
-        for (i, row) in d.iter_mut().enumerate() {
-            for (j, v) in row.iter_mut().enumerate() {
-                *v += tr * x[i] * x[j];
-            }
+        let deflated = m + x * x.transpose() * tr;
+        if !positive_definite(&deflated, -gap * tr) {
+            return None;
         }
-        cholesky(&d, -gap * tr)?;
     }
-    let k = (0..9).fold(0, |k, i| if x[i].abs() > x[k].abs() { i } else { k });
+    let k = x.iamax();
     if x[k] < 0.0 {
-        x.iter_mut().for_each(|v| *v = -*v);
+        x.neg_mut();
     }
-    Some(x)
+    let mut out = [0.0; 9];
+    out.copy_from_slice(x.as_slice());
+    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::SMatrix;
 
     /// Normal matrix of `rows` noisy eight-point design rows.
     fn design(rows: usize, seed: u64, noise: f64) -> [[f64; 9]; 9] {

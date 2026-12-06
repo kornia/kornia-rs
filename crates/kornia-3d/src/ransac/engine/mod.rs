@@ -199,12 +199,14 @@ pub(crate) trait Scorer<P: Problem> {
     /// only reads residuals a verifier completed does not need this.
     const USES_RESIDUALS: bool = false;
 
-    /// Score a raw minimal candidate into [`Workspace::mask`].
+    /// Score a raw minimal candidate (or a local-optimization candidate) into
+    /// [`Workspace::mask`].
     ///
-    /// `bound` is the incumbent's score once a model exists. The scorer may
-    /// return `None` only when the candidate provably cannot beat it under
-    /// [`Ties::Strict`]; the mask is then unspecified. The default scores
-    /// exhaustively.
+    /// `bound` is a score the candidate must beat: the incumbent's once a
+    /// model exists, or a local-optimization chain's, which never exceeds the
+    /// incumbent's. The scorer may return `None` only when the candidate
+    /// provably cannot beat it under [`Ties::Strict`]; the mask is then
+    /// unspecified. The default scores exhaustively.
     #[inline]
     fn score_raw(
         &mut self,
@@ -573,6 +575,21 @@ impl<P: Problem, Sc: Scorer<P>, T: Termination, R> StageContext<'_, P, Sc, T, R>
         } else {
             false
         }
+    }
+
+    /// Install `model`, a final refit of the incumbent, with its own score
+    /// and mask if it keeps at least `min_support` inliers, whether or not it
+    /// scores better than the incumbent.
+    ///
+    /// Returns whether it was installed.
+    pub(crate) fn install_refit(&mut self, model: &P::Model, min_support: usize) -> bool {
+        let score = self.score_derived(model);
+        if score.support < min_support {
+            return false;
+        }
+        self.best.install(model, score, &mut self.ws.mask);
+        self.improved = true;
+        true
     }
 }
 

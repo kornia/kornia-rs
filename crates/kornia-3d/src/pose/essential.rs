@@ -57,9 +57,12 @@
 //!
 //! ## Pitfalls
 //!
-//! - **Repeated singular values break `svd3_f64`** (#696): essential matrices always have
-//!   (σ, σ, 0). The internal `svd3_robust` uses one-sided Jacobi rotations, which they do
-//!   not disturb, and allocates nothing.
+//! - **Not `svd3_f64` or nalgebra's 3×3 SVD:** essential matrices always have (σ, σ, 0),
+//!   and their projections need the small singular value accurately. `svd3_f64` uses an
+//!   absolute Jacobi tolerance (wrong on small-scale input, #1283) and is wrong on nearly
+//!   rank-1 input; nalgebra's 3×3 SVD works on `MᵀM` and loses half the digits of the small
+//!   singular value (#1262). The internal `svd3_robust` (faer before #1661) uses one-sided
+//!   Jacobi rotations on `M` itself with relative tolerances, and allocates nothing.
 //! - **`enforce_essential_constraints`** projects onto the manifold by replacing singular
 //!   values with (1, 1, 0), keeping U and V.
 
@@ -84,9 +87,13 @@ const JACOBI_MAX_SWEEPS: usize = 30;
 ///
 /// Column pairs of `m` are rotated until mutually orthogonal; their norms are
 /// the singular values. Repeated singular values (every essential matrix has
-/// two) do not slow or destabilize the rotations, which is why this replaces
-/// `svd3_f64` here (#696), and it allocates nothing. The left vectors of zero
-/// singular values are completed orthonormally (cross product).
+/// two) do not slow or destabilize the rotations, and the stopping test is
+/// relative to the column norms, so the result does not depend on the scale
+/// of `m`. It stays here rather than using `svd3_f64` (absolute tolerance,
+/// #1283) or nalgebra (`MᵀM`, #1262); see the module's pitfalls. It
+/// allocates nothing (the faer version it replaces allocated on every call).
+/// The left vectors of zero singular values are completed orthonormally
+/// (cross product).
 ///
 /// Returns `None` if `m` has a non-finite entry or is zero.
 pub(crate) fn svd3_robust(m: &Mat3F64) -> Option<(Mat3F64, Vec3F64, Mat3F64)> {

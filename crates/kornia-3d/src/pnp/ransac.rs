@@ -9,7 +9,9 @@ use super::reprojection::{
 };
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
-use crate::ransac::engine::lo::{lo_start, LocalFit, Loss, ResidualScale, RobustLm, RobustRefine};
+use crate::ransac::engine::lo::{
+    lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
+};
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, NoVerifier,
     PointResidual, Problem, Schedule, Score, Scorer, SprtVerifier, StageContext, Termination,
@@ -185,6 +187,7 @@ pub enum Refinement {
     /// Not produced by [`solve_pnp_ransac`] since the final non-minimal refit
     /// was replaced by the Levenberg–Marquardt polish ([`Self::Polished`]);
     /// kept so that matching code still compiles.
+    #[deprecated(note = "no longer produced; the final refinement reports `Polished`")]
     Applied(PnPMethod),
     /// The Levenberg–Marquardt polish of the winner was returned.
     Polished,
@@ -619,6 +622,7 @@ fn solve_pnp_ransac_impl<R: Rng>(
         best_updated_this_draw: false,
         refinement: Refinement::Skipped,
         scratch: RefitScratch::default(),
+        polish: pnp_polish(),
     };
     let sampler = ValidIndexSampler { valid_indices };
     let mut best = Incumbent::new(vec![false; n]);
@@ -970,10 +974,6 @@ struct RefitScratch {
     w_undist: Vec<Vec3AF32>,
     /// Valid undistorted inlier 2D points (used by linear pinhole EPnP when distorted).
     i_undist: Vec<Vec2F32>,
-    /// Scaled residuals of the winner, for the final polish.
-    polish_residuals: Vec<f64>,
-    /// Correspondences within the final polish radius.
-    polish_idx: Vec<usize>,
 }
 
 impl PnpProblem<'_> {
@@ -1335,6 +1335,13 @@ struct PnpSchedule {
     best_updated_this_draw: bool,
     refinement: Refinement,
     scratch: RefitScratch,
+    polish: RobustPolish,
+}
+
+/// The final polish: Huber LM of width one threshold on the correspondences
+/// within [`POLISH_RADIUS`] thresholds of the winner.
+const fn pnp_polish() -> RobustPolish {
+    RobustPolish::new(Loss::Huber, 1.0, POLISH_RADIUS, POLISH_MAX_ITERATIONS)
 }
 
 impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for PnpSchedule {
@@ -1402,28 +1409,17 @@ impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for Pn
         let Some(pose) = stage.best.model.clone() else {
             return;
         };
-        let problem = stage.problem;
-        let residuals = &mut self.scratch.polish_residuals;
-        residuals.resize(problem.num_observations(), 0.0);
-        problem.scaled_residuals(&pose, residuals);
-        let bound = POLISH_RADIUS * POLISH_RADIUS;
-        let idx = &mut self.scratch.polish_idx;
-        idx.clear();
-        idx.extend((0..residuals.len()).filter(|&i| residuals[i] <= bound));
-        if idx.len() < REFIT_MIN_INLIERS {
-            self.refinement = Refinement::InsufficientInliers;
-            return;
-        }
-        let Some(polished) = problem.refine(&pose, idx, Loss::Huber, 1.0, POLISH_MAX_ITERATIONS)
-        else {
-            log::debug!("RANSAC final LM polish failed; keeping the best pose");
-            self.refinement = Refinement::Failed;
+        let Some(polished) = self.polish.polish(stage.problem, &pose) else {
+            // The polish declines below `min_fit` (REFIT_MIN_INLIERS) selected.
+            self.refinement = if self.polish.selected() < REFIT_MIN_INLIERS {
+                Refinement::InsufficientInliers
+            } else {
+                log::debug!("RANSAC final LM polish failed; keeping the best pose");
+                Refinement::Failed
+            };
             return;
         };
-        let score = stage.score_derived(&polished);
-        if score.support >= self.min_support.max(REFIT_MIN_INLIERS) {
-            stage.best.install(&polished, score, &mut stage.ws.mask);
-            stage.improved = true;
+        if stage.install_refit(&polished, self.min_support.max(REFIT_MIN_INLIERS)) {
             self.refinement = Refinement::Polished;
         } else {
             log::debug!("RANSAC final LM polish lost support; keeping the best pose");
@@ -2678,6 +2674,7 @@ mod tests {
             best_updated_this_draw: false,
             refinement: Refinement::Skipped,
             scratch: RefitScratch::default(),
+            polish: pnp_polish(),
         };
         let mut stage = StageContext {
             problem: &problem,
@@ -2790,6 +2787,7 @@ mod tests {
             best_updated_this_draw: false,
             refinement: Refinement::Skipped,
             scratch: RefitScratch::default(),
+            polish: pnp_polish(),
         };
         let mut stage = StageContext {
             problem: &problem,
@@ -2888,6 +2886,7 @@ mod tests {
             best_updated_this_draw: false,
             refinement: Refinement::Skipped,
             scratch: RefitScratch::default(),
+            polish: pnp_polish(),
         };
         let mut stage = StageContext {
             problem: &problem,
@@ -3174,6 +3173,7 @@ mod tests {
             best_updated_this_draw: false,
             refinement: Refinement::Skipped,
             scratch: RefitScratch::default(),
+            polish: pnp_polish(),
         };
         <PnpSchedule as Schedule<PnpProblem<'_>, ReprojectionScorer, Draws, rand::rngs::StdRng>>::on_raw_accept(
             &mut schedule,
@@ -3223,10 +3223,7 @@ mod tests {
             sprt: None,
         };
         let res = solve_pnp_ransac(&world, &image, &k, None, PnPMethod::EPnPDefault, &params)?;
-        assert!(matches!(
-            res.refinement,
-            Refinement::Applied(_) | Refinement::Polished
-        ));
+        assert!(matches!(res.refinement, Refinement::Polished));
 
         let base = PnPMethod::EPnPDefault;
         let problem = pnp_problem(&world, &image, &k, &base);
