@@ -1183,8 +1183,9 @@ const REDUCED_PIVOT_TOL: f64 = 1e-12;
 /// as the fallback. `None` sends the caller there: non-finite data or an
 /// overflowing scale; an isolated interval above [`STURM_MAX_DEPTH`] whose
 /// ends have the same sign (a near-double root that the truncated Sturm
-/// sequence counted once, which bisection cannot locate); or more pending
-/// intervals than [`STURM_STACK`]. On 3000 synthetic samples the result
+/// sequence counted once, which bisection cannot locate) or whose excluded
+/// lower end is itself an exact root; or more pending intervals than
+/// [`STURM_STACK`]. On 3000 synthetic samples the result
 /// matches the QR iteration's real roots to 1e-6 relative in all but two.
 fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
     if mz.iter().flatten().any(|v| !v.is_finite()) {
@@ -1307,8 +1308,11 @@ fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
     // `None` sends the caller to QR.
     let refine = |mut lo: f64, mut hi: f64, located: bool| -> Option<f64> {
         let (mut flo, fhi) = (eval(&q, 10, lo), eval(&q, 10, hi));
+        // Sturm counts cover (lo, hi]: a root exactly at `lo` belongs to the
+        // interval on its left, and the counted one lies inside. Only at the
+        // depth limit is the bracket narrow enough for `lo` to stand for it.
         if flo == 0.0 {
-            return Some(lo);
+            return located.then_some(lo);
         }
         if fhi == 0.0 {
             return Some(hi);
@@ -2259,6 +2263,26 @@ mod tests {
         // Pivot ≈ 1e-18 of the diagonal: an absolute 1e-300 floor would
         // solve it; the relative one hands it to the 9×9 back-substitution.
         assert!(back_substitute_reduced(&reduced_system(Some(1e-9)), 0.0).is_none());
+    }
+
+    #[test]
+    fn sturm_does_not_return_an_excluded_endpoint_root() {
+        // The first bisection point is z = 0. With an exact root there, the
+        // right interval (0, 2] still holds the root at 1; returning its
+        // lower end would report 0 twice and lose 1.
+        let d = [-9.0, -8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, 0.0, 1.0];
+        let mut m = [[0.0f64; 10]; 10];
+        for (i, row) in m.iter_mut().enumerate() {
+            row[i] = d[i];
+        }
+        if let Some((roots, n)) = real_roots_sturm(&m) {
+            let mut got = roots[..n].to_vec();
+            got.sort_by(f64::total_cmp);
+            assert_eq!(n, 10, "{got:?}");
+            for (g, e) in got.iter().zip(&d) {
+                assert!((g - e).abs() <= 1e-9 * e.abs().max(1.0), "{got:?}");
+            }
+        }
     }
 
     #[test]

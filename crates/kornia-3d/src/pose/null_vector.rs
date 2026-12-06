@@ -62,15 +62,22 @@ const INVERSE_ITERATIONS: usize = 3;
 /// The Rayleigh-quotient iterations stop early once the residual is this
 /// fraction of [`RESIDUAL_TOL`].
 const EARLY_STOP_FRACTION: f64 = 0.01;
+/// Largest accepted angle (radians) between the result and the smallest
+/// eigenvalue's eigenvector, bounded by Davis–Kahan as the residual over the
+/// gap to the second-smallest eigenvalue.
+const ANGLE_TOL: f64 = 1e-6;
 
 /// Unit eigenvector of the smallest eigenvalue of the symmetric positive
 /// semidefinite `m`, by Rayleigh-quotient iteration.
 ///
-/// The result is verified: its eigen-residual is at most `1e-12 · trace(m)`,
-/// and `m − (λ − ε) I` is positive definite, so no eigenvalue lies below its
-/// own. With `min_gap`, the second-smallest eigenvalue (that of `m` with the
-/// result deflated) must also exceed `min_gap · trace(m)`, for callers whose
-/// degeneracy test reads it.
+/// The result is verified: its eigen-residual `r` is at most
+/// `1e-12 · trace(m)`; `m − (λ − ε) I` is positive definite, so no eigenvalue
+/// lies below its own; and the second-smallest eigenvalue (that of `m` with
+/// the result deflated) exceeds `λ + r / 1e-6`, so by Davis–Kahan the result
+/// is within 1e-6 rad of the true eigenvector even when the two smallest
+/// eigenvalues are close (a clustered spectrum falls back). With `min_gap`,
+/// the second-smallest eigenvalue must also exceed `min_gap · trace(m)`, for
+/// callers whose degeneracy test reads it.
 ///
 /// Returns `None` when `m` has a non-finite entry or a non-positive trace,
 /// or when a check fails; callers then use a full eigendecomposition. The
@@ -114,13 +121,13 @@ pub(super) fn smallest_eigenvector_9(m: &[[f64; 9]; 9], min_gap: Option<f64>) ->
     if !positive_definite(&m, ORDER_MARGIN * tr - lambda) {
         return None;
     }
-    if let Some(gap) = min_gap {
-        // `m + tr x xᵀ` moves the smallest eigenvalue above the others, so
-        // its smallest eigenvalue is m's second.
-        let deflated = m + x * x.transpose() * tr;
-        if !positive_definite(&deflated, -gap * tr) {
-            return None;
-        }
+    // `m + tr x xᵀ` moves the smallest eigenvalue above the others, so its
+    // smallest eigenvalue is m's second; it must clear the Davis–Kahan floor
+    // (and the caller's gap).
+    let floor = (lambda + res / ANGLE_TOL).max(min_gap.map_or(0.0, |gap| gap * tr));
+    let deflated = m + x * x.transpose() * tr;
+    if !positive_definite(&deflated, -floor) {
+        return None;
     }
     let k = x.iamax();
     if x[k] < 0.0 {
@@ -190,6 +197,22 @@ mod tests {
         // Seven exact rows leave two null directions.
         let m = design(7, 3, 0.0);
         assert!(smallest_eigenvector_9(&m, Some(1e6 * 64.0 * f64::EPSILON)).is_none());
+    }
+
+    #[test]
+    fn declines_or_resolves_a_clustered_spectrum() {
+        // The two smallest eigenvalues 1e-14 apart (relative to the trace):
+        // the residual and order checks alone accept a mixture of their
+        // eigenvectors, so the gap check must decline it (or the result must
+        // be the true null direction).
+        let mut m = [[0.0f64; 9]; 9];
+        m[1][1] = 1e-14;
+        for (i, row) in m.iter_mut().enumerate().skip(2) {
+            row[i] = 1.0;
+        }
+        if let Some(x) = smallest_eigenvector_9(&m, None) {
+            assert!(x[0].abs() >= (1e-6f64).cos(), "{x:?}");
+        }
     }
 
     #[test]

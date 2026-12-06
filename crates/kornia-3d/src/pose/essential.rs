@@ -95,12 +95,23 @@ const JACOBI_MAX_SWEEPS: usize = 30;
 /// The left vectors of zero singular values are completed orthonormally
 /// (cross product).
 ///
+/// The input is scaled by its largest entry first, so the result does not
+/// depend on the scale of `m` (from subnormal to near `f64::MAX`).
+///
 /// Returns `None` if `m` has a non-finite entry or is zero.
 pub(crate) fn svd3_robust(m: &Mat3F64) -> Option<(Mat3F64, Vec3F64, Mat3F64)> {
     let mut a = m.to_cols_array();
     if !a.iter().all(|x| x.is_finite()) {
         return None;
     }
+    // Work on `m / max|mᵢⱼ|` so the column products neither overflow nor
+    // underflow whatever the scale of `m`; the singular values are scaled
+    // back at the end.
+    let scale = a.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    a.iter_mut().for_each(|x| *x /= scale);
     let mut v = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
     for _ in 0..JACOBI_MAX_SWEEPS {
         let mut rotated = false;
@@ -175,7 +186,7 @@ pub(crate) fn svd3_robust(m: &Mat3F64) -> Option<(Mat3F64, Vec3F64, Mat3F64)> {
         .iter()
         .chain(vm.to_cols_array().iter())
         .all(|x| x.is_finite());
-    finite.then_some((u, s, vm))
+    finite.then_some((u, s * scale, vm))
 }
 
 /// Below this fraction of the largest singular value the second left vector
@@ -484,5 +495,38 @@ mod tests {
             assert!(s.x >= s.y && s.y >= s.z, "case {case}: order");
         }
         assert!(svd3_robust(&Mat3F64::ZERO).is_none());
+    }
+
+    /// Scaling the input scales the singular values and nothing else, from
+    /// near the smallest normal `f64` to near the largest (unscaled column
+    /// products overflow above about 1e77 and underflow below 1e-154).
+    #[test]
+    fn svd3_robust_does_not_depend_on_scale() {
+        let r = crate::pose::lm_pose::so3_exp(Vec3F64::new(0.3, -0.2, 0.5));
+        let e = crate::pose::lm_pose::hat(Vec3F64::new(0.6, 0.0, 0.8)) * r;
+        let general = Mat3F64::from_cols_array(&[0.4, -0.3, 0.2, 0.1, 0.5, -0.6, -0.2, 0.7, 0.3]);
+        let max_abs = |a: Mat3F64| {
+            a.to_cols_array()
+                .iter()
+                .fold(0.0f64, |acc, x| acc.max(x.abs()))
+        };
+        for m in [e, general] {
+            let (_, s1, _) = svd3_robust(&m).expect("unit scale");
+            for k in [1e-300, 1e-200, 1e-100, 1e80, 1e100, 1e200, 1e300] {
+                let mk = m * k;
+                let (u, s, v) = svd3_robust(&mk).unwrap_or_else(|| panic!("scale {k:e}"));
+                let rec = u * Mat3F64::from_diagonal(s) * v.transpose();
+                assert!(
+                    max_abs(rec - mk) <= 1e-12 * s.x,
+                    "scale {k:e}: reconstruction"
+                );
+                for (a, b) in [s.x / k, s.y / k, s.z / k].iter().zip([s1.x, s1.y, s1.z]) {
+                    assert!(
+                        (a - b).abs() <= 1e-12 * s1.x,
+                        "scale {k:e}: {s:?} vs {s1:?}"
+                    );
+                }
+            }
+        }
     }
 }
