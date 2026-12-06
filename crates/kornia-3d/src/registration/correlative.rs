@@ -30,8 +30,8 @@ pub enum CorrelativeError {
     /// The guess does not lie on a cell centre of the grid.
     #[error("the guess must lie on a cell centre: anchor the grid on it")]
     OffLattice,
-    /// A grid point or the anchor lies more than [`MAX_COORD_CELLS`] cells
-    /// from the origin, where cell arithmetic loses precision.
+    /// A grid point, the anchor, the guess or a scan point lies more than
+    /// [`MAX_COORD_CELLS`] cells away, where cell arithmetic is not exact.
     #[error("a coordinate is more than {MAX_COORD_CELLS} cells from the origin")]
     TooFar,
     /// The scan has no points.
@@ -46,10 +46,10 @@ pub const MAX_COORD_CELLS: f64 = (1u64 << 40) as f64;
 /// Most candidate poses in the coarse search (4 Mi, 128 MiB).
 const MAX_CANDIDATES: f64 = (1u64 << 22) as f64;
 
-/// A rounded cell offset, clamped so sums of three cannot overflow `i64`;
-/// a clamped offset is far off any grid.
+/// A rounded cell offset. Callers bound inputs by [`MAX_COORD_CELLS`], so
+/// sums of a few offsets cannot overflow `i64`.
 fn cell(v: f64) -> i64 {
-    v.round().clamp(-MAX_COORD_CELLS, MAX_COORD_CELLS) as i64
+    v.round() as i64
 }
 
 /// Most cells a [`LikelihoodGrid2d`] may hold (256 Mi, 256 MiB): a far outlier
@@ -611,6 +611,13 @@ pub fn correlative_match(
         return Err(CorrelativeError::EmptyScan);
     }
     let res = grid.resolution;
+    let far = |v: f64| v.abs() / res > MAX_COORD_CELLS;
+    if far(center[0] - grid.origin[0])
+        || far(center[1] - grid.origin[1])
+        || scan.iter().any(|q| far(q[0].hypot(q[1])))
+    {
+        return Err(CorrelativeError::TooFar);
+    }
     // Candidates are scored at cells and reported as offsets from the guess:
     // the two agree only on a cell centre.
     for (c, o) in center.iter().zip(grid.origin) {
@@ -1097,11 +1104,19 @@ mod tests {
             correlative_match(&grid, &[], &id, &d).err(),
             Some(CorrelativeError::EmptyScan)
         );
-        // A far but finite point scores off the grid instead of overflowing.
+        // A far but finite point or guess is refused, not scored.
         let mut far = scan.clone();
         far[3] = [1e20, 0.0];
-        let a = correlative_match(&grid, &far, &id, &d).unwrap();
-        assert!(a.response.is_finite());
+        assert_eq!(
+            correlative_match(&grid, &far, &id, &d).err(),
+            Some(CorrelativeError::TooFar)
+        );
+        let at = grid.snap([1e15, 0.0]);
+        let at = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(at[0], at[1], 0.0));
+        assert_eq!(
+            correlative_match(&grid, &scan, &at, &d).err(),
+            Some(CorrelativeError::TooFar)
+        );
         // A grid point past MAX_COORD_CELLS is refused, leaving the grid as is.
         let mut g = grid.clone();
         assert_eq!(

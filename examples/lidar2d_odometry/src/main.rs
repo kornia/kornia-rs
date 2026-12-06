@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::error::Error;
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use argh::FromArgs;
@@ -20,10 +21,10 @@ use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
 struct Args {
     /// CARMEN log with FLASER lines (180° scans)
     #[argh(option)]
-    log: std::path::PathBuf,
+    log: PathBuf,
     /// output poses, one `ts x y yaw` line per scan
     #[argh(option)]
-    out: std::path::PathBuf,
+    out: PathBuf,
     /// ranges at or beyond this are dropped, metres (Karto's range threshold)
     #[argh(option, default = "40.0")]
     max_range: f64,
@@ -64,7 +65,7 @@ struct Args {
     sigma: f64,
     /// relations file (Kümmerle et al. 2009) to score the trajectory against
     #[argh(option)]
-    relations: Option<std::path::PathBuf>,
+    relations: Option<PathBuf>,
 }
 
 struct Frame {
@@ -396,14 +397,7 @@ fn inv3(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let a: Args = argh::from_env();
-    // Writing over an input would destroy it.
-    if let Ok(out) = std::fs::canonicalize(&a.out) {
-        for input in std::iter::once(&a.log).chain(&a.relations) {
-            if std::fs::canonicalize(input)? == out {
-                return Err(format!("--out {} is an input", a.out.display()).into());
-            }
-        }
-    }
+    check_out(&a.out, std::iter::once(&a.log).chain(&a.relations))?;
     let reader = std::io::BufReader::new(std::fs::File::open(&a.log)?);
     let mut frames: Vec<Frame> = Vec::new();
     for line in reader.lines() {
@@ -532,16 +526,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         (last_pose, last_odom) = (pose, odom);
         traj.push((f.ts, [pose.t.x, pose.t.y, yaw(&pose)]));
     }
-    // Write beside the target, then replace it: a failed run keeps the old file.
-    let mut tmp = a.out.clone().into_os_string();
-    tmp.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp);
-    let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-    for (ts, p) in &traj {
-        writeln!(out, "{ts:.6} {:.9} {:.9} {:.9}", p[0], p[1], p[2])?;
-    }
-    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    std::fs::rename(&tmp, &a.out)?;
+    // Score first: a failed run, scoring included, keeps the old output.
+    let scored = match &a.relations {
+        Some(rel) => {
+            let mut sorted = traj.clone();
+            sorted.sort_by(|x, y| x.0.total_cmp(&y.0));
+            Some(score(rel, &sorted)?)
+        }
+        None => None,
+    };
+    write_trajectory(&a.out, &traj)?;
     let total: f64 = ms.iter().sum::<f64>() + skipped_ms;
     ms.sort_by(f64::total_cmp);
     println!(
@@ -552,10 +546,115 @@ fn main() -> Result<(), Box<dyn Error>> {
         total / ms.len().max(1) as f64,
         ms.get(ms.len() / 2).copied().unwrap_or(f64::NAN)
     );
-    if let Some(rel) = &a.relations {
-        traj.sort_by(|x, y| x.0.total_cmp(&y.0));
-        let (et, er, n) = score(rel, &traj)?;
+    if let Some((et, er, n)) = scored {
         println!("relations {n}: translation {et:.3} m, rotation {er:.2} deg");
     }
     Ok(())
+}
+
+/// Refuses an output path that names one of `inputs`: writing would destroy it.
+fn check_out<'p>(
+    out: &Path,
+    inputs: impl IntoIterator<Item = &'p PathBuf>,
+) -> Result<(), Box<dyn Error>> {
+    if let Ok(out_c) = std::fs::canonicalize(out) {
+        for input in inputs {
+            if std::fs::canonicalize(input)? == out_c {
+                return Err(format!("--out {} is an input", out.display()).into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes `timestamp x y yaw` rows to a new, uniquely named file beside
+/// `out`, then renames it over `out`: a failed write keeps the old file.
+fn write_trajectory(out: &Path, traj: &[(f64, [f64; 3])]) -> Result<(), Box<dyn Error>> {
+    let name = out.file_name().ok_or("--out has no file name")?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = out.with_file_name(tmp_name);
+    // create_new: never truncate an existing file or follow a symlink.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let written = (|| -> Result<(), Box<dyn Error>> {
+        let mut w = std::io::BufWriter::new(file);
+        for (ts, p) in traj {
+            writeln!(w, "{ts:.6} {:.9} {:.9} {:.9}", p[0], p[1], p[2])?;
+        }
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        std::fs::rename(&tmp, out)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lidar2d_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn parse_reads_a_flaser_line() {
+        let f = parse(
+            "FLASER 3 1.0 2.0 100.0 0 0 0 0.5 0.25 0.1 12.5 host 0",
+            80.0,
+        )
+        .unwrap();
+        assert_eq!(f.beams, 3);
+        assert_eq!(f.pts.len(), 2); // 100 m is past max_range
+        assert_eq!(f.odom, [0.5, 0.25, 0.1]);
+        assert_eq!(f.ts, 12.5);
+    }
+
+    #[test]
+    fn parse_rejects_bad_lines() {
+        // Too few ranges: stops at the first missing token.
+        assert!(parse("FLASER 1000000000000 1.0 2.0", 80.0).is_none());
+        assert!(parse("FLASER 3 1.0 x 3.0 0 0 0 0 0 0 1.0", 80.0).is_none());
+        assert!(parse("FLASER 2 1.0 2.0 0 0 0 NaN 0 0 1.0", 80.0).is_none());
+        assert!(parse("FLASER 2 1.0 2.0 0 0 0 0 0 0 inf", 80.0).is_none());
+        assert!(parse("ODOM 0 0 0", 80.0).is_none());
+    }
+
+    #[test]
+    fn score_errors_without_matches_and_is_zero_on_truth() {
+        let d = dir("score");
+        let rel = d.join("r.relations");
+        let poses = [(1.0, [0.0, 0.0, 0.0]), (2.0, [1.0, 0.0, 0.5])];
+        std::fs::write(&rel, "1.0 2.0 1.0 0.0 0 0 0 0.5\n").unwrap();
+        let (et, er, n) = score(&rel, &poses).unwrap();
+        assert_eq!(n, 1);
+        assert!(et < 1e-12 && er < 1e-9);
+        std::fs::write(&rel, "5.0 6.0 1.0 0.0 0 0 0 0.5\n").unwrap();
+        assert!(score(&rel, &poses).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn output_never_replaces_an_input() {
+        let d = dir("out");
+        let log = d.join("a.clf");
+        std::fs::write(&log, "log").unwrap();
+        assert!(check_out(&log, [&log]).is_err());
+        assert!(check_out(&d.join("new.txt"), [&log]).is_ok());
+        let out = d.join("t.txt");
+        write_trajectory(&out, &[(1.0, [0.0, 0.0, 0.0])]).unwrap();
+        assert!(std::fs::read_to_string(&out)
+            .unwrap()
+            .starts_with("1.000000 "));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2); // no temp left
+        std::fs::remove_dir_all(d).unwrap();
+    }
 }
