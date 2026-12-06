@@ -226,8 +226,14 @@ pub fn median_blur(
 
 /// Bilateral filter — byte-for-byte with
 /// `cv2.bilateralFilter(src, d, sigma_color, sigma_space)` for u8
-/// single-channel images (VPI's bilateral uses a different formula and is
-/// NOT byte-comparable).
+/// single-channel images when OpenCV runs without Intel IPP, apart from rare
+/// isolated pixels (VPI's bilateral uses a different formula
+/// and is NOT byte-comparable). OpenCV's x86_64 wheels enable IPP by
+/// default, and with it, for radius <= 2 (`0 < d <= 5`, or a small
+/// `sigma_space` when `d <= 0`), OpenCV's output is 1 lower than kornia's on
+/// many pixels, often about half, depending on the image and `sigma_color`
+/// (larger radii: a few isolated pixels);
+/// `cv2.ipp.setUseIPP(False)` restores parity.
 ///
 /// Residency-dispatched: a u8 single-channel device `Image` runs the CUDA
 /// kernel (byte-identical to the CPU path); a numpy u8 array of shape

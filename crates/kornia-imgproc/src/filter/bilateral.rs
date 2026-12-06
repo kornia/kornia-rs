@@ -1,5 +1,8 @@
 //! Bilateral filter — byte-for-byte with `cv2.bilateralFilter` for u8
-//! single-channel images.
+//! single-channel images when OpenCV runs without Intel IPP, apart from rare
+//! isolated pixels. With IPP (the default in OpenCV's x86_64
+//! wheels), OpenCV's output differs by 1, mostly at `radius <= 2` (see
+//! below).
 //!
 //! OpenCV's exact pipeline is mirrored end to end:
 //!
@@ -23,6 +26,37 @@
 //! vs cv2 on random inputs) — byte parity against cv2 and VPI
 //! simultaneously is impossible; cv2 is the reference here, matching the
 //! rest of the library.
+//!
+//! The `d = 5` tap order ([`BilateralTables::simd_order`]) was calibrated on
+//! OpenCV's aarch64 (NEON) build. It applies inside the SIMD region, which
+//! ends at the last 16-pixel block boundary (`simd_region_end`), as OpenCV's
+//! NEON loop does. Measured with opencv-python-headless 5.1.0:
+//!
+//! * on aarch64 (carotene and KleidiCV HAL, no IPP), byte-identical in every
+//!   configuration measured: noise, ramps, blurred noise and checkerboards,
+//!   64×15 to 1920×1080, `d` = 3, 5, 7, 9 and `d = 0`;
+//!
+//! and on x86_64:
+//!
+//! * with Intel IPP (enabled by default in the x86_64 wheels), every
+//!   `radius <= 2` (`0 < d <= 5`, or `d <= 0` with
+//!   `round(1.5·sigma_space) <= 2`): OpenCV's output is 1 lower than this
+//!   pipeline's (bar rare isolated pixels) on many pixels, often about half.
+//!   How many depends on the image content, its size and `sigma_color`:
+//!   from none (flat or two-level regions, images narrower than 16 pixels)
+//!   to most of the pixels on some smooth ramps. Larger radii differ by 1 on
+//!   a few isolated pixels;
+//! * with `cv2.ipp.setUseIPP(False)`, every radius matches byte for byte,
+//!   except rare isolated pixels. OpenCV's AVX2 loop ends its SIMD region at
+//!   a 32-pixel boundary, so when `width % 32 >= 16` the 16 columns from
+//!   `32 * (width / 32)` run in the SIMD tap order here but in the scalar
+//!   order in OpenCV. Every `radius = 2` difference measured sits in those
+//!   columns.
+//!
+//! kornia-rs's own output does not depend on the platform (the NEON row
+//! kernel reproduces the scalar loop).
+//!
+//! [`BilateralTables::simd_order`]: crate::filter::bilateral::BilateralTables::simd_order
 
 use crate::clahe::reflect_101;
 use crate::parallel::prelude::*;
@@ -184,8 +218,10 @@ pub fn build_tables(d: i32, sigma_color: f64, sigma_space: f64) -> BilateralTabl
 
 /// Bilateral filter for 8-bit single-channel images — byte-for-byte with
 /// `cv2.bilateralFilter(src, d, sigma_color, sigma_space)` (default
-/// reflect_101 border). `sigma <= 1e-6` copies the input through,
-/// mirroring cv2. Device pairs run the CUDA kernel with the same
+/// reflect_101 border) when OpenCV runs without Intel IPP, apart from rare
+/// isolated pixels; with IPP, OpenCV's output differs by 1, mostly at
+/// `radius <= 2` (see the module docs). `sigma <= 1e-6` copies the input
+/// through, mirroring cv2. Device pairs run the CUDA kernel with the same
 /// host-built tables — byte-identical to the CPU path.
 pub fn bilateral_filter(
     src: &Image<u8, 1>,

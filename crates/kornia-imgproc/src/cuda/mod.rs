@@ -38,7 +38,8 @@ pub mod color;
 /// Native CUDA SIFT scale-space, detector, descriptor and matcher.
 pub mod sift;
 
-/// Bilateral-filter kernel (byte-exact vs the CPU path and cv2).
+/// Bilateral-filter kernel (byte-exact vs the CPU path; see
+/// `filter::bilateral` for cv2 parity).
 pub mod bilateral;
 
 /// Canny edge-detection kernels (byte-exact vs the CPU path and cv2).
@@ -48,7 +49,8 @@ pub mod canny;
 /// union-find and cv2's SAUF numbering).
 pub mod ccl;
 
-/// CLAHE LUT-build + blend kernels (byte-exact vs the CPU path and cv2).
+/// CLAHE LUT-build + blend kernels (byte-exact vs the CPU path; see
+/// `clahe` for cv2 parity).
 pub mod clahe;
 pub mod histogram;
 

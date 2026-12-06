@@ -1,5 +1,6 @@
 """Device (CUDA) paths of median_blur / bilateral_filter: byte-identical to
-the CPU paths (which are byte-for-byte with cv2). Skipped without a GPU."""
+the CPU paths (which are byte-for-byte with cv2; for bilateral, with cv2
+without Intel IPP). Skipped without a GPU."""
 
 import numpy as np
 import pytest

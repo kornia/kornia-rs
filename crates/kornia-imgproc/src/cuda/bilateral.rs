@@ -5,8 +5,9 @@
 //! row-major circular taps) and mirrors the accumulation loop textually:
 //! `w = space_w[k] · color_w[|val − val0|]`, `wsum += w`,
 //! `sum = fmaf(val, w, sum)`, output `rintf(sum / wsum)` (IEEE division —
-//! NVRTC's default `prec-div=true`). Byte parity with the CPU (and hence
-//! with `cv2.bilateralFilter`) by construction.
+//! NVRTC's default `prec-div=true`). Byte parity with the CPU by
+//! construction; for parity with `cv2.bilateralFilter`, see
+//! `filter/bilateral.rs`.
 
 use std::sync::{Arc, OnceLock};
 
