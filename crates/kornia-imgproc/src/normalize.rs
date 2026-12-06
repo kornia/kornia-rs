@@ -166,6 +166,10 @@ where
 /// * `min` - The target minimum value applied to every channel.
 /// * `max` - The target maximum value applied to every channel.
 ///
+/// # Returns
+///
+/// Returns `Ok(())` after writing the normalized values to `dst`.
+///
 /// # Errors
 ///
 /// Returns [`ImageError::InvalidImageSize`] if the source and destination
@@ -180,21 +184,26 @@ where
 /// use kornia_image::{Image, ImageSize};
 /// use kornia_imgproc::normalize::normalize_min_max;
 ///
-/// let image_data = vec![2.0f32, 3.0, 4.0, 5.0, 6.0, 7.0];
-/// let image = Image::<f32, 1>::new(
+/// let image_data = vec![0.0f32, 1.0, 0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0];
+/// let image = Image::<f32, 3>::new(
 ///     ImageSize {
-///         width: 3,
+///         width: 2,
 ///         height: 2,
 ///     },
 ///     image_data,
 /// )
 /// .unwrap();
 ///
-/// let mut image_normalized = Image::<f32, 1>::from_size_val(image.size(), 0.0).unwrap();
+/// let mut image_normalized = Image::<f32, 3>::from_size_val(image.size(), 0.0).unwrap();
 ///
 /// normalize_min_max(&image, &mut image_normalized, -1.0, 1.0).unwrap();
 ///
-/// let expected = [-1.0f32, -0.6, -0.2, 0.2, 0.6, 1.0];
+/// let expected = [
+///     -1.0f32, -0.33333334, -1.0,
+///     -0.33333334, 0.33333334, 1.0,
+///     -1.0, -0.33333334, -1.0,
+///     -0.33333334, 0.33333334, 1.0,
+/// ];
 ///
 /// assert_eq!(image_normalized.as_slice().len(), expected.len());
 ///
