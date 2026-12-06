@@ -329,7 +329,7 @@ def test_two_view_defaults_are_the_rust_defaults():
         assert pose.model_type == "homography"
         np.testing.assert_array_equal(pose.model, h_refit)
     assert repr(K.k3d.Fundamental8ptSolver()) == (
-        "Fundamental8ptSolver(max_iterations=2000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
+        "Fundamental8ptSolver(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
     )
 
 
@@ -341,7 +341,7 @@ def test_two_view_signatures_show_the_defaults():
         return {n: p.default for n, p in inspect.signature(f).parameters.items()
                 if p.default is not inspect.Parameter.empty}
 
-    solver = {"max_iterations": 2000, "threshold": 0.5, "min_inliers": 15, "seed": 0, "refit": True}
+    solver = {"max_iterations": 1000, "threshold": 0.5, "min_inliers": 15, "seed": 0, "refit": True}
     assert defaults(K.k3d.Fundamental7ptSolver) == solver
     assert defaults(K.k3d.Fundamental8ptSolver) == solver
     assert defaults(K.k3d.EssentialNister5ptSolver) == solver
@@ -351,7 +351,7 @@ def test_two_view_signatures_show_the_defaults():
         "homography_inlier_ratio": 0.8, "min_parallax_deg": 1.0, "seed": 0,
     }
     assert defaults(K.k3d.two_view_estimate) == {
-        "k2": None, "ransac_threshold": 0.5, "homography_threshold": 1.0, "max_iterations": 2000,
+        "k2": None, "ransac_threshold": 0.5, "homography_threshold": 1.0, "max_iterations": 1000,
         "min_inliers_f": 15,
         "min_inliers_h": 15, "homography_inlier_ratio": 0.8, "min_parallax_deg": 1.0,
         "seed": 0, "solver": "fundamental_7pt", "refine": "lm",

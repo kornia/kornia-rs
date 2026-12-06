@@ -206,7 +206,7 @@ fn score_sampson_pruned(
 ///   (inclusive).
 /// - **Ranking:** more inliers wins, then the lower sum of inlier distances.
 /// - **Stopping:** after `max_iterations` draws, or once the adaptive bound
-///   for sampling without replacement reaches `confidence` (default 0.9999).
+///   for sampling without replacement reaches `confidence` (default 0.999999).
 ///   A draw whose sample yields no consistent root still counts. Full support
 ///   stops after the current draw.
 /// - **Minimum support:** the returned model must have `min_inliers`
@@ -312,7 +312,7 @@ pub fn ransac_fundamental_with_rng<R: Rng>(
 ///   (inclusive).
 /// - **Ranking:** more inliers wins, then the lower sum of inlier distances.
 /// - **Stopping:** after `max_iterations` draws, or once the adaptive bound
-///   for sampling without replacement reaches `confidence` (default 0.9999).
+///   for sampling without replacement reaches `confidence` (default 0.999999).
 ///   A draw whose sample is degenerate still counts. Full support
 ///   stops after the current draw.
 /// - **Minimum support:** the returned model must have `min_inliers`
@@ -617,7 +617,7 @@ where
 ///   `d ≤ threshold²` (inclusive).
 /// - **Ranking:** more inliers wins, then the lower sum of inlier distances.
 /// - **Stopping:** after `max_iterations` draws, or once the adaptive bound
-///   for sampling without replacement reaches `confidence` (default 0.9999).
+///   for sampling without replacement reaches `confidence` (default 0.999999).
 ///   Full support stops after the current draw.
 /// - **Minimum support:** the returned model must have `min_inliers` inliers.
 ///   A best model with fewer does not tighten the adaptive cap.

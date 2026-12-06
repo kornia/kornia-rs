@@ -76,12 +76,12 @@ def find_fundamental(
     pts2: npt.NDArray[np.float64],
     method: int = 8,
     ransac_threshold: float = 0.5,
-    max_iterations: int = 2000,
+    max_iterations: int = 1000,
     min_inliers: int = 8,
     seed: Optional[int] = 0,
     *,
     solver: Literal["7point", "8point"] = "7point",
-    confidence: float = 0.9999,
+    confidence: float = 0.999999,
     refit: bool = True,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
 
@@ -92,10 +92,10 @@ def find_essential(
     k2: Optional[npt.NDArray[np.float64]] = None,
     *,
     ransac_threshold: float = 0.5,
-    max_iterations: int = 2000,
+    max_iterations: int = 1000,
     min_inliers: int = 5,
     seed: Optional[int] = 0,
-    confidence: float = 0.9999,
+    confidence: float = 0.999999,
     refit: bool = True,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
 
@@ -104,10 +104,10 @@ def find_essential_normalized(
     pts2: npt.NDArray[np.float64],
     *,
     ransac_threshold: float = 0.0005,
-    max_iterations: int = 2000,
+    max_iterations: int = 1000,
     min_inliers: int = 5,
     seed: Optional[int] = 0,
-    confidence: float = 0.9999,
+    confidence: float = 0.999999,
     refit: bool = True,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
 

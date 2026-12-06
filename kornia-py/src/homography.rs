@@ -133,7 +133,8 @@ pub fn find_homography_py(
 ///     ransac_threshold: inlier Sampson-distance threshold in pixels, inclusive
 ///         (RANSAC only; default 0.5, Rust `RansacParams::DEFAULT`, tuned for
 ///         LO-RANSAC).
-///     max_iterations: RANSAC iteration cap (default 2000).
+///     max_iterations: RANSAC iteration cap (default 1000, Rust
+///         `RansacParams::DEFAULT`).
 ///     min_inliers: minimum inliers required for a valid RANSAC fit (default 8
 ///         for OpenCV `findFundamentalMat` parity; Rust `RansacParams::DEFAULT`
 ///         uses 15). Set to 7 when passing exactly seven matches with
@@ -144,7 +145,8 @@ pub fn find_homography_py(
 ///         epipolar constraint are skipped) or `"8point"` for RANSAC;
 ///         `method=0` uses 8-point DLT.
 ///     confidence: target probability of an all-inlier minimal sample, finite
-///         and strictly in `(0, 1)` (RANSAC only; default 0.9999).
+///         and strictly in `(0, 1)` (RANSAC only; default 0.999999, Rust
+///         `RansacParams::DEFAULT`).
 ///     refit: LO-RANSAC: refine every new best minimal model that has more
 ///         inliers than any model refined before with least
 ///         squares on random samples of its inliers followed by annealed
@@ -168,7 +170,7 @@ pub fn find_homography_py(
 ///     ```
 #[pyfunction(name = "find_fundamental")]
 #[pyo3(
-    text_signature = "(pts1, pts2, method=8, ransac_threshold=0.5, max_iterations=2000, min_inliers=8, seed=0, *, solver='7point', confidence=0.9999, refit=True)"
+    text_signature = "(pts1, pts2, method=8, ransac_threshold=0.5, max_iterations=1000, min_inliers=8, seed=0, *, solver='7point', confidence=0.999999, refit=True)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -255,14 +257,16 @@ pub fn find_fundamental_py(
 ///     ransac_threshold: inlier Sampson-distance threshold in pixels, inclusive
 ///         (default 0.5, Rust `RansacParams::DEFAULT`, tuned for
 ///         LO-RANSAC).
-///     max_iterations: RANSAC iteration cap (default 2000).
+///     max_iterations: RANSAC iteration cap (default 1000, Rust
+///         `RansacParams::DEFAULT`).
 ///     min_inliers: minimum inliers required for a valid fit (default 5, the
 ///         minimal sample size for OpenCV parity; Rust `RansacParams::DEFAULT`
 ///         uses 15).
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier 5-point sample, finite
-///         and strictly in `(0, 1)` (default 0.9999).
+///         and strictly in `(0, 1)` (default 0.999999, Rust
+///         `RansacParams::DEFAULT`).
 ///     refit: LO-RANSAC: refine every new best minimal model that has more
 ///         inliers than any model refined before by robust
 ///         Levenberg–Marquardt in `(R, t)` on the Sampson error (Geman-McClure
@@ -278,7 +282,7 @@ pub fn find_fundamental_py(
 ///         or `ransac_threshold`, insufficient points, or RANSAC failure.
 #[pyfunction(name = "find_essential")]
 #[pyo3(
-    text_signature = "(pts1, pts2, k1, k2=None, *, ransac_threshold=0.5, max_iterations=2000, min_inliers=5, seed=0, confidence=0.9999, refit=True)"
+    text_signature = "(pts1, pts2, k1, k2=None, *, ransac_threshold=0.5, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -342,14 +346,16 @@ pub fn find_essential_py(
 ///     ransac_threshold: inlier Sampson-distance threshold in normalized image
 ///         units, inclusive (default `0.0005`, Rust
 ///         `RansacParams::DEFAULT_NORMALIZED`).
-///     max_iterations: RANSAC iteration cap (default 2000).
+///     max_iterations: RANSAC iteration cap (default 1000, Rust
+///         `RansacParams::DEFAULT`).
 ///     min_inliers: minimum inliers required for a valid fit (default 5, the
 ///         minimal sample size for OpenCV parity; Rust `RansacParams::DEFAULT`
 ///         uses 15).
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier 5-point sample, finite
-///         and strictly in `(0, 1)` (default 0.9999).
+///         and strictly in `(0, 1)` (default 0.999999, Rust
+///         `RansacParams::DEFAULT`).
 ///     refit: LO-RANSAC, as in `find_essential` (default `True`).
 ///
 /// Returns:
@@ -361,7 +367,7 @@ pub fn find_essential_py(
 ///         or `ransac_threshold`, insufficient points, or RANSAC failure.
 #[pyfunction(name = "find_essential_normalized")]
 #[pyo3(
-    text_signature = "(pts1, pts2, *, ransac_threshold=0.0005, max_iterations=2000, min_inliers=5, seed=0, confidence=0.9999, refit=True)"
+    text_signature = "(pts1, pts2, *, ransac_threshold=0.0005, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True)"
 )]
 #[pyo3(signature = (
     pts1,

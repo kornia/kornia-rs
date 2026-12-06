@@ -204,7 +204,7 @@ fn solver_repr(name: &str, ransac: &RansacParams) -> String {
 /// `Fundamental8ptSolver`.
 ///
 /// Args:
-///     max_iterations: RANSAC iteration cap. Default 2000.
+///     max_iterations: RANSAC iteration cap. Default 1000.
 ///     threshold: inlier Sampson threshold in pixels, inclusive. Default 0.5.
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
@@ -220,7 +220,7 @@ pub struct PyFundamental7ptSolver {
 impl PyFundamental7ptSolver {
     #[new]
     #[pyo3(
-        text_signature = "(max_iterations=2000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
+        text_signature = "(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
     )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
@@ -262,7 +262,7 @@ impl PyFundamental7ptSolver {
 /// of the SVD clip) while leaving `R` clean.
 ///
 /// Args:
-///     max_iterations: RANSAC iteration cap. Default 2000.
+///     max_iterations: RANSAC iteration cap. Default 1000.
 ///     threshold: inlier Sampson threshold in pixels, inclusive. Default 0.5.
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
@@ -278,7 +278,7 @@ pub struct PyFundamental8ptSolver {
 impl PyFundamental8ptSolver {
     #[new]
     #[pyo3(
-        text_signature = "(max_iterations=2000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
+        text_signature = "(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
     )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
@@ -320,7 +320,7 @@ impl PyFundamental8ptSolver {
 /// ~1.4 ms on this image pair (Jetson Orin), dominated by the polynomial solve.
 ///
 /// Args:
-///     max_iterations: RANSAC iteration cap. Default 2000.
+///     max_iterations: RANSAC iteration cap. Default 1000.
 ///     threshold: inlier Sampson threshold in pixels, inclusive. Default 0.5.
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
@@ -336,7 +336,7 @@ pub struct PyEssentialNister5ptSolver {
 impl PyEssentialNister5ptSolver {
     #[new]
     #[pyo3(
-        text_signature = "(max_iterations=2000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
+        text_signature = "(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
     )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
@@ -612,7 +612,7 @@ impl PyTwoViewEstimator {
 ///     k2: `(3, 3)` float64 intrinsics for view 2. If `None`, reuses `k1`.
 ///     ransac_threshold: epipolar-arm inlier threshold in pixels (Sampson
 ///                       distance). Default 0.5.
-///     max_iterations: RANSAC iteration cap. Default 2000.
+///     max_iterations: RANSAC iteration cap. Default 1000.
 ///     min_inliers_f / min_inliers_h: required inliers to accept each model.
 ///         Default 15 each. Both arms run LO-RANSAC, as in Rust.
 ///     homography_inlier_ratio: prefer H when
@@ -634,7 +634,7 @@ impl PyTwoViewEstimator {
 /// Raises ValueError on bad shapes, unknown `solver`/`refine` value, or RANSAC failure.
 #[pyfunction(name = "two_view_estimate")]
 #[pyo3(
-    text_signature = "(pts1, pts2, k1, k2=None, ransac_threshold=0.5, max_iterations=2000, min_inliers_f=15, min_inliers_h=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0, solver='fundamental_7pt', refine='lm', *, homography_threshold=1.0)"
+    text_signature = "(pts1, pts2, k1, k2=None, ransac_threshold=0.5, max_iterations=1000, min_inliers_f=15, min_inliers_h=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0, solver='fundamental_7pt', refine='lm', *, homography_threshold=1.0)"
 )]
 #[pyo3(signature = (
     pts1,
