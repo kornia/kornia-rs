@@ -39,7 +39,7 @@
 //! and on x86_64:
 //!
 //! * with Intel IPP (enabled by default in the x86_64 wheels), every
-//!   `radius <= 2` (`d <= 5`, or `d <= 0` with
+//!   `radius <= 2` (`0 < d <= 5`, or `d <= 0` with
 //!   `round(1.5·sigma_space) <= 2`): OpenCV's output is 1 lower than this
 //!   pipeline's (bar rare isolated pixels) on many pixels, often about half.
 //!   How many depends on the image content, its size and `sigma_color`:

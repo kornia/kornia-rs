@@ -229,7 +229,7 @@ pub fn median_blur(
 /// single-channel images when OpenCV runs without Intel IPP, apart from rare
 /// isolated pixels (VPI's bilateral uses a different formula
 /// and is NOT byte-comparable). OpenCV's x86_64 wheels enable IPP by
-/// default, and with it, for radius <= 2 (`d <= 5`, or a small
+/// default, and with it, for radius <= 2 (`0 < d <= 5`, or a small
 /// `sigma_space` when `d <= 0`), OpenCV's output is 1 lower than kornia's on
 /// many pixels, often about half, depending on the image and `sigma_color`
 /// (larger radii: a few isolated pixels);
