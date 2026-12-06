@@ -55,6 +55,9 @@ jobs:
           - name: Test Release AVX2 - kornia-algebra x86_64
             runner: ubuntu-latest
             command: rust-test-algebra-avx2
+          - name: Test Debug - x86_64, default features
+            runner: ubuntu-latest
+            command: cargo test
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
