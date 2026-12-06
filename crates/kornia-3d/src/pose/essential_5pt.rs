@@ -1345,7 +1345,9 @@ fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
             }
             u = next;
         }
-        Some(u)
+        // Neither stopping test met: the caller falls back to QR rather than
+        // take an unconverged root.
+        None
     };
     let mut roots = [0.0f64; 10];
     let mut n = 0;
@@ -2182,20 +2184,17 @@ mod tests {
     fn sturm_never_reports_a_far_root_for_a_double_one() {
         // A double (or near-double) root has no sign change in its interval;
         // the solver must decline (QR fallback) rather than return a
-        // bracket midpoint far from it.
+        // bracket midpoint far from it, and must not drop a root.
         for second in [0.5, 0.5 + 1e-7, 0.5 + 1e-5] {
             let d = [-3.0, -1.5, -0.7, 0.2, 0.5, second, 1.4, 2.2, 3.1, 4.0];
             let m = symmetric_with_eigenvalues(&d);
             if let Some((roots, n)) = real_roots_sturm(&m) {
-                for &z in &roots[..n] {
-                    let near = d
-                        .iter()
-                        .map(|e| (z - e).abs())
-                        .fold(f64::INFINITY, f64::min);
-                    assert!(
-                        near <= 1e-4,
-                        "second root {second}: {z} is {near} from any eigenvalue"
-                    );
+                // All ten roots, matched one to one (a dropped root fails).
+                let mut got = roots[..n].to_vec();
+                got.sort_by(f64::total_cmp);
+                assert_eq!(n, 10, "second root {second}: {got:?}");
+                for (z, e) in got.iter().zip(&d) {
+                    assert!((z - e).abs() <= 1e-4, "second root {second}: {got:?}");
                 }
             }
         }
@@ -2282,6 +2281,45 @@ mod tests {
             for (g, e) in got.iter().zip(&d) {
                 assert!((g - e).abs() <= 1e-9 * e.abs().max(1.0), "{got:?}");
             }
+        }
+    }
+
+    /// Five calibrated correspondences (from the #1661 bot review) whose
+    /// action matrix has a root near 2.8e5, which inflates the Sturm scale;
+    /// the refinement of the root near 1.9 then exhausted its iterations at
+    /// 10.14 and the solver returned an E off the essential manifold (cubic
+    /// residual 0.46). It must decline to QR instead.
+    #[test]
+    fn sturm_falls_back_on_an_unconverged_root() {
+        let x1 = [
+            Vec2F64::new(-0.20177827627893244, -0.13203506442705099),
+            Vec2F64::new(0.1344842372244636, 0.0006671087634703489),
+            Vec2F64::new(0.14411308713377685, 0.08996770744115289),
+            Vec2F64::new(-0.03401767206031296, -0.15516035328109218),
+            Vec2F64::new(-0.24365654958609406, -0.11248612991630418),
+        ];
+        let x2 = [
+            Vec2F64::new(-0.1174802474485535, -0.1373533158187138),
+            Vec2F64::new(0.17996833289034384, 0.047432144421711515),
+            Vec2F64::new(0.1830088493056311, 0.1357128913968143),
+            Vec2F64::new(0.06253082352703591, -0.15407805974112707),
+            Vec2F64::new(-0.1639796725753731, -0.12042482634422264),
+        ];
+        let mut out = Vec::new();
+        essential_5pt_into(&x1, &x2, &mut out);
+        assert!(!out.is_empty());
+        for e in &out {
+            // 2 E Eᵀ E − tr(E Eᵀ) E = 0, relative to ‖E‖³.
+            let eet = *e * e.transpose();
+            let tr = eet.x_axis.x + eet.y_axis.y + eet.z_axis.z;
+            let c = eet * *e * 2.0 - *e * tr;
+            let n = frobenius_norm33(&e.to_cols_array_2d());
+            let residual = c
+                .to_cols_array()
+                .iter()
+                .fold(0.0f64, |acc, v| acc.max(v.abs()))
+                / n.powi(3);
+            assert!(residual < 1e-4, "cubic residual {residual:e}");
         }
     }
 

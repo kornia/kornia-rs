@@ -181,8 +181,9 @@ pub enum Refinement {
     /// `RansacParams::refit` was `false`; final refinement did not run (when
     /// `lo_every == 0`, the pose is the best minimal-sample estimate).
     Skipped,
-    /// `RansacParams::refit` was `true`, but fewer than 4 correspondences lay
-    /// within the polish radius (e.g. 3-point AP3P), so the polish could not run.
+    /// `RansacParams::refit` was `true`, but the winner had fewer than 4
+    /// inliers, or fewer than 4 correspondences lay within the polish radius
+    /// (e.g. 3-point AP3P), so the polish could not run.
     InsufficientInliers,
     /// Not produced by [`solve_pnp_ransac`] since the final non-minimal refit
     /// was replaced by the Levenberg–Marquardt polish ([`Self::Polished`]);

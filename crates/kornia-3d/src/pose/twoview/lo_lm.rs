@@ -747,4 +747,120 @@ mod tests {
             assert!(max_sampson(&fit.fundamental(&back)) < 1e-8, "{loss:?}");
         }
     }
+
+    /// Pinned to PoseLib 2.0.5: `refine_fundamental` with `loss_type`
+    /// `CAUCHY`, `loss_scale` 1 px and tolerances 1e-16, from the perturbed
+    /// rank-two start below, on 40 correspondences with ±0.5 px noise plus 6
+    /// outliers in pixels (same LCG and scene). The values come from
+    /// `poselib_fundamental_cauchy_pin.py` (kornia-ai-docs `scratch/`);
+    /// PoseLib stopped at gradient norm 9.6e-12. PoseLib reports its cost on
+    /// internally rescaled points (a constant 1/76249.7 of ours at both the
+    /// start and the optimum), so the objective is pinned to the script's
+    /// own evaluation of `Σ ln(1 + Sampson² / (1 px)²)` at PoseLib's F. Both
+    /// minimize that cost over rank-two F, so they must reach the same
+    /// optimum; a 2 px width must not.
+    #[test]
+    fn fundamental_lm_matches_poselib_cauchy_refinement() {
+        let k = Mat3F64::from_cols(
+            Vec3F64::new(800.0, 0.0, 0.0),
+            Vec3F64::new(0.0, 800.0, 0.0),
+            Vec3F64::new(320.0, 240.0, 1.0),
+        );
+        let r = so3_exp(Vec3F64::new(0.05, -0.1, 0.02));
+        let t = Vec3F64::new(0.3, 0.05, 0.02);
+        let mut seed = 11u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64) / (1u64 << 31) as f64
+        };
+        let (mut x1, mut x2) = (Vec::new(), Vec::new());
+        for i in 0..46 {
+            let p = Vec3F64::new(rnd() * 4.0 - 2.0, rnd() * 3.0 - 1.5, rnd() * 4.0 + 4.0);
+            let q = r * p + t;
+            let (pa, qb) = (k * p, k * q);
+            let mut a = Vec2F64::new(pa.x / p.z, pa.y / p.z);
+            let mut b = Vec2F64::new(qb.x / q.z, qb.y / q.z);
+            if i % 8 == 7 {
+                b = Vec2F64::new(rnd() * 640.0, rnd() * 480.0);
+            } else {
+                a += Vec2F64::new(rnd() - 0.5, rnd() - 0.5);
+                b += Vec2F64::new(rnd() - 0.5, rnd() - 0.5);
+            }
+            x1.push(a);
+            x2.push(b);
+        }
+        let rows = |m: [f64; 9]| {
+            Mat3F64::from_cols(
+                Vec3F64::new(m[0], m[3], m[6]),
+                Vec3F64::new(m[1], m[4], m[7]),
+                Vec3F64::new(m[2], m[5], m[8]),
+            )
+        };
+        let f0 = rows([
+            -8.855821358719734e-06,
+            7.898179070130929e-05,
+            0.0006891401095426805,
+            -6.275821732668486e-05,
+            1.2850554393374926e-05,
+            -0.02013022416545354,
+            -0.006718342217545551,
+            0.026638757700148424,
+            -0.9994195961690561,
+        ]);
+        let poselib_f = rows([
+            -3.301241015800895e-07,
+            4.465248932164454e-06,
+            -0.0043815418090920434,
+            -1.9214005835365696e-06,
+            1.3592524832805968e-06,
+            0.021993422808820128,
+            0.003439168827688818,
+            -0.023365666750286642,
+            0.9994695138692476,
+        ]);
+        let mut fit = fundamental_fit(&x1, &x2);
+        // Residuals in units of the 1 px Cauchy width.
+        fit.inv_thr = 1.0;
+        let idx: Vec<usize> = (0..x1.len()).collect();
+        // Compared in the Hartley-normalized frame, where the entries are
+        // balanced, at unit norm and a fixed sign.
+        let normalized = |f: Mat3F64| {
+            let m = fit.a.inverse() * f * fit.b.inverse();
+            let n = m.to_cols_array().iter().map(|v| v * v).sum::<f64>().sqrt();
+            let sign = if m.z_axis.z < 0.0 { -1.0 } else { 1.0 };
+            m * (sign / n)
+        };
+        let max_abs = |m: Mat3F64| {
+            m.to_cols_array()
+                .iter()
+                .fold(0.0f64, |acc, v| acc.max(v.abs()))
+        };
+        let target = normalized(poselib_f);
+        // The objective: our cost at PoseLib's F is the script's.
+        let at_poselib = cost(
+            &fit,
+            &fit.state_of(&poselib_f).expect("rank two"),
+            &idx,
+            Loss::Cauchy,
+            1.0,
+        );
+        assert!(
+            (at_poselib / 51.93928395567414 - 1.0).abs() < 1e-10,
+            "{at_poselib}"
+        );
+        // The optimum: from the same start, LM reaches PoseLib's cost and F.
+        let s0 = fit.state_of(&f0).expect("rank two");
+        assert!(cost(&fit, &s0, &idx, Loss::Cauchy, 1.0) > 2.0 * at_poselib);
+        let s = lm(&fit, &s0, &idx, Loss::Cauchy, 1.0, 200);
+        let ours = cost(&fit, &s, &idx, Loss::Cauchy, 1.0);
+        assert!(ours < at_poselib * (1.0 + 1e-10), "{ours} vs {at_poselib}");
+        let off = max_abs(normalized(fit.fundamental(&s)) - target);
+        assert!(off < 1e-6, "F off PoseLib's by {off:e}");
+        // A wrong width (2 px) reaches a different optimum.
+        let wrong = lm(&fit, &s0, &idx, Loss::Cauchy, 4.0, 200);
+        let miss = max_abs(normalized(fit.fundamental(&wrong)) - target);
+        assert!(miss > 1e3 * off.max(1e-9), "2 px width only {miss:e} off");
+    }
 }

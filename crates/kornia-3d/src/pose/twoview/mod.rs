@@ -194,9 +194,11 @@ pub struct RansacParams {
     /// essential, a DLT on the tight core for homography) and the polished
     /// model is returned unless it keeps fewer than `min_inliers`. The
     /// result's mask, count and residual sum are the returned model's. The
-    /// adaptive stopping bound tightens with the polished support, so a run
-    /// with `refit` can stop earlier than one without and, on some seeds,
-    /// return fewer inliers. `false` returns the best minimal-sample model.
+    /// adaptive stopping bound tightens with the support of the locally
+    /// optimized models accepted during sampling, so a run with `refit` can
+    /// stop earlier than one without and, on some seeds, return fewer
+    /// inliers; the final polish runs after sampling and does not change when
+    /// it stops. `false` returns the best minimal-sample model.
     pub refit: bool,
 }
 
