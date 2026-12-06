@@ -45,6 +45,7 @@
 //! shares [`AdaptiveCap`] and [`TerminationReason`].
 
 pub(crate) mod lo;
+pub(crate) mod profile;
 mod score;
 mod sprt;
 mod termination;
@@ -351,6 +352,9 @@ pub(crate) struct LoOnNewBest<L, M, O, S> {
     seed: Option<Seed<M, O>>,
     /// Largest support of a seed polished so far.
     polished_support: usize,
+    /// Whether a seed needs more support than every seed polished before
+    /// (EXPERIMENT: `false` polishes every new raw best).
+    support_gate: bool,
     /// Spare mask buffer, so seeds do not allocate per raw best.
     spare: Vec<bool>,
 }
@@ -365,8 +369,15 @@ impl<L, M, O, S> LoOnNewBest<L, M, O, S> {
             start,
             seed: None,
             polished_support: 0,
+            support_gate: true,
             spare: Vec::new(),
         }
+    }
+
+    /// EXPERIMENT: polish every new raw best, whatever its support.
+    pub(crate) fn with_support_gate(mut self, gate: bool) -> Self {
+        self.support_gate = gate;
+        self
     }
 
     /// The wrapped schedule.
@@ -403,7 +414,7 @@ where
         // model without it leaves a waiting seed in place: under a consensus
         // whose score is not monotone in support, a later root of the same
         // draw can outscore the seed with fewer inliers.
-        if score.support <= self.polished_support {
+        if self.support_gate && score.support <= self.polished_support {
             self.inner.on_raw_best(model, score, mask);
             return;
         }

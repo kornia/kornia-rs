@@ -8,7 +8,8 @@
 //! ranked by inlier count, then by the lower sum of inlier residuals, with an
 //! inclusive `residual <= threshold²` test.
 
-use super::lo_lm::{lm, EssentialLm, Pose};
+use super::exp::{self, Knob};
+use super::lo_lm::{hq_welsch_on, lm, EssentialLm, FundamentalLm, HomographyLm, Pose};
 use super::local_optimization::degensac_recover_fundamental;
 use super::{RansacParams, RansacResult, TwoViewError};
 use crate::pose::essential::decompose_essential;
@@ -17,14 +18,17 @@ use crate::pose::fundamental::{fundamental_8point, fundamental_8point_indices};
 use crate::pose::fundamental_7pt::fundamental_7point_oriented_into;
 use crate::pose::homography::homography_dlt_indices;
 use crate::pose::homography_4pt2d;
-use crate::pose::normalize::{has_near_collinear_triplet, signed_triangle_areas};
-use crate::ransac::engine::lo::{
-    lo_start, AnnealedLsq, InnerRansac, LeastSquaresFit, LocalFit, Loss, ResidualScale, RobustLm,
-    RobustRefine,
+use crate::pose::normalize::{
+    hartley_of, hartley_transform, has_near_collinear_triplet, signed_triangle_areas,
 };
+use crate::ransac::engine::lo::{
+    lo_start, AnnealedLsq, FinalHq, HqOpts, HqRefine, InnerRansac, LeastSquaresFit, LocalFit, Loss, ResidualScale,
+    RobustLm, RobustRefine,
+};
+use crate::ransac::engine::profile::{ProfileDims, ProfileObjective, ProfileScorer};
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, CountThenResidual, Incumbent, LoOnNewBest, NoSchedule,
-    NoVerifier, Objective, Problem, Schedule, Score, Scorer, StageContext, Termination,
+    NoVerifier, Objective, Problem, Schedule, Score, Scorer, StageContext, Termination, Ties,
     UniformDraw, Workspace,
 };
 use crate::ransac::is_valid_confidence;
@@ -117,7 +121,8 @@ fn run_two_view<P, Sc, Sch, R>(
 ) -> Result<RansacResult<Mat3F64>, TwoViewError>
 where
     P: Problem<Model = Mat3F64>,
-    Sc: Scorer<P, Objective = CountThenResidual>,
+    Sc: Scorer<P>,
+    Sc::Objective: TwoViewObjective,
     Sch: Schedule<P, Sc, AdaptiveCap, R>,
     R: Rng,
 {
@@ -139,11 +144,30 @@ where
             model,
             inliers: best.inliers,
             inlier_count: best.score.support,
-            residual_sum: best.score.objective.residual,
+            residual_sum: best.score.objective.residual_sum(),
             num_iterations: draws,
             termination_reason,
         }),
         _ => Err(TwoViewError::RansacFailure),
+    }
+}
+
+/// A two-view objective that reports its inliers' residual sum.
+trait TwoViewObjective: Objective {
+    fn residual_sum(&self) -> f64;
+}
+
+impl TwoViewObjective for CountThenResidual {
+    #[inline]
+    fn residual_sum(&self) -> f64 {
+        self.residual
+    }
+}
+
+impl TwoViewObjective for ProfileObjective {
+    #[inline]
+    fn residual_sum(&self) -> f64 {
+        self.rss
     }
 }
 
@@ -420,6 +444,10 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
             rng,
         );
     }
+    let knob = exp::knob();
+    if knob.active() {
+        return fundamental_exp(problem, termination, params, &knob, rng);
+    }
     let schedule = LoOnNewBest::new(
         InnerRansac::FUNDAMENTAL,
         DegensacRecovery {
@@ -559,7 +587,7 @@ struct DegensacRecovery {
 impl<'a, const SAMPLE_SIZE: usize, Sc, T, R> Schedule<FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, R>
     for DegensacRecovery
 where
-    Sc: Scorer<FundamentalProblem<'a, SAMPLE_SIZE>, Objective = CountThenResidual>,
+    Sc: Scorer<FundamentalProblem<'a, SAMPLE_SIZE>>,
     T: Termination,
     R: Rng,
 {
@@ -800,6 +828,10 @@ fn run_essential<Sp: EssentialSpace, R: Rng>(
             params.min_inliers,
             rng,
         );
+    }
+    let knob = exp::knob();
+    if knob.active() {
+        return essential_exp(problem, termination, params, &knob, rng);
     }
     let schedule = LoOnNewBest::new(
         RobustLm::ESSENTIAL,
@@ -1193,6 +1225,10 @@ fn ransac_homography_impl<R: Rng>(
             rng,
         );
     }
+    let knob = exp::knob();
+    if knob.active() {
+        return homography_exp(problem, termination, params, &knob, rng);
+    }
     let schedule = LoOnNewBest::new(
         AnnealedLsq::HOMOGRAPHY,
         NoSchedule,
@@ -1395,6 +1431,459 @@ fn sample_span(pts: &[[f64; 2]; 4]) -> f64 {
 /// tested. Callers apply the one-pixel floor in the original coordinates.
 fn sample_area_tolerance(span: f64) -> f64 {
     0.01 * span * span
+}
+
+// ---------------------------------------------------------------------------
+// EXPERIMENT ONLY: profile-marginal scoring and Welsch half-quadratic LO.
+// ---------------------------------------------------------------------------
+
+
+/// MSAC cost `Σ min(r²/θ², 1)` (lower is better) and the inliers' residual
+/// sum in squared pixels (EXPERIMENT; PoseLib's scoring).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MsacObjective {
+    cost: f64,
+    residual: f64,
+}
+
+impl Objective for MsacObjective {
+    #[inline]
+    fn worst() -> Self {
+        Self {
+            cost: f64::INFINITY,
+            residual: f64::INFINITY,
+        }
+    }
+
+    #[inline]
+    fn beats(&self, incumbent: &Self, ties: Ties) -> bool {
+        match ties {
+            Ties::Strict => self.cost < incumbent.cost,
+            Ties::AcceptTies => self.cost <= incumbent.cost,
+        }
+    }
+}
+
+impl TwoViewObjective for MsacObjective {
+    #[inline]
+    fn residual_sum(&self) -> f64 {
+        self.residual
+    }
+}
+
+/// An MSAC score from a kernel's inclusive `(count, residual sum)` over `n`
+/// observations at squared threshold `thresh_sq`.
+#[inline]
+fn msac_score(n: usize, thresh_sq: f64, (count, residual): (usize, f64)) -> Score<MsacObjective> {
+    let inlier_part = if thresh_sq > 0.0 { residual / thresh_sq } else { 0.0 };
+    Score {
+        objective: MsacObjective {
+            cost: inlier_part + (n - count) as f64,
+            residual,
+        },
+        support: count,
+    }
+}
+
+/// MSAC scoring of a Sampson problem: drop a candidate whose support upper
+/// bound already leaves an MSAC cost of at least the incumbent's, then score
+/// it with the SIMD inclusive kernel.
+#[inline]
+fn msac_sampson(
+    m: &Mat3F64,
+    points: &PointPairs<'_>,
+    thresh_sq: f64,
+    bound: Option<&Score<MsacObjective>>,
+    mask: &mut [bool],
+) -> Option<Score<MsacObjective>> {
+    let n = points.len();
+    let c = coeffs(m);
+    if let Some(b) = bound {
+        let gap = n as f64 - b.objective.cost;
+        if gap.is_finite() && gap >= 0.0 {
+            // cost >= n - support, so support <= floor(n - best) cannot win.
+            let prune_at = gap.floor() as usize;
+            if sampson::support_upper_bound(&c, points.soa(), thresh_sq, prune_at).is_none() {
+                return None;
+            }
+        }
+    }
+    Some(msac_score(
+        n,
+        thresh_sq,
+        sampson::score_inclusive(&c, points.soa(), thresh_sq, mask),
+    ))
+}
+
+/// MSAC scorer for every two-view problem (EXPERIMENT).
+struct MsacScorer;
+
+impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for MsacScorer {
+    type Objective = MsacObjective;
+
+    #[inline]
+    fn score_raw(
+        &mut self,
+        problem: &FundamentalProblem<'_, SAMPLE_SIZE>,
+        f: &Mat3F64,
+        bound: Option<&Score<MsacObjective>>,
+        ws: &mut Workspace,
+    ) -> Option<Score<MsacObjective>> {
+        msac_sampson(f, &problem.points, problem.thresh_sq, bound, &mut ws.mask)
+    }
+
+    #[inline]
+    fn score_full(
+        &mut self,
+        problem: &FundamentalProblem<'_, SAMPLE_SIZE>,
+        f: &Mat3F64,
+        ws: &mut Workspace,
+    ) -> Score<MsacObjective> {
+        let n = problem.points.len();
+        msac_score(n, problem.thresh_sq, problem.points.sampson(f, problem.thresh_sq, &mut ws.mask))
+    }
+}
+
+impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for MsacScorer {
+    type Objective = MsacObjective;
+
+    #[inline]
+    fn score_raw(
+        &mut self,
+        problem: &EssentialProblem<'_, Sp>,
+        e: &Mat3F64,
+        bound: Option<&Score<MsacObjective>>,
+        ws: &mut Workspace,
+    ) -> Option<Score<MsacObjective>> {
+        let f = problem.space.to_scoring_matrix(e);
+        msac_sampson(&f, &problem.points, problem.thresh_sq, bound, &mut ws.mask)
+    }
+
+    #[inline]
+    fn score_full(
+        &mut self,
+        problem: &EssentialProblem<'_, Sp>,
+        e: &Mat3F64,
+        ws: &mut Workspace,
+    ) -> Score<MsacObjective> {
+        let f = problem.space.to_scoring_matrix(e);
+        let n = problem.points.len();
+        msac_score(n, problem.thresh_sq, problem.points.sampson(&f, problem.thresh_sq, &mut ws.mask))
+    }
+}
+
+impl Scorer<HomographyProblem<'_>> for MsacScorer {
+    type Objective = MsacObjective;
+
+    #[inline]
+    fn score_full(
+        &mut self,
+        problem: &HomographyProblem<'_>,
+        h: &Mat3F64,
+        ws: &mut Workspace,
+    ) -> Score<MsacObjective> {
+        let n = problem.points.len();
+        msac_score(n, problem.thresh_sq, problem.points.transfer(h, problem.thresh_sq, &mut ws.mask))
+    }
+}
+
+fn fundamental_exp<const SAMPLE_SIZE: usize, R: Rng>(
+    problem: FundamentalProblem<'_, SAMPLE_SIZE>,
+    termination: AdaptiveCap,
+    params: &RansacParams,
+    knob: &Knob,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    let n = problem.num_observations();
+    let thresh_sq = problem.thresh_sq;
+    if knob.msac {
+        fundamental_lo(problem, MsacScorer, termination, params, knob, rng)
+    } else if knob.profile {
+        let sc = ProfileScorer::new::<FundamentalProblem<'_, SAMPLE_SIZE>>(n, thresh_sq, knob.k_score, knob.cap);
+        fundamental_lo(problem, sc, termination, params, knob, rng)
+    } else {
+        fundamental_lo(problem, SampsonScorer, termination, params, knob, rng)
+    }
+}
+
+fn fundamental_lo<'a, const SAMPLE_SIZE: usize, Sc, R>(
+    problem: FundamentalProblem<'a, SAMPLE_SIZE>,
+    scorer: Sc,
+    termination: AdaptiveCap,
+    params: &RansacParams,
+    knob: &Knob,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError>
+where
+    Sc: Scorer<FundamentalProblem<'a, SAMPLE_SIZE>>,
+    Sc::Objective: TwoViewObjective,
+    R: Rng,
+{
+    let start = knob.lo_start(params.max_iterations);
+    let gate = knob.support_gate();
+    let post = FinalHq {
+        lo: knob.final_lo(),
+        inner: DegensacRecovery {
+            min_support: params.min_inliers,
+        },
+    };
+    if knob.hq {
+        let schedule = LoOnNewBest::new(knob.hq_lo(), post, start).with_support_gate(gate);
+        run_two_view(problem, scorer, schedule, termination, params.min_inliers, rng)
+    } else {
+        let schedule = LoOnNewBest::new(InnerRansac::FUNDAMENTAL, post, start).with_support_gate(gate);
+        run_two_view(problem, scorer, schedule, termination, params.min_inliers, rng)
+    }
+}
+
+fn essential_exp<Sp: EssentialSpace, R: Rng>(
+    problem: EssentialProblem<'_, Sp>,
+    termination: AdaptiveCap,
+    params: &RansacParams,
+    knob: &Knob,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    let n = problem.num_observations();
+    let thresh_sq = problem.thresh_sq;
+    if knob.msac {
+        essential_lo(problem, MsacScorer, termination, params, knob, rng)
+    } else if knob.profile {
+        let sc = ProfileScorer::new::<EssentialProblem<'_, Sp>>(n, thresh_sq, knob.k_score, knob.cap);
+        essential_lo(problem, sc, termination, params, knob, rng)
+    } else {
+        essential_lo(problem, EssentialSampsonScorer, termination, params, knob, rng)
+    }
+}
+
+fn essential_lo<'a, Sp: EssentialSpace, Sc, R>(
+    problem: EssentialProblem<'a, Sp>,
+    scorer: Sc,
+    termination: AdaptiveCap,
+    params: &RansacParams,
+    knob: &Knob,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError>
+where
+    Sc: Scorer<EssentialProblem<'a, Sp>>,
+    Sc::Objective: TwoViewObjective,
+    R: Rng,
+{
+    let start = knob.lo_start(params.max_iterations);
+    let gate = knob.support_gate();
+    let post = knob.final_polish(
+        params.threshold,
+        FinalHq {
+            lo: knob.final_lo(),
+            inner: NoSchedule,
+        },
+    );
+    if knob.hq {
+        let schedule = LoOnNewBest::new(knob.hq_lo(), post, start).with_support_gate(gate);
+        run_two_view(problem, scorer, schedule, termination, params.min_inliers, rng)
+    } else {
+        let schedule = LoOnNewBest::new(RobustLm::ESSENTIAL, post, start).with_support_gate(gate);
+        run_two_view(problem, scorer, schedule, termination, params.min_inliers, rng)
+    }
+}
+
+fn homography_exp<R: Rng>(
+    problem: HomographyProblem<'_>,
+    termination: AdaptiveCap,
+    params: &RansacParams,
+    knob: &Knob,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    let n = problem.num_observations();
+    let thresh_sq = problem.thresh_sq;
+    if knob.msac {
+        homography_lo(problem, MsacScorer, termination, params, knob, rng)
+    } else if knob.profile {
+        let sc = ProfileScorer::new::<HomographyProblem<'_>>(n, thresh_sq, knob.k_score, knob.cap);
+        homography_lo(problem, sc, termination, params, knob, rng)
+    } else {
+        homography_lo(problem, TransferScorer, termination, params, knob, rng)
+    }
+}
+
+fn homography_lo<'a, Sc, R>(
+    problem: HomographyProblem<'a>,
+    scorer: Sc,
+    termination: AdaptiveCap,
+    params: &RansacParams,
+    knob: &Knob,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError>
+where
+    Sc: Scorer<HomographyProblem<'a>>,
+    Sc::Objective: TwoViewObjective,
+    R: Rng,
+{
+    let start = knob.lo_start(params.max_iterations);
+    let gate = knob.support_gate();
+    let post = FinalHq {
+        lo: knob.final_lo(),
+        inner: NoSchedule,
+    };
+    if knob.hq {
+        let schedule = LoOnNewBest::new(knob.hq_lo(), post, start).with_support_gate(gate);
+        run_two_view(problem, scorer, schedule, termination, params.min_inliers, rng)
+    } else {
+        let schedule = LoOnNewBest::new(AnnealedLsq::HOMOGRAPHY, post, start).with_support_gate(gate);
+        run_two_view(problem, scorer, schedule, termination, params.min_inliers, rng)
+    }
+}
+
+impl<const SAMPLE_SIZE: usize> ProfileDims for FundamentalProblem<'_, SAMPLE_SIZE> {
+    const CODIM: usize = 1;
+    const MODEL_DOF: usize = 7;
+
+    fn profile_residuals(&self, f: &Mat3F64, out: &mut [f64]) {
+        scaled_sampson_soa(f, &self.points, self.thresh_sq, out);
+    }
+}
+
+impl<Sp: EssentialSpace> ProfileDims for EssentialProblem<'_, Sp> {
+    const CODIM: usize = 1;
+    const MODEL_DOF: usize = 5;
+
+    fn profile_residuals(&self, e: &Mat3F64, out: &mut [f64]) {
+        let f = self.space.to_scoring_matrix(e);
+        scaled_sampson_soa(&f, &self.points, self.thresh_sq, out);
+    }
+}
+
+/// Scaled Sampson distances over the SoA coordinates in one branch-free loop
+/// the compiler vectorizes (EXPERIMENT; the profile scorer's residual pass).
+/// Same guard as [`sampson::sampson`]: `e²` when the denominator is at most
+/// 1e-12; non-finite results become infinity.
+fn scaled_sampson_soa(f: &Mat3F64, points: &PointPairs<'_>, thresh_sq: f64, out: &mut [f64]) {
+    let inv = 1.0 / thresh_sq;
+    if !inv.is_finite() {
+        scaled_sampson(f, points, thresh_sq, out);
+        return;
+    }
+    let [f00, f01, f02, f10, f11, f12, f20, f21, f22] = coeffs(f);
+    let n = out.len().min(points.x1_x.len());
+    let (ax, ay) = (&points.x1_x[..n], &points.x1_y[..n]);
+    let (bx, by) = (&points.x2_x[..n], &points.x2_y[..n]);
+    for i in 0..n {
+        let (x, y, u, v) = (ax[i], ay[i], bx[i], by[i]);
+        let fx = f00 * x + f01 * y + f02;
+        let fy = f10 * x + f11 * y + f12;
+        let fz = f20 * x + f21 * y + f22;
+        let tx = f00 * u + f10 * v + f20;
+        let ty = f01 * u + f11 * v + f21;
+        let e = fx * u + fy * v + fz;
+        let d = fx * fx + fy * fy + tx * tx + ty * ty;
+        let e2 = e * e;
+        let r = if d > 1e-12 { e2 / d } else { e2 } * inv;
+        out[i] = if r.is_finite() { r } else { f64::INFINITY };
+    }
+}
+
+impl ProfileDims for HomographyProblem<'_> {
+    const CODIM: usize = 2;
+    const MODEL_DOF: usize = 8;
+}
+
+/// Every observation, or an even stride of at most `cap` of them.
+fn hq_subset(n: usize, cap: usize, idx: Option<&[usize]>) -> Vec<usize> {
+    let all: Vec<usize> = match idx {
+        Some(i) => i.to_vec(),
+        None => (0..n).collect(),
+    };
+    let m = all.len();
+    if cap == 0 || m <= cap {
+        all
+    } else {
+        (0..cap).map(|k| all[k * m / cap]).collect()
+    }
+}
+
+/// `1/θ`, or `None` at a zero or underflowed threshold.
+fn inverse_threshold(thresh_sq: f64) -> Option<f64> {
+    let inv = 1.0 / thresh_sq.sqrt();
+    inv.is_finite().then_some(inv)
+}
+
+impl<const SAMPLE_SIZE: usize> HqRefine for FundamentalProblem<'_, SAMPLE_SIZE> {
+    fn welsch_hq_opts(
+        &self,
+        seed: &Mat3F64,
+        c2: f64,
+        opts: HqOpts,
+        idx: Option<&[usize]>,
+    ) -> Option<Mat3F64> {
+        let inv_thr = inverse_threshold(self.thresh_sq)?;
+        let n = self.points.len();
+        let t1 = hartley_transform(hartley_of(self.points.x1, 0..n));
+        let t2 = hartley_transform(hartley_of(self.points.x2, 0..n));
+        let fit = FundamentalLm {
+            x1: self.points.x1,
+            x2: self.points.x2,
+            a: t2.transpose(),
+            b: t1,
+            inv_thr,
+        };
+        let s0 = fit.state_of(seed)?;
+        let s = hq_welsch_on(&fit, &s0, &hq_subset(n, opts.cap, idx), c2, opts.iterations, opts.zero_clamp, opts.cost_tol);
+        let f = fit.fundamental(&s);
+        f.is_finite().then_some(f)
+    }
+}
+
+impl<Sp: EssentialSpace> HqRefine for EssentialProblem<'_, Sp> {
+    fn welsch_hq_opts(
+        &self,
+        seed: &Mat3F64,
+        c2: f64,
+        opts: HqOpts,
+        idx: Option<&[usize]>,
+    ) -> Option<Mat3F64> {
+        let inv_thr = inverse_threshold(self.thresh_sq)?;
+        let (a, b) = self.space.lift();
+        let fit = EssentialLm {
+            x1: self.points.x1,
+            x2: self.points.x2,
+            a,
+            b,
+            inv_thr,
+        };
+        let (r, t) = decompose_essential(seed)?[0];
+        let t = t.normalize();
+        if !(t.x.is_finite() && t.y.is_finite() && t.z.is_finite()) {
+            return None;
+        }
+        let n = self.points.len();
+        let s = hq_welsch_on(&fit, &Pose { r, t }, &hq_subset(n, opts.cap, idx), c2, opts.iterations, opts.zero_clamp, opts.cost_tol);
+        Some(s.essential())
+    }
+}
+
+impl HqRefine for HomographyProblem<'_> {
+    fn welsch_hq_opts(
+        &self,
+        seed: &Mat3F64,
+        c2: f64,
+        opts: HqOpts,
+        idx: Option<&[usize]>,
+    ) -> Option<Mat3F64> {
+        let inv_thr = inverse_threshold(self.thresh_sq)?;
+        let n = self.points.len();
+        let t1 = hartley_transform(hartley_of(self.points.x1, 0..n));
+        let t2 = hartley_transform(hartley_of(self.points.x2, 0..n));
+        let fit = HomographyLm {
+            x1: self.points.x1,
+            x2: self.points.x2,
+            t1,
+            t2_inv: t2.inverse(),
+            inv_thr,
+        };
+        let s0 = fit.state_of(seed)?;
+        let s = hq_welsch_on(&fit, &s0, &hq_subset(n, opts.cap, idx), c2, opts.iterations, opts.zero_clamp, opts.cost_tol);
+        let h = fit.homography(&s);
+        h.is_finite().then_some(h)
+    }
 }
 
 #[cfg(test)]
@@ -1752,6 +2241,208 @@ mod tests {
                 assert_eq!(pruned.residual_sum.to_bits(), full.residual_sum.to_bits());
                 assert_eq!(pruned.num_iterations, full.num_iterations);
             }
+        }
+    }
+}
+
+/// EXPERIMENT: every scoring/LO combination recovers the model on synthetic
+/// scenes with gross outliers.
+#[cfg(test)]
+mod exp_tests {
+    use super::*;
+    use crate::pose::lm_pose::{hat, so3_exp};
+
+    fn lcg(seed: &mut u64) -> f64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((*seed >> 33) as f64) / (1u64 << 31) as f64
+    }
+
+    fn knobs() -> Vec<Knob> {
+        let base = Knob {
+            profile: false,
+            hq: false,
+            k_lo: 1.597,
+            k_score: 2.0,
+            iters: 25,
+            cap: 4.0,
+            trigger_all: false,
+            zc: false,
+            hqcap: 0,
+            hqtol: 0.0,
+            start: None,
+            gate: None,
+            hqsub: 0.0,
+            final_hq: false,
+            polish: None,
+            pscale: 1.0,
+            piters: 100,
+            pmode: crate::ransac::engine::lo::PolishMode::Always,
+            msac: false,
+        };
+        vec![
+            Knob { trigger_all: true, ..base },
+            Knob { profile: true, hq: true, trigger_all: true, ..base },
+            Knob { profile: true, hq: true, trigger_all: true, zc: true, ..base },
+            Knob { profile: true, hq: true, trigger_all: true, zc: true, hqcap: 64, hqtol: 1e-4, ..base },
+            Knob { profile: true, hq: true, trigger_all: true, zc: true, hqcap: 64, iters: 5, final_hq: true, ..base },
+            Knob { profile: true, hq: true, trigger_all: true, zc: true, hqsub: 3.0, ..base },
+            Knob { polish: Some(crate::ransac::engine::lo::Loss::Cauchy), ..base },
+            Knob { msac: true, ..base },
+            Knob { msac: true, trigger_all: true, ..base },
+            Knob { msac: true, hq: true, trigger_all: true, zc: true, hqcap: 256, ..base },
+            Knob { profile: true, ..base },
+            Knob { hq: true, ..base },
+            Knob { profile: true, hq: true, ..base },
+            Knob { profile: true, hq: true, cap: f64::INFINITY, ..base },
+        ]
+    }
+
+    fn params(threshold: f64) -> RansacParams {
+        RansacParams {
+            max_iterations: 2000,
+            threshold,
+            min_inliers: 8,
+            random_seed: Some(3),
+            refit: true,
+            ..Default::default()
+        }
+    }
+
+    /// 160 inliers with ±0.5 px noise and 140 outliers, f = 500.
+    fn scene() -> (Vec<Vec2F64>, Vec<Vec2F64>, Mat3F64, Mat3F64) {
+        let k = Mat3F64::from_cols(
+            Vec3F64::new(500.0, 0.0, 0.0),
+            Vec3F64::new(0.0, 500.0, 0.0),
+            Vec3F64::new(320.0, 240.0, 1.0),
+        );
+        let r = so3_exp(Vec3F64::new(0.03, -0.1, 0.02));
+        let t = Vec3F64::new(0.9, 0.1, 0.2).normalize();
+        let mut s = 99u64;
+        let (mut x1, mut x2) = (Vec::new(), Vec::new());
+        for i in 0..300 {
+            let p = Vec3F64::new(
+                lcg(&mut s) * 4.0 - 2.0,
+                lcg(&mut s) * 3.0 - 1.5,
+                lcg(&mut s) * 4.0 + 4.0,
+            );
+            let q = r * p + t;
+            let (a, b) = (k * p, k * q);
+            let n = |s: &mut u64| lcg(s) - 0.5;
+            x1.push(Vec2F64::new(a.x / a.z + n(&mut s), a.y / a.z + n(&mut s)));
+            x2.push(if i < 160 {
+                Vec2F64::new(b.x / b.z + n(&mut s), b.y / b.z + n(&mut s))
+            } else {
+                Vec2F64::new(lcg(&mut s) * 640.0, lcg(&mut s) * 480.0)
+            });
+        }
+        (x1, x2, k, hat(t) * r)
+    }
+
+    fn unit_dist(a: &Mat3F64, b: &Mat3F64) -> f64 {
+        let (a, b): ([f64; 9], [f64; 9]) = ((*a).into(), (*b).into());
+        let na = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let nb = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let (mut p, mut m) = (0.0, 0.0);
+        for (x, y) in a.iter().zip(b) {
+            p += (x / na - y / nb).powi(2);
+            m += (x / na + y / nb).powi(2);
+        }
+        p.min(m).sqrt()
+    }
+
+    fn check_mask(inliers: &[bool], n_in: usize) {
+        let tp = inliers[..n_in].iter().filter(|&&b| b).count();
+        let fp = inliers[n_in..].iter().filter(|&&b| b).count();
+        assert!(tp * 10 >= n_in * 9, "tp {tp}/{n_in}");
+        assert!(fp * 20 <= inliers.len() - n_in, "fp {fp}");
+    }
+
+    #[test]
+    fn every_variant_recovers_f_e_and_h() {
+        let (x1, x2, k, e_true) = scene();
+        let k_inv = k.inverse();
+        let f_true = k_inv.transpose() * e_true * k_inv;
+        for knob in knobs() {
+            let p = params(1.0);
+            // Fundamental (seven-point).
+            let problem = FundamentalProblem::<7> {
+                points: PointPairs::new(&x1, &x2),
+                thresh_sq: 1.0,
+                roots: [Mat3F64::ZERO; 3],
+                num_roots: 0,
+            };
+            let term = AdaptiveCap::new(p.max_iterations, x1.len(), 7, p.confidence);
+            let mut rng = engine::run_rng(p.random_seed);
+            let res = fundamental_exp(problem, term, &p, &knob, &mut rng).expect("F");
+            check_mask(&res.inliers, 160);
+            let d = unit_dist(&res.model, &f_true);
+            assert!(d < 0.05, "{knob:?} F dist {d}");
+            assert_eq!(res.inlier_count, res.inliers.iter().filter(|&&b| b).count());
+
+            // Essential (pixel space).
+            let problem = EssentialProblem::new_pixel(&x1, &x2, &k, &k, 1.0).expect("E problem");
+            let term = AdaptiveCap::new(p.max_iterations, x1.len(), 5, p.confidence);
+            let mut rng = engine::run_rng(p.random_seed);
+            let res = essential_exp(problem, term, &p, &knob, &mut rng).expect("E");
+            check_mask(&res.inliers, 160);
+            let d = unit_dist(&res.model, &e_true);
+            assert!(d < 0.02, "{knob:?} E dist {d}");
+        }
+    }
+
+    #[test]
+    fn profile_residuals_match_scaled_sampson() {
+        let (x1, x2, k, e_true) = scene();
+        let k_inv = k.inverse();
+        let f = k_inv.transpose() * e_true * k_inv;
+        let problem = FundamentalProblem::<7> {
+            points: PointPairs::new(&x1, &x2),
+            thresh_sq: 0.25,
+            roots: [Mat3F64::ZERO; 3],
+            num_roots: 0,
+        };
+        let (mut a, mut b) = (vec![0.0; x1.len()], vec![0.0; x1.len()]);
+        problem.scaled_residuals(&f, &mut a);
+        problem.profile_residuals(&f, &mut b);
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() <= 1e-9 * (1.0 + x.abs()), "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn every_variant_recovers_h() {
+        let h = Mat3F64::from_cols(
+            Vec3F64::new(1.1, 0.05, 1e-4),
+            Vec3F64::new(-0.08, 0.95, -2e-4),
+            Vec3F64::new(12.0, -7.0, 1.0),
+        );
+        let mut s = 5u64;
+        let (mut x1, mut x2) = (Vec::new(), Vec::new());
+        for i in 0..300 {
+            let p = Vec2F64::new(lcg(&mut s) * 600.0, lcg(&mut s) * 450.0);
+            let q = h * Vec3F64::new(p.x, p.y, 1.0);
+            x1.push(p);
+            x2.push(if i < 150 {
+                Vec2F64::new(q.x / q.z + lcg(&mut s) - 0.5, q.y / q.z + lcg(&mut s) - 0.5)
+            } else {
+                Vec2F64::new(lcg(&mut s) * 640.0, lcg(&mut s) * 480.0)
+            });
+        }
+        for knob in knobs() {
+            let p = params(2.0);
+            let problem = HomographyProblem {
+                points: PointPairs::new(&x1, &x2),
+                thresh_sq: 4.0,
+                candidate: None,
+            };
+            let term = AdaptiveCap::new(p.max_iterations, x1.len(), 4, p.confidence);
+            let mut rng = engine::run_rng(p.random_seed);
+            let res = homography_exp(problem, term, &p, &knob, &mut rng).expect("H");
+            check_mask(&res.inliers, 150);
+            let d = unit_dist(&res.model, &h);
+            assert!(d < 1e-2, "{knob:?} H dist {d}");
         }
     }
 }

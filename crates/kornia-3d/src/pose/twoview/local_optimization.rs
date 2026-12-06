@@ -3,7 +3,7 @@
 
 use super::ransac::{sample_is_degenerate, FundamentalProblem};
 use crate::pose::homography_4pt2d;
-use crate::ransac::engine::{CountThenResidual, Scorer, StageContext, Termination, Ties};
+use crate::ransac::engine::{Scorer, StageContext, Termination, Ties};
 use crate::ransac::residuals::{coeffs, transfer, Soa};
 use kornia_algebra::{Mat3F64, Vec3F64};
 use rand::Rng;
@@ -35,7 +35,7 @@ use rand::Rng;
 pub(super) fn degensac_recover_fundamental<'p, const SAMPLE_SIZE: usize, Sc, T, R>(
     stage: &mut StageContext<'_, FundamentalProblem<'p, SAMPLE_SIZE>, Sc, T, R>,
 ) where
-    Sc: Scorer<FundamentalProblem<'p, SAMPLE_SIZE>, Objective = CountThenResidual>,
+    Sc: Scorer<FundamentalProblem<'p, SAMPLE_SIZE>>,
     T: Termination,
     R: Rng,
 {

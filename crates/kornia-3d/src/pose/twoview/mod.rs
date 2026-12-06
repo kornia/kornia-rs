@@ -88,6 +88,7 @@ use crate::pose::{
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::{rngs::ChaCha12Rng, Rng, SeedableRng};
 
+mod exp;
 mod lo_lm;
 mod local_optimization;
 mod ransac;

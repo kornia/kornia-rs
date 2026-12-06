@@ -22,7 +22,9 @@
 use super::{
     LocalOptimizer, Objective, Problem, Score, Scorer, Seed, StageContext, Termination, Ties,
 };
-use crate::ransac::kernels::{GemanMcClureKernel, HuberKernel, RobustKernel, RobustKernelKind};
+use crate::ransac::kernels::{
+    CauchyKernel, GemanMcClureKernel, HuberKernel, RobustKernel, RobustKernelKind,
+};
 use rand::Rng;
 
 /// No local optimization runs before this many draws (Lebeda, Matas and
@@ -121,6 +123,9 @@ pub(crate) enum Loss {
     GemanMcClure,
     /// [`HuberKernel`]: quadratic up to `c`, linear beyond.
     Huber,
+    /// [`CauchyKernel`]: `ρ(r²) = c² ln(1 + r²/c²)` (EXPERIMENT: PoseLib's
+    /// default final-refinement loss).
+    Cauchy,
 }
 
 impl Loss {
@@ -130,6 +135,7 @@ impl Loss {
         match self {
             Loss::GemanMcClure => GemanMcClureKernel.rho(r2, c2),
             Loss::Huber => HuberKernel.rho(r2, c2),
+            Loss::Cauchy => CauchyKernel.rho(r2, c2),
         }
     }
 
@@ -139,6 +145,7 @@ impl Loss {
         match self {
             Loss::GemanMcClure => GemanMcClureKernel.weight(r2, c2),
             Loss::Huber => HuberKernel.weight(r2, c2),
+            Loss::Cauchy => CauchyKernel.weight(r2, c2),
         }
     }
 
@@ -149,6 +156,7 @@ impl Loss {
         match self {
             Loss::GemanMcClure => None,
             Loss::Huber => Some(RobustKernelKind::Huber),
+            Loss::Cauchy => Some(RobustKernelKind::Cauchy),
         }
     }
 }
@@ -486,6 +494,299 @@ impl RobustLm {
 
 /// Smallest squared loss width, in squared thresholds.
 const MIN_WIDTH_SQ: f64 = 1e-12;
+
+/// When [`FinalPolish`] installs its refined model (EXPERIMENT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PolishMode {
+    /// Always, as PoseLib's `estimate_relative_pose` does.
+    Always,
+    /// Only if it keeps at least the incumbent's support.
+    Support,
+    /// Only if it beats the incumbent under the scorer.
+    Strict,
+}
+
+/// EXPERIMENT: PoseLib-style final refinement of the incumbent once sampling
+/// stops (after `inner`'s post-sampling hook): robust LM on the incumbent's
+/// inliers, `loss` of squared width `width_sq` (threshold units),
+/// `iterations` iterations (none when zero).
+pub(crate) struct FinalPolish<S> {
+    pub loss: Loss,
+    pub width_sq: f64,
+    pub iterations: usize,
+    pub mode: PolishMode,
+    pub inner: S,
+}
+
+impl<P, Sc, T, R, S> super::Schedule<P, Sc, T, R> for FinalPolish<S>
+where
+    P: RobustRefine,
+    Sc: Scorer<P>,
+    T: Termination,
+    S: super::Schedule<P, Sc, T, R>,
+{
+    #[inline]
+    fn on_raw_best(&mut self, model: &P::Model, score: &Score<Sc::Objective>, mask: &[bool]) {
+        self.inner.on_raw_best(model, score, mask);
+    }
+
+    #[inline]
+    fn on_raw_accept(&mut self) {
+        self.inner.on_raw_accept();
+    }
+
+    #[inline]
+    fn after_draw(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
+        self.inner.after_draw(stage);
+    }
+
+    fn after_sampling(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
+        self.inner.after_sampling(stage);
+        if self.iterations == 0 {
+            return;
+        }
+        let Some(model) = stage.best.model.clone() else {
+            return;
+        };
+        let idx: Vec<usize> = (0..stage.best.inliers.len())
+            .filter(|&i| stage.best.inliers[i])
+            .collect();
+        if idx.len() < stage.problem.min_fit() {
+            return;
+        }
+        let Some(refined) =
+            stage
+                .problem
+                .refine(&model, &idx, self.loss, self.width_sq, self.iterations)
+        else {
+            return;
+        };
+        match self.mode {
+            PolishMode::Always => {
+                let score = stage.score_derived(&refined);
+                stage.best.install(&refined, score, &mut stage.ws.mask);
+            }
+            PolishMode::Support => {
+                stage.consider_polish(&refined);
+            }
+            PolishMode::Strict => {
+                stage.consider_derived(&refined, Ties::Strict);
+            }
+        }
+    }
+
+    #[inline]
+    fn final_fit(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
+        self.inner.final_fit(stage);
+    }
+}
+
+/// EXPERIMENT: one full Welsch-HQ refinement of the incumbent once sampling
+/// stops (after `inner`'s own post-sampling hook), the cascade's last stage.
+pub(crate) struct FinalHq<S> {
+    pub lo: WelschHq,
+    pub inner: S,
+}
+
+impl<P, Sc, T, R, S> super::Schedule<P, Sc, T, R> for FinalHq<S>
+where
+    P: HqRefine,
+    Sc: Scorer<P>,
+    T: Termination,
+    S: super::Schedule<P, Sc, T, R>,
+{
+    #[inline]
+    fn on_raw_best(&mut self, model: &P::Model, score: &Score<Sc::Objective>, mask: &[bool]) {
+        self.inner.on_raw_best(model, score, mask);
+    }
+
+    #[inline]
+    fn on_raw_accept(&mut self) {
+        self.inner.on_raw_accept();
+    }
+
+    #[inline]
+    fn after_draw(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
+        self.inner.after_draw(stage);
+    }
+
+    fn after_sampling(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
+        self.inner.after_sampling(stage);
+        let Some(model) = stage.best.model.clone() else {
+            return;
+        };
+        let seed = Seed {
+            model,
+            score: stage.best.score,
+            mask: stage.best.inliers.clone(),
+        };
+        self.lo.optimize(stage, &seed);
+    }
+
+    #[inline]
+    fn final_fit(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
+        self.inner.final_fit(stage);
+    }
+}
+
+/// Joint half-quadratic Welsch refinement over all observations, EXPERIMENT
+/// ([`WelschHq`]).
+pub(crate) trait HqRefine: super::profile::ProfileDims {
+    /// Refine `seed` under the Welsch loss of squared width `c2` (residuals
+    /// in threshold units) with the options `opts`. `None` when the
+    /// refinement fails.
+    /// `idx` restricts the refinement to those observations (`opts.cap`
+    /// then thins them); `None` uses all.
+    fn welsch_hq_opts(
+        &self,
+        seed: &Self::Model,
+        c2: f64,
+        opts: HqOpts,
+        idx: Option<&[usize]>,
+    ) -> Option<Self::Model>;
+}
+
+/// EXPERIMENT options of a half-quadratic refinement.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HqOpts {
+    /// Model-update cap.
+    pub iterations: usize,
+    /// Zero-clamp z-block.
+    pub zero_clamp: bool,
+    /// At most this many observations (an even stride through all of them);
+    /// zero for all.
+    pub cap: usize,
+    /// Stop once an update lowers the Welsch cost by less than this
+    /// fraction; zero never.
+    pub cost_tol: f64,
+}
+
+/// Partition-anchored Welsch half-quadratic local optimization, EXPERIMENT.
+///
+/// Pritts and Köser, "Robust Local Optimization Done Right", arXiv:2610.05743
+/// (Sec. 3, Eq. 13, 23–26; reference implementation
+/// LocalOptimizationDoneRight.jl `HQ{WelschShape}`): the loss width is
+/// `c = k_lo · ŝ` with `ŝ² = RSS_I / (|I| d_g − n_θ)` over the seed's inlier
+/// set `I` (the profile-marginal partition when the run scores with
+/// [`super::profile::ProfileScorer`]); the model and one weight per
+/// observation are optimized jointly by Gauss–Newton for at most
+/// `iterations` updates, and the iterate with the lowest Welsch cost is
+/// offered.
+pub(crate) struct WelschHq {
+    /// Width over the seed's noise scale.
+    pub k_lo: f64,
+    /// Model-update cap.
+    pub iterations: usize,
+    /// Zero-clamp z-block: curvature 0 at weight 1 (accv2026 `welsch_zero_clamp.jl`).
+    pub zero_clamp: bool,
+    /// Observation cap and cost tolerance ([`HqOpts`]).
+    pub cap: usize,
+    pub cost_tol: f64,
+    /// Refine only observations whose seed residual is within this many
+    /// partition cutoffs (the largest selected residual); zero for all.
+    pub sub: f64,
+    residuals: Vec<f64>,
+    idx: Vec<usize>,
+}
+
+impl WelschHq {
+    /// EXPERIMENT: observation cap and cost tolerance.
+    pub(crate) fn with_speed(mut self, cap: usize, cost_tol: f64) -> Self {
+        self.cap = cap;
+        self.cost_tol = cost_tol;
+        self
+    }
+
+    /// EXPERIMENT: refine only within `sub` partition cutoffs of the seed.
+    pub(crate) fn with_sub(mut self, sub: f64) -> Self {
+        self.sub = sub;
+        self
+    }
+
+    /// EXPERIMENT: zero-clamp z-block.
+    pub(crate) fn with_zero_clamp(mut self, on: bool) -> Self {
+        self.zero_clamp = on;
+        self
+    }
+
+    /// `k_lo` times the seed's noise scale, at most `iterations` updates.
+    pub(crate) fn new(k_lo: f64, iterations: usize) -> Self {
+        Self {
+            k_lo,
+            iterations,
+            zero_clamp: false,
+            cap: 0,
+            cost_tol: 0.0,
+            sub: 0.0,
+            residuals: Vec::new(),
+            idx: Vec::new(),
+        }
+    }
+}
+
+impl<P, Sc, T, R> LocalOptimizer<P, Sc, T, R> for WelschHq
+where
+    P: HqRefine,
+    Sc: Scorer<P>,
+    T: Termination,
+{
+    fn optimize(
+        &mut self,
+        stage: &mut StageContext<'_, P, Sc, T, R>,
+        seed: &Seed<P::Model, Sc::Objective>,
+    ) {
+        let problem = stage.problem;
+        if self.iterations == 0 || seed.score.support < problem.min_fit() {
+            return;
+        }
+        self.residuals.resize(problem.num_observations(), 0.0);
+        problem.scaled_residuals(&seed.model, &mut self.residuals);
+        let (mut rss, mut count, mut cutoff) = (0.0, 0usize, 0.0f64);
+        for (&r, &inlier) in self.residuals.iter().zip(&seed.mask) {
+            if inlier && r.is_finite() {
+                rss += r;
+                count += 1;
+                cutoff = cutoff.max(r);
+            }
+        }
+        let dof = (count * P::CODIM) as isize - P::MODEL_DOF as isize;
+        if dof <= 0 {
+            return;
+        }
+        let c2 = (self.k_lo * self.k_lo * rss / dof as f64).max(MIN_WIDTH_SQ);
+        let mut chain = Chain {
+            model: seed.model.clone(),
+            score: seed.score,
+        };
+        let idx = if self.sub > 0.0 {
+            let bound = self.sub * self.sub * cutoff;
+            self.idx.clear();
+            self.idx.extend(
+                self.residuals
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &r)| r <= bound)
+                    .map(|(i, _)| i),
+            );
+            Some(self.idx.as_slice())
+        } else {
+            None
+        };
+        if let Some(refined) = problem.welsch_hq_opts(
+            &seed.model,
+            c2,
+            HqOpts {
+                iterations: self.iterations,
+                zero_clamp: self.zero_clamp,
+                cap: self.cap,
+                cost_tol: self.cost_tol,
+            },
+            idx,
+        ) {
+            offer(stage, &mut chain, &refined);
+        }
+    }
+}
 
 impl<P, Sc, T, R> LocalOptimizer<P, Sc, T, R> for RobustLm
 where
