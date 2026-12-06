@@ -182,6 +182,8 @@ fn pack_pnp_result<'py>(
 ///         at the default settings it is 2–9× faster than `EPnP` on the
 ///         EPOS LM-O, T-LESS and YCB-V records of the #1463 RANSAC frontier,
 ///         within ±0.01 pose mAA (`EPnP` is 0.009 more accurate on LM-O).
+///         `AP3P` needs at least 3 correspondences (`EPnP` 4); with exactly 3
+///         it returns one of their up to four exact poses.
 ///     threshold: reprojection-error threshold in pixels, inclusive (default 4.0).
 ///     max_iterations: RANSAC iteration cap (default 1000).
 ///     confidence: target probability of an all-inlier sample, finite and
@@ -291,6 +293,8 @@ pub fn solve_pnp_ransac_py<'py>(
 ///         at the default settings it is 2–9× faster than `EPnP` on the
 ///         EPOS LM-O, T-LESS and YCB-V records of the #1463 RANSAC frontier,
 ///         within ±0.01 pose mAA (`EPnP` is 0.009 more accurate on LM-O).
+///         `AP3P` needs at least 3 correspondences (`EPnP` 4); with exactly 3
+///         it returns one of their up to four exact poses.
 ///     threshold: reprojection-error threshold in normalized units, inclusive
 ///         (default 0.01).
 ///     max_iterations: RANSAC iteration cap (default 1000).

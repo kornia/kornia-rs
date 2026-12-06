@@ -1048,8 +1048,9 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 
 /// Estimate a homography with RANSAC using the 4-point solver.
 ///
-/// Pass [`RansacParams::DEFAULT_HOMOGRAPHY`] for the tuned defaults:
-/// [`RansacParams::default`] has the epipolar presets' 0.5 px threshold.
+/// Pass [`RansacParams::DEFAULT_HOMOGRAPHY`] for the tuned defaults (4 px,
+/// 2000 draws, confidence `0.9999`): [`RansacParams::default`] has the
+/// epipolar presets' 0.5 px threshold, 1000 draws and confidence `0.999999`.
 ///
 /// # Arguments
 ///
@@ -1071,7 +1072,7 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 /// - **Ranking:** more inliers wins, then the lower sum of inlier errors.
 /// - **Stopping:** after `max_iterations` draws, at full support, or once the
 ///   exact without-replacement adaptive bound reaches `params.confidence`
-///   (default `0.9999`). Samples with near-collinear triples or inconsistent
+///   (`0.9999` in [`RansacParams::DEFAULT_HOMOGRAPHY`]). Samples with near-collinear triples or inconsistent
 ///   triangle orientations are rejected before fitting and still count as
 ///   draws. (Unlike the internal H arm of
 ///   [`super::TwoViewEstimator`], standalone `ransac_homography` does not
