@@ -29,7 +29,9 @@ use kornia_3d::pose::{
 };
 use kornia_algebra::{Mat3F64, Vec2F64};
 
-use crate::pyutils::{mask_to_py, mat3_to_py, unpack_mat3, unpack_point_pair};
+use crate::pyutils::{
+    mask_to_py, mat3_to_py, require_valid_confidence, unpack_mat3, unpack_point_pair,
+};
 
 /// Result of a two-view pose estimate. Field access mirrors the Rust
 /// `TwoViewResult`; all matrices are row-major float64.
@@ -160,35 +162,38 @@ fn result_to_py(py: Python<'_>, result: TwoViewResult) -> PyTwoViewPose {
 
 // --- solver pyclasses -----------------------------------------------------
 
-/// RANSAC parameters of an epipolar solver pyclass: its five Python arguments
-/// over [`RansacParams::DEFAULT`].
+/// RANSAC parameters of an epipolar solver pyclass: its six Python arguments
+/// over [`RansacParams::DEFAULT`]. Fails on an invalid `confidence`.
 fn solver_ransac(
     max_iterations: usize,
     threshold: f64,
     min_inliers: usize,
     seed: Option<u64>,
     refit: bool,
-) -> RansacParams {
-    RansacParams {
+    confidence: f64,
+) -> PyResult<RansacParams> {
+    require_valid_confidence(confidence)?;
+    Ok(RansacParams {
         max_iterations,
         threshold,
         min_inliers,
         random_seed: seed,
+        confidence,
         refit,
-        ..RansacParams::DEFAULT
-    }
+    })
 }
 
-/// `name(max_iterations=…, threshold=…, min_inliers=…, seed=…, refit=…)` with
-/// Python literals (`1.0`, `None`, `False`), as the constructor accepts them.
+/// `name(max_iterations=…, threshold=…, min_inliers=…, seed=…, refit=…,
+/// confidence=…)` with Python literals (`1.0`, `None`, `False`), as the
+/// constructor accepts them.
 fn solver_repr(name: &str, ransac: &RansacParams) -> String {
     let seed = ransac
         .random_seed
         .map_or_else(|| "None".to_string(), |s| s.to_string());
     let refit = if ransac.refit { "True" } else { "False" };
     format!(
-        "{name}(max_iterations={}, threshold={:?}, min_inliers={}, seed={seed}, refit={refit})",
-        ransac.max_iterations, ransac.threshold, ransac.min_inliers
+        "{name}(max_iterations={}, threshold={:?}, min_inliers={}, seed={seed}, refit={refit}, confidence={:?})",
+        ransac.max_iterations, ransac.threshold, ransac.min_inliers, ransac.confidence
     )
 }
 
@@ -210,6 +215,8 @@ fn solver_repr(name: &str, ransac: &RansacParams) -> String {
 ///     seed: RNG seed. Default 0; `None` draws a random one.
 ///     refit: LO-RANSAC (local optimization of every new best minimal
 ///         model that gains support, then DEGENSAC once). Default True.
+///     confidence: keyword-only; target probability of an all-inlier
+///         sample, finite and strictly in `(0, 1)`. Default 0.999999.
 #[pyclass(name = "Fundamental7ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyFundamental7ptSolver {
@@ -220,7 +227,7 @@ pub struct PyFundamental7ptSolver {
 impl PyFundamental7ptSolver {
     #[new]
     #[pyo3(
-        text_signature = "(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
+        text_signature = "(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True, *, confidence=0.999999)"
     )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
@@ -228,6 +235,8 @@ impl PyFundamental7ptSolver {
         min_inliers = RansacParams::DEFAULT.min_inliers,
         seed = RansacParams::DEFAULT.random_seed,
         refit = RansacParams::DEFAULT.refit,
+        *,
+        confidence = RansacParams::DEFAULT.confidence,
     ))]
     fn new(
         max_iterations: usize,
@@ -235,12 +244,20 @@ impl PyFundamental7ptSolver {
         min_inliers: usize,
         seed: Option<u64>,
         refit: bool,
-    ) -> Self {
-        Self {
+        confidence: f64,
+    ) -> PyResult<Self> {
+        Ok(Self {
             inner: Fundamental7ptSolver {
-                ransac: solver_ransac(max_iterations, threshold, min_inliers, seed, refit),
+                ransac: solver_ransac(
+                    max_iterations,
+                    threshold,
+                    min_inliers,
+                    seed,
+                    refit,
+                    confidence,
+                )?,
             },
-        }
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -268,6 +285,8 @@ impl PyFundamental7ptSolver {
 ///     seed: RNG seed. Default 0; `None` draws a random one.
 ///     refit: LO-RANSAC (local optimization of every new best minimal
 ///         model that gains support, then DEGENSAC once). Default True.
+///     confidence: keyword-only; target probability of an all-inlier
+///         sample, finite and strictly in `(0, 1)`. Default 0.999999.
 #[pyclass(name = "Fundamental8ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyFundamental8ptSolver {
@@ -278,7 +297,7 @@ pub struct PyFundamental8ptSolver {
 impl PyFundamental8ptSolver {
     #[new]
     #[pyo3(
-        text_signature = "(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
+        text_signature = "(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True, *, confidence=0.999999)"
     )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
@@ -286,6 +305,8 @@ impl PyFundamental8ptSolver {
         min_inliers = RansacParams::DEFAULT.min_inliers,
         seed = RansacParams::DEFAULT.random_seed,
         refit = RansacParams::DEFAULT.refit,
+        *,
+        confidence = RansacParams::DEFAULT.confidence,
     ))]
     fn new(
         max_iterations: usize,
@@ -293,12 +314,20 @@ impl PyFundamental8ptSolver {
         min_inliers: usize,
         seed: Option<u64>,
         refit: bool,
-    ) -> Self {
-        Self {
+        confidence: f64,
+    ) -> PyResult<Self> {
+        Ok(Self {
             inner: Fundamental8ptSolver {
-                ransac: solver_ransac(max_iterations, threshold, min_inliers, seed, refit),
+                ransac: solver_ransac(
+                    max_iterations,
+                    threshold,
+                    min_inliers,
+                    seed,
+                    refit,
+                    confidence,
+                )?,
             },
-        }
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -326,6 +355,8 @@ impl PyFundamental8ptSolver {
 ///     seed: RNG seed. Default 0; `None` draws a random one.
 ///     refit: LO-RANSAC (robust Levenberg–Marquardt in `(R, t)` of every new
 ///         best minimal model). Default True.
+///     confidence: keyword-only; target probability of an all-inlier
+///         sample, finite and strictly in `(0, 1)`. Default 0.999999.
 #[pyclass(name = "EssentialNister5ptSolver", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyEssentialNister5ptSolver {
@@ -336,7 +367,7 @@ pub struct PyEssentialNister5ptSolver {
 impl PyEssentialNister5ptSolver {
     #[new]
     #[pyo3(
-        text_signature = "(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
+        text_signature = "(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True, *, confidence=0.999999)"
     )]
     #[pyo3(signature = (
         max_iterations = RansacParams::DEFAULT.max_iterations,
@@ -344,6 +375,8 @@ impl PyEssentialNister5ptSolver {
         min_inliers = RansacParams::DEFAULT.min_inliers,
         seed = RansacParams::DEFAULT.random_seed,
         refit = RansacParams::DEFAULT.refit,
+        *,
+        confidence = RansacParams::DEFAULT.confidence,
     ))]
     fn new(
         max_iterations: usize,
@@ -351,12 +384,20 @@ impl PyEssentialNister5ptSolver {
         min_inliers: usize,
         seed: Option<u64>,
         refit: bool,
-    ) -> Self {
-        Self {
+        confidence: f64,
+    ) -> PyResult<Self> {
+        Ok(Self {
             inner: EssentialNister5ptSolver {
-                ransac: solver_ransac(max_iterations, threshold, min_inliers, seed, refit),
+                ransac: solver_ransac(
+                    max_iterations,
+                    threshold,
+                    min_inliers,
+                    seed,
+                    refit,
+                    confidence,
+                )?,
             },
-        }
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -612,7 +653,7 @@ impl PyTwoViewEstimator {
 ///     k2: `(3, 3)` float64 intrinsics for view 2. If `None`, reuses `k1`.
 ///     ransac_threshold: epipolar-arm inlier threshold in pixels (Sampson
 ///                       distance). Default 0.5.
-///     max_iterations: RANSAC iteration cap. Default 1000.
+///     max_iterations: epipolar-arm RANSAC iteration cap. Default 1000.
 ///     min_inliers_f / min_inliers_h: required inliers to accept each model.
 ///         Default 15 each. Both arms run LO-RANSAC, as in Rust.
 ///     homography_inlier_ratio: prefer H when
@@ -626,6 +667,11 @@ impl PyTwoViewEstimator {
 ///         with `[0.5, 0.25]` annealing) or `"none"` (skip refinement).
 ///     homography_threshold: keyword-only; homography-arm inlier threshold
 ///         in pixels (transfer error). Default 1.0.
+///     homography_max_iterations: keyword-only; homography-arm RANSAC
+///         iteration cap. Default 2000.
+///     confidence: keyword-only; epipolar-arm target probability of an
+///         all-inlier sample, finite and strictly in `(0, 1)`. Default
+///         0.999999. The homography arm keeps 0.99.
 ///
 /// Returns:
 ///     `TwoViewPose` with rotation, unit translation direction, inlier mask,
@@ -634,7 +680,7 @@ impl PyTwoViewEstimator {
 /// Raises ValueError on bad shapes, unknown `solver`/`refine` value, or RANSAC failure.
 #[pyfunction(name = "two_view_estimate")]
 #[pyo3(
-    text_signature = "(pts1, pts2, k1, k2=None, ransac_threshold=0.5, max_iterations=1000, min_inliers_f=15, min_inliers_h=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0, solver='fundamental_7pt', refine='lm', *, homography_threshold=1.0)"
+    text_signature = "(pts1, pts2, k1, k2=None, ransac_threshold=0.5, max_iterations=1000, min_inliers_f=15, min_inliers_h=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0, solver='fundamental_7pt', refine='lm', *, homography_threshold=1.0, homography_max_iterations=2000, confidence=0.999999)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -652,6 +698,8 @@ impl PyTwoViewEstimator {
     refine="lm",
     *,
     homography_threshold=TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.threshold,
+    homography_max_iterations=TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.max_iterations,
+    confidence=RansacParams::DEFAULT.confidence,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn two_view_estimate_py(
@@ -670,7 +718,10 @@ pub fn two_view_estimate_py(
     solver: &str,
     refine: &str,
     homography_threshold: f64,
+    homography_max_iterations: usize,
+    confidence: f64,
 ) -> PyResult<PyTwoViewPose> {
+    require_valid_confidence(confidence)?;
     let (x1, x2, k1_mat, k2_mat) = unpack_two_view_inputs(&pts1, &pts2, &k1, k2.as_ref())?;
 
     // The rest of each arm's settings from the Rust defaults.
@@ -679,10 +730,11 @@ pub fn two_view_estimate_py(
         threshold: ransac_threshold,
         min_inliers: min_inliers_f,
         random_seed: seed,
+        confidence,
         ..RansacParams::DEFAULT
     };
     let ransac_h = RansacParams {
-        max_iterations,
+        max_iterations: homography_max_iterations,
         threshold: homography_threshold,
         min_inliers: min_inliers_h,
         random_seed: seed,

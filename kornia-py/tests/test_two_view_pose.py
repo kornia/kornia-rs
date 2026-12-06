@@ -270,7 +270,8 @@ def test_solver_repr_round_trips():
 
     f7 = K.k3d.Fundamental7ptSolver(max_iterations=900, seed=None, refit=True)
     assert repr(f7) == (
-        "Fundamental7ptSolver(max_iterations=900, threshold=0.5, min_inliers=15, seed=None, refit=True)"
+        "Fundamental7ptSolver(max_iterations=900, threshold=0.5, min_inliers=15, seed=None, refit=True,"
+        " confidence=0.999999)"
     )
 
     e = K.k3d.EssentialNister5ptSolver(seed=99)
@@ -329,7 +330,8 @@ def test_two_view_defaults_are_the_rust_defaults():
         assert pose.model_type == "homography"
         np.testing.assert_array_equal(pose.model, h_refit)
     assert repr(K.k3d.Fundamental8ptSolver()) == (
-        "Fundamental8ptSolver(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True)"
+        "Fundamental8ptSolver(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True,"
+        " confidence=0.999999)"
     )
 
 
@@ -341,7 +343,8 @@ def test_two_view_signatures_show_the_defaults():
         return {n: p.default for n, p in inspect.signature(f).parameters.items()
                 if p.default is not inspect.Parameter.empty}
 
-    solver = {"max_iterations": 1000, "threshold": 0.5, "min_inliers": 15, "seed": 0, "refit": True}
+    solver = {"max_iterations": 1000, "threshold": 0.5, "min_inliers": 15, "seed": 0, "refit": True,
+              "confidence": 0.999999}
     assert defaults(K.k3d.Fundamental7ptSolver) == solver
     assert defaults(K.k3d.Fundamental8ptSolver) == solver
     assert defaults(K.k3d.EssentialNister5ptSolver) == solver
@@ -355,6 +358,7 @@ def test_two_view_signatures_show_the_defaults():
         "min_inliers_f": 15,
         "min_inliers_h": 15, "homography_inlier_ratio": 0.8, "min_parallax_deg": 1.0,
         "seed": 0, "solver": "fundamental_7pt", "refine": "lm",
+        "homography_max_iterations": 2000, "confidence": 0.999999,
     }
 
 
@@ -383,3 +387,25 @@ def test_default_epipolar_solver_is_the_seven_point_solver():
     for pose in (explicit, via_fn, via_fn_explicit):
         np.testing.assert_array_equal(pose.rotation, default.rotation)
         np.testing.assert_array_equal(pose.translation, default.translation)
+
+
+def test_two_view_confidence_and_homography_budget_keywords():
+    """The epipolar arm's confidence is settable (and validated) on the solver
+    classes and `two_view_estimate`; the homography arm keeps its own budget,
+    so `max_iterations` caps the epipolar arm only."""
+    pts1, pts2 = _planar_pair(seed=1, noise=0.1)
+    solver = K.k3d.Fundamental7ptSolver(confidence=0.9999)
+    assert "confidence=0.9999)" in repr(solver)
+    for bad in (0.0, 1.0, float("nan")):
+        with pytest.raises(ValueError):
+            K.k3d.Fundamental7ptSolver(confidence=bad)
+        with pytest.raises(ValueError):
+            K.k3d.two_view_estimate(pts1, pts2, K_MH01, confidence=bad)
+    h_refit, _ = K.k3d.find_homography(
+        pts1, pts2, method=8, ransac_threshold=1.0, max_iterations=2000, min_inliers=15, seed=0
+    )
+    for max_iterations in (1000, 50):
+        pose = K.k3d.two_view_estimate(pts1, pts2, K_MH01, max_iterations=max_iterations)
+        assert pose.model_type == "homography"
+        np.testing.assert_array_equal(pose.model, h_refit)
+

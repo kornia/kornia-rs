@@ -163,7 +163,7 @@ fn bench_ransac_fundamental(c: &mut Criterion) {
             min_inliers: 10,
             random_seed: Some(42),
             refit: false,
-            ..Default::default()
+            confidence: 0.9999,
         };
         // Setup guard, in exact integer arithmetic so the bound itself passes.
         let found = ransac_fundamental(&x1, &x2, &params).unwrap();
@@ -216,7 +216,7 @@ fn bench_ransac_homography_refit(c: &mut Criterion) {
             min_inliers: H_REFIT_MIN_INLIERS,
             random_seed: Some(42),
             refit: true,
-            ..Default::default()
+            confidence: 0.9999,
         };
         let res = ransac_homography(&x1, &x2, &params).expect("setup: RANSAC must find H");
         assert!(

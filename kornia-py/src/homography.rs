@@ -347,7 +347,7 @@ pub fn find_essential_py(
 ///         units, inclusive (default `0.0005`, Rust
 ///         `RansacParams::DEFAULT_NORMALIZED`).
 ///     max_iterations: RANSAC iteration cap (default 1000, Rust
-///         `RansacParams::DEFAULT`).
+///         `RansacParams::DEFAULT_NORMALIZED`).
 ///     min_inliers: minimum inliers required for a valid fit (default 5, the
 ///         minimal sample size for OpenCV parity; Rust `RansacParams::DEFAULT`
 ///         uses 15).
@@ -355,7 +355,7 @@ pub fn find_essential_py(
 ///         a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier 5-point sample, finite
 ///         and strictly in `(0, 1)` (default 0.999999, Rust
-///         `RansacParams::DEFAULT`).
+///         `RansacParams::DEFAULT_NORMALIZED`).
 ///     refit: LO-RANSAC, as in `find_essential` (default `True`).
 ///
 /// Returns:
