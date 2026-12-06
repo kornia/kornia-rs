@@ -1155,8 +1155,9 @@ const STURM_REMAINDER_TOL: f64 = 1e-13;
 const STURM_REFINE_MAX_ITERATIONS: usize = 80;
 /// Relative step (or bracket width) at which a refined root is final.
 const STURM_ROOT_REL_TOL: f64 = 1e-15;
-/// Interval halvings at most while isolating roots; a cluster still unsplit
-/// there is taken as a multiple root.
+/// Interval halvings at most while isolating roots. A cluster still unsplit
+/// there lies in a bracket `4·2⁻⁵⁰` wide (scaled units), at the refinement's
+/// own stopping width, and is taken as a multiple root at its midpoint.
 const STURM_MAX_DEPTH: u8 = 50;
 /// Floor of `|u|` in the relative stopping tests, so a root at zero stops.
 const STURM_ROOT_FLOOR: f64 = 1e-300;
@@ -1179,9 +1180,12 @@ const REDUCED_PIVOT_TOL: f64 = 1e-12;
 /// with z rescaled by a root-magnitude bound so the coefficients stay in range. Real roots are
 /// isolated by Sturm counts on `[−R, R]` and refined by Newton safeguarded by bisection.
 /// About twice as fast as the QR iteration of [`eigenvalues_10`], which stays
-/// as the fallback: `None` (non-finite data, an overflowing scale) sends the
-/// caller there. On 3000 synthetic samples the two agree on the real roots to
-/// 1e-6 relative in all but two.
+/// as the fallback. `None` sends the caller there: non-finite data or an
+/// overflowing scale; an isolated interval above [`STURM_MAX_DEPTH`] whose
+/// ends have the same sign (a near-double root that the truncated Sturm
+/// sequence counted once, which bisection cannot locate); or more pending
+/// intervals than [`STURM_STACK`]. On 3000 synthetic samples the result
+/// matches the QR iteration's real roots to 1e-6 relative in all but two.
 fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
     if mz.iter().flatten().any(|v| !v.is_finite()) {
         return None;
@@ -1296,10 +1300,12 @@ fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
         }
         n
     };
-    // `None` when the interval holds no sign change: an even-multiplicity
-    // root, or a near-double one the truncated sequence counted once, which
-    // bisection cannot locate; the caller then falls back to QR.
-    let refine = |mut lo: f64, mut hi: f64| -> Option<f64> {
+    // An interval without a sign change holds an even-multiplicity root or a
+    // near-double one the truncated sequence counted once. At the depth limit
+    // (`located`) the bracket is already at the stopping width and its
+    // midpoint is the root; above it bisection cannot locate the root, so
+    // `None` sends the caller to QR.
+    let refine = |mut lo: f64, mut hi: f64, located: bool| -> Option<f64> {
         let (mut flo, fhi) = (eval(&q, 10, lo), eval(&q, 10, hi));
         if flo == 0.0 {
             return Some(lo);
@@ -1308,7 +1314,7 @@ fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
             return Some(hi);
         }
         if (flo > 0.0) == (fhi > 0.0) {
-            return None;
+            return located.then_some(0.5 * (lo + hi));
         }
         let mut u = 0.5 * (lo + hi);
         for _ in 0..STURM_REFINE_MAX_ITERATIONS {
@@ -1353,7 +1359,7 @@ fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
             continue;
         }
         if count == 1 || depth >= STURM_MAX_DEPTH {
-            let u = refine(lo, hi)?;
+            let u = refine(lo, hi, depth >= STURM_MAX_DEPTH)?;
             for _ in 0..count.min(10 - n) {
                 roots[n] = u * s;
                 n += 1;
@@ -1381,7 +1387,8 @@ fn real_roots_sturm(mz: &[[f64; 10]; 10]) -> Option<([f64; 10], usize)> {
 /// [`back_substitute`] using the trivial rows of `M_z`. With
 /// `v = (1, x, y, z, x², xy, xz, y², yz, z²)`, rows 0–3 give `v₃ = z`, `v₆ = z·x`, `v₈ = z·y`,
 /// `v₉ = z²`; rows 4–9 are then six linear equations in `(x, y, x², xy, y²)`, solved in least
-/// squares (5×5 normal equations). `None` when a pivot falls below
+/// squares (5×5 normal equations, nalgebra's Cholesky). `None` when the
+/// factorization fails or a pivot (squared diagonal of the factor) falls below
 /// [`REDUCED_PIVOT_TOL`] of the largest diagonal entry (the normal equations
 /// square the condition number), so the caller runs the full 9×9
 /// back-substitution.
@@ -1410,36 +1417,16 @@ fn back_substitute_reduced(mz: &[[f64; 10]; 10], z: f64) -> Option<(f64, f64)> {
             }
         }
     }
-    // Gaussian elimination with partial pivoting on the 5×5 system.
     let floor = REDUCED_PIVOT_TOL * (0..5).map(|i| ata[i][i]).fold(0.0, f64::max);
-    for c in 0..5 {
-        let mut p = c;
-        for r in c + 1..5 {
-            if ata[r][c].abs() > ata[p][c].abs() {
-                p = r;
-            }
-        }
-        if ata[p][c].is_nan() || ata[p][c].abs() <= floor {
-            return None;
-        }
-        ata.swap(c, p);
-        atb.swap(c, p);
-        for r in c + 1..5 {
-            let f = ata[r][c] / ata[c][c];
-            for k in c..5 {
-                ata[r][k] -= f * ata[c][k];
-            }
-            atb[r] -= f * atb[c];
-        }
+    let chol = nalgebra::SMatrix::<f64, 5, 5>::from_fn(|r, c| ata[r][c]).cholesky()?;
+    let l = chol.l_dirty();
+    if (0..5).any(|i| {
+        let pivot = l[(i, i)] * l[(i, i)];
+        pivot.is_nan() || pivot <= floor
+    }) {
+        return None;
     }
-    let mut u = [0.0f64; 5];
-    for c in (0..5).rev() {
-        let mut acc = atb[c];
-        for k in c + 1..5 {
-            acc -= ata[c][k] * u[k];
-        }
-        u[c] = acc / ata[c][c];
-    }
+    let u = chol.solve(&nalgebra::SVector::<f64, 5>::from_column_slice(&atb));
     (u[0].is_finite() && u[1].is_finite()).then_some((u[0], u[1]))
 }
 
@@ -2232,6 +2219,46 @@ mod tests {
         }
         assert!(n >= 2000, "{n} roots");
         assert!(ok * 100 >= n * 99, "{ok}/{n} within 1e-6");
+    }
+
+    /// Rows 4–9 of an action matrix whose reduced system (at z = 0:
+    /// `a = (m1, m2, m4, m5, m7)`, `b = −m0`) is consistent with `truth`;
+    /// with `near_dependent`, column 1 is column 0 plus that multiple of
+    /// column 2.
+    fn reduced_system(near_dependent: Option<f64>) -> [[f64; 10]; 10] {
+        let rows = [
+            [1.0, 0.2, -0.3, 0.5, 0.1],
+            [0.4, -1.0, 0.7, 0.2, -0.6],
+            [-0.5, 0.3, 1.0, -0.4, 0.2],
+            [0.2, 0.8, -0.1, 1.0, 0.3],
+            [0.6, -0.2, 0.4, 0.3, 1.0],
+            [-0.3, 0.5, 0.2, -0.7, 0.4],
+        ];
+        let truth = [0.7, -0.4, 0.49, -0.28, 0.16];
+        let mut mz = [[0.0f64; 10]; 10];
+        for (k, row) in rows.iter().enumerate() {
+            let mut a = *row;
+            if let Some(eps) = near_dependent {
+                a[1] = a[0] + eps * a[2];
+            }
+            let b: f64 = a.iter().zip(&truth).map(|(p, q)| p * q).sum();
+            let m = &mut mz[4 + k];
+            (m[1], m[2], m[4], m[5], m[7]) = (a[0], a[1], a[2], a[3], a[4]);
+            m[0] = -b;
+        }
+        mz
+    }
+
+    #[test]
+    fn reduced_back_substitution_declines_a_near_singular_system() {
+        let (x, y) = back_substitute_reduced(&reduced_system(None), 0.0).expect("well conditioned");
+        assert!(
+            (x - 0.7).abs() < 1e-12 && (y + 0.4).abs() < 1e-12,
+            "{x} {y}"
+        );
+        // Pivot ≈ 1e-18 of the diagonal: an absolute 1e-300 floor would
+        // solve it; the relative one hands it to the 9×9 back-substitution.
+        assert!(back_substitute_reduced(&reduced_system(Some(1e-9)), 0.0).is_none());
     }
 
     #[test]
