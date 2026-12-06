@@ -101,16 +101,48 @@ jobs:
               failures.push('❌ **Self-review requests changes**: address its findings, re-run the skill and paste the new output before a maintainer reviews.');
             }
 
-            // Library code needs the reuse search log (kornia-code-review section 0b).
-            // Only file names are read through the API; the PR's code is never checked out.
+            // Library source code needs the reuse search log (kornia-code-review section 0b).
+            // Only file metadata is read through the API; the PR's code is never checked out.
+            const LIBRARY_SOURCE = /^(?:crates\/.+\.(?:rs|c|cc|cpp|cxx|cu|cuh|h|hpp)|kornia-py\/src\/.+\.rs|kornia-py\/python\/kornia_rs\/.+\.py|kornia-cpp\/(?:src|include)\/.+\.(?:rs|c|cc|cpp|cxx|h|hpp))$/i;
+            /**
+             * Return true when a PR file entry adds lines to a library source file,
+             * copies a file into library source, renames a non-library file into
+             * library source (or lacks a `previous_filename`), or lacks a numeric
+             * `additions` count (failing closed). Non-source files such as Markdown
+             * docs under `crates/`, `.pyi` typing stubs, pure deletions or
+             * intra-library renames (`additions === 0`), and edits that add only
+             * `//` comments (`addsOnlyComments`) do not require a `Reuse searches`
+             * block.
+             */
+            function touchesLibrarySource(file) {
+              if (!LIBRARY_SOURCE.test(file.filename)) return false;
+              if (file.status === 'copied') return true;
+              if (file.status === 'renamed' && (!file.previous_filename || !LIBRARY_SOURCE.test(file.previous_filename))) {
+                return true;
+              }
+              if (typeof file.additions !== 'number') return true;
+              return file.additions > 0 && !addsOnlyComments(file);
+            }
+            /**
+             * Return true when every added line of a non-Python library file is
+             * blank or a `//` comment (`//`, `///`, `//!`), so a rustdoc-only edit
+             * counts as docs. Fails closed (returns false) for Python files, when
+             * the API omits the patch (large diffs), or on any other added line,
+             * block comments included.
+             */
+            function addsOnlyComments(file) {
+              if (/\.py$/i.test(file.filename) || typeof file.patch !== 'string') return false;
+              const added = file.patch.split('\n').filter(l => l.startsWith('+'));
+              return added.length > 0 && added.every(l => /^\+\s*(?:\/\/.*)?$/.test(l));
+            }
             if (failures.length === 0) {
               const files = await github.paginate(github.rest.pulls.listFiles, {
                 owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100
               });
-              const library = files.some(f => /^(crates\/|kornia-py\/src\/|kornia-cpp\/src\/)/.test(f.filename));
+              const library = files.some(touchesLibrarySource);
               const reuse = srText.match(/Reuse searches:([\s\S]*?)(?=\n\s*Skill gaps:|$)/i);
               if (library && !(reuse && /^\s*\$ /m.test(reuse[1]))) {
-                failures.push(`❌ **Reuse searches missing**: this PR changes library code; the Self-review needs the \`Reuse searches\` block with the commands run and their hits. See ${SKILL} section 0b.`);
+                failures.push(`❌ **Reuse searches missing**: this PR changes library source code; the Self-review needs the \`Reuse searches\` block with the commands run and their hits. See ${SKILL} section 0b.`);
               }
             }
             warnings.unshift(...failures);
@@ -120,7 +152,7 @@ jobs:
               const commentBody = '## ⚠️ PR Validation Warnings\n\n' +
                 warnings.join('\n\n') + '\n\n' +
                 '---\n\n' +
-                '**Note**: This PR can remain open, but please address these issues to ensure a smooth review process. For more information, see our [Contributing Guide](https://github.com/${{ github.repository }}/blob/main/CONTRIBUTING.md).';
+                '**Note**: Address these before a maintainer reviews. A separate check closes a PR whose linked issue is not assigned to its author (AI_POLICY.md section 6). For more information, see our [Contributing Guide](https://github.com/${{ github.repository }}/blob/main/CONTRIBUTING.md).';
 
               // Check if we already posted a comment
               const comments = await github.rest.issues.listComments({

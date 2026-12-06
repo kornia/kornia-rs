@@ -710,6 +710,22 @@ pub fn solve_ap3p_multi(
     points_image: &[Vec2F32],
     k: &Mat3AF32,
 ) -> Result<Vec<PnPResult>, PnPError> {
+    let mut results = Vec::new();
+    solve_ap3p_multi_into(points_world, points_image, k, &mut results)?;
+    Ok(results)
+}
+
+/// Clear and fill `out` with all cheirality-passing AP3P roots.
+///
+/// This private variant lets RANSAC retain its candidate-buffer capacity
+/// between minimal draws.
+pub(super) fn solve_ap3p_multi_into(
+    points_world: &[Vec3AF32],
+    points_image: &[Vec2F32],
+    k: &Mat3AF32,
+    out: &mut Vec<PnPResult>,
+) -> Result<(), PnPError> {
+    out.clear();
     if points_world.len() != 3 || points_image.len() != 3 {
         return Err(PnPError::InsufficientCorrespondences {
             required: 3,
@@ -732,17 +748,16 @@ pub fn solve_ap3p_multi(
         ));
     }
 
-    let mut results = Vec::new();
     for i in 0..n_solutions as usize {
         if all_positive_depths(&solutions_r[i], &solutions_t[i], &world_points) {
-            results.push(to_pnp_result(&solutions_r[i], &solutions_t[i], None));
+            out.push(to_pnp_result(&solutions_r[i], &solutions_t[i], None));
         }
     }
 
-    if results.is_empty() {
+    if out.is_empty() {
         Err(PnPError::CheiralityCheckFailed)
     } else {
-        Ok(results)
+        Ok(())
     }
 }
 
@@ -842,6 +857,34 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn multi_into_reuses_and_replaces_the_output_buffer() -> Result<(), PnPError> {
+        let k = k_default();
+        let world = [
+            Vec3AF32::new(0.0, 0.0, 1.0),
+            Vec3AF32::new(0.1, 0.0, 1.0),
+            Vec3AF32::new(0.0, 0.1, 1.0),
+        ];
+        let image = [
+            Vec2F32::new(640.0, 480.0),
+            Vec2F32::new(720.0, 480.0),
+            Vec2F32::new(640.0, 560.0),
+        ];
+        let mut out = Vec::with_capacity(4);
+        let allocation = out.as_ptr();
+        solve_ap3p_multi_into(&world, &image, &k, &mut out)?;
+        assert_eq!(out.as_ptr(), allocation);
+        let first = out.len();
+
+        solve_ap3p_multi_into(&world, &image, &k, &mut out)?;
+        assert_eq!(out.len(), first);
+        assert_eq!(out.as_ptr(), allocation);
+
+        assert!(solve_ap3p_multi_into(&world[..2], &image[..2], &k, &mut out).is_err());
+        assert!(out.is_empty());
         Ok(())
     }
 

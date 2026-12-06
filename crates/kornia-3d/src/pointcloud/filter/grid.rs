@@ -8,8 +8,9 @@
 
 use std::ops::Range;
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
+use crate::pointcloud::dist2;
 use crate::voxel::{CellRuns, VoxelLayout};
 
 /// `(dx, dy)` columns of the 27-cell block.
@@ -257,12 +258,6 @@ pub(super) fn resize_for_overwrite<T: Clone>(buf: &mut Vec<T>, n: usize, fill: T
     } else {
         buf.truncate(n);
     }
-}
-
-#[inline]
-fn dist2(a: &[f64; 3], b: &[f64; 3]) -> f64 {
-    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
 }
 
 /// Per input point, whether at least `cap` points (itself included) lie

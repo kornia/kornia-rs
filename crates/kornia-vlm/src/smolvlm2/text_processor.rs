@@ -7,11 +7,11 @@ use std::fs;
 
 use candle_core::{DType, IndexOp, Tensor};
 use candle_transformers::generation::{LogitsProcessor, Sampling};
-use hf_hub::api::sync::Api;
 use minijinja::{context, AutoEscape, Environment};
 use serde::Serialize;
 use tokenizers::Tokenizer;
 
+use crate::hub::HubClient;
 use crate::smolvlm2::{SmolVlm2Config, SmolVlm2Error};
 
 #[allow(dead_code)] // TODO: implement System role support
@@ -57,17 +57,20 @@ pub struct TextProcessor {
 impl TextProcessor {
     const EPSILON: f32 = 1e-5;
 
-    pub fn new(identifier: String, config: SmolVlm2Config) -> Result<Self, SmolVlm2Error> {
+    /// Creates a new `TextProcessor` by loading `tokenizer_config.json` and the tokenizer
+    /// for `identifier` via `client`.
+    pub(crate) fn new(
+        identifier: String,
+        config: SmolVlm2Config,
+        client: &HubClient,
+    ) -> Result<Self, SmolVlm2Error> {
         let logits_processor = if config.do_sample {
             LogitsProcessor::new(config.seed, Some(config.temp), Some(config.top_p))
         } else {
             LogitsProcessor::from_sampling(config.seed, Sampling::ArgMax)
         };
 
-        let api = Api::new()?;
-        let repo = api.model(identifier.clone());
-
-        let path = repo.get("tokenizer_config.json")?;
+        let path = client.download_file(&identifier, "tokenizer_config.json", None)?;
         let data = fs::read_to_string(path.clone())?;
         let tokenizer_config = serde_json::from_str::<serde_json::Value>(&data)?;
         let template_str = tokenizer_config["chat_template"]
@@ -263,9 +266,12 @@ impl TextProcessor {
             .decode(&encodings, false)?)
     }
 
+    /// Clears the conversation, including a pending generation prompt, so the next
+    /// message may come from any role.
     pub fn clear_history(&mut self) {
         self.message_history.clear();
         self.formatted_history.clear();
+        self.previously_added_generation_prompt = false;
     }
 
     pub fn sample_logits(&mut self, raw_logits: &Tensor) -> Result<u32, SmolVlm2Error> {
@@ -324,22 +330,26 @@ impl Default for TextProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::smolvlm2::SmolVlm2;
+
+    /// A one-token tokenizer: `reformat_*` tokenizes what it renders, and these
+    /// tests assert only on the rendered text.
+    const STUB_TOKENIZER: &str = r#"{"version": "1.0", "truncation": null, "padding": null,
+        "added_tokens": [], "normalizer": null, "pre_tokenizer": null, "post_processor": null,
+        "decoder": null, "model": {"type": "WordLevel", "vocab": {"<unk>": 0}, "unk_token": "<unk>"}}"#;
+
+    /// The processor `SmolVlm2` builds, with its chat template and a stub tokenizer.
+    fn processor() -> TextProcessor {
+        let mut processor = TextProcessor::default()
+            .with_template_string(SmolVlm2::<1>::UPDATED_VIDEO_CHAT_TEMPLATE.to_string())
+            .unwrap();
+        processor.tokenizer = Some(Tokenizer::from_bytes(STUB_TOKENIZER).unwrap());
+        processor
+    }
 
     #[test]
-    #[ignore = "Requires downloading config files from HuggingFace"]
     fn test_text_rendering() {
-        let mut preprocessor = TextProcessor::new(
-            "HuggingFaceTB/SmolVLM2-2.2B-Instruct".to_string(),
-            SmolVlm2Config {
-                do_sample: false,
-                seed: 42,
-                temp: 1.0,
-                top_p: 0.9,
-                repeat_penalty: 1.0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut preprocessor = processor();
 
         let formatted = preprocessor
             .reformat_with_additional_prompts(
@@ -495,20 +505,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires downloading config files from HuggingFace"]
     fn test_add_generation_prompt_after_assistant() {
-        let mut preprocessor = TextProcessor::new(
-            "HuggingFaceTB/SmolVLM2-2.2B-Instruct".to_string(),
-            SmolVlm2Config {
-                seed: 42,
-                temp: 1.0,
-                top_p: 0.9,
-                repeat_penalty: 1.0,
-                do_sample: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut preprocessor = processor();
 
         let formatted = preprocessor
             .reformat_with_additional_prompts(
@@ -529,20 +527,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires downloading config files from HuggingFace"]
     fn test_add_no_message() {
-        let mut preprocessor = TextProcessor::new(
-            "HuggingFaceTB/SmolVLM2-2.2B-Instruct".to_string(),
-            SmolVlm2Config {
-                seed: 42,
-                temp: 1.0,
-                top_p: 0.9,
-                repeat_penalty: 1.0,
-                do_sample: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut preprocessor = processor();
 
         let formatted = preprocessor
             .reformat_with_additional_prompts(vec![], true)
@@ -552,20 +538,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires downloading config files from HuggingFace"]
     fn test_add_non_assistant_after_generation_prompt() {
-        let mut preprocessor = TextProcessor::new(
-            "HuggingFaceTB/SmolVLM2-2.2B-Instruct".to_string(),
-            SmolVlm2Config {
-                seed: 42,
-                temp: 1.0,
-                top_p: 0.9,
-                repeat_penalty: 1.0,
-                do_sample: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut preprocessor = processor();
 
         let formatted = preprocessor
             .reformat_with_additional_prompts(

@@ -29,6 +29,7 @@ use crate::{
     resource::MemoryDomain,
     tensor::{Tensor, TensorError},
 };
+use alloc::{format, string::String};
 
 // ── Op enums ──────────────────────────────────────────────────────────────────
 
@@ -1001,7 +1002,7 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     mod cuda_parity {
-        use std::sync::Arc;
+        use alloc::sync::Arc;
 
         use cudarc::driver::CudaContext;
 
@@ -1018,7 +1019,7 @@ mod tests {
 
         fn zeros_dev(
             n: usize,
-            stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+            stream: &alloc::sync::Arc<cudarc::driver::CudaStream>,
         ) -> Tensor<f32, 1> {
             zeros_cuda::<f32, 1>([n], stream).unwrap()
         }
@@ -1028,7 +1029,8 @@ mod tests {
             let ctx = Arc::new(CudaContext::new(0).unwrap());
             let stream = ctx.default_stream();
 
-            for n in [1024, 1_000_000] {
+            // One partial block, then many with a partial last one.
+            for n in [255, 1_000_000] {
                 let data: Vec<f32> = (0..n)
                     .map(|i| (i as f32 / (n - 1).max(1) as f32) * 2.0 - 1.0)
                     .collect();
@@ -1132,7 +1134,8 @@ mod tests {
             let ctx = Arc::new(CudaContext::new(0).unwrap());
             let stream = ctx.default_stream();
 
-            for n in [1024, 1_000_000] {
+            // One partial block, then many with a partial last one.
+            for n in [255, 1_000_000] {
                 let a_data: Vec<f32> = (0..n)
                     .map(|i| (i as f32 / (n - 1).max(1) as f32) * 2.0 - 0.5)
                     .collect();
@@ -1170,7 +1173,8 @@ mod tests {
             let ctx = Arc::new(CudaContext::new(0).unwrap());
             let stream = ctx.default_stream();
 
-            for n in [1024, 1_000_000] {
+            // One partial block, then many with a partial last one.
+            for n in [255, 1_000_000] {
                 // All-positive data in [1, 2) avoids catastrophic cancellation.
                 // GPU and CPU reductions accumulate in different orders, so the
                 // achievable relative error on f32 for 1M elements is ~1e-3.

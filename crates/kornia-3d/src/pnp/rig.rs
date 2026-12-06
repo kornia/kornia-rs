@@ -15,7 +15,7 @@ use super::PnPError;
 use crate::camera::Ray;
 use crate::pose::Pose3d;
 use crate::ransac::{run, Estimator, RansacConfig, Sampler, ThresholdConsensus};
-use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64};
+use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3F64};
 
 /// A 2D-3D match as a ray of a multi-camera rig, everything in the rig frame.
 #[derive(Debug, Clone, Copy)]
@@ -98,10 +98,7 @@ pub fn ap3p_lifted(matches: &[RayMatch; 3]) -> Vec<Pose3d> {
     if !spread_enough(scale) {
         return Vec::new();
     }
-    let world = (*matches).map(|m| {
-        let p = (m.point_world - centre) / scale;
-        Vec3AF32::new(p.x as f32, p.y as f32, p.z as f32)
-    });
+    let world = (*matches).map(|m| ((m.point_world - centre) / scale).as_vec3af32());
     let Ok(solutions) = solve_ap3p_multi(&world, &image, &Mat3AF32::IDENTITY) else {
         return Vec::new();
     };
@@ -110,9 +107,8 @@ pub fn ap3p_lifted(matches: &[RayMatch; 3]) -> Vec<Pose3d> {
     solutions
         .iter()
         .map(|solution| {
-            let r = Mat3F64::from(solution.rotation.as_dmat3());
-            let t = solution.translation;
-            let t = Vec3F64::new(f64::from(t.x), f64::from(t.y), f64::from(t.z));
+            let r = Mat3F64::from(solution.rotation);
+            let t = Vec3F64::from(solution.translation);
             Pose3d::new(
                 from_virtual * r,
                 from_virtual * (t * scale - r * centre) + origin,
@@ -168,10 +164,9 @@ pub fn ray_residual_sq(pose_world_to_rig: &Pose3d, m: &RayMatch) -> f64 {
 
 /// [`ap3p_lifted`] as a RANSAC [`Estimator`], with [`ray_residual_sq`] as its residual.
 ///
-/// It has no non-minimal solver: the driver's refit (the final one, and
-/// LO-RANSAC's) falls back to the default, a minimal fit on the first three
-/// inliers, which gives no pose when they come from different cameras. So
-/// the refit does not polish the pose as it does for least-squares estimators.
+/// It has no non-minimal solver: the default [`Estimator::refit`] is a no-op,
+/// so LO-RANSAC and final refit do not refine the pose beyond the best minimal
+/// sample.
 pub struct LiftedAp3pEstimator;
 
 impl Estimator for LiftedAp3pEstimator {
@@ -269,7 +264,7 @@ impl Sampler for PrefixSampler {
 /// # Returns
 ///
 /// The best pose with its inlier mask over `matches`, or `Ok(None)` when no
-/// draw gives a pose.
+/// draw gives a pose with at least one inlier.
 ///
 /// # Errors
 ///
@@ -307,7 +302,7 @@ pub fn ransac_lifted_ap3p(
     matches: &[RayMatch],
     hypothesis_count: usize,
     threshold_px: f64,
-    max_iterations: u32,
+    max_iterations: usize,
     seed: u64,
 ) -> Result<Option<RigPnPResult>, PnPError> {
     let prefix = hypothesis_count.min(matches.len());
@@ -331,7 +326,7 @@ pub fn ransac_lifted_ap3p(
     let threshold_sq = threshold_px * threshold_px;
     // No adaptive stop: see the rustdoc.
     let config = RansacConfig {
-        max_iters: max_iterations,
+        max_iterations,
         inlier_threshold: threshold_sq,
         confidence: 1.0,
         ..RansacConfig::default()

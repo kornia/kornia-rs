@@ -15,7 +15,7 @@ harness = false
 name = "bench_calibrate"
 
 [dependencies]
-kornia-3d = { workspace = true }
+kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }
