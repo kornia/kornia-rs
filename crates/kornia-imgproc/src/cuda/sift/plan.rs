@@ -269,11 +269,13 @@ impl SiftCuda {
         })
     }
 
-    /// Select the rotated-frame descriptor kernel.
+    /// Select fast orientation histogram accumulation and the rotated-frame descriptor kernel.
     ///
     /// Faster, and its cost does not grow with keypoint scale, but the
     /// descriptors are a sampling approximation of `cv::SIFT`'s rather than a
-    /// reproduction. Detection, orientation and the scale space are unaffected.
+    /// reproduction. Fast orientation uses shared atomic additions, whose summation
+    /// order can change keypoint angles. Detection and scale-space construction
+    /// are the same in both modes.
     pub fn set_fast_descriptor(&mut self, on: bool) {
         self.fast_descriptor = on;
     }
