@@ -858,6 +858,10 @@ pub fn gaussian_blur_u8<const C: usize>(
 
     Ok(())
 }
+/// Frames below this many pixels are blurred on the calling thread by the
+/// 3x3 u8 paths: splitting them over workers costs more than the blur.
+const SERIAL_BLUR_PIXELS: usize = 256 * 1024;
+
 /// Q8 weights of the 7-tap Gaussian that [`gaussian_blur_u8`] uses for
 /// `kernel_size = (7, 7)` and this `sigma`.
 pub(crate) fn gaussian_kernel_7_q8(sigma: f32) -> [u8; 7] {
@@ -1285,7 +1289,7 @@ fn gaussian_blur_3x3_binomial_u8<const C: usize>(
     let stride = cols * C;
 
     // Small image: single-thread to skip rayon overhead.
-    if rows * cols < 256 * 1024 {
+    if rows * cols < SERIAL_BLUR_PIXELS {
         binomial_blur_chunk_3x3::<C>(src, dst, rows, cols, 0, rows);
         return;
     }
@@ -1707,7 +1711,7 @@ fn gaussian_blur_3x3_binomial_u8_avx2<const C: usize>(
 ) {
     let stride = cols * C;
 
-    if rows * cols < 256 * 1024 {
+    if rows * cols < SERIAL_BLUR_PIXELS {
         binomial_blur_chunk_3x3_avx2::<C>(src, dst, rows, cols, 0, rows);
         return;
     }
@@ -1915,14 +1919,16 @@ fn gaussian_blur_sym_u8_avx2<const C: usize, const HALF: usize>(
     let padded_stride = (cols + 2 * HALF) * C;
     let (wx, wy) = (sym_weights::<HALF>(kx), sym_weights::<HALF>(ky));
 
-    // Below 256K px one strip on the calling thread: fanning a small frame
-    // out to every worker costs more than the blur (as in the binomial path).
-    let nthreads = if rows * cols < 256 * 1024 {
+    // 3x3 below `SERIAL_BLUR_PIXELS`: one strip on the calling thread, as the
+    // binomial 3x3 path does, since fanning a small frame out to every worker
+    // costs more than the blur. The 7x7 keeps its per-worker strips at every
+    // size (its mid-size frames gain from them).
+    let nthreads = if HALF == 1 && rows * cols < SERIAL_BLUR_PIXELS {
         1
     } else {
         crate::parallel::current_num_threads().max(1)
     };
-    let strip_h = rows.div_ceil(nthreads).max(16).min(rows);
+    let strip_h = rows.div_ceil(nthreads).max(1).min(rows);
     let strips: Vec<(usize, usize)> = (0..rows)
         .step_by(strip_h)
         .map(|s| (s, (s + strip_h).min(rows)))
@@ -2157,6 +2163,50 @@ mod tests {
     /// give the general Q8 path's bytes, for widths below and above one 32-byte
     /// vector, 1-px rows/columns, C = 1/3/4.
     #[cfg(target_arch = "x86_64")]
+    /// Through the public entry point, on a frame above `SERIAL_BLUR_PIXELS`
+    /// (so the frame is split into strips, each priming its own ring): the
+    /// symmetric AVX2 dispatch gives the general path's bytes.
+    #[test]
+    fn gaussian_blur_u8_sym_dispatch_matches_general_on_large_frames() -> Result<(), ImageError> {
+        fn check<const C: usize>(k: usize, sx: f32, sy: f32) -> Result<(), ImageError> {
+            let size = ImageSize {
+                width: 601,
+                height: 450,
+            };
+            let n = size.width * size.height * C;
+            let px: Vec<u8> = (0..n).map(|i| ((i * 2654435761usize) >> 9) as u8).collect();
+            let src = Image::<u8, C>::new(size, px)?;
+            let mut dst = Image::<u8, C>::from_size_val(size, 0)?;
+            gaussian_blur_u8(&src, &mut dst, (k, k), (sx, sy))?;
+            let ikx = quantize_kernel_256(&kernels::gaussian_kernel_1d(k, sx));
+            let iky = quantize_kernel_256(&kernels::gaussian_kernel_1d(k, sy));
+            let mut want = vec![0u8; n];
+            separable_blur_u8_striped(
+                src.as_slice(),
+                &mut want,
+                size.height,
+                size.width,
+                C,
+                &ikx,
+                k / 2,
+                &iky,
+                k / 2,
+            );
+            assert_eq!(
+                dst.as_slice(),
+                want.as_slice(),
+                "k {k} sigma ({sx}, {sy}) C {C}"
+            );
+            Ok(())
+        }
+        const { assert!(601 * 450 >= SERIAL_BLUR_PIXELS) };
+        for (k, sx, sy) in [(3, 2.0, 2.0), (3, 0.3, 1.5), (7, 1.5, 1.5), (7, 2.0, 0.8)] {
+            check::<1>(k, sx, sy)?;
+            check::<3>(k, sx, sy)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn gaussian_blur_sym_avx2_matches_general_q8() {
         if !crate::simd::cpu_features().has_avx2 {
