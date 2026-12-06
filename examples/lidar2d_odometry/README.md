@@ -47,11 +47,11 @@ Full protocol and the 3D comparison: [docs/benchmark-lidar.md](../../docs/benchm
 
 | log | translation, m: ours / Karto | Δ (wins) | rotation, deg: ours / Karto | Δ (wins) | ms/matched: ours / Karto |
 |---|---|---|---|---|---|
-| intel | 0.165 / 0.172 | −0.007 ± 0.007 (11/20) | 0.80 / 1.17 | −0.37 ± 0.04 (20/20) | 10.5 / 20.0 |
+| intel | 0.165 / 0.172 | −0.007 ± 0.007 (12/20) | 0.80 / 1.17 | −0.37 ± 0.04 (20/20) | 10.5 / 20.0 |
 | aces | 0.079 / 0.084 | −0.005 ± 0.004 (14/20) | 0.46 / 0.78 | −0.33 ± 0.01 (20/20) | 11.6 / 15.2 |
 | mit-csail | 0.073 / 0.078 | −0.005 ± 0.005 (11/20) | 0.52 / 1.03 | −0.51 ± 0.01 (20/20) | 18.4 / 20.5 |
 | mit-killian | 0.615 / 1.114 | −0.50 ± 0.06 (20/20) | 0.78 / 1.25 | −0.48 ± 0.04 (20/20) | 9.0 / 11.1 |
-| fr079 | 2.185 / 2.253 | −0.07 ± 0.21 (10/20) | 5.35 / 5.97 | −0.62 ± 0.60 (14/20) | 26.4 / 37.7 |
+| fr079 | 2.185 / 2.253 | −0.07 ± 0.21 (10/20) | 5.35 / 5.97 | −0.61 ± 0.60 (14/20) | 26.4 / 37.7 |
 
 Ours is lower on every log and metric. Rotation on four logs and
 mit-killian translation are clear; fr079 rotation and the other translation

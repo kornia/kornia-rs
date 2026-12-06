@@ -64,6 +64,10 @@ int main(int argc, char** argv) {
 
   std::ifstream in(argv[1]);
   std::FILE* out = std::fopen(argv[2], "w");
+  if (!in || !out) {
+    std::fprintf(stderr, "cannot read %s or write %s\n", argv[1], argv[2]);
+    return 1;
+  }
   std::string line;
   bool have = false;
   karto::Pose2 last_odom, last_corr;
@@ -92,5 +96,5 @@ int main(int argc, char** argv) {
   }
   std::fclose(out);
   std::fprintf(stderr, "scans %ld processed %ld total %.1f ms (%.3f ms/scan, %.3f ms/processed)\n",
-               n, processed, total_ms, total_ms / n, total_ms / std::max(1L, processed));
+               n, processed, total_ms, total_ms / std::max(1L, n), total_ms / std::max(1L, processed));
 }

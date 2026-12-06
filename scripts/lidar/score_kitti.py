@@ -37,7 +37,7 @@ def main():
                 "drift_pct": drift,
                 "rot_drift_deg_per_m": rot,
                 "ate_m": ate,
-                "ate_deg": ate_rot,
+                "ate_rad": ate_rot,
                 "ms_median": statistics.median(total),
                 "ms_mean": statistics.mean(total),
                 **{k: statistics.median(float(r[k]) for r in rows) for k in stages},

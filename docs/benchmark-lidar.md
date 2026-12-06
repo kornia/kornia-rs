@@ -79,11 +79,11 @@ The example adds two steps on top of Karto's pipeline:
 
 | log | translation m, ours / Karto | Δ (ours lower) | rotation deg, ours / Karto | Δ (ours lower) | ms per matched scan, ours / Karto |
 |---|---|---|---|---|---|
-| intel | **0.165** / 0.172 | −0.007 ± 0.007 (11/20) | **0.80** / 1.17 | −0.37 ± 0.04 (20/20) | **10.5** [10.5-11.1] / 20.0 [20.0-20.6] |
+| intel | **0.165** / 0.172 | −0.007 ± 0.007 (12/20) | **0.80** / 1.17 | −0.37 ± 0.04 (20/20) | **10.5** [10.5-11.1] / 20.0 [20.0-20.6] |
 | aces | **0.079** / 0.084 | −0.005 ± 0.004 (14/20) | **0.46** / 0.78 | −0.33 ± 0.01 (20/20) | **11.6** [11.6-11.8] / 15.2 [15.2-15.9] |
 | mit-csail | **0.073** / 0.078 | −0.005 ± 0.005 (11/20) | **0.52** / 1.03 | −0.51 ± 0.01 (20/20) | **18.4** [18.4-19.3] / 20.5 [20.5-20.9] |
 | mit-killian | **0.615** / 1.114 | −0.50 ± 0.06 (20/20) | **0.78** / 1.25 | −0.48 ± 0.04 (20/20) | **9.0** [9.0-9.3] / 11.1 [11.1-11.5] |
-| fr079 | **2.185** / 2.253 | −0.07 ± 0.21 (10/20) | **5.35** / 5.97 | −0.62 ± 0.60 (14/20) | **26.4** [26.4-27.7] / 37.7 [37.7-39.8] |
+| fr079 | **2.185** / 2.253 | −0.07 ± 0.21 (10/20) | **5.35** / 5.97 | −0.61 ± 0.60 (14/20) | **26.4** [26.4-27.7] / 37.7 [37.7-39.8] |
 
 Ours is lower on every log and both metrics. The clear gains:
 * rotation on four logs;
@@ -92,11 +92,10 @@ Ours is lower on every log and both metrics. The clear gains:
 The other translation gaps, and fr079's rotation gap, are within one to two
 standard errors.
 
-Ours is 1.11x (mit-csail) to 1.90x (intel) faster per matched scan.
-Karto's own time moved by about 11% between sittings on this shared box
-(mit-csail: 18.4 ms in an earlier sitting, 20.5 ms in this one). In that
-earlier sitting, Karto was faster than ours on mit-csail (18.4 vs 18.7 ms),
-so we make no speed claim for mit-csail.
+Ours is 1.23x (mit-killian) to 1.90x (intel) faster per matched scan on
+the other four logs. On mit-csail the lead (1.11x) is smaller than Karto's
+own spread between sittings on this shared box, so we make no speed claim
+there.
 
 Matching the skipped scans gives most of the rotation gain: at 0.2 m, aces
 drops from 0.74 to 0.42 deg. The ICP refinement gives the mit-killian
@@ -145,7 +144,7 @@ hash-table order, KISS-ICP's in its own.
 * 3 cycles. In each cycle, in this order: ours on all cores (rayon), KISS-ICP
   on all cores, ours on 1 thread, KISS-ICP on 1 thread (its thread limit,
   passed to TBB, set to 1).
-* The 1-thread column is from a second sitting, run the same way, with the
+* The 1-thread column is from an earlier sitting, run the same way, with the
   example built without rayon (`--no-default-features`). KISS-ICP's
   1-thread time in that sitting is used too, so the column compares like
   with like. With rayon on and
@@ -167,7 +166,7 @@ hash-table order, KISS-ICP's in its own.
 Accuracy is a near tie:
 * the KITTI drift is equal to three significant figures;
 * our rotation drift is 1.4% higher;
-* our ATE is 5.5% lower.
+* our ATE is 5.6% lower.
 
 Ours is 1.5x faster on all cores and 3.8x faster on one thread. It is
 faster on one thread than KISS-ICP is on six. The first cycle ran under a
@@ -191,8 +190,9 @@ Stage medians, all cores, ms, ours / KISS-ICP, from each side's best cycle:
   * the KITTI raw ground truth is stamped at mid-sweep;
   * the paper-era code deskewed to mid-sweep.
 
-  Checked by scoring the saved poses against the ground truth
-  interpolated to sweep end:
+  Checked by scoring the saved poses against the ground truth moved to
+  sweep end: pose i interpolated halfway to pose i+1 on SE(3) (the last
+  pose held):
 
   | | drift % | rotation drift deg/m | ATE m |
   |---|---:|---:|---:|
@@ -220,6 +220,11 @@ for mt in $(LC_ALL=C seq 0.181 0.002 0.219); do
   ./karto_odometry intel.clf karto/poses_$mt.txt $mt 0.175
 done
 python3 scripts/lidar/score_relations.py intel.relations ours karto
+# Timing at 0.2 m: both print ms per matched scan on their last line.
+for rep in 1 2 3 4 5; do
+  target/release/lidar2d_odometry --log intel.clf --out /tmp/o.txt --min-travel 0.2
+  ./karto_odometry intel.clf /tmp/k.txt 0.2 0.175
+done
 ```
 
 3D:
