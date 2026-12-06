@@ -822,6 +822,22 @@ pub fn gaussian_blur_u8<const C: usize>(
         }
     }
 
+    // Symmetric 3x3 Q8 path on AVX2: every k=3 Gaussian the binomial above does
+    // not take. The same bytes as the general path below, which has no x86
+    // SIMD (a 1080p gray frame at sigma 2.0: ~16.9 ms there, ~0.53 ms here).
+    #[cfg(target_arch = "x86_64")]
+    if kx == 3 && ky == 3 && crate::simd::cpu_features().has_avx2 {
+        gaussian_blur_3x3_sym_u8_avx2::<C>(
+            src.as_slice(),
+            dst.as_slice_mut(),
+            src.rows(),
+            src.cols(),
+            &ikx,
+            &iky,
+        );
+        return Ok(());
+    }
+
     // Unified path: per-thread u8 ring buffer (Q8+Q8 decimated).
     //
     // Note: an earlier k=5 register-rolling specialization was tried but
@@ -886,8 +902,11 @@ pub(crate) fn gaussian_blur_7x7_u8_serial(
         if !crate::simd::cpu_features().has_avx2 {
             return false;
         }
+        let (wx, wy) = (sym_weights::<3>(kx), sym_weights::<3>(ky));
         // SAFETY: AVX2 is present.
-        unsafe { blur7_strip_avx2::<1>(src, dst, 0, rows, rows, cols, kx, ky, ring, padded) };
+        unsafe {
+            blur_sym_strip_avx2::<1, 3>(src, dst, 0, rows, rows, cols, &wx, &wy, ring, padded)
+        };
         true
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -1828,8 +1847,34 @@ unsafe fn vpass_binomial_row_avx2(top: &[u8], mid: &[u8], bot: &[u8], dst: &mut 
     }
 }
 
+// =============================================================================
+// Symmetric 3x3 and 7x7 Q8 blur, x86_64 AVX2.
+//
+// One implementation for both sizes, generic over the half-width `HALF` (1 or
+// 3): weights `[k0, .., k_HALF, .., k0]`, replicate borders, a Q8 H-pass
+// rounded to u8 (`(acc + 128) >> 8`), then a Q8 V-pass over a `2 * HALF + 1`
+// row ring, rounded the same way. Per output byte that is the arithmetic of
+// `separable_blur_u8_striped` (the general path, which has no x86 SIMD), so
+// the bytes are identical. The Q8 weights sum to at most 256, so every
+// accumulator is at most 255 * 256 + 128 and fits in u16.
+// =============================================================================
+
+/// The symmetric 3x3 blur on AVX2: k=3 Gaussians that do not take the
+/// `[1, 2, 1] / 4` binomial path.
 #[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
+fn gaussian_blur_3x3_sym_u8_avx2<const C: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    kx: &[u8],
+    ky: &[u8],
+) {
+    gaussian_blur_sym_u8_avx2::<C, 1>(src, dst, rows, cols, kx, ky);
+}
+
+/// The symmetric 7x7 blur on AVX2.
+#[cfg(target_arch = "x86_64")]
 fn gaussian_blur_7x7_sym_u8_avx2<const C: usize>(
     src: &[u8],
     dst: &mut [u8],
@@ -1838,16 +1883,46 @@ fn gaussian_blur_7x7_sym_u8_avx2<const C: usize>(
     kx: &[u8],
     ky: &[u8],
 ) {
-    debug_assert_eq!(kx.len(), 7);
-    debug_assert_eq!(ky.len(), 7);
+    gaussian_blur_sym_u8_avx2::<C, 3>(src, dst, rows, cols, kx, ky);
+}
 
+/// Largest half-width the symmetric AVX2 blur takes (7x7).
+#[cfg(target_arch = "x86_64")]
+const SYM_MAX_HALF: usize = 3;
+
+/// The `HALF + 1` unique Q8 weights `[k0, .., k_HALF]` of a symmetric
+/// `2 * HALF + 1` kernel, widened to u16; entries past `HALF` are unused.
+#[cfg(target_arch = "x86_64")]
+fn sym_weights<const HALF: usize>(k: &[u8]) -> [u16; SYM_MAX_HALF + 1] {
+    debug_assert_eq!(k.len(), 2 * HALF + 1);
+    std::array::from_fn(|i| if i <= HALF { k[i] as u16 } else { 0 })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn gaussian_blur_sym_u8_avx2<const C: usize, const HALF: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    kx: &[u8],
+    ky: &[u8],
+) {
+    use crate::parallel::prelude::*;
+    const { assert!(HALF >= 1 && HALF <= SYM_MAX_HALF) };
+
+    let ksize = 2 * HALF + 1;
     let stride = cols * C;
-    const KSIZE: usize = 7;
-    const HALF: usize = 3;
     let padded_stride = (cols + 2 * HALF) * C;
+    let (wx, wy) = (sym_weights::<HALF>(kx), sym_weights::<HALF>(ky));
 
-    let nthreads = crate::parallel::current_num_threads().max(1);
-    let strip_h = rows.div_ceil(nthreads).max(1).min(rows);
+    // Below 256K px one strip on the calling thread: fanning a small frame
+    // out to every worker costs more than the blur (as in the binomial path).
+    let nthreads = if rows * cols < 256 * 1024 {
+        1
+    } else {
+        crate::parallel::current_num_threads().max(1)
+    };
+    let strip_h = rows.div_ceil(nthreads).max(16).min(rows);
     let strips: Vec<(usize, usize)> = (0..rows)
         .step_by(strip_h)
         .map(|s| (s, (s + strip_h).min(rows)))
@@ -1857,19 +1932,19 @@ fn gaussian_blur_7x7_sym_u8_avx2<const C: usize>(
     strip_slices.par_iter_mut().zip(strips.par_iter()).for_each(
         |(strip_dst, &(out_start, out_end))| {
             // Zero-initialised: see `separable_blur_u8_striped`.
-            let mut ring: Vec<u8> = vec![0u8; KSIZE * stride];
+            let mut ring: Vec<u8> = vec![0u8; ksize * stride];
             let mut padded = vec![0u8; padded_stride];
             // SAFETY: the caller dispatched here after checking AVX2.
             unsafe {
-                blur7_strip_avx2::<C>(
+                blur_sym_strip_avx2::<C, HALF>(
                     src,
                     strip_dst,
                     out_start,
                     out_end,
                     rows,
                     cols,
-                    kx,
-                    ky,
+                    &wx,
+                    &wy,
                     &mut ring,
                     &mut padded,
                 )
@@ -1878,181 +1953,168 @@ fn gaussian_blur_7x7_sym_u8_avx2<const C: usize>(
     );
 }
 
-/// One output strip `[out_start, out_end)` of the symmetric 7x7 blur, with
-/// the caller's ring (`7 * cols * C` bytes) and padded-row (`(cols + 6) * C`
-/// bytes) buffers; every ring row is written before it is read.
+/// One output strip `[out_start, out_end)` of the symmetric blur, with the
+/// caller's ring (`(2 * HALF + 1) * cols * C` bytes) and padded-row
+/// (`(cols + 2 * HALF) * C` bytes) buffers; every ring row is written before
+/// it is read.
 ///
 /// # Safety
 ///
 /// The CPU must support AVX2.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn blur7_strip_avx2<const C: usize>(
+unsafe fn blur_sym_strip_avx2<const C: usize, const HALF: usize>(
     src: &[u8],
     strip_dst: &mut [u8],
     out_start: usize,
     out_end: usize,
     rows: usize,
     cols: usize,
-    kx: &[u8],
-    ky: &[u8],
+    wx: &[u16; SYM_MAX_HALF + 1],
+    wy: &[u16; SYM_MAX_HALF + 1],
     ring: &mut [u8],
     padded: &mut [u8],
 ) {
-    // Four unique weights: outer, mid-outer, mid-inner, center.
-    let (kx0, kx1, kx2, kx3) = (kx[0] as u16, kx[1] as u16, kx[2] as u16, kx[3] as u16);
-    let (ky0, ky1, ky2, ky3) = (ky[0] as u16, ky[1] as u16, ky[2] as u16, ky[3] as u16);
+    let ksize = 2 * HALF + 1;
     let stride = cols * C;
-    const KSIZE: usize = 7;
-    const HALF: usize = 3;
     let out_rows = out_end - out_start;
+    let slot_of = |r_abs: isize| r_abs.rem_euclid(ksize as isize) as usize;
 
-    for k in 0..KSIZE {
+    for k in 0..ksize {
         let r_abs = out_start as isize + k as isize - HALF as isize;
-        let slot = r_abs.rem_euclid(KSIZE as isize) as usize;
+        let slot = slot_of(r_abs);
         let dst_row = &mut ring[slot * stride..(slot + 1) * stride];
-        unsafe {
-            hpass_sym7_row_avx2::<C>(
-                src, r_abs, rows, cols, stride, kx0, kx1, kx2, kx3, padded, dst_row,
-            )
-        };
+        // SAFETY: AVX2 is guaranteed by this function's contract.
+        unsafe { hpass_sym_row_avx2::<C, HALF>(src, r_abs, rows, cols, wx, padded, dst_row) };
     }
 
     for oi in 0..out_rows {
         if oi > 0 {
             let r_new = out_start as isize + oi as isize + HALF as isize;
-            let slot = r_new.rem_euclid(KSIZE as isize) as usize;
+            let slot = slot_of(r_new);
             let dst_row = &mut ring[slot * stride..(slot + 1) * stride];
-            unsafe {
-                hpass_sym7_row_avx2::<C>(
-                    src, r_new, rows, cols, stride, kx0, kx1, kx2, kx3, padded, dst_row,
-                )
-            };
+            // SAFETY: AVX2 is guaranteed by this function's contract.
+            unsafe { hpass_sym_row_avx2::<C, HALF>(src, r_new, rows, cols, wx, padded, dst_row) };
         }
 
         let ring_ptr = ring.as_ptr();
-        let mut tap_ptrs: [*const u8; KSIZE] = [std::ptr::null(); KSIZE];
-        for (k, slot_ptr) in tap_ptrs.iter_mut().enumerate() {
+        let mut tap_ptrs = [std::ptr::null::<u8>(); 2 * SYM_MAX_HALF + 1];
+        for (k, slot_ptr) in tap_ptrs.iter_mut().take(ksize).enumerate() {
             let r_abs = out_start as isize + oi as isize - HALF as isize + k as isize;
-            let slot = r_abs.rem_euclid(KSIZE as isize) as usize;
-            *slot_ptr = unsafe { ring_ptr.add(slot * stride) };
+            // SAFETY: the slot is below `ksize`, so the row lies inside `ring`
+            // (`ksize * stride` bytes).
+            *slot_ptr = unsafe { ring_ptr.add(slot_of(r_abs) * stride) };
         }
 
         let out_row = &mut strip_dst[oi * stride..(oi + 1) * stride];
-        unsafe { vpass_sym7_row_avx2(&tap_ptrs, out_row.as_mut_ptr(), stride, ky0, ky1, ky2, ky3) };
+        // SAFETY: AVX2 is guaranteed by this function's contract; the first
+        // `ksize` tap pointers and `out_row` cover `stride` bytes.
+        unsafe { vpass_sym_row_avx2::<HALF>(&tap_ptrs, out_row.as_mut_ptr(), stride, wy) };
     }
 }
 
+/// `sum_t (row[-t] + row[+t]) * k_t + row[0] * k_HALF` on 32 bytes at a time,
+/// in u16 lanes, rounded Q8; `at(o)` loads the 32 bytes of tap offset `o` in
+/// `0..=2 * HALF`. Inlined into both passes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn vpass_sym7_row_avx2(
-    tap_ptrs: &[*const u8; 7],
+unsafe fn sym_q8_avx2<const HALF: usize>(
+    at: impl Fn(usize) -> std::arch::x86_64::__m256i,
+    w: &[u16; SYM_MAX_HALF + 1],
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    // Lane-symmetric unpack, so packus at the end restores byte order.
+    let widen = |v: __m256i| (_mm256_unpacklo_epi8(v, zero), _mm256_unpackhi_epi8(v, zero));
+    let (c_lo, c_hi) = widen(at(HALF));
+    let kc = _mm256_set1_epi16(w[HALF] as i16);
+    let mut acc_lo = _mm256_setzero_si256();
+    let mut acc_hi = _mm256_setzero_si256();
+    for (t, &wt) in w.iter().enumerate().take(HALF) {
+        let (a_lo, a_hi) = widen(at(t));
+        let (b_lo, b_hi) = widen(at(2 * HALF - t));
+        let kv = _mm256_set1_epi16(wt as i16);
+        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(_mm256_add_epi16(a_lo, b_lo), kv));
+        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(_mm256_add_epi16(a_hi, b_hi), kv));
+    }
+    acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(c_lo, kc));
+    acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(c_hi, kc));
+    let round = _mm256_set1_epi16(128);
+    acc_lo = _mm256_srli_epi16(_mm256_add_epi16(acc_lo, round), 8);
+    acc_hi = _mm256_srli_epi16(_mm256_add_epi16(acc_hi, round), 8);
+    _mm256_packus_epi16(acc_lo, acc_hi)
+}
+
+/// The scalar twin of [`sym_q8_avx2`] for one byte, for the row tails.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn sym_q8_scalar<const HALF: usize>(at: impl Fn(usize) -> u8, w: &[u16; SYM_MAX_HALF + 1]) -> u8 {
+    let mut acc = at(HALF) as u32 * w[HALF] as u32;
+    for (t, &wt) in w.iter().enumerate().take(HALF) {
+        acc += (at(t) as u32 + at(2 * HALF - t) as u32) * wt as u32;
+    }
+    ((acc + 128) >> 8) as u8
+}
+
+/// V-pass of one output row from the `2 * HALF + 1` ring rows in `tap_ptrs`.
+///
+/// # Safety
+///
+/// The CPU must support AVX2; the first `2 * HALF + 1` pointers and `dp` must
+/// each cover `stride` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn vpass_sym_row_avx2<const HALF: usize>(
+    tap_ptrs: &[*const u8; 2 * SYM_MAX_HALF + 1],
     dp: *mut u8,
     stride: usize,
-    k0: u16,
-    k1: u16,
-    k2: u16,
-    k3: u16,
+    w: &[u16; SYM_MAX_HALF + 1],
 ) {
     use std::arch::x86_64::*;
-    let t0 = tap_ptrs[0];
-    let t1 = tap_ptrs[1];
-    let t2 = tap_ptrs[2];
-    let t3 = tap_ptrs[3];
-    let t4 = tap_ptrs[4];
-    let t5 = tap_ptrs[5];
-    let t6 = tap_ptrs[6];
-
-    let zero = _mm256_setzero_si256();
-    let kv0 = _mm256_set1_epi16(k0 as i16);
-    let kv1 = _mm256_set1_epi16(k1 as i16);
-    let kv2 = _mm256_set1_epi16(k2 as i16);
-    let kv3 = _mm256_set1_epi16(k3 as i16);
-    let round = _mm256_set1_epi16(128);
-
     let bulk32 = stride & !31;
     let mut j = 0usize;
     while j < bulk32 {
-        let s0 = _mm256_loadu_si256(t0.add(j) as *const __m256i);
-        let s1 = _mm256_loadu_si256(t1.add(j) as *const __m256i);
-        let s2 = _mm256_loadu_si256(t2.add(j) as *const __m256i);
-        let s3 = _mm256_loadu_si256(t3.add(j) as *const __m256i);
-        let s4 = _mm256_loadu_si256(t4.add(j) as *const __m256i);
-        let s5 = _mm256_loadu_si256(t5.add(j) as *const __m256i);
-        let s6 = _mm256_loadu_si256(t6.add(j) as *const __m256i);
-
-        // Widen via lane-symmetric unpack so packus at the end restores order.
-        let s0_lo = _mm256_unpacklo_epi8(s0, zero);
-        let s0_hi = _mm256_unpackhi_epi8(s0, zero);
-        let s6_lo = _mm256_unpacklo_epi8(s6, zero);
-        let s6_hi = _mm256_unpackhi_epi8(s6, zero);
-        let s1_lo = _mm256_unpacklo_epi8(s1, zero);
-        let s1_hi = _mm256_unpackhi_epi8(s1, zero);
-        let s5_lo = _mm256_unpacklo_epi8(s5, zero);
-        let s5_hi = _mm256_unpackhi_epi8(s5, zero);
-        let s2_lo = _mm256_unpacklo_epi8(s2, zero);
-        let s2_hi = _mm256_unpackhi_epi8(s2, zero);
-        let s4_lo = _mm256_unpacklo_epi8(s4, zero);
-        let s4_hi = _mm256_unpackhi_epi8(s4, zero);
-        let s3_lo = _mm256_unpacklo_epi8(s3, zero);
-        let s3_hi = _mm256_unpackhi_epi8(s3, zero);
-
-        let p0_lo = _mm256_add_epi16(s0_lo, s6_lo);
-        let p0_hi = _mm256_add_epi16(s0_hi, s6_hi);
-        let p1_lo = _mm256_add_epi16(s1_lo, s5_lo);
-        let p1_hi = _mm256_add_epi16(s1_hi, s5_hi);
-        let p2_lo = _mm256_add_epi16(s2_lo, s4_lo);
-        let p2_hi = _mm256_add_epi16(s2_hi, s4_hi);
-
-        let mut acc_lo = _mm256_mullo_epi16(p0_lo, kv0);
-        let mut acc_hi = _mm256_mullo_epi16(p0_hi, kv0);
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(p1_lo, kv1));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(p1_hi, kv1));
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(p2_lo, kv2));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(p2_hi, kv2));
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(s3_lo, kv3));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(s3_hi, kv3));
-
-        // Round-to-nearest division by 256.
-        acc_lo = _mm256_srli_epi16(_mm256_add_epi16(acc_lo, round), 8);
-        acc_hi = _mm256_srli_epi16(_mm256_add_epi16(acc_hi, round), 8);
-
-        let packed = _mm256_packus_epi16(acc_lo, acc_hi);
-        _mm256_storeu_si256(dp.add(j) as *mut __m256i, packed);
+        // SAFETY: `j + 32 <= stride` and every tap row covers `stride` bytes.
+        let v = unsafe {
+            sym_q8_avx2::<HALF>(
+                |o| _mm256_loadu_si256(tap_ptrs[o].add(j) as *const __m256i),
+                w,
+            )
+        };
+        // SAFETY: `dp` covers `stride` bytes.
+        unsafe { _mm256_storeu_si256(dp.add(j) as *mut __m256i, v) };
         j += 32;
     }
     while j < stride {
-        let a = *t0.add(j) as u32 + *t6.add(j) as u32;
-        let b = *t1.add(j) as u32 + *t5.add(j) as u32;
-        let c = *t2.add(j) as u32 + *t4.add(j) as u32;
-        let d = *t3.add(j) as u32;
-        let acc = a * k0 as u32 + b * k1 as u32 + c * k2 as u32 + d * k3 as u32;
-        *dp.add(j) = ((acc + 128) >> 8) as u8;
+        // SAFETY: `j < stride` for every tap row and for `dp`.
+        unsafe { *dp.add(j) = sym_q8_scalar::<HALF>(|o| *tap_ptrs[o].add(j), w) };
         j += 1;
     }
 }
 
+/// H-pass of source row `src_row_abs` (clamped: replicate border) into
+/// `dst_row`, through the replicate-padded copy in `padded`.
+///
+/// # Safety
+///
+/// The CPU must support AVX2; `padded` must hold `(cols + 2 * HALF) * C`
+/// bytes and `dst_row` `cols * C`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
 #[inline]
-unsafe fn hpass_sym7_row_avx2<const C: usize>(
+unsafe fn hpass_sym_row_avx2<const C: usize, const HALF: usize>(
     src: &[u8],
     src_row_abs: isize,
     rows: usize,
     cols: usize,
-    stride: usize,
-    k0: u16,
-    k1: u16,
-    k2: u16,
-    k3: u16,
+    w: &[u16; SYM_MAX_HALF + 1],
     padded: &mut [u8],
     dst_row: &mut [u8],
 ) {
     use std::arch::x86_64::*;
-    const HALF: usize = 3;
-
+    let stride = cols * C;
     let src_r = src_row_abs.max(0).min(rows as isize - 1) as usize;
     let row_src = &src[src_r * stride..(src_r + 1) * stride];
     let first_px = &row_src[0..C];
@@ -2066,69 +2128,23 @@ unsafe fn hpass_sym7_row_avx2<const C: usize>(
 
     let pp = padded.as_ptr();
     let dp = dst_row.as_mut_ptr();
-    let zero = _mm256_setzero_si256();
-    let kv0 = _mm256_set1_epi16(k0 as i16);
-    let kv1 = _mm256_set1_epi16(k1 as i16);
-    let kv2 = _mm256_set1_epi16(k2 as i16);
-    let kv3 = _mm256_set1_epi16(k3 as i16);
-    let round = _mm256_set1_epi16(128);
-
     let bulk32 = stride & !31;
     let mut j = 0usize;
     while j < bulk32 {
-        let s_m3 = _mm256_loadu_si256(pp.add(j) as *const __m256i);
-        let s_m2 = _mm256_loadu_si256(pp.add(j + C) as *const __m256i);
-        let s_m1 = _mm256_loadu_si256(pp.add(j + 2 * C) as *const __m256i);
-        let s_p0 = _mm256_loadu_si256(pp.add(j + 3 * C) as *const __m256i);
-        let s_p1 = _mm256_loadu_si256(pp.add(j + 4 * C) as *const __m256i);
-        let s_p2 = _mm256_loadu_si256(pp.add(j + 5 * C) as *const __m256i);
-        let s_p3 = _mm256_loadu_si256(pp.add(j + 6 * C) as *const __m256i);
-
-        let m3_lo = _mm256_unpacklo_epi8(s_m3, zero);
-        let m3_hi = _mm256_unpackhi_epi8(s_m3, zero);
-        let p3_lo = _mm256_unpacklo_epi8(s_p3, zero);
-        let p3_hi = _mm256_unpackhi_epi8(s_p3, zero);
-        let m2_lo = _mm256_unpacklo_epi8(s_m2, zero);
-        let m2_hi = _mm256_unpackhi_epi8(s_m2, zero);
-        let p2_lo = _mm256_unpacklo_epi8(s_p2, zero);
-        let p2_hi = _mm256_unpackhi_epi8(s_p2, zero);
-        let m1_lo = _mm256_unpacklo_epi8(s_m1, zero);
-        let m1_hi = _mm256_unpackhi_epi8(s_m1, zero);
-        let p1_lo = _mm256_unpacklo_epi8(s_p1, zero);
-        let p1_hi = _mm256_unpackhi_epi8(s_p1, zero);
-        let p0_lo_w = _mm256_unpacklo_epi8(s_p0, zero);
-        let p0_hi_w = _mm256_unpackhi_epi8(s_p0, zero);
-
-        let pa_lo = _mm256_add_epi16(m3_lo, p3_lo);
-        let pa_hi = _mm256_add_epi16(m3_hi, p3_hi);
-        let pb_lo = _mm256_add_epi16(m2_lo, p2_lo);
-        let pb_hi = _mm256_add_epi16(m2_hi, p2_hi);
-        let pc_lo = _mm256_add_epi16(m1_lo, p1_lo);
-        let pc_hi = _mm256_add_epi16(m1_hi, p1_hi);
-
-        let mut acc_lo = _mm256_mullo_epi16(pa_lo, kv0);
-        let mut acc_hi = _mm256_mullo_epi16(pa_hi, kv0);
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(pb_lo, kv1));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(pb_hi, kv1));
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(pc_lo, kv2));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(pc_hi, kv2));
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(p0_lo_w, kv3));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(p0_hi_w, kv3));
-
-        acc_lo = _mm256_srli_epi16(_mm256_add_epi16(acc_lo, round), 8);
-        acc_hi = _mm256_srli_epi16(_mm256_add_epi16(acc_hi, round), 8);
-
-        let packed = _mm256_packus_epi16(acc_lo, acc_hi);
-        _mm256_storeu_si256(dp.add(j) as *mut __m256i, packed);
+        // SAFETY: tap `o` reads `pp[j + o*C .. j + o*C + 32]`, inside `padded`
+        // since `j + 32 <= stride` and `o * C <= 2 * HALF * C`.
+        let v = unsafe {
+            sym_q8_avx2::<HALF>(
+                |o| _mm256_loadu_si256(pp.add(j + o * C) as *const __m256i),
+                w,
+            )
+        };
+        // SAFETY: `dst_row` covers `stride` bytes.
+        unsafe { _mm256_storeu_si256(dp.add(j) as *mut __m256i, v) };
         j += 32;
     }
     while j < stride {
-        let a = *pp.add(j) as u32 + *pp.add(j + 6 * C) as u32;
-        let b = *pp.add(j + C) as u32 + *pp.add(j + 5 * C) as u32;
-        let c = *pp.add(j + 2 * C) as u32 + *pp.add(j + 4 * C) as u32;
-        let d = *pp.add(j + 3 * C) as u32;
-        let acc = a * k0 as u32 + b * k1 as u32 + c * k2 as u32 + d * k3 as u32;
-        *dp.add(j) = ((acc + 128) >> 8) as u8;
+        dst_row[j] = sym_q8_scalar::<HALF>(|o| padded[j + o * C], w);
         j += 1;
     }
 }
@@ -2136,6 +2152,48 @@ unsafe fn hpass_sym7_row_avx2<const C: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The AVX2 symmetric 3x3 and 7x7 paths (one generic implementation) must
+    /// give the general Q8 path's bytes, for widths below and above one 32-byte
+    /// vector, 1-px rows/columns, C = 1/3/4.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn gaussian_blur_sym_avx2_matches_general_q8() {
+        if !crate::simd::cpu_features().has_avx2 {
+            return;
+        }
+        fn check<const C: usize>(w: usize, h: usize, sigma: f32) {
+            let n = w * h * C;
+            let src: Vec<u8> = (0..n).map(|i| ((i * 2654435761usize) >> 9) as u8).collect();
+            let k = quantize_kernel_256(&kernels::gaussian_kernel_1d(3, sigma));
+            let mut simd = vec![0u8; n];
+            let mut general = vec![0u8; n];
+            gaussian_blur_3x3_sym_u8_avx2::<C>(&src, &mut simd, h, w, &k, &k);
+            separable_blur_u8_striped(&src, &mut general, h, w, C, &k, 1, &k, 1);
+            assert_eq!(simd, general, "3x3 {w}x{h}x{C} sigma {sigma}");
+
+            let k7 = quantize_kernel_256(&kernels::gaussian_kernel_1d(7, sigma));
+            gaussian_blur_7x7_sym_u8_avx2::<C>(&src, &mut simd, h, w, &k7, &k7);
+            separable_blur_u8_striped(&src, &mut general, h, w, C, &k7, 3, &k7, 3);
+            assert_eq!(simd, general, "7x7 {w}x{h}x{C} sigma {sigma}");
+        }
+        for sigma in [0.6f32, 1.0, 1.2, 2.0] {
+            for (w, h) in [
+                (1usize, 1usize),
+                (1, 7),
+                (7, 1),
+                (5, 4),
+                (31, 9),
+                (33, 17),
+                (67, 43),
+                (161, 97),
+            ] {
+                check::<1>(w, h, sigma);
+                check::<3>(w, h, sigma);
+                check::<4>(w, h, sigma);
+            }
+        }
+    }
 
     /// Independent per-pixel Scharr for one channel: every output reads its
     /// nine taps with replicated borders and adds the products in `dy`-major
