@@ -287,16 +287,19 @@ mod tests {
             let d_src = src.to_cuda(&stream).unwrap();
             let d_src3 = src3.to_cuda(&stream).unwrap();
 
-            // Binomial branch (k=3, sigma 1.0).
-            let mut cpu = Image::<u8, 1>::from_size_val(sized(w, h), 0).unwrap();
-            gaussian_blur_u8(&src, &mut cpu, (3, 3), (1.0, 1.0)).unwrap();
-            let mut d_dst = Image::<u8, 1>::zeros_cuda(sized(w, h), &stream).unwrap();
-            gaussian_blur_u8(&d_src, &mut d_dst, (3, 3), (1.0, 1.0)).unwrap();
-            assert_eq!(
-                d_dst.to_host_owned().unwrap().as_slice(),
-                cpu.as_slice(),
-                "binomial {w}x{h}"
-            );
+            // Binomial branch (k=3, sigma 0.85: Q8 kernel [64, 128, 64]) and
+            // the general Q8 branch at k=3 (sigma 1.0).
+            for (sigma, label) in [(0.85f32, "binomial"), (1.0, "gaussian q8 k=3")] {
+                let mut cpu = Image::<u8, 1>::from_size_val(sized(w, h), 0).unwrap();
+                gaussian_blur_u8(&src, &mut cpu, (3, 3), (sigma, sigma)).unwrap();
+                let mut d_dst = Image::<u8, 1>::zeros_cuda(sized(w, h), &stream).unwrap();
+                gaussian_blur_u8(&d_src, &mut d_dst, (3, 3), (sigma, sigma)).unwrap();
+                assert_eq!(
+                    d_dst.to_host_owned().unwrap().as_slice(),
+                    cpu.as_slice(),
+                    "{label} {w}x{h}"
+                );
+            }
 
             // General Q8 branch (k=5).
             let mut cpu = Image::<u8, 3>::from_size_val(sized(w, h), 0).unwrap();

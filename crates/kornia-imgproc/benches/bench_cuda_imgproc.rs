@@ -388,12 +388,14 @@ fn cpu_gaussian_blur_u8_ms(w: u32, h: u32) -> f64 {
         0,
     )
     .expect("dst");
+    // sigma 0.85 quantizes to [64, 128, 64], so the CPU takes the same
+    // [1,2,1]/4 binomial the GPU row launches directly.
     for _ in 0..5 {
-        gaussian_blur_u8(&src, &mut dst, (3, 3), (1.0, 1.0)).expect("warmup");
+        gaussian_blur_u8(&src, &mut dst, (3, 3), (0.85, 0.85)).expect("warmup");
     }
     let t = Instant::now();
     for _ in 0..ITERS {
-        gaussian_blur_u8(&src, &mut dst, (3, 3), (1.0, 1.0)).expect("gaussian_blur_u8");
+        gaussian_blur_u8(&src, &mut dst, (3, 3), (0.85, 0.85)).expect("gaussian_blur_u8");
         std::hint::black_box(dst.as_slice());
     }
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
