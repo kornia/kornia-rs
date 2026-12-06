@@ -46,7 +46,7 @@ for 512×512 (~0.1 ms kernels).
 
 **† integral (u8) note:** these rows were measured before #1485, when
 `integral_image_u8` built an `f32` table, and against OpenCV with a `CV_32F`
-output. It now builds an exact `u32` table (OpenCV `CV_32S`), so the rows are
+output. It now builds an exact `u32` table (wrapping past 2^32) (OpenCV `CV_32S`), so the rows are
 not current until re-measured.
 
 ---
@@ -215,7 +215,7 @@ Benchmarked on **Desktop (GTX 1650)** vs OpenCV Python CPU bindings (TBB-enabled
 | integral (u8)† | 1920×1080 | 1.24 | 8.10 | 4.06 | **3.3×** | 0.5× |
 | integral (u8)† | 3840×2160 | 3.58 | 29.63 | 17.71 | **4.9×** | 0.6× |
 
-*Note: For lightweight filters like `laplacian` and prefix-sums like `integral`, the PCIe H2D/D2H transfer completely dominates on a discrete GPU, making the roundtrip slower than OpenCV CPU. However, when fused or kept on-device, the kernels themselves are 3.3x–20.5x faster.*
+*Note: For lightweight filters like `laplacian` and prefix-sums like `integral`, the PCIe H2D/D2H transfer completely dominates on a discrete GPU, making the roundtrip slower than OpenCV CPU. However, when fused or kept on-device, the kernels themselves are 3.3x–20.5x faster (the 3.3x end is a †-marked integral row from the old `f32` table).*
 
 ---
 
