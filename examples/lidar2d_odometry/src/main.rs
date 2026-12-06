@@ -1,0 +1,536 @@
+//! Karto-style 2D lidar odometry on a CARMEN log, from kornia-3d primitives:
+//! a running buffer of matched scans, `LikelihoodGrid2d` built at the pose
+//! guess from the points that face it, and `correlative_match`.
+
+use std::collections::VecDeque;
+use std::error::Error;
+use std::io::{BufRead, Write};
+use std::time::Instant;
+
+use argh::FromArgs;
+use kornia_3d::registration::{
+    align_to_map, correlative_match, facing_points, CorrelativeParams, CorrelativeResult,
+    LikelihoodGrid2d, MapIcpParams,
+};
+use kornia_3d::voxel::VoxelPointMap;
+use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
+
+#[derive(FromArgs)]
+/// Karto-style 2D lidar odometry on a CARMEN log.
+struct Args {
+    /// CARMEN log with FLASER lines (180° scans)
+    #[argh(option)]
+    log: std::path::PathBuf,
+    /// output poses, one `ts x y yaw` line per scan
+    #[argh(option)]
+    out: std::path::PathBuf,
+    /// ranges at or beyond this are dropped, metres (Karto's range threshold)
+    #[argh(option, default = "40.0")]
+    max_range: f64,
+    /// match only after this much odometric travel, metres
+    #[argh(option, default = "0.2")]
+    min_travel: f64,
+    /// or this much odometric turn, radians
+    #[argh(option, default = "0.175")]
+    min_heading: f64,
+    /// running buffer size, scans
+    #[argh(option, default = "70")]
+    buffer: usize,
+    /// running buffer length, front to back, metres
+    #[argh(option, default = "20.0")]
+    buffer_dist: f64,
+    /// skip Karto's near-chain matches (only the running buffer)
+    #[argh(switch)]
+    no_near_chains: bool,
+    /// refine the running-buffer match with planar map ICP, Geman-McClure
+    /// kernel in metres (0 = off)
+    #[argh(option, default = "0.05")]
+    icp_kernel: f64,
+    /// coarse ICP pass voxel, metres
+    #[argh(option, default = "0.05")]
+    icp_voxel: f64,
+    /// fine ICP pass voxel, metres (0 = coarse pass only)
+    #[argh(option, default = "0.01")]
+    icp_fine_voxel: f64,
+    /// leave the scans the travel gate skips on odometry, as Karto does,
+    /// instead of matching them against the map (they are never added)
+    #[argh(switch)]
+    no_track_skipped: bool,
+    /// grid cell, metres
+    #[argh(option, default = "0.01")]
+    resolution: f64,
+    /// grid smear deviation, metres
+    #[argh(option, default = "0.03")]
+    sigma: f64,
+    /// relations file (Kümmerle et al. 2009) to score the trajectory against
+    #[argh(option)]
+    relations: Option<std::path::PathBuf>,
+}
+
+struct Frame {
+    ts: f64,
+    odom: [f64; 3],
+    /// Sensor-frame points in beam order.
+    pts: Vec<[f64; 2]>,
+    /// Beam count; Karto's response counts every beam.
+    beams: usize,
+}
+
+/// One `FLASER n r1..rn x y th odom_x odom_y odom_th ts ...` line.
+fn parse(line: &str, max_range: f64) -> Option<Frame> {
+    let mut it = line.split_whitespace();
+    if it.next()? != "FLASER" {
+        return None;
+    }
+    let n: usize = it.next()?.parse().ok()?;
+    let r: Vec<f64> = (0..n).filter_map(|_| it.next()?.parse().ok()).collect();
+    let v: Vec<f64> = (0..7).filter_map(|_| it.next()?.parse().ok()).collect();
+    if n < 2 || r.len() != n || v.len() != 7 {
+        return None;
+    }
+    let step = std::f64::consts::PI / (n - 1) as f64;
+    let pts = r
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| **d > 0.05 && **d < max_range)
+        .map(|(i, &d)| {
+            let a = -std::f64::consts::FRAC_PI_2 + i as f64 * step;
+            [d * a.cos(), d * a.sin()]
+        })
+        .collect();
+    Some(Frame {
+        ts: v[6],
+        odom: [v[3], v[4], v[5]],
+        pts,
+        beams: n,
+    })
+}
+
+fn se2(p: [f64; 3]) -> SE3F64 {
+    SE3F64::new(
+        SO3F64::exp(Vec3F64::new(0.0, 0.0, p[2])),
+        Vec3F64::new(p[0], p[1], 0.0),
+    )
+}
+
+fn yaw(p: &SE3F64) -> f64 {
+    let r = p.r.matrix();
+    r.x_axis.y.atan2(r.x_axis.x)
+}
+
+fn to_world(pose: &SE3F64, pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    pts.iter()
+        .map(|p| {
+            let q = pose.r * Vec3F64::new(p[0], p[1], 0.0) + pose.t;
+            [q.x, q.y]
+        })
+        .collect()
+}
+
+/// Mean translation (m) and rotation (deg) error of the relations
+/// `t1 t2 x y z roll pitch yaw` whose stamps both have a pose within 1 ms.
+fn score(
+    relations: &std::path::Path,
+    poses: &[(f64, [f64; 3])],
+) -> Result<(f64, f64, usize), Box<dyn Error>> {
+    let find = |t: f64| {
+        let i = poses.partition_point(|p| p.0 < t);
+        [i.wrapping_sub(1), i]
+            .into_iter()
+            .filter(|&j| j < poses.len() && (poses[j].0 - t).abs() < 1e-3)
+            .min_by(|&a, &b| (poses[a].0 - t).abs().total_cmp(&(poses[b].0 - t).abs()))
+    };
+    let (mut et, mut er, mut n) = (0.0, 0.0, 0usize);
+    for line in std::fs::read_to_string(relations)?.lines() {
+        let v: Vec<f64> = line
+            .split_whitespace()
+            .filter_map(|x| x.parse().ok())
+            .collect();
+        if v.len() < 8 {
+            continue;
+        }
+        let (Some(i), Some(j)) = (find(v[0]), find(v[1])) else {
+            continue;
+        };
+        let (a, b) = (poses[i].1, poses[j].1);
+        let (s, c) = a[2].sin_cos();
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let (rx, ry, rt) = (c * dx + s * dy, -s * dx + c * dy, b[2] - a[2]);
+        et += (rx - v[2]).hypot(ry - v[3]);
+        let d = rt - v[7];
+        er += d.sin().atan2(d.cos()).abs().to_degrees();
+        n += 1;
+    }
+    let k = n.max(1) as f64;
+    Ok((et / k, er / k, n))
+}
+
+/// Karto's link and near-chain settings.
+const LINK_DIST: f64 = 10.0;
+const MIN_CHAIN: usize = 10;
+const MIN_LINK_RESPONSE: f64 = 0.8;
+/// Karto's distance tolerance.
+const TOL: f64 = 1e-6;
+
+/// A matched scan: pose, world points, and the barycenter of those points,
+/// which Karto uses for distances between scans.
+struct Matched {
+    pose: SE3F64,
+    world: Vec<[f64; 2]>,
+    center: [f64; 2],
+}
+
+impl Matched {
+    fn new(pose: SE3F64, f: &Frame) -> Self {
+        let world = to_world(&pose, &f.pts);
+        let k = world.len().max(1) as f64;
+        let center = world
+            .iter()
+            .fold([0.0, 0.0], |c, p| [c[0] + p[0] / k, c[1] + p[1] / k]);
+        let center = if world.is_empty() {
+            [pose.t.x, pose.t.y]
+        } else {
+            center
+        };
+        Self {
+            pose,
+            world,
+            center,
+        }
+    }
+}
+
+fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
+}
+
+fn link(links: &mut [Vec<usize>], a: usize, b: usize) {
+    if !links[a].contains(&b) {
+        links[a].push(b);
+        links[b].push(a);
+    }
+}
+
+/// The scan of `ids` closest to scan `id`, if within the link distance.
+fn closest(scans: &[Matched], ids: impl Iterator<Item = usize>, id: usize) -> Option<usize> {
+    let c = scans[id].center;
+    ids.min_by(|&x, &y| dist2(scans[x].center, c).total_cmp(&dist2(scans[y].center, c)))
+        .filter(|&x| dist2(scans[x].center, c) < LINK_DIST * LINK_DIST + TOL)
+}
+
+/// Matches frame `f` against the scans `ids` around `guess`, on a grid of
+/// their points that face the guess.
+fn match_against(
+    grid: &mut Option<LikelihoodGrid2d>,
+    scans: &[Matched],
+    ids: &[usize],
+    f: &Frame,
+    guess: &SE3F64,
+    params: &CorrelativeParams,
+    a: &Args,
+) -> Result<CorrelativeResult, Box<dyn Error>> {
+    let grid = grid_at(grid, scans, ids, guess, a)?;
+    Ok(correlative_match(grid, &f.pts, guess, params)?)
+}
+
+/// Likelihood grid of the points of scans `ids` that face `guess`, built in
+/// `slot` (reusing its allocation).
+fn grid_at<'g>(
+    slot: &'g mut Option<LikelihoodGrid2d>,
+    scans: &[Matched],
+    ids: &[usize],
+    guess: &SE3F64,
+    a: &Args,
+) -> Result<&'g LikelihoodGrid2d, Box<dyn Error>> {
+    let view = [guess.t.x, guess.t.y];
+    let map: Vec<[f64; 2]> = ids
+        .iter()
+        .flat_map(|&i| facing_points(&scans[i].world, view))
+        .collect();
+    match slot {
+        Some(g) => g.rebuild(&map, view)?,
+        None => *slot = Some(LikelihoodGrid2d::new(&map, a.resolution, a.sigma, view)?),
+    }
+    Ok(slot.as_ref().expect("built above"))
+}
+
+/// Refills each ICP map with the points of scans `ids`, one thread a map.
+fn fill_maps(maps: &mut [VoxelPointMap], scans: &[Matched], ids: &[usize]) {
+    std::thread::scope(|s| {
+        for map in maps {
+            s.spawn(move || {
+                map.clear();
+                for &i in ids {
+                    let w: Vec<[f64; 3]> =
+                        scans[i].world.iter().map(|p| [p[0], p[1], 0.0]).collect();
+                    map.add_points(&w);
+                }
+            });
+        }
+    });
+}
+
+/// Refines `pose` with planar point-to-point ICP of `f`, one pass per map of
+/// `maps` (coarse to fine).
+fn refine(maps: &[VoxelPointMap], f: &Frame, pose: &SE3F64, a: &Args) -> SE3F64 {
+    let scan: Vec<[f64; 3]> = f.pts.iter().map(|p| [p[0], p[1], 0.0]).collect();
+    let params = MapIcpParams {
+        planar: true,
+        ..Default::default()
+    };
+    let mut pose = *pose;
+    for map in maps {
+        pose = align_to_map(&scan, map, &pose, 0.1, a.icp_kernel, &params).pose;
+    }
+    pose
+}
+
+/// Karto's near chains of scan `id`: runs of consecutive scans within the
+/// link distance of it, seeded from the scans the link graph reaches
+/// through near scans, that do not run into `id` itself.
+fn near_chains(scans: &[Matched], links: &[Vec<usize>], id: usize) -> Vec<Vec<usize>> {
+    let c = scans[id].center;
+    let near = |i: usize| dist2(scans[i].center, c) < LINK_DIST * LINK_DIST + TOL;
+    // Breadth-first over links, through scans within the distance.
+    let mut seen = vec![false; scans.len()];
+    let mut queue = VecDeque::from([id]);
+    let mut reached = Vec::new();
+    seen[id] = true;
+    while let Some(v) = queue.pop_front() {
+        if dist2(scans[v].center, c) > LINK_DIST * LINK_DIST - TOL {
+            continue;
+        }
+        reached.push(v);
+        for &w in &links[v] {
+            if !seen[w] {
+                seen[w] = true;
+                queue.push_back(w);
+            }
+        }
+    }
+    let mut done = vec![false; scans.len()];
+    let mut chains = Vec::new();
+    for &s in &reached {
+        if s == id || done[s] {
+            continue;
+        }
+        done[s] = true;
+        let mut lo = s;
+        while lo > 0 && near(lo - 1) {
+            lo -= 1;
+            done[lo] = true;
+        }
+        let mut hi = s;
+        let mut valid = true;
+        while hi + 1 < scans.len() {
+            if hi + 1 == id {
+                valid = false;
+            }
+            if !near(hi + 1) {
+                break;
+            }
+            hi += 1;
+            done[hi] = true;
+        }
+        if valid {
+            chains.push((lo..=hi).collect());
+        }
+    }
+    chains
+}
+
+/// Karto's fusion of the matches: translations weighted by their inverse
+/// covariances, the yaw a plain circular mean.
+fn weighted_mean(fused: &[(SE3F64, [[f64; 3]; 3])]) -> SE3F64 {
+    let infos: Vec<[[f64; 3]; 3]> = fused.iter().map(|(_, c)| inv3(c)).collect();
+    let mut sum = [[0.0; 3]; 3];
+    for m in &infos {
+        for i in 0..3 {
+            for j in 0..3 {
+                sum[i][j] += m[i][j];
+            }
+        }
+    }
+    let total = inv3(&sum);
+    let (mut acc, mut cs, mut sn) = ([0.0; 3], 0.0, 0.0);
+    for ((p, _), info) in fused.iter().zip(&infos) {
+        let v = [p.t.x, p.t.y, yaw(p)];
+        let mut w = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                w[i][j] = (0..3).map(|k| total[i][k] * info[k][j]).sum();
+            }
+        }
+        for i in 0..3 {
+            acc[i] += (0..3).map(|k| w[i][k] * v[k]).sum::<f64>();
+        }
+        cs += v[2].cos();
+        sn += v[2].sin();
+    }
+    SE3F64::new(
+        SO3F64::exp(Vec3F64::new(0.0, 0.0, sn.atan2(cs))),
+        Vec3F64::new(acc[0], acc[1], 0.0),
+    )
+}
+
+fn inv3(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let c = |i: usize, j: usize| {
+        let (r0, r1) = ((i + 1) % 3, (i + 2) % 3);
+        let (c0, c1) = ((j + 1) % 3, (j + 2) % 3);
+        m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0]
+    };
+    let det = m[0][0] * c(0, 0) + m[0][1] * c(0, 1) + m[0][2] * c(0, 2);
+    std::array::from_fn(|i| std::array::from_fn(|j| c(j, i) / det))
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let a: Args = argh::from_env();
+    let reader = std::io::BufReader::new(std::fs::File::open(&a.log)?);
+    let frames: Vec<Frame> = reader
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|l| parse(&l, a.max_range))
+        .collect();
+    let params = CorrelativeParams::default();
+    let chain_params = CorrelativeParams {
+        penalize: false,
+        ..params
+    };
+    let skip_params = CorrelativeParams {
+        linear_window: 0.04,
+        angular_window: 3f64.to_radians(),
+        coarse_angle_step: 1f64.to_radians(),
+        ..params
+    };
+    // Grids reused across scans; the skip grid is rebuilt once per matched scan.
+    let (mut grid, mut skip_grid) = (None, None);
+    let mut skip_fresh = false;
+    let mut icp_maps = [a.icp_voxel, a.icp_fine_voxel]
+        .into_iter()
+        .filter(|&v| v > 0.0)
+        .map(|v| VoxelPointMap::new(v, 20))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&a.out)?);
+    // Every matched scan, by id, its graph links, and the running buffer.
+    let mut scans: Vec<Matched> = Vec::new();
+    let mut links: Vec<Vec<usize>> = Vec::new();
+    let mut buffer: VecDeque<usize> = VecDeque::new();
+    let (mut last_pose, mut last_odom) = (SE3F64::IDENTITY, SE3F64::IDENTITY);
+    let mut ms = Vec::new();
+    // Time spent on scans the gate skips, counted in the per-matched cost.
+    let mut skipped_ms = 0.0;
+    let mut traj: Vec<(f64, [f64; 3])> = Vec::with_capacity(frames.len());
+
+    for (n, f) in frames.iter().enumerate() {
+        let t0 = Instant::now();
+        let odom = se2(f.odom);
+        let pred = last_odom.inverse() * odom;
+        let guess = if n == 0 { odom } else { last_pose * pred };
+        // Karto's travel gate, on odometry: other scans ride on it.
+        let moved = pred.t.length() >= a.min_travel || yaw(&pred).abs() >= a.min_heading;
+        if n > 0 && !moved {
+            let mut out = guess;
+            if !a.no_track_skipped && !buffer.is_empty() {
+                if !skip_fresh {
+                    let ids: Vec<usize> = buffer.iter().copied().collect();
+                    grid_at(&mut skip_grid, &scans, &ids, &last_pose, &a)?;
+                    skip_fresh = true;
+                }
+                if let Some(g) = &skip_grid {
+                    // The skip grid is anchored on the last matched pose:
+                    // match from the cell centre nearest to the guess.
+                    let c = g.snap([guess.t.x, guess.t.y]);
+                    let at = SE3F64::new(guess.r, Vec3F64::new(c[0], c[1], 0.0));
+                    out = correlative_match(g, &f.pts, &at, &skip_params)?.pose;
+                }
+            }
+            skipped_ms += t0.elapsed().as_secs_f64() * 1e3;
+            traj.push((f.ts, [out.t.x, out.t.y, yaw(&out)]));
+            continue;
+        }
+        skip_fresh = false;
+        let id = scans.len();
+        let mut fused = Vec::new();
+        let ids: Vec<usize> = buffer.iter().copied().collect();
+        let seq = if ids.is_empty() {
+            None
+        } else {
+            // The ICP maps fill while the correlative search runs.
+            let icp = a.icp_kernel > 0.0;
+            let mut m = std::thread::scope(|s| {
+                if icp {
+                    s.spawn(|| fill_maps(&mut icp_maps, &scans, &ids));
+                }
+                match_against(&mut grid, &scans, &ids, f, &guess, &params, &a)
+            })?;
+            if icp {
+                m.pose = refine(&icp_maps, f, &m.pose, &a);
+            }
+            Some(m)
+        };
+        let pose = seq.as_ref().map_or(guess, |m| m.pose);
+        scans.push(Matched::new(pose, f));
+        links.push(Vec::new());
+        if id > 0 {
+            link(&mut links, id - 1, id);
+            if let Some(m) = &seq {
+                fused.push((m.pose, m.covariance));
+            }
+            if let Some(c) = closest(&scans, buffer.iter().copied(), id) {
+                link(&mut links, c, id);
+            }
+        }
+        if !a.no_near_chains && id > 0 {
+            for chain in near_chains(&scans, &links, id) {
+                if chain.len() < MIN_CHAIN {
+                    continue;
+                }
+                let m = match_against(&mut grid, &scans, &chain, f, &pose, &chain_params, &a)?;
+                // Karto's response counts every beam, returned or not.
+                if m.response * f.pts.len() as f64 / f.beams.max(1) as f64
+                    > MIN_LINK_RESPONSE - 1e-6
+                {
+                    fused.push((m.pose, m.covariance));
+                    if let Some(c) = closest(&scans, chain.iter().copied(), id) {
+                        link(&mut links, c, id);
+                    }
+                }
+            }
+        }
+        let pose = if fused.len() > 1 {
+            weighted_mean(&fused)
+        } else {
+            pose
+        };
+        scans[id] = Matched::new(pose, f);
+        buffer.push_back(id);
+        // Karto: cap the count, and drop the front while it is far from the back.
+        while buffer.len() > a.buffer.max(1)
+            || (scans[buffer[0]].pose.t - pose.t).length() > a.buffer_dist
+        {
+            buffer.pop_front();
+        }
+        ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        (last_pose, last_odom) = (pose, odom);
+        traj.push((f.ts, [pose.t.x, pose.t.y, yaw(&pose)]));
+    }
+    for (ts, p) in &traj {
+        writeln!(out, "{ts:.6} {:.9} {:.9} {:.9}", p[0], p[1], p[2])?;
+    }
+    let total: f64 = ms.iter().sum::<f64>() + skipped_ms;
+    ms.sort_by(f64::total_cmp);
+    println!(
+        "scans {} matched {} total {:.1} ms ({:.3} ms/matched, median {:.3})",
+        frames.len(),
+        ms.len(),
+        total,
+        total / ms.len().max(1) as f64,
+        ms.get(ms.len() / 2).copied().unwrap_or(f64::NAN)
+    );
+    if let Some(rel) = &a.relations {
+        traj.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let (et, er, n) = score(rel, &traj)?;
+        println!("relations {n}: translation {et:.3} m, rotation {er:.2} deg");
+    }
+    Ok(())
+}

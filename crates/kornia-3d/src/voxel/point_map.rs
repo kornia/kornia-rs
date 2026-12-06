@@ -137,6 +137,18 @@ impl VoxelPointMap {
         self.len == 0
     }
 
+    /// Removes every voxel, keeping the allocations: refilling the map then
+    /// gives the same map as a new one, without regrowing it.
+    pub fn clear(&mut self) {
+        self.keys.fill(tc::EMPTY_KEY);
+        self.len = 0;
+        self.voxel_keys.clear();
+        self.counts.clear();
+        self.anchors.clear();
+        self.points.clear();
+        self.free.clear();
+    }
+
     /// Number of stored points (a pass over the voxels).
     pub fn num_points(&self) -> usize {
         self.counts.iter().map(|&c| c as usize).sum()
@@ -504,6 +516,30 @@ mod tests {
         }
         let used = map.keys.iter().filter(|&&k| k != tc::EMPTY_KEY).count();
         assert_eq!(used, map.len);
+    }
+
+    /// A cleared, refilled map equals a new map filled the same way.
+    #[test]
+    fn clear_then_refill_matches_new() -> Result<(), VoxelError> {
+        let a: Vec<[f64; 3]> = (0..500)
+            .map(|i| {
+                let t = i as f64 * 0.37;
+                [t.sin() * 3.0, t.cos() * 2.0, (t * 0.3).sin()]
+            })
+            .collect();
+        let b: Vec<[f64; 3]> = a.iter().map(|p| [p[1], p[2], p[0] + 0.1]).collect();
+        let mut map = VoxelPointMap::new(0.2, 5)?;
+        map.add_points(&a);
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(map.num_points(), 0);
+        map.add_points(&b);
+        let mut fresh = VoxelPointMap::new(0.2, 5)?;
+        fresh.add_points(&b);
+        assert_eq!(map.points(), fresh.points());
+        let q = [0.3, -0.2, 0.1];
+        assert_eq!(map.closest_within(&q, 1.0), fresh.closest_within(&q, 1.0));
+        Ok(())
     }
 
     #[test]
