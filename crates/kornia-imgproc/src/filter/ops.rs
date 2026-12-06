@@ -824,7 +824,7 @@ pub fn gaussian_blur_u8<const C: usize>(
 
     // Symmetric 3x3 Q8 path on AVX2: every k=3 Gaussian the binomial above does
     // not take. The same bytes as the general path below, which has no x86
-    // SIMD (a 1080p gray frame at sigma 2.0: ~16.9 ms there, ~0.53 ms here).
+    // SIMD (see `gaussian_blur_u8_lib` in `bench_filters`).
     #[cfg(target_arch = "x86_64")]
     if kx == 3 && ky == 3 && crate::simd::cpu_features().has_avx2 {
         gaussian_blur_3x3_sym_u8_avx2::<C>(
@@ -860,6 +860,7 @@ pub fn gaussian_blur_u8<const C: usize>(
 }
 /// Frames below this many pixels are blurred on the calling thread by the
 /// 3x3 u8 paths: splitting them over workers costs more than the blur.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const SERIAL_BLUR_PIXELS: usize = 256 * 1024;
 
 /// Q8 weights of the 7-tap Gaussian that [`gaussian_blur_u8`] uses for
@@ -2197,11 +2198,18 @@ mod tests {
             Ok(())
         }
         const { assert!(601 * 450 >= SERIAL_BLUR_PIXELS) };
-        for (k, sx, sy) in [(3, 2.0, 2.0), (3, 0.3, 1.5), (7, 1.5, 1.5), (7, 2.0, 0.8)] {
-            check::<1>(k, sx, sy)?;
-            check::<3>(k, sx, sy)?;
-        }
-        Ok(())
+        // A pinned pool, so the frame is split into strips on any runner.
+        let pool = crate::parallel::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("thread pool");
+        pool.install(|| {
+            for (k, sx, sy) in [(3, 2.0, 2.0), (3, 0.3, 1.5), (7, 1.5, 1.5), (7, 2.0, 0.8)] {
+                check::<1>(k, sx, sy)?;
+                check::<3>(k, sx, sy)?;
+            }
+            Ok(())
+        })
     }
 
     /// The AVX2 symmetric 3x3 and 7x7 paths (one generic implementation) must
