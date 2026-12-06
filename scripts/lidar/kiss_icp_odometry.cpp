@@ -21,6 +21,10 @@
 #include "kiss_icp/core/VoxelUtils.hpp"
 using namespace kiss_icp;
 int main(int argc, char** argv) {
+  if (argc < 3) {
+    std::fprintf(stderr, "usage: %s <scans dir> <out dir> [frames] [threads]\n", argv[0]);
+    return 1;
+  }
   std::string dir = argv[1], out = argv[2];
   int n = argc > 3 ? std::stoi(argv[3]) : 1101;
   // 0 = all cores (KISS default).
@@ -33,6 +37,10 @@ int main(int argc, char** argv) {
   Sophus::SE3d last_pose, last_delta;
   std::FILE* pf = std::fopen((out + "/poses.txt").c_str(), "w");
   std::FILE* sf = std::fopen((out + "/stages_ms.csv").c_str(), "w");
+  if (!pf || !sf) {
+    std::fprintf(stderr, "cannot write to %s: create it first\n", out.c_str());
+    return 1;
+  }
   std::fprintf(sf, "deskew,voxelize,align,map_update,n_source\n");
   using clk = std::chrono::steady_clock;
   auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };

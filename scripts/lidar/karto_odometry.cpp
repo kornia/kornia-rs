@@ -11,6 +11,7 @@
 //     <open_karto>/src/Mapper.cpp karto_odometry.cpp -lboost_thread -lboost_system \
 //     -lpthread -o karto_odometry
 #include <open_karto/Mapper.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>

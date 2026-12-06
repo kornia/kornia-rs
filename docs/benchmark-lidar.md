@@ -28,7 +28,7 @@ and scorers: [`scripts/lidar`](../scripts/lidar).
 | Scoring | 2D: Kümmerle et al. 2009 relations; 3D: `kiss_icp.metrics` 1.3.0 |
 
 CPU only. The box was shared: other work kept the 1-minute load average
-between 1.4 and 5 during the runs. Runs on the two sides are interleaved,
+between 1.4 and 7.7 during the runs. Runs on the two sides are interleaved,
 so both see the same background, and the tables report the best cycle
 with the range over cycles.
 
@@ -93,9 +93,10 @@ The other translation gaps, and fr079's rotation gap, are within one to two
 standard errors.
 
 Ours is 1.11x (mit-csail) to 1.90x (intel) faster per matched scan.
-Karto's own time moved by up to 10% between sittings on this shared box
-(mit-csail: 18.4 ms in one, 20.5 ms in this one). So the mit-csail speed
-lead is within sitting-to-sitting noise.
+Karto's own time moved by about 11% between sittings on this shared box
+(mit-csail: 18.4 ms in an earlier sitting, 20.5 ms in this one). In that
+earlier sitting, Karto was faster than ours on mit-csail (18.4 vs 18.7 ms),
+so we make no speed claim for mit-csail.
 
 Matching the skipped scans gives most of the rotation gain: at 0.2 m, aces
 drops from 0.74 to 0.42 deg. The ICP refinement gives the mit-killian
@@ -144,8 +145,10 @@ hash-table order, KISS-ICP's in its own.
 * 3 cycles. In each cycle, in this order: ours on all cores (rayon), KISS-ICP
   on all cores, ours on 1 thread, KISS-ICP on 1 thread (its thread limit,
   passed to TBB, set to 1).
-* Ours on 1 thread is the example built without kornia-3d's `rayon`
-  feature, from a second sitting run the same way. With rayon on and
+* The 1-thread column is from a second sitting, run the same way, with the
+  example built without rayon (`--no-default-features`). KISS-ICP's
+  1-thread time in that sitting is used too, so the column compares like
+  with like. With rayon on and
   `RAYON_NUM_THREADS=1` it is slower: 53.5 ms (tracked in #1662).
 * Time is the per-scan total of the four stages (deskew, voxelize, align,
   map update), timed the same way on both sides. It excludes reading the
@@ -159,22 +162,22 @@ hash-table order, KISS-ICP's in its own.
 | | KITTI drift % | rotation drift deg/m | ATE m | ms per scan, all cores | ms per scan, 1 thread |
 |---|---:|---:|---:|---:|---:|
 | kornia-rs | 0.7493 | 0.00377 | **0.412** | **22.8** [22.8-35.6] | **28.3** [28.3-30.6] |
-| KISS-ICP 1.3.0 | **0.7487** | **0.00372** | 0.436 | 35.2 [35.2-35.4] | 109.1 [109.1-114.7] |
+| KISS-ICP 1.3.0 | **0.7487** | **0.00372** | 0.436 | 35.2 [35.2-35.4] | 108.3 [108.3-110.4] |
 
 Accuracy is a near tie:
 * the KITTI drift is equal to three significant figures;
 * our rotation drift is 1.4% higher;
 * our ATE is 5.5% lower.
 
-Ours is 1.5x faster on all cores and 3.9x faster on one thread. It is
+Ours is 1.5x faster on all cores and 3.8x faster on one thread. It is
 faster on one thread than KISS-ICP is on six. The first cycle ran under a
 load of 3.9, hence the wide bracket on our all-core time.
 
-Stage medians, all cores, ms, ours / KISS-ICP:
+Stage medians, all cores, ms, ours / KISS-ICP, from each side's best cycle:
 
 | deskew | voxelize | align | map update |
 |---:|---:|---:|---:|
-| 3.58 / 3.86 | 7.89 / 6.82 | 9.09 / 21.64 | 2.00 / 2.32 |
+| 3.58 / 3.86 | 7.89 / 6.83 | 9.09 / 21.82 | 2.00 / 2.30 |
 
 ### Limits
 
@@ -188,8 +191,19 @@ Stage medians, all cores, ms, ours / KISS-ICP:
   * the KITTI raw ground truth is stamped at mid-sweep;
   * the paper-era code deskewed to mid-sweep.
 
-  This is not yet verified. The comparison between the two sides is
-  unaffected, because both use the same reference time.
+  Checked by scoring the saved poses against the ground truth
+  interpolated to sweep end:
+
+  | | drift % | rotation drift deg/m | ATE m |
+  |---|---:|---:|---:|
+  | kornia-rs | 0.4126 | 0.00259 | **0.319** |
+  | KISS-ICP | **0.4120** | **0.00252** | 0.349 |
+
+  Shifting the ground truth by half a frame and scoring it against itself
+  alone gives 0.55 % drift and 0.275 m ATE. The tables above keep KISS-ICP's
+  convention, which is the same on both sides, so the comparison holds. The
+  remaining gap to the published 0.32 % may come from the ground-truth
+  source; not checked.
 
 ## Reproduce
 
@@ -213,8 +227,15 @@ python3 scripts/lidar/score_relations.py intel.relations ours karto
 ```bash
 cargo build --release -p lidar_odometry
 cmake -S scripts/lidar -B build -DKISS_ICP_DIR=<kiss-icp>/cpp/kiss_icp && cmake --build build -j2
+mkdir -p ours kiss ours_1t kiss_1t
 target/release/lidar_odometry --scans kitti07_xyzt --out ours
 build/kiss_icp_odometry kitti07_xyzt kiss 1101 0
-python3 scripts/lidar/score_kitti.py kitti07_xyzt/gt_poses.npy ours
-python3 scripts/lidar/score_kitti.py kitti07_xyzt/gt_poses.npy kiss
+build/kiss_icp_odometry kitti07_xyzt kiss_1t 1101 1
+for run in ours kiss kiss_1t; do
+  python3 scripts/lidar/score_kitti.py kitti07_xyzt/gt_poses.npy $run
+done
+# One thread for ours: the example without rayon.
+cargo build --release -p lidar_odometry --no-default-features
+target/release/lidar_odometry --scans kitti07_xyzt --out ours_1t
+python3 scripts/lidar/score_kitti.py kitti07_xyzt/gt_poses.npy ours_1t
 ```

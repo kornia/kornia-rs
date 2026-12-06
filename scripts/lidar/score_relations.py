@@ -30,7 +30,7 @@ def find(ts, t):
 
 
 def score(relations, path):
-    """Mean translation and rotation error over the relations that match."""
+    """Mean translation and rotation error, and the count of relations matched."""
     ts, poses = load(path)
     et, er = [], []
     for r in relations:
@@ -46,7 +46,7 @@ def score(relations, path):
         er.append(abs(math.degrees(math.atan2(math.sin(d), math.cos(d)))))
     if not et:
         sys.exit(f"{path}: no relation matches a pose stamp")
-    return statistics.mean(et), statistics.mean(er)
+    return statistics.mean(et), statistics.mean(er), len(et)
 
 
 def main():
@@ -59,6 +59,10 @@ def main():
         sys.exit("need at least two runs per side")
     ours = [score(relations, ours_dir / n) for n in names]
     ref = [score(relations, ref_dir / n) for n in names]
+    for n, o, r in zip(names, ours, ref):
+        if o[2] != r[2]:
+            sys.exit(f"{n}: ours matches {o[2]} relations, ref {r[2]}: not paired")
+    print(f"{len(names)} runs, {ours[0][2]} of {len(relations)} relations matched")
     for k, unit in ((0, "m"), (1, "deg")):
         d = [o[k] - r[k] for o, r in zip(ours, ref)]
         se = statistics.stdev(d) / math.sqrt(len(d))
