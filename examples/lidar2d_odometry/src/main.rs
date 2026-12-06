@@ -83,9 +83,14 @@ fn parse(line: &str, max_range: f64) -> Option<Frame> {
         return None;
     }
     let n: usize = it.next()?.parse().ok()?;
-    let r: Vec<f64> = (0..n).filter_map(|_| it.next()?.parse().ok()).collect();
-    let v: Vec<f64> = (0..7).filter_map(|_| it.next()?.parse().ok()).collect();
-    if n < 2 || r.len() != n || v.len() != 7 {
+    if n < 2 {
+        return None;
+    }
+    // Stop at the first missing or malformed token.
+    let mut num = || it.next()?.parse::<f64>().ok();
+    let r = (0..n).map(|_| num()).collect::<Option<Vec<f64>>>()?;
+    let v = (0..7).map(|_| num()).collect::<Option<Vec<f64>>>()?;
+    if !v[3..7].iter().all(|x| x.is_finite()) {
         return None;
     }
     let step = std::f64::consts::PI / (n - 1) as f64;
@@ -161,8 +166,14 @@ fn score(
         er += d.sin().atan2(d.cos()).abs().to_degrees();
         n += 1;
     }
-    let k = n.max(1) as f64;
-    Ok((et / k, er / k, n))
+    if n == 0 {
+        return Err(format!(
+            "no relation in {} matches a scan stamp",
+            relations.display()
+        )
+        .into());
+    }
+    Ok((et / n as f64, er / n as f64, n))
 }
 
 /// Karto's link and near-chain settings.
@@ -385,12 +396,19 @@ fn inv3(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let a: Args = argh::from_env();
+    // Writing over an input would destroy it.
+    if let Ok(out) = std::fs::canonicalize(&a.out) {
+        for input in std::iter::once(&a.log).chain(&a.relations) {
+            if std::fs::canonicalize(input)? == out {
+                return Err(format!("--out {} is an input", a.out.display()).into());
+            }
+        }
+    }
     let reader = std::io::BufReader::new(std::fs::File::open(&a.log)?);
-    let frames: Vec<Frame> = reader
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|l| parse(&l, a.max_range))
-        .collect();
+    let mut frames: Vec<Frame> = Vec::new();
+    for line in reader.lines() {
+        frames.extend(parse(&line?, a.max_range));
+    }
     let params = CorrelativeParams::default();
     let chain_params = CorrelativeParams {
         penalize: false,
@@ -410,7 +428,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         .filter(|&v| v > 0.0)
         .map(|v| VoxelPointMap::new(v, 20))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut out = std::io::BufWriter::new(std::fs::File::create(&a.out)?);
     // Every matched scan, by id, its graph links, and the running buffer.
     let mut scans: Vec<Matched> = Vec::new();
     let mut links: Vec<Vec<usize>> = Vec::new();
@@ -428,9 +445,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         let guess = if n == 0 { odom } else { last_pose * pred };
         // Karto's travel gate, on odometry: other scans ride on it.
         let moved = pred.t.length() >= a.min_travel || yaw(&pred).abs() >= a.min_heading;
-        if n > 0 && !moved {
+        // A scan with no returns rides on odometry and is never matched.
+        if n > 0 && (!moved || f.pts.is_empty()) {
             let mut out = guess;
-            if !a.no_track_skipped && !buffer.is_empty() {
+            if !a.no_track_skipped && !buffer.is_empty() && !f.pts.is_empty() {
                 if !skip_fresh {
                     let ids: Vec<usize> = buffer.iter().copied().collect();
                     grid_at(&mut skip_grid, &scans, &ids, &last_pose, &a)?;
@@ -514,9 +532,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         (last_pose, last_odom) = (pose, odom);
         traj.push((f.ts, [pose.t.x, pose.t.y, yaw(&pose)]));
     }
+    // Write beside the target, then replace it: a failed run keeps the old file.
+    let mut tmp = a.out.clone().into_os_string();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
     for (ts, p) in &traj {
         writeln!(out, "{ts:.6} {:.9} {:.9} {:.9}", p[0], p[1], p[2])?;
     }
+    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    std::fs::rename(&tmp, &a.out)?;
     let total: f64 = ms.iter().sum::<f64>() + skipped_ms;
     ms.sort_by(f64::total_cmp);
     println!(

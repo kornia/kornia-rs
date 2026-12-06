@@ -30,6 +30,26 @@ pub enum CorrelativeError {
     /// The guess does not lie on a cell centre of the grid.
     #[error("the guess must lie on a cell centre: anchor the grid on it")]
     OffLattice,
+    /// A grid point or the anchor lies more than [`MAX_COORD_CELLS`] cells
+    /// from the origin, where cell arithmetic loses precision.
+    #[error("a coordinate is more than {MAX_COORD_CELLS} cells from the origin")]
+    TooFar,
+    /// The scan has no points.
+    #[error("the scan has no points")]
+    EmptyScan,
+}
+
+/// Farthest a grid point may be from the origin, in cells (2^40): past it
+/// `f64` cell indices lose their fraction.
+pub const MAX_COORD_CELLS: f64 = (1u64 << 40) as f64;
+
+/// Most candidate poses in the coarse search (4 Mi, 128 MiB).
+const MAX_CANDIDATES: f64 = (1u64 << 22) as f64;
+
+/// A rounded cell offset, clamped so sums of three cannot overflow `i64`;
+/// a clamped offset is far off any grid.
+fn cell(v: f64) -> i64 {
+    v.round().clamp(-MAX_COORD_CELLS, MAX_COORD_CELLS) as i64
 }
 
 /// Most cells a [`LikelihoodGrid2d`] may hold (256 Mi, 256 MiB): a far outlier
@@ -143,6 +163,13 @@ impl LikelihoodGrid2d {
             return Err(CorrelativeError::NonFinite);
         }
         let (k, resolution) = (self.k, self.resolution);
+        if anchor
+            .iter()
+            .chain(points.iter().flatten())
+            .any(|v| v.abs() / resolution > MAX_COORD_CELLS)
+        {
+            return Err(CorrelativeError::TooFar);
+        }
         let margin = (k + 2) as f64 * resolution;
         let (mut lo, mut hi) = (anchor, anchor);
         for p in points {
@@ -400,8 +427,8 @@ fn search(
     let (w, h) = (grid.width as i64, grid.height as i64);
     // Karto: the centre's cell plus each rotated point's rounded offset.
     let cc = [
-        ((center[0] - grid.origin[0]) / res - 0.5).round() as i64,
-        ((center[1] - grid.origin[1]) / res - 0.5).round() as i64,
+        cell((center[0] - grid.origin[0]) / res - 0.5),
+        cell((center[1] - grid.origin[1]) / res - 0.5),
     ];
     let n = scan.len().max(1) as f64;
     let per_angle: Vec<Vec<(f64, [f64; 3])>> = (-m..=m)
@@ -413,7 +440,7 @@ fn search(
                 .iter()
                 .map(|q| {
                     let (x, y) = (c * q[0] - s * q[1], s * q[0] + c * q[1]);
-                    ((x / res).round() as i64, (y / res).round() as i64)
+                    (cell(x / res), cell(y / res))
                 })
                 .collect();
             let side = (2 * half / step + 1) as usize;
@@ -464,17 +491,14 @@ fn search(
 }
 
 /// Unpenalised response of `scan` at grid cell `cell` and yaw `th`.
-fn response_at(grid: &LikelihoodGrid2d, scan: &[[f64; 2]], cell: [i64; 2], th: f64) -> f64 {
+fn response_at(grid: &LikelihoodGrid2d, scan: &[[f64; 2]], at: [i64; 2], th: f64) -> f64 {
     let res = grid.resolution;
     let (w, h) = (grid.width as i64, grid.height as i64);
     let (s, c) = th.sin_cos();
     let mut sum = 0u32;
     for q in scan {
         let (x, y) = (c * q[0] - s * q[1], s * q[0] + c * q[1]);
-        let (x, y) = (
-            cell[0] + (x / res).round() as i64,
-            cell[1] + (y / res).round() as i64,
-        );
+        let (x, y) = (at[0] + cell(x / res), at[1] + cell(y / res));
         if x >= 0 && y >= 0 && x < w && y < h {
             sum += grid.cells[(y * w + x) as usize] as u32;
         }
@@ -583,6 +607,9 @@ pub fn correlative_match(
     {
         return Err(CorrelativeError::NonFinite);
     }
+    if scan.is_empty() {
+        return Err(CorrelativeError::EmptyScan);
+    }
     let res = grid.resolution;
     // Candidates are scored at cells and reported as offsets from the guess:
     // the two agree only on a cell centre.
@@ -596,6 +623,13 @@ pub fn correlative_match(
         return Err(CorrelativeError::InvalidParams("linear_window"));
     }
     let half = (params.linear_window / res).round() as i32;
+    let angles = 2.0 * (params.angular_window / params.coarse_angle_step).round() + 1.0;
+    let side = (half + 1) as f64;
+    if angles * side * side > MAX_CANDIDATES {
+        return Err(CorrelativeError::InvalidParams(
+            "search has too many candidates",
+        ));
+    }
     let coarse_win = Window {
         half,
         step: 2,
@@ -638,15 +672,15 @@ fn angular_variance(
 ) -> f64 {
     let res = grid.resolution;
     let p = fine.pose;
-    let cell = [
-        ((p[0] - grid.origin[0]) / res - 0.5).round() as i64,
-        ((p[1] - grid.origin[1]) / res - 0.5).round() as i64,
+    let at = [
+        cell((p[0] - grid.origin[0]) / res - 0.5),
+        cell((p[1] - grid.origin[1]) / res - 0.5),
     ];
     let m = (win.angle / win.angle_step).round() as i32;
     let (mut acc, mut norm) = (0.0, 0.0);
     for a in -m..=m {
         let th = center_yaw + a as f64 * win.angle_step;
-        let r = response_at(grid, scan, cell, th);
+        let r = response_at(grid, scan, at, th);
         if r >= fine.response - COVARIANCE_BAND {
             let d = (th - p[2] + PI).rem_euclid(TAU) - PI;
             norm += r;
@@ -1027,6 +1061,14 @@ mod tests {
                 linear_window: 1e3,
                 ..d
             },
+            // Each limit holds, but 20001 angles x 501^2 cells do not.
+            CorrelativeParams {
+                linear_window: 5.0,
+                angular_window: 1.0,
+                coarse_angle_step: 1e-4,
+                fine_angle_step: 1e-4,
+                ..d
+            },
         ];
         for p in &bad {
             assert!(
@@ -1051,6 +1093,22 @@ mod tests {
         let on = grid.snap([0.004, 0.0]);
         let on = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(on[0], on[1], 0.0));
         assert!(correlative_match(&grid, &scan, &on, &d).is_ok());
+        assert_eq!(
+            correlative_match(&grid, &[], &id, &d).err(),
+            Some(CorrelativeError::EmptyScan)
+        );
+        // A far but finite point scores off the grid instead of overflowing.
+        let mut far = scan.clone();
+        far[3] = [1e20, 0.0];
+        let a = correlative_match(&grid, &far, &id, &d).unwrap();
+        assert!(a.response.is_finite());
+        // A grid point past MAX_COORD_CELLS is refused, leaving the grid as is.
+        let mut g = grid.clone();
+        assert_eq!(
+            g.rebuild(&[[1e20, 1e20]], [1e20, 1e20]).err(),
+            Some(CorrelativeError::TooFar)
+        );
+        assert_eq!(g.cells, grid.cells);
     }
 
     /// A guess yaw near ±π: the candidate angles cross the wrap.
