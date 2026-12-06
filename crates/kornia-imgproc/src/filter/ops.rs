@@ -5,24 +5,46 @@ use kornia_image::{Image, ImageError, ImageSize};
 use super::{fast_horizontal_filter, kernels, separable_filter};
 use crate::try_device;
 
+/// Q8 weights of the `[1, 2, 1] / 4` binomial.
+const BINOMIAL3_Q8: [u8; 3] = [64, 128, 64];
+
 /// Which u8 gaussian-blur kernel a `(kernel, sigma)` combination resolves to
 /// — the single decision shared by the CPU fast-path branch and the CUDA
 /// adapter, so the two sides route identically (see the one-selector rule
 /// applied to resize in `resize::resize_u8_path`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlurU8Path {
-    /// `[1,2,1]/4` nested halving-adds (k=3, sigma ≈ 1).
+    /// `[1,2,1]/4` nested halving-adds: k=3 with a sigma whose Q8 kernel is
+    /// exactly `[64, 128, 64]` (sigma ≈ 0.85).
     Binomial3,
     /// General Q8 two-pass with `quantize_kernel_256` weights.
     GeneralQ8,
 }
 
 pub(crate) fn blur_u8_path(kx: usize, ky: usize, sx: f32, sy: f32) -> BlurU8Path {
-    if kx == 3 && ky == 3 && (0.6..=1.2).contains(&sx) && (0.6..=1.2).contains(&sy) {
+    // The binomial is only the requested Gaussian when the sigma's Q8 3-tap
+    // kernel is [64, 128, 64]; any other sigma needs its own weights.
+    if kx == 3 && ky == 3 && gaussian_3_q8(sx) == BINOMIAL3_Q8 && gaussian_3_q8(sy) == BINOMIAL3_Q8
+    {
         BlurU8Path::Binomial3
     } else {
         BlurU8Path::GeneralQ8
     }
+}
+
+/// `quantize_kernel_256(&kernels::gaussian_kernel_1d(3, sigma))` on the stack,
+/// operation for operation, so the per-call path choice does not allocate.
+fn gaussian_3_q8(sigma: f32) -> [u8; 3] {
+    let sigma_sq = sigma * sigma;
+    let mut k = [-1.0f32, 0.0, 1.0].map(|x: f32| (-(x * x) / (2.0 * sigma_sq)).exp());
+    let norm = k.iter().sum::<f32>();
+    k.iter_mut().for_each(|v| *v /= norm);
+    let mut q = k.map(|v| (v * 256.0 + 0.5) as u8);
+    let sum: u16 = q.iter().map(|&w| w as u16).sum();
+    if sum != 256 {
+        q[1] = (q[1] as i16 + (256 - sum as i16)).clamp(0, 255) as u8;
+    }
+    q
 }
 
 /// Blur an image using a box blur filter
@@ -758,10 +780,14 @@ pub fn gaussian_blur_u8<const C: usize>(
         }
     });
 
-    // Binomial fast path for k=3, sigma in the [1,2,1]/4 range (sigma≈0.7–1.2).
-    // The [1,2,1]/4 separable kernel (one H-pass + one V-pass of halving-adds) is
-    // within ±4% of a true Gaussian at sigma=1.0 and stays entirely in u8
-    // (no vmull/widen/pack). cv2.GaussianBlur((3,3), 1.0) uses the same kernel.
+    // Binomial fast path for k=3 when the requested Gaussian IS [1,2,1]/4: its
+    // Q8 kernel is [64, 128, 64], sigma ≈ 0.84-0.86 (see `blur_u8_path`). One
+    // H-pass + one V-pass of halving-adds stays entirely in u8 (no
+    // vmull/widen/pack) and rounds up where the general Q8 path rounds to
+    // nearest, within ±2 LSB of it
+    // (`test_gaussian_blur_3x3_binomial_matches_general`).
+    // (cv2.GaussianBlur uses [1,2,1]/4 for ksize 3 only when sigma <= 0; for
+    // sigma = 1.0 it samples [0.274, 0.452, 0.274].)
     // Uses the [1,2,1]/4 separable NEON/AVX2 helpers (identical arithmetic).
     if path == BlurU8Path::Binomial3 {
         #[cfg(target_arch = "aarch64")]
@@ -822,8 +848,8 @@ pub fn gaussian_blur_u8<const C: usize>(
         }
     }
 
-    // Symmetric 3x3 Q8 path on AVX2: every k=3 Gaussian the binomial above does
-    // not take. The same bytes as the general path below, which has no x86
+    // Symmetric 3x3 Q8 path on AVX2: every k=3 sigma other than the
+    // binomial's. The same bytes as the general path below, which has no x86
     // SIMD (see `gaussian_blur_u8_lib` in `bench_filters`).
     #[cfg(target_arch = "x86_64")]
     if kx == 3 && ky == 3 && crate::simd::cpu_features().has_avx2 {
@@ -2383,12 +2409,87 @@ mod tests {
         Ok(())
     }
 
+    /// k=3 output must follow sigma: the [1,2,1]/4 fast path used to serve
+    /// every sigma in [0.6, 1.2], so e.g. sigma 0.6 gave 64 at the centre of a
+    /// blurred impulse where the Gaussian gives 113.5.
+    #[test]
+    fn gaussian_blur_u8_k3_follows_sigma() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 9,
+            height: 9,
+        };
+        let mut px = vec![0u8; 81];
+        px[40] = 255;
+        let src = Image::<u8, 1>::new(size, px.clone())?;
+        let srcf = Image::<f32, 1>::new(size, px.iter().map(|&v| v as f32).collect())?;
+        // Only the sigma whose Q8 kernel is [64, 128, 64] takes the binomial.
+        assert_eq!(blur_u8_path(3, 3, 0.85, 0.85), BlurU8Path::Binomial3);
+        for sigma in [0.6f32, 1.0, 1.2] {
+            assert_eq!(blur_u8_path(3, 3, sigma, sigma), BlurU8Path::GeneralQ8);
+        }
+        for sigma in [0.6f32, 0.7, 0.8, 0.85, 1.0, 1.1, 1.2] {
+            let mut d = Image::<u8, 1>::from_size_val(size, 0)?;
+            gaussian_blur_u8(&src, &mut d, (3, 3), (sigma, sigma))?;
+            let mut df = Image::<f32, 1>::from_size_val(size, 0.0)?;
+            gaussian_blur(&srcf, &mut df, (3, 3), (sigma, sigma))?;
+            // Centre, edge neighbour and corner neighbour of the impulse.
+            for i in [40usize, 39, 30] {
+                let (got, want) = (d.as_slice()[i] as f32, df.as_slice()[i]);
+                assert!(
+                    (got - want).abs() <= 2.0,
+                    "sigma {sigma}, pixel {i}: u8 {got} vs f32 {want}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The allocation-free 3-tap Q8 kernel `blur_u8_path` decides with is the
+    /// one the blur itself quantizes, for every sigma in a fine sweep.
+    #[test]
+    fn gaussian_3_q8_matches_quantize_kernel_256() {
+        for i in 1..=20_000 {
+            let sigma = i as f32 * 5e-4;
+            let want = quantize_kernel_256(&kernels::gaussian_kernel_1d(3, sigma));
+            assert_eq!(
+                gaussian_3_q8(sigma).as_slice(),
+                want.as_slice(),
+                "sigma {sigma}"
+            );
+        }
+    }
+
+    /// The 3-tap kernels the u8 blur now uses are OpenCV's: the values of
+    /// `cv2.getGaussianKernel(3, sigma)` (OpenCV 5.1.0, printed to 4
+    /// decimals, as quoted in #1443).
+    #[test]
+    fn gaussian_kernel_3_matches_opencv() {
+        for (sigma, cv2) in [
+            (0.6f32, [0.1664f32, 0.6672, 0.1664]),
+            (0.7, [0.2095, 0.5811, 0.2095]),
+            (1.0, [0.2741, 0.4519, 0.2741]),
+            (1.2, [0.2928, 0.4144, 0.2928]),
+        ] {
+            let ours = kernels::gaussian_kernel_1d(3, sigma);
+            for (a, b) in ours.iter().zip(cv2) {
+                assert!((a - b).abs() < 1e-4, "sigma {sigma}: {ours:?} vs {cv2:?}");
+            }
+            let q = quantize_kernel_256(&ours);
+            assert_ne!(q.as_slice(), BINOMIAL3_Q8.as_slice(), "sigma {sigma}");
+            assert_eq!(blur_u8_path(3, 3, sigma, sigma), BlurU8Path::GeneralQ8);
+        }
+    }
+
     /// Verify the 3x3 binomial fast path (reuses 5x5 helpers) stays within ≤2 LSB
     /// of the general Q8+Q8 separable path for random data. Tests C=1 and C=3,
     /// odd-width non-multiple-of-16 (exercises vector + scalar-tail), and borders.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn test_gaussian_blur_3x3_binomial_matches_general() {
+        #[cfg(target_arch = "x86_64")]
+        if !crate::simd::cpu_features().has_avx2 {
+            return;
+        }
         for (rows, cols, c_label) in [(37usize, 83usize, "C=1"), (17usize, 45usize, "C=3")] {
             let channels = if c_label == "C=1" { 1 } else { 3 };
             let n = rows * cols * channels;
@@ -2400,10 +2501,17 @@ mod tests {
             // Binomial fast path via gaussian_blur_3x3_binomial_u8 (same function
             // used by the k=3 dispatch).
             let mut binom = vec![0u8; n];
+            #[cfg(target_arch = "aarch64")]
             if channels == 1 {
                 gaussian_blur_3x3_binomial_u8::<1>(&src, &mut binom, rows, cols);
             } else {
                 gaussian_blur_3x3_binomial_u8::<3>(&src, &mut binom, rows, cols);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if channels == 1 {
+                gaussian_blur_3x3_binomial_u8_avx2::<1>(&src, &mut binom, rows, cols);
+            } else {
+                gaussian_blur_3x3_binomial_u8_avx2::<3>(&src, &mut binom, rows, cols);
             }
 
             // General Q8+Q8 path with the [1,2,1]/4 kernel quantized to Q8.
