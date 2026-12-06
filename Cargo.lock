@@ -8821,6 +8821,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lidar2d_odometry"
+version = "0.2.0"
+dependencies = [
+ "argh",
+ "kornia-3d",
+ "kornia-algebra",
+]
+
+[[package]]
 name = "lidar_odometry"
 version = "0.2.0"
 dependencies = [

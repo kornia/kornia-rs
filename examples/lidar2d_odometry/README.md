@@ -1,0 +1,60 @@
+# lidar2d_odometry
+
+2D scan-matching odometry built from kornia-3d primitives. Steps 1 and 3
+follow open_karto's Mapper with loop closing off; steps 2 and 4 are added:
+
+1. Each scan that moved far enough (0.2 m or 0.175 rad of odometry) is matched
+   with `registration::correlative_match` against a `LikelihoodGrid2d` of the
+   last 70 matched scans (at most 20 m apart, `registration::facing_points`
+   only), as Karto's sequential matcher does.
+2. The match is refined with planar map ICP (`registration::align_to_map`),
+   a 5 cm pass then a 1 cm pass.
+3. As Karto's `AddEdges` does, earlier passes near the scan ("near chains")
+   are matched too, and the pose is the covariance-weighted mean of every
+   accepted match (`CorrelativeResult::covariance`).
+4. Scans the travel gate skips are matched, with a small window, against a
+   grid of the buffer built once at the last matched pose, instead of riding
+   odometry; they are never added to the map.
+
+## Data
+
+CARMEN logs (`FLASER` lines with odometry), for example the Freiburg
+benchmark logs (`intel.clf`, `aces.clf`, `fr079.clf`, `mit-csail.clf`,
+`mit-killian.clf`) and their `.relations` files from Kümmerle et al., "On
+measuring the accuracy of SLAM algorithms" (2009).
+
+## Run
+
+```bash
+cargo run --release -p lidar2d_odometry -- \
+  --log intel.clf --out /tmp/intel.txt --relations intel.relations
+```
+
+`--out` holds one `timestamp x y yaw` row per scan. With `--relations` the run
+prints the mean translation and rotation error over the relations.
+`--no-track-skipped --icp-kernel 0` gives the Karto pipeline alone.
+
+## Results
+
+Freiburg logs, Kümmerle relations, 20 runs per log with the travel gate
+perturbed (`--min-travel` 0.181 to 0.219 m, step 0.002) against open_karto's
+Mapper (loop closing off) at the same settings. Errors are the mean over the
+20 runs; Δ is ours minus Karto paired per run, ± one standard error; "wins"
+counts the runs where ours is lower. Speed is the best of three interleaved
+runs at 0.2 m, total time per matched scan (skipped scans included), on a
+Jetson AGX Orin (6 cores; ours multi-threaded, Karto single-threaded).
+
+| log | translation, m: ours / Karto | Δ (wins) | rotation, deg: ours / Karto | Δ (wins) | ms/matched: ours / Karto |
+|---|---|---|---|---|---|
+| intel | 0.165 / 0.172 | −0.007 ± 0.007 (11/20) | 0.80 / 1.17 | −0.37 ± 0.04 (20/20) | 12.0 / 21.1 |
+| aces | 0.079 / 0.084 | −0.005 ± 0.004 (14/20) | 0.46 / 0.78 | −0.33 ± 0.01 (20/20) | 13.0 / 14.6 |
+| mit-csail | 0.073 / 0.078 | −0.005 ± 0.005 (11/20) | 0.52 / 1.03 | −0.51 ± 0.01 (20/20) | 18.2 / 19.1 |
+| mit-killian | 0.615 / 1.114 | −0.50 ± 0.06 (20/20) | 0.78 / 1.25 | −0.48 ± 0.04 (20/20) | 10.4 / 10.9 |
+| fr079 | 2.185 / 2.253 | −0.07 ± 0.21 (10/20) | 5.35 / 5.97 | −0.62 ± 0.60 (14/20) | 27.8 / 38.9 |
+
+Ours is lower on every log and metric. Rotation on four logs and
+mit-killian translation are clear; fr079 rotation and the other translation
+gaps are within one or two standard errors.
+Matching the scans the travel gate skips gives most of the rotation gain
+(aces at 0.2 m: 0.74 to 0.42 deg); the ICP refinement gives mit-killian's
+translation gain.
