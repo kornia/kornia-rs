@@ -144,17 +144,20 @@ where
     Ok((*min, *max))
 }
 
-/// Normalize an image using the minimum and maximum values.
+/// Normalize an image using its minimum and maximum values.
 ///
-/// The formula for normalizing an image is:
+/// The normalization formula is:
 ///
-/// (image - min_val) * (max - min) / (max_val - min_val) + min
+/// `(image - min_val) * (max - min) / (max_val - min_val) + min`
 ///
-/// The minimum and maximum values are computed across the entire image,
+/// The input minimum and maximum values are computed across the entire image,
 /// including all channels. All channels share the same input range.
 ///
 /// The `min` and `max` parameters are scalar target values applied to
 /// every channel.
+///
+/// For an image with constant pixel values, the denominator becomes zero,
+/// resulting in NaN values in the output.
 ///
 /// # Arguments
 ///
@@ -163,9 +166,13 @@ where
 /// * `min` - The target minimum value applied to every channel.
 /// * `max` - The target maximum value applied to every channel.
 ///
-/// # Returns
+/// # Errors
 ///
-/// The normalized image of shape (height, width, C).
+/// Returns [`ImageError::InvalidImageSize`] if the source and destination
+/// image sizes do not match.
+///
+/// Returns [`ImageError::ImageDataNotInitialized`] if the source image
+/// contains no data.
 ///
 /// # Example
 ///
@@ -173,30 +180,23 @@ where
 /// use kornia_image::{Image, ImageSize};
 /// use kornia_imgproc::normalize::normalize_min_max;
 ///
-/// let image_data = vec![0.0f32, 1.0, 0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0];
-/// let image = Image::<f32, 3>::new(
-///   ImageSize {
-///     width: 2,
-///     height: 2,
-///   },
-///   image_data,
+/// let image_data = vec![2.0f32, 3.0, 4.0, 5.0, 6.0, 7.0];
+/// let image = Image::<f32, 1>::new(
+///     ImageSize {
+///         width: 3,
+///         height: 2,
+///     },
+///     image_data,
 /// )
 /// .unwrap();
 ///
-/// let mut image_normalized = Image::<f32, 3>::from_size_val(image.size(), 0.0).unwrap();
+/// let mut image_normalized = Image::<f32, 1>::from_size_val(image.size(), 0.0).unwrap();
 ///
-/// normalize_min_max(&image, &mut image_normalized, 0.0, 1.0).unwrap();
+/// normalize_min_max(&image, &mut image_normalized, -1.0, 1.0).unwrap();
 ///
-/// assert_eq!(image_normalized.num_channels(), 3);
-/// assert_eq!(image_normalized.size().width, 2);
-/// assert_eq!(image_normalized.size().height, 2);
+/// let expected = [-1.0f32, -0.6, -0.2, 0.2, 0.6, 1.0];
 ///
-/// let expected = [
-///     0.0f32, 0.33333334, 0.0,
-///     0.33333334, 0.6666667, 1.0,
-///     0.0, 0.33333334, 0.0,
-///     0.33333334, 0.6666667, 1.0,
-/// ];
+/// assert_eq!(image_normalized.as_slice().len(), expected.len());
 ///
 /// for (actual, expected) in image_normalized.as_slice().iter().zip(expected.iter()) {
 ///     assert!((actual - expected).abs() < 1e-6);
