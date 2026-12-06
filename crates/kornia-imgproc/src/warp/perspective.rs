@@ -181,7 +181,8 @@ pub fn warp_perspective_u8<const C: usize>(
     dst: &mut Image<u8, C>,
     m: &[f32; 9],
 ) -> Result<(), ImageError> {
-    use rayon::prelude::*;
+    #[cfg(feature = "rayon")]
+    use crate::parallel::prelude::*;
 
     // Device pairs route to the CUDA u8 kernel (bit-identical output — the
     // kernel mirrors this function's direct per-column coordinates and Q10

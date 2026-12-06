@@ -1,5 +1,7 @@
 use crate::parallel;
-use rayon::prelude::*;
+// Rayon's iterator traits; the serial build needs none of the stand-in's.
+#[cfg(feature = "rayon")]
+use crate::parallel::prelude::*;
 
 use super::interpolate::validate_interpolation;
 use super::InterpolationMode;

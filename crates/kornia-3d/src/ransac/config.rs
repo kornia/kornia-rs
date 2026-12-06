@@ -19,8 +19,16 @@ pub struct RansacConfig {
     /// When [`super::Consensus::threshold`] returns `Some(t)`, SPRT verifies at `t`
     /// so verification and consensus scoring cannot disagree.
     pub inlier_threshold: f64,
-    /// Run a local-optimisation refit every `lo_every` *accepted* hypotheses
-    /// (LO-RANSAC). `0` disables LO entirely.
+    /// LO-RANSAC: refit each new best minimal hypothesis that gains support
+    /// on its own inliers ([`super::Estimator::refit`]) during sampling. On
+    /// by default; `false` gives plain RANSAC, where the estimator's refit
+    /// runs only through `lo_every` and the final refit.
+    pub local_optimization: bool,
+    /// Also run a local-optimisation refit every `lo_every` *accepted*
+    /// hypotheses; `0` disables this periodic refit. It does not disable
+    /// LO-RANSAC (see [`Self::local_optimization`]). A hypothesis counts as
+    /// accepted when it replaces the incumbent, which LO-RANSAC's polished
+    /// models make rarer than in plain RANSAC.
     pub lo_every: u32,
     /// Enable Wald's SPRT to short-circuit bad hypotheses early.
     /// When `Some`, the driver verifies a hypothesis by sequentially evaluating
@@ -72,6 +80,7 @@ impl Default for RansacConfig {
             max_iterations: 1000,
             confidence: 0.9999,
             inlier_threshold: 1.0,
+            local_optimization: true,
             lo_every: 0,
             sprt: None,
         }

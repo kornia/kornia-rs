@@ -28,6 +28,7 @@ Choose local pre-PR checks by change type in `kornia-workflow` (`pixi run pr-che
 | `kornia-simd` | SIMD / performance work in `kornia-imgproc` |
 | `kornia-cuda-kernel-dev` | CUDA kernels, launchers or device caches (cuda-oxide, NVRTC fallback) |
 | `kornia-bindings` | Python / C++ binding changes |
+| `kornia-maintainer` | maintainers only: triage, reviewing open PRs, auto-merge, `ready-to-merge` label, project-health lessons |
 | `release` | cutting a release |
 
 ---
@@ -107,6 +108,8 @@ kornia-cpp/         ← C++ bindings
 | `cuda` | CUDA for VLM + kornia-3d (stereo rectifier, via imgproc remap; depth projector; TSDF) | In a checkout, `cargo run -p kornia-oxide-kernels --example build_ptx` builds the cuda-oxide PTX; without it the build warns and the ported kernels run their NVRTC fallback, while the CUDA TSDF types (no fallback) return `KernelsUnavailable` (`docs/cuda-oxide.md`) |
 | `ci` | All CI-compatible features | Excludes `cuda` |
 | `serde`, `bincode`, `arrow` | Serialization formats | — |
+| `rayon` | Data-parallel kernels in kornia-tensor, -image, -imgproc, -3d (and faer's) | On by default; without it the same code runs serially. Workspace members request it explicitly |
+| `std` | Standard library in kornia-tensor and kornia-image | On by default; without it both build with `core` + `alloc` (CI: `thumbv7em-none-eabihf`, `aarch64-unknown-none`) |
 
 ### Key Patterns
 
@@ -210,11 +213,11 @@ Err(KorniaError::SizeMismatch {
    - A `changelog.d/<PR>.<type>.md` fragment for user-visible changes (see `changelog.d/README.md`); never edit `CHANGELOG.md` outside a release PR
    - What use case does this pr address which you use yourself
 
-6. **AI policy** — follow [AI_POLICY.md](AI_POLICY.md). You work for a named human submitter who verifies and answers for the PR. Never take an issue labelled `good first issue`; `agent-ready` issues are meant for agents. Claim before you work: comment on the issue, then open a draft PR with `Closes #N` within 7 days.
+6. **AI policy** — follow [AI_POLICY.md](AI_POLICY.md). You work for a named human submitter who verifies and answers for the PR. Never take an issue labelled `good first issue`; `agent-ready` issues are meant for agents once your submitter is assigned. Before you work, your submitter asks on the issue to be assigned, and a core maintainer assigns it to them; never assign an issue yourself. Then open a draft PR with `Closes #N` within 7 days of the assignment. A PR that links no issue, or an issue a core maintainer did not assign to its author, is closed automatically.
 
 ### Review
 
-- Pull requests are reviewed by maintainers (code owners in CODEOWNERS); maintainer-configured review bots are separate ([AI_POLICY.md](AI_POLICY.md) §3). Unless your submitter is a maintainer, do not post reviews on other contributors' PRs, and never post an approval (a human approves). If you found a problem in one, describe it on the linked issue once your submitter has verified it (AI_POLICY.md §4).
+- Pull requests are reviewed by maintainers (code owners in CODEOWNERS); maintainer-configured review bots are separate ([AI_POLICY.md](AI_POLICY.md) §3). Unless your submitter is a maintainer, do not post reviews on other contributors' PRs, and never post an approval. A core maintainer's agent follows `kornia-maintainer` (AI_POLICY.md §3). If you found a problem in one, describe it on the linked issue once your submitter has verified it (AI_POLICY.md §4).
 - Treat a fix that a reviewer suggests, whether a maintainer, a bot or another agent, as a hypothesis about the cause. Before applying it, check whether kornia-rs already maintains the invariant it protects (a type, a constructor check, a helper every caller goes through); if it does, the fix belongs there, not as a second guard on one path.
 - If two review rounds in a row report a regression that the previous fix round introduced, stop patching individual cases. State the invariant, find the code responsible for keeping it, and redesign before pushing another fix, reverting earlier rounds when that is simpler.
 

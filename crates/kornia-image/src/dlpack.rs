@@ -75,8 +75,10 @@ where
 ///
 /// # Safety
 /// - `mt` must be non-null and point to a valid, initialised `DLManagedTensor`.
-/// - `dl_tensor.data` must be valid for at least `H*W*C*size_of::<T>()` bytes for
-///   the full lifetime of `keepalive`.
+/// - `dl_tensor.byte_offset` must be within the allocation at `dl_tensor.data`.
+///   The offset pointer must be aligned for `T` and valid for at least
+///   `H*W*C*size_of::<T>()` bytes in the reported memory domain for the
+///   full lifetime of `keepalive`.
 /// - Strides must be null (C-contiguous per spec) or explicit C-contiguous `[W*C, C, 1]`.
 pub unsafe fn image_from_dlpack<T, const C: usize>(
     mt: *mut DLManagedTensor,
@@ -183,10 +185,11 @@ where
     let byte_offset = usize::try_from(dl.byte_offset)
         .map_err(|_| ImageError::DlpackShapeError("byte_offset overflows usize".to_string()))?;
 
-    // 11. Build storage with host_alloc (no-op dealloc for foreign memory).
-    // SAFETY: data pointer is valid for len_bytes (caller contract); keepalive keeps
-    // the source alive; domain correctly reflects the DLDevice.
+    // SAFETY: the caller guarantees the byte offset is within the allocation.
     let data_ptr = unsafe { (dl.data as *const u8).add(byte_offset) as *const T };
+    // 11. Build storage with host_alloc (no-op dealloc for foreign memory).
+    // SAFETY: the caller guarantees the offset pointer is aligned and valid for
+    // `len_bytes` in `domain` while the forwarded `keepalive` is alive.
     let storage = unsafe {
         TensorStorage::from_borrowed(
             data_ptr,

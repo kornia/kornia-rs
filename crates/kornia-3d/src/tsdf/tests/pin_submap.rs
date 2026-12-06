@@ -905,7 +905,9 @@ fn tsdf_submap_raycast_par_matches_serial() -> R {
         &mut serial,
     )?;
     let mut par = RaycastMaps::new(ps.size(), false)?;
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+    let pool = crate::parallel::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()?;
     pool.install(|| {
         map.raycast_into(
             &mut ws,

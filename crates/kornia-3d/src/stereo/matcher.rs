@@ -34,8 +34,8 @@
 //! Every per-keypoint decision lives in a small scalar helper below whose CUDA mirror in
 //! `matcher_cuda.rs` has the same expression tree; the GPU output is identical to this.
 
+use crate::parallel::prelude::*;
 use kornia_image::Image;
-use rayon::prelude::*;
 
 /// Pyramid levels supported by both backends (ORB-SLAM3 uses 8).
 pub const MAX_LEVELS: usize = 8;

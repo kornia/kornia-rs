@@ -240,7 +240,8 @@ pub(crate) fn raycast_views<'v>(
     view: impl Fn(usize) -> VolumeRef<'v> + Sync,
     out: RayOut<'_>,
 ) -> Result<(), TsdfError> {
-    let par = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1;
+    let par = crate::parallel::current_thread_index().is_some()
+        && crate::parallel::current_num_threads() > 1;
     if par {
         check_pool_fp_env()?;
     }
@@ -307,7 +308,7 @@ fn ray_rows<'v>(
     if h > grain {
         let m = h / 2;
         let (a, b) = out.split_at(m * w);
-        rayon::join(
+        crate::parallel::join(
             || ray_rows(w, y0, m, grain, rps, tiles, view, a),
             || ray_rows(w, y0 + m, h - m, grain, rps, tiles, view, b),
         );
@@ -320,24 +321,28 @@ fn ray_rows<'v>(
         mut colors,
     } = out;
     let tw = tc::range_tiles(w as u32, 1).0;
-    for i in 0..w * h {
+    let px_of = |i: usize| {
         let g = y0 * w + i;
-        let (px, py) = ((g % w) as u32, (g / w) as u32);
+        ((g % w) as u32, (g / w) as u32)
+    };
+    // The ray of pixel `i` in the first view at or after `v` whose tile
+    // span is not empty.
+    let ray_from = |i: usize, v: usize| -> Option<Lane<'v>> {
+        let (px, py) = px_of(i);
         let t = tc::range_tile_index(px, py, tw);
         let e = [tiles[t], tiles[t + 1]];
-        let mut best: Option<(tc::RayHit, usize)> = None;
-        for (v, rp) in rps.iter().enumerate() {
-            let Some((z0, z1)) = tc::tile_span::<StdOps>(rp, e) else {
-                continue;
-            };
-            let vv = view(v);
-            let s = RaySampler::new(&vv);
-            if let Some(hit) = tc::raycast_pixel_span::<StdOps, _>(rp, &s, px, py, z0, z1)
-                && best.as_ref().is_none_or(|(b, _)| hit.z < b.z)
-            {
-                best = Some((hit, v));
-            }
-        }
+        (v..rps.len()).find_map(|v| {
+            let (z0, z1) = tc::tile_span::<StdOps>(&rps[v], e)?;
+            Some(Lane {
+                pixel: i,
+                view: v,
+                ray: tc::RayState::new::<StdOps>(&rps[v], px, py, z0, z1),
+                sampler: RaySampler::new(view(v)),
+                best: None,
+            })
+        })
+    };
+    let mut emit = |i: usize, best: Option<(tc::RayHit, usize)>| {
         let (z, vert, norm) = match &best {
             Some((hit, _)) => (hit.z, hit.vertex, hit.normal),
             None => (0.0, [0.0; 3], [0.0; 3]),
@@ -354,7 +359,65 @@ fn ray_rows<'v>(
             };
             c[3 * i..3 * i + 3].copy_from_slice(&rgb);
         }
+    };
+    // `LANES` independent rays marched a step each in turn, so their
+    // dependent voxel loads overlap; each pixel's views run in order in
+    // one lane, so the result is the per-pixel serial march's.
+    let n = w * h;
+    let mut next = 0;
+    let start = |next: &mut usize, emit: &mut dyn FnMut(usize, Option<(tc::RayHit, usize)>)| {
+        while *next < n {
+            let i = *next;
+            *next += 1;
+            match ray_from(i, 0) {
+                Some(l) => return Some(l),
+                None => emit(i, None),
+            }
+        }
+        None
+    };
+    let mut lanes: [Option<Lane<'v>>; LANES] = Default::default();
+    for l in lanes.iter_mut() {
+        *l = start(&mut next, &mut emit);
     }
+    while lanes.iter().any(Option::is_some) {
+        for slot in lanes.iter_mut() {
+            let Some(l) = slot else { continue };
+            let hit = match tc::ray_step::<StdOps, _>(&rps[l.view], &l.sampler, &mut l.ray) {
+                tc::RayStatus::Marching => continue,
+                tc::RayStatus::Miss => None,
+                tc::RayStatus::Hit(hit) => Some(hit),
+            };
+            if let Some(hit) = hit
+                && l.best.as_ref().is_none_or(|(b, _)| hit.z < b.z)
+            {
+                l.best = Some((hit, l.view));
+            }
+            let (i, v, best) = (l.pixel, l.view, l.best);
+            *slot = match ray_from(i, v + 1) {
+                Some(mut nl) => {
+                    nl.best = best;
+                    Some(nl)
+                }
+                None => {
+                    emit(i, best);
+                    start(&mut next, &mut emit)
+                }
+            };
+        }
+    }
+}
+
+/// Rays marched together by one [`ray_rows`] leaf.
+const LANES: usize = 2;
+
+/// One in-flight ray of [`ray_rows`]: `pixel` (leaf index) in `view`.
+struct Lane<'v> {
+    pixel: usize,
+    view: usize,
+    ray: tc::RayState,
+    sampler: RaySampler<'v>,
+    best: Option<(tc::RayHit, usize)>,
 }
 
 impl<'a> Rows<'a> {
@@ -394,7 +457,7 @@ impl<'a> Rows<'a> {
 }
 
 /// Colour of the voxel containing `p` if it is valid, else zero.
-fn hit_color(view: &VolumeRef<'_>, rp: &tc::RaycastParams, p: [f32; 3]) -> [u8; 3] {
+pub(crate) fn hit_color(view: &VolumeRef<'_>, rp: &tc::RaycastParams, p: [f32; 3]) -> [u8; 3] {
     if !view.pools.color {
         return [0; 3];
     }

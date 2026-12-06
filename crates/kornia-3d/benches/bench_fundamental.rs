@@ -40,32 +40,41 @@ fn bench_fundamental(c: &mut Criterion) {
     let mut group = c.benchmark_group("fundamental_twoview_fixed_budget");
     for ratio in [0.2, 0.5, 0.8] {
         let (a, b) = scene(500, ratio);
-        let params = RansacParams {
-            max_iterations: 1000,
-            threshold: 1.0,
-            confidence: 0.999_999,
-            ..Default::default()
-        };
-        group.bench_function(BenchmarkId::new("7point", ratio), |bench| {
-            bench.iter(|| {
-                std::hint::black_box(
-                    ransac_fundamental(std::hint::black_box(&a), std::hint::black_box(&b), &params)
+        // Plain RANSAC, and with `refit` (LO-RANSAC; on releases before it,
+        // LO+ and DEGENSAC after sampling).
+        for (label, refit) in [("", false), ("_lo", true)] {
+            let params = RansacParams {
+                max_iterations: 1000,
+                threshold: 1.0,
+                confidence: 0.999_999,
+                refit,
+                ..Default::default()
+            };
+            group.bench_function(BenchmarkId::new(format!("7point{label}"), ratio), |bench| {
+                bench.iter(|| {
+                    std::hint::black_box(
+                        ransac_fundamental(
+                            std::hint::black_box(&a),
+                            std::hint::black_box(&b),
+                            &params,
+                        )
                         .unwrap(),
-                )
-            });
-        });
-        group.bench_function(BenchmarkId::new("8point", ratio), |bench| {
-            bench.iter(|| {
-                std::hint::black_box(
-                    ransac_fundamental_8point(
-                        std::hint::black_box(&a),
-                        std::hint::black_box(&b),
-                        &params,
                     )
-                    .unwrap(),
-                )
+                });
             });
-        });
+            group.bench_function(BenchmarkId::new(format!("8point{label}"), ratio), |bench| {
+                bench.iter(|| {
+                    std::hint::black_box(
+                        ransac_fundamental_8point(
+                            std::hint::black_box(&a),
+                            std::hint::black_box(&b),
+                            &params,
+                        )
+                        .unwrap(),
+                    )
+                });
+            });
+        }
     }
     group.finish();
 }
@@ -107,7 +116,14 @@ fn bench_engine_paths(c: &mut Criterion) {
         threshold: 1.0,
         confidence: 0.999_999,
         random_seed: Some(0),
+        refit: false,
         ..Default::default()
+    };
+    // With `refit`: LO-RANSAC (essential matrices ignored `refit` before it;
+    // homographies refit once with the DLT after sampling).
+    let lo_params = RansacParams {
+        refit: true,
+        ..params
     };
     let k = Mat3F64::from_cols(
         Vec3F64::new(800.0, 0.0, 0.0),
@@ -129,21 +145,25 @@ fn bench_engine_paths(c: &mut Criterion) {
             Vec2F64::new(q.x / q.z, q.y / q.z)
         })
         .collect();
-    group.bench_function("dedicated_e5", |bench| {
-        bench.iter(|| {
-            std::hint::black_box(ransac_essential_5pt(
-                std::hint::black_box(&a),
-                std::hint::black_box(&b),
-                &k,
-                &k,
-                &params,
-            ))
-        })
-    });
+    for (name, p) in [("dedicated_e5", &params), ("dedicated_e5_lo", &lo_params)] {
+        group.bench_function(name, |bench| {
+            bench.iter(|| {
+                std::hint::black_box(ransac_essential_5pt(
+                    std::hint::black_box(&a),
+                    std::hint::black_box(&b),
+                    &k,
+                    &k,
+                    p,
+                ))
+            })
+        });
+    }
     let e_norm_params = RansacParams {
         max_iterations: 1000,
+        threshold: 1e-3,
         confidence: 0.999_999,
         random_seed: Some(0),
+        refit: false,
         ..RansacParams::DEFAULT_NORMALIZED
     };
     group.bench_function("dedicated_e5_normalized", |bench| {
@@ -159,15 +179,21 @@ fn bench_engine_paths(c: &mut Criterion) {
         threshold: 2.0,
         ..params
     };
-    group.bench_function("dedicated_h", |bench| {
-        bench.iter(|| {
-            std::hint::black_box(ransac_homography(
-                std::hint::black_box(&pa),
-                std::hint::black_box(&pb),
-                &h_params,
-            ))
-        })
-    });
+    let h_lo_params = RansacParams {
+        threshold: 2.0,
+        ..lo_params
+    };
+    for (name, p) in [("dedicated_h", &h_params), ("dedicated_h_lo", &h_lo_params)] {
+        group.bench_function(name, |bench| {
+            bench.iter(|| {
+                std::hint::black_box(ransac_homography(
+                    std::hint::black_box(&pa),
+                    std::hint::black_box(&pb),
+                    p,
+                ))
+            })
+        });
+    }
     group.finish();
 }
 

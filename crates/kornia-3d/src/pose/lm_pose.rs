@@ -113,7 +113,7 @@ pub(crate) fn hat(v: Vec3F64) -> Mat3F64 {
 /// Small-angle guard (`θ < 1e-8`) falls back to the first-order expansion
 /// `exp(ω̂) ≈ I + ω̂` to avoid 0/0 in the sin/(1−cos) terms.
 #[inline]
-fn so3_exp(w: Vec3F64) -> Mat3F64 {
+pub(crate) fn so3_exp(w: Vec3F64) -> Mat3F64 {
     let theta_sq = w.x * w.x + w.y * w.y + w.z * w.z;
     let theta = theta_sq.sqrt();
     let wx = hat(w);
@@ -142,7 +142,7 @@ fn cross(a: Vec3F64, b: Vec3F64) -> Vec3F64 {
 /// `t` is assumed unit-length. Uses a Gram-Schmidt step against the world axis
 /// least aligned with `t` to keep the basis well-conditioned.
 #[inline]
-fn tangent_basis(t: Vec3F64) -> (Vec3F64, Vec3F64) {
+pub(crate) fn tangent_basis(t: Vec3F64) -> (Vec3F64, Vec3F64) {
     // Pick the world axis with the smallest |component| along t — cross products
     // with the *most perpendicular* axis are the best-conditioned.
     let ax = t.x.abs();
@@ -198,7 +198,9 @@ fn residuals(f: &Mat3F64, x1: &[Vec2F64], x2: &[Vec2F64], out: &mut [f64]) {
 /// Refine (R, t) by LM on the Sampson cost over `x1_inl` / `x2_inl` inliers.
 ///
 /// Parameterized on SO(3) × S² — translation magnitude is unobservable from
-/// two-view geometry alone. Returns the refined `(R, t_unit)` or the input
+/// two-view geometry alone. The essential-matrix local optimization of LO-RANSAC
+/// runs its own robust LM in the same parametrization (`twoview::lo_lm`);
+/// unifying the two is a #1463 follow-up. Returns the refined `(R, t_unit)` or the input
 /// unchanged if the optimization failed to improve the cost (safety net — LM
 /// must never regress the cheirality winner). A NaN scale with an active
 /// robust kernel logs a warning and returns the input pose unchanged.

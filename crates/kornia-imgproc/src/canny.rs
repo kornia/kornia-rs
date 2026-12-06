@@ -20,8 +20,8 @@
 //! so image-border pixels compete against zero magnitudes, and the map ring
 //! is pre-marked non-edge (candidates never touch the border ring).
 
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
-use rayon::prelude::*;
 
 /// `tan(22.5°) · 2^15`, cv2's sector constant.
 const TG22: i32 = 13573;

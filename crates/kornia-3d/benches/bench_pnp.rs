@@ -5,7 +5,7 @@
 //! It only uses API that predates the PnP default changes, so the same file
 //! also builds on older revisions for a before/after.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use kornia_3d::pnp::{solve_pnp_ransac, PnPMethod, RansacParams};
+use kornia_3d::pnp::{epnp::solve_epnp, solve_pnp_ransac, EPnPParams, PnPMethod, RansacParams};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
@@ -88,5 +88,30 @@ fn bench_pnp_ransac(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_pnp_ransac);
+fn bench_epnp(c: &mut Criterion) {
+    let mut group = c.benchmark_group("epnp_solve");
+    let (world, image, k) = scene(1.0, false, 7);
+    let params = EPnPParams::default();
+    for n in [4, 20, N_POINTS] {
+        let fit = solve_epnp(&world[..n], &image[..n], &k, None, &params);
+        assert!(
+            fit.is_ok_and(|pose| pose.reproj_rmse.is_some_and(f32::is_finite)),
+            "EPnP benchmark fixture with {n} points must produce finite reprojection RMSE",
+        );
+        group.bench_function(BenchmarkId::from_parameter(n), |bench| {
+            bench.iter(|| {
+                std::hint::black_box(solve_epnp(
+                    std::hint::black_box(&world[..n]),
+                    std::hint::black_box(&image[..n]),
+                    &k,
+                    None,
+                    &params,
+                ))
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_pnp_ransac, bench_epnp);
 criterion_main!(benches);

@@ -33,6 +33,8 @@ pub(crate) mod residuals;
 mod result;
 pub mod samples;
 pub mod sprt;
+#[cfg(test)]
+pub(crate) mod test_rng;
 
 pub use config::{is_valid_confidence, RansacConfig};
 pub use driver::{run, run_with_rng};

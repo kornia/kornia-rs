@@ -33,12 +33,29 @@ for the work, not about how much AI was used. There are no approved or forbidden
 ## 3. Agents
 
 - An agent opens a pull request, issue or comment only when a named human started that task and is
-  the submitter. Unattended agents do not post in Kornia repositories. The exception is bots that
-  maintainers configure on a labelled account (CI, labelling, automated review).
-- The `agent-ready` label means an agent may implement the issue. The human submitter still
-  verifies, explains and answers for the result (section 1). Labels are managed per repository.
-- AI review (Copilot, CodeRabbit, review skills) is advisory. A merge needs approval from a human
-  maintainer.
+  the submitter. Unattended agents do not post in Kornia repositories. The exceptions are bots that
+  maintainers configure on a labelled account (CI, labelling, automated review), and a core
+  maintainer's agent (below).
+- The `agent-ready` label means an agent may implement the issue once it is assigned to its
+  submitter (section 6). The human submitter still verifies, explains and answers for the result
+  (section 1). Labels are managed per repository.
+- AI review (Copilot, CodeRabbit, review skills) is advisory. A merge needs approval from a
+  maintainer, given in person or by a core maintainer's agent (below).
+- A core maintainer (a catch-all code owner in a repository's CODEOWNERS) may run an agent, attended
+  or scheduled, that triages issues, reviews pull requests with the repository's review skill, and
+  keeps a project-health log (lessons from pull requests and a weekly digest, on one tracking issue). On
+  a pull request it finds clean (not a draft, required checks green, no conflicts, no open change
+  requests or unresolved threads), it may approve and enable auto-merge. It acts through that
+  maintainer's account and discloses on every post (section 2). It never uses admin merge, never
+  approves a pull request its own maintainer wrote, and never executes code from the pull request.
+  Its approval counts as that maintainer's. The maintainer answers for it in place of the reading in
+  section 1, and reverts a merge that turns out wrong.
+- Agent review converges. On one pull request, agents get at most three review rounds that request
+  changes; after that a human maintainer takes over and decides. A re-review checks the earlier
+  findings and the lines changed since, and raises nothing new on unchanged code except a
+  correctness bug. Nits never block. An agent answers a reply that brings no new commit at most once
+  a day, and never answers a bot. An author's agent fixes or explains each finding once and does not
+  reopen one a human maintainer resolved.
 - Maintainers follow the same rules, including disclosure, when they run agents. A maintainer who
   ran an agent may approve and admin-merge that pull request alone, provided the disclosure is
   filled in.
@@ -55,14 +72,32 @@ for the work, not about how much AI was used. There are no approved or forbidden
 - Do not use AI tools to solve issues labelled `good first issue`. They exist so new contributors
   learn the codebase. An issue never carries both `good first issue` and `agent-ready`.
 
-## 6. Claim before you work
+## 6. Ask to be assigned before you work
 
-- Check the assignees, recent comments and linked pull requests first. Claim with a comment
-  ("taking this" and a one-line plan); assign yourself if you can.
-- Open a draft pull request that links the issue (`Closes #N`) within 7 days, or the claim lapses
-  and anyone may take the issue after saying so.
-- One claim per issue. Your agents count as you. Do not run several agents on one issue unless a
-  maintainer asks for a comparison.
+- Check the assignees, recent comments and linked pull requests first. Ask on the issue to be
+  assigned, with a one-line plan, and wait. Work starts when a core maintainer assigns the issue
+  to you. Asking first gives no right to the issue. A request with no answer after 14 days has
+  lapsed; ask again if you still want it.
+- Only a human core maintainer assigns or unassigns issues. No agent does, not even a core
+  maintainer's agent (section 3); it may mark a request with the `assignment:requested` label.
+  In kornia-rs and kornia-slam a core maintainer's own pull request assigns its unassigned
+  linked issues in that repository to them automatically.
+- An issue assigned only to core maintainers is reserved: it is not open for requests or outside
+  pull requests. In kornia-rs and kornia-slam the workflow starts its description with
+  `**Reserved for maintainer**`.
+- A pull request links its issue (`Closes #N`, at most five issues). `Part of #N` links count
+  only when the pull request closes no issue. In kornia-rs and kornia-slam a pull request that
+  links no issue, or an issue that a core maintainer did not assign to its author, is closed
+  automatically. It reopens when a core maintainer assigns the issue, or when its description
+  is edited after that. Do not open a second pull request instead. A core maintainer may also
+  reopen it by hand.
+- The check skips the core maintainers (the catch-all code owners) and the bot accounts listed
+  in the workflow.
+- Open a draft pull request within 7 days of the assignment, or the assignment lapses: a core
+  maintainer removes it and may assign someone else. A core maintainer's own assignment does
+  not lapse.
+- One assignment per issue. Your agents count as you. Do not run several agents on one issue
+  unless a maintainer asks for a comparison.
 
 ## 7. Consequences
 

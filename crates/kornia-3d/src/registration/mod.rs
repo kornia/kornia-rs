@@ -17,3 +17,6 @@ pub use icp::{
 
 #[cfg(test)]
 mod synth;
+
+mod map_icp;
+pub use map_icp::{align_to_map, AdaptiveThreshold, MapIcpParams, MapIcpResult};

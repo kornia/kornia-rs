@@ -28,6 +28,7 @@
 *   **Pyramidal LK (f32):** `optical_flow_pyr_lk::build_lk_pyramid` builds one frame's pyramid (gradients on demand, in-place `rebuild` without allocating), and `calc_optical_flow_pyr_lk_with_pyramids` tracks between two of them, bit for bit like `calc_optical_flow_pyr_lk`.
 *   **Window LK:** `optical_flow_pyr_lk::{LkFrame, extract_template, track_template}` track one window at a time with the fixed-point LK, computing gradients on each template's patch only; one level equals `calc_optical_flow_pyr_lk_u8` bit for bit.
 *   **Contours:** Find image contours and compute their properties.
+*   **Serial builds:** the default `rayon` feature runs the kernels on the rayon pool; with `default-features = false` they run on the calling thread with the same results and rayon leaves the dependency tree.
 
 ## 📦 Installation
 
