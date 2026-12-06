@@ -65,7 +65,7 @@ def find_homography(
     pts1: npt.NDArray[np.float64],
     pts2: npt.NDArray[np.float64],
     method: int = 0,
-    ransac_threshold: float = 16.0,
+    ransac_threshold: Optional[float] = None,
     max_iterations: int = 2000,
     min_inliers: int = 4,
     seed: Optional[int] = 0,

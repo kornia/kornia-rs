@@ -235,7 +235,9 @@ impl RansacParams {
     /// matches within half the threshold, so the loose threshold selects and
     /// the 8 px core fits: on the HPatchesSeq and HEB Yorkminster evaluation
     /// pairs (#1463) this is more accurate at equal time than the previous
-    /// 4 px without the polish, while 16 px without it collapses. A higher
+    /// 4 px without the polish, while 16 px without it collapses: with
+    /// `refit: false` pass a tighter threshold (Python `find_homography`
+    /// uses 4 px when `refit=False` and no threshold is given). A higher
     /// confidence costs time and gains nothing there, unlike
     /// [`Self::DEFAULT`]'s fundamental and essential presets.
     pub const DEFAULT_HOMOGRAPHY: Self = Self {

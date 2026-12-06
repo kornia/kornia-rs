@@ -95,8 +95,9 @@ const JACOBI_MAX_SWEEPS: usize = 30;
 /// The left vectors of zero singular values are completed orthonormally
 /// (cross product).
 ///
-/// The input is scaled by its largest entry first, so the result does not
-/// depend on the scale of `m` (from subnormal to near `f64::MAX`).
+/// An input whose largest entry lies outside `[1e-50, 1e50]` is scaled by it
+/// first, so the result does not depend on the scale of `m` (from near the
+/// smallest normal `f64` to near `f64::MAX`).
 ///
 /// Returns `None` if `m` has a non-finite entry or is zero.
 pub(crate) fn svd3_robust(m: &Mat3F64) -> Option<(Mat3F64, Vec3F64, Mat3F64)> {
@@ -104,14 +105,19 @@ pub(crate) fn svd3_robust(m: &Mat3F64) -> Option<(Mat3F64, Vec3F64, Mat3F64)> {
     if !a.iter().all(|x| x.is_finite()) {
         return None;
     }
-    // Work on `m / max|mᵢⱼ|` so the column products neither overflow nor
-    // underflow whatever the scale of `m`; the singular values are scaled
-    // back at the end.
-    let scale = a.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
-    if scale == 0.0 {
+    // The column products overflow above about 1e77 and underflow below about
+    // 1e-77; outside a safe range work on `m / max|mᵢⱼ|` and scale the
+    // singular values back at the end. Ordinary inputs skip the division.
+    let max = a.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    if max == 0.0 {
         return None;
     }
-    a.iter_mut().for_each(|x| *x /= scale);
+    let scale = if (SVD_SAFE_MIN..=SVD_SAFE_MAX).contains(&max) {
+        1.0
+    } else {
+        a.iter_mut().for_each(|x| *x /= max);
+        max
+    };
     let mut v = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
     for _ in 0..JACOBI_MAX_SWEEPS {
         let mut rotated = false;
@@ -189,6 +195,10 @@ pub(crate) fn svd3_robust(m: &Mat3F64) -> Option<(Mat3F64, Vec3F64, Mat3F64)> {
     finite.then_some((u, s * scale, vm))
 }
 
+/// Largest entry magnitudes [`svd3_robust`] factors without rescaling; the
+/// Jacobi column products stay in range well inside them.
+const SVD_SAFE_MIN: f64 = 1e-50;
+const SVD_SAFE_MAX: f64 = 1e50;
 /// Below this fraction of the largest singular value the second left vector
 /// is completed rather than read from the rotated column.
 const SINGULAR_RELATIVE_TOL: f64 = 1e-15;

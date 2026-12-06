@@ -181,9 +181,8 @@ pub enum Refinement {
     /// `RansacParams::refit` was `false`; final refinement did not run (when
     /// `lo_every == 0`, the pose is the best minimal-sample estimate).
     Skipped,
-    /// `RansacParams::refit` was `true`, but the winner had fewer than 4
-    /// inliers, or fewer than 4 correspondences lay within the polish radius
-    /// (e.g. 3-point AP3P), so the polish could not run.
+    /// `RansacParams::refit` was `true`, but fewer than 4 correspondences lay
+    /// within the polish radius (e.g. 3-point AP3P), so the polish could not run.
     InsufficientInliers,
     /// Not produced by [`solve_pnp_ransac`] since the final non-minimal refit
     /// was replaced by the Levenberg–Marquardt polish ([`Self::Polished`]);
@@ -1399,10 +1398,10 @@ impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for Pn
         if stage.best.model.is_none() || stage.best.score.support < self.min_support {
             return;
         }
-        if stage.best.score.support < REFIT_MIN_INLIERS {
-            self.refinement = Refinement::InsufficientInliers;
-            return;
-        }
+        // The polish radius, not the winner's inlier count, decides whether
+        // the polish runs: a winner with 3 inliers and a fourth correspondence
+        // within the radius is polished, and the rescored pose must then keep
+        // 4 inliers.
 
         // Huber LM on the correspondences within POLISH_RADIUS thresholds of
         // the winner, returned with its own mask unless it loses the minimum
@@ -1769,6 +1768,46 @@ mod tests {
         let (dr, dt) = pose_deviation(&res.pose, &r_gt, &t_gt);
         assert!(dr < 1e-3, "refined rotation deviates by {dr}");
         assert!(dt < 1e-3, "refined translation deviates by {dt}");
+        Ok(())
+    }
+
+    /// The polish radius decides eligibility (#1661 review): AP3P on four
+    /// points at the identity pose, the fourth shifted 1.2 px in x, so the
+    /// winner has 3 inliers at a 1 px threshold and the fourth lies within
+    /// the 1.5 px polish radius. The polish runs and the rescored pose keeps
+    /// all four (it was `InsufficientInliers` with a 4-inlier gate on the
+    /// winner).
+    #[test]
+    fn a_three_inlier_winner_is_polished_with_a_fourth_point_in_the_radius(
+    ) -> Result<(), PnPRansacError> {
+        let world = [
+            Vec3AF32::new(1.954_436_5, 1.779_292_3, 5.090_551_4),
+            Vec3AF32::new(-0.271_256_7, 0.915_545_2, 3.600_438_8),
+            Vec3AF32::new(-0.252_589, 1.643_636_7, 2.371_452_3),
+            Vec3AF32::new(-1.827_470_1, 1.276_311_4, 2.467_656),
+        ];
+        let k = Mat3AF32::from_cols_array(&[800.0, 0.0, 0.0, 0.0, 800.0, 0.0, 320.0, 240.0, 1.0]);
+        let mut image: Vec<Vec2F32> = world
+            .iter()
+            .map(|p| Vec2F32::new(800.0 * p.x / p.z + 320.0, 800.0 * p.y / p.z + 240.0))
+            .collect();
+        image[3].x += 1.2;
+        let params = RansacParams {
+            max_iterations: 1,
+            threshold: 1.0,
+            random_seed: Some(4),
+            refit: true,
+            lo_every: 0,
+            sprt: None,
+            ..Default::default()
+        };
+        let res = solve_pnp_ransac(&world, &image, &k, None, PnPMethod::AP3PDefault, &params)?;
+        assert!(
+            matches!(res.refinement, Refinement::Polished),
+            "{:?}",
+            res.refinement
+        );
+        assert_eq!(res.inliers.len(), 4);
         Ok(())
     }
 

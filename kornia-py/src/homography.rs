@@ -22,6 +22,12 @@ use crate::pyutils::{
 
 const METHOD_RANSAC: i32 = 8;
 
+/// RANSAC threshold (pixels) of `find_homography` when the caller passes none
+/// and `refit=False`: without the final DLT on the tight core, the 16 px of
+/// `RansacParams::DEFAULT_HOMOGRAPHY` loses accuracy (#1463), so the previous
+/// 4 px default applies.
+const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
+
 /// Estimate a homography between two point sets — `cv2.findHomography`-style.
 ///
 /// Args:
@@ -31,9 +37,11 @@ const METHOD_RANSAC: i32 = 8;
 ///         rejection; default), `8` (alias for `cv2.RANSAC`) for RANSAC with
 ///         forward transfer error in pixels.
 ///     ransac_threshold: inlier reprojection-error threshold in pixels,
-///         inclusive (RANSAC only; default 16.0, Rust
+///         inclusive (RANSAC only). Default `None`: 16.0 with `refit` (Rust
 ///         `RansacParams::DEFAULT_HOMOGRAPHY`, tuned for LO-RANSAC and the
-///         final DLT on the matches within half the threshold).
+///         final DLT on the matches within half the threshold), 4.0 with
+///         `refit=False`, which skips that DLT. An explicit value is used in
+///         both modes.
 ///     max_iterations: RANSAC iteration cap (default 2000).
 ///     min_inliers: minimum inliers required for a valid RANSAC fit (default 4,
 ///         the minimal sample size for OpenCV parity; Rust `RansacParams::DEFAULT`
@@ -61,13 +69,13 @@ const METHOD_RANSAC: i32 = 8;
 ///         `ransac_threshold`, unknown `method`, or RANSAC failure.
 #[pyfunction(name = "find_homography")]
 #[pyo3(
-    text_signature = "(pts1, pts2, method=0, ransac_threshold=16.0, max_iterations=2000, min_inliers=4, seed=0, *, confidence=0.9999, refit=True)"
+    text_signature = "(pts1, pts2, method=0, ransac_threshold=None, max_iterations=2000, min_inliers=4, seed=0, *, confidence=0.9999, refit=True)"
 )]
 #[pyo3(signature = (
     pts1,
     pts2,
     method=0,
-    ransac_threshold=RansacParams::DEFAULT_HOMOGRAPHY.threshold,
+    ransac_threshold=None,
     max_iterations=RansacParams::DEFAULT_HOMOGRAPHY.max_iterations,
     min_inliers=4,
     seed=RansacParams::DEFAULT_HOMOGRAPHY.random_seed,
@@ -81,7 +89,7 @@ pub fn find_homography_py(
     pts1: Bound<'_, PyArray2<f64>>,
     pts2: Bound<'_, PyArray2<f64>>,
     method: i32,
-    ransac_threshold: f64,
+    ransac_threshold: Option<f64>,
     max_iterations: usize,
     min_inliers: usize,
     seed: Option<u64>,
@@ -100,9 +108,14 @@ pub fn find_homography_py(
         }
         METHOD_RANSAC => {
             require_valid_confidence(confidence)?;
+            let threshold = ransac_threshold.unwrap_or(if refit {
+                RansacParams::DEFAULT_HOMOGRAPHY.threshold
+            } else {
+                HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT
+            });
             let params = RansacParams {
                 max_iterations,
-                threshold: ransac_threshold,
+                threshold,
                 min_inliers,
                 random_seed: seed,
                 confidence,

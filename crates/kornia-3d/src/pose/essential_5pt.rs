@@ -2305,20 +2305,16 @@ mod tests {
             Vec2F64::new(0.06253082352703591, -0.15407805974112707),
             Vec2F64::new(-0.1639796725753731, -0.12042482634422264),
         ];
-        let mut out = Vec::new();
-        essential_5pt_into(&x1, &x2, &mut out);
-        assert!(!out.is_empty());
-        for e in &out {
-            // 2 E Eᵀ E − tr(E Eᵀ) E = 0, relative to ‖E‖³.
-            let eet = *e * e.transpose();
+        // Through the public solver.
+        let candidates = essential_5pt(&x1, &x2);
+        assert!(!candidates.is_empty());
+        for e in &candidates {
+            // 2 E Eᵀ E − tr(E Eᵀ) E = 0 for the unit-Frobenius-norm E.
+            let e = *e * (1.0 / frobenius_norm33(&e.to_cols_array_2d()));
+            let eet = e * e.transpose();
             let tr = eet.x_axis.x + eet.y_axis.y + eet.z_axis.z;
-            let c = eet * *e * 2.0 - *e * tr;
-            let n = frobenius_norm33(&e.to_cols_array_2d());
-            let residual = c
-                .to_cols_array()
-                .iter()
-                .fold(0.0f64, |acc, v| acc.max(v.abs()))
-                / n.powi(3);
+            let c = eet * e * 2.0 - e * tr;
+            let residual = frobenius_norm33(&c.to_cols_array_2d());
             assert!(residual < 1e-4, "cubic residual {residual:e}");
         }
     }

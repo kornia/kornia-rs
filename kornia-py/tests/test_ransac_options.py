@@ -136,6 +136,13 @@ def test_default_calls_match_explicit_defaults():
     )
     np.testing.assert_array_equal(h_def, h_exp)
     np.testing.assert_array_equal(m_def, m_exp)
+    # Without the final polish the implicit threshold is the tighter 4 px.
+    h_nr, m_nr = kr.k3d.find_homography(x1, x2, method=8, refit=False)
+    h_nr4, m_nr4 = kr.k3d.find_homography(
+        x1, x2, method=8, ransac_threshold=4.0, refit=False
+    )
+    np.testing.assert_array_equal(h_nr, h_nr4)
+    np.testing.assert_array_equal(m_nr, m_nr4)
 
     # Essential pixel & normalized defaults
     a, b = _noisy_fundamental_scene(sigma_px=0.2)
@@ -222,7 +229,7 @@ def test_canonical_signatures_expose_shared_defaults():
     }
     assert defaults(kr.k3d.find_homography) == {
         "method": 0,
-        "ransac_threshold": 16.0,
+        "ransac_threshold": None,
         "max_iterations": 2000,
         "min_inliers": 4,
         "seed": 0,
