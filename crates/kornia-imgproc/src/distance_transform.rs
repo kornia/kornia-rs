@@ -1,6 +1,6 @@
+use crate::parallel::prelude::*;
 use crate::parallel::{par_row_chunks, par_rows_exact_mut};
 use kornia_image::{Image, ImageError, ImageSize};
-use rayon::prelude::*;
 
 const INF: f32 = 1e20;
 

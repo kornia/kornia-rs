@@ -25,6 +25,13 @@ pub const DEFAULT_CHANCE_PROB: f64 = 0.05;
 #[allow(non_snake_case)]
 pub struct SPRTConfig {
     /// Expected inlier ratio ($\epsilon$).
+    ///
+    /// The RANSAC drivers use it, capped at 0.3, only until a model with a
+    /// minimal sample's support has been found; then they use that model's
+    /// inlier ratio. A prior well above the true ratio (the capped 0.3 once
+    /// the true ratio is below about 15 %) makes SPRT reject good models too,
+    /// possibly every one, so the run finds no model. At or below
+    /// [`DEFAULT_CHANCE_PROB`] the drivers reject nothing until then.
     pub epsilon: f64,
     /// Probability of a good model being rejected (Type I error, $\alpha$).
     pub delta: f64,

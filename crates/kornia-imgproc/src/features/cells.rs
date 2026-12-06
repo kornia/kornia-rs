@@ -15,8 +15,8 @@
 //!
 //! Returns are all named structs ([`FastCorner`], [`CellKeypoint`],
 //! [`PyramidKeypoint`]) so adding fields later is non-breaking.
+use crate::parallel::prelude::*;
 use kornia_image::Image;
-use rayon::prelude::*;
 
 use super::fast::fast_detect_rows_u8_serial;
 
@@ -198,7 +198,8 @@ fn grid_dims(image_w: usize, image_h: usize, cell_size: usize) -> (usize, usize)
 /// Basalt-style trackers to suppress cells that already contain tracked
 /// points without rebuilding the image.
 ///
-/// Cells are processed in parallel via rayon.
+/// Cells are processed in parallel via rayon with the `rayon` feature (the
+/// default), and one after the other on the calling thread without it.
 pub fn fast_detect_cells_u8(
     image: &Image<u8, 1>,
     cfg: &CellDetectConfig,

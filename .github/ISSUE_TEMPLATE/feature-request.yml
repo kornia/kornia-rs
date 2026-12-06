@@ -21,8 +21,8 @@ body:
 
         If you plan to implement this feature yourself:
 
-        1. **Say you are working on it**: comment here so others do not duplicate the work
-        2. **Link this issue** from your PR (`Fixes #<number>`) and paste the `kornia-code-review` self-review
+        1. **Ask to be assigned**: comment here with a one-line plan and wait until a core maintainer assigns the issue to you (a PR for an issue not assigned to you by a core maintainer is closed automatically)
+        2. **Link this issue** from your PR (`Fixes #<number>`) and paste the `kornia-code-review` self-review (run in a fresh session)
 
         This avoids duplicate work. See the [Contributing Guide](https://github.com/kornia/kornia-rs/blob/main/CONTRIBUTING.md#pull-request) for more details.
 
@@ -82,7 +82,7 @@ body:
     attributes:
       label: 📚 Library Reference
       description: |
-        What existing library or implementation is this feature based on? (Required per AI Policy)
+        What existing library or implementation is this feature based on? (Required, see CONTRIBUTING.md)
         Examples: OpenCV, existing Rust crates, academic papers, etc.
       placeholder: |
         Example: This feature is based on the implementation in OpenCV's cv::feature module.

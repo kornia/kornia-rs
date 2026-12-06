@@ -1,8 +1,14 @@
 use thiserror::Error;
 
 use crate::resource::MemoryDomain;
-use std::any::Any;
-use std::sync::Arc;
+use alloc::{
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
+use core::any::Any;
 
 use super::{
     allocator::{host_alloc, AllocHandle, TensorAllocatorError},
@@ -96,7 +102,7 @@ pub fn checked_numel<const N: usize>(shape: &[usize; N]) -> Result<usize, Tensor
 /// Returns [`TensorError::ShapeOverflow`] if the computation overflows `usize`.
 pub fn checked_len_bytes<T, const N: usize>(shape: &[usize; N]) -> Result<usize, TensorError> {
     checked_numel(shape)?
-        .checked_mul(std::mem::size_of::<T>())
+        .checked_mul(core::mem::size_of::<T>())
         .ok_or_else(|| TensorError::ShapeOverflow(shape.to_vec()))
 }
 
@@ -342,6 +348,14 @@ impl<T, const N: usize> Tensor<T, N> {
 
     /// Get the data of the tensor as a pointer.
     ///
+    /// For a device tensor this is the device address, not a host pointer.
+    ///
+    /// A tensor with no elements, host or device, has a dangling pointer: non-null
+    /// and aligned for `T` (for example `0x4` for `f32`), owned by no allocation.
+    /// It must not be dereferenced or handed to the CUDA driver as an address.
+    /// Interfaces that expect a null pointer for an empty buffer (the CUDA Array
+    /// Interface and DLPack both do) must check for zero elements themselves.
+    ///
     /// # Returns
     ///
     /// A pointer to the data of the tensor.
@@ -351,6 +365,8 @@ impl<T, const N: usize> Tensor<T, N> {
     }
 
     /// Get the data of the tensor as a mutable pointer.
+    ///
+    /// Dangling for a tensor with no elements; see [`as_ptr`](Self::as_ptr).
     ///
     /// # Returns
     ///
@@ -554,7 +570,7 @@ impl<T, const N: usize> Tensor<T, N> {
             return Err(TensorError::StorageError(TensorAllocatorError::NullPointer));
         }
         let needed = checked_len_bytes::<T, N>(&shape)?;
-        let elem_size = std::mem::size_of::<T>();
+        let elem_size = core::mem::size_of::<T>();
         if len < needed || (elem_size != 0 && !len.is_multiple_of(elem_size)) {
             return Err(TensorError::InvalidShape(needed));
         }
@@ -734,7 +750,7 @@ impl<T, const N: usize> Tensor<T, N> {
         }
 
         let len_bytes = expected_len
-            .checked_mul(std::mem::size_of::<T>())
+            .checked_mul(core::mem::size_of::<T>())
             .ok_or_else(|| TensorError::ShapeOverflow(shape.to_vec()))?;
 
         let storage =
@@ -805,7 +821,7 @@ impl<T, const N: usize> Tensor<T, N> {
         }
 
         let len_bytes = expected_len
-            .checked_mul(std::mem::size_of::<T>())
+            .checked_mul(core::mem::size_of::<T>())
             .ok_or_else(|| TensorError::ShapeOverflow(shape.to_vec()))?;
 
         let storage =
@@ -1255,7 +1271,7 @@ impl<T, const N: usize> Tensor<T, N> {
     /// Returns [`TensorError::DimensionMismatch`] if the tensor's shape and data are inconsistent.
     pub fn to_standard_layout(&self, alloc: AllocHandle) -> Result<Self, TensorError>
     where
-        T: Clone + std::fmt::Debug,
+        T: Clone + core::fmt::Debug,
     {
         self.check_layout()?;
         if self.is_standard_layout() {
@@ -1413,11 +1429,11 @@ impl<T: Clone, const N: usize> Clone for Tensor<T, N> {
     }
 }
 
-impl<T, const N: usize> std::fmt::Display for Tensor<T, N>
+impl<T, const N: usize> core::fmt::Display for Tensor<T, N>
 where
-    T: std::fmt::Display + std::fmt::LowerExp,
+    T: core::fmt::Display + core::fmt::LowerExp,
 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let width = self
             .storage
             .as_slice()
@@ -1491,9 +1507,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use alloc::sync::Arc;
+    use core::any::Any;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use crate::allocator::host_alloc;
     use crate::tensor::{Tensor, TensorError};
@@ -1509,7 +1525,7 @@ mod tests {
 
     impl MockForeignBuffer {
         fn new(data: Vec<f32>, flag: Arc<AtomicBool>) -> Self {
-            let mut leaked_data = std::mem::ManuallyDrop::new(data);
+            let mut leaked_data = core::mem::ManuallyDrop::new(data);
 
             Self {
                 ptr: leaked_data.as_mut_ptr(),
@@ -1904,7 +1920,7 @@ mod tests {
         assert_eq!(view.as_slice(), t.as_slice());
 
         // check that the data pointer is the same
-        assert!(std::ptr::eq(view.as_ptr(), t.as_ptr()));
+        assert!(core::ptr::eq(view.as_ptr(), t.as_ptr()));
 
         Ok(())
     }
@@ -2132,7 +2148,7 @@ mod tests {
     fn from_raw_parts() -> Result<(), TensorError> {
         let data: Vec<u8> = vec![1, 2, 3, 4];
         let t = unsafe { Tensor::from_raw_parts([2, 2], data.as_ptr(), data.len(), host_alloc())? };
-        std::mem::forget(data);
+        core::mem::forget(data);
         assert_eq!(t.shape, [2, 2]);
         assert_eq!(t.as_slice(), &[1, 2, 3, 4]);
         Ok(())
@@ -2364,7 +2380,7 @@ mod tests {
         // Null pointers are rejected before any `NonNull` is formed.
         // SAFETY: the call must fail on the null check.
         let null =
-            unsafe { Tensor::<u16, 1>::from_raw_parts([0], std::ptr::null(), 0, host_alloc()) };
+            unsafe { Tensor::<u16, 1>::from_raw_parts([0], core::ptr::null(), 0, host_alloc()) };
         assert!(matches!(null, Err(TensorError::StorageError(_))));
     }
 

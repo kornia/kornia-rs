@@ -6,8 +6,8 @@
 //! Algorithm file: LUT precompute + row parallelism only — the per-row inner
 //! loop lives in [`super::kernels::bilinear_row_u8`] (the per-arch seam).
 
+use crate::parallel::prelude::*;
 use kornia_image::ImageError;
-use rayon::prelude::*;
 
 use super::kernels::{bilinear_row_u8, BilinearXTaps};
 

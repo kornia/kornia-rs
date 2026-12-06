@@ -382,7 +382,7 @@ fn hamming_rows_mutual<const N: usize, const SECOND: bool>(
     descriptors1: &[[u8; N]],
     descriptors2: &[[u8; N]],
 ) -> (Vec<(usize, u32, u32)>, Vec<usize>) {
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     debug_assert!(descriptors1.len() <= u32::MAX as usize);
     // Reuse every forward distance for the reverse minima. Each task owns
     // its column keys, so the inner loop needs no atomics or shared writes.
@@ -390,7 +390,7 @@ fn hamming_rows_mutual<const N: usize, const SECOND: bool>(
     // worker minima are merged in any order. Only O(threads * N2) scratch.
     let rows_per_task = descriptors1
         .len()
-        .div_ceil(rayon::current_num_threads() * 4);
+        .div_ceil(crate::parallel::current_num_threads() * 4);
     let mut fwd = vec![(0, u32::MAX, u32::MAX); descriptors1.len()];
     let reverse = fwd
         .par_chunks_mut(rows_per_task)
@@ -468,9 +468,9 @@ pub fn match_descriptors<const N: usize>(
         return vec![];
     }
 
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     let needs_second = max_ratio.is_some_and(|ratio| ratio < 1.0);
-    let threads = rayon::current_num_threads();
+    let threads = crate::parallel::current_num_threads();
     // Worker-local column minima cost more than a second scan on small
     // parallel workloads or too few queries to amortize column scratch.
     // Use fusion for ORB widths only, above the measured crossover.
@@ -513,22 +513,23 @@ pub fn match_descriptors<const N: usize>(
     // Build matches applying all filters in one pass.
     let mut matches = Vec::new();
     for (i, &(j, best_dist, second_dist)) in fwd.iter().enumerate() {
-        if let Some(max_dist) = max_distance {
-            if best_dist == u32::MAX || best_dist > max_dist {
-                continue;
-            }
+        if let Some(max_dist) = max_distance
+            && (best_dist == u32::MAX || best_dist > max_dist)
+        {
+            continue;
         }
 
-        if let Some(ref rev) = rev_best_i {
-            if rev[j] != i {
-                continue;
-            }
+        if let Some(ref rev) = rev_best_i
+            && rev[j] != i
+        {
+            continue;
         }
 
-        if let Some(ratio) = max_ratio {
-            if ratio < 1.0 && (second_dist == 0 || best_dist as f32 / second_dist as f32 >= ratio) {
-                continue;
-            }
+        if let Some(ratio) = max_ratio
+            && ratio < 1.0
+            && (second_dist == 0 || best_dist as f32 / second_dist as f32 >= ratio)
+        {
+            continue;
         }
 
         matches.push((i, j));
@@ -661,10 +662,10 @@ pub fn match_smnn<const N: usize>(
         return Vec::new();
     }
 
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     let rows_per_task = descriptors1
         .len()
-        .div_ceil(rayon::current_num_threads() * 4)
+        .div_ceil(crate::parallel::current_num_threads() * 4)
         .min(MAX_ROWS_PER_SMNN_TASK);
     let mut rows = vec![(0, 0, 0); descriptors1.len()];
     let columns = rows
@@ -1199,7 +1200,7 @@ pub(crate) fn scan_float_rows(
     columns: bool,
     scalar: bool,
 ) -> (Vec<RowNearest>, ColumnsNearest) {
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     let n_queries = queries.len() / dim;
     let train = &train[..train.len() / dim * dim];
     let unset = RowNearest {
@@ -1212,7 +1213,7 @@ pub(crate) fn scan_float_rows(
         return (rows, ColumnsNearest::default());
     }
     let rows_per_task = n_queries
-        .div_ceil(rayon::current_num_threads() * 4)
+        .div_ceil(crate::parallel::current_num_threads() * 4)
         .min(u32::MAX as usize);
     #[cfg(target_arch = "x86_64")]
     let simd = !scalar && {
@@ -1403,28 +1404,29 @@ pub fn match_descriptors_f32<const D: usize>(
     // Build matches applying all filters in one pass.
     let mut matches = Vec::new();
     for (i, &(j, best_cos, second_cos)) in fwd.iter().enumerate() {
-        if let Some(min_cs) = min_cossim {
-            if best_cos < min_cs {
-                continue;
-            }
+        if let Some(min_cs) = min_cossim
+            && best_cos < min_cs
+        {
+            continue;
         }
 
-        if let Some(ref rev) = rev_best_i {
-            if rev[j] != i {
-                continue;
-            }
+        if let Some(ref rev) = rev_best_i
+            && rev[j] != i
+        {
+            continue;
         }
 
-        if let Some(ratio) = max_ratio_cos {
-            if ratio < 1.0 && second_cos > f32::NEG_INFINITY {
-                // Cosine-space Lowe ratio: (1 - best) / (1 - second).
-                // Smaller ratio = more discriminative (best much closer to 1
-                // than second).
-                let denom = (1.0 - second_cos).max(1e-6);
-                let r = (1.0 - best_cos) / denom;
-                if r > ratio {
-                    continue;
-                }
+        if let Some(ratio) = max_ratio_cos
+            && ratio < 1.0
+            && second_cos > f32::NEG_INFINITY
+        {
+            // Cosine-space Lowe ratio: (1 - best) / (1 - second).
+            // Smaller ratio = more discriminative (best much closer to 1
+            // than second).
+            let denom = (1.0 - second_cos).max(1e-6);
+            let r = (1.0 - best_cos) / denom;
+            if r > ratio {
+                continue;
             }
         }
 
@@ -1560,7 +1562,7 @@ pub fn match_orb_by_projection<const N: usize>(
     observed: OrbFeaturesView<'_, N>,
     cfg: &ByProjectionConfig,
 ) -> Vec<(usize, usize)> {
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
 
     assert_eq!(predicted.descriptors.len(), predicted.keypoints_xy.len());
     assert_eq!(predicted.descriptors.len(), predicted.octaves.len());
@@ -1712,7 +1714,24 @@ mod tests {
         }
     }
 
-    fn reference_smnn<const N: usize>(a: &[[u8; N]], b: &[[u8; N]], th: f32) -> Vec<SmnnMatch> {
+    /// Mutual nearest neighbours as `(query, train, query ratio, train ratio)`, before the
+    /// threshold: [`smnn_at`] then filters them, so one brute-force table serves every threshold.
+    type SmnnCandidates = Vec<(usize, usize, f32, f32)>;
+
+    /// The reference SMNN result of `candidates` at threshold `th`.
+    fn smnn_at(candidates: &[(usize, usize, f32, f32)], th: f32) -> Vec<SmnnMatch> {
+        candidates
+            .iter()
+            .filter(|&&(_, _, r1, r2)| r1 <= th && r2 <= th)
+            .map(|&(query, train, r1, r2)| SmnnMatch {
+                query,
+                train,
+                ratio: r1.max(r2),
+            })
+            .collect()
+    }
+
+    fn reference_smnn<const N: usize>(a: &[[u8; N]], b: &[[u8; N]]) -> SmnnCandidates {
         if a.len() < 2 || b.len() < 2 {
             return Vec::new();
         }
@@ -1733,17 +1752,16 @@ mod tests {
         for (i, row) in table.iter().enumerate() {
             let (j, d1, d2) = top2(row.clone());
             let (back, e1, e2) = top2(table.iter().map(|r| r[j]).collect());
-            let (r1, r2) = (d1 as f32 / d2 as f32, e1 as f32 / e2 as f32);
-            if back == i && r1 <= th && r2 <= th {
-                out.push(SmnnMatch {
-                    query: i,
-                    train: j,
-                    ratio: r1.max(r2),
-                });
+            if back == i {
+                out.push((i, j, d1 as f32 / d2 as f32, e1 as f32 / e2 as f32));
             }
         }
         out
     }
+
+    /// Below, between and at the ratio bounds, and NaN: the threshold only filters the mutual
+    /// candidates, so more values exercise nothing new.
+    const SMNN_THRESHOLDS: [f32; 4] = [0.0, 0.8, 1.0, f32::NAN];
 
     fn check_smnn_against_reference<const N: usize>() {
         // A few repeated rows force the ties and zero distances random rows never reach.
@@ -1754,7 +1772,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for threads in [1, 4] {
-            let pool = rayon::ThreadPoolBuilder::new()
+            let pool = crate::parallel::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .expect("test thread pool");
@@ -1774,9 +1792,10 @@ mod tests {
                     ),
                     (with_duplicates(n1, 17), with_duplicates(n2, 17)),
                 ] {
-                    for th in [0.0, 0.5, 0.8, 0.95, 1.0, 2.0, f32::NAN] {
+                    let reference = reference_smnn(&a, &b);
+                    for th in SMNN_THRESHOLDS {
                         let got = pool.install(|| match_smnn(&a, &b, th));
-                        assert_eq!(got, reference_smnn(&a, &b, th), "{n1}x{n2} th={th}");
+                        assert_eq!(got, smnn_at(&reference, th), "{n1}x{n2} th={th}");
                     }
                 }
             }
@@ -1785,9 +1804,9 @@ mod tests {
 
     #[test]
     fn match_smnn_agrees_with_the_reference_across_widths() {
+        // 32 bytes takes the SIMD kernels; every other width the scalar one
         check_smnn_against_reference::<16>();
         check_smnn_against_reference::<32>();
-        check_smnn_against_reference::<64>();
     }
 
     #[test]
@@ -1817,7 +1836,7 @@ mod tests {
         a[near] = [0x55u8; 32];
         let mut b = [[0x0fu8; 32], [0x55u8; 32]];
         b[1][0] ^= 1;
-        let pool = rayon::ThreadPoolBuilder::new()
+        let pool = crate::parallel::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
             .expect("test thread pool");
@@ -1997,7 +2016,7 @@ mod tests {
             .collect()
     }
 
-    fn reference_smnn_f32(a: &[f32], b: &[f32], dim: usize, th: f32) -> Vec<SmnnMatch> {
+    fn reference_smnn_f32(a: &[f32], b: &[f32], dim: usize) -> SmnnCandidates {
         let (n1, n2) = (a.len() / dim, b.len() / dim);
         if n1 < 2 || n2 < 2 {
             return Vec::new();
@@ -2019,13 +2038,8 @@ mod tests {
         for (i, row) in table.iter().enumerate() {
             let (j, d1, d2) = top2(row.clone());
             let (back, e1, e2) = top2(table.iter().map(|r| r[j]).collect());
-            let (r1, r2) = (d1.sqrt() / d2.sqrt(), e1.sqrt() / e2.sqrt());
-            if back == i && r1 <= th && r2 <= th {
-                out.push(SmnnMatch {
-                    query: i,
-                    train: j,
-                    ratio: r1.max(r2),
-                });
+            if back == i {
+                out.push((i, j, d1.sqrt() / d2.sqrt(), e1.sqrt() / e2.sqrt()));
             }
         }
         out
@@ -2037,7 +2051,7 @@ mod tests {
         // levels force ties and zero distances; large sets cross several tiles.
         for dim in [1, 3, 8, 9, 16, 31, 32, 33, 64, 128, 130, 256] {
             for threads in [1, 4] {
-                let pool = rayon::ThreadPoolBuilder::new()
+                let pool = crate::parallel::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .build()
                     .expect("test thread pool");
@@ -2054,11 +2068,12 @@ mod tests {
                         integer_rows(n1, dim, 11, levels),
                         integer_rows(n2, dim, 13, levels),
                     );
-                    for th in [0.0, 0.5, 0.8, 0.95, 1.0, 2.0, f32::NAN] {
+                    let reference = reference_smnn_f32(&a, &b, dim);
+                    for th in SMNN_THRESHOLDS {
                         let got = pool.install(|| match_smnn_f32(&a, &b, dim, th));
                         assert_eq!(
                             got,
-                            reference_smnn_f32(&a, &b, dim, th),
+                            smnn_at(&reference, th),
                             "{dim}D {n1}x{n2} levels={levels} th={th} threads={threads}"
                         );
                     }
@@ -2108,7 +2123,7 @@ mod tests {
                 (order[0], values[order[0]], values[order[1]])
             };
             for threads in [1, 4] {
-                let pool = rayon::ThreadPoolBuilder::new()
+                let pool = crate::parallel::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .build()
                     .expect("test thread pool");
@@ -2503,7 +2518,7 @@ mod tests {
     #[test]
     fn fused_rows_preserve_earliest_ties_across_workers() {
         for threads in [1, 4] {
-            rayon::ThreadPoolBuilder::new()
+            crate::parallel::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .unwrap()
@@ -2600,19 +2615,15 @@ mod tests {
     #[test]
     fn binary_matches_agree_with_scalar_reference() {
         for threads in [1, 4] {
-            rayon::ThreadPoolBuilder::new()
+            crate::parallel::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .unwrap()
                 .install(|| {
+                    // 32 bytes takes the SIMD kernels; every other width the scalar one
                     check_binary_matches::<0>();
-                    check_binary_matches::<1>();
                     check_binary_matches::<7>();
-                    check_binary_matches::<16>();
-                    check_binary_matches::<31>();
                     check_binary_matches::<32>();
-                    check_binary_matches::<33>();
-                    check_binary_matches::<64>();
                 });
         }
     }

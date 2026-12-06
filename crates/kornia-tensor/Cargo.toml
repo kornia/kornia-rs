@@ -23,12 +23,12 @@ required-features = ["cuda"]
 bincode = { workspace = true, optional = true }
 dlpack-rs = { version = "0.4.0", default-features = false, optional = true }
 num-traits = { workspace = true }
-rayon = { workspace = true }
+rayon = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [dependencies.cudarc]
-version = "0.19.0"
+version = "0.19.10"
 default-features = false
 features = [
   "cuda-version-from-build-system",
@@ -45,10 +45,22 @@ criterion = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
-bincode = ["dep:bincode"]
+default = ["rayon", "std"]
+bincode = ["dep:bincode", "std"]
 # CUDA device-memory integration (via the cudarc crate) — default OFF.
 # Enables CudaResource / CudaAllocator and Tensor::to_cuda / to_host etc.
 # Verify absence: `cargo tree -p kornia-tensor -e features | grep -i cudarc`
-cuda = ["dep:cudarc"]
-dlpack = ["dep:dlpack-rs"]
-serde = ["dep:serde"]
+cuda = ["dep:cudarc", "std"]
+dlpack = ["dep:dlpack-rs", "std"]
+# Data-parallel tensor ops on the rayon pool; implies `std`.
+rayon = ["dep:rayon", "std"]
+serde = ["dep:serde", "std"]
+# The standard library. Without it the crate builds with `core` + `alloc` only.
+std = ["num-traits/std", "thiserror/std"]
+
+[lints.rust]
+# Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
+# `unsafe {}` block. Allowed to keep the edition 2021 meaning of the existing
+# `unsafe fn` bodies; giving each operation its own block and SAFETY comment
+# is a separate change (#1498).
+unsafe_op_in_unsafe_fn = "allow"

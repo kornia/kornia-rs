@@ -48,7 +48,7 @@ const SMALL_ANGLE_EPSILON_F64: f64 = 1.0e-10;
 /// Threshold on θ² below which Taylor expansion is used for f32 Jacobians.
 /// In f32, `1.0 - cos(θ)` cancels to 0.0 for θ < 1e-4. Below θ² = 1e-2 (θ < 0.1 rad),
 /// 4th-order Taylor series avoids cancellation with truncation error (< 1e-9) well below f32::EPSILON.
-const JACOBIAN_TAYLOR_THRESHOLD_F32: f32 = 1.0e-2;
+pub(crate) const JACOBIAN_TAYLOR_THRESHOLD_F32: f32 = 1.0e-2;
 
 /// A 3D rotation, stored as a unit quaternion.
 ///
@@ -62,7 +62,8 @@ const JACOBIAN_TAYLOR_THRESHOLD_F32: f32 = 1.0e-2;
 /// - [`from_matrix`](SO3F32::from_matrix) chooses one of the two possible quaternions.
 ///   There is no globally continuous way to make this choice — discontinuities
 ///   (quaternion sign flips) are unavoidable over the full rotation group.
-/// - After repeated multiplications, call `q.normalize()` to prevent drift off S³.
+/// - Composition (`*`) keeps `|q|` at 1 to second order (Sophus's rule); call
+///   `q.normalize()` after building from a raw, non-unit quaternion.
 ///
 /// Note regarding `PartialEq`:
 ///   Quaternions form a double cover for SO3, meaning `q` and `-q` represent the
@@ -145,6 +146,16 @@ impl SO3F32 {
         (self.inverse() * *other).log()
     }
 
+    /// Geodesic interpolation `self ∘ exp(t · log(self⁻¹ ∘ other))` (slerp)
+    /// along the shortest arc; at exactly π the direction is arbitrary.
+    /// `t = 0` gives `self`, `t = 1` gives `other` up to round-off, other
+    /// values of `t` extrapolate at the same rate (Solà et al. 2018, "A micro
+    /// Lie theory").
+    #[inline]
+    pub fn interpolate(&self, other: &Self, t: f32) -> Self {
+        self.rplus(self.rminus(other) * t)
+    }
+
     #[inline]
     pub fn lplus(tau: Vec3AF32, x: &Self) -> Self {
         SO3F32::exp(tau) * *x
@@ -167,6 +178,72 @@ impl SO3F32 {
         Self {
             q: self.q.inverse(),
         }
+    }
+
+    /// Return the rotation angle in radians.
+    ///
+    /// Computes the shortest rotation angle corresponding to this rotation element.
+    /// The returned angle is in radians and belongs to `[0, π]` for finite, non-zero quaternions.
+    /// Zero or non-finite quaternions return `NaN`.
+    ///
+    /// For any finite, non-zero quaternion, the calculated angle is invariant under common non-zero
+    /// rescaling, provided the scaled quaternion remains finite and non-zero. Components are
+    /// scaled by their maximum magnitude to guard against intermediate overflow, and the vector
+    /// norm is computed via `hypot` to avoid underflow caused by squaring small vector components.
+    ///
+    /// Uses the numerically stable quaternion-based formula:
+    /// `2.0 * atan2(|v|, |w|)`, where `v` is the quaternion's vector part and `w` is its scalar part.
+    /// This formulation naturally accounts for quaternion double-cover (`q` and `-q`).
+    /// When comparing against the identity rotation, this directly matches the geodesic
+    /// distance formula implemented in Eigen's [`QuaternionBase::angularDistance()`](https://gitlab.com/libeigen/eigen/-/blob/master/Eigen/src/Geometry/Quaternion.h)
+    /// (`2 * atan2(d.vec().norm(), abs(d.w()))`).
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - The rotation represented by a finite, non-zero quaternion.
+    ///
+    /// # Returns
+    ///
+    /// The shortest rotation angle in radians, in the range `[0, π]`, or `NaN` if the quaternion is zero or non-finite.
+    ///
+    /// # Errors
+    ///
+    /// This method does not return an error.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use kornia_algebra::{SO3F32, Vec3AF32};
+    ///
+    /// let rot = SO3F32::IDENTITY;
+    /// assert_eq!(rot.angle(), 0.0);
+    ///
+    /// let rot_90 = SO3F32::exp(Vec3AF32::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0));
+    /// assert!((rot_90.angle() - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    /// ```
+    #[inline]
+    pub fn angle(&self) -> f32 {
+        if !self.q.is_finite() {
+            return f32::NAN;
+        }
+
+        let ax = self.q.x.abs();
+        let ay = self.q.y.abs();
+        let az = self.q.z.abs();
+        let aw = self.q.w.abs();
+        let m = ax.max(ay).max(az).max(aw);
+
+        if m == 0.0 {
+            return f32::NAN;
+        }
+
+        let xs = self.q.x / m;
+        let ys = self.q.y / m;
+        let zs = self.q.z / m;
+        let ws = self.q.w / m;
+
+        let v_norm = xs.hypot(ys).hypot(zs);
+        2.0 * v_norm.atan2(ws.abs())
     }
 
     pub fn exp(v: Vec3AF32) -> Self {
@@ -273,8 +350,19 @@ pub(crate) fn jacobian_coefficients_f32(theta2: f32) -> (f32, f32) {
 impl std::ops::Mul<SO3F32> for SO3F32 {
     type Output = SO3F32;
 
+    /// Quaternion product with Sophus's renormalization `q · 2 / (1 + |q|²)`,
+    /// so composition chains stay on the group. Inputs are assumed unit: this
+    /// corrects round-off drift, it does not project far-off quaternions.
     fn mul(self, rhs: Self) -> Self::Output {
-        Self { q: self.q * rhs.q }
+        let q = self.q * rhs.q;
+        let n2 = q.length_squared();
+        // Fast path only (Sophus parity): `s` would be exactly 1.
+        if n2 == 1.0 {
+            return Self { q };
+        }
+        Self {
+            q: QuatF32(q.0 * (2.0 / (1.0 + n2))),
+        }
     }
 }
 
@@ -415,6 +503,35 @@ impl SO3F64 {
         }
     }
 
+    /// Create from the rotation nearest to `mat` ([`Mat3F64::nearest_rotation`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `mat` - Any 3x3 matrix, e.g. a noisy rotation.
+    ///
+    /// # Returns
+    ///
+    /// The rotation, or `None` if `mat` is not finite or its SVD does not converge.
+    ///
+    /// # Errors
+    ///
+    /// This function is infallible; the cases without a result return `None` (see `# Returns`).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use kornia_algebra::{Mat3F64, SO3F64};
+    ///
+    /// // The identity with a little noise on one entry.
+    /// let noisy = Mat3F64::from_cols_array(&[1.0, 0.0, 0.0, 0.01, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    /// let r = SO3F64::from_matrix_nearest(&noisy).ok_or("no rotation")?;
+    /// assert!((r.matrix().determinant() - 1.0).abs() < 1e-12);
+    /// # Ok::<(), &str>(())
+    /// ```
+    pub fn from_matrix_nearest(mat: &Mat3F64) -> Option<Self> {
+        mat.nearest_rotation().map(|r| Self::from_matrix(&r))
+    }
+
     /// Create from the rotation block of a 4x4 homogeneous matrix.
     pub fn from_matrix4(mat: &Mat4F64) -> Self {
         Self {
@@ -456,6 +573,16 @@ impl SO3F64 {
         (self.inverse() * *other).log()
     }
 
+    /// Geodesic interpolation `self ∘ exp(t · log(self⁻¹ ∘ other))` (slerp)
+    /// along the shortest arc; at exactly π the direction is arbitrary.
+    /// `t = 0` gives `self`, `t = 1` gives `other` up to round-off, other
+    /// values of `t` extrapolate at the same rate (Solà et al. 2018, "A micro
+    /// Lie theory").
+    #[inline]
+    pub fn interpolate(&self, other: &Self, t: f64) -> Self {
+        self.rplus(self.rminus(other) * t)
+    }
+
     /// Left-plus retraction: `exp(tau) ∘ x`.
     #[inline]
     pub fn lplus(tau: Vec3F64, x: &Self) -> Self {
@@ -483,6 +610,72 @@ impl SO3F64 {
         Self {
             q: self.q.inverse(),
         }
+    }
+
+    /// Return the rotation angle in radians.
+    ///
+    /// Computes the shortest rotation angle corresponding to this rotation element.
+    /// The returned angle is in radians and belongs to `[0, π]` for finite, non-zero quaternions.
+    /// Zero or non-finite quaternions return `NaN`.
+    ///
+    /// For any finite, non-zero quaternion, the calculated angle is invariant under common non-zero
+    /// rescaling, provided the scaled quaternion remains finite and non-zero. Components are
+    /// scaled by their maximum magnitude to guard against intermediate overflow, and the vector
+    /// norm is computed via `hypot` to avoid underflow caused by squaring small vector components.
+    ///
+    /// Uses the numerically stable quaternion-based formula:
+    /// `2.0 * atan2(|v|, |w|)`, where `v` is the quaternion's vector part and `w` is its scalar part.
+    /// This formulation naturally accounts for quaternion double-cover (`q` and `-q`).
+    /// When comparing against the identity rotation, this directly matches the geodesic
+    /// distance formula implemented in Eigen's [`QuaternionBase::angularDistance()`](https://gitlab.com/libeigen/eigen/-/blob/master/Eigen/src/Geometry/Quaternion.h)
+    /// (`2 * atan2(d.vec().norm(), abs(d.w()))`).
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - The rotation represented by a finite, non-zero quaternion.
+    ///
+    /// # Returns
+    ///
+    /// The shortest rotation angle in radians, in the range `[0, π]`, or `NaN` if the quaternion is zero or non-finite.
+    ///
+    /// # Errors
+    ///
+    /// This method does not return an error.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use kornia_algebra::{SO3F64, Vec3F64};
+    ///
+    /// let rot = SO3F64::IDENTITY;
+    /// assert_eq!(rot.angle(), 0.0);
+    ///
+    /// let rot_90 = SO3F64::exp(Vec3F64::new(std::f64::consts::FRAC_PI_2, 0.0, 0.0));
+    /// assert!((rot_90.angle() - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    /// ```
+    #[inline]
+    pub fn angle(&self) -> f64 {
+        if !self.q.is_finite() {
+            return f64::NAN;
+        }
+
+        let ax = self.q.x.abs();
+        let ay = self.q.y.abs();
+        let az = self.q.z.abs();
+        let aw = self.q.w.abs();
+        let m = ax.max(ay).max(az).max(aw);
+
+        if m == 0.0 {
+            return f64::NAN;
+        }
+
+        let xs = self.q.x / m;
+        let ys = self.q.y / m;
+        let zs = self.q.z / m;
+        let ws = self.q.w / m;
+
+        let v_norm = xs.hypot(ys).hypot(zs);
+        2.0 * v_norm.atan2(ws.abs())
     }
 
     /// Exponential map so(3) → SO(3): axis-angle vector → rotation.
@@ -592,8 +785,19 @@ fn jacobian_coefficients_f64(theta2: f64) -> (f64, f64) {
 impl std::ops::Mul<SO3F64> for SO3F64 {
     type Output = SO3F64;
 
+    /// Quaternion product with Sophus's renormalization `q · 2 / (1 + |q|²)`,
+    /// so composition chains stay on the group. Inputs are assumed unit: this
+    /// corrects round-off drift, it does not project far-off quaternions.
     fn mul(self, rhs: Self) -> Self::Output {
-        Self { q: self.q * rhs.q }
+        let q = self.q * rhs.q;
+        let n2 = q.length_squared();
+        // Fast path only (Sophus parity): `s` would be exactly 1.
+        if n2 == 1.0 {
+            return Self { q };
+        }
+        Self {
+            q: QuatF64(q.0 * (2.0 / (1.0 + n2))),
+        }
     }
 }
 
@@ -650,6 +854,19 @@ impl approx::RelativeEq for SO3F64 {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    /// f32 twin of `tests_f64::long_composition_chain_stays_unit`.
+    #[test]
+    fn long_composition_chain_stays_unit_f32() {
+        let step = SO3F32::exp(Vec3AF32::new(0.013, -0.021, 0.034));
+        let (mut prev, mut cur) = (SO3F32::IDENTITY, step);
+        for _ in 0..5000 {
+            let delta = prev.inverse() * cur;
+            prev = cur;
+            cur = cur * delta * step * step.inverse();
+        }
+        assert!((cur.q.length_squared() - 1.0).abs() < 1e-5);
+    }
 
     const EPSILON: f32 = 1e-6;
     // Roundtrip tests (rplus/rminus, lplus/lminus) compose exp + log on random inputs, which
@@ -1040,16 +1257,77 @@ mod tests {
             let jr = SO3F32::right_jacobian(*v);
             let jl = SO3F32::left_jacobian(*v);
 
-            // Test: Jl = Jr^T (approximately for small angles)
+            // Jl = Jrᵀ holds exactly, at every angle.
             let jr_transpose = jr.transpose();
 
             for i in 0..3 {
                 for j in 0..3 {
-                    assert_relative_eq!(
-                        jl.col(i)[j],
-                        jr_transpose.col(i)[j],
-                        epsilon = 0.1 // Looser tolerance as this is approximate
-                    );
+                    assert_relative_eq!(jl.col(i)[j], jr_transpose.col(i)[j], epsilon = 1e-6);
+                }
+            }
+        }
+    }
+
+    /// Central differences of `exp`: `log(exp(ω)⁻¹ · exp(ω + h·eᵢ))` is
+    /// `Jr(ω)·h·eᵢ` and `log(exp(ω + h·eᵢ) · exp(ω)⁻¹)` is `Jl(ω)·h·eᵢ`, up to
+    /// O(h³). `J·ω = ω` holds whatever the coefficient of the `ω×²` term, so
+    /// only a test like this one sees that term's sign.
+    #[test]
+    fn jacobians_match_central_differences() {
+        const H: f32 = 1e-2;
+        // Truncation (~h²/6 · |ω|) plus f32 rounding of `log` (~1e-7 / h);
+        // flipping the sign of the `ω×²` term moves entries by up to 0.12.
+        const TOL: f32 = 2e-4;
+        let v = Vec3AF32::new(0.3, -0.2, 0.5);
+        let r = SO3F32::exp(v);
+        let jr = SO3F32::right_jacobian(v);
+        let jl = SO3F32::left_jacobian(v);
+        for i in 0..3 {
+            let mut d = [0.0; 3];
+            d[i] = H;
+            let e = Vec3AF32::from_array(d);
+            let (plus, minus) = (SO3F32::exp(v + e), SO3F32::exp(v - e));
+            let right = ((r.inverse() * plus).log() - (r.inverse() * minus).log()) / (2.0 * H);
+            let left = ((plus * r.inverse()).log() - (minus * r.inverse()).log()) / (2.0 * H);
+            let (right, left) = (right.to_array(), left.to_array());
+            for j in 0..3 {
+                assert!(
+                    (jr.col(i)[j] - right[j]).abs() < TOL,
+                    "Jr col {i} row {j}: {} vs {}",
+                    jr.col(i)[j],
+                    right[j]
+                );
+                assert!(
+                    (jl.col(i)[j] - left[j]).abs() < TOL,
+                    "Jl col {i} row {j}: {} vs {}",
+                    jl.col(i)[j],
+                    left[j]
+                );
+            }
+        }
+    }
+
+    /// The f32 Jacobians equal the f64 ones (which `tests_f64` checks by finite
+    /// differences) to single precision, on both sides of the 0.1 rad switch
+    /// to the Taylor series.
+    #[test]
+    fn jacobians_match_f64() {
+        for v in [
+            Vec3AF32::new(0.3, -0.2, 0.5),
+            Vec3AF32::new(-1.2, 0.4, 0.9),
+            Vec3AF32::new(0.03, -0.02, 0.05),
+            Vec3AF32::new(0.06, 0.07, -0.02),
+        ] {
+            let v64 = Vec3F64::from(v);
+            let pairs = [
+                (SO3F32::right_jacobian(v), SO3F64::right_jacobian(v64)),
+                (SO3F32::left_jacobian(v), SO3F64::left_jacobian(v64)),
+            ];
+            for (j32, j64) in pairs {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        assert_relative_eq!(j32.col(i)[j] as f64, j64.col(i)[j], epsilon = 1e-6);
+                    }
                 }
             }
         }
@@ -1177,6 +1455,147 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn angle_identity_returns_zero() {
+        let rot = SO3F32::IDENTITY;
+        assert_eq!(rot.angle(), 0.0);
+    }
+
+    #[test]
+    fn angle_general_rotation() {
+        let angle_expected: f32 = 1.2345;
+        let axis = Vec3AF32::new(1.0, -2.0, 3.0).normalize();
+        let rot = SO3F32::exp(axis * angle_expected);
+        assert!((rot.angle() - angle_expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn angle_near_zero_rotation() {
+        let angle_expected: f32 = 1e-6;
+        let axis = Vec3AF32::new(0.0, 1.0, 0.0);
+        let rot = SO3F32::exp(axis * angle_expected);
+        assert!((rot.angle() - angle_expected).abs() < 1e-7);
+    }
+
+    #[test]
+    fn angle_near_pi_rotation() {
+        let angle_expected: f32 = std::f32::consts::PI - 1e-4;
+        let axis = Vec3AF32::new(0.0, 0.0, 1.0);
+        let rot = SO3F32::exp(axis * angle_expected);
+        assert!((rot.angle() - angle_expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn angle_quaternion_sign_invariance() {
+        let axis = Vec3AF32::new(1.0, 2.0, -1.0).normalize();
+        let rot = SO3F32::exp(axis * 0.75);
+        let rot_neg = SO3F32 {
+            q: QuatF32::from_xyzw(-rot.q.x, -rot.q.y, -rot.q.z, -rot.q.w),
+        };
+        assert!((rot.angle() - 0.75).abs() < 1e-6);
+        assert_eq!(rot.angle(), rot_neg.angle());
+    }
+
+    #[test]
+    fn angle_known_quaternion_returns_pi_over_two() {
+        let half_sqrt_two = std::f32::consts::FRAC_1_SQRT_2;
+
+        let rot = SO3F32 {
+            q: QuatF32::from_xyzw(0.0, 0.0, half_sqrt_two, half_sqrt_two),
+        };
+
+        assert!((rot.angle() - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn angle_scale_invariance() {
+        let axis = Vec3AF32::new(1.0, 2.0, -1.0).normalize();
+        let rot_unit = SO3F32::exp(axis * 0.75);
+        for scale in [0.1, 3.5, 1e15, 1e-25, -1.0, -2.5, -1e15, -1e-25] {
+            let rot_scaled = SO3F32 {
+                q: QuatF32::from_xyzw(
+                    rot_unit.q.x * scale,
+                    rot_unit.q.y * scale,
+                    rot_unit.q.z * scale,
+                    rot_unit.q.w * scale,
+                ),
+            };
+            assert!(
+                (rot_scaled.angle() - rot_unit.angle()).abs() < 1e-6,
+                "failed for scale {scale}"
+            );
+            assert!(
+                (rot_scaled.angle() - 0.75).abs() < 1e-6,
+                "failed for scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn angle_extreme_magnitudes() {
+        // Very large quaternion components (would overflow naive norm calculation in f32)
+        let rot_large = SO3F32 {
+            q: QuatF32::from_xyzw(1e20, 0.0, 0.0, 1e20),
+        };
+        assert!((rot_large.angle() - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+
+        // Very small non-zero quaternion components (would underflow naive norm calculation in f32)
+        let rot_small = SO3F32 {
+            q: QuatF32::from_xyzw(1e-30, 0.0, 0.0, 1e-30),
+        };
+        assert!((rot_small.angle() - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+
+        // Subnormal components
+        let rot_subnormal = SO3F32 {
+            q: QuatF32::from_xyzw(1e-40, 0.0, 0.0, 1e-40),
+        };
+        assert!((rot_subnormal.angle() - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn angle_mixed_magnitudes() {
+        // When vector components are tiny compared to the scalar component, squaring them
+        // naively in f32 would underflow to zero (< 1e-38). Using hypot preserves the norm.
+        let rot_tiny_x = SO3F32 {
+            q: QuatF32::from_xyzw(1e-30, 0.0, 0.0, 1.0),
+        };
+        let expected_tiny_x: f32 = 2e-30;
+        assert!(
+            ((rot_tiny_x.angle() - expected_tiny_x) / expected_tiny_x).abs() < 1e-6,
+            "failed for single tiny component"
+        );
+
+        let rot_tiny_xyz = SO3F32 {
+            q: QuatF32::from_xyzw(1e-30, 2e-30, -2e-30, 1.0),
+        };
+        let expected_tiny_xyz: f32 = 6e-30;
+        assert!(
+            ((rot_tiny_xyz.angle() - expected_tiny_xyz) / expected_tiny_xyz).abs() < 1e-6,
+            "failed for multiple tiny components"
+        );
+    }
+
+    #[test]
+    fn angle_non_finite_quaternion_returns_nan() {
+        let rot_inf = SO3F32 {
+            q: QuatF32::from_xyzw(f32::INFINITY, 0.0, 0.0, 1.0),
+        };
+        assert!(rot_inf.angle().is_nan());
+
+        let rot_nan = SO3F32 {
+            q: QuatF32::from_xyzw(f32::NAN, 0.0, 0.0, 1.0),
+        };
+        assert!(rot_nan.angle().is_nan());
+    }
+
+    #[test]
+    fn angle_zero_quaternion_returns_nan() {
+        let rot_zero = SO3F32 {
+            q: QuatF32::from_xyzw(0.0, 0.0, 0.0, 0.0),
+        };
+        assert!(rot_zero.angle().is_nan());
+    }
 }
 
 #[cfg(test)]
@@ -1184,6 +1603,24 @@ mod tests_f64 {
     use super::*;
 
     const EPS: f64 = 1e-12;
+
+    /// `from_matrix_nearest` is `Mat3F64::nearest_rotation` as an `SO3F64`.
+    #[test]
+    fn from_matrix_nearest_is_the_nearest_rotation() -> Result<(), &'static str> {
+        // `A·diag(3, 2, −1)·B` (A, B rotations) is nearest to the rotation `A·B`.
+        let a = SO3F64::exp(Vec3F64::new(0.3, -0.5, 0.8)).matrix();
+        let b = SO3F64::exp(Vec3F64::new(-0.6, 0.2, 0.4)).matrix();
+        let m = a * Mat3F64::from_diagonal(Vec3F64::new(3.0, 2.0, -1.0)) * b;
+        let nearest = SO3F64::from_matrix_nearest(&m).ok_or("no rotation")?;
+        assert_mat_eq(&nearest.matrix(), &(a * b), 1e-9);
+        let mut not_finite = Mat3F64::IDENTITY;
+        not_finite.x_axis.y = f64::NAN;
+        assert!(
+            SO3F64::from_matrix_nearest(&not_finite).is_none(),
+            "a NaN matrix has no nearest rotation"
+        );
+        Ok(())
+    }
 
     fn assert_mat_eq(a: &Mat3F64, b: &Mat3F64, tol: f64) {
         for i in 0..3 {
@@ -1300,5 +1737,254 @@ mod tests_f64 {
         let r = SO3F64::exp(Vec3F64::new(0.4, -0.1, 0.8));
         let r2 = SO3F64::from_matrix(&r.matrix());
         assert_mat_eq(&r.matrix(), &r2.matrix(), 1e-12);
+    }
+
+    #[test]
+    fn angle_identity_returns_zero() {
+        let rot = SO3F64::IDENTITY;
+        assert_eq!(rot.angle(), 0.0);
+    }
+
+    #[test]
+    fn angle_general_rotation() {
+        let angle_expected = 1.2345;
+        let axis = Vec3F64::new(1.0, -2.0, 3.0).normalize();
+        let rot = SO3F64::exp(axis * angle_expected);
+        assert!((rot.angle() - angle_expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn angle_near_zero_rotation() {
+        let angle_expected = 1e-9;
+        let axis = Vec3F64::new(0.0, 1.0, 0.0);
+        let rot = SO3F64::exp(axis * angle_expected);
+        assert!((rot.angle() - angle_expected).abs() < 1e-15);
+    }
+
+    #[test]
+    fn angle_near_pi_rotation() {
+        let angle_expected = std::f64::consts::PI - 1e-9;
+        let axis = Vec3F64::new(0.0, 0.0, 1.0);
+        let rot = SO3F64::exp(axis * angle_expected);
+        assert!((rot.angle() - angle_expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn angle_quaternion_sign_invariance() {
+        let axis = Vec3F64::new(1.0, 2.0, -1.0).normalize();
+        let rot = SO3F64::exp(axis * 0.75);
+        let rot_neg = SO3F64 {
+            q: QuatF64::from_xyzw(-rot.q.x, -rot.q.y, -rot.q.z, -rot.q.w),
+        };
+        assert!((rot.angle() - 0.75).abs() < 1e-12);
+        assert_eq!(rot.angle(), rot_neg.angle());
+    }
+
+    #[test]
+    fn angle_known_quaternion_returns_pi_over_two() {
+        // Independent reference test: pins a 90-degree (pi/2) rotation around the Z axis.
+        // A unit quaternion for angle theta about axis u has (u * sin(theta/2), cos(theta/2)).
+        // For theta = pi/2 around Z (0, 0, 1), q = (0, 0, sin(pi/4), cos(pi/4)) = (0, 0, 1/sqrt(2), 1/sqrt(2)).
+        // Directly constructed via QuatF64::from_xyzw rather than generated via SO3F64::exp.
+        let half_sqrt_two = std::f64::consts::FRAC_1_SQRT_2;
+
+        let rot = SO3F64 {
+            q: QuatF64::from_xyzw(0.0, 0.0, half_sqrt_two, half_sqrt_two),
+        };
+
+        // For the identity comparison, Eigen's formula gives:
+        // 2 * atan2(|d.vec()|, |d.w|) = 2 * atan2(1/sqrt(2), 1/sqrt(2)) = pi/2.
+        assert!((rot.angle() - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn angle_scale_invariance() {
+        let axis = Vec3F64::new(1.0, 2.0, -1.0).normalize();
+        let rot_unit = SO3F64::exp(axis * 0.75);
+        for scale in [0.1, 3.5, 1e150, 1e-150, -1.0, -3.5, -1e150, -1e-150] {
+            let rot_scaled = SO3F64 {
+                q: QuatF64::from_xyzw(
+                    rot_unit.q.x * scale,
+                    rot_unit.q.y * scale,
+                    rot_unit.q.z * scale,
+                    rot_unit.q.w * scale,
+                ),
+            };
+            assert!(
+                (rot_scaled.angle() - rot_unit.angle()).abs() < 1e-12,
+                "failed for scale {scale}"
+            );
+            assert!(
+                (rot_scaled.angle() - 0.75).abs() < 1e-12,
+                "failed for scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn angle_extreme_magnitudes() {
+        // Very large quaternion components (would overflow naive norm calculation)
+        let rot_large = SO3F64 {
+            q: QuatF64::from_xyzw(1e200, 0.0, 0.0, 1e200),
+        };
+        assert!((rot_large.angle() - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+
+        // Very small non-zero quaternion components (would underflow naive norm calculation)
+        let rot_small = SO3F64 {
+            q: QuatF64::from_xyzw(1e-200, 0.0, 0.0, 1e-200),
+        };
+        assert!((rot_small.angle() - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+
+        // Subnormal components
+        let rot_subnormal = SO3F64 {
+            q: QuatF64::from_xyzw(1e-315, 0.0, 0.0, 1e-315),
+        };
+        assert!((rot_subnormal.angle() - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn angle_mixed_magnitudes() {
+        // When vector components are tiny compared to the scalar component, squaring them
+        // naively in f64 would underflow to zero (< 1e-308). Using hypot preserves the norm.
+        let rot_tiny_x = SO3F64 {
+            q: QuatF64::from_xyzw(1e-200, 0.0, 0.0, 1.0),
+        };
+        let expected_tiny_x = 2e-200;
+        assert!(
+            ((rot_tiny_x.angle() - expected_tiny_x) / expected_tiny_x).abs() < 1e-12,
+            "failed for single tiny component"
+        );
+
+        let rot_tiny_xyz = SO3F64 {
+            q: QuatF64::from_xyzw(1e-200, 2e-200, -2e-200, 1.0),
+        };
+        let expected_tiny_xyz = 6e-200;
+        assert!(
+            ((rot_tiny_xyz.angle() - expected_tiny_xyz) / expected_tiny_xyz).abs() < 1e-12,
+            "failed for multiple tiny components"
+        );
+    }
+
+    #[test]
+    fn angle_non_finite_quaternion_returns_nan() {
+        let rot_inf = SO3F64 {
+            q: QuatF64::from_xyzw(f64::INFINITY, 0.0, 0.0, 1.0),
+        };
+        assert!(rot_inf.angle().is_nan());
+
+        let rot_nan = SO3F64 {
+            q: QuatF64::from_xyzw(f64::NAN, 0.0, 0.0, 1.0),
+        };
+        assert!(rot_nan.angle().is_nan());
+    }
+
+    #[test]
+    fn angle_zero_quaternion_returns_nan() {
+        let rot_zero = SO3F64 {
+            q: QuatF64::from_xyzw(0.0, 0.0, 0.0, 0.0),
+        };
+        assert!(rot_zero.angle().is_nan());
+    }
+
+    #[test]
+    fn interpolate_endpoints_rate_and_shortest_arc() {
+        let a = SO3F64::exp(Vec3F64::new(0.3, -0.5, 0.8));
+        let b = SO3F64::exp(Vec3F64::new(-0.6, 0.2, 0.4));
+        assert_mat_eq(&a.interpolate(&b, 0.0).matrix(), &a.matrix(), EPS);
+        assert_mat_eq(&a.interpolate(&b, 1.0).matrix(), &b.matrix(), EPS);
+
+        // Same axis: the angle is linear in t, extrapolation included.
+        let z = |th: f64| SO3F64::exp(Vec3F64::new(0.0, 0.0, th));
+        for (t, th) in [(0.25, 0.5), (-0.5, -0.4), (1.5, 2.0)] {
+            assert_mat_eq(
+                &z(0.2).interpolate(&z(1.4), t).matrix(),
+                &z(th).matrix(),
+                EPS,
+            );
+        }
+
+        // Half the motion twice is the whole motion.
+        let half = a.inverse() * a.interpolate(&b, 0.5);
+        assert_mat_eq(&(a * half * half).matrix(), &b.matrix(), 1e-11);
+
+        // `-q` is the same rotation and takes the same (shortest) arc.
+        let b_neg = SO3F64::from_array(b.to_array().map(|c| -c));
+        for t in [0.1, 0.5, 0.9] {
+            assert_mat_eq(
+                &a.interpolate(&b_neg, t).matrix(),
+                &a.interpolate(&b, t).matrix(),
+                EPS,
+            );
+        }
+        // Near π the arc is still the short one: angle grows as t·θ.
+        let far = z(3.1);
+        let mid = SO3F64::IDENTITY.interpolate(&far, 0.5);
+        assert!((mid.log().length() - 1.55).abs() < EPS);
+
+        // Near identity (log's small-angle branch): still the scaled tangent.
+        let tau = Vec3F64::new(3e-9, -1e-9, 2e-9);
+        let near = a * SO3F64::exp(tau);
+        assert_mat_eq(
+            &a.interpolate(&near, 0.5).matrix(),
+            &(a * SO3F64::exp(tau * 0.5)).matrix(),
+            EPS,
+        );
+    }
+
+    #[test]
+    fn interpolate_f32_matches_f64() {
+        let pairs = [
+            ([0.3, -0.5, 0.8], [-0.6, 0.2, 0.4]),
+            ([1.2, 0.1, -0.7], [0.0, -2.5, 0.3]),
+            ([0.0, 0.0, 0.1], [0.0, 0.0, 3.0]),
+        ];
+        for (u, w) in pairs {
+            let (a64, b64) = (
+                SO3F64::exp(Vec3F64::from_array(u)),
+                SO3F64::exp(Vec3F64::from_array(w)),
+            );
+            let f = |v: [f64; 3]| Vec3AF32::new(v[0] as f32, v[1] as f32, v[2] as f32);
+            let (a32, b32) = (SO3F32::exp(f(u)), SO3F32::exp(f(w)));
+            for t in [-0.5, 0.3, 0.5, 1.0] {
+                let m64 = a64.interpolate(&b64, t).matrix().to_cols_array();
+                let m32 = a32.interpolate(&b32, t as f32).matrix().to_cols_array();
+                for (x, y) in m64.iter().zip(m32.iter()) {
+                    assert!((x - *y as f64).abs() < 1e-5, "{x} vs {y}");
+                }
+            }
+        }
+    }
+
+    /// Constant-velocity chain: `delta = prev⁻¹ · cur`, `cur ← cur · delta`
+    /// (plus a `step · step⁻¹` round trip). Without renormalization `|q|`
+    /// grows geometrically and the chain overflows to NaN.
+    #[test]
+    fn long_composition_chain_stays_unit() {
+        let step = SO3F64::exp(Vec3F64::new(0.013, -0.021, 0.034));
+        let (mut prev, mut cur) = (SO3F64::IDENTITY, step);
+        let (mut prev_n, mut cur_n) = (SO3F64::IDENTITY, step);
+        let normalized = |r: SO3F64| SO3F64::new(r.q.normalize());
+        for _ in 0..5000 {
+            let delta = prev.inverse() * cur;
+            prev = cur;
+            cur = cur * delta * step * step.inverse();
+            // Reference: same chain, explicitly normalized each product.
+            let delta_n = normalized(prev_n.inverse() * cur_n);
+            prev_n = cur_n;
+            cur_n = normalized(normalized(normalized(cur_n * delta_n) * step) * step.inverse());
+        }
+        assert!((cur.q.length_squared() - 1.0).abs() < 1e-12);
+        let m = cur.matrix();
+        assert_mat_eq(&(m.transpose() * m), &Mat3F64::IDENTITY, 1e-12);
+        assert_mat_eq(&m, &cur_n.matrix(), 1e-9);
+        // Same through SE3 composition.
+        let s = crate::lie::se3::SE3F64::new(step, Vec3F64::new(0.1, 0.0, 0.02));
+        let (mut p, mut c) = (crate::lie::se3::SE3F64::IDENTITY, s);
+        for _ in 0..5000 {
+            let d = p.inverse() * c;
+            p = c;
+            c *= d;
+        }
+        assert!((c.r.q.length_squared() - 1.0).abs() < 1e-12);
     }
 }

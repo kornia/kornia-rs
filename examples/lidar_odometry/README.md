@@ -1,0 +1,35 @@
+# lidar_odometry
+
+KISS-ICP-style LiDAR odometry built from kornia-3d primitives: constant-velocity
+deskew (`lidar::Scan`), `voxel::first_per_voxel`, `voxel::VoxelPointMap` and
+`registration::align_to_map` with `AdaptiveThreshold`. Each stage is timed.
+
+## Data
+
+Scans are `NNNNNN.bin` files of `[x, y, z, t]` f64 rows. To make them from KITTI
+raw (for example `2011_09_30_drive_0027`, odometry sequence 07) with the same
+per-point times and ground truth that KISS-ICP uses (`pip install kiss-icp`):
+
+```python
+import sys
+from pathlib import Path
+import numpy as np
+from kiss_icp.datasets.kitti_raw import KITTIRawDataset
+
+root, seq, out = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+out.mkdir(parents=True, exist_ok=True)
+ds = KITTIRawDataset(root, seq)
+for i in range(len(ds)):
+    pts, ts = ds[i]
+    np.hstack([pts, ts[:, None]]).astype(np.float64).tofile(out / f"{i:06d}.bin")
+np.save(out / "gt_poses.npy", np.asarray(ds.gt_poses))
+```
+
+## Run
+
+```bash
+cargo run --release -p lidar_odometry -- --scans /path/to/xyzt --out /tmp/odom
+```
+
+Score `poses.txt` against `gt_poses.npy` with `kiss_icp.metrics`
+(`sequence_error`, `absolute_trajectory_error`).

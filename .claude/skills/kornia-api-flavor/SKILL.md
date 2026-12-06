@@ -1,28 +1,29 @@
 ---
 name: kornia-api-flavor
-description: Use before designing a new public function, trait, config struct or binding in kornia-rs — shapes of signatures (pre-allocated &mut dst, generic Image<T, C, A>, sealed-trait dtype dispatch, fallible constructors, shared layout structs). Read before sketching any new public API.
+description: Use before designing a new public function, trait, config struct or binding in kornia-rs — shapes of signatures (pre-allocated &mut dst, generic Image<T, C>, sealed-trait dtype dispatch, fallible constructors, shared layout structs). Read before sketching any new public API.
 ---
 
 # kornia-rs API flavor
 
-1. **Output buffers**: image ops are `fn op(src: &Image<T, C, A1>, dst: &mut Image<T, C2, A2>) -> Result<(), E>`.
-   Validate `src`/`dst` sizes first and return a descriptive error on mismatch.
-2. **Naming**: `<output>_from_<input>` (`gray_from_rgb`).
-3. **Dtype dispatch**: one generic entry point bound by a sealed trait
-   (e.g. `GrayFromRgb`) with explicit impls for `u8`, `f32`, `f64`. No blanket
-   `impl<T: Float>` (conflicts without specialization). See `kornia-simd`.
-4. **Generics over concrete**: keep `Image<T, C, A>` generic over allocator
-   and channels (const generics); do not hard-code `Vec`.
-5. **Errors**: each crate has a `thiserror` enum; wrap lower-crate errors with
-   `#[from]`. Fallible constructors (`new(..) -> Result<Self, _>`).
-6. **Config structs** document units and coordinate frames (pixels vs
-   normalized coordinates, radians vs degrees).
-7. **Return types**: domain structs/`Option`, not tuples of vectors.
-8. **Bindings parity**: a Rust API exposed to Python (`kornia-py/src`) or C++
-   (`kornia-cpp/src`, `include/`) must keep the same naming and semantics;
-   add tests on the binding side.
-9. **Feature gating**: hardware-specific code (`cuda`, `gstreamer`, `v4l`,
-   `turbojpeg`) stays behind features; the default build must compile without.
-10. **Docs**: new public API is not done until it has rustdoc with Arguments,
-    Returns, Errors, Example, and an entry in the crate README and a `changelog.d/` fragment
-    when user-visible.
+- Image operations usually accept `&Image<T, C>` and `&mut Image<T, D>` and
+  return `Result<(), E>`. Validate compatible sizes before writing `dst`.
+- Name conversions `<output>_from_<input>`, such as `gray_from_rgb`.
+- Make image APIs generic over pixel type and channel count when their
+  algorithm supports them. Allocation and memory domain are runtime state, not
+  an image type parameter; use `_in` constructors taking `AllocHandle` when
+  callers select allocation.
+- Use a sealed trait when compile-time dispatch is required. Implement only
+  the dtypes the operation supports. Avoid blanket floating-point impls that
+  need specialization.
+- Reuse each crate's `thiserror` error enum and return contextual failures.
+  Fallible constructors return `Result`.
+- Configuration documents units and coordinate frames. Return domain types
+  instead of loosely related tuples.
+- Keep the same names and semantics as the Rust API in Python and C++
+  bindings. Test each exposed function in its binding.
+- Put hardware-specific functionality behind its feature and keep the default
+  build available without that feature.
+- Document public behavior, non-obvious arguments and return values, errors,
+  and panics where applicable. Add an example for a non-trivial API. Add
+  module-level or crate documentation for a new feature and a changelog
+  fragment when it is user-visible.

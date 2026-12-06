@@ -1,8 +1,5 @@
-use crate::{
-    segmentation::GradientInfo,
-    utils::{homography_compute, Pixel},
-    DecodeTagsConfig,
-};
+use crate::{segmentation::GradientInfo, utils::Pixel, DecodeTagsConfig};
+use kornia_3d::pose::homography_4pt2d;
 use kornia_algebra::{Mat3F32, Vec3F32};
 use kornia_image::Image;
 use kornia_imgproc::filter::kernels::gaussian_kernel_1d;
@@ -140,22 +137,26 @@ impl Quad {
     /// Updates the homography matrix for the quad based on its current corner positions.
     ///
     /// # Returns
-    ///
-    /// `true` if the homography was successfully computed and updated, `false` otherwise.
+    /// `true` if the homography was updated, or `false` if the fit fails or the
+    /// result is non-finite in `f32`. On failure the previous homography is preserved.
     pub fn update_homographies(&mut self) -> bool {
-        let corr_arr = [
-            [-1.0, -1.0, self.corners[0].x, self.corners[0].y],
-            [1.0, -1.0, self.corners[1].x, self.corners[1].y],
-            [1.0, 1.0, self.corners[2].x, self.corners[2].y],
-            [-1.0, 1.0, self.corners[3].x, self.corners[3].y],
-        ];
+        const TAG_CORNERS: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
 
-        if let Some(h) = homography_compute(corr_arr) {
-            self.homography = h;
-            return true;
+        let image_corners = self.corners.map(|p| [f64::from(p.x), f64::from(p.y)]);
+        let mut homography = [[0.0; 3]; 3];
+        if homography_4pt2d(&TAG_CORNERS, &image_corners, &mut homography).is_err() {
+            return false;
         }
 
-        false
+        // The solver writes rows, while Mat3F32 takes columns.
+        let cols = std::array::from_fn(|i| homography[i % 3][i / 3] as f32);
+        let homography = Mat3F32::from_cols_array(&cols);
+        if !homography.is_finite() {
+            return false;
+        }
+
+        self.homography = homography;
+        true
     }
 }
 
@@ -1102,6 +1103,7 @@ fn fit_line(
 
 #[cfg(test)]
 mod tests {
+    use kornia_algebra::Vec2F32;
     use kornia_io::png::read_image_png_mono8;
 
     use crate::{
@@ -1115,6 +1117,52 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn test_quad_homography_reprojects_corners() {
+        const TOLERANCE_PX: f32 = 0.0002;
+        for corners in [
+            [[27.0, 3.0], [27.0, 27.0], [3.0, 27.0], [3.0, 3.0]],
+            [
+                [640.25, 115.75],
+                [652.5, 245.0],
+                [499.0, 216.5],
+                [518.0, 128.25],
+            ],
+        ] {
+            let mut quad = Quad {
+                corners: corners.map(|[x, y]| Vec2F32::new(x, y)),
+                ..Quad::default()
+            };
+            assert!(quad.update_homographies());
+
+            let tag_corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+            for ([x, y], expected) in tag_corners.into_iter().zip(quad.corners) {
+                let projected = quad.homography_project(x, y);
+                assert!(
+                    (projected - expected).length() < TOLERANCE_PX,
+                    "projected ({x}, {y}) to {projected:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_quad_homography_rejects_degenerate_corners() {
+        for corners in [
+            [[16.0, 4.0], [16.0, 12.0], [16.0, 20.0], [4.0, 4.0]],
+            [[16.0, 4.0], [16.0, 12.0], [16.0, 12.0], [4.0, 4.0]],
+            [[16.0, 4.0], [16.0, 12.0], [4.0, f32::NAN], [4.0, 4.0]],
+        ] {
+            let mut quad = Quad {
+                corners: corners.map(|[x, y]| Vec2F32::new(x, y)),
+                homography: Mat3F32::IDENTITY,
+                ..Quad::default()
+            };
+            assert!(!quad.update_homographies(), "{corners:?}");
+            assert_eq!(quad.homography, Mat3F32::IDENTITY);
+        }
+    }
 
     #[test]
     fn test_fit_quads() -> Result<(), Box<dyn std::error::Error>> {

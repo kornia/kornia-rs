@@ -8,33 +8,31 @@
 //! window leaves the image, as `cv::calcOpticalFlowPyrLK` does.
 
 use super::{PyrLKParams, PyrLKResult, TermCriteria, PYR_LK_MAX_LEVEL};
+use crate::parallel::prelude::*;
 use crate::pyramid::{pyrdown_c1_u8_strided, reflect_101};
 use kornia_image::{Image, ImageSize};
-use rayon::prelude::*;
 use thiserror::Error;
 
 /// Fractional bits of the bilinear weights.
-const W_BITS: i32 = 14;
+pub(super) const W_BITS: i32 = 14;
 const W_ONE: i32 = 1 << W_BITS;
 /// Window samples keep 5 fractional bits (`value * 32`).
-const SAMPLE_SHIFT: i32 = W_BITS - 5;
+pub(super) const SAMPLE_SHIFT: i32 = W_BITS - 5;
 /// Scale from the integer tensor and mismatch sums to OpenCV's float ones.
-const FLT_SCALE: f32 = 1.0 / (1u32 << 20) as f32;
+pub(super) const FLT_SCALE: f32 = 1.0 / (1u32 << 20) as f32;
 /// Sum of `|J - I|` is in units of 1/32 pixel value.
-const SAMPLE_UNIT: f32 = 32.0;
+pub(super) const SAMPLE_UNIT: f32 = 32.0;
 /// i16 lanes per 128-bit vector; window rows are padded to a multiple.
 const LANES: usize = 8;
 /// Window rows are processed in pairs (one per 128-bit half on AVX2).
 const ROW_PAIR: usize = 2;
 /// Two consecutive updates that cancel to within this (pixels) mean the
 /// iteration oscillates; OpenCV then takes the half step and stops.
-const OSCILLATION_TOL: f32 = 0.01;
+pub(super) const OSCILLATION_TOL: f32 = 0.01;
 /// Bound of `|J - I|` in window units: 255 * 32.
-#[cfg(target_arch = "x86_64")]
-const MAX_DIFF: i64 = 255 * 32;
+pub(super) const MAX_DIFF: i64 = 255 * 32;
 /// Bound of an unscaled Scharr derivative: 16 * 255.
-#[cfg(target_arch = "x86_64")]
-const MAX_DERIV: i64 = 16 * 255;
+pub(super) const MAX_DERIV: i64 = 16 * 255;
 /// Points per rayon task.
 const POINTS_PER_TASK: usize = 16;
 /// Border tables up to this many entries (`2 * pad`) stay on the stack.
@@ -362,7 +360,7 @@ impl LkPyramidU8 {
 
 /// Level sizes as `cv::buildOpticalFlowPyramid` makes them, on the stack:
 /// `(sizes, count)`, `count <= max_level + 1`.
-fn level_sizes(
+pub(super) fn level_sizes(
     size: ImageSize,
     win: usize,
     max_level: usize,
@@ -480,7 +478,7 @@ fn scharr_deriv_i16_rows(
 
 /// Q14 bilinear weights `[w00, w01, w10, w11]` for fractions `(a, b)`, rounded as OpenCV does.
 #[inline]
-fn q14_weights(a: f32, b: f32) -> [i32; 4] {
+pub(super) fn q14_weights(a: f32, b: f32) -> [i32; 4] {
     let one = W_ONE as f32;
     let w00 = ((1.0 - a) * (1.0 - b) * one).round_ties_even() as i32;
     let w01 = (a * (1.0 - b) * one).round_ties_even() as i32;
@@ -489,7 +487,7 @@ fn q14_weights(a: f32, b: f32) -> [i32; 4] {
 }
 
 #[inline]
-fn descale(v: i32, n: i32) -> i32 {
+pub(super) fn descale(v: i32, n: i32) -> i32 {
     (v + (1 << (n - 1))) >> n
 }
 
@@ -878,12 +876,13 @@ fn abs_error(next: &Plane<u8>, j0: usize, w: [i32; 4], win: &Window) -> i64 {
 }
 
 /// Integer corner of a window whose top-left is at `p`, if the window still
-/// overlaps the level as OpenCV requires (`-win <= floor(p) < size`).
+/// overlaps the level as OpenCV requires (`-win <= floor(p) < size`). A NaN
+/// coordinate fails every comparison, so it is rejected explicitly.
 #[inline]
-fn corner(p: [f32; 2], win: usize, width: usize, height: usize) -> Option<[isize; 2]> {
+pub(super) fn corner(p: [f32; 2], win: usize, width: usize, height: usize) -> Option<[isize; 2]> {
     let (x, y) = (p[0].floor(), p[1].floor());
     let w = win as f32;
-    if x < -w || x >= width as f32 || y < -w || y >= height as f32 {
+    if x.is_nan() || y.is_nan() || x < -w || x >= width as f32 || y < -w || y >= height as f32 {
         return None;
     }
     Some([x as isize, y as isize])
@@ -1147,6 +1146,21 @@ mod tests {
         Image::new(img.size(), img.as_slice().to_vec()).unwrap()
     }
 
+    /// A smooth textured frame, shifted left by `dx` pixels: enough gradient
+    /// everywhere for the tracker, without decoding the EuRoC PNGs.
+    fn textured(width: usize, height: usize, dx: usize) -> Image<u8, 1> {
+        let pattern = |x: usize, y: usize| -> u8 {
+            let (fx, fy) = (x as f32, y as f32);
+            (128.0
+                + 60.0 * (fx * 0.21).sin() * (fy * 0.17).cos()
+                + 40.0 * (fx * 0.05 + fy * 0.09).sin()) as u8
+        };
+        let data = (0..width * height)
+            .map(|i| pattern(i % width + dx, i / width))
+            .collect();
+        Image::new(ImageSize { width, height }, data).unwrap()
+    }
+
     /// `tests/data/frontend_opencv.bin`, written by `benches/opencv_frontend_fixtures.py`.
     struct Fixture {
         pts: Vec<[f32; 2]>,
@@ -1186,6 +1200,17 @@ mod tests {
         let p = LkPyramidU8::new(prev, params.win_size, params.max_level, true).unwrap();
         let q = LkPyramidU8::new(next, params.win_size, params.max_level, false).unwrap();
         calc_optical_flow_pyr_lk_u8(&p, &q, pts, None, &params).unwrap()
+    }
+
+    /// A window corner with a NaN coordinate is not on the level, so a NaN
+    /// point is lost instead of being tracked from corner (0, 0).
+    #[test]
+    fn nan_point_is_lost() {
+        assert_eq!(corner([f32::NAN, 5.0], 21, 64, 64), None);
+        assert_eq!(corner([5.0, f32::NAN], 21, 64, 64), None);
+        let (f1, f2) = (textured(160, 120, 0), textured(160, 120, 3));
+        let res = track(&f1, &f2, &[[f32::NAN, 60.0], [80.0, f32::NAN]]);
+        assert_eq!(res.status, vec![0, 0], "tracked to {:?}", res.next_pts);
     }
 
     #[test]
@@ -1246,31 +1271,15 @@ mod tests {
 
     #[test]
     fn lk_u8_drops_points_outside_the_image() {
-        let f1 = frame("mh01_frame1.png");
-        let res = track(&f1, &f1, &[[-40.0, 100.0], [100.0, 600.0], [300.0, 200.0]]);
+        let f1 = textured(160, 120, 0);
+        let res = track(&f1, &f1, &[[-40.0, 60.0], [80.0, 200.0], [80.0, 60.0]]);
         assert_eq!(res.status, vec![0, 0, 1]);
     }
 
     #[test]
     fn lk_u8_recovers_a_shift() {
-        let size = ImageSize {
-            width: 160,
-            height: 120,
-        };
-        let pattern = |x: usize, y: usize| -> u8 {
-            let (fx, fy) = (x as f32, y as f32);
-            (128.0
-                + 60.0 * (fx * 0.21).sin() * (fy * 0.17).cos()
-                + 40.0 * (fx * 0.05 + fy * 0.09).sin()) as u8
-        };
-        let img = |dx: usize| {
-            let d = (0..size.width * size.height)
-                .map(|i| pattern(i % size.width + dx, i / size.width))
-                .collect();
-            Image::<u8, 1>::new(size, d).unwrap()
-        };
         let pts = [[80.0, 60.0], [50.0, 40.0]];
-        let res = track(&img(0), &img(3), &pts);
+        let res = track(&textured(160, 120, 0), &textured(160, 120, 3), &pts);
         for ((p, s), p0) in res.next_pts.iter().zip(&res.status).zip(&pts) {
             assert_eq!(*s, 1);
             assert!((p[1] - p0[1]).abs() < 0.05, "{p:?}");
@@ -1289,8 +1298,9 @@ mod tests {
 
     #[test]
     fn simd_mismatch_equals_scalar() {
-        let f1 = frame("mh01_frame1.png");
-        let f2 = frame("mh01_frame2.png");
+        let (iw, ih) = (160isize, 120isize);
+        let f1 = textured(iw as usize, ih as usize, 0);
+        let f2 = textured(iw as usize, ih as usize, 3);
         let shape = WinShape::new(21);
         let p = LkPyramidU8::new(&f1, 21, 0, true).unwrap();
         let q = LkPyramidU8::new(&f2, 21, 0, false).unwrap();
@@ -1301,9 +1311,9 @@ mod tests {
         let mut win = Window::new(shape);
         for &(x, y, fx, fy) in &[
             (-21isize, -21isize, 0.3f32, 0.7f32),
-            (100, 200, 0.0, 0.0),
-            (751, 479, 0.99, 0.5),
-            (400, -5, 0.5, 0.25),
+            (iw / 2, ih / 2, 0.0, 0.0),
+            (iw - 1, ih - 1, 0.99, 0.5),
+            (iw / 2, -5, 0.5, 0.25),
         ] {
             let w = q14_weights(fx, fy);
             let tensor = win.extract_scalar(lp, deriv, x, y, w);
@@ -1327,7 +1337,8 @@ mod tests {
 
     #[test]
     fn scharr_deriv_isa_paths_agree() {
-        let p = LkPyramidU8::new(&frame("mh01_frame1.png"), 21, 0, false).unwrap();
+        // An odd width, so the vector loops end in a tail.
+        let p = LkPyramidU8::new(&textured(131, 50, 0), 21, 0, false).unwrap();
         let img = &p.levels[0].image;
         let new = || Plane::<i16>::new(img.width, img.height, img.pad);
         let (mut ax, mut ay, mut bx, mut by) = (new(), new(), new(), new());
@@ -1355,20 +1366,10 @@ mod tests {
 
     #[test]
     fn rebuild_after_a_size_change_matches_new() {
-        let f1 = frame("mh01_frame1.png");
-        let small = Image::<u8, 1>::new(
-            ImageSize {
-                width: 300,
-                height: 200,
-            },
-            f1.as_slice()
-                .chunks_exact(f1.width())
-                .take(200)
-                .flat_map(|row| &row[..300])
-                .copied()
-                .collect(),
-        )
-        .unwrap();
+        // Both sizes keep all four levels: the coarsest is wider and taller
+        // than the window.
+        let f1 = textured(256, 192, 0);
+        let small = textured(200, 176, 0);
         let fresh = LkPyramidU8::new(&f1, 21, 3, true).unwrap();
         let mut p = LkPyramidU8::new(&f1, 21, 3, true).unwrap();
         p.rebuild(&small, 21, 3, true).unwrap();
@@ -1382,8 +1383,9 @@ mod tests {
 
     #[test]
     fn wide_padding_reflects_from_the_interior() {
-        // Window 71 pads by 73, more than the stack border table holds.
-        let p = LkPyramidU8::new(&frame("mh01_frame1.png"), 71, 0, false).unwrap();
+        // Window 71 pads by 73, more than the stack border table holds; the
+        // image is still larger than the pad, so one reflection reaches it.
+        let p = LkPyramidU8::new(&textured(96, 80, 0), 71, 0, false).unwrap();
         let l = &p.levels[0].image;
         let (w, h, pad) = (l.width as i32, l.height as i32, l.pad as isize);
         assert!(2 * l.pad > BORDER_TABLE_STACK_LEN);
@@ -1398,7 +1400,7 @@ mod tests {
 
     #[test]
     fn lk_u8_rejects_bad_inputs() {
-        let f1 = frame("mh01_frame1.png");
+        let f1 = textured(256, 192, 0);
         let params = PyrLKParams::default();
         assert!(matches!(
             LkPyramidU8::new(&f1, 20, 3, true),

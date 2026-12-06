@@ -187,15 +187,20 @@ cargo run --release -p kornia-imgproc --example bench_normalize_cross_arch
 
 The examples print the arch tag and which dispatcher path got selected, so you can confirm the intended kernel is running. Publishable perf numbers come from this path.
 
-**Tip:** if you're porting a kernel and want to compare SIMD vs scalar on the same native target, build once with `-Ctarget-cpu=native` and once with `-Ctarget-cpu=x86-64` (or `-Ctarget-cpu=generic` on aarch64). The scalar-baseline build forces the dispatcher's fallback path.
+**Tip:** `-Ctarget-cpu=x86-64` keeps a binary portable but does not force the
+scalar dispatcher path: runtime feature detection can still select AVX2. To
+compare SIMD with scalar, time an explicit scalar reference next to the
+dispatched call, as `scalar_ref` in `examples/bench_normalize_cross_arch.rs`
+does, and print or assert the selected path. `cpu_features()` has no override,
+so a test that must run the real scalar fallback on an AVX2 machine adds one in
+that operation's PR.
 
 ### Fallback — qemu on an aarch64-only host
 
-Useful when you're developing on a Jetson (or any aarch64 box) and want to verify the AVX2 port *compiles, links, dispatches correctly, and is bit-equivalent to scalar* before pushing to CI or a native x86 machine. **Do not trust qemu wall-clock times** — TCG translation is 5–20× slower than native silicon. Trust only:
+Useful when you're developing on a Jetson (or any aarch64 box) and want to verify the AVX2 port *compiles, links, dispatches correctly, and is bit-equivalent to scalar* before pushing to CI or a native x86 machine. **Do not trust qemu wall-clock times** — TCG translation is 5–20× slower than native silicon, and it translates scalar and vector instructions differently, so neither absolute timings nor SIMD/scalar ratios represent native speed. Trust only:
 
 - Correctness (bit-equivalence against the scalar reference).
 - Which dispatcher path gets selected at runtime.
-- SIMD-vs-scalar **ratio** on the same target (both paths translate through the same TCG layer, so the ratio cancels the overhead).
 
 #### One-time qemu setup (aarch64 host only)
 
@@ -218,23 +223,24 @@ sudo docker run --privileged --network=none --rm \
 ```toml
 [target.x86_64-unknown-linux-gnu]
 runner = ["env", "QEMU_LD_PREFIX=/usr/x86_64-linux-gnu"]
-linker = "x86_64-linux-gnu-gcc"
 rustflags = ["-Ctarget-cpu=x86-64"]
 ```
 
 - `runner = ["env", "QEMU_LD_PREFIX=…"]`: binfmt_misc picks up the binary transparently; `QEMU_LD_PREFIX` tells qemu where the amd64 dynamic loader + libc live (the `gcc-x86-64-linux-gnu` package ships the sysroot there).
-- `linker = "x86_64-linux-gnu-gcc"`: needed because `rust-lld` doesn't know where the amd64 sysroot is.
+- The linker is not set here, as it would also apply to native builds. On aarch64 hosts, `export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc`.
 
 - `rustflags = ["-Ctarget-cpu=x86-64"]`: keeps the x86_64 build portable for older CPUs. AVX2/FMA kernels are still compiled with `#[target_feature]` and selected through runtime dispatch when available.
 
 #### Running x86 examples under qemu
 
 ```bash
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc
+
 # Verify an AVX2 kernel (correctness + dispatch confirmation only)
 cargo run --release -p kornia-imgproc --example verify_normalize_avx2 \
     --target x86_64-unknown-linux-gnu
 
-# SIMD-vs-scalar ratio (ratio is valid; absolute times are not)
+# Correctness and dispatch confirmation only. Measure on native hardware.
 cargo run --release -p kornia-imgproc --example bench_normalize_cross_arch \
     --target x86_64-unknown-linux-gnu
 ```
@@ -331,11 +337,13 @@ For 1080p RGB8, the arithmetic intensity of most preprocess kernels (normalize, 
 
 Because AVX2+FMA+BMI2 are in the v3 baseline, the runtime feature check may fold to an always-true constant. The dispatcher will always pick AVX2 and **never** fall through to scalar. Public Linux x86_64 wheels should use `-Ctarget-cpu=x86-64`; AVX2/FMA should remain isolated in `#[target_feature]` kernels and selected through runtime dispatch.
 
-To exercise the scalar fallback under qemu, build with `-Ctarget-cpu=x86-64` (plain baseline).
+`-Ctarget-cpu=x86-64` does not exercise the scalar fallback by itself: on a CPU
+with AVX2, runtime dispatch still selects AVX2. Compare against an explicit
+scalar reference, as in the tip under "Native path".
 
 ### Changing a kernel's instructions breaks the wheel check
 
-`kornia-py/scripts/verify_simd_kernels.sh` pins each kernel to a symbol path and instruction pattern, and only the wheel jobs run it. A path that no longer exists only warns; a path that still matches with stale instructions fails those jobs. Update its manifest in the same PR.
+`kornia-py/scripts/verify_simd_kernels.sh` pins each kernel to a symbol path and instruction pattern, and only the wheel jobs run it. A path that no longer exists only warns, unless its entry starts with `!`; a path that still matches with stale instructions fails those jobs. Mark a kernel `!` when it is a `#[target_feature]` function called only from code without that feature: it cannot be inlined there, so its symbol always ships. Update the manifest, and the fixtures in `kornia-py/scripts/verify_simd_kernels_selftest.py`, in the same PR.
 
 ### Matcher timings on Apple silicon
 
@@ -345,7 +353,7 @@ LLVM already hoists the query loads of fixed-width float kernels, so interleavin
 
 ### Criterion under qemu
 
-`criterion` pulls in `alloca` which invokes `cc-rs` which wants `x86_64-linux-gnu-gcc` at build time. That's installed on the Jetson, but if tests start failing at link time with `-m64` errors, the aarch64 gcc got picked as the linker — check `.cargo/config.toml`'s `linker = "x86_64-linux-gnu-gcc"`.
+`criterion` pulls in `alloca` which invokes `cc-rs` which wants `x86_64-linux-gnu-gcc` at build time. That's installed on the Jetson, but if tests start failing at link time with `-m64` errors, the aarch64 gcc got picked as the linker — set `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc`.
 
 ### Why the 4-chain rolling accumulator pattern
 

@@ -94,8 +94,7 @@
 //!
 //! // Interpolate halfway
 //! let t = 0.5;
-//! let (delta_trans, delta_rot) = start.rminus(&end); // Logarithmic difference
-//! let interpolated = start.rplus(delta_trans * t, delta_rot * t);
+//! let interpolated = start.interpolate(&end, t); // start · Exp(t · Log(start⁻¹ · end))
 //! ```
 //!
 //! ### 2D Rigid Body Transformations (SE2)

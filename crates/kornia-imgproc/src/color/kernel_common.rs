@@ -64,8 +64,8 @@ pub(crate) fn par_strip_dispatch_nm<S, D>(
         kernel(src, dst, npixels);
         return;
     }
-    use rayon::prelude::*;
-    let nthreads = rayon::current_num_threads().max(1);
+    use crate::parallel::prelude::*;
+    let nthreads = crate::parallel::current_num_threads().max(1);
     let strip = npixels.div_ceil(nthreads).next_multiple_of(align);
     dst.par_chunks_mut(strip * dst_channels)
         .enumerate()
