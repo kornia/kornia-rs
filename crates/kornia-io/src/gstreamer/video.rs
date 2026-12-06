@@ -11,7 +11,9 @@ pub use gstreamer::SeekFlags;
 
 /// The codec to use for the video writer.
 pub enum VideoCodec {
-    /// H.264 codec.
+    /// H.264 encoding via GStreamer's [`x264enc`](https://gstreamer.freedesktop.org/documentation/x264/index.html)
+    /// element from the Ugly Plug-ins package. Distributors bundling this encoder
+    /// should review the [x264 licensing terms](https://www.videolan.org/developers/x264.html).
     H264,
 }
 
@@ -49,7 +51,10 @@ pub struct VideoWriter {
 }
 
 impl VideoWriter {
-    /// Create a new VideoWriter.
+    /// Create a new video writer.
+    ///
+    /// [`VideoCodec::H264`] requires the GStreamer `x264enc` element at runtime.
+    /// Applications that bundle it should account for the GPL licensing of x264.
     ///
     /// # Arguments
     ///
