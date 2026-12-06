@@ -156,7 +156,7 @@ pub fn read_frames(path: &Path, frame_step: usize) -> Result<VideoFrames, Box<dy
         stats.grab += grab_start.elapsed();
 
         match grabbed {
-            Grab::Frame(frame) => {
+            Grab::Frame { image: frame, .. } => {
                 stats.frames_grabbed += 1;
                 if frame_idx.is_multiple_of(frame_step) {
                     // `frame` is zero-copy, backed by a read-only GStreamer buffer.
