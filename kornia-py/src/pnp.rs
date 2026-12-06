@@ -178,7 +178,12 @@ fn pack_pnp_result<'py>(
 ///     world: `(N, 3)` float64 world points.
 ///     image: `(N, 2)` float64 pixel observations (same length as world).
 ///     k: `(3, 3)` float64 row-major pinhole intrinsics.
-///     method: `PnPSolverMethod` to use (`EPnP` or `AP3P`). Default is `EPnP`.
+///     method: `PnPSolverMethod` to use (`AP3P` or `EPnP`). Default is `AP3P`:
+///         at the default settings it is 2–9× faster than `EPnP` on the
+///         EPOS LM-O, T-LESS and YCB-V records of the #1463 RANSAC frontier,
+///         within ±0.01 pose mAA (`EPnP` is 0.009 more accurate on LM-O).
+///         `AP3P` needs at least 3 correspondences (`EPnP` 4); with exactly 3
+///         it returns one of their up to four exact poses.
 ///     threshold: reprojection-error threshold in pixels, inclusive (default 4.0).
 ///     max_iterations: RANSAC iteration cap (default 1000).
 ///     confidence: target probability of an all-inlier sample, finite and
@@ -221,7 +226,7 @@ fn pack_pnp_result<'py>(
     world,
     image,
     k,
-    method=PnPSolverMethod::EPnP,
+    method=PnPSolverMethod::AP3P,
     threshold=PnpRansacParams::DEFAULT.threshold,
     max_iterations=PnpRansacParams::DEFAULT.max_iterations,
     confidence=PnpRansacParams::DEFAULT.confidence,
@@ -284,7 +289,12 @@ pub fn solve_pnp_ransac_py<'py>(
 /// Args:
 ///     world: `(N, 3)` float64 world points.
 ///     normalized_image: `(N, 2)` float64 undistorted normalized camera coordinates.
-///     method: `PnPSolverMethod` to use (`EPnP` or `AP3P`). Default is `EPnP`.
+///     method: `PnPSolverMethod` to use (`AP3P` or `EPnP`). Default is `AP3P`:
+///         at the default settings it is 2–9× faster than `EPnP` on the
+///         EPOS LM-O, T-LESS and YCB-V records of the #1463 RANSAC frontier,
+///         within ±0.01 pose mAA (`EPnP` is 0.009 more accurate on LM-O).
+///         `AP3P` needs at least 3 correspondences (`EPnP` 4); with exactly 3
+///         it returns one of their up to four exact poses.
 ///     threshold: reprojection-error threshold in normalized units, inclusive
 ///         (default 0.01).
 ///     max_iterations: RANSAC iteration cap (default 1000).
@@ -322,7 +332,7 @@ pub fn solve_pnp_ransac_py<'py>(
 #[pyo3(signature = (
     world,
     normalized_image,
-    method=PnPSolverMethod::EPnP,
+    method=PnPSolverMethod::AP3P,
     threshold=PnpRansacParams::DEFAULT_NORMALIZED.threshold,
     max_iterations=PnpRansacParams::DEFAULT_NORMALIZED.max_iterations,
     confidence=PnpRansacParams::DEFAULT_NORMALIZED.confidence,

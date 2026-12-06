@@ -178,7 +178,8 @@ pub struct RansacParams {
     /// `None` draws a random seed).
     pub random_seed: Option<u64>,
     /// Probability of sampling at least one all-inlier minimal set, finite
-    /// and strictly in `(0, 1)`. Default `0.9999`.
+    /// and strictly in `(0, 1)`. Default `0.999999` ([`Self::DEFAULT`]);
+    /// [`Self::DEFAULT_HOMOGRAPHY`] keeps `0.9999`.
     pub confidence: f64,
     /// If true (default), run LO-RANSAC: each minimal model that beats all
     /// earlier minimal models and has more inliers than any model optimized
@@ -197,29 +198,41 @@ pub struct RansacParams {
 }
 
 impl RansacParams {
-    /// Pixel-space defaults: 2000 iterations, 0.5 px, 15 inliers, seed 0,
-    /// confidence 0.9999, LO-RANSAC (`refit`). The threshold is the best
+    /// Pixel-space defaults: 1000 iterations, 0.5 px, 15 inliers, seed 0,
+    /// confidence 0.999999, LO-RANSAC (`refit`). The threshold is the best
     /// LO-RANSAC threshold for [`ransac_fundamental`] and
     /// [`ransac_essential_5pt`] on the St Peter's Square tuning pairs of the
     /// CVPR 2020 RANSAC tutorial (#1463), and [`TwoViewEstimator`] uses it in
-    /// its epipolar arm. Homographies have their own thresholds:
+    /// its epipolar arm.
+    ///
+    /// The confidence is above the textbook `0.9999` because, with LO-RANSAC,
+    /// the polished support tightens the adaptive bound after the first
+    /// all-inlier samples, and fundamental and essential accuracy keeps
+    /// improving with more of them. On the tuning pairs, `0.999999` with 1000
+    /// iterations is as accurate as `0.9999` with 2000, and faster.
+    ///
+    /// Homographies have their own defaults:
     /// [`Self::DEFAULT_HOMOGRAPHY`] for [`ransac_homography`] and
     /// [`TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC`] for the estimator's
     /// homography arm.
     pub const DEFAULT: Self = Self {
-        max_iterations: 2000,
+        max_iterations: 1000,
         threshold: 0.5,
         min_inliers: 15,
         random_seed: Some(0),
-        confidence: 0.9999,
+        confidence: 0.999999,
         refit: true,
     };
 
-    /// Defaults for [`ransac_homography`]: [`Self::DEFAULT`] with a 4 px
-    /// threshold, the best LO-RANSAC threshold on the HPatchesSeq validation
-    /// pairs of the same tutorial.
+    /// Defaults for [`ransac_homography`]: a 4 px threshold, the best
+    /// LO-RANSAC threshold on the HPatchesSeq validation pairs of the same
+    /// tutorial, with 2000 iterations and confidence `0.9999`. On those pairs
+    /// a higher confidence costs time and gains nothing, unlike
+    /// [`Self::DEFAULT`]'s fundamental and essential presets.
     pub const DEFAULT_HOMOGRAPHY: Self = Self {
+        max_iterations: 2000,
         threshold: 4.0,
+        confidence: 0.9999,
         ..Self::DEFAULT
     };
 
@@ -658,8 +671,8 @@ impl Default for TwoViewEstimator {
 
 impl TwoViewEstimator {
     /// RANSAC settings of the homography arm in [`Self::builder`]:
-    /// [`RansacParams::DEFAULT`] with a 1 px threshold, `confidence: 0.99`
-    /// and `refit: true`. Without the refit the four-point homography
+    /// [`RansacParams::DEFAULT`] with 2000 iterations, a 1 px threshold,
+    /// `confidence: 0.99` and `refit: true`. Without the refit the four-point homography
     /// undercounts a noisy plane's inliers and loses the model selection to
     /// F; at the epipolar arm's 0.5 px it does too. A larger threshold, such
     /// as [`RansacParams::DEFAULT_HOMOGRAPHY`]'s 4 px, makes it win on
@@ -668,6 +681,7 @@ impl TwoViewEstimator {
     /// 200-draw stagnation early exit (not applied to standalone
     /// [`ransac_homography`]).
     pub const DEFAULT_HOMOGRAPHY_RANSAC: RansacParams = RansacParams {
+        max_iterations: 2000,
         threshold: 1.0,
         confidence: 0.99,
         refit: true,

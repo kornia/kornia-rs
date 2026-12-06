@@ -143,16 +143,16 @@ def test_default_calls_match_explicit_defaults():
     b_norm = np.ascontiguousarray((b - [320.0, 240.0]) / 800.0)
     e_def, me_def = kr.k3d.find_essential(a, b, K_MAT)
     e_exp, me_exp = kr.k3d.find_essential(
-        a, b, K_MAT, None, ransac_threshold=0.5, max_iterations=2000,
-        min_inliers=5, seed=0, confidence=0.9999, refit=True,
+        a, b, K_MAT, None, ransac_threshold=0.5, max_iterations=1000,
+        min_inliers=5, seed=0, confidence=0.999999, refit=True,
     )
     np.testing.assert_array_equal(e_def, e_exp)
     np.testing.assert_array_equal(me_def, me_exp)
 
     en_def, men_def = kr.k3d.find_essential_normalized(a_norm, b_norm)
     en_exp, men_exp = kr.k3d.find_essential_normalized(
-        a_norm, b_norm, ransac_threshold=0.0005, max_iterations=2000,
-        min_inliers=5, seed=0, confidence=0.9999, refit=True,
+        a_norm, b_norm, ransac_threshold=0.0005, max_iterations=1000,
+        min_inliers=5, seed=0, confidence=0.999999, refit=True,
     )
     np.testing.assert_array_equal(en_def, en_exp)
     np.testing.assert_array_equal(men_def, men_exp)
@@ -164,7 +164,7 @@ def test_default_calls_match_explicit_defaults():
     img_px = np.ascontiguousarray(img_norm * 800.0 + [320.0, 240.0])
     r_def, t_def, mp_def, c_def = kr.k3d.solve_pnp_ransac(world, img_px, K_MAT)
     r_exp, t_exp, mp_exp, c_exp = kr.k3d.solve_pnp_ransac(
-        world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.EPnP, threshold=4.0,
+        world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.AP3P, threshold=4.0,
         max_iterations=1000, confidence=0.9999, lo_every=0, seed=0,
         use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, refit=True,
     )
@@ -175,7 +175,7 @@ def test_default_calls_match_explicit_defaults():
 
     rn_def, tn_def, mpn_def, cn_def = kr.k3d.solve_pnp_ransac_normalized(world, img_norm)
     rn_exp, tn_exp, mpn_exp, cn_exp = kr.k3d.solve_pnp_ransac_normalized(
-        world, img_norm, method=kr.k3d.PnPSolverMethod.EPnP, threshold=0.01,
+        world, img_norm, method=kr.k3d.PnPSolverMethod.AP3P, threshold=0.01,
         max_iterations=1000, confidence=0.9999, lo_every=0, seed=0,
         use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, refit=True,
     )
@@ -183,6 +183,23 @@ def test_default_calls_match_explicit_defaults():
     np.testing.assert_array_equal(tn_def, tn_exp)
     np.testing.assert_array_equal(mpn_def, mpn_exp)
     assert cn_def == cn_exp
+
+
+def test_default_pnp_method_is_ap3p():
+    # AP3P needs three correspondences where EPnP needs four, so a three-point
+    # default call succeeds only with the AP3P default.
+    rng = np.random.default_rng(5)
+    world = np.ascontiguousarray(rng.uniform([-1.0, -1.0, 3.0], [1.0, 1.0, 7.0], (3, 3)))
+    img_norm = np.ascontiguousarray(world[:, :2] / world[:, 2:])
+    img_px = np.ascontiguousarray(img_norm * 800.0 + [320.0, 240.0])
+    *_, count = kr.k3d.solve_pnp_ransac(world, img_px, K_MAT)
+    assert count == 3
+    *_, count_n = kr.k3d.solve_pnp_ransac_normalized(world, img_norm)
+    assert count_n == 3
+    with pytest.raises(ValueError):
+        kr.k3d.solve_pnp_ransac(world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.EPnP)
+    with pytest.raises(ValueError):
+        kr.k3d.solve_pnp_ransac_normalized(world, img_norm, method=kr.k3d.PnPSolverMethod.EPnP)
 
 
 def test_canonical_signatures_expose_shared_defaults():
@@ -196,11 +213,11 @@ def test_canonical_signatures_expose_shared_defaults():
     assert defaults(kr.k3d.find_fundamental) == {
         "method": 8,
         "ransac_threshold": 0.5,
-        "max_iterations": 2000,
+        "max_iterations": 1000,
         "min_inliers": 8,
         "seed": 0,
         "solver": "7point",
-        "confidence": 0.9999,
+        "confidence": 0.999999,
         "refit": True,
     }
     assert defaults(kr.k3d.find_homography) == {
@@ -215,18 +232,18 @@ def test_canonical_signatures_expose_shared_defaults():
     assert defaults(kr.k3d.find_essential) == {
         "k2": None,
         "ransac_threshold": 0.5,
-        "max_iterations": 2000,
+        "max_iterations": 1000,
         "min_inliers": 5,
         "seed": 0,
-        "confidence": 0.9999,
+        "confidence": 0.999999,
         "refit": True,
     }
     assert defaults(kr.k3d.find_essential_normalized) == {
         "ransac_threshold": 0.0005,
-        "max_iterations": 2000,
+        "max_iterations": 1000,
         "min_inliers": 5,
         "seed": 0,
-        "confidence": 0.9999,
+        "confidence": 0.999999,
         "refit": True,
     }
     assert defaults(kr.k3d.solve_pnp_ransac) == {

@@ -356,8 +356,17 @@ fn test_ransac_fundamental_invalid_input() {
 #[test]
 fn test_ransac_confidence_validation_and_defaults() {
     let (x1, x2, _, _, _) = synthetic_two_view(20, 0.0, 0);
-    assert_eq!(RansacParams::default().confidence, 0.9999);
-    assert_eq!(TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.confidence, 0.99);
+    // Epipolar presets stop later than the textbook 0.9999 (#1463); the
+    // homography presets keep their own budget and confidence.
+    let d = RansacParams::default();
+    assert_eq!((d.confidence, d.max_iterations), (0.999999, 1000));
+    let h = RansacParams::DEFAULT_HOMOGRAPHY;
+    assert_eq!(
+        (h.confidence, h.max_iterations, h.threshold),
+        (0.9999, 2000, 4.0)
+    );
+    let e = TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC;
+    assert_eq!((e.confidence, e.max_iterations), (0.99, 2000));
 
     for confidence in [0.0, 1.0, f64::NAN, f64::INFINITY] {
         let params = RansacParams {
@@ -2573,13 +2582,16 @@ fn estimate_with_rng_falls_back_to_a_custom_solvers_estimate() -> Result<(), Two
 /// RANSAC settings with few enough draws that the winning mask depends on the
 /// seed, so a test can tell which RNG an estimator drew from. The threshold
 /// is fixed at 1 px: at the 0.5 px default every seed finds the same mask on
-/// these scenes.
+/// these scenes. The confidence is fixed at 0.9999 so the adaptive bound
+/// stops some runs early; at the default 0.999999 both seeds of the essential
+/// case run all 30 draws and agree.
 fn seed_sensitive(random_seed: Option<u64>) -> RansacParams {
     RansacParams {
         max_iterations: 30,
         threshold: 1.0,
         refit: false,
         random_seed,
+        confidence: 0.9999,
         ..RansacParams::default()
     }
 }
