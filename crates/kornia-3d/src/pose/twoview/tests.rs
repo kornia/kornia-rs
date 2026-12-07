@@ -446,8 +446,8 @@ fn test_ransac_essential_5pt_normalized_recovers_known_e() {
 
 #[test]
 fn test_ransac_confidence_monotonically_increases_adaptive_cap() {
-    let low = crate::ransac::engine::adaptive_max_iters(25, 100, 7, 0.99, 1_000_000);
-    let high = crate::ransac::engine::adaptive_max_iters(25, 100, 7, 0.999_999, 1_000_000);
+    let low = crate::ransac::engine::adaptive_max_iters(25, 100, 7, 0.99, 1_000_000, 1.0);
+    let high = crate::ransac::engine::adaptive_max_iters(25, 100, 7, 0.999_999, 1_000_000, 1.0);
     assert!(high > low, "high-confidence cap {high} must exceed {low}");
 }
 

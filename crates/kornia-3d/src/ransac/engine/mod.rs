@@ -1909,4 +1909,30 @@ mod tests {
         assert_eq!(draws, 5);
         assert_eq!(reason, TerminationReason::MaxIterations);
     }
+
+    #[test]
+    fn fixed_draws_cap_vetoes_a_sampler_stop() {
+        let mut problem = Values::new(vec![0.0, 0.1, 0.2, 5.0]);
+        let mut parts = Components {
+            sampler: Spy {
+                converge_after: Some(3),
+                ..Default::default()
+            },
+            verifier: NoVerifier,
+            scorer: Count,
+            schedule: NoSchedule,
+            termination: AdaptiveCap::new(300, 4, 1, 0.99).with_fixed_draws(true),
+        };
+        let mut best = Incumbent::new(vec![false; 4]);
+        let mut ws = Workspace::new(vec![false; 4]);
+        let (draws, reason) = run(
+            &mut problem,
+            &mut parts,
+            &mut best,
+            &mut ws,
+            &mut StdRng::seed_from_u64(3),
+        );
+        assert_eq!(draws, 300);
+        assert_eq!(reason, TerminationReason::MaxIterations);
+    }
 }

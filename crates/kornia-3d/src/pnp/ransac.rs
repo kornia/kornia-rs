@@ -612,8 +612,14 @@ fn solve_pnp_ransac_impl<R: Rng>(
 
     let threshold_sq = threshold * threshold;
     let scorer = ReprojectionScorer::new(threshold_sq);
-    let termination =
-        PnpTermination::new(params.max_iterations, n, num_valid, sample_size, confidence);
+    let termination = PnpTermination::new(
+        params.max_iterations,
+        n,
+        num_valid,
+        sample_size,
+        confidence,
+        0.0,
+    );
     let schedule = PnpSchedule {
         refit: params.refit,
         lo_every: params.lo_every,
@@ -812,15 +818,19 @@ struct PnpTermination {
 }
 
 impl PnpTermination {
+    /// `uniform_fraction` is the guided sampler's uniform share λ
+    /// ([`AdaptiveCap::with_uniform_fraction`]); 0 keeps the plain bound.
     fn new(
         max_draws: usize,
         total_population: usize,
         num_valid: usize,
         sample_size: usize,
         confidence: f64,
+        uniform_fraction: f64,
     ) -> Self {
         Self {
-            cap: AdaptiveCap::new(max_draws, num_valid, sample_size, confidence),
+            cap: AdaptiveCap::new(max_draws, num_valid, sample_size, confidence)
+                .with_uniform_fraction(uniform_fraction),
             total_population,
             filtered: num_valid < total_population,
         }
@@ -843,6 +853,11 @@ impl Termination for PnpTermination {
     #[inline]
     fn reason(&self, draws: usize) -> TerminationReason {
         self.cap.reason(draws)
+    }
+
+    #[inline]
+    fn allows_sampler_stop(&self) -> bool {
+        self.cap.allows_sampler_stop()
     }
 }
 
