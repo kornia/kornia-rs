@@ -308,12 +308,18 @@ mod tests {
             assert_eq!(serial.poses.len(), frames);
             assert_eq!(serial.stages.len(), frames);
             assert_eq!(overlap.stages.len(), frames);
-            let bits = |r: &Run| -> Vec<[f64; 16]> {
-                r.poses.iter().map(|p| p.matrix().to_cols_array()).collect()
+            let pose_bits = |r: &Run| -> Vec<[u64; 16]> {
+                r.poses
+                    .iter()
+                    .map(|p| p.matrix().to_cols_array().map(f64::to_bits))
+                    .collect()
             };
-            assert_eq!(bits(&serial), bits(&overlap), "{frames}");
+            let map_bits = |r: &Run| -> Vec<[u64; 3]> {
+                r.map.points().iter().map(|p| p.map(f64::to_bits)).collect()
+            };
+            assert_eq!(pose_bits(&serial), pose_bits(&overlap), "{frames}");
+            assert_eq!(map_bits(&serial), map_bits(&overlap), "{frames}");
             assert_eq!(serial.map.num_voxels(), overlap.map.num_voxels());
-            assert_eq!(serial.map.num_points(), overlap.map.num_points());
             assert_eq!(overlap.background_ms.len(), frames.saturating_sub(1));
             if frames > 0 {
                 assert!(serial.map.num_points() > 0);
