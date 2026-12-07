@@ -633,7 +633,8 @@ fn positional_covariance(coarse: &Searched, center: [f64; 3], step: f64) -> [[f6
 ///
 /// [`CorrelativeError::InvalidParams`] for a window that is negative or not
 /// finite, a step that is not finite and positive, or a penalty term out of
-/// range; [`CorrelativeError::NonFinite`] for a non-finite scan point or
+/// range, or a `beam_count` below the number of scan points;
+/// [`CorrelativeError::NonFinite`] for a non-finite scan point or
 /// guess; [`CorrelativeError::OffLattice`] if the guess is not on a cell
 /// centre (see [`LikelihoodGrid2d::snap`]).
 ///
@@ -937,11 +938,9 @@ mod tests {
         assert!(LikelihoodGrid2d::new(&[], 0.01, 0.03, [0.0; 2]).is_ok());
     }
 
-    /// Offsets inside the window come back within a cell and a fine angle
-    /// step, from a guess that is off by up to 12 cm and 15°.
-    /// `beam_count` divides every response by the full beam count: twice
-    /// the points halves the response and the best pose stays; fewer beams
-    /// than points is an error.
+    /// `beam_count` counts the misses Karto counts: a scan with `beam_count`
+    /// twice its length matches exactly like the scan padded with as many
+    /// beams that hit nothing. Fewer beams than points is an error.
     #[test]
     fn beam_count_scales_the_response() {
         let map = room();
@@ -958,6 +957,17 @@ mod tests {
         assert_eq!(same.response.to_bits(), base.response.to_bits());
         assert_eq!(same.covariance, base.covariance);
         let half = correlative_match(&grid, &scan, &guess, &p(2 * scan.len())).unwrap();
+        // Out-of-range beams: far off the grid at every candidate.
+        let padded: Vec<[f64; 2]> = scan
+            .iter()
+            .copied()
+            .chain(std::iter::repeat_n([1e4, 0.0], scan.len()))
+            .collect();
+        let misses =
+            correlative_match(&grid, &padded, &guess, &CorrelativeParams::default()).unwrap();
+        assert_eq!(half.response.to_bits(), misses.response.to_bits());
+        assert_eq!(half.covariance, misses.covariance);
+        assert_eq!(half.pose.t, misses.pose.t);
         assert!((half.response - base.response / 2.0).abs() < 1e-12);
         assert!((half.pose.t - base.pose.t).length() < 1e-9);
         assert!((yaw(&half.pose) - yaw(&base.pose)).abs() < 1e-9);
@@ -970,6 +980,8 @@ mod tests {
         );
     }
 
+    /// Offsets inside the window come back within a cell and a fine angle
+    /// step, from a guess that is off by up to 12 cm and 15°.
     #[test]
     fn recovers_known_offsets() {
         let map = room();

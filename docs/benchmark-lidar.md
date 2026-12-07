@@ -110,13 +110,6 @@ translation gain.
 
 ### Differences
 
-* **Response normalisation.** open_karto divides a match's response by
-  every beam, including out-of-range ones. Ours divides by the kept points,
-  and rescales the response for Karto's near-chain admission test.
-  * The search and the tie choice agree.
-  * Karto's covariance band (best − 0.1) can admit a different set of
-    candidates on logs with many max-range returns.
-  * Tracked in #1658.
 * **Out-of-grid points.** open_karto indexes the correlation grid with a
   flat index, so a point past a row's end wraps into the next row and is
   scored. Ours treats it as off the grid. With that wrap emulated, a replay
