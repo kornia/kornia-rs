@@ -42,12 +42,15 @@ struct Args {
     #[argh(option, default = "0")]
     frames: usize,
     /// add each frame to the map while the next frame is deskewed and
-    /// voxelized (same poses; per-scan time then excludes the map update)
+    /// voxelized (same poses; the update is timed as
+    /// map_update_background_ms_median, any wait for it as voxelize)
     #[argh(switch)]
     overlap: bool,
 }
 
-fn read_scan(path: &Path) -> Result<Scan, Box<dyn Error>> {
+type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+fn read_scan(path: &Path) -> Res<Scan> {
     let bytes = std::fs::read(path)?;
     if bytes.len() % 32 != 0 {
         return Err(format!(
@@ -74,7 +77,7 @@ fn add_frame(
     points: &[[f64; 3]],
     pose: &SE3F64,
     max_range: f64,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> Res<()> {
     let m = pose.r.matrix().to_cols_array();
     let rot = [[m[0], m[3], m[6]], [m[1], m[4], m[7]], [m[2], m[5], m[8]]];
     let mut moved = vec![[0.0; 3]; points.len()];
@@ -89,7 +92,7 @@ fn median(mut v: Vec<f64>) -> f64 {
     v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Res<()> {
     let a: Args = argh::from_env();
     std::fs::create_dir_all(&a.out)?;
     let mut files: Vec<PathBuf> = std::fs::read_dir(&a.scans)?
@@ -117,7 +120,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let scan = read_scan(f)?;
         let t0 = Instant::now();
         let (mut t1, mut down, mut source) = (t0, Vec::new(), Vec::new());
-        let mut prepare = || -> Result<(), Box<dyn Error + Send + Sync>> {
+        let mut prepare = || -> Res<()> {
             // Deskew to the sweep end with the last frame's motion, range-crop.
             let (ta, tb) = scan.time_span().unwrap_or((0.0, 1.0));
             let frame =
@@ -141,8 +144,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 r
             }),
             None => prepare(),
-        }
-        .map_err(|e| e.to_string())?;
+        }?;
         let t2 = Instant::now();
         let sigma = threshold.threshold();
         let guess = last_pose * last_delta;
@@ -152,7 +154,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if a.overlap {
             pending = Some((down, res.pose));
         } else {
-            add_frame(&mut map, &down, &res.pose, a.max_range).map_err(|e| e.to_string())?;
+            add_frame(&mut map, &down, &res.pose, a.max_range)?;
         }
         let t4 = Instant::now();
         last_delta = last_pose.inverse() * res.pose;
@@ -169,7 +171,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     if let Some((points, pose)) = pending.take() {
-        add_frame(&mut map, &points, &pose, a.max_range).map_err(|e| e.to_string())?;
+        add_frame(&mut map, &points, &pose, a.max_range)?;
     }
 
     let mut pf = std::fs::File::create(a.out.join("poses.txt"))?;
@@ -188,7 +190,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let col = |k: usize| stages.iter().map(|s| s[k]).collect::<Vec<_>>();
     let total: Vec<f64> = stages.iter().map(|s| s[..4].iter().sum()).collect();
-    let summary = serde_json::json!({
+    let mut summary = serde_json::json!({
         "frames": poses.len(),
         "ms_median": median(total.clone()),
         "ms_mean": total.iter().sum::<f64>() / total.len().max(1) as f64,
@@ -200,9 +202,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             "align": median(col(2)),
             "map_update": median(col(3)),
         },
-        "overlap": a.overlap,
-        "map_update_background_ms_median": median(background_ms),
     });
+    if a.overlap {
+        summary["map_update_background_ms_median"] = median(background_ms).into();
+    }
     std::fs::write(
         a.out.join("summary.json"),
         serde_json::to_string_pretty(&summary)?,

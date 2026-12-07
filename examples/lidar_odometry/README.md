@@ -31,5 +31,9 @@ np.save(out / "gt_poses.npy", np.asarray(ds.gt_poses))
 cargo run --release -p lidar_odometry -- --scans /path/to/xyzt --out /tmp/odom
 ```
 
+`--overlap` adds each frame to the map on a helper thread while the next frame
+is deskewed and voxelized: same poses, lower time per scan. Those timings are
+not comparable with the serial KISS-ICP numbers in `docs/benchmark-lidar.md`.
+
 Score `poses.txt` against `gt_poses.npy` with `kiss_icp.metrics`
 (`sequence_error`, `absolute_trajectory_error`).
