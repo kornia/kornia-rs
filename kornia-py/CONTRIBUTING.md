@@ -27,6 +27,12 @@
     pixi run py-build
     ```
 
+    To include optional GStreamer video decoding (`kornia_rs.io.VideoReader`, source builds only — excluded from prebuilt PyPI wheels), build with the `gstreamer` feature enabled inside the pixi environment (or with the `libgstreamer*` packages above installed):
+    ```sh
+    pixi run maturin develop --uv -m kornia-py/Cargo.toml --features gstreamer
+    ```
+    (Add `--extras dev` if test dependencies like `numpy`/`torch`/`pytest` are not yet installed.)
+
     Note:
     - When building the kornia-py package, it will automatically build its backend, which is the kornia Rust package itself.
 
