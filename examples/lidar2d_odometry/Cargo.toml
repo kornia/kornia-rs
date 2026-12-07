@@ -17,10 +17,11 @@ publish = false
 argh = { workspace = true }
 kornia-3d = { workspace = true }
 kornia-algebra = { workspace = true }
+rayon = { workspace = true, optional = true }
 
 [features]
 default = ["rayon"]
 # Parallel kornia-3d paths and side-by-side near-chain matches (std threads,
 # so RAYON_NUM_THREADS does not cap them); --no-default-features matches the
 # chains one by one.
-rayon = ["kornia-3d/rayon"]
+rayon = ["kornia-3d/rayon", "dep:rayon"]

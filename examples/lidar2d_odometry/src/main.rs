@@ -138,7 +138,7 @@ fn to_world(pose: &SE3F64, pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
 fn score(
     relations: &std::path::Path,
     poses: &[(f64, [f64; 3])],
-) -> Result<(f64, f64, usize), Box<dyn Error>> {
+) -> Result<(f64, f64, usize), Box<dyn Error + Send + Sync>> {
     let find = |t: f64| {
         let i = poses.partition_point(|p| p.0 < t);
         [i.wrapping_sub(1), i]
@@ -437,8 +437,26 @@ fn inv3(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     std::array::from_fn(|i| std::array::from_fn(|j| c(j, i) / det))
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+/// Runs `f` on a worker of rayon's global pool, so kornia-3d's parallel
+/// calls start on a pool thread: with one thread they run inline, and with
+/// more the caller takes part instead of sleeping while the pool works (a
+/// sleeping caller lets the CPU governor lower the clock).
+#[cfg(feature = "rayon")]
+fn run_on_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    rayon::scope(|_| f())
+}
+
+#[cfg(not(feature = "rayon"))]
+fn run_on_pool<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
+fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let a: Args = argh::from_env();
+    run_on_pool(move || run(a))
+}
+
+fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     check_out(&a.out, std::iter::once(&a.log).chain(&a.relations))?;
     let reader = std::io::BufReader::new(std::fs::File::open(&a.log)?);
     let mut frames: Vec<Frame> = Vec::new();
@@ -609,7 +627,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn check_out<'p>(
     out: &Path,
     inputs: impl IntoIterator<Item = &'p PathBuf>,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     if let Ok(out_c) = std::fs::canonicalize(out) {
         for input in inputs {
             if std::fs::canonicalize(input)? == out_c {
@@ -622,7 +640,10 @@ fn check_out<'p>(
 
 /// Writes `timestamp x y yaw` rows to a new, uniquely named file beside
 /// `out`, then renames it over `out`: a failed write keeps the old file.
-fn write_trajectory(out: &Path, traj: &[(f64, [f64; 3])]) -> Result<(), Box<dyn Error>> {
+fn write_trajectory(
+    out: &Path,
+    traj: &[(f64, [f64; 3])],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let name = out.file_name().ok_or("--out has no file name")?;
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(name);
@@ -633,7 +654,7 @@ fn write_trajectory(out: &Path, traj: &[(f64, [f64; 3])]) -> Result<(), Box<dyn 
         .write(true)
         .create_new(true)
         .open(&tmp)?;
-    let written = (|| -> Result<(), Box<dyn Error>> {
+    let written = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut w = std::io::BufWriter::new(file);
         for (ts, p) in traj {
             writeln!(w, "{ts:.6} {:.9} {:.9} {:.9}", p[0], p[1], p[2])?;

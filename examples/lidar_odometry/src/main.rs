@@ -191,16 +191,13 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
     })
 }
 
-/// Runs `f` on a rayon worker, so kornia-3d's parallel calls start on a
-/// pool thread: with one thread they run inline, and with more the caller
-/// takes part instead of sleeping while the pool works (a sleeping caller
-/// lets the CPU governor lower the clock).
+/// Runs `f` on a worker of rayon's global pool, so kornia-3d's parallel
+/// calls start on a pool thread: with one thread they run inline, and with
+/// more the caller takes part instead of sleeping while the pool works (a
+/// sleeping caller lets the CPU governor lower the clock).
 #[cfg(feature = "rayon")]
 fn run_on_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    match rayon::ThreadPoolBuilder::new().build() {
-        Ok(pool) => pool.install(f),
-        Err(_) => f(),
-    }
+    rayon::scope(|_| f())
 }
 
 #[cfg(not(feature = "rayon"))]
