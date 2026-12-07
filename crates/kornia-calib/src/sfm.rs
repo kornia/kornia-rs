@@ -1807,6 +1807,7 @@ fn try_bootstrap_pair(
         random_seed: Some(0),
         confidence: 0.9999,
         refit: true,
+        auto_refit: false,
     };
     let ess = ransac_essential_5pt(
         &x1u,
@@ -1967,6 +1968,7 @@ fn homography_vs_fundamental_ratio(x1: &[Vec2F64], x2: &[Vec2F64], seed: u64) ->
         random_seed: Some(seed),
         confidence: 0.9999,
         refit: true,
+        auto_refit: false,
     };
 
     // Fit the fundamental first: a pair with no usable epipolar model is unmeasurable, and must
