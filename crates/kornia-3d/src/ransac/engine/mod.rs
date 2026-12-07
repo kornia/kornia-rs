@@ -48,6 +48,7 @@
 
 pub(crate) mod draft;
 pub(crate) mod lo;
+pub(crate) mod plan;
 pub(crate) mod prosac;
 mod score;
 mod sprt;
@@ -168,6 +169,29 @@ impl<R: Rng> MinimalSampler<R> for UniformDraw {
     #[inline]
     fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]) {
         crate::ransac::sample_distinct_indices(rng, population, out);
+    }
+}
+
+/// Uniform without-replacement sampler over all observations (`valid_indices`
+/// is `None`), or over the subset of finite / validly-undistorted observations
+/// when some observations cannot form valid minimal samples.
+pub(crate) struct ValidIndexSampler {
+    /// The sampleable observations, or `None` for all of them.
+    pub valid_indices: Option<Vec<usize>>,
+}
+
+impl<R: Rng> MinimalSampler<R> for ValidIndexSampler {
+    #[inline]
+    fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]) {
+        match &self.valid_indices {
+            None => crate::ransac::sample_distinct_indices(rng, population, out),
+            Some(indices) => {
+                crate::ransac::sample_distinct_indices(rng, indices.len(), out);
+                for slot in out.iter_mut() {
+                    *slot = indices[*slot];
+                }
+            }
+        }
     }
 }
 

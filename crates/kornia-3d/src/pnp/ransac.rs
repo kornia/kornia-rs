@@ -13,12 +13,12 @@ use crate::ransac::engine::lo::{
     lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
 };
 use crate::ransac::engine::{
-    self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, NoVerifier,
-    PointResidual, Problem, Schedule, Score, Scorer, SprtVerifier, StageContext, Termination,
-    TerminationReason, Ties, Workspace,
+    self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, NoVerifier, PointResidual,
+    Problem, Schedule, Score, Scorer, SprtVerifier, StageContext, Termination, TerminationReason,
+    Ties, ValidIndexSampler, Workspace,
 };
+use crate::ransac::is_valid_confidence;
 use crate::ransac::sprt::SPRTConfig;
-use crate::ransac::{is_valid_confidence, sample_distinct_indices};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use kornia_imgproc::calibration::{
     distortion::{
@@ -779,28 +779,6 @@ fn sample_all_positive_depths(
         let pc = *r * world[idx] + *t;
         pc.z > 0.0
     })
-}
-
-/// Uniform without-replacement sampler over all observations (`valid_indices`
-/// is `None`), or over the subset of finite / validly-undistorted observations
-/// when some observations cannot form valid minimal samples.
-struct ValidIndexSampler {
-    valid_indices: Option<Vec<usize>>,
-}
-
-impl<R: Rng> MinimalSampler<R> for ValidIndexSampler {
-    #[inline]
-    fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]) {
-        match &self.valid_indices {
-            None => sample_distinct_indices(rng, population, out),
-            Some(indices) => {
-                sample_distinct_indices(rng, indices.len(), out);
-                for slot in out.iter_mut() {
-                    *slot = indices[*slot];
-                }
-            }
-        }
-    }
 }
 
 /// Extension hook allowing [`PnpSchedule`] to feed valid-subset support into

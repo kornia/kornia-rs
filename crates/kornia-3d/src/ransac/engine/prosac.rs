@@ -72,7 +72,6 @@ impl ProsacDraw {
     /// PROSAC over `order` (observation indices, best first) for minimal
     /// samples of `sample_size`, uniform after `max_prosac_draws − 1` draws.
     /// `order` must hold at least `sample_size` entries.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the sampler plan"))]
     pub(crate) fn new(order: Vec<usize>, sample_size: usize, max_prosac_draws: usize) -> Self {
         let growth = prosac_growth(order.len(), sample_size, max_prosac_draws);
         let n = sample_size.min(order.len());

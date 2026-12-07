@@ -211,7 +211,6 @@ impl Scores<'_> {
     }
 
     /// A copy in which lower is better.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the sampler plan"))]
     pub(crate) fn oriented(&self) -> Vec<f64> {
         match self {
             Self::LowerIsBetter(values) => values.to_vec(),
