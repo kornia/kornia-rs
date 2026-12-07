@@ -234,7 +234,7 @@ fn main() -> Res<()> {
             "map_update": median(col(3)),
         },
     });
-    if a.overlap {
+    if !background_ms.is_empty() {
         summary["map_update_background_ms_median"] = median(background_ms).into();
     }
     std::fs::write(
@@ -297,7 +297,7 @@ mod tests {
         }
     }
 
-    /// Same poses, stage rows and final map with and without overlap,
+    /// Same pose and map bits and stage row counts with and without overlap,
     /// including no frame and one frame (only the final flush).
     #[test]
     fn overlap_keeps_poses_and_map() {
