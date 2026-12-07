@@ -461,17 +461,22 @@ fn hash_voxel(layout: &VoxelLayout, p: &[f64; 3]) -> Option<[i32; 3]> {
 pub fn first_per_voxel(points: &[[f64; 3]], voxel_size: f64) -> Result<Vec<[f64; 3]>, VoxelError> {
     let layout = VoxelLayout::new(voxel_size, [0.0; 3])?;
     // The order is that of a linear-probing table of `n` slots filled in
-    // input order. Few voxels: only the taken slots are stored, in a map from
-    // slot to key, so the cost follows the voxels, not `n`. Many: the table
-    // itself.
+    // input order, read in slot order. Few voxels: only the taken slots are
+    // stored, in a map from slot to key, so the cost follows the voxels, not
+    // `n`. Past n / 16 voxels: the table itself.
     let n = (2 * points.len()).next_power_of_two().max(2);
     let log2 = n.trailing_zeros();
     let mask = n - 1;
-    let mut sparse = TakenSlots::default();
-    let mut dense: Vec<u64> = Vec::new();
-    let mut firsts: Vec<(usize, [f64; 3])> = Vec::new();
+    let limit = n / 16;
+    let mut taken = TakenSlots::with_capacity(limit);
+    // Sparse: each voxel's slot and first point index.
+    let mut firsts: Vec<(usize, u32)> = Vec::new();
+    // Dense: key and first point index per slot.
+    let (mut keys, mut first): (Vec<u64>, Vec<u32>) = (Vec::new(), Vec::new());
     let mut last = tc::EMPTY_KEY;
-    for p in points {
+    // Point indices are u32: 2³² points would be 96 GiB.
+    debug_assert!(points.len() <= u32::MAX as usize);
+    for (j, p) in points.iter().enumerate() {
         let Some(v) = hash_voxel(&layout, p) else {
             continue;
         };
@@ -481,47 +486,49 @@ pub fn first_per_voxel(points: &[[f64; 3]], voxel_size: f64) -> Result<Vec<[f64;
             continue;
         }
         last = key;
-        if dense.is_empty() && firsts.len() * 8 >= n {
-            dense = vec![tc::EMPTY_KEY; n];
-            for (slot, key) in sparse.entries.drain(..) {
-                if slot != usize::MAX {
-                    dense[slot] = key;
-                }
-            }
-        }
         let mut i = tc::hash_slot(key, log2);
-        loop {
-            let k = if dense.is_empty() {
-                sparse.key_or_insert(i, key)
-            } else if dense[i] == tc::EMPTY_KEY {
-                dense[i] = key;
-                None
-            } else {
-                Some(dense[i])
-            };
-            match k {
-                None => {
-                    firsts.push((i, *p));
-                    break;
+        if keys.is_empty() {
+            loop {
+                match taken.key_or_insert(i, key) {
+                    None => {
+                        firsts.push((i, j as u32));
+                        break;
+                    }
+                    Some(k) if k == key => break,
+                    Some(_) => i = (i + 1) & mask,
                 }
-                Some(k) if k == key => break,
-                Some(_) => i = (i + 1) & mask,
             }
+            if firsts.len() >= limit {
+                // Switch to the table: the voxels so far keep their slots.
+                keys = vec![tc::EMPTY_KEY; n];
+                first = vec![0; n];
+                for (slot, key) in taken.entries.iter().filter(|e| e.0 != usize::MAX) {
+                    keys[*slot] = *key;
+                }
+                for &(slot, f) in &firsts {
+                    first[slot] = f;
+                }
+            }
+            continue;
+        }
+        while keys[i] != key {
+            if keys[i] == tc::EMPTY_KEY {
+                keys[i] = key;
+                first[i] = j as u32;
+                break;
+            }
+            i = (i + 1) & mask;
         }
     }
-    if dense.is_empty() {
+    if keys.is_empty() {
         firsts.sort_unstable_by_key(|&(i, _)| i);
-        return Ok(firsts.into_iter().map(|(_, p)| p).collect());
+        return Ok(firsts.iter().map(|&(_, f)| points[f as usize]).collect());
     }
-    // Many voxels: place by slot instead of sorting.
-    let mut at = vec![u32::MAX; n];
-    for (j, &(i, _)) in firsts.iter().enumerate() {
-        at[i] = j as u32;
-    }
-    Ok(at
-        .into_iter()
-        .filter(|&j| j != u32::MAX)
-        .map(|j| firsts[j as usize].1)
+    Ok(keys
+        .iter()
+        .zip(&first)
+        .filter(|(k, _)| **k != tc::EMPTY_KEY)
+        .map(|(_, &f)| points[f as usize])
         .collect())
 }
 
@@ -535,6 +542,15 @@ struct TakenSlots {
 }
 
 impl TakenSlots {
+    /// A map for up to `len` entries at load 1/2.
+    fn with_capacity(len: usize) -> Self {
+        let cap = (2 * len).next_power_of_two().max(2);
+        Self {
+            entries: vec![(usize::MAX, 0); cap],
+            len: 0,
+        }
+    }
+
     /// The key at `slot`, or `None` after storing `key` there.
     fn key_or_insert(&mut self, slot: usize, key: u64) -> Option<u64> {
         if 2 * (self.len + 1) > self.entries.len() {
@@ -916,6 +932,37 @@ mod tests {
                 first_per_voxel(&pts, voxel).unwrap(),
                 first_per_voxel_dense(&pts, voxel),
                 "{len} {extent} {voxel}"
+            );
+        }
+    }
+
+    /// Two voxels homed at the last slot, so the second wraps to slot 0,
+    /// with NaN between repeats: sparse mode, and dense mode (after more than
+    /// n / 8 voxels).
+    #[test]
+    fn first_per_voxel_wraps_at_the_table_end() {
+        let len: usize = 256;
+        let n = 2 * len;
+        let log2 = n.trailing_zeros();
+        let key = |x: i32| tc::pack_block_key([x, 0, 0]);
+        let homed: Vec<i32> = (0..100_000)
+            .filter(|&x| tc::hash_slot(key(x), log2) == n - 1)
+            .take(2)
+            .collect();
+        let at = |x: i32| [x as f64 + 0.5, 0.5, 0.5];
+        let (a, b) = (at(homed[0]), at(homed[1]));
+        let nan = [f64::NAN, 0.0, 0.0];
+        let tail = [a, nan, a, b, nan, b, a];
+        for distinct in [0, n / 8 + 1] {
+            let mut pts: Vec<[f64; 3]> = (0..distinct as i32)
+                .map(|y| [0.5, y as f64 + 2.5, 0.5])
+                .collect();
+            pts.extend(tail);
+            pts.resize(len, a);
+            assert_eq!(
+                first_per_voxel(&pts, 1.0).unwrap(),
+                first_per_voxel_dense(&pts, 1.0),
+                "{distinct}"
             );
         }
     }

@@ -322,6 +322,10 @@ fn bench_point_map(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("first_per_voxel", &id), |b| {
             b.iter(|| first_per_voxel(black_box(&pts), black_box(VOXEL_M)).unwrap())
         });
+        // 1 cm voxels: nearly every point its own voxel (the dense path).
+        group.bench_function(BenchmarkId::new("first_per_voxel_unique", &id), |b| {
+            b.iter(|| first_per_voxel(black_box(&pts), black_box(0.01)).unwrap())
+        });
         // Ten Gauss-Newton steps of a 10 % subsample, 2 cm / 0.5° off.
         let scan: Vec<[f64; 3]> = pts.iter().step_by(10).copied().collect();
         let start = SE3F64::exp(
