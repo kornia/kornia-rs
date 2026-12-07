@@ -137,6 +137,8 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
         };
         match pending.take() {
             // The map update reads nothing this frame's preparation writes.
+            // It must not use the rayon pool: a pool worker waits on it, and
+            // with one rayon thread that deadlocks.
             Some((points, pose)) => std::thread::scope(|s| {
                 let update = s.spawn(|| {
                     let t = Instant::now();

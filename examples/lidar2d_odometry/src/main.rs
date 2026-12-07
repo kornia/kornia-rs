@@ -267,7 +267,9 @@ fn match_chains(
     // On the pool, not on std threads: a worker waiting on a std thread
     // that needs the pool deadlocks with one rayon thread.
     #[cfg(feature = "rayon")]
-    let results = {
+    // Collected as Vec<Result>: the first error in chain order, not
+    // whichever a parallel collect into Result would pick.
+    let results: Vec<_> = {
         use rayon::prelude::*;
         grids
             .par_iter_mut()
@@ -276,12 +278,12 @@ fn match_chains(
             .collect()
     };
     #[cfg(not(feature = "rayon"))]
-    let results = grids
+    let results: Vec<_> = grids
         .iter_mut()
         .zip(chains)
         .map(|(g, c)| one(g, c))
         .collect();
-    results
+    results.into_iter().collect()
 }
 
 /// Likelihood grid of the points of scans `ids` that face `guess`, built in
@@ -306,6 +308,8 @@ fn grid_at<'g>(
 }
 
 /// Refills each ICP map with the points of scans `ids`, one thread a map.
+/// The threads must not use the rayon pool: a pool worker waits on them, and
+/// with one rayon thread that deadlocks.
 fn fill_maps(maps: &mut [VoxelPointMap], scans: &[Matched], ids: &[usize]) {
     std::thread::scope(|s| {
         for map in maps {
@@ -759,10 +763,18 @@ mod tests {
         }
     }
 
-    /// Side-by-side chain matches equal one-by-one matches, bit for bit, and
-    /// come back in chain order.
-    #[test]
-    fn chains_match_as_one_by_one() {
+    type ChainFixture = (
+        Args,
+        Vec<Matched>,
+        Vec<Vec<usize>>,
+        Frame,
+        SE3F64,
+        CorrelativeParams,
+    );
+
+    /// Three chains of three scans each in the test room, a frame near them
+    /// and its guess.
+    fn chain_fixture() -> ChainFixture {
         let a = Args::from_args(&["lidar2d_odometry"], &["--log", "l", "--out", "o"]).unwrap();
         let scans: Vec<Matched> = (0..9)
             .map(|k| {
@@ -773,7 +785,54 @@ mod tests {
         let chains = vec![vec![0, 1, 2], vec![3, 4, 5], vec![6, 7, 8]];
         let f = room_frame(1.0, 0.4, 0.3);
         let guess = se2([1.03, 0.37, 0.31]);
-        let params = CorrelativeParams::default();
+        (a, scans, chains, f, guess, CorrelativeParams::default())
+    }
+
+    /// With one rayon thread and the caller on that thread, as `main` runs,
+    /// the chains still finish (std threads waiting on the pool deadlocked
+    /// here). The global pool is per process, so the check runs in a child
+    /// process, killed if it hangs.
+    #[test]
+    fn chains_finish_on_one_thread() {
+        const CHILD: &str = "LIDAR2D_ONE_THREAD_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            #[cfg(feature = "rayon")]
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build_global()
+                .unwrap();
+            let (a, scans, chains, f, guess, params) = chain_fixture();
+            let mut grids = Vec::new();
+            let got =
+                run_on_pool(|| match_chains(&mut grids, &scans, &chains, &f, &guess, &params, &a));
+            assert_eq!(got.unwrap().len(), chains.len());
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::chains_finish_on_one_thread"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(60) {
+                child.kill().unwrap();
+                panic!("chains hung on one rayon thread");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(status.success());
+    }
+
+    /// Side-by-side chain matches equal one-by-one matches, bit for bit, and
+    /// come back in chain order.
+    #[test]
+    fn chains_match_as_one_by_one() {
+        let (a, scans, chains, f, guess, params) = chain_fixture();
         let mut grids = Vec::new();
         let got = match_chains(&mut grids, &scans, &chains, &f, &guess, &params, &a).unwrap();
         assert_eq!(got.len(), chains.len());

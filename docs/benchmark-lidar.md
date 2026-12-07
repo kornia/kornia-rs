@@ -151,7 +151,7 @@ hash-table order, KISS-ICP's in its own.
   1-thread time in that sitting is used too, so the column compares like
   with like. With rayon on and `RAYON_NUM_THREADS=1` it was slower
   (53.5 ms) until the example ran its loop on a rayon worker (#1662); it
-  now matches the build without rayon.
+  is now within about 5 % of the build without rayon.
 * Time is the per-scan total of the four stages (deskew, voxelize, align,
   map update), timed the same way on both sides. It excludes reading the
   scan from disk.
