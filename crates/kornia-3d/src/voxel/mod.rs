@@ -55,6 +55,7 @@ pub use downsample::{
     VoxelDownsampler, VoxelView,
 };
 pub use grid::VoxelGrid;
+pub(crate) use point_map::NeighbourIds;
 pub use point_map::{first_per_voxel, VoxelPointMap, MAX_POINTS_PER_VOXEL};
 
 #[cfg(feature = "cuda")]
