@@ -247,7 +247,7 @@ fn match_against(
 
 /// Matches frame `f` against each chain around `guess`, each on its own grid
 /// of `grids`. The chains are independent: with the `rayon` feature they
-/// match on scoped threads, and the results come back in chain order.
+/// match in parallel, and the results come back in chain order.
 fn match_chains(
     grids: &mut Vec<Option<LikelihoodGrid2d>>,
     scans: &[Matched],
@@ -260,31 +260,28 @@ fn match_chains(
     if grids.len() < chains.len() {
         grids.resize_with(chains.len(), || None);
     }
-    let one = |grid: &mut Option<LikelihoodGrid2d>, chain: &[usize]| {
+    let one = |grid: &mut Option<LikelihoodGrid2d>, chain: &Vec<usize>| {
         match_against(grid, scans, chain, f, guess, params, a)
     };
-    let results: Vec<Result<CorrelativeResult, CorrelativeError>> =
-        if cfg!(feature = "rayon") && chains.len() > 1 {
-            std::thread::scope(|s| {
-                let mut slots = grids.iter_mut().zip(chains);
-                let (g0, c0) = slots.next().expect("two chains or more");
-                let rest: Vec<_> = slots.map(|(g, c)| s.spawn(move || one(g, c))).collect();
-                let first = one(g0, c0);
-                std::iter::once(first)
-                    .chain(
-                        rest.into_iter()
-                            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))),
-                    )
-                    .collect()
-            })
-        } else {
-            grids
-                .iter_mut()
-                .zip(chains)
-                .map(|(g, c)| one(g, c))
-                .collect()
-        };
-    results.into_iter().collect()
+    let grids = &mut grids[..chains.len()];
+    // On the pool, not on std threads: a worker waiting on a std thread
+    // that needs the pool deadlocks with one rayon thread.
+    #[cfg(feature = "rayon")]
+    let results = {
+        use rayon::prelude::*;
+        grids
+            .par_iter_mut()
+            .zip(chains)
+            .map(|(g, c)| one(g, c))
+            .collect()
+    };
+    #[cfg(not(feature = "rayon"))]
+    let results = grids
+        .iter_mut()
+        .zip(chains)
+        .map(|(g, c)| one(g, c))
+        .collect();
+    results
 }
 
 /// Likelihood grid of the points of scans `ids` that face `guess`, built in
