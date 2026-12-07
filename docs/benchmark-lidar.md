@@ -23,7 +23,7 @@ and scorers: [`scripts/lidar`](../scripts/lidar).
 | L4T / JetPack | R36.4.3 / 6.2 |
 | Power mode | MAXN_SUPER (nvpmodel 2) |
 | rustc | 1.99.1, release build |
-| Code | kornia-rs `main` at d7a5d160 |
+| Code | kornia-rs `main` at d7a5d160, examples built with their default `rayon` feature (same library code) |
 | References | open_karto 1.2.3 (`-O2`); KISS-ICP 1.3.0 C++ core (CMake `Release`, its bundled Eigen, Sophus, tsl-robin-map and TBB) |
 | Scoring | 2D: Kümmerle et al. 2009 relations; 3D: `kiss_icp.metrics` 1.3.0 |
 
@@ -74,6 +74,8 @@ The example adds two steps on top of Karto's pipeline:
   * Ours includes the skipped scans it matches.
   * Karto's is its time in `Mapper::Process`.
   * Ours runs with rayon on 6 cores; Karto is single-threaded.
+  * Each rep runs ours, then Karto, in a fixed order; the order was not
+    alternated.
 
 ### Results
 
@@ -141,9 +143,9 @@ hash-table order, KISS-ICP's in its own.
 
 ### Protocol
 
-* 3 cycles. In each cycle, in this order: ours on all cores (rayon), KISS-ICP
-  on all cores, ours on 1 thread, KISS-ICP on 1 thread (its thread limit,
-  passed to TBB, set to 1).
+* 3 cycles. In each cycle, in this fixed order (not alternated): ours on all
+  cores (rayon), KISS-ICP on all cores, ours on 1 thread, KISS-ICP on 1
+  thread (its thread limit, passed to TBB, set to 1).
 * The 1-thread column is from an earlier sitting, run the same way, with the
   example built without rayon (`--no-default-features`). KISS-ICP's
   1-thread time in that sitting is used too, so the column compares like

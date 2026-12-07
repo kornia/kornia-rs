@@ -49,7 +49,9 @@ int main(int argc, char** argv) {
     std::ifstream f(dir + name, std::ios::binary | std::ios::ate);
     if (!f) break;
     size_t bytes = f.tellg(); f.seekg(0);
+    if (bytes % 32 != 0) { std::fprintf(stderr, "%s%s: %zu bytes, not x,y,z,t f64 rows\n", dir.c_str(), name, bytes); return 1; }
     std::vector<double> buf(bytes / 8); f.read(reinterpret_cast<char*>(buf.data()), bytes);
+    if (static_cast<size_t>(f.gcount()) != bytes) { std::fprintf(stderr, "%s%s: short read\n", dir.c_str(), name); return 1; }
     std::vector<Eigen::Vector3d> pts(buf.size() / 4); std::vector<double> ts(buf.size() / 4);
     for (size_t k = 0; k < pts.size(); ++k) { pts[k] = {buf[4*k], buf[4*k+1], buf[4*k+2]}; ts[k] = buf[4*k+3]; }
     auto t0 = clk::now();

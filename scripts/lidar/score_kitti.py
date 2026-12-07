@@ -24,7 +24,8 @@ def main():
     p = np.loadtxt(run / "poses.txt").reshape(-1, 3, 4)
     poses = np.tile(np.eye(4), (len(p), 1, 1))
     poses[:, :3, :] = p
-    gt = gt[: len(poses)]
+    if len(poses) != len(gt):
+        sys.exit(f"{run}: {len(poses)} poses for {len(gt)} ground-truth scans: incomplete run")
     drift, rot = sequence_error(gt, poses)
     ate_rot, ate = absolute_trajectory_error(gt, poses)
     stages = ["deskew", "voxelize", "align", "map_update"]

@@ -30,10 +30,10 @@ def find(ts, t):
 
 
 def score(relations, path):
-    """Mean translation and rotation error, and the count of relations matched."""
+    """Mean translation and rotation error, and the indices of the relations matched."""
     ts, poses = load(path)
-    et, er = [], []
-    for r in relations:
+    et, er, used = [], [], []
+    for n, r in enumerate(relations):
         i, j = find(ts, r[0]), find(ts, r[1])
         if i is None or j is None:
             continue
@@ -44,9 +44,10 @@ def score(relations, path):
         et.append(math.hypot(ex - r[2], ey - r[3]))
         d = eyaw - r[7]
         er.append(abs(math.degrees(math.atan2(math.sin(d), math.cos(d)))))
+        used.append(n)
     if not et:
         sys.exit(f"{path}: no relation matches a pose stamp")
-    return statistics.mean(et), statistics.mean(er), len(et)
+    return statistics.mean(et), statistics.mean(er), used
 
 
 def main():
@@ -61,8 +62,8 @@ def main():
     ref = [score(relations, ref_dir / n) for n in names]
     for n, o, r in zip(names, ours, ref):
         if o[2] != r[2]:
-            sys.exit(f"{n}: ours matches {o[2]} relations, ref {r[2]}: not paired")
-    print(f"{len(names)} runs, {ours[0][2]} of {len(relations)} relations matched")
+            sys.exit(f"{n}: ours and ref match different relations: not paired")
+    print(f"{len(names)} runs, {len(ours[0][2])} of {len(relations)} relations matched")
     for k, unit in ((0, "m"), (1, "deg")):
         d = [o[k] - r[k] for o, r in zip(ours, ref)]
         se = statistics.stdev(d) / math.sqrt(len(d))

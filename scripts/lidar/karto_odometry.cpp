@@ -12,6 +12,7 @@
 //     -lpthread -o karto_odometry
 #include <open_karto/Mapper.h>
 #include <algorithm>
+#include <sys/stat.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -62,6 +63,12 @@ int main(int argc, char** argv) {
   karto::Dataset ds;
   ds.Add(laser);
 
+  struct stat si, so;
+  if (stat(argv[1], &si) == 0 && stat(argv[2], &so) == 0 && si.st_dev == so.st_dev &&
+      si.st_ino == so.st_ino) {
+    std::fprintf(stderr, "output %s is the input log\n", argv[2]);
+    return 1;
+  }
   std::ifstream in(argv[1]);
   std::FILE* out = std::fopen(argv[2], "w");
   if (!in || !out) {
