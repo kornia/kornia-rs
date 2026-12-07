@@ -98,9 +98,10 @@ fn unpack(acc: &[f64; ACC]) -> (Mat6F64, Vec6F64) {
 /// `3σ` and `σ` of [`AdaptiveThreshold::threshold`]. Association and
 /// accumulation run in one pass, parallel for scans over 512 points;
 /// nothing per point is stored. The result does not depend on the thread
-/// count. Called from a rayon worker, the alignment holds the pool's threads
-/// for its whole run (they spin between steps), so other rayon jobs on that
-/// pool wait until it returns.
+/// count. Called from a rayon worker of a pool with more than one thread,
+/// a scan over 512 points runs on a team of up to one thread per 256-point
+/// chunk that stays in place between steps (spinning, then yielding), so it
+/// can occupy the pool until the alignment returns.
 ///
 /// `kernel` must be positive: at `0` a zero residual weighs `0 / 0` and the
 /// pose comes back NaN. A degenerate scan (a single plane, a corridor) still
@@ -201,6 +202,7 @@ pub fn align_to_map(
     #[cfg(feature = "rayon")]
     if crate::parallel::current_num_threads() > 1
         && crate::parallel::current_thread_index().is_some()
+        && (params.max_iterations as u64) < team::STOP
     {
         return team::align(scan, &mut caches, &chunk_sums, |sums| {
             gauss_newton(initial, params, sums)
@@ -302,7 +304,7 @@ mod team {
     use std::sync::Mutex;
 
     /// Ticket step that tells workers to leave.
-    const STOP: u64 = u32::MAX as u64;
+    pub(super) const STOP: u64 = u32::MAX as u64;
 
     /// Spins before a waiting thread starts yielding.
     const SPINS: u32 = 20_000;
@@ -318,8 +320,8 @@ mod team {
     }
 
     fn wait(spins: &mut u32) {
-        *spins += 1;
         if *spins < SPINS {
+            *spins += 1;
             std::hint::spin_loop();
         } else {
             std::thread::yield_now();
@@ -573,31 +575,44 @@ mod tests {
     }
 
     /// A worker that panics makes the alignment panic instead of hang, and
-    /// the team leaves the pool.
+    /// the team leaves the pool. The caller is slowed so the workers claim
+    /// chunks; only the workers panic.
     #[cfg(feature = "rayon")]
     #[test]
     fn team_worker_panic_propagates() {
-        let scan: Vec<[f64; 3]> = (0..10 * CHUNK).map(|i| [i as f64, 0.0, 0.0]).collect();
-        let mut caches = vec![NeighbourIds::EMPTY; scan.len()];
-        let bad = (3 * CHUNK) as f64;
-        let sums = |c: &[[f64; 3]], _: &mut [NeighbourIds], _: &Mat3F64, _: Vec3F64| {
-            assert!(c[0][0] != bad, "chunk 3 fails");
-            [0.0; ACC]
-        };
-        let pool = crate::parallel::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
-        let r = pool.install(|| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::team::align(&scan, &mut caches, &sums, |s| {
-                    s(&Mat3F64::IDENTITY, Vec3F64::ZERO)
-                })
-            }))
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = crate::parallel::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap();
+            let r = pool.install(|| {
+                let caller = std::thread::current().id();
+                let scan: Vec<[f64; 3]> = (0..10 * CHUNK).map(|i| [i as f64, 0.0, 0.0]).collect();
+                let mut caches = vec![NeighbourIds::EMPTY; scan.len()];
+                let sums = |_: &[[f64; 3]], _: &mut [NeighbourIds], _: &Mat3F64, _: Vec3F64| {
+                    if std::thread::current().id() == caller {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    } else {
+                        panic!("a worker's chunk fails");
+                    }
+                    [0.0; ACC]
+                };
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    super::team::align(&scan, &mut caches, &sums, |s| {
+                        s(&Mat3F64::IDENTITY, Vec3F64::ZERO)
+                    })
+                }))
+                .is_err()
+            });
+            // The pool is free again.
+            let free = pool.install(|| 1 + 1) == 2;
+            tx.send(r && free).unwrap();
         });
-        assert!(r.is_err());
-        // The pool is free again.
-        assert_eq!(pool.install(|| 1 + 1), 2);
+        let ok = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the team hung after a worker panic");
+        assert!(ok);
     }
 
     /// Scans on either side of the serial threshold give the same bits on

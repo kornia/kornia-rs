@@ -345,8 +345,14 @@ fn bench_point_map(c: &mut Criterion) {
                 )
             })
         });
-        // The same from a pool worker, as an odometry loop runs it.
-        let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+        // The same from a pool worker, as an odometry loop runs it (the team
+        // path needs two threads or more).
+        #[cfg(feature = "rayon")]
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads().max(2))
+            .build()
+            .unwrap();
+        #[cfg(feature = "rayon")]
         group.bench_function(BenchmarkId::new("align_to_map_10it_in_pool", &id), |b| {
             b.iter(|| {
                 pool.install(|| {
