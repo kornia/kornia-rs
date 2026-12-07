@@ -43,6 +43,32 @@ const SHIFTS: [[i32; 3]; 27] = {
 pub(crate) struct NeighbourIds {
     centre: [i32; 3],
     ids: [u32; 27],
+    /// Last full search from this voxel: the query, the flat index of its
+    /// nearest point ([`NO_NN`] if none), that distance, and a lower bound of
+    /// the distance to every other candidate.
+    last: [f64; 3],
+    nn: u32,
+    d1: f64,
+    rest: f64,
+}
+
+/// [`NeighbourIds::nn`] when the last search found no point.
+const NO_NN: u32 = u32::MAX;
+
+/// Relative slack of the nearest-point reuse test in
+/// [`VoxelPointMap::closest_within_cached`]: far above the rounding of a few
+/// square roots, far below any gap that matters.
+const REUSE_SLACK: f64 = 1e-9;
+
+/// A [`VoxelPointMap::closest_within`] search result.
+struct Nearest {
+    /// Nearest point and squared distance.
+    best: Option<([f64; 3], f64)>,
+    /// Flat index of `best` in the slabs.
+    at: usize,
+    /// Lower bound of the squared distance to every other point of the 27
+    /// voxels (only with `REST`).
+    rest: f64,
 }
 
 /// A [`NeighbourIds`] slot not looked up yet.
@@ -55,6 +81,10 @@ impl NeighbourIds {
     pub(crate) const EMPTY: Self = Self {
         centre: [i32::MIN; 3],
         ids: [UNKNOWN; 27],
+        last: [0.0; 3],
+        nn: NO_NN,
+        d1: 0.0,
+        rest: 0.0,
     };
 }
 
@@ -338,9 +368,11 @@ impl VoxelPointMap {
     /// skipped, so a small `max_distance` makes the query cheaper.
     #[inline]
     pub fn closest_within(&self, query: &[f64; 3], max_distance: f64) -> Option<([f64; 3], f64)> {
-        self.closest_with(query, max_distance, |_, c, d| {
-            tc::neighbour_key(c, d).and_then(|key| self.find(key))
+        let c = self.voxel_of(query)?;
+        self.closest_with::<false>(query, c, max_distance, |i| {
+            tc::neighbour_key(c, SHIFTS[i]).and_then(|key| self.find(key))
         })
+        .best
     }
 
     /// [`Self::closest_within`], reusing the neighbour slab ids `cache` holds
@@ -354,35 +386,59 @@ impl VoxelPointMap {
         max_distance: f64,
         cache: &mut NeighbourIds,
     ) -> Option<([f64; 3], f64)> {
-        self.closest_with(query, max_distance, |i, c, d| {
-            if cache.centre != c {
-                *cache = NeighbourIds {
-                    centre: c,
-                    ids: [UNKNOWN; 27],
-                };
+        let c = self.voxel_of(query)?;
+        if cache.centre != c {
+            *cache = NeighbourIds {
+                centre: c,
+                ..NeighbourIds::EMPTY
+            };
+        } else if cache.nn != NO_NN {
+            // Moved by delta: the old nearest is within d1 + delta, every
+            // other candidate at least rest - delta away. A strict gap, with
+            // slack for rounding, leaves the old nearest the answer.
+            let delta = dist2(query, &cache.last).sqrt();
+            if cache.d1 + delta < (cache.rest - delta) * (1.0 - REUSE_SLACK) {
+                let q = self.points[cache.nn as usize];
+                let d2 = dist2(query, &q);
+                if d2 < max_distance * max_distance {
+                    return Some((q, d2));
+                }
             }
-            if cache.ids[i] == UNKNOWN {
-                cache.ids[i] = tc::neighbour_key(c, d)
+        }
+        let ids = &mut cache.ids;
+        let found = self.closest_with::<true>(query, c, max_distance, |i| {
+            if ids[i] == UNKNOWN {
+                ids[i] = tc::neighbour_key(c, SHIFTS[i])
                     .and_then(|key| self.find(key))
                     .map_or(ABSENT, |id| id as u32);
             }
-            (cache.ids[i] != ABSENT).then_some(cache.ids[i] as usize)
-        })
+            (ids[i] != ABSENT).then_some(ids[i] as usize)
+        });
+        cache.nn = NO_NN;
+        if let Some((_, d2)) = found.best {
+            cache.last = *query;
+            cache.nn = found.at as u32;
+            cache.d1 = d2.sqrt();
+            cache.rest = found.rest.sqrt();
+        }
+        found.best
     }
 
-    /// `closest_within` with the slab id of neighbour `i` (`c + d`) from
-    /// `slab_id`.
+    /// `closest_within` around voxel `c`, with the slab id of neighbour `i`
+    /// from `slab_id`. With `REST`, also a lower bound of the squared
+    /// distance to every other candidate.
     #[inline(always)]
-    fn closest_with(
+    fn closest_with<const REST: bool>(
         &self,
         query: &[f64; 3],
+        c: [i32; 3],
         max_distance: f64,
-        mut slab_id: impl FnMut(usize, [i32; 3], [i32; 3]) -> Option<usize>,
-    ) -> Option<([f64; 3], f64)> {
-        let c = self.voxel_of(query)?;
+        mut slab_id: impl FnMut(usize) -> Option<usize>,
+    ) -> Nearest {
         let s = self.voxel_size;
         let mut best_d2 = max_distance * max_distance;
         let mut best = None;
+        let (mut at, mut rest) = (0, f64::INFINITY);
         // Query offset from its voxel's min corner, clamped so the bounds
         // below never overestimate (`floor` and `c · s` round separately).
         let slack = PRUNE_SLACK * s;
@@ -402,18 +458,31 @@ impl VoxelPointMap {
                 lb += g * g;
             }
             if lb >= best_d2 {
+                if REST {
+                    rest = rest.min(lb);
+                }
                 continue;
             }
-            let Some(id) = slab_id(i, c, d) else { continue };
-            for q in self.slab(id, self.counts[id]) {
+            let Some(id) = slab_id(i) else { continue };
+            for (j, q) in self.slab(id, self.counts[id]).iter().enumerate() {
                 let d2 = dist2(query, q);
                 if d2 < best_d2 {
+                    if REST && best.is_some() {
+                        rest = rest.min(best_d2);
+                    }
                     best_d2 = d2;
                     best = Some(*q);
+                    at = id * self.max_points + j;
+                } else if REST {
+                    rest = rest.min(d2);
                 }
             }
         }
-        best.map(|q| (q, best_d2))
+        Nearest {
+            best: best.map(|q| (q, best_d2)),
+            at,
+            rest,
+        }
     }
 }
 
@@ -712,6 +781,30 @@ mod tests {
                     map.closest_within(&q, max),
                     "{q:?} {max}"
                 );
+            }
+        }
+    }
+
+    /// A query stepping across the bisector of two points, in steps far
+    /// below their gap, with one cache: the reused nearest point must hand
+    /// over exactly where the plain lookup does.
+    #[test]
+    fn cached_nearest_hands_over_at_the_bisector() {
+        // 100 points a voxel: spacing 0.1, so all three are kept.
+        let mut map = VoxelPointMap::new(1.0, 100).unwrap();
+        map.add_points(&[[0.40, 0.5, 0.5], [0.60, 0.5, 0.5], [0.5, 0.9, 0.5]]);
+        assert_eq!(map.num_points(), 3);
+        for step in [1e-3, 1e-7, 1e-12] {
+            let mut cache = NeighbourIds::EMPTY;
+            let mut x = 0.49;
+            while x < 0.51 {
+                let q = [x, 0.5, 0.5];
+                assert_eq!(
+                    map.closest_within_cached(&q, 1.0, &mut cache),
+                    map.closest_within(&q, 1.0),
+                    "{q:?}"
+                );
+                x += if (x - 0.5).abs() < 1e-6 { step } else { 1e-4 };
             }
         }
     }
