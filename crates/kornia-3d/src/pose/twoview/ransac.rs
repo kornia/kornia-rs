@@ -258,7 +258,8 @@ fn score_sampson_pruned(
 /// - **Minimum support:** the returned model must have `min_inliers`
 ///   inliers, otherwise the call fails. A best model with fewer does not
 ///   tighten the adaptive cap.
-/// - [`RansacParams::auto_refit`] opts into shorter schedules at low draw caps.
+/// - [`RansacParams::auto_refit`] skips dominant-plane recovery through 150
+///   requested draws and uses the shorter schedules described on that field.
 /// - **Default refit (LO-RANSAC):** every minimal model that
 ///   beats all earlier minimal models is locally optimized, from draw
 ///   `min(25, max_iterations)` on (the best model found earlier at that
@@ -368,7 +369,8 @@ pub fn ransac_fundamental_with_rng<R: Rng>(
 /// - **Minimum support:** the returned model must have `min_inliers`
 ///   inliers, otherwise the call fails. A best model with fewer does not
 ///   tighten the adaptive cap.
-/// - [`RansacParams::auto_refit`] opts into shorter schedules at low draw caps.
+/// - [`RansacParams::auto_refit`] skips dominant-plane recovery through 150
+///   requested draws and uses the shorter schedules described on that field.
 /// - **Default refit (LO-RANSAC):** every minimal model that
 ///   beats all earlier minimal models is locally optimized, from draw
 ///   `min(25, max_iterations)` on (the best model found earlier at that
@@ -492,6 +494,7 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
         LoOnNewBest::new(
             InnerRansac::FUNDAMENTAL,
             DegensacRecovery {
+                policy,
                 min_support: params.min_inliers,
             },
             policy.start(early_lo_start(params.max_iterations)),
@@ -649,9 +652,9 @@ impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for S
     }
 }
 
-/// DEGENSAC once after LO-RANSAC, on a winner that passes the
-/// minimum-support gate.
+/// Run dominant-plane recovery after LO only on the full F schedule.
 struct DegensacRecovery {
+    policy: RefitSchedule,
     min_support: usize,
 }
 
@@ -666,12 +669,14 @@ where
         &mut self,
         stage: &mut StageContext<'_, FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, R>,
     ) {
-        if stage.best.model.is_none() || stage.best.score.support < self.min_support {
+        // In the #1684 ablation at 0.5 px, the plane search cost time
+        // without changing any result on 1,200 real pairs.
+        if self.policy != RefitSchedule::Full
+            || stage.best.model.is_none()
+            || stage.best.score.support < self.min_support
+        {
             return;
         }
-        // If the winner sits on a dominant-plane local optimum (Chum'04),
-        // recover the true F via [e']× H. No-op when the scene is non-planar;
-        // the strict-improve gate guarantees we never regress.
         degensac_recover_fundamental(stage);
     }
 }

@@ -172,10 +172,10 @@ pub fn find_homography_py(
 ///         and strictly in `(0, 1)` (RANSAC only; default 0.999999, Rust
 ///         `RansacParams::DEFAULT`).
 ///     auto_refit: With refit enabled, select refinement by max_iterations
-///         (default False). F uses two capped eight-point fits without DEGENSAC through
-///         50 draws, then final-only LO with DEGENSAC through 150. Larger budgets keep
-///         full refinement. Latency can jump at cutoffs.
-///     refit: LO-RANSAC: from draw `min(25, max_iterations)` on, refine
+///         (default False). F uses two capped eight-point fits through 50 draws,
+///         then final-only LO through 150. Both skip DEGENSAC. Larger budgets
+///         keep full refinement. Latency can jump at cutoffs.
+///     refit: In the default full schedule, from draw `min(25, max_iterations)` on, refine
 ///         every new best minimal model with least
 ///         squares on random samples of its inliers followed by annealed
 ///         eight-point refits, then run DEGENSAC dominant-plane recovery once,

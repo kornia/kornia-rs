@@ -180,7 +180,7 @@ fn solver_ransac(
         random_seed: seed,
         confidence,
         refit,
-        auto_refit: false,
+        ..RansacParams::DEFAULT
     })
 }
 

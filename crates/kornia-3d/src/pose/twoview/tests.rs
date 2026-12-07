@@ -2656,6 +2656,42 @@ fn seed_sensitive(random_seed: Option<u64>) -> RansacParams {
     }
 }
 
+/// With 15 inliers, inner LO anneals directly (too few to subsample),
+/// but DEGENSAC can still draw homographies. The injected RNG therefore
+/// detects recovery even when no candidate changes the returned matrix.
+#[test]
+fn only_full_f_refinement_draws_degensac_samples() -> Result<(), TwoViewError> {
+    let sc = ry5_scene_with_outliers();
+    for solve in [
+        ransac_fundamental_with_rng::<ChaCha12Rng>,
+        ransac_fundamental_8point_with_rng::<ChaCha12Rng>,
+    ] {
+        let position = |max_iterations, refit, auto_refit| -> Result<_, TwoViewError> {
+            let mut rng = ChaCha12Rng::seed_from_u64(4);
+            let params = RansacParams {
+                max_iterations,
+                threshold: 10.0,
+                refit,
+                auto_refit,
+                ..RansacParams::DEFAULT
+            };
+            let fit = solve(&sc.x1[..15], &sc.x2[..15], &params, &mut rng)?;
+            assert_eq!(fit.inlier_count, 15);
+            Ok(rng.get_word_pos())
+        };
+        for cap in [50, 51, 150, 151] {
+            let raw = position(cap, false, false)?;
+            let full = position(cap, true, false)?;
+            assert!(full > raw);
+            assert_eq!(
+                position(cap, true, true)?,
+                if cap <= 150 { raw } else { full }
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Each built-in solver's `estimate_with_rng` draws from the injected RNG:
 /// it returns what its `_with_rng` RANSAC returns for that RNG, not what its
 /// own seed gives.
