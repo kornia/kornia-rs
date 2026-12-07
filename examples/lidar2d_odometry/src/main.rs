@@ -769,6 +769,32 @@ mod tests {
         }
     }
 
+    /// A frame with dropped beams is matched against its full beam count,
+    /// as Karto does, not against its returned points.
+    #[test]
+    fn matches_divide_by_every_beam() {
+        let a = Args::from_args(&["lidar2d_odometry"], &["--log", "l", "--out", "o"]).unwrap();
+        let p = [0.4, 0.2, 0.1];
+        let scans = vec![Matched::new(se2(p), &room_frame(p[0], p[1], p[2]))];
+        let mut f = room_frame(0.5, 0.25, 0.12);
+        f.beams = 2 * f.pts.len();
+        let guess = se2([0.53, 0.22, 0.13]);
+        let params = CorrelativeParams::default();
+        let mut grid = None;
+        let got = match_against(&mut grid, &scans, &[0], &f, &guess, &params, &a).unwrap();
+        let grid = grid.unwrap();
+        let full = CorrelativeParams {
+            beam_count: Some(f.beams),
+            ..params
+        };
+        let want = correlative_match(&grid, &f.pts, &guess, &full).unwrap();
+        let kept = correlative_match(&grid, &f.pts, &guess, &params).unwrap();
+        assert_eq!(got.response.to_bits(), want.response.to_bits());
+        assert_eq!(got.covariance, want.covariance);
+        assert!((got.response - kept.response / 2.0).abs() < 1e-12);
+        assert_eq!(beam_params(&params, &f).beam_count, Some(f.beams));
+    }
+
     type ChainFixture = (
         Args,
         Vec<Matched>,
