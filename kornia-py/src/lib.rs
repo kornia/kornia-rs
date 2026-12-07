@@ -39,6 +39,7 @@ mod pointcloud;
 mod pyramid;
 mod pyutils;
 mod resize;
+mod sampling;
 mod segmentation;
 mod sift;
 mod tsdf;
@@ -575,6 +576,12 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let k3d_mod = PyModule::new(py, "k3d")?;
     k3d_mod.add_function(wrap_pyfunction!(icp::icp_vanilla, &k3d_mod)?)?;
     k3d_mod.add_class::<pnp::PnPSolverMethod>()?;
+    k3d_mod.add_class::<sampling::PySampling>()?;
+    k3d_mod.add_class::<sampling::PyRansacStats>()?;
+    k3d_mod.add(
+        "RansacFailureError",
+        py.get_type::<sampling::RansacFailureError>(),
+    )?;
     k3d_mod.add_class::<PyICPConvergenceCriteria>()?;
     k3d_mod.add_class::<PyICPResult>()?;
     k3d_mod.add_class::<twoview::PyTwoViewPose>()?;

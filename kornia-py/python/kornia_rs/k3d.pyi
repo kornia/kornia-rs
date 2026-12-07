@@ -17,7 +17,7 @@ Each polished model is returned unless it keeps too few inliers.
 ``two_view_estimate`` controls final LM pose refinement via ``refine='lm'``.
 """
 
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Literal, Optional, Sequence, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -57,10 +57,39 @@ def bundle_adjust_affine(
     max_trials: int = 30,
 ) -> AffineBaResult: ...
 
+class Sampling:
+    """How a k3d RANSAC function draws its minimal samples."""
+    @staticmethod
+    def uniform() -> Sampling: ...
+    @staticmethod
+    def prosac(
+        max_prosac_draws: int = 100000, uniform_fraction: float = 0.0
+    ) -> Sampling: ...
+
+class RansacStats:
+    """Statistics of one RANSAC run (draft diagnostics, ``return_stats=True``)."""
+    @property
+    def num_iterations(self) -> int: ...
+    @property
+    def termination_reason(
+        self,
+    ) -> Literal[
+        "insufficient_samples",
+        "full_support",
+        "confidence_reached",
+        "stagnation",
+        "max_iterations",
+        "sampler_converged",
+    ]: ...
+
+class RansacFailureError(ValueError):
+    """A guided or ``return_stats`` RANSAC call recovered no model."""
+
 class PnPSolverMethod:
     EPnP: PnPSolverMethod
     AP3P: PnPSolverMethod
 
+@overload
 def find_homography(
     pts1: npt.NDArray[np.float64],
     pts2: npt.NDArray[np.float64],
@@ -72,8 +101,30 @@ def find_homography(
     *,
     confidence: float = 0.9999,
     refit: bool = True,
+    sampling: Optional[Sampling] = None,
+    scores: Optional[npt.NDArray[np.float64]] = None,
+    higher_is_better: Optional[bool] = None,
+    return_stats: Literal[False] = False,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
+@overload
+def find_homography(
+    pts1: npt.NDArray[np.float64],
+    pts2: npt.NDArray[np.float64],
+    method: int = 0,
+    ransac_threshold: Optional[float] = None,
+    max_iterations: int = 2000,
+    min_inliers: int = 4,
+    seed: Optional[int] = 0,
+    *,
+    confidence: float = 0.9999,
+    refit: bool = True,
+    sampling: Optional[Sampling] = None,
+    scores: Optional[npt.NDArray[np.float64]] = None,
+    higher_is_better: Optional[bool] = None,
+    return_stats: Literal[True],
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8], RansacStats]: ...
 
+@overload
 def find_fundamental(
     pts1: npt.NDArray[np.float64],
     pts2: npt.NDArray[np.float64],
@@ -86,8 +137,31 @@ def find_fundamental(
     solver: Literal["7point", "8point"] = "7point",
     confidence: float = 0.999999,
     refit: bool = True,
+    sampling: Optional[Sampling] = None,
+    scores: Optional[npt.NDArray[np.float64]] = None,
+    higher_is_better: Optional[bool] = None,
+    return_stats: Literal[False] = False,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
+@overload
+def find_fundamental(
+    pts1: npt.NDArray[np.float64],
+    pts2: npt.NDArray[np.float64],
+    method: int = 8,
+    ransac_threshold: float = 0.5,
+    max_iterations: int = 1000,
+    min_inliers: int = 8,
+    seed: Optional[int] = 0,
+    *,
+    solver: Literal["7point", "8point"] = "7point",
+    confidence: float = 0.999999,
+    refit: bool = True,
+    sampling: Optional[Sampling] = None,
+    scores: Optional[npt.NDArray[np.float64]] = None,
+    higher_is_better: Optional[bool] = None,
+    return_stats: Literal[True],
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8], RansacStats]: ...
 
+@overload
 def find_essential(
     pts1: npt.NDArray[np.float64],
     pts2: npt.NDArray[np.float64],
@@ -100,8 +174,31 @@ def find_essential(
     seed: Optional[int] = 0,
     confidence: float = 0.999999,
     refit: bool = True,
+    sampling: Optional[Sampling] = None,
+    scores: Optional[npt.NDArray[np.float64]] = None,
+    higher_is_better: Optional[bool] = None,
+    return_stats: Literal[False] = False,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
+@overload
+def find_essential(
+    pts1: npt.NDArray[np.float64],
+    pts2: npt.NDArray[np.float64],
+    k1: npt.NDArray[np.float64],
+    k2: Optional[npt.NDArray[np.float64]] = None,
+    *,
+    ransac_threshold: float = 0.75,
+    max_iterations: int = 1000,
+    min_inliers: int = 5,
+    seed: Optional[int] = 0,
+    confidence: float = 0.999999,
+    refit: bool = True,
+    sampling: Optional[Sampling] = None,
+    scores: Optional[npt.NDArray[np.float64]] = None,
+    higher_is_better: Optional[bool] = None,
+    return_stats: Literal[True],
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8], RansacStats]: ...
 
+@overload
 def find_essential_normalized(
     pts1: npt.NDArray[np.float64],
     pts2: npt.NDArray[np.float64],
@@ -112,8 +209,29 @@ def find_essential_normalized(
     seed: Optional[int] = 0,
     confidence: float = 0.999999,
     refit: bool = True,
+    sampling: Optional[Sampling] = None,
+    scores: Optional[npt.NDArray[np.float64]] = None,
+    higher_is_better: Optional[bool] = None,
+    return_stats: Literal[False] = False,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8]]: ...
+@overload
+def find_essential_normalized(
+    pts1: npt.NDArray[np.float64],
+    pts2: npt.NDArray[np.float64],
+    *,
+    ransac_threshold: float = 0.00075,
+    max_iterations: int = 1000,
+    min_inliers: int = 5,
+    seed: Optional[int] = 0,
+    confidence: float = 0.999999,
+    refit: bool = True,
+    sampling: Optional[Sampling] = None,
+    scores: Optional[npt.NDArray[np.float64]] = None,
+    higher_is_better: Optional[bool] = None,
+    return_stats: Literal[True],
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.uint8], RansacStats]: ...
 
+@overload
 def solve_pnp_ransac(
     world: npt.NDArray[np.float64],
     image: npt.NDArray[np.float64],
@@ -129,13 +247,45 @@ def solve_pnp_ransac(
     sprt_delta: float = 0.01,
     *,
     refit: bool = True,
+    sampling: Optional[Sampling] = None,
+    scores: Optional[npt.NDArray[np.float64]] = None,
+    higher_is_better: Optional[bool] = None,
+    return_stats: Literal[False] = False,
 ) -> tuple[
     npt.NDArray[np.float64],
     npt.NDArray[np.float64],
     npt.NDArray[np.uint8],
     int,
 ]: ...
+@overload
+def solve_pnp_ransac(
+    world: npt.NDArray[np.float64],
+    image: npt.NDArray[np.float64],
+    k: npt.NDArray[np.float64],
+    method: PnPSolverMethod = ...,
+    threshold: float = 4.0,
+    max_iterations: int = 1000,
+    confidence: float = 0.9999,
+    lo_every: int = 0,
+    seed: Optional[int] = 0,
+    use_sprt: bool = False,
+    sprt_epsilon: float = 0.5,
+    sprt_delta: float = 0.01,
+    *,
+    refit: bool = True,
+    sampling: Optional[Sampling] = None,
+    scores: Optional[npt.NDArray[np.float64]] = None,
+    higher_is_better: Optional[bool] = None,
+    return_stats: Literal[True],
+) -> tuple[
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.uint8],
+    int,
+    RansacStats,
+]: ...
 
+@overload
 def solve_pnp_ransac_normalized(
     world: npt.NDArray[np.float64],
     normalized_image: npt.NDArray[np.float64],
@@ -150,11 +300,41 @@ def solve_pnp_ransac_normalized(
     sprt_delta: float = 0.01,
     *,
     refit: bool = True,
+    sampling: Optional[Sampling] = None,
+    scores: Optional[npt.NDArray[np.float64]] = None,
+    higher_is_better: Optional[bool] = None,
+    return_stats: Literal[False] = False,
 ) -> tuple[
     npt.NDArray[np.float64],
     npt.NDArray[np.float64],
     npt.NDArray[np.uint8],
     int,
+]: ...
+@overload
+def solve_pnp_ransac_normalized(
+    world: npt.NDArray[np.float64],
+    normalized_image: npt.NDArray[np.float64],
+    method: PnPSolverMethod = ...,
+    threshold: float = 0.01,
+    max_iterations: int = 1000,
+    confidence: float = 0.9999,
+    lo_every: int = 0,
+    seed: Optional[int] = 0,
+    use_sprt: bool = False,
+    sprt_epsilon: float = 0.5,
+    sprt_delta: float = 0.01,
+    *,
+    refit: bool = True,
+    sampling: Optional[Sampling] = None,
+    scores: Optional[npt.NDArray[np.float64]] = None,
+    higher_is_better: Optional[bool] = None,
+    return_stats: Literal[True],
+) -> tuple[
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float64],
+    npt.NDArray[np.uint8],
+    int,
+    RansacStats,
 ]: ...
 
 class TsdfVolume:
