@@ -285,9 +285,9 @@ impl VoxelPointMap {
                 }
                 None => {
                     let id = self.voxel_keys.len();
-                    // Ids are u32 in the table; 2³² voxels would need
-                    // terabytes of slabs first.
-                    debug_assert!(id < u32::MAX as usize);
+                    // Ids are u32 below the cache sentinels; 2³² voxels
+                    // would need terabytes of slabs first.
+                    debug_assert!(id < ABSENT as usize);
                     self.voxel_keys.push(key);
                     self.counts.push(1);
                     self.anchors.push(*p);
@@ -684,12 +684,10 @@ mod tests {
         }
     }
 
-    /// Grid-quantised points and queries on voxel faces (where `floor` and
-    /// the pruning bounds round), compared point and distance.
+    /// Queries that drift through voxels, one cache reused throughout as
+    /// one scan point across ICP steps, match the plain lookups.
     #[test]
     fn cached_neighbours_match_plain_lookups() {
-        // Queries that drift through voxels, one cache reused throughout,
-        // as one scan point across ICP steps.
         let mut s = 5u64;
         let mut rnd = || {
             s = s
@@ -718,6 +716,8 @@ mod tests {
         }
     }
 
+    /// Grid-quantised points and queries on voxel faces (where `floor` and
+    /// the pruning bounds round), compared point and distance.
     #[test]
     fn closest_within_on_voxel_boundaries() {
         let s = 0.1;
