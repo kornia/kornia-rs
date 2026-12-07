@@ -4,7 +4,6 @@
 //! type and hands it to a [`RunWith`], so every sampler gets its own
 //! monomorphized loop and uniform sampling runs exactly the code it ran
 //! before guided sampling existed.
-#![expect(dead_code, reason = "the presets use the plan from the next commit on")]
 
 use super::prosac::ProsacDraw;
 use super::MinimalSampler;

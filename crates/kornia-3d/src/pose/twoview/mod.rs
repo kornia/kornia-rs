@@ -97,10 +97,12 @@ mod tests;
 use crate::ransac::residuals::{coeffs, sampson, transfer, Soa};
 use crate::ransac::TerminationReason;
 pub use ransac::{
-    ransac_essential_5pt, ransac_essential_5pt_normalized,
-    ransac_essential_5pt_normalized_with_rng, ransac_essential_5pt_with_rng, ransac_fundamental,
-    ransac_fundamental_8point, ransac_fundamental_8point_with_rng, ransac_fundamental_with_rng,
-    ransac_homography, ransac_homography_with_rng,
+    ransac_essential_5pt, ransac_essential_5pt_guided, ransac_essential_5pt_normalized,
+    ransac_essential_5pt_normalized_guided, ransac_essential_5pt_normalized_with_rng,
+    ransac_essential_5pt_with_rng, ransac_fundamental, ransac_fundamental_8point,
+    ransac_fundamental_8point_guided, ransac_fundamental_8point_with_rng,
+    ransac_fundamental_guided, ransac_fundamental_with_rng, ransac_homography,
+    ransac_homography_guided, ransac_homography_with_rng,
 };
 
 /// Errors returned by two-view estimation utilities.
@@ -116,6 +118,10 @@ pub enum TwoViewError {
     /// RANSAC failed to find a valid model.
     #[error("RANSAC failed to find a valid model")]
     RansacFailure,
+    /// The guided-sampling options are invalid (see
+    /// [`crate::ransac::sampling`]).
+    #[error(transparent)]
+    Guidance(#[from] crate::ransac::GuidanceError),
     /// Requested RANSAC confidence is outside the open unit interval.
     #[error(
         "RANSAC confidence must be finite and strictly between zero and one, got {confidence}"
