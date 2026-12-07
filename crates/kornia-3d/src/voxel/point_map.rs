@@ -534,14 +534,59 @@ fn hash_voxel(layout: &VoxelLayout, p: &[f64; 3]) -> Option<[i32; 3]> {
 ///
 /// [`VoxelError::InvalidVoxelSize`] if `voxel_size` is not finite and positive.
 pub fn first_per_voxel(points: &[[f64; 3]], voxel_size: f64) -> Result<Vec<[f64; 3]>, VoxelError> {
+    let mut out = Vec::new();
+    first_per_voxel_into(
+        points,
+        voxel_size,
+        &mut FirstPerVoxelWorkspace::default(),
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Buffers [`first_per_voxel_into`] reuses across calls.
+#[derive(Debug, Default, Clone)]
+pub struct FirstPerVoxelWorkspace {
+    keys: Vec<u64>,
+    first: Vec<usize>,
+}
+
+/// [`first_per_voxel`] into `out` (cleared first), reusing `ws`'s tables:
+/// the same points in the same order, without per-call allocations once the
+/// buffers have grown. For a loop that downsamples a scan per frame.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::voxel::{first_per_voxel, first_per_voxel_into, FirstPerVoxelWorkspace};
+///
+/// let (mut ws, mut out) = (FirstPerVoxelWorkspace::default(), Vec::new());
+/// for pts in [[[0.1, 0.1, 0.1], [0.2, 0.2, 0.2]], [[5.0, 0.0, 0.0], [0.3, 0.0, 0.0]]] {
+///     first_per_voxel_into(&pts, 1.0, &mut ws, &mut out)?;
+///     assert_eq!(out, first_per_voxel(&pts, 1.0)?);
+/// }
+/// # Ok::<(), kornia_3d::voxel::VoxelError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`VoxelError::InvalidVoxelSize`] if `voxel_size` is not finite and positive.
+pub fn first_per_voxel_into(
+    points: &[[f64; 3]],
+    voxel_size: f64,
+    ws: &mut FirstPerVoxelWorkspace,
+    out: &mut Vec<[f64; 3]>,
+) -> Result<(), VoxelError> {
     // Keep in step with `first_slots` (same table, same order); not shared
     // because routing this loop through it measured 3-14 % slower at 100k.
     let layout = VoxelLayout::new(voxel_size, [0.0; 3])?;
     let slots = (2 * points.len()).next_power_of_two().max(2);
     let log2 = slots.trailing_zeros();
     let mask = slots - 1;
-    let mut keys = vec![tc::EMPTY_KEY; slots];
-    let mut first = vec![0usize; slots];
+    ws.keys.clear();
+    ws.keys.resize(slots, tc::EMPTY_KEY);
+    ws.first.resize(slots, 0);
+    let (keys, first) = (&mut ws.keys[..], &mut ws.first[..slots]);
     for (n, p) in points.iter().enumerate() {
         let Some(v) = hash_voxel(&layout, p) else {
             continue;
@@ -557,12 +602,14 @@ pub fn first_per_voxel(points: &[[f64; 3]], voxel_size: f64) -> Result<Vec<[f64;
             i = (i + 1) & mask;
         }
     }
-    Ok(keys
-        .iter()
-        .zip(&first)
-        .filter(|(k, _)| **k != tc::EMPTY_KEY)
-        .map(|(_, &n)| points[n])
-        .collect())
+    out.clear();
+    out.extend(
+        keys.iter()
+            .zip(first.iter())
+            .filter(|(k, _)| **k != tc::EMPTY_KEY)
+            .map(|(_, &n)| points[n]),
+    );
+    Ok(())
 }
 
 /// [`first_per_voxel`]'s table (same probing, same slot order; kept apart
@@ -1006,6 +1053,32 @@ mod tests {
                 "{len}"
             );
         }
+    }
+
+    /// A workspace reused across scans of growing and shrinking sizes gives
+    /// what a fresh one gives, bit for bit, and in the same order; a bad voxel
+    /// size is still an error.
+    #[test]
+    fn first_per_voxel_into_reuses_without_stale_state() {
+        let scan = |n: usize, s: f64| -> Vec<[f64; 3]> {
+            (0..n)
+                .map(|i| {
+                    let t = i as f64 * 0.37 + s;
+                    [t.sin() * 3.0, (t * 1.3).cos() * 3.0, (t * 0.7).sin()]
+                })
+                .collect()
+        };
+        let (mut ws, mut out) = (FirstPerVoxelWorkspace::default(), Vec::new());
+        for (n, s) in [(5000, 0.0), (37, 1.0), (0, 0.0), (9000, 2.0), (1, 3.0)] {
+            let pts = scan(n, s);
+            first_per_voxel_into(&pts, 0.2, &mut ws, &mut out).unwrap();
+            let fresh = first_per_voxel(&pts, 0.2).unwrap();
+            let bits = |v: &[[f64; 3]]| -> Vec<[u64; 3]> {
+                v.iter().map(|p| p.map(f64::to_bits)).collect()
+            };
+            assert_eq!(bits(&out), bits(&fresh), "n {n}");
+        }
+        assert!(first_per_voxel_into(&scan(3, 0.0), 0.0, &mut ws, &mut out).is_err());
     }
 
     #[test]
