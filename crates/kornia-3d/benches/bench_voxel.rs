@@ -345,6 +345,24 @@ fn bench_point_map(c: &mut Criterion) {
                 )
             })
         });
+        // 2D-sized scans: one and two chunks run on the calling thread.
+        if n == SIZES[0] {
+            for m in [180, 361, 768, 1024] {
+                let small = &scan[..m];
+                group.bench_function(BenchmarkId::new("align_to_map_10it_pts", m), |b| {
+                    b.iter(|| {
+                        align_to_map(
+                            black_box(small),
+                            &map,
+                            black_box(&start),
+                            3.0 * VOXEL_M,
+                            VOXEL_M,
+                            &params,
+                        )
+                    })
+                });
+            }
+        }
     }
     group.finish();
 }
