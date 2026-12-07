@@ -23,6 +23,10 @@ pub enum TerminationReason {
     Stagnation,
     /// Reached the configured maximum number of draws.
     MaxIterations,
+    /// The sampler's own stopping rule fired (BANSAC with a
+    /// `stop_threshold`, see [`crate::ransac::BansacParams`]): a heuristic,
+    /// independent of the adaptive bound's confidence.
+    SamplerConverged,
 }
 
 /// Recompute the adaptive iteration cap for distinct sampling without

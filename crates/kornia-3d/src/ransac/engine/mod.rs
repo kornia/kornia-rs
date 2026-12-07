@@ -46,6 +46,7 @@
 //! two-view F/E/H presets, and PnP presets) runs through this engine and
 //! shares [`AdaptiveCap`] and [`TerminationReason`].
 
+pub(crate) mod draft;
 pub(crate) mod lo;
 mod score;
 mod sprt;
@@ -115,10 +116,45 @@ pub(crate) trait PointResidual: Problem {
     fn residual(&self, model: &Self::Model, index: usize) -> f64;
 }
 
-/// Draws minimal samples.
+/// Draws minimal samples, optionally learning from what each draw produced.
 pub(crate) trait MinimalSampler<R> {
+    /// Whether [`run`] reports draws back through [`Self::observe_candidate`]
+    /// and [`Self::end_draw`]. When false the hooks compile away.
+    const OBSERVES: bool = false;
+
     /// Fill `out` with `out.len()` distinct indices in `0..population`.
     fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]);
+
+    /// Whether raw candidates must be scored without a pruning bound, so that
+    /// every candidate's mask reaches [`Self::observe_candidate`]. Read once
+    /// per run, and only when [`Self::OBSERVES`] is set.
+    #[inline]
+    fn needs_exhaustive_scores(&self) -> bool {
+        false
+    }
+
+    /// A raw candidate of the current draw was scored in full: `mask` is its
+    /// inlier mask and `support` its inlier count. `record` is whether it
+    /// beats, under [`Ties::Strict`], the best raw score so far (or the
+    /// incumbent, for schedules that do not track raw bests): the comparison
+    /// [`run`] itself makes, against the stored worst objective before any
+    /// model exists.
+    #[inline]
+    fn observe_candidate(&mut self, _mask: &[bool], _support: usize, _record: bool) {}
+
+    /// The current draw, whose sample passed [`Problem::check_sample`], is
+    /// complete, including its [`Schedule::after_draw`] hook. `best` is the
+    /// incumbent's mask and support, or `None` while no model exists.
+    #[inline]
+    fn end_draw(&mut self, _best: Option<(&[bool], usize)>) {}
+
+    /// Whether the sampler asks [`run`] to stop after the current draw. The
+    /// termination policy wins: [`run`] honours the request only when the
+    /// policy would not stop anyway and [`Termination::allows_sampler_stop`].
+    #[inline]
+    fn converged(&self) -> bool {
+        false
+    }
 }
 
 /// Uniform sampling without replacement from the run's RNG.
@@ -255,6 +291,13 @@ pub(crate) trait Termination {
     #[inline]
     fn reason(&self, _draws: usize) -> TerminationReason {
         TerminationReason::MaxIterations
+    }
+
+    /// Whether a sampler may stop the loop early
+    /// ([`MinimalSampler::converged`]).
+    #[inline]
+    fn allows_sampler_stop(&self) -> bool {
+        true
     }
 }
 
@@ -628,6 +671,13 @@ where
     }
     let mut sample = vec![0usize; problem.sample_size()];
     let mut draws = 0usize;
+    // Without a pruning bound every raw candidate is scored in full, for a
+    // sampler that learns from every draw or for the draft `exhaustive`
+    // control. Scores and masks are exact either way, so results do not
+    // change.
+    let exhaustive =
+        (S::OBSERVES && parts.sampler.needs_exhaustive_scores()) || draft::draft_flags().exhaustive;
+    let mut stopped_by_sampler = false;
     // The best raw score so far, kept apart from the incumbent's only when
     // the schedule asks for it (`TRACKS_RAW_BEST`).
     let mut raw_best = Score {
@@ -661,7 +711,9 @@ where
             if !parts.verifier.verify(problem, model, &cx, ws, rng) {
                 continue;
             }
-            let bound = if Sch::TRACKS_RAW_BEST {
+            let bound = if exhaustive {
+                None
+            } else if Sch::TRACKS_RAW_BEST {
                 any_raw.then_some(&raw_best)
             } else {
                 best.bound()
@@ -669,6 +721,18 @@ where
             let Some(score) = parts.scorer.score_raw(problem, model, bound, ws) else {
                 continue;
             };
+            if S::OBSERVES {
+                // The same strict comparison as below, before `consider`
+                // swaps the mask away.
+                let record = if Sch::TRACKS_RAW_BEST {
+                    score.objective.beats(&raw_best.objective, Ties::Strict)
+                } else {
+                    score.objective.beats(&best.score.objective, Ties::Strict)
+                };
+                parts
+                    .sampler
+                    .observe_candidate(&ws.mask, score.support, record);
+            }
             if Sch::TRACKS_RAW_BEST {
                 // The incumbent is at least as good as every raw best, so a
                 // candidate that loses to the raw best cannot replace it.
@@ -706,11 +770,29 @@ where
         parts
             .termination
             .after_draw(draws, improved, best.score.support);
+        if S::OBSERVES {
+            parts.sampler.end_draw(
+                best.model
+                    .is_some()
+                    .then_some((best.inliers.as_slice(), best.score.support)),
+            );
+            if !parts.termination.done(draws)
+                && parts.termination.allows_sampler_stop()
+                && parts.sampler.converged()
+            {
+                stopped_by_sampler = true;
+                break;
+            }
+        }
     }
 
     // Capture why the sampling loop stopped before post-sampling refinement
     // can touch `termination` via `consider_derived` / `consider_polish`.
-    let reason = parts.termination.reason(draws);
+    let reason = if stopped_by_sampler {
+        TerminationReason::SamplerConverged
+    } else {
+        parts.termination.reason(draws)
+    };
 
     let mut stage = StageContext {
         problem,
@@ -739,7 +821,10 @@ mod tests {
         reject_samples: bool,
         fit_nothing: bool,
         fits: usize,
-        candidate: Option<f64>,
+        /// Offsets of the candidates of one draw from the drawn value; the
+        /// default is the single offset 0.
+        roots: Vec<f64>,
+        candidates: Vec<f64>,
     }
 
     impl Values {
@@ -749,7 +834,8 @@ mod tests {
                 reject_samples: false,
                 fit_nothing: false,
                 fits: 0,
-                candidate: None,
+                roots: vec![0.0],
+                candidates: Vec::new(),
             }
         }
     }
@@ -771,11 +857,16 @@ mod tests {
 
         fn fit_minimal(&mut self, sample: &[usize]) {
             self.fits += 1;
-            self.candidate = (!self.fit_nothing).then(|| self.values[sample[0]]);
+            self.candidates.clear();
+            if !self.fit_nothing {
+                let value = self.values[sample[0]];
+                self.candidates
+                    .extend(self.roots.iter().map(|offset| value + offset));
+            }
         }
 
         fn candidates(&self) -> &[f64] {
-            self.candidate.as_slice()
+            &self.candidates
         }
     }
 
@@ -810,11 +901,17 @@ mod tests {
         new_bests: Vec<(usize, usize)>,
         /// `(draws, improved, best_support)` of every `after_draw`.
         draws_seen: Vec<(usize, bool, usize)>,
+        /// Refuse a sampler's request to stop.
+        veto_sampler_stop: bool,
     }
 
     impl Termination for Budget {
         fn done(&self, draws: usize) -> bool {
             draws >= self.max
+        }
+
+        fn allows_sampler_stop(&self) -> bool {
+            !self.veto_sampler_stop
         }
 
         fn on_new_best(&mut self, support: usize, draws: usize) {
@@ -1572,5 +1669,244 @@ mod tests {
             "{:?}",
             parts.verifier.0
         );
+    }
+
+    /// Uniform draws that record every hook the loop calls.
+    #[derive(Default)]
+    struct Spy {
+        /// `(support, record)` of every observed candidate.
+        observed: Vec<(usize, bool)>,
+        /// Whether each observed mask counted `support` inliers.
+        mask_matches: Vec<bool>,
+        /// The incumbent support passed to every `end_draw`.
+        ends: Vec<Option<usize>>,
+        /// Ask to stop once this many draws have ended.
+        converge_after: Option<usize>,
+        exhaustive: bool,
+    }
+
+    impl<R: Rng> MinimalSampler<R> for Spy {
+        const OBSERVES: bool = true;
+
+        fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]) {
+            UniformDraw.sample(rng, population, out);
+        }
+
+        fn needs_exhaustive_scores(&self) -> bool {
+            self.exhaustive
+        }
+
+        fn observe_candidate(&mut self, mask: &[bool], support: usize, record: bool) {
+            self.observed.push((support, record));
+            self.mask_matches
+                .push(mask.iter().filter(|&&inlier| inlier).count() == support);
+        }
+
+        fn end_draw(&mut self, best: Option<(&[bool], usize)>) {
+            self.ends.push(best.map(|(_, support)| support));
+        }
+
+        fn converged(&self) -> bool {
+            self.converge_after
+                .is_some_and(|after| self.ends.len() >= after)
+        }
+    }
+
+    /// [`Count`], except that it prunes every candidate once a bound exists.
+    struct PruneAlways;
+
+    impl Scorer<Values> for PruneAlways {
+        type Objective = InlierCount;
+
+        fn score_raw(
+            &mut self,
+            problem: &Values,
+            model: &f64,
+            bound: Option<&Score<InlierCount>>,
+            ws: &mut Workspace,
+        ) -> Option<Score<InlierCount>> {
+            if bound.is_some() {
+                return None;
+            }
+            Some(self.score_full(problem, model, ws))
+        }
+
+        fn score_full(
+            &mut self,
+            problem: &Values,
+            model: &f64,
+            ws: &mut Workspace,
+        ) -> Score<InlierCount> {
+            Count.score_full(problem, model, ws)
+        }
+    }
+
+    /// Run `spy` for at most `max` draws and return
+    /// `(draws, reason, spy)`.
+    fn run_spy<Sc, Sch>(
+        problem: &mut Values,
+        scorer: Sc,
+        schedule: Sch,
+        spy: Spy,
+        termination: Budget,
+    ) -> (usize, TerminationReason, Spy)
+    where
+        Sc: Scorer<Values>,
+        Sch: Schedule<Values, Sc, Budget, StdRng>,
+    {
+        let n = problem.num_observations();
+        let mut parts = Components {
+            sampler: spy,
+            verifier: NoVerifier,
+            scorer,
+            schedule,
+            termination,
+        };
+        let mut best = Incumbent::new(vec![false; n]);
+        let mut ws = Workspace::new(vec![false; n]);
+        let (draws, reason) = run(
+            problem,
+            &mut parts,
+            &mut best,
+            &mut ws,
+            &mut StdRng::seed_from_u64(3),
+        );
+        (draws, reason, parts.sampler)
+    }
+
+    fn budget(max: usize) -> Budget {
+        Budget {
+            max,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rejected_samples_are_not_observed() {
+        let mut problem = Values::new(vec![0.0, 0.1, 5.0]);
+        problem.reject_samples = true;
+        let (draws, _, spy) = run_spy(&mut problem, Count, NoSchedule, Spy::default(), budget(10));
+        assert_eq!(draws, 10);
+        assert!(spy.observed.is_empty());
+        assert!(spy.ends.is_empty());
+    }
+
+    #[test]
+    fn every_scored_root_is_observed_once_per_draw() {
+        // Root 0 (the drawn value) explains 3 values or just 5.0; root 1
+        // (value + 5) explains 1 or none, so supports fall within a draw.
+        let mut problem = Values::new(vec![0.0, 0.1, 0.2, 5.0]);
+        problem.roots = vec![0.0, 5.0];
+        let (draws, _, spy) = run_spy(&mut problem, Count, NoSchedule, Spy::default(), budget(12));
+        assert_eq!(spy.observed.len(), 2 * draws);
+        assert!(spy.observed.chunks(2).all(|pair| pair[0].0 > pair[1].0));
+        assert_eq!(spy.ends.len(), draws);
+    }
+
+    #[test]
+    fn record_flag_matches_the_strict_raw_best_comparison() {
+        // Duplicate roots: the second root of a draw always ties the first.
+        let mut problem = Values::new(vec![0.0, 0.1, 0.2, 5.0, 9.0]);
+        problem.roots = vec![0.0, 0.0];
+        let schedule = LoOnNewBest::new(
+            PolishTo {
+                model: 100.0,
+                ..Default::default()
+            },
+            NoSchedule,
+            1,
+        );
+        let (_, _, spy) = run_spy(&mut problem, Count, schedule, Spy::default(), budget(30));
+        let mut raw_best = 0;
+        for &(support, record) in &spy.observed {
+            assert_eq!(record, support > raw_best, "{:?}", spy.observed);
+            raw_best = raw_best.max(support);
+        }
+        assert!(spy.observed.iter().any(|&(_, record)| record));
+        assert!(spy.observed.chunks(2).all(|pair| !pair[1].1));
+    }
+
+    #[test]
+    fn zero_support_candidate_is_not_a_record_without_an_incumbent() {
+        let mut problem = Values::new(vec![0.0, 0.1, 0.2]);
+        problem.roots = vec![100.0];
+        let (draws, _, spy) = run_spy(&mut problem, Count, NoSchedule, Spy::default(), budget(3));
+        assert_eq!(spy.observed, vec![(0, false); draws]);
+        assert_eq!(spy.ends, vec![None; draws]);
+    }
+
+    #[test]
+    fn observed_mask_is_the_candidates_before_the_incumbent_swap() {
+        let mut problem = Values::new(vec![0.0, 0.1, 0.2, 5.0, 5.1]);
+        problem.roots = vec![0.0, 5.0];
+        let (_, _, spy) = run_spy(&mut problem, Count, NoSchedule, Spy::default(), budget(20));
+        assert!(!spy.mask_matches.is_empty());
+        assert!(spy.mask_matches.iter().all(|&matches| matches));
+    }
+
+    #[test]
+    fn pruning_off_scores_every_candidate() {
+        let values = vec![0.0, 0.1, 0.2, 5.0];
+        let mut problem = Values::new(values.clone());
+        problem.roots = vec![0.0, 5.0];
+        let exhaustive = Spy {
+            exhaustive: true,
+            ..Default::default()
+        };
+        let (draws, _, spy) = run_spy(&mut problem, PruneAlways, NoSchedule, exhaustive, budget(8));
+        assert_eq!(spy.observed.len(), 2 * draws);
+
+        // With pruning on, only the first candidate is scored: every root 0
+        // explains at least one value, so it becomes the incumbent at once.
+        let mut problem = Values::new(values);
+        problem.roots = vec![0.0, 5.0];
+        let (_, _, spy) = run_spy(
+            &mut problem,
+            PruneAlways,
+            NoSchedule,
+            Spy::default(),
+            budget(8),
+        );
+        assert_eq!(spy.observed.len(), 1);
+    }
+
+    #[test]
+    fn sampler_stop_reports_sampler_converged() {
+        let spy = Spy {
+            converge_after: Some(3),
+            ..Default::default()
+        };
+        let mut problem = Values::new(vec![0.0, 0.1, 0.2, 5.0]);
+        let (draws, reason, _) = run_spy(&mut problem, Count, NoSchedule, spy, budget(50));
+        assert_eq!(draws, 3);
+        assert_eq!(reason, TerminationReason::SamplerConverged);
+    }
+
+    #[test]
+    fn termination_can_veto_a_sampler_stop() {
+        let spy = Spy {
+            converge_after: Some(3),
+            ..Default::default()
+        };
+        let termination = Budget {
+            veto_sampler_stop: true,
+            ..budget(50)
+        };
+        let mut problem = Values::new(vec![0.0, 0.1, 0.2, 5.0]);
+        let (draws, reason, _) = run_spy(&mut problem, Count, NoSchedule, spy, termination);
+        assert_eq!(draws, 50);
+        assert_eq!(reason, TerminationReason::MaxIterations);
+    }
+
+    #[test]
+    fn cap_wins_a_tie_with_the_sampler_stop() {
+        let spy = Spy {
+            converge_after: Some(5),
+            ..Default::default()
+        };
+        let mut problem = Values::new(vec![0.0, 0.1, 0.2, 5.0]);
+        let (draws, reason, _) = run_spy(&mut problem, Count, NoSchedule, spy, budget(5));
+        assert_eq!(draws, 5);
+        assert_eq!(reason, TerminationReason::MaxIterations);
     }
 }

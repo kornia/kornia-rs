@@ -39,7 +39,10 @@ pub(crate) const LO_START_DRAWS: usize = 50;
 /// `max_draws` draws.
 #[inline]
 pub(crate) fn lo_start(max_draws: usize) -> usize {
-    LO_START_DRAWS.min(max_draws)
+    super::draft::draft_flags()
+        .lo_start
+        .unwrap_or(LO_START_DRAWS)
+        .min(max_draws)
 }
 
 /// What every local optimizer needs from a problem.
