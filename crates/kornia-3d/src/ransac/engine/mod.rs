@@ -48,6 +48,7 @@
 
 pub(crate) mod draft;
 pub(crate) mod lo;
+pub(crate) mod prosac;
 mod score;
 mod sprt;
 mod termination;
