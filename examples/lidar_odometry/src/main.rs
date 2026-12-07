@@ -41,6 +41,10 @@ struct Args {
     /// first N scans only (0 = all)
     #[argh(option, default = "0")]
     frames: usize,
+    /// add each frame to the map while the next frame is deskewed and
+    /// voxelized (same poses; per-scan time then excludes the map update)
+    #[argh(switch)]
+    overlap: bool,
 }
 
 fn read_scan(path: &Path) -> Result<Scan, Box<dyn Error>> {
@@ -61,6 +65,23 @@ fn read_scan(path: &Path) -> Result<Scan, Box<dyn Error>> {
         ts.push(f(3));
     }
     Ok(Scan::new(pts, ts, None)?)
+}
+
+/// Adds a frame's points at `pose` to the map, then drops voxels past
+/// `max_range` from it.
+fn add_frame(
+    map: &mut VoxelPointMap,
+    points: &[[f64; 3]],
+    pose: &SE3F64,
+    max_range: f64,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let m = pose.r.matrix().to_cols_array();
+    let rot = [[m[0], m[3], m[6]], [m[1], m[4], m[7]], [m[2], m[5], m[8]]];
+    let mut moved = vec![[0.0; 3]; points.len()];
+    transform_points3d(points, &rot, &pose.t.to_array(), &mut moved).map_err(|e| e.to_string())?;
+    map.add_points(&moved);
+    map.remove_far(&pose.t.to_array(), max_range);
+    Ok(())
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -88,28 +109,51 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Per frame: deskew, voxelize, align, map update (ms); ICP iterations.
     let mut stages: Vec<[f64; 5]> = Vec::with_capacity(files.len());
 
+    // With --overlap: the last frame's points and pose, not yet in the map,
+    // and the map update times on the helper thread.
+    let mut pending: Option<(Vec<[f64; 3]>, SE3F64)> = None;
+    let mut background_ms = Vec::new();
     for f in &files {
         let scan = read_scan(f)?;
         let t0 = Instant::now();
-        // Deskew to the sweep end with the last frame's motion, range-crop.
-        let (ta, tb) = scan.time_span().unwrap_or((0.0, 1.0));
-        let frame =
-            scan.deskew_constant_velocity(last_delta, tb - ta, tb, a.min_range..=a.max_range);
-        let t1 = Instant::now();
-        let down = first_per_voxel(frame.points(), a.voxel * 0.5)?;
-        let source = first_per_voxel(&down, a.voxel * 1.5)?;
+        let (mut t1, mut down, mut source) = (t0, Vec::new(), Vec::new());
+        let mut prepare = || -> Result<(), Box<dyn Error + Send + Sync>> {
+            // Deskew to the sweep end with the last frame's motion, range-crop.
+            let (ta, tb) = scan.time_span().unwrap_or((0.0, 1.0));
+            let frame =
+                scan.deskew_constant_velocity(last_delta, tb - ta, tb, a.min_range..=a.max_range);
+            t1 = Instant::now();
+            down = first_per_voxel(frame.points(), a.voxel * 0.5)?;
+            source = first_per_voxel(&down, a.voxel * 1.5)?;
+            Ok(())
+        };
+        match pending.take() {
+            // The map update reads nothing this frame's preparation writes.
+            Some((points, pose)) => std::thread::scope(|s| {
+                let update = s.spawn(|| {
+                    let t = Instant::now();
+                    let r = add_frame(&mut map, &points, &pose, a.max_range);
+                    background_ms.push((Instant::now() - t).as_secs_f64() * 1e3);
+                    r
+                });
+                let r = prepare();
+                update.join().map_err(|_| "map update panicked")??;
+                r
+            }),
+            None => prepare(),
+        }
+        .map_err(|e| e.to_string())?;
         let t2 = Instant::now();
         let sigma = threshold.threshold();
         let guess = last_pose * last_delta;
         let res = align_to_map(&source, &map, &guess, 3.0 * sigma, sigma, &params);
         let t3 = Instant::now();
         threshold.update(&(guess.inverse() * res.pose));
-        let m = res.pose.r.matrix().to_cols_array();
-        let rot = [[m[0], m[3], m[6]], [m[1], m[4], m[7]], [m[2], m[5], m[8]]];
-        let mut moved = vec![[0.0; 3]; down.len()];
-        transform_points3d(&down, &rot, &res.pose.t.to_array(), &mut moved)?;
-        map.add_points(&moved);
-        map.remove_far(&res.pose.t.to_array(), a.max_range);
+        if a.overlap {
+            pending = Some((down, res.pose));
+        } else {
+            add_frame(&mut map, &down, &res.pose, a.max_range).map_err(|e| e.to_string())?;
+        }
         let t4 = Instant::now();
         last_delta = last_pose.inverse() * res.pose;
         last_pose = res.pose;
@@ -122,6 +166,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             ms(t3, t4),
             res.iterations as f64,
         ]);
+    }
+
+    if let Some((points, pose)) = pending.take() {
+        add_frame(&mut map, &points, &pose, a.max_range).map_err(|e| e.to_string())?;
     }
 
     let mut pf = std::fs::File::create(a.out.join("poses.txt"))?;
@@ -151,7 +199,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             "voxelize": median(col(1)),
             "align": median(col(2)),
             "map_update": median(col(3)),
-        }
+        },
+        "overlap": a.overlap,
+        "map_update_background_ms_median": median(background_ms),
     });
     std::fs::write(
         a.out.join("summary.json"),
