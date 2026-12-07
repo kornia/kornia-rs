@@ -1337,6 +1337,16 @@ impl LocalFit for HomographyProblem<'_> {
             *o = scale.apply(transfer::transfer(&c, p1, p2));
         }
     }
+
+    #[cfg(target_arch = "aarch64")]
+    fn try_collect_near(&self, h: &Mat3F64, bound: f64, out: &mut Vec<usize>) -> bool {
+        let inv = 1.0 / self.thresh_sq;
+        if !inv.is_finite() || !bound.is_finite() {
+            return false;
+        }
+        transfer::collect_near_neon(&coeffs(h), self.points.soa(), inv, bound, out);
+        true
+    }
 }
 
 impl LeastSquaresFit for HomographyProblem<'_> {

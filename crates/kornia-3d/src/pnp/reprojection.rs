@@ -127,7 +127,7 @@ pub(crate) fn score_pinhole(
     {
         // SAFETY: NEON is part of the aarch64 baseline, so the `neon` target
         // feature the kernel enables is always available.
-        unsafe { score_pinhole_neon(points, r, t, intr_x, intr_y, bound, mask) }
+        unsafe { score_pinhole_neon::<false>(points, r, t, intr_x, intr_y, bound, mask, 0) }
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -143,6 +143,27 @@ pub(crate) fn score_pinhole(
     {
         score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, 0)
     }
+}
+
+/// Score a raw pinhole pose, stopping if it cannot strictly beat the incumbent.
+/// A rejected pose may leave part of the mask unwritten.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_pinhole_bounded_neon(
+    points: &PinholePoints,
+    r: &Mat3AF32,
+    t: &Vec3AF32,
+    intr_x: &Vec3AF32,
+    intr_y: &Vec3AF32,
+    bound: f32,
+    mask: &mut [bool],
+    incumbent: usize,
+) -> Option<usize> {
+    let mask = &mut mask[..points.len()];
+    // SAFETY: NEON is baseline on aarch64.
+    let count =
+        unsafe { score_pinhole_neon::<true>(points, r, t, intr_x, intr_y, bound, mask, incumbent) };
+    (count > incumbent).then_some(count)
 }
 
 /// Scalar scoring of correspondences `start..`, through [`is_pinhole_inlier`].
@@ -170,7 +191,7 @@ fn score_pinhole_scalar(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
-fn score_pinhole_neon(
+fn score_pinhole_neon<const BOUNDED: bool>(
     points: &PinholePoints,
     r: &Mat3AF32,
     t: &Vec3AF32,
@@ -178,9 +199,14 @@ fn score_pinhole_neon(
     intr_y: &Vec3AF32,
     bound: f32,
     mask: &mut [bool],
+    incumbent: usize,
 ) -> usize {
     use std::arch::aarch64::*;
+    const CHECK_CHUNK: usize = 64;
     let n = points.len();
+    if BOUNDED && n <= incumbent {
+        return 0;
+    }
     let (c0, c1, c2) = (r.x_axis(), r.y_axis(), r.z_axis());
     let dup = |s: f32| vdupq_n_f32(s);
     let (r00, r10, r20) = (dup(c0.x), dup(c0.y), dup(c0.z));
@@ -189,7 +215,10 @@ fn score_pinhole_neon(
     let (tx, ty, tz) = (dup(t.x), dup(t.y), dup(t.z));
     let (fx, cx) = (dup(intr_x.x), dup(intr_x.z));
     let (fy, cy) = (dup(intr_y.y), dup(intr_y.z));
-    let (zero, one, inf, bound_v) = (dup(0.0), dup(1.0), dup(f32::INFINITY), dup(bound));
+    // Squared residuals are nonnegative. A finite bound also rejects infinity,
+    // and an ordered comparison rejects NaN in either operand.
+    let cutoff = if bound > f32::MAX { f32::MAX } else { bound };
+    let (zero, one, bound_v) = (dup(0.0), dup(1.0), dup(cutoff));
     // Four lanes of `v` starting at `i`; callers keep `i + 4 <= n`.
     let load = |v: &[f32], i: usize| {
         debug_assert!(i + 4 <= v.len());
@@ -197,8 +226,9 @@ fn score_pinhole_neon(
         // only loads at `i` with `i + 4 <= n`.
         unsafe { vld1q_f32(v.as_ptr().add(i)) }
     };
-    let mut count = 0usize;
-    let mut i = 0usize;
+    let mut count = 0;
+    let mut lane_count = vdupq_n_u32(0);
+    let mut i = 0;
     while i + 4 <= n {
         let (x, y, z) = (load(&points.x, i), load(&points.y, i), load(&points.z, i));
         // glam's Mat3A × Vec3A: x_axis·x, then + y_axis·y, then + z_axis·z
@@ -234,20 +264,32 @@ fn score_pinhole_neon(
         // du.mul_add(du, dv * dv), fused.
         let sq = vfmaq_f32(vmulq_f32(dv, dv), du, du);
         let in_front = vcgtq_f32(pz, zero);
-        let finite = vcltq_f32(vabsq_f32(sq), inf);
-        let within = vcleq_f32(sq, bound_v);
-        let keep = vandq_u32(vandq_u32(in_front, finite), within);
-        let lanes = [
-            vgetq_lane_u32(keep, 0) != 0,
-            vgetq_lane_u32(keep, 1) != 0,
-            vgetq_lane_u32(keep, 2) != 0,
-            vgetq_lane_u32(keep, 3) != 0,
-        ];
-        mask[i..i + 4].copy_from_slice(&lanes);
-        count += lanes.iter().filter(|&&lane| lane).count();
+        let keep = vandq_u32(in_front, vcleq_f32(sq, bound_v));
+        // Each true lane is all ones, so subtracting it increments its counter.
+        lane_count = vsubq_u32(lane_count, keep);
+        let packed = vmovn_u32(keep);
+        let packed = vmovn_u16(vcombine_u16(packed, vdup_n_u16(0)));
+        let bytes = vget_lane_u32::<0>(vreinterpret_u32_u8(packed)) & 0x0101_0101;
+        // SAFETY: four bool slots remain, and each byte written is 0 or 1.
+        unsafe {
+            mask.as_mut_ptr()
+                .add(i)
+                .cast::<u32>()
+                .write_unaligned(bytes.to_le())
+        };
         i += 4;
+        if i % CHECK_CHUNK == 0 {
+            count += vaddlvq_u32(lane_count) as usize;
+            lane_count = vdupq_n_u32(0);
+            // Even accepting every remaining point cannot beat the raw bound.
+            if BOUNDED && count + (n - i) <= incumbent {
+                return count;
+            }
+        }
     }
-    count + score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, i)
+    count
+        + vaddlvq_u32(lane_count) as usize
+        + score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, i)
 }
 
 /// The AVX2 + FMA version of [`score_pinhole_neon`], eight points per
@@ -372,6 +414,34 @@ mod tests {
 
     /// The SIMD kernel and the per-point scalar path give the same mask on
     /// random poses with points behind the camera and non-finite coordinates.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn bounded_pinhole_rejects_losers_and_keeps_exact_winner_masks() {
+        let n = 131;
+        let world = vec![Vec3AF32::new(0.0, 0.0, 1.0); n];
+        let image: Vec<_> = (0..n)
+            .map(|i| Vec2F32::new(if i % 4 < 2 { 1.0 } else { 3.0 }, 0.0))
+            .collect();
+        let points = PinholePoints::new(&world, &image);
+        let r = Mat3AF32::IDENTITY;
+        let t = Vec3AF32::ZERO;
+        let intr_x = Vec3AF32::new(1.0, 0.0, 0.0);
+        let intr_y = Vec3AF32::new(0.0, 1.0, 0.0);
+        let mut expected = vec![false; n];
+        let count = score_pinhole_scalar(&points, &r, &t, &intr_x, &intr_y, 1.0, &mut expected, 0);
+        assert_eq!(count, 66);
+        let test_bound = |incumbent, mask: &mut [bool]| {
+            score_pinhole_bounded_neon(&points, &r, &t, &intr_x, &intr_y, 1.0, mask, incumbent)
+        };
+        let mut mask = vec![true; n];
+        assert_eq!(test_bound(99, &mut mask), None);
+        assert_eq!(&mask[..64], &expected[..64]);
+        assert!(mask[64..].iter().all(|&keep| keep));
+        assert_eq!(test_bound(count, &mut mask), None);
+        assert_eq!(test_bound(count - 1, &mut mask), Some(count));
+        assert_eq!(mask, expected);
+    }
+
     #[test]
     fn score_pinhole_matches_scalar_path() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(9);

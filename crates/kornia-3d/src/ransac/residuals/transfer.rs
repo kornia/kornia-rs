@@ -100,25 +100,91 @@ pub(crate) fn score_inclusive(
 #[cfg(target_arch = "aarch64")]
 #[inline]
 #[target_feature(enable = "neon")]
-fn neon_transfer(
+fn neon_transfer<const SCALAR_ORDER: bool>(
     h: &[std::arch::aarch64::float64x2_t; 9],
     p: [std::arch::aarch64::float64x2_t; 4],
 ) -> std::arch::aarch64::float64x2_t {
     use std::arch::aarch64::*;
     let [x1, y1, x2, y2] = p;
-    let mx = vfmaq_f64(vfmaq_f64(h[2], x1, h[0]), y1, h[1]);
-    let my = vfmaq_f64(vfmaq_f64(h[5], x1, h[3]), y1, h[4]);
+    let (mx, my) = if SCALAR_ORDER {
+        (
+            vaddq_f64(vaddq_f64(vmulq_f64(h[0], x1), vmulq_f64(h[1], y1)), h[2]),
+            vaddq_f64(vaddq_f64(vmulq_f64(h[3], x1), vmulq_f64(h[4], y1)), h[5]),
+        )
+    } else {
+        (
+            vfmaq_f64(vfmaq_f64(h[2], x1, h[0]), y1, h[1]),
+            vfmaq_f64(vfmaq_f64(h[5], x1, h[3]), y1, h[4]),
+        )
+    };
     // Rounded as in `homogeneous_w`: the guard below must decide as it does
     // in the scalar code.
     let w = vfmaq_f64(vfmaq_f64(h[8], x1, h[6]), y1, h[7]);
     let one = vdupq_n_f64(1.0);
     let ok = vcgtq_f64(vabsq_f64(w), vdupq_n_f64(DEGENERATE_EPS));
     let iw = vdivq_f64(one, vbslq_f64(ok, w, one));
-    // x2 − mx·iw: the sign flip is harmless, the terms are squared.
-    let dx = vfmsq_f64(x2, mx, iw);
-    let dy = vfmsq_f64(y2, my, iw);
-    let dd = vfmaq_f64(vmulq_f64(dx, dx), dy, dy);
+    let dd = if SCALAR_ORDER {
+        // Refinement used the scalar residual. Preserve its rounding at the cutoff.
+        let dx = vsubq_f64(vmulq_f64(mx, iw), x2);
+        let dy = vsubq_f64(vmulq_f64(my, iw), y2);
+        vaddq_f64(vmulq_f64(dx, dx), vmulq_f64(dy, dy))
+    } else {
+        // x2 − mx·iw: the sign flip is harmless, the terms are squared.
+        let dx = vfmsq_f64(x2, mx, iw);
+        let dy = vfmsq_f64(y2, my, iw);
+        vfmaq_f64(vmulq_f64(dx, dx), dy, dy)
+    };
     vbslq_f64(ok, dd, vdupq_n_f64(f64::INFINITY))
+}
+
+/// Append the indices accepted by the scalar refinement predicate, in input order.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn collect_near_neon(
+    h: &Coeffs,
+    pts: Soa<'_>,
+    inv: f64,
+    bound: f64,
+    out: &mut Vec<usize>,
+) {
+    debug_assert!(inv.is_finite() && bound.is_finite());
+    // SAFETY: NEON is baseline on aarch64.
+    let start = unsafe { collect_near_vectors(h, pts, inv, bound, out) };
+    for i in start..pts.len() {
+        let (a, b) = pts.pair(i);
+        if transfer(h, a, b) * inv <= bound {
+            out.push(i);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn collect_near_vectors(
+    h: &Coeffs,
+    pts: Soa<'_>,
+    inv: f64,
+    bound: f64,
+    out: &mut Vec<usize>,
+) -> usize {
+    use std::arch::aarch64::*;
+    let hv = super::neon::broadcast(h);
+    let raw = pts.raw();
+    let scale = vdupq_n_f64(inv);
+    let cutoff = vdupq_n_f64(bound);
+    let mut i = 0;
+    while i + 2 <= pts.len() {
+        // SAFETY: two complete correspondences remain in all coordinate slices.
+        let points = unsafe { super::neon::load(&raw, i) };
+        let keep = vcleq_f64(vmulq_f64(neon_transfer::<true>(&hv, points), scale), cutoff);
+        if vgetq_lane_u64::<0>(keep) != 0 {
+            out.push(i);
+        }
+        if vgetq_lane_u64::<1>(keep) != 0 {
+            out.push(i + 1);
+        }
+        i += 2;
+    }
+    i
 }
 
 /// Inclusive scoring of the leading complete lane groups; returns where the
@@ -147,7 +213,7 @@ unsafe fn neon_score(
         unsafe {
             vst1q_f64(
                 buf.as_mut_ptr(),
-                neon_transfer(&hv, super::neon::load(p, i)),
+                neon_transfer::<false>(&hv, super::neon::load(p, i)),
             )
         };
         for (k, &r) in buf.iter().enumerate() {
@@ -326,6 +392,42 @@ mod tests {
                 (sum - expect_sum).abs() <= 1e-9 * expect_sum.max(1.0),
                 "n = {n}"
             );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_refinement_matches_scalar_at_each_cutoff() {
+        let mut matches = scene(11, 5);
+        matches[3].x1.x = f64::NAN;
+        matches[7].x2.y = f64::INFINITY;
+        let [a, b, c, d] = soa_of(&matches);
+        let points = Soa::new(&a, &b, &c, &d);
+        let degenerate = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, DEGENERATE_EPS];
+        let mut chosen = Vec::new();
+        for model in [h(), degenerate] {
+            for inv in [0.0, 0.3, 4.0, f64::MAX] {
+                let residuals = matches
+                    .iter()
+                    .map(|pair| transfer(&model, pair.x1, pair.x2) * inv)
+                    .collect::<Vec<_>>();
+                let cutoffs = [0.0, 1.0].into_iter().chain(
+                    residuals
+                        .iter()
+                        .filter(|r| r.is_finite())
+                        .flat_map(|&r| [r, r.next_down()]),
+                );
+                for cutoff in cutoffs {
+                    let expected = residuals
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &r)| (r <= cutoff).then_some(i))
+                        .collect::<Vec<_>>();
+                    chosen.clear();
+                    collect_near_neon(&model, points, inv, cutoff, &mut chosen);
+                    assert_eq!(chosen, expected, "inv = {inv}, cutoff = {cutoff}");
+                }
+            }
         }
     }
 

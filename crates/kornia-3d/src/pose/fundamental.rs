@@ -477,13 +477,14 @@ pub fn sampson_distance(f: &Mat3F64, x1: &Vec2F64, x2: &Vec2F64) -> f64 {
     crate::ransac::residuals::sampson::sampson(&crate::ransac::residuals::coeffs(f), *x1, *x2)
 }
 
-fn normalize_points_2d(x: &[Vec2F64]) -> (Vec<Vec2F64>, Mat3F64) {
+fn normalize_points_2d(x: &[Vec2F64]) -> ([Vec2F64; 8], Mat3F64) {
+    debug_assert_eq!(x.len(), 8);
     let (mx, my, scale) = hartley_of(x, 0..x.len());
-    let xn = x
-        .iter()
-        .map(|p| Vec2F64::new((p.x - mx) * scale, (p.y - my) * scale))
-        .collect();
-    (xn, hartley_transform((mx, my, scale)))
+    let normalized = std::array::from_fn(|i| {
+        let p = x[i];
+        Vec2F64::new((p.x - mx) * scale, (p.y - my) * scale)
+    });
+    (normalized, hartley_transform((mx, my, scale)))
 }
 
 #[inline]

@@ -1280,6 +1280,23 @@ impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
         ws: &mut Workspace,
     ) -> Option<Score<InlierCount>> {
         if !ws.residuals_complete {
+            #[cfg(target_arch = "aarch64")]
+            if let (Some(points), Some(bound)) = (&problem.pinhole, _bound) {
+                let count = super::reprojection::score_pinhole_bounded_neon(
+                    points,
+                    &pose.rotation,
+                    &pose.translation,
+                    &problem.intr_x,
+                    &problem.intr_y,
+                    self.bound,
+                    &mut ws.mask,
+                    bound.objective.0,
+                )?;
+                return Some(Score {
+                    objective: InlierCount(count),
+                    support: count,
+                });
+            }
             return Some(self.score_full(problem, pose, ws));
         }
         let mut count = 0;
