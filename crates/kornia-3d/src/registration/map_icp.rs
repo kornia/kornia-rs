@@ -50,6 +50,8 @@ const ACC: usize = 28;
 const PLANAR: [bool; 6] = [true, true, false, false, false, true];
 /// Scan points per parallel task.
 const CHUNK: usize = 256;
+/// Scans of at most this many chunks run on the calling thread.
+const SERIAL_CHUNKS: usize = 4;
 
 #[inline(always)]
 fn accumulate(acc: &mut [f64; ACC], p: &[f64; 3], q: &[f64; 3], w: f64) {
@@ -168,23 +170,26 @@ pub fn align_to_map(
     for it in 0..params.max_iterations {
         let r = pose.r.matrix();
         let t = pose.t;
-        // Fixed chunks summed in order: bit-reproducible whatever the thread
-        // count or work stealing.
-        let parts: Vec<[f64; ACC]> = scan
-            .par_chunks(CHUNK)
-            .map(|chunk| {
-                let mut acc = [0.0; ACC];
-                for s in chunk {
-                    let v = r * Vec3F64::from_array(*s) + t;
-                    let p = [v.x, v.y, v.z];
-                    if let Some((q, d2)) = map.closest_within(&p, max_distance) {
-                        let w = k2 / ((kernel + d2) * (kernel + d2));
-                        accumulate(&mut acc, &p, &q, w);
-                    }
+        let part = |chunk: &[[f64; 3]]| {
+            let mut acc = [0.0; ACC];
+            for s in chunk {
+                let v = r * Vec3F64::from_array(*s) + t;
+                let p = [v.x, v.y, v.z];
+                if let Some((q, d2)) = map.closest_within(&p, max_distance) {
+                    let w = k2 / ((kernel + d2) * (kernel + d2));
+                    accumulate(&mut acc, &p, &q, w);
                 }
-                acc
-            })
-            .collect();
+            }
+            acc
+        };
+        // Fixed chunks summed in order: bit-reproducible whatever the thread
+        // count or work stealing. A few chunks run on the calling thread: a
+        // round trip through the pool per iteration costs more than it saves.
+        let parts: Vec<[f64; ACC]> = if scan.len() <= SERIAL_CHUNKS * CHUNK {
+            scan.chunks(CHUNK).map(part).collect()
+        } else {
+            scan.par_chunks(CHUNK).map(part).collect()
+        };
         let mut acc = [0.0; ACC];
         for part in &parts {
             for (a, b) in acc.iter_mut().zip(part) {
