@@ -51,7 +51,7 @@ const PLANAR: [bool; 6] = [true, true, false, false, false, true];
 /// Scan points per parallel task.
 const CHUNK: usize = 256;
 /// Scans of at most this many chunks run on the calling thread.
-const SERIAL_CHUNKS: usize = 4;
+const SERIAL_CHUNKS: usize = 2;
 
 #[inline(always)]
 fn accumulate(acc: &mut [f64; ACC], p: &[f64; 3], q: &[f64; 3], w: f64) {
@@ -96,8 +96,9 @@ fn unpack(acc: &[f64; ACC]) -> (Mat6F64, Vec6F64) {
 /// solves the 6×6 normal equations. As in KISS-ICP, `k` is added to the
 /// squared residual as is (it acts as GM's squared scale), and KISS-ICP passes
 /// `3σ` and `σ` of [`AdaptiveThreshold::threshold`]. Association and
-/// accumulation run in one parallel pass; nothing per point is stored. The
-/// result does not depend on the thread count.
+/// accumulation run in one pass, parallel for scans over 512 points;
+/// nothing per point is stored. The result does not depend on the thread
+/// count.
 ///
 /// `kernel` must be positive: at `0` a zero residual weighs `0 / 0` and the
 /// pose comes back NaN. A degenerate scan (a single plane, a corridor) still
@@ -170,7 +171,7 @@ pub fn align_to_map(
     for it in 0..params.max_iterations {
         let r = pose.r.matrix();
         let t = pose.t;
-        let part = |chunk: &[[f64; 3]]| {
+        let chunk_sums = |chunk: &[[f64; 3]]| {
             let mut acc = [0.0; ACC];
             for s in chunk {
                 let v = r * Vec3F64::from_array(*s) + t;
@@ -186,9 +187,9 @@ pub fn align_to_map(
         // count or work stealing. A few chunks run on the calling thread: a
         // round trip through the pool per iteration costs more than it saves.
         let parts: Vec<[f64; ACC]> = if scan.len() <= SERIAL_CHUNKS * CHUNK {
-            scan.chunks(CHUNK).map(part).collect()
+            scan.chunks(CHUNK).map(chunk_sums).collect()
         } else {
-            scan.par_chunks(CHUNK).map(part).collect()
+            scan.par_chunks(CHUNK).map(chunk_sums).collect()
         };
         let mut acc = [0.0; ACC];
         for part in &parts {
@@ -389,6 +390,49 @@ mod tests {
                 b.pose.matrix().to_cols_array()
             );
             assert_eq!(a.information, b.information);
+        }
+    }
+
+    /// Scans on either side of the serial threshold give the same bits on
+    /// one thread and on five: same chunks, summed in the same order.
+    #[test]
+    fn serial_threshold_keeps_the_bits() {
+        let map = scene();
+        let truth = SE3F64::new(
+            SO3F64::exp(Vec3F64::new(0.0, 0.0, 0.03)),
+            Vec3F64::new(0.1, -0.05, 0.0),
+        );
+        let mut scan = scan_from(&map, &truth);
+        scan.truncate(SERIAL_CHUNKS * CHUNK);
+        assert_eq!(scan.len(), SERIAL_CHUNKS * CHUNK);
+        // One point far from the map: a chunk with no correspondence, which
+        // takes the parallel path and adds +0.0 to every sum.
+        let mut longer = scan.clone();
+        longer.push([100.0, 100.0, 100.0]);
+        let run = |s: &[[f64; 3]], n: usize| {
+            crate::parallel::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap()
+                .install(|| {
+                    align_to_map(
+                        s,
+                        &map,
+                        &SE3F64::IDENTITY,
+                        1.0,
+                        0.3,
+                        &MapIcpParams::default(),
+                    )
+                })
+        };
+        let base = run(&scan, 1);
+        for res in [run(&scan, 5), run(&longer, 1), run(&longer, 5)] {
+            assert_eq!(
+                base.pose.matrix().to_cols_array(),
+                res.pose.matrix().to_cols_array()
+            );
+            assert_eq!(base.information, res.information);
+            assert_eq!(base.num_correspondences, res.num_correspondences);
         }
     }
 
