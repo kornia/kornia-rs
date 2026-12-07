@@ -2307,6 +2307,7 @@ fn lo_ransac_polishes_during_sampling_and_stops_earlier() -> Result<(), TwoViewE
         confidence: 0.9999,
         random_seed: Some(3),
         refit: false,
+        auto_refit: false,
     };
     let lo = RansacParams {
         refit: true,
@@ -2381,6 +2382,7 @@ fn lo_ransac_starts_at_draw_25_for_fundamental_and_essential() -> Result<(), Two
             confidence: 0.99,
             random_seed: Some(seed),
             refit: false,
+            auto_refit: false,
         };
         let lo = RansacParams {
             refit: true,
@@ -2422,6 +2424,7 @@ fn lo_ransac_polishes_a_short_run_once_sampling_stops() -> Result<(), TwoViewErr
             confidence: 0.99,
             random_seed: Some(seed),
             refit: false,
+            auto_refit: false,
         };
         let plain = ransac_fundamental(&x1, &x2, &base)?;
         let polished = ransac_fundamental(

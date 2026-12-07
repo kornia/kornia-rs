@@ -10,7 +10,8 @@ use super::reprojection::{
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
 use crate::ransac::engine::lo::{
-    early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
+    early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish,
+    RobustRefine, Sample,
 };
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, NoVerifier,
@@ -136,6 +137,15 @@ pub struct RansacParams {
     /// (e.g. when the caller owns downstream refinement). Does not disable
     /// periodic LO when `lo_every > 0`.
     pub refit: bool,
+    /// With [`Self::refit`], adapt pinhole AP3P refinement to the requested
+    /// draw cap (default false). Through 250 draws, skip local optimization
+    /// on new best poses and take two single Huber LM steps on the winner,
+    /// reselecting nearby matches between steps. Each step uses at most 128
+    /// matches through 25 draws, 256 through 100, and 512 through 250.
+    /// Larger caps, EPnP and distorted cameras keep full refinement.
+    /// Adaptive stopping never changes this choice. Latency can jump at a
+    /// cutoff. Explicit periodic LO ([`Self::lo_every`]) stays independent.
+    pub auto_refit: bool,
     /// Run a local-optimisation non-minimal refit every `lo_every` *accepted*
     /// minimal-sample hypotheses (`0` disables periodic LO).
     pub lo_every: u32,
@@ -147,6 +157,18 @@ pub struct RansacParams {
 }
 
 impl RansacParams {
+    fn short_fit_cap(&self, pinhole_ap3p: bool) -> Option<usize> {
+        if !(self.refit && self.auto_refit && pinhole_ap3p) {
+            return None;
+        }
+        match self.max_iterations {
+            0..=25 => Some(128),
+            26..=100 => Some(256),
+            101..=250 => Some(512),
+            _ => None,
+        }
+    }
+
     /// Canonical pixel-space defaults shared by Rust and Python.
     pub const DEFAULT: Self = Self {
         max_iterations: DEFAULT_MAX_ITERATIONS,
@@ -154,6 +176,7 @@ impl RansacParams {
         confidence: DEFAULT_CONFIDENCE,
         random_seed: Some(0),
         refit: true,
+        auto_refit: false,
         lo_every: 0,
         sprt: None,
     };
@@ -242,7 +265,9 @@ pub struct PnPRansacResult {
 /// - **Stopping:** Exact adaptive without-replacement bound in `f64` at
 ///   `params.confidence`, stopping immediately at full support or once
 ///   `params.max_iterations` draws are reached.
-/// - **Local optimization (LO-RANSAC, with `params.refit`):** every minimal
+/// - [`RansacParams::auto_refit`] can shorten the following local optimization
+///   and final refinement stages for pinhole AP3P at small draw caps.
+/// - **Local optimization (default LO-RANSAC, with `params.refit`):** every minimal
 ///   pose that beats all earlier minimal poses is refined, from draw
 ///   `min(25, max_iterations)` on (the best pose found earlier at that draw,
 ///   or when sampling stops), by Levenberg–Marquardt with a Huber loss at the
@@ -251,7 +276,7 @@ pub struct PnPRansacResult {
 ///   more inliers. Independently, when `params.lo_every > 0`, the incumbent's
 ///   inliers are refit every `lo_every` accepted minimal hypotheses (strict
 ///   improvement only).
-/// - **Final refinement (`params.refit`):** the winner is polished once by
+/// - **Default final refinement (`params.refit`):** the winner is polished once by
 ///   Levenberg–Marquardt with a Huber loss at the threshold over the
 ///   correspondences within 1.5 thresholds of it (at most 20 iterations):
 ///   [`refine_pose_lm_analytic`] without distortion (closed-form Jacobian, no
@@ -614,6 +639,7 @@ fn solve_pnp_ransac_impl<R: Rng>(
     let scorer = ReprojectionScorer::new(threshold_sq);
     let termination =
         PnpTermination::new(params.max_iterations, n, num_valid, sample_size, confidence);
+    let cap = params.short_fit_cap(is_ap3p && distortion.is_none());
     let schedule = PnpSchedule {
         refit: params.refit,
         lo_every: params.lo_every,
@@ -622,7 +648,13 @@ fn solve_pnp_ransac_impl<R: Rng>(
         best_updated_this_draw: false,
         refinement: Refinement::Skipped,
         scratch: RefitScratch::default(),
-        polish: pnp_polish(),
+        refresh: cap.is_some(),
+        polish: match cap {
+            Some(n) => {
+                RobustPolish::new(Loss::Huber, 1.0, POLISH_RADIUS, 1).sampled(Sample::Stride(n))
+            }
+            None => pnp_polish(),
+        },
     };
     let sampler = ValidIndexSampler { valid_indices };
     let mut best = Incumbent::new(vec![false; n]);
@@ -631,7 +663,7 @@ fn solve_pnp_ransac_impl<R: Rng>(
         .sprt
         .filter(SPRTConfig::is_valid)
         .map(|sprt| SprtVerifier::new(sprt, threshold_sq, n, sample_size, 0));
-    let (draws, termination_reason, refinement) = if params.refit {
+    let (draws, termination_reason, refinement) = if params.refit && cap.is_none() {
         // A new best minimal pose always has more inliers than every earlier
         // one (the score is the inlier count), so the support gate never
         // binds here.
@@ -1369,6 +1401,7 @@ impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
 /// (a non-minimal EPnP+LM refit over the incumbent inliers with reused
 /// scratch buffers), followed by the final Huber LM polish.
 struct PnpSchedule {
+    refresh: bool,
     refit: bool,
     lo_every: u32,
     min_support: usize,
@@ -1460,6 +1493,14 @@ impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for Pn
             };
             return;
         };
+        // Reselect around the first update. Score just the final candidate.
+        let polished = if self.refresh {
+            self.polish
+                .polish(stage.problem, &polished)
+                .unwrap_or(polished)
+        } else {
+            polished
+        };
         if stage.install_refit(&polished, self.min_support.max(REFIT_MIN_INLIERS)) {
             self.refinement = Refinement::Polished;
         } else {
@@ -1482,6 +1523,29 @@ mod tests {
     fn k_default() -> Mat3AF32 {
         // Column-major: [fx, 0, 0,  0, fy, 0,  cx, cy, 1]
         Mat3AF32::from_cols_array(&[800.0, 0.0, 0.0, 0.0, 800.0, 0.0, 640.0, 480.0, 1.0])
+    }
+
+    #[test]
+    fn short_fit_only_for_enabled_pinhole_ap3p() {
+        for (max_iterations, expected) in [
+            (25, Some(128)),
+            (26, Some(256)),
+            (100, Some(256)),
+            (101, Some(512)),
+            (250, Some(512)),
+            (251, None),
+        ] {
+            let mut params = RansacParams {
+                max_iterations,
+                ..Default::default()
+            };
+            assert_eq!(params.short_fit_cap(true), None);
+            params.auto_refit = true;
+            assert_eq!(params.short_fit_cap(true), expected);
+            assert_eq!(params.short_fit_cap(false), None);
+            params.refit = false;
+            assert_eq!(params.short_fit_cap(true), None);
+        }
     }
 
     #[test]
@@ -1518,6 +1582,7 @@ mod tests {
             confidence: 0.99,
             random_seed: Some(42),
             refit: false,
+            auto_refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -1561,6 +1626,7 @@ mod tests {
             confidence: 0.99,
             random_seed: Some(42),
             refit: true,
+            auto_refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -1597,6 +1663,7 @@ mod tests {
             confidence: 0.99,
             random_seed: Some(42),
             refit: true,
+            auto_refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -1675,6 +1742,7 @@ mod tests {
             confidence: 0.99,
             random_seed: Some(42),
             refit: false,
+            auto_refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -1769,6 +1837,7 @@ mod tests {
                 confidence: 0.99,
                 random_seed: Some(seed),
                 refit: false,
+                auto_refit: false,
                 lo_every: 0,
                 sprt: None,
             };
@@ -1794,6 +1863,7 @@ mod tests {
             confidence: 0.99,
             random_seed: Some(42),
             refit: true,
+            auto_refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -1950,6 +2020,7 @@ mod tests {
                 confidence: 0.99,
                 random_seed: Some(42),
                 refit: true,
+                auto_refit: false,
                 lo_every: 0,
                 sprt: None,
             },
@@ -2012,6 +2083,7 @@ mod tests {
             confidence: 0.999,
             random_seed: Some(7),
             refit: true,
+            auto_refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -2051,6 +2123,7 @@ mod tests {
                 confidence: 0.99,
                 random_seed: Some(42),
                 refit,
+                auto_refit: false,
                 lo_every: 0,
                 sprt: None,
             };
@@ -2127,6 +2200,7 @@ mod tests {
             confidence: 0.999,
             random_seed: Some(7),
             refit: true,
+            auto_refit: false,
             lo_every: 1,
             sprt: None,
         };
@@ -2183,6 +2257,7 @@ mod tests {
             confidence: 0.9999,
             random_seed: Some(3),
             refit: false,
+            auto_refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -2226,6 +2301,7 @@ mod tests {
                 confidence: 0.99,
                 random_seed: Some(seed),
                 refit: false,
+                auto_refit: false,
                 lo_every: 0,
                 sprt: None,
             };
@@ -2312,6 +2388,7 @@ mod tests {
             confidence: 0.99,
             random_seed: Some(7),
             refit: true,
+            auto_refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -2349,6 +2426,7 @@ mod tests {
             confidence: 0.99,
             random_seed: Some(0),
             refit: false,
+            auto_refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -2367,6 +2445,7 @@ mod tests {
         let k = k_default();
 
         let bad_eps = RansacParams {
+            auto_refit: false,
             max_iterations: 30,
             threshold: 8.0,
             confidence: 0.99,
@@ -2426,6 +2505,7 @@ mod tests {
             confidence: 0.99,
             random_seed: Some(42),
             refit: true,
+            auto_refit: false,
             lo_every: 0,
             sprt: None,
         };
@@ -2486,6 +2566,7 @@ mod tests {
             confidence: 0.99,
             random_seed: Some(3),
             refit: false,
+            auto_refit: false,
             lo_every: 0,
             sprt: Some(SPRTConfig::new(0.9, 0.01)),
         };
@@ -2828,6 +2909,7 @@ mod tests {
             best_updated_this_draw: false,
             refinement: Refinement::Skipped,
             scratch: RefitScratch::default(),
+            refresh: false,
             polish: pnp_polish(),
         };
         let mut stage = StageContext {
@@ -2941,6 +3023,7 @@ mod tests {
             best_updated_this_draw: false,
             refinement: Refinement::Skipped,
             scratch: RefitScratch::default(),
+            refresh: false,
             polish: pnp_polish(),
         };
         let mut stage = StageContext {
@@ -3040,6 +3123,7 @@ mod tests {
             best_updated_this_draw: false,
             refinement: Refinement::Skipped,
             scratch: RefitScratch::default(),
+            refresh: false,
             polish: pnp_polish(),
         };
         let mut stage = StageContext {
@@ -3277,6 +3361,7 @@ mod tests {
                 confidence: 0.999,
                 random_seed: Some(7),
                 refit: true,
+                auto_refit: false,
                 lo_every: 0,
                 sprt: None,
             },
@@ -3327,6 +3412,7 @@ mod tests {
             best_updated_this_draw: false,
             refinement: Refinement::Skipped,
             scratch: RefitScratch::default(),
+            refresh: false,
             polish: pnp_polish(),
         };
         <PnpSchedule as Schedule<PnpProblem<'_>, ReprojectionScorer, Draws, rand::rngs::StdRng>>::on_raw_accept(
@@ -3373,6 +3459,7 @@ mod tests {
             confidence: 0.99,
             random_seed: Some(3),
             refit: true,
+            auto_refit: false,
             lo_every: 0,
             sprt: None,
         };

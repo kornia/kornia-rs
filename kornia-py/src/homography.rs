@@ -50,6 +50,10 @@ const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
 ///         to draw a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier minimal sample, finite
 ///         and strictly in `(0, 1)` (RANSAC only; default 0.9999).
+///     auto_refit: With refit enabled, select refinement by max_iterations
+///         (default False). H uses two capped DLT fits through 100 draws, then one final
+///         annealed pass through 1000. Larger budgets keep full refinement. Latency can
+///         jump at cutoffs.
 ///     refit: LO-RANSAC: refine every new best minimal model that has more
 ///         inliers than any model refined before with DLT refits
 ///         on its inliers at annealed thresholds; a refit replaces the model
@@ -69,7 +73,7 @@ const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
 ///         `ransac_threshold`, unknown `method`, or RANSAC failure.
 #[pyfunction(name = "find_homography")]
 #[pyo3(
-    text_signature = "(pts1, pts2, method=0, ransac_threshold=None, max_iterations=2000, min_inliers=4, seed=0, *, confidence=0.9999, refit=True)"
+    text_signature = "(pts1, pts2, method=0, ransac_threshold=None, max_iterations=2000, min_inliers=4, seed=0, *, confidence=0.9999, refit=True, auto_refit=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -82,6 +86,7 @@ const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
     *,
     confidence=RansacParams::DEFAULT_HOMOGRAPHY.confidence,
     refit=RansacParams::DEFAULT_HOMOGRAPHY.refit,
+    auto_refit=false,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_homography_py(
@@ -95,6 +100,7 @@ pub fn find_homography_py(
     seed: Option<u64>,
     confidence: f64,
     refit: bool,
+    auto_refit: bool,
 ) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray1<u8>>)> {
     let (x1, x2) = unpack_point_pair(&pts1, &pts2)?;
     let n = x1.len();
@@ -120,6 +126,7 @@ pub fn find_homography_py(
                 random_seed: seed,
                 confidence,
                 refit,
+                auto_refit,
             };
             let res = py
                 .detach(|| ransac_homography_fn(&x1, &x2, &params))
@@ -164,6 +171,10 @@ pub fn find_homography_py(
 ///     confidence: target probability of an all-inlier minimal sample, finite
 ///         and strictly in `(0, 1)` (RANSAC only; default 0.999999, Rust
 ///         `RansacParams::DEFAULT`).
+///     auto_refit: With refit enabled, select refinement by max_iterations
+///         (default False). F uses two capped eight-point fits without DEGENSAC through
+///         50 draws, then final-only LO with DEGENSAC through 150. Larger budgets keep
+///         full refinement. Latency can jump at cutoffs.
 ///     refit: LO-RANSAC: from draw `min(25, max_iterations)` on, refine
 ///         every new best minimal model with least
 ///         squares on random samples of its inliers followed by annealed
@@ -190,7 +201,7 @@ pub fn find_homography_py(
 ///     ```
 #[pyfunction(name = "find_fundamental")]
 #[pyo3(
-    text_signature = "(pts1, pts2, method=8, ransac_threshold=0.5, max_iterations=1000, min_inliers=8, seed=0, *, solver='7point', confidence=0.999999, refit=True)"
+    text_signature = "(pts1, pts2, method=8, ransac_threshold=0.5, max_iterations=1000, min_inliers=8, seed=0, *, solver='7point', confidence=0.999999, refit=True, auto_refit=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -204,6 +215,7 @@ pub fn find_homography_py(
     solver="7point",
     confidence=RansacParams::DEFAULT.confidence,
     refit=RansacParams::DEFAULT.refit,
+    auto_refit=false,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_fundamental_py(
@@ -218,6 +230,7 @@ pub fn find_fundamental_py(
     solver: &str,
     confidence: f64,
     refit: bool,
+    auto_refit: bool,
 ) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray1<u8>>)> {
     let ransac_solver = match solver {
         "7point" => ransac_fundamental_fn,
@@ -245,6 +258,7 @@ pub fn find_fundamental_py(
                 random_seed: seed,
                 confidence,
                 refit,
+                auto_refit,
             };
             let res = py
                 .detach(|| ransac_solver(&x1, &x2, &params))
@@ -287,6 +301,10 @@ pub fn find_fundamental_py(
 ///     confidence: target probability of an all-inlier 5-point sample, finite
 ///         and strictly in `(0, 1)` (default 0.999999, Rust
 ///         `RansacParams::DEFAULT`).
+///     auto_refit: With refit enabled, select refinement by max_iterations
+///         (default False). E uses two capped fits through 5 draws, then one inner
+///         repetition and capped polish through 20. Larger budgets keep full refinement.
+///         Latency can jump at cutoffs.
 ///     refit: LO-RANSAC: from draw `min(25, max_iterations)` on, refine
 ///         every new best minimal model by inner RANSAC: linear
 ///         eight-point fits on samples of its inliers, each projected to the
@@ -305,7 +323,7 @@ pub fn find_fundamental_py(
 ///         or `ransac_threshold`, insufficient points, or RANSAC failure.
 #[pyfunction(name = "find_essential")]
 #[pyo3(
-    text_signature = "(pts1, pts2, k1, k2=None, *, ransac_threshold=0.75, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True)"
+    text_signature = "(pts1, pts2, k1, k2=None, *, ransac_threshold=0.75, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True, auto_refit=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -319,6 +337,7 @@ pub fn find_fundamental_py(
     seed=RansacParams::DEFAULT_ESSENTIAL.random_seed,
     confidence=RansacParams::DEFAULT_ESSENTIAL.confidence,
     refit=RansacParams::DEFAULT_ESSENTIAL.refit,
+    auto_refit=false,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_essential_py(
@@ -333,6 +352,7 @@ pub fn find_essential_py(
     seed: Option<u64>,
     confidence: f64,
     refit: bool,
+    auto_refit: bool,
 ) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray1<u8>>)> {
     let (x1, x2) = unpack_point_pair(&pts1, &pts2)?;
     let k1_mat = unpack_mat3(&k1)?;
@@ -348,6 +368,7 @@ pub fn find_essential_py(
         random_seed: seed,
         confidence,
         refit,
+        auto_refit,
     };
     let res = py
         .detach(|| ransac_essential_5pt_fn(&x1, &x2, &k1_mat, &k2_mat, &params))
@@ -379,6 +400,9 @@ pub fn find_essential_py(
 ///     confidence: target probability of an all-inlier 5-point sample, finite
 ///         and strictly in `(0, 1)` (default 0.999999, Rust
 ///         `RansacParams::DEFAULT_NORMALIZED`).
+///     auto_refit: With refit enabled, select refinement by max_iterations
+///         (default False). Uses the same draw cutoffs as find_essential. Larger budgets
+///         keep full refinement. Latency can jump at cutoffs.
 ///     refit: LO-RANSAC, as in `find_essential` (default `True`).
 ///
 /// Returns:
@@ -390,7 +414,7 @@ pub fn find_essential_py(
 ///         or `ransac_threshold`, insufficient points, or RANSAC failure.
 #[pyfunction(name = "find_essential_normalized")]
 #[pyo3(
-    text_signature = "(pts1, pts2, *, ransac_threshold=0.00075, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True)"
+    text_signature = "(pts1, pts2, *, ransac_threshold=0.00075, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True, auto_refit=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -402,6 +426,7 @@ pub fn find_essential_py(
     seed=RansacParams::DEFAULT_NORMALIZED.random_seed,
     confidence=RansacParams::DEFAULT_NORMALIZED.confidence,
     refit=RansacParams::DEFAULT_NORMALIZED.refit,
+    auto_refit=false,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_essential_normalized_py(
@@ -414,6 +439,7 @@ pub fn find_essential_normalized_py(
     seed: Option<u64>,
     confidence: f64,
     refit: bool,
+    auto_refit: bool,
 ) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray1<u8>>)> {
     let (x1, x2) = unpack_point_pair(&pts1, &pts2)?;
     require_valid_confidence(confidence)?;
@@ -424,6 +450,7 @@ pub fn find_essential_normalized_py(
         random_seed: seed,
         confidence,
         refit,
+        auto_refit,
     };
     let res = py
         .detach(|| ransac_essential_5pt_normalized_fn(&x1, &x2, &params))

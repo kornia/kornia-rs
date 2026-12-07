@@ -226,6 +226,7 @@ def test_canonical_signatures_expose_shared_defaults():
         "solver": "7point",
         "confidence": 0.999999,
         "refit": True,
+        "auto_refit": False,
     }
     assert defaults(kr.k3d.find_homography) == {
         "method": 0,
@@ -235,6 +236,7 @@ def test_canonical_signatures_expose_shared_defaults():
         "seed": 0,
         "confidence": 0.9999,
         "refit": True,
+        "auto_refit": False,
     }
     assert defaults(kr.k3d.find_essential) == {
         "k2": None,
@@ -244,6 +246,7 @@ def test_canonical_signatures_expose_shared_defaults():
         "seed": 0,
         "confidence": 0.999999,
         "refit": True,
+        "auto_refit": False,
     }
     assert defaults(kr.k3d.find_essential_normalized) == {
         "ransac_threshold": 0.00075,
@@ -252,6 +255,7 @@ def test_canonical_signatures_expose_shared_defaults():
         "seed": 0,
         "confidence": 0.999999,
         "refit": True,
+        "auto_refit": False,
     }
     assert defaults(kr.k3d.solve_pnp_ransac) == {
         "method": ...,
@@ -264,6 +268,7 @@ def test_canonical_signatures_expose_shared_defaults():
         "sprt_epsilon": 0.5,
         "sprt_delta": 0.01,
         "refit": True,
+        "auto_refit": False,
     }
     assert defaults(kr.k3d.solve_pnp_ransac_normalized) == {
         "method": ...,
@@ -276,6 +281,7 @@ def test_canonical_signatures_expose_shared_defaults():
         "sprt_epsilon": 0.5,
         "sprt_delta": 0.01,
         "refit": True,
+        "auto_refit": False,
     }
 
 
@@ -309,3 +315,36 @@ def test_inputs_may_be_strided_views_or_fortran_order():
     )
     for g, w in zip(got, want):
         np.testing.assert_array_equal(g, w)
+
+@pytest.mark.parametrize("model", ["f", "e", "en", "h", "pnp", "pnp_normalized"])
+def test_auto_refit_is_per_call(model):
+    k3d = kr.k3d
+    if model == "h":
+        solve, args = k3d.find_homography, _noisy_planar_scene(n=300)
+    elif model.startswith("pnp"):
+        rng = np.random.default_rng(11)
+        world = rng.uniform([-1, -1, 3], [1, 1, 7], (300, 3))
+        image = world[:, :2] / world[:, 2:] + rng.normal(0, 0.001, (300, 2))
+        if model == "pnp":
+            solve, args = k3d.solve_pnp_ransac, (world, image * 800 + [320, 240], K_MAT)
+        else:
+            solve, args = k3d.solve_pnp_ransac_normalized, (world, image)
+    else:
+        a, b = _noisy_fundamental_scene(n=300, outliers=10)
+        if model == "f":
+            solve, args = k3d.find_fundamental, (a, b)
+        elif model == "e":
+            solve, args = k3d.find_essential, (a, b, K_MAT)
+        else:
+            solve = k3d.find_essential_normalized
+            args = ((a - [320, 240]) / 800, (b - [320, 240]) / 800)
+
+    kw = {"method": 8} if model == "h" else {}
+    full = solve(*args, max_iterations=10, **kw)
+    auto = solve(*args, max_iterations=10, auto_refit=True, **kw)
+    assert not np.array_equal(auto[0], full[0])
+    for draws, refit in [(10, False), (1001, True)]:
+        expected = solve(*args, max_iterations=draws, refit=refit, **kw)
+        actual = solve(*args, max_iterations=draws, refit=refit, auto_refit=True, **kw)
+        for a, b in zip(expected, actual, strict=True):
+            np.testing.assert_array_equal(a, b)

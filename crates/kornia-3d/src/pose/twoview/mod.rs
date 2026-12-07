@@ -202,6 +202,21 @@ pub struct RansacParams {
     /// inliers; the final polish runs after sampling and does not change when
     /// it stops. `false` returns the best minimal-sample model.
     pub refit: bool,
+    /// With [`Self::refit`], choose refinement once from the requested draw
+    /// cap. Defaults to false (the full schedule described above). Adaptive
+    /// stopping does not change the choice. Crossing a cutoff can increase
+    /// latency abruptly and change the returned model.
+    ///
+    /// At small caps, fit twice on at most 128 matches, first broadly and
+    /// then tightly, without in-loop LO or DEGENSAC. At intermediate caps,
+    /// optimize the winning seed once after sampling. Larger caps use full LO.
+    ///
+    /// | Model | Two fits through | Final-only LO through |
+    /// |---|---:|---:|
+    /// | Essential | 5 | 20 (one inner repetition and capped polish) |
+    /// | Fundamental | 50 | 150 (all repetitions and DEGENSAC) |
+    /// | Homography | 100 | 1000 (annealed DLT capped at 128) |
+    pub auto_refit: bool,
 }
 
 impl RansacParams {
@@ -230,6 +245,7 @@ impl RansacParams {
         random_seed: Some(0),
         confidence: 0.999999,
         refit: true,
+        auto_refit: false,
     };
 
     /// Defaults for [`ransac_homography`]: a 16 px threshold with 2000

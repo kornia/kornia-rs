@@ -229,17 +229,35 @@ impl Scratch {
         self.idx.len()
     }
 
-    /// Keep at most `cap` entries of `self.idx`, an even stride through
-    /// them; zero keeps all.
     fn thin(&mut self, cap: usize) {
-        let len = self.idx.len();
+        Sample::Stride(cap).apply(&mut self.idx);
+    }
+}
+
+/// Deterministic subsampling in input order. Existing LO and AP3P take the
+/// first index of each interval. Short two-view fits use its midpoint.
+#[derive(Clone, Copy)]
+pub(crate) enum Sample {
+    All,
+    Stride(usize),
+    Midpoints(usize),
+}
+
+impl Sample {
+    fn apply(self, idx: &mut Vec<usize>) {
+        let len = idx.len();
+        let (cap, offset) = match self {
+            Self::All => return,
+            Self::Stride(cap) => (cap, 0),
+            Self::Midpoints(cap) => (cap, len / 2),
+        };
         if cap == 0 || len <= cap {
             return;
         }
         for k in 0..cap {
-            self.idx[k] = self.idx[k * len / cap];
+            idx[k] = idx[(k * len + offset) / cap];
         }
-        self.idx.truncate(cap);
+        idx.truncate(cap);
     }
 }
 
@@ -582,6 +600,7 @@ pub(crate) struct RobustPolish {
     pub set: f64,
     /// Iteration cap.
     pub iterations: usize,
+    sample: Sample,
     res: Vec<f64>,
     idx: Vec<usize>,
 }
@@ -607,9 +626,15 @@ impl RobustPolish {
             width,
             set,
             iterations,
+            sample: Sample::All,
             res: Vec::new(),
             idx: Vec::new(),
         }
+    }
+
+    pub(crate) fn sampled(mut self, sample: Sample) -> Self {
+        self.sample = sample;
+        self
     }
 
     /// How many observations the last [`PolishStep::polish`] selected.
@@ -621,6 +646,7 @@ impl RobustPolish {
 impl<P: RobustRefine> PolishStep<P> for RobustPolish {
     fn polish(&mut self, problem: &P, model: &P::Model) -> Option<P::Model> {
         near(problem, model, self.set, &mut self.res, &mut self.idx);
+        self.sample.apply(&mut self.idx);
         if self.idx.len() < problem.min_fit() {
             return None;
         }
@@ -634,9 +660,10 @@ impl<P: RobustRefine> PolishStep<P> for RobustPolish {
     }
 }
 
-/// One least-squares fit ([`LeastSquaresFit`]) on the observations within
-/// `set` thresholds of the winner.
+/// Least-squares polish, optionally starting with a wider fit and reselecting.
 pub(crate) struct LeastSquaresPolish<M> {
+    first: Option<f64>,
+    sample: Sample,
     /// Refit set radius in thresholds.
     pub set: f64,
     res: Vec<f64>,
@@ -655,22 +682,47 @@ impl<M> LeastSquaresPolish<M> {
     pub(crate) const fn new(set: f64) -> Self {
         Self {
             set,
+            first: None,
+            sample: Sample::All,
             res: Vec::new(),
             idx: Vec::new(),
             models: Vec::new(),
         }
     }
-}
 
-impl<P: LeastSquaresFit> PolishStep<P> for LeastSquaresPolish<P::Model> {
-    fn polish(&mut self, problem: &P, model: &P::Model) -> Option<P::Model> {
-        near(problem, model, self.set, &mut self.res, &mut self.idx);
+    pub(crate) fn two_pass(first: f64, set: f64, cap: usize) -> Self {
+        Self {
+            first: Some(first),
+            sample: Sample::Midpoints(cap),
+            ..Self::new(set)
+        }
+    }
+
+    fn fit<P: LeastSquaresFit<Model = M>>(
+        &mut self,
+        problem: &P,
+        model: &M,
+        radius: f64,
+    ) -> Option<M> {
+        near(problem, model, radius, &mut self.res, &mut self.idx);
+        self.sample.apply(&mut self.idx);
         if self.idx.len() < problem.min_fit() {
             return None;
         }
         self.models.clear();
         problem.fit(&self.idx, &mut self.models);
         self.models.pop()
+    }
+}
+
+impl<P: LeastSquaresFit> PolishStep<P> for LeastSquaresPolish<P::Model> {
+    fn polish(&mut self, problem: &P, model: &P::Model) -> Option<P::Model> {
+        if let Some(radius) = self.first {
+            let first = self.fit(problem, model, radius)?;
+            self.fit(problem, &first, self.set).or(Some(first))
+        } else {
+            self.fit(problem, model, self.set)
+        }
     }
 }
 
@@ -1062,6 +1114,17 @@ mod tests {
         let refined = line.refined.borrow();
         assert_eq!(refined.len(), 1);
         assert_eq!(refined[0], (vec![0, 1, 2, 3, 4], 4.0), "set 1×, width² 4");
+    }
+
+    #[test]
+    fn midpoint_sample_and_two_pass_fallback() {
+        let mut idx: Vec<_> = (0..10).collect();
+        Sample::Midpoints(3).apply(&mut idx);
+        assert_eq!(idx, [1, 5, 8]);
+        // The broad fit succeeds. No observation is close to its mean.
+        let line = Line::new(vec![0., 2.]);
+        let mut polish = LeastSquaresPolish::two_pass(3., 0.1, 128);
+        assert_eq!(polish.polish(&line, &0.), Some(1.));
     }
 
     #[test]
