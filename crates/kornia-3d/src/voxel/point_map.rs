@@ -983,7 +983,9 @@ mod tests {
     #[test]
     fn first_slots_sparse_matches_the_dense_table() {
         let mut rnd = rng(11);
-        for (len, distinct) in [(1usize, 1usize), (64, 20), (4096, 300), (100_000, 5000)] {
+        // Every row keeps distinct + 2 (the wraparound keys) <= len, so the
+        // 2 * len table never fills.
+        for (len, distinct) in [(4usize, 1usize), (64, 20), (4096, 300), (100_000, 5000)] {
             let slots = (2 * len).next_power_of_two();
             let log2 = slots.trailing_zeros();
             let mut keys: Vec<u64> = (0..distinct)
