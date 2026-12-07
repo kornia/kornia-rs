@@ -168,7 +168,7 @@ def chart(split, panel, left, top, zoom=False):
 
 
 for split, title in [
-    ("held", "Held-out records"),
+    ("held", "Validation records (reused for F recovery)"),
     ("dev", "Records used during development"),
 ]:
     out = [
