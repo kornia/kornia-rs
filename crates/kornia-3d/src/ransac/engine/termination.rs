@@ -139,7 +139,9 @@ impl AdaptiveCap {
     }
 
     /// Run exactly `max_draws` draws: no confidence, full-support,
-    /// stagnation or sampler stop. Set from the draft `fixed_draws` flag.
+    /// stagnation or sampler stop. Production caps take this from the draft
+    /// `fixed_draws` flag; tests set it here.
+    #[cfg(test)]
     pub(crate) fn with_fixed_draws(mut self, fixed: bool) -> Self {
         self.fixed = fixed;
         self
