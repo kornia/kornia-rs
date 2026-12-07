@@ -168,8 +168,9 @@ pub fn align_to_map(
         return out;
     }
     let k2 = kernel * kernel;
-    // Per point, the slab ids around its last voxel: a point that stays in
-    // its voxel between steps skips the hash probes.
+    // Per point, the slab ids around its last voxel and its last nearest
+    // point: a point that stays in its voxel skips the hash probes, and often
+    // the search.
     let mut caches = vec![NeighbourIds::EMPTY; scan.len()];
     for it in 0..params.max_iterations {
         let r = pose.r.matrix();

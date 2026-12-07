@@ -377,8 +377,9 @@ impl VoxelPointMap {
 
     /// [`Self::closest_within`], reusing the neighbour slab ids `cache` holds
     /// for the query's voxel (looked up on first use, cleared when the voxel
-    /// changes). The map must not change while a cache is in use. Same result
-    /// as [`Self::closest_within`].
+    /// changes), and its last nearest point while the query has provably not
+    /// moved past another one. The map must not change while a cache is in
+    /// use. Same result as [`Self::closest_within`].
     #[inline]
     pub(crate) fn closest_within_cached(
         &self,
@@ -417,6 +418,7 @@ impl VoxelPointMap {
         cache.nn = NO_NN;
         if let Some((_, d2)) = found.best {
             cache.last = *query;
+            debug_assert!(found.at < NO_NN as usize);
             cache.nn = found.at as u32;
             cache.d1 = d2.sqrt();
             cache.rest = found.rest.sqrt();
@@ -794,19 +796,26 @@ mod tests {
         let mut map = VoxelPointMap::new(1.0, 100).unwrap();
         map.add_points(&[[0.40, 0.5, 0.5], [0.60, 0.5, 0.5], [0.5, 0.9, 0.5]]);
         assert_eq!(map.num_points(), 3);
+        let mut reused = 0;
         for step in [1e-3, 1e-7, 1e-12] {
-            let mut cache = NeighbourIds::EMPTY;
-            let mut x = 0.49;
-            while x < 0.51 {
-                let q = [x, 0.5, 0.5];
-                assert_eq!(
-                    map.closest_within_cached(&q, 1.0, &mut cache),
-                    map.closest_within(&q, 1.0),
-                    "{q:?}"
-                );
-                x += if (x - 0.5).abs() < 1e-6 { step } else { 1e-4 };
+            // Out and back with one cache, so the old nearest is met again.
+            for dir in [1.0, -1.0] {
+                let mut cache = NeighbourIds::EMPTY;
+                let mut x = 0.5 - 0.01 * dir;
+                while (x - 0.5) * dir < 0.01 {
+                    let q = [x, 0.5, 0.5];
+                    assert_eq!(
+                        map.closest_within_cached(&q, 1.0, &mut cache),
+                        map.closest_within(&q, 1.0),
+                        "{q:?}"
+                    );
+                    // A full search records its query; a reuse does not.
+                    reused += (cache.last != q) as usize;
+                    x += dir * if (x - 0.5).abs() < 1e-6 { step } else { 1e-4 };
+                }
             }
         }
+        assert!(reused > 0);
     }
 
     /// Grid-quantised points and queries on voxel faces (where `floor` and
