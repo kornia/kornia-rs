@@ -1461,7 +1461,8 @@ fn back_substitute_reduced(mz: &[[f64; 10]; 10], z: f64) -> Option<(f64, f64)> {
 /// 4. Build the 10×10 multiplication-by-z action matrix `M_z` in that basis.
 /// 5. Real eigenvalues of `M_z`: Sturm bracketing of its characteristic
 ///    polynomial (from the Hessenberg form), with the Francis double-shift QR
-///    iteration as fallback (see [`real_roots_sturm`] and [`eigenvalues_10`]).
+///    iteration as fallback (see the private `real_roots_sturm` and
+///    `eigenvalues_10`).
 /// 6. For each real z, recover `(x, y)` from the right null-vector of
 ///    `M_z − z·I`, then assemble `E = x·X + y·Y + z·Z + W`.
 pub fn essential_5pt(x1_norm: &[Vec2F64; 5], x2_norm: &[Vec2F64; 5]) -> Vec<Mat3F64> {
