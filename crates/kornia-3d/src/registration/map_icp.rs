@@ -2,7 +2,7 @@
 //! adaptive correspondence threshold of KISS-ICP (Vizzo et al., RA-L 2023).
 
 use crate::parallel::prelude::*;
-use kornia_algebra::{Mat6F64, SMatF64, SVecF64, Vec3F64, Vec6F64, SE3F64};
+use kornia_algebra::{Mat3F64, Mat6F64, SMatF64, SVecF64, Vec3F64, Vec6F64, SE3F64};
 
 use crate::voxel::{NeighbourIds, VoxelPointMap};
 
@@ -157,6 +157,77 @@ pub fn align_to_map(
     params: &MapIcpParams,
 ) -> MapIcpResult {
     debug_assert!(kernel > 0.0, "kernel must be positive, got {kernel}");
+    if map.is_empty() || scan.is_empty() {
+        return MapIcpResult {
+            pose: *initial,
+            iterations: 0,
+            num_correspondences: 0,
+            information: [[0.0; 6]; 6],
+        };
+    }
+    let k2 = kernel * kernel;
+    // Per point, the slab ids around its last voxel and its last nearest
+    // point: a point that stays in its voxel skips the hash probes, and often
+    // the search.
+    let mut caches = vec![NeighbourIds::EMPTY; scan.len()];
+    let chunk_sums = |chunk: &[[f64; 3]], cache: &mut [NeighbourIds], r: &Mat3F64, t: Vec3F64| {
+        let mut acc = [0.0; ACC];
+        for (s, cache) in chunk.iter().zip(cache) {
+            let v = *r * Vec3F64::from_array(*s) + t;
+            let p = [v.x, v.y, v.z];
+            if let Some((q, d2)) = map.closest_within_cached(&p, max_distance, cache) {
+                let w = k2 / ((kernel + d2) * (kernel + d2));
+                accumulate(&mut acc, &p, &q, w);
+            }
+        }
+        acc
+    };
+    // Fixed chunks summed in order: bit-reproducible whatever the thread
+    // count or work stealing. A few chunks run on the calling thread: a
+    // round trip through the pool per iteration costs more than it saves.
+    if scan.len() <= SERIAL_CHUNKS * CHUNK {
+        return gauss_newton(initial, params, |r, t| {
+            sum_parts(
+                scan.chunks(CHUNK)
+                    .zip(caches.chunks_mut(CHUNK))
+                    .map(|(c, k)| chunk_sums(c, k, r, t)),
+            )
+        });
+    }
+    #[cfg(feature = "rayon")]
+    if crate::parallel::current_num_threads() > 1 {
+        return team::align(scan, &mut caches, &chunk_sums, |sums| {
+            gauss_newton(initial, params, sums)
+        });
+    }
+    gauss_newton(initial, params, |r, t| {
+        let parts: Vec<[f64; ACC]> = scan
+            .par_chunks(CHUNK)
+            .zip(caches.par_chunks_mut(CHUNK))
+            .map(|(c, k)| chunk_sums(c, k, r, t))
+            .collect();
+        sum_parts(parts)
+    })
+}
+
+/// Sums per-chunk accumulators in chunk order.
+fn sum_parts(parts: impl IntoIterator<Item = [f64; ACC]>) -> [f64; ACC] {
+    let mut acc = [0.0; ACC];
+    for part in parts {
+        for (a, b) in acc.iter_mut().zip(&part) {
+            *a += b;
+        }
+    }
+    acc
+}
+
+/// Gauss-Newton from `initial`: each step asks `sums(R, t)` for the
+/// normal-equation accumulator at the current pose.
+fn gauss_newton(
+    initial: &SE3F64,
+    params: &MapIcpParams,
+    mut sums: impl FnMut(&Mat3F64, Vec3F64) -> [f64; ACC],
+) -> MapIcpResult {
     let mut pose = *initial;
     let mut out = MapIcpResult {
         pose,
@@ -164,49 +235,8 @@ pub fn align_to_map(
         num_correspondences: 0,
         information: [[0.0; 6]; 6],
     };
-    if map.is_empty() || scan.is_empty() {
-        return out;
-    }
-    let k2 = kernel * kernel;
-    // Per point, the slab ids around its last voxel and its last nearest
-    // point: a point that stays in its voxel skips the hash probes, and often
-    // the search.
-    let mut caches = vec![NeighbourIds::EMPTY; scan.len()];
     for it in 0..params.max_iterations {
-        let r = pose.r.matrix();
-        let t = pose.t;
-        let chunk_sums = |(chunk, cache): (&[[f64; 3]], &mut [NeighbourIds])| {
-            let mut acc = [0.0; ACC];
-            for (s, cache) in chunk.iter().zip(cache) {
-                let v = r * Vec3F64::from_array(*s) + t;
-                let p = [v.x, v.y, v.z];
-                if let Some((q, d2)) = map.closest_within_cached(&p, max_distance, cache) {
-                    let w = k2 / ((kernel + d2) * (kernel + d2));
-                    accumulate(&mut acc, &p, &q, w);
-                }
-            }
-            acc
-        };
-        // Fixed chunks summed in order: bit-reproducible whatever the thread
-        // count or work stealing. A few chunks run on the calling thread: a
-        // round trip through the pool per iteration costs more than it saves.
-        let parts: Vec<[f64; ACC]> = if scan.len() <= SERIAL_CHUNKS * CHUNK {
-            scan.chunks(CHUNK)
-                .zip(caches.chunks_mut(CHUNK))
-                .map(chunk_sums)
-                .collect()
-        } else {
-            scan.par_chunks(CHUNK)
-                .zip(caches.par_chunks_mut(CHUNK))
-                .map(chunk_sums)
-                .collect()
-        };
-        let mut acc = [0.0; ACC];
-        for part in &parts {
-            for (a, b) in acc.iter_mut().zip(part) {
-                *a += b;
-            }
-        }
+        let acc = sums(&pose.r.matrix(), pose.t);
         let (mut h, g) = unpack(&acc);
         if params.planar {
             for a in 0..6 {
@@ -252,6 +282,138 @@ pub fn align_to_map(
     }
     out.pose = pose;
     out
+}
+
+/// One parallel region for a whole alignment: the pool's workers stay in it
+/// between Gauss-Newton steps (spin, then yield) instead of being woken for
+/// each step. Chunks are claimed by a ticket `(step << 32) | next chunk`, and
+/// each chunk's sum lands in its own slot, summed in chunk order: the same
+/// bits as the `par_chunks` path.
+#[cfg(feature = "rayon")]
+mod team {
+    use super::{Mat3F64, NeighbourIds, Vec3F64, ACC, CHUNK};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+    use std::sync::Mutex;
+
+    /// Ticket step that tells workers to leave.
+    const STOP: u64 = u32::MAX as u64;
+
+    /// Spins before a waiting thread starts yielding.
+    const SPINS: u32 = 20_000;
+
+    /// Broadcasts STOP when dropped, so workers leave even if the calling
+    /// thread unwinds.
+    struct StopOnDrop<'a>(&'a AtomicU64);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(STOP << 32, Release);
+        }
+    }
+
+    fn wait(spins: &mut u32) {
+        *spins += 1;
+        if *spins < SPINS {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Runs `solve` with a `sums(R, t)` that splits the work over the team.
+    pub(super) fn align<S, R>(
+        scan: &[[f64; 3]],
+        caches: &mut [NeighbourIds],
+        chunk_sums: &S,
+        solve: impl FnOnce(&mut dyn FnMut(&Mat3F64, Vec3F64) -> [f64; ACC]) -> R + Send,
+    ) -> R
+    where
+        S: Fn(&[[f64; 3]], &mut [NeighbourIds], &Mat3F64, Vec3F64) -> [f64; ACC] + Sync,
+        R: Send,
+    {
+        let chunks = scan.len().div_ceil(CHUNK);
+        let slots: Vec<Mutex<(&mut [NeighbourIds], [f64; ACC])>> = caches
+            .chunks_mut(CHUNK)
+            .map(|c| Mutex::new((c, [0.0; ACC])))
+            .collect();
+        // The pose of the current step, its number, and the ticket.
+        let pose = Mutex::new((0u64, Mat3F64::IDENTITY, Vec3F64::ZERO));
+        let ticket = AtomicU64::new(chunks as u64);
+        let (done, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+        // Claims and sums chunks of the current step. The caller returns
+        // when none is left; workers wait for the next step or STOP.
+        let work = |caller: bool| {
+            let (mut step, mut r, mut t) = *pose.lock().unwrap_or_else(|e| e.into_inner());
+            let mut spins = 0;
+            loop {
+                let tk = ticket.load(Acquire);
+                let (s, i) = (tk >> 32, (tk & 0xffff_ffff) as usize);
+                if s == STOP {
+                    return;
+                }
+                if s != step {
+                    (step, r, t) = *pose.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                if i >= chunks {
+                    if caller {
+                        return;
+                    }
+                    wait(&mut spins);
+                    continue;
+                }
+                if ticket
+                    .compare_exchange(tk, tk + 1, AcqRel, Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                spins = 0;
+                let mut slot = slots[i].lock().unwrap_or_else(|e| e.into_inner());
+                let (cache, sum) = &mut *slot;
+                *sum = chunk_sums(
+                    &scan[i * CHUNK..(i * CHUNK + CHUNK).min(scan.len())],
+                    cache,
+                    &r,
+                    t,
+                );
+                drop(slot);
+                done.fetch_add(1, AcqRel);
+            }
+        };
+        let worker = || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(false))).is_err() {
+                failed.store(true, Release);
+            }
+        };
+        let mut result = None;
+        rayon::scope(|sc| {
+            let _stop = StopOnDrop(&ticket);
+            for _ in 1..rayon::current_num_threads().min(chunks) {
+                sc.spawn(|_| worker());
+            }
+            let mut step = 0u64;
+            let mut sums = |r: &Mat3F64, t: Vec3F64| {
+                step += 1;
+                *pose.lock().unwrap_or_else(|e| e.into_inner()) = (step, *r, t);
+                done.store(0, Release);
+                ticket.store(step << 32, Release);
+                work(true);
+                let mut spins = 0;
+                while done.load(Acquire) < chunks {
+                    assert!(!failed.load(Acquire), "a map ICP worker panicked");
+                    wait(&mut spins);
+                }
+                super::sum_parts(
+                    slots
+                        .iter()
+                        .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).1),
+                )
+            };
+            result = Some(solve(&mut sums));
+        });
+        result.expect("solve ran in the scope")
+    }
 }
 
 /// KISS-ICP's adaptive correspondence threshold: the RMS of past model
