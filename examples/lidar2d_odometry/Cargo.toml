@@ -23,4 +23,4 @@ rayon = { workspace = true, optional = true }
 default = ["rayon"]
 # Parallel kornia-3d paths and near-chain matches; --no-default-features
 # matches the chains one by one.
-rayon = ["kornia-3d/rayon", "dep:rayon"]
+rayon = ["dep:rayon", "kornia-3d/rayon"]

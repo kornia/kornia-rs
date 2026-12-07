@@ -23,4 +23,4 @@ serde_json = { workspace = true }
 [features]
 default = ["rayon"]
 # Parallel kornia-3d paths; --no-default-features builds the serial example.
-rayon = ["kornia-3d/rayon", "dep:rayon"]
+rayon = ["dep:rayon", "kornia-3d/rayon"]
