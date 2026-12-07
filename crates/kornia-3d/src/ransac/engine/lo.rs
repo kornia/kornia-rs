@@ -7,22 +7,27 @@
 //! chosen on the #1463 mAA-against-time frontier (CVPR 2020 RANSAC tutorial
 //! data):
 //!
-//! | Problem | Local optimization |
-//! |---|---|
-//! | Fundamental | [`InnerRansac`]: non-minimal samples of the inliers, each followed by annealed least squares |
-//! | Essential | [`RobustLm`]: Levenberg–Marquardt in `(R, t)`, Geman-McClure loss, width from the seed's inlier noise |
-//! | Homography | [`AnnealedLsq`]: one pass of DLT refits from 4× the threshold down to it, at most 512 inliers each |
-//! | PnP | [`RobustLm`]: Levenberg–Marquardt with a Huber loss on the seed's inliers |
+//! | Problem | Local optimization | Final polish ([`FinalPolish`]) |
+//! |---|---|---|
+//! | Fundamental | [`InnerRansac`]: non-minimal samples of the inliers, each followed by annealed least squares | [`RobustPolish`]: Cauchy LM on the Sampson error within 4× the threshold |
+//! | Essential | [`InnerRansac`]: the same, each fit a linear eight-point estimate projected to the essential manifold and refined by Levenberg–Marquardt in `(R, t)` | [`RobustPolish`]: Cauchy LM within the threshold |
+//! | Homography | [`AnnealedLsq`]: one pass of DLT refits from 4× the threshold down to it, at most 512 inliers each | [`LeastSquaresPolish`]: one DLT within half the threshold |
+//! | PnP | [`RobustLm`]: Levenberg–Marquardt with a Huber loss on the seed's inliers | Huber LM within 1.5× the threshold (in the PnP schedule) |
 //!
-//! Every derived model is scored exhaustively at the run's threshold and
-//! offered to the incumbent under [`Ties::Strict`]. A chain started from a
-//! seed advances on its own running best, so a seed weaker than the
-//! incumbent is still polished.
+//! Every derived model is scored at the run's threshold and offered to the
+//! incumbent under [`Ties::Strict`]; a candidate that cannot tie its chain is
+//! dropped by the scorer's pruning bound, since the chain never scores above
+//! the incumbent. A chain started from a seed advances on its own running
+//! best, so a seed weaker than the incumbent is still polished. The final
+//! polish runs once after sampling and returns its model with that model's
+//! own mask, whether or not it scores better (#1463: on the evaluation pairs
+//! a polish installed only when it improves the score loses half its gain).
 
 use super::{
-    LocalOptimizer, Objective, Problem, Score, Scorer, Seed, StageContext, Termination, Ties,
+    LocalOptimizer, Objective, Problem, Schedule, Score, Scorer, Seed, StageContext, Termination,
+    Ties,
 };
-use crate::ransac::kernels::{GemanMcClureKernel, HuberKernel, RobustKernel, RobustKernelKind};
+use crate::ransac::kernels::{CauchyKernel, HuberKernel, RobustKernel, RobustKernelKind};
 use rand::Rng;
 
 /// No local optimization runs before this many draws (Lebeda, Matas and
@@ -117,10 +122,10 @@ pub(crate) trait RobustRefine: LocalFit {
 /// [`crate::ransac::kernels`], whose `rho` and `weight` it forwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Loss {
-    /// [`GemanMcClureKernel`]: `ρ(r²) = r² / (1 + r²/c²)`.
-    GemanMcClure,
     /// [`HuberKernel`]: quadratic up to `c`, linear beyond.
     Huber,
+    /// [`CauchyKernel`]: `ρ(r²) = c² ln(1 + r²/c²)`.
+    Cauchy,
 }
 
 impl Loss {
@@ -128,8 +133,8 @@ impl Loss {
     #[inline]
     pub(crate) fn rho(self, r2: f64, c2: f64) -> f64 {
         match self {
-            Loss::GemanMcClure => GemanMcClureKernel.rho(r2, c2),
             Loss::Huber => HuberKernel.rho(r2, c2),
+            Loss::Cauchy => CauchyKernel.rho(r2, c2),
         }
     }
 
@@ -137,18 +142,17 @@ impl Loss {
     #[inline]
     pub(crate) fn weight(self, r2: f64, c2: f64) -> f64 {
         match self {
-            Loss::GemanMcClure => GemanMcClureKernel.weight(r2, c2),
             Loss::Huber => HuberKernel.weight(r2, c2),
+            Loss::Cauchy => CauchyKernel.weight(r2, c2),
         }
     }
 
-    /// The [`RobustKernelKind`] of this loss, for refiners configured by
-    /// one; `None` when that enum has no such kernel.
+    /// The [`RobustKernelKind`] of this loss, for refiners configured by one.
     #[inline]
-    pub(crate) fn kernel_kind(self) -> Option<RobustKernelKind> {
+    pub(crate) fn kernel_kind(self) -> RobustKernelKind {
         match self {
-            Loss::GemanMcClure => None,
-            Loss::Huber => Some(RobustKernelKind::Huber),
+            Loss::Huber => RobustKernelKind::Huber,
+            Loss::Cauchy => RobustKernelKind::Cauchy,
         }
     }
 }
@@ -172,15 +176,7 @@ impl Scratch {
     /// Indices whose scaled residual under `model` is at most `mult²`, into
     /// `self.idx`; returns how many.
     fn inliers_at<P: LocalFit>(&mut self, problem: &P, model: &P::Model, mult: f64) -> usize {
-        self.residuals.resize(problem.num_observations(), 0.0);
-        problem.scaled_residuals(model, &mut self.residuals);
-        let bound = mult * mult;
-        self.idx.clear();
-        for (i, &r) in self.residuals.iter().enumerate() {
-            if r <= bound {
-                self.idx.push(i);
-            }
-        }
+        near(problem, model, mult, &mut self.residuals, &mut self.idx);
         self.idx.len()
     }
 
@@ -216,7 +212,14 @@ where
     Sc: Scorer<P>,
     T: Termination,
 {
-    let score = stage.score_derived(model);
+    // The chain never scores above the incumbent, so a candidate that cannot
+    // tie the chain cannot replace either; the scorer's bound drops it early.
+    let Some(score) = stage
+        .scorer
+        .score_raw(stage.problem, model, Some(&chain.score), stage.ws)
+    else {
+        return false;
+    };
     let beats_chain = score.objective.beats(&chain.score.objective, Ties::Strict);
     stage.offer_derived(model, score, Ties::Strict);
     if beats_chain {
@@ -335,6 +338,17 @@ impl<M: Clone> InnerRansac<M> {
         sample_mult: 3,
         anneal: AnnealedLsq::new(4, 2.0, 128),
     };
+
+    /// Essential-matrix local optimization: three inner samples of 3 × 8
+    /// inliers, each followed by two fits annealed from 2× the threshold, on
+    /// at most 128 inliers each. Each fit is the problem's linear-plus-LM
+    /// estimate. On the St Peter's Square pairs (#1463) three samples and two
+    /// annealing fits lie on the accuracy–time frontier, above five and four.
+    pub(crate) const ESSENTIAL: Self = Self {
+        reps: 3,
+        sample_mult: 3,
+        anneal: AnnealedLsq::new(2, 2.0, 128),
+    };
 }
 
 impl<P, Sc, T, R> LocalOptimizer<P, Sc, T, R> for InnerRansac<P::Model>
@@ -406,28 +420,14 @@ where
     }
 }
 
-/// Loss width of a [`RobustLm`] step.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Width {
-    /// `k` times the run's threshold.
-    Threshold(f64),
-    /// `k` times the seed's noise scale, estimated from its inliers as
-    /// `ŝ² = Σ r² / (|I| − min_fit)`. Adapted from Pritts and Köser, "Robust
-    /// Local Optimization Done Right", arXiv:2610.05743, where a width tied
-    /// to an inlier partition degrades less when the threshold is too large;
-    /// they choose the partition by a profile-marginal score, while this
-    /// uses the seed's inliers at the run's threshold.
-    Anchored(f64),
-}
-
 /// Robust non-linear least squares from the seed ([`RobustRefine`]): one
 /// refinement over all observations, or over those within `subset` times
 /// the threshold of the seed, at most `cap` of them (an even stride).
 pub(crate) struct RobustLm {
     /// The M-estimator.
     pub loss: Loss,
-    /// Its width.
-    pub width: Width,
+    /// Its width in thresholds.
+    pub width: f64,
     /// Iteration cap.
     pub iterations: usize,
     /// Refine on the observations within this many thresholds of the seed;
@@ -439,53 +439,17 @@ pub(crate) struct RobustLm {
 }
 
 impl RobustLm {
-    /// Essential-matrix local optimization: Geman-McClure loss of width three
-    /// times the seed's noise scale over all observations, ten iterations.
-    pub(crate) const ESSENTIAL: Self = Self {
-        loss: Loss::GemanMcClure,
-        width: Width::Anchored(3.0),
-        iterations: 10,
-        subset: None,
-        cap: 0,
-        scratch: Scratch::new(),
-    };
-
     /// PnP local optimization: Huber loss at the threshold over at most 128
     /// observations within 1.5 thresholds of the seed, ten iterations.
     pub(crate) const PNP: Self = Self {
         loss: Loss::Huber,
-        width: Width::Threshold(1.0),
+        width: 1.0,
         iterations: 10,
         subset: Some(1.5),
         cap: 128,
         scratch: Scratch::new(),
     };
-
-    /// Squared loss width in threshold units for a chain at `model` whose
-    /// seed's inliers are `seed_mask`.
-    fn width_sq<P: LocalFit>(&mut self, problem: &P, model: &P::Model, seed_mask: &[bool]) -> f64 {
-        match self.width {
-            Width::Threshold(k) => k * k,
-            Width::Anchored(k) => {
-                let residuals = &mut self.scratch.residuals;
-                residuals.resize(problem.num_observations(), 0.0);
-                problem.scaled_residuals(model, residuals);
-                let (mut rss, mut count) = (0.0, 0usize);
-                for (&r, &inlier) in residuals.iter().zip(seed_mask) {
-                    if inlier && r.is_finite() {
-                        rss += r;
-                        count += 1;
-                    }
-                }
-                let dof = count.saturating_sub(problem.min_fit()).max(1);
-                (k * k * rss / dof as f64).max(MIN_WIDTH_SQ)
-            }
-        }
-    }
 }
-
-/// Smallest squared loss width, in squared thresholds.
-const MIN_WIDTH_SQ: f64 = 1e-12;
 
 impl<P, Sc, T, R> LocalOptimizer<P, Sc, T, R> for RobustLm
 where
@@ -506,7 +470,7 @@ where
             model: seed.model.clone(),
             score: seed.score,
         };
-        let width_sq = self.width_sq(problem, &seed.model, &seed.mask);
+        let width_sq = self.width * self.width;
         match self.subset {
             Some(mult) => {
                 self.scratch.inliers_at(problem, &seed.model, mult);
@@ -532,10 +496,202 @@ where
     }
 }
 
+/// One refit of a run's winner on the observations near it, for
+/// [`FinalPolish`].
+pub(crate) trait PolishStep<P: Problem> {
+    /// The refit of `model`, or `None` when it cannot run (too few
+    /// observations near the model, or a failed fit).
+    fn polish(&mut self, problem: &P, model: &P::Model) -> Option<P::Model>;
+}
+
+/// Indices whose scaled residual under `model` is at most `mult²`, in `out`.
+fn near<P: LocalFit>(
+    problem: &P,
+    model: &P::Model,
+    mult: f64,
+    res: &mut Vec<f64>,
+    out: &mut Vec<usize>,
+) {
+    res.resize(problem.num_observations(), 0.0);
+    problem.scaled_residuals(model, res);
+    let bound = mult * mult;
+    out.clear();
+    out.extend((0..res.len()).filter(|&i| res[i] <= bound));
+}
+
+/// Robust Levenberg–Marquardt ([`RobustRefine`]) on the observations within
+/// `set` thresholds of the winner, with `loss` of width `width` thresholds,
+/// at most `iterations` iterations.
+pub(crate) struct RobustPolish {
+    /// The M-estimator.
+    pub loss: Loss,
+    /// Loss width in thresholds.
+    pub width: f64,
+    /// Refit set radius in thresholds.
+    pub set: f64,
+    /// Iteration cap.
+    pub iterations: usize,
+    res: Vec<f64>,
+    idx: Vec<usize>,
+}
+
+impl RobustPolish {
+    /// Fundamental final polish: Cauchy loss of width one threshold on the
+    /// observations within 4× the threshold, five iterations. On the
+    /// St Peter's Square evaluation pairs (#1463) it raises pose mAA by
+    /// 0.02–0.03 at every budget for about 0.05 ms per call; a set of 3–4×
+    /// with a robust loss beats the inliers alone, and 5 iterations reach
+    /// what 20 do.
+    pub(crate) const FUNDAMENTAL: Self = Self::new(Loss::Cauchy, 1.0, 4.0, 5);
+
+    /// Essential final polish: Cauchy loss of width one threshold on the
+    /// inliers, two iterations, after [`InnerRansac::ESSENTIAL`] (#1463).
+    pub(crate) const ESSENTIAL: Self = Self::new(Loss::Cauchy, 1.0, 1.0, 2);
+
+    /// A polish with the given loss, width and set (in thresholds) and
+    /// iteration cap.
+    pub(crate) const fn new(loss: Loss, width: f64, set: f64, iterations: usize) -> Self {
+        Self {
+            loss,
+            width,
+            set,
+            iterations,
+            res: Vec::new(),
+            idx: Vec::new(),
+        }
+    }
+
+    /// How many observations the last [`PolishStep::polish`] selected.
+    pub(crate) fn selected(&self) -> usize {
+        self.idx.len()
+    }
+}
+
+impl<P: RobustRefine> PolishStep<P> for RobustPolish {
+    fn polish(&mut self, problem: &P, model: &P::Model) -> Option<P::Model> {
+        near(problem, model, self.set, &mut self.res, &mut self.idx);
+        if self.idx.len() < problem.min_fit() {
+            return None;
+        }
+        problem.refine(
+            model,
+            &self.idx,
+            self.loss,
+            self.width * self.width,
+            self.iterations,
+        )
+    }
+}
+
+/// One least-squares fit ([`LeastSquaresFit`]) on the observations within
+/// `set` thresholds of the winner.
+pub(crate) struct LeastSquaresPolish<M> {
+    /// Refit set radius in thresholds.
+    pub set: f64,
+    res: Vec<f64>,
+    idx: Vec<usize>,
+    models: Vec<M>,
+}
+
+impl<M> LeastSquaresPolish<M> {
+    /// Homography final polish: one DLT on the observations within half the
+    /// threshold. With the 16 px default threshold this selects with a loose
+    /// threshold and fits on the tight core; on HPatchesSeq and HEB (#1463) it
+    /// raises mAA at equal time where a 16 px threshold alone collapses.
+    pub(crate) const HOMOGRAPHY: Self = Self::new(0.5);
+
+    /// A single fit on the observations within `set` thresholds.
+    pub(crate) const fn new(set: f64) -> Self {
+        Self {
+            set,
+            res: Vec::new(),
+            idx: Vec::new(),
+            models: Vec::new(),
+        }
+    }
+}
+
+impl<P: LeastSquaresFit> PolishStep<P> for LeastSquaresPolish<P::Model> {
+    fn polish(&mut self, problem: &P, model: &P::Model) -> Option<P::Model> {
+        near(problem, model, self.set, &mut self.res, &mut self.idx);
+        if self.idx.len() < problem.min_fit() {
+            return None;
+        }
+        self.models.clear();
+        problem.fit(&self.idx, &mut self.models);
+        self.models.pop()
+    }
+}
+
+/// A schedule that runs `inner`, then replaces the winner by `step`'s refit
+/// of it, with the refit's own score and mask, if the refit keeps at least
+/// `min_support` inliers.
+pub(crate) struct FinalPolish<S, Q> {
+    inner: S,
+    step: Q,
+    min_support: usize,
+}
+
+impl<S, Q> FinalPolish<S, Q> {
+    /// Polish `inner`'s winner with `step`; a refit with fewer than
+    /// `min_support` inliers is discarded.
+    pub(crate) fn new(inner: S, step: Q, min_support: usize) -> Self {
+        Self {
+            inner,
+            step,
+            min_support,
+        }
+    }
+}
+
+impl<P, Sc, T, R, S, Q> Schedule<P, Sc, T, R> for FinalPolish<S, Q>
+where
+    P: LocalFit,
+    Sc: Scorer<P>,
+    T: Termination,
+    S: Schedule<P, Sc, T, R>,
+    Q: PolishStep<P>,
+{
+    const TRACKS_RAW_BEST: bool = <S as Schedule<P, Sc, T, R>>::TRACKS_RAW_BEST;
+
+    #[inline]
+    fn on_raw_best(&mut self, model: &P::Model, score: &Score<Sc::Objective>, mask: &[bool]) {
+        self.inner.on_raw_best(model, score, mask);
+    }
+
+    #[inline]
+    fn on_raw_accept(&mut self) {
+        self.inner.on_raw_accept();
+    }
+
+    #[inline]
+    fn after_draw(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
+        self.inner.after_draw(stage);
+    }
+
+    fn after_sampling(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
+        self.inner.after_sampling(stage);
+    }
+
+    fn final_fit(&mut self, stage: &mut StageContext<'_, P, Sc, T, R>) {
+        self.inner.final_fit(stage);
+        let Some(model) = stage.best.model.clone() else {
+            return;
+        };
+        if stage.best.score.support < self.min_support {
+            return;
+        }
+        let Some(polished) = self.step.polish(stage.problem, &model) else {
+            return;
+        };
+        stage.install_refit(&polished, self.min_support);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ransac::engine::{CountThenResidual, Incumbent, Workspace};
+    use crate::ransac::engine::{CountThenResidual, Incumbent, NoSchedule, Workspace};
     use rand::{rngs::StdRng, SeedableRng};
     use std::cell::RefCell;
 
@@ -751,43 +907,16 @@ mod tests {
     }
 
     #[test]
-    fn robust_lm_anchors_its_width_and_limits_its_observations() {
+    fn robust_lm_limits_its_observations() {
         let line = Line::new(two_clusters());
-        // The seed 0.8 has inliers -0.1, 0.1, ..., 1.7 → residuals ≤ 1.
         let mut lo = RobustLm {
-            loss: Loss::GemanMcClure,
-            width: Width::Anchored(3.0),
+            loss: Loss::Huber,
+            width: 1.0,
             iterations: 10,
-            subset: None,
-            cap: 0,
-            scratch: Scratch::new(),
-        };
-        polish(&mut lo, &line, 0.8, 0.8);
-        let seed_inliers: Vec<f64> = line
-            .values
-            .iter()
-            .copied()
-            .filter(|x| (x - 0.8).powi(2) <= 1.0)
-            .collect();
-        let rss: f64 = seed_inliers.iter().map(|x| (x - 0.8).powi(2)).sum();
-        let want = 9.0 * rss / (seed_inliers.len() - 2) as f64;
-        let refined = line.refined.borrow();
-        assert_eq!(refined.len(), 1);
-        assert_eq!(refined[0].0.len(), line.values.len(), "all observations");
-        assert!(
-            (refined[0].1 - want).abs() < 1e-12,
-            "{} vs {want}",
-            refined[0].1
-        );
-        drop(refined);
-
-        let mut lo = RobustLm {
-            width: Width::Threshold(1.0),
             subset: Some(1.5),
             cap: 4,
-            ..lo
+            scratch: Scratch::new(),
         };
-        line.refined.borrow_mut().clear();
         polish(&mut lo, &line, 0.8, 0.8);
         let refined = line.refined.borrow();
         assert_eq!(refined[0].1, 1.0);
@@ -801,19 +930,87 @@ mod tests {
     #[test]
     fn loss_forwards_to_its_kernel() {
         for &r2 in &[0.0, 0.3, 1.0, 2.5, 40.0, f64::INFINITY] {
-            assert_eq!(
-                Loss::GemanMcClure.rho(r2, 2.0),
-                GemanMcClureKernel.rho(r2, 2.0)
-            );
-            assert_eq!(
-                Loss::GemanMcClure.weight(r2, 2.0),
-                GemanMcClureKernel.weight(r2, 2.0)
-            );
+            assert_eq!(Loss::Cauchy.rho(r2, 2.0), CauchyKernel.rho(r2, 2.0));
+            assert_eq!(Loss::Cauchy.weight(r2, 2.0), CauchyKernel.weight(r2, 2.0));
             assert_eq!(Loss::Huber.rho(r2, 2.0), HuberKernel.rho(r2, 2.0));
             assert_eq!(Loss::Huber.weight(r2, 2.0), HuberKernel.weight(r2, 2.0));
         }
-        assert_eq!(Loss::Huber.kernel_kind(), Some(RobustKernelKind::Huber));
-        assert_eq!(Loss::GemanMcClure.kernel_kind(), None);
+        assert_eq!(Loss::Huber.kernel_kind(), RobustKernelKind::Huber);
+        assert_eq!(Loss::Cauchy.kernel_kind(), RobustKernelKind::Cauchy);
+    }
+
+    /// Run `fp`'s final fit with `incumbent` installed; returns the incumbent
+    /// afterwards.
+    fn final_fit_with<Q: PolishStep<Line>>(
+        fp: &mut FinalPolish<NoSchedule, Q>,
+        line: &Line,
+        incumbent: f64,
+    ) -> Incumbent<f64, CountThenResidual> {
+        let n = line.values.len();
+        let mut scorer = Count;
+        let mut ws = Workspace::new(vec![false; n]);
+        let mut best = Incumbent::new(vec![false; n]);
+        let s = scorer.score_full(line, &incumbent, &mut ws);
+        assert!(best.consider(&incumbent, s, &mut ws.mask, Ties::Strict));
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut stage = StageContext {
+            problem: line,
+            scorer: &mut scorer,
+            termination: &mut Forever,
+            best: &mut best,
+            ws: &mut ws,
+            rng: &mut rng,
+            draws: 1,
+            improved: false,
+        };
+        Schedule::<Line, Count, Forever, StdRng>::final_fit(fp, &mut stage);
+        best
+    }
+
+    /// Five values within one unit of 0 and one at 3: the winner 0 has
+    /// support 5; the mean of all six, 0.35, keeps only the four zeros.
+    fn weaker_mean() -> Vec<f64> {
+        vec![0.0, 0.0, 0.0, 0.0, -0.9, 3.0]
+    }
+
+    #[test]
+    fn final_polish_installs_a_weaker_refit_with_its_own_mask() {
+        let line = Line::new(weaker_mean());
+        let mut fp = FinalPolish::new(NoSchedule, LeastSquaresPolish::new(4.0), 2);
+        let best = final_fit_with(&mut fp, &line, 0.0);
+        let model = best.model.expect("model");
+        assert!((model - 0.35).abs() < 1e-12, "{model}");
+        assert_eq!(best.score.support, 4);
+        assert_eq!(best.inliers, [true, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn final_polish_keeps_the_winner_when_the_refit_loses_min_support() {
+        let line = Line::new(weaker_mean());
+        let mut fp = FinalPolish::new(NoSchedule, LeastSquaresPolish::new(4.0), 5);
+        let best = final_fit_with(&mut fp, &line, 0.0);
+        assert_eq!(best.model, Some(0.0));
+        assert_eq!(best.score.support, 5);
+        assert_eq!(best.inliers, [true, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn final_polish_skips_a_winner_below_min_support() {
+        let line = Line::new(weaker_mean());
+        let mut fp = FinalPolish::new(NoSchedule, RobustPolish::new(Loss::Huber, 1.0, 4.0, 5), 6);
+        let best = final_fit_with(&mut fp, &line, 0.0);
+        assert_eq!(best.model, Some(0.0));
+        assert!(line.refined.borrow().is_empty(), "the polish must not run");
+    }
+
+    #[test]
+    fn robust_polish_refines_on_its_set_with_its_width() {
+        let line = Line::new(weaker_mean());
+        let mut fp = FinalPolish::new(NoSchedule, RobustPolish::new(Loss::Cauchy, 2.0, 1.0, 5), 2);
+        final_fit_with(&mut fp, &line, 0.0);
+        let refined = line.refined.borrow();
+        assert_eq!(refined.len(), 1);
+        assert_eq!(refined[0], (vec![0, 1, 2, 3, 4], 4.0), "set 1×, width² 4");
     }
 
     #[test]

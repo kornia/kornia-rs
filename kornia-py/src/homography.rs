@@ -22,6 +22,12 @@ use crate::pyutils::{
 
 const METHOD_RANSAC: i32 = 8;
 
+/// RANSAC threshold (pixels) of `find_homography` when the caller passes none
+/// and `refit=False`: without the final DLT on the tight core, the 16 px of
+/// `RansacParams::DEFAULT_HOMOGRAPHY` loses accuracy (#1463), so the previous
+/// 4 px default applies.
+const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
+
 /// Estimate a homography between two point sets — `cv2.findHomography`-style.
 ///
 /// Args:
@@ -31,8 +37,11 @@ const METHOD_RANSAC: i32 = 8;
 ///         rejection; default), `8` (alias for `cv2.RANSAC`) for RANSAC with
 ///         forward transfer error in pixels.
 ///     ransac_threshold: inlier reprojection-error threshold in pixels,
-///         inclusive (RANSAC only; default 4.0, Rust
-///         `RansacParams::DEFAULT_HOMOGRAPHY`, tuned for LO-RANSAC).
+///         inclusive (RANSAC only). Default `None`: 16.0 with `refit` (Rust
+///         `RansacParams::DEFAULT_HOMOGRAPHY`, tuned for LO-RANSAC and the
+///         final DLT on the matches within half the threshold), 4.0 with
+///         `refit=False`, which skips that DLT. An explicit value is used in
+///         both modes.
 ///     max_iterations: RANSAC iteration cap (default 2000).
 ///     min_inliers: minimum inliers required for a valid RANSAC fit (default 4,
 ///         the minimal sample size for OpenCV parity; Rust `RansacParams::DEFAULT`
@@ -44,7 +53,10 @@ const METHOD_RANSAC: i32 = 8;
 ///     refit: LO-RANSAC: refine every new best minimal model that has more
 ///         inliers than any model refined before with DLT refits
 ///         on its inliers at annealed thresholds; a refit replaces the model
-///         only if it scores strictly better (RANSAC only; default `True`).
+///         only if it scores strictly better. Then refit the winner once by DLT
+///         on the matches within half the threshold and return that homography
+///         unless it keeps fewer than `min_inliers` (RANSAC only; default
+///         `True`).
 ///
 /// Returns:
 ///     `(H, inlier_mask)` where:
@@ -57,13 +69,13 @@ const METHOD_RANSAC: i32 = 8;
 ///         `ransac_threshold`, unknown `method`, or RANSAC failure.
 #[pyfunction(name = "find_homography")]
 #[pyo3(
-    text_signature = "(pts1, pts2, method=0, ransac_threshold=4.0, max_iterations=2000, min_inliers=4, seed=0, *, confidence=0.9999, refit=True)"
+    text_signature = "(pts1, pts2, method=0, ransac_threshold=None, max_iterations=2000, min_inliers=4, seed=0, *, confidence=0.9999, refit=True)"
 )]
 #[pyo3(signature = (
     pts1,
     pts2,
     method=0,
-    ransac_threshold=RansacParams::DEFAULT_HOMOGRAPHY.threshold,
+    ransac_threshold=None,
     max_iterations=RansacParams::DEFAULT_HOMOGRAPHY.max_iterations,
     min_inliers=4,
     seed=RansacParams::DEFAULT_HOMOGRAPHY.random_seed,
@@ -77,7 +89,7 @@ pub fn find_homography_py(
     pts1: Bound<'_, PyArray2<f64>>,
     pts2: Bound<'_, PyArray2<f64>>,
     method: i32,
-    ransac_threshold: f64,
+    ransac_threshold: Option<f64>,
     max_iterations: usize,
     min_inliers: usize,
     seed: Option<u64>,
@@ -96,9 +108,14 @@ pub fn find_homography_py(
         }
         METHOD_RANSAC => {
             require_valid_confidence(confidence)?;
+            let threshold = ransac_threshold.unwrap_or(if refit {
+                RansacParams::DEFAULT_HOMOGRAPHY.threshold
+            } else {
+                HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT
+            });
             let params = RansacParams {
                 max_iterations,
-                threshold: ransac_threshold,
+                threshold,
                 min_inliers,
                 random_seed: seed,
                 confidence,
@@ -150,8 +167,11 @@ pub fn find_homography_py(
 ///     refit: LO-RANSAC: refine every new best minimal model that has more
 ///         inliers than any model refined before with least
 ///         squares on random samples of its inliers followed by annealed
-///         eight-point refits, then run DEGENSAC dominant-plane recovery once
-///         (RANSAC only; ignored for `method=0`). Default `True`.
+///         eight-point refits, then run DEGENSAC dominant-plane recovery once,
+///         then polish the winner by Cauchy Levenberg–Marquardt on the Sampson
+///         error of the matches within 4× the threshold (returned unless it
+///         keeps fewer than `min_inliers`) (RANSAC only; ignored for
+///         `method=0`). Default `True`.
 ///
 /// Returns:
 ///     `(F, inlier_mask)` where:
@@ -255,8 +275,8 @@ pub fn find_fundamental_py(
 ///     k2: optional `(3, 3)` float64 row-major intrinsics for view 2; defaults
 ///         to `k1` when `None`.
 ///     ransac_threshold: inlier Sampson-distance threshold in pixels, inclusive
-///         (default 0.5, Rust `RansacParams::DEFAULT`, tuned for
-///         LO-RANSAC).
+///         (default 0.75, Rust `RansacParams::DEFAULT_ESSENTIAL`, tuned for
+///         LO-RANSAC and the final polish).
 ///     max_iterations: RANSAC iteration cap (default 1000, Rust
 ///         `RansacParams::DEFAULT`).
 ///     min_inliers: minimum inliers required for a valid fit (default 5, the
@@ -268,10 +288,13 @@ pub fn find_fundamental_py(
 ///         and strictly in `(0, 1)` (default 0.999999, Rust
 ///         `RansacParams::DEFAULT`).
 ///     refit: LO-RANSAC: refine every new best minimal model that has more
-///         inliers than any model refined before by robust
-///         Levenberg–Marquardt in `(R, t)` on the Sampson error (Geman-McClure
-///         loss); a refined model replaces it only if it scores strictly
-///         better. Default `True`.
+///         inliers than any model refined before by inner RANSAC: linear
+///         eight-point fits on samples of its inliers, each projected to the
+///         essential manifold and refined by Levenberg–Marquardt in `(R, t)`;
+///         a refined model replaces it only if it scores strictly better. Then
+///         polish the winner by two Cauchy Levenberg–Marquardt iterations on its
+///         inliers and return it unless it keeps fewer than `min_inliers`.
+///         Default `True`.
 ///
 /// Returns:
 ///     `(E, inlier_mask)` where `E` is `(3, 3)` float64 and `inlier_mask` is
@@ -282,7 +305,7 @@ pub fn find_fundamental_py(
 ///         or `ransac_threshold`, insufficient points, or RANSAC failure.
 #[pyfunction(name = "find_essential")]
 #[pyo3(
-    text_signature = "(pts1, pts2, k1, k2=None, *, ransac_threshold=0.5, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True)"
+    text_signature = "(pts1, pts2, k1, k2=None, *, ransac_threshold=0.75, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -290,12 +313,12 @@ pub fn find_fundamental_py(
     k1,
     k2=None,
     *,
-    ransac_threshold=RansacParams::DEFAULT.threshold,
-    max_iterations=RansacParams::DEFAULT.max_iterations,
+    ransac_threshold=RansacParams::DEFAULT_ESSENTIAL.threshold,
+    max_iterations=RansacParams::DEFAULT_ESSENTIAL.max_iterations,
     min_inliers=5,
-    seed=RansacParams::DEFAULT.random_seed,
-    confidence=RansacParams::DEFAULT.confidence,
-    refit=RansacParams::DEFAULT.refit,
+    seed=RansacParams::DEFAULT_ESSENTIAL.random_seed,
+    confidence=RansacParams::DEFAULT_ESSENTIAL.confidence,
+    refit=RansacParams::DEFAULT_ESSENTIAL.refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_essential_py(
@@ -344,7 +367,7 @@ pub fn find_essential_py(
 ///     pts1: `(N, 2)` float64 normalized coordinates in view 1 (N ≥ 5).
 ///     pts2: `(N, 2)` float64 normalized coordinates in view 2 (same length as pts1).
 ///     ransac_threshold: inlier Sampson-distance threshold in normalized image
-///         units, inclusive (default `0.0005`, Rust
+///         units, inclusive (default `0.00075`, Rust
 ///         `RansacParams::DEFAULT_NORMALIZED`).
 ///     max_iterations: RANSAC iteration cap (default 1000, Rust
 ///         `RansacParams::DEFAULT_NORMALIZED`).
@@ -367,7 +390,7 @@ pub fn find_essential_py(
 ///         or `ransac_threshold`, insufficient points, or RANSAC failure.
 #[pyfunction(name = "find_essential_normalized")]
 #[pyo3(
-    text_signature = "(pts1, pts2, *, ransac_threshold=0.0005, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True)"
+    text_signature = "(pts1, pts2, *, ransac_threshold=0.00075, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True)"
 )]
 #[pyo3(signature = (
     pts1,

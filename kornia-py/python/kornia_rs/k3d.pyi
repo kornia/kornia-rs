@@ -4,13 +4,16 @@ fallback for other ``kornia_rs.k3d`` APIs.
 With ``refit=True`` (the default) every RANSAC entry point runs LO-RANSAC:
 each minimal model that beats all earlier minimal models and has more
 inliers than any model optimized before is locally optimized from draw
-``min(50, max_iterations)`` on. ``find_fundamental``
-uses least squares on random samples of its inliers with annealed
-eight-point refits, then DEGENSAC; ``find_essential`` /
-``find_essential_normalized`` robust Levenberg-Marquardt in ``(R, t)``;
-``find_homography`` annealed DLT refits; ``solve_pnp_ransac`` /
-``solve_pnp_ransac_normalized`` Huber Levenberg-Marquardt, followed by the
-non-minimal EPnP refit and guarded incumbent LM polish.
+``min(50, max_iterations)`` on, and the winner is polished once at the end.
+``find_fundamental`` uses least squares on random samples of its inliers with
+annealed eight-point refits, then DEGENSAC, then a Cauchy Levenberg-Marquardt
+polish within 4x the threshold; ``find_essential`` /
+``find_essential_normalized`` inner RANSAC of linear eight-point fits refined
+by Levenberg-Marquardt in ``(R, t)``, then a Cauchy LM polish;
+``find_homography`` annealed DLT refits, then one DLT on the matches within
+half the threshold; ``solve_pnp_ransac`` / ``solve_pnp_ransac_normalized``
+Huber Levenberg-Marquardt, then a Huber LM polish within 1.5x the threshold.
+Each polished model is returned unless it keeps too few inliers.
 ``two_view_estimate`` controls final LM pose refinement via ``refine='lm'``.
 """
 
@@ -62,7 +65,7 @@ def find_homography(
     pts1: npt.NDArray[np.float64],
     pts2: npt.NDArray[np.float64],
     method: int = 0,
-    ransac_threshold: float = 4.0,
+    ransac_threshold: Optional[float] = None,
     max_iterations: int = 2000,
     min_inliers: int = 4,
     seed: Optional[int] = 0,
@@ -91,7 +94,7 @@ def find_essential(
     k1: npt.NDArray[np.float64],
     k2: Optional[npt.NDArray[np.float64]] = None,
     *,
-    ransac_threshold: float = 0.5,
+    ransac_threshold: float = 0.75,
     max_iterations: int = 1000,
     min_inliers: int = 5,
     seed: Optional[int] = 0,
@@ -103,7 +106,7 @@ def find_essential_normalized(
     pts1: npt.NDArray[np.float64],
     pts2: npt.NDArray[np.float64],
     *,
-    ransac_threshold: float = 0.0005,
+    ransac_threshold: float = 0.00075,
     max_iterations: int = 1000,
     min_inliers: int = 5,
     seed: Optional[int] = 0,

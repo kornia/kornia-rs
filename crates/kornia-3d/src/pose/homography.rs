@@ -233,20 +233,26 @@ fn homography_dlt_core<I: Iterator<Item = usize> + Clone>(
         }
     }
 
-    let mtm = SMatrix::<f64, 9, 9>::from_fn(|r, c| m[r][c]);
-    let eig = mtm.symmetric_eigen();
-    let mut min_idx = 0usize;
-    let mut min_val = eig.eigenvalues[0];
-    for i in 1..9 {
-        if eig.eigenvalues[i] < min_val {
-            min_val = eig.eigenvalues[i];
-            min_idx = i;
+    // Rayleigh-quotient iteration, with the eigendecomposition as fallback.
+    let h = match super::null_vector::smallest_eigenvector_9(&m, None) {
+        Some(h) => h,
+        None => {
+            let mtm = SMatrix::<f64, 9, 9>::from_fn(|r, c| m[r][c]);
+            let eig = mtm.symmetric_eigen();
+            let mut min_idx = 0usize;
+            let mut min_val = eig.eigenvalues[0];
+            for i in 1..9 {
+                if eig.eigenvalues[i] < min_val {
+                    min_val = eig.eigenvalues[i];
+                    min_idx = i;
+                }
+            }
+            let hc = eig.eigenvectors.column(min_idx);
+            [
+                hc[0], hc[1], hc[2], hc[3], hc[4], hc[5], hc[6], hc[7], hc[8],
+            ]
         }
-    }
-    let hc = eig.eigenvectors.column(min_idx);
-    let h = [
-        hc[0], hc[1], hc[2], hc[3], hc[4], hc[5], hc[6], hc[7], hc[8],
-    ];
+    };
 
     // H_normalized is in the normalized frame: x2n = Hn * x1n.
     // Undo normalization: H = T2⁻¹ · Hn · T1.

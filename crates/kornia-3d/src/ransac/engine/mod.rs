@@ -27,8 +27,10 @@
 //! scores them exhaustively and replaces the incumbent through
 //! [`Incumbent::consider`] under an explicit [`Ties`] rule, or through
 //! [`StageContext::consider_polish`], which installs a polished model only if
-//! it preserves or increases inlier support. Either way a returned model
-//! always comes with its own mask and score.
+//! it preserves or increases inlier support, or, for a final refit of the
+//! winner, through [`StageContext::install_refit`], which installs it whenever
+//! it keeps a minimum support. Either way a returned model always comes with
+//! its own mask and score.
 //!
 //! [`LoOnNewBest`] is the local-optimization stage of LO-RANSAC. It sets
 //! [`Schedule::TRACKS_RAW_BEST`], so the loop keeps the best *raw* score apart
@@ -199,12 +201,14 @@ pub(crate) trait Scorer<P: Problem> {
     /// only reads residuals a verifier completed does not need this.
     const USES_RESIDUALS: bool = false;
 
-    /// Score a raw minimal candidate into [`Workspace::mask`].
+    /// Score a raw minimal candidate (or a local-optimization candidate) into
+    /// [`Workspace::mask`].
     ///
-    /// `bound` is the incumbent's score once a model exists. The scorer may
-    /// return `None` only when the candidate provably cannot beat it under
-    /// [`Ties::Strict`]; the mask is then unspecified. The default scores
-    /// exhaustively.
+    /// `bound` is a score the candidate must beat: the incumbent's once a
+    /// model exists, or a local-optimization chain's, which never exceeds the
+    /// incumbent's. The scorer may return `None` only when the candidate
+    /// provably cannot beat it under [`Ties::Strict`]; the mask is then
+    /// unspecified. The default scores exhaustively.
     #[inline]
     fn score_raw(
         &mut self,
@@ -563,16 +567,27 @@ impl<P: Problem, Sc: Scorer<P>, T: Termination, R> StageContext<'_, P, Sc, T, R>
     /// mask and score) only if it preserves or increases inlier support
     /// relative to the current incumbent.
     pub(crate) fn consider_polish(&mut self, model: &P::Model) -> bool {
-        let pre_support = self.best.score.support;
-        let score = self.scorer.score_full(self.problem, model, self.ws);
-        if score.support >= pre_support {
-            self.best.install(model, score, &mut self.ws.mask);
-            self.termination.on_new_best(score.support, self.draws);
-            self.improved = true;
-            true
-        } else {
-            false
+        let installed = self.install_refit(model, self.best.score.support);
+        if installed {
+            self.termination
+                .on_new_best(self.best.score.support, self.draws);
         }
+        installed
+    }
+
+    /// Install `model`, a final refit of the incumbent, with its own score
+    /// and mask if it keeps at least `min_support` inliers, whether or not it
+    /// scores better than the incumbent.
+    ///
+    /// Returns whether it was installed.
+    pub(crate) fn install_refit(&mut self, model: &P::Model, min_support: usize) -> bool {
+        let score = self.score_derived(model);
+        if score.support < min_support {
+            return false;
+        }
+        self.best.install(model, score, &mut self.ws.mask);
+        self.improved = true;
+        true
     }
 }
 

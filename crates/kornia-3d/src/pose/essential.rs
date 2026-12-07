@@ -57,8 +57,12 @@
 //!
 //! ## Pitfalls
 //!
-//! - **Repeated singular values break Jacobi SVD**: essential matrices always have
-//!   (σ, σ, 0). The internal `svd3_robust` uses faer instead of `svd3_f64` for this reason.
+//! - **Not `svd3_f64` or nalgebra's 3×3 SVD:** essential matrices always have (σ, σ, 0),
+//!   and their projections need the small singular value accurately. `svd3_f64` uses an
+//!   absolute Jacobi tolerance (wrong on small-scale input, #1283) and is wrong on nearly
+//!   rank-1 input; nalgebra's 3×3 SVD works on `MᵀM` and loses half the digits of the small
+//!   singular value (#1262). The internal `svd3_robust` (faer before #1661) uses one-sided
+//!   Jacobi rotations on `M` itself with relative tolerances, and allocates nothing.
 //! - **`enforce_essential_constraints`** projects onto the manifold by replacing singular
 //!   values with (1, 1, 0), keeping U and V.
 
@@ -71,31 +75,136 @@ pub fn essential_from_fundamental(f: &Mat3F64, k1: &Mat3F64, k2: &Mat3F64) -> Ma
     k2.transpose() * *f * *k1
 }
 
-/// Perform SVD of a 3x3 matrix using faer, returning (U, singular_values, V).
-/// TODO: temporary workaround until svd3_f64 is fixed to handle repeated
-/// singular values: https://github.com/kornia/kornia-rs/issues/696
-fn svd3_robust(m: &Mat3F64) -> Option<(Mat3F64, Vec3F64, Mat3F64)> {
-    let arr: [f64; 9] = (*m).into();
-    let a = faer::Mat::<f64>::from_fn(3, 3, |i, j| arr[j * 3 + i]);
-    let svd = a.svd().ok()?;
+/// One-sided Jacobi rotations per sweep stop once every column pair is this
+/// close to orthogonal (relative to the columns' norms).
+const JACOBI_ORTHOGONALITY_TOL: f64 = 1e-15;
+/// Jacobi sweeps at most; 3×3 inputs settle in a handful.
+const JACOBI_MAX_SWEEPS: usize = 30;
 
-    let u_f = svd.U();
-    let v_f = svd.V();
-    let s_f = svd.S();
-
-    let u = Mat3F64::from_cols(
-        Vec3F64::new(u_f[(0, 0)], u_f[(1, 0)], u_f[(2, 0)]),
-        Vec3F64::new(u_f[(0, 1)], u_f[(1, 1)], u_f[(2, 1)]),
-        Vec3F64::new(u_f[(0, 2)], u_f[(1, 2)], u_f[(2, 2)]),
-    );
-    let s = Vec3F64::new(s_f[0], s_f[1], s_f[2]);
-    let v = Mat3F64::from_cols(
-        Vec3F64::new(v_f[(0, 0)], v_f[(1, 0)], v_f[(2, 0)]),
-        Vec3F64::new(v_f[(0, 1)], v_f[(1, 1)], v_f[(2, 1)]),
-        Vec3F64::new(v_f[(0, 2)], v_f[(1, 2)], v_f[(2, 2)]),
-    );
-    Some((u, s, v))
+/// SVD of a 3×3 matrix by one-sided (Hestenes) Jacobi rotations, returning
+/// `(U, singular_values, V)` with `m = U diag(s) Vᵀ`, `s` in descending order
+/// and `U`, `V` orthogonal.
+///
+/// Column pairs of `m` are rotated until mutually orthogonal; their norms are
+/// the singular values. Repeated singular values (every essential matrix has
+/// two) do not slow or destabilize the rotations, and the stopping test is
+/// relative to the column norms, so the result does not depend on the scale
+/// of `m`. It stays here rather than using `svd3_f64` (absolute tolerance,
+/// #1283) or nalgebra (`MᵀM`, #1262); see the module's pitfalls. It
+/// allocates nothing (the faer version it replaces allocated on every call).
+/// The left vectors of zero singular values are completed orthonormally
+/// (cross product).
+///
+/// An input whose largest entry lies outside `[1e-50, 1e50]` is scaled by it
+/// first, so the result does not depend on the scale of `m` (from near the
+/// smallest normal `f64` to near `f64::MAX`).
+///
+/// Returns `None` if `m` has a non-finite entry or is zero.
+pub(crate) fn svd3_robust(m: &Mat3F64) -> Option<(Mat3F64, Vec3F64, Mat3F64)> {
+    let mut a = m.to_cols_array();
+    if !a.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    // The column products overflow above about 1e77 and underflow below about
+    // 1e-77; outside a safe range work on `m / max|mᵢⱼ|` and scale the
+    // singular values back at the end. Ordinary inputs skip the division.
+    let max = a.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
+    if max == 0.0 {
+        return None;
+    }
+    let scale = if (SVD_SAFE_MIN..=SVD_SAFE_MAX).contains(&max) {
+        1.0
+    } else {
+        a.iter_mut().for_each(|x| *x /= max);
+        max
+    };
+    let mut v = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    for _ in 0..JACOBI_MAX_SWEEPS {
+        let mut rotated = false;
+        for (p, q) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            let (mut alpha, mut beta, mut gamma) = (0.0, 0.0, 0.0);
+            for r in 0..3 {
+                let (ap, aq) = (a[p * 3 + r], a[q * 3 + r]);
+                alpha += ap * ap;
+                beta += aq * aq;
+                gamma += ap * aq;
+            }
+            if gamma == 0.0 || gamma.abs() <= JACOBI_ORTHOGONALITY_TOL * (alpha * beta).sqrt() {
+                continue;
+            }
+            rotated = true;
+            let zeta = (beta - alpha) / (2.0 * gamma);
+            let t = if zeta == 0.0 {
+                1.0
+            } else {
+                zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt())
+            };
+            let c = 1.0 / (1.0 + t * t).sqrt();
+            let sn = c * t;
+            for r in 0..3 {
+                let (ap, aq) = (a[p * 3 + r], a[q * 3 + r]);
+                a[p * 3 + r] = c * ap - sn * aq;
+                a[q * 3 + r] = sn * ap + c * aq;
+                let (vp, vq) = (v[p * 3 + r], v[q * 3 + r]);
+                v[p * 3 + r] = c * vp - sn * vq;
+                v[q * 3 + r] = sn * vp + c * vq;
+            }
+        }
+        if !rotated {
+            break;
+        }
+    }
+    let col = |x: &[f64; 9], k: usize| Vec3F64::new(x[k * 3], x[k * 3 + 1], x[k * 3 + 2]);
+    let norms = [
+        col(&a, 0).length(),
+        col(&a, 1).length(),
+        col(&a, 2).length(),
+    ];
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&i, &j| norms[j].total_cmp(&norms[i]));
+    let s = Vec3F64::new(norms[order[0]], norms[order[1]], norms[order[2]]);
+    if s.x.is_nan() || s.x <= 0.0 {
+        return None;
+    }
+    let u0 = col(&a, order[0]) * (1.0 / s.x);
+    let u1 = if s.y > SINGULAR_RELATIVE_TOL * s.x {
+        col(&a, order[1]) * (1.0 / s.y)
+    } else {
+        // Any unit vector orthogonal to u0.
+        let e = if u0.x.abs() < 0.9 {
+            Vec3F64::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3F64::new(0.0, 1.0, 0.0)
+        };
+        e - u0 * u0.dot(e)
+    };
+    let u1 = (u1 - u0 * u0.dot(u1)).normalize();
+    let u2 = if s.z > THIRD_SINGULAR_RELATIVE_TOL * s.x {
+        let w = col(&a, order[2]) * (1.0 / s.z);
+        (w - u0 * u0.dot(w) - u1 * u1.dot(w)).normalize()
+    } else {
+        u0.cross(u1)
+    };
+    let u = Mat3F64::from_cols(u0, u1, u2);
+    let vm = Mat3F64::from_cols(col(&v, order[0]), col(&v, order[1]), col(&v, order[2]));
+    let finite = u
+        .to_cols_array()
+        .iter()
+        .chain(vm.to_cols_array().iter())
+        .all(|x| x.is_finite());
+    finite.then_some((u, s * scale, vm))
 }
+
+/// Largest entry magnitudes [`svd3_robust`] factors without rescaling; the
+/// Jacobi column products stay in range well inside them.
+const SVD_SAFE_MIN: f64 = 1e-50;
+const SVD_SAFE_MAX: f64 = 1e50;
+/// Below this fraction of the largest singular value the second left vector
+/// is completed rather than read from the rotated column.
+const SINGULAR_RELATIVE_TOL: f64 = 1e-15;
+/// Below this fraction the third left vector is the cross product of the
+/// first two (a rank-two input, such as an essential matrix).
+const THIRD_SINGULAR_RELATIVE_TOL: f64 = 1e-12;
 
 /// Enforce the (1,1,0) singular value constraint on an essential matrix.
 ///
@@ -320,5 +429,114 @@ mod tests {
         assert!(s.z.abs() < 1e-6);
         assert!((s.x - s.y).abs() < 1e-6);
         Ok(())
+    }
+
+    /// The Jacobi SVD reconstructs its input, has orthogonal factors and the
+    /// singular values of nalgebra's SVD, including the repeated singular
+    /// values of essential matrices and rank-one inputs.
+    #[test]
+    fn svd3_robust_matches_nalgebra() {
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+        };
+        for case in 0..400 {
+            let mut m = Mat3F64::from_cols_array(&[
+                rnd(),
+                rnd(),
+                rnd(),
+                rnd(),
+                rnd(),
+                rnd(),
+                rnd(),
+                rnd(),
+                rnd(),
+            ]);
+            match case % 4 {
+                1 | 2 => {
+                    let r = crate::pose::lm_pose::so3_exp(Vec3F64::new(rnd(), rnd(), rnd()));
+                    let t = Vec3F64::new(rnd(), rnd(), rnd()).normalize();
+                    let e = crate::pose::lm_pose::hat(t) * r;
+                    // Exact essential, or perturbed by 1e-3.
+                    m = if case % 4 == 1 { e } else { e + m * 1e-3 };
+                }
+                3 => {
+                    let a = Vec3F64::new(rnd(), rnd(), rnd());
+                    let b = Vec3F64::new(rnd(), rnd(), rnd());
+                    m = Mat3F64::from_cols(a * b.x, a * b.y, a * b.z);
+                }
+                _ => {}
+            }
+            let (u, s, v) = svd3_robust(&m).expect("finite non-zero input");
+            let arr = m.to_cols_array();
+            let reference = nalgebra::Matrix3::from_column_slice(&arr)
+                .svd(false, false)
+                .singular_values;
+            let mut sref = [reference[0], reference[1], reference[2]];
+            sref.sort_by(|a, b| b.total_cmp(a));
+            let scale = s.x;
+            let rec = u * Mat3F64::from_diagonal(s) * v.transpose();
+            let max_abs = |a: Mat3F64| {
+                a.to_cols_array()
+                    .iter()
+                    .fold(0.0f64, |acc, x| acc.max(x.abs()))
+            };
+            assert!(
+                max_abs(rec - m) <= 1e-12 * scale,
+                "case {case}: reconstruction"
+            );
+            for (a, b) in [s.x, s.y, s.z].iter().zip(sref) {
+                assert!(
+                    (a - b).abs() <= 1e-12 * scale,
+                    "case {case}: {s:?} vs {sref:?}"
+                );
+            }
+            assert!(
+                max_abs(u.transpose() * u - Mat3F64::IDENTITY) < 1e-12,
+                "case {case}: U"
+            );
+            assert!(
+                max_abs(v.transpose() * v - Mat3F64::IDENTITY) < 1e-12,
+                "case {case}: V"
+            );
+            assert!(s.x >= s.y && s.y >= s.z, "case {case}: order");
+        }
+        assert!(svd3_robust(&Mat3F64::ZERO).is_none());
+    }
+
+    /// Scaling the input scales the singular values and nothing else, from
+    /// near the smallest normal `f64` to near the largest (unscaled column
+    /// products overflow above about 1e77 and underflow below 1e-154).
+    #[test]
+    fn svd3_robust_does_not_depend_on_scale() {
+        let r = crate::pose::lm_pose::so3_exp(Vec3F64::new(0.3, -0.2, 0.5));
+        let e = crate::pose::lm_pose::hat(Vec3F64::new(0.6, 0.0, 0.8)) * r;
+        let general = Mat3F64::from_cols_array(&[0.4, -0.3, 0.2, 0.1, 0.5, -0.6, -0.2, 0.7, 0.3]);
+        let max_abs = |a: Mat3F64| {
+            a.to_cols_array()
+                .iter()
+                .fold(0.0f64, |acc, x| acc.max(x.abs()))
+        };
+        for m in [e, general] {
+            let (_, s1, _) = svd3_robust(&m).expect("unit scale");
+            for k in [1e-300, 1e-200, 1e-100, 1e80, 1e100, 1e200, 1e300] {
+                let mk = m * k;
+                let (u, s, v) = svd3_robust(&mk).unwrap_or_else(|| panic!("scale {k:e}"));
+                let rec = u * Mat3F64::from_diagonal(s) * v.transpose();
+                assert!(
+                    max_abs(rec - mk) <= 1e-12 * s.x,
+                    "scale {k:e}: reconstruction"
+                );
+                for (a, b) in [s.x / k, s.y / k, s.z / k].iter().zip([s1.x, s1.y, s1.z]) {
+                    assert!(
+                        (a - b).abs() <= 1e-12 * s1.x,
+                        "scale {k:e}: {s:?} vs {s1:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -131,11 +131,18 @@ def test_default_calls_match_explicit_defaults():
     x1, x2 = _noisy_planar_scene()
     h_def, m_def = kr.k3d.find_homography(x1, x2, method=8)
     h_exp, m_exp = kr.k3d.find_homography(
-        x1, x2, method=8, ransac_threshold=4.0, max_iterations=2000,
+        x1, x2, method=8, ransac_threshold=16.0, max_iterations=2000,
         min_inliers=4, seed=0, confidence=0.9999, refit=True,
     )
     np.testing.assert_array_equal(h_def, h_exp)
     np.testing.assert_array_equal(m_def, m_exp)
+    # Without the final polish the implicit threshold is the tighter 4 px.
+    h_nr, m_nr = kr.k3d.find_homography(x1, x2, method=8, refit=False)
+    h_nr4, m_nr4 = kr.k3d.find_homography(
+        x1, x2, method=8, ransac_threshold=4.0, refit=False
+    )
+    np.testing.assert_array_equal(h_nr, h_nr4)
+    np.testing.assert_array_equal(m_nr, m_nr4)
 
     # Essential pixel & normalized defaults
     a, b = _noisy_fundamental_scene(sigma_px=0.2)
@@ -143,7 +150,7 @@ def test_default_calls_match_explicit_defaults():
     b_norm = np.ascontiguousarray((b - [320.0, 240.0]) / 800.0)
     e_def, me_def = kr.k3d.find_essential(a, b, K_MAT)
     e_exp, me_exp = kr.k3d.find_essential(
-        a, b, K_MAT, None, ransac_threshold=0.5, max_iterations=1000,
+        a, b, K_MAT, None, ransac_threshold=0.75, max_iterations=1000,
         min_inliers=5, seed=0, confidence=0.999999, refit=True,
     )
     np.testing.assert_array_equal(e_def, e_exp)
@@ -151,7 +158,7 @@ def test_default_calls_match_explicit_defaults():
 
     en_def, men_def = kr.k3d.find_essential_normalized(a_norm, b_norm)
     en_exp, men_exp = kr.k3d.find_essential_normalized(
-        a_norm, b_norm, ransac_threshold=0.0005, max_iterations=1000,
+        a_norm, b_norm, ransac_threshold=0.00075, max_iterations=1000,
         min_inliers=5, seed=0, confidence=0.999999, refit=True,
     )
     np.testing.assert_array_equal(en_def, en_exp)
@@ -222,7 +229,7 @@ def test_canonical_signatures_expose_shared_defaults():
     }
     assert defaults(kr.k3d.find_homography) == {
         "method": 0,
-        "ransac_threshold": 4.0,
+        "ransac_threshold": None,
         "max_iterations": 2000,
         "min_inliers": 4,
         "seed": 0,
@@ -231,7 +238,7 @@ def test_canonical_signatures_expose_shared_defaults():
     }
     assert defaults(kr.k3d.find_essential) == {
         "k2": None,
-        "ransac_threshold": 0.5,
+        "ransac_threshold": 0.75,
         "max_iterations": 1000,
         "min_inliers": 5,
         "seed": 0,
@@ -239,7 +246,7 @@ def test_canonical_signatures_expose_shared_defaults():
         "refit": True,
     }
     assert defaults(kr.k3d.find_essential_normalized) == {
-        "ransac_threshold": 0.0005,
+        "ransac_threshold": 0.00075,
         "max_iterations": 1000,
         "min_inliers": 5,
         "seed": 0,
