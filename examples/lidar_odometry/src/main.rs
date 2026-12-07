@@ -191,6 +191,23 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
     })
 }
 
+/// Runs `f` on a rayon worker, so kornia-3d's parallel calls start on a
+/// pool thread: with one thread they run inline, and with more the caller
+/// takes part instead of sleeping while the pool works (a sleeping caller
+/// lets the CPU governor lower the clock).
+#[cfg(feature = "rayon")]
+fn run_on_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    match rayon::ThreadPoolBuilder::new().build() {
+        Ok(pool) => pool.install(f),
+        Err(_) => f(),
+    }
+}
+
+#[cfg(not(feature = "rayon"))]
+fn run_on_pool<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 fn main() -> Res<()> {
     let a: Args = argh::from_env();
     std::fs::create_dir_all(&a.out)?;
@@ -208,7 +225,7 @@ fn main() -> Res<()> {
         stages,
         background_ms,
         map,
-    } = odometry(files.iter().map(|f| read_scan(f)), &a)?;
+    } = run_on_pool(|| odometry(files.iter().map(|f| read_scan(f)), &a))?;
 
     let mut pf = std::fs::File::create(a.out.join("poses.txt"))?;
     for p in &poses {
