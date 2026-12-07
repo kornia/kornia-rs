@@ -41,9 +41,16 @@ struct Args {
     /// first N scans only (0 = all)
     #[argh(option, default = "0")]
     frames: usize,
+    /// add each frame to the map while the next frame is deskewed and
+    /// voxelized (same poses; the update is timed as
+    /// map_update_background_ms_median, any wait for it as voxelize)
+    #[argh(switch)]
+    overlap: bool,
 }
 
-fn read_scan(path: &Path) -> Result<Scan, Box<dyn Error>> {
+type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+fn read_scan(path: &Path) -> Res<Scan> {
     let bytes = std::fs::read(path)?;
     if bytes.len() % 32 != 0 {
         return Err(format!(
@@ -63,53 +70,92 @@ fn read_scan(path: &Path) -> Result<Scan, Box<dyn Error>> {
     Ok(Scan::new(pts, ts, None)?)
 }
 
+/// Adds a frame's points at `pose` to the map, then drops voxels past
+/// `max_range` from it.
+fn add_frame(
+    map: &mut VoxelPointMap,
+    points: &[[f64; 3]],
+    pose: &SE3F64,
+    max_range: f64,
+) -> Res<()> {
+    let m = pose.r.matrix().to_cols_array();
+    let rot = [[m[0], m[3], m[6]], [m[1], m[4], m[7]], [m[2], m[5], m[8]]];
+    let mut moved = vec![[0.0; 3]; points.len()];
+    transform_points3d(points, &rot, &pose.t.to_array(), &mut moved).map_err(|e| e.to_string())?;
+    map.add_points(&moved);
+    map.remove_far(&pose.t.to_array(), max_range);
+    Ok(())
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let a: Args = argh::from_env();
-    std::fs::create_dir_all(&a.out)?;
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&a.scans)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "bin"))
-        .collect();
-    files.sort();
-    if a.frames > 0 {
-        files.truncate(a.frames);
-    }
+/// An odometry run: poses, per-frame stage times (deskew, voxelize, align,
+/// map update in ms; ICP iterations), helper-thread update times and the
+/// final map.
+struct Run {
+    poses: Vec<SE3F64>,
+    stages: Vec<[f64; 5]>,
+    background_ms: Vec<f64>,
+    map: VoxelPointMap,
+}
 
+/// Runs the odometry over `scans` in order.
+fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
     let mut map = VoxelPointMap::new(a.voxel, a.max_points)?;
     let mut threshold = AdaptiveThreshold::new(2.0, 0.1, a.max_range);
     let params = MapIcpParams::default();
     let (mut last_pose, mut last_delta) = (SE3F64::IDENTITY, SE3F64::IDENTITY);
-    let mut poses = Vec::with_capacity(files.len());
+    let mut poses = Vec::new();
     // Per frame: deskew, voxelize, align, map update (ms); ICP iterations.
-    let mut stages: Vec<[f64; 5]> = Vec::with_capacity(files.len());
+    let mut stages: Vec<[f64; 5]> = Vec::new();
 
-    for f in &files {
-        let scan = read_scan(f)?;
+    // With --overlap: the last frame's points and pose, not yet in the map,
+    // and the map update times on the helper thread.
+    let mut pending: Option<(Vec<[f64; 3]>, SE3F64)> = None;
+    let mut background_ms = Vec::new();
+    for scan in scans {
+        let scan = scan?;
         let t0 = Instant::now();
-        // Deskew to the sweep end with the last frame's motion, range-crop.
-        let (ta, tb) = scan.time_span().unwrap_or((0.0, 1.0));
-        let frame =
-            scan.deskew_constant_velocity(last_delta, tb - ta, tb, a.min_range..=a.max_range);
-        let t1 = Instant::now();
-        let down = first_per_voxel(frame.points(), a.voxel * 0.5)?;
-        let source = first_per_voxel(&down, a.voxel * 1.5)?;
+        let (mut t1, mut down, mut source) = (t0, Vec::new(), Vec::new());
+        let mut prepare = || -> Res<()> {
+            // Deskew to the sweep end with the last frame's motion, range-crop.
+            let (ta, tb) = scan.time_span().unwrap_or((0.0, 1.0));
+            let frame =
+                scan.deskew_constant_velocity(last_delta, tb - ta, tb, a.min_range..=a.max_range);
+            t1 = Instant::now();
+            down = first_per_voxel(frame.points(), a.voxel * 0.5)?;
+            source = first_per_voxel(&down, a.voxel * 1.5)?;
+            Ok(())
+        };
+        match pending.take() {
+            // The map update reads nothing this frame's preparation writes.
+            Some((points, pose)) => std::thread::scope(|s| {
+                let update = s.spawn(|| {
+                    let t = Instant::now();
+                    let r = add_frame(&mut map, &points, &pose, a.max_range);
+                    background_ms.push((Instant::now() - t).as_secs_f64() * 1e3);
+                    r
+                });
+                let r = prepare();
+                update.join().map_err(|_| "map update panicked")??;
+                r
+            }),
+            None => prepare(),
+        }?;
         let t2 = Instant::now();
         let sigma = threshold.threshold();
         let guess = last_pose * last_delta;
         let res = align_to_map(&source, &map, &guess, 3.0 * sigma, sigma, &params);
         let t3 = Instant::now();
         threshold.update(&(guess.inverse() * res.pose));
-        let m = res.pose.r.matrix().to_cols_array();
-        let rot = [[m[0], m[3], m[6]], [m[1], m[4], m[7]], [m[2], m[5], m[8]]];
-        let mut moved = vec![[0.0; 3]; down.len()];
-        transform_points3d(&down, &rot, &res.pose.t.to_array(), &mut moved)?;
-        map.add_points(&moved);
-        map.remove_far(&res.pose.t.to_array(), a.max_range);
+        if a.overlap {
+            pending = Some((down, res.pose));
+        } else {
+            add_frame(&mut map, &down, &res.pose, a.max_range)?;
+        }
         let t4 = Instant::now();
         last_delta = last_pose.inverse() * res.pose;
         last_pose = res.pose;
@@ -123,6 +169,41 @@ fn main() -> Result<(), Box<dyn Error>> {
             res.iterations as f64,
         ]);
     }
+
+    // The last frame's update, timed into its row.
+    if let Some((points, pose)) = pending.take() {
+        let t = Instant::now();
+        add_frame(&mut map, &points, &pose, a.max_range)?;
+        if let Some(row) = stages.last_mut() {
+            row[3] += (Instant::now() - t).as_secs_f64() * 1e3;
+        }
+    }
+    Ok(Run {
+        poses,
+        stages,
+        background_ms,
+        map,
+    })
+}
+
+fn main() -> Res<()> {
+    let a: Args = argh::from_env();
+    std::fs::create_dir_all(&a.out)?;
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&a.scans)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "bin"))
+        .collect();
+    files.sort();
+    if a.frames > 0 {
+        files.truncate(a.frames);
+    }
+
+    let Run {
+        poses,
+        stages,
+        background_ms,
+        map,
+    } = odometry(files.iter().map(|f| read_scan(f)), &a)?;
 
     let mut pf = std::fs::File::create(a.out.join("poses.txt"))?;
     for p in &poses {
@@ -140,7 +221,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let col = |k: usize| stages.iter().map(|s| s[k]).collect::<Vec<_>>();
     let total: Vec<f64> = stages.iter().map(|s| s[..4].iter().sum()).collect();
-    let summary = serde_json::json!({
+    let mut summary = serde_json::json!({
         "frames": poses.len(),
         "ms_median": median(total.clone()),
         "ms_mean": total.iter().sum::<f64>() / total.len().max(1) as f64,
@@ -151,12 +232,98 @@ fn main() -> Result<(), Box<dyn Error>> {
             "voxelize": median(col(1)),
             "align": median(col(2)),
             "map_update": median(col(3)),
-        }
+        },
     });
+    if !background_ms.is_empty() {
+        summary["map_update_background_ms_median"] = median(background_ms).into();
+    }
     std::fs::write(
         a.out.join("summary.json"),
         serde_json::to_string_pretty(&summary)?,
     )?;
     println!("{summary}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kornia_algebra::Vec3F64;
+
+    /// Scans of a 12 x 9 x 3 m room from a sensor moving 0.3 m and turning
+    /// 0.02 rad a frame, in the sensor frame, times over [0, 1).
+    fn room_scans(frames: usize) -> Vec<Scan> {
+        let mut wall = Vec::new();
+        for i in 0..120 {
+            for k in 0..30 {
+                let (s, z) = (i as f64 / 120.0, k as f64 * 0.1);
+                wall.extend([
+                    [-6.0 + 12.0 * s, -4.5, z],
+                    [-6.0 + 12.0 * s, 4.5, z],
+                    [-6.0, -4.5 + 9.0 * s, z],
+                    [6.0, -4.5 + 9.0 * s, z],
+                ]);
+            }
+        }
+        (0..frames)
+            .map(|f| {
+                let pose = SE3F64::exp(
+                    Vec3F64::new(0.3 * f as f64, 0.0, 0.0),
+                    Vec3F64::new(0.0, 0.0, 0.02 * f as f64),
+                );
+                let inv = pose.inverse();
+                let pts: Vec<[f64; 3]> = wall
+                    .iter()
+                    .map(|p| (inv * Vec3F64::from_array(*p)).to_array())
+                    .collect();
+                let times = (0..pts.len())
+                    .map(|i| i as f64 / pts.len() as f64)
+                    .collect();
+                Scan::new(pts, times, None).unwrap()
+            })
+            .collect()
+    }
+
+    fn args(overlap: bool) -> Args {
+        Args {
+            scans: PathBuf::new(),
+            out: PathBuf::new(),
+            voxel: 0.5,
+            max_range: 100.0,
+            min_range: 0.0,
+            max_points: 20,
+            frames: 0,
+            overlap,
+        }
+    }
+
+    /// Same pose and map bits and stage row counts with and without overlap,
+    /// including no frame and one frame (only the final flush).
+    #[test]
+    fn overlap_keeps_poses_and_map() {
+        for frames in [0, 1, 6] {
+            let run =
+                |overlap| odometry(room_scans(frames).into_iter().map(Ok), &args(overlap)).unwrap();
+            let (serial, overlap) = (run(false), run(true));
+            assert_eq!(serial.poses.len(), frames);
+            assert_eq!(serial.stages.len(), frames);
+            assert_eq!(overlap.stages.len(), frames);
+            let pose_bits = |r: &Run| -> Vec<[u64; 16]> {
+                r.poses
+                    .iter()
+                    .map(|p| p.matrix().to_cols_array().map(f64::to_bits))
+                    .collect()
+            };
+            let map_bits = |r: &Run| -> Vec<[u64; 3]> {
+                r.map.points().iter().map(|p| p.map(f64::to_bits)).collect()
+            };
+            assert_eq!(pose_bits(&serial), pose_bits(&overlap), "{frames}");
+            assert_eq!(map_bits(&serial), map_bits(&overlap), "{frames}");
+            assert_eq!(serial.map.num_voxels(), overlap.map.num_voxels());
+            assert_eq!(overlap.background_ms.len(), frames.saturating_sub(1));
+            if frames > 0 {
+                assert!(serial.map.num_points() > 0);
+            }
+        }
+    }
 }
