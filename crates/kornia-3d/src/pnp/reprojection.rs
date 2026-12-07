@@ -412,8 +412,6 @@ mod tests {
         }
     }
 
-    /// The SIMD kernel and the per-point scalar path give the same mask on
-    /// random poses with points behind the camera and non-finite coordinates.
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn bounded_pinhole_rejects_losers_and_keeps_exact_winner_masks() {
@@ -442,6 +440,8 @@ mod tests {
         assert_eq!(mask, expected);
     }
 
+    /// The SIMD kernel and the per-point scalar path give the same mask on
+    /// random poses with points behind the camera and non-finite coordinates.
     #[test]
     fn score_pinhole_matches_scalar_path() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(9);
