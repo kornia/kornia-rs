@@ -702,6 +702,10 @@ impl PyCamera {
                 camera.k3,
                 camera.k4,
             ),
+            RuntimeCamera::Fisheye624(camera) => format!(
+                "Camera.fisheye624(f={}, cx={}, cy={}, k={:?}, p={:?}, s={:?})",
+                camera.f, camera.cx, camera.cy, camera.k, camera.p, camera.s,
+            ),
         }
     }
 }
