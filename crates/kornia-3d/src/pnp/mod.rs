@@ -18,8 +18,14 @@ pub mod ap3p;
 /// Multi-camera rig pose from ray matches: AP3P lifted to the rig, with RANSAC.
 pub mod rig;
 
+/// SQPnP solver implementation.
+pub mod sqpnp;
+
 mod ops;
 mod reprojection;
+
+#[cfg(test)]
+mod tests_accuracy;
 
 pub use ap3p::{AP3PParams, AP3P};
 pub use epnp::{EPnP, EPnPParams};
@@ -31,10 +37,12 @@ pub use ransac::{
 };
 pub use refine::{refine_pose_lm, LMRefineParams};
 pub use refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
+pub use sqpnp::{SQPnP, SQPnPParams};
 use thiserror::Error;
 
 /// Error types for PnP solvers.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum PnPError {
     /// Invalid input data - insufficient correspondences for the specific solver.
     #[error("PnP solver requires at least {required} 2D-3D correspondences, got {actual}")]
@@ -65,6 +73,14 @@ pub enum PnPError {
     /// Singular value decomposition failed.
     #[error("SVD computation failed: {0}")]
     SvdFailed(String),
+
+    /// The camera matrix `K` is singular.
+    #[error("Camera matrix K is singular")]
+    InvalidCameraMatrix,
+
+    /// The correspondences do not determine a pose.
+    #[error("Degenerate correspondences: {0}")]
+    DegenerateConfiguration(&'static str),
 
     /// All returned poses placed the points behind the camera.
     #[error("Cheirality check failed: all mathematically valid poses place the 3D points behind the camera lens.")]
@@ -147,6 +163,10 @@ pub enum PnPMethod {
     AP3P(AP3PParams),
     /// Algebraic Perspective-3-Point solver with the module's default parameters.
     AP3PDefault,
+    /// SQPnP solver with a user-supplied parameter object.
+    SQPnP(SQPnPParams),
+    /// SQPnP solver with the module's default parameters.
+    SQPnPDefault,
 }
 
 /// Dispatch function that routes to the chosen PnP solver.
@@ -162,5 +182,9 @@ pub fn solve_pnp(
         PnPMethod::EPnPDefault => EPnP::solve(world, image, k, distortion, &EPnPParams::default()),
         PnPMethod::AP3P(params) => AP3P::solve(world, image, k, distortion, &params),
         PnPMethod::AP3PDefault => AP3P::solve(world, image, k, distortion, &AP3PParams::default()),
+        PnPMethod::SQPnP(params) => SQPnP::solve(world, image, k, distortion, &params),
+        PnPMethod::SQPnPDefault => {
+            SQPnP::solve(world, image, k, distortion, &SQPnPParams::default())
+        }
     }
 }

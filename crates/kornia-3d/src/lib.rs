@@ -86,3 +86,8 @@ pub mod tsdf;
 
 /// Voxel grids: sparse hash grid, voxel downsampling and voxel density filtering.
 pub mod voxel;
+
+/// Seeded random scenes shared by the unit tests and the benchmarks (feature `testing`).
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod test_utils;
