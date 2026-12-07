@@ -228,37 +228,19 @@ impl Scratch {
         near(problem, model, mult, &mut self.residuals, &mut self.idx);
         self.idx.len()
     }
-
-    fn thin(&mut self, cap: usize) {
-        Sample::Stride(cap).apply(&mut self.idx);
-    }
 }
 
-/// Deterministic subsampling in input order. Existing LO and AP3P take the
-/// first index of each interval. Short two-view fits use its midpoint.
-#[derive(Clone, Copy)]
-pub(crate) enum Sample {
-    All,
-    Stride(usize),
-    Midpoints(usize),
-}
-
-impl Sample {
-    fn apply(self, idx: &mut Vec<usize>) {
-        let len = idx.len();
-        let (cap, offset) = match self {
-            Self::All => return,
-            Self::Stride(cap) => (cap, 0),
-            Self::Midpoints(cap) => (cap, len / 2),
-        };
-        if cap == 0 || len <= cap {
-            return;
-        }
-        for k in 0..cap {
-            idx[k] = idx[(k * len + offset) / cap];
-        }
-        idx.truncate(cap);
+/// Keep up to `cap` indices at an even stride in input order. Zero keeps all.
+/// Each source index is at least its destination, so this works in place.
+fn thin(idx: &mut Vec<usize>, cap: usize) {
+    let len = idx.len();
+    if cap == 0 || len <= cap {
+        return;
     }
+    for k in 0..cap {
+        idx[k] = idx[k * len / cap];
+    }
+    idx.truncate(cap);
 }
 
 /// The running best of one optimization chain.
@@ -348,7 +330,7 @@ impl<M: Clone> AnnealedLsq<M> {
             {
                 break;
             }
-            self.scratch.thin(self.cap);
+            thin(&mut self.scratch.idx, self.cap);
             self.models.clear();
             stage.problem.fit(&self.scratch.idx, &mut self.models);
             for candidate in &self.models {
@@ -550,7 +532,7 @@ where
         if self.scratch.idx.len() < problem.min_fit() {
             return;
         }
-        self.scratch.thin(self.cap);
+        thin(&mut self.scratch.idx, self.cap);
         if let Some(refined) = problem.refine(
             &seed.model,
             &self.scratch.idx,
@@ -600,7 +582,7 @@ pub(crate) struct RobustPolish {
     pub set: f64,
     /// Iteration cap.
     pub iterations: usize,
-    sample: Sample,
+    cap: usize,
     res: Vec<f64>,
     idx: Vec<usize>,
 }
@@ -626,14 +608,15 @@ impl RobustPolish {
             width,
             set,
             iterations,
-            sample: Sample::All,
+            cap: 0,
             res: Vec::new(),
             idx: Vec::new(),
         }
     }
 
-    pub(crate) fn sampled(mut self, sample: Sample) -> Self {
-        self.sample = sample;
+    /// Limit the final LM fit to evenly spaced observations. Zero keeps all.
+    pub(crate) fn with_cap(mut self, cap: usize) -> Self {
+        self.cap = cap;
         self
     }
 
@@ -646,7 +629,7 @@ impl RobustPolish {
 impl<P: RobustRefine> PolishStep<P> for RobustPolish {
     fn polish(&mut self, problem: &P, model: &P::Model) -> Option<P::Model> {
         near(problem, model, self.set, &mut self.res, &mut self.idx);
-        self.sample.apply(&mut self.idx);
+        thin(&mut self.idx, self.cap);
         if self.idx.len() < problem.min_fit() {
             return None;
         }
@@ -663,7 +646,7 @@ impl<P: RobustRefine> PolishStep<P> for RobustPolish {
 /// Least-squares polish, optionally starting with a wider fit and reselecting.
 pub(crate) struct LeastSquaresPolish<M> {
     first: Option<f64>,
-    sample: Sample,
+    cap: usize,
     /// Refit set radius in thresholds.
     pub set: f64,
     res: Vec<f64>,
@@ -683,17 +666,19 @@ impl<M> LeastSquaresPolish<M> {
         Self {
             set,
             first: None,
-            sample: Sample::All,
+            cap: 0,
             res: Vec::new(),
             idx: Vec::new(),
             models: Vec::new(),
         }
     }
 
+    /// Fit at the first radius, then reselect at `set` around that model.
+    /// Both radii multiply the scoring threshold. Cap each fit separately.
     pub(crate) fn two_pass(first: f64, set: f64, cap: usize) -> Self {
         Self {
             first: Some(first),
-            sample: Sample::Midpoints(cap),
+            cap,
             ..Self::new(set)
         }
     }
@@ -705,7 +690,7 @@ impl<M> LeastSquaresPolish<M> {
         radius: f64,
     ) -> Option<M> {
         near(problem, model, radius, &mut self.res, &mut self.idx);
-        self.sample.apply(&mut self.idx);
+        thin(&mut self.idx, self.cap);
         if self.idx.len() < problem.min_fit() {
             return None;
         }
@@ -1117,10 +1102,21 @@ mod tests {
     }
 
     #[test]
-    fn midpoint_sample_and_two_pass_fallback() {
-        let mut idx: Vec<_> = (0..10).collect();
-        Sample::Midpoints(3).apply(&mut idx);
-        assert_eq!(idx, [1, 5, 8]);
+    fn two_pass_rejects_a_final_fit_below_minimum_support() {
+        // The broad mean is 0.66. Reselecting at one threshold keeps the
+        // two 0.95s, so the second fit loses both negative inliers.
+        let line = Line::new(vec![-0.95, -0.95, 0.95, 0.95, 1.99, 1.99]);
+        let mut polish = LeastSquaresPolish::two_pass(2.0, 1.0, 128);
+        assert_eq!(polish.polish(&line, &0.), Some(0.95));
+        let mut fp = FinalPolish::new(NoSchedule, polish, 4);
+        let best = final_fit_with(&mut fp, &line, 0.0);
+        assert_eq!(best.model, Some(0.0));
+        assert_eq!(best.score.support, 4);
+        assert_eq!(best.inliers, [true, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn two_pass_keeps_first_fit_when_reselection_is_too_small() {
         // The broad fit succeeds. No observation is close to its mean.
         let line = Line::new(vec![0., 2.]);
         let mut polish = LeastSquaresPolish::two_pass(3., 0.1, 128);
@@ -1129,11 +1125,10 @@ mod tests {
 
     #[test]
     fn thin_keeps_an_even_stride() {
-        let mut s = Scratch::new();
-        s.idx = (0..10).collect();
-        s.thin(4);
-        assert_eq!(s.idx, [0, 2, 5, 7]);
-        s.thin(0);
-        assert_eq!(s.idx.len(), 4);
+        let mut idx = (0..10).collect();
+        thin(&mut idx, 4);
+        assert_eq!(idx, [0, 2, 5, 7]);
+        thin(&mut idx, 0);
+        assert_eq!(idx.len(), 4);
     }
 }

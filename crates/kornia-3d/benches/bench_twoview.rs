@@ -234,6 +234,28 @@ fn bench_ransac_homography_refit(c: &mut Criterion) {
     group.finish();
 }
 
+/// Exercise both short fits and final-only LO on identical correspondences.
+fn bench_auto_refit(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ransac_fundamental_budget");
+    let TwoViewScene { x1, x2, .. } = two_view_scene(500, INLIER_RATIO, NOISE_PX);
+    for max_iterations in [25, 100] {
+        for (name, auto_refit) in [("full", false), ("auto", true)] {
+            let params = RansacParams {
+                max_iterations,
+                auto_refit,
+                threshold: 1.0,
+                random_seed: Some(42),
+                ..RansacParams::DEFAULT
+            };
+            assert!(ransac_fundamental(&x1, &x2, &params).is_ok());
+            group.bench_function(BenchmarkId::new(name, max_iterations), |b| {
+                b.iter(|| ransac_fundamental(&x1, &x2, &params))
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_fundamental_8point,
@@ -241,6 +263,7 @@ criterion_group!(
     bench_decompose_essential,
     bench_essential_pipeline,
     bench_ransac_fundamental,
+    bench_auto_refit,
     bench_ransac_homography,
     bench_ransac_homography_refit,
 );

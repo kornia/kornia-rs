@@ -242,7 +242,7 @@ fn pack_pnp_result<'py>(
     sprt_delta=0.01,
     *,
     refit=PnpRansacParams::DEFAULT.refit,
-    auto_refit=false,
+    auto_refit=PnpRansacParams::DEFAULT.auto_refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn solve_pnp_ransac_py<'py>(
@@ -354,7 +354,7 @@ pub fn solve_pnp_ransac_py<'py>(
     sprt_delta=0.01,
     *,
     refit=PnpRansacParams::DEFAULT_NORMALIZED.refit,
-    auto_refit=false,
+    auto_refit=PnpRansacParams::DEFAULT_NORMALIZED.auto_refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn solve_pnp_ransac_normalized_py<'py>(

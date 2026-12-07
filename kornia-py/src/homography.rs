@@ -86,7 +86,7 @@ const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
     *,
     confidence=RansacParams::DEFAULT_HOMOGRAPHY.confidence,
     refit=RansacParams::DEFAULT_HOMOGRAPHY.refit,
-    auto_refit=false,
+    auto_refit=RansacParams::DEFAULT_HOMOGRAPHY.auto_refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_homography_py(
@@ -215,7 +215,7 @@ pub fn find_homography_py(
     solver="7point",
     confidence=RansacParams::DEFAULT.confidence,
     refit=RansacParams::DEFAULT.refit,
-    auto_refit=false,
+    auto_refit=RansacParams::DEFAULT.auto_refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_fundamental_py(
@@ -337,7 +337,7 @@ pub fn find_fundamental_py(
     seed=RansacParams::DEFAULT_ESSENTIAL.random_seed,
     confidence=RansacParams::DEFAULT_ESSENTIAL.confidence,
     refit=RansacParams::DEFAULT_ESSENTIAL.refit,
-    auto_refit=false,
+    auto_refit=RansacParams::DEFAULT_ESSENTIAL.auto_refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_essential_py(
@@ -426,7 +426,7 @@ pub fn find_essential_py(
     seed=RansacParams::DEFAULT_NORMALIZED.random_seed,
     confidence=RansacParams::DEFAULT_NORMALIZED.confidence,
     refit=RansacParams::DEFAULT_NORMALIZED.refit,
-    auto_refit=false,
+    auto_refit=RansacParams::DEFAULT_NORMALIZED.auto_refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_essential_normalized_py(

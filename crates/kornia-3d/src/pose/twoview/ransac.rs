@@ -22,7 +22,7 @@ use crate::pose::normalize::{
 };
 use crate::ransac::engine::lo::{
     early_lo_start, lo_start, AnnealedLsq, FinalPolish, InnerRansac, LeastSquaresFit,
-    LeastSquaresPolish, LocalFit, Loss, ResidualScale, RobustPolish, RobustRefine, Sample,
+    LeastSquaresPolish, LocalFit, Loss, ResidualScale, RobustPolish, RobustRefine,
 };
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, CountThenResidual, Incumbent, LoOnNewBest, NoSchedule,
@@ -44,8 +44,11 @@ enum RefitSchedule {
 }
 
 impl RefitSchedule {
+    /// On St Peter’s Square (#1463), one inner repetition helped at 10 draws, but full refinement was competitive by 25.
     const ESSENTIAL: (usize, usize) = (5, 20);
+    /// On St Peter’s Square (#1463), keeping all five repetitions on the winner saved time at 50–150 draws.
     const FUNDAMENTAL: (usize, usize) = (50, 150);
+    /// On HPatches and Yorkminster (#1463), a single annealed pass remained useful through 1000 draws.
     const HOMOGRAPHY: (usize, usize) = (100, 1000);
 
     fn select(params: &RansacParams, (short, final_only): (usize, usize)) -> Self {
@@ -67,7 +70,14 @@ impl RefitSchedule {
     }
 }
 
+/// Match the 128-point local fit budget in the #1463 short-fit sweeps.
 const SHORT_FIT_CAP: usize = 128;
+
+/// Broad then inlier-only eight-point fits used for E and F in #1463.
+const EPIPOLAR_RADII: (f64, f64) = (2.0, 1.0);
+/// The #1463 H sweep widened the first fit and retained the full preset's
+/// half-threshold core for the second (8 px at the default threshold).
+const HOMOGRAPHY_RADII: (f64, f64) = (1.5, 0.5);
 
 /// Draws without a new best after which the model-selection homography arm in
 /// [`super::TwoViewEstimator`] stops. Standalone [`ransac_homography`] does
@@ -466,7 +476,8 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
     }
     let policy = RefitSchedule::select(params, RefitSchedule::FUNDAMENTAL);
     if policy == RefitSchedule::Short {
-        let polish = LeastSquaresPolish::two_pass(2.0, 1.0, SHORT_FIT_CAP);
+        let (wide, tight) = EPIPOLAR_RADII;
+        let polish = LeastSquaresPolish::two_pass(wide, tight, SHORT_FIT_CAP);
         let schedule = FinalPolish::new(NoSchedule, polish, params.min_inliers);
         return run_two_view(
             problem,
@@ -897,7 +908,8 @@ fn run_essential<Sp: EssentialSpace, R: Rng>(
     }
     let policy = RefitSchedule::select(params, RefitSchedule::ESSENTIAL);
     if policy == RefitSchedule::Short {
-        let polish = LeastSquaresPolish::two_pass(2.0, 1.0, SHORT_FIT_CAP);
+        let (wide, tight) = EPIPOLAR_RADII;
+        let polish = LeastSquaresPolish::two_pass(wide, tight, SHORT_FIT_CAP);
         let schedule = FinalPolish::new(NoSchedule, polish, params.min_inliers);
         return run_two_view(
             problem,
@@ -912,7 +924,7 @@ fn run_essential<Sp: EssentialSpace, R: Rng>(
     let mut polish = RobustPolish::ESSENTIAL;
     if policy == RefitSchedule::FinalOnly {
         optimizer.reps = 1;
-        polish = polish.sampled(Sample::Midpoints(SHORT_FIT_CAP));
+        polish = polish.with_cap(SHORT_FIT_CAP);
     }
     let schedule = FinalPolish::new(
         LoOnNewBest::new(
@@ -1349,7 +1361,8 @@ fn ransac_homography_impl<R: Rng>(
     }
     let policy = RefitSchedule::select(params, RefitSchedule::HOMOGRAPHY);
     if policy == RefitSchedule::Short {
-        let polish = LeastSquaresPolish::two_pass(1.5, 0.5, SHORT_FIT_CAP);
+        let (wide, tight) = HOMOGRAPHY_RADII;
+        let polish = LeastSquaresPolish::two_pass(wide, tight, SHORT_FIT_CAP);
         let schedule = FinalPolish::new(NoSchedule, polish, params.min_inliers);
         return run_two_view(
             problem,

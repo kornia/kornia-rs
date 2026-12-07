@@ -207,6 +207,9 @@ pub struct RansacParams {
     /// stopping does not change the choice. Crossing a cutoff can increase
     /// latency abruptly and change the returned model.
     ///
+    /// Python exposes this option on the standalone estimation functions.
+    /// Its higher-level `TwoViewEstimator` keeps the default schedule.
+    ///
     /// At small caps, fit twice on at most 128 matches, first broadly and
     /// then tightly, without in-loop LO or DEGENSAC. At intermediate caps,
     /// optimize the winning seed once after sampling. Larger caps use full LO.

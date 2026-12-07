@@ -346,5 +346,65 @@ def test_auto_refit_is_per_call(model):
     for draws, refit in [(10, False), (1001, True)]:
         expected = solve(*args, max_iterations=draws, refit=refit, **kw)
         actual = solve(*args, max_iterations=draws, refit=refit, auto_refit=True, **kw)
-        for a, b in zip(expected, actual, strict=True):
+        assert len(expected) == len(actual)
+        for a, b in zip(expected, actual):
             np.testing.assert_array_equal(a, b)
+
+
+def _two_view_errors(model, matrix, x, y):
+    # All errors below are in pixels, including those for calibrated E.
+    a = np.column_stack((x, np.ones(len(x))))
+    if model == "h":
+        projected = a @ matrix.T
+        return np.linalg.norm(projected[:, :2] / projected[:, 2:] - y, axis=1)
+    if model == "e":
+        inv = np.linalg.inv(K_MAT)
+        matrix = inv.T @ matrix @ inv
+    b = np.column_stack((y, np.ones(len(y))))
+    u, v = a @ matrix.T, b @ matrix
+    denom = np.sqrt((u[:, :2] ** 2 + v[:, :2] ** 2).sum(axis=1))
+    return np.abs((u * b).sum(axis=1)) / denom
+
+
+@pytest.mark.parametrize("model,draws", [
+    ("7point", 25), ("7point", 100), ("8point", 25), ("8point", 100),
+    ("e", 5), ("e", 10), ("h", 50), ("h", 200),
+])
+def test_auto_two_view_accuracy_and_mask(model, draws):
+    scene = _noisy_planar_scene if model == "h" else _noisy_fundamental_scene
+    x, y = scene(n=600, outliers=60, sigma_px=0.1)
+    opts = dict(max_iterations=draws, auto_refit=True, min_inliers=400, ransac_threshold=1.0)
+    if model == "h":
+        matrix, mask = kr.k3d.find_homography(x, y, method=8, **opts)
+    elif model == "e":
+        matrix, mask = kr.k3d.find_essential(x, y, K_MAT, **opts)
+    else:
+        matrix, mask = kr.k3d.find_fundamental(x, y, solver=model, **opts)
+
+    # New noiseless points from the known camera motion or homography.
+    clean = scene(n=200, outliers=0, sigma_px=0.0, seed=19)
+    assert np.mean(_two_view_errors(model, matrix, *clean)) < 0.25
+    np.testing.assert_array_equal(mask, _two_view_errors(model, matrix, x, y) <= 1.0)
+    assert mask.sum() >= opts["min_inliers"]
+
+
+@pytest.mark.parametrize("draws", [25, 100, 250])
+def test_auto_ap3p_accuracy_and_mask(draws):
+    rng = np.random.default_rng(11)
+    world = rng.uniform([-1, -1, 3], [1, 1, 7], (650, 3))
+    translation = np.array([0.2, -0.1, 0.5])
+    camera = world + translation
+    image = camera[:, :2] / camera[:, 2:] * 800 + [320, 240]
+    image += rng.normal(0, 0.1, image.shape)
+    image[::10] += 50
+    rotation, t, mask, count = kr.k3d.solve_pnp_ransac(
+        world, image, K_MAT, method=kr.k3d.PnPSolverMethod.AP3P,
+        max_iterations=draws, threshold=2.0, auto_refit=True,
+    )
+    np.testing.assert_allclose(rotation, np.eye(3), atol=0.002)
+    np.testing.assert_allclose(t.ravel(), translation, atol=0.01)
+    camera = world @ rotation.T + t.ravel()
+    projected = camera[:, :2] / camera[:, 2:] * 800 + [320, 240]
+    expected = (camera[:, 2] > 0) & (np.linalg.norm(projected - image, axis=1) <= 2.0)
+    np.testing.assert_array_equal(mask, expected)
+    assert count == mask.sum() == 585

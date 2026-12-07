@@ -2,8 +2,7 @@
 //! `RansacParams` (seed 0), EPnP and AP3P, across inlier ratios and a planar
 //! target, so changes to the PnP defaults or refinement can be A/B'd with
 //! `cargo bench -p kornia-3d --bench bench_pnp -- --save-baseline <name>`.
-//! It only uses API that predates the PnP default changes, so the same file
-//! also builds on older revisions for a before/after.
+//! The budget group compares Auto with full refinement on a larger scene.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::pnp::{epnp::solve_epnp, solve_pnp_ransac, EPnPParams, PnPMethod, RansacParams};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
@@ -11,11 +10,16 @@ use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 const N_POINTS: usize = 200;
 
-/// `N_POINTS` world points in `[-1, 1]³` (`z = 0` when `planar`) seen by
+/// `n` world points in `[-1, 1]³` (`z = 0` when `planar`) seen by
 /// `K` (f = 800 px, c = (640, 480)) from 4 units away, rotated 12° about y.
-/// The first `inlier_ratio · N_POINTS` observations carry uniform ±1 px noise;
+/// The first `inlier_ratio · n` observations carry uniform ±1 px noise;
 /// the rest are uniform over the 1280 × 960 image.
-fn scene(inlier_ratio: f32, planar: bool, seed: u64) -> (Vec<Vec3AF32>, Vec<Vec2F32>, Mat3AF32) {
+fn scene(
+    n: usize,
+    inlier_ratio: f32,
+    planar: bool,
+    seed: u64,
+) -> (Vec<Vec3AF32>, Vec<Vec2F32>, Mat3AF32) {
     let mut rng = StdRng::seed_from_u64(seed);
     let k = Mat3AF32::from_cols_array(&[800.0, 0.0, 0.0, 0.0, 800.0, 0.0, 640.0, 480.0, 1.0]);
     let (s, c) = 12.0f32.to_radians().sin_cos();
@@ -25,10 +29,10 @@ fn scene(inlier_ratio: f32, planar: bool, seed: u64) -> (Vec<Vec3AF32>, Vec<Vec2
         Vec3AF32::new(s, 0.0, c),
     );
     let t = Vec3AF32::new(0.2, -0.1, 4.0);
-    let n_inliers = (N_POINTS as f32 * inlier_ratio).round() as usize;
-    let mut world = Vec::with_capacity(N_POINTS);
-    let mut image = Vec::with_capacity(N_POINTS);
-    for i in 0..N_POINTS {
+    let n_inliers = (n as f32 * inlier_ratio).round() as usize;
+    let mut world = Vec::with_capacity(n);
+    let mut image = Vec::with_capacity(n);
+    for i in 0..n {
         let z = if planar {
             0.0
         } else {
@@ -65,7 +69,7 @@ fn bench_pnp_ransac(c: &mut Criterion) {
         ("inliers90", 0.9, false),
         ("planar50", 0.5, true),
     ] {
-        let (world, image, k) = scene(ratio, planar, 7);
+        let (world, image, k) = scene(N_POINTS, ratio, planar, 7);
         for (method_name, method) in [
             ("epnp", PnPMethod::EPnPDefault),
             ("ap3p", PnPMethod::AP3PDefault),
@@ -90,7 +94,7 @@ fn bench_pnp_ransac(c: &mut Criterion) {
 
 fn bench_epnp(c: &mut Criterion) {
     let mut group = c.benchmark_group("epnp_solve");
-    let (world, image, k) = scene(1.0, false, 7);
+    let (world, image, k) = scene(N_POINTS, 1.0, false, 7);
     let params = EPnPParams::default();
     for n in [4, 20, N_POINTS] {
         let fit = solve_epnp(&world[..n], &image[..n], &k, None, &params);
@@ -113,5 +117,26 @@ fn bench_epnp(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_pnp_ransac, bench_epnp);
+/// Time each AP3P point cap and the full preset on the same scene.
+fn bench_auto_refit(c: &mut Criterion) {
+    let (world, image, k) = scene(1_600, 0.5, false, 7);
+    let mut group = c.benchmark_group("pnp_ransac_budget");
+    for max_iterations in [25, 100, 250] {
+        for (name, auto_refit) in [("full", false), ("auto", true)] {
+            let params = RansacParams {
+                max_iterations,
+                auto_refit,
+                ..RansacParams::DEFAULT
+            };
+            let solve =
+                || solve_pnp_ransac(&world, &image, &k, None, PnPMethod::AP3PDefault, &params);
+            // Keep enough support to exercise even the largest short cap.
+            assert!(solve().is_ok_and(|result| result.inliers.len() > 512));
+            group.bench_function(BenchmarkId::new(name, max_iterations), |b| b.iter(solve));
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_pnp_ransac, bench_auto_refit, bench_epnp);
 criterion_main!(benches);

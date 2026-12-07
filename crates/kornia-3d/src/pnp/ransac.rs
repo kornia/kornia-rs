@@ -10,8 +10,7 @@ use super::reprojection::{
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
 use crate::ransac::engine::lo::{
-    early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish,
-    RobustRefine, Sample,
+    early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
 };
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, NoVerifier,
@@ -157,16 +156,19 @@ pub struct RansacParams {
 }
 
 impl RansacParams {
+    /// Inclusive draw limits and point caps from the #1463 AP3P sweeps.
+    /// At 100 draws on PoseBench, raising 128 to 256 and 512 points gained
+    /// 0.006 and 0.009 position AUC for about 10 and 26 µs on Apple Silicon.
+    /// EPOS gains were smaller. These are latency tradeoffs, not optima.
+    const SHORT_FIT_BUDGETS: [(usize, usize); 3] = [(25, 128), (100, 256), (250, 512)];
+
     fn short_fit_cap(&self, pinhole_ap3p: bool) -> Option<usize> {
         if !(self.refit && self.auto_refit && pinhole_ap3p) {
             return None;
         }
-        match self.max_iterations {
-            0..=25 => Some(128),
-            26..=100 => Some(256),
-            101..=250 => Some(512),
-            _ => None,
-        }
+        Self::SHORT_FIT_BUDGETS
+            .into_iter()
+            .find_map(|(limit, cap)| (self.max_iterations <= limit).then_some(cap))
     }
 
     /// Canonical pixel-space defaults shared by Rust and Python.
@@ -650,9 +652,7 @@ fn solve_pnp_ransac_impl<R: Rng>(
         scratch: RefitScratch::default(),
         refresh: cap.is_some(),
         polish: match cap {
-            Some(n) => {
-                RobustPolish::new(Loss::Huber, 1.0, POLISH_RADIUS, 1).sampled(Sample::Stride(n))
-            }
+            Some(n) => RobustPolish::new(Loss::Huber, 1.0, POLISH_RADIUS, 1).with_cap(n),
             None => pnp_polish(),
         },
     };
