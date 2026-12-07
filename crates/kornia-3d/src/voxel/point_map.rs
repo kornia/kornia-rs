@@ -534,13 +534,14 @@ fn hash_voxel(layout: &VoxelLayout, p: &[f64; 3]) -> Option<[i32; 3]> {
 ///
 /// [`VoxelError::InvalidVoxelSize`] if `voxel_size` is not finite and positive.
 pub fn first_per_voxel(points: &[[f64; 3]], voxel_size: f64) -> Result<Vec<[f64; 3]>, VoxelError> {
+    // `vec![0; n]` takes calloc's zero pages; `_into` then skips the fill.
+    let slots = (2 * points.len()).next_power_of_two().max(2);
+    let mut ws = FirstPerVoxelWorkspace {
+        keys: Vec::new(),
+        first: vec![0; slots],
+    };
     let mut out = Vec::new();
-    first_per_voxel_into(
-        points,
-        voxel_size,
-        &mut FirstPerVoxelWorkspace::default(),
-        &mut out,
-    )?;
+    first_per_voxel_into(points, voxel_size, &mut ws, &mut out)?;
     Ok(out)
 }
 
@@ -551,7 +552,7 @@ pub struct FirstPerVoxelWorkspace {
     first: Vec<usize>,
 }
 
-/// [`first_per_voxel`] into `out` (cleared first), reusing `ws`'s tables:
+/// [`first_per_voxel`] into `out` (always cleared first), reusing `ws`'s tables:
 /// the same points in the same order, without per-call allocations once the
 /// buffers have grown. For a loop that downsamples a scan per frame.
 ///
@@ -577,6 +578,7 @@ pub fn first_per_voxel_into(
     ws: &mut FirstPerVoxelWorkspace,
     out: &mut Vec<[f64; 3]>,
 ) -> Result<(), VoxelError> {
+    out.clear();
     // Keep in step with `first_slots` (same table, same order); not shared
     // because routing this loop through it measured 3-14 % slower at 100k.
     let layout = VoxelLayout::new(voxel_size, [0.0; 3])?;
@@ -586,7 +588,7 @@ pub fn first_per_voxel_into(
     ws.keys.clear();
     ws.keys.resize(slots, tc::EMPTY_KEY);
     ws.first.resize(slots, 0);
-    let (keys, first) = (&mut ws.keys[..], &mut ws.first[..slots]);
+    let (keys, first) = (&mut ws.keys, &mut ws.first);
     for (n, p) in points.iter().enumerate() {
         let Some(v) = hash_voxel(&layout, p) else {
             continue;
@@ -602,7 +604,6 @@ pub fn first_per_voxel_into(
             i = (i + 1) & mask;
         }
     }
-    out.clear();
     out.extend(
         keys.iter()
             .zip(first.iter())
@@ -612,7 +613,7 @@ pub fn first_per_voxel_into(
     Ok(())
 }
 
-/// [`first_per_voxel`]'s table (same probing, same slot order; kept apart
+/// [`first_per_voxel_into`]'s table (same probing, same slot order; kept apart
 /// so its hot loop stays as is) over `(voxel key, index)` pairs in input
 /// order, for an input of `len` points: the first index of each key, in slot
 /// order. A pair whose key came earlier changes nothing, so any subsequence
