@@ -82,12 +82,17 @@ The example adds two steps on top of Karto's pipeline:
 | log | translation m, ours / Karto | Δ (ours lower) | rotation deg, ours / Karto | Δ (ours lower) | ms per matched scan, ours / Karto |
 |---|---|---|---|---|---|
 | intel | **0.165** / 0.172 | −0.007 ± 0.007 (12/20) | **0.80** / 1.17 | −0.37 ± 0.04 (20/20) | **10.5** [10.5-11.1] / 20.0 [20.0-20.6] |
-| aces | **0.079** / 0.084 | −0.005 ± 0.004 (14/20) | **0.46** / 0.78 | −0.33 ± 0.01 (20/20) | **11.6** [11.6-11.8] / 15.2 [15.2-15.9] |
-| mit-csail | **0.073** / 0.078 | −0.005 ± 0.005 (11/20) | **0.52** / 1.03 | −0.51 ± 0.01 (20/20) | **18.4** [18.4-19.3] / 20.5 [20.5-20.9] |
-| mit-killian | **0.615** / 1.114 | −0.50 ± 0.06 (20/20) | **0.78** / 1.25 | −0.48 ± 0.04 (20/20) | **9.0** [9.0-9.3] / 11.1 [11.1-11.5] |
-| fr079 | **2.185** / 2.253 | −0.07 ± 0.21 (10/20) | **5.35** / 5.97 | −0.61 ± 0.60 (14/20) | **26.4** [26.4-27.7] / 37.7 [37.7-39.8] |
+| aces | **0.078** / 0.084 | −0.006 ± 0.004 (14/20) | **0.45** / 0.78 | −0.33 ± 0.01 (20/20) | **11.6** [11.6-11.8] / 15.2 [15.2-15.9] |
+| mit-csail | **0.074** / 0.078 | −0.004 ± 0.005 (11/20) | **0.51** / 1.03 | −0.52 ± 0.01 (20/20) | **18.4** [18.4-19.3] / 20.5 [20.5-20.9] |
+| mit-killian | **0.627** / 1.114 | −0.49 ± 0.06 (20/20) | **0.78** / 1.25 | −0.47 ± 0.04 (20/20) | **9.0** [9.0-9.3] / 11.1 [11.1-11.5] |
+| fr079 | 2.307 / **2.253** | +0.05 ± 0.23 (11/20) | **5.59** / 5.97 | −0.38 ± 0.70 (14/20) | **26.4** [26.4-27.7] / 37.7 [37.7-39.8] |
 
-Ours is lower on every log and both metrics. The clear gains:
+Accuracy is from the run after responses were divided by the full beam
+count (#1658); the timings are from the sitting above, and that change does
+not move them.
+
+Ours is lower on every log and both metrics but fr079 translation, a tie
+(+0.05 ± 0.23 m, lower in 11 of 20 runs). The clear gains:
 * rotation on four logs;
 * mit-killian translation, which roughly halves.
 
@@ -105,13 +110,6 @@ translation gain.
 
 ### Differences
 
-* **Response normalisation.** open_karto divides a match's response by
-  every beam, including out-of-range ones. Ours divides by the kept points,
-  and rescales the response for Karto's near-chain admission test.
-  * The search and the tie choice agree.
-  * Karto's covariance band (best − 0.1) can admit a different set of
-    candidates on logs with many max-range returns.
-  * Tracked in #1658.
 * **Out-of-grid points.** open_karto indexes the correlation grid with a
   flat index, so a point past a row's end wraps into the next row and is
   scored. Ours treats it as off the grid. With that wrap emulated, a replay

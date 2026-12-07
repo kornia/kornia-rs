@@ -230,6 +230,15 @@ fn closest(scans: &[Matched], ids: impl Iterator<Item = usize>, id: usize) -> Op
         .filter(|&x| dist2(scans[x].center, c) < LINK_DIST * LINK_DIST + TOL)
 }
 
+/// `params` dividing responses by every beam of `f`, returned or not, as
+/// Karto does.
+fn beam_params(params: &CorrelativeParams, f: &Frame) -> CorrelativeParams {
+    CorrelativeParams {
+        beam_count: Some(f.beams.max(f.pts.len())),
+        ..*params
+    }
+}
+
 /// Matches frame `f` against the scans `ids` around `guess`, on a grid of
 /// their points that face the guess.
 fn match_against(
@@ -242,7 +251,7 @@ fn match_against(
     a: &Args,
 ) -> Result<CorrelativeResult, CorrelativeError> {
     let grid = grid_at(grid, scans, ids, guess, a)?;
-    correlative_match(grid, &f.pts, guess, params)
+    correlative_match(grid, &f.pts, guess, &beam_params(params, f))
 }
 
 /// Matches frame `f` against each chain around `guess`, each on its own grid
@@ -516,7 +525,7 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
                     // match from the cell centre nearest to the guess.
                     let c = g.snap([guess.t.x, guess.t.y]);
                     let at = SE3F64::new(guess.r, Vec3F64::new(c[0], c[1], 0.0));
-                    out = correlative_match(g, &f.pts, &at, &skip_params)?.pose;
+                    out = correlative_match(g, &f.pts, &at, &beam_params(&skip_params, f))?.pose;
                 }
             }
             skipped_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -570,10 +579,7 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
                 &a,
             )?;
             for (chain, m) in chains.iter().zip(matches) {
-                // Karto's response counts every beam, returned or not.
-                if m.response * f.pts.len() as f64 / f.beams.max(1) as f64
-                    > MIN_LINK_RESPONSE - 1e-6
-                {
+                if m.response > MIN_LINK_RESPONSE - 1e-6 {
                     fused.push((m.pose, m.covariance));
                     if let Some(c) = closest(&scans, chain.iter().copied(), id) {
                         link(&mut links, c, id);
@@ -761,6 +767,32 @@ mod tests {
             pts,
             beams: 181,
         }
+    }
+
+    /// A frame with dropped beams is matched against its full beam count,
+    /// as Karto does, not against its returned points.
+    #[test]
+    fn matches_divide_by_every_beam() {
+        let a = Args::from_args(&["lidar2d_odometry"], &["--log", "l", "--out", "o"]).unwrap();
+        let p = [0.4, 0.2, 0.1];
+        let scans = vec![Matched::new(se2(p), &room_frame(p[0], p[1], p[2]))];
+        let mut f = room_frame(0.5, 0.25, 0.12);
+        f.beams = 2 * f.pts.len();
+        let guess = se2([0.53, 0.22, 0.13]);
+        let params = CorrelativeParams::default();
+        let mut grid = None;
+        let got = match_against(&mut grid, &scans, &[0], &f, &guess, &params, &a).unwrap();
+        let grid = grid.unwrap();
+        let full = CorrelativeParams {
+            beam_count: Some(f.beams),
+            ..params
+        };
+        let want = correlative_match(&grid, &f.pts, &guess, &full).unwrap();
+        let kept = correlative_match(&grid, &f.pts, &guess, &params).unwrap();
+        assert_eq!(got.response.to_bits(), want.response.to_bits());
+        assert_eq!(got.covariance, want.covariance);
+        assert!((got.response - kept.response / 2.0).abs() < 1e-12);
+        assert_eq!(beam_params(&params, &f).beam_count, Some(f.beams));
     }
 
     type ChainFixture = (
