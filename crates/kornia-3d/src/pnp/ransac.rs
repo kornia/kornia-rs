@@ -10,7 +10,7 @@ use super::reprojection::{
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
 use crate::ransac::engine::lo::{
-    lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
+    early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
 };
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, NoVerifier,
@@ -129,7 +129,7 @@ pub struct RansacParams {
     /// `None` draws a random seed).
     pub random_seed: Option<u64>,
     /// Whether to run LO-RANSAC (a Huber Levenberg–Marquardt refinement of
-    /// every new best minimal pose from draw `min(50, max_iterations)` on),
+    /// every new best minimal pose from draw `min(25, max_iterations)` on),
     /// then polish the winner once with Huber Levenberg–Marquardt on the
     /// correspondences within 1.5 thresholds of it. Set to `false` (together
     /// with the default `lo_every: 0`) to return the raw minimal-sample pose
@@ -244,8 +244,8 @@ pub struct PnPRansacResult {
 ///   `params.max_iterations` draws are reached.
 /// - **Local optimization (LO-RANSAC, with `params.refit`):** every minimal
 ///   pose that beats all earlier minimal poses is refined, from draw
-///   `min(50, max_iterations)` on (a pose found earlier at that draw, or when
-///   sampling stops), by Levenberg–Marquardt with a Huber loss at the
+///   `min(25, max_iterations)` on (the best pose found earlier at that draw,
+///   or when sampling stops), by Levenberg–Marquardt with a Huber loss at the
 ///   threshold over at most 128 correspondences within 1.5 thresholds of it
 ///   (ten iterations); the refined pose replaces the incumbent only if it has
 ///   more inliers. Independently, when `params.lo_every > 0`, the incumbent's
@@ -632,7 +632,14 @@ fn solve_pnp_ransac_impl<R: Rng>(
         .filter(SPRTConfig::is_valid)
         .map(|sprt| SprtVerifier::new(sprt, threshold_sq, n, sample_size, 0));
     let (draws, termination_reason, refinement) = if params.refit {
-        let schedule = LoOnNewBest::new(RobustLm::PNP, schedule, lo_start(params.max_iterations));
+        // A new best minimal pose always has more inliers than every earlier
+        // one (the score is the inlier count), so the support gate never
+        // binds here.
+        let schedule = LoOnNewBest::new(
+            RobustLm::PNP,
+            schedule,
+            early_lo_start(params.max_iterations),
+        );
         let parts = Components {
             sampler,
             verifier: NoVerifier,
@@ -1467,6 +1474,7 @@ mod tests {
     use super::super::ap3p::AP3PParams;
     use super::super::epnp::EPnPParams;
     use super::*;
+    use crate::ransac::engine::lo::EARLY_LO_START_DRAWS;
     use crate::ransac::engine::{NoSchedule, UniformDraw};
     use crate::ransac::test_rng::XorShift;
     use rand::{rngs::StdRng, SeedableRng};
@@ -2136,12 +2144,10 @@ mod tests {
         Ok(())
     }
 
-    /// With `refit`, the Huber LM local optimization runs during sampling:
-    /// its polished support tightens the adaptive cap, so the run stops
-    /// earlier than without it (the final refit does not change the draw
-    /// count).
-    #[test]
-    fn lo_ransac_tightens_the_cap_during_sampling() -> Result<(), PnPRansacError> {
+    /// 150 points seen from [`pose_gt`]: `outliers_in_ten` of every ten
+    /// observations are uniform over the image, the rest carry uniform
+    /// ±1.8 px noise.
+    fn noisy_scene_with_outliers(outliers_in_ten: usize) -> (Vec<Vec3AF32>, Vec<Vec2F32>) {
         let (r_gt, t_gt) = pose_gt();
         let mut lcg = 0x9E37_79B9_u64;
         let mut next = || {
@@ -2155,12 +2161,22 @@ mod tests {
             .collect();
         let mut image = project_exact(&world, &r_gt, &t_gt);
         for (i, uv) in image.iter_mut().enumerate() {
-            if i % 10 < 7 {
+            if i % 10 < outliers_in_ten {
                 *uv = Vec2F32::new(1280.0 * next(), 960.0 * next());
             } else {
                 *uv += Vec2F32::new(3.6 * (next() - 0.5), 3.6 * (next() - 0.5));
             }
         }
+        (world, image)
+    }
+
+    /// With `refit`, the Huber LM local optimization runs during sampling:
+    /// its polished support tightens the adaptive cap, so the run stops
+    /// earlier than without it (the final refit does not change the draw
+    /// count).
+    #[test]
+    fn lo_ransac_tightens_the_cap_during_sampling() -> Result<(), PnPRansacError> {
+        let (world, image) = noisy_scene_with_outliers(7);
         let params = RansacParams {
             max_iterations: 20_000,
             threshold: 2.0,
@@ -2181,7 +2197,10 @@ mod tests {
             )
         };
         let (plain, polished) = (run(false)?, run(true)?);
-        assert!(plain.num_iterations > 50, "LO must start during sampling");
+        assert!(
+            plain.num_iterations > EARLY_LO_START_DRAWS,
+            "LO must start during sampling"
+        );
         assert!(
             polished.num_iterations < plain.num_iterations,
             "the cap did not see LO ({} vs {} draws)",
@@ -2189,6 +2208,45 @@ mod tests {
             plain.num_iterations
         );
         assert!(polished.inliers.len() >= plain.inliers.len());
+        Ok(())
+    }
+
+    /// Local optimization starts at draw 25: on a scene where the run
+    /// without `refit` needs more draws, the polished support of that first
+    /// local optimization is enough for the adaptive stop, so the run with
+    /// `refit` ends at exactly that draw. With a later start it would end
+    /// where the plain run does, or at the later start.
+    #[test]
+    fn lo_ransac_starts_at_draw_25() -> Result<(), PnPRansacError> {
+        let (world, image) = noisy_scene_with_outliers(3);
+        for seed in 0..3 {
+            let params = RansacParams {
+                max_iterations: 20_000,
+                threshold: 2.0,
+                confidence: 0.99,
+                random_seed: Some(seed),
+                refit: false,
+                lo_every: 0,
+                sprt: None,
+            };
+            let run = |refit: bool| {
+                solve_pnp_ransac(
+                    &world,
+                    &image,
+                    &k_default(),
+                    None,
+                    PnPMethod::AP3PDefault,
+                    &RansacParams { refit, ..params },
+                )
+            };
+            let (plain, polished) = (run(false)?, run(true)?);
+            assert!(
+                plain.num_iterations > EARLY_LO_START_DRAWS,
+                "seed {seed}: {} draws",
+                plain.num_iterations
+            );
+            assert_eq!(polished.num_iterations, EARLY_LO_START_DRAWS, "seed {seed}");
+        }
         Ok(())
     }
 

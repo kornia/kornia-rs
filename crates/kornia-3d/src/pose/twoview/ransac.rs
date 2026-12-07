@@ -21,8 +21,8 @@ use crate::pose::normalize::{
     hartley_of, hartley_transform, has_near_collinear_triplet, signed_triangle_areas,
 };
 use crate::ransac::engine::lo::{
-    lo_start, AnnealedLsq, FinalPolish, InnerRansac, LeastSquaresFit, LeastSquaresPolish, LocalFit,
-    Loss, ResidualScale, RobustPolish, RobustRefine,
+    early_lo_start, lo_start, AnnealedLsq, FinalPolish, InnerRansac, LeastSquaresFit,
+    LeastSquaresPolish, LocalFit, Loss, ResidualScale, RobustPolish, RobustRefine,
 };
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, CountThenResidual, Incumbent, LoOnNewBest, NoSchedule,
@@ -214,10 +214,9 @@ fn score_sampson_pruned(
 ///   inliers, otherwise the call fails. A best model with fewer does not
 ///   tighten the adaptive cap.
 /// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
-///   beats all earlier minimal models and has more inliers than any model
-///   optimized before is locally optimized, from draw
-///   `min(50, max_iterations)` on (a model found earlier at that draw, or
-///   when sampling stops): five least-squares fits on random samples of
+///   beats all earlier minimal models is locally optimized, from draw
+///   `min(25, max_iterations)` on (the best model found earlier at that
+///   draw, or when sampling stops): five least-squares fits on random samples of
 ///   24 of its inliers, each followed by four eight-point refits on at most
 ///   128 inliers annealed from 2× the threshold down to it. A locally
 ///   optimized model replaces the winner only if it is strictly better.
@@ -324,10 +323,9 @@ pub fn ransac_fundamental_with_rng<R: Rng>(
 ///   inliers, otherwise the call fails. A best model with fewer does not
 ///   tighten the adaptive cap.
 /// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
-///   beats all earlier minimal models and has more inliers than any model
-///   optimized before is locally optimized, from draw
-///   `min(50, max_iterations)` on (a model found earlier at that draw, or
-///   when sampling stops): five least-squares fits on random samples of
+///   beats all earlier minimal models is locally optimized, from draw
+///   `min(25, max_iterations)` on (the best model found earlier at that
+///   draw, or when sampling stops): five least-squares fits on random samples of
 ///   24 of its inliers, each followed by four eight-point refits on at most
 ///   128 inliers annealed from 2× the threshold down to it. A locally
 ///   optimized model replaces the winner only if it is strictly better.
@@ -435,8 +433,9 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
             DegensacRecovery {
                 min_support: params.min_inliers,
             },
-            lo_start(params.max_iterations),
-        ),
+            early_lo_start(params.max_iterations),
+        )
+        .on_every_raw_best(),
         RobustPolish::FUNDAMENTAL,
         params.min_inliers,
     );
@@ -662,10 +661,9 @@ where
 /// - **Minimum support:** the returned model must have `min_inliers` inliers.
 ///   A best model with fewer does not tighten the adaptive cap.
 /// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
-///   beats all earlier minimal models and has more inliers than any model
-///   optimized before is locally optimized, from draw
-///   `min(50, max_iterations)` on (a model found earlier at that draw, or
-///   when sampling stops): three fits on random samples of 24 of its inliers,
+///   beats all earlier minimal models is locally optimized, from draw
+///   `min(25, max_iterations)` on (the best model found earlier at that
+///   draw, or when sampling stops): three fits on random samples of 24 of its inliers,
 ///   each followed by two refits on at most 128 inliers annealed from 2× the
 ///   threshold down to it. Every fit is a linear eight-point estimate in
 ///   calibrated coordinates, projected to the essential manifold and refined
@@ -850,8 +848,9 @@ fn run_essential<Sp: EssentialSpace, R: Rng>(
         LoOnNewBest::new(
             InnerRansac::ESSENTIAL,
             NoSchedule,
-            lo_start(params.max_iterations),
-        ),
+            early_lo_start(params.max_iterations),
+        )
+        .on_every_raw_best(),
         RobustPolish::ESSENTIAL,
         params.min_inliers,
     );
@@ -1866,7 +1865,8 @@ mod tests {
                     let termination = AdaptiveCap::new(300, x1.len(), 5, 0.99999999);
                     let mut rng = engine::run_rng(Some(seed));
                     let schedule = FinalPolish::new(
-                        LoOnNewBest::new(InnerRansac::ESSENTIAL, NoSchedule, lo_start(300)),
+                        LoOnNewBest::new(InnerRansac::ESSENTIAL, NoSchedule, early_lo_start(300))
+                            .on_every_raw_best(),
                         RobustPolish::ESSENTIAL,
                         5,
                     );

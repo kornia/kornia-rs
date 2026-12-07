@@ -182,9 +182,11 @@ pub struct RansacParams {
     /// [`Self::DEFAULT_HOMOGRAPHY`] keeps `0.9999`.
     pub confidence: f64,
     /// If true (default), run LO-RANSAC: each minimal model that beats all
-    /// earlier minimal models and has more inliers than any model optimized
-    /// before is locally optimized, from draw
-    /// `min(50, max_iterations)` on, with the preset's local optimization
+    /// earlier minimal models is locally optimized, from draw
+    /// `min(25, max_iterations)` on for fundamental and essential; for
+    /// homography only one with more inliers than any model optimized before,
+    /// from draw `min(50, max_iterations)` on. Each preset has its own local
+    /// optimization
     /// (inner-RANSAC least squares for fundamental, inner-RANSAC linear fits
     /// refined by Levenberg–Marquardt in `(R, t)` for essential, annealed DLT
     /// refits for homography); fundamental estimation then runs DEGENSAC. A
@@ -923,10 +925,11 @@ impl TwoViewEstimator {
     ///    selection vote). A 200-iter no-improvement break shortcuts the
     ///    wasted work; confidence dropped to 0.99 since H is a model-
     ///    selection oracle, not a final-product matrix.
-    /// 4. **LO-RANSAC** in both arms (Lebeda et al. 2012): from draw
-    ///    `min(50, max_iterations)` on, each new best minimal model that gains
-    ///    support is locally optimized (inner-RANSAC least squares for F,
-    ///    annealed DLT refits for H). **DEGENSAC** (Chum 2004) recovers from
+    /// 4. **LO-RANSAC** in both arms (Lebeda et al. 2012): each new best
+    ///    minimal model is locally optimized, for F from draw
+    ///    `min(25, max_iterations)` on by inner-RANSAC least squares, for H
+    ///    from draw `min(50, max_iterations)` on, when it gains support, by
+    ///    annealed DLT refits. **DEGENSAC** (Chum 2004) recovers from
     ///    dominant-plane degeneracy via F = [e′]ₓ H when ≥75% of F's inliers
     ///    are explained by a single plane.
     /// 5. **Two-stage cheirality vote**. `count_cheirality_fast` runs a

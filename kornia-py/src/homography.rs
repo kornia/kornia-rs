@@ -164,8 +164,8 @@ pub fn find_homography_py(
 ///     confidence: target probability of an all-inlier minimal sample, finite
 ///         and strictly in `(0, 1)` (RANSAC only; default 0.999999, Rust
 ///         `RansacParams::DEFAULT`).
-///     refit: LO-RANSAC: refine every new best minimal model that has more
-///         inliers than any model refined before with least
+///     refit: LO-RANSAC: from draw `min(25, max_iterations)` on, refine
+///         every new best minimal model with least
 ///         squares on random samples of its inliers followed by annealed
 ///         eight-point refits, then run DEGENSAC dominant-plane recovery once,
 ///         then polish the winner by Cauchy Levenberg–Marquardt on the Sampson
@@ -287,8 +287,8 @@ pub fn find_fundamental_py(
 ///     confidence: target probability of an all-inlier 5-point sample, finite
 ///         and strictly in `(0, 1)` (default 0.999999, Rust
 ///         `RansacParams::DEFAULT`).
-///     refit: LO-RANSAC: refine every new best minimal model that has more
-///         inliers than any model refined before by inner RANSAC: linear
+///     refit: LO-RANSAC: from draw `min(25, max_iterations)` on, refine
+///         every new best minimal model by inner RANSAC: linear
 ///         eight-point fits on samples of its inliers, each projected to the
 ///         essential manifold and refined by Levenberg–Marquardt in `(R, t)`;
 ///         a refined model replaces it only if it scores strictly better. Then

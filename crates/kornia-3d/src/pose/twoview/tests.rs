@@ -2362,6 +2362,49 @@ fn lo_ransac_polishes_during_sampling_and_stops_earlier() -> Result<(), TwoViewE
     Ok(())
 }
 
+/// The fundamental and essential presets start local optimization at draw
+/// 25: on a scene where plain RANSAC needs more draws, the polished support
+/// of that first local optimization is enough for the adaptive stop, so the
+/// run with `refit` ends at exactly that draw. With a later start it would
+/// end where plain RANSAC does, or at the later start.
+#[test]
+fn lo_ransac_starts_at_draw_25_for_fundamental_and_essential() -> Result<(), TwoViewError> {
+    let start = crate::ransac::engine::lo::EARLY_LO_START_DRAWS;
+    let (_, _, _, _, k) = synthetic_two_view(1, 0.0, 7);
+    let (f1, f2) = two_view_with_outliers(270, 30, 1.0, 7);
+    let (e1, e2) = two_view_with_outliers(240, 60, 1.0, 7);
+    for seed in 0..3 {
+        let base = RansacParams {
+            threshold: 1.0,
+            min_inliers: 8,
+            max_iterations: 2000,
+            confidence: 0.99,
+            random_seed: Some(seed),
+            refit: false,
+        };
+        let lo = RansacParams {
+            refit: true,
+            ..base
+        };
+        for (name, plain, polished) in [
+            (
+                "F",
+                ransac_fundamental(&f1, &f2, &base)?.num_iterations,
+                ransac_fundamental(&f1, &f2, &lo)?.num_iterations,
+            ),
+            (
+                "E",
+                ransac_essential_5pt(&e1, &e2, &k, &k, &base)?.num_iterations,
+                ransac_essential_5pt(&e1, &e2, &k, &k, &lo)?.num_iterations,
+            ),
+        ] {
+            assert!(plain > start, "{name} seed {seed}: {plain} draws");
+            assert_eq!(polished, start, "{name} seed {seed}");
+        }
+    }
+    Ok(())
+}
+
 /// A run that stops before the start draw is polished once, when sampling
 /// stops: a short run is never left unpolished. The budget is far above the
 /// start draw, so only the adaptive stop ends these runs before LO could run
@@ -2371,7 +2414,9 @@ fn lo_ransac_polishes_a_short_run_once_sampling_stops() -> Result<(), TwoViewErr
     let (x1, x2) = two_view_with_outliers(270, 30, 1.0, 7);
     for seed in 0..3 {
         let base = RansacParams {
-            threshold: 1.0,
+            // Three times the noise: a minimal model keeps most inliers, so
+            // the adaptive stop ends the run before the start draw.
+            threshold: 3.0,
             min_inliers: 8,
             max_iterations: 2000,
             confidence: 0.99,
@@ -2388,7 +2433,7 @@ fn lo_ransac_polishes_a_short_run_once_sampling_stops() -> Result<(), TwoViewErr
             },
         )?;
         assert!(
-            plain.num_iterations < crate::ransac::engine::lo::LO_START_DRAWS,
+            plain.num_iterations < crate::ransac::engine::lo::EARLY_LO_START_DRAWS,
             "seed {seed}: the run must stop before LO can start ({} draws)",
             plain.num_iterations
         );

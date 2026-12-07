@@ -199,8 +199,8 @@ fn pack_pnp_result<'py>(
 ///         (default 0.5).
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
 ///     refit: LO-RANSAC, and a final refit (default `True`). During
-///         sampling, from draw `min(50, max_iterations)` on, every minimal
-///         pose with more inliers than any before is refined by Huber
+///         sampling, from draw `min(25, max_iterations)` on, every minimal
+///         pose that beats all earlier minimal poses is refined by Huber
 ///         Levenberg-Marquardt on at most 128 correspondences within 1.5
 ///         thresholds of it. After sampling, the winner is polished once by
 ///         Huber Levenberg-Marquardt on the correspondences within 1.5
@@ -308,8 +308,8 @@ pub fn solve_pnp_ransac_py<'py>(
 ///     sprt_epsilon: expected inlier ratio for SPRT (default 0.5).
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
 ///     refit: LO-RANSAC, and a final refit (default `True`). During
-///         sampling, from draw `min(50, max_iterations)` on, every minimal
-///         pose with more inliers than any before is refined by Huber
+///         sampling, from draw `min(25, max_iterations)` on, every minimal
+///         pose that beats all earlier minimal poses is refined by Huber
 ///         Levenberg-Marquardt on at most 128 correspondences within 1.5
 ///         thresholds of it. After sampling, the winner is polished once by
 ///         Huber Levenberg-Marquardt on the correspondences within 1.5
