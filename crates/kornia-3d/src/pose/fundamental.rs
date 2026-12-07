@@ -477,13 +477,14 @@ pub fn sampson_distance(f: &Mat3F64, x1: &Vec2F64, x2: &Vec2F64) -> f64 {
     crate::ransac::residuals::sampson::sampson(&crate::ransac::residuals::coeffs(f), *x1, *x2)
 }
 
-fn normalize_points_2d(x: &[Vec2F64]) -> (Vec<Vec2F64>, Mat3F64) {
+fn normalize_points_2d(x: &[Vec2F64]) -> ([Vec2F64; 8], Mat3F64) {
+    debug_assert_eq!(x.len(), 8);
     let (mx, my, scale) = hartley_of(x, 0..x.len());
-    let xn = x
-        .iter()
-        .map(|p| Vec2F64::new((p.x - mx) * scale, (p.y - my) * scale))
-        .collect();
-    (xn, hartley_transform((mx, my, scale)))
+    let normalized = std::array::from_fn(|i| {
+        let p = x[i];
+        Vec2F64::new((p.x - mx) * scale, (p.y - my) * scale)
+    });
+    (normalized, hartley_transform((mx, my, scale)))
 }
 
 #[inline]
@@ -795,8 +796,15 @@ mod tests {
         // Non-planar clean correspondences determine a unique fundamental
         // matrix; all twelve rows must share the recovered null direction.
         let (x1, x2, _) = make_test_correspondences();
-        let (x1n, _) = normalize_points_2d(&x1);
-        let (x2n, _) = normalize_points_2d(&x2);
+        let normalize_fixture = |points: &[Vec2F64]| {
+            let (mx, my, scale) = hartley_of(points, 0..points.len());
+            points
+                .iter()
+                .map(|p| Vec2F64::new((p.x - mx) * scale, (p.y - my) * scale))
+                .collect::<Vec<_>>()
+        };
+        let x1n = normalize_fixture(&x1);
+        let x2n = normalize_fixture(&x2);
 
         let v = null_vector_mtm(x1n.iter().copied().zip(x2n.iter().copied())).unwrap();
         let norm = vec9_norm(&v);

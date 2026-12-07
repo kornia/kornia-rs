@@ -52,6 +52,12 @@ pub(crate) trait LocalFit: Problem {
     /// run's threshold iff its value is at most one. Non-finite residuals
     /// are written as `f64::INFINITY`.
     fn scaled_residuals(&self, model: &Self::Model, out: &mut [f64]);
+
+    /// Append the indices within the scaled squared bound, in observation order.
+    /// Returns false without writing when the caller should use the scalar pass.
+    fn try_collect_near(&self, _model: &Self::Model, _bound: f64, _out: &mut Vec<usize>) -> bool {
+        false
+    }
 }
 
 /// Divides squared residuals by the squared inlier threshold for
@@ -512,11 +518,13 @@ fn near<P: LocalFit>(
     res: &mut Vec<f64>,
     out: &mut Vec<usize>,
 ) {
-    res.resize(problem.num_observations(), 0.0);
-    problem.scaled_residuals(model, res);
     let bound = mult * mult;
     out.clear();
-    out.extend((0..res.len()).filter(|&i| res[i] <= bound));
+    if !problem.try_collect_near(model, bound, out) {
+        res.resize(problem.num_observations(), 0.0);
+        problem.scaled_residuals(model, res);
+        out.extend((0..res.len()).filter(|&i| res[i] <= bound));
+    }
 }
 
 /// Robust Levenberg–Marquardt ([`RobustRefine`]) on the observations within

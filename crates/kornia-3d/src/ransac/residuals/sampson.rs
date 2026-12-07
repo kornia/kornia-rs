@@ -18,10 +18,6 @@ use kornia_algebra::Vec2F64;
 
 use super::{inclusive_cutoff, Coeffs, Soa, DEGENERATE_EPS};
 
-/// Correspondences per pruning check of [`score_inclusive_bounded`]; a
-/// multiple of every lane width, so chunked and full scoring accumulate the
-/// same residuals in the same order.
-const BOUNDED_CHUNK: usize = 64;
 /// Correspondences per pruning check of [`support_upper_bound`].
 const BOUND_CHUNK: usize = 32;
 /// Threshold inflation of the upper bound: `e² <= t'·d` rounds three times
@@ -143,7 +139,7 @@ pub(crate) fn score_inclusive(
     (count, sum)
 }
 
-/// [`score_inclusive`] in 64-correspondence chunks, returning `None` once the
+/// [`score_inclusive`] in SIMD-aligned chunks, returning `None` once the
 /// candidate provably cannot beat an incumbent with `best_count` inliers and
 /// residual sum `best_sum` (more inliers wins; equal counts need a strictly
 /// smaller sum).
@@ -160,34 +156,16 @@ pub(crate) fn score_inclusive_bounded(
 ) -> Option<(usize, f64)> {
     let n = pts.len().min(mask.len());
     let cutoff = inclusive_cutoff(thresh_sq);
-    // `possible` inliers with residual sum at least `sum` cannot win.
-    let beaten = |possible: usize, sum: f64| {
-        possible < best_count || (possible == best_count && sum >= best_sum)
-    };
-    // Checked before scoring too, so an empty or short candidate is pruned
-    // even when no chunk runs.
-    if beaten(n, 0.0) {
-        return None;
-    }
-    let mut count = 0usize;
-    let mut sum = 0.0f64;
-    let mut start = 0usize;
-    while start < n {
-        let end = (start + BOUNDED_CHUNK).min(n);
+    super::score_bounded(n, best_count, best_sum, |start, end, count, sum| {
         score_range(
             f,
             pts.slice(start, end),
             cutoff,
             &mut mask[start..end],
-            &mut count,
-            &mut sum,
+            count,
+            sum,
         );
-        if beaten(count + (n - end), sum) {
-            return None;
-        }
-        start = end;
-    }
-    Some((count, sum))
+    })
 }
 
 /// Upper bound on the number of correspondences with residual `<= thresh`,
