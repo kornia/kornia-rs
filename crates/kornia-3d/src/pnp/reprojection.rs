@@ -128,6 +128,30 @@ pub(crate) fn score_pinhole(
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const CHECK_CHUNK: usize = 64;
 
+/// Where a SIMD pinhole kernel that has scored `i` of `n` correspondences,
+/// `count` of them inliers, next reduces its lane counters. A bounded score
+/// waits until `n - incumbent` outliers could have been seen, since the pose
+/// cannot lose before that, and checks on [`CHECK_CHUNK`] boundaries. Every
+/// score flushes before its u32 lane counters could overflow.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[inline]
+fn next_checkpoint<const BOUNDED: bool>(
+    i: usize,
+    count: usize,
+    n: usize,
+    incumbent: usize,
+) -> usize {
+    const FLUSH: usize = 1 << 32;
+    let flush = i + FLUSH;
+    if BOUNDED {
+        (n - incumbent + count)
+            .next_multiple_of(CHECK_CHUNK)
+            .min(flush)
+    } else {
+        flush
+    }
+}
+
 /// Score a raw pinhole pose, stopping if it cannot strictly beat the incumbent.
 /// A rejected pose may leave part of the mask unwritten.
 #[allow(clippy::too_many_arguments)]
@@ -216,21 +240,7 @@ fn score_pinhole_neon<const BOUNDED: bool>(
 ) -> usize {
     use std::arch::aarch64::*;
     let n = points.len();
-    // A candidate needs n - incumbent outliers to lose. Delay horizontal
-    // reductions until that is possible, flushing even unbounded scores
-    // before the four u32 lane counters can overflow.
-    const FLUSH: usize = 1 << 32;
-    let checkpoint = |i: usize, count: usize| {
-        let flush = i + FLUSH;
-        if BOUNDED {
-            (n - incumbent + count)
-                .next_multiple_of(CHECK_CHUNK)
-                .min(flush)
-        } else {
-            flush
-        }
-    };
-    let mut next_check = checkpoint(0, 0);
+    let mut next_check = next_checkpoint::<BOUNDED>(0, 0, n, incumbent);
     let (c0, c1, c2) = (r.x_axis(), r.y_axis(), r.z_axis());
     let dup = |s: f32| vdupq_n_f32(s);
     let (r00, r10, r20) = (dup(c0.x), dup(c0.y), dup(c0.z));
@@ -309,7 +319,7 @@ fn score_pinhole_neon<const BOUNDED: bool>(
             if BOUNDED && count + (n - i) <= incumbent {
                 return count;
             }
-            next_check = checkpoint(i, count);
+            next_check = next_checkpoint::<BOUNDED>(i, count, n, incumbent);
         }
     }
     count
@@ -340,6 +350,7 @@ unsafe fn score_pinhole_avx2<const BOUNDED: bool>(
     use std::arch::x86_64::*;
     const LANES: usize = 8;
     let n = points.len();
+    let mut next_check = next_checkpoint::<BOUNDED>(0, 0, n, incumbent);
     let (c0, c1, c2) = (r.x_axis(), r.y_axis(), r.z_axis());
     let dup = |s: f32| _mm256_set1_ps(s);
     let (r00, r10, r20) = (dup(c0.x), dup(c0.y), dup(c0.z));
@@ -425,13 +436,14 @@ unsafe fn score_pinhole_avx2<const BOUNDED: bool>(
         // and each byte written is 0 or 1.
         unsafe { _mm_storel_epi64(mask.as_mut_ptr().add(i).cast::<__m128i>(), bytes) };
         i += LANES;
-        if i % CHECK_CHUNK == 0 {
+        if i == next_check {
             count += lane_sum(lane_count);
             lane_count = _mm256_setzero_si256();
             // Even accepting every remaining point cannot beat the raw bound.
             if BOUNDED && count + (n - i) <= incumbent {
                 return count;
             }
+            next_check = next_checkpoint::<BOUNDED>(i, count, n, incumbent);
         }
     }
     count
