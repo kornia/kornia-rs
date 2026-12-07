@@ -92,32 +92,32 @@ fn median(mut v: Vec<f64>) -> f64 {
     v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
 }
 
-fn main() -> Res<()> {
-    let a: Args = argh::from_env();
-    std::fs::create_dir_all(&a.out)?;
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&a.scans)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "bin"))
-        .collect();
-    files.sort();
-    if a.frames > 0 {
-        files.truncate(a.frames);
-    }
+/// An odometry run: poses, per-frame stage times (deskew, voxelize, align,
+/// map update in ms; ICP iterations), helper-thread update times and the
+/// final map.
+struct Run {
+    poses: Vec<SE3F64>,
+    stages: Vec<[f64; 5]>,
+    background_ms: Vec<f64>,
+    map: VoxelPointMap,
+}
 
+/// Runs the odometry over `scans` in order.
+fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
     let mut map = VoxelPointMap::new(a.voxel, a.max_points)?;
     let mut threshold = AdaptiveThreshold::new(2.0, 0.1, a.max_range);
     let params = MapIcpParams::default();
     let (mut last_pose, mut last_delta) = (SE3F64::IDENTITY, SE3F64::IDENTITY);
-    let mut poses = Vec::with_capacity(files.len());
+    let mut poses = Vec::new();
     // Per frame: deskew, voxelize, align, map update (ms); ICP iterations.
-    let mut stages: Vec<[f64; 5]> = Vec::with_capacity(files.len());
+    let mut stages: Vec<[f64; 5]> = Vec::new();
 
     // With --overlap: the last frame's points and pose, not yet in the map,
     // and the map update times on the helper thread.
     let mut pending: Option<(Vec<[f64; 3]>, SE3F64)> = None;
     let mut background_ms = Vec::new();
-    for f in &files {
-        let scan = read_scan(f)?;
+    for scan in scans {
+        let scan = scan?;
         let t0 = Instant::now();
         let (mut t1, mut down, mut source) = (t0, Vec::new(), Vec::new());
         let mut prepare = || -> Res<()> {
@@ -170,9 +170,40 @@ fn main() -> Res<()> {
         ]);
     }
 
+    // The last frame's update, timed into its row.
     if let Some((points, pose)) = pending.take() {
+        let t = Instant::now();
         add_frame(&mut map, &points, &pose, a.max_range)?;
+        if let Some(row) = stages.last_mut() {
+            row[3] += (Instant::now() - t).as_secs_f64() * 1e3;
+        }
     }
+    Ok(Run {
+        poses,
+        stages,
+        background_ms,
+        map,
+    })
+}
+
+fn main() -> Res<()> {
+    let a: Args = argh::from_env();
+    std::fs::create_dir_all(&a.out)?;
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&a.scans)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "bin"))
+        .collect();
+    files.sort();
+    if a.frames > 0 {
+        files.truncate(a.frames);
+    }
+
+    let Run {
+        poses,
+        stages,
+        background_ms,
+        map,
+    } = odometry(files.iter().map(|f| read_scan(f)), &a)?;
 
     let mut pf = std::fs::File::create(a.out.join("poses.txt"))?;
     for p in &poses {
@@ -212,4 +243,81 @@ fn main() -> Res<()> {
     )?;
     println!("{summary}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kornia_algebra::Vec3F64;
+
+    /// Scans of a 12 x 9 x 3 m room from a sensor moving 0.3 m and turning
+    /// 0.02 rad a frame, in the sensor frame, times over [0, 1).
+    fn room_scans(frames: usize) -> Vec<Scan> {
+        let mut wall = Vec::new();
+        for i in 0..120 {
+            for k in 0..30 {
+                let (s, z) = (i as f64 / 120.0, k as f64 * 0.1);
+                wall.extend([
+                    [-6.0 + 12.0 * s, -4.5, z],
+                    [-6.0 + 12.0 * s, 4.5, z],
+                    [-6.0, -4.5 + 9.0 * s, z],
+                    [6.0, -4.5 + 9.0 * s, z],
+                ]);
+            }
+        }
+        (0..frames)
+            .map(|f| {
+                let pose = SE3F64::exp(
+                    Vec3F64::new(0.3 * f as f64, 0.0, 0.0),
+                    Vec3F64::new(0.0, 0.0, 0.02 * f as f64),
+                );
+                let inv = pose.inverse();
+                let pts: Vec<[f64; 3]> = wall
+                    .iter()
+                    .map(|p| (inv * Vec3F64::from_array(*p)).to_array())
+                    .collect();
+                let times = (0..pts.len())
+                    .map(|i| i as f64 / pts.len() as f64)
+                    .collect();
+                Scan::new(pts, times, None).unwrap()
+            })
+            .collect()
+    }
+
+    fn args(overlap: bool) -> Args {
+        Args {
+            scans: PathBuf::new(),
+            out: PathBuf::new(),
+            voxel: 0.5,
+            max_range: 100.0,
+            min_range: 0.0,
+            max_points: 20,
+            frames: 0,
+            overlap,
+        }
+    }
+
+    /// Same poses, stage rows and final map with and without overlap,
+    /// including no frame and one frame (only the final flush).
+    #[test]
+    fn overlap_keeps_poses_and_map() {
+        for frames in [0, 1, 6] {
+            let run =
+                |overlap| odometry(room_scans(frames).into_iter().map(Ok), &args(overlap)).unwrap();
+            let (serial, overlap) = (run(false), run(true));
+            assert_eq!(serial.poses.len(), frames);
+            assert_eq!(serial.stages.len(), frames);
+            assert_eq!(overlap.stages.len(), frames);
+            let bits = |r: &Run| -> Vec<[f64; 16]> {
+                r.poses.iter().map(|p| p.matrix().to_cols_array()).collect()
+            };
+            assert_eq!(bits(&serial), bits(&overlap), "{frames}");
+            assert_eq!(serial.map.num_voxels(), overlap.map.num_voxels());
+            assert_eq!(serial.map.num_points(), overlap.map.num_points());
+            assert_eq!(overlap.background_ms.len(), frames.saturating_sub(1));
+            if frames > 0 {
+                assert!(serial.map.num_points() > 0);
+            }
+        }
+    }
 }
