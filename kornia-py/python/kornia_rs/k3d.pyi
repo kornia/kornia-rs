@@ -65,6 +65,13 @@ class Sampling:
     def prosac(
         max_prosac_draws: int = 100000, uniform_fraction: float = 0.0
     ) -> Sampling: ...
+    @staticmethod
+    def bansac(
+        feedback: Literal["every_draw", "record_only"] = "every_draw",
+        prior: Literal["flat", "ranked"] = "flat",
+        stop_threshold: Optional[float] = None,
+        uniform_fraction: float = 0.0,
+    ) -> Sampling: ...
 
 class RansacStats:
     """Statistics of one RANSAC run (draft diagnostics, ``return_stats=True``)."""

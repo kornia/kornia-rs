@@ -1,7 +1,10 @@
 //! `kornia_rs.k3d.Sampling`, the guided-sampling keywords shared by the k3d
 //! RANSAC functions, and the draft `RansacStats` diagnostics.
 
-use kornia_3d::ransac::{Guidance, ProsacParams, Sampling, Scores, TerminationReason};
+use kornia_3d::ransac::{
+    BansacFeedback, BansacParams, BansacPrior, Guidance, ProsacParams, Sampling, Scores,
+    TerminationReason,
+};
 use numpy::PyReadonlyArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -18,8 +21,9 @@ pyo3::create_exception!(
 
 /// How a k3d RANSAC function draws its minimal samples.
 ///
-/// Build one with `Sampling.uniform()` or `Sampling.prosac(...)` and pass it
-/// as `sampling=`. PROSAC also needs `scores=` and `higher_is_better=`.
+/// Build one with `Sampling.uniform()`, `Sampling.prosac(...)` or
+/// `Sampling.bansac(...)` and pass it as `sampling=`. PROSAC and ranked
+/// BANSAC also need `scores=` and `higher_is_better=`.
 /// Empirically, a ranking has worked best with a looser match filter (SNN
 /// 0.85 instead of 0.8 in the RANSAC in 2025 tutorial).
 #[pyclass(name = "Sampling", module = "kornia_rs.k3d", frozen)]
@@ -63,6 +67,67 @@ impl PySampling {
         params.validate().map_err(value_err)?;
         Ok(Self {
             inner: Sampling::Prosac(params),
+        })
+    }
+
+    /// BANSAC: sampling weighted by per-correspondence inlier probabilities
+    /// that a dynamic Bayesian network updates after every draw.
+    ///
+    /// Args:
+    ///     feedback: `"every_draw"` (the paper: every draw's best model votes,
+    ///         with raw-candidate pruning off) or `"record_only"` (only a draw
+    ///         that sets a new best votes; pruning stays on). Default
+    ///         `"every_draw"`.
+    ///     prior: `"flat"` (0.5 everywhere) or `"ranked"` (P-BANSAC: 0.95 for
+    ///         the best score down to 0.05; needs `scores`). Default `"flat"`.
+    ///     stop_threshold: tau of the BANSAC stopping rule in (0, 1), or
+    ///         `None` (default) to disable it.
+    ///     uniform_fraction: probability in [0, 1] that a draw is uniform
+    ///         instead (default 0).
+    ///
+    /// Raises:
+    ///     ValueError: for an unknown `feedback` or `prior`, or a parameter
+    ///         out of range.
+    #[staticmethod]
+    #[pyo3(signature = (
+        feedback="every_draw",
+        prior="flat",
+        stop_threshold=BansacParams::DEFAULT.stop_threshold,
+        uniform_fraction=BansacParams::DEFAULT.uniform_fraction,
+    ))]
+    fn bansac(
+        feedback: &str,
+        prior: &str,
+        stop_threshold: Option<f64>,
+        uniform_fraction: f64,
+    ) -> PyResult<Self> {
+        let feedback = match feedback {
+            "every_draw" => BansacFeedback::EveryDraw,
+            "record_only" => BansacFeedback::RecordOnly,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "feedback must be 'every_draw' or 'record_only', got {other:?}"
+                )));
+            }
+        };
+        let prior = match prior {
+            "flat" => BansacPrior::Flat,
+            "ranked" => BansacPrior::Ranked,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "prior must be 'flat' or 'ranked', got {other:?}"
+                )));
+            }
+        };
+        let params = BansacParams {
+            feedback,
+            prior,
+            stop_threshold,
+            uniform_fraction,
+        };
+        params.validate().map_err(value_err)?;
+        Ok(Self {
+            inner: Sampling::Bansac(params),
         })
     }
 

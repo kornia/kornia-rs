@@ -169,3 +169,56 @@ def test_sampling_constructor_validation():
         k3d.Sampling.prosac(uniform_fraction=float("nan"))
     assert "Prosac" in repr(k3d.Sampling.prosac(max_prosac_draws=1000))
     assert "Uniform" in repr(k3d.Sampling.uniform())
+
+
+@pytest.mark.parametrize("feedback", ["every_draw", "record_only"])
+def test_bansac_recovers_the_scene(feedback):
+    sampling = k3d.Sampling.bansac(feedback=feedback)
+    a, b = _noisy_fundamental_scene()
+    _, mask = k3d.find_fundamental(a, b, ransac_threshold=1.0, max_iterations=200, sampling=sampling)
+    assert mask[:80].mean() > 0.9
+    x1, x2 = _noisy_planar_scene()
+    _, mask = k3d.find_homography(x1, x2, method=8, max_iterations=200, sampling=sampling)
+    assert mask[:80].mean() > 0.9
+    assert feedback.split("_")[0].capitalize() in repr(sampling).replace("_", "")
+
+
+def test_bansac_bad_strings_raise():
+    with pytest.raises(ValueError):
+        k3d.Sampling.bansac(feedback="sometimes")
+    with pytest.raises(ValueError):
+        k3d.Sampling.bansac(prior="optimistic")
+    with pytest.raises(ValueError):
+        k3d.Sampling.bansac(stop_threshold=1.5)
+    with pytest.raises(ValueError):
+        k3d.Sampling.bansac(uniform_fraction=-0.1)
+
+
+def test_ranked_bansac_needs_scores():
+    a, b = _noisy_fundamental_scene()
+    with pytest.raises(ValueError):
+        k3d.find_fundamental(a, b, sampling=k3d.Sampling.bansac(prior="ranked"))
+    scores = np.arange(len(a), dtype=np.float64)
+    f, mask = k3d.find_fundamental(
+        a,
+        b,
+        ransac_threshold=1.0,
+        sampling=k3d.Sampling.bansac(prior="ranked"),
+        scores=scores,
+        higher_is_better=False,
+    )
+    assert mask[:80].mean() > 0.9
+
+
+def test_bansac_stats_report_sampler_converged_or_confidence():
+    a, b = _noisy_fundamental_scene()
+    *_, stats = k3d.find_fundamental(
+        a,
+        b,
+        ransac_threshold=1.0,
+        max_iterations=1000,
+        sampling=k3d.Sampling.bansac(stop_threshold=0.1),
+        return_stats=True,
+    )
+    assert stats.termination_reason in {"sampler_converged", "confidence_reached"}
+    assert stats.num_iterations <= 1000
