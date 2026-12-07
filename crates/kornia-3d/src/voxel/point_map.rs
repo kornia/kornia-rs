@@ -418,8 +418,12 @@ impl VoxelPointMap {
         cache.nn = NO_NN;
         if let Some((_, d2)) = found.best {
             cache.last = *query;
-            debug_assert!(found.at < NO_NN as usize);
-            cache.nn = found.at as u32;
+            // An index past u32 (or an infinite bound, a lone candidate or an
+            // overflowed distance) leaves reuse off.
+            cache.nn = u32::try_from(found.at)
+                .ok()
+                .filter(|&at| at != NO_NN && found.rest.is_finite())
+                .unwrap_or(NO_NN);
             cache.d1 = d2.sqrt();
             cache.rest = found.rest.sqrt();
         }
@@ -816,6 +820,22 @@ mod tests {
             }
         }
         assert!(reused > 0);
+    }
+
+    /// Squared distances that overflow to infinity give no bound: no reuse.
+    #[test]
+    fn cached_nearest_is_not_reused_past_an_overflowed_bound() {
+        let mut map = VoxelPointMap::new(1e155, 20).unwrap();
+        let a = [8.5e154, 5e154, 5e154];
+        let b = [1.05e155, 5e154, 5e154];
+        map.add_points(&[a, b]);
+        let mut cache = NeighbourIds::EMPTY;
+        for q in [a, [9.7e154, 5e154, 5e154]] {
+            assert_eq!(
+                map.closest_within_cached(&q, f64::MAX, &mut cache),
+                map.closest_within(&q, f64::MAX)
+            );
+        }
     }
 
     /// Grid-quantised points and queries on voxel faces (where `floor` and
