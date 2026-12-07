@@ -98,7 +98,9 @@ fn unpack(acc: &[f64; ACC]) -> (Mat6F64, Vec6F64) {
 /// `3σ` and `σ` of [`AdaptiveThreshold::threshold`]. Association and
 /// accumulation run in one pass, parallel for scans over 512 points;
 /// nothing per point is stored. The result does not depend on the thread
-/// count.
+/// count. Called from a rayon worker, the alignment holds the pool's threads
+/// for its whole run (they spin between steps), so other rayon jobs on that
+/// pool wait until it returns.
 ///
 /// `kernel` must be positive: at `0` a zero residual weighs `0 / 0` and the
 /// pose comes back NaN. A degenerate scan (a single plane, a corridor) still
@@ -194,8 +196,12 @@ pub fn align_to_map(
             )
         });
     }
+    // Only from a pool worker: from outside the pool the caller sleeps
+    // while the team runs, and per-step regions measure faster there.
     #[cfg(feature = "rayon")]
-    if crate::parallel::current_num_threads() > 1 {
+    if crate::parallel::current_num_threads() > 1
+        && crate::parallel::current_thread_index().is_some()
+    {
         return team::align(scan, &mut caches, &chunk_sums, |sums| {
             gauss_newton(initial, params, sums)
         });
@@ -386,7 +392,6 @@ mod team {
                 failed.store(true, Release);
             }
         };
-        let mut result = None;
         rayon::scope(|sc| {
             let _stop = StopOnDrop(&ticket);
             for _ in 1..rayon::current_num_threads().min(chunks) {
@@ -395,7 +400,10 @@ mod team {
             let mut step = 0u64;
             let mut sums = |r: &Mat3F64, t: Vec3F64| {
                 step += 1;
+                assert!(step < STOP, "too many Gauss-Newton steps");
                 *pose.lock().unwrap_or_else(|e| e.into_inner()) = (step, *r, t);
+                // Reset before the ticket: a chunk counts once it is summed,
+                // which covers the gap between a claim and its slot lock.
                 done.store(0, Release);
                 ticket.store(step << 32, Release);
                 work(true);
@@ -410,9 +418,8 @@ mod team {
                         .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).1),
                 )
             };
-            result = Some(solve(&mut sums));
-        });
-        result.expect("solve ran in the scope")
+            solve(&mut sums)
+        })
     }
 }
 
@@ -563,6 +570,34 @@ mod tests {
             );
             assert_eq!(a.information, b.information);
         }
+    }
+
+    /// A worker that panics makes the alignment panic instead of hang, and
+    /// the team leaves the pool.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn team_worker_panic_propagates() {
+        let scan: Vec<[f64; 3]> = (0..10 * CHUNK).map(|i| [i as f64, 0.0, 0.0]).collect();
+        let mut caches = vec![NeighbourIds::EMPTY; scan.len()];
+        let bad = (3 * CHUNK) as f64;
+        let sums = |c: &[[f64; 3]], _: &mut [NeighbourIds], _: &Mat3F64, _: Vec3F64| {
+            assert!(c[0][0] != bad, "chunk 3 fails");
+            [0.0; ACC]
+        };
+        let pool = crate::parallel::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let r = pool.install(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::team::align(&scan, &mut caches, &sums, |s| {
+                    s(&Mat3F64::IDENTITY, Vec3F64::ZERO)
+                })
+            }))
+        });
+        assert!(r.is_err());
+        // The pool is free again.
+        assert_eq!(pool.install(|| 1 + 1), 2);
     }
 
     /// Scans on either side of the serial threshold give the same bits on
