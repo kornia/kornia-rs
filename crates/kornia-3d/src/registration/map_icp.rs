@@ -4,7 +4,7 @@
 use crate::parallel::prelude::*;
 use kornia_algebra::{Mat6F64, SMatF64, SVecF64, Vec3F64, Vec6F64, SE3F64};
 
-use crate::voxel::VoxelPointMap;
+use crate::voxel::{NeighbourIds, VoxelPointMap};
 
 /// Stopping rule of [`align_to_map`].
 #[derive(Debug, Clone, Copy)]
@@ -168,15 +168,18 @@ pub fn align_to_map(
         return out;
     }
     let k2 = kernel * kernel;
+    // Per point, the slab ids around its last voxel: a point that stays in
+    // its voxel between steps skips the hash probes.
+    let mut caches = vec![NeighbourIds::EMPTY; scan.len()];
     for it in 0..params.max_iterations {
         let r = pose.r.matrix();
         let t = pose.t;
-        let chunk_sums = |chunk: &[[f64; 3]]| {
+        let chunk_sums = |(chunk, cache): (&[[f64; 3]], &mut [NeighbourIds])| {
             let mut acc = [0.0; ACC];
-            for s in chunk {
+            for (s, cache) in chunk.iter().zip(cache) {
                 let v = r * Vec3F64::from_array(*s) + t;
                 let p = [v.x, v.y, v.z];
-                if let Some((q, d2)) = map.closest_within(&p, max_distance) {
+                if let Some((q, d2)) = map.closest_within_cached(&p, max_distance, cache) {
                     let w = k2 / ((kernel + d2) * (kernel + d2));
                     accumulate(&mut acc, &p, &q, w);
                 }
@@ -187,9 +190,15 @@ pub fn align_to_map(
         // count or work stealing. A few chunks run on the calling thread: a
         // round trip through the pool per iteration costs more than it saves.
         let parts: Vec<[f64; ACC]> = if scan.len() <= SERIAL_CHUNKS * CHUNK {
-            scan.chunks(CHUNK).map(chunk_sums).collect()
+            scan.chunks(CHUNK)
+                .zip(caches.chunks_mut(CHUNK))
+                .map(chunk_sums)
+                .collect()
         } else {
-            scan.par_chunks(CHUNK).map(chunk_sums).collect()
+            scan.par_chunks(CHUNK)
+                .zip(caches.par_chunks_mut(CHUNK))
+                .map(chunk_sums)
+                .collect()
         };
         let mut acc = [0.0; ACC];
         for part in &parts {

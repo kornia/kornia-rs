@@ -37,6 +37,27 @@ const SHIFTS: [[i32; 3]; 27] = {
     out
 };
 
+/// Slab ids of the 27 voxels around `centre`, in [`SHIFTS`] order, for
+/// [`VoxelPointMap::closest_within_cached`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NeighbourIds {
+    centre: [i32; 3],
+    ids: [u32; 27],
+}
+
+/// A [`NeighbourIds`] slot not looked up yet.
+const UNKNOWN: u32 = u32::MAX;
+/// A [`NeighbourIds`] slot whose voxel holds no slab.
+const ABSENT: u32 = u32::MAX - 1;
+
+impl NeighbourIds {
+    /// A cache that holds no voxel.
+    pub(crate) const EMPTY: Self = Self {
+        centre: [i32::MIN; 3],
+        ids: [UNKNOWN; 27],
+    };
+}
+
 /// The local map of KISS-ICP-style lidar odometry (Vizzo et al., RA-L 2023;
 /// `kiss_icp::VoxelHashMap`): points in a voxel hash, at most `max_points`
 /// per voxel and, within a voxel, no two closer than
@@ -264,9 +285,9 @@ impl VoxelPointMap {
                 }
                 None => {
                     let id = self.voxel_keys.len();
-                    // Ids are u32 in the table; 2³² voxels would need
-                    // terabytes of slabs first.
-                    debug_assert!(id < u32::MAX as usize);
+                    // Ids are u32 below the cache sentinels; 2³² voxels
+                    // would need terabytes of slabs first.
+                    debug_assert!(id < ABSENT as usize);
                     self.voxel_keys.push(key);
                     self.counts.push(1);
                     self.anchors.push(*p);
@@ -317,6 +338,47 @@ impl VoxelPointMap {
     /// skipped, so a small `max_distance` makes the query cheaper.
     #[inline]
     pub fn closest_within(&self, query: &[f64; 3], max_distance: f64) -> Option<([f64; 3], f64)> {
+        self.closest_with(query, max_distance, |_, c, d| {
+            tc::neighbour_key(c, d).and_then(|key| self.find(key))
+        })
+    }
+
+    /// [`Self::closest_within`], reusing the neighbour slab ids `cache` holds
+    /// for the query's voxel (looked up on first use, cleared when the voxel
+    /// changes). The map must not change while a cache is in use. Same result
+    /// as [`Self::closest_within`].
+    #[inline]
+    pub(crate) fn closest_within_cached(
+        &self,
+        query: &[f64; 3],
+        max_distance: f64,
+        cache: &mut NeighbourIds,
+    ) -> Option<([f64; 3], f64)> {
+        self.closest_with(query, max_distance, |i, c, d| {
+            if cache.centre != c {
+                *cache = NeighbourIds {
+                    centre: c,
+                    ids: [UNKNOWN; 27],
+                };
+            }
+            if cache.ids[i] == UNKNOWN {
+                cache.ids[i] = tc::neighbour_key(c, d)
+                    .and_then(|key| self.find(key))
+                    .map_or(ABSENT, |id| id as u32);
+            }
+            (cache.ids[i] != ABSENT).then_some(cache.ids[i] as usize)
+        })
+    }
+
+    /// `closest_within` with the slab id of neighbour `i` (`c + d`) from
+    /// `slab_id`.
+    #[inline(always)]
+    fn closest_with(
+        &self,
+        query: &[f64; 3],
+        max_distance: f64,
+        mut slab_id: impl FnMut(usize, [i32; 3], [i32; 3]) -> Option<usize>,
+    ) -> Option<([f64; 3], f64)> {
         let c = self.voxel_of(query)?;
         let s = self.voxel_size;
         let mut best_d2 = max_distance * max_distance;
@@ -325,7 +387,7 @@ impl VoxelPointMap {
         // below never overestimate (`floor` and `c · s` round separately).
         let slack = PRUNE_SLACK * s;
         let lo: [f64; 3] = std::array::from_fn(|k| (query[k] - c[k] as f64 * s).clamp(0.0, s));
-        for d in SHIFTS {
+        for (i, d) in SHIFTS.into_iter().enumerate() {
             // Lower bound of the distance from the query to voxel c + d,
             // each gap shrunk by the slack so rounding never prunes a point
             // that is closer.
@@ -342,10 +404,7 @@ impl VoxelPointMap {
             if lb >= best_d2 {
                 continue;
             }
-            let Some(key) = tc::neighbour_key(c, d) else {
-                continue;
-            };
-            let Some(id) = self.find(key) else { continue };
+            let Some(id) = slab_id(i, c, d) else { continue };
             for q in self.slab(id, self.counts[id]) {
                 let d2 = dist2(query, q);
                 if d2 < best_d2 {
@@ -622,6 +681,38 @@ mod tests {
             }
             // Slabs were reused, not appended forever.
             assert!(map.voxel_keys.len() < 3 * map.num_voxels());
+        }
+    }
+
+    /// Queries that drift through voxels, one cache reused throughout as
+    /// one scan point across ICP steps, match the plain lookups.
+    #[test]
+    fn cached_neighbours_match_plain_lookups() {
+        let mut s = 5u64;
+        let mut rnd = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let pts: Vec<[f64; 3]> = (0..20000)
+            .map(|_| [rnd() * 6.0 - 3.0, rnd() * 6.0 - 3.0, rnd() * 2.0])
+            .collect();
+        let mut map = VoxelPointMap::new(0.5, 20).unwrap();
+        map.add_points(&pts);
+        for max in [0.1, 0.5, 1.5] {
+            let mut cache = NeighbourIds::EMPTY;
+            let mut q = [rnd() * 6.0 - 3.0, rnd() * 6.0 - 3.0, rnd() * 2.0];
+            for _ in 0..3000 {
+                for (k, v) in q.iter_mut().enumerate() {
+                    *v += (rnd() - 0.5) * [0.02, 0.3, 0.02][k];
+                }
+                assert_eq!(
+                    map.closest_within_cached(&q, max, &mut cache),
+                    map.closest_within(&q, max),
+                    "{q:?} {max}"
+                );
+            }
         }
     }
 
