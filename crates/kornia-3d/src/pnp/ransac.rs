@@ -676,12 +676,13 @@ fn solve_pnp_ransac_impl<R: Rng>(
         }
     };
 
-    let best_inliers: Vec<usize> = best
-        .inliers
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &keep)| keep.then_some(i))
-        .collect();
+    let mut best_inliers = Vec::with_capacity(best.score.support);
+    best_inliers.extend(
+        best.inliers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &keep)| keep.then_some(i)),
+    );
     if best_inliers.len() < min_correspondences {
         return Err(PnPRansacError::InsufficientInliers {
             required: min_correspondences,
@@ -903,12 +904,28 @@ impl LocalFit for PnpProblem<'_> {
     }
 
     fn scaled_residuals(&self, pose: &PnPResult, out: &mut [f64]) {
-        let scale = ResidualScale::new(self.threshold_sq);
-        for (i, o) in out.iter_mut().enumerate() {
-            *o = self
-                .squared_error(pose, i)
-                .map_or(f64::INFINITY, |sq| scale.apply(f64::from(sq)));
+        for (o, residual) in out.iter_mut().zip(self.scaled_errors(pose)) {
+            *o = residual;
         }
+    }
+
+    fn try_collect_near(&self, pose: &PnPResult, bound: f64, out: &mut Vec<usize>) -> bool {
+        out.extend(
+            self.scaled_errors(pose)
+                .enumerate()
+                .filter_map(|(i, r)| (r <= bound).then_some(i)),
+        );
+        true
+    }
+}
+
+impl PnpProblem<'_> {
+    fn scaled_errors(&self, pose: &PnPResult) -> impl Iterator<Item = f64> {
+        let scale = ResidualScale::new(self.threshold_sq);
+        (0..self.world.len()).map(move |i| {
+            self.squared_error(pose, i)
+                .map_or(f64::INFINITY, |sq| scale.apply(f64::from(sq)))
+        })
     }
 }
 
@@ -1158,6 +1175,7 @@ impl Problem for PnpProblem<'_> {
         if self.is_ap3p {
             if solve_ap3p_multi_into(&self.w_min, &self.i_min, self.k, &mut self.candidates)
                 .is_err()
+                || self.candidates.is_empty()
             {
                 log::debug!("AP3P failed on minimal set at fit {}", self.minimal_fits);
             }
@@ -1276,13 +1294,12 @@ impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
         &mut self,
         problem: &PnpProblem<'_>,
         pose: &PnPResult,
-        _bound: Option<&Score<InlierCount>>,
+        bound: Option<&Score<InlierCount>>,
         ws: &mut Workspace,
     ) -> Option<Score<InlierCount>> {
         if !ws.residuals_complete {
-            #[cfg(target_arch = "aarch64")]
-            if let (Some(points), Some(bound)) = (&problem.pinhole, _bound) {
-                let count = super::reprojection::score_pinhole_bounded_neon(
+            if let (Some(points), Some(bound)) = (&problem.pinhole, bound) {
+                let count = super::reprojection::score_pinhole_bounded(
                     points,
                     &pose.rotation,
                     &pose.translation,
@@ -2615,6 +2632,28 @@ mod tests {
             reproj_rmse: None,
             num_iterations: None,
             converged: None,
+        }
+    }
+
+    #[test]
+    fn near_indices_preserve_order_and_inclusive_cutoff() {
+        let (world, mut image) = refit_scene(&[]);
+        image[1].x = f32::NAN;
+        let k = k_default();
+        let mut problem = pnp_problem(&world, &image, &k, &PnPMethod::AP3PDefault);
+        let pose = shifted_pose_gt(0.0);
+        for threshold_sq in [0.0, 1.0, f64::MAX] {
+            problem.threshold_sq = threshold_sq;
+            let mut residuals = vec![0.0; world.len()];
+            problem.scaled_residuals(&pose, &mut residuals);
+            for bound in [0.0, residuals[2], 2.25] {
+                let mut indices = Vec::new();
+                assert!(problem.try_collect_near(&pose, bound, &mut indices));
+                let expected: Vec<_> = (0..world.len())
+                    .filter(|&i| residuals[i] <= bound)
+                    .collect();
+                assert_eq!(indices, expected);
+            }
         }
     }
 

@@ -18,6 +18,36 @@ use kornia_algebra::{Mat3F64, Vec2F64};
 /// Row-major entries of a 3×3 model matrix.
 pub(crate) type Coeffs = [f64; 9];
 
+/// Score in input order, stopping once even perfect remaining matches cannot
+/// win. On equal support, only a strictly smaller residual sum wins. Chunk
+/// boundaries must preserve the SIMD lane grouping of an exhaustive pass.
+#[inline]
+fn score_bounded(
+    n: usize,
+    best_count: usize,
+    best_sum: f64,
+    mut score_range: impl FnMut(usize, usize, &mut usize, &mut f64),
+) -> Option<(usize, f64)> {
+    const CHUNK: usize = 64;
+    let (mut count, mut sum, mut start) = (0, 0.0, 0);
+    loop {
+        let possible = count + (n - start);
+        if possible < best_count || (possible == best_count && sum >= best_sum) {
+            return None;
+        }
+        if start == n {
+            return Some((count, sum));
+        }
+        // Even an all-outlier prefix cannot lose before n - best_count.
+        let end = (count + n - best_count)
+            .next_multiple_of(CHUNK)
+            .max(start + CHUNK)
+            .min(n);
+        score_range(start, end, &mut count, &mut sum);
+        start = end;
+    }
+}
+
 /// Row-major coefficients of `m`, the layout every kernel takes.
 #[inline]
 pub(crate) fn coeffs(m: &Mat3F64) -> Coeffs {

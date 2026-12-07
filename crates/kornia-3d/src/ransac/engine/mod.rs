@@ -298,13 +298,14 @@ pub(crate) struct NoSchedule;
 
 impl<P: Problem, Sc: Scorer<P>, T, R> Schedule<P, Sc, T, R> for NoSchedule {}
 
-/// A raw seed for local optimization: model, score and inlier mask.
+/// A raw seed for local optimization: model, score and retained inlier mask.
 pub(crate) struct Seed<M, O> {
     /// The raw minimal model.
     pub model: M,
     /// Its score at the run's threshold.
     pub score: Score<O>,
-    /// Its inlier mask at the run's threshold.
+    /// Its inlier mask at the run's threshold. Empty when the local optimizer
+    /// does not request it.
     pub mask: Vec<bool>,
 }
 
@@ -316,6 +317,12 @@ pub(crate) struct Seed<M, O> {
 /// the incumbent only if it beats the incumbent, and every replacement
 /// reaches the termination policy.
 pub(crate) trait LocalOptimizer<P: Problem, Sc: Scorer<P>, T, R> {
+    /// Whether optimization needs the raw seed's inlier mask.
+    ///
+    /// Most optimizers rescore their seed to form their own subset, so copying
+    /// the full mask on every raw best would be unnecessary memory traffic.
+    const RETAINS_SEED_MASK: bool = false;
+
     /// Polish `seed`. The seed has already been offered to `stage.best`,
     /// which therefore holds a model at least as good.
     fn optimize(
@@ -411,16 +418,18 @@ where
             self.inner.on_raw_best(model, score, mask);
             return;
         }
-        let mut buf = match self.seed.take() {
+        let mut seed_mask = match self.seed.take() {
             Some(old) => old.mask,
             None => std::mem::take(&mut self.spare),
         };
-        buf.clear();
-        buf.extend_from_slice(mask);
+        seed_mask.clear();
+        if L::RETAINS_SEED_MASK {
+            seed_mask.extend_from_slice(mask);
+        }
         self.seed = Some(Seed {
             model: model.clone(),
             score: *score,
-            mask: buf,
+            mask: seed_mask,
         });
         self.inner.on_raw_best(model, score, mask);
     }
@@ -1189,13 +1198,25 @@ mod tests {
             seed: &Seed<f64, InlierCount>,
         ) {
             assert!(stage.best.model.is_some(), "optimized an empty incumbent");
-            // The seed carries its own mask.
-            let mask_support = seed.mask.iter().filter(|&&m| m).count();
-            assert_eq!(mask_support, seed.score.support);
+            assert!(seed.mask.is_empty());
             self.calls.push(stage.draws);
             self.seeds
                 .push((seed.model, seed.score.support, stage.best.score.support));
             stage.consider_derived(&self.model, Ties::Strict);
+        }
+    }
+
+    struct RetainMask;
+
+    impl<R> LocalOptimizer<Values, Count, Budget, R> for RetainMask {
+        const RETAINS_SEED_MASK: bool = true;
+
+        fn optimize(
+            &mut self,
+            _stage: &mut StageContext<'_, Values, Count, Budget, R>,
+            seed: &Seed<f64, InlierCount>,
+        ) {
+            assert!(!seed.mask.is_empty());
         }
     }
 
@@ -1362,7 +1383,7 @@ mod tests {
     /// the last polished seed.
     #[test]
     fn a_waiting_seed_keeps_its_place_against_a_raw_best_with_too_little_support() {
-        let mut schedule = LoOnNewBest::new(PolishTo::default(), NoSchedule, 1);
+        let mut schedule = LoOnNewBest::new(RetainMask, NoSchedule, 1);
         schedule.polished_support = 10;
         let mut raw_best = |model: f64, support: usize| {
             let score = Score {
@@ -1370,7 +1391,7 @@ mod tests {
                 support,
             };
             let mask: Vec<bool> = (0..20).map(|i| i < support).collect();
-            <LoOnNewBest<PolishTo, f64, InlierCount, NoSchedule> as Schedule<
+            <LoOnNewBest<RetainMask, f64, InlierCount, NoSchedule> as Schedule<
                 Values,
                 Count,
                 Budget,

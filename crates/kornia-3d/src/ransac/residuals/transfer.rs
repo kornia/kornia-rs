@@ -59,37 +59,83 @@ pub(crate) fn score_inclusive(
     thresh_sq: f64,
     mask: &mut [bool],
 ) -> (usize, f64) {
+    let mut count = 0;
+    let mut sum = 0.0;
+    score_range(
+        h,
+        pts,
+        inclusive_cutoff(thresh_sq),
+        mask,
+        &mut count,
+        &mut sum,
+    );
+    (count, sum)
+}
+
+/// [`score_inclusive`] in SIMD-aligned chunks, returning `None` once the candidate
+/// provably cannot beat an incumbent with `best_count` inliers and residual
+/// sum `best_sum`.
+///
+/// A `Some` result equals [`score_inclusive`]'s, mask included. After `None`,
+/// mask entries past the last scored chunk are unspecified.
+pub(crate) fn score_inclusive_bounded(
+    h: &Coeffs,
+    pts: Soa<'_>,
+    thresh_sq: f64,
+    mask: &mut [bool],
+    best_count: usize,
+    best_sum: f64,
+) -> Option<(usize, f64)> {
     let n = pts.len().min(mask.len());
-    let pts = pts.slice(0, n);
-    let mask = &mut mask[..n];
     let cutoff = inclusive_cutoff(thresh_sq);
-    let mut count = 0usize;
-    let mut sum = 0.0f64;
+    super::score_bounded(n, best_count, best_sum, |start, end, count, sum| {
+        score_range(
+            h,
+            pts.slice(start, end),
+            cutoff,
+            &mut mask[start..end],
+            count,
+            sum,
+        );
+    })
+}
+
+/// Inclusive scoring of every correspondence against `cutoff`, accumulating
+/// into `count` and `sum` in index order.
+#[inline]
+fn score_range(
+    h: &Coeffs,
+    pts: Soa<'_>,
+    cutoff: f64,
+    mask: &mut [bool],
+    count: &mut usize,
+    sum: &mut f64,
+) {
+    let n = pts.len().min(mask.len());
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is baseline on aarch64; `raw` describes `n` live
-    // correspondences, `mask` holds `n` entries, and the kernel touches only
-    // complete lane groups below `n`.
-    let start = unsafe { neon_score(h, &pts.raw(), n, cutoff, mask, &mut count, &mut sum) };
+    // correspondences, `mask` holds at least `n` entries, and the kernel
+    // touches only complete lane groups below `n`.
+    let start = unsafe { neon_score(h, &pts.raw(), n, cutoff, mask, count, sum) };
     #[cfg(target_arch = "x86_64")]
     let start = if super::x86_simd() {
         // SAFETY: AVX2 and FMA were checked at runtime; same bounds as above.
-        unsafe { avx2_score(h, &pts.raw(), n, cutoff, mask, &mut count, &mut sum) }
+        unsafe { avx2_score(h, &pts.raw(), n, cutoff, mask, count, sum) }
     } else {
         0
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let start = 0usize;
-    for (i, m) in mask.iter_mut().enumerate().skip(start) {
+    for (i, m) in mask.iter_mut().enumerate().take(n).skip(start) {
         let (x1, x2) = pts.pair(i);
         let r = transfer(h, x1, x2);
         let keep = r <= cutoff;
         *m = keep;
         if keep {
-            count += 1;
-            sum += r;
+            *count += 1;
+            *sum += r;
         }
     }
-    (count, sum)
 }
 
 // ---------------------------------------------------------------------------
@@ -393,6 +439,42 @@ mod tests {
                 "n = {n}"
             );
         }
+    }
+
+    #[test]
+    fn bounded_equals_full_when_not_pruned() {
+        let m = scene(1003, 4);
+        let [a, b, c, d] = soa_of(&m);
+        let pts = Soa::new(&a, &b, &c, &d);
+        let mut full = vec![false; m.len()];
+        let (count, sum) = score_inclusive(&h(), pts, 4.0, &mut full);
+        let mut bounded = vec![false; m.len()];
+        let result = score_inclusive_bounded(&h(), pts, 4.0, &mut bounded, count, sum.next_up());
+        assert_eq!(result, Some((count, sum)));
+        assert_eq!(bounded, full);
+        assert_eq!(
+            score_inclusive_bounded(&h(), pts, 4.0, &mut bounded, count, sum),
+            None
+        );
+        assert_eq!(
+            score_inclusive_bounded(&h(), pts, 4.0, &mut bounded, count + 1, f64::MAX),
+            None
+        );
+    }
+
+    #[test]
+    fn bounded_transfer_skips_the_tail_of_a_losing_model() {
+        let zeros = [0.0; 131];
+        let ones = [1.0; 131];
+        let pts = Soa::new(&zeros, &zeros, &ones, &ones);
+        let eye = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let mut mask = [true; 131];
+        assert_eq!(
+            score_inclusive_bounded(&eye, pts, 1.0, &mut mask, 100, 0.0),
+            None
+        );
+        assert!(!mask[0]);
+        assert!(mask[130]);
     }
 
     #[cfg(target_arch = "aarch64")]

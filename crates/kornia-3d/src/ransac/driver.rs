@@ -415,6 +415,8 @@ where
     Sc: Scorer<EstimatorProblem<'a, E>>,
     T: Termination,
 {
+    const RETAINS_SEED_MASK: bool = true;
+
     fn optimize(
         &mut self,
         stage: &mut StageContext<'_, EstimatorProblem<'a, E>, Sc, T, R>,

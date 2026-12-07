@@ -71,19 +71,10 @@ pub(super) fn degensac_recover_fundamental<'p, const SAMPLE_SIZE: usize, Sc, T, 
     let mut h_inl = vec![false; in_count];
     let mut h_inl_best = vec![false; in_count];
     for _ in 0..H_TRIALS {
-        let s = rand::seq::index::sample(&mut *stage.rng, in_count, 4);
-        let s1 = [
-            [inl_x1_x[s.index(0)], inl_x1_y[s.index(0)]],
-            [inl_x1_x[s.index(1)], inl_x1_y[s.index(1)]],
-            [inl_x1_x[s.index(2)], inl_x1_y[s.index(2)]],
-            [inl_x1_x[s.index(3)], inl_x1_y[s.index(3)]],
-        ];
-        let s2 = [
-            [inl_x2_x[s.index(0)], inl_x2_y[s.index(0)]],
-            [inl_x2_x[s.index(1)], inl_x2_y[s.index(1)]],
-            [inl_x2_x[s.index(2)], inl_x2_y[s.index(2)]],
-            [inl_x2_x[s.index(3)], inl_x2_y[s.index(3)]],
-        ];
+        let mut sample = [0; 4];
+        crate::ransac::sample_distinct_indices(stage.rng, in_count, &mut sample);
+        let s1 = sample.map(|i| [inl_x1_x[i], inl_x1_y[i]]);
+        let s2 = sample.map(|i| [inl_x2_x[i], inl_x2_y[i]]);
         if sample_is_degenerate(&s1) || sample_is_degenerate(&s2) {
             continue;
         }
@@ -105,7 +96,7 @@ pub(super) fn degensac_recover_fundamental<'p, const SAMPLE_SIZE: usize, Sc, T, 
         if cnt > best_h_count {
             best_h_count = cnt;
             best_h = Some(h);
-            h_inl_best.copy_from_slice(&h_inl);
+            std::mem::swap(&mut h_inl_best, &mut h_inl);
         }
     }
 

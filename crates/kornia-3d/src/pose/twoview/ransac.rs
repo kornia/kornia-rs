@@ -162,11 +162,10 @@ fn count_then_residual((count, residual): (usize, f64)) -> Score<CountThenResidu
 /// `None` when the root provably cannot beat it under
 /// [`Ties::Strict`](crate::ransac::engine::Ties::Strict).
 ///
-/// Minimal samples yield several roots and most cannot win. A division-free
-/// pass bounds the root's support from above and drops roots that cannot
-/// even tie the incumbent before any exact scoring or mask traffic;
-/// survivors are scored exactly in fixed, SIMD-aligned chunks while the mask
-/// is written, stopping only once the exact bound cannot beat the incumbent.
+/// A division-free pass bounds support and drops candidates that cannot
+/// tie the incumbent before any mask writes. Survivors are scored exactly
+/// in SIMD-aligned chunks while writing the mask, stopping once the exact
+/// bound cannot beat the incumbent.
 /// A returned score and mask equal [`PointPairs::sampson`]'s.
 #[inline]
 fn score_sampson_pruned(
@@ -556,8 +555,7 @@ impl<const SAMPLE_SIZE: usize> Problem for FundamentalProblem<'_, SAMPLE_SIZE> {
     }
 }
 
-/// Inclusive Sampson scoring. Seven-point roots are scored with pruning
-/// against the incumbent; the eight-point path keeps its full scorer.
+/// Both fundamental solvers prune candidates against the best available score.
 struct SampsonScorer;
 
 impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for SampsonScorer {
@@ -571,9 +569,6 @@ impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for S
         bound: Option<&Score<CountThenResidual>>,
         ws: &mut Workspace,
     ) -> Option<Score<CountThenResidual>> {
-        if SAMPLE_SIZE != 7 {
-            return Some(self.score_full(problem, f, ws));
-        }
         score_sampson_pruned(
             &coeffs(f),
             problem.points.soa(),
@@ -1400,6 +1395,26 @@ struct TransferScorer;
 
 impl Scorer<HomographyProblem<'_>> for TransferScorer {
     type Objective = CountThenResidual;
+
+    #[inline]
+    fn score_raw(
+        &mut self,
+        problem: &HomographyProblem<'_>,
+        h: &Mat3F64,
+        bound: Option<&Score<CountThenResidual>>,
+        ws: &mut Workspace,
+    ) -> Option<Score<CountThenResidual>> {
+        let best = bound.map_or(CountThenResidual::worst(), |b| b.objective);
+        transfer::score_inclusive_bounded(
+            &coeffs(h),
+            problem.points.soa(),
+            problem.thresh_sq,
+            &mut ws.mask,
+            best.count,
+            best.residual,
+        )
+        .map(count_then_residual)
+    }
 
     #[inline]
     fn score_full(

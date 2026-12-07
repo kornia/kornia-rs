@@ -121,35 +121,17 @@ pub(crate) fn score_pinhole(
     bound: f32,
     mask: &mut [bool],
 ) -> usize {
-    let n = points.len();
-    let mask = &mut mask[..n];
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is part of the aarch64 baseline, so the `neon` target
-        // feature the kernel enables is always available.
-        unsafe { score_pinhole_neon::<false>(points, r, t, intr_x, intr_y, bound, mask, 0) }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if crate::ransac::residuals::x86_simd() {
-            // SAFETY: `x86_simd` confirmed that this CPU has AVX2 and FMA, the
-            // target features the kernel enables.
-            unsafe { score_pinhole_avx2(points, r, t, intr_x, intr_y, bound, mask) }
-        } else {
-            score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, 0)
-        }
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, 0)
-    }
+    score_pinhole_impl::<false>(points, r, t, intr_x, intr_y, bound, mask, 0)
 }
+
+/// Number of correspondences between possible pruning checks.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const CHECK_CHUNK: usize = 64;
 
 /// Score a raw pinhole pose, stopping if it cannot strictly beat the incumbent.
 /// A rejected pose may leave part of the mask unwritten.
-#[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn score_pinhole_bounded_neon(
+pub(crate) fn score_pinhole_bounded(
     points: &PinholePoints,
     r: &Mat3AF32,
     t: &Vec3AF32,
@@ -159,11 +141,42 @@ pub(crate) fn score_pinhole_bounded_neon(
     mask: &mut [bool],
     incumbent: usize,
 ) -> Option<usize> {
-    let mask = &mut mask[..points.len()];
-    // SAFETY: NEON is baseline on aarch64.
-    let count =
-        unsafe { score_pinhole_neon::<true>(points, r, t, intr_x, intr_y, bound, mask, incumbent) };
+    if points.len() <= incumbent {
+        return None;
+    }
+    let count = score_pinhole_impl::<true>(points, r, t, intr_x, intr_y, bound, mask, incumbent);
     (count > incumbent).then_some(count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_pinhole_impl<const BOUNDED: bool>(
+    points: &PinholePoints,
+    r: &Mat3AF32,
+    t: &Vec3AF32,
+    intr_x: &Vec3AF32,
+    intr_y: &Vec3AF32,
+    bound: f32,
+    mask: &mut [bool],
+    _incumbent: usize,
+) -> usize {
+    let mask = &mut mask[..points.len()];
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64.
+    let count = unsafe {
+        score_pinhole_neon::<BOUNDED>(points, r, t, intr_x, intr_y, bound, mask, _incumbent)
+    };
+    #[cfg(target_arch = "x86_64")]
+    let count = if crate::ransac::residuals::x86_simd() {
+        // SAFETY: `x86_simd` confirmed that this CPU has AVX2 and FMA.
+        unsafe {
+            score_pinhole_avx2::<BOUNDED>(points, r, t, intr_x, intr_y, bound, mask, _incumbent)
+        }
+    } else {
+        score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, 0)
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let count = score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, 0);
+    count
 }
 
 /// Scalar scoring of correspondences `start..`, through [`is_pinhole_inlier`].
@@ -202,11 +215,22 @@ fn score_pinhole_neon<const BOUNDED: bool>(
     incumbent: usize,
 ) -> usize {
     use std::arch::aarch64::*;
-    const CHECK_CHUNK: usize = 64;
     let n = points.len();
-    if BOUNDED && n <= incumbent {
-        return 0;
-    }
+    // A candidate needs n - incumbent outliers to lose. Delay horizontal
+    // reductions until that is possible, flushing even unbounded scores
+    // before the four u32 lane counters can overflow.
+    const FLUSH: usize = 1 << 32;
+    let checkpoint = |i: usize, count: usize| {
+        let flush = i + FLUSH;
+        if BOUNDED {
+            (n - incumbent + count)
+                .next_multiple_of(CHECK_CHUNK)
+                .min(flush)
+        } else {
+            flush
+        }
+    };
+    let mut next_check = checkpoint(0, 0);
     let (c0, c1, c2) = (r.x_axis(), r.y_axis(), r.z_axis());
     let dup = |s: f32| vdupq_n_f32(s);
     let (r00, r10, r20) = (dup(c0.x), dup(c0.y), dup(c0.z));
@@ -278,13 +302,14 @@ fn score_pinhole_neon<const BOUNDED: bool>(
                 .write_unaligned(bytes.to_le())
         };
         i += 4;
-        if i % CHECK_CHUNK == 0 {
+        if i == next_check {
             count += vaddlvq_u32(lane_count) as usize;
             lane_count = vdupq_n_u32(0);
             // Even accepting every remaining point cannot beat the raw bound.
             if BOUNDED && count + (n - i) <= incumbent {
                 return count;
             }
+            next_check = checkpoint(i, count);
         }
     }
     count
@@ -302,7 +327,7 @@ fn score_pinhole_neon<const BOUNDED: bool>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn score_pinhole_avx2(
+unsafe fn score_pinhole_avx2<const BOUNDED: bool>(
     points: &PinholePoints,
     r: &Mat3AF32,
     t: &Vec3AF32,
@@ -310,6 +335,7 @@ unsafe fn score_pinhole_avx2(
     intr_y: &Vec3AF32,
     bound: f32,
     mask: &mut [bool],
+    incumbent: usize,
 ) -> usize {
     use std::arch::x86_64::*;
     const LANES: usize = 8;
@@ -322,8 +348,8 @@ unsafe fn score_pinhole_avx2(
     let (tx, ty, tz) = (dup(t.x), dup(t.y), dup(t.z));
     let (fx, cx) = (dup(intr_x.x), dup(intr_x.z));
     let (fy, cy) = (dup(intr_y.y), dup(intr_y.z));
-    let (zero, one, inf, bound_v) = (dup(0.0), dup(1.0), dup(f32::INFINITY), dup(bound));
-    let sign = dup(-0.0);
+    let cutoff = if bound > f32::MAX { f32::MAX } else { bound };
+    let (zero, one, bound_v) = (dup(0.0), dup(1.0), dup(cutoff));
     // Eight lanes of `v` starting at `i`; callers keep `i + 8 <= n`.
     let load = |v: &[f32], i: usize| {
         debug_assert!(i + LANES <= v.len());
@@ -373,17 +399,20 @@ unsafe fn score_pinhole_avx2(
         let dv = _mm256_sub_ps(v_hat, load(&points.v, i));
         // du.mul_add(du, dv * dv), fused.
         let sq = _mm256_fmadd_ps(du, du, _mm256_mul_ps(dv, dv));
-        // Ordered comparisons: a NaN depth or error is never kept.
+        // Ordered comparisons reject NaN in either operand; a finite cutoff
+        // also rejects infinity.
         let in_front = _mm256_cmp_ps::<_CMP_GT_OQ>(pz, zero);
-        let finite = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_andnot_ps(sign, sq), inf);
         let within = _mm256_cmp_ps::<_CMP_LE_OQ>(sq, bound_v);
-        let keep = _mm256_and_ps(_mm256_and_ps(in_front, finite), within);
+        let keep = _mm256_and_ps(in_front, within);
         let bits = _mm256_movemask_ps(keep) as u32;
         for (k, slot) in mask[i..i + LANES].iter_mut().enumerate() {
             *slot = (bits >> k) & 1 != 0;
         }
         count += bits.count_ones() as usize;
         i += LANES;
+        if BOUNDED && i % CHECK_CHUNK == 0 && count + (n - i) <= incumbent {
+            return count;
+        }
     }
     count + score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, i)
 }
@@ -412,7 +441,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn bounded_pinhole_rejects_losers_and_keeps_exact_winner_masks() {
         let n = 131;
@@ -429,12 +458,16 @@ mod tests {
         let count = score_pinhole_scalar(&points, &r, &t, &intr_x, &intr_y, 1.0, &mut expected, 0);
         assert_eq!(count, 66);
         let test_bound = |incumbent, mask: &mut [bool]| {
-            score_pinhole_bounded_neon(&points, &r, &t, &intr_x, &intr_y, 1.0, mask, incumbent)
+            score_pinhole_bounded(&points, &r, &t, &intr_x, &intr_y, 1.0, mask, incumbent)
         };
         let mut mask = vec![true; n];
         assert_eq!(test_bound(99, &mut mask), None);
-        assert_eq!(&mask[..64], &expected[..64]);
-        assert!(mask[64..].iter().all(|&keep| keep));
+        if has_simd_kernel() {
+            assert_eq!(&mask[..64], &expected[..64]);
+            assert!(mask[64..].iter().all(|&keep| keep));
+        } else {
+            assert_eq!(mask, expected);
+        }
         assert_eq!(test_bound(count, &mut mask), None);
         assert_eq!(test_bound(count - 1, &mut mask), Some(count));
         assert_eq!(mask, expected);
