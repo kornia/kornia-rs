@@ -18,3 +18,8 @@ argh = { workspace = true }
 kornia-3d = { workspace = true }
 kornia-algebra = { workspace = true }
 serde_json = { workspace = true }
+
+[features]
+default = ["rayon"]
+# Parallel kornia-3d paths; --no-default-features builds the serial example.
+rayon = ["kornia-3d/rayon"]

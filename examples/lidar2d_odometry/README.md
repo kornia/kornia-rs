@@ -40,17 +40,18 @@ Freiburg logs, Kümmerle relations, 20 runs per log with the travel gate
 perturbed (`--min-travel` 0.181 to 0.219 m, step 0.002) against open_karto's
 Mapper (loop closing off) at the same settings. Errors are the mean over the
 20 runs; Δ is ours minus Karto paired per run, ± one standard error; "wins"
-counts the runs where ours is lower. Speed is the best of three interleaved
+counts the runs where ours is lower. Speed is the best of five interleaved
 runs at 0.2 m, total time per matched scan (skipped scans included), on a
-Jetson AGX Orin (6 cores; ours multi-threaded, Karto single-threaded).
+Jetson Orin Nano Super (6 cores; ours with rayon, Karto single-threaded).
+Full protocol and the 3D comparison: [docs/benchmark-lidar.md](../../docs/benchmark-lidar.md).
 
 | log | translation, m: ours / Karto | Δ (wins) | rotation, deg: ours / Karto | Δ (wins) | ms/matched: ours / Karto |
 |---|---|---|---|---|---|
-| intel | 0.165 / 0.172 | −0.007 ± 0.007 (11/20) | 0.80 / 1.17 | −0.37 ± 0.04 (20/20) | 12.0 / 21.1 |
-| aces | 0.079 / 0.084 | −0.005 ± 0.004 (14/20) | 0.46 / 0.78 | −0.33 ± 0.01 (20/20) | 13.0 / 14.6 |
-| mit-csail | 0.073 / 0.078 | −0.005 ± 0.005 (11/20) | 0.52 / 1.03 | −0.51 ± 0.01 (20/20) | 18.2 / 19.1 |
-| mit-killian | 0.615 / 1.114 | −0.50 ± 0.06 (20/20) | 0.78 / 1.25 | −0.48 ± 0.04 (20/20) | 10.4 / 10.9 |
-| fr079 | 2.185 / 2.253 | −0.07 ± 0.21 (10/20) | 5.35 / 5.97 | −0.62 ± 0.60 (14/20) | 27.8 / 38.9 |
+| intel | 0.165 / 0.172 | −0.007 ± 0.007 (12/20) | 0.80 / 1.17 | −0.37 ± 0.04 (20/20) | 10.5 / 20.0 |
+| aces | 0.079 / 0.084 | −0.005 ± 0.004 (14/20) | 0.46 / 0.78 | −0.33 ± 0.01 (20/20) | 11.6 / 15.2 |
+| mit-csail | 0.073 / 0.078 | −0.005 ± 0.005 (11/20) | 0.52 / 1.03 | −0.51 ± 0.01 (20/20) | 18.4 / 20.5 |
+| mit-killian | 0.615 / 1.114 | −0.50 ± 0.06 (20/20) | 0.78 / 1.25 | −0.48 ± 0.04 (20/20) | 9.0 / 11.1 |
+| fr079 | 2.185 / 2.253 | −0.07 ± 0.21 (10/20) | 5.35 / 5.97 | −0.61 ± 0.60 (14/20) | 26.4 / 37.7 |
 
 Ours is lower on every log and metric. Rotation on four logs and
 mit-killian translation are clear; fr079 rotation and the other translation
