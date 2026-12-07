@@ -424,7 +424,6 @@ fn search(
     let res = grid.resolution;
     let m = (win.angle / angle_step).round() as i32;
     // Cell arithmetic in i64: a far finite point cannot overflow it.
-    let (w, h) = (grid.width as i64, grid.height as i64);
     // Karto: the centre's cell plus each rotated point's rounded offset.
     let cc = [
         cell((center[0] - grid.origin[0]) / res - 0.5),
@@ -444,18 +443,14 @@ fn search(
                 })
                 .collect();
             let side = (2 * half / step + 1) as usize;
+            let sums = window_sums(grid, &offsets, cc, half, step);
             let mut out = Vec::with_capacity(side * side);
             let mut iy = -half;
             while iy <= half {
                 let mut ix = -half;
                 while ix <= half {
-                    let mut sum = 0u32;
-                    for &(ox, oy) in &offsets {
-                        let (x, y) = (cc[0] + ix as i64 + ox, cc[1] + iy as i64 + oy);
-                        if x >= 0 && y >= 0 && x < w && y < h {
-                            sum += grid.cells[(y * w + x) as usize] as u32;
-                        }
-                    }
+                    let sum =
+                        sums[((iy + half) / step) as usize * side + ((ix + half) / step) as usize];
                     let (dx, dy) = (ix as f64 * res, iy as f64 * res);
                     let mut r = sum as f64 / n;
                     if p.penalize {
@@ -488,6 +483,52 @@ fn search(
         response: best,
         per_angle,
     }
+}
+
+/// Sum of the grid values under the rotated points `offsets` for every
+/// candidate cell `cc + (ix, iy)`, `ix, iy` in `-half..=half` by `step`,
+/// row-major. Points off the grid add 0. Each point's candidates read
+/// `side` rows of the grid, so a point whose whole window is on the grid
+/// adds them row by row, without per-cell bounds checks.
+fn window_sums(
+    grid: &LikelihoodGrid2d,
+    offsets: &[(i64, i64)],
+    cc: [i64; 2],
+    half: i32,
+    step: i32,
+) -> Vec<u32> {
+    let side = (2 * half / step + 1) as usize;
+    let (w, h) = (grid.width as i64, grid.height as i64);
+    let (half, step) = (half as i64, step as usize);
+    let span = (side - 1) * step + 1;
+    let mut sums = vec![0u32; side * side];
+    for &(ox, oy) in offsets {
+        let (x0, y0) = (cc[0] - half + ox, cc[1] - half + oy);
+        let inside = x0 >= 0 && y0 >= 0 && x0 + span as i64 <= w && y0 + span as i64 <= h;
+        if inside {
+            for (r, acc) in sums.chunks_exact_mut(side).enumerate() {
+                let at = (y0 as usize + r * step) * w as usize + x0 as usize;
+                let row = &grid.cells[at..at + span];
+                for (a, &v) in acc.iter_mut().zip(row.iter().step_by(step)) {
+                    *a += v as u32;
+                }
+            }
+        } else {
+            for (r, acc) in sums.chunks_exact_mut(side).enumerate() {
+                let y = y0 + (r * step) as i64;
+                if y < 0 || y >= h {
+                    continue;
+                }
+                for (c, a) in acc.iter_mut().enumerate() {
+                    let x = x0 + (c * step) as i64;
+                    if x >= 0 && x < w {
+                        *a += grid.cells[(y * w + x) as usize] as u32;
+                    }
+                }
+            }
+        }
+    }
+    sums
 }
 
 /// Unpenalised response of `scan` at grid cell `cell` and yaw `th`.
@@ -710,6 +751,53 @@ mod karto;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_sums_match_per_cell_sums() {
+        // Points near and past every edge, odd and even windows and steps.
+        let mut seed = 7u64;
+        let mut rnd = |n: i64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as i64 % n
+        };
+        let pts: Vec<[f64; 2]> = (0..300)
+            .map(|_| [rnd(400) as f64 * 0.01, rnd(300) as f64 * 0.01])
+            .collect();
+        let grid = LikelihoodGrid2d::new(&pts, 0.01, 0.03, [1.0, 1.0]).unwrap();
+        let (w, h) = (grid.width as i64, grid.height as i64);
+        for (half, step) in [(15, 2), (1, 1), (7, 3), (4, 1), (16, 2)] {
+            let offsets: Vec<(i64, i64)> = (0..700)
+                .map(|_| (rnd(w + 80) - 40 - w / 2, rnd(h + 80) - 40 - h / 2))
+                .collect();
+            let cc = [w / 2, h / 2];
+            let side = (2 * half / step + 1) as usize;
+            let mut want = Vec::new();
+            let mut iy = -half;
+            while iy <= half {
+                let mut ix = -half;
+                while ix <= half {
+                    let mut sum = 0u32;
+                    for &(ox, oy) in &offsets {
+                        let (x, y) = (cc[0] + ix as i64 + ox, cc[1] + iy as i64 + oy);
+                        if x >= 0 && y >= 0 && x < w && y < h {
+                            sum += grid.cells[(y * w + x) as usize] as u32;
+                        }
+                    }
+                    want.push(sum);
+                    ix += step;
+                }
+                iy += step;
+            }
+            assert_eq!(want.len(), side * side);
+            assert_eq!(
+                window_sums(&grid, &offsets, cc, half, step),
+                want,
+                "{half} {step}"
+            );
+        }
+    }
 
     fn rng(seed: u64) -> impl FnMut() -> f64 {
         let mut s = seed;
