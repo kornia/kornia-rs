@@ -131,8 +131,10 @@ const CHECK_CHUNK: usize = 64;
 /// Where a SIMD pinhole kernel that has scored `i` of `n` correspondences,
 /// `count` of them inliers, next reduces its lane counters. A bounded score
 /// waits until `n - incumbent` outliers could have been seen, since the pose
-/// cannot lose before that, and checks on [`CHECK_CHUNK`] boundaries. Every
-/// score flushes before its u32 lane counters could overflow.
+/// cannot lose before that, and checks on [`CHECK_CHUNK`] boundaries; callers
+/// of a bounded score guarantee `incumbent < n`. Every score flushes within
+/// 2^31 correspondences, so neither the u32 lane counters nor their 32-bit
+/// horizontal sum on AVX2 can wrap.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline]
 fn next_checkpoint<const BOUNDED: bool>(
@@ -141,7 +143,8 @@ fn next_checkpoint<const BOUNDED: bool>(
     n: usize,
     incumbent: usize,
 ) -> usize {
-    const FLUSH: usize = 1 << 32;
+    const FLUSH: usize = 1 << 31;
+    debug_assert!(!BOUNDED || incumbent < n);
     let flush = i + FLUSH;
     if BOUNDED {
         (n - incumbent + count)
