@@ -5,9 +5,12 @@
 //! monomorphized loop and uniform sampling runs exactly the code it ran
 //! before guided sampling existed.
 
+use super::bansac::{ranked_prior, BansacDraw};
 use super::prosac::ProsacDraw;
 use super::MinimalSampler;
-use crate::ransac::sampling::{rank_order, Guidance, GuidanceError, Sampling};
+use crate::ransac::sampling::{
+    average_ranks, rank_order, BansacParams, BansacPrior, Guidance, GuidanceError, Sampling,
+};
 use rand::{Rng, RngExt};
 
 /// Draws uniformly with probability `lambda`, from the guided sampler
@@ -79,13 +82,25 @@ pub(crate) trait RunWith<R> {
 /// The sampler of one run.
 enum PlanKind {
     Uniform,
-    Prosac { order: Vec<usize>, max_draws: usize },
+    Prosac {
+        order: Vec<usize>,
+        max_draws: usize,
+    },
+    Bansac {
+        params: BansacParams,
+        prior: Vec<f64>,
+        valid: Option<Vec<usize>>,
+    },
 }
 
 /// The sampler of one preset run, prepared from a [`Guidance`].
 pub(crate) struct SamplerPlan {
     kind: PlanKind,
     sample_size: usize,
+    /// Number of observations.
+    n: usize,
+    /// The support the caller requires of a model.
+    min_support: usize,
     /// The uniform share λ of a guided sampler; 0 for none.
     lambda: f64,
 }
@@ -98,14 +113,13 @@ impl SamplerPlan {
     ///
     /// # Errors
     ///
-    /// Returns the [`GuidanceError`] of [`Guidance::validate`], or
-    /// [`GuidanceError::NotYetSupported`] for BANSAC.
+    /// Returns the [`GuidanceError`] of [`Guidance::validate`].
     pub(crate) fn new(
         guidance: &Guidance<'_>,
         n: usize,
         sample_size: usize,
         valid: Option<&[usize]>,
-        _min_support: usize,
+        min_support: usize,
     ) -> Result<Self, GuidanceError> {
         guidance.validate(n)?;
         let (kind, lambda) = match guidance.sampling {
@@ -130,13 +144,39 @@ impl SamplerPlan {
                     params.uniform_fraction,
                 )
             }
-            Sampling::Bansac(_) => {
-                return Err(GuidanceError::NotYetSupported { sampler: "BANSAC" });
+            Sampling::Bansac(params) => {
+                let sampleable = valid.map_or(n, <[usize]>::len);
+                let prior = match params.prior {
+                    BansacPrior::Flat => vec![0.5; sampleable],
+                    BansacPrior::Ranked => {
+                        let Some(scores) = guidance.scores else {
+                            return Err(GuidanceError::MissingScores {
+                                sampler: "BANSAC (ranked prior)",
+                            });
+                        };
+                        let oriented = scores.oriented();
+                        let ranked = match valid {
+                            Some(valid) => valid.iter().map(|&index| oriented[index]).collect(),
+                            None => oriented,
+                        };
+                        ranked_prior(&average_ranks(&ranked))
+                    }
+                };
+                (
+                    PlanKind::Bansac {
+                        params,
+                        prior,
+                        valid: valid.map(<[usize]>::to_vec),
+                    },
+                    params.uniform_fraction,
+                )
             }
         };
         Ok(Self {
             kind,
             sample_size,
+            n,
+            min_support,
             lambda,
         })
     }
@@ -152,7 +192,7 @@ impl SamplerPlan {
     pub(crate) fn order(&self) -> Option<&[usize]> {
         match &self.kind {
             PlanKind::Prosac { order, .. } => Some(order),
-            PlanKind::Uniform => None,
+            PlanKind::Uniform | PlanKind::Bansac { .. } => None,
         }
     }
 
@@ -173,6 +213,18 @@ impl SamplerPlan {
                     w.run(prosac)
                 }
             }
+            PlanKind::Bansac {
+                params,
+                prior,
+                valid,
+            } => {
+                let bansac = BansacDraw::new(params, prior, valid, self.n, self.min_support);
+                if self.lambda > 0.0 {
+                    w.run(Mixed::new(bansac, uniform, self.lambda))
+                } else {
+                    w.run(bansac)
+                }
+            }
         }
     }
 }
@@ -181,7 +233,7 @@ impl SamplerPlan {
 mod tests {
     use super::*;
     use crate::ransac::engine::{UniformDraw, ValidIndexSampler};
-    use crate::ransac::{BansacParams, ProsacParams, Sampling, Scores};
+    use crate::ransac::{ProsacParams, Sampling, Scores};
     use rand::{rngs::StdRng, Rng, RngExt, SeedableRng};
 
     /// A guided sampler that counts what reaches it.
@@ -294,18 +346,6 @@ mod tests {
         assert!(matches!(
             SamplerPlan::new(&guidance, 3, 2, None, 2),
             Err(GuidanceError::ScoresLengthMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn plan_rejects_bansac_until_it_exists() {
-        let guidance = Guidance {
-            sampling: Sampling::Bansac(BansacParams::DEFAULT),
-            scores: None,
-        };
-        assert!(matches!(
-            SamplerPlan::new(&guidance, 10, 4, None, 4),
-            Err(GuidanceError::NotYetSupported { sampler: "BANSAC" })
         ));
     }
 }

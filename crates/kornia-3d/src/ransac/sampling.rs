@@ -309,12 +309,6 @@ pub enum GuidanceError {
         /// The valid range.
         reason: &'static str,
     },
-    /// The sampler is not implemented yet.
-    #[error("{sampler} sampling is not implemented yet")]
-    NotYetSupported {
-        /// The sampler.
-        sampler: &'static str,
-    },
 }
 
 /// `uniform_fraction` must be a finite value in `[0, 1]`.
@@ -345,10 +339,6 @@ pub(crate) fn rank_order(lower_is_better: &[f64]) -> Vec<usize> {
 
 /// The rank of every observation of `lower_is_better` (0 = best), with tied
 /// values sharing the mean rank of their group.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the ranked BANSAC prior")
-)]
 pub(crate) fn average_ranks(lower_is_better: &[f64]) -> Vec<f64> {
     let order = rank_order(lower_is_better);
     let mut ranks = vec![0.0; order.len()];

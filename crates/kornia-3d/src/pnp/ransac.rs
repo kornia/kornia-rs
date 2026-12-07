@@ -1632,7 +1632,7 @@ mod tests {
     use crate::ransac::engine::MinimalSampler;
     use crate::ransac::engine::{NoSchedule, UniformDraw};
     use crate::ransac::test_rng::XorShift;
-    use crate::ransac::{Guidance, ProsacParams, Sampling, Scores};
+    use crate::ransac::{BansacParams, Guidance, ProsacParams, Sampling, Scores};
     use rand::{rngs::StdRng, SeedableRng};
 
     fn k_default() -> Mat3AF32 {
@@ -3965,6 +3965,101 @@ mod tests {
         let guidance = Guidance {
             sampling: Sampling::Prosac(ProsacParams::DEFAULT),
             scores: Some(Scores::LowerIsBetter(&scores)),
+        };
+        let res = solve_pnp_ransac_guided(
+            &world,
+            &image,
+            &k_default(),
+            None,
+            PnPMethod::AP3PDefault,
+            &RansacParams::DEFAULT,
+            &guidance,
+        );
+        assert!(
+            matches!(res, Ok(_) | Err(PnPRansacError::InsufficientInliers { .. })),
+            "{res:?}"
+        );
+    }
+
+    #[test]
+    fn bansac_on_the_filtered_scene_samples_only_valid_indices() {
+        let (world, image, k, distortion, valid) = filtered_scene();
+        let (r_gt, _) = pose_gt();
+        for lambda in [0.0, 0.5, 1.0] {
+            let guidance = Guidance {
+                sampling: Sampling::Bansac(BansacParams {
+                    uniform_fraction: lambda,
+                    ..BansacParams::DEFAULT
+                }),
+                scores: None,
+            };
+            let plan = SamplerPlan::new(&guidance, world.len(), 4, Some(&valid), 4).unwrap();
+            let samples = plan.run(
+                ValidIndexSampler {
+                    valid_indices: Some(valid.clone()),
+                },
+                Probe {
+                    rng: StdRng::seed_from_u64(5),
+                    population: world.len(),
+                    sample_size: 4,
+                    draws: 300,
+                },
+            );
+            for sample in &samples {
+                assert!(sample.iter().all(|i| valid.contains(i)), "{sample:?}");
+                let mut distinct = sample.clone();
+                distinct.sort();
+                distinct.dedup();
+                assert_eq!(distinct.len(), 4, "{sample:?}");
+            }
+            let params = RansacParams {
+                threshold: 1.0,
+                random_seed: Some(3),
+                ..RansacParams::DEFAULT
+            };
+            let res = solve_pnp_ransac_guided(
+                &world,
+                &image,
+                &k,
+                Some(&distortion),
+                PnPMethod::EPnPDefault,
+                &params,
+                &guidance,
+            )
+            .unwrap();
+            let rot = res.pose.rotation;
+            for (i, row) in r_gt.iter().enumerate() {
+                for (j, &value) in row.iter().enumerate() {
+                    assert!((rot.col(j)[i] - value).abs() < 1e-3, "lambda {lambda}");
+                }
+            }
+            assert!(res.inlier_mask[8], "the fold-over inlier is scored");
+        }
+    }
+
+    #[test]
+    fn bansac_with_num_valid_equal_to_m() {
+        let (r, t) = pose_gt();
+        let good = [
+            Vec3AF32::new(0.1, 0.05, 0.0),
+            Vec3AF32::new(-0.1, 0.08, 0.05),
+            Vec3AF32::new(0.02, -0.12, -0.04),
+        ];
+        let mut world = Vec::new();
+        let mut image = Vec::new();
+        for index in 0..8 {
+            if index % 3 == 0 && index / 3 < 3 {
+                let p = good[index / 3];
+                world.push(p);
+                image.push(project_exact(&[p], &r, &t)[0]);
+            } else {
+                world.push(Vec3AF32::new(f32::NAN, 0.0, 1.0));
+                image.push(Vec2F32::new(320.0, 240.0));
+            }
+        }
+        let guidance = Guidance {
+            sampling: Sampling::Bansac(BansacParams::DEFAULT),
+            scores: None,
         };
         let res = solve_pnp_ransac_guided(
             &world,

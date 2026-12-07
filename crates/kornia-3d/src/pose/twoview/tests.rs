@@ -4,7 +4,11 @@ use crate::ransac::engine::plan::SamplerPlan;
 use crate::ransac::engine::Termination;
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Soa};
 use crate::ransac::test_rng::XorShift;
-use crate::ransac::{Guidance, GuidanceError, ProsacParams, Sampling, Scores};
+use crate::ransac::TerminationReason as Reason;
+use crate::ransac::{
+    BansacFeedback, BansacParams, BansacPrior, Guidance, GuidanceError, ProsacParams, Sampling,
+    Scores,
+};
 use rand::{
     rngs::{ChaCha12Rng, StdRng},
     SeedableRng,
@@ -2955,4 +2959,86 @@ fn guided_zero_budget_does_not_panic() {
         std::mem::discriminant(&guided)
     );
     assert_eq!(format!("{:?}", base.err()), format!("{:?}", guided.err()));
+}
+
+fn bansac(params: BansacParams) -> Guidance<'static> {
+    Guidance {
+        sampling: Sampling::Bansac(params),
+        scores: None,
+    }
+}
+
+#[test]
+fn bansac_recovers_the_scene_in_both_feedback_modes() {
+    let s = ry5_scene_with_outliers();
+    let params = RansacParams {
+        max_iterations: 200,
+        ..RansacParams::DEFAULT
+    };
+    for feedback in [BansacFeedback::EveryDraw, BansacFeedback::RecordOnly] {
+        let g = bansac(BansacParams {
+            feedback,
+            ..BansacParams::DEFAULT
+        });
+        let a = ransac_fundamental_guided(&s.x1, &s.x2, &params, &g);
+        let b = ransac_fundamental_guided(&s.x1, &s.x2, &params, &g);
+        assert!(
+            a.as_ref().is_ok_and(|r| r.inlier_count >= 95),
+            "{feedback:?}: {a:?}"
+        );
+        assert_same_result(&a, &b, "BANSAC determinism");
+    }
+}
+
+#[test]
+fn bansac_tau_on_a_real_scene_is_accurate_and_within_budget() {
+    let s = ry5_scene_with_outliers();
+    let g = bansac(BansacParams {
+        stop_threshold: Some(0.1),
+        ..BansacParams::DEFAULT
+    });
+    let mut reasons = Vec::new();
+    for seed in 0..5 {
+        let params = RansacParams {
+            max_iterations: 1000,
+            random_seed: Some(seed),
+            ..RansacParams::DEFAULT
+        };
+        let a = ransac_fundamental_guided(&s.x1, &s.x2, &params, &g);
+        let b = ransac_fundamental_guided(&s.x1, &s.x2, &params, &g);
+        assert_same_result(&a, &b, "BANSAC tau determinism");
+        let r = a.unwrap();
+        assert!(r.inlier_count >= 95 && r.num_iterations <= 1000, "{r:?}");
+        assert!(matches!(
+            r.termination_reason,
+            Reason::SamplerConverged
+                | Reason::ConfidenceReached
+                | Reason::FullSupport
+                | Reason::MaxIterations
+        ));
+        reasons.push((r.termination_reason, r.num_iterations));
+    }
+    eprintln!("BANSAC tau reasons: {reasons:?}");
+}
+
+#[test]
+fn p_bansac_with_constant_scores_equals_flat() {
+    let s = ry5_scene_with_outliers();
+    let constant = vec![0.3; s.x1.len()];
+    let ranked = Guidance {
+        sampling: Sampling::Bansac(BansacParams {
+            prior: BansacPrior::Ranked,
+            ..BansacParams::DEFAULT
+        }),
+        scores: Some(Scores::LowerIsBetter(&constant)),
+    };
+    let params = RansacParams {
+        max_iterations: 100,
+        ..RansacParams::DEFAULT
+    };
+    assert_same_result(
+        &ransac_fundamental_guided(&s.x1, &s.x2, &params, &ranked),
+        &ransac_fundamental_guided(&s.x1, &s.x2, &params, &bansac(BansacParams::DEFAULT)),
+        "constant-score P-BANSAC vs flat",
+    );
 }
