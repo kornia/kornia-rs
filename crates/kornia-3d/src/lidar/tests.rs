@@ -507,8 +507,8 @@ fn deskew_first_per_voxel_counts_keyless_points() {
 /// two home slots of the 1024-slot table, 40 points each, in one chunk.
 #[test]
 fn deskew_first_per_voxel_sparse_replays_collisions() {
-    let (len, log2) = (480, 10);
-    assert_eq!((2 * len as usize).next_power_of_two(), 1 << log2);
+    let (len, log2): (usize, u32) = (480, 10);
+    assert_eq!((2 * len).next_power_of_two(), 1 << log2);
     let home = |c: [i32; 3]| tc::hash_slot(tc::pack_block_key(c), log2);
     let target = home([1, 1, 1]);
     let mut voxels = Vec::new();
