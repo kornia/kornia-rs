@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use argh::FromArgs;
 use kornia_3d::registration::{
-    align_to_map, correlative_match, facing_points, CorrelativeParams, CorrelativeResult,
-    LikelihoodGrid2d, MapIcpParams,
+    align_to_map, correlative_match, facing_points, CorrelativeError, CorrelativeParams,
+    CorrelativeResult, LikelihoodGrid2d, MapIcpParams,
 };
 use kornia_3d::voxel::VoxelPointMap;
 use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
@@ -240,9 +240,9 @@ fn match_against(
     guess: &SE3F64,
     params: &CorrelativeParams,
     a: &Args,
-) -> Result<CorrelativeResult, Box<dyn Error>> {
+) -> Result<CorrelativeResult, CorrelativeError> {
     let grid = grid_at(grid, scans, ids, guess, a)?;
-    Ok(correlative_match(grid, &f.pts, guess, params)?)
+    correlative_match(grid, &f.pts, guess, params)
 }
 
 /// Matches frame `f` against each chain around `guess`, each on its own grid
@@ -256,14 +256,14 @@ fn match_chains(
     guess: &SE3F64,
     params: &CorrelativeParams,
     a: &Args,
-) -> Result<Vec<CorrelativeResult>, Box<dyn Error>> {
+) -> Result<Vec<CorrelativeResult>, CorrelativeError> {
     if grids.len() < chains.len() {
         grids.resize_with(chains.len(), || None);
     }
     let one = |grid: &mut Option<LikelihoodGrid2d>, chain: &[usize]| {
-        match_against(grid, scans, chain, f, guess, params, a).map_err(|e| e.to_string())
+        match_against(grid, scans, chain, f, guess, params, a)
     };
-    let results: Vec<Result<CorrelativeResult, String>> =
+    let results: Vec<Result<CorrelativeResult, CorrelativeError>> =
         if cfg!(feature = "rayon") && chains.len() > 1 {
             std::thread::scope(|s| {
                 let mut slots = grids.iter_mut().zip(chains);
@@ -271,10 +271,10 @@ fn match_chains(
                 let rest: Vec<_> = slots.map(|(g, c)| s.spawn(move || one(g, c))).collect();
                 let first = one(g0, c0);
                 std::iter::once(first)
-                    .chain(rest.into_iter().map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| Err("chain match panicked".into()))
-                    }))
+                    .chain(
+                        rest.into_iter()
+                            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))),
+                    )
                     .collect()
             })
         } else {
@@ -284,7 +284,7 @@ fn match_chains(
                 .map(|(g, c)| one(g, c))
                 .collect()
         };
-    results.into_iter().map(|r| r.map_err(Into::into)).collect()
+    results.into_iter().collect()
 }
 
 /// Likelihood grid of the points of scans `ids` that face `guess`, built in
@@ -295,7 +295,7 @@ fn grid_at<'g>(
     ids: &[usize],
     guess: &SE3F64,
     a: &Args,
-) -> Result<&'g LikelihoodGrid2d, Box<dyn Error>> {
+) -> Result<&'g LikelihoodGrid2d, CorrelativeError> {
     let view = [guess.t.x, guess.t.y];
     let map: Vec<[f64; 2]> = ids
         .iter()

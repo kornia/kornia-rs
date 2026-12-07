@@ -20,5 +20,7 @@ kornia-algebra = { workspace = true }
 
 [features]
 default = ["rayon"]
-# Parallel kornia-3d paths; --no-default-features builds the serial example.
+# Parallel kornia-3d paths and side-by-side near-chain matches (std threads,
+# so RAYON_NUM_THREADS does not cap them); --no-default-features matches the
+# chains one by one.
 rayon = ["kornia-3d/rayon"]
