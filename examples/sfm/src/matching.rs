@@ -239,6 +239,7 @@ pub fn verify_matches_geometrically(
             random_seed: Some(0),
             confidence: 0.9999,
             refit: true,
+            auto_refit: false,
         };
         let Ok(result) = ransac_fundamental(&x1, &x2, &params) else {
             continue;

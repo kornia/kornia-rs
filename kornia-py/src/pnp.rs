@@ -87,6 +87,7 @@ fn build_pnp_params(
     sprt_epsilon: f64,
     sprt_delta: f64,
     refit: bool,
+    auto_refit: bool,
 ) -> PyResult<PnpRansacParams> {
     require_valid_confidence(confidence)?;
     require_valid_sprt(sprt_epsilon, sprt_delta)?;
@@ -96,6 +97,7 @@ fn build_pnp_params(
         confidence,
         random_seed: seed,
         refit,
+        auto_refit,
         lo_every,
         sprt: if use_sprt {
             Some(SPRTConfig {
@@ -198,6 +200,10 @@ fn pack_pnp_result<'py>(
 ///     sprt_epsilon: expected inlier ratio passed to SPRT when `use_sprt=True`
 ///         (default 0.5).
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
+///     auto_refit: With refit enabled, select refinement by max_iterations
+///         (default False). Pinhole AP3P takes two Huber steps with reselection on up to
+///         128, 256 or 512 matches through 25, 100 or 250 draws. EPnP is unchanged.
+///         Larger budgets keep full refinement. Latency can jump at cutoffs.
 ///     refit: LO-RANSAC, and a final refit (default `True`). During
 ///         sampling, from draw `min(25, max_iterations)` on, every minimal
 ///         pose that beats all earlier minimal poses is refined by Huber
@@ -219,7 +225,7 @@ fn pack_pnp_result<'py>(
 ///         insufficient correspondences, or when RANSAC recovers no model.
 #[pyfunction(name = "solve_pnp_ransac")]
 #[pyo3(
-    text_signature = "(world, image, k, method=..., threshold=4.0, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True)"
+    text_signature = "(world, image, k, method=..., threshold=4.0, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True, auto_refit=False)"
 )]
 #[pyo3(signature = (
     world,
@@ -236,6 +242,7 @@ fn pack_pnp_result<'py>(
     sprt_delta=0.01,
     *,
     refit=PnpRansacParams::DEFAULT.refit,
+    auto_refit=PnpRansacParams::DEFAULT.auto_refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn solve_pnp_ransac_py<'py>(
@@ -253,6 +260,7 @@ pub fn solve_pnp_ransac_py<'py>(
     sprt_epsilon: f64,
     sprt_delta: f64,
     refit: bool,
+    auto_refit: bool,
 ) -> PyResult<(
     Bound<'py, PyArray2<f64>>,
     Bound<'py, PyArray1<f64>>,
@@ -271,6 +279,7 @@ pub fn solve_pnp_ransac_py<'py>(
         sprt_epsilon,
         sprt_delta,
         refit,
+        auto_refit,
     )?;
     let base = method.to_pnp_method();
 
@@ -307,6 +316,10 @@ pub fn solve_pnp_ransac_py<'py>(
 ///     use_sprt: enable Wald's SPRT (default `False`).
 ///     sprt_epsilon: expected inlier ratio for SPRT (default 0.5).
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
+///     auto_refit: With refit enabled, select refinement by max_iterations
+///         (default False). Pinhole AP3P takes two Huber steps with reselection on up to
+///         128, 256 or 512 matches through 25, 100 or 250 draws. EPnP is unchanged.
+///         Larger budgets keep full refinement. Latency can jump at cutoffs.
 ///     refit: LO-RANSAC, and a final refit (default `True`). During
 ///         sampling, from draw `min(25, max_iterations)` on, every minimal
 ///         pose that beats all earlier minimal poses is refined by Huber
@@ -325,7 +338,7 @@ pub fn solve_pnp_ransac_py<'py>(
 ///         insufficient correspondences, or when RANSAC recovers no model.
 #[pyfunction(name = "solve_pnp_ransac_normalized")]
 #[pyo3(
-    text_signature = "(world, normalized_image, method=..., threshold=0.01, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True)"
+    text_signature = "(world, normalized_image, method=..., threshold=0.01, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True, auto_refit=False)"
 )]
 #[pyo3(signature = (
     world,
@@ -341,6 +354,7 @@ pub fn solve_pnp_ransac_py<'py>(
     sprt_delta=0.01,
     *,
     refit=PnpRansacParams::DEFAULT_NORMALIZED.refit,
+    auto_refit=PnpRansacParams::DEFAULT_NORMALIZED.auto_refit,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn solve_pnp_ransac_normalized_py<'py>(
@@ -357,6 +371,7 @@ pub fn solve_pnp_ransac_normalized_py<'py>(
     sprt_epsilon: f64,
     sprt_delta: f64,
     refit: bool,
+    auto_refit: bool,
 ) -> PyResult<(
     Bound<'py, PyArray2<f64>>,
     Bound<'py, PyArray1<f64>>,
@@ -374,6 +389,7 @@ pub fn solve_pnp_ransac_normalized_py<'py>(
         sprt_epsilon,
         sprt_delta,
         refit,
+        auto_refit,
     )?;
     let base = method.to_pnp_method();
 
