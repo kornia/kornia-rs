@@ -21,6 +21,11 @@ const SERIES_THETA2: f64 = 1.0 / 16.0;
 /// Points per parallel task.
 const PAR_CHUNK: usize = 4096;
 
+/// [`Scan::deskew_first_per_voxel`] replays only the taken slots when the
+/// table has at least this many slots per candidate. KITTI 07 at 0.5 m has
+/// 13-29 (median 21), and there the replay is 2.7 ms faster per scan (#1682).
+const SPARSE_RATIO: usize = 16;
+
 /// Constant-velocity motion over a sweep: `exp(tau · [u; w])` at
 /// `tau = (t − t_ref) / duration`.
 struct ConstantVelocity {
@@ -379,6 +384,31 @@ impl Scan {
     /// each chunk deskews, crops and keeps the first point of each voxel it
     /// meets, so only those reach the serial table. Same points, same order.
     ///
+    /// # Arguments
+    ///
+    /// * `delta`, `duration`, `t_ref`, `range` - as in
+    ///   [`Self::deskew_constant_velocity`].
+    /// * `voxel_size` - edge of the cubic voxels, as in `first_per_voxel`.
+    ///
+    /// # Returns
+    ///
+    /// The deskewed, cropped points, one per occupied voxel.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_3d::lidar::Scan;
+    /// use kornia_3d::voxel::first_per_voxel;
+    /// use kornia_algebra::SE3F64;
+    ///
+    /// let scan = Scan::new(vec![[1.0, 0.0, 0.0], [1.1, 0.0, 0.0], [3.0, 0.0, 0.0]], vec![0.0, 0.5, 1.0], None)?;
+    /// let fused = scan.deskew_first_per_voxel(SE3F64::IDENTITY, 1.0, 1.0, 0.0..=10.0, 1.0)?;
+    /// let frame = scan.deskew_constant_velocity(SE3F64::IDENTITY, 1.0, 1.0, 0.0..=10.0);
+    /// assert_eq!(fused, first_per_voxel(frame.points(), 1.0)?);
+    /// assert_eq!(fused.len(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`VoxelError::InvalidVoxelSize`](crate::voxel::VoxelError) if
@@ -404,7 +434,7 @@ impl Scan {
             .step_by(PAR_CHUNK)
             .map(|start| {
                 let end = (start + PAR_CHUNK).min(n);
-                let mut seen = vec![tc::EMPTY_KEY; 2 * PAR_CHUNK];
+                let mut seen = vec![tc::EMPTY_KEY; (2 * (end - start)).next_power_of_two()];
                 let mask = seen.len() - 1;
                 let log2 = seen.len().trailing_zeros();
                 let (mut kept, mut firsts, mut last) = (0, Vec::new(), tc::EMPTY_KEY);
@@ -438,15 +468,15 @@ impl Scan {
         let kept: usize = parts.iter().map(|(k, _)| k).sum();
         let cands: Vec<KeyedPoint> = parts.into_iter().flat_map(|(_, f)| f).collect();
         let keyed = cands.iter().enumerate().map(|(j, &(k, _))| (k, j));
-        // Few candidates against the table: skip the table.
-        if 16 * cands.len() > (2 * kept).next_power_of_two() {
-            return Ok(crate::voxel::first_slots(kept, keyed)
+        // Few candidates against the table: replay only the taken slots.
+        if SPARSE_RATIO * cands.len() <= (2 * kept).next_power_of_two() {
+            let keyed: Vec<(u64, usize)> = keyed.collect();
+            return Ok(crate::voxel::first_slots_sparse(kept, &keyed)
+                .into_iter()
                 .map(|j| cands[j].1)
                 .collect());
         }
-        let keyed: Vec<(u64, usize)> = keyed.collect();
-        Ok(crate::voxel::first_slots_sparse(kept, &keyed)
-            .into_iter()
+        Ok(crate::voxel::first_slots(kept, keyed)
             .map(|j| cands[j].1)
             .collect())
     }

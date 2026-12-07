@@ -534,6 +534,8 @@ fn hash_voxel(layout: &VoxelLayout, p: &[f64; 3]) -> Option<[i32; 3]> {
 ///
 /// [`VoxelError::InvalidVoxelSize`] if `voxel_size` is not finite and positive.
 pub fn first_per_voxel(points: &[[f64; 3]], voxel_size: f64) -> Result<Vec<[f64; 3]>, VoxelError> {
+    // Keep in step with `first_slots` (same table, same order); not shared
+    // because routing this loop through it measured 3-14 % slower at 100k.
     let layout = VoxelLayout::new(voxel_size, [0.0; 3])?;
     let slots = (2 * points.len()).next_power_of_two().max(2);
     let log2 = slots.trailing_zeros();
