@@ -245,6 +245,48 @@ fn match_against(
     Ok(correlative_match(grid, &f.pts, guess, params)?)
 }
 
+/// Matches frame `f` against each chain around `guess`, each on its own grid
+/// of `grids`. The chains are independent: with the `rayon` feature they
+/// match on scoped threads, and the results come back in chain order.
+fn match_chains(
+    grids: &mut Vec<Option<LikelihoodGrid2d>>,
+    scans: &[Matched],
+    chains: &[Vec<usize>],
+    f: &Frame,
+    guess: &SE3F64,
+    params: &CorrelativeParams,
+    a: &Args,
+) -> Result<Vec<CorrelativeResult>, Box<dyn Error>> {
+    if grids.len() < chains.len() {
+        grids.resize_with(chains.len(), || None);
+    }
+    let one = |grid: &mut Option<LikelihoodGrid2d>, chain: &[usize]| {
+        match_against(grid, scans, chain, f, guess, params, a).map_err(|e| e.to_string())
+    };
+    let results: Vec<Result<CorrelativeResult, String>> =
+        if cfg!(feature = "rayon") && chains.len() > 1 {
+            std::thread::scope(|s| {
+                let mut slots = grids.iter_mut().zip(chains);
+                let (g0, c0) = slots.next().expect("two chains or more");
+                let rest: Vec<_> = slots.map(|(g, c)| s.spawn(move || one(g, c))).collect();
+                let first = one(g0, c0);
+                std::iter::once(first)
+                    .chain(rest.into_iter().map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err("chain match panicked".into()))
+                    }))
+                    .collect()
+            })
+        } else {
+            grids
+                .iter_mut()
+                .zip(chains)
+                .map(|(g, c)| one(g, c))
+                .collect()
+        };
+    results.into_iter().map(|r| r.map_err(Into::into)).collect()
+}
+
 /// Likelihood grid of the points of scans `ids` that face `guess`, built in
 /// `slot` (reusing its allocation).
 fn grid_at<'g>(
@@ -416,6 +458,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     // Grids reused across scans; the skip grid is rebuilt once per matched scan.
     let (mut grid, mut skip_grid) = (None, None);
+    // One grid per near chain, so the chains can match side by side.
+    let mut chain_grids: Vec<Option<LikelihoodGrid2d>> = Vec::new();
     let mut skip_fresh = false;
     let mut icp_maps = [a.icp_voxel, a.icp_fine_voxel]
         .into_iter()
@@ -493,11 +537,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
         if !a.no_near_chains && id > 0 {
-            for chain in near_chains(&scans, &links, id) {
-                if chain.len() < MIN_CHAIN {
-                    continue;
-                }
-                let m = match_against(&mut grid, &scans, &chain, f, &pose, &chain_params, &a)?;
+            let chains: Vec<Vec<usize>> = near_chains(&scans, &links, id)
+                .into_iter()
+                .filter(|c| c.len() >= MIN_CHAIN)
+                .collect();
+            let matches = match_chains(
+                &mut chain_grids,
+                &scans,
+                &chains,
+                f,
+                &pose,
+                &chain_params,
+                &a,
+            )?;
+            for (chain, m) in chains.iter().zip(matches) {
                 // Karto's response counts every beam, returned or not.
                 if m.response * f.pts.len() as f64 / f.beams.max(1) as f64
                     > MIN_LINK_RESPONSE - 1e-6
@@ -656,5 +709,71 @@ mod tests {
             .starts_with("1.000000 "));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2); // no temp left
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Beam endpoints of a 181-beam, 180° scan from `(x, y, yaw)` inside the
+    /// box `[-4, 6] x [-3, 5]`, in the sensor frame.
+    fn room_frame(x: f64, y: f64, yaw: f64) -> Frame {
+        let pts = (0..181)
+            .filter_map(|i| {
+                let b = yaw + (i as f64 - 90.0).to_radians();
+                let (dx, dy) = (b.cos(), b.sin());
+                let tx = if dx > 0.0 {
+                    (6.0 - x) / dx
+                } else {
+                    (-4.0 - x) / dx
+                };
+                let ty = if dy > 0.0 {
+                    (5.0 - y) / dy
+                } else {
+                    (-3.0 - y) / dy
+                };
+                let r = tx.min(ty);
+                let a = b - yaw;
+                (r < 30.0).then(|| [r * a.cos(), r * a.sin()])
+            })
+            .collect();
+        Frame {
+            ts: 0.0,
+            odom: [x, y, yaw],
+            pts,
+            beams: 181,
+        }
+    }
+
+    /// Side-by-side chain matches equal one-by-one matches, bit for bit, and
+    /// come back in chain order.
+    #[test]
+    fn chains_match_as_one_by_one() {
+        let a = Args::from_args(&["lidar2d_odometry"], &["--log", "l", "--out", "o"]).unwrap();
+        let scans: Vec<Matched> = (0..9)
+            .map(|k| {
+                let p = [0.2 * k as f64, 0.1 * (k % 3) as f64, 0.05 * k as f64];
+                Matched::new(se2(p), &room_frame(p[0], p[1], p[2]))
+            })
+            .collect();
+        let chains = vec![vec![0, 1, 2], vec![3, 4, 5], vec![6, 7, 8]];
+        let f = room_frame(1.0, 0.4, 0.3);
+        let guess = se2([1.03, 0.37, 0.31]);
+        let params = CorrelativeParams::default();
+        let mut grids = Vec::new();
+        let got = match_chains(&mut grids, &scans, &chains, &f, &guess, &params, &a).unwrap();
+        assert_eq!(got.len(), chains.len());
+        assert_eq!(grids.len(), chains.len());
+        let bits = |m: &CorrelativeResult| {
+            (
+                m.pose.matrix().to_cols_array().map(f64::to_bits),
+                m.response.to_bits(),
+                m.covariance.map(|r| r.map(f64::to_bits)),
+            )
+        };
+        for (chain, m) in chains.iter().zip(&got) {
+            let mut grid = None;
+            let one = match_against(&mut grid, &scans, chain, &f, &guess, &params, &a).unwrap();
+            assert_eq!(bits(m), bits(&one));
+        }
+        // A reused grid pool gives the same again.
+        let again = match_chains(&mut grids, &scans, &chains, &f, &guess, &params, &a).unwrap();
+        assert!(got.iter().zip(&again).all(|(x, y)| bits(x) == bits(y)));
     }
 }
