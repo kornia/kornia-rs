@@ -57,6 +57,7 @@ pub use downsample::{
 pub use grid::VoxelGrid;
 pub(crate) use point_map::NeighbourIds;
 pub use point_map::{first_per_voxel, VoxelPointMap, MAX_POINTS_PER_VOXEL};
+pub(crate) use point_map::{first_slots, first_slots_sparse, voxel_key};
 
 #[cfg(feature = "cuda")]
 pub use cuda::{CudaNeighbourCounts, CudaVoxelCloud, CudaVoxelFilter, MAX_CUDA_VOXEL_POINTS};
