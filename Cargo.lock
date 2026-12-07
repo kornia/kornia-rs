@@ -8827,6 +8827,7 @@ dependencies = [
  "argh",
  "kornia-3d",
  "kornia-algebra",
+ "rayon",
 ]
 
 [[package]]
@@ -8836,6 +8837,7 @@ dependencies = [
  "argh",
  "kornia-3d",
  "kornia-algebra",
+ "rayon",
  "serde_json",
 ]
 

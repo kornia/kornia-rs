@@ -137,6 +137,8 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
         };
         match pending.take() {
             // The map update reads nothing this frame's preparation writes.
+            // It must not use the rayon pool: a pool worker waits on it, and
+            // with one rayon thread that deadlocks.
             Some((points, pose)) => std::thread::scope(|s| {
                 let update = s.spawn(|| {
                     let t = Instant::now();
@@ -191,6 +193,20 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
     })
 }
 
+/// Runs `f` on a worker of rayon's global pool, so kornia-3d's parallel
+/// calls start on a pool thread: with one thread they run inline, and with
+/// more the caller takes part instead of sleeping while the pool works (a
+/// sleeping caller lets the CPU governor lower the clock).
+#[cfg(feature = "rayon")]
+fn run_on_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    rayon::scope(|_| f())
+}
+
+#[cfg(not(feature = "rayon"))]
+fn run_on_pool<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 fn main() -> Res<()> {
     let a: Args = argh::from_env();
     std::fs::create_dir_all(&a.out)?;
@@ -208,7 +224,7 @@ fn main() -> Res<()> {
         stages,
         background_ms,
         map,
-    } = odometry(files.iter().map(|f| read_scan(f)), &a)?;
+    } = run_on_pool(|| odometry(files.iter().map(|f| read_scan(f)), &a))?;
 
     let mut pf = std::fs::File::create(a.out.join("poses.txt"))?;
     for p in &poses {

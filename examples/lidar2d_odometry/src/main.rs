@@ -138,7 +138,7 @@ fn to_world(pose: &SE3F64, pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
 fn score(
     relations: &std::path::Path,
     poses: &[(f64, [f64; 3])],
-) -> Result<(f64, f64, usize), Box<dyn Error>> {
+) -> Result<(f64, f64, usize), Box<dyn Error + Send + Sync>> {
     let find = |t: f64| {
         let i = poses.partition_point(|p| p.0 < t);
         [i.wrapping_sub(1), i]
@@ -247,7 +247,7 @@ fn match_against(
 
 /// Matches frame `f` against each chain around `guess`, each on its own grid
 /// of `grids`. The chains are independent: with the `rayon` feature they
-/// match on scoped threads, and the results come back in chain order.
+/// match in parallel, and the results come back in chain order.
 fn match_chains(
     grids: &mut Vec<Option<LikelihoodGrid2d>>,
     scans: &[Matched],
@@ -260,30 +260,29 @@ fn match_chains(
     if grids.len() < chains.len() {
         grids.resize_with(chains.len(), || None);
     }
-    let one = |grid: &mut Option<LikelihoodGrid2d>, chain: &[usize]| {
+    let one = |grid: &mut Option<LikelihoodGrid2d>, chain: &Vec<usize>| {
         match_against(grid, scans, chain, f, guess, params, a)
     };
-    let results: Vec<Result<CorrelativeResult, CorrelativeError>> =
-        if cfg!(feature = "rayon") && chains.len() > 1 {
-            std::thread::scope(|s| {
-                let mut slots = grids.iter_mut().zip(chains);
-                let (g0, c0) = slots.next().expect("two chains or more");
-                let rest: Vec<_> = slots.map(|(g, c)| s.spawn(move || one(g, c))).collect();
-                let first = one(g0, c0);
-                std::iter::once(first)
-                    .chain(
-                        rest.into_iter()
-                            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))),
-                    )
-                    .collect()
-            })
-        } else {
-            grids
-                .iter_mut()
-                .zip(chains)
-                .map(|(g, c)| one(g, c))
-                .collect()
-        };
+    let grids = &mut grids[..chains.len()];
+    // On the pool, not on std threads: a worker waiting on a std thread
+    // that needs the pool deadlocks with one rayon thread.
+    #[cfg(feature = "rayon")]
+    // Collected as Vec<Result>: the first error in chain order, not
+    // whichever a parallel collect into Result would pick.
+    let results: Vec<_> = {
+        use rayon::prelude::*;
+        grids
+            .par_iter_mut()
+            .zip(chains)
+            .map(|(g, c)| one(g, c))
+            .collect()
+    };
+    #[cfg(not(feature = "rayon"))]
+    let results: Vec<_> = grids
+        .iter_mut()
+        .zip(chains)
+        .map(|(g, c)| one(g, c))
+        .collect();
     results.into_iter().collect()
 }
 
@@ -309,6 +308,8 @@ fn grid_at<'g>(
 }
 
 /// Refills each ICP map with the points of scans `ids`, one thread a map.
+/// The threads must not use the rayon pool: a pool worker waits on them, and
+/// with one rayon thread that deadlocks.
 fn fill_maps(maps: &mut [VoxelPointMap], scans: &[Matched], ids: &[usize]) {
     std::thread::scope(|s| {
         for map in maps {
@@ -437,8 +438,26 @@ fn inv3(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     std::array::from_fn(|i| std::array::from_fn(|j| c(j, i) / det))
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+/// Runs `f` on a worker of rayon's global pool, so kornia-3d's parallel
+/// calls start on a pool thread: with one thread they run inline, and with
+/// more the caller takes part instead of sleeping while the pool works (a
+/// sleeping caller lets the CPU governor lower the clock).
+#[cfg(feature = "rayon")]
+fn run_on_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    rayon::scope(|_| f())
+}
+
+#[cfg(not(feature = "rayon"))]
+fn run_on_pool<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
+fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let a: Args = argh::from_env();
+    run_on_pool(move || run(a))
+}
+
+fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     check_out(&a.out, std::iter::once(&a.log).chain(&a.relations))?;
     let reader = std::io::BufReader::new(std::fs::File::open(&a.log)?);
     let mut frames: Vec<Frame> = Vec::new();
@@ -609,7 +628,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn check_out<'p>(
     out: &Path,
     inputs: impl IntoIterator<Item = &'p PathBuf>,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     if let Ok(out_c) = std::fs::canonicalize(out) {
         for input in inputs {
             if std::fs::canonicalize(input)? == out_c {
@@ -622,7 +641,10 @@ fn check_out<'p>(
 
 /// Writes `timestamp x y yaw` rows to a new, uniquely named file beside
 /// `out`, then renames it over `out`: a failed write keeps the old file.
-fn write_trajectory(out: &Path, traj: &[(f64, [f64; 3])]) -> Result<(), Box<dyn Error>> {
+fn write_trajectory(
+    out: &Path,
+    traj: &[(f64, [f64; 3])],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let name = out.file_name().ok_or("--out has no file name")?;
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(name);
@@ -633,7 +655,7 @@ fn write_trajectory(out: &Path, traj: &[(f64, [f64; 3])]) -> Result<(), Box<dyn 
         .write(true)
         .create_new(true)
         .open(&tmp)?;
-    let written = (|| -> Result<(), Box<dyn Error>> {
+    let written = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut w = std::io::BufWriter::new(file);
         for (ts, p) in traj {
             writeln!(w, "{ts:.6} {:.9} {:.9} {:.9}", p[0], p[1], p[2])?;
@@ -741,10 +763,18 @@ mod tests {
         }
     }
 
-    /// Side-by-side chain matches equal one-by-one matches, bit for bit, and
-    /// come back in chain order.
-    #[test]
-    fn chains_match_as_one_by_one() {
+    type ChainFixture = (
+        Args,
+        Vec<Matched>,
+        Vec<Vec<usize>>,
+        Frame,
+        SE3F64,
+        CorrelativeParams,
+    );
+
+    /// Three chains of three scans each in the test room, a frame near them
+    /// and its guess.
+    fn chain_fixture() -> ChainFixture {
         let a = Args::from_args(&["lidar2d_odometry"], &["--log", "l", "--out", "o"]).unwrap();
         let scans: Vec<Matched> = (0..9)
             .map(|k| {
@@ -755,7 +785,54 @@ mod tests {
         let chains = vec![vec![0, 1, 2], vec![3, 4, 5], vec![6, 7, 8]];
         let f = room_frame(1.0, 0.4, 0.3);
         let guess = se2([1.03, 0.37, 0.31]);
-        let params = CorrelativeParams::default();
+        (a, scans, chains, f, guess, CorrelativeParams::default())
+    }
+
+    /// With one rayon thread and the caller on that thread, as `main` runs,
+    /// the chains still finish (std threads waiting on the pool deadlocked
+    /// here). The global pool is per process, so the check runs in a child
+    /// process, killed if it hangs.
+    #[test]
+    fn chains_finish_on_one_thread() {
+        const CHILD: &str = "LIDAR2D_ONE_THREAD_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            #[cfg(feature = "rayon")]
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build_global()
+                .unwrap();
+            let (a, scans, chains, f, guess, params) = chain_fixture();
+            let mut grids = Vec::new();
+            let got =
+                run_on_pool(|| match_chains(&mut grids, &scans, &chains, &f, &guess, &params, &a));
+            assert_eq!(got.unwrap().len(), chains.len());
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::chains_finish_on_one_thread"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(60) {
+                child.kill().unwrap();
+                panic!("chains hung on one rayon thread");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(status.success());
+    }
+
+    /// Side-by-side chain matches equal one-by-one matches, bit for bit, and
+    /// come back in chain order.
+    #[test]
+    fn chains_match_as_one_by_one() {
+        let (a, scans, chains, f, guess, params) = chain_fixture();
         let mut grids = Vec::new();
         let got = match_chains(&mut grids, &scans, &chains, &f, &guess, &params, &a).unwrap();
         assert_eq!(got.len(), chains.len());
