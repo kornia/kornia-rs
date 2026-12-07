@@ -337,21 +337,22 @@ pub(crate) trait LocalOptimizer<P: Problem, Sc: Scorer<P>, T, R> {
 /// Raw and polished models are ranked apart ([`Schedule::TRACKS_RAW_BEST`]):
 /// a raw candidate that beats the best raw score so far becomes the seed,
 /// and `lo` polishes the draw's last seed once, after every candidate of the
-/// draw is scored and before the termination policy sees the draw. A seed is
-/// polished only if its support exceeds that of every seed polished before
-/// (Lebeda et al., "Fixing the Locally Optimized RANSAC", BMVC 2012, Alg. 1:
-/// a new maximum of support): a raw best that only wins a residual tie-break
-/// would rerun LO from the same inliers, which on an easy scene happens on
-/// nearly every draw after `start`. The
+/// draw is scored and before the termination policy sees the draw. By
+/// default a seed is polished only if its support exceeds that of every seed
+/// polished before (Lebeda et al., "Fixing the Locally Optimized RANSAC",
+/// BMVC 2012, Alg. 1: a new maximum of support): a raw best that only wins a
+/// residual tie-break would rerun LO from the same inliers, which on an easy
+/// scene happens on nearly every draw after `start`.
+/// [`Self::on_every_raw_best`] drops that support gate. The
 /// polished models compete with the polished incumbent, so the adaptive cap
 /// tightens with the polished support, while a later raw candidate only has
 /// to beat the earlier raw ones to be polished in turn (adapted from
 /// PoseLib's `ransac_impl.h`, which keeps the best minimal score apart).
 ///
 /// No local optimization runs before draw `start`: a seed found earlier
-/// waits, and is replaced by any later raw best with more support than the
-/// last polished seed, until the first draw at or after `start`. A seed still waiting when sampling stops is polished then,
-/// before `inner`'s own post-sampling hook.
+/// waits, and is replaced by any later raw best that may be a seed, until the
+/// first draw at or after `start`. A seed still waiting when sampling stops
+/// is polished then, before `inner`'s own post-sampling hook.
 ///
 /// `inner` keeps its own hooks and runs after the optimizer on each draw.
 pub(crate) struct LoOnNewBest<L, M, O, S> {
@@ -362,6 +363,8 @@ pub(crate) struct LoOnNewBest<L, M, O, S> {
     seed: Option<Seed<M, O>>,
     /// Largest support of a seed polished so far.
     polished_support: usize,
+    /// Whether a seed needs more support than every seed polished before.
+    support_gate: bool,
     /// Spare mask buffer, so seeds do not allocate per raw best.
     spare: Vec<bool>,
 }
@@ -376,8 +379,21 @@ impl<L, M, O, S> LoOnNewBest<L, M, O, S> {
             start,
             seed: None,
             polished_support: 0,
+            support_gate: true,
             spare: Vec::new(),
         }
+    }
+
+    /// Polish every new raw best, whatever its support, instead of only a
+    /// new maximum of support: also one that wins a residual tie-break. A
+    /// local optimizer that draws at random (inner RANSAC) lands elsewhere
+    /// from a seed with the same consensus, which is what the fundamental and
+    /// essential presets gain from on real matches; on noise-free matches,
+    /// where all-inlier models tie on support, it reruns on each new
+    /// residual best (see [`lo::EARLY_LO_START_DRAWS`]).
+    pub(crate) fn on_every_raw_best(mut self) -> Self {
+        self.support_gate = false;
+        self
     }
 
     /// The wrapped schedule.
@@ -410,11 +426,12 @@ where
 
     #[inline]
     fn on_raw_best(&mut self, model: &P::Model, score: &Score<Sc::Objective>, mask: &[bool]) {
-        // A seed needs more support than the last polished one. A better raw
-        // model without it leaves a waiting seed in place: under a consensus
-        // whose score is not monotone in support, a later root of the same
-        // draw can outscore the seed with fewer inliers.
-        if score.support <= self.polished_support {
+        // Under the support gate a seed needs more support than the last
+        // polished one. A better raw model without it leaves a waiting seed
+        // in place: under a consensus whose score is not monotone in
+        // support, a later root of the same draw can outscore the seed with
+        // fewer inliers.
+        if self.support_gate && score.support <= self.polished_support {
             self.inner.on_raw_best(model, score, mask);
             return;
         }
@@ -1403,6 +1420,50 @@ mod tests {
         let seed = schedule.seed.as_ref().expect("the support-12 seed waits");
         assert_eq!((seed.model, seed.score.support), (1.0, 12));
         assert_eq!(seed.mask.iter().filter(|&&m| m).count(), 12);
+    }
+
+    /// Without the support gate a raw best that only wins the residual
+    /// tie-break is polished too: one polish per draw with a new raw best.
+    #[test]
+    fn on_every_raw_best_polishes_a_residual_tie_break() {
+        // The scene and seed of the gated test above: 0.0, 0.1 and 0.2 each
+        // explain the first three values and 0.1 has the smallest residual.
+        let mut problem = Values::new(vec![0.0, 0.1, 0.2, 5.0]);
+        let mut parts = Components {
+            sampler: UniformDraw,
+            verifier: NoVerifier,
+            scorer: CountThenSum,
+            schedule: LoOnNewBest::new(LogDraws::default(), NoSchedule, 1).on_every_raw_best(),
+            termination: Budget {
+                max: 40,
+                ..Default::default()
+            },
+        };
+        let mut best = Incumbent::new(vec![false; 4]);
+        let mut ws = Workspace::new(vec![false; 4]);
+        run(
+            &mut problem,
+            &mut parts,
+            &mut best,
+            &mut ws,
+            &mut StdRng::seed_from_u64(3),
+        );
+        assert_eq!(best.model, Some(0.1));
+        let new_bests = &parts.termination.new_bests;
+        let first_full = new_bests
+            .iter()
+            .find(|b| b.0 == 3)
+            .expect("a three-inlier raw best")
+            .1;
+        let mut raw_best_draws: Vec<usize> = new_bests.iter().map(|b| b.1).collect();
+        raw_best_draws.dedup();
+        let LoOnNewBest { lo, .. } = parts.schedule;
+        assert_eq!(lo.0, raw_best_draws);
+        assert!(
+            lo.0.last() > Some(&first_full),
+            "no polish after the first three-inlier model: {:?}",
+            lo.0
+        );
     }
 
     #[test]

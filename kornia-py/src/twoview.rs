@@ -214,7 +214,7 @@ fn solver_repr(name: &str, ransac: &RansacParams) -> String {
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
 ///     refit: LO-RANSAC (local optimization of every new best minimal
-///         model that gains support, then DEGENSAC once). Default True.
+///         model from draw 25 on, then DEGENSAC once). Default True.
 ///     confidence: keyword-only; target probability of an all-inlier
 ///         sample, finite and strictly in `(0, 1)`. Default 0.999999.
 #[pyclass(name = "Fundamental7ptSolver", module = "kornia_rs.k3d", frozen)]
@@ -290,7 +290,7 @@ impl PyFundamental7ptSolver {
 ///     min_inliers: required inliers to accept the model. Default 15.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
 ///     refit: LO-RANSAC (local optimization of every new best minimal
-///         model that gains support, then DEGENSAC once). Default True.
+///         model from draw 25 on, then DEGENSAC once). Default True.
 ///     confidence: keyword-only; target probability of an all-inlier
 ///         sample, finite and strictly in `(0, 1)`. Default 0.999999.
 #[pyclass(name = "Fundamental8ptSolver", module = "kornia_rs.k3d", frozen)]

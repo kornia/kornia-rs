@@ -2,9 +2,11 @@
 fallback for other ``kornia_rs.k3d`` APIs.
 
 With ``refit=True`` (the default) every RANSAC entry point runs LO-RANSAC:
-each minimal model that beats all earlier minimal models and has more
-inliers than any model optimized before is locally optimized from draw
-``min(50, max_iterations)`` on, and the winner is polished once at the end.
+each minimal model that beats all earlier minimal models is locally optimized
+from draw ``min(25, max_iterations)`` on for fundamental, essential and PnP;
+for homography only one with more inliers than any model optimized before,
+from draw ``min(50, max_iterations)`` on. The winner is polished once at the
+end.
 ``find_fundamental`` uses least squares on random samples of its inliers with
 annealed eight-point refits, then DEGENSAC, then a Cauchy Levenberg-Marquardt
 polish within 4x the threshold; ``find_essential`` /

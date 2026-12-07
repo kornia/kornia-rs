@@ -32,7 +32,8 @@ use rand::Rng;
 
 /// No local optimization runs before this many draws (Lebeda, Matas and
 /// Chum, "Fixing the Locally Optimized RANSAC", BMVC 2012, §4.4). A seed
-/// found earlier is polished at that draw, or when sampling stops.
+/// found earlier is polished at that draw, or when sampling stops. The
+/// fundamental, essential and PnP presets start at [`EARLY_LO_START_DRAWS`].
 pub(crate) const LO_START_DRAWS: usize = 50;
 
 /// The first draw at which local optimization may run in a run of at most
@@ -40,6 +41,48 @@ pub(crate) const LO_START_DRAWS: usize = 50;
 #[inline]
 pub(crate) fn lo_start(max_draws: usize) -> usize {
     LO_START_DRAWS.min(max_draws)
+}
+
+/// The fundamental, essential and PnP presets start local optimization at
+/// this draw, half of [`LO_START_DRAWS`]; the fundamental and essential ones
+/// also run it on every new raw best
+/// ([`LoOnNewBest::on_every_raw_best`](super::LoOnNewBest::on_every_raw_best)).
+///
+/// At the same threshold and budget, on the St Peter's Square evaluation
+/// pairs (#1463; the pairs this setting was chosen on, so these are point
+/// estimates) pose mAA from 50 draws on is 0.016–0.028 higher for the
+/// essential preset (0.75 px) and 0.009–0.030 higher for the fundamental one
+/// (0.5 px), for 0.06–0.08 ms per call. Runs of at most 25 draws are
+/// unchanged. The start draw carries most of the gain: 25 with the support
+/// gate keeps 0.014–0.026 for essential and 0.005–0.030 for fundamental,
+/// [`LO_START_DRAWS`] without the gate none, and a start of 10 costs more
+/// than it returns.
+///
+/// The cost is larger on easy and on exact data. Local optimization now
+/// runs first at draw 25, on an earlier seed, and again on each later new
+/// best, where it ran once at draw 50 or when sampling stopped; and on
+/// noise-free matches, where all-inlier models tie on support, every
+/// residual tie-break is a new seed:
+/// on the synthetic scenes of `benches/bench_fundamental.rs` (500 matches,
+/// 1 px threshold, 200 seeds) a fundamental call takes 30 % and 55 % longer
+/// at 50 % and 80 % inliers without noise and 4 %, 9 % and 28 % longer at
+/// 20 %, 50 % and 80 % inliers with 0.5 px noise, an essential call 1–13 %
+/// longer, with the same inlier counts.
+///
+/// PnP only moves its start draw (its score is the inlier count, so the
+/// gate never binds): on EPOS and PoseBench accuracy moves by at most 0.006
+/// either way, except AP3P on T-LESS at 50 draws (+0.012), for at most
+/// 0.03 ms on EPOS and 6 % on PoseBench. The homography preset keeps
+/// [`lo_start`] and the gate: with
+/// this trigger HPatchesSeq has the same mAA for 6–14 % more time from 100
+/// draws, and HEB gains at most 0.006 for 3–33 % more.
+pub(crate) const EARLY_LO_START_DRAWS: usize = 25;
+
+/// The first draw at which the fundamental, essential and PnP presets may
+/// run local optimization in a run of at most `max_draws` draws.
+#[inline]
+pub(crate) fn early_lo_start(max_draws: usize) -> usize {
+    lo_start(max_draws).min(EARLY_LO_START_DRAWS)
 }
 
 /// What every local optimizer needs from a problem.
