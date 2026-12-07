@@ -460,32 +460,115 @@ fn hash_voxel(layout: &VoxelLayout, p: &[f64; 3]) -> Option<[i32; 3]> {
 /// [`VoxelError::InvalidVoxelSize`] if `voxel_size` is not finite and positive.
 pub fn first_per_voxel(points: &[[f64; 3]], voxel_size: f64) -> Result<Vec<[f64; 3]>, VoxelError> {
     let layout = VoxelLayout::new(voxel_size, [0.0; 3])?;
-    let slots = (2 * points.len()).next_power_of_two().max(2);
-    let log2 = slots.trailing_zeros();
-    let mask = slots - 1;
-    let mut keys = vec![tc::EMPTY_KEY; slots];
-    let mut first = vec![0usize; slots];
-    for (n, p) in points.iter().enumerate() {
+    // The order is that of a linear-probing table of `n` slots filled in
+    // input order. Few voxels: only the taken slots are stored, in a map from
+    // slot to key, so the cost follows the voxels, not `n`. Many: the table
+    // itself.
+    let n = (2 * points.len()).next_power_of_two().max(2);
+    let log2 = n.trailing_zeros();
+    let mask = n - 1;
+    let mut sparse = TakenSlots::default();
+    let mut dense: Vec<u64> = Vec::new();
+    let mut firsts: Vec<(usize, [f64; 3])> = Vec::new();
+    let mut last = tc::EMPTY_KEY;
+    for p in points {
         let Some(v) = hash_voxel(&layout, p) else {
             continue;
         };
         let key = tc::pack_block_key(v);
-        let mut i = tc::hash_slot(key, log2);
-        while keys[i] != key {
-            if keys[i] == tc::EMPTY_KEY {
-                keys[i] = key;
-                first[i] = n;
-                break;
+        // Same voxel as the previous point: already in the table.
+        if key == last {
+            continue;
+        }
+        last = key;
+        if dense.is_empty() && firsts.len() * 8 >= n {
+            dense = vec![tc::EMPTY_KEY; n];
+            for (slot, key) in sparse.entries.drain(..) {
+                if slot != usize::MAX {
+                    dense[slot] = key;
+                }
             }
-            i = (i + 1) & mask;
+        }
+        let mut i = tc::hash_slot(key, log2);
+        loop {
+            let k = if dense.is_empty() {
+                sparse.key_or_insert(i, key)
+            } else if dense[i] == tc::EMPTY_KEY {
+                dense[i] = key;
+                None
+            } else {
+                Some(dense[i])
+            };
+            match k {
+                None => {
+                    firsts.push((i, *p));
+                    break;
+                }
+                Some(k) if k == key => break,
+                Some(_) => i = (i + 1) & mask,
+            }
         }
     }
-    Ok(keys
-        .iter()
-        .zip(&first)
-        .filter(|(k, _)| **k != tc::EMPTY_KEY)
-        .map(|(_, &n)| points[n])
+    if dense.is_empty() {
+        firsts.sort_unstable_by_key(|&(i, _)| i);
+        return Ok(firsts.into_iter().map(|(_, p)| p).collect());
+    }
+    // Many voxels: place by slot instead of sorting.
+    let mut at = vec![u32::MAX; n];
+    for (j, &(i, _)) in firsts.iter().enumerate() {
+        at[i] = j as u32;
+    }
+    Ok(at
+        .into_iter()
+        .filter(|&j| j != u32::MAX)
+        .map(|j| firsts[j as usize].1)
         .collect())
+}
+
+/// The taken slots of a virtual hash table, as an open-addressing map from
+/// slot to key, for [`first_per_voxel`].
+#[derive(Default)]
+struct TakenSlots {
+    /// Slot and key of each entry, slot [`usize::MAX`] if free.
+    entries: Vec<(usize, u64)>,
+    len: usize,
+}
+
+impl TakenSlots {
+    /// The key at `slot`, or `None` after storing `key` there.
+    fn key_or_insert(&mut self, slot: usize, key: u64) -> Option<u64> {
+        if 2 * (self.len + 1) > self.entries.len() {
+            self.grow();
+        }
+        let log2 = self.entries.len().trailing_zeros();
+        let mask = self.entries.len() - 1;
+        let mut e = tc::hash_slot(slot as u64, log2);
+        loop {
+            let (s, k) = self.entries[e];
+            if s == slot {
+                return Some(k);
+            }
+            if s == usize::MAX {
+                self.entries[e] = (slot, key);
+                self.len += 1;
+                return None;
+            }
+            e = (e + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let cap = (2 * self.entries.len()).max(1024);
+        let old = std::mem::replace(&mut self.entries, vec![(usize::MAX, 0); cap]);
+        let log2 = cap.trailing_zeros();
+        for (slot, key) in old.into_iter().filter(|&(s, _)| s != usize::MAX) {
+            let mut e = tc::hash_slot(slot as u64, log2);
+            while self.entries[e].0 != usize::MAX {
+                e = (e + 1) & (cap - 1);
+            }
+            self.entries[e] = (slot, key);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -780,6 +863,61 @@ mod tests {
         map.remove_far(&[0.0; 3], f64::NAN);
         map.remove_far(&[f64::NAN, 0.0, 0.0], 1.0);
         assert_eq!(map.num_voxels(), 2);
+    }
+
+    /// The dense-table algorithm `first_per_voxel` reproduces.
+    fn first_per_voxel_dense(points: &[[f64; 3]], voxel_size: f64) -> Vec<[f64; 3]> {
+        let layout = VoxelLayout::new(voxel_size, [0.0; 3]).unwrap();
+        let n = (2 * points.len()).next_power_of_two().max(2);
+        let mut keys = vec![tc::EMPTY_KEY; n];
+        let mut first = vec![[0.0; 3]; n];
+        for p in points {
+            let Some(v) = hash_voxel(&layout, p) else {
+                continue;
+            };
+            let key = tc::pack_block_key(v);
+            let mut i = tc::hash_slot(key, n.trailing_zeros());
+            while keys[i] != key {
+                if keys[i] == tc::EMPTY_KEY {
+                    keys[i] = key;
+                    first[i] = *p;
+                    break;
+                }
+                i = (i + 1) & (n - 1);
+            }
+        }
+        (0..n)
+            .filter(|&i| keys[i] != tc::EMPTY_KEY)
+            .map(|i| first[i])
+            .collect()
+    }
+
+    /// Same points in the same order as the dense table: few to many voxels
+    /// (map growth past 512 slots), runs of one voxel, scattered points.
+    #[test]
+    fn first_per_voxel_matches_the_dense_table() {
+        let mut rnd = rng(9);
+        for (len, extent, voxel) in [
+            (1, 1.0, 0.5),
+            (7, 1.0, 0.5),
+            (300, 4.0, 0.5),
+            (3000, 10.0, 0.25),
+            (20000, 30.0, 0.3),
+            (20000, 2.0, 0.5),
+        ] {
+            let mut pts: Vec<[f64; 3]> = (0..len)
+                .map(|_| [rnd() * extent, rnd() * extent - extent / 2.0, rnd()])
+                .collect();
+            // Runs of near points, as a lidar ring gives.
+            for i in (1..pts.len()).step_by(3) {
+                pts[i] = pts[i - 1];
+            }
+            assert_eq!(
+                first_per_voxel(&pts, voxel).unwrap(),
+                first_per_voxel_dense(&pts, voxel),
+                "{len} {extent} {voxel}"
+            );
+        }
     }
 
     #[test]
