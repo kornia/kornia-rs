@@ -32,6 +32,7 @@ pub mod kernels;
 pub(crate) mod residuals;
 mod result;
 pub mod samples;
+pub mod sampling;
 pub mod sprt;
 #[cfg(test)]
 pub(crate) mod test_rng;
@@ -44,6 +45,10 @@ pub use kernels::{
 };
 pub use result::RansacResult;
 pub use samples::{Match2d2d, Match2d3d};
+pub use sampling::{
+    BansacFeedback, BansacParams, BansacPrior, Guidance, GuidanceError, ProsacParams, Sampling,
+    Scores,
+};
 pub use sprt::{SPRTConfig, SPRTState};
 
 use rand::{Rng, RngExt};
