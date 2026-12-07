@@ -183,18 +183,23 @@ fn neon_transfer<const SCALAR_ORDER: bool>(
     vbslq_f64(ok, dd, vdupq_n_f64(f64::INFINITY))
 }
 
-/// Append the indices accepted by the scalar refinement predicate, in input order.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn collect_near_neon(
-    h: &Coeffs,
-    pts: Soa<'_>,
-    inv: f64,
-    bound: f64,
-    out: &mut Vec<usize>,
-) {
+/// Append the indices `i` with `transfer(h, x1_i, x2_i) * inv <= bound`, in
+/// input order: the scalar refinement predicate, evaluated on SIMD lanes where
+/// the target has them. `inv` and `bound` are finite.
+pub(crate) fn collect_near(h: &Coeffs, pts: Soa<'_>, inv: f64, bound: f64, out: &mut Vec<usize>) {
     debug_assert!(inv.is_finite() && bound.is_finite());
+    #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is baseline on aarch64.
-    let start = unsafe { collect_near_vectors(h, pts, inv, bound, out) };
+    let start = unsafe { neon_collect_near(h, pts, inv, bound, out) };
+    #[cfg(target_arch = "x86_64")]
+    let start = if super::x86_simd() {
+        // SAFETY: AVX2 and FMA were checked at runtime.
+        unsafe { avx2_collect_near(h, pts, inv, bound, out) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let start = 0;
     for i in start..pts.len() {
         let (a, b) = pts.pair(i);
         if transfer(h, a, b) * inv <= bound {
@@ -203,9 +208,11 @@ pub(crate) fn collect_near_neon(
     }
 }
 
+/// [`collect_near`] over the leading complete lane groups; returns where the
+/// scalar tail starts.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-fn collect_near_vectors(
+fn neon_collect_near(
     h: &Coeffs,
     pts: Soa<'_>,
     inv: f64,
@@ -280,31 +287,81 @@ unsafe fn neon_score(
 // ---------------------------------------------------------------------------
 
 /// Transfer error of four correspondences, `+∞` where `w` is degenerate.
+/// With `SCALAR_ORDER`, every lane rounds as [`transfer`] does.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn avx2_transfer(
+fn avx2_transfer<const SCALAR_ORDER: bool>(
     h: &[std::arch::x86_64::__m256d; 9],
     p: [std::arch::x86_64::__m256d; 4],
 ) -> std::arch::x86_64::__m256d {
     use std::arch::x86_64::*;
     let [x1, y1, x2, y2] = p;
-    let mx = _mm256_fmadd_pd(x1, h[0], _mm256_fmadd_pd(y1, h[1], h[2]));
-    let my = _mm256_fmadd_pd(x1, h[3], _mm256_fmadd_pd(y1, h[4], h[5]));
+    // `(a·x + b·y) + c`, unfused, as `transfer` evaluates it.
+    let unfused =
+        |a, b, c| _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(a, x1), _mm256_mul_pd(b, y1)), c);
+    let (mx, my) = if SCALAR_ORDER {
+        (unfused(h[0], h[1], h[2]), unfused(h[3], h[4], h[5]))
+    } else {
+        (
+            _mm256_fmadd_pd(x1, h[0], _mm256_fmadd_pd(y1, h[1], h[2])),
+            _mm256_fmadd_pd(x1, h[3], _mm256_fmadd_pd(y1, h[4], h[5])),
+        )
+    };
     // Unfused, as in `homogeneous_w`: the guard below must decide as it does
     // in the scalar code, which cannot assume FMA.
-    let w = _mm256_add_pd(
-        _mm256_add_pd(_mm256_mul_pd(h[6], x1), _mm256_mul_pd(h[7], y1)),
-        h[8],
-    );
+    let w = unfused(h[6], h[7], h[8]);
     let one = _mm256_set1_pd(1.0);
     let abs = _mm256_andnot_pd(_mm256_set1_pd(-0.0), w);
     let ok = _mm256_cmp_pd::<_CMP_GT_OQ>(abs, _mm256_set1_pd(DEGENERATE_EPS));
     let iw = _mm256_div_pd(one, _mm256_blendv_pd(one, w, ok));
-    let dx = _mm256_fmsub_pd(mx, iw, x2);
-    let dy = _mm256_fmsub_pd(my, iw, y2);
-    let dd = _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx));
+    let dd = if SCALAR_ORDER {
+        // Refinement used the scalar residual. Preserve its rounding at the cutoff.
+        let dx = _mm256_sub_pd(_mm256_mul_pd(mx, iw), x2);
+        let dy = _mm256_sub_pd(_mm256_mul_pd(my, iw), y2);
+        _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy))
+    } else {
+        let dx = _mm256_fmsub_pd(mx, iw, x2);
+        let dy = _mm256_fmsub_pd(my, iw, y2);
+        _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
+    };
     _mm256_blendv_pd(_mm256_set1_pd(f64::INFINITY), dd, ok)
+}
+
+/// AVX2 version of [`neon_collect_near`].
+///
+/// # Safety
+/// AVX2 and FMA are available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx2_collect_near(
+    h: &Coeffs,
+    pts: Soa<'_>,
+    inv: f64,
+    bound: f64,
+    out: &mut Vec<usize>,
+) -> usize {
+    use std::arch::x86_64::*;
+    let hv = super::avx2::broadcast(h);
+    let raw = pts.raw();
+    let scale = _mm256_set1_pd(inv);
+    let cutoff = _mm256_set1_pd(bound);
+    let mut i = 0;
+    while i + super::avx2::LANES <= pts.len() {
+        // SAFETY: AVX2 and FMA are available (caller), and four complete
+        // correspondences remain in all coordinate slices.
+        let points = unsafe { super::avx2::load(&raw, i) };
+        let scaled = _mm256_mul_pd(avx2_transfer::<true>(&hv, points), scale);
+        // Ordered: a NaN residual is never kept.
+        let keep = _mm256_cmp_pd::<_CMP_LE_OQ>(scaled, cutoff);
+        let mut bits = _mm256_movemask_pd(keep) as u32;
+        while bits != 0 {
+            out.push(i + bits.trailing_zeros() as usize);
+            bits &= bits - 1;
+        }
+        i += super::avx2::LANES;
+    }
+    i
 }
 
 /// AVX2 version of [`neon_score`].
@@ -332,7 +389,7 @@ unsafe fn avx2_score(
         unsafe {
             _mm256_storeu_pd(
                 buf.as_mut_ptr(),
-                avx2_transfer(&hv, super::avx2::load(p, i)),
+                avx2_transfer::<false>(&hv, super::avx2::load(p, i)),
             )
         };
         for (k, &r) in buf.iter().enumerate() {
@@ -477,9 +534,8 @@ mod tests {
         assert!(mask[130]);
     }
 
-    #[cfg(target_arch = "aarch64")]
     #[test]
-    fn neon_refinement_matches_scalar_at_each_cutoff() {
+    fn collect_near_matches_scalar_at_each_cutoff() {
         let mut matches = scene(11, 5);
         matches[3].x1.x = f64::NAN;
         matches[7].x2.y = f64::INFINITY;
@@ -506,7 +562,7 @@ mod tests {
                         .filter_map(|(i, &r)| (r <= cutoff).then_some(i))
                         .collect::<Vec<_>>();
                     chosen.clear();
-                    collect_near_neon(&model, points, inv, cutoff, &mut chosen);
+                    collect_near(&model, points, inv, cutoff, &mut chosen);
                     assert_eq!(chosen, expected, "inv = {inv}, cutoff = {cutoff}");
                 }
             }

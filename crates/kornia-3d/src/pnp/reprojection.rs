@@ -350,6 +350,7 @@ unsafe fn score_pinhole_avx2<const BOUNDED: bool>(
     let (fy, cy) = (dup(intr_y.y), dup(intr_y.z));
     let cutoff = if bound > f32::MAX { f32::MAX } else { bound };
     let (zero, one, bound_v) = (dup(0.0), dup(1.0), dup(cutoff));
+    let byte_one = _mm_set1_epi8(1);
     // Eight lanes of `v` starting at `i`; callers keep `i + 8 <= n`.
     let load = |v: &[f32], i: usize| {
         debug_assert!(i + LANES <= v.len());
@@ -357,8 +358,16 @@ unsafe fn score_pinhole_avx2<const BOUNDED: bool>(
         // only loads at `i` with `i + 8 <= n`; `loadu` needs no alignment.
         unsafe { _mm256_loadu_ps(v.as_ptr().add(i)) }
     };
-    let mut count = 0usize;
-    let mut i = 0usize;
+    // Sum of eight 32-bit lane counters.
+    let lane_sum = |v: __m256i| {
+        let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s));
+        _mm_cvtsi128_si32(s) as u32 as usize
+    };
+    let mut count = 0;
+    let mut lane_count = _mm256_setzero_si256();
+    let mut i = 0;
     while i + LANES <= n {
         let (x, y, z) = (load(&points.x, i), load(&points.y, i), load(&points.z, i));
         // glam's Mat3A × Vec3A: x_axis·x, then + y_axis·y, then + z_axis·z
@@ -403,18 +412,31 @@ unsafe fn score_pinhole_avx2<const BOUNDED: bool>(
         // also rejects infinity.
         let in_front = _mm256_cmp_ps::<_CMP_GT_OQ>(pz, zero);
         let within = _mm256_cmp_ps::<_CMP_LE_OQ>(sq, bound_v);
-        let keep = _mm256_and_ps(in_front, within);
-        let bits = _mm256_movemask_ps(keep) as u32;
-        for (k, slot) in mask[i..i + LANES].iter_mut().enumerate() {
-            *slot = (bits >> k) & 1 != 0;
-        }
-        count += bits.count_ones() as usize;
+        let keep = _mm256_castps_si256(_mm256_and_ps(in_front, within));
+        // Each true lane is all ones, so subtracting it increments its counter.
+        lane_count = _mm256_sub_epi32(lane_count, keep);
+        // Saturating packs keep 0 and -1, in lane order, as eight bytes.
+        let words = _mm_packs_epi32(
+            _mm256_castsi256_si128(keep),
+            _mm256_extracti128_si256::<1>(keep),
+        );
+        let bytes = _mm_and_si128(_mm_packs_epi16(words, _mm_setzero_si128()), byte_one);
+        // SAFETY: eight bool slots remain at `i`, `storel` needs no alignment,
+        // and each byte written is 0 or 1.
+        unsafe { _mm_storel_epi64(mask.as_mut_ptr().add(i).cast::<__m128i>(), bytes) };
         i += LANES;
-        if BOUNDED && i % CHECK_CHUNK == 0 && count + (n - i) <= incumbent {
-            return count;
+        if i % CHECK_CHUNK == 0 {
+            count += lane_sum(lane_count);
+            lane_count = _mm256_setzero_si256();
+            // Even accepting every remaining point cannot beat the raw bound.
+            if BOUNDED && count + (n - i) <= incumbent {
+                return count;
+            }
         }
     }
-    count + score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, i)
+    count
+        + lane_sum(lane_count)
+        + score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, i)
 }
 
 #[cfg(test)]
