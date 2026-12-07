@@ -407,3 +407,60 @@ fn closed_form_keeps_points_on_bounds() {
     let out = scan.deskew_constant_velocity(SE3F64::IDENTITY, 1.0, 0.0, 1.0..=4.0);
     assert_eq!(out.len(), 2);
 }
+
+/// The fused pass equals deskew then `first_per_voxel`: many chunks, voxels
+/// repeating across chunks, small and large rotations, crops, NaN points.
+#[test]
+fn deskew_first_per_voxel_matches_the_two_passes() {
+    use crate::voxel::first_per_voxel;
+    let mut s = 3u64;
+    let mut rnd = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 11) as f64 / (1u64 << 53) as f64
+    };
+    for (len, extent) in [(1, 5.0), (5000, 3.0), (20000, 40.0)] {
+        let mut pts: Vec<[f64; 3]> = (0..len)
+            .map(|_| {
+                [
+                    rnd() * extent - extent / 2.0,
+                    rnd() * extent - extent / 2.0,
+                    rnd() * 2.0,
+                ]
+            })
+            .collect();
+        // Runs of one voxel, a NaN, and a repeat of an early point in a later chunk.
+        for i in (1..len).step_by(4) {
+            pts[i] = pts[i - 1];
+        }
+        pts[len / 2] = [f64::NAN, 0.0, 0.0];
+        if len > 4096 {
+            pts[len - 1] = pts[0];
+        }
+        let times: Vec<f64> = (0..len).map(|i| i as f64 / len as f64).collect();
+        let scan = Scan::new(pts, times, None).unwrap();
+        for (w, range) in [
+            (1e-9, 0.0..=100.0),
+            (0.3, 0.5..=10.0),
+            (2.0, 0.0..=f64::INFINITY),
+            (0.3, 5.0..=1.0),
+            (0.3, f64::NAN..=10.0),
+        ] {
+            let delta = SE3F64::exp(v([0.4, -0.1, 0.05]), v([0.01, -0.02, w]));
+            for voxel in [0.25, 1.0] {
+                let frame = scan.deskew_constant_velocity(delta, 1.0, 1.0, range.clone());
+                assert_eq!(
+                    scan.deskew_first_per_voxel(delta, 1.0, 1.0, range.clone(), voxel)
+                        .unwrap(),
+                    first_per_voxel(frame.points(), voxel).unwrap(),
+                    "{len} {w} {range:?} {voxel}"
+                );
+            }
+        }
+    }
+    let scan = Scan::new(vec![[1.0, 0.0, 0.0]], vec![0.0], None).unwrap();
+    assert!(scan
+        .deskew_first_per_voxel(SE3F64::IDENTITY, 1.0, 0.0, 0.0..=1.0, 0.0)
+        .is_err());
+}

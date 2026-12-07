@@ -121,12 +121,17 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
         let t0 = Instant::now();
         let (mut t1, mut down, mut source) = (t0, Vec::new(), Vec::new());
         let mut prepare = || -> Res<()> {
-            // Deskew to the sweep end with the last frame's motion, range-crop.
+            // Deskew to the sweep end with the last frame's motion, range-crop,
+            // and keep the first point per half voxel, in one pass.
             let (ta, tb) = scan.time_span().unwrap_or((0.0, 1.0));
-            let frame =
-                scan.deskew_constant_velocity(last_delta, tb - ta, tb, a.min_range..=a.max_range);
+            down = scan.deskew_first_per_voxel(
+                last_delta,
+                tb - ta,
+                tb,
+                a.min_range..=a.max_range,
+                a.voxel * 0.5,
+            )?;
             t1 = Instant::now();
-            down = first_per_voxel(frame.points(), a.voxel * 0.5)?;
             source = first_per_voxel(&down, a.voxel * 1.5)?;
             Ok(())
         };

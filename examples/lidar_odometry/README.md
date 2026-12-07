@@ -1,8 +1,10 @@
 # lidar_odometry
 
 KISS-ICP-style LiDAR odometry built from kornia-3d primitives: constant-velocity
-deskew (`lidar::Scan`), `voxel::first_per_voxel`, `voxel::VoxelPointMap` and
-`registration::align_to_map` with `AdaptiveThreshold`. Each stage is timed.
+deskew fused with the half-voxel downsample (`lidar::Scan::deskew_first_per_voxel`),
+`voxel::first_per_voxel`, `voxel::VoxelPointMap` and `registration::align_to_map`
+with `AdaptiveThreshold`. Each stage is timed; the deskew stage includes the
+half-voxel downsample, and voxelize is the coarser second pass.
 
 ## Data
 

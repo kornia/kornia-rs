@@ -563,6 +563,78 @@ pub fn first_per_voxel(points: &[[f64; 3]], voxel_size: f64) -> Result<Vec<[f64;
         .collect())
 }
 
+/// [`first_per_voxel`]'s table (same probing, same slot order; kept apart
+/// so its hot loop stays as is) over `(voxel key, index)` pairs in input
+/// order, for an input of `len` points: the first index of each key, in slot
+/// order. A pair whose key came earlier changes nothing, so any subsequence
+/// keeping each key's first pair gives the same result.
+pub(crate) fn first_slots(
+    len: usize,
+    keyed: impl IntoIterator<Item = (u64, usize)>,
+) -> impl Iterator<Item = usize> {
+    let slots = (2 * len).next_power_of_two().max(2);
+    let log2 = slots.trailing_zeros();
+    let mask = slots - 1;
+    let mut keys = vec![tc::EMPTY_KEY; slots];
+    let mut first = vec![0usize; slots];
+    for (key, n) in keyed {
+        let mut i = tc::hash_slot(key, log2);
+        while keys[i] != key {
+            if keys[i] == tc::EMPTY_KEY {
+                keys[i] = key;
+                first[i] = n;
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    keys.into_iter()
+        .zip(first)
+        .filter(|(k, _)| *k != tc::EMPTY_KEY)
+        .map(|(_, n)| n)
+}
+
+/// [`first_slots`] for few pairs against the table: only the taken slots
+/// are stored (slot -> key, probing replayed) and the result is sorted by
+/// slot. Same output.
+pub(crate) fn first_slots_sparse(len: usize, keyed: &[(u64, usize)]) -> Vec<usize> {
+    let slots = (2 * len).next_power_of_two().max(2);
+    let log2 = slots.trailing_zeros();
+    let mask = slots - 1;
+    // The taken slots, open-addressed by slot.
+    let cap = (2 * keyed.len()).next_power_of_two().max(2);
+    let (clog2, cmask) = (cap.trailing_zeros(), cap - 1);
+    let mut taken = vec![(usize::MAX, 0u64); cap];
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(keyed.len());
+    for &(key, n) in keyed {
+        let mut i = tc::hash_slot(key, log2);
+        loop {
+            let mut e = tc::hash_slot(i as u64, clog2);
+            while taken[e].0 != usize::MAX && taken[e].0 != i {
+                e = (e + 1) & cmask;
+            }
+            if taken[e].0 == usize::MAX {
+                taken[e] = (i, key);
+                out.push((i, n));
+                break;
+            }
+            if taken[e].1 == key {
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    out.sort_unstable_by_key(|&(i, _)| i);
+    out.into_iter().map(|(_, n)| n).collect()
+}
+
+/// [`first_per_voxel`]'s packed voxel key of `p`, `None` outside the key
+/// range.
+#[inline(always)]
+pub(crate) fn voxel_key(layout: &VoxelLayout, p: &[f64; 3]) -> Option<u64> {
+    hash_voxel(layout, p).map(tc::pack_block_key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,6 +974,34 @@ mod tests {
         map.remove_far(&[0.0; 3], f64::NAN);
         map.remove_far(&[f64::NAN, 0.0, 0.0], 1.0);
         assert_eq!(map.num_voxels(), 2);
+    }
+
+    /// The sparse table replay equals the dense table: repeated keys, probe
+    /// chains, and keys homed at the last slot (wraparound).
+    #[test]
+    fn first_slots_sparse_matches_the_dense_table() {
+        let mut rnd = rng(11);
+        for (len, distinct) in [(1usize, 1usize), (64, 20), (4096, 300), (100_000, 5000)] {
+            let slots = (2 * len).next_power_of_two();
+            let log2 = slots.trailing_zeros();
+            let mut keys: Vec<u64> = (0..distinct)
+                .map(|_| tc::pack_block_key([(rnd() * 1e4) as i32, (rnd() * 1e4) as i32, 0]))
+                .collect();
+            let end: Vec<u64> = (0..200_000)
+                .map(|x| tc::pack_block_key([x, 7, 7]))
+                .filter(|&k| tc::hash_slot(k, log2) == slots - 1)
+                .take(2)
+                .collect();
+            keys.extend(end);
+            let keyed: Vec<(u64, usize)> = (0..3 * keys.len())
+                .map(|j| (keys[(rnd() * keys.len() as f64) as usize], j))
+                .collect();
+            assert_eq!(
+                first_slots_sparse(len, &keyed),
+                first_slots(len, keyed.iter().copied()).collect::<Vec<_>>(),
+                "{len}"
+            );
+        }
     }
 
     #[test]
