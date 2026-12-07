@@ -507,12 +507,12 @@ fn window_sums(
         let inside = x0 >= 0 && y0 >= 0 && x0 + span as i64 <= w && y0 + span as i64 <= h;
         // Karto's coarse window: 16 candidates two cells apart, read as one
         // 32-byte row so the even cells load as a vector.
-        let wide = step == 2 && side == 16 && x0 >= 0 && x0 + 32 <= w && inside;
+        let wide = inside && step == 2 && side == 16 && x0 + 32 <= w;
         if wide {
             let (acc, _) = sums.as_chunks_mut::<16>();
             for (r, acc) in acc.iter_mut().enumerate() {
                 let at = (y0 as usize + r * 2) * w as usize + x0 as usize;
-                let row: &[u8; 32] = grid.cells[at..at + 32].try_into().expect("32 bytes");
+                let row = &grid.cells[at..at + 32];
                 for c in 0..16 {
                     acc[c] += row[2 * c] as u32;
                 }
