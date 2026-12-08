@@ -90,6 +90,7 @@ def test_pose_graph_optimize_contiguous_still_works():
     np.testing.assert_allclose(t_out, t)
 
 
+
 def test_find_homography_and_essential_reject_misaligned_points():
     buf = np.zeros(20 * 2 * 8 + 1, np.uint8)
     pts = np.frombuffer(buf.data, dtype=np.float64, count=40, offset=1).reshape(20, 2)
