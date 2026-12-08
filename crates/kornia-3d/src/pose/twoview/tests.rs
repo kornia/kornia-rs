@@ -3342,27 +3342,52 @@ fn assert_epilogue_matches_reference(
     }
 }
 
+/// One two-view problem of [`scorer_epilogues_match_reference`]: its kernels
+/// and references, candidate coefficients, preset squared threshold, the
+/// thresholds swept per match, and the matches.
+struct EpilogueProblem<'a> {
+    name: &'a str,
+    kernels: ((FullScore, FullScore), (BoundedScore, BoundedScore)),
+    candidates: &'a [Coeffs],
+    preset: f64,
+    sweep: &'a [Vec<f64>],
+    matches: (&'a [Vec2F64], &'a [Vec2F64]),
+}
+
 /// The two-view scorers' branch-free epilogues return their references'
 /// masks, counts and residual-sum bits, and their bounded variants stop at
 /// the same chunks, for F7, E (pixel) and H: on 30 candidates of minimal fits
 /// at the preset threshold and at fixed ones (zero, infinite, NaN included),
-/// and on two candidates at each match's own residual and just below it
-/// (for H both its scalar and its SIMD-lane residual). 403 matches leave a
-/// scalar tail.
+/// and on one candidate at each match's own residual and just below it (for
+/// H both its scalar and its SIMD-lane residual). The cases run on the first
+/// 400 to 403 matches, so the scalar tail takes every length below the lane
+/// width, and on the first 1 to 8, where the tail's residuals make up most of
+/// the sum, so its summation order shows in the sum's bits. Both in input
+/// order (outliers last) and in a visit order that interleaves inliers and
+/// outliers, so the tail sums inliers at ordinary thresholds. The residual
+/// sweep covers every match on all 403 and the last four matches of each
+/// shorter prefix.
 #[test]
 fn scorer_epilogues_match_reference() -> Result<(), TwoViewError> {
+    use crate::ransac::engine::VisitOrder;
     const N: usize = 403;
     let (x1, x2) = two_view_with_outliers(N / 2, N - N / 2, 0.3, 21);
     let (.., k) = synthetic_two_view(0, 0.0, 0);
     let (h1, h2) = homography_with_outliers(N / 2, N - N / 2, 0.5, 22);
-    let soa_of = |a: &[Vec2F64], b: &[Vec2F64]| {
-        let ((ax, ay), (bx, by)) = (split_xy(a), split_xy(b));
-        [ax, ay, bx, by]
+    let input: Vec<usize> = (0..N).collect();
+    let visit = VisitOrder::new(N, 0).permutation().to_vec();
+    // The matches `order` as SoA columns.
+    let columns = |a: &[Vec2F64], b: &[Vec2F64], order: &[usize]| {
+        let at = |pts: &[Vec2F64], coord: fn(&Vec2F64) -> f64| {
+            order.iter().map(|&i| coord(&pts[i])).collect::<Vec<f64>>()
+        };
+        [
+            at(a, |p| p.x),
+            at(a, |p| p.y),
+            at(b, |p| p.x),
+            at(b, |p| p.y),
+        ]
     };
-    let [x1x, x1y, x2x, x2y] = soa_of(&x1, &x2);
-    let pts = Soa::new(&x1x, &x1y, &x2x, &x2y);
-    let [h1x, h1y, h2x, h2y] = soa_of(&h1, &h2);
-    let h_pts = Soa::new(&h1x, &h1y, &h2x, &h2y);
     let sampson_kernels: ((FullScore, FullScore), (BoundedScore, BoundedScore)) = (
         (sampson::score_inclusive, sampson::score_inclusive_reference),
         (
@@ -3397,48 +3422,88 @@ fn scorer_epilogues_match_reference() -> Result<(), TwoViewError> {
         .iter()
         .map(coeffs)
         .collect();
-    for (name, all, thresh_sq) in [("F7", &f7_coeffs, 1.0), ("E", &e_coeffs, 1.0)] {
-        for c in all {
-            for t in std::iter::once(thresh_sq).chain(fixed) {
-                let (full, bounded) = sampson_kernels;
-                assert_epilogue_matches_reference(name, full, bounded, c, pts, t);
-            }
-        }
-        for c in all.iter().take(2) {
-            for i in 0..N {
-                let r = sampson::sampson(c, x1[i], x2[i]);
-                for t in [r, r.next_down()] {
-                    let (full, bounded) = sampson_kernels;
-                    assert_epilogue_matches_reference(name, full, bounded, c, pts, t);
-                }
-            }
-        }
-    }
-    for c in &h_coeffs {
-        for t in std::iter::once(4.0).chain(fixed) {
-            let (full, bounded) = transfer_kernels;
-            assert_epilogue_matches_reference("H", full, bounded, c, h_pts, t);
-        }
-    }
-    for c in h_coeffs.iter().take(2) {
-        for i in 0..N {
-            // The match alone in a NaN-padded lane group: its SIMD residual.
+    // Each match's own residual and the float below it, for the first
+    // candidate; for H both the scalar residual and the SIMD-lane one (the
+    // match alone in a NaN-padded lane group).
+    let own = |r: f64| vec![r, r.next_down()];
+    let f7_sweep: Vec<Vec<f64>> = (0..N)
+        .map(|i| own(sampson::sampson(&f7_coeffs[0], x1[i], x2[i])))
+        .collect();
+    let e_sweep: Vec<Vec<f64>> = (0..N)
+        .map(|i| own(sampson::sampson(&e_coeffs[0], x1[i], x2[i])))
+        .collect();
+    let h_sweep: Vec<Vec<f64>> = (0..N)
+        .map(|i| {
+            let c = &h_coeffs[0];
             let mut padded = [[f64::NAN; 4]; 4];
             for (lane, v) in padded.iter_mut().zip([h1[i].x, h1[i].y, h2[i].x, h2[i].y]) {
                 lane[0] = v;
             }
             let [ax, ay, bx, by] = &padded;
-            let lane = transfer::score_inclusive_reference(
+            let (_, lane) = transfer::score_inclusive_reference(
                 c,
                 Soa::new(ax, ay, bx, by),
                 f64::INFINITY,
                 &mut [false; 4],
             );
-            let scalar = transfer::transfer(c, h1[i], h2[i]);
-            for r in [scalar, lane.1] {
-                for t in [r, r.next_down()] {
-                    let (full, bounded) = transfer_kernels;
-                    assert_epilogue_matches_reference("H", full, bounded, c, h_pts, t);
+            let mut thresholds = own(transfer::transfer(c, h1[i], h2[i]));
+            thresholds.extend(own(lane));
+            thresholds
+        })
+        .collect();
+
+    let problems = [
+        EpilogueProblem {
+            name: "F7",
+            kernels: sampson_kernels,
+            candidates: &f7_coeffs,
+            preset: 1.0,
+            sweep: &f7_sweep,
+            matches: (&x1, &x2),
+        },
+        EpilogueProblem {
+            name: "E",
+            kernels: sampson_kernels,
+            candidates: &e_coeffs,
+            preset: 1.0,
+            sweep: &e_sweep,
+            matches: (&x1, &x2),
+        },
+        EpilogueProblem {
+            name: "H",
+            kernels: transfer_kernels,
+            candidates: &h_coeffs,
+            preset: 4.0,
+            sweep: &h_sweep,
+            matches: (&h1, &h2),
+        },
+    ];
+    for problem in problems {
+        let EpilogueProblem {
+            name,
+            kernels: (full, bounded),
+            candidates: all,
+            preset,
+            sweep,
+            matches: (a, b),
+        } = problem;
+        for (order_name, order) in [("input order", &input), ("visit order", &visit)] {
+            let [ax, ay, bx, by] = columns(a, b, order);
+            for n in (1..=8).chain(N - 3..=N) {
+                let pts = Soa::new(&ax[..n], &ay[..n], &bx[..n], &by[..n]);
+                let tag = format!("{name}, {order_name}, {n} matches");
+                for c in all {
+                    for t in std::iter::once(preset).chain(fixed) {
+                        assert_epilogue_matches_reference(&tag, full, bounded, c, pts, t);
+                    }
+                }
+                let swept = if n == N {
+                    &order[..]
+                } else {
+                    &order[n.saturating_sub(4)..n]
+                };
+                for &t in swept.iter().flat_map(|&i| &sweep[i]) {
+                    assert_epilogue_matches_reference(&tag, full, bounded, &all[0], pts, t);
                 }
             }
         }

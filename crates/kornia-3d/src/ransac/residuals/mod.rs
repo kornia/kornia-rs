@@ -409,9 +409,11 @@ mod avx2 {
 }
 
 /// `r` where `keep`, `+0.0` otherwise, without a branch: the scorers add it
-/// to their residual sum. An inlier residual is `+0.0` or positive, never
-/// `-0.0`, NaN or infinite, and every sum starts at `+0.0`, so a sum is never
-/// `-0.0` and adding `+0.0` for an outlier leaves its bits unchanged.
+/// to their residual sum. Under round-to-nearest a sum is `-0.0` only when
+/// both addends are, so a sum that starts at `+0.0` is never `-0.0`, whatever
+/// the signs of the residuals. Inlier residuals are finite and non-negative,
+/// so the sum is never NaN either (at worst it overflows to `+∞`), and adding
+/// `+0.0` to it for an outlier leaves its bits unchanged.
 #[inline(always)]
 fn kept_residual(r: f64, keep: bool) -> f64 {
     f64::from_bits(r.to_bits() & u64::from(keep).wrapping_neg())
