@@ -127,6 +127,15 @@ pub(crate) trait Problem {
 pub(crate) trait PointResidual: Problem {
     /// Residual of observation `index` under `model`.
     fn residual(&self, model: &Self::Model, index: usize) -> f64;
+
+    /// [`Self::residual`] of `model` as a function of the index, with the
+    /// per-model preparation (coefficient layout, lifting) done once. A walk
+    /// over many points of one candidate calls this once. Each value equals
+    /// [`Self::residual`]'s bit for bit.
+    #[inline]
+    fn residual_fn<'a>(&'a self, model: &'a Self::Model) -> impl Fn(usize) -> f64 + 'a {
+        move |index| self.residual(model, index)
+    }
 }
 
 /// Draws minimal samples.

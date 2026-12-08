@@ -3742,10 +3742,12 @@ mod tests {
 
     /// With half of the observations invalid, the Chum-Matas verifier with the
     /// corrected stop still recovers the pose, and [`PnpTermination`] computes
-    /// that stop over the `num_valid` sampleable observations and their
-    /// support, not over all `n`.
+    /// that stop from the all-inlier probability of samples drawn from the
+    /// `num_valid` sampleable observations, and from the walk's inlier ratio
+    /// over all `n` (the walk counts invalid observations as outliers).
     #[test]
-    fn pnp_corrected_termination_uses_the_valid_population() -> Result<(), PnPRansacError> {
+    fn pnp_corrected_termination_uses_valid_sampling_and_full_walk_population(
+    ) -> Result<(), PnPRansacError> {
         let (r_gt, t_gt) = pose_gt();
         let (mut world, mut image) = noisy_scene_with_outliers(2);
         let num_valid = world.len();
@@ -3797,14 +3799,16 @@ mod tests {
         .with_sprt_correction(eta0_log);
         termination.on_valid_best(valid_support, valid_support, 10);
         termination.observe_sprt(&history, 10);
-        let stop_over = |population: usize| {
-            let log_p_good =
-                log_all_inlier_prob(valid_support, population, AP3P_SAMPLE_SIZE).unwrap();
-            let epsilon = valid_support as f64 / population as f64;
+        let stop_over = |sampled: usize, walked: usize| {
+            let log_p_good = log_all_inlier_prob(valid_support, sampled, AP3P_SAMPLE_SIZE).unwrap();
+            let epsilon = valid_support as f64 / walked as f64;
             corrected_stop(&history, log_p_good, epsilon, eta0_log).unwrap()
         };
-        assert_eq!(termination.sprt_stop(), stop_over(num_valid));
-        assert_ne!(stop_over(num_valid), stop_over(n));
+        let expected = stop_over(num_valid, n);
+        assert_eq!(termination.sprt_stop(), expected);
+        // Either population on its own gives another stop.
+        assert_ne!(expected, stop_over(num_valid, num_valid));
+        assert_ne!(expected, stop_over(n, n));
         Ok(())
     }
 }

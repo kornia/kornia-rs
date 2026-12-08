@@ -156,6 +156,7 @@ pub(crate) fn walk<P: PointResidual>(
     points: &mut u64,
 ) -> WalkOutcome {
     let n = order.len();
+    let residual_of = problem.residual_fn(model);
     let residuals = &mut ws.residuals[..n];
     let (inlier_step, outlier_step, ln_a) = steps.unwrap_or((0.0, 0.0, f64::INFINITY));
     let split = start.min(n);
@@ -163,7 +164,7 @@ pub(crate) fn walk<P: PointResidual>(
     let mut llr = 0.0;
     let mut inliers = 0usize;
     for (k, &index) in visits.enumerate() {
-        let residual = problem.residual(model, index);
+        let residual = residual_of(index);
         *points += 1;
         residuals[index] = residual;
         if residual.is_finite() && residual <= threshold {

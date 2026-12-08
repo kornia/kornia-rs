@@ -2877,6 +2877,13 @@ where
             if supports.len() == models {
                 break;
             }
+            let residual_of = problem.residual_fn(model);
+            for i in 0..n {
+                assert_eq!(
+                    residual_of(i).to_bits(),
+                    problem.residual(model, i).to_bits()
+                );
+            }
             let by_residual = (0..n)
                 .filter(|&i| problem.residual(model, i) <= thresh_sq)
                 .count();

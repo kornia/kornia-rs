@@ -182,6 +182,16 @@ fn finite_or_infinity(residual: f64) -> f64 {
     }
 }
 
+/// The Sampson distance of the model with row-major coefficients `m` at each
+/// index of `points`, non-finite as `+∞`.
+#[inline]
+fn sampson_of<'a>(m: Coeffs, points: &'a PointPairs<'a>) -> impl Fn(usize) -> f64 + 'a {
+    move |index| {
+        let (x1, x2) = (points.x1[index], points.x2[index]);
+        finite_or_infinity(sampson::sampson(&m, x1, x2))
+    }
+}
+
 /// Run a two-view preset and apply the minimum-support gate.
 ///
 /// Raw candidates pass the verifier `KORNIA_RANSAC_DRAFT` selects (none when
@@ -674,8 +684,12 @@ impl<const SAMPLE_SIZE: usize> PointResidual for FundamentalProblem<'_, SAMPLE_S
     /// The Sampson distance [`SampsonScorer`] compares with `thresh_sq`.
     #[inline]
     fn residual(&self, f: &Mat3F64, index: usize) -> f64 {
-        let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
-        finite_or_infinity(sampson::sampson(&coeffs(f), x1, x2))
+        self.residual_fn(f)(index)
+    }
+
+    #[inline]
+    fn residual_fn<'a>(&'a self, f: &'a Mat3F64) -> impl Fn(usize) -> f64 + 'a {
+        sampson_of(coeffs(f), &self.points)
     }
 }
 
@@ -1256,9 +1270,13 @@ impl<Sp: EssentialSpace> PointResidual for EssentialProblem<'_, Sp> {
     /// [`EssentialSampsonScorer`] compares with `thresh_sq`.
     #[inline]
     fn residual(&self, e: &Mat3F64, index: usize) -> f64 {
-        let m = coeffs(&self.space.to_scoring_matrix(e));
-        let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
-        finite_or_infinity(sampson::sampson(&m, x1, x2))
+        self.residual_fn(e)(index)
+    }
+
+    /// Lifts `e` to its scoring matrix once.
+    #[inline]
+    fn residual_fn<'a>(&'a self, e: &'a Mat3F64) -> impl Fn(usize) -> f64 + 'a {
+        sampson_of(coeffs(&self.space.to_scoring_matrix(e)), &self.points)
     }
 }
 
@@ -1614,8 +1632,16 @@ impl PointResidual for HomographyProblem<'_> {
     /// The transfer error [`TransferScorer`] compares with `thresh_sq`.
     #[inline]
     fn residual(&self, h: &Mat3F64, index: usize) -> f64 {
-        let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
-        finite_or_infinity(transfer::transfer(&coeffs(h), x1, x2))
+        self.residual_fn(h)(index)
+    }
+
+    #[inline]
+    fn residual_fn<'a>(&'a self, h: &'a Mat3F64) -> impl Fn(usize) -> f64 + 'a {
+        let c = coeffs(h);
+        move |index| {
+            let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
+            finite_or_infinity(transfer::transfer(&c, x1, x2))
+        }
     }
 }
 

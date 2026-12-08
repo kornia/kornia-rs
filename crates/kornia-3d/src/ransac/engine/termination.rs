@@ -97,6 +97,11 @@ pub(crate) struct AdaptiveCap {
     max_draws: usize,
     cap: usize,
     population: usize,
+    /// Points an SPRT walk visits: `population`, or every observation when
+    /// sampling is filtered ([`Self::on_new_best_filtered`]). The walk's
+    /// inlier ratio, which sets the tests' false-rejection probability, is
+    /// over these.
+    walk_population: usize,
     sample_size: usize,
     confidence: f64,
     stagnation: Option<usize>,
@@ -133,6 +138,7 @@ impl AdaptiveCap {
             max_draws,
             cap: max_draws,
             population,
+            walk_population: population,
             sample_size,
             confidence,
             stagnation: None,
@@ -196,6 +202,7 @@ impl AdaptiveCap {
     ) {
         self.last_improvement = draws;
         self.last_support = valid_support;
+        self.walk_population = total_population;
         if !is_valid_confidence(self.confidence) {
             return;
         }
@@ -278,10 +285,13 @@ impl Termination for AdaptiveCap {
             return;
         }
         self.seen = Some(key);
+        // Samples come from the `population` sampleable observations, while
+        // a walk visits all `walk_population` and counts the others as
+        // outliers.
         self.sprt_stop =
             match log_all_inlier_prob(self.last_support, self.population, self.sample_size) {
                 Some(log_p_good) => {
-                    let epsilon = self.last_support as f64 / self.population as f64;
+                    let epsilon = self.last_support as f64 / self.walk_population as f64;
                     corrected_stop(history, log_p_good, epsilon, log_eta0).unwrap_or(0)
                 }
                 None => 0,
