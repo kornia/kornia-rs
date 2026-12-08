@@ -302,6 +302,28 @@ mod neon {
     pub(super) fn broadcast(c: &super::Coeffs) -> [float64x2_t; 9] {
         c.map(|v| vdupq_n_f64(v))
     }
+
+    /// The scorers' epilogue for two lanes, without a branch: returns the
+    /// inlier flags `keep` (all ones for an inlier) of residuals `r`, adds
+    /// the inliers to `count` and their residuals to `sum` in lane order,
+    /// `+0.0` for the others (see [`super::kept_residual`]).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) fn epilogue(
+        r: float64x2_t,
+        keep: uint64x2_t,
+        count: &mut usize,
+        sum: &mut f64,
+    ) -> [bool; LANES] {
+        let kept = vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(r), keep));
+        *count += vaddvq_u64(vshrq_n_u64::<63>(keep)) as usize;
+        *sum += vgetq_lane_f64::<0>(kept);
+        *sum += vgetq_lane_f64::<1>(kept);
+        [
+            vgetq_lane_u64::<0>(keep) != 0,
+            vgetq_lane_u64::<1>(keep) != 0,
+        ]
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -339,6 +361,44 @@ mod avx2 {
         c.map(|v| _mm256_set1_pd(v))
     }
 
+    /// The inlier flags of the lanes set in a four-lane `movemask`.
+    const LANE_FLAGS: [[bool; LANES]; 16] = {
+        let mut table = [[false; LANES]; 16];
+        let mut bits = 0;
+        while bits < 16 {
+            let mut lane = 0;
+            while lane < LANES {
+                table[bits][lane] = (bits >> lane) & 1 == 1;
+                lane += 1;
+            }
+            bits += 1;
+        }
+        table
+    };
+
+    /// The scorers' epilogue for four lanes, without a branch: returns the
+    /// inlier flags `keep` (all ones for an inlier) of residuals `r`, adds
+    /// the inliers to `count` and their residuals to `sum` in lane order,
+    /// `+0.0` for the others (see [`super::kept_residual`]).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn epilogue(
+        r: __m256d,
+        keep: __m256d,
+        count: &mut usize,
+        sum: &mut f64,
+    ) -> [bool; LANES] {
+        let lanes = (_mm256_movemask_pd(keep) & 0xf) as usize;
+        *count += super::MASK_POPCOUNT[lanes] as usize;
+        let mut kept = [0.0f64; LANES];
+        // SAFETY: `kept` holds four lanes; `storeu` needs no alignment.
+        unsafe { _mm256_storeu_pd(kept.as_mut_ptr(), _mm256_and_pd(r, keep)) };
+        for r in kept {
+            *sum += r;
+        }
+        LANE_FLAGS[lanes]
+    }
+
     /// Sum of four 64-bit lane counters.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
@@ -346,6 +406,15 @@ mod avx2 {
         let pair = _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
         (_mm_cvtsi128_si64(pair) + _mm_extract_epi64::<1>(pair)) as usize
     }
+}
+
+/// `r` where `keep`, `+0.0` otherwise, without a branch: the scorers add it
+/// to their residual sum. An inlier residual is `+0.0` or positive, never
+/// `-0.0`, NaN or infinite, and every sum starts at `+0.0`, so a sum is never
+/// `-0.0` and adding `+0.0` for an outlier leaves its bits unchanged.
+#[inline(always)]
+fn kept_residual(r: f64, keep: bool) -> f64 {
+    f64::from_bits(r.to_bits() & u64::from(keep).wrapping_neg())
 }
 
 /// Inclusive inlier test with the "non-finite is never an inlier" rule:

@@ -4120,6 +4120,117 @@ mod tests {
         }
     }
 
+    /// The PnP scorer's SIMD epilogue (already branch-free) against the scalar
+    /// per-point route at `problem.threshold_sq`: the exhaustive mask and
+    /// count, and the bounded score against incumbents below, at and above
+    /// the support (`Some` exactly when the support beats the incumbent,
+    /// with the exhaustive mask).
+    fn assert_pnp_epilogue_matches_reference(
+        name: &str,
+        arrays: &PnpProblem<'_>,
+        per_point: &PnpProblem<'_>,
+        pose: &PnPResult,
+    ) {
+        let n = arrays.world.len();
+        let mut scorer = ReprojectionScorer::new(arrays.threshold_sq);
+        let mut ws = Workspace::new(vec![false; n]);
+        let mut reference = Workspace::new(vec![true; n]);
+        let got = scorer.score_full(arrays, pose, &mut ws).support;
+        let want = scorer.score_full(per_point, pose, &mut reference).support;
+        let at = format!("{name} at {}", arrays.threshold_sq);
+        assert_eq!((got, &ws.mask), (want, &reference.mask), "{at}");
+        for incumbent in [0, want.saturating_sub(1), want, want + 1, n / 2] {
+            let bound = Score {
+                objective: InlierCount(incumbent),
+                support: incumbent,
+            };
+            ws.mask.iter_mut().for_each(|m| *m = !*m);
+            let got = scorer.score_raw(arrays, pose, Some(&bound), &mut ws);
+            let expected = (want > incumbent).then_some(want);
+            assert_eq!(
+                got.map(|s| s.support),
+                expected,
+                "{at}, incumbent {incumbent}"
+            );
+            if got.is_some() {
+                assert_eq!(ws.mask, reference.mask, "{at}, incumbent {incumbent}");
+            }
+        }
+    }
+
+    /// For AP3P and EPnP, on 30 candidates of minimal fits each at 4.1 (not
+    /// an `f32`) and at fixed thresholds, and on two candidates at each
+    /// correspondence's own squared error and just below it: the SIMD
+    /// scorer, exhaustive and bounded, decides as the scalar per-point route.
+    /// 301 correspondences leave a scalar tail.
+    #[test]
+    fn scorer_epilogues_match_reference() {
+        const N: usize = 301;
+        let (r_gt, t_gt) = pose_gt();
+        let mut lcg = 0xFACE_u64;
+        let mut next = || {
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (lcg >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let world: Vec<Vec3AF32> = (0..N)
+            .map(|_| Vec3AF32::new(next() - 0.5, next() - 0.5, 0.3 * next() - 0.15))
+            .collect();
+        let mut image = project_exact(&world, &r_gt, &t_gt);
+        for (i, uv) in image.iter_mut().enumerate() {
+            if i % 2 == 0 {
+                *uv = Vec2F32::new(1280.0 * next(), 960.0 * next());
+            } else {
+                *uv += Vec2F32::new(2.0 * (next() - 0.5), 2.0 * (next() - 0.5));
+            }
+        }
+        let k = k_default();
+        for base in [PnPMethod::AP3PDefault, PnPMethod::EPnPDefault] {
+            let mut arrays = pnp_problem(&world, &image, &k, &base);
+            let mut per_point = pnp_problem(&world, &image, &k, &base);
+            per_point.pinhole = None;
+            let mut rng = StdRng::seed_from_u64(13);
+            let mut sample = vec![0; arrays.sample_size()];
+            let mut models = Vec::new();
+            for draw in 0.. {
+                if models.len() >= 30 {
+                    break;
+                }
+                if draw % 2 == 0 {
+                    crate::ransac::sample_distinct_indices(&mut rng, N / 2, &mut sample);
+                    sample.iter_mut().for_each(|idx| *idx = 2 * *idx + 1);
+                } else {
+                    crate::ransac::sample_distinct_indices(&mut rng, N, &mut sample);
+                }
+                if !arrays.check_sample(&sample) {
+                    continue;
+                }
+                arrays.fit_minimal(&sample);
+                models.extend(arrays.candidates().iter().cloned());
+            }
+            models.truncate(30);
+            let mut cases = Vec::new();
+            for pose in &models {
+                for thresh_sq in [4.1, 0.0, 1.0, 1e4, f64::INFINITY] {
+                    cases.push((thresh_sq, pose));
+                }
+            }
+            for pose in &models[..2] {
+                for e in (0..N).filter_map(|i| per_point.squared_error(pose, i)) {
+                    cases.push((f64::from(e), pose));
+                    cases.push((f64::from(e).next_down(), pose));
+                }
+            }
+            let name = format!("{base:?}");
+            for (thresh_sq, pose) in cases {
+                arrays.threshold_sq = thresh_sq;
+                per_point.threshold_sq = thresh_sq;
+                assert_pnp_epilogue_matches_reference(&name, &arrays, &per_point, pose);
+            }
+        }
+    }
+
     /// Times the SPRT cost constants of AP3P and EPnP on 1000 correspondences,
     /// 40 % inliers. Run with `--ignored --nocapture` in release mode.
     #[test]

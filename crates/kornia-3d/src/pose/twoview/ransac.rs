@@ -1138,7 +1138,7 @@ impl EssentialSpace for PixelSpace {
 pub(super) struct EssentialProblem<'a, Sp> {
     points: PointPairs<'a>,
     space: Sp,
-    thresh_sq: f64,
+    pub(super) thresh_sq: f64,
     /// Up to ten candidate Es of the last minimal sample (reused across draws).
     candidates: Vec<Mat3F64>,
 }

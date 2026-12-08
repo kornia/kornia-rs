@@ -4,7 +4,7 @@ use crate::ransac::engine::draft::{
     set_draft_for_test, take_last_sprt_stats, DraftFlags, VerifierKind,
 };
 use crate::ransac::engine::{ChunkWalk, PointResidual, Problem, Scorer, Workspace};
-use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Soa};
+use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Coeffs, Soa};
 use crate::ransac::test_rng::XorShift;
 use rand::{
     rngs::{ChaCha12Rng, StdRng},
@@ -3163,7 +3163,8 @@ where
 /// support. 403 matches leave a scalar tail in the scorer's pass and a
 /// short last chunk. H's SIMD lanes and scalar tail round the transfer
 /// error apart, so H is also checked at thresholds on and just below each
-/// match's scalar error.
+/// match's scalar error; F7 and E at each match's Sampson residual and just
+/// below it.
 #[test]
 fn chunk_inliers_match_scorer_support() -> Result<(), TwoViewError> {
     use crate::ransac::engine::VisitOrder;
@@ -3179,33 +3180,35 @@ fn chunk_inliers_match_scorer_support() -> Result<(), TwoViewError> {
     let mut e = EssentialProblem::new_pixel(&x1, &x2, &k, &k, 1.0)?;
     let mut h = HomographyProblem::new(&h1, &h2, 2.0);
     let mut supports = Vec::new();
-    let layout = f7.walk_layout(&perm);
-    for model in minimal_candidates(&mut f7, N / 2, MODELS) {
+    let f7_layout = f7.walk_layout(&perm);
+    let f7_models = minimal_candidates(&mut f7, N / 2, MODELS);
+    for model in &f7_models {
         let start = order.chunk_start();
-        let layout = (&perm[..], &layout);
+        let layout = (&perm[..], &f7_layout);
         supports.push((
             "F7",
             assert_chunks_decide_like_the_scorer(
                 "F7",
                 &f7,
                 &mut SampsonScorer,
-                &model,
+                model,
                 layout,
                 start,
             ),
         ));
     }
-    let layout = e.walk_layout(&perm);
-    for model in minimal_candidates(&mut e, N / 2, MODELS) {
+    let e_layout = e.walk_layout(&perm);
+    let e_models = minimal_candidates(&mut e, N / 2, MODELS);
+    for model in &e_models {
         let start = order.chunk_start();
-        let layout = (&perm[..], &layout);
+        let layout = (&perm[..], &e_layout);
         supports.push((
             "E",
             assert_chunks_decide_like_the_scorer(
                 "E",
                 &e,
                 &mut EssentialSampsonScorer,
-                &model,
+                model,
                 layout,
                 start,
             ),
@@ -3252,6 +3255,191 @@ fn chunk_inliers_match_scorer_support() -> Result<(), TwoViewError> {
                     layout,
                     0,
                 );
+            }
+        }
+    }
+    // The Sampson kernels' inclusive comparison and their scalar remainder's
+    // rounding, at each match's own residual and just below it.
+    for model in f7_models.iter().take(2) {
+        let c = f7.prepare(model);
+        for i in 0..N {
+            let r = sampson::sampson(&c, x1[i], x2[i]);
+            for thresh_sq in [r, r.next_down()] {
+                f7.thresh_sq = thresh_sq;
+                let layout = (&perm[..], &f7_layout);
+                assert_chunks_decide_like_the_scorer(
+                    "F7",
+                    &f7,
+                    &mut SampsonScorer,
+                    model,
+                    layout,
+                    0,
+                );
+            }
+        }
+    }
+    for model in e_models.iter().take(2) {
+        let c = e.prepare(model);
+        for i in 0..N {
+            let r = sampson::sampson(&c, x1[i], x2[i]);
+            for thresh_sq in [r, r.next_down()] {
+                e.thresh_sq = thresh_sq;
+                let layout = (&perm[..], &e_layout);
+                assert_chunks_decide_like_the_scorer(
+                    "E",
+                    &e,
+                    &mut EssentialSampsonScorer,
+                    model,
+                    layout,
+                    0,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A residual kernel's exhaustive and bounded scores.
+type FullScore = fn(&Coeffs, Soa<'_>, f64, &mut [bool]) -> (usize, f64);
+type BoundedScore = fn(&Coeffs, Soa<'_>, f64, &mut [bool], usize, f64) -> Option<(usize, f64)>;
+
+/// Checks a branch-free scorer epilogue against its reference at
+/// `thresh_sq`: the exhaustive score's mask, count and residual-sum bits,
+/// and the bounded score against incumbents below, at and above it (the
+/// same `None` or `Some`, the same sum bits, and the same mask from the same
+/// patterned start, so the same chunks were scored).
+fn assert_epilogue_matches_reference(
+    name: &str,
+    (full, full_reference): (FullScore, FullScore),
+    (bounded, bounded_reference): (BoundedScore, BoundedScore),
+    c: &Coeffs,
+    pts: Soa<'_>,
+    thresh_sq: f64,
+) {
+    let n = pts.len();
+    let (mut mask, mut reference) = (vec![false; n], vec![true; n]);
+    let got = full(c, pts, thresh_sq, &mut mask);
+    let want = full_reference(c, pts, thresh_sq, &mut reference);
+    let bits = |(count, sum): (usize, f64)| (count, sum.to_bits());
+    assert_eq!(bits(got), bits(want), "{name} at {thresh_sq}");
+    assert_eq!(mask, reference, "{name} at {thresh_sq}");
+    let (count, sum) = want;
+    for (best_count, best_sum) in [
+        (0, f64::INFINITY),
+        (count.saturating_sub(1), sum),
+        (count, sum),
+        (count, sum.next_up()),
+        (count + 1, 0.0),
+        (n / 2, f64::MAX),
+    ] {
+        mask = (0..n).map(|i| i % 3 == 0).collect();
+        reference.clone_from(&mask);
+        let got = bounded(c, pts, thresh_sq, &mut mask, best_count, best_sum);
+        let want = bounded_reference(c, pts, thresh_sq, &mut reference, best_count, best_sum);
+        let at = format!("{name} at {thresh_sq}, incumbent ({best_count}, {best_sum})");
+        assert_eq!(got.map(bits), want.map(bits), "{at}");
+        assert_eq!(mask, reference, "{at}");
+    }
+}
+
+/// The two-view scorers' branch-free epilogues return their references'
+/// masks, counts and residual-sum bits, and their bounded variants stop at
+/// the same chunks, for F7, E (pixel) and H: on 30 candidates of minimal fits
+/// at the preset threshold and at fixed ones (zero, infinite, NaN included),
+/// and on two candidates at each match's own residual and just below it
+/// (for H both its scalar and its SIMD-lane residual). 403 matches leave a
+/// scalar tail.
+#[test]
+fn scorer_epilogues_match_reference() -> Result<(), TwoViewError> {
+    const N: usize = 403;
+    let (x1, x2) = two_view_with_outliers(N / 2, N - N / 2, 0.3, 21);
+    let (.., k) = synthetic_two_view(0, 0.0, 0);
+    let (h1, h2) = homography_with_outliers(N / 2, N - N / 2, 0.5, 22);
+    let soa_of = |a: &[Vec2F64], b: &[Vec2F64]| {
+        let ((ax, ay), (bx, by)) = (split_xy(a), split_xy(b));
+        [ax, ay, bx, by]
+    };
+    let [x1x, x1y, x2x, x2y] = soa_of(&x1, &x2);
+    let pts = Soa::new(&x1x, &x1y, &x2x, &x2y);
+    let [h1x, h1y, h2x, h2y] = soa_of(&h1, &h2);
+    let h_pts = Soa::new(&h1x, &h1y, &h2x, &h2y);
+    let sampson_kernels: ((FullScore, FullScore), (BoundedScore, BoundedScore)) = (
+        (sampson::score_inclusive, sampson::score_inclusive_reference),
+        (
+            sampson::score_inclusive_bounded,
+            sampson::score_inclusive_bounded_reference,
+        ),
+    );
+    let transfer_kernels: ((FullScore, FullScore), (BoundedScore, BoundedScore)) = (
+        (
+            transfer::score_inclusive,
+            transfer::score_inclusive_reference,
+        ),
+        (
+            transfer::score_inclusive_bounded,
+            transfer::score_inclusive_bounded_reference,
+        ),
+    );
+    let fixed = [0.0, 0.25, 9.0, 1e4, f64::INFINITY, f64::NAN];
+
+    let mut f7 = FundamentalProblem::<7>::new(&x1, &x2, 1.0);
+    let mut e = EssentialProblem::new_pixel(&x1, &x2, &k, &k, 1.0)?;
+    let mut h = HomographyProblem::new(&h1, &h2, 2.0);
+    let f7_coeffs: Vec<Coeffs> = minimal_candidates(&mut f7, N / 2, 30)
+        .iter()
+        .map(|m| f7.prepare(m))
+        .collect();
+    let e_coeffs: Vec<Coeffs> = minimal_candidates(&mut e, N / 2, 30)
+        .iter()
+        .map(|m| e.prepare(m))
+        .collect();
+    let h_coeffs: Vec<Coeffs> = minimal_candidates(&mut h, N / 2, 30)
+        .iter()
+        .map(coeffs)
+        .collect();
+    for (name, all, thresh_sq) in [("F7", &f7_coeffs, 1.0), ("E", &e_coeffs, 1.0)] {
+        for c in all {
+            for t in std::iter::once(thresh_sq).chain(fixed) {
+                let (full, bounded) = sampson_kernels;
+                assert_epilogue_matches_reference(name, full, bounded, c, pts, t);
+            }
+        }
+        for c in all.iter().take(2) {
+            for i in 0..N {
+                let r = sampson::sampson(c, x1[i], x2[i]);
+                for t in [r, r.next_down()] {
+                    let (full, bounded) = sampson_kernels;
+                    assert_epilogue_matches_reference(name, full, bounded, c, pts, t);
+                }
+            }
+        }
+    }
+    for c in &h_coeffs {
+        for t in std::iter::once(4.0).chain(fixed) {
+            let (full, bounded) = transfer_kernels;
+            assert_epilogue_matches_reference("H", full, bounded, c, h_pts, t);
+        }
+    }
+    for c in h_coeffs.iter().take(2) {
+        for i in 0..N {
+            // The match alone in a NaN-padded lane group: its SIMD residual.
+            let mut padded = [[f64::NAN; 4]; 4];
+            for (lane, v) in padded.iter_mut().zip([h1[i].x, h1[i].y, h2[i].x, h2[i].y]) {
+                lane[0] = v;
+            }
+            let [ax, ay, bx, by] = &padded;
+            let lane = transfer::score_inclusive_reference(
+                c,
+                Soa::new(ax, ay, bx, by),
+                f64::INFINITY,
+                &mut [false; 4],
+            );
+            let scalar = transfer::transfer(c, h1[i], h2[i]);
+            for r in [scalar, lane.1] {
+                for t in [r, r.next_down()] {
+                    let (full, bounded) = transfer_kernels;
+                    assert_epilogue_matches_reference("H", full, bounded, c, h_pts, t);
+                }
             }
         }
     }

@@ -80,6 +80,50 @@ const _: () = assert!(PADDED_GROUP.is_multiple_of(super::avx2::LANES));
 #[cfg(target_arch = "aarch64")]
 const _: () = assert!(PADDED_GROUP.is_multiple_of(super::neon::LANES));
 
+/// [`score_inclusive`] through [`score_range_reference`].
+#[cfg(test)]
+pub(crate) fn score_inclusive_reference(
+    h: &Coeffs,
+    pts: Soa<'_>,
+    thresh_sq: f64,
+    mask: &mut [bool],
+) -> (usize, f64) {
+    let (mut count, mut sum) = (0, 0.0);
+    score_range_reference(
+        h,
+        pts,
+        inclusive_cutoff(thresh_sq),
+        mask,
+        &mut count,
+        &mut sum,
+    );
+    (count, sum)
+}
+
+/// [`score_inclusive_bounded`] through [`score_range_reference`].
+#[cfg(test)]
+pub(crate) fn score_inclusive_bounded_reference(
+    h: &Coeffs,
+    pts: Soa<'_>,
+    thresh_sq: f64,
+    mask: &mut [bool],
+    best_count: usize,
+    best_sum: f64,
+) -> Option<(usize, f64)> {
+    let n = pts.len().min(mask.len());
+    let cutoff = inclusive_cutoff(thresh_sq);
+    super::score_bounded(n, best_count, best_sum, |start, end, count, sum| {
+        score_range_reference(
+            h,
+            pts.slice(start, end),
+            cutoff,
+            &mut mask[start..end],
+            count,
+            sum,
+        );
+    })
+}
+
 /// Inliers among entries `start..end` of `pts` (residual `<= thresh_sq`,
 /// finite), counted by the `isa` kernels without branches, a mask or a
 /// residual sum.
@@ -185,7 +229,8 @@ pub(crate) fn score_inclusive_bounded(
 }
 
 /// Inclusive scoring of every correspondence against `cutoff`, accumulating
-/// into `count` and `sum` in index order.
+/// into `count` and `sum` in index order, without a branch per
+/// correspondence.
 #[inline]
 fn score_range(
     h: &Coeffs,
@@ -205,6 +250,42 @@ fn score_range(
     let start = if super::x86_simd() {
         // SAFETY: AVX2 and FMA were checked at runtime; same bounds as above.
         unsafe { avx2_score(h, &pts.raw(), n, cutoff, mask, count, sum) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let start = 0usize;
+    for (i, m) in mask.iter_mut().enumerate().take(n).skip(start) {
+        let (x1, x2) = pts.pair(i);
+        let r = transfer(h, x1, x2);
+        let keep = r <= cutoff;
+        *m = keep;
+        *count += keep as usize;
+        *sum += super::kept_residual(r, keep);
+    }
+}
+
+/// [`score_range`] with the per-lane branches it had before its epilogues
+/// became branch-free: the reference its outputs must equal bit for bit.
+#[cfg(test)]
+fn score_range_reference(
+    h: &Coeffs,
+    pts: Soa<'_>,
+    cutoff: f64,
+    mask: &mut [bool],
+    count: &mut usize,
+    sum: &mut f64,
+) {
+    let n = pts.len().min(mask.len());
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64; `raw` describes `n` live
+    // correspondences, `mask` holds at least `n` entries, and the kernel
+    // touches only complete lane groups below `n`.
+    let start = unsafe { neon_score_reference(h, &pts.raw(), n, cutoff, mask, count, sum) };
+    #[cfg(target_arch = "x86_64")]
+    let start = if super::x86_simd() {
+        // SAFETY: AVX2 and FMA were checked at runtime; same bounds as above.
+        unsafe { avx2_score_reference(h, &pts.raw(), n, cutoff, mask, count, sum) }
     } else {
         0
     };
@@ -324,14 +405,46 @@ fn neon_collect_near(
     i
 }
 
-/// Inclusive scoring of the leading complete lane groups; returns where the
-/// scalar tail starts.
+/// Inclusive scoring of the leading complete lane groups, without a branch
+/// per lane; returns where the scalar tail starts.
 ///
 /// # Safety
 /// `p` describes at least `n` live correspondences and `mask.len() >= n`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn neon_score(
+    h: &Coeffs,
+    p: &super::Raw,
+    n: usize,
+    cutoff: f64,
+    mask: &mut [bool],
+    count: &mut usize,
+    sum: &mut f64,
+) -> usize {
+    use std::arch::aarch64::*;
+    let hv = super::neon::broadcast(h);
+    let cut = vdupq_n_f64(cutoff);
+    let end = n - n % super::neon::LANES;
+    let mut i = 0;
+    while i < end {
+        // SAFETY: `i + 2 <= end <= n` correspondences.
+        let r = neon_transfer::<false>(&hv, unsafe { super::neon::load(p, i) });
+        // Ordered, as `r <= cutoff`: false for NaN.
+        let keep = vcleq_f64(r, cut);
+        let flags = super::neon::epilogue(r, keep, count, sum);
+        mask[i..i + super::neon::LANES].copy_from_slice(&flags);
+        i += super::neon::LANES;
+    }
+    end
+}
+
+/// [`neon_score`] with per-lane branches, for [`score_range_reference`].
+///
+/// # Safety
+/// `p` describes at least `n` live correspondences and `mask.len() >= n`.
+#[cfg(all(test, target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn neon_score_reference(
     h: &Coeffs,
     p: &super::Raw,
     n: usize,
@@ -506,6 +619,38 @@ unsafe fn avx2_collect_near(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn avx2_score(
+    h: &Coeffs,
+    p: &super::Raw,
+    n: usize,
+    cutoff: f64,
+    mask: &mut [bool],
+    count: &mut usize,
+    sum: &mut f64,
+) -> usize {
+    use std::arch::x86_64::*;
+    let hv = super::avx2::broadcast(h);
+    let cut = _mm256_set1_pd(cutoff);
+    let end = n - n % super::avx2::LANES;
+    let mut i = 0;
+    while i < end {
+        // SAFETY: `i + 4 <= end <= n` correspondences.
+        let r = avx2_transfer::<false>(&hv, unsafe { super::avx2::load(p, i) });
+        // Ordered, as `r <= cutoff`: false for NaN.
+        let keep = _mm256_cmp_pd::<_CMP_LE_OQ>(r, cut);
+        let flags = super::avx2::epilogue(r, keep, count, sum);
+        mask[i..i + super::avx2::LANES].copy_from_slice(&flags);
+        i += super::avx2::LANES;
+    }
+    end
+}
+
+/// [`avx2_score`] with per-lane branches, for [`score_range_reference`].
+///
+/// # Safety
+/// AVX2 and FMA are available; otherwise as [`neon_score`].
+#[cfg(all(test, target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx2_score_reference(
     h: &Coeffs,
     p: &super::Raw,
     n: usize,
