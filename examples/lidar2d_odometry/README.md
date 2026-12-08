@@ -34,6 +34,16 @@ cargo run --release -p lidar2d_odometry -- \
 prints the mean translation and rotation error over the relations.
 `--no-track-skipped --icp-kernel 0` gives the Karto pipeline alone.
 
+`--viz <dir>` also writes a viewer dataset (every scan at its pose, thinned to
+5 cm, every Nth scan with `--viz-every`, default 20, and the poses), written
+after the run. [`scripts/lidar/viz`](../../scripts/lidar/viz) turns it into a
+top-down page or a GIF:
+
+```bash
+cargo run --release -p lidar2d_odometry -- --log intel.clf --out /tmp/intel.txt --viz /tmp/intel
+python3 scripts/lidar/viz/make_page.py /tmp/intel /tmp/intel.html
+```
+
 ## Results
 
 Freiburg logs, Kümmerle relations, 20 runs per log with the travel gate

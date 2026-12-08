@@ -13,7 +13,7 @@ use kornia_3d::registration::{
     align_to_map, correlative_match, facing_points, CorrelativeError, CorrelativeParams,
     CorrelativeResult, LikelihoodGrid2d, MapIcpParams,
 };
-use kornia_3d::voxel::VoxelPointMap;
+use kornia_3d::voxel::{first_per_voxel, VoxelPointMap};
 use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
 
 #[derive(FromArgs)]
@@ -66,6 +66,13 @@ struct Args {
     /// relations file (Kümmerle et al. 2009) to score the trajectory against
     #[argh(option)]
     relations: Option<PathBuf>,
+    /// also write a viewer dataset here: the map of every scan in the world
+    /// frame thinned to 5 cm, every Nth scan and the poses (scripts/lidar/viz)
+    #[argh(option)]
+    viz: Option<PathBuf>,
+    /// with --viz, keep every Nth scan
+    #[argh(option, default = "20")]
+    viz_every: usize,
 }
 
 struct Frame {
@@ -614,6 +621,9 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         None => None,
     };
     write_trajectory(&a.out, &traj)?;
+    if let Some(dir) = &a.viz {
+        write_viz(dir, &frames, &traj, a.viz_every.max(1))?;
+    }
     let total: f64 = ms.iter().sum::<f64>() + skipped_ms;
     ms.sort_by(f64::total_cmp);
     println!(
@@ -642,6 +652,58 @@ fn check_out<'p>(
             }
         }
     }
+    Ok(())
+}
+
+/// Writes a viewer dataset (scripts/lidar/viz): `viz.json` and
+/// little-endian f32 xyz rows (z = 0) in `poses.f32`, `map.f32` (every
+/// scan's points at their pose, one per 5 cm voxel) and `scans.f32` (every
+/// `every`th scan).
+fn write_viz(
+    dir: &Path,
+    frames: &[Frame],
+    traj: &[(f64, [f64; 3])],
+    every: usize,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    std::fs::create_dir_all(dir)?;
+    let flat =
+        |pts: &[[f64; 2]]| -> Vec<[f64; 3]> { pts.iter().map(|p| [p[0], p[1], 0.0]).collect() };
+    let (mut map, mut scans) = (Vec::new(), Vec::new());
+    for (n, (f, (_, p))) in frames.iter().zip(traj).enumerate() {
+        let world = flat(&to_world(&se2(*p), &f.pts));
+        if n.is_multiple_of(every) {
+            scans.push((n, world.clone()));
+        }
+        map.extend(world);
+    }
+    let map = first_per_voxel(&map, 0.05)?;
+    let bytes = |rows: &mut dyn Iterator<Item = [f64; 3]>| -> Vec<u8> {
+        rows.flat_map(|p| p.map(|v| (v as f32).to_le_bytes()))
+            .flatten()
+            .collect()
+    };
+    std::fs::write(
+        dir.join("poses.f32"),
+        bytes(&mut traj.iter().map(|(_, p)| [p[0], p[1], 0.0])),
+    )?;
+    std::fs::write(dir.join("map.f32"), bytes(&mut map.iter().copied()))?;
+    std::fs::write(
+        dir.join("scans.f32"),
+        bytes(&mut scans.iter().flat_map(|(_, s)| s.iter().copied())),
+    )?;
+    let list: Vec<String> = scans
+        .iter()
+        .map(|(n, s)| format!("[{n},{}]", s.len()))
+        .collect();
+    std::fs::write(
+        dir.join("viz.json"),
+        format!(
+            r#"{{"dims":2,"poses":{},"map":{},"scans":[{}]}}"#,
+            traj.len(),
+            map.len(),
+            list.join(",")
+        ),
+    )?;
     Ok(())
 }
 
@@ -884,5 +946,44 @@ mod tests {
         // A reused grid pool gives the same again.
         let again = match_chains(&mut grids, &scans, &chains, &f, &guess, &params, &a).unwrap();
         assert!(got.iter().zip(&again).all(|(x, y)| bits(x) == bits(y)));
+    }
+
+    /// --viz: every Nth scan at its pose, a map thinned to 5 cm, and file
+    /// sizes that match the index.
+    #[test]
+    fn viz_writes_scans_at_their_poses() {
+        let dir = std::env::temp_dir().join(format!("lidar2d_viz_{}", std::process::id()));
+        let frames: Vec<Frame> = (0..5)
+            .map(|i| Frame {
+                ts: i as f64,
+                odom: [0.0; 3],
+                pts: vec![[1.0, 0.0], [1.01, 0.0], [0.0, 2.0]],
+                beams: 3,
+            })
+            .collect();
+        // Frame i sits at x = i, turned 90 degrees.
+        let traj: Vec<(f64, [f64; 3])> = (0..5)
+            .map(|i| (i as f64, [i as f64, 0.0, std::f64::consts::FRAC_PI_2]))
+            .collect();
+        write_viz(&dir, &frames, &traj, 2).unwrap();
+        let index = std::fs::read_to_string(dir.join("viz.json")).unwrap();
+        assert!(index.contains(r#""scans":[[0,3],[2,3],[4,3]]"#), "{index}");
+        let read = |f: &str| -> Vec<f32> {
+            std::fs::read(dir.join(f))
+                .unwrap()
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect()
+        };
+        // Scan 2's first point, (1, 0) in the sensor frame, lands at (2, 1).
+        let scans = read("scans.f32");
+        assert_eq!(scans.len(), 9 * 3);
+        let p = &scans[9..12];
+        assert!((p[0] - 2.0).abs() < 1e-6 && (p[1] - 1.0).abs() < 1e-6 && p[2] == 0.0);
+        assert_eq!(read("poses.f32").len(), 5 * 3);
+        // (1, 0) and (1.01, 0) share a 5 cm voxel: 2 map points per frame.
+        assert!(index.contains(r#""map":10"#), "{index}");
+        assert_eq!(read("map.f32").len(), 10 * 3);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

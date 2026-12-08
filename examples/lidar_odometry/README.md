@@ -39,3 +39,16 @@ not comparable with the serial KISS-ICP numbers in `docs/benchmark-lidar.md`.
 
 Score `poses.txt` against `gt_poses.npy` with `kiss_icp.metrics`
 (`sequence_error`, `absolute_trajectory_error`).
+
+## View
+
+`--viz <dir>` also writes a viewer dataset: every frame's points in the world
+frame, thinned to one per half voxel, every Nth scan (`--viz-every`, default
+10) and the poses. It is gathered outside the timed stages and leaves the
+poses unchanged. [`scripts/lidar/viz`](../../scripts/lidar/viz) turns it into
+a page to orbit in a browser, or a GIF:
+
+```bash
+cargo run --release -p lidar_odometry -- --scans kitti07_xyzt --out /tmp/odom --viz /tmp/viz
+python3 scripts/lidar/viz/make_page.py /tmp/viz /tmp/kitti07.html --gt kitti07_xyzt/gt_poses.npy
+```

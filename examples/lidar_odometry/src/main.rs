@@ -3,7 +3,8 @@
 //! Input: a directory of `NNNNNN.bin` scans, each `[x, y, z, t]` f64 rows in
 //! the sensor frame (see README.md to make them from KITTI). Output:
 //! `poses.txt` (one row-major 3x4 pose per line, KITTI format),
-//! `stages_ms.csv` and `summary.json`.
+//! `stages_ms.csv` and `summary.json`; with `--viz`, a viewer dataset
+//! (scripts/lidar/viz).
 
 use std::error::Error;
 use std::io::Write;
@@ -46,6 +47,13 @@ struct Args {
     /// map_update_background_ms_median, any wait for it as voxelize)
     #[argh(switch)]
     overlap: bool,
+    /// also write a viewer dataset here: a voxel-thinned world map, every
+    /// Nth scan in the world frame and the poses (scripts/lidar/viz)
+    #[argh(option)]
+    viz: Option<PathBuf>,
+    /// with --viz, keep every Nth scan
+    #[argh(option, default = "10")]
+    viz_every: usize,
 }
 
 type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -70,6 +78,15 @@ fn read_scan(path: &Path) -> Res<Scan> {
     Ok(Scan::new(pts, ts, None)?)
 }
 
+/// `points` moved by `pose`.
+fn to_world(points: &[[f64; 3]], pose: &SE3F64) -> Res<Vec<[f64; 3]>> {
+    let m = pose.r.matrix().to_cols_array();
+    let rot = [[m[0], m[3], m[6]], [m[1], m[4], m[7]], [m[2], m[5], m[8]]];
+    let mut moved = vec![[0.0; 3]; points.len()];
+    transform_points3d(points, &rot, &pose.t.to_array(), &mut moved).map_err(|e| e.to_string())?;
+    Ok(moved)
+}
+
 /// Adds a frame's points at `pose` to the map, then drops voxels past
 /// `max_range` from it.
 fn add_frame(
@@ -78,12 +95,84 @@ fn add_frame(
     pose: &SE3F64,
     max_range: f64,
 ) -> Res<()> {
-    let m = pose.r.matrix().to_cols_array();
-    let rot = [[m[0], m[3], m[6]], [m[1], m[4], m[7]], [m[2], m[5], m[8]]];
-    let mut moved = vec![[0.0; 3]; points.len()];
-    transform_points3d(points, &rot, &pose.t.to_array(), &mut moved).map_err(|e| e.to_string())?;
-    map.add_points(&moved);
+    map.add_points(&to_world(points, pose)?);
     map.remove_far(&pose.t.to_array(), max_range);
+    Ok(())
+}
+
+/// Viewer data, gathered outside the timed stages: every frame's points in
+/// the world frame, thinned to one per `voxel`, and every `every`th scan.
+struct Viz {
+    voxel: f64,
+    every: usize,
+    map: Vec<[f64; 3]>,
+    thinned: usize,
+    scans: Vec<(usize, Vec<[f64; 3]>)>,
+    ws: FirstPerVoxelWorkspace,
+}
+
+impl Viz {
+    fn new(voxel: f64, every: usize) -> Self {
+        Self {
+            voxel,
+            every: every.max(1),
+            map: Vec::new(),
+            thinned: 0,
+            scans: Vec::new(),
+            ws: FirstPerVoxelWorkspace::default(),
+        }
+    }
+
+    fn add(&mut self, frame: usize, points: &[[f64; 3]], pose: &SE3F64) -> Res<()> {
+        let world = to_world(points, pose)?;
+        if frame.is_multiple_of(self.every) {
+            self.scans.push((frame, world.clone()));
+        }
+        self.map.extend(world);
+        // Thin once the map has doubled since the last pass.
+        if self.map.len() > 2 * self.thinned + 1_000_000 {
+            self.thin()?;
+        }
+        Ok(())
+    }
+
+    fn thin(&mut self) -> Res<()> {
+        let mut out = Vec::new();
+        first_per_voxel_into(&self.map, self.voxel, &mut self.ws, &mut out)?;
+        self.map = out;
+        self.thinned = self.map.len();
+        Ok(())
+    }
+}
+
+/// Writes a viewer dataset (scripts/lidar/viz): `viz.json` and
+/// little-endian f32 xyz rows in `poses.f32`, `map.f32` and `scans.f32`.
+fn write_viz(
+    dir: &Path,
+    dims: u8,
+    poses: &[[f64; 3]],
+    map: &[[f64; 3]],
+    scans: &[(usize, Vec<[f64; 3]>)],
+) -> Res<()> {
+    std::fs::create_dir_all(dir)?;
+    let f32s = |rows: &mut dyn Iterator<Item = &[f64; 3]>| -> Vec<u8> {
+        rows.flat_map(|p| p.map(|v| (v as f32).to_le_bytes()))
+            .flatten()
+            .collect()
+    };
+    std::fs::write(dir.join("poses.f32"), f32s(&mut poses.iter()))?;
+    std::fs::write(dir.join("map.f32"), f32s(&mut map.iter()))?;
+    std::fs::write(
+        dir.join("scans.f32"),
+        f32s(&mut scans.iter().flat_map(|(_, s)| s)),
+    )?;
+    let index = serde_json::json!({
+        "dims": dims,
+        "poses": poses.len(),
+        "map": map.len(),
+        "scans": scans.iter().map(|(f, s)| [*f, s.len()]).collect::<Vec<_>>(),
+    });
+    std::fs::write(dir.join("viz.json"), serde_json::to_string(&index)?)?;
     Ok(())
 }
 
@@ -100,6 +189,7 @@ struct Run {
     stages: Vec<[f64; 5]>,
     background_ms: Vec<f64>,
     map: VoxelPointMap,
+    viz: Option<Viz>,
 }
 
 /// Runs the odometry over `scans` in order.
@@ -116,6 +206,7 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
     // and the map update times on the helper thread.
     let mut pending: Option<(Vec<[f64; 3]>, SE3F64)> = None;
     let mut background_ms = Vec::new();
+    let mut viz = a.viz.as_ref().map(|_| Viz::new(a.voxel * 0.5, a.viz_every));
     let (mut voxel_ws, mut source) = (FirstPerVoxelWorkspace::default(), Vec::new());
     for scan in scans {
         let scan = scan?;
@@ -165,6 +256,9 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
             add_frame(&mut map, &down, &res.pose, a.max_range)?;
         }
         let t4 = Instant::now();
+        if let Some(v) = viz.as_mut() {
+            v.add(poses.len(), &source, &res.pose)?;
+        }
         last_delta = last_pose.inverse() * res.pose;
         last_pose = res.pose;
         poses.push(res.pose);
@@ -186,11 +280,15 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
             row[3] += (Instant::now() - t).as_secs_f64() * 1e3;
         }
     }
+    if let Some(v) = viz.as_mut() {
+        v.thin()?;
+    }
     Ok(Run {
         poses,
         stages,
         background_ms,
         map,
+        viz,
     })
 }
 
@@ -225,8 +323,13 @@ fn main() -> Res<()> {
         stages,
         background_ms,
         map,
+        viz,
     } = run_on_pool(|| odometry(files.iter().map(|f| read_scan(f)), &a))?;
 
+    if let (Some(dir), Some(v)) = (&a.viz, &viz) {
+        let xyz: Vec<[f64; 3]> = poses.iter().map(|p| p.t.to_array()).collect();
+        write_viz(dir, 3, &xyz, &v.map, &v.scans)?;
+    }
     let mut pf = std::fs::File::create(a.out.join("poses.txt"))?;
     for p in &poses {
         let m = p.matrix().to_cols_array();
@@ -316,6 +419,8 @@ mod tests {
             max_points: 20,
             frames: 0,
             overlap,
+            viz: None,
+            viz_every: 10,
         }
     }
 
@@ -347,5 +452,43 @@ mod tests {
                 assert!(serial.map.num_points() > 0);
             }
         }
+    }
+
+    /// --viz leaves the poses alone, keeps every Nth scan, and writes files
+    /// whose sizes match the index.
+    #[test]
+    fn viz_keeps_poses_and_writes_its_index() {
+        let dir = std::env::temp_dir().join(format!("lidar_viz_{}", std::process::id()));
+        let plain = odometry(room_scans(7).into_iter().map(Ok), &args(false)).unwrap();
+        let a = Args {
+            viz: Some(dir.clone()),
+            viz_every: 3,
+            ..args(false)
+        };
+        let run = odometry(room_scans(7).into_iter().map(Ok), &a).unwrap();
+        let bits = |r: &Run| -> Vec<[u64; 16]> {
+            r.poses
+                .iter()
+                .map(|p| p.matrix().to_cols_array().map(f64::to_bits))
+                .collect()
+        };
+        assert_eq!(bits(&plain), bits(&run));
+        let v = run.viz.unwrap();
+        assert_eq!(
+            v.scans.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
+            [0, 3, 6]
+        );
+        assert!(!v.map.is_empty());
+        let xyz: Vec<[f64; 3]> = run.poses.iter().map(|p| p.t.to_array()).collect();
+        write_viz(&dir, 3, &xyz, &v.map, &v.scans).unwrap();
+        let index: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("viz.json")).unwrap()).unwrap();
+        let len = |f: &str| std::fs::metadata(dir.join(f)).unwrap().len() as usize;
+        assert_eq!(index["poses"], 7);
+        assert_eq!(len("poses.f32"), 7 * 12);
+        assert_eq!(len("map.f32"), v.map.len() * 12);
+        let scan_points: usize = v.scans.iter().map(|(_, s)| s.len()).sum();
+        assert_eq!(len("scans.f32"), scan_points * 12);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

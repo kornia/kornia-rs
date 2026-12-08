@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kornia-rs LiDAR odometry</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0d1117; color: #c9d1d9;
+    font: 13px/1.4 ui-sans-serif, system-ui, sans-serif; overflow: hidden; }
+  canvas { display: block; }
+  #hud { position: absolute; left: 14px; top: 12px; pointer-events: none; }
+  #hud b { color: #fff; font-size: 15px; }
+  #legend span { display: inline-block; margin-right: 14px; }
+  #legend i { display: inline-block; width: 14px; height: 3px; margin-right: 5px;
+    vertical-align: middle; }
+  #bar { position: absolute; left: 14px; right: 14px; bottom: 12px; display: flex;
+    gap: 10px; align-items: center; }
+  #bar input[type=range] { flex: 1; }
+  button { background: #21262d; color: #c9d1d9; border: 1px solid #30363d;
+    border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <b id="title"></b><br>
+  <span id="frame"></span>
+  <div id="legend">
+    <span><i style="background:#ff8c1a"></i>kornia-rs</span>
+    <span id="gtkey"><i style="background:#8b949e"></i>ground truth</span>
+    <span><i style="background:#3ee0ff"></i>current scan</span>
+  </div>
+</div>
+<div id="bar">
+  <button id="play">pause</button>
+  <button id="view">follow</button>
+  <input id="slider" type="range" min="0" value="0">
+</div>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+const DATA = /*DATA*/null;
+
+const f32 = (b64) => {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Float32Array(bytes.buffer);
+};
+const meta = DATA.meta;
+const flat = meta.dims === 2;
+const poses = f32(DATA.poses);
+const mapPts = f32(DATA.map);
+const scanPts = f32(DATA.scans);
+const gt = DATA.gt ? f32(DATA.gt) : null;
+const params = new URLSearchParams(location.search);
+
+document.getElementById("title").textContent = DATA.title;
+if (!gt) document.getElementById("gtkey").style.display = "none";
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0d1117);
+
+// Bounds of the map, for colours and the overview camera.
+const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+for (let i = 0; i < mapPts.length; i += 3)
+  for (let k = 0; k < 3; k++) {
+    lo[k] = Math.min(lo[k], mapPts[i + k]);
+    hi[k] = Math.max(hi[k], mapPts[i + k]);
+  }
+const centre = new THREE.Vector3((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2);
+const span = Math.max(hi[0] - lo[0], hi[1] - lo[1], 1);
+
+// Map: coloured by height in 3D (robust range), plain grey in 2D.
+const zs = [];
+for (let i = 2; i < mapPts.length; i += 3 * 7) zs.push(mapPts[i]);
+zs.sort((a, b) => a - b);
+const zlo = zs[Math.floor(zs.length * 0.02)] ?? 0, zhi = zs[Math.floor(zs.length * 0.98)] ?? 1;
+const colours = new Float32Array(mapPts.length);
+const c = new THREE.Color();
+for (let i = 0; i < mapPts.length; i += 3) {
+  if (flat) c.setRGB(0.62, 0.66, 0.72);
+  else {
+    const t = Math.min(Math.max((mapPts[i + 2] - zlo) / (zhi - zlo || 1), 0), 1);
+    // Muted slate (low) to sand (high), so the cyan scan stands out.
+    c.setRGB(0.20 + 0.58 * t, 0.26 + 0.44 * t, 0.38 + 0.12 * t);
+  }
+  colours.set([c.r, c.g, c.b], i);
+}
+const mapGeom = new THREE.BufferGeometry();
+mapGeom.setAttribute("position", new THREE.BufferAttribute(mapPts, 3));
+mapGeom.setAttribute("color", new THREE.BufferAttribute(colours, 3));
+scene.add(new THREE.Points(mapGeom, new THREE.PointsMaterial({
+  size: flat ? 1.5 : 1.2, sizeAttenuation: false, vertexColors: true,
+  transparent: true, opacity: flat ? 0.55 : 0.75 })));
+
+const line = (pts, colour, width) => {
+  const g = new THREE.BufferGeometry();
+  // Lift trajectories a little so the map does not hide them.
+  const lifted = Float32Array.from(pts, (v, i) => (i % 3 === 2 ? v + 0.3 : v));
+  g.setAttribute("position", new THREE.BufferAttribute(lifted, 3));
+  const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color: colour, linewidth: width }));
+  scene.add(l);
+  return l;
+};
+if (gt) line(gt, 0x8b949e, 1);
+const ours = line(poses, 0xff8c1a, 2);
+
+// Current scan and pose marker.
+const scanGeom = new THREE.BufferGeometry();
+const scanMat = new THREE.PointsMaterial({ size: flat ? 4 : 2.0, sizeAttenuation: false, color: 0x3ee0ff });
+const scan = new THREE.Points(scanGeom, scanMat);
+scene.add(scan);
+// The pose: a fixed-size dot, drawn over everything.
+const markerGeom = new THREE.BufferGeometry();
+markerGeom.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3), 3));
+const marker = new THREE.Points(markerGeom, new THREE.PointsMaterial({
+  size: 11, sizeAttenuation: false, color: 0xffffff, depthTest: false }));
+marker.renderOrder = 1;
+scene.add(marker);
+
+// Scan k: the frame it was taken at and its slice of scans.f32.
+const offsets = [0];
+for (const [, n] of meta.scans) offsets.push(offsets.at(-1) + n);
+
+const w = () => innerWidth, h = () => innerHeight;
+const camera = flat
+  ? new THREE.OrthographicCamera(-1, 1, 1, -1, -1000, 1000)
+  : new THREE.PerspectiveCamera(50, 1, 0.5, span * 20);
+camera.up.set(0, 0, 1);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = false;
+
+let view = params.get("view") || "overview";
+function frameCamera(pos) {
+  if (flat) {
+    const half = view === "follow" ? 12 : span * 0.55, a = w() / h();
+    Object.assign(camera, { left: -half * a, right: half * a, top: half, bottom: -half });
+    const target = view === "follow" ? pos : centre;
+    camera.position.set(target.x, target.y, 100);
+    controls.target.set(target.x, target.y, 0);
+    camera.updateProjectionMatrix();
+  } else if (view === "follow") {
+    camera.position.set(pos.x - 45, pos.y - 45, pos.z + 55);
+    controls.target.copy(pos);
+  } else {
+    camera.position.set(centre.x - span * 0.35, centre.y - span * 0.8, centre.z + span * 0.65);
+    controls.target.copy(centre);
+  }
+  controls.update();
+}
+
+let k = 0;
+function setScan(i) {
+  k = Math.max(0, Math.min(meta.scans.length - 1, i));
+  const [frame] = meta.scans[k];
+  scanGeom.setAttribute("position",
+    new THREE.BufferAttribute(scanPts.subarray(offsets[k] * 3, offsets[k + 1] * 3), 3));
+  scanGeom.computeBoundingSphere();
+  ours.geometry.setDrawRange(0, frame + 1);
+  const pos = new THREE.Vector3(poses[frame * 3], poses[frame * 3 + 1], poses[frame * 3 + 2]);
+  marker.position.copy(pos);
+  if (view === "follow" || flat) frameCamera(pos);
+  document.getElementById("frame").textContent =
+    `frame ${frame + 1} / ${meta.poses} · ${meta.map.toLocaleString()} map points`;
+  slider.value = k;
+  renderer.render(scene, camera);
+}
+
+const slider = document.getElementById("slider");
+slider.max = meta.scans.length - 1;
+slider.oninput = () => { playing = false; playBtn.textContent = "play"; setScan(+slider.value); };
+const playBtn = document.getElementById("play");
+let playing = params.get("play") !== "0";
+playBtn.textContent = playing ? "pause" : "play";
+playBtn.onclick = () => { playing = !playing; playBtn.textContent = playing ? "pause" : "play"; };
+const viewBtn = document.getElementById("view");
+viewBtn.textContent = view === "follow" ? "overview" : "follow";
+viewBtn.onclick = () => {
+  view = view === "follow" ? "overview" : "follow";
+  viewBtn.textContent = view === "follow" ? "overview" : "follow";
+  frameCamera(marker.position);
+  setScan(k);
+};
+if (params.get("ui") === "0") document.getElementById("bar").style.display = "none";
+
+function resize() {
+  renderer.setSize(w(), h());
+  if (!flat) { camera.aspect = w() / h(); camera.updateProjectionMatrix(); }
+  frameCamera(marker.position);
+}
+addEventListener("resize", resize);
+resize();
+setScan(0);
+
+let last = 0;
+renderer.setAnimationLoop((t) => {
+  if (playing && t - last > 60) { last = t; setScan(k + 1 === meta.scans.length ? 0 : k + 1); }
+  else renderer.render(scene, camera);
+});
+
+// For scripts (record.mjs): step without the animation loop.
+window.__viz = {
+  count: meta.scans.length,
+  set(i) { playing = false; setScan(i); return meta.scans[k][0]; },
+};
+</script>
+</body>
+</html>
