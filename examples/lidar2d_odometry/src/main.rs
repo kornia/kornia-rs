@@ -475,6 +475,12 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
 fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     check_out(&a.out, std::iter::once(&a.log).chain(&a.relations))?;
+    if let Some(dir) = &a.viz {
+        check_viz(
+            dir,
+            std::iter::once(&a.out).chain(&a.relations).chain([&a.log]),
+        )?;
+    }
     let reader = std::io::BufReader::new(std::fs::File::open(&a.log)?);
     let mut frames: Vec<Frame> = Vec::new();
     for line in reader.lines() {
@@ -655,6 +661,38 @@ fn check_out<'p>(
     Ok(())
 }
 
+/// Writes `bytes` to a temporary file beside `path`, then renames it over
+/// `path`: a symlink at `path` is replaced, never followed.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// The files `write_viz` writes.
+const VIZ_FILES: [&str; 4] = ["viz.json", "poses.f32", "map.f32", "scans.f32"];
+
+/// Refuses a `--viz` directory whose files would replace `--out` or an input.
+fn check_viz<'p>(
+    dir: &Path,
+    protected: impl IntoIterator<Item = &'p PathBuf> + Clone,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let same = |a: &Path, b: &Path| {
+        a == b
+            || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+    };
+    for f in VIZ_FILES {
+        let p = dir.join(f);
+        if let Some(hit) = protected.clone().into_iter().find(|q| same(&p, q)) {
+            return Err(
+                format!("--viz {} would overwrite {}", dir.display(), hit.display()).into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Writes a viewer dataset (scripts/lidar/viz): `viz.json` and
 /// little-endian f32 xyz rows (z = 0) in `poses.f32`, `map.f32` (every
 /// scan's points at their pose, one per 5 cm voxel) and `scans.f32` (every
@@ -682,27 +720,28 @@ fn write_viz(
             .flatten()
             .collect()
     };
-    std::fs::write(
-        dir.join("poses.f32"),
-        bytes(&mut traj.iter().map(|(_, p)| [p[0], p[1], 0.0])),
+    replace_file(
+        &dir.join("poses.f32"),
+        &bytes(&mut traj.iter().map(|(_, p)| [p[0], p[1], 0.0])),
     )?;
-    std::fs::write(dir.join("map.f32"), bytes(&mut map.iter().copied()))?;
-    std::fs::write(
-        dir.join("scans.f32"),
-        bytes(&mut scans.iter().flat_map(|(_, s)| s.iter().copied())),
+    replace_file(&dir.join("map.f32"), &bytes(&mut map.iter().copied()))?;
+    replace_file(
+        &dir.join("scans.f32"),
+        &bytes(&mut scans.iter().flat_map(|(_, s)| s.iter().copied())),
     )?;
     let list: Vec<String> = scans
         .iter()
         .map(|(n, s)| format!("[{n},{}]", s.len()))
         .collect();
-    std::fs::write(
-        dir.join("viz.json"),
+    replace_file(
+        &dir.join("viz.json"),
         format!(
             r#"{{"dims":2,"poses":{},"map":{},"scans":[{}]}}"#,
             traj.len(),
             map.len(),
             list.join(",")
-        ),
+        )
+        .as_bytes(),
     )?;
     Ok(())
 }
@@ -987,5 +1026,16 @@ mod tests {
         assert!(index.contains(r#""map":10"#), "{index}");
         assert_eq!(read("map.f32").len(), 10 * 3);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A --viz directory whose files would replace --out or an input is refused.
+    #[test]
+    fn viz_refuses_to_overwrite_out_or_inputs() {
+        let dir = PathBuf::from("/tmp/viz_clash");
+        let out = dir.join("map.f32");
+        let log = PathBuf::from("/tmp/run.clf");
+        assert!(check_viz(&dir, [&out, &log]).is_err());
+        assert!(check_viz(&dir, [&dir.join("viz.json")]).is_err());
+        assert!(check_viz(&dir, [&PathBuf::from("/tmp/out.txt"), &log]).is_ok());
     }
 }

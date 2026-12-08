@@ -78,6 +78,14 @@ for (let i = 0; i < mapPts.length; i += 3)
     lo[k] = Math.min(lo[k], mapPts[i + k]);
     hi[k] = Math.max(hi[k], mapPts[i + k]);
   }
+// An empty map (every return cropped) falls back to the poses' bounds.
+if (!(lo[0] <= hi[0]))
+  for (let i = 0; i < poses.length; i += 3)
+    for (let k = 0; k < 3; k++) {
+      lo[k] = Math.min(lo[k], poses[i + k]);
+      hi[k] = Math.max(hi[k], poses[i + k]);
+    }
+if (!(lo[0] <= hi[0])) lo.fill(0), hi.fill(1);
 const centre = new THREE.Vector3((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2);
 const span = Math.max(hi[0] - lo[0], hi[1] - lo[1], 1);
 
@@ -171,6 +179,11 @@ function frameCamera(pos) {
 
 let k = 0;
 function setScan(i) {
+  if (!meta.scans.length) {
+    document.getElementById("frame").textContent = "no scans in this run";
+    renderer.render(scene, camera);
+    return;
+  }
   k = Math.max(0, Math.min(meta.scans.length - 1, i));
   const [frame] = meta.scans[k];
   scanGeom.setAttribute("position",
@@ -212,14 +225,14 @@ setScan(0);
 
 let last = 0;
 renderer.setAnimationLoop((t) => {
-  if (playing && t - last > 60) { last = t; setScan(k + 1 === meta.scans.length ? 0 : k + 1); }
+  if (playing && meta.scans.length && t - last > 60) { last = t; setScan(k + 1 === meta.scans.length ? 0 : k + 1); }
   else renderer.render(scene, camera);
 });
 
 // For scripts (record.mjs): step without the animation loop.
 window.__viz = {
   count: meta.scans.length,
-  set(i) { playing = false; setScan(i); return meta.scans[k][0]; },
+  set(i) { playing = false; setScan(i); return meta.scans[k]?.[0] ?? -1; },
 };
 </script>
 </body>

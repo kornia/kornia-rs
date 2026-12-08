@@ -22,19 +22,22 @@ def main() -> None:
     files = sorted(a.frames.glob("*.png"))
     if not files:
         raise SystemExit(f"no PNG frames in {a.frames}")
-    rgb = []
-    for f in files:
+    def load(f: Path) -> Image.Image:
         im = Image.open(f).convert("RGB")
         if im.width > a.width:
             im = im.resize((a.width, round(im.height * a.width / im.width)), Image.LANCZOS)
-        rgb.append(im)
+        return im
+
     # One palette for every frame and no dithering: unchanged pixels stay
-    # identical between frames, so the GIF stores only what moved.
-    sample = Image.new("RGB", (rgb[0].width, rgb[0].height * 3))
-    for i, k in enumerate((0, len(rgb) // 2, len(rgb) - 1)):
-        sample.paste(rgb[k], (0, rgb[0].height * i))
+    # identical between frames, so the GIF stores only what moved. Only the
+    # indexed frames are kept in memory.
+    picks = [load(files[k]) for k in (0, len(files) // 2, len(files) - 1)]
+    w, h = picks[0].size
+    sample = Image.new("RGB", (w, h * 3))
+    for i, im in enumerate(picks):
+        sample.paste(im, (0, h * i))
     palette = sample.quantize(colors=a.colors, method=Image.MEDIANCUT)
-    frames = [im.quantize(palette=palette, dither=Image.NONE) for im in rgb]
+    frames = [load(f).quantize(palette=palette, dither=Image.NONE) for f in files]
     frames[0].save(a.out, save_all=True, append_images=frames[1:],
                    duration=round(1000 / a.fps), loop=0, optimize=True)
     print(f"{a.out}: {len(frames)} frames, {a.out.stat().st_size / 1e6:.1f} MB")

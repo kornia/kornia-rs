@@ -2,7 +2,7 @@
 //   node record.mjs PAGE.html FRAMES_DIR [--view overview|follow] [--size 960x540] [--every 1]
 // Needs `npm install` here (Playwright) and `npx playwright install chromium`.
 import { chromium } from "playwright";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -19,6 +19,11 @@ const [width, height] = opt("size", "960x540").split("x").map(Number);
 const every = Math.max(1, Number(opt("every", "1")));
 const view = opt("view", "overview");
 mkdirSync(dir, { recursive: true });
+// Old frames would end up in the GIF (make_gif.py takes every PNG).
+if (readdirSync(dir).some((f) => f.endsWith(".png"))) {
+  console.error(`${dir} already holds PNG frames; use an empty directory`);
+  process.exit(2);
+}
 
 // The real GPU through ANGLE/Vulkan where there is one (Jetson Orin); set
 // VIZ_SOFTWARE_GL=1 for SwiftShader.

@@ -145,6 +145,15 @@ impl Viz {
     }
 }
 
+/// Writes `bytes` to a temporary file beside `path`, then renames it over
+/// `path`: a symlink at `path` is replaced, never followed.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
 /// Writes a viewer dataset (scripts/lidar/viz): `viz.json` and
 /// little-endian f32 xyz rows in `poses.f32`, `map.f32` and `scans.f32`.
 fn write_viz(
@@ -160,11 +169,11 @@ fn write_viz(
             .flatten()
             .collect()
     };
-    std::fs::write(dir.join("poses.f32"), f32s(&mut poses.iter()))?;
-    std::fs::write(dir.join("map.f32"), f32s(&mut map.iter()))?;
-    std::fs::write(
-        dir.join("scans.f32"),
-        f32s(&mut scans.iter().flat_map(|(_, s)| s)),
+    replace_file(&dir.join("poses.f32"), &f32s(&mut poses.iter()))?;
+    replace_file(&dir.join("map.f32"), &f32s(&mut map.iter()))?;
+    replace_file(
+        &dir.join("scans.f32"),
+        &f32s(&mut scans.iter().flat_map(|(_, s)| s)),
     )?;
     let index = serde_json::json!({
         "dims": dims,
@@ -172,7 +181,10 @@ fn write_viz(
         "map": map.len(),
         "scans": scans.iter().map(|(f, s)| [*f, s.len()]).collect::<Vec<_>>(),
     });
-    std::fs::write(dir.join("viz.json"), serde_json::to_string(&index)?)?;
+    replace_file(
+        &dir.join("viz.json"),
+        serde_json::to_string(&index)?.as_bytes(),
+    )?;
     Ok(())
 }
 

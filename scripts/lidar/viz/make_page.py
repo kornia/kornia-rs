@@ -52,7 +52,8 @@ def main() -> None:
     page = (HERE / "viewer.html").read_text()
     marker = "/*DATA*/null"
     assert page.count(marker) == 1, "viewer.html has no data marker"
-    a.out.write_text(page.replace(marker, json.dumps(data)))
+    # "<" escaped, so no string (a title, say) can close the <script>.
+    a.out.write_text(page.replace(marker, json.dumps(data).replace("<", "\\u003c")))
     print(f"{a.out}: {a.out.stat().st_size / 1e6:.1f} MB")
 
 
