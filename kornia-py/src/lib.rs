@@ -586,6 +586,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     k3d_mod.add_class::<twoview::PyTwoViewEstimator>()?;
     k3d_mod.add_function(wrap_pyfunction!(twoview::two_view_estimate_py, &k3d_mod)?)?;
     k3d_mod.add_function(wrap_pyfunction!(homography::find_homography_py, &k3d_mod)?)?;
+    k3d_mod.add_function(wrap_pyfunction!(homography::draft_sprt_stats_py, &k3d_mod)?)?;
     k3d_mod.add_function(wrap_pyfunction!(homography::find_fundamental_py, &k3d_mod)?)?;
     k3d_mod.add_function(wrap_pyfunction!(homography::find_essential_py, &k3d_mod)?)?;
     k3d_mod.add_function(wrap_pyfunction!(

@@ -22,6 +22,30 @@ use crate::pyutils::{
 
 const METHOD_RANSAC: i32 = 8;
 
+/// Draft-only.
+#[pyfunction(name = "_draft_sprt_stats")]
+pub fn draft_sprt_stats_py(py: Python<'_>) -> PyResult<Option<Py<pyo3::types::PyDict>>> {
+    let Some(s) = kornia_3d::ransac::draft::take_last_sprt_stats() else {
+        return Ok(None);
+    };
+    let d = pyo3::types::PyDict::new(py);
+    d.set_item("models_verified", s.models_verified)?;
+    d.set_item("sprt_rejections", s.sprt_rejections)?;
+    d.set_item("bound_rejections", s.bound_rejections)?;
+    d.set_item("points_evaluated", s.points_evaluated)?;
+    d.set_item("tests_designed", s.tests_designed)?;
+    d.set_item("epsilon", s.epsilon)?;
+    d.set_item("delta", s.delta)?;
+    d.set_item("a", s.a)?;
+    d.set_item("active", s.active)?;
+    d.set_item("warmup_done", s.warmup_done)?;
+    d.set_item("lambda_hat", s.lambda_hat)?;
+    d.set_item("m_s", s.m_s)?;
+    d.set_item("t_m", s.t_m)?;
+    d.set_item("draws", s.draws)?;
+    Ok(Some(d.unbind()))
+}
+
 /// RANSAC threshold (pixels) of `find_homography` when the caller passes none
 /// and `refit=False`: without the final DLT on the tight core, the 16 px of
 /// `RansacParams::DEFAULT_HOMOGRAPHY` loses accuracy (#1463), so the previous
