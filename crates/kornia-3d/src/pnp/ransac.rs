@@ -646,7 +646,9 @@ fn solve_pnp_ransac_impl<R: Rng>(
         lo_scratch: RefCell::new(RefitScratch::default()),
     };
 
-    let threshold_sq = threshold * threshold;
+    // One squared threshold for every inlier test: the scorer's, the SPRT
+    // walk layout's (which takes the scorer's `f32` bound) and Wald's.
+    let threshold_sq = problem.threshold_sq;
     let scorer = ReprojectionScorer::new(threshold_sq);
     let mut termination =
         PnpTermination::new(params.max_iterations, n, num_valid, sample_size, confidence);
@@ -1347,7 +1349,8 @@ enum PnpWalkPoints {
 /// The walk layout of [`PnpProblem`].
 struct PnpWalkLayout {
     points: PnpWalkPoints,
-    /// [`ReprojectionScorer`]'s `f32` bound for the squared threshold.
+    /// The `f32` bound of [`ReprojectionScorer`] at the problem's squared
+    /// threshold, taken from the scorer itself.
     bound: f32,
 }
 
@@ -1363,7 +1366,7 @@ impl ChunkWalk for PnpProblem<'_> {
                 Some(points) => PnpWalkPoints::Pinhole(points.permuted(perm)),
                 None => PnpWalkPoints::PerPoint(perm.to_vec()),
             },
-            bound: f32_bound_at_most(self.threshold_sq),
+            bound: ReprojectionScorer::new(self.threshold_sq).bound,
         }
     }
 
@@ -3718,9 +3721,10 @@ mod tests {
     }
 
     /// The draft verifier arms, in the order the knob lists them.
-    const VERIFIER_KINDS: [VerifierKind; 5] = [
+    const VERIFIER_KINDS: [VerifierKind; 6] = [
         VerifierKind::None,
         VerifierKind::Wald,
+        VerifierKind::WaldFast,
         VerifierKind::ChumMatas,
         VerifierKind::Adaptive,
         VerifierKind::AdaptiveTimed,
@@ -3892,73 +3896,6 @@ mod tests {
         Ok(())
     }
 
-    /// The SPRT walk's residuals are `PointResidual::residual`'s bit for bit
-    /// for AP3P and EPnP candidates, pinhole and distorted, on whichever walk
-    /// this CPU dispatches to (the AVX2+FMA instance on such x86_64 CPUs,
-    /// where `f32::mul_add` is one instruction rather than a call) and on the
-    /// portable loop.
-    #[test]
-    fn sprt_walk_writes_point_residuals() {
-        use crate::ransac::engine::full_walk_residuals;
-        let (r_gt, t_gt) = pose_gt();
-        let mut lcg = 0x5EED_u64;
-        let mut next = || {
-            lcg = lcg
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (lcg >> 40) as f32 / (1u64 << 24) as f32
-        };
-        let n = 300;
-        let world: Vec<Vec3AF32> = (0..n)
-            .map(|_| Vec3AF32::new(next() - 0.5, next() - 0.5, 0.3 * next() - 0.15))
-            .collect();
-        let mut image = project_exact(&world, &r_gt, &t_gt);
-        for (i, uv) in image.iter_mut().enumerate() {
-            if i % 2 == 0 {
-                *uv = Vec2F32::new(1280.0 * next(), 960.0 * next());
-            } else {
-                *uv += Vec2F32::new(2.0 * (next() - 0.5), 2.0 * (next() - 0.5));
-            }
-        }
-        let distortion = PolynomialDistortion {
-            k1: -0.35,
-            k2: 0.08,
-            k3: 0.0,
-            k4: 0.0,
-            k5: 0.0,
-            k6: 0.0,
-            p1: 0.002,
-            p2: -0.001,
-        };
-        let k = k_default();
-        for base in [PnPMethod::AP3PDefault, PnPMethod::EPnPDefault] {
-            let mut problem = pnp_problem(&world, &image, &k, &base);
-            let mut rng = StdRng::seed_from_u64(9);
-            let mut sample = vec![0; problem.sample_size()];
-            let mut models = Vec::new();
-            while models.len() < 20 {
-                crate::ransac::sample_distinct_indices(&mut rng, n, &mut sample);
-                if !problem.check_sample(&sample) {
-                    continue;
-                }
-                problem.fit_minimal(&sample);
-                models.extend(problem.candidates().iter().cloned());
-            }
-            let mut distorted = pnp_problem(&world, &image, &k, &base);
-            distorted.distortion = Some(&distortion);
-            for p in [&problem, &distorted] {
-                for model in &models {
-                    let (dispatched, portable) = full_walk_residuals(p, model);
-                    for i in 0..n {
-                        let expected = p.residual(model, i).to_bits();
-                        assert_eq!(dispatched[i].to_bits(), expected, "{base:?} point {i}");
-                        assert_eq!(portable[i].to_bits(), expected, "{base:?} point {i}");
-                    }
-                }
-            }
-        }
-    }
-
     /// Checks that `chunk_inliers` counts, on every chunk of the walk layout
     /// and on every single position, the correspondences `score_full` marks
     /// there, and that a full `chunk_walk` from `start` counts its support,
@@ -3995,7 +3932,7 @@ mod tests {
                 assert_eq!(k, marked(p, p + 1), "{name}: position {p}");
             }
             let mut points = 0;
-            let outcome = chunk_walk(problem, &layout, &prepared, start, None, 0, &mut points);
+            let outcome = chunk_walk(problem, &layout, &prepared, start, None, 0, 0, &mut points);
             assert_eq!(
                 outcome,
                 WalkOutcome::Accepted { inliers: support },
@@ -4052,7 +3989,7 @@ mod tests {
             p2: -0.001,
         };
         let k = k_default();
-        let mut order = VisitOrder::new(N, 0);
+        let mut order = VisitOrder::new(N);
         let perm = order.permutation().to_vec();
         for base in [PnPMethod::AP3PDefault, PnPMethod::EPnPDefault] {
             let mut arrays = pnp_problem(&world, &image, &k, &base);
@@ -4264,12 +4201,7 @@ mod tests {
         ] {
             let mut problem = pnp_problem(&world, &image, &k, &base);
             problem.threshold_sq = thresh_sq;
-            print_cost_calibration(
-                name,
-                &mut problem,
-                &mut ReprojectionScorer::new(thresh_sq),
-                thresh_sq,
-            );
+            print_cost_calibration(name, &mut problem, &mut ReprojectionScorer::new(thresh_sq));
         }
     }
 }

@@ -1,11 +1,10 @@
-//! The SPRT walk shared by the Chum-Matas and adaptive SPRT verifiers.
+//! The chunked SPRT walk shared by the Chum-Matas, adaptive and fast Wald
+//! SPRT verifiers.
 
-use super::{PointResidual, Problem, Workspace};
+use super::Problem;
 use crate::ransac::residuals::WalkIsa;
 use rand::{rngs::StdRng, seq::SliceRandom, RngExt, SeedableRng};
 
-/// Draws between reshuffles of the base evaluation order.
-const RESHUFFLE_PERIOD: usize = 16;
 /// Points per step of [`chunk_walk`]: the SPRT and the exact bound are
 /// checked after each chunk.
 pub(crate) const CHUNK: usize = 16;
@@ -116,58 +115,34 @@ pub struct SprtStats {
 
 /// The order in which a verifier visits the observations.
 ///
-/// One base permutation, reshuffled at most once per draw, on draws with
-/// `draws % 16 == phase`, and rotated by a random offset per candidate: O(1)
-/// per candidate, and each point occupies each visit slot with probability
-/// 1/n.
+/// One permutation for the whole run, rotated by a random offset per
+/// candidate, as in VSAC and OpenCV: O(1) per candidate, and each point
+/// occupies each visit slot with probability 1/n. The permutation never
+/// changes, so a layout built from [`Self::permutation`] stays valid for the
+/// whole run.
 ///
 /// The order draws from its own generator, seeded from the population, never
 /// from the run's: an SPRT run then draws the same minimal samples as the run
 /// without a verifier until a verification decision changes its course.
 pub(crate) struct VisitOrder {
     order: Vec<usize>,
-    reshuffle_phase: usize,
     rng: StdRng,
-    /// Draw of the last reshuffle.
-    shuffled_at: Option<usize>,
 }
 
 impl VisitOrder {
-    /// A shuffled order over `population` points. The base permutation is
-    /// shuffled once here, from the order's own seeded generator, so no walk
-    /// ever follows the input order (sorted by confidence or score, which
-    /// breaks SPRT's random-order assumption), whatever the draw of its
-    /// first reshuffle.
-    pub(crate) fn new(population: usize, reshuffle_phase: usize) -> Self {
+    /// A shuffled order over `population` points. The permutation is
+    /// shuffled here, from the order's own seeded generator, so no walk
+    /// follows the input order (sorted by confidence or score, which breaks
+    /// SPRT's random-order assumption).
+    pub(crate) fn new(population: usize) -> Self {
         let mut order: Vec<usize> = (0..population).collect();
         let mut rng = StdRng::seed_from_u64(VISIT_SEED ^ population as u64);
         order.shuffle(&mut rng);
-        Self {
-            order,
-            reshuffle_phase,
-            rng,
-            shuffled_at: None,
-        }
-    }
-
-    /// Reshuffle if `draws` calls for it and the order was not reshuffled on
-    /// this draw yet, and return the random start offset of this candidate's
-    /// walk.
-    pub(crate) fn start(&mut self, draws: usize) -> usize {
-        let n = self.order.len();
-        if n == 0 {
-            return 0;
-        }
-        if draws % RESHUFFLE_PERIOD == self.reshuffle_phase && self.shuffled_at != Some(draws) {
-            self.order.shuffle(&mut self.rng);
-            self.shuffled_at = Some(draws);
-        }
-        self.rng.random_range(0..n)
+        Self { order, rng }
     }
 
     /// A random start offset for a [`chunk_walk`], from the order's own
-    /// generator. Unlike [`Self::start`], it never reshuffles, so a layout
-    /// built from [`Self::permutation`] stays valid for the whole run.
+    /// generator.
     pub(crate) fn chunk_start(&mut self) -> usize {
         let n = self.order.len();
         if n == 0 {
@@ -250,25 +225,29 @@ pub(crate) enum WalkOutcome {
 /// `steps` is `(ln(delta/epsilon), ln((1-delta)/(1-epsilon)), ln A)`; `None`
 /// runs no SPRT. After each chunk of `len` positions with `k` inliers the
 /// log-likelihood ratio grows by `k ln(delta/epsilon) + (len - k)
-/// ln((1-delta)/(1-epsilon))`. Unless `best_support` is 0, a candidate whose
-/// inliers plus unvisited positions fall below it is rejected by the exact
-/// bound; that is checked first, so a chunk that triggers both counts as a
-/// bound rejection, as in the per-point walk. A chunk that straddles the end
-/// of the layout is counted in two calls and checked once. `points`
-/// accumulates the positions counted.
+/// ln((1-delta)/(1-epsilon))`. The SPRT rejects only once `grace` positions
+/// are visited; the ratio accumulates from the first position on. Unless
+/// `best_support` is 0, a candidate whose inliers plus unvisited positions
+/// fall below it is rejected by the exact bound, grace or not; that is
+/// checked first, so a chunk that triggers both counts as a bound rejection,
+/// as in the per-point walk. A chunk that straddles the end of the layout is
+/// counted in two calls and checked once. `points` accumulates the positions
+/// counted.
 ///
-/// Both tests run only at chunk ends. The bound, which never grows during a
+/// All tests run only at chunk ends. The bound, which never grows during a
 /// walk, then rejects at most `CHUNK - 1` points later than a per-point
 /// check. The SPRT rejects only where a per-point check would have rejected
 /// already (with `delta < epsilon` the ratio peaks right after an outlier),
 /// at most `CHUNK - 1` points later, and misses a crossing that the rest of
 /// its chunk takes back below `ln A`: it is conservative, never rejecting a
-/// model earlier.
+/// model earlier. For the same reason a `grace` that is not a chunk end
+/// lasts until the next chunk end (the last position, at the latest).
 ///
 /// The CPU is checked once per walk: the whole walk runs in one function
 /// compiled with the features of the kernels it counts with (AVX2 and FMA,
-/// NEON, or none), into which those kernels inline. The walk keeps no residuals: an accepted
-/// candidate is scored again by the preset scorer.
+/// NEON, or none), into which those kernels inline. The walk keeps no
+/// residuals: an accepted candidate is scored again by the preset scorer.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn chunk_walk<P: ChunkWalk>(
     problem: &P,
@@ -276,42 +255,35 @@ pub(crate) fn chunk_walk<P: ChunkWalk>(
     prepared: &P::Prepared,
     start: usize,
     steps: Option<(f64, f64, f64)>,
+    grace: usize,
     best_support: usize,
     points: &mut u64,
 ) -> WalkOutcome {
+    let (inlier_step, outlier_step, ln_a) = steps.unwrap_or((0.0, 0.0, f64::INFINITY));
+    let state = WalkState {
+        llr: 0.0,
+        inliers: 0,
+        tested: 0,
+        n: problem.num_observations(),
+        grace,
+        best_support,
+        ln_a,
+    };
+    let steps = (inlier_step, outlier_step);
     match WalkIsa::detect() {
         #[cfg(target_arch = "x86_64")]
         WalkIsa::Avx2Fma(token) => {
             // SAFETY: the token proves this CPU has AVX2 and FMA, the
             // features `chunk_walk_avx2_fma` is compiled with.
-            unsafe {
-                chunk_walk_avx2_fma(
-                    token,
-                    problem,
-                    layout,
-                    prepared,
-                    start,
-                    steps,
-                    best_support,
-                    points,
-                )
-            }
+            unsafe { chunk_walk_avx2_fma(token, problem, layout, prepared, start, steps, state) }
+                .finish(points)
         }
         #[cfg(target_arch = "aarch64")]
         WalkIsa::Neon => {
             // SAFETY: NEON is baseline on aarch64, the feature
             // `chunk_walk_neon` is compiled with.
-            unsafe {
-                chunk_walk_neon(
-                    problem,
-                    layout,
-                    prepared,
-                    start,
-                    steps,
-                    best_support,
-                    points,
-                )
-            }
+            unsafe { chunk_walk_neon(problem, layout, prepared, start, steps, state) }
+                .finish(points)
         }
         WalkIsa::Scalar => chunk_walk_loop(
             WalkIsa::Scalar,
@@ -320,9 +292,9 @@ pub(crate) fn chunk_walk<P: ChunkWalk>(
             prepared,
             start,
             steps,
-            best_support,
-            points,
-        ),
+            state,
+        )
+        .finish(points),
     }
 }
 
@@ -334,10 +306,9 @@ fn chunk_walk_neon<P: ChunkWalk>(
     layout: &P::Layout,
     prepared: &P::Prepared,
     start: usize,
-    steps: Option<(f64, f64, f64)>,
-    best_support: usize,
-    points: &mut u64,
-) -> WalkOutcome {
+    steps: (f64, f64),
+    state: WalkState,
+) -> Walked {
     chunk_walk_loop(
         WalkIsa::Neon,
         problem,
@@ -345,15 +316,13 @@ fn chunk_walk_neon<P: ChunkWalk>(
         prepared,
         start,
         steps,
-        best_support,
-        points,
+        state,
     )
 }
 
 /// [`chunk_walk_loop`] with the AVX2+FMA kernels, compiled with those
 /// features; `token` proves them.
 #[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma")]
 fn chunk_walk_avx2_fma<P: ChunkWalk>(
     token: crate::ransac::residuals::Avx2Fma,
@@ -361,10 +330,9 @@ fn chunk_walk_avx2_fma<P: ChunkWalk>(
     layout: &P::Layout,
     prepared: &P::Prepared,
     start: usize,
-    steps: Option<(f64, f64, f64)>,
-    best_support: usize,
-    points: &mut u64,
-) -> WalkOutcome {
+    steps: (f64, f64),
+    state: WalkState,
+) -> Walked {
     chunk_walk_loop(
         WalkIsa::Avx2Fma(token),
         problem,
@@ -372,12 +340,11 @@ fn chunk_walk_avx2_fma<P: ChunkWalk>(
         prepared,
         start,
         steps,
-        best_support,
-        points,
+        state,
     )
 }
 
-/// A walk's running state.
+/// A walk's running state and its limits.
 struct WalkState {
     /// Log-likelihood ratio so far.
     llr: f64,
@@ -385,31 +352,46 @@ struct WalkState {
     inliers: usize,
     /// Positions visited.
     tested: usize,
+    /// Number of positions.
+    n: usize,
+    /// Positions visited before the SPRT may reject.
+    grace: usize,
+    /// Support the candidate must reach (0: no bound).
+    best_support: usize,
+    /// The SPRT rejects above this ratio.
+    ln_a: f64,
 }
 
 impl WalkState {
     /// Add a chunk of `len` positions with `k` inliers that grows the ratio
     /// by `step`, and return the outcome if the bound or the SPRT rejects.
     #[inline(always)]
-    fn after_chunk(
-        &mut self,
-        len: usize,
-        k: usize,
-        step: f64,
-        n: usize,
-        best_support: usize,
-        ln_a: f64,
-    ) -> Option<WalkOutcome> {
+    fn after_chunk(&mut self, len: usize, k: usize, step: f64) -> Option<WalkOutcome> {
         self.tested += len;
         self.inliers += k;
-        if best_support > 0 && self.inliers + (n - self.tested) < best_support {
+        if self.best_support > 0 && self.inliers + (self.n - self.tested) < self.best_support {
             return Some(WalkOutcome::RejectedBound);
         }
         self.llr += step;
-        (self.llr > ln_a).then_some(WalkOutcome::RejectedSprt {
+        (self.llr > self.ln_a && self.tested >= self.grace).then_some(WalkOutcome::RejectedSprt {
             tested: self.tested,
             inliers: self.inliers,
         })
+    }
+}
+
+/// How a walk ended and how many positions it counted.
+struct Walked {
+    outcome: WalkOutcome,
+    tested: usize,
+}
+
+impl Walked {
+    /// Add the positions counted to `points` and return the outcome.
+    #[inline(always)]
+    fn finish(self, points: &mut u64) -> WalkOutcome {
+        *points += self.tested as u64;
+        self.outcome
     }
 }
 
@@ -417,7 +399,6 @@ impl WalkState {
 /// `isa` is a constant. Chunks that fit before the end of the layout run in
 /// a tight loop; the chunk across the end and a short last chunk take the
 /// general path.
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn chunk_walk_loop<P: ChunkWalk>(
     isa: WalkIsa,
@@ -425,12 +406,10 @@ fn chunk_walk_loop<P: ChunkWalk>(
     layout: &P::Layout,
     prepared: &P::Prepared,
     start: usize,
-    steps: Option<(f64, f64, f64)>,
-    best_support: usize,
-    points: &mut u64,
-) -> WalkOutcome {
-    let n = problem.num_observations();
-    let (inlier_step, outlier_step, ln_a) = steps.unwrap_or((0.0, 0.0, f64::INFINITY));
+    (inlier_step, outlier_step): (f64, f64),
+    mut state: WalkState,
+) -> Walked {
+    let n = state.n;
     let chunk_step =
         |len: usize, k: usize| k as f64 * inlier_step + (len - k) as f64 * outlier_step;
     // The ratio's growth for a full chunk with `k` inliers.
@@ -438,11 +417,6 @@ fn chunk_walk_loop<P: ChunkWalk>(
     for (k, step) in full_step.iter_mut().enumerate() {
         *step = chunk_step(CHUNK, k);
     }
-    let mut state = WalkState {
-        llr: 0.0,
-        inliers: 0,
-        tested: 0,
-    };
     let mut position = if n == 0 { 0 } else { start % n };
     let outcome = 'walk: loop {
         while position + CHUNK <= n && state.tested + CHUNK <= n {
@@ -450,7 +424,7 @@ fn chunk_walk_loop<P: ChunkWalk>(
             debug_assert!(k <= CHUNK);
             position += CHUNK;
             let step = full_step[k.min(CHUNK)];
-            if let Some(outcome) = state.after_chunk(CHUNK, k, step, n, best_support, ln_a) {
+            if let Some(outcome) = state.after_chunk(CHUNK, k, step) {
                 break 'walk outcome;
             }
         }
@@ -473,33 +447,37 @@ fn chunk_walk_loop<P: ChunkWalk>(
             position += len;
         }
         let step = chunk_step(len, k);
-        if let Some(outcome) = state.after_chunk(len, k, step, n, best_support, ln_a) {
+        if let Some(outcome) = state.after_chunk(len, k, step) {
             break outcome;
         }
     };
-    *points += state.tested as u64;
-    outcome
+    Walked {
+        outcome,
+        tested: state.tested,
+    }
 }
 
 /// A verifier's chunked walk: its visit order and the problem's layout in
 /// that order, built on the first walk (verifiers are built before they see
 /// the problem). Nothing is allocated after the first walk.
-// No verifier walks in chunks yet.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ChunkWalker<L> {
     order: VisitOrder,
     layout: Option<L>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<L> ChunkWalker<L> {
     /// A walker over `population` observations, in an order shuffled once
     /// here from its own seeded generator.
     pub(crate) fn new(population: usize) -> Self {
         Self {
-            order: VisitOrder::new(population, 0),
+            order: VisitOrder::new(population),
             layout: None,
         }
+    }
+
+    /// Number of observations.
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
     }
 
     /// [`chunk_walk`] of `model` from a random start; builds the layout of
@@ -509,6 +487,7 @@ impl<L> ChunkWalker<L> {
         problem: &P,
         model: &P::Model,
         steps: Option<(f64, f64, f64)>,
+        grace: usize,
         best_support: usize,
         points: &mut u64,
     ) -> WalkOutcome {
@@ -529,181 +508,17 @@ impl<L> ChunkWalker<L> {
             &prepared,
             start,
             steps,
+            grace,
             best_support,
             points,
         )
     }
-}
 
-/// Walk the points from `start`, writing every visited residual to
-/// `ws.residuals`.
-///
-/// `steps` is `(ln(delta/epsilon), ln((1-delta)/(1-epsilon)), ln A)`; `None`
-/// runs no SPRT. A finite `residual <= threshold` is an inlier. Unless
-/// `best_support` is 0, a candidate whose inliers plus unvisited points fall
-/// below it is rejected by the exact bound. A full walk sets
-/// `ws.residuals_complete`. `points` accumulates the residual evaluations.
-///
-/// On x86_64 CPUs with AVX2 and FMA the loop runs in one function compiled
-/// with those features, so the residual inlines into it: the Sampson terms'
-/// fused multiply-adds and PnP's `f32::mul_add` become single instructions
-/// instead of a call per point. The residuals are the same bits on either
-/// path (`mul_add` rounds once on both, and Rust never fuses `a * b + c`).
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub(crate) fn walk<P: PointResidual>(
-    problem: &P,
-    model: &P::Model,
-    order: &VisitOrder,
-    start: usize,
-    threshold: f64,
-    steps: Option<(f64, f64, f64)>,
-    best_support: usize,
-    ws: &mut Workspace,
-    points: &mut u64,
-) -> WalkOutcome {
-    #[cfg(target_arch = "x86_64")]
-    if crate::ransac::residuals::x86_simd() {
-        // SAFETY: `x86_simd` checked at runtime that this CPU has AVX2 and
-        // FMA, the features `walk_avx2_fma` is compiled with.
-        return unsafe {
-            walk_avx2_fma(
-                problem,
-                model,
-                order,
-                start,
-                threshold,
-                steps,
-                best_support,
-                ws,
-                points,
-            )
-        };
+    /// Whether the layout was built, i.e. whether any candidate was walked.
+    #[cfg(test)]
+    pub(crate) fn walked(&self) -> bool {
+        self.layout.is_some()
     }
-    walk_loop(
-        problem,
-        model,
-        order,
-        start,
-        threshold,
-        steps,
-        best_support,
-        ws,
-        points,
-    )
-}
-
-/// [`walk_loop`] compiled with AVX2 and FMA.
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx2,fma")]
-fn walk_avx2_fma<P: PointResidual>(
-    problem: &P,
-    model: &P::Model,
-    order: &VisitOrder,
-    start: usize,
-    threshold: f64,
-    steps: Option<(f64, f64, f64)>,
-    best_support: usize,
-    ws: &mut Workspace,
-    points: &mut u64,
-) -> WalkOutcome {
-    walk_loop(
-        problem,
-        model,
-        order,
-        start,
-        threshold,
-        steps,
-        best_support,
-        ws,
-        points,
-    )
-}
-
-/// The walk itself (see [`walk`]), inlined into each instance.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn walk_loop<P: PointResidual>(
-    problem: &P,
-    model: &P::Model,
-    order: &VisitOrder,
-    start: usize,
-    threshold: f64,
-    steps: Option<(f64, f64, f64)>,
-    best_support: usize,
-    ws: &mut Workspace,
-    points: &mut u64,
-) -> WalkOutcome {
-    let n = order.len();
-    let residual_of = problem.residual_fn(model);
-    let residuals = &mut ws.residuals[..n];
-    let (inlier_step, outlier_step, ln_a) = steps.unwrap_or((0.0, 0.0, f64::INFINITY));
-    let split = start.min(n);
-    let visits = order.order[split..].iter().chain(&order.order[..split]);
-    let mut llr = 0.0;
-    let mut inliers = 0usize;
-    for (k, &index) in visits.enumerate() {
-        let residual = residual_of(index);
-        *points += 1;
-        residuals[index] = residual;
-        if residual.is_finite() && residual <= threshold {
-            inliers += 1;
-            llr += inlier_step;
-        } else {
-            if best_support > 0 && inliers + (n - k - 1) < best_support {
-                return WalkOutcome::RejectedBound;
-            }
-            llr += outlier_step;
-            if llr > ln_a {
-                return WalkOutcome::RejectedSprt {
-                    tested: k + 1,
-                    inliers,
-                };
-            }
-        }
-    }
-    ws.residuals_complete = true;
-    WalkOutcome::Accepted { inliers }
-}
-
-/// The residuals a full walk of `model` writes, from start 0, through the
-/// dispatched [`walk`] and through the portable loop.
-#[cfg(test)]
-pub(crate) fn full_walk_residuals<P: PointResidual>(
-    problem: &P,
-    model: &P::Model,
-) -> (Vec<f64>, Vec<f64>) {
-    let n = problem.num_observations();
-    let order = VisitOrder::new(n, 0);
-    let mut ws = Workspace::new(vec![false; n]);
-    let mut points = 0u64;
-    let mut run = |dispatched: bool| {
-        ws.residuals = vec![f64::NAN; n];
-        ws.residuals_complete = false;
-        let walk_fn = if dispatched {
-            walk::<P>
-        } else {
-            walk_loop::<P>
-        };
-        let outcome = walk_fn(
-            problem,
-            model,
-            &order,
-            0,
-            0.0,
-            None,
-            0,
-            &mut ws,
-            &mut points,
-        );
-        assert!(matches!(outcome, WalkOutcome::Accepted { .. }));
-        assert!(ws.residuals_complete);
-        std::mem::take(&mut ws.residuals)
-    };
-    let dispatched = run(true);
-    let portable = run(false);
-    (dispatched, portable)
 }
 
 /// Time the pieces of the SPRT cost model on `problem` and print
@@ -712,20 +527,18 @@ pub(crate) fn full_walk_residuals<P: PointResidual>(
 ///
 /// Fits 5000 random samples that pass `check_sample` (fit time includes
 /// `check_model`), then walks and batch-scores up to 2000 of their candidates
-/// in full (`steps = None`, `best_support = 0`). `sample_ns_per_draw` times
-/// drawing a minimal sample plus `check_sample` over 20000 draws, rejected
-/// draws included.
+/// in full. The walk is the verifiers' [`ChunkWalker::walk`] with no SPRT and
+/// no bound, from a random start, `prepare` included; batch scoring is
+/// `score_full`. `walk_ns_per_point / batch_ns_per_point` is
+/// [`SprtCosts::walk_ratio`]. `sample_ns_per_draw` times drawing a minimal
+/// sample plus `check_sample` over 20000 draws, rejected draws included.
 #[cfg(test)]
-pub(crate) fn print_cost_calibration<P, Sc>(
-    name: &str,
-    problem: &mut P,
-    scorer: &mut Sc,
-    thresh_sq: f64,
-) where
-    P: PointResidual,
+pub(crate) fn print_cost_calibration<P, Sc>(name: &str, problem: &mut P, scorer: &mut Sc)
+where
+    P: ChunkWalk,
     Sc: super::Scorer<P>,
 {
-    use rand::{rngs::StdRng, SeedableRng};
+    use super::Workspace;
     use std::hint::black_box;
     use std::time::Instant;
 
@@ -788,34 +601,26 @@ pub(crate) fn print_cost_calibration<P, Sc>(
             }
         }
     }
-    let order = VisitOrder::new(n, 0);
-    let mut ws = Workspace::new(vec![false; n]);
-    ws.residuals = vec![0.0; n];
+    let mut walker = ChunkWalker::new(n);
     let mut points = 0u64;
-    let mut walk_all = |problem: &P, ws: &mut Workspace, models: &[P::Model]| {
+    let mut walk_all = |problem: &P, models: &[P::Model]| {
         let mut inliers = 0usize;
         for model in models {
-            if let WalkOutcome::Accepted { inliers: i } = walk(
-                problem,
-                model,
-                &order,
-                0,
-                thresh_sq,
-                None,
-                0,
-                ws,
-                &mut points,
-            ) {
+            if let WalkOutcome::Accepted { inliers: i } =
+                walker.walk(problem, model, None, 0, 0, &mut points)
+            {
                 inliers += i;
             }
         }
         inliers
     };
-    black_box(walk_all(problem, &mut ws, &models[..200]));
+    // The warm-up also builds the walker's layout, once per run.
+    black_box(walk_all(problem, &models[..200]));
     let start = Instant::now();
-    black_box(walk_all(problem, &mut ws, &models));
+    black_box(walk_all(problem, &models));
     let walk_ns = start.elapsed().as_nanos() as f64 / (models.len() * n) as f64;
 
+    let mut ws = Workspace::new(vec![false; n]);
     let mut batch_all = |problem: &P, ws: &mut Workspace, models: &[P::Model]| {
         let mut support = 0usize;
         for model in models {
@@ -839,43 +644,49 @@ mod visit_order_tests {
     #[test]
     fn visit_order_never_starts_from_input_order() {
         const N: usize = 200;
-        for draws in [1usize, 5] {
-            let mut order = VisitOrder::new(N, 0);
-            let start = order.start(draws);
+        let mut order = VisitOrder::new(N);
+        for _ in 0..5 {
+            let start = order.chunk_start();
             let seq: Vec<usize> = order.order[start..]
                 .iter()
                 .chain(&order.order[..start])
                 .copied()
                 .collect();
             let all_steps_one = seq.windows(2).all(|w| (w[1] + N - w[0]) % N == 1);
-            assert!(
-                !all_steps_one,
-                "walk at draw {draws} follows the input order"
-            );
+            assert!(!all_steps_one, "walk from {start} follows the input order");
         }
     }
 }
 
+/// A test problem for the chunked walk and its verifiers.
 #[cfg(test)]
-mod chunk_walk_tests {
+pub(crate) mod test_problem {
+    use super::super::PointResidual;
     use super::*;
     use std::cell::{Cell, RefCell};
 
     /// Observation `i` is an inlier of every model when `flags[i]`. Records
     /// the range of every `chunk_inliers` call and counts the layouts built.
-    struct Flags {
-        flags: Vec<bool>,
-        calls: RefCell<Vec<(usize, usize)>>,
-        layouts: Cell<usize>,
+    /// Its [`PointResidual::residual`] is 0 for an inlier and `+inf` for an
+    /// outlier, for verifiers that compare residuals with a threshold.
+    pub(crate) struct Flags {
+        pub flags: Vec<bool>,
+        pub calls: RefCell<Vec<(usize, usize)>>,
+        pub layouts: Cell<usize>,
     }
 
     impl Flags {
-        fn new(flags: Vec<bool>) -> Self {
+        pub(crate) fn new(flags: Vec<bool>) -> Self {
             Self {
                 flags,
                 calls: RefCell::new(Vec::new()),
                 layouts: Cell::new(0),
             }
+        }
+
+        /// `n` observations of which the first `inliers` are inliers.
+        pub(crate) fn first(n: usize, inliers: usize) -> Self {
+            Self::new((0..n).map(|i| i < inliers).collect())
         }
     }
 
@@ -894,6 +705,16 @@ mod chunk_walk_tests {
 
         fn candidates(&self) -> &[()] {
             &[]
+        }
+    }
+
+    impl PointResidual for Flags {
+        fn residual(&self, _model: &(), index: usize) -> f64 {
+            if self.flags[index] {
+                0.0
+            } else {
+                f64::INFINITY
+            }
         }
     }
 
@@ -921,6 +742,12 @@ mod chunk_walk_tests {
             layout[start..end].iter().filter(|&&inlier| inlier).count()
         }
     }
+}
+
+#[cfg(test)]
+mod chunk_walk_tests {
+    use super::test_problem::Flags;
+    use super::*;
 
     /// Steps of the test with `epsilon` 0.5, `delta` 0.05 and `A` 10: a
     /// per-point walk rejects after four straight outliers.
@@ -945,6 +772,7 @@ mod chunk_walk_tests {
             &(),
             start,
             steps,
+            0,
             best_support,
             &mut points,
         );
@@ -979,7 +807,7 @@ mod chunk_walk_tests {
         for _ in 0..3 {
             inliers.calls.borrow_mut().clear();
             let mut points = 0;
-            let outcome = walker.walk(&inliers, &(), steps(), 0, &mut points);
+            let outcome = walker.walk(&inliers, &(), steps(), 0, 0, &mut points);
             assert_eq!(outcome, WalkOutcome::Accepted { inliers: N });
             assert_eq!(points, N as u64);
             let mut visits = [0usize; N];

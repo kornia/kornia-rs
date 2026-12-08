@@ -55,6 +55,7 @@ mod sprt;
 mod sprt_adaptive;
 mod sprt_cm08;
 mod sprt_design;
+mod sprt_wald_fast;
 mod sprt_walk;
 mod termination;
 
@@ -74,9 +75,7 @@ pub(crate) use sprt_walk::ChunkWalk;
 pub(crate) use sprt_walk::SprtCosts;
 pub use sprt_walk::SprtStats;
 #[cfg(test)]
-pub(crate) use sprt_walk::{
-    chunk_walk, full_walk_residuals, print_cost_calibration, VisitOrder, WalkOutcome, CHUNK,
-};
+pub(crate) use sprt_walk::{chunk_walk, print_cost_calibration, VisitOrder, WalkOutcome, CHUNK};
 pub(crate) use termination::AdaptiveCap;
 pub use termination::TerminationReason;
 #[cfg(test)]
@@ -135,19 +134,6 @@ pub(crate) trait Problem {
 pub(crate) trait PointResidual: Problem {
     /// Residual of observation `index` under `model`.
     fn residual(&self, model: &Self::Model, index: usize) -> f64;
-
-    /// [`Self::residual`] of `model` as a function of the index, with the
-    /// per-model preparation (coefficient layout, lifting) done once. A walk
-    /// over many points of one candidate calls this once. Each value equals
-    /// [`Self::residual`]'s bit for bit.
-    ///
-    /// The closure inlines into the SPRT walk, so an implementation whose
-    /// residual uses `mul_add` gets the walk's FMA instance's instructions.
-    #[inline]
-    fn residual_fn<'a>(&'a self, model: &'a Self::Model) -> impl Fn(usize) -> f64 + 'a {
-        #[inline(always)]
-        move |index| self.residual(model, index)
-    }
 }
 
 /// Draws minimal samples.
@@ -905,6 +891,34 @@ mod tests {
 
         fn candidates(&self) -> &[f64] {
             self.candidate.as_slice()
+        }
+    }
+
+    /// [`Count`]'s inlier test on a permuted copy of the values.
+    impl ChunkWalk for Values {
+        type Layout = Vec<f64>;
+        type Prepared = f64;
+
+        fn walk_layout(&self, perm: &[usize]) -> Vec<f64> {
+            perm.iter().map(|&i| self.values[i]).collect()
+        }
+
+        fn prepare(&self, model: &f64) -> f64 {
+            *model
+        }
+
+        fn chunk_inliers(
+            &self,
+            layout: &Vec<f64>,
+            model: &f64,
+            _isa: crate::ransac::residuals::WalkIsa,
+            start: usize,
+            end: usize,
+        ) -> usize {
+            layout[start..end]
+                .iter()
+                .filter(|&&x| (x - model).abs() < 0.5)
+                .count()
         }
     }
 
@@ -2068,6 +2082,69 @@ mod tests {
         assert_eq!(full_best.model, pruned_best.model);
         assert_eq!(full_best.score, pruned_best.score);
         assert_eq!(full_best.score.support, 40);
+    }
+
+    /// A-SPRT's warm-up scores every model in full: the supports it records
+    /// are the scorer's unbounded scores of the warm-up models, in draw
+    /// order, it walks none of them, and it counts their points. Past the
+    /// warm-up, those scores are the supports `lambda` is estimated from,
+    /// and the scorer prunes again.
+    #[test]
+    fn asprt_warmup_uses_scorer_supports() {
+        use super::sprt_adaptive::{estimate_random_support, AdaptiveSprtVerifier, AsprtParams};
+        let warmup = AsprtParams::VSAC.warmup_models;
+        let run_asprt = |draws: usize| {
+            let mut problem = forty_percent_inliers();
+            let n = problem.num_observations();
+            let mut parts = Components {
+                sampler: UniformDraw,
+                verifier: AdaptiveSprtVerifier::<Vec<f64>>::new(
+                    AsprtParams::VSAC,
+                    SprtCosts::F7,
+                    n,
+                ),
+                scorer: PruningCount::default(),
+                schedule: NoSchedule,
+                termination: Budget {
+                    max: draws,
+                    ..Default::default()
+                },
+            };
+            let mut best = Incumbent::new(vec![false; n]);
+            let mut ws = Workspace::new(vec![false; n]);
+            run(
+                &mut problem,
+                &mut parts,
+                &mut best,
+                &mut ws,
+                &mut StdRng::seed_from_u64(5),
+            );
+            (parts.verifier, parts.scorer, n)
+        };
+
+        // The whole budget inside the warm-up.
+        let (v, scorer, n) = run_asprt(warmup);
+        let stats = v.stats();
+        assert!(!stats.warmup_done);
+        assert!(!v.walked());
+        assert_eq!(scorer.bounded, vec![false; warmup]);
+        let scored: Vec<usize> = scorer.results.iter().flatten().copied().collect();
+        assert_eq!(scored.len(), warmup);
+        assert!(scored.contains(&40) && scored.contains(&1), "{scored:?}");
+        assert_eq!(v.warmup_supports(), scored);
+        assert_eq!(stats.points_evaluated, (warmup * n) as u64);
+
+        // Past it, on the same draws.
+        let (v, scorer, _) = run_asprt(3 * warmup);
+        let stats = v.stats();
+        assert!(stats.warmup_done && stats.active, "{stats:?}");
+        assert!(v.walked());
+        assert!(scorer.bounded[..warmup].iter().all(|&bounded| !bounded));
+        assert!(scorer.bounded[warmup..].iter().all(|&bounded| bounded));
+        let mut first: Vec<usize> = scorer.results[..warmup].iter().flatten().copied().collect();
+        assert_eq!(first, scored);
+        assert_eq!(stats.lambda_hat, estimate_random_support(&mut first, n));
+        assert_eq!(v.warmup_supports(), first);
     }
 
     #[test]

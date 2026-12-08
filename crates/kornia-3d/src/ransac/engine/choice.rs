@@ -3,17 +3,20 @@
 use super::draft::{draft_flags, record_sprt_stats, VerifierKind};
 use super::sprt_adaptive::{AdaptiveSprtVerifier, AsprtParams};
 use super::sprt_cm08::{ChumMatasVerifier, Cm08Params};
-use super::sprt_walk::{SprtCosts, SprtStats};
+use super::sprt_wald_fast::WaldFastVerifier;
+use super::sprt_walk::{ChunkWalk, SprtCosts, SprtStats};
 use super::{
-    run, Components, Incumbent, MinimalSampler, NoVerifier, PointResidual, Schedule, Scorer,
-    SprtVerifier, Termination, TerminationReason, Verifier, Workspace,
+    run, Components, Incumbent, MinimalSampler, NoVerifier, PointResidual, Problem, Schedule,
+    Scorer, SprtVerifier, Termination, TerminationReason, Verifier, Workspace,
 };
 use crate::ransac::sprt::SPRTConfig;
 use rand::Rng;
 
-/// Prior inlier ratio of the `verifier=wald` arm (the Python default).
+/// Prior inlier ratio of the `verifier=wald` and `verifier=wald-fast` arms
+/// (the Python default).
 const WALD_EPSILON: f64 = 0.5;
-/// Bad-model inlier ratio of the `verifier=wald` arm (the Python default).
+/// Bad-model inlier ratio of the `verifier=wald` and `verifier=wald-fast`
+/// arms (the Python default).
 const WALD_DELTA: f64 = 0.01;
 
 #[cfg(test)]
@@ -28,27 +31,33 @@ pub(crate) fn set_cm08_for_test(params: Option<Cm08Params>) {
     CM08_OVERRIDE.with(|o| o.set(params));
 }
 
-/// The verifier of one run. Each variant runs its own monomorphized loop
+/// The verifier of one run, for problems whose chunked-walk layout is `L`
+/// ([`ChunkWalk::Layout`]). Each variant runs its own monomorphized loop
 /// ([`Self::run`]).
-pub(crate) enum VerifierChoice {
+pub(crate) enum VerifierChoice<L> {
     /// No verifier.
     None,
-    /// Wald's SPRT.
+    /// Wald's SPRT, as on `main`.
     Wald(SprtVerifier),
+    /// Wald's SPRT decision rule on the chunked walk.
+    WaldFast(WaldFastVerifier<L>),
     /// Chum-Matas 2008 SPRT.
-    ChumMatas(ChumMatasVerifier),
+    ChumMatas(ChumMatasVerifier<L>),
     /// VSAC adaptive SPRT with a constant `t_M`.
-    Adaptive(AdaptiveSprtVerifier<false>),
+    Adaptive(AdaptiveSprtVerifier<L, false>),
     /// VSAC adaptive SPRT with a measured `t_M`.
-    AdaptiveTimed(AdaptiveSprtVerifier<true>),
+    AdaptiveTimed(AdaptiveSprtVerifier<L, true>),
 }
 
-impl VerifierChoice {
-    /// The verifier `KORNIA_RANSAC_DRAFT` selects, for `population` points,
-    /// minimal samples of `sample_size` and the inclusive inlier test
-    /// `residual <= threshold`. `costs` and `cm08` are the preset's SPRT cost
-    /// model and initial Chum-Matas design; the order is reshuffled on draws
-    /// with `draws % 16 == reshuffle_phase`.
+impl<L> VerifierChoice<L> {
+    /// The verifier `KORNIA_RANSAC_DRAFT` selects, for `population` points
+    /// and minimal samples of `sample_size`. `costs` and `cm08` are the
+    /// preset's SPRT cost model and initial Chum-Matas design. Only Wald's
+    /// verifier reads `threshold` (its inclusive residual test `residual <=
+    /// threshold`) and `reshuffle_phase` (it reshuffles its order on draws
+    /// with `draws % 16 == reshuffle_phase`); the others use the problem's
+    /// own inlier test ([`ChunkWalk::chunk_inliers`]) and one visit order
+    /// per run.
     pub(crate) fn from_draft(
         costs: SprtCosts,
         cm08: Cm08Params,
@@ -68,26 +77,23 @@ impl VerifierChoice {
                 sample_size,
                 reshuffle_phase,
             )),
-            VerifierKind::ChumMatas => Self::ChumMatas(ChumMatasVerifier::new(
-                cm08,
-                costs,
-                threshold,
+            VerifierKind::WaldFast => Self::WaldFast(WaldFastVerifier::new(
+                SPRTConfig::new(WALD_EPSILON, WALD_DELTA),
                 population,
-                reshuffle_phase,
+                sample_size,
             )),
+            VerifierKind::ChumMatas => {
+                Self::ChumMatas(ChumMatasVerifier::new(cm08, costs, population))
+            }
             VerifierKind::Adaptive => Self::Adaptive(AdaptiveSprtVerifier::new(
                 AsprtParams::VSAC,
                 costs,
-                threshold,
                 population,
-                reshuffle_phase,
             )),
             VerifierKind::AdaptiveTimed => Self::AdaptiveTimed(AdaptiveSprtVerifier::new(
                 AsprtParams::VSAC,
                 costs,
-                threshold,
                 population,
-                reshuffle_phase,
             )),
         }
     }
@@ -95,7 +101,7 @@ impl VerifierChoice {
     /// Run the engine on `parts` verified by this verifier, then record its
     /// statistics, with the run's draw count, for
     /// [`super::draft::take_last_sprt_stats`] (`None` without a verifier or
-    /// with Wald's).
+    /// with `main`'s Wald verifier).
     ///
     /// Returns the draws, the termination reason and the schedule.
     pub(crate) fn run<P, S, Sc, Sch, T, R>(
@@ -107,7 +113,7 @@ impl VerifierChoice {
         rng: &mut R,
     ) -> (usize, TerminationReason, Sch)
     where
-        P: PointResidual,
+        P: PointResidual + ChunkWalk<Layout = L>,
         S: MinimalSampler<R>,
         Sc: Scorer<P>,
         Sch: Schedule<P, Sc, T, R>,
@@ -117,6 +123,9 @@ impl VerifierChoice {
         let (draws, reason, schedule, stats) = match self {
             Self::None => run_parts(problem, parts, best, ws, rng, |_| None),
             Self::Wald(v) => run_parts(problem, parts.with_verifier(v), best, ws, rng, |_| None),
+            Self::WaldFast(v) => run_parts(problem, parts.with_verifier(v), best, ws, rng, |v| {
+                Some(v.stats())
+            }),
             Self::ChumMatas(v) => run_parts(problem, parts.with_verifier(v), best, ws, rng, |v| {
                 Some(v.stats())
             }),
@@ -148,7 +157,7 @@ fn run_parts<P, S, V, Sc, Sch, T, R>(
     stats: impl FnOnce(&V) -> Option<SprtStats>,
 ) -> (usize, TerminationReason, Sch, Option<SprtStats>)
 where
-    P: PointResidual,
+    P: Problem,
     S: MinimalSampler<R>,
     V: Verifier<P, R>,
     Sc: Scorer<P>,
@@ -162,7 +171,8 @@ where
 
 /// `ln(1 - confidence)`, the log miss probability of the SPRT-corrected stop,
 /// when the draft knob asks for that stop and selects a verifier that keeps
-/// an SPRT history (Chum-Matas or adaptive); `None` otherwise.
+/// an SPRT history (Chum-Matas or adaptive; not Wald's, fast or not);
+/// `None` otherwise.
 pub(crate) fn draft_sprt_correction(confidence: f64) -> Option<f64> {
     let flags = draft_flags();
     let keeps_history = matches!(

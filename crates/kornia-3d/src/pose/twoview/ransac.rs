@@ -161,9 +161,10 @@ impl<'a> PointPairs<'a> {
 const SPRT_RESHUFFLE_PHASE: usize = 1;
 
 /// A two-view problem as [`run_two_view`] runs it: per-point residuals in
-/// the units of its scorer's `thresh_sq`, and the SPRT design of its minimal
-/// solver.
-trait TwoViewProblem: PointResidual<Model = Mat3F64> {
+/// the units of its scorer's `thresh_sq` (Wald's SPRT), its scorer's inlier
+/// test on a walk layout (the chunk-walk SPRT verifiers), and the SPRT design
+/// of its minimal solver.
+trait TwoViewProblem: PointResidual<Model = Mat3F64> + ChunkWalk {
     /// Cost model of the minimal solver for the SPRT verifiers.
     const SPRT_COSTS: SprtCosts;
     /// Initial Chum-Matas design.
@@ -181,19 +182,6 @@ fn finite_or_infinity(residual: f64) -> f64 {
         residual
     } else {
         f64::INFINITY
-    }
-}
-
-/// The Sampson distance of the model with row-major coefficients `m` at each
-/// index of `points`, non-finite as `+∞`. The CPU's rounding is detected
-/// once, not per point, so the closure inlines into the SPRT walk.
-#[inline]
-fn sampson_of<'a>(m: Coeffs, points: &'a PointPairs<'a>) -> impl Fn(usize) -> f64 + 'a {
-    let rounding = sampson::ScalarRounding::detect();
-    #[inline(always)]
-    move |index| {
-        let (x1, x2) = (points.x1[index], points.x2[index]);
-        finite_or_infinity(rounding.sampson(&m, x1, x2))
     }
 }
 
@@ -686,15 +674,12 @@ impl<const SAMPLE_SIZE: usize> Problem for FundamentalProblem<'_, SAMPLE_SIZE> {
 }
 
 impl<const SAMPLE_SIZE: usize> PointResidual for FundamentalProblem<'_, SAMPLE_SIZE> {
-    /// The Sampson distance [`SampsonScorer`] compares with `thresh_sq`.
+    /// The Sampson distance [`SampsonScorer`] compares with `thresh_sq`,
+    /// non-finite as `+∞`.
     #[inline]
     fn residual(&self, f: &Mat3F64, index: usize) -> f64 {
-        self.residual_fn(f)(index)
-    }
-
-    #[inline]
-    fn residual_fn<'a>(&'a self, f: &'a Mat3F64) -> impl Fn(usize) -> f64 + 'a {
-        sampson_of(coeffs(f), &self.points)
+        let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
+        finite_or_infinity(sampson::sampson(&coeffs(f), x1, x2))
     }
 }
 
@@ -1299,16 +1284,13 @@ impl<Sp: EssentialSpace> Problem for EssentialProblem<'_, Sp> {
 
 impl<Sp: EssentialSpace> PointResidual for EssentialProblem<'_, Sp> {
     /// The Sampson distance of the scoring matrix on the scoring points, which
-    /// [`EssentialSampsonScorer`] compares with `thresh_sq`.
+    /// [`EssentialSampsonScorer`] compares with `thresh_sq`, non-finite as
+    /// `+∞`.
     #[inline]
     fn residual(&self, e: &Mat3F64, index: usize) -> f64 {
-        self.residual_fn(e)(index)
-    }
-
-    /// Lifts `e` to its scoring matrix once.
-    #[inline]
-    fn residual_fn<'a>(&'a self, e: &'a Mat3F64) -> impl Fn(usize) -> f64 + 'a {
-        sampson_of(coeffs(&self.space.to_scoring_matrix(e)), &self.points)
+        let m = coeffs(&self.space.to_scoring_matrix(e));
+        let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
+        finite_or_infinity(sampson::sampson(&m, x1, x2))
     }
 }
 
@@ -1689,20 +1671,12 @@ impl Problem for HomographyProblem<'_> {
 }
 
 impl PointResidual for HomographyProblem<'_> {
-    /// The transfer error [`TransferScorer`] compares with `thresh_sq`.
+    /// The transfer error [`TransferScorer`] compares with `thresh_sq`,
+    /// non-finite as `+∞`.
     #[inline]
     fn residual(&self, h: &Mat3F64, index: usize) -> f64 {
-        self.residual_fn(h)(index)
-    }
-
-    #[inline]
-    fn residual_fn<'a>(&'a self, h: &'a Mat3F64) -> impl Fn(usize) -> f64 + 'a {
-        let c = coeffs(h);
-        #[inline(always)]
-        move |index| {
-            let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
-            finite_or_infinity(transfer::transfer(&c, x1, x2))
-        }
+        let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
+        finite_or_infinity(transfer::transfer(&coeffs(h), x1, x2))
     }
 }
 

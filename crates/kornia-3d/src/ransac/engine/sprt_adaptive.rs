@@ -1,8 +1,8 @@
 //! The adaptive SPRT of VSAC (Ivashechkin et al., 2021), Sec. 4.
 
 use super::sprt_design::{bernoulli_kl, optimal_threshold, SprtHistory, SprtTest};
-use super::sprt_walk::{walk, SprtCosts, SprtStats, VisitOrder, WalkOutcome};
-use super::{PointResidual, Verifier, VerifyContext, Workspace};
+use super::sprt_walk::{ChunkWalk, ChunkWalker, SprtCosts, SprtStats, WalkOutcome};
+use super::{Verifier, VerifyContext, Workspace};
 use rand::Rng;
 use std::time::Instant;
 
@@ -22,7 +22,7 @@ const MAX_INVERSE_THRESHOLD: f64 = 0.5;
 /// Warm-up and quantile constants of the adaptive SPRT.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AsprtParams {
-    /// Models walked in full before the first design.
+    /// Models scored in full before the first design.
     pub warmup_models: usize,
     /// Draws the warm-up lasts at least.
     pub warmup_draws: usize,
@@ -86,13 +86,25 @@ fn random_support_bound(lambda: f64, delta: f64, floor_z: f64) -> f64 {
 
 /// VSAC's adaptive SPRT: `delta` is the mean support of the warm-up models,
 /// `epsilon` follows the incumbent (LO included), and a gate switches the
-/// test off when it cannot pay for itself. `TIMED` measures `t_M` during the
-/// warm-up instead of taking it from [`SprtCosts`].
-pub(crate) struct AdaptiveSprtVerifier<const TIMED: bool = false> {
+/// test off when it cannot pay for itself.
+///
+/// The warm-up scores every model in full, as VSAC does: `verify` passes it
+/// without walking and asks [`run`](super::run) for a full score
+/// ([`Verifier::wants_full_score`]), whose support [`Verifier::observe_score`]
+/// records. After the warm-up an active test walks a candidate in chunks over
+/// the problem's walk layout `L` ([`ChunkWalker`]); an accepted candidate is
+/// scored again by the preset scorer.
+///
+/// `TIMED` measures `t_M` during the warm-up instead of taking it from
+/// [`SprtCosts`]: the mean fit time of the warm-up draws over the time the
+/// walk takes per point. The warm-up walks nothing, so that per-point time is
+/// the warm-up's full scores' measured seconds per point (from the end of
+/// `verify` to `observe_score`) times [`SprtCosts::walk_ratio`], the
+/// calibrated walk time per point over the scorer's.
+pub(crate) struct AdaptiveSprtVerifier<L, const TIMED: bool = false> {
     params: AsprtParams,
     costs: SprtCosts,
-    threshold: f64,
-    order: VisitOrder,
+    walker: ChunkWalker<L>,
     history: SprtHistory,
     /// Inlier counts of the warm-up models.
     supports: Vec<usize>,
@@ -102,38 +114,33 @@ pub(crate) struct AdaptiveSprtVerifier<const TIMED: bool = false> {
     fit_seconds: f64,
     fit_draws: usize,
     last_fit_draw: usize,
-    /// Seconds spent in warm-up walks, and the points they visited.
-    walk_seconds: f64,
-    walk_points: u64,
+    /// Seconds spent in warm-up full scores, and the points they scored.
+    score_seconds: f64,
+    score_points: u64,
+    /// When the last warm-up `verify` returned (`TIMED` only).
+    verified_at: Option<Instant>,
     /// The current test's walk steps, `None` while it is inactive.
     steps: Option<(f64, f64, f64)>,
     stats: SprtStats,
 }
 
-impl<const TIMED: bool> AdaptiveSprtVerifier<TIMED> {
-    /// A verifier for `population` points and the inclusive inlier test
-    /// `residual <= threshold`. The order is reshuffled on draws with
-    /// `draws % 16 == reshuffle_phase`.
-    pub(crate) fn new(
-        params: AsprtParams,
-        costs: SprtCosts,
-        threshold: f64,
-        population: usize,
-        reshuffle_phase: usize,
-    ) -> Self {
+impl<L, const TIMED: bool> AdaptiveSprtVerifier<L, TIMED> {
+    /// A verifier for `population` points, with the inlier test of the
+    /// problem it verifies ([`ChunkWalk::chunk_inliers`]).
+    pub(crate) fn new(params: AsprtParams, costs: SprtCosts, population: usize) -> Self {
         Self {
             params,
             costs,
-            threshold,
-            order: VisitOrder::new(population, reshuffle_phase),
+            walker: ChunkWalker::new(population),
             history: SprtHistory::new(),
             supports: Vec::with_capacity(params.warmup_models),
             designed_support: 0,
             fit_seconds: 0.0,
             fit_draws: 0,
             last_fit_draw: 0,
-            walk_seconds: 0.0,
-            walk_points: 0,
+            score_seconds: 0.0,
+            score_points: 0,
+            verified_at: None,
             steps: None,
             stats: SprtStats {
                 m_s: costs.m_s,
@@ -148,12 +155,26 @@ impl<const TIMED: bool> AdaptiveSprtVerifier<TIMED> {
         self.stats
     }
 
-    /// The measured `t_M` in point verifications, if the warm-up gives one.
+    /// The supports the warm-up recorded so far (sorted once it ends).
+    #[cfg(test)]
+    pub(crate) fn warmup_supports(&self) -> &[usize] {
+        &self.supports
+    }
+
+    /// Whether any candidate was walked.
+    #[cfg(test)]
+    pub(crate) fn walked(&self) -> bool {
+        self.walker.walked()
+    }
+
+    /// The measured `t_M` in point verifications of the walk, if the warm-up
+    /// gives one: the walk's time per point is the warm-up's full-score time
+    /// per point times [`SprtCosts::walk_ratio`].
     fn measured_t_m(&self) -> Option<f64> {
-        if self.fit_draws == 0 || self.walk_points == 0 {
+        if self.fit_draws == 0 || self.score_points == 0 {
             return None;
         }
-        let per_point = self.walk_seconds / self.walk_points as f64;
+        let per_point = self.costs.walk_ratio * self.score_seconds / self.score_points as f64;
         let t_m = (self.fit_seconds / self.fit_draws as f64) / per_point;
         (t_m.is_finite() && t_m > 0.0).then_some(t_m)
     }
@@ -173,7 +194,7 @@ impl<const TIMED: bool> AdaptiveSprtVerifier<TIMED> {
             delta = MAX_DELTA;
         }
         let delta = delta.max(MIN_DELTA);
-        let n = self.order.len() as f64;
+        let n = self.walker.len() as f64;
         let a = optimal_threshold(self.stats.t_m, self.stats.m_s, epsilon, delta);
         let kl = bernoulli_kl(epsilon, delta);
         let active = a.is_finite()
@@ -204,7 +225,7 @@ impl<const TIMED: bool> AdaptiveSprtVerifier<TIMED> {
     /// End the warm-up: estimate `lambda`, fix `delta` and design the first
     /// test.
     fn finish_warmup(&mut self, cx: &VerifyContext) {
-        let n = self.order.len();
+        let n = self.walker.len();
         let models = self.supports.len();
         let lambda = estimate_with(&mut self.supports, n, self.params.trim_z);
         let n_f = n.max(1) as f64;
@@ -229,8 +250,9 @@ impl<const TIMED: bool> AdaptiveSprtVerifier<TIMED> {
     }
 }
 
-impl<P: PointResidual, R: Rng, const TIMED: bool> Verifier<P, R> for AdaptiveSprtVerifier<TIMED> {
-    const USES_RESIDUALS: bool = true;
+impl<P: ChunkWalk, R: Rng, const TIMED: bool> Verifier<P, R>
+    for AdaptiveSprtVerifier<P::Layout, TIMED>
+{
     const TIMES_FIT: bool = TIMED;
 
     /// Only the warm-up reads the fit time.
@@ -243,15 +265,40 @@ impl<P: PointResidual, R: Rng, const TIMED: bool> Verifier<P, R> for AdaptiveSpr
         Some(&self.history)
     }
 
+    /// The warm-up scores every model in full.
+    #[inline]
+    fn wants_full_score(&self) -> bool {
+        !self.stats.warmup_done
+    }
+
+    /// Record a warm-up model's support, and for `TIMED` the time its full
+    /// score took. Full scoring never prunes, so the warm-up always sees a
+    /// support; after the warm-up the scores are not read.
+    fn observe_score(&mut self, support: Option<usize>) {
+        if self.stats.warmup_done {
+            return;
+        }
+        let Some(support) = support else {
+            return;
+        };
+        let scored = self.walker.len() as u64;
+        self.supports.push(support);
+        self.stats.points_evaluated += scored;
+        if let Some(verified_at) = self.verified_at.take() {
+            self.score_seconds += verified_at.elapsed().as_secs_f64();
+            self.score_points += scored;
+        }
+    }
+
     fn verify(
         &mut self,
         problem: &P,
         model: &P::Model,
         cx: &VerifyContext,
-        ws: &mut Workspace,
+        _ws: &mut Workspace,
         _rng: &mut R,
     ) -> bool {
-        let n = self.order.len();
+        let n = self.walker.len();
         debug_assert_eq!(
             n,
             problem.num_observations(),
@@ -276,32 +323,14 @@ impl<P: PointResidual, R: Rng, const TIMED: bool> Verifier<P, R> for AdaptiveSpr
         }
 
         if !self.stats.warmup_done {
-            let start = self.order.start(cx.draws);
+            // Passed without a walk: `run` scores it in full and reports the
+            // support to `observe_score`.
             if TIMED && cx.draws >= 2 && cx.draws != self.last_fit_draw {
                 self.last_fit_draw = cx.draws;
                 self.fit_seconds += cx.fit_seconds;
                 self.fit_draws += 1;
             }
-            let before = self.stats.points_evaluated;
-            let clock = TIMED.then(Instant::now);
-            let outcome = walk(
-                problem,
-                model,
-                &self.order,
-                start,
-                self.threshold,
-                None,
-                0,
-                ws,
-                &mut self.stats.points_evaluated,
-            );
-            if let Some(clock) = clock {
-                self.walk_seconds += clock.elapsed().as_secs_f64();
-                self.walk_points += self.stats.points_evaluated - before;
-            }
-            if let WalkOutcome::Accepted { inliers } = outcome {
-                self.supports.push(inliers);
-            }
+            self.verified_at = TIMED.then(Instant::now);
             return true;
         }
 
@@ -318,16 +347,12 @@ impl<P: PointResidual, R: Rng, const TIMED: bool> Verifier<P, R> for AdaptiveSpr
             return true;
         }
         // Only an active test pays for the visit order.
-        let start = self.order.start(cx.draws);
-        let outcome = walk(
+        let outcome = self.walker.walk(
             problem,
             model,
-            &self.order,
-            start,
-            self.threshold,
             self.steps,
+            0,
             cx.best_support,
-            ws,
             &mut self.stats.points_evaluated,
         );
         match outcome {
@@ -346,36 +371,9 @@ impl<P: PointResidual, R: Rng, const TIMED: bool> Verifier<P, R> for AdaptiveSpr
 
 #[cfg(test)]
 mod tests {
+    use super::super::sprt_walk::test_problem::Flags;
     use super::*;
-    use crate::ransac::engine::Problem;
     use rand::{rngs::StdRng, SeedableRng};
-
-    /// Fixed residuals per observation; the model is ignored.
-    struct Fixed(Vec<f64>);
-
-    impl Problem for Fixed {
-        type Model = ();
-
-        fn num_observations(&self) -> usize {
-            self.0.len()
-        }
-
-        fn sample_size(&self) -> usize {
-            4
-        }
-
-        fn fit_minimal(&mut self, _sample: &[usize]) {}
-
-        fn candidates(&self) -> &[()] {
-            &[]
-        }
-    }
-
-    impl PointResidual for Fixed {
-        fn residual(&self, _model: &(), index: usize) -> f64 {
-            self.0[index]
-        }
-    }
 
     const COSTS: SprtCosts = SprtCosts {
         t_m: 200.0,
@@ -383,17 +381,15 @@ mod tests {
         walk_ratio: 1.05,
     };
 
-    /// `n` points of which the first `inliers` are inliers at threshold 1.
-    fn fixed(n: usize, inliers: usize) -> Fixed {
-        let mut residuals = vec![10.0; n];
-        residuals[..inliers].fill(0.0);
-        Fixed(residuals)
+    type Asprt<const T: bool> = AdaptiveSprtVerifier<Vec<bool>, T>;
+
+    /// `n` points of which the first `inliers` are inliers.
+    fn fixed(n: usize, inliers: usize) -> Flags {
+        Flags::first(n, inliers)
     }
 
-    fn workspace(n: usize) -> Workspace {
-        let mut ws = Workspace::new(Vec::new());
-        ws.residuals = vec![0.0; n];
-        ws
+    fn workspace() -> Workspace {
+        Workspace::new(Vec::new())
     }
 
     fn cx(draws: usize, best_support: usize, incumbent_support: usize) -> VerifyContext {
@@ -406,30 +402,37 @@ mod tests {
         }
     }
 
+    /// `verify`, then, as `run` does for a candidate that passes,
+    /// `observe_score` with the candidate's support (the scorer's).
     fn verify<const T: bool>(
-        v: &mut AdaptiveSprtVerifier<T>,
-        problem: &Fixed,
+        v: &mut Asprt<T>,
+        problem: &Flags,
         cx: &VerifyContext,
         ws: &mut Workspace,
         rng: &mut StdRng,
     ) -> bool {
-        Verifier::<Fixed, StdRng>::verify(v, problem, &(), cx, ws, rng)
+        let passed = Verifier::<Flags, StdRng>::verify(v, problem, &(), cx, ws, rng);
+        if passed {
+            let support = problem.flags.iter().filter(|&&inlier| inlier).count();
+            Verifier::<Flags, StdRng>::observe_score(v, Some(support));
+        }
+        passed
     }
 
-    fn history<const T: bool>(v: &AdaptiveSprtVerifier<T>) -> &[SprtTest] {
-        Verifier::<Fixed, StdRng>::sprt_history(v)
+    fn history<const T: bool>(v: &Asprt<T>) -> &[SprtTest] {
+        Verifier::<Flags, StdRng>::sprt_history(v)
             .map(SprtHistory::tests)
             .unwrap_or(&[])
     }
 
-    fn new_verifier(costs: SprtCosts, n: usize) -> AdaptiveSprtVerifier {
-        AdaptiveSprtVerifier::new(AsprtParams::VSAC, costs, 1.0, n, 1)
+    fn new_verifier(costs: SprtCosts, n: usize) -> Asprt<false> {
+        AdaptiveSprtVerifier::new(AsprtParams::VSAC, costs, n)
     }
 
     /// Run the 21 warm-up draws with one candidate each.
     fn warm_up<const T: bool>(
-        v: &mut AdaptiveSprtVerifier<T>,
-        problem: &Fixed,
+        v: &mut Asprt<T>,
+        problem: &Flags,
         ws: &mut Workspace,
         rng: &mut StdRng,
     ) {
@@ -461,7 +464,7 @@ mod tests {
         let n = 1000;
         let problem = fixed(n, 10);
         let mut v = new_verifier(COSTS, n);
-        let mut ws = workspace(n);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(0);
         warm_up(&mut v, &problem, &mut ws, &mut rng);
         assert_eq!(history(&v).len(), 1);
@@ -486,7 +489,7 @@ mod tests {
         let n = 1000;
         let problem = fixed(n, 10);
         let mut v = new_verifier(COSTS, n);
-        let mut ws = workspace(n);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(0);
         // Only every 4th draw passes `check_sample`: one candidate per fitted
         // draw, so m_S is 1 even though models / draws is 1/4.
@@ -507,7 +510,7 @@ mod tests {
     fn delta_is_frozen_after_warmup() {
         let n = 1000;
         let mut v = new_verifier(COSTS, n);
-        let mut ws = workspace(n);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(1);
         warm_up(&mut v, &fixed(n, 10), &mut ws, &mut rng);
         let outliers = fixed(n, 0);
@@ -527,7 +530,7 @@ mod tests {
         let n = 1000;
         let problem = fixed(n, 10);
         let mut v = new_verifier(COSTS, n);
-        let mut ws = workspace(n);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(2);
         warm_up(&mut v, &problem, &mut ws, &mut rng);
         let all = fixed(n, n);
@@ -546,7 +549,7 @@ mod tests {
             walk_ratio: 1.05,
         };
         let mut v = new_verifier(costs, n);
-        let mut ws = workspace(n);
+        let mut ws = workspace();
         warm_up(&mut v, &problem, &mut ws, &mut rng);
         let all = fixed(n, n);
         assert!(verify(&mut v, &all, &cx(22, 0, 0), &mut ws, &mut rng));
@@ -587,7 +590,7 @@ mod tests {
         let n = 8;
         let problem = fixed(n, n);
         let mut v = new_verifier(COSTS, n);
-        let mut ws = workspace(n);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(4);
         for draw in 1..=40 {
             assert!(verify(&mut v, &problem, &cx(draw, n, n), &mut ws, &mut rng));
@@ -605,7 +608,7 @@ mod tests {
         let n = 200;
         let problem = fixed(n, 5);
         let mut v = new_verifier(COSTS, n);
-        let mut ws = workspace(n);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(5);
         for draw in 1..=10 {
             assert!(verify(&mut v, &problem, &cx(draw, 0, 0), &mut ws, &mut rng));
@@ -621,23 +624,38 @@ mod tests {
     fn timed_variant_measures_t_m() {
         let n = 1000;
         let problem = fixed(n, 10);
-        let mut v = AdaptiveSprtVerifier::<true>::new(AsprtParams::VSAC, COSTS, 1.0, n, 1);
-        let mut ws = workspace(n);
+        let mut v = Asprt::<true>::new(AsprtParams::VSAC, COSTS, n);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(6);
         let timed = |draws| VerifyContext {
             fit_seconds: 1e-5,
             ..cx(draws, 0, 0)
         };
         for draw in 1..=21 {
-            assert!(verify(&mut v, &problem, &timed(draw), &mut ws, &mut rng));
+            assert!(Verifier::<Flags, StdRng>::verify(
+                &mut v,
+                &problem,
+                &(),
+                &timed(draw),
+                &mut ws,
+                &mut rng
+            ));
+            assert!(Verifier::<Flags, StdRng>::wants_full_score(&v));
+            // The engine's full score, which the verifier times.
+            let scoring = Instant::now();
+            while scoring.elapsed().as_nanos() < 1000 {}
+            Verifier::<Flags, StdRng>::observe_score(&mut v, Some(10));
         }
         let all = fixed(n, n);
         assert!(verify(&mut v, &all, &timed(22), &mut ws, &mut rng));
         let t_m = v.stats().t_m;
         assert!(v.stats().warmup_done);
         assert_eq!(v.fit_draws, 20);
-        assert_eq!(v.walk_points, 21 * n as u64);
-        let per_point = v.walk_seconds / v.walk_points as f64;
+        assert_eq!(v.score_points, 21 * n as u64);
+        assert!(v.score_seconds >= 21e-6, "{} s", v.score_seconds);
+        // Per point of the walk: the scorer's measured time per point times
+        // the calibrated walk-over-scorer ratio.
+        let per_point = COSTS.walk_ratio * v.score_seconds / v.score_points as f64;
         let expected = (v.fit_seconds / 20.0) / per_point;
         assert!(t_m > 0.0 && t_m.is_finite(), "t_M = {t_m}");
         assert_eq!(t_m, expected);

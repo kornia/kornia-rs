@@ -2789,9 +2789,10 @@ fn estimate_with_rng_seeds_the_homography_arm_from_the_injected_rng() -> Result<
 }
 
 /// The draft verifier arms, in the order the knob lists them.
-const VERIFIER_KINDS: [VerifierKind; 5] = [
+const VERIFIER_KINDS: [VerifierKind; 6] = [
     VerifierKind::None,
     VerifierKind::Wald,
+    VerifierKind::WaldFast,
     VerifierKind::ChumMatas,
     VerifierKind::Adaptive,
     VerifierKind::AdaptiveTimed,
@@ -2876,13 +2877,6 @@ where
         for model in problem.candidates() {
             if supports.len() == models {
                 break;
-            }
-            let residual_of = problem.residual_fn(model);
-            for i in 0..n {
-                assert_eq!(
-                    residual_of(i).to_bits(),
-                    problem.residual(model, i).to_bits()
-                );
             }
             let by_residual = (0..n)
                 .filter(|&i| problem.residual(model, i) <= thresh_sq)
@@ -3029,57 +3023,6 @@ fn draft_unset_matches_main() -> Result<(), TwoViewError> {
     Ok(())
 }
 
-/// Checks, for 30 candidates of minimal fits (every second sample drawn from
-/// the first `inliers` matches), that a full SPRT walk writes exactly
-/// `PointResidual::residual`'s bits, through the dispatched walk and the
-/// portable loop.
-fn assert_walk_writes_point_residuals<P>(name: &str, problem: &mut P, inliers: usize)
-where
-    P: PointResidual<Model = Mat3F64>,
-{
-    use crate::ransac::engine::full_walk_residuals;
-    let n = problem.num_observations();
-    let mut rng = StdRng::seed_from_u64(5);
-    let mut sample = vec![0; problem.sample_size()];
-    let (mut models, mut draws) = (0usize, 0usize);
-    while models < 30 {
-        let population = if draws.is_multiple_of(2) { inliers } else { n };
-        draws += 1;
-        crate::ransac::sample_distinct_indices(&mut rng, population, &mut sample);
-        if !problem.check_sample(&sample) {
-            continue;
-        }
-        problem.fit_minimal(&sample);
-        for model in problem.candidates() {
-            let (dispatched, portable) = full_walk_residuals(&*problem, model);
-            for i in 0..n {
-                let expected = problem.residual(model, i).to_bits();
-                assert_eq!(dispatched[i].to_bits(), expected, "{name} point {i}");
-                assert_eq!(portable[i].to_bits(), expected, "{name} point {i}");
-            }
-            models += 1;
-        }
-    }
-}
-
-/// The SPRT walk's residuals are `PointResidual::residual`'s bit for bit
-/// for F7, E (pixel) and H, on whichever walk this CPU dispatches to (the
-/// AVX2+FMA instance on such x86_64 CPUs) and on the portable loop.
-#[test]
-fn sprt_walk_writes_point_residuals() -> Result<(), TwoViewError> {
-    const N: usize = 400;
-    let (x1, x2) = two_view_with_outliers(N / 2, N / 2, 0.3, 21);
-    let (.., k) = synthetic_two_view(0, 0.0, 0);
-    let (h1, h2) = homography_with_outliers(N / 2, N / 2, 0.5, 22);
-    let mut f7 = FundamentalProblem::<7>::new(&x1, &x2, 1.0);
-    assert_walk_writes_point_residuals("F7", &mut f7, N / 2);
-    let mut e = EssentialProblem::new_pixel(&x1, &x2, &k, &k, 1.0)?;
-    assert_walk_writes_point_residuals("E", &mut e, N / 2);
-    let mut h = HomographyProblem::new(&h1, &h2, 2.0);
-    assert_walk_writes_point_residuals("H", &mut h, N / 2);
-    Ok(())
-}
-
 /// `count` candidates of minimal fits; every second sample is drawn from the
 /// first `inliers` matches only, so strong models are among them.
 fn minimal_candidates<P>(problem: &mut P, inliers: usize, count: usize) -> Vec<P::Model>
@@ -3147,7 +3090,7 @@ where
         );
     }
     let mut points = 0;
-    let outcome = chunk_walk(problem, layout, &prepared, start, None, 0, &mut points);
+    let outcome = chunk_walk(problem, layout, &prepared, start, None, 0, 0, &mut points);
     assert_eq!(
         outcome,
         WalkOutcome::Accepted { inliers: support },
@@ -3173,7 +3116,7 @@ fn chunk_inliers_match_scorer_support() -> Result<(), TwoViewError> {
     let (x1, x2) = two_view_with_outliers(N / 2, N - N / 2, 0.3, 21);
     let (.., k) = synthetic_two_view(0, 0.0, 0);
     let (h1, h2) = homography_with_outliers(N / 2, N - N / 2, 0.5, 22);
-    let mut order = VisitOrder::new(N, 0);
+    let mut order = VisitOrder::new(N);
     let perm = order.permutation().to_vec();
 
     let mut f7 = FundamentalProblem::<7>::new(&x1, &x2, 1.0);
@@ -3375,7 +3318,7 @@ fn scorer_epilogues_match_reference() -> Result<(), TwoViewError> {
     let (.., k) = synthetic_two_view(0, 0.0, 0);
     let (h1, h2) = homography_with_outliers(N / 2, N - N / 2, 0.5, 22);
     let input: Vec<usize> = (0..N).collect();
-    let visit = VisitOrder::new(N, 0).permutation().to_vec();
+    let visit = VisitOrder::new(N).permutation().to_vec();
     // The matches `order` as SoA columns.
     let columns = |a: &[Vec2F64], b: &[Vec2F64], order: &[usize]| {
         let at = |pts: &[Vec2F64], coord: fn(&Vec2F64) -> f64| {
@@ -3514,7 +3457,9 @@ fn scorer_epilogues_match_reference() -> Result<(), TwoViewError> {
 /// A Chum-Matas verifier that never rejects (every design has `epsilon <=
 /// delta`, so `A = inf`) returns, bit for bit, what the run without a
 /// verifier returns: its visit order does not draw from the run's RNG, so
-/// both draw the same minimal samples.
+/// both draw the same minimal samples, its exact bound only rejects
+/// candidates that cannot win, and the preset scorer scores the candidates
+/// it accepts as without a verifier.
 #[test]
 fn never_rejecting_sprt_is_paired_with_none() -> Result<(), TwoViewError> {
     use crate::ransac::engine::{set_cm08_for_test, Cm08Params};
@@ -3572,22 +3517,12 @@ fn sprt_cost_calibration() -> Result<(), TwoViewError> {
     let (h1, h2) = homography_with_outliers(N * 2 / 5, N * 3 / 5, 0.5, 42);
     let (threshold, h_threshold) = (1.0, 2.0);
     let mut f7 = FundamentalProblem::<7>::new(&x1, &x2, threshold);
-    print_cost_calibration("F7", &mut f7, &mut SampsonScorer, threshold * threshold);
+    print_cost_calibration("F7", &mut f7, &mut SampsonScorer);
     let mut f8 = FundamentalProblem::<8>::new(&x1, &x2, threshold);
-    print_cost_calibration("F8", &mut f8, &mut SampsonScorer, threshold * threshold);
+    print_cost_calibration("F8", &mut f8, &mut SampsonScorer);
     let mut e5 = EssentialProblem::new_pixel(&x1, &x2, &k, &k, threshold)?;
-    print_cost_calibration(
-        "E5",
-        &mut e5,
-        &mut EssentialSampsonScorer,
-        threshold * threshold,
-    );
+    print_cost_calibration("E5", &mut e5, &mut EssentialSampsonScorer);
     let mut h4 = HomographyProblem::new(&h1, &h2, h_threshold);
-    print_cost_calibration(
-        "H4",
-        &mut h4,
-        &mut TransferScorer,
-        h_threshold * h_threshold,
-    );
+    print_cost_calibration("H4", &mut h4, &mut TransferScorer);
     Ok(())
 }

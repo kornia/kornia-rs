@@ -46,7 +46,7 @@ fn terms(f: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> (f64, f64) {
 /// Which rounding [`terms`] uses on this CPU, decided once, so a loop over
 /// many correspondences does not check the CPU per point.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ScalarRounding {
+struct ScalarRounding {
     /// Whether the AVX2+FMA kernels run: set only by [`Self::of`] from a
     /// [`WalkIsa::Avx2Fma`], whose token exists only after the runtime AVX2
     /// and FMA check (`x86_simd`).
@@ -57,7 +57,7 @@ pub(crate) struct ScalarRounding {
 impl ScalarRounding {
     /// The rounding of this CPU's SIMD core.
     #[inline]
-    pub(crate) fn detect() -> Self {
+    fn detect() -> Self {
         Self::of(WalkIsa::detect())
     }
 
@@ -78,7 +78,7 @@ impl ScalarRounding {
 
     /// [`sampson`] of one correspondence, bit for bit.
     #[inline(always)]
-    pub(crate) fn sampson(self, f: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> f64 {
+    fn sampson(self, f: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> f64 {
         let (e_sq, d) = self.terms(f, x1, x2);
         guarded(e_sq, d)
     }

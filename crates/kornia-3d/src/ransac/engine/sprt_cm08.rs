@@ -1,8 +1,8 @@
 //! Chum and Matas, "Optimal Randomized RANSAC" (TPAMI 2008), Algorithm 4.
 
 use super::sprt_design::{optimal_threshold, SprtHistory, SprtTest};
-use super::sprt_walk::{walk, SprtCosts, SprtStats, VisitOrder, WalkOutcome};
-use super::{PointResidual, Verifier, VerifyContext, Workspace};
+use super::sprt_walk::{ChunkWalk, ChunkWalker, SprtCosts, SprtStats, WalkOutcome};
+use super::{Verifier, VerifyContext, Workspace};
 use rand::Rng;
 
 /// Largest design inlier ratio: `1 - epsilon` must stay positive.
@@ -38,11 +38,14 @@ impl Cm08Params {
 
 /// The Chum-Matas SPRT verifier with the optimal threshold, `epsilon`
 /// updated from the best raw support and `delta` from the models it rejects.
-pub(crate) struct ChumMatasVerifier {
+///
+/// It walks a candidate in chunks over the problem's walk layout `L`
+/// ([`ChunkWalker`]), with the preset scorer's inlier test; an accepted
+/// candidate is scored again by the preset scorer.
+pub(crate) struct ChumMatasVerifier<L> {
     params: Cm08Params,
     costs: SprtCosts,
-    threshold: f64,
-    order: VisitOrder,
+    walker: ChunkWalker<L>,
     history: SprtHistory,
     /// Support the current `epsilon` was designed from (0 for the initial test).
     designed_support: usize,
@@ -54,22 +57,14 @@ pub(crate) struct ChumMatasVerifier {
     stats: SprtStats,
 }
 
-impl ChumMatasVerifier {
-    /// A verifier for `population` points and the inclusive inlier test
-    /// `residual <= threshold`. The order is reshuffled on draws with
-    /// `draws % 16 == reshuffle_phase`.
-    pub(crate) fn new(
-        params: Cm08Params,
-        costs: SprtCosts,
-        threshold: f64,
-        population: usize,
-        reshuffle_phase: usize,
-    ) -> Self {
+impl<L> ChumMatasVerifier<L> {
+    /// A verifier for `population` points, with the inlier test of the
+    /// problem it verifies ([`ChunkWalk::chunk_inliers`]).
+    pub(crate) fn new(params: Cm08Params, costs: SprtCosts, population: usize) -> Self {
         Self {
             params,
             costs,
-            threshold,
-            order: VisitOrder::new(population, reshuffle_phase),
+            walker: ChunkWalker::new(population),
             history: SprtHistory::new(),
             designed_support: 0,
             fraction_sum: 0.0,
@@ -125,9 +120,7 @@ impl ChumMatasVerifier {
     }
 }
 
-impl<P: PointResidual, R: Rng> Verifier<P, R> for ChumMatasVerifier {
-    const USES_RESIDUALS: bool = true;
-
+impl<P: ChunkWalk, R: Rng> Verifier<P, R> for ChumMatasVerifier<P::Layout> {
     fn sprt_history(&self) -> Option<&SprtHistory> {
         Some(&self.history)
     }
@@ -137,10 +130,10 @@ impl<P: PointResidual, R: Rng> Verifier<P, R> for ChumMatasVerifier {
         problem: &P,
         model: &P::Model,
         cx: &VerifyContext,
-        ws: &mut Workspace,
+        _ws: &mut Workspace,
         _rng: &mut R,
     ) -> bool {
-        let n = self.order.len();
+        let n = self.walker.len();
         debug_assert_eq!(
             n,
             problem.num_observations(),
@@ -161,17 +154,13 @@ impl<P: PointResidual, R: Rng> Verifier<P, R> for ChumMatasVerifier {
             }
         }
 
-        let start = self.order.start(cx.draws);
         let test = self.stats;
-        let outcome = walk(
+        let outcome = self.walker.walk(
             problem,
             model,
-            &self.order,
-            start,
-            self.threshold,
             self.steps,
+            0,
             cx.best_support,
-            ws,
             &mut self.stats.points_evaluated,
         );
         match outcome {
@@ -196,36 +185,9 @@ impl<P: PointResidual, R: Rng> Verifier<P, R> for ChumMatasVerifier {
 
 #[cfg(test)]
 mod tests {
+    use super::super::sprt_walk::test_problem::Flags;
     use super::*;
-    use crate::ransac::engine::Problem;
     use rand::{rngs::StdRng, RngExt, SeedableRng};
-
-    /// Fixed residuals per observation; the model is ignored.
-    struct Fixed(Vec<f64>);
-
-    impl Problem for Fixed {
-        type Model = ();
-
-        fn num_observations(&self) -> usize {
-            self.0.len()
-        }
-
-        fn sample_size(&self) -> usize {
-            4
-        }
-
-        fn fit_minimal(&mut self, _sample: &[usize]) {}
-
-        fn candidates(&self) -> &[()] {
-            &[]
-        }
-    }
-
-    impl PointResidual for Fixed {
-        fn residual(&self, _model: &(), index: usize) -> f64 {
-            self.0[index]
-        }
-    }
 
     const COSTS: SprtCosts = SprtCosts {
         t_m: 200.0,
@@ -233,14 +195,12 @@ mod tests {
         walk_ratio: 1.0,
     };
 
-    fn verifier(params: Cm08Params, n: usize) -> ChumMatasVerifier {
-        ChumMatasVerifier::new(params, COSTS, 1.0, n, 1)
+    fn verifier(params: Cm08Params, n: usize) -> ChumMatasVerifier<Vec<bool>> {
+        ChumMatasVerifier::new(params, COSTS, n)
     }
 
-    fn workspace(n: usize) -> Workspace {
-        let mut ws = Workspace::new(Vec::new());
-        ws.residuals = vec![0.0; n];
-        ws
+    fn workspace() -> Workspace {
+        Workspace::new(Vec::new())
     }
 
     fn cx(draws: usize, best_support: usize) -> VerifyContext {
@@ -254,26 +214,26 @@ mod tests {
     }
 
     fn verify(
-        v: &mut ChumMatasVerifier,
-        problem: &Fixed,
+        v: &mut ChumMatasVerifier<Vec<bool>>,
+        problem: &Flags,
         cx: &VerifyContext,
         ws: &mut Workspace,
         rng: &mut StdRng,
     ) -> bool {
-        Verifier::<Fixed, StdRng>::verify(v, problem, &(), cx, ws, rng)
+        Verifier::<Flags, StdRng>::verify(v, problem, &(), cx, ws, rng)
     }
 
-    fn history(v: &ChumMatasVerifier) -> &[SprtTest] {
-        Verifier::<Fixed, StdRng>::sprt_history(v)
+    fn history(v: &ChumMatasVerifier<Vec<bool>>) -> &[SprtTest] {
+        Verifier::<Flags, StdRng>::sprt_history(v)
             .map(SprtHistory::tests)
             .unwrap_or(&[])
     }
 
     #[test]
     fn first_test_is_the_paper_design() {
-        let problem = Fixed(vec![0.0; 1000]);
+        let problem = Flags::first(1000, 1000);
         let mut v = verifier(Cm08Params::EPIPOLAR, 1000);
-        let mut ws = workspace(1000);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(0);
         assert!(verify(&mut v, &problem, &cx(1, 0), &mut ws, &mut rng));
         let tests = history(&v);
@@ -285,9 +245,9 @@ mod tests {
 
     #[test]
     fn new_raw_best_redesigns_with_its_inlier_ratio() {
-        let problem = Fixed(vec![0.0; 1000]);
+        let problem = Flags::first(1000, 1000);
         let mut v = verifier(Cm08Params::EPIPOLAR, 1000);
-        let mut ws = workspace(1000);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(0);
         assert!(verify(&mut v, &problem, &cx(7, 300), &mut ws, &mut rng));
         let last = *history(&v).last().unwrap();
@@ -301,11 +261,9 @@ mod tests {
     #[test]
     fn delta_estimate_redesigns_beyond_five_percent() {
         let n = 500;
-        let mut residuals = vec![10.0; n];
-        residuals[..10].fill(0.0);
-        let problem = Fixed(residuals);
+        let problem = Flags::first(n, 10);
         let mut v = verifier(Cm08Params::EPIPOLAR, n);
-        let mut ws = workspace(n);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(3);
         for draw in 1..=200 {
             assert!(!verify(&mut v, &problem, &cx(draw, 0), &mut ws, &mut rng));
@@ -322,9 +280,9 @@ mod tests {
     #[test]
     fn all_outlier_rejections_do_not_grow_the_history() {
         let n = 200;
-        let problem = Fixed(vec![10.0; n]);
+        let problem = Flags::first(n, 0);
         let mut v = verifier(Cm08Params::EPIPOLAR, n);
-        let mut ws = workspace(n);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(5);
         for draw in 1..=200 {
             assert!(!verify(&mut v, &problem, &cx(draw, 0), &mut ws, &mut rng));
@@ -335,12 +293,14 @@ mod tests {
     #[test]
     fn bound_rejections_do_not_feed_delta() {
         let n = 200;
+        // Each verifier walks from its own random start: eight orders.
         for seed in 0..8 {
-            let mut residuals = vec![0.0; n];
-            residuals[..3].fill(10.0);
-            let problem = Fixed(residuals);
+            let problem = Flags::new((0..n).map(|i| i >= 3).collect());
             let mut v = verifier(Cm08Params::EPIPOLAR, n);
-            let mut ws = workspace(n);
+            for _ in 0..seed {
+                v.walker.walk(&problem, &(), None, 0, 0, &mut 0);
+            }
+            let mut ws = workspace();
             let mut rng = StdRng::seed_from_u64(seed);
             assert!(!verify(&mut v, &problem, &cx(1, n - 2), &mut ws, &mut rng));
             let stats = v.stats();
@@ -357,9 +317,9 @@ mod tests {
             delta0: 0.05,
             redesign_tolerance: 0.05,
         };
-        let problem = Fixed(vec![10.0; 100]);
+        let problem = Flags::first(100, 0);
         let mut v = verifier(params, 100);
-        let mut ws = workspace(100);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(0);
         assert!(verify(&mut v, &problem, &cx(1, 0), &mut ws, &mut rng));
         assert!(history(&v)[0].a.is_infinite());
@@ -376,38 +336,44 @@ mod tests {
             redesign_tolerance: 0.05,
         };
         let mut rng = StdRng::seed_from_u64(seed);
-        let mut ws = workspace(n);
+        let mut ws = workspace();
         let mut rejected = 0;
         for _ in 0..TRIALS {
-            let residuals = (0..n)
-                .map(|_| if rng.random_bool(0.3) { 0.0 } else { 10.0 })
-                .collect();
-            let problem = Fixed(residuals);
+            let problem = Flags::new((0..n).map(|_| rng.random_bool(0.3)).collect());
             let mut v = verifier(params, n);
             rejected += !verify(&mut v, &problem, &cx(1, 0), &mut ws, &mut rng) as usize;
         }
         rejected as f64 / TRIALS as f64
     }
 
+    /// Theorem 3 bounds the per-point walk's false rejections: `alpha` =
+    /// 0.0086 for the ε = 0.2 design (A = 11.321) and 1/A = 0.0479 for the
+    /// ε = 0.3 one (A = 20.89); the overshoot past `ln A` lowers them (a
+    /// 400 000-trial Monte Carlo of the per-point walk: 0.0064 and 0.0459).
+    /// The chunked walk decides at chunk ends only, which lowers them again:
+    /// the same Monte Carlo of the chunked walk gives 0.0034 and 0.0087. The
+    /// bounds are those ± about 3.5 standard errors of 4000 trials, and stay
+    /// below Theorem 3's `alpha`.
     #[test]
     fn empirical_false_rejection_matches_theorem_3() {
         let rate = false_rejection_rate(0.2, 11);
-        assert!((0.002..=0.0126).contains(&rate), "ε = 0.2: {rate}");
+        assert!((0.0002..=0.0066).contains(&rate), "ε = 0.2: {rate}");
         let rate = false_rejection_rate(0.3, 12);
-        assert!((0.035..=0.058).contains(&rate), "ε = 0.3: {rate}");
+        assert!((0.0036..=0.0138).contains(&rate), "ε = 0.3: {rate}");
     }
 
+    /// An accepted candidate was walked over every point, and the walk wrote
+    /// no residuals: the preset scorer scores it again.
     #[test]
-    fn walk_writes_all_residuals_on_acceptance() {
-        let residuals: Vec<f64> = (0..50).map(|i| i as f64 * 0.01).collect();
-        let problem = Fixed(residuals.clone());
+    fn accepted_walk_visits_every_point() {
+        let problem = Flags::first(50, 50);
         let mut v = verifier(Cm08Params::EPIPOLAR, 50);
-        let mut ws = workspace(50);
-        ws.residuals.fill(-1.0);
+        let mut ws = workspace();
         let mut rng = StdRng::seed_from_u64(0);
         assert!(verify(&mut v, &problem, &cx(1, 0), &mut ws, &mut rng));
-        assert!(ws.residuals_complete);
-        assert_eq!(ws.residuals, residuals);
+        assert!(!ws.residuals_complete);
+        assert!(ws.residuals.is_empty());
         assert_eq!(v.stats().points_evaluated, 50);
+        const { assert!(!<ChumMatasVerifier<Vec<bool>> as Verifier<Flags, StdRng>>::USES_RESIDUALS) };
     }
 }
