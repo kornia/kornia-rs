@@ -129,12 +129,19 @@ pub(crate) struct VisitOrder {
 }
 
 impl VisitOrder {
-    /// The identity order over `population` points.
+    /// A shuffled order over `population` points. The base permutation is
+    /// shuffled once here, from the order's own seeded generator, so no walk
+    /// ever follows the input order (sorted by confidence or score, which
+    /// breaks SPRT's random-order assumption), whatever the draw of its
+    /// first reshuffle.
     pub(crate) fn new(population: usize, reshuffle_phase: usize) -> Self {
+        let mut order: Vec<usize> = (0..population).collect();
+        let mut rng = StdRng::seed_from_u64(VISIT_SEED ^ population as u64);
+        order.shuffle(&mut rng);
         Self {
-            order: (0..population).collect(),
+            order,
             reshuffle_phase,
-            rng: StdRng::seed_from_u64(VISIT_SEED ^ population as u64),
+            rng,
             shuffled_at: None,
         }
     }
@@ -474,4 +481,28 @@ pub(crate) fn print_cost_calibration<P, Sc>(
     println!(
         "{name} {fit_ns:.1} {walk_ns:.3} {batch_ns:.3} {m_s:.3} {sample_ns:.1} {pass_rate:.3}"
     );
+}
+
+#[cfg(test)]
+mod visit_order_tests {
+    use super::VisitOrder;
+
+    #[test]
+    fn visit_order_never_starts_from_input_order() {
+        const N: usize = 200;
+        for draws in [1usize, 5] {
+            let mut order = VisitOrder::new(N, 0);
+            let start = order.start(draws);
+            let seq: Vec<usize> = order.order[start..]
+                .iter()
+                .chain(&order.order[..start])
+                .copied()
+                .collect();
+            let all_steps_one = seq.windows(2).all(|w| (w[1] + N - w[0]) % N == 1);
+            assert!(
+                !all_steps_one,
+                "walk at draw {draws} follows the input order"
+            );
+        }
+    }
 }
