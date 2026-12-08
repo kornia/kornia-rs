@@ -68,6 +68,7 @@ pub fn read_image_exr_rgb32f(file_path: impl AsRef<Path>) -> Result<Rgbf32, IoEr
     decoded.layer_data.channel_data.pixels.map(Rgbf32)
 }
 
+/// Preserves underlying I/O errors and maps EXR decoding failures to invalid data.
 fn exr_io_error(error: exr::error::Error) -> IoError {
     match error {
         exr::error::Error::Io(error) => error.into(),
