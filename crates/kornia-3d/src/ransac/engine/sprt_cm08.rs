@@ -41,7 +41,10 @@ impl Cm08Params {
 ///
 /// It walks a candidate in chunks over the problem's walk layout `L`
 /// ([`ChunkWalker`]), with the preset scorer's inlier test; an accepted
-/// candidate is scored again by the preset scorer.
+/// candidate is scored again by the preset scorer. While the current test
+/// cannot reject (`A` infinite, `epsilon <= delta`), it passes every
+/// candidate without a walk: the walk would only apply the exact bound,
+/// which the scorer's pruning applies anyway.
 pub(crate) struct ChumMatasVerifier<L> {
     params: Cm08Params,
     costs: SprtCosts,
@@ -154,6 +157,10 @@ impl<P: ChunkWalk, R: Rng> Verifier<P, R> for ChumMatasVerifier<P::Layout> {
             }
         }
 
+        // A test that cannot reject only pays for the visit order.
+        if self.steps.is_none() {
+            return true;
+        }
         let test = self.stats;
         let outcome = self.walker.walk(
             problem,
@@ -185,7 +192,9 @@ impl<P: ChunkWalk, R: Rng> Verifier<P, R> for ChumMatasVerifier<P::Layout> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::sprt_design::{false_rejection, rejection_exponent};
     use super::super::sprt_walk::test_problem::Flags;
+    use super::super::sprt_walk::CHUNK;
     use super::*;
     use rand::{rngs::StdRng, RngExt, SeedableRng};
 
@@ -325,11 +334,17 @@ mod tests {
         assert!(history(&v)[0].a.is_infinite());
     }
 
-    /// Fraction of good models (Bernoulli(0.3) inliers over 500 points)
-    /// rejected by a fresh verifier designed for `epsilon0`.
+    /// Trials per design of [`empirical_false_rejection_matches_theorem_3`].
+    const TRIALS: usize = 16_000;
+    /// Points per good model there.
+    const POINTS: usize = 500;
+    /// Inlier ratio of the good models there.
+    const GOOD_RATIO: f64 = 0.3;
+
+    /// Fraction of [`TRIALS`] good models (Bernoulli([`GOOD_RATIO`]) inliers
+    /// over [`POINTS`] points) rejected by a fresh verifier designed for
+    /// `epsilon0` (`delta` 0.05).
     fn false_rejection_rate(epsilon0: f64, seed: u64) -> f64 {
-        const TRIALS: usize = 4000;
-        let n = 500;
         let params = Cm08Params {
             epsilon0,
             delta0: 0.05,
@@ -339,27 +354,77 @@ mod tests {
         let mut ws = workspace();
         let mut rejected = 0;
         for _ in 0..TRIALS {
-            let problem = Flags::new((0..n).map(|_| rng.random_bool(0.3)).collect());
-            let mut v = verifier(params, n);
+            let problem = Flags::new((0..POINTS).map(|_| rng.random_bool(GOOD_RATIO)).collect());
+            let mut v = verifier(params, POINTS);
             rejected += !verify(&mut v, &problem, &cx(1, 0), &mut ws, &mut rng) as usize;
         }
         rejected as f64 / TRIALS as f64
     }
 
-    /// Theorem 3 bounds the per-point walk's false rejections: `alpha` =
-    /// 0.0086 for the ε = 0.2 design (A = 11.321) and 1/A = 0.0479 for the
-    /// ε = 0.3 one (A = 20.89); the overshoot past `ln A` lowers them (a
-    /// 400 000-trial Monte Carlo of the per-point walk: 0.0064 and 0.0459).
-    /// The chunked walk decides at chunk ends only, which lowers them again:
-    /// the same Monte Carlo of the chunked walk gives 0.0034 and 0.0087. The
-    /// bounds are those ± about 3.5 standard errors of 4000 trials, and stay
-    /// below Theorem 3's `alpha`.
+    /// The exact probability that the chunked walk, which checks the SPRT
+    /// with `(epsilon, delta)` and threshold `a` after every [`CHUNK`]
+    /// positions and at the last one, rejects a model whose `n` points are
+    /// inliers independently with probability `inlier_ratio` (no bound): a
+    /// dynamic program over the inlier count of the walks not rejected yet.
+    fn chunked_false_rejection(
+        inlier_ratio: f64,
+        (epsilon, delta): (f64, f64),
+        a: f64,
+        n: usize,
+    ) -> f64 {
+        let ln_in = (delta / epsilon).ln();
+        let ln_out = ((1.0 - delta) / (1.0 - epsilon)).ln();
+        // `alive[k]`: probability of `k` inliers so far and no rejection.
+        let mut alive = vec![0.0; n + 1];
+        alive[0] = 1.0;
+        let mut rejected = 0.0;
+        for tested in 1..=n {
+            for k in (1..=tested).rev() {
+                alive[k] = alive[k] * (1.0 - inlier_ratio) + alive[k - 1] * inlier_ratio;
+            }
+            alive[0] *= 1.0 - inlier_ratio;
+            if tested % CHUNK == 0 || tested == n {
+                for (k, p) in alive.iter_mut().enumerate().take(tested + 1) {
+                    if k as f64 * ln_in + (tested - k) as f64 * ln_out > a.ln() {
+                        rejected += *p;
+                        *p = 0.0;
+                    }
+                }
+            }
+        }
+        rejected
+    }
+
+    /// Good models (inlier ratio 0.3) are falsely rejected at the rate of the
+    /// chunked walk, which decides at chunk ends only, and so below Theorem
+    /// 3's `alpha` for the per-point walk.
+    ///
+    /// - The ε = 0.2 design (A = 11.321): `alpha` = 0.0086; the per-point
+    ///   walk rejects 0.0065 (the overshoot past `ln A`), the chunked walk
+    ///   0.0034 (exact, by [`chunked_false_rejection`]).
+    /// - The ε = 0.3 design (A = 20.89): `alpha` = 1/A = 0.0479; per point
+    ///   0.0458, chunked 0.0086.
+    ///
+    /// The measured rate must lie within 3.5 standard errors of
+    /// [`TRIALS`] trials of the exact chunked rate. That band excludes the
+    /// per-point walk's rates, and a threshold off by a factor of 2: 2A
+    /// gives 0.0002 and 0.0051, A/2 gives 0.0043 (inside the ε = 0.2 band,
+    /// which `rate <= alpha` does not tighten) and 0.0292.
     #[test]
     fn empirical_false_rejection_matches_theorem_3() {
-        let rate = false_rejection_rate(0.2, 11);
-        assert!((0.0002..=0.0066).contains(&rate), "ε = 0.2: {rate}");
-        let rate = false_rejection_rate(0.3, 12);
-        assert!((0.0036..=0.0138).contains(&rate), "ε = 0.3: {rate}");
+        for (epsilon0, seed, exact_rate) in [(0.2, 11, 0.00344), (0.3, 12, 0.00857)] {
+            let a = optimal_threshold(COSTS.t_m, COSTS.m_s, epsilon0, 0.05);
+            let exact = chunked_false_rejection(GOOD_RATIO, (epsilon0, 0.05), a, POINTS);
+            assert!((exact - exact_rate).abs() < 1e-5, "ε = {epsilon0}: {exact}");
+            let alpha = false_rejection(a, rejection_exponent(GOOD_RATIO, epsilon0, 0.05));
+            let rate = false_rejection_rate(epsilon0, seed);
+            let band = 3.5 * (exact * (1.0 - exact) / TRIALS as f64).sqrt();
+            assert!(
+                (rate - exact).abs() <= band,
+                "ε = {epsilon0}: {rate}, exact {exact} ± {band}"
+            );
+            assert!(rate <= alpha, "ε = {epsilon0}: {rate} > α = {alpha}");
+        }
     }
 
     /// An accepted candidate was walked over every point, and the walk wrote

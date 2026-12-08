@@ -5,7 +5,7 @@ use super::Problem;
 use crate::ransac::residuals::WalkIsa;
 use rand::{rngs::StdRng, seq::SliceRandom, RngExt, SeedableRng};
 
-/// Points per step of [`chunk_walk`]: the SPRT and the exact bound are
+/// Points per step of [`chunk_walk_with`]: the SPRT and the exact bound are
 /// checked after each chunk.
 pub(crate) const CHUNK: usize = 16;
 /// Seed of the visit order's own generator ("PRT_WALK"), mixed with the
@@ -89,7 +89,8 @@ pub struct SprtStats {
     pub sprt_rejections: u64,
     /// Candidates rejected by the exact support bound.
     pub bound_rejections: u64,
-    /// Residual evaluations made by all walks.
+    /// Points counted: the positions every chunked walk visited, plus, for
+    /// A-SPRT, the population once per full score of its warm-up.
     pub points_evaluated: u64,
     /// Tests designed so far.
     pub tests_designed: u32,
@@ -99,7 +100,9 @@ pub struct SprtStats {
     pub delta: f64,
     /// Current test's threshold.
     pub a: f64,
-    /// Whether the current test walks (A-SPRT gate).
+    /// Whether the current test can reject: `A` is finite (`epsilon >
+    /// delta`), and for A-SPRT its gate is on. A verifier walks a candidate
+    /// only while it is set.
     pub active: bool,
     /// Whether the A-SPRT warm-up is over.
     pub warmup_done: bool,
@@ -141,7 +144,7 @@ impl VisitOrder {
         Self { order, rng }
     }
 
-    /// A random start offset for a [`chunk_walk`], from the order's own
+    /// A random start offset for a [`chunk_walk_with`], from the order's own
     /// generator.
     pub(crate) fn chunk_start(&mut self) -> usize {
         let n = self.order.len();
@@ -165,7 +168,7 @@ impl VisitOrder {
 }
 
 /// A problem whose inlier test runs on contiguous chunks of a permuted copy
-/// of its observations: the chunked SPRT walk ([`chunk_walk`]) of the
+/// of its observations: the chunked SPRT walk ([`chunk_walk_with`]) of the
 /// verifiers, at the cost of the preset scorer's SIMD kernel.
 pub(crate) trait ChunkWalk: Problem {
     /// The problem's correspondences, permuted for walking; built once per run.
@@ -218,14 +221,79 @@ pub(crate) enum WalkOutcome {
     RejectedBound,
 }
 
+/// [`chunk_walk_with`] with a step table built for this one walk: `steps` is
+/// `(ln(delta/epsilon), ln((1-delta)/(1-epsilon)), ln A)`, `None` runs no
+/// SPRT.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chunk_walk<P: ChunkWalk>(
+    problem: &P,
+    layout: &P::Layout,
+    prepared: &P::Prepared,
+    start: usize,
+    steps: Option<(f64, f64, f64)>,
+    grace: usize,
+    best_support: usize,
+    points: &mut u64,
+) -> WalkOutcome {
+    let table = StepTable::new(steps);
+    chunk_walk_with(
+        problem,
+        layout,
+        prepared,
+        start,
+        &table,
+        grace,
+        best_support,
+        points,
+    )
+}
+
+/// The ratio's growth per chunk for the steps `(ln(delta/epsilon),
+/// ln((1-delta)/(1-epsilon)), ln A)`, `(0, 0, +inf)` without an SPRT.
+struct StepTable {
+    /// The steps, as given.
+    steps: (f64, f64, f64),
+    /// The growth of a full chunk with `k` inliers, at index `k`.
+    full: [f64; CHUNK + 1],
+}
+
+impl StepTable {
+    /// The table of `steps` (`None`: no SPRT).
+    fn new(steps: Option<(f64, f64, f64)>) -> Self {
+        let steps = steps.unwrap_or((0.0, 0.0, f64::INFINITY));
+        let mut table = Self {
+            steps,
+            full: [0.0; CHUNK + 1],
+        };
+        for k in 0..=CHUNK {
+            table.full[k] = table.chunk_step(CHUNK, k);
+        }
+        table
+    }
+
+    /// Whether this is the table of `steps`, bit for bit.
+    fn is_for(&self, steps: Option<(f64, f64, f64)>) -> bool {
+        let bits = |(a, b, c): (f64, f64, f64)| (a.to_bits(), b.to_bits(), c.to_bits());
+        bits(self.steps) == bits(steps.unwrap_or((0.0, 0.0, f64::INFINITY)))
+    }
+
+    /// The growth of a chunk of `len` positions with `k` inliers.
+    #[inline(always)]
+    fn chunk_step(&self, len: usize, k: usize) -> f64 {
+        let (inlier_step, outlier_step, _) = self.steps;
+        k as f64 * inlier_step + (len - k) as f64 * outlier_step
+    }
+}
+
 /// Walk the layout positions in chunks of [`CHUNK`] from `start`, wrapping
 /// around, until the SPRT or the exact bound rejects the candidate or every
 /// position is visited.
 ///
-/// `steps` is `(ln(delta/epsilon), ln((1-delta)/(1-epsilon)), ln A)`; `None`
-/// runs no SPRT. After each chunk of `len` positions with `k` inliers the
-/// log-likelihood ratio grows by `k ln(delta/epsilon) + (len - k)
-/// ln((1-delta)/(1-epsilon))`. The SPRT rejects only once `grace` positions
+/// `table` holds the steps `(ln(delta/epsilon), ln((1-delta)/(1-epsilon)),
+/// ln A)` ([`StepTable`]; `(0, 0, +inf)` runs no SPRT). After each chunk of
+/// `len` positions with `k` inliers the log-likelihood ratio grows by `k
+/// ln(delta/epsilon) + (len - k) ln((1-delta)/(1-epsilon))`. The SPRT rejects only once `grace` positions
 /// are visited; the ratio accumulates from the first position on. Unless
 /// `best_support` is 0, a candidate whose inliers plus unvisited positions
 /// fall below it is rejected by the exact bound, grace or not; that is
@@ -247,19 +315,20 @@ pub(crate) enum WalkOutcome {
 /// compiled with the features of the kernels it counts with (AVX2 and FMA,
 /// NEON, or none), into which those kernels inline. The walk keeps no
 /// residuals: an accepted candidate is scored again by the preset scorer.
+///
+/// [`ChunkWalker::walk`] keeps its table while the steps do not change.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn chunk_walk<P: ChunkWalk>(
+fn chunk_walk_with<P: ChunkWalk>(
     problem: &P,
     layout: &P::Layout,
     prepared: &P::Prepared,
     start: usize,
-    steps: Option<(f64, f64, f64)>,
+    table: &StepTable,
     grace: usize,
     best_support: usize,
     points: &mut u64,
 ) -> WalkOutcome {
-    let (inlier_step, outlier_step, ln_a) = steps.unwrap_or((0.0, 0.0, f64::INFINITY));
     let state = WalkState {
         llr: 0.0,
         inliers: 0,
@@ -267,22 +336,21 @@ pub(crate) fn chunk_walk<P: ChunkWalk>(
         n: problem.num_observations(),
         grace,
         best_support,
-        ln_a,
+        ln_a: table.steps.2,
     };
-    let steps = (inlier_step, outlier_step);
     match WalkIsa::detect() {
         #[cfg(target_arch = "x86_64")]
         WalkIsa::Avx2Fma(token) => {
             // SAFETY: the token proves this CPU has AVX2 and FMA, the
             // features `chunk_walk_avx2_fma` is compiled with.
-            unsafe { chunk_walk_avx2_fma(token, problem, layout, prepared, start, steps, state) }
+            unsafe { chunk_walk_avx2_fma(token, problem, layout, prepared, start, table, state) }
                 .finish(points)
         }
         #[cfg(target_arch = "aarch64")]
         WalkIsa::Neon => {
             // SAFETY: NEON is baseline on aarch64, the feature
             // `chunk_walk_neon` is compiled with.
-            unsafe { chunk_walk_neon(problem, layout, prepared, start, steps, state) }
+            unsafe { chunk_walk_neon(problem, layout, prepared, start, table, state) }
                 .finish(points)
         }
         WalkIsa::Scalar => chunk_walk_loop(
@@ -291,7 +359,7 @@ pub(crate) fn chunk_walk<P: ChunkWalk>(
             layout,
             prepared,
             start,
-            steps,
+            table,
             state,
         )
         .finish(points),
@@ -306,7 +374,7 @@ fn chunk_walk_neon<P: ChunkWalk>(
     layout: &P::Layout,
     prepared: &P::Prepared,
     start: usize,
-    steps: (f64, f64),
+    table: &StepTable,
     state: WalkState,
 ) -> Walked {
     chunk_walk_loop(
@@ -315,7 +383,7 @@ fn chunk_walk_neon<P: ChunkWalk>(
         layout,
         prepared,
         start,
-        steps,
+        table,
         state,
     )
 }
@@ -330,7 +398,7 @@ fn chunk_walk_avx2_fma<P: ChunkWalk>(
     layout: &P::Layout,
     prepared: &P::Prepared,
     start: usize,
-    steps: (f64, f64),
+    table: &StepTable,
     state: WalkState,
 ) -> Walked {
     chunk_walk_loop(
@@ -339,7 +407,7 @@ fn chunk_walk_avx2_fma<P: ChunkWalk>(
         layout,
         prepared,
         start,
-        steps,
+        table,
         state,
     )
 }
@@ -395,7 +463,7 @@ impl Walked {
     }
 }
 
-/// The walk itself (see [`chunk_walk`]), inlined into each instance, where
+/// The walk itself (see [`chunk_walk_with`]), inlined into each instance, where
 /// `isa` is a constant. Chunks that fit before the end of the layout run in
 /// a tight loop; the chunk across the end and a short last chunk take the
 /// general path.
@@ -406,17 +474,11 @@ fn chunk_walk_loop<P: ChunkWalk>(
     layout: &P::Layout,
     prepared: &P::Prepared,
     start: usize,
-    (inlier_step, outlier_step): (f64, f64),
+    table: &StepTable,
     mut state: WalkState,
 ) -> Walked {
     let n = state.n;
-    let chunk_step =
-        |len: usize, k: usize| k as f64 * inlier_step + (len - k) as f64 * outlier_step;
-    // The ratio's growth for a full chunk with `k` inliers.
-    let mut full_step = [0.0; CHUNK + 1];
-    for (k, step) in full_step.iter_mut().enumerate() {
-        *step = chunk_step(CHUNK, k);
-    }
+    let full_step = &table.full;
     let mut position = if n == 0 { 0 } else { start % n };
     let outcome = 'walk: loop {
         while position + CHUNK <= n && state.tested + CHUNK <= n {
@@ -446,7 +508,7 @@ fn chunk_walk_loop<P: ChunkWalk>(
         } else {
             position += len;
         }
-        let step = chunk_step(len, k);
+        let step = table.chunk_step(len, k);
         if let Some(outcome) = state.after_chunk(len, k, step) {
             break outcome;
         }
@@ -459,10 +521,12 @@ fn chunk_walk_loop<P: ChunkWalk>(
 
 /// A verifier's chunked walk: its visit order and the problem's layout in
 /// that order, built on the first walk (verifiers are built before they see
-/// the problem). Nothing is allocated after the first walk.
+/// the problem), and the step table of the last walk's steps, rebuilt only
+/// when they change. Nothing is allocated after the first walk.
 pub(crate) struct ChunkWalker<L> {
     order: VisitOrder,
     layout: Option<L>,
+    table: StepTable,
 }
 
 impl<L> ChunkWalker<L> {
@@ -472,6 +536,7 @@ impl<L> ChunkWalker<L> {
         Self {
             order: VisitOrder::new(population),
             layout: None,
+            table: StepTable::new(None),
         }
     }
 
@@ -480,8 +545,9 @@ impl<L> ChunkWalker<L> {
         self.order.len()
     }
 
-    /// [`chunk_walk`] of `model` from a random start; builds the layout of
-    /// `problem` on the first call.
+    /// [`chunk_walk_with`] of `model` from a random start; builds the layout of
+    /// `problem` on the first call, and the step table when `steps` differ
+    /// from the last walk's.
     pub(crate) fn walk<P: ChunkWalk<Layout = L>>(
         &mut self,
         problem: &P,
@@ -500,14 +566,17 @@ impl<L> ChunkWalker<L> {
         let layout = self
             .layout
             .get_or_insert_with(|| problem.walk_layout(order.permutation()));
+        if !self.table.is_for(steps) {
+            self.table = StepTable::new(steps);
+        }
         let start = order.chunk_start();
         let prepared = problem.prepare(model);
-        chunk_walk(
+        chunk_walk_with(
             problem,
             layout,
             &prepared,
             start,
-            steps,
+            &self.table,
             grace,
             best_support,
             points,

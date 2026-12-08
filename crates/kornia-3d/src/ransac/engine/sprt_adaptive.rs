@@ -99,8 +99,11 @@ fn random_support_bound(lambda: f64, delta: f64, floor_z: f64) -> f64 {
 /// [`SprtCosts`]: the mean fit time of the warm-up draws over the time the
 /// walk takes per point. The warm-up walks nothing, so that per-point time is
 /// the warm-up's full scores' measured seconds per point (from the end of
-/// `verify` to `observe_score`) times [`SprtCosts::walk_ratio`], the
-/// calibrated walk time per point over the scorer's.
+/// `verify` to the start of `observe_score`) times [`SprtCosts::walk_ratio`],
+/// the calibrated walk time per point over the scorer's. The interval also
+/// holds the engine's few steps around the score (the full-score query, the
+/// bound, the call), a fixed overhead per model that raises the per-point
+/// time by about that overhead over `n`, and so lowers `t_M` slightly.
 pub(crate) struct AdaptiveSprtVerifier<L, const TIMED: bool = false> {
     params: AsprtParams,
     costs: SprtCosts,
@@ -275,6 +278,12 @@ impl<P: ChunkWalk, R: Rng, const TIMED: bool> Verifier<P, R>
     /// score took. Full scoring never prunes, so the warm-up always sees a
     /// support; after the warm-up the scores are not read.
     fn observe_score(&mut self, support: Option<usize>) {
+        // The clock first, so the interval holds as little besides the score
+        // as possible.
+        let score_seconds = self
+            .verified_at
+            .take()
+            .map(|verified_at| verified_at.elapsed().as_secs_f64());
         if self.stats.warmup_done {
             return;
         }
@@ -284,8 +293,8 @@ impl<P: ChunkWalk, R: Rng, const TIMED: bool> Verifier<P, R>
         let scored = self.walker.len() as u64;
         self.supports.push(support);
         self.stats.points_evaluated += scored;
-        if let Some(verified_at) = self.verified_at.take() {
-            self.score_seconds += verified_at.elapsed().as_secs_f64();
+        if let Some(seconds) = score_seconds {
+            self.score_seconds += seconds;
             self.score_points += scored;
         }
     }

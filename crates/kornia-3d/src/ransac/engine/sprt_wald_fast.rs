@@ -27,6 +27,9 @@ use rand::Rng;
 ///   verifier does not;
 /// - it writes no residuals: an accepted candidate is scored again by the
 ///   preset scorer;
+/// - while its steps cannot reject (`epsilon <= delta`) it passes every
+///   candidate without a walk, which would only apply the exact bound that
+///   the scorer's pruning applies anyway;
 /// - its visit order has its own generator, so it never draws from the run's.
 ///
 /// The run stops as without a verifier (no SPRT-corrected stop).
@@ -154,6 +157,10 @@ impl<P: ChunkWalk, R: Rng> Verifier<P, R> for WaldFastVerifier<P::Layout> {
         self.stats.models_verified += 1;
         self.stats.draws = cx.draws as u64;
         let (steps, grace) = self.test_for(cx.best_support);
+        // Steps that cannot reject only pay for the visit order.
+        if !steps.2.is_finite() {
+            return true;
+        }
         let outcome = self.walker.walk(
             problem,
             model,
@@ -278,6 +285,65 @@ mod tests {
             }
             assert_eq!(rejections > 0, stats.active, "best support {best_support}");
         }
+    }
+
+    /// A verifier whose current test cannot reject passes a candidate without
+    /// walking it: wald-fast with `epsilon <= delta` (8 of 200 inliers
+    /// clamps to `epsilon = delta`) and a Chum-Matas test with `A = inf`
+    /// count no point and build no layout, although the exact bound would
+    /// have rejected the all-outlier candidate. Once wald-fast's steps can
+    /// reject, the same candidate is walked and rejected.
+    #[test]
+    fn non_rejecting_verifiers_walk_nothing() {
+        use super::super::sprt_cm08::{ChumMatasVerifier, Cm08Params};
+        use super::super::sprt_walk::SprtCosts;
+        const N: usize = 200;
+        /// `v`'s verdict on `problem` with an incumbent of `best_support`.
+        fn verify<V: Verifier<Flags, StdRng>>(
+            v: &mut V,
+            problem: &Flags,
+            best_support: usize,
+        ) -> bool {
+            let cx = VerifyContext {
+                draws: 1,
+                fitted_draws: 1,
+                best_support,
+                incumbent_support: best_support,
+                fit_seconds: 0.0,
+            };
+            let mut ws = Workspace::new(Vec::new());
+            v.verify(problem, &(), &cx, &mut ws, &mut StdRng::seed_from_u64(0))
+        }
+
+        let outliers = Flags::first(N, 0);
+        let mut fast = WaldFastVerifier::<Vec<bool>>::new(config(), N, M);
+        assert!(verify(&mut fast, &outliers, 8));
+        let stats = fast.stats();
+        assert!(!stats.active);
+        assert_eq!((stats.points_evaluated, stats.bound_rejections), (0, 0));
+        assert_eq!(outliers.layouts.get(), 0);
+        assert!(!verify(&mut fast, &outliers, 60));
+        assert!(fast.stats().points_evaluated > 0);
+        assert_eq!(outliers.layouts.get(), 1);
+
+        let never = Cm08Params {
+            epsilon0: 0.05,
+            delta0: 0.05,
+            redesign_tolerance: 0.05,
+        };
+        let costs = SprtCosts {
+            t_m: 200.0,
+            m_s: 2.38,
+            walk_ratio: 1.0,
+        };
+        let outliers = Flags::first(N, 0);
+        let mut cm08 = ChumMatasVerifier::<Vec<bool>>::new(never, costs, N);
+        // 10 of 200 is not above the design epsilon: no redesign.
+        assert!(verify(&mut cm08, &outliers, 10));
+        let stats = cm08.stats();
+        assert!(!stats.active && stats.a.is_infinite());
+        assert_eq!((stats.points_evaluated, stats.bound_rejections), (0, 0));
+        assert_eq!(outliers.layouts.get(), 0);
     }
 
     /// `chunk_walk` with the verifier's steps and grace on a fixed order and

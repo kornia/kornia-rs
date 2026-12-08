@@ -156,8 +156,9 @@ impl<'a> PointPairs<'a> {
     }
 }
 
-/// Draws modulo 16 on which the SPRT verifiers reshuffle their visit order,
-/// as the generic driver's Wald SPRT does.
+/// Draws modulo 16 on which `main`'s Wald SPRT (`verifier=wald`) reshuffles
+/// its visit order, as the generic driver's does. The other SPRT verifiers
+/// keep one visit order per run.
 const SPRT_RESHUFFLE_PHASE: usize = 1;
 
 /// A two-view problem as [`run_two_view`] runs it: per-point residuals in

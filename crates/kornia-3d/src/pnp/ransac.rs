@@ -49,8 +49,9 @@ const EPNP_MIN_SAMPLE_SIZE: usize = 4;
 const EPNP_SAMPLE_REPROJECTION_FACTOR: f64 = 4.0;
 /// Fewest inliers required for non-minimal EPnP refit and 6-DOF LM polish.
 const REFIT_MIN_INLIERS: usize = 4;
-/// Draws modulo 16 on which the SPRT verifiers reshuffle their visit order,
-/// as the PnP loop's Wald SPRT always has.
+/// Draws modulo 16 on which Wald's SPRT (`params.sprt` or `verifier=wald`)
+/// reshuffles its visit order, as the PnP loop's always has. The other SPRT
+/// verifiers keep one visit order per run.
 const SPRT_RESHUFFLE_PHASE: usize = 0;
 
 /// Maximum Levenberg–Marquardt iterations for the final incumbent polish.
