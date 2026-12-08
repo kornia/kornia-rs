@@ -46,8 +46,8 @@ fn pattern(n: usize) -> Vec<u8> {
     (0..n).map(|i| ((i * 2654435761usize) >> 7) as u8).collect()
 }
 
-/// An f32 table (the old output) was off by up to 8448 at 1080p, and a 3x3
-/// box sum read from it by 33. The u32 table is exact.
+/// An f32 table (the old output) of an all-255 1080p frame was off by up to
+/// 8448, and a 3x3 box sum read from it by up to 87. The u32 table is exact.
 #[test]
 fn test_integral_image_u8_exact_at_1080p() {
     let (w, h) = (1920usize, 1080usize);
