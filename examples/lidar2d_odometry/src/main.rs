@@ -707,6 +707,11 @@ fn write_viz(
     every: usize,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     std::fs::create_dir_all(dir)?;
+    // The index goes last: a failed export leaves no index, never a mix.
+    match std::fs::remove_file(dir.join("viz.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     let flat =
         |pts: &[[f64; 2]]| -> Vec<[f64; 3]> { pts.iter().map(|p| [p[0], p[1], 0.0]).collect() };
     let (mut map, mut scans) = (Vec::new(), Vec::new());

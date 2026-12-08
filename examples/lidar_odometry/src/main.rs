@@ -164,6 +164,11 @@ fn write_viz(
     scans: &[(usize, Vec<[f64; 3]>)],
 ) -> Res<()> {
     std::fs::create_dir_all(dir)?;
+    // The index goes last: a failed export leaves no index, never a mix.
+    match std::fs::remove_file(dir.join("viz.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     let f32s = |rows: &mut dyn Iterator<Item = &[f64; 3]>| -> Vec<u8> {
         rows.flat_map(|p| p.map(|v| (v as f32).to_le_bytes()))
             .flatten()
