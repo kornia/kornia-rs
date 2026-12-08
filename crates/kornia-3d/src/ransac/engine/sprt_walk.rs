@@ -21,13 +21,13 @@ const VISIT_SEED: u64 = 0x5052_545F_5741_4C4B;
 ///
 /// The constants are calibrated on this machine (x86-64, AVX2), median of 3
 /// runs of `sprt_cost_calibration`, on 2026-12-08, with the walk's AVX2+FMA
-/// instance (the residual inlined, no call per point). `t_m` is
+/// instance (the residual inlined, no call per point) over 16-point chunks. `t_m` is
 /// `(fit_ns + sample_ns / f) / walk_ns`: the fit of one fitted sample
 /// (`check_model` included) plus the draws it takes to get one, each drawing
 /// a minimal sample and running `check_sample`, where `f` is the real-data
-/// fraction of draws that pass `check_sample`. The scalar walk still costs
-/// 3-9 times the batch SIMD scorer per point, so `walk_ratio` is well above
-/// VSAC's 1.05. `t_m` and `walk_ratio` come from synthetic data (N = 1000,
+/// fraction of draws that pass `check_sample`. The chunked SIMD walk costs
+/// about as much per point as the batch scorer (`walk_ratio` 0.84-1.16; VSAC
+/// uses 1.05). `t_m` and `walk_ratio` come from synthetic data (N = 1000,
 /// 40 % inliers); the F7 and AP3P `m_s` come from the real-data smoke stage
 /// (St Peter's and EPOS tune splits, 2026-12-08), where the synthetic scenes
 /// were off.
@@ -42,34 +42,35 @@ pub(crate) struct SprtCosts {
 }
 
 impl SprtCosts {
-    /// Seven-point fundamental matrix: fit 372.6 ns, sample 19.0 ns per draw
-    /// (f = 1), walk 3.199 ns/point, batch 1.073 ns/point; `m_s` 1.29 is the
+    /// Seven-point fundamental matrix: fit 344.2 ns, sample 18.0 ns per draw
+    /// (f = 1), walk 0.569 ns/point, batch 0.656 ns/point; `m_s` 1.29 is the
     /// real-data median, smoke stage 2026-12-08 (synthetic scenes gave 0.229
-    /// candidates per sample).
-    pub const F7: Self = Self::new(122.4, 1.29, 2.98);
-    /// Eight-point fundamental matrix: fit 833.1 ns, sample 21.3 ns per draw
-    /// (f = 1), walk 2.970 ns/point, batch 0.908 ns/point, 1.000 candidates
-    /// per sample.
-    pub const F8: Self = Self::new(287.7, 1.0, 3.27);
-    /// Five-point essential matrix: fit 3676.0 ns, sample 11.0 ns per draw
-    /// (f = 1), walk 3.062 ns/point, batch 0.943 ns/point, 4.284 candidates
-    /// per sample.
-    pub const E5: Self = Self::new(1204.1, 4.28, 3.25);
-    /// Four-point homography: fit 52.7 ns, sample 33.1 ns per draw, walk
-    /// 2.489 ns/point, batch 0.964 ns/point, 1.000 candidates per fitted
+    /// candidates per sample); 2026-12-08, chunked walk.
+    pub const F7: Self = Self::new(636.6, 1.29, 0.87);
+    /// Eight-point fundamental matrix: fit 787.3 ns, sample 21.2 ns per draw
+    /// (f = 1), walk 0.588 ns/point, batch 0.661 ns/point, 1.000 candidates
+    /// per sample; 2026-12-08, chunked walk.
+    pub const F8: Self = Self::new(1375.0, 1.0, 0.89);
+    /// Five-point essential matrix: fit 3591.7 ns, sample 11.7 ns per draw
+    /// (f = 1), walk 0.565 ns/point, batch 0.670 ns/point, 4.284 candidates
+    /// per sample; 2026-12-08, chunked walk.
+    pub const E5: Self = Self::new(6377.7, 4.28, 0.84);
+    /// Four-point homography: fit 51.4 ns, sample 30.8 ns per draw, walk
+    /// 0.591 ns/point, batch 0.699 ns/point, 1.000 candidates per fitted
     /// sample. `f` = 0.23 of the draws pass `check_sample` on real data: the
     /// smoke stage's per-draw `m_s` median (0.233, EVD and HPatchesSeq,
     /// 2026-12-08) over its per-fitted-draw `m_s` (1.000); the synthetic
-    /// scene passes 0.213.
-    pub const H4: Self = Self::new(79.0, 1.0, 2.58);
-    /// Minimal P3P (up to four poses): fit 222.7 ns, sample 6.4 ns per draw
-    /// (f = 1), walk 3.949 ns/point, batch 0.426 ns/point; `m_s` 1.95 is the
+    /// scene passes 0.213; 2026-12-08, chunked walk.
+    pub const H4: Self = Self::new(313.6, 1.0, 0.85);
+    /// Minimal P3P (up to four poses): fit 216.5 ns, sample 6.5 ns per draw
+    /// (f = 1), walk 0.452 ns/point, batch 0.407 ns/point; `m_s` 1.95 is the
     /// real-data median, smoke stage 2026-12-08 (synthetic scenes gave 1.287
-    /// candidates per sample).
-    pub const AP3P: Self = Self::new(58.0, 1.95, 9.27);
-    /// EPnP: fit 5173.6 ns, sample 9.3 ns per draw (f = 1), walk
-    /// 3.848 ns/point, batch 0.413 ns/point, 0.706 candidates per sample.
-    pub const EPNP: Self = Self::new(1346.9, 0.71, 9.32);
+    /// candidates per sample); 2026-12-08, chunked walk.
+    pub const AP3P: Self = Self::new(493.4, 1.95, 1.11);
+    /// EPnP: fit 5040.4 ns, sample 10.1 ns per draw (f = 1), walk
+    /// 0.480 ns/point, batch 0.413 ns/point, 0.706 candidates per sample;
+    /// 2026-12-08, chunked walk.
+    pub const EPNP: Self = Self::new(10521.9, 0.71, 1.16);
 
     const fn new(t_m: f64, m_s: f64, walk_ratio: f64) -> Self {
         Self {
