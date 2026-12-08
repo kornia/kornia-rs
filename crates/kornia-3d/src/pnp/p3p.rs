@@ -42,9 +42,13 @@
 //! - The cubic and the line quadratics are solved by the shared helpers of
 //!   the seven-point solver (`cubic_roots`, `quadratic_roots`): Cardano with
 //!   one cube root, a clamped `acos` and relative double-root bands. On
-//!   300,000 random EPOS triples this keeps 129 fewer poses that reproject
-//!   within 1 px than the reference's formulas (585,135 against 585,264) and
-//!   6 fewer that do not; on 333,000 PoseBench triples it keeps 11 more.
+//!   300,000 random EPOS triples this keeps 115 fewer poses that reproject
+//!   within 1 px than the reference's formulas (585,149 against 585,264) and
+//!   6 fewer that do not; on 333,000 PoseBench triples it keeps 6 more.
+//! - When `det(C2)` vanishes (for example an isosceles triangle whose apex
+//!   is seen symmetrically), the reference divides by zero and returns no
+//!   pose. Here the pencil's cubic drops to a quadratic: a finite root of it
+//!   is used when there is one, else `C2` itself (the root `s = ∞`).
 //! - The Newton polish solves its 3×3 system directly and stops relative to
 //!   the summed squared depths, not at the reference's absolute `1e-10`.
 //!   Residuals round at that scale, so in millimetres (EPOS object scenes) or
@@ -261,25 +265,42 @@ fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResu
     let bsqm12sq = b * b * m12sq;
     let asqm12sq = a * a * m12sq;
     let abm12sq = 2.0 * a * b * m12sq;
-    let k3_inv = 1.0 / (bsqm12sq + b * m02sq);
-    let k2 = k3_inv * ((a - 1.0) * m02sq + abm12sq + bsqm12sq + b * m013);
-    let k1 = k3_inv * (asqm12sq + abm12sq + a * m013 + (b - 1.0) * m01sq);
-    let k0 = k3_inv * (asqm12sq + a * m01sq);
+    // det(C1 + s C2) = k3 s³ + k2 s² + k1 s + k0, with k3 = det(C2).
+    let k3 = bsqm12sq + b * m02sq;
+    let k2 = (a - 1.0) * m02sq + abm12sq + bsqm12sq + b * m013;
+    let k1 = asqm12sq + abm12sq + a * m013 + (b - 1.0) * m01sq;
+    let k0 = asqm12sq + a * m01sq;
+
+    // The pencil member C1 + s C2, or C2 itself for s = ∞.
+    let pencil = |s: f64| {
+        [
+            -a + s * (1.0 - b),
+            -m02 * s,
+            m12 * (a + b * s),
+            s + 1.0,
+            -m01,
+            1.0 - a - b * s,
+        ]
+    };
+    let c2 = [1.0 - b, -m02, b * m12, 1.0, 0.0, -b];
 
     // Any real root gives a degenerate conic through the solutions (the
     // trigonometric one when there are three). A single real root means one
     // line already holds every real intersection.
-    let (roots, root_count) = cubic_roots(1.0, k2, k1, k0);
-    let s = roots[0];
-    let single_real_root = root_count == 1;
-
-    // The degenerate conic C (symmetric) for that root.
-    let c00 = -a + s * (1.0 - b);
-    let c01 = -m02 * s;
-    let c02 = a * m12 + b * m12 * s;
-    let c11 = s + 1.0;
-    let c12 = -m01;
-    let c22 = -a - b * s + 1.0;
+    let ([c00, c01, c02, c11, c12, c22], single_real_root) =
+        if k3.abs() > ROOT_EPS * k2.abs().max(k1.abs()).max(k0.abs()) {
+            let inv = 1.0 / k3;
+            let (roots, root_count) = cubic_roots(1.0, k2 * inv, k1 * inv, k0 * inv);
+            (pencil(roots[0]), root_count == 1)
+        } else {
+            // C2 is degenerate (e.g. an isosceles triangle seen symmetrically):
+            // s = ∞ is a root and the rest solve the remaining quadratic. Take
+            // a finite root when there is one, else C2 as the single real root.
+            match quadratic_roots(k2, k1, k0, ROOT_EPS) {
+                (roots, n) if n > 0 => (pencil(roots[0]), false),
+                _ => (c2, true),
+            }
+        };
 
     // -adj(C) = v vᵀ, with v the intersection point of the two lines.
     let adj00 = c12 * c12 - c11 * c22;
@@ -495,22 +516,33 @@ mod tests {
         dr + dt.x.abs() + dt.y.abs() + dt.z.abs()
     }
 
-    /// Largest pixel reprojection error of the three points under `pose`.
-    fn max_reprojection_px(pose: &PnPResult, world: &[Vec3AF32; 3], image: &[Vec2F32; 3]) -> f32 {
-        let k = k_default();
+    /// Largest pixel reprojection error of the three points under `pose`,
+    /// computed in `f64` from the `f32` pose.
+    fn max_reprojection_px(pose: &PnPResult, world: &[Vec3AF32; 3], image: &[Vec2F32; 3]) -> f64 {
+        let r = pose.rotation.to_cols_array().map(f64::from);
+        let t = Vec3F64::from(pose.translation);
         world
             .iter()
             .zip(image)
             .map(|(w, uv)| {
-                let p = k * (pose.rotation * *w + pose.translation);
-                (Vec2F32::new(p.x / p.z, p.y / p.z) - *uv).length()
+                let w = Vec3F64::from(*w);
+                let p = Vec3F64::new(
+                    r[0] * w.x + r[3] * w.y + r[6] * w.z,
+                    r[1] * w.x + r[4] * w.y + r[7] * w.z,
+                    r[2] * w.x + r[5] * w.y + r[8] * w.z,
+                ) + t;
+                let u = 800.0 * p.x / p.z + 640.0 - f64::from(uv.x);
+                let v = 800.0 * p.y / p.z + 480.0 - f64::from(uv.y);
+                (u * u + v * v).sqrt()
             })
-            .fold(0.0, f32::max)
+            .fold(0.0, f64::max)
     }
 
     const SCENES: usize = 1000;
-    /// The f32 pose rounds to at most 0.02 px over these scenes, for AP3P as well.
-    const MAX_REPROJECTION_PX: f32 = 0.05;
+    /// The true pose, rounded to `f32`, reprojects well within this. Other
+    /// roots can put a point next to the camera plane, where rounding is
+    /// magnified, so only the true pose is held to it.
+    const MAX_REPROJECTION_PX: f64 = 0.05;
 
     #[test]
     fn recovers_the_true_pose_on_random_scenes() -> Result<(), PnPError> {
@@ -520,15 +552,14 @@ mod tests {
             let (r, t, world, image) = random_scene(&mut rng);
             let poses = solve_p3p_multi(&world, &image, &k)?;
             assert!(!poses.is_empty() && poses.len() <= MAX_P3P_SOLUTIONS);
-            for pose in &poses {
-                assert!(max_reprojection_px(pose, &world, &image) < MAX_REPROJECTION_PX);
-            }
             let best = poses
                 .iter()
-                .map(|p| pose_distance(p, &r, &t))
-                .fold(f32::INFINITY, f32::min);
+                .min_by(|p, q| pose_distance(p, &r, &t).total_cmp(&pose_distance(q, &r, &t)))
+                .ok_or(PnPError::CheiralityCheckFailed)?;
             // f32 inputs: the worst of these scenes is off by 2e-3.
-            assert!(best < 5e-3, "true pose missed by {best}");
+            let distance = pose_distance(best, &r, &t);
+            assert!(distance < 5e-3, "true pose missed by {distance}");
+            assert!(max_reprojection_px(best, &world, &image) < MAX_REPROJECTION_PX);
         }
         Ok(())
     }
@@ -618,6 +649,25 @@ mod tests {
             P3P::solve(&collinear, &image, &k, None, &()),
             Err(PnPError::CheiralityCheckFailed)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn symmetric_isosceles_triangle_keeps_its_pose() -> Result<(), PnPError> {
+        // |X0 - X2| = |X1 - X2| and X2 is seen symmetrically, so det(C2) = 0
+        // and the pencil's cubic has no s³ term.
+        let k = Mat3AF32::IDENTITY;
+        let world = [
+            Vec3AF32::new(-1.0, 0.0, 4.0),
+            Vec3AF32::new(1.0, 0.0, 4.0),
+            Vec3AF32::new(0.0, 2.0, 4.0),
+        ];
+        let image = world.map(|p| Vec2F32::new(p.x / p.z, p.y / p.z));
+        let poses = solve_p3p_multi(&world, &image, &k)?;
+        let identity = poses
+            .iter()
+            .any(|pose| pose_distance(pose, &Mat3AF32::IDENTITY, &Vec3AF32::ZERO) < 1e-5);
+        assert!(identity, "identity pose missing from {} poses", poses.len());
         Ok(())
     }
 
