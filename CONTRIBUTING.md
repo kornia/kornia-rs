@@ -92,9 +92,10 @@ New roadmap work uses the **Roadmap item** issue form. Record dependencies as na
   draft PR with `Closes #N` within 7 days, or the assignment lapses.
 - An issue assigned only to core maintainers is reserved: its description starts with
   `**Reserved for maintainer**`, and it is not open for requests or outside PRs.
+  Issues filed by core maintainers start reserved this way: the workflow assigns them to the filer. Only `help wanted` and `good first issue` issues with no assignee are open to ask for, and only while you hold fewer than 2 open assignments and 3 open PRs in the repository; a request for a taken issue, or from someone at either limit, gets one automatic reply.
 - A PR that links no issue, or an issue a core maintainer did not assign to its author, is
   closed automatically. It reopens when a core maintainer assigns the issue, or on an edit of
-  the description after that. Do not open a second PR instead. `Part of #N` counts only when the PR closes nothing. The core maintainers
+  the description after that. Do not open a second PR instead. A PR opened while its author already has 3 other open PRs in the repository is closed the same way; it reopens on an edit of the description once one of them is merged or closed. `Part of #N` counts only when the PR closes nothing. The core maintainers
   and the bot accounts listed in `.github/workflows/issue-assignment.yml` are exempt.
 - Land as [Development Workflow](#development-workflow) and [Pull Request](#pull-request)
   say: the local checks for your change in `kornia-workflow` (`pixi run pr-check` for Rust; `pixi run skills-check` for docs/skills-only), a `kornia-code-review` self-review in a fresh session, the PR template
