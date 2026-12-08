@@ -92,7 +92,8 @@ fn bench_filters(c: &mut Criterion) {
 
 /// The library's `gaussian_blur_u8` with a 3x3 kernel over a range of sigmas
 /// (0.85 is the binomial's `[64, 128, 64]`; which of the others take the
-/// binomial depends on the revision) and with a 7x7 kernel, at 1080p and on a
+/// binomial depends on the revision) and with a 7x7 kernel, at 1080p, at
+/// 256x192 (gray and RGB, either side of the 3x3 serial cutoff) and on a
 /// 64x48 frame (where spreading the work over threads costs more than the
 /// blur). Only API that predates these changes, so the same file builds on
 /// older revisions for a before/after.
@@ -116,6 +117,19 @@ fn bench_gaussian_blur_u8_lib(c: &mut Criterion) {
         (0..64 * 48).map(|i| (i * 31 % 251) as u8).collect(),
     )
     .unwrap();
+    // Near the 3x3 serial cutoff: gray below it, RGB above it.
+    let mid_size = ImageSize {
+        width: 256,
+        height: 192,
+    };
+    let mid_n = mid_size.width * mid_size.height;
+    let mid_gray =
+        Image::<u8, 1>::new(mid_size, (0..mid_n).map(|i| (i * 31 % 251) as u8).collect()).unwrap();
+    let mid_rgb = Image::<u8, 3>::new(
+        mid_size,
+        (0..3 * mid_n).map(|i| (i * 31 % 251) as u8).collect(),
+    )
+    .unwrap();
     for (k, sigma) in [
         (3usize, 0.85f32),
         (3, 0.6),
@@ -131,6 +145,30 @@ fn bench_gaussian_blur_u8_lib(c: &mut Criterion) {
                 kornia_imgproc::filter::gaussian_blur_u8(
                     std::hint::black_box(&gray),
                     &mut dst,
+                    (k, k),
+                    (sigma, sigma),
+                )
+                .unwrap()
+            })
+        });
+        let mut mid_gray_dst = Image::<u8, 1>::from_size_val(mid_size, 0).unwrap();
+        group.bench_function(BenchmarkId::new("gray_256x192", &id), |b| {
+            b.iter(|| {
+                kornia_imgproc::filter::gaussian_blur_u8(
+                    std::hint::black_box(&mid_gray),
+                    &mut mid_gray_dst,
+                    (k, k),
+                    (sigma, sigma),
+                )
+                .unwrap()
+            })
+        });
+        let mut mid_rgb_dst = Image::<u8, 3>::from_size_val(mid_size, 0).unwrap();
+        group.bench_function(BenchmarkId::new("rgb_256x192", &id), |b| {
+            b.iter(|| {
+                kornia_imgproc::filter::gaussian_blur_u8(
+                    std::hint::black_box(&mid_rgb),
+                    &mut mid_rgb_dst,
                     (k, k),
                     (sigma, sigma),
                 )

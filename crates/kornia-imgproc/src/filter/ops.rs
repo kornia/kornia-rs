@@ -863,6 +863,13 @@ pub fn gaussian_blur_u8<const C: usize>(
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const SERIAL_BLUR_PIXELS: usize = 256 * 1024;
 
+/// Frames below this many bytes are blurred on the calling thread by the
+/// symmetric 3x3 AVX2 path. Measured against per-worker strips with 4 and 12
+/// threads: gray frames gain from strips between 49K and 76K pixels, RGB
+/// frames between 19K and 30K pixels, both near 64 KB.
+#[cfg(target_arch = "x86_64")]
+const SERIAL_SYM3_BYTES: usize = 64 * 1024;
+
 /// Q8 weights of the 7-tap Gaussian that [`gaussian_blur_u8`] uses for
 /// `kernel_size = (7, 7)` and this `sigma`.
 pub(crate) fn gaussian_kernel_7_q8(sigma: f32) -> [u8; 7] {
@@ -1920,11 +1927,11 @@ fn gaussian_blur_sym_u8_avx2<const C: usize, const HALF: usize>(
     let padded_stride = (cols + 2 * HALF) * C;
     let (wx, wy) = (sym_weights::<HALF>(kx), sym_weights::<HALF>(ky));
 
-    // 3x3 below `SERIAL_BLUR_PIXELS`: one strip on the calling thread, as the
-    // binomial 3x3 path does, since fanning a small frame out to every worker
-    // costs more than the blur. The 7x7 keeps its per-worker strips at every
-    // size (its mid-size frames gain from them).
-    let nthreads = if HALF == 1 && rows * cols < SERIAL_BLUR_PIXELS {
+    // 3x3 below `SERIAL_SYM3_BYTES`: one strip on the calling thread, since
+    // fanning a small frame out to every worker costs more than the blur. The
+    // 7x7 keeps its per-worker strips at every size (its mid-size frames gain
+    // from them).
+    let nthreads = if HALF == 1 && rows * cols * C < SERIAL_SYM3_BYTES {
         1
     } else {
         crate::parallel::current_num_threads().max(1)
@@ -2023,6 +2030,10 @@ unsafe fn blur_sym_strip_avx2<const C: usize, const HALF: usize>(
 /// `sum_t (row[-t] + row[+t]) * k_t + row[0] * k_HALF` on 32 bytes at a time,
 /// in u16 lanes, rounded Q8; `at(o)` loads the 32 bytes of tap offset `o` in
 /// `0..=2 * HALF`. Inlined into both passes.
+///
+/// # Safety
+///
+/// The CPU must support AVX2, and `at` must only perform in-bounds loads.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -2160,7 +2171,7 @@ unsafe fn hpass_sym_row_avx2<const C: usize, const HALF: usize>(
 mod tests {
     use super::*;
 
-    /// Through the public entry point, on a frame above `SERIAL_BLUR_PIXELS`
+    /// Through the public entry point, on a frame above `SERIAL_SYM3_BYTES`
     /// (so the frame is split into strips, each priming its own ring): the
     /// symmetric AVX2 dispatch gives the general path's bytes.
     #[cfg(target_arch = "x86_64")]
@@ -2197,7 +2208,7 @@ mod tests {
             );
             Ok(())
         }
-        const { assert!(601 * 450 >= SERIAL_BLUR_PIXELS) };
+        const { assert!(601 * 450 >= SERIAL_SYM3_BYTES) };
         // A pinned pool, so the frame is split into strips on any runner.
         let pool = crate::parallel::ThreadPoolBuilder::new()
             .num_threads(4)
