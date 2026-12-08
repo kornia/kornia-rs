@@ -23,8 +23,8 @@ pub enum KernelShape {
 
     /// An ellipse (or circle) shaped structuring element.
     ///
-    /// Pixels inside the elliptical boundary are included, defined by the
-    /// equation: (x^2/ rx^2) + (y^2 / ry^2) <= 1.
+    /// Matches OpenCV's `MORPH_ELLIPSE`: each row holds one run of ones
+    /// centred on the kernel anchor (see [`ellipse_kernel`]).
     Ellipse {
         /// * `width` - The width of the ellipse.
         width: usize,
@@ -151,6 +151,14 @@ pub fn cross_kernel(size: usize) -> Kernel {
 
 /// Create an ellipse structuring element.
 ///
+/// Matches OpenCV's `getStructuringElement(MORPH_ELLIPSE, (width, height))`
+/// cell for cell. Each row `i` is filled with one run of ones centred on the
+/// anchor column `width / 2`. Its half-length is
+/// `round(c * sqrt(1 - (dy / r)^2))`, with `r = height / 2`,
+/// `c = width / 2` and `dy = i - r`. The centre is the same
+/// `(height / 2, width / 2)` anchor that [`Kernel::pad`] uses, so dilate and
+/// erode do not shift the image, for odd and even sizes alike.
+///
 /// # Arguments
 ///
 /// * `width` - The width of the ellipse.
@@ -158,23 +166,32 @@ pub fn cross_kernel(size: usize) -> Kernel {
 ///
 /// # Returns
 ///
-/// A [`Kernel`] with 1s inside the ellipse boundary.
+/// A [`Kernel`] with 1s inside the ellipse. If `width` or `height` is 0, the
+/// kernel is empty.
 pub fn ellipse_kernel(width: usize, height: usize) -> Kernel {
     let mut data = vec![0u8; width * height];
-    let cx = width as f32 / 2.0;
-    let cy = height as f32 / 2.0;
-    let rx = width as f32 / 2.0;
-    let ry = height as f32 / 2.0;
+    if width == 0 || height == 0 {
+        return Kernel {
+            data,
+            width,
+            height,
+        };
+    }
 
-    for i in 0..height {
-        for j in 0..width {
-            let x = j as f32 - cx;
-            let y = i as f32 - cy;
-            // Ellipse equation: (x^2 / rx^2) + (y^2 / ry^2) <= 1
-            if (x * x) / (rx * rx) + (y * y) / (ry * ry) <= 1.0 {
-                data[i * width + j] = 1;
-            }
-        }
+    // Anchor column and vertical radius (integer division, as in OpenCV).
+    let c = width / 2;
+    let r = (height / 2) as f64;
+    // A 1-row kernel has r = 0; OpenCV uses 0 here, which leaves one centre cell.
+    let inv_r2 = if r > 0.0 { 1.0 / (r * r) } else { 0.0 };
+
+    for (i, row) in data.chunks_exact_mut(width).enumerate() {
+        let dy = i as f64 - r;
+        // |dy| <= r for every row, so the square root is real and dx is in 0..=c.
+        // OpenCV's cvRound rounds halves to even.
+        let dx = (c as f64 * ((r * r - dy * dy) * inv_r2).sqrt()).round_ties_even() as usize;
+        let start = c.saturating_sub(dx);
+        let end = (c + dx + 1).min(width);
+        row[start..end].fill(1);
     }
 
     Kernel {

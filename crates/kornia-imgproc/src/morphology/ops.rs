@@ -293,16 +293,98 @@ mod tests {
         assert_eq!(data[0], 0);
     }
 
+    /// Expected masks from OpenCV 5.1.0:
+    /// `cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width, height))`.
     #[test]
-    fn test_ellipse_kernel() {
+    #[rustfmt::skip]
+    fn test_ellipse_kernel_matches_opencv() {
+        let cases: [(usize, usize, &[u8]); 7] = [
+            (3, 3, &[
+                0, 1, 0,
+                1, 1, 1,
+                0, 1, 0,
+            ]),
+            (5, 5, &[
+                0, 0, 1, 0, 0,
+                1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1,
+                0, 0, 1, 0, 0,
+            ]),
+            (7, 7, &[
+                0, 0, 0, 1, 0, 0, 0,
+                0, 1, 1, 1, 1, 1, 0,
+                1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1,
+                0, 1, 1, 1, 1, 1, 0,
+                0, 0, 0, 1, 0, 0, 0,
+            ]),
+            // Even size: anchored at (2, 2) like Kernel::pad(), as in OpenCV.
+            (4, 4, &[
+                0, 0, 1, 0,
+                1, 1, 1, 1,
+                1, 1, 1, 1,
+                1, 1, 1, 1,
+            ]),
+            // Non-square (width 5, height 3).
+            (5, 3, &[
+                0, 0, 1, 0, 0,
+                1, 1, 1, 1, 1,
+                0, 0, 1, 0, 0,
+            ]),
+            (1, 5, &[1, 1, 1, 1, 1]),
+            (5, 1, &[0, 0, 1, 0, 0]),
+        ];
+        for (width, height, expected) in cases {
+            let kernel = Kernel::new(KernelShape::Ellipse { width, height });
+            assert_eq!(kernel.width(), width);
+            assert_eq!(kernel.height(), height);
+            assert_eq!(kernel.data(), expected, "ellipse {width}x{height}");
+        }
+    }
+
+    #[test]
+    fn test_ellipse_kernel_zero_size() {
+        let kernel = Kernel::new(KernelShape::Ellipse {
+            width: 0,
+            height: 5,
+        });
+        assert!(kernel.data().is_empty());
+    }
+
+    /// Dilating one bright pixel must draw the kernel centred on that pixel
+    /// (before the fix, the shape was shifted towards the bottom-right).
+    /// Expected output from OpenCV 5.1.0 `cv2.dilate` with `BORDER_CONSTANT`, 0.
+    #[test]
+    fn test_dilate_ellipse_is_centred() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 7,
+            height: 7,
+        };
+        let mut data = vec![0u8; 49];
+        data[3 * 7 + 3] = 255;
+        let src = Image::new(size, data)?;
+        let mut dst = Image::new(size, vec![0u8; 49])?;
+
         let kernel = Kernel::new(KernelShape::Ellipse {
             width: 5,
             height: 5,
         });
-        assert_eq!(kernel.width(), 5);
-        assert_eq!(kernel.height(), 5);
-        // center
-        assert_eq!(kernel.data()[12], 1);
+        dilate(&src, &mut dst, &kernel, PaddingMode::Constant, [0])?;
+
+        #[rustfmt::skip]
+        let expected: [u8; 49] = [
+            0,   0,   0,   0,   0,   0, 0,
+            0,   0,   0, 255,   0,   0, 0,
+            0, 255, 255, 255, 255, 255, 0,
+            0, 255, 255, 255, 255, 255, 0,
+            0, 255, 255, 255, 255, 255, 0,
+            0,   0,   0, 255,   0,   0, 0,
+            0,   0,   0,   0,   0,   0, 0,
+        ];
+        assert_eq!(dst.as_slice(), &expected);
+        Ok(())
     }
 
     #[test]

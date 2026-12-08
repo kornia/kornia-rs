@@ -1,0 +1,1 @@
+`KernelShape::Ellipse` (and `kernel="ellipse"` in Python, CPU and CUDA) now builds a centred ellipse that matches OpenCV's `MORPH_ELLIPSE` cell for cell. Before, the ellipse was shifted half a cell towards the bottom-right (a 3x3 ellipse was a 2x2 block), so `dilate` and `erode` shifted the image.
