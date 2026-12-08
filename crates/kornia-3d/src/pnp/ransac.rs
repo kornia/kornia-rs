@@ -9,13 +9,15 @@ use super::reprojection::{
 };
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
+use crate::ransac::engine::draft::record_sprt_stats;
 use crate::ransac::engine::lo::{
     early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
 };
 use crate::ransac::engine::{
-    self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, NoVerifier,
-    PointResidual, Problem, Schedule, Score, Scorer, SprtHistory, SprtVerifier, StageContext,
-    Termination, TerminationReason, Ties, Workspace,
+    self, draft_sprt_correction, AdaptiveCap, Cm08Params, Components, Incumbent, InlierCount,
+    LoOnNewBest, MinimalSampler, NoVerifier, PointResidual, Problem, Schedule, Score, Scorer,
+    SprtCosts, SprtHistory, SprtVerifier, StageContext, Termination, TerminationReason, Ties,
+    VerifierChoice, Workspace,
 };
 use crate::ransac::sprt::SPRTConfig;
 use crate::ransac::{is_valid_confidence, sample_distinct_indices};
@@ -45,6 +47,9 @@ const EPNP_MIN_SAMPLE_SIZE: usize = 4;
 const EPNP_SAMPLE_REPROJECTION_FACTOR: f64 = 4.0;
 /// Fewest inliers required for non-minimal EPnP refit and 6-DOF LM polish.
 const REFIT_MIN_INLIERS: usize = 4;
+/// Draws modulo 16 on which the SPRT verifiers reshuffle their visit order,
+/// as the PnP loop's Wald SPRT always has.
+const SPRT_RESHUFFLE_PHASE: usize = 0;
 
 /// Maximum Levenberg–Marquardt iterations for the final incumbent polish.
 const POLISH_MAX_ITERATIONS: usize = 20;
@@ -496,6 +501,8 @@ fn solve_pnp_ransac_impl<R: Rng>(
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<PnPRansacResult, PnPRansacError> {
+    // No stale statistics when the run stops before the engine.
+    record_sprt_stats(None);
     let n = world.len();
     if n != image.len() {
         return Err(PnPError::MismatchedArrayLengths {
@@ -639,8 +646,11 @@ fn solve_pnp_ransac_impl<R: Rng>(
 
     let threshold_sq = threshold * threshold;
     let scorer = ReprojectionScorer::new(threshold_sq);
-    let termination =
+    let mut termination =
         PnpTermination::new(params.max_iterations, n, num_valid, sample_size, confidence);
+    if let Some(eta0_log) = draft_sprt_correction(confidence) {
+        termination = termination.with_sprt_correction(eta0_log);
+    }
     let cap = params.short_fit_cap(is_ap3p && distortion.is_none());
     let schedule = PnpSchedule {
         refit: params.refit,
@@ -659,10 +669,28 @@ fn solve_pnp_ransac_impl<R: Rng>(
     let sampler = ValidIndexSampler { valid_indices };
     let mut best = Incumbent::new(vec![false; n]);
     let mut ws = Workspace::new(vec![false; n]);
-    let sprt = params
-        .sprt
-        .filter(SPRTConfig::is_valid)
-        .map(|sprt| SprtVerifier::new(sprt, threshold_sq, n, sample_size, 0));
+    // The draft knob wins over `params.sprt`; without it, `params.sprt`
+    // selects Wald's SPRT as before.
+    let sprt = match VerifierChoice::from_draft(
+        problem.sprt_costs(),
+        Cm08Params::PLANAR,
+        threshold_sq,
+        n,
+        sample_size,
+        SPRT_RESHUFFLE_PHASE,
+    ) {
+        VerifierChoice::None => match params.sprt.filter(SPRTConfig::is_valid) {
+            Some(sprt) => VerifierChoice::Wald(SprtVerifier::new(
+                sprt,
+                threshold_sq,
+                n,
+                sample_size,
+                SPRT_RESHUFFLE_PHASE,
+            )),
+            None => VerifierChoice::None,
+        },
+        choice => choice,
+    };
     let (draws, termination_reason, refinement) = if params.refit && cap.is_none() {
         // A new best minimal pose always has more inliers than every earlier
         // one (the score is the inlier count), so the support gate never
@@ -679,40 +707,18 @@ fn solve_pnp_ransac_impl<R: Rng>(
             schedule,
             termination,
         };
-        let (draws, reason, schedule) = match sprt {
-            Some(verifier) => {
-                let mut parts = parts.with_verifier(verifier);
-                let (d, r) = engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
-                (d, r, parts.schedule)
-            }
-            None => {
-                let mut parts = parts;
-                let (d, r) = engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
-                (d, r, parts.schedule)
-            }
-        };
+        let (draws, reason, schedule) = sprt.run(&mut problem, parts, &mut best, &mut ws, rng);
         (draws, reason, schedule.inner().refinement.clone())
     } else {
-        let mut parts = Components {
+        let parts = Components {
             sampler,
             verifier: NoVerifier,
             scorer,
             schedule,
             termination,
         };
-        match sprt {
-            Some(verifier) => {
-                let mut parts = parts.with_verifier(verifier);
-                let (draws, reason) =
-                    engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
-                (draws, reason, parts.schedule.refinement)
-            }
-            None => {
-                let (draws, reason) =
-                    engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
-                (draws, reason, parts.schedule.refinement)
-            }
-        }
+        let (draws, reason, schedule) = sprt.run(&mut problem, parts, &mut best, &mut ws, rng);
+        (draws, reason, schedule.refinement)
     };
 
     let mut best_inliers = Vec::with_capacity(best.score.support);
@@ -863,6 +869,19 @@ impl PnpTermination {
             total_population,
             filtered: num_valid < total_population,
         }
+    }
+
+    /// Keep drawing until the SPRT-corrected rule is met as well
+    /// ([`AdaptiveCap::with_sprt_correction`]), over the valid observations.
+    fn with_sprt_correction(mut self, eta0_log: f64) -> Self {
+        self.cap = self.cap.with_sprt_correction(eta0_log);
+        self
+    }
+
+    /// The draw at which the SPRT-corrected rule is met; 0 while unused.
+    #[cfg(test)]
+    fn sprt_stop(&self) -> usize {
+        self.cap.sprt_stop()
     }
 }
 
@@ -1311,6 +1330,17 @@ impl PointResidual for PnpProblem<'_> {
     }
 }
 
+impl PnpProblem<'_> {
+    /// Cost model of the minimal solver for the SPRT verifiers.
+    fn sprt_costs(&self) -> SprtCosts {
+        if self.is_ap3p {
+            SprtCosts::AP3P
+        } else {
+            SprtCosts::EPNP
+        }
+    }
+}
+
 /// Counts inclusive inliers, `squared_error <= threshold_sq`, keeping
 /// `threshold_sq` in `f64` so values near exact boundaries do not suffer `f32`
 /// rounding drift.
@@ -1520,8 +1550,13 @@ mod tests {
     use super::super::ap3p::AP3PParams;
     use super::super::epnp::EPnPParams;
     use super::*;
+    use crate::ransac::engine::draft::{
+        set_draft_for_test, take_last_sprt_stats, DraftFlags, VerifierKind,
+    };
     use crate::ransac::engine::lo::EARLY_LO_START_DRAWS;
-    use crate::ransac::engine::{NoSchedule, UniformDraw};
+    use crate::ransac::engine::{
+        corrected_stop, log_all_inlier_prob, NoSchedule, SprtTest, UniformDraw,
+    };
     use crate::ransac::test_rng::XorShift;
     use rand::{rngs::StdRng, SeedableRng};
 
@@ -3601,6 +3636,175 @@ mod tests {
             rng.0, 0x9E37_79B9_7F4A_7C15,
             "the injected RNG was not used"
         );
+        Ok(())
+    }
+
+    /// The draft verifier arms, in the order the knob lists them.
+    const VERIFIER_KINDS: [VerifierKind; 5] = [
+        VerifierKind::None,
+        VerifierKind::Wald,
+        VerifierKind::ChumMatas,
+        VerifierKind::Adaptive,
+        VerifierKind::AdaptiveTimed,
+    ];
+
+    /// Draft flags selecting `verifier`, with or without the corrected stop.
+    fn draft(verifier: VerifierKind, corrected_termination: bool) -> Option<DraftFlags> {
+        Some(DraftFlags {
+            verifier,
+            corrected_termination,
+            fixed_draws: false,
+        })
+    }
+
+    /// Settings of the draft-verifier tests: seed 0 and a 4 px threshold over
+    /// the ±1.8 px noise of [`noisy_scene_with_outliers`], so a raw minimal
+    /// pose keeps most true inliers without LO.
+    fn draft_params(refit: bool) -> RansacParams {
+        RansacParams {
+            max_iterations: 1000,
+            threshold: 4.0,
+            confidence: 0.9999,
+            random_seed: Some(0),
+            refit,
+            auto_refit: false,
+            lo_every: 0,
+            sprt: None,
+        }
+    }
+
+    /// Every draft verifier, with and without the corrected stop and with and
+    /// without LO, recovers the pose and the true inliers of a half-outlier
+    /// scene with AP3P and EPnP. `verifier=none` returns exactly the run
+    /// without the knob, and the verifiers with an SPRT history record their
+    /// statistics.
+    #[test]
+    fn pnp_verifiers_recover_pose() -> Result<(), PnPRansacError> {
+        let (r_gt, t_gt) = pose_gt();
+        let (world, image) = noisy_scene_with_outliers(5);
+        let truth: Vec<bool> = (0..world.len()).map(|i| i % 10 >= 5).collect();
+        for base in [PnPMethod::AP3PDefault, PnPMethod::EPnPDefault] {
+            for refit in [false, true] {
+                let run = || {
+                    solve_pnp_ransac(
+                        &world,
+                        &image,
+                        &k_default(),
+                        None,
+                        base.clone(),
+                        &draft_params(refit),
+                    )
+                };
+                set_draft_for_test(None);
+                let unset = run()?;
+                for corrected in [false, true] {
+                    for kind in VERIFIER_KINDS {
+                        set_draft_for_test(draft(kind, corrected));
+                        let res = run();
+                        let stats = take_last_sprt_stats();
+                        set_draft_for_test(None);
+                        let res = res?;
+                        let case = format!("{base:?} refit {refit} {kind:?} corrected {corrected}");
+                        let both = res
+                            .inlier_mask
+                            .iter()
+                            .zip(&truth)
+                            .filter(|&(&a, &b)| a && b)
+                            .count();
+                        let either = res
+                            .inlier_mask
+                            .iter()
+                            .zip(&truth)
+                            .filter(|&(&a, &b)| a || b)
+                            .count();
+                        let overlap = both as f64 / either as f64;
+                        assert!(overlap >= 0.9, "{case}: overlap {overlap}");
+                        let (dr, dt) = pose_deviation(&res.pose, &r_gt, &t_gt);
+                        assert!(dr < 0.05 && dt < 0.05, "{case}: deviation ({dr}, {dt})");
+                        match kind {
+                            VerifierKind::None => {
+                                assert_same_result(&res, &unset);
+                                assert!(stats.is_none(), "{case}");
+                            }
+                            VerifierKind::Wald => assert!(stats.is_none(), "{case}"),
+                            _ => assert!(
+                                stats.is_some_and(|s| s.models_verified > 0),
+                                "{case}: {stats:?}"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+        set_draft_for_test(None);
+        Ok(())
+    }
+
+    /// With half of the observations invalid, the Chum-Matas verifier with the
+    /// corrected stop still recovers the pose, and [`PnpTermination`] computes
+    /// that stop over the `num_valid` sampleable observations and their
+    /// support, not over all `n`.
+    #[test]
+    fn pnp_corrected_termination_uses_the_valid_population() -> Result<(), PnPRansacError> {
+        let (r_gt, t_gt) = pose_gt();
+        let (mut world, mut image) = noisy_scene_with_outliers(2);
+        let num_valid = world.len();
+        for i in 0..num_valid {
+            world.push(world[i]);
+            image.push(Vec2F32::new(f32::NAN, f32::NAN));
+        }
+        let n = world.len();
+        let params = draft_params(true);
+        set_draft_for_test(draft(VerifierKind::ChumMatas, true));
+        let res = solve_pnp_ransac(
+            &world,
+            &image,
+            &k_default(),
+            None,
+            PnPMethod::AP3PDefault,
+            &params,
+        );
+        let stats = take_last_sprt_stats();
+        set_draft_for_test(None);
+        let res = res?;
+        let (dr, dt) = pose_deviation(&res.pose, &r_gt, &t_gt);
+        assert!(dr < 0.05 && dt < 0.05, "deviation ({dr}, {dt})");
+        assert!(res.inliers.iter().all(|&i| i < num_valid));
+        assert!(stats.is_some_and(|s| s.models_verified > 0), "{stats:?}");
+
+        let eta0_log = (1.0 - params.confidence).ln();
+        let mut history = SprtHistory::new();
+        history.push(SprtTest {
+            epsilon: 0.1,
+            delta: 0.01,
+            a: 40.0,
+            start_draw: 0,
+        });
+        history.push(SprtTest {
+            epsilon: 0.5,
+            delta: 0.02,
+            a: 60.0,
+            start_draw: 9,
+        });
+        let valid_support = 100;
+        let mut termination = PnpTermination::new(
+            params.max_iterations,
+            n,
+            num_valid,
+            AP3P_SAMPLE_SIZE,
+            params.confidence,
+        )
+        .with_sprt_correction(eta0_log);
+        termination.on_valid_best(valid_support, valid_support, 10);
+        termination.observe_sprt(&history, 10);
+        let stop_over = |population: usize| {
+            let log_p_good =
+                log_all_inlier_prob(valid_support, population, AP3P_SAMPLE_SIZE).unwrap();
+            let epsilon = valid_support as f64 / population as f64;
+            corrected_stop(&history, log_p_good, epsilon, eta0_log).unwrap()
+        };
+        assert_eq!(termination.sprt_stop(), stop_over(num_valid));
+        assert_ne!(stop_over(num_valid), stop_over(n));
         Ok(())
     }
 }

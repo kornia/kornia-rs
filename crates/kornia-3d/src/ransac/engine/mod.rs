@@ -46,29 +46,33 @@
 //! two-view F/E/H presets, and PnP presets) runs through this engine and
 //! shares [`AdaptiveCap`] and [`TerminationReason`].
 
-mod draft;
+mod choice;
+pub(crate) mod draft;
 pub(crate) mod lo;
 mod score;
 mod sprt;
-// Wired into the presets by a later task.
-#[allow(dead_code)]
 mod sprt_adaptive;
-#[allow(dead_code)]
 mod sprt_cm08;
 mod sprt_design;
-#[allow(dead_code)]
 mod sprt_walk;
 mod termination;
 
+pub(crate) use choice::{draft_sprt_correction, VerifierChoice};
 pub(crate) use score::{
     CountThenResidual, Incumbent, InlierCount, MaxScore, Objective, Score, Ties,
 };
 pub(crate) use sprt::SprtVerifier;
-pub(crate) use sprt_design::SprtHistory;
+pub(crate) use sprt_cm08::Cm08Params;
 #[cfg(test)]
-pub(crate) use termination::adaptive_max_iters;
+pub(crate) use sprt_design::corrected_stop;
+pub(crate) use sprt_design::SprtHistory;
+pub use sprt_design::SprtTest;
+pub(crate) use sprt_walk::SprtCosts;
+pub use sprt_walk::SprtStats;
 pub(crate) use termination::AdaptiveCap;
 pub use termination::TerminationReason;
+#[cfg(test)]
+pub(crate) use termination::{adaptive_max_iters, log_all_inlier_prob};
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
@@ -163,11 +167,9 @@ pub(crate) struct VerifyContext {
     pub best_support: usize,
     /// Support of the incumbent, even when the schedule tracks raw bests
     /// apart ([`Schedule::TRACKS_RAW_BEST`]).
-    #[allow(dead_code)] // Read by the SPRT verifiers in Tasks 3-4.
     pub incumbent_support: usize,
     /// Seconds the current draw's [`Problem::fit_minimal`] took; 0.0 unless
     /// [`Verifier::TIMES_FIT`].
-    #[allow(dead_code)] // Read by the timed A-SPRT verifier in Task 4.
     pub fit_seconds: f64,
 }
 

@@ -1,5 +1,9 @@
 use super::ransac::*;
 use super::*;
+use crate::ransac::engine::draft::{
+    set_draft_for_test, take_last_sprt_stats, DraftFlags, VerifierKind,
+};
+use crate::ransac::engine::{PointResidual, Scorer, Workspace};
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Soa};
 use crate::ransac::test_rng::XorShift;
 use rand::{
@@ -2781,5 +2785,239 @@ fn estimate_with_rng_seeds_the_homography_arm_from_the_injected_rng() -> Result<
         h.to_cols_array().map(f64::to_bits),
         expected.model.to_cols_array().map(f64::to_bits)
     );
+    Ok(())
+}
+
+/// The draft verifier arms, in the order the knob lists them.
+const VERIFIER_KINDS: [VerifierKind; 5] = [
+    VerifierKind::None,
+    VerifierKind::Wald,
+    VerifierKind::ChumMatas,
+    VerifierKind::Adaptive,
+    VerifierKind::AdaptiveTimed,
+];
+
+/// Draft flags selecting `verifier`, with or without the corrected stop.
+fn draft(verifier: VerifierKind, corrected_termination: bool) -> Option<DraftFlags> {
+    Some(DraftFlags {
+        verifier,
+        corrected_termination,
+        fixed_draws: false,
+    })
+}
+
+/// `n_inliers` matches under a fixed homography with uniform ±`noise_px`
+/// noise, then `n_outliers` uniformly random matches.
+fn homography_with_outliers(
+    n_inliers: usize,
+    n_outliers: usize,
+    noise_px: f64,
+    seed: u64,
+) -> (Vec<Vec2F64>, Vec<Vec2F64>) {
+    let h = Mat3F64::from_cols(
+        Vec3F64::new(1.1, 0.05, 1e-4),
+        Vec3F64::new(-0.04, 0.95, 2e-4),
+        Vec3F64::new(12.0, -7.0, 1.0),
+    );
+    let mut lcg = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+    let mut next = || lcg_next(&mut lcg);
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    for _ in 0..n_inliers {
+        let p = Vec3F64::new(next() * 640.0, next() * 480.0, 1.0);
+        let q = h * p;
+        x1.push(Vec2F64::new(p.x, p.y));
+        x2.push(Vec2F64::new(
+            q.x / q.z + (next() - 0.5) * 2.0 * noise_px,
+            q.y / q.z + (next() - 0.5) * 2.0 * noise_px,
+        ));
+    }
+    for _ in 0..n_outliers {
+        x1.push(Vec2F64::new(next() * 640.0, next() * 480.0));
+        x2.push(Vec2F64::new(next() * 640.0, next() * 480.0));
+    }
+    (x1, x2)
+}
+
+/// Intersection over union of two inlier masks.
+fn mask_overlap(a: &[bool], b: &[bool]) -> f64 {
+    let both = a.iter().zip(b).filter(|&(&x, &y)| x && y).count();
+    let either = a.iter().zip(b).filter(|&(&x, &y)| x || y).count();
+    both as f64 / either.max(1) as f64
+}
+
+/// `(residual support, scorer support)` of `models` candidates of minimal
+/// fits; every second sample is drawn from the first `inliers` matches only,
+/// so strong models are compared as well as random ones.
+fn residual_and_scorer_supports<P, Sc>(
+    problem: &mut P,
+    scorer: &mut Sc,
+    thresh_sq: f64,
+    inliers: usize,
+    models: usize,
+) -> Vec<(usize, usize)>
+where
+    P: PointResidual<Model = Mat3F64>,
+    Sc: Scorer<P>,
+{
+    let n = problem.num_observations();
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut sample = vec![0; problem.sample_size()];
+    let mut ws = Workspace::new(vec![false; n]);
+    let mut supports = Vec::with_capacity(models);
+    let mut draws = 0usize;
+    while supports.len() < models {
+        let population = if draws.is_multiple_of(2) { inliers } else { n };
+        draws += 1;
+        crate::ransac::sample_distinct_indices(&mut rng, population, &mut sample);
+        if !problem.check_sample(&sample) {
+            continue;
+        }
+        problem.fit_minimal(&sample);
+        for model in problem.candidates() {
+            if supports.len() == models {
+                break;
+            }
+            let by_residual = (0..n)
+                .filter(|&i| problem.residual(model, i) <= thresh_sq)
+                .count();
+            let by_scorer = scorer.score_full(problem, model, &mut ws).support;
+            supports.push((by_residual, by_scorer));
+        }
+    }
+    supports
+}
+
+/// Each preset's per-point residual is the quantity its scorer compares with
+/// `thresh_sq`: on 50 minimal-fit candidates of a half-outlier scene, the
+/// inclusive residual test counts exactly the scorer's support.
+#[test]
+fn point_residual_matches_scorer_support() -> Result<(), TwoViewError> {
+    const N: usize = 400;
+    const MODELS: usize = 50;
+    let (x1, x2) = two_view_with_outliers(N / 2, N / 2, 0.3, 21);
+    let (.., k) = synthetic_two_view(0, 0.0, 0);
+    let (h1, h2) = homography_with_outliers(N / 2, N / 2, 0.5, 22);
+    let (threshold, h_threshold) = (1.0, 2.0);
+
+    let mut f7 = FundamentalProblem::<7>::new(&x1, &x2, threshold);
+    let f7 = residual_and_scorer_supports(
+        &mut f7,
+        &mut SampsonScorer,
+        threshold * threshold,
+        N / 2,
+        MODELS,
+    );
+    let mut e = EssentialProblem::new_pixel(&x1, &x2, &k, &k, threshold)?;
+    let e = residual_and_scorer_supports(
+        &mut e,
+        &mut EssentialSampsonScorer,
+        threshold * threshold,
+        N / 2,
+        MODELS,
+    );
+    let mut h = HomographyProblem::new(&h1, &h2, h_threshold);
+    let h = residual_and_scorer_supports(
+        &mut h,
+        &mut TransferScorer,
+        h_threshold * h_threshold,
+        N / 2,
+        MODELS,
+    );
+    for (name, supports) in [("F7", f7), ("E", e), ("H", h)] {
+        assert_eq!(supports.len(), MODELS);
+        assert!(
+            supports.iter().any(|&(_, s)| s >= N / 4),
+            "{name}: no strong model among the candidates"
+        );
+        for (by_residual, by_scorer) in supports {
+            assert_eq!(by_residual, by_scorer, "{name}");
+        }
+    }
+    Ok(())
+}
+
+/// Every draft verifier, with and without the corrected stop, recovers the
+/// true inliers of a half-outlier scene with F7, E and H. `verifier=none`
+/// returns exactly the run without the knob, and the verifiers with an SPRT
+/// history record their statistics.
+#[test]
+fn every_verifier_recovers_the_synthetic_model() -> Result<(), TwoViewError> {
+    const N: usize = 400;
+    let (x1, x2) = two_view_with_outliers(N / 2, N / 2, 0.3, 31);
+    let (.., k) = synthetic_two_view(0, 0.0, 0);
+    let (h1, h2) = homography_with_outliers(N / 2, N / 2, 0.5, 32);
+    let truth: Vec<bool> = (0..N).map(|i| i < N / 2).collect();
+    let epipolar = RansacParams {
+        threshold: 1.0,
+        random_seed: Some(0),
+        ..RansacParams::DEFAULT
+    };
+    let homography = RansacParams {
+        threshold: 2.0,
+        ..epipolar
+    };
+    type Run<'a> = &'a dyn Fn() -> Result<RansacResult<Mat3F64>, TwoViewError>;
+    let presets: [(&str, Run<'_>); 3] = [
+        ("F7", &|| ransac_fundamental(&x1, &x2, &epipolar)),
+        ("E", &|| ransac_essential_5pt(&x1, &x2, &k, &k, &epipolar)),
+        ("H", &|| ransac_homography(&h1, &h2, &homography)),
+    ];
+    for (name, run) in presets {
+        set_draft_for_test(None);
+        let unset = run()?;
+        for corrected in [false, true] {
+            for kind in VERIFIER_KINDS {
+                set_draft_for_test(draft(kind, corrected));
+                let fit = run();
+                let stats = take_last_sprt_stats();
+                set_draft_for_test(None);
+                let fit = fit?;
+                let overlap = mask_overlap(&fit.inliers, &truth);
+                assert!(
+                    overlap >= 0.9,
+                    "{name} {kind:?} corrected {corrected}: overlap {overlap}"
+                );
+                match kind {
+                    VerifierKind::None => {
+                        assert_same_fit(&fit, &unset);
+                        assert!(stats.is_none());
+                    }
+                    VerifierKind::Wald => assert!(stats.is_none()),
+                    _ => assert!(
+                        stats.is_some_and(|s| s.models_verified > 0),
+                        "{name} {kind:?}: {stats:?}"
+                    ),
+                }
+            }
+        }
+    }
+    set_draft_for_test(None);
+    Ok(())
+}
+
+/// An explicit `verifier=none` returns, field by field, what every two-view
+/// preset returns without the draft knob.
+#[test]
+fn draft_unset_matches_main() -> Result<(), TwoViewError> {
+    let sc = ry5_scene_with_outliers();
+    let plane = noisy_plane_scene(987_654_321);
+    let p = RansacParams::default();
+    type Run<'a> = &'a dyn Fn() -> Result<RansacResult<Mat3F64>, TwoViewError>;
+    let presets: [Run<'_>; 4] = [
+        &|| ransac_fundamental(&sc.x1, &sc.x2, &p),
+        &|| ransac_fundamental_8point(&sc.x1, &sc.x2, &p),
+        &|| ransac_essential_5pt(&sc.x1, &sc.x2, &sc.k, &sc.k, &p),
+        &|| ransac_homography(&plane.x1, &plane.x2, &p),
+    ];
+    for run in presets {
+        set_draft_for_test(None);
+        let unset = run()?;
+        set_draft_for_test(draft(VerifierKind::None, false));
+        let explicit = run();
+        set_draft_for_test(None);
+        let explicit = explicit?;
+        assert_same_fit(&explicit, &unset);
+        assert_eq!(explicit.inlier_count, unset.inlier_count);
+    }
     Ok(())
 }

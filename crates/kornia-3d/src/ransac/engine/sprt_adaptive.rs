@@ -46,6 +46,10 @@ impl AsprtParams {
 /// `supports` (VSAC `getLambda`, with the median parity fixed): the mean of
 /// the supports strictly below `med + trim_z sqrt(med (1 - med / N))`, clamped
 /// to at least 1, or 1 when none is below. Sorts `supports`.
+///
+/// The verifier calls [`estimate_with`] with its own `trim_z`; this is the
+/// VSAC-constant entry point the tests pin.
+#[cfg(test)]
 pub(crate) fn estimate_random_support(supports: &mut [usize], population: usize) -> f64 {
     estimate_with(supports, population, AsprtParams::VSAC.trim_z)
 }

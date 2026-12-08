@@ -6,9 +6,6 @@
 //! `ln(1 - P_g (1 - alpha_l))` (the printed `ln(1 - P_g / A_l)` overestimates
 //! the number of draws by about `A`). All logarithms are natural.
 
-// Consumed by the SPRT verifiers added in later tasks.
-#![allow(dead_code)]
-
 /// Largest rejection exponent searched by [`rejection_exponent`].
 const MAX_EXPONENT: f64 = 1e3;
 /// Bisection tolerance of [`rejection_exponent`].

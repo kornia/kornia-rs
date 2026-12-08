@@ -46,6 +46,14 @@ pub use result::RansacResult;
 pub use samples::{Match2d2d, Match2d3d};
 pub use sprt::{SPRTConfig, SPRTState};
 
+/// Draft-only access to the statistics of the SPRT verifiers that the
+/// `KORNIA_RANSAC_DRAFT` knob selects.
+#[doc(hidden)]
+pub mod draft {
+    pub use super::engine::draft::take_last_sprt_stats;
+    pub use super::engine::{SprtStats, SprtTest};
+}
+
 use rand::{Rng, RngExt};
 
 /// A minimal-sample model fitter and residual evaluator for custom RANSAC compositions.

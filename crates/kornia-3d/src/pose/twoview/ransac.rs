@@ -20,14 +20,15 @@ use crate::pose::homography_4pt2d;
 use crate::pose::normalize::{
     hartley_of, hartley_transform, has_near_collinear_triplet, signed_triangle_areas,
 };
+use crate::ransac::engine::draft::record_sprt_stats;
 use crate::ransac::engine::lo::{
     early_lo_start, lo_start, AnnealedLsq, FinalPolish, InnerRansac, LeastSquaresFit,
     LeastSquaresPolish, LocalFit, Loss, ResidualScale, RobustPolish, RobustRefine,
 };
 use crate::ransac::engine::{
-    self, AdaptiveCap, Components, CountThenResidual, Incumbent, LoOnNewBest, NoSchedule,
-    NoVerifier, Objective, Problem, Schedule, Score, Scorer, StageContext, Termination,
-    UniformDraw, Workspace,
+    self, draft_sprt_correction, AdaptiveCap, Cm08Params, Components, CountThenResidual, Incumbent,
+    LoOnNewBest, NoSchedule, NoVerifier, Objective, PointResidual, Problem, Schedule, Score,
+    Scorer, SprtCosts, StageContext, Termination, UniformDraw, VerifierChoice, Workspace,
 };
 use crate::ransac::is_valid_confidence;
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Coeffs, Soa};
@@ -153,7 +154,38 @@ impl<'a> PointPairs<'a> {
     }
 }
 
+/// Draws modulo 16 on which the SPRT verifiers reshuffle their visit order,
+/// as the generic driver's Wald SPRT does.
+const SPRT_RESHUFFLE_PHASE: usize = 1;
+
+/// A two-view problem as [`run_two_view`] runs it: per-point residuals in
+/// the units of its scorer's `thresh_sq`, and the SPRT design of its minimal
+/// solver.
+trait TwoViewProblem: PointResidual<Model = Mat3F64> {
+    /// Cost model of the minimal solver for the SPRT verifiers.
+    const SPRT_COSTS: SprtCosts;
+    /// Initial Chum-Matas design.
+    const CM08: Cm08Params;
+
+    /// The squared threshold the scorer compares [`PointResidual::residual`]
+    /// with (inclusive).
+    fn thresh_sq(&self) -> f64;
+}
+
+/// `residual`, with non-finite values as `+∞`.
+#[inline]
+fn finite_or_infinity(residual: f64) -> f64 {
+    if residual.is_finite() {
+        residual
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// Run a two-view preset and apply the minimum-support gate.
+///
+/// Raw candidates pass the verifier `KORNIA_RANSAC_DRAFT` selects (none when
+/// it is unset).
 fn run_two_view<P, Sc, Sch, R>(
     mut problem: P,
     scorer: Sc,
@@ -163,13 +195,21 @@ fn run_two_view<P, Sc, Sch, R>(
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError>
 where
-    P: Problem<Model = Mat3F64>,
+    P: TwoViewProblem,
     Sc: Scorer<P, Objective = CountThenResidual>,
     Sch: Schedule<P, Sc, AdaptiveCap, R>,
     R: Rng,
 {
     let n = problem.num_observations();
-    let mut parts = Components {
+    let choice = VerifierChoice::from_draft(
+        P::SPRT_COSTS,
+        P::CM08,
+        problem.thresh_sq(),
+        n,
+        problem.sample_size(),
+        SPRT_RESHUFFLE_PHASE,
+    );
+    let parts = Components {
         sampler: UniformDraw,
         verifier: NoVerifier,
         scorer,
@@ -179,8 +219,7 @@ where
     };
     let mut best = Incumbent::new(vec![false; n]);
     let mut ws = Workspace::new(vec![false; n]);
-    let (draws, termination_reason) =
-        engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
+    let (draws, termination_reason, _) = choice.run(&mut problem, parts, &mut best, &mut ws, rng);
     match best.model {
         Some(model) if best.score.support >= min_support => Ok(RansacResult {
             model,
@@ -447,25 +486,25 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    // No stale statistics when the run stops before the engine.
+    record_sprt_stats(None);
     validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < SAMPLE_SIZE {
         return Err(TwoViewError::InvalidInput {
             required: SAMPLE_SIZE,
         });
     }
-    let problem = FundamentalProblem::<SAMPLE_SIZE> {
-        points: PointPairs::new(x1, x2),
-        thresh_sq: params.threshold * params.threshold,
-        roots: [Mat3F64::ZERO; 3],
-        num_roots: 0,
-    };
+    let problem = FundamentalProblem::<SAMPLE_SIZE>::new(x1, x2, params.threshold);
     // Confidence applies to minimal samples, rather than individual roots.
-    let termination = AdaptiveCap::new(
+    let mut termination = AdaptiveCap::new(
         params.max_iterations,
         x1.len(),
         SAMPLE_SIZE,
         params.confidence,
     );
+    if let Some(eta0_log) = draft_sprt_correction(params.confidence) {
+        termination = termination.with_sprt_correction(eta0_log);
+    }
     if !params.refit {
         return run_two_view(
             problem,
@@ -520,6 +559,19 @@ pub(super) struct FundamentalProblem<'a, const SAMPLE_SIZE: usize> {
     /// Roots of the last minimal sample: up to three for seven points.
     roots: [Mat3F64; 3],
     num_roots: usize,
+}
+
+impl<'a, const SAMPLE_SIZE: usize> FundamentalProblem<'a, SAMPLE_SIZE> {
+    /// The problem over `x1`, `x2` (equal lengths) with inlier threshold
+    /// `threshold` in pixels.
+    pub(super) fn new(x1: &'a [Vec2F64], x2: &'a [Vec2F64], threshold: f64) -> Self {
+        Self {
+            points: PointPairs::new(x1, x2),
+            thresh_sq: threshold * threshold,
+            roots: [Mat3F64::ZERO; 3],
+            num_roots: 0,
+        }
+    }
 }
 
 impl<const SAMPLE_SIZE: usize> LocalFit for FundamentalProblem<'_, SAMPLE_SIZE> {
@@ -618,8 +670,31 @@ impl<const SAMPLE_SIZE: usize> Problem for FundamentalProblem<'_, SAMPLE_SIZE> {
     }
 }
 
+impl<const SAMPLE_SIZE: usize> PointResidual for FundamentalProblem<'_, SAMPLE_SIZE> {
+    /// The Sampson distance [`SampsonScorer`] compares with `thresh_sq`.
+    #[inline]
+    fn residual(&self, f: &Mat3F64, index: usize) -> f64 {
+        let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
+        finite_or_infinity(sampson::sampson(&coeffs(f), x1, x2))
+    }
+}
+
+impl<const SAMPLE_SIZE: usize> TwoViewProblem for FundamentalProblem<'_, SAMPLE_SIZE> {
+    const SPRT_COSTS: SprtCosts = if SAMPLE_SIZE == 7 {
+        SprtCosts::F7
+    } else {
+        SprtCosts::F8
+    };
+    const CM08: Cm08Params = Cm08Params::EPIPOLAR;
+
+    #[inline]
+    fn thresh_sq(&self) -> f64 {
+        self.thresh_sq
+    }
+}
+
 /// Both fundamental solvers prune candidates against the best available score.
-struct SampsonScorer;
+pub(super) struct SampsonScorer;
 
 impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for SampsonScorer {
     type Objective = CountThenResidual;
@@ -797,6 +872,8 @@ pub fn ransac_essential_5pt_with_rng<R: Rng>(
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    // No stale statistics when the run stops before the engine.
+    record_sprt_stats(None);
     validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < 5 {
         return Err(TwoViewError::InvalidInput { required: 5 });
@@ -885,6 +962,8 @@ pub fn ransac_essential_5pt_normalized_with_rng<R: Rng>(
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    // No stale statistics when the run stops before the engine.
+    record_sprt_stats(None);
     validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < 5 {
         return Err(TwoViewError::InvalidInput { required: 5 });
@@ -897,10 +976,13 @@ pub fn ransac_essential_5pt_normalized_with_rng<R: Rng>(
 /// Run a five-point essential preset with the requested refinement schedule.
 fn run_essential<Sp: EssentialSpace, R: Rng>(
     problem: EssentialProblem<'_, Sp>,
-    termination: AdaptiveCap,
+    mut termination: AdaptiveCap,
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    if let Some(eta0_log) = draft_sprt_correction(params.confidence) {
+        termination = termination.with_sprt_correction(eta0_log);
+    }
     if !params.refit {
         return run_two_view(
             problem,
@@ -954,7 +1036,7 @@ fn run_essential<Sp: EssentialSpace, R: Rng>(
 /// Coordinate-space adapter shared by pixel-space and normalized 5-point
 /// essential RANSAC so minimal sampling, buffer reuse, and Sampson scoring live
 /// in one implementation with zero per-candidate branching.
-trait EssentialSpace {
+pub(super) trait EssentialSpace {
     fn sample_points<'a>(&'a self, points: &'a PointPairs<'a>) -> (&'a [Vec2F64], &'a [Vec2F64]);
     fn to_scoring_matrix(&self, e: &Mat3F64) -> Mat3F64;
     /// `(A, B)` with scoring matrix `A E B`.
@@ -982,7 +1064,7 @@ impl EssentialSpace for NormalizedSpace {
 
 /// Pixel-space scoring: fits in calibrated `K⁻¹ x` space and lifts each
 /// candidate via `F = K2⁻ᵀ E K1⁻¹`.
-struct PixelSpace {
+pub(super) struct PixelSpace {
     x1n: Vec<Vec2F64>,
     x2n: Vec<Vec2F64>,
     k1_inv: Mat3F64,
@@ -1007,7 +1089,7 @@ impl EssentialSpace for PixelSpace {
 
 /// Five-point essential matrix estimation shared by [`ransac_essential_5pt`]
 /// and [`ransac_essential_5pt_normalized`].
-struct EssentialProblem<'a, Sp> {
+pub(super) struct EssentialProblem<'a, Sp> {
     points: PointPairs<'a>,
     space: Sp,
     thresh_sq: f64,
@@ -1027,7 +1109,7 @@ impl<'a> EssentialProblem<'a, NormalizedSpace> {
 }
 
 impl<'a> EssentialProblem<'a, PixelSpace> {
-    fn new_pixel(
+    pub(super) fn new_pixel(
         x1: &'a [Vec2F64],
         x2: &'a [Vec2F64],
         k1: &Mat3F64,
@@ -1169,9 +1251,30 @@ impl<Sp: EssentialSpace> Problem for EssentialProblem<'_, Sp> {
     }
 }
 
+impl<Sp: EssentialSpace> PointResidual for EssentialProblem<'_, Sp> {
+    /// The Sampson distance of the scoring matrix on the scoring points, which
+    /// [`EssentialSampsonScorer`] compares with `thresh_sq`.
+    #[inline]
+    fn residual(&self, e: &Mat3F64, index: usize) -> f64 {
+        let m = coeffs(&self.space.to_scoring_matrix(e));
+        let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
+        finite_or_infinity(sampson::sampson(&m, x1, x2))
+    }
+}
+
+impl<Sp: EssentialSpace> TwoViewProblem for EssentialProblem<'_, Sp> {
+    const SPRT_COSTS: SprtCosts = SprtCosts::E5;
+    const CM08: Cm08Params = Cm08Params::EPIPOLAR;
+
+    #[inline]
+    fn thresh_sq(&self) -> f64 {
+        self.thresh_sq
+    }
+}
+
 /// Sampson scoring for 5-point essential candidates in either pixel or
 /// normalized space.
-struct EssentialSampsonScorer;
+pub(super) struct EssentialSampsonScorer;
 
 impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonScorer {
     type Objective = CountThenResidual;
@@ -1341,18 +1444,19 @@ fn ransac_homography_impl<R: Rng>(
     stagnation: Option<usize>,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    // No stale statistics when the run stops before the engine.
+    record_sprt_stats(None);
     validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < 4 {
         return Err(TwoViewError::InvalidInput { required: 4 });
     }
-    let problem = HomographyProblem {
-        points: PointPairs::new(x1, x2),
-        thresh_sq: params.threshold * params.threshold,
-        candidate: None,
-    };
+    let problem = HomographyProblem::new(x1, x2, params.threshold);
     let mut termination = AdaptiveCap::new(params.max_iterations, x1.len(), 4, params.confidence);
     if let Some(limit) = stagnation {
         termination = termination.with_stagnation(limit);
+    }
+    if let Some(eta0_log) = draft_sprt_correction(params.confidence) {
+        termination = termination.with_sprt_correction(eta0_log);
     }
     if !params.refit {
         return run_two_view(
@@ -1402,10 +1506,22 @@ fn ransac_homography_impl<R: Rng>(
 }
 
 /// Four-point homography estimation in pixel space.
-struct HomographyProblem<'a> {
+pub(super) struct HomographyProblem<'a> {
     points: PointPairs<'a>,
     thresh_sq: f64,
     candidate: Option<Mat3F64>,
+}
+
+impl<'a> HomographyProblem<'a> {
+    /// The problem over `x1`, `x2` (equal lengths) with inlier threshold
+    /// `threshold` in pixels.
+    pub(super) fn new(x1: &'a [Vec2F64], x2: &'a [Vec2F64], threshold: f64) -> Self {
+        Self {
+            points: PointPairs::new(x1, x2),
+            thresh_sq: threshold * threshold,
+            candidate: None,
+        }
+    }
 }
 
 impl HomographyProblem<'_> {
@@ -1494,8 +1610,27 @@ impl Problem for HomographyProblem<'_> {
     }
 }
 
+impl PointResidual for HomographyProblem<'_> {
+    /// The transfer error [`TransferScorer`] compares with `thresh_sq`.
+    #[inline]
+    fn residual(&self, h: &Mat3F64, index: usize) -> f64 {
+        let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
+        finite_or_infinity(transfer::transfer(&coeffs(h), x1, x2))
+    }
+}
+
+impl TwoViewProblem for HomographyProblem<'_> {
+    const SPRT_COSTS: SprtCosts = SprtCosts::H4;
+    const CM08: Cm08Params = Cm08Params::PLANAR;
+
+    #[inline]
+    fn thresh_sq(&self) -> f64 {
+        self.thresh_sq
+    }
+}
+
 /// Inclusive transfer-error scoring.
-struct TransferScorer;
+pub(super) struct TransferScorer;
 
 impl Scorer<HomographyProblem<'_>> for TransferScorer {
     type Objective = CountThenResidual;

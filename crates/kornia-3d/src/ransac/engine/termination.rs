@@ -150,10 +150,15 @@ impl AdaptiveCap {
     /// Keep drawing until the SPRT-corrected rule is met as well, with
     /// `eta0_log` the log of the allowed miss probability. Only a cap already
     /// tightened by confidence is corrected.
-    #[allow(dead_code)] // Wired into the presets in Task 5.
     pub(crate) fn with_sprt_correction(mut self, eta0_log: f64) -> Self {
         self.sprt_log_eta0 = Some(eta0_log);
         self
+    }
+
+    /// The draw at which the SPRT-corrected rule is met; 0 while unused.
+    #[cfg(test)]
+    pub(crate) fn sprt_stop(&self) -> usize {
+        self.sprt_stop
     }
 
     /// Also stop after `limit` consecutive draws without a new best.

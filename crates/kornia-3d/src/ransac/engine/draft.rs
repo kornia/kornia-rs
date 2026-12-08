@@ -3,12 +3,16 @@
 //! Comma-separated flags, read once per process; unknown flags are ignored:
 //! `verifier=none|wald|cm08|asprt|asprt-timed`, `sprt_term=standard|corrected`
 //! and `fixed_draws`. Unset, every entry point behaves as on `main`.
+//!
+//! The presets also leave the statistics of their SPRT verifier in a
+//! thread-local ([`take_last_sprt_stats`]).
 
+use super::sprt_walk::SprtStats;
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 /// Which candidate verifier a run uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Read by the presets in Task 5.
 pub(crate) enum VerifierKind {
     /// The preset's own verifier.
     None,
@@ -26,10 +30,8 @@ pub(crate) enum VerifierKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DraftFlags {
     /// `verifier=...`.
-    #[allow(dead_code)] // Read by the presets in Task 5.
     pub verifier: VerifierKind,
     /// `sprt_term=corrected`.
-    #[allow(dead_code)] // Read by the presets in Task 5.
     pub corrected_termination: bool,
     /// `fixed_draws`: run the whole draw budget.
     pub fixed_draws: bool,
@@ -75,9 +77,27 @@ pub(crate) fn draft_flags() -> DraftFlags {
 
 /// Override the flags on this thread (`None` restores the environment's).
 #[cfg(test)]
-#[allow(dead_code)] // Used by the preset tests in Task 5.
 pub(crate) fn set_draft_for_test(flags: Option<DraftFlags>) {
     OVERRIDE.with(|o| o.set(flags));
+}
+
+thread_local! {
+    /// Statistics of the SPRT verifier of this thread's last preset run.
+    static LAST_SPRT_STATS: Cell<Option<SprtStats>> = const { Cell::new(None) };
+}
+
+/// Record the statistics of this thread's preset run: `None` for a run
+/// without a verifier that keeps them (none, Wald) or one that stopped
+/// before the engine ran.
+pub(crate) fn record_sprt_stats(stats: Option<SprtStats>) {
+    LAST_SPRT_STATS.set(stats);
+}
+
+/// Take, and clear, the SPRT statistics of the last two-view or PnP preset
+/// run on this thread; `None` unless it ran a Chum-Matas or adaptive SPRT
+/// verifier.
+pub fn take_last_sprt_stats() -> Option<SprtStats> {
+    LAST_SPRT_STATS.take()
 }
 
 #[cfg(test)]
