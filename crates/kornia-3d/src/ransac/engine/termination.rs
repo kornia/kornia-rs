@@ -25,6 +25,29 @@ pub enum TerminationReason {
     MaxIterations,
 }
 
+/// Natural log of the probability that a minimal sample of `sample_size`
+/// points drawn without replacement from `population` is all-inlier, given
+/// `support` inliers (the hypergeometric `C(support, m) / C(population, m)`).
+///
+/// Returns `None` when that probability is not strictly between 0 and 1
+/// (`support < sample_size`, `sample_size > population`, or `support ==
+/// population`), where [`adaptive_max_iters`] leaves its cap unchanged.
+#[inline]
+pub(crate) fn log_all_inlier_prob(
+    support: usize,
+    population: usize,
+    sample_size: usize,
+) -> Option<f64> {
+    if support < sample_size || sample_size > population {
+        return None;
+    }
+    let mut log_all_inlier = 0.0;
+    for j in 0..sample_size {
+        log_all_inlier += ((support - j) as f64).ln() - ((population - j) as f64).ln();
+    }
+    (log_all_inlier.is_finite() && log_all_inlier < 0.0).then_some(log_all_inlier)
+}
+
 /// Recompute the adaptive iteration cap for distinct sampling without
 /// replacement. Returns the minimum of `current` and the analytic estimate.
 /// Never increases the cap and never returns zero.
@@ -42,13 +65,9 @@ pub(crate) fn adaptive_max_iters(
     if inlier_count == population {
         return 1;
     }
-    let mut log_all_inlier = 0.0;
-    for j in 0..sample_size {
-        log_all_inlier += ((inlier_count - j) as f64).ln() - ((population - j) as f64).ln();
-    }
-    if !log_all_inlier.is_finite() || log_all_inlier >= 0.0 {
+    let Some(log_all_inlier) = log_all_inlier_prob(inlier_count, population, sample_size) else {
         return current;
-    }
+    };
     let log_fail_per_draw = (-log_all_inlier.exp()).ln_1p();
     if !log_fail_per_draw.is_finite() || log_fail_per_draw >= 0.0 {
         return current;

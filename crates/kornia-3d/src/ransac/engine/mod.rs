@@ -49,6 +49,7 @@
 pub(crate) mod lo;
 mod score;
 mod sprt;
+mod sprt_design;
 mod termination;
 
 pub(crate) use score::{
