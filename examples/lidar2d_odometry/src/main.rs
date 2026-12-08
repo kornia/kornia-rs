@@ -682,8 +682,11 @@ fn check_viz<'p>(
         a == b
             || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
     };
-    for f in VIZ_FILES {
-        let p = dir.join(f);
+    // Each file and the temporary `replace_file` writes beside it.
+    for p in VIZ_FILES
+        .iter()
+        .flat_map(|f| [dir.join(f), dir.join(format!(".{f}.tmp"))])
+    {
         if let Some(hit) = protected.clone().into_iter().find(|q| same(&p, q)) {
             return Err(
                 format!("--viz {} would overwrite {}", dir.display(), hit.display()).into(),
@@ -1036,6 +1039,7 @@ mod tests {
         let log = PathBuf::from("/tmp/run.clf");
         assert!(check_viz(&dir, [&out, &log]).is_err());
         assert!(check_viz(&dir, [&dir.join("viz.json")]).is_err());
+        assert!(check_viz(&dir, [&dir.join(".map.f32.tmp")]).is_err());
         assert!(check_viz(&dir, [&PathBuf::from("/tmp/out.txt"), &log]).is_ok());
     }
 }
