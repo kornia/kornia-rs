@@ -48,6 +48,7 @@ function mock(w) {
   const rest = {
     pulls: {
       get: async ({ pull_number }) => ({ data: structuredClone(w.prs[pull_number]) }),
+      list: async ({ state }) => ({ data: Object.values(w.prs).filter(p => p.state === state).map(p => structuredClone(p)) }),
       update: async ({ pull_number, state }) => {
         if (state === 'open' && w.fail.reopen) throw err(w.fail.reopen);
         w.writes.push(`pulls.update #${pull_number} ${state}`);
@@ -67,14 +68,14 @@ function mock(w) {
       listEvents: async ({ owner, repo, issue_number }) => ({ data: w.issueEvents[issueKey(owner, repo, issue_number)] || w.events[issue_number] || [] }),
       listComments: async ({ issue_number }) => ({ data: w.comments[issue_number] || [] }),
       listEventsForTimeline: async ({ issue_number }) => ({ data: w.timeline[issue_number] || [] }),
-      listForRepo: async ({ state }) => ({ data: [
+      listForRepo: async ({ state, assignee }) => ({ data: [
         ...Object.entries(w.issues).filter(([k, i]) => k.startsWith(`${OWNER}/${REPO}#`) && i.state === state).map(([, i]) => structuredClone(i)),
-        ...Object.values(w.prs).filter(p => p.state === state).map(p => ({ number: p.number, pull_request: {} })),
-      ] }),
+        ...Object.values(w.prs).filter(p => p.state === state).map(p => ({ number: p.number, pull_request: {}, assignees: [] })),
+      ].filter(i => !assignee || i.assignees.some(a => a.login === assignee)) }),
       createComment: async ({ issue_number, body }) => {
         w.writes.push(`createComment #${issue_number}`);
         const c = { id: cid++, user: { login: BOT }, body };
-        w.comments[issue_number].push(c);
+        (w.comments[issue_number] = w.comments[issue_number] || []).push(c);
         return { data: structuredClone(c) };
       },
       updateComment: async ({ comment_id, body }) => {
@@ -311,7 +312,7 @@ for (const live of [false, true]) {
 { const w = world(); addIssue(w, 'kornia/kornia-rs#43', ['edgarriba']); addPr(w, 430, 'alice', 'Closes #43');
   await prEvent(w, 'opened', 430);
   const c = gate(w, 430)[0]?.body || '';
-  check('outside PR on a core-assigned issue: closed with the reserved text', w.prs[430].state === 'closed' && c.includes('#43 is reserved for maintainer @edgarriba and is not open for outside PRs') && c.includes('`status:ready` issue with no assignee') && !c.includes('Ask on the issue to be assigned') && c.includes('Do not open a new pull request'), c); }
+  check('outside PR on a core-assigned issue: closed with the reserved text', w.prs[430].state === 'closed' && c.includes('#43 is reserved for maintainer @edgarriba and is not open for outside PRs') && c.includes('`help wanted` or `good first issue` issue with no assignee') && !c.includes('Ask on the issue to be assigned') && c.includes('Do not open a new pull request'), c); }
 
 // Review probes
 { const w = world(); addIssue(w, 'kornia/kornia-rs#90', ['alice'], { state: 'closed' }); addPr(w, 900, 'alice', 'Closes #90');
@@ -344,12 +345,103 @@ for (const live of [false, true]) {
 { const w = world(); addIssue(w, 'kornia/kornia-rs#99', ['ducha-aiki']); addPr(w, 990, 'bob', 'Closes #99');
   await fire(w, 'workflow_dispatch', { inputs: { dry_run: 'false' }, sender: { login: ME } });
   const c = gate(w, 990)[0].body;
-  check('sweep close on a reserved issue: reserved text, not the ask-to-be-assigned text', c.includes('is reserved for maintainer @ducha-aiki') && c.includes('`status:ready` issue with no assignee') && !c.includes('ask a maintainer to assign it to you'), c); }
+  check('sweep close on a reserved issue: reserved text, not the ask-to-be-assigned text', c.includes('is reserved for maintainer @ducha-aiki') && c.includes('`help wanted` or `good first issue` issue with no assignee') && !c.includes('ask a maintainer to assign it to you'), c); }
 { const w = world(); addIssue(w, 'kornia/kornia-rs#89'); addPr(w, 890, 'bob', 'Closes #89');
   let reads = 0; w.onIssueGet = (o, r, n) => { if (n === 89 && ++reads === 2) { w.issues['kornia/kornia-rs#89'].assignees.push({ login: 'bob' }); w.issueEvents['kornia/kornia-rs#89'] = [{ event: 'assigned', assignee: { login: 'bob' }, assigner: { login: ME } }]; } };
   w.issues['kornia/kornia-rs#89'].labels = ['status:in-progress'];
   await fire(w, 'workflow_dispatch', { inputs: { dry_run: 'false' }, sender: { login: ME } });
   check('live summary leaves out a PR the re-check reopened', w.prs[890].state === 'open' && w.summary.includes('Did close 0 pull requests'), w.summary); }
+
+// Open pull request limit for outside contributors
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#300', ['alice']); for (const n of [301, 302]) addPr(w, n, 'alice', 'Closes #300');
+  addPr(w, 303, 'alice', 'Closes #300', { draft: true });
+  await prEvent(w, 'opened', 303);
+  check('3rd open PR (a draft): passes', w.prs[303].state === 'open' && W(w) === '[]', W(w));
+  addPr(w, 304, 'alice', 'Closes #300'); addPr(w, 305, 'alice', 'Closes #300', { state: 'closed', merged: true });
+  await prEvent(w, 'opened', 304);
+  const c = gate(w, 304)[0]?.body || '';
+  check('4th open PR: closed with the limit text', w.prs[304].state === 'closed' && c.includes('@alice already has 3 open pull requests in this repository; finish or close one first') && c.includes('edit this description to run the check again') && !c.includes('Ask on the issue'), c);
+  check('4th open PR: limit cited from CONTRIBUTING.md, not AI_POLICY.md', c.includes('/blob/main/CONTRIBUTING.md') && !c.includes('AI_POLICY'), c);
+  w.prs[301].state = 'closed'; w.writes = [];
+  await prEvent(w, 'edited', 304);
+  check('another PR closed, description edited: reopened, reason not an assignment', w.prs[304].state === 'open' && gate(w, 304).length === 1 && gate(w, 304)[0].body.includes('Reopened: the check passes now.'), gate(w, 304)[0].body); }
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#340'); for (const n of [341, 342, 343]) addPr(w, n, 'alice', '', { draft: true }); addPr(w, 344, 'alice', 'Closes #340');
+  await prEvent(w, 'opened', 344);
+  const c = gate(w, 344)[0]?.body || '';
+  check('limit and an unassigned issue: both reasons, limit sentence kept', c.includes('finish or close one first; #340 is not assigned to @alice') && c.includes('edit this description to run the check again'), c);
+  const v = world(); addIssue(v, 'kornia/kornia-rs#350', ['alice']); for (const n of [351, 352, 353, 354]) addPr(v, n, 'alice', 'Closes #350');
+  await fire(v, 'workflow_dispatch', { inputs: { dry_run: 'false' }, sender: { login: ME } });
+  const d = gate(v, 351)[0]?.body || '';
+  check('sweep close for the limit alone: limit text, not the one-time cleanup text', v.prs[351].state === 'closed' && d.includes('edit this description') && !d.includes('one-time cleanup'), d); }
+{ const w = world(); addPr(w, 310, 'bob', 'no link'); for (const n of [311, 312, 313]) addPr(w, n, 'bob', 'no link', { state: 'closed' }); addPr(w, 314, 'bob', 'other repo PRs do not count');
+  await prEvent(w, 'opened', 310);
+  check('closed PRs do not count toward the limit', !gate(w, 310)[0].body.includes('open pull requests'), gate(w, 310)[0].body); }
+{ const w = world(); for (const n of [320, 321, 322, 323, 324]) addPr(w, n, 'ducha-aiki', '');
+  for (const n of [320, 321, 322, 323, 324]) await prEvent(w, 'opened', n);
+  check('core author with 5 open PRs: 0 writes', W(w) === '[]', W(w)); }
+
+// A core maintainer's new issue starts reserved
+const opened = (w, n, who) => fire(w, 'issues', { action: 'opened', issue: { number: n, user: { login: who } }, sender: { login: who } });
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#400', [], { labels: ['bug', 'status:ready'] });
+  const e = await opened(w, 400, 'Ducha-Aiki');
+  check('core opener, no assignee: assigned and reserved', !e && W(w) === '["addAssignees #400 Ducha-Aiki","removeLabel #400 status:ready","addLabels #400 status:in-progress","update #400 body"]' && issue(w, 400).body === LINE(['Ducha-Aiki']) + 'Issue text.', W(w)); }
+for (const label of ['help wanted', 'Good First Issue']) {
+  const w = world(); addIssue(w, 'kornia/kornia-rs#401', [], { labels: [label, 'status:ready'] });
+  await opened(w, 401, 'edgarriba');
+  check(`core opener with '${label}': not assigned`, W(w) === '[]' && issue(w, 401).assignees.length === 0, W(w)); }
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#402', ['alice'], { labels: ['status:in-progress'] });
+  await opened(w, 402, 'edgarriba');
+  check('core opener, already assigned: 0 writes', W(w) === '[]', W(w));
+  const v = world(); addIssue(v, 'kornia/kornia-rs#403');
+  await opened(v, 403, 'alice');
+  check('non-core opener: 0 writes', W(v) === '[]' && issue(v, 403).assignees.length === 0, W(v)); }
+
+// One reply to an outside ask that cannot be granted
+const say = (w, n, who, body, extra = {}) => fire(w, 'issue_comment', { action: 'created', issue: { number: n, ...extra }, comment: { id: 1, user: { login: who, type: extra.type || 'User' }, body }, sender: { login: who } });
+const asks = (w, n) => (w.comments[n] || []).filter(c => c.user.login === BOT && c.body.includes('<!-- assignment-ask:'));
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#500', ['edgarriba']);
+  const e = await say(w, 500, 'Alice', 'Hi, can I work on this?');
+  const c = asks(w, 500)[0]?.body || '';
+  check('ask on a reserved issue: one reply', !e && W(w) === '["createComment #500"]' && c.includes('<!-- assignment-ask:alice -->') && c.includes('reserved for a core maintainer') && c.includes('label%3A%22help%20wanted%22%20no%3Aassignee') && c.includes('label%3A%22good%20first%20issue%22%20no%3Aassignee') && c.includes('AI_POLICY.md#6-ask-to-be-assigned-before-you-work') && !c.includes('@edgarriba'), c);
+  w.writes = []; await say(w, 500, 'alice', 'Please assign this to me!');
+  check('second ask by the same person: no second reply', W(w) === '[]', W(w));
+  await say(w, 500, 'bob', 'I would like to work on this.');
+  check('ask by another person: their own reply', W(w) === '["createComment #500"]' && asks(w, 500).length === 2, W(w)); }
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#501', ['carol']);
+  await say(w, 501, 'alice', 'assign me');
+  check('ask on an issue assigned to someone else: taken reply', asks(w, 501)[0]?.body.includes('already assigned to someone else'), W(w));
+  const v = world(); addIssue(v, 'kornia/kornia-rs#502', ['alice']);
+  await say(v, 502, 'alice', 'assign me');
+  check('ask by the assignee: no reply', W(v) === '[]', W(v)); }
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#503');
+  await say(w, 503, 'alice', 'Can I take this?');
+  check('ask on an open issue under the limits: no reply', W(w) === '[]', W(w));
+  for (const b of ['This also fails on arm64.', 'I will take a look at the logs.', 'Taking this into account, the fix is small.', 'How can I take a screenshot?', '> can I work on this?\nSame here, the bug reproduces.', '`assign me`', 'May I take this opportunity to thank you for the fix.', 'Can I take it that this is fixed on main?', 'Please assign a reviewer to #12.']) {
+    const v = world(); addIssue(v, 'kornia/kornia-rs#504', ['edgarriba']);
+    await say(v, 504, 'alice', b);
+    check(`not an ask: ${JSON.stringify(b)}: no reply`, W(v) === '[]', W(v));
+  } }
+{ for (const b of ['/assign', 'Could I pick up this one?', 'I\'ll take it.', 'Taking this!', 'I’d love to work on this issue', 'Kindly assign it to me', 'Can I work on this issue if nobody is?', 'Please assign this.']) {
+    const v = world(); addIssue(v, 'kornia/kornia-rs#505', ['edgarriba']);
+    await say(v, 505, 'alice', b);
+    check(`ask: ${JSON.stringify(b)}: one reply`, W(v) === '["createComment #505"]', W(v));
+  } }
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#506', ['edgarriba']);
+  await say(w, 506, 'ducha-aiki', 'can I take this?'); await say(w, 506, 'renovate[bot]', 'assign me', { type: 'Bot' }); await say(w, 506, 'dependabot[bot]', 'assign me');
+  check('core or bot commenter: no reply', W(w) === '[]', W(w));
+  addPr(w, 507, 'alice', 'Closes #506');
+  await say(w, 507, 'bob', 'Can I work on this?', { pull_request: {} });
+  check('comment on a pull request: ignored', W(w) === '[]', W(w)); }
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#510'); for (const n of [511, 512, 513]) addPr(w, n, 'alice', '');
+  await say(w, 510, 'alice', 'Can I work on this?');
+  const c = asks(w, 510)[0]?.body || '';
+  check('ask at the open PR limit: finish-first reply', W(w) === '["createComment #510"]' && c.includes('3 open pull requests and 0 open assigned issues') && c.includes('finish or close your current work first, then ask again') && !c.includes('reserved'), c);
+  const v = world(); addIssue(v, 'kornia/kornia-rs#520'); addIssue(v, 'kornia/kornia-rs#521', ['alice']); addIssue(v, 'kornia/kornia-rs#522', ['alice']);
+  await say(v, 520, 'alice', 'Can I work on this?');
+  check('ask holding 2 assigned issues: finish-first reply', (asks(v, 520)[0]?.body || '').includes('2 open assigned issues'), W(v));
+  const u = world(); addIssue(u, 'kornia/kornia-rs#530'); addIssue(u, 'kornia/kornia-rs#531', ['alice']); addPr(u, 532, 'alice', ''); addPr(u, 533, 'alice', '');
+  await say(u, 530, 'alice', 'Can I work on this?');
+  check('ask under both limits on an open issue: no reply', W(u) === '[]', W(u)); }
 
 let bad = 0;
 for (const r of results) { if (!r.ok) bad++; console.log(`${r.ok ? 'PASS' : 'FAIL'} ${r.name}${r.ok ? '' : '  ' + r.detail}`); }

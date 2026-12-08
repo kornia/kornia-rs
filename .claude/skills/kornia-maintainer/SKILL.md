@@ -87,11 +87,12 @@ labelled `triage`, or with no labels.
    Do not close it.
 4. Assignment requests (AI_POLICY section 6). Add
    `assignment:requested` when someone outside the core maintainers asks with
-   a one-line plan on a `status:ready` issue that has no assignee, or whose
-   assignee (not a core maintainer) has no open PR 7 days after the
-   assignment. Skip it when the requester already has 2 open assignments
-   (`gh issue list --repo kornia/REPO --assignee LOGIN --state open`), or the
-   issue is a `good first issue` and the requester has a merged PR in REPO
+   a one-line plan on a `help wanted` or `good first issue` issue that has no
+   assignee, or whose assignee (not a core maintainer) has no open PR 7 days
+   after the assignment. Skip it when the requester already has 2 open
+   assignments or 3 open PRs, and post nothing: the issue assignment workflow
+   already replied. Skip it too when the issue is a `good first issue` and the
+   requester has a merged PR in REPO
    (`gh pr list --repo kornia/REPO --author LOGIN --state merged --limit 1`);
    then reply with one sentence saying why. Otherwise post nothing. Remove the
    label 14 days after it was added if no one was assigned. Never set
