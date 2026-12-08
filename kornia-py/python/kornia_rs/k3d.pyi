@@ -62,6 +62,7 @@ def bundle_adjust_affine(
 class PnPSolverMethod:
     EPnP: PnPSolverMethod
     AP3P: PnPSolverMethod
+    P3P: PnPSolverMethod
 
 def find_homography(
     pts1: npt.NDArray[np.float64],

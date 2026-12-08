@@ -2,7 +2,7 @@
 //!
 //! Thin bindings over [`kornia_3d::pnp::solve_pnp_ransac`] and
 //! [`kornia_3d::pnp::solve_pnp_ransac_normalized`]: same engine, same minimal
-//! solvers (4-point EPnP / 3-point AP3P), same adaptive without-replacement
+//! solvers (4-point EPnP / 3-point AP3P or P3P), same adaptive without-replacement
 //! cap, optional SPRT, optional LO, and incumbent-based LM polish.
 
 use kornia_3d::pnp::{
@@ -27,20 +27,28 @@ pub enum PnPSolverMethod {
     EPnP = 0,
     /// Algebraic Perspective-3-Point (requires N >= 3).
     AP3P = 1,
+    /// Perspective-3-Point of Ding et al., CVPR 2023 (requires N >= 3): the
+    /// poses of `AP3P` on well-posed samples, plus the roots its quartic
+    /// misses on real ones.
+    P3P = 2,
 }
 
 impl PnPSolverMethod {
+    /// The method's name as Python shows it.
     fn as_str(self) -> &'static str {
         match self {
             Self::EPnP => "EPnP",
             Self::AP3P => "AP3P",
+            Self::P3P => "P3P",
         }
     }
 
+    /// The Rust kernel this method selects.
     fn to_pnp_method(self) -> PnPMethod {
         match self {
             Self::EPnP => PnPMethod::EPnPDefault,
             Self::AP3P => PnPMethod::AP3PDefault,
+            Self::P3P => PnPMethod::P3P,
         }
     }
 }
@@ -180,12 +188,15 @@ fn pack_pnp_result<'py>(
 ///     world: `(N, 3)` float64 world points.
 ///     image: `(N, 2)` float64 pixel observations (same length as world).
 ///     k: `(3, 3)` float64 row-major pinhole intrinsics.
-///     method: `PnPSolverMethod` to use (`AP3P` or `EPnP`). Default is `AP3P`:
-///         at the default settings it is 2–9× faster than `EPnP` on the
-///         EPOS LM-O, T-LESS and YCB-V records of the #1463 RANSAC frontier,
-///         within ±0.01 pose mAA (`EPnP` is 0.009 more accurate on LM-O).
-///         `AP3P` needs at least 3 correspondences (`EPnP` 4); with exactly 3
-///         it returns one of their up to four exact poses.
+///     method: `PnPSolverMethod` to use (`P3P`, `AP3P` or `EPnP`). Default is
+///         `P3P` (Ding et al., CVPR 2023): on the EPOS and PoseBench records
+///         of the #1463 RANSAC frontier it matches `AP3P`'s pose mAA in up to
+///         1.7 % less time, and it also finds the minimal poses `AP3P`'s
+///         quartic misses. Both are 2–9× faster than `EPnP` on EPOS LM-O,
+///         T-LESS and YCB-V within ±0.01 pose mAA (`EPnP` is 0.009 more
+///         accurate on LM-O). `P3P` and `AP3P` need at least 3
+///         correspondences (`EPnP` 4); with exactly 3 they return one of
+///         their up to four exact poses.
 ///     threshold: reprojection-error threshold in pixels, inclusive (default 4.0).
 ///     max_iterations: RANSAC iteration cap (default 1000).
 ///     confidence: target probability of an all-inlier sample, finite and
@@ -201,7 +212,7 @@ fn pack_pnp_result<'py>(
 ///         (default 0.5).
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
 ///     auto_refit: With refit enabled, select refinement by max_iterations
-///         (default False). Pinhole AP3P takes two Huber steps with reselection on up to
+///         (default False). Pinhole AP3P and P3P take two Huber steps with reselection on up to
 ///         128, 256 or 512 matches through 25, 100 or 250 draws. EPnP is unchanged.
 ///         Larger budgets keep full refinement. Latency can jump at cutoffs.
 ///     refit: LO-RANSAC, and a final refit (default `True`). During
@@ -231,7 +242,7 @@ fn pack_pnp_result<'py>(
     world,
     image,
     k,
-    method=PnPSolverMethod::AP3P,
+    method=PnPSolverMethod::P3P,
     threshold=PnpRansacParams::DEFAULT.threshold,
     max_iterations=PnpRansacParams::DEFAULT.max_iterations,
     confidence=PnpRansacParams::DEFAULT.confidence,
@@ -297,12 +308,15 @@ pub fn solve_pnp_ransac_py<'py>(
 /// Args:
 ///     world: `(N, 3)` float64 world points.
 ///     normalized_image: `(N, 2)` float64 undistorted normalized camera coordinates.
-///     method: `PnPSolverMethod` to use (`AP3P` or `EPnP`). Default is `AP3P`:
-///         at the default settings it is 2–9× faster than `EPnP` on the
-///         EPOS LM-O, T-LESS and YCB-V records of the #1463 RANSAC frontier,
-///         within ±0.01 pose mAA (`EPnP` is 0.009 more accurate on LM-O).
-///         `AP3P` needs at least 3 correspondences (`EPnP` 4); with exactly 3
-///         it returns one of their up to four exact poses.
+///     method: `PnPSolverMethod` to use (`P3P`, `AP3P` or `EPnP`). Default is
+///         `P3P` (Ding et al., CVPR 2023): on the EPOS and PoseBench records
+///         of the #1463 RANSAC frontier it matches `AP3P`'s pose mAA in up to
+///         1.7 % less time, and it also finds the minimal poses `AP3P`'s
+///         quartic misses. Both are 2–9× faster than `EPnP` on EPOS LM-O,
+///         T-LESS and YCB-V within ±0.01 pose mAA (`EPnP` is 0.009 more
+///         accurate on LM-O). `P3P` and `AP3P` need at least 3
+///         correspondences (`EPnP` 4); with exactly 3 they return one of
+///         their up to four exact poses.
 ///     threshold: reprojection-error threshold in normalized units, inclusive
 ///         (default 0.01).
 ///     max_iterations: RANSAC iteration cap (default 1000).
@@ -317,7 +331,7 @@ pub fn solve_pnp_ransac_py<'py>(
 ///     sprt_epsilon: expected inlier ratio for SPRT (default 0.5).
 ///     sprt_delta: Type I error probability for SPRT (default 0.01).
 ///     auto_refit: With refit enabled, select refinement by max_iterations
-///         (default False). Pinhole AP3P takes two Huber steps with reselection on up to
+///         (default False). Pinhole AP3P and P3P take two Huber steps with reselection on up to
 ///         128, 256 or 512 matches through 25, 100 or 250 draws. EPnP is unchanged.
 ///         Larger budgets keep full refinement. Latency can jump at cutoffs.
 ///     refit: LO-RANSAC, and a final refit (default `True`). During
@@ -343,7 +357,7 @@ pub fn solve_pnp_ransac_py<'py>(
 #[pyo3(signature = (
     world,
     normalized_image,
-    method=PnPSolverMethod::AP3P,
+    method=PnPSolverMethod::P3P,
     threshold=PnpRansacParams::DEFAULT_NORMALIZED.threshold,
     max_iterations=PnpRansacParams::DEFAULT_NORMALIZED.max_iterations,
     confidence=PnpRansacParams::DEFAULT_NORMALIZED.confidence,

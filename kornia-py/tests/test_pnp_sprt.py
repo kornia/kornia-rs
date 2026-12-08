@@ -96,6 +96,24 @@ def test_solve_pnp_ransac_clean_data_ap3p(scene_clean):
     assert _rotation_error(R, R_gt) < 1.0
 
 
+def test_solve_pnp_ransac_clean_data_p3p(scene_clean):
+    """P3P on clean data should recover the pose, like AP3P."""
+    world, image, K, R_gt, t_gt = scene_clean
+    R, t, mask, inliers = solve_pnp_ransac(
+        world, image, K, method=PnPSolverMethod.P3P, seed=42,
+    )
+    assert inliers >= 50
+    assert _rotation_error(R, R_gt) < 1.0
+    R_n, t_n, mask_n, inliers_n = kornia_rs.k3d.solve_pnp_ransac_normalized(
+        world,
+        (image - K[:2, 2]) / np.diag(K)[:2],
+        method=PnPSolverMethod.P3P,
+        seed=42,
+    )
+    assert inliers_n >= 50
+    assert _rotation_error(R_n, R_gt) < 1.0
+
+
 def test_solve_pnp_ransac_clean_data_epnp(scene_clean):
     """EPnP on clean data should recover the pose with sub-degree rotation error."""
     world, image, K, R_gt, t_gt = scene_clean
