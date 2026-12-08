@@ -73,7 +73,7 @@ impl DistanceTransformExecutor {
     /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Distances are
     /// computed in `f32`, which holds integers exactly only up to `2^24`;
     /// squared distances are accumulated, so results can become inexact once
-    /// `width^2 + height^2 > 2^24` (already around 2897×2897).
+    /// `(width - 1)^2 + (height - 1)^2 > 2^24` (from 2898×2898 for square images).
     ///
     /// # Errors
     ///
