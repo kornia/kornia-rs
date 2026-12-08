@@ -14,7 +14,7 @@ use argh::FromArgs;
 use kornia_3d::lidar::Scan;
 use kornia_3d::linalg::transform_points3d;
 use kornia_3d::registration::{align_to_map, AdaptiveThreshold, MapIcpParams};
-use kornia_3d::voxel::{first_per_voxel, VoxelPointMap};
+use kornia_3d::voxel::{first_per_voxel_into, FirstPerVoxelWorkspace, VoxelPointMap};
 use kornia_algebra::SE3F64;
 
 #[derive(FromArgs)]
@@ -116,10 +116,11 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
     // and the map update times on the helper thread.
     let mut pending: Option<(Vec<[f64; 3]>, SE3F64)> = None;
     let mut background_ms = Vec::new();
+    let (mut voxel_ws, mut source) = (FirstPerVoxelWorkspace::default(), Vec::new());
     for scan in scans {
         let scan = scan?;
         let t0 = Instant::now();
-        let (mut t1, mut down, mut source) = (t0, Vec::new(), Vec::new());
+        let (mut t1, mut down) = (t0, Vec::new());
         let mut prepare = || -> Res<()> {
             // Deskew to the sweep end with the last frame's motion, range-crop,
             // and keep the first point per half voxel, in one pass.
@@ -132,7 +133,7 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
                 a.voxel * 0.5,
             )?;
             t1 = Instant::now();
-            source = first_per_voxel(&down, a.voxel * 1.5)?;
+            first_per_voxel_into(&down, a.voxel * 1.5, &mut voxel_ws, &mut source)?;
             Ok(())
         };
         match pending.take() {
