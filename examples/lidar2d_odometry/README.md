@@ -1,5 +1,7 @@
 # lidar2d_odometry
 
+![Intel lab: the map built from the scans, our trajectory (orange) and the current scan (cyan)](intel.gif)
+
 2D scan-matching odometry built from kornia-3d primitives. Steps 1 and 3
 follow open_karto's Mapper with loop closing off; steps 2 and 4 are added:
 

@@ -8,7 +8,8 @@
   html, body { margin: 0; height: 100%; background: #0d1117; color: #c9d1d9;
     font: 13px/1.4 ui-sans-serif, system-ui, sans-serif; overflow: hidden; }
   canvas { display: block; }
-  #hud { position: absolute; left: 14px; top: 12px; pointer-events: none; }
+  #hud { position: absolute; left: 10px; top: 8px; padding: 6px 10px; border-radius: 8px;
+    background: rgba(13, 17, 23, 0.72); pointer-events: none; }
   #hud b { color: #fff; font-size: 15px; }
   #legend span { display: inline-block; margin-right: 14px; }
   #legend i { display: inline-block; width: 14px; height: 3px; margin-right: 5px;
@@ -139,6 +140,15 @@ const camera = flat
 camera.up.set(0, 0, 1);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = false;
+if (flat) {
+  // Top-down stays top-down: drag pans, wheel zooms.
+  controls.enableRotate = false;
+  controls.mouseButtons.LEFT = THREE.MOUSE.PAN;
+  controls.touches.ONE = THREE.TOUCH.PAN;
+}
+const slider = document.getElementById("slider");
+const playBtn = document.getElementById("play");
+const viewBtn = document.getElementById("view");
 
 let view = params.get("view") || "overview";
 function frameCamera(pos) {
@@ -169,21 +179,19 @@ function setScan(i) {
   ours.geometry.setDrawRange(0, frame + 1);
   const pos = new THREE.Vector3(poses[frame * 3], poses[frame * 3 + 1], poses[frame * 3 + 2]);
   marker.position.copy(pos);
-  if (view === "follow" || flat) frameCamera(pos);
+  // Only follow moves the camera per step; the overview keeps the user's view.
+  if (view === "follow") frameCamera(pos);
   document.getElementById("frame").textContent =
     `frame ${frame + 1} / ${meta.poses} · ${meta.map.toLocaleString()} map points`;
   slider.value = k;
   renderer.render(scene, camera);
 }
 
-const slider = document.getElementById("slider");
 slider.max = meta.scans.length - 1;
 slider.oninput = () => { playing = false; playBtn.textContent = "play"; setScan(+slider.value); };
-const playBtn = document.getElementById("play");
 let playing = params.get("play") !== "0";
 playBtn.textContent = playing ? "pause" : "play";
 playBtn.onclick = () => { playing = !playing; playBtn.textContent = playing ? "pause" : "play"; };
-const viewBtn = document.getElementById("view");
 viewBtn.textContent = view === "follow" ? "overview" : "follow";
 viewBtn.onclick = () => {
   view = view === "follow" ? "overview" : "follow";

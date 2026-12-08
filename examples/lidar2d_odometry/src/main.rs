@@ -971,8 +971,10 @@ mod tests {
         let read = |f: &str| -> Vec<f32> {
             std::fs::read(dir.join(f))
                 .unwrap()
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect()
         };
         // Scan 2's first point, (1, 0) in the sensor frame, lands at (2, 1).

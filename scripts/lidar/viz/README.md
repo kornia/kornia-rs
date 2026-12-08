@@ -24,6 +24,9 @@ our trajectory (against ground truth when given) and the scan at each step.
    `record.mjs` renders on the GPU through ANGLE/Vulkan (it works headless on
    a Jetson Orin); set `VIZ_SOFTWARE_GL=1` to use SwiftShader instead.
 
+Why not rerun (which other examples use): a page that opens with no install
+and a GIF recorded headless are what this is for; rerun gives neither.
+
 ## Dataset format
 
 `viz.json` gives `dims` (2 or 3), the number of `poses`, of `map` points and,

@@ -129,7 +129,7 @@ impl Viz {
             self.scans.push((frame, world.clone()));
         }
         self.map.extend(world);
-        // Thin once the map has doubled since the last pass.
+        // Thin once the map has doubled since the last pass, plus 1M points.
         if self.map.len() > 2 * self.thinned + 1_000_000 {
             self.thin()?;
         }
@@ -326,10 +326,6 @@ fn main() -> Res<()> {
         viz,
     } = run_on_pool(|| odometry(files.iter().map(|f| read_scan(f)), &a))?;
 
-    if let (Some(dir), Some(v)) = (&a.viz, &viz) {
-        let xyz: Vec<[f64; 3]> = poses.iter().map(|p| p.t.to_array()).collect();
-        write_viz(dir, 3, &xyz, &v.map, &v.scans)?;
-    }
     let mut pf = std::fs::File::create(a.out.join("poses.txt"))?;
     for p in &poses {
         let m = p.matrix().to_cols_array();
@@ -367,6 +363,11 @@ fn main() -> Res<()> {
         serde_json::to_string_pretty(&summary)?,
     )?;
     println!("{summary}");
+    // Last, so a failed viewer write cannot lose the run's output.
+    if let (Some(dir), Some(v)) = (&a.viz, &viz) {
+        let xyz: Vec<[f64; 3]> = poses.iter().map(|p| p.t.to_array()).collect();
+        write_viz(dir, 3, &xyz, &v.map, &v.scans)?;
+    }
     Ok(())
 }
 

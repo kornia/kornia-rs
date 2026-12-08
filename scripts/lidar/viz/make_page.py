@@ -39,7 +39,14 @@ def main() -> None:
     if a.gt:
         import numpy as np
 
-        gt = np.load(a.gt)[:, :3, 3].astype("<f4")
+        gt = np.load(a.gt)
+        if meta["dims"] != 3:
+            raise SystemExit("--gt is for 3D runs")
+        if gt.ndim != 3 or gt.shape[1:] != (4, 4):
+            raise SystemExit(f"--gt: want (N, 4, 4) poses, got {gt.shape}")
+        if len(gt) != meta["poses"]:
+            raise SystemExit(f"--gt has {len(gt)} poses, the run {meta['poses']}")
+        gt = gt[:, :3, 3].astype("<f4")
         data["gt"] = base64.b64encode(gt.tobytes()).decode("ascii")
 
     page = (HERE / "viewer.html").read_text()

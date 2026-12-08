@@ -1,5 +1,7 @@
 # lidar_odometry
 
+![KITTI 07: the map built from the scans, our trajectory (orange) and the current scan (cyan)](kitti07.gif)
+
 KISS-ICP-style LiDAR odometry built from kornia-3d primitives: constant-velocity
 deskew fused with the half-voxel downsample (`lidar::Scan::deskew_first_per_voxel`),
 `voxel::first_per_voxel`, `voxel::VoxelPointMap` and `registration::align_to_map`
@@ -42,9 +44,10 @@ Score `poses.txt` against `gt_poses.npy` with `kiss_icp.metrics`
 
 ## View
 
-`--viz <dir>` also writes a viewer dataset: every frame's points in the world
-frame, thinned to one per half voxel, every Nth scan (`--viz-every`, default
-10) and the poses. It is gathered outside the timed stages and leaves the
+`--viz <dir>` also writes a viewer dataset: the points each frame was aligned
+with (one per 1.5 voxels), in the world frame and thinned to one per half
+voxel across frames, every Nth of those scans (`--viz-every`, default 10) and
+the poses. It is gathered outside the timed stages and leaves the
 poses unchanged. [`scripts/lidar/viz`](../../scripts/lidar/viz) turns it into
 a page to orbit in a browser, or a GIF:
 
