@@ -32,6 +32,7 @@ pub(crate) fn intrinsics_as_vectors(k: &Mat3AF32) -> (Vec3AF32, Vec3AF32) {
 
 /// Compute squared reprojection error for a single correspondence.
 /// If `skip_if_behind` is true, returns `None` for points with non-positive depth.
+#[inline(always)]
 pub(crate) fn project_sq_error(
     world_point: &Vec3AF32,
     image_point: &Vec2F32,

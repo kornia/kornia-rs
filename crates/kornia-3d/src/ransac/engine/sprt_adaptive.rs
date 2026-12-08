@@ -105,6 +105,8 @@ pub(crate) struct AdaptiveSprtVerifier<const TIMED: bool = false> {
     /// Seconds spent in warm-up walks, and the points they visited.
     walk_seconds: f64,
     walk_points: u64,
+    /// The current test's walk steps, `None` while it is inactive.
+    steps: Option<(f64, f64, f64)>,
     stats: SprtStats,
 }
 
@@ -132,6 +134,7 @@ impl<const TIMED: bool> AdaptiveSprtVerifier<TIMED> {
             last_fit_draw: 0,
             walk_seconds: 0.0,
             walk_points: 0,
+            steps: None,
             stats: SprtStats {
                 m_s: costs.m_s,
                 t_m: costs.t_m,
@@ -189,6 +192,13 @@ impl<const TIMED: bool> AdaptiveSprtVerifier<TIMED> {
         self.stats.delta = delta;
         self.stats.a = a;
         self.stats.active = active;
+        self.steps = active.then(|| {
+            (
+                (delta / epsilon).ln(),
+                ((1.0 - delta) / (1.0 - epsilon)).ln(),
+                a.ln(),
+            )
+        });
     }
 
     /// End the warm-up: estimate `lambda`, fix `delta` and design the first
@@ -223,6 +233,12 @@ impl<P: PointResidual, R: Rng, const TIMED: bool> Verifier<P, R> for AdaptiveSpr
     const USES_RESIDUALS: bool = true;
     const TIMES_FIT: bool = TIMED;
 
+    /// Only the warm-up reads the fit time.
+    #[inline]
+    fn wants_fit_time(&self) -> bool {
+        TIMED && !self.stats.warmup_done
+    }
+
     fn sprt_history(&self) -> Option<&SprtHistory> {
         Some(&self.history)
     }
@@ -233,7 +249,7 @@ impl<P: PointResidual, R: Rng, const TIMED: bool> Verifier<P, R> for AdaptiveSpr
         model: &P::Model,
         cx: &VerifyContext,
         ws: &mut Workspace,
-        rng: &mut R,
+        _rng: &mut R,
     ) -> bool {
         let n = self.order.len();
         debug_assert_eq!(
@@ -260,7 +276,7 @@ impl<P: PointResidual, R: Rng, const TIMED: bool> Verifier<P, R> for AdaptiveSpr
         }
 
         if !self.stats.warmup_done {
-            let start = self.order.start(cx.draws, rng);
+            let start = self.order.start(cx.draws);
             if TIMED && cx.draws >= 2 && cx.draws != self.last_fit_draw {
                 self.last_fit_draw = cx.draws;
                 self.fit_seconds += cx.fit_seconds;
@@ -302,20 +318,14 @@ impl<P: PointResidual, R: Rng, const TIMED: bool> Verifier<P, R> for AdaptiveSpr
             return true;
         }
         // Only an active test pays for the visit order.
-        let start = self.order.start(cx.draws, rng);
-        let test = self.stats;
-        let steps = Some((
-            (test.delta / test.epsilon).ln(),
-            ((1.0 - test.delta) / (1.0 - test.epsilon)).ln(),
-            test.a.ln(),
-        ));
+        let start = self.order.start(cx.draws);
         let outcome = walk(
             problem,
             model,
             &self.order,
             start,
             self.threshold,
-            steps,
+            self.steps,
             cx.best_support,
             ws,
             &mut self.stats.points_evaluated,

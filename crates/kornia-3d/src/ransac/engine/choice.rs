@@ -16,6 +16,18 @@ const WALD_EPSILON: f64 = 0.5;
 /// Bad-model inlier ratio of the `verifier=wald` arm (the Python default).
 const WALD_DELTA: f64 = 0.01;
 
+#[cfg(test)]
+thread_local! {
+    static CM08_OVERRIDE: std::cell::Cell<Option<Cm08Params>> = const { std::cell::Cell::new(None) };
+}
+
+/// Replace every preset's Chum-Matas design on this thread (`None` restores
+/// the presets' own).
+#[cfg(test)]
+pub(crate) fn set_cm08_for_test(params: Option<Cm08Params>) {
+    CM08_OVERRIDE.with(|o| o.set(params));
+}
+
 /// The verifier of one run. Each variant runs its own monomorphized loop
 /// ([`Self::run`]).
 pub(crate) enum VerifierChoice {
@@ -45,6 +57,8 @@ impl VerifierChoice {
         sample_size: usize,
         reshuffle_phase: usize,
     ) -> Self {
+        #[cfg(test)]
+        let cm08 = CM08_OVERRIDE.with(|o| o.get()).unwrap_or(cm08);
         match draft_flags().verifier {
             VerifierKind::None => Self::None,
             VerifierKind::Wald => Self::Wald(SprtVerifier::new(

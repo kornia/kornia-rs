@@ -3029,6 +3029,106 @@ fn draft_unset_matches_main() -> Result<(), TwoViewError> {
     Ok(())
 }
 
+/// Checks, for 30 candidates of minimal fits (every second sample drawn from
+/// the first `inliers` matches), that a full SPRT walk writes exactly
+/// `PointResidual::residual`'s bits, through the dispatched walk and the
+/// portable loop.
+fn assert_walk_writes_point_residuals<P>(name: &str, problem: &mut P, inliers: usize)
+where
+    P: PointResidual<Model = Mat3F64>,
+{
+    use crate::ransac::engine::full_walk_residuals;
+    let n = problem.num_observations();
+    let mut rng = StdRng::seed_from_u64(5);
+    let mut sample = vec![0; problem.sample_size()];
+    let (mut models, mut draws) = (0usize, 0usize);
+    while models < 30 {
+        let population = if draws.is_multiple_of(2) { inliers } else { n };
+        draws += 1;
+        crate::ransac::sample_distinct_indices(&mut rng, population, &mut sample);
+        if !problem.check_sample(&sample) {
+            continue;
+        }
+        problem.fit_minimal(&sample);
+        for model in problem.candidates() {
+            let (dispatched, portable) = full_walk_residuals(&*problem, model);
+            for i in 0..n {
+                let expected = problem.residual(model, i).to_bits();
+                assert_eq!(dispatched[i].to_bits(), expected, "{name} point {i}");
+                assert_eq!(portable[i].to_bits(), expected, "{name} point {i}");
+            }
+            models += 1;
+        }
+    }
+}
+
+/// The SPRT walk's residuals are `PointResidual::residual`'s bit for bit
+/// for F7, E (pixel) and H, on whichever walk this CPU dispatches to (the
+/// AVX2+FMA instance on such x86_64 CPUs) and on the portable loop.
+#[test]
+fn sprt_walk_writes_point_residuals() -> Result<(), TwoViewError> {
+    const N: usize = 400;
+    let (x1, x2) = two_view_with_outliers(N / 2, N / 2, 0.3, 21);
+    let (.., k) = synthetic_two_view(0, 0.0, 0);
+    let (h1, h2) = homography_with_outliers(N / 2, N / 2, 0.5, 22);
+    let mut f7 = FundamentalProblem::<7>::new(&x1, &x2, 1.0);
+    assert_walk_writes_point_residuals("F7", &mut f7, N / 2);
+    let mut e = EssentialProblem::new_pixel(&x1, &x2, &k, &k, 1.0)?;
+    assert_walk_writes_point_residuals("E", &mut e, N / 2);
+    let mut h = HomographyProblem::new(&h1, &h2, 2.0);
+    assert_walk_writes_point_residuals("H", &mut h, N / 2);
+    Ok(())
+}
+
+/// A Chum-Matas verifier that never rejects (every design has `epsilon <=
+/// delta`, so `A = inf`) returns, bit for bit, what the run without a
+/// verifier returns: its visit order does not draw from the run's RNG, so
+/// both draw the same minimal samples.
+#[test]
+fn never_rejecting_sprt_is_paired_with_none() -> Result<(), TwoViewError> {
+    use crate::ransac::engine::{set_cm08_for_test, Cm08Params};
+    const N: usize = 400;
+    let (x1, x2) = two_view_with_outliers(N / 2, N / 2, 0.3, 51);
+    let (.., k) = synthetic_two_view(0, 0.0, 0);
+    let (h1, h2) = homography_with_outliers(N / 2, N / 2, 0.5, 52);
+    let epipolar = RansacParams {
+        threshold: 1.0,
+        random_seed: Some(3),
+        ..RansacParams::DEFAULT
+    };
+    let homography = RansacParams {
+        threshold: 2.0,
+        ..epipolar
+    };
+    type Run<'a> = &'a dyn Fn() -> Result<RansacResult<Mat3F64>, TwoViewError>;
+    let presets: [(&str, Run<'_>); 3] = [
+        ("F7", &|| ransac_fundamental(&x1, &x2, &epipolar)),
+        ("E", &|| ransac_essential_5pt(&x1, &x2, &k, &k, &epipolar)),
+        ("H", &|| ransac_homography(&h1, &h2, &homography)),
+    ];
+    for (name, run) in presets {
+        set_draft_for_test(None);
+        let none = run()?;
+        set_cm08_for_test(Some(Cm08Params {
+            epsilon0: 1.0,
+            delta0: 1.0,
+            redesign_tolerance: 0.05,
+        }));
+        set_draft_for_test(draft(VerifierKind::ChumMatas, false));
+        let cm08 = run();
+        let stats = take_last_sprt_stats();
+        set_draft_for_test(None);
+        set_cm08_for_test(None);
+        let cm08 = cm08?;
+        let stats = stats.ok_or(TwoViewError::RansacFailure)?;
+        assert!(stats.models_verified > 0, "{name}: {stats:?}");
+        assert_eq!(stats.sprt_rejections, 0, "{name}: {stats:?}");
+        assert!(stats.a.is_infinite(), "{name}: {stats:?}");
+        assert_same_fit(&cm08, &none);
+    }
+    Ok(())
+}
+
 /// Times the SPRT cost constants of F7, F8, E5 and H4 on 1000 matches, 40 %
 /// inliers. Run with `--ignored --nocapture` in release mode.
 #[test]

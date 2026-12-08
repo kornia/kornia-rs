@@ -1061,7 +1061,10 @@ impl PnpProblem<'_> {
     /// `None` if the observation is non-finite or lies behind the camera
     /// (`z <= 0`). Applies `self.distortion` when present so scoring matches
     /// refinement.
-    #[inline]
+    ///
+    /// Always inlined, so its `f32::mul_add` is one instruction in the SPRT
+    /// walk's AVX2+FMA instance rather than a call to `fmaf`.
+    #[inline(always)]
     fn squared_error(&self, pose: &PnPResult, index: usize) -> Option<f32> {
         let w = self.world[index];
         let uv = self.image[index];
@@ -1324,7 +1327,7 @@ impl PnpProblem<'_> {
 }
 
 impl PointResidual for PnpProblem<'_> {
-    #[inline]
+    #[inline(always)]
     fn residual(&self, pose: &PnPResult, index: usize) -> f64 {
         self.squared_error(pose, index).unwrap_or(f32::INFINITY) as f64
     }
@@ -3798,7 +3801,9 @@ mod tests {
         )
         .with_sprt_correction(eta0_log);
         termination.on_valid_best(valid_support, valid_support, 10);
-        termination.observe_sprt(&history, 10);
+        // The stop is solved once `done` can read it, from the standard cap
+        // on; the budget's last draw is past it.
+        termination.observe_sprt(&history, params.max_iterations);
         let stop_over = |sampled: usize, walked: usize| {
             let log_p_good = log_all_inlier_prob(valid_support, sampled, AP3P_SAMPLE_SIZE).unwrap();
             let epsilon = valid_support as f64 / walked as f64;
@@ -3810,6 +3815,73 @@ mod tests {
         assert_ne!(expected, stop_over(num_valid, num_valid));
         assert_ne!(expected, stop_over(n, n));
         Ok(())
+    }
+
+    /// The SPRT walk's residuals are `PointResidual::residual`'s bit for bit
+    /// for AP3P and EPnP candidates, pinhole and distorted, on whichever walk
+    /// this CPU dispatches to (the AVX2+FMA instance on such x86_64 CPUs,
+    /// where `f32::mul_add` is one instruction rather than a call) and on the
+    /// portable loop.
+    #[test]
+    fn sprt_walk_writes_point_residuals() {
+        use crate::ransac::engine::full_walk_residuals;
+        let (r_gt, t_gt) = pose_gt();
+        let mut lcg = 0x5EED_u64;
+        let mut next = || {
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (lcg >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let n = 300;
+        let world: Vec<Vec3AF32> = (0..n)
+            .map(|_| Vec3AF32::new(next() - 0.5, next() - 0.5, 0.3 * next() - 0.15))
+            .collect();
+        let mut image = project_exact(&world, &r_gt, &t_gt);
+        for (i, uv) in image.iter_mut().enumerate() {
+            if i % 2 == 0 {
+                *uv = Vec2F32::new(1280.0 * next(), 960.0 * next());
+            } else {
+                *uv += Vec2F32::new(2.0 * (next() - 0.5), 2.0 * (next() - 0.5));
+            }
+        }
+        let distortion = PolynomialDistortion {
+            k1: -0.35,
+            k2: 0.08,
+            k3: 0.0,
+            k4: 0.0,
+            k5: 0.0,
+            k6: 0.0,
+            p1: 0.002,
+            p2: -0.001,
+        };
+        let k = k_default();
+        for base in [PnPMethod::AP3PDefault, PnPMethod::EPnPDefault] {
+            let mut problem = pnp_problem(&world, &image, &k, &base);
+            let mut rng = StdRng::seed_from_u64(9);
+            let mut sample = vec![0; problem.sample_size()];
+            let mut models = Vec::new();
+            while models.len() < 20 {
+                crate::ransac::sample_distinct_indices(&mut rng, n, &mut sample);
+                if !problem.check_sample(&sample) {
+                    continue;
+                }
+                problem.fit_minimal(&sample);
+                models.extend(problem.candidates().iter().cloned());
+            }
+            let mut distorted = pnp_problem(&world, &image, &k, &base);
+            distorted.distortion = Some(&distortion);
+            for p in [&problem, &distorted] {
+                for model in &models {
+                    let (dispatched, portable) = full_walk_residuals(p, model);
+                    for i in 0..n {
+                        let expected = p.residual(model, i).to_bits();
+                        assert_eq!(dispatched[i].to_bits(), expected, "{base:?} point {i}");
+                        assert_eq!(portable[i].to_bits(), expected, "{base:?} point {i}");
+                    }
+                }
+            }
+        }
     }
 
     /// Times the SPRT cost constants of AP3P and EPnP on 1000 correspondences,

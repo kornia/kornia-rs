@@ -57,6 +57,8 @@ mod sprt_design;
 mod sprt_walk;
 mod termination;
 
+#[cfg(test)]
+pub(crate) use choice::set_cm08_for_test;
 pub(crate) use choice::{draft_sprt_correction, VerifierChoice};
 pub(crate) use score::{
     CountThenResidual, Incumbent, InlierCount, MaxScore, Objective, Score, Ties,
@@ -67,10 +69,10 @@ pub(crate) use sprt_cm08::Cm08Params;
 pub(crate) use sprt_design::corrected_stop;
 pub(crate) use sprt_design::SprtHistory;
 pub use sprt_design::SprtTest;
-#[cfg(test)]
-pub(crate) use sprt_walk::print_cost_calibration;
 pub(crate) use sprt_walk::SprtCosts;
 pub use sprt_walk::SprtStats;
+#[cfg(test)]
+pub(crate) use sprt_walk::{full_walk_residuals, print_cost_calibration};
 pub(crate) use termination::AdaptiveCap;
 pub use termination::TerminationReason;
 #[cfg(test)]
@@ -134,8 +136,12 @@ pub(crate) trait PointResidual: Problem {
     /// per-model preparation (coefficient layout, lifting) done once. A walk
     /// over many points of one candidate calls this once. Each value equals
     /// [`Self::residual`]'s bit for bit.
+    ///
+    /// The closure inlines into the SPRT walk, so an implementation whose
+    /// residual uses `mul_add` gets the walk's FMA instance's instructions.
     #[inline]
     fn residual_fn<'a>(&'a self, model: &'a Self::Model) -> impl Fn(usize) -> f64 + 'a {
+        #[inline(always)]
         move |index| self.residual(model, index)
     }
 }
@@ -200,8 +206,17 @@ pub(crate) trait Verifier<P: Problem, R> {
     /// [`VerifyContext::fit_seconds`].
     const TIMES_FIT: bool = false;
 
+    /// Whether the verifier still reads [`VerifyContext::fit_seconds`];
+    /// checked before every fit of a [`Self::TIMES_FIT`] verifier, so the
+    /// clock is not read once it stops.
+    #[inline]
+    fn wants_fit_time(&self) -> bool {
+        Self::TIMES_FIT
+    }
+
     /// The SPRT tests used so far, for verifiers that run an SPRT; [`run`]
-    /// passes it to [`Termination::observe_sprt`] after every draw.
+    /// passes it to [`Termination::observe_sprt`] after every draw, rejected
+    /// samples included.
     #[inline]
     fn sprt_history(&self) -> Option<&SprtHistory> {
         None
@@ -297,6 +312,10 @@ pub(crate) trait Termination {
     fn after_draw(&mut self, _draws: usize, _improved: bool, _best_support: usize) {}
 
     /// The verifier's SPRT history after draw `draws`.
+    ///
+    /// Unlike [`Self::after_draw`], this also runs for draws whose sample
+    /// failed [`Problem::check_sample`], right before [`Self::done`], so a
+    /// policy may defer work until `done` can read it.
     #[inline]
     fn observe_sprt(&mut self, _history: &SprtHistory, _draws: usize) {}
 
@@ -707,10 +726,14 @@ where
         parts.sampler.sample(rng, population, &mut sample);
         draws += 1;
         if !problem.check_sample(&sample) {
+            if let Some(history) = parts.verifier.sprt_history() {
+                parts.termination.observe_sprt(history, draws);
+            }
             continue;
         }
         fitted_draws += 1;
-        let fit_start = V::TIMES_FIT.then(std::time::Instant::now);
+        let fit_start =
+            (V::TIMES_FIT && parts.verifier.wants_fit_time()).then(std::time::Instant::now);
         problem.fit_minimal(&sample);
         let fit_seconds = fit_start.map_or(0.0, |t| t.elapsed().as_secs_f64());
 

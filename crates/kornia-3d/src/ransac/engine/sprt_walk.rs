@@ -1,10 +1,13 @@
 //! The SPRT walk shared by the Chum-Matas and adaptive SPRT verifiers.
 
 use super::{PointResidual, Workspace};
-use rand::{seq::SliceRandom, Rng, RngExt};
+use rand::{rngs::StdRng, seq::SliceRandom, RngExt, SeedableRng};
 
 /// Draws between reshuffles of the base evaluation order.
 const RESHUFFLE_PERIOD: usize = 16;
+/// Seed of the visit order's own generator ("PRT_WALK"), mixed with the
+/// population.
+const VISIT_SEED: u64 = 0x5052_545F_5741_4C4B;
 
 /// Per-problem cost model of the SPRT design (see the module's callers).
 ///
@@ -96,12 +99,20 @@ pub struct SprtStats {
 
 /// The order in which a verifier visits the observations.
 ///
-/// One base permutation, reshuffled when `draws % 16 == phase` and rotated by
-/// a random offset per candidate: O(1) per candidate, and each point occupies
-/// each visit slot with probability 1/n.
+/// One base permutation, reshuffled at most once per draw, on draws with
+/// `draws % 16 == phase`, and rotated by a random offset per candidate: O(1)
+/// per candidate, and each point occupies each visit slot with probability
+/// 1/n.
+///
+/// The order draws from its own generator, seeded from the population, never
+/// from the run's: an SPRT run then draws the same minimal samples as the run
+/// without a verifier until a verification decision changes its course.
 pub(crate) struct VisitOrder {
     order: Vec<usize>,
     reshuffle_phase: usize,
+    rng: StdRng,
+    /// Draw of the last reshuffle.
+    shuffled_at: Option<usize>,
 }
 
 impl VisitOrder {
@@ -110,20 +121,24 @@ impl VisitOrder {
         Self {
             order: (0..population).collect(),
             reshuffle_phase,
+            rng: StdRng::seed_from_u64(VISIT_SEED ^ population as u64),
+            shuffled_at: None,
         }
     }
 
-    /// Reshuffle if `draws` calls for it and return the random start offset
-    /// of this candidate's walk.
-    pub(crate) fn start<R: Rng>(&mut self, draws: usize, rng: &mut R) -> usize {
+    /// Reshuffle if `draws` calls for it and the order was not reshuffled on
+    /// this draw yet, and return the random start offset of this candidate's
+    /// walk.
+    pub(crate) fn start(&mut self, draws: usize) -> usize {
         let n = self.order.len();
         if n == 0 {
             return 0;
         }
-        if draws % RESHUFFLE_PERIOD == self.reshuffle_phase {
-            self.order.shuffle(rng);
+        if draws % RESHUFFLE_PERIOD == self.reshuffle_phase && self.shuffled_at != Some(draws) {
+            self.order.shuffle(&mut self.rng);
+            self.shuffled_at = Some(draws);
         }
-        rng.random_range(0..n)
+        self.rng.random_range(0..n)
     }
 
     /// Number of points.
@@ -159,8 +174,88 @@ pub(crate) enum WalkOutcome {
 /// `best_support` is 0, a candidate whose inliers plus unvisited points fall
 /// below it is rejected by the exact bound. A full walk sets
 /// `ws.residuals_complete`. `points` accumulates the residual evaluations.
+///
+/// On x86_64 CPUs with AVX2 and FMA the loop runs in one function compiled
+/// with those features, so the residual inlines into it: the Sampson terms'
+/// fused multiply-adds and PnP's `f32::mul_add` become single instructions
+/// instead of a call per point. The residuals are the same bits on either
+/// path (`mul_add` rounds once on both, and Rust never fuses `a * b + c`).
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub(crate) fn walk<P: PointResidual>(
+    problem: &P,
+    model: &P::Model,
+    order: &VisitOrder,
+    start: usize,
+    threshold: f64,
+    steps: Option<(f64, f64, f64)>,
+    best_support: usize,
+    ws: &mut Workspace,
+    points: &mut u64,
+) -> WalkOutcome {
+    #[cfg(target_arch = "x86_64")]
+    if crate::ransac::residuals::x86_simd() {
+        // SAFETY: `x86_simd` checked at runtime that this CPU has AVX2 and
+        // FMA, the features `walk_avx2_fma` is compiled with.
+        return unsafe {
+            walk_avx2_fma(
+                problem,
+                model,
+                order,
+                start,
+                threshold,
+                steps,
+                best_support,
+                ws,
+                points,
+            )
+        };
+    }
+    walk_loop(
+        problem,
+        model,
+        order,
+        start,
+        threshold,
+        steps,
+        best_support,
+        ws,
+        points,
+    )
+}
+
+/// [`walk_loop`] compiled with AVX2 and FMA.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma")]
+fn walk_avx2_fma<P: PointResidual>(
+    problem: &P,
+    model: &P::Model,
+    order: &VisitOrder,
+    start: usize,
+    threshold: f64,
+    steps: Option<(f64, f64, f64)>,
+    best_support: usize,
+    ws: &mut Workspace,
+    points: &mut u64,
+) -> WalkOutcome {
+    walk_loop(
+        problem,
+        model,
+        order,
+        start,
+        threshold,
+        steps,
+        best_support,
+        ws,
+        points,
+    )
+}
+
+/// The walk itself (see [`walk`]), inlined into each instance.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn walk_loop<P: PointResidual>(
     problem: &P,
     model: &P::Model,
     order: &VisitOrder,
@@ -203,11 +298,54 @@ pub(crate) fn walk<P: PointResidual>(
     WalkOutcome::Accepted { inliers }
 }
 
+/// The residuals a full walk of `model` writes, from start 0, through the
+/// dispatched [`walk`] and through the portable loop.
+#[cfg(test)]
+pub(crate) fn full_walk_residuals<P: PointResidual>(
+    problem: &P,
+    model: &P::Model,
+) -> (Vec<f64>, Vec<f64>) {
+    let n = problem.num_observations();
+    let order = VisitOrder::new(n, 0);
+    let mut ws = Workspace::new(vec![false; n]);
+    let mut points = 0u64;
+    let mut run = |dispatched: bool| {
+        ws.residuals = vec![f64::NAN; n];
+        ws.residuals_complete = false;
+        let walk_fn = if dispatched {
+            walk::<P>
+        } else {
+            walk_loop::<P>
+        };
+        let outcome = walk_fn(
+            problem,
+            model,
+            &order,
+            0,
+            0.0,
+            None,
+            0,
+            &mut ws,
+            &mut points,
+        );
+        assert!(matches!(outcome, WalkOutcome::Accepted { .. }));
+        assert!(ws.residuals_complete);
+        std::mem::take(&mut ws.residuals)
+    };
+    let dispatched = run(true);
+    let portable = run(false);
+    (dispatched, portable)
+}
+
 /// Time the pieces of the SPRT cost model on `problem` and print
-/// `problem fit_ns_per_sample walk_ns_per_point batch_ns_per_point m_s`.
+/// `problem fit_ns_per_sample walk_ns_per_point batch_ns_per_point m_s
+/// sample_ns_per_draw check_sample_pass_rate`.
 ///
-/// Fits 5000 random samples, then walks and batch-scores 2000 of their
-/// candidates in full (`steps = None`, `best_support = 0`).
+/// Fits 5000 random samples that pass `check_sample` (fit time includes
+/// `check_model`), then walks and batch-scores up to 2000 of their candidates
+/// in full (`steps = None`, `best_support = 0`). `sample_ns_per_draw` times
+/// drawing a minimal sample plus `check_sample` over 20000 draws, rejected
+/// draws included.
 #[cfg(test)]
 pub(crate) fn print_cost_calibration<P, Sc>(
     name: &str,
@@ -224,6 +362,7 @@ pub(crate) fn print_cost_calibration<P, Sc>(
 
     const SAMPLES: usize = 5000;
     const CANDIDATES: usize = 2000;
+    const DRAWS: usize = 20000;
     let n = problem.num_observations();
     let mut rng = StdRng::seed_from_u64(11);
     let mut samples: Vec<Vec<usize>> = Vec::with_capacity(SAMPLES);
@@ -234,6 +373,22 @@ pub(crate) fn print_cost_calibration<P, Sc>(
             samples.push(sample);
         }
     }
+
+    let mut draw_rng = StdRng::seed_from_u64(12);
+    let mut sample = vec![0; problem.sample_size()];
+    let mut draw_all = |problem: &P, draws: usize| -> usize {
+        let mut passed = 0;
+        for _ in 0..draws {
+            crate::ransac::sample_distinct_indices(&mut draw_rng, n, &mut sample);
+            passed += problem.check_sample(black_box(&sample)) as usize;
+        }
+        passed
+    };
+    black_box(draw_all(problem, DRAWS / 10));
+    let start = Instant::now();
+    let passed = black_box(draw_all(problem, DRAWS));
+    let sample_ns = start.elapsed().as_nanos() as f64 / DRAWS as f64;
+    let pass_rate = passed as f64 / DRAWS as f64;
     let fit_all = |problem: &mut P, samples: &[Vec<usize>]| -> usize {
         let mut kept = 0;
         for sample in samples {
@@ -303,5 +458,7 @@ pub(crate) fn print_cost_calibration<P, Sc>(
     let start = Instant::now();
     black_box(batch_all(problem, &mut ws, &models));
     let batch_ns = start.elapsed().as_nanos() as f64 / (models.len() * n) as f64;
-    println!("{name} {fit_ns:.1} {walk_ns:.3} {batch_ns:.3} {m_s:.3}");
+    println!(
+        "{name} {fit_ns:.1} {walk_ns:.3} {batch_ns:.3} {m_s:.3} {sample_ns:.1} {pass_rate:.3}"
+    );
 }

@@ -40,18 +40,53 @@ fn guarded(e_sq: f64, d: f64) -> f64 {
 /// runs on this CPU rounds them (see the module docs).
 #[inline]
 fn terms(f: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> (f64, f64) {
-    #[cfg(target_arch = "aarch64")]
-    let t = terms_neon_order(f, x1, x2);
+    ScalarRounding::detect().terms(f, x1, x2)
+}
+
+/// Which rounding [`terms`] uses on this CPU, decided once, so a loop over
+/// many correspondences does not check the CPU per point.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScalarRounding {
+    /// Whether the AVX2+FMA kernels run (`x86_simd`); only [`Self::detect`]
+    /// sets it.
     #[cfg(target_arch = "x86_64")]
-    let t = if super::x86_simd() {
-        // SAFETY: AVX2 and FMA were checked at runtime.
-        unsafe { terms_avx2_order(f, x1, x2) }
-    } else {
-        terms_unfused(f, x1, x2)
-    };
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let t = terms_unfused(f, x1, x2);
-    t
+    fused: bool,
+}
+
+impl ScalarRounding {
+    /// The rounding of this CPU's SIMD core.
+    #[inline]
+    pub(crate) fn detect() -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            fused: super::x86_simd(),
+        }
+    }
+
+    /// [`sampson`] of one correspondence, bit for bit.
+    #[inline(always)]
+    pub(crate) fn sampson(self, f: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> f64 {
+        let (e_sq, d) = self.terms(f, x1, x2);
+        guarded(e_sq, d)
+    }
+
+    /// [`terms`] of one correspondence.
+    #[inline(always)]
+    fn terms(self, f: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> (f64, f64) {
+        #[cfg(target_arch = "aarch64")]
+        let t = terms_neon_order(f, x1, x2);
+        #[cfg(target_arch = "x86_64")]
+        let t = if self.fused {
+            // SAFETY: `fused` is `x86_simd()`, the runtime AVX2 and FMA
+            // check, and only `detect` sets it.
+            unsafe { terms_avx2_order(f, x1, x2) }
+        } else {
+            terms_unfused(f, x1, x2)
+        };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let t = terms_unfused(f, x1, x2);
+        t
+    }
 }
 
 /// [`neon_terms`] for one correspondence: the same fused multiply-adds in

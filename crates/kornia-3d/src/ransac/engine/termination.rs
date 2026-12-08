@@ -6,7 +6,7 @@
 //! only by [`crate::pose::TwoViewEstimator`]'s model-selection homography arm).
 
 use super::draft::draft_flags;
-use super::sprt_design::{corrected_stop, SprtHistory};
+use super::sprt_design::{CorrectedStop, SprtHistory};
 use super::Termination;
 use crate::ransac::is_valid_confidence;
 
@@ -117,6 +117,8 @@ pub(crate) struct AdaptiveCap {
     sprt_stop: usize,
     /// History version and support `sprt_stop` was last computed for.
     seen: Option<(u64, usize)>,
+    /// Closed tests' terms of the corrected rule, kept across observations.
+    corrected: CorrectedStop,
 }
 
 impl AdaptiveCap {
@@ -150,6 +152,7 @@ impl AdaptiveCap {
             last_support: 0,
             sprt_stop: 0,
             seen: None,
+            corrected: CorrectedStop::default(),
         }
     }
 
@@ -228,6 +231,38 @@ impl AdaptiveCap {
     }
 }
 
+#[cfg(test)]
+impl AdaptiveCap {
+    /// [`Termination::observe_sprt`] as first implemented: the corrected stop
+    /// is recomputed, every test's exponent solved, whenever the history or
+    /// the support changes, from the first observed draw on. The reference of
+    /// the deferred, incremental form.
+    fn observe_sprt_reference(&mut self, history: &SprtHistory, _draws: usize) {
+        use super::sprt_design::corrected_stop_reference;
+        let Some(log_eta0) = self.sprt_log_eta0 else {
+            return;
+        };
+        if !self.confidence_tightened || self.last_support < self.min_support {
+            self.sprt_stop = 0;
+            self.seen = None;
+            return;
+        }
+        let key = (history.version(), self.last_support);
+        if self.seen == Some(key) {
+            return;
+        }
+        self.seen = Some(key);
+        self.sprt_stop =
+            match log_all_inlier_prob(self.last_support, self.population, self.sample_size) {
+                Some(log_p_good) => {
+                    let epsilon = self.last_support as f64 / self.walk_population as f64;
+                    corrected_stop_reference(history, log_p_good, epsilon, log_eta0).unwrap_or(0)
+                }
+                None => 0,
+            };
+    }
+}
+
 impl Termination for AdaptiveCap {
     #[inline]
     fn done(&self, draws: usize) -> bool {
@@ -271,13 +306,20 @@ impl Termination for AdaptiveCap {
         }
     }
 
-    fn observe_sprt(&mut self, history: &SprtHistory, _draws: usize) {
+    fn observe_sprt(&mut self, history: &SprtHistory, draws: usize) {
         let Some(log_eta0) = self.sprt_log_eta0 else {
             return;
         };
         if !self.confidence_tightened || self.last_support < self.min_support {
             self.sprt_stop = 0;
             self.seen = None;
+            return;
+        }
+        // `done` stops at `max(cap, sprt_stop)`, so the corrected stop only
+        // matters from draw `cap` on (it can only extend the standard rule,
+        // TPAMI08 p. 1477). The run observes every draw right before `done`,
+        // so solving it from draw `cap - 1` on is in time.
+        if draws.saturating_add(1) < self.cap {
             return;
         }
         let key = (history.version(), self.last_support);
@@ -292,7 +334,9 @@ impl Termination for AdaptiveCap {
             match log_all_inlier_prob(self.last_support, self.population, self.sample_size) {
                 Some(log_p_good) => {
                     let epsilon = self.last_support as f64 / self.walk_population as f64;
-                    corrected_stop(history, log_p_good, epsilon, log_eta0).unwrap_or(0)
+                    self.corrected
+                        .stop(history, log_p_good, epsilon, log_eta0)
+                        .unwrap_or(0)
                 }
                 None => 0,
             };
@@ -426,5 +470,92 @@ mod tests {
         cap_full.on_new_best_filtered(10, 6, 10, 2);
         assert!(cap_full.done(2));
         assert_eq!(cap_full.reason(2), TerminationReason::FullSupport);
+    }
+
+    /// The deferred, incremental corrected stop makes the original's `done`
+    /// decision at every draw, over 200 seeded runs of random SPRT histories
+    /// (`A = inf` tests and same-draw pushes included), support sequences
+    /// (filtered, below the minimum, full) and rejected samples. The run
+    /// observes every draw; the original was observed on fitted draws only.
+    #[test]
+    fn deferred_corrected_stop_decides_as_the_original() {
+        use crate::ransac::engine::sprt_design::{optimal_threshold, SprtTest};
+        use rand::{rngs::StdRng, RngExt, SeedableRng};
+        let mut extended = 0;
+        for case in 0..200u64 {
+            let mut rng = StdRng::seed_from_u64(case);
+            let population = rng.random_range(20..2000usize);
+            let sample_size = [1, 3, 4, 5, 7, 8][rng.random_range(0..6usize)];
+            let confidence = [0.9, 0.99, 0.999, 0.9999][rng.random_range(0..4usize)];
+            let max_draws = rng.random_range(50..5000usize);
+            let min_support = if rng.random_bool(0.3) {
+                rng.random_range(0..population / 2)
+            } else {
+                0
+            };
+            let total = if rng.random_bool(0.3) {
+                population + rng.random_range(1..population)
+            } else {
+                population
+            };
+            let fit_rate = rng.random_range(0.2..1.0);
+            let mut new = AdaptiveCap::new(max_draws, population, sample_size, confidence)
+                .with_min_support(min_support)
+                .with_sprt_correction((1.0 - confidence).ln());
+            let mut old = new.clone();
+            let mut history = SprtHistory::new();
+            let mut support = 0usize;
+            let mut draws = 0usize;
+            loop {
+                let done = new.done(draws);
+                assert_eq!(done, old.done(draws), "case {case}, draw {draws}");
+                if done {
+                    break;
+                }
+                draws += 1;
+                if rng.random_bool(fit_rate) {
+                    if history.tests().is_empty() || rng.random_bool(0.02) {
+                        for _ in 0..rng.random_range(1..=2usize) {
+                            let epsilon = rng.random_range(0.01..0.95);
+                            let delta = if rng.random_bool(0.15) {
+                                epsilon
+                            } else {
+                                rng.random_range(0.001..epsilon)
+                            };
+                            let t_m = rng.random_range(10.0..2000.0);
+                            let m_s = rng.random_range(0.5..4.0);
+                            history.push(SprtTest {
+                                epsilon,
+                                delta,
+                                a: optimal_threshold(t_m, m_s, epsilon, delta),
+                                start_draw: draws,
+                            });
+                        }
+                    }
+                    if support < population && rng.random_bool(0.04) {
+                        let step = rng.random_range(1..=population / 4 + 1);
+                        support = (support + step).min(population);
+                        if total == population {
+                            new.on_new_best(support, draws);
+                            old.on_new_best(support, draws);
+                        } else {
+                            let outside = rng.random_range(0..=total - population);
+                            for cap in [&mut new, &mut old] {
+                                cap.on_new_best_filtered(support + outside, support, total, draws);
+                            }
+                        }
+                    }
+                    old.observe_sprt_reference(&history, draws);
+                }
+                new.observe_sprt(&history, draws);
+                if draws + 1 >= new.cap {
+                    assert_eq!(new.sprt_stop, old.sprt_stop, "case {case}, draw {draws}");
+                }
+            }
+            assert_eq!(new.reason(draws), old.reason(draws), "case {case}");
+            extended += (draws > old.cap) as usize;
+        }
+        // The correction decided the stop in most runs (191 of 200).
+        assert!(extended >= 150, "{extended} runs past the standard cap");
     }
 }

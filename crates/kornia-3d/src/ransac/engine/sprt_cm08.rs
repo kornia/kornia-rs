@@ -49,6 +49,8 @@ pub(crate) struct ChumMatasVerifier {
     /// Sum of `inliers / tested` over SPRT-rejected models.
     fraction_sum: f64,
     rejected: u64,
+    /// The current test's walk steps, `None` when it cannot reject.
+    steps: Option<(f64, f64, f64)>,
     stats: SprtStats,
 }
 
@@ -72,6 +74,7 @@ impl ChumMatasVerifier {
             designed_support: 0,
             fraction_sum: 0.0,
             rejected: 0,
+            steps: None,
             stats: SprtStats {
                 m_s: costs.m_s,
                 t_m: costs.t_m,
@@ -112,6 +115,13 @@ impl ChumMatasVerifier {
         self.stats.delta = delta;
         self.stats.a = a;
         self.stats.active = a.is_finite();
+        self.steps = a.is_finite().then(|| {
+            (
+                (delta / epsilon).ln(),
+                ((1.0 - delta) / (1.0 - epsilon)).ln(),
+                a.ln(),
+            )
+        });
     }
 }
 
@@ -128,7 +138,7 @@ impl<P: PointResidual, R: Rng> Verifier<P, R> for ChumMatasVerifier {
         model: &P::Model,
         cx: &VerifyContext,
         ws: &mut Workspace,
-        rng: &mut R,
+        _rng: &mut R,
     ) -> bool {
         let n = self.order.len();
         debug_assert_eq!(
@@ -151,22 +161,15 @@ impl<P: PointResidual, R: Rng> Verifier<P, R> for ChumMatasVerifier {
             }
         }
 
-        let start = self.order.start(cx.draws, rng);
+        let start = self.order.start(cx.draws);
         let test = self.stats;
-        let steps = (test.a.is_finite()).then(|| {
-            (
-                (test.delta / test.epsilon).ln(),
-                ((1.0 - test.delta) / (1.0 - test.epsilon)).ln(),
-                test.a.ln(),
-            )
-        });
         let outcome = walk(
             problem,
             model,
             &self.order,
             start,
             self.threshold,
-            steps,
+            self.steps,
             cx.best_support,
             ws,
             &mut self.stats.points_evaluated,

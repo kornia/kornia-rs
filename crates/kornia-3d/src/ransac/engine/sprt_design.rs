@@ -155,6 +155,50 @@ impl Default for SprtHistory {
     }
 }
 
+/// `ln(1 - P_g (1 - alpha))` of test `t`: the log probability that one draw
+/// under `t` misses a good model, with `alpha` at the true inlier ratio
+/// `epsilon`.
+#[inline]
+fn log_miss(t: &SprtTest, p_good: f64, epsilon: f64) -> f64 {
+    // A test with `A = inf` never rejects (`alpha = 0`) whatever its `h`, so
+    // the exponent is not solved for it.
+    let alpha = if t.a.is_infinite() {
+        0.0
+    } else {
+        false_rejection(t.a, rejection_exponent(epsilon, t.epsilon, t.delta))
+    };
+    (-p_good * (1.0 - alpha)).ln_1p()
+}
+
+/// The stop of eq. 16 for the last test `last`, given the closed tests' sum
+/// `log_eta_prev` and the last test's [`log_miss`] (computed only when the
+/// closed tests do not already reach the confidence).
+#[inline]
+fn stop_after(
+    last: &SprtTest,
+    log_eta_prev: f64,
+    last_log_miss: impl FnOnce() -> f64,
+    log_eta0: f64,
+) -> usize {
+    if log_eta_prev <= log_eta0 {
+        return last.start_draw;
+    }
+    let denom = last_log_miss();
+    if denom == 0.0 {
+        return usize::MAX;
+    }
+    if denom == f64::NEG_INFINITY {
+        return last.start_draw.saturating_add(1);
+    }
+    let k = ((log_eta0 - log_eta_prev) / denom).ceil();
+    if k.is_nan() {
+        // Fail closed: a NaN input must not look like an immediate stop.
+        return usize::MAX;
+    }
+    let k = k.max(1.0);
+    last.start_draw.saturating_add(k as usize)
+}
+
 /// Draw index at which the run reaches confidence `exp(log_eta0)` of having
 /// missed no good model, given the SPRT `history` (eq. 16, corrected).
 ///
@@ -166,7 +210,80 @@ impl Default for SprtHistory {
 /// Returns `None` for an empty history, `Some(usize::MAX)` when the last test
 /// never lets a good model through (`alpha = 1`, or `P_g = 0`), and the last
 /// test's start draw when the earlier tests already reach the confidence.
+///
+/// The run uses the incremental [`CorrectedStop`]; this is its one-shot form.
+#[cfg(test)]
 pub(crate) fn corrected_stop(
+    history: &SprtHistory,
+    log_p_good: f64,
+    epsilon: f64,
+    log_eta0: f64,
+) -> Option<usize> {
+    CorrectedStop::default().stop(history, log_p_good, epsilon, log_eta0)
+}
+
+/// [`corrected_stop`], kept up to date incrementally: while `epsilon` and
+/// `log_p_good` stay the same, a call after new tests were pushed adds only
+/// the newly closed tests' terms, and a test's term is solved once. The sums
+/// run in test order from 0.0, as a recomputation would, so the stop is the
+/// same, bit for bit.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CorrectedStop {
+    /// The `(epsilon, log_p_good)` bits the cached terms were computed at.
+    at: Option<(u64, u64)>,
+    /// Number of closed tests summed into `log_eta_prev`.
+    closed: usize,
+    /// `sum k_i ln(1 - P_g (1 - alpha_i))` over the first `closed` tests.
+    log_eta_prev: f64,
+    /// [`log_miss`] of test `closed`, once solved.
+    next_log_miss: Option<f64>,
+}
+
+impl CorrectedStop {
+    /// [`corrected_stop`] of `history`, which must only have grown since the
+    /// last call (tests are only ever pushed).
+    pub(crate) fn stop(
+        &mut self,
+        history: &SprtHistory,
+        log_p_good: f64,
+        epsilon: f64,
+        log_eta0: f64,
+    ) -> Option<usize> {
+        let tests = history.tests();
+        let last = tests.last()?;
+        let at = (epsilon.to_bits(), log_p_good.to_bits());
+        if self.at != Some(at) || self.closed >= tests.len() {
+            *self = Self {
+                at: Some(at),
+                ..Self::default()
+            };
+        }
+        let p_good = log_p_good.exp();
+        while self.closed + 1 < tests.len() {
+            let i = self.closed;
+            let term = self
+                .next_log_miss
+                .take()
+                .unwrap_or_else(|| log_miss(&tests[i], p_good, epsilon));
+            let k = tests[i + 1].start_draw.saturating_sub(tests[i].start_draw) as f64;
+            self.log_eta_prev += k * term;
+            self.closed += 1;
+        }
+        let next_log_miss = &mut self.next_log_miss;
+        Some(stop_after(
+            last,
+            self.log_eta_prev,
+            || *next_log_miss.get_or_insert_with(|| log_miss(last, p_good, epsilon)),
+            log_eta0,
+        ))
+    }
+}
+
+/// [`corrected_stop`] as first implemented: every call solves every test's
+/// exponent, `A = inf` tests included. The reference of the incremental
+/// [`CorrectedStop`].
+#[cfg(test)]
+pub(crate) fn corrected_stop_reference(
     history: &SprtHistory,
     log_p_good: f64,
     epsilon: f64,

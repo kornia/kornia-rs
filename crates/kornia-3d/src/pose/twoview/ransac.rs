@@ -183,12 +183,15 @@ fn finite_or_infinity(residual: f64) -> f64 {
 }
 
 /// The Sampson distance of the model with row-major coefficients `m` at each
-/// index of `points`, non-finite as `+∞`.
+/// index of `points`, non-finite as `+∞`. The CPU's rounding is detected
+/// once, not per point, so the closure inlines into the SPRT walk.
 #[inline]
 fn sampson_of<'a>(m: Coeffs, points: &'a PointPairs<'a>) -> impl Fn(usize) -> f64 + 'a {
+    let rounding = sampson::ScalarRounding::detect();
+    #[inline(always)]
     move |index| {
         let (x1, x2) = (points.x1[index], points.x2[index]);
-        finite_or_infinity(sampson::sampson(&m, x1, x2))
+        finite_or_infinity(rounding.sampson(&m, x1, x2))
     }
 }
 
@@ -1638,6 +1641,7 @@ impl PointResidual for HomographyProblem<'_> {
     #[inline]
     fn residual_fn<'a>(&'a self, h: &'a Mat3F64) -> impl Fn(usize) -> f64 + 'a {
         let c = coeffs(h);
+        #[inline(always)]
         move |index| {
             let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
             finite_or_infinity(transfer::transfer(&c, x1, x2))
