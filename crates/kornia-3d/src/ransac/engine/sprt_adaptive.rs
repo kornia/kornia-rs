@@ -249,8 +249,8 @@ impl<P: PointResidual, R: Rng, const TIMED: bool> Verifier<P, R> for AdaptiveSpr
             self.finish_warmup(cx);
         }
 
-        let start = self.order.start(cx.draws, rng);
         if !self.stats.warmup_done {
+            let start = self.order.start(cx.draws, rng);
             if TIMED && cx.draws >= 2 && cx.draws != self.last_fit_draw {
                 self.last_fit_draw = cx.draws;
                 self.fit_seconds += cx.fit_seconds;
@@ -291,6 +291,8 @@ impl<P: PointResidual, R: Rng, const TIMED: bool> Verifier<P, R> for AdaptiveSpr
         if !self.stats.active {
             return true;
         }
+        // Only an active test pays for the visit order.
+        let start = self.order.start(cx.draws, rng);
         let test = self.stats;
         let steps = Some((
             (test.delta / test.epsilon).ln(),
@@ -426,6 +428,11 @@ mod tests {
         assert_eq!(random_support_bound(lambda, delta, 3.719), 23.0);
         assert_eq!(estimate_random_support(&mut [0; 21], 1000), 1.0);
         assert_eq!(estimate_random_support(&mut [5, 7], 1000), 6.0);
+        // Median 7 cuts at 13.1 and drops both 14s; VSAC's median 9 would not.
+        assert_eq!(
+            estimate_random_support(&mut [1, 1, 5, 9, 14, 14], 1000),
+            4.0
+        );
     }
 
     #[test]
@@ -516,8 +523,20 @@ mod tests {
         let before = v.stats().points_evaluated;
         assert!(!v.stats().active);
         assert!(history(&v)[1].a.is_infinite());
-        assert!(verify(&mut v, &outliers, &cx(23, 0, 0), &mut ws, &mut rng));
+        // StdRng is not Clone: a fresh generator stands in for the snapshot.
+        let mut rng = StdRng::seed_from_u64(99);
+        let mut untouched = StdRng::seed_from_u64(99);
+        for draw in 23..55 {
+            assert!(verify(
+                &mut v,
+                &outliers,
+                &cx(draw, 0, 0),
+                &mut ws,
+                &mut rng
+            ));
+        }
         assert_eq!(v.stats().points_evaluated, before);
+        assert_eq!(rng.next_u64(), untouched.next_u64());
     }
 
     #[test]
@@ -573,6 +592,12 @@ mod tests {
         assert!(verify(&mut v, &all, &timed(22), &mut ws, &mut rng));
         let t_m = v.stats().t_m;
         assert!(v.stats().warmup_done);
+        assert_eq!(v.fit_draws, 20);
+        assert_eq!(v.walk_points, 21 * n as u64);
+        let per_point = v.walk_seconds / v.walk_points as f64;
+        let expected = (v.fit_seconds / 20.0) / per_point;
         assert!(t_m > 0.0 && t_m.is_finite(), "t_M = {t_m}");
+        assert_eq!(t_m, expected);
+        assert_ne!(t_m, COSTS.t_m);
     }
 }
