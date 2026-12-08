@@ -157,8 +157,12 @@ impl AdaptiveCap {
     }
 
     /// Also stop after `limit` consecutive draws without a new best.
+    ///
+    /// A no-op under the `fixed_draws` draft flag, which runs the whole budget.
     pub(crate) fn with_stagnation(mut self, limit: usize) -> Self {
-        self.stagnation = Some(limit);
+        if !draft_flags().fixed_draws {
+            self.stagnation = Some(limit);
+        }
         self
     }
 
@@ -261,6 +265,7 @@ impl Termination for AdaptiveCap {
         };
         if !self.confidence_tightened || self.last_support < self.min_support {
             self.sprt_stop = 0;
+            self.seen = None;
             return;
         }
         let key = (history.version(), self.last_support);

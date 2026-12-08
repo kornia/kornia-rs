@@ -1866,4 +1866,19 @@ mod tests {
         assert!(timed.iter().all(|&s| s >= 0.0));
         assert!(timed.iter().any(|&s| s > 0.0));
     }
+
+    #[test]
+    fn fixed_draws_runs_the_whole_budget() {
+        use super::draft::{set_draft_for_test, DraftFlags, VerifierKind};
+        set_draft_for_test(Some(DraftFlags {
+            verifier: VerifierKind::None,
+            corrected_termination: false,
+            fixed_draws: true,
+        }));
+        let cap = AdaptiveCap::new(50, 20, 1, 0.99).with_stagnation(5);
+        let (draws, reason, _) =
+            run_with_termination(&mut Values::new(vec![0.0; 20]), NoVerifier, cap);
+        set_draft_for_test(None);
+        assert_eq!((draws, reason), (50, TerminationReason::MaxIterations));
+    }
 }
