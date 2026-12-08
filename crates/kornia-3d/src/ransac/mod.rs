@@ -143,8 +143,8 @@ pub trait Sampler {
 /// Hard-threshold consensus — classic RANSAC.
 ///
 /// Inlier iff the residual is finite and `residual <= threshold` (inclusive,
-/// like every RANSAC preset in this crate); score = inlier count. The threshold is in the same units the
-/// [`Estimator::residual`] returns.
+/// like every RANSAC preset in this crate); score = inlier count. The
+/// threshold is in the same units the [`Estimator::residual`] returns.
 #[derive(Debug, Clone, Copy)]
 pub struct ThresholdConsensus {
     /// Inlier acceptance threshold (residual units defined by the estimator).
