@@ -28,7 +28,8 @@ pub enum PnPSolverMethod {
     /// Algebraic Perspective-3-Point (requires N >= 3).
     AP3P = 1,
     /// Perspective-3-Point of Ding et al., CVPR 2023 (requires N >= 3): the
-    /// same poses as `AP3P` from a cubic instead of a quartic, in less time.
+    /// poses of `AP3P` on well-posed samples, plus the roots its quartic
+    /// misses on real ones, in less time.
     P3P = 2,
 }
 

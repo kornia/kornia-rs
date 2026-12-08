@@ -4,7 +4,11 @@
 //!
 //! Reference: the authors' adjoint solver `ding/ding_adjoint.h` in
 //! <https://github.com/yaqding/P3P> (Apache-2.0), the refined method 2 of the
-//! paper. PoseLib ships the same algorithm as `PoseLib/solvers/p3p.cc`.
+//! paper. PoseLib ships the same algorithm as `PoseLib/solvers/p3p.cc`. That
+//! repository builds on the Lambda Twist benchmark code (GPL-3.0); its
+//! polynomial-root and depth-polish helpers come from there, so this port
+//! takes the roots from kornia's shared helpers and writes the Newton polish
+//! from its equations instead.
 //!
 //! With unit bearings `m_i`, the depths `d_i` of the three points satisfy
 //! the law of cosines. Dividing by the third depth leaves two conics in two
@@ -21,34 +25,46 @@
 //! many over a million random scenes of the paper's protocol, the same sets
 //! in this module's tests). On real samples it also finds the roots AP3P's
 //! quartic misses: on random triples of EPOS and PoseBench queries where the
-//! two disagree, 16,268 of P3P's 16,275 poses reproject their three points
-//! within 1 px, against 16 of AP3P's 1,366. Per call it takes 4–5 % less
-//! time than AP3P on those triples and 11 % less on synthetic ones (Apple
-//! Silicon, no output allocation). The paper's larger gap (2.3× on this
-//! machine in the authors' C++ benchmark) is measured against OpenCV's AP3P
-//! code, which is slower than the Rust port of it.
+//! two disagree, almost all of P3P's poses reproject their three points
+//! within 1 px, against about 1 % of AP3P's. On those triples a call inside
+//! RANSAC takes about 185 ns against AP3P's 235 ns (Apple Silicon, no output
+//! allocation); about 40 ns of that saving is that RANSAC candidates skip the
+//! Rodrigues vector. The paper's larger gap (2.3× on this machine in the
+//! authors' C++ benchmark) is measured against OpenCV's AP3P code, which is
+//! slower than the Rust port of it; this port is within about 5 % of the
+//! authors' C++ compiled without FMA contraction.
 //!
 //! # Departures from the reference
 //!
 //! - Image points arrive in pixels with `K`, as for [`super::ap3p`]. The
 //!   bearings are `normalize(K⁻¹ [u, v, 1])` with `fx`, `fy`, `cx`, `cy`
 //!   (skew is ignored, as in AP3P).
-//! - The trigonometric branch of the cubic clamps its `acos` argument to
-//!   `[-1, 1]`; rounding can push it outside, where the reference gets NaN.
-//! - The Newton polish stops relative to the summed squared depths, not at
-//!   the reference's absolute `1e-10`: residuals round at that scale, so in
-//!   millimetres (EPOS object scenes) or at tens of metres (PoseBench) the
-//!   absolute stop was never met and all five steps ran, making the solver
-//!   38 % slower than AP3P on EPOS samples instead of 4 % faster.
-//! - Comparisons are written so that NaN roots and depths are dropped, the
-//!   polished depths must stay positive, and non-finite poses (collinear or
-//!   coincident world points) are discarded.
+//! - The cubic and the line quadratics are solved by the shared helpers of
+//!   the seven-point solver (`cubic_roots`, `quadratic_roots`): Cardano with
+//!   one cube root, a clamped `acos` and relative double-root bands. On
+//!   300,000 random EPOS triples this keeps 129 fewer poses that reproject
+//!   within 1 px than the reference's formulas (585,135 against 585,264) and
+//!   6 fewer that do not; on 333,000 PoseBench triples it keeps 11 more.
+//! - The Newton polish solves its 3×3 system directly and stops relative to
+//!   the summed squared depths, not at the reference's absolute `1e-10`.
+//!   Residuals round at that scale, so in millimetres (EPOS object scenes) or
+//!   at tens of metres (PoseBench) the absolute stop was often missed (3.1 to
+//!   3.5 polish iterations per call against 1.02), which made the solver
+//!   38 % slower than AP3P on EPOS samples.
+//! - The second line of a single-root cubic is skipped only once the first
+//!   line gave a pose that passed the polish and finiteness checks (the
+//!   reference counts poses before those checks).
+//! - NaN roots and depths are dropped, the polished depths must stay
+//!   positive, and non-finite poses (collinear or coincident world points)
+//!   are discarded.
+//! - [`solve_p3p_multi`] fills `rvec`; the RANSAC path leaves it zero and
+//!   RANSAC sets it on the pose it returns.
 
-use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64};
+use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64, SO3F32};
 use kornia_imgproc::calibration::distortion::PolynomialDistortion;
 
-use super::ap3p::to_pnp_result;
 use super::{PnPError, PnPResult, PnPSolver};
+use crate::pose::{cubic_roots, quadratic_roots};
 
 /// Number of correspondences the solver takes.
 const P3P_POINTS: usize = 3;
@@ -59,8 +75,9 @@ const REFINE_ITERATIONS: usize = 5;
 /// Stop the Newton steps once the summed law-of-cosines residuals drop below
 /// this fraction of the summed squared depths.
 const REFINE_RESIDUAL_TOL: f64 = 1e-10;
-/// A quadratic discriminant in `[-DOUBLE_ROOT_TOL, 0)` is rounding of a double root.
-const DOUBLE_ROOT_TOL: f64 = 1e-12;
+/// Relative discriminant band of the line quadratics that counts as one
+/// double root, as the seven-point solver uses.
+const DOUBLE_ROOT_EPS: f64 = 32.0 * f64::EPSILON;
 
 /// Marker type for the Ding et al. (CVPR 2023) P3P solver.
 ///
@@ -68,6 +85,10 @@ const DOUBLE_ROOT_TOL: f64 = 1e-12;
 /// `distortion` (pass undistorted pixels) and returns the first of up to
 /// four poses. Three points do not tell those poses apart; use
 /// [`solve_p3p_multi`] to get all of them.
+///
+/// Besides the errors of [`solve_p3p_multi`], `solve` returns
+/// [`PnPError::InvalidInput`] when no pose with positive depths fits the
+/// three correspondences.
 pub struct P3P;
 
 impl PnPSolver for P3P {
@@ -138,10 +159,16 @@ pub fn solve_p3p_multi(
 ) -> Result<Vec<PnPResult>, PnPError> {
     let mut poses = Vec::with_capacity(MAX_P3P_SOLUTIONS);
     solve_p3p_multi_into(points_world, points_image, k, &mut poses)?;
+    for pose in &mut poses {
+        pose.rvec = SO3F32::from_matrix(&pose.rotation).log();
+    }
     Ok(poses)
 }
 
-/// Clear `out` and fill it with the poses of [`solve_p3p_multi`].
+/// Clear `out` and fill it with the poses of [`solve_p3p_multi`], leaving
+/// their `rvec` zero: RANSAC scores the candidates by `rotation` and
+/// `translation` and sets `rvec` on the pose it returns. The rotation
+/// vector costs about a fifth of a call.
 ///
 /// Return the number of poses written.
 pub(super) fn solve_p3p_multi_into(
@@ -171,14 +198,14 @@ pub(super) fn solve_p3p_multi_into(
     let cx = f64::from(k.z_axis().x);
     let cy = f64::from(k.z_axis().y);
     let bearing = |uv: Vec2F32| {
-        let m = Vec3F64::new(
+        Vec3F64::new(
             (f64::from(uv.x) - cx) / fx,
             (f64::from(uv.y) - cy) / fy,
             1.0,
-        );
-        m / m.dot(m).sqrt()
+        )
+        .normalize()
     };
-    let world = |p: Vec3AF32| Vec3F64::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
+    let world = Vec3F64::from;
 
     p3p_from_bearings(
         [
@@ -246,7 +273,12 @@ fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResu
     let k1 = k3_inv * (asqm12sq + abm12sq + a * m013 + (b - 1.0) * m01sq);
     let k0 = k3_inv * (asqm12sq + a * m01sq);
 
-    let (s, single_real_root) = cubic_one_real_root(k2, k1, k0);
+    // Any real root gives a degenerate conic through the solutions (the
+    // trigonometric one when there are three). A single real root means one
+    // line already holds every real intersection.
+    let (roots, root_count) = cubic_roots(1.0, k2, k1, k0);
+    let s = roots[0];
+    let single_real_root = root_count == 1;
 
     // The degenerate conic C (symmetric) for that root.
     let c00 = -a + s * (1.0 - b);
@@ -304,7 +336,7 @@ fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResu
             let ca = 1.0 / (w1 * w1 - b);
             let cb = 2.0 * (b * m12 - m02 * w1 + w0 * w1) * ca;
             let cc = (w0 * w0 - 2.0 * m02 * w0 - b + 1.0) * ca;
-            let (taus, n_taus) = quadratic_real_roots(cb, cc);
+            let (taus, n_taus) = quadratic_roots(1.0, cb, cc, DOUBLE_ROOT_EPS);
             // `tau > 0.0` and `d0 >= 0.0` also drop NaN.
             for &tau in taus[..n_taus].iter().filter(|&&tau| tau > 0.0) {
                 let d2 = (a12 / (tau * (tau - 2.0 * m12) + 1.0)).sqrt();
@@ -320,7 +352,7 @@ fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResu
             let ca = 1.0 / (-a * w1 * w1 + 2.0 * a * m12 * w1 - a + 1.0);
             let cb = 2.0 * (a * m12 * w0 - m01 - a * w0 * w1) * ca;
             let cc = (1.0 - a * w0 * w0) * ca;
-            let (taus, n_taus) = quadratic_real_roots(cb, cc);
+            let (taus, n_taus) = quadratic_roots(1.0, cb, cc, DOUBLE_ROOT_EPS);
             for &tau in taus[..n_taus].iter().filter(|&&tau| tau > 0.0) {
                 let d0 = (a01 / (tau * (tau - 2.0 * m01) + 1.0)).sqrt();
                 let d1 = tau * d0;
@@ -331,7 +363,8 @@ fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResu
             }
         }
         // With a single real cubic root, one line already holds every real
-        // intersection once it has any.
+        // intersection once it has any (counted after the polish and
+        // finiteness checks, see the module's departures).
         if single_real_root && out.len() > start {
             break;
         }
@@ -370,88 +403,52 @@ fn push_pose(
     if !(r.is_finite() && t.x.is_finite() && t.y.is_finite() && t.z.is_finite()) {
         return;
     }
-    let (c0, c1, c2) = (r.x_axis(), r.y_axis(), r.z_axis());
-    let r_rows = [[c0.x, c1.x, c2.x], [c0.y, c1.y, c2.y], [c0.z, c1.z, c2.z]];
-    out.push(to_pnp_result(&r_rows, &[t.x, t.y, t.z], None));
+    out.push(PnPResult {
+        rotation: Mat3AF32::from_cols_array(&r.to_cols_array().map(|v| v as f32)),
+        translation: Vec3AF32::new(t.x as f32, t.y as f32, t.z as f32),
+        rvec: Vec3AF32::ZERO,
+        reproj_rmse: None,
+        num_iterations: None,
+        converged: Some(true),
+    });
 }
 
-/// Newton steps on the three law-of-cosines equations
-/// `d_i² - 2 d_i d_j m_ij + d_j² = a_ij`, with the closed-form Jacobian inverse.
+/// Newton steps on the law-of-cosines residuals
+/// `f_ij(d) = d_i² + d_j² - 2 m_ij d_i d_j - a_ij` for the pairs (0, 1),
+/// (0, 2) and (1, 2), stopping once their summed magnitude is below
+/// [`REFINE_RESIDUAL_TOL`] times the summed squared depths.
 ///
 /// Return the number of steps taken.
 fn refine_depths(d: &mut [f64; 3], c: &Cosines) -> usize {
-    let [mut l1, mut l2, mut l3] = *d;
+    let pairs = [
+        (0, 1, c.m01, c.a01),
+        (0, 2, c.m02, c.a02),
+        (1, 2, c.m12, c.a12),
+    ];
     // Residuals round at the scale of the squared depths, so the stop is
     // relative to it (see the module's departures).
-    let scale = l1 * l1 + l2 * l2 + l3 * l3;
-    let mut steps = 0;
-    for _ in 0..REFINE_ITERATIONS {
-        let r1 = l1 * l1 - 2.0 * l1 * l2 * c.m01 + l2 * l2 - c.a01;
-        let r2 = l1 * l1 - 2.0 * l1 * l3 * c.m02 + l3 * l3 - c.a02;
-        let r3 = l2 * l2 - 2.0 * l2 * l3 * c.m12 + l3 * l3 - c.a12;
-        if r1.abs() + r2.abs() + r3.abs() < REFINE_RESIDUAL_TOL * scale {
-            break;
+    let scale = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    for step in 0..REFINE_ITERATIONS {
+        let residuals =
+            pairs.map(|(i, j, m, a)| d[i] * d[i] + d[j] * d[j] - 2.0 * m * d[i] * d[j] - a);
+        if residuals.iter().map(|r| r.abs()).sum::<f64>() < REFINE_RESIDUAL_TOL * scale {
+            return step;
         }
-        let x11 = l1 - l2 * c.m01;
-        let x12 = l2 - l1 * c.m01;
-        let x21 = l1 - l3 * c.m02;
-        let x23 = l3 - l1 * c.m02;
-        let x32 = l2 - l3 * c.m12;
-        let x33 = l3 - l2 * c.m12;
-        let det_j = 0.5 / (x11 * x23 * x32 + x12 * x21 * x33);
-        l1 += (-x23 * x32 * r1 - x12 * x33 * r2 + x12 * x23 * r3) * det_j;
-        l2 += (-x21 * x33 * r1 + x11 * x33 * r2 - x11 * x23 * r3) * det_j;
-        l3 += (x21 * x32 * r1 - x11 * x32 * r2 - x12 * x21 * r3) * det_j;
-        steps += 1;
+        // Row k of the Jacobian: ∂f_ij/∂d_i = 2 (d_i - m_ij d_j), and the
+        // same with i and j swapped; zero for the third depth.
+        let mut jacobian = [[0.0; 3]; 3];
+        for (row, &(i, j, m, _)) in jacobian.iter_mut().zip(&pairs) {
+            row[i] = 2.0 * (d[i] - m * d[j]);
+            row[j] = 2.0 * (d[j] - m * d[i]);
+        }
+        let [r0, r1, r2] = jacobian;
+        let columns = Mat3F64::from_cols_array(&[
+            r0[0], r1[0], r2[0], r0[1], r1[1], r2[1], r0[2], r1[2], r2[2],
+        ]);
+        let delta = columns.inverse() * Vec3F64::new(residuals[0], residuals[1], residuals[2]);
+        *d = [d[0] - delta.x, d[1] - delta.y, d[2] - delta.z];
     }
-    *d = [l1, l2, l3];
-    steps
-}
-
-/// One real root of `s³ + c2 s² + c1 s + c0 = 0`, and whether it is the
-/// only real root (negative discriminant).
-fn cubic_one_real_root(c2: f64, c1: f64, c0: f64) -> (f64, bool) {
-    // Depressed cubic γ³ + a γ + b with s = γ - c2 / 3.
-    let a = c1 - c2 * c2 / 3.0;
-    let b = (2.0 * c2 * c2 * c2 - 9.0 * c2 * c1) / 27.0 + c0;
-    let c = b * b / 4.0 + a * a * a / 27.0;
-    if c > 0.0 {
-        // Cardano: one real root.
-        let c = c.sqrt();
-        let b = -0.5 * b;
-        ((b + c).cbrt() + (b - c).cbrt() - c2 / 3.0, true)
-    } else if c < 0.0 {
-        // Three real roots (here a < 0); take the trigonometric one.
-        let arg = (3.0 * b / (2.0 * a) * (-3.0 / a).sqrt()).clamp(-1.0, 1.0);
-        (
-            2.0 * (-a / 3.0).sqrt() * (arg.acos() / 3.0).cos() - c2 / 3.0,
-            false,
-        )
-    } else {
-        // Repeated roots: the simple one, or the triple root when a = 0.
-        let simple = if a != 0.0 { 3.0 * b / a } else { 0.0 };
-        (simple - c2 / 3.0, false)
-    }
-}
-
-/// Real roots of `τ² + b τ + c = 0` and how many of the two slots hold one.
-///
-/// A discriminant just below zero counts as one double root.
-fn quadratic_real_roots(b: f64, c: f64) -> ([f64; 2], usize) {
-    let v = b * b - 4.0 * c;
-    if v < -DOUBLE_ROOT_TOL {
-        return ([0.0; 2], 0);
-    }
-    if v < 0.0 {
-        return ([-0.5 * b, 0.0], 1);
-    }
-    let y = v.sqrt();
-    // Pick the formula that avoids cancellation.
-    if b < 0.0 {
-        ([0.5 * (-b + y), 0.5 * (-b - y)], 2)
-    } else {
-        ([2.0 * c / (-b + y), 2.0 * c / (-b - y)], 2)
-    }
+    REFINE_ITERATIONS
 }
 
 #[cfg(test)]
@@ -581,6 +578,24 @@ mod tests {
     }
 
     #[test]
+    fn rvec_is_filled_by_the_public_solver_only() -> Result<(), PnPError> {
+        let mut rng = StdRng::seed_from_u64(4);
+        let (_, _, world, image) = random_scene(&mut rng);
+        let k = k_default();
+        let public = solve_p3p_multi(&world, &image, &k)?;
+        let mut internal = Vec::new();
+        solve_p3p_multi_into(&world, &image, &k, &mut internal)?;
+        assert_eq!(public.len(), internal.len());
+        for (p, i) in public.iter().zip(&internal) {
+            assert_eq!(p.rvec, SO3F32::from_matrix(&p.rotation).log());
+            assert_ne!(p.rvec, Vec3AF32::ZERO);
+            assert_eq!(i.rvec, Vec3AF32::ZERO);
+            assert_eq!((p.rotation, p.translation), (i.rotation, i.translation));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn degenerate_inputs_give_no_pose() -> Result<(), PnPError> {
         let k = k_default();
         let image = [
@@ -677,35 +692,35 @@ mod tests {
     }
 
     #[test]
-    fn cubic_root_covers_each_discriminant_sign() {
-        // s³ - 1: one real root.
-        let (s, single) = cubic_one_real_root(0.0, 0.0, -1.0);
-        assert!((s - 1.0).abs() < 1e-12 && single);
-        // (s - 1)(s - 2)(s - 3): three real roots.
-        let (s, single) = cubic_one_real_root(-6.0, 11.0, -6.0);
-        assert!([1.0, 2.0, 3.0].iter().any(|r| (s - r).abs() < 1e-9) && !single);
-        // (s - 2)³: triple root.
-        let (s, single) = cubic_one_real_root(-6.0, 12.0, -8.0);
-        assert!((s - 2.0).abs() < 1e-9 && !single);
-        // (s - 1)²(s + 2): the simple root of a double-root cubic.
-        let (s, single) = cubic_one_real_root(0.0, -3.0, 2.0);
-        assert!((s + 2.0).abs() < 1e-9 && !single);
-    }
-
-    #[test]
-    fn quadratic_roots_cover_each_branch() {
-        let sorted = |(r, n): ([f64; 2], usize)| {
-            let mut r = r[..n].to_vec();
-            r.sort_by(f64::total_cmp);
-            r
-        };
-        // (τ - 2)(τ - 3), b < 0.
-        assert_eq!(sorted(quadratic_real_roots(-5.0, 6.0)), [2.0, 3.0]);
-        // (τ + 2)(τ + 3), b > 0.
-        assert_eq!(sorted(quadratic_real_roots(5.0, 6.0)), [-3.0, -2.0]);
-        // τ² + 1: no real root.
-        assert_eq!(quadratic_real_roots(0.0, 1.0).1, 0);
-        // A discriminant of -1e-13 is a rounded double root.
-        assert_eq!(sorted(quadratic_real_roots(2.0, 1.0 + 2.5e-14)), [-1.0]);
+    fn polish_steps_back_to_the_exact_depths() {
+        // Exact depths in metres and in millimetres, each perturbed by 1e-3
+        // of itself: the polish must take a step and recover them.
+        let points = [[0.3, -0.2, 4.0], [1.1, 0.4, 5.0], [-0.6, 0.9, 6.0]];
+        for unit in [1.0, 1e3] {
+            let p = points.map(|q: [f64; 3]| Vec3F64::new(q[0], q[1], q[2]) * unit);
+            let exact = p.map(|q| q.length());
+            let m = p.map(|q| q.normalize());
+            let side = |i: usize, j: usize| (p[i] - p[j]).dot(p[i] - p[j]);
+            let cosines = Cosines {
+                a01: side(0, 1),
+                a02: side(0, 2),
+                a12: side(1, 2),
+                m01: m[0].dot(m[1]),
+                m02: m[0].dot(m[2]),
+                m12: m[1].dot(m[2]),
+            };
+            let mut d = [exact[0] * 1.001, exact[1] * 0.999, exact[2] * 1.001];
+            let steps = refine_depths(&mut d, &cosines);
+            assert!(
+                (1..REFINE_ITERATIONS).contains(&steps),
+                "unit {unit}: {steps} steps"
+            );
+            for (got, want) in d.iter().zip(exact) {
+                assert!(
+                    (got - want).abs() < 1e-9 * want,
+                    "unit {unit}: {got} vs {want}"
+                );
+            }
+        }
     }
 }

@@ -20,7 +20,7 @@ use crate::ransac::engine::{
 };
 use crate::ransac::sprt::SPRTConfig;
 use crate::ransac::{is_valid_confidence, sample_distinct_indices};
-use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
+use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, SO3F32};
 use kornia_imgproc::calibration::{
     distortion::{
         distort_point_polynomial, undistort_normalized_point_iter, PolynomialDistortion,
@@ -172,8 +172,8 @@ impl RansacParams {
     /// EPOS gains were smaller. These are latency tradeoffs, not optima.
     const SHORT_FIT_BUDGETS: [(usize, usize); 3] = [(25, 128), (100, 256), (250, 512)];
 
-    fn short_fit_cap(&self, pinhole_ap3p: bool) -> Option<usize> {
-        if !(self.refit && self.auto_refit && pinhole_ap3p) {
+    fn short_fit_cap(&self, pinhole_three_point: bool) -> Option<usize> {
+        if !(self.refit && self.auto_refit && pinhole_three_point) {
             return None;
         }
         Self::SHORT_FIT_BUDGETS
@@ -766,6 +766,9 @@ fn solve_pnp_ransac_impl<R: Rng>(
         0.0
     };
     final_pose.reproj_rmse = Some(rmse);
+    // P3P candidates leave `rvec` zero (see `solve_p3p_multi_into`); set it
+    // once for the returned pose, whichever stage produced it.
+    final_pose.rvec = SO3F32::from_matrix(&final_pose.rotation).log();
 
     Ok(PnPRansacResult {
         pose: final_pose,
@@ -1551,7 +1554,7 @@ mod tests {
     }
 
     #[test]
-    fn short_fit_only_for_enabled_pinhole_ap3p() {
+    fn short_fit_only_for_enabled_pinhole_three_point() {
         for (max_iterations, expected) in [
             (25, Some(128)),
             (26, Some(256)),
@@ -1786,6 +1789,10 @@ mod tests {
                 6,
                 "{base:?} should register every inlier"
             );
+            // With `refit: false` this is a raw minimal pose; P3P candidates
+            // leave `rvec` zero, so it must be set on the way out.
+            assert_eq!(res.pose.rvec, SO3F32::from_matrix(&res.pose.rotation).log());
+            assert_ne!(res.pose.rvec, Vec3AF32::ZERO);
         }
         Ok(())
     }

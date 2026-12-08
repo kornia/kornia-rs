@@ -595,8 +595,11 @@ fn real_polynomial_roots<const FMA: bool>([a, b, c, d]: [f64; 4]) -> ([f64; 3], 
     (distinct, write)
 }
 
+/// Real roots of `a x² + b x + c` and their count (at most two), falling back
+/// to the linear root when `|a| <= epsilon`. A discriminant within `epsilon`
+/// of `b² + |4ac|` counts as one double root. Also used by the P3P solver.
 #[inline(always)]
-fn quadratic_roots(a: f64, b: f64, c: f64, epsilon: f64) -> ([f64; 3], usize) {
+pub(crate) fn quadratic_roots(a: f64, b: f64, c: f64, epsilon: f64) -> ([f64; 3], usize) {
     if a.abs() <= epsilon {
         return if b.abs() <= epsilon {
             ([0.0; 3], 0)
@@ -628,8 +631,11 @@ fn quadratic_roots(a: f64, b: f64, c: f64, epsilon: f64) -> ([f64; 3], usize) {
     }
 }
 
+/// Real roots of `a x³ + b x² + c x + d` (`a != 0`) and their count: one
+/// (Cardano), two (a double root, listed after the simple one) or three (the
+/// trigonometric form, `acos` argument clamped). Also used by the P3P solver.
 #[inline(always)]
-fn cubic_roots(a: f64, b: f64, c: f64, d: f64) -> ([f64; 3], usize) {
+pub(crate) fn cubic_roots(a: f64, b: f64, c: f64, d: f64) -> ([f64; 3], usize) {
     let p = (3.0 * a * c - b * b) / (3.0 * a * a);
     let q = (2.0 * b * b * b - 9.0 * a * b * c + 27.0 * a * a * d) / (27.0 * a * a * a);
     let offset = -b / (3.0 * a);

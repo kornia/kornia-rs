@@ -151,9 +151,9 @@ pub enum PnPMethod {
     AP3P(AP3PParams),
     /// Algebraic Perspective-3-Point solver with the module's default parameters.
     AP3PDefault,
-    /// Perspective-3-Point solver of Ding et al. (CVPR 2023): the same poses
-    /// as AP3P from a cubic instead of a quartic, in less time. It has no
-    /// parameters.
+    /// Perspective-3-Point solver of Ding et al. (CVPR 2023): AP3P's poses on
+    /// well-posed samples, plus the roots AP3P's quartic misses on real ones,
+    /// from a cubic instead of a quartic, in less time. It has no parameters.
     P3P,
 }
 
