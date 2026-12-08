@@ -3104,10 +3104,11 @@ where
     models
 }
 
-/// Checks that `chunk_inliers` decides every position of `layout` (the
-/// observations in the order `perm`) as `score_full` decides its observation,
-/// chunk by chunk, and that a full `chunk_walk` from `start` counts
-/// `score_full`'s support. Returns the support.
+/// Checks that `chunk_inliers` counts, on every chunk of `layout` (the
+/// observations in the order `perm`) and on every single position, the
+/// observations `score_full` marks there, and that a full `chunk_walk` from
+/// `start` counts `score_full`'s support. Chunks run the kernels' complete
+/// lane groups, single positions their remainder path. Returns the support.
 fn assert_chunks_decide_like_the_scorer<P, Sc>(
     name: &str,
     problem: &P,
@@ -3121,36 +3122,32 @@ where
     Sc: Scorer<P>,
 {
     use crate::ransac::engine::{chunk_walk, WalkOutcome, CHUNK};
+    use crate::ransac::residuals::WalkIsa;
     let n = problem.num_observations();
     let mut ws = Workspace::new(vec![false; n]);
     let support = scorer.score_full(problem, model, &mut ws).support;
     let prepared = problem.prepare(model);
-    let mut scratch = [false; CHUNK];
+    let isa = WalkIsa::detect();
+    let marked = |first: usize, end: usize| (first..end).filter(|&p| ws.mask[perm[p]]).count();
     let mut total = 0;
     for first in (0..n).step_by(CHUNK) {
         let end = (first + CHUNK).min(n);
-        total += problem.chunk_inliers(layout, &prepared, first, end, &mut scratch);
-        for p in first..end {
-            assert_eq!(
-                scratch[p - first],
-                ws.mask[perm[p]],
-                "{name}: position {p}, observation {}",
-                perm[p]
-            );
-        }
+        let k = problem.chunk_inliers(layout, &prepared, isa, first, end);
+        assert_eq!(k, marked(first, end), "{name}: chunk {first}..{end}");
+        total += k;
     }
     assert_eq!(total, support, "{name}");
+    for p in 0..n {
+        let k = problem.chunk_inliers(layout, &prepared, isa, p, p + 1);
+        assert_eq!(
+            k,
+            marked(p, p + 1),
+            "{name}: position {p}, observation {}",
+            perm[p]
+        );
+    }
     let mut points = 0;
-    let outcome = chunk_walk(
-        problem,
-        layout,
-        &prepared,
-        start,
-        None,
-        0,
-        &mut scratch,
-        &mut points,
-    );
+    let outcome = chunk_walk(problem, layout, &prepared, start, None, 0, &mut points);
     assert_eq!(
         outcome,
         WalkOutcome::Accepted { inliers: support },
@@ -3161,9 +3158,9 @@ where
 }
 
 /// For F7, E (pixel) and H, on 30 candidates of minimal fits each:
-/// `chunk_inliers` over every chunk of the walk layout counts `score_full`'s
-/// support, deciding each observation alike, and so does a full
-/// `chunk_walk`. 403 matches leave a scalar tail in the scorer's pass and a
+/// `chunk_inliers` counts `score_full`'s inliers on every chunk of the walk
+/// layout and on every single position, and a full `chunk_walk` counts its
+/// support. 403 matches leave a scalar tail in the scorer's pass and a
 /// short last chunk. H's SIMD lanes and scalar tail round the transfer
 /// error apart, so H is also checked at thresholds on and just below each
 /// match's scalar error.

@@ -1,6 +1,7 @@
 //! The SPRT walk shared by the Chum-Matas and adaptive SPRT verifiers.
 
 use super::{PointResidual, Problem, Workspace};
+use crate::ransac::residuals::WalkIsa;
 use rand::{rngs::StdRng, seq::SliceRandom, RngExt, SeedableRng};
 
 /// Draws between reshuffles of the base evaluation order.
@@ -206,18 +207,20 @@ pub(crate) trait ChunkWalk: Problem {
     fn prepare(&self, model: &Self::Model) -> Self::Prepared;
 
     /// Inclusive inliers among layout positions `start..end` (`end - start <=
-    /// CHUNK`), with their flags in `scratch[..end - start]`, which has at
-    /// least `end - start` entries.
+    /// CHUNK`), counted by the `isa` kernels without branches or a mask.
     ///
-    /// Each decision is exactly the preset scorer's for that observation:
-    /// summed over every position, the count is `score_full`'s support.
+    /// Under the instance [`WalkIsa::detect`] returns, each decision is
+    /// exactly the preset scorer's for that observation: summed over every
+    /// position, the count is `score_full`'s support. Implementations are
+    /// `#[inline(always)]`, so the kernels inline into the walk instance
+    /// compiled for `isa`.
     fn chunk_inliers(
         &self,
         layout: &Self::Layout,
         prepared: &Self::Prepared,
+        isa: WalkIsa,
         start: usize,
         end: usize,
-        scratch: &mut [bool],
     ) -> usize;
 }
 
@@ -251,8 +254,8 @@ pub(crate) enum WalkOutcome {
 /// inliers plus unvisited positions fall below it is rejected by the exact
 /// bound; that is checked first, so a chunk that triggers both counts as a
 /// bound rejection, as in the per-point walk. A chunk that straddles the end
-/// of the layout is scored in two calls and checked once. `points`
-/// accumulates the positions scored.
+/// of the layout is counted in two calls and checked once. `points`
+/// accumulates the positions counted.
 ///
 /// Both tests run only at chunk ends. The bound, which never grows during a
 /// walk, then rejects at most `CHUNK - 1` points later than a per-point
@@ -262,9 +265,11 @@ pub(crate) enum WalkOutcome {
 /// its chunk takes back below `ln A`: it is conservative, never rejecting a
 /// model earlier.
 ///
-/// The walk keeps no residuals: an accepted candidate is scored again by the
-/// preset scorer.
-#[allow(clippy::too_many_arguments)]
+/// The CPU is checked once per walk: the whole walk runs in one function
+/// compiled with the features of the kernels it counts with (AVX2 and FMA,
+/// NEON, or none), into which those kernels inline. The walk keeps no residuals: an accepted
+/// candidate is scored again by the preset scorer.
+#[inline]
 pub(crate) fn chunk_walk<P: ChunkWalk>(
     problem: &P,
     layout: &P::Layout,
@@ -272,65 +277,218 @@ pub(crate) fn chunk_walk<P: ChunkWalk>(
     start: usize,
     steps: Option<(f64, f64, f64)>,
     best_support: usize,
-    scratch: &mut [bool; CHUNK],
+    points: &mut u64,
+) -> WalkOutcome {
+    match WalkIsa::detect() {
+        #[cfg(target_arch = "x86_64")]
+        WalkIsa::Avx2Fma(token) => {
+            // SAFETY: the token proves this CPU has AVX2 and FMA, the
+            // features `chunk_walk_avx2_fma` is compiled with.
+            unsafe {
+                chunk_walk_avx2_fma(
+                    token,
+                    problem,
+                    layout,
+                    prepared,
+                    start,
+                    steps,
+                    best_support,
+                    points,
+                )
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        WalkIsa::Neon => {
+            // SAFETY: NEON is baseline on aarch64, the feature
+            // `chunk_walk_neon` is compiled with.
+            unsafe {
+                chunk_walk_neon(
+                    problem,
+                    layout,
+                    prepared,
+                    start,
+                    steps,
+                    best_support,
+                    points,
+                )
+            }
+        }
+        WalkIsa::Scalar => chunk_walk_loop(
+            WalkIsa::Scalar,
+            problem,
+            layout,
+            prepared,
+            start,
+            steps,
+            best_support,
+            points,
+        ),
+    }
+}
+
+/// [`chunk_walk_loop`] with the NEON kernels.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn chunk_walk_neon<P: ChunkWalk>(
+    problem: &P,
+    layout: &P::Layout,
+    prepared: &P::Prepared,
+    start: usize,
+    steps: Option<(f64, f64, f64)>,
+    best_support: usize,
+    points: &mut u64,
+) -> WalkOutcome {
+    chunk_walk_loop(
+        WalkIsa::Neon,
+        problem,
+        layout,
+        prepared,
+        start,
+        steps,
+        best_support,
+        points,
+    )
+}
+
+/// [`chunk_walk_loop`] with the AVX2+FMA kernels, compiled with those
+/// features; `token` proves them.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma")]
+fn chunk_walk_avx2_fma<P: ChunkWalk>(
+    token: crate::ransac::residuals::Avx2Fma,
+    problem: &P,
+    layout: &P::Layout,
+    prepared: &P::Prepared,
+    start: usize,
+    steps: Option<(f64, f64, f64)>,
+    best_support: usize,
+    points: &mut u64,
+) -> WalkOutcome {
+    chunk_walk_loop(
+        WalkIsa::Avx2Fma(token),
+        problem,
+        layout,
+        prepared,
+        start,
+        steps,
+        best_support,
+        points,
+    )
+}
+
+/// A walk's running state.
+struct WalkState {
+    /// Log-likelihood ratio so far.
+    llr: f64,
+    /// Inliers among the positions visited.
+    inliers: usize,
+    /// Positions visited.
+    tested: usize,
+}
+
+impl WalkState {
+    /// Add a chunk of `len` positions with `k` inliers that grows the ratio
+    /// by `step`, and return the outcome if the bound or the SPRT rejects.
+    #[inline(always)]
+    fn after_chunk(
+        &mut self,
+        len: usize,
+        k: usize,
+        step: f64,
+        n: usize,
+        best_support: usize,
+        ln_a: f64,
+    ) -> Option<WalkOutcome> {
+        self.tested += len;
+        self.inliers += k;
+        if best_support > 0 && self.inliers + (n - self.tested) < best_support {
+            return Some(WalkOutcome::RejectedBound);
+        }
+        self.llr += step;
+        (self.llr > ln_a).then_some(WalkOutcome::RejectedSprt {
+            tested: self.tested,
+            inliers: self.inliers,
+        })
+    }
+}
+
+/// The walk itself (see [`chunk_walk`]), inlined into each instance, where
+/// `isa` is a constant. Chunks that fit before the end of the layout run in
+/// a tight loop; the chunk across the end and a short last chunk take the
+/// general path.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn chunk_walk_loop<P: ChunkWalk>(
+    isa: WalkIsa,
+    problem: &P,
+    layout: &P::Layout,
+    prepared: &P::Prepared,
+    start: usize,
+    steps: Option<(f64, f64, f64)>,
+    best_support: usize,
     points: &mut u64,
 ) -> WalkOutcome {
     let n = problem.num_observations();
     let (inlier_step, outlier_step, ln_a) = steps.unwrap_or((0.0, 0.0, f64::INFINITY));
+    let chunk_step =
+        |len: usize, k: usize| k as f64 * inlier_step + (len - k) as f64 * outlier_step;
+    // The ratio's growth for a full chunk with `k` inliers.
+    let mut full_step = [0.0; CHUNK + 1];
+    for (k, step) in full_step.iter_mut().enumerate() {
+        *step = chunk_step(CHUNK, k);
+    }
+    let mut state = WalkState {
+        llr: 0.0,
+        inliers: 0,
+        tested: 0,
+    };
     let mut position = if n == 0 { 0 } else { start % n };
-    let mut llr = 0.0;
-    let mut inliers = 0usize;
-    let mut tested = 0usize;
-    while tested < n {
-        let len = CHUNK.min(n - tested);
+    let outcome = 'walk: loop {
+        while position + CHUNK <= n && state.tested + CHUNK <= n {
+            let k = problem.chunk_inliers(layout, prepared, isa, position, position + CHUNK);
+            debug_assert!(k <= CHUNK);
+            position += CHUNK;
+            let step = full_step[k.min(CHUNK)];
+            if let Some(outcome) = state.after_chunk(CHUNK, k, step, n, best_support, ln_a) {
+                break 'walk outcome;
+            }
+        }
+        if state.tested == n {
+            break WalkOutcome::Accepted {
+                inliers: state.inliers,
+            };
+        }
+        if position == n {
+            position = 0;
+        }
+        let len = CHUNK.min(n - state.tested);
         // The chunk's part before the end of the layout, then its wrapped part.
         let first = len.min(n - position);
-        let mut k = problem.chunk_inliers(
-            layout,
-            prepared,
-            position,
-            position + first,
-            &mut scratch[..first],
-        );
+        let mut k = problem.chunk_inliers(layout, prepared, isa, position, position + first);
         if first < len {
-            k += problem.chunk_inliers(
-                layout,
-                prepared,
-                0,
-                len - first,
-                &mut scratch[..len - first],
-            );
+            k += problem.chunk_inliers(layout, prepared, isa, 0, len - first);
             position = len - first;
         } else {
             position += len;
-            if position == n {
-                position = 0;
-            }
         }
-        tested += len;
-        inliers += k;
-        *points += len as u64;
-        if best_support > 0 && inliers + (n - tested) < best_support {
-            return WalkOutcome::RejectedBound;
+        let step = chunk_step(len, k);
+        if let Some(outcome) = state.after_chunk(len, k, step, n, best_support, ln_a) {
+            break outcome;
         }
-        llr += k as f64 * inlier_step + (len - k) as f64 * outlier_step;
-        if llr > ln_a {
-            return WalkOutcome::RejectedSprt { tested, inliers };
-        }
-    }
-    WalkOutcome::Accepted { inliers }
+    };
+    *points += state.tested as u64;
+    outcome
 }
 
-/// A verifier's chunked walk: its visit order, the problem's layout in that
-/// order, built on the first walk (verifiers are built before they see the
-/// problem), and the chunk scratch. Nothing is allocated after the first
-/// walk.
+/// A verifier's chunked walk: its visit order and the problem's layout in
+/// that order, built on the first walk (verifiers are built before they see
+/// the problem). Nothing is allocated after the first walk.
 // No verifier walks in chunks yet.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ChunkWalker<L> {
     order: VisitOrder,
     layout: Option<L>,
-    scratch: [bool; CHUNK],
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -341,7 +499,6 @@ impl<L> ChunkWalker<L> {
         Self {
             order: VisitOrder::new(population, 0),
             layout: None,
-            scratch: [false; CHUNK],
         }
     }
 
@@ -373,7 +530,6 @@ impl<L> ChunkWalker<L> {
             start,
             steps,
             best_support,
-            &mut self.scratch,
             points,
         )
     }
@@ -756,13 +912,12 @@ mod chunk_walk_tests {
             &self,
             layout: &Vec<bool>,
             _prepared: &(),
+            _isa: WalkIsa,
             start: usize,
             end: usize,
-            scratch: &mut [bool],
         ) -> usize {
             assert!(start < end && end - start <= CHUNK && end <= layout.len());
             self.calls.borrow_mut().push((start, end));
-            scratch[..end - start].copy_from_slice(&layout[start..end]);
             layout[start..end].iter().filter(|&&inlier| inlier).count()
         }
     }
@@ -783,7 +938,6 @@ mod chunk_walk_tests {
     ) -> (WalkOutcome, u64) {
         let perm: Vec<usize> = (0..problem.flags.len()).collect();
         let layout = problem.walk_layout(&perm);
-        let mut scratch = [false; CHUNK];
         let mut points = 0;
         let outcome = chunk_walk(
             problem,
@@ -792,7 +946,6 @@ mod chunk_walk_tests {
             start,
             steps,
             best_support,
-            &mut scratch,
             &mut points,
         );
         (outcome, points)

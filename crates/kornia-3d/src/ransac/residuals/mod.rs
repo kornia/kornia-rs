@@ -78,6 +78,60 @@ pub(crate) fn x86_simd() -> bool {
     use_avx2_fma(f.has_avx2, f.has_fma)
 }
 
+/// Proof that this CPU runs the AVX2+FMA kernels ([`x86_simd`]). Only
+/// [`WalkIsa::detect`] builds one, after that check, so a kernel that takes
+/// it may use AVX2 and FMA instructions.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Avx2Fma(());
+
+/// The kernels a chunked SPRT walk counts inliers with, chosen once per
+/// walk. They decide exactly as the preset scorers under the instance
+/// [`Self::detect`] returns, which is the one the scorers run.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WalkIsa {
+    /// Scalar code: x86_64 without AVX2 and FMA, and other targets.
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+    Scalar,
+    /// The AVX2+FMA kernels.
+    #[cfg(target_arch = "x86_64")]
+    Avx2Fma(Avx2Fma),
+    /// The NEON kernels, baseline on aarch64.
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+}
+
+impl WalkIsa {
+    /// The kernels the scorers run on this CPU.
+    #[inline]
+    pub(crate) fn detect() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        let isa = Self::Neon;
+        #[cfg(target_arch = "x86_64")]
+        let isa = if x86_simd() {
+            Self::Avx2Fma(Avx2Fma(()))
+        } else {
+            Self::Scalar
+        };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let isa = Self::Scalar;
+        isa
+    }
+}
+
+/// Set bits of every byte: the lanes set in a `movemask` of up to eight
+/// lanes. The proven AVX2+FMA feature set does not include POPCNT.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const MASK_POPCOUNT: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        table[byte] = (byte as u32).count_ones() as u8;
+        byte += 1;
+    }
+    table
+};
+
 /// Lane width of the f64 kernels that run on this CPU: correspondences
 /// `0..n - n % lanes` of a pass fill complete SIMD lane groups and the rest
 /// run the scalar code. 1 without a SIMD kernel.
@@ -189,10 +243,15 @@ impl PermutedSoa {
         }
     }
 
-    /// The permuted coordinates.
-    #[inline]
-    fn soa(&self) -> Soa<'_> {
-        Soa::new(&self.x1_x, &self.x1_y, &self.x2_x, &self.x2_y)
+    /// Entries `start..end`.
+    #[inline(always)]
+    fn range(&self, start: usize, end: usize) -> Soa<'_> {
+        Soa {
+            x1_x: &self.x1_x[start..end],
+            x1_y: &self.x1_y[start..end],
+            x2_x: &self.x2_x[start..end],
+            x2_y: &self.x2_y[start..end],
+        }
     }
 }
 

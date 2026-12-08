@@ -7,8 +7,9 @@
 //! Every path performs the same `f32` operations in the same order as
 //! [`project_sq_error`] (the `glam` `Mat3A × Vec3A` products added column by
 //! column, one division by the depth and a fused multiply-add for the squared
-//! error), so the masks are bit-identical. [`score_pinhole_view`] scores a
-//! range of the correspondences, as the chunked SPRT walk does.
+//! error), so the masks are bit-identical. [`count_pinhole`] counts the
+//! inliers of a range of the correspondences without a mask, through the
+//! same lane cores, as the chunked SPRT walk does.
 
 // On targets without a SIMD kernel the PnP scorer never builds
 // `PinholePoints`; the module still compiles there for its tests.
@@ -18,6 +19,9 @@
 )]
 
 use super::ops::project_sq_error;
+use crate::ransac::residuals::WalkIsa;
+#[cfg(target_arch = "x86_64")]
+use crate::ransac::residuals::MASK_POPCOUNT;
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 
 /// World and image coordinates of the correspondences, one array per
@@ -173,23 +177,44 @@ pub(crate) fn score_pinhole(
     bound: f32,
     mask: &mut [bool],
 ) -> usize {
-    score_pinhole_view(points.view(), r, t, intr_x, intr_y, bound, mask)
+    score_pinhole_impl::<false>(&points.view(), r, t, intr_x, intr_y, bound, mask, 0)
 }
 
-/// [`score_pinhole`] of the correspondences in `points`, a range of a
-/// [`PinholePoints`]: the same decisions, since every path decides each
-/// correspondence alike. `mask` has at least one entry per correspondence of
-/// the range; the first `points.len()` are written.
-pub(crate) fn score_pinhole_view(
+/// [`score_pinhole`]'s inlier count of `points`, a range of a
+/// [`PinholePoints`], counted by the `isa`
+/// kernels without branches or a mask: complete lane groups through the
+/// scorer's lane core, the rest through [`is_pinhole_inlier`], which decides
+/// alike. Inlined, so a walk compiled with the `isa` features runs the
+/// kernels without a call or a CPU check per range.
+#[inline(always)]
+pub(crate) fn count_pinhole(
+    isa: WalkIsa,
     points: PinholeView<'_>,
     r: &Mat3AF32,
     t: &Vec3AF32,
     intr_x: &Vec3AF32,
     intr_y: &Vec3AF32,
     bound: f32,
-    mask: &mut [bool],
 ) -> usize {
-    score_pinhole_impl::<false>(&points, r, t, intr_x, intr_y, bound, mask, 0)
+    let (mut count, tail) = match isa {
+        #[cfg(target_arch = "x86_64")]
+        WalkIsa::Avx2Fma(token) => {
+            // SAFETY: the token proves AVX2 and FMA.
+            let projection = unsafe { Avx2Projection::new(r, t, intr_x, intr_y, bound) };
+            count_pinhole_avx2(token, &points, &projection)
+        }
+        #[cfg(target_arch = "aarch64")]
+        WalkIsa::Neon => {
+            count_pinhole_neon(&points, &NeonProjection::new(r, t, intr_x, intr_y, bound))
+        }
+        WalkIsa::Scalar => (0, 0),
+    };
+    for i in tail..points.len() {
+        let w = Vec3AF32::new(points.x[i], points.y[i], points.z[i]);
+        let uv = Vec2F32::new(points.u[i], points.v[i]);
+        count += is_pinhole_inlier(&w, &uv, r, t, intr_x, intr_y, bound) as usize;
+    }
+    count
 }
 
 /// Number of correspondences between possible pruning checks.
@@ -297,6 +322,113 @@ fn score_pinhole_scalar(
     count
 }
 
+/// Pose, intrinsics and inlier bound broadcast to the NEON lanes.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+struct NeonProjection {
+    /// `r[row][col]`.
+    r: [[std::arch::aarch64::float32x4_t; 3]; 3],
+    t: [std::arch::aarch64::float32x4_t; 3],
+    fx: std::arch::aarch64::float32x4_t,
+    cx: std::arch::aarch64::float32x4_t,
+    fy: std::arch::aarch64::float32x4_t,
+    cy: std::arch::aarch64::float32x4_t,
+    zero: std::arch::aarch64::float32x4_t,
+    one: std::arch::aarch64::float32x4_t,
+    bound: std::arch::aarch64::float32x4_t,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl NeonProjection {
+    /// Correspondences per NEON group.
+    const LANES: usize = 4;
+
+    /// Broadcast pose `(r, t)`, intrinsics rows and the inlier `bound`.
+    #[inline(always)]
+    fn new(r: &Mat3AF32, t: &Vec3AF32, intr_x: &Vec3AF32, intr_y: &Vec3AF32, bound: f32) -> Self {
+        use std::arch::aarch64::*;
+        let (c0, c1, c2) = (r.x_axis(), r.y_axis(), r.z_axis());
+        // Squared residuals are nonnegative. A finite bound also rejects
+        // infinity, and an ordered comparison rejects NaN in either operand.
+        let cutoff = if bound > f32::MAX { f32::MAX } else { bound };
+        // SAFETY: NEON is baseline on aarch64; broadcasts touch no memory.
+        let dup = |s: f32| unsafe { vdupq_n_f32(s) };
+        Self {
+            r: [
+                [dup(c0.x), dup(c1.x), dup(c2.x)],
+                [dup(c0.y), dup(c1.y), dup(c2.y)],
+                [dup(c0.z), dup(c1.z), dup(c2.z)],
+            ],
+            t: [dup(t.x), dup(t.y), dup(t.z)],
+            fx: dup(intr_x.x),
+            cx: dup(intr_x.z),
+            fy: dup(intr_y.y),
+            cy: dup(intr_y.z),
+            zero: dup(0.0),
+            one: dup(1.0),
+            bound: dup(cutoff),
+        }
+    }
+
+    /// Inlier lanes (all ones) of correspondences `i..i + 4` of `points`,
+    /// decided as [`is_pinhole_inlier`] decides each.
+    ///
+    /// # Safety
+    /// `i + 4 <= points.len()`.
+    #[inline(always)]
+    unsafe fn keep(&self, points: &PinholeView<'_>, i: usize) -> std::arch::aarch64::uint32x4_t {
+        use std::arch::aarch64::*;
+        debug_assert!(i + Self::LANES <= points.len());
+        // SAFETY: NEON is baseline on aarch64; every coordinate slice holds
+        // `points.len()` entries and the caller keeps `i + 4` within them.
+        unsafe {
+            let load = |v: &[f32]| vld1q_f32(v.as_ptr().add(i));
+            let (x, y, z) = (load(points.x), load(points.y), load(points.z));
+            let [r0, r1, r2] = self.r;
+            // glam's Mat3A × Vec3A: x_axis·x, then + y_axis·y, then + z_axis·z
+            // (separate multiplies and adds), then + t.
+            let px = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(vmulq_f32(r0[0], x), vmulq_f32(r0[1], y)),
+                    vmulq_f32(r0[2], z),
+                ),
+                self.t[0],
+            );
+            let py = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(vmulq_f32(r1[0], x), vmulq_f32(r1[1], y)),
+                    vmulq_f32(r1[2], z),
+                ),
+                self.t[1],
+            );
+            let pz = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(vmulq_f32(r2[0], x), vmulq_f32(r2[1], y)),
+                    vmulq_f32(r2[2], z),
+                ),
+                self.t[2],
+            );
+            let inv_z = vdivq_f32(self.one, pz);
+            // intr_x · pc = (fx·px + 0·py) + cx·pz and intr_y · pc =
+            // (0·px + fy·py) + cy·pz; the zero products drop out exactly.
+            let u_hat = vmulq_f32(
+                vaddq_f32(vmulq_f32(self.fx, px), vmulq_f32(self.cx, pz)),
+                inv_z,
+            );
+            let v_hat = vmulq_f32(
+                vaddq_f32(vmulq_f32(self.fy, py), vmulq_f32(self.cy, pz)),
+                inv_z,
+            );
+            let du = vsubq_f32(u_hat, load(points.u));
+            let dv = vsubq_f32(v_hat, load(points.v));
+            // du.mul_add(du, dv * dv), fused.
+            let sq = vfmaq_f32(vmulq_f32(dv, dv), du, du);
+            let in_front = vcgtq_f32(pz, self.zero);
+            vandq_u32(in_front, vcleq_f32(sq, self.bound))
+        }
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
@@ -313,64 +445,13 @@ fn score_pinhole_neon<const BOUNDED: bool>(
     use std::arch::aarch64::*;
     let n = points.len();
     let mut next_check = next_checkpoint::<BOUNDED>(0, 0, n, incumbent);
-    let (c0, c1, c2) = (r.x_axis(), r.y_axis(), r.z_axis());
-    let dup = |s: f32| vdupq_n_f32(s);
-    let (r00, r10, r20) = (dup(c0.x), dup(c0.y), dup(c0.z));
-    let (r01, r11, r21) = (dup(c1.x), dup(c1.y), dup(c1.z));
-    let (r02, r12, r22) = (dup(c2.x), dup(c2.y), dup(c2.z));
-    let (tx, ty, tz) = (dup(t.x), dup(t.y), dup(t.z));
-    let (fx, cx) = (dup(intr_x.x), dup(intr_x.z));
-    let (fy, cy) = (dup(intr_y.y), dup(intr_y.z));
-    // Squared residuals are nonnegative. A finite bound also rejects infinity,
-    // and an ordered comparison rejects NaN in either operand.
-    let cutoff = if bound > f32::MAX { f32::MAX } else { bound };
-    let (zero, one, bound_v) = (dup(0.0), dup(1.0), dup(cutoff));
-    // Four lanes of `v` starting at `i`; callers keep `i + 4 <= n`.
-    let load = |v: &[f32], i: usize| {
-        debug_assert!(i + 4 <= v.len());
-        // SAFETY: every coordinate array holds `n` entries and the loop below
-        // only loads at `i` with `i + 4 <= n`.
-        unsafe { vld1q_f32(v.as_ptr().add(i)) }
-    };
+    let projection = NeonProjection::new(r, t, intr_x, intr_y, bound);
     let mut count = 0;
     let mut lane_count = vdupq_n_u32(0);
     let mut i = 0;
-    while i + 4 <= n {
-        let (x, y, z) = (load(points.x, i), load(points.y, i), load(points.z, i));
-        // glam's Mat3A × Vec3A: x_axis·x, then + y_axis·y, then + z_axis·z
-        // (separate multiplies and adds), then + t.
-        let px = vaddq_f32(
-            vaddq_f32(
-                vaddq_f32(vmulq_f32(r00, x), vmulq_f32(r01, y)),
-                vmulq_f32(r02, z),
-            ),
-            tx,
-        );
-        let py = vaddq_f32(
-            vaddq_f32(
-                vaddq_f32(vmulq_f32(r10, x), vmulq_f32(r11, y)),
-                vmulq_f32(r12, z),
-            ),
-            ty,
-        );
-        let pz = vaddq_f32(
-            vaddq_f32(
-                vaddq_f32(vmulq_f32(r20, x), vmulq_f32(r21, y)),
-                vmulq_f32(r22, z),
-            ),
-            tz,
-        );
-        let inv_z = vdivq_f32(one, pz);
-        // intr_x · pc = (fx·px + 0·py) + cx·pz and intr_y · pc =
-        // (0·px + fy·py) + cy·pz; the zero products drop out exactly.
-        let u_hat = vmulq_f32(vaddq_f32(vmulq_f32(fx, px), vmulq_f32(cx, pz)), inv_z);
-        let v_hat = vmulq_f32(vaddq_f32(vmulq_f32(fy, py), vmulq_f32(cy, pz)), inv_z);
-        let du = vsubq_f32(u_hat, load(points.u, i));
-        let dv = vsubq_f32(v_hat, load(points.v, i));
-        // du.mul_add(du, dv * dv), fused.
-        let sq = vfmaq_f32(vmulq_f32(dv, dv), du, du);
-        let in_front = vcgtq_f32(pz, zero);
-        let keep = vandq_u32(in_front, vcleq_f32(sq, bound_v));
+    while i + NeonProjection::LANES <= n {
+        // SAFETY: the loop keeps `i + 4 <= n`.
+        let keep = unsafe { projection.keep(points, i) };
         // Each true lane is all ones, so subtracting it increments its counter.
         lane_count = vsubq_u32(lane_count, keep);
         let packed = vmovn_u32(keep);
@@ -383,7 +464,7 @@ fn score_pinhole_neon<const BOUNDED: bool>(
                 .cast::<u32>()
                 .write_unaligned(bytes.to_le())
         };
-        i += 4;
+        i += NeonProjection::LANES;
         if i == next_check {
             count += vaddlvq_u32(lane_count) as usize;
             lane_count = vdupq_n_u32(0);
@@ -399,10 +480,170 @@ fn score_pinhole_neon<const BOUNDED: bool>(
         + score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, i)
 }
 
+/// Inliers among the leading complete lane groups of `points`, counted
+/// without branches or a mask through [`NeonProjection::keep`]; returns
+/// `(count, scalar tail start)`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn count_pinhole_neon(points: &PinholeView<'_>, projection: &NeonProjection) -> (usize, usize) {
+    use std::arch::aarch64::*;
+    let end = points.len() - points.len() % NeonProjection::LANES;
+    // SAFETY: NEON is baseline on aarch64, and the loop keeps
+    // `i + 4 <= end <= points.len()`.
+    let count = unsafe {
+        // A true comparison is all ones, i.e. -1 as an integer.
+        let mut kept = vdupq_n_u32(0);
+        let mut i = 0;
+        while i < end {
+            kept = vsubq_u32(kept, projection.keep(points, i));
+            i += NeonProjection::LANES;
+        }
+        vaddlvq_u32(kept) as usize
+    };
+    (count, end)
+}
+
+/// Pose, intrinsics and inlier bound broadcast to the AVX2 lanes.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct Avx2Projection {
+    /// `r[row][col]`.
+    r: [[std::arch::x86_64::__m256; 3]; 3],
+    t: [std::arch::x86_64::__m256; 3],
+    fx: std::arch::x86_64::__m256,
+    cx: std::arch::x86_64::__m256,
+    fy: std::arch::x86_64::__m256,
+    cy: std::arch::x86_64::__m256,
+    zero: std::arch::x86_64::__m256,
+    one: std::arch::x86_64::__m256,
+    bound: std::arch::x86_64::__m256,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Avx2Projection {
+    /// Correspondences per AVX2 group.
+    const LANES: usize = 8;
+
+    /// Broadcast pose `(r, t)`, intrinsics rows and the inlier `bound`.
+    ///
+    /// # Safety
+    /// The CPU supports AVX2 and FMA.
+    #[inline(always)]
+    unsafe fn new(
+        r: &Mat3AF32,
+        t: &Vec3AF32,
+        intr_x: &Vec3AF32,
+        intr_y: &Vec3AF32,
+        bound: f32,
+    ) -> Self {
+        use std::arch::x86_64::*;
+        let (c0, c1, c2) = (r.x_axis(), r.y_axis(), r.z_axis());
+        let cutoff = if bound > f32::MAX { f32::MAX } else { bound };
+        // SAFETY: the caller guarantees AVX2; broadcasts touch no memory.
+        unsafe {
+            let dup = |s: f32| _mm256_set1_ps(s);
+            Self {
+                r: [
+                    [dup(c0.x), dup(c1.x), dup(c2.x)],
+                    [dup(c0.y), dup(c1.y), dup(c2.y)],
+                    [dup(c0.z), dup(c1.z), dup(c2.z)],
+                ],
+                t: [dup(t.x), dup(t.y), dup(t.z)],
+                fx: dup(intr_x.x),
+                cx: dup(intr_x.z),
+                fy: dup(intr_y.y),
+                cy: dup(intr_y.z),
+                zero: dup(0.0),
+                one: dup(1.0),
+                bound: dup(cutoff),
+            }
+        }
+    }
+
+    /// Inlier lanes (all ones) of correspondences `i..i + 8` of `points`,
+    /// decided as [`is_pinhole_inlier`] decides each: the scalar path's
+    /// `glam` products are SSE2 on x86_64 and add in the order replayed
+    /// here, and its `f32::mul_add` is fused whether or not the build
+    /// enables FMA.
+    ///
+    /// # Safety
+    /// The CPU supports AVX2 and FMA, and `i + 8 <= points.len()`.
+    #[inline(always)]
+    unsafe fn keep(&self, points: &PinholeView<'_>, i: usize) -> std::arch::x86_64::__m256i {
+        use std::arch::x86_64::*;
+        debug_assert!(i + Self::LANES <= points.len());
+        // SAFETY: the caller guarantees AVX2 and FMA and keeps `i + 8`
+        // within every coordinate slice; `loadu` needs no alignment.
+        unsafe {
+            let load = |v: &[f32]| _mm256_loadu_ps(v.as_ptr().add(i));
+            let (x, y, z) = (load(points.x), load(points.y), load(points.z));
+            let [r0, r1, r2] = self.r;
+            // glam's Mat3A × Vec3A: x_axis·x, then + y_axis·y, then + z_axis·z
+            // (separate multiplies and adds), then + t.
+            let px = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(r0[0], x), _mm256_mul_ps(r0[1], y)),
+                    _mm256_mul_ps(r0[2], z),
+                ),
+                self.t[0],
+            );
+            let py = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(r1[0], x), _mm256_mul_ps(r1[1], y)),
+                    _mm256_mul_ps(r1[2], z),
+                ),
+                self.t[1],
+            );
+            let pz = _mm256_add_ps(
+                _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(r2[0], x), _mm256_mul_ps(r2[1], y)),
+                    _mm256_mul_ps(r2[2], z),
+                ),
+                self.t[2],
+            );
+            let inv_z = _mm256_div_ps(self.one, pz);
+            // intr_x · pc = (fx·px + 0·py) + cx·pz and intr_y · pc =
+            // (0·px + fy·py) + cy·pz; the zero products drop out exactly.
+            let u_hat = _mm256_mul_ps(
+                _mm256_add_ps(_mm256_mul_ps(self.fx, px), _mm256_mul_ps(self.cx, pz)),
+                inv_z,
+            );
+            let v_hat = _mm256_mul_ps(
+                _mm256_add_ps(_mm256_mul_ps(self.fy, py), _mm256_mul_ps(self.cy, pz)),
+                inv_z,
+            );
+            let du = _mm256_sub_ps(u_hat, load(points.u));
+            let dv = _mm256_sub_ps(v_hat, load(points.v));
+            // du.mul_add(du, dv * dv), fused.
+            let sq = _mm256_fmadd_ps(du, du, _mm256_mul_ps(dv, dv));
+            // Ordered comparisons reject NaN in either operand; a finite
+            // cutoff also rejects infinity.
+            let in_front = _mm256_cmp_ps::<_CMP_GT_OQ>(pz, self.zero);
+            let within = _mm256_cmp_ps::<_CMP_LE_OQ>(sq, self.bound);
+            _mm256_castps_si256(_mm256_and_ps(in_front, within))
+        }
+    }
+}
+
+/// Sum of eight 32-bit lane counters.
+///
+/// # Safety
+/// The CPU supports AVX2.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn avx2_lane_sum(v: std::arch::x86_64::__m256i) -> usize {
+    use std::arch::x86_64::*;
+    // SAFETY: the caller guarantees AVX2; these intrinsics only use registers.
+    unsafe {
+        let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s));
+        _mm_cvtsi128_si32(s) as u32 as usize
+    }
+}
+
 /// The AVX2 + FMA version of [`score_pinhole_neon`], eight points per
-/// instruction. The scalar path's `glam` products are SSE2 on x86_64 and add
-/// in the order replayed here; its `f32::mul_add` is fused whether or not the
-/// build enables FMA.
+/// instruction (see [`Avx2Projection::keep`]).
 ///
 /// # Safety
 /// The CPU supports AVX2 and FMA.
@@ -420,82 +661,19 @@ unsafe fn score_pinhole_avx2<const BOUNDED: bool>(
     incumbent: usize,
 ) -> usize {
     use std::arch::x86_64::*;
-    const LANES: usize = 8;
+    const LANES: usize = Avx2Projection::LANES;
     let n = points.len();
     let mut next_check = next_checkpoint::<BOUNDED>(0, 0, n, incumbent);
-    let (c0, c1, c2) = (r.x_axis(), r.y_axis(), r.z_axis());
-    let dup = |s: f32| _mm256_set1_ps(s);
-    let (r00, r10, r20) = (dup(c0.x), dup(c0.y), dup(c0.z));
-    let (r01, r11, r21) = (dup(c1.x), dup(c1.y), dup(c1.z));
-    let (r02, r12, r22) = (dup(c2.x), dup(c2.y), dup(c2.z));
-    let (tx, ty, tz) = (dup(t.x), dup(t.y), dup(t.z));
-    let (fx, cx) = (dup(intr_x.x), dup(intr_x.z));
-    let (fy, cy) = (dup(intr_y.y), dup(intr_y.z));
-    let cutoff = if bound > f32::MAX { f32::MAX } else { bound };
-    let (zero, one, bound_v) = (dup(0.0), dup(1.0), dup(cutoff));
+    // SAFETY: the caller guarantees AVX2 and FMA.
+    let projection = unsafe { Avx2Projection::new(r, t, intr_x, intr_y, bound) };
     let byte_one = _mm_set1_epi8(1);
-    // Eight lanes of `v` starting at `i`; callers keep `i + 8 <= n`.
-    let load = |v: &[f32], i: usize| {
-        debug_assert!(i + LANES <= v.len());
-        // SAFETY: every coordinate array holds `n` entries and the loop below
-        // only loads at `i` with `i + 8 <= n`; `loadu` needs no alignment.
-        unsafe { _mm256_loadu_ps(v.as_ptr().add(i)) }
-    };
-    // Sum of eight 32-bit lane counters.
-    let lane_sum = |v: __m256i| {
-        let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
-        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s));
-        _mm_cvtsi128_si32(s) as u32 as usize
-    };
     let mut count = 0;
     let mut lane_count = _mm256_setzero_si256();
     let mut i = 0;
     while i + LANES <= n {
-        let (x, y, z) = (load(points.x, i), load(points.y, i), load(points.z, i));
-        // glam's Mat3A × Vec3A: x_axis·x, then + y_axis·y, then + z_axis·z
-        // (separate multiplies and adds), then + t.
-        let px = _mm256_add_ps(
-            _mm256_add_ps(
-                _mm256_add_ps(_mm256_mul_ps(r00, x), _mm256_mul_ps(r01, y)),
-                _mm256_mul_ps(r02, z),
-            ),
-            tx,
-        );
-        let py = _mm256_add_ps(
-            _mm256_add_ps(
-                _mm256_add_ps(_mm256_mul_ps(r10, x), _mm256_mul_ps(r11, y)),
-                _mm256_mul_ps(r12, z),
-            ),
-            ty,
-        );
-        let pz = _mm256_add_ps(
-            _mm256_add_ps(
-                _mm256_add_ps(_mm256_mul_ps(r20, x), _mm256_mul_ps(r21, y)),
-                _mm256_mul_ps(r22, z),
-            ),
-            tz,
-        );
-        let inv_z = _mm256_div_ps(one, pz);
-        // intr_x · pc = (fx·px + 0·py) + cx·pz and intr_y · pc =
-        // (0·px + fy·py) + cy·pz; the zero products drop out exactly.
-        let u_hat = _mm256_mul_ps(
-            _mm256_add_ps(_mm256_mul_ps(fx, px), _mm256_mul_ps(cx, pz)),
-            inv_z,
-        );
-        let v_hat = _mm256_mul_ps(
-            _mm256_add_ps(_mm256_mul_ps(fy, py), _mm256_mul_ps(cy, pz)),
-            inv_z,
-        );
-        let du = _mm256_sub_ps(u_hat, load(points.u, i));
-        let dv = _mm256_sub_ps(v_hat, load(points.v, i));
-        // du.mul_add(du, dv * dv), fused.
-        let sq = _mm256_fmadd_ps(du, du, _mm256_mul_ps(dv, dv));
-        // Ordered comparisons reject NaN in either operand; a finite cutoff
-        // also rejects infinity.
-        let in_front = _mm256_cmp_ps::<_CMP_GT_OQ>(pz, zero);
-        let within = _mm256_cmp_ps::<_CMP_LE_OQ>(sq, bound_v);
-        let keep = _mm256_castps_si256(_mm256_and_ps(in_front, within));
+        // SAFETY: the caller guarantees AVX2 and FMA; the loop keeps
+        // `i + 8 <= n`.
+        let keep = unsafe { projection.keep(points, i) };
         // Each true lane is all ones, so subtracting it increments its counter.
         lane_count = _mm256_sub_epi32(lane_count, keep);
         // Saturating packs keep 0 and -1, in lane order, as eight bytes.
@@ -509,7 +687,8 @@ unsafe fn score_pinhole_avx2<const BOUNDED: bool>(
         unsafe { _mm_storel_epi64(mask.as_mut_ptr().add(i).cast::<__m128i>(), bytes) };
         i += LANES;
         if i == next_check {
-            count += lane_sum(lane_count);
+            // SAFETY: the caller guarantees AVX2.
+            count += unsafe { avx2_lane_sum(lane_count) };
             lane_count = _mm256_setzero_si256();
             // Even accepting every remaining point cannot beat the raw bound.
             if BOUNDED && count + (n - i) <= incumbent {
@@ -518,9 +697,32 @@ unsafe fn score_pinhole_avx2<const BOUNDED: bool>(
             next_check = next_checkpoint::<BOUNDED>(i, count, n, incumbent);
         }
     }
+    // SAFETY: the caller guarantees AVX2.
     count
-        + lane_sum(lane_count)
+        + unsafe { avx2_lane_sum(lane_count) }
         + score_pinhole_scalar(points, r, t, intr_x, intr_y, bound, mask, i)
+}
+
+/// AVX2 version of [`count_pinhole_neon`]; the token proves AVX2 and FMA.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn count_pinhole_avx2(
+    _: crate::ransac::residuals::Avx2Fma,
+    points: &PinholeView<'_>,
+    projection: &Avx2Projection,
+) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    let end = points.len() - points.len() % Avx2Projection::LANES;
+    let mut count = 0;
+    let mut i = 0;
+    while i < end {
+        // SAFETY: the token proves AVX2 and FMA, and the loop keeps
+        // `i + 8 <= end <= points.len()`.
+        let lanes = unsafe { _mm256_movemask_ps(_mm256_castsi256_ps(projection.keep(points, i))) };
+        count += MASK_POPCOUNT[(lanes & 0xff) as usize] as usize;
+        i += Avx2Projection::LANES;
+    }
+    (count, end)
 }
 
 #[cfg(test)]

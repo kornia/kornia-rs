@@ -5,7 +5,7 @@ use super::ops::{intrinsics_as_vectors, project_sq_error, vec2_is_finite, vec3_i
 use super::refine::refine_pose_lm;
 use super::refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
 use super::reprojection::{
-    f32_bound_at_most, has_simd_kernel, is_pinhole_inlier, score_pinhole, score_pinhole_view,
+    count_pinhole, f32_bound_at_most, has_simd_kernel, is_pinhole_inlier, score_pinhole,
     PinholePoints,
 };
 use super::{solve_pnp, PnPMethod};
@@ -20,6 +20,7 @@ use crate::ransac::engine::{
     Scorer, SprtCosts, SprtHistory, SprtVerifier, StageContext, Termination, TerminationReason,
     Ties, VerifierChoice, Workspace,
 };
+use crate::ransac::residuals::WalkIsa;
 use crate::ransac::sprt::SPRTConfig;
 use crate::ransac::{is_valid_confidence, sample_distinct_indices};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
@@ -1371,36 +1372,35 @@ impl ChunkWalk for PnpProblem<'_> {
         pose.clone()
     }
 
-    /// [`ReprojectionScorer`]'s inlier test on the layout positions: its
-    /// SIMD kernel on a range of the permuted arrays, or
+    /// [`ReprojectionScorer`]'s inlier test on the layout positions, counted:
+    /// its SIMD lane core on a range of the permuted arrays, or
     /// [`Self::squared_error`] point by point.
-    #[inline]
+    #[inline(always)]
     fn chunk_inliers(
         &self,
         layout: &PnpWalkLayout,
         pose: &PnPResult,
+        isa: WalkIsa,
         start: usize,
         end: usize,
-        scratch: &mut [bool],
     ) -> usize {
         match &layout.points {
-            PnpWalkPoints::Pinhole(points) => score_pinhole_view(
+            PnpWalkPoints::Pinhole(points) => count_pinhole(
+                isa,
                 points.range(start, end),
                 &pose.rotation,
                 &pose.translation,
                 &self.intr_x,
                 &self.intr_y,
                 layout.bound,
-                scratch,
             ),
             PnpWalkPoints::PerPoint(perm) => {
                 let mut count = 0;
-                for (is_inlier, &index) in scratch.iter_mut().zip(&perm[start..end]) {
+                for &index in &perm[start..end] {
                     // `squared_error` returns finite errors only.
-                    *is_inlier = self
+                    count += self
                         .squared_error(pose, index)
-                        .is_some_and(|sq| sq <= layout.bound);
-                    count += *is_inlier as usize;
+                        .is_some_and(|sq| sq <= layout.bound) as usize;
                 }
                 count
             }
@@ -3959,17 +3959,68 @@ mod tests {
         }
     }
 
+    /// Checks that `chunk_inliers` counts, on every chunk of the walk layout
+    /// and on every single position, the correspondences `score_full` marks
+    /// there, and that a full `chunk_walk` from `start` counts its support,
+    /// at `problem.threshold_sq`. Returns the largest support.
+    fn assert_pnp_chunks_decide_like_the_scorer(
+        name: &str,
+        problem: &PnpProblem<'_>,
+        models: &[PnPResult],
+        perm: &[usize],
+        start: usize,
+    ) -> usize {
+        use crate::ransac::engine::{chunk_walk, ChunkWalk, WalkOutcome, CHUNK};
+        let n = perm.len();
+        let layout = problem.walk_layout(perm);
+        let mut scorer = ReprojectionScorer::new(problem.threshold_sq);
+        let mut ws = Workspace::new(vec![false; n]);
+        let isa = WalkIsa::detect();
+        let mut strongest = 0;
+        for model in models {
+            let support = scorer.score_full(problem, model, &mut ws).support;
+            strongest = strongest.max(support);
+            let prepared = problem.prepare(model);
+            let marked = |a: usize, b: usize| (a..b).filter(|&p| ws.mask[perm[p]]).count();
+            let mut total = 0;
+            for first in (0..n).step_by(CHUNK) {
+                let end = (first + CHUNK).min(n);
+                let k = problem.chunk_inliers(&layout, &prepared, isa, first, end);
+                assert_eq!(k, marked(first, end), "{name}: chunk {first}..{end}");
+                total += k;
+            }
+            assert_eq!(total, support, "{name}");
+            for p in 0..n {
+                let k = problem.chunk_inliers(&layout, &prepared, isa, p, p + 1);
+                assert_eq!(k, marked(p, p + 1), "{name}: position {p}");
+            }
+            let mut points = 0;
+            let outcome = chunk_walk(problem, &layout, &prepared, start, None, 0, &mut points);
+            assert_eq!(
+                outcome,
+                WalkOutcome::Accepted { inliers: support },
+                "{name}"
+            );
+            assert_eq!(points, n as u64, "{name}");
+        }
+        strongest
+    }
+
     /// For AP3P and EPnP, on 30 candidates of minimal fits each and on every
     /// scoring route (the SIMD arrays, point by point, distorted):
-    /// `chunk_inliers` over every chunk of the walk layout counts
-    /// `score_full`'s support, deciding each correspondence alike, and so does
-    /// a full `chunk_walk` from a random start. 301 correspondences leave a
-    /// scalar tail in the SIMD pass and a short last chunk.
+    /// `chunk_inliers` counts `score_full`'s inliers on every chunk of the
+    /// walk layout and on every single position, and a full `chunk_walk`
+    /// counts its support. The threshold, 4.1, is not an `f32`, so a wrong
+    /// `f32` bound shows; two candidates per route are also checked at each
+    /// correspondence's own squared error and halfway to the `f32` below it.
+    /// 301 correspondences leave a scalar tail in the SIMD pass and a short
+    /// last chunk.
     #[test]
     fn chunk_inliers_match_scorer_support() {
-        use crate::ransac::engine::{chunk_walk, ChunkWalk, VisitOrder, WalkOutcome, CHUNK};
+        use crate::ransac::engine::VisitOrder;
         const N: usize = 301;
-        const THRESH_SQ: f64 = 4.0;
+        const THRESH_SQ: f64 = 4.1;
+        assert_ne!(f64::from(THRESH_SQ as f32), THRESH_SQ);
         let (r_gt, t_gt) = pose_gt();
         let mut lcg = 0xC0DE_u64;
         let mut next = || {
@@ -4035,49 +4086,35 @@ mod tests {
             distorted.pinhole = None;
             distorted.distortion = Some(&distortion);
             for (route, problem) in [
-                ("arrays", &arrays),
-                ("per point", &per_point),
-                ("distorted", &distorted),
+                ("arrays", &mut arrays),
+                ("per point", &mut per_point),
+                ("distorted", &mut distorted),
             ] {
-                let layout = problem.walk_layout(&perm);
-                let mut scorer = ReprojectionScorer::new(THRESH_SQ);
-                let mut ws = Workspace::new(vec![false; N]);
-                let mut scratch = [false; CHUNK];
-                let mut strongest = 0;
-                for model in &models {
-                    let support = scorer.score_full(problem, model, &mut ws).support;
-                    strongest = strongest.max(support);
-                    let prepared = problem.prepare(model);
-                    let mut total = 0;
-                    for first in (0..N).step_by(CHUNK) {
-                        let end = (first + CHUNK).min(N);
-                        total +=
-                            problem.chunk_inliers(&layout, &prepared, first, end, &mut scratch);
-                        for p in first..end {
-                            assert_eq!(
-                                scratch[p - first],
-                                ws.mask[perm[p]],
-                                "{base:?} {route}: position {p}"
+                let name = format!("{base:?} {route}");
+                let start = order.chunk_start();
+                let strongest =
+                    assert_pnp_chunks_decide_like_the_scorer(&name, problem, &models, &perm, start);
+                if route != "distorted" {
+                    assert!(strongest >= N / 4, "{name}: no strong pose");
+                }
+                for model in &models[..2] {
+                    for i in 0..N {
+                        let Some(e) = problem.squared_error(model, i) else {
+                            continue;
+                        };
+                        let below = 0.5 * (f64::from(e) + f64::from(e.next_down()));
+                        for thresh_sq in [f64::from(e), below] {
+                            problem.threshold_sq = thresh_sq;
+                            assert_pnp_chunks_decide_like_the_scorer(
+                                &name,
+                                problem,
+                                std::slice::from_ref(model),
+                                &perm,
+                                start,
                             );
                         }
                     }
-                    assert_eq!(total, support, "{base:?} {route}");
-                    let mut points = 0;
-                    let outcome = chunk_walk(
-                        problem,
-                        &layout,
-                        &prepared,
-                        order.chunk_start(),
-                        None,
-                        0,
-                        &mut scratch,
-                        &mut points,
-                    );
-                    assert_eq!(outcome, WalkOutcome::Accepted { inliers: support });
-                    assert_eq!(points, N as u64);
-                }
-                if route != "distorted" {
-                    assert!(strongest >= N / 4, "{base:?} {route}: no strong pose");
+                    problem.threshold_sq = THRESH_SQ;
                 }
             }
         }

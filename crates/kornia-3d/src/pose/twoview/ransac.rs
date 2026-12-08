@@ -31,7 +31,9 @@ use crate::ransac::engine::{
     Score, Scorer, SprtCosts, StageContext, Termination, UniformDraw, VerifierChoice, Workspace,
 };
 use crate::ransac::is_valid_confidence;
-use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Coeffs, PermutedSoa, Soa};
+use crate::ransac::residuals::{
+    coeffs, sampson, split_xy, transfer, Coeffs, PermutedSoa, Soa, WalkIsa,
+};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::Rng;
 
@@ -710,16 +712,16 @@ impl<const SAMPLE_SIZE: usize> ChunkWalk for FundamentalProblem<'_, SAMPLE_SIZE>
     }
 
     /// [`SampsonScorer`]'s inlier test on the layout positions.
-    #[inline]
+    #[inline(always)]
     fn chunk_inliers(
         &self,
         layout: &PermutedSoa,
         f: &Coeffs,
+        isa: WalkIsa,
         start: usize,
         end: usize,
-        scratch: &mut [bool],
     ) -> usize {
-        sampson::range_inliers(f, layout, start, end, self.thresh_sq, scratch)
+        sampson::range_inliers(isa, f, layout, start, end, self.thresh_sq)
     }
 }
 
@@ -1325,16 +1327,16 @@ impl<Sp: EssentialSpace> ChunkWalk for EssentialProblem<'_, Sp> {
     }
 
     /// [`EssentialSampsonScorer`]'s inlier test on the layout positions.
-    #[inline]
+    #[inline(always)]
     fn chunk_inliers(
         &self,
         layout: &PermutedSoa,
         m: &Coeffs,
+        isa: WalkIsa,
         start: usize,
         end: usize,
-        scratch: &mut [bool],
     ) -> usize {
-        sampson::range_inliers(m, layout, start, end, self.thresh_sq, scratch)
+        sampson::range_inliers(isa, m, layout, start, end, self.thresh_sq)
     }
 }
 
@@ -1718,16 +1720,16 @@ impl ChunkWalk for HomographyProblem<'_> {
     }
 
     /// [`TransferScorer`]'s inlier test on the layout positions.
-    #[inline]
+    #[inline(always)]
     fn chunk_inliers(
         &self,
         layout: &PermutedSoa,
         h: &Coeffs,
+        isa: WalkIsa,
         start: usize,
         end: usize,
-        scratch: &mut [bool],
     ) -> usize {
-        transfer::range_inliers(h, layout, start, end, self.thresh_sq, scratch)
+        transfer::range_inliers(isa, h, layout, start, end, self.thresh_sq)
     }
 }
 

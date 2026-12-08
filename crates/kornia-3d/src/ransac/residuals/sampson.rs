@@ -16,7 +16,7 @@
 
 use kornia_algebra::Vec2F64;
 
-use super::{inclusive_cutoff, Coeffs, PermutedSoa, Soa, DEGENERATE_EPS};
+use super::{inclusive_cutoff, Coeffs, PermutedSoa, Soa, WalkIsa, DEGENERATE_EPS};
 
 /// Correspondences per pruning check of [`support_upper_bound`].
 const BOUND_CHUNK: usize = 32;
@@ -57,10 +57,22 @@ impl ScalarRounding {
     /// The rounding of this CPU's SIMD core.
     #[inline]
     pub(crate) fn detect() -> Self {
-        Self {
-            #[cfg(target_arch = "x86_64")]
-            fused: super::x86_simd(),
-        }
+        Self::of(WalkIsa::detect())
+    }
+
+    /// The rounding of the `isa` SIMD core: fused wherever a SIMD core runs.
+    #[inline(always)]
+    fn of(isa: WalkIsa) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let rounding = Self {
+            fused: matches!(isa, WalkIsa::Avx2Fma(_)),
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let rounding = {
+            let _ = isa;
+            Self {}
+        };
+        rounding
     }
 
     /// [`sampson`] of one correspondence, bit for bit.
@@ -175,29 +187,37 @@ pub(crate) fn score_inclusive(
 }
 
 /// Inliers among entries `start..end` of `pts` (residual `<= thresh_sq`,
-/// finite), with their flags in `mask[..end - start]`.
+/// finite), counted by the `isa` kernels without branches, a mask or a
+/// residual sum.
 ///
 /// The decisions are [`score_inclusive`]'s over the correspondences in input
 /// order: a Sampson residual has the same bits in a SIMD lane, in the scalar
 /// tail and point by point (see the module docs), so where an entry falls in
-/// the range does not matter.
+/// the range does not matter. Inlined, so a walk compiled with the `isa`
+/// features runs the kernels without a call or a CPU check per range.
+#[inline(always)]
 pub(crate) fn range_inliers(
+    isa: WalkIsa,
     f: &Coeffs,
     pts: &PermutedSoa,
     start: usize,
     end: usize,
     thresh_sq: f64,
-    mask: &mut [bool],
 ) -> usize {
-    let (mut count, mut sum) = (0, 0.0);
-    score_range(
-        f,
-        pts.soa().slice(start, end),
-        inclusive_cutoff(thresh_sq),
-        &mut mask[..end - start],
-        &mut count,
-        &mut sum,
-    );
+    let pts = pts.range(start, end);
+    let cutoff = inclusive_cutoff(thresh_sq);
+    let (mut count, tail) = match isa {
+        #[cfg(target_arch = "x86_64")]
+        WalkIsa::Avx2Fma(token) => avx2_count(token, f, &pts.raw(), cutoff),
+        #[cfg(target_arch = "aarch64")]
+        WalkIsa::Neon => neon_count(f, &pts.raw(), cutoff),
+        WalkIsa::Scalar => (0, 0),
+    };
+    let rounding = ScalarRounding::of(isa);
+    for i in tail..pts.len() {
+        let (x1, x2) = pts.pair(i);
+        count += (rounding.sampson(f, x1, x2) <= cutoff) as usize;
+    }
     count
 }
 
@@ -406,6 +426,33 @@ unsafe fn neon_score(
     end
 }
 
+/// Inliers among the leading complete lane groups of `p`, counted without
+/// branches through [`neon_terms`] and [`neon_guarded`]; returns `(count,
+/// scalar tail start)`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn neon_count(f: &Coeffs, p: &super::Raw, cutoff: f64) -> (usize, usize) {
+    use std::arch::aarch64::*;
+    let end = p.len - p.len % super::neon::LANES;
+    // SAFETY: NEON is baseline on aarch64; `p` describes `p.len` live
+    // correspondences and only complete lane groups below `end` are loaded.
+    let count = unsafe {
+        let fv = super::neon::broadcast(f);
+        let cut = vdupq_n_f64(cutoff);
+        // A true comparison is all ones, i.e. -1 as an integer.
+        let mut kept = vdupq_n_u64(0);
+        let mut i = 0;
+        while i < end {
+            let (e_sq, d) = neon_terms(&fv, super::neon::load(p, i));
+            // Ordered, as `residual <= cutoff`: false for NaN.
+            kept = vsubq_u64(kept, vcleq_f64(neon_guarded(e_sq, d), cut));
+            i += super::neon::LANES;
+        }
+        vaddvq_u64(kept) as usize
+    };
+    (count, end)
+}
+
 /// Upper bound over the leading complete lane groups. Returns
 /// `(count so far, scalar tail start)`, or `None` once pruned.
 ///
@@ -530,6 +577,31 @@ unsafe fn avx2_score(
         i += super::avx2::LANES;
     }
     end
+}
+
+/// AVX2 version of [`neon_count`]; the token proves AVX2 and FMA.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn avx2_count(_: super::Avx2Fma, f: &Coeffs, p: &super::Raw, cutoff: f64) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    let end = p.len - p.len % super::avx2::LANES;
+    // SAFETY: the token proves AVX2 and FMA; `p` describes `p.len` live
+    // correspondences and only complete lane groups below `end` are loaded.
+    let count = unsafe {
+        let fv = super::avx2::broadcast(f);
+        let cut = _mm256_set1_pd(cutoff);
+        let mut kept = 0;
+        let mut i = 0;
+        while i < end {
+            let (e_sq, d) = avx2_terms(&fv, super::avx2::load(p, i));
+            // Ordered, as `residual <= cutoff`: false for NaN.
+            let keep = _mm256_cmp_pd::<_CMP_LE_OQ>(avx2_guarded(e_sq, d), cut);
+            kept += super::MASK_POPCOUNT[(_mm256_movemask_pd(keep) & 0xff) as usize] as usize;
+            i += super::avx2::LANES;
+        }
+        kept
+    };
+    (count, end)
 }
 
 /// AVX2 version of [`neon_upper_bound`].

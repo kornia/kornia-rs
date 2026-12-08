@@ -15,7 +15,7 @@
 
 use kornia_algebra::Vec2F64;
 
-use super::{inclusive_cutoff, Coeffs, PermutedSoa, Soa, DEGENERATE_EPS};
+use super::{inclusive_cutoff, Coeffs, PermutedSoa, Soa, WalkIsa, DEGENERATE_EPS};
 
 /// The transfer error of one correspondence: the scalar reference for the
 /// SIMD paths and the only scalar implementation.
@@ -75,74 +75,83 @@ pub(crate) fn score_inclusive(
 /// Entries of the padded lane group in which [`range_inliers`] scores the
 /// last entries of a range: a multiple of every kernel's lane width.
 const PADDED_GROUP: usize = 4;
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(PADDED_GROUP.is_multiple_of(super::avx2::LANES));
+#[cfg(target_arch = "aarch64")]
+const _: () = assert!(PADDED_GROUP.is_multiple_of(super::neon::LANES));
 
 /// Inliers among entries `start..end` of `pts` (residual `<= thresh_sq`,
-/// finite), with their flags in `mask[..end - start]`.
+/// finite), counted by the `isa` kernels without branches, a mask or a
+/// residual sum.
 ///
 /// The decisions are [`score_inclusive`]'s over the correspondences in input
-/// order, bit for bit. That pass scores a correspondence in a SIMD lane,
-/// where the transfer error is fused, unless its input index is in the
-/// scalar tail, where it is not, and the two can round apart at the
-/// threshold. So the range is scored in complete lane groups, its last
-/// entries in one group padded with NaN coordinates (never inliers), and the
-/// entries of [`PermutedSoa`]'s scalar tail are rescored by [`transfer`].
+/// order, bit for bit, under the instance [`WalkIsa::detect`] returns. That
+/// pass scores a correspondence in a SIMD lane, where the transfer error is
+/// fused, unless its input index is in the scalar tail, where it is not, and
+/// the two can round apart at the threshold. So the range is counted in
+/// complete lane groups, its last entries in one group padded with NaN
+/// coordinates (never inliers), and each entry of [`PermutedSoa`]'s scalar
+/// tail in the range trades its lane decision for [`transfer`]'s. Inlined,
+/// so a walk compiled with the `isa` features runs the kernels without a
+/// call or a CPU check per range.
+#[inline(always)]
 pub(crate) fn range_inliers(
+    isa: WalkIsa,
     h: &Coeffs,
     pts: &PermutedSoa,
     start: usize,
     end: usize,
     thresh_sq: f64,
-    mask: &mut [bool],
 ) -> usize {
     let cutoff = inclusive_cutoff(thresh_sq);
-    let soa = pts.soa();
-    let mask = &mut mask[..end - start];
-    let body = (end - start) - (end - start) % pts.lanes;
-    let (mut count, mut sum) = (0, 0.0);
-    score_range(
-        h,
-        soa.slice(start, start + body),
-        cutoff,
-        &mut mask[..body],
-        &mut count,
-        &mut sum,
-    );
-    if start + body < end {
-        let rest = soa.slice(start + body, end);
-        let mut coords = [[f64::NAN; PADDED_GROUP]; 4];
-        for (padded, coord) in coords
-            .iter_mut()
-            .zip([rest.x1_x, rest.x1_y, rest.x2_x, rest.x2_y])
-        {
-            padded[..rest.len()].copy_from_slice(coord);
-        }
-        let [x1_x, x1_y, x2_x, x2_y] = &coords;
-        let mut group = [false; PADDED_GROUP];
-        score_range(
-            h,
-            Soa::new(x1_x, x1_y, x2_x, x2_y),
-            cutoff,
-            &mut group,
-            &mut count,
-            &mut sum,
-        );
-        mask[body..].copy_from_slice(&group[..rest.len()]);
+    let range = pts.range(start, end);
+    let body = range.len() - range.len() % pts.lanes;
+    let mut count = lane_count(isa, h, range.slice(0, body), cutoff);
+    if body < range.len() {
+        count += padded_count(isa, h, range.slice(body, range.len()), cutoff);
     }
     for &p in &pts.scalar_tail {
         if !(start..end).contains(&p) {
             continue;
         }
-        let (x1, x2) = soa.pair(p);
-        let keep = transfer(h, x1, x2) <= cutoff;
-        let slot = &mut mask[p - start];
-        if keep != *slot {
-            *slot = keep;
-            if keep {
-                count += 1;
-            } else {
-                count -= 1;
-            }
-        }
+        let entry = range.slice(p - start, p - start + 1);
+        let (x1, x2) = entry.pair(0);
+        count += (transfer(h, x1, x2) <= cutoff) as usize;
+        count -= padded_count(isa, h, entry, cutoff);
+    }
+    count
+}
+
+/// Inliers of `pts`, fewer than [`PADDED_GROUP`], in one lane group padded
+/// with NaN coordinates.
+#[inline(always)]
+fn padded_count(isa: WalkIsa, h: &Coeffs, pts: Soa<'_>, cutoff: f64) -> usize {
+    debug_assert!(pts.len() < PADDED_GROUP);
+    let mut coords = [[f64::NAN; PADDED_GROUP]; 4];
+    for (padded, coord) in coords
+        .iter_mut()
+        .zip([pts.x1_x, pts.x1_y, pts.x2_x, pts.x2_y])
+    {
+        padded[..coord.len()].copy_from_slice(coord);
+    }
+    let [x1_x, x1_y, x2_x, x2_y] = &coords;
+    lane_count(isa, h, Soa::new(x1_x, x1_y, x2_x, x2_y), cutoff)
+}
+
+/// Inliers of `pts`: complete lane groups in the `isa` kernel, the rest by
+/// [`transfer`].
+#[inline(always)]
+fn lane_count(isa: WalkIsa, h: &Coeffs, pts: Soa<'_>, cutoff: f64) -> usize {
+    let (mut count, tail) = match isa {
+        #[cfg(target_arch = "x86_64")]
+        WalkIsa::Avx2Fma(token) => avx2_count(token, h, &pts.raw(), cutoff),
+        #[cfg(target_arch = "aarch64")]
+        WalkIsa::Neon => neon_count(h, &pts.raw(), cutoff),
+        WalkIsa::Scalar => (0, 0),
+    };
+    for i in tail..pts.len() {
+        let (x1, x2) = pts.pair(i);
+        count += (transfer(h, x1, x2) <= cutoff) as usize;
     }
     count
 }
@@ -357,6 +366,32 @@ unsafe fn neon_score(
     end
 }
 
+/// Inliers among the leading complete lane groups of `p`, counted without
+/// branches through [`neon_transfer`]; returns `(count, scalar tail start)`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn neon_count(h: &Coeffs, p: &super::Raw, cutoff: f64) -> (usize, usize) {
+    use std::arch::aarch64::*;
+    let end = p.len - p.len % super::neon::LANES;
+    // SAFETY: NEON is baseline on aarch64; `p` describes `p.len` live
+    // correspondences and only complete lane groups below `end` are loaded.
+    let count = unsafe {
+        let hv = super::neon::broadcast(h);
+        let cut = vdupq_n_f64(cutoff);
+        // A true comparison is all ones, i.e. -1 as an integer.
+        let mut kept = vdupq_n_u64(0);
+        let mut i = 0;
+        while i < end {
+            let r = neon_transfer::<false>(&hv, super::neon::load(p, i));
+            // Ordered, as `residual <= cutoff`: false for NaN.
+            kept = vsubq_u64(kept, vcleq_f64(r, cut));
+            i += super::neon::LANES;
+        }
+        vaddvq_u64(kept) as usize
+    };
+    (count, end)
+}
+
 // ---------------------------------------------------------------------------
 // AVX2 + FMA (x86_64): 4 lanes.
 // ---------------------------------------------------------------------------
@@ -401,6 +436,31 @@ fn avx2_transfer<const SCALAR_ORDER: bool>(
         _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
     };
     _mm256_blendv_pd(_mm256_set1_pd(f64::INFINITY), dd, ok)
+}
+
+/// AVX2 version of [`neon_count`]; the token proves AVX2 and FMA.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn avx2_count(_: super::Avx2Fma, h: &Coeffs, p: &super::Raw, cutoff: f64) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    let end = p.len - p.len % super::avx2::LANES;
+    // SAFETY: the token proves AVX2 and FMA; `p` describes `p.len` live
+    // correspondences and only complete lane groups below `end` are loaded.
+    let count = unsafe {
+        let hv = super::avx2::broadcast(h);
+        let cut = _mm256_set1_pd(cutoff);
+        let mut kept = 0;
+        let mut i = 0;
+        while i < end {
+            let r = avx2_transfer::<false>(&hv, super::avx2::load(p, i));
+            // Ordered, as `residual <= cutoff`: false for NaN.
+            let keep = _mm256_cmp_pd::<_CMP_LE_OQ>(r, cut);
+            kept += super::MASK_POPCOUNT[(_mm256_movemask_pd(keep) & 0xff) as usize] as usize;
+            i += super::avx2::LANES;
+        }
+        kept
+    };
+    (count, end)
 }
 
 /// AVX2 version of [`neon_collect_near`].
