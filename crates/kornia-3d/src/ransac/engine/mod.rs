@@ -67,6 +67,8 @@ pub(crate) use sprt_cm08::Cm08Params;
 pub(crate) use sprt_design::corrected_stop;
 pub(crate) use sprt_design::SprtHistory;
 pub use sprt_design::SprtTest;
+#[cfg(test)]
+pub(crate) use sprt_walk::print_cost_calibration;
 pub(crate) use sprt_walk::SprtCosts;
 pub use sprt_walk::SprtStats;
 pub(crate) use termination::AdaptiveCap;

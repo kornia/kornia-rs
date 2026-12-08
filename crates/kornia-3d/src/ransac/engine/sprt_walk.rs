@@ -10,8 +10,14 @@ const RESHUFFLE_PERIOD: usize = 16;
 ///
 /// `t_m` is the minimal-fit time per sample in units of one point of the
 /// walk, `m_s` the mean number of candidates per sample, and `walk_ratio` the
-/// walk's time per point over the batch scorer's. The calibrated constants
-/// are x86 (AVX2) numbers.
+/// walk's time per point over the batch scorer's.
+///
+/// The constants are calibrated on this machine (x86-64, AVX2), median of 3
+/// runs of `sprt_cost_calibration`, on 2026-12-08. The walk's per-point cost
+/// includes the scalar residual's CPU-feature dispatch, which the batch SIMD
+/// scorer amortizes, so `walk_ratio` is well above VSAC's 1.05. `m_s` comes
+/// from synthetic data (N = 1000, 40 % inliers); a check against real data
+/// is pending.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SprtCosts {
     /// Fit time per sample, in point verifications.
@@ -23,18 +29,24 @@ pub(crate) struct SprtCosts {
 }
 
 impl SprtCosts {
-    /// Seven-point fundamental matrix.
-    pub const F7: Self = Self::new(200.0, 2.38, 1.05);
-    /// Eight-point fundamental matrix.
-    pub const F8: Self = Self::new(200.0, 1.0, 1.05);
-    /// Five-point essential matrix.
-    pub const E5: Self = Self::new(1000.0, 4.0, 1.05);
-    /// Four-point homography.
-    pub const H4: Self = Self::new(200.0, 1.0, 1.05);
-    /// Minimal P3P (up to four poses).
-    pub const AP3P: Self = Self::new(800.0, 1.38, 1.05);
-    /// EPnP.
-    pub const EPNP: Self = Self::new(800.0, 1.0, 1.05);
+    /// Seven-point fundamental matrix: fit 377.8 ns, walk 3.817 ns/point,
+    /// batch 1.093 ns/point, 0.229 candidates per sample.
+    pub const F7: Self = Self::new(99.0, 0.23, 3.49);
+    /// Eight-point fundamental matrix: fit 857.3 ns, walk 3.512 ns/point,
+    /// batch 0.933 ns/point, 1.000 candidates per sample.
+    pub const F8: Self = Self::new(244.1, 1.0, 3.76);
+    /// Five-point essential matrix: fit 3874.9 ns, walk 3.560 ns/point,
+    /// batch 0.962 ns/point, 4.284 candidates per sample.
+    pub const E5: Self = Self::new(1088.5, 4.28, 3.70);
+    /// Four-point homography: fit 54.4 ns, walk 2.820 ns/point, batch
+    /// 0.953 ns/point, 1.000 candidates per sample.
+    pub const H4: Self = Self::new(19.3, 1.0, 2.96);
+    /// Minimal P3P (up to four poses): fit 227.0 ns, walk 4.182 ns/point,
+    /// batch 0.414 ns/point, 1.287 candidates per sample.
+    pub const AP3P: Self = Self::new(54.3, 1.29, 10.10);
+    /// EPnP: fit 5134.4 ns, walk 4.067 ns/point, batch 0.418 ns/point, 0.706
+    /// candidates per sample.
+    pub const EPNP: Self = Self::new(1262.5, 0.71, 9.73);
 
     const fn new(t_m: f64, m_s: f64, walk_ratio: f64) -> Self {
         Self {
@@ -185,4 +197,107 @@ pub(crate) fn walk<P: PointResidual>(
     }
     ws.residuals_complete = true;
     WalkOutcome::Accepted { inliers }
+}
+
+/// Time the pieces of the SPRT cost model on `problem` and print
+/// `problem fit_ns_per_sample walk_ns_per_point batch_ns_per_point m_s`.
+///
+/// Fits 5000 random samples, then walks and batch-scores 2000 of their
+/// candidates in full (`steps = None`, `best_support = 0`).
+#[cfg(test)]
+pub(crate) fn print_cost_calibration<P, Sc>(
+    name: &str,
+    problem: &mut P,
+    scorer: &mut Sc,
+    thresh_sq: f64,
+) where
+    P: PointResidual,
+    Sc: super::Scorer<P>,
+{
+    use rand::{rngs::StdRng, SeedableRng};
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const SAMPLES: usize = 5000;
+    const CANDIDATES: usize = 2000;
+    let n = problem.num_observations();
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut samples: Vec<Vec<usize>> = Vec::with_capacity(SAMPLES);
+    while samples.len() < SAMPLES {
+        let mut sample = vec![0; problem.sample_size()];
+        crate::ransac::sample_distinct_indices(&mut rng, n, &mut sample);
+        if problem.check_sample(&sample) {
+            samples.push(sample);
+        }
+    }
+    let fit_all = |problem: &mut P, samples: &[Vec<usize>]| -> usize {
+        let mut kept = 0;
+        for sample in samples {
+            problem.fit_minimal(sample);
+            kept += problem
+                .candidates()
+                .iter()
+                .filter(|model| problem.check_model(sample, model))
+                .count();
+        }
+        kept
+    };
+    black_box(fit_all(problem, &samples[..500]));
+    let start = Instant::now();
+    let kept = black_box(fit_all(problem, &samples));
+    let fit_ns = start.elapsed().as_nanos() as f64 / SAMPLES as f64;
+    let m_s = kept as f64 / SAMPLES as f64;
+
+    let mut models = Vec::with_capacity(CANDIDATES);
+    'collect: for sample in &samples {
+        problem.fit_minimal(sample);
+        for model in problem.candidates() {
+            if problem.check_model(sample, model) {
+                models.push(model.clone());
+                if models.len() == CANDIDATES {
+                    break 'collect;
+                }
+            }
+        }
+    }
+    let order = VisitOrder::new(n, 0);
+    let mut ws = Workspace::new(vec![false; n]);
+    ws.residuals = vec![0.0; n];
+    let mut points = 0u64;
+    let mut walk_all = |problem: &P, ws: &mut Workspace, models: &[P::Model]| {
+        let mut inliers = 0usize;
+        for model in models {
+            if let WalkOutcome::Accepted { inliers: i } = walk(
+                problem,
+                model,
+                &order,
+                0,
+                thresh_sq,
+                None,
+                0,
+                ws,
+                &mut points,
+            ) {
+                inliers += i;
+            }
+        }
+        inliers
+    };
+    black_box(walk_all(problem, &mut ws, &models[..200]));
+    let start = Instant::now();
+    black_box(walk_all(problem, &mut ws, &models));
+    let walk_ns = start.elapsed().as_nanos() as f64 / (models.len() * n) as f64;
+
+    let mut batch_all = |problem: &P, ws: &mut Workspace, models: &[P::Model]| {
+        let mut support = 0usize;
+        for model in models {
+            support += scorer.score_full(problem, model, ws).support;
+        }
+        support
+    };
+    black_box(batch_all(problem, &mut ws, &models[..200]));
+    let start = Instant::now();
+    black_box(batch_all(problem, &mut ws, &models));
+    let batch_ns = start.elapsed().as_nanos() as f64 / (models.len() * n) as f64;
+    println!("{name} {fit_ns:.1} {walk_ns:.3} {batch_ns:.3} {m_s:.3}");
 }

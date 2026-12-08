@@ -3811,4 +3811,46 @@ mod tests {
         assert_ne!(expected, stop_over(n, n));
         Ok(())
     }
+
+    /// Times the SPRT cost constants of AP3P and EPnP on 1000 correspondences,
+    /// 40 % inliers. Run with `--ignored --nocapture` in release mode.
+    #[test]
+    #[ignore]
+    fn sprt_cost_calibration() {
+        use crate::ransac::engine::print_cost_calibration;
+        let (r_gt, t_gt) = pose_gt();
+        let mut lcg = 0x9E37_79B9_u64;
+        let mut next = || {
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (lcg >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let world: Vec<Vec3AF32> = (0..1000)
+            .map(|_| Vec3AF32::new(next() - 0.5, next() - 0.5, 0.3 * next() - 0.15))
+            .collect();
+        let mut image = project_exact(&world, &r_gt, &t_gt);
+        for (i, uv) in image.iter_mut().enumerate() {
+            if i % 10 < 6 {
+                *uv = Vec2F32::new(1280.0 * next(), 960.0 * next());
+            } else {
+                *uv += Vec2F32::new(3.6 * (next() - 0.5), 3.6 * (next() - 0.5));
+            }
+        }
+        let k = k_default();
+        let thresh_sq = 16.0;
+        for (name, base) in [
+            ("AP3P", PnPMethod::AP3PDefault),
+            ("EPnP", PnPMethod::EPnPDefault),
+        ] {
+            let mut problem = pnp_problem(&world, &image, &k, &base);
+            problem.threshold_sq = thresh_sq;
+            print_cost_calibration(
+                name,
+                &mut problem,
+                &mut ReprojectionScorer::new(thresh_sq),
+                thresh_sq,
+            );
+        }
+    }
 }

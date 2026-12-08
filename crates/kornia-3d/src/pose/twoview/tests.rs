@@ -3028,3 +3028,35 @@ fn draft_unset_matches_main() -> Result<(), TwoViewError> {
     }
     Ok(())
 }
+
+/// Times the SPRT cost constants of F7, F8, E5 and H4 on 1000 matches, 40 %
+/// inliers. Run with `--ignored --nocapture` in release mode.
+#[test]
+#[ignore]
+fn sprt_cost_calibration() -> Result<(), TwoViewError> {
+    use crate::ransac::engine::print_cost_calibration;
+    const N: usize = 1000;
+    let (x1, x2) = two_view_with_outliers(N * 2 / 5, N * 3 / 5, 0.3, 41);
+    let (.., k) = synthetic_two_view(0, 0.0, 0);
+    let (h1, h2) = homography_with_outliers(N * 2 / 5, N * 3 / 5, 0.5, 42);
+    let (threshold, h_threshold) = (1.0, 2.0);
+    let mut f7 = FundamentalProblem::<7>::new(&x1, &x2, threshold);
+    print_cost_calibration("F7", &mut f7, &mut SampsonScorer, threshold * threshold);
+    let mut f8 = FundamentalProblem::<8>::new(&x1, &x2, threshold);
+    print_cost_calibration("F8", &mut f8, &mut SampsonScorer, threshold * threshold);
+    let mut e5 = EssentialProblem::new_pixel(&x1, &x2, &k, &k, threshold)?;
+    print_cost_calibration(
+        "E5",
+        &mut e5,
+        &mut EssentialSampsonScorer,
+        threshold * threshold,
+    );
+    let mut h4 = HomographyProblem::new(&h1, &h2, h_threshold);
+    print_cost_calibration(
+        "H4",
+        &mut h4,
+        &mut TransferScorer,
+        h_threshold * h_threshold,
+    );
+    Ok(())
+}
