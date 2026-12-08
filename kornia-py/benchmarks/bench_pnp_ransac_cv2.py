@@ -5,28 +5,31 @@ pose. The first `round(total * ratio)` are inliers, at 10/20/30/50 % inlier
 ratios; the rest are random outliers. Each solver call records:
 
 - whether it returned a pose (a kornia "no model recovered" error and an
-  OpenCV `ok=False` both count as a failure);
+  OpenCV `ok=False` both count as no pose);
 - the inlier count it reports, its recall (true inliers it reports / true
   inliers) and its precision (true inliers it reports / inliers it reports);
 - the rotation error in degrees and the translation error in metres;
-- the wall-clock time in milliseconds, failed calls included.
+- the wall-clock time in milliseconds, calls without a pose included.
 
 Each call is timed once, after one untimed warm-up call on the same inputs.
-The summary averages time, inlier count and recall over all attempts (a
-failure counts as 0 inliers and 0 recall), and precision and pose errors over
-the successful ones; `OK` gives the successes out of the attempts.
+The summary averages time, inlier count and recall over all attempts (a call
+without a pose counts as 0 inliers and 0 recall), and precision and pose errors
+over the calls that returned one. `Pose` gives the calls that returned a pose
+out of the attempts; a returned pose can still be wrong, which `R_err` shows.
 
 kornia arms: `lo_every` 0, 1, 2 and 3 (`k_ap3p`, `k_ap3p_lo1`, ...). All of
 them keep the default `refit=True`, so every arm runs LO-RANSAC on each new
-best minimal pose and a final polish. `lo_every > 0` also refits the best pose
+best minimal pose from draw 25 on, and a final polish. `lo_every > 0` also refits the best pose
 after every `lo_every` minimal poses that replace it; 0 disables only that.
 
 Run from `kornia-py/`, with `kornia_rs`, `numpy` and `opencv-python` installed:
     python benchmarks/bench_pnp_ransac_cv2.py
+The JSON goes to the system temp directory unless `--out` says otherwise.
 """
 
 import argparse
 import json
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from functools import partial
@@ -157,7 +160,7 @@ class Result:
     r_error_deg: float
     t_error: float
     time_ms: float
-    success: bool
+    pose_returned: bool
 
 
 # The binding raises ValueError both for invalid input and for a fit that
@@ -236,7 +239,7 @@ def evaluate(name, call, to_mask, R_gt, t_gt, n_inliers, n_outliers):
             precision=float("nan"),
             r_error_deg=float("nan"),
             t_error=float("nan"),
-            success=False,
+            pose_returned=False,
         )
     R, t, inliers = out
     found, recall, precision = inlier_stats(to_mask(inliers, total), n_inliers)
@@ -248,13 +251,20 @@ def evaluate(name, call, to_mask, R_gt, t_gt, n_inliers, n_outliers):
         precision=precision,
         r_error_deg=r_err,
         t_error=t_err,
-        success=True,
+        pose_returned=True,
     )
 
 
 def method_name(method, lo_every):
     """Row label of a kornia arm: `k_<solver>`, plus `_lo<k>` for `lo_every=k > 0`."""
-    base = "ap3p" if method == PnPSolverMethod.AP3P else "epnp"
+    if method == PnPSolverMethod.AP3P:
+        base = "ap3p"
+    elif method == PnPSolverMethod.EPnP:
+        base = "epnp"
+    elif method == PnPSolverMethod.P3P:
+        base = "p3p"
+    else:
+        raise ValueError(f"no label for solver {method}")
     return f"k_{base}" + (f"_lo{lo_every}" if lo_every > 0 else "")
 
 
@@ -289,7 +299,7 @@ def main():
     parser.add_argument(
         "--out",
         type=Path,
-        default=Path("bench_pnp_ransac_results.json"),
+        default=Path(tempfile.gettempdir()) / "bench_pnp_ransac_results.json",
     )
     args = parser.parse_args()
 
@@ -331,7 +341,8 @@ def main():
                 results.append(asdict(result))
 
     # Aggregate by (method, inlier_ratio). Time, inlier count and recall run
-    # over all attempts; precision and pose errors over the successful ones.
+    # over all attempts; precision and pose errors over the calls that
+    # returned a pose.
     agg = {}
     for r in results:
         key = (r["method"], round(r["inlier_ratio"], 2))
@@ -339,20 +350,20 @@ def main():
 
     table = []
     for (method, ratio), runs in sorted(agg.items()):
-        succ = [r for r in runs if r["success"]]
+        posed = [r for r in runs if r["pose_returned"]]
         inliers_mean, _ = mean_std([r["inliers_found"] for r in runs])
         recall_mean, _ = mean_std([r["recall"] for r in runs])
-        precision_mean, _ = mean_std([r["precision"] for r in succ])
-        r_err_mean, r_err_std = mean_std([r["r_error_deg"] for r in succ])
-        t_err_mean, t_err_std = mean_std([r["t_error"] for r in succ])
+        precision_mean, _ = mean_std([r["precision"] for r in posed])
+        r_err_mean, r_err_std = mean_std([r["r_error_deg"] for r in posed])
+        t_err_mean, t_err_std = mean_std([r["t_error"] for r in posed])
         time_mean, time_std = mean_std([r["time_ms"] for r in runs])
         table.append({
             "method": method,
             "inlier_ratio": ratio,
             "total": runs[0]["total"],
             "n_runs": len(runs),
-            "n_success": len(succ),
-            "success_rate": len(succ) / len(runs),
+            "n_pose": len(posed),
+            "pose_rate": len(posed) / len(runs),
             "inliers_mean": inliers_mean,
             "recall_mean": recall_mean,
             "precision_mean": precision_mean,
@@ -366,7 +377,7 @@ def main():
 
     # One block per inlier ratio, solver variants stacked within the block.
     header = (
-        f"{'Solver':<16} {'Inl%':>5} {'OK':>5} {'Inliers/Tot':>13} "
+        f"{'Solver':<16} {'Inl%':>5} {'Pose':>5} {'Inliers/Tot':>13} "
         f"{'Recall':>7} {'Prec':>7} {'R_err°':>9} {'t_err':>9} {'ms':>9}"
     )
     sep = "─" * len(header)
@@ -400,9 +411,9 @@ def main():
         print(f"  inlier ratio = {ratio*100:.0f}%  (total = {rows[0]['total']})")
         print(header)
         for row in rows:
-            ok = f"{row['n_success']}/{row['n_runs']}"
+            posed = f"{row['n_pose']}/{row['n_runs']}"
             print(
-                f"{row['method']:<16} {row['inlier_ratio']*100:>4.0f}% {ok:>5} "
+                f"{row['method']:<16} {row['inlier_ratio']*100:>4.0f}% {posed:>5} "
                 f"{row['inliers_mean']:>7.1f}/{row['total']:<5} "
                 f"{row['recall_mean']:>7.3f} {row['precision_mean']:>7.3f} "
                 f"{row['r_error_deg_mean']:>9.3f} {row['t_error_mean']:>9.4f} "

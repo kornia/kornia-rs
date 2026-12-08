@@ -131,7 +131,8 @@ without it).
 
 Observations:
 
-- **Deterministic**: two identical champion runs produce byte-identical PLY.
+- **Deterministic**: two identical champion runs produce byte-identical PLY
+  (measured with the sequential test on).
 - **`--cuda` == CPU output**: byte-identical PLY, measured with the sequential
   test on (the CPU row's 1174 points at 2.081 px). It cuts extraction 2.6 s →
   0.6 s; totals are decode-dominated, so they move with the machine, not the
