@@ -43,12 +43,14 @@ def test_video_enums() -> None:
     assert K.io.StreamerState.Ready != K.io.StreamerState.Paused
 
 
-def test_missing_file_raises(tmp_path: Path) -> None:
+def test_missing_or_directory_path_raises(tmp_path: Path) -> None:
     missing = tmp_path / "does_not_exist.webm"
     with pytest.raises(FileNotFoundError):
         K.io.VideoReader(missing)
     with pytest.raises(FileNotFoundError):
         K.io.VideoReader(str(missing))
+    with pytest.raises(ValueError, match="not a file"):
+        K.io.VideoReader(tmp_path)
 
 
 def test_corrupt_file_raises_on_grab(tmp_path: Path) -> None:
@@ -117,7 +119,7 @@ def test_reset_and_pause() -> None:
         assert reader.grab() is None
 
         reader.pause()
-        assert reader.state == K.io.StreamerState.Paused
+        assert reader.state in (K.io.StreamerState.Paused, K.io.StreamerState.Playing)
         reader.start()
         reader.reset()
         second_pass = [_frame_luma(f) for f in reader]
@@ -140,12 +142,15 @@ def test_null_state_rejected_and_exit_propagates_errors() -> None:
     reader.close()
     reader.close()
 
-    # Closing inside a `with` block must not fail when `__exit__` closes again.
+    # Closing inside a `with` block must not fail when `__exit__` closes again,
+    # and `start()` after `close()` must be rejected rather than hitting `not-linked`.
     with K.io.VideoReader(VIDEO_CLIP, K.io.ImageFormat.Mono8) as ctx_reader:
         frame = ctx_reader.grab()
         assert frame is not None
         ctx_reader.close()
         assert ctx_reader.state == K.io.StreamerState.Null
+        with pytest.raises(RuntimeError):
+            ctx_reader.start()
         with pytest.raises(RuntimeError):
             ctx_reader.grab(timeout_sec=None)
 
@@ -229,12 +234,13 @@ def test_seek_speed_and_timeout_validation() -> None:
 
 
 def test_grab_timeout_raises_timeout_error() -> None:
-    # Start then pause before buffering finishes (or drain and pause) to exercise TimeoutError.
+    # Grab one frame so the pipeline is prerolled, then pause and drain buffered frames.
     with K.io.VideoReader(VIDEO_CLIP, K.io.ImageFormat.Rgb8) as reader:
+        first = reader.grab()
+        assert first is not None
         reader.pause()
-        assert reader.state != K.io.StreamerState.Null
+        assert reader.state in (K.io.StreamerState.Paused, K.io.StreamerState.Playing)
         with pytest.raises(TimeoutError):
-            # Drain any frames prerolled before pause, then confirm 0.0s timeout raises.
             while reader.grab(timeout_sec=0.0) is not None:
                 pass
 

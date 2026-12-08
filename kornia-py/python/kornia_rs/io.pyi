@@ -9,13 +9,13 @@ from typing import Any, Optional, Union
 from .image import Image
 
 class ImageFormat:
-    """Pixel format for frames decoded by :class:`VideoReader`."""
+    """Pixel format for frames decoded by :class:`VideoReader` (available when built with ``--features gstreamer``)."""
 
     Rgb8: ImageFormat
     Mono8: ImageFormat
 
 class StreamerState:
-    """GStreamer pipeline state of a :class:`VideoReader`."""
+    """GStreamer pipeline state of a :class:`VideoReader` (available when built with ``--features gstreamer``)."""
 
     Null: StreamerState
     Ready: StreamerState
@@ -59,7 +59,9 @@ class VideoReader:
     def state(self) -> StreamerState: ...
     def grab(self, timeout_sec: Optional[float] = 5.0) -> Optional[Image]: ...
     def __iter__(self) -> VideoReader: ...
-    def __next__(self) -> Image: ...
+    def __next__(self) -> Image:
+        """Yield next decoded frame (raises ``TimeoutError`` after 5.0s)."""
+        ...
     def __enter__(self) -> VideoReader: ...
     def __exit__(
         self,

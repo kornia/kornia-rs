@@ -81,11 +81,12 @@ struct VideoReaderState {
     reader: VideoReader,
     format: PyImageFormat,
     caps_negotiated: bool,
+    closed: bool,
 }
 
 impl VideoReaderState {
     fn require_started(&self) -> PyResult<()> {
-        if matches!(self.reader.get_state(), StreamerState::Null) {
+        if self.closed || matches!(self.reader.get_state(), StreamerState::Null) {
             return Err(PyRuntimeError::new_err(
                 "VideoReader is not started or has been closed",
             ));
@@ -177,6 +178,12 @@ impl PyVideoReader {
                     path.display()
                 )));
             }
+            if !path.is_file() {
+                return Err(PyValueError::new_err(format!(
+                    "Path is not a file: {}",
+                    path.display()
+                )));
+            }
             VideoReader::new(&path, format.into()).map_err(to_pyerr)
         })?;
         Ok(Self {
@@ -184,14 +191,23 @@ impl PyVideoReader {
                 reader,
                 format,
                 caps_negotiated: false,
+                closed: false,
             }),
         })
     }
 
     /// Start the underlying GStreamer decoding pipeline.
+    ///
+    /// Raises:
+    ///     RuntimeError: If the reader has already been closed (use `reset()` to replay).
     fn start(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| {
             let mut guard = self.lock_state()?;
+            if guard.closed {
+                return Err(PyRuntimeError::new_err(
+                    "VideoReader has been closed; create a new VideoReader or use reset() to replay",
+                ));
+            }
             guard.reader.start().map_err(to_pyerr)
         })
     }
@@ -211,15 +227,18 @@ impl PyVideoReader {
     /// Stop and close the decoding pipeline, releasing GStreamer resources.
     ///
     /// Idempotent: calling `close()` on an unstarted or already-closed reader is a no-op.
+    /// Once closed, the reader cannot be restarted with `start()`.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| {
             let mut guard = self.lock_state()?;
-            if matches!(guard.reader.get_state(), StreamerState::Null) {
+            if guard.closed || matches!(guard.reader.get_state(), StreamerState::Null) {
                 guard.caps_negotiated = false;
+                guard.closed = true;
                 return Ok(());
             }
             guard.reader.close().map_err(to_pyerr)?;
             guard.caps_negotiated = false;
+            guard.closed = true;
             Ok(())
         })
     }
@@ -414,17 +433,20 @@ impl PyVideoReader {
             py.detach(|| std::thread::sleep(PENDING_POLL_INTERVAL));
         };
 
-        py.detach(|| match outcome {
-            GrabOutcome::Rgb(img) => image_to_py_api(img).map(Some),
-            GrabOutcome::Mono(img) => image_to_py_api(img).map(Some),
-            GrabOutcome::Eos => Ok(None),
-        })
+        let frame = match outcome {
+            GrabOutcome::Rgb(img) => py.detach(|| image_to_py_api(img))?,
+            GrabOutcome::Mono(img) => py.detach(|| image_to_py_api(img))?,
+            GrabOutcome::Eos => return Ok(None),
+        };
+        Ok(Some(frame))
     }
 
+    /// Return the frame iterator (`5.0`s per-frame timeout; use `grab(timeout_sec=...)` for slow streams).
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 
+    /// Return the next decoded frame, or raise `StopIteration` at EOS (`TimeoutError` after `5.0`s).
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyImageApi>> {
         self.grab(py, Some(DEFAULT_GRAB_TIMEOUT_SECS))
     }
