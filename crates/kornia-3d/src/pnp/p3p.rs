@@ -151,7 +151,8 @@ impl PnPSolver for P3P {
 /// * [`PnPError::MismatchedArrayLengths`] - The slices differ in length.
 /// * [`PnPError::InsufficientCorrespondences`] - They do not hold exactly three points.
 /// * [`PnPError::InvalidInput`] - A coordinate is not finite, or the world
-///   points are collinear or coincident.
+///   points are coincident, collinear or nearly so: the triangle's largest
+///   angle has a squared sine of at most `1e-12`.
 ///
 /// # Example
 ///
@@ -292,7 +293,7 @@ fn p3p_from_bearings(
     let spread = normal.dot(normal) > COLLINEAR_SIN2_TOL * a01 * a02;
     if !spread {
         return Err(PnPError::InvalidInput(
-            "P3P: the world points are collinear or coincident".to_string(),
+            "P3P: the world points are coincident, collinear or nearly collinear".to_string(),
         ));
     }
     let world_frame = Triangle {
@@ -578,12 +579,14 @@ fn push_pose(
     let v2 = d[0] * x[0] - d[2] * x[2];
     let r = orthonormal_frame(v1, v1.cross(v2)) * world.frame_t;
     let t = (d[0] * x[0] + d[1] * x[1] + d[2] * x[2]) * (1.0 / 3.0) - r * world.centroid;
-    if !(r.is_finite() && t.x.is_finite() && t.y.is_finite() && t.z.is_finite()) {
+    // Checked after the f32 cast, which overflows a translation past f32::MAX.
+    let translation = Vec3AF32::new(t.x as f32, t.y as f32, t.z as f32);
+    if !(r.is_finite() && vec3_is_finite(translation)) {
         return;
     }
     out.push(PnPResult {
         rotation: Mat3AF32::from_cols_array(&r.to_cols_array().map(|v| v as f32)),
-        translation: Vec3AF32::new(t.x as f32, t.y as f32, t.z as f32),
+        translation,
         rvec: Vec3AF32::ZERO,
         reproj_rmse: None,
         num_iterations: None,
@@ -1019,6 +1022,20 @@ mod tests {
                 "reference pose t = {t:?} missing"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn translations_beyond_f32_are_dropped() -> Result<(), PnPError> {
+        // A well-shaped camera-side triangle (depths ~1e30) whose world frame
+        // is offset by 1e39: the f64 translation is finite, its f32 cast is not.
+        let camera = [[0.2, -0.1, 4.0], [1.1, 0.4, 5.0], [-0.6, 0.9, 6.0]]
+            .map(|p: [f64; 3]| Vec3F64::new(p[0], p[1], p[2]) * 1e30);
+        let world = camera.map(|p| p + Vec3F64::new(1e39, 0.0, 0.0));
+        let mut out = Vec::new();
+        p3p_from_bearings(camera.map(|p| p.normalize()), world, &mut out)?;
+        assert!(out.iter().all(|pose| vec3_is_finite(pose.translation)));
+        assert!(out.is_empty());
         Ok(())
     }
 
