@@ -2527,7 +2527,7 @@ mod tests {
     }
 
     /// 1-column image must not panic in the 3x3 binomial H-pass (guards src[C+c] OOB).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn test_gaussian_blur_3x3_binomial_1col() -> Result<(), ImageError> {
         // rows=5, cols=1: stride==C==1, the "right neighbor" access src[C+c] would OOB.
@@ -2548,13 +2548,15 @@ mod tests {
             },
             0u8,
         )?;
+        // Sigma 0.85 is the binomial's own kernel, so this reaches it.
+        assert_eq!(blur_u8_path(3, 3, 0.85, 0.85), BlurU8Path::Binomial3);
         // Must not panic.
-        gaussian_blur_u8(&src, &mut dst, (3, 3), (1.0, 1.0))?;
+        gaussian_blur_u8(&src, &mut dst, (3, 3), (0.85, 0.85))?;
         Ok(())
     }
 
     /// 1-row image must not panic in the 3x3 binomial V-pass.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn test_gaussian_blur_3x3_binomial_1row() -> Result<(), ImageError> {
         let rows = 1usize;
@@ -2574,8 +2576,10 @@ mod tests {
             },
             0u8,
         )?;
+        // Sigma 0.85 is the binomial's own kernel, so this reaches it.
+        assert_eq!(blur_u8_path(3, 3, 0.85, 0.85), BlurU8Path::Binomial3);
         // Must not panic.
-        gaussian_blur_u8(&src, &mut dst, (3, 3), (1.0, 1.0))?;
+        gaussian_blur_u8(&src, &mut dst, (3, 3), (0.85, 0.85))?;
         Ok(())
     }
 
