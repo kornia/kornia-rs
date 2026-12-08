@@ -30,8 +30,9 @@ pub(crate) struct SprtCosts {
 
 impl SprtCosts {
     /// Seven-point fundamental matrix: fit 377.8 ns, walk 3.817 ns/point,
-    /// batch 1.093 ns/point, 0.229 candidates per sample.
-    pub const F7: Self = Self::new(99.0, 0.23, 3.49);
+    /// batch 1.093 ns/point; `m_s` 1.29 is the real-data median, smoke stage
+    /// 2026-12-08 (synthetic scenes gave 0.229 candidates per sample).
+    pub const F7: Self = Self::new(99.0, 1.29, 3.49);
     /// Eight-point fundamental matrix: fit 857.3 ns, walk 3.512 ns/point,
     /// batch 0.933 ns/point, 1.000 candidates per sample.
     pub const F8: Self = Self::new(244.1, 1.0, 3.76);
@@ -42,8 +43,9 @@ impl SprtCosts {
     /// 0.953 ns/point, 1.000 candidates per sample.
     pub const H4: Self = Self::new(19.3, 1.0, 2.96);
     /// Minimal P3P (up to four poses): fit 227.0 ns, walk 4.182 ns/point,
-    /// batch 0.414 ns/point, 1.287 candidates per sample.
-    pub const AP3P: Self = Self::new(54.3, 1.29, 10.10);
+    /// batch 0.414 ns/point; `m_s` 1.95 is the real-data median, smoke stage
+    /// 2026-12-08 (synthetic scenes gave 1.287 candidates per sample).
+    pub const AP3P: Self = Self::new(54.3, 1.95, 10.10);
     /// EPnP: fit 5134.4 ns, walk 4.067 ns/point, batch 0.418 ns/point, 0.706
     /// candidates per sample.
     pub const EPNP: Self = Self::new(1262.5, 0.71, 9.73);
