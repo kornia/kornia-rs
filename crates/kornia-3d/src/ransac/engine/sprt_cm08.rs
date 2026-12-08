@@ -86,12 +86,13 @@ impl ChumMatasVerifier {
         self.stats
     }
 
-    /// The running `delta` estimate, or the prior before any rejection.
+    /// The running `delta` estimate, or the prior before any rejection,
+    /// floored at [`MIN_DELTA`] so it compares equal to the designed `delta`.
     fn delta_hat(&self) -> f64 {
         if self.rejected == 0 {
             self.params.delta0
         } else {
-            self.fraction_sum / self.rejected as f64
+            (self.fraction_sum / self.rejected as f64).max(MIN_DELTA)
         }
     }
 
@@ -306,12 +307,25 @@ mod tests {
             assert!(!verify(&mut v, &problem, &cx(draw, 0), &mut ws, &mut rng));
         }
         let tests = history(&v);
-        let last = tests.last().unwrap();
-        assert!(last.delta > 0.0 && last.delta < 0.04, "δ̂ = {}", last.delta);
+        let delta_hat = v.delta_hat();
+        assert!(delta_hat > 0.0 && delta_hat < 0.04, "δ̂ = {delta_hat}");
         assert!(tests
             .windows(2)
             .any(|w| w[1].epsilon == w[0].epsilon && w[1].delta != 0.05));
         assert_eq!(v.stats().sprt_rejections, 200);
+    }
+
+    #[test]
+    fn all_outlier_rejections_do_not_grow_the_history() {
+        let n = 200;
+        let problem = Fixed(vec![10.0; n]);
+        let mut v = verifier(Cm08Params::EPIPOLAR, n);
+        let mut ws = workspace(n);
+        let mut rng = StdRng::seed_from_u64(5);
+        for draw in 1..=200 {
+            assert!(!verify(&mut v, &problem, &cx(draw, 0), &mut ws, &mut rng));
+        }
+        assert!(history(&v).len() <= 3, "{} tests", history(&v).len());
     }
 
     #[test]
