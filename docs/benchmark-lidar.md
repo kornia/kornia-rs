@@ -27,8 +27,9 @@ and scorers: [`scripts/lidar`](../scripts/lidar).
 | References | open_karto 1.2.3 (`-O2`); KISS-ICP 1.3.0 C++ core (CMake `Release`, its bundled Eigen, Sophus, tsl-robin-map and TBB) |
 | Scoring | 2D: Kümmerle et al. 2009 relations; 3D: `kiss_icp.metrics` 1.3.0 |
 
-CPU only. The box was shared: other work kept the 1-minute load average
-between 1.3 and 4.6 during the runs. Runs on the two sides are interleaved,
+CPU only. The box was shared. The 1-minute load average stayed between
+1.3 and 4.6 during the runs, with the peaks right after KISS-ICP's 6-thread
+runs. Runs on the two sides are interleaved,
 so both see the same background, and the tables report the best cycle
 with the range over cycles.
 
@@ -99,7 +100,7 @@ Ours is lower on every log and both metrics but fr079 translation, a tie
 The other translation gaps, and fr079's rotation gap, are within one to two
 standard errors.
 
-Ours is 1.55x (mit-killian) to 2.66x (intel) faster per matched scan on
+Ours is 1.54x (mit-killian) to 2.66x (intel) faster per matched scan on
 all five logs; on every log the slowest of our 5 runs beats Karto's fastest.
 
 Matching the skipped scans gives most of the rotation gain: at 0.2 m, aces
@@ -143,12 +144,12 @@ hash-table order, KISS-ICP's in its own.
   cores (rayon), KISS-ICP on all cores, ours on 1 thread, KISS-ICP on 1
   thread (its thread limit, passed to TBB, set to 1).
 * Ours on 1 thread is the example built without rayon
-  (`--no-default-features`). With rayon on and `RAYON_NUM_THREADS=1` it is
-  within about 5 % of that, since the example runs its loop on a rayon
-  worker (#1662).
+  (`--no-default-features`). With rayon on and `RAYON_NUM_THREADS=1` it was
+  within about 5 % of that when measured in #1697, which runs the example's
+  loop on a rayon worker (#1662).
 * Time is the per-scan total of the four stages (deskew, voxelize, align,
-  map update), timed the same way on both sides. It excludes reading the
-  scan from disk.
+  map update); the totals cover the same work on both sides. It excludes
+  reading the scan from disk.
 * Reported: the min over the 3 cycles of the median, with the range over
   cycles in brackets. Accuracy is deterministic: all runs of a side gave the
   same scores. Ours gave byte-identical poses on all cores and on 1 thread;
@@ -159,7 +160,7 @@ hash-table order, KISS-ICP's in its own.
 | | KITTI drift % | rotation drift deg/m | ATE m | ms per scan, all cores | ms per scan, 1 thread |
 |---|---:|---:|---:|---:|---:|
 | kornia-rs | 0.7493 | 0.00377 | **0.412** | **8.41** [8.41-10.24] | **17.39** [17.39-17.70] |
-| KISS-ICP 1.3.0 | **0.7487** | **0.00372** | 0.436 | 35.36 [35.36-35.65] | 107.8 [107.8-112.4] |
+| KISS-ICP 1.3.0 | **0.7487** | **0.00372** | 0.436 | 35.36 [35.36-35.65] | 107.80 [107.80-112.38] |
 
 Accuracy is a near tie:
 * the KITTI drift is equal to three significant figures;
@@ -167,14 +168,20 @@ Accuracy is a near tie:
 * our ATE is 5.6% lower.
 
 Ours is 4.2x faster on all cores and 6.2x faster on one thread. It is
-2.0x faster on one thread than KISS-ICP is on six. Our first all-core run
-was the sitting's first, on a cold file cache, hence its wide bracket.
+2.0x faster on one thread than KISS-ICP is on six. Our first all-core run,
+the sitting's first, was slower (10.24 ms, every stage slower); the cause
+was not isolated.
 
 Stage medians, all cores, ms, ours / KISS-ICP, from each side's best cycle:
 
-| deskew | voxelize | align | map update |
-|---:|---:|---:|---:|
-| 3.44 / 3.90 | 0.19 / 6.93 | 3.22 / 21.89 | 1.48 / 2.41 |
+| deskew + downsample | align | map update |
+|---:|---:|---:|
+| 3.63 / 10.83 | 3.22 / 21.89 | 1.48 / 2.41 |
+
+Deskew and downsampling share a column: ours fuses deskew with the
+half-voxel downsample (#1682), so its deskew timer covers both and its
+voxelize timer (0.19 ms) only the 1.5-voxel pass; KISS-ICP's deskew is
+3.90 ms and its two downsampling passes 6.93 ms.
 
 ### Limits
 
