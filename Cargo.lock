@@ -8516,6 +8516,7 @@ version = "0.2.0"
 dependencies = [
  "circular-buffer",
  "criterion 0.8.2",
+ "exr",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",

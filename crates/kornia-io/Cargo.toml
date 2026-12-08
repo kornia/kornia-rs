@@ -33,6 +33,7 @@ required-features = ["gstreamer"]
 [dependencies]
 # for video capture from gstreamer sources
 circular-buffer = { workspace = true, optional = true }
+exr = { version = "1.74", default-features = false }
 gstreamer = { workspace = true, optional = true }
 gstreamer-app = { workspace = true, optional = true }
 gstreamer-video = { workspace = true, optional = true }
