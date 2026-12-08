@@ -22,7 +22,13 @@ const THRESHOLD_MAX_ITERS: usize = 50;
 /// and Bernoulli(`epsilon`): the expected log-likelihood-ratio gain per point
 /// when testing a bad model.
 pub(crate) fn bernoulli_kl(epsilon: f64, delta: f64) -> f64 {
-    (1.0 - delta) * ((1.0 - delta) / (1.0 - epsilon)).ln() + delta * (delta / epsilon).ln()
+    // The limit of `delta ln(delta / epsilon)` at `delta = 0` is 0 (not NaN).
+    let outlier_term = if delta == 0.0 {
+        0.0
+    } else {
+        delta * (delta / epsilon).ln()
+    };
+    (1.0 - delta) * ((1.0 - delta) / (1.0 - epsilon)).ln() + outlier_term
 }
 
 /// Optimal SPRT threshold `A*` for a model-fit cost `t_m` (in units of one
@@ -90,11 +96,11 @@ pub(crate) fn rejection_exponent(
 }
 
 /// Probability `alpha = A^-h` that a good model is rejected by a test with
-/// threshold `a`: 0 for `a = +inf`, 1 when `h` is `None`.
+/// threshold `a`: 0 for `a = +inf` (it never rejects), else 1 when `h` is `None`.
 pub(crate) fn false_rejection(a: f64, h: Option<f64>) -> f64 {
     match h {
+        _ if a.is_infinite() => 0.0,
         None => 1.0,
-        Some(_) if a.is_infinite() => 0.0,
         Some(h) => a.powf(-h),
     }
 }
@@ -191,7 +197,12 @@ pub(crate) fn corrected_stop(
     if denom == f64::NEG_INFINITY {
         return Some(last.start_draw.saturating_add(1));
     }
-    let k = ((log_eta0 - log_eta_prev) / denom).ceil().max(1.0);
+    let k = ((log_eta0 - log_eta_prev) / denom).ceil();
+    if k.is_nan() {
+        // Fail closed: a NaN input must not look like an immediate stop.
+        return Some(usize::MAX);
+    }
+    let k = k.max(1.0);
     Some(last.start_draw.saturating_add(k as usize))
 }
 
@@ -209,6 +220,10 @@ mod tests {
         // H defaults: eps0 0.1, delta0 0.01, t_M 200, m_S 1 → A* 18.166, 40.65 checks.
         assert!((optimal_threshold(200.0, 1.0, 0.1, 0.01) - 18.166).abs() < 1e-3);
         assert_eq!(optimal_threshold(200.0, 1.0, 0.05, 0.05), f64::INFINITY);
+        // delta = 0: C = ln(1/0.8); fixed point computed independently (python).
+        let a0 = optimal_threshold(200.0, 2.38, 0.2, 0.0);
+        assert!(a0.is_finite() && a0 > 1.0);
+        assert!((a0 - 22.881905).abs() < 1e-6);
     }
 
     #[test]
@@ -223,6 +238,7 @@ mod tests {
         assert_eq!(rejection_exponent(0.1, 0.2, 0.05), None); // positive drift
         assert_eq!(false_rejection(a, None), 1.0);
         assert_eq!(false_rejection(f64::INFINITY, Some(1.0)), 0.0);
+        assert_eq!(false_rejection(f64::INFINITY, None), 0.0);
     }
 
     #[test]
@@ -276,5 +292,22 @@ mod tests {
             Some(usize::MAX)
         );
         assert_eq!(corrected_stop(&SprtHistory::new(), -1.0, 0.5, -3.0), None);
+        // NaN fails closed.
+        assert_eq!(
+            corrected_stop(&h, 7.0 * 0.5f64.ln(), 0.5, f64::NAN),
+            Some(usize::MAX)
+        );
+        // A = inf never rejects: standard RANSAC stop (382 at eps 0.5, m 7, eta0 0.05).
+        let mut inf = SprtHistory::new();
+        inf.push(SprtTest {
+            epsilon: 0.05,
+            delta: 0.05,
+            a: f64::INFINITY,
+            start_draw: 0,
+        });
+        assert_eq!(
+            corrected_stop(&inf, 7.0 * 0.5f64.ln(), 0.5, 0.05f64.ln()),
+            Some(382)
+        );
     }
 }
