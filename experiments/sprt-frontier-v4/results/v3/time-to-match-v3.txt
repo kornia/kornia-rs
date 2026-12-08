@@ -1,0 +1,66 @@
+#### runtime_equal_time: t_arm / t_none to reach none's seed-mean mAA at none's budget b
+f
+  b100   none 0.4031 @ 0.265 ms  cm08:1.17  asprt:1.14  wald:1.18  cm08-std:1.04  asprt-corr:0.96  asprt-timed:0.96
+  b1000  none 0.4369 @ 0.596 ms  cm08:1.38  asprt:1.18  wald:1.72  cm08-std:0.79  asprt-corr:0.73  asprt-timed:0.67
+e
+  b100   none 0.6581 @ 0.552 ms  cm08:1.22  asprt:1.37  wald:1.83  cm08-std:1.03  asprt-corr:1.15  asprt-timed:1.15
+  b1000  none 0.6817 @ 0.886 ms  cm08:1.24  asprt:1.31  wald:1.27  cm08-std:1.12  asprt-corr:1.11  asprt-timed:1.11
+evd
+  b100   none 0.2917 @ 0.069 ms  cm08:1.13  asprt:1.52  wald:3.71  cm08-std:2.53  asprt-corr:2.40  asprt-timed:3.04
+  b1000  none 0.3583 @ 0.234 ms  cm08:0.81  asprt:1.03  wald:1.28  cm08-std:0.94  asprt-corr:0.80  asprt-timed:1.10
+hpseq
+  b100   none 0.8476 @ 0.244 ms  cm08:1.44  asprt:1.84  wald:1.43  cm08-std:1.44  asprt-corr:1.92  asprt-timed:1.83
+  b1000  none 0.8913 @ 0.320 ms  cm08:1.23  asprt:1.53  wald:1.36  cm08-std:1.19  asprt-corr:1.61  asprt-timed:1.65
+pnp-ap3p-lmo
+  b100   none 0.1788 @ 0.129 ms  cm08:1.66  asprt:2.06  wald:2.30  cm08-std:2.50  asprt-corr:n/r  asprt-timed:2.42
+  b1000  none 0.1818 @ 0.183 ms  cm08:1.59  asprt:n/r  wald:1.72  cm08-std:n/r  asprt-corr:n/r  asprt-timed:n/r
+pnp-ap3p-tless
+  b100   none 0.3518 @ 0.346 ms  cm08:1.16  asprt:1.96  wald:4.24  cm08-std:1.41  asprt-corr:2.58  asprt-timed:2.46
+  b1000  none 0.3778 @ 0.967 ms  cm08:1.34  asprt:1.52  wald:n/r  cm08-std:1.41  asprt-corr:1.79  asprt-timed:1.82
+pnp-ap3p-ycbv
+  b100   none 0.4880 @ 0.259 ms  cm08:1.66  asprt:2.28  wald:n/r  cm08-std:1.61  asprt-corr:2.28  asprt-timed:2.22
+  b1000  none 0.4939 @ 0.328 ms  cm08:n/r  asprt:n/r  wald:n/r  cm08-std:n/r  asprt-corr:2.25  asprt-timed:n/r
+pnp-epnp-lmo
+  b100   none 0.1788 @ 0.566 ms  cm08:1.04  asprt:1.05  wald:n/r  cm08-std:1.21  asprt-corr:1.23  asprt-timed:1.24
+  b1000  none 0.1784 @ 0.650 ms  cm08:0.84  asprt:0.85  wald:n/r  cm08-std:1.01  asprt-corr:1.02  asprt-timed:1.03
+pnp-epnp-tless
+  b100   none 0.3368 @ 0.734 ms  cm08:1.21  asprt:1.27  wald:2.25  cm08-std:1.26  asprt-corr:1.38  asprt-timed:1.40
+  b1000  none 0.3672 @ 3.818 ms  cm08:1.15  asprt:1.16  wald:1.05  cm08-std:1.12  asprt-corr:1.14  asprt-timed:1.13
+pnp-epnp-ycbv
+  b100   none 0.4950 @ 0.631 ms  cm08:1.24  asprt:1.36  wald:1.24  cm08-std:1.05  asprt-corr:1.19  asprt-timed:1.19
+  b1000  none 0.5005 @ 0.636 ms  cm08:1.42  asprt:1.53  wald:n/r  cm08-std:1.25  asprt-corr:1.40  asprt-timed:1.40
+
+#### low_equal_time: t_arm / t_none to reach none's seed-mean mAA at none's budget b
+f
+  b100   none 0.2929 @ 0.370 ms  cm08:1.10  asprt:1.18  wald:1.20  cm08-std:1.10
+  b1000  none 0.3698 @ 1.083 ms  cm08:1.39  asprt:1.14  wald:2.43  cm08-std:1.39
+  b10000 none 0.4029 @ 4.875 ms  cm08:n/r  asprt:0.98  wald:n/r  cm08-std:n/r
+e
+  b100   none 0.5461 @ 0.826 ms  cm08:1.27  asprt:1.25  wald:2.76  cm08-std:1.27
+  b1000  none 0.6570 @ 4.992 ms  cm08:1.22  asprt:1.08  wald:3.53  cm08-std:1.23
+  b10000 none 0.7056 @ 14.978 ms  cm08:n/r  asprt:1.02  wald:n/r  cm08-std:n/r
+pnp-ap3p-lmo
+  b100   none 0.0312 @ 0.093 ms  cm08:<=1.60  asprt:<=1.52  wald:3.10  cm08-std:<=1.55
+  b1000  none 0.0323 @ 0.294 ms  cm08:n/r  asprt:n/r  wald:1.87  cm08-std:n/r
+  b10000 none 0.0323 @ 0.326 ms  cm08:n/r  asprt:n/r  wald:1.68  cm08-std:n/r
+pnp-ap3p-tless
+  b100   none 0.0560 @ 0.290 ms  cm08:1.02  asprt:2.11  wald:n/r  cm08-std:1.03
+  b1000  none 0.0920 @ 1.489 ms  cm08:1.40  asprt:1.95  wald:n/r  cm08-std:1.41
+  b10000 none 0.1029 @ 10.797 ms  cm08:0.56  asprt:n/r  wald:n/r  cm08-std:0.55
+pnp-ap3p-ycbv
+  b100   none 0.1023 @ 0.243 ms  cm08:<=1.34  asprt:<=1.75  wald:4.99  cm08-std:<=1.36
+  b1000  none 0.1076 @ 0.780 ms  cm08:n/r  asprt:n/r  wald:n/r  cm08-std:n/r
+  b10000 none 0.1083 @ 0.879 ms  cm08:n/r  asprt:n/r  wald:n/r  cm08-std:n/r
+pnp-epnp-lmo
+  b100   none 0.0355 @ 0.624 ms  cm08:<=1.08  asprt:<=1.06  wald:n/r  cm08-std:<=1.08
+  b1000  none 0.0344 @ 2.317 ms  cm08:<=0.29  asprt:<=0.29  wald:n/r  cm08-std:<=0.29
+  b10000 none 0.0344 @ 2.321 ms  cm08:<=0.29  asprt:<=0.29  wald:n/r  cm08-std:<=0.29
+pnp-epnp-tless
+  b100   none 0.0541 @ 0.737 ms  cm08:1.25  asprt:<=1.23  wald:7.03  cm08-std:1.26
+  b1000  none 0.0933 @ 5.880 ms  cm08:1.35  asprt:1.07  wald:n/r  cm08-std:1.36
+  b10000 none 0.1049 @ 55.905 ms  cm08:1.03  asprt:1.02  wald:n/r  cm08-std:1.03
+pnp-epnp-ycbv
+  b100   none 0.1000 @ 0.725 ms  cm08:<=1.18  asprt:<=1.16  wald:n/r  cm08-std:<=1.12
+  b1000  none 0.1030 @ 4.146 ms  cm08:1.14  asprt:1.09  wald:n/r  cm08-std:1.09
+  b10000 none 0.1015 @ 4.074 ms  cm08:0.49  asprt:0.48  wald:n/r  cm08-std:0.47
+

@@ -1,0 +1,157 @@
+=== none-r2 () 19:09:41
+exit 0
+=== wald-r2 (verifier=wald) 19:09:43
+exit 0
+=== cm08-r2 (verifier=cm08,sprt_term=corrected) 19:09:44
+exit 0
+=== cm08-std-r2 (verifier=cm08) 19:09:46
+exit 0
+=== asprt-r2 (verifier=asprt) 19:09:48
+exit 0
+=== asprt-corr-r2 (verifier=asprt,sprt_term=corrected) 19:09:49
+exit 0
+=== wald-fast-r2 (verifier=wald-fast) 19:09:51
+exit 0
+=== wald (verifier=wald) 19:09:52
+exit 0
+=== cm08 (verifier=cm08,sprt_term=corrected) 19:09:54
+exit 0
+=== cm08-std (verifier=cm08) 19:09:56
+exit 0
+=== asprt (verifier=asprt) 19:09:57
+exit 0
+=== asprt-corr (verifier=asprt,sprt_term=corrected) 19:09:59
+exit 0
+=== wald-fast (verifier=wald-fast) 19:10:00
+exit 0
+##### DETERMINISM
+--- wald
+kind   identical/total   labels=['wald', 'wald-r2']
+h          50/50      
+f8         50/50      
+f7         50/50      
+e          50/50      
+ap3p      150/150     
+epnp      150/150     
+rc=0
+--- cm08
+kind   identical/total   labels=['cm08', 'cm08-r2']
+h          50/50      
+f8         50/50      
+f7         50/50      
+e          50/50      
+ap3p      150/150     
+epnp      150/150     
+rc=0
+--- cm08-std
+kind   identical/total   labels=['cm08-std', 'cm08-std-r2']
+h          50/50      
+f8         50/50      
+f7         50/50      
+e          50/50      
+ap3p      150/150     
+epnp      150/150     
+rc=0
+--- asprt
+kind   identical/total   labels=['asprt', 'asprt-r2']
+h          50/50      
+f8         50/50      
+f7         50/50      
+e          50/50      
+ap3p      150/150     
+epnp      150/150     
+rc=0
+--- asprt-corr
+kind   identical/total   labels=['asprt-corr', 'asprt-corr-r2']
+h          50/50      
+f8         50/50      
+f7         50/50      
+e          50/50      
+ap3p      150/150     
+epnp      150/150     
+rc=0
+--- wald-fast
+kind   identical/total   labels=['wald-fast', 'wald-fast-r2']
+h          50/50      
+f8         50/50      
+f7         50/50      
+e          50/50      
+ap3p      150/150     
+epnp      150/150     
+rc=0
+--- none (via none vs none-r2)
+kind   identical/total   labels=['none', 'none-r2']
+h          50/50      
+f8         50/50      
+f7         50/50      
+e          50/50      
+ap3p      150/150     
+epnp      150/150     
+rc=0
+##### VS NONE (first runs)
+--- wald vs none
+kind   identical/total   labels=['none', 'wald']
+h          29/50      
+f8          2/50      
+f7          4/50      
+e           9/50      
+ap3p       14/150     
+epnp       11/150     
+DIFF ('h', 'hpseq0') {'none': '92b9bb3784db5d85', 'wald': '7c028372785db1b0'} {'none': ['35e49a945815be68', 'f421ed8bb41db86a'], 'wald': ['2d318ce5b11f9a60', 'f421ed8bb41db86a']}
+DIFF ('h', 'hpseq3') {'none': '06fba08dead6716c', 'wald': '369412f5ddde605a'} {'none': ['9591c09f88453377', '8dc448261a8d65fe'], 'wald': ['892b9cb58a220cea', '8dc448261a8d65fe']}
+DIFF ('h', 'hpseq5') {'none': 'c326ce782d628fa9', 'wald': '8e0409478251fbea'} {'none': ['873f6294d3f8fcbd', '63ba48f0a1d68395'], 'wald': ['f1702e2eecabfd4b', '63ba48f0a1d68395']}
+--- cm08 vs none
+kind   identical/total   labels=['none', 'cm08']
+h          47/50      
+f8         50/50      
+f7         50/50      
+e          50/50      
+ap3p      149/150     
+epnp      150/150     
+DIFF ('h', 'hpseq25') {'none': '0f6eb13d45f50ce7', 'cm08': '8fea40c5e6c774f9'} {'none': ['33a3bec6366954e3', '153ac6c1b8ed0a32'], 'cm08': ['2fade3dd79873c66', '4a52317b257deb2e']}
+DIFF ('h', 'hpseq26') {'none': '5bab43dfe4904cd4', 'cm08': 'b88a389198681db3'} {'none': ['2420a43f32ba623a', 'efbc6ad7e1a480b4'], 'cm08': ['42b44923f0f693ac', 'f9b2439ed42d9677']}
+DIFF ('h', 'hpseq34') {'none': 'ea83203db657e465', 'cm08': '925ef4743a9e9d8c'} {'none': ['75a1dd2ca226fc54', 'c90717818de9d7cb'], 'cm08': ['683e662353b82fc8', '383c6e998e0afc11']}
+--- cm08-std vs none
+kind   identical/total   labels=['none', 'cm08-std']
+h          47/50      
+f8         50/50      
+f7         50/50      
+e          50/50      
+ap3p      149/150     
+epnp      150/150     
+DIFF ('h', 'hpseq25') {'none': '0f6eb13d45f50ce7', 'cm08-std': '8fea40c5e6c774f9'} {'none': ['33a3bec6366954e3', '153ac6c1b8ed0a32'], 'cm08-std': ['2fade3dd79873c66', '4a52317b257deb2e']}
+DIFF ('h', 'hpseq26') {'none': '5bab43dfe4904cd4', 'cm08-std': 'b88a389198681db3'} {'none': ['2420a43f32ba623a', 'efbc6ad7e1a480b4'], 'cm08-std': ['42b44923f0f693ac', 'f9b2439ed42d9677']}
+DIFF ('h', 'hpseq34') {'none': 'ea83203db657e465', 'cm08-std': '925ef4743a9e9d8c'} {'none': ['75a1dd2ca226fc54', 'c90717818de9d7cb'], 'cm08-std': ['683e662353b82fc8', '383c6e998e0afc11']}
+--- asprt vs none
+kind   identical/total   labels=['none', 'asprt']
+h          48/50      
+f8         49/50      
+f7         49/50      
+e          50/50      
+ap3p      148/150     
+epnp      150/150     
+DIFF ('h', 'hpseq25') {'none': '0f6eb13d45f50ce7', 'asprt': '4762fa39898bee68'} {'none': ['33a3bec6366954e3', '153ac6c1b8ed0a32'], 'asprt': ['93ac81ba51572e04', 'd53a0c3d87f3d1fa']}
+DIFF ('h', 'hpseq34') {'none': 'ea83203db657e465', 'asprt': '5e1c722f9e71a7b2'} {'none': ['75a1dd2ca226fc54', 'c90717818de9d7cb'], 'asprt': ['83a87e44adad3d20', 'e1806606bf0635b5']}
+DIFF ('f8', 'stpeters8') {'none': '51b521de0ae52a0c', 'asprt': '7f66a17d3cc3c6e0'} {'none': ['7109ffe72028fc9b', '01db127645800c2b'], 'asprt': ['f9a400f1f00be3b6', '996c92c91a745ad2']}
+--- asprt-corr vs none
+kind   identical/total   labels=['none', 'asprt-corr']
+h          48/50      
+f8         49/50      
+f7         49/50      
+e          50/50      
+ap3p      148/150     
+epnp      150/150     
+DIFF ('h', 'hpseq25') {'none': '0f6eb13d45f50ce7', 'asprt-corr': '4762fa39898bee68'} {'none': ['33a3bec6366954e3', '153ac6c1b8ed0a32'], 'asprt-corr': ['93ac81ba51572e04', 'd53a0c3d87f3d1fa']}
+DIFF ('h', 'hpseq34') {'none': 'ea83203db657e465', 'asprt-corr': '5e1c722f9e71a7b2'} {'none': ['75a1dd2ca226fc54', 'c90717818de9d7cb'], 'asprt-corr': ['83a87e44adad3d20', 'e1806606bf0635b5']}
+DIFF ('f8', 'stpeters8') {'none': '51b521de0ae52a0c', 'asprt-corr': '7f66a17d3cc3c6e0'} {'none': ['7109ffe72028fc9b', '01db127645800c2b'], 'asprt-corr': ['f9a400f1f00be3b6', '996c92c91a745ad2']}
+--- wald-fast vs none
+kind   identical/total   labels=['none', 'wald-fast']
+h          46/50      
+f8         49/50      
+f7         50/50      
+e          50/50      
+ap3p      135/150     
+epnp      145/150     
+DIFF ('h', 'hpseq19') {'none': '652107530617b0f3', 'wald-fast': '925ef4743a9e9d8c'} {'none': ['183ca424663eef0f', 'a2d7b2c53ff3dc01'], 'wald-fast': ['683e662353b82fc8', '383c6e998e0afc11']}
+DIFF ('h', 'hpseq25') {'none': '0f6eb13d45f50ce7', 'wald-fast': '925ef4743a9e9d8c'} {'none': ['33a3bec6366954e3', '153ac6c1b8ed0a32'], 'wald-fast': ['683e662353b82fc8', '383c6e998e0afc11']}
+DIFF ('h', 'hpseq26') {'none': '5bab43dfe4904cd4', 'wald-fast': '925ef4743a9e9d8c'} {'none': ['2420a43f32ba623a', 'efbc6ad7e1a480b4'], 'wald-fast': ['683e662353b82fc8', '383c6e998e0afc11']}

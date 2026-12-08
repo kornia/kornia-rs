@@ -1,0 +1,13 @@
+=== main () 19:09:37
+exit 0
+=== none () 19:09:39
+exit 0
+##### COMPAT
+kind   identical/total   labels=['main', 'none']
+h          50/50      
+f8         50/50      
+f7         50/50      
+e          50/50      
+ap3p      150/150     
+epnp      150/150     
+compat rc=0

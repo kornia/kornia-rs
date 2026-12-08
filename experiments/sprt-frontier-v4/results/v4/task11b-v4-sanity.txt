@@ -1,0 +1,465 @@
+results dir /home/ducha/experiment-runs/kornia-rs-sprt-20261208/frontier/res; consts v4; so_sha {'runtime': ['5d4df99cdef1e0b3'], 'fixed': ['5d4df99cdef1e0b3'], 'preset': ['5d4df99cdef1e0b3'], 'low': ['5d4df99cdef1e0b3'], 'noise': ['5d4df99cdef1e0b3']}
+8-worker / 1-worker time factor (noise stage): median 1.484, range 1.263..1.546, cells hpseq|b100 1.425, hpseq|b1000 1.543, pnp-ap3p-lmo|b100 1.546, pnp-ap3p-lmo|b1000 1.263
+#### (a) none seed 0 (this run) vs guided-sampling cp1 U (seed 0, base b7cdedf8)
+config (th, snn) identical: True
+panel                b     n  mAA none    mAA U    d mAA  ms none    ms U  ratio same model
+f                  100   600    0.4172   0.3927  +0.0245    0.251   0.206   1.22      0.248
+f                 1000   600    0.4468   0.4365  +0.0103    0.555   0.526   1.06      0.325
+e                  100   600    0.6652   0.6495  +0.0157    0.535   0.492   1.09      0.263
+e                 1000   600    0.6870   0.6770  +0.0100    0.839   0.759   1.11      0.275
+evd                100     8    0.2750   0.2750  +0.0000    0.065   0.073   0.89      1.000
+evd               1000     8    0.4125   0.4125  +0.0000    0.170   0.208   0.82      1.000
+hpseq              100   145    0.8510   0.8510  +0.0000    0.214   0.179   1.19      1.000
+hpseq             1000   145    0.8993   0.8993  +0.0000    0.259   0.207   1.25      1.000
+pnp-ap3p-lmo       100   296    0.1743   0.1720  +0.0024    0.160   0.089   1.80      0.848
+pnp-ap3p-lmo      1000   296    0.1804   0.1811  -0.0007    0.184   0.132   1.40      0.878
+pnp-ap3p-tless     100   865    0.3480   0.3447  +0.0032    0.411   0.247   1.66      0.902
+pnp-ap3p-tless    1000   865    0.3691   0.3696  -0.0005    0.954   0.707   1.35      0.932
+pnp-ap3p-ycbv      100   824    0.4870   0.4880  -0.0010    0.281   0.220   1.28      0.836
+pnp-ap3p-ycbv     1000   824    0.4933   0.4930  +0.0004    0.361   0.278   1.30      0.852
+pnp-epnp-lmo       100   296    0.1774   0.1780  -0.0007    0.574   0.527   1.09      0.777
+pnp-epnp-lmo      1000   296    0.1787   0.1801  -0.0014    0.649   0.616   1.05      0.797
+pnp-epnp-tless     100   865    0.3351   0.3358  -0.0007    0.732   0.609   1.20      0.881
+pnp-epnp-tless    1000   865    0.3677   0.3675  +0.0002    3.734   3.445   1.08      0.924
+pnp-epnp-ycbv      100   824    0.5004   0.4989  +0.0015    0.629   0.589   1.07      0.794
+pnp-epnp-ycbv     1000   824    0.5010   0.5004  +0.0006    0.645   0.595   1.08      0.808
+
+mean / median N per panel: {'f': (207, 142), 'e': (207, 142), 'evd': (537, 434), 'hpseq': (1557, 1556), 'pnp-ap3p-lmo': (335, 313), 'pnp-ap3p-tless': (1583, 1378), 'pnp-ap3p-ycbv': (1158, 1217), 'pnp-epnp-lmo': (335, 313), 'pnp-epnp-tless': (1583, 1378), 'pnp-epnp-ycbv': (1158, 1217)}
+
+#### (c) points per verified model vs N (runtime stage; 'active' = asprt warm-up done and gate on at the end, cm08 >= 1 SPRT rejection)
+panel|arm                      N  pts/mdl     /N   b1000     /N  active act pts/mdl     /N batch-N/mdl
+f|cm08                       207     55.2  0.267    58.1  0.281    0.89        56.3  0.272        0.23
+f|cm08-std                   207     55.4  0.268    58.2  0.281    0.88        56.4  0.273        0.23
+f|asprt                      207     52.4  0.253    52.9  0.256    0.83        52.7  0.254        0.22
+f|wald-fast                  207     60.2  0.291    65.2  0.315    1.00        60.2  0.291        0.25
+e|cm08                       207     37.1  0.179    37.6  0.182    0.93        41.0  0.198        0.15
+e|cm08-std                   207     37.2  0.180    37.9  0.183    0.93        41.2  0.199        0.15
+e|asprt                      207     43.0  0.208    43.1  0.208    0.90        43.6  0.211        0.17
+e|wald-fast                  207     34.7  0.168    34.7  0.168    1.00        34.7  0.168        0.14
+evd|cm08                     537     89.0  0.166   109.9  0.205    0.93        88.9  0.165        0.14
+evd|cm08-std                 537     87.1  0.162   103.9  0.193    0.93        87.1  0.162        0.14
+evd|asprt                    537    108.0  0.201   165.7  0.308    0.54        99.4  0.185        0.17
+evd|wald-fast                537    144.4  0.269   143.8  0.268    0.98       144.4  0.269        0.23
+hpseq|cm08                  1557    204.2  0.131   263.6  0.169    0.98       202.6  0.130        0.11
+hpseq|cm08-std              1557    203.9  0.131   264.4  0.170    0.98       203.3  0.131        0.11
+hpseq|asprt                 1557    424.2  0.272   550.8  0.354    0.47       299.4  0.192        0.23
+hpseq|wald-fast             1557    258.3  0.166   309.8  0.199    0.99       258.3  0.166        0.14
+pnp-ap3p-lmo|cm08            335     75.1  0.224    71.0  0.212    0.93        76.3  0.228        0.25
+pnp-ap3p-lmo|cm08-std        335     75.1  0.224    71.2  0.213    0.93        76.4  0.228        0.25
+pnp-ap3p-lmo|asprt           335     84.5  0.252    77.3  0.231    0.85        84.3  0.252        0.28
+pnp-ap3p-lmo|wald-fast       335     73.8  0.221    69.0  0.206    1.00        73.8  0.221        0.24
+pnp-ap3p-tless|cm08         1583    104.7  0.066   111.3  0.070    0.99       104.9  0.066        0.07
+pnp-ap3p-tless|cm08-std     1583    104.6  0.066   110.3  0.070    0.99       104.9  0.066        0.07
+pnp-ap3p-tless|asprt        1583    144.3  0.091   159.5  0.101    0.89       142.1  0.090        0.10
+pnp-ap3p-tless|wald-fast    1583    313.5  0.198   257.1  0.162    1.00       313.5  0.198        0.22
+pnp-ap3p-ycbv|cm08          1158    136.7  0.118   143.4  0.124    1.00       136.7  0.118        0.13
+pnp-ap3p-ycbv|cm08-std      1158    136.3  0.118   142.3  0.123    1.00       136.3  0.118        0.13
+pnp-ap3p-ycbv|asprt         1158    195.4  0.169   197.4  0.170    0.87       190.8  0.165        0.19
+pnp-ap3p-ycbv|wald-fast     1158    169.8  0.147   157.1  0.136    1.00       169.8  0.147        0.16
+pnp-epnp-lmo|cm08            335    122.7  0.367   115.5  0.345    0.86       131.4  0.392        0.43
+pnp-epnp-lmo|cm08-std        335    124.1  0.371   117.1  0.350    0.86       133.8  0.400        0.43
+pnp-epnp-lmo|asprt           335    130.9  0.391   121.3  0.362    0.61       138.0  0.412        0.45
+pnp-epnp-lmo|wald-fast       335     97.8  0.292    94.7  0.283    1.00        97.8  0.292        0.34
+pnp-epnp-tless|cm08         1583    251.2  0.159   268.1  0.169    0.97       252.0  0.159        0.18
+pnp-epnp-tless|cm08-std     1583    250.7  0.158   268.6  0.170    0.97       251.5  0.159        0.18
+pnp-epnp-tless|asprt        1583    309.3  0.195   349.3  0.221    0.70       297.9  0.188        0.23
+pnp-epnp-tless|wald-fast    1583    236.3  0.149   247.0  0.156    1.00       236.3  0.149        0.17
+pnp-epnp-ycbv|cm08          1158    263.4  0.227   276.8  0.239    0.99       263.3  0.227        0.26
+pnp-epnp-ycbv|cm08-std      1158    262.9  0.227   276.4  0.239    0.99       263.0  0.227        0.26
+pnp-epnp-ycbv|asprt         1158    321.3  0.278   332.5  0.287    0.75       309.0  0.267        0.32
+pnp-epnp-ycbv|wald-fast     1158    209.9  0.181   226.7  0.196    1.00       209.9  0.181        0.21
+
+#### runtime: arm/none median-ms ratio and mAA diff at equal budget, b100 / b1000 (seed means)
+f                ms  wald:1.17/1.31 wald-fast:1.05/1.03 cm08:1.05/1.07 cm08-std:1.05/1.04 asprt:1.02/1.04 asprt-corr:0.99/1.04 asprt-timed:1.00/1.03
+                 mAA wald:+0.0001/-0.0069 wald-fast:+0.0002/+0.0000 cm08:+0.0002/+0.0000 cm08-std:+0.0141/+0.0099 asprt:+0.0012/-0.0013 asprt-corr:+0.0146/+0.0106 asprt-timed:+0.0147/+0.0107
+e                ms  wald:1.28/1.20 wald-fast:1.03/0.98 cm08:1.05/1.02 cm08-std:1.04/0.99 asprt:1.13/0.99 asprt-corr:1.05/0.97 asprt-timed:1.05/0.97
+                 mAA wald:-0.0121/+0.0005 wald-fast:+0.0000/+0.0000 cm08:+0.0000/+0.0000 cm08-std:+0.0071/+0.0053 asprt:+0.0000/+0.0000 asprt-corr:+0.0071/+0.0053 asprt-timed:+0.0071/+0.0053
+evd              ms  wald:0.55/0.75 wald-fast:0.68/0.56 cm08:0.89/0.85 cm08-std:0.74/0.83 asprt:1.37/0.89 asprt-corr:0.96/0.92 asprt-timed:1.01/0.86
+                 mAA wald:-0.0167/-0.0833 wald-fast:-0.0167/-0.0500 cm08:-0.0167/+0.0000 cm08-std:-0.0167/+0.0542 asprt:+0.0000/+0.0000 asprt-corr:-0.0167/+0.0542 asprt-timed:-0.0167/+0.0542
+hpseq            ms  wald:1.37/1.35 wald-fast:1.02/1.01 cm08:1.08/1.16 cm08-std:1.04/1.07 asprt:1.09/1.02 asprt-corr:1.06/1.07 asprt-timed:1.06/1.08
+                 mAA wald:-0.0490/-0.0320 wald-fast:-0.0614/-0.0391 cm08:-0.0216/-0.0046 cm08-std:-0.0145/+0.0032 asprt:+0.0000/-0.0025 asprt-corr:+0.0034/+0.0032 asprt-timed:+0.0034/+0.0032
+pnp-ap3p-lmo     ms  wald:1.65/1.80 wald-fast:0.84/0.97 cm08:1.18/1.36 cm08-std:1.38/1.29 asprt:1.06/1.04 asprt-corr:1.23/0.99 asprt-timed:0.99/1.32
+                 mAA wald:-0.0099/-0.0020 wald-fast:-0.0027/-0.0025 cm08:+0.0000/+0.0000 cm08-std:-0.0045/-0.0014 asprt:+0.0000/+0.0001 asprt-corr:-0.0045/-0.0014 asprt-timed:-0.0045/-0.0014
+pnp-ap3p-tless   ms  wald:1.53/1.74 wald-fast:0.55/0.59 cm08:0.73/0.68 cm08-std:0.85/0.74 asprt:0.75/0.65 asprt-corr:0.77/0.68 asprt-timed:0.76/0.65
+                 mAA wald:-0.0382/-0.0221 wald-fast:-0.0266/-0.0235 cm08:-0.0007/-0.0008 cm08-std:-0.0047/-0.0097 asprt:+0.0000/-0.0000 asprt-corr:-0.0039/-0.0088 asprt-timed:-0.0039/-0.0088
+pnp-ap3p-ycbv    ms  wald:1.51/1.55 wald-fast:0.82/0.95 cm08:0.92/1.01 cm08-std:0.92/0.94 asprt:0.91/0.96 asprt-corr:0.96/1.07 asprt-timed:0.96/0.97
+                 mAA wald:-0.0176/-0.0102 wald-fast:-0.0118/-0.0043 cm08:-0.0002/-0.0002 cm08-std:-0.0009/-0.0005 asprt:+0.0000/+0.0000 asprt-corr:-0.0010/-0.0004 asprt-timed:-0.0010/-0.0004
+pnp-epnp-lmo     ms  wald:1.02/1.16 wald-fast:1.01/1.00 cm08:1.01/1.07 cm08-std:1.03/0.98 asprt:1.01/1.03 asprt-corr:1.02/0.97 asprt-timed:1.01/0.99
+                 mAA wald:-0.0133/-0.0014 wald-fast:-0.0010/+0.0000 cm08:+0.0000/+0.0000 cm08-std:-0.0015/+0.0003 asprt:+0.0000/+0.0000 asprt-corr:-0.0015/+0.0003 asprt-timed:-0.0015/+0.0003
+pnp-epnp-tless   ms  wald:1.04/1.11 wald-fast:0.91/0.99 cm08:0.98/1.00 cm08-std:1.25/1.01 asprt:1.00/1.00 asprt-corr:1.01/1.08 asprt-timed:1.02/1.01
+                 mAA wald:-0.0181/-0.0106 wald-fast:-0.0106/-0.0106 cm08:-0.0008/-0.0003 cm08-std:-0.0017/+0.0005 asprt:+0.0000/+0.0000 asprt-corr:-0.0017/+0.0005 asprt-timed:-0.0017/+0.0005
+pnp-epnp-ycbv    ms  wald:1.16/1.31 wald-fast:0.99/1.01 cm08:1.03/1.03 cm08-std:1.02/1.03 asprt:1.01/1.01 asprt-corr:1.02/1.04 asprt-timed:1.03/1.03
+                 mAA wald:-0.0030/-0.0019 wald-fast:-0.0016/+0.0000 cm08:+0.0000/+0.0000 cm08-std:+0.0053/+0.0004 asprt:+0.0000/+0.0000 asprt-corr:+0.0053/+0.0004 asprt-timed:+0.0053/+0.0004
+
+#### runtime: mean draws (stats.draws; none not instrumented) at b100 / b1000 / b10000
+f                cm08:98/599/2715 cm08-std:98/598/2722 asprt:98/599/2711 wald-fast:98/599/2714 asprt-corr:98/599/2728 asprt-timed:98/598/2719
+e                cm08:81/317/890 cm08-std:81/316/894 asprt:81/317/890 wald-fast:81/317/890 asprt-corr:81/317/960 asprt-timed:81/316/894
+evd              cm08:93/747/4667 cm08-std:92/746/4666 asprt:93/746/4662 wald-fast:93/746/4669 asprt-corr:92/747/4676 asprt-timed:92/746/4666
+hpseq            cm08:72/334/1782 cm08-std:71/333/1778 asprt:72/333/1779 wald-fast:72/333/1780 asprt-corr:72/333/1782 asprt-timed:71/333/1778
+pnp-ap3p-lmo     cm08:80/324/675 cm08-std:80/323/676 asprt:80/323/669 wald-fast:80/323/691 asprt-corr:80/335/817 asprt-timed:80/324/675
+pnp-ap3p-tless   cm08:93/577/2669 cm08-std:93/577/2657 asprt:93/576/2651 wald-fast:93/576/2856 asprt-corr:93/582/2725 asprt-timed:93/577/2656
+pnp-ap3p-ycbv    cm08:77/295/775 cm08-std:77/294/769 asprt:77/294/767 wald-fast:77/294/843 asprt-corr:77/295/779 asprt-timed:77/294/769
+pnp-epnp-lmo     cm08:71/285/702 cm08-std:71/286/704 asprt:71/285/702 wald-fast:71/285/702 asprt-corr:71/289/768 asprt-timed:71/286/704
+pnp-epnp-tless   cm08:89/586/3266 cm08-std:89/585/3266 asprt:89/586/3265 wald-fast:89/586/3266 asprt-corr:89/586/3278 asprt-timed:89/585/3266
+pnp-epnp-ycbv    cm08:69/278/941 cm08-std:69/279/942 asprt:69/278/941 wald-fast:69/278/941 asprt-corr:69/279/942 asprt-timed:69/279/942
+
+#### (d) runtime_equal_time: delta = arm - none at none's b100 / b1000 time (seed-mean, log-time interpolation); spread = none per-seed max-min at that budget; * beats, ! loses beyond spread; 'slower' = arm's fastest point is slower
+f
+  t100   none 0.4031 spread 0.0315  wald:-0.0086 wald-fast:-0.0030 cm08:-0.0031 cm08-std:+0.0103 asprt:-0.0002 asprt-corr:+0.0151 asprt-timed:+0.0148
+  t1000  none 0.4369 spread 0.0235  wald:-0.0165 wald-fast:-0.0006 cm08:-0.0013 cm08-std:+0.0089 asprt:-0.0019 asprt-corr:+0.0096 asprt-timed:+0.0100
+e
+  t100   none 0.6581 spread 0.0210  wald:-0.0269! wald-fast:-0.0017 cm08:-0.0034 cm08-std:+0.0045 asprt:-0.0071 asprt-corr:+0.0039 asprt-timed:+0.0037
+  t1000  none 0.6817 spread 0.0092  wald:-0.0124! wald-fast:-0.0018 cm08:+0.0026 cm08-std:slower asprt:-0.0028 asprt-corr:slower asprt-timed:+0.0060
+evd
+  t100   none 0.2917 spread 0.0500  wald:-0.0167 wald-fast:+0.0167 cm08:-0.0078 cm08-std:-0.0167 asprt:-0.0055 asprt-corr:-0.0167 asprt-timed:-0.0167
+  t1000  none 0.3583 spread 0.1250  wald:-0.0833 wald-fast:-0.0476 cm08:+0.0083 cm08-std:+0.0542 asprt:+0.0087 asprt-corr:+0.0542 asprt-timed:-0.0597
+hpseq
+  t100   none 0.8476 spread 0.0172  wald:-0.1374! wald-fast:-0.0713! cm08:-0.0377! cm08-std:-0.0586! asprt:-0.0304! asprt-corr:-0.0164 asprt-timed:-0.0201!
+  t1000  none 0.8913 spread 0.0138  wald:-0.1279! wald-fast:-0.0563! cm08:-0.0390! cm08-std:-0.0101 asprt:+0.0176* asprt-corr:-0.0095 asprt-timed:-0.0102
+pnp-ap3p-lmo
+  t100   none 0.1788 spread 0.0071  wald:-0.0023 wald-fast:+0.0000 cm08:-0.0038 cm08-std:-0.0132! asprt:-0.0008 asprt-corr:-0.0130! asprt-timed:-0.0041
+  t1000  none 0.1818 spread 0.0034  wald:-0.0113! wald-fast:-0.0003 cm08:+0.0009 cm08-std:-0.0024 asprt:+0.0000 asprt-corr:-0.0014 asprt-timed:-0.0015
+pnp-ap3p-tless
+  t100   none 0.3518 spread 0.0071  wald:-0.0606! wald-fast:-0.0060 cm08:+0.0170* cm08-std:+0.0038 asprt:+0.0156* asprt-corr:+0.0030 asprt-timed:+0.0041
+  t1000  none 0.3778 spread 0.0147  wald:-0.0370! wald-fast:slower cm08:slower cm08-std:slower asprt:slower asprt-corr:slower asprt-timed:slower
+pnp-ap3p-ycbv
+  t100   none 0.4880 spread 0.0018  wald:-0.0304! wald-fast:-0.0045! cm08:+0.0010 cm08-std:+0.0018 asprt:+0.0016 asprt-corr:+0.0007 asprt-timed:+0.0003
+  t1000  none 0.4939 spread 0.0008  wald:-0.0277! wald-fast:slower cm08:-0.0008 cm08-std:slower asprt:-0.0002 asprt-corr:-0.0024! asprt-timed:slower
+pnp-epnp-lmo
+  t100   none 0.1788 spread 0.0034  wald:-0.0134! wald-fast:-0.0010 cm08:-0.0000 cm08-std:-0.0017 asprt:-0.0000 asprt-corr:-0.0016 asprt-timed:-0.0015
+  t1000  none 0.1784 spread 0.0024  wald:-0.0051! wald-fast:+0.0016 cm08:+0.0003 cm08-std:+0.0020 asprt:+0.0017 asprt-corr:+0.0017 asprt-timed:+0.0001
+pnp-epnp-tless
+  t100   none 0.3368 spread 0.0132  wald:-0.0194! wald-fast:-0.0087 cm08:-0.0004 cm08-std:-0.0050 asprt:+0.0001 asprt-corr:-0.0020 asprt-timed:-0.0022
+  t1000  none 0.3672 spread 0.0032  wald:-0.0062! wald-fast:slower cm08:-0.0005 cm08-std:+0.0046* asprt:+0.0056* asprt-corr:+0.0058* asprt-timed:+0.0057*
+pnp-epnp-ycbv
+  t100   none 0.4950 spread 0.0081  wald:-0.0070 wald-fast:+0.0005 cm08:-0.0005 cm08-std:+0.0048 asprt:+0.0052 asprt-corr:+0.0047 asprt-timed:+0.0045
+  t1000  none 0.5005 spread 0.0007  wald:-0.0120! wald-fast:-0.0019! cm08:-0.0057! cm08-std:-0.0002 asprt:-0.0020! asprt-corr:-0.0002 asprt-timed:-0.0004
+BEATS beyond spread: [('hpseq', 1000, 'asprt', 0.0176, 0.0138), ('pnp-ap3p-tless', 100, 'cm08', 0.017, 0.0071), ('pnp-ap3p-tless', 100, 'asprt', 0.0156, 0.0071), ('pnp-epnp-tless', 1000, 'cm08-std', 0.0046, 0.0032), ('pnp-epnp-tless', 1000, 'asprt', 0.0056, 0.0032), ('pnp-epnp-tless', 1000, 'asprt-corr', 0.0058, 0.0032), ('pnp-epnp-tless', 1000, 'asprt-timed', 0.0057, 0.0032)]; LOSES beyond spread: 28 of 128 interpolable cells
+  per arm (beats / loses / within / slower): {'wald': (0, 14, 6, 0), 'wald-fast': (0, 4, 13, 3), 'cm08': (1, 3, 15, 1), 'cm08-std': (1, 2, 14, 3), 'asprt': (3, 2, 14, 1), 'asprt-corr': (1, 2, 15, 2), 'asprt-timed': (1, 1, 16, 2)}
+
+#### (d) low_equal_time: delta = arm - none at none's b100 / b1000 time (seed-mean, log-time interpolation); spread = none per-seed max-min at that budget; * beats, ! loses beyond spread; 'slower' = arm's fastest point is slower
+f
+  t100   none 0.2929 spread 0.0195  wald:-0.0116 wald-fast:-0.0142 cm08:-0.0058 cm08-std:-0.0057 asprt:slower
+  t1000  none 0.3698 spread 0.0123  wald:-0.0307! wald-fast:-0.0300! cm08:-0.0117 cm08-std:-0.0106 asprt:-0.0016
+e
+  t100   none 0.5461 spread 0.0137  wald:slower wald-fast:-0.0343! cm08:-0.0027 cm08-std:-0.0031 asprt:-0.0011
+  t1000  none 0.6570 spread 0.0125  wald:-0.0656! wald-fast:-0.0423! cm08:-0.0012 cm08-std:-0.0015 asprt:+0.0017
+pnp-ap3p-lmo
+  t100   none 0.0312 spread 0.0161  wald:slower wald-fast:+0.0002 cm08:slower cm08-std:slower asprt:+0.0000
+  t1000  none 0.0323 spread 0.0161  wald:-0.0010 wald-fast:-0.0001 cm08:-0.0001 cm08-std:-0.0001 asprt:-0.0001
+pnp-ap3p-tless
+  t100   none 0.0560 spread 0.0206  wald:slower wald-fast:-0.0216! cm08:+0.0117 cm08-std:+0.0114 asprt:+0.0093
+  t1000  none 0.0920 spread 0.0230  wald:-0.0566! wald-fast:-0.0508! cm08:+0.0035 cm08-std:+0.0036 asprt:+0.0051
+pnp-ap3p-ycbv
+  t100   none 0.1023 spread 0.0114  wald:slower wald-fast:-0.0068 cm08:+0.0005 cm08-std:+0.0005 asprt:+0.0007
+  t1000  none 0.1076 spread 0.0114  wald:-0.0128! wald-fast:slower cm08:slower cm08-std:slower asprt:slower
+pnp-epnp-lmo
+  t100   none 0.0355 spread 0.0065  wald:slower wald-fast:slower cm08:slower cm08-std:slower asprt:slower
+  t1000  none 0.0344 spread 0.0032  wald:-0.0108! wald-fast:+0.0000 cm08:+0.0000 cm08-std:+0.0000 asprt:+0.0000
+pnp-epnp-tless
+  t100   none 0.0541 spread 0.0181  wald:-0.0216! wald-fast:-0.0151 cm08:-0.0017 cm08-std:-0.0017 asprt:+0.0000
+  t1000  none 0.0933 spread 0.0118  wald:-0.0379! wald-fast:-0.0320! cm08:-0.0010 cm08-std:-0.0011 asprt:+0.0001
+pnp-epnp-ycbv
+  t100   none 0.1000 spread 0.0045  wald:slower wald-fast:+0.0000 cm08:+0.0000 cm08-std:+0.0000 asprt:+0.0000
+  t1000  none 0.1030 spread 0.0091  wald:-0.0114! wald-fast:slower cm08:slower cm08-std:slower asprt:slower
+BEATS beyond spread: []; LOSES beyond spread: 14 of 59 interpolable cells
+  per arm (beats / loses / within / slower): {'wald': (0, 8, 2, 6), 'wald-fast': (0, 6, 7, 3), 'cm08': (0, 0, 12, 4), 'cm08-std': (0, 0, 12, 4), 'asprt': (0, 0, 12, 4)}
+
+#### paired-seed equal-time deltas, runtime: arm seed s minus none seed s at none seed s's b100 / b1000 time (3-seed arms: mean [min..max] over seeds; + all seeds > 0, - all seeds < 0; single-seed arms: seed 0)
+f                wald@t100:-0.0231 wald@t1000:-0.0264 wald-fast@t100:-0.0027[-0.0031..-0.0024]- wald-fast@t1000:-0.0006[-0.0008..-0.0004]- cm08@t100:-0.0031[-0.0041..-0.0015]- cm08@t1000:-0.0012[-0.0015..-0.0008]- cm08-std@t100:-0.0043 cm08-std@t1000:-0.0013 asprt@t100:-0.0004[-0.0021..+0.0007] asprt@t1000:-0.0019[-0.0029..-0.0001]- asprt-corr@t100:+0.0006 asprt-corr@t1000:-0.0006 asprt-timed@t100:+0.0001 asprt-timed@t1000:-0.0002
+e                wald@t100:-0.0329 wald@t1000:-0.0224 wald-fast@t100:-0.0015[-0.0028..-0.0004]- wald-fast@t1000:-0.0027[-0.0040..-0.0004]- cm08@t100:-0.0033[-0.0035..-0.0030]- cm08@t1000:+0.0008[+0.0004..+0.0011] slow1 cm08-std@t100:-0.0014 cm08-std@t1000:+0.0048 asprt@t100:-0.0054[-0.0117..-0.0016]- asprt@t1000:-0.0010[-0.0012..-0.0007]- asprt-corr@t100:-0.0020 asprt-corr@t1000:+0.0026 asprt-timed@t100:-0.0022 asprt-timed@t1000:+0.0031
+evd              wald@t100:+0.0000 wald@t1000:-0.1375 wald-fast@t100:+0.0167[+0.0000..+0.0500] wald-fast@t1000:-0.0463[-0.1375..+0.0000] cm08@t100:-0.0180[-0.0564..+0.0025] cm08@t1000:-0.0027[-0.0548..+0.0466] cm08-std@t100:+0.0000 cm08-std@t1000:+0.0000 asprt@t100:-0.0118[-0.0241..+0.0000] asprt@t1000:-0.0089[-0.0499..+0.0232] asprt-corr@t100:-0.0051 asprt-corr@t1000:-0.0421 asprt-timed@t100:-0.0760 asprt-timed@t1000:-0.0582
+hpseq            wald@t100:-0.1495 wald@t1000:-0.1355 wald-fast@t100:-0.0732[-0.0916..-0.0567]- wald-fast@t1000:-0.0586[-0.0777..-0.0242]- cm08@t100:-0.0415[-0.0865..+0.0052] cm08@t1000:-0.0155[-0.0263..-0.0043]- cm08-std@t100:-0.0753 cm08-std@t1000:-0.0178 asprt@t100:-0.0368[-0.0748..-0.0006]- asprt@t1000:+0.0086[-0.0106..+0.0185] asprt-corr@t100:-0.0283 asprt-corr@t1000:-0.0170 asprt-timed@t100:-0.0332 asprt-timed@t1000:-0.0177
+pnp-ap3p-lmo     wald@t100:-0.0010 wald@t1000:-0.0092 wald-fast@t100:+0.0005[-0.0045..+0.0066] wald-fast@t1000:-0.0007[-0.0017..+0.0003] cm08@t100:-0.0017[-0.0067..+0.0019] cm08@t1000:-0.0002[-0.0010..+0.0011] cm08-std@t100:-0.0039 cm08-std@t1000:-0.0042 asprt@t100:+0.0015[-0.0010..+0.0060] asprt@t1000:-0.0000[-0.0002..+0.0002] asprt-corr@t100:+0.0005 asprt-corr@t1000:+0.0004 asprt-timed@t100:+0.0068 asprt-timed@t1000:-0.0000
+pnp-ap3p-tless   wald@t100:-0.0451 wald@t1000:-0.0270 wald-fast@t100:-0.0059[-0.0084..-0.0040]- wald-fast@t1000:slower cm08@t100:+0.0156[+0.0118..+0.0188]+ cm08@t1000:slower cm08-std@t100:+0.0125 cm08-std@t1000:slower asprt@t100:+0.0140[+0.0105..+0.0169]+ asprt@t1000:slower asprt-corr@t100:+0.0126 asprt-corr@t1000:slower asprt-timed@t100:+0.0131 asprt-timed@t1000:slower
+pnp-ap3p-ycbv    wald@t100:-0.0286 wald@t1000:-0.0270 wald-fast@t100:-0.0044[-0.0051..-0.0031]- wald-fast@t1000:-0.0045 slow2 cm08@t100:+0.0009[+0.0002..+0.0018]+ cm08@t1000:-0.0007[-0.0025..+0.0005] cm08-std@t100:+0.0032 cm08-std@t1000:slower asprt@t100:+0.0015[+0.0009..+0.0027]+ asprt@t1000:+0.0000 slow2 asprt-corr@t100:+0.0022 asprt-corr@t1000:-0.0017 asprt-timed@t100:+0.0018 asprt-timed@t1000:slower
+pnp-epnp-lmo     wald@t100:-0.0119 wald@t1000:-0.0068 wald-fast@t100:-0.0010[-0.0017..+0.0000] wald-fast@t1000:+0.0017[+0.0017..+0.0017] slow1 cm08@t100:-0.0000[-0.0001..-0.0000]- cm08@t1000:+0.0009[-0.0001..+0.0017] cm08-std@t100:-0.0002 cm08-std@t1000:+0.0001 asprt@t100:-0.0000[-0.0001..-0.0000]- asprt@t1000:+0.0002[-0.0003..+0.0007] slow1 asprt-corr@t100:-0.0002 asprt-corr@t1000:+0.0008 asprt-timed@t100:-0.0001 asprt-timed@t1000:+0.0015
+pnp-epnp-tless   wald@t100:-0.0169 wald@t1000:-0.0056 wald-fast@t100:-0.0087[-0.0102..-0.0065]- wald-fast@t1000:+0.0018[-0.0002..+0.0037] slow1 cm08@t100:-0.0005[-0.0014..+0.0004] cm08@t1000:+0.0044[+0.0027..+0.0053]+ cm08-std@t100:-0.0029 cm08-std@t1000:slower asprt@t100:+0.0000[-0.0003..+0.0003] asprt@t1000:+0.0013[-0.0002..+0.0027] slow1 asprt-corr@t100:+0.0002 asprt-corr@t1000:+0.0049 asprt-timed@t100:+0.0001 asprt-timed@t1000:slower
+pnp-epnp-ycbv    wald@t100:-0.0118 wald@t1000:-0.0117 wald-fast@t100:+0.0024[-0.0002..+0.0049] wald-fast@t1000:-0.0016[-0.0035..+0.0006] cm08@t100:+0.0019[-0.0011..+0.0070] cm08@t1000:-0.0032[-0.0079..-0.0007]- cm08-std@t100:+0.0000 cm08-std@t1000:+0.0001 asprt@t100:+0.0023[-0.0003..+0.0058] asprt@t1000:-0.0034[-0.0057..+0.0002] asprt-corr@t100:-0.0000 asprt-corr@t1000:+0.0009 asprt-timed@t100:-0.0002 asprt-timed@t1000:+0.0005
+  consistent-sign cells per arm: {('asprt', '+'): 2, ('asprt', '-'): 5, ('asprt', 'cells'): 19, ('asprt', 'slower'): 1, ('asprt-corr', 'cells'): 19, ('asprt-corr', 'slower'): 1, ('asprt-timed', 'cells'): 17, ('asprt-timed', 'slower'): 3, ('cm08', '+'): 3, ('cm08', '-'): 6, ('cm08', 'cells'): 19, ('cm08', 'slower'): 1, ('cm08-std', 'cells'): 17, ('cm08-std', 'slower'): 3, ('wald', 'cells'): 20, ('wald-fast', '-'): 9, ('wald-fast', 'cells'): 19, ('wald-fast', 'slower'): 1}
+
+#### paired-seed equal-time deltas, low: arm seed s minus none seed s at none seed s's b100 / b1000 time (3-seed arms: mean [min..max] over seeds; + all seeds > 0, - all seeds < 0; single-seed arms: seed 0)
+f                wald@t100:-0.0116[-0.0190..-0.0055]- wald@t1000:-0.0311[-0.0329..-0.0290]- wald-fast@t100:-0.0142[-0.0205..-0.0069]- wald-fast@t1000:-0.0301[-0.0416..-0.0239]- cm08@t100:-0.0059[-0.0090..-0.0028]- cm08@t1000:-0.0128[-0.0180..-0.0047]- cm08-std@t100:-0.0057[-0.0096..-0.0019]- cm08-std@t1000:-0.0106[-0.0169..-0.0042]- asprt@t100:-0.0065 slow2 asprt@t1000:-0.0016[-0.0060..+0.0011]
+e                wald@t100:slower wald@t1000:-0.0656[-0.0729..-0.0619]- wald-fast@t100:-0.0342[-0.0356..-0.0321]- wald-fast@t1000:-0.0424[-0.0475..-0.0385]- cm08@t100:-0.0027[-0.0084..+0.0008] cm08@t1000:-0.0012[-0.0047..+0.0010] cm08-std@t100:-0.0031[-0.0099..+0.0004] cm08-std@t1000:-0.0015[-0.0052..+0.0004] asprt@t100:+0.0003 slow2 asprt@t1000:+0.0017[+0.0003..+0.0031]+
+pnp-ap3p-lmo     wald@t100:slower wald@t1000:-0.0012[-0.0068..+0.0097] wald-fast@t100:+0.0003[+0.0000..+0.0008] wald-fast@t1000:+0.0000[+0.0000..+0.0000] cm08@t100:+0.0001 slow2 cm08@t1000:-0.0000[-0.0000..+0.0000] cm08-std@t100:slower cm08-std@t1000:+0.0000[+0.0000..+0.0000] asprt@t100:+0.0001[+0.0000..+0.0003] slow1 asprt@t1000:+0.0000[+0.0000..+0.0000] slow1
+pnp-ap3p-tless   wald@t100:slower wald@t1000:-0.0565[-0.0682..-0.0398]- wald-fast@t100:-0.0217[-0.0261..-0.0137]- wald-fast@t1000:-0.0510[-0.0611..-0.0376]- cm08@t100:+0.0116[+0.0072..+0.0145]+ cm08@t1000:+0.0035[+0.0020..+0.0044]+ cm08-std@t100:+0.0113[+0.0064..+0.0145]+ cm08-std@t1000:+0.0035[+0.0020..+0.0043]+ asprt@t100:+0.0092[+0.0071..+0.0106]+ asprt@t1000:+0.0050[+0.0016..+0.0081]+
+pnp-ap3p-ycbv    wald@t100:slower wald@t1000:-0.0131[-0.0218..-0.0085]- wald-fast@t100:-0.0070[-0.0111..-0.0047]- wald-fast@t1000:slower cm08@t100:+0.0007[+0.0003..+0.0009]+ cm08@t1000:slower cm08-std@t100:+0.0006[+0.0003..+0.0011]+ cm08-std@t1000:slower asprt@t100:+0.0004[-0.0008..+0.0010] asprt@t1000:slower
+pnp-epnp-lmo     wald@t100:slower wald@t1000:-0.0108[-0.0161..+0.0000] wald-fast@t100:+0.0000 slow2 wald-fast@t1000:+0.0000[+0.0000..+0.0000] slow1 cm08@t100:slower cm08@t1000:+0.0000[+0.0000..+0.0000] slow1 cm08-std@t100:slower cm08-std@t1000:+0.0000[+0.0000..+0.0000] asprt@t100:-0.0000[-0.0000..+0.0000] slow1 asprt@t1000:+0.0000[+0.0000..+0.0000] slow1
+pnp-epnp-tless   wald@t100:-0.0252[-0.0298..-0.0205] slow1 wald@t1000:-0.0379[-0.0402..-0.0356]- wald-fast@t100:-0.0151[-0.0208..-0.0091]- wald-fast@t1000:-0.0320[-0.0356..-0.0264]- cm08@t100:-0.0017[-0.0031..+0.0005] cm08@t1000:-0.0011[-0.0034..+0.0001] cm08-std@t100:-0.0011[-0.0031..+0.0009] slow1 cm08-std@t1000:-0.0011[-0.0034..+0.0001] asprt@t100:+0.0002[+0.0001..+0.0002] slow1 asprt@t1000:-0.0000[-0.0001..+0.0001]
+pnp-epnp-ycbv    wald@t100:slower wald@t1000:-0.0113[-0.0140..-0.0091]- wald-fast@t100:-0.0000[-0.0001..+0.0000] slow1 wald-fast@t1000:slower cm08@t100:-0.0001 slow2 cm08@t1000:slower cm08-std@t100:-0.0000[-0.0001..+0.0000] slow1 cm08-std@t1000:slower asprt@t100:-0.0001 slow2 asprt@t1000:slower
+  consistent-sign cells per arm: {('asprt', '+'): 3, ('asprt', 'cells'): 14, ('asprt', 'slower'): 2, ('cm08', '+'): 3, ('cm08', '-'): 2, ('cm08', 'cells'): 13, ('cm08', 'slower'): 3, ('cm08-std', '+'): 3, ('cm08-std', '-'): 2, ('cm08-std', 'cells'): 12, ('cm08-std', 'slower'): 4, ('wald', '-'): 7, ('wald', 'cells'): 10, ('wald', 'slower'): 6, ('wald-fast', '-'): 9, ('wald-fast', 'cells'): 14, ('wald-fast', 'slower'): 2}
+
+#### runtime: failed+rejected runs at b100/b1000/b10000 (pooled over seeds) of n per budget
+f                none:22/1/0 of 1800  wald:10/0/0 of 600  wald-fast:22/1/0 of 1800  cm08:22/1/0 of 1800  cm08-std:7/0/0 of 600  asprt:22/5/5 of 1800  asprt-corr:7/2/2 of 600  asprt-timed:7/4/2 of 600
+e                none:0/0/0 of 1800  wald:0/0/0 of 600  wald-fast:0/0/0 of 1800  cm08:0/0/0 of 1800  cm08-std:0/0/0 of 600  asprt:0/0/0 of 1800  asprt-corr:0/0/0 of 600  asprt-timed:0/0/0 of 600
+evd              none:0/0/0 of 24  wald:5/4/1 of 8  wald-fast:12/9/6 of 24  cm08:5/2/0 of 24  cm08-std:2/0/0 of 8  asprt:0/0/0 of 24  asprt-corr:0/0/0 of 8  asprt-timed:0/0/0 of 8
+hpseq            none:0/0/0 of 435  wald:28/19/12 of 145  wald-fast:89/59/37 of 435  cm08:58/31/19 of 435  cm08-std:18/8/6 of 145  asprt:0/0/0 of 435  asprt-corr:0/0/0 of 145  asprt-timed:0/0/0 of 145
+pnp-ap3p-lmo     none:0/0/0 of 888  wald:21/11/6 of 296  wald-fast:64/28/20 of 888  cm08:0/0/0 of 888  cm08-std:0/0/0 of 296  asprt:0/0/0 of 888  asprt-corr:0/0/0 of 296  asprt-timed:0/0/0 of 296
+pnp-ap3p-tless   none:3/3/3 of 2595  wald:304/214/185 of 865  wald-fast:885/642/558 of 2595  cm08:75/12/6 of 2595  cm08-std:29/5/2 of 865  asprt:3/3/3 of 2595  asprt-corr:1/1/1 of 865  asprt-timed:1/1/1 of 865
+pnp-ap3p-ycbv    none:0/0/0 of 2472  wald:88/50/30 of 824  wald-fast:255/134/91 of 2472  cm08:11/1/0 of 2472  cm08-std:5/1/0 of 824  asprt:0/0/0 of 2472  asprt-corr:0/0/0 of 824  asprt-timed:0/0/0 of 824
+pnp-epnp-lmo     none:0/0/0 of 888  wald:12/2/1 of 296  wald-fast:25/3/3 of 888  cm08:0/0/0 of 888  cm08-std:0/0/0 of 296  asprt:0/0/0 of 888  asprt-corr:0/0/0 of 296  asprt-timed:0/0/0 of 296
+pnp-epnp-tless   none:0/0/0 of 2595  wald:238/128/86 of 865  wald-fast:659/378/265 of 2595  cm08:88/4/0 of 2595  cm08-std:30/1/0 of 865  asprt:0/0/0 of 2595  asprt-corr:0/0/0 of 865  asprt-timed:0/0/0 of 865
+pnp-epnp-ycbv    none:0/0/0 of 2472  wald:40/16/16 of 824  wald-fast:93/49/48 of 2472  cm08:8/0/0 of 2472  cm08-std:4/0/0 of 824  asprt:0/0/0 of 2472  asprt-corr:0/0/0 of 824  asprt-timed:0/0/0 of 824
+  pairs where cm08/wald/wald-fast fail: share that none solves (err <= 10 deg/cm or 20 px)
+  f               cm08   b100   failed   22; none solves 0 (0.00)
+  f               wald   b100   failed   10; none solves 0 (0.00)
+  f               wald-fast b100   failed   22; none solves 0 (0.00)
+  evd             cm08   b100   failed    5; none solves 1 (0.20)
+  evd             wald   b100   failed    5; none solves 0 (0.00)
+  evd             wald-fast b100   failed   12; none solves 1 (0.08)
+  evd             wald-fast b1000  failed    9; none solves 3 (0.33)
+  hpseq           cm08   b100   failed   58; none solves 9 (0.16)
+  hpseq           cm08   b1000  failed   31; none solves 2 (0.06)
+  hpseq           wald   b100   failed   28; none solves 9 (0.32)
+  hpseq           wald   b1000  failed   19; none solves 7 (0.37)
+  hpseq           wald-fast b100   failed   89; none solves 32 (0.36)
+  hpseq           wald-fast b1000  failed   59; none solves 21 (0.36)
+  pnp-ap3p-lmo    wald   b100   failed   21; none solves 2 (0.10)
+  pnp-ap3p-lmo    wald   b1000  failed   11; none solves 1 (0.09)
+  pnp-ap3p-lmo    wald-fast b100   failed   64; none solves 6 (0.09)
+  pnp-ap3p-lmo    wald-fast b1000  failed   28; none solves 4 (0.14)
+  pnp-ap3p-tless  cm08   b100   failed   75; none solves 3 (0.04)
+  pnp-ap3p-tless  cm08   b1000  failed   12; none solves 0 (0.00)
+  pnp-ap3p-tless  wald   b100   failed  304; none solves 43 (0.14)
+  pnp-ap3p-tless  wald   b1000  failed  214; none solves 34 (0.16)
+  pnp-ap3p-tless  wald-fast b100   failed  885; none solves 123 (0.14)
+  pnp-ap3p-tless  wald-fast b1000  failed  642; none solves 119 (0.19)
+  pnp-ap3p-ycbv   cm08   b100   failed   11; none solves 0 (0.00)
+  pnp-ap3p-ycbv   wald   b100   failed   88; none solves 25 (0.28)
+  pnp-ap3p-ycbv   wald   b1000  failed   50; none solves 7 (0.14)
+  pnp-ap3p-ycbv   wald-fast b100   failed  255; none solves 59 (0.23)
+  pnp-ap3p-ycbv   wald-fast b1000  failed  134; none solves 23 (0.17)
+  pnp-epnp-lmo    wald   b100   failed   12; none solves 1 (0.08)
+  pnp-epnp-lmo    wald-fast b100   failed   25; none solves 2 (0.08)
+  pnp-epnp-tless  cm08   b100   failed   88; none solves 2 (0.02)
+  pnp-epnp-tless  wald   b100   failed  238; none solves 30 (0.13)
+  pnp-epnp-tless  wald   b1000  failed  128; none solves 23 (0.18)
+  pnp-epnp-tless  wald-fast b100   failed  659; none solves 50 (0.08)
+  pnp-epnp-tless  wald-fast b1000  failed  378; none solves 56 (0.15)
+  pnp-epnp-ycbv   cm08   b100   failed    8; none solves 0 (0.00)
+  pnp-epnp-ycbv   wald   b100   failed   40; none solves 7 (0.17)
+  pnp-epnp-ycbv   wald   b1000  failed   16; none solves 0 (0.00)
+  pnp-epnp-ycbv   wald-fast b100   failed   93; none solves 5 (0.05)
+  pnp-epnp-ycbv   wald-fast b1000  failed   49; none solves 0 (0.00)
+
+#### low: failed+rejected runs at b100/b1000/b10000 (pooled over seeds) of n per budget
+f                none:0/0/0 of 1800  wald:866/614/470 of 1800  wald-fast:812/611/472 of 1800  cm08:443/279/171 of 1800  cm08-std:443/279/171 of 1800  asprt:0/0/0 of 1800
+e                none:0/0/0 of 1800  wald:533/375/291 of 1800  wald-fast:527/360/279 of 1800  cm08:191/99/66 of 1800  cm08-std:191/99/66 of 1800  asprt:0/0/0 of 1800
+pnp-ap3p-lmo     none:0/0/0 of 93  wald:16/7/6 of 93  wald-fast:16/7/6 of 93  cm08:0/0/0 of 93  cm08-std:0/0/0 of 93  asprt:0/0/0 of 93
+pnp-ap3p-tless   none:0/0/0 of 612  wald:488/437/410 of 612  wald-fast:493/434/411 of 612  cm08:46/1/0 of 612  cm08-std:46/1/0 of 612  asprt:0/0/0 of 612
+pnp-ap3p-ycbv    none:0/0/0 of 132  wald:16/9/8 of 132  wald-fast:14/9/9 of 132  cm08:0/0/0 of 132  cm08-std:0/0/0 of 132  asprt:0/0/0 of 132
+pnp-epnp-lmo     none:0/0/0 of 93  wald:3/0/0 of 93  wald-fast:2/0/0 of 93  cm08:0/0/0 of 93  cm08-std:0/0/0 of 93  asprt:0/0/0 of 93
+pnp-epnp-tless   none:0/0/0 of 612  wald:390/283/210 of 612  wald-fast:378/288/216 of 612  cm08:44/1/0 of 612  cm08-std:44/1/0 of 612  asprt:0/0/0 of 612
+pnp-epnp-ycbv    none:0/0/0 of 132  wald:8/0/0 of 132  wald-fast:5/0/0 of 132  cm08:0/0/0 of 132  cm08-std:0/0/0 of 132  asprt:0/0/0 of 132
+  pairs where cm08/wald/wald-fast fail: share that none solves (err <= 10 deg/cm or 20 px)
+  f               cm08   b100   failed  443; none solves 37 (0.08)
+  f               cm08   b1000  failed  279; none solves 22 (0.08)
+  f               wald   b100   failed  866; none solves 137 (0.16)
+  f               wald   b1000  failed  614; none solves 112 (0.18)
+  f               wald-fast b100   failed  812; none solves 122 (0.15)
+  f               wald-fast b1000  failed  611; none solves 101 (0.17)
+  e               cm08   b100   failed  191; none solves 18 (0.09)
+  e               cm08   b1000  failed   99; none solves 9 (0.09)
+  e               wald   b100   failed  533; none solves 149 (0.28)
+  e               wald   b1000  failed  375; none solves 143 (0.38)
+  e               wald-fast b100   failed  527; none solves 138 (0.26)
+  e               wald-fast b1000  failed  360; none solves 131 (0.36)
+  pnp-ap3p-lmo    wald   b100   failed   16; none solves 0 (0.00)
+  pnp-ap3p-lmo    wald   b1000  failed    7; none solves 0 (0.00)
+  pnp-ap3p-lmo    wald-fast b100   failed   16; none solves 0 (0.00)
+  pnp-ap3p-lmo    wald-fast b1000  failed    7; none solves 0 (0.00)
+  pnp-ap3p-tless  cm08   b100   failed   46; none solves 3 (0.07)
+  pnp-ap3p-tless  wald   b100   failed  488; none solves 34 (0.07)
+  pnp-ap3p-tless  wald   b1000  failed  437; none solves 68 (0.16)
+  pnp-ap3p-tless  wald-fast b100   failed  493; none solves 33 (0.07)
+  pnp-ap3p-tless  wald-fast b1000  failed  434; none solves 66 (0.15)
+  pnp-ap3p-ycbv   wald   b100   failed   16; none solves 6 (0.38)
+  pnp-ap3p-ycbv   wald   b1000  failed    9; none solves 3 (0.33)
+  pnp-ap3p-ycbv   wald-fast b100   failed   14; none solves 5 (0.36)
+  pnp-ap3p-ycbv   wald-fast b1000  failed    9; none solves 2 (0.22)
+  pnp-epnp-tless  cm08   b100   failed   44; none solves 2 (0.05)
+  pnp-epnp-tless  wald   b100   failed  390; none solves 26 (0.07)
+  pnp-epnp-tless  wald   b1000  failed  283; none solves 41 (0.14)
+  pnp-epnp-tless  wald-fast b100   failed  378; none solves 22 (0.06)
+  pnp-epnp-tless  wald-fast b1000  failed  288; none solves 43 (0.15)
+  pnp-epnp-ycbv   wald   b100   failed    8; none solves 2 (0.25)
+  pnp-epnp-ycbv   wald-fast b100   failed    5; none solves 0 (0.00)
+
+#### fixed draws: same-model fraction between arms (shared sample stream?), median-time ratio to none
+panel               b  asprt~none asprt~wald asprt~cm08 wald~cm08 wf~none | none ms  wald/cm08/asprt/wald-fast time ratio
+f                  10       1.000      0.103      0.997     0.107   0.992 |   0.116  1.21/1.03/1.00/1.16
+f                 100       0.980      0.055      0.980     0.057   1.000 |   0.250  1.17/1.04/1.02/1.03
+f                1000       0.975      0.080      0.975     0.080   1.000 |   0.865  1.40/1.03/1.03/1.03
+e                  10       1.000      0.057      1.000     0.057   0.997 |   0.175  1.12/1.22/1.19/1.03
+e                 100       1.000      0.097      1.000     0.097   1.000 |   0.658  1.22/1.17/1.22/1.01
+e                1000       1.000      0.163      1.000     0.163   1.000 |   5.138  1.36/1.05/1.12/1.04
+evd                10       1.000      0.375      0.625     0.750   0.375 |   0.033  0.31/0.63/1.32/0.31
+evd               100       1.000      0.250      0.625     0.500   0.500 |   0.065  0.59/0.78/1.27/0.68
+evd              1000       1.000      0.250      1.000     0.250   0.625 |   0.214  1.19/0.76/0.94/0.51
+hpseq              10       1.000      0.497      0.745     0.710   0.683 |   0.125  1.14/1.26/1.26/1.09
+hpseq             100       1.000      0.283      0.862     0.400   0.800 |   0.203  1.52/1.18/1.10/1.05
+hpseq            1000       0.972      0.186      0.917     0.241   0.848 |   0.565  2.98/0.94/0.90/0.95
+pnp-ap3p-lmo       10       1.000      0.088      0.932     0.111   0.730 |   0.069  1.05/1.48/1.05/0.82
+pnp-ap3p-lmo      100       0.997      0.061      0.990     0.064   0.916 |   0.177  1.27/0.91/0.82/0.81
+pnp-ap3p-lmo     1000       0.993      0.071      0.990     0.074   0.946 |   0.855  1.53/0.72/0.76/0.62
+pnp-ap3p-tless     10       1.000      0.044      0.716     0.286   0.400 |   0.195  0.79/0.67/0.76/0.27
+pnp-ap3p-tless    100       0.980      0.030      0.928     0.061   0.664 |   0.408  1.38/0.65/0.76/0.52
+pnp-ap3p-tless   1000       0.985      0.015      0.969     0.020   0.728 |   1.634  1.76/0.49/0.57/0.49
+pnp-ap3p-ycbv      10       1.000      0.070      0.967     0.097   0.767 |   0.189  0.88/0.82/1.03/1.00
+pnp-ap3p-ycbv     100       0.993      0.034      0.987     0.040   0.890 |   0.374  1.48/0.73/0.81/0.71
+pnp-ap3p-ycbv    1000       0.995      0.025      0.992     0.025   0.936 |   1.326  1.96/0.59/0.60/0.65
+pnp-epnp-lmo       10       1.000      0.122      0.976     0.142   0.878 |   0.115  0.98/1.11/1.01/1.01
+pnp-epnp-lmo      100       1.000      0.084      0.997     0.084   0.966 |   0.643  1.20/1.03/1.01/1.17
+pnp-epnp-lmo     1000       1.000      0.061      1.000     0.061   0.990 |   5.637  1.12/1.00/1.00/0.99
+pnp-epnp-tless     10       1.000      0.121      0.761     0.339   0.524 |   0.161  0.62/0.98/1.01/0.65
+pnp-epnp-tless    100       1.000      0.045      0.953     0.079   0.740 |   0.751  1.04/0.97/1.00/0.93
+pnp-epnp-tless   1000       1.000      0.036      0.998     0.037   0.849 |   5.872  1.09/0.98/0.98/0.97
+pnp-epnp-ycbv      10       1.000      0.112      0.966     0.143   0.825 |   0.195  1.04/0.94/0.92/0.98
+pnp-epnp-ycbv     100       1.000      0.046      0.995     0.051   0.962 |   0.769  1.20/0.91/0.91/1.00
+pnp-epnp-ycbv    1000       1.000      0.033      0.999     0.033   0.973 |   5.903  1.24/0.89/0.89/0.98
+
+#### fixed draws, pairing: same-model fraction vs none, mAA diff vs none, paired per-pair bootstrap 95% CI of the diff (2000 resamples)
+panel               b  cm08: same  dmAA  [CI95]  better/worse        asprt: same  dmAA  [CI95]  better/worse       wald: same  dmAA  [CI95]  better/worse        wald-fast: same  dmAA  [CI95]  better/worse 
+f                  10  cm08: 0.997 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.103 -0.0107 [-0.0362,+0.0155] 114/123  wald-fast: 0.992 -0.0025 [-0.0065,+0.0000] 0/2
+f                 100  cm08: 1.000 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 0.980 +0.0007 [+0.0000,+0.0020] 1/0    wald: 0.057 -0.0147 [-0.0372,+0.0072] 101/111  wald-fast: 1.000 +0.0000 [+0.0000,+0.0000] 0/0
+f                1000  cm08: 1.000 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 0.975 +0.0008 [+0.0000,+0.0022] 3/0    wald: 0.080 -0.0190 [-0.0377,-0.0015] 76/104  wald-fast: 1.000 +0.0000 [+0.0000,+0.0000] 0/0
+e                  10  cm08: 1.000 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.057 -0.0003 [-0.0283,+0.0273] 164/143  wald-fast: 0.997 -0.0015 [-0.0045,+0.0000] 0/1
+e                 100  cm08: 1.000 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.097 -0.0160 [-0.0335,+0.0018] 116/128  wald-fast: 1.000 +0.0000 [+0.0000,+0.0000] 0/0
+e                1000  cm08: 1.000 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.163 +0.0053 [-0.0090,+0.0192] 103/91  wald-fast: 1.000 +0.0000 [+0.0000,+0.0000] 0/0
+evd                10  cm08: 0.625 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.375 +0.0000 [+0.0000,+0.0000] 0/0     wald-fast: 0.375 +0.0000 [+0.0000,+0.0000] 0/0
+evd               100  cm08: 0.625 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.250 +0.0000 [+0.0000,+0.0000] 0/0     wald-fast: 0.500 +0.0000 [+0.0000,+0.0000] 0/0
+evd              1000  cm08: 1.000 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.250 -0.1375 [-0.3375,+0.0000] 0/2     wald-fast: 0.625 -0.1375 [-0.3375,+0.0000] 0/2
+hpseq              10  cm08: 0.745 -0.0241 [-0.0483,-0.0055] 0/5     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.497 -0.0766 [-0.1359,-0.0214] 6/17    wald-fast: 0.683 -0.0717 [-0.1138,-0.0352] 0/12
+hpseq             100  cm08: 0.862 -0.0179 [-0.0393,+0.0000] 0/3     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.283 -0.0524 [-0.0890,-0.0200] 2/11    wald-fast: 0.800 -0.0586 [-0.0986,-0.0248] 0/10
+hpseq            1000  cm08: 0.917 -0.0048 [-0.0145,+0.0000] 0/1     asprt: 0.972 -0.0048 [-0.0145,+0.0000] 0/1    wald: 0.186 -0.0407 [-0.0731,-0.0124] 4/12    wald-fast: 0.848 -0.0531 [-0.0876,-0.0221] 0/9
+pnp-ap3p-lmo       10  cm08: 0.932 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.088 +0.0051 [-0.0112,+0.0213] 31/30   wald-fast: 0.730 -0.0030 [-0.0064,-0.0003] 0/4
+pnp-ap3p-lmo      100  cm08: 0.993 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 0.997 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.064 -0.0041 [-0.0152,+0.0057] 26/21   wald-fast: 0.916 -0.0020 [-0.0088,+0.0027] 1/2
+pnp-ap3p-lmo     1000  cm08: 0.997 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 0.993 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.074 -0.0010 [-0.0118,+0.0084] 26/21   wald-fast: 0.946 -0.0003 [-0.0081,+0.0071] 1/1
+pnp-ap3p-tless     10  cm08: 0.716 -0.0035 [-0.0067,-0.0009] 0/7     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.044 -0.0329 [-0.0516,-0.0142] 94/133  wald-fast: 0.400 -0.0361 [-0.0468,-0.0260] 0/58
+pnp-ap3p-tless    100  cm08: 0.942 -0.0009 [-0.0039,+0.0018] 1/3     asprt: 0.980 -0.0001 [-0.0003,+0.0000] 0/1    wald: 0.030 -0.0339 [-0.0473,-0.0203] 69/105  wald-fast: 0.664 -0.0187 [-0.0261,-0.0120] 0/32
+pnp-ap3p-tless   1000  cm08: 0.983 -0.0010 [-0.0031,+0.0002] 1/2     asprt: 0.985 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.015 -0.0112 [-0.0207,-0.0018] 67/78   wald-fast: 0.728 -0.0208 [-0.0286,-0.0139] 3/39
+pnp-ap3p-ycbv      10  cm08: 0.967 -0.0002 [-0.0007,+0.0000] 0/1     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.070 -0.0150 [-0.0290,-0.0019] 137/150  wald-fast: 0.767 -0.0225 [-0.0305,-0.0153] 0/39
+pnp-ap3p-ycbv     100  cm08: 0.993 +0.0001 [+0.0000,+0.0004] 1/0     asprt: 0.993 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.034 -0.0148 [-0.0239,-0.0058] 88/109  wald-fast: 0.890 -0.0131 [-0.0193,-0.0078] 0/23
+pnp-ap3p-ycbv    1000  cm08: 0.996 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 0.995 +0.0001 [+0.0000,+0.0004] 1/0    wald: 0.025 -0.0103 [-0.0177,-0.0032] 66/80   wald-fast: 0.936 -0.0038 [-0.0076,-0.0002] 2/8
+pnp-epnp-lmo       10  cm08: 0.976 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.122 -0.0233 [-0.0385,-0.0095] 15/28   wald-fast: 0.878 +0.0000 [+0.0000,+0.0000] 0/0
+pnp-epnp-lmo      100  cm08: 0.997 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.084 -0.0115 [-0.0213,-0.0034] 10/19   wald-fast: 0.966 +0.0000 [+0.0000,+0.0000] 0/0
+pnp-epnp-lmo     1000  cm08: 1.000 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.061 -0.0010 [-0.0074,+0.0054] 10/11   wald-fast: 0.990 +0.0000 [+0.0000,+0.0000] 0/0
+pnp-epnp-tless     10  cm08: 0.761 -0.0007 [-0.0021,+0.0000] 0/1     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.121 -0.0312 [-0.0468,-0.0161] 48/91   wald-fast: 0.524 -0.0173 [-0.0256,-0.0103] 0/24
+pnp-epnp-tless    100  cm08: 0.953 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.045 -0.0158 [-0.0286,-0.0031] 49/75   wald-fast: 0.740 -0.0089 [-0.0145,-0.0039] 1/17
+pnp-epnp-tless   1000  cm08: 0.998 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.036 -0.0132 [-0.0229,-0.0036] 42/65   wald-fast: 0.849 -0.0103 [-0.0160,-0.0052] 1/21
+pnp-epnp-ycbv      10  cm08: 0.966 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.112 -0.0087 [-0.0199,+0.0025] 107/110  wald-fast: 0.825 -0.0093 [-0.0152,-0.0047] 0/15
+pnp-epnp-ycbv     100  cm08: 0.995 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.046 -0.0076 [-0.0150,-0.0002] 62/86   wald-fast: 0.962 -0.0019 [-0.0049,+0.0000] 0/2
+pnp-epnp-ycbv    1000  cm08: 0.999 +0.0000 [+0.0000,+0.0000] 0/0     asprt: 1.000 +0.0000 [+0.0000,+0.0000] 0/0    wald: 0.033 +0.0011 [-0.0039,+0.0061] 70/60   wald-fast: 0.973 +0.0000 [+0.0000,+0.0000] 0/0
+
+#### fixed b1000: extra mean time over none vs predicted walk time (points evaluated x calibrated walk ns/point)
+  I3: 'share' uses the idle (1-process calibration) walk ns/pt; 'share@load' scales it by the measured 8w/1w factor 1.484 (bracket 1.263..1.546). 'none-save<=' is an upper bound of none's scoring of the rejected models (SPRT+bound rejections x N x idle batch ns/pt x load), not subtracted from the shares.
+  f|cm08                 extra   0.011 ms  models/call   1130  points/call    68711  walk  0.039 ms  share  3.45  share@load  5.12 (4.36..5.33)  none-save<=  0.226 ms
+  f|asprt                extra   0.015 ms  models/call   1130  points/call    61856  walk  0.035 ms  share  2.39  share@load  3.54 (3.02..3.69)  none-save<=  0.221 ms
+  f|wald-fast            extra   0.015 ms  models/call   1130  points/call    89777  walk  0.051 ms  share  3.42  share@load  5.08 (4.32..5.29)  none-save<=  0.226 ms
+  e|cm08                 extra   0.414 ms  models/call   4237  points/call   171791  walk  0.097 ms  share  0.23  share@load  0.35 (0.30..0.36)  none-save<=  0.869 ms
+  e|asprt                extra   0.621 ms  models/call   4237  points/call   183541  walk  0.104 ms  share  0.17  share@load  0.25 (0.21..0.26)  none-save<=  0.849 ms
+  e|wald-fast            extra   0.294 ms  models/call   4237  points/call   178009  walk  0.101 ms  share  0.34  share@load  0.51 (0.43..0.53)  none-save<=  0.869 ms
+  evd|cm08               extra  -0.044 ms  models/call    184  points/call    17181  walk  0.010 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.100 ms
+  evd|asprt              extra   0.006 ms  models/call    184  points/call    23686  walk  0.014 ms  share  2.42  share@load  3.60 (3.06..3.75)  none-save<=  0.089 ms
+  evd|wald-fast          extra  -0.088 ms  models/call    184  points/call    22950  walk  0.014 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.101 ms
+  hpseq|cm08             extra  -0.050 ms  models/call    365  points/call   277063  walk  0.164 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.564 ms
+  hpseq|asprt            extra  -0.100 ms  models/call    365  points/call   294730  walk  0.174 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.535 ms
+  hpseq|wald-fast        extra  -0.070 ms  models/call    365  points/call   282814  walk  0.167 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.565 ms
+  pnp-ap3p-lmo|cm08      extra  -0.278 ms  models/call   1818  points/call   109019  walk  0.049 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.365 ms
+  pnp-ap3p-lmo|asprt     extra  -0.226 ms  models/call   1818  points/call   115851  walk  0.052 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.354 ms
+  pnp-ap3p-lmo|wald-fast extra  -0.350 ms  models/call   1818  points/call   109867  walk  0.050 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.366 ms
+  pnp-ap3p-tless|cm08    extra  -1.003 ms  models/call   1936  points/call   226465  walk  0.102 ms  share   nan  share@load   nan (nan..nan)  none-save<=  1.843 ms
+  pnp-ap3p-tless|asprt   extra  -0.875 ms  models/call   1936  points/call   294842  walk  0.133 ms  share   nan  share@load   nan (nan..nan)  none-save<=  1.803 ms
+  pnp-ap3p-tless|wald-fast extra  -0.962 ms  models/call   1936  points/call   381964  walk  0.173 ms  share   nan  share@load   nan (nan..nan)  none-save<=  1.845 ms
+  pnp-ap3p-ycbv|cm08     extra  -0.567 ms  models/call   1972  points/call   273155  walk  0.123 ms  share   nan  share@load   nan (nan..nan)  none-save<=  1.374 ms
+  pnp-ap3p-ycbv|asprt    extra  -0.546 ms  models/call   1972  points/call   335474  walk  0.152 ms  share   nan  share@load   nan (nan..nan)  none-save<=  1.347 ms
+  pnp-ap3p-ycbv|wald-fast extra  -0.466 ms  models/call   1972  points/call   289650  walk  0.131 ms  share   nan  share@load   nan (nan..nan)  none-save<=  1.375 ms
+  pnp-epnp-lmo|cm08      extra  -0.045 ms  models/call    712  points/call    72753  walk  0.035 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.144 ms
+  pnp-epnp-lmo|asprt     extra   0.134 ms  models/call    712  points/call    72765  walk  0.035 ms  share  0.26  share@load  0.39 (0.33..0.40)  none-save<=  0.133 ms
+  pnp-epnp-lmo|wald-fast extra  -0.104 ms  models/call    712  points/call    72721  walk  0.035 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.144 ms
+  pnp-epnp-tless|cm08    extra  -0.113 ms  models/call    520  points/call   146704  walk  0.070 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.496 ms
+  pnp-epnp-tless|asprt   extra  -0.125 ms  models/call    520  points/call   168611  walk  0.081 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.471 ms
+  pnp-epnp-tless|wald-fast extra  -0.164 ms  models/call    520  points/call   146331  walk  0.070 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.497 ms
+  pnp-epnp-ycbv|cm08     extra  -0.641 ms  models/call    790  points/call   209318  walk  0.100 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.555 ms
+  pnp-epnp-ycbv|asprt    extra  -0.620 ms  models/call    790  points/call   224043  walk  0.108 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.542 ms
+  pnp-epnp-ycbv|wald-fast extra  -0.105 ms  models/call    790  points/call   228058  walk  0.109 ms  share   nan  share@load   nan (nan..nan)  none-save<=  0.556 ms
+  cm08 (EVD excluded): share median 1.84 range 0.23..3.45; share@load median 2.73 range 0.35..5.12
+  asprt (EVD excluded): share median 0.26 range 0.17..2.39; share@load median 0.39 range 0.25..3.54
+  wald-fast (EVD excluded): share median 1.88 range 0.34..3.42; share@load median 2.79 range 0.51..5.08
+  all arms (EVD excluded): share median 0.34 range 0.17..3.45; share@load median 0.51 range 0.25..5.12
+
+#### asprt warm-up done fraction by budget (runtime)
+panel                10     25     50    100    250    500   1000   2500   5000  10000   gate-off among warm-up-done (all budgets / b1000)
+f                  0.00   0.65   0.86   0.94   1.00   1.00   1.00   1.00   1.00   1.00   0.02 / 0.02
+e                  0.00   1.00   1.00   1.00   1.00   1.00   1.00   1.00   1.00   1.00   0.00 / 0.00
+evd                0.00   0.00   0.00   0.12   0.88   0.88   0.88   0.88   0.88   0.88   0.00 / 0.00
+hpseq              0.00   0.00   0.12   0.42   0.69   0.69   0.69   0.69   0.69   0.69   0.00 / 0.00
+pnp-ap3p-lmo       0.00   0.97   0.97   0.97   0.97   0.97   0.97   0.97   0.97   0.97   0.02 / 0.02
+pnp-ap3p-tless     0.00   0.99   0.99   0.99   0.99   0.99   0.99   0.99   0.99   0.99   0.00 / 0.00
+pnp-ap3p-ycbv      0.00   0.96   0.96   0.96   0.96   0.96   0.96   0.96   0.96   0.96   0.00 / 0.00
+pnp-epnp-lmo       0.00   0.27   0.66   0.79   0.83   0.83   0.83   0.83   0.83   0.83   0.09 / 0.10
+pnp-epnp-tless     0.00   0.11   0.51   0.80   0.94   0.94   0.94   0.94   0.94   0.94   0.01 / 0.01
+pnp-epnp-ycbv      0.00   0.31   0.86   0.90   0.90   0.90   0.90   0.90   0.90   0.90   0.00 / 0.00
+low: asprt warm-up done / gate-off among done: {'e': (1.0, 0.0), 'f': (0.9, 0.02), 'pnp-ap3p-lmo': (1.0, 0.01), 'pnp-ap3p-tless': (1.0, 0.0), 'pnp-ap3p-ycbv': (1.0, 0.0), 'pnp-epnp-lmo': (0.98, 0.1), 'pnp-epnp-tless': (0.92, 0.0), 'pnp-epnp-ycbv': (1.0, 0.0)}
+
+#### corrected vs standard termination, seed 0: same-model fraction, fraction of runs with more draws
+f                cm08/cm08-std b1000: same 1.00 longer 0.15 | cm08/cm08-std b10000: same 1.00 longer 0.38 | asprt-corr/asprt b1000: same 1.00 longer 0.40 | asprt-corr/asprt b10000: same 1.00 longer 0.63
+e                cm08/cm08-std b1000: same 1.00 longer 0.07 | cm08/cm08-std b10000: same 1.00 longer 0.18 | asprt-corr/asprt b1000: same 1.00 longer 0.14 | asprt-corr/asprt b10000: same 1.00 longer 0.28
+evd              cm08/cm08-std b1000: same 1.00 longer 0.25 | cm08/cm08-std b10000: same 1.00 longer 0.50 | asprt-corr/asprt b1000: same 1.00 longer 0.25 | asprt-corr/asprt b10000: same 1.00 longer 0.50
+hpseq            cm08/cm08-std b1000: same 1.00 longer 0.26 | cm08/cm08-std b10000: same 1.00 longer 0.35 | asprt-corr/asprt b1000: same 1.00 longer 0.17 | asprt-corr/asprt b10000: same 1.00 longer 0.26
+pnp-ap3p-lmo     cm08/cm08-std b1000: same 1.00 longer 0.30 | cm08/cm08-std b10000: same 1.00 longer 0.44 | asprt-corr/asprt b1000: same 1.00 longer 0.40 | asprt-corr/asprt b10000: same 1.00 longer 0.53
+pnp-ap3p-tless   cm08/cm08-std b1000: same 1.00 longer 0.31 | cm08/cm08-std b10000: same 1.00 longer 0.58 | asprt-corr/asprt b1000: same 1.00 longer 0.41 | asprt-corr/asprt b10000: same 1.00 longer 0.68
+pnp-ap3p-ycbv    cm08/cm08-std b1000: same 1.00 longer 0.24 | cm08/cm08-std b10000: same 1.00 longer 0.40 | asprt-corr/asprt b1000: same 1.00 longer 0.34 | asprt-corr/asprt b10000: same 1.00 longer 0.50
+pnp-epnp-lmo     cm08/cm08-std b1000: same 1.00 longer 0.01 | cm08/cm08-std b10000: same 1.00 longer 0.06 | asprt-corr/asprt b1000: same 1.00 longer 0.03 | asprt-corr/asprt b10000: same 1.00 longer 0.09
+pnp-epnp-tless   cm08/cm08-std b1000: same 1.00 longer 0.01 | cm08/cm08-std b10000: same 1.00 longer 0.14 | asprt-corr/asprt b1000: same 1.00 longer 0.02 | asprt-corr/asprt b10000: same 1.00 longer 0.14
+pnp-epnp-ycbv    cm08/cm08-std b1000: same 1.00 longer 0.00 | cm08/cm08-std b10000: same 1.00 longer 0.07 | asprt-corr/asprt b1000: same 1.00 longer 0.01 | asprt-corr/asprt b10000: same 1.00 longer 0.10
+
+#### corrected vs standard: median-time ratio with the same seed (seed 0 / seed 0) and mean draws, b1000 / b10000
+f                cm08/cm08-std b1000: time 1.01x draws 598/598 | cm08/cm08-std b10000: time 0.95x draws 2724/2722 | asprt-corr/asprt b1000: time 1.02x draws 599/598 | asprt-corr/asprt b10000: time 1.01x draws 2728/2719
+e                cm08/cm08-std b1000: time 1.02x draws 316/316 | cm08/cm08-std b10000: time 1.03x draws 894/894 | asprt-corr/asprt b1000: time 0.98x draws 317/316 | asprt-corr/asprt b10000: time 0.96x draws 960/894
+evd              cm08/cm08-std b1000: time 1.34x draws 747/746 | cm08/cm08-std b10000: time 1.08x draws 4671/4666 | asprt-corr/asprt b1000: time 0.97x draws 747/746 | asprt-corr/asprt b10000: time 0.94x draws 4676/4666
+hpseq            cm08/cm08-std b1000: time 1.08x draws 333/333 | cm08/cm08-std b10000: time 1.06x draws 1781/1778 | asprt-corr/asprt b1000: time 1.06x draws 333/333 | asprt-corr/asprt b10000: time 0.99x draws 1782/1778
+pnp-ap3p-lmo     cm08/cm08-std b1000: time 1.20x draws 324/323 | cm08/cm08-std b10000: time 1.20x draws 681/676 | asprt-corr/asprt b1000: time 1.00x draws 335/324 | asprt-corr/asprt b10000: time 1.33x draws 817/675
+pnp-ap3p-tless   cm08/cm08-std b1000: time 1.00x draws 577/577 | cm08/cm08-std b10000: time 1.05x draws 2675/2657 | asprt-corr/asprt b1000: time 0.98x draws 582/577 | asprt-corr/asprt b10000: time 1.01x draws 2725/2656
+pnp-ap3p-ycbv    cm08/cm08-std b1000: time 1.08x draws 294/294 | cm08/cm08-std b10000: time 1.10x draws 776/769 | asprt-corr/asprt b1000: time 1.12x draws 295/294 | asprt-corr/asprt b10000: time 1.02x draws 779/768
+pnp-epnp-lmo     cm08/cm08-std b1000: time 1.06x draws 286/286 | cm08/cm08-std b10000: time 1.00x draws 704/704 | asprt-corr/asprt b1000: time 1.00x draws 289/286 | asprt-corr/asprt b10000: time 1.00x draws 768/704
+pnp-epnp-tless   cm08/cm08-std b1000: time 1.01x draws 585/585 | cm08/cm08-std b10000: time 1.01x draws 3266/3266 | asprt-corr/asprt b1000: time 1.06x draws 586/585 | asprt-corr/asprt b10000: time 1.01x draws 3278/3266
+pnp-epnp-ycbv    cm08/cm08-std b1000: time 1.02x draws 279/279 | cm08/cm08-std b10000: time 1.06x draws 942/942 | asprt-corr/asprt b1000: time 1.01x draws 279/279 | asprt-corr/asprt b10000: time 1.00x draws 942/942
+  cm08 b1000: range 1.00..1.34 (min pnp-ap3p-tless, max evd)
+  cm08 b10000: range 0.95..1.20 (min f, max pnp-ap3p-lmo)
+  asprt-corr b1000: range 0.97..1.12 (min evd, max pnp-ap3p-ycbv)
+  asprt-corr b10000: range 0.94..1.33 (min evd, max pnp-ap3p-lmo)
+
+#### HPatchesSeq pair 19 (v_azzola_1_6): status / err per arm and seed at b100 / b1000 / b10000 (runtime)
+  asprt       0 n 1395  b100: ok err 560.09 draws 100 sprtRej 2/23 eps 0.014 A 3.0 | b1000: ok err 1.27 draws 1000 sprtRej 152/176 eps 0.213 A 71.5 | b10000: ok err 1.20 draws 8979 sprtRej 1369/1408 eps 0.214 A 71.8
+  asprt       1 n 1395  b100: ok err 1.40 draws 100 sprtRej 0/13 eps 0.000 A 0.0 | b1000: ok err 1.40 draws 1000 sprtRej 139/160 eps 0.214 A 73.1 | b10000: ok err 1.40 draws 8979 sprtRej 1365/1398 eps 0.214 A 73.1
+  asprt       2 n 1395  b100: ok err 2.48 draws 100 sprtRej 0/13 eps 0.000 A 0.0 | b1000: ok err 1.59 draws 1000 sprtRej 140/164 eps 0.213 A 72.0 | b10000: ok err 1.59 draws 9101 sprtRej 1431/1472 eps 0.213 A 72.0
+  asprt-corr  0 n 1395  b100: ok err 560.09 draws 100 sprtRej 2/23 eps 0.014 A 3.0 | b1000: ok err 1.27 draws 1000 sprtRej 152/176 eps 0.213 A 71.5 | b10000: ok err 1.20 draws 9103 sprtRej 1384/1423 eps 0.214 A 71.8
+  asprt-timed 0 n 1395  b100: ok err 560.09 draws 100 sprtRej 2/23 eps 0.014 A 2.8 | b1000: ok err 1.27 draws 1000 sprtRej 152/176 eps 0.213 A 42.6 | b10000: ok err 1.20 draws 8979 sprtRej 1364/1408 eps 0.214 A 21.2
+  cm08        0 n 1395  b100: failed err - draws 100 sprtRej 23/23 eps 0.100 A 31.3 | b1000: ok err 1.27 draws 1000 sprtRej 174/176 eps 0.136 A 45.1 | b10000: ok err 1.20 draws 9075 sprtRej 1400/1418 eps 0.214 A 73.9
+  cm08        1 n 1395  b100: ok err 1.40 draws 100 sprtRej 12/13 eps 0.100 A 31.6 | b1000: ok err 1.40 draws 1000 sprtRej 158/160 eps 0.100 A 31.8 | b10000: ok err 1.40 draws 9059 sprtRej 1397/1416 eps 0.210 A 72.6
+  cm08        2 n 1395  b100: failed err - draws 100 sprtRej 13/13 eps 0.100 A 32.6 | b1000: ok err 1.59 draws 1000 sprtRej 160/164 eps 0.199 A 68.0 | b10000: ok err 1.59 draws 9197 sprtRej 1471/1492 eps 0.205 A 70.0
+  cm08-std    0 n 1395  b100: failed err - draws 100 sprtRej 23/23 eps 0.100 A 31.3 | b1000: ok err 1.27 draws 1000 sprtRej 174/176 eps 0.136 A 45.1 | b10000: ok err 1.20 draws 8979 sprtRej 1390/1408 eps 0.214 A 73.9
+  none        0 n 1395  b100: ok err 560.09 | b1000: ok err 1.27 | b10000: ok err 1.20
+  none        1 n 1395  b100: ok err 1.40 | b1000: ok err 1.40 | b10000: ok err 1.40
+  none        2 n 1395  b100: ok err 2.48 | b1000: ok err 1.59 | b10000: ok err 1.59
+  wald        0 n 1395  b100: failed err - | b1000: failed err - | b10000: ok err 1.59
+  wald-fast   0 n 1395  b100: failed err - draws 100 sprtRej 23/23 eps 0.300 A 95.0 | b1000: failed err - draws 1000 sprtRej 176/176 eps 0.300 A 95.0 | b10000: ok err 1.20 draws 8979 sprtRej 1401/1408 eps 0.214 A 95.0
+  wald-fast   1 n 1395  b100: failed err - draws 100 sprtRej 13/13 eps 0.300 A 95.0 | b1000: failed err - draws 1000 sprtRej 160/160 eps 0.300 A 95.0 | b10000: ok err 1.59 draws 9101 sprtRej 1419/1426 eps 0.210 A 95.0
+  wald-fast   2 n 1395  b100: failed err - draws 100 sprtRej 13/13 eps 0.300 A 95.0 | b1000: ok err 1.59 draws 1000 sprtRej 162/164 eps 0.199 A 95.0 | b10000: ok err 1.59 draws 9101 sprtRej 1458/1472 eps 0.205 A 95.0
+
+#### HPatchesSeq: cm08 / cm08-std no-model runs (runtime, pooled seeds) and fixed-draw no-model runs
+  runtime cm08      b10:130/435 b25:85/435 b50:69/435 b100:58/435 b250:44/435 b500:35/435 b1000:31/435 b2500:24/435 b5000:20/435 b10000:19/435
+  runtime cm08-std  b10:45/145 b25:25/145 b50:21/145 b100:18/145 b250:11/145 b500:9/145 b1000:8/145 b2500:7/145 b5000:6/145 b10000:6/145
+  runtime asprt     b10:27/435 b25:2/435 b50:0/435 b100:0/435 b250:0/435 b500:0/435 b1000:0/435 b2500:0/435 b5000:0/435 b10000:0/435
+  runtime wald      b10:56/145 b25:42/145 b50:36/145 b100:28/145 b250:24/145 b500:22/145 b1000:19/145 b2500:18/145 b5000:14/145 b10000:12/145
+  runtime wald-fast b10:164/435 b25:119/435 b50:104/435 b100:89/435 b250:74/435 b500:70/435 b1000:59/435 b2500:47/435 b5000:41/435 b10000:37/435
+  fixed   none      b10:9/145 b100:0/145 b1000:0/145
+  fixed   cm08      b10:45/145 b100:18/145 b1000:8/145
+  fixed   asprt     b10:9/145 b100:0/145 b1000:0/145
+  fixed   wald      b10:56/145 b100:28/145 b1000:19/145
+  fixed   wald-fast b10:55/145 b100:29/145 b1000:21/145
+
+#### low EPnP: scenes solved (err <= 10) per arm and seed at b1000
+pnp-epnp-lmo {'asprt/0': 3, 'asprt/1': 3, 'asprt/2': 3, 'cm08/0': 3, 'cm08/1': 3, 'cm08/2': 3, 'cm08-std/0': 3, 'cm08-std/1': 3, 'cm08-std/2': 3, 'none/0': 3, 'none/1': 3, 'none/2': 3, 'wald/0': 2, 'wald/1': 3, 'wald/2': 3, 'wald-fast/0': 3, 'wald-fast/1': 3, 'wald-fast/2': 3}
+pnp-epnp-ycbv {'asprt/0': 9, 'asprt/1': 8, 'asprt/2': 8, 'cm08/0': 9, 'cm08/1': 8, 'cm08/2': 8, 'cm08-std/0': 9, 'cm08-std/1': 8, 'cm08-std/2': 8, 'none/0': 9, 'none/1': 8, 'none/2': 8, 'wald/0': 7, 'wald/1': 8, 'wald/2': 6, 'wald-fast/0': 9, 'wald-fast/1': 8, 'wald-fast/2': 8}
