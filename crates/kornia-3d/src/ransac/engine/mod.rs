@@ -52,6 +52,8 @@ mod score;
 mod sprt;
 // Wired into the presets by a later task.
 #[allow(dead_code)]
+mod sprt_adaptive;
+#[allow(dead_code)]
 mod sprt_cm08;
 mod sprt_design;
 #[allow(dead_code)]
