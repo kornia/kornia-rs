@@ -2,7 +2,7 @@
 
 use super::TerminationReason;
 
-/// Result of a generic RANSAC run ([`super::run`] / [`super::run_with_rng`]).
+/// Result of a generic RANSAC run ([`super::run`]).
 ///
 /// Holds owned data only — no borrows, no trait objects.
 #[derive(Debug, Clone)]

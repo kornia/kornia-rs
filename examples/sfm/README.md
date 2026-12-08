@@ -58,9 +58,6 @@ cargo run -p sfm -- sample.mp4 out.ply \
 | `--geo-threshold` | `3.0` | Epipolar RANSAC inlier threshold (pixels). |
 | `--geo-min-inliers` | `15` | Min inliers for a pair's fundamental matrix to be trusted. Values below 15 warn — at 7 the seven-point algorithm's minimal sample validates itself. |
 | `--cuda` | off | Use CUDA for SIFT extraction (requires an NVIDIA GPU and a `--features cuda` build). |
-| `--sprt` | off | Enable Wald's SPRT for PnP registration (rejects bad candidate poses early). |
-| `--sprt-epsilon` | `0.5` | SPRT expected inlier ratio (capped at 0.3 until a consensus exists). |
-| `--sprt-delta` | `0.05` | SPRT Type-I error: probability of rejecting a good pose. |
 | `--refine-intrinsics` | off | Refine focal + radial/tangential distortion against the reconstruction. |
 | `--wide-baseline` | `0` | Also match frame `i` against `i+K, i+2K, …` (`0` = off). |
 
@@ -114,6 +111,10 @@ Planned upgrades (each belongs in a core crate, not this example):
 `--fx 895 --fy 895 --cx 640 --cy 360`, `--n-features 500`, `--frame-step 10`
 (63 frames) unless noted. CUDA rows use `--cuda` (build with `--features cuda`; device SIFT extraction *and*
 matching). Decode is clock-paced at ~24 s and is included in `Total`. Measured on `f612f8d2`.
+The rows derived from the champion were measured with Wald's sequential test
+on in PnP registration, an option since removed; on the champion itself it
+registered the same 22 views (1174 points at 2.081 px, against 1172 at 2.076 px
+without it).
 
 | Config | Detector | Extract (s) | Match (s) | Geo (s) | Matches (raw→verified) | Tracks | Recon (s) | Points | Views | RMSE (px) | Total (s) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -122,8 +123,7 @@ matching). Decode is clock-paced at ~24 s and is included in `Total`. Measured o
 | `orb_geo --geo-min-inliers 8` | ORB | 0.0 | 0.0 | 0.1 | 17964→14315 | 3781 | 0.0 | 130 | 2/63 | 0.695 | 23.5 |
 | `orb_geo --wide-baseline 20` | ORB | 0.0 | 0.0 | 0.1 | 19029→13344 | 3663 | 0.2 | 924 | 17/63 | 1.366 | 23.7 |
 | `sift_base` | SIFT (CUDA) | 0.6 | 0.1 | — | 21667 | 3483 | 0.1 | 551 | 10/63 | 2.458 | 24.1 |
-| `sift_geo` | SIFT (CUDA) | 0.6 | 0.1 | 0.1 | 21667→17170 | 3780 | 0.5 | 1172 | 22/63 | 2.076 | 24.5 |
-| `sift_geo_sprt` (champion) | SIFT (CUDA) | 0.6 | 0.1 | 0.1 | 21667→17170 | 3780 | 0.4 | 1174 | 22/63 | 2.081 | 26.9 |
+| `sift_geo` (champion) | SIFT (CUDA) | 0.6 | 0.1 | 0.1 | 21667→17170 | 3780 | 0.5 | 1172 | 22/63 | 2.076 | 24.5 |
 | champion, no `--cuda` | SIFT (CPU) | 2.6 | 0.0 | 0.1 | 21667→17170 | 3780 | 0.4 | 1174 | 22/63 | 2.081 | 26.5 |
 | champion + `--refine-intrinsics` | SIFT (CUDA) | 0.9 | 0.1 | 0.1 | 21667→17170 | 3780 | 0.5 | 1174 | 22/63 | 2.059 | 27.6 |
 | champion + `--wide-baseline 20` | SIFT (CUDA) | 0.6 | 0.1 | 0.1 | 22643→17389 | 3711 | 0.8 | 1276 | 25/63 | 2.088 | 24.9 |
@@ -141,8 +141,6 @@ Observations:
   2/63 with 500 features *without* wide-baseline (upstream ORB now honours the
   per-frame keypoint budget, which changes the keypoint distribution); it
   reaches 17/63 with `--wide-baseline 20`.
-- **`--sprt` no longer changes registration here** (22 views with or without);
-  it only changes PnP cost on harder data.
 - **`--refine-intrinsics`** is near-neutral here (the EXIF focal is already
   accurate: it fits `gamma≈1.00`; RMSE 2.081 → 2.059 px).
 - **`--frame-step 5`** gives the densest map (3879 pts, 84/126 views) at higher
@@ -155,7 +153,7 @@ library path):
 export LD_LIBRARY_PATH=<dir containing libnvrtc.so>
 cargo run -p sfm --features cuda -- swiss_knife.mp4 out.ply \
     --fx 895 --fy 895 --cx 640 --cy 360 --n-features 500 --frame-step 10 \
-    --detector sift --geo-verify --sprt --cuda
+    --detector sift --geo-verify --cuda
 ```
 
 ## Output
