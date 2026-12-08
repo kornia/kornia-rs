@@ -8,7 +8,8 @@ use crate::pose::normalize::Hartley;
 /// Smallest Gauss-Jordan pivot accepted, relative to the unit-scale rows of
 /// the Hartley-normalized design matrix.
 const PIVOT_EPS: f64 = 1e-12;
-const ROOT_EPS: f64 = 32.0 * f64::EPSILON;
+/// Relative tolerance of the polynomial root helpers (also used by the P3P solver).
+pub(crate) const ROOT_EPS: f64 = 32.0 * f64::EPSILON;
 
 /// Estimate every real fundamental matrix consistent with seven correspondences.
 ///
@@ -596,8 +597,9 @@ fn real_polynomial_roots<const FMA: bool>([a, b, c, d]: [f64; 4]) -> ([f64; 3], 
 }
 
 /// Real roots of `a x² + b x + c` and their count (at most two), falling back
-/// to the linear root when `|a| <= epsilon`. A discriminant within `epsilon`
-/// of `b² + |4ac|` counts as one double root. Also used by the P3P solver.
+/// to the linear root when `|a| <= epsilon`. A discriminant of magnitude at
+/// most `epsilon * (b² + |4ac|)` counts as one double root. Also used by the
+/// P3P solver.
 #[inline(always)]
 pub(crate) fn quadratic_roots(a: f64, b: f64, c: f64, epsilon: f64) -> ([f64; 3], usize) {
     if a.abs() <= epsilon {

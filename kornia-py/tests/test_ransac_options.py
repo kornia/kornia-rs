@@ -394,8 +394,9 @@ def test_auto_two_view_accuracy_and_mask(model, draws):
     assert mask.sum() >= opts["min_inliers"]
 
 
+@pytest.mark.parametrize("method", ["AP3P", "P3P"])
 @pytest.mark.parametrize("draws", [25, 100, 250])
-def test_auto_ap3p_accuracy_and_mask(draws):
+def test_auto_ap3p_accuracy_and_mask(draws, method):
     rng = np.random.default_rng(11)
     world = rng.uniform([-1, -1, 3], [1, 1, 7], (650, 3))
     translation = np.array([0.2, -0.1, 0.5])
@@ -404,7 +405,7 @@ def test_auto_ap3p_accuracy_and_mask(draws):
     image += rng.normal(0, 0.1, image.shape)
     image[::10] += 50
     rotation, t, mask, count = kr.k3d.solve_pnp_ransac(
-        world, image, K_MAT, method=kr.k3d.PnPSolverMethod.AP3P,
+        world, image, K_MAT, method=getattr(kr.k3d.PnPSolverMethod, method),
         max_iterations=draws, threshold=2.0, auto_refit=True,
     )
     np.testing.assert_allclose(rotation, np.eye(3), atol=0.002)

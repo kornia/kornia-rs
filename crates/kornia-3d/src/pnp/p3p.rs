@@ -64,7 +64,7 @@ use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64, SO3F32};
 use kornia_imgproc::calibration::distortion::PolynomialDistortion;
 
 use super::{PnPError, PnPResult, PnPSolver};
-use crate::pose::{cubic_roots, quadratic_roots};
+use crate::pose::{cubic_roots, quadratic_roots, ROOT_EPS};
 
 /// Number of correspondences the solver takes.
 const P3P_POINTS: usize = 3;
@@ -75,9 +75,6 @@ const REFINE_ITERATIONS: usize = 5;
 /// Stop the Newton steps once the summed law-of-cosines residuals drop below
 /// this fraction of the summed squared depths.
 const REFINE_RESIDUAL_TOL: f64 = 1e-10;
-/// Relative discriminant band of the line quadratics that counts as one
-/// double root, as the seven-point solver uses.
-const DOUBLE_ROOT_EPS: f64 = 32.0 * f64::EPSILON;
 
 /// Marker type for the Ding et al. (CVPR 2023) P3P solver.
 ///
@@ -87,8 +84,8 @@ const DOUBLE_ROOT_EPS: f64 = 32.0 * f64::EPSILON;
 /// [`solve_p3p_multi`] to get all of them.
 ///
 /// Besides the errors of [`solve_p3p_multi`], `solve` returns
-/// [`PnPError::InvalidInput`] when no pose with positive depths fits the
-/// three correspondences.
+/// [`PnPError::CheiralityCheckFailed`] when no pose with positive depths fits
+/// the three correspondences, as [`super::AP3P`] does.
 pub struct P3P;
 
 impl PnPSolver for P3P {
@@ -104,11 +101,7 @@ impl PnPSolver for P3P {
         solve_p3p_multi(points_world, points_image, k)?
             .into_iter()
             .next()
-            .ok_or_else(|| {
-                PnPError::InvalidInput(
-                    "P3P: no pose with positive depths fits the three correspondences".to_string(),
-                )
-            })
+            .ok_or(PnPError::CheiralityCheckFailed)
     }
 }
 
@@ -336,7 +329,7 @@ fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResu
             let ca = 1.0 / (w1 * w1 - b);
             let cb = 2.0 * (b * m12 - m02 * w1 + w0 * w1) * ca;
             let cc = (w0 * w0 - 2.0 * m02 * w0 - b + 1.0) * ca;
-            let (taus, n_taus) = quadratic_roots(1.0, cb, cc, DOUBLE_ROOT_EPS);
+            let (taus, n_taus) = quadratic_roots(1.0, cb, cc, ROOT_EPS);
             // `tau > 0.0` and `d0 >= 0.0` also drop NaN.
             for &tau in taus[..n_taus].iter().filter(|&&tau| tau > 0.0) {
                 let d2 = (a12 / (tau * (tau - 2.0 * m12) + 1.0)).sqrt();
@@ -352,7 +345,7 @@ fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResu
             let ca = 1.0 / (-a * w1 * w1 + 2.0 * a * m12 * w1 - a + 1.0);
             let cb = 2.0 * (a * m12 * w0 - m01 - a * w0 * w1) * ca;
             let cc = (1.0 - a * w0 * w0) * ca;
-            let (taus, n_taus) = quadratic_roots(1.0, cb, cc, DOUBLE_ROOT_EPS);
+            let (taus, n_taus) = quadratic_roots(1.0, cb, cc, ROOT_EPS);
             for &tau in taus[..n_taus].iter().filter(|&&tau| tau > 0.0) {
                 let d0 = (a01 / (tau * (tau - 2.0 * m01) + 1.0)).sqrt();
                 let d1 = tau * d0;
@@ -623,7 +616,7 @@ mod tests {
         assert!(solve_p3p_multi(&spread, &[image[0]; 3], &k)?.is_empty());
         assert!(matches!(
             P3P::solve(&collinear, &image, &k, None, &()),
-            Err(PnPError::InvalidInput(_))
+            Err(PnPError::CheiralityCheckFailed)
         ));
         Ok(())
     }
