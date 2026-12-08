@@ -17,16 +17,15 @@
 //! into its two lines through the adjugate of `C` and intersects each line
 //! with one conic: a quadratic per line. A few Newton steps polish the
 //! depths, and the rotation maps the world triangle's frame onto the camera
-//! one. The sign of the cubic's discriminant says whether the second line
-//! can be skipped. Up to four poses are returned, all with positive depths.
+//! one. Up to four poses are returned, all with positive depths.
 //!
 //! On well-posed samples it returns the same poses as [`super::ap3p`] (as
 //! many over a million random scenes of the paper's protocol, the same sets
 //! in this module's tests). On real samples it also finds the roots AP3P's
-//! quartic misses: on 300,000 random triples of EPOS queries, 585,585 of its
+//! quartic misses: on 300,000 random triples of EPOS queries, 585,603 of its
 //! poses reproject their three points within 1 px and 2 do not, against
 //! 568,569 and 3,859 for AP3P. On those triples a call inside RANSAC takes
-//! about 210 ns against AP3P's 232 ns (Apple Silicon, no output allocation)
+//! about 6 % less time than AP3P's (Apple Silicon, no output allocation)
 //! because RANSAC candidates skip the Rodrigues vector, which is about 35 ns
 //! of AP3P's call; the two solvers themselves take about the same time. The
 //! paper's 2.3× (on this machine, in the authors' C++ benchmark) is measured
@@ -67,9 +66,11 @@
 //!   of the camera-side edges, so it is a rotation whatever error the depths
 //!   keep; the reference's `Y X⁻¹` amplifies that error on thin triangles
 //!   into a non-rigid matrix. The translation fits the centroids.
-//! - The second line of a single-root cubic is skipped only once the first
-//!   line gave a pose that passed the polish and finiteness checks (the
-//!   reference counts poses before those checks).
+//! - Both lines are always intersected. The reference skips the second one
+//!   when the cubic has a single real root and the first line gave a pose,
+//!   but rounding can make a double root look single, and the second line
+//!   then holds a tangent solution, which can be the true pose. Checking
+//!   both lines costs 2 to 5 ns per call.
 //! - Non-finite inputs and collinear or coincident world points are
 //!   reported as [`PnPError::InvalidInput`] (the reference returns NaN
 //!   poses); NaN roots and depths are dropped, the polished depths must stay
@@ -338,21 +339,19 @@ fn p3p_from_bearings(
 
     // Any real root gives a degenerate conic through the solutions, except a
     // double root, whose lines can be imaginary: take the first root whose
-    // lines are real (the trigonometric one first when there are three). A
-    // single real root means one line already holds every real intersection.
-    let (roots, root_count, with_c2, single_real_root) =
-        if k3.abs() > ROOT_EPS * k2.abs().max(k1.abs()).max(k0.abs()) {
-            let inv = 1.0 / k3;
-            let (roots, n) = cubic_roots(1.0, k2 * inv, k1 * inv, k0 * inv);
-            (roots, n, false, n == 1)
-        } else {
-            // C2 is degenerate (e.g. an isosceles triangle seen symmetrically):
-            // s = ∞ is a root and the rest solve the remaining quadratic; C2
-            // itself comes last, and is the single real root when there is
-            // no other.
-            let (roots, n) = line_quadratic_roots(k2, k1, k0);
-            (roots, n, true, n == 0)
-        };
+    // lines are real (the trigonometric one first when there are three).
+    let (roots, root_count, with_c2) = if k3.abs() > ROOT_EPS * k2.abs().max(k1.abs()).max(k0.abs())
+    {
+        let inv = 1.0 / k3;
+        let (roots, n) = cubic_roots(1.0, k2 * inv, k1 * inv, k0 * inv);
+        (roots, n, false)
+    } else {
+        // C2 is degenerate (e.g. an isosceles triangle seen symmetrically):
+        // s = ∞ is a root and the rest solve the remaining quadratic; C2
+        // itself comes last.
+        let (roots, n) = line_quadratic_roots(k2, k1, k0);
+        (roots, n, true)
+    };
     let mut lines = None;
     for &s in &roots[..root_count] {
         lines = conic_lines(pencil(s));
@@ -375,8 +374,8 @@ fn p3p_from_bearings(
         m02,
         m12,
     };
-    let start = out.len();
 
+    // Both lines are intersected (see the module's departures).
     for [p0, p1, p2] in lines {
         // The line is p0 d2 + p1 d0 + p2 d1 = 0. Eliminate whichever of d0
         // and d2 has the larger coefficient; p0 = p1 = 0 is degenerate.
@@ -438,12 +437,6 @@ fn p3p_from_bearings(
                     push_pose([d0, d1, d2], &cosines, [x0, x1, x2], &world_frame, out);
                 }
             }
-        }
-        // With a single real cubic root, one line already holds every real
-        // intersection once it has any (counted after the polish and
-        // finiteness checks, see the module's departures).
-        if single_real_root && out.len() > start {
-            break;
         }
     }
     Ok(())
@@ -913,6 +906,11 @@ mod tests {
         // The first real root of the cubic gives imaginary lines.
         let root = [[-2.0, -1.0, 4.0], [0.0, 0.0, 4.0], [1.0, 0.0, 4.0]];
         assert_recovered_in_every_order(root, identity, origin, 1e-5)?;
+        // The cubic is (s + 1)(s - 5/4)²: rounding makes it look like it has
+        // one real root, and the true pose is a tangent solution on the second
+        // line. It is the one that also fits a fourth point at (1, 0.5, 5).
+        let tangent = [[-2.0, -2.0, 4.0], [-2.0, 1.0, 4.0], [0.0, 0.0, 4.0]];
+        assert_recovered_in_every_order(tangent, identity, origin, 1e-5)?;
         // A thin triangle 300 units away, where `Y X⁻¹` is far from a
         // rotation. The problem itself is ill-conditioned in f32: AP3P misses
         // the true pose by 1.4e-2 here, P3P by at most 5.6e-2.
