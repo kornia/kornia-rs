@@ -16,7 +16,7 @@ publish = false
 [dependencies]
 argh = { workspace = true }
 kornia = { workspace = true }
-kornia-tensor = { workspace = true }
+kornia-tensor = { workspace = true, features = ["rayon", "std"] }
 ort = { version = "=2.0.0-rc.11", default-features = false, features = [
   "half",
   "load-dynamic",

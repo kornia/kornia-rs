@@ -1,0 +1,26 @@
+[package]
+name = "lidar_odometry"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+description = { workspace = true }
+readme = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+license = { workspace = true }
+categories = { workspace = true }
+include = { workspace = true }
+publish = false
+
+[dependencies]
+argh = { workspace = true }
+kornia-3d = { workspace = true }
+kornia-algebra = { workspace = true }
+rayon = { workspace = true, optional = true }
+serde_json = { workspace = true }
+
+[features]
+default = ["rayon"]
+# Parallel kornia-3d paths; --no-default-features builds the serial example.
+rayon = ["dep:rayon", "kornia-3d/rayon"]

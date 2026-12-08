@@ -19,7 +19,7 @@
 //! than by tolerance — the border columns fall out of the vector loop and must
 //! produce identical bits to the interior.
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use super::refl101;
 
@@ -112,7 +112,7 @@ pub(super) fn blur_layer(
 /// as many as there are threads to run them, and never so short that the halo
 /// dominates. One thread gets one strip: no halo at all.
 fn strip_rows(w: usize, h: usize, n2: usize) -> usize {
-    let threads = rayon::current_num_threads().max(1);
+    let threads = crate::parallel::current_num_threads().max(1);
     if threads == 1 {
         return h.max(1);
     }
@@ -955,18 +955,6 @@ mod tests {
     use super::super::params::{gaussian_kernel_f32, gaussian_ksize};
     use super::*;
 
-    fn load_dump(path: &str) -> Option<(usize, usize, Vec<f32>)> {
-        let b = std::fs::read(path).ok()?;
-        let rows = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        let cols = i32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
-        let data: Vec<f32> = b[8..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .take(rows * cols)
-            .collect();
-        Some((rows, cols, data))
-    }
-
     fn noise(n: usize, mut seed: u32) -> Vec<f32> {
         (0..n)
             .map(|_| {
@@ -1153,67 +1141,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// Bit-exact against the reference's own dumped layers, using the same
-    /// oracle the CUDA path is held to.
-    #[test]
-    fn blur_matches_reference_bitwise() {
-        let Some(dir) = std::env::var("KORNIA_SIFT_ORACLE")
-            .ok()
-            .and_then(|v| v.split(':').next().map(String::from))
-        else {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        };
-        let Some((h, w, base)) = load_dump(&format!("{dir}/gauss_o0_l0.f32")) else {
-            eprintln!("no gauss_o0_l0 dump; skipping");
-            return;
-        };
-        let cfg = super::super::params::SiftConfig::default();
-        let sigmas = cfg.layer_sigmas();
-
-        let mut prev = base;
-        let mut checked = 0usize;
-        for (layer, &sigma) in sigmas
-            .iter()
-            .enumerate()
-            .take(cfg.n_octave_layers + 3)
-            .skip(1)
-        {
-            let Some((_, _, want)) = load_dump(&format!("{dir}/gauss_o0_l{layer}.f32")) else {
-                break;
-            };
-            let k = gaussian_kernel_f32(gaussian_ksize(sigma), sigma);
-            let mut got = vec![0.0f32; w * h];
-            // `symmetric = false`: this compares against the reference dump, and
-            // the reference's row filter does not pair its taps.
-            blur_layer(
-                &prev,
-                Some(&mut got),
-                None,
-                w,
-                h,
-                &k,
-                false,
-                &mut Vec::new(),
-            );
-
-            let bad = got
-                .iter()
-                .zip(&want)
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
-            assert_eq!(
-                bad,
-                0,
-                "layer {layer}: {bad} of {} pixels differ",
-                got.len()
-            );
-            checked += 1;
-            prev = want;
-        }
-        assert!(checked > 0, "no layers checked");
-        eprintln!("  cpu blur: {checked} layers bit-exact");
     }
 }

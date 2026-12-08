@@ -1,8 +1,5 @@
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
-use rayon::{
-    iter::{IndexedParallelIterator, ParallelIterator},
-    slice::ParallelSliceMut,
-};
 
 /// Hand-rolled per-row copy optimized for strided source reads on ARM64.
 ///

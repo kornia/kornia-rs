@@ -26,7 +26,7 @@
 //! bit-identical (the selections are exact; pinned in the tests). The CUDA
 //! kernels in `cuda/depth.rs` are code-generated from the same networks.
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 /// Window side of the flying-pixel test.
 pub(crate) const FLYING_KSIZE: usize = 3;
@@ -397,7 +397,8 @@ fn window_rows(y: usize, h: usize) -> [usize; FLYING_KSIZE] {
 
 /// Minimum rows per rayon task.
 fn min_rows(h: usize) -> usize {
-    h.div_ceil(rayon::current_num_threads() * 4).max(16)
+    h.div_ceil(crate::parallel::current_num_threads() * 4)
+        .max(16)
 }
 
 /// A SIMD mask row kernel: computes one mask row and returns `true`, or

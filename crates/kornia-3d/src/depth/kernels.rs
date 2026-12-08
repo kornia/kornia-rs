@@ -8,8 +8,8 @@
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
+use crate::parallel::prelude::*;
 use kornia_imgproc::simd::cpu_features;
-use rayon::prelude::*;
 
 use super::{DepthError, DepthImage, DepthSample};
 use crate::camera::PinholeCamera;
@@ -139,10 +139,15 @@ impl Dims {
     }
 }
 
-/// The `f32` pinhole constants of the CPU kernels: reciprocal focal lengths
-/// and principal point, all finite and the reciprocals non-zero.
+/// The `f32` pinhole constants of the CPU kernels: focal lengths, their
+/// reciprocals and the principal point, all finite and the reciprocals
+/// non-zero.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Intrinsics32 {
+    /// Focal length x (pixels).
+    pub fx: f32,
+    /// Focal length y (pixels).
+    pub fy: f32,
     /// `1 / fx`.
     pub inv_fx: f32,
     /// `1 / fy`.
@@ -156,11 +161,12 @@ pub(crate) struct Intrinsics32 {
 impl Intrinsics32 {
     /// Rejects a camera whose `f32` constants would not be finite and
     /// non-zero.
-    fn new(camera: &PinholeCamera) -> Result<Self, DepthError> {
+    pub(crate) fn new(camera: &PinholeCamera) -> Result<Self, DepthError> {
+        let (fx, fy) = (camera.fx as f32, camera.fy as f32);
         let inv_fx = (1.0 / camera.fx) as f32;
         let inv_fy = (1.0 / camera.fy) as f32;
         let (cx, cy) = (camera.cx as f32, camera.cy as f32);
-        let finite = [camera.fx as f32, camera.fy as f32, inv_fx, inv_fy, cx, cy]
+        let finite = [fx, fy, inv_fx, inv_fy, cx, cy]
             .iter()
             .all(|v| v.is_finite());
         if !finite || inv_fx == 0.0 || inv_fy == 0.0 {
@@ -172,6 +178,8 @@ impl Intrinsics32 {
             });
         }
         Ok(Self {
+            fx,
+            fy,
             inv_fx,
             inv_fy,
             cx,
@@ -218,30 +226,20 @@ pub(crate) fn register_params<T: DepthSample>(
             max: MAX_SPLAT_RADIUS,
         });
     }
-    // Validates the destination focal lengths; the reciprocals are unused.
-    Intrinsics32::new(dst_camera)?;
+    // Validates the destination camera; the reciprocals are unused.
+    let k = Intrinsics32::new(dst_camera)?;
     let dst_dims = Dims::new(dst.width(), dst.height())?;
-    // Column-major [c0.x, c0.y, c0.z, c1.x, ...]; r[3 * i + j] = R[i][j].
-    let m = dst_from_src.rotation.to_cols_array();
-    let mut r = [0.0f32; 9];
-    for i in 0..3 {
-        for j in 0..3 {
-            r[3 * i + j] = m[3 * j + i] as f32;
-        }
-    }
-    let tr = dst_from_src.translation;
-    let t = [tr.x as f32, tr.y as f32, tr.z as f32];
-    if !r.iter().chain(t.iter()).all(|v| v.is_finite()) {
-        return Err(DepthError::InvalidTransform);
-    }
+    let (r, t) = dst_from_src
+        .rows_f32()
+        .ok_or(DepthError::InvalidTransform)?;
     Ok(RegisterParams {
         src: src_params,
         r,
         t,
-        fx: dst_camera.fx as f32,
-        fy: dst_camera.fy as f32,
-        cx: dst_camera.cx as f32,
-        cy: dst_camera.cy as f32,
+        fx: k.fx,
+        fy: k.fy,
+        cx: k.cx,
+        cy: k.cy,
         width: dst_dims.width,
         height: dst_dims.height,
         radius: splat_radius as i32,
@@ -249,7 +247,8 @@ pub(crate) fn register_params<T: DepthSample>(
     })
 }
 
-/// Rejects images whose linear pixel index does not fit `u32`.
+/// Rejects images whose linear pixel index does not fit `u32` (up to
+/// `2^32` pixels; the TSDF keeps a lower `2^31` bound).
 pub(crate) fn check_pixel_index(width: usize, height: usize) -> Result<(), DepthError> {
     let max_pixels = u64::from(u32::MAX) + 1;
     match width.checked_mul(height) {

@@ -14,9 +14,9 @@ use crate::ptx_gate::ARCH;
 pub const MANIFEST_IN: &str = "Cargo.toml.in";
 /// `device/` files besides `src/` that decide the PTX.
 pub const INPUTS: &[&str] = &[MANIFEST_IN, "Cargo.lock", "rust-toolchain.toml"];
-/// Flags of the nested build (the ones `cargo oxide build` passes, plus
-/// `-Zalways-encode-mir`), after `-Z codegen-backend=<path>`.
-pub const RUSTFLAGS: &str = "-C opt-level=3 -C debug-assertions=off \
+/// Flags of the nested build, the ones `cargo oxide build` passes for a
+/// release-like build, after `-Z codegen-backend=<path>`.
+pub const RUSTFLAGS: &str = "-C opt-level=3 -C debug-assertions=off -C overflow-checks=off \
      -Z mir-enable-passes=-JumpThreading -Zalways-encode-mir -Csymbol-mangling-version=v0";
 /// First line of a stamped `kernels.ptx`, followed by the source hash in hex.
 pub const STAMP: &str = "// kornia-oxide-kernels source fnv1a64 ";

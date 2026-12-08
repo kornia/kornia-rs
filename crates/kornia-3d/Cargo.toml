@@ -14,6 +14,8 @@ publish = true
 [[bench]]
 harness = false
 name = "bench_linalg"
+# Compares faer's sequential and rayon dense paths.
+required-features = ["rayon"]
 
 [[bench]]
 harness = false
@@ -22,6 +24,14 @@ name = "bench_twoview"
 [[bench]]
 harness = false
 name = "bench_fundamental"
+
+[[bench]]
+harness = false
+name = "bench_pnp"
+
+[[bench]]
+harness = false
+name = "bench_ransac_driver"
 
 [[bench]]
 harness = false
@@ -41,6 +51,14 @@ name = "bench_voxel"
 
 [[bench]]
 harness = false
+name = "bench_lidar"
+
+[[bench]]
+harness = false
+name = "bench_tsdf"
+
+[[bench]]
+harness = false
 name = "bench_affine_camera"
 
 [[bench]]
@@ -57,13 +75,16 @@ cudarc = { workspace = true, optional = true }
 faer = { workspace = true }
 kiddo = { workspace = true }
 kornia-algebra = { workspace = true }
-kornia-image = { workspace = true }
+kornia-image = { workspace = true, features = ["std"] }
 kornia-imgproc = { workspace = true }
-kornia-tensor = { workspace = true, optional = true }
+kornia-oxide-kernels = { workspace = true }
+kornia-tensor = { workspace = true, features = ["std"], optional = true }
 log = { workspace = true }
 nalgebra = { workspace = true }
-rand = { workspace = true }
-rayon = { workspace = true }
+# `chacha`: `ChaCha12Rng`, the portable generator behind the two-view
+# estimator's child RNGs (`StdRng` may change algorithm in any rand release).
+rand = { workspace = true, features = ["chacha"] }
+rayon = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 
@@ -71,20 +92,37 @@ thiserror = { workspace = true }
 approx = { workspace = true }
 criterion = { workspace = true }
 kornia-io = { workspace = true }
-kornia-tensor = { workspace = true }
+kornia-tensor = { workspace = true, features = ["std"] }
+libm = { workspace = true }
+# Benches and tests that run kernels inside a pool; the library's own `rayon`
+# feature is separate.
+rayon = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
+default = ["rayon"]
 # CUDA-resident rectification and stereo matching. Rectification uploads the remap tables once and serves device frames through
 # kornia-imgproc's residency-dispatched remap — see CudaStereoRectifier's doc for the
 # CPU<->CUDA byte-exact contract. Also enables depth::CudaDepthProjector (device depth unprojection and
-# registration, bit-identical to the CPU).
+# registration, bit-identical to the CPU) and tsdf::CudaTsdfVolume / CudaSubmapTsdf (cuda-oxide
+# kernels, bit-identical to the CPU TSDF).
 cuda = [
   "dep:cudarc",
   "dep:kornia-tensor",
   "kornia-image/cuda",
   "kornia-imgproc/cuda",
+  "kornia-oxide-kernels/cuda",
+  "kornia-oxide-kernels/ptx",
   "kornia-tensor/cuda",
+]
+# Data-parallel kernels on the rayon pool (also faer's). Without it every
+# operation runs serially on the calling thread and computes the same result.
+rayon = [
+  "dep:rayon",
+  "faer/rayon",
+  "kornia-image/rayon",
+  "kornia-imgproc/rayon",
+  "kornia-tensor?/rayon",
 ]
 
 [lints.rust]

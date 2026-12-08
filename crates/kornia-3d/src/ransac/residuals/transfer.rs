@@ -15,8 +15,7 @@
 
 use kornia_algebra::Vec2F64;
 
-use super::{inclusive_cutoff, Coeffs, Points, Soa, DEGENERATE_EPS};
-use crate::ransac::Match2d2d;
+use super::{inclusive_cutoff, Coeffs, Soa, DEGENERATE_EPS};
 
 /// The transfer error of one correspondence: the scalar reference for the
 /// SIMD paths and the only scalar implementation.
@@ -48,33 +47,6 @@ fn homogeneous_w(h20: f64, h21: f64, h22: f64, x1: Vec2F64) -> f64 {
     w
 }
 
-/// Writes the transfer error of every correspondence into `out`.
-///
-/// Only the first `min(samples.len(), out.len())` entries are written.
-pub(crate) fn residuals(h: &Coeffs, samples: &[Match2d2d], out: &mut [f64]) {
-    let n = samples.len().min(out.len());
-    let pts = Points::Aos(&samples[..n]);
-    let out = &mut out[..n];
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is baseline on aarch64; `raw` describes `n` live
-    // correspondences, `out` holds `n` entries, and the kernel touches only
-    // complete lane groups below `n`.
-    let start = unsafe { neon_residuals(h, &pts.raw(), n, out.as_mut_ptr()) };
-    #[cfg(target_arch = "x86_64")]
-    let start = if super::x86_simd() {
-        // SAFETY: AVX2 and FMA were checked at runtime; same bounds as above.
-        unsafe { avx2_residuals(h, &pts.raw(), n, out.as_mut_ptr()) }
-    } else {
-        0
-    };
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let start = 0usize;
-    for (i, r) in out.iter_mut().enumerate().skip(start) {
-        let (x1, x2) = pts.pair(i);
-        *r = transfer(h, x1, x2);
-    }
-}
-
 /// Marks inliers (residual `<= thresh_sq`, finite) in `mask` and returns
 /// their count and residual sum, accumulated in index order.
 ///
@@ -87,37 +59,83 @@ pub(crate) fn score_inclusive(
     thresh_sq: f64,
     mask: &mut [bool],
 ) -> (usize, f64) {
+    let mut count = 0;
+    let mut sum = 0.0;
+    score_range(
+        h,
+        pts,
+        inclusive_cutoff(thresh_sq),
+        mask,
+        &mut count,
+        &mut sum,
+    );
+    (count, sum)
+}
+
+/// [`score_inclusive`] in SIMD-aligned chunks, returning `None` once the candidate
+/// provably cannot beat an incumbent with `best_count` inliers and residual
+/// sum `best_sum`.
+///
+/// A `Some` result equals [`score_inclusive`]'s, mask included. After `None`,
+/// mask entries past the last scored chunk are unspecified.
+pub(crate) fn score_inclusive_bounded(
+    h: &Coeffs,
+    pts: Soa<'_>,
+    thresh_sq: f64,
+    mask: &mut [bool],
+    best_count: usize,
+    best_sum: f64,
+) -> Option<(usize, f64)> {
     let n = pts.len().min(mask.len());
-    let pts = Points::Soa(pts.slice(0, n));
-    let mask = &mut mask[..n];
     let cutoff = inclusive_cutoff(thresh_sq);
-    let mut count = 0usize;
-    let mut sum = 0.0f64;
+    super::score_bounded(n, best_count, best_sum, |start, end, count, sum| {
+        score_range(
+            h,
+            pts.slice(start, end),
+            cutoff,
+            &mut mask[start..end],
+            count,
+            sum,
+        );
+    })
+}
+
+/// Inclusive scoring of every correspondence against `cutoff`, accumulating
+/// into `count` and `sum` in index order.
+#[inline]
+fn score_range(
+    h: &Coeffs,
+    pts: Soa<'_>,
+    cutoff: f64,
+    mask: &mut [bool],
+    count: &mut usize,
+    sum: &mut f64,
+) {
+    let n = pts.len().min(mask.len());
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is baseline on aarch64; `raw` describes `n` live
-    // correspondences, `mask` holds `n` entries, and the kernel touches only
-    // complete lane groups below `n`.
-    let start = unsafe { neon_score(h, &pts.raw(), n, cutoff, mask, &mut count, &mut sum) };
+    // correspondences, `mask` holds at least `n` entries, and the kernel
+    // touches only complete lane groups below `n`.
+    let start = unsafe { neon_score(h, &pts.raw(), n, cutoff, mask, count, sum) };
     #[cfg(target_arch = "x86_64")]
     let start = if super::x86_simd() {
         // SAFETY: AVX2 and FMA were checked at runtime; same bounds as above.
-        unsafe { avx2_score(h, &pts.raw(), n, cutoff, mask, &mut count, &mut sum) }
+        unsafe { avx2_score(h, &pts.raw(), n, cutoff, mask, count, sum) }
     } else {
         0
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let start = 0usize;
-    for (i, m) in mask.iter_mut().enumerate().skip(start) {
+    for (i, m) in mask.iter_mut().enumerate().take(n).skip(start) {
         let (x1, x2) = pts.pair(i);
         let r = transfer(h, x1, x2);
         let keep = r <= cutoff;
         *m = keep;
         if keep {
-            count += 1;
-            sum += r;
+            *count += 1;
+            *sum += r;
         }
     }
-    (count, sum)
 }
 
 // ---------------------------------------------------------------------------
@@ -128,46 +146,98 @@ pub(crate) fn score_inclusive(
 #[cfg(target_arch = "aarch64")]
 #[inline]
 #[target_feature(enable = "neon")]
-fn neon_transfer(
+fn neon_transfer<const SCALAR_ORDER: bool>(
     h: &[std::arch::aarch64::float64x2_t; 9],
     p: [std::arch::aarch64::float64x2_t; 4],
 ) -> std::arch::aarch64::float64x2_t {
     use std::arch::aarch64::*;
     let [x1, y1, x2, y2] = p;
-    let mx = vfmaq_f64(vfmaq_f64(h[2], x1, h[0]), y1, h[1]);
-    let my = vfmaq_f64(vfmaq_f64(h[5], x1, h[3]), y1, h[4]);
+    let (mx, my) = if SCALAR_ORDER {
+        (
+            vaddq_f64(vaddq_f64(vmulq_f64(h[0], x1), vmulq_f64(h[1], y1)), h[2]),
+            vaddq_f64(vaddq_f64(vmulq_f64(h[3], x1), vmulq_f64(h[4], y1)), h[5]),
+        )
+    } else {
+        (
+            vfmaq_f64(vfmaq_f64(h[2], x1, h[0]), y1, h[1]),
+            vfmaq_f64(vfmaq_f64(h[5], x1, h[3]), y1, h[4]),
+        )
+    };
     // Rounded as in `homogeneous_w`: the guard below must decide as it does
     // in the scalar code.
     let w = vfmaq_f64(vfmaq_f64(h[8], x1, h[6]), y1, h[7]);
     let one = vdupq_n_f64(1.0);
     let ok = vcgtq_f64(vabsq_f64(w), vdupq_n_f64(DEGENERATE_EPS));
     let iw = vdivq_f64(one, vbslq_f64(ok, w, one));
-    // x2 − mx·iw: the sign flip is harmless, the terms are squared.
-    let dx = vfmsq_f64(x2, mx, iw);
-    let dy = vfmsq_f64(y2, my, iw);
-    let dd = vfmaq_f64(vmulq_f64(dx, dx), dy, dy);
+    let dd = if SCALAR_ORDER {
+        // Refinement used the scalar residual. Preserve its rounding at the cutoff.
+        let dx = vsubq_f64(vmulq_f64(mx, iw), x2);
+        let dy = vsubq_f64(vmulq_f64(my, iw), y2);
+        vaddq_f64(vmulq_f64(dx, dx), vmulq_f64(dy, dy))
+    } else {
+        // x2 − mx·iw: the sign flip is harmless, the terms are squared.
+        let dx = vfmsq_f64(x2, mx, iw);
+        let dy = vfmsq_f64(y2, my, iw);
+        vfmaq_f64(vmulq_f64(dx, dx), dy, dy)
+    };
     vbslq_f64(ok, dd, vdupq_n_f64(f64::INFINITY))
 }
 
-/// Residuals of the leading complete lane groups; returns where the scalar
-/// tail starts.
-///
-/// # Safety
-/// `p` describes at least `n` live correspondences and `out` points at `n`
-/// writable f64.
+/// Append the indices `i` with `transfer(h, x1_i, x2_i) * inv <= bound`, in
+/// input order: the scalar refinement predicate, evaluated on SIMD lanes where
+/// the target has them. `inv` and `bound` are finite.
+pub(crate) fn collect_near(h: &Coeffs, pts: Soa<'_>, inv: f64, bound: f64, out: &mut Vec<usize>) {
+    debug_assert!(inv.is_finite() && bound.is_finite());
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64.
+    let start = unsafe { neon_collect_near(h, pts, inv, bound, out) };
+    #[cfg(target_arch = "x86_64")]
+    let start = if super::x86_simd() {
+        // SAFETY: AVX2 and FMA were checked at runtime.
+        unsafe { avx2_collect_near(h, pts, inv, bound, out) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let start = 0;
+    for i in start..pts.len() {
+        let (a, b) = pts.pair(i);
+        if transfer(h, a, b) * inv <= bound {
+            out.push(i);
+        }
+    }
+}
+
+/// [`collect_near`] over the leading complete lane groups; returns where the
+/// scalar tail starts.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn neon_residuals(h: &Coeffs, p: &super::Raw, n: usize, out: *mut f64) -> usize {
+fn neon_collect_near(
+    h: &Coeffs,
+    pts: Soa<'_>,
+    inv: f64,
+    bound: f64,
+    out: &mut Vec<usize>,
+) -> usize {
     use std::arch::aarch64::*;
     let hv = super::neon::broadcast(h);
-    let end = n - n % super::neon::LANES;
+    let raw = pts.raw();
+    let scale = vdupq_n_f64(inv);
+    let cutoff = vdupq_n_f64(bound);
     let mut i = 0;
-    while i < end {
-        // SAFETY: `i + 2 <= end <= n` correspondences and output slots.
-        unsafe { vst1q_f64(out.add(i), neon_transfer(&hv, super::neon::load(p, i))) };
-        i += super::neon::LANES;
+    while i + 2 <= pts.len() {
+        // SAFETY: two complete correspondences remain in all coordinate slices.
+        let points = unsafe { super::neon::load(&raw, i) };
+        let keep = vcleq_f64(vmulq_f64(neon_transfer::<true>(&hv, points), scale), cutoff);
+        if vgetq_lane_u64::<0>(keep) != 0 {
+            out.push(i);
+        }
+        if vgetq_lane_u64::<1>(keep) != 0 {
+            out.push(i + 1);
+        }
+        i += 2;
     }
-    end
+    i
 }
 
 /// Inclusive scoring of the leading complete lane groups; returns where the
@@ -196,7 +266,7 @@ unsafe fn neon_score(
         unsafe {
             vst1q_f64(
                 buf.as_mut_ptr(),
-                neon_transfer(&hv, super::neon::load(p, i)),
+                neon_transfer::<false>(&hv, super::neon::load(p, i)),
             )
         };
         for (k, &r) in buf.iter().enumerate() {
@@ -217,50 +287,81 @@ unsafe fn neon_score(
 // ---------------------------------------------------------------------------
 
 /// Transfer error of four correspondences, `+∞` where `w` is degenerate.
+/// With `SCALAR_ORDER`, every lane rounds as [`transfer`] does.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn avx2_transfer(
+fn avx2_transfer<const SCALAR_ORDER: bool>(
     h: &[std::arch::x86_64::__m256d; 9],
     p: [std::arch::x86_64::__m256d; 4],
 ) -> std::arch::x86_64::__m256d {
     use std::arch::x86_64::*;
     let [x1, y1, x2, y2] = p;
-    let mx = _mm256_fmadd_pd(x1, h[0], _mm256_fmadd_pd(y1, h[1], h[2]));
-    let my = _mm256_fmadd_pd(x1, h[3], _mm256_fmadd_pd(y1, h[4], h[5]));
+    // `(a·x + b·y) + c`, unfused, as `transfer` evaluates it.
+    let unfused =
+        |a, b, c| _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(a, x1), _mm256_mul_pd(b, y1)), c);
+    let (mx, my) = if SCALAR_ORDER {
+        (unfused(h[0], h[1], h[2]), unfused(h[3], h[4], h[5]))
+    } else {
+        (
+            _mm256_fmadd_pd(x1, h[0], _mm256_fmadd_pd(y1, h[1], h[2])),
+            _mm256_fmadd_pd(x1, h[3], _mm256_fmadd_pd(y1, h[4], h[5])),
+        )
+    };
     // Unfused, as in `homogeneous_w`: the guard below must decide as it does
     // in the scalar code, which cannot assume FMA.
-    let w = _mm256_add_pd(
-        _mm256_add_pd(_mm256_mul_pd(h[6], x1), _mm256_mul_pd(h[7], y1)),
-        h[8],
-    );
+    let w = unfused(h[6], h[7], h[8]);
     let one = _mm256_set1_pd(1.0);
     let abs = _mm256_andnot_pd(_mm256_set1_pd(-0.0), w);
     let ok = _mm256_cmp_pd::<_CMP_GT_OQ>(abs, _mm256_set1_pd(DEGENERATE_EPS));
     let iw = _mm256_div_pd(one, _mm256_blendv_pd(one, w, ok));
-    let dx = _mm256_fmsub_pd(mx, iw, x2);
-    let dy = _mm256_fmsub_pd(my, iw, y2);
-    let dd = _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx));
+    let dd = if SCALAR_ORDER {
+        // Refinement used the scalar residual. Preserve its rounding at the cutoff.
+        let dx = _mm256_sub_pd(_mm256_mul_pd(mx, iw), x2);
+        let dy = _mm256_sub_pd(_mm256_mul_pd(my, iw), y2);
+        _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy))
+    } else {
+        let dx = _mm256_fmsub_pd(mx, iw, x2);
+        let dy = _mm256_fmsub_pd(my, iw, y2);
+        _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx))
+    };
     _mm256_blendv_pd(_mm256_set1_pd(f64::INFINITY), dd, ok)
 }
 
-/// AVX2 version of [`neon_residuals`].
+/// AVX2 version of [`neon_collect_near`].
 ///
 /// # Safety
-/// AVX2 and FMA are available; otherwise as [`neon_residuals`].
+/// AVX2 and FMA are available.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn avx2_residuals(h: &Coeffs, p: &super::Raw, n: usize, out: *mut f64) -> usize {
+unsafe fn avx2_collect_near(
+    h: &Coeffs,
+    pts: Soa<'_>,
+    inv: f64,
+    bound: f64,
+    out: &mut Vec<usize>,
+) -> usize {
     use std::arch::x86_64::*;
     let hv = super::avx2::broadcast(h);
-    let end = n - n % super::avx2::LANES;
+    let raw = pts.raw();
+    let scale = _mm256_set1_pd(inv);
+    let cutoff = _mm256_set1_pd(bound);
     let mut i = 0;
-    while i < end {
-        // SAFETY: `i + 4 <= end <= n` correspondences and output slots.
-        unsafe { _mm256_storeu_pd(out.add(i), avx2_transfer(&hv, super::avx2::load(p, i))) };
+    while i + super::avx2::LANES <= pts.len() {
+        // SAFETY: AVX2 and FMA are available (caller), and four complete
+        // correspondences remain in all coordinate slices.
+        let points = unsafe { super::avx2::load(&raw, i) };
+        let scaled = _mm256_mul_pd(avx2_transfer::<true>(&hv, points), scale);
+        // Ordered: a NaN residual is never kept.
+        let keep = _mm256_cmp_pd::<_CMP_LE_OQ>(scaled, cutoff);
+        let mut bits = _mm256_movemask_pd(keep) as u32;
+        while bits != 0 {
+            out.push(i + bits.trailing_zeros() as usize);
+            bits &= bits - 1;
+        }
         i += super::avx2::LANES;
     }
-    end
+    i
 }
 
 /// AVX2 version of [`neon_score`].
@@ -288,7 +389,7 @@ unsafe fn avx2_score(
         unsafe {
             _mm256_storeu_pd(
                 buf.as_mut_ptr(),
-                avx2_transfer(&hv, super::avx2::load(p, i)),
+                avx2_transfer::<false>(&hv, super::avx2::load(p, i)),
             )
         };
         for (k, &r) in buf.iter().enumerate() {
@@ -308,6 +409,7 @@ unsafe fn avx2_score(
 mod tests {
     use super::*;
     use crate::ransac::residuals::sampson::tests::{close_px, soa_of, Lcg};
+    use crate::ransac::Match2d2d;
 
     fn h() -> Coeffs {
         [1.02, 0.03, 5.0, -0.02, 0.98, -3.0, 1e-5, -2e-5, 1.0]
@@ -354,21 +456,115 @@ mod tests {
     #[test]
     fn simd_matches_pointwise_on_random_scenes() {
         let m = scene(1500, 2);
-        let mut out = vec![0.0; m.len()];
-        residuals(&h(), &m, &mut out);
-        for (s, r) in m.iter().zip(&out) {
-            assert!(close_px(*r, transfer(&h(), s.x1, s.x2)), "{r}");
+        let [a, b, c, d] = soa_of(&m);
+        let mut mask = vec![false; m.len()];
+        let (count, sum) = score_inclusive(&h(), Soa::new(&a, &b, &c, &d), 4.0, &mut mask);
+        let mut expect_count = 0usize;
+        let mut expect_sum = 0.0f64;
+        for (s, &keep) in m.iter().zip(&mask) {
+            let r = transfer(&h(), s.x1, s.x2);
+            assert_eq!(keep, r <= 4.0);
+            if keep {
+                expect_count += 1;
+                expect_sum += r;
+            }
+        }
+        assert_eq!(count, expect_count);
+        assert!((sum - expect_sum).abs() <= 1e-9 * expect_sum.max(1.0));
+    }
+
+    #[test]
+    fn score_inclusive_matches_pointwise_for_every_short_length() {
+        let m = scene(9, 3);
+        for n in 0..=9 {
+            let [a, b, c, d] = soa_of(&m[..n]);
+            let mut mask = vec![false; n];
+            let (count, sum) = score_inclusive(&h(), Soa::new(&a, &b, &c, &d), 4.0, &mut mask);
+            let mut expect_count = 0usize;
+            let mut expect_sum = 0.0f64;
+            for (s, &keep) in m[..n].iter().zip(&mask) {
+                let r = transfer(&h(), s.x1, s.x2);
+                assert_eq!(keep, r <= 4.0, "n = {n}");
+                if keep {
+                    expect_count += 1;
+                    expect_sum += r;
+                }
+            }
+            assert_eq!(count, expect_count, "n = {n}");
+            assert!(
+                (sum - expect_sum).abs() <= 1e-9 * expect_sum.max(1.0),
+                "n = {n}"
+            );
         }
     }
 
     #[test]
-    fn residuals_matches_pointwise_for_every_short_length() {
-        let m = scene(9, 3);
-        for n in 0..=9 {
-            let mut out = vec![-1.0; n];
-            residuals(&h(), &m[..n], &mut out);
-            for (s, r) in m[..n].iter().zip(&out) {
-                assert!(close_px(*r, transfer(&h(), s.x1, s.x2)), "n = {n}");
+    fn bounded_equals_full_when_not_pruned() {
+        let m = scene(1003, 4);
+        let [a, b, c, d] = soa_of(&m);
+        let pts = Soa::new(&a, &b, &c, &d);
+        let mut full = vec![false; m.len()];
+        let (count, sum) = score_inclusive(&h(), pts, 4.0, &mut full);
+        let mut bounded = vec![false; m.len()];
+        let result = score_inclusive_bounded(&h(), pts, 4.0, &mut bounded, count, sum.next_up());
+        assert_eq!(result, Some((count, sum)));
+        assert_eq!(bounded, full);
+        assert_eq!(
+            score_inclusive_bounded(&h(), pts, 4.0, &mut bounded, count, sum),
+            None
+        );
+        assert_eq!(
+            score_inclusive_bounded(&h(), pts, 4.0, &mut bounded, count + 1, f64::MAX),
+            None
+        );
+    }
+
+    #[test]
+    fn bounded_transfer_skips_the_tail_of_a_losing_model() {
+        let zeros = [0.0; 131];
+        let ones = [1.0; 131];
+        let pts = Soa::new(&zeros, &zeros, &ones, &ones);
+        let eye = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let mut mask = [true; 131];
+        assert_eq!(
+            score_inclusive_bounded(&eye, pts, 1.0, &mut mask, 100, 0.0),
+            None
+        );
+        assert!(!mask[0]);
+        assert!(mask[130]);
+    }
+
+    #[test]
+    fn collect_near_matches_scalar_at_each_cutoff() {
+        let mut matches = scene(11, 5);
+        matches[3].x1.x = f64::NAN;
+        matches[7].x2.y = f64::INFINITY;
+        let [a, b, c, d] = soa_of(&matches);
+        let points = Soa::new(&a, &b, &c, &d);
+        let degenerate = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, DEGENERATE_EPS];
+        let mut chosen = Vec::new();
+        for model in [h(), degenerate] {
+            for inv in [0.0, 0.3, 4.0, f64::MAX] {
+                let residuals = matches
+                    .iter()
+                    .map(|pair| transfer(&model, pair.x1, pair.x2) * inv)
+                    .collect::<Vec<_>>();
+                let cutoffs = [0.0, 1.0].into_iter().chain(
+                    residuals
+                        .iter()
+                        .filter(|r| r.is_finite())
+                        .flat_map(|&r| [r, r.next_down()]),
+                );
+                for cutoff in cutoffs {
+                    let expected = residuals
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &r)| (r <= cutoff).then_some(i))
+                        .collect::<Vec<_>>();
+                    chosen.clear();
+                    collect_near(&model, points, inv, cutoff, &mut chosen);
+                    assert_eq!(chosen, expected, "inv = {inv}, cutoff = {cutoff}");
+                }
             }
         }
     }
@@ -391,9 +587,6 @@ mod tests {
                 "w = {}",
                 ws[k]
             );
-            let mut out = vec![0.0; m.len()];
-            residuals(hk, &m, &mut out);
-            assert_eq!(out[k], f64::INFINITY, "w = {}", ws[k]);
             let [a, b, c, d] = soa_of(&m);
             for t in [4.0, f64::INFINITY] {
                 let mut mask = vec![true; m.len()];
@@ -416,12 +609,6 @@ mod tests {
         let expect = transfer(h, s.x1, s.x2);
         for n in 1..=9 {
             let m = vec![s; n];
-            let mut out = vec![-1.0; n];
-            residuals(h, &m, &mut out);
-            assert!(
-                out.iter().all(|r| r.to_bits() == expect.to_bits()),
-                "n = {n}: batch {out:?}, pointwise {expect}"
-            );
             let [a, b, c, d] = soa_of(&m);
             let mut mask = vec![!expect.is_finite(); n];
             let (count, _) = score_inclusive(h, Soa::new(&a, &b, &c, &d), 4.0, &mut mask);
@@ -468,26 +655,33 @@ mod tests {
 
     #[test]
     fn score_inclusive_is_inclusive_and_writes_false() {
-        let m = scene(300, 5);
+        // Exact dyadic inputs under H = I so scalar and SIMD (FMA/non-FMA)
+        // produce bit-identical squared residuals at the threshold boundary.
+        let eye: Coeffs = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let mut m = Vec::with_capacity(17);
+        for i in 0..17 {
+            let dx = match i % 3 {
+                0 => 0.0, // residual = 0.0 < 4.0
+                1 => 2.0, // residual = 4.0 == 4.0 (exact boundary)
+                _ => 3.0, // residual = 9.0 > 4.0
+            };
+            m.push(Match2d2d::new(Vec2F64::ZERO, Vec2F64::new(dx, 0.0)));
+        }
         let [a, b, c, d] = soa_of(&m);
-        let mut out = vec![0.0; m.len()];
-        residuals(&h(), &m, &mut out);
-        let t = out[11];
+        let t = 4.0;
         let mut mask = vec![true; m.len()];
-        let (count, sum) = score_inclusive(&h(), Soa::new(&a, &b, &c, &d), t, &mut mask);
-        let expect: Vec<bool> = out.iter().map(|&r| r <= t).collect();
+        let (count, sum) = score_inclusive(&eye, Soa::new(&a, &b, &c, &d), t, &mut mask);
+        let residuals: Vec<f64> = m.iter().map(|s| transfer(&eye, s.x1, s.x2)).collect();
+        let expect: Vec<bool> = residuals.iter().map(|&r| r <= t).collect();
         assert_eq!(mask, expect);
         assert_eq!(count, expect.iter().filter(|&&k| k).count());
-        let s: f64 = out.iter().filter(|&&r| r <= t).sum();
-        assert!((sum - s).abs() <= 1e-9 * s.max(1.0));
+        let s: f64 = residuals.iter().filter(|&&r| r <= t).sum();
+        assert_eq!(sum, s);
     }
 
     #[test]
     fn epilogues_touch_only_the_scored_prefix() {
         let m = scene(37, 6);
-        let mut out = vec![-7.0; 50];
-        residuals(&h(), &m, &mut out);
-        assert!(out[37..].iter().all(|&r| r == -7.0));
         let [a, b, c, d] = soa_of(&m);
         let mut mask = vec![true; 50];
         let _ = score_inclusive(&h(), Soa::new(&a, &b, &c, &d), 4.0, &mut mask);

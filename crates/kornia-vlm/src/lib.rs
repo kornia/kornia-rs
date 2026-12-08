@@ -6,3 +6,6 @@ pub mod device;
 pub mod video;
 
 mod context;
+mod hub;
+
+pub use hub::HubError;

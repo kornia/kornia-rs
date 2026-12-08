@@ -531,7 +531,8 @@ works without the project's rules.
 
 **Every change:**
 
-1. Link an issue first (required). Tell the agent the issue number and which
+1. Ask to be assigned to the issue and wait until a core maintainer assigns it to you
+   (required, AI_POLICY.md section 6), then link it. Tell the agent the issue number and which
    skills apply (`AGENTS.md` lists when to read each).
 2. Before opening the PR run the local checks for your change (`pixi run pr-check` for Rust, or `pixi run skills-check` for docs/skills-only; see `kornia-workflow`), then have the agent self-review
    in a fresh session, or in a subagent with no authoring context (not a fork):

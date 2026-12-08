@@ -1,11 +1,29 @@
 //! When the sampling loop stops.
 //!
-//! Both policies here use the exact adaptive bound for sampling without
-//! replacement ([`adaptive_max_iters`]). They differ only in the legacy
-//! details of how the bound is updated, which phase A of #1171 preserves.
+//! All RANSAC entry points in this crate share [`AdaptiveCap`], which uses the
+//! exact adaptive bound for distinct sampling without replacement
+//! ([`adaptive_max_iters`]) in `f64`, with an optional stagnation limit (used
+//! only by [`crate::pose::TwoViewEstimator`]'s model-selection homography arm).
 
 use super::Termination;
 use crate::ransac::is_valid_confidence;
+
+/// Why a RANSAC sampling loop stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TerminationReason {
+    /// Fewer observations than a minimal sample, or a zero draw budget.
+    InsufficientSamples,
+    /// An accepted model during sampling matched every observation (100% inlier support).
+    FullSupport,
+    /// The adaptive without-replacement confidence bound, tightened by accepted
+    /// models during sampling, was met before `max_iterations`.
+    ConfidenceReached,
+    /// Stopped after the configured number of consecutive draws without a new best.
+    Stagnation,
+    /// Reached the configured maximum number of draws.
+    MaxIterations,
+}
 
 /// Recompute the adaptive iteration cap for distinct sampling without
 /// replacement. Returns the minimum of `current` and the analytic estimate.
@@ -43,81 +61,31 @@ pub(crate) fn adaptive_max_iters(
     ceiled.min(current).max(1)
 }
 
-/// Adaptive cap of the generic driver (`ransac::run`).
+/// Unified adaptive stopping policy shared by the generic driver, two-view
+/// presets, and PnP preset.
 ///
-/// Every accepted candidate with non-zero support tightens the cap. The cap
-/// may drop below the number of draws already made, which ends the loop
-/// after the current draw.
+/// Every new best tightens `cap` downward using the exact hypergeometric
+/// (without-replacement) probability of drawing an all-inlier minimal sample
+/// at `confidence`. Full support stops immediately after the current draw (when
+/// `confidence` is valid). An optional `stagnation` limit additionally stops
+/// after `limit` consecutive draws without a new best. With a minimum
+/// support ([`Self::with_min_support`]), a new best below it does not tighten
+/// the cap: stopping on a model the caller would reject only fails the run.
 #[derive(Debug, Clone)]
-pub(crate) struct GenericCap {
-    max_draws: u32,
-    population: usize,
-    sample_size: usize,
-    confidence: f64,
-}
-
-impl GenericCap {
-    /// A cap of `max_draws` draws, tightened at `confidence`.
-    pub(crate) fn new(
-        max_draws: u32,
-        population: usize,
-        sample_size: usize,
-        confidence: f64,
-    ) -> Self {
-        Self {
-            max_draws,
-            population,
-            sample_size,
-            confidence,
-        }
-    }
-}
-
-impl Termination for GenericCap {
-    #[inline]
-    fn done(&self, draws: usize) -> bool {
-        draws >= self.max_draws as usize
-    }
-
-    #[inline]
-    fn on_new_best(&mut self, support: usize, _draws: usize) {
-        if support > 0 {
-            let tightened = adaptive_max_iters(
-                support,
-                self.population,
-                self.sample_size,
-                self.confidence,
-                self.max_draws as usize,
-            ) as u32;
-            if tightened < self.max_draws {
-                self.max_draws = tightened;
-            }
-        }
-    }
-}
-
-/// Adaptive cap of the dedicated two-view loops (`pose::ransac_*`).
-///
-/// The cap never drops below the draws already made, full support stops
-/// after the current draw, and the homography loop additionally stops after
-/// `stagnation` draws without a new best.
-///
-/// Every new best tightens the current cap. The legacy essential and
-/// homography loops tightened the configured maximum instead; that gives the
-/// same cap in every state the loops reach, because a new best never has
-/// less support than the last one, the adaptive bound does not grow with
-/// support, and the cap never drops below the draws made.
-#[derive(Debug, Clone)]
-pub(crate) struct TwoViewCap {
+pub(crate) struct AdaptiveCap {
+    max_draws: usize,
     cap: usize,
     population: usize,
     sample_size: usize,
     confidence: f64,
     stagnation: Option<usize>,
+    min_support: usize,
     last_improvement: usize,
+    full_support: bool,
+    confidence_tightened: bool,
 }
 
-impl TwoViewCap {
+impl AdaptiveCap {
     /// A cap of `max_draws` draws, tightened at `confidence`.
     pub(crate) fn new(
         max_draws: usize,
@@ -126,12 +94,16 @@ impl TwoViewCap {
         confidence: f64,
     ) -> Self {
         Self {
+            max_draws,
             cap: max_draws,
             population,
             sample_size,
             confidence,
             stagnation: None,
+            min_support: 0,
             last_improvement: 0,
+            full_support: false,
+            confidence_tightened: false,
         }
     }
 
@@ -140,33 +112,112 @@ impl TwoViewCap {
         self.stagnation = Some(limit);
         self
     }
+
+    /// Tighten the cap only for a new best with at least `min_support`
+    /// inliers, the support the caller requires of the returned model.
+    pub(crate) fn with_min_support(mut self, min_support: usize) -> Self {
+        self.min_support = min_support;
+        self
+    }
+
+    /// Update the cap when sampling draws uniformly without replacement from a
+    /// valid subset of size `self.population` out of `total_population`
+    /// observations.
+    ///
+    /// `valid_support` (inliers inside the sampling subset) drives the
+    /// without-replacement confidence bound so un-sampleable observations do
+    /// not make stopping optimistic, while `total_support == total_population`
+    /// triggers [`TerminationReason::FullSupport`].
+    #[inline]
+    pub(crate) fn on_new_best_filtered(
+        &mut self,
+        total_support: usize,
+        valid_support: usize,
+        total_population: usize,
+        draws: usize,
+    ) {
+        self.last_improvement = draws;
+        if !is_valid_confidence(self.confidence) {
+            return;
+        }
+        if total_support == total_population && self.population >= self.sample_size {
+            self.full_support = true;
+            self.cap = self.cap.min(draws.max(1));
+            return;
+        }
+        if total_support < self.min_support {
+            return;
+        }
+        let tightened = adaptive_max_iters(
+            valid_support,
+            self.population,
+            self.sample_size,
+            self.confidence,
+            self.cap,
+        );
+        if tightened < self.cap {
+            self.cap = tightened;
+            self.confidence_tightened = true;
+        }
+    }
 }
 
-impl Termination for TwoViewCap {
+impl Termination for AdaptiveCap {
     #[inline]
     fn done(&self, draws: usize) -> bool {
         draws >= self.cap
             || self
                 .stagnation
-                .is_some_and(|limit| draws - self.last_improvement >= limit)
+                .is_some_and(|limit| draws.saturating_sub(self.last_improvement) >= limit)
     }
 
     #[inline]
     fn on_new_best(&mut self, support: usize, draws: usize) {
         self.last_improvement = draws;
-        if support == self.population {
-            // Finish this draw's remaining candidates, then stop.
-            self.cap = draws;
+        if !is_valid_confidence(self.confidence) {
             return;
         }
-        self.cap = adaptive_max_iters(
+        if support == self.population && self.population >= self.sample_size {
+            self.full_support = true;
+            // Finish this draw's remaining candidates, then stop.
+            self.cap = self.cap.min(draws.max(1));
+            return;
+        }
+        if support < self.min_support {
+            return;
+        }
+        let tightened = adaptive_max_iters(
             support,
             self.population,
             self.sample_size,
             self.confidence,
             self.cap,
-        )
-        .max(draws);
+        );
+        if tightened < self.cap {
+            self.cap = tightened;
+            self.confidence_tightened = true;
+        }
+    }
+
+    #[inline]
+    fn reason(&self, draws: usize) -> TerminationReason {
+        if self.max_draws == 0 || self.population < self.sample_size {
+            return TerminationReason::InsufficientSamples;
+        }
+        if self.full_support {
+            return TerminationReason::FullSupport;
+        }
+        if self
+            .stagnation
+            .is_some_and(|limit| draws.saturating_sub(self.last_improvement) >= limit)
+            && draws < self.cap
+        {
+            return TerminationReason::Stagnation;
+        }
+        if self.confidence_tightened && draws >= self.cap && draws < self.max_draws {
+            return TerminationReason::ConfidenceReached;
+        }
+        TerminationReason::MaxIterations
     }
 }
 
@@ -195,60 +246,86 @@ mod tests {
         assert_eq!(adaptive_max_iters(8, 10, 8, 1.0, 500), 500);
         assert_eq!(adaptive_max_iters(8, 10, 8, 0.999_999, 100), 100);
         // NaN disables adaptive stopping, as `RansacConfig::confidence`
-        // documents, including at full support (which used to return 1).
+        // documents, including at full support.
         assert_eq!(adaptive_max_iters(8, 10, 8, f64::NAN, 500), 500);
         assert_eq!(adaptive_max_iters(10, 10, 8, f64::NAN, 500), 500);
     }
 
     #[test]
-    fn generic_cap_tightens_below_completed_draws_and_ignores_zero_support() {
-        let mut cap = GenericCap::new(1000, 10, 8, 0.999);
+    fn adaptive_cap_ignores_zero_support_and_invalid_confidence() {
+        let mut cap = AdaptiveCap::new(1000, 10, 8, 0.999);
         cap.on_new_best(0, 5);
         assert!(!cap.done(999));
-        // Full support gives the analytic bound 1, below the draws made.
-        cap.on_new_best(10, 5);
-        assert!(cap.done(5));
-        assert!(cap.done(1));
+        assert_eq!(cap.reason(1000), TerminationReason::MaxIterations);
+
+        let mut disabled = AdaptiveCap::new(50, 10, 4, 1.0);
+        disabled.on_new_best(10, 1);
+        assert!(!disabled.done(49));
+        assert!(disabled.done(50));
+        assert_eq!(disabled.reason(50), TerminationReason::MaxIterations);
     }
 
     #[test]
-    fn two_view_cap_never_drops_below_completed_draws() {
-        let mut cap = TwoViewCap::new(1000, 10, 8, 0.999_999);
-        cap.on_new_best(8, 700);
-        // The analytic bound (615) is below the draws made (700).
-        assert!(!cap.done(699));
-        assert!(cap.done(700));
-    }
-
-    #[test]
-    fn two_view_cap_full_support_stops_after_the_current_draw() {
-        let mut cap = TwoViewCap::new(1000, 50, 4, 0.99);
+    fn adaptive_cap_reports_full_support_and_confidence_reached() {
+        let mut cap = AdaptiveCap::new(1000, 50, 4, 0.99);
         cap.on_new_best(50, 3);
-        assert!(!cap.done(2));
         assert!(cap.done(3));
+        assert_eq!(cap.reason(3), TerminationReason::FullSupport);
+
+        let mut cap2 = AdaptiveCap::new(1000, 10, 8, 0.999_999);
+        cap2.on_new_best(8, 1);
+        assert!(!cap2.done(614) && cap2.done(615));
+        assert_eq!(cap2.reason(615), TerminationReason::ConfidenceReached);
+        cap2.on_new_best(9, 3);
+        assert!(!cap2.done(61) && cap2.done(62));
+        assert_eq!(cap2.reason(62), TerminationReason::ConfidenceReached);
     }
 
     #[test]
-    fn two_view_cap_tightens_the_current_cap() {
-        let mut cap = TwoViewCap::new(1000, 10, 8, 0.999_999);
-        // min(1000, 615) = 615 at 8 inliers.
+    fn adaptive_cap_keeps_drawing_below_the_minimum_support() {
+        let mut cap = AdaptiveCap::new(1000, 10, 8, 0.999_999).with_min_support(9);
+        // Support 8 would cap the run at 615 draws; below the minimum it
+        // leaves the cap alone.
         cap.on_new_best(8, 1);
-        assert!(!cap.done(614) && cap.done(615));
-        // An equal-support best, e.g. a lower residual, keeps it.
-        cap.on_new_best(8, 2);
-        assert!(!cap.done(614) && cap.done(615));
-        // More support tightens it further: q = C(9, 8) / C(10, 8) = 1/5.
+        assert!(!cap.done(999) && cap.done(1000));
+        // At the minimum the cap tightens as without one.
         cap.on_new_best(9, 3);
         assert!(!cap.done(61) && cap.done(62));
+        assert_eq!(cap.reason(62), TerminationReason::ConfidenceReached);
     }
 
     #[test]
-    fn two_view_cap_stagnation_counts_draws_since_the_last_best() {
-        let mut cap = TwoViewCap::new(10_000, 1000, 4, 0.99).with_stagnation(200);
+    fn adaptive_cap_stagnation_counts_draws_since_the_last_best() {
+        let mut cap = AdaptiveCap::new(10_000, 1000, 4, 0.99).with_stagnation(200);
         assert!(!cap.done(199));
         assert!(cap.done(200));
+        assert_eq!(cap.reason(200), TerminationReason::Stagnation);
         cap.on_new_best(10, 150);
         assert!(!cap.done(349));
         assert!(cap.done(350));
+        assert_eq!(cap.reason(350), TerminationReason::Stagnation);
+    }
+
+    #[test]
+    fn adaptive_cap_filtered_uses_valid_support_and_distinguishes_full_support() {
+        // 10 total points, 6 sampleable (4 un-sampleable), sample_size = 4.
+        let mut cap = AdaptiveCap::new(1000, 6, 4, 0.999);
+        // 7 total inliers, but only 3 of them are sampleable (< sample_size = 4):
+        // must NOT tighten the cap.
+        cap.on_new_best_filtered(7, 3, 10, 1);
+        assert!(!cap.done(999));
+        assert_eq!(cap.reason(1000), TerminationReason::MaxIterations);
+
+        // All 6 sampleable points are inliers, but 2 un-sampleable points are not
+        // (total_support = 8 < 10): stops via ConfidenceReached, not FullSupport.
+        cap.on_new_best_filtered(8, 6, 10, 2);
+        assert!(cap.done(2));
+        assert_eq!(cap.reason(2), TerminationReason::ConfidenceReached);
+
+        // When all 10 observations are inliers, reports FullSupport.
+        let mut cap_full = AdaptiveCap::new(1000, 6, 4, 0.999);
+        cap_full.on_new_best_filtered(10, 6, 10, 2);
+        assert!(cap_full.done(2));
+        assert_eq!(cap_full.reason(2), TerminationReason::FullSupport);
     }
 }

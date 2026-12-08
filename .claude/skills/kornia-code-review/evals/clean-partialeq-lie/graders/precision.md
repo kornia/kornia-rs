@@ -214,10 +214,10 @@ diff --git a/crates/kornia-algebra/src/lie/so3.rs b/crates/kornia-algebra/src/li
 index 9b019de5..b6b9ca21 100644
 --- a/crates/kornia-algebra/src/lie/so3.rs
 +++ b/crates/kornia-algebra/src/lie/so3.rs
-@@ -57,7 +57,12 @@ const SMALL_ANGLE_EPSILON: f32 = 1.0e-8;
- ///   There is no globally continuous way to make this choice — discontinuities
+@@ -64,7 +64,12 @@ const SMALL_ANGLE_EPSILON: f32 = 1.0e-8;
  ///   (quaternion sign flips) are unavoidable over the full rotation group.
- /// - After repeated multiplications, call `q.normalize()` to prevent drift off S³.
+ /// - Composition (`*`) keeps `|q|` at 1 to second order (Sophus's rule); call
+ ///   `q.normalize()` after building from a raw, non-unit quaternion.
 -#[derive(Debug, Clone, Copy)]
 +///
 +/// Note regarding `PartialEq`:
@@ -236,4 +236,4 @@ new file mode 100644
 +`SO3F32`, `RxSO3F32`, `SE3F32` and `Sim3F32` derive `PartialEq`, so `kornia-algebra` builds with `--all-features`.
 ```
 
-<!-- skill_evals.py sync: 1d9f6bae59cac6a1 -->
+<!-- skill_evals.py sync: faf4daf8c61b1717 -->

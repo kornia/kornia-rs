@@ -44,6 +44,8 @@ zlib = "*"
 gstreamer = "*"
 gst-plugins-base = "*"
 gst-plugins-good = "*"
+gst-plugins-bad = "*"  # h264parse, for VideoWriter::new's tests
+gst-plugins-ugly = "*"  # x264enc, for VideoWriter::new's tests
 nasm = "*"
 
 [feature.rust.activation]

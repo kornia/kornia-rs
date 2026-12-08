@@ -18,7 +18,7 @@ argh = { workspace = true }
 ctrlc = { workspace = true }
 glam = { workspace = true }
 kornia = { workspace = true, features = ["v4l"] }
-kornia-3d = { workspace = true }
+kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }
 kornia-apriltag = { workspace = true }
 rerun = { workspace = true }

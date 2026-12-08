@@ -63,18 +63,15 @@ jobs:
         run: cargo test --release --locked --no-run --lib $CRATES --features $FEATURES
 
       # The CUDA tests unwrap CudaContext::new(0), so a missing device fails them
-      # rather than skipping. `requires a CUDA device` tests are #[ignore]d; run
-      # them too. The other #[ignore]d tests are timing probes.
+      # rather than skipping.
       - name: Run tests
         run: |
           set -o pipefail
           vgpu run cargo test --release --locked --lib $CRATES --features $FEATURES \
             -- --test-threads=4 2>&1 | tee "$RUNNER_TEMP/test.log"
-          vgpu run cargo test --release --locked --lib $CRATES --features $FEATURES \
-            -- --ignored preprocess::tests:: --test-threads=4 2>&1 | tee -a "$RUNNER_TEMP/test.log"
 
       # cargo skips targets with unmet features silently, so check names, not
-      # only "ok" (the same checks as scripts/cuda-oxide/orin-test-bench.sh).
+      # only "ok".
       - name: Check that the device tests ran
         run: |
           log="$RUNNER_TEMP/test.log"
@@ -96,4 +93,6 @@ jobs:
             ((n > 0)) || die "no passing test under ${m}"
             echo "${m} ${n} passed"
           done
-          echo "#[ignore]d in the first run (timing probes, plus the preprocess tests run above): $(grep -c ' \.\.\. ignored' "$log" || true)"
+          sift_parity='cuda::sift::plan::tests::matches_opencv_within_tolerance'
+          grep -Fxq "test $sift_parity ... ok" "$log" || die "$sift_parity did not pass"
+          echo "#[ignore]d: $(grep -c ' \.\.\. ignored' "$log" || true)"

@@ -16,15 +16,8 @@
 
 use kornia_algebra::Vec2F64;
 
-use super::{inclusive_cutoff, Coeffs, Points, Soa, DEGENERATE_EPS};
-use crate::ransac::Match2d2d;
+use super::{inclusive_cutoff, Coeffs, Soa, DEGENERATE_EPS};
 
-/// Correspondences per pruning check of [`count_below`].
-const COUNT_CHUNK: usize = 128;
-/// Correspondences per pruning check of [`score_inclusive_bounded`]; a
-/// multiple of every lane width, so chunked and full scoring accumulate the
-/// same residuals in the same order.
-const BOUNDED_CHUNK: usize = 64;
 /// Correspondences per pruning check of [`support_upper_bound`].
 const BOUND_CHUNK: usize = 32;
 /// Threshold inflation of the upper bound: `e² <= t'·d` rounds three times
@@ -120,50 +113,6 @@ pub(crate) fn sampson(f: &Coeffs, x1: Vec2F64, x2: Vec2F64) -> f64 {
     guarded(e_sq, d)
 }
 
-/// Writes the Sampson distance of every correspondence into `out`.
-///
-/// Only the first `min(samples.len(), out.len())` entries are written.
-pub(crate) fn residuals(f: &Coeffs, samples: &[Match2d2d], out: &mut [f64]) {
-    let n = samples.len().min(out.len());
-    residuals_range(f, Points::Aos(&samples[..n]), &mut out[..n]);
-}
-
-/// Counts correspondences with residual `< threshold` (strict), writing every
-/// residual into `out`.
-///
-/// Before scoring and after every 128 correspondences, returns `None` once
-/// the count plus the unscored remainder is `<= prune_at`, so `Some(count)`
-/// implies `count > prune_at` (an empty `samples` gives `None`). Non-finite
-/// residuals are never counted. Only the first `samples.len()` entries of
-/// `out` are touched. Also `None`, with nothing written, if `out` is shorter
-/// than `samples`; callers size `out` first.
-pub(crate) fn count_below(
-    f: &Coeffs,
-    samples: &[Match2d2d],
-    out: &mut [f64],
-    threshold: f64,
-    prune_at: usize,
-) -> Option<usize> {
-    let n = samples.len();
-    if out.len() < n || n <= prune_at {
-        return None;
-    }
-    let mut count = 0usize;
-    let mut start = 0usize;
-    while start < n {
-        let end = (start + COUNT_CHUNK).min(n);
-        residuals_range(f, Points::Aos(&samples[start..end]), &mut out[start..end]);
-        count += out[start..end].iter().filter(|&&r| r < threshold).count();
-        if count + (n - end) <= prune_at {
-            return None;
-        }
-        start = end;
-    }
-    // Every chunk end checked `count + rest > prune_at`, and `n > prune_at`
-    // means the loop ran.
-    Some(count)
-}
-
 /// Marks inliers (residual `<= thresh_sq`, finite) in `mask` and returns
 /// their count and residual sum, accumulated in index order.
 ///
@@ -181,7 +130,7 @@ pub(crate) fn score_inclusive(
     let mut sum = 0.0f64;
     score_range(
         f,
-        Points::Soa(pts.slice(0, n)),
+        pts.slice(0, n),
         inclusive_cutoff(thresh_sq),
         &mut mask[..n],
         &mut count,
@@ -190,7 +139,7 @@ pub(crate) fn score_inclusive(
     (count, sum)
 }
 
-/// [`score_inclusive`] in 64-correspondence chunks, returning `None` once the
+/// [`score_inclusive`] in SIMD-aligned chunks, returning `None` once the
 /// candidate provably cannot beat an incumbent with `best_count` inliers and
 /// residual sum `best_sum` (more inliers wins; equal counts need a strictly
 /// smaller sum).
@@ -207,34 +156,16 @@ pub(crate) fn score_inclusive_bounded(
 ) -> Option<(usize, f64)> {
     let n = pts.len().min(mask.len());
     let cutoff = inclusive_cutoff(thresh_sq);
-    // `possible` inliers with residual sum at least `sum` cannot win.
-    let beaten = |possible: usize, sum: f64| {
-        possible < best_count || (possible == best_count && sum >= best_sum)
-    };
-    // Checked before scoring too, so an empty or short candidate is pruned
-    // even when no chunk runs.
-    if beaten(n, 0.0) {
-        return None;
-    }
-    let mut count = 0usize;
-    let mut sum = 0.0f64;
-    let mut start = 0usize;
-    while start < n {
-        let end = (start + BOUNDED_CHUNK).min(n);
+    super::score_bounded(n, best_count, best_sum, |start, end, count, sum| {
         score_range(
             f,
-            Points::Soa(pts.slice(start, end)),
+            pts.slice(start, end),
             cutoff,
             &mut mask[start..end],
-            &mut count,
-            &mut sum,
+            count,
+            sum,
         );
-        if beaten(count + (n - end), sum) {
-            return None;
-        }
-        start = end;
-    }
-    Some((count, sum))
+    })
 }
 
 /// Upper bound on the number of correspondences with residual `<= thresh`,
@@ -248,7 +179,7 @@ pub(crate) fn score_inclusive_bounded(
 /// trivial `Some(pts.len())`.
 pub(crate) fn support_upper_bound(
     f: &Coeffs,
-    pts: Points<'_>,
+    pts: Soa<'_>,
     thresh: f64,
     prune_at: usize,
 ) -> Option<usize> {
@@ -288,38 +219,13 @@ pub(crate) fn support_upper_bound(
     (count > prune_at).then_some(count)
 }
 
-/// Writes residuals for every correspondence of `pts` into `out`
-/// (`out.len() == pts.len()`).
-#[inline]
-fn residuals_range(f: &Coeffs, pts: Points<'_>, out: &mut [f64]) {
-    let n = pts.len().min(out.len());
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is baseline on aarch64; `raw` describes `n` live
-    // correspondences, `out` holds at least `n` entries, and the kernel
-    // touches only complete lane groups below `n`.
-    let start = unsafe { neon_residuals(f, &pts.raw(), n, out.as_mut_ptr()) };
-    #[cfg(target_arch = "x86_64")]
-    let start = if super::x86_simd() {
-        // SAFETY: AVX2 and FMA were checked at runtime; same bounds as above.
-        unsafe { avx2_residuals(f, &pts.raw(), n, out.as_mut_ptr()) }
-    } else {
-        0
-    };
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let start = 0usize;
-    for (i, r) in out.iter_mut().enumerate().take(n).skip(start) {
-        let (x1, x2) = pts.pair(i);
-        *r = sampson(f, x1, x2);
-    }
-}
-
 /// Inclusive scoring of every correspondence of `pts` against `cutoff`
 /// (already passed through `inclusive_cutoff`), accumulating into
 /// `count`/`sum` in index order (`mask.len() == pts.len()`).
 #[inline]
 fn score_range(
     f: &Coeffs,
-    pts: Points<'_>,
+    pts: Soa<'_>,
     cutoff: f64,
     mask: &mut [bool],
     count: &mut usize,
@@ -396,30 +302,6 @@ fn neon_guarded(
     let ok = vcgtq_f64(d, vdupq_n_f64(DEGENERATE_EPS));
     let q = vdivq_f64(e_sq, vbslq_f64(ok, d, vdupq_n_f64(1.0)));
     vbslq_f64(ok, q, e_sq)
-}
-
-/// Residuals of the leading complete lane groups; returns where the scalar
-/// tail starts.
-///
-/// # Safety
-/// `p` describes at least `n` live correspondences and `out` points at `n`
-/// writable f64.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn neon_residuals(f: &Coeffs, p: &super::Raw, n: usize, out: *mut f64) -> usize {
-    use std::arch::aarch64::*;
-    let fv = super::neon::broadcast(f);
-    let end = n - n % super::neon::LANES;
-    let mut i = 0;
-    while i < end {
-        // SAFETY: `i + 2 <= end <= n` correspondences and output slots.
-        unsafe {
-            let (e_sq, d) = neon_terms(&fv, super::neon::load(p, i));
-            vst1q_f64(out.add(i), neon_guarded(e_sq, d));
-        }
-        i += super::neon::LANES;
-    }
-    end
 }
 
 /// Inclusive scoring of the leading complete lane groups; returns where the
@@ -549,28 +431,6 @@ fn avx2_guarded(
     _mm256_blendv_pd(e_sq, q, ok)
 }
 
-/// AVX2 version of [`neon_residuals`].
-///
-/// # Safety
-/// AVX2 and FMA are available; otherwise as [`neon_residuals`].
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn avx2_residuals(f: &Coeffs, p: &super::Raw, n: usize, out: *mut f64) -> usize {
-    use std::arch::x86_64::*;
-    let fv = super::avx2::broadcast(f);
-    let end = n - n % super::avx2::LANES;
-    let mut i = 0;
-    while i < end {
-        // SAFETY: `i + 4 <= end <= n` correspondences and output slots.
-        unsafe {
-            let (e_sq, d) = avx2_terms(&fv, super::avx2::load(p, i));
-            _mm256_storeu_pd(out.add(i), avx2_guarded(e_sq, d));
-        }
-        i += super::avx2::LANES;
-    }
-    end
-}
-
 /// AVX2 version of [`neon_score`].
 ///
 /// # Safety
@@ -657,6 +517,7 @@ unsafe fn avx2_upper_bound(
 pub(crate) mod tests {
     use super::*;
     use crate::ransac::residuals::split_xy;
+    use crate::ransac::Match2d2d;
 
     /// xorshift64, so the tests need no RNG dependency.
     pub(crate) struct Lcg(pub(crate) u64);
@@ -711,10 +572,6 @@ pub(crate) mod tests {
         [a, b, c, d]
     }
 
-    fn close(a: f64, b: f64) -> bool {
-        a == b || (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-300)
-    }
-
     /// Fused and unfused arithmetic differ by rounding, which `e = x2ᵀFx1`
     /// amplifies relative to tiny residuals; compare distances (√ of the
     /// squared residual) to 1e-9 px instead.
@@ -755,27 +612,48 @@ pub(crate) mod tests {
         assert_eq!(r, 4.0);
     }
 
-    /// The scalar code rounds as the active SIMD core does, so batch and
-    /// pointwise residuals are bit-identical.
+    /// The scalar code rounds as the active SIMD core does, so batch
+    /// scoring matches pointwise residuals bit-for-bit.
     #[test]
     fn simd_matches_pointwise_on_random_scenes() {
         let (f, m) = scene(1500, 2);
-        let mut out = vec![0.0; m.len()];
-        residuals(&f, &m, &mut out);
-        for (s, r) in m.iter().zip(&out) {
-            assert_eq!(r.to_bits(), sampson(&f, s.x1, s.x2).to_bits(), "{r}");
+        let [a, b, c, d] = soa_of(&m);
+        let pts = Soa::new(&a, &b, &c, &d);
+        let mut mask = vec![false; m.len()];
+        let (count, sum) = score_inclusive(&f, pts, 4.0, &mut mask);
+        let mut expect_count = 0usize;
+        let mut expect_sum = 0.0f64;
+        for (s, &keep) in m.iter().zip(&mask) {
+            let r = sampson(&f, s.x1, s.x2);
+            assert_eq!(keep, r <= 4.0);
+            if keep {
+                expect_count += 1;
+                expect_sum += r;
+            }
         }
+        assert_eq!(count, expect_count);
+        assert_eq!(sum.to_bits(), expect_sum.to_bits());
     }
 
     #[test]
-    fn residuals_matches_pointwise_for_every_short_length() {
+    fn score_inclusive_matches_pointwise_for_every_short_length() {
         let (f, m) = scene(9, 3);
         for n in 0..=9 {
-            let mut out = vec![-1.0; n];
-            residuals(&f, &m[..n], &mut out);
-            for (s, r) in m[..n].iter().zip(&out) {
-                assert_eq!(r.to_bits(), sampson(&f, s.x1, s.x2).to_bits(), "n = {n}");
+            let [a, b, c, d] = soa_of(&m[..n]);
+            let mut mask = vec![false; n];
+            let (count, sum) = score_inclusive(&f, Soa::new(&a, &b, &c, &d), 4.0, &mut mask);
+            let mut expect_count = 0usize;
+            let mut expect_sum = 0.0f64;
+            for (s, &keep) in m[..n].iter().zip(&mask) {
+                let r = sampson(&f, s.x1, s.x2);
+                assert_eq!(keep, r <= 4.0, "n = {n}");
+                if keep {
+                    expect_count += 1;
+                    expect_sum += r;
+                }
             }
+            assert_eq!(count, expect_count, "n = {n}");
+            assert_eq!(sum.to_bits(), expect_sum.to_bits(), "n = {n}");
         }
     }
 
@@ -789,20 +667,11 @@ pub(crate) mod tests {
     }
 
     /// Scores `s` in every lane position and in the scalar tail (n = 1..=9)
-    /// through every epilogue and checks each against the pointwise
-    /// residual, at the threshold 1.
+    /// and checks each against the pointwise residual, at the threshold 1.
     fn assert_classified_alike(f: &Coeffs, s: Match2d2d) {
         let expect = sampson(f, s.x1, s.x2);
         for n in 1..=9 {
             let m = vec![s; n];
-            let mut out = vec![-1.0; n];
-            residuals(f, &m, &mut out);
-            assert!(
-                out.iter().all(|r| r.to_bits() == expect.to_bits()),
-                "n = {n}: batch {out:?}, pointwise {expect}"
-            );
-            let strict = count_below(f, &m, &mut out, 1.0, 0);
-            assert_eq!(strict, (expect < 1.0).then_some(n), "n = {n}");
             let [a, b, c, d] = soa_of(&m);
             let mut mask = vec![expect > 1.0; n];
             let (count, _) = score_inclusive(f, Soa::new(&a, &b, &c, &d), 1.0, &mut mask);
@@ -866,40 +735,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn aos_and_soa_loads_give_the_same_residuals() {
-        let (f, m) = scene(257, 4);
-        let [a, b, c, d] = soa_of(&m);
-        let mut out = vec![0.0; m.len()];
-        residuals(&f, &m, &mut out);
-        let mut mask = vec![false; m.len()];
-        let (count, sum) = score_inclusive(&f, Soa::new(&a, &b, &c, &d), 4.0, &mut mask);
-        let mut expect = 0.0;
-        for (r, &keep) in out.iter().zip(&mask) {
-            assert_eq!(keep, *r <= 4.0);
-            if keep {
-                expect += r;
-            }
-        }
-        assert_eq!(count, mask.iter().filter(|&&k| k).count());
-        assert!(close(sum, expect));
-    }
-
-    #[test]
-    fn count_below_is_strict_and_prunes_only_losers() {
-        let (f, m) = scene(700, 5);
-        let mut out = vec![0.0; m.len()];
-        residuals(&f, &m, &mut out);
-        // Put the threshold exactly on one residual: strict `<` excludes it.
-        let t = out[17];
-        let exact = out.iter().filter(|&&r| r < t).count();
-        let mut scratch = vec![0.0; m.len()];
-        assert_eq!(count_below(&f, &m, &mut scratch, t, 0), Some(exact));
-        assert!(exact > 0);
-        assert_eq!(count_below(&f, &m, &mut scratch, t, exact - 1), Some(exact));
-        assert_eq!(count_below(&f, &m, &mut scratch, t, exact), None);
-    }
-
-    #[test]
     fn score_inclusive_is_inclusive_and_writes_false() {
         let (f, m) = scene(300, 6);
         let [a, b, c, d] = soa_of(&m);
@@ -907,9 +742,7 @@ pub(crate) mod tests {
         let t = sampson(&f, m[11].x1, m[11].x2);
         let mut mask = vec![true; m.len()];
         let (count, _) = score_inclusive(&f, pts, t, &mut mask);
-        let mut out = vec![0.0; m.len()];
-        residuals(&f, &m, &mut out);
-        let expect: Vec<bool> = out.iter().map(|&r| r <= t).collect();
+        let expect: Vec<bool> = m.iter().map(|s| sampson(&f, s.x1, s.x2) <= t).collect();
         assert_eq!(mask, expect);
         assert_eq!(count, expect.iter().filter(|&&k| k).count());
     }
@@ -939,12 +772,6 @@ pub(crate) mod tests {
     #[test]
     fn epilogues_touch_only_the_scored_prefix() {
         let (f, m) = scene(37, 8);
-        let mut out = vec![-7.0; 50];
-        residuals(&f, &m, &mut out);
-        assert!(out[37..].iter().all(|&r| r == -7.0));
-        let mut out = vec![-7.0; 50];
-        let _ = count_below(&f, &m, &mut out, 4.0, 0);
-        assert!(out[37..].iter().all(|&r| r == -7.0));
         let [a, b, c, d] = soa_of(&m);
         let mut mask = vec![true; 50];
         let _ = score_inclusive(&f, Soa::new(&a, &b, &c, &d), 4.0, &mut mask);
@@ -954,11 +781,6 @@ pub(crate) mod tests {
     #[test]
     fn empty_or_short_candidates_are_pruned_before_scoring() {
         let (f, m) = scene(10, 12);
-        let mut out = vec![-7.0; 10];
-        assert_eq!(count_below(&f, &[], &mut out, 4.0, 0), None);
-        assert_eq!(count_below(&f, &m, &mut out, 4.0, 10), None);
-        assert!(out.iter().all(|&r| r == -7.0));
-
         let e: [f64; 0] = [];
         let empty = Soa::new(&e, &e, &e, &e);
         let bounded =
@@ -991,10 +813,6 @@ pub(crate) mod tests {
             assert!(sum.is_finite());
             let bounded = score_inclusive_bounded(&f, pts, t, &mut mask, 0, f64::MAX);
             assert_eq!(bounded, Some((count, sum)));
-            let mut out = vec![0.0; m.len()];
-            let strict = count_below(&f, &m, &mut out, t, 0).unwrap_or(0);
-            let finite_below = out.iter().filter(|r| r.is_finite() && **r < t).count();
-            assert_eq!(strict, finite_below);
         }
     }
 
@@ -1008,14 +826,12 @@ pub(crate) mod tests {
             let pts = Soa::new(&a, &b, &c, &d);
             let mut mask = vec![false; m.len()];
             let (exact, _) = score_inclusive(&f, pts, 4.0, &mut mask);
-            for p in [Points::Aos(&m), Points::Soa(pts)] {
-                match support_upper_bound(&f, p, 4.0, 0) {
-                    Some(bound) => assert!(bound >= exact, "{bound} < {exact}"),
-                    None => assert_eq!(exact, 0),
-                }
-                if exact > 0 {
-                    assert!(support_upper_bound(&f, p, 4.0, exact - 1).is_some());
-                }
+            match support_upper_bound(&f, pts, 4.0, 0) {
+                Some(bound) => assert!(bound >= exact, "{bound} < {exact}"),
+                None => assert_eq!(exact, 0),
+            }
+            if exact > 0 {
+                assert!(support_upper_bound(&f, pts, 4.0, exact - 1).is_some());
             }
         }
     }
@@ -1023,14 +839,12 @@ pub(crate) mod tests {
     #[test]
     fn upper_bound_is_trivial_outside_its_range() {
         let (f, m) = scene(100, 11);
+        let [a, b, c, d] = soa_of(&m);
+        let pts = Soa::new(&a, &b, &c, &d);
         for t in [f64::NAN, 0.0, 1e-300] {
-            assert_eq!(
-                support_upper_bound(&f, Points::Aos(&m), t, 99),
-                Some(100),
-                "t = {t}"
-            );
+            assert_eq!(support_upper_bound(&f, pts, t, 99), Some(100), "t = {t}");
         }
         // +∞ admits every finite residual; the bound must not prune.
-        assert!(support_upper_bound(&f, Points::Aos(&m), f64::INFINITY, 50).is_some());
+        assert!(support_upper_bound(&f, pts, f64::INFINITY, 50).is_some());
     }
 }

@@ -14,6 +14,13 @@ const NOISE_PX: f64 = 0.3;
 const INLIER_RATIO: f64 = 0.7;
 /// Setup guard: largest Sampson error (px²) of the true F on clean matches.
 const CLEAN_SAMPSON_TOL: f64 = 1e-9;
+/// Uniform pixel noise (±) on the inliers of the noisy homography scene.
+const H_NOISE_PX: f64 = 0.5;
+/// Inlier threshold (px) of the refit-on homography benchmark.
+const H_REFIT_THRESHOLD_PX: f64 = 1.5;
+/// Minimum support of the refit-on homography benchmark; the returned model
+/// must reach it.
+const H_REFIT_MIN_INLIERS: usize = 15;
 /// Setup guard: RANSAC must keep at least this percentage of the true matches
 /// and accept at most `100 - RANSAC_MIN_PERCENT` percent of the outliers.
 const RANSAC_MIN_PERCENT: usize = 90;
@@ -40,6 +47,44 @@ fn generate_homography_data(n: usize) -> (Vec<Vec2F64>, Vec<Vec2F64>) {
         let hp = h_true * p;
         x1.push(Vec2F64::new(xi, yi));
         x2.push(Vec2F64::new(hp.x / hp.z, hp.y / hp.z));
+    }
+    (x1, x2)
+}
+
+/// `generate_homography_data`'s grid with `inlier_ratio` of the matches kept
+/// (±`H_NOISE_PX` uniform noise on `x2`) and the rest replaced by uniform
+/// outliers over the inliers' bounding box. A fixed-seed LCG keeps the scene
+/// identical across runs without a dev-dependency.
+fn noisy_homography_data(n: usize, inlier_ratio: f64, seed: u64) -> (Vec<Vec2F64>, Vec<Vec2F64>) {
+    let (x1, mut x2) = generate_homography_data(n);
+    let mut state = seed;
+    let mut uniform = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let (mut lo, mut hi) = (
+        Vec2F64::new(f64::MAX, f64::MAX),
+        Vec2F64::new(f64::MIN, f64::MIN),
+    );
+    for p in &x2 {
+        lo = Vec2F64::new(lo.x.min(p.x), lo.y.min(p.y));
+        hi = Vec2F64::new(hi.x.max(p.x), hi.y.max(p.y));
+    }
+    let n_inliers = (n as f64 * inlier_ratio).round() as usize;
+    for (i, p) in x2.iter_mut().enumerate() {
+        *p = if i < n_inliers {
+            Vec2F64::new(
+                p.x + (uniform() * 2.0 - 1.0) * H_NOISE_PX,
+                p.y + (uniform() * 2.0 - 1.0) * H_NOISE_PX,
+            )
+        } else {
+            Vec2F64::new(
+                lo.x + uniform() * (hi.x - lo.x),
+                lo.y + uniform() * (hi.y - lo.y),
+            )
+        };
     }
     (x1, x2)
 }
@@ -118,7 +163,8 @@ fn bench_ransac_fundamental(c: &mut Criterion) {
             min_inliers: 10,
             random_seed: Some(42),
             refit: false,
-            ..Default::default()
+            auto_refit: false,
+            confidence: 0.9999,
         };
         // Setup guard, in exact integer arithmetic so the bound itself passes.
         let found = ransac_fundamental(&x1, &x2, &params).unwrap();
@@ -157,6 +203,59 @@ fn bench_ransac_homography(c: &mut Criterion) {
     group.finish();
 }
 
+/// Times `ransac_homography` with `refit` (LO-RANSAC: annealed DLT refits of
+/// new best minimal models) on noisy matches with outliers, so the refits
+/// are scored against a mixed consensus.
+fn bench_ransac_homography_refit(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ransac_homography_refit");
+    let n = 500;
+    for &(label, ratio) in &[("inliers_50", 0.5), ("inliers_25", 0.25)] {
+        let (x1, x2) = noisy_homography_data(n, ratio, 0x4844_5246);
+        let params = RansacParams {
+            max_iterations: 2000,
+            threshold: H_REFIT_THRESHOLD_PX,
+            min_inliers: H_REFIT_MIN_INLIERS,
+            random_seed: Some(42),
+            refit: true,
+            auto_refit: false,
+            confidence: 0.9999,
+        };
+        let res = ransac_homography(&x1, &x2, &params).expect("setup: RANSAC must find H");
+        assert!(
+            res.inlier_count >= H_REFIT_MIN_INLIERS,
+            "setup: the final fit must be reached"
+        );
+        group.bench_with_input(BenchmarkId::new(label, n), &n, |b, _| {
+            b.iter(|| {
+                let _ = std::hint::black_box(ransac_homography(&x1, &x2, &params));
+            });
+        });
+    }
+    group.finish();
+}
+
+/// Exercise both short fits and final-only LO on identical correspondences.
+fn bench_auto_refit(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ransac_fundamental_budget");
+    let TwoViewScene { x1, x2, .. } = two_view_scene(500, INLIER_RATIO, NOISE_PX);
+    for max_iterations in [25, 100] {
+        for (name, auto_refit) in [("full", false), ("auto", true)] {
+            let params = RansacParams {
+                max_iterations,
+                auto_refit,
+                threshold: 1.0,
+                random_seed: Some(42),
+                ..RansacParams::DEFAULT
+            };
+            assert!(ransac_fundamental(&x1, &x2, &params).is_ok());
+            group.bench_function(BenchmarkId::new(name, max_iterations), |b| {
+                b.iter(|| ransac_fundamental(&x1, &x2, &params))
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_fundamental_8point,
@@ -164,6 +263,8 @@ criterion_group!(
     bench_decompose_essential,
     bench_essential_pipeline,
     bench_ransac_fundamental,
+    bench_auto_refit,
     bench_ransac_homography,
+    bench_ransac_homography_refit,
 );
 criterion_main!(benches);

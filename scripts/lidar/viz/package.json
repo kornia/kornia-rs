@@ -1,0 +1,9 @@
+{
+  "name": "kornia-lidar-viz",
+  "private": true,
+  "type": "module",
+  "description": "Headless recorder for the LiDAR odometry viewer (record.mjs)",
+  "devDependencies": {
+    "playwright": "1.65.0"
+  }
+}

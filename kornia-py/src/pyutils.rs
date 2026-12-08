@@ -78,15 +78,32 @@ pub(crate) fn require_ptr_aligned(
     )))
 }
 
-/// Require the data pointer of `arr` to be aligned for `T`.
+/// Require the data pointer and every byte stride of `arr` to be aligned for `T`.
 ///
-/// Needed before `as_array()` (ndarray views, which honour arbitrary strides
-/// but assume aligned elements) on arrays that may be misaligned views.
+/// Needed before `as_array()`: `rust-numpy` converts NumPy byte strides into
+/// element strides by integer-dividing by `size_of::<T>()`, so a strided view
+/// whose byte stride is not a multiple of `size_of::<T>()` (for example a
+/// field view into a packed structured array) would silently miscompute element
+/// addresses even when the base pointer itself is aligned.
 pub(crate) fn require_aligned<T: Element, D: Dimension>(
     arr: &Bound<'_, PyArray<T, D>>,
     what: impl std::fmt::Display,
 ) -> PyResult<()> {
-    require_ptr_aligned(arr.data() as *const u8, std::mem::align_of::<T>(), what)
+    let elem_size = std::mem::size_of::<T>();
+    require_ptr_aligned(arr.data() as *const u8, std::mem::align_of::<T>(), &what)?;
+    if elem_size > 0
+        && !arr
+            .shape()
+            .iter()
+            .zip(arr.strides())
+            .all(|(&dim, &s)| dim <= 1 || s.unsigned_abs().is_multiple_of(elem_size))
+    {
+        return Err(PyValueError::new_err(format!(
+            "{what} has byte strides not aligned to {elem_size} bytes for its dtype; pass a copy \
+             (np.ascontiguousarray(...) / .copy())"
+        )));
+    }
+    Ok(())
 }
 
 /// Require `arr` to be C-contiguous with a data pointer aligned for `T`.
@@ -254,40 +271,82 @@ pub(crate) fn rows_to_numpy<T: numpy::Element>(
         .map_err(value_err)
 }
 
-/// Copy a `(N, 2)` C-contiguous float64 numpy array into a `Vec<Vec2F64>`.
+/// Copy the rows of an `(N, C)` float64 numpy array into `N` arrays of `C`
+/// values.
 ///
-/// Returns `ValueError` if the array is not `(N, 2)`, not C-contiguous, or
-/// misaligned.
-pub(crate) fn unpack_pts(arr: &Bound<'_, PyArray2<f64>>) -> PyResult<Vec<Vec2F64>> {
+/// Accepts C-contiguous arrays and strided views (for example `matches[:, :2]`)
+/// whose data pointer and byte strides are aligned for `f64`; the values are
+/// copied either way. Returns `ValueError` naming `what` on a wrong column
+/// count or a misaligned buffer.
+pub(crate) fn read_rows<const C: usize>(
+    arr: &Bound<'_, PyArray2<f64>>,
+    what: &str,
+) -> PyResult<Vec<[f64; C]>> {
     let s = arr.shape();
-    if s[1] != 2 {
+    if s[1] != C {
         return Err(PyValueError::new_err(format!(
-            "expected (N, 2) float64 points, got ({}, {})",
+            "{what} must be (N, {C}) float64, got ({}, {})",
             s[0], s[1]
         )));
     }
-    let raw = c_slice(arr, "point array")?;
-    Ok(raw
-        .chunks_exact(2)
-        .map(|p| Vec2F64::new(p[0], p[1]))
+    require_aligned(arr, what)?;
+    // SAFETY: `require_aligned` checked the data pointer and every byte stride
+    // against `f64`, so ndarray's element strides address valid elements; the
+    // read-only view is copied out before this function returns.
+    let view = unsafe { arr.as_array() };
+    Ok(view
+        .rows()
+        .into_iter()
+        .map(|row| std::array::from_fn(|j| row[j]))
         .collect())
 }
 
-/// Validate and copy a `(3, 3)` C-contiguous float64 numpy array into a
-/// column-major `Mat3F64`. Returns `PyValueError` on mismatched shape,
-/// non-contiguous layout or a misaligned buffer.
+/// Copy an `(N, 2)` float64 numpy array (C-contiguous or aligned strided) into
+/// a `Vec<Vec2F64>`.
+///
+/// Returns `ValueError` if the array is not `(N, 2)` or is misaligned.
+pub(crate) fn unpack_pts(arr: &Bound<'_, PyArray2<f64>>) -> PyResult<Vec<Vec2F64>> {
+    Ok(read_rows::<2>(arr, "point array")?
+        .into_iter()
+        .map(|[x, y]| Vec2F64::new(x, y))
+        .collect())
+}
+
+/// Validate and copy two matching `(N, 2)` float64 point arrays (C-contiguous
+/// or aligned strided).
+pub(crate) fn unpack_point_pair(
+    pts1: &Bound<'_, PyArray2<f64>>,
+    pts2: &Bound<'_, PyArray2<f64>>,
+) -> PyResult<(Vec<Vec2F64>, Vec<Vec2F64>)> {
+    let s1 = pts1.shape();
+    let s2 = pts2.shape();
+    if s1[1] != 2 || s2[1] != 2 || s1[0] != s2[0] {
+        return Err(PyValueError::new_err(format!(
+            "expected (N, 2) float64 arrays with matching length, got ({}, {}) and ({}, {})",
+            s1[0], s1[1], s2[0], s2[1]
+        )));
+    }
+    let x1 = unpack_pts(pts1)?;
+    let x2 = unpack_pts(pts2)?;
+    Ok((x1, x2))
+}
+
+/// Validate and copy a `(3, 3)` float64 numpy array (C-contiguous or aligned
+/// strided) into a column-major `Mat3F64`. Returns `PyValueError` on a
+/// mismatched shape or a misaligned buffer.
 pub(crate) fn unpack_mat3(arr: &Bound<'_, PyArray2<f64>>) -> PyResult<Mat3F64> {
     let s = arr.shape();
     if s[0] != 3 || s[1] != 3 {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+        return Err(PyValueError::new_err(format!(
             "expected (3, 3) float64 matrix, got ({}, {})",
             s[0], s[1]
         )));
     }
-    let raw = c_slice(arr, "matrix")?;
-    // Numpy is row-major, Mat3F64 is column-major — transpose on load.
+    let rows = read_rows::<3>(arr, "matrix")?;
+    // Numpy is row-major, Mat3F64 is column-major: transpose on load.
     Ok(Mat3F64::from_cols_array(&[
-        raw[0], raw[3], raw[6], raw[1], raw[4], raw[7], raw[2], raw[5], raw[8],
+        rows[0][0], rows[1][0], rows[2][0], rows[0][1], rows[1][1], rows[2][1], rows[0][2],
+        rows[1][2], rows[2][2],
     ]))
 }
 

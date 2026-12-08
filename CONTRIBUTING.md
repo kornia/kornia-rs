@@ -6,17 +6,17 @@ This project is part of the Kornia ecosystem. Join the community on [Discord](ht
 
 ## Policies and Guidelines
 
-- **AI policy**: [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy (an identical copy of [kornia/.github](https://github.com/kornia/.github/blob/main/AI_POLICY.md); change it there). In short: a human submitter answers for every contribution and can explain it without a tool; disclose AI use in the PR template and with an `Assisted-by: <agent>:<model>` commit trailer (a tool-added `Co-Authored-By:` is also accepted); no AI on `good first issue`; bug reports need a human-reproduced minimal reproducer on current `main`; claim an issue before you work on it.
+- **AI policy**: [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy (an identical copy of [kornia/.github](https://github.com/kornia/.github/blob/main/AI_POLICY.md); change it there). In short: a human submitter answers for every contribution and can explain it without a tool; disclose AI use in the PR template and with an `Assisted-by: <agent>:<model>` commit trailer (a tool-added `Co-Authored-By:` is also accepted); no AI on `good first issue`; bug reports need a human-reproduced minimal reproducer on current `main`; ask to be assigned to an issue, and wait until a core maintainer assigns it, before you work on it.
 
 - **PR requirements** (every PR, AI-assisted or not; see [Pull Request](#pull-request)):
     - **Proof of verification**: PRs with functional changes include pasted local test logs (e.g., `pixi run rust-test` or `cargo test`), especially from first-time contributors. A PR with complex logic and no execution proof is flagged as **Unverified**.
-    - **Linked issue**: Every PR links a GitHub issue opened before implementation (Discord can lead to one, not replace it).
+    - **Linked issue**: Every PR links a GitHub issue opened before implementation (Discord can lead to one, not replace it). The issue must be assigned to you by a core maintainer; a PR that links no issue, or an issue not assigned to its author, is closed automatically ([AI_POLICY.md](AI_POLICY.md) section 6).
     - **Library reference**: Implementations are based on an existing library reference (Rust crates, OpenCV, existing Rust CV libraries), given in the PR description.
     - **Reuse**: Use existing `kornia-rs` utilities; write a new helper only when no equivalent exists.
     - **No ghost or redundant comments**: Comments describe code that exists and say why, not what (not "This function returns the input image").
     - **Error handling**: No `unwrap()` or `expect()` in library code (outside tests or where explicitly documented); use `Result<T, E>`.
 
-- **Inactive PRs**: After 15 days without activity a PR gets the `stale` label (draft PRs are exempt). It is never closed automatically.
+- **Inactive PRs**: After 15 days without activity a PR gets the `stale` label (draft PRs are exempt). It is never closed for inactivity.
 
 - **Transparency**: All discussions must be public.
 
@@ -35,7 +35,7 @@ We're all volunteers. These policies help us focus on high-impact work.
    - Include: clear description, reproduction steps, toolchain versions, and code sample.
 
 3. **Fix bugs or add features:**
-   - Check the work queues in [ROADMAP.md](ROADMAP.md) and the [help wanted issues](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22help%20wanted%22) for starting points.
+   - Check the work queues in [ROADMAP.md](ROADMAP.md) and the [help wanted issues with no assignee](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22+-is%3Ablocked+no%3Aassignee) for starting points.
    - Follow the [development setup](#developing-kornia-rs) below.
    - See [Pull Request](#pull-request) section for PR requirements.
 
@@ -46,7 +46,7 @@ We're all volunteers. These policies help us focus on high-impact work.
 ## Agents and maintainers
 
 Agents and people follow the same rules. GitHub issues, their labels and their native
-"blocked by" links are the single source of truth for what is open, claimed or blocked.
+"blocked by" links are the single source of truth for what is open, assigned or blocked.
 The goal and lanes live in [ROADMAP.md](ROADMAP.md). An agent works for a named human
 submitter, who answers for every line ([AI_POLICY.md](AI_POLICY.md), sections 1 and 3).
 
@@ -55,37 +55,84 @@ submitter, who answers for every line ([AI_POLICY.md](AI_POLICY.md), sections 1 
 Open the work queues in [ROADMAP.md](ROADMAP.md) or search:
 
 ```bash
-gh issue list --repo kornia/kornia-rs --search "is:open label:agent-ready -is:blocked no:assignee"
-gh issue list --repo kornia/kornia-rs --search "is:open label:lane:imgproc label:status:ready -is:blocked no:assignee"
+gh issue list --repo kornia/kornia-rs --search 'is:open label:"help wanted" label:agent-ready -is:blocked no:assignee'
+gh issue list --repo kornia/kornia-rs --search 'is:open label:lane:imgproc label:"help wanted" -is:blocked no:assignee'
 ```
 
 - `lane:*`: the roadmap lane (geometry, imgproc, io-bindings, gpu-ml, infra, upstream).
   `crate: <name>` gives the area.
-- `status:ready`: sorted by a maintainer; can be claimed once nothing blocks it.
+- `help wanted`: open to contributors when the issue has no assignee; ask there to be assigned.
+  It is the only open signal, with `good first issue` for newcomers.
+- `status:ready`: sorted and unblocked; on its own it does not open the issue to contributors.
 - `status:blocked`: waits on the issues in its "blocked by" links (`is:blocked` in search).
-- `status:in-progress`: claimed, with a draft PR open or coming.
+- `status:in-progress`: on an issue, assigned; on a PR, a draft. On issues the assignment
+  workflow keeps it: assigning replaces `triage`, `assignment:requested` and `status:ready`
+  with it, and removing the last assignee turns it into `status:ready`. `status:blocked` and
+  `status:needs-data` stay on an assigned issue and take its place.
+- `assignment:requested`: someone asked to be assigned; a core maintainer decides. No answer
+  after 14 days means not now.
 - `status:needs-data`: the decision needs benchmark or dataset runs; a maintainer runs or
   schedules them.
 - `size:S/M/L`: under a day, a few days, a week or more.
 - `agent-ready`: acceptance criteria and verify commands are written and no decision is
-  pending, so an agent can start without asking. Never on a `good first issue`
+  pending, so an agent can start without asking about the spec (its submitter still asks to
+  be assigned). It may carry `help wanted`; never on a `good first issue`
   ([AI_POLICY.md](AI_POLICY.md), section 5).
-- `triage`: not yet sorted. You may still work on it, but a maintainer may close a PR that
-  does not fit the project's direction.
+- `triage`: new; a maintainer sorts it. Not open for work yet.
 
 New roadmap work uses the **Roadmap item** issue form. Record dependencies as native
 "blocked by" links on the issue, not only in the text.
 
-### Claim and land
+### Ask to be assigned and land
 
-- Claim as [AI_POLICY.md](AI_POLICY.md) section 6 says: a comment with a one-line plan, then
-  a draft PR with `Closes #N` within 7 days, or the claim lapses.
+- Ask on the issue to be assigned, with a one-line plan, and wait until a core maintainer
+  assigns it to you ([AI_POLICY.md](AI_POLICY.md) section 6). Asking gives no right to the
+  issue; no answer after 14 days means not now. A maintainer's agent may mark your request with
+  `assignment:requested`. It does not mark a request from someone who already holds 2 open
+  assignments, or a `good first issue` request from someone with a merged PR. Only human core maintainers assign; a core
+  maintainer's own PR assigns its unassigned linked issues to them automatically. Then open a
+  draft PR with `Closes #N` within 7 days, or the assignment lapses.
+- An issue assigned only to core maintainers is reserved: its description starts with
+  `**Reserved for maintainer**`, and it is not open for requests or outside PRs.
+  Issues filed by core maintainers start reserved this way: the workflow assigns them to the filer. Only `help wanted` and `good first issue` issues with no assignee are open to ask for, and only while you hold fewer than 2 open assignments and 3 open PRs in the repository; a request for a taken issue, or from someone at either limit, gets one automatic reply.
+- A PR that links no issue, or an issue a core maintainer did not assign to its author, is
+  closed automatically. It reopens when a core maintainer assigns the issue, or on an edit of
+  the description after that. Do not open a second PR instead. A PR opened while its author already has 3 other open PRs in the repository is closed the same way; it reopens on an edit of the description once one of them is merged or closed. `Part of #N` counts only when the PR closes nothing. The core maintainers
+  and the bot accounts listed in `.github/workflows/issue-assignment.yml` are exempt.
 - Land as [Development Workflow](#development-workflow) and [Pull Request](#pull-request)
   say: the local checks for your change in `kornia-workflow` (`pixi run pr-check` for Rust; `pixi run skills-check` for docs/skills-only), a `kornia-code-review` self-review in a fresh session, the PR template
   with the AI disclosure, and a `changelog.d/` fragment or the `no-changelog` label.
 - Performance changes carry before and after criterion numbers; name the reference and its
   contract (bit-exact, byte-exact or a tolerance) with a test.
-- The `stale` label marks a quiet PR (drafts are exempt); it never closes it.
+- The `stale` label marks a quiet PR (drafts are exempt); it never closes it for inactivity.
+
+### After you open a PR
+
+A core maintainer's agent goes over open PRs regularly ([AI_POLICY.md](AI_POLICY.md),
+section 3). Its posts end in `Posted on behalf of @<maintainer> by <Agent> (<model>).` It
+reads the diff and never builds or runs your code: CI at your PR's head is the test signal.
+
+- **Assignment gate.** If your PR was closed with a "Closed automatically" comment, ask on
+  the issue to be assigned; the PR reopens when a core maintainer assigns the issue to you,
+  or when you edit the description after that. Do not open a second PR instead.
+- **Whose turn.** Every PR carries one of `waiting:author` (a change request, failing
+  check, conflict or unresolved thread is yours to fix), `waiting:maintainer` (we owe you
+  an answer) or `status:in-progress` (draft; drafts are not reviewed).
+- **Review.** One line per problem, `path:line: problem. Fix: ...`, or a few lines when it
+  is clean. A failing check gets one comment with its first error line.
+- **Fix and push.** The next pass checks the earlier points and the lines you changed. It
+  raises nothing new on unchanged code except a correctness bug. Nits never block.
+- **Merge.** A PR is clean when its base is `main`, checks are green, and it has no
+  conflicts, open change requests or unresolved threads. A stacked PR waits until its base
+  merges. The agent approves a clean PR and enables auto-merge. It does not approve a PR
+  that loosens a CI, review or merge gate, edits AI_POLICY.md, CODEOWNERS or `.claude/`, or
+  that its maintainer wrote, nor any PR when its maintainer's gates are closed. Those get the
+  `ready-to-merge` label and a review request to another maintainer.
+- **Limits.** After three agent change requests, a human maintainer takes over. A reply
+  without a new commit gets at most one answer a day, only to a question, and bot comments
+  get none. Your agent, if you use one, fixes or explains each finding once and does not
+  reopen one a maintainer resolved.
+- **Disagree?** Reply on the thread. A maintainer decides.
 
 ### Stop and ask
 
@@ -266,7 +313,7 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 
 ## Before You Start
 
-1. **Open an issue first**: Every PR needs a linked GitHub issue opened before implementation (discuss in Discord first if you like) (see [Policies and Guidelines](#policies-and-guidelines)). This ensures your work aligns with project goals and avoids duplicate effort.
+1. **Open an issue first**: Every PR needs a linked GitHub issue opened before implementation (discuss in Discord first if you like) (see [Policies and Guidelines](#policies-and-guidelines)). This ensures your work aligns with project goals and avoids duplicate effort. Ask there to be assigned and wait until a core maintainer assigns it to you.
 
 2. **Start Small**: If you're new to the project, start with small bug fixes or documentation improvements to familiarize yourself with the codebase and contribution process.
 
@@ -276,7 +323,7 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 
 ## Development Workflow
 
-0. **Read the Skills First**: Project skills in [`.claude/skills/`](.claude/skills) (architecture, workflow, coding style, API design, code review, curation, SIMD, bindings) are mandatory reading for contributors and AI agents. Start with `kornia-arch` and `kornia-workflow`; see [AGENTS.md](AGENTS.md#required-skills). `skills_check.yml` checks their structure and the facts they restate; it does not check that they were applied.
+0. **Read the Skills First**: Project skills in [`.claude/skills/`](.claude/skills) (architecture, workflow, coding style, API design, code review, curation, SIMD, CUDA kernels, bindings) are mandatory reading for contributors and AI agents. Start with `kornia-arch` and `kornia-workflow`; see [AGENTS.md](AGENTS.md#required-skills). `skills_check.yml` checks their structure and the facts they restate; it does not check that they were applied.
 
 1. **Keep PRs Focused**: Each PR should address a single concern. If you're working on multiple features, create separate PRs for each.
 
@@ -379,7 +426,7 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 **Before submitting a PR:**
 
 1. **Open or find an issue**: Every PR links an issue. If none exists, open one with the bug report or feature request template.
-2. **Say you are working on it**: Comment on the issue so others do not duplicate the work. You do not need to wait for approval or assignment; maintainers may still close a PR that does not fit the project's direction.
+2. **Ask to be assigned**: Comment on the issue with a one-line plan and wait until a core maintainer assigns it to you ([AI_POLICY.md](AI_POLICY.md) section 6). A PR that links no issue, or an issue a core maintainer did not assign to its author, is closed automatically.
 
 The automated PR validation checks that an issue is linked and that the Self-review is a real `kornia-code-review` run, but it cannot check that the run was in a fresh session; reviewers do.
 

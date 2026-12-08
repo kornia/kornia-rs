@@ -17,3 +17,12 @@ pub use icp::{
 
 #[cfg(test)]
 mod synth;
+
+mod map_icp;
+pub use map_icp::{align_to_map, AdaptiveThreshold, MapIcpParams, MapIcpResult};
+
+mod correlative;
+pub use correlative::{
+    correlative_match, facing_points, CorrelativeError, CorrelativeParams, CorrelativeResult,
+    LikelihoodGrid2d, MAX_COORD_CELLS, MAX_GRID_CELLS,
+};
