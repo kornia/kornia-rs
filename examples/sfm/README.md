@@ -132,7 +132,8 @@ without it).
 Observations:
 
 - **Deterministic**: two identical champion runs produce byte-identical PLY.
-- **`--cuda` == CPU output**: byte-identical PLY. It cuts extraction 2.6 s →
+- **`--cuda` == CPU output**: byte-identical PLY, measured with the sequential
+  test on (the CPU row's 1174 points at 2.081 px). It cuts extraction 2.6 s →
   0.6 s; totals are decode-dominated, so they move with the machine, not the
   matcher.
 - **Reconstruction is sub-second** on this clip (0.0–0.8 s except the larger
@@ -142,7 +143,8 @@ Observations:
   per-frame keypoint budget, which changes the keypoint distribution); it
   reaches 17/63 with `--wide-baseline 20`.
 - **`--refine-intrinsics`** is near-neutral here (the EXIF focal is already
-  accurate: it fits `gamma≈1.00`; RMSE 2.081 → 2.059 px).
+  accurate: it fits `gamma≈1.00`; RMSE 2.081 → 2.059 px, both with the
+  sequential test on).
 - **`--frame-step 5`** gives the densest map (3879 pts, 84/126 views) at higher
   RMSE.
 

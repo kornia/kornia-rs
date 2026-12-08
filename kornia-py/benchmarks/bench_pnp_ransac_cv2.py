@@ -1,33 +1,40 @@
-"""Benchmark kornia-rs PnP RANSAC (AP3P / EPnP, local-optimization levels) vs OpenCV solvePnPRansac.
+"""Benchmark kornia-rs PnP RANSAC (AP3P / EPnP, periodic-LO levels) vs OpenCV solvePnPRansac.
 
-Synthetic scene: fixed `total = 600` 3D-2D correspondences generated from a
-known pose, with the inlier count varying as a fraction of `total` at
-10/20/30/50 % outlier ratios. Each measurement reports the inlier count,
-recall, rotation error in degrees, translation error in metres, and
-wall-clock time in milliseconds.
+Synthetic scene: `--total` (default 600) 3D-2D correspondences from a known
+pose. The first `round(total * ratio)` are inliers, at 10/20/30/50 % inlier
+ratios; the rest are random outliers. Each solver call records:
 
-The output is grouped by inlier ratio (one block per ratio, with all
-solver variants stacked within the block) — matching the reference
-table format.
+- whether it returned a pose (a kornia "no model recovered" error and an
+  OpenCV `ok=False` both count as a failure);
+- the inlier count it reports, its recall (true inliers it reports / true
+  inliers) and its precision (true inliers it reports / inliers it reports);
+- the rotation error in degrees and the translation error in metres;
+- the wall-clock time in milliseconds, failed calls included.
 
-LO levels: 0 (plain RANSAC), 1, 2, 3 (LO every 1/2/3 accepted hypotheses).
+Each call is timed once, after one untimed warm-up call on the same inputs.
+The summary averages time, inlier count and recall over all attempts (a
+failure counts as 0 inliers and 0 recall), and precision and pose errors over
+the successful ones; `OK` gives the successes out of the attempts.
 
-Run with:
-    /tmp/pnp_bench_venv/bin/python benchmarks/bench_pnp_ransac_cv2.py
+kornia arms: `lo_every` 0, 1, 2 and 3 (`k_ap3p`, `k_ap3p_lo1`, ...). All of
+them keep the default `refit=True`, so every arm runs LO-RANSAC on each new
+best minimal pose and a final polish. `lo_every > 0` also refits the best pose
+after every `lo_every` minimal poses that replace it; 0 disables only that.
+
+Run from `kornia-py/`, with `kornia_rs`, `numpy` and `opencv-python` installed:
+    python benchmarks/bench_pnp_ransac_cv2.py
 """
 
 import argparse
 import json
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 
 import cv2
 import numpy as np
-
-import kornia_rs
 from kornia_rs.k3d import PnPSolverMethod, solve_pnp_ransac
-
 
 # ----------------------------------------------------------------------------
 # Scene generation
@@ -96,6 +103,7 @@ def make_scene(n_inliers: int, n_outliers: int, seed: int):
 # ----------------------------------------------------------------------------
 
 def pose_error(R_est, t_est, R_gt, t_gt):
+    """Rotation error in degrees and translation error in metres."""
     r_err = np.arccos(
         np.clip((np.trace(R_est @ R_gt.T) - 1.0) / 2.0, -1.0, 1.0)
     )
@@ -104,13 +112,32 @@ def pose_error(R_est, t_est, R_gt, t_gt):
     return r_err_deg, t_err
 
 
-def inlier_count(mask):
-    if mask is None:
-        return 0
-    m = np.asarray(mask)
-    if m.ndim == 1:
-        return int(m.sum())
-    return int(np.sum(m > 0))
+def mask_from_kornia(mask, total):
+    """Boolean `(total,)` mask from kornia's `(N,)` uint8 inlier mask."""
+    m = np.asarray(mask).reshape(-1).astype(bool)
+    if m.shape[0] != total:
+        raise ValueError(f"kornia mask has {m.shape[0]} entries, expected {total}")
+    return m
+
+
+def mask_from_opencv(inliers, total):
+    """Boolean `(total,)` mask from OpenCV's `(K, 1)` inlier indices."""
+    m = np.zeros(total, dtype=bool)
+    if inliers is not None:
+        m[np.asarray(inliers, dtype=np.int64).reshape(-1)] = True
+    return m
+
+
+def inlier_stats(mask, n_inliers):
+    """Return `(reported, recall, precision)` of a boolean inlier mask.
+
+    The scene puts the true inliers first, at indices `[0, n_inliers)`.
+    """
+    reported = int(mask.sum())
+    true_found = int(mask[:n_inliers].sum())
+    recall = true_found / n_inliers if n_inliers else float("nan")
+    precision = true_found / reported if reported else float("nan")
+    return reported, recall, precision
 
 
 # ----------------------------------------------------------------------------
@@ -120,19 +147,26 @@ def inlier_count(mask):
 @dataclass
 class Result:
     method: str
-    outlier_ratio: float
+    inlier_ratio: float
     n_inliers: int
     n_outliers: int
-    inliers_found: int
     total: int
+    inliers_found: int
     recall: float
+    precision: float
     r_error_deg: float
     t_error: float
     time_ms: float
     success: bool
 
 
+# The binding raises ValueError both for invalid input and for a fit that
+# recovers no model; only the second is a benchmark outcome.
+NO_MODEL_MESSAGE = "no model recovered"
+
+
 def run_kornia(world, image, K, method, lo_every, seed):
+    """Run kornia's PnP RANSAC: `(R, t, mask)`, or `None` if it recovers no model."""
     try:
         R, t, mask, _ = solve_pnp_ransac(
             world,
@@ -145,12 +179,15 @@ def run_kornia(world, image, K, method, lo_every, seed):
             lo_every=lo_every,
             seed=seed,
         )
-    except ValueError:  # no model recovered
-        return None, None, None
+    except ValueError as err:
+        if NO_MODEL_MESSAGE not in str(err):
+            raise
+        return None
     return R, t, mask
 
 
 def run_opencv(world, image, K, method_flag):
+    """Run OpenCV's solvePnPRansac: `(R, t, inlier_indices)`, or `None` on failure."""
     ok, rvec, tvec, inliers = cv2.solvePnPRansac(
         world.astype(np.float32),
         image.astype(np.float32),
@@ -162,103 +199,67 @@ def run_opencv(world, image, K, method_flag):
         flags=method_flag,
     )
     if not ok or rvec is None:
-        return None, None, None
+        return None
     R, _ = cv2.Rodrigues(rvec)
-    return R, tvec, (inliers if inliers is not None else np.empty((0, 1)))
+    return R, tvec, inliers
 
 
-def time_call(fn, *args, **kwargs):
+def timed(fn):
+    """Call `fn()` once untimed (warm-up), then once timed: `(result, ms)`."""
+    fn()
     t0 = time.perf_counter()
-    result = fn(*args, **kwargs)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    return result, elapsed_ms
+    result = fn()
+    return result, (time.perf_counter() - t0) * 1000.0
 
 
-def evaluate_kornia(world, image, K, R_gt, t_gt, n_inliers, n_outliers,
-                    method, lo_every, seed, inlier_ratio):
+def evaluate(name, call, to_mask, R_gt, t_gt, n_inliers, n_outliers):
+    """Time `call()` and score its `(R, t, inliers)` against the ground truth.
+
+    `call` returns `None` when the solver recovers no pose; `to_mask` turns
+    its inlier output into a boolean `(total,)` mask.
+    """
     total = n_inliers + n_outliers
-    R, t, mask = run_kornia(world, image, K, method, lo_every, seed)
-
-    if R is None:
+    out, elapsed_ms = timed(call)
+    common = {
+        "method": name,
+        "inlier_ratio": n_inliers / total,
+        "n_inliers": n_inliers,
+        "n_outliers": n_outliers,
+        "total": total,
+        "time_ms": elapsed_ms,
+    }
+    if out is None:
         return Result(
-            method=method_name(method, lo_every),
-            outlier_ratio=inlier_ratio,
-            n_inliers=n_inliers,
-            n_outliers=n_outliers,
+            **common,
             inliers_found=0,
-            total=total,
             recall=0.0,
+            precision=float("nan"),
             r_error_deg=float("nan"),
             t_error=float("nan"),
-            time_ms=0.0,
             success=False,
         )
-    _, elapsed_ms = time_call(run_kornia, world, image, K, method, lo_every, seed)
-    r_err, t_err = pose_error(R, t, R_gt, t_gt)
-    n_inliers_found = inlier_count(mask)
-    return Result(
-        method=method_name(method, lo_every),
-        outlier_ratio=inlier_ratio,
-        n_inliers=n_inliers,
-        n_outliers=n_outliers,
-        inliers_found=n_inliers_found,
-        total=total,
-        recall=n_inliers_found / total,
-        r_error_deg=r_err,
-        t_error=t_err,
-        time_ms=elapsed_ms,
-        success=True,
-    )
-
-
-def evaluate_cv2(world, image, K, R_gt, t_gt, n_inliers, n_outliers, method_flag):
-    total = n_inliers + n_outliers
-    inlier_ratio = n_inliers / total
-
-    t0 = time.perf_counter()
-    R, t, mask = run_opencv(world, image, K, method_flag)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-    if R is None:
-        return Result(
-            method=cv2_method_name(method_flag),
-            outlier_ratio=inlier_ratio,
-            n_inliers=n_inliers,
-            n_outliers=n_outliers,
-            inliers_found=0,
-            total=total,
-            recall=0.0,
-            r_error_deg=float("nan"),
-            t_error=float("nan"),
-            time_ms=0.0,
-            success=False,
-        )
-
+    R, t, inliers = out
+    found, recall, precision = inlier_stats(to_mask(inliers, total), n_inliers)
     r_err, t_err = pose_error(R, t, R_gt, t_gt)
     return Result(
-        method=cv2_method_name(method_flag),
-        outlier_ratio=inlier_ratio,
-        n_inliers=n_inliers,
-        n_outliers=n_outliers,
-        inliers_found=inlier_count(mask),
-        total=total,
-        recall=inlier_count(mask) / total,
+        **common,
+        inliers_found=found,
+        recall=recall,
+        precision=precision,
         r_error_deg=r_err,
         t_error=t_err,
-        time_ms=elapsed_ms,
         success=True,
     )
 
 
 def method_name(method, lo_every):
+    """Row label of a kornia arm: `k_<solver>`, plus `_lo<k>` for `lo_every=k > 0`."""
     base = "ap3p" if method == PnPSolverMethod.AP3P else "epnp"
-    flags = []
-    if lo_every > 0:
-        flags.append(f"lo{lo_every}")
-    return f"k_{base}" + (("_" + "_".join(flags)) if flags else "")
+    return f"k_{base}" + (f"_lo{lo_every}" if lo_every > 0 else "")
 
 
 def cv2_method_name(method_flag):
+    """Row label of an OpenCV arm."""
     if method_flag == cv2.SOLVEPNP_AP3P:
         return "opencv_ap3p"
     if method_flag == cv2.SOLVEPNP_EPNP:
@@ -268,11 +269,19 @@ def cv2_method_name(method_flag):
     return f"opencv_{method_flag}"
 
 
+def mean_std(values):
+    """`(mean, std)` of a list, NaN for an empty one."""
+    if not values:
+        return float("nan"), float("nan")
+    return float(np.mean(values)), float(np.std(values))
+
+
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
 
 def main():
+    """Run every arm on every scene, print the summary and write the JSON."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--total", type=int, default=600,
                         help="fixed total correspondences per scene")
@@ -288,18 +297,15 @@ def main():
     ratios = [0.10, 0.20, 0.30, 0.50]
     seeds = [args.seed + i for i in range(3)]
 
-    # LO levels: 0 (plain), 1, 2, 3; AP3P / EPnP.
+    # lo_every 0 (no periodic refit), 1, 2, 3; AP3P / EPnP.
     settings = []
     for method in (PnPSolverMethod.EPnP, PnPSolverMethod.AP3P):
         for lo_every in (0, 1, 2, 3):
             settings.append((method, lo_every))
 
-    cv2_flags = [
-        (cv2.SOLVEPNP_EPNP, "epnp"),
-        (cv2.SOLVEPNP_AP3P, "ap3p"),
-    ]
+    cv2_flags = [cv2.SOLVEPNP_EPNP, cv2.SOLVEPNP_AP3P]
     if hasattr(cv2, "SOLVEPNP_SQPNP"):
-        cv2_flags.append((cv2.SOLVEPNP_SQPNP, "sqpnp"))
+        cv2_flags.append(cv2.SOLVEPNP_SQPNP)
 
     results = []
     for ratio in ratios:
@@ -308,63 +314,64 @@ def main():
         for seed in seeds:
             world, image, K, R_gt, t_gt = make_scene(n_inliers, n_outliers, seed)
             for method, lo_every in settings:
-                results.append(
-                    asdict(
-                        evaluate_kornia(
-                            world, image, K, R_gt, t_gt,
-                            n_inliers, n_outliers,
-                            method, lo_every, seed, ratio
-                        )
-                    )
+                result = evaluate(
+                    method_name(method, lo_every),
+                    partial(run_kornia, world, image, K, method, lo_every, seed),
+                    mask_from_kornia,
+                    R_gt, t_gt, n_inliers, n_outliers,
                 )
-            for flag, name in cv2_flags:
-                results.append(
-                    asdict(
-                        evaluate_cv2(
-                            world, image, K, R_gt, t_gt,
-                            n_inliers, n_outliers, flag,
-                        )
-                    )
+                results.append(asdict(result))
+            for flag in cv2_flags:
+                result = evaluate(
+                    cv2_method_name(flag),
+                    partial(run_opencv, world, image, K, flag),
+                    mask_from_opencv,
+                    R_gt, t_gt, n_inliers, n_outliers,
                 )
+                results.append(asdict(result))
 
-    # Aggregate by (method, outlier_ratio): mean and std.
+    # Aggregate by (method, inlier_ratio). Time, inlier count and recall run
+    # over all attempts; precision and pose errors over the successful ones.
     agg = {}
     for r in results:
-        key = (r["method"], round(r["outlier_ratio"], 2))
+        key = (r["method"], round(r["inlier_ratio"], 2))
         agg.setdefault(key, []).append(r)
 
     table = []
     for (method, ratio), runs in sorted(agg.items()):
         succ = [r for r in runs if r["success"]]
-        inl = [r["inliers_found"] for r in succ]
-        rec = [r["recall"] for r in succ]
-        r_errs = [r["r_error_deg"] for r in succ]
-        t_errs = [r["t_error"] for r in succ]
-        tms = [r["time_ms"] for r in succ]
+        inliers_mean, _ = mean_std([r["inliers_found"] for r in runs])
+        recall_mean, _ = mean_std([r["recall"] for r in runs])
+        precision_mean, _ = mean_std([r["precision"] for r in succ])
+        r_err_mean, r_err_std = mean_std([r["r_error_deg"] for r in succ])
+        t_err_mean, t_err_std = mean_std([r["t_error"] for r in succ])
+        time_mean, time_std = mean_std([r["time_ms"] for r in runs])
         table.append({
             "method": method,
-            "outlier_ratio": ratio,
-            "total": runs[0]["total"] if runs else 0,
-            "inliers_mean": float(np.mean(inl)) if inl else 0.0,
-            "recall_mean": float(np.mean(rec)) if rec else 0.0,
-            "r_error_deg_mean": float(np.mean(r_errs)) if r_errs else float("nan"),
-            "r_error_deg_std": float(np.std(r_errs)) if r_errs else 0.0,
-            "t_error_mean": float(np.mean(t_errs)) if t_errs else float("nan"),
-            "t_error_std": float(np.std(t_errs)) if t_errs else 0.0,
-            "time_ms_mean": float(np.mean(tms)) if tms else 0.0,
-            "time_ms_std": float(np.std(tms)) if tms else 0.0,
+            "inlier_ratio": ratio,
+            "total": runs[0]["total"],
             "n_runs": len(runs),
+            "n_success": len(succ),
+            "success_rate": len(succ) / len(runs),
+            "inliers_mean": inliers_mean,
+            "recall_mean": recall_mean,
+            "precision_mean": precision_mean,
+            "r_error_deg_mean": r_err_mean,
+            "r_error_deg_std": r_err_std,
+            "t_error_mean": t_err_mean,
+            "t_error_std": t_err_std,
+            "time_ms_mean": time_mean,
+            "time_ms_std": time_std,
         })
 
-    # Print in the user's reference format: grouped by inlier ratio,
-    # one header per ratio block, methods stacked within the block.
+    # One block per inlier ratio, solver variants stacked within the block.
     header = (
-        f"{'Solver':<16} {'Ratio':>6} {'Inliers/Tot':>14} "
-        f"{'Recall':>7} {'R_err°':>9} {'t_err':>9} {'ms':>9}"
+        f"{'Solver':<16} {'Inl%':>5} {'OK':>5} {'Inliers/Tot':>13} "
+        f"{'Recall':>7} {'Prec':>7} {'R_err°':>9} {'t_err':>9} {'ms':>9}"
     )
-    sep = "─" * 78
+    sep = "─" * len(header)
 
-    # Group rows by ratio, then order within each ratio:
+    # Within each ratio:
     #   k_ap3p, k_ap3p_lo1, ... k_ap3p_lo3
     #   k_epnp, ...
     #   opencv_ap3p, opencv_epnp, opencv_sqpnp
@@ -383,20 +390,21 @@ def main():
     }
     rows_by_ratio = {}
     for row in table:
-        rows_by_ratio.setdefault(row["outlier_ratio"], []).append(row)
+        rows_by_ratio.setdefault(row["inlier_ratio"], []).append(row)
     for ratio in sorted(rows_by_ratio):
         rows = sorted(
             rows_by_ratio[ratio],
             key=lambda r: within_ratio_order.get(r["method"], 99),
         )
         print(sep)
-        print(f"  outlier ratio = {ratio*100:.0f}%  (total = {rows[0]['total']})")
+        print(f"  inlier ratio = {ratio*100:.0f}%  (total = {rows[0]['total']})")
         print(header)
         for row in rows:
+            ok = f"{row['n_success']}/{row['n_runs']}"
             print(
-                f"{row['method']:<16} {row['outlier_ratio']*100:>5.0f}% "
+                f"{row['method']:<16} {row['inlier_ratio']*100:>4.0f}% {ok:>5} "
                 f"{row['inliers_mean']:>7.1f}/{row['total']:<5} "
-                f"{row['recall_mean']:>7.3f} "
+                f"{row['recall_mean']:>7.3f} {row['precision_mean']:>7.3f} "
                 f"{row['r_error_deg_mean']:>9.3f} {row['t_error_mean']:>9.4f} "
                 f"{row['time_ms_mean']:>9.2f}"
             )
