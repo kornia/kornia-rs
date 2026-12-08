@@ -203,7 +203,7 @@ jobs:
                 'If you are still interested, comment on the linked issue (or open one) with a one-line plan and ask a maintainer to assign it to you. This pull request reopens by itself once a core maintainer assigns the issue to you; please do not open a new one for it.',
               ].join('\n');
               if (reserved) return [...head,
-                `An issue assigned to a core maintainer is reserved for them ([AI_POLICY.md, section 6](${POLICY})). Your branch and commits are untouched. To contribute, pick a \`status:ready\` issue with no assignee and ask there to be assigned.`,
+                `An issue assigned to a core maintainer is reserved for them ([AI_POLICY.md, section 6](${POLICY})). Your branch and commits are untouched. To contribute, pick a \`help wanted\` or \`good first issue\` issue with no assignee and ask there to be assigned.`,
                 ...tail].join('\n');
               return [...head,
                 `Kornia accepts a pull request only when a core maintainer has assigned its issue to the author ([AI_POLICY.md, section 6](${POLICY})). Your branch and commits are untouched. To continue:`,

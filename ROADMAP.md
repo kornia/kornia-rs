@@ -4,8 +4,9 @@ This roadmap sets a direction, not a commitment. It holds the goal, the lanes an
 Per-item status lives on GitHub issues (labels and native "blocked by" links), not here.
 
 **Work queues:**
-[ready for agents](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue+is%3Aopen+label%3Aagent-ready+-is%3Ablocked+no%3Aassignee) ·
-[ready](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue+is%3Aopen+label%3Astatus%3Aready+-is%3Ablocked+no%3Aassignee) ·
+[open for agents](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22+label%3Aagent-ready+-is%3Ablocked+no%3Aassignee) ·
+[open for contributors](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22+-is%3Ablocked+no%3Aassignee) ·
+[good first issue](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22+no%3Aassignee) ·
 [blocked](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue+is%3Aopen+is%3Ablocked) ·
 [in progress](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue+is%3Aopen+label%3Astatus%3Ain-progress) ·
 [needs data](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue+is%3Aopen+label%3Astatus%3Aneeds-data) ·

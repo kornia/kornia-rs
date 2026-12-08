@@ -213,7 +213,7 @@ Err(KorniaError::SizeMismatch {
    - A `changelog.d/<PR>.<type>.md` fragment for user-visible changes (see `changelog.d/README.md`); never edit `CHANGELOG.md` outside a release PR
    - What use case does this pr address which you use yourself
 
-6. **AI policy** — follow [AI_POLICY.md](AI_POLICY.md). You work for a named human submitter who verifies and answers for the PR. Never take an issue labelled `good first issue`; `agent-ready` issues are meant for agents once your submitter is assigned. Before you work, your submitter asks on the issue to be assigned, and a core maintainer assigns it to them; never assign an issue yourself. Then open a draft PR with `Closes #N` within 7 days of the assignment. A PR that links no issue, or an issue a core maintainer did not assign to its author, is closed automatically.
+6. **AI policy** — follow [AI_POLICY.md](AI_POLICY.md). You work for a named human submitter who verifies and answers for the PR. Never take an issue labelled `good first issue`. An issue is open to you only when it carries `help wanted` and has no assignee; `agent-ready` marks one an agent may implement once your submitter is assigned. Before you work, your submitter asks on the issue to be assigned, and a core maintainer assigns it to them; never assign an issue yourself. Then open a draft PR with `Closes #N` within 7 days of the assignment. A PR that links no issue, or an issue a core maintainer did not assign to its author, is closed automatically.
 
 ### Review
 

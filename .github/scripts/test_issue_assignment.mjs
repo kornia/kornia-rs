@@ -312,7 +312,7 @@ for (const live of [false, true]) {
 { const w = world(); addIssue(w, 'kornia/kornia-rs#43', ['edgarriba']); addPr(w, 430, 'alice', 'Closes #43');
   await prEvent(w, 'opened', 430);
   const c = gate(w, 430)[0]?.body || '';
-  check('outside PR on a core-assigned issue: closed with the reserved text', w.prs[430].state === 'closed' && c.includes('#43 is reserved for maintainer @edgarriba and is not open for outside PRs') && c.includes('`status:ready` issue with no assignee') && !c.includes('Ask on the issue to be assigned') && c.includes('Do not open a new pull request'), c); }
+  check('outside PR on a core-assigned issue: closed with the reserved text', w.prs[430].state === 'closed' && c.includes('#43 is reserved for maintainer @edgarriba and is not open for outside PRs') && c.includes('`help wanted` or `good first issue` issue with no assignee') && !c.includes('Ask on the issue to be assigned') && c.includes('Do not open a new pull request'), c); }
 
 // Review probes
 { const w = world(); addIssue(w, 'kornia/kornia-rs#90', ['alice'], { state: 'closed' }); addPr(w, 900, 'alice', 'Closes #90');
@@ -345,7 +345,7 @@ for (const live of [false, true]) {
 { const w = world(); addIssue(w, 'kornia/kornia-rs#99', ['ducha-aiki']); addPr(w, 990, 'bob', 'Closes #99');
   await fire(w, 'workflow_dispatch', { inputs: { dry_run: 'false' }, sender: { login: ME } });
   const c = gate(w, 990)[0].body;
-  check('sweep close on a reserved issue: reserved text, not the ask-to-be-assigned text', c.includes('is reserved for maintainer @ducha-aiki') && c.includes('`status:ready` issue with no assignee') && !c.includes('ask a maintainer to assign it to you'), c); }
+  check('sweep close on a reserved issue: reserved text, not the ask-to-be-assigned text', c.includes('is reserved for maintainer @ducha-aiki') && c.includes('`help wanted` or `good first issue` issue with no assignee') && !c.includes('ask a maintainer to assign it to you'), c); }
 { const w = world(); addIssue(w, 'kornia/kornia-rs#89'); addPr(w, 890, 'bob', 'Closes #89');
   let reads = 0; w.onIssueGet = (o, r, n) => { if (n === 89 && ++reads === 2) { w.issues['kornia/kornia-rs#89'].assignees.push({ login: 'bob' }); w.issueEvents['kornia/kornia-rs#89'] = [{ event: 'assigned', assignee: { login: 'bob' }, assigner: { login: ME } }]; } };
   w.issues['kornia/kornia-rs#89'].labels = ['status:in-progress'];

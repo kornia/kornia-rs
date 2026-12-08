@@ -35,7 +35,7 @@ We're all volunteers. These policies help us focus on high-impact work.
    - Include: clear description, reproduction steps, toolchain versions, and code sample.
 
 3. **Fix bugs or add features:**
-   - Check the work queues in [ROADMAP.md](ROADMAP.md) and the [help wanted issues](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22help%20wanted%22) for starting points.
+   - Check the work queues in [ROADMAP.md](ROADMAP.md) and the [help wanted issues with no assignee](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22+-is%3Ablocked+no%3Aassignee) for starting points.
    - Follow the [development setup](#developing-kornia-rs) below.
    - See [Pull Request](#pull-request) section for PR requirements.
 
@@ -55,13 +55,15 @@ submitter, who answers for every line ([AI_POLICY.md](AI_POLICY.md), sections 1 
 Open the work queues in [ROADMAP.md](ROADMAP.md) or search:
 
 ```bash
-gh issue list --repo kornia/kornia-rs --search "is:open label:agent-ready -is:blocked no:assignee"
-gh issue list --repo kornia/kornia-rs --search "is:open label:lane:imgproc label:status:ready -is:blocked no:assignee"
+gh issue list --repo kornia/kornia-rs --search 'is:open label:"help wanted" label:agent-ready -is:blocked no:assignee'
+gh issue list --repo kornia/kornia-rs --search 'is:open label:lane:imgproc label:"help wanted" -is:blocked no:assignee'
 ```
 
 - `lane:*`: the roadmap lane (geometry, imgproc, io-bindings, gpu-ml, infra, upstream).
   `crate: <name>` gives the area.
-- `status:ready`: sorted and unblocked; ask on the issue to be assigned.
+- `help wanted`: open to contributors when the issue has no assignee; ask there to be assigned.
+  It is the only open signal, with `good first issue` for newcomers.
+- `status:ready`: sorted and unblocked; on its own it does not open the issue to contributors.
 - `status:blocked`: waits on the issues in its "blocked by" links (`is:blocked` in search).
 - `status:in-progress`: on an issue, assigned; on a PR, a draft. On issues the assignment
   workflow keeps it: assigning replaces `triage`, `assignment:requested` and `status:ready`
@@ -74,7 +76,7 @@ gh issue list --repo kornia/kornia-rs --search "is:open label:lane:imgproc label
 - `size:S/M/L`: under a day, a few days, a week or more.
 - `agent-ready`: acceptance criteria and verify commands are written and no decision is
   pending, so an agent can start without asking about the spec (its submitter still asks to
-  be assigned). Never on a `good first issue`
+  be assigned). It may carry `help wanted`; never on a `good first issue`
   ([AI_POLICY.md](AI_POLICY.md), section 5).
 - `triage`: new; a maintainer sorts it. Not open for work yet.
 
