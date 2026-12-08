@@ -3,7 +3,7 @@ use super::*;
 use crate::ransac::engine::draft::{
     set_draft_for_test, take_last_sprt_stats, DraftFlags, VerifierKind,
 };
-use crate::ransac::engine::{PointResidual, Scorer, Workspace};
+use crate::ransac::engine::{ChunkWalk, PointResidual, Problem, Scorer, Workspace};
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Soa};
 use crate::ransac::test_rng::XorShift;
 use rand::{
@@ -3077,6 +3077,187 @@ fn sprt_walk_writes_point_residuals() -> Result<(), TwoViewError> {
     assert_walk_writes_point_residuals("E", &mut e, N / 2);
     let mut h = HomographyProblem::new(&h1, &h2, 2.0);
     assert_walk_writes_point_residuals("H", &mut h, N / 2);
+    Ok(())
+}
+
+/// `count` candidates of minimal fits; every second sample is drawn from the
+/// first `inliers` matches only, so strong models are among them.
+fn minimal_candidates<P>(problem: &mut P, inliers: usize, count: usize) -> Vec<P::Model>
+where
+    P: Problem,
+{
+    let n = problem.num_observations();
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut sample = vec![0; problem.sample_size()];
+    let (mut models, mut draws) = (Vec::with_capacity(count), 0usize);
+    while models.len() < count {
+        let population = if draws.is_multiple_of(2) { inliers } else { n };
+        draws += 1;
+        crate::ransac::sample_distinct_indices(&mut rng, population, &mut sample);
+        if !problem.check_sample(&sample) {
+            continue;
+        }
+        problem.fit_minimal(&sample);
+        models.extend(problem.candidates().iter().cloned());
+    }
+    models.truncate(count);
+    models
+}
+
+/// Checks that `chunk_inliers` decides every position of `layout` (the
+/// observations in the order `perm`) as `score_full` decides its observation,
+/// chunk by chunk, and that a full `chunk_walk` from `start` counts
+/// `score_full`'s support. Returns the support.
+fn assert_chunks_decide_like_the_scorer<P, Sc>(
+    name: &str,
+    problem: &P,
+    scorer: &mut Sc,
+    model: &P::Model,
+    (perm, layout): (&[usize], &P::Layout),
+    start: usize,
+) -> usize
+where
+    P: ChunkWalk,
+    Sc: Scorer<P>,
+{
+    use crate::ransac::engine::{chunk_walk, WalkOutcome, CHUNK};
+    let n = problem.num_observations();
+    let mut ws = Workspace::new(vec![false; n]);
+    let support = scorer.score_full(problem, model, &mut ws).support;
+    let prepared = problem.prepare(model);
+    let mut scratch = [false; CHUNK];
+    let mut total = 0;
+    for first in (0..n).step_by(CHUNK) {
+        let end = (first + CHUNK).min(n);
+        total += problem.chunk_inliers(layout, &prepared, first, end, &mut scratch);
+        for p in first..end {
+            assert_eq!(
+                scratch[p - first],
+                ws.mask[perm[p]],
+                "{name}: position {p}, observation {}",
+                perm[p]
+            );
+        }
+    }
+    assert_eq!(total, support, "{name}");
+    let mut points = 0;
+    let outcome = chunk_walk(
+        problem,
+        layout,
+        &prepared,
+        start,
+        None,
+        0,
+        &mut scratch,
+        &mut points,
+    );
+    assert_eq!(
+        outcome,
+        WalkOutcome::Accepted { inliers: support },
+        "{name}"
+    );
+    assert_eq!(points, n as u64, "{name}");
+    support
+}
+
+/// For F7, E (pixel) and H, on 30 candidates of minimal fits each:
+/// `chunk_inliers` over every chunk of the walk layout counts `score_full`'s
+/// support, deciding each observation alike, and so does a full
+/// `chunk_walk`. 403 matches leave a scalar tail in the scorer's pass and a
+/// short last chunk. H's SIMD lanes and scalar tail round the transfer
+/// error apart, so H is also checked at thresholds on and just below each
+/// match's scalar error.
+#[test]
+fn chunk_inliers_match_scorer_support() -> Result<(), TwoViewError> {
+    use crate::ransac::engine::VisitOrder;
+    const N: usize = 403;
+    const MODELS: usize = 30;
+    let (x1, x2) = two_view_with_outliers(N / 2, N - N / 2, 0.3, 21);
+    let (.., k) = synthetic_two_view(0, 0.0, 0);
+    let (h1, h2) = homography_with_outliers(N / 2, N - N / 2, 0.5, 22);
+    let mut order = VisitOrder::new(N, 0);
+    let perm = order.permutation().to_vec();
+
+    let mut f7 = FundamentalProblem::<7>::new(&x1, &x2, 1.0);
+    let mut e = EssentialProblem::new_pixel(&x1, &x2, &k, &k, 1.0)?;
+    let mut h = HomographyProblem::new(&h1, &h2, 2.0);
+    let mut supports = Vec::new();
+    let layout = f7.walk_layout(&perm);
+    for model in minimal_candidates(&mut f7, N / 2, MODELS) {
+        let start = order.chunk_start();
+        let layout = (&perm[..], &layout);
+        supports.push((
+            "F7",
+            assert_chunks_decide_like_the_scorer(
+                "F7",
+                &f7,
+                &mut SampsonScorer,
+                &model,
+                layout,
+                start,
+            ),
+        ));
+    }
+    let layout = e.walk_layout(&perm);
+    for model in minimal_candidates(&mut e, N / 2, MODELS) {
+        let start = order.chunk_start();
+        let layout = (&perm[..], &layout);
+        supports.push((
+            "E",
+            assert_chunks_decide_like_the_scorer(
+                "E",
+                &e,
+                &mut EssentialSampsonScorer,
+                &model,
+                layout,
+                start,
+            ),
+        ));
+    }
+    let layout = h.walk_layout(&perm);
+    let models = minimal_candidates(&mut h, N / 2, MODELS);
+    for model in &models {
+        let start = order.chunk_start();
+        let layout = (&perm[..], &layout);
+        supports.push((
+            "H",
+            assert_chunks_decide_like_the_scorer(
+                "H",
+                &h,
+                &mut TransferScorer,
+                model,
+                layout,
+                start,
+            ),
+        ));
+    }
+    for name in ["F7", "E", "H"] {
+        assert!(
+            supports.iter().any(|&(m, s)| m == name && s >= N / 4),
+            "{name}: no strong model among the candidates"
+        );
+    }
+    for model in models.iter().take(3) {
+        let c = coeffs(model);
+        for i in 0..N {
+            let r = transfer::transfer(&c, h1[i], h2[i]);
+            if !r.is_finite() {
+                continue;
+            }
+            for thresh_sq in [r, r.next_down()] {
+                h.thresh_sq = thresh_sq;
+                let layout = (&perm[..], &layout);
+                assert_chunks_decide_like_the_scorer(
+                    "H",
+                    &h,
+                    &mut TransferScorer,
+                    model,
+                    layout,
+                    0,
+                );
+            }
+        }
+    }
     Ok(())
 }
 

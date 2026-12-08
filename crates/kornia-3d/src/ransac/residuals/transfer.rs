@@ -15,7 +15,7 @@
 
 use kornia_algebra::Vec2F64;
 
-use super::{inclusive_cutoff, Coeffs, Soa, DEGENERATE_EPS};
+use super::{inclusive_cutoff, Coeffs, PermutedSoa, Soa, DEGENERATE_EPS};
 
 /// The transfer error of one correspondence: the scalar reference for the
 /// SIMD paths and the only scalar implementation.
@@ -70,6 +70,81 @@ pub(crate) fn score_inclusive(
         &mut sum,
     );
     (count, sum)
+}
+
+/// Entries of the padded lane group in which [`range_inliers`] scores the
+/// last entries of a range: a multiple of every kernel's lane width.
+const PADDED_GROUP: usize = 4;
+
+/// Inliers among entries `start..end` of `pts` (residual `<= thresh_sq`,
+/// finite), with their flags in `mask[..end - start]`.
+///
+/// The decisions are [`score_inclusive`]'s over the correspondences in input
+/// order, bit for bit. That pass scores a correspondence in a SIMD lane,
+/// where the transfer error is fused, unless its input index is in the
+/// scalar tail, where it is not, and the two can round apart at the
+/// threshold. So the range is scored in complete lane groups, its last
+/// entries in one group padded with NaN coordinates (never inliers), and the
+/// entries of [`PermutedSoa`]'s scalar tail are rescored by [`transfer`].
+pub(crate) fn range_inliers(
+    h: &Coeffs,
+    pts: &PermutedSoa,
+    start: usize,
+    end: usize,
+    thresh_sq: f64,
+    mask: &mut [bool],
+) -> usize {
+    let cutoff = inclusive_cutoff(thresh_sq);
+    let soa = pts.soa();
+    let mask = &mut mask[..end - start];
+    let body = (end - start) - (end - start) % pts.lanes;
+    let (mut count, mut sum) = (0, 0.0);
+    score_range(
+        h,
+        soa.slice(start, start + body),
+        cutoff,
+        &mut mask[..body],
+        &mut count,
+        &mut sum,
+    );
+    if start + body < end {
+        let rest = soa.slice(start + body, end);
+        let mut coords = [[f64::NAN; PADDED_GROUP]; 4];
+        for (padded, coord) in coords
+            .iter_mut()
+            .zip([rest.x1_x, rest.x1_y, rest.x2_x, rest.x2_y])
+        {
+            padded[..rest.len()].copy_from_slice(coord);
+        }
+        let [x1_x, x1_y, x2_x, x2_y] = &coords;
+        let mut group = [false; PADDED_GROUP];
+        score_range(
+            h,
+            Soa::new(x1_x, x1_y, x2_x, x2_y),
+            cutoff,
+            &mut group,
+            &mut count,
+            &mut sum,
+        );
+        mask[body..].copy_from_slice(&group[..rest.len()]);
+    }
+    for &p in &pts.scalar_tail {
+        if !(start..end).contains(&p) {
+            continue;
+        }
+        let (x1, x2) = soa.pair(p);
+        let keep = transfer(h, x1, x2) <= cutoff;
+        let slot = &mut mask[p - start];
+        if keep != *slot {
+            *slot = keep;
+            if keep {
+                count += 1;
+            } else {
+                count -= 1;
+            }
+        }
+    }
+    count
 }
 
 /// [`score_inclusive`] in SIMD-aligned chunks, returning `None` once the candidate

@@ -5,7 +5,8 @@ use super::ops::{intrinsics_as_vectors, project_sq_error, vec2_is_finite, vec3_i
 use super::refine::refine_pose_lm;
 use super::refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
 use super::reprojection::{
-    f32_bound_at_most, has_simd_kernel, is_pinhole_inlier, score_pinhole, PinholePoints,
+    f32_bound_at_most, has_simd_kernel, is_pinhole_inlier, score_pinhole, score_pinhole_view,
+    PinholePoints,
 };
 use super::{solve_pnp, PnPMethod};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
@@ -14,10 +15,10 @@ use crate::ransac::engine::lo::{
     early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
 };
 use crate::ransac::engine::{
-    self, draft_sprt_correction, AdaptiveCap, Cm08Params, Components, Incumbent, InlierCount,
-    LoOnNewBest, MinimalSampler, NoVerifier, PointResidual, Problem, Schedule, Score, Scorer,
-    SprtCosts, SprtHistory, SprtVerifier, StageContext, Termination, TerminationReason, Ties,
-    VerifierChoice, Workspace,
+    self, draft_sprt_correction, AdaptiveCap, ChunkWalk, Cm08Params, Components, Incumbent,
+    InlierCount, LoOnNewBest, MinimalSampler, NoVerifier, PointResidual, Problem, Schedule, Score,
+    Scorer, SprtCosts, SprtHistory, SprtVerifier, StageContext, Termination, TerminationReason,
+    Ties, VerifierChoice, Workspace,
 };
 use crate::ransac::sprt::SPRTConfig;
 use crate::ransac::{is_valid_confidence, sample_distinct_indices};
@@ -1330,6 +1331,80 @@ impl PointResidual for PnpProblem<'_> {
     #[inline(always)]
     fn residual(&self, pose: &PnPResult, index: usize) -> f64 {
         self.squared_error(pose, index).unwrap_or(f32::INFINITY) as f64
+    }
+}
+
+/// The observations of [`PnpProblem`]'s chunked SPRT walk.
+enum PnpWalkPoints {
+    /// [`ReprojectionScorer`]'s coordinate arrays, permuted, for its SIMD
+    /// kernel.
+    Pinhole(PinholePoints),
+    /// The permutation alone: positions are scored point by point.
+    PerPoint(Vec<usize>),
+}
+
+/// The walk layout of [`PnpProblem`].
+struct PnpWalkLayout {
+    points: PnpWalkPoints,
+    /// [`ReprojectionScorer`]'s `f32` bound for the squared threshold.
+    bound: f32,
+}
+
+impl ChunkWalk for PnpProblem<'_> {
+    type Layout = PnpWalkLayout;
+    type Prepared = PnPResult;
+
+    /// Permuted [`PinholePoints`] when the scorer scores with them (no
+    /// distortion, a SIMD kernel), otherwise the permutation.
+    fn walk_layout(&self, perm: &[usize]) -> PnpWalkLayout {
+        PnpWalkLayout {
+            points: match &self.pinhole {
+                Some(points) => PnpWalkPoints::Pinhole(points.permuted(perm)),
+                None => PnpWalkPoints::PerPoint(perm.to_vec()),
+            },
+            bound: f32_bound_at_most(self.threshold_sq),
+        }
+    }
+
+    #[inline]
+    fn prepare(&self, pose: &PnPResult) -> PnPResult {
+        pose.clone()
+    }
+
+    /// [`ReprojectionScorer`]'s inlier test on the layout positions: its
+    /// SIMD kernel on a range of the permuted arrays, or
+    /// [`Self::squared_error`] point by point.
+    #[inline]
+    fn chunk_inliers(
+        &self,
+        layout: &PnpWalkLayout,
+        pose: &PnPResult,
+        start: usize,
+        end: usize,
+        scratch: &mut [bool],
+    ) -> usize {
+        match &layout.points {
+            PnpWalkPoints::Pinhole(points) => score_pinhole_view(
+                points.range(start, end),
+                &pose.rotation,
+                &pose.translation,
+                &self.intr_x,
+                &self.intr_y,
+                layout.bound,
+                scratch,
+            ),
+            PnpWalkPoints::PerPoint(perm) => {
+                let mut count = 0;
+                for (is_inlier, &index) in scratch.iter_mut().zip(&perm[start..end]) {
+                    // `squared_error` returns finite errors only.
+                    *is_inlier = self
+                        .squared_error(pose, index)
+                        .is_some_and(|sq| sq <= layout.bound);
+                    count += *is_inlier as usize;
+                }
+                count
+            }
+        }
     }
 }
 
@@ -3879,6 +3954,130 @@ mod tests {
                         assert_eq!(dispatched[i].to_bits(), expected, "{base:?} point {i}");
                         assert_eq!(portable[i].to_bits(), expected, "{base:?} point {i}");
                     }
+                }
+            }
+        }
+    }
+
+    /// For AP3P and EPnP, on 30 candidates of minimal fits each and on every
+    /// scoring route (the SIMD arrays, point by point, distorted):
+    /// `chunk_inliers` over every chunk of the walk layout counts
+    /// `score_full`'s support, deciding each correspondence alike, and so does
+    /// a full `chunk_walk` from a random start. 301 correspondences leave a
+    /// scalar tail in the SIMD pass and a short last chunk.
+    #[test]
+    fn chunk_inliers_match_scorer_support() {
+        use crate::ransac::engine::{chunk_walk, ChunkWalk, VisitOrder, WalkOutcome, CHUNK};
+        const N: usize = 301;
+        const THRESH_SQ: f64 = 4.0;
+        let (r_gt, t_gt) = pose_gt();
+        let mut lcg = 0xC0DE_u64;
+        let mut next = || {
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (lcg >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let world: Vec<Vec3AF32> = (0..N)
+            .map(|_| Vec3AF32::new(next() - 0.5, next() - 0.5, 0.3 * next() - 0.15))
+            .collect();
+        // Odd correspondences are inliers up to a pixel of noise.
+        let mut image = project_exact(&world, &r_gt, &t_gt);
+        for (i, uv) in image.iter_mut().enumerate() {
+            if i % 2 == 0 {
+                *uv = Vec2F32::new(1280.0 * next(), 960.0 * next());
+            } else {
+                *uv += Vec2F32::new(2.0 * (next() - 0.5), 2.0 * (next() - 0.5));
+            }
+        }
+        let distortion = PolynomialDistortion {
+            k1: -0.35,
+            k2: 0.08,
+            k3: 0.0,
+            k4: 0.0,
+            k5: 0.0,
+            k6: 0.0,
+            p1: 0.002,
+            p2: -0.001,
+        };
+        let k = k_default();
+        let mut order = VisitOrder::new(N, 0);
+        let perm = order.permutation().to_vec();
+        for base in [PnPMethod::AP3PDefault, PnPMethod::EPnPDefault] {
+            let mut arrays = pnp_problem(&world, &image, &k, &base);
+            arrays.threshold_sq = THRESH_SQ;
+            // Every second sample from the inliers only, for strong poses.
+            let mut rng = StdRng::seed_from_u64(9);
+            let mut sample = vec![0; arrays.sample_size()];
+            let mut models = Vec::new();
+            for draw in 0.. {
+                if models.len() >= 30 {
+                    break;
+                }
+                if draw % 2 == 0 {
+                    crate::ransac::sample_distinct_indices(&mut rng, N / 2, &mut sample);
+                    sample.iter_mut().for_each(|idx| *idx = 2 * *idx + 1);
+                } else {
+                    crate::ransac::sample_distinct_indices(&mut rng, N, &mut sample);
+                }
+                if !arrays.check_sample(&sample) {
+                    continue;
+                }
+                arrays.fit_minimal(&sample);
+                models.extend(arrays.candidates().iter().cloned());
+            }
+            models.truncate(30);
+            let mut per_point = pnp_problem(&world, &image, &k, &base);
+            per_point.threshold_sq = THRESH_SQ;
+            per_point.pinhole = None;
+            let mut distorted = pnp_problem(&world, &image, &k, &base);
+            distorted.threshold_sq = THRESH_SQ;
+            distorted.pinhole = None;
+            distorted.distortion = Some(&distortion);
+            for (route, problem) in [
+                ("arrays", &arrays),
+                ("per point", &per_point),
+                ("distorted", &distorted),
+            ] {
+                let layout = problem.walk_layout(&perm);
+                let mut scorer = ReprojectionScorer::new(THRESH_SQ);
+                let mut ws = Workspace::new(vec![false; N]);
+                let mut scratch = [false; CHUNK];
+                let mut strongest = 0;
+                for model in &models {
+                    let support = scorer.score_full(problem, model, &mut ws).support;
+                    strongest = strongest.max(support);
+                    let prepared = problem.prepare(model);
+                    let mut total = 0;
+                    for first in (0..N).step_by(CHUNK) {
+                        let end = (first + CHUNK).min(N);
+                        total +=
+                            problem.chunk_inliers(&layout, &prepared, first, end, &mut scratch);
+                        for p in first..end {
+                            assert_eq!(
+                                scratch[p - first],
+                                ws.mask[perm[p]],
+                                "{base:?} {route}: position {p}"
+                            );
+                        }
+                    }
+                    assert_eq!(total, support, "{base:?} {route}");
+                    let mut points = 0;
+                    let outcome = chunk_walk(
+                        problem,
+                        &layout,
+                        &prepared,
+                        order.chunk_start(),
+                        None,
+                        0,
+                        &mut scratch,
+                        &mut points,
+                    );
+                    assert_eq!(outcome, WalkOutcome::Accepted { inliers: support });
+                    assert_eq!(points, N as u64);
+                }
+                if route != "distorted" {
+                    assert!(strongest >= N / 4, "{base:?} {route}: no strong pose");
                 }
             }
         }

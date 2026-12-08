@@ -1,10 +1,13 @@
 //! The SPRT walk shared by the Chum-Matas and adaptive SPRT verifiers.
 
-use super::{PointResidual, Workspace};
+use super::{PointResidual, Problem, Workspace};
 use rand::{rngs::StdRng, seq::SliceRandom, RngExt, SeedableRng};
 
 /// Draws between reshuffles of the base evaluation order.
 const RESHUFFLE_PERIOD: usize = 16;
+/// Points per step of [`chunk_walk`]: the SPRT and the exact bound are
+/// checked after each chunk.
+pub(crate) const CHUNK: usize = 16;
 /// Seed of the visit order's own generator ("PRT_WALK"), mixed with the
 /// population.
 const VISIT_SEED: u64 = 0x5052_545F_5741_4C4B;
@@ -161,10 +164,61 @@ impl VisitOrder {
         self.rng.random_range(0..n)
     }
 
+    /// A random start offset for a [`chunk_walk`], from the order's own
+    /// generator. Unlike [`Self::start`], it never reshuffles, so a layout
+    /// built from [`Self::permutation`] stays valid for the whole run.
+    pub(crate) fn chunk_start(&mut self) -> usize {
+        let n = self.order.len();
+        if n == 0 {
+            0
+        } else {
+            self.rng.random_range(0..n)
+        }
+    }
+
+    /// The visit permutation: walk position `p` visits observation
+    /// `permutation()[p]`.
+    pub(crate) fn permutation(&self) -> &[usize] {
+        &self.order
+    }
+
     /// Number of points.
     pub(crate) fn len(&self) -> usize {
         self.order.len()
     }
+}
+
+/// A problem whose inlier test runs on contiguous chunks of a permuted copy
+/// of its observations: the chunked SPRT walk ([`chunk_walk`]) of the
+/// verifiers, at the cost of the preset scorer's SIMD kernel.
+pub(crate) trait ChunkWalk: Problem {
+    /// The problem's correspondences, permuted for walking; built once per run.
+    type Layout;
+    /// A candidate prepared once for its walk (e.g. Sampson coefficients).
+    type Prepared;
+
+    /// The observations in the order `perm`, a permutation of
+    /// `0..num_observations()`: layout position `p` holds observation
+    /// `perm[p]`.
+    fn walk_layout(&self, perm: &[usize]) -> Self::Layout;
+
+    /// `model`, prepared for [`Self::chunk_inliers`].
+    fn prepare(&self, model: &Self::Model) -> Self::Prepared;
+
+    /// Inclusive inliers among layout positions `start..end` (`end - start <=
+    /// CHUNK`), with their flags in `scratch[..end - start]`, which has at
+    /// least `end - start` entries.
+    ///
+    /// Each decision is exactly the preset scorer's for that observation:
+    /// summed over every position, the count is `score_full`'s support.
+    fn chunk_inliers(
+        &self,
+        layout: &Self::Layout,
+        prepared: &Self::Prepared,
+        start: usize,
+        end: usize,
+        scratch: &mut [bool],
+    ) -> usize;
 }
 
 /// How a walk ended.
@@ -184,6 +238,145 @@ pub(crate) enum WalkOutcome {
     },
     /// The candidate cannot reach the best support any more.
     RejectedBound,
+}
+
+/// Walk the layout positions in chunks of [`CHUNK`] from `start`, wrapping
+/// around, until the SPRT or the exact bound rejects the candidate or every
+/// position is visited.
+///
+/// `steps` is `(ln(delta/epsilon), ln((1-delta)/(1-epsilon)), ln A)`; `None`
+/// runs no SPRT. After each chunk of `len` positions with `k` inliers the
+/// log-likelihood ratio grows by `k ln(delta/epsilon) + (len - k)
+/// ln((1-delta)/(1-epsilon))`. Unless `best_support` is 0, a candidate whose
+/// inliers plus unvisited positions fall below it is rejected by the exact
+/// bound; that is checked first, so a chunk that triggers both counts as a
+/// bound rejection, as in the per-point walk. A chunk that straddles the end
+/// of the layout is scored in two calls and checked once. `points`
+/// accumulates the positions scored.
+///
+/// Both tests run only at chunk ends. The bound, which never grows during a
+/// walk, then rejects at most `CHUNK - 1` points later than a per-point
+/// check. The SPRT rejects only where a per-point check would have rejected
+/// already (with `delta < epsilon` the ratio peaks right after an outlier),
+/// at most `CHUNK - 1` points later, and misses a crossing that the rest of
+/// its chunk takes back below `ln A`: it is conservative, never rejecting a
+/// model earlier.
+///
+/// The walk keeps no residuals: an accepted candidate is scored again by the
+/// preset scorer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chunk_walk<P: ChunkWalk>(
+    problem: &P,
+    layout: &P::Layout,
+    prepared: &P::Prepared,
+    start: usize,
+    steps: Option<(f64, f64, f64)>,
+    best_support: usize,
+    scratch: &mut [bool; CHUNK],
+    points: &mut u64,
+) -> WalkOutcome {
+    let n = problem.num_observations();
+    let (inlier_step, outlier_step, ln_a) = steps.unwrap_or((0.0, 0.0, f64::INFINITY));
+    let mut position = if n == 0 { 0 } else { start % n };
+    let mut llr = 0.0;
+    let mut inliers = 0usize;
+    let mut tested = 0usize;
+    while tested < n {
+        let len = CHUNK.min(n - tested);
+        // The chunk's part before the end of the layout, then its wrapped part.
+        let first = len.min(n - position);
+        let mut k = problem.chunk_inliers(
+            layout,
+            prepared,
+            position,
+            position + first,
+            &mut scratch[..first],
+        );
+        if first < len {
+            k += problem.chunk_inliers(
+                layout,
+                prepared,
+                0,
+                len - first,
+                &mut scratch[..len - first],
+            );
+            position = len - first;
+        } else {
+            position += len;
+            if position == n {
+                position = 0;
+            }
+        }
+        tested += len;
+        inliers += k;
+        *points += len as u64;
+        if best_support > 0 && inliers + (n - tested) < best_support {
+            return WalkOutcome::RejectedBound;
+        }
+        llr += k as f64 * inlier_step + (len - k) as f64 * outlier_step;
+        if llr > ln_a {
+            return WalkOutcome::RejectedSprt { tested, inliers };
+        }
+    }
+    WalkOutcome::Accepted { inliers }
+}
+
+/// A verifier's chunked walk: its visit order, the problem's layout in that
+/// order, built on the first walk (verifiers are built before they see the
+/// problem), and the chunk scratch. Nothing is allocated after the first
+/// walk.
+// No verifier walks in chunks yet.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct ChunkWalker<L> {
+    order: VisitOrder,
+    layout: Option<L>,
+    scratch: [bool; CHUNK],
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<L> ChunkWalker<L> {
+    /// A walker over `population` observations, in an order shuffled once
+    /// here from its own seeded generator.
+    pub(crate) fn new(population: usize) -> Self {
+        Self {
+            order: VisitOrder::new(population, 0),
+            layout: None,
+            scratch: [false; CHUNK],
+        }
+    }
+
+    /// [`chunk_walk`] of `model` from a random start; builds the layout of
+    /// `problem` on the first call.
+    pub(crate) fn walk<P: ChunkWalk<Layout = L>>(
+        &mut self,
+        problem: &P,
+        model: &P::Model,
+        steps: Option<(f64, f64, f64)>,
+        best_support: usize,
+        points: &mut u64,
+    ) -> WalkOutcome {
+        debug_assert_eq!(
+            self.order.len(),
+            problem.num_observations(),
+            "the walker was built for another population"
+        );
+        let order = &mut self.order;
+        let layout = self
+            .layout
+            .get_or_insert_with(|| problem.walk_layout(order.permutation()));
+        let start = order.chunk_start();
+        let prepared = problem.prepare(model);
+        chunk_walk(
+            problem,
+            layout,
+            &prepared,
+            start,
+            steps,
+            best_support,
+            &mut self.scratch,
+            points,
+        )
+    }
 }
 
 /// Walk the points from `start`, writing every visited residual to
@@ -504,5 +697,181 @@ mod visit_order_tests {
                 "walk at draw {draws} follows the input order"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod chunk_walk_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// Observation `i` is an inlier of every model when `flags[i]`. Records
+    /// the range of every `chunk_inliers` call and counts the layouts built.
+    struct Flags {
+        flags: Vec<bool>,
+        calls: RefCell<Vec<(usize, usize)>>,
+        layouts: Cell<usize>,
+    }
+
+    impl Flags {
+        fn new(flags: Vec<bool>) -> Self {
+            Self {
+                flags,
+                calls: RefCell::new(Vec::new()),
+                layouts: Cell::new(0),
+            }
+        }
+    }
+
+    impl Problem for Flags {
+        type Model = ();
+
+        fn num_observations(&self) -> usize {
+            self.flags.len()
+        }
+
+        fn sample_size(&self) -> usize {
+            1
+        }
+
+        fn fit_minimal(&mut self, _sample: &[usize]) {}
+
+        fn candidates(&self) -> &[()] {
+            &[]
+        }
+    }
+
+    impl ChunkWalk for Flags {
+        type Layout = Vec<bool>;
+        type Prepared = ();
+
+        fn walk_layout(&self, perm: &[usize]) -> Vec<bool> {
+            self.layouts.set(self.layouts.get() + 1);
+            perm.iter().map(|&i| self.flags[i]).collect()
+        }
+
+        fn prepare(&self, _model: &()) {}
+
+        fn chunk_inliers(
+            &self,
+            layout: &Vec<bool>,
+            _prepared: &(),
+            start: usize,
+            end: usize,
+            scratch: &mut [bool],
+        ) -> usize {
+            assert!(start < end && end - start <= CHUNK && end <= layout.len());
+            self.calls.borrow_mut().push((start, end));
+            scratch[..end - start].copy_from_slice(&layout[start..end]);
+            layout[start..end].iter().filter(|&&inlier| inlier).count()
+        }
+    }
+
+    /// Steps of the test with `epsilon` 0.5, `delta` 0.05 and `A` 10: a
+    /// per-point walk rejects after four straight outliers.
+    fn steps() -> Option<(f64, f64, f64)> {
+        Some(((0.05f64 / 0.5).ln(), (0.95f64 / 0.5).ln(), 10f64.ln()))
+    }
+
+    /// `chunk_walk` over the observations in input order, and the points it
+    /// scored.
+    fn walk_from(
+        problem: &Flags,
+        start: usize,
+        steps: Option<(f64, f64, f64)>,
+        best_support: usize,
+    ) -> (WalkOutcome, u64) {
+        let perm: Vec<usize> = (0..problem.flags.len()).collect();
+        let layout = problem.walk_layout(&perm);
+        let mut scratch = [false; CHUNK];
+        let mut points = 0;
+        let outcome = chunk_walk(
+            problem,
+            &layout,
+            &(),
+            start,
+            steps,
+            best_support,
+            &mut scratch,
+            &mut points,
+        );
+        (outcome, points)
+    }
+
+    #[test]
+    fn chunk_walk_rejects_all_outliers_and_accepts_all_inliers() {
+        const N: usize = 100;
+        let outliers = Flags::new(vec![false; N]);
+        // Checked at the first chunk end, not after the fourth point.
+        let (outcome, points) = walk_from(&outliers, 30, steps(), 0);
+        let rejected = WalkOutcome::RejectedSprt {
+            tested: CHUNK,
+            inliers: 0,
+        };
+        assert_eq!((outcome, points), (rejected, CHUNK as u64));
+        assert_eq!(*outliers.calls.borrow(), [(30, 30 + CHUNK)]);
+        // A chunk across the end of the layout: two calls, one check.
+        outliers.calls.borrow_mut().clear();
+        assert_eq!(walk_from(&outliers, 95, steps(), 0).0, rejected);
+        assert_eq!(*outliers.calls.borrow(), [(95, N), (0, CHUNK - 5)]);
+        // Without an SPRT, nothing rejects them.
+        let (outcome, points) = walk_from(&outliers, 95, None, 0);
+        assert_eq!(outcome, WalkOutcome::Accepted { inliers: 0 });
+        assert_eq!(points, N as u64);
+
+        // All inliers: every position once per walk, from a random start;
+        // the walker builds its layout on the first walk only.
+        let inliers = Flags::new(vec![true; N]);
+        let mut walker = ChunkWalker::new(N);
+        for _ in 0..3 {
+            inliers.calls.borrow_mut().clear();
+            let mut points = 0;
+            let outcome = walker.walk(&inliers, &(), steps(), 0, &mut points);
+            assert_eq!(outcome, WalkOutcome::Accepted { inliers: N });
+            assert_eq!(points, N as u64);
+            let mut visits = [0usize; N];
+            for &(start, end) in inliers.calls.borrow().iter() {
+                visits[start..end].iter_mut().for_each(|v| *v += 1);
+            }
+            assert!(visits.iter().all(|&v| v == 1), "{visits:?}");
+        }
+        assert_eq!(inliers.layouts.get(), 1);
+    }
+
+    #[test]
+    fn chunk_walk_exact_bound_rejects() {
+        const N: usize = 64;
+        const SUPPORT: usize = 40;
+        // 40 inliers, then 24 outliers.
+        let problem = Flags::new((0..N).map(|i| i < SUPPORT).collect());
+        for start in 0..N {
+            // A tie with the best support is never rejected.
+            let (outcome, points) = walk_from(&problem, start, None, SUPPORT);
+            assert_eq!(outcome, WalkOutcome::Accepted { inliers: SUPPORT });
+            assert_eq!(points, N as u64);
+            // One more inlier is out of reach: rejected at the first chunk
+            // end at or after the point where a per-point check rejects.
+            let mut seen = 0;
+            let per_point = (1..=N)
+                .find(|&k| {
+                    seen += problem.flags[(start + k - 1) % N] as usize;
+                    seen + (N - k) < SUPPORT + 1
+                })
+                .unwrap_or(N);
+            let (outcome, points) = walk_from(&problem, start, None, SUPPORT + 1);
+            assert_eq!(outcome, WalkOutcome::RejectedBound, "start {start}");
+            let points = points as usize;
+            assert!(
+                per_point <= points && points < per_point + CHUNK,
+                "start {start}: per point {per_point}, chunked {points}"
+            );
+        }
+        // From the first outlier: no inlier in 40..56 (48 still possible),
+        // 8 in 56..64 and 0..8 (40 possible), where a per-point check
+        // rejects at the 24th point.
+        assert_eq!(
+            walk_from(&problem, SUPPORT, None, SUPPORT + 1),
+            (WalkOutcome::RejectedBound, 32)
+        );
     }
 }

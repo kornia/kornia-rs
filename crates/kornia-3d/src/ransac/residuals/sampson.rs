@@ -16,7 +16,7 @@
 
 use kornia_algebra::Vec2F64;
 
-use super::{inclusive_cutoff, Coeffs, Soa, DEGENERATE_EPS};
+use super::{inclusive_cutoff, Coeffs, PermutedSoa, Soa, DEGENERATE_EPS};
 
 /// Correspondences per pruning check of [`support_upper_bound`].
 const BOUND_CHUNK: usize = 32;
@@ -172,6 +172,33 @@ pub(crate) fn score_inclusive(
         &mut sum,
     );
     (count, sum)
+}
+
+/// Inliers among entries `start..end` of `pts` (residual `<= thresh_sq`,
+/// finite), with their flags in `mask[..end - start]`.
+///
+/// The decisions are [`score_inclusive`]'s over the correspondences in input
+/// order: a Sampson residual has the same bits in a SIMD lane, in the scalar
+/// tail and point by point (see the module docs), so where an entry falls in
+/// the range does not matter.
+pub(crate) fn range_inliers(
+    f: &Coeffs,
+    pts: &PermutedSoa,
+    start: usize,
+    end: usize,
+    thresh_sq: f64,
+    mask: &mut [bool],
+) -> usize {
+    let (mut count, mut sum) = (0, 0.0);
+    score_range(
+        f,
+        pts.soa().slice(start, end),
+        inclusive_cutoff(thresh_sq),
+        &mut mask[..end - start],
+        &mut count,
+        &mut sum,
+    );
+    count
 }
 
 /// [`score_inclusive`] in SIMD-aligned chunks, returning `None` once the

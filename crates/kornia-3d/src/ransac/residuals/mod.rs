@@ -78,6 +78,20 @@ pub(crate) fn x86_simd() -> bool {
     use_avx2_fma(f.has_avx2, f.has_fma)
 }
 
+/// Lane width of the f64 kernels that run on this CPU: correspondences
+/// `0..n - n % lanes` of a pass fill complete SIMD lane groups and the rest
+/// run the scalar code. 1 without a SIMD kernel.
+#[inline]
+pub(crate) fn simd_lanes() -> usize {
+    #[cfg(target_arch = "aarch64")]
+    let lanes = neon::LANES;
+    #[cfg(target_arch = "x86_64")]
+    let lanes = if x86_simd() { avx2::LANES } else { 1 };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let lanes = 1;
+    lanes
+}
+
 /// Correspondences as four coordinate slices of one common length.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Soa<'a> {
@@ -139,6 +153,46 @@ impl<'a> Soa<'a> {
             ],
             len: self.len(),
         }
+    }
+}
+
+/// Owned coordinates of a [`Soa`] in a visit order: entry `p` holds
+/// correspondence `perm[p]`. Built once per run for the chunked SPRT walk.
+pub(crate) struct PermutedSoa {
+    x1_x: Vec<f64>,
+    x1_y: Vec<f64>,
+    x2_x: Vec<f64>,
+    x2_y: Vec<f64>,
+    /// [`simd_lanes`] when the layout was built.
+    lanes: usize,
+    /// Entries whose correspondence a pass over all of them in input order
+    /// scores in its scalar tail (input index `>= n - n % lanes`), ascending.
+    scalar_tail: Vec<usize>,
+}
+
+impl PermutedSoa {
+    /// The correspondences of `pts` in the order `perm`, a permutation of
+    /// `0..pts.len()`.
+    pub(crate) fn new(pts: Soa<'_>, perm: &[usize]) -> Self {
+        debug_assert_eq!(perm.len(), pts.len(), "not a permutation of the points");
+        let gather = |coord: &[f64]| perm.iter().map(|&i| coord[i]).collect::<Vec<f64>>();
+        let n = pts.len();
+        let lanes = simd_lanes();
+        let tail_start = n - n % lanes;
+        Self {
+            x1_x: gather(pts.x1_x),
+            x1_y: gather(pts.x1_y),
+            x2_x: gather(pts.x2_x),
+            x2_y: gather(pts.x2_y),
+            lanes,
+            scalar_tail: (0..perm.len()).filter(|&p| perm[p] >= tail_start).collect(),
+        }
+    }
+
+    /// The permuted coordinates.
+    #[inline]
+    fn soa(&self) -> Soa<'_> {
+        Soa::new(&self.x1_x, &self.x1_y, &self.x2_x, &self.x2_y)
     }
 }
 

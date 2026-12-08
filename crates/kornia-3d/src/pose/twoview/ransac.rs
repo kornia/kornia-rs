@@ -26,12 +26,12 @@ use crate::ransac::engine::lo::{
     LeastSquaresPolish, LocalFit, Loss, ResidualScale, RobustPolish, RobustRefine,
 };
 use crate::ransac::engine::{
-    self, draft_sprt_correction, AdaptiveCap, Cm08Params, Components, CountThenResidual, Incumbent,
-    LoOnNewBest, NoSchedule, NoVerifier, Objective, PointResidual, Problem, Schedule, Score,
-    Scorer, SprtCosts, StageContext, Termination, UniformDraw, VerifierChoice, Workspace,
+    self, draft_sprt_correction, AdaptiveCap, ChunkWalk, Cm08Params, Components, CountThenResidual,
+    Incumbent, LoOnNewBest, NoSchedule, NoVerifier, Objective, PointResidual, Problem, Schedule,
+    Score, Scorer, SprtCosts, StageContext, Termination, UniformDraw, VerifierChoice, Workspace,
 };
 use crate::ransac::is_valid_confidence;
-use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Coeffs, Soa};
+use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Coeffs, PermutedSoa, Soa};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::Rng;
 
@@ -696,6 +696,33 @@ impl<const SAMPLE_SIZE: usize> PointResidual for FundamentalProblem<'_, SAMPLE_S
     }
 }
 
+impl<const SAMPLE_SIZE: usize> ChunkWalk for FundamentalProblem<'_, SAMPLE_SIZE> {
+    type Layout = PermutedSoa;
+    type Prepared = Coeffs;
+
+    fn walk_layout(&self, perm: &[usize]) -> PermutedSoa {
+        PermutedSoa::new(self.points.soa(), perm)
+    }
+
+    #[inline]
+    fn prepare(&self, f: &Mat3F64) -> Coeffs {
+        coeffs(f)
+    }
+
+    /// [`SampsonScorer`]'s inlier test on the layout positions.
+    #[inline]
+    fn chunk_inliers(
+        &self,
+        layout: &PermutedSoa,
+        f: &Coeffs,
+        start: usize,
+        end: usize,
+        scratch: &mut [bool],
+    ) -> usize {
+        sampson::range_inliers(f, layout, start, end, self.thresh_sq, scratch)
+    }
+}
+
 impl<const SAMPLE_SIZE: usize> TwoViewProblem for FundamentalProblem<'_, SAMPLE_SIZE> {
     const SPRT_COSTS: SprtCosts = if SAMPLE_SIZE == 7 {
         SprtCosts::F7
@@ -1283,6 +1310,34 @@ impl<Sp: EssentialSpace> PointResidual for EssentialProblem<'_, Sp> {
     }
 }
 
+impl<Sp: EssentialSpace> ChunkWalk for EssentialProblem<'_, Sp> {
+    type Layout = PermutedSoa;
+    type Prepared = Coeffs;
+
+    fn walk_layout(&self, perm: &[usize]) -> PermutedSoa {
+        PermutedSoa::new(self.points.soa(), perm)
+    }
+
+    /// The coefficients of the scoring matrix, lifted once.
+    #[inline]
+    fn prepare(&self, e: &Mat3F64) -> Coeffs {
+        coeffs(&self.space.to_scoring_matrix(e))
+    }
+
+    /// [`EssentialSampsonScorer`]'s inlier test on the layout positions.
+    #[inline]
+    fn chunk_inliers(
+        &self,
+        layout: &PermutedSoa,
+        m: &Coeffs,
+        start: usize,
+        end: usize,
+        scratch: &mut [bool],
+    ) -> usize {
+        sampson::range_inliers(m, layout, start, end, self.thresh_sq, scratch)
+    }
+}
+
 impl<Sp: EssentialSpace> TwoViewProblem for EssentialProblem<'_, Sp> {
     const SPRT_COSTS: SprtCosts = SprtCosts::E5;
     const CM08: Cm08Params = Cm08Params::EPIPOLAR;
@@ -1529,7 +1584,7 @@ fn ransac_homography_impl<R: Rng>(
 /// Four-point homography estimation in pixel space.
 pub(super) struct HomographyProblem<'a> {
     points: PointPairs<'a>,
-    thresh_sq: f64,
+    pub(super) thresh_sq: f64,
     candidate: Option<Mat3F64>,
 }
 
@@ -1646,6 +1701,33 @@ impl PointResidual for HomographyProblem<'_> {
             let (x1, x2) = (self.points.x1[index], self.points.x2[index]);
             finite_or_infinity(transfer::transfer(&c, x1, x2))
         }
+    }
+}
+
+impl ChunkWalk for HomographyProblem<'_> {
+    type Layout = PermutedSoa;
+    type Prepared = Coeffs;
+
+    fn walk_layout(&self, perm: &[usize]) -> PermutedSoa {
+        PermutedSoa::new(self.points.soa(), perm)
+    }
+
+    #[inline]
+    fn prepare(&self, h: &Mat3F64) -> Coeffs {
+        coeffs(h)
+    }
+
+    /// [`TransferScorer`]'s inlier test on the layout positions.
+    #[inline]
+    fn chunk_inliers(
+        &self,
+        layout: &PermutedSoa,
+        h: &Coeffs,
+        start: usize,
+        end: usize,
+        scratch: &mut [bool],
+    ) -> usize {
+        transfer::range_inliers(h, layout, start, end, self.thresh_sq, scratch)
     }
 }
 

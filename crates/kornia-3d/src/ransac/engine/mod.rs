@@ -12,6 +12,7 @@
 //!         problem.check_model                cheap model checks
 //!         verifier.verify                    statistical (SPRT), raw candidates only
 //!         scorer.score_raw(bound)            exact; may prune a candidate that cannot win
+//!         verifier.observe_score             the support, or None when pruned
 //!         [raw_best.consider(Strict)]        only for schedules that track raw bests
 //!         incumbent.consider(Strict)         the guarded replacement
 //!     schedule.after_draw; termination.after_draw          LO of a new raw best
@@ -69,10 +70,13 @@ pub(crate) use sprt_cm08::Cm08Params;
 pub(crate) use sprt_design::corrected_stop;
 pub(crate) use sprt_design::SprtHistory;
 pub use sprt_design::SprtTest;
+pub(crate) use sprt_walk::ChunkWalk;
 pub(crate) use sprt_walk::SprtCosts;
 pub use sprt_walk::SprtStats;
 #[cfg(test)]
-pub(crate) use sprt_walk::{full_walk_residuals, print_cost_calibration};
+pub(crate) use sprt_walk::{
+    chunk_walk, full_walk_residuals, print_cost_calibration, VisitOrder, WalkOutcome, CHUNK,
+};
 pub(crate) use termination::AdaptiveCap;
 pub use termination::TerminationReason;
 #[cfg(test)]
@@ -232,6 +236,20 @@ pub(crate) trait Verifier<P: Problem, R> {
         ws: &mut Workspace,
         rng: &mut R,
     ) -> bool;
+
+    /// Whether [`run`] scores the candidate that just passed [`Self::verify`]
+    /// exhaustively: [`Scorer::score_raw`] then gets no bound, so it cannot
+    /// prune, and [`Self::observe_score`] sees the candidate's support.
+    /// Checked after every passing [`Self::verify`].
+    #[inline]
+    fn wants_full_score(&self) -> bool {
+        false
+    }
+
+    /// The support [`Scorer::score_raw`] gave the candidate that just passed
+    /// [`Self::verify`], or `None` when the scorer pruned it.
+    #[inline]
+    fn observe_score(&mut self, _support: Option<usize>) {}
 }
 
 /// Accepts every candidate.
@@ -757,12 +775,16 @@ where
             if !parts.verifier.verify(problem, model, &cx, ws, rng) {
                 continue;
             }
-            let bound = if Sch::TRACKS_RAW_BEST {
+            let bound = if parts.verifier.wants_full_score() {
+                None
+            } else if Sch::TRACKS_RAW_BEST {
                 any_raw.then_some(&raw_best)
             } else {
                 best.bound()
             };
-            let Some(score) = parts.scorer.score_raw(problem, model, bound, ws) else {
+            let scored = parts.scorer.score_raw(problem, model, bound, ws);
+            parts.verifier.observe_score(scored.map(|s| s.support));
+            let Some(score) = scored else {
                 continue;
             };
             if Sch::TRACKS_RAW_BEST {
@@ -1929,5 +1951,133 @@ mod tests {
             run_with_termination(&mut Values::new(vec![0.0; 20]), NoVerifier, cap);
         set_draft_for_test(None);
         assert_eq!((draws, reason), (50, TerminationReason::MaxIterations));
+    }
+
+    /// [`Count`], pruning a candidate that cannot beat `bound` under
+    /// [`Ties::Strict`]; records whether each call had a bound, and its result.
+    #[derive(Default)]
+    struct PruningCount {
+        bounded: Vec<bool>,
+        results: Vec<Option<usize>>,
+    }
+
+    impl Scorer<Values> for PruningCount {
+        type Objective = InlierCount;
+
+        fn score_raw(
+            &mut self,
+            problem: &Values,
+            model: &f64,
+            bound: Option<&Score<InlierCount>>,
+            ws: &mut Workspace,
+        ) -> Option<Score<InlierCount>> {
+            let score = Count.score_full(problem, model, ws);
+            let result = bound
+                .is_none_or(|b| score.objective.beats(&b.objective, Ties::Strict))
+                .then_some(score);
+            self.bounded.push(bound.is_some());
+            self.results.push(result.map(|s| s.support));
+            result
+        }
+
+        fn score_full(
+            &mut self,
+            problem: &Values,
+            model: &f64,
+            ws: &mut Workspace,
+        ) -> Score<InlierCount> {
+            Count.score_full(problem, model, ws)
+        }
+    }
+
+    /// Passes every other candidate, asks for full scores when `full`, and
+    /// records the supports it observes.
+    struct ObserveScores {
+        full: bool,
+        calls: usize,
+        passed: usize,
+        observed: Vec<Option<usize>>,
+    }
+
+    impl<R> Verifier<Values, R> for ObserveScores {
+        fn verify(
+            &mut self,
+            _: &Values,
+            _: &f64,
+            _: &VerifyContext,
+            _: &mut Workspace,
+            _: &mut R,
+        ) -> bool {
+            self.calls += 1;
+            let pass = self.calls % 2 == 1;
+            self.passed += pass as usize;
+            pass
+        }
+
+        fn wants_full_score(&self) -> bool {
+            self.full
+        }
+
+        fn observe_score(&mut self, support: Option<usize>) {
+            self.observed.push(support);
+        }
+    }
+
+    /// 60 draws on [`forty_percent_inliers`] verified by [`ObserveScores`]
+    /// and scored by [`PruningCount`].
+    fn run_observed(full: bool) -> (ObserveScores, PruningCount, Incumbent<f64, InlierCount>) {
+        let mut problem = forty_percent_inliers();
+        let n = problem.num_observations();
+        let mut parts = Components {
+            sampler: UniformDraw,
+            verifier: ObserveScores {
+                full,
+                calls: 0,
+                passed: 0,
+                observed: Vec::new(),
+            },
+            scorer: PruningCount::default(),
+            schedule: NoSchedule,
+            termination: Budget {
+                max: 60,
+                ..Default::default()
+            },
+        };
+        let mut best = Incumbent::new(vec![false; n]);
+        let mut ws = Workspace::new(vec![false; n]);
+        run(
+            &mut problem,
+            &mut parts,
+            &mut best,
+            &mut ws,
+            &mut StdRng::seed_from_u64(3),
+        );
+        (parts.verifier, parts.scorer, best)
+    }
+
+    #[test]
+    fn full_score_hook_disables_pruning() {
+        let (_, pruning, pruned_best) = run_observed(false);
+        assert!(pruning.bounded.iter().any(|&bounded| bounded));
+        assert!(pruning.results.iter().any(Option::is_none));
+        let (_, full, full_best) = run_observed(true);
+        assert!(!full.bounded.is_empty());
+        assert!(full.bounded.iter().all(|&bounded| !bounded));
+        assert!(full.results.iter().all(Option::is_some));
+        // Pruning only drops candidates that cannot win.
+        assert_eq!(full_best.model, pruned_best.model);
+        assert_eq!(full_best.score, pruned_best.score);
+        assert_eq!(full_best.score.support, 40);
+    }
+
+    #[test]
+    fn observe_score_reports_scored_supports() {
+        for full in [false, true] {
+            let (verifier, scorer, _) = run_observed(full);
+            // One observation per candidate that passed, none for the others.
+            assert!(0 < verifier.passed && verifier.passed < verifier.calls);
+            assert_eq!(verifier.observed.len(), verifier.passed);
+            assert_eq!(verifier.observed, scorer.results);
+        }
     }
 }

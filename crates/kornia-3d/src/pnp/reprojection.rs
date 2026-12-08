@@ -7,7 +7,8 @@
 //! Every path performs the same `f32` operations in the same order as
 //! [`project_sq_error`] (the `glam` `Mat3A × Vec3A` products added column by
 //! column, one division by the depth and a fused multiply-add for the squared
-//! error), so the masks are bit-identical.
+//! error), so the masks are bit-identical. [`score_pinhole_view`] scores a
+//! range of the correspondences, as the chunked SPRT walk does.
 
 // On targets without a SIMD kernel the PnP scorer never builds
 // `PinholePoints`; the module still compiles there for its tests.
@@ -51,8 +52,59 @@ impl PinholePoints {
         points
     }
 
+    /// The correspondences in the order `perm`, a permutation of
+    /// `0..self.len()`: entry `p` holds correspondence `perm[p]`.
+    pub(crate) fn permuted(&self, perm: &[usize]) -> Self {
+        debug_assert_eq!(perm.len(), self.len(), "not a permutation of the points");
+        let gather = |coord: &[f32]| perm.iter().map(|&i| coord[i]).collect::<Vec<f32>>();
+        Self {
+            x: gather(&self.x),
+            y: gather(&self.y),
+            z: gather(&self.z),
+            u: gather(&self.u),
+            v: gather(&self.v),
+        }
+    }
+
     /// Number of correspondences.
     pub(crate) fn len(&self) -> usize {
+        self.x.len()
+    }
+
+    /// All correspondences.
+    #[inline]
+    fn view(&self) -> PinholeView<'_> {
+        self.range(0, self.len())
+    }
+
+    /// The correspondences `start..end`.
+    #[inline]
+    pub(crate) fn range(&self, start: usize, end: usize) -> PinholeView<'_> {
+        PinholeView {
+            x: &self.x[start..end],
+            y: &self.y[start..end],
+            z: &self.z[start..end],
+            u: &self.u[start..end],
+            v: &self.v[start..end],
+        }
+    }
+}
+
+/// Consecutive correspondences of a [`PinholePoints`]: five coordinate slices
+/// of one length.
+#[derive(Clone, Copy)]
+pub(crate) struct PinholeView<'a> {
+    x: &'a [f32],
+    y: &'a [f32],
+    z: &'a [f32],
+    u: &'a [f32],
+    v: &'a [f32],
+}
+
+impl PinholeView<'_> {
+    /// Number of correspondences.
+    #[inline]
+    fn len(&self) -> usize {
         self.x.len()
     }
 }
@@ -121,7 +173,23 @@ pub(crate) fn score_pinhole(
     bound: f32,
     mask: &mut [bool],
 ) -> usize {
-    score_pinhole_impl::<false>(points, r, t, intr_x, intr_y, bound, mask, 0)
+    score_pinhole_view(points.view(), r, t, intr_x, intr_y, bound, mask)
+}
+
+/// [`score_pinhole`] of the correspondences in `points`, a range of a
+/// [`PinholePoints`]: the same decisions, since every path decides each
+/// correspondence alike. `mask` has at least one entry per correspondence of
+/// the range; the first `points.len()` are written.
+pub(crate) fn score_pinhole_view(
+    points: PinholeView<'_>,
+    r: &Mat3AF32,
+    t: &Vec3AF32,
+    intr_x: &Vec3AF32,
+    intr_y: &Vec3AF32,
+    bound: f32,
+    mask: &mut [bool],
+) -> usize {
+    score_pinhole_impl::<false>(&points, r, t, intr_x, intr_y, bound, mask, 0)
 }
 
 /// Number of correspondences between possible pruning checks.
@@ -171,13 +239,14 @@ pub(crate) fn score_pinhole_bounded(
     if points.len() <= incumbent {
         return None;
     }
-    let count = score_pinhole_impl::<true>(points, r, t, intr_x, intr_y, bound, mask, incumbent);
+    let count =
+        score_pinhole_impl::<true>(&points.view(), r, t, intr_x, intr_y, bound, mask, incumbent);
     (count > incumbent).then_some(count)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn score_pinhole_impl<const BOUNDED: bool>(
-    points: &PinholePoints,
+    points: &PinholeView<'_>,
     r: &Mat3AF32,
     t: &Vec3AF32,
     intr_x: &Vec3AF32,
@@ -209,7 +278,7 @@ fn score_pinhole_impl<const BOUNDED: bool>(
 /// Scalar scoring of correspondences `start..`, through [`is_pinhole_inlier`].
 #[allow(clippy::too_many_arguments)]
 fn score_pinhole_scalar(
-    points: &PinholePoints,
+    points: &PinholeView<'_>,
     r: &Mat3AF32,
     t: &Vec3AF32,
     intr_x: &Vec3AF32,
@@ -232,7 +301,7 @@ fn score_pinhole_scalar(
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
 fn score_pinhole_neon<const BOUNDED: bool>(
-    points: &PinholePoints,
+    points: &PinholeView<'_>,
     r: &Mat3AF32,
     t: &Vec3AF32,
     intr_x: &Vec3AF32,
@@ -267,7 +336,7 @@ fn score_pinhole_neon<const BOUNDED: bool>(
     let mut lane_count = vdupq_n_u32(0);
     let mut i = 0;
     while i + 4 <= n {
-        let (x, y, z) = (load(&points.x, i), load(&points.y, i), load(&points.z, i));
+        let (x, y, z) = (load(points.x, i), load(points.y, i), load(points.z, i));
         // glam's Mat3A × Vec3A: x_axis·x, then + y_axis·y, then + z_axis·z
         // (separate multiplies and adds), then + t.
         let px = vaddq_f32(
@@ -296,8 +365,8 @@ fn score_pinhole_neon<const BOUNDED: bool>(
         // (0·px + fy·py) + cy·pz; the zero products drop out exactly.
         let u_hat = vmulq_f32(vaddq_f32(vmulq_f32(fx, px), vmulq_f32(cx, pz)), inv_z);
         let v_hat = vmulq_f32(vaddq_f32(vmulq_f32(fy, py), vmulq_f32(cy, pz)), inv_z);
-        let du = vsubq_f32(u_hat, load(&points.u, i));
-        let dv = vsubq_f32(v_hat, load(&points.v, i));
+        let du = vsubq_f32(u_hat, load(points.u, i));
+        let dv = vsubq_f32(v_hat, load(points.v, i));
         // du.mul_add(du, dv * dv), fused.
         let sq = vfmaq_f32(vmulq_f32(dv, dv), du, du);
         let in_front = vcgtq_f32(pz, zero);
@@ -341,7 +410,7 @@ fn score_pinhole_neon<const BOUNDED: bool>(
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn score_pinhole_avx2<const BOUNDED: bool>(
-    points: &PinholePoints,
+    points: &PinholeView<'_>,
     r: &Mat3AF32,
     t: &Vec3AF32,
     intr_x: &Vec3AF32,
@@ -383,7 +452,7 @@ unsafe fn score_pinhole_avx2<const BOUNDED: bool>(
     let mut lane_count = _mm256_setzero_si256();
     let mut i = 0;
     while i + LANES <= n {
-        let (x, y, z) = (load(&points.x, i), load(&points.y, i), load(&points.z, i));
+        let (x, y, z) = (load(points.x, i), load(points.y, i), load(points.z, i));
         // glam's Mat3A × Vec3A: x_axis·x, then + y_axis·y, then + z_axis·z
         // (separate multiplies and adds), then + t.
         let px = _mm256_add_ps(
@@ -418,8 +487,8 @@ unsafe fn score_pinhole_avx2<const BOUNDED: bool>(
             _mm256_add_ps(_mm256_mul_ps(fy, py), _mm256_mul_ps(cy, pz)),
             inv_z,
         );
-        let du = _mm256_sub_ps(u_hat, load(&points.u, i));
-        let dv = _mm256_sub_ps(v_hat, load(&points.v, i));
+        let du = _mm256_sub_ps(u_hat, load(points.u, i));
+        let dv = _mm256_sub_ps(v_hat, load(points.v, i));
         // du.mul_add(du, dv * dv), fused.
         let sq = _mm256_fmadd_ps(du, du, _mm256_mul_ps(dv, dv));
         // Ordered comparisons reject NaN in either operand; a finite cutoff
@@ -492,7 +561,16 @@ mod tests {
         let intr_x = Vec3AF32::new(1.0, 0.0, 0.0);
         let intr_y = Vec3AF32::new(0.0, 1.0, 0.0);
         let mut expected = vec![false; n];
-        let count = score_pinhole_scalar(&points, &r, &t, &intr_x, &intr_y, 1.0, &mut expected, 0);
+        let count = score_pinhole_scalar(
+            &points.view(),
+            &r,
+            &t,
+            &intr_x,
+            &intr_y,
+            1.0,
+            &mut expected,
+            0,
+        );
         assert_eq!(count, 66);
         let test_bound = |incumbent, mask: &mut [bool]| {
             score_pinhole_bounded(&points, &r, &t, &intr_x, &intr_y, 1.0, mask, incumbent)
@@ -552,8 +630,16 @@ mod tests {
                 let mut fast = vec![false; n];
                 let mut slow = vec![false; n];
                 let cf = score_pinhole(&points, &r, &t, &intr_x, &intr_y, bound, &mut fast);
-                let cs =
-                    score_pinhole_scalar(&points, &r, &t, &intr_x, &intr_y, bound, &mut slow, 0);
+                let cs = score_pinhole_scalar(
+                    &points.view(),
+                    &r,
+                    &t,
+                    &intr_x,
+                    &intr_y,
+                    bound,
+                    &mut slow,
+                    0,
+                );
                 assert_eq!(fast, slow, "case {case}, threshold {thr}");
                 assert_eq!(cf, cs);
             }
@@ -598,7 +684,16 @@ mod tests {
                 let mut fast = vec![false; n];
                 let mut slow = vec![false; n];
                 score_pinhole(&points, &r, &t, &intr_x, &intr_y, bound, &mut fast);
-                score_pinhole_scalar(&points, &r, &t, &intr_x, &intr_y, bound, &mut slow, 0);
+                score_pinhole_scalar(
+                    &points.view(),
+                    &r,
+                    &t,
+                    &intr_x,
+                    &intr_y,
+                    bound,
+                    &mut slow,
+                    0,
+                );
                 assert_eq!(fast[i], inlier, "point {i}, bound {bound}");
                 assert_eq!(fast, slow, "point {i}, bound {bound}");
             }
