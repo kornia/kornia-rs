@@ -13,48 +13,60 @@
 //! With unit bearings `m_i`, the depths `d_i` of the three points satisfy
 //! the law of cosines. Dividing by the third depth leaves two conics in two
 //! unknowns. Their pencil `C1 + s C2` contains a degenerate conic for each
-//! root `s` of a cubic. The solver takes one real root, splits that conic
+//! root `s` of a cubic. The solver takes a real root, splits that conic
 //! into its two lines through the adjugate of `C` and intersects each line
 //! with one conic: a quadratic per line. A few Newton steps polish the
-//! depths, and the rotation follows from two edge vectors and their cross
-//! product. The sign of the cubic's discriminant says whether the second
-//! line can be skipped. Up to four poses are returned, all with positive
-//! depths.
+//! depths, and the rotation maps the world triangle's frame onto the camera
+//! one. The sign of the cubic's discriminant says whether the second line
+//! can be skipped. Up to four poses are returned, all with positive depths.
 //!
 //! On well-posed samples it returns the same poses as [`super::ap3p`] (as
 //! many over a million random scenes of the paper's protocol, the same sets
 //! in this module's tests). On real samples it also finds the roots AP3P's
-//! quartic misses: on random triples of EPOS and PoseBench queries where the
-//! two disagree, almost all of P3P's poses reproject their three points
-//! within 1 px, against about 1 % of AP3P's. On those triples a call inside
-//! RANSAC takes about 185 ns against AP3P's 235 ns (Apple Silicon, no output
-//! allocation); about 40 ns of that saving is that RANSAC candidates skip the
-//! Rodrigues vector. The paper's larger gap (2.3× on this machine in the
-//! authors' C++ benchmark) is measured against OpenCV's AP3P code, which is
-//! slower than the Rust port of it; this port is within about 5 % of the
-//! authors' C++ compiled without FMA contraction.
+//! quartic misses: on 300,000 random triples of EPOS queries, 585,585 of its
+//! poses reproject their three points within 1 px and 2 do not, against
+//! 568,569 and 3,859 for AP3P. On those triples a call inside RANSAC takes
+//! about 210 ns against AP3P's 232 ns (Apple Silicon, no output allocation),
+//! partly because RANSAC candidates skip the Rodrigues vector. The paper's
+//! larger gap (2.3× on this machine in the authors' C++ benchmark) is
+//! measured against OpenCV's AP3P code, which is slower than the Rust port
+//! of it.
 //!
 //! # Departures from the reference
+//!
+//! The reference fails on degenerate but valid inputs that exact data
+//! produces (symmetric or thin triangles); each case below has a test that
+//! runs it in all six correspondence orders.
 //!
 //! - Image points arrive in pixels with `K`, as for [`super::ap3p`]. The
 //!   bearings are `normalize(K⁻¹ [u, v, 1])` with `fx`, `fy`, `cx`, `cy`
 //!   (skew is ignored, as in AP3P).
 //! - The cubic and the line quadratics are solved by the shared helpers of
 //!   the seven-point solver (`cubic_roots`, `quadratic_roots`): Cardano with
-//!   one cube root, a clamped `acos` and relative double-root bands. On
-//!   300,000 random EPOS triples this keeps 115 fewer poses that reproject
-//!   within 1 px than the reference's formulas (585,149 against 585,264) and
-//!   6 fewer that do not; on 333,000 PoseBench triples it keeps 6 more.
-//! - When `det(C2)` vanishes (for example an isosceles triangle whose apex
-//!   is seen symmetrically), the reference divides by zero and returns no
-//!   pose. Here the pencil's cubic drops to a quadratic: a finite root of it
-//!   is used when there is one, else `C2` itself (the root `s = ∞`).
-//! - The Newton polish solves its 3×3 system directly and stops relative to
-//!   the summed squared depths, not at the reference's absolute `1e-10`.
-//!   Residuals round at that scale, so in millimetres (EPOS object scenes) or
-//!   at tens of metres (PoseBench) the absolute stop was often missed (3.1 to
-//!   3.5 polish iterations per call against 1.02), which made the solver
-//!   38 % slower than AP3P on EPOS samples.
+//!   one cube root, a clamped `acos` and relative double-root bands.
+//! - Each real root of the cubic is tried in turn until its conic splits
+//!   into real lines (the reference takes the first, whose lines are
+//!   imaginary at a double root). When `det(C2)` vanishes (an isosceles
+//!   triangle whose apex is seen symmetrically) the cubic drops to a
+//!   quadratic, where the reference divides by zero; its finite roots are
+//!   tried, then `C2` itself (the root `s = ∞`).
+//! - The two lines are the first column and row of `C + [v]x`, as in the
+//!   reference, unless one of them cancels to zero; then those through its
+//!   largest entry.
+//! - A line quadratic is made monic only while its leading term is not
+//!   negligible (it vanishes on symmetric triangles, where the reference
+//!   loses the linear root), and a line that lies in its conic (a line of a
+//!   degenerate `C2`) is intersected with the other conic.
+//! - The Newton polish solves its 3×3 system directly. It stops once the
+//!   residuals are small against the squared sides or reach their rounding
+//!   floor, which grows with the squared depths. The reference's absolute
+//!   `1e-10` was rarely met in millimetres or at tens of metres (3.1 to 3.5
+//!   polish iterations per call against 1.02, 38 % slower than AP3P on EPOS
+//!   samples).
+//! - The rotation maps an orthonormal frame of the world triangle onto one
+//!   of the camera-side edges, so it is a rotation whatever error the depths
+//!   keep; the reference's `Y X⁻¹` amplifies that error on thin triangles
+//!   into a non-rigid matrix. The translation fits the centroids.
 //! - The second line of a single-root cubic is skipped only once the first
 //!   line gave a pose that passed the polish and finiteness checks (the
 //!   reference counts poses before those checks).
@@ -62,9 +74,6 @@
 //!   reported as [`PnPError::InvalidInput`] (the reference returns NaN
 //!   poses); NaN roots and depths are dropped, the polished depths must stay
 //!   positive, and non-finite poses are discarded.
-//! - The line quadratics are not divided by their leading term, which
-//!   vanishes on symmetric triangles; [`quadratic_roots`] then keeps the
-//!   linear root that the reference loses.
 //! - [`solve_p3p_multi`] fills `rvec`; the RANSAC path leaves it zero and
 //!   RANSAC sets it on the pose it returns.
 
@@ -79,13 +88,18 @@ use crate::pose::{cubic_roots, quadratic_roots, ROOT_EPS};
 const P3P_POINTS: usize = 3;
 /// Most poses one call returns: two lines with two intersections each.
 const MAX_P3P_SOLUTIONS: usize = 4;
+/// A first row or column of `C + [v]x` below this fraction of the terms it
+/// is made of has cancelled to zero; the largest entry is used instead.
+const LINE_PIVOT_TOL: f64 = 1e-3;
 /// World triangles whose edge angle has `sin²` below this are collinear.
 const COLLINEAR_SIN2_TOL: f64 = 1e-12;
 /// Newton steps on the depths after the closed-form solve.
 const REFINE_ITERATIONS: usize = 5;
 /// Stop the Newton steps once the summed law-of-cosines residuals drop below
-/// this fraction of the summed squared depths.
+/// this fraction of the summed squared sides ...
 const REFINE_RESIDUAL_TOL: f64 = 1e-10;
+/// ... plus this fraction of the summed squared depths, where they round.
+const ROUNDING_FLOOR: f64 = 64.0 * f64::EPSILON;
 
 /// Marker type for the Ding et al. (CVPR 2023) P3P solver.
 ///
@@ -249,31 +263,43 @@ fn p3p_from_bearings(
     out: &mut Vec<PnPResult>,
 ) -> Result<(), PnPError> {
     let [mut x0, mut x1, mut x2] = x;
-    let [mut big_x0, big_x1, big_x2] = big_x;
-    let mut x01 = big_x0 - big_x1;
-    let mut x02 = big_x0 - big_x2;
-    let x12 = big_x1 - big_x2;
+    let mut big_x = big_x;
+    let mut x01 = big_x[0] - big_x[1];
+    let mut x02 = big_x[0] - big_x[2];
+    let x12 = big_x[1] - big_x[2];
     let mut a01 = x01.dot(x01);
     let mut a02 = x02.dot(x02);
     let mut a12 = x12.dot(x12);
 
     // Relabel so that the side opposite point 0, |X1 - X2|, is the longest.
-    // After the edge vectors, only the new X0 is needed (for t).
     if a01 > a02 {
         if a01 > a12 {
             core::mem::swap(&mut x0, &mut x2);
-            big_x0 = big_x2;
+            big_x.swap(0, 2);
             core::mem::swap(&mut a01, &mut a12);
             x01 = -x12;
             x02 = -x02;
         }
     } else if a02 > a12 {
         core::mem::swap(&mut x0, &mut x1);
-        big_x0 = big_x1;
+        big_x.swap(0, 1);
         core::mem::swap(&mut a02, &mut a12);
         x01 = -x01;
         x02 = x12;
     }
+    // |X01 × X02|² = a01 a02 sin²θ: a collinear or coincident triangle fixes no pose.
+    let normal = x01.cross(x02);
+    let spread = normal.dot(normal) > COLLINEAR_SIN2_TOL * a01 * a02;
+    if !spread {
+        return Err(PnPError::InvalidInput(
+            "P3P: the world points are collinear or coincident".to_string(),
+        ));
+    }
+    let world_frame = Triangle {
+        frame_t: orthonormal_frame(x01, normal).transpose(),
+        centroid: (big_x[0] + big_x[1] + big_x[2]) * (1.0 / 3.0),
+    };
+
     let a12d = 1.0 / a12;
     let a = a01 * a12d;
     let b = a02 * a12d;
@@ -309,61 +335,37 @@ fn p3p_from_bearings(
     };
     let c2 = [1.0 - b, -m02, b * m12, 1.0, 0.0, -b];
 
-    // Any real root gives a degenerate conic through the solutions (the
-    // trigonometric one when there are three). A single real root means one
-    // line already holds every real intersection.
-    let ([c00, c01, c02, c11, c12, c22], single_real_root) =
+    // Any real root gives a degenerate conic through the solutions, except a
+    // double root, whose lines can be imaginary: take the first root whose
+    // lines are real (the trigonometric one first when there are three). A
+    // single real root means one line already holds every real intersection.
+    let (roots, root_count, with_c2, single_real_root) =
         if k3.abs() > ROOT_EPS * k2.abs().max(k1.abs()).max(k0.abs()) {
             let inv = 1.0 / k3;
-            let (roots, root_count) = cubic_roots(1.0, k2 * inv, k1 * inv, k0 * inv);
-            (pencil(roots[0]), root_count == 1)
+            let (roots, n) = cubic_roots(1.0, k2 * inv, k1 * inv, k0 * inv);
+            (roots, n, false, n == 1)
         } else {
             // C2 is degenerate (e.g. an isosceles triangle seen symmetrically):
-            // s = ∞ is a root and the rest solve the remaining quadratic. Take
-            // a finite root when there is one, else C2 as the single real root.
-            match line_quadratic_roots(k2, k1, k0) {
-                (roots, n) if n > 0 => (pencil(roots[0]), false),
-                _ => (c2, true),
-            }
+            // s = ∞ is a root and the rest solve the remaining quadratic; C2
+            // itself comes last, and is the single real root when there is
+            // no other.
+            let (roots, n) = line_quadratic_roots(k2, k1, k0);
+            (roots, n, true, n == 0)
         };
-
-    // -adj(C) = v vᵀ, with v the intersection point of the two lines.
-    let adj00 = c12 * c12 - c11 * c22;
-    let adj11 = c02 * c02 - c00 * c22;
-    let adj22 = c01 * c01 - c00 * c11;
-    let adj01 = c01 * c22 - c02 * c12;
-    let adj02 = c02 * c11 - c01 * c12;
-    let adj12 = c00 * c12 - c02 * c01;
-
-    // Read v from the column with the largest diagonal entry (only v1, v2 are used).
-    let (v1, v2) = if adj00 > adj11 {
-        if adj00 > adj22 {
-            let inv = 1.0 / adj00.sqrt();
-            (adj01 * inv, adj02 * inv)
-        } else {
-            let inv = 1.0 / adj22.sqrt();
-            (adj12 * inv, adj22 * inv)
+    let mut lines = None;
+    for &s in &roots[..root_count] {
+        lines = conic_lines(pencil(s));
+        if lines.is_some() {
+            break;
         }
-    } else if adj11 > adj22 {
-        let inv = 1.0 / adj11.sqrt();
-        (adj11 * inv, adj12 * inv)
-    } else {
-        let inv = 1.0 / adj22.sqrt();
-        (adj12 * inv, adj22 * inv)
+    }
+    if lines.is_none() && with_c2 {
+        lines = conic_lines(c2);
+    }
+    let Some(lines) = lines else {
+        return Ok(());
     };
 
-    // C + [v]x = 2 p qᵀ: its first column and first row are the two lines.
-    let lines = [[c00, c01 + v2, c02 - v1], [c00, c01 - v2, c02 + v1]];
-
-    // |X01 × X02|² = a01 a02 sin²θ: a collinear or coincident triangle fixes no pose.
-    let normal = x01.cross(x02);
-    let spread = normal.dot(normal) > COLLINEAR_SIN2_TOL * a01 * a02;
-    if !spread {
-        return Err(PnPError::InvalidInput(
-            "P3P: the world points are collinear or coincident".to_string(),
-        ));
-    }
-    let xx_inv = Mat3F64::from_cols(x01, x02, normal).inverse();
     let cosines = Cosines {
         a01,
         a02,
@@ -380,36 +382,59 @@ fn p3p_from_bearings(
         if p0.abs() <= p1.abs() {
             let w0 = -p0 / p1;
             let w1 = -p2 / p1;
-            // Not normalised by the leading term, which vanishes on
-            // symmetric triangles (one intersection then is at τ = -c / b).
-            let (taus, n_taus) = line_quadratic_roots(
+            // The line meets the second conic (E02 in τ = d1 / d2) where
+            // the quadratic vanishes; it is not normalised by its leading
+            // term, which vanishes on symmetric triangles. A line of a
+            // degenerate C2 lies in that conic, then E01 is used.
+            let e02 = [
                 w1 * w1 - b,
                 2.0 * (b * m12 - m02 * w1 + w0 * w1),
                 w0 * w0 - 2.0 * m02 * w0 - b + 1.0,
-            );
+            ];
+            let quadratic = if vanishes(e02, w0, w1) {
+                [
+                    w1 * w1 + 1.0 - 2.0 * m01 * w1 - a,
+                    2.0 * (w0 * w1 - m01 * w0 + a * m12),
+                    w0 * w0 - a,
+                ]
+            } else {
+                e02
+            };
+            let (taus, n_taus) = line_quadratic_roots(quadratic[0], quadratic[1], quadratic[2]);
             // `tau > 0.0` and `d0 >= 0.0` also drop NaN.
             for &tau in taus[..n_taus].iter().filter(|&&tau| tau > 0.0) {
                 let d2 = (a12 / (tau * (tau - 2.0 * m12) + 1.0)).sqrt();
                 let d1 = tau * d2;
                 let d0 = w0 * d2 + w1 * d1;
                 if d0 >= 0.0 {
-                    push_pose([d0, d1, d2], &cosines, [x0, x1, x2], big_x0, &xx_inv, out);
+                    push_pose([d0, d1, d2], &cosines, [x0, x1, x2], &world_frame, out);
                 }
             }
         } else {
             let w0 = -p1 / p0;
             let w1 = -p2 / p0;
-            let (taus, n_taus) = line_quadratic_roots(
+            // The first conic (E01 in τ = d1 / d0), or E02 when the line lies in it.
+            let e01 = [
                 -a * w1 * w1 + 2.0 * a * m12 * w1 - a + 1.0,
                 2.0 * (a * m12 * w0 - m01 - a * w0 * w1),
                 1.0 - a * w0 * w0,
-            );
+            ];
+            let quadratic = if vanishes(e01, w0, w1) {
+                [
+                    (1.0 - b) * w1 * w1 + 2.0 * b * m12 * w1 - b,
+                    2.0 * ((1.0 - b) * w0 * w1 - m02 * w1 + b * m12 * w0),
+                    1.0 + (1.0 - b) * w0 * w0 - 2.0 * m02 * w0,
+                ]
+            } else {
+                e01
+            };
+            let (taus, n_taus) = line_quadratic_roots(quadratic[0], quadratic[1], quadratic[2]);
             for &tau in taus[..n_taus].iter().filter(|&&tau| tau > 0.0) {
                 let d0 = (a01 / (tau * (tau - 2.0 * m01) + 1.0)).sqrt();
                 let d1 = tau * d0;
                 let d2 = w0 * d0 + w1 * d1;
                 if d2 >= 0.0 {
-                    push_pose([d0, d1, d2], &cosines, [x0, x1, x2], big_x0, &xx_inv, out);
+                    push_pose([d0, d1, d2], &cosines, [x0, x1, x2], &world_frame, out);
                 }
             }
         }
@@ -421,6 +446,13 @@ fn p3p_from_bearings(
         }
     }
     Ok(())
+}
+
+/// Whether a line quadratic is identically zero (the line lies in that
+/// conic): its coefficients are negligible against the magnitude of their
+/// terms, which grows with `w0² + w1²`.
+fn vanishes([qa, qb, qc]: [f64; 3], w0: f64, w1: f64) -> bool {
+    qa.abs().max(qb.abs()).max(qc.abs()) <= ROOT_EPS * (1.0 + w0 * w0 + w1 * w1)
 }
 
 /// Real roots of `a τ² + b τ + c` through [`quadratic_roots`]: made monic
@@ -439,6 +471,81 @@ fn line_quadratic_roots(a: f64, b: f64, c: f64) -> ([f64; 3], usize) {
     }
 }
 
+/// The two real lines of the degenerate conic `C` given by its upper
+/// triangle `[c00, c01, c02, c11, c12, c22]`, or `None` when they are
+/// imaginary or not finite.
+#[inline(always)]
+fn conic_lines([c00, c01, c02, c11, c12, c22]: [f64; 6]) -> Option<[[f64; 3]; 2]> {
+    // -adj(C) = v vᵀ, with v the intersection point of the two lines.
+    let adj00 = c12 * c12 - c11 * c22;
+    let adj11 = c02 * c02 - c00 * c22;
+    let adj22 = c01 * c01 - c00 * c11;
+    let adj01 = c01 * c22 - c02 * c12;
+    let adj02 = c02 * c11 - c01 * c12;
+    let adj12 = c00 * c12 - c02 * c01;
+    // v from the column with the largest diagonal entry; none positive means
+    // imaginary lines (a double root of the cubic).
+    let (largest, column) = if adj00 > adj11 {
+        if adj00 > adj22 {
+            (adj00, [adj00, adj01, adj02])
+        } else {
+            (adj22, [adj02, adj12, adj22])
+        }
+    } else if adj11 > adj22 {
+        (adj11, [adj01, adj11, adj12])
+    } else {
+        (adj22, [adj02, adj12, adj22])
+    };
+    if largest.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return None;
+    }
+    let inv = 1.0 / largest.sqrt();
+    let (v1, v2) = (column[1] * inv, column[2] * inv);
+    // C + [v]x = 2 p qᵀ: its first column and first row are the two lines, as
+    // in the reference, unless one of them cancels to zero (p0 or q0 = 0).
+    let lines = [[c00, c01 + v2, c02 - v1], [c00, c01 - v2, c02 + v1]];
+    let terms = c00.abs() + c01.abs() + c02.abs() + v1.abs() + v2.abs();
+    let vanishing =
+        |l: &[f64; 3]| l[0].abs().max(l[1].abs()).max(l[2].abs()) <= LINE_PIVOT_TOL * terms;
+    if !(vanishing(&lines[0]) || vanishing(&lines[1])) {
+        return terms.is_finite().then_some(lines);
+    }
+    // Then the column and the row through the largest entry.
+    let v0 = column[0] * inv;
+    let d = [
+        [c00, c01 - v2, c02 + v1],
+        [c01 + v2, c11, c12 - v0],
+        [c02 - v1, c12 + v0, c22],
+    ];
+    let mut pivot = (0, 0);
+    for (i, row) in d.iter().enumerate() {
+        for (j, entry) in row.iter().enumerate() {
+            if entry.abs() > d[pivot.0][pivot.1].abs() {
+                pivot = (i, j);
+            }
+        }
+    }
+    let (i, j) = pivot;
+    let largest_entry = d[i][j].abs();
+    (largest_entry > 0.0 && largest_entry.is_finite())
+        .then_some([[d[0][j], d[1][j], d[2][j]], d[i]])
+}
+
+/// Columns of an orthonormal frame with its first axis along `edge` and its
+/// third along `normal` (perpendicular to `edge`).
+fn orthonormal_frame(edge: Vec3F64, normal: Vec3F64) -> Mat3F64 {
+    let e1 = edge.normalize();
+    let e3 = normal.normalize();
+    Mat3F64::from_cols(e1, e3.cross(e1), e3)
+}
+
+/// The world triangle as [`push_pose`] needs it: the transposed frame of
+/// [`orthonormal_frame`] on `X0 - X1` and the triangle normal, and the centroid.
+struct Triangle {
+    frame_t: Mat3F64,
+    centroid: Vec3F64,
+}
+
 /// Squared side lengths `a_ij = |X_i - X_j|²` and bearing cosines `m_ij = x_i · x_j`.
 struct Cosines {
     a01: f64,
@@ -451,13 +558,16 @@ struct Cosines {
 
 /// Polish the depths `d`, then push the pose they fix if it is finite.
 ///
-/// `xx_inv` is the inverse of `[X0 - X1, X0 - X2, (X0 - X1) × (X0 - X2)]`.
+/// The rotation maps the world frame of the triangle onto the frame of the
+/// camera-side edges `d0 x0 - d1 x1` and `d0 x0 - d2 x2`, so it is a rotation
+/// whatever errors the depths keep (`Y X⁻¹`, as in the reference, is not
+/// once those errors are amplified by a thin triangle). The translation fits
+/// the centroids.
 fn push_pose(
     mut d: [f64; 3],
     c: &Cosines,
     x: [Vec3F64; 3],
-    big_x0: Vec3F64,
-    xx_inv: &Mat3F64,
+    world: &Triangle,
     out: &mut Vec<PnPResult>,
 ) {
     refine_depths(&mut d, c);
@@ -466,8 +576,8 @@ fn push_pose(
     }
     let v1 = d[0] * x[0] - d[1] * x[1];
     let v2 = d[0] * x[0] - d[2] * x[2];
-    let r = Mat3F64::from_cols(v1, v2, v1.cross(v2)) * *xx_inv;
-    let t = d[0] * x[0] - r * big_x0;
+    let r = orthonormal_frame(v1, v1.cross(v2)) * world.frame_t;
+    let t = (d[0] * x[0] + d[1] * x[1] + d[2] * x[2]) * (1.0 / 3.0) - r * world.centroid;
     if !(r.is_finite() && t.x.is_finite() && t.y.is_finite() && t.z.is_finite()) {
         return;
     }
@@ -493,13 +603,15 @@ fn refine_depths(d: &mut [f64; 3], c: &Cosines) -> usize {
         (0, 2, c.m02, c.a02),
         (1, 2, c.m12, c.a12),
     ];
-    // Residuals round at the scale of the squared depths, so the stop is
-    // relative to it (see the module's departures).
-    let scale = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    // Stop once the residuals are small against the sides, which fix the
+    // shape, or at their rounding floor, which grows with the squared depths
+    // (see the module's departures).
+    let tolerance = REFINE_RESIDUAL_TOL * (c.a01 + c.a02 + c.a12)
+        + ROUNDING_FLOOR * (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
     for step in 0..REFINE_ITERATIONS {
         let residuals =
             pairs.map(|(i, j, m, a)| d[i] * d[i] + d[j] * d[j] - 2.0 * m * d[i] * d[j] - a);
-        if residuals.iter().map(|r| r.abs()).sum::<f64>() < REFINE_RESIDUAL_TOL * scale {
+        if residuals.iter().map(|r| r.abs()).sum::<f64>() < tolerance {
             return step;
         }
         // Row k of the Jacobian: ∂f_ij/∂d_i = 2 (d_i - m_ij d_j), and the
@@ -606,6 +718,9 @@ mod tests {
             let (r, t, world, image) = random_scene(&mut rng);
             let poses = solve_p3p_multi(&world, &image, &k)?;
             assert!(!poses.is_empty() && poses.len() <= MAX_P3P_SOLUTIONS);
+            for pose in &poses {
+                assert!(rigidity_error(&pose.rotation) < 1e-5);
+            }
             let best = poses
                 .iter()
                 .min_by(|p, q| pose_distance(p, &r, &t).total_cmp(&pose_distance(q, &r, &t)))
@@ -719,23 +834,117 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn symmetric_isosceles_triangle_keeps_its_pose() -> Result<(), PnPError> {
-        // |X0 - X2| = |X1 - X2| and X2 is seen symmetrically, so det(C2) = 0
-        // and the pencil's cubic has no s³ term.
-        let k = Mat3AF32::IDENTITY;
-        let world = [
-            Vec3AF32::new(-1.0, 0.0, 4.0),
-            Vec3AF32::new(1.0, 0.0, 4.0),
-            Vec3AF32::new(0.0, 2.0, 4.0),
-        ];
-        let image = world.map(|p| Vec2F32::new(p.x / p.z, p.y / p.z));
-        let poses = solve_p3p_multi(&world, &image, &k)?;
-        let identity = poses
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    /// Largest entry of `RᵀR - I`.
+    fn rigidity_error(r: &Mat3AF32) -> f32 {
+        (r.transpose() * *r - Mat3AF32::IDENTITY)
+            .to_cols_array()
             .iter()
-            .any(|pose| pose_distance(pose, &Mat3AF32::IDENTITY, &Vec3AF32::ZERO) < 1e-5);
-        assert!(identity, "identity pose missing from {} poses", poses.len());
+            .fold(0.0, |m, v| m.max(v.abs()))
+    }
+
+    /// Solve every correspondence order of `world` seen from `(r, t)` with
+    /// `K = I`. Every pose must be a rotation, and the true one must be within
+    /// `tolerance` (rotation L1 plus translation error relative to `1 + |t|`).
+    fn assert_recovered_in_every_order(
+        world: [[f32; 3]; 3],
+        r: Mat3AF32,
+        t: Vec3AF32,
+        tolerance: f32,
+    ) -> Result<(), PnPError> {
+        let world = world.map(|p| Vec3AF32::new(p[0], p[1], p[2]));
+        for order in ORDERS {
+            let w = order.map(|i| world[i]);
+            let image = w.map(|p| {
+                let c = r * p + t;
+                Vec2F32::new(c.x / c.z, c.y / c.z)
+            });
+            let poses = solve_p3p_multi(&w, &image, &Mat3AF32::IDENTITY)?;
+            for pose in &poses {
+                assert!(
+                    rigidity_error(&pose.rotation) < 1e-5,
+                    "{order:?}: not a rotation"
+                );
+            }
+            let best = poses
+                .iter()
+                .map(|p| {
+                    let dr: f32 = (p.rotation - r)
+                        .to_cols_array()
+                        .iter()
+                        .map(|v| v.abs())
+                        .sum();
+                    dr + (p.translation - t).length() / (1.0 + t.length())
+                })
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                best < tolerance,
+                "{order:?}: true pose missed by {best} among {} poses",
+                poses.len()
+            );
+        }
         Ok(())
+    }
+
+    #[test]
+    fn degenerate_valid_triangles_in_every_order() -> Result<(), PnPError> {
+        let (identity, origin) = (Mat3AF32::IDENTITY, Vec3AF32::ZERO);
+        // det(C2) = 0: the pencil's cubic has no s³ term.
+        let isosceles = [[-1.0, 0.0, 4.0], [1.0, 0.0, 4.0], [0.0, 2.0, 4.0]];
+        assert_recovered_in_every_order(isosceles, identity, origin, 1e-5)?;
+        // A line's quadratic loses its leading term.
+        let tall = [[-0.5, 0.0, 4.0], [0.5, 0.0, 4.0], [0.0, 4.0, 4.0]];
+        assert_recovered_in_every_order(tall, identity, origin, 1e-5)?;
+        // C2 is degenerate, a line of it lies in the conic used for it, and
+        // a first row or column of C + [v]x vanishes.
+        let pivot = [[-1.0, 0.0, 4.0], [0.0, -1.0, 4.0], [-2.0, -2.0, 4.0]];
+        assert_recovered_in_every_order(pivot, identity, origin, 1e-5)?;
+        // The first real root of the cubic gives imaginary lines.
+        let root = [[-2.0, -1.0, 4.0], [0.0, 0.0, 4.0], [1.0, 0.0, 4.0]];
+        assert_recovered_in_every_order(root, identity, origin, 1e-5)?;
+        // A thin triangle 300 units away, where `Y X⁻¹` is far from a
+        // rotation. The problem itself is ill-conditioned in f32: AP3P misses
+        // the true pose by 1.4e-2 here, P3P by at most 5.6e-2.
+        let thin = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.001, 0.0]];
+        assert_recovered_in_every_order(thin, identity, Vec3AF32::new(1.875, 0.625, 300.0), 0.1)?;
+        Ok(())
+    }
+
+    #[test]
+    fn conic_lines_split_any_real_line_pair() {
+        // C = p qᵀ + q pᵀ for two lines; q has no first coefficient, so the
+        // first column or row of C + [v]x vanishes.
+        let parallel = |a: [f64; 3], b: [f64; 3]| {
+            let (a, b) = (
+                Vec3F64::new(a[0], a[1], a[2]),
+                Vec3F64::new(b[0], b[1], b[2]),
+            );
+            a.length() > 0.0 && a.cross(b).length() <= 1e-12 * a.length() * b.length()
+        };
+        for (p, q) in [
+            ([1.0, 2.0, -1.0], [0.0, 1.0, 3.0]),
+            ([0.0, -1.0, 2.0], [2.0, 0.5, -1.0]),
+            ([1.0, 2.0, -1.0], [3.0, -1.0, 0.5]),
+        ] {
+            let c = |i: usize, j: usize| p[i] * q[j] + q[i] * p[j];
+            let lines = conic_lines([c(0, 0), c(0, 1), c(0, 2), c(1, 1), c(1, 2), c(2, 2)])
+                .unwrap_or_else(|| panic!("{p:?} {q:?}: no lines"));
+            assert!(
+                (parallel(lines[0], p) && parallel(lines[1], q))
+                    || (parallel(lines[0], q) && parallel(lines[1], p)),
+                "{p:?} {q:?}: got {lines:?}"
+            );
+        }
+        // x² + y² = 0 is a pair of imaginary lines.
+        assert!(conic_lines([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).is_none());
     }
 
     #[test]
