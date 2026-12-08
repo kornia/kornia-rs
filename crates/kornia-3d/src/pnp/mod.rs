@@ -15,6 +15,9 @@ pub mod refine_analytic;
 /// AP3P solver implementation.
 pub mod ap3p;
 
+/// P3P solver of Ding et al. (CVPR 2023).
+pub mod p3p;
+
 /// Multi-camera rig pose from ray matches: AP3P lifted to the rig, with RANSAC.
 pub mod rig;
 
@@ -25,6 +28,7 @@ pub use ap3p::{AP3PParams, AP3P};
 pub use epnp::{EPnP, EPnPParams};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use kornia_imgproc::calibration::distortion::PolynomialDistortion;
+pub use p3p::P3P;
 pub use ransac::{
     solve_pnp_ransac, solve_pnp_ransac_normalized, solve_pnp_ransac_normalized_with_rng,
     solve_pnp_ransac_with_rng, PnPRansacError, PnPRansacResult, RansacParams, Refinement,
@@ -147,6 +151,10 @@ pub enum PnPMethod {
     AP3P(AP3PParams),
     /// Algebraic Perspective-3-Point solver with the module's default parameters.
     AP3PDefault,
+    /// Perspective-3-Point solver of Ding et al. (CVPR 2023): the same poses
+    /// as AP3P from a cubic instead of a quartic, in less time. It has no
+    /// parameters.
+    P3P,
 }
 
 /// Dispatch function that routes to the chosen PnP solver.
@@ -162,5 +170,6 @@ pub fn solve_pnp(
         PnPMethod::EPnPDefault => EPnP::solve(world, image, k, distortion, &EPnPParams::default()),
         PnPMethod::AP3P(params) => AP3P::solve(world, image, k, distortion, &params),
         PnPMethod::AP3PDefault => AP3P::solve(world, image, k, distortion, &AP3PParams::default()),
+        PnPMethod::P3P => P3P::solve(world, image, k, distortion, &()),
     }
 }

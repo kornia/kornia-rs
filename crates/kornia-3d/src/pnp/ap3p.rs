@@ -146,8 +146,13 @@ fn prepare_ap3p_inputs(
     }
 }
 
+/// Convert a row-major `f64` pose to a [`PnPResult`] with its Rodrigues vector.
 #[inline]
-fn to_pnp_result(r: &[[f64; 3]; 3], t: &[f64; 3], reproj_rmse: Option<f32>) -> PnPResult {
+pub(super) fn to_pnp_result(
+    r: &[[f64; 3]; 3],
+    t: &[f64; 3],
+    reproj_rmse: Option<f32>,
+) -> PnPResult {
     let r_mat = Mat3AF32::from_cols_array(&[
         r[0][0] as f32,
         r[1][0] as f32,

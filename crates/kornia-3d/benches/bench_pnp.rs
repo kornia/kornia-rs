@@ -1,10 +1,13 @@
 //! Default-call PnP RANSAC benchmarks: `solve_pnp_ransac` with the default
-//! `RansacParams` (seed 0), EPnP and AP3P, across inlier ratios and a planar
+//! `RansacParams` (seed 0), EPnP, AP3P and P3P, across inlier ratios and a planar
 //! target, so changes to the PnP defaults or refinement can be A/B'd with
 //! `cargo bench -p kornia-3d --bench bench_pnp -- --save-baseline <name>`.
 //! The budget group compares Auto with full refinement on a larger scene.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use kornia_3d::pnp::{epnp::solve_epnp, solve_pnp_ransac, EPnPParams, PnPMethod, RansacParams};
+use kornia_3d::pnp::{
+    ap3p::solve_ap3p_multi, epnp::solve_epnp, p3p::solve_p3p_multi, solve_pnp_ransac, EPnPParams,
+    PnPMethod, RansacParams,
+};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
@@ -73,6 +76,7 @@ fn bench_pnp_ransac(c: &mut Criterion) {
         for (method_name, method) in [
             ("epnp", PnPMethod::EPnPDefault),
             ("ap3p", PnPMethod::AP3PDefault),
+            ("p3p", PnPMethod::P3P),
         ] {
             group.bench_function(BenchmarkId::new(method_name, name), |bench| {
                 bench.iter(|| {
@@ -117,6 +121,35 @@ fn bench_epnp(c: &mut Criterion) {
     group.finish();
 }
 
+/// Time the three-point solvers over the same 1000 random triples of the
+/// all-inlier scene, all roots per call (each call allocates its output `Vec`).
+fn bench_three_point(c: &mut Criterion) {
+    let (world, image, k) = scene(N_POINTS, 1.0, false, 7);
+    let mut rng = StdRng::seed_from_u64(11);
+    let triples: Vec<([Vec3AF32; 3], [Vec2F32; 3])> = (0..1000)
+        .map(|_| {
+            let idx: [usize; 3] = std::array::from_fn(|_| rng.random_range(0..N_POINTS));
+            (idx.map(|i| world[i]), idx.map(|i| image[i]))
+        })
+        .collect();
+    let mut group = c.benchmark_group("pnp_three_point_x1000");
+    group.bench_function("ap3p", |bench| {
+        bench.iter(|| {
+            for (w, i) in &triples {
+                let _ = std::hint::black_box(solve_ap3p_multi(std::hint::black_box(w), i, &k));
+            }
+        })
+    });
+    group.bench_function("p3p", |bench| {
+        bench.iter(|| {
+            for (w, i) in &triples {
+                let _ = std::hint::black_box(solve_p3p_multi(std::hint::black_box(w), i, &k));
+            }
+        })
+    });
+    group.finish();
+}
+
 /// Time each AP3P point cap and the full preset on the same scene.
 fn bench_auto_refit(c: &mut Criterion) {
     let (world, image, k) = scene(1_600, 0.5, false, 7);
@@ -138,5 +171,11 @@ fn bench_auto_refit(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_pnp_ransac, bench_auto_refit, bench_epnp);
+criterion_group!(
+    benches,
+    bench_pnp_ransac,
+    bench_auto_refit,
+    bench_epnp,
+    bench_three_point
+);
 criterion_main!(benches);

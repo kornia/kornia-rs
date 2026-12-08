@@ -171,7 +171,7 @@ def test_default_calls_match_explicit_defaults():
     img_px = np.ascontiguousarray(img_norm * 800.0 + [320.0, 240.0])
     r_def, t_def, mp_def, c_def = kr.k3d.solve_pnp_ransac(world, img_px, K_MAT)
     r_exp, t_exp, mp_exp, c_exp = kr.k3d.solve_pnp_ransac(
-        world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.AP3P, threshold=4.0,
+        world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.P3P, threshold=4.0,
         max_iterations=1000, confidence=0.9999, lo_every=0, seed=0,
         use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, refit=True,
     )
@@ -182,7 +182,7 @@ def test_default_calls_match_explicit_defaults():
 
     rn_def, tn_def, mpn_def, cn_def = kr.k3d.solve_pnp_ransac_normalized(world, img_norm)
     rn_exp, tn_exp, mpn_exp, cn_exp = kr.k3d.solve_pnp_ransac_normalized(
-        world, img_norm, method=kr.k3d.PnPSolverMethod.AP3P, threshold=0.01,
+        world, img_norm, method=kr.k3d.PnPSolverMethod.P3P, threshold=0.01,
         max_iterations=1000, confidence=0.9999, lo_every=0, seed=0,
         use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, refit=True,
     )
@@ -192,17 +192,23 @@ def test_default_calls_match_explicit_defaults():
     assert cn_def == cn_exp
 
 
-def test_default_pnp_method_is_ap3p():
-    # AP3P needs three correspondences where EPnP needs four, so a three-point
-    # default call succeeds only with the AP3P default.
+def test_default_pnp_method_is_p3p():
+    # P3P needs three correspondences where EPnP needs four, so a three-point
+    # default call succeeds only with a three-point default ...
     rng = np.random.default_rng(5)
     world = np.ascontiguousarray(rng.uniform([-1.0, -1.0, 3.0], [1.0, 1.0, 7.0], (3, 3)))
     img_norm = np.ascontiguousarray(world[:, :2] / world[:, 2:])
     img_px = np.ascontiguousarray(img_norm * 800.0 + [320.0, 240.0])
-    *_, count = kr.k3d.solve_pnp_ransac(world, img_px, K_MAT)
+    r, t, mask, count = kr.k3d.solve_pnp_ransac(world, img_px, K_MAT)
     assert count == 3
     *_, count_n = kr.k3d.solve_pnp_ransac_normalized(world, img_norm)
     assert count_n == 3
+    # ... and that default is P3P.
+    r_p, t_p, mask_p, count_p = kr.k3d.solve_pnp_ransac(
+        world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.P3P
+    )
+    np.testing.assert_array_equal(r, r_p)
+    np.testing.assert_array_equal(t, t_p)
     with pytest.raises(ValueError):
         kr.k3d.solve_pnp_ransac(world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.EPnP)
     with pytest.raises(ValueError):
