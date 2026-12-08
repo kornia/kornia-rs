@@ -50,7 +50,12 @@ mod draft;
 pub(crate) mod lo;
 mod score;
 mod sprt;
+// Wired into the presets by a later task.
+#[allow(dead_code)]
+mod sprt_cm08;
 mod sprt_design;
+#[allow(dead_code)]
+mod sprt_walk;
 mod termination;
 
 pub(crate) use score::{
