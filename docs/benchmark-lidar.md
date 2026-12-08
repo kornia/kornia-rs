@@ -18,17 +18,17 @@ and scorers: [`scripts/lidar`](../scripts/lidar).
 
 | | |
 |---|---|
-| Date | 2026-12-06 |
+| Date | 2026-12-08 |
 | Machine | Jetson Orin Nano Engineering Reference Developer Kit Super, 6 Cortex-A78AE cores, 7.4 GB |
 | L4T / JetPack | R36.4.3 / 6.2 |
 | Power mode | MAXN_SUPER (nvpmodel 2) |
 | rustc | 1.99.1, release build |
-| Code | kornia-rs `main` at d7a5d160, examples built with their default `rayon` feature (same library code) |
+| Code | kornia-rs `main` at 4e00aca4, examples built with their default `rayon` feature; the 3D 1-thread run uses the example built without it |
 | References | open_karto 1.2.3 (`-O2`); KISS-ICP 1.3.0 C++ core (CMake `Release`, its bundled Eigen, Sophus, tsl-robin-map and TBB) |
 | Scoring | 2D: Kümmerle et al. 2009 relations; 3D: `kiss_icp.metrics` 1.3.0 |
 
 CPU only. The box was shared: other work kept the 1-minute load average
-between 1.4 and 7.7 during the runs. Runs on the two sides are interleaved,
+between 1.3 and 4.6 during the runs. Runs on the two sides are interleaved,
 so both see the same background, and the tables report the best cycle
 with the range over cycles.
 
@@ -81,15 +81,15 @@ The example adds two steps on top of Karto's pipeline:
 
 | log | translation m, ours / Karto | Δ (ours lower) | rotation deg, ours / Karto | Δ (ours lower) | ms per matched scan, ours / Karto |
 |---|---|---|---|---|---|
-| intel | **0.165** / 0.172 | −0.007 ± 0.007 (12/20) | **0.80** / 1.17 | −0.37 ± 0.04 (20/20) | **10.5** [10.5-11.1] / 20.0 [20.0-20.6] |
-| aces | **0.078** / 0.084 | −0.006 ± 0.004 (14/20) | **0.45** / 0.78 | −0.33 ± 0.01 (20/20) | **11.6** [11.6-11.8] / 15.2 [15.2-15.9] |
-| mit-csail | **0.074** / 0.078 | −0.004 ± 0.005 (11/20) | **0.51** / 1.03 | −0.52 ± 0.01 (20/20) | **18.4** [18.4-19.3] / 20.5 [20.5-20.9] |
-| mit-killian | **0.627** / 1.114 | −0.49 ± 0.06 (20/20) | **0.78** / 1.25 | −0.47 ± 0.04 (20/20) | **9.0** [9.0-9.3] / 11.1 [11.1-11.5] |
-| fr079 | 2.307 / **2.253** | +0.05 ± 0.23 (11/20) | **5.59** / 5.97 | −0.38 ± 0.70 (14/20) | **26.4** [26.4-27.7] / 37.7 [37.7-39.8] |
+| intel | **0.165** / 0.172 | −0.007 ± 0.007 (12/20) | **0.80** / 1.17 | −0.37 ± 0.04 (20/20) | **7.1** [7.1-7.3] / 18.9 [18.9-19.4] |
+| aces | **0.078** / 0.084 | −0.006 ± 0.004 (14/20) | **0.45** / 0.78 | −0.33 ± 0.01 (20/20) | **8.3** [8.3-8.4] / 14.3 [14.3-14.7] |
+| mit-csail | **0.074** / 0.078 | −0.004 ± 0.005 (11/20) | **0.51** / 1.03 | −0.52 ± 0.01 (20/20) | **9.8** [9.8-9.8] / 18.6 [18.6-19.0] |
+| mit-killian | **0.627** / 1.114 | −0.49 ± 0.06 (20/20) | **0.78** / 1.25 | −0.47 ± 0.04 (20/20) | **6.8** [6.8-6.9] / 10.5 [10.5-10.8] |
+| fr079 | 2.307 / **2.253** | +0.05 ± 0.23 (11/20) | **5.59** / 5.97 | −0.38 ± 0.70 (14/20) | **13.7** [13.7-13.9] / 35.8 [35.8-36.7] |
 
 Accuracy is from the run after responses were divided by the full beam
-count (#1658); the timings are from the sitting above, and that change does
-not move them.
+count (#1658); later changes keep the poses byte-identical. The timings are
+from the sitting above.
 
 Ours is lower on every log and both metrics but fr079 translation, a tie
 (+0.05 ± 0.23 m, lower in 11 of 20 runs). The clear gains:
@@ -99,10 +99,8 @@ Ours is lower on every log and both metrics but fr079 translation, a tie
 The other translation gaps, and fr079's rotation gap, are within one to two
 standard errors.
 
-Ours is 1.23x (mit-killian) to 1.90x (intel) faster per matched scan on
-the other four logs. On mit-csail the lead (1.11x) is smaller than Karto's
-own spread between sittings on this shared box, so we make no speed claim
-there.
+Ours is 1.55x (mit-killian) to 2.66x (intel) faster per matched scan on
+all five logs; on every log the slowest of our 5 runs beats Karto's fastest.
 
 Matching the skipped scans gives most of the rotation gain: at 0.2 m, aces
 drops from 0.74 to 0.42 deg. The ICP refinement gives the mit-killian
@@ -144,40 +142,39 @@ hash-table order, KISS-ICP's in its own.
 * 3 cycles. In each cycle, in this fixed order (not alternated): ours on all
   cores (rayon), KISS-ICP on all cores, ours on 1 thread, KISS-ICP on 1
   thread (its thread limit, passed to TBB, set to 1).
-* The 1-thread column is from an earlier sitting, run the same way, with the
-  example built without rayon (`--no-default-features`). KISS-ICP's
-  1-thread time in that sitting is used too, so the column compares like
-  with like. With rayon on and `RAYON_NUM_THREADS=1` it was slower
-  (53.5 ms) until the example ran its loop on a rayon worker (#1662); it
-  is now within about 5 % of the build without rayon.
+* Ours on 1 thread is the example built without rayon
+  (`--no-default-features`). With rayon on and `RAYON_NUM_THREADS=1` it is
+  within about 5 % of that, since the example runs its loop on a rayon
+  worker (#1662).
 * Time is the per-scan total of the four stages (deskew, voxelize, align,
   map update), timed the same way on both sides. It excludes reading the
   scan from disk.
 * Reported: the min over the 3 cycles of the median, with the range over
   cycles in brackets. Accuracy is deterministic: all runs of a side gave the
-  same trajectory.
+  same scores. Ours gave byte-identical poses on all cores and on 1 thread;
+  KISS-ICP's all-core pose files differ in their last digits between runs.
 
 ### Results
 
 | | KITTI drift % | rotation drift deg/m | ATE m | ms per scan, all cores | ms per scan, 1 thread |
 |---|---:|---:|---:|---:|---:|
-| kornia-rs | 0.7493 | 0.00377 | **0.412** | **22.8** [22.8-35.6] | **28.3** [28.3-30.6] |
-| KISS-ICP 1.3.0 | **0.7487** | **0.00372** | 0.436 | 35.2 [35.2-35.4] | 108.3 [108.3-110.4] |
+| kornia-rs | 0.7493 | 0.00377 | **0.412** | **8.41** [8.41-10.24] | **17.39** [17.39-17.70] |
+| KISS-ICP 1.3.0 | **0.7487** | **0.00372** | 0.436 | 35.36 [35.36-35.65] | 107.8 [107.8-112.4] |
 
 Accuracy is a near tie:
 * the KITTI drift is equal to three significant figures;
 * our rotation drift is 1.4% higher;
 * our ATE is 5.6% lower.
 
-Ours is 1.5x faster on all cores and 3.8x faster on one thread. It is
-faster on one thread than KISS-ICP is on six. The first cycle ran under a
-load of 3.9, hence the wide bracket on our all-core time.
+Ours is 4.2x faster on all cores and 6.2x faster on one thread. It is
+2.0x faster on one thread than KISS-ICP is on six. Our first all-core run
+was the sitting's first, on a cold file cache, hence its wide bracket.
 
 Stage medians, all cores, ms, ours / KISS-ICP, from each side's best cycle:
 
 | deskew | voxelize | align | map update |
 |---:|---:|---:|---:|
-| 3.58 / 3.86 | 7.89 / 6.83 | 9.09 / 21.82 | 2.00 / 2.30 |
+| 3.44 / 3.90 | 0.19 / 6.93 | 3.22 / 21.89 | 1.48 / 2.41 |
 
 ### Limits
 
