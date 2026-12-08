@@ -280,7 +280,7 @@ def main():
     parser.add_argument(
         "--out",
         type=Path,
-        default=Path(__file__).with_name("bench_pnp_ransac_results.json"),
+        default=Path("bench_pnp_ransac_results.json"),
     )
     args = parser.parse_args()
 

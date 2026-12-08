@@ -73,6 +73,11 @@ def scene_30pct_outliers():
     return _make_scene(70, 30, seed=42)
 
 
+@pytest.fixture(scope="module")
+def scene_50pct_outliers():
+    return _make_scene(50, 50, seed=42)
+
+
 def test_solve_pnp_ransac_clean_data_ap3p(scene_clean):
     """AP3P on clean data should recover the pose with sub-degree rotation error."""
     world, image, K, R_gt, t_gt = scene_clean
@@ -108,6 +113,21 @@ def test_solve_pnp_ransac_clean_data_epnp(scene_clean):
         world, image, K, method=PnPSolverMethod.EPnP, seed=42,
     )
     assert inliers >= 50
+    assert _rotation_error(R, R_gt) < 1.0
+
+
+def test_solve_pnp_ransac_with_lo_refit(scene_50pct_outliers):
+    """Periodic local optimization (`lo_every`) on 50 % outliers recovers the pose."""
+    world, image, K, R_gt, t_gt = scene_50pct_outliers
+    R, t, mask, inliers = solve_pnp_ransac(
+        world,
+        image,
+        K,
+        method=PnPSolverMethod.AP3P,
+        seed=42,
+        lo_every=5,
+    )
+    assert inliers >= 40
     assert _rotation_error(R, R_gt) < 1.0
 
 
