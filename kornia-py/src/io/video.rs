@@ -4,15 +4,15 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use kornia_image::{ColorSpace, Image};
+use kornia_image::Image;
 use kornia_io::gstreamer::capture::{Grab, StreamerState};
 use kornia_io::gstreamer::error::VideoReaderError;
-use kornia_io::gstreamer::video::{ImageFormat, VideoReader};
+use kornia_io::gstreamer::video::{ImageFormat, SeekFlags, VideoReader};
 use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::backing::{AlignedBytes, Dtype};
-use crate::image::{to_pyerr, PyImageApi};
+use crate::image::{default_color_space, mode_from_channels, to_pyerr, PyImageApi};
 
 /// Default timeout in seconds when waiting on `Grab::Pending` in `VideoReader.grab()`.
 const DEFAULT_GRAB_TIMEOUT_SECS: f64 = 5.0;
@@ -83,10 +83,31 @@ struct VideoReaderState {
     caps_negotiated: bool,
 }
 
+impl VideoReaderState {
+    fn require_started(&self) -> PyResult<()> {
+        if matches!(self.reader.get_state(), StreamerState::Null) {
+            return Err(PyRuntimeError::new_err(
+                "VideoReader is not started or has been closed",
+            ));
+        }
+        Ok(())
+    }
+}
+
 enum GrabOutcome {
     Rgb(Image<u8, 3>),
     Mono(Image<u8, 1>),
     Eos,
+}
+
+fn non_negative_duration(secs: f64, label: &str) -> PyResult<Duration> {
+    if !secs.is_finite() || secs < 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "{label} must be finite and non-negative"
+        )));
+    }
+    Duration::try_from_secs_f64(secs)
+        .map_err(|_| PyValueError::new_err(format!("{label} exceeds maximum supported duration")))
 }
 
 fn map_grab<const C: usize>(
@@ -108,22 +129,18 @@ fn map_grab<const C: usize>(
 fn image_to_py_api<const C: usize>(img: Image<u8, C>) -> PyResult<PyImageApi> {
     let shape = [img.height(), img.width(), C];
     let bytes = AlignedBytes::from_slice(img.as_slice())?;
-    let (cs, mode) = match C {
-        1 => (ColorSpace::Gray, "L".to_string()),
-        _ => (ColorSpace::Rgb, "RGB".to_string()),
-    };
     Ok(PyImageApi::from_owned_bytes(
         bytes,
         Dtype::U8,
         shape,
-        cs,
-        mode,
+        default_color_space(C),
+        mode_from_channels(C, false),
     ))
 }
 
 /// GStreamer-backed video file reader returning frames as `kornia_rs.image.Image`.
 ///
-/// Not fork-safe: do not share an already-started `VideoReader` across `os.fork()`
+/// Not fork-safe: do not construct or start a `VideoReader` before `os.fork()`
 /// (e.g. a PyTorch `DataLoader` with `num_workers > 0`); construct and start the
 /// reader inside each worker process instead.
 #[pyclass(name = "VideoReader", frozen, module = "kornia_rs.io")]
@@ -153,15 +170,15 @@ impl PyVideoReader {
     #[new]
     #[pyo3(signature = (path, format = PyImageFormat::Rgb8))]
     fn new(py: Python<'_>, path: PathBuf, format: PyImageFormat) -> PyResult<Self> {
-        if !path.exists() {
-            return Err(PyFileNotFoundError::new_err(format!(
-                "File does not exist: {}",
-                path.display()
-            )));
-        }
-        let reader = py
-            .detach(|| VideoReader::new(&path, format.into()))
-            .map_err(to_pyerr)?;
+        let reader = py.detach(|| -> PyResult<VideoReader> {
+            if !path.exists() {
+                return Err(PyFileNotFoundError::new_err(format!(
+                    "File does not exist: {}",
+                    path.display()
+                )));
+            }
+            VideoReader::new(&path, format.into()).map_err(to_pyerr)
+        })?;
         Ok(Self {
             state: Mutex::new(VideoReaderState {
                 reader,
@@ -180,32 +197,123 @@ impl PyVideoReader {
     }
 
     /// Pause the decoding pipeline.
+    ///
+    /// Raises:
+    ///     RuntimeError: If the reader has not been started or has been closed.
     fn pause(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| {
             let mut guard = self.lock_state()?;
+            guard.require_started()?;
             guard.reader.pause().map_err(to_pyerr)
         })
     }
 
     /// Stop and close the decoding pipeline, releasing GStreamer resources.
+    ///
+    /// Idempotent: calling `close()` on an unstarted or already-closed reader is a no-op.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| {
             let mut guard = self.lock_state()?;
+            if matches!(guard.reader.get_state(), StreamerState::Null) {
+                guard.caps_negotiated = false;
+                return Ok(());
+            }
+            guard.reader.close().map_err(to_pyerr)?;
             guard.caps_negotiated = false;
-            guard.reader.close().map_err(to_pyerr)
+            Ok(())
         })
     }
 
     /// Reset playback back to the start of the video (`t = 0`).
+    ///
+    /// Raises:
+    ///     RuntimeError: If the reader has not been started or has been closed.
     fn reset(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| {
             let guard = self.lock_state()?;
+            guard.require_started()?;
             guard.reader.reset().map_err(to_pyerr)
         })
     }
 
-    /// Stream framerate in frames per second once negotiated, or `None` if
-    /// caps have not yet been negotiated or the stream is variable framerate.
+    /// Seek to `sec` seconds from the start of the stream.
+    ///
+    /// Requires the pipeline to be started and prerolled (e.g. after grabbing
+    /// the first frame), as `decodebin` transitions asynchronously on `start()`.
+    ///
+    /// Args:
+    ///     sec: Target timestamp in seconds (must be finite and non-negative).
+    ///     accurate: If `True` (default), seek frame-accurately; if `False`,
+    ///         snap to the nearest keyframe at or before `sec` (`KEY_UNIT`).
+    ///
+    /// Raises:
+    ///     ValueError: If `sec` is negative, non-finite, or out of range.
+    ///     RuntimeError: If the reader has not been started or has been closed.
+    ///     Exception: If the pipeline rejects the seek.
+    #[pyo3(signature = (sec, *, accurate = true))]
+    fn seek_time(&self, py: Python<'_>, sec: f64, accurate: bool) -> PyResult<()> {
+        let pos = non_negative_duration(sec, "seek position in seconds")?;
+        // `VideoReader::seek` narrows `pos.as_nanos() as u64` and `ClockTime::NONE` is `u64::MAX`.
+        if pos.as_nanos() >= u64::MAX as u128 {
+            return Err(PyValueError::new_err(
+                "seek position in seconds exceeds maximum supported timestamp",
+            ));
+        }
+        let flags = if accurate {
+            SeekFlags::FLUSH | SeekFlags::ACCURATE
+        } else {
+            SeekFlags::FLUSH | SeekFlags::KEY_UNIT
+        };
+        py.detach(|| {
+            let guard = self.lock_state()?;
+            guard.require_started()?;
+            guard.reader.seek(flags, pos).map_err(to_pyerr)
+        })
+    }
+
+    /// Fast seek to the nearest keyframe at or before `sec` seconds.
+    ///
+    /// Equivalent to `seek_time(sec, accurate=False)`. Requires the pipeline to
+    /// be started and prerolled (e.g. after grabbing the first frame).
+    ///
+    /// Args:
+    ///     sec: Target timestamp in seconds (must be finite and non-negative).
+    ///
+    /// Raises:
+    ///     ValueError: If `sec` is negative, non-finite, or out of range.
+    ///     RuntimeError: If the reader has not been started or has been closed.
+    ///     Exception: If the pipeline rejects the seek.
+    fn seek_keyframe(&self, py: Python<'_>, sec: f64) -> PyResult<()> {
+        self.seek_time(py, sec, false)
+    }
+
+    /// Set the playback speed multiplier (must be finite and greater than zero).
+    ///
+    /// Requires the pipeline to be started and prerolled (e.g. after grabbing
+    /// the first frame) so the stream position can be queried.
+    ///
+    /// Args:
+    ///     speed: Playback rate factor (`1.0` = normal, `0.5` = half, `2.0` = double).
+    ///
+    /// Raises:
+    ///     ValueError: If `speed` is non-finite or `<= 0`.
+    ///     RuntimeError: If the reader has not been started or has been closed.
+    ///     Exception: If the pipeline position cannot be queried or the seek fails.
+    fn set_playback_speed(&self, py: Python<'_>, speed: f64) -> PyResult<()> {
+        if !speed.is_finite() || speed <= 0.0 {
+            return Err(PyValueError::new_err(
+                "playback speed must be finite and greater than zero",
+            ));
+        }
+        py.detach(|| {
+            let guard = self.lock_state()?;
+            guard.require_started()?;
+            guard.reader.set_playback_speed(speed).map_err(to_pyerr)
+        })
+    }
+
+    /// Stream framerate in frames per second once the first frame is grabbed,
+    /// or `None` before then or if the stream is variable framerate.
     #[getter]
     fn fps(&self, py: Python<'_>) -> PyResult<Option<f64>> {
         py.detach(|| {
@@ -217,7 +325,8 @@ impl PyVideoReader {
         })
     }
 
-    /// Current pipeline playback position in seconds, or `None` if unavailable.
+    /// Current pipeline playback position in seconds once prerolled, or `None`
+    /// if unavailable.
     #[getter]
     fn position_sec(&self, py: Python<'_>) -> PyResult<Option<f64>> {
         py.detach(|| {
@@ -226,7 +335,7 @@ impl PyVideoReader {
         })
     }
 
-    /// Total video duration in seconds, or `None` if unavailable.
+    /// Total video duration in seconds once prerolled, or `None` if unavailable.
     #[getter]
     fn duration_sec(&self, py: Python<'_>) -> PyResult<Option<f64>> {
         py.detach(|| {
@@ -257,27 +366,21 @@ impl PyVideoReader {
     ///     The next `Image`, or `None` when end-of-stream (EOS) is reached.
     ///
     /// Raises:
-    ///     ValueError: If `timeout_sec` is negative or non-finite.
+    ///     ValueError: If `timeout_sec` is negative, non-finite, or out of range.
+    ///     RuntimeError: If the reader has not been started or has been closed.
     ///     TimeoutError: If no frame arrives before `timeout_sec` elapses.
     ///     Exception: If GStreamer reports a pipeline/decoding error.
     #[pyo3(signature = (timeout_sec = Some(DEFAULT_GRAB_TIMEOUT_SECS)))]
     fn grab(&self, py: Python<'_>, timeout_sec: Option<f64>) -> PyResult<Option<PyImageApi>> {
-        let timeout = match timeout_sec {
-            Some(secs) => {
-                if !secs.is_finite() || secs < 0.0 {
-                    return Err(PyValueError::new_err(
-                        "timeout_sec must be finite and non-negative",
-                    ));
-                }
-                Some(Duration::from_secs_f64(secs))
-            }
-            None => None,
-        };
+        let timeout = timeout_sec
+            .map(|secs| non_negative_duration(secs, "timeout_sec"))
+            .transpose()?;
 
         let start = Instant::now();
         let outcome = loop {
             let step = py.detach(|| -> PyResult<Option<GrabOutcome>> {
                 let mut guard = self.lock_state()?;
+                guard.require_started()?;
                 let fmt = guard.format;
                 let state = &mut *guard;
                 match fmt {
