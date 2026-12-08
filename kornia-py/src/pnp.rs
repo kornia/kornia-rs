@@ -34,6 +34,7 @@ pub enum PnPSolverMethod {
 }
 
 impl PnPSolverMethod {
+    /// The method's name as Python shows it.
     fn as_str(self) -> &'static str {
         match self {
             Self::EPnP => "EPnP",
@@ -42,6 +43,7 @@ impl PnPSolverMethod {
         }
     }
 
+    /// The Rust kernel this method selects.
     fn to_pnp_method(self) -> PnPMethod {
         match self {
             Self::EPnP => PnPMethod::EPnPDefault,

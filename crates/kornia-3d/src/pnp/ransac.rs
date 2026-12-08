@@ -172,6 +172,9 @@ impl RansacParams {
     /// EPOS gains were smaller. These are latency tradeoffs, not optima.
     const SHORT_FIT_BUDGETS: [(usize, usize); 3] = [(25, 128), (100, 256), (250, 512)];
 
+    /// The point cap of the short `auto_refit` schedule, for pinhole
+    /// three-point solvers with `refit` and `auto_refit` at a draw cap within
+    /// [`Self::SHORT_FIT_BUDGETS`]; `None` keeps full refinement.
     fn short_fit_cap(&self, pinhole_three_point: bool) -> Option<usize> {
         if !(self.refit && self.auto_refit && pinhole_three_point) {
             return None;
@@ -497,6 +500,7 @@ pub fn solve_pnp_ransac_normalized_with_rng<R: Rng>(
     )
 }
 
+/// The shared body of the `solve_pnp_ransac*` entry points.
 fn solve_pnp_ransac_impl<R: Rng>(
     world: &[Vec3AF32],
     image: &[Vec2F32],
@@ -1217,6 +1221,7 @@ impl Problem for PnpProblem<'_> {
         }
     }
 
+    /// Solve the minimal sample with the method's kernel into `candidates`.
     fn fit_minimal(&mut self, sample: &[usize]) {
         self.minimal_fits += 1;
         self.w_min.clear();

@@ -58,15 +58,20 @@
 //! - The second line of a single-root cubic is skipped only once the first
 //!   line gave a pose that passed the polish and finiteness checks (the
 //!   reference counts poses before those checks).
-//! - NaN roots and depths are dropped, the polished depths must stay
-//!   positive, and non-finite poses (collinear or coincident world points)
-//!   are discarded.
+//! - Non-finite inputs and collinear or coincident world points are
+//!   reported as [`PnPError::InvalidInput`] (the reference returns NaN
+//!   poses); NaN roots and depths are dropped, the polished depths must stay
+//!   positive, and non-finite poses are discarded.
+//! - The line quadratics are not divided by their leading term, which
+//!   vanishes on symmetric triangles; [`quadratic_roots`] then keeps the
+//!   linear root that the reference loses.
 //! - [`solve_p3p_multi`] fills `rvec`; the RANSAC path leaves it zero and
 //!   RANSAC sets it on the pose it returns.
 
 use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64, SO3F32};
 use kornia_imgproc::calibration::distortion::PolynomialDistortion;
 
+use super::ops::{vec2_is_finite, vec3_is_finite};
 use super::{PnPError, PnPResult, PnPSolver};
 use crate::pose::{cubic_roots, quadratic_roots, ROOT_EPS};
 
@@ -74,6 +79,8 @@ use crate::pose::{cubic_roots, quadratic_roots, ROOT_EPS};
 const P3P_POINTS: usize = 3;
 /// Most poses one call returns: two lines with two intersections each.
 const MAX_P3P_SOLUTIONS: usize = 4;
+/// World triangles whose edge angle has `sin²` below this are collinear.
+const COLLINEAR_SIN2_TOL: f64 = 1e-12;
 /// Newton steps on the depths after the closed-form solve.
 const REFINE_ITERATIONS: usize = 5;
 /// Stop the Newton steps once the summed law-of-cosines residuals drop below
@@ -95,6 +102,7 @@ pub struct P3P;
 impl PnPSolver for P3P {
     type Param = ();
 
+    /// Return the first pose of [`solve_p3p_multi`] (see [`P3P`]).
     fn solve(
         points_world: &[Vec3AF32],
         points_image: &[Vec2F32],
@@ -111,8 +119,7 @@ impl PnPSolver for P3P {
 
 /// Solve P3P and return every pose with positive depths (at most four).
 ///
-/// The rotation maps **world → camera**. The three world points must not be
-/// collinear.
+/// The rotation maps **world → camera**.
 ///
 /// # Arguments
 ///
@@ -123,13 +130,14 @@ impl PnPSolver for P3P {
 /// # Returns
 ///
 /// All poses that place the three points in front of the camera. The list is
-/// empty when no real pose exists (noisy or mismatched correspondences) or
-/// the world points are degenerate (collinear or coincident).
+/// empty when no real pose exists (noisy or mismatched correspondences).
 ///
 /// # Errors
 ///
 /// * [`PnPError::MismatchedArrayLengths`] - The slices differ in length.
 /// * [`PnPError::InsufficientCorrespondences`] - They do not hold exactly three points.
+/// * [`PnPError::InvalidInput`] - A coordinate is not finite, or the world
+///   points are collinear or coincident.
 ///
 /// # Example
 ///
@@ -154,6 +162,14 @@ pub fn solve_p3p_multi(
     points_image: &[Vec2F32],
     k: &Mat3AF32,
 ) -> Result<Vec<PnPResult>, PnPError> {
+    // RANSAC filters its correspondences before sampling; check them here.
+    if !(points_world.iter().all(|&p| vec3_is_finite(p))
+        && points_image.iter().all(|&p| vec2_is_finite(p)))
+    {
+        return Err(PnPError::InvalidInput(
+            "P3P: the correspondences are not finite".to_string(),
+        ));
+    }
     let mut poses = Vec::with_capacity(MAX_P3P_SOLUTIONS);
     solve_p3p_multi_into(points_world, points_image, k, &mut poses)?;
     for pose in &mut poses {
@@ -165,7 +181,9 @@ pub fn solve_p3p_multi(
 /// Clear `out` and fill it with the poses of [`solve_p3p_multi`], leaving
 /// their `rvec` zero: RANSAC scores the candidates by `rotation` and
 /// `translation` and sets `rvec` on the pose it returns. The rotation
-/// vector costs about a fifth of a call.
+/// vector costs about a fifth of a call. Unlike [`solve_p3p_multi`] it does
+/// not check that the coordinates are finite (RANSAC filters them first);
+/// non-finite world points still return [`PnPError::InvalidInput`].
 ///
 /// Return the number of poses written.
 pub(super) fn solve_p3p_multi_into(
@@ -216,13 +234,20 @@ pub(super) fn solve_p3p_multi_into(
             world(points_world[2]),
         ],
         out,
-    );
+    )?;
     Ok(out.len())
 }
 
 /// Push onto `out` every pose with `d_i x_i = R X_i + t`, `d_i > 0`, for
 /// unit bearings `x` and world points `big_x`.
-fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResult>) {
+///
+/// Return [`PnPError::InvalidInput`] when the world points are collinear or
+/// coincident.
+fn p3p_from_bearings(
+    x: [Vec3F64; 3],
+    big_x: [Vec3F64; 3],
+    out: &mut Vec<PnPResult>,
+) -> Result<(), PnPError> {
     let [mut x0, mut x1, mut x2] = x;
     let [mut big_x0, big_x1, big_x2] = big_x;
     let mut x01 = big_x0 - big_x1;
@@ -296,7 +321,7 @@ fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResu
             // C2 is degenerate (e.g. an isosceles triangle seen symmetrically):
             // s = ∞ is a root and the rest solve the remaining quadratic. Take
             // a finite root when there is one, else C2 as the single real root.
-            match quadratic_roots(k2, k1, k0, ROOT_EPS) {
+            match line_quadratic_roots(k2, k1, k0) {
                 (roots, n) if n > 0 => (pencil(roots[0]), false),
                 _ => (c2, true),
             }
@@ -330,7 +355,15 @@ fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResu
     // C + [v]x = 2 p qᵀ: its first column and first row are the two lines.
     let lines = [[c00, c01 + v2, c02 - v1], [c00, c01 - v2, c02 + v1]];
 
-    let xx_inv = Mat3F64::from_cols(x01, x02, x01.cross(x02)).inverse();
+    // |X01 × X02|² = a01 a02 sin²θ: a collinear or coincident triangle fixes no pose.
+    let normal = x01.cross(x02);
+    let spread = normal.dot(normal) > COLLINEAR_SIN2_TOL * a01 * a02;
+    if !spread {
+        return Err(PnPError::InvalidInput(
+            "P3P: the world points are collinear or coincident".to_string(),
+        ));
+    }
+    let xx_inv = Mat3F64::from_cols(x01, x02, normal).inverse();
     let cosines = Cosines {
         a01,
         a02,
@@ -347,10 +380,13 @@ fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResu
         if p0.abs() <= p1.abs() {
             let w0 = -p0 / p1;
             let w1 = -p2 / p1;
-            let ca = 1.0 / (w1 * w1 - b);
-            let cb = 2.0 * (b * m12 - m02 * w1 + w0 * w1) * ca;
-            let cc = (w0 * w0 - 2.0 * m02 * w0 - b + 1.0) * ca;
-            let (taus, n_taus) = quadratic_roots(1.0, cb, cc, ROOT_EPS);
+            // Not normalised by the leading term, which vanishes on
+            // symmetric triangles (one intersection then is at τ = -c / b).
+            let (taus, n_taus) = line_quadratic_roots(
+                w1 * w1 - b,
+                2.0 * (b * m12 - m02 * w1 + w0 * w1),
+                w0 * w0 - 2.0 * m02 * w0 - b + 1.0,
+            );
             // `tau > 0.0` and `d0 >= 0.0` also drop NaN.
             for &tau in taus[..n_taus].iter().filter(|&&tau| tau > 0.0) {
                 let d2 = (a12 / (tau * (tau - 2.0 * m12) + 1.0)).sqrt();
@@ -363,10 +399,11 @@ fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResu
         } else {
             let w0 = -p1 / p0;
             let w1 = -p2 / p0;
-            let ca = 1.0 / (-a * w1 * w1 + 2.0 * a * m12 * w1 - a + 1.0);
-            let cb = 2.0 * (a * m12 * w0 - m01 - a * w0 * w1) * ca;
-            let cc = (1.0 - a * w0 * w0) * ca;
-            let (taus, n_taus) = quadratic_roots(1.0, cb, cc, ROOT_EPS);
+            let (taus, n_taus) = line_quadratic_roots(
+                -a * w1 * w1 + 2.0 * a * m12 * w1 - a + 1.0,
+                2.0 * (a * m12 * w0 - m01 - a * w0 * w1),
+                1.0 - a * w0 * w0,
+            );
             for &tau in taus[..n_taus].iter().filter(|&&tau| tau > 0.0) {
                 let d0 = (a01 / (tau * (tau - 2.0 * m01) + 1.0)).sqrt();
                 let d1 = tau * d0;
@@ -382,6 +419,23 @@ fn p3p_from_bearings(x: [Vec3F64; 3], big_x: [Vec3F64; 3], out: &mut Vec<PnPResu
         if single_real_root && out.len() > start {
             break;
         }
+    }
+    Ok(())
+}
+
+/// Real roots of `a τ² + b τ + c` through [`quadratic_roots`]: made monic
+/// unless the leading term is negligible against the others, in which case
+/// the linear root is kept. A non-finite or all-zero quadratic has none.
+fn line_quadratic_roots(a: f64, b: f64, c: f64) -> ([f64; 3], usize) {
+    let scale = a.abs().max(b.abs()).max(c.abs());
+    if a.abs() > ROOT_EPS * scale {
+        let inv = 1.0 / a;
+        quadratic_roots(1.0, b * inv, c * inv, ROOT_EPS)
+    } else if scale > 0.0 && scale.is_finite() {
+        let inv = 1.0 / scale;
+        quadratic_roots(0.0, b * inv, c * inv, ROOT_EPS)
+    } else {
+        ([0.0; 3], 0)
     }
 }
 
@@ -620,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn degenerate_inputs_give_no_pose() -> Result<(), PnPError> {
+    fn degenerate_inputs_are_errors() -> Result<(), PnPError> {
         let k = k_default();
         let image = [
             Vec2F32::new(600.0, 400.0),
@@ -641,12 +695,25 @@ mod tests {
         let mut non_finite = spread;
         non_finite[1].x = f32::NAN;
         for world in [collinear, coincident, non_finite] {
-            assert!(solve_p3p_multi(&world, &image, &k)?.is_empty());
+            assert!(matches!(
+                solve_p3p_multi(&world, &image, &k),
+                Err(PnPError::InvalidInput(_))
+            ));
         }
-        // Coincident rays cannot see three distinct points.
-        assert!(solve_p3p_multi(&spread, &[image[0]; 3], &k)?.is_empty());
+        let mut nan_image = image;
+        nan_image[2].y = f32::INFINITY;
+        assert!(matches!(
+            solve_p3p_multi(&spread, &nan_image, &k),
+            Err(PnPError::InvalidInput(_))
+        ));
         assert!(matches!(
             P3P::solve(&collinear, &image, &k, None, &()),
+            Err(PnPError::InvalidInput(_))
+        ));
+        // Coincident rays are valid input that no pose fits.
+        assert!(solve_p3p_multi(&spread, &[image[0]; 3], &k)?.is_empty());
+        assert!(matches!(
+            P3P::solve(&spread, &[image[0]; 3], &k, None, &()),
             Err(PnPError::CheiralityCheckFailed)
         ));
         Ok(())
@@ -668,6 +735,81 @@ mod tests {
             .iter()
             .any(|pose| pose_distance(pose, &Mat3AF32::IDENTITY, &Vec3AF32::ZERO) < 1e-5);
         assert!(identity, "identity pose missing from {} poses", poses.len());
+        Ok(())
+    }
+
+    #[test]
+    fn symmetric_line_keeps_its_linear_root() -> Result<(), PnPError> {
+        // A line's quadratic loses its leading term here (w1² = b = 1): the
+        // pose with depths (4.0570, 3.8802, 5.6562) is its linear root.
+        let world = [
+            Vec3AF32::new(-0.5, 0.0, 4.0),
+            Vec3AF32::new(0.5, 0.0, 4.0),
+            Vec3AF32::new(0.0, 4.0, 4.0),
+        ];
+        let image = [
+            Vec2F32::new(-0.125, 0.0),
+            Vec2F32::new(0.125, 0.0),
+            Vec2F32::new(0.0, 1.0),
+        ];
+        let poses = solve_p3p_multi(&world, &image, &Mat3AF32::IDENTITY)?;
+        let expected = [4.057_015_3_f32, 3.880_238_6, 5.656_163_7];
+        let found = poses.iter().any(|pose| {
+            world.iter().zip(expected).all(|(w, depth)| {
+                ((pose.rotation * *w + pose.translation).length() - depth).abs() < 1e-4
+            })
+        });
+        assert!(found, "linear-root pose missing from {} poses", poses.len());
+        Ok(())
+    }
+
+    #[test]
+    fn matches_the_reference_pose_set() -> Result<(), PnPError> {
+        // Generated with the authors' `ding/ding_adjoint.h`
+        // (github.com/yaqding/P3P at a677f969, f64) on this f32-exact input,
+        // K = I: its four poses, rotation row-major and translation.
+        let world = [
+            Vec3AF32::new(-3.625, 1.25, 7.0625),
+            Vec3AF32::new(1.625, 0.75, 5.25),
+            Vec3AF32::new(-1.3125, 3.6875, 9.75),
+        ];
+        let image = [
+            Vec2F32::new(-0.109375, -0.484375),
+            Vec2F32::new(0.453125, 0.09375),
+            Vec2F32::new(-0.40625, 0.09375),
+        ];
+        #[rustfmt::skip]
+        let reference: [([f64; 9], [f64; 3]); 4] = [
+            ([0.41227388901418016, -0.4550365773894058, -0.789285723724216,
+              0.5608934731018379, 0.8094623656994036, -0.1736928045374413,
+              0.7179336684324539, -0.3710962028289427, 0.5889472437978284],
+             [7.148735272400992, 0.08305983702304776, 3.3767339111565815]),
+            ([0.19422940823839938, -0.9787440832782408, -0.0658403859587845,
+              0.8221860086673403, 0.12581641463859647, 0.5551399796079923,
+              -0.535056169132766, -0.1619575538693088, 0.829146939099241],
+             [1.703099578602376, -4.150623134574823, -1.2898061001028251]),
+            ([0.48456203583093516, 0.169866449891303, -0.8581054845604384,
+              0.871009022055306, -0.0029832540133197757, 0.4912579604380488,
+              0.08088829908978686, -0.9854625763552959, -0.14940078203792564],
+             [6.928697492133147, -3.3015413035604126, 8.75963644868309]),
+            ([0.45269077072725206, -0.43235981517650496, -0.7798307869781146,
+              0.831710601124434, 0.5200308960337405, 0.1944873855744329,
+              0.3214475728258024, -0.7366361770853265, 0.5950114289099976],
+             [6.996137398108789, -2.0770851060445406, 4.218598207314507]),
+        ];
+        let poses = solve_p3p_multi(&world, &image, &Mat3AF32::IDENTITY)?;
+        assert_eq!(poses.len(), reference.len());
+        for (rows, t) in reference {
+            let rows = rows.map(|v| v as f32);
+            let r = Mat3AF32::from_cols_array(&[
+                rows[0], rows[3], rows[6], rows[1], rows[4], rows[7], rows[2], rows[5], rows[8],
+            ]);
+            let t = Vec3AF32::new(t[0] as f32, t[1] as f32, t[2] as f32);
+            assert!(
+                poses.iter().any(|pose| pose_distance(pose, &r, &t) < 1e-5),
+                "reference pose t = {t:?} missing"
+            );
+        }
         Ok(())
     }
 

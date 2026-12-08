@@ -59,6 +59,7 @@ fn scene(
     (world, image, k)
 }
 
+/// Time the default `solve_pnp_ransac` call for each method and scene.
 fn bench_pnp_ransac(c: &mut Criterion) {
     let mut group = c.benchmark_group("pnp_ransac_default");
     group.sample_size(20);
