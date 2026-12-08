@@ -232,6 +232,8 @@ mod tests {
         let cx = VerifyContext {
             draws: 1,
             best_support: 0,
+            incumbent_support: 0,
+            fit_seconds: 0.0,
         };
         let mut rng = StdRng::seed_from_u64(seed);
         verifier.verify(&problem, &(), &cx, &mut ws, &mut rng)

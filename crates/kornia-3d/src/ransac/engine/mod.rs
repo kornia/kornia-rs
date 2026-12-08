@@ -46,6 +46,7 @@
 //! two-view F/E/H presets, and PnP presets) runs through this engine and
 //! shares [`AdaptiveCap`] and [`TerminationReason`].
 
+mod draft;
 pub(crate) mod lo;
 mod score;
 mod sprt;
@@ -56,6 +57,7 @@ pub(crate) use score::{
     CountThenResidual, Incumbent, InlierCount, MaxScore, Objective, Score, Ties,
 };
 pub(crate) use sprt::SprtVerifier;
+pub(crate) use sprt_design::SprtHistory;
 #[cfg(test)]
 pub(crate) use termination::adaptive_max_iters;
 pub(crate) use termination::AdaptiveCap;
@@ -152,6 +154,14 @@ pub(crate) struct VerifyContext {
     /// Support of the incumbent, or of the best raw candidate when the
     /// schedule tracks raw bests apart ([`Schedule::TRACKS_RAW_BEST`]).
     pub best_support: usize,
+    /// Support of the incumbent, even when the schedule tracks raw bests
+    /// apart ([`Schedule::TRACKS_RAW_BEST`]).
+    #[allow(dead_code)] // Read by the SPRT verifiers in Tasks 3-4.
+    pub incumbent_support: usize,
+    /// Seconds the current draw's [`Problem::fit_minimal`] took; 0.0 unless
+    /// [`Verifier::TIMES_FIT`].
+    #[allow(dead_code)] // Read by the timed A-SPRT verifier in Task 4.
+    pub fit_seconds: f64,
 }
 
 /// Statistical early rejection of raw minimal candidates.
@@ -162,6 +172,17 @@ pub(crate) trait Verifier<P: Problem, R> {
     /// Whether [`Self::verify`] writes [`Workspace::residuals`]. [`run`] then
     /// gives the workspace one residual slot per observation.
     const USES_RESIDUALS: bool = false;
+
+    /// Whether [`run`] times [`Problem::fit_minimal`] into
+    /// [`VerifyContext::fit_seconds`].
+    const TIMES_FIT: bool = false;
+
+    /// The SPRT tests used so far, for verifiers that run an SPRT; [`run`]
+    /// passes it to [`Termination::observe_sprt`] after every draw.
+    #[inline]
+    fn sprt_history(&self) -> Option<&SprtHistory> {
+        None
+    }
 
     /// Whether `model` passes. A verifier that writes every residual to
     /// [`Workspace::residuals`] sets [`Workspace::residuals_complete`].
@@ -251,6 +272,10 @@ pub(crate) trait Termination {
     /// counts rejected samples, reads `draws` in [`Self::done`] instead.
     #[inline]
     fn after_draw(&mut self, _draws: usize, _improved: bool, _best_support: usize) {}
+
+    /// The verifier's SPRT history after draw `draws`.
+    #[inline]
+    fn observe_sprt(&mut self, _history: &SprtHistory, _draws: usize) {}
 
     /// Why the loop stopped after `draws` draws.
     #[inline]
@@ -660,7 +685,9 @@ where
         if !problem.check_sample(&sample) {
             continue;
         }
+        let fit_start = V::TIMES_FIT.then(std::time::Instant::now);
         problem.fit_minimal(&sample);
+        let fit_seconds = fit_start.map_or(0.0, |t| t.elapsed().as_secs_f64());
 
         let mut improved = false;
         for model in problem.candidates() {
@@ -675,6 +702,8 @@ where
                 } else {
                     best.score.support
                 },
+                incumbent_support: best.score.support,
+                fit_seconds,
             };
             if !parts.verifier.verify(problem, model, &cx, ws, rng) {
                 continue;
@@ -724,6 +753,9 @@ where
         parts
             .termination
             .after_draw(draws, improved, best.score.support);
+        if let Some(history) = parts.verifier.sprt_history() {
+            parts.termination.observe_sprt(history, draws);
+        }
     }
 
     // Capture why the sampling loop stopped before post-sampling refinement
@@ -747,6 +779,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::sprt_design::SprtTest;
     use super::*;
     use rand::{rngs::StdRng, SeedableRng};
 
@@ -758,6 +791,8 @@ mod tests {
         fit_nothing: bool,
         fits: usize,
         candidate: Option<f64>,
+        /// Spin for 10 µs in every `fit_minimal`.
+        spin: bool,
     }
 
     impl Values {
@@ -768,6 +803,7 @@ mod tests {
                 fit_nothing: false,
                 fits: 0,
                 candidate: None,
+                spin: false,
             }
         }
     }
@@ -789,6 +825,10 @@ mod tests {
 
         fn fit_minimal(&mut self, sample: &[usize]) {
             self.fits += 1;
+            if self.spin {
+                let t = std::time::Instant::now();
+                while t.elapsed() < std::time::Duration::from_micros(10) {}
+            }
             self.candidate = (!self.fit_nothing).then(|| self.values[sample[0]]);
         }
 
@@ -1634,5 +1674,196 @@ mod tests {
             "{:?}",
             parts.verifier.0
         );
+    }
+
+    /// Accepts every candidate and reports one fixed SPRT test.
+    struct HistoryOnly(SprtHistory);
+
+    impl HistoryOnly {
+        fn new() -> Self {
+            let mut h = SprtHistory::new();
+            h.push(SprtTest {
+                epsilon: 0.3,
+                delta: 0.05,
+                a: 2.0,
+                start_draw: 0,
+            });
+            Self(h)
+        }
+    }
+
+    impl<R> Verifier<Values, R> for HistoryOnly {
+        fn verify(
+            &mut self,
+            _: &Values,
+            _: &f64,
+            _: &VerifyContext,
+            _: &mut Workspace,
+            _: &mut R,
+        ) -> bool {
+            true
+        }
+
+        fn sprt_history(&self) -> Option<&SprtHistory> {
+            Some(&self.0)
+        }
+    }
+
+    /// Counts `observe_sprt` calls, stopping after `max` draws.
+    struct Spy {
+        max: usize,
+        calls: usize,
+    }
+
+    impl Termination for Spy {
+        fn done(&self, draws: usize) -> bool {
+            draws >= self.max
+        }
+
+        fn on_new_best(&mut self, _: usize, _: usize) {}
+
+        fn observe_sprt(&mut self, _: &SprtHistory, _: usize) {
+            self.calls += 1;
+        }
+    }
+
+    fn run_with_termination<V, T>(
+        problem: &mut Values,
+        verifier: V,
+        termination: T,
+    ) -> (usize, TerminationReason, T)
+    where
+        V: Verifier<Values, StdRng>,
+        T: Termination,
+    {
+        let n = problem.num_observations();
+        let mut parts = Components {
+            sampler: UniformDraw,
+            verifier,
+            scorer: Count,
+            schedule: NoSchedule,
+            termination,
+        };
+        let mut best = Incumbent::new(vec![false; n]);
+        let mut ws = Workspace::new(vec![false; n]);
+        let (draws, reason) = run(
+            problem,
+            &mut parts,
+            &mut best,
+            &mut ws,
+            &mut StdRng::seed_from_u64(3),
+        );
+        (draws, reason, parts.termination)
+    }
+
+    /// 100 observations, 40 of them at 0.0 and 60 isolated.
+    fn forty_percent_inliers() -> Values {
+        let mut values = vec![0.0; 40];
+        values.extend((1..=60).map(|i| 10.0 * i as f64));
+        Values::new(values)
+    }
+
+    #[test]
+    fn corrected_cap_runs_longer_than_the_standard_cap() {
+        let cap = || AdaptiveCap::new(10_000, 100, 1, 0.99);
+        let (standard, reason, _) =
+            run_with_termination(&mut forty_percent_inliers(), HistoryOnly::new(), cap());
+        assert_eq!(reason, TerminationReason::ConfidenceReached);
+        let (corrected, reason, _) = run_with_termination(
+            &mut forty_percent_inliers(),
+            HistoryOnly::new(),
+            cap().with_sprt_correction(0.01f64.ln()),
+        );
+        assert_eq!(reason, TerminationReason::ConfidenceReached);
+        assert!(
+            standard < corrected && corrected < 10_000,
+            "standard {standard}, corrected {corrected}"
+        );
+    }
+
+    #[test]
+    fn observe_sprt_is_not_called_without_a_history() {
+        let mut problem = forty_percent_inliers();
+        let (draws, _, spy) =
+            run_with_termination(&mut problem, NoVerifier, Spy { max: 9, calls: 0 });
+        assert_eq!((draws, spy.calls), (9, 0));
+        let (draws, _, spy) =
+            run_with_termination(&mut problem, HistoryOnly::new(), Spy { max: 9, calls: 0 });
+        assert_eq!((draws, spy.calls), (9, 9));
+    }
+
+    #[test]
+    fn full_support_still_stops_at_once_with_correction() {
+        let mut problem = Values::new(vec![0.0; 20]);
+        let cap = AdaptiveCap::new(10_000, 20, 1, 0.99).with_sprt_correction(0.01f64.ln());
+        let (draws, reason, _) = run_with_termination(&mut problem, HistoryOnly::new(), cap);
+        assert_eq!((draws, reason), (1, TerminationReason::FullSupport));
+    }
+
+    /// Records `cx.fit_seconds`; `TIMED` sets `TIMES_FIT`.
+    #[derive(Default)]
+    struct RecordFit<const TIMED: bool>(Vec<f64>);
+
+    impl<const TIMED: bool, R> Verifier<Values, R> for RecordFit<TIMED> {
+        const TIMES_FIT: bool = TIMED;
+
+        fn verify(
+            &mut self,
+            _: &Values,
+            _: &f64,
+            cx: &VerifyContext,
+            _: &mut Workspace,
+            _: &mut R,
+        ) -> bool {
+            self.0.push(cx.fit_seconds);
+            true
+        }
+    }
+
+    #[test]
+    fn fit_seconds_is_zero_unless_timed() {
+        let spinning = || {
+            let mut p = Values::new(vec![0.0, 1.0, 2.0]);
+            p.spin = true;
+            p
+        };
+        let run_recording = |timed: bool| {
+            let n = 3;
+            macro_rules! go {
+                ($t:literal) => {{
+                    let mut parts = Components {
+                        sampler: UniformDraw,
+                        verifier: RecordFit::<$t>::default(),
+                        scorer: Count,
+                        schedule: NoSchedule,
+                        termination: Budget {
+                            max: 5,
+                            ..Default::default()
+                        },
+                    };
+                    let mut best = Incumbent::new(vec![false; n]);
+                    let mut ws = Workspace::new(vec![false; n]);
+                    run(
+                        &mut spinning(),
+                        &mut parts,
+                        &mut best,
+                        &mut ws,
+                        &mut StdRng::seed_from_u64(3),
+                    );
+                    parts.verifier.0
+                }};
+            }
+            if timed {
+                go!(true)
+            } else {
+                go!(false)
+            }
+        };
+        let untimed = run_recording(false);
+        assert_eq!(untimed.len(), 5);
+        assert!(untimed.iter().all(|&s| s == 0.0));
+        let timed = run_recording(true);
+        assert!(timed.iter().all(|&s| s >= 0.0));
+        assert!(timed.iter().any(|&s| s > 0.0));
     }
 }

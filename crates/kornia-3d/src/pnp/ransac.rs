@@ -14,8 +14,8 @@ use crate::ransac::engine::lo::{
 };
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, NoVerifier,
-    PointResidual, Problem, Schedule, Score, Scorer, SprtVerifier, StageContext, Termination,
-    TerminationReason, Ties, Workspace,
+    PointResidual, Problem, Schedule, Score, Scorer, SprtHistory, SprtVerifier, StageContext,
+    Termination, TerminationReason, Ties, Workspace,
 };
 use crate::ransac::sprt::SPRTConfig;
 use crate::ransac::{is_valid_confidence, sample_distinct_indices};
@@ -877,6 +877,11 @@ impl Termination for PnpTermination {
         if !self.filtered {
             self.cap.on_new_best(support, draws);
         }
+    }
+
+    #[inline]
+    fn observe_sprt(&mut self, history: &SprtHistory, draws: usize) {
+        self.cap.observe_sprt(history, draws);
     }
 
     #[inline]

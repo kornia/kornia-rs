@@ -5,6 +5,8 @@
 //! ([`adaptive_max_iters`]) in `f64`, with an optional stagnation limit (used
 //! only by [`crate::pose::TwoViewEstimator`]'s model-selection homography arm).
 
+use super::draft::draft_flags;
+use super::sprt_design::{corrected_stop, SprtHistory};
 use super::Termination;
 use crate::ransac::is_valid_confidence;
 
@@ -102,6 +104,14 @@ pub(crate) struct AdaptiveCap {
     last_improvement: usize,
     full_support: bool,
     confidence_tightened: bool,
+    /// `ln` of the allowed miss probability when the SPRT correction is on.
+    sprt_log_eta0: Option<f64>,
+    /// Support of the last new best (valid support when filtered).
+    last_support: usize,
+    /// Draw at which the corrected rule is met; 0 while unused.
+    sprt_stop: usize,
+    /// History version and support `sprt_stop` was last computed for.
+    seen: Option<(u64, usize)>,
 }
 
 impl AdaptiveCap {
@@ -112,6 +122,13 @@ impl AdaptiveCap {
         sample_size: usize,
         confidence: f64,
     ) -> Self {
+        // `fixed_draws` runs the whole budget: an invalid confidence never
+        // tightens the cap, stops at full support or applies the correction.
+        let confidence = if draft_flags().fixed_draws {
+            f64::NAN
+        } else {
+            confidence
+        };
         Self {
             max_draws,
             cap: max_draws,
@@ -123,7 +140,20 @@ impl AdaptiveCap {
             last_improvement: 0,
             full_support: false,
             confidence_tightened: false,
+            sprt_log_eta0: None,
+            last_support: 0,
+            sprt_stop: 0,
+            seen: None,
         }
+    }
+
+    /// Keep drawing until the SPRT-corrected rule is met as well, with
+    /// `eta0_log` the log of the allowed miss probability. Only a cap already
+    /// tightened by confidence is corrected.
+    #[allow(dead_code)] // Wired into the presets in Task 5.
+    pub(crate) fn with_sprt_correction(mut self, eta0_log: f64) -> Self {
+        self.sprt_log_eta0 = Some(eta0_log);
+        self
     }
 
     /// Also stop after `limit` consecutive draws without a new best.
@@ -156,6 +186,7 @@ impl AdaptiveCap {
         draws: usize,
     ) {
         self.last_improvement = draws;
+        self.last_support = valid_support;
         if !is_valid_confidence(self.confidence) {
             return;
         }
@@ -184,7 +215,12 @@ impl AdaptiveCap {
 impl Termination for AdaptiveCap {
     #[inline]
     fn done(&self, draws: usize) -> bool {
-        draws >= self.cap
+        let limit = if self.full_support {
+            self.cap
+        } else {
+            self.cap.max(self.sprt_stop).min(self.max_draws)
+        };
+        draws >= limit
             || self
                 .stagnation
                 .is_some_and(|limit| draws.saturating_sub(self.last_improvement) >= limit)
@@ -193,6 +229,7 @@ impl Termination for AdaptiveCap {
     #[inline]
     fn on_new_best(&mut self, support: usize, draws: usize) {
         self.last_improvement = draws;
+        self.last_support = support;
         if !is_valid_confidence(self.confidence) {
             return;
         }
@@ -216,6 +253,29 @@ impl Termination for AdaptiveCap {
             self.cap = tightened;
             self.confidence_tightened = true;
         }
+    }
+
+    fn observe_sprt(&mut self, history: &SprtHistory, _draws: usize) {
+        let Some(log_eta0) = self.sprt_log_eta0 else {
+            return;
+        };
+        if !self.confidence_tightened || self.last_support < self.min_support {
+            self.sprt_stop = 0;
+            return;
+        }
+        let key = (history.version(), self.last_support);
+        if self.seen == Some(key) {
+            return;
+        }
+        self.seen = Some(key);
+        self.sprt_stop =
+            match log_all_inlier_prob(self.last_support, self.population, self.sample_size) {
+                Some(log_p_good) => {
+                    let epsilon = self.last_support as f64 / self.population as f64;
+                    corrected_stop(history, log_p_good, epsilon, log_eta0).unwrap_or(0)
+                }
+                None => 0,
+            };
     }
 
     #[inline]
