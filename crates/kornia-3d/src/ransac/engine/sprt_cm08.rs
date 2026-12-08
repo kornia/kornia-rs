@@ -243,6 +243,7 @@ mod tests {
     fn cx(draws: usize, best_support: usize) -> VerifyContext {
         VerifyContext {
             draws,
+            fitted_draws: draws,
             best_support,
             incumbent_support: best_support,
             fit_seconds: 0.0,

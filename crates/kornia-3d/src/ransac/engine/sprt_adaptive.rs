@@ -201,8 +201,14 @@ impl<const TIMED: bool> AdaptiveSprtVerifier<TIMED> {
         let delta = lambda / n_f;
         let bound = random_support_bound(lambda, delta, self.params.floor_z);
         let epsilon = bound.max(cx.incumbent_support as f64) / n_f;
-        // The current draw has not completed.
-        self.stats.m_s = models as f64 / cx.draws.saturating_sub(1).max(1) as f64;
+        // Verified models per fitted sample; the current draw has not
+        // completed. Draws `check_sample` rejected never reach a fit.
+        let completed = cx.fitted_draws.saturating_sub(1);
+        if completed > 0 {
+            self.stats.m_s = models as f64 / completed as f64;
+        } else {
+            self.stats.m_s = self.costs.m_s;
+        }
         if let Some(t_m) = TIMED.then(|| self.measured_t_m()).flatten() {
             self.stats.t_m = t_m;
         }
@@ -383,6 +389,7 @@ mod tests {
     fn cx(draws: usize, best_support: usize, incumbent_support: usize) -> VerifyContext {
         VerifyContext {
             draws,
+            fitted_draws: draws,
             best_support,
             incumbent_support,
             fit_seconds: 0.0,
@@ -462,6 +469,28 @@ mod tests {
         assert_eq!(stats.m_s, 1.0);
         assert!(stats.warmup_done);
         assert_eq!(stats.lambda_hat, 10.0);
+    }
+
+    #[test]
+    fn m_s_counts_fitted_draws_only() {
+        let n = 1000;
+        let problem = fixed(n, 10);
+        let mut v = new_verifier(COSTS, n);
+        let mut ws = workspace(n);
+        let mut rng = StdRng::seed_from_u64(0);
+        // Only every 4th draw passes `check_sample`: one candidate per fitted
+        // draw, so m_S is 1 even though models / draws is 1/4.
+        let at = |fitted: usize| VerifyContext {
+            fitted_draws: fitted,
+            ..cx(4 * fitted, 0, 0)
+        };
+        for fitted in 1..=21 {
+            assert!(verify(&mut v, &problem, &at(fitted), &mut ws, &mut rng));
+        }
+        let all = fixed(n, n);
+        assert!(verify(&mut v, &all, &at(22), &mut ws, &mut rng));
+        assert!(v.stats().warmup_done);
+        assert_eq!(v.stats().m_s, 1.0);
     }
 
     #[test]

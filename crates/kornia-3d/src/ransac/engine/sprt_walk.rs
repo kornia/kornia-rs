@@ -9,15 +9,17 @@ const RESHUFFLE_PERIOD: usize = 16;
 /// Per-problem cost model of the SPRT design (see the module's callers).
 ///
 /// `t_m` is the minimal-fit time per sample in units of one point of the
-/// walk, `m_s` the mean number of candidates per sample, and `walk_ratio` the
+/// walk, `m_s` the mean number of verified models per fitted sample (a draw
+/// `check_sample` rejects is not fitted), and `walk_ratio` the
 /// walk's time per point over the batch scorer's.
 ///
 /// The constants are calibrated on this machine (x86-64, AVX2), median of 3
 /// runs of `sprt_cost_calibration`, on 2026-12-08. The walk's per-point cost
 /// includes the scalar residual's CPU-feature dispatch, which the batch SIMD
-/// scorer amortizes, so `walk_ratio` is well above VSAC's 1.05. `m_s` comes
-/// from synthetic data (N = 1000, 40 % inliers); a check against real data
-/// is pending.
+/// scorer amortizes, so `walk_ratio` is well above VSAC's 1.05. `t_m` and
+/// `walk_ratio` come from synthetic data (N = 1000, 40 % inliers); the F7 and
+/// AP3P `m_s` come from the real-data smoke stage (St Peter's and EPOS tune
+/// splits, 2026-12-08), where the synthetic scenes were off.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SprtCosts {
     /// Fit time per sample, in point verifications.

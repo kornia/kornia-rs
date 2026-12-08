@@ -231,6 +231,7 @@ mod tests {
         ws.residuals = vec![0.0; n];
         let cx = VerifyContext {
             draws: 1,
+            fitted_draws: 1,
             best_support: 0,
             incumbent_support: 0,
             fit_seconds: 0.0,

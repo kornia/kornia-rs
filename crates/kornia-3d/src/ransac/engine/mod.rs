@@ -173,6 +173,9 @@ impl<S: crate::ransac::Sampler, R> MinimalSampler<R> for OwnRngSampler<'_, S> {
 pub(crate) struct VerifyContext {
     /// Draws made so far, including the current one.
     pub draws: usize,
+    /// Draws so far that passed `check_sample` and were fitted, including the
+    /// current one.
+    pub fitted_draws: usize,
     /// Support of the incumbent, or of the best raw candidate when the
     /// schedule tracks raw bests apart ([`Schedule::TRACKS_RAW_BEST`]).
     pub best_support: usize,
@@ -691,6 +694,7 @@ where
     }
     let mut sample = vec![0usize; problem.sample_size()];
     let mut draws = 0usize;
+    let mut fitted_draws = 0usize;
     // The best raw score so far, kept apart from the incumbent's only when
     // the schedule asks for it (`TRACKS_RAW_BEST`).
     let mut raw_best = Score {
@@ -705,6 +709,7 @@ where
         if !problem.check_sample(&sample) {
             continue;
         }
+        fitted_draws += 1;
         let fit_start = V::TIMES_FIT.then(std::time::Instant::now);
         problem.fit_minimal(&sample);
         let fit_seconds = fit_start.map_or(0.0, |t| t.elapsed().as_secs_f64());
@@ -717,6 +722,7 @@ where
             ws.residuals_complete = false;
             let cx = VerifyContext {
                 draws,
+                fitted_draws,
                 best_support: if Sch::TRACKS_RAW_BEST {
                     raw_best.support
                 } else {
