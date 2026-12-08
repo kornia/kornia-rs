@@ -26,11 +26,11 @@
 //! quartic misses: on 300,000 random triples of EPOS queries, 585,585 of its
 //! poses reproject their three points within 1 px and 2 do not, against
 //! 568,569 and 3,859 for AP3P. On those triples a call inside RANSAC takes
-//! about 210 ns against AP3P's 232 ns (Apple Silicon, no output allocation),
-//! partly because RANSAC candidates skip the Rodrigues vector. The paper's
-//! larger gap (2.3× on this machine in the authors' C++ benchmark) is
-//! measured against OpenCV's AP3P code, which is slower than the Rust port
-//! of it.
+//! about 210 ns against AP3P's 232 ns (Apple Silicon, no output allocation)
+//! because RANSAC candidates skip the Rodrigues vector, which is about 35 ns
+//! of AP3P's call; the two solvers themselves take about the same time. The
+//! paper's 2.3× (on this machine, in the authors' C++ benchmark) is measured
+//! against OpenCV's AP3P code, which is slower than the Rust port of it.
 //!
 //! # Departures from the reference
 //!
@@ -195,7 +195,7 @@ pub fn solve_p3p_multi(
 /// Clear `out` and fill it with the poses of [`solve_p3p_multi`], leaving
 /// their `rvec` zero: RANSAC scores the candidates by `rotation` and
 /// `translation` and sets `rvec` on the pose it returns. The rotation
-/// vector costs about a fifth of a call. Unlike [`solve_p3p_multi`] it does
+/// vector costs about a sixth of a call. Unlike [`solve_p3p_multi`] it does
 /// not check that the coordinates are finite (RANSAC filters them first);
 /// non-finite world points still return [`PnPError::InvalidInput`].
 ///

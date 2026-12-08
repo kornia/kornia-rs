@@ -29,7 +29,7 @@ pub enum PnPSolverMethod {
     AP3P = 1,
     /// Perspective-3-Point of Ding et al., CVPR 2023 (requires N >= 3): the
     /// poses of `AP3P` on well-posed samples, plus the roots its quartic
-    /// misses on real ones, in less time.
+    /// misses on real ones.
     P3P = 2,
 }
 
@@ -191,7 +191,7 @@ fn pack_pnp_result<'py>(
 ///     method: `PnPSolverMethod` to use (`P3P`, `AP3P` or `EPnP`). Default is
 ///         `P3P` (Ding et al., CVPR 2023): on the EPOS and PoseBench records
 ///         of the #1463 RANSAC frontier it matches `AP3P`'s pose mAA in up to
-///         2.5 % less time, and it also finds the minimal poses `AP3P`'s
+///         1.7 % less time, and it also finds the minimal poses `AP3P`'s
 ///         quartic misses. Both are 2–9× faster than `EPnP` on EPOS LM-O,
 ///         T-LESS and YCB-V within ±0.01 pose mAA (`EPnP` is 0.009 more
 ///         accurate on LM-O). `P3P` and `AP3P` need at least 3
@@ -311,7 +311,7 @@ pub fn solve_pnp_ransac_py<'py>(
 ///     method: `PnPSolverMethod` to use (`P3P`, `AP3P` or `EPnP`). Default is
 ///         `P3P` (Ding et al., CVPR 2023): on the EPOS and PoseBench records
 ///         of the #1463 RANSAC frontier it matches `AP3P`'s pose mAA in up to
-///         2.5 % less time, and it also finds the minimal poses `AP3P`'s
+///         1.7 % less time, and it also finds the minimal poses `AP3P`'s
 ///         quartic misses. Both are 2–9× faster than `EPnP` on EPOS LM-O,
 ///         T-LESS and YCB-V within ±0.01 pose mAA (`EPnP` is 0.009 more
 ///         accurate on LM-O). `P3P` and `AP3P` need at least 3

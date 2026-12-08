@@ -153,7 +153,7 @@ pub enum PnPMethod {
     AP3PDefault,
     /// Perspective-3-Point solver of Ding et al. (CVPR 2023): AP3P's poses on
     /// well-posed samples, plus the roots AP3P's quartic misses on real ones,
-    /// from a cubic instead of a quartic, in less time. It has no parameters.
+    /// from a cubic instead of a quartic. It has no parameters.
     P3P,
 }
 
