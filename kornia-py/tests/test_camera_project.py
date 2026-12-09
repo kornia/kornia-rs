@@ -86,8 +86,6 @@ def test_camera_methods_reject_wrong_array_rank_and_dtype():
             cam.project_parallel(np.ones((1, 3), dtype=np.float32))
         with np.testing.assert_raises(ValueError):
             cam.project_parallel(np.ones((1, 4), dtype=np.float64))
-        with np.testing.assert_raises(ValueError):
-            cam.project_parallel(np.ones((1, 6), dtype=np.float64)[:, ::2])
         with np.testing.assert_raises(TypeError):
             cam.unproject(np.ones((1, 2, 1), dtype=np.float64))
 
@@ -124,6 +122,51 @@ def test_project_parallel_matches_sequential_for_all_camera_classes():
             cam.project_parallel(points), cam.project(points), rtol=0.0, atol=0.0, equal_nan=True
         )
         assert cam.project_parallel(np.empty((0, 3), dtype=np.float64)).shape == (0, 2)
+
+
+def test_camera_methods_accept_aligned_strided_arrays():
+    pinhole = K.k3d.PinholeCamera(fx=500.0, fy=510.0, cx=320.0, cy=240.0)
+    cameras = (
+        pinhole,
+        K.k3d.FisheyeCamera(fx=500.0, fy=510.0, cx=320.0, cy=240.0),
+        K.k3d.Camera.pinhole(fx=500.0, fy=510.0, cx=320.0, cy=240.0),
+        K.k3d.Camera.fisheye(fx=500.0, fy=510.0, cx=320.0, cy=240.0),
+    )
+    points_backing = np.array(
+        [
+            [0.2, -0.1, 2.0, 99.0],
+            [-0.3, 0.25, 1.5, 99.0],
+        ],
+        dtype=np.float64,
+    )
+    points_strided = points_backing[:, :3]
+    points_contiguous = np.ascontiguousarray(points_strided)
+    pixels_backing = np.array(
+        [
+            [320.0, 240.0, 99.0],
+            [410.0, 200.0, 99.0],
+        ],
+        dtype=np.float64,
+    )
+    pixels_strided = pixels_backing[:, :2]
+    pixels_contiguous = np.ascontiguousarray(pixels_strided)
+
+    assert not points_strided.flags.c_contiguous
+    assert not pixels_strided.flags.c_contiguous
+    for cam in cameras:
+        np.testing.assert_allclose(cam.project(points_strided), cam.project(points_contiguous))
+        np.testing.assert_allclose(
+            cam.project_parallel(points_strided), cam.project(points_contiguous)
+        )
+        strided_pixels, strided_jacobians = cam.project_with_jacobian(points_strided)
+        contiguous_pixels, contiguous_jacobians = cam.project_with_jacobian(points_contiguous)
+        np.testing.assert_allclose(strided_pixels, contiguous_pixels)
+        np.testing.assert_allclose(strided_jacobians, contiguous_jacobians)
+        np.testing.assert_allclose(cam.unproject(pixels_strided), cam.unproject(pixels_contiguous))
+
+    np.testing.assert_allclose(
+        pinhole.undistort(pixels_strided), pinhole.undistort(pixels_contiguous)
+    )
 
 
 def test_pinhole_project_with_jacobian_shape_and_dtype():

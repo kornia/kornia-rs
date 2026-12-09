@@ -1,9 +1,9 @@
 //! Python bindings for camera projection APIs in `kornia_3d::camera`.
 
-use crate::pyutils::{c_slice, rows_to_numpy, value_err};
+use crate::pyutils::{read_rows, rows_to_numpy, value_err};
 use kornia_3d::camera::{Camera as RuntimeCamera, CameraModel, FisheyeCamera, PinholeCamera};
 use kornia_algebra::{Vec2F64, Vec3F64};
-use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
@@ -41,39 +41,28 @@ fn validate_camera_parameters(
     Ok(())
 }
 
-fn copy_validated_points_cam(points_cam: &Bound<'_, PyArray2<f64>>) -> PyResult<Vec<f64>> {
-    let shape = points_cam.shape();
-    if shape[1] != 3 {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "expected (N, 3) float64 points, got shape {:?}",
-            shape
-        )));
-    }
-    Ok(c_slice(points_cam, "points_cam")?.to_vec())
-}
-
-fn project_point<C: CameraModel>(camera: &C, point: &[f64]) -> [f64; 2] {
-    let point_cam = Vec3F64::new(point[0], point[1], point[2]);
+fn project_point<C: CameraModel>(camera: &C, point_cam: &[f64; 3]) -> [f64; 2] {
+    let point_cam = Vec3F64::new(point_cam[0], point_cam[1], point_cam[2]);
     match camera.project(&point_cam) {
         Some(pixel) => [pixel.x, pixel.y],
         None => [f64::NAN; 2],
     }
 }
 
-fn project_batch_sequential<C: CameraModel>(camera: &C, points_cam: &[f64]) -> Vec<f64> {
+fn project_batch_sequential<C: CameraModel>(camera: &C, points_cam: &[[f64; 3]]) -> Vec<f64> {
     points_cam
-        .chunks_exact(3)
-        .flat_map(|point| project_point(camera, point))
+        .iter()
+        .flat_map(|point_cam| project_point(camera, point_cam))
         .collect()
 }
 
-fn project_batch_parallel<C: CameraModel + Sync>(camera: &C, points_cam: &[f64]) -> Vec<f64> {
-    let num_points = points_cam.len() / 3;
+fn project_batch_parallel<C: CameraModel + Sync>(camera: &C, points_cam: &[[f64; 3]]) -> Vec<f64> {
+    let num_points = points_cam.len();
     let mut pixels = vec![f64::NAN; num_points * 2];
     points_cam
-        .par_chunks_exact(3)
+        .par_iter()
         .zip_eq(pixels.par_chunks_exact_mut(2))
-        .for_each(|(point, pixel)| pixel.copy_from_slice(&project_point(camera, point)));
+        .for_each(|(point_cam, pixel)| pixel.copy_from_slice(&project_point(camera, point_cam)));
     pixels
 }
 
@@ -82,7 +71,7 @@ fn project_rows<'py, C: CameraModel + Sync>(
     py: Python<'py>,
     points_cam: Bound<'py, PyArray2<f64>>,
 ) -> PyResult<PyPixels<'py>> {
-    let points_cam = copy_validated_points_cam(&points_cam)?;
+    let points_cam = read_rows::<3>(&points_cam, "points_cam")?;
     let out = py.detach(move || project_batch_sequential(camera, &points_cam));
     rows_to_numpy(py, out, 2)
 }
@@ -92,7 +81,7 @@ fn project_rows_parallel<'py, C: CameraModel + Sync>(
     py: Python<'py>,
     points_cam: Bound<'py, PyArray2<f64>>,
 ) -> PyResult<PyPixels<'py>> {
-    let points_cam = copy_validated_points_cam(&points_cam)?;
+    let points_cam = read_rows::<3>(&points_cam, "points_cam")?;
     let out = py.detach(move || project_batch_parallel(camera, &points_cam));
     rows_to_numpy(py, out, 2)
 }
@@ -102,19 +91,12 @@ fn unproject_rows<'py, C: CameraModel + Sync>(
     py: Python<'py>,
     pixels: Bound<'py, PyArray2<f64>>,
 ) -> PyResult<PyBearings<'py>> {
-    let shape = pixels.shape();
-    if shape[1] != 2 {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "expected (N, 2) float64 pixels, got shape {:?}",
-            shape
-        )));
-    }
-    let num_pixels = shape[0];
-    let pixels = c_slice(&pixels, "pixels")?.to_vec();
+    let pixels = read_rows::<2>(&pixels, "pixels")?;
+    let num_pixels = pixels.len();
     let out = py.detach(move || {
         let mut out = Vec::with_capacity(num_pixels * 3);
-        for pixel in pixels.chunks_exact(2) {
-            let pixel = Vec2F64::new(pixel[0], pixel[1]);
+        for [col, row] in pixels {
+            let pixel = Vec2F64::new(col, row);
             if let Some(bearing) = camera.unproject(&pixel) {
                 out.push(bearing.x);
                 out.push(bearing.y);
@@ -135,19 +117,12 @@ fn project_with_jacobian_rows<'py, C: CameraModel + Sync>(
     py: Python<'py>,
     points_cam: Bound<'py, PyArray2<f64>>,
 ) -> PyProjectWithJacobianResult<'py> {
-    let shape = points_cam.shape();
-    if shape[1] != 3 {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "expected (N, 3) float64 points, got shape {:?}",
-            shape
-        )));
-    }
-    let num_points = shape[0];
-    let points = c_slice(&points_cam, "points_cam")?.to_vec();
+    let points = read_rows::<3>(&points_cam, "points_cam")?;
+    let num_points = points.len();
     let (pixels, jacobians) = py.detach(move || {
         let mut pixels = Vec::with_capacity(num_points * 2);
         let mut jacobians = Vec::with_capacity(num_points * 6);
-        for point in points.chunks_exact(3) {
+        for point in points {
             let p_cam = Vec3F64::new(point[0], point[1], point[2]);
             if let Some((pixel, rows)) = camera.project_with_jacobian(&p_cam) {
                 pixels.push(pixel.x);
@@ -230,7 +205,8 @@ impl PyPinholeCamera {
     ///
     /// Raises:
     ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 3 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn project<'py>(
         &self,
         py: Python<'py>,
@@ -253,7 +229,8 @@ impl PyPinholeCamera {
     ///
     /// Raises:
     ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 3 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn project_parallel<'py>(
         &self,
         py: Python<'py>,
@@ -275,7 +252,8 @@ impl PyPinholeCamera {
     ///
     /// Raises:
     ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 3 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn project_with_jacobian<'py>(
         &self,
         py: Python<'py>,
@@ -295,7 +273,8 @@ impl PyPinholeCamera {
     ///
     /// Raises:
     ///     TypeError: if `pixels` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 2 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 2 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn unproject<'py>(
         &self,
         py: Python<'py>,
@@ -315,25 +294,19 @@ impl PyPinholeCamera {
     ///
     /// Raises:
     ///     TypeError: if `pixels` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 2 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 2 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn undistort<'py>(
         &self,
         py: Python<'py>,
         pixels: Bound<'py, PyArray2<f64>>,
     ) -> PyResult<PyPixels<'py>> {
-        let shape = pixels.shape();
-        if shape[1] != 2 {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "expected (N, 2) float64 pixels, got shape {:?}",
-                shape
-            )));
-        }
-        let num_pixels = shape[0];
-        let pixels = c_slice(&pixels, "pixels")?.to_vec();
+        let pixels = read_rows::<2>(&pixels, "pixels")?;
+        let num_pixels = pixels.len();
         let out = py.detach(move || {
             let mut out = Vec::with_capacity(num_pixels * 2);
-            for pixel in pixels.chunks_exact(2) {
-                if let Some(undistorted) = self.inner.undistort(pixel[0], pixel[1]) {
+            for [col, row] in pixels {
+                if let Some(undistorted) = self.inner.undistort(col, row) {
                     out.push(undistorted.x);
                     out.push(undistorted.y);
                 } else {
@@ -419,7 +392,8 @@ impl PyFisheyeCamera {
     ///
     /// Raises:
     ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 3 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn project<'py>(
         &self,
         py: Python<'py>,
@@ -442,7 +416,8 @@ impl PyFisheyeCamera {
     ///
     /// Raises:
     ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 3 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn project_parallel<'py>(
         &self,
         py: Python<'py>,
@@ -464,7 +439,8 @@ impl PyFisheyeCamera {
     ///
     /// Raises:
     ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 3 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn project_with_jacobian<'py>(
         &self,
         py: Python<'py>,
@@ -484,7 +460,8 @@ impl PyFisheyeCamera {
     ///
     /// Raises:
     ///     TypeError: if `pixels` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 2 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 2 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn unproject<'py>(
         &self,
         py: Python<'py>,
@@ -604,7 +581,8 @@ impl PyCamera {
     ///
     /// Raises:
     ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 3 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn project<'py>(
         &self,
         py: Python<'py>,
@@ -627,7 +605,8 @@ impl PyCamera {
     ///
     /// Raises:
     ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 3 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn project_parallel<'py>(
         &self,
         py: Python<'py>,
@@ -649,7 +628,8 @@ impl PyCamera {
     ///
     /// Raises:
     ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 3 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 3 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn project_with_jacobian<'py>(
         &self,
         py: Python<'py>,
@@ -669,7 +649,8 @@ impl PyCamera {
     ///
     /// Raises:
     ///     TypeError: if `pixels` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 2 or it is not C-contiguous/aligned.
+    ///     ValueError: if its second dimension is not 2 or its data is misaligned.
+    ///     Aligned strided arrays are accepted.
     fn unproject<'py>(
         &self,
         py: Python<'py>,
