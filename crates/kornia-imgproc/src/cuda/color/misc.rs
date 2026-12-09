@@ -119,6 +119,7 @@ enum SepiaU8Kernel {
     Nvrtc,
 }
 
+/// Launch the selected sepia backend. Tests can force NVRTC to check fallback parity.
 fn launch_sepia_from_rgb_u8_with(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,

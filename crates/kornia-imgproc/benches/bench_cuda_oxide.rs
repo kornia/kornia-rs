@@ -76,10 +76,12 @@ const fn gray(size: (usize, usize)) -> Case {
     }
 }
 
+/// Prepare the CPU sepia operation used to check the benchmark's GPU output.
 fn sepia_cpu(size: ImageSize, input: Vec<u8>) -> Box<dyn CpuRun> {
     cpu_op::<3, 3>(size, input, sepia_from_rgb_u8)
 }
 
+/// Launch sepia on the benchmark's preallocated RGB8 buffers.
 fn sepia_gpu(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
@@ -89,6 +91,7 @@ fn sepia_gpu(
     launch_sepia_from_rgb_u8(stream, src, dst, size.width * size.height)
 }
 
+/// Define a sepia benchmark case with three bytes read and three written per pixel.
 const fn sepia(size: (usize, usize)) -> Case {
     Case {
         op: "sepia_from_rgb_u8",

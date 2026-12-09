@@ -59,6 +59,7 @@ adapter!(rgba_from_rgb_f32_cuda, f32, 3 => 4, swizzle::launch_rgba_from_rgb_f32)
 adapter!(bgra_from_rgb_u8_cuda, u8, 3 => 4, swizzle::launch_bgra_from_rgb_u8);
 adapter!(bgra_from_rgb_f32_cuda, f32, 3 => 4, swizzle::launch_bgra_from_rgb_f32);
 
+/// Apply sepia to a checked CUDA image pair, accepting empty images without a launch.
 pub(crate) fn sepia_from_rgb_u8_cuda(
     src: &Image<u8, 3>,
     dst: &mut Image<u8, 3>,

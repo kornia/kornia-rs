@@ -58,9 +58,10 @@ pub unsafe fn gray_from_rgb_u8(src: *const u8, dst: *mut u8, npixels: u32) {
     }
 }
 
+/// Apply the CPU sepia coefficients to one RGB8 pixel with Q8 round-half-up
+/// arithmetic. Each returned channel is saturated to 255.
 #[inline(always)]
 fn sepia_q8(r: u32, g: u32, b: u32) -> (u32, u32, u32) {
-    // Coefficients and round-half-up bias match color/sepia.rs::Q and sepia_u8_scalar.
     (
         ((101 * r + 197 * g + 48 * b + 128) >> 8).min(255),
         ((89 * r + 176 * g + 43 * b + 128) >> 8).min(255),
