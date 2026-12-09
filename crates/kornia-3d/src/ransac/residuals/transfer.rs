@@ -90,7 +90,9 @@ pub(crate) fn score_inclusive_bounded(
 ) -> Option<(usize, f64)> {
     let n = pts.len().min(mask.len());
     let cutoff = inclusive_cutoff(thresh_sq);
-    if !has_count_kernel() {
+    // The count-only kernels (`neon_count`, `avx2_count`) run wherever the
+    // SIMD kernels do.
+    if !super::has_simd_kernels() {
         // Counting with the full kernel would score every winner twice.
         return super::score_bounded(n, best_count, best_sum, |start, end, count, sum| {
             score_range(
@@ -121,19 +123,6 @@ pub(crate) fn score_inclusive_bounded(
             (count, sum)
         },
     )
-}
-
-/// Whether this CPU runs a count-only kernel (`neon_count` or `avx2_count`),
-/// the condition for [`score_inclusive_bounded`]'s two passes.
-#[inline]
-fn has_count_kernel() -> bool {
-    #[cfg(target_arch = "aarch64")]
-    let has = true;
-    #[cfg(target_arch = "x86_64")]
-    let has = super::x86_simd();
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let has = false;
-    has
 }
 
 /// [`score_range`]'s inlier count of `pts`, without the residual sum or the

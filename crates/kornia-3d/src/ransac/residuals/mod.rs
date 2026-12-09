@@ -125,6 +125,20 @@ pub(crate) fn x86_simd() -> bool {
     use_avx2_fma(f.has_avx2, f.has_fma)
 }
 
+/// Whether this CPU runs the SIMD kernels: this module's and the PnP
+/// reprojection scorer's. Always on aarch64 (NEON), on x86_64 when the CPU has
+/// AVX2 and FMA, never elsewhere.
+#[inline]
+pub(crate) fn has_simd_kernels() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    let has = true;
+    #[cfg(target_arch = "x86_64")]
+    let has = x86_simd();
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let has = false;
+    has
+}
+
 /// Correspondences as four coordinate slices of one common length.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Soa<'a> {
@@ -438,7 +452,8 @@ mod tests {
                 let at = format!("{at}, incumbent ({best_count}, {best_sum})");
                 assert_eq!(got.map(bits), want.map(bits), "{at}");
                 // After `None` the mask is unspecified (the two-pass scorer
-                // leaves it untouched; the reference marks scored chunks).
+                // leaves it untouched when the count falls short; the reference marks
+                // scored chunks).
                 if got.is_some() {
                     assert_eq!(mask, expect, "{at}");
                 }
