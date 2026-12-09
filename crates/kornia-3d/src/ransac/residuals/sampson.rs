@@ -221,7 +221,8 @@ pub(crate) fn support_upper_bound(
 
 /// Inclusive scoring of every correspondence of `pts` against `cutoff`
 /// (already passed through `inclusive_cutoff`), accumulating into
-/// `count`/`sum` in index order (`mask.len() == pts.len()`).
+/// `count`/`sum` in index order (`mask.len() == pts.len()`), without a
+/// branch per correspondence.
 #[inline]
 fn score_range(
     f: &Coeffs,
@@ -241,6 +242,42 @@ fn score_range(
     let start = if super::x86_simd() {
         // SAFETY: AVX2 and FMA were checked at runtime; same bounds as above.
         unsafe { avx2_score(f, &pts.raw(), n, cutoff, mask, count, sum) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let start = 0usize;
+    for (i, m) in mask.iter_mut().enumerate().take(n).skip(start) {
+        let (x1, x2) = pts.pair(i);
+        let r = sampson(f, x1, x2);
+        let keep = r <= cutoff;
+        *m = keep;
+        *count += usize::from(keep);
+        *sum += super::kept_residual(r, keep);
+    }
+}
+
+/// [`score_range`] with the per-lane branches it had before its epilogues
+/// became branch-free: the reference its outputs must equal bit for bit.
+#[cfg(test)]
+pub(super) fn score_range_reference(
+    f: &Coeffs,
+    pts: Soa<'_>,
+    cutoff: f64,
+    mask: &mut [bool],
+    count: &mut usize,
+    sum: &mut f64,
+) {
+    let n = pts.len().min(mask.len());
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64; `raw` describes `n` live
+    // correspondences, `mask` holds at least `n` entries, and the kernel
+    // touches only complete lane groups below `n`.
+    let start = unsafe { neon_score_reference(f, &pts.raw(), n, cutoff, mask, count, sum) };
+    #[cfg(target_arch = "x86_64")]
+    let start = if super::x86_simd() {
+        // SAFETY: AVX2 and FMA were checked at runtime; same bounds as above.
+        unsafe { avx2_score_reference(f, &pts.raw(), n, cutoff, mask, count, sum) }
     } else {
         0
     };
@@ -304,14 +341,47 @@ fn neon_guarded(
     vbslq_f64(ok, q, e_sq)
 }
 
-/// Inclusive scoring of the leading complete lane groups; returns where the
-/// scalar tail starts.
+/// Inclusive scoring of the leading complete lane groups, without a branch
+/// per lane; returns where the scalar tail starts.
 ///
 /// # Safety
 /// `p` describes at least `n` live correspondences and `mask.len() >= n`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn neon_score(
+    f: &Coeffs,
+    p: &super::Raw,
+    n: usize,
+    cutoff: f64,
+    mask: &mut [bool],
+    count: &mut usize,
+    sum: &mut f64,
+) -> usize {
+    use std::arch::aarch64::*;
+    let fv = super::neon::broadcast(f);
+    let cut = vdupq_n_f64(cutoff);
+    let end = n - n % super::neon::LANES;
+    let mut i = 0;
+    while i < end {
+        // SAFETY: `i + 2 <= end <= n` correspondences.
+        let (e_sq, d) = unsafe { neon_terms(&fv, super::neon::load(p, i)) };
+        let r = neon_guarded(e_sq, d);
+        // Ordered, as `r <= cutoff`: false for NaN.
+        let keep = vcleq_f64(r, cut);
+        let flags = super::neon::epilogue(r, keep, count, sum);
+        mask[i..i + super::neon::LANES].copy_from_slice(&flags);
+        i += super::neon::LANES;
+    }
+    end
+}
+
+/// [`neon_score`] with per-lane branches, for [`score_range_reference`].
+///
+/// # Safety
+/// `p` describes at least `n` live correspondences and `mask.len() >= n`.
+#[cfg(all(test, target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn neon_score_reference(
     f: &Coeffs,
     p: &super::Raw,
     n: usize,
@@ -438,6 +508,39 @@ fn avx2_guarded(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn avx2_score(
+    f: &Coeffs,
+    p: &super::Raw,
+    n: usize,
+    cutoff: f64,
+    mask: &mut [bool],
+    count: &mut usize,
+    sum: &mut f64,
+) -> usize {
+    use std::arch::x86_64::*;
+    let fv = super::avx2::broadcast(f);
+    let cut = _mm256_set1_pd(cutoff);
+    let end = n - n % super::avx2::LANES;
+    let mut i = 0;
+    while i < end {
+        // SAFETY: `i + 4 <= end <= n` correspondences.
+        let (e_sq, d) = unsafe { avx2_terms(&fv, super::avx2::load(p, i)) };
+        let r = avx2_guarded(e_sq, d);
+        // Ordered, as `r <= cutoff`: false for NaN.
+        let keep = _mm256_cmp_pd::<_CMP_LE_OQ>(r, cut);
+        let flags = super::avx2::epilogue(r, keep, count, sum);
+        mask[i..i + super::avx2::LANES].copy_from_slice(&flags);
+        i += super::avx2::LANES;
+    }
+    end
+}
+
+/// [`avx2_score`] with per-lane branches, for [`score_range_reference`].
+///
+/// # Safety
+/// AVX2 and FMA are available; otherwise as [`neon_score`].
+#[cfg(all(test, target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx2_score_reference(
     f: &Coeffs,
     p: &super::Raw,
     n: usize,
@@ -834,6 +937,36 @@ pub(crate) mod tests {
                 assert!(support_upper_bound(&f, pts, 4.0, exact - 1).is_some());
             }
         }
+    }
+
+    /// The branch-free epilogues return what the branchy ones they replaced
+    /// returned, bit for bit: on the scene F and 29 perturbations of it, from
+    /// near-exact to far off, with non-finite residuals among the first
+    /// correspondences and in the SIMD lanes.
+    #[test]
+    fn epilogues_match_reference() {
+        let (f0, mut m) = scene(403, 14);
+        m[2].x2.x = f64::NAN;
+        m[5].x1.y = f64::INFINITY;
+        m[200].x2.y = f64::NEG_INFINITY;
+        let mut rng = Lcg(15);
+        let candidates: Vec<Coeffs> = (0..30)
+            .map(|k| {
+                let amplitude = 1e-4 * 2f64.powf(f64::from(k) / 3.0);
+                f0.map(|v| v * (1.0 + amplitude * (2.0 * rng.next() - 1.0)))
+            })
+            .collect();
+        crate::ransac::residuals::tests::assert_epilogues_match_reference(
+            "Sampson",
+            (
+                score_inclusive,
+                score_inclusive_bounded,
+                score_range_reference,
+            ),
+            &candidates,
+            1.0,
+            &soa_of(&m),
+        );
     }
 
     #[test]
