@@ -77,9 +77,9 @@ pub(crate) fn score_inclusive(
 /// sum `best_sum`.
 ///
 /// A `Some` result equals [`score_inclusive`]'s, mask included. After `None`,
-/// mask entries are unspecified. Except on x86_64, candidates are first only
+/// mask entries are unspecified. On aarch64, candidates are first only
 /// counted (see `score_two_pass`), so a losing one skips the serial residual
-/// sum.
+/// sum and the mask writes.
 pub(crate) fn score_inclusive_bounded(
     h: &Coeffs,
     pts: Soa<'_>,
@@ -90,9 +90,9 @@ pub(crate) fn score_inclusive_bounded(
 ) -> Option<(usize, f64)> {
     let n = pts.len().min(mask.len());
     let cutoff = inclusive_cutoff(thresh_sq);
-    // x86_64 keeps the one-pass scorer: it has no count-only AVX2 kernel yet,
-    // and counting with the full one would score every winner twice.
-    #[cfg(target_arch = "x86_64")]
+    // Only aarch64 has a count-only kernel (`neon_count`). Elsewhere, counting
+    // with the full kernel would score every winner twice.
+    #[cfg(not(target_arch = "aarch64"))]
     return super::score_bounded(n, best_count, best_sum, |start, end, count, sum| {
         score_range(
             h,
@@ -103,46 +103,51 @@ pub(crate) fn score_inclusive_bounded(
             sum,
         );
     });
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
     super::score_two_pass(
         n,
         best_count,
         best_sum,
-        mask,
-        |start, end, m, count| count_range(h, pts.slice(start, end), cutoff, m, count),
-        |m| {
+        |start, end, count| count_range(h, pts.slice(start, end), cutoff, count),
+        || {
             let (mut count, mut sum) = (0, 0.0);
-            score_range(h, pts.slice(0, n), cutoff, m, &mut count, &mut sum);
+            score_range(
+                h,
+                pts.slice(0, n),
+                cutoff,
+                &mut mask[..n],
+                &mut count,
+                &mut sum,
+            );
             (count, sum)
         },
     )
 }
 
-/// [`score_range`]'s mask and count, without the residual sum.
-#[cfg(any(test, not(target_arch = "x86_64")))]
+/// [`score_range`]'s inlier count of `pts`, without the residual sum or the
+/// mask.
+#[cfg(any(test, target_arch = "aarch64"))]
 #[inline]
-fn count_range(h: &Coeffs, pts: Soa<'_>, cutoff: f64, mask: &mut [bool], count: &mut usize) {
-    let n = pts.len().min(mask.len());
+fn count_range(h: &Coeffs, pts: Soa<'_>, cutoff: f64, count: &mut usize) {
+    let n = pts.len();
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is baseline on aarch64; `raw` describes `n` live
-    // correspondences, `mask` holds at least `n` entries, and the kernel
-    // touches only complete lane groups below `n`.
-    let start = unsafe { neon_count(h, &pts.raw(), n, cutoff, mask, count) };
+    // correspondences, and the kernel touches only complete lane groups
+    // below `n`.
+    let start = unsafe { neon_count(h, &pts.raw(), n, cutoff, count) };
     #[cfg(not(target_arch = "aarch64"))]
     let start = 0;
-    for (i, m) in mask.iter_mut().enumerate().take(n).skip(start) {
+    for i in start..n {
         let (x1, x2) = pts.pair(i);
-        let keep = transfer(h, x1, x2) <= cutoff;
-        *m = keep;
-        *count += usize::from(keep);
+        *count += usize::from(transfer(h, x1, x2) <= cutoff);
     }
 }
 
-/// [`neon_score`] without the residual sum: returns where the scalar tail
-/// starts.
+/// [`neon_score`]'s inlier count, without the residual sum or the mask:
+/// returns where the scalar tail starts.
 ///
 /// # Safety
-/// `p` describes at least `n` live correspondences and `mask.len() >= n`.
+/// `p` describes at least `n` live correspondences.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn neon_count(
@@ -150,24 +155,23 @@ unsafe fn neon_count(
     p: &super::Raw,
     n: usize,
     cutoff: f64,
-    mask: &mut [bool],
     count: &mut usize,
 ) -> usize {
     use std::arch::aarch64::*;
     let hv = super::neon::broadcast(h);
     let cut = vdupq_n_f64(cutoff);
     let end = n - n % super::neon::LANES;
-    let mut acc = vdupq_n_u64(0);
+    // A true comparison is all ones, i.e. -1 as an integer.
+    let mut inliers = vdupq_n_u64(0);
     let mut i = 0;
     while i < end {
         // SAFETY: `i + 2 <= end <= n` correspondences.
         let r = neon_transfer::<false>(&hv, unsafe { super::neon::load(p, i) });
         // Ordered, as `r <= cutoff`: false for NaN.
-        let flags = super::neon::count_epilogue(vcleq_f64(r, cut), &mut acc);
-        mask[i..i + super::neon::LANES].copy_from_slice(&flags);
+        inliers = vsubq_u64(inliers, vcleq_f64(r, cut));
         i += super::neon::LANES;
     }
-    *count += vaddvq_u64(acc) as usize;
+    *count += vaddvq_u64(inliers) as usize;
     end
 }
 
@@ -702,7 +706,9 @@ mod tests {
             score_inclusive_bounded(&eye, pts, 1.0, &mut mask, 100, 0.0),
             None
         );
-        assert!(!mask[0]);
+        // The one-pass scorer marks its first chunk; the two-pass one writes
+        // nothing before a candidate reaches the incumbent's count. Neither
+        // touches the tail.
         assert!(mask[130]);
     }
 
@@ -852,9 +858,10 @@ mod tests {
     }
 
     /// The two-pass driver returns what the one-pass scorer returns, with the
-    /// same mask on `Some`, against incumbents below, at and above each
-    /// candidate's score; on every target, so x86_64 checks the scalar
-    /// `count_range` its bounded scorer does not use yet.
+    /// same mask on `Some` and an untouched one when the count falls short,
+    /// against incumbents below, at and above each candidate's score. Runs on
+    /// every target, so targets other than aarch64 check the scalar
+    /// `count_range` their bounded scorer does not use yet.
     #[test]
     fn two_pass_matches_one_pass() {
         let mut m = scene(203, 9);
@@ -897,11 +904,10 @@ mod tests {
                         n,
                         best_count,
                         best_sum,
-                        &mut two,
-                        |s, e, m, k| count_range(&c, pts.slice(s, e), cutoff, m, k),
-                        |m| {
+                        |s, e, k| count_range(&c, pts.slice(s, e), cutoff, k),
+                        || {
                             let (mut k, mut r) = (0, 0.0);
-                            score_range(&c, pts, cutoff, m, &mut k, &mut r);
+                            score_range(&c, pts, cutoff, &mut two, &mut k, &mut r);
                             (k, r)
                         },
                     );
@@ -910,6 +916,8 @@ mod tests {
                     if got.is_some() {
                         assert_eq!(two, one, "{at}");
                         assert_eq!(two, full, "{at}");
+                    } else if count < best_count {
+                        assert!(two.iter().all(|&m| !m), "{at}: mask written after None");
                     }
                 }
             }

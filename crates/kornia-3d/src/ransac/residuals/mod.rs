@@ -18,6 +18,21 @@ use kornia_algebra::{Mat3F64, Vec2F64};
 /// Row-major entries of a 3×3 model matrix.
 pub(crate) type Coeffs = [f64; 9];
 
+/// Correspondences per chunk of the bounded scorers, a multiple of every
+/// SIMD lane width.
+const SCORE_CHUNK: usize = 64;
+
+/// End of the bounded scorers' next chunk from `start`, with `count` inliers
+/// so far: even an all-outlier prefix cannot lose before `n - best_count`, so
+/// the first chunk runs that far. Needs `count + n >= best_count`.
+#[inline]
+fn chunk_end(count: usize, n: usize, best_count: usize, start: usize) -> usize {
+    (count + n - best_count)
+        .next_multiple_of(SCORE_CHUNK)
+        .max(start + SCORE_CHUNK)
+        .min(n)
+}
+
 /// Score in input order, stopping once even perfect remaining matches cannot
 /// win. On equal support, only a strictly smaller residual sum wins. Chunk
 /// boundaries must preserve the SIMD lane grouping of an exhaustive pass.
@@ -28,7 +43,6 @@ fn score_bounded(
     best_sum: f64,
     mut score_range: impl FnMut(usize, usize, &mut usize, &mut f64),
 ) -> Option<(usize, f64)> {
-    const CHUNK: usize = 64;
     let (mut count, mut sum, mut start) = (0, 0.0, 0);
     loop {
         let possible = count + (n - start);
@@ -38,55 +52,47 @@ fn score_bounded(
         if start == n {
             return Some((count, sum));
         }
-        // Even an all-outlier prefix cannot lose before n - best_count.
-        let end = (count + n - best_count)
-            .next_multiple_of(CHUNK)
-            .max(start + CHUNK)
-            .min(n);
+        let end = chunk_end(count, n, best_count, start);
         score_range(start, end, &mut count, &mut sum);
         start = end;
     }
 }
 
 /// [`score_bounded`] in two passes, for scorers whose residual sum is a
-/// serial chain of dependent adds. `count_range` marks and counts inliers
-/// without summing residuals, in the same chunks, stopping once even perfect
-/// remaining matches cannot reach `best_count`. Only a candidate that reaches
-/// it pays for `score_full` (count, mask and residual sum in index order),
-/// which scores all `n` correspondences again; most candidates lose on count
-/// and never need their sum.
+/// serial chain of dependent adds. `count_range` counts inliers without
+/// summing residuals or writing the mask, in the same chunks, stopping once
+/// even perfect remaining matches cannot reach `best_count`. Only a candidate
+/// that reaches it pays for `score_full` (count, mask and residual sum in
+/// index order over all `n` correspondences); most candidates lose on count
+/// and never need their sum or mask.
 ///
 /// Returns what [`score_bounded`] returns: inlier residuals are non-negative,
 /// so a partial sum never exceeds the full one, and a tie that
 /// [`score_bounded`] prunes part-way also fails the final comparison. After
-/// `None`, mask entries are unspecified.
-#[cfg(any(test, not(target_arch = "x86_64")))]
+/// `None`, the mask is untouched if the candidate fell short of `best_count`
+/// and holds its inliers if it tied and lost on the sum.
+#[cfg(any(test, target_arch = "aarch64"))]
 #[inline]
 fn score_two_pass(
     n: usize,
     best_count: usize,
     best_sum: f64,
-    mask: &mut [bool],
-    mut count_range: impl FnMut(usize, usize, &mut [bool], &mut usize),
-    score_full: impl FnOnce(&mut [bool]) -> (usize, f64),
+    mut count_range: impl FnMut(usize, usize, &mut usize),
+    score_full: impl FnOnce() -> (usize, f64),
 ) -> Option<(usize, f64)> {
-    const CHUNK: usize = 64;
     let (mut count, mut start) = (0, 0);
     while start < n {
         if count + (n - start) < best_count {
             return None;
         }
-        let end = (count + n - best_count)
-            .next_multiple_of(CHUNK)
-            .max(start + CHUNK)
-            .min(n);
-        count_range(start, end, &mut mask[start..end], &mut count);
+        let end = chunk_end(count, n, best_count, start);
+        count_range(start, end, &mut count);
         start = end;
     }
     if count < best_count {
         return None;
     }
-    let (count, sum) = score_full(&mut mask[..n]);
+    let (count, sum) = score_full();
     (count > best_count || sum < best_sum).then_some((count, sum))
 }
 
@@ -230,19 +236,6 @@ mod neon {
     #[target_feature(enable = "neon")]
     pub(super) fn broadcast(c: &super::Coeffs) -> [float64x2_t; 9] {
         c.map(|v| vdupq_n_f64(v))
-    }
-
-    /// Count-only epilogue for two lanes: subtracts the all-ones inlier
-    /// flags `keep` from `acc` (so `acc` counts inliers per lane) and returns
-    /// the mask entries.
-    #[inline]
-    #[target_feature(enable = "neon")]
-    pub(super) fn count_epilogue(keep: uint64x2_t, acc: &mut uint64x2_t) -> [bool; LANES] {
-        *acc = vsubq_u64(*acc, keep);
-        [
-            vgetq_lane_u64::<0>(keep) != 0,
-            vgetq_lane_u64::<1>(keep) != 0,
-        ]
     }
 
     /// The scorers' epilogue for two lanes, without a branch: returns the
@@ -446,7 +439,7 @@ mod tests {
                 let at = format!("{at}, incumbent ({best_count}, {best_sum})");
                 assert_eq!(got.map(bits), want.map(bits), "{at}");
                 // After `None` the mask is unspecified (the two-pass scorer
-                // marks chunks the reference skips).
+                // leaves it untouched; the reference marks scored chunks).
                 if got.is_some() {
                     assert_eq!(mask, expect, "{at}");
                 }
