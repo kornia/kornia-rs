@@ -189,6 +189,28 @@ mod neon {
     pub(super) fn broadcast(c: &super::Coeffs) -> [float64x2_t; 9] {
         c.map(|v| vdupq_n_f64(v))
     }
+
+    /// The scorers' epilogue for two lanes, without a branch: returns the
+    /// inlier flags `keep` (all ones for an inlier) of residuals `r`, adds
+    /// the inliers to `count` and their residuals to `sum` in lane order,
+    /// `+0.0` for the others (see [`super::kept_residual`]).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) fn epilogue(
+        r: float64x2_t,
+        keep: uint64x2_t,
+        count: &mut usize,
+        sum: &mut f64,
+    ) -> [bool; LANES] {
+        let kept = vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(r), keep));
+        *count += vaddvq_u64(vshrq_n_u64::<63>(keep)) as usize;
+        *sum += vgetq_lane_f64::<0>(kept);
+        *sum += vgetq_lane_f64::<1>(kept);
+        [
+            vgetq_lane_u64::<0>(keep) != 0,
+            vgetq_lane_u64::<1>(keep) != 0,
+        ]
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -226,6 +248,47 @@ mod avx2 {
         c.map(|v| _mm256_set1_pd(v))
     }
 
+    /// The inlier flags and inlier count of each four-lane `movemask`. The
+    /// AVX2+FMA feature set the kernels are compiled for does not include
+    /// POPCNT.
+    const LANE_FLAGS: [([bool; LANES], u8); 16] = {
+        let mut table = [([false; LANES], 0u8); 16];
+        let mut bits = 0;
+        while bits < 16 {
+            let mut lane = 0;
+            while lane < LANES {
+                table[bits].0[lane] = (bits >> lane) & 1 == 1;
+                lane += 1;
+            }
+            table[bits].1 = (bits as u32).count_ones() as u8;
+            bits += 1;
+        }
+        table
+    };
+
+    /// The scorers' epilogue for four lanes, without a branch: returns the
+    /// inlier flags `keep` (all ones for an inlier) of residuals `r`, adds
+    /// the inliers to `count` and their residuals to `sum` in lane order,
+    /// `+0.0` for the others (see [`super::kept_residual`]).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn epilogue(
+        r: __m256d,
+        keep: __m256d,
+        count: &mut usize,
+        sum: &mut f64,
+    ) -> [bool; LANES] {
+        let (flags, inliers) = LANE_FLAGS[(_mm256_movemask_pd(keep) & 0xf) as usize];
+        *count += usize::from(inliers);
+        let mut kept = [0.0f64; LANES];
+        // SAFETY: `kept` holds four lanes; `storeu` needs no alignment.
+        unsafe { _mm256_storeu_pd(kept.as_mut_ptr(), _mm256_and_pd(r, keep)) };
+        for r in kept {
+            *sum += r;
+        }
+        flags
+    }
+
     /// Sum of four 64-bit lane counters.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
@@ -233,6 +296,18 @@ mod avx2 {
         let pair = _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
         (_mm_cvtsi128_si64(pair) + _mm_extract_epi64::<1>(pair)) as usize
     }
+}
+
+/// `r` where `keep`, `+0.0` otherwise, without a branch: the scorers add it
+/// to their residual sum. Under round-to-nearest a sum is `-0.0` only when
+/// both addends are, so a sum that starts at `+0.0` is never `-0.0`, whatever
+/// the signs of the residuals. Inlier residuals are finite and non-negative,
+/// so the sum is never NaN either (at worst it overflows to `+∞`), and adding
+/// `+0.0` to it for an outlier leaves its bits unchanged: the sum equals one
+/// that adds only the inliers, in the same order.
+#[inline(always)]
+fn kept_residual(r: f64, keep: bool) -> f64 {
+    f64::from_bits(r.to_bits() & u64::from(keep).wrapping_neg())
 }
 
 /// Inclusive inlier test with the "non-finite is never an inlier" rule:
@@ -251,6 +326,108 @@ fn inclusive_cutoff(thresh: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A residual's `score_range`: scores `pts` against a cutoff already
+    /// passed through [`inclusive_cutoff`].
+    pub(super) type ScoreRange = fn(&Coeffs, Soa<'_>, f64, &mut [bool], &mut usize, &mut f64);
+    /// A residual's `score_inclusive`.
+    pub(super) type FullScore = fn(&Coeffs, Soa<'_>, f64, &mut [bool]) -> (usize, f64);
+    /// A residual's `score_inclusive_bounded`.
+    pub(super) type BoundedScore =
+        fn(&Coeffs, Soa<'_>, f64, &mut [bool], usize, f64) -> Option<(usize, f64)>;
+
+    /// Checks a residual's exhaustive and bounded scorers against
+    /// `reference`, the branchy `score_range` they had before: the same
+    /// mask, count and residual-sum bits, and, against incumbents below, at
+    /// and above that score, the same `None` or `Some` with the same sum bits
+    /// and the same mask from the same patterned start (so the same chunks
+    /// were scored).
+    ///
+    /// Runs on the first `n` correspondences of `cols` for `n` in `1..=8`,
+    /// where the scalar tail's residuals make up most of the sum, so its
+    /// summation order shows in the sum's bits, and for the last four
+    /// lengths, so the tail takes every length below the lane width. Every
+    /// candidate is checked at `preset` and at fixed thresholds (zero,
+    /// infinite and NaN included); the first one also at each
+    /// correspondence's own residual and the float below it, as a SIMD lane
+    /// and as the scalar tail compute it (every correspondence at the full
+    /// length, the last four of each shorter prefix).
+    pub(super) fn assert_epilogues_match_reference(
+        name: &str,
+        (full, bounded, reference): (FullScore, BoundedScore, ScoreRange),
+        candidates: &[Coeffs],
+        preset: f64,
+        cols: &[Vec<f64>; 4],
+    ) {
+        let [x1_x, x1_y, x2_x, x2_y] = cols;
+        let all = Soa::new(x1_x, x1_y, x2_x, x2_y);
+        let len = all.len();
+        let bits = |(count, sum): (usize, f64)| (count, sum.to_bits());
+        let check = |c: &Coeffs, pts: Soa<'_>, thresh_sq: f64| {
+            let n = pts.len();
+            let at = format!("{name}, n = {n}, threshold {thresh_sq}, model {c:?}");
+            let cutoff = inclusive_cutoff(thresh_sq);
+            let (mut mask, mut expect) = (vec![false; n], vec![true; n]);
+            let got = full(c, pts, thresh_sq, &mut mask);
+            let (mut count, mut sum) = (0, 0.0);
+            reference(c, pts, cutoff, &mut expect, &mut count, &mut sum);
+            assert_eq!(bits(got), bits((count, sum)), "{at}");
+            assert_eq!(mask, expect, "{at}");
+            for (best_count, best_sum) in [
+                (0, f64::INFINITY),
+                (count.saturating_sub(1), sum),
+                (count, sum),
+                (count, sum.next_up()),
+                (count + 1, 0.0),
+                (n / 2, f64::MAX),
+            ] {
+                mask = (0..n).map(|i| i % 3 == 0).collect();
+                expect.clone_from(&mask);
+                let got = bounded(c, pts, thresh_sq, &mut mask, best_count, best_sum);
+                let want = score_bounded(n, best_count, best_sum, |start, end, count, sum| {
+                    let range = &mut expect[start..end];
+                    reference(c, pts.slice(start, end), cutoff, range, count, sum);
+                });
+                let at = format!("{at}, incumbent ({best_count}, {best_sum})");
+                assert_eq!(got.map(bits), want.map(bits), "{at}");
+                assert_eq!(mask, expect, "{at}");
+            }
+        };
+        // Correspondence `i`'s residual under `c`, alone (the scalar tail)
+        // and in lane 0 of a group padded with NaN, which is never an
+        // inlier; `None` when it is not finite.
+        let own_residuals = |c: &Coeffs, i: usize| {
+            let alone = |n: usize| {
+                let pad = |v: &Vec<f64>| {
+                    let mut lane = vec![f64::NAN; n];
+                    lane[0] = v[i];
+                    lane
+                };
+                let [a, b, c2, d] = [pad(x1_x), pad(x1_y), pad(x2_x), pad(x2_y)];
+                let (mut count, mut sum) = (0, 0.0);
+                let pts = Soa::new(&a, &b, &c2, &d);
+                reference(c, pts, f64::MAX, &mut vec![false; n], &mut count, &mut sum);
+                (count == 1).then_some(sum)
+            };
+            [alone(1), alone(4)].into_iter().flatten()
+        };
+        let fixed = [0.0, 0.25, 9.0, 1e4, f64::INFINITY, f64::NAN];
+        for n in (1..=8).chain(len - 3..=len) {
+            let pts = all.slice(0, n);
+            for c in candidates {
+                for t in std::iter::once(preset).chain(fixed) {
+                    check(c, pts, t);
+                }
+            }
+            let swept = if n == len { 0 } else { n.saturating_sub(4) };
+            for i in swept..n {
+                for r in own_residuals(&candidates[0], i) {
+                    check(&candidates[0], pts, r);
+                    check(&candidates[0], pts, r.next_down());
+                }
+            }
+        }
+    }
 
     #[test]
     fn avx2_needs_fma() {
