@@ -71,7 +71,6 @@ fn score_bounded(
 /// [`score_bounded`] prunes part-way also fails the final comparison. After
 /// `None`, the mask is untouched if the candidate fell short of `best_count`
 /// and holds its inliers if it tied and lost on the sum.
-#[cfg(any(test, target_arch = "aarch64"))]
 #[inline]
 fn score_two_pass(
     n: usize,

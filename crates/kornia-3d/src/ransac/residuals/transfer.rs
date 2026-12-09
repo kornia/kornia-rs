@@ -77,9 +77,9 @@ pub(crate) fn score_inclusive(
 /// sum `best_sum`.
 ///
 /// A `Some` result equals [`score_inclusive`]'s, mask included. After `None`,
-/// mask entries are unspecified. On aarch64, candidates are first only
-/// counted (see `score_two_pass`), so a losing one skips the serial residual
-/// sum and the mask writes.
+/// mask entries are unspecified. Where a count-only kernel runs (NEON, or
+/// AVX2+FMA), candidates are first only counted (see `score_two_pass`), so a
+/// losing one skips the serial residual sum and the mask writes.
 pub(crate) fn score_inclusive_bounded(
     h: &Coeffs,
     pts: Soa<'_>,
@@ -90,20 +90,19 @@ pub(crate) fn score_inclusive_bounded(
 ) -> Option<(usize, f64)> {
     let n = pts.len().min(mask.len());
     let cutoff = inclusive_cutoff(thresh_sq);
-    // Only aarch64 has a count-only kernel (`neon_count`). Elsewhere, counting
-    // with the full kernel would score every winner twice.
-    #[cfg(not(target_arch = "aarch64"))]
-    return super::score_bounded(n, best_count, best_sum, |start, end, count, sum| {
-        score_range(
-            h,
-            pts.slice(start, end),
-            cutoff,
-            &mut mask[start..end],
-            count,
-            sum,
-        );
-    });
-    #[cfg(target_arch = "aarch64")]
+    if !has_count_kernel() {
+        // Counting with the full kernel would score every winner twice.
+        return super::score_bounded(n, best_count, best_sum, |start, end, count, sum| {
+            score_range(
+                h,
+                pts.slice(start, end),
+                cutoff,
+                &mut mask[start..end],
+                count,
+                sum,
+            );
+        });
+    }
     super::score_two_pass(
         n,
         best_count,
@@ -124,9 +123,21 @@ pub(crate) fn score_inclusive_bounded(
     )
 }
 
+/// Whether this CPU runs a count-only kernel (`neon_count` or `avx2_count`),
+/// the condition for [`score_inclusive_bounded`]'s two passes.
+#[inline]
+fn has_count_kernel() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    let has = true;
+    #[cfg(target_arch = "x86_64")]
+    let has = super::x86_simd();
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let has = false;
+    has
+}
+
 /// [`score_range`]'s inlier count of `pts`, without the residual sum or the
 /// mask.
-#[cfg(any(test, target_arch = "aarch64"))]
 #[inline]
 fn count_range(h: &Coeffs, pts: Soa<'_>, cutoff: f64, count: &mut usize) {
     let n = pts.len();
@@ -135,7 +146,14 @@ fn count_range(h: &Coeffs, pts: Soa<'_>, cutoff: f64, count: &mut usize) {
     // correspondences, and the kernel touches only complete lane groups
     // below `n`.
     let start = unsafe { neon_count(h, &pts.raw(), n, cutoff, count) };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let start = if super::x86_simd() {
+        // SAFETY: AVX2 and FMA were checked at runtime; same bounds as above.
+        unsafe { avx2_count(h, &pts.raw(), n, cutoff, count) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let start = 0;
     for i in start..n {
         let (x1, x2) = pts.pair(i);
@@ -540,6 +558,38 @@ unsafe fn avx2_score(
     end
 }
 
+/// AVX2 version of [`neon_count`].
+///
+/// # Safety
+/// AVX2 and FMA are available; otherwise as [`neon_count`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx2_count(
+    h: &Coeffs,
+    p: &super::Raw,
+    n: usize,
+    cutoff: f64,
+    count: &mut usize,
+) -> usize {
+    use std::arch::x86_64::*;
+    let hv = super::avx2::broadcast(h);
+    let cut = _mm256_set1_pd(cutoff);
+    let end = n - n % super::avx2::LANES;
+    // A true comparison is all ones, i.e. -1 as an integer.
+    let mut inliers = _mm256_setzero_si256();
+    let mut i = 0;
+    while i < end {
+        // SAFETY: `i + 4 <= end <= n` correspondences.
+        let r = avx2_transfer::<false>(&hv, unsafe { super::avx2::load(p, i) });
+        // Ordered, as `r <= cutoff`: false for NaN.
+        let keep = _mm256_cmp_pd::<_CMP_LE_OQ>(r, cut);
+        inliers = _mm256_sub_epi64(inliers, _mm256_castpd_si256(keep));
+        i += super::avx2::LANES;
+    }
+    *count += super::avx2::sum_epi64(inliers);
+    end
+}
+
 /// [`avx2_score`] with per-lane branches, for [`score_range_reference`].
 ///
 /// # Safety
@@ -860,8 +910,8 @@ mod tests {
     /// The two-pass driver returns what the one-pass scorer returns, with the
     /// same mask on `Some` and an untouched one when the count falls short,
     /// against incumbents below, at and above each candidate's score. Runs on
-    /// every target, so targets other than aarch64 check the scalar
-    /// `count_range` their bounded scorer does not use yet.
+    /// every target, through whichever `count_range` path it has (NEON,
+    /// AVX2+FMA or scalar).
     #[test]
     fn two_pass_matches_one_pass() {
         let mut m = scene(203, 9);
