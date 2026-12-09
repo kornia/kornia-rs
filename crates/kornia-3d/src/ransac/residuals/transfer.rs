@@ -128,6 +128,11 @@ pub(crate) fn score_inclusive_bounded(
 
 /// Largest share of the `n` matches, as `NUM / DEN`, an incumbent may hold for
 /// [`score_inclusive_bounded`] to count first.
+///
+/// Chosen on the 145 HPatchesSeq test pairs on an Apple M1 (#1725), the only
+/// data it was tuned on. With the no-incumbent rule, 3/5 measured about the
+/// same as 3/4, and 9/10 left more of the cost above 80 % inliers (1.026x of
+/// one pass against 1.003x).
 const COUNT_FIRST_MAX_SHARE: (usize, usize) = (3, 4);
 
 /// Whether [`score_inclusive_bounded`] counts a candidate's inliers before
@@ -1031,7 +1036,9 @@ mod tests {
             &candidates,
             4.0,
             &soa_of(&m),
-            crate::ransac::residuals::has_simd_kernels(),
+            |best_count, n| {
+                crate::ransac::residuals::has_simd_kernels() && counts_first(best_count, n)
+            },
         );
     }
 
