@@ -227,6 +227,14 @@ enum ColormapKernel {
     Nvrtc,
 }
 
+// Pixels per thread of the last colormap launch on this thread, so tests can
+// tell which kernel the public launcher ran.
+#[cfg(test)]
+thread_local! {
+    static LAST_LAUNCH: std::cell::Cell<Option<PxPerThread>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The kernel for `which` and the pixels each of its threads handles: under
 /// `Auto` the cuda-oxide one if it loads, else the NVRTC one (compiled once,
 /// cached). Errors only if NVRTC fails.
@@ -290,6 +298,8 @@ fn launch_apply_colormap_u8_with(
         .arg(&dst_ptr)
         .arg(&n)
         .launch_1d(threads)?;
+    #[cfg(test)]
+    LAST_LAUNCH.set(Some(px_per_thread));
     Ok(())
 }
 
@@ -351,6 +361,16 @@ mod tests {
         out
     }
 
+    /// Whether the last colormap launch on this thread ran the cuda-oxide
+    /// kernel (4 px/thread) or the NVRTC one (1 px/thread).
+    fn last_launch_was_oxide() -> bool {
+        match LAST_LAUNCH.get() {
+            Some(PxPerThread::Four) => true,
+            Some(PxPerThread::One) => false,
+            None => panic!("no colormap launch on this thread"),
+        }
+    }
+
     /// Every index 0..=255, then 37x23 `pattern_u8` bytes.
     fn every_index() -> Vec<u8> {
         (0..=255).chain(pattern_u8(37 * 23)).collect()
@@ -359,15 +379,19 @@ mod tests {
     /// Public launcher vs the CPU path, byte for byte: every index under
     /// four colormaps; `sizes()` with no write past `3 * npixels`; then image
     /// shapes (1xN, Nx1, odd, several blocks, HD) through device
-    /// `apply_colormap`.
+    /// `apply_colormap`. Where the cuda-oxide kernel loads, the public
+    /// launcher must have run it.
     #[test]
     fn apply_colormap_u8_bit_exact() {
+        let oxide_loads =
+            oxide::__private::kernel(&default_stream(), oxide::entry::APPLY_COLORMAP_U8).is_ok();
         let gray = every_index();
         for cm in COLORMAPS {
             let gpu = gpu_colormap(&gray, |s, src, dst, n| {
                 launch_apply_colormap_u8(s, src, dst, n, cm)
             });
             assert_eq!(gpu, cpu_colormap(&gray, cm), "GPU vs CPU ({cm:?})");
+            assert_eq!(last_launch_was_oxide(), oxide_loads, "kernel run ({cm:?})");
         }
         let cm = ColormapType::Turbo;
         for n in sizes() {
@@ -505,6 +529,10 @@ mod tests {
             src.leak();
             dst.leak();
             r.unwrap();
+            assert!(
+                !last_launch_was_oxide(),
+                "unaligned buffers must take NVRTC"
+            );
             let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
             stream.synchronize().unwrap();
             let (head, rest) = out.split_at(dst_off);
