@@ -37,6 +37,10 @@ struct LfpWorkspace {
 /// Per-thread scratch buffers for quad_segment_maxima (all internal allocations).
 #[derive(Default)]
 struct SegWorkspace {
+    #[cfg_attr(
+        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     soa: Vec<f64>,
     errors: Vec<f32>,
     smoothed_errors: Vec<f32>,
@@ -663,13 +667,7 @@ fn quad_segment_maxima_ws(
         return false;
     }
 
-    let pad = len + 1;
     // Resize scratch buffers — no malloc if capacity already sufficient.
-    seg.soa.resize(6 * pad, 0.0);
-    // Zero the 6 prefix-sum sentinels at index 0 of each sub-array.
-    for k in 0..6usize {
-        seg.soa[k * pad] = 0.0;
-    }
     seg.errors.resize(len, 0.0);
     seg.smoothed_errors.resize(len, 0.0);
     seg.maxima.resize(len, 0);
@@ -689,21 +687,15 @@ fn quad_segment_maxima_ws(
         );
     }
 
-    for k in 0..len {
-        let lk = &lfps[k];
-        seg.soa[k + 1] = lk.mx;
-        seg.soa[pad + k + 1] = lk.my;
-        seg.soa[2 * pad + k + 1] = lk.mxx;
-        seg.soa[3 * pad + k + 1] = lk.mxy;
-        seg.soa[4 * pad + k + 1] = lk.myy;
-        seg.soa[5 * pad + k + 1] = lk.w;
-    }
-
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let pad = len + 1;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let n_f64 = (2 * ws + 1) as f64;
 
     #[cfg(target_arch = "aarch64")]
     {
         use std::arch::aarch64::*;
+        pack_line_fit_soa(lfps, &mut seg.soa, pad);
         let p = seg.soa.as_ptr();
         let ep = seg.errors.as_mut_ptr();
         // SAFETY: NEON is mandatory on aarch64. `seg.soa` has `6 * pad` elements (`pad = len + 1`)
@@ -758,6 +750,7 @@ fn quad_segment_maxima_ws(
     #[cfg(target_arch = "x86_64")]
     {
         if crate::ops::has_avx2() {
+            pack_line_fit_soa(lfps, &mut seg.soa, pad);
             // SAFETY: AVX2 confirmed by runtime probe; `seg.soa` has `6 * pad` elements (`pad = len + 1`)
             // and `seg.errors` has `len` elements with `ws <= inner_end <= len - ws`.
             let mut i = unsafe {
@@ -917,6 +910,23 @@ fn quad_segment_maxima_ws(
         indices[i] = *b;
     });
     (best_error / gradient_infos.len() as f32) < config.max_line_fit_mse
+}
+
+/// Packs `LineFit` prefix sums into six contiguous `pad`-strided `f64` arrays with a zero sentinel at index 0.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn pack_line_fit_soa(lfps: &[LineFit], soa: &mut Vec<f64>, pad: usize) {
+    soa.resize(6 * pad, 0.0);
+    for k in 0..6usize {
+        soa[k * pad] = 0.0;
+    }
+    for (k, lk) in lfps.iter().enumerate() {
+        soa[k + 1] = lk.mx;
+        soa[pad + k + 1] = lk.my;
+        soa[2 * pad + k + 1] = lk.mxx;
+        soa[3 * pad + k + 1] = lk.mxy;
+        soa[4 * pad + k + 1] = lk.myy;
+        soa[5 * pad + k + 1] = lk.w;
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1571,6 +1581,8 @@ mod tests {
 
         let lfps = compute_line_fit_prefix_sums(&img, &gradient_infos);
         let mut seg = SegWorkspace::default();
+        // Prefill `seg.errors` with NaN so unwritten tail windows cannot pass via 0.0 initialization.
+        seg.errors.resize(gradient_infos.len(), f32::NAN);
         let mut indices = [0usize; 4];
         let found = quad_segment_maxima_ws(
             &gradient_infos,
