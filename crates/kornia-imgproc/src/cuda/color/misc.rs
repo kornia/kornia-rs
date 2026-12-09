@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cudarc::driver::{CudaSlice, CudaStream};
+use kornia_oxide_kernels as oxide;
 
 pub use crate::color::ColormapType;
 
@@ -82,15 +83,15 @@ extern "C" __global__ void sepia_from_rgb_f32(
 static SEPIA_U8: KernelCell = KernelCell::new();
 static SEPIA_F32: KernelCell = KernelCell::new();
 
-/// Launch sepia tone on RGB8 (Q8 fixed point, bit-exact vs CPU;
-/// word-vectorized 4 px/thread).
+/// Launch sepia tone on RGB8 using cuda-oxide with an NVRTC fallback.
+/// Both kernels use Q8 fixed point and process four pixels per thread.
 ///
 /// # Arguments
 ///
 /// * `stream` - Stream to launch on.
 /// * `src` - Interleaved RGB bytes, at least `3 * npixels` long.
 /// * `dst` - Interleaved sepia RGB output, at least `3 * npixels` long.
-/// * `npixels` - Pixel count; zero is a no-op.
+/// * `npixels` - Nonzero pixel count.
 ///
 /// # Returns
 ///
@@ -101,14 +102,40 @@ static SEPIA_F32: KernelCell = KernelCell::new();
 /// [`CudaColorError::TooManyPixels`] if `3 * npixels` exceeds `u32::MAX`,
 /// [`CudaColorError::SliceTooSmall`] if a buffer is short,
 /// [`CudaColorError::Misaligned`] if `src` or `dst` is not 4-byte aligned (an
-/// alias at an odd offset), or a compile or launch error.
+/// alias at an odd offset), or a compile or launch error. A zero pixel count
+/// returns [`CudaColorError::Cuda`].
 pub fn launch_sepia_from_rgb_u8(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
     dst: &mut CudaSlice<u8>,
     npixels: usize,
 ) -> Result<(), CudaColorError> {
-    let kernel = get_kernel(&SEPIA_U8, stream, SEPIA_U8_SRC, "sepia_from_rgb_u8")?;
+    launch_sepia_from_rgb_u8_with(stream, src, dst, npixels, SepiaU8Kernel::Auto)
+}
+
+enum SepiaU8Kernel {
+    Auto,
+    #[cfg(test)]
+    Nvrtc,
+}
+
+fn launch_sepia_from_rgb_u8_with(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    npixels: usize,
+    which: SepiaU8Kernel,
+) -> Result<(), CudaColorError> {
+    if npixels == 0 {
+        return Err(CudaColorError::Cuda("pixel count must be non-zero".into()));
+    }
+    let kernel = if matches!(which, SepiaU8Kernel::Auto)
+        && let Ok(kernel) = oxide::__private::kernel(stream, oxide::entry::SEPIA_FROM_RGB_U8)
+    {
+        kernel
+    } else {
+        get_kernel(&SEPIA_U8, stream, SEPIA_U8_SRC, "sepia_from_rgb_u8")?
+    };
     launch_map(kernel, stream, src, dst, npixels, 3, 3, PxPerThread::Four)
 }
 
@@ -234,20 +261,98 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sepia_u8_bit_exact_vs_cpu() {
-        let stream = default_stream();
-        let n = 640 * 480;
-        let rgb = pattern_u8(n * 3);
-        let mut cpu = vec![0u8; n * 3];
-        crate::color::sepia::sepia_u8_scalar(&rgb, &mut cpu, n);
+    fn check_sepia_u8(
+        stream: &Arc<CudaStream>,
+        launch: impl Fn(
+            &Arc<CudaStream>,
+            &CudaSlice<u8>,
+            &mut CudaSlice<u8>,
+            usize,
+        ) -> Result<(), CudaColorError>,
+    ) {
+        use kornia_image::{Image, ImageSize};
 
-        let d_src = stream.clone_htod(&rgb).unwrap();
-        let mut d_dst = stream.alloc_zeros::<u8>(n * 3).unwrap();
-        launch_sepia_from_rgb_u8(&stream, &d_src, &mut d_dst, n).unwrap();
+        const PAD: usize = 11;
+        const SENTINEL: u8 = 0xAB;
+        for (width, height) in [
+            (1, 1),
+            (1, 2),
+            (3, 1),
+            (4, 1),
+            (1, 5),
+            (6, 1),
+            (1, 7),
+            (8, 1),
+            (37, 23),
+            (1920, 1080),
+        ] {
+            let size = ImageSize { width, height };
+            let n = width * height;
+            let bytes = n * 3;
+            let mut rgb = pattern_u8(bytes);
+            // Include the saturation case even in the smallest images.
+            rgb[..3].fill(u8::MAX);
+            let src = Image::<u8, 3>::new(size, rgb).unwrap();
+            let mut cpu = Image::<u8, 3>::from_size_val(size, 0).unwrap();
+            crate::color::sepia_from_rgb_u8(&src, &mut cpu).unwrap();
+
+            let d_src = stream.clone_htod(src.as_slice()).unwrap();
+            let mut d_dst = stream.clone_htod(&vec![SENTINEL; bytes + PAD]).unwrap();
+            launch(stream, &d_src, &mut d_dst, n).unwrap();
+            let gpu: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
+            assert_eq!(&gpu[..bytes], cpu.as_slice(), "{width}x{height}");
+            assert_eq!(gpu[bytes..], [SENTINEL; PAD], "wrote past {n} pixels");
+        }
+    }
+
+    #[test]
+    fn sepia_from_rgb_u8_bit_exact() {
+        // Prove the PTX entry exists and loads so the auto path cannot silently
+        // pass by running only the fallback.
+        let stream = default_stream();
+        oxide::__private::kernel(&stream, oxide::entry::SEPIA_FROM_RGB_U8).unwrap();
+        check_sepia_u8(&stream, launch_sepia_from_rgb_u8);
+    }
+
+    #[test]
+    fn sepia_from_rgb_u8_nvrtc_fallback_bit_exact() {
+        check_sepia_u8(&default_stream(), |stream, src, dst, n| {
+            launch_sepia_from_rgb_u8_with(stream, src, dst, n, SepiaU8Kernel::Nvrtc)
+        });
+    }
+
+    #[test]
+    fn sepia_from_rgb_u8_degenerate_npixels() {
+        const SENTINEL: u8 = 0xAB;
+        let stream = default_stream();
+        let d_src = stream.clone_htod(&[7u8; 12]).unwrap();
+        let mut d_dst = stream.clone_htod(&[SENTINEL; 12]).unwrap();
+        assert!(matches!(
+            launch_sepia_from_rgb_u8(&stream, &d_src, &mut d_dst, 0),
+            Err(CudaColorError::Cuda(_))
+        ));
+        for n in [usize::MAX / 3 + 1, u32::MAX as usize / 3 + 1] {
+            assert!(matches!(
+                launch_sepia_from_rgb_u8(&stream, &d_src, &mut d_dst, n),
+                Err(CudaColorError::TooManyPixels { npixels }) if npixels == n
+            ));
+        }
         let gpu: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
-        stream.synchronize().unwrap();
-        assert_eq!(gpu, cpu);
+        assert_eq!(gpu, [SENTINEL; 12]);
+    }
+
+    #[test]
+    fn sepia_u8_empty_device_image_is_noop() {
+        use kornia_image::{Image, ImageSize};
+
+        let stream = default_stream();
+        let size = ImageSize {
+            width: 0,
+            height: 4,
+        };
+        let src = Image::<u8, 3>::zeros_cuda(size, &stream).unwrap();
+        let mut dst = Image::<u8, 3>::zeros_cuda(size, &stream).unwrap();
+        crate::color::sepia_from_rgb_u8(&src, &mut dst).unwrap();
     }
 
     /// Sepia u8 is word-vectorized like gray u8: an alias at an odd offset is
