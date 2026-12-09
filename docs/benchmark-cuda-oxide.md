@@ -6,6 +6,7 @@ One row per kernel (and arch), plus a short section. Method:
 | Kernel | Arch | Byte-exact vs CPU | GPU 4K (ms) | CPU 4K (ms) | vs main's NVRTC (4K) |
 |---|---|---|---:|---:|---:|
 | `gray_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.346 | 1.24-2.29 | 0.999 min, 0.998 median (clocks locked) |
+| `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes (Orin pending) | 0.191 | 1.45-1.52 | 0.92 (median of 16 run minima, clocks unlocked) |
 
 ## System
 
@@ -80,3 +81,64 @@ loads, one u32 store, byte tail. Replaces main's NVRTC kernel of the same name.
   2.19x slower at 4K (0.761 ms) and 2.1x at 1080p; 8 px/thread (three u64 or
   six u32 loads, all loads first) is 0.99x at 4K and 0.99-1.00x at 1080p,
   under the 10% bar. 4 px/thread already streams at ~96 GB/s.
+
+## `apply_colormap_u8`
+
+Gray8 -> RGB8 through the colormap's 256 LUT words (packed `0x00BBGGRR` on the
+host by `device_lut`), 4 px/thread: one u32 index load, four LUT words, three
+u32 stores, byte tail. Replaces main's NVRTC kernel of the same name (1
+px/thread, three byte stores), which stays, unchanged, as the fallback and for
+unaligned `src`/`dst` aliases.
+
+- **Parity:** `apply_colormap_u8_bit_exact` (indices 0..=255 under Jet,
+  Viridis, Turbo and Twilight; n = 1..8, 255, 256, 257, 1023, 640x480 and
+  1920x1080+3 with a sentinel past `3 * npixels`; images 1x1, 1x7, 7x1,
+  1x4099, 4099x1, 33x17, 255x3 and 1919x1081 through device
+  `apply_colormap`), `apply_colormap_u8_degenerate_npixels`,
+  `apply_colormap_u8_nvrtc_fallback_bit_exact` and
+  `apply_colormap_u8_misaligned_alias` (`src`/`dst` offsets (1, 0), (0, 1)
+  and (3, 2) through the public launcher, which sends them to the NVRTC
+  kernel; sentinels around `dst`).
+  Using pixel 2's LUT word for pixel 3 in the word path, or writing G into B
+  in the byte tail, fails `_bit_exact`; sending unaligned buffers to the oxide
+  kernel faults (`CUDA_ERROR_MISALIGNED_ADDRESS`).
+- **Codegen:** `ptxas -arch=<arch> -v` (CUDA 13.5) on `kernels.ptx`, entry
+  `apply_colormap_u8`, for sm_75, sm_87 and sm_89: 22 registers, 0 bytes stack
+  frame, 0 bytes spill stores and loads.
+- **System:** RTX 4050 Laptop GPU (sm_89, 6 GB, 30 W limit, on AC), driver
+  620.85.02, CUDA 13.5, clocks unlocked; CPU arm i7-13620H, AVX2, 1 thread.
+  No Orin here: its row is for a maintainer's run.
+- **vs main's NVRTC kernel** (`823a292`, before a test rename, vs main
+  `505e2df`; the `--base` half of `orin-test-bench.sh`: separate worktree and
+  target dir, same bench file, binaries alternated, 16 runs of 5 cycles).
+  Median of the 16 run minima, ms, with their range:
+
+  | | this kernel | main | ratio |
+  |---|---:|---:|---:|
+  | 3840x2160 | 0.1911 (0.1908-0.2179) | 0.2072 (0.2023-0.2430) | 0.92 |
+  | 1920x1080 | 0.0113 (0.0113-0.0134) | 0.0235 (0.0235-0.0256) | 0.48 |
+  | 320x240 | 0.0033 (0.0018-0.0035) | 0.0035 (0.0028-0.0042) | launch-bound |
+
+  At 4K the run minima of both arms fall into two groups: this kernel 0.191 ms
+  (9 runs) and 0.218 ms (7), main 0.202-0.210 ms (10) and 0.230-0.243 ms (6).
+  Within each group this kernel takes about 0.93x main's time; the ratio of
+  paired run minima ranges from 0.79 to 1.08. Clocks were not sampled (the
+  bench's MHz column reads 0-0), so the cause of the groups is not
+  established. The unchanged `gray_from_rgb_u8` rows of the same runs give
+  1.00 at all three sizes.
+- **vs NPP** `nppiLUTPalette_8u24u_C1R_Ctx` (NPP 13.2.0), with the palette set
+  to the public CPU `apply_colormap` output (Jet) for the 256x1 image
+  0..=255, and NPP's output checked byte for byte against it. A separate
+  binary (`nvcc -O2 -arch=sm_89`) times it with the same protocol, alternated
+  with this bench, 6 runs, alternating which binary goes first. Both time the
+  launches between CUDA events; this bench also times the CPU path between
+  GPU cases. Median of the run minima, ms, this kernel vs NPP: 4K 0.2178 vs
+  0.2161 (this kernel's 4K minima were in the slower group above in 5 of 6
+  runs), 1080p 0.0113 vs 0.0216, 320x240 0.0031 vs 0.0027 (launch-bound).
+- **vs OpenCV** 5.1.0 (`opencv-python-headless`, CPU), on the same input with
+  the same protocol in Python; both operations' outputs equal the CPU path's
+  (in BGR order). Fastest cycle, ms, 1 thread / 16 threads: `applyColorMap`
+  (allocates its output) 4.86 / 1.43 at 4K, 1.07 / 0.59 at 1080p, 0.168 /
+  0.331 at 320x240; `LUT` on a 3-channel input into a preallocated `dst`
+  11.05 / 3.67, 2.41 / 0.86, 0.086 / 0.140. kornia's CPU path (1 thread):
+  1.45-1.52, 0.35-0.41, 0.022-0.026.
