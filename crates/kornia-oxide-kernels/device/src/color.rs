@@ -58,14 +58,20 @@ pub unsafe fn gray_from_rgb_u8(src: *const u8, dst: *mut u8, npixels: u32) {
     }
 }
 
+// Rows mirror the RGB output rows of `Q` in `crates/kornia-imgproc/src/color/sepia.rs`.
+const SEPIA_Q8: [[u32; 3]; 3] = [[101, 197, 48], [89, 176, 43], [70, 137, 34]];
+// Mirrors the round-half-up bias in `sepia_u8_scalar` in the same file.
+const SEPIA_Q8_HALF: u32 = 128;
+
 /// Apply the CPU sepia coefficients to one RGB8 pixel with Q8 round-half-up
 /// arithmetic. Each returned channel is saturated to 255.
 #[inline(always)]
 fn sepia_q8(r: u32, g: u32, b: u32) -> (u32, u32, u32) {
+    let [[rr, rg, rb], [gr, gg, gb], [br, bg, bb]] = SEPIA_Q8;
     (
-        ((101 * r + 197 * g + 48 * b + 128) >> 8).min(255),
-        ((89 * r + 176 * g + 43 * b + 128) >> 8).min(255),
-        ((70 * r + 137 * g + 34 * b + 128) >> 8).min(255),
+        ((rr * r + rg * g + rb * b + SEPIA_Q8_HALF) >> 8).min(255),
+        ((gr * r + gg * g + gb * b + SEPIA_Q8_HALF) >> 8).min(255),
+        ((br * r + bg * g + bb * b + SEPIA_Q8_HALF) >> 8).min(255),
     )
 }
 
