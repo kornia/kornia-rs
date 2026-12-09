@@ -199,13 +199,14 @@ impl PyVideoReader {
     /// Start the underlying GStreamer decoding pipeline.
     ///
     /// Raises:
-    ///     RuntimeError: If the reader has already been closed (use `reset()` to replay).
+    ///     RuntimeError: If the reader has already been closed (create a new
+    ///         `VideoReader` after closing; `reset()` only replays while open).
     fn start(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| {
             let mut guard = self.lock_state()?;
             if guard.closed {
                 return Err(PyRuntimeError::new_err(
-                    "VideoReader has been closed; create a new VideoReader or use reset() to replay",
+                    "VideoReader has been closed; create a new VideoReader (reset() only replays while open)",
                 ));
             }
             guard.reader.start().map_err(to_pyerr)
@@ -227,7 +228,7 @@ impl PyVideoReader {
     /// Stop and close the decoding pipeline, releasing GStreamer resources.
     ///
     /// Idempotent: calling `close()` on an unstarted or already-closed reader is a no-op.
-    /// Once closed, the reader cannot be restarted with `start()`.
+    /// Once closed, the reader cannot be restarted or reset; create a new `VideoReader` instead.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| {
             let mut guard = self.lock_state()?;

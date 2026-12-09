@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import kornia_rs as K
@@ -54,7 +55,7 @@ def test_missing_or_directory_path_raises(tmp_path: Path) -> None:
 
 
 def test_corrupt_file_raises_on_grab(tmp_path: Path) -> None:
-    bad = tmp_path / "corrupt.webm"
+    bad = tmp_path / f"corrupt-{uuid.uuid4().hex}.webm"
     bad.write_bytes(b"not a valid media container")
     with K.io.VideoReader(bad) as reader:
         with pytest.raises(Exception) as exc_info:
@@ -143,7 +144,7 @@ def test_null_state_rejected_and_exit_propagates_errors() -> None:
     reader.close()
 
     # Closing inside a `with` block must not fail when `__exit__` closes again,
-    # and `start()` after `close()` must be rejected rather than hitting `not-linked`.
+    # and `start()` / `reset()` / `grab()` after `close()` must all be rejected.
     with K.io.VideoReader(VIDEO_CLIP, K.io.ImageFormat.Mono8) as ctx_reader:
         frame = ctx_reader.grab()
         assert frame is not None
@@ -151,6 +152,8 @@ def test_null_state_rejected_and_exit_propagates_errors() -> None:
         assert ctx_reader.state == K.io.StreamerState.Null
         with pytest.raises(RuntimeError):
             ctx_reader.start()
+        with pytest.raises(RuntimeError):
+            ctx_reader.reset()
         with pytest.raises(RuntimeError):
             ctx_reader.grab(timeout_sec=None)
 
