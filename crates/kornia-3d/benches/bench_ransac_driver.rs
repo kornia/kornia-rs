@@ -1,12 +1,10 @@
-//! Generic RANSAC driver benchmarks: `ransac::run_with_rng` on a bench-local
-//! 2D line estimator, by default (the `plain` case: LO-RANSAC on new best
-//! minimal models, no periodic LO), with periodic LO every accepted
-//! hypothesis, and with SPRT verification, so changes to the shared engine's generic path stay
-//! measured now that no built-in estimator uses it.
+//! Generic RANSAC driver benchmarks: `ransac::run` on a bench-local 2D line
+//! estimator, by default (the `plain` case: LO-RANSAC on new best minimal
+//! models, no periodic LO) and with periodic LO every accepted hypothesis, so
+//! changes to the shared engine's generic path stay measured now that no
+//! built-in estimator uses it.
 use criterion::{criterion_group, criterion_main, Criterion};
-use kornia_3d::ransac::{
-    run_with_rng, Estimator, RansacConfig, SPRTConfig, ThresholdConsensus, UniformSampler,
-};
+use kornia_3d::ransac::{run, Estimator, RansacConfig, ThresholdConsensus, UniformSampler};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 /// `y = m·x + b` from two samples; least-squares refit on the inliers.
@@ -64,7 +62,6 @@ fn bench_ransac_driver(c: &mut Criterion) {
     let consensus = ThresholdConsensus { threshold: 0.25 };
     let base = RansacConfig {
         max_iterations: 1000,
-        inlier_threshold: 0.25,
         ..RansacConfig::default()
     };
     let configs = [
@@ -76,27 +73,18 @@ fn bench_ransac_driver(c: &mut Criterion) {
                 ..base.clone()
             },
         ),
-        (
-            "sprt",
-            RansacConfig {
-                sprt: Some(SPRTConfig::new(0.3, 0.01)),
-                ..base.clone()
-            },
-        ),
     ];
     let mut group = c.benchmark_group("ransac_driver_line");
     for (name, cfg) in &configs {
         group.bench_function(*name, |bench| {
             bench.iter(|| {
                 let mut sampler = UniformSampler::new(StdRng::seed_from_u64(0));
-                let mut rng = StdRng::seed_from_u64(1);
-                std::hint::black_box(run_with_rng(
+                std::hint::black_box(run(
                     &LineEstimator,
                     &consensus,
                     &mut sampler,
                     std::hint::black_box(&data),
                     cfg,
-                    &mut rng,
                 ))
             })
         });

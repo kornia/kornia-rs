@@ -327,7 +327,6 @@ pub fn ransac_lifted_ap3p(
     // No adaptive stop: see the rustdoc.
     let config = RansacConfig {
         max_iterations,
-        inlier_threshold: threshold_sq,
         confidence: 1.0,
         ..RansacConfig::default()
     };

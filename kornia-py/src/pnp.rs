@@ -3,21 +3,18 @@
 //! Thin bindings over [`kornia_3d::pnp::solve_pnp_ransac`] and
 //! [`kornia_3d::pnp::solve_pnp_ransac_normalized`]: same engine, same minimal
 //! solvers (4-point EPnP / 3-point AP3P or P3P), same adaptive without-replacement
-//! cap, optional SPRT, optional LO, and incumbent-based LM polish.
+//! cap, optional LO, and incumbent-based LM polish.
 
 use kornia_3d::pnp::{
     solve_pnp_ransac, solve_pnp_ransac_normalized, PnPMethod, PnPRansacError, PnPRansacResult,
     RansacParams as PnpRansacParams,
 };
-use kornia_3d::ransac::SPRTConfig;
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, ToPyArray};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::pyutils::{
-    mask_to_py, read_rows, require_valid_confidence, require_valid_sprt, unpack_mat3,
-};
+use crate::pyutils::{mask_to_py, read_rows, require_valid_confidence, unpack_mat3};
 
 /// Defines the underlying algebraic kernel used by the PnP RANSAC estimator.
 #[pyclass(eq, eq_int, from_py_object)]
@@ -84,21 +81,16 @@ fn unpack_k_f32(k: &Bound<'_, PyArray2<f64>>) -> PyResult<Mat3AF32> {
 }
 
 /// Validate RANSAC options and construct [`PnpRansacParams`].
-#[allow(clippy::too_many_arguments)]
 fn build_pnp_params(
     threshold: f64,
     max_iterations: usize,
     confidence: f64,
     lo_every: u32,
     seed: Option<u64>,
-    use_sprt: bool,
-    sprt_epsilon: f64,
-    sprt_delta: f64,
     refit: bool,
     auto_refit: bool,
 ) -> PyResult<PnpRansacParams> {
     require_valid_confidence(confidence)?;
-    require_valid_sprt(sprt_epsilon, sprt_delta)?;
     Ok(PnpRansacParams {
         max_iterations,
         threshold,
@@ -107,41 +99,16 @@ fn build_pnp_params(
         refit,
         auto_refit,
         lo_every,
-        sprt: if use_sprt {
-            Some(SPRTConfig {
-                epsilon: sprt_epsilon,
-                delta: sprt_delta,
-                // Plain Wald decision threshold `A = ln((1 - beta) / alpha)`
-                // (`t_M == t_m`).
-                t_M: 1.0,
-                t_m: 1.0,
-            })
-        } else {
-            None
-        },
     })
 }
 
 /// Map [`PnPRansacError`] to a descriptive Python `ValueError`.
-fn map_pnp_error(
-    err: PnPRansacError,
-    fn_name: &str,
-    method: PnPSolverMethod,
-    use_sprt: bool,
-) -> PyErr {
+fn map_pnp_error(err: PnPRansacError, fn_name: &str, method: PnPSolverMethod) -> PyErr {
     match err {
-        PnPRansacError::InsufficientInliers { .. } => {
-            let hint = if use_sprt {
-                "check threshold + iter budget; with use_sprt=True, an sprt_epsilon well above \
-                 the inlier ratio can reject every pose"
-            } else {
-                "check threshold + iter budget"
-            };
-            PyValueError::new_err(format!(
-                "{fn_name} ({}): no model recovered ({hint})",
-                method.as_str()
-            ))
-        }
+        PnPRansacError::InsufficientInliers { .. } => PyValueError::new_err(format!(
+            "{fn_name} ({}): no model recovered (check threshold + iter budget)",
+            method.as_str()
+        )),
         other => PyValueError::new_err(format!("{fn_name} ({}): {other}", method.as_str())),
     }
 }
@@ -206,11 +173,6 @@ fn pack_pnp_result<'py>(
 ///         does not disable LO-RANSAC, which `refit` controls.
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
-///     use_sprt: enable Wald's Sequential Probability Ratio Test to reject bad
-///         hypotheses early without scanning all points (default `False`).
-///     sprt_epsilon: expected inlier ratio passed to SPRT when `use_sprt=True`
-///         (default 0.5).
-///     sprt_delta: Type I error probability for SPRT (default 0.01).
 ///     auto_refit: With refit enabled, select refinement by max_iterations
 ///         (default False). Pinhole AP3P and P3P take two Huber steps with reselection on up to
 ///         128, 256 or 512 matches through 25, 100 or 250 draws. EPnP is unchanged.
@@ -232,11 +194,11 @@ fn pack_pnp_result<'py>(
 ///     * `inlier_count` — total inliers (int).
 ///
 /// Raises:
-///     ValueError: on shape mismatches, invalid `threshold`/`confidence`/`sprt_*`,
+///     ValueError: on shape mismatches, invalid `threshold`/`confidence`,
 ///         insufficient correspondences, or when RANSAC recovers no model.
 #[pyfunction(name = "solve_pnp_ransac")]
 #[pyo3(
-    text_signature = "(world, image, k, method=..., threshold=4.0, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True, auto_refit=False)"
+    text_signature = "(world, image, k, method=..., threshold=4.0, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, *, refit=True, auto_refit=False)"
 )]
 #[pyo3(signature = (
     world,
@@ -248,9 +210,6 @@ fn pack_pnp_result<'py>(
     confidence=PnpRansacParams::DEFAULT.confidence,
     lo_every=PnpRansacParams::DEFAULT.lo_every,
     seed=PnpRansacParams::DEFAULT.random_seed,
-    use_sprt=false,
-    sprt_epsilon=0.5,
-    sprt_delta=0.01,
     *,
     refit=PnpRansacParams::DEFAULT.refit,
     auto_refit=PnpRansacParams::DEFAULT.auto_refit,
@@ -267,9 +226,6 @@ pub fn solve_pnp_ransac_py<'py>(
     confidence: f64,
     lo_every: u32,
     seed: Option<u64>,
-    use_sprt: bool,
-    sprt_epsilon: f64,
-    sprt_delta: f64,
     refit: bool,
     auto_refit: bool,
 ) -> PyResult<(
@@ -286,9 +242,6 @@ pub fn solve_pnp_ransac_py<'py>(
         confidence,
         lo_every,
         seed,
-        use_sprt,
-        sprt_epsilon,
-        sprt_delta,
         refit,
         auto_refit,
     )?;
@@ -296,7 +249,7 @@ pub fn solve_pnp_ransac_py<'py>(
 
     let res = py
         .detach(|| solve_pnp_ransac(&world_pts, &image_pts, &k_mat, None, base, &params))
-        .map_err(|e| map_pnp_error(e, "solve_pnp_ransac", method, use_sprt))?;
+        .map_err(|e| map_pnp_error(e, "solve_pnp_ransac", method))?;
     pack_pnp_result(py, res)
 }
 
@@ -327,9 +280,6 @@ pub fn solve_pnp_ransac_py<'py>(
 ///         does not disable LO-RANSAC, which `refit` controls.
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
-///     use_sprt: enable Wald's SPRT (default `False`).
-///     sprt_epsilon: expected inlier ratio for SPRT (default 0.5).
-///     sprt_delta: Type I error probability for SPRT (default 0.01).
 ///     auto_refit: With refit enabled, select refinement by max_iterations
 ///         (default False). Pinhole AP3P and P3P take two Huber steps with reselection on up to
 ///         128, 256 or 512 matches through 25, 100 or 250 draws. EPnP is unchanged.
@@ -348,11 +298,11 @@ pub fn solve_pnp_ransac_py<'py>(
 ///     `solve_pnp_ransac`.
 ///
 /// Raises:
-///     ValueError: on shape mismatches, invalid `threshold`/`confidence`/`sprt_*`,
+///     ValueError: on shape mismatches, invalid `threshold`/`confidence`,
 ///         insufficient correspondences, or when RANSAC recovers no model.
 #[pyfunction(name = "solve_pnp_ransac_normalized")]
 #[pyo3(
-    text_signature = "(world, normalized_image, method=..., threshold=0.01, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True, auto_refit=False)"
+    text_signature = "(world, normalized_image, method=..., threshold=0.01, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, *, refit=True, auto_refit=False)"
 )]
 #[pyo3(signature = (
     world,
@@ -363,9 +313,6 @@ pub fn solve_pnp_ransac_py<'py>(
     confidence=PnpRansacParams::DEFAULT_NORMALIZED.confidence,
     lo_every=PnpRansacParams::DEFAULT_NORMALIZED.lo_every,
     seed=PnpRansacParams::DEFAULT_NORMALIZED.random_seed,
-    use_sprt=false,
-    sprt_epsilon=0.5,
-    sprt_delta=0.01,
     *,
     refit=PnpRansacParams::DEFAULT_NORMALIZED.refit,
     auto_refit=PnpRansacParams::DEFAULT_NORMALIZED.auto_refit,
@@ -381,9 +328,6 @@ pub fn solve_pnp_ransac_normalized_py<'py>(
     confidence: f64,
     lo_every: u32,
     seed: Option<u64>,
-    use_sprt: bool,
-    sprt_epsilon: f64,
-    sprt_delta: f64,
     refit: bool,
     auto_refit: bool,
 ) -> PyResult<(
@@ -399,9 +343,6 @@ pub fn solve_pnp_ransac_normalized_py<'py>(
         confidence,
         lo_every,
         seed,
-        use_sprt,
-        sprt_epsilon,
-        sprt_delta,
         refit,
         auto_refit,
     )?;
@@ -409,6 +350,6 @@ pub fn solve_pnp_ransac_normalized_py<'py>(
 
     let res = py
         .detach(|| solve_pnp_ransac_normalized(&world_pts, &image_pts, base, &params))
-        .map_err(|e| map_pnp_error(e, "solve_pnp_ransac_normalized", method, use_sprt))?;
+        .map_err(|e| map_pnp_error(e, "solve_pnp_ransac_normalized", method))?;
     pack_pnp_result(py, res)
 }

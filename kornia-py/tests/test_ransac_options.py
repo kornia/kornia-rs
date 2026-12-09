@@ -172,8 +172,7 @@ def test_default_calls_match_explicit_defaults():
     r_def, t_def, mp_def, c_def = kr.k3d.solve_pnp_ransac(world, img_px, K_MAT)
     r_exp, t_exp, mp_exp, c_exp = kr.k3d.solve_pnp_ransac(
         world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.P3P, threshold=4.0,
-        max_iterations=1000, confidence=0.9999, lo_every=0, seed=0,
-        use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, refit=True,
+        max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, refit=True,
     )
     np.testing.assert_array_equal(r_def, r_exp)
     np.testing.assert_array_equal(t_def, t_exp)
@@ -183,8 +182,7 @@ def test_default_calls_match_explicit_defaults():
     rn_def, tn_def, mpn_def, cn_def = kr.k3d.solve_pnp_ransac_normalized(world, img_norm)
     rn_exp, tn_exp, mpn_exp, cn_exp = kr.k3d.solve_pnp_ransac_normalized(
         world, img_norm, method=kr.k3d.PnPSolverMethod.P3P, threshold=0.01,
-        max_iterations=1000, confidence=0.9999, lo_every=0, seed=0,
-        use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, refit=True,
+        max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, refit=True,
     )
     np.testing.assert_array_equal(rn_def, rn_exp)
     np.testing.assert_array_equal(tn_def, tn_exp)
@@ -270,9 +268,6 @@ def test_canonical_signatures_expose_shared_defaults():
         "confidence": 0.9999,
         "lo_every": 0,
         "seed": 0,
-        "use_sprt": False,
-        "sprt_epsilon": 0.5,
-        "sprt_delta": 0.01,
         "refit": True,
         "auto_refit": False,
     }
@@ -283,9 +278,6 @@ def test_canonical_signatures_expose_shared_defaults():
         "confidence": 0.9999,
         "lo_every": 0,
         "seed": 0,
-        "use_sprt": False,
-        "sprt_epsilon": 0.5,
-        "sprt_delta": 0.01,
         "refit": True,
         "auto_refit": False,
     }

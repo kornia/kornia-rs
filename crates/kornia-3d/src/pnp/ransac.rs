@@ -14,11 +14,9 @@ use crate::ransac::engine::lo::{
     early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
 };
 use crate::ransac::engine::{
-    self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, NoVerifier,
-    PointResidual, Problem, Schedule, Score, Scorer, SprtVerifier, StageContext, Termination,
-    TerminationReason, Ties, Workspace,
+    self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, Problem,
+    Schedule, Score, Scorer, StageContext, Termination, TerminationReason, Ties, Workspace,
 };
-use crate::ransac::sprt::SPRTConfig;
 use crate::ransac::{is_valid_confidence, sample_distinct_indices};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, SO3F32};
 use kornia_imgproc::calibration::{
@@ -120,7 +118,7 @@ pub enum PnPRansacError {
 /// Shared defaults for both Rust and Python: 1000 iterations, 4.0 px inclusive
 /// threshold (or 0.01 in normalized coordinates via [`Self::DEFAULT_NORMALIZED`]),
 /// 0.9999 confidence, deterministic seed `Some(0)` (pass `None` for randomness),
-/// refinement on, no periodic LO (`lo_every = 0`), SPRT off.
+/// refinement on, no periodic LO (`lo_every = 0`).
 #[derive(Debug, Clone, Copy)]
 pub struct RansacParams {
     /// Maximum number of RANSAC minimal-sample draws.
@@ -158,11 +156,6 @@ pub struct RansacParams {
     /// Run a local-optimisation non-minimal refit every `lo_every` *accepted*
     /// minimal-sample hypotheses (`0` disables periodic LO).
     pub lo_every: u32,
-    /// Optional SPRT configuration to enable Wald's Sequential Probability
-    /// Ratio Test for early hypothesis rejection. `None` (default) scores
-    /// exhaustively. SPRT can also reject good poses at low inlier ratios;
-    /// see [`SPRTConfig::epsilon`].
-    pub sprt: Option<SPRTConfig>,
 }
 
 impl RansacParams {
@@ -193,7 +186,6 @@ impl RansacParams {
         refit: true,
         auto_refit: false,
         lo_every: 0,
-        sprt: None,
     };
 
     /// Canonical normalized-coordinate defaults for [`solve_pnp_ransac_normalized`]:
@@ -270,7 +262,7 @@ pub struct PnPRansacResult {
 ///   is only applied when no distortion model is supplied.
 /// - **Camera model consistency:** When `distortion` is `Some`, image points
 ///   are undistorted once up front for minimal hypothesis generation (so
-///   AP3P, P3P and EPnP generate undistorted hypotheses), while scoring, SPRT,
+///   AP3P, P3P and EPnP generate undistorted hypotheses), while scoring,
 ///   refinement, and `reproj_rmse` evaluate exact distorted reprojection error
 ///   against the observed `image` pixels. When `distortion` is `None`, scoring
 ///   runs the pinhole projection directly with zero overhead.
@@ -359,11 +351,10 @@ pub fn solve_pnp_ransac(
 
 /// [`solve_pnp_ransac`] drawing its samples from `rng`.
 ///
-/// `params.random_seed` is ignored: every random draw (minimal samples and,
-/// with SPRT, the evaluation order) comes from `rng`, so a run is
-/// reproducible for a given RNG state, for example a replay RNG seeded once
-/// per run. With `rng = StdRng::seed_from_u64(s)` the result is identical to
-/// [`solve_pnp_ransac`] with `random_seed: Some(s)`.
+/// `params.random_seed` is ignored: every random draw comes from `rng`, so a
+/// run is reproducible for a given RNG state, for example a replay RNG seeded
+/// once per run. With `rng = StdRng::seed_from_u64(s)` the result is identical
+/// to [`solve_pnp_ransac`] with `random_seed: Some(s)`.
 ///
 /// # Arguments
 ///
@@ -676,10 +667,6 @@ fn solve_pnp_ransac_impl<R: Rng>(
     let sampler = ValidIndexSampler { valid_indices };
     let mut best = Incumbent::new(vec![false; n]);
     let mut ws = Workspace::new(vec![false; n]);
-    let sprt = params
-        .sprt
-        .filter(SPRTConfig::is_valid)
-        .map(|sprt| SprtVerifier::new(sprt, threshold_sq, n, sample_size, 0));
     let (draws, termination_reason, refinement) = if params.refit && cap.is_none() {
         // A new best minimal pose always has more inliers than every earlier
         // one (the score is the inlier count), so the support gate never
@@ -689,47 +676,23 @@ fn solve_pnp_ransac_impl<R: Rng>(
             schedule,
             early_lo_start(params.max_iterations),
         );
-        let parts = Components {
+        let mut parts = Components {
             sampler,
-            verifier: NoVerifier,
             scorer,
             schedule,
             termination,
         };
-        let (draws, reason, schedule) = match sprt {
-            Some(verifier) => {
-                let mut parts = parts.with_verifier(verifier);
-                let (d, r) = engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
-                (d, r, parts.schedule)
-            }
-            None => {
-                let mut parts = parts;
-                let (d, r) = engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
-                (d, r, parts.schedule)
-            }
-        };
-        (draws, reason, schedule.inner().refinement.clone())
+        let (draws, reason) = engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
+        (draws, reason, parts.schedule.inner().refinement.clone())
     } else {
         let mut parts = Components {
             sampler,
-            verifier: NoVerifier,
             scorer,
             schedule,
             termination,
         };
-        match sprt {
-            Some(verifier) => {
-                let mut parts = parts.with_verifier(verifier);
-                let (draws, reason) =
-                    engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
-                (draws, reason, parts.schedule.refinement)
-            }
-            None => {
-                let (draws, reason) =
-                    engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
-                (draws, reason, parts.schedule.refinement)
-            }
-        }
+        let (draws, reason) = engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
+        (draws, reason, parts.schedule.refinement)
     };
 
     let mut best_inliers = Vec::with_capacity(best.score.support);
@@ -1332,18 +1295,11 @@ impl PnpProblem<'_> {
     }
 }
 
-impl PointResidual for PnpProblem<'_> {
-    #[inline]
-    fn residual(&self, pose: &PnPResult, index: usize) -> f64 {
-        self.squared_error(pose, index).unwrap_or(f32::INFINITY) as f64
-    }
-}
-
-/// Counts inclusive inliers, `squared_error <= threshold_sq`, keeping
-/// `threshold_sq` in `f64` so values near exact boundaries do not suffer `f32`
-/// rounding drift.
+/// Counts inclusive inliers, `squared_error <= threshold_sq`, comparing the
+/// `f32` squared errors with the largest `f32` that makes the same decisions
+/// as the `f64` `threshold_sq`, so values near exact boundaries do not suffer
+/// `f32` rounding drift.
 struct ReprojectionScorer {
-    threshold_sq: f64,
     /// `threshold_sq` as the largest `f32` with the same decisions.
     bound: f32,
 }
@@ -1352,7 +1308,6 @@ impl ReprojectionScorer {
     /// Inclusive inliers at squared threshold `threshold_sq` (not NaN).
     fn new(threshold_sq: f64) -> Self {
         Self {
-            threshold_sq,
             bound: f32_bound_at_most(threshold_sq),
         }
     }
@@ -1369,34 +1324,23 @@ impl Scorer<PnpProblem<'_>> for ReprojectionScorer {
         bound: Option<&Score<InlierCount>>,
         ws: &mut Workspace,
     ) -> Option<Score<InlierCount>> {
-        if !ws.residuals_complete {
-            if let (Some(points), Some(bound)) = (&problem.pinhole, bound) {
-                let count = super::reprojection::score_pinhole_bounded(
-                    points,
-                    &pose.rotation,
-                    &pose.translation,
-                    &problem.intr_x,
-                    &problem.intr_y,
-                    self.bound,
-                    &mut ws.mask,
-                    bound.objective.0,
-                )?;
-                return Some(Score {
-                    objective: InlierCount(count),
-                    support: count,
-                });
-            }
-            return Some(self.score_full(problem, pose, ws));
+        if let (Some(points), Some(bound)) = (&problem.pinhole, bound) {
+            let count = super::reprojection::score_pinhole_bounded(
+                points,
+                &pose.rotation,
+                &pose.translation,
+                &problem.intr_x,
+                &problem.intr_y,
+                self.bound,
+                &mut ws.mask,
+                bound.objective.0,
+            )?;
+            return Some(Score {
+                objective: InlierCount(count),
+                support: count,
+            });
         }
-        let mut count = 0;
-        for (is_inlier, &squared_error) in ws.mask.iter_mut().zip(&ws.residuals) {
-            *is_inlier = squared_error.is_finite() && squared_error <= self.threshold_sq;
-            count += *is_inlier as usize;
-        }
-        Some(Score {
-            objective: InlierCount(count),
-            support: count,
-        })
+        Some(self.score_full(problem, pose, ws))
     }
 
     fn score_full(
@@ -1549,7 +1493,6 @@ mod tests {
     use super::super::epnp::EPnPParams;
     use super::*;
     use crate::ransac::engine::lo::EARLY_LO_START_DRAWS;
-    use crate::ransac::engine::{NoSchedule, UniformDraw};
     use crate::ransac::test_rng::XorShift;
     use rand::{rngs::StdRng, SeedableRng};
 
@@ -1617,7 +1560,6 @@ mod tests {
             refit: false,
             auto_refit: false,
             lo_every: 0,
-            sprt: None,
         };
 
         let base = PnPMethod::EPnP(EPnPParams::default());
@@ -1661,7 +1603,6 @@ mod tests {
             refit: true,
             auto_refit: false,
             lo_every: 0,
-            sprt: None,
         };
 
         let base = PnPMethod::EPnP(EPnPParams::default());
@@ -1698,7 +1639,6 @@ mod tests {
             refit: true,
             auto_refit: false,
             lo_every: 0,
-            sprt: None,
         };
 
         let base = PnPMethod::EPnP(EPnPParams::default());
@@ -1777,7 +1717,6 @@ mod tests {
             refit: false,
             auto_refit: false,
             lo_every: 0,
-            sprt: None,
         };
 
         for base in [PnPMethod::AP3PDefault, PnPMethod::P3P] {
@@ -1882,7 +1821,6 @@ mod tests {
                 refit: false,
                 auto_refit: false,
                 lo_every: 0,
-                sprt: None,
             };
             let res = solve_pnp_ransac(&world, &image, &k, None, PnPMethod::AP3PDefault, &params)
                 .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
@@ -1908,7 +1846,6 @@ mod tests {
             refit: true,
             auto_refit: false,
             lo_every: 0,
-            sprt: None,
         };
         let res = solve_pnp_ransac(&world, &image, &k, None, PnPMethod::AP3PDefault, &params)?;
 
@@ -1953,7 +1890,6 @@ mod tests {
             random_seed: Some(4),
             refit: true,
             lo_every: 0,
-            sprt: None,
             ..Default::default()
         };
         let res = solve_pnp_ransac(&world, &image, &k, None, PnPMethod::AP3PDefault, &params)?;
@@ -2065,7 +2001,6 @@ mod tests {
                 refit: true,
                 auto_refit: false,
                 lo_every: 0,
-                sprt: None,
             },
         )?;
         assert_eq!(res.inliers.len(), 6);
@@ -2128,7 +2063,6 @@ mod tests {
             refit: true,
             auto_refit: false,
             lo_every: 0,
-            sprt: None,
         };
         for base in [
             PnPMethod::EPnPDefault,
@@ -2169,7 +2103,6 @@ mod tests {
                 refit,
                 auto_refit: false,
                 lo_every: 0,
-                sprt: None,
             };
             let res = solve_pnp_ransac(&world, &image, &k, None, PnPMethod::AP3PDefault, &params)?;
             assert_eq!(res.inliers.len(), 3);
@@ -2246,7 +2179,6 @@ mod tests {
             refit: true,
             auto_refit: false,
             lo_every: 1,
-            sprt: None,
         };
         let res = solve_pnp_ransac(
             &world,
@@ -2303,7 +2235,6 @@ mod tests {
             refit: false,
             auto_refit: false,
             lo_every: 0,
-            sprt: None,
         };
         let run = |refit| {
             solve_pnp_ransac(
@@ -2347,7 +2278,6 @@ mod tests {
                 refit: false,
                 auto_refit: false,
                 lo_every: 0,
-                sprt: None,
             };
             let run = |refit: bool| {
                 solve_pnp_ransac(
@@ -2434,7 +2364,6 @@ mod tests {
             refit: true,
             auto_refit: false,
             lo_every: 0,
-            sprt: None,
         };
 
         let res = solve_pnp_ransac(&world, &image, &k, None, PnPMethod::AP3PDefault, &params)?;
@@ -2472,153 +2401,12 @@ mod tests {
             refit: false,
             auto_refit: false,
             lo_every: 0,
-            sprt: None,
         };
 
         let res = solve_pnp_ransac(&world, &image, &k, None, PnPMethod::AP3PDefault, &params);
         if let Ok(r) = res {
             assert!(r.inliers.len() <= 3);
         }
-    }
-
-    #[test]
-    fn test_invalid_sprt_config_handling() -> Result<(), PnPRansacError> {
-        let (r_gt, t_gt) = pose_gt();
-        let world = scene_non_planar();
-        let image = project_exact(&world, &r_gt, &t_gt);
-        let k = k_default();
-
-        let bad_eps = RansacParams {
-            auto_refit: false,
-            max_iterations: 30,
-            threshold: 8.0,
-            confidence: 0.99,
-            random_seed: Some(42),
-            refit: false,
-            lo_every: 0,
-            sprt: Some(SPRTConfig {
-                epsilon: 0.0,
-                delta: 0.01,
-                t_M: 1.0,
-                t_m: 0.1,
-            }),
-        };
-        let res_bad_eps =
-            solve_pnp_ransac(&world, &image, &k, None, PnPMethod::EPnPDefault, &bad_eps)?;
-        assert!(res_bad_eps.inliers.len() >= 6);
-
-        let bad_delta = RansacParams {
-            sprt: Some(SPRTConfig {
-                epsilon: 0.5,
-                delta: 1.0,
-                t_M: 1.0,
-                t_m: 0.1,
-            }),
-            ..bad_eps
-        };
-        let res_bad_delta =
-            solve_pnp_ransac(&world, &image, &k, None, PnPMethod::EPnPDefault, &bad_delta)?;
-        assert!(res_bad_delta.inliers.len() >= 6);
-        Ok(())
-    }
-
-    #[test]
-    fn test_sprt_does_not_regress() -> Result<(), PnPRansacError> {
-        let (r_gt, t_gt) = pose_gt();
-        let world_inliers = scene_non_planar();
-        let image_inliers = project_exact(&world_inliers, &r_gt, &t_gt);
-
-        let mut world = world_inliers.to_vec();
-        let mut image = image_inliers.clone();
-        for j in 0..3 {
-            world.push(Vec3AF32::new(
-                0.5 + j as f32 * 0.1,
-                -0.5 + j as f32 * 0.1,
-                1.0 + j as f32 * 0.1,
-            ));
-            image.push(Vec2F32::new(
-                100.0 + j as f32 * 50.0,
-                50.0 + j as f32 * 50.0,
-            ));
-        }
-
-        let k = k_default();
-        let params_off = RansacParams {
-            max_iterations: 200,
-            threshold: 8.0,
-            confidence: 0.99,
-            random_seed: Some(42),
-            refit: true,
-            auto_refit: false,
-            lo_every: 0,
-            sprt: None,
-        };
-        let res_off = solve_pnp_ransac(
-            &world,
-            &image,
-            &k,
-            None,
-            PnPMethod::AP3PDefault,
-            &params_off,
-        )?;
-
-        let params_on = RansacParams {
-            sprt: Some(SPRTConfig {
-                epsilon: 0.5,
-                delta: 0.01,
-                t_M: 1.0,
-                t_m: 0.1,
-            }),
-            ..params_off
-        };
-        let res_on =
-            solve_pnp_ransac(&world, &image, &k, None, PnPMethod::AP3PDefault, &params_on)?;
-
-        assert!(res_off.inliers.len() >= 6);
-        assert!(res_on.inliers.len() >= 6);
-        let (dr_off, dt_off) = pose_deviation(&res_off.pose, &r_gt, &t_gt);
-        let (dr_on, dt_on) = pose_deviation(&res_on.pose, &r_gt, &t_gt);
-        assert!(dr_off < 0.05 && dt_off < 0.05);
-        assert!(dr_on < 0.05 && dt_on < 0.05);
-        Ok(())
-    }
-
-    #[test]
-    fn test_sprt_wrong_prior_recovers_pose() -> Result<(), PnPRansacError> {
-        let (r_gt, t_gt) = pose_gt();
-        let world_inliers = scene_non_planar();
-        let image_inliers = project_exact(&world_inliers, &r_gt, &t_gt);
-
-        let mut world = world_inliers.to_vec();
-        let mut image = image_inliers.clone();
-        for j in 0..18 {
-            world.push(Vec3AF32::new(
-                0.5 + (j % 6) as f32 * 0.05,
-                -0.5 + (j % 6) as f32 * 0.05,
-                0.8 + (j % 3) as f32 * 0.2,
-            ));
-            image.push(Vec2F32::new(
-                50.0 + (j % 12) as f32 * 60.0,
-                60.0 + (j % 9) as f32 * 60.0,
-            ));
-        }
-
-        let k = k_default();
-        let params = RansacParams {
-            max_iterations: 1000,
-            threshold: 8.0,
-            confidence: 0.99,
-            random_seed: Some(3),
-            refit: false,
-            auto_refit: false,
-            lo_every: 0,
-            sprt: Some(SPRTConfig::new(0.9, 0.01)),
-        };
-        let res = solve_pnp_ransac(&world, &image, &k, None, PnPMethod::AP3PDefault, &params)?;
-        assert!(res.inliers.len() >= 5);
-        let (dr, dt) = pose_deviation(&res.pose, &r_gt, &t_gt);
-        assert!(dr < 0.05 && dt < 0.05);
-        Ok(())
     }
 
     #[test]
@@ -2647,42 +2435,6 @@ mod tests {
         }
     }
 
-    struct CheckedReuse {
-        scorer: ReprojectionScorer,
-        reused: usize,
-    }
-
-    impl Scorer<PnpProblem<'_>> for CheckedReuse {
-        type Objective = InlierCount;
-
-        fn score_raw(
-            &mut self,
-            problem: &PnpProblem<'_>,
-            pose: &PnPResult,
-            bound: Option<&Score<InlierCount>>,
-            ws: &mut Workspace,
-        ) -> Option<Score<InlierCount>> {
-            let reuses = ws.residuals_complete;
-            let score = self.scorer.score_raw(problem, pose, bound, ws);
-            if reuses {
-                self.reused += 1;
-                let mask = ws.mask.clone();
-                assert_eq!(Some(self.scorer.score_full(problem, pose, ws)), score);
-                assert_eq!(ws.mask, mask);
-            }
-            score
-        }
-
-        fn score_full(
-            &mut self,
-            problem: &PnpProblem<'_>,
-            pose: &PnPResult,
-            ws: &mut Workspace,
-        ) -> Score<InlierCount> {
-            self.scorer.score_full(problem, pose, ws)
-        }
-    }
-
     struct Draws(usize);
 
     impl Termination for Draws {
@@ -2694,48 +2446,6 @@ mod tests {
     }
 
     impl PnpCap for Draws {}
-
-    #[test]
-    fn scoring_from_sprt_residuals_matches_exhaustive_scoring() {
-        let (r, t) = pose_gt();
-        let mut world = scene_non_planar().to_vec();
-        world.extend(scene_non_planar().map(|p| Vec3AF32::new(1.5 * p.x, 1.5 * p.y, p.z + 0.1)));
-        let mut image = project_exact(&world, &r, &t);
-        world.push(world[0]);
-        image.push(Vec2F32::new(image[0].x + 40.0, image[0].y));
-        world.push(Vec3AF32::new(0.0, 0.0, -3.0));
-        image.push(Vec2F32::new(640.0, 480.0));
-        for dx in [7.999, 8.0, 8.001] {
-            world.push(world[1]);
-            image.push(Vec2F32::new(image[1].x + dx, image[1].y));
-        }
-        let k = k_default();
-        let base = PnPMethod::AP3PDefault;
-        let mut problem = pnp_problem(&world, &image, &k, &base);
-        let n = world.len();
-        let sprt = SPRTConfig::new(0.5, 0.01);
-        let mut parts = Components {
-            sampler: UniformDraw,
-            verifier: SprtVerifier::new(sprt, 64.0, n, THREE_POINT_SAMPLE_SIZE, 0),
-            scorer: CheckedReuse {
-                scorer: ReprojectionScorer::new(64.0),
-                reused: 0,
-            },
-            schedule: NoSchedule,
-            termination: Draws(100),
-        };
-        let mut best = Incumbent::new(vec![false; n]);
-        let mut ws = Workspace::new(vec![false; n]);
-        engine::run(
-            &mut problem,
-            &mut parts,
-            &mut best,
-            &mut ws,
-            &mut engine::run_rng(Some(7)),
-        );
-        assert!(parts.scorer.reused > 0, "no pose passed SPRT");
-        assert!(!best.inliers[13], "a point behind the camera is an outlier");
-    }
 
     fn pnp_problem<'a>(
         world: &'a [Vec3AF32],
@@ -3410,7 +3120,6 @@ mod tests {
                 refit: true,
                 auto_refit: false,
                 lo_every: 0,
-                sprt: None,
             },
         )?;
         assert_eq!(res.inliers.len(), 12);
@@ -3508,7 +3217,6 @@ mod tests {
             refit: true,
             auto_refit: false,
             lo_every: 0,
-            sprt: None,
         };
         let res = solve_pnp_ransac(&world, &image, &k, None, PnPMethod::EPnPDefault, &params)?;
         assert!(matches!(res.refinement, Refinement::Polished));
