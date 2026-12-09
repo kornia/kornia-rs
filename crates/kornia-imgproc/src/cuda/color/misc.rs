@@ -218,13 +218,12 @@ pub fn launch_apply_colormap_u8(
     launch_apply_colormap_u8_with(stream, src, dst, npixels, colormap, ColormapKernel::Auto)
 }
 
-/// Which colormap kernel to launch; tests force the fallback.
+/// Which colormap kernel to launch.
 #[derive(Clone, Copy)]
 enum ColormapKernel {
     /// cuda-oxide, else NVRTC.
     Auto,
-    /// NVRTC only. Only tests pick it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// NVRTC only: unaligned buffers, and tests that force the fallback.
     Nvrtc,
 }
 
@@ -484,7 +483,7 @@ mod tests {
     /// builds for a sliced tensor) take the NVRTC kernel from the public
     /// launcher and match the CPU path, and nothing outside `dst` is written.
     #[test]
-    fn apply_colormap_u8_misaligned_alias_bit_exact() {
+    fn apply_colormap_u8_misaligned_alias() {
         const SENTINEL: u8 = 0xAB;
         // Several quads and a tail.
         let n: usize = 37;
