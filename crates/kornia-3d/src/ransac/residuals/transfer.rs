@@ -781,9 +781,10 @@ mod tests {
     }
 
     /// The branch-free epilogues return what the branchy ones they replaced
-    /// returned, bit for bit: on the scene H and 29 perturbations of it, from
-    /// near-exact to far off, with non-finite residuals among the first
-    /// correspondences and in the SIMD lanes.
+    /// returned, bit for bit: on the scene H and 29 perturbations of it
+    /// (relative amplitude 1.3e-4 to 0.081, from near-exact to far off), with
+    /// non-finite residuals among the first correspondences and in the SIMD
+    /// lanes.
     #[test]
     fn epilogues_match_reference() {
         let mut m = scene(403, 14);
@@ -791,12 +792,11 @@ mod tests {
         m[5].x1.y = f64::INFINITY;
         m[200].x2.y = f64::NEG_INFINITY;
         let mut rng = Lcg(15);
-        let candidates: Vec<Coeffs> = (0..30)
-            .map(|k| {
-                let amplitude = 1e-4 * 2f64.powf(f64::from(k) / 3.0);
-                h().map(|v| v * (1.0 + amplitude * (2.0 * rng.next() - 1.0)))
-            })
-            .collect();
+        let perturbed = (1..30).map(|k| {
+            let amplitude = 1e-4 * 2f64.powf(f64::from(k) / 3.0);
+            h().map(|v| v * (1.0 + amplitude * (2.0 * rng.next() - 1.0)))
+        });
+        let candidates: Vec<Coeffs> = std::iter::once(h()).chain(perturbed).collect();
         crate::ransac::residuals::tests::assert_epilogues_match_reference(
             "transfer",
             (
