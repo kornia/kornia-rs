@@ -402,7 +402,9 @@ mod tests {
     /// mask, count and residual-sum bits, and, against incumbents below, at
     /// and above that score, the same `None` or `Some` with the same sum bits
     /// and the same mask from the same patterned start (so the same chunks
-    /// were scored).
+    /// were scored). With `two_pass` (a bounded scorer that may count first,
+    /// see `score_two_pass`), the mask after `None` is unspecified and is not
+    /// compared.
     ///
     /// Runs on the first `n` correspondences of `cols` for `n` in `1..=8`,
     /// where the scalar tail's residuals make up most of the sum, so its
@@ -419,6 +421,7 @@ mod tests {
         candidates: &[Coeffs],
         preset: f64,
         cols: &[Vec<f64>; 4],
+        two_pass: bool,
     ) {
         let [x1_x, x1_y, x2_x, x2_y] = cols;
         let all = Soa::new(x1_x, x1_y, x2_x, x2_y);
@@ -451,10 +454,10 @@ mod tests {
                 });
                 let at = format!("{at}, incumbent ({best_count}, {best_sum})");
                 assert_eq!(got.map(bits), want.map(bits), "{at}");
-                // After `None` the mask is unspecified (the two-pass scorer
-                // leaves it untouched when the count falls short; the reference marks
-                // scored chunks).
-                if got.is_some() {
+                // After `None` a two-pass scorer's mask is unspecified: it is
+                // untouched when the count falls short, while the reference
+                // marks the chunks it scored.
+                if got.is_some() || !two_pass {
                     assert_eq!(mask, expect, "{at}");
                 }
             }

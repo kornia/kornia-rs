@@ -990,6 +990,7 @@ mod tests {
             &candidates,
             4.0,
             &soa_of(&m),
+            crate::ransac::residuals::has_simd_kernels(),
         );
     }
 

@@ -966,6 +966,7 @@ pub(crate) mod tests {
             &candidates,
             1.0,
             &soa_of(&m),
+            false,
         );
     }
 
