@@ -78,8 +78,9 @@ pub(crate) fn score_inclusive(
 ///
 /// A `Some` result equals [`score_inclusive`]'s, mask included. After `None`,
 /// mask entries are unspecified. Where a count-only kernel runs (NEON, or
-/// AVX2+FMA), candidates are first only counted (see `score_two_pass`), so a
-/// losing one skips the serial residual sum and the mask writes.
+/// AVX2+FMA) and [`counts_first`] holds for the incumbent, candidates are first
+/// only counted (see `score_two_pass`), so a losing one skips the serial
+/// residual sum and the mask writes.
 pub(crate) fn score_inclusive_bounded(
     h: &Coeffs,
     pts: Soa<'_>,
@@ -91,9 +92,9 @@ pub(crate) fn score_inclusive_bounded(
     let n = pts.len().min(mask.len());
     let cutoff = inclusive_cutoff(thresh_sq);
     // The count-only kernels (`neon_count`, `avx2_count`) run wherever the
-    // SIMD kernels do.
-    if !super::has_simd_kernels() {
-        // Counting with the full kernel would score every winner twice.
+    // SIMD kernels do. Without them, counting with the full kernel would score
+    // every winner twice.
+    if !counts_first(best_count, n) || !super::has_simd_kernels() {
         return super::score_bounded(n, best_count, best_sum, |start, end, count, sum| {
             score_range(
                 h,
@@ -123,6 +124,26 @@ pub(crate) fn score_inclusive_bounded(
             (count, sum)
         },
     )
+}
+
+/// Largest share of the `n` matches, as `NUM / DEN`, an incumbent may hold for
+/// [`score_inclusive_bounded`] to count first.
+const COUNT_FIRST_MAX_SHARE: (usize, usize) = (3, 4);
+
+/// Whether [`score_inclusive_bounded`] counts a candidate's inliers before
+/// scoring it, against an incumbent with `best_count` of `n` inliers.
+///
+/// Counting first pays off only when most candidates fall short of the
+/// incumbent's count: each one that reaches it is counted and then scored in
+/// full. With no incumbent (`best_count == 0`) every candidate reaches it, and
+/// against an incumbent above [`COUNT_FIRST_MAX_SHARE`] of the matches too many
+/// do. Both are scored in one pass. On real HPatchesSeq pairs above 80 %
+/// inliers this cut the two passes' cost from 1.045x to 1.012x of one pass on
+/// an Apple M1, keeping the 0.91x below 60 % inliers (#1725).
+#[inline]
+fn counts_first(best_count: usize, n: usize) -> bool {
+    let (num, den) = COUNT_FIRST_MAX_SHARE;
+    best_count > 0 && best_count * den <= n * num
 }
 
 /// [`score_range`]'s inlier count of `pts`, without the residual sum or the
@@ -740,15 +761,35 @@ mod tests {
         let ones = [1.0; 131];
         let pts = Soa::new(&zeros, &zeros, &ones, &ones);
         let eye = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        // An incumbent above 3/4 of the matches takes the one-pass scorer on
+        // every target: it marks its first chunk and stops before the tail.
         let mut mask = [true; 131];
         assert_eq!(
             score_inclusive_bounded(&eye, pts, 1.0, &mut mask, 100, 0.0),
             None
         );
-        // The one-pass scorer marks its first chunk; the two-pass one writes
-        // nothing before a candidate reaches the incumbent's count. Neither
-        // touches the tail.
+        assert!(!mask[0] && mask[130]);
+        // Below it, where a count-only kernel runs, the candidate is only
+        // counted and the mask is not written; elsewhere the one-pass scorer
+        // again marks its first chunk.
+        let mut mask = [true; 131];
+        assert_eq!(
+            score_inclusive_bounded(&eye, pts, 1.0, &mut mask, 50, 0.0),
+            None
+        );
+        assert_eq!(mask[0], crate::ransac::residuals::has_simd_kernels());
         assert!(mask[130]);
+    }
+
+    #[test]
+    fn counts_first_between_no_incumbent_and_three_quarters() {
+        assert!(!counts_first(0, 100));
+        assert!(counts_first(1, 100));
+        assert!(counts_first(75, 100));
+        assert!(!counts_first(76, 100));
+        assert!(counts_first(3, 4));
+        assert!(!counts_first(4, 4));
+        assert!(!counts_first(0, 0));
     }
 
     #[test]
