@@ -158,8 +158,9 @@ pub fn cross_kernel(size: usize) -> Kernel {
 /// `c = width / 2` and `dy = i - r`. The centre is the same
 /// `(height / 2, width / 2)` anchor that [`Kernel::pad`] uses. Odd sizes are
 /// symmetric about it, so dilate and erode do not shift the image. Even sizes
-/// cannot be symmetric: as in OpenCV, the mask reaches one cell further above
-/// and left of the anchor than below and right of it.
+/// cannot be, as in OpenCV: an even height puts one more row above the anchor
+/// than below it, and an even width one more column left of it than right of
+/// it, except in a one-row kernel, which is the anchor cell alone.
 ///
 /// # Arguments
 ///
