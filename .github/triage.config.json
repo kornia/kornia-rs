@@ -1,0 +1,53 @@
+{
+  "comment": false,
+  "sectionCap": 15,
+  "quickLines": 200,
+  "lapseDays": 7,
+  "staleDays": 30,
+  "agentReviewLimit": 3,
+  "gateFiles": [
+    ".github/**",
+    "**/CODEOWNERS",
+    ".claude/skills/**",
+    ".agents/**",
+    "scripts/{check_skills,test_check_skills,skill_evals}.py"
+  ],
+  "dependencyFiles": [
+    "**/Cargo.toml",
+    "**/Cargo.lock",
+    "**/pixi.toml",
+    "**/pixi.lock"
+  ],
+  "risk": {
+    "always": [
+      "changelog.d/*.breaking.md"
+    ],
+    "high": [
+      "crates/kornia-imgproc/src/{simd,cuda,features}/**",
+      "crates/kornia-imgproc/src/{pyramid,optical_flow_pyr_lk}{.rs,/**}",
+      "crates/kornia-algebra/src/{optim,linalg,lie}/**",
+      "crates/kornia-3d/src/{pnp,ransac,pose,registration,linalg}/**",
+      "crates/kornia-3d/src/linalg.rs",
+      "crates/{kornia-oxide-kernels,kornia-tensor,kornia-image}/src/**",
+      "**/{avx2,neon,*cuda*}.rs"
+    ],
+    "exempt": [
+      "**/{tests,benches,examples}/**",
+      "**/{tests,bench,*_tests,*_test}.rs",
+      "**/*.md"
+    ],
+    "source": [
+      "crates/**/*.{rs,c,cc,cpp,cxx,cu,cuh,h,hpp}",
+      "kornia-py/src/**/*.rs",
+      "kornia-cpp/{src,include}/**/*.{rs,c,cc,cpp,cxx,h,hpp}"
+    ],
+    "touched": [
+      "\\bunsafe\\b",
+      "\\b(?:std|core)::arch\\b",
+      "\\btarget_feature\\b"
+    ],
+    "removed": [
+      "^pub\\s+(?:(?:const|async|unsafe|extern(?:\\s+\"[^\"]*\")?)\\s+)*(?:fn|struct|enum|union|trait|type|const|static|mod|use|macro)\\b"
+    ]
+  }
+}
