@@ -18,6 +18,21 @@ use kornia_algebra::{Mat3F64, Vec2F64};
 /// Row-major entries of a 3×3 model matrix.
 pub(crate) type Coeffs = [f64; 9];
 
+/// Correspondences per chunk of the bounded scorers, a multiple of every
+/// SIMD lane width.
+const SCORE_CHUNK: usize = 64;
+
+/// End of the bounded scorers' next chunk from `start`, with `count` inliers
+/// so far: even an all-outlier prefix cannot lose before `n - best_count`, so
+/// the first chunk runs that far. Needs `count + n >= best_count`.
+#[inline]
+fn chunk_end(count: usize, n: usize, best_count: usize, start: usize) -> usize {
+    (count + n - best_count)
+        .next_multiple_of(SCORE_CHUNK)
+        .max(start + SCORE_CHUNK)
+        .min(n)
+}
+
 /// Score in input order, stopping once even perfect remaining matches cannot
 /// win. On equal support, only a strictly smaller residual sum wins. Chunk
 /// boundaries must preserve the SIMD lane grouping of an exhaustive pass.
@@ -28,7 +43,6 @@ fn score_bounded(
     best_sum: f64,
     mut score_range: impl FnMut(usize, usize, &mut usize, &mut f64),
 ) -> Option<(usize, f64)> {
-    const CHUNK: usize = 64;
     let (mut count, mut sum, mut start) = (0, 0.0, 0);
     loop {
         let possible = count + (n - start);
@@ -38,14 +52,47 @@ fn score_bounded(
         if start == n {
             return Some((count, sum));
         }
-        // Even an all-outlier prefix cannot lose before n - best_count.
-        let end = (count + n - best_count)
-            .next_multiple_of(CHUNK)
-            .max(start + CHUNK)
-            .min(n);
+        let end = chunk_end(count, n, best_count, start);
         score_range(start, end, &mut count, &mut sum);
         start = end;
     }
+}
+
+/// [`score_bounded`] in two passes, for scorers whose residual sum is a
+/// serial chain of dependent adds. `count_range` counts inliers without
+/// summing residuals or writing the mask, in the same chunks, stopping once
+/// even perfect remaining matches cannot reach `best_count`. Only a candidate
+/// that reaches it pays for `score_full` (count, mask and residual sum in
+/// index order over all `n` correspondences); most candidates lose on count
+/// and never need their sum or mask.
+///
+/// Returns what [`score_bounded`] returns: inlier residuals are non-negative,
+/// so a partial sum never exceeds the full one, and a tie that
+/// [`score_bounded`] prunes part-way also fails the final comparison. After
+/// `None`, the mask is untouched if the candidate fell short of `best_count`
+/// and holds its inliers if it tied and lost on the sum.
+#[inline]
+fn score_two_pass(
+    n: usize,
+    best_count: usize,
+    best_sum: f64,
+    mut count_range: impl FnMut(usize, usize, &mut usize),
+    score_full: impl FnOnce() -> (usize, f64),
+) -> Option<(usize, f64)> {
+    let (mut count, mut start) = (0, 0);
+    while start < n {
+        if count + (n - start) < best_count {
+            return None;
+        }
+        let end = chunk_end(count, n, best_count, start);
+        count_range(start, end, &mut count);
+        start = end;
+    }
+    if count < best_count {
+        return None;
+    }
+    let (count, sum) = score_full();
+    (count > best_count || sum < best_sum).then_some((count, sum))
 }
 
 /// Row-major coefficients of `m`, the layout every kernel takes.
@@ -76,6 +123,20 @@ pub(crate) fn use_avx2_fma(has_avx2: bool, has_fma: bool) -> bool {
 pub(crate) fn x86_simd() -> bool {
     let f = kornia_imgproc::simd::cpu_features();
     use_avx2_fma(f.has_avx2, f.has_fma)
+}
+
+/// Whether this CPU runs the SIMD kernels: this module's and the PnP
+/// reprojection scorer's. Always on aarch64 (NEON), on x86_64 when the CPU has
+/// AVX2 and FMA, never elsewhere.
+#[inline]
+pub(crate) fn has_simd_kernels() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    let has = true;
+    #[cfg(target_arch = "x86_64")]
+    let has = x86_simd();
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let has = false;
+    has
 }
 
 /// Correspondences as four coordinate slices of one common length.
@@ -341,7 +402,9 @@ mod tests {
     /// mask, count and residual-sum bits, and, against incumbents below, at
     /// and above that score, the same `None` or `Some` with the same sum bits
     /// and the same mask from the same patterned start (so the same chunks
-    /// were scored).
+    /// were scored). Where `two_pass(best_count, n)` holds (the bounded
+    /// scorer counts first against that incumbent, see `score_two_pass`),
+    /// the mask after `None` is unspecified and is not compared.
     ///
     /// Runs on the first `n` correspondences of `cols` for `n` in `1..=8`,
     /// where the scalar tail's residuals make up most of the sum, so its
@@ -358,6 +421,7 @@ mod tests {
         candidates: &[Coeffs],
         preset: f64,
         cols: &[Vec<f64>; 4],
+        two_pass: fn(usize, usize) -> bool,
     ) {
         let [x1_x, x1_y, x2_x, x2_y] = cols;
         let all = Soa::new(x1_x, x1_y, x2_x, x2_y);
@@ -390,7 +454,12 @@ mod tests {
                 });
                 let at = format!("{at}, incumbent ({best_count}, {best_sum})");
                 assert_eq!(got.map(bits), want.map(bits), "{at}");
-                assert_eq!(mask, expect, "{at}");
+                // After `None` a two-pass scorer's mask is unspecified: it is
+                // untouched when the count falls short, while the reference
+                // marks the chunks it scored.
+                if got.is_some() || !two_pass(best_count, n) {
+                    assert_eq!(mask, expect, "{at}");
+                }
             }
         };
         // Correspondence `i`'s residual under `c`, alone (the scalar tail)

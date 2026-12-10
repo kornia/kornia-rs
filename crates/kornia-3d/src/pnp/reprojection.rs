@@ -75,18 +75,7 @@ pub(crate) fn f32_bound_at_most(threshold_sq: f64) -> f32 {
 /// the arrays was slower than scoring them where they are (AP3P RANSAC on
 /// x86_64 with the kernel forced off, kornia-rs#1611).
 pub(crate) fn has_simd_kernel() -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        true
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        crate::ransac::residuals::x86_simd()
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        false
-    }
+    crate::ransac::residuals::has_simd_kernels()
 }
 
 /// Whether correspondence `w ↔ uv` is a finite, in-front inlier of pose
