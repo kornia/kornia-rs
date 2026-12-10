@@ -1,0 +1,1 @@
+Fixed `find_contours` hierarchy parent lookup and top-level sibling linking in `RetrievalMode::Tree` and `RetrievalMode::CComp` so outer contours inside holes link to their enclosing hole in `Tree` and re-root cleanly in `CComp`, and top-level contours link as siblings in $O(1)$ per border.
