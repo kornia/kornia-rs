@@ -5,6 +5,7 @@
   "lapseDays": 7,
   "staleDays": 30,
   "agentReviewLimit": 3,
+  "minRemaining": 500,
   "gateFiles": [
     ".github/**",
     "**/CODEOWNERS",
@@ -23,11 +24,12 @@
       "changelog.d/*.breaking.md"
     ],
     "high": [
-      "crates/kornia-imgproc/src/{simd,cuda,features}/**",
+      "crates/**/src/**/kernels.rs",
+      "crates/kornia-imgproc/src/{simd,cuda,features,color,resize,warp,filter,morphology}/**",
       "crates/kornia-imgproc/src/{pyramid,optical_flow_pyr_lk}{.rs,/**}",
       "crates/kornia-algebra/src/{optim,linalg,lie}/**",
       "crates/kornia-3d/src/{pnp,ransac,pose,registration,linalg}/**",
-      "crates/kornia-3d/src/linalg.rs",
+      "crates/kornia-3d/src/{linalg,ba,ba_affine,ba_schur,pgo}.rs",
       "crates/{kornia-oxide-kernels,kornia-tensor,kornia-image}/src/**",
       "**/{avx2,neon,*cuda*}.rs"
     ],

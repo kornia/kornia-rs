@@ -4,7 +4,7 @@
 // Usage: node .github/scripts/test_pr_triage.mjs
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { triage, parseResult, escapeText, globToRegExp, onlyComments, riskReasons, coreFromGate, agentLimitReached, AUTHOR, MAINTAINER, PROGRESS, RISK, MARK, BOARD_MARK } from './pr_triage.mjs';
+import { triage, parseResult, escapeText, globToRegExp, onlyComments, readOnly, assignmentProblems, riskReasons, coreFromGate, agentLimitReached, AUTHOR, MAINTAINER, PROGRESS, RISK, MARK, BOARD_MARK } from './pr_triage.mjs';
 
 const OWNER = 'kornia', REPO = 'kornia-slam', BOT = 'github-actions[bot]';
 const NOW = Date.parse('2026-12-08T12:00:00Z');
@@ -14,7 +14,7 @@ const GATE_YAML = fs.readFileSync(new URL('../workflows/issue-assignment.yml', i
 const GOLDEN = (verdict, extra = {}) => JSON.stringify({ schema: 1, verdict, rows: { vio: verdict === 'identical' ? 'identical' : 'changed' }, first_diff_line: verdict === 'identical' ? null : 12, frame_ms_p50_base: 40.1, frame_ms_p50_head: 40.3, ...extra });
 const HIGH = 'crates/core/src/track.rs', LOW = 'apps/cli/src/main.rs';
 const CONFIG = {
-  comment: false, sectionCap: 15, quickLines: 200, lapseDays: 7, staleDays: 30, agentReviewLimit: 3,
+  comment: false, sectionCap: 15, quickLines: 200, lapseDays: 7, staleDays: 30, agentReviewLimit: 3, minRemaining: 300,
   goldenCheck: 'Golden (default output)', benchCheck: 'Bench (base vs head)', defaultsLabel: 'changes-defaults',
   gateFiles: ['.github/**', '**/CODEOWNERS'], dependencyFiles: ['**/Cargo.toml', '**/Cargo.lock'],
   risk: {
@@ -33,7 +33,7 @@ const check = (name, ok, detail = '') => {
 };
 
 function world() {
-  return { unread: {}, prs: {}, files: {}, checks: {}, notes: {}, reviews: {}, comments: {}, commits: {}, events: {}, threads: {}, decision: {}, waiting: {}, issues: {}, board: [], writes: [], rules: REQUIRED, classic: [], nextId: 1000 };
+  return { unread: {}, remaining: 900, manyThreads: {}, prs: {}, files: {}, checks: {}, notes: {}, reviews: {}, comments: {}, commits: {}, events: {}, threads: {}, decision: {}, waiting: {}, issues: {}, board: [], writes: [], rules: REQUIRED, classic: [], nextId: 1000 };
 }
 
 // A pull request whose checks all passed and whose golden result is identical.
@@ -121,6 +121,7 @@ function mock(w) {
     paginate: async (fn, params) => (await fn(params)).data,
     hook: { before: (_, fn) => { w.onRequest = fn; } },
     request: async (route, p) => {
+      if (route === 'GET /rate_limit') return { data: { resources: { core: { remaining: w.remaining } } } };
       if (route === 'GET /search/issues') return { data: { total_count: p.q.includes('veteran') ? 7 : 0 } };
       if (route.startsWith('GET /repos/{owner}/{repo}/rules/branches/')) return { data: [{ type: 'required_status_checks', parameters: { required_status_checks: w.rules.map(context => ({ context })) } }] };
       if (route === 'GET /repos/{owner}/{repo}/branches/{branch}') return { data: { protection: { required_status_checks: { contexts: w.classic } } } };
@@ -132,7 +133,7 @@ function mock(w) {
       return { repository: { pullRequest: {
         additions: p.additions, deletions: p.deletions, changedFiles: w.files[v.n].length + w.unread[v.n],
         mergeable: { true: 'MERGEABLE', false: 'CONFLICTING' }[p.mergeable] || 'UNKNOWN', reviewDecision: w.decision[v.n],
-        reviewThreads: { pageInfo: { hasNextPage: false }, nodes: Array.from({ length: w.threads[v.n] }, () => ({ isResolved: false })) },
+        reviewThreads: { pageInfo: { hasNextPage: Boolean(w.manyThreads[v.n]) }, nodes: Array.from({ length: w.threads[v.n] }, () => ({ isResolved: false })) },
         reviews: { nodes: w.reviews[v.n] }, commits: { nodes: w.commits[v.n] },
       } } };
     },
@@ -234,6 +235,7 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
   const b = await run(t);
   check('a mention written as an entity is escaped', b.board.includes('\\&commat;team'), b.board);
   check('board title escaped, no mention', !b.board.includes('@everyone') && b.board.includes('\\<b\\>'), b.board);
+  check('no link from a title', escapeText('see HTTPS://x.io and www.x.io or WWW.x.io') === 'see HTTPS\\://x.io and www\\.x.io or WWW\\.x.io', escapeText('see HTTPS://x.io and www.x.io or WWW.x.io'));
   check('escapeText caps length', escapeText('x'.repeat(200)).length === 80);
 }
 
@@ -344,6 +346,87 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
   check('a quoted agent line is not an agent review', !agentLimitReached(Array(3).fill({ ...agent, body: '> Posted on behalf of @x' }), 3, () => false));
 }
 
+// A change request the author has answered is a maintainer's turn again, and never a ready merge.
+{
+  const ask = { author: { login: 'edgarriba' }, state: 'CHANGES_REQUESTED', submittedAt: '2026-12-05T00:00:00Z', body: '' };
+  const rabbit = { ...ask, author: { login: 'coderabbitai' } };
+  const again = (who, date) => [{ event: 'review_requested', created_at: date, actor: { login: 'alice' }, requested_reviewer: who && { login: who } }];
+  const BEFORE = '2026-12-04T00:00:00Z', AFTER = '2026-12-06T00:00:00Z';
+  const cases = [
+    ['head older', { reviews: [ask], activity: BEFORE }, AUTHOR],
+    ['head newer', { reviews: [ask], activity: AFTER }, MAINTAINER],
+    ['head newer, a thread open', { reviews: [ask], activity: AFTER, unresolved: 1 }, AUTHOR],
+    ['head newer, another change request after it', { reviews: [ask, { ...ask, submittedAt: RECENT }], activity: AFTER }, AUTHOR],
+    ['head newer, a red check', { reviews: [ask], activity: AFTER, red: 'Rustfmt' }, AUTHOR],
+    ['review asked again', { reviews: [ask], activity: BEFORE, events: again('edgarriba', AFTER) }, MAINTAINER],
+    ['review asked again before the change request', { reviews: [ask], activity: BEFORE, events: again('edgarriba', BEFORE) }, AUTHOR],
+    ['review asked from someone else', { reviews: [ask], activity: BEFORE, events: [...again('bob', AFTER), ...again(null, AFTER)] }, AUTHOR],
+    ['the change request is not in the list', { reviews: [], activity: AFTER }, AUTHOR],
+    ['CodeRabbit, head older', { reviews: [rabbit], activity: BEFORE, decision: null }, AUTHOR],
+    ['CodeRabbit, head newer', { reviews: [rabbit], activity: AFTER, decision: null }, MAINTAINER],
+  ];
+  for (const [name, opts, turn] of cases) {
+    const w = world();
+    addPr(w, 1, 'alice', { decision: 'CHANGES_REQUESTED', labels: ['ready-to-merge'], ...opts });
+    const { board } = await run(w);
+    const low = section(board, 'Other low-risk');
+    check(`change request, ${name}: ${turn}`, labels(w, 1).join() === turn && (turn === AUTHOR || (/- #1 .*, re-review$/m.test(low) && !low.includes('ready to merge') && section(board, 'Quick merges').includes('none'))), board);
+  }
+  const w = world();
+  addPr(w, 1, 'alice', { reviews: [rabbit], activity: BEFORE });
+  const t = world();
+  addPr(t, 1, 'alice', { decision: 'CHANGES_REQUESTED', reviews: [ask], activity: AFTER, unresolved: 1 });
+  check('newer commits with a thread open: the change request stays listed', (await run(t)).log.some(l => l.includes('(open change request; 1 unresolved')));
+  check('an open CodeRabbit change request is named', (await run(w)).log.some(l => l.includes('CodeRabbit requested changes')));
+  const b = world();
+  addPr(b, 1, 'alice', { decision: 'CHANGES_REQUESTED', reviews: [ask], activity: AFTER, labels: ['status:blocked'] });
+  check('blocked and answered: re-review shown', (await run(b)).board.includes('Blocked (1): #1 (re-review)'));
+}
+
+// Rules that keep a pull request away from a maintainer, one case each.
+{
+  const w = world();
+  addPr(w, 1, 'alice', { files: ['.github/workflows/pr-gates.yml'] });
+  addPr(w, 2, 'bob', { mergeable: false });
+  addPr(w, 3, 'carol');
+  addPr(w, 4, 'dave', { base: 'release' });
+  addPr(w, 5, 'erin', { files: [HIGH], mergeable: false });
+  w.manyThreads[3] = true;
+  w.checks.sha5 = []; w.waiting.sha5 = true;
+  const r = await run(w, { config: COMMENTS });
+  const says = (n, text) => r.log.some(l => l.startsWith(`#${n} `) && l.includes(text));
+  check('gate files: the golden row is marked untrusted', comment(w, 1).body.includes('| Golden (default output) | identical | not trusted: the PR edits gate files |'), comment(w, 1).body);
+  check('merge conflict: the author\'s turn', labels(w, 2).join() === AUTHOR && says(2, 'merge conflict'), r.log.join('\n'));
+  check('over 100 threads: the author\'s turn', labels(w, 3).join() === AUTHOR && says(3, 'over 100 review threads'), r.log.join('\n'));
+  check('another base branch: blocked', says(4, 'blocked, ') && /Blocked \(1\): #4/.test(r.board), r.log.join('\n'));
+  check('waiting on the author: held runs are shown too', /- #5 .*merge conflict; a workflow run awaits/.test(section(r.board, 'High-risk pull requests waiting')), r.board);
+}
+
+// The gate's dry run gets a client that refuses every write.
+{
+  const w = world();
+  const ro = readOnly(mock(w));
+  const refused = (fn) => throws(async () => fn(), /read-only/);
+  check('read-only: REST, GraphQL and raw writes refused, reads pass', await refused(() => ro.rest.issues.createComment({ issue_number: 1, body: 'x' })) && await refused(() => ro.graphql('mutation{x}')) && await refused(() => ro.request('POST /x')) && Array.isArray((await ro.rest.issues.listForRepo({})).data) && w.writes.length === 0);
+  const writer = 'jobs:\n  a:\n    steps:\n      - with:\n          script: |\n            await github.rest.issues.addLabels({ issue_number: 1, labels: ["x"] });\n';
+  addPr(w, 1, 'alice');
+  check('read-only: a gate that writes is stopped', await throws(() => assignmentProblems(mock(w), context(), writer), /read-only: addLabels/) && w.writes.length === 0, w.writes);
+}
+
+// Too little of the hourly budget left: nothing read, nothing written, and the summary says so.
+{
+  const w = world();
+  addPr(w, 1, 'alice');
+  for (const remaining of [299, undefined]) {
+    w.remaining = remaining;
+    const github = { ...mock(w), paginate: async () => { throw new Error('read'); } }, core = coreMock();
+    const r = await triage({ github, context: context(), core, gateYaml: GATE_YAML, config: CONFIG, live: true, now: NOW }).catch(e => ({ writes: e.message }));
+    check(`budget ${remaining}: skipped cleanly`, r.writes === 0 && w.writes.length === 0 && core.summary.text.includes('skipped') && core.summary.text.includes('300 needed'), core.summary.text);
+  }
+  w.remaining = 300;
+  check('budget at the minimum: runs', (await run(w)).writes > 0);
+}
+
 // Board order, cap, dependencies and golden ranking.
 {
   const w = world();
@@ -416,7 +499,7 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
   const expand = (g) => { const m = g.match(/^(.*?)\{([^}]*)\}(.*)$/); return m ? m[2].split(',').flatMap(x => expand(m[1] + x + m[3])) : [g]; };
   const dead = config.risk.high.flatMap(expand).filter(g => !tracked.some(f => globToRegExp(g).test(f)));
   check('config: every risk glob matches a tracked file', dead.length === 0, dead.join());
-  check('config: limits are numbers, comments off', ['sectionCap', 'quickLines', 'lapseDays', 'staleDays', 'agentReviewLimit'].every(k => config[k] > 0) && config.comment === false);
+  check('config: limits are numbers, comments off', ['sectionCap', 'quickLines', 'lapseDays', 'staleDays', 'agentReviewLimit', 'minRemaining'].every(k => config[k] > 0) && config.comment === false);
   check('config: patterns compile', [...(config.risk.touched || []), ...(config.risk.removed || [])].every(p => new RegExp(p)));
 }
 

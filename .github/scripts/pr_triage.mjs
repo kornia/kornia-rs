@@ -12,6 +12,7 @@ export const PROGRESS = 'status:in-progress';
 export const RISK = 'risk:high';
 const TURNS = [AUTHOR, MAINTAINER, PROGRESS];
 const READY = 'ready-to-merge';
+const REVIEW_AGAIN = 're-review';
 const REQUESTED = 'assignment:requested';
 const UNTRIAGED = 'triage';
 const OPEN_LABELS = ['help wanted', 'good first issue'];
@@ -67,6 +68,7 @@ export function riskReasons(files, changedFiles, risk) {
     if (!readable(f)) { out.add('a source patch could not be read'); continue; }
     const code = changedLines(f).filter(l => !COMMENT_LINE.test(l));
     for (const re of touched) if (code.some(l => re.test(l.slice(1)))) out.add(`changes \`${re.source}\``);
+    // Single lines only: a change inside a signature that spans several lines is not seen.
     // A line that comes back unchanged elsewhere in the file was moved, not removed.
     const added = new Set(code.filter(l => l[0] === '+').map(l => l.slice(1).trim()));
     const gone = code.filter(l => l[0] === '-').map(l => l.slice(1).trim()).filter(l => !added.has(l));
@@ -182,9 +184,10 @@ export function parseResult(message, kind) {
   return { verdict: v.verdict, worst_slowdown: v.worst_slowdown ?? null };
 }
 
-// Titles and logins are pull request text: no markup, no mentions, bounded length.
+// Titles and logins are pull request text: no markup, no mentions, no links, bounded length.
 export function escapeText(s, max = 80) {
-  const t = String(s).replace(/[\r\n]+/g, ' ').replace(/@/g, '').replace(/[\\`*_[\]<>|#~!&]/g, (c) => '\\' + c);
+  const t = String(s).replace(/[\r\n]+/g, ' ').replace(/@/g, '').replace(/[\\`*_[\]<>|#~!&]/g, (c) => '\\' + c)
+    .replace(/:(?=\/\/)/g, '\\:').replace(/www\./gi, (m) => m.slice(0, 3) + '\\.');
   return t.length > max ? t.slice(0, max - 1) + '…' : t;
 }
 
@@ -203,6 +206,14 @@ export function agentLimitReached(reviews, limit, isCore) {
   const last = reviews.filter(r => r.state === 'CHANGES_REQUESTED' && byAgent(r))[limit - 1];
   return Boolean(last) && !reviews.slice(reviews.indexOf(last) + 1)
     .some(r => r.author && isCore(r.author.login) && !byAgent(r) && !(r.state === 'COMMENTED' && !r.body));
+}
+
+// Whether the author has answered the latest of these change requests: GitHub keeps the review
+// decision until the reviewer acts. A newer head commit or a request to the same reviewer counts.
+export function answered(requests, headDate, events) {
+  const last = requests.at(-1);
+  return Boolean(last) && (headDate > last.submittedAt || events.some(e => e.event === 'review_requested'
+    && e.created_at > last.submittedAt && requests.some(r => r.author && e.requested_reviewer && same(r.author.login, e.requested_reviewer.login))));
 }
 
 async function gather(github, owner, repo, pr, ctx) {
@@ -235,11 +246,13 @@ async function gather(github, owner, repo, pr, ctx) {
     ctx.merged.set(login, data.total_count);
   }
   const reviews = g.reviews.nodes;
-  const rabbit = reviews.filter(r => r.author?.login === CODERABBIT).pop();
+  const rabbits = reviews.filter(r => r.author?.login === CODERABBIT), rabbit = rabbits.at(-1);
+  const headDate = g.commits.nodes[0].commit.committedDate;
+  const asksChange = (r) => r.state === 'CHANGES_REQUESTED';
   const authorDates = [
     ...comments.filter(c => c.user && same(c.user.login, login)).map(c => c.created_at),
     ...reviews.filter(r => r.author && same(r.author.login, login)).map(r => r.submittedAt),
-    ...g.commits.nodes.map(c => c.commit.committedDate),
+    headDate,
     pr.created_at,
   ].filter(Boolean);
   const labelled = (name, kinds) => events.filter(e => e.label && e.label.name === name && kinds.includes(e.event)).pop();
@@ -252,10 +265,11 @@ async function gather(github, owner, repo, pr, ctx) {
     golden: config.goldenCheck ? await result(config.goldenCheck, 'golden-result', 'golden') : null,
     bench: config.benchCheck ? await result(config.benchCheck, 'bench-result', 'bench') : null,
     reviewDecision: g.reviewDecision,
+    answered: answered(reviews.filter(asksChange), headDate, events),
     unresolved: g.reviewThreads.nodes.filter(t => !t.isResolved).length,
     threadsUnread: g.reviewThreads.pageInfo.hasNextPage,
     merged: ctx.merged.get(login),
-    rabbit: rabbit ? { state: rabbit.state, onHead: rabbit.commit?.oid === sha } : null,
+    rabbit: rabbit ? { state: rabbit.state, onHead: rabbit.commit?.oid === sha, answered: answered(rabbits.filter(asksChange), headDate, events) } : null,
     agentLimit: agentLimitReached(reviews, config.agentReviewLimit, ctx.isCore),
     lastAuthor: authorDates.sort().pop(),
     defaultsDroppedByBot: lastDefaults?.event === 'unlabeled' && lastDefaults.actor?.login === BOT,
@@ -300,8 +314,13 @@ export function classify(info, { config, required, assignment, now, mainBranch }
   }
   if (info.mergeable === 'CONFLICTING') author.push('merge conflict');
   else if (info.mergeable !== 'MERGEABLE') pending.push('mergeability unknown');
-  if (info.reviewDecision === 'CHANGES_REQUESTED') author.push('open change request');
-  if (info.rabbit?.state === 'CHANGES_REQUESTED') author.push('CodeRabbit requested changes');
+  const settled = !info.threadsUnread && info.unresolved === 0;
+  const requests = [
+    info.reviewDecision === 'CHANGES_REQUESTED' && ['open change request', info.answered],
+    info.rabbit?.state === 'CHANGES_REQUESTED' && ['CodeRabbit requested changes', info.rabbit.answered],
+  ].filter(Boolean);
+  for (const [text, done] of requests) if (!settled || !done) author.push(text);
+  if (requests.length && settled && requests.every(([, done]) => done)) pending.unshift(REVIEW_AGAIN);
   if (info.threadsUnread) author.push('over 100 review threads');
   else if (info.unresolved > 0) author.push(`${info.unresolved} unresolved review threads`);
   rows.push(['CodeRabbit', info.rabbit ? info.rabbit.state.toLowerCase() : 'none', info.rabbit && !info.rabbit.onHead ? 'on an older commit' : '']);
@@ -399,13 +418,13 @@ export function boardBody({ prs, lists, config, owner, repo, core }) {
     `### ${title} (${list.length})`, '', ...(list.length ? list.slice(0, cap).map(line) : ['- none']),
     ...(list.length > cap ? [`- [+${list.length - cap} more](${more})`] : []), '',
   ];
-  const numbers = (list) => (list.length ? `: ${list.slice(0, cap).map(e => `#${e.number}`).join(' ')}${list.length > cap ? ` +${list.length - cap} more` : ''}` : '');
+  const numbers = (list) => (list.length ? `: ${list.slice(0, cap).map(e => `#${e.number}${e.pending.includes(REVIEW_AGAIN) ? ` (${REVIEW_AGAIN})` : ''}`).join(' ')}${list.length > cap ? ` +${list.length - cap} more` : ''}` : '');
   const outside = prs.filter(p => !p.core).sort((a, b) => a.number - b.number);
   const review = (p) => ({ ...p, note: [p.merge && '**ready to merge**', p.risk.length && p.golden && `golden ${p.golden}`, `+${p.additions} -${p.deletions}`, p.dependencies && 'changes dependencies', ...p.pending.filter(x => !(p.risk.length && x.startsWith('golden')))].filter(Boolean).join(', ') });
   const ready = outside.filter(p => p.state === 'ready').map(review);
   const low = ready.filter(p => !p.risk.length), high = ready.filter(p => p.risk.length);
   const isQuick = (p) => !p.pending.length && !p.dependencies && p.size <= config.quickLines;
-  const waiting = outside.filter(p => p.state === 'author').map(p => ({ ...p, note: p.author[0] }));
+  const waiting = outside.filter(p => p.state === 'author').map(p => ({ ...p, note: [p.author[0], ...p.maintainer].join('; ') }));
   const state = (s) => outside.filter(p => p.state === s);
   const others = waiting.filter(p => !p.risk.length), drafts = state('draft'), cores = prs.filter(p => p.core);
   const mine = `label:"${MAINTAINER}"`, theirs = `label:"${AUTHOR}"`;
@@ -414,7 +433,7 @@ export function boardBody({ prs, lists, config, owner, repo, core }) {
     ...section('Quick merges', low.filter(isQuick).sort((a, b) => a.size - b.size || a.number - b.number), url('pulls', `${mine} -label:"${RISK}"`)),
     ...section('Other low-risk pull requests', low.filter(p => !isQuick(p)), url('pulls', `${mine} -label:"${RISK}"`)),
     ...section('High-risk pull requests ready for review', high.sort(goldenFirst), url('pulls', `${mine} label:"${RISK}"`)),
-    ...section('Needs a maintainer action', state('maintainer').map(p => ({ ...p, note: p.maintainer.join('; ') })), url('pulls', mine)),
+    ...section('Needs a maintainer action', state('maintainer').map(p => ({ ...p, note: [...p.maintainer, ...p.pending.filter(x => x === REVIEW_AGAIN)].join('; ') })), url('pulls', mine)),
     ...section('Assignment requests', lists.asks, url('issues', `label:"${REQUESTED}"`)),
     ...section('Untriaged issues', lists.untriaged, url('issues', `label:"${UNTRIAGED}"`)),
     ...section('Lapsed assignments', lists.lapsed, url('issues', 'assignee:*')),
@@ -438,9 +457,15 @@ function countRequests(github) {
 }
 
 export async function triage({ github: client, context, core, gateYaml, config, live, now = Date.now() }) {
+  const { owner, repo } = context.repo;
+  // Free to read. Stopping here leaves the hourly budget to the workflows that gate pull requests.
+  const { remaining } = (await client.request('GET /rate_limit')).data.resources.core;
+  if (!(remaining >= config.minRemaining)) {
+    await core.summary.addRaw(`### PR triage: skipped\n\n${remaining} REST requests left this hour, ${config.minRemaining} needed. Nothing was read or written.\n`).write();
+    return { writes: 0, log: [], board: null, requests: { rest: 0, graphql: 0 } };
+  }
   const requests = countRequests(client);
   const github = remembering(client);
-  const { owner, repo } = context.repo;
   const mainBranch = context.payload?.repository?.default_branch || 'main';
   const log = [];
   let writes = 0;

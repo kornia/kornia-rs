@@ -6,12 +6,11 @@ name: PR triage
 # the default branch and reads pull requests through the API only. Writes only when the
 # repository variable PR_TRIAGE_LIVE is 'true'; a dispatch is a dry run unless dry_run is false.
 on:
-  # A run reads every open pull request, about 290 of the roughly 1000 REST requests an hour the
-  # token allows, so pushes, label changes and finished checks wait for the schedule.
-  pull_request_target:
-    types: [opened, reopened, ready_for_review, converted_to_draft]
+  # No pull request trigger: a run reads every open pull request, about 290 of the roughly 1000
+  # REST requests an hour that all workflows here share, so several pull requests opened in one
+  # hour would starve the checks that gate merges. A new pull request is labelled within the hour.
   schedule:
-    - cron: "23 */3 * * *"
+    - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -31,6 +30,7 @@ jobs:
   triage:
     name: Triage
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: write
