@@ -20,7 +20,9 @@ use crate::{
 /// # Errors
 ///
 /// Returns an error if the file cannot be read or decoded, has no supported RGB layer,
-/// exceeds the decoder's image size limit, or the output cannot be allocated.
+/// declares dimensions above the decoder's image size limit in any layer, or the output
+/// cannot be allocated. The decoder reads block-offset tables for all layers, including
+/// layers whose pixels it skips.
 ///
 /// # Example
 ///
@@ -36,7 +38,7 @@ use crate::{
 pub fn read_image_exr_rgb32f(file_path: impl AsRef<Path>) -> Result<Rgbf32, IoError> {
     let file = BufReader::new(File::open(file_path)?);
     let chunks = exr::block::read(file, true).map_err(exr_io_error)?;
-    // The decoder selects the first compatible layer and reads from the checked headers.
+    // Bound layer dimensions before exr reads the offset tables for every layer.
     for header in chunks.headers() {
         check_image_dimensions(header.layer_size.width(), header.layer_size.height())?;
     }
