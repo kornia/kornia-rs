@@ -7,7 +7,8 @@ name: Issue assignment gate
 # code; it reads the API only. Keep this file identical in kornia-rs and kornia-slam;
 # .github/scripts/test_issue_assignment.mjs tests the script offline.
 # A core maintainer's new issue starts reserved for them, and one reply answers an outside
-# request to be assigned to an issue that is taken, or from someone at the open-work limits.
+# request to be assigned to an issue that is taken or `risk:high`, or from someone at the
+# open-work limits.
 on:
   pull_request_target:
     types: [opened, reopened, edited]
@@ -299,7 +300,8 @@ jobs:
             const QUEUE = (label) => `https://github.com/${owner}/${repo}/issues?q=${encodeURIComponent(`is:issue is:open label:"${label}" no:assignee`)}`;
 
             // One reply per person and issue to an outside ask that cannot be granted: the issue is
-            // taken, or the asker is at the open-work limits. It never promises an assignment.
+            // taken, it is `risk:high`, or the asker is at the open-work limits. It never promises
+            // an assignment.
             const answerAsk = async () => {
               const { issue: event, comment } = context.payload;
               const who = comment.user.login;
@@ -313,7 +315,8 @@ jobs:
               const prs = (await openPrsBy(who)).length;
               const held = (await github.paginate(github.rest.issues.listForRepo, { owner, repo, state: 'open', assignee: who, per_page: 100 })).filter(i => !i.pull_request).length;
               const full = prs >= MAX_OPEN_PRS || held >= MAX_OPEN_ASSIGNMENTS;
-              if (logins.length === 0 && !full) return;
+              const delicate = issue.labels.some(l => same(typeof l === 'string' ? l : l.name, 'risk:high'));
+              if (logins.length === 0 && !delicate && !full) return;
               const tag = `<!-- assignment-ask:${who.toLowerCase()} -->`;
               const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: n, per_page: 100 });
               if (comments.some(c => c.user && c.user.login === BOT && (c.body || '').includes(tag))) return;
@@ -322,8 +325,11 @@ jobs:
                 lines.push(logins.every(isCore)
                   ? 'This issue is reserved for a core maintainer, so it is not open for requests or outside pull requests.'
                   : 'This issue is already assigned to someone else.', '');
+              } else if (delicate) {
+                lines.push('This issue is labelled `risk:high`: it changes delicate code, so a core maintainer picks who works on it and assigns it by hand. It is not open for requests.', '');
               }
-              if (full) {
+              // The limit text ends in "ask again", which is wrong on a hand-assigned issue.
+              if (full && !delicate) {
                 lines.push(`You already have ${prs} open pull requests and ${held} open assigned issues in this repository; the limits are ${MAX_OPEN_PRS} and ${MAX_OPEN_ASSIGNMENTS}. Please finish or close your current work first, then ask again.`, '');
               }
               lines.push(`Issues open to contributors have no assignee and carry the [help wanted](${QUEUE('help wanted')}) or [good first issue](${QUEUE('good first issue')}) label. How assignment works: [AI_POLICY.md, section 6](${POLICY}).`);

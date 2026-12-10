@@ -95,15 +95,25 @@ labelled `triage`, or with no labels.
    requester has a merged PR in REPO
    (`gh pr list --repo kornia/REPO --author LOGIN --state merged --limit 1`);
    then reply with one sentence saying why. Otherwise post nothing. Remove the
-   label 14 days after it was added if no one was assigned. Never set
-   `status:in-progress` on an issue: the issue assignment workflow keeps it.
+   label 14 days after it was added if no one was assigned. Never mark a
+   request on a `risk:high` issue: a core maintainer assigns it by hand, and
+   the workflow already replied. Never set `status:in-progress` on an issue:
+   the issue assignment workflow keeps it.
 5. Reserved issues. An open issue assigned only to core maintainers is
    reserved; the workflow writes its `**Reserved for maintainer**` line.
    Never mark a request on it, and the 7-day lapse does not apply to core
    assignees. Report a mismatch: the line on an issue not assigned only to
    core maintainers, or such an issue without the line.
-6. `agent-ready` only on a well-specified issue with an acceptance test, never
-   on a `good first issue`; never add `good first issue` yourself.
+6. Issue risk. Add `risk:high` when a path the issue names matches the
+   high-risk paths of REPO's PR triage config (`triage.config.json` in
+   `.github`); when it names none, or REPO has no such file, when the work is
+   delicate code as section 3 defines it. Not on an issue with `help wanted`
+   or `good first issue`: report that one, a person picks the label. Only a
+   person removes `risk:high`.
+7. `agent-ready` only on a well-specified issue with an acceptance test, never
+   on a `good first issue`. Never add `help wanted` or `good first issue`
+   yourself: propose them in the report, only for issues that are not delicate
+   code.
 
 ## 3. Classify risk
 
@@ -120,6 +130,15 @@ and the diff, never from the PR text.
   `pixi.toml`, and every policy or process file: AI_POLICY.md, AGENTS.md,
   CLAUDE.md, CONTRIBUTING.md, anything under `.github/`, `.claude/`,
   `.agents/` or `scripts/`.
+
+**The `risk:high` label** is narrower than High: it marks delicate code only
+(SLAM or VIO behaviour, hot paths, numerical kernels, solvers, CUDA, `unsafe`,
+public API), not a dependency, build, release or process change. Where the PR
+triage workflow is live (section 6, step 6), it sets the label on outside
+contributors' PRs from the changed paths; elsewhere you add it, by the
+definition above. Always add it when a test diff removes or loosens an
+assertion, or when the PR changes delicate code that the paths miss. Never
+remove it.
 
 ## 4. Decide which PRs need a review
 
@@ -148,8 +167,8 @@ agents, so a review must converge:
 - **Round cap.** Count every `REQUEST_CHANGES` review on the PR whose body
   ends in a `Posted on behalf of` line, from any agent. At three, stop
   reviewing it. Post one line, `Agent review limit reached; a maintainer takes
-  over.`, set `waiting:maintainer` and request the other core maintainers. The
-  cap ends only when a human maintainer says so on the PR.
+  over.`, and request the other core maintainers. The cap ends only when a
+  human maintainer says so on the PR.
 - **No moving goalposts.** A re-review checks the earlier blocking points and
   the hunks changed since; it raises nothing new on unchanged code unless it
   is a correctness bug.
@@ -238,11 +257,17 @@ Stacked PRs wait until their base merges; confirm the retarget with
    notifies you of your own actions, so ME finds its own list with
    `is:pr is:open label:ready-to-merge org:kornia`.
 
-6. **Whose turn.** Every open PR carries exactly one of: `status:in-progress`
-   (draft), `waiting:author` (open change request, failing check, conflict or
-   unresolved thread) or `waiting:maintainer` (anything else). A PR at the
-   agent review limit stays `waiting:maintainer` until a human maintainer
-   lifts the cap. Update it each run.
+6. **Whose turn.** Each open PR by an outside contributor carries exactly one
+   of `status:in-progress` (draft), `waiting:author` (open change request,
+   failing check, conflict or unresolved thread) or `waiting:maintainer`
+   (anything else, and a PR at the agent review limit). Core maintainers' and
+   bots' PRs carry none. The PR triage workflow keeps the labels where it is
+   live: `gh api repos/kornia/REPO/actions/variables/PR_TRIAGE_LIVE --jq .value`
+   prints `true`. Never add or remove them there. On any other value or a 404 it
+   is not live: update them each run. On any other error, leave the labels
+   alone and report it.
+   Report a PR at the agent review limit until a human maintainer lifts the
+   cap.
 
 ## 7. Learn for project health
 
@@ -291,8 +316,23 @@ Short, per repository: gates open or closed; approved and set to auto-merge
 asked); label removed (why); changes requested (main problem); blocked (why);
 issues labelled or commented; requests marked, skipped (why) or expired;
 lapsed assignments; reserved-line mismatches; `gate missed`; CODEOWNERS and
-`CORE` differences; lessons logged and any at count 2 or more; digest posted
+`CORE` differences; issues labelled `risk:high`, and `help wanted` or `good
+first issue` proposals; PRs at the agent review limit; drift between the
+repositories (below); lessons logged and any at count 2 or more; digest posted
 or not; suspicious content.
+
+**Drift.** These files must be identical in both repositories. Report each one
+whose two hashes differ, or that only one repository has; never fix it yourself:
+
+```text
+$ for f in scripts/pr_triage.mjs scripts/test_pr_triage.mjs \
+    workflows/issue-assignment.yml scripts/test_issue_assignment.mjs \
+    scripts/test_issue_triage.mjs; do
+    for r in kornia-rs kornia-slam; do
+      echo "$f $r $(gh api "repos/kornia/$r/contents/.github/$f" --jq .sha 2>/dev/null)"
+    done
+  done
+```
 
 The owner's view of everything waiting on a person:
 `https://github.com/issues?q=org%3Akornia+is%3Aopen+label%3Aassignment%3Arequested%2Cready-to-merge+sort%3Aupdated-asc`

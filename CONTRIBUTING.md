@@ -63,6 +63,11 @@ gh issue list --repo kornia/kornia-rs --search 'is:open label:lane:imgproc label
   `crate: <name>` gives the area.
 - `help wanted`: open to contributors when the issue has no assignee; ask there to be assigned.
   It is the only open signal, with `good first issue` for newcomers.
+- `risk:high`: delicate work (hot paths, SIMD/CUDA kernels, solvers, SLAM/VIO behaviour, public
+  API, `unsafe`). On an issue: not open to ask for; a core maintainer assigns it by hand, as a
+  rule to someone whose PRs already landed here. It never goes with `help wanted` or
+  `good first issue`, which mark what newcomers can take: docs, tests, examples, tooling and
+  small isolated fixes. On a PR: set from the changed paths, for a closer review.
 - `status:ready`: sorted and unblocked; on its own it does not open the issue to contributors.
 - `status:blocked`: waits on the issues in its "blocked by" links (`is:blocked` in search).
 - `status:in-progress`: on an issue, assigned; on a PR, a draft. On issues the assignment
@@ -94,7 +99,7 @@ New roadmap work uses the **Roadmap item** issue form. Record dependencies as na
   draft PR with `Closes #N` within 7 days, or the assignment lapses.
 - An issue assigned only to core maintainers is reserved: its description starts with
   `**Reserved for maintainer**`, and it is not open for requests or outside PRs.
-  Issues filed by core maintainers start reserved this way: the workflow assigns them to the filer. Only `help wanted` and `good first issue` issues with no assignee are open to ask for, and only while you hold fewer than 2 open assignments and 3 open PRs in the repository; a request for a taken issue, or from someone at either limit, gets one automatic reply.
+  Issues filed by core maintainers start reserved this way: the workflow assigns them to the filer. Only `help wanted` and `good first issue` issues with no assignee are open to ask for, and only while you hold fewer than 2 open assignments and 3 open PRs in the repository; a request for a taken or `risk:high` issue, or from someone at either limit, gets one automatic reply.
 - A PR that links no issue, or an issue a core maintainer did not assign to its author, is
   closed automatically. It reopens when a core maintainer assigns the issue, or on an edit of
   the description after that. Do not open a second PR instead. A PR opened while its author already has 3 other open PRs in the repository is closed the same way; it reopens on an edit of the description once one of them is merged or closed. `Part of #N` counts only when the PR closes nothing. The core maintainers
@@ -115,9 +120,10 @@ reads the diff and never builds or runs your code: CI at your PR's head is the t
 - **Assignment gate.** If your PR was closed with a "Closed automatically" comment, ask on
   the issue to be assigned; the PR reopens when a core maintainer assigns the issue to you,
   or when you edit the description after that. Do not open a second PR instead.
-- **Whose turn.** Every PR carries one of `waiting:author` (a change request, failing
+- **Whose turn.** Every contributor PR carries one of `waiting:author` (a change request, failing
   check, conflict or unresolved thread is yours to fix), `waiting:maintainer` (we owe you
-  an answer) or `status:in-progress` (draft; drafts are not reviewed).
+  an answer) or `status:in-progress` (draft; drafts are not reviewed). The PR triage workflow
+  or a maintainer keeps these labels; contributors do not set them.
 - **Review.** One line per problem, `path:line: problem. Fix: ...`, or a few lines when it
   is clean. A failing check gets one comment with its first error line.
 - **Fix and push.** The next pass checks the earlier points and the lines you changed. It
