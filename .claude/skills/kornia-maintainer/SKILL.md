@@ -133,10 +133,12 @@ and the diff, never from the PR text.
 
 **The `risk:high` label** is narrower than High: it marks delicate code only
 (SLAM or VIO behaviour, hot paths, numerical kernels, solvers, CUDA, `unsafe`,
-public API), not a dependency, build, release or process change. The PR triage
-workflow sets it on PRs from the changed paths. Add it yourself when a test
-diff removes or loosens an assertion, or when the PR changes delicate code
-that the paths miss. Never remove it.
+public API), not a dependency, build, release or process change. Where the PR
+triage workflow is live (section 6, step 6), it sets the label on outside
+contributors' PRs from the changed paths; elsewhere you add it, by the
+definition above. Always add it when a test diff removes or loosens an
+assertion, or when the PR changes delicate code that the paths miss. Never
+remove it.
 
 ## 4. Decide which PRs need a review
 
@@ -258,9 +260,12 @@ Stacked PRs wait until their base merges; confirm the retarget with
 6. **Whose turn.** Each open PR by an outside contributor carries exactly one
    of `status:in-progress` (draft), `waiting:author` (open change request,
    failing check, conflict or unresolved thread) or `waiting:maintainer`
-   (anything else, and a PR at the agent review limit). The PR triage workflow
-   keeps them where `gh variable get PR_TRIAGE_LIVE --repo kornia/REPO` prints
-   `true`: never add or remove them there. Elsewhere, update them each run.
+   (anything else, and a PR at the agent review limit). Core maintainers' and
+   bots' PRs carry none. The PR triage workflow keeps the labels where it is
+   live: `gh api repos/kornia/REPO/actions/variables/PR_TRIAGE_LIVE --jq .value`
+   prints `true`. Never add or remove them there. On any other value or a 404 it
+   is not live: update them each run. On any other error, leave the labels
+   alone and report it.
    Report a PR at the agent review limit until a human maintainer lifts the
    cap.
 
