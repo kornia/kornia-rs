@@ -131,6 +131,9 @@ function mock(w) {
     graphql: async (q, v) => {
       if (q.startsWith('mutation')) { wr('pin'); return {}; }
       // `older` holds earlier pages of reviews, newest page first; a cursor is an index into it.
+      // The mock answers in full, so a query that stops asking for a field must fail here.
+      const asks = v.c === undefined ? ['headRefOid', 'reviews(last:100)', 'hasPreviousPage startCursor', 'commits(last:100){nodes{commit{oid committedDate parents{totalCount}}}}'] : ['reviews(last:100,before:$c)', 'hasPreviousPage startCursor'];
+      for (const part of asks) if (!q.includes(part)) throw new Error(`the query lacks ${part}`);
       const older = w.older[v.n] || [], page = v.c === undefined ? 0 : Number(v.c) + 1;
       const reviews = { pageInfo: { hasPreviousPage: page < older.length, startCursor: String(page) }, nodes: page ? older[page - 1] : w.reviews[v.n] };
       if (page) return { repository: { pullRequest: { reviews } } };
@@ -262,6 +265,12 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
     check(`revoke, ${name}: 0 writes`, w.writes.length === 0, w.writes);
   }
   check('revoke, dry run: the intended write is in the summary', (await push(w, 1, 'alice', { live: false })).core.summary.text.includes('would remove changes-defaults from #1'));
+  for (const who of ['alice', 'ducha-aiki']) {
+    const o = world();
+    addPr(o, 1, 'alice', { labels: ['changes-defaults'] });
+    await push(o, 1, who, { action: 'reopened' });
+    check(`revoke, reopened by ${who}: dropped`, o.writes.join() === dropped, o.writes);
+  }
   const r = await push(w, 1, 'alice');
   check('revoke, non-core push with the budget spent: dropped, nothing else', w.writes.join() === dropped && r.writes === 1 && w.prs[1].labels.map(l => l.name).join() === 'bug', w.writes);
   w.remaining = 900;

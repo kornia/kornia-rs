@@ -213,7 +213,8 @@ export function agentLimitReached(reviews, limit, isCore) {
 // Whether the author has answered the latest of these change requests: GitHub keeps the review
 // decision until the reviewer acts. A new request to that reviewer counts, and so does a commit
 // made after the review or placed after the reviewed one, which the reviewer has not seen even if
-// its date is older. Merge commits do not count: merging the main branch answers nothing.
+// its date is older. Merge commits do not count: merging the main branch answers nothing. A rebase
+// does count, because it gives every commit a new date.
 export function answered(requests, commits, events) {
   const last = requests.at(-1);
   if (!last) return false;
@@ -493,14 +494,16 @@ function recorder(github, { owner, repo }, live) {
   return out;
 }
 
-// A push by an outsider ends the approval of changed defaults. Only that push's own run knows who
-// pushed, so the workflow calls this in a job of its own that no queue drops and no request budget
-// stops, apart from `triage`.
+// A push by an outsider ends the approval of changed defaults, and so does a reopening by anyone: a
+// push to a closed pull request sends no event. Only that event's own run knows, so kornia-slam
+// calls this in a job of its own, which no queue drops and `minRemaining` does not stop; kornia-rs
+// has no such label. If the job fails, run it again by hand. A reopening by the assignment gate
+// starts no workflow and is not seen.
 export async function revokeDefaults({ github, context, core, gateYaml, config, live }) {
   const { action, sender, pull_request: pr } = context.payload;
   const out = recorder(github, context.repo, live);
   const outside = !coreFromGate(gateYaml).some(c => same(c, sender.login));
-  if (context.eventName === 'pull_request_target' && action === 'synchronize' && outside
+  if (context.eventName === 'pull_request_target' && (action === 'reopened' || (action === 'synchronize' && outside))
       && pr.labels.some(l => l.name === config.defaultsLabel)) await out.removeLabel(pr.number, config.defaultsLabel);
   await core.summary.addRaw(`### Approval of changed defaults\n\n- ${out.log[0] || 'nothing to remove'}\n`).write();
   return { writes: out.writes, log: out.log };
