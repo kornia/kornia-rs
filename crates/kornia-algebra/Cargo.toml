@@ -18,21 +18,24 @@ name = "bench_linalg"
 [[bench]]
 harness = false
 name = "bench_l2_line"
+required-features = ["std"]
 
 [[bench]]
 harness = false
 name = "bench_umeyama"
+required-features = ["std"]
 
 [[bench]]
 harness = false
 name = "bench_simd_lanes"
 
 [dependencies]
-approx = { workspace = true, optional = true }
-glam = { workspace = true }
-nalgebra = { workspace = true }
-rand = { workspace = true }
-thiserror = { workspace = true }
+approx = { version = "0.5", default-features = false, optional = true }
+glam = { version = "0.33", default-features = false, features = ["all-types", "nostd-libm"] }
+nalgebra = { version = "0.35", default-features = false, features = ["macros", "libm"] }
+num-traits = { version = "0.2", default-features = false, features = ["libm"] }
+rand = { workspace = true, optional = true }
+thiserror = { version = "2", default-features = false }
 
 [dev-dependencies]
 approx = { workspace = true }
@@ -41,4 +44,13 @@ faer = { workspace = true }
 wide = { workspace = true }
 
 [features]
+default = ["std", "rand"]
+std = [
+  "approx?/std",
+  "glam/std",
+  "nalgebra/std",
+  "num-traits/std",
+  "thiserror/std",
+]
+rand = ["dep:rand", "std"]
 approx = ["dep:approx"]
