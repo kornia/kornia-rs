@@ -25,13 +25,12 @@
     ],
     "high": [
       "crates/**/src/**/kernels.rs",
-      "crates/kornia-imgproc/src/{simd,cuda,features,color,resize,warp,filter,morphology}/**",
-      "crates/kornia-imgproc/src/{pyramid,optical_flow_pyr_lk}{.rs,/**}",
+      "crates/{kornia-imgproc,kornia-calib,kornia-apriltag,kornia-oxide-kernels,kornia-tensor,kornia-image}/src/**",
       "crates/kornia-algebra/src/{optim,linalg,lie}/**",
-      "crates/kornia-3d/src/{pnp,ransac,pose,registration,linalg}/**",
-      "crates/kornia-3d/src/{linalg,ba,ba_affine,ba_schur,pgo}.rs",
-      "crates/{kornia-oxide-kernels,kornia-tensor,kornia-image}/src/**",
-      "**/{avx2,neon,*cuda*}.rs"
+      "crates/kornia-algebra/src/simd.rs",
+      "crates/kornia-3d/src/{pnp,ransac,pose,registration,linalg,tsdf,stereo,voxel}/**",
+      "crates/kornia-3d/src/{linalg,parallel,ba,ba_affine,ba_schur,pgo}.rs",
+      "**/{avx2,neon,*_neon,*cuda*}.rs"
     ],
     "exempt": [
       "**/{tests,benches,examples}/**",
