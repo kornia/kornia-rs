@@ -31,11 +31,11 @@ name = "bench_simd_lanes"
 
 [dependencies]
 approx = { version = "0.5", default-features = false, optional = true }
-glam = { version = "0.33", default-features = false, features = ["all-types", "nostd-libm"] }
+glam = { version = "0.34", default-features = false, features = ["all-types", "nostd-libm"] }
 nalgebra = { version = "0.35", default-features = false, features = ["macros", "libm"] }
-num-traits = { version = "0.2", default-features = false, features = ["libm"] }
+num-traits = { workspace = true, features = ["libm"] }
 rand = { workspace = true, optional = true }
-thiserror = { version = "2", default-features = false }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 approx = { workspace = true }

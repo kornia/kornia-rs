@@ -35,8 +35,8 @@
 //! `kornia-algebra` supports `#![no_std]` when default features are disabled (`default-features = false`).
 //!
 //! - **`std`** (enabled by default): Enables standard-library float math and `std`-dependent APIs:
-//!   [`optim`], dynamic matrices/vectors (`DMatF32`, `DMatF64`, `DVecF32`, `DVecF64`), and
-//!   [`linalg::rigid::RobustUmeyamaConfig`] / [`linalg::rigid::umeyama_f64_robust`].
+//!   `optim`, dynamic matrices/vectors (`DMatF32`, `DMatF64`, `DVecF32`, `DVecF64`), and
+//!   `linalg::rigid::RobustUmeyamaConfig` / `linalg::rigid::umeyama_f64_robust`.
 //! - **`rand`** (enabled by default, implies `std`): Enables `from_random()` constructors on Lie groups.
 //! - **`approx`**: Enables `approx` relative-equality trait implementations.
 //!

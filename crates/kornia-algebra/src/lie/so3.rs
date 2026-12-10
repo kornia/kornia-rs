@@ -224,8 +224,8 @@ impl SO3F32 {
     /// let rot = SO3F32::IDENTITY;
     /// assert_eq!(rot.angle(), 0.0);
     ///
-    /// let rot_90 = SO3F32::exp(Vec3AF32::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0));
-    /// assert!((rot_90.angle() - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    /// let rot_90 = SO3F32::exp(Vec3AF32::new(core::f32::consts::FRAC_PI_2, 0.0, 0.0));
+    /// assert!((rot_90.angle() - core::f32::consts::FRAC_PI_2).abs() < 1e-6);
     /// ```
     #[inline]
     pub fn angle(&self) -> f32 {
@@ -657,8 +657,8 @@ impl SO3F64 {
     /// let rot = SO3F64::IDENTITY;
     /// assert_eq!(rot.angle(), 0.0);
     ///
-    /// let rot_90 = SO3F64::exp(Vec3F64::new(std::f64::consts::FRAC_PI_2, 0.0, 0.0));
-    /// assert!((rot_90.angle() - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    /// let rot_90 = SO3F64::exp(Vec3F64::new(core::f64::consts::FRAC_PI_2, 0.0, 0.0));
+    /// assert!((rot_90.angle() - core::f64::consts::FRAC_PI_2).abs() < 1e-12);
     /// ```
     #[inline]
     pub fn angle(&self) -> f64 {
