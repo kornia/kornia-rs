@@ -1,0 +1,1 @@
+`kornia-apriltag` now accumulates line-fit prefix sums (`LineFit`) and evaluates quad segmentation / line fitting in `f64` across scalar, NEON, and AVX2 paths, preventing catastrophic cancellation on large tags far from the image origin.
