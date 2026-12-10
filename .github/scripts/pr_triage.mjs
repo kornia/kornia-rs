@@ -191,11 +191,13 @@ export function escapeText(s, max = 80) {
   return t.length > max ? t.slice(0, max - 1) + '…' : t;
 }
 
+const REVIEWS = 'pageInfo{hasPreviousPage startCursor} nodes{author{login} state submittedAt body commit{oid}}';
 const PR_QUERY = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
   headRefOid additions deletions changedFiles mergeable reviewDecision
   reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}
-  reviews(last:100){nodes{author{login} state submittedAt body commit{oid}}}
-  commits(last:1){nodes{commit{committedDate}}}}}}`;
+  reviews(last:100){${REVIEWS}}
+  commits(last:100){nodes{commit{oid committedDate parents{totalCount}}}}}}}`;
+const OLDER_REVIEWS = `query($o:String!,$r:String!,$n:Int!,$c:String!){repository(owner:$o,name:$r){pullRequest(number:$n){reviews(last:100,before:$c){${REVIEWS}}}}}`;
 
 const AGENT_LINE = /^[\s*_]*(?:<sub>)?Posted on behalf of\b/im;
 // The agent review limit: after `limit` change requests posted by agents a person takes over, until
@@ -209,18 +211,34 @@ export function agentLimitReached(reviews, limit, isCore) {
 }
 
 // Whether the author has answered the latest of these change requests: GitHub keeps the review
-// decision until the reviewer acts. A newer head commit or a new request to that reviewer counts.
-export function answered(requests, headDate, events) {
+// decision until the reviewer acts. A new request to that reviewer counts, and so does a commit
+// made after the review or placed after the reviewed one, which the reviewer has not seen even if
+// its date is older. Merge commits do not count: merging the main branch answers nothing.
+export function answered(requests, commits, events) {
   const last = requests.at(-1);
-  return Boolean(last) && (headDate > last.submittedAt || events.some(e => e.event === 'review_requested'
-    && e.created_at > last.submittedAt && last.author && e.requested_reviewer && same(last.author.login, e.requested_reviewer.login)));
+  if (!last) return false;
+  const reviewed = commits.findIndex(c => c.oid === last.commit?.oid);
+  return commits.some((c, k) => c.parents.totalCount < 2 && (c.committedDate > last.submittedAt || (reviewed >= 0 && k > reviewed)))
+    || events.some(e => e.event === 'review_requested' && e.created_at > last.submittedAt
+      && last.author && e.requested_reviewer && same(last.author.login, e.requested_reviewer.login));
+}
+
+// All reviews, oldest first: an old agent review still counts toward the agent review limit.
+async function allReviews(github, vars, page) {
+  const out = [...page.nodes];
+  while (page.pageInfo.hasPreviousPage) {
+    page = (await github.graphql(OLDER_REVIEWS, { ...vars, c: page.pageInfo.startCursor })).repository.pullRequest.reviews;
+    out.unshift(...page.nodes);
+  }
+  return out;
 }
 
 async function gather(github, owner, repo, pr, ctx) {
   const { config } = ctx;
   const n = pr.number, login = pr.user.login;
   const read = (fn, params) => github.paginate(fn, { owner, repo, ...params, per_page: 100 });
-  const g = (await github.graphql(PR_QUERY, { o: owner, r: repo, n })).repository.pullRequest;
+  const vars = { o: owner, r: repo, n };
+  const g = (await github.graphql(PR_QUERY, vars)).repository.pullRequest;
   const sha = g.headRefOid; // the listed head may be older than the files and reviews read here
   const files = await read(github.rest.pulls.listFiles, { pull_number: n });
   const runs = await read(github.rest.checks.listForRef, { ref: sha });
@@ -246,14 +264,14 @@ async function gather(github, owner, repo, pr, ctx) {
     const { data } = await github.request('GET /search/issues', { q: `org:${owner} is:pr is:merged author:${login}`, per_page: 1 });
     ctx.merged.set(login, data.total_count);
   }
-  const reviews = g.reviews.nodes;
+  const reviews = await allReviews(github, vars, g.reviews);
   const rabbits = reviews.filter(r => r.author?.login === CODERABBIT), rabbit = rabbits.at(-1);
-  const headDate = g.commits.nodes[0].commit.committedDate;
+  const commits = g.commits.nodes.map(c => c.commit);
   const asksChange = (r) => r.state === 'CHANGES_REQUESTED';
   const authorDates = [
     ...comments.filter(c => c.user && same(c.user.login, login)).map(c => c.created_at),
     ...reviews.filter(r => r.author && same(r.author.login, login)).map(r => r.submittedAt),
-    headDate,
+    commits.at(-1)?.committedDate,
     pr.created_at,
   ].filter(Boolean);
   const labelled = (name, kinds) => events.filter(e => e.label && e.label.name === name && kinds.includes(e.event)).pop();
@@ -266,11 +284,11 @@ async function gather(github, owner, repo, pr, ctx) {
     golden: config.goldenCheck ? await result(config.goldenCheck, 'golden-result', 'golden') : null,
     bench: config.benchCheck ? await result(config.benchCheck, 'bench-result', 'bench') : null,
     reviewDecision: g.reviewDecision,
-    answered: answered(reviews.filter(asksChange), headDate, events),
+    answered: answered(reviews.filter(asksChange), commits, events),
     unresolved: g.reviewThreads.nodes.filter(t => !t.isResolved).length,
     threadsUnread: g.reviewThreads.pageInfo.hasNextPage,
     merged: ctx.merged.get(login),
-    rabbit: rabbit ? { state: rabbit.state, onHead: rabbit.commit?.oid === sha, answered: answered(rabbits.filter(asksChange), headDate, events) } : null,
+    rabbit: rabbit ? { state: rabbit.state, onHead: rabbit.commit?.oid === sha, answered: answered(rabbits.filter(asksChange), commits, events) } : null,
     agentLimit: agentLimitReached(reviews, config.agentReviewLimit, ctx.isCore),
     lastAuthor: authorDates.sort().pop(),
     defaultsDroppedByBot: lastDefaults?.event === 'unlabeled' && lastDefaults.actor?.login === BOT,
@@ -457,38 +475,51 @@ function countRequests(github) {
   return count;
 }
 
-export async function triage({ github: client, context, core, gateYaml, config, live, now = Date.now() }) {
-  const { owner, repo } = context.repo;
-  const log = [];
-  let writes = 0;
-  const write = async (what, fn) => {
-    log.push(`${live ? 'did' : 'would'} ${what}`);
-    writes++;
+// Every write goes through `write`: always logged, sent only when live.
+function recorder(github, { owner, repo }, live) {
+  const out = { log: [], writes: 0 };
+  out.write = async (what, fn) => {
+    out.log.push(`${live ? 'did' : 'would'} ${what}`);
+    out.writes++;
     if (live) return fn();
   };
-  const removeLabel = (n, name) => write(`remove ${name} from #${n}`, async () => {
+  out.removeLabel = (n, name) => out.write(`remove ${name} from #${n}`, async () => {
     try {
-      await client.rest.issues.removeLabel({ owner, repo, issue_number: n, name });
+      await github.rest.issues.removeLabel({ owner, repo, issue_number: n, name });
     } catch (e) {
       if (e.status !== 404) throw e; // already gone
     }
   });
+  return out;
+}
+
+// A push by an outsider ends the approval of changed defaults. Only that push's own run knows who
+// pushed, so the workflow calls this in a job of its own that no queue drops and no request budget
+// stops, apart from `triage`.
+export async function revokeDefaults({ github, context, core, gateYaml, config, live }) {
+  const { action, sender, pull_request: pr } = context.payload;
+  const out = recorder(github, context.repo, live);
+  const outside = !coreFromGate(gateYaml).some(c => same(c, sender.login));
+  if (context.eventName === 'pull_request_target' && action === 'synchronize' && outside
+      && pr.labels.some(l => l.name === config.defaultsLabel)) await out.removeLabel(pr.number, config.defaultsLabel);
+  await core.summary.addRaw(`### Approval of changed defaults\n\n- ${out.log[0] || 'nothing to remove'}\n`).write();
+  return { writes: out.writes, log: out.log };
+}
+
+export async function triage({ github: client, context, core, gateYaml, config, live, now = Date.now() }) {
+  const { owner, repo } = context.repo;
   const CORE = coreFromGate(gateYaml);
   const isCore = (l) => CORE.some(c => same(c, l));
-  // A push by an outsider ends the approval of changed defaults. Only this run sees the push, so
-  // this comes before anything that can stop the run.
-  const event = context.eventName === 'pull_request_target' ? context.payload : null;
-  const revoked = event?.action === 'synchronize' && !isCore(event.sender.login)
-    && event.pull_request.labels.some(l => l.name === config.defaultsLabel) ? event.pull_request.number : null;
-  if (revoked) await removeLabel(revoked, config.defaultsLabel);
   // Free to read. Stopping here leaves the hourly budget to the workflows that gate pull requests.
   const { remaining } = (await client.request('GET /rate_limit')).data.resources.core;
   if (!(remaining >= config.minRemaining)) {
-    await core.summary.addRaw(`### PR triage: skipped\n\n${remaining} REST requests left this hour, ${config.minRemaining} needed. No pull request was read.\n\n${log.map(l => `- ${l}`).join('\n')}\n`).write();
-    return { writes, log, board: null, requests: { rest: 0, graphql: 0 } };
+    await core.summary.addRaw(`### PR triage: skipped\n\n${remaining} REST requests left this hour, ${config.minRemaining} needed. Nothing was read or written.\n`).write();
+    return { writes: 0, log: [], board: null, requests: { rest: 0, graphql: 0 } };
   }
   const requests = countRequests(client);
   const github = remembering(client);
+  const recorded = recorder(github, context.repo, live);
+  const { log, write, removeLabel } = recorded;
   const mainBranch = context.payload?.repository?.default_branch || 'main';
   const addLabel = (n, name) => write(`add ${name} to #${n}`, () => github.rest.issues.addLabels({ owner, repo, issue_number: n, labels: [name] }));
   const required = await requiredChecks(github, owner, repo, mainBranch);
@@ -507,14 +538,13 @@ export async function triage({ github: client, context, core, gateYaml, config, 
       continue;
     }
     const info = await gather(github, owner, repo, pr, ctx);
-    const dropped = info.defaultsDroppedByBot || revoked === n;
     const c = classify(info, { config, required, assignment: assignment.get(n), now, mainBranch });
     for (const l of names.filter(l => TURNS.includes(l) && l !== c.label)) await removeLabel(n, l);
     if (!names.includes(c.label)) await addLabel(n, c.label);
     if (c.riskFound && !names.includes(RISK)) await addLabel(n, RISK);
     if (!c.riskFound && names.includes(RISK) && info.riskByBot) await removeLabel(n, RISK);
     if (config.comment) {
-      const body = commentBody(c, dropped);
+      const body = commentBody(c, info.defaultsDroppedByBot);
       const mine = info.comments.find(x => x.user && x.user.login === BOT && (x.body || '').startsWith(MARK));
       if (!mine) await write(`comment on #${n}`, () => github.rest.issues.createComment({ owner, repo, issue_number: n, body }));
       else if (mine.body !== body) await write(`edit the comment on #${n}`, () => github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body }));
@@ -542,8 +572,8 @@ export async function triage({ github: client, context, core, gateYaml, config, 
     await write(`edit the board #${existing.number}`, () => github.rest.issues.update({ owner, repo, issue_number: existing.number, body: board }));
   }
   await core.summary.addRaw([
-    `### PR triage: ${live ? 'live' : 'dry run'}`, '', `${pulls.length} open pull requests, ${writes} writes, ${requests.rest} REST and ${requests.graphql} GraphQL requests.`, '',
+    `### PR triage: ${live ? 'live' : 'dry run'}`, '', `${pulls.length} open pull requests, ${recorded.writes} writes, ${requests.rest} REST and ${requests.graphql} GraphQL requests.`, '',
     ...log.map(l => `- ${l}`), '', '<details><summary>Board</summary>', '', board, '', '</details>', '',
   ].join('\n')).write();
-  return { writes, log, board, requests };
+  return { writes: recorded.writes, log, board, requests };
 }
