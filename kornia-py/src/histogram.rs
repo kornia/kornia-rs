@@ -59,8 +59,9 @@ pub fn equalize_hist(py: Python<'_>, image: &Bound<'_, PyAny>) -> PyResult<Py<Py
 }
 
 /// Contrast-Limited Adaptive Histogram Equalization for 8-bit
-/// single-channel images — byte-for-byte with
-/// `cv2.createCLAHE(clip_limit, grid_size).apply(src)`.
+/// single-channel images — byte-for-byte with OpenCV's aarch64 builds of
+/// `cv2.createCLAHE(clip_limit, grid_size).apply(src)`; against its x86_64
+/// builds some pixels differ by 1, most on smooth gradients.
 ///
 /// `grid_size` is `(tiles_x, tiles_y)`; `clip_limit <= 0` disables clipping.
 /// Residency-dispatched: a u8 device `Image` runs the CUDA kernels
