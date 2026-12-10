@@ -192,7 +192,7 @@ export function escapeText(s, max = 80) {
 }
 
 const PR_QUERY = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
-  additions deletions changedFiles mergeable reviewDecision
+  headRefOid additions deletions changedFiles mergeable reviewDecision
   reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}
   reviews(last:100){nodes{author{login} state submittedAt body commit{oid}}}
   commits(last:1){nodes{commit{committedDate}}}}}}`;
@@ -209,18 +209,19 @@ export function agentLimitReached(reviews, limit, isCore) {
 }
 
 // Whether the author has answered the latest of these change requests: GitHub keeps the review
-// decision until the reviewer acts. A newer head commit or a request to the same reviewer counts.
+// decision until the reviewer acts. A newer head commit or a new request to that reviewer counts.
 export function answered(requests, headDate, events) {
   const last = requests.at(-1);
   return Boolean(last) && (headDate > last.submittedAt || events.some(e => e.event === 'review_requested'
-    && e.created_at > last.submittedAt && requests.some(r => r.author && e.requested_reviewer && same(r.author.login, e.requested_reviewer.login))));
+    && e.created_at > last.submittedAt && last.author && e.requested_reviewer && same(last.author.login, e.requested_reviewer.login)));
 }
 
 async function gather(github, owner, repo, pr, ctx) {
   const { config } = ctx;
-  const n = pr.number, sha = pr.head.sha, login = pr.user.login;
+  const n = pr.number, login = pr.user.login;
   const read = (fn, params) => github.paginate(fn, { owner, repo, ...params, per_page: 100 });
   const g = (await github.graphql(PR_QUERY, { o: owner, r: repo, n })).repository.pullRequest;
+  const sha = g.headRefOid; // the listed head may be older than the files and reviews read here
   const files = await read(github.rest.pulls.listFiles, { pull_number: n });
   const runs = await read(github.rest.checks.listForRef, { ref: sha });
   const comments = await read(github.rest.issues.listComments, { issue_number: n });
@@ -458,15 +459,6 @@ function countRequests(github) {
 
 export async function triage({ github: client, context, core, gateYaml, config, live, now = Date.now() }) {
   const { owner, repo } = context.repo;
-  // Free to read. Stopping here leaves the hourly budget to the workflows that gate pull requests.
-  const { remaining } = (await client.request('GET /rate_limit')).data.resources.core;
-  if (!(remaining >= config.minRemaining)) {
-    await core.summary.addRaw(`### PR triage: skipped\n\n${remaining} REST requests left this hour, ${config.minRemaining} needed. Nothing was read or written.\n`).write();
-    return { writes: 0, log: [], board: null, requests: { rest: 0, graphql: 0 } };
-  }
-  const requests = countRequests(client);
-  const github = remembering(client);
-  const mainBranch = context.payload?.repository?.default_branch || 'main';
   const log = [];
   let writes = 0;
   const write = async (what, fn) => {
@@ -474,23 +466,37 @@ export async function triage({ github: client, context, core, gateYaml, config, 
     writes++;
     if (live) return fn();
   };
-  const addLabel = (n, name) => write(`add ${name} to #${n}`, () => github.rest.issues.addLabels({ owner, repo, issue_number: n, labels: [name] }));
   const removeLabel = (n, name) => write(`remove ${name} from #${n}`, async () => {
     try {
-      await github.rest.issues.removeLabel({ owner, repo, issue_number: n, name });
+      await client.rest.issues.removeLabel({ owner, repo, issue_number: n, name });
     } catch (e) {
       if (e.status !== 404) throw e; // already gone
     }
   });
   const CORE = coreFromGate(gateYaml);
   const isCore = (l) => CORE.some(c => same(c, l));
+  // A push by an outsider ends the approval of changed defaults. Only this run sees the push, so
+  // this comes before anything that can stop the run.
+  const event = context.eventName === 'pull_request_target' ? context.payload : null;
+  const revoked = event?.action === 'synchronize' && !isCore(event.sender.login)
+    && event.pull_request.labels.some(l => l.name === config.defaultsLabel) ? event.pull_request.number : null;
+  if (revoked) await removeLabel(revoked, config.defaultsLabel);
+  // Free to read. Stopping here leaves the hourly budget to the workflows that gate pull requests.
+  const { remaining } = (await client.request('GET /rate_limit')).data.resources.core;
+  if (!(remaining >= config.minRemaining)) {
+    await core.summary.addRaw(`### PR triage: skipped\n\n${remaining} REST requests left this hour, ${config.minRemaining} needed. No pull request was read.\n\n${log.map(l => `- ${l}`).join('\n')}\n`).write();
+    return { writes, log, board: null, requests: { rest: 0, graphql: 0 } };
+  }
+  const requests = countRequests(client);
+  const github = remembering(client);
+  const mainBranch = context.payload?.repository?.default_branch || 'main';
+  const addLabel = (n, name) => write(`add ${name} to #${n}`, () => github.rest.issues.addLabels({ owner, repo, issue_number: n, labels: [name] }));
   const required = await requiredChecks(github, owner, repo, mainBranch);
   if (!config.risk?.high?.length) throw new Error('no risk globs in the triage config');
   // A failed assignment run throws too: without it a pull request the gate would close looks ready.
   const assignment = await assignmentProblems(github, context, gateYaml);
   const ctx = { config, required, isCore, merged: new Map(), runId: context.runId };
   const pulls = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
-  const event = context.eventName === 'pull_request_target' ? context.payload : null;
   const prs = [];
   for (const pr of pulls) {
     const n = pr.number, login = pr.user.login;
@@ -501,12 +507,7 @@ export async function triage({ github: client, context, core, gateYaml, config, 
       continue;
     }
     const info = await gather(github, owner, repo, pr, ctx);
-    let dropped = info.defaultsDroppedByBot;
-    if (event && event.action === 'synchronize' && event.pull_request.number === n
-        && !isCore(event.sender.login) && names.includes(config.defaultsLabel)) {
-      await removeLabel(n, config.defaultsLabel);
-      dropped = true;
-    }
+    const dropped = info.defaultsDroppedByBot || revoked === n;
     const c = classify(info, { config, required, assignment: assignment.get(n), now, mainBranch });
     for (const l of names.filter(l => TURNS.includes(l) && l !== c.label)) await removeLabel(n, l);
     if (!names.includes(c.label)) await addLabel(n, c.label);

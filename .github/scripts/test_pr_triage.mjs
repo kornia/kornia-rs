@@ -33,7 +33,7 @@ const check = (name, ok, detail = '') => {
 };
 
 function world() {
-  return { unread: {}, remaining: 900, manyThreads: {}, prs: {}, files: {}, checks: {}, notes: {}, reviews: {}, comments: {}, commits: {}, events: {}, threads: {}, decision: {}, waiting: {}, issues: {}, board: [], writes: [], rules: REQUIRED, classic: [], nextId: 1000 };
+  return { head: {}, unread: {}, remaining: 900, manyThreads: {}, prs: {}, files: {}, checks: {}, notes: {}, reviews: {}, comments: {}, commits: {}, events: {}, threads: {}, decision: {}, waiting: {}, issues: {}, board: [], writes: [], rules: REQUIRED, classic: [], nextId: 1000 };
 }
 
 // A pull request whose checks all passed and whose golden result is identical.
@@ -131,7 +131,7 @@ function mock(w) {
       if (q.startsWith('mutation')) { wr('pin'); return {}; }
       const p = w.prs[v.n];
       return { repository: { pullRequest: {
-        additions: p.additions, deletions: p.deletions, changedFiles: w.files[v.n].length + w.unread[v.n],
+        headRefOid: w.head[v.n] || p.head.sha, additions: p.additions, deletions: p.deletions, changedFiles: w.files[v.n].length + w.unread[v.n],
         mergeable: { true: 'MERGEABLE', false: 'CONFLICTING' }[p.mergeable] || 'UNKNOWN', reviewDecision: w.decision[v.n],
         reviewThreads: { pageInfo: { hasNextPage: Boolean(w.manyThreads[v.n]) }, nodes: Array.from({ length: w.threads[v.n] }, () => ({ isResolved: false })) },
         reviews: { nodes: w.reviews[v.n] }, commits: { nodes: w.commits[v.n] },
@@ -244,11 +244,16 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
   const w = world();
   addPr(w, 1, 'alice', { labels: ['changes-defaults'] });
   addPr(w, 2, 'bob', { labels: ['changes-defaults'] });
-  const sync = (n, sender) => context({ eventName: 'pull_request_target', payload: { action: 'synchronize', pull_request: { number: n }, sender: { login: sender }, repository: { default_branch: 'main' } } });
+  const sync = (n, sender) => context({ eventName: 'pull_request_target', payload: { action: 'synchronize', pull_request: { number: n, labels: w.prs[n].labels }, sender: { login: sender }, repository: { default_branch: 'main' } } });
   await run(w, { ctx: sync(1, 'alice'), config: COMMENTS });
   check('non-core push drops changes-defaults and says so', !w.prs[1].labels.some(l => l.name === 'changes-defaults') && comment(w, 1).body.includes('label that allows changed defaults was removed'), w.writes);
   await run(w, { ctx: sync(2, 'ducha-aiki') });
   check('core push keeps changes-defaults', w.prs[2].labels.some(l => l.name === 'changes-defaults'), w.writes);
+  Object.assign(w, { remaining: 0, writes: [] });
+  await run(w, { ctx: sync(2, 'bob'), live: false });
+  check('non-core push, dry run: changes-defaults kept', w.writes.length === 0);
+  await run(w, { ctx: sync(2, 'bob') });
+  check('non-core push, budget spent: changes-defaults still dropped, nothing else', w.writes.join() === 'remove changes-defaults #2', w.writes);
 }
 
 // The assignment gate's dry-run contract, from the real YAML: its summary lines are parsed.
@@ -361,6 +366,7 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
     ['review asked again', { reviews: [ask], activity: BEFORE, events: again('edgarriba', AFTER) }, MAINTAINER],
     ['review asked again before the change request', { reviews: [ask], activity: BEFORE, events: again('edgarriba', BEFORE) }, AUTHOR],
     ['review asked from someone else', { reviews: [ask], activity: BEFORE, events: [...again('bob', AFTER), ...again(null, AFTER)] }, AUTHOR],
+    ['review asked again from an earlier reviewer only', { reviews: [{ ...ask, author: { login: 'ducha-aiki' }, submittedAt: BEFORE }, ask], activity: BEFORE, events: again('ducha-aiki', AFTER) }, AUTHOR],
     ['the change request is not in the list', { reviews: [], activity: AFTER }, AUTHOR],
     ['CodeRabbit, head older', { reviews: [rabbit], activity: BEFORE, decision: null }, AUTHOR],
     ['CodeRabbit, head newer', { reviews: [rabbit], activity: AFTER, decision: null }, MAINTAINER],
@@ -381,6 +387,10 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
   const b = world();
   addPr(b, 1, 'alice', { decision: 'CHANGES_REQUESTED', reviews: [ask], activity: AFTER, labels: ['status:blocked'] });
   check('blocked and answered: re-review shown', (await run(b)).board.includes('Blocked (1): #1 (re-review)'));
+  const p = world();
+  addPr(p, 1, 'alice', { labels: ['ready-to-merge'] });
+  p.head[1] = 'pushed-after-the-list';
+  check('a push after the list: the old checks do not count', !(await run(p)).board.includes('ready to merge') && labels(p, 1).includes(AUTHOR));
 }
 
 // Rules that keep a pull request away from a maintainer, one case each.
