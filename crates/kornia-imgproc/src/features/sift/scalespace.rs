@@ -62,6 +62,20 @@ pub(super) struct StripScratch {
     pairs: Vec<(usize, usize, f32)>,
 }
 
+impl StripScratch {
+    /// Preallocate ring, extended-row, and tap-pair buffers for rows up to
+    /// `max_w` wide and kernels up to `max_ksize` taps.
+    pub(super) fn with_capacity(max_w: usize, max_ksize: usize) -> Self {
+        let n2 = max_ksize / 2;
+        let r = 2 * n2 + 1;
+        Self {
+            ring: Vec::with_capacity(2 * r * max_w),
+            ext: Vec::with_capacity(max_w + 2 * n2),
+            pairs: Vec::with_capacity(n2),
+        }
+    }
+}
+
 /// One scale-space layer: `dst = G * src` and `dog = dst - src`.
 ///
 /// The row and column passes are fused per strip of output rows: each task
@@ -101,9 +115,12 @@ pub(super) fn blur_layer(
     kernel: &[f32],
     symmetric: bool,
     scratch: &mut Vec<StripScratch>,
+    parallel: bool,
 ) {
-    let strip = strip_rows(w, h, kernel.len() / 2);
-    blur_layer_strips(src, dst, dog, w, h, kernel, symmetric, strip, scratch);
+    let strip = strip_rows(w, h, kernel.len() / 2, parallel);
+    blur_layer_strips(
+        src, dst, dog, w, h, kernel, symmetric, strip, scratch, parallel,
+    );
 }
 
 /// Output rows per [`blur_layer`] task.
@@ -111,7 +128,10 @@ pub(super) fn blur_layer(
 /// Each strip re-filters `2 * n2` halo rows beyond its own, so strips are only
 /// as many as there are threads to run them, and never so short that the halo
 /// dominates. One thread gets one strip: no halo at all.
-fn strip_rows(w: usize, h: usize, n2: usize) -> usize {
+fn strip_rows(w: usize, h: usize, n2: usize, parallel: bool) -> usize {
+    if !parallel {
+        return h.max(1);
+    }
     let threads = crate::parallel::current_num_threads().max(1);
     if threads == 1 {
         return h.max(1);
@@ -134,6 +154,7 @@ fn blur_layer_strips(
     symmetric: bool,
     strip: usize,
     scratch: &mut Vec<StripScratch>,
+    parallel: bool,
 ) {
     let p = w * h;
     debug_assert!(src.len() >= p);
@@ -176,21 +197,44 @@ fn blur_layer_strips(
     // rings: `ceil(h / strip)` chunks of `strip` rows, one per ring. Collecting
     // the chunks first cost two allocations per layer.
     let chunk = strip * w;
-    let sc = scratch[..n_strips].par_iter_mut();
+    if parallel {
+        let sc = scratch[..n_strips].par_iter_mut();
+        match (dst, dog) {
+            (Some(d), Some(g)) => d[..p]
+                .par_chunks_mut(chunk)
+                .zip(g[..p].par_chunks_mut(chunk))
+                .zip(sc)
+                .enumerate()
+                .for_each(|(k, ((d, g), sc))| run(k, Some(d), Some(g), sc)),
+            (Some(d), None) => d[..p]
+                .par_chunks_mut(chunk)
+                .zip(sc)
+                .enumerate()
+                .for_each(|(k, (d, sc))| run(k, Some(d), None, sc)),
+            (None, Some(g)) => g[..p]
+                .par_chunks_mut(chunk)
+                .zip(sc)
+                .enumerate()
+                .for_each(|(k, (g, sc))| run(k, None, Some(g), sc)),
+            (None, None) => {}
+        }
+        return;
+    }
+    let sc = scratch[..n_strips].iter_mut();
     match (dst, dog) {
         (Some(d), Some(g)) => d[..p]
-            .par_chunks_mut(chunk)
-            .zip(g[..p].par_chunks_mut(chunk))
+            .chunks_mut(chunk)
+            .zip(g[..p].chunks_mut(chunk))
             .zip(sc)
             .enumerate()
             .for_each(|(k, ((d, g), sc))| run(k, Some(d), Some(g), sc)),
         (Some(d), None) => d[..p]
-            .par_chunks_mut(chunk)
+            .chunks_mut(chunk)
             .zip(sc)
             .enumerate()
             .for_each(|(k, (d, sc))| run(k, Some(d), None, sc)),
         (None, Some(g)) => g[..p]
-            .par_chunks_mut(chunk)
+            .chunks_mut(chunk)
             .zip(sc)
             .enumerate()
             .for_each(|(k, (g, sc))| run(k, None, Some(g), sc)),
@@ -1045,6 +1089,7 @@ mod tests {
                             sym,
                             strip,
                             &mut sc,
+                            true,
                         );
                         let ctx = format!("{w}x{h} sigma {sigma} sym {sym} strip {strip}");
                         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -1076,10 +1121,21 @@ mod tests {
             &kernel,
             false,
             &mut sc,
+            true,
         );
 
         let mut plain = vec![0.0f32; w * h];
-        blur_layer(&src, Some(&mut plain), None, w, h, &kernel, false, &mut sc);
+        blur_layer(
+            &src,
+            Some(&mut plain),
+            None,
+            w,
+            h,
+            &kernel,
+            false,
+            &mut sc,
+            true,
+        );
         let mut only_dog = vec![0.0f32; w * h];
         blur_layer(
             &src,
@@ -1090,6 +1146,7 @@ mod tests {
             &kernel,
             false,
             &mut sc,
+            true,
         );
 
         assert_eq!(layer, plain, "fusing the DoG changed the layer");
@@ -1131,6 +1188,7 @@ mod tests {
                     false,
                     strip,
                     &mut sc,
+                    true,
                 );
                 let ctx = format!("h {h} ksize {r} strip {strip}");
                 let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();

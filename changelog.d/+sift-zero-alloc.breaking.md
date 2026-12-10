@@ -1,0 +1,1 @@
+`kornia_imgproc::features::SiftWorkspace::new` now takes `(max_w, max_h, max_keypoints)` instead of zero arguments to preallocate all pyramid, kernel, and keypoint scratch buffers up front. Callers that want an empty workspace that grows on first use should call `SiftWorkspace::default()`.

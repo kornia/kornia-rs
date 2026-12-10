@@ -5,8 +5,9 @@
 
 use kornia_image::{Image, ImageSize};
 use kornia_imgproc::features::{
-    corner_sub_pix, good_features_to_track, GoodFeaturesParams, GoodFeaturesScratch, OrbCvDetector,
-    OrbCvScratch, OrbDetector, OrbFeatures, OrbScratch,
+    corner_sub_pix, good_features_to_track, sift_detect_and_compute_into, FirstOctave,
+    GoodFeaturesParams, GoodFeaturesScratch, OrbCvDetector, OrbCvScratch, OrbDetector, OrbFeatures,
+    OrbScratch, SiftConfig, SiftKeypoint, SiftOutput, SiftWorkspace, DESCR_LEN,
 };
 use kornia_imgproc::filter::scharr_spatial_gradient_separable_f32;
 use kornia_imgproc::interpolation::{remap_u8_table, RemapQuantisation, RemapTable};
@@ -221,5 +222,107 @@ fn frontend_kernels_do_not_allocate_in_steady_state() -> Result<(), Box<dyn std:
     });
     assert!(tracked > refined.len(), "{tracked} tracks");
     assert_eq!(n, 0, "extract_template + track_template");
+
+    // SIFT into caller-owned workspace & output (256x256 textured image).
+    let (sw, sh) = (256usize, 256usize);
+    let mut seed = 0x2545F491u32;
+    let sift_img: Vec<f32> = (0..sw * sh)
+        .map(|i| {
+            let (x, y) = ((i % sw) as f32, (i / sw) as f32);
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let n = ((seed >> 16) & 31) as f32 - 16.0;
+            128.0 + 60.0 * (x * 0.21).sin() * (y * 0.17).cos() + 40.0 * ((x + y) * 0.05).sin() + n
+        })
+        .collect();
+    let sift_cfg = SiftConfig::default();
+    let max_kp = 4096usize;
+    let mut sift_ws = SiftWorkspace::new(sw, sh, max_kp);
+    let zero_kp = SiftKeypoint {
+        x: 0.0,
+        y: 0.0,
+        size: 0.0,
+        angle: 0.0,
+        response: 0.0,
+        octave: 0,
+    };
+    let mut sift_kps = vec![zero_kp; max_kp];
+    let mut sift_desc = vec![0.0f32; max_kp * DESCR_LEN];
+
+    for fo in [FirstOctave::Native, FirstOctave::Double] {
+        let mut count = 0usize;
+        let allocs = steady_allocs(|| {
+            let mut out = SiftOutput {
+                keypoints: &mut sift_kps,
+                descriptors: &mut sift_desc,
+            };
+            count = sift_detect_and_compute_into(
+                &mut sift_ws,
+                &sift_img,
+                sw,
+                sh,
+                &sift_cfg,
+                fo,
+                usize::MAX,
+                false,
+                &mut out,
+            )
+            .unwrap();
+        });
+        assert!(
+            count > 20,
+            "expected > 20 SIFT keypoints ({fo:?}), got {count}"
+        );
+        assert_eq!(allocs, 0, "sift_detect_and_compute_into ({fo:?})");
+    }
+
+    // Overflow case: output capacity smaller than detected keypoints.
+    let overflow_cap = 16usize;
+    let mut overflow_kps = vec![zero_kp; overflow_cap];
+    let mut overflow_desc = vec![0.0f32; overflow_cap * DESCR_LEN];
+    let mut overflow_count = 0usize;
+    let allocs = steady_allocs(|| {
+        let mut out = SiftOutput {
+            keypoints: &mut overflow_kps,
+            descriptors: &mut overflow_desc,
+        };
+        overflow_count = sift_detect_and_compute_into(
+            &mut sift_ws,
+            &sift_img,
+            sw,
+            sh,
+            &sift_cfg,
+            FirstOctave::Double,
+            usize::MAX,
+            false,
+            &mut out,
+        )
+        .unwrap();
+    });
+    assert_eq!(overflow_count, overflow_cap);
+    assert_eq!(allocs, 0, "sift_detect_and_compute_into overflow");
+
+    // Empty output slice with `max_keypoints == 0` workspace makes 0 allocations.
+    let mut zero_kp_ws = SiftWorkspace::new(sw, sh, 0);
+    let mut empty_count = usize::MAX;
+    let allocs = steady_allocs(|| {
+        let mut out = SiftOutput {
+            keypoints: &mut [],
+            descriptors: &mut [],
+        };
+        empty_count = sift_detect_and_compute_into(
+            &mut zero_kp_ws,
+            &sift_img,
+            sw,
+            sh,
+            &sift_cfg,
+            FirstOctave::Double,
+            usize::MAX,
+            false,
+            &mut out,
+        )
+        .unwrap();
+    });
+    assert_eq!(empty_count, 0);
+    assert_eq!(allocs, 0, "sift_detect_and_compute_into empty output");
     Ok(())
 }

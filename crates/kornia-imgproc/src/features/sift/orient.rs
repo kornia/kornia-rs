@@ -52,8 +52,21 @@ pub struct OrientScratch {
 
 impl OrientScratch {
     /// Empty scratch; sized on first use.
+    #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Preallocate all per-patch scratch buffers to hold `cap` samples.
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        Self {
+            dx: vec![0.0; cap],
+            dy: vec![0.0; cap],
+            wt: vec![0.0; cap],
+            mag: vec![0.0; cap],
+            ang: vec![0.0; cap],
+            bin: vec![0; cap],
+        }
     }
 }
 

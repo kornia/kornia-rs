@@ -18,8 +18,9 @@ pub use params::{SiftConfig, SiftConfigError};
 
 pub(crate) mod pipeline;
 pub use pipeline::{
-    detect_and_compute as sift_detect_and_compute, FirstOctave, SiftFeatures, SiftKeypoint,
-    SiftWorkspace,
+    detect_and_compute as sift_detect_and_compute,
+    detect_and_compute_into as sift_detect_and_compute_into, FirstOctave, SiftFeatures,
+    SiftKeypoint, SiftOutput, SiftWorkspace,
 };
 
 pub(crate) mod descriptor;

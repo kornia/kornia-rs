@@ -317,7 +317,11 @@ pub(super) fn mag_ang_batch(dx: &[f32], dy: &[f32], mag: &mut [f32], ang: &mut [
 #[inline]
 pub(super) fn grow_to(v: &mut Vec<f32>, len: usize) {
     if v.len() < len {
-        *v = vec![0.0; len];
+        if v.capacity() >= len {
+            v.resize(len, 0.0);
+        } else {
+            *v = vec![0.0; len];
+        }
     }
 }
 

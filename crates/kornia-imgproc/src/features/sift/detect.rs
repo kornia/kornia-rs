@@ -107,6 +107,7 @@ pub fn find_extrema(
     octv: usize,
     cfg: &SiftConfig,
     out: &mut Vec<RawKeypoint>,
+    parallel: bool,
 ) {
     debug_assert!(layer >= 1 && layer + 1 < n_dog);
     if w <= 2 * IMG_BORDER || h <= 2 * IMG_BORDER {
@@ -118,195 +119,203 @@ pub fn find_extrema(
     let prv = &dog[(layer - 1) * plane..layer * plane];
     let nxt = &dog[(layer + 1) * plane..(layer + 2) * plane];
 
-    // Rows in parallel. The scan is read-only over the DoG and each row owns its
-    // output, so the only thing this loses is the append order — which the
-    // reference's final sort normalises anyway.
-    let mut bands: Vec<(usize, Vec<RawKeypoint>)> = (IMG_BORDER..h - IMG_BORDER)
-        .into_par_iter()
-        .with_min_len(super::scalespace::min_rows(w))
-        .map(|r| {
-            let mut acc = Vec::new();
-            // The exact test, unchanged. Everything below only decides which
-            // columns reach it.
-            let check = |c: usize, acc: &mut Vec<RawKeypoint>| {
-                let val = cur[r * w + c];
-                if val.abs() <= thr {
-                    return;
+    // Scan row `r` and append refined extrema into `acc`.
+    let scan_row = |r: usize, acc: &mut Vec<RawKeypoint>| {
+        // The exact test, unchanged. Everything below only decides which
+        // columns reach it.
+        let check = |c: usize, acc: &mut Vec<RawKeypoint>| {
+            let val = cur[r * w + c];
+            if val.abs() <= thr {
+                return;
+            }
+            // 26-neighbour test, the shape of the reference's scalar loop:
+            //
+            //   val > 0 ? val >= every neighbour
+            //           : val <= every neighbour
+            //
+            // Both halves are load-bearing and neither is a stylistic
+            // choice. The comparisons are NOT strict — a plateau where the
+            // centre ties a neighbour is an extremum to the reference, and
+            // it is `removeDuplicatedSorted` downstream that collapses the
+            // copies such a plateau produces. And the sign guard is what
+            // rejects a strict local *maximum* whose value is negative,
+            // which is not a SIFT extremum at all.
+            //
+            // The NEON and AVX2 prefilters below apply exactly this test,
+            // and `cuda::sift::detect`'s `sift_find_extrema` spells it the
+            // same way; a strict, sign-free decider here made the scalar
+            // tail columns disagree with the vectorised ones in the same
+            // row, and both disagree with the CUDA twin.
+            //
+            // Zero goes to the minimum branch. It clears `|val| > thr` only
+            // under a negative contrast threshold, and there the reference
+            // is split: its scalar loop takes the `else` branch as here,
+            // its vector body requires `val < 0`. Every path here takes
+            // the scalar side, so no column depends on which path ran.
+            //
+            // Written as the negation (`!(val >= n)`) rather than
+            // `val < n` so a non-finite `val` is rejected, as the
+            // reference's `&&` chain rejects it.
+            let positive = val > 0.0;
+            let mut ok = true;
+            'nb: for (pi, pl) in [prv, cur, nxt].into_iter().enumerate() {
+                for dr in -1i32..=1 {
+                    let rr = (r as i32 + dr) as usize * w;
+                    for dc in -1i32..=1 {
+                        // The centre is not its own neighbour: comparing it
+                        // against itself fails both tests and rejects every
+                        // candidate.
+                        if pi == 1 && dr == 0 && dc == 0 {
+                            continue;
+                        }
+                        let n = pl[rr + (c as i32 + dc) as usize];
+                        let keeps = if positive { val >= n } else { val <= n };
+                        if !keeps {
+                            ok = false;
+                            break 'nb;
+                        }
+                    }
                 }
-                // 26-neighbour test, the shape of the reference's scalar loop:
-                //
-                //   val > 0 ? val >= every neighbour
-                //           : val <= every neighbour
-                //
-                // Both halves are load-bearing and neither is a stylistic
-                // choice. The comparisons are NOT strict — a plateau where the
-                // centre ties a neighbour is an extremum to the reference, and
-                // it is `removeDuplicatedSorted` downstream that collapses the
-                // copies such a plateau produces. And the sign guard is what
-                // rejects a strict local *maximum* whose value is negative,
-                // which is not a SIFT extremum at all.
-                //
-                // The NEON and AVX2 prefilters below apply exactly this test,
-                // and `cuda::sift::detect`'s `sift_find_extrema` spells it the
-                // same way; a strict, sign-free decider here made the scalar
-                // tail columns disagree with the vectorised ones in the same
-                // row, and both disagree with the CUDA twin.
-                //
-                // Zero goes to the minimum branch. It clears `|val| > thr` only
-                // under a negative contrast threshold, and there the reference
-                // is split: its scalar loop takes the `else` branch as here,
-                // its vector body requires `val < 0`. Every path here takes
-                // the scalar side, so no column depends on which path ran.
-                //
-                // Written as the negation (`!(val >= n)`) rather than
-                // `val < n` so a non-finite `val` is rejected, as the
-                // reference's `&&` chain rejects it.
-                let positive = val > 0.0;
-                let mut ok = true;
-                'nb: for (pi, pl) in [prv, cur, nxt].into_iter().enumerate() {
-                    for dr in -1i32..=1 {
-                        let rr = (r as i32 + dr) as usize * w;
-                        for dc in -1i32..=1 {
-                            // The centre is not its own neighbour: comparing it
-                            // against itself fails both tests and rejects every
-                            // candidate.
-                            if pi == 1 && dr == 0 && dc == 0 {
+            }
+            if !ok {
+                return;
+            }
+            if let Some(kp) = refine(dog, w, h, n_dog, layer, r, c, octv, cfg) {
+                acc.push(kp);
+            }
+        };
+
+        let (c_lo, c_hi) = (IMG_BORDER, w - IMG_BORDER);
+        let mut c = c_lo;
+        // Vector prefilter. Measured on apriltags: 34.1% of pixels clear the
+        // contrast threshold and enter the 26-neighbour test, but only 0.09%
+        // are extrema — so the scalar path spends its time proving negatives.
+        //
+        // `val >= max(neighbours)` is implied by `val >= every neighbour`,
+        // so a lane the exact test would accept can never be dropped here;
+        // `check` still decides. This is the same conservative prefilter
+        // `findScaleSpaceExtrema` uses — including the split on the sign of
+        // `val`, which `check` applies too (zero counts as a minimum
+        // candidate; see `check`) — and its behaviour on a non-finite DoG,
+        // where `FMAX` drops NaN.
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            // SAFETY: `r` is in `IMG_BORDER..h - IMG_BORDER` so `r - 1` and
+            // `r + 1` are in range, and the loop guard keeps `c + 4` (the
+            // widest column touched, from the `c + 1` shift of a 4-wide
+            // block) below `w`.
+            unsafe {
+                // Min and max over a plane's 3x3 block about `(r, c)`,
+                // optionally dropping the centre — which is not its own
+                // neighbour in the current plane.
+                let block = |pl: &[f32], c: usize, skip_centre: bool| {
+                    let (mut mx, mut mn) =
+                        (vdupq_n_f32(f32::NEG_INFINITY), vdupq_n_f32(f32::INFINITY));
+                    for dr in 0..3usize {
+                        let base = pl.as_ptr().add((r + dr - 1) * w + c);
+                        for dc in 0..3usize {
+                            if skip_centre && dr == 1 && dc == 1 {
                                 continue;
                             }
-                            let n = pl[rr + (c as i32 + dc) as usize];
-                            let keeps = if positive { val >= n } else { val <= n };
-                            if !keeps {
-                                ok = false;
-                                break 'nb;
-                            }
+                            let n = vld1q_f32(base.add(dc).sub(1));
+                            mx = vmaxq_f32(mx, n);
+                            mn = vminq_f32(mn, n);
                         }
                     }
-                }
-                if !ok {
-                    return;
-                }
-                if let Some(kp) = refine(dog, w, h, n_dog, layer, r, c, octv, cfg) {
-                    acc.push(kp);
-                }
-            };
-
-            let (c_lo, c_hi) = (IMG_BORDER, w - IMG_BORDER);
-            let mut c = c_lo;
-            // Vector prefilter. Measured on apriltags: 34.1% of pixels clear the
-            // contrast threshold and enter the 26-neighbour test, but only 0.09%
-            // are extrema — so the scalar path spends its time proving negatives.
-            //
-            // `val >= max(neighbours)` is implied by `val >= every neighbour`,
-            // so a lane the exact test would accept can never be dropped here;
-            // `check` still decides. This is the same conservative prefilter
-            // `findScaleSpaceExtrema` uses — including the split on the sign of
-            // `val`, which `check` applies too (zero counts as a minimum
-            // candidate; see `check`) — and its behaviour on a non-finite DoG,
-            // where `FMAX` drops NaN.
-            #[cfg(target_arch = "aarch64")]
-            {
-                use std::arch::aarch64::*;
-                // SAFETY: `r` is in `IMG_BORDER..h - IMG_BORDER` so `r - 1` and
-                // `r + 1` are in range, and the loop guard keeps `c + 4` (the
-                // widest column touched, from the `c + 1` shift of a 4-wide
-                // block) below `w`.
-                unsafe {
-                    // Min and max over a plane's 3x3 block about `(r, c)`,
-                    // optionally dropping the centre — which is not its own
-                    // neighbour in the current plane.
-                    let block = |pl: &[f32], c: usize, skip_centre: bool| {
-                        let (mut mx, mut mn) =
-                            (vdupq_n_f32(f32::NEG_INFINITY), vdupq_n_f32(f32::INFINITY));
-                        for dr in 0..3usize {
-                            let base = pl.as_ptr().add((r + dr - 1) * w + c);
-                            for dc in 0..3usize {
-                                if skip_centre && dr == 1 && dc == 1 {
-                                    continue;
-                                }
-                                let n = vld1q_f32(base.add(dc).sub(1));
-                                mx = vmaxq_f32(mx, n);
-                                mn = vminq_f32(mn, n);
-                            }
-                        }
-                        (mx, mn)
-                    };
-
-                    let vthr = vdupq_n_f32(thr);
-                    let vzero = vdupq_n_f32(0.0);
-                    while c + 4 <= c_hi {
-                        let val = vld1q_f32(cur.as_ptr().add(r * w + c));
-                        // |val| > thr, the same rejection as the scalar head.
-                        let cond = vcgtq_f32(vabsq_f32(val), vthr);
-                        if vmaxvq_u32(cond) == 0 {
-                            c += 4;
-                            continue;
-                        }
-
-                        // Staged by plane with a bail between stages. A block
-                        // that clears the threshold is still almost never an
-                        // extremum, and the current plane alone rejects nearly
-                        // all of them, so the other two planes' 18 loads are
-                        // usually never issued. Splitting on the sign of `val`
-                        // narrows each stage further: a positive sample can only
-                        // ever be a maximum, and anything else — zero included,
-                        // as in `check` — only a minimum.
-                        let (mx, mn) = block(cur, c, true);
-                        let pos = vcgtq_f32(val, vzero);
-                        let mut condp = vandq_u32(vandq_u32(cond, pos), vcgeq_f32(val, mx));
-                        let mut condm = vandq_u32(vbicq_u32(cond, pos), vcleq_f32(val, mn));
-                        if vmaxvq_u32(vorrq_u32(condp, condm)) == 0 {
-                            c += 4;
-                            continue;
-                        }
-
-                        for pl in [prv, nxt] {
-                            let (mx, mn) = block(pl, c, false);
-                            condp = vandq_u32(condp, vcgeq_f32(val, mx));
-                            condm = vandq_u32(condm, vcleq_f32(val, mn));
-                            if vmaxvq_u32(vorrq_u32(condp, condm)) == 0 {
-                                break;
-                            }
-                        }
-
-                        let survivors = vorrq_u32(condp, condm);
-                        if vmaxvq_u32(survivors) != 0 {
-                            let mut lanes = [0u32; 4];
-                            vst1q_u32(lanes.as_mut_ptr(), survivors);
-                            for (k, &l) in lanes.iter().enumerate() {
-                                if l != 0 {
-                                    check(c + k, &mut acc);
-                                }
-                            }
-                        }
-                        c += 4;
-                    }
-                }
-            }
-            // AVX2 twin of the NEON prefilter above, eight columns at a time.
-            // Without it the x86 build ran the scalar 26-neighbour test on every
-            // above-threshold pixel — a third of the plane to find 0.09%.
-            #[cfg(target_arch = "x86_64")]
-            if super::hal::avx2_fma() {
-                // SAFETY: AVX2 was detected at run time; `r` is in
-                // `IMG_BORDER..h - IMG_BORDER` and `c_hi = w - IMG_BORDER`, so
-                // every row and column the prefilter touches is in range (see
-                // `prefilter_avx2`).
-                c = unsafe {
-                    prefilter_avx2(prv, cur, nxt, w, r, c, c_hi, thr, |k| check(k, &mut acc))
+                    (mx, mn)
                 };
+
+                let vthr = vdupq_n_f32(thr);
+                let vzero = vdupq_n_f32(0.0);
+                while c + 4 <= c_hi {
+                    let val = vld1q_f32(cur.as_ptr().add(r * w + c));
+                    // |val| > thr, the same rejection as the scalar head.
+                    let cond = vcgtq_f32(vabsq_f32(val), vthr);
+                    if vmaxvq_u32(cond) == 0 {
+                        c += 4;
+                        continue;
+                    }
+
+                    // Staged by plane with a bail between stages. A block
+                    // that clears the threshold is still almost never an
+                    // extremum, and the current plane alone rejects nearly
+                    // all of them, so the other two planes' 18 loads are
+                    // usually never issued. Splitting on the sign of `val`
+                    // narrows each stage further: a positive sample can only
+                    // ever be a maximum, and anything else — zero included,
+                    // as in `check` — only a minimum.
+                    let (mx, mn) = block(cur, c, true);
+                    let pos = vcgtq_f32(val, vzero);
+                    let mut condp = vandq_u32(vandq_u32(cond, pos), vcgeq_f32(val, mx));
+                    let mut condm = vandq_u32(vbicq_u32(cond, pos), vcleq_f32(val, mn));
+                    if vmaxvq_u32(vorrq_u32(condp, condm)) == 0 {
+                        c += 4;
+                        continue;
+                    }
+
+                    for pl in [prv, nxt] {
+                        let (mx, mn) = block(pl, c, false);
+                        condp = vandq_u32(condp, vcgeq_f32(val, mx));
+                        condm = vandq_u32(condm, vcleq_f32(val, mn));
+                        if vmaxvq_u32(vorrq_u32(condp, condm)) == 0 {
+                            break;
+                        }
+                    }
+
+                    let survivors = vorrq_u32(condp, condm);
+                    if vmaxvq_u32(survivors) != 0 {
+                        let mut lanes = [0u32; 4];
+                        vst1q_u32(lanes.as_mut_ptr(), survivors);
+                        for (k, &l) in lanes.iter().enumerate() {
+                            if l != 0 {
+                                check(c + k, acc);
+                            }
+                        }
+                    }
+                    c += 4;
+                }
             }
-            while c < c_hi {
-                check(c, &mut acc);
-                c += 1;
-            }
-            (r, acc)
-        })
-        .filter(|(_, v)| !v.is_empty())
-        .collect();
-    // Restore row order so a run is reproducible before the final sort.
-    bands.sort_by_key(|(r, _)| *r);
-    for (_, b) in bands {
-        out.extend_from_slice(&b);
+        }
+        // AVX2 twin of the NEON prefilter above, eight columns at a time.
+        // Without it the x86 build ran the scalar 26-neighbour test on every
+        // above-threshold pixel — a third of the plane to find 0.09%.
+        #[cfg(target_arch = "x86_64")]
+        if super::hal::avx2_fma() {
+            // SAFETY: AVX2 was detected at run time; `r` is in
+            // `IMG_BORDER..h - IMG_BORDER` and `c_hi = w - IMG_BORDER`, so
+            // every row and column the prefilter touches is in range (see
+            // `prefilter_avx2`).
+            c = unsafe { prefilter_avx2(prv, cur, nxt, w, r, c, c_hi, thr, |k| check(k, acc)) };
+        }
+        while c < c_hi {
+            check(c, acc);
+            c += 1;
+        }
+    };
+    if parallel {
+        // Rows in parallel. The scan is read-only over the DoG and each row owns
+        // its output, so the only thing this loses is the append order — which
+        // the reference's final sort normalises anyway.
+        let mut bands: Vec<(usize, Vec<RawKeypoint>)> = (IMG_BORDER..h - IMG_BORDER)
+            .into_par_iter()
+            .with_min_len(super::scalespace::min_rows(w))
+            .map(|r| {
+                let mut acc = Vec::new();
+                scan_row(r, &mut acc);
+                (r, acc)
+            })
+            .filter(|(_, v)| !v.is_empty())
+            .collect();
+        // Restore row order so a run is reproducible before the final sort.
+        bands.sort_by_key(|(r, _)| *r);
+        for (_, b) in bands {
+            out.extend_from_slice(&b);
+        }
+        return;
+    }
+    for r in IMG_BORDER..h - IMG_BORDER {
+        scan_row(r, out);
     }
 }
 
@@ -615,7 +624,7 @@ mod tests {
         let found = || {
             let mut kps = Vec::new();
             for layer in 1..=cfg.n_octave_layers {
-                find_extrema(&dog, w, h, n_dog, layer, 0, &cfg, &mut kps);
+                find_extrema(&dog, w, h, n_dog, layer, 0, &cfg, &mut kps, true);
             }
             kps.iter().map(|k| (k.x, k.y)).collect::<Vec<_>>()
         };

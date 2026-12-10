@@ -356,7 +356,7 @@ fn bench_sift(c: &mut Criterion) {
         ("detect/fo=0", FirstOctave::Native, usize::MAX, false),
         ("detect/fo=0,4oct", FirstOctave::Native, 4, false),
     ] {
-        let mut ws = SiftWorkspace::new();
+        let mut ws = SiftWorkspace::default();
         group.bench_function(BenchmarkId::from_parameter(name), |b| {
             b.iter(|| {
                 std::hint::black_box(
@@ -366,8 +366,49 @@ fn bench_sift(c: &mut Criterion) {
         });
     }
 
+    let max_kp = 8192usize;
+    let mut ws_into = SiftWorkspace::new(w, h, max_kp);
+    let mut out_kps = vec![
+        SiftKeypoint {
+            x: 0.0,
+            y: 0.0,
+            size: 0.0,
+            angle: 0.0,
+            response: 0.0,
+            octave: 0,
+        };
+        max_kp
+    ];
+    let mut out_desc = vec![0.0f32; max_kp * DESCR_LEN];
+    for (name, fo, oct, fast) in [
+        ("detect_into/fo=-1", FirstOctave::Double, usize::MAX, false),
+        ("detect_into/fo=0", FirstOctave::Native, usize::MAX, false),
+    ] {
+        group.bench_function(BenchmarkId::from_parameter(name), |b| {
+            b.iter(|| {
+                let mut out = SiftOutput {
+                    keypoints: &mut out_kps,
+                    descriptors: &mut out_desc,
+                };
+                let n = sift_detect_and_compute_into(
+                    &mut ws_into,
+                    &img,
+                    w,
+                    h,
+                    &cfg,
+                    fo,
+                    oct,
+                    fast,
+                    &mut out,
+                )
+                .unwrap();
+                std::hint::black_box((n, &out_kps[..n], &out_desc[..n * DESCR_LEN]));
+            })
+        });
+    }
+
     // Matching, on descriptors the detector actually produced.
-    let mut ws = SiftWorkspace::new();
+    let mut ws = SiftWorkspace::default();
     let f = sift_detect_and_compute(
         &mut ws,
         &img,

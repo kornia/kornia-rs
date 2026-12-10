@@ -100,8 +100,22 @@ impl DescriptorScratch {
     /// The buffers are grown monotonically and written by index with a sample
     /// counter, never cleared: every element read is written first, so a reset
     /// would only cost a pass that changes nothing.
+    #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Preallocate all per-patch scratch buffers to hold `cap` samples.
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        Self {
+            rbin: vec![0.0; cap],
+            cbin: vec![0.0; cap],
+            dx: vec![0.0; cap],
+            dy: vec![0.0; cap],
+            wt: vec![0.0; cap],
+            mag: vec![0.0; cap],
+            ang: vec![0.0; cap],
+        }
     }
 }
 

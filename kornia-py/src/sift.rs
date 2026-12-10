@@ -228,7 +228,7 @@ impl Sift {
             upsample,
             max_octaves,
             fast_descriptor,
-            ws: SiftWorkspace::new(),
+            ws: SiftWorkspace::default(),
             #[cfg(feature = "cuda")]
             plan: None,
             #[cfg(feature = "cuda")]

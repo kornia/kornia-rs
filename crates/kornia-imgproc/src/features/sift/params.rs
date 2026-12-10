@@ -37,14 +37,25 @@ pub fn gaussian_ksize(sigma: f64) -> usize {
 /// * Only the half kernel is evaluated; the centre tap is exactly `1.0` before
 ///   normalisation and the other half is mirrored, so symmetry is exact rather
 ///   than approximate.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub fn gaussian_kernel_f32(n: usize, sigma: f64) -> Vec<f32> {
+    let mut values = Vec::new();
+    let mut result = Vec::new();
+    gaussian_kernel_f32_into(n, sigma, &mut values, &mut result);
+    result
+}
+
+/// Populate `out` with the 1-D Gaussian kernel matching the reference, reusing
+/// `values` and `out` capacities across calls.
+pub fn gaussian_kernel_f32_into(n: usize, sigma: f64, values: &mut Vec<f64>, out: &mut Vec<f32>) {
     assert!(n > 0, "kernel size must be positive");
     assert!(sigma > 0.0, "only the sigma > 0 branch is used by SIFT");
 
     let scale2x = -0.125 / (sigma * sigma);
     let n2 = (n - 1) / 2;
 
-    let mut values = Vec::with_capacity(n2);
+    values.clear();
+    values.reserve(n2);
     let mut sum = 0.0f64;
     let mut x = 1i64 - n as i64;
     for _ in 0..n2 {
@@ -59,17 +70,16 @@ pub fn gaussian_kernel_f32(n: usize, sigma: f64) -> Vec<f32> {
     }
 
     let mul1 = 1.0 / sum;
-    let mut result = vec![0.0f32; n];
+    out.resize(n, 0.0);
     for (i, &v) in values.iter().enumerate() {
         let t = (v * mul1) as f32;
-        result[i] = t;
-        result[n - 1 - i] = t;
+        out[i] = t;
+        out[n - 1 - i] = t;
     }
-    result[n2] = mul1 as f32;
+    out[n2] = mul1 as f32;
     if n.is_multiple_of(2) {
-        result[n2 + 1] = result[n2];
+        out[n2 + 1] = out[n2];
     }
-    result
 }
 
 /// Reflect-101 index: `... 2 1 | 0 1 2 ... n-1 | n-2 n-3 ...` (edge not repeated).
@@ -176,9 +186,17 @@ impl SiftConfig {
     /// Per-layer incremental blur sigmas. Layer 0 is the base and is not blurred
     /// again, so its entry is the absolute sigma rather than an increment.
     pub fn layer_sigmas(&self) -> Vec<f64> {
+        let mut out = Vec::new();
+        self.layer_sigmas_into(&mut out);
+        out
+    }
+
+    /// Populate `out` with per-layer incremental blur sigmas, reusing `out`'s
+    /// allocation when its capacity is already large enough.
+    pub fn layer_sigmas_into(&self, out: &mut Vec<f64>) {
         let n = self.n_octave_layers + 3;
         let k = 2f64.powf(1.0 / self.n_octave_layers as f64);
-        let mut out = vec![0.0; n];
+        out.resize(n, 0.0);
         out[0] = self.sigma;
         for (i, slot) in out.iter_mut().enumerate().skip(1) {
             // `powf`, not `powi`: the reference calls the generic
@@ -192,7 +210,6 @@ impl SiftConfig {
             // every coefficient of the resulting kernel.
             *slot = (total * total - prev * prev).sqrt();
         }
-        out
     }
 
     /// Reject configurations neither backend can honour.

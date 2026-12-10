@@ -33,7 +33,8 @@ pub(crate) mod sift;
 /// points' `Result`, so without it a caller can neither match on a failure nor
 /// implement `From` to carry one through `?`.
 pub use sift::{
-    l2_sq, l2_sq_scalar, sift_detect_and_compute, sift_match_descriptors,
-    sift_match_descriptors_scalar, FirstOctave, SiftConfig, SiftConfigError, SiftFeatures,
-    SiftKeypoint, SiftWorkspace, DESCR_LEN, ORI_HIST_BINS, SIFT_IMG_BORDER, SIFT_MAX_INTERP_STEPS,
+    l2_sq, l2_sq_scalar, sift_detect_and_compute, sift_detect_and_compute_into,
+    sift_match_descriptors, sift_match_descriptors_scalar, FirstOctave, SiftConfig,
+    SiftConfigError, SiftFeatures, SiftKeypoint, SiftOutput, SiftWorkspace, DESCR_LEN,
+    ORI_HIST_BINS, SIFT_IMG_BORDER, SIFT_MAX_INTERP_STEPS,
 };

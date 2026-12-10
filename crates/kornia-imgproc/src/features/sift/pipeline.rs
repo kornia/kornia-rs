@@ -44,9 +44,9 @@ use crate::parallel::prelude::*;
 use super::descriptor::{compute_descriptor, descriptor_inputs, DescriptorScratch, DESCR_LEN};
 use super::detect::{find_extrema, RawKeypoint};
 use super::hal::grow_to;
-use super::orient::{assign_orientations, OrientScratch, OrientedKeypoint};
+use super::orient::{assign_orientations, OrientScratch, OrientedKeypoint, ORI_HIST_BINS};
 use super::params::{
-    gaussian_kernel_f32, gaussian_ksize, validate_source, SiftConfig, SiftConfigError,
+    gaussian_kernel_f32_into, gaussian_ksize, validate_source, SiftConfig, SiftConfigError,
 };
 use super::scalespace::{blur_layer, min_rows, StripScratch};
 
@@ -115,12 +115,28 @@ impl SiftFeatures {
     }
 }
 
+/// Caller-owned output slices for [`detect_and_compute_into`].
+#[derive(Debug)]
+pub struct SiftOutput<'a> {
+    /// Destination slice for surviving keypoints; its length caps the written count.
+    pub keypoints: &'a mut [SiftKeypoint],
+    /// Destination slice for row-major `128`-f32 descriptors (`>= keypoints.len() * DESCR_LEN`).
+    pub descriptors: &'a mut [f32],
+}
+
 /// Separable bilinear 2x upsample forming the base of octave 0.
 ///
 /// This is the reference's ordinary resize, **not** its precise-upscale affine
 /// warp — the option defaults to off, and the two differ by a quarter pixel,
 /// which shifts every downstream keypoint.
-fn upsample2x(src: &[f32], sw: usize, sh: usize, dst: &mut [f32], hbuf: &mut [f32]) {
+fn upsample2x(
+    src: &[f32],
+    sw: usize,
+    sh: usize,
+    dst: &mut [f32],
+    hbuf: &mut [f32],
+    parallel: bool,
+) {
     let (dw, dh) = (sw * 2, sh * 2);
     // For a 2x upscale the source tap reduces to a parity test with weights
     // {0.75, 0.25}: `d/2 - 0.25` is exact in f32 for any integer `d`.
@@ -145,81 +161,99 @@ fn upsample2x(src: &[f32], sw: usize, sh: usize, dst: &mut [f32], hbuf: &mut [f3
     // for every source row; here it is computed once. Bit-exact by
     // construction: the horizontal expression and its operands are unchanged,
     // and the vertical lerp still combines exactly those two values.
-    hbuf[..sh * dw]
-        .par_chunks_mut(dw)
-        .enumerate()
-        .with_min_len(min_rows(dw))
-        .for_each(|(sy, hrow)| {
-            let base = sy * sw;
-            // `x` advances (and `row` is read) only inside the NEON block, so
-            // the x86 fallback build sees them unused — allow, don't gate the
-            // declaration, since the tail loops below consume `x` on both.
-            #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
-            let mut x = 0usize;
-            #[cfg(target_arch = "aarch64")]
-            let row = &src[base..base + sw];
+    let horiz = |(sy, hrow): (usize, &mut [f32])| {
+        let base = sy * sw;
+        // `x` advances (and `row` is read) only inside the NEON block, so
+        // the x86 fallback build sees them unused — allow, don't gate the
+        // declaration, since the tail loops below consume `x` on both.
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
+        let mut x = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        let row = &src[base..base + sw];
 
-            // Vector body: away from the two clamped outputs (x = 0 and
-            // x = dw-1) the taps are a fixed two-phase pattern —
-            //   even x = 2m: src[m-1]*0.25 + src[m]*0.75
-            //   odd  x = 2m+1: src[m]*0.75 + src[m+1]*0.25
-            // so four source pixels yield eight outputs: two mul+mul+add
-            // vectors (the scalar's exact expression shape — no FMA, Rust
-            // does not contract) interleaved with vzip. The scalar loop
-            // below remains the head (x < 2), the tail, and the whole row
-            // for the non-NEON build.
-            #[cfg(target_arch = "aarch64")]
-            unsafe {
-                use std::arch::aarch64::*;
-                if sw >= 6 {
-                    let mut m = 1usize;
-                    x = 2;
-                    while m + 5 <= sw {
-                        let am1 = vld1q_f32(row.as_ptr().add(m - 1));
-                        let a = vld1q_f32(row.as_ptr().add(m));
-                        let ap1 = vld1q_f32(row.as_ptr().add(m + 1));
-                        // even: src[m-1]*(1-0.75) + src[m]*0.75
-                        let e = vaddq_f32(vmulq_n_f32(am1, 0.25), vmulq_n_f32(a, 0.75));
-                        // odd: src[m]*(1-0.25) + src[m+1]*0.25
-                        let o = vaddq_f32(vmulq_n_f32(a, 0.75), vmulq_n_f32(ap1, 0.25));
-                        vst1q_f32(hrow.as_mut_ptr().add(x), vzip1q_f32(e, o));
-                        vst1q_f32(hrow.as_mut_ptr().add(x + 4), vzip2q_f32(e, o));
-                        m += 4;
-                        x += 8;
-                    }
+        // Vector body: away from the two clamped outputs (x = 0 and
+        // x = dw-1) the taps are a fixed two-phase pattern —
+        //   even x = 2m: src[m-1]*0.25 + src[m]*0.75
+        //   odd  x = 2m+1: src[m]*0.75 + src[m+1]*0.25
+        // so four source pixels yield eight outputs: two mul+mul+add
+        // vectors (the scalar's exact expression shape — no FMA, Rust
+        // does not contract) interleaved with vzip. The scalar loop
+        // below remains the head (x < 2), the tail, and the whole row
+        // for the non-NEON build.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            if sw >= 6 {
+                let mut m = 1usize;
+                x = 2;
+                while m + 5 <= sw {
+                    let am1 = vld1q_f32(row.as_ptr().add(m - 1));
+                    let a = vld1q_f32(row.as_ptr().add(m));
+                    let ap1 = vld1q_f32(row.as_ptr().add(m + 1));
+                    // even: src[m-1]*(1-0.75) + src[m]*0.75
+                    let e = vaddq_f32(vmulq_n_f32(am1, 0.25), vmulq_n_f32(a, 0.75));
+                    // odd: src[m]*(1-0.25) + src[m+1]*0.25
+                    let o = vaddq_f32(vmulq_n_f32(a, 0.75), vmulq_n_f32(ap1, 0.25));
+                    vst1q_f32(hrow.as_mut_ptr().add(x), vzip1q_f32(e, o));
+                    vst1q_f32(hrow.as_mut_ptr().add(x + 4), vzip2q_f32(e, o));
+                    m += 4;
+                    x += 8;
                 }
             }
+        }
 
-            for (xx, o) in hrow.iter_mut().enumerate().skip(x) {
-                let (sx, fx) = tap(xx, sw);
-                let sx1 = (sx + 1).min(sw - 1);
-                *o = src[base + sx] * (1.0 - fx) + src[base + sx1] * fx;
-            }
-            // The head (x = 0..2) is not covered by the vector loop.
-            for (xx, o) in hrow.iter_mut().enumerate().take(x.min(2)) {
-                let (sx, fx) = tap(xx, sw);
-                let sx1 = (sx + 1).min(sw - 1);
-                *o = src[base + sx] * (1.0 - fx) + src[base + sx1] * fx;
-            }
-        });
+        for (xx, o) in hrow.iter_mut().enumerate().skip(x) {
+            let (sx, fx) = tap(xx, sw);
+            let sx1 = (sx + 1).min(sw - 1);
+            *o = src[base + sx] * (1.0 - fx) + src[base + sx1] * fx;
+        }
+        // The head (x = 0..2) is not covered by the vector loop.
+        for (xx, o) in hrow.iter_mut().enumerate().take(x.min(2)) {
+            let (sx, fx) = tap(xx, sw);
+            let sx1 = (sx + 1).min(sw - 1);
+            *o = src[base + sx] * (1.0 - fx) + src[base + sx1] * fx;
+        }
+    };
+    if parallel {
+        hbuf[..sh * dw]
+            .par_chunks_mut(dw)
+            .enumerate()
+            .with_min_len(min_rows(dw))
+            .for_each(horiz);
+    } else {
+        hbuf[..sh * dw].chunks_mut(dw).enumerate().for_each(horiz);
+    }
 
-    dst[..dw * dh]
-        .par_chunks_mut(dw)
-        .enumerate()
-        .with_min_len(min_rows(dw))
-        .for_each(|(y, row)| {
-            let (sy, fy) = tap(y, sh);
-            let sy1 = (sy + 1).min(sh - 1);
-            let (r0, r1) = (&hbuf[sy * dw..sy * dw + dw], &hbuf[sy1 * dw..sy1 * dw + dw]);
-            for ((o, a), b) in row.iter_mut().zip(r0.iter()).zip(r1.iter()) {
-                *o = a * (1.0 - fy) + b * fy;
-            }
-        });
+    let vert = |(y, row): (usize, &mut [f32])| {
+        let (sy, fy) = tap(y, sh);
+        let sy1 = (sy + 1).min(sh - 1);
+        let (r0, r1) = (&hbuf[sy * dw..sy * dw + dw], &hbuf[sy1 * dw..sy1 * dw + dw]);
+        for ((o, a), b) in row.iter_mut().zip(r0.iter()).zip(r1.iter()) {
+            *o = a * (1.0 - fy) + b * fy;
+        }
+    };
+    if parallel {
+        dst[..dw * dh]
+            .par_chunks_mut(dw)
+            .enumerate()
+            .with_min_len(min_rows(dw))
+            .for_each(vert);
+    } else {
+        dst[..dw * dh].chunks_mut(dw).enumerate().for_each(vert);
+    }
 }
 
 /// Nearest stride-2 subsample — **not** a blur-and-decimate, which would break
 /// parity with the reference.
-fn downsample(src: &[f32], sw: usize, sh: usize, dst: &mut [f32], dw: usize, dh: usize) {
+fn downsample(
+    src: &[f32],
+    sw: usize,
+    sh: usize,
+    dst: &mut [f32],
+    dw: usize,
+    dh: usize,
+    parallel: bool,
+) {
     // The only caller passes `dw = sw / 2`, `dh = sh / 2`, and under that the
     // general rescale index reduces to the even pixel: `sw ∈ {2dw, 2dw+1}`, so
     // `(x * sw) / dw = 2x + x/dw = 2x` for every `x < dw` (identically for y).
@@ -229,23 +263,28 @@ fn downsample(src: &[f32], sw: usize, sh: usize, dst: &mut [f32], dw: usize, dh:
     // a breakdown. Keep the general path for any future caller that halves
     // differently.
     let halving = dw > 0 && dh > 0 && sw / 2 == dw && sh / 2 == dh;
-    dst[..dw * dh]
-        .par_chunks_mut(dw)
-        .enumerate()
-        .with_min_len(min_rows(dw))
-        .for_each(|(y, row)| {
-            if halving {
-                let r = &src[(2 * y) * sw..(2 * y) * sw + sw];
-                for (x, o) in row.iter_mut().enumerate() {
-                    *o = r[2 * x];
-                }
-            } else {
-                let sy = (y * sh) / dh;
-                for (x, o) in row.iter_mut().enumerate() {
-                    *o = src[sy * sw + (x * sw) / dw];
-                }
+    let row_fn = |(y, row): (usize, &mut [f32])| {
+        if halving {
+            let r = &src[(2 * y) * sw..(2 * y) * sw + sw];
+            for (x, o) in row.iter_mut().enumerate() {
+                *o = r[2 * x];
             }
-        });
+        } else {
+            let sy = (y * sh) / dh;
+            for (x, o) in row.iter_mut().enumerate() {
+                *o = src[sy * sw + (x * sw) / dw];
+            }
+        }
+    };
+    if parallel {
+        dst[..dw * dh]
+            .par_chunks_mut(dw)
+            .enumerate()
+            .with_min_len(min_rows(dw))
+            .for_each(row_fn);
+    } else {
+        dst[..dw * dh].chunks_mut(dw).enumerate().for_each(row_fn);
+    }
 }
 
 /// Reusable scratch for [`detect_and_compute`].
@@ -282,12 +321,131 @@ pub struct SiftWorkspace {
     /// One ring per blur strip (see `scalespace::blur_layer`): at most
     /// `2 * ksize` rows each, at most one strip per worker thread.
     strips: Vec<StripScratch>,
+    /// Cached kernel key: `(n_octave_layers, sigma.to_bits(), first_octave)`.
+    cached_key: Option<(usize, u64, FirstOctave)>,
+    layer_sigmas: Vec<f64>,
+    base_kernel: Vec<f32>,
+    layer_kernels: Vec<Vec<f32>>,
+    kernel_tmp: Vec<f64>,
+    oct_dims: Vec<(usize, usize)>,
+    raw_kps: Vec<RawKeypoint>,
+    raw_kps_scratch: Vec<RawKeypoint>,
+    layer_offsets: Vec<usize>,
+    all_oriented: Vec<(OrientedKeypoint, usize, usize)>,
+    orient_scratch: OrientScratch,
+    orient_one: Vec<OrientedKeypoint>,
+    scratch_kps: Vec<SiftKeypoint>,
+    order: Vec<usize>,
+    dedup_out: Vec<usize>,
+    rank: Vec<usize>,
+    desc_scratch: DescriptorScratch,
 }
 
 impl SiftWorkspace {
-    /// Empty scratch; sized on first use.
-    pub fn new() -> Self {
-        Self::default()
+    /// Preallocate all pyramid, DoG, blur-strip, kernel, and keypoint buffers
+    /// for frames up to `max_w x max_h` (including [`FirstOctave::Double`]) and
+    /// up to `max_keypoints` pre-cap keypoints under the default [`SiftConfig`].
+    ///
+    /// `max_keypoints` sizes the internal pre-cap keypoint buffers (raw extrema,
+    /// oriented candidates, and ordering/ranking scratch) before `cfg.n_features`
+    /// or `out.keypoints.len()` capping is applied. If a frame generates more
+    /// intermediate keypoints than `max_keypoints`, those buffers grow once to
+    /// fit. Pass `0` for `max_w` or `max_h` to skip pyramid preallocation, or
+    /// `0` for `max_keypoints` when only using empty output buffers.
+    ///
+    /// Use [`SiftWorkspace::default()`] for an empty workspace that sizes on
+    /// first use.
+    pub fn new(max_w: usize, max_h: usize, max_keypoints: usize) -> Self {
+        // Maximum patch side (`2 * r + 1`) preallocated for orientation
+        // histograms. Under the default `SiftConfig` (`sigma = 1.6`,
+        // `n_octave_layers = 3`), `scl_octv < 1.6 * 2^(3.5 / 3) ≈ 3.59`, so
+        // `ORI_RADIUS * scl_octv` gives radius `<= 16` (`side <= 33`); `65`
+        // (`radius = 32`) adds headroom for larger sigmas while keeping
+        // `OrientScratch` under ~85 KiB.
+        const MAX_ORI_PATCH_SIDE: usize = 65;
+        // Maximum patch side (`2 * r + 1`) preallocated for descriptor
+        // patches. Under the default `SiftConfig`,
+        // `DESCR_SCL_FCTR * scl * sqrt(2) * (DESCR_WIDTH + 1) / 2` gives
+        // radius `<= 38` (`side <= 77`); `105` (`radius = 52`) adds headroom
+        // while keeping `DescriptorScratch` around ~300 KiB.
+        const MAX_DESC_PATCH_SIDE: usize = 105;
+
+        let mut ws = Self::default();
+        let default_cfg = SiftConfig::default();
+        ws.update_kernels(&default_cfg, FirstOctave::Native);
+        ws.cached_key = Some((
+            default_cfg.n_octave_layers,
+            default_cfg.sigma.to_bits(),
+            FirstOctave::Native,
+        ));
+
+        let cw_max = max_w.saturating_mul(2);
+        let ch_max = max_h.saturating_mul(2);
+        let plane_max = cw_max.saturating_mul(ch_max);
+        let n_oct_max = if plane_max > 0 {
+            let n_res = default_cfg.n_octave_layers;
+            let n_dog = default_cfg.n_octave_layers.saturating_add(2);
+            let n_oct = default_cfg.n_octaves(cw_max.min(ch_max), -1);
+            ws.ensure(plane_max, n_res, n_dog, n_oct);
+
+            let max_ksize = ws
+                .layer_kernels
+                .iter()
+                .map(Vec::len)
+                .max()
+                .unwrap_or(0)
+                .max(ws.base_kernel.len());
+            ws.strips = Vec::from([StripScratch::with_capacity(cw_max, max_ksize)]);
+
+            let ori_cap = MAX_ORI_PATCH_SIDE
+                .saturating_mul(MAX_ORI_PATCH_SIDE)
+                .min(plane_max);
+            ws.orient_scratch = OrientScratch::with_capacity(ori_cap);
+            let max_diag = (cw_max as f32).hypot(ch_max as f32) as usize;
+            let max_side = max_diag
+                .saturating_mul(2)
+                .saturating_add(1)
+                .min(MAX_DESC_PATCH_SIDE);
+            let desc_cap = ch_max.min(max_side).saturating_mul(max_side);
+            ws.desc_scratch = DescriptorScratch::with_capacity(desc_cap);
+            n_oct
+        } else {
+            0
+        };
+
+        ws.oct_dims = Vec::with_capacity(n_oct_max);
+        ws.raw_kps = Vec::with_capacity(max_keypoints);
+        ws.raw_kps_scratch = Vec::with_capacity(max_keypoints);
+        ws.layer_offsets = Vec::with_capacity(default_cfg.n_octave_layers.saturating_add(1));
+        ws.all_oriented = Vec::with_capacity(max_keypoints);
+        ws.orient_one = Vec::with_capacity(ORI_HIST_BINS);
+        ws.scratch_kps = Vec::with_capacity(max_keypoints);
+        ws.order = Vec::with_capacity(max_keypoints);
+        ws.dedup_out = Vec::with_capacity(max_keypoints);
+        ws.rank = Vec::with_capacity(max_keypoints);
+        ws
+    }
+
+    /// Recompute layer sigmas and Gaussian kernels into reusable workspace vectors.
+    fn update_kernels(&mut self, cfg: &SiftConfig, first_octave: FirstOctave) {
+        let doubled = first_octave == FirstOctave::Double;
+        let n_layers = cfg.n_octave_layers + 3;
+        cfg.layer_sigmas_into(&mut self.layer_sigmas);
+        let base_sigma = cfg.base_sig_diff(doubled) as f64;
+        gaussian_kernel_f32_into(
+            gaussian_ksize(base_sigma),
+            base_sigma,
+            &mut self.kernel_tmp,
+            &mut self.base_kernel,
+        );
+        let n_lk = n_layers - 1;
+        if self.layer_kernels.len() < n_lk {
+            self.layer_kernels.resize_with(n_lk, Vec::new);
+        }
+        for (i, slot) in self.layer_kernels.iter_mut().take(n_lk).enumerate() {
+            let s = self.layer_sigmas[i + 1];
+            gaussian_kernel_f32_into(gaussian_ksize(s), s, &mut self.kernel_tmp, slot);
+        }
     }
 
     /// Size the buffers for a frame, keeping each one that is already big
@@ -333,7 +491,7 @@ impl SiftWorkspace {
 ///
 /// * `ws` - Reusable scratch, sized on first use; a later frame regrows only
 ///   the buffers it needs more of. Keep one per thread and pass it every call.
-/// * All remaining arguments are as in [`detect_and_compute`].
+/// * All remaining arguments are as in [`detect_and_compute_into`].
 ///
 /// # Returns
 ///
@@ -355,7 +513,7 @@ impl SiftWorkspace {
 /// let (w, h) = (64, 64);
 /// let img = vec![0.0f32; w * h];
 /// let cfg = SiftConfig::default();
-/// let mut ws = SiftWorkspace::new();
+/// let mut ws = SiftWorkspace::default();
 /// for _frame in 0..2 {
 ///     let feats = sift_detect_and_compute(
 ///         &mut ws, &img, w, h, &cfg, FirstOctave::Native, usize::MAX, false,
@@ -375,6 +533,182 @@ pub fn detect_and_compute(
     max_octaves: usize,
     fast: bool,
 ) -> Result<SiftFeatures, SiftConfigError> {
+    let parallel = true;
+    let (n, timings) = detect_and_order(
+        ws,
+        src,
+        w,
+        h,
+        cfg,
+        first_octave,
+        max_octaves,
+        fast,
+        None,
+        parallel,
+    )?;
+    let keypoints: Vec<SiftKeypoint> = ws.dedup_out[..n]
+        .iter()
+        .map(|&i| ws.scratch_kps[i])
+        .collect();
+    let mut descriptors = vec![0.0f32; n * DESCR_LEN];
+    describe_selected(ws, n, &mut descriptors, timings, parallel);
+    Ok(SiftFeatures {
+        keypoints,
+        descriptors,
+    })
+}
+
+/// Detect, orient and describe into caller-owned fixed-capacity output slices.
+///
+/// Executes sequentially even when the `rayon` feature is enabled so that
+/// steady-state calls perform zero heap allocations when `ws` is sized via
+/// [`SiftWorkspace::new`] for at least `w x h` and the frame's pre-cap keypoint
+/// counts stay within `ws`'s preallocated capacity.
+///
+/// # Arguments
+///
+/// * `ws` - Reusable scratch sized via [`SiftWorkspace::new`] (for zero-alloc
+///   steady-state calls) or [`SiftWorkspace::default()`] (sizes on first use).
+/// * `src` - Row-major grayscale source image (typically in `0.0..=255.0`),
+///   holding at least `w * h` elements.
+/// * `w` - Source width in pixels (must be non-zero).
+/// * `h` - Source height in pixels (must be non-zero).
+/// * `cfg` - SIFT configuration parameters ([`SiftConfig`]).
+/// * `first_octave` - Starting scale ([`FirstOctave::Double`] for `first_octave = -1`,
+///   [`FirstOctave::Native`] for `0`).
+/// * `max_octaves` - Maximum number of octaves (`usize::MAX` for unlimited; must be non-zero).
+/// * `fast` - When `true`, uses symmetric row-pass Gaussian blur for speed;
+///   when `false`, uses exact reference accumulation.
+/// * `out` - Caller-owned output slices ([`SiftOutput`]).
+///
+/// # Returns
+///
+/// The number `n` of keypoints written (`n <= out.keypoints.len()`):
+///
+/// * `out.keypoints[..n]` holds the surviving keypoints in the reference's
+///   final order, and `out.descriptors[..n * DESCR_LEN]` holds their row-major
+///   `128`-`f32` descriptors.
+/// * `out.keypoints[n..]` and `out.descriptors[n * DESCR_LEN..]` are left
+///   untouched.
+/// * If `cfg.n_features > 0`, `retainBest` is applied first (preserving ties at
+///   the cutoff response, so more than `cfg.n_features` keypoints may remain).
+///   If more than `out.keypoints.len()` keypoints survive after that, the
+///   `out.keypoints.len()` highest-response keypoints are retained in their
+///   existing relative order.
+/// * If `out.keypoints.is_empty()`, validates inputs and returns `Ok(0)`
+///   immediately without building the pyramid or touching `ws`.
+///
+/// # Errors
+///
+/// [`SiftConfigError::SourceLen`] if `src.len() < w * h`, and
+/// [`SiftConfigError::Invalid`] if `w == 0` or `h == 0`, `w * h` or
+/// `out.keypoints.len() * DESCR_LEN` overflows, a parameter in `cfg` or
+/// `max_octaves` is invalid, or
+/// `out.descriptors.len() < out.keypoints.len() * DESCR_LEN`.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_imgproc::features::{
+///     sift_detect_and_compute_into, FirstOctave, SiftConfig, SiftKeypoint, SiftOutput,
+///     SiftWorkspace, DESCR_LEN,
+/// };
+///
+/// let (w, h, max_kp) = (64, 64, 64);
+/// let img = vec![0.0f32; w * h];
+/// let cfg = SiftConfig::default();
+/// let mut ws = SiftWorkspace::new(w, h, max_kp);
+/// let mut kps = vec![
+///     SiftKeypoint {
+///         x: 0.0,
+///         y: 0.0,
+///         size: 0.0,
+///         angle: 0.0,
+///         response: 0.0,
+///         octave: 0,
+///     };
+///     max_kp
+/// ];
+/// let mut desc = vec![0.0f32; max_kp * DESCR_LEN];
+/// let mut out = SiftOutput {
+///     keypoints: &mut kps,
+///     descriptors: &mut desc,
+/// };
+/// let n = sift_detect_and_compute_into(
+///     &mut ws, &img, w, h, &cfg, FirstOctave::Native, usize::MAX, false, &mut out,
+/// )?;
+/// assert_eq!(n, 0);
+/// # Ok::<(), kornia_imgproc::features::SiftConfigError>(())
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn detect_and_compute_into(
+    ws: &mut SiftWorkspace,
+    src: &[f32],
+    w: usize,
+    h: usize,
+    cfg: &SiftConfig,
+    first_octave: FirstOctave,
+    max_octaves: usize,
+    fast: bool,
+    out: &mut SiftOutput<'_>,
+) -> Result<usize, SiftConfigError> {
+    let need_desc =
+        out.keypoints.len().checked_mul(DESCR_LEN).ok_or_else(|| {
+            SiftConfigError::Invalid("descriptor output capacity overflow".into())
+        })?;
+    if out.descriptors.len() < need_desc {
+        return Err(SiftConfigError::Invalid(format!(
+            "descriptor buffer has {} elements, need at least {} for {} keypoints",
+            out.descriptors.len(),
+            need_desc,
+            out.keypoints.len(),
+        )));
+    }
+    validate_source(src.len(), w, h)?;
+    cfg.validate(max_octaves)?;
+    if out.keypoints.is_empty() {
+        return Ok(0);
+    }
+    let (n, timings) = detect_and_order(
+        ws,
+        src,
+        w,
+        h,
+        cfg,
+        first_octave,
+        max_octaves,
+        fast,
+        Some(out.keypoints.len()),
+        false,
+    )?;
+    for (dst, &i) in out.keypoints[..n].iter_mut().zip(ws.dedup_out[..n].iter()) {
+        *dst = ws.scratch_kps[i];
+    }
+    describe_selected(ws, n, &mut out.descriptors[..n * DESCR_LEN], timings, false);
+    Ok(n)
+}
+
+struct StageTimings {
+    probe: bool,
+    t_base: f64,
+    t_blur: f64,
+    t_det: f64,
+    t_ori: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_and_order(
+    ws: &mut SiftWorkspace,
+    src: &[f32],
+    w: usize,
+    h: usize,
+    cfg: &SiftConfig,
+    first_octave: FirstOctave,
+    max_octaves: usize,
+    fast: bool,
+    max_out: Option<usize>,
+    parallel: bool,
+) -> Result<(usize, StageTimings), SiftConfigError> {
     // Validated through the same selector the CUDA path uses, so which inputs
     // are rejected does not depend on where the image lives.
     let t_start = std::time::Instant::now();
@@ -385,12 +719,11 @@ pub fn detect_and_compute(
 
     let n_layers = cfg.n_octave_layers + 3;
     let n_dog = cfg.n_octave_layers + 2;
-    let sigmas = cfg.layer_sigmas();
-    let base_sigma = cfg.base_sig_diff(doubled) as f64;
-    let base_kernel = gaussian_kernel_f32(gaussian_ksize(base_sigma), base_sigma);
-    let layer_kernels: Vec<Vec<f32>> = (1..n_layers)
-        .map(|i| gaussian_kernel_f32(gaussian_ksize(sigmas[i]), sigmas[i]))
-        .collect();
+    let kernel_key = (cfg.n_octave_layers, cfg.sigma.to_bits(), first_octave);
+    if ws.cached_key != Some(kernel_key) {
+        ws.update_kernels(cfg, first_octave);
+        ws.cached_key = Some(kernel_key);
+    }
 
     let plane = cw * ch;
     let n_res = cfg.n_octave_layers;
@@ -404,13 +737,26 @@ pub fn detect_and_compute(
         pyr,
         dog,
         strips,
+        base_kernel,
+        layer_kernels,
+        oct_dims,
+        raw_kps,
+        raw_kps_scratch,
+        layer_offsets,
+        all_oriented,
+        orient_scratch,
+        orient_one,
+        scratch_kps,
+        order,
+        dedup_out,
+        rank,
         ..
     } = ws;
     // The base layer is blurred straight from wherever the base lives: the
     // upsample's output, or the caller's own buffer at native scale — copying
     // it into a workspace plane first bought nothing.
     let base: &[f32] = if doubled {
-        upsample2x(src, w, h, g_top, g0);
+        upsample2x(src, w, h, g_top, g0, parallel);
         &g_top[..plane]
     } else {
         // Slice: `validate_source` only requires `src` to be *at least* `w * h`.
@@ -422,9 +768,10 @@ pub fn detect_and_compute(
         None,
         cw,
         ch,
-        &base_kernel,
+        base_kernel,
         fast,
         strips,
+        parallel,
     );
 
     // KORNIA_SIFT_STAGES=1 breaks the pass down. Each probe is a plain elapsed
@@ -434,7 +781,7 @@ pub fn detect_and_compute(
     // Same treatment as the CUDA path in `cuda::sift::plan`.
     static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let probe = *PROBE.get_or_init(|| std::env::var("KORNIA_SIFT_STAGES").is_ok());
-    let (mut t_blur, mut t_det, mut t_ori, mut t_desc) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut t_blur, mut t_det, mut t_ori) = (0.0f64, 0.0f64, 0.0f64);
     let mark = || std::time::Instant::now();
 
     // The base image build is a stage in its own right: it upsamples and blurs
@@ -442,10 +789,10 @@ pub fn detect_and_compute(
     // 12 ms — the same way the gradient pass hid between two timers.
     let t_base = t_start.elapsed().as_secs_f64() * 1e3;
 
-    let mut all: Vec<(OrientedKeypoint, usize, usize)> = Vec::new();
+    all_oriented.clear();
     // The deferred descriptor pass needs each octave's dimensions; the loop
     // halves with integer division, which is not `>>` for odd sizes.
-    let mut oct_dims: Vec<(usize, usize)> = Vec::with_capacity(n_oct);
+    oct_dims.clear();
 
     for (octv, oct) in pyr.iter_mut().enumerate().take(n_oct) {
         if cw < 16 || ch < 16 {
@@ -470,6 +817,7 @@ pub fn detect_and_compute(
                     k,
                     fast,
                     strips,
+                    parallel,
                 );
             } else if i <= n_res {
                 let (lo, hi) = oct.split_at_mut(i - 1);
@@ -482,6 +830,7 @@ pub fn detect_and_compute(
                     k,
                     fast,
                     strips,
+                    parallel,
                 );
             } else if i == n_res + 1 {
                 blur_layer(
@@ -493,9 +842,10 @@ pub fn detect_and_compute(
                     k,
                     fast,
                     strips,
+                    parallel,
                 );
             } else {
-                blur_layer(&g_top[..p], None, dg, cw, ch, k, fast, strips);
+                blur_layer(&g_top[..p], None, dg, cw, ch, k, fast, strips, parallel);
             }
         }
 
@@ -504,44 +854,69 @@ pub fn detect_and_compute(
         }
 
         let td = mark();
-        let mut kps: Vec<RawKeypoint> = Vec::new();
+        raw_kps.clear();
         for layer in 1..=cfg.n_octave_layers {
-            find_extrema(&dog[..p * n_dog], cw, ch, n_dog, layer, octv, cfg, &mut kps);
+            find_extrema(
+                &dog[..p * n_dog],
+                cw,
+                ch,
+                n_dog,
+                layer,
+                octv,
+                cfg,
+                raw_kps,
+                parallel,
+            );
         }
         if probe {
             t_det += td.elapsed().as_secs_f64() * 1e3;
         }
         let to = mark();
-        // One parallel pass over the whole octave rather than one per layer:
+        // One pass over the whole octave rather than one per layer:
         // each keypoint reads the Gaussian of the layer refinement moved it to,
-        // and all of them are built by now. The stable sort makes the order
-        // exactly the old per-layer grouping (layer-major, detection order
-        // within a layer), and each task appends into one buffer instead of
-        // allocating a `Vec` per keypoint.
-        kps.sort_by_key(|k| k.layer);
+        // and all of them are built by now. The stable bucket pass makes the
+        // order exactly the old per-layer grouping (layer-major, detection
+        // order within a layer) without allocating, and each task appends into
+        // one buffer instead of allocating a `Vec` per keypoint.
+        group_raw_kps_by_layer(raw_kps, raw_kps_scratch, layer_offsets, n_res);
         let layers = &*oct;
         // The refined layer travels with each keypoint as a plain integer
         // rather than being decoded from the packed `octave` field, which
         // only has eight bits for it.
-        let oriented: Vec<Vec<(OrientedKeypoint, usize)>> = kps
-            .par_iter()
-            .with_min_len(MIN_TASK_ORIENT)
-            .par_fold(
-                || (OrientScratch::new(), Vec::new(), Vec::new()),
-                |(mut sc, mut one, mut o), kp| {
-                    // `layer` is in `1..=n_res`: refinement rejects any other.
-                    let layer = kp.layer as usize;
-                    let gl = &layers[layer - 1][..p];
-                    one.clear();
-                    assign_orientations(gl, cw, ch, kp, cfg, &mut one, &mut sc);
-                    o.extend(one.iter().map(|&k| (k, layer)));
-                    (sc, one, o)
-                },
-            )
-            .map(|(_, _, o)| o)
-            .collect();
-        for (k, layer) in oriented.into_iter().flatten() {
-            all.push((k, octv, layer));
+        if parallel {
+            let oriented: Vec<Vec<(OrientedKeypoint, usize)>> = raw_kps
+                .par_iter()
+                .with_min_len(MIN_TASK_ORIENT)
+                .par_fold(
+                    || (OrientScratch::new(), Vec::new(), Vec::new()),
+                    |(mut sc, mut one, mut o), kp| {
+                        // `layer` is in `1..=n_res`: refinement rejects any other.
+                        let layer = kp.layer as usize;
+                        let gl = &layers[layer - 1][..p];
+                        one.clear();
+                        assign_orientations(gl, cw, ch, kp, cfg, &mut one, &mut sc);
+                        o.extend(one.iter().map(|&k| (k, layer)));
+                        (sc, one, o)
+                    },
+                )
+                .map(|(_, _, o)| o)
+                .collect();
+            for (k, layer) in oriented.into_iter().flatten() {
+                all_oriented.push((k, octv, layer));
+            }
+        } else {
+            orient_octave_seq(
+                raw_kps,
+                layers,
+                p,
+                cw,
+                ch,
+                octv,
+                cfg,
+                orient_one,
+                orient_scratch,
+                all_oriented,
+            );
         }
         if probe {
             t_ori += to.elapsed().as_secs_f64() * 1e3;
@@ -550,74 +925,144 @@ pub fn detect_and_compute(
         if nw == 0 || nh == 0 || octv + 1 >= n_oct {
             break;
         }
-        downsample(&oct[n_res - 1][..p], cw, ch, g0, nw, nh);
+        downsample(&oct[n_res - 1][..p], cw, ch, g0, nw, nh, parallel);
         cw = nw;
         ch = nh;
     }
 
     // first_octave = -1 post-processing, then the reference's ordering.
     let scale = if doubled { 0.5f32 } else { 1.0f32 };
-    let mut kps: Vec<SiftKeypoint> = all
-        .iter()
-        .map(|(k, _, _)| {
-            let packed = k.octave;
-            SiftKeypoint {
-                x: k.x * scale,
-                y: k.y * scale,
-                size: k.size * scale,
-                angle: k.angle,
-                response: k.response,
-                octave: if doubled {
-                    (packed & !255) | ((packed - 1) & 255)
-                } else {
-                    packed
-                },
-            }
-        })
-        .collect();
+    scratch_kps.clear();
+    scratch_kps.extend(all_oriented.iter().map(|(k, _, _)| {
+        let packed = k.octave;
+        SiftKeypoint {
+            x: k.x * scale,
+            y: k.y * scale,
+            size: k.size * scale,
+            angle: k.angle,
+            response: k.response,
+            octave: if doubled {
+                (packed & !255) | ((packed - 1) & 255)
+            } else {
+                packed
+            },
+        }
+    }));
 
-    let order = final_order(&kps, cfg.n_features);
-    let n = order.len();
+    sorted_dedup_order_into(scratch_kps, order, dedup_out);
+    retain_best_in_place(scratch_kps, dedup_out, rank, cfg.n_features);
+    if let Some(cap) = max_out {
+        cap_to_strongest_in_place(scratch_kps, dedup_out, order, rank, cap);
+    }
 
+    Ok((
+        dedup_out.len(),
+        StageTimings {
+            probe,
+            t_base,
+            t_blur,
+            t_det,
+            t_ori,
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn orient_octave_seq(
+    raw_kps: &[RawKeypoint],
+    layers: &[Vec<f32>],
+    p: usize,
+    cw: usize,
+    ch: usize,
+    octv: usize,
+    cfg: &SiftConfig,
+    orient_one: &mut Vec<OrientedKeypoint>,
+    orient_scratch: &mut OrientScratch,
+    all_oriented: &mut Vec<(OrientedKeypoint, usize, usize)>,
+) {
+    for kp in raw_kps.iter() {
+        // `layer` is in `1..=n_res`: refinement rejects any other.
+        let layer = kp.layer as usize;
+        let gl = &layers[layer - 1][..p];
+        orient_one.clear();
+        assign_orientations(gl, cw, ch, kp, cfg, orient_one, orient_scratch);
+        for &k in orient_one.iter() {
+            all_oriented.push((k, octv, layer));
+        }
+    }
+}
+
+fn describe_selected_seq(ws: &mut SiftWorkspace, n: usize, out_desc: &mut [f32]) {
+    let SiftWorkspace {
+        pyr,
+        oct_dims,
+        all_oriented,
+        dedup_out,
+        desc_scratch,
+        ..
+    } = ws;
+    for (out, &i) in out_desc[..n * DESCR_LEN]
+        .chunks_mut(DESCR_LEN)
+        .zip(dedup_out[..n].iter())
+    {
+        let (k, octv, layer) = all_oriented[i];
+        let (gw, gh) = oct_dims[octv];
+        let gl = &pyr[octv][layer - 1][..gw * gh];
+        let (x, y, s, a) = descriptor_inputs(&k, octv as i32);
+        compute_descriptor(gl, gw, gh, x, y, s, a, out, desc_scratch);
+    }
+}
+
+fn describe_selected(
+    ws: &mut SiftWorkspace,
+    n: usize,
+    out_desc: &mut [f32],
+    timings: StageTimings,
+    parallel: bool,
+) {
     // ── Descriptors, for the survivors only ─────────────────────────────────
     //
     // The reference applies `retainBest` before `calcDescriptors`; describing
     // inside the octave loop meant computing every descriptor and discarding
     // the ones the budget cut. That is why the pyramid stays resident. Writing
     // straight into `order` also removes the permutation the old code needed.
-    let tds = mark();
-    let mut out_desc = vec![0.0f32; n * DESCR_LEN];
-    out_desc
-        .par_chunks_mut(DESCR_LEN)
-        .zip(order.par_iter())
-        .with_min_len(MIN_TASK_DESCRIBE)
-        // One scratch per worker, not per keypoint: a patch is a few thousand
-        // floats and allocating it per descriptor would dominate.
-        .for_each_init(DescriptorScratch::new, |sc, (out, &i)| {
-            let (k, octv, layer) = all[i];
-            let (gw, gh) = oct_dims[octv];
-            let gl = &pyr[octv][layer - 1][..gw * gh];
-            let (x, y, s, a) = descriptor_inputs(&k, octv as i32);
-            // `fast` deliberately does NOT select a rotated-frame descriptor
-            // here: that variant is measured slower on CPU despite sampling a
-            // third as many points, so it exists only on the CUDA path. See
-            // this module's docs.
-            compute_descriptor(gl, gw, gh, x, y, s, a, out, sc);
-        });
-    if probe {
-        t_desc += tds.elapsed().as_secs_f64() * 1e3;
+    let tds = std::time::Instant::now();
+    if parallel {
+        let SiftWorkspace {
+            pyr,
+            oct_dims,
+            all_oriented,
+            dedup_out,
+            ..
+        } = ws;
+        out_desc[..n * DESCR_LEN]
+            .par_chunks_mut(DESCR_LEN)
+            .zip(dedup_out[..n].par_iter())
+            .with_min_len(MIN_TASK_DESCRIBE)
+            // One scratch per worker, not per keypoint: a patch is a few thousand
+            // floats and allocating it per descriptor would dominate.
+            .for_each_init(DescriptorScratch::new, |sc, (out, &i)| {
+                let (k, octv, layer) = all_oriented[i];
+                let (gw, gh) = oct_dims[octv];
+                let gl = &pyr[octv][layer - 1][..gw * gh];
+                let (x, y, s, a) = descriptor_inputs(&k, octv as i32);
+                // `fast` deliberately does NOT select a rotated-frame descriptor
+                // here: that variant is measured slower on CPU despite sampling a
+                // third as many points, so it exists only on the CUDA path. See
+                // this module's docs.
+                compute_descriptor(gl, gw, gh, x, y, s, a, out, sc);
+            });
+    } else {
+        describe_selected_seq(ws, n, out_desc);
     }
-    kps = order.iter().map(|&i| kps[i]).collect();
-    if probe {
+    if timings.probe {
+        let t_desc = tds.elapsed().as_secs_f64() * 1e3;
         eprintln!(
-            "    stages: base={t_base:.1} blur={t_blur:.1} detect={t_det:.1} \
-orient={t_ori:.1} desc={t_desc:.1} (ms)"
+            "    stages: base={:.1} blur={:.1} detect={:.1} \
+orient={:.1} desc={t_desc:.1} (ms)",
+            timings.t_base, timings.t_blur, timings.t_det, timings.t_ori
         );
     }
-    Ok(SiftFeatures {
-        keypoints: kps,
-        descriptors: out_desc,
-    })
 }
 
 /// The reference's final keypoint order: `removeDuplicatedSorted`, then
@@ -627,8 +1072,14 @@ orient={t_ori:.1} desc={t_desc:.1} (ms)"
 /// same order, and this ordering is subtle enough in two places (the comparator's
 /// descending fields, the tie behaviour at the budget cut-off) that keeping two
 /// copies in step was never going to hold.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn final_order(kps: &[SiftKeypoint], n_features: usize) -> Vec<usize> {
-    retain_best_order(kps, sorted_dedup_order(kps), n_features)
+    let mut order = Vec::with_capacity(kps.len());
+    let mut out = Vec::with_capacity(kps.len());
+    let mut rank = Vec::with_capacity(kps.len());
+    sorted_dedup_order_into(kps, &mut order, &mut out);
+    retain_best_in_place(kps, &mut out, &mut rank, n_features);
+    out
 }
 
 /// Order keypoints the way `KeyPointsFilter::removeDuplicatedSorted` does, and
@@ -642,12 +1093,16 @@ pub(crate) fn final_order(kps: &[SiftKeypoint], n_features: usize) -> Vec<usize>
 ///
 /// The comparator is the reference's, including its descending fields: `size`,
 /// `response` and `octave` sort the opposite way to `x`, `y` and `angle`.
-fn sorted_dedup_order(kps: &[SiftKeypoint]) -> Vec<usize> {
+fn sorted_dedup_order_into(kps: &[SiftKeypoint], order: &mut Vec<usize>, out: &mut Vec<usize>) {
+    order.clear();
+    out.clear();
     if kps.is_empty() {
-        return Vec::new();
+        return;
     }
-    let mut order: Vec<usize> = (0..kps.len()).collect();
-    order.sort_by(|&a, &b| {
+    order.extend(0..kps.len());
+    // `.then(a.cmp(&b))` makes this a strict total order, so unstable sort
+    // matches `sort_by` identically without allocating a merge buffer.
+    order.sort_unstable_by(|&a, &b| {
         let (p, q) = (&kps[a], &kps[b]);
         p.x.total_cmp(&q.x)
             .then(p.y.total_cmp(&q.y))
@@ -665,15 +1120,13 @@ fn sorted_dedup_order(kps: &[SiftKeypoint]) -> Vec<usize> {
     let same = |a: &SiftKeypoint, b: &SiftKeypoint| {
         a.x == b.x && a.y == b.y && a.size == b.size && a.angle == b.angle
     };
-    let mut out: Vec<usize> = Vec::with_capacity(order.len());
-    for &i in &order {
+    for &i in order.iter() {
         // Adjacent-equal only: the sort has already grouped duplicates.
         if out.last().is_some_and(|&p| same(&kps[p], &kps[i])) {
             continue;
         }
         out.push(i);
     }
-    out
 }
 
 /// Keep the `n` highest-response keypoints, matching `KeyPointsFilter::retainBest`.
@@ -690,18 +1143,86 @@ fn sorted_dedup_order(kps: &[SiftKeypoint]) -> Vec<usize> {
 /// high-contrast texture and thins the periphery — for pose estimation a
 /// spatially-binned variant (as `orb::ExtractorNode::divide` does here) spreads
 /// correspondences better, but it would not be what `cv2` returns.
-fn retain_best_order(kps: &[SiftKeypoint], order: Vec<usize>, n: usize) -> Vec<usize> {
+fn retain_best_in_place(
+    kps: &[SiftKeypoint],
+    order: &mut Vec<usize>,
+    rank: &mut Vec<usize>,
+    n: usize,
+) {
     if n == 0 || order.len() <= n {
-        return order;
+        return;
     }
-    let mut rank = order.clone();
+    rank.clear();
+    rank.extend_from_slice(order);
     // Descending response, index breaking ties so the choice is reproducible.
-    rank.sort_by(|&a, &b| kps[b].response.total_cmp(&kps[a].response).then(a.cmp(&b)));
+    // Strict total order, so unstable sort allocates nothing.
+    rank.sort_unstable_by(|&a, &b| kps[b].response.total_cmp(&kps[a].response).then(a.cmp(&b)));
     let cutoff = kps[rank[n - 1]].response;
-    order
-        .into_iter()
-        .filter(|&i| kps[i].response >= cutoff)
-        .collect()
+    order.retain(|&i| kps[i].response >= cutoff);
+}
+
+/// Stable O(N) grouping of `raw_kps` by `layer` (`1..=n_res`) using preallocated
+/// workspace buffers so steady-state calls never allocate.
+fn group_raw_kps_by_layer(
+    raw_kps: &mut Vec<RawKeypoint>,
+    scratch: &mut Vec<RawKeypoint>,
+    offsets: &mut Vec<usize>,
+    n_res: usize,
+) {
+    if n_res <= 1 || raw_kps.len() <= 1 {
+        return;
+    }
+    offsets.clear();
+    offsets.resize(n_res + 1, 0);
+    for kp in raw_kps.iter() {
+        let l = (kp.layer as usize).clamp(1, n_res);
+        offsets[l] += 1;
+    }
+    let mut sum = 0usize;
+    for slot in offsets.iter_mut().skip(1) {
+        let c = *slot;
+        *slot = sum;
+        sum += c;
+    }
+    scratch.resize(raw_kps.len(), raw_kps[0]);
+    for &kp in raw_kps.iter() {
+        let l = (kp.layer as usize).clamp(1, n_res);
+        scratch[offsets[l]] = kp;
+        offsets[l] += 1;
+    }
+    std::mem::swap(raw_kps, scratch);
+}
+
+/// Cap `dedup_out` to at most `cap` strongest keypoints without allocating,
+/// preserving their existing relative order.
+fn cap_to_strongest_in_place(
+    kps: &[SiftKeypoint],
+    dedup_out: &mut Vec<usize>,
+    scratch: &mut Vec<usize>,
+    rank: &mut Vec<usize>,
+    cap: usize,
+) {
+    if dedup_out.len() <= cap {
+        return;
+    }
+    if cap == 0 {
+        dedup_out.clear();
+        return;
+    }
+    rank.clear();
+    rank.extend(0..dedup_out.len());
+    rank.select_nth_unstable_by(cap - 1, |&a, &b| {
+        kps[dedup_out[b]]
+            .response
+            .total_cmp(&kps[dedup_out[a]].response)
+            .then(a.cmp(&b))
+    });
+    rank[..cap].sort_unstable();
+    scratch.clear();
+    for &pos in &rank[..cap] {
+        scratch.push(dedup_out[pos]);
+    }
+    std::mem::swap(dedup_out, scratch);
 }
 
 #[cfg(test)]
@@ -717,7 +1238,7 @@ mod tests {
         let (w, h) = (128usize, 128usize);
         let img: Vec<f32> = (0..w * h).map(|i| ((i * 37) % 251) as f32).collect();
         let cfg = SiftConfig::default();
-        let mut ws = SiftWorkspace::new();
+        let mut ws = SiftWorkspace::default();
         for fo in [FirstOctave::Native, FirstOctave::Double] {
             // Two passes: the second reuses scratch sized by the first.
             for _ in 0..2 {
@@ -740,13 +1261,13 @@ mod tests {
         // would already have grown it past what the next `Native` frame
         // needs, and the test would not reach the case that panicked.
         for fo in [FirstOctave::Native, FirstOctave::Double] {
-            let mut ws = SiftWorkspace::new();
+            let mut ws = SiftWorkspace::default();
             for (w, h) in [(1000usize, 100usize), (300, 300), (1000, 100), (64, 640)] {
                 let img: Vec<f32> = (0..w * h).map(|i| ((i * 37) % 251) as f32).collect();
                 let reused = detect_and_compute(&mut ws, &img, w, h, &cfg, fo, usize::MAX, false)
                     .expect("valid configuration");
                 let fresh = detect_and_compute(
-                    &mut SiftWorkspace::new(),
+                    &mut SiftWorkspace::default(),
                     &img,
                     w,
                     h,
@@ -790,12 +1311,12 @@ mod tests {
         let apart: usize = frames
             .iter()
             .map(|&f| {
-                let mut ws = SiftWorkspace::new();
+                let mut ws = SiftWorkspace::default();
                 run(&mut ws, f);
                 ws.capacity()
             })
             .sum();
-        let mut ws = SiftWorkspace::new();
+        let mut ws = SiftWorkspace::default();
         for &f in &frames {
             run(&mut ws, f);
         }
@@ -883,7 +1404,7 @@ mod tests {
         for fo in [FirstOctave::Native, FirstOctave::Double] {
             for fast in [false, true] {
                 let f = detect_and_compute(
-                    &mut SiftWorkspace::new(),
+                    &mut SiftWorkspace::default(),
                     &img,
                     w,
                     h,
@@ -935,7 +1456,7 @@ mod tests {
                         pool.install(|| {
                             FORCE_SCALAR.with(|f| f.set(scalar));
                             let r = detect_and_compute(
-                                &mut SiftWorkspace::new(),
+                                &mut SiftWorkspace::default(),
                                 img,
                                 w,
                                 h,
@@ -981,7 +1502,7 @@ mod tests {
         let cfg = SiftConfig::default();
         let ok = |c: &SiftConfig, m: usize, len: usize, w: usize, h: usize| {
             detect_and_compute(
-                &mut SiftWorkspace::new(),
+                &mut SiftWorkspace::default(),
                 &img[..len],
                 w,
                 h,
@@ -1037,7 +1558,7 @@ mod tests {
             .collect();
         let cfg = SiftConfig::default();
         let all = detect_and_compute(
-            &mut SiftWorkspace::new(),
+            &mut SiftWorkspace::default(),
             &img,
             w,
             h,
@@ -1055,7 +1576,7 @@ mod tests {
             ..cfg
         };
         let cut = detect_and_compute(
-            &mut SiftWorkspace::new(),
+            &mut SiftWorkspace::default(),
             &img,
             w,
             h,
@@ -1115,7 +1636,7 @@ mod tests {
         let cfg = SiftConfig::default();
         for fast in [false, true] {
             let got = detect_and_compute(
-                &mut SiftWorkspace::new(),
+                &mut SiftWorkspace::default(),
                 &want.image,
                 want.w,
                 want.h,
@@ -1133,5 +1654,419 @@ mod tests {
                 &label,
             );
         }
+    }
+
+    fn zero_keypoint() -> SiftKeypoint {
+        SiftKeypoint {
+            x: 0.0,
+            y: 0.0,
+            size: 0.0,
+            angle: 0.0,
+            response: 0.0,
+            octave: 0,
+        }
+    }
+
+    #[test]
+    fn detect_and_compute_into_matches_vec_and_handles_overflow() {
+        let (w, h) = (192usize, 144usize);
+        let img = textured(w, h);
+        let cfg = SiftConfig::default();
+        let sentinel_kp = SiftKeypoint {
+            x: -1.0,
+            y: -2.0,
+            size: 3.0,
+            angle: 4.0,
+            response: 5.0,
+            octave: -9,
+        };
+        let sentinel_desc = -7.5f32;
+
+        for fo in [FirstOctave::Native, FirstOctave::Double] {
+            for fast in [false, true] {
+                let expected = detect_and_compute(
+                    &mut SiftWorkspace::default(),
+                    &img,
+                    w,
+                    h,
+                    &cfg,
+                    fo,
+                    3,
+                    fast,
+                )
+                .unwrap();
+                assert!(
+                    expected.len() > 20,
+                    "need enough keypoints to test overflow ({fo:?}, fast={fast})"
+                );
+
+                // Exact / larger capacity matches `detect_and_compute` bit for bit
+                // and leaves the tail past `n` untouched.
+                let max_kp = expected.len() + 32;
+                let mut ws = SiftWorkspace::new(w, h, max_kp);
+                let mut kps = vec![sentinel_kp; max_kp];
+                let mut desc = vec![sentinel_desc; max_kp * DESCR_LEN];
+                let mut out = SiftOutput {
+                    keypoints: &mut kps,
+                    descriptors: &mut desc,
+                };
+                let n = detect_and_compute_into(&mut ws, &img, w, h, &cfg, fo, 3, fast, &mut out)
+                    .unwrap();
+                assert_eq!(n, expected.len());
+                assert_eq!(&out.keypoints[..n], &expected.keypoints[..]);
+                assert_eq!(&out.descriptors[..n * DESCR_LEN], &expected.descriptors[..]);
+                assert!(out.keypoints[n..].iter().all(|k| *k == sentinel_kp));
+                assert!(out.descriptors[n * DESCR_LEN..]
+                    .iter()
+                    .all(|&v| v.to_bits() == sentinel_desc.to_bits()));
+
+                // Overflow keeps the `cap` strongest responses and preserves their descriptors.
+                let cap = expected.len() / 3;
+                let mut out_kps = vec![zero_keypoint(); cap];
+                let mut out_desc = vec![0.0f32; cap * DESCR_LEN];
+                let mut overflow_out = SiftOutput {
+                    keypoints: &mut out_kps,
+                    descriptors: &mut out_desc,
+                };
+                let n_cap = detect_and_compute_into(
+                    &mut ws,
+                    &img,
+                    w,
+                    h,
+                    &cfg,
+                    fo,
+                    3,
+                    fast,
+                    &mut overflow_out,
+                )
+                .unwrap();
+                assert_eq!(n_cap, cap);
+                let min_kept = overflow_out.keypoints[..n_cap]
+                    .iter()
+                    .map(|k| k.response)
+                    .fold(f32::INFINITY, f32::min);
+                let mut kept_count = 0usize;
+                for (i, k) in overflow_out.keypoints[..n_cap].iter().enumerate() {
+                    let j = expected
+                        .keypoints
+                        .iter()
+                        .position(|a| a == k)
+                        .expect("capped keypoint missing from unbudgeted run");
+                    assert_eq!(
+                        &overflow_out.descriptors[i * DESCR_LEN..(i + 1) * DESCR_LEN],
+                        &expected.descriptors[j * DESCR_LEN..(j + 1) * DESCR_LEN]
+                    );
+                }
+                for k in &expected.keypoints {
+                    if !overflow_out.keypoints[..n_cap].contains(k) {
+                        assert!(
+                            k.response <= min_kept,
+                            "dropped stronger keypoint ({}) than kept ({})",
+                            k.response,
+                            min_kept
+                        );
+                    } else {
+                        kept_count += 1;
+                    }
+                }
+                assert_eq!(kept_count, cap);
+
+                // Zero-capacity output returns 0 without error.
+                let mut empty_out = SiftOutput {
+                    keypoints: &mut [],
+                    descriptors: &mut [],
+                };
+                let n_zero =
+                    detect_and_compute_into(&mut ws, &img, w, h, &cfg, fo, 3, fast, &mut empty_out)
+                        .unwrap();
+                assert_eq!(n_zero, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn detect_and_compute_into_combines_n_features_and_slice_cap() {
+        let (w, h) = (192usize, 144usize);
+        let img = textured(w, h);
+        let all = detect_and_compute(
+            &mut SiftWorkspace::default(),
+            &img,
+            w,
+            h,
+            &SiftConfig::default(),
+            FirstOctave::Native,
+            3,
+            false,
+        )
+        .unwrap();
+        assert!(all.len() > 24, "need enough keypoints to test double cap");
+
+        let n_features = all.len() / 2;
+        let cfg = SiftConfig {
+            n_features,
+            ..SiftConfig::default()
+        };
+        let budgeted = detect_and_compute(
+            &mut SiftWorkspace::default(),
+            &img,
+            w,
+            h,
+            &cfg,
+            FirstOctave::Native,
+            3,
+            false,
+        )
+        .unwrap();
+        assert!(budgeted.len() >= n_features);
+
+        let mut ws = SiftWorkspace::new(w, h, all.len());
+        let big_cap = budgeted.len() + 8;
+        let mut big_kps = vec![zero_keypoint(); big_cap];
+        let mut big_desc = vec![0.0f32; big_cap * DESCR_LEN];
+        let mut big_out = SiftOutput {
+            keypoints: &mut big_kps,
+            descriptors: &mut big_desc,
+        };
+        let n_big = detect_and_compute_into(
+            &mut ws,
+            &img,
+            w,
+            h,
+            &cfg,
+            FirstOctave::Native,
+            3,
+            false,
+            &mut big_out,
+        )
+        .unwrap();
+        assert_eq!(n_big, budgeted.len());
+        assert_eq!(&big_out.keypoints[..n_big], &budgeted.keypoints[..]);
+        assert_eq!(
+            &big_out.descriptors[..n_big * DESCR_LEN],
+            &budgeted.descriptors[..]
+        );
+
+        let cap = budgeted.len() / 2;
+        let mut cap_kps = vec![zero_keypoint(); cap];
+        let mut cap_desc = vec![0.0f32; cap * DESCR_LEN];
+        let mut cap_out = SiftOutput {
+            keypoints: &mut cap_kps,
+            descriptors: &mut cap_desc,
+        };
+        let n_cap = detect_and_compute_into(
+            &mut ws,
+            &img,
+            w,
+            h,
+            &cfg,
+            FirstOctave::Native,
+            3,
+            false,
+            &mut cap_out,
+        )
+        .unwrap();
+        assert_eq!(n_cap, cap);
+        let min_kept = cap_out.keypoints[..n_cap]
+            .iter()
+            .map(|k| k.response)
+            .fold(f32::INFINITY, f32::min);
+        for (i, k) in cap_out.keypoints[..n_cap].iter().enumerate() {
+            let j = budgeted
+                .keypoints
+                .iter()
+                .position(|a| a == k)
+                .expect("capped keypoint missing from n_features run");
+            assert_eq!(
+                &cap_out.descriptors[i * DESCR_LEN..(i + 1) * DESCR_LEN],
+                &budgeted.descriptors[j * DESCR_LEN..(j + 1) * DESCR_LEN]
+            );
+        }
+        for k in &budgeted.keypoints {
+            if !cap_out.keypoints[..n_cap].contains(k) {
+                assert!(k.response <= min_kept);
+            }
+        }
+    }
+
+    #[test]
+    fn detect_and_compute_into_validates_and_handles_zero_sized_workspace() {
+        let (w, h) = (64usize, 64usize);
+        let img = textured(w, h);
+        let cfg = SiftConfig::default();
+
+        // Zero-sized workspace can be constructed and used both for empty output
+        // (without touching pyramid buffers) and for real frames (growing on demand).
+        let mut zero_ws = SiftWorkspace::new(0, 0, 0);
+        assert_eq!(zero_ws.capacity(), 0);
+        let mut empty_out = SiftOutput {
+            keypoints: &mut [],
+            descriptors: &mut [],
+        };
+        assert_eq!(
+            detect_and_compute_into(
+                &mut zero_ws,
+                &img,
+                w,
+                h,
+                &cfg,
+                FirstOctave::Native,
+                usize::MAX,
+                false,
+                &mut empty_out,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(zero_ws.capacity(), 0);
+        assert_eq!(zero_ws.raw_kps.capacity(), 0);
+
+        // `SiftWorkspace::new(w, h, 0)` with empty output early-returns before
+        // running the pyramid or touching keypoint scratch buffers.
+        let mut frame_zero_kp_ws = SiftWorkspace::new(w, h, 0);
+        assert_eq!(frame_zero_kp_ws.raw_kps.capacity(), 0);
+        assert_eq!(frame_zero_kp_ws.all_oriented.capacity(), 0);
+        assert_eq!(
+            detect_and_compute_into(
+                &mut frame_zero_kp_ws,
+                &img,
+                w,
+                h,
+                &cfg,
+                FirstOctave::Double,
+                usize::MAX,
+                false,
+                &mut empty_out,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(frame_zero_kp_ws.raw_kps.capacity(), 0);
+        assert_eq!(frame_zero_kp_ws.all_oriented.capacity(), 0);
+
+        // Zero-sized workspace still works if given non-empty output buffers.
+        let expected = detect_and_compute(
+            &mut SiftWorkspace::default(),
+            &img,
+            w,
+            h,
+            &cfg,
+            FirstOctave::Native,
+            usize::MAX,
+            false,
+        )
+        .unwrap();
+        let cap = expected.len().max(1);
+        let mut kps = vec![zero_keypoint(); cap];
+        let mut desc = vec![0.0f32; cap * DESCR_LEN];
+        let mut out = SiftOutput {
+            keypoints: &mut kps,
+            descriptors: &mut desc,
+        };
+        let n = detect_and_compute_into(
+            &mut zero_ws,
+            &img,
+            w,
+            h,
+            &cfg,
+            FirstOctave::Native,
+            usize::MAX,
+            false,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(n, expected.len());
+        assert_eq!(&out.keypoints[..n], &expected.keypoints[..]);
+
+        // Invalid dimensions / source / config are rejected even when `out.keypoints` is empty.
+        for (bw, bh) in [(0usize, 64usize), (64usize, 0usize)] {
+            let err = detect_and_compute_into(
+                &mut zero_ws,
+                &img,
+                bw,
+                bh,
+                &cfg,
+                FirstOctave::Native,
+                usize::MAX,
+                false,
+                &mut empty_out,
+            )
+            .unwrap_err();
+            assert!(matches!(err, SiftConfigError::Invalid(_)));
+
+            let mut kps1 = vec![zero_keypoint(); 1];
+            let mut desc1 = vec![0.0f32; DESCR_LEN];
+            let mut out1 = SiftOutput {
+                keypoints: &mut kps1,
+                descriptors: &mut desc1,
+            };
+            let err = detect_and_compute_into(
+                &mut zero_ws,
+                &img,
+                bw,
+                bh,
+                &cfg,
+                FirstOctave::Native,
+                usize::MAX,
+                false,
+                &mut out1,
+            )
+            .unwrap_err();
+            assert!(matches!(err, SiftConfigError::Invalid(_)));
+        }
+
+        let err = detect_and_compute_into(
+            &mut zero_ws,
+            &img[..w * h - 1],
+            w,
+            h,
+            &cfg,
+            FirstOctave::Native,
+            usize::MAX,
+            false,
+            &mut empty_out,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SiftConfigError::SourceLen { .. }));
+
+        let err = detect_and_compute_into(
+            &mut zero_ws,
+            &img,
+            w,
+            h,
+            &cfg,
+            FirstOctave::Native,
+            0,
+            false,
+            &mut empty_out,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SiftConfigError::Invalid(_)));
+    }
+
+    #[test]
+    fn detect_and_compute_into_rejects_short_descriptor_buffer() {
+        let (w, h) = (64usize, 64usize);
+        let img = vec![0.0f32; w * h];
+        let cfg = SiftConfig::default();
+        let mut ws = SiftWorkspace::new(w, h, 4);
+        let mut kps = vec![zero_keypoint(); 4];
+        let mut desc = vec![0.0f32; 4 * DESCR_LEN - 1];
+        let mut out = SiftOutput {
+            keypoints: &mut kps,
+            descriptors: &mut desc,
+        };
+        let err = detect_and_compute_into(
+            &mut ws,
+            &img,
+            w,
+            h,
+            &cfg,
+            FirstOctave::Native,
+            usize::MAX,
+            false,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SiftConfigError::Invalid(_)));
     }
 }

@@ -71,7 +71,7 @@ fn pipeline() {
     let (w, h) = (192usize, 144usize);
     let img = image(w, h);
     let cfg = SiftConfig::default();
-    let mut ws = SiftWorkspace::new();
+    let mut ws = SiftWorkspace::default();
     let r =
         sift_detect_and_compute(&mut ws, &img, w, h, &cfg, FirstOctave::Native, 3, false).unwrap();
     black_box(r.keypoints.len());
