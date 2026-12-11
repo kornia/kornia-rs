@@ -4,7 +4,7 @@
 // Usage: node .github/scripts/test_pr_triage.mjs
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { triage, parseResult, escapeText, globToRegExp, onlyComments, readOnly, assignmentProblems, riskReasons, coreFromGate, agentLimitReached, AUTHOR, MAINTAINER, PROGRESS, RISK, MARK, BOARD_MARK } from './pr_triage.mjs';
+import { triage, revokeDefaults, answered, parseResult, escapeText, globToRegExp, onlyComments, readOnly, assignmentProblems, riskReasons, coreFromGate, agentLimitReached, AUTHOR, MAINTAINER, PROGRESS, RISK, MARK, BOARD_MARK } from './pr_triage.mjs';
 
 const OWNER = 'kornia', REPO = 'kornia-slam', BOT = 'github-actions[bot]';
 const NOW = Date.parse('2026-12-08T12:00:00Z');
@@ -33,7 +33,7 @@ const check = (name, ok, detail = '') => {
 };
 
 function world() {
-  return { head: {}, unread: {}, remaining: 900, manyThreads: {}, prs: {}, files: {}, checks: {}, notes: {}, reviews: {}, comments: {}, commits: {}, events: {}, threads: {}, decision: {}, waiting: {}, issues: {}, board: [], writes: [], rules: REQUIRED, classic: [], nextId: 1000 };
+  return { older: {}, labelError: null, head: {}, unread: {}, remaining: 900, manyThreads: {}, prs: {}, files: {}, checks: {}, notes: {}, reviews: {}, comments: {}, commits: {}, events: {}, threads: {}, decision: {}, waiting: {}, issues: {}, board: [], writes: [], rules: REQUIRED, classic: [], nextId: 1000 };
 }
 
 // A pull request whose checks all passed and whose golden result is identical.
@@ -56,7 +56,7 @@ function addPr(w, n, login, opts = {}) {
   w.notes[id * 10 + 5] = [{ title: 'golden-result', message: opts.goldenMessage ?? GOLDEN(opts.golden || 'identical') }];
   w.reviews[n] = opts.reviews || [];
   w.comments[n] = [];
-  w.commits[n] = [{ commit: { committedDate: opts.activity || RECENT } }];
+  w.commits[n] = (opts.commits || [{ date: opts.activity || RECENT }]).map((c, k) => ({ commit: { oid: c.oid || `c${k}`, committedDate: c.date, parents: { totalCount: c.merge ? 2 : 1 } } }));
   w.events[n] = opts.events || [];
   w.threads[n] = opts.unresolved || 0;
   w.decision[n] = opts.decision || null;
@@ -104,6 +104,7 @@ function mock(w) {
       removeLabel: async ({ issue_number, name }) => {
         wr(`remove ${name} #${issue_number}`);
         const l = labelsOf(issue_number), k = l.findIndex(x => x.name === name);
+        if (w.labelError) throw err(w.labelError);
         if (k < 0) throw err(404);
         l.splice(k, 1); return { data: {} };
       },
@@ -129,12 +130,19 @@ function mock(w) {
     },
     graphql: async (q, v) => {
       if (q.startsWith('mutation')) { wr('pin'); return {}; }
+      // `older` holds earlier pages of reviews, newest page first; a cursor is an index into it.
+      // The mock answers in full, so a query that stops asking for a field must fail here.
+      const asks = v.c === undefined ? ['headRefOid', 'reviews(last:100)', 'hasPreviousPage startCursor', 'commits(last:100){nodes{commit{oid committedDate parents{totalCount}}}}'] : ['reviews(last:100,before:$c)', 'hasPreviousPage startCursor'];
+      for (const part of asks) if (!q.includes(part)) throw new Error(`the query lacks ${part}`);
+      const older = w.older[v.n] || [], page = v.c === undefined ? 0 : Number(v.c) + 1;
+      const reviews = { pageInfo: { hasPreviousPage: page < older.length, startCursor: String(page) }, nodes: page ? older[page - 1] : w.reviews[v.n] };
+      if (page) return { repository: { pullRequest: { reviews } } };
       const p = w.prs[v.n];
       return { repository: { pullRequest: {
         headRefOid: w.head[v.n] || p.head.sha, additions: p.additions, deletions: p.deletions, changedFiles: w.files[v.n].length + w.unread[v.n],
         mergeable: { true: 'MERGEABLE', false: 'CONFLICTING' }[p.mergeable] || 'UNKNOWN', reviewDecision: w.decision[v.n],
         reviewThreads: { pageInfo: { hasNextPage: Boolean(w.manyThreads[v.n]) }, nodes: Array.from({ length: w.threads[v.n] }, () => ({ isResolved: false })) },
-        reviews: { nodes: w.reviews[v.n] }, commits: { nodes: w.commits[v.n] },
+        reviews, commits: { nodes: w.commits[v.n] },
       } } };
     },
   };
@@ -239,21 +247,54 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
   check('escapeText caps length', escapeText('x'.repeat(200)).length === 80);
 }
 
-// changes-defaults: dropped on a push by a non-core account, kept on a core push.
+// changes-defaults: a job of its own drops it on a push by a non-core account.
+{
+  const push = async (w, n, sender, { live = true, action = 'synchronize', eventName = 'pull_request_target' } = {}) => {
+    w.writes = [];
+    const core = coreMock();
+    const ctx = context({ eventName, payload: { action, pull_request: { number: n, labels: w.prs[n].labels }, sender: { login: sender } } });
+    return { ...await revokeDefaults({ github: mock(w), context: ctx, core, gateYaml: GATE_YAML, config: CONFIG, live }), core };
+  };
+  const w = world();
+  addPr(w, 1, 'alice', { labels: ['changes-defaults', 'bug'] });
+  addPr(w, 2, 'bob');
+  const dropped = 'remove changes-defaults #1';
+  w.remaining = 0;
+  for (const [name, args] of [['core push', [1, 'ducha-aiki']], ['another event of the pull request', [1, 'alice', { action: 'labeled' }]], ['another event type', [1, 'alice', { eventName: 'workflow_run' }]], ['no such label', [2, 'bob']], ['dry run', [1, 'alice', { live: false }]]]) {
+    await push(w, ...args);
+    check(`revoke, ${name}: 0 writes`, w.writes.length === 0, w.writes);
+  }
+  check('revoke, dry run: the intended write is in the summary', (await push(w, 1, 'alice', { live: false })).core.summary.text.includes('would remove changes-defaults from #1'));
+  for (const who of ['alice', 'ducha-aiki']) {
+    const o = world();
+    addPr(o, 1, 'alice', { labels: ['changes-defaults'] });
+    await push(o, 1, who, { action: 'reopened' });
+    check(`revoke, reopened by ${who}: dropped`, o.writes.join() === dropped, o.writes);
+  }
+  const r = await push(w, 1, 'alice');
+  check('revoke, non-core push with the budget spent: dropped, nothing else', w.writes.join() === dropped && r.writes === 1 && w.prs[1].labels.map(l => l.name).join() === 'bug', w.writes);
+  w.remaining = 900;
+  w.events[1] = [{ event: 'labeled', actor: { login: 'edgarriba' }, label: { name: 'changes-defaults' } }, { event: 'unlabeled', actor: { login: BOT }, label: { name: 'changes-defaults' } }];
+  await run(w, { config: COMMENTS });
+  check('the comment says why changes-defaults is gone', comment(w, 1).body.includes('label that allows changed defaults was removed') && !comment(w, 2).body.includes('changed defaults'), comment(w, 1).body);
+  addPr(w, 3, 'carol', { labels: ['changes-defaults'] });
+  await run(w, { ctx: context({ eventName: 'pull_request_target', payload: { action: 'synchronize', pull_request: { number: 3, labels: w.prs[3].labels }, sender: { login: 'carol' }, repository: { default_branch: 'main' } } }) });
+  check('the full run leaves changes-defaults to that job', !w.writes.some(x => x.includes('changes-defaults')), w.writes);
+}
+
+// Removing a label that is already gone is fine; any other error stops the run.
 {
   const w = world();
-  addPr(w, 1, 'alice', { labels: ['changes-defaults'] });
-  addPr(w, 2, 'bob', { labels: ['changes-defaults'] });
-  const sync = (n, sender) => context({ eventName: 'pull_request_target', payload: { action: 'synchronize', pull_request: { number: n, labels: w.prs[n].labels }, sender: { login: sender }, repository: { default_branch: 'main' } } });
-  await run(w, { ctx: sync(1, 'alice'), config: COMMENTS });
-  check('non-core push drops changes-defaults and says so', !w.prs[1].labels.some(l => l.name === 'changes-defaults') && comment(w, 1).body.includes('label that allows changed defaults was removed'), w.writes);
-  await run(w, { ctx: sync(2, 'ducha-aiki') });
-  check('core push keeps changes-defaults', w.prs[2].labels.some(l => l.name === 'changes-defaults'), w.writes);
-  Object.assign(w, { remaining: 0, writes: [] });
-  await run(w, { ctx: sync(2, 'bob'), live: false });
-  check('non-core push, dry run: changes-defaults kept', w.writes.length === 0);
-  await run(w, { ctx: sync(2, 'bob') });
-  check('non-core push, budget spent: changes-defaults still dropped, nothing else', w.writes.join() === 'remove changes-defaults #2', w.writes);
+  addPr(w, 1, 'alice', { labels: [AUTHOR] });
+  w.labelError = 404;
+  const gone = await run(w).then(() => true, () => false);
+  check('label removal: a 404 is tolerated', gone && w.writes.includes(`remove ${AUTHOR} #1`) && w.board.length === 1, w.writes);
+  for (const status of [403, 500]) {
+    const v = world();
+    addPr(v, 1, 'alice', { labels: [AUTHOR] });
+    v.labelError = status;
+    check(`label removal: a ${status} stops the run`, await throws(() => run(v), new RegExp(`HTTP ${status}`)) && v.board.length === 0);
+  }
 }
 
 // The assignment gate's dry-run contract, from the real YAML: its summary lines are parsed.
@@ -307,9 +348,11 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
   w.rules = [];
   check('no required checks throws, 0 writes', await throws(() => run(w), /no required checks/) && w.writes.length === 0);
   w.classic = REQUIRED;
-  check('classic protection alone is enough', (await run(w, { live: false })).log.some(l => l.startsWith('#1 @alice: ready')));
+  check('classic protection alone is enough', (await run(w, { live: false }).catch(e => ({ log: [e.message] }))).log.some(l => l.startsWith('#1 @alice: ready')));
   w.rules = ['Rustfmt']; w.classic = ['Docs'];
   check('both sources are combined', (await run(w, { live: false })).log.some(l => l.includes('required check Docs: missing')));
+  check('a gate count that differs from its lines throws', await throws(() => triage({ github: mock(w), context: context(), core: coreMock(), gateYaml: GATE_YAML.replace('${report.close.length} pull requests', '${report.close.length + 1} pull requests'), config: CONFIG, live: true, now: NOW }), /assignment dry run/) && w.writes.length === 0);
+  for (const high of [[], undefined]) check(`no risk globs (${high && 'empty'}) throws, 0 writes`, await throws(() => run(w, { config: { ...CONFIG, risk: { ...CONFIG.risk, high } } }), /no risk globs/) && w.writes.length === 0);
   const broken = { ...mock(w), paginate: async () => { throw err(502); } };
   check('a failed read stops the run', await throws(() => triage({ github: broken, context: context(), core: coreMock(), gateYaml: GATE_YAML, config: CONFIG, live: true, now: NOW }), /502/) && w.writes.length === 0);
   check('an unreadable gate run throws', await throws(() => triage({ github: mock(w), context: context(), core: coreMock(), gateYaml: GATE_YAML.replace("'Would' : 'Did'", "'Might' : 'Did'"), config: CONFIG, live: true, now: NOW }), /assignment dry run/) && w.writes.length === 0);
@@ -332,6 +375,14 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
   check('quick: only the complete one', section(r.board, 'Quick merges (1)').includes('- #1 '), r.board);
   check('unknown mergeability and running checks: not quick, and said so', low.includes('mergeability unknown') && low.includes('Rustfmt: pending'), low);
   check('runs held for approval: a maintainer acts', labels(w, 4).join() === MAINTAINER && section(r.board, 'Needs a maintainer action').includes('- #4 '), r.board);
+  const twice = (first, second) => [{ id: first[0], conclusion: first[1] }, { id: second[0], conclusion: second[1] }].map(c => ({ ...c, name: 'Rustfmt', status: 'completed' }));
+  for (const [name, runs, turn] of [['newest passed', twice([900, 'success'], [100, 'failure']), MAINTAINER], ['newest passed, listed last', twice([100, 'failure'], [900, 'success']), MAINTAINER], ['newest failed', twice([900, 'failure'], [100, 'success']), AUTHOR]]) {
+    const v = world();
+    addPr(v, 1, 'alice');
+    v.checks.sha1 = [...v.checks.sha1.filter(c => c.name !== 'Rustfmt'), ...runs];
+    await run(v);
+    check(`two runs of one check, ${name}: ${turn}`, labels(v, 1).join() === turn, labels(v, 1));
+  }
   check('this workflow\'s own run does not hide a missing check', labels(w, 5).join() === AUTHOR, r.log.join('\n'));
 }
 
@@ -347,6 +398,22 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
     const r = await run(w);
     const listed = section(r.board, 'Needs a maintainer action').includes('agent review limit reached');
     check(`agent reviews, ${name}: ${turn}`, labels(w, 1).join() === turn && listed === (turn === MAINTAINER), r.board);
+  }
+  const pages = (older, reviews) => {
+    const w = world();
+    addPr(w, 1, 'alice', { reviews, decision: 'CHANGES_REQUESTED' });
+    w.older[1] = older;
+    return w;
+  };
+  const replies = Array(100).fill(reply);
+  for (const [name, w, turn] of [
+    ['one on each of three pages', pages([[...replies, agent], [agent]], [...replies, agent]), MAINTAINER],
+    ['three on an older page', pages([[agent, agent, agent]], replies), MAINTAINER],
+    ['three on an older page, then a core review by hand', pages([[agent, agent, agent, human]], replies), AUTHOR],
+    ['a core review by hand on an older page, then three', pages([[human]], [agent, agent, agent]), MAINTAINER],
+  ]) {
+    await run(w);
+    check(`agent reviews over 100 reviews, ${name}: ${turn}`, labels(w, 1).join() === turn, labels(w, 1));
   }
   check('a quoted agent line is not an agent review', !agentLimitReached(Array(3).fill({ ...agent, body: '> Posted on behalf of @x' }), 3, () => false));
 }
@@ -368,6 +435,13 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
     ['review asked from someone else', { reviews: [ask], activity: BEFORE, events: [...again('bob', AFTER), ...again(null, AFTER)] }, AUTHOR],
     ['review asked again from an earlier reviewer only', { reviews: [{ ...ask, author: { login: 'ducha-aiki' }, submittedAt: BEFORE }, ask], activity: BEFORE, events: again('ducha-aiki', AFTER) }, AUTHOR],
     ['the change request is not in the list', { reviews: [], activity: AFTER }, AUTHOR],
+    ['only main merged since', { reviews: [ask], commits: [{ date: BEFORE }, { date: AFTER, merge: true }] }, AUTHOR],
+    ['main merged after a fix', { reviews: [ask], commits: [{ date: BEFORE }, { date: AFTER }, { date: AFTER, merge: true }] }, MAINTAINER],
+    ['every commit a merge', { reviews: [ask], commits: [{ date: AFTER, merge: true }, { date: AFTER, merge: true }] }, AUTHOR],
+    ['a fix dated before it, placed after the reviewed commit', { reviews: [{ ...ask, commit: { oid: 'c0' } }], commits: [{ date: BEFORE }, { date: BEFORE }] }, MAINTAINER],
+    ['a merge placed after the reviewed commit', { reviews: [{ ...ask, commit: { oid: 'c0' } }], commits: [{ date: BEFORE }, { date: BEFORE, merge: true }] }, AUTHOR],
+    ['the reviewed commit is the last', { reviews: [{ ...ask, commit: { oid: 'c1' } }], commits: [{ date: BEFORE }, { date: BEFORE }] }, AUTHOR],
+    ['the reviewed commit was rewritten away', { reviews: [{ ...ask, commit: { oid: 'gone' } }], commits: [{ date: BEFORE }, { date: BEFORE }] }, AUTHOR],
     ['CodeRabbit, head older', { reviews: [rabbit], activity: BEFORE, decision: null }, AUTHOR],
     ['CodeRabbit, head newer', { reviews: [rabbit], activity: AFTER, decision: null }, MAINTAINER],
   ];
@@ -383,6 +457,33 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
   const t = world();
   addPr(t, 1, 'alice', { decision: 'CHANGES_REQUESTED', reviews: [ask], activity: AFTER, unresolved: 1 });
   check('newer commits with a thread open: the change request stays listed', (await run(t)).log.some(l => l.includes('(open change request; 1 unresolved')));
+  const logOf = async (opts, change = () => {}) => {
+    const v = world();
+    addPr(v, 1, 'alice', { decision: 'CHANGES_REQUESTED', activity: AFTER, ...opts });
+    change(v);
+    return (await run(v)).log.find(l => l.startsWith('#1 '));
+  };
+  const many = await logOf({ reviews: [ask] }, v => { v.manyThreads[1] = true; });
+  check('over 100 threads: nothing is settled, the change request stays listed', many.includes('(open change request; over 100 review threads)'), many);
+  const LATE = '2026-12-07T00:00:00Z';
+  // The blocked list shows "re-review" whoever has the turn, so it tells one answer from two.
+  const blockedBoard = async (opts) => {
+    const v = world();
+    addPr(v, 1, 'alice', { decision: 'CHANGES_REQUESTED', labels: ['status:blocked'], ...opts });
+    return (await run(v)).board;
+  };
+  const two = [rabbit, { ...ask, submittedAt: LATE }];
+  for (const [name, opts, text] of [
+    ['only CodeRabbit\'s answered', { reviews: two, activity: AFTER }, 'Blocked (1): #1\n'],
+    ['only the person\'s answered', { reviews: two, activity: BEFORE, events: again('edgarriba', '2026-12-08T00:00:00Z') }, 'Blocked (1): #1\n'],
+    ['both answered', { reviews: two, activity: '2026-12-08T00:00:00Z' }, 'Blocked (1): #1 (re-review)\n'],
+  ]) {
+    const board = await blockedBoard(opts);
+    check(`two change requests, ${name}`, `${board}\n`.includes(text), board);
+  }
+  const own = await logOf({ reviews: [rabbit, { ...ask, submittedAt: LATE }] });
+  check('CodeRabbit\'s request is answered on its own dates', own.includes('open change request') && !own.includes('CodeRabbit requested changes'), own);
+  check('no commits read: not answered', !answered([ask], [], []));
   check('an open CodeRabbit change request is named', (await run(w)).log.some(l => l.includes('CodeRabbit requested changes')));
   const b = world();
   addPr(b, 1, 'alice', { decision: 'CHANGES_REQUESTED', reviews: [ask], activity: AFTER, labels: ['status:blocked'] });
@@ -410,6 +511,34 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
   check('over 100 threads: the author\'s turn', labels(w, 3).join() === AUTHOR && says(3, 'over 100 review threads'), r.log.join('\n'));
   check('another base branch: blocked', says(4, 'blocked, ') && /Blocked \(1\): #4/.test(r.board), r.log.join('\n'));
   check('waiting on the author: held runs are shown too', /- #5 .*merge conflict; a workflow run awaits/.test(section(r.board, 'High-risk pull requests waiting')), r.board);
+}
+
+// A file moved out of a gate path is still a gate edit.
+{
+  const w = world();
+  addPr(w, 1, 'alice', { files: [{ filename: 'docs/old.yml', previous_filename: '.github/workflows/pr-gates.yml', patch: '@@ -1 +1 @@\n+x' }] });
+  check('renamed out of a gate path: a maintainer acts', section((await run(w)).board, 'Needs a maintainer action').includes('- #1 '));
+}
+
+// Any sign of life from the author keeps a pull request from going stale.
+{
+  const w = world();
+  const said = (login) => [{ id: 1, user: { login }, created_at: RECENT, body: 'Working on it.' }];
+  for (const n of [1, 2, 3]) addPr(w, n, `u${n}`, { red: 'Rustfmt', activity: OLD });
+  w.comments[1] = said('U1');
+  w.comments[2] = said('edgarriba');
+  const { board } = await run(w);
+  check('stale: only the author\'s own comment counts', /Stale, no author activity for 30 days \(2\): #2 #3/.test(board), board);
+}
+
+// Anyone can write the board's marker in an issue; only the bot's own issue is the board.
+{
+  const w = world();
+  addPr(w, 1, 'alice');
+  addIssue(w, 60, { by: 'mallory', title: 'Fake board' });
+  w.issues[60].body = `${BOARD_MARK} pwned`;
+  const { board } = await run(w).catch(e => ({ board: e.message }));
+  check('a marked issue by someone else is not the board', w.writes.includes('create issue Maintainer inbox') && !w.writes.some(x => x.includes('#60')) && section(board, 'Untriaged issues').includes('- #60 '), w.writes);
 }
 
 // The gate's dry run gets a client that refuses every write.
