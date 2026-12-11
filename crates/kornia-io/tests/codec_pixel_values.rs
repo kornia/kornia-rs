@@ -18,9 +18,25 @@
 
 use kornia_image::color_spaces::{Gray8, Rgb16, Rgb8, Rgbf32};
 use kornia_image::{Image, ImageError, ImageSize};
-use kornia_io::{jpeg, png, tiff, webp};
+use kornia_io::{exr, jpeg, png, tiff, webp};
 
 const DATA: &str = "../../tests/data";
+
+#[test]
+fn exr_decoder_preserves_ffmpeg_hdr_samples() -> Result<(), Box<dyn std::error::Error>> {
+    // FFmpeg encoded these 2x2 fixtures from the RGB pixels below, fed as
+    // planar, little-endian f32 in G, B, R plane order (gbrpf32le).
+    // Encoder options: -c:v exr -compression zip16 -format {half,float}.
+    let expected = [
+        2.5f32, 0.125, -0.5, 0.0, 3.25, 0.75, -2.0, 0.25, 4.0, 1.5, -0.25, 0.0,
+    ];
+    for filename in ["rgb-hdr-half.exr", "rgb-hdr-float.exr"] {
+        let image = exr::read_image_exr_rgb32f(path(filename))?;
+        assert_eq!((image.width(), image.height()), (2, 2), "{filename}");
+        assert_eq!(image.as_slice(), &expected, "{filename}");
+    }
+    Ok(())
+}
 
 /// Largest per-channel difference allowed between two decoders of the same
 /// lossy stream. Measured on these pins: zune-jpeg is up to 2 levels from
