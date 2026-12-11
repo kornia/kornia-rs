@@ -11,7 +11,7 @@ use kornia_imgproc::features::{
 use kornia_imgproc::filter::scharr_spatial_gradient_separable_f32;
 use kornia_imgproc::interpolation::{remap_u8_table, RemapQuantisation, RemapTable};
 use kornia_imgproc::optical_flow_pyr_lk::{
-    extract_template, track_template, LkFrame, LkPyramidU8, LkTemplate,
+    build_lk_pyramid, extract_template, track_template, LkFrame, LkPyramidU8, LkTemplate,
 };
 use kornia_imgproc::pyramid::{pyrdown_separable_f32, pyrdown_u8};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -102,6 +102,16 @@ fn frontend_kernels_do_not_allocate_in_steady_state() -> Result<(), Box<dyn std:
         next.rebuild(&src_u8, 21, 3, false).unwrap();
     });
     assert_eq!(n, 0, "LkPyramidU8::rebuild");
+
+    let mut prev_f32 = build_lk_pyramid(&src_f32, 3)?;
+    let mut next_f32 = build_lk_pyramid(&src_f32, 3)?;
+    prev_f32.compute_gradients()?;
+    let n = steady_allocs(|| {
+        prev_f32.rebuild(&src_f32, 3).unwrap();
+        prev_f32.compute_gradients().unwrap();
+        next_f32.rebuild(&src_f32, 3).unwrap();
+    });
+    assert_eq!(n, 0, "LkPyramid::rebuild + compute_gradients");
 
     // ORB on a real frame (every level keeps keypoints). The allocation-free
     // blur needs AVX2 on x86-64.

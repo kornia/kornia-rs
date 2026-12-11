@@ -4,14 +4,18 @@
 //!
 //! The optional OpenCV cases time the image-to-tracks API. Cached timings
 //! reuse already-built image pyramids and gradients in the Kornia cases.
+//! The f32 tracker-frame timing is a tracker's steady state: rebuild the new
+//! frame's pyramid in place, compute its gradients for the next call, and
+//! track from the previous frame's kept pyramid.
 //! The level-0 border case times sampling across the top and bottom edges.
 //! Translation runs parallel to those edges to keep the current clamped samples
 //! consistent across frames. Border-mode accuracy needs motion across an edge.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use kornia_image::{Image, ImageSize};
 use kornia_imgproc::optical_flow_pyr_lk::{
-    build_lk_precomputed, calc_optical_flow_pyr_lk, calc_optical_flow_pyr_lk_u8,
-    calc_optical_flow_pyr_lk_with_precomputed, LkPyramidU8, PyrLKParams, PyrLKPrecomputed,
+    build_lk_precomputed, build_lk_pyramid, calc_optical_flow_pyr_lk, calc_optical_flow_pyr_lk_u8,
+    calc_optical_flow_pyr_lk_with_precomputed, calc_optical_flow_pyr_lk_with_pyramids, LkPyramidU8,
+    PyrLKParams, PyrLKPrecomputed,
 };
 use std::hint::black_box;
 
@@ -210,6 +214,29 @@ fn bench_optical_flow(c: &mut Criterion) {
         });
         group.bench_function(BenchmarkId::new("f32_cached", case.name), |b| {
             b.iter(|| black_box(solve_float(&f, &points, &float_params)))
+        });
+        let mut prev = build_lk_pyramid(&f1, case.level).expect("f32 prev pyramid");
+        prev.compute_gradients().expect("f32 prev gradients");
+        let mut spare = build_lk_pyramid(&f2, case.level).expect("f32 spare pyramid");
+        let t_out =
+            calc_optical_flow_pyr_lk_with_pyramids(&prev, &spare, &points, None, &float_params)
+                .expect("f32 tracker LK");
+        check_tracks(case, "f32 tracker", &points, &t_out.next_pts, &t_out.status);
+        group.bench_function(BenchmarkId::new("f32_tracker_frame", case.name), |b| {
+            b.iter(|| {
+                spare.rebuild(&f2, case.level).expect("f32 rebuild");
+                spare.compute_gradients().expect("f32 gradients");
+                black_box(
+                    calc_optical_flow_pyr_lk_with_pyramids(
+                        &prev,
+                        &spare,
+                        black_box(&points),
+                        None,
+                        &float_params,
+                    )
+                    .expect("f32 tracker LK"),
+                )
+            })
         });
         group.bench_function(BenchmarkId::new("u8_end_to_end", case.name), |b| {
             b.iter(|| black_box(solve_fixed(&build_fixed())))
