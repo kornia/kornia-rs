@@ -51,3 +51,34 @@ def test_bad_kernel_and_border_raise():
         imgproc.dilate(a, kernel="hexagon")
     with pytest.raises(ValueError, match="border mode"):
         imgproc.dilate(a, border="void")
+
+
+_CV2_BORDERS = {
+    "constant": "BORDER_CONSTANT",
+    "replicate": "BORDER_REPLICATE",
+    "reflect101": "BORDER_REFLECT_101",
+    "reflect": "BORDER_REFLECT",
+}
+
+
+@pytest.mark.parametrize("op", ["dilate", "erode"])
+@pytest.mark.parametrize("border", list(_CV2_BORDERS))
+@pytest.mark.parametrize(
+    "size",
+    [(3, 3), (5, 5), (7, 7), (4, 4), (6, 6), (3, 5), (7, 3), (5, 11), (1, 5), (5, 1)],
+)
+def test_ellipse_matches_cv2(op, border, size):
+    """``kernel="ellipse"`` matches ``cv2.getStructuringElement(MORPH_ELLIPSE)``
+    through dilate / erode (#1382). ``size`` is ``(height, width)``; cv2 takes
+    ``(width, height)``. BORDER_WRAP is left out: cv2 morphology rejects it."""
+    cv2 = pytest.importorskip("cv2")
+    h, w = size
+    a = np.random.default_rng(0).integers(0, 256, size=(41, 63, 3), dtype=np.uint8)
+    got = getattr(imgproc, op)(
+        a, kernel="ellipse", size=size, border=border, constant_value=77
+    )
+    se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (w, h))
+    want = getattr(cv2, op)(
+        a, se, borderType=getattr(cv2, _CV2_BORDERS[border]), borderValue=(77, 77, 77)
+    )
+    np.testing.assert_array_equal(got, want)
