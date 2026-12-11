@@ -117,6 +117,12 @@ pub enum LidarError {
         /// Index of the first such point.
         index: usize,
     },
+    /// A laser scan angle parameter is NaN or infinite.
+    #[error("{field} is not finite")]
+    NonFiniteAngle {
+        /// Name of the invalid angle field.
+        field: &'static str,
+    },
 }
 
 /// One lidar sweep: points with a capture time each.
@@ -652,8 +658,9 @@ impl LaserScan {
     /// # Errors
     ///
     /// [`LidarError::LengthMismatch`] if `intensities` is neither empty nor
-    /// one per beam; [`LidarError::NonFiniteTime`] if `time_increment` is
-    /// not finite.
+    /// one per beam; [`LidarError::NonFiniteTime`] if the scan has beams and
+    /// `time_increment` is not finite; [`LidarError::NonFiniteAngle`] if
+    /// `angle_min` or `angle_increment` is not finite.
     pub fn to_scan(&self) -> Result<Scan, LidarError> {
         let n = self.ranges.len();
         let with_i = !self.intensities.is_empty();
@@ -666,6 +673,14 @@ impl LaserScan {
         }
         if !self.time_increment.is_finite() && n > 0 {
             return Err(LidarError::NonFiniteTime { index: 0 });
+        }
+        if !self.angle_min.is_finite() {
+            return Err(LidarError::NonFiniteAngle { field: "angle_min" });
+        }
+        if !self.angle_increment.is_finite() {
+            return Err(LidarError::NonFiniteAngle {
+                field: "angle_increment",
+            });
         }
         let mut points = Vec::with_capacity(n);
         let mut times = Vec::with_capacity(n);
