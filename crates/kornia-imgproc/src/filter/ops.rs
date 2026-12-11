@@ -24,13 +24,29 @@ pub(crate) enum BlurU8Path {
 pub(crate) fn blur_u8_path(kx: usize, ky: usize, sx: f32, sy: f32) -> BlurU8Path {
     // The binomial is only the requested Gaussian when the sigma's Q8 3-tap
     // kernel is [64, 128, 64]; any other sigma needs its own weights.
-    let is_binomial =
-        |sigma: f32| quantize_kernel_256(&kernels::gaussian_kernel_1d(3, sigma)) == BINOMIAL3_Q8;
+    let is_binomial = |sigma: f32| gaussian3_q8(sigma) == BINOMIAL3_Q8;
     if kx == 3 && ky == 3 && is_binomial(sx) && is_binomial(sy) {
         BlurU8Path::Binomial3
     } else {
         BlurU8Path::GeneralQ8
     }
+}
+
+/// `quantize_kernel_256(&kernels::gaussian_kernel_1d(3, sigma))` without the
+/// two allocations. The edge taps and the sum use the same f32 operations in the
+/// same order; the center tap is `exp(0) = 1`. The bytes match, sigma 0
+/// included (pinned by `test_gaussian3_q8_matches_quantized_kernel`).
+fn gaussian3_q8(sigma: f32) -> [u8; 3] {
+    let edge = (-1.0f32 / (2.0 * (sigma * sigma))).exp();
+    let norm = 0.0f32 + edge + 1.0 + edge;
+    let (e, c) = (edge / norm, 1.0 / norm);
+    let q = |k: f32| (k * 256.0 + 0.5) as u8;
+    let mut ik = [q(e), q(c), q(e)];
+    let sum = ik.iter().map(|&w| w as u16).sum::<u16>();
+    if sum != 256 {
+        ik[1] = (ik[1] as i16 + (256 - sum as i16)).clamp(0, 255) as u8;
+    }
+    ik
 }
 
 /// Blur an image using a box blur filter
@@ -2192,6 +2208,29 @@ mod tests {
     /// Through the public entry point, on a frame above `SERIAL_SYM3_BYTES`
     /// (so the frame is split into strips, each priming its own ring): the
     /// symmetric AVX2 dispatch gives the general path's bytes.
+    /// `gaussian3_q8` gives `quantize_kernel_256(&gaussian_kernel_1d(3, sigma))`
+    /// byte for byte, over a dense sigma sweep around the binomial and beyond.
+    #[test]
+    fn test_gaussian3_q8_matches_quantized_kernel() {
+        for i in 1..=40_000u32 {
+            let sigma = i as f32 * 1e-4;
+            let want = quantize_kernel_256(&kernels::gaussian_kernel_1d(3, sigma));
+            assert_eq!(
+                gaussian3_q8(sigma).as_slice(),
+                want.as_slice(),
+                "sigma {sigma}"
+            );
+        }
+        for sigma in [0.0f32, 10.0, 100.0, 1e6, f32::MAX] {
+            let want = quantize_kernel_256(&kernels::gaussian_kernel_1d(3, sigma));
+            assert_eq!(
+                gaussian3_q8(sigma).as_slice(),
+                want.as_slice(),
+                "sigma {sigma}"
+            );
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn gaussian_blur_u8_sym_dispatch_matches_general_on_large_frames() -> Result<(), ImageError> {
