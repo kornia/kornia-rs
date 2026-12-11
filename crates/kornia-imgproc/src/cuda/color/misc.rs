@@ -7,11 +7,16 @@
 //! Colormap passes the 256-entry LUT as a device buffer of `u32` words packed
 //! `0x00BBGGRR` (the CPU AVX2 gather layout, `color/colormap.rs`). Uploaded
 //! LUTs are cached per `(ColormapType, device ordinal)` — 21 maps × 1 KiB max.
+//! The colormap kernel is a cuda-oxide kernel
+//! (`kornia-oxide-kernels/device/src/color.rs`), with the NVRTC kernel below
+//! as the fallback; sepia is NVRTC.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use cudarc::driver::{CudaSlice, CudaStream};
+use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
+use kornia_oxide_kernels as oxide;
+use kornia_tensor::CudaKernel;
 
 pub use crate::color::ColormapType;
 
@@ -123,6 +128,9 @@ pub fn launch_sepia_from_rgb_f32(
     launch_map(kernel, stream, src, dst, npixels, 3, 3, PxPerThread::One)
 }
 
+// The fallback for the cuda-oxide kernel, one pixel per thread, for GPUs
+// older than sm_75 (Maxwell/Pascal, e.g. Jetson Nano/TX2) and builds without
+// real PTX. Unchanged from before the port.
 static COLORMAP_SRC: &str = r#"
 extern "C" __global__ void apply_colormap_u8(
     const unsigned char* __restrict__ src,
@@ -175,6 +183,31 @@ fn device_lut(
 
 /// Apply one of the 21 OpenCV colormaps to a Gray8 device buffer, producing
 /// RGB8. Bit-exact vs the CPU LUT path (a table lookup has no rounding).
+///
+/// The kernel is written in Rust (`kornia-oxide-kernels/device/src/color.rs`)
+/// and moves 4 pixels per thread in whole words. On a GPU older than sm_75, in
+/// a build without real PTX, if that module fails to load, or when `src` or
+/// `dst` is not 4-byte aligned (an alias at an odd offset), the NVRTC kernel
+/// (one pixel per thread) runs instead.
+///
+/// # Arguments
+///
+/// * `stream` - Stream to launch on.
+/// * `src` - Gray bytes, at least `npixels` long.
+/// * `dst` - Interleaved RGB output, at least `3 * npixels` long.
+/// * `npixels` - Pixel count; zero is a no-op.
+/// * `colormap` - The colormap to apply.
+///
+/// # Returns
+///
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+///
+/// Returns [`CudaColorError::Compile`] if neither kernel is available (the
+/// NVRTC fallback failed to compile), [`CudaColorError::TooManyPixels`] if `3 * npixels`
+/// exceeds `u32::MAX`, [`CudaColorError::SliceTooSmall`] if a buffer is short,
+/// or [`CudaColorError::Cuda`] if the LUT upload or the launch fails.
 pub fn launch_apply_colormap_u8(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
@@ -182,18 +215,91 @@ pub fn launch_apply_colormap_u8(
     npixels: usize,
     colormap: ColormapType,
 ) -> Result<(), CudaColorError> {
+    launch_apply_colormap_u8_with(stream, src, dst, npixels, colormap, ColormapKernel::Auto)
+}
+
+/// Which colormap kernel to launch.
+#[derive(Clone, Copy)]
+enum ColormapKernel {
+    /// cuda-oxide, else NVRTC.
+    Auto,
+    /// NVRTC only: unaligned buffers, and tests that force the fallback.
+    Nvrtc,
+}
+
+// Pixels per thread of the last colormap launch on this thread, so tests can
+// tell which kernel the public launcher ran.
+#[cfg(test)]
+thread_local! {
+    static LAST_LAUNCH: std::cell::Cell<Option<PxPerThread>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The kernel for `which` and the pixels each of its threads handles: under
+/// `Auto` the cuda-oxide one if it loads, else the NVRTC one (compiled once,
+/// cached). Errors only if NVRTC fails.
+fn apply_colormap_u8_kernel(
+    stream: &Arc<CudaStream>,
+    which: ColormapKernel,
+) -> Result<(&'static CudaKernel, PxPerThread), CudaColorError> {
+    if let ColormapKernel::Auto = which {
+        // Any oxide error (old GPU, stub PTX, failed load) means NVRTC; the
+        // loader retries a failed load on the next call.
+        if let Ok(k) = oxide::__private::kernel(stream, oxide::entry::APPLY_COLORMAP_U8) {
+            return Ok((k, PxPerThread::Four));
+        }
+    }
+    let k = get_kernel(&COLORMAP_KERNEL, stream, COLORMAP_SRC, "apply_colormap_u8")?;
+    Ok((k, PxPerThread::One))
+}
+
+/// [`launch_apply_colormap_u8`] with the kernel picked by `which`. Zero pixels
+/// returns `Ok(())` without uploading a LUT or fetching a kernel.
+fn launch_apply_colormap_u8_with(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    npixels: usize,
+    colormap: ColormapType,
+    which: ColormapKernel,
+) -> Result<(), CudaColorError> {
+    // Both kernels index `dst` in u32 (`3 * i`).
+    let dst_len = npixels
+        .checked_mul(3)
+        .filter(|&e| e <= u32::MAX as usize)
+        .ok_or(CudaColorError::TooManyPixels { npixels })?;
     check_len("src", src.len(), npixels)?;
-    check_len("dst", dst.len(), npixels * 3)?;
+    check_len("dst", dst.len(), dst_len)?;
+    if npixels == 0 {
+        return Ok(());
+    }
+    // One device_ptr per slice, as in `launch_map`: the pointers checked are
+    // the ones launched.
+    let (src_ptr, _src_sync) = src.device_ptr(stream);
+    let (dst_ptr, _dst_sync) = dst.device_ptr_mut(stream);
+    // The oxide kernel moves whole u32 words; an unaligned alias takes the
+    // NVRTC kernel, which reads and writes bytes.
+    let which = if (src_ptr | dst_ptr).is_multiple_of(4) {
+        which
+    } else {
+        ColormapKernel::Nvrtc
+    };
     let lut = device_lut(stream, colormap)?;
-    let kernel = get_kernel(&COLORMAP_KERNEL, stream, COLORMAP_SRC, "apply_colormap_u8")?;
+    let (kernel, px_per_thread) = apply_colormap_u8_kernel(stream, which)?;
     let n = npixels as u32;
+    let threads = match px_per_thread {
+        PxPerThread::One => n,
+        PxPerThread::Four => n.div_ceil(4),
+    };
     kernel
         .launch_builder(stream)
-        .arg(src)
+        .arg(&src_ptr)
         .arg(lut.as_ref())
-        .arg(dst)
+        .arg(&dst_ptr)
         .arg(&n)
-        .launch_1d(n)?;
+        .launch_1d(threads)?;
+    #[cfg(test)]
+    LAST_LAUNCH.set(Some(px_per_thread));
     Ok(())
 }
 
@@ -201,36 +307,242 @@ pub fn launch_apply_colormap_u8(
 mod tests {
     use super::*;
     use crate::cuda::color::test_utils::{default_stream, pattern_u8};
+    use kornia_image::{Image, ImageSize};
 
-    #[test]
-    fn colormap_bit_exact_vs_cpu() {
-        use kornia_image::{Image, ImageSize};
+    const COLORMAPS: [ColormapType; 4] = [
+        ColormapType::Jet,
+        ColormapType::Viridis,
+        ColormapType::Turbo,
+        ColormapType::Twilight,
+    ];
+    /// Every `n mod 4` tail, block edges, 640x480 and an HD frame (+3).
+    fn sizes() -> impl Iterator<Item = usize> {
+        (1..=8).chain([255, 256, 257, 1023, 640 * 480, 1920 * 1080 + 3])
+    }
+
+    /// The CPU path's output for `gray`: the public `apply_colormap` on a
+    /// `gray.len()` x 1 image.
+    fn cpu_colormap(gray: &[u8], colormap: ColormapType) -> Vec<u8> {
+        let size = ImageSize {
+            width: gray.len(),
+            height: 1,
+        };
+        let src = Image::<u8, 1>::new(size, gray.to_vec()).unwrap();
+        let mut dst = Image::<u8, 3>::from_size_val(size, 0).unwrap();
+        crate::color::apply_colormap(&src, &mut dst, colormap).unwrap();
+        dst.as_slice().to_vec()
+    }
+
+    /// `launch` on `gray` into a `dst` with sentinel bytes past `3 * n`, which
+    /// must stay untouched; returns the `3 * n` RGB bytes.
+    fn gpu_colormap(
+        gray: &[u8],
+        launch: impl Fn(
+            &Arc<CudaStream>,
+            &CudaSlice<u8>,
+            &mut CudaSlice<u8>,
+            usize,
+        ) -> Result<(), CudaColorError>,
+    ) -> Vec<u8> {
+        const PAD: usize = 9;
+        const SENTINEL: u8 = 0xAB;
         let stream = default_stream();
-        let (w, h) = (64usize, 48usize);
-        let gray = pattern_u8(w * h);
+        let n = gray.len();
+        let d_src = stream.clone_htod(gray).unwrap();
+        let mut d_dst = stream.clone_htod(&vec![SENTINEL; n * 3 + PAD]).unwrap();
+        launch(&stream, &d_src, &mut d_dst, n).unwrap();
+        let mut out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
+        stream.synchronize().unwrap();
+        assert!(
+            out[n * 3..].iter().all(|&b| b == SENTINEL),
+            "wrote past npixels (n={n})"
+        );
+        out.truncate(n * 3);
+        out
+    }
 
-        for colormap in [
-            ColormapType::Jet,
-            ColormapType::Viridis,
-            ColormapType::Turbo,
+    /// Whether the last colormap launch on this thread ran the cuda-oxide
+    /// kernel (4 px/thread) or the NVRTC one (1 px/thread).
+    fn last_launch_was_oxide() -> bool {
+        match LAST_LAUNCH.get() {
+            Some(PxPerThread::Four) => true,
+            Some(PxPerThread::One) => false,
+            None => panic!("no colormap launch on this thread"),
+        }
+    }
+
+    /// Every index 0..=255, then 37x23 `pattern_u8` bytes.
+    fn every_index() -> Vec<u8> {
+        (0..=255).chain(pattern_u8(37 * 23)).collect()
+    }
+
+    /// Public launcher vs the CPU path, byte for byte: every index under
+    /// four colormaps; `sizes()` with no write past `3 * npixels`; then image
+    /// shapes (1xN, Nx1, odd, several blocks, HD) through device
+    /// `apply_colormap`. Where the cuda-oxide kernel loads, the public
+    /// launcher must have run it.
+    #[test]
+    fn apply_colormap_u8_bit_exact() {
+        let oxide_loads =
+            oxide::__private::kernel(&default_stream(), oxide::entry::APPLY_COLORMAP_U8).is_ok();
+        let gray = every_index();
+        for cm in COLORMAPS {
+            let gpu = gpu_colormap(&gray, |s, src, dst, n| {
+                launch_apply_colormap_u8(s, src, dst, n, cm)
+            });
+            assert_eq!(gpu, cpu_colormap(&gray, cm), "GPU vs CPU ({cm:?})");
+            assert_eq!(last_launch_was_oxide(), oxide_loads, "kernel run ({cm:?})");
+        }
+        let cm = ColormapType::Turbo;
+        for n in sizes() {
+            let gray = pattern_u8(n);
+            let gpu = gpu_colormap(&gray, |s, src, dst, n| {
+                launch_apply_colormap_u8(s, src, dst, n, cm)
+            });
+            assert_eq!(gpu, cpu_colormap(&gray, cm), "GPU vs CPU (n={n})");
+        }
+
+        let stream = default_stream();
+        for (width, height) in [
+            (1, 1),
+            (1, 7),
+            (7, 1),
+            (1, 4099),
+            (4099, 1),
+            (33, 17),
+            (255, 3),
+            (1919, 1081),
         ] {
-            let src = Image::<u8, 1>::new(
-                ImageSize {
-                    width: w,
-                    height: h,
-                },
-                gray.clone(),
-            )
-            .unwrap();
-            let mut cpu = Image::<u8, 3>::from_size_val(src.size(), 0).unwrap();
-            crate::color::apply_colormap(&src, &mut cpu, colormap).unwrap();
+            let size = ImageSize { width, height };
+            let src = Image::<u8, 1>::new(size, pattern_u8(width * height)).unwrap();
+            let mut cpu = Image::<u8, 3>::from_size_val(size, 0).unwrap();
+            crate::color::apply_colormap(&src, &mut cpu, cm).unwrap();
+            let mut gpu = Image::<u8, 3>::zeros_cuda(size, &stream).unwrap();
+            crate::color::apply_colormap(&src.to_cuda(&stream).unwrap(), &mut gpu, cm).unwrap();
+            let gpu = gpu.to_host_image(&stream).unwrap();
+            assert_eq!(gpu.as_slice(), cpu.as_slice(), "{width}x{height}");
+        }
+    }
 
+    /// Zero pixels is a no-op; a pixel count whose byte count wraps `usize` or
+    /// passes `u32::MAX` is an error, not a launch.
+    #[test]
+    fn apply_colormap_u8_degenerate_npixels() {
+        const SENTINEL: u8 = 0xAB;
+        let cm = ColormapType::Jet;
+        let stream = default_stream();
+        let d_src = stream.clone_htod(&[7u8; 4]).unwrap();
+        let mut d_dst = stream.clone_htod(&[SENTINEL; 12]).unwrap();
+
+        launch_apply_colormap_u8(&stream, &d_src, &mut d_dst, 0, cm).unwrap();
+        let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(out, [SENTINEL; 12], "zero pixels must not write");
+
+        // The first wraps 3 * n to 2.
+        for n in [usize::MAX / 3 + 1, u32::MAX as usize / 3 + 1] {
+            assert!(
+                matches!(
+                    launch_apply_colormap_u8(&stream, &d_src, &mut d_dst, n, cm),
+                    Err(CudaColorError::TooManyPixels { npixels }) if npixels == n
+                ),
+                "n={n} must be rejected"
+            );
+        }
+        // The inclusive edge (3 * n == u32::MAX) passes the range check and
+        // stops at the length check.
+        let n = u32::MAX as usize / 3;
+        assert!(
+            matches!(
+                launch_apply_colormap_u8(&stream, &d_src, &mut d_dst, n, cm),
+                Err(CudaColorError::SliceTooSmall { what: "src", .. })
+            ),
+            "n={n} must reach the length check"
+        );
+    }
+
+    /// The NVRTC fallback (pre-sm_75 GPUs, stub PTX, a failed module load),
+    /// forced here, matches the CPU path byte for byte on every index and
+    /// on `sizes()`.
+    #[test]
+    fn apply_colormap_u8_nvrtc_fallback_bit_exact() {
+        let nvrtc = ColormapKernel::Nvrtc;
+        let gray = every_index();
+        for cm in COLORMAPS {
+            let gpu = gpu_colormap(&gray, |s, src, dst, n| {
+                launch_apply_colormap_u8_with(s, src, dst, n, cm, nvrtc)
+            });
+            assert_eq!(gpu, cpu_colormap(&gray, cm), "NVRTC vs CPU ({cm:?})");
+        }
+        let cm = ColormapType::Turbo;
+        for n in sizes() {
+            let gray = pattern_u8(n);
+            let gpu = gpu_colormap(&gray, |s, src, dst, n| {
+                launch_apply_colormap_u8_with(s, src, dst, n, cm, nvrtc)
+            });
+            assert_eq!(gpu, cpu_colormap(&gray, cm), "NVRTC vs CPU (n={n})");
+        }
+    }
+
+    /// `Auto` picks the cuda-oxide kernel (4 px/thread) when it loads, and the
+    /// NVRTC one (1 px/thread) without real PTX.
+    #[test]
+    fn apply_colormap_u8_kernel_selection() {
+        let stream = default_stream();
+        // First, so a successful load is cached before `Auto` asks for it.
+        let loaded = oxide::__private::kernel(&stream, oxide::entry::APPLY_COLORMAP_U8);
+        let (auto, auto_px) = apply_colormap_u8_kernel(&stream, ColormapKernel::Auto).unwrap();
+        let (nvrtc, nvrtc_px) = apply_colormap_u8_kernel(&stream, ColormapKernel::Nvrtc).unwrap();
+        assert!(matches!(nvrtc_px, PxPerThread::One));
+        if let Ok(k) = loaded {
+            assert!(std::ptr::eq(auto, k) && !std::ptr::eq(auto, nvrtc));
+            assert!(matches!(auto_px, PxPerThread::Four));
+        }
+        if oxide::IS_STUB {
+            assert!(std::ptr::eq(auto, nvrtc), "stub PTX must use NVRTC");
+        }
+    }
+
+    /// Slices aliasing allocations at unaligned offsets (as `from_dlpack`
+    /// builds for a sliced tensor) take the NVRTC kernel from the public
+    /// launcher and match the CPU path, and nothing outside `dst` is written.
+    #[test]
+    fn apply_colormap_u8_misaligned_alias() {
+        const SENTINEL: u8 = 0xAB;
+        // Several quads and a tail.
+        let n: usize = 37;
+        let cm = ColormapType::Jet;
+        let stream = default_stream();
+        let gray = pattern_u8(n + 4);
+        for (src_off, dst_off) in [(1usize, 0usize), (0, 1), (3, 2)] {
             let d_src = stream.clone_htod(&gray).unwrap();
-            let mut d_dst = stream.alloc_zeros::<u8>(w * h * 3).unwrap();
-            launch_apply_colormap_u8(&stream, &d_src, &mut d_dst, w * h, colormap).unwrap();
-            let gpu: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
+            let d_dst = stream.clone_htod(&vec![SENTINEL; 3 * n + 4]).unwrap();
+            let src_base = d_src.device_ptr(&stream).0;
+            let dst_base = d_dst.device_ptr(&stream).0;
+            // SAFETY: both aliases stay inside the live allocations above and
+            // are leaked below, so they never free memory they do not own.
+            let src = unsafe { stream.upgrade_device_ptr::<u8>(src_base + src_off as u64, n) };
+            // SAFETY: as above, for the destination alias.
+            let mut dst =
+                unsafe { stream.upgrade_device_ptr::<u8>(dst_base + dst_off as u64, 3 * n) };
+            let r = launch_apply_colormap_u8(&stream, &src, &mut dst, n, cm);
+            src.leak();
+            dst.leak();
+            r.unwrap();
+            assert!(
+                !last_launch_was_oxide(),
+                "unaligned buffers must take NVRTC"
+            );
+            let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
             stream.synchronize().unwrap();
-            assert_eq!(gpu, cpu.as_slice(), "{colormap:?} must be bit-exact");
+            let (head, rest) = out.split_at(dst_off);
+            let (rgb, tail) = rest.split_at(3 * n);
+            let case = format!("offsets ({src_off}, {dst_off})");
+            assert_eq!(rgb, cpu_colormap(&gray[src_off..src_off + n], cm), "{case}");
+            assert!(
+                head.iter().chain(tail).all(|&b| b == SENTINEL),
+                "wrote outside dst ({case})"
+            );
         }
     }
 

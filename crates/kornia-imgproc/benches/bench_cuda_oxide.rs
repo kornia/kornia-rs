@@ -22,8 +22,8 @@ use std::{sync::Arc, time::Instant};
 use cudarc::driver::{sys::CUevent_flags, CudaContext, CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::{
-    color::gray_from_rgb_u8,
-    cuda::color::{gray::launch_gray_from_rgb_u8, CudaColorError},
+    color::{apply_colormap, gray_from_rgb_u8, ColormapType},
+    cuda::color::{gray::launch_gray_from_rgb_u8, misc::launch_apply_colormap_u8, CudaColorError},
 };
 
 const WARMUP: u32 = 50;
@@ -76,7 +76,44 @@ const fn gray(size: (usize, usize)) -> Case {
     }
 }
 
-const CASES: &[Case] = &[gray((320, 240)), gray((1920, 1080)), gray((3840, 2160))];
+/// The colormap the `apply_colormap_u8` rows apply (the kernel is the same
+/// for every map; only the uploaded LUT differs).
+const COLORMAP: ColormapType = ColormapType::Jet;
+
+fn colormap_cpu(size: ImageSize, input: Vec<u8>) -> Box<dyn CpuRun> {
+    cpu_op::<1, 3>(size, input, |src, dst| apply_colormap(src, dst, COLORMAP))
+}
+
+fn colormap_gpu(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    size: ImageSize,
+) -> Result<(), CudaColorError> {
+    launch_apply_colormap_u8(stream, src, dst, size.width * size.height, COLORMAP)
+}
+
+/// `apply_colormap_u8` at `size`: 1 byte read and 3 written per pixel (the
+/// 1 KiB LUT stays in cache).
+const fn colormap(size: (usize, usize)) -> Case {
+    Case {
+        op: "apply_colormap_u8",
+        size,
+        in_ch: 1,
+        bytes_per_px: 4,
+        cpu: colormap_cpu,
+        gpu: colormap_gpu,
+    }
+}
+
+const CASES: &[Case] = &[
+    gray((320, 240)),
+    gray((1920, 1080)),
+    gray((3840, 2160)),
+    colormap((320, 240)),
+    colormap((1920, 1080)),
+    colormap((3840, 2160)),
+];
 
 /// A CPU op with its images preallocated.
 trait CpuRun {

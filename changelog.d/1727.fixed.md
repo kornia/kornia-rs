@@ -1,0 +1,1 @@
+`cuda::color::misc::launch_apply_colormap_u8` now follows the launcher behaviour the other CUDA color launchers have had since #1185: zero pixels is a no-op (it was a CUDA launch error), and a pixel count whose RGB byte count passes `u32::MAX` returns `CudaColorError::TooManyPixels` instead of launching a kernel whose u32 output offsets would wrap.

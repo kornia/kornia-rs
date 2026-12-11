@@ -3,6 +3,8 @@
 
 use cuda_device::{kernel, thread};
 
+use crate::tsdf_core::unpack_rgb;
+
 // OpenCV Q14 BT.601 weights; mirror `RW_Q14`/`GW_Q14`/`BW_Q14`/`Q14_GRAY_HALF`
 // in `crates/kornia-imgproc/src/color/gray/kernels.rs`.
 const WR: u32 = 4899;
@@ -54,6 +56,69 @@ pub unsafe fn gray_from_rgb_u8(src: *const u8, dst: *mut u8, npixels: u32) {
                 let bl = *src.add(b + 2) as u32;
                 *dst.add(i as usize) = gray_q14(r, g, bl) as u8;
             }
+        }
+    }
+}
+
+/// Gray8 -> RGB8 through a 256-entry colormap LUT, 4 px/thread: one u32 load
+/// (4 indices), four LUT words, three u32 stores (12 RGB bytes); the final
+/// partial quad falls back to bytes.
+///
+/// `lut` holds 256 words packed `0x00BBGGRR`, built on the host from the CPU
+/// path's tables (`device_lut` in `crates/kornia-imgproc/src/cuda/color/misc.rs`).
+///
+/// # Safety
+///
+/// `src` holds `npixels` bytes and `dst` `3 * npixels`, both 4-byte aligned;
+/// `lut` holds 256 `u32` words; `dst` overlaps neither input;
+/// `3 * npixels <= u32::MAX`; the 1-D grid has at least `npixels.div_ceil(4)`
+/// and fewer than 2^32 threads. `launch_apply_colormap_u8` checks the lengths
+/// and the range, sends unaligned buffers to its NVRTC kernel, sizes the grid
+/// and uploads the LUT.
+#[kernel]
+pub unsafe fn apply_colormap_u8(src: *const u8, lut: *const u32, dst: *mut u8, npixels: u32) {
+    let q = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
+    let nquads = (npixels + 3) / 4;
+    if q >= nquads {
+        return;
+    }
+
+    let p = q * 4;
+    if p + 4 <= npixels {
+        // SAFETY: `src` is 4-byte aligned and word `q` holds pixels `p..p + 4`,
+        // all below `npixels`.
+        let idx = unsafe { *(src as *const u32).add(q as usize) };
+        // SAFETY: a byte indexes at most word 255 of the 256-word `lut`; the same
+        // holds for the next three loads.
+        let w0 = unsafe { *lut.add((idx & 0xFF) as usize) };
+        // SAFETY: as above.
+        let w1 = unsafe { *lut.add(((idx >> 8) & 0xFF) as usize) };
+        // SAFETY: as above.
+        let w2 = unsafe { *lut.add(((idx >> 16) & 0xFF) as usize) };
+        // SAFETY: as above.
+        let w3 = unsafe { *lut.add((idx >> 24) as usize) };
+        // dst = r0 g0 b0 r1 | g1 b1 r2 g2 | b2 r3 g3 b3
+        let d32 = dst as *mut u32;
+        // SAFETY: `dst` is 4-byte aligned and words `3q..3q + 3` hold the 12 RGB
+        // bytes of pixels `p..p + 4`, within `3 * npixels`.
+        unsafe { *d32.add((q * 3) as usize) = (w0 & 0x00FF_FFFF) | (w1 << 24) };
+        // SAFETY: as above.
+        unsafe { *d32.add((q * 3 + 1) as usize) = ((w1 >> 8) & 0xFFFF) | (w2 << 16) };
+        // SAFETY: as above.
+        unsafe { *d32.add((q * 3 + 2) as usize) = ((w2 >> 16) & 0xFF) | (w3 << 8) };
+    } else {
+        for i in p..npixels {
+            // SAFETY: `i < npixels`, the length of `src`.
+            let s = unsafe { *src.add(i as usize) };
+            // SAFETY: a byte indexes at most word 255 of the 256-word `lut`.
+            let [r, g, b] = unpack_rgb(unsafe { *lut.add(s as usize) });
+            let d = (i * 3) as usize;
+            // SAFETY: `i < npixels`, so `d + 2 < 3 * npixels`, the length of `dst`.
+            unsafe { *dst.add(d) = r };
+            // SAFETY: as above.
+            unsafe { *dst.add(d + 1) = g };
+            // SAFETY: as above.
+            unsafe { *dst.add(d + 2) = b };
         }
     }
 }
