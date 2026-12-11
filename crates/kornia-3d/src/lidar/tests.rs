@@ -104,6 +104,24 @@ fn constant_velocity_endpoints() {
 }
 
 #[test]
+fn constant_velocity_invalid_span_is_identity() {
+    let delta = SE3F64::exp(v([0.4, 0.1, -0.2]), v([0.1, 0.2, -0.3]));
+    let identity = SE3F64::IDENTITY.matrix().to_cols_array();
+    for time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for (start, end) in [(time, 1.0), (0.0, time)] {
+            let pose = constant_velocity(delta, start, end)(0.5);
+            assert_eq!(
+                pose.matrix().to_cols_array(),
+                identity,
+                "span {start}..{end}"
+            );
+        }
+    }
+    let reversed = constant_velocity(delta, 1.0, 0.0)(0.5);
+    assert_eq!(reversed.matrix().to_cols_array(), identity);
+}
+
+#[test]
 fn merge_maps_each_sensor_and_keeps_times() {
     let a = Scan::new(vec![[1.0, 0.0, 0.0]], vec![0.01], Some(vec![5.0])).unwrap();
     let b = Scan::new(

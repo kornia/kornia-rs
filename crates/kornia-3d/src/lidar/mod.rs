@@ -584,12 +584,11 @@ fn transform_into(dst: &mut Vec<[f64; 3]>, points: &[[f64; 3]], pose: SE3F64) {
 pub fn constant_velocity(delta: SE3F64, t0: f64, t1: f64) -> impl Fn(f64) -> SE3F64 + Sync {
     let (upsilon, omega) = delta.log();
     let dt = t1 - t0;
-    let inv_dt = if dt.is_finite() && dt > 0.0 {
-        1.0 / dt
-    } else {
-        0.0
-    };
+    let inv_dt = (dt.is_finite() && dt > 0.0).then(|| 1.0 / dt);
     move |t| {
+        let Some(inv_dt) = inv_dt else {
+            return SE3F64::IDENTITY;
+        };
         let s = (t - t0) * inv_dt;
         SE3F64::exp(upsilon * s, omega * s)
     }
