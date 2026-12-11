@@ -6,6 +6,7 @@ One row per kernel (and arch), plus a short section. Method:
 | Kernel | Arch | Byte-exact vs CPU | GPU 4K (ms) | CPU 4K (ms) | vs main's NVRTC (4K) |
 |---|---|---|---:|---:|---:|
 | `gray_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.346 | 1.24-2.29 | 0.999 min, 0.998 median (clocks locked) |
+| `bgr_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes (sm_89 RTX 2000 Ada; Orin pending) | | | |
 
 ## System
 
@@ -80,3 +81,60 @@ loads, one u32 store, byte tail. Replaces main's NVRTC kernel of the same name.
   2.19x slower at 4K (0.761 ms) and 2.1x at 1080p; 8 px/thread (three u64 or
   six u32 loads, all loads first) is 0.99x at 4K and 0.99-1.00x at 1080p,
   under the 10% bar. 4 px/thread already streams at ~96 GB/s.
+
+## `bgr_from_rgb_u8`
+
+R and B swap (a pure byte permutation, also BGR -> RGB), 4 px/thread: three
+u32 loads, three u32 stores, byte tail. Replaces main's NVRTC kernel of the
+same name.
+
+- **Parity:** `bgr_from_rgb_u8_bit_exact` (n = 1..8, 1023, 851, 640x480,
+  1920x1080+3 with a sentinel past `3 * npixels`; images 1x1, 1x7, 7x1,
+  1x4099, 4099x1, 33x17, 255x3, 1025x1, Rgb8 -> Bgr8 and Bgr8 -> Rgb8), `bgr_from_rgb_u8_degenerate_npixels`,
+  `bgr_from_rgb_u8_nvrtc_fallback_bit_exact`,
+  `bgr_from_rgb_u8_kernel_selection` and `bgr_from_rgb_u8_misaligned_alias`.
+  Mutation check: writing `r0` where `b0` goes fails `bgr_from_rgb_u8_bit_exact`
+  at n = 4 (the first full-word path).
+- **Codegen:** `ptxas -v -arch=sm_87`: 16 registers, 0 bytes stack, 0 spills.
+- **Throughput:** no Orin here; cells left empty for a maintainer's Orin run.
+- **Laptop A/B** (RTX 2000 Ada laptop, sm_89, driver 596.58, WSL2, clocks
+  unlocked): `bench_cuda_oxide` built at this branch and at main (`d7a5d160`,
+  NVRTC) with the same bench file, binaries alternated, 5 cycles; best time
+  per arm, ms. At 4K both arms jump between ~0.241 and ~0.281 with the clock
+  state, so medians are not comparable here.
+
+  | | branch | main | branch/main |
+  |---|---:|---:|---:|
+  | 3840x2160 | 0.2407 | 0.2410 | 0.999 |
+  | 1920x1080 | 0.0165 | 0.0166 | 0.994 |
+  | 320x240 | 0.0056 | 0.0054 | launch-bound |
+
+  Rechecked at `8a485f8d` with real PTX (bench header `oxide PTX: real`):
+  4K 0.2412 ms, 1080p 0.0166 ms. The 1080p row moves ~750 GB/s, above this
+  GPU's 256 GB/s DRAM peak, so it is served from the 32 MB L2; only 4K is
+  DRAM-bound. The cross-library comparison on the PR rotates 8 source
+  buffers, hence its slower 1080p time.
+
+- **Against NPP and VPI** (same laptop): one process loads the shipped
+  `kernels.ptx` and launches `bgr_from_rgb_u8` with kornia's grid, next to
+  `nppiSwapChannels_8u_C3R_Ctx` (CUDA 13.2) and VPI 3.2.4
+  `vpiSubmitConvertImageFormat` (CUDA backend). Timing as
+  `bench_cuda_color_conversions` (8 rotating sources, batches of 20), the
+  three arms rotated each cycle so they share the clock state; all three
+  outputs byte-checked. Median of 9 cycles, ms; two runs:
+
+  | | kornia | NPP | VPI |
+  |---|---:|---:|---:|
+  | 640x480 | 0.0123 / 0.0106 | 0.0156 / 0.0129 | 0.0238 / 0.0203 |
+  | 1280x720 | 0.0132 / 0.0193 | 0.0320 / 0.0226 | 0.0269 / 0.0208 |
+  | 1920x1080 | 0.0338 / 0.0332 | 0.0558 / 0.0562 | 0.0551 / 0.0496 |
+  | 3840x2160 | 0.2463 / 0.2826 | 0.2583 / 0.2931 | 0.2654 / 0.3069 |
+
+  The harness launches the PTX entry directly, not through
+  `launch_bgr_from_rgb_u8`; its source and command are on #1660. The
+  launcher costs nothing measurable at 4K: nsys on `bench_cuda_color_conversions`
+  (which goes through it) shows 1.5 us between back-to-back kernels in a
+  batch. The same nsys runs explain the earlier PR comment, where NPP led at
+  4K (0.2284 vs 0.2408 ms) with kornia and NPP timed in separate processes:
+  two runs of that bench binary give a 4K kernel of 212.8 us and 237.0 us,
+  with the memory clock at 7801 and 7001 MHz.

@@ -3,17 +3,24 @@
 //!
 //! Mirrors `color/rgb/kernels.rs` (u8/f32 swizzles) and the `alpha_blend`
 //! helper in `color/rgb/mod.rs` (f32 blend with `roundf`, matching Rust
-//! `f32::round` half-away-from-zero semantics).
+//! `f32::round` half-away-from-zero semantics). RGB8 ↔ BGR8 is a cuda-oxide
+//! kernel (`kornia-oxide-kernels/device/src/color.rs`), with its NVRTC twin
+//! below as the fallback; the rest are NVRTC.
 
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
+use kornia_oxide_kernels as oxide;
+
+use kornia_tensor::CudaKernel;
 
 use super::{
     check_len, get_kernel, get_kernel_suite, launch_map, CudaColorError, KernelCell,
     KernelSuiteCell, PxPerThread,
 };
 
+// The NVRTC twin of the cuda-oxide kernel, for GPUs older than sm_75
+// (Maxwell/Pascal, e.g. Jetson Nano/TX2) and builds without real PTX.
 // Word-vectorized: 4 px/thread via the shared c3 quad helpers (bit-exact —
 // pure byte permutation). Partial tail falls back to byte addressing.
 static BGR_FROM_RGB_U8_SRC: &str = r#"
@@ -203,6 +210,10 @@ static STRIP_U8: KernelSuiteCell = KernelSuiteCell::new();
 /// Launch RGB8 ↔ BGR8 channel swap (symmetric — also BGR → RGB;
 /// word-vectorized 4 px/thread).
 ///
+/// The kernel is written in Rust (`kornia-oxide-kernels/device/src/color.rs`).
+/// On a GPU older than sm_75, in a build without real PTX, or if that module
+/// fails to load, the same kernel compiled from CUDA C by NVRTC runs instead.
+///
 /// # Arguments
 ///
 /// * `stream` - Stream to launch on.
@@ -216,22 +227,65 @@ static STRIP_U8: KernelSuiteCell = KernelSuiteCell::new();
 ///
 /// # Errors
 ///
-/// [`CudaColorError::TooManyPixels`] if `3 * npixels` exceeds `u32::MAX`,
-/// [`CudaColorError::SliceTooSmall`] if a buffer is short,
+/// Returns [`CudaColorError::Compile`] if neither kernel is available (the
+/// NVRTC fallback failed to compile), [`CudaColorError::TooManyPixels`] if `3 * npixels`
+/// exceeds `u32::MAX`, [`CudaColorError::SliceTooSmall`] if a buffer is short,
 /// [`CudaColorError::Misaligned`] if `src` or `dst` is not 4-byte aligned (an
-/// alias at an odd offset), or a compile or launch error.
+/// alias at an odd offset), or [`CudaColorError::Cuda`] if the launch fails.
 pub fn launch_bgr_from_rgb_u8(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
     dst: &mut CudaSlice<u8>,
     npixels: usize,
 ) -> Result<(), CudaColorError> {
-    let kernel = get_kernel(
+    launch_bgr_from_rgb_u8_with(stream, src, dst, npixels, BgrU8Kernel::Auto)
+}
+
+/// Which RGB8 ↔ BGR8 kernel to launch; tests force the fallback.
+#[derive(Clone, Copy)]
+enum BgrU8Kernel {
+    /// cuda-oxide, else NVRTC.
+    Auto,
+    /// NVRTC only. Only tests pick it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Nvrtc,
+}
+
+/// The kernel for `which`: under `Auto` the cuda-oxide one if it loads, else
+/// the NVRTC one (compiled once, cached). Errors only if NVRTC fails.
+fn bgr_from_rgb_u8_kernel(
+    stream: &Arc<CudaStream>,
+    which: BgrU8Kernel,
+) -> Result<&'static CudaKernel, CudaColorError> {
+    if let BgrU8Kernel::Auto = which {
+        // Any oxide error (old GPU, stub PTX, failed load) means NVRTC; the
+        // loader retries a failed load on the next call.
+        if let Ok(k) = oxide::__private::kernel(stream, oxide::entry::BGR_FROM_RGB_U8) {
+            return Ok(k);
+        }
+    }
+    get_kernel(
         &BGR_FROM_RGB_U8,
         stream,
         BGR_FROM_RGB_U8_SRC,
         "bgr_from_rgb_u8",
-    )?;
+    )
+}
+
+/// [`launch_bgr_from_rgb_u8`] with the kernel picked by `which`. Zero pixels
+/// returns `Ok(())` without fetching a kernel.
+fn launch_bgr_from_rgb_u8_with(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    npixels: usize,
+    which: BgrU8Kernel,
+) -> Result<(), CudaColorError> {
+    // Before the kernel fetch, so zero pixels never loads or compiles one.
+    if npixels == 0 {
+        return Ok(());
+    }
+    let kernel = bgr_from_rgb_u8_kernel(stream, which)?;
     launch_map(kernel, stream, src, dst, npixels, 3, 3, PxPerThread::Four)
 }
 
@@ -387,6 +441,171 @@ mod tests {
         let gpu: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
         stream.synchronize().unwrap();
         assert_eq!(gpu, cpu);
+    }
+
+    /// Public launcher vs the CPU path, byte for byte: every `n mod 4` tail, a
+    /// 640x480 and an HD sweep over many blocks, no write past `npixels` into a
+    /// sentinel-filled oversized `dst`; then image shapes (1xN, Nx1, odd,
+    /// several blocks) through device `ConvertColor`, both Rgb8 -> Bgr8 and
+    /// Bgr8 -> Rgb8 (one launcher serves both).
+    #[test]
+    fn bgr_from_rgb_u8_bit_exact() {
+        use crate::color::ConvertColor;
+        use kornia_image::color_spaces::{Bgr8, Rgb8};
+        use kornia_image::ImageSize;
+
+        const PAD: usize = 9;
+        const SENTINEL: u8 = 0xAB;
+        let stream = default_stream();
+
+        for n in (1..=8).chain([1023, 37 * 23, 640 * 480, 1920 * 1080 + 3]) {
+            let src = pattern_u8(n * 3);
+            let mut cpu = vec![0u8; n * 3];
+            crate::color::rgb::kernels::bgr_from_rgb_u8(&src, &mut cpu, n);
+
+            let d_src = stream.clone_htod(&src).unwrap();
+            let mut d_dst = stream.clone_htod(&vec![SENTINEL; n * 3 + PAD]).unwrap();
+            launch_bgr_from_rgb_u8(&stream, &d_src, &mut d_dst, n).unwrap();
+            let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
+            stream.synchronize().unwrap();
+            assert!(
+                out[n * 3..].iter().all(|&b| b == SENTINEL),
+                "wrote past npixels (n={n})"
+            );
+            assert_eq!(out[..n * 3], cpu[..], "GPU vs CPU (n={n})");
+        }
+
+        for (width, height) in [
+            (1, 1),
+            (1, 7),
+            (7, 1),
+            (1, 4099),
+            (4099, 1),
+            (33, 17),
+            (255, 3),
+            (1025, 1),
+        ] {
+            let size = ImageSize { width, height };
+            let data = pattern_u8(width * height * 3);
+
+            let rgb = Rgb8::from_size_vec(size, data.clone()).unwrap();
+            let mut cpu = Bgr8::from_size_val(size, 0).unwrap();
+            rgb.convert(&mut cpu).unwrap();
+            let mut gpu = Bgr8::zeros_cuda(size, &stream).unwrap();
+            rgb.to_cuda(&stream).unwrap().convert(&mut gpu).unwrap();
+            let gpu = gpu.to_host(&stream).unwrap();
+            assert_eq!(gpu.as_slice(), cpu.as_slice(), "rgb->bgr {width}x{height}");
+
+            let bgr = Bgr8::from_size_vec(size, data).unwrap();
+            let mut cpu = Rgb8::from_size_val(size, 0).unwrap();
+            bgr.convert(&mut cpu).unwrap();
+            let mut gpu = Rgb8::zeros_cuda(size, &stream).unwrap();
+            bgr.to_cuda(&stream).unwrap().convert(&mut gpu).unwrap();
+            let gpu = gpu.to_host(&stream).unwrap();
+            assert_eq!(gpu.as_slice(), cpu.as_slice(), "bgr->rgb {width}x{height}");
+        }
+    }
+
+    /// Zero pixels is a no-op; a pixel count whose byte count wraps `usize` or
+    /// passes `u32::MAX` is an error, not a launch.
+    #[test]
+    fn bgr_from_rgb_u8_degenerate_npixels() {
+        const SENTINEL: u8 = 0xAB;
+        let stream = default_stream();
+        let d_src = stream.clone_htod(&[7u8; 12]).unwrap();
+        let mut d_dst = stream.clone_htod(&[SENTINEL; 12]).unwrap();
+
+        launch_bgr_from_rgb_u8(&stream, &d_src, &mut d_dst, 0).unwrap();
+        let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(out, [SENTINEL; 12], "zero pixels must not write");
+
+        // The first wraps 3 * n to 2.
+        for n in [usize::MAX / 3 + 1, u32::MAX as usize / 3 + 1] {
+            assert!(
+                matches!(
+                    launch_bgr_from_rgb_u8(&stream, &d_src, &mut d_dst, n),
+                    Err(CudaColorError::TooManyPixels { npixels }) if npixels == n
+                ),
+                "n={n} must be rejected"
+            );
+        }
+        // The inclusive edge (3 * n == u32::MAX) passes the range check and
+        // stops at the length check.
+        let n = u32::MAX as usize / 3;
+        assert!(
+            matches!(
+                launch_bgr_from_rgb_u8(&stream, &d_src, &mut d_dst, n),
+                Err(CudaColorError::SliceTooSmall { what: "src", .. })
+            ),
+            "n={n} must reach the length check"
+        );
+    }
+
+    /// The NVRTC fallback (pre-sm_75 GPUs, stub PTX, a failed module load),
+    /// forced here, matches the CPU path byte for byte on every tail.
+    #[test]
+    fn bgr_from_rgb_u8_nvrtc_fallback_bit_exact() {
+        let stream = default_stream();
+        for n in [1, 2, 3, 4, 5, 7, 8, 1023, 37 * 23, 640 * 480 + 1] {
+            let src = pattern_u8(n * 3);
+            let mut cpu = vec![0u8; n * 3];
+            crate::color::rgb::kernels::bgr_from_rgb_u8(&src, &mut cpu, n);
+
+            let d_src = stream.clone_htod(&src).unwrap();
+            let mut d_dst = stream.alloc_zeros::<u8>(n * 3).unwrap();
+            launch_bgr_from_rgb_u8_with(&stream, &d_src, &mut d_dst, n, BgrU8Kernel::Nvrtc)
+                .unwrap();
+            let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(out, cpu, "NVRTC vs CPU (n={n})");
+        }
+    }
+
+    /// `Auto` picks the cuda-oxide kernel when it loads, and the NVRTC one
+    /// otherwise (stub PTX, GPU older than the PTX target, failed load).
+    #[test]
+    fn bgr_from_rgb_u8_kernel_selection() {
+        let stream = default_stream();
+        // Looked up first: the loader caches a successful load, so `Auto` must
+        // then return it. A failed load is retried, so after an error either
+        // kernel is a valid outcome.
+        let loaded = oxide::__private::kernel(&stream, oxide::entry::BGR_FROM_RGB_U8);
+        let auto = bgr_from_rgb_u8_kernel(&stream, BgrU8Kernel::Auto).unwrap();
+        let nvrtc = bgr_from_rgb_u8_kernel(&stream, BgrU8Kernel::Nvrtc).unwrap();
+        if let Ok(k) = loaded {
+            assert!(std::ptr::eq(auto, k) && !std::ptr::eq(auto, nvrtc));
+        }
+        if oxide::IS_STUB {
+            assert!(std::ptr::eq(auto, nvrtc));
+        }
+    }
+
+    /// A slice aliasing an allocation at an odd offset (as `from_dlpack` builds
+    /// for a sliced tensor) is rejected before the word loads would fault.
+    #[test]
+    fn bgr_from_rgb_u8_misaligned_alias() {
+        use cudarc::driver::DevicePtr;
+        let stream = default_stream();
+        let d_src = stream.clone_htod(&[7u8; 64]).unwrap();
+        let d_dst = stream.clone_htod(&[0u8; 64]).unwrap();
+        let src_base = d_src.device_ptr(&stream).0;
+        let dst_base = d_dst.device_ptr(&stream).0;
+        for (src_off, dst_off, what) in [(9, 0, "src"), (0, 1, "dst")] {
+            // SAFETY: both aliases stay inside the live allocations above and
+            // are leaked below, so they never free memory they do not own.
+            let src = unsafe { stream.upgrade_device_ptr::<u8>(src_base + src_off, 48) };
+            // SAFETY: as above, for the destination alias.
+            let mut dst = unsafe { stream.upgrade_device_ptr::<u8>(dst_base + dst_off, 48) };
+            let r = launch_bgr_from_rgb_u8(&stream, &src, &mut dst, 16);
+            src.leak();
+            dst.leak();
+            assert!(
+                matches!(r, Err(CudaColorError::Misaligned { what: w, .. }) if w == what),
+                "{what} offset: {r:?}"
+            );
+        }
+        stream.synchronize().unwrap();
     }
 
     #[test]
