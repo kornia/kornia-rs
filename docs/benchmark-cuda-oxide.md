@@ -6,6 +6,7 @@ One row per kernel (and arch), plus a short section. Method:
 | Kernel | Arch | Byte-exact vs CPU | GPU 4K (ms) | CPU 4K (ms) | vs main's NVRTC (4K) |
 |---|---|---|---:|---:|---:|
 | `gray_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.346 | 1.24-2.29 | 0.999 min, 0.998 median (clocks locked) |
+| `sepia_from_rgb_u8` | sm_89 (RTX 4050 Laptop GPU), PTX sm_75 | yes | | | |
 
 ## System
 
@@ -80,3 +81,13 @@ loads, one u32 store, byte tail. Replaces main's NVRTC kernel of the same name.
   2.19x slower at 4K (0.761 ms) and 2.1x at 1080p; 8 px/thread (three u64 or
   six u32 loads, all loads first) is 0.99x at 4K and 0.99-1.00x at 1080p,
   under the 10% bar. 4 px/thread already streams at ~96 GB/s.
+
+## `sepia_from_rgb_u8`
+
+The Q8 color transform processes four RGB pixels per thread using three word
+loads and three word stores, with byte accesses for the remaining pixels.
+`sepia_from_rgb_u8_bit_exact` and `sepia_from_rgb_u8_nvrtc_fallback_bit_exact`
+compare the public CPU output against the cuda-oxide and NVRTC paths. The
+tests passed on an RTX 4050 Laptop GPU under WSL with CUDA 12.6 NVRTC. The
+benchmark covers 320×240, 1920×1080, and 3840×2160. Jetson Orin timings and the
+NPP 3×3 color-twist comparison are pending.

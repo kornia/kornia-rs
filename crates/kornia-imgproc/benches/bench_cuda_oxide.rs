@@ -22,8 +22,8 @@ use std::{sync::Arc, time::Instant};
 use cudarc::driver::{sys::CUevent_flags, CudaContext, CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::{
-    color::gray_from_rgb_u8,
-    cuda::color::{gray::launch_gray_from_rgb_u8, CudaColorError},
+    color::{gray_from_rgb_u8, sepia_from_rgb_u8},
+    cuda::color::{gray::launch_gray_from_rgb_u8, misc::launch_sepia_from_rgb_u8, CudaColorError},
 };
 
 const WARMUP: u32 = 50;
@@ -76,7 +76,41 @@ const fn gray(size: (usize, usize)) -> Case {
     }
 }
 
-const CASES: &[Case] = &[gray((320, 240)), gray((1920, 1080)), gray((3840, 2160))];
+/// Prepare the CPU sepia operation used to check the benchmark's GPU output.
+fn sepia_cpu(size: ImageSize, input: Vec<u8>) -> Box<dyn CpuRun> {
+    cpu_op::<3, 3>(size, input, sepia_from_rgb_u8)
+}
+
+/// Launch sepia on the benchmark's preallocated RGB8 buffers.
+fn sepia_gpu(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    size: ImageSize,
+) -> Result<(), CudaColorError> {
+    launch_sepia_from_rgb_u8(stream, src, dst, size.width * size.height)
+}
+
+/// Define a sepia benchmark case with three bytes read and three written per pixel.
+const fn sepia(size: (usize, usize)) -> Case {
+    Case {
+        op: "sepia_from_rgb_u8",
+        size,
+        in_ch: 3,
+        bytes_per_px: 6,
+        cpu: sepia_cpu,
+        gpu: sepia_gpu,
+    }
+}
+
+const CASES: &[Case] = &[
+    gray((320, 240)),
+    gray((1920, 1080)),
+    gray((3840, 2160)),
+    sepia((320, 240)),
+    sepia((1920, 1080)),
+    sepia((3840, 2160)),
+];
 
 /// A CPU op with its images preallocated.
 trait CpuRun {

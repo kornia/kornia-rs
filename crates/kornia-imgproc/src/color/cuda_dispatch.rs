@@ -59,7 +59,22 @@ adapter!(rgba_from_rgb_f32_cuda, f32, 3 => 4, swizzle::launch_rgba_from_rgb_f32)
 adapter!(bgra_from_rgb_u8_cuda, u8, 3 => 4, swizzle::launch_bgra_from_rgb_u8);
 adapter!(bgra_from_rgb_f32_cuda, f32, 3 => 4, swizzle::launch_bgra_from_rgb_f32);
 
-adapter!(sepia_from_rgb_u8_cuda, u8, 3 => 3, misc::launch_sepia_from_rgb_u8);
+/// Apply sepia to a checked CUDA image pair, accepting empty images without a launch.
+pub(crate) fn sepia_from_rgb_u8_cuda(
+    src: &Image<u8, 3>,
+    dst: &mut Image<u8, 3>,
+    stream: &Arc<CudaStream>,
+) -> Result<(), ImageError> {
+    check_same_size(src, dst)?;
+    let npixels = src.cols() * src.rows();
+    let (s, d) = device_slices!(src, dst);
+    // Preserve the image API's empty-image behavior before calling the launcher.
+    if npixels == 0 {
+        return Ok(());
+    }
+    misc::launch_sepia_from_rgb_u8(stream, s, d, npixels).map_err(ImageError::from)
+}
+
 adapter!(sepia_from_rgb_f32_cuda, f32, 3 => 3, misc::launch_sepia_from_rgb_f32);
 
 adapter!(hsv_from_rgb_f32_cuda, f32, 3 => 3, hsv_hls::launch_hsv_from_rgb_f32);
