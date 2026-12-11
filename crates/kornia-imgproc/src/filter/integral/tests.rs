@@ -43,7 +43,10 @@ fn integral_u64(data: &[u8], w: usize, h: usize, c: usize) -> Vec<u64> {
 }
 
 fn pattern(n: usize) -> Vec<u8> {
-    (0..n).map(|i| ((i * 2654435761usize) >> 7) as u8).collect()
+    // u64: the product overflows a 32-bit usize.
+    (0..n as u64)
+        .map(|i| ((i * 2654435761) >> 7) as u8)
+        .collect()
 }
 
 /// An f32 table (the old output) of an all-255 1080p frame was off by up to
