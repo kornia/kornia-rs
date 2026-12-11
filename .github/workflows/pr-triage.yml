@@ -6,9 +6,16 @@ name: PR triage
 # the default branch and reads pull requests through the API only. Writes only when the
 # repository variable PR_TRIAGE_LIVE is 'true'; a dispatch is a dry run unless dry_run is false.
 on:
-  # No pull request trigger: a run reads every open pull request, about 290 of the roughly 1000
-  # REST requests an hour that all workflows here share, so several pull requests opened in one
-  # hour would starve the checks that gate merges. A new pull request is labelled within the hour.
+  # GitHub starts the schedule hours late in this repository, so a run also follows PR Validation.
+  # A run reads every open pull request, about 290 of the roughly 1000 REST requests an hour that
+  # all workflows here share. One full run per event would starve the checks that gate merges, so a
+  # run stops early when a live one has finished without an error in the last 50 minutes (less than
+  # the schedule's hour, so that a punctual schedule is not skipped). After a failed run the next
+  # event tries again; `minRemaining` in the config stops repeated failures. A skipped event waits
+  # for the first event or scheduled run after that time. A manual run is never skipped.
+  workflow_run:
+    workflows: ["PR Validation"]
+    types: [completed]
   schedule:
     - cron: "23 * * * *"
   workflow_dispatch:
@@ -20,15 +27,18 @@ on:
 
 permissions: {}
 
-# Every run recomputes every pull request: a queued run makes an older one redundant, but a
-# running one is left to finish its writes.
+# One run at a time: two at once could leave two turn labels or two boards. All runs wait their turn,
+# because a run that will stop early must not replace a waiting one that would do the work.
 concurrency:
   group: pr-triage
+  queue: max
   cancel-in-progress: false
 
 jobs:
   triage:
     name: Triage
+    # Switched off, only a schedule or a person starts a dry run.
+    if: github.event_name != 'workflow_run' || vars.PR_TRIAGE_LIVE == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -38,13 +48,33 @@ jobs:
       checks: read
       actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A live run leaves an artifact as its marker. Only markers from this repository's default
+      # branch count: a pull request could upload one with the same name.
+      - name: Look for a recent live run
+        id: recent
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { id, default_branch } = context.payload.repository ?? (await github.rest.repos.get(context.repo)).data;
+            const { data } = await github.rest.actions.listArtifactsForRepo({ ...context.repo, name: 'pr-triage-done', per_page: 100 });
+            const since = Date.now() - 50 * 60e3;
+            const found = data.artifacts.some(({ created_at, workflow_run: run }) => Date.parse(created_at) > since
+              && run?.head_branch === default_branch && run.head_repository_id === id);
+            core.setOutput('found', found);
+            if (found) await core.summary.addRaw('### PR triage: skipped\n\nA live run finished in the last 50 minutes.\n').write();
+
+      - if: steps.recent.outputs.found != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: .github
           persist-credentials: false
 
-      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      - name: Triage
+        id: triage
+        if: steps.recent.outputs.found != 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           LIVE: ${{ vars.PR_TRIAGE_LIVE == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         with:
@@ -54,4 +84,20 @@ jobs:
             const { triage } = await import(`${root}/.github/scripts/pr_triage.mjs`);
             const gateYaml = fs.readFileSync(`${root}/.github/workflows/issue-assignment.yml`, 'utf8');
             const config = JSON.parse(fs.readFileSync(`${root}/.github/triage.config.json`, 'utf8'));
-            await triage({ github, context, core, gateYaml, config, live: process.env.LIVE === 'true' });
+            const live = process.env.LIVE === 'true';
+            const { board } = await triage({ github, context, core, gateYaml, config, live });
+            // No board means that too few requests were left and nothing was read.
+            core.setOutput('done', live && board !== null);
+
+      - name: Make the marker
+        if: steps.triage.outputs.done == 'true'
+        run: date -u > pr-triage-done
+
+      - name: Save the marker
+        if: steps.triage.outputs.done == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-triage-done
+          path: pr-triage-done
+          retention-days: 1
+          overwrite: true
