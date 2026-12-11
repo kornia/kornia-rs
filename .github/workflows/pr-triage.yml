@@ -9,8 +9,10 @@ on:
   # GitHub starts the schedule hours late in this repository, so a run also follows PR Validation.
   # A run reads every open pull request, about 290 of the roughly 1000 REST requests an hour that
   # all workflows here share. One full run per event would starve the checks that gate merges, so a
-  # run stops early when a live one has finished in the last hour. An event skipped that way waits
-  # for the first event or scheduled run after that hour. A manual run is never skipped.
+  # run stops early when a live one has finished without an error in the last 50 minutes (less than
+  # the schedule's hour, so that a punctual schedule is not skipped). After a failed run the next
+  # event tries again; `minRemaining` in the config stops repeated failures. A skipped event waits
+  # for the first event or scheduled run after that time. A manual run is never skipped.
   workflow_run:
     workflows: ["PR Validation"]
     types: [completed]
@@ -48,7 +50,7 @@ jobs:
     steps:
       # A live run leaves an artifact as its marker. Only markers from this repository's default
       # branch count: a pull request could upload one with the same name.
-      - name: Look for a live run in the last hour
+      - name: Look for a recent live run
         id: recent
         if: github.event_name != 'workflow_dispatch'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -56,11 +58,11 @@ jobs:
           script: |
             const { id, default_branch } = context.payload.repository ?? (await github.rest.repos.get(context.repo)).data;
             const { data } = await github.rest.actions.listArtifactsForRepo({ ...context.repo, name: 'pr-triage-done', per_page: 100 });
-            const hourAgo = Date.now() - 3600e3;
-            const found = data.artifacts.some(({ created_at, workflow_run: run }) => Date.parse(created_at) > hourAgo
+            const since = Date.now() - 50 * 60e3;
+            const found = data.artifacts.some(({ created_at, workflow_run: run }) => Date.parse(created_at) > since
               && run?.head_branch === default_branch && run.head_repository_id === id);
             core.setOutput('found', found);
-            if (found) await core.summary.addRaw('### PR triage: skipped\n\nA live run finished in the last hour.\n').write();
+            if (found) await core.summary.addRaw('### PR triage: skipped\n\nA live run finished in the last 50 minutes.\n').write();
 
       - if: steps.recent.outputs.found != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
