@@ -353,6 +353,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "approx"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b26ef1abb587d09002f7f3167b3fffc877cbcbb4639fb6c1a701579b4510757a"
+dependencies = [
+ "paste",
+]
+
+[[package]]
 name = "aprilgrid"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5880,16 +5889,16 @@ dependencies = [
  "argh",
  "ctrlc",
  "env_logger",
- "foxglove 0.31.0",
+ "foxglove 0.32.1",
  "kornia-image",
  "kornia-io",
 ]
 
 [[package]]
 name = "foxglove"
-version = "0.31.0"
+version = "0.32.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7d50ee32b625ac5bb71933b7fcf249fbdc17ebbfc0e30a49d604506a13d0d16"
+checksum = "e9916fb532f390f129b8f3c6e972ec6302deb3b2e057537bf5b07665f4ed4194"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -5923,9 +5932,9 @@ dependencies = [
 
 [[package]]
 name = "foxglove_derive"
-version = "0.31.0"
+version = "0.32.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca973c15c82bfff6ccfb8ac3e704250bdb0a9f40fa08d1be973af7a09869fd7b"
+checksum = "6e50ef25c4282ce0dab318e2acf011884c8f0c1acf51dd004e19839da40d27a0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6345,7 +6354,7 @@ version = "0.7.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94776032c45f950d30a13af6113c2ad5625316c9abfbccee4dd5a6695f8fe0f5"
 dependencies = [
- "approx",
+ "approx 0.5.1",
  "num-traits",
  "serde",
 ]
@@ -7192,7 +7201,7 @@ dependencies = [
  "ctrlc",
  "env_logger",
  "flume 0.12.0",
- "foxglove 0.31.0",
+ "foxglove 0.32.1",
  "hiroz",
  "kornia-image",
  "kornia-imgproc",
@@ -7480,9 +7489,9 @@ dependencies = [
 
 [[package]]
 name = "iai-callgrind"
-version = "0.16.1"
+version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b1e4910d3a9137442723dfb772c32dc10674c4181ca078d2fd227cd5dce9db0"
+checksum = "bb23cd567084fceba618c13ce41eb56d22fe490a6bc1338fd3b4191d9a1e3d13"
 dependencies = [
  "bincode 1.3.3",
  "derive_more",
@@ -7507,9 +7516,9 @@ dependencies = [
 
 [[package]]
 name = "iai-callgrind-runner"
-version = "0.16.1"
+version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b74c9743c00c3bca4aaffc69c87cae56837796cd362438daf354a3f785788c68"
+checksum = "569c42447e4826870b1f1db9a9d8873b29dcadc0173dc197d38caa6562c4c48d"
 dependencies = [
  "serde",
 ]
@@ -7689,9 +7698,9 @@ dependencies = [
 
 [[package]]
 name = "image-webp"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
 dependencies = [
  "byteorder-lite",
  "quick-error",
@@ -7711,7 +7720,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "602b4e8a4cc3e98372b766cd184ab532999bc0e839b7469e759511ccabc65d77"
 dependencies = [
  "ab_glyph",
- "approx",
+ "approx 0.5.1",
  "getrandom 0.2.17",
  "image",
  "itertools 0.12.1",
@@ -7729,7 +7738,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7b27bc0867dc40df08deb53d6e96342db6e0702e7ae33ed09a4eba33e594b05"
 dependencies = [
  "ab_glyph",
- "approx",
+ "approx 0.5.1",
  "getrandom 0.4.2",
  "image",
  "itertools 0.14.0",
@@ -8378,7 +8387,7 @@ dependencies = [
 name = "kornia-3d"
 version = "0.2.0"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "bincode 2.0.1",
  "criterion 0.8.2",
  "cudarc",
@@ -8404,7 +8413,7 @@ dependencies = [
 name = "kornia-algebra"
 version = "0.2.0"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "criterion 0.8.2",
  "faer 0.24.4",
  "glam 0.34.3",
@@ -8450,7 +8459,7 @@ dependencies = [
 name = "kornia-calib"
 version = "0.2.0"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "criterion 0.8.2",
  "kornia-3d",
  "kornia-algebra",
@@ -8585,7 +8594,7 @@ dependencies = [
 name = "kornia-tensor-ops"
 version = "0.2.0"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "criterion 0.8.2",
  "kornia-tensor",
  "num-traits",
@@ -9454,7 +9463,7 @@ version = "0.32.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b5c17de023a86f59ed79891b2e5d5a94c705dbe904a5b5c9c952ea6221b03e4"
 dependencies = [
- "approx",
+ "approx 0.5.1",
  "matrixmultiply",
  "num-complex",
  "num-rational",
@@ -9469,7 +9478,7 @@ version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adc43a60c217b0c6ff46e47f26911015ad8d2e5a8be1af668c67e370d99a4346"
 dependencies = [
- "approx",
+ "approx 0.5.1",
  "glam 0.30.10",
  "glam 0.31.1",
  "glam 0.32.1",
@@ -10915,7 +10924,7 @@ version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cbf71184cc5ecc2e4e1baccdb21026c20e5fc3dcf63028a086131b3ab00b6e6"
 dependencies = [
- "approx",
+ "approx 0.5.1",
  "fast-srgb8",
  "libm",
  "palette_derive",
@@ -15900,7 +15909,7 @@ version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "061507c94fc6ab4ba1c9a0305018408e312e17c041eb63bef8aa726fa33aceae"
 dependencies = [
- "approx",
+ "approx 0.5.1",
  "num-complex",
  "num-traits",
  "paste",
@@ -15913,7 +15922,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f45c644a9f3a386f9288625d9f0c1e999e1acf07a37df35d0516c7f199d9cb2"
 dependencies = [
- "approx",
+ "approx 0.5.1",
  "num-complex",
  "num-traits",
  "wide 1.7.1",
@@ -16438,7 +16447,7 @@ version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a3fe7c28c6512e766b0874335db33c94ad7b8f9054228ae1c2abd47ce7d335e"
 dependencies = [
- "approx",
+ "approx 0.5.1",
  "num-traits",
 ]
 

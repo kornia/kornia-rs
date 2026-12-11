@@ -24,7 +24,7 @@ categories = ["computer-vision", "science::robotics"]
 include = ["Cargo.toml"]
 
 [workspace.dependencies]
-approx = "0.5"
+approx = "0.7"
 argh = "0.1"
 arrow = "60"
 # TODO: update to version 3 but it requires some changes in the codebase
