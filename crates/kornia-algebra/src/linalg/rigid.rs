@@ -464,10 +464,10 @@ pub fn umeyama_yaw_f64(
     })
 }
 
-#[cfg(feature = "std")]
 /// σ̂ = MAD / Φ⁻¹(3/4): the MAD → pseudo-σ consistency factor for Gaussian
 /// residuals (`Φ⁻¹(3/4) = 0.6744897501960817…`, so the factor is
 /// `1.4826022185056018…`). Distribution-dependent for non-Gaussian data.
+#[cfg(feature = "std")]
 const MAD_TO_SIGMA: f64 = 1.0 / 0.674_489_750_196_081_7;
 
 /// Hard-rejection threshold in units of the MAD pseudo-σ: residuals farther

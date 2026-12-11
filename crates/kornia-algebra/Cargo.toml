@@ -31,8 +31,14 @@ name = "bench_simd_lanes"
 
 [dependencies]
 approx = { version = "0.5", default-features = false, optional = true }
-glam = { version = "0.34", default-features = false, features = ["all-types", "nostd-libm"] }
-nalgebra = { version = "0.35", default-features = false, features = ["macros", "libm"] }
+glam = { version = "0.34", default-features = false, features = [
+  "all-types",
+  "nostd-libm",
+] }
+nalgebra = { version = "0.35", default-features = false, features = [
+  "libm",
+  "macros",
+] }
 num-traits = { workspace = true, features = ["libm"] }
 rand = { workspace = true, optional = true }
 thiserror = { workspace = true }
@@ -44,7 +50,9 @@ faer = { workspace = true }
 wide = { workspace = true }
 
 [features]
-default = ["std", "rand"]
+default = ["rand", "std"]
+approx = ["dep:approx"]
+rand = ["dep:rand", "std"]
 std = [
   "approx?/std",
   "glam/std",
@@ -52,5 +60,3 @@ std = [
   "num-traits/std",
   "thiserror/std",
 ]
-rand = ["dep:rand", "std"]
-approx = ["dep:approx"]
