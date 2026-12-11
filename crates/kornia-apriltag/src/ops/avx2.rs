@@ -13,15 +13,18 @@ use std::arch::x86_64::*;
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn classify_row(src: &[u8], dst: &mut [Pixel], thresh: u8) {
     let len = src.len();
-    // SAFETY: Pixel is #[repr(u8)] so *mut Pixel == *mut u8 for layout purposes.
-    let dst_u8 = core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, len);
+    // SAFETY: dst holds len initialized repr(u8) Pixels and is exclusively borrowed.
+    // Both paths write only the valid Black and White bytes.
+    let dst_u8 = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, len) };
     let bias = _mm256_set1_epi8(0x80u8 as i8);
     let tv = _mm256_xor_si256(_mm256_set1_epi8(thresh as i8), bias);
     let mut i = 0;
     while i + 32 <= len {
-        let px = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+        // SAFETY: The loop guard leaves 32 readable bytes starting at i.
+        let px = unsafe { _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i) };
         let gt = _mm256_cmpgt_epi8(_mm256_xor_si256(px, bias), tv);
-        _mm256_storeu_si256(dst_u8.as_mut_ptr().add(i) as *mut __m256i, gt);
+        // SAFETY: The loop guard leaves 32 writable bytes starting at i.
+        unsafe { _mm256_storeu_si256(dst_u8.as_mut_ptr().add(i) as *mut __m256i, gt) };
         i += 32;
     }
     while i < len {
@@ -35,7 +38,9 @@ pub(crate) unsafe fn classify_row(src: &[u8], dst: &mut [Pixel], thresh: u8) {
 /// *within* each lane) reduces all 4 into the lane's byte 0.
 ///
 /// # Safety
-/// `tiles_y * tile_size * img_width + tiles_x * tile_size ≤ img_data.len()`.
+/// AVX2 must be available. The tile size is nonzero, `tiles_x * tile_size <= img_width`,
+/// and the image slice contains `tiles_y * tile_size` full rows. Both outputs have at least
+/// `tiles_x * tiles_y` entries.
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn fill_tile_stats(
     img_data: &[u8],
@@ -53,7 +58,9 @@ pub(crate) unsafe fn fill_tile_stats(
             let mut vmax = _mm256_setzero_si256();
             for row in 0..tile_size {
                 let offset = (tile_y * tile_size + row) * img_width + tile_x * tile_size;
-                let v = _mm256_loadu_si256(img_data.as_ptr().add(offset) as *const __m256i);
+                // SAFETY: The tile grid fits the image, and the guard leaves 32 pixels in this row.
+                let v =
+                    unsafe { _mm256_loadu_si256(img_data.as_ptr().add(offset) as *const __m256i) };
                 vmin = _mm256_min_epu8(vmin, v);
                 vmax = _mm256_max_epu8(vmax, v);
             }
@@ -63,8 +70,10 @@ pub(crate) unsafe fn fill_tile_stats(
             let mx = _mm256_max_epu8(mx, _mm256_srli_epi32::<8>(mx));
             let mut bmin = [0u8; 32];
             let mut bmax = [0u8; 32];
-            _mm256_storeu_si256(bmin.as_mut_ptr() as *mut __m256i, mn);
-            _mm256_storeu_si256(bmax.as_mut_ptr() as *mut __m256i, mx);
+            // SAFETY: bmin has 32 writable bytes, and the store is unaligned.
+            unsafe { _mm256_storeu_si256(bmin.as_mut_ptr() as *mut __m256i, mn) };
+            // SAFETY: bmax has 32 writable bytes, and the store is unaligned.
+            unsafe { _mm256_storeu_si256(bmax.as_mut_ptr() as *mut __m256i, mx) };
             let base = tile_y * tiles_x + tile_x;
             for g in 0..8 {
                 tile_min[base + g] = bmin[g * 4];
@@ -85,7 +94,8 @@ pub(crate) unsafe fn fill_tile_stats(
 /// AVX2+FMA interior Gaussian smooth (8 outputs/iteration).
 ///
 /// # Safety
-/// AVX2+FMA available; `half <= len`.
+/// AVX2+FMA must be available. Both input errors and output have at least
+/// `len` elements, `half <= len`, and the kernel has at most `2 * half + 1` taps.
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn smooth_interior(
     errors: &[f32],
@@ -94,26 +104,32 @@ pub(crate) unsafe fn smooth_interior(
     half: usize,
     len: usize,
 ) {
-    let flen = kernel.len();
     let interior_end = len - half;
     let mut iy = half;
     while iy + 8 <= interior_end {
         let mut acc = _mm256_setzero_ps();
-        let base = errors.as_ptr().add(iy - half);
-        for ki in 0..flen {
-            let kv = _mm256_set1_ps(*kernel.get_unchecked(ki));
-            let ev = _mm256_loadu_ps(base.add(ki));
+        // SAFETY: half <= iy < len, and errors contains at least len elements.
+        let base = unsafe { errors.as_ptr().add(iy - half) };
+        for (ki, &weight) in kernel.iter().enumerate() {
+            let kv = _mm256_set1_ps(weight);
+            // SAFETY: iy + 8 <= len - half and ki <= 2 * half, so the last lane
+            // is at most len - 1.
+            let ev = unsafe { _mm256_loadu_ps(base.add(ki)) };
             acc = _mm256_fmadd_ps(kv, ev, acc);
         }
-        _mm256_storeu_ps(out.as_mut_ptr().add(iy), acc);
+        // SAFETY: iy + 8 <= len and out contains at least len elements.
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(iy), acc) };
         iy += 8;
     }
     while iy < interior_end {
         let mut acc = 0.0f32;
-        for ki in 0..flen {
-            acc += *errors.get_unchecked(iy - half + ki) * *kernel.get_unchecked(ki);
+        for (ki, &weight) in kernel.iter().enumerate() {
+            // SAFETY: half <= iy < len - half and ki <= 2 * half.
+            let sample = unsafe { *errors.get_unchecked(iy - half + ki) };
+            acc += sample * weight;
         }
-        *out.get_unchecked_mut(iy) = acc;
+        // SAFETY: iy < len and out contains at least len elements.
+        unsafe { *out.get_unchecked_mut(iy) = acc };
         iy += 1;
     }
 }
