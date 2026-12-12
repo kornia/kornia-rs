@@ -339,6 +339,61 @@ where
     Ok(())
 }
 
+/// Pads an image to a square, centring the original image.
+///
+/// The side of the output is `max(width, height)` of `src`. The padding is split
+/// evenly on both sides of the shorter axis. When the difference is odd, the extra
+/// pixel goes to the bottom (height) or the right (width). An image that is
+/// already square is copied through unchanged.
+///
+/// # Arguments
+///
+/// * `src` - The source image to pad.
+/// * `dst` - The destination image. It must be `max(width, height)` pixels on each side.
+/// * `padding_mode` - The border handling defined in [`PaddingMode`].
+/// * `constant_value` - The pixel value used for [`PaddingMode::Constant`].
+///
+/// # Errors
+///
+/// Returns [`ImageError::InvalidImageSize`] if `dst` is not a square of side
+/// `max(src.width(), src.height())`.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_image::{Image, ImageSize};
+/// use kornia_imgproc::padding::{pad_to_square, PaddingMode};
+///
+/// let src = Image::<u8, 1>::new(ImageSize { width: 4, height: 2 }, vec![1u8; 8]).unwrap();
+/// let mut dst = Image::<u8, 1>::new(ImageSize { width: 4, height: 4 }, vec![0u8; 16]).unwrap();
+///
+/// pad_to_square(&src, &mut dst, PaddingMode::Constant, [0u8]).unwrap();
+/// assert_eq!(dst.size().width, 4);
+/// assert_eq!(dst.size().height, 4);
+/// ```
+pub fn pad_to_square<T, const C: usize>(
+    src: &Image<T, C>,
+    dst: &mut Image<T, C>,
+    padding_mode: PaddingMode,
+    constant_value: [T; C],
+) -> Result<(), ImageError>
+where
+    T: Copy + Default + Send + Sync,
+{
+    let side = src.width().max(src.height());
+    let diff_w = side - src.width();
+    let diff_h = side - src.height();
+
+    let padding = Padding2D {
+        top: diff_h / 2,
+        bottom: diff_h - diff_h / 2,
+        left: diff_w / 2,
+        right: diff_w - diff_w / 2,
+    };
+
+    spatial_padding(src, dst, padding, padding_mode, constant_value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -790,6 +845,88 @@ mod tests {
             assert_eq!(px, &[5, 5, 5]);
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pad_to_square_tests {
+    use super::*;
+    use kornia_image::{Image, ImageError, ImageSize};
+
+    fn img(w: usize, h: usize, data: Vec<u8>) -> Result<Image<u8, 1>, ImageError> {
+        Image::new(
+            ImageSize {
+                width: w,
+                height: h,
+            },
+            data,
+        )
+    }
+
+    #[test]
+    fn test_pad_to_square_landscape() -> Result<(), ImageError> {
+        let src = img(4, 2, vec![1, 2, 3, 4, 5, 6, 7, 8])?;
+        let mut dst = img(4, 4, vec![0; 16])?;
+        pad_to_square(&src, &mut dst, PaddingMode::Constant, [9])?;
+        let expected: Vec<u8> = vec![9, 9, 9, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9];
+        assert_eq!(dst.as_slice(), expected.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn test_pad_to_square_portrait_odd_difference() -> Result<(), ImageError> {
+        let src = img(2, 5, (1..=10).collect())?;
+        let mut dst = img(5, 5, vec![0; 25])?;
+        pad_to_square(&src, &mut dst, PaddingMode::Constant, [9])?;
+        // difference 3: 1 column on the left, 2 on the right
+        let row0: Vec<u8> = vec![9, 1, 2, 9, 9];
+        assert_eq!(&dst.as_slice()[0..5], row0.as_slice());
+        let row4: Vec<u8> = vec![9, 9, 10, 9, 9];
+        assert_eq!(&dst.as_slice()[20..25], row4.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn test_pad_to_square_odd_difference_landscape() -> Result<(), ImageError> {
+        let src = img(5, 2, (1..=10).collect())?;
+        let mut dst = img(5, 5, vec![0; 25])?;
+        pad_to_square(&src, &mut dst, PaddingMode::Constant, [9])?;
+        // difference 3: 1 row on top, 2 on the bottom
+        let top: Vec<u8> = vec![9; 5];
+        assert_eq!(&dst.as_slice()[0..5], top.as_slice());
+        let first: Vec<u8> = vec![1, 2, 3, 4, 5];
+        assert_eq!(&dst.as_slice()[5..10], first.as_slice());
+        let bottom: Vec<u8> = vec![9; 10];
+        assert_eq!(&dst.as_slice()[15..25], bottom.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn test_pad_to_square_already_square() -> Result<(), ImageError> {
+        let src = img(2, 2, vec![1, 2, 3, 4])?;
+        let mut dst = img(2, 2, vec![0; 4])?;
+        pad_to_square(&src, &mut dst, PaddingMode::Constant, [9])?;
+        assert_eq!(dst.as_slice(), src.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn test_pad_to_square_wrong_dst_size() -> Result<(), ImageError> {
+        let src = img(4, 2, vec![0; 8])?;
+        let mut dst = img(5, 5, vec![0; 25])?;
+        let res = pad_to_square(&src, &mut dst, PaddingMode::Constant, [0]);
+        assert!(matches!(res, Err(ImageError::InvalidImageSize(..))));
+        Ok(())
+    }
+
+    #[test]
+    fn test_pad_to_square_one_wide_replicate() -> Result<(), ImageError> {
+        let src = img(1, 3, vec![1, 2, 3])?;
+        let mut dst = img(3, 3, vec![0; 9])?;
+        pad_to_square(&src, &mut dst, PaddingMode::Replicate, [0])?;
+        let expected: Vec<u8> = vec![1, 1, 1, 2, 2, 2, 3, 3, 3];
+        assert_eq!(dst.as_slice(), expected.as_slice());
         Ok(())
     }
 }
