@@ -879,7 +879,6 @@ mod pad_to_square_tests {
         let src = img(2, 5, (1..=10).collect())?;
         let mut dst = img(5, 5, vec![0; 25])?;
         pad_to_square(&src, &mut dst, PaddingMode::Constant, [9])?;
-        // difference 3: 1 column on the left, 2 on the right
         let row0: Vec<u8> = vec![9, 1, 2, 9, 9];
         assert_eq!(&dst.as_slice()[0..5], row0.as_slice());
         let row4: Vec<u8> = vec![9, 9, 10, 9, 9];
@@ -892,7 +891,6 @@ mod pad_to_square_tests {
         let src = img(5, 2, (1..=10).collect())?;
         let mut dst = img(5, 5, vec![0; 25])?;
         pad_to_square(&src, &mut dst, PaddingMode::Constant, [9])?;
-        // difference 3: 1 row on top, 2 on the bottom
         let top: Vec<u8> = vec![9; 5];
         assert_eq!(&dst.as_slice()[0..5], top.as_slice());
         let first: Vec<u8> = vec![1, 2, 3, 4, 5];
@@ -927,6 +925,47 @@ mod pad_to_square_tests {
         pad_to_square(&src, &mut dst, PaddingMode::Replicate, [0])?;
         let expected: Vec<u8> = vec![1, 1, 1, 2, 2, 2, 3, 3, 3];
         assert_eq!(dst.as_slice(), expected.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn test_pad_to_square_rgb_constant_and_replicate() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 1,
+            height: 2,
+        };
+        let src = Image::<u8, 3>::new(size, vec![1, 2, 3, 4, 5, 6])?;
+        let out = ImageSize {
+            width: 2,
+            height: 2,
+        };
+
+        let mut dst = Image::<u8, 3>::new(out, vec![0; 12])?;
+        pad_to_square(&src, &mut dst, PaddingMode::Constant, [10, 20, 30])?;
+        let expected: Vec<u8> = vec![1, 2, 3, 10, 20, 30, 4, 5, 6, 10, 20, 30];
+        assert_eq!(dst.as_slice(), expected.as_slice());
+
+        let mut dst = Image::<u8, 3>::new(out, vec![0; 12])?;
+        pad_to_square(&src, &mut dst, PaddingMode::Replicate, [0, 0, 0])?;
+        let expected: Vec<u8> = vec![1, 2, 3, 1, 2, 3, 4, 5, 6, 4, 5, 6];
+        assert_eq!(dst.as_slice(), expected.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn test_pad_to_square_one_wide_all_non_constant_modes() -> Result<(), ImageError> {
+        let src = img(1, 3, vec![1, 2, 3])?;
+        for mode in [
+            PaddingMode::Replicate,
+            PaddingMode::Reflect,
+            PaddingMode::Reflect101,
+            PaddingMode::Wrap,
+        ] {
+            let mut dst = img(3, 3, vec![0; 9])?;
+            pad_to_square(&src, &mut dst, mode, [0])?;
+            let expected: Vec<u8> = vec![1, 1, 1, 2, 2, 2, 3, 3, 3];
+            assert_eq!(dst.as_slice(), expected.as_slice(), "mode {:?}", mode);
+        }
         Ok(())
     }
 }
