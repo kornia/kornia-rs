@@ -13,10 +13,11 @@ $ cargo test -p kornia-imgproc --doc threshold_triangle
 1 passed
 ```
 
-Bench: new `triangle` group in `bench_threshold` (`--features opencv_bench`), 640x480 and 1920x1080, one thread.
+Bench: new `triangle` group in `bench_threshold` (`--features opencv_bench`), 640x480 and 1920x1080, `RAYON_NUM_THREADS=1`, Jetson Orin.
 
 ```text
-<numbers from the Orin run, filled before this case is marked ready>
+triangle/kornia/640x480     time: [865.64 µs 869.69 µs 873.72 µs]
+triangle/kornia/1920x1080   time: [5.6797 ms 5.6857 ms 5.6918 ms]
 ```
 
 AI disclosure:
