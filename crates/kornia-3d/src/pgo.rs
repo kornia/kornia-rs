@@ -187,6 +187,7 @@ pub struct PgoParams {
 }
 
 impl Default for PgoParams {
+    /// Default: 30 trials, 1e-6 relative cost, 1e-10 relative gradient, 1e-3 damping.
     fn default() -> Self {
         Self {
             max_iterations: 30,
@@ -374,12 +375,16 @@ struct ActiveEdge {
     weight: f64,
 }
 
+/// One edge endpoint: a free block, or a fixed pose in the local frame.
 #[derive(Clone, Copy)]
 enum Endpoint {
+    /// The pose is optimized in the given block.
     Free(usize),
+    /// The pose is held at this local transform.
     Fixed(SE3F64),
 }
 
+/// A validated graph in the solver's local frame.
 struct Graph {
     edges: Vec<ActiveEdge>,
     /// Cost of self-loops and fixed–fixed edges; constant across the solve.
@@ -400,6 +405,8 @@ struct EdgeLinearization {
 }
 
 impl Graph {
+    /// Validate the poses and edges, resolve free blocks, and collect the
+    /// constant-edge cost.
     fn new(
         poses: &[Pose3d],
         edges: &[PgoEdge],
@@ -506,6 +513,7 @@ impl Graph {
         })
     }
 
+    /// The free-block states at the input poses, in local-frame order.
     fn initial_states(&self) -> Vec<SE3F64> {
         let mut states = vec![SE3F64::IDENTITY; self.num_blocks];
         for (pose, block) in self.pose_to_block.iter().enumerate() {
@@ -516,6 +524,7 @@ impl Graph {
         states
     }
 
+    /// The current state of an endpoint: a free block or its fixed constant.
     fn pose<'s>(&self, endpoint: &'s Endpoint, states: &'s [SE3F64]) -> &'s SE3F64 {
         match endpoint {
             Endpoint::Free(block) => &states[*block],
@@ -566,6 +575,7 @@ impl ActiveEdge {
         cost.is_finite().then_some(cost)
     }
 
+    /// Weighted residual and its analytic Jacobians at the two endpoints.
     fn linearize(&self, t_a: &SE3F64, t_b: &SE3F64) -> EdgeLinearization {
         let (rho, omega) = self.raw_residual(t_a, t_b);
         let residual = Vec6F64::new(rho.x, rho.y, rho.z, omega.x, omega.y, omega.z) * self.weight;
@@ -614,6 +624,7 @@ struct EdgeSlots {
 }
 
 impl NormalSystem {
+    /// Build the block sparsity, its symbolic Cholesky, and the per-edge slots.
     fn new(graph: &Graph) -> Result<Self, PgoError> {
         let mut slot_of: HashMap<(usize, usize), usize> = HashMap::new();
         let mut keys: Vec<(usize, usize)> = Vec::new();
@@ -691,6 +702,7 @@ impl NormalSystem {
         })
     }
 
+    /// Refill `H` and `g` from the current states; allocates nothing.
     fn assemble(&mut self, graph: &Graph, states: &[SE3F64]) {
         self.blocks.iter_mut().for_each(|block| block.fill(0.0));
         self.gradient.fill(0.0);
@@ -758,6 +770,7 @@ impl NormalSystem {
     }
 }
 
+/// Add a 6-vector to one block of the flat gradient.
 fn add_to(gradient: &mut [f64], block: usize, value: &Vec6F64) {
     for (gradient, value) in gradient[block * DOF..(block + 1) * DOF]
         .iter_mut()
@@ -767,6 +780,7 @@ fn add_to(gradient: &mut [f64], block: usize, value: &Vec6F64) {
     }
 }
 
+/// Euclidean norm of a flat slice.
 fn norm(values: &[f64]) -> f64 {
     values.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
@@ -796,6 +810,7 @@ fn reference_index(poses: &[Pose3d], edges: &[PgoEdge], fixed: &[usize]) -> usiz
         .unwrap_or(0)
 }
 
+/// Reject non-finite or out-of-range tolerances and damping.
 fn validate_params(params: &PgoParams) -> Result<(), PgoError> {
     for (name, value, positive) in [
         ("cost_tolerance", params.cost_tolerance, false),
@@ -810,6 +825,7 @@ fn validate_params(params: &PgoParams) -> Result<(), PgoError> {
     Ok(())
 }
 
+/// Whether every quaternion and translation component is finite.
 fn se3_is_finite(t: &SE3F64) -> bool {
     t.to_array().iter().all(|value| value.is_finite())
 }

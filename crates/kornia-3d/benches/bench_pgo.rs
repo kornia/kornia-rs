@@ -5,11 +5,13 @@ use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
 use std::f64::consts::FRAC_PI_2;
 use std::hint::black_box;
 
+/// A world→camera pose with yaw about z at `center`.
 fn pose_at(yaw: f64, center: Vec3F64) -> Pose3d {
     let rotation = SO3F64::exp(Vec3F64::new(0.0, 0.0, yaw)).matrix();
     Pose3d::new(rotation, -(rotation * center))
 }
 
+/// `T_b · T_a⁻¹` from the truth poses.
 fn measurement(poses: &[Pose3d], a: usize, b: usize) -> SE3F64 {
     poses[b].to_se3().expect("bench pose is finite")
         * poses[a].to_se3().expect("bench pose is finite").inverse()
@@ -56,6 +58,7 @@ fn graph(n: usize) -> (Vec<Pose3d>, Vec<PgoEdge>) {
     (initial, edges)
 }
 
+/// Run the helix graph at 100/300/1000 poses.
 fn bench(c: &mut Criterion) {
     let params = PgoParams::default();
     for n in [100, 300, 1000] {
