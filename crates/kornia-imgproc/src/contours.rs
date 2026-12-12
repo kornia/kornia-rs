@@ -19,6 +19,9 @@ use std::ops::Range;
 /// Minimum image area in pixels above which binarisation is parallelised via Rayon
 const PARALLEL_THRESHOLD: usize = 1920 * 1080;
 
+/// Border number reserved for the padded image frame.
+const FRAME_NBD: i32 = 1;
+
 /// Controls which contours are returned by find_contours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetrievalMode {
@@ -84,8 +87,9 @@ pub struct ContoursView<'a> {
     pub arena: &'a [[i32; 2]],
     /// One range per contour, slicing into `arena`.
     pub ranges: &'a [core::ops::Range<usize>],
-    /// Hierarchy entries parallel to `ranges` (filled only for `Ccomp`/`Tree`
-    /// retrieval modes; empty for `External`/`List`).
+    /// Raw links in border-number order for `CComp` and `Tree`, including
+    /// the image frame at index 0. Border numbers start at 1.
+    /// Empty for `External` and `List`.
     pub hierarchy: &'a [HierarchyEntry],
 }
 
@@ -233,9 +237,8 @@ impl FindContoursExecutor {
     /// The view borrows from `self.buffers`; calling `find_contours*` again
     /// invalidates it (Rust's borrow checker enforces this).
     ///
-    /// Note: `RetrievalMode` filtering (CCOMP/Tree-style hierarchy reshaping) is
-    /// not applied here — only `External` and `List` modes return their natural
-    /// arena layout. For `Ccomp`/`Tree` use `find_contours` (which post-processes).
+    /// Use [`Self::find_contours`] for zero-based contour links and the
+    /// two-level hierarchy of `CComp`.
     pub fn find_contours_view(
         &mut self,
         src: &Image<u8, 1>,
@@ -244,13 +247,21 @@ impl FindContoursExecutor {
     ) -> Result<ContoursView<'_>, ContoursError> {
         self.buffers.clear();
         self.execute_scan(src, mode, method)?;
+        let hierarchy = match mode {
+            RetrievalMode::External | RetrievalMode::List => &[][..],
+            RetrievalMode::CComp | RetrievalMode::Tree => {
+                Self::link_hierarchy(&mut self.buffers.hierarchy);
+                self.buffers.hierarchy.as_slice()
+            }
+        };
         Ok(ContoursView {
             arena: &self.buffers.arena,
             ranges: &self.buffers.ranges,
-            hierarchy: &self.buffers.hierarchy,
+            hierarchy,
         })
     }
 
+    /// Scan the image and copy each contour out of the reusable arena for an owned result.
     fn execute(
         &mut self,
         src: &Image<u8, 1>,
@@ -271,7 +282,7 @@ impl FindContoursExecutor {
 
         Ok(Self::filter_by_mode(
             raw_contours,
-            &self.buffers.hierarchy,
+            &mut self.buffers.hierarchy,
             &self.buffers.border_types,
             mode,
         ))
@@ -330,16 +341,17 @@ impl FindContoursExecutor {
         let o8: [isize; 8] = [-1, -pw - 1, -pw, -pw + 1, 1, pw + 1, pw, pw - 1];
         let toff = TracerOffsets { o8 };
 
-        let mut nbd: i16 = 1;
+        let mut nbd = FRAME_NBD as i16;
         self.buffers.hierarchy.push([-1, -1, -1, -1]);
-        self.buffers.border_types.push(BorderType::Outer);
+        // The padded frame is the hole that contains all top-level borders.
+        self.buffers.border_types.push(BorderType::Hole);
 
         let img_ptr = img_slice.as_mut_ptr();
 
         for r in 1..=height {
             // `lnbd` carries the unsigned NBD of the most-recently-crossed
             // border (for parent lookup).
-            let mut lnbd: i16 = 1;
+            let mut lnbd = FRAME_NBD as i16;
             // Cached EXTERNAL-skip predicate: are we currently inside an
             // outer's marked region. Updated only when the scan crosses a
             // marker (top of loop) or a trace finishes — so the per-event
@@ -457,9 +469,7 @@ impl FindContoursExecutor {
                     } else {
                         Self::trace_border::<false>(img_ptr, ts, &toff, &mut self.buffers.arena)
                     };
-                    let hier_entry =
-                        Self::update_hierarchy(&mut self.buffers.hierarchy, nbd as usize, parent);
-                    self.buffers.hierarchy.push(hier_entry);
+                    self.buffers.hierarchy.push([-1, -1, -1, parent]);
                     self.buffers.border_types.push(border_type);
                     self.buffers.ranges.push(range);
                     lnbd = nbd;
@@ -528,7 +538,8 @@ impl FindContoursExecutor {
         Ok(())
     }
 
-    // Determine parent of a newly detected border per Suzuki-Abe rules
+    /// Find the parent of a new border using the last border crossed on this row.
+    /// Borders of the same type share a parent. Otherwise, the last border is the parent.
     #[inline(always)]
     fn determine_parent(
         lnbd: i32,
@@ -545,16 +556,10 @@ impl FindContoursExecutor {
         if lnbd_idx >= hierarchy.len() {
             return -1;
         }
-        let lnbd_is_hole = matches!(border_types[lnbd_idx], BorderType::Hole);
-        match border_type {
-            BorderType::Outer => hierarchy[lnbd_idx][3],
-            BorderType::Hole => {
-                if lnbd_is_hole {
-                    hierarchy[lnbd_idx][3]
-                } else {
-                    lnbd
-                }
-            }
+        if border_type == border_types[lnbd_idx] {
+            hierarchy[lnbd_idx][3]
+        } else {
+            lnbd
         }
     }
 
@@ -708,45 +713,31 @@ impl FindContoursExecutor {
         arena_start..arena.len()
     }
 
-    // Update hierarchy tree to insert new border with given parent
-    #[inline(always)]
-    fn update_hierarchy(
-        hierarchy: &mut [HierarchyEntry],
-        nbd: usize,
-        parent: i32,
-    ) -> HierarchyEntry {
-        let mut entry = [-1i32, -1, -1, parent];
-        if parent >= 0 {
-            let pidx = (parent - 1) as usize;
-            debug_assert!(
-                pidx < hierarchy.len(),
-                "parent={parent} yields out-of-bounds pidx; hierarchy has {} entries",
-                hierarchy.len()
-            );
-            if pidx < hierarchy.len() {
-                if hierarchy[pidx][2] == -1 {
-                    hierarchy[pidx][2] = nbd as i32;
-                } else {
-                    let mut sib = hierarchy[pidx][2] as usize;
-                    // Walk to the last sibling. Termination is guaranteed because
-                    // nbd is strictly monotonically increasing: every next pointer
-                    // (hierarchy[x][0]) points to a border traced *after* x, so it
-                    // always has a strictly larger index. Cycles are impossible.
-                    while hierarchy[sib - 1][0] != -1 {
-                        sib = hierarchy[sib - 1][0] as usize;
-                    }
-                    hierarchy[sib - 1][0] = nbd as i32;
-                    entry[1] = sib as i32;
-                }
+    /// Build first-child and sibling links in discovery order from the assigned parents.
+    fn link_hierarchy(hierarchy: &mut [HierarchyEntry]) {
+        // Prepend children in reverse scan order to keep siblings in discovery
+        // order without walking the sibling chain for every border.
+        for index in (1..hierarchy.len()).rev() {
+            let parent = hierarchy[index][3];
+            if parent < FRAME_NBD {
+                continue;
+            }
+            let parent_index = (parent - 1) as usize;
+            let next = hierarchy[parent_index][2];
+            let nbd = (index + 1) as i32;
+            hierarchy[parent_index][2] = nbd;
+            hierarchy[index][0] = next;
+            if next >= FRAME_NBD {
+                hierarchy[(next - 1) as usize][1] = nbd;
             }
         }
-        entry
     }
 
-    // Filter hierarchy and contours according to the requested retrieval mode
+    /// Select contours for the retrieval mode and convert hierarchy links from
+    /// border numbers to zero-based indices into the returned contours.
     fn filter_by_mode(
         contours: Vec<Contour>,
-        hierarchy: &[HierarchyEntry],
+        hierarchy: &mut [HierarchyEntry],
         border_types: &[BorderType],
         mode: RetrievalMode,
     ) -> ContoursResult {
@@ -758,7 +749,9 @@ impl FindContoursExecutor {
                     .iter()
                     .enumerate()
                     .skip(1)
-                    .filter(|(i, h)| matches!(border_types[*i], BorderType::Outer) && h[3] <= 0)
+                    .filter(|(i, h)| {
+                        matches!(border_types[*i], BorderType::Outer) && h[3] <= FRAME_NBD
+                    })
                     .map(|(i, _)| i - 1)
                     .collect();
 
@@ -780,63 +773,24 @@ impl FindContoursExecutor {
                     hierarchy: fh,
                 }
             }
-            RetrievalMode::CComp => {
-                let mut fh: Vec<HierarchyEntry> = hierarchy[1..].to_vec();
-
-                // per-row parent=1 resolution
-                for i in 0..fh.len() {
-                    if fh[i][3] == 1 && matches!(border_types[i + 1], BorderType::Hole) {
-                        fh[i][3] = (0..i)
-                            .rev()
-                            .find(|&j| matches!(border_types[j + 1], BorderType::Outer))
-                            .map(|j| (j + 2) as i32)
-                            .unwrap_or(-1);
+            RetrievalMode::CComp | RetrievalMode::Tree => {
+                if mode == RetrievalMode::CComp {
+                    // Every outer border is top-level in CComp. Each hole
+                    // keeps its direct outer parent.
+                    for (entry, border_type) in hierarchy.iter_mut().zip(border_types).skip(1) {
+                        if *border_type == BorderType::Outer {
+                            entry[3] = FRAME_NBD;
+                        }
                     }
                 }
-                // re-root outer contours inside holes to top level
-                for i in 0..fh.len() {
-                    let parent = fh[i][3];
-                    let is_outer_inside_hole = parent > 0
-                        && matches!(border_types[i + 1], BorderType::Outer)
-                        && matches!(border_types[(parent - 1) as usize], BorderType::Hole);
-                    if is_outer_inside_hole {
-                        fh[i][3] = -1;
-                    }
-                }
-                // remap from nbd labels (>=1) to contour indices (>=0)
-                for entry in fh.iter_mut() {
-                    for field in entry.iter_mut() {
-                        *field = if *field >= 2 { *field - 2 } else { -1 };
-                    }
-                }
+                Self::link_hierarchy(hierarchy);
+                let hierarchy = hierarchy[1..]
+                    .iter()
+                    .map(|entry| entry.map(|nbd| if nbd > FRAME_NBD { nbd - 2 } else { -1 }))
+                    .collect();
                 ContoursResult {
                     contours,
-                    hierarchy: fh,
-                }
-            }
-            RetrievalMode::Tree => {
-                let mut fh: Vec<HierarchyEntry> = hierarchy[1..].to_vec();
-
-                // per-row parent=1 resolution
-                for i in 0..fh.len() {
-                    if fh[i][3] == 1 && matches!(border_types[i + 1], BorderType::Hole) {
-                        fh[i][3] = (0..i)
-                            .rev()
-                            .find(|&j| matches!(border_types[j + 1], BorderType::Outer))
-                            .map(|j| (j + 2) as i32)
-                            .unwrap_or(-1);
-                    }
-                }
-
-                // remap from nbd labels (>=1) to contour indices (>=0)
-                for entry in fh.iter_mut() {
-                    for field in entry.iter_mut() {
-                        *field = if *field >= 2 { *field - 2 } else { -1 };
-                    }
-                }
-                ContoursResult {
-                    contours,
-                    hierarchy: fh,
+                    hierarchy,
                 }
             }
         }
@@ -1094,34 +1048,67 @@ mod tests {
     /// Outer ring + hole + inner square: verifies all four retrieval modes simultaneously
     #[test]
     fn test_all_retrieval_modes_nested_image() -> Result<(), Box<dyn std::error::Error>> {
-        let img = make_img(
-            8,
-            8,
-            vec![
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1,
-                1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0,
-                0, 0, 0, 0, 0, 0, 0, 0,
-            ],
-        )?;
-        let ext = find_contours(
-            &img,
-            RetrievalMode::External,
-            ContourApproximationMode::Simple,
-        )?;
-        let list = find_contours(&img, RetrievalMode::List, ContourApproximationMode::Simple)?;
-        let ccomp = find_contours(&img, RetrievalMode::CComp, ContourApproximationMode::Simple)?;
-        let tree = find_contours(&img, RetrievalMode::Tree, ContourApproximationMode::Simple)?;
+        let width = 11;
+        let mut data = vec![0; width * width];
+        for row in 2..=8 {
+            data[row * width + 2..row * width + 9].fill(1);
+        }
+        for row in 4..=6 {
+            data[row * width + 4..row * width + 7].fill(0);
+        }
+        data[5 * width + 5] = 1;
+        let img = make_img(width, width, data)?;
+        let method = ContourApproximationMode::None;
+        let ext = find_contours(&img, RetrievalMode::External, method)?;
+        let list = find_contours(&img, RetrievalMode::List, method)?;
+        let ccomp = find_contours(&img, RetrievalMode::CComp, method)?;
+        let tree = find_contours(&img, RetrievalMode::Tree, method)?;
 
-        assert_eq!(ext.contours.len(), 1, "External: outermost only");
-        assert_eq!(list.contours.len(), 3, "List: all 3");
-        assert_eq!(ccomp.contours.len(), 3, "CComp: all 3");
-        assert_eq!(tree.contours.len(), 3, "Tree: all 3");
+        // Match the OpenCV hierarchy after mapping its contours to Kornia's
+        // raster discovery order: outer ring, hole, foreground island.
+        let contour_lengths: Vec<_> = tree.contours.iter().map(Vec::len).collect();
+        assert_eq!(contour_lengths, [24, 12, 1]);
+        assert_eq!(tree.contours[2], [[5, 5]]);
+        assert_eq!(ext.contours, tree.contours[..1]);
+        assert_eq!(ext.hierarchy, [[-1; 4]]);
+        assert_eq!(list.contours, tree.contours);
+        assert_eq!(list.hierarchy, [[-1; 4]; 3]);
+        assert_eq!(ccomp.contours, tree.contours);
+        assert_eq!(
+            tree.hierarchy,
+            [[-1, -1, 1, -1], [-1, -1, 2, 0], [-1, -1, -1, 1]]
+        );
+        assert_eq!(
+            ccomp.hierarchy,
+            [[2, -1, 1, -1], [-1, -1, -1, 0], [-1, 0, -1, -1]]
+        );
+        Ok(())
+    }
 
-        assert!(list.hierarchy.iter().all(|h| *h == [-1, -1, -1, -1]));
+    #[test]
+    fn test_top_level_contours_are_siblings() -> Result<(), Box<dyn std::error::Error>> {
+        let img = make_img(10, 1, vec![0, 1, 1, 0, 1, 1, 0, 1, 1, 0])?;
+        for mode in [RetrievalMode::Tree, RetrievalMode::CComp] {
+            let result = find_contours(&img, mode, ContourApproximationMode::None)?;
+            assert_eq!(
+                result.hierarchy,
+                [[1, -1, -1, -1], [2, 0, -1, -1], [-1, 1, -1, -1]],
+                "{mode:?}"
+            );
+        }
+        Ok(())
+    }
 
-        assert_eq!(ccomp.hierarchy.len(), 3);
-        assert_eq!(tree.hierarchy.len(), 3);
-        assert!(ccomp.hierarchy.iter().any(|h| h[3] >= 0));
+    #[test]
+    fn test_contour_view_omits_hierarchy_for_flat_modes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let img = make_img(5, 1, vec![0, 1, 0, 1, 0])?;
+        let mut executor = FindContoursExecutor::new();
+        for mode in [RetrievalMode::External, RetrievalMode::List] {
+            let view = executor.find_contours_view(&img, mode, ContourApproximationMode::None)?;
+            assert_eq!(view.len(), 2, "{mode:?}");
+            assert!(view.hierarchy.is_empty(), "{mode:?}");
+        }
         Ok(())
     }
 
