@@ -248,6 +248,7 @@ filters, features, SIMD, CUDA, tensor ops):
 5. If the change alters what a bench measures (signature, input size, dtype),
    the bench is updated in the same PR, not left measuring the old path.
 6. A regression beyond noise needs an explicit reason in the PR, or it blocks.
+
 ## 3b. Reference-library benches
 
 Applies to any added or changed algorithm with a known outside
@@ -263,9 +264,11 @@ scikit-image, Ceres, the C AprilTag library…).
   within a stated tolerance, or differ only by the departure the rustdoc
   documents (section 4).
 - Where arms live: a Rust bench behind `opencv_bench`, or a Python runner
-  next to the existing ones (`crates/kornia-imgproc/benchmarks.md`,
-  `benches/bench_ecosystem_sweep.py` for OpenCV CPU/CUDA and VPI). Python
-  call overhead dominates small inputs, so report sizes where it does not.
+  next to the existing ones in `crates/kornia-imgproc/examples/`
+  (`bench_opencv_*.py`, `bench_vpi.py`) and `crates/kornia-imgproc/benches/`
+  (`bench_ecosystem_sweep.py` for OpenCV CPU/CUDA and VPI); results go in
+  `crates/kornia-imgproc/benchmarks.md`. Python call overhead dominates
+  small inputs, so report sizes where it does not.
 - A comparison this machine cannot run (VPI needs a Jetson) follows Who
   runs what: named in the Self-review and on the issue.
 
