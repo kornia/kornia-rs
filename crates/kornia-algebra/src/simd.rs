@@ -31,8 +31,8 @@
 //! assert_eq!(w.element_sum(), 2.0);
 //! ```
 
+use core::ops::{Add, AddAssign, BitAnd, BitOr, Div, Mul, MulAssign, Neg, Not, Sub, SubAssign};
 use glam::{BVec4A, Vec4};
-use std::ops::{Add, AddAssign, BitAnd, BitOr, Div, Mul, MulAssign, Neg, Not, Sub, SubAssign};
 
 /// Four `f32` lanes. Lane `i` is element `i` of the array or slice it was loaded from.
 #[derive(Debug, Clone, Copy, Default)]
@@ -134,7 +134,7 @@ impl F32x4 {
         // per-lane form: LLVM folds it to one `minps` on x86, whereas glam's and/andnot/or
         // `select` stays four instructions
         let (a, b) = (self.to_array(), rhs.to_array());
-        Self::from_array(std::array::from_fn(
+        Self::from_array(core::array::from_fn(
             |i| if a[i] < b[i] { a[i] } else { b[i] },
         ))
     }
@@ -144,7 +144,7 @@ impl F32x4 {
     #[inline]
     pub fn max(self, rhs: Self) -> Self {
         let (a, b) = (self.to_array(), rhs.to_array());
-        Self::from_array(std::array::from_fn(
+        Self::from_array(core::array::from_fn(
             |i| if a[i] > b[i] { a[i] } else { b[i] },
         ))
     }
@@ -323,7 +323,7 @@ use x8_halves as x8;
 #[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
 mod x8_halves {
     use super::{F32x4, Mask32x4};
-    use std::ops::{Add, Div, Mul, Neg, Sub};
+    use core::ops::{Add, Div, Mul, Neg, Sub};
 
     pub(super) type F = [F32x4; 2];
     pub(super) type M = [Mask32x4; 2];
@@ -435,7 +435,7 @@ mod x8_halves {
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod x8_avx2 {
     use super::F32x4;
-    use std::arch::x86_64::*;
+    use core::arch::x86_64::*;
 
     pub(super) type F = __m256;
     /// Each lane is all ones (set) or all zeros, as `_mm256_cmp_ps` writes it.
@@ -447,13 +447,13 @@ mod x8_avx2 {
     pub(super) const fn from_array(s: [f32; 8]) -> F {
         // SAFETY: `[f32; 8]` and `__m256` are both 32 bytes of plain data, every bit pattern is
         // valid for both, and lane `i` of the register is element `i` of the array.
-        unsafe { std::mem::transmute::<[f32; 8], __m256>(s) }
+        unsafe { core::mem::transmute::<[f32; 8], __m256>(s) }
     }
 
     #[inline(always)]
     pub(super) const fn to_array(v: F) -> [f32; 8] {
         // SAFETY: as in `from_array`, in the other direction.
-        unsafe { std::mem::transmute::<__m256, [f32; 8]>(v) }
+        unsafe { core::mem::transmute::<__m256, [f32; 8]>(v) }
     }
 
     #[inline(always)]
@@ -466,7 +466,7 @@ mod x8_avx2 {
         }
         // SAFETY: `[u32; 8]` and `__m256` are both 32 bytes of plain data with no invalid bit
         // patterns; lane `i` gets `bits[i]`.
-        unsafe { std::mem::transmute::<[u32; 8], __m256>(bits) }
+        unsafe { core::mem::transmute::<[u32; 8], __m256>(bits) }
     }
 
     macro_rules! binop {
@@ -733,8 +733,8 @@ impl Default for F32x8 {
 }
 
 // by lanes, so the output does not depend on the backend
-impl std::fmt::Debug for F32x8 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for F32x8 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("F32x8").field(&self.to_array()).finish()
     }
 }
@@ -788,10 +788,10 @@ impl PartialEq for Mask32x8 {
 
 impl Eq for Mask32x8 {}
 
-impl std::fmt::Debug for Mask32x8 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Mask32x8 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let bits = self.bitmask();
-        let lanes: [bool; 8] = std::array::from_fn(|i| bits >> i & 1 != 0);
+        let lanes: [bool; 8] = core::array::from_fn(|i| bits >> i & 1 != 0);
         f.debug_tuple("Mask32x8").field(&lanes).finish()
     }
 }

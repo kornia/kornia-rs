@@ -109,7 +109,7 @@ kornia-cpp/         ← C++ bindings
 | `ci` | All CI-compatible features | Excludes `cuda` |
 | `serde`, `bincode`, `arrow` | Serialization formats | — |
 | `rayon` | Data-parallel kernels in kornia-tensor, -image, -imgproc, -3d (and faer's) | On by default; without it the same code runs serially. Workspace members request it explicitly |
-| `std` | Standard library in kornia-tensor and kornia-image | On by default; without it both build with `core` + `alloc` (CI: `thumbv7em-none-eabihf`, `aarch64-unknown-none`) |
+| `std` | Standard library in kornia-tensor, kornia-image, and kornia-algebra | On by default; without it kornia-tensor and kornia-image build with `core` + `alloc` (CI: `thumbv7em-none-eabihf`, `aarch64-unknown-none`), and kornia-algebra builds with `core` + `libm` (no `alloc` required; `rand` is also default-on and implies `std`) |
 
 ### Key Patterns
 

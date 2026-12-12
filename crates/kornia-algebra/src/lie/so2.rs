@@ -2,8 +2,14 @@ use crate::{
     param::{Param, ParamError},
     Mat2F32, Mat3AF32, Vec2F32,
 };
+#[cfg(feature = "rand")]
+use core::f32::consts::TAU;
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
+#[cfg(feature = "rand")]
 use rand::RngExt;
-use std::f32::consts::TAU; // <-- Added this import
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SO2F32 {
@@ -42,6 +48,7 @@ impl SO2F32 {
         }
     }
 
+    #[cfg(feature = "rand")]
     pub fn from_random() -> Self {
         let mut rng = rand::rng();
         let theta: f32 = rng.random_range(0.0..TAU); // Sample a uniform angle
@@ -115,7 +122,7 @@ impl SO2F32 {
     }
 }
 
-impl std::ops::Mul<Vec2F32> for SO2F32 {
+impl core::ops::Mul<Vec2F32> for SO2F32 {
     type Output = Vec2F32;
 
     fn mul(self, rhs: Vec2F32) -> Self::Output {
@@ -126,7 +133,7 @@ impl std::ops::Mul<Vec2F32> for SO2F32 {
     }
 }
 
-impl std::ops::Mul<SO2F32> for SO2F32 {
+impl core::ops::Mul<SO2F32> for SO2F32 {
     type Output = SO2F32;
 
     fn mul(self, other: SO2F32) -> Self::Output {
@@ -169,7 +176,7 @@ impl Param for SO2F32 {
     }
 }
 
-impl std::ops::MulAssign<SO2F32> for SO2F32 {
+impl core::ops::MulAssign<SO2F32> for SO2F32 {
     #[inline]
     fn mul_assign(&mut self, rhs: SO2F32) {
         *self = *self * rhs;
@@ -216,6 +223,7 @@ mod tests {
 
     const EPSILON: f32 = 1e-6;
 
+    #[cfg(feature = "rand")]
     fn make_random_so2() -> SO2F32 {
         SO2F32::from_random()
     }
@@ -252,6 +260,7 @@ mod tests {
         assert_relative_eq!(so2.z.y, 0.8);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_rplus_rminus_roundtrip() {
         let x = make_random_so2();
@@ -261,6 +270,7 @@ mod tests {
         assert_relative_eq!(diff, dtheta, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_lplus_lminus_consistency() {
         let x = make_random_so2();
@@ -300,19 +310,25 @@ mod tests {
         assert_relative_eq!(inv.z.y, expected.y);
 
         // Test inverse property: so2 * so2.inverse() = identity
-        let so2 = make_random_so2();
-        let inv = so2.inverse();
-        let result = so2 * inv;
-        assert_relative_eq!(result.z.x, SO2F32::IDENTITY.z.x, epsilon = EPSILON);
-        assert_relative_eq!(result.z.y, SO2F32::IDENTITY.z.y, epsilon = EPSILON);
+        #[cfg(feature = "rand")]
+        {
+            let so2 = make_random_so2();
+            let inv = so2.inverse();
+            let result = so2 * inv;
+            assert_relative_eq!(result.z.x, SO2F32::IDENTITY.z.x, epsilon = EPSILON);
+            assert_relative_eq!(result.z.y, SO2F32::IDENTITY.z.y, epsilon = EPSILON);
+        }
     }
 
     #[test]
     fn test_adjoint() {
         let so2_id = SO2F32::IDENTITY;
         assert_relative_eq!(so2_id.adjoint(), 1.0f32);
-        let so2_rand = SO2F32::from_random();
-        assert_relative_eq!(so2_rand.adjoint(), 1.0f32);
+        #[cfg(feature = "rand")]
+        {
+            let so2_rand = SO2F32::from_random();
+            assert_relative_eq!(so2_rand.adjoint(), 1.0f32);
+        }
     }
 
     #[test]
@@ -473,6 +489,7 @@ mod tests {
         assert_relative_eq!(result1.y, result2.y, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_from_matrix_matrix_roundtrip() {
         let so2 = make_random_so2();
@@ -495,6 +512,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_composition_associativity() {
         let s1 = make_random_so2();
@@ -509,6 +527,7 @@ mod tests {
         assert_relative_eq!(left_assoc.z.y, right_assoc.z.y, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_from_random() {
         let so2 = SO2F32::from_random();
@@ -584,8 +603,11 @@ mod tests {
         assert_relative_eq!(result.z.y, 0.0, epsilon = EPSILON);
 
         // Test random generation
-        let random_so2 = SO2F32::from_random();
-        let norm = random_so2.z.length();
-        assert_relative_eq!(norm, 1.0, epsilon = EPSILON);
+        #[cfg(feature = "rand")]
+        {
+            let random_so2 = SO2F32::from_random();
+            let norm = random_so2.z.length();
+            assert_relative_eq!(norm, 1.0, epsilon = EPSILON);
+        }
     }
 }

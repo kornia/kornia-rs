@@ -4,6 +4,11 @@ use crate::{
     param::{Param, ParamError},
     Mat2F32, Mat3AF32, Vec2F32, Vec3AF32,
 };
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
+#[cfg(feature = "rand")]
 use rand::RngExt;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,6 +60,7 @@ impl SE2F32 {
         }
     }
 
+    #[cfg(feature = "rand")]
     pub fn from_random() -> Self {
         let mut rng = rand::rng();
 
@@ -386,7 +392,7 @@ impl SE2F32 {
     }
 }
 
-impl std::ops::Mul<SE2F32> for SE2F32 {
+impl core::ops::Mul<SE2F32> for SE2F32 {
     type Output = SE2F32;
 
     fn mul(self, other: SE2F32) -> SE2F32 {
@@ -429,14 +435,14 @@ impl Param for SE2F32 {
     }
 }
 
-impl std::ops::MulAssign<SE2F32> for SE2F32 {
+impl core::ops::MulAssign<SE2F32> for SE2F32 {
     #[inline]
     fn mul_assign(&mut self, rhs: SE2F32) {
         *self = *self * rhs;
     }
 }
 
-impl std::ops::Mul<Vec2F32> for SE2F32 {
+impl core::ops::Mul<Vec2F32> for SE2F32 {
     type Output = Vec2F32;
 
     fn mul(self, rhs: Vec2F32) -> Self::Output {
@@ -485,15 +491,18 @@ mod tests {
 
     const EPSILON: f32 = 1e-6;
 
+    #[cfg(feature = "rand")]
     fn make_random_se2() -> SE2F32 {
         SE2F32::from_random()
     }
 
+    #[cfg(feature = "rand")]
     fn make_random_vec2() -> Vec2F32 {
         let mut rng = rand::rng();
         Vec2F32::new(rng.random(), rng.random())
     }
 
+    #[cfg(feature = "rand")]
     fn make_random_vec3() -> (Vec2F32, f32) {
         let mut rng = rand::rng();
         (Vec2F32::new(rng.random(), rng.random()), rng.random())
@@ -545,6 +554,7 @@ mod tests {
         assert_relative_eq!(se2_original.t.y, se2_reconstructed.t.y, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_se2_rplus_rminus_roundtrip() {
         let x = make_random_se2();
@@ -556,6 +566,7 @@ mod tests {
         assert_relative_eq!(diff.z, tau.z, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_se2_lplus_lminus_consistency() {
         let x = make_random_se2();
@@ -625,6 +636,7 @@ mod tests {
         assert_relative_eq!(inv_inv.t.y, se2.t.y, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_mul_se2() {
         // Test identity multiplication
@@ -664,6 +676,7 @@ mod tests {
         assert_relative_eq!(composed.t.y, expected_t.y, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_mul_assign() {
         let mut s = SE2F32::IDENTITY;
@@ -685,6 +698,7 @@ mod tests {
         assert_relative_eq!(s3.t.y, expected.t.y, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_mul_vec2() {
         // Test identity transformation
@@ -774,6 +788,7 @@ mod tests {
     #[test]
     fn test_exp_log_roundtrip() {
         // Test multiple random values
+        #[cfg(feature = "rand")]
         for _ in 0..10 {
             let se2 = make_random_se2();
 
@@ -857,6 +872,7 @@ mod tests {
         assert_relative_eq!(vee_t.z, theta, epsilon = 1e-5);
 
         // Test with multiple random values
+        #[cfg(feature = "rand")]
         for _ in 0..10 {
             let (rand_upsilon, rand_theta) = make_random_vec3();
             let hat = SE2F32::hat(Vec3AF32::new(rand_upsilon.x, rand_upsilon.y, rand_theta));
@@ -868,6 +884,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_from_random() {
         let se2 = SE2F32::from_random();
@@ -885,6 +902,7 @@ mod tests {
         assert_relative_eq!(result.t.y, SE2F32::IDENTITY.t.y, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_adjoint() {
         // Test adjoint properties
@@ -905,6 +923,7 @@ mod tests {
         assert_relative_eq!(adj.z_axis.y, -x.t.x, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_matrix_vector_consistency() {
         let se2 = make_random_se2();
@@ -921,6 +940,7 @@ mod tests {
         assert_relative_eq!(result1.y, result2.y, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_composition_associativity() {
         let s1 = make_random_se2();
@@ -937,6 +957,7 @@ mod tests {
         assert_relative_eq!(left_assoc.t.y, right_assoc.t.y, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_from_matrix_matrix_roundtrip() {
         let se2 = make_random_se2();
@@ -976,6 +997,7 @@ mod tests {
         assert_relative_eq!(transformed_combined.y, 2.0, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_identity_properties() {
         let se2 = make_random_se2();

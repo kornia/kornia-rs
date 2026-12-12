@@ -127,7 +127,7 @@ macro_rules! define_quat_type {
             }
         }
 
-        impl std::ops::Deref for $name {
+        impl core::ops::Deref for $name {
             type Target = $glam_type;
 
             #[inline]
@@ -136,7 +136,7 @@ macro_rules! define_quat_type {
             }
         }
 
-        impl std::ops::DerefMut for $name {
+        impl core::ops::DerefMut for $name {
             #[inline]
             fn deref_mut(&mut self) -> &mut Self::Target {
                 &mut self.0
@@ -200,7 +200,7 @@ macro_rules! define_quat_type {
         }
 
         // Quaternion-quaternion multiplication.
-        impl std::ops::Mul<$name> for $name {
+        impl core::ops::Mul<$name> for $name {
             type Output = $name;
 
             #[inline]
@@ -209,7 +209,7 @@ macro_rules! define_quat_type {
             }
         }
 
-        impl std::ops::MulAssign<$name> for $name {
+        impl core::ops::MulAssign<$name> for $name {
             #[inline]
             fn mul_assign(&mut self, rhs: $name) {
                 self.0 *= rhs.0;

@@ -10,6 +10,10 @@
 //! Reference: Sophus library (https://github.com/strasdat/Sophus)
 
 use crate::{Mat3AF32, Mat4F32, QuatF32, Vec3AF32};
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 
 /// Small angle threshold for Taylor series approximations.
 /// Must be large enough that f32 catastrophic cancellation is avoided in the
@@ -346,7 +350,7 @@ impl Sim3F32 {
     }
 }
 
-impl std::ops::Mul<Sim3F32> for Sim3F32 {
+impl core::ops::Mul<Sim3F32> for Sim3F32 {
     type Output = Sim3F32;
 
     fn mul(self, rhs: Sim3F32) -> Self::Output {
@@ -356,7 +360,7 @@ impl std::ops::Mul<Sim3F32> for Sim3F32 {
     }
 }
 
-impl std::ops::Mul<Vec3AF32> for Sim3F32 {
+impl core::ops::Mul<Vec3AF32> for Sim3F32 {
     type Output = Vec3AF32;
 
     fn mul(self, rhs: Vec3AF32) -> Self::Output {
