@@ -104,6 +104,21 @@ fn constant_velocity_endpoints() {
 }
 
 #[test]
+fn constant_velocity_handles_reciprocal_overflow() {
+    let delta = SE3F64::exp(v([2.0, 0.0, 0.0]), v([0.0; 3]));
+    let point = v([0.0; 3]);
+    let duration = 1e-320;
+    let pose_at = constant_velocity(delta, 0.0, duration);
+
+    assert_eq!((pose_at(0.0) * point).to_array(), [0.0; 3]);
+    assert_eq!(
+        (pose_at(duration / 2.0) * point).to_array(),
+        [1.0, 0.0, 0.0]
+    );
+    assert_eq!((pose_at(duration) * point).to_array(), [2.0, 0.0, 0.0]);
+}
+
+#[test]
 fn constant_velocity_invalid_span_is_identity() {
     let delta = SE3F64::exp(v([0.4, 0.1, -0.2]), v([0.1, 0.2, -0.3]));
     let identity = SE3F64::IDENTITY.matrix().to_cols_array();
