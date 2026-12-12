@@ -261,6 +261,7 @@ impl FindContoursExecutor {
         })
     }
 
+    /// Scan the image and copy each contour out of the reusable arena for an owned result.
     fn execute(
         &mut self,
         src: &Image<u8, 1>,
@@ -537,7 +538,8 @@ impl FindContoursExecutor {
         Ok(())
     }
 
-    // Determine parent of a newly detected border per Suzuki-Abe rules
+    /// Find the parent of a new border using the last border crossed on this row.
+    /// Borders of the same type share a parent. Otherwise, the last border is the parent.
     #[inline(always)]
     fn determine_parent(
         lnbd: i32,
@@ -711,6 +713,7 @@ impl FindContoursExecutor {
         arena_start..arena.len()
     }
 
+    /// Build first-child and sibling links in discovery order from the assigned parents.
     fn link_hierarchy(hierarchy: &mut [HierarchyEntry]) {
         // Prepend children in reverse scan order to keep siblings in discovery
         // order without walking the sibling chain for every border.
@@ -730,7 +733,8 @@ impl FindContoursExecutor {
         }
     }
 
-    // Filter hierarchy and contours according to the requested retrieval mode
+    /// Select contours for the retrieval mode and convert hierarchy links from
+    /// border numbers to zero-based indices into the returned contours.
     fn filter_by_mode(
         contours: Vec<Contour>,
         hierarchy: &mut [HierarchyEntry],
