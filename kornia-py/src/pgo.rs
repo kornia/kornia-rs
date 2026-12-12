@@ -105,7 +105,13 @@ pub fn pose_graph_optimize_py<'py>(
         let off = i * 15;
         let raw_a = e_data[off];
         let raw_b = e_data[off + 1];
-        if !raw_a.is_finite() || !raw_b.is_finite() || raw_a < 0.0 || raw_b < 0.0 {
+        if !raw_a.is_finite()
+            || !raw_b.is_finite()
+            || raw_a < 0.0
+            || raw_b < 0.0
+            || raw_a.fract() != 0.0
+            || raw_b.fract() != 0.0
+        {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "edge {i} has an invalid pose index (a={raw_a}, b={raw_b})"
             )));

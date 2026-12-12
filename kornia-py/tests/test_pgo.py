@@ -19,7 +19,7 @@ def test_pose_graph_optimize_rejects_invalid_edge_indices():
     r = np.stack([np.eye(3)] * 2)
     t = np.zeros((2, 3))
     base = np.concatenate([[0.0, 1.0], np.eye(3).ravel(), np.zeros(3), [1.0]])
-    for a, b in [(-1.0, 1.0), (0.0, -1.0), (np.nan, 1.0)]:
+    for a, b in [(-1.0, 1.0), (0.0, -1.0), (np.nan, 1.0), (0.5, 1.0), (0.0, 0.5)]:
         edge = base.copy()
         edge[0] = a
         edge[1] = b

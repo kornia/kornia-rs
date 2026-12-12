@@ -569,7 +569,7 @@ impl Graph {
         let mut active = Vec::with_capacity(edges.len());
         let mut constant_cost = 0.0;
         let mut variable_floor = 0.0;
-        for (index, edge) in edges.iter().enumerate() {
+        for edge in edges {
             if edge.pose_a >= num_poses || edge.pose_b >= num_poses || edge.weight == 0.0 {
                 continue;
             }
@@ -588,7 +588,7 @@ impl Graph {
             if constant {
                 constant_cost += resolved
                     .cost(&world_se3[edge.pose_a], &world_se3[edge.pose_b])
-                    .ok_or(PgoError::NonFiniteEdge { edge: index })?;
+                    .ok_or(PgoError::NonFiniteCost)?;
             } else {
                 let magnitude = local_se3[edge.pose_a].t.length()
                     + local_se3[edge.pose_b].t.length()
@@ -1601,6 +1601,30 @@ mod tests {
             PgoEdge {
                 pose_a: 1,
                 pose_b: 1,
+                t_ab_meas: huge,
+                weight: 1.0,
+            },
+        ];
+        assert!(matches!(
+            pose_graph_optimize(&poses, &edges, &[0], &PgoParams::default()),
+            Err(PgoError::NonFiniteCost)
+        ));
+    }
+
+    #[test]
+    fn constant_edge_cost_overflow_is_rejected() {
+        let huge = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(1e200, 0.0, 0.0));
+        let poses = [Pose3d::IDENTITY, Pose3d::IDENTITY];
+        let edges = [
+            PgoEdge {
+                pose_a: 0,
+                pose_b: 1,
+                t_ab_meas: SE3F64::IDENTITY,
+                weight: 1.0,
+            },
+            PgoEdge {
+                pose_a: 0,
+                pose_b: 0,
                 t_ab_meas: huge,
                 weight: 1.0,
             },
