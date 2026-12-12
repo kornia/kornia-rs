@@ -30,15 +30,9 @@ harness = false
 name = "bench_simd_lanes"
 
 [dependencies]
-approx = { version = "0.5", default-features = false, optional = true }
-glam = { version = "0.34", default-features = false, features = [
-  "all-types",
-  "nostd-libm",
-] }
-nalgebra = { version = "0.35", default-features = false, features = [
-  "libm",
-  "macros",
-] }
+approx = { workspace = true, optional = true }
+glam = { workspace = true, features = ["all-types", "nostd-libm"] }
+nalgebra = { workspace = true, features = ["libm", "macros"] }
 num-traits = { workspace = true, features = ["libm"] }
 rand = { workspace = true, optional = true }
 thiserror = { workspace = true }
