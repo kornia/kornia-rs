@@ -6,7 +6,7 @@ Adds `threshold_triangle`, which builds the histogram with `compute_histogram`, 
 
 Changelog: `changelog.d/9994.added.md`. Bindings: not exposed in kornia-py or kornia-cpp; Rust only for now.
 
-Tests: `triangle_matches_opencv` pins thresholds generated with OpenCV 4.8.0 (`cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)`) on four fixtures: peak left, peak right (the mirrored branch), a skewed ramp, and a peak on the darkest bin (OpenCV returns -1). It also checks every output pixel. `triangle_constant_image` covers a one-bin histogram. The doctest pins OpenCV's threshold (12) on its four pixels.
+Tests: `triangle_matches_opencv` pins thresholds generated with OpenCV 4.8.0 (`cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)`) on four fixtures: peak left, peak right (the mirrored branch), a skewed ramp, and three 0s with a peak at 1 (OpenCV returns -1). It also checks every output pixel. `triangle_constant_image` covers a one-bin histogram. The doctest pins OpenCV's threshold (12) on its four pixels.
 
 ```text
 $ cargo test -p kornia-imgproc --lib triangle

@@ -32,7 +32,7 @@ Adds `threshold_triangle`, which builds the histogram with `compute_histogram`, 
 
 Changelog: `changelog.d/9994.added.md`. Bindings: not exposed in kornia-py or kornia-cpp; Rust only for now.
 
-Tests: `triangle_matches_opencv` pins thresholds generated with OpenCV 4.8.0 (`cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)`) on four fixtures: peak left, peak right (the mirrored branch), a skewed ramp, and a peak on the darkest bin (OpenCV returns -1). It also checks every output pixel. `triangle_constant_image` covers a one-bin histogram. The doctest pins OpenCV's threshold (12) on its four pixels.
+Tests: `triangle_matches_opencv` pins thresholds generated with OpenCV 4.8.0 (`cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)`) on four fixtures: peak left, peak right (the mirrored branch), a skewed ramp, and three 0s with a peak at 1 (OpenCV returns -1). It also checks every output pixel. `triangle_constant_image` covers a one-bin histogram. The doctest pins OpenCV's threshold (12) on its four pixels.
 
 ```text
 $ cargo test -p kornia-imgproc --lib triangle
@@ -155,9 +155,9 @@ index 506a0863..22457ee6 100644
 +/// widening of the tail and the final `thresh - 1`. Pixels above the
 +/// threshold are set to `max_value`, the rest to 0.
 +///
-+/// Returns the threshold as OpenCV does. It is -1 when the peak sits on the
-+/// darkest bin, so every pixel is set to `max_value`, and 256 in the mirrored
-+/// case, so every pixel is set to 0.
++/// Returns the threshold as OpenCV does: -1 when no bin past the lower tail
++/// bound beats the bound (three 0s and a peak at 1), so every pixel is set to
++/// `max_value`, and 256 for the mirrored case, so every pixel is set to 0.
 +///
 +/// # Arguments
 +///
@@ -317,4 +317,4 @@ index 506a0863..22457ee6 100644
          let allocations = |w: &Workspace| {
 ```
 
-<!-- skill_evals.py sync: 35befe45b73a3d13 -->
+<!-- skill_evals.py sync: 05c7249f37f98dc1 -->
