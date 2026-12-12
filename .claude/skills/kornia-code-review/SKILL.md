@@ -264,9 +264,10 @@ scikit-image, Ceres, the C AprilTag library…).
   within a stated tolerance, or differ only by the departure the rustdoc
   documents (section 4).
 - Where arms live: a Rust bench behind `opencv_bench`, or a Python runner
-  next to the existing ones in `crates/kornia-imgproc/examples/`
-  (`bench_opencv_*.py`, `bench_vpi.py`) and `crates/kornia-imgproc/benches/`
-  (`bench_ecosystem_sweep.py` for OpenCV CPU/CUDA and VPI); results go in
+  next to the existing ones: `crates/kornia-imgproc/examples/bench_opencv_*.py`,
+  `crates/kornia-imgproc/examples/bench_vpi.py` and
+  `crates/kornia-imgproc/benches/bench_ecosystem_sweep.py` (OpenCV CPU/CUDA
+  and VPI); results go in
   `crates/kornia-imgproc/benchmarks.md`. Python call overhead dominates
   small inputs, so report sizes where it does not.
 - A comparison this machine cannot run (VPI needs a Jetson) follows Who
