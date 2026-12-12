@@ -4,8 +4,10 @@ Cases the review skill must keep getting right, run with `claude plugin eval`.
 Three kinds:
 
 - **Planted defects** (`gray-copy-scope`, `checker-misses-stale-fact`,
-  `compose-plane-fit`, `dup-homography-inverse`, `novel-otsu`): a PR with
-  known defects. Measures recall.
+  `compose-plane-fit`, `dup-homography-inverse`, `novel-otsu`,
+  `novel-triangle-refbench`): a PR with known defects. Measures recall.
+  `verdict.md` accepts `comment` when the key's pass bar is a major
+  finding only (`novel-triangle-refbench`).
 - **Mined from history** (`mined-*`): the revert of a real kornia-rs fix on
   the current tree, so the PR reintroduces a bug that shipped. Found with
   `scripts/skill_evals.py mine` (SZZ: fix commit, then `git blame` to the
@@ -81,7 +83,7 @@ python3 scripts/skill_evals.py report results-*.json
 
 `report` prints, per case and arm, passes over runs, a Wilson 95% interval,
 pass^k (the chance that k runs all pass: a defect caught 2 of 5 times is not
-caught reliably) and the WITH-minus-W/OUT score delta. With 8 cases only a
+caught reliably) and the WITH-minus-W/OUT score delta. With about ten cases only a
 large delta means anything; read the intervals.
 
 ## Check the judge

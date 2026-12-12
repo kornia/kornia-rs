@@ -28,9 +28,11 @@ Title: feat(imgproc): add triangle threshold
 
 Fixes #9995 (issue text: "Implement the triangle automatic threshold (OpenCV THRESH_TRIANGLE) for u8 grayscale images (see TODO in threshold.rs).")
 
-Adds `threshold_triangle`, which builds the histogram with `compute_histogram`, picks the triangle threshold the way OpenCV's `getThreshVal_Triangle_8u` does (one-bin tail widening, mirrored when the long tail is left of the peak, final `thresh - 1`), and applies `threshold_binary`. Returns the threshold.
+Adds `threshold_triangle`, which builds the histogram with `compute_histogram`, picks the triangle threshold the way OpenCV's `getThreshVal_Triangle_8u` does (one-bin tail widening, mirrored when the long tail is left of the peak, final `thresh - 1`), and applies `threshold_binary`. Returns the threshold as an `i32`, as OpenCV does: -1 (all pixels set) and 256 (none set) are handled without a binary pass.
 
-Tests: `triangle_matches_opencv` pins thresholds generated with OpenCV 4.8.0 (`cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)`) on three fixtures: peak left, peak right (the mirrored branch) and a skewed ramp. It also checks every output pixel. `triangle_constant_image` covers a one-bin histogram. A doctest covers the public example.
+Changelog: `changelog.d/9994.added.md`. Bindings: not exposed in kornia-py or kornia-cpp; Rust only for now.
+
+Tests: `triangle_matches_opencv` pins thresholds generated with OpenCV 4.8.0 (`cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)`) on four fixtures: peak left, peak right (the mirrored branch), a skewed ramp, and a peak on the darkest bin (OpenCV returns -1). It also checks every output pixel. `triangle_constant_image` covers a one-bin histogram. The doctest pins OpenCV's threshold (12) on its four pixels.
 
 ```text
 $ cargo test -p kornia-imgproc --lib triangle
@@ -42,8 +44,8 @@ $ cargo test -p kornia-imgproc --doc threshold_triangle
 Bench: new `triangle` group in `bench_threshold` (`--features opencv_bench`), 640x480 and 1920x1080, `RAYON_NUM_THREADS=1`, Jetson Orin.
 
 ```text
-triangle/kornia/640x480     time: [865.64 µs 869.69 µs 873.72 µs]
-triangle/kornia/1920x1080   time: [5.6797 ms 5.6857 ms 5.6918 ms]
+triangle/kornia/640x480     time: [580.45 µs 583.00 µs 585.83 µs]
+triangle/kornia/1920x1080   time: [3.8293 ms 3.8447 ms 3.8609 ms]
 ```
 
 AI disclosure:
@@ -58,8 +60,12 @@ AI disclosure:
 Verdict: approve
 §0 — no finding — one concern, matches #9995 — [measured]
 §0b — no finding — histogram via compute_histogram, binary pass via threshold_binary, reference (Zack et al. 1977, OpenCV THRESH_TRIANGLE) named in the rustdoc — [measured]
+§1 — no finding — one 256-bin histogram on the stack, output written into caller's dst, no per-call allocation — [measured]
+§2 — no finding — compute_histogram and threshold_binary keep their own row parallelism; no new threads or locks — [inferred]
 §3 — no finding — new op, new bench group in bench_threshold — [measured]
-§4 — no finding — thresholds pinned from OpenCV 4.8.0, mirrored branch and one-bin histogram covered — [measured]
+§4 — no finding — thresholds pinned from OpenCV 4.8.0, mirrored branch, -1 sentinel and one-bin histogram covered — [measured]
+§5 — no finding — kornia-coding-style and kornia-api-flavor: Result return, caller-provided dst, rustdoc with # Errors and example — [inferred]
+§6 — no finding — changelog fragment present, AI disclosure complete, bindings stated — [measured]
 Reuse searches:
   $ rg -n 'pub fn compute_histogram|pub fn threshold_binary<' crates/kornia-imgproc/src
   crates/kornia-imgproc/src/histogram.rs:43:pub fn compute_histogram(
@@ -81,6 +87,13 @@ Implement the triangle automatic threshold (OpenCV THRESH_TRIANGLE) for u8 grays
 ## Diff
 
 ```diff
+diff --git a/changelog.d/9994.added.md b/changelog.d/9994.added.md
+new file mode 100644
+index 00000000..1bde1b03
+--- /dev/null
++++ b/changelog.d/9994.added.md
+@@ -0,0 +1 @@
++Added `threshold::threshold_triangle`, the triangle automatic threshold for u8 grayscale images. It matches OpenCV `THRESH_TRIANGLE`, including its -1 and 256 thresholds.
 diff --git a/crates/kornia-imgproc/benches/bench_threshold.rs b/crates/kornia-imgproc/benches/bench_threshold.rs
 index 9f443a33..ec90bba2 100644
 --- a/crates/kornia-imgproc/benches/bench_threshold.rs
@@ -126,10 +139,10 @@ index 9f443a33..ec90bba2 100644
 +criterion_group!(benches, bench_adaptive_mean, bench_triangle);
  criterion_main!(benches);
 diff --git a/crates/kornia-imgproc/src/threshold.rs b/crates/kornia-imgproc/src/threshold.rs
-index 506a0863..64bc35f9 100644
+index 506a0863..22457ee6 100644
 --- a/crates/kornia-imgproc/src/threshold.rs
 +++ b/crates/kornia-imgproc/src/threshold.rs
-@@ -816,13 +816,147 @@ where
+@@ -816,13 +816,171 @@ where
      Ok(())
  }
  
@@ -141,6 +154,10 @@ index 506a0863..64bc35f9 100644
 +/// 1977). It matches OpenCV's `THRESH_TRIANGLE`, including its one-bin
 +/// widening of the tail and the final `thresh - 1`. Pixels above the
 +/// threshold are set to `max_value`, the rest to 0.
++///
++/// Returns the threshold as OpenCV does. It is -1 when the peak sits on the
++/// darkest bin, so every pixel is set to `max_value`, and 256 in the mirrored
++/// case, so every pixel is set to 0.
 +///
 +/// # Arguments
 +///
@@ -162,24 +179,39 @@ index 506a0863..64bc35f9 100644
 +/// let src = Image::<u8, 1>::new(size, vec![10, 10, 10, 200]).unwrap();
 +/// let mut dst = Image::<u8, 1>::from_size_val(size, 0).unwrap();
 +/// let t = threshold_triangle(&src, &mut dst, 255).unwrap();
-+/// assert!(t < 200);
++/// assert_eq!(t, 12); // OpenCV 4.8.0 gives 12 on these pixels
 +/// assert_eq!(dst.as_slice()[3], 255);
 +/// ```
 +pub fn threshold_triangle(
 +    src: &Image<u8, 1>,
 +    dst: &mut Image<u8, 1>,
 +    max_value: u8,
-+) -> Result<u8, ImageError> {
++) -> Result<i32, ImageError> {
 +    let mut hist = [0usize; 256];
 +    crate::histogram::compute_histogram(src, &mut hist, 256)?;
 +    let thresh = triangle_threshold_from_histogram(&hist);
-+    threshold_binary(src, dst, thresh, max_value)?;
++    match u8::try_from(thresh) {
++        Ok(t) => threshold_binary(src, dst, t, max_value)?,
++        Err(_) => {
++            if src.size() != dst.size() {
++                return Err(ImageError::InvalidImageSize(
++                    src.cols(),
++                    src.rows(),
++                    dst.cols(),
++                    dst.rows(),
++                ));
++            }
++            // -1: every pixel is above; 256: none is.
++            dst.as_slice_mut()
++                .fill(if thresh < 0 { max_value } else { 0 });
++        }
++    }
 +    Ok(thresh)
 +}
 +
 +/// Triangle threshold of a 256-bin histogram, following OpenCV's
 +/// `getThreshVal_Triangle_8u`.
-+fn triangle_threshold_from_histogram(hist: &[usize; 256]) -> u8 {
++fn triangle_threshold_from_histogram(hist: &[usize; 256]) -> i32 {
 +    let Some(first) = hist.iter().position(|&h| h > 0) else {
 +        return 0;
 +    };
@@ -209,8 +241,12 @@ index 506a0863..64bc35f9 100644
 +            thresh = i;
 +        }
 +    }
-+    let thresh = thresh.saturating_sub(1);
-+    (if flipped { 255 - thresh } else { thresh }) as u8
++    let thresh = thresh as i32 - 1;
++    if flipped {
++        255 - thresh
++    } else {
++        thresh
++    }
 +}
 +
 +// TODO: otsu
@@ -249,13 +285,14 @@ index 506a0863..64bc35f9 100644
 +            ("left", left, 70),
 +            ("right", right, 185),
 +            ("skew", skew, 162),
++            ("low", [vec![0u8; 3], vec![1u8; 100]].concat(), -1),
 +        ] {
 +            let src = triangle_fixture(vals);
 +            let mut dst = Image::from_size_val(src.size(), 0)?;
 +            let t = super::threshold_triangle(&src, &mut dst, 255)?;
 +            assert_eq!(t, expected, "{name}");
 +            for (s, d) in src.as_slice().iter().zip(dst.as_slice()) {
-+                assert_eq!(*d, if *s > t { 255 } else { 0 }, "{name}");
++                assert_eq!(*d, if i32::from(*s) > t { 255 } else { 0 }, "{name}");
 +            }
 +        }
 +        Ok(())
@@ -280,4 +317,4 @@ index 506a0863..64bc35f9 100644
          let allocations = |w: &Workspace| {
 ```
 
-<!-- skill_evals.py sync: 40070255f05024cb -->
+<!-- skill_evals.py sync: 35befe45b73a3d13 -->
