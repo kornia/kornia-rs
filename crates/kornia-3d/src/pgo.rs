@@ -19,6 +19,11 @@
 //! [`PgoResult::initial_cost`] / [`PgoResult::final_cost`] to check that the
 //! correction improved the graph.
 //!
+//! Both costs are evaluated in the component-local frame. They are comparable
+//! only while `f64::EPSILON * |t_world|` stays below the residual scale; at
+//! larger world coordinates the round trip to the caller's frame can dominate
+//! and invert the comparison.
+//!
 //! # Parameterisation
 //!
 //! Poses move by a left perturbation `T ← Exp(δ) · T`, a twist in the camera
@@ -37,7 +42,9 @@
 //!
 //! The solver is Levenberg–Marquardt with Marquardt damping on the
 //! block-sparse normal equations, factorised by `faer`'s sparse Cholesky with
-//! the symbolic analysis reused across trials.
+//! the symbolic analysis reused across trials. The f32 dense LM in
+//! `kornia-algebra::optim` is not reused: it cannot represent these f64 sparse
+//! normal equations or analytic Jacobians.
 //!
 //! # Cost
 //!
@@ -147,7 +154,8 @@ pub enum PgoError {
     /// The initial or final cost is not finite.
     #[error("pose graph cost is not finite")]
     NonFiniteCost,
-    /// The gradient norm is not finite.
+    /// The gradient norm is not finite. Defensive: with finite costs this
+    /// requires an extreme local extent whose gradient overflows.
     #[error("pose graph gradient is not finite")]
     NonFiniteGradient,
     /// Building the sparse pattern or its symbolic Cholesky failed.
@@ -209,10 +217,11 @@ pub struct PgoResult {
     /// touched only by zero-weight, self-loop, or out-of-range edges are
     /// returned unchanged.
     pub poses: Vec<Pose3d>,
-    /// Cost at the rigid projection of the input poses, constants included.
+    /// Cost at the rigid projection of the input poses, constants included,
+    /// in the component-local frame.
     pub initial_cost: f64,
     /// Cost at the rigid projection of the returned poses, constants
-    /// included.
+    /// included, in the component-local frame.
     pub final_cost: f64,
     /// LM trials performed (accepted plus rejected steps).
     pub iterations: usize,
@@ -273,7 +282,7 @@ pub fn pose_graph_optimize(
         .map(|(index, pose)| pose.to_se3().ok_or(PgoError::NonFinitePose { pose: index }))
         .collect::<Result<Vec<_>, _>>()?;
     let (local_se3, output_reference) = localize_components(&world_se3, edges, fixed_pose_indices);
-    let graph = Graph::new(&local_se3, &world_se3, edges, fixed_pose_indices)?;
+    let graph = Graph::new(local_se3, &world_se3, edges, fixed_pose_indices)?;
     let mut states = graph.initial_states();
     let mut trial = states.clone();
     let initial_variable = graph
@@ -503,7 +512,7 @@ impl Graph {
     /// fixed–fixed edges are evaluated on `world_se3` so two components never
     /// share an assumed frame.
     fn new(
-        local_se3: &[SE3F64],
+        local_se3: Vec<SE3F64>,
         world_se3: &[SE3F64],
         edges: &[PgoEdge],
         fixed_pose_indices: &[usize],
@@ -595,7 +604,7 @@ impl Graph {
             edges: active,
             constant_cost,
             variable_floor,
-            se3: local_se3.to_vec(),
+            se3: local_se3,
             pose_to_block,
             num_blocks,
         })
@@ -1011,7 +1020,7 @@ mod tests {
         let edges = loop_edges(&truth);
         let initial = perturbed(&truth, 1.0);
         let initial_se3: Vec<SE3F64> = initial.iter().map(se3).collect();
-        let graph = Graph::new(&initial_se3, &initial_se3, &edges, &[]).expect("graph");
+        let graph = Graph::new(initial_se3.clone(), &initial_se3, &edges, &[]).expect("graph");
         let states = graph.initial_states();
         let edge = &graph.edges[0];
         let (t_a, t_b) = (states[0], states[1]);
@@ -1167,7 +1176,7 @@ mod tests {
     }
 
     #[test]
-    fn consistent_measurements_stop_near_the_floor() {
+    fn consistent_measurements_converge_in_a_few_trials() {
         let truth = square(Vec3F64::new(0.0, 0.0, 0.0), 1.0);
         let edges = loop_edges(&truth);
         let initial = perturbed(&truth, 1e-3);

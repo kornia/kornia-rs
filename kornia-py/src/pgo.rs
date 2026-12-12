@@ -46,7 +46,8 @@ fn se3_from_slice(r: &[f64], t: &[f64]) -> SE3F64 {
 ///
 /// Returns:
 ///     `(rotations_opt, translations_opt, iterations, converged)`, where
-///     `iterations` counts LM trials (accepted plus rejected).
+///     `iterations` counts LM trials (accepted plus rejected). Costs are not
+///     exposed; use the Rust API for `initial_cost` and `final_cost`.
 #[pyfunction(name = "pose_graph_optimize")]
 #[pyo3(signature = (rotations, translations, edges, fixed_pose_indices, max_iterations=30))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -102,8 +103,15 @@ pub fn pose_graph_optimize_py<'py>(
     let mut edge_vec: Vec<PgoEdge> = Vec::with_capacity(n_edges);
     for i in 0..n_edges {
         let off = i * 15;
-        let pose_a = e_data[off] as usize;
-        let pose_b = e_data[off + 1] as usize;
+        let raw_a = e_data[off];
+        let raw_b = e_data[off + 1];
+        if !raw_a.is_finite() || !raw_b.is_finite() || raw_a < 0.0 || raw_b < 0.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "edge {i} has an invalid pose index (a={raw_a}, b={raw_b})"
+            )));
+        }
+        let pose_a = raw_a as usize;
+        let pose_b = raw_b as usize;
         if pose_a >= n_poses || pose_b >= n_poses {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "edge {i} has out-of-range pose index (a={pose_a}, b={pose_b}, n={n_poses})"
