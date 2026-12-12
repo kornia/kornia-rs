@@ -584,13 +584,16 @@ fn transform_into(dst: &mut Vec<[f64; 3]>, points: &[[f64; 3]], pose: SE3F64) {
 pub fn constant_velocity(delta: SE3F64, t0: f64, t1: f64) -> impl Fn(f64) -> SE3F64 + Sync {
     let (upsilon, omega) = delta.log();
     let dt = t1 - t0;
-    let inv_dt = if dt.is_finite() && dt > 0.0 {
-        1.0 / dt
-    } else {
-        0.0
-    };
+    let valid_span = dt.is_finite() && dt > 0.0;
+    let inv_dt = 1.0 / dt;
+    let finite_inv_dt = (valid_span && inv_dt.is_finite()).then_some(inv_dt);
     move |t| {
-        let s = (t - t0) * inv_dt;
+        let s = match finite_inv_dt {
+            Some(inv_dt) => (t - t0) * inv_dt,
+            // A tiny positive duration can have an infinite reciprocal.
+            None if valid_span => (t - t0) / dt,
+            None => return SE3F64::IDENTITY,
+        };
         SE3F64::exp(upsilon * s, omega * s)
     }
 }
