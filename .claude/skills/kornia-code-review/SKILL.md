@@ -388,4 +388,9 @@ End with a **Skill gaps** section:
 
 Proposed rules land via `kornia-curation`: in the same PR if it is the
 author's own learning, otherwise in a small follow-up PR. A skill edit is
-not done until every case in `evals/` still passes.
+not done until every case in `evals/` still passes. The eval run costs API
+credits, so the author may skip it: then the PR says so, and a core
+maintainer runs `pixi run skills-eval` (or adds the `run-skill-evals` label)
+and quotes the pass summary before merging. Run `scripts/check_skills.py`
+after every commit that edits a skill, not only the first: a new backticked
+path can collide with an eval key.
