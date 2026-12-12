@@ -144,9 +144,12 @@ pub enum PgoError {
         /// Rejected value.
         value: f64,
     },
-    /// The cost at the input poses is not finite.
+    /// The initial or final cost is not finite.
     #[error("pose graph cost is not finite")]
     NonFiniteCost,
+    /// The gradient norm is not finite.
+    #[error("pose graph gradient is not finite")]
+    NonFiniteGradient,
     /// Building the sparse pattern or its symbolic Cholesky failed.
     #[error("sparse normal equations failed")]
     Sparse(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -250,7 +253,8 @@ pub struct PgoResult {
 /// by a non-constant edge (every pose is fixed, or only zero-weight, self-loop
 /// or out-of-range edges remain),
 /// [`PgoError::InvalidParameter`] for invalid tolerances or initial damping,
-/// [`PgoError::NonFiniteCost`] when the initial cost is not finite, and
+/// [`PgoError::NonFiniteCost`] when the initial or final cost is not finite,
+/// [`PgoError::NonFiniteGradient`] when the gradient norm is not finite, and
 /// [`PgoError::Sparse`] when the sparse pattern or its symbolic Cholesky
 /// cannot be built.
 pub fn pose_graph_optimize(
@@ -263,19 +267,22 @@ pub fn pose_graph_optimize(
     if poses.is_empty() {
         return Err(PgoError::EmptyPoses);
     }
-    let reference_index = reference_index(poses, edges, fixed_pose_indices);
-    let reference = poses[reference_index]
-        .to_se3()
-        .ok_or(PgoError::NonFinitePose {
-            pose: reference_index,
-        })?;
-    let graph = Graph::new(poses, edges, fixed_pose_indices, reference.inverse())?;
+    let world_se3 = poses
+        .iter()
+        .enumerate()
+        .map(|(index, pose)| pose.to_se3().ok_or(PgoError::NonFinitePose { pose: index }))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (local_se3, output_reference) = localize_components(&world_se3, edges, fixed_pose_indices);
+    let graph = Graph::new(&local_se3, &world_se3, edges, fixed_pose_indices)?;
     let mut states = graph.initial_states();
     let mut trial = states.clone();
     let initial_variable = graph
         .variable_cost(&states)
         .ok_or(PgoError::NonFiniteCost)?;
     let initial_cost = graph.constant_cost + initial_variable;
+    if !initial_cost.is_finite() {
+        return Err(PgoError::NonFiniteCost);
+    }
     let variable_floor = graph.variable_floor;
     let mut variable_cost = initial_variable;
     let mut iterations = 0;
@@ -302,6 +309,9 @@ pub fn pose_graph_optimize(
         }
         normal.assemble(&graph, &states);
         let gradient_norm = norm(&normal.gradient);
+        if !gradient_norm.is_finite() {
+            return Err(PgoError::NonFiniteGradient);
+        }
         let threshold = *gradient_stop.get_or_insert(params.gradient_tolerance * gradient_norm);
         if gradient_norm <= threshold {
             converged = true;
@@ -348,16 +358,33 @@ pub fn pose_graph_optimize(
     }
 
     let mut out_poses = poses.to_vec();
-    for (pose, block) in out_poses.iter_mut().zip(&graph.pose_to_block) {
-        if let Some(block) = *block {
-            *pose = Pose3d::from(states[block] * reference);
+    for (index, pose) in out_poses.iter_mut().enumerate() {
+        if let Some(block) = graph.pose_to_block[index] {
+            *pose = Pose3d::from(states[block] * output_reference[index]);
         }
+    }
+    let mut final_states = graph.initial_states();
+    for (index, block) in graph.pose_to_block.iter().enumerate() {
+        if let Some(block) = *block {
+            let local = out_poses[index]
+                .to_se3()
+                .ok_or(PgoError::NonFinitePose { pose: index })?
+                * output_reference[index].inverse();
+            final_states[block] = local;
+        }
+    }
+    let final_variable = graph
+        .variable_cost(&final_states)
+        .ok_or(PgoError::NonFiniteCost)?;
+    let final_cost = graph.constant_cost + final_variable;
+    if !final_cost.is_finite() {
+        return Err(PgoError::NonFiniteCost);
     }
 
     Ok(PgoResult {
         poses: out_poses,
         initial_cost,
-        final_cost: graph.constant_cost + variable_cost,
+        final_cost,
         iterations,
         converged,
     })
@@ -404,32 +431,94 @@ struct EdgeLinearization {
     jac_b: Mat6F64,
 }
 
+/// Map every pose touched by an active edge into its own component's local
+/// frame. Returns the local poses and the reference used for each pose.
+fn localize_components(
+    world_se3: &[SE3F64],
+    edges: &[PgoEdge],
+    fixed_pose_indices: &[usize],
+) -> (Vec<SE3F64>, Vec<SE3F64>) {
+    let num_poses = world_se3.len();
+    let mut fixed = vec![false; num_poses];
+    for &index in fixed_pose_indices {
+        if let Some(slot) = fixed.get_mut(index) {
+            *slot = true;
+        }
+    }
+
+    let mut adjacency = vec![Vec::new(); num_poses];
+    for edge in edges {
+        if edge.pose_a >= num_poses
+            || edge.pose_b >= num_poses
+            || edge.weight == 0.0
+            || edge.pose_a == edge.pose_b
+            || (fixed[edge.pose_a] && fixed[edge.pose_b])
+        {
+            continue;
+        }
+        adjacency[edge.pose_a].push(edge.pose_b);
+        adjacency[edge.pose_b].push(edge.pose_a);
+    }
+
+    let mut local = world_se3.to_vec();
+    let mut reference = vec![SE3F64::IDENTITY; num_poses];
+    let mut visited = vec![false; num_poses];
+    for start in 0..num_poses {
+        if visited[start] || adjacency[start].is_empty() {
+            continue;
+        }
+        let mut members = Vec::new();
+        let mut stack = vec![start];
+        visited[start] = true;
+        while let Some(pose) = stack.pop() {
+            members.push(pose);
+            for &next in &adjacency[pose] {
+                if !visited[next] {
+                    visited[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        // Prefer a fixed pose in this component, then the lowest-index pose.
+        let anchor = members
+            .iter()
+            .copied()
+            .filter(|&pose| fixed[pose])
+            .min()
+            .or_else(|| members.iter().copied().min())
+            .unwrap_or(start);
+        let anchor = world_se3[anchor];
+        let anchor_inv = anchor.inverse();
+        for &pose in &members {
+            local[pose] = world_se3[pose] * anchor_inv;
+            reference[pose] = anchor;
+        }
+    }
+    (local, reference)
+}
+
 impl Graph {
-    /// Validate the poses and edges, resolve free blocks, and collect the
-    /// constant-edge cost.
+    /// Validate the edges, resolve free blocks, and collect the constant-edge
+    /// cost. `local_se3` is the component-local input; self-loops and
+    /// fixed–fixed edges are evaluated on `world_se3` so two components never
+    /// share an assumed frame.
     fn new(
-        poses: &[Pose3d],
+        local_se3: &[SE3F64],
+        world_se3: &[SE3F64],
         edges: &[PgoEdge],
         fixed_pose_indices: &[usize],
-        reference_inv: SE3F64,
     ) -> Result<Self, PgoError> {
-        if poses.is_empty() {
+        debug_assert_eq!(local_se3.len(), world_se3.len());
+        let num_poses = local_se3.len();
+        if num_poses == 0 {
             return Err(PgoError::EmptyPoses);
         }
         if edges.is_empty() {
             return Err(PgoError::EmptyEdges);
         }
 
-        let mut se3 = Vec::with_capacity(poses.len());
-        for (index, pose) in poses.iter().enumerate() {
-            let local = pose
-                .to_se3()
-                .ok_or(PgoError::NonFinitePose { pose: index })?
-                * reference_inv;
-            se3.push(local);
-        }
         for (index, edge) in edges.iter().enumerate() {
-            if edge.pose_a >= poses.len() || edge.pose_b >= poses.len() {
+            if edge.pose_a >= num_poses || edge.pose_b >= num_poses {
                 continue;
             }
             if !se3_is_finite(&edge.t_ab_meas) || !edge.weight.is_finite() {
@@ -437,18 +526,18 @@ impl Graph {
             }
         }
 
-        let mut fixed = vec![false; poses.len()];
+        let mut fixed = vec![false; num_poses];
         for &index in fixed_pose_indices {
             if let Some(slot) = fixed.get_mut(index) {
                 *slot = true;
             }
         }
 
-        let mut pose_to_block = vec![None; poses.len()];
+        let mut pose_to_block = vec![None; num_poses];
         let mut num_blocks = 0;
         for edge in edges.iter().filter(|edge| {
-            edge.pose_a < poses.len()
-                && edge.pose_b < poses.len()
+            edge.pose_a < num_poses
+                && edge.pose_b < num_poses
                 && edge.pose_a != edge.pose_b
                 && edge.weight != 0.0
         }) {
@@ -465,14 +554,14 @@ impl Graph {
 
         let endpoint = |pose: usize| match pose_to_block[pose] {
             Some(block) => Endpoint::Free(block),
-            None => Endpoint::Fixed(se3[pose]),
+            None => Endpoint::Fixed(local_se3[pose]),
         };
 
         let mut active = Vec::with_capacity(edges.len());
         let mut constant_cost = 0.0;
         let mut variable_floor = 0.0;
         for (index, edge) in edges.iter().enumerate() {
-            if edge.pose_a >= poses.len() || edge.pose_b >= poses.len() {
+            if edge.pose_a >= num_poses || edge.pose_b >= num_poses || edge.weight == 0.0 {
                 continue;
             }
             let a = endpoint(edge.pose_a);
@@ -486,15 +575,14 @@ impl Graph {
                 weight: edge.weight,
             };
             let constant = edge.pose_a == edge.pose_b
-                || edge.weight == 0.0
                 || matches!((a, b), (Endpoint::Fixed(_), Endpoint::Fixed(_)));
             if constant {
                 constant_cost += resolved
-                    .cost(&se3[edge.pose_a], &se3[edge.pose_b])
+                    .cost(&world_se3[edge.pose_a], &world_se3[edge.pose_b])
                     .ok_or(PgoError::NonFiniteEdge { edge: index })?;
             } else {
-                let magnitude = se3[edge.pose_a].t.length()
-                    + se3[edge.pose_b].t.length()
+                let magnitude = local_se3[edge.pose_a].t.length()
+                    + local_se3[edge.pose_b].t.length()
                     + edge.t_ab_meas.t.length()
                     + 1.0;
                 variable_floor +=
@@ -507,7 +595,7 @@ impl Graph {
             edges: active,
             constant_cost,
             variable_floor,
-            se3,
+            se3: local_se3.to_vec(),
             pose_to_block,
             num_blocks,
         })
@@ -753,6 +841,9 @@ impl NormalSystem {
             };
         }
 
+        // faer 0.24.4 has no public API to refactor into an existing numeric
+        // buffer: `try_new_with_symbolic` allocates its `numeric` vector.
+        // Revisit when faer exposes a reusable factor.
         let Ok(factor) =
             Llt::try_new_with_symbolic(self.symbolic.clone(), self.matrix.as_ref(), Side::Lower)
         else {
@@ -780,34 +871,9 @@ fn add_to(gradient: &mut [f64], block: usize, value: &Vec6F64) {
     }
 }
 
-/// Euclidean norm of a flat slice.
+/// Scaled Euclidean norm (`hypot`), safe against overflow and underflow.
 fn norm(values: &[f64]) -> f64 {
-    values.iter().map(|value| value * value).sum::<f64>().sqrt()
-}
-
-/// Prefer a touched fixed pose, then the first touched pose, then pose 0.
-///
-/// The reference only changes the coordinates the solver works in; the fixed
-/// indices still define the gauge. Picking a touched pose keeps the local
-/// translations O(1) for graphs far from the world origin.
-fn reference_index(poses: &[Pose3d], edges: &[PgoEdge], fixed: &[usize]) -> usize {
-    let mut touched = vec![false; poses.len()];
-    for edge in edges {
-        if edge.weight != 0.0
-            && edge.pose_a != edge.pose_b
-            && edge.pose_a < poses.len()
-            && edge.pose_b < poses.len()
-        {
-            touched[edge.pose_a] = true;
-            touched[edge.pose_b] = true;
-        }
-    }
-    fixed
-        .iter()
-        .copied()
-        .find(|&index| index < poses.len() && touched[index])
-        .or_else(|| touched.iter().position(|&touched| touched))
-        .unwrap_or(0)
+    values.iter().fold(0.0, |norm, &value| norm.hypot(value))
 }
 
 /// Reject non-finite or out-of-range tolerances and damping.
@@ -913,6 +979,21 @@ mod tests {
             .sum()
     }
 
+    fn local_cost(poses: &[Pose3d], edges: &[PgoEdge], reference: SE3F64) -> f64 {
+        let reference_inv = reference.inverse();
+        edges
+            .iter()
+            .map(|edge| {
+                let t_a = se3(&poses[edge.pose_a]) * reference_inv;
+                let t_b = se3(&poses[edge.pose_b]) * reference_inv;
+                let (rho, omega) = (edge.t_ab_meas.inverse() * (t_b * t_a.inverse())).log();
+                let residual =
+                    Vec6F64::new(rho.x, rho.y, rho.z, omega.x, omega.y, omega.z) * edge.weight;
+                residual.norm_squared()
+            })
+            .sum()
+    }
+
     fn edge_residual(poses: &[Pose3d], edge: &PgoEdge) -> f64 {
         let (rho, omega) = (edge.t_ab_meas.inverse()
             * (se3(&poses[edge.pose_b]) * se3(&poses[edge.pose_a]).inverse()))
@@ -929,7 +1010,8 @@ mod tests {
         let truth = square(Vec3F64::new(2.0, -1.0, 0.5), 1.0);
         let edges = loop_edges(&truth);
         let initial = perturbed(&truth, 1.0);
-        let graph = Graph::new(&initial, &edges, &[], SE3F64::IDENTITY).expect("graph");
+        let initial_se3: Vec<SE3F64> = initial.iter().map(se3).collect();
+        let graph = Graph::new(&initial_se3, &initial_se3, &edges, &[]).expect("graph");
         let states = graph.initial_states();
         let edge = &graph.edges[0];
         let (t_a, t_b) = (states[0], states[1]);
@@ -1488,5 +1570,133 @@ mod tests {
             let angle = (((trace - 1.0) * 0.5).clamp(-1.0, 1.0)).acos();
             assert!(angle < TOLERANCE_RAD, "pose {index}: {angle:e} rad");
         }
+    }
+
+    #[test]
+    fn combined_constant_cost_overflow_is_rejected() {
+        let huge = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(1e154, 0.0, 0.0));
+        let poses = [Pose3d::IDENTITY, Pose3d::IDENTITY];
+        let edges = [
+            PgoEdge {
+                pose_a: 0,
+                pose_b: 1,
+                t_ab_meas: SE3F64::IDENTITY,
+                weight: 1.0,
+            },
+            PgoEdge {
+                pose_a: 0,
+                pose_b: 0,
+                t_ab_meas: huge,
+                weight: 1.0,
+            },
+            PgoEdge {
+                pose_a: 1,
+                pose_b: 1,
+                t_ab_meas: huge,
+                weight: 1.0,
+            },
+        ];
+        assert!(matches!(
+            pose_graph_optimize(&poses, &edges, &[0], &PgoParams::default()),
+            Err(PgoError::NonFiniteCost)
+        ));
+    }
+
+    #[test]
+    fn zero_weight_edges_are_ignored_without_evaluating_their_residual() {
+        let poses = [
+            Pose3d::IDENTITY,
+            Pose3d::IDENTITY,
+            Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(1e308, 0.0, 0.0)),
+            Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-1e308, 0.0, 0.0)),
+        ];
+        let edges = [
+            PgoEdge {
+                pose_a: 0,
+                pose_b: 1,
+                t_ab_meas: SE3F64::IDENTITY,
+                weight: 1.0,
+            },
+            PgoEdge {
+                pose_a: 2,
+                pose_b: 3,
+                t_ab_meas: SE3F64::IDENTITY,
+                weight: 0.0,
+            },
+        ];
+        let result = solve(&poses, &edges, &[0]).expect("zero-weight edge must be skipped");
+        assert_eq!(result.poses[2], poses[2]);
+        assert_eq!(result.poses[3], poses[3]);
+    }
+
+    #[test]
+    fn huge_weight_gradient_still_takes_a_step() {
+        let poses = [
+            Pose3d::IDENTITY,
+            Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-2.0, 0.0, 0.0)),
+        ];
+        let edges = [PgoEdge {
+            pose_a: 0,
+            pose_b: 1,
+            t_ab_meas: SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(-1.0, 0.0, 0.0)),
+            weight: 1e80,
+        }];
+        let result = solve(&poses, &edges, &[0]).expect("solve");
+        assert!(result.converged);
+        assert!(result.iterations >= 1);
+        assert!((result.poses[1].translation.x + 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn multi_component_translation_does_not_change_the_stop() {
+        let truth_a = [
+            pose_at(0.0, Vec3F64::ZERO),
+            pose_at(0.0, Vec3F64::new(1.0, 0.0, 0.0)),
+        ];
+        let truth_b = [
+            pose_at(0.0, Vec3F64::new(1e6, 0.0, 0.0)),
+            pose_at(0.0, Vec3F64::new(1e6 + 1.0, 0.0, 0.0)),
+        ];
+        let initial_b = pose_at(0.0, Vec3F64::new(1e6 + 1.0, 1e-9, 0.0));
+        let poses = [truth_a[0], truth_a[1], truth_b[0], initial_b];
+        let edges = [
+            PgoEdge {
+                pose_a: 0,
+                pose_b: 1,
+                t_ab_meas: measurement(&truth_a, 0, 1),
+                weight: 1.0,
+            },
+            PgoEdge {
+                pose_a: 2,
+                pose_b: 3,
+                t_ab_meas: measurement(&truth_b, 0, 1),
+                weight: 1.0,
+            },
+        ];
+        let result = solve(&poses, &edges, &[0, 2]).expect("solve");
+        assert!(result.converged);
+        assert!(result.iterations >= 1, "{}", result.iterations);
+        let error = (result.poses[3].camera_centre() - truth_b[1].camera_centre()).length();
+        assert!(error < 5e-10, "{error:e}");
+    }
+
+    #[test]
+    fn final_cost_matches_the_returned_poses_at_a_large_offset() {
+        let truth = square(Vec3F64::new(1e12, 0.0, 0.0), 1.0);
+        let edges = loop_edges(&truth);
+        let mut initial = truth.clone();
+        for (index, pose) in initial.iter_mut().enumerate().skip(1) {
+            let center = pose.camera_centre() + Vec3F64::new(1e-7 * index as f64, 0.0, 0.0);
+            *pose = Pose3d::new(pose.rotation, -(pose.rotation * center));
+        }
+        let result = solve(&initial, &edges, &[0]).expect("solve");
+        assert!(result.converged);
+        let packed = local_cost(&result.poses, &edges, se3(&initial[0]));
+        assert!(
+            (result.final_cost - packed).abs() < 1e-15,
+            "reported {}, packed {}",
+            result.final_cost,
+            packed
+        );
     }
 }

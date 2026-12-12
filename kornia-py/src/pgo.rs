@@ -124,7 +124,8 @@ pub fn pose_graph_optimize_py<'py>(
         max_iterations,
         ..Default::default()
     };
-    let result = rs_pgo(&poses, &edge_vec, &fixed_pose_indices, &params)
+    let result = py
+        .detach(|| rs_pgo(&poses, &edge_vec, &fixed_pose_indices, &params))
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))?;
 
     // Pack output (R, t).
