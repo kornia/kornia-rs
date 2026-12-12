@@ -195,7 +195,8 @@ incomplete: run it before writing the finding. Reading the code is enough to
    - At least one test pins values from that reference (OpenCV,
      scikit-image, numpy), saying how they were generated. Self-consistency
      or range checks alone ⇒ major.
-   - Perf claims are benched against the fastest existing implementation.
+   - Perf claims are benched against the fastest existing implementation,
+     including the reference libraries (section 3b).
    - A general primitive lands first in its owning crate, as its own PR with
      a bench; then the feature uses it.
 5. **No new dependency** (ndarray, nalgebra, faer, image, glam directly, a
@@ -247,6 +248,30 @@ filters, features, SIMD, CUDA, tensor ops):
 5. If the change alters what a bench measures (signature, input size, dtype),
    the bench is updated in the same PR, not left measuring the old path.
 6. A regression beyond noise needs an explicit reason in the PR, or it blocks.
+## 3b. Reference-library benches
+
+Applies to any added or changed algorithm with a known outside
+implementation, hot path or not (filters, features, solvers, RANSAC,
+detectors, 3D). The PR benches against what users would otherwise reach
+for on that op: OpenCV for image and vision ops, NVIDIA VPI for ops VPI
+has on Jetson/CUDA, otherwise the closest match (Open3D, PCL,
+scikit-image, Ceres, the C AprilTag library…).
+
+- Version: the latest release installable on the bench machine (VPI: the
+  one its JetPack ships). The PR states library and binding versions.
+- Same machine, inputs and thread count as the kornia arms. Outputs agree
+  within a stated tolerance, or differ only by the departure the rustdoc
+  documents (section 4).
+- Where arms live: a Rust bench behind `opencv_bench`, or a Python runner
+  next to the existing ones (`crates/kornia-imgproc/benchmarks.md`,
+  `benches/bench_ecosystem_sweep.py` for OpenCV CPU/CUDA and VPI). Python
+  call overhead dominates small inputs, so report sizes where it does not.
+- A comparison this machine cannot run (VPI needs a Jetson) follows Who
+  runs what: named in the Self-review and on the issue.
+
+Missing with no word ⇒ major. Slower than the reference with no stated
+reason (accuracy, determinism, no allocation) ⇒ major. Exempt: a refactor,
+or a fix whose before/after (section 3) shows no speed change.
 
 ## 4. Correctness traps
 
