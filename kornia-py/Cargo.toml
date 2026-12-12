@@ -49,6 +49,9 @@ cuda = [
   "kornia-imgproc/cuda",
   "kornia-tensor/cuda",
 ]
+# Opt-in source-build feature for GStreamer video decoding (`kornia_rs.io.VideoReader`).
+# Excluded from `default` and prebuilt wheels so wheels never hard-link `libgstreamer`.
+gstreamer = ["kornia-io/gstreamer"]
 turbojpeg = ["kornia-io/turbojpeg"]
 
 [lints.rust]

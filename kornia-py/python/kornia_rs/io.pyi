@@ -1,5 +1,73 @@
-"""Permissive type stubs for the ``kornia_rs.io`` submodule (``Any`` for now)."""
+"""Type stubs for the ``kornia_rs.io`` submodule."""
 
-from typing import Any
+from __future__ import annotations
+
+import os
+from types import TracebackType
+from typing import Any, Optional, Union
+
+from .image import Image
+
+class ImageFormat:
+    """Pixel format for frames decoded by :class:`VideoReader` (available when built with ``--features gstreamer``)."""
+
+    Rgb8: ImageFormat
+    Mono8: ImageFormat
+
+class StreamerState:
+    """GStreamer pipeline state of a :class:`VideoReader` (available when built with ``--features gstreamer``)."""
+
+    Null: StreamerState
+    Ready: StreamerState
+    Paused: StreamerState
+    Playing: StreamerState
+
+class VideoReader:
+    """GStreamer-backed video file reader (available when built with ``--features gstreamer``)."""
+
+    def __init__(
+        self,
+        path: Union[str, os.PathLike[str]],
+        format: ImageFormat = ...,
+    ) -> None: ...
+    def start(self) -> None: ...
+    def pause(self) -> None: ...
+    def close(self) -> None: ...
+    def reset(self) -> None: ...
+    def seek_time(self, sec: float, *, accurate: bool = True) -> None:
+        """Seek to ``sec`` seconds (requires pipeline to be started and prerolled)."""
+        ...
+    def seek_keyframe(self, sec: float) -> None:
+        """Fast seek to nearest keyframe <= ``sec`` (requires pipeline prerolled)."""
+        ...
+    def set_playback_speed(self, speed: float) -> None:
+        """Set playback rate > 0 (requires pipeline to be started and prerolled)."""
+        ...
+    @property
+    def fps(self) -> Optional[float]:
+        """Framerate in fps once the first frame is grabbed, or ``None``."""
+        ...
+    @property
+    def position_sec(self) -> Optional[float]:
+        """Playback position in seconds once prerolled, or ``None``."""
+        ...
+    @property
+    def duration_sec(self) -> Optional[float]:
+        """Total duration in seconds once prerolled, or ``None``."""
+        ...
+    @property
+    def state(self) -> StreamerState: ...
+    def grab(self, timeout_sec: Optional[float] = 5.0) -> Optional[Image]: ...
+    def __iter__(self) -> VideoReader: ...
+    def __next__(self) -> Image:
+        """Yield next decoded frame (raises ``TimeoutError`` after 5.0s)."""
+        ...
+    def __enter__(self) -> VideoReader: ...
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_value: Optional[BaseException],
+        traceback: Optional[TracebackType],
+    ) -> bool: ...
 
 def __getattr__(name: str) -> Any: ...

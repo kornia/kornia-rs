@@ -462,6 +462,12 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     io_mod.add_class::<PyImageDecoder>()?;
     #[cfg(feature = "turbojpeg")]
     io_mod.add_class::<PyImageEncoder>()?;
+    #[cfg(feature = "gstreamer")]
+    io_mod.add_class::<io::video::PyVideoReader>()?;
+    #[cfg(feature = "gstreamer")]
+    io_mod.add_class::<io::video::PyImageFormat>()?;
+    #[cfg(feature = "gstreamer")]
+    io_mod.add_class::<io::video::PyStreamerState>()?;
     m.add_submodule(&io_mod)?;
 
     // Imgproc submodule
