@@ -12,11 +12,17 @@ For internal changes without a fragment, say so and ask for the no-changelog lab
 ## What did you check?
 
 <!-- List the tests, benches, or manual checks you ran, and include useful results.
-Say what failed or was not run. Perf-sensitive change: before/after `cargo bench` numbers. -->
+Say what failed or was not run. Perf-sensitive change: before/after numbers go under Benchmarks. -->
 
 ```text
 $ pixi run pr-check  # or pixi run skills-check for docs/skills-only changes; see kornia-workflow
 ```
+
+## Benchmarks
+
+<!-- Required when the change touches library or binding sources (CONTRIBUTING.md, PR shape gates):
+before/after `cargo bench` numbers with units, the command and the machine, or a changed bench.
+Otherwise delete this section. -->
 
 ## Self-review (required)
 
