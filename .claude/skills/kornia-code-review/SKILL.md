@@ -194,7 +194,8 @@ incomplete: run it before writing the finding. Reading the code is enough to
    - The rustdoc names the paper or algorithm. The PR description names the
      library implementation it was checked against (OpenCV function,
      crate). Docs and comments never name another library
-     (`kornia-coding-style`): a new mention ⇒ major.
+     (`kornia-coding-style`; compat APIs such as `resize_opencv_u8` excepted): a
+     new mention ⇒ major.
    - At least one test pins values from that reference (OpenCV,
      scikit-image, numpy), and the PR description says how they were
      generated. Self-consistency or range checks alone ⇒ major.
