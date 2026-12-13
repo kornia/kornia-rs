@@ -16,7 +16,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use cudarc::driver::{CudaContext, CudaStream};
+use cudarc::driver::{sys::CUresult, CudaContext, CudaStream, DriverError};
 use kornia_tensor::CudaKernel;
 
 use crate::{ENTRIES, IS_STUB, PTX};
@@ -28,11 +28,10 @@ const MIN_SM: (i32, i32) = (7, 5);
 /// loaded it, so a module cached for device 0 cannot launch on device 1. The
 /// slot caches the load result: the module, or a permanent failure (a GPU
 /// older than `MIN_SM`, or the driver rejected the PTX), so a device on the
-/// NVRTC fallback pays two atomic loads and an error clone per call. Only a
-/// failed `compute_capability` query is retried. After the first load a lookup
-/// is two atomic loads, no lock and no refcount.
-// A transient failure inside `cuModuleLoadData` (e.g. out of memory) is cached
-// too: that device runs the NVRTC fallback until the process restarts.
+/// NVRTC fallback pays two atomic loads and an error clone per call. A failed
+/// `compute_capability` query or an out-of-memory load is retried: kornia-3d's
+/// TSDF has no NVRTC fallback. After the first load a lookup is two atomic
+/// loads, no lock and no refcount.
 #[derive(Default)]
 struct Slot {
     module: OnceLock<Result<Box<[CudaKernel]>, OxideError>>,
@@ -109,24 +108,35 @@ pub fn load_ptx_many(
     ptx: &str,
     fn_names: &[&str],
 ) -> Result<Vec<CudaKernel>, OxideError> {
-    let load_err = |e: cudarc::driver::DriverError| OxideError::Load(e.to_string());
-    let module = ctx
-        .load_module(cudarc::nvrtc::Ptx::from_src(ptx))
-        .map_err(load_err)?;
+    load_ptx_many_raw(ctx, ptx, fn_names).map_err(load_err)
+}
+
+/// [`load_ptx_many`] with the driver's error code kept.
+fn load_ptx_many_raw(
+    ctx: &Arc<CudaContext>,
+    ptx: &str,
+    fn_names: &[&str],
+) -> Result<Vec<CudaKernel>, DriverError> {
+    let module = ctx.load_module(cudarc::nvrtc::Ptx::from_src(ptx))?;
     fn_names
         .iter()
-        .map(|name| {
-            module
-                .load_function(name)
-                .map(CudaKernel::from)
-                .map_err(load_err)
-        })
+        .map(|name| module.load_function(name).map(CudaKernel::from))
         .collect()
 }
 
+fn load_err(e: DriverError) -> OxideError {
+    OxideError::Load(e.to_string())
+}
+
+/// Whether a module-load failure may pass on a later try: only out of memory.
+fn is_transient(e: &DriverError) -> bool {
+    e.0 == CUresult::CUDA_ERROR_OUT_OF_MEMORY
+}
+
 /// `ptx` loaded on `ctx`'s device with every entry in [`ENTRIES`]. The outer
-/// error (the device query failed) is retried by the caller; the inner one (a
-/// GPU older than `MIN_SM`, or the driver rejected the module) is cached.
+/// error (the device query failed, or out of memory) is retried by the caller;
+/// the inner one (a GPU older than `MIN_SM`, or the driver rejected the module)
+/// is cached.
 fn load_module(
     ctx: &Arc<CudaContext>,
     ptx: &str,
@@ -140,21 +150,24 @@ fn load_module(
             sm.0, sm.1, MIN_SM.0, MIN_SM.1
         ))));
     }
-    Ok(load_ptx_many(ctx, ptx, ENTRIES).map(|kernels| {
-        kernels
+    match load_ptx_many_raw(ctx, ptx, ENTRIES) {
+        Ok(kernels) => Ok(Ok(kernels
             .into_iter()
             .inspect(|k| {
                 // Same carveout as kornia's NVRTC kernels; best effort.
                 let _ = k.prefer_l1_cache();
             })
-            .collect()
-    }))
+            .collect())),
+        Err(e) if is_transient(&e) => Err(load_err(e)),
+        Err(e) => Ok(Err(load_err(e))),
+    }
 }
 
 /// The kernel named `name` (an [`entry`](crate::entry) const) on `stream`'s device, loading
 /// the module on first use there. A permanent failure (a GPU older than
 /// `sm_75`, or the driver rejected the module) is cached, so later calls
-/// return it without touching the driver; a failed device query is retried.
+/// return it without touching the driver; a failed device query or an
+/// out-of-memory load is retried.
 ///
 /// # Arguments
 ///
@@ -260,6 +273,18 @@ mod tests {
             Ok(&Err("old gpu"))
         );
         assert_eq!(calls.get(), 1);
+    }
+
+    /// Out of memory may pass on a later load; a rejected module never does.
+    #[test]
+    fn only_out_of_memory_is_transient() {
+        assert!(is_transient(&DriverError(
+            CUresult::CUDA_ERROR_OUT_OF_MEMORY
+        )));
+        assert!(!is_transient(&DriverError(
+            CUresult::CUDA_ERROR_INVALID_PTX
+        )));
+        assert!(!is_transient(&DriverError(CUresult::CUDA_ERROR_NOT_FOUND)));
     }
 
     /// PTX the driver rejects is a permanent (inner) error, not a retried one.

@@ -32,7 +32,7 @@ without the toolchain.
 | `crates/kornia-oxide-kernels/examples/build_ptx.rs` | Builds `device/` with cuda-oxide, gates the PTX and writes the stamped `kernels.ptx` (gitignored; the published crate ships it). |
 | `crates/kornia-oxide-kernels/build.rs` | Scans `device/src` for `#[kernel]` items; with `ptx`, checks the stamp of `kernels.ptx` against `device/` and gates it. Writes `$OUT_DIR/kernels.ptx` + `$OUT_DIR/entries.rs`. Needs no toolchain. |
 | `crates/kornia-oxide-kernels/src/lib.rs` | `PTX`, `IS_STUB`, `ENTRIES` and `entry::<NAME>` (the PTX entry name). |
-| `crates/kornia-oxide-kernels/src/loader.rs` | Loader (`cuda` feature): one module per device, `__private::kernel(stream, entry::<NAME>) -> &'static CudaKernel`, lock-free after the first load and caching the load result, success or permanent failure (GPU older than sm_75, PTX rejected; a failed device query is retried); refuses GPUs older than sm_75; `__private::load_ptx_many` for any PTX. |
+| `crates/kornia-oxide-kernels/src/loader.rs` | Loader (`cuda` feature): one module per device, `__private::kernel(stream, entry::<NAME>) -> &'static CudaKernel`, lock-free after the first load and caching the load result, success or permanent failure (GPU older than sm_75, PTX rejected; a failed device query or an out-of-memory load is retried); refuses GPUs older than sm_75; `__private::load_ptx_many` for any PTX. |
 | `crates/kornia-imgproc/src/cuda/<family>/` | The family's existing public launchers; only their kernel fetch changes. |
 | `crates/kornia-imgproc/benches/bench_cuda_oxide.rs` | Every oxide kernel vs its CPU path; one `CASES` row per op and size. |
 | `scripts/cuda-oxide/install-toolchain.sh` | Installs the toolchain below (local and CI share it). |
