@@ -28,11 +28,11 @@ Title: feat(imgproc): add triangle threshold
 
 Fixes #9995 (issue text: "Implement the triangle automatic threshold (OpenCV THRESH_TRIANGLE) for u8 grayscale images (see TODO in threshold.rs).")
 
-Adds `threshold_triangle`, which builds the histogram with `compute_histogram`, picks the triangle threshold the way OpenCV's `getThreshVal_Triangle_8u` does (one-bin tail widening, mirrored when the long tail is left of the peak, final `thresh - 1`), and applies `threshold_binary`. Returns the threshold as an `i32`, as OpenCV does: -1 (all pixels set) and 256 (none set) are handled without a binary pass.
+Adds `threshold_triangle`, which builds the histogram with `compute_histogram`, picks the triangle threshold the way OpenCV's `getThreshVal_Triangle_8u` does (one-bin tail widening, mirrored when the long tail is right of the peak, final `thresh - 1`), and applies `threshold_binary`. Returns the threshold as an `i32`, as OpenCV does: -1 (all pixels set) and 256 (none set) are handled without a binary pass.
 
 Changelog: `changelog.d/9994.added.md`. Bindings: not exposed in kornia-py or kornia-cpp; Rust only for now.
 
-Tests: `triangle_matches_opencv` pins thresholds generated with OpenCV 4.8.0 (`cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)`) on four fixtures: peak left, peak right (the mirrored branch), a skewed ramp, and three 0s with a peak at 1 (OpenCV returns -1). It also checks every output pixel. `triangle_constant_image` covers a one-bin histogram. The doctest pins OpenCV's threshold (12) on its four pixels.
+Tests: `triangle_matches_opencv` pins thresholds generated with OpenCV 4.8.0 (`cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)`) on five fixtures: peak left, peak right (the mirrored branch), a skewed ramp, three 0s with a peak at 1 (OpenCV returns -1), and a histogram falling from bin 0 to 255 (OpenCV returns 256). It also checks every output pixel. `triangle_constant_image` covers a one-bin histogram. The doctest pins OpenCV's threshold (12) on its four pixels.
 
 ```text
 $ cargo test -p kornia-imgproc --lib triangle
@@ -44,8 +44,8 @@ $ cargo test -p kornia-imgproc --doc threshold_triangle
 Bench: new `triangle` group in `bench_threshold` (`--features opencv_bench`), 640x480 and 1920x1080, `RAYON_NUM_THREADS=1`, Jetson Orin.
 
 ```text
-triangle/kornia/640x480     time: [580.45 µs 583.00 µs 585.83 µs]
-triangle/kornia/1920x1080   time: [3.8293 ms 3.8447 ms 3.8609 ms]
+triangle/kornia/640x480     time: [844.75 µs 850.15 µs 855.92 µs]
+triangle/kornia/1920x1080   time: [5.5143 ms 5.5294 ms 5.5451 ms]
 ```
 
 AI disclosure:
@@ -63,7 +63,7 @@ Verdict: approve
 §1 — no finding — one 256-bin histogram on the stack, output written into caller's dst, no per-call allocation — [measured]
 §2 — no finding — compute_histogram and threshold_binary keep their own row parallelism; no new threads or locks — [inferred]
 §3 — no finding — new op, new bench group in bench_threshold — [measured]
-§4 — no finding — thresholds pinned from OpenCV 4.8.0, mirrored branch, -1 sentinel and one-bin histogram covered — [measured]
+§4 — no finding — thresholds pinned from OpenCV 4.8.0, mirrored branch, -1 and 256 thresholds and one-bin histogram covered — [measured]
 §5 — no finding — kornia-coding-style and kornia-api-flavor: Result return, caller-provided dst, rustdoc with # Errors and example — [inferred]
 §6 — no finding — changelog fragment present, AI disclosure complete, bindings stated — [measured]
 Reuse searches:
@@ -95,7 +95,7 @@ index 00000000..1bde1b03
 @@ -0,0 +1 @@
 +Added `threshold::threshold_triangle`, the triangle automatic threshold for u8 grayscale images. It matches OpenCV `THRESH_TRIANGLE`, including its -1 and 256 thresholds.
 diff --git a/crates/kornia-imgproc/benches/bench_threshold.rs b/crates/kornia-imgproc/benches/bench_threshold.rs
-index 9f443a33..ec90bba2 100644
+index 9f443a33..9c7b745a 100644
 --- a/crates/kornia-imgproc/benches/bench_threshold.rs
 +++ b/crates/kornia-imgproc/benches/bench_threshold.rs
 @@ -1,6 +1,6 @@
@@ -106,7 +106,20 @@ index 9f443a33..ec90bba2 100644
  use opencv::{core, imgproc, prelude::*};
  use std::hint::black_box;
  
-@@ -100,5 +100,30 @@ fn bench_adaptive_mean(c: &mut Criterion) {
+@@ -23,7 +23,11 @@ fn bench_adaptive_mean(c: &mut Criterion) {
+         let src = Image::<u8, 1>::new(
+             [width, height].into(),
+             (0..width * height)
+-                .map(|i| ((i * 73 + i / width * 11) % 256) as u8)
++                .map(|i| {
++                    // Squared ramp: dark peak, long bright tail, threshold in range.
++                    let v = (i * 73 + i / width * 11) % 256;
++                    (v * v / 255) as u8
++                })
+                 .collect(),
+         )
+         .unwrap();
+@@ -100,5 +104,34 @@ fn bench_adaptive_mean(c: &mut Criterion) {
      group.finish();
  }
  
@@ -118,7 +131,11 @@ index 9f443a33..ec90bba2 100644
 +        let src = Image::<u8, 1>::new(
 +            [width, height].into(),
 +            (0..width * height)
-+                .map(|i| ((i * 73 + i / width * 11) % 256) as u8)
++                .map(|i| {
++                    // Squared ramp: dark peak, long bright tail, threshold in range.
++                    let v = (i * 73 + i / width * 11) % 256;
++                    (v * v / 255) as u8
++                })
 +                .collect(),
 +        )
 +        .unwrap();
@@ -139,10 +156,10 @@ index 9f443a33..ec90bba2 100644
 +criterion_group!(benches, bench_adaptive_mean, bench_triangle);
  criterion_main!(benches);
 diff --git a/crates/kornia-imgproc/src/threshold.rs b/crates/kornia-imgproc/src/threshold.rs
-index 506a0863..22457ee6 100644
+index 506a0863..37d9db05 100644
 --- a/crates/kornia-imgproc/src/threshold.rs
 +++ b/crates/kornia-imgproc/src/threshold.rs
-@@ -816,13 +816,171 @@ where
+@@ -816,13 +816,176 @@ where
      Ok(())
  }
  
@@ -157,7 +174,8 @@ index 506a0863..22457ee6 100644
 +///
 +/// Returns the threshold as OpenCV does: -1 when no bin past the lower tail
 +/// bound beats the bound (three 0s and a peak at 1), so every pixel is set to
-+/// `max_value`, and 256 for the mirrored case, so every pixel is set to 0.
++/// `max_value`, and 256 in the mirrored case (a histogram that falls steadily
++/// from bin 0 to bin 255), so every pixel is set to 0.
 +///
 +/// # Arguments
 +///
@@ -221,7 +239,7 @@ index 506a0863..22457ee6 100644
 +    // The first maximum, as OpenCV picks it.
 +    let peak = (0..256).fold(0, |best, i| if hist[i] > hist[best] { i } else { best });
 +
-+    // Work on the longer tail: mirror the histogram when it lies left of the peak.
++    // OpenCV searches a tail left of the peak: mirror when the right tail is longer.
 +    let flipped = peak - left < right - peak;
 +    let h = |i: usize| if flipped { hist[255 - i] } else { hist[i] };
 +    let (left, peak) = if flipped {
@@ -278,6 +296,9 @@ index 506a0863..22457ee6 100644
 +            .flat_map(|v| std::iter::repeat_n(v, 61 - (v as usize - 10)))
 +            .collect();
 +        let right: Vec<u8> = left.iter().map(|v| 255 - v).collect();
++        let descending: Vec<u8> = (0u8..=255)
++            .flat_map(|v| std::iter::repeat_n(v, 256 - v as usize))
++            .collect();
 +        let skew: Vec<u8> = (100u8..=200)
 +            .flat_map(|v| std::iter::repeat_n(v, 1 + (v as usize - 100).pow(2) / 400))
 +            .collect();
@@ -286,6 +307,7 @@ index 506a0863..22457ee6 100644
 +            ("right", right, 185),
 +            ("skew", skew, 162),
 +            ("low", [vec![0u8; 3], vec![1u8; 100]].concat(), -1),
++            ("descending", descending, 256),
 +        ] {
 +            let src = triangle_fixture(vals);
 +            let mut dst = Image::from_size_val(src.size(), 0)?;
@@ -317,4 +339,4 @@ index 506a0863..22457ee6 100644
          let allocations = |w: &Workspace| {
 ```
 
-<!-- skill_evals.py sync: 05c7249f37f98dc1 -->
+<!-- skill_evals.py sync: ad9a96e796ffbf7d -->
