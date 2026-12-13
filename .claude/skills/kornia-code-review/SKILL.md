@@ -286,8 +286,10 @@ scikit-image, Ceres, the C AprilTag library…).
   alone ⇒ major.
 
 Missing with no word ⇒ major. Slower than the reference with no stated
-reason (accuracy, determinism, no allocation) ⇒ major. Exempt: a refactor,
-or a fix whose before/after (section 3) shows no speed change.
+reason (accuracy, determinism, no allocation) ⇒ major. Exempt from these
+two findings: a refactor, or a fix whose before/after (section 3) shows no
+speed change. A change of speed or output type still re-measures its rows
+(above).
 
 ## 4. Correctness traps
 
