@@ -143,7 +143,7 @@ index 9f443a33..3517fabf 100644
 +criterion_group!(benches, bench_adaptive_mean, bench_triangle);
  criterion_main!(benches);
 diff --git a/crates/kornia-imgproc/src/threshold.rs b/crates/kornia-imgproc/src/threshold.rs
-index 506a0863..310f312e 100644
+index 506a0863..206b3672 100644
 --- a/crates/kornia-imgproc/src/threshold.rs
 +++ b/crates/kornia-imgproc/src/threshold.rs
 @@ -816,13 +816,173 @@ where
@@ -273,7 +273,7 @@ index 506a0863..310f312e 100644
 +        Image::new(size, vals).unwrap()
 +    }
 +
-+    /// Reference thresholds on the same pixels (see the PR for how they were generated).
++    /// Reference thresholds on the same pixels (generation steps in PR #9994).
 +    #[test]
 +    fn triangle_matches_reference() -> Result<(), ImageError> {
 +        let left: Vec<u8> = (10u8..=70)
@@ -323,4 +323,4 @@ index 506a0863..310f312e 100644
          let allocations = |w: &Workspace| {
 ```
 
-<!-- skill_evals.py sync: ea6b9ab1395302d5 -->
+<!-- skill_evals.py sync: b96311bc8699285e -->

@@ -71,8 +71,9 @@ Without pixi: `python3 scripts/check_skills.py` (stdlib only), `cargo test --fea
    skill (`kornia-curation` §1, §3).
    User-visible change ⇒ add `changelog.d/<PR>.<type>.md` (see
    `changelog.d/README.md`); never edit `CHANGELOG.md` outside a release PR.
-7. Reference the existing library implementation (OpenCV, a Rust crate) when
-   porting an algorithm; state deliberate departures from it in the rustdoc.
+7. When porting an algorithm, name the library implementation (OpenCV, a
+   Rust crate) in the PR description. The rustdoc states deliberate choices
+   in kornia's own terms (e.g. "strict maxima"), without naming the library.
 8. Conventional Commits: `feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`.
 9. New/changed public API needs doc comments; bug fixes need a regression test.
 10. An agent posting a comment or review on someone's behalf ends it with

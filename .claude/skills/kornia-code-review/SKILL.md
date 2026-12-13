@@ -264,8 +264,8 @@ scikit-image, Ceres, the C AprilTag library…).
 - Version: the latest release installable on the bench machine (VPI: the
   one its JetPack ships). The PR states library and binding versions.
 - Same machine, inputs and thread count as the kornia arms. Outputs agree
-  within a stated tolerance, or differ only by the departure the rustdoc
-  documents (section 4).
+  within a stated tolerance, or differ only by a deliberate choice the
+  rustdoc documents in kornia's terms (section 4).
 - Where arms live: a Rust bench behind `opencv_bench`, or a Python runner
   next to the existing ones: `crates/kornia-imgproc/examples/bench_opencv_*.py`,
   `crates/kornia-imgproc/examples/bench_vpi.py` and
@@ -293,7 +293,8 @@ or a fix whose before/after (section 3) shows no speed change.
   identity transform, already-diagonal matrix, all-equal pixels) is no
   evidence for it. Name the branch or loop the test input actually exercises.
 - Port of a reference (OpenCV, a crate): match it, not its bugs. Every
-  deliberate departure (e.g. strict vs `>=` maxima) is stated in the rustdoc.
+  deliberate departure (e.g. strict vs `>=` maxima) is stated in the rustdoc
+  in kornia's terms, and the PR description names the library.
 - Closing an issue: `grep -rnE "#NNNN|issues/NNNN" crates/ kornia-py/ kornia-cpp/`
   for inline notes, `#[ignore]` reasons and tests that name it; each hit is
   updated in the same PR.
