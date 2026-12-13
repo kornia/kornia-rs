@@ -277,6 +277,14 @@ scikit-image, Ceres, the C AprilTag library…).
 - A comparison this machine cannot run (VPI needs a Jetson) follows Who
   runs what: named in the Self-review and on the issue.
 
+- A PR that changes an op's speed or output type re-measures that op's
+  rows in `benchmarks.md` against the reference. Footnoting them as stale
+  ⇒ major, unless the PR's machine cannot run the reference (Who runs
+  what).
+- Numbers come from an in-repo bench a reviewer can re-run (criterion or
+  the runners above). An op with no in-repo bench gets one in the PR;
+  numbers from an out-of-tree harness alone ⇒ major.
+
 Missing with no word ⇒ major. Slower than the reference with no stated
 reason (accuracy, determinism, no allocation) ⇒ major. Exempt: a refactor,
 or a fix whose before/after (section 3) shows no speed change.
