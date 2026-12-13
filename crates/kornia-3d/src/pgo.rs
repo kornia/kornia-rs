@@ -58,7 +58,7 @@
 //!
 //! [`pose_graph_optimize`] rejects empty inputs, non-finite poses or edges, and
 //! parameters that would make the iteration undefined. Out-of-range edge
-//! endpoints and fixed-pose indices are ignored.
+//! endpoints are ignored; out-of-range fixed-pose indices are rejected.
 //!
 //! # Example
 //!
@@ -143,6 +143,14 @@ pub enum PgoError {
     /// No pose is constrained by a non-constant edge.
     #[error("no pose is constrained by a non-constant edge")]
     NoFreePoses,
+    /// A fixed-pose index is out of range.
+    #[error("fixed pose index {index} is out of range (poses: {num_poses})")]
+    FixedPoseOutOfRange {
+        /// Offending index.
+        index: usize,
+        /// Number of poses.
+        num_poses: usize,
+    },
     /// A numeric parameter is not finite or outside its valid range.
     #[error("invalid parameter {name} = {value}")]
     InvalidParameter {
@@ -177,6 +185,11 @@ pub struct PgoEdge {
     pub t_ab_meas: SE3F64,
     /// Edge weight (multiplies the residual, so the cost by `weight²`). Use 1.0
     /// for sequential odometry edges and ≤1 for less-trusted loop edges.
+    ///
+    /// The residual stacks translation (metres) and rotation (radians); one
+    /// scalar weight cannot make them commensurate. On inconsistent data the
+    /// solution therefore depends on the units until the 6×6 information
+    /// follow-up.
     pub weight: f64,
 }
 
@@ -227,9 +240,8 @@ pub struct PgoResult {
     pub iterations: usize,
     /// Whether a stop test fired (cost at the rounding floor, relative cost,
     /// or relative gradient). Exhausting `max_iterations` or the damping
-    /// ceiling leaves this `false`. A component with no fixed pose is solved
-    /// only up to a global rigid transform, so `true` does not make its poses
-    /// unique; fix at least one pose per component.
+    /// ceiling leaves this `false`. A component with no fixed pose is anchored
+    /// at its lowest-index pose, so its gauge is fixed.
     pub converged: bool,
 }
 
@@ -244,8 +256,9 @@ pub struct PgoResult {
 ///
 /// * `poses` - World→camera poses, one per graph node.
 /// * `edges` - Relative-pose constraints. Out-of-range endpoints are ignored.
-/// * `fixed_pose_indices` - Poses to hold constant. Out-of-range indices are
-///   ignored; fix at least one pose per connected component.
+/// * `fixed_pose_indices` - Poses to hold constant. An out-of-range index is
+///   rejected; a component with no fixed pose is anchored at its
+///   lowest-index pose.
 /// * `params` - Trial budget, tolerances and initial damping.
 ///
 /// # Returns
@@ -261,6 +274,7 @@ pub struct PgoResult {
 /// non-finite values, [`PgoError::NoFreePoses`] when no pose is constrained
 /// by a non-constant edge (every pose is fixed, or only zero-weight, self-loop
 /// or out-of-range edges remain),
+/// [`PgoError::FixedPoseOutOfRange`] for a fixed index past the last pose,
 /// [`PgoError::InvalidParameter`] for invalid tolerances or initial damping,
 /// [`PgoError::NonFiniteCost`] when the initial or final cost is not finite,
 /// [`PgoError::NonFiniteGradient`] when the gradient norm is not finite, and
@@ -276,13 +290,29 @@ pub fn pose_graph_optimize(
     if poses.is_empty() {
         return Err(PgoError::EmptyPoses);
     }
+    if let Some(&index) = fixed_pose_indices
+        .iter()
+        .find(|&&index| index >= poses.len())
+    {
+        return Err(PgoError::FixedPoseOutOfRange {
+            index,
+            num_poses: poses.len(),
+        });
+    }
     let world_se3 = poses
         .iter()
         .enumerate()
         .map(|(index, pose)| pose.to_se3().ok_or(PgoError::NonFinitePose { pose: index }))
         .collect::<Result<Vec<_>, _>>()?;
-    let (local_se3, output_reference) = localize_components(&world_se3, edges, fixed_pose_indices);
-    let graph = Graph::new(local_se3, &world_se3, edges, fixed_pose_indices)?;
+    let (local_se3, output_reference, anchors) =
+        localize_components(&world_se3, edges, fixed_pose_indices);
+    let mut fixed = fixed_pose_indices.to_vec();
+    for anchor in anchors {
+        if !fixed.contains(&anchor) {
+            fixed.push(anchor);
+        }
+    }
+    let graph = Graph::new(local_se3, &world_se3, edges, &fixed)?;
     let mut states = graph.initial_states();
     let mut trial = states.clone();
     let initial_variable = graph
@@ -441,12 +471,13 @@ struct EdgeLinearization {
 }
 
 /// Map every pose touched by an active edge into its own component's local
-/// frame. Returns the local poses and the reference used for each pose.
+/// frame. Returns the local poses, the reference used for each pose, and the
+/// anchor pose of each component.
 fn localize_components(
     world_se3: &[SE3F64],
     edges: &[PgoEdge],
     fixed_pose_indices: &[usize],
-) -> (Vec<SE3F64>, Vec<SE3F64>) {
+) -> (Vec<SE3F64>, Vec<SE3F64>, Vec<usize>) {
     let num_poses = world_se3.len();
     let mut fixed = vec![false; num_poses];
     for &index in fixed_pose_indices {
@@ -471,6 +502,7 @@ fn localize_components(
 
     let mut local = world_se3.to_vec();
     let mut reference = vec![SE3F64::IDENTITY; num_poses];
+    let mut anchors = Vec::new();
     let mut visited = vec![false; num_poses];
     for start in 0..num_poses {
         if visited[start] || adjacency[start].is_empty() {
@@ -489,21 +521,22 @@ fn localize_components(
             }
         }
         // Prefer a fixed pose in this component, then the lowest-index pose.
-        let anchor = members
+        let anchor_index = members
             .iter()
             .copied()
             .filter(|&pose| fixed[pose])
             .min()
             .or_else(|| members.iter().copied().min())
             .unwrap_or(start);
-        let anchor = world_se3[anchor];
+        let anchor = world_se3[anchor_index];
         let anchor_inv = anchor.inverse();
         for &pose in &members {
             local[pose] = world_se3[pose] * anchor_inv;
             reference[pose] = anchor;
         }
+        anchors.push(anchor_index);
     }
-    (local, reference)
+    (local, reference, anchors)
 }
 
 impl Graph {
@@ -1016,62 +1049,92 @@ mod tests {
 
     #[test]
     fn analytic_jacobians_match_finite_differences() {
-        let truth = square(Vec3F64::new(2.0, -1.0, 0.5), 1.0);
-        let edges = loop_edges(&truth);
-        let initial = perturbed(&truth, 1.0);
-        let initial_se3: Vec<SE3F64> = initial.iter().map(se3).collect();
-        let graph = Graph::new(initial_se3.clone(), &initial_se3, &edges, &[]).expect("graph");
-        let states = graph.initial_states();
-        let edge = &graph.edges[0];
-        let (t_a, t_b) = (states[0], states[1]);
-        let linearization = edge.linearize(&t_a, &t_b);
-        let epsilon = 1e-6;
+        const ANGLES: [f64; 4] = [0.01, 1.0, 2.6, PI - 1e-3];
+        const EPSILON: f64 = 1e-6;
+        let truth: Vec<Pose3d> = (0..5)
+            .map(|index| pose_at(0.0, Vec3F64::new(index as f64, 0.0, 0.0)))
+            .collect();
+        let edges: Vec<PgoEdge> = (0..4)
+            .map(|index| PgoEdge {
+                pose_a: index,
+                pose_b: index + 1,
+                t_ab_meas: measurement(&truth, index, index + 1),
+                weight: 1.0,
+            })
+            .collect();
+        let axis = Vec3F64::new(0.3, -0.2, 1.0).normalize();
 
-        for axis in 0..DOF {
-            let mut plus = [0.0; DOF];
-            let mut minus = [0.0; DOF];
-            plus[axis] = epsilon;
-            minus[axis] = -epsilon;
-            let a_plus = SE3F64::lplus(
-                Vec3F64::new(plus[0], plus[1], plus[2]),
-                Vec3F64::new(plus[3], plus[4], plus[5]),
-                &t_a,
-            );
-            let a_minus = SE3F64::lplus(
-                Vec3F64::new(minus[0], minus[1], minus[2]),
-                Vec3F64::new(minus[3], minus[4], minus[5]),
-                &t_a,
-            );
-            let finite_difference =
-                (edge.residual(&a_plus, &t_b) - edge.residual(&a_minus, &t_b)) / (2.0 * epsilon);
-            for row in 0..DOF {
-                let expected = linearization.jac_a[(row, axis)];
-                assert!(
-                    (finite_difference[row] - expected).abs() < 1e-5,
-                    "a[{row}, {axis}]: finite {} analytic {expected}",
-                    finite_difference[row]
-                );
+        for angle in ANGLES {
+            let mut poses = truth.clone();
+            for (index, pose) in poses.iter_mut().enumerate().skip(1) {
+                let rotation = pose.rotation * SO3F64::exp(axis * (angle * index as f64)).matrix();
+                let center = pose.camera_centre() + Vec3F64::new(0.1 * index as f64, -0.05, 0.08);
+                *pose = Pose3d::new(rotation, -(rotation * center));
             }
+            let local_se3: Vec<SE3F64> = poses.iter().map(se3).collect();
+            let graph = Graph::new(local_se3.clone(), &local_se3, &edges, &[]).expect("graph");
+            let states = graph.initial_states();
 
-            let b_plus = SE3F64::lplus(
-                Vec3F64::new(plus[0], plus[1], plus[2]),
-                Vec3F64::new(plus[3], plus[4], plus[5]),
-                &t_b,
-            );
-            let b_minus = SE3F64::lplus(
-                Vec3F64::new(minus[0], minus[1], minus[2]),
-                Vec3F64::new(minus[3], minus[4], minus[5]),
-                &t_b,
-            );
-            let finite_difference =
-                (edge.residual(&t_a, &b_plus) - edge.residual(&t_a, &b_minus)) / (2.0 * epsilon);
-            for row in 0..DOF {
-                let expected = linearization.jac_b[(row, axis)];
+            for (edge_index, edge) in graph.edges.iter().enumerate() {
+                let t_a = *graph.pose(&edge.a, &states);
+                let t_b = *graph.pose(&edge.b, &states);
+                let (_, omega) = edge.raw_residual(&t_a, &t_b);
                 assert!(
-                    (finite_difference[row] - expected).abs() < 1e-5,
-                    "b[{row}, {axis}]: finite {} analytic {expected}",
-                    finite_difference[row]
+                    (omega.length() - angle).abs() < 1e-9,
+                    "{angle}: edge {edge_index} residual rotation {}",
+                    omega.length()
                 );
+                let linearization = edge.linearize(&t_a, &t_b);
+
+                for axis_index in 0..DOF {
+                    let mut plus = [0.0; DOF];
+                    let mut minus = [0.0; DOF];
+                    plus[axis_index] = EPSILON;
+                    minus[axis_index] = -EPSILON;
+                    let a_plus = SE3F64::lplus(
+                        Vec3F64::new(plus[0], plus[1], plus[2]),
+                        Vec3F64::new(plus[3], plus[4], plus[5]),
+                        &t_a,
+                    );
+                    let a_minus = SE3F64::lplus(
+                        Vec3F64::new(minus[0], minus[1], minus[2]),
+                        Vec3F64::new(minus[3], minus[4], minus[5]),
+                        &t_a,
+                    );
+                    let finite_difference = (edge.residual(&a_plus, &t_b)
+                        - edge.residual(&a_minus, &t_b))
+                        / (2.0 * EPSILON);
+                    for row in 0..DOF {
+                        let expected = linearization.jac_a[(row, axis_index)];
+                        assert!(
+                            (finite_difference[row] - expected).abs() < 1e-4,
+                            "{angle}: a[{row}, {axis_index}] finite {} analytic {expected}",
+                            finite_difference[row]
+                        );
+                    }
+
+                    let b_plus = SE3F64::lplus(
+                        Vec3F64::new(plus[0], plus[1], plus[2]),
+                        Vec3F64::new(plus[3], plus[4], plus[5]),
+                        &t_b,
+                    );
+                    let b_minus = SE3F64::lplus(
+                        Vec3F64::new(minus[0], minus[1], minus[2]),
+                        Vec3F64::new(minus[3], minus[4], minus[5]),
+                        &t_b,
+                    );
+                    let finite_difference = (edge.residual(&t_a, &b_plus)
+                        - edge.residual(&t_a, &b_minus))
+                        / (2.0 * EPSILON);
+                    for row in 0..DOF {
+                        let expected = linearization.jac_b[(row, axis_index)];
+                        assert!(
+                            (finite_difference[row] - expected).abs() < 1e-4,
+                            "{angle}: b[{row}, {axis_index}] finite {} analytic {expected}",
+                            finite_difference[row]
+                        );
+                    }
+                }
             }
         }
     }
@@ -1249,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn out_of_range_indices_are_ignored() {
+    fn out_of_range_edge_indices_are_ignored() {
         let truth = square(Vec3F64::new(0.0, 0.0, 0.0), 1.0);
         let edges = loop_edges(&truth);
         let initial = perturbed(&truth, 1.0);
@@ -1274,11 +1337,36 @@ mod tests {
             t_ab_meas: SE3F64::IDENTITY,
             weight: f64::NAN,
         });
-        let result = solve(&initial, &extended, &[0, 42]).expect("extended");
+        let result = solve(&initial, &extended, &[0]).expect("extended");
         assert_eq!(reference.poses, result.poses);
         assert_eq!(reference.initial_cost, result.initial_cost);
         assert_eq!(reference.final_cost, result.final_cost);
         assert_eq!(reference.iterations, result.iterations);
+    }
+
+    #[test]
+    fn out_of_range_fixed_indices_are_rejected() {
+        let truth = square(Vec3F64::ZERO, 1.0);
+        let edges = loop_edges(&truth);
+        let initial = perturbed(&truth, 1.0);
+        assert!(matches!(
+            solve(&initial, &edges, &[0, 42]),
+            Err(PgoError::FixedPoseOutOfRange {
+                index: 42,
+                num_poses: 4
+            })
+        ));
+    }
+
+    #[test]
+    fn unanchored_component_is_anchored_at_its_reference() {
+        let truth = square(Vec3F64::ZERO, 1.0);
+        let edges = loop_edges(&truth);
+        let initial = perturbed(&truth, 1.0);
+        let result = solve(&initial, &edges, &[]).expect("solve");
+        assert!(result.converged);
+        assert_eq!(result.poses[0], initial[0]);
+        assert!(max_pose_error(&result.poses, &truth) < 1e-8);
     }
 
     #[test]
@@ -1346,7 +1434,7 @@ mod tests {
     }
 
     #[test]
-    fn unit_scale_is_invariant() {
+    fn unit_scale_recovers_consistent_measurements() {
         let truth_m = square(Vec3F64::new(0.0, 0.0, 0.0), 1.0);
         let truth_mm = square(Vec3F64::new(0.0, 0.0, 0.0), 1_000.0);
         let edges_m = loop_edges(&truth_m);
@@ -1362,6 +1450,29 @@ mod tests {
         assert!((metric_error - millimetre_error).abs() < 1e-6);
         assert!(metric.final_cost < 1e-6 * metric.initial_cost);
         assert!(millimetres.final_cost < 1e-6 * millimetres.initial_cost);
+    }
+
+    #[test]
+    fn scalar_weights_are_unit_dependent_on_an_inconsistent_loop() {
+        let truth_m = square(Vec3F64::ZERO, 1.0);
+        let truth_mm = square(Vec3F64::ZERO, 1_000.0);
+        let mut edges_m = loop_edges(&truth_m);
+        let mut edges_mm = loop_edges(&truth_mm);
+        // The loop edge (0, 3) disagrees with the chain by 0.2 m.
+        edges_m[3].t_ab_meas.t += Vec3F64::new(0.2, 0.0, 0.0);
+        edges_mm[3].t_ab_meas.t += Vec3F64::new(200.0, 0.0, 0.0);
+
+        let metric = solve(&perturbed(&truth_m, 1.0), &edges_m, &[0]).expect("metric");
+        let millimetres = solve(&perturbed(&truth_mm, 1_000.0), &edges_mm, &[0]).expect("mm");
+        assert!(metric.converged && millimetres.converged);
+
+        let metric_center = metric.poses[3].camera_centre();
+        let millimetre_center = millimetres.poses[3].camera_centre() / 1_000.0;
+        let difference = (metric_center - millimetre_center).length();
+        assert!(
+            difference > 1e-6,
+            "scalar weights made the two scales agree: {difference:e}"
+        );
     }
 
     #[test]
