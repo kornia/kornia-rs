@@ -67,10 +67,11 @@ _CV2_BORDERS = {
     "size",
     [(3, 3), (5, 5), (7, 7), (4, 4), (6, 6), (3, 5), (7, 3), (5, 11), (1, 5), (5, 1)],
 )
-def test_ellipse_matches_cv2(op, border, size):
-    """``kernel="ellipse"`` matches ``cv2.getStructuringElement(MORPH_ELLIPSE)``
-    through dilate / erode (#1382). ``size`` is ``(height, width)``; cv2 takes
-    ``(width, height)``. BORDER_WRAP is left out: cv2 morphology rejects it."""
+def test_ellipse_matches_reference(op, border, size):
+    """``kernel="ellipse"`` dilate / erode match a reference implementation of
+    the centred ellipse, for every border mode and kernel size (#1382).
+    ``size`` is ``(height, width)``; the reference takes ``(width, height)``.
+    The wrap border is left out: the reference rejects it."""
     cv2 = pytest.importorskip("cv2")
     h, w = size
     a = np.random.default_rng(0).integers(0, 256, size=(41, 63, 3), dtype=np.uint8)

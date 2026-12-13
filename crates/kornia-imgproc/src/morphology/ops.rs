@@ -293,11 +293,11 @@ mod tests {
         assert_eq!(data[0], 0);
     }
 
-    /// Expected masks from OpenCV 5.1.0:
-    /// `cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width, height))`.
+    /// Exact masks: one centred run of ones per row, anchored at
+    /// `Kernel::pad()`, halves rounded to even.
     #[test]
     #[rustfmt::skip]
-    fn test_ellipse_kernel_matches_opencv() {
+    fn test_ellipse_kernel_matches_reference() {
         let cases: [(usize, usize, &[u8]); 7] = [
             (3, 3, &[
                 0, 1, 0,
@@ -320,7 +320,7 @@ mod tests {
                 0, 1, 1, 1, 1, 1, 0,
                 0, 0, 0, 1, 0, 0, 0,
             ]),
-            // Even size: anchored at (2, 2) like Kernel::pad(), as in OpenCV.
+            // Even size: anchored at (2, 2) like Kernel::pad().
             (4, 4, &[
                 0, 0, 1, 0,
                 1, 1, 1, 1,
@@ -355,7 +355,7 @@ mod tests {
 
     /// Dilating one bright pixel must draw the kernel centred on that pixel
     /// (before the fix, the shape was shifted towards the bottom-right).
-    /// Expected output from OpenCV 5.1.0 `cv2.dilate` with `BORDER_CONSTANT`, 0.
+    /// Constant border, value 0.
     #[test]
     fn test_dilate_ellipse_is_centred() -> Result<(), ImageError> {
         let size = ImageSize {

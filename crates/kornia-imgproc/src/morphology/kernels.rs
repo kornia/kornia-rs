@@ -23,8 +23,8 @@ pub enum KernelShape {
 
     /// An ellipse (or circle) shaped structuring element.
     ///
-    /// Matches OpenCV's `MORPH_ELLIPSE`: each row holds one run of ones
-    /// centred on the kernel anchor (see [`ellipse_kernel`]).
+    /// Each row holds one run of ones centred on the kernel anchor (see
+    /// [`ellipse_kernel`]).
     Ellipse {
         /// * `width` - The width of the ellipse.
         width: usize,
@@ -151,16 +151,15 @@ pub fn cross_kernel(size: usize) -> Kernel {
 
 /// Create an ellipse structuring element.
 ///
-/// Matches OpenCV's `getStructuringElement(MORPH_ELLIPSE, (width, height))`
-/// cell for cell. Each row `i` is filled with one run of ones centred on the
-/// anchor column `width / 2`. Its half-length is
-/// `round(c * sqrt(1 - (dy / r)^2))`, with `r = height / 2`,
-/// `c = width / 2` and `dy = i - r`. The centre is the same
-/// `(height / 2, width / 2)` anchor that [`Kernel::pad`] uses. Odd sizes are
-/// symmetric about it, so dilate and erode do not shift the image. Even sizes
-/// cannot be, as in OpenCV: an even height puts one more row above the anchor
-/// than below it, and an even width one more column left of it than right of
-/// it, except in a one-row kernel, which is the anchor cell alone.
+/// Each row `i` is filled with one run of ones centred on the anchor column
+/// `width / 2`. Its half-length is `round(c * sqrt(1 - (dy / r)^2))`, with
+/// `r = height / 2`, `c = width / 2`, `dy = i - r` and halves rounded to even.
+/// The centre is the same `(height / 2, width / 2)` anchor that
+/// [`Kernel::pad`] uses. Odd sizes are symmetric about it, so dilate and erode
+/// do not shift the image. Even sizes cannot be: an even height puts one more
+/// row above the anchor than below it, and an even width one more column left
+/// of it than right of it, except in a one-row kernel, which is the anchor
+/// cell alone.
 ///
 /// # Arguments
 ///
@@ -181,16 +180,16 @@ pub fn ellipse_kernel(width: usize, height: usize) -> Kernel {
         };
     }
 
-    // Anchor column and vertical radius (integer division, as in OpenCV).
+    // Anchor column and vertical radius (integer division).
     let c = width / 2;
     let r = (height / 2) as f64;
-    // A 1-row kernel has r = 0; OpenCV uses 0 here, which leaves one centre cell.
+    // A 1-row kernel has r = 0; 1/r^2 is taken as 0, which leaves one centre cell.
     let inv_r2 = if r > 0.0 { 1.0 / (r * r) } else { 0.0 };
 
     for (i, row) in data.chunks_exact_mut(width).enumerate() {
         let dy = i as f64 - r;
         // |dy| <= r for every row, so the square root is real and dx is in 0..=c.
-        // OpenCV's cvRound rounds halves to even.
+        // Halves round to even.
         let dx = (c as f64 * ((r * r - dy * dy) * inv_r2).sqrt()).round_ties_even() as usize;
         let start = c.saturating_sub(dx);
         let end = (c + dx + 1).min(width);
