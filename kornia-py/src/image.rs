@@ -1275,11 +1275,14 @@ impl PyImageApi {
         if n_bytes != b.len() * std::mem::size_of::<T>() {
             return Err(value_err("array dtype does not match the image dtype"));
         }
+        if b.is_empty() {
+            let bytes = backing::AlignedBytes::uninit(n_bytes)?;
+            return Ok(Self::from_owned_bytes(bytes, dtype, [h, w, c], cs, mode));
+        }
         if b.is_c_contiguous() {
-            // SAFETY: `b` is C-contiguous with exactly `n_bytes` bytes of element data starting
-            // at `data()` (checked above; a byte slice requires alignment 1), kept alive by
-            // `Bound`, and the caller guarantees no concurrent writes to `b` during ingest
-            // (`gil_used = false`).
+            // SAFETY: `b` is non-empty and C-contiguous with `n_bytes` bytes starting at `data()`
+            // (checked above; byte slice requires alignment 1), kept alive by `Bound`, and the
+            // caller guarantees no concurrent writes to `b` during ingest (`gil_used = false`).
             let src = unsafe { std::slice::from_raw_parts(b.data() as *const u8, n_bytes) };
             let bytes = backing::AlignedBytes::from_slice(src)?;
             return Ok(Self::from_owned_bytes(bytes, dtype, [h, w, c], cs, mode));
@@ -1304,9 +1307,6 @@ impl PyImageApi {
         // into the owned buffer in logical (row-major) order — one copy, no
         // intermediate contiguous numpy array.
         let mut bytes = backing::AlignedBytes::uninit(n_bytes)?;
-        if b.is_empty() {
-            return Ok(Self::from_owned_bytes(bytes, dtype, [h, w, c], cs, mode));
-        }
         // SAFETY: `bytes` uniquely owns `n_bytes = b.len() * size_of::<T>()` bytes at a 64-byte
         // (hence `T`-) aligned address and has exclusive mutable access; viewing as
         // `MaybeUninit<T>` makes no initialisation claim.
@@ -1319,8 +1319,17 @@ impl PyImageApi {
 
         let strides = b.strides();
         let item_size = std::mem::size_of::<T>() as isize;
-        // Every supported dtype (`u8`, `u16`, `f32`, `i32`) has `align_of::<T>() == size_of::<T>()`,
-        // so `elems_aligned` above guarantees every stride is a multiple of `item_size`.
+        // Every supported dtype (`u8`, `u16`, `f32`, `i32`) has `align_of::<T>() >= size_of::<T>()`
+        // and `align_of::<T>() % size_of::<T>() == 0`, so `elems_aligned` above guarantees every
+        // stride is a multiple of `item_size`. Fail compilation if a future dtype violates this.
+        const {
+            assert!(
+                std::mem::size_of::<T>() > 0
+                    && std::mem::align_of::<T>() >= std::mem::size_of::<T>()
+                    && std::mem::align_of::<T>().is_multiple_of(std::mem::size_of::<T>()),
+                "elems_aligned checks align_of::<T>(), which implies stride % size_of::<T>() == 0 only when align_of::<T>() is a non-zero multiple of size_of::<T>()",
+            );
+        }
         debug_assert!(strides.iter().all(|&st| st % item_size == 0));
         let elem_stride_0 = strides[0] / item_size;
         let elem_stride_1 = strides[1] / item_size;
@@ -1365,6 +1374,98 @@ impl PyImageApi {
             }
         }
 
+        /// Gather `c == 1` pixels spaced by a compile-time constant stride `STRIDE > 0`
+        /// so LLVM emits de-interleaved vector loads rather than a scalar gather loop.
+        ///
+        /// # Safety
+        ///
+        /// Same preconditions as [`gather_fixed_channels`] with `C == 1` and `elem_stride_1 == STRIDE as isize`.
+        #[inline(always)]
+        unsafe fn gather_c1_const_stride<T: Copy, const STRIDE: usize>(
+            dst: &mut [std::mem::MaybeUninit<T>],
+            src_base: *const T,
+            w: usize,
+            elem_stride_0: isize,
+        ) {
+            for (y, dst_row) in dst.chunks_exact_mut(w).enumerate() {
+                // SAFETY: Caller guarantees every `row_src.add(STRIDE * x)` (`x < w`) stays in-bounds
+                // and `T`-aligned inside numpy's live buffer with no concurrent writes (`gil_used = false`).
+                unsafe {
+                    let row_src = src_base.offset(y as isize * elem_stride_0);
+                    for (x, dst_elem) in dst_row.iter_mut().enumerate() {
+                        dst_elem.write(*row_src.add(STRIDE * x));
+                    }
+                }
+            }
+        }
+
+        const COL_TILE: usize = 16;
+        const MIN_COL_TILE_STRIDE: usize = 8;
+
+        /// Gather column-contiguous (`c == 1`, `elem_stride_0 == 1`) views in `COL_TILE x COL_TILE`
+        /// L1 tiles so transposed inputs (`gray.T`) stream contiguous source chunks rather than
+        /// thrashing cache lines.
+        ///
+        /// # Safety
+        ///
+        /// Same preconditions as [`gather_fixed_channels`] with `C == 1`, `dst.len() == h * w`,
+        /// and `elem_stride_0 == 1`.
+        #[inline(always)]
+        unsafe fn gather_c1_col_tiled<T: Copy, const TILE: usize>(
+            dst: &mut [std::mem::MaybeUninit<T>],
+            src_base: *const T,
+            h: usize,
+            w: usize,
+            elem_stride_1: isize,
+        ) {
+            let copy_rect = |dst: &mut [std::mem::MaybeUninit<T>],
+                             ys: std::ops::Range<usize>,
+                             xs: std::ops::Range<usize>| {
+                for y in ys {
+                    let dst_row = &mut dst[y * w + xs.start..y * w + xs.end];
+                    for (dx, dst_elem) in dst_row.iter_mut().enumerate() {
+                        let x = xs.start + dx;
+                        // SAFETY: Caller guarantees `(y < h, x < w, elem_stride_0 == 1)` stays
+                        // in-bounds and `T`-aligned with no concurrent writes (`gil_used = false`).
+                        let v =
+                            unsafe { *src_base.offset(x as isize * elem_stride_1 + y as isize) };
+                        dst_elem.write(v);
+                    }
+                }
+            };
+            let mut tile = [[std::mem::MaybeUninit::<T>::uninit(); TILE]; TILE];
+            let mut y0 = 0;
+            while y0 + TILE <= h {
+                let mut x0 = 0;
+                while x0 + TILE <= w {
+                    for (dx, tile_col) in tile.iter_mut().enumerate() {
+                        // SAFETY: `y0 + TILE <= h` and `x0 + dx < w`, so the `TILE` consecutive
+                        // column elements are in-bounds and `T`-aligned (`gil_used = false`);
+                        // `tile_col` is stack-local and disjoint from `src_base`.
+                        unsafe {
+                            let col_src =
+                                src_base.offset((x0 + dx) as isize * elem_stride_1 + y0 as isize);
+                            std::ptr::copy_nonoverlapping(
+                                col_src as *const std::mem::MaybeUninit<T>,
+                                tile_col.as_mut_ptr(),
+                                TILE,
+                            );
+                        }
+                    }
+                    for dy in 0..TILE {
+                        let dst_row = &mut dst[(y0 + dy) * w + x0..(y0 + dy) * w + x0 + TILE];
+                        for (dst_elem, col) in dst_row.iter_mut().zip(tile.iter()) {
+                            *dst_elem = col[dy];
+                        }
+                    }
+                    x0 += TILE;
+                }
+                copy_rect(dst, y0..y0 + TILE, x0..w);
+                y0 += TILE;
+            }
+            copy_rect(dst, y0..h, 0..w);
+        }
+
         if elem_stride_1 == c as isize && (c == 1 || elem_stride_2 == 1) {
             // Entire rows are contiguous (e.g. `arr[::2, :, :]`, `arr[::-1, :, :]`, `gray[::2, :]`).
             let row_len = w * c;
@@ -1385,21 +1486,50 @@ impl PyImageApi {
             // keep all `(y < h, x < w, ch < c)` reads in-bounds and `T`-aligned inside numpy's
             // live buffer while the caller guarantees no concurrent writes (`gil_used = false`).
             match c {
-                1 if elem_stride_1 == 2 => {
-                    // Constant stride-2 single-channel gather (e.g. `gray[:, ::2]`): exposing the
-                    // compile-time step lets LLVM vectorize de-interleave while reading only the
-                    // viewed elements through raw pointers (no shared slice spans skipped odd elements).
+                1 if elem_stride_1 == -1 => {
+                    // Contiguous backwards row (`gray[:, ::-1]`): copy viewed span via raw pointer
+                    // then reverse inside owned `dst_row` so LLVM vectorizes memcpy + shuffle.
                     for (y, dst_row) in dst.chunks_exact_mut(w).enumerate() {
-                        // SAFETY: `b` is non-empty (`y < h`, `w >= 1`), `elem_stride_1 == 2`, and
-                        // `elems_aligned` keeps every `row_src.add(2 * x)` (`x < w`) in-bounds and
-                        // `T`-aligned inside numpy's live buffer while the caller guarantees no
-                        // concurrent writes to the viewed elements (`gil_used = false`).
+                        // SAFETY: `b` is non-empty (`y < h`, `w >= 1`) and `elem_stride_1 == -1`
+                        // visits `[row_end - (w - 1) ..= row_end]` with no skipped elements; `dst`
+                        // is freshly allocated and disjoint from `src_base` (`gil_used = false`).
                         unsafe {
-                            let row_src = src_base.offset(y as isize * elem_stride_0);
-                            for (x, dst_elem) in dst_row.iter_mut().enumerate() {
-                                dst_elem.write(*row_src.add(2 * x));
-                            }
+                            let row_first = src_base.offset(y as isize * elem_stride_0).sub(w - 1);
+                            std::ptr::copy_nonoverlapping(
+                                row_first as *const std::mem::MaybeUninit<T>,
+                                dst_row.as_mut_ptr(),
+                                w,
+                            );
                         }
+                        dst_row.reverse();
+                    }
+                }
+                1 if elem_stride_1 == 2 => {
+                    // SAFETY: `c == 1 && elem_stride_1 == 2` (`gray[:, ::2]`); preconditions hold (above).
+                    unsafe {
+                        gather_c1_const_stride::<T, 2>(dst, src_base, w, elem_stride_0);
+                    }
+                }
+                1 if elem_stride_1 == 3 => {
+                    // SAFETY: `c == 1 && elem_stride_1 == 3` (`rgb[:, :, :1]`); preconditions hold (above).
+                    unsafe {
+                        gather_c1_const_stride::<T, 3>(dst, src_base, w, elem_stride_0);
+                    }
+                }
+                1 if elem_stride_1 == 4 => {
+                    // SAFETY: `c == 1 && elem_stride_1 == 4` (`rgba[:, :, :1]`); preconditions hold (above).
+                    unsafe {
+                        gather_c1_const_stride::<T, 4>(dst, src_base, w, elem_stride_0);
+                    }
+                }
+                1 if elem_stride_0 == 1
+                    && elem_stride_1.unsigned_abs() >= MIN_COL_TILE_STRIDE
+                    && h >= COL_TILE
+                    && w >= COL_TILE =>
+                {
+                    // SAFETY: `c == 1`, `elem_stride_0 == 1` (`gray.T`); preconditions hold (above).
+                    unsafe {
+                        gather_c1_col_tiled::<T, COL_TILE>(dst, src_base, h, w, elem_stride_1);
                     }
                 }
                 1 => {

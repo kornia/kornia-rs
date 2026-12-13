@@ -155,6 +155,7 @@ def test_from_numpy_strided_single_gather_bypasses_ascontiguousarray(monkeypatch
     aligned_cases = [
         (gray.T, np.ascontiguousarray(gray.T).reshape(12, 8, 1)),
         (gray[:, ::2], np.ascontiguousarray(gray[:, ::2]).reshape(8, 6, 1)),
+        (gray[:, ::-2], np.ascontiguousarray(gray[:, ::-2]).reshape(8, 6, 1)),
         (gray[:, ::-1], np.ascontiguousarray(gray[:, ::-1]).reshape(8, 12, 1)),
         (c2[:, ::2, :], np.ascontiguousarray(c2[:, ::2, :])),
         (rgb[:, :, ::-1], np.ascontiguousarray(rgb[:, :, ::-1])),
@@ -199,6 +200,7 @@ def test_from_numpy_strided_single_gather_bypasses_ascontiguousarray(monkeypatch
         "c1_col_flip",
         "c1_transpose",
         "c1_rgb_ch0",
+        "c1_rgba_ch0",
         "c1_col_broadcast",
         "c3_col_slice",
         "c3_transpose",
@@ -244,6 +246,7 @@ def test_from_numpy_gather_branches_wider_dtypes(dtype, branch_case):
         "c1_col_flip": (gray[:, ::-1], (8, 12, 1)),
         "c1_transpose": (gray.T, (12, 8, 1)),
         "c1_rgb_ch0": (rgb[:, :, :1], (8, 12, 1)),
+        "c1_rgba_ch0": (rgba[:, :, :1], (8, 12, 1)),
         "c1_col_broadcast": (np.broadcast_to(gray[:, :1], (8, 12)), (8, 12, 1)),
         "c3_col_slice": (rgb[:, ::2, :], (8, 6, 3)),
         "c3_transpose": (rgb.transpose(1, 0, 2), (12, 8, 3)),
@@ -269,3 +272,190 @@ def test_from_numpy_gather_branches_wider_dtypes(dtype, branch_case):
         orig_val = view.flat[0]
         view.flat[0] = dtype(99 if not np.issubdtype(dtype, np.floating) else 99.5)
         assert out.flat[0] == orig_val
+
+
+def _make_typed_values(rng: np.random.Generator, n: int, dtype: np.dtype) -> np.ndarray:
+    if np.issubdtype(dtype, np.floating):
+        return (rng.integers(-200, 200, size=n, dtype=np.int32).astype(dtype)) * dtype(0.25)
+    info = np.iinfo(dtype)
+    low = max(info.min, -500)
+    high = min(info.max, 500)
+    return rng.integers(low, high + 1, size=n, dtype=dtype)
+
+
+def _assert_from_numpy_matches_contiguous(view: np.ndarray, dtype: np.dtype) -> None:
+    expected_shape = (view.shape[0], view.shape[1], 1) if view.ndim == 2 else view.shape
+    expected = np.ascontiguousarray(view).reshape(expected_shape)
+    img = Image.from_numpy(view, copy=False)
+    out = img.numpy()
+    assert out.shape == expected_shape
+    assert out.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32, np.int32])
+@pytest.mark.parametrize("width", [1, 2, 7, 12, 13])
+def test_from_numpy_negative_step_two_2d(dtype, width):
+    """Explicitly cover gray[:, ::-2] across even, odd, and width-1 shapes and all dtypes."""
+    rng = np.random.default_rng(100 + width)
+    gray = _make_typed_values(rng, 5 * width, dtype).reshape(5, width)
+    view = gray[:, ::-2]
+    expected_shape = (view.shape[0], view.shape[1], 1)
+    expected = np.ascontiguousarray(view).reshape(expected_shape)
+    img = Image.from_numpy(view, copy=False)
+    out = img.numpy()
+    assert out.shape == expected_shape
+    assert out.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(out, expected)
+    if view.size > 0 and view.flags.writeable:
+        orig_val = view.flat[0]
+        sentinel = dtype(99 if not np.issubdtype(dtype, np.floating) else 99.5)
+        if sentinel == orig_val:
+            sentinel = dtype(98 if not np.issubdtype(dtype, np.floating) else 98.5)
+        view.flat[0] = sentinel
+        if view.flags.c_contiguous and view.flags.aligned:
+            assert out.flat[0] == sentinel
+        else:
+            assert out.flat[0] == orig_val
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32, np.int32])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_from_numpy_seeded_strided_fuzz(dtype, seed):
+    """Seeded randomized equivalence against np.ascontiguousarray for complex strided views."""
+    rng = np.random.default_rng(1000 * seed + int(np.dtype(dtype).num))
+    itemsize = np.dtype(dtype).itemsize
+
+    # 1. Explicit negative-step-2 slice on rectangular 2D array (`gray[:, ::-2]`).
+    h, w = int(rng.integers(5, 17)), int(rng.integers(5, 17))
+    gray = _make_typed_values(rng, h * w, dtype).reshape(h, w)
+    _assert_from_numpy_matches_contiguous(gray[:, ::-2], dtype)
+
+    # 2. Random slices, flips, and axis permutations on 2D and 3D arrays.
+    for _ in range(8):
+        if rng.integers(0, 2) == 0:
+            bh, bw = int(rng.integers(6, 18)), int(rng.integers(6, 18))
+            base = _make_typed_values(rng, bh * bw, dtype).reshape(bh, bw)
+            if rng.integers(0, 2) == 1:
+                base = base.T
+            slices = []
+            for dim_len in base.shape:
+                step = int(rng.choice([-3, -2, -1, 1, 2, 3]))
+                if step < 0:
+                    start = int(rng.integers(dim_len // 2, dim_len))
+                    stop = int(rng.integers(0, max(1, dim_len // 2))) if rng.integers(0, 2) == 0 else None
+                else:
+                    start = int(rng.integers(0, max(1, dim_len // 2)))
+                    stop = int(rng.integers(start, dim_len + 1))
+                slices.append(slice(start, stop, step))
+            _assert_from_numpy_matches_contiguous(base[tuple(slices)], dtype)
+        else:
+            bh, bw, bc = (
+                int(rng.integers(4, 12)),
+                int(rng.integers(4, 12)),
+                int(rng.integers(1, 6)),
+            )
+            base = _make_typed_values(rng, bh * bw * bc, dtype).reshape(bh, bw, bc)
+            perm = tuple(int(x) for x in rng.permutation(3))
+            transposed = base.transpose(perm)
+            slices = []
+            for axis, dim_len in enumerate(transposed.shape):
+                step = int(rng.choice([-3, -2, -1, 1, 2, 3]))
+                if axis == 2 and dim_len == 1 and step < 0:
+                    step = -1
+                if step < 0:
+                    start = int(rng.integers(max(0, dim_len // 2), dim_len))
+                    stop = None if rng.integers(0, 2) == 0 else int(rng.integers(0, max(1, dim_len // 2)))
+                else:
+                    start = int(rng.integers(0, max(1, dim_len // 2)))
+                    stop = int(rng.integers(start + (1 if axis == 2 else 0), dim_len + 1))
+                slices.append(slice(start, stop, step))
+            view = transposed[tuple(slices)]
+            if view.shape[2] == 0:
+                view = transposed[:, :, :1]
+            _assert_from_numpy_matches_contiguous(view, dtype)
+
+    # 3. Overlapping `as_strided` views (2D sliding windows, 3D overlapping/broadcast strides,
+    #    and negative-stride overlapping windows staying strictly inside base bounds).
+    flat = _make_typed_values(rng, 128, dtype)
+    # 2D forward overlap (e.g. strides=(1*item, 1*item) or (2*item, 1*item))
+    overlap_2d = np.lib.stride_tricks.as_strided(
+        flat[:64],
+        shape=(7, 9),
+        strides=(int(rng.choice([0, 1, 2])) * itemsize, 1 * itemsize),
+    )
+    _assert_from_numpy_matches_contiguous(overlap_2d, dtype)
+
+    # 2D negative overlapping view anchored at index 63
+    neg_overlap_2d = np.lib.stride_tricks.as_strided(
+        flat[63:64],
+        shape=(6, 8),
+        strides=(-2 * itemsize, -1 * itemsize),
+    )
+    _assert_from_numpy_matches_contiguous(neg_overlap_2d, dtype)
+
+    # 3D overlapping view across (H, W, C) with C in 1..5
+    for c in (1, 2, 3, 4, 5):
+        overlap_3d = np.lib.stride_tricks.as_strided(
+            flat[32:33],
+            shape=(4, 5, c),
+            strides=(
+                int(rng.choice([0, 1, 3])) * itemsize,
+                int(rng.choice([-2, 1, 2])) * itemsize,
+                int(rng.choice([-1, 0, 1])) * itemsize,
+            ),
+        )
+        _assert_from_numpy_matches_contiguous(overlap_3d, dtype)
+
+    # 4. Size-1 dimensions with odd / arbitrary element-aligned and byte-misaligned strides.
+    aligned_buf = _make_typed_values(rng, 64, dtype)
+    for size1_axis in (0, 1, 2):
+        odd_elems = int(rng.choice([-7, -5, -3, 0, 3, 5, 7]))
+        s0, s1, s2 = 6 * itemsize, 2 * itemsize, 1 * itemsize
+        if size1_axis == 0:
+            shape = (1, 5, 3)
+            strides = (odd_elems * itemsize, s1, s2)
+        elif size1_axis == 1:
+            shape = (5, 1, 3)
+            strides = (s0, odd_elems * itemsize, s2)
+        else:
+            shape = (4, 5, 1)
+            strides = (s0, s1, odd_elems * itemsize)
+        v_aligned_s1 = np.lib.stride_tricks.as_strided(aligned_buf[:1], shape=shape, strides=strides)
+        _assert_from_numpy_matches_contiguous(v_aligned_s1, dtype)
+
+    # Size-1 2D shape with odd element stride (`copy_numpy_into_owned` gathers via `c == 1`)
+    v_2d_s1 = np.lib.stride_tricks.as_strided(
+        aligned_buf[:1],
+        shape=(6, 1),
+        strides=(2 * itemsize, int(rng.choice([-3, 3, 5])) * itemsize),
+    )
+    _assert_from_numpy_matches_contiguous(v_2d_s1, dtype)
+
+    # Odd byte strides on size-1 dimensions: keep non-singleton axes element-aligned
+    # (so wider dtypes still exercise `elems_aligned == false` strictly via the size-1 stride)
+    # and also test packed-record odd-byte strides.
+    aligned_grid = _make_typed_values(rng, 4 * 5 * 3, dtype).reshape(4, 5, 3)
+    rec = np.zeros(
+        (5, 5, 3),
+        dtype=np.dtype([("val", dtype), ("pad", "u1", 1)], align=False),
+    )
+    rec["val"] = _make_typed_values(rng, 5 * 5 * 3, dtype).reshape(5, 5, 3)
+    raw_field = rec["val"]
+    for base_arr in (aligned_grid, raw_field):
+        for axis_shape, odd_bytes in [((1, 4, 3), 5), ((4, 1, 3), 7), ((4, 3, 1), 3)]:
+            st = list(base_arr.strides)
+            for ax, dim in enumerate(axis_shape):
+                if dim == 1:
+                    st[ax] = odd_bytes
+            v_odd_byte = np.lib.stride_tricks.as_strided(base_arr, shape=axis_shape, strides=tuple(st))
+            _assert_from_numpy_matches_contiguous(v_odd_byte, dtype)
+
+    # 5. Tile-boundary transpose shapes around 16x16 (`elem_stride_0 == 1`, positive & negative
+    #    column strides) and small width-1 / odd row-reversals (`elem_stride_1 == -1`).
+    for th, tw in [(15, 15), (16, 16), (17, 19), (33, 65)]:
+        t_base = _make_typed_values(rng, th * tw, dtype).reshape(th, tw)
+        _assert_from_numpy_matches_contiguous(t_base.T, dtype)
+        _assert_from_numpy_matches_contiguous(t_base[::-1, :].T, dtype)
+        _assert_from_numpy_matches_contiguous(t_base[:, ::-1], dtype)
+    _assert_from_numpy_matches_contiguous(_make_typed_values(rng, 5, dtype).reshape(5, 1)[:, ::-1], dtype)
