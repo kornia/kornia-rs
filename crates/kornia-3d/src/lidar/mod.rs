@@ -660,7 +660,7 @@ impl LaserScan {
     /// [`LidarError::LengthMismatch`] if `intensities` is neither empty nor
     /// one per beam; [`LidarError::NonFiniteTime`] if the scan has beams and
     /// `time_increment` is not finite; [`LidarError::NonFiniteAngle`] if
-    /// `angle_min` or `angle_increment` is not finite.
+    /// `angle_min` or `angle_increment` is not finite, even for an empty scan.
     pub fn to_scan(&self) -> Result<Scan, LidarError> {
         let n = self.ranges.len();
         let with_i = !self.intensities.is_empty();

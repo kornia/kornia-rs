@@ -375,6 +375,38 @@ fn laser_scan_rejects_non_finite_angles() {
 }
 
 #[test]
+fn laser_scan_validates_header_angles_on_empty_scans() {
+    let empty = LaserScan::default();
+    assert!(empty.to_scan().unwrap().is_empty());
+
+    let empty = LaserScan {
+        time_increment: f32::NAN,
+        ..empty
+    };
+    assert!(empty.to_scan().unwrap().is_empty());
+
+    let invalid_min = LaserScan {
+        angle_min: f32::NAN,
+        ..empty.clone()
+    };
+    assert_eq!(
+        invalid_min.to_scan(),
+        Err(LidarError::NonFiniteAngle { field: "angle_min" })
+    );
+
+    let invalid_increment = LaserScan {
+        angle_increment: f32::INFINITY,
+        ..empty
+    };
+    assert_eq!(
+        invalid_increment.to_scan(),
+        Err(LidarError::NonFiniteAngle {
+            field: "angle_increment"
+        })
+    );
+}
+
+#[test]
 fn laser_scan_rejects_non_finite_time_increment() {
     for dt in [f32::NAN, f32::INFINITY] {
         let mut l = laser(vec![1.0; 4], vec![]);
