@@ -117,6 +117,12 @@ pub enum LidarError {
         /// Index of the first such point.
         index: usize,
     },
+    /// A laser scan angle parameter is NaN or infinite.
+    #[error("{field} is not finite")]
+    NonFiniteAngle {
+        /// Name of the invalid angle field.
+        field: &'static str,
+    },
 }
 
 /// One lidar sweep: points with a capture time each.
@@ -584,13 +590,16 @@ fn transform_into(dst: &mut Vec<[f64; 3]>, points: &[[f64; 3]], pose: SE3F64) {
 pub fn constant_velocity(delta: SE3F64, t0: f64, t1: f64) -> impl Fn(f64) -> SE3F64 + Sync {
     let (upsilon, omega) = delta.log();
     let dt = t1 - t0;
-    let inv_dt = if dt.is_finite() && dt > 0.0 {
-        1.0 / dt
-    } else {
-        0.0
-    };
+    let valid_span = dt.is_finite() && dt > 0.0;
+    let inv_dt = 1.0 / dt;
+    let finite_inv_dt = (valid_span && inv_dt.is_finite()).then_some(inv_dt);
     move |t| {
-        let s = (t - t0) * inv_dt;
+        let s = match finite_inv_dt {
+            Some(inv_dt) => (t - t0) * inv_dt,
+            // A tiny positive duration can have an infinite reciprocal.
+            None if valid_span => (t - t0) / dt,
+            None => return SE3F64::IDENTITY,
+        };
         SE3F64::exp(upsilon * s, omega * s)
     }
 }
@@ -652,8 +661,9 @@ impl LaserScan {
     /// # Errors
     ///
     /// [`LidarError::LengthMismatch`] if `intensities` is neither empty nor
-    /// one per beam; [`LidarError::NonFiniteTime`] if `time_increment` is
-    /// not finite.
+    /// one per beam; [`LidarError::NonFiniteTime`] if the scan has beams and
+    /// `time_increment` is not finite; [`LidarError::NonFiniteAngle`] if
+    /// `angle_min` or `angle_increment` is not finite, even for an empty scan.
     pub fn to_scan(&self) -> Result<Scan, LidarError> {
         let n = self.ranges.len();
         let with_i = !self.intensities.is_empty();
@@ -666,6 +676,14 @@ impl LaserScan {
         }
         if !self.time_increment.is_finite() && n > 0 {
             return Err(LidarError::NonFiniteTime { index: 0 });
+        }
+        if !self.angle_min.is_finite() {
+            return Err(LidarError::NonFiniteAngle { field: "angle_min" });
+        }
+        if !self.angle_increment.is_finite() {
+            return Err(LidarError::NonFiniteAngle {
+                field: "angle_increment",
+            });
         }
         let mut points = Vec::with_capacity(n);
         let mut times = Vec::with_capacity(n);

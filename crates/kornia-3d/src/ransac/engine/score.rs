@@ -1,9 +1,9 @@
 //! Candidate scores and the incumbent hypothesis.
 //!
 //! A [`Score`] separates the *objective*, which orders candidates, from the
-//! *support*, the number of inliers at the run's threshold. Termination,
-//! output masks and SPRT calibration read the support; only the incumbent's
-//! replacement rule reads the objective.
+//! *support*, the number of inliers at the run's threshold. Termination and
+//! output masks read the support; only the incumbent's replacement rule reads
+//! the objective.
 
 /// Tie rule shared by pruning and acceptance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

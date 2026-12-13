@@ -62,6 +62,7 @@ def bundle_adjust_affine(
 class PnPSolverMethod:
     EPnP: PnPSolverMethod
     AP3P: PnPSolverMethod
+    P3P: PnPSolverMethod
 
 def find_homography(
     pts1: npt.NDArray[np.float64],
@@ -130,9 +131,6 @@ def solve_pnp_ransac(
     confidence: float = 0.9999,
     lo_every: int = 0,
     seed: Optional[int] = 0,
-    use_sprt: bool = False,
-    sprt_epsilon: float = 0.5,
-    sprt_delta: float = 0.01,
     *,
     refit: bool = True,
     auto_refit: bool = False,
@@ -152,9 +150,6 @@ def solve_pnp_ransac_normalized(
     confidence: float = 0.9999,
     lo_every: int = 0,
     seed: Optional[int] = 0,
-    use_sprt: bool = False,
-    sprt_epsilon: float = 0.5,
-    sprt_delta: float = 0.01,
     *,
     refit: bool = True,
     auto_refit: bool = False,

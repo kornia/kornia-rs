@@ -197,5 +197,64 @@ fn bench_engine_paths(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_fundamental, bench_engine_paths);
+/// F (seven-point) and H RANSAC with a new seed on every call, so each call
+/// scores new candidates, as RANSAC does on new data. The benches above repeat
+/// one seeded call: the branch predictor then learns the outcomes of the
+/// scorers' data-dependent branches across calls, which hides their cost.
+fn bench_new_seed_per_call(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ransac_new_seed_per_call");
+    let (a, b) = scene(500, 0.5);
+    let f_params = RansacParams {
+        max_iterations: 1000,
+        threshold: 1.0,
+        confidence: 0.999_999,
+        refit: false,
+        ..Default::default()
+    };
+    let mut seed = 0;
+    group.bench_function("fundamental_7pt", |bench| {
+        bench.iter(|| {
+            seed += 1;
+            let params = RansacParams {
+                random_seed: Some(seed),
+                ..f_params
+            };
+            std::hint::black_box(ransac_fundamental(
+                std::hint::black_box(&a),
+                std::hint::black_box(&b),
+                &params,
+            ))
+        })
+    });
+    for ratio in [0.25, 0.5] {
+        let (pa, pb) = planar_scene(500, ratio);
+        let h_params = RansacParams {
+            threshold: 2.0,
+            ..f_params
+        };
+        let mut seed = 0;
+        group.bench_function(BenchmarkId::new("homography", ratio), |bench| {
+            bench.iter(|| {
+                seed += 1;
+                let params = RansacParams {
+                    random_seed: Some(seed),
+                    ..h_params
+                };
+                std::hint::black_box(ransac_homography(
+                    std::hint::black_box(&pa),
+                    std::hint::black_box(&pb),
+                    &params,
+                ))
+            })
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_fundamental,
+    bench_engine_paths,
+    bench_new_seed_per_call
+);
 criterion_main!(benches);

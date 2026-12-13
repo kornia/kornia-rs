@@ -1,11 +1,10 @@
 //! Generic RANSAC driver for custom [`Estimator`] + [`Consensus`] + [`Sampler`] compositions.
 //!
-//! [`run`] and [`run_with_rng`] drive any custom [`Estimator`] on the crate's
-//! shared serial engine (`super::engine`): optional SPRT verification,
-//! LO-RANSAC with the estimator's [`Estimator::refit`] (on every new best
-//! minimal model with more inliers than any model refit before, and every
-//! `lo_every` accepted hypotheses), a final
-//! non-minimal refit that wins ties, and the estimator's
+//! [`run`] drives any custom [`Estimator`] on the crate's shared serial
+//! engine (`super::engine`): LO-RANSAC with the estimator's
+//! [`Estimator::refit`] (on every new best minimal model with more inliers
+//! than any model refit before, and every `lo_every` accepted hypotheses), a
+//! final non-minimal refit that wins ties, and the estimator's
 //! [`Estimator::polish`].
 //!
 //! Pre-allocates every per-iteration scratch buffer (residuals, inlier masks,
@@ -15,12 +14,11 @@
 
 use super::engine::lo::lo_start;
 use super::engine::{
-    self, AdaptiveCap, Components, Incumbent, LoOnNewBest, LocalOptimizer, MaxScore, NoVerifier,
-    OwnRngSampler, PointResidual, Problem, Schedule, Score, Scorer, Seed, SprtVerifier,
-    StageContext, Termination, TerminationReason, Ties, Workspace,
+    self, AdaptiveCap, Components, Incumbent, LoOnNewBest, LocalOptimizer, MaxScore, OwnRngSampler,
+    Problem, Schedule, Score, Scorer, Seed, StageContext, Termination, TerminationReason, Ties,
+    Workspace,
 };
 use crate::ransac::{Consensus, Estimator, RansacConfig, RansacResult, Sampler};
-use rand::Rng;
 
 /// Run RANSAC on a custom [`Estimator`], [`Consensus`], and [`Sampler`].
 ///
@@ -33,65 +31,16 @@ use rand::Rng;
 ///
 /// * `estimator` - Fits candidate models and scores per-sample residuals.
 /// * `consensus` - Turns residuals into a score plus inlier mask.
-/// * `sampler` - Draws minimal samples from `samples`.
+/// * `sampler` - Draws minimal samples from `samples`. The driver itself
+///   draws no random numbers, so a seeded sampler makes a run reproducible.
 /// * `samples` - The full input correspondence set.
-/// * `cfg` - RANSAC hyperparameters, including the optional SPRT config.
+/// * `cfg` - RANSAC hyperparameters.
 ///
 /// # Returns
 ///
 /// A [`RansacResult`] with the returned model (the best one, refit and then
-/// polished as described on [`run_with_rng`]), its inlier mask, score, draw
-/// count, and [`TerminationReason`].
-///
-/// # Errors
-///
-/// This function is infallible; when `samples.len() < E::SAMPLE_SIZE` or
-/// `cfg.max_iterations == 0`, it returns `model: None` with
-/// [`TerminationReason::InsufficientSamples`].
-pub fn run<E, C, S>(
-    estimator: &E,
-    consensus: &C,
-    sampler: &mut S,
-    samples: &[E::Sample],
-    cfg: &RansacConfig,
-) -> RansacResult<E::Model>
-where
-    E: Estimator,
-    E::Sample: Copy,
-    E::Model: Clone,
-    C: Consensus,
-    S: Sampler,
-{
-    run_with_rng(
-        estimator,
-        consensus,
-        sampler,
-        samples,
-        cfg,
-        &mut rand::rng(),
-    )
-}
-
-/// Run RANSAC with an explicit RNG for the SPRT evaluation order.
-///
-/// Identical to [`run`] except that SPRT's per-hypothesis point order is
-/// drawn from `rng` instead of the thread-local generator, which makes
-/// SPRT-enabled runs reproducible under a seeded RNG. When SPRT is
-/// disabled `rng` is never touched.
-///
-/// # Arguments
-///
-/// * `estimator` - Fits candidate models and scores per-sample residuals.
-/// * `consensus` - Turns residuals into a score plus inlier mask.
-/// * `sampler` - Draws minimal samples from `samples`.
-/// * `samples` - The full input correspondence set.
-/// * `cfg` - RANSAC hyperparameters, including the optional SPRT config.
-/// * `rng` - Random source used for the SPRT point-evaluation order.
-///
-/// # Returns
-///
-/// A [`RansacResult`] with the best model, its inlier mask, score, draw count,
-/// and [`TerminationReason`].
+/// polished as described below), its inlier mask, score, draw count, and
+/// [`TerminationReason`].
 ///
 /// # Behaviour
 ///
@@ -104,9 +53,6 @@ where
 ///   adaptive bound for sampling without replacement at `cfg.confidence` is
 ///   met. A draw that yields no model still counts. `num_iterations` is the
 ///   number of draws.
-/// - **SPRT:** with a valid `cfg.sprt`, each minimal-sample candidate is
-///   first tested against `consensus.threshold().unwrap_or(cfg.inlier_threshold)`
-///   with an inclusive `<=`; an invalid config falls back to plain scoring.
 /// - **LO-RANSAC** (with `cfg.local_optimization`, the default): each
 ///   minimal-sample candidate that scores strictly higher than every earlier
 ///   minimal-sample candidate, and has more inliers than any candidate refit
@@ -130,13 +76,18 @@ where
 ///   the final refit nor the polish runs.
 ///
 /// The returned mask and score are always those of the returned model.
-pub fn run_with_rng<E, C, S, R>(
+///
+/// # Errors
+///
+/// This function is infallible; when `samples.len() < E::SAMPLE_SIZE` or
+/// `cfg.max_iterations == 0`, it returns `model: None` with
+/// [`TerminationReason::InsufficientSamples`].
+pub fn run<E, C, S>(
     estimator: &E,
     consensus: &C,
     sampler: &mut S,
     samples: &[E::Sample],
     cfg: &RansacConfig,
-    rng: &mut R,
 ) -> RansacResult<E::Model>
 where
     E: Estimator,
@@ -144,7 +95,6 @@ where
     E::Model: Clone,
     C: Consensus,
     S: Sampler,
-    R: Rng,
 {
     let n = samples.len();
     if n < E::SAMPLE_SIZE || cfg.max_iterations == 0 {
@@ -170,16 +120,12 @@ where
         inlier_samples: Vec::with_capacity(n),
         models: Vec::with_capacity(MAX_MINIMAL_MODELS),
     };
-    // Prefer the consensus strategy's own threshold so SPRT and scoring
-    // cannot disagree when a caller sets only `ThresholdConsensus`.
-    let sprt_threshold = consensus.threshold().unwrap_or(cfg.inlier_threshold);
-    let sprt = cfg
-        .sprt
-        .filter(|s| s.is_valid())
-        .map(|s| SprtVerifier::new(s, sprt_threshold, n, E::SAMPLE_SIZE, 1));
     let scorer = ConsensusScorer { consensus };
     let mut best = Incumbent::new(Vec::with_capacity(n));
     let mut ws = Workspace::new(Vec::with_capacity(n));
+    // The sampler carries its own RNG and no stage of this driver draws at
+    // random, so the engine gets none.
+    let rng = &mut ();
     let (draws, termination_reason) = if cfg.local_optimization {
         // LO-RANSAC: the estimator's refit polishes every new best minimal
         // model that gains support; `lo_every` adds periodic LO on top.
@@ -191,23 +137,21 @@ where
             schedule,
             lo_start(cfg.max_iterations),
         );
-        let parts = Components {
+        let mut parts = Components {
             sampler: OwnRngSampler(sampler),
-            verifier: NoVerifier,
             scorer,
             schedule,
             termination,
         };
-        run_engine(&mut problem, parts, sprt, &mut best, &mut ws, rng)
+        engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng)
     } else {
-        let parts = Components {
+        let mut parts = Components {
             sampler: OwnRngSampler(sampler),
-            verifier: NoVerifier,
             scorer,
             schedule,
             termination,
         };
-        run_engine(&mut problem, parts, sprt, &mut best, &mut ws, rng)
+        engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng)
     };
 
     RansacResult {
@@ -216,32 +160,6 @@ where
         num_iterations: draws,
         score: best.score.objective.0,
         termination_reason,
-    }
-}
-
-/// [`engine::run`] with `parts`, verified by `sprt` when there is one.
-fn run_engine<P, S, Sc, Sch, R>(
-    problem: &mut P,
-    mut parts: Components<S, NoVerifier, Sc, Sch, AdaptiveCap>,
-    sprt: Option<SprtVerifier>,
-    best: &mut Incumbent<P::Model, Sc::Objective>,
-    ws: &mut Workspace,
-    rng: &mut R,
-) -> (usize, TerminationReason)
-where
-    P: Problem,
-    S: engine::MinimalSampler<R>,
-    NoVerifier: engine::Verifier<P, R>,
-    SprtVerifier: engine::Verifier<P, R>,
-    Sc: Scorer<P>,
-    Sch: Schedule<P, Sc, AdaptiveCap, R>,
-{
-    match sprt {
-        Some(verifier) => {
-            let mut parts = parts.with_verifier(verifier);
-            engine::run(problem, &mut parts, best, ws, rng)
-        }
-        None => engine::run(problem, &mut parts, best, ws, rng),
     }
 }
 
@@ -322,17 +240,6 @@ where
     }
 }
 
-impl<E: Estimator> PointResidual for EstimatorProblem<'_, E>
-where
-    E::Sample: Copy,
-    E::Model: Clone,
-{
-    #[inline]
-    fn residual(&self, model: &E::Model, index: usize) -> f64 {
-        self.estimator.residual(model, &self.samples[index])
-    }
-}
-
 /// Scores with a [`Consensus`].
 struct ConsensusScorer<'c, C> {
     consensus: &'c C,
@@ -348,21 +255,6 @@ where
     type Objective = MaxScore;
 
     const USES_RESIDUALS: bool = true;
-
-    #[inline]
-    fn score_raw(
-        &mut self,
-        problem: &EstimatorProblem<'_, E>,
-        model: &E::Model,
-        _bound: Option<&Score<MaxScore>>,
-        ws: &mut Workspace,
-    ) -> Option<Score<MaxScore>> {
-        if ws.residuals_complete {
-            // SPRT passed and visited every point.
-            return Some(self.consensus_score(ws));
-        }
-        Some(self.score_full(problem, model, ws))
-    }
 
     #[inline]
     fn score_full(
@@ -518,7 +410,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ransac::{SPRTConfig, ThresholdConsensus, UniformSampler};
+    use crate::ransac::{ThresholdConsensus, UniformSampler};
     use rand::{rngs::StdRng, RngExt, SeedableRng};
     use std::cell::Cell;
 
@@ -618,7 +510,6 @@ mod tests {
         let cfg = RansacConfig {
             max_iterations: 1000,
             confidence: 0.999,
-            inlier_threshold: 0.25,
             ..Default::default()
         };
         let result = run(&est, &consensus, &mut sampler, &samples, &cfg);
@@ -640,7 +531,6 @@ mod tests {
         let cfg = RansacConfig {
             max_iterations: 300,
             confidence: 0.999,
-            inlier_threshold: threshold,
             lo_every: 1,
             ..Default::default()
         };
@@ -667,7 +557,6 @@ mod tests {
         let cfg = RansacConfig {
             max_iterations: 500,
             confidence: 0.999,
-            inlier_threshold: threshold,
             lo_every: 0,
             ..Default::default()
         };
@@ -696,10 +585,8 @@ mod tests {
         let cfg = RansacConfig {
             max_iterations: 500,
             confidence: 0.999,
-            inlier_threshold: threshold,
             local_optimization: false,
             lo_every: 0,
-            ..Default::default()
         };
         let mut sampler = UniformSampler::new(StdRng::seed_from_u64(7));
         let result = run(&est, &consensus, &mut sampler, &samples, &cfg);
@@ -722,7 +609,6 @@ mod tests {
         let cfg_plain = RansacConfig {
             max_iterations: 500,
             confidence: 0.999,
-            inlier_threshold: 0.5,
             lo_every: 0,
             ..Default::default()
         };
@@ -743,184 +629,6 @@ mod tests {
             plain.score,
             lo.score
         );
-    }
-
-    /// SPRT must accept good hypotheses and update best-model tracking on
-    /// outlier-laden data.
-    #[test]
-    fn test_sprt_updates_best_model() {
-        let samples = line_samples(60, 40, 0.2, 0xCAFE);
-        let est = LineEstimator::default();
-        let consensus = ThresholdConsensus { threshold: 0.5 };
-        let cfg = RansacConfig {
-            max_iterations: 500,
-            confidence: 0.99,
-            inlier_threshold: 0.5,
-            sprt: Some(SPRTConfig {
-                epsilon: 0.6,
-                delta: 0.01,
-                t_M: 1.0,
-                t_m: 0.1,
-            }),
-            ..Default::default()
-        };
-        let mut sampler = UniformSampler::new(StdRng::seed_from_u64(0xBABE));
-        let mut rng = StdRng::seed_from_u64(0xCAFE);
-        let result = run_with_rng(&est, &consensus, &mut sampler, &samples, &cfg, &mut rng);
-
-        assert!(result.model.is_some());
-        assert!(
-            result.inlier_count() >= 42,
-            "SPRT only kept {} of 60 inliers",
-            result.inlier_count()
-        );
-    }
-
-    /// With a correct prior (0.4 on a 40%-inlier scene) SPRT must not regress
-    /// against exhaustive scoring under the same sampler seed: good hypotheses
-    /// pass, only clearly bad ones are dropped.
-    #[test]
-    fn test_sprt_correct_prior_does_not_regress() {
-        let samples = line_samples(40, 60, 0.2, 0xABCD);
-        let est = LineEstimator::default();
-        let consensus = ThresholdConsensus { threshold: 0.5 };
-        let cfg_off = RansacConfig {
-            max_iterations: 4000,
-            confidence: 0.999,
-            inlier_threshold: 0.5,
-            ..Default::default()
-        };
-        let cfg_on = RansacConfig {
-            sprt: Some(SPRTConfig {
-                epsilon: 0.4,
-                delta: 0.01,
-                t_M: 1.0,
-                t_m: 1.0,
-            }),
-            ..cfg_off.clone()
-        };
-
-        let mut s_off = UniformSampler::new(StdRng::seed_from_u64(77));
-        let off = run(&est, &consensus, &mut s_off, &samples, &cfg_off);
-        let mut s_on = UniformSampler::new(StdRng::seed_from_u64(77));
-        let mut rng = StdRng::seed_from_u64(78);
-        let on = run_with_rng(&est, &consensus, &mut s_on, &samples, &cfg_on, &mut rng);
-
-        assert!(off.model.is_some() && on.model.is_some());
-        assert!(
-            on.score >= 0.85 * off.score,
-            "SPRT regressed: off.score={} on.score={}",
-            off.score,
-            on.score
-        );
-    }
-
-    /// A grossly optimistic SPRT prior (0.9 on a 40%-inlier scene) must not
-    /// starve the run before the first accepted model.
-    #[test]
-    fn test_sprt_wrong_prior_recovers_model() {
-        let samples = line_samples(40, 60, 0.2, 0x5EED);
-        let est = LineEstimator::default();
-        let consensus = ThresholdConsensus { threshold: 0.5 };
-        let cfg = RansacConfig {
-            max_iterations: 4000,
-            confidence: 0.999,
-            inlier_threshold: 0.5,
-            sprt: Some(SPRTConfig {
-                epsilon: 0.9,
-                delta: 0.01,
-                t_M: 1.0,
-                t_m: 1.0,
-            }),
-            ..Default::default()
-        };
-        let mut sampler = UniformSampler::new(StdRng::seed_from_u64(0xF00D));
-        let mut rng = StdRng::seed_from_u64(0xBEEF);
-        let result = run_with_rng(&est, &consensus, &mut sampler, &samples, &cfg, &mut rng);
-
-        assert!(result.model.is_some(), "wrong-prior SPRT starved the run");
-        assert!(
-            result.inlier_count() >= 32,
-            "wrong-prior SPRT only kept {} of 40 true inliers",
-            result.inlier_count()
-        );
-    }
-
-    /// Regression: SPRT used to verify against `cfg.inlier_threshold` even
-    /// when `ThresholdConsensus` carried a different threshold.
-    #[test]
-    fn sprt_uses_consensus_threshold_when_available() {
-        let samples = line_samples(60, 40, 0.5, 0x5EED);
-        let est = LineEstimator::default();
-        // Residuals for true inliers are up to 0.25, far above cfg.inlier_threshold
-        // (1e-9), so verifying against cfg.inlier_threshold would reject every good
-        // hypothesis. Using consensus.threshold() = 1.0 recovers the line.
-        let consensus = ThresholdConsensus { threshold: 1.0 };
-        let cfg = RansacConfig {
-            max_iterations: 500,
-            confidence: 0.999,
-            inlier_threshold: 1e-9,
-            sprt: Some(SPRTConfig::new(0.5, 0.01)),
-            ..Default::default()
-        };
-        let mut sampler = UniformSampler::new(StdRng::seed_from_u64(42));
-        let mut rng = StdRng::seed_from_u64(99);
-        let result = run_with_rng(&est, &consensus, &mut sampler, &samples, &cfg, &mut rng);
-        assert!(result.model.is_some());
-        assert!(result.inlier_count() >= 55);
-    }
-
-    #[test]
-    fn sprt_is_deterministic_with_seeded_rng() {
-        let samples = line_samples(60, 40, 0.2, 0xDEAD);
-        let est = LineEstimator::default();
-        let consensus = ThresholdConsensus { threshold: 0.5 };
-        let cfg = RansacConfig {
-            max_iterations: 200,
-            confidence: 0.99,
-            inlier_threshold: 0.5,
-            sprt: Some(SPRTConfig::new(0.5, 0.01)),
-            ..Default::default()
-        };
-        let mut s1 = UniformSampler::new(StdRng::seed_from_u64(42));
-        let mut r1_rng = StdRng::seed_from_u64(4242);
-        let r1 = run_with_rng(&est, &consensus, &mut s1, &samples, &cfg, &mut r1_rng);
-
-        let mut s2 = UniformSampler::new(StdRng::seed_from_u64(42));
-        let mut r2_rng = StdRng::seed_from_u64(4242);
-        let r2 = run_with_rng(&est, &consensus, &mut s2, &samples, &cfg, &mut r2_rng);
-
-        assert!(r1.model.is_some());
-        assert_eq!(r1.num_iterations, r2.num_iterations);
-        assert_eq!(r1.score, r2.score);
-        assert_eq!(r1.inliers, r2.inliers);
-        assert_eq!(r1.termination_reason, r2.termination_reason);
-    }
-
-    #[test]
-    fn sprt_prior_below_chance_keeps_exact_model() {
-        let samples = line_samples(32, 0, 0.0, 7);
-        let est = LineEstimator::default();
-        for epsilon in [0.01, 0.04, 0.05] {
-            let cfg = RansacConfig {
-                max_iterations: 40,
-                inlier_threshold: 0.5,
-                sprt: Some(SPRTConfig::new(epsilon, 0.01)),
-                ..Default::default()
-            };
-            let mut sampler = UniformSampler::new(StdRng::seed_from_u64(0));
-            let result = run_with_rng(
-                &est,
-                &ThresholdConsensus { threshold: 0.5 },
-                &mut sampler,
-                &samples,
-                &cfg,
-                &mut StdRng::seed_from_u64(1),
-            );
-            assert!(result.model.is_some(), "epsilon = {epsilon}");
-            assert_eq!(result.inlier_count(), 32, "epsilon = {epsilon}");
-            assert_eq!(result.termination_reason, TerminationReason::FullSupport);
-        }
     }
 
     #[test]
@@ -1125,10 +833,8 @@ mod tests {
         let cfg = RansacConfig {
             max_iterations: 100,
             confidence: 0.999,
-            inlier_threshold: 1.0,
             local_optimization: true,
             lo_every: 0,
-            sprt: None,
         };
         let mut sampler = UniformSampler::new(StdRng::seed_from_u64(0));
         let result = run(

@@ -26,8 +26,7 @@ use crate::ransac::engine::lo::{
 };
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, CountThenResidual, Incumbent, LoOnNewBest, NoSchedule,
-    NoVerifier, Objective, Problem, Schedule, Score, Scorer, StageContext, Termination,
-    UniformDraw, Workspace,
+    Objective, Problem, Schedule, Score, Scorer, StageContext, Termination, UniformDraw, Workspace,
 };
 use crate::ransac::is_valid_confidence;
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Coeffs, Soa};
@@ -171,7 +170,6 @@ where
     let n = problem.num_observations();
     let mut parts = Components {
         sampler: UniformDraw,
-        verifier: NoVerifier,
         scorer,
         schedule,
         // Stopping on a model below `min_support` would only fail the run.

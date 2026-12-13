@@ -1,6 +1,6 @@
 //! RANSAC driver configuration.
 
-/// Top-level configuration for the generic [`super::run`] / [`super::run_with_rng`] driver.
+/// Top-level configuration for the generic [`super::run`] driver.
 ///
 /// The canonical geometry estimators (`pose::ransac_*`, `pnp::solve_pnp_ransac`)
 /// take their own domain parameter structs with explicit coordinate units.
@@ -14,11 +14,6 @@ pub struct RansacConfig {
     /// A value outside `(0, 1)`, or NaN, disables adaptive stopping, so the
     /// driver draws all `max_iterations` samples.
     pub confidence: f64,
-    /// Fallback inlier residual cutoff for SPRT when the passed [`super::Consensus`]
-    /// does not expose a hard threshold via [`super::Consensus::threshold`].
-    /// When [`super::Consensus::threshold`] returns `Some(t)`, SPRT verifies at `t`
-    /// so verification and consensus scoring cannot disagree.
-    pub inlier_threshold: f64,
     /// LO-RANSAC: refit each new best minimal hypothesis that gains support
     /// on its own inliers ([`super::Estimator::refit`]) during sampling. On
     /// by default; `false` gives plain RANSAC, where the estimator's refit
@@ -30,13 +25,6 @@ pub struct RansacConfig {
     /// accepted when it replaces the incumbent, which LO-RANSAC's polished
     /// models make rarer than in plain RANSAC.
     pub lo_every: u32,
-    /// Enable Wald's SPRT to short-circuit bad hypotheses early.
-    /// When `Some`, the driver verifies a hypothesis by sequentially evaluating
-    /// points against the SPRT threshold and stops as soon as the model is
-    /// rejected, instead of scoring the full residual vector in one batch.
-    /// SPRT can also reject good models at low inlier ratios; see
-    /// [`super::SPRTConfig::epsilon`].
-    pub sprt: Option<super::SPRTConfig>,
 }
 
 /// Whether `confidence` is a usable RANSAC success probability.
@@ -79,10 +67,8 @@ impl Default for RansacConfig {
         Self {
             max_iterations: 1000,
             confidence: 0.9999,
-            inlier_threshold: 1.0,
             local_optimization: true,
             lo_every: 0,
-            sprt: None,
         }
     }
 }

@@ -1,7 +1,7 @@
 name: 🚀 Feature Request
 description: Suggest an idea or new feature for this project
 title: "[Feature]: "
-labels: ["enhancement", "help wanted"]
+labels: ["enhancement", "triage"]
 
 body:
   - type: markdown
@@ -102,6 +102,19 @@ body:
     attributes:
       label: 🎯 Use Cases
       description: Describe specific use cases or examples where this feature would be valuable
+    validations:
+      required: false
+
+  - type: dropdown
+    id: risk
+    attributes:
+      # issue-triage.yml matches this label and the answer "high" exactly.
+      label: Risk
+      description: "low: docs, tests, examples, tooling, small isolated fixes. high: hot paths, SIMD/CUDA kernels, solvers, SLAM/VIO behaviour, public API, unsafe. Pick not sure if you cannot tell; a maintainer decides."
+      options:
+        - low
+        - high
+        - not sure
     validations:
       required: false
 

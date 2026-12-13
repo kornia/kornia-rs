@@ -191,11 +191,16 @@ incomplete: run it before writing the finding. Reading the code is enough to
    gives the same output. If one exists, the PR uses it or shows a bench
    where the new code wins (section 3).
 4. **If it is new:**
-   - The rustdoc names the reference (paper, OpenCV function, crate).
+   - The rustdoc names the paper or algorithm. The PR description names the
+     library implementation it was checked against (OpenCV function,
+     crate). Docs and comments never name another library
+     (`kornia-coding-style`; compat APIs such as `resize_opencv_u8` excepted): a
+     new mention ⇒ major.
    - At least one test pins values from that reference (OpenCV,
-     scikit-image, numpy), saying how they were generated. Self-consistency
-     or range checks alone ⇒ major.
-   - Perf claims are benched against the fastest existing implementation.
+     scikit-image, numpy), and the PR description says how they were
+     generated. Self-consistency or range checks alone ⇒ major.
+   - Perf claims are benched against the fastest existing implementation,
+     including the reference libraries (section 3b).
    - A general primitive lands first in its owning crate, as its own PR with
      a bench; then the feature uses it.
 5. **No new dependency** (ndarray, nalgebra, faer, image, glam directly, a
@@ -248,6 +253,44 @@ filters, features, SIMD, CUDA, tensor ops):
    the bench is updated in the same PR, not left measuring the old path.
 6. A regression beyond noise needs an explicit reason in the PR, or it blocks.
 
+## 3b. Reference-library benches
+
+Applies to any added or changed algorithm with a known outside
+implementation, hot path or not (filters, features, solvers, RANSAC,
+detectors, 3D). The PR benches against what users would otherwise reach
+for on that op: OpenCV for image and vision ops, NVIDIA VPI for ops VPI
+has on Jetson/CUDA, otherwise the closest match (Open3D, PCL,
+scikit-image, Ceres, the C AprilTag library…).
+
+- Version: the latest release installable on the bench machine (VPI: the
+  one its JetPack ships). The PR states library and binding versions.
+- Same machine, inputs and thread count as the kornia arms. Outputs agree
+  within a stated tolerance, or differ only by a deliberate choice the
+  rustdoc documents in kornia's terms (section 4).
+- Where arms live: a Rust bench behind `opencv_bench`, or a Python runner
+  next to the existing ones: `crates/kornia-imgproc/examples/bench_opencv_*.py`,
+  `crates/kornia-imgproc/examples/bench_vpi.py` and
+  `crates/kornia-imgproc/benches/bench_ecosystem_sweep.py` (OpenCV CPU/CUDA
+  and VPI); results go in
+  `crates/kornia-imgproc/benchmarks.md`. Python call overhead dominates
+  small inputs, so report sizes where it does not.
+- A comparison this machine cannot run (VPI needs a Jetson) follows Who
+  runs what: named in the Self-review and on the issue.
+- A PR that changes an op's speed or output type re-measures that op's
+  rows in `benchmarks.md` against the reference. Footnoting them as stale
+  ⇒ major, unless the PR's machine cannot run the reference (Who runs
+  what).
+- Before/after and reference numbers come from an in-repo bench a
+  reviewer can re-run (criterion or the runners above). An op with no
+  in-repo bench gets one in the PR; numbers from an out-of-tree harness
+  alone ⇒ major.
+
+Missing with no word ⇒ major. Slower than the reference with no stated
+reason (accuracy, determinism, no allocation) ⇒ major. Exempt from these
+two findings: a refactor, or a fix whose before/after (section 3) shows no
+speed change. A change of speed or output type still re-measures its rows
+(above).
+
 ## 4. Correctness traps
 
 - Size validation compares **shape** (width, height, channels), not pixel
@@ -261,7 +304,8 @@ filters, features, SIMD, CUDA, tensor ops):
   identity transform, already-diagonal matrix, all-equal pixels) is no
   evidence for it. Name the branch or loop the test input actually exercises.
 - Port of a reference (OpenCV, a crate): match it, not its bugs. Every
-  deliberate departure (e.g. strict vs `>=` maxima) is stated in the rustdoc.
+  deliberate departure (e.g. strict vs `>=` maxima) is stated in the rustdoc
+  in kornia's terms, and the PR description names the library.
 - Closing an issue: `grep -rnE "#NNNN|issues/NNNN" crates/ kornia-py/ kornia-cpp/`
   for inline notes, `#[ignore]` reasons and tests that name it; each hit is
   updated in the same PR.
@@ -359,4 +403,9 @@ End with a **Skill gaps** section:
 
 Proposed rules land via `kornia-curation`: in the same PR if it is the
 author's own learning, otherwise in a small follow-up PR. A skill edit is
-not done until every case in `evals/` still passes.
+not done until every case in `evals/` still passes. Evals run locally
+only (no Claude in CI) and cost credits, so the author may skip them: then
+the PR says so, and a core maintainer runs `pixi run skills-eval` locally and
+quotes the pass summary before merging. Run `python3 scripts/check_skills.py`
+after every commit that edits a skill, not only the first: a new backticked
+path can collide with an eval key.

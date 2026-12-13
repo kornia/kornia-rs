@@ -73,6 +73,27 @@ struct Args {
     /// with --viz, keep every Nth scan
     #[argh(option, default = "20")]
     viz_every: usize,
+    /// retry correlative search with --fallback-window when match response drops below this (0 = off)
+    #[argh(option, default = "0.0")]
+    fallback_min_resp: f64,
+    /// wide fallback linear half-window, metres
+    #[argh(option, default = "0.75")]
+    fallback_window: f64,
+    /// wide fallback angular half-window, degrees
+    #[argh(option, default = "30.0")]
+    fallback_angle: f64,
+    /// minimum response improvement required to accept the wide fallback pose
+    #[argh(option, default = "0.05")]
+    fallback_min_gain: f64,
+    /// skip planar map ICP refinement when match response is below this (0 = always refine)
+    #[argh(option, default = "0.0")]
+    icp_min_resp: f64,
+    /// reject ICP refinement if it moves pose further than this from correlative match, metres (0 = off)
+    #[argh(option, default = "0.0")]
+    icp_max_shift: f64,
+    /// reject ICP refinement if it rotates pose further than this from correlative match, degrees (0 = off)
+    #[argh(option, default = "0.0")]
+    icp_max_rot: f64,
 }
 
 struct Frame {
@@ -131,6 +152,11 @@ fn yaw(p: &SE3F64) -> f64 {
     r.x_axis.y.atan2(r.x_axis.x)
 }
 
+/// Wraps an angle in radians to `[-pi, pi]`.
+fn wrap_angle(d: f64) -> f64 {
+    d.sin().atan2(d.cos())
+}
+
 fn to_world(pose: &SE3F64, pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
     pts.iter()
         .map(|p| {
@@ -170,8 +196,7 @@ fn score(
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let (rx, ry, rt) = (c * dx + s * dy, -s * dx + c * dy, b[2] - a[2]);
         et += (rx - v[2]).hypot(ry - v[3]);
-        let d = rt - v[7];
-        er += d.sin().atan2(d.cos()).abs().to_degrees();
+        er += wrap_angle(rt - v[7]).abs().to_degrees();
         n += 1;
     }
     if n == 0 {
@@ -356,6 +381,69 @@ fn refine(maps: &[VoxelPointMap], f: &Frame, pose: &SE3F64, a: &Args) -> SE3F64 
     pose
 }
 
+/// Widened correlative search parameters with odometry penalty variance scaled
+/// to the fallback window (floored at default 0.3 m / 20° scales) and mild
+/// penalty floors (`0.85` / `0.90`) so displaced reverse scans are not halved.
+fn fallback_params(base: &CorrelativeParams, a: &Args) -> CorrelativeParams {
+    let angular_window = a.fallback_angle.to_radians();
+    CorrelativeParams {
+        linear_window: a.fallback_window,
+        angular_window,
+        distance_variance: a.fallback_window.max(0.3).powi(2),
+        angle_variance: angular_window.max(0.35).powi(2),
+        min_distance_penalty: 0.85,
+        min_angle_penalty: 0.90,
+        ..*base
+    }
+}
+
+/// Retries `correlative_match` on `grid` with a wider search window when
+/// `m.response` drops below `a.fallback_min_resp`, accepting the wider result
+/// only when it improves response by at least `a.fallback_min_gain`.
+fn maybe_fallback(
+    m: CorrelativeResult,
+    grid: Option<&LikelihoodGrid2d>,
+    f: &Frame,
+    guess: &SE3F64,
+    params: &CorrelativeParams,
+    a: &Args,
+) -> Result<CorrelativeResult, CorrelativeError> {
+    if a.fallback_min_resp <= 0.0 || m.response >= a.fallback_min_resp {
+        return Ok(m);
+    }
+    let Some(g) = grid else {
+        return Ok(m);
+    };
+    let wide_params = fallback_params(params, a);
+    let wide = correlative_match(g, &f.pts, guess, &beam_params(&wide_params, f))?;
+    if wide.response >= m.response + a.fallback_min_gain {
+        Ok(wide)
+    } else {
+        Ok(m)
+    }
+}
+
+/// Refines `m.pose` with planar map ICP unless disabled or gated by response,
+/// rejecting updates that exceed `a.icp_max_shift` or `a.icp_max_rot`.
+fn maybe_refine(maps: &[VoxelPointMap], f: &Frame, m: &CorrelativeResult, a: &Args) -> SE3F64 {
+    if !a.icp_kernel.is_finite()
+        || a.icp_kernel <= 0.0
+        || (a.icp_min_resp > 0.0 && m.response < a.icp_min_resp)
+    {
+        return m.pose;
+    }
+    let refined = refine(maps, f, &m.pose, a);
+    let shift = (refined.t - m.pose.t).length();
+    let rot_deg = wrap_angle(yaw(&refined) - yaw(&m.pose)).abs().to_degrees();
+    let within_shift = a.icp_max_shift <= 0.0 || shift <= a.icp_max_shift;
+    let within_rot = a.icp_max_rot <= 0.0 || rot_deg <= a.icp_max_rot;
+    if within_shift && within_rot {
+        refined
+    } else {
+        m.pose
+    }
+}
+
 /// Karto's near chains of scan `id`: runs of consecutive scans within the
 /// link distance of it, seeded from the scans the link graph reaches
 /// through near scans, that do not run into `id` itself.
@@ -473,7 +561,30 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     run_on_pool(move || run(a))
 }
 
+/// Rejects negative or non-finite opt-in fallback and ICP gating options at startup.
+fn validate_args(a: &Args) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let checks = [
+        (a.fallback_min_resp, "--fallback-min-resp"),
+        (a.fallback_window, "--fallback-window"),
+        (a.fallback_angle, "--fallback-angle"),
+        (a.fallback_min_gain, "--fallback-min-gain"),
+        (a.icp_min_resp, "--icp-min-resp"),
+        (a.icp_max_shift, "--icp-max-shift"),
+        (a.icp_max_rot, "--icp-max-rot"),
+    ];
+    for (v, flag) in checks {
+        if !v.is_finite() || v < 0.0 {
+            return Err(format!("{flag} must be finite and >= 0 (got {v})").into());
+        }
+    }
+    if a.fallback_min_resp > 0.0 {
+        fallback_params(&CorrelativeParams::default(), a).validate()?;
+    }
+    Ok(())
+}
+
 fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
+    validate_args(&a)?;
     check_out(&a.out, std::iter::once(&a.log).chain(&a.relations))?;
     if let Some(dir) = &a.viz {
         check_viz(
@@ -560,9 +671,8 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
                 }
                 match_against(&mut grid, &scans, &ids, f, &guess, &params, &a)
             })?;
-            if icp {
-                m.pose = refine(&icp_maps, f, &m.pose, &a);
-            }
+            m = maybe_fallback(m, grid.as_ref(), f, &guess, &params, &a)?;
+            m.pose = maybe_refine(&icp_maps, f, &m, &a);
             Some(m)
         };
         let pose = seq.as_ref().map_or(guess, |m| m.pose);
@@ -1046,5 +1156,259 @@ mod tests {
         assert!(check_viz(&dir, [&dir.join("viz.json")]).is_err());
         assert!(check_viz(&dir, [&dir.join(".map.f32.tmp")]).is_err());
         assert!(check_viz(&dir, [&PathBuf::from("/tmp/out.txt"), &log]).is_ok());
+    }
+
+    fn args_with(extra: &[&str]) -> Args {
+        let argv = [vec!["--log", "l", "--out", "o"], extra.to_vec()].concat();
+        Args::from_args(&["lidar2d_odometry"], &argv).unwrap()
+    }
+
+    fn pose_bits(p: &SE3F64) -> [u64; 16] {
+        p.matrix().to_cols_array().map(f64::to_bits)
+    }
+
+    fn result_bits(m: &CorrelativeResult) -> ([u64; 16], u64, [[u64; 3]; 3]) {
+        (
+            pose_bits(&m.pose),
+            m.response.to_bits(),
+            m.covariance.map(|r| r.map(f64::to_bits)),
+        )
+    }
+
+    #[test]
+    fn validate_args_rejects_negative_and_non_finite_options() {
+        assert!(validate_args(&args_with(&[])).is_ok());
+        assert!(validate_args(&args_with(&["--icp-kernel", "-0.01"])).is_ok());
+        let valid = "--fallback-min-resp 0.48 --fallback-window 0.75 --fallback-angle 30 \
+             --fallback-min-gain 0.05 --icp-min-resp 0.35 --icp-max-shift 0.10 --icp-max-rot 3.0";
+        let argv: Vec<&str> = valid.split_whitespace().collect();
+        assert!(validate_args(&args_with(&argv)).is_ok());
+        for flag in [
+            "--fallback-min-resp",
+            "--fallback-window",
+            "--fallback-angle",
+            "--fallback-min-gain",
+            "--icp-min-resp",
+            "--icp-max-shift",
+            "--icp-max-rot",
+        ] {
+            for bad in ["-0.01", "NaN", "inf"] {
+                let err = validate_args(&args_with(&[flag, bad])).unwrap_err();
+                assert!(err.to_string().contains(flag), "{flag}={bad}: {err}");
+            }
+        }
+        assert!(validate_args(&args_with(&[
+            "--fallback-min-resp",
+            "0.5",
+            "--fallback-angle",
+            "20001"
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn wrap_angle_keeps_shortest_signed_delta() {
+        let wrap = wrap_angle(179f64.to_radians() - (-179f64).to_radians()).to_degrees();
+        assert!((wrap + 2.0).abs() < 1e-12, "wrap={wrap}");
+        let unwrap = wrap_angle(-179f64.to_radians() - 179f64.to_radians()).to_degrees();
+        assert!((unwrap - 2.0).abs() < 1e-12, "unwrap={unwrap}");
+    }
+
+    #[test]
+    fn fallback_respects_disabled_default_recovers_shift_and_checks_min_gain() {
+        let p0 = [0.0, 0.0, 0.0];
+        let scans = vec![Matched::new(se2(p0), &room_frame(p0[0], p0[1], p0[2]))];
+        let guess = se2([0.0, 0.0, 0.0]);
+        let params = CorrelativeParams::default();
+        let def_a = args_with(&[]);
+        let mut fb_a = args_with(&[]);
+        fb_a.fallback_min_resp = 0.85;
+
+        // 1. Out-of-window linear displacement (-0.45 m vs ±0.15 m default).
+        let truth = [-0.45, 0.05, 0.08];
+        let f = room_frame(truth[0], truth[1], truth[2]);
+        let mut grid = None;
+        let initial = match_against(&mut grid, &scans, &[0], &f, &guess, &params, &def_a).unwrap();
+        assert!(initial.response < 0.7, "initial={}", initial.response);
+
+        let off =
+            maybe_fallback(initial.clone(), grid.as_ref(), &f, &guess, &params, &def_a).unwrap();
+        assert_eq!(result_bits(&off), result_bits(&initial));
+
+        let rec =
+            maybe_fallback(initial.clone(), grid.as_ref(), &f, &guess, &params, &fb_a).unwrap();
+        assert!(rec.response >= initial.response + 0.05);
+        assert!((rec.pose.t - se2(truth).t).length() < 0.05);
+
+        fb_a.fallback_min_gain = 0.99;
+        let kept =
+            maybe_fallback(initial.clone(), grid.as_ref(), &f, &guess, &params, &fb_a).unwrap();
+        assert_eq!(result_bits(&kept), result_bits(&initial));
+
+        // 2. Out-of-window yaw rotation (25.2° vs ±20° default), recovered via --fallback-angle 30.
+        let rot_truth = [0.0, 0.0, 0.44];
+        let f_rot = room_frame(rot_truth[0], rot_truth[1], rot_truth[2]);
+        let init_rot =
+            match_against(&mut grid, &scans, &[0], &f_rot, &guess, &params, &def_a).unwrap();
+        assert!(init_rot.response < 0.85, "init_rot={}", init_rot.response);
+        fb_a.fallback_min_gain = 0.05;
+        let rec_rot = maybe_fallback(
+            init_rot.clone(),
+            grid.as_ref(),
+            &f_rot,
+            &guess,
+            &params,
+            &fb_a,
+        )
+        .unwrap();
+        assert!(rec_rot.response >= init_rot.response + 0.05);
+        assert!(wrap_angle(yaw(&rec_rot.pose) - rot_truth[2]).abs() < 0.02);
+    }
+
+    /// Compact L-corner scan near sensor so small shifts stay inside `align_to_map`'s 0.1 m radius.
+    fn corner_frame(x: f64, y: f64, th: f64) -> Frame {
+        let mut world = Vec::new();
+        for k in -20..=20 {
+            let v = k as f64 * 0.025;
+            world.push([0.7, v]);
+            world.push([v, 0.7]);
+        }
+        let pts = to_world(&se2([x, y, th]).inverse(), &world);
+        Frame {
+            ts: 0.0,
+            odom: [x, y, th],
+            beams: pts.len(),
+            pts,
+        }
+    }
+
+    #[test]
+    fn icp_gating_respects_response_and_trust_region() {
+        let p0 = [0.0, 0.0, 0.0];
+        let scans = vec![Matched::new(se2(p0), &corner_frame(p0[0], p0[1], p0[2]))];
+        let f = corner_frame(0.04, 0.02, 0.06);
+        let base_a = args_with(&[]);
+        let mut icp_maps = vec![
+            VoxelPointMap::new(base_a.icp_voxel, 20).unwrap(),
+            VoxelPointMap::new(base_a.icp_fine_voxel, 20).unwrap(),
+        ];
+        fill_maps(&mut icp_maps, &scans, &[0]);
+
+        let initial_pose = se2([0.0, 0.0, 0.0]);
+        let unrefined = refine(&icp_maps, &f, &initial_pose, &base_a);
+        assert!((unrefined.t - initial_pose.t).length() > 0.03);
+        assert!(
+            wrap_angle(yaw(&unrefined) - yaw(&initial_pose))
+                .abs()
+                .to_degrees()
+                > 1.5
+        );
+
+        let m_low = CorrelativeResult {
+            pose: initial_pose,
+            response: 0.30,
+            covariance: [[0.0; 3]; 3],
+        };
+        let m_high = CorrelativeResult {
+            pose: initial_pose,
+            response: 0.90,
+            ..m_low
+        };
+
+        assert_eq!(
+            pose_bits(&maybe_refine(&icp_maps, &f, &m_low, &base_a)),
+            pose_bits(&unrefined)
+        );
+
+        let mut a = args_with(&["--icp-min-resp", "0.35"]);
+        assert_eq!(
+            pose_bits(&maybe_refine(&icp_maps, &f, &m_low, &a)),
+            pose_bits(&initial_pose)
+        );
+
+        a.icp_max_shift = 0.01;
+        assert_eq!(
+            pose_bits(&maybe_refine(&icp_maps, &f, &m_high, &a)),
+            pose_bits(&initial_pose)
+        );
+
+        a.icp_max_shift = 1.0;
+        a.icp_max_rot = 1.0;
+        assert_eq!(
+            pose_bits(&maybe_refine(&icp_maps, &f, &m_high, &a)),
+            pose_bits(&initial_pose)
+        );
+
+        a.icp_max_rot = 15.0;
+        assert_eq!(
+            pose_bits(&maybe_refine(&icp_maps, &f, &m_high, &a)),
+            pose_bits(&unrefined)
+        );
+    }
+
+    #[test]
+    fn run_recovers_reverse_odometry_with_opt_in_flags() {
+        let d = dir("reverse_fallback");
+        let (log, out_def, out_fb) = (d.join("rev.clf"), d.join("def.txt"), d.join("fb.txt"));
+        let spec = [
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0),
+            ([0.25, 0.0, 0.0], [0.25, 0.0, 0.0], 1.0),
+            ([-0.25, 0.04, 0.05], [0.46, 0.0, 0.0], 2.0),
+        ];
+        let lines: String = spec
+            .into_iter()
+            .map(|(t, o, ts)| {
+                let f = room_frame(t[0], t[1], t[2]);
+                let rs = f
+                    .pts
+                    .iter()
+                    .map(|p| format!("{:.4}", p[0].hypot(p[1])))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    "FLASER {} {rs} 0 0 0 {} {} {} {ts}\n",
+                    f.beams, o[0], o[1], o[2]
+                )
+            })
+            .collect();
+        std::fs::write(&log, lines).unwrap();
+
+        let run_with = |out: &Path, extra: &str| {
+            let mut argv = vec![
+                "--log",
+                log.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+            ];
+            argv.extend(extra.split_whitespace());
+            run(Args::from_args(&["lidar2d_odometry"], &argv).unwrap()).unwrap();
+            let s = std::fs::read_to_string(out).unwrap();
+            let c: Vec<f64> = s
+                .lines()
+                .last()
+                .unwrap()
+                .split_whitespace()
+                .map(|x| x.parse().unwrap())
+                .collect();
+            [c[1], c[2], c[3]]
+        };
+        let p_def = run_with(&out_def, "");
+        let p_fb = run_with(
+            &out_fb,
+            "--fallback-min-resp 0.75 --fallback-window 0.75 --fallback-angle 30 \
+             --icp-min-resp 0.35 --icp-max-shift 0.10 --icp-max-rot 3.0",
+        );
+        assert!(
+            p_def[0] > 0.0,
+            "expected default to miss reverse step, got x={}",
+            p_def[0]
+        );
+        assert!(
+            (p_fb[0] + 0.25).hypot(p_fb[1] - 0.04) < 0.05,
+            "got ({}, {})",
+            p_fb[0],
+            p_fb[1]
+        );
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

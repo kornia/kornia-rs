@@ -140,6 +140,12 @@ jobs:
           cargo check -p kornia-tensor -p kornia-image --no-default-features --target aarch64-unknown-none
           cargo check -p kornia-tensor -p kornia-image --no-default-features --target thumbv7em-none-eabihf
 
+      - name: kornia-algebra builds without std
+        # `--no-default-features` drops `std` and `rand`: core + libm only (no alloc).
+        run: |
+          cargo build -p kornia-algebra --no-default-features --target aarch64-unknown-none
+          cargo build -p kornia-algebra --no-default-features --target thumbv7em-none-eabihf
+
   cross-platform-check-macos:
     name: Check - macOS
     # Pinned to macOS 15 (Sequoia) to avoid the macOS 26 (Tahoe) beta runner, where
