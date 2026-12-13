@@ -459,3 +459,34 @@ def test_from_numpy_seeded_strided_fuzz(dtype, seed):
         _assert_from_numpy_matches_contiguous(t_base[::-1, :].T, dtype)
         _assert_from_numpy_matches_contiguous(t_base[:, ::-1], dtype)
     _assert_from_numpy_matches_contiguous(_make_typed_values(rng, 5, dtype).reshape(5, 1)[:, ::-1], dtype)
+
+
+@pytest.mark.parametrize("width", [31, 32, 33, 64, 65, 97])
+def test_from_numpy_u8_c1_simd_widths_and_offsets(width, monkeypatch):
+    """Exercise 32-byte AVX2 bulk + scalar tail boundaries and channel offsets on u8 strided views."""
+    rng = np.random.default_rng(2000 + width)
+    gray2 = rng.integers(0, 256, size=(5, width * 2), dtype=np.uint8)
+    gray2_tight = rng.integers(0, 256, size=(5, width * 2 - 1), dtype=np.uint8)
+    rgb = rng.integers(0, 256, size=(5, width, 3), dtype=np.uint8)
+    rgba = rng.integers(0, 256, size=(5, width, 4), dtype=np.uint8)
+
+    views = [
+        (gray2[:, ::2], (5, width, 1)),
+        (gray2[:, 1::2], (5, width, 1)),
+        (gray2_tight[:, ::2], (5, width, 1)),
+        (rgb[:, :, :1], (5, width, 1)),
+        (rgb[:, :, 1:2], (5, width, 1)),
+        (rgb[:, :, 2:3], (5, width, 1)),
+        (rgba[:, :, :1], (5, width, 1)),
+        (rgba[:, :, 3:4], (5, width, 1)),
+    ]
+    expected_list = [np.ascontiguousarray(v).reshape(shape) for v, shape in views]
+
+    def _forbid_ascontiguousarray(*_args, **_kwargs):
+        raise RuntimeError("np.ascontiguousarray fallback invoked")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(np, "ascontiguousarray", _forbid_ascontiguousarray)
+        for (view, _shape), expected in zip(views, expected_list):
+            out = Image.from_numpy(view, copy=False).numpy()
+            np.testing.assert_array_equal(out, expected)

@@ -1374,6 +1374,115 @@ impl PyImageApi {
             }
         }
 
+        /// De-interleave `c == 1` `u8` pixels with `STRIDE` in `2 | 3 | 4` using 256-bit AVX2
+        /// when `w > 32`, without over-reading past `row_src + STRIDE * (w - 1)`.
+        ///
+        /// # Safety
+        ///
+        /// Caller must ensure `cpu_features().has_avx2` holds and satisfy the preconditions of
+        /// [`gather_fixed_channels`] with `C == 1`, `T = u8`, and `elem_stride_1 == STRIDE as isize`.
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        unsafe fn gather_c1_const_stride_u8_avx2<const STRIDE: usize>(
+            dst: &mut [std::mem::MaybeUninit<u8>],
+            src_base: *const u8,
+            w: usize,
+            elem_stride_0: isize,
+        ) {
+            use std::arch::x86_64::*;
+            for (y, dst_row) in dst.chunks_exact_mut(w).enumerate() {
+                // SAFETY: Caller guarantees `(y < h, x < w)` stays in-bounds with no concurrent
+                // writes (`gil_used = false`). When `x + 32 < w`, all loaded bytes lie strictly
+                // within `[row_src ..= row_src + STRIDE * (w - 1)]` (no over-read past viewed tail).
+                unsafe {
+                    let row_src = src_base.offset(y as isize * elem_stride_0);
+                    let dst_ptr = dst_row.as_mut_ptr() as *mut u8;
+                    let mut x = 0usize;
+                    match STRIDE {
+                        2 => {
+                            let mask2 = _mm256_set1_epi16(0x00ff_i16);
+                            while x + 32 < w {
+                                let s = row_src.add(2 * x);
+                                let v0 = _mm256_loadu_si256(s as *const __m256i);
+                                let v1 = _mm256_loadu_si256(s.add(32) as *const __m256i);
+                                let lo16 = _mm256_and_si256(v0, mask2);
+                                let hi16 = _mm256_and_si256(v1, mask2);
+                                let packed = _mm256_packus_epi16(lo16, hi16);
+                                let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
+                                _mm256_storeu_si256(dst_ptr.add(x) as *mut __m256i, ordered);
+                                x += 32;
+                            }
+                        }
+                        3 => {
+                            let m3_a = _mm256_setr_epi8(
+                                0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 3,
+                                6, 9, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                            );
+                            let m3_b = _mm256_setr_epi8(
+                                -1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14, -1, -1, -1, -1, -1, -1,
+                                -1, -1, -1, -1, -1, 2, 5, 8, 11, 14, -1, -1, -1, -1, -1,
+                            );
+                            let m3_c = _mm256_setr_epi8(
+                                -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, 4, 7, 10, 13, -1,
+                                -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, 4, 7, 10, 13,
+                            );
+                            while x + 32 < w {
+                                let s = row_src.add(3 * x);
+                                let b0 = _mm256_loadu_si256(s as *const __m256i);
+                                let b1 = _mm256_loadu_si256(s.add(32) as *const __m256i);
+                                let b2 = _mm256_loadu_si256(s.add(64) as *const __m256i);
+                                let reg_a = _mm256_permute2x128_si256(b0, b1, 0x30);
+                                let reg_b = _mm256_permute2x128_si256(b0, b2, 0x21);
+                                let reg_c = _mm256_permute2x128_si256(b1, b2, 0x30);
+                                let out = _mm256_or_si256(
+                                    _mm256_or_si256(
+                                        _mm256_shuffle_epi8(reg_a, m3_a),
+                                        _mm256_shuffle_epi8(reg_b, m3_b),
+                                    ),
+                                    _mm256_shuffle_epi8(reg_c, m3_c),
+                                );
+                                _mm256_storeu_si256(dst_ptr.add(x) as *mut __m256i, out);
+                                x += 32;
+                            }
+                        }
+                        4 => {
+                            let mask4 = _mm256_set1_epi32(0x0000_00ff_i32);
+                            let perm4 = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+                            while x + 32 < w {
+                                let s = row_src.add(4 * x);
+                                let v0 = _mm256_and_si256(
+                                    _mm256_loadu_si256(s as *const __m256i),
+                                    mask4,
+                                );
+                                let v1 = _mm256_and_si256(
+                                    _mm256_loadu_si256(s.add(32) as *const __m256i),
+                                    mask4,
+                                );
+                                let v2 = _mm256_and_si256(
+                                    _mm256_loadu_si256(s.add(64) as *const __m256i),
+                                    mask4,
+                                );
+                                let v3 = _mm256_and_si256(
+                                    _mm256_loadu_si256(s.add(96) as *const __m256i),
+                                    mask4,
+                                );
+                                let p01 = _mm256_packus_epi32(v0, v1);
+                                let p23 = _mm256_packus_epi32(v2, v3);
+                                let packed = _mm256_packus_epi16(p01, p23);
+                                let ordered = _mm256_permutevar8x32_epi32(packed, perm4);
+                                _mm256_storeu_si256(dst_ptr.add(x) as *mut __m256i, ordered);
+                                x += 32;
+                            }
+                        }
+                        _ => {}
+                    }
+                    for (dx, dst_elem) in dst_row[x..].iter_mut().enumerate() {
+                        dst_elem.write(*row_src.add(STRIDE * (x + dx)));
+                    }
+                }
+            }
+        }
+
         /// Gather `c == 1` pixels spaced by a compile-time constant stride `STRIDE > 0`
         /// so LLVM emits de-interleaved vector loads rather than a scalar gather loop.
         ///
@@ -1387,6 +1496,30 @@ impl PyImageApi {
             w: usize,
             elem_stride_0: isize,
         ) {
+            #[cfg(target_arch = "x86_64")]
+            if std::mem::size_of::<T>() == 1
+                && std::mem::align_of::<T>() == 1
+                && matches!(STRIDE, 2 | 3 | 4)
+                && w > 32
+                && kornia_imgproc::simd::cpu_features().has_avx2
+            {
+                // SAFETY: `size_of::<T>() == 1 && align_of::<T>() == 1` gives `[MaybeUninit<T>]`
+                // and `*const T` identical layout to `[MaybeUninit<u8>]` and `*const u8`,
+                // `cpu_features().has_avx2` holds, and caller guarantees bounds/no concurrent writes.
+                unsafe {
+                    let dst_u8 = std::slice::from_raw_parts_mut(
+                        dst.as_mut_ptr() as *mut std::mem::MaybeUninit<u8>,
+                        dst.len(),
+                    );
+                    gather_c1_const_stride_u8_avx2::<STRIDE>(
+                        dst_u8,
+                        src_base as *const u8,
+                        w,
+                        elem_stride_0,
+                    );
+                }
+                return;
+            }
             for (y, dst_row) in dst.chunks_exact_mut(w).enumerate() {
                 // SAFETY: Caller guarantees every `row_src.add(STRIDE * x)` (`x < w`) stays in-bounds
                 // and `T`-aligned inside numpy's live buffer with no concurrent writes (`gil_used = false`).
