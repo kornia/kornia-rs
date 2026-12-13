@@ -1146,6 +1146,126 @@ fn fit_line(
     }
 }
 
+/// Hidden benchmark harness for measuring [`quad_segment_maxima_ws`] directly.
+#[doc(hidden)]
+pub struct QuadSegmentMaximaBench {
+    cluster: Vec<GradientInfo>,
+    lfw: LfpWorkspace,
+    config: FitQuadConfig,
+    seg: SegWorkspace,
+}
+
+impl QuadSegmentMaximaBench {
+    /// Build a rotated rasterized square-perimeter cluster (`4 * side_px` points)
+    /// and precompute line-fit prefix sums outside the timed loop.
+    pub fn try_new(side_px: usize) -> Result<Self, crate::errors::AprilTagError> {
+        use crate::{segmentation::GradientDirection, utils::Point2d};
+        use kornia_image::ImageSize;
+
+        let side = side_px.max(1);
+        let pad = 64usize;
+        let dim = (side as f64 * std::f64::consts::SQRT_2).ceil() as usize + 2 * pad;
+        let size = ImageSize {
+            width: dim,
+            height: dim,
+        };
+        let mut img = Image::<Pixel, 1>::from_size_val(size, Pixel::White)?;
+
+        // 25-degree rotated square gives both main (f32) and f64 realistic staircase
+        // quantization (~40-215 raw maxima capped by max_nmaxima=10) so neither hits
+        // degenerate zero-error collinear rounding artifacts.
+        let theta = 25.0f64.to_radians();
+        let (sin_t, cos_t) = theta.sin_cos();
+        let cx = dim as f64 * 0.5;
+        let cy = dim as f64 * 0.5;
+        let half = side as f64 * 0.5;
+
+        let img_mut = img.as_slice_mut();
+        for y in 0..dim {
+            let dy = y as f64 - cy;
+            for x in 0..dim {
+                let dx = x as f64 - cx;
+                let u = cos_t * dx + sin_t * dy;
+                let v = -sin_t * dx + cos_t * dy;
+                if u.abs() <= half && v.abs() <= half {
+                    img_mut[y * dim + x] = Pixel::Black;
+                }
+            }
+        }
+
+        let corners = [
+            (
+                cx - half * cos_t + half * sin_t,
+                cy - half * sin_t - half * cos_t,
+            ),
+            (
+                cx + half * cos_t + half * sin_t,
+                cy + half * sin_t - half * cos_t,
+            ),
+            (
+                cx + half * cos_t - half * sin_t,
+                cy + half * sin_t + half * cos_t,
+            ),
+            (
+                cx - half * cos_t - half * sin_t,
+                cy - half * sin_t + half * cos_t,
+            ),
+        ];
+
+        let mut cluster = Vec::with_capacity(side * 4);
+        let dirs = [
+            (GradientDirection::None, GradientDirection::TowardsBlack),
+            (GradientDirection::TowardsWhite, GradientDirection::None),
+            (GradientDirection::None, GradientDirection::TowardsWhite),
+            (GradientDirection::TowardsBlack, GradientDirection::None),
+        ];
+        for edge in 0..4 {
+            let (x0, y0) = corners[edge];
+            let (x1, y1) = corners[(edge + 1) & 3];
+            let (gx, gy) = dirs[edge];
+            for k in 0..side {
+                let t = k as f64 / side as f64;
+                let px = ((x0 + (x1 - x0) * t) * 2.0).round() as u32;
+                let py = ((y0 + (y1 - y0) * t) * 2.0).round() as u32;
+                cluster.push(GradientInfo {
+                    pos: Point2d { x: px, y: py },
+                    gx,
+                    gy,
+                    slope: 0.0,
+                });
+            }
+        }
+
+        let mut lfw = LfpWorkspace::default();
+        compute_line_fit_prefix_sums_into(&img, &cluster, &mut lfw);
+
+        Ok(Self {
+            cluster,
+            lfw,
+            config: FitQuadConfig::default(),
+            seg: SegWorkspace::default(),
+        })
+    }
+
+    /// Run [`quad_segment_maxima_ws`] once using the preallocated workspace and prefix sums.
+    pub fn run(&mut self) -> Option<[usize; 4]> {
+        let mut indices = [0usize; 4];
+        quad_segment_maxima_ws(
+            &self.cluster,
+            &self.lfw.lfps,
+            &mut indices,
+            &self.config,
+            &mut self.seg,
+        )
+        .then_some(indices)
+    }
+
+    /// Return the number of gradient points in the benchmark cluster.
+    pub fn cluster_len(&self) -> usize {
+        self.cluster.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use kornia_algebra::Vec2F32;
@@ -1610,6 +1730,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "decodes three 4000x3000 images in a debug build; runs in the release test job"
+    )]
     fn test_large_tag_far_from_origin() -> Result<(), Box<dyn std::error::Error>> {
         use crate::{
             family::{TagFamily, TagFamilyKind},

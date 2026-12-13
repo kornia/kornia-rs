@@ -22,6 +22,10 @@ name = "bench_decoding"
 
 [[bench]]
 harness = false
+name = "bench_quad_segment_maxima"
+
+[[bench]]
+harness = false
 name = "bench_tagfamily"
 
 [dependencies]
