@@ -694,59 +694,28 @@ fn quad_segment_maxima_ws(
 
     #[cfg(target_arch = "aarch64")]
     {
-        use std::arch::aarch64::*;
         pack_line_fit_soa(lfps, &mut seg.soa, pad);
-        let p = seg.soa.as_ptr();
-        let ep = seg.errors.as_mut_ptr();
-        // SAFETY: NEON is mandatory on aarch64. `seg.soa` has `6 * pad` elements (`pad = len + 1`)
-        // and `seg.errors` has `len` elements. The loop runs with `ws <= i` and `i + 2 <= inner_end = len - ws`,
-        // so `lo = i - ws >= 0` and `hi + 1 = i + ws + 2 <= len < pad`, keeping every 2-lane `f64` load
-        // inside its `pad`-strided sub-array and every 2-lane `f32` store within `seg.errors[..len]`.
-        unsafe {
-            let mx_p = p;
-            let my_p = p.add(pad);
-            let mxx_p = p.add(2 * pad);
-            let mxy_p = p.add(3 * pad);
-            let myy_p = p.add(4 * pad);
-            let w_p = p.add(5 * pad);
-
-            let n_v = vdupq_n_f64(n_f64);
-            let four = vdupq_n_f64(4.0);
-            let half = vdupq_n_f64(0.5);
-            let one = vdupq_n_f64(1.0);
-
-            let mut i = ws;
-            while i + 2 <= inner_end {
-                let hi = i + ws + 1;
-                let lo = i - ws;
-                let sw_mx = vsubq_f64(vld1q_f64(mx_p.add(hi)), vld1q_f64(mx_p.add(lo)));
-                let sw_my = vsubq_f64(vld1q_f64(my_p.add(hi)), vld1q_f64(my_p.add(lo)));
-                let sw_mxx = vsubq_f64(vld1q_f64(mxx_p.add(hi)), vld1q_f64(mxx_p.add(lo)));
-                let sw_mxy = vsubq_f64(vld1q_f64(mxy_p.add(hi)), vld1q_f64(mxy_p.add(lo)));
-                let sw_myy = vsubq_f64(vld1q_f64(myy_p.add(hi)), vld1q_f64(myy_p.add(lo)));
-                let sw_w = vsubq_f64(vld1q_f64(w_p.add(hi)), vld1q_f64(w_p.add(lo)));
-                let inv_w = vdivq_f64(one, sw_w);
-                let ex = vmulq_f64(sw_mx, inv_w);
-                let ey = vmulq_f64(sw_my, inv_w);
-                let cxx = vsubq_f64(vmulq_f64(sw_mxx, inv_w), vmulq_f64(ex, ex));
-                let cxy = vsubq_f64(vmulq_f64(sw_mxy, inv_w), vmulq_f64(ex, ey));
-                let cyy = vsubq_f64(vmulq_f64(sw_myy, inv_w), vmulq_f64(ey, ey));
-                let diff = vsubq_f64(cxx, cyy);
-                let disc = vaddq_f64(vmulq_f64(diff, diff), vmulq_f64(four, vmulq_f64(cxy, cxy)));
-                let eig = vmulq_f64(half, vsubq_f64(vaddq_f64(cxx, cyy), vsqrtq_f64(disc)));
-                vst1_f32(ep.add(i), vcvt_f32_f64(vmulq_f64(eig, n_v)));
-                i += 2;
-            }
-            while i < inner_end {
-                fit_line(lfps, i - ws, i + ws, None, seg.errors.get_mut(i), None);
-                i += 1;
-            }
+        // SAFETY: NEON is baseline on aarch64; `seg.soa` has `6 * pad` elements (`pad = len + 1`)
+        // and `seg.errors` has `len` elements with `ws <= inner_end <= len - ws`.
+        let mut i = unsafe {
+            quad_segment_maxima_neon(
+                seg.soa.as_ptr(),
+                seg.errors.as_mut_ptr(),
+                pad,
+                ws,
+                inner_end,
+                n_f64,
+            )
+        };
+        while i < inner_end {
+            fit_line(lfps, i - ws, i + ws, None, seg.errors.get_mut(i), None);
+            i += 1;
         }
     }
 
     // x86_64: AVX2 line-fit error over 4 windows at once in `f64`. `mx * (1/w)` can still
     // differ from the scalar `fit_line`'s `mx / w` by <= 1 ULP before narrowing to `f32`,
-    // so segment-maxima can pick an adjacent index on exact borderline ties; covered by C-parity.
+    // so segment-maxima can pick an adjacent index on exact borderline ties.
     #[cfg(target_arch = "x86_64")]
     {
         if crate::ops::has_avx2() {
@@ -929,6 +898,87 @@ fn pack_line_fit_soa(lfps: &[LineFit], soa: &mut Vec<f64>, pad: usize) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+/// Computes 2-wide `f64` NEON line-fit errors for `ws..inner_end` and returns the scalar tail start index.
+///
+/// # Safety
+/// Caller must ensure `p` points to `6 * pad` `f64` elements (`pad = len + 1`),
+/// `ep` points to `len` `f32` elements, and `ws <= inner_end <= len - ws`.
+#[target_feature(enable = "neon")]
+unsafe fn quad_segment_maxima_neon(
+    p: *const f64,
+    ep: *mut f32,
+    pad: usize,
+    ws: usize,
+    inner_end: usize,
+    n_f64: f64,
+) -> usize {
+    use std::arch::aarch64::*;
+
+    // SAFETY: Caller guarantees `p` spans `6 * pad` `f64` elements, so each channel base stays within `p`.
+    let (mx_p, my_p, mxx_p, mxy_p, myy_p, w_p) = unsafe {
+        (
+            p,
+            p.add(pad),
+            p.add(2 * pad),
+            p.add(3 * pad),
+            p.add(4 * pad),
+            p.add(5 * pad),
+        )
+    };
+
+    let n_v = vdupq_n_f64(n_f64);
+    let four = vdupq_n_f64(4.0);
+    let half = vdupq_n_f64(0.5);
+    let one = vdupq_n_f64(1.0);
+
+    let mut i = ws;
+    while i + 2 <= inner_end {
+        let hi = i + ws + 1;
+        let lo = i - ws;
+        // SAFETY: Caller guarantees `pad = len + 1`, `ws <= i`, and `i + 2 <= inner_end = len - ws`,
+        // so `lo >= 0` and `hi + 1 <= len < pad`, keeping each 2-lane `f64` load within its sub-array.
+        let (
+            (mx_hi, mx_lo),
+            (my_hi, my_lo),
+            (mxx_hi, mxx_lo),
+            (mxy_hi, mxy_lo),
+            (myy_hi, myy_lo),
+            (w_hi, w_lo),
+        ) = unsafe {
+            (
+                (vld1q_f64(mx_p.add(hi)), vld1q_f64(mx_p.add(lo))),
+                (vld1q_f64(my_p.add(hi)), vld1q_f64(my_p.add(lo))),
+                (vld1q_f64(mxx_p.add(hi)), vld1q_f64(mxx_p.add(lo))),
+                (vld1q_f64(mxy_p.add(hi)), vld1q_f64(mxy_p.add(lo))),
+                (vld1q_f64(myy_p.add(hi)), vld1q_f64(myy_p.add(lo))),
+                (vld1q_f64(w_p.add(hi)), vld1q_f64(w_p.add(lo))),
+            )
+        };
+        let sw_mx = vsubq_f64(mx_hi, mx_lo);
+        let sw_my = vsubq_f64(my_hi, my_lo);
+        let sw_mxx = vsubq_f64(mxx_hi, mxx_lo);
+        let sw_mxy = vsubq_f64(mxy_hi, mxy_lo);
+        let sw_myy = vsubq_f64(myy_hi, myy_lo);
+        let sw_w = vsubq_f64(w_hi, w_lo);
+
+        let inv_w = vdivq_f64(one, sw_w);
+        let ex = vmulq_f64(sw_mx, inv_w);
+        let ey = vmulq_f64(sw_my, inv_w);
+        let cxx = vsubq_f64(vmulq_f64(sw_mxx, inv_w), vmulq_f64(ex, ex));
+        let cxy = vsubq_f64(vmulq_f64(sw_mxy, inv_w), vmulq_f64(ex, ey));
+        let cyy = vsubq_f64(vmulq_f64(sw_myy, inv_w), vmulq_f64(ey, ey));
+        let diff = vsubq_f64(cxx, cyy);
+        let disc = vaddq_f64(vmulq_f64(diff, diff), vmulq_f64(four, vmulq_f64(cxy, cxy)));
+        let eig = vmulq_f64(half, vsubq_f64(vaddq_f64(cxx, cyy), vsqrtq_f64(disc)));
+        let err2 = vcvt_f32_f64(vmulq_f64(eig, n_v));
+        // SAFETY: `i + 2 <= inner_end <= len`, so writing 2 `f32` elements stays in `ep[..len]`.
+        unsafe { vst1_f32(ep.add(i), err2) };
+        i += 2;
+    }
+    i
+}
+
 #[cfg(target_arch = "x86_64")]
 /// Computes 4-wide `f64` AVX2 line-fit errors for `ws..inner_end` and returns the scalar tail start index.
 ///
@@ -946,61 +996,83 @@ unsafe fn quad_segment_maxima_avx2(
 ) -> usize {
     use std::arch::x86_64::*;
 
-    // SAFETY: Caller guarantees `pad = len + 1`, `ws <= i`, and `i + 4 <= inner_end = len - ws`,
-    // so every `hi + 3 <= len < pad` and `lo >= 0` load stays within `p` and store stays in `ep[..len]`.
-    unsafe {
-        let mx_p = p;
-        let my_p = p.add(pad);
-        let mxx_p = p.add(2 * pad);
-        let mxy_p = p.add(3 * pad);
-        let myy_p = p.add(4 * pad);
-        let w_p = p.add(5 * pad);
+    // SAFETY: Caller guarantees `p` spans `6 * pad` `f64` elements, so each channel base stays within `p`.
+    let (mx_p, my_p, mxx_p, mxy_p, myy_p, w_p) = unsafe {
+        (
+            p,
+            p.add(pad),
+            p.add(2 * pad),
+            p.add(3 * pad),
+            p.add(4 * pad),
+            p.add(5 * pad),
+        )
+    };
 
-        let n_v = _mm256_set1_pd(n_f64);
-        let four = _mm256_set1_pd(4.0);
-        let halfv = _mm256_set1_pd(0.5);
-        let one = _mm256_set1_pd(1.0);
+    let n_v = _mm256_set1_pd(n_f64);
+    let four = _mm256_set1_pd(4.0);
+    let halfv = _mm256_set1_pd(0.5);
+    let one = _mm256_set1_pd(1.0);
 
-        let mut i = ws;
-        while i + 4 <= inner_end {
-            let hi = i + ws + 1;
-            let lo = i - ws;
-            let sw_mx = _mm256_sub_pd(_mm256_loadu_pd(mx_p.add(hi)), _mm256_loadu_pd(mx_p.add(lo)));
-            let sw_my = _mm256_sub_pd(_mm256_loadu_pd(my_p.add(hi)), _mm256_loadu_pd(my_p.add(lo)));
-            let sw_mxx = _mm256_sub_pd(
-                _mm256_loadu_pd(mxx_p.add(hi)),
-                _mm256_loadu_pd(mxx_p.add(lo)),
-            );
-            let sw_mxy = _mm256_sub_pd(
-                _mm256_loadu_pd(mxy_p.add(hi)),
-                _mm256_loadu_pd(mxy_p.add(lo)),
-            );
-            let sw_myy = _mm256_sub_pd(
-                _mm256_loadu_pd(myy_p.add(hi)),
-                _mm256_loadu_pd(myy_p.add(lo)),
-            );
-            let sw_w = _mm256_sub_pd(_mm256_loadu_pd(w_p.add(hi)), _mm256_loadu_pd(w_p.add(lo)));
+    let mut i = ws;
+    while i + 4 <= inner_end {
+        let hi = i + ws + 1;
+        let lo = i - ws;
+        // SAFETY: Caller guarantees `pad = len + 1`, `ws <= i`, and `i + 4 <= inner_end = len - ws`,
+        // so `lo >= 0` and `hi + 3 <= len < pad`, keeping each 4-lane `f64` load within its sub-array.
+        let (
+            (mx_hi, mx_lo),
+            (my_hi, my_lo),
+            (mxx_hi, mxx_lo),
+            (mxy_hi, mxy_lo),
+            (myy_hi, myy_lo),
+            (w_hi, w_lo),
+        ) = unsafe {
+            (
+                (_mm256_loadu_pd(mx_p.add(hi)), _mm256_loadu_pd(mx_p.add(lo))),
+                (_mm256_loadu_pd(my_p.add(hi)), _mm256_loadu_pd(my_p.add(lo))),
+                (
+                    _mm256_loadu_pd(mxx_p.add(hi)),
+                    _mm256_loadu_pd(mxx_p.add(lo)),
+                ),
+                (
+                    _mm256_loadu_pd(mxy_p.add(hi)),
+                    _mm256_loadu_pd(mxy_p.add(lo)),
+                ),
+                (
+                    _mm256_loadu_pd(myy_p.add(hi)),
+                    _mm256_loadu_pd(myy_p.add(lo)),
+                ),
+                (_mm256_loadu_pd(w_p.add(hi)), _mm256_loadu_pd(w_p.add(lo))),
+            )
+        };
+        let sw_mx = _mm256_sub_pd(mx_hi, mx_lo);
+        let sw_my = _mm256_sub_pd(my_hi, my_lo);
+        let sw_mxx = _mm256_sub_pd(mxx_hi, mxx_lo);
+        let sw_mxy = _mm256_sub_pd(mxy_hi, mxy_lo);
+        let sw_myy = _mm256_sub_pd(myy_hi, myy_lo);
+        let sw_w = _mm256_sub_pd(w_hi, w_lo);
 
-            let inv_w = _mm256_div_pd(one, sw_w);
-            let ex = _mm256_mul_pd(sw_mx, inv_w);
-            let ey = _mm256_mul_pd(sw_my, inv_w);
-            let cxx = _mm256_sub_pd(_mm256_mul_pd(sw_mxx, inv_w), _mm256_mul_pd(ex, ex));
-            let cxy = _mm256_sub_pd(_mm256_mul_pd(sw_mxy, inv_w), _mm256_mul_pd(ex, ey));
-            let cyy = _mm256_sub_pd(_mm256_mul_pd(sw_myy, inv_w), _mm256_mul_pd(ey, ey));
-            let diff = _mm256_sub_pd(cxx, cyy);
-            let disc = _mm256_add_pd(
-                _mm256_mul_pd(diff, diff),
-                _mm256_mul_pd(four, _mm256_mul_pd(cxy, cxy)),
-            );
-            let eig = _mm256_mul_pd(
-                halfv,
-                _mm256_sub_pd(_mm256_add_pd(cxx, cyy), _mm256_sqrt_pd(disc)),
-            );
-            _mm_storeu_ps(ep.add(i), _mm256_cvtpd_ps(_mm256_mul_pd(eig, n_v)));
-            i += 4;
-        }
-        i
+        let inv_w = _mm256_div_pd(one, sw_w);
+        let ex = _mm256_mul_pd(sw_mx, inv_w);
+        let ey = _mm256_mul_pd(sw_my, inv_w);
+        let cxx = _mm256_sub_pd(_mm256_mul_pd(sw_mxx, inv_w), _mm256_mul_pd(ex, ex));
+        let cxy = _mm256_sub_pd(_mm256_mul_pd(sw_mxy, inv_w), _mm256_mul_pd(ex, ey));
+        let cyy = _mm256_sub_pd(_mm256_mul_pd(sw_myy, inv_w), _mm256_mul_pd(ey, ey));
+        let diff = _mm256_sub_pd(cxx, cyy);
+        let disc = _mm256_add_pd(
+            _mm256_mul_pd(diff, diff),
+            _mm256_mul_pd(four, _mm256_mul_pd(cxy, cxy)),
+        );
+        let eig = _mm256_mul_pd(
+            halfv,
+            _mm256_sub_pd(_mm256_add_pd(cxx, cyy), _mm256_sqrt_pd(disc)),
+        );
+        let err4 = _mm256_cvtpd_ps(_mm256_mul_pd(eig, n_v));
+        // SAFETY: `i + 4 <= inner_end <= len`, so writing 4 `f32` elements stays in `ep[..len]`.
+        unsafe { _mm_storeu_ps(ep.add(i), err4) };
+        i += 4;
     }
+    i
 }
 
 // Test/compatibility wrapper: allocates fresh SegWorkspace.
@@ -1147,6 +1219,7 @@ fn fit_line(
 }
 
 /// Hidden benchmark harness for measuring [`quad_segment_maxima_ws`] directly.
+#[cfg(feature = "bench-internals")]
 #[doc(hidden)]
 pub struct QuadSegmentMaximaBench {
     cluster: Vec<GradientInfo>,
@@ -1155,9 +1228,14 @@ pub struct QuadSegmentMaximaBench {
     seg: SegWorkspace,
 }
 
+#[cfg(feature = "bench-internals")]
 impl QuadSegmentMaximaBench {
     /// Build a rotated rasterized square-perimeter cluster (`4 * side_px` points)
     /// and precompute line-fit prefix sums outside the timed loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocating the scratch image fails.
     pub fn try_new(side_px: usize) -> Result<Self, crate::errors::AprilTagError> {
         use crate::{segmentation::GradientDirection, utils::Point2d};
         use kornia_image::ImageSize;
@@ -1350,8 +1428,8 @@ mod tests {
         assert_eq!(quads.len(), expected_quad.len());
 
         for (Quad { corners: point, .. }, expected_quad) in quads.iter().zip(expected_quad) {
-            // We allow a ±1 error here to avoid CI failures due to minor precision differences
-            // against the C reference (intermediate line fitting uses f64; Quad corners stay f32).
+            // Line fitting runs in f64 to avoid cancellation in the windowed prefix-sum
+            // differences; quad corners stay f32, so ±1 px quantization slack remains here.
             assert!((point[0].x as usize).abs_diff(expected_quad[0][0]) <= 1);
             assert!((point[0].y as usize).abs_diff(expected_quad[0][1]) <= 1);
 
@@ -1699,6 +1777,10 @@ mod tests {
             });
         }
 
+        // Shift the closed perimeter so corner (5000, 5000) lies inside windows 460..463,
+        // exercising non-zero error across both the 1-lane NEON and 3-lane AVX2 scalar tails.
+        gradient_infos.rotate_left(20);
+
         let lfps = compute_line_fit_prefix_sums(&img, &gradient_infos);
         let mut seg = SegWorkspace::default();
         // Prefill `seg.errors` with NaN so unwritten tail windows cannot pass via 0.0 initialization.
@@ -1720,6 +1802,12 @@ mod tests {
         for i in ws..(len - ws) {
             let mut scalar_err = 0.0f32;
             fit_line(&lfps, i - ws, i + ws, None, Some(&mut scalar_err), None);
+            if i + 3 >= len - ws {
+                assert!(
+                    scalar_err > 1.0,
+                    "expected non-zero tail error at window {i}, got {scalar_err}"
+                );
+            }
             let actual = seg.smoothed_errors[i];
             let tol = 1e-4f32.max(scalar_err.abs() * 1e-5);
             assert!(

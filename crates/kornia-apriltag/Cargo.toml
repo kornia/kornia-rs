@@ -23,6 +23,7 @@ name = "bench_decoding"
 [[bench]]
 harness = false
 name = "bench_quad_segment_maxima"
+required-features = ["bench-internals"]
 
 [[bench]]
 harness = false
@@ -43,6 +44,10 @@ apriltag = "0.4"
 criterion = { workspace = true }
 image = { workspace = true }
 kornia-io = { workspace = true }
+
+[features]
+# Internal benchmark harness for `bench_quad_segment_maxima`; outside the public API.
+bench-internals = []
 
 [lints.rust]
 # Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
