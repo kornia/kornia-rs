@@ -65,8 +65,7 @@ sandbox: `bubblewrap` and `socat` on Linux). Each run:
 Flags: `--case <name>`, `--runs N`, `--model`, `--judge-model` (always a
 different model from the reviewer: judges favour their own model's text),
 `--ablation none` (WITH arm only), `--json <file>`, `--max-cost-usd`. Results
-go to `evals/results/` (ignored). CI: the `Skills Eval` workflow, on demand or
-with the `run-skill-evals` label.
+go to `evals/results/` (ignored). Evals run locally only: CI has no Claude.
 
 A skill edit is done when every case passes WITH the skill on Opus, and Sonnet
 and Haiku do not drop by more than their run-to-run spread. One run per arm is
