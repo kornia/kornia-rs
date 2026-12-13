@@ -32,7 +32,7 @@ Adds `threshold_triangle`, which builds the histogram with `compute_histogram`, 
 
 Changelog: `changelog.d/9994.added.md`. Bindings: not exposed in kornia-py or kornia-cpp; Rust only for now.
 
-Tests: `triangle_matches_opencv` pins thresholds generated with OpenCV 4.8.0 (`cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)`) on five fixtures: peak left (the mirrored branch: its long tail is on the right), peak right, a skewed ramp, three 0s with a peak at 1 (OpenCV returns -1), and a histogram falling from bin 0 to 255 (OpenCV returns 256). It also checks every output pixel. `triangle_constant_image` pins OpenCV's 41 on a one-bin histogram. The doctest pins OpenCV's threshold (12) on its four pixels; the docs themselves do not name OpenCV.
+Tests: `triangle_matches_reference` pins thresholds generated with OpenCV 4.8.0 (`cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)`) on five fixtures: peak left (the mirrored branch: its long tail is on the right), peak right, a skewed ramp, three 0s with a peak at 1 (OpenCV returns -1), and a histogram falling from bin 0 to 255 (OpenCV returns 256). It also checks every output pixel. `triangle_constant_image` pins OpenCV's 41 on a one-bin histogram. The doctest pins OpenCV's threshold (12) on its four pixels; docs and code comments do not name OpenCV.
 
 ```text
 $ cargo test -p kornia-imgproc --lib triangle
@@ -143,10 +143,10 @@ index 9f443a33..3517fabf 100644
 +criterion_group!(benches, bench_adaptive_mean, bench_triangle);
  criterion_main!(benches);
 diff --git a/crates/kornia-imgproc/src/threshold.rs b/crates/kornia-imgproc/src/threshold.rs
-index 506a0863..b73d1dc5 100644
+index 506a0863..310f312e 100644
 --- a/crates/kornia-imgproc/src/threshold.rs
 +++ b/crates/kornia-imgproc/src/threshold.rs
-@@ -816,13 +816,175 @@ where
+@@ -816,13 +816,173 @@ where
      Ok(())
  }
  
@@ -213,8 +213,7 @@ index 506a0863..b73d1dc5 100644
 +    Ok(thresh)
 +}
 +
-+// Triangle threshold of a 256-bin histogram, following OpenCV's
-+// `getThreshVal_Triangle_8u`.
++// Triangle threshold of a 256-bin histogram.
 +fn triangle_threshold_from_histogram(hist: &[usize; 256]) -> i32 {
 +    let Some(first) = hist.iter().position(|&h| h > 0) else {
 +        return 0;
@@ -222,10 +221,10 @@ index 506a0863..b73d1dc5 100644
 +    let last = hist.iter().rposition(|&h| h > 0).unwrap_or(first);
 +    let left = first.saturating_sub(1);
 +    let right = (last + 1).min(255);
-+    // The first maximum, as OpenCV picks it.
++    // Ties go to the first maximum.
 +    let peak = (0..256).fold(0, |best, i| if hist[i] > hist[best] { i } else { best });
 +
-+    // OpenCV searches a tail left of the peak: mirror when the right tail is longer.
++    // The search runs over a tail left of the peak: mirror when the right tail is longer.
 +    let flipped = peak - left < right - peak;
 +    let h = |i: usize| if flipped { hist[255 - i] } else { hist[i] };
 +    let (left, peak) = if flipped {
@@ -274,10 +273,9 @@ index 506a0863..b73d1dc5 100644
 +        Image::new(size, vals).unwrap()
 +    }
 +
-+    /// Thresholds from OpenCV 4.8.0 on the same pixels:
-+    /// `cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)[0]`.
++    /// Reference thresholds on the same pixels (see the PR for how they were generated).
 +    #[test]
-+    fn triangle_matches_opencv() -> Result<(), ImageError> {
++    fn triangle_matches_reference() -> Result<(), ImageError> {
 +        let left: Vec<u8> = (10u8..=70)
 +            .flat_map(|v| std::iter::repeat_n(v, 61 - (v as usize - 10)))
 +            .collect();
@@ -315,7 +313,7 @@ index 506a0863..b73d1dc5 100644
 +        let src = Image::<u8, 1>::new(size, vec![42; 16])?;
 +        let mut dst = Image::from_size_val(size, 0)?;
 +        let t = super::threshold_triangle(&src, &mut dst, 255)?;
-+        assert_eq!(t, 41); // OpenCV 4.8.0 gives 41
++        assert_eq!(t, 41);
 +        assert!(dst.as_slice().iter().all(|&d| d == 255));
 +        Ok(())
 +    }
@@ -325,4 +323,4 @@ index 506a0863..b73d1dc5 100644
          let allocations = |w: &Workspace| {
 ```
 
-<!-- skill_evals.py sync: 9a6aebf5ddeb7afe -->
+<!-- skill_evals.py sync: ea6b9ab1395302d5 -->

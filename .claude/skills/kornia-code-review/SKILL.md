@@ -193,10 +193,11 @@ incomplete: run it before writing the finding. Reading the code is enough to
 4. **If it is new:**
    - The rustdoc names the paper or algorithm. The PR description names the
      library implementation it was checked against (OpenCV function,
-     crate). Public docs never name OpenCV (`kornia-coding-style`).
+     crate). Docs and comments never name another library
+     (`kornia-coding-style`): a new mention ⇒ major.
    - At least one test pins values from that reference (OpenCV,
-     scikit-image, numpy), saying how they were generated. Self-consistency
-     or range checks alone ⇒ major.
+     scikit-image, numpy), and the PR description says how they were
+     generated. Self-consistency or range checks alone ⇒ major.
    - Perf claims are benched against the fastest existing implementation,
      including the reference libraries (section 3b).
    - A general primitive lands first in its owning crate, as its own PR with
