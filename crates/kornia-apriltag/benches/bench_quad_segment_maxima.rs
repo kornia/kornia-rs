@@ -5,10 +5,10 @@ fn bench_quad_segment_maxima(c: &mut Criterion) {
     let mut group = c.benchmark_group("quad_segment_maxima_ws");
     for &side_px in &[125usize, 250, 500] {
         let mut ws = QuadSegmentMaximaBench::try_new(side_px).unwrap();
-        let corners = ws
+        let indices = ws
             .run()
             .expect("synthetic square cluster must produce four quad maxima");
-        assert_ne!(corners[0], corners[1]);
+        assert_ne!(indices[0], indices[1]);
 
         group.bench_function(BenchmarkId::from_parameter(ws.cluster_len()), |b| {
             b.iter(|| std::hint::black_box(ws.run()));
