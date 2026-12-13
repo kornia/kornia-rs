@@ -299,6 +299,42 @@ fn alloc_png_output<R: BufRead + Seek, T: Clone + Default, const C: usize>(
     Ok((img, buffer_size))
 }
 
+/// Drop palette alpha one row at a time. Interlaced passes need a compact RGB
+/// row before their pixels can be scattered into the destination.
+fn read_palette_rgb<R: BufRead + Seek>(
+    reader: &mut png::Reader<R>,
+    dst: &mut [u8],
+) -> Result<(), IoError> {
+    let stride = reader.info().width as usize * 3;
+    let mut pass_row = if reader.info().interlaced {
+        try_alloc_zeroed::<u8>(stride)?
+    } else {
+        Vec::new()
+    };
+    let mut offset = 0;
+    while let Some(row) = reader
+        .next_interlaced_row()
+        .map_err(|e| IoError::PngDecodeError(e.to_string()))?
+    {
+        let len = row.data().len() / 4 * 3;
+        let rgb = match row.interlace() {
+            png::InterlaceInfo::Null(_) => {
+                let start = offset;
+                offset += len;
+                &mut dst[start..offset]
+            }
+            png::InterlaceInfo::Adam7(_) => &mut pass_row[..len],
+        };
+        for (pixel, source) in rgb.chunks_exact_mut(3).zip(row.data().chunks_exact(4)) {
+            pixel.copy_from_slice(&source[..3]);
+        }
+        if let png::InterlaceInfo::Adam7(pass) = row.interlace() {
+            png::expand_interlaced_row(dst, stride, &pass_row[..len], pass, 24);
+        }
+    }
+    Ok(())
+}
+
 /// Decode a validated frame, adapting the decoder's output to the requested channels.
 fn read_png_frame<R: BufRead + Seek>(
     reader: &mut png::Reader<R>,
@@ -307,18 +343,7 @@ fn read_png_frame<R: BufRead + Seek>(
 ) -> Result<(), IoError> {
     let (color, depth) = reader.output_color_type();
     if color == ColorType::Rgba && channels == 3 {
-        // Palette transparency expands to RGBA even when the caller requests RGB.
-        let len = reader
-            .output_buffer_size()
-            .ok_or_else(|| IoError::PngDecodeError("PNG output buffer size overflowed".into()))?;
-        let mut rgba = try_alloc_zeroed::<u8>(len)?;
-        reader
-            .next_frame(&mut rgba)
-            .map_err(|e| IoError::PngDecodeError(e.to_string()))?;
-        for (pixel, source) in dst.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
-            pixel.copy_from_slice(&source[..3]);
-        }
-        return Ok(());
+        return read_palette_rgb(reader, dst);
     }
 
     let bits = depth as usize;
