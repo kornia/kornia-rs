@@ -191,10 +191,14 @@ incomplete: run it before writing the finding. Reading the code is enough to
    gives the same output. If one exists, the PR uses it or shows a bench
    where the new code wins (section 3).
 4. **If it is new:**
-   - The rustdoc names the reference (paper, OpenCV function, crate).
+   - The rustdoc names the paper or algorithm. The PR description names the
+     library implementation it was checked against (OpenCV function,
+     crate). Docs and comments never name another library
+     (`kornia-coding-style`; compat APIs such as `resize_opencv_u8` excepted): a
+     new mention ⇒ major.
    - At least one test pins values from that reference (OpenCV,
-     scikit-image, numpy), saying how they were generated. Self-consistency
-     or range checks alone ⇒ major.
+     scikit-image, numpy), and the PR description says how they were
+     generated. Self-consistency or range checks alone ⇒ major.
    - Perf claims are benched against the fastest existing implementation,
      including the reference libraries (section 3b).
    - A general primitive lands first in its owning crate, as its own PR with
@@ -261,8 +265,8 @@ scikit-image, Ceres, the C AprilTag library…).
 - Version: the latest release installable on the bench machine (VPI: the
   one its JetPack ships). The PR states library and binding versions.
 - Same machine, inputs and thread count as the kornia arms. Outputs agree
-  within a stated tolerance, or differ only by the departure the rustdoc
-  documents (section 4).
+  within a stated tolerance, or differ only by a deliberate choice the
+  rustdoc documents in kornia's terms (section 4).
 - Where arms live: a Rust bench behind `opencv_bench`, or a Python runner
   next to the existing ones: `crates/kornia-imgproc/examples/bench_opencv_*.py`,
   `crates/kornia-imgproc/examples/bench_vpi.py` and
@@ -290,7 +294,8 @@ or a fix whose before/after (section 3) shows no speed change.
   identity transform, already-diagonal matrix, all-equal pixels) is no
   evidence for it. Name the branch or loop the test input actually exercises.
 - Port of a reference (OpenCV, a crate): match it, not its bugs. Every
-  deliberate departure (e.g. strict vs `>=` maxima) is stated in the rustdoc.
+  deliberate departure (e.g. strict vs `>=` maxima) is stated in the rustdoc
+  in kornia's terms, and the PR description names the library.
 - Closing an issue: `grep -rnE "#NNNN|issues/NNNN" crates/ kornia-py/ kornia-cpp/`
   for inline notes, `#[ignore]` reasons and tests that name it; each hit is
   updated in the same PR.
