@@ -288,6 +288,32 @@ Comment on the issue and wait for a maintainer before you:
   - Write clear commit messages
   - Avoid large files
 
+- **PR shape gates** (`.github/workflows/pr-shape.yml`, limits in `.github/pr-shape.json`) check
+  every PR:
+  - **size**: at most 400 changed lines, docs included, outside tests, fixtures, snapshots,
+    changelog fragments and lockfiles; a wholly deleted file counts 0, and a file moved out of
+    those paths counts whole. This is the ~400 of `kornia-code-review` §0 without its tests,
+    so review can still ask why a PR with large tests is not split. Above the limit, split the
+    work into stacked PRs, one concern each; the gate's report groups the changed lines by
+    module as a starting point. A maintainer can accept a larger PR with `large-pr-ok`.
+  - **deps**: no new external dependency in any `Cargo.toml` or `Cargo.toml.in` (every
+    dependency table, `[patch]` and `[replace]`; path dependencies and `workspace = true`
+    entries are skipped, the workspace table itself is checked). Version and rev bumps are
+    fine; a new source (git URL or registry) for an existing name counts as new, and so do a
+    submodule, a path dependency on a new crate in a path the size gate does not count, and any
+    change to `.cargo/config`. Keep the footprint low and reuse what the workspace has; a
+    maintainer approves a new dependency with `deps-approved` after it is discussed on the
+    issue.
+  - **bench**: a code change in library or binding sources (`crates/*/src`,
+    `crates/*/device/src`, `kornia-py/src`, `kornia-py/python/kornia_rs`, `kornia-cpp/src` and
+    `include`; tests and `.pyi` stubs excluded; only comments and blank lines are not code)
+    changes a bench of each package with changed code (`benches/`, `kornia-py/benchmarks/`), or
+    puts before/after `cargo bench` numbers with units (at least two) under `## Benchmarks` in
+    the PR body. A maintainer can waive it with `no-bench-needed`.
+  - The gates run as `pull_request_target`: the workflow file comes from the PR's base branch,
+    the script and config from the default branch, so no PR can change its own gate; no code
+    from the PR runs.
+
 - **Add tests:**
   - Write unit tests for each functionality (in `#[cfg(test)]` modules)
   - Add integration tests where appropriate
