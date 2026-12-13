@@ -191,7 +191,9 @@ incomplete: run it before writing the finding. Reading the code is enough to
    gives the same output. If one exists, the PR uses it or shows a bench
    where the new code wins (section 3).
 4. **If it is new:**
-   - The rustdoc names the reference (paper, OpenCV function, crate).
+   - The rustdoc names the paper or algorithm. The PR description names the
+     library implementation it was checked against (OpenCV function,
+     crate). Public docs never name OpenCV (`kornia-coding-style`).
    - At least one test pins values from that reference (OpenCV,
      scikit-image, numpy), saying how they were generated. Self-consistency
      or range checks alone ⇒ major.

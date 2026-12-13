@@ -17,6 +17,11 @@ for the workspace checks and CI features.
 - Public items have rustdoc. Document non-obvious arguments and return values,
   `# Errors` for fallible APIs, and `# Panics` where relevant. Non-trivial
   public APIs have a compilable example.
+- Public docs (rustdoc, `//!`, Python docstrings, changelog fragments) say what
+  the code computes in kornia's own terms. They never name OpenCV or `cv2`,
+  and make no parity claims against it. Comparisons with OpenCV belong in
+  tests, benches and the PR description. This applies to docs a PR adds or
+  edits; older mentions on main stay until someone rewrites that doc.
 - Doctests compile into one binary per crate (edition 2024). Some build on
   their own, for example a `compile_fail` doctest or one with a
   `#[global_allocator]` or a non-lint crate attribute (`#![recursion_limit]`);

@@ -6,7 +6,7 @@ Adds `threshold_triangle`, which builds the histogram with `compute_histogram`, 
 
 Changelog: `changelog.d/9994.added.md`. Bindings: not exposed in kornia-py or kornia-cpp; Rust only for now.
 
-Tests: `triangle_matches_opencv` pins thresholds generated with OpenCV 4.8.0 (`cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)`) on five fixtures: peak left (the mirrored branch: its long tail is on the right), peak right, a skewed ramp, three 0s with a peak at 1 (OpenCV returns -1), and a histogram falling from bin 0 to 255 (OpenCV returns 256). It also checks every output pixel. `triangle_constant_image` pins OpenCV's 41 on a one-bin histogram. The doctest pins OpenCV's threshold (12) on its four pixels.
+Tests: `triangle_matches_opencv` pins thresholds generated with OpenCV 4.8.0 (`cv2.threshold(img, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_TRIANGLE)`) on five fixtures: peak left (the mirrored branch: its long tail is on the right), peak right, a skewed ramp, three 0s with a peak at 1 (OpenCV returns -1), and a histogram falling from bin 0 to 255 (OpenCV returns 256). It also checks every output pixel. `triangle_constant_image` pins OpenCV's 41 on a one-bin histogram. The doctest pins OpenCV's threshold (12) on its four pixels; the docs themselves do not name OpenCV.
 
 ```text
 $ cargo test -p kornia-imgproc --lib triangle
@@ -33,7 +33,7 @@ AI disclosure:
 ```text
 Verdict: approve
 §0 — no finding — one concern, matches #9995 — [measured]
-§0b — no finding — histogram via compute_histogram, binary pass via threshold_binary, reference (Zack et al. 1977, OpenCV THRESH_TRIANGLE) named in the rustdoc — [measured]
+§0b — no finding — histogram via compute_histogram, binary pass via threshold_binary, paper (Zack et al. 1977) named in the rustdoc, OpenCV THRESH_TRIANGLE named in this description — [measured]
 §1 — no finding — the 256-bin histogram is on the stack and the output goes into the caller's dst; the only allocations are compute_histogram's existing per-chunk buffers — [measured]
 §2 — no finding — compute_histogram and threshold_binary keep their own row parallelism; no new threads or locks — [inferred]
 §3 — no finding — new op, new bench group in bench_threshold — [measured]
