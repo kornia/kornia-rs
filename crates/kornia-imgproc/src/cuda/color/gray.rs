@@ -185,7 +185,7 @@ fn gray_from_rgb_u8_kernel(
 ) -> Result<&'static CudaKernel, CudaColorError> {
     if let GrayU8Kernel::Auto = which {
         // Any oxide error (old GPU, stub PTX, failed load) means NVRTC; the
-        // loader caches a permanent failure, so this is one lookup per call.
+        // loader caches a permanent failure, so after one this is a lookup.
         if let Ok(k) = oxide::__private::kernel(stream, oxide::entry::GRAY_FROM_RGB_U8) {
             return Ok(k);
         }

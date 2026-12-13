@@ -128,9 +128,15 @@ fn load_err(e: DriverError) -> OxideError {
     OxideError::Load(e.to_string())
 }
 
-/// Whether a module-load failure may pass on a later try: only out of memory.
-fn is_transient(e: &DriverError) -> bool {
-    e.0 == CUresult::CUDA_ERROR_OUT_OF_MEMORY
+/// A module-load result for the slot: out of memory, which may pass on a later
+/// try, is the outer (retried) error; any other driver error is the inner
+/// (cached) one.
+fn classify<T>(r: Result<T, DriverError>) -> Result<Result<T, OxideError>, OxideError> {
+    match r {
+        Ok(v) => Ok(Ok(v)),
+        Err(e) if e.0 == CUresult::CUDA_ERROR_OUT_OF_MEMORY => Err(load_err(e)),
+        Err(e) => Ok(Err(load_err(e))),
+    }
 }
 
 /// `ptx` loaded on `ctx`'s device with every entry in [`ENTRIES`]. The outer
@@ -141,26 +147,24 @@ fn load_module(
     ctx: &Arc<CudaContext>,
     ptx: &str,
 ) -> Result<Result<Box<[CudaKernel]>, OxideError>, OxideError> {
-    let sm = ctx
-        .compute_capability()
-        .map_err(|e| OxideError::Load(e.to_string()))?;
+    let sm = ctx.compute_capability().map_err(load_err)?;
     if sm < MIN_SM {
         return Ok(Err(OxideError::Load(format!(
             "sm_{}{} is older than the PTX target sm_{}{}",
             sm.0, sm.1, MIN_SM.0, MIN_SM.1
         ))));
     }
-    match load_ptx_many_raw(ctx, ptx, ENTRIES) {
-        Ok(kernels) => Ok(Ok(kernels
-            .into_iter()
-            .inspect(|k| {
-                // Same carveout as kornia's NVRTC kernels; best effort.
-                let _ = k.prefer_l1_cache();
-            })
-            .collect())),
-        Err(e) if is_transient(&e) => Err(load_err(e)),
-        Err(e) => Ok(Err(load_err(e))),
-    }
+    Ok(
+        classify(load_ptx_many_raw(ctx, ptx, ENTRIES))?.map(|kernels| {
+            kernels
+                .into_iter()
+                .inspect(|k| {
+                    // Same carveout as kornia's NVRTC kernels; best effort.
+                    let _ = k.prefer_l1_cache();
+                })
+                .collect()
+        }),
+    )
 }
 
 /// The kernel named `name` (an [`entry`](crate::entry) const) on `stream`'s device, loading
@@ -181,8 +185,8 @@ fn load_module(
 /// # Errors
 ///
 /// [`OxideError::Stub`] without real PTX; [`OxideError::Load`] if the device
-/// is older than `sm_75`, the driver rejects the module or `name` is not an
-/// entry.
+/// query fails, the device is older than `sm_75`, the driver rejects the
+/// module or runs out of memory loading it, or `name` is not an entry.
 ///
 /// # Example
 ///
@@ -204,7 +208,7 @@ pub fn kernel(stream: &Arc<CudaStream>, name: &str) -> Result<&'static CudaKerne
     let ctx = stream.context();
     // A live stream means the driver is initialized, so the count is known.
     let slots = get_or_try_init(&SLOTS, &SLOTS_LOCK, || {
-        let n = CudaContext::device_count().map_err(|e| OxideError::Load(e.to_string()))?;
+        let n = CudaContext::device_count().map_err(load_err)?;
         Ok::<_, OxideError>((0..n.max(0)).map(|_| Slot::default()).collect())
     })?;
     let slot = slots
@@ -275,16 +279,22 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
-    /// Out of memory may pass on a later load; a rejected module never does.
+    /// Out of memory is the outer (retried) error; any other driver error is
+    /// the inner (cached) one.
     #[test]
-    fn only_out_of_memory_is_transient() {
-        assert!(is_transient(&DriverError(
-            CUresult::CUDA_ERROR_OUT_OF_MEMORY
-        )));
-        assert!(!is_transient(&DriverError(
-            CUresult::CUDA_ERROR_INVALID_PTX
-        )));
-        assert!(!is_transient(&DriverError(CUresult::CUDA_ERROR_NOT_FOUND)));
+    fn classify_retries_only_out_of_memory() {
+        let err = |code| Err::<(), _>(DriverError(code));
+        assert!(matches!(
+            classify(err(CUresult::CUDA_ERROR_OUT_OF_MEMORY)),
+            Err(OxideError::Load(_))
+        ));
+        for code in [
+            CUresult::CUDA_ERROR_INVALID_PTX,
+            CUresult::CUDA_ERROR_NOT_FOUND,
+        ] {
+            assert!(matches!(classify(err(code)), Ok(Err(OxideError::Load(_)))));
+        }
+        assert!(matches!(classify(Ok::<_, DriverError>(7)), Ok(Ok(7))));
     }
 
     /// PTX the driver rejects is a permanent (inner) error, not a retried one.
