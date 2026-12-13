@@ -8421,6 +8421,7 @@ dependencies = [
  "criterion 0.8.2",
  "faer 0.24.4",
  "glam 0.34.3",
+ "libm",
  "nalgebra 0.35.0",
  "num-traits",
  "rand 0.10.4",
