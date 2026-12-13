@@ -1,0 +1,1 @@
+PNG readers now expand indexed colors to RGB or RGBA, including palette transparency. Explicit mono reads preserve palette indices. Grayscale and indexed PNGs with 1-, 2-, or 4-bit samples now decode to 8-bit output.
