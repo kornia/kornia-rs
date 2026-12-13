@@ -1499,7 +1499,7 @@ impl PyImageApi {
             #[cfg(target_arch = "x86_64")]
             if std::mem::size_of::<T>() == 1
                 && std::mem::align_of::<T>() == 1
-                && matches!(STRIDE, 2 | 3 | 4)
+                && matches!(STRIDE, 2..=4)
                 && w > 32
                 && kornia_imgproc::simd::cpu_features().has_avx2
             {
