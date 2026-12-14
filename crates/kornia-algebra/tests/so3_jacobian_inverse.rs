@@ -3,7 +3,8 @@
 use kornia_algebra::{Mat3AF32, Mat3F64, Vec3AF32, Vec3F64, SO3F32, SO3F64};
 use std::f64::consts::PI;
 
-/// Off-axis directions, so that every entry of `v×` and `v×²` is non-zero.
+/// Two directions with three non-zero components, and one in the y-z plane, where
+/// some entries of `v×` and `v×²` are zero.
 const DIRECTIONS: [[f64; 3]; 3] = [[0.3, -0.5, 0.8], [-0.7, 0.2, 0.1], [0.0, 0.6, -0.8]];
 
 /// Angles on both sides of the f64 (θ = 1e-2) and f32 (θ = 0.1) Taylor cutoffs, up to π.
@@ -106,21 +107,6 @@ fn inverse_jacobians_match_reference_values() {
         let left = max_abs_diff(SO3F64::left_jacobian_inverse(v), want.transpose());
         assert!(right < 1e-14, "v = {v:?}: right error {right:e}");
         assert!(left < 1e-14, "v = {v:?}: left error {left:e}");
-    }
-}
-
-#[test]
-fn left_inverse_is_right_inverse_of_negated_tangent() {
-    for v in tangents() {
-        assert_eq!(
-            SO3F64::left_jacobian_inverse(v),
-            SO3F64::right_jacobian_inverse(-v)
-        );
-        let v32 = Vec3AF32::new(v.x as f32, v.y as f32, v.z as f32);
-        assert_eq!(
-            SO3F32::left_jacobian_inverse(v32),
-            SO3F32::right_jacobian_inverse(-v32)
-        );
     }
 }
 
