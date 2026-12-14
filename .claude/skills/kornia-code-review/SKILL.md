@@ -107,6 +107,11 @@ Both formats:
   Perf claims need the author's measurement; the burden is on the PR, not
   the reviewer. An external reviewer may run a bench or test when it is
   cheap and settles a disagreement; it is never required.
+- Your own claim about how a reference library (OpenCV, a crate) behaves
+  cites the version and a pinned source line, or quotes a run. A self-review
+  runs the library or reads its source where it can. A claim with neither is
+  a question to the author: `[inferred]`, minor or below, and no requested
+  change.
 - Never write "should be faster" or "tests pass" without output. "Tests
   pass" is no evidence for a path no test exercises: check one exists, and
   that it ran (name or count in the output). `#[ignore]`, unmet
