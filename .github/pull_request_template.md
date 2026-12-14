@@ -43,7 +43,9 @@ Skill gaps:
 ## AI usage disclosure
 
 <!-- Exact names, e.g. `Claude Code 2.x`, `claude-opus-5-5`, `high`. No AI used: write
-`none` for Agent + version and leave Model, Effort level and Skills applied empty. -->
+`none` for Agent + version and leave Model, Effort level and Skills applied empty. Effort level is
+`default` when the tool has no setting. When several models wrote code, list each with its effort.
+On `risk:high` work, follow the model rule in AI_POLICY.md section 2. -->
 - **Agent + version:**
 - **Model:**
 - **Effort level:**

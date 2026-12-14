@@ -16,7 +16,7 @@ All contributions follow [AI_POLICY.md](../AI_POLICY.md), the org-wide Kornia AI
 
 ## Instructions for Reviewers
 
-Follow the [`kornia-code-review`](../.claude/skills/kornia-code-review/SKILL.md) skill. Do not speculate about whether or how AI was used; judge the change.
+Follow the [`kornia-code-review`](../.claude/skills/kornia-code-review/SKILL.md) skill. Do not speculate about whether or how AI was used; judge the change. Exceptions, read from the disclosure: the model rule for `risk:high` work (AI_POLICY.md section 2) and no AI on a `good first issue` (section 5).
 
 ## Key Guidelines
 
@@ -58,7 +58,7 @@ When reviewing code changes, verify:
 - Error handling uses `Result<T, E>` appropriately
 - No `.unwrap()` or `.expect()` in library code (except in tests or where explicitly documented)
 - Comments are written in English, describe code that exists, and say why rather than what
-- Do not speculate about whether AI was used; judge the change
+- Do not speculate about whether AI was used; judge the change (exceptions under Instructions for Reviewers)
 
 ## PR-Issue Alignment Review
 

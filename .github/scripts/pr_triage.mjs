@@ -381,6 +381,7 @@ export function commentBody(c, droppedDefaults) {
   for (const x of c.maintainer) lines.push(`- Maintainer: ${x}`);
   for (const x of c.author) lines.push(`- Author: ${x}`);
   for (const x of c.risk) lines.push(`- High risk: ${x}`);
+  if (c.risk.length) lines.push('- On high-risk work, AI-written code follows the model rule in AI_POLICY.md section 2.');
   if (droppedDefaults) lines.push('- The label that allows changed defaults was removed after a push by an account that is not a core maintainer; a core maintainer adds it again after checking the new commits.');
   lines.push('', `Label: \`${c.label}\`. ${NEXT[c.state]}`, '', '<sub>Recomputed by the PR triage workflow; this comment is edited in place.</sub>');
   return lines.join('\n');
