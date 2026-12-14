@@ -107,7 +107,7 @@ serde_json = "1"
 tempfile = "3.27"
 thiserror = { version = "2", default-features = false }
 tokenizers = { version = "0.23.1", features = ["http"] }
-walkdir = "2.5"
+walkdir = "3.1"
 wide = "1.4"
 
 [workspace.lints.rust]
