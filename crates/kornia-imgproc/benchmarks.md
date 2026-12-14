@@ -881,3 +881,14 @@ VPI is strong exactly where you would expect a fixed-function vision library to
 be: box blur is 13.4x the OpenCV CPU path at 4K, and warp-affine 9.2x. It is
 narrow, though. Sixteen of the forty-six operations in this matrix exist in VPI
 at all.
+
+## Cell FAST (`fast_detect_cells_u8_into`, CPU) — 2026-12-14
+
+`cargo bench -p kornia-imgproc --bench bench_features -- FastCells` (OpenCV arm: add `--features opencv_bench`). EuRoC MH_01 752x480, 50 px cells, thresholds 40/20/10/5, 1 corner per cell, one thread, `taskset -c 0,1`, minimum of 3 criterion medians, rustc 1.96.0, OpenCV 4.13.0. The OpenCV arm did not build on x86_64 (binding generator, conda sysroot headers).
+
+| CPU | `allocating` | `into` | `into_half_occupied` | `into_inset3_nms` | OpenCV `FAST` per cell |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NVIDIA GB10, Cortex-A725 (aarch64) | 12.4 ms | 2.48 ms | 1.80 ms | 2.88 ms | 1.14 ms |
+| Intel Core i5-8400 (x86_64) | 8.14 ms | 1.85 ms | 1.31 ms | 2.11 ms | n/a |
+
+`into_inset3_nms` matches the OpenCV arm (3 px border, 3x3 suppression per cell) but is 2.5x slower: each lower threshold scans the full width of the cell row again, 2.4x the pixels that the per-cell views scan.
