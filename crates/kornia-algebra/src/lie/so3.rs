@@ -54,6 +54,9 @@ const SMALL_ANGLE_EPSILON_F64: f64 = 1.0e-10;
 /// In f32, `1.0 - cos(θ)` cancels to 0.0 for θ < 1e-4. Below θ² = 1e-2 (θ < 0.1 rad),
 /// 4th-order Taylor series avoids cancellation with truncation error (< 1e-9) well below f32::EPSILON.
 pub(crate) const JACOBIAN_TAYLOR_THRESHOLD_F32: f32 = 1.0e-2;
+/// Threshold on θ² below which Taylor expansion is used for the f64 Jacobians
+/// and inverse Jacobians (θ < 0.01 rad), where their closed forms cancel.
+const JACOBIAN_TAYLOR_THRESHOLD_F64: f64 = 1.0e-4;
 
 /// A 3D rotation, stored as a unit quaternion.
 ///
@@ -333,7 +336,9 @@ impl SO3F32 {
     }
 
     /// Inverse of the left Jacobian of SO(3) at `v`, in closed form:
-    /// `Jₗ⁻¹(v) = I − ½·v× + c·v×²`. See [`SO3F64::left_jacobian_inverse`].
+    /// `Jₗ⁻¹(v) = I − ½·v× + c·v×²`. See [`SO3F64::left_jacobian_inverse`]; in f32,
+    /// `c` comes from its Taylor series below `θ = 0.1` rad
+    /// (`θ² < 1e-2`), not `θ = 0.01` rad as in f64.
     ///
     /// # Example
     ///
@@ -843,12 +848,12 @@ impl SO3F64 {
 }
 
 /// `c(θ²) = (1 − (θ/2)·cot(θ/2)) / θ²`, the coefficient of `v×²` in the inverse
-/// SO(3) Jacobians. Below `θ² = 1e-4` the closed form loses digits to
-/// cancellation, so its Taylor series is used there.
+/// SO(3) Jacobians. Below [`JACOBIAN_TAYLOR_THRESHOLD_F64`] the closed form
+/// loses digits to cancellation, so its Taylor series is used there.
 fn inverse_jacobian_coefficient_f64(theta2: f64) -> f64 {
     // Taylor coefficients in θ⁰, θ² of c.
     const C_SERIES: [f64; 2] = [1.0 / 12.0, 1.0 / 720.0];
-    if theta2 < 1.0e-4 {
+    if theta2 < JACOBIAN_TAYLOR_THRESHOLD_F64 {
         C_SERIES[0] + theta2 * C_SERIES[1]
     } else {
         let half = 0.5 * theta2.sqrt();
@@ -860,7 +865,7 @@ fn inverse_jacobian_coefficient_f64(theta2: f64) -> f64 {
 /// Jacobians. Below 0.01 rad `1 − cos θ` cancels (an absolute error of about
 /// `1e-16/θ` in the Jacobian), so their Taylor series is used there.
 fn jacobian_coefficients_f64(theta2: f64) -> (f64, f64) {
-    if theta2 < 1.0e-4 {
+    if theta2 < JACOBIAN_TAYLOR_THRESHOLD_F64 {
         let theta4 = theta2 * theta2;
         (
             0.5 - theta2 / 24.0 + theta4 / 720.0,
