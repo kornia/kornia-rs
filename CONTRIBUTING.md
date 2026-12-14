@@ -69,6 +69,8 @@ gh issue list --repo kornia/kornia-rs --search 'is:open label:lane:imgproc label
   `good first issue`, which mark what newcomers can take: docs, tests, examples, tooling and
   small isolated fixes. On a PR: set from the changed paths, for a closer review. AI-written
   code for `risk:high` work follows the model rule in [AI_POLICY.md](AI_POLICY.md) section 2.
+  Triage does not label core maintainers' PRs, so for them the rule follows the paths: a PR that
+  touches a `risk.high` path in `.github/triage.config.json` meets it, labelled or not.
 - `status:ready`: sorted and unblocked; on its own it does not open the issue to contributors.
 - `status:blocked`: waits on the issues in its "blocked by" links (`is:blocked` in search).
 - `status:in-progress`: on an issue, assigned; on a PR, a draft. On issues the assignment
