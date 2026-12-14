@@ -340,10 +340,14 @@ pub struct CellDetectScratch {
 /// be smaller) and keeps up to `cfg.target_per_cell` corners per cell with the
 /// threshold cascade of [`fast_detect_cells_u8`]. On the full image, with no
 /// inset and no suppression, it returns the same keypoints. With suppression,
-/// it sees every FAST corner of the cell, at any image width. Unlike it, it runs
-/// one row-range FAST pass per threshold for a whole cell row, stops once every
-/// cell of the row has its corners, and allocates nothing once `scratch` and
-/// `out` have grown. It runs on the calling thread.
+/// it sees every FAST corner of the cell, at any image width. Without it, on
+/// images 800 px or wider, the row kernel's 1-D maximum filter compares each
+/// corner with its left and right neighbours, also across cell, ROI and inset
+/// edges, as in [`fast_detect_cells_u8`]. Unlike it, it runs one row-range
+/// FAST pass per threshold for a whole cell row, so each threshold costs the
+/// full image width, whatever the ROI and the number of open cells; it stops
+/// once every cell of the row has its corners, and allocates nothing once
+/// `scratch` and `out` have grown. It runs on the calling thread.
 ///
 /// `occupancy` (if `Some`) has one entry per cell in row-major order; `true`
 /// skips the cell. The keypoints of one cell are contiguous and ordered as in
