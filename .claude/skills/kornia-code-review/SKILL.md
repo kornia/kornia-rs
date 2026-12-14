@@ -33,7 +33,7 @@ reuse searches and §4b check probes.
 Judge the change, not its author: do not speculate about whether or how AI
 was used (disclosure belongs to the author, `AI_POLICY.md`). A defect is a
 defect whoever wrote it. Exceptions, read from the disclosure: the model rule
-for `risk:high` work (`AI_POLICY.md` section 2, applied in section 6) and no AI
+for `risk:high` work (`AI_POLICY.md` section 2, applied in this skill's section 6) and no AI
 on a `good first issue` (section 5 of the policy).
 
 ## Output
