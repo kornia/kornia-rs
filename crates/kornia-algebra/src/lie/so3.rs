@@ -334,6 +334,16 @@ impl SO3F32 {
 
     /// Inverse of the left Jacobian of SO(3) at `v`, in closed form:
     /// `Jₗ⁻¹(v) = I − ½·v× + c·v×²`. See [`SO3F64::left_jacobian_inverse`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_algebra::{Mat3AF32, Vec3AF32, SO3F32};
+    ///
+    /// let v = Vec3AF32::new(0.3, -0.5, 0.8);
+    /// let product = SO3F32::left_jacobian_inverse(v) * SO3F32::left_jacobian(v);
+    /// assert!(product.abs_diff_eq(Mat3AF32::IDENTITY.0, 1e-5));
+    /// ```
     pub fn left_jacobian_inverse(v: Vec3AF32) -> Mat3AF32 {
         let skew = Self::hat(v);
         Mat3AF32::IDENTITY - 0.5 * skew + inverse_jacobian_coefficient_f32(v.dot(v)) * (skew * skew)

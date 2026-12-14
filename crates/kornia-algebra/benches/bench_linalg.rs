@@ -71,7 +71,7 @@ fn bench_nearest_rotation(c: &mut Criterion) {
 
 fn bench_so3_jacobian_inverse(c: &mut Criterion) {
     let mut group = c.benchmark_group("so3_jacobian_inverse");
-    // One tangent per branch: Taylor series (θ < 0.01 rad), mid-range, near π.
+    // `small` takes the Taylor branch in f32 and f64; `near_pi` is where |J⁻¹| is largest.
     let tangents = [
         ("small", Vec3F64::new(1e-3, -2e-3, 4e-3)),
         ("mid", Vec3F64::new(0.3, -0.5, 0.8)),

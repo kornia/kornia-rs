@@ -10,7 +10,7 @@ use num_traits::Float;
 #[cfg(feature = "rand")]
 use rand::RngExt;
 
-/// θ² below which [`SE3F64`] uses the Taylor series of the `V⁻¹` and `Q`
+/// θ² below which [`SE3F64`] uses the Taylor series of the `Q`
 /// coefficients, whose closed forms lose digits to cancellation there.
 const SERIES_THETA2_F64: f64 = 1.0e-4;
 
@@ -1625,7 +1625,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v_inv_coeff_continuity_and_small_angles() {
+    fn test_inverse_jacobian_coefficient_f32_continuity_and_small_angles() {
         let ref_c = |t2: f64| -> f64 {
             if t2 < 1.0e-4 {
                 1.0 / 12.0 + t2 / 720.0 + (t2 * t2) / 30_240.0 + (t2 * t2 * t2) / 1_209_600.0
@@ -1666,7 +1666,7 @@ mod tests {
             };
             assert!(
                 (f64::from(got) - want).abs() < tol,
-                "v_inv_coeff mismatch at θ²={theta2:e}: got={got}, want={want}"
+                "inverse_jacobian_coefficient_f32 mismatch at θ²={theta2:e}: got={got}, want={want}"
             );
         }
 
