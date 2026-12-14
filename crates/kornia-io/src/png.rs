@@ -841,6 +841,51 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn adam7_palette_and_gray_match_non_interlaced() -> Result<(), Box<dyn std::error::Error>> {
+        let palette = include_bytes!("../../../tests/data/adam7-palette-trns.png");
+        let gray = include_bytes!("../../../tests/data/adam7-gray2.png");
+
+        // Both 9x9 fixtures cover all seven passes. In row-major order the
+        // samples cycle through 0, 1, 2, 3 in runs of five, across row edges.
+        let mut rows = [[0u8; 3]; 9];
+        for (y, row) in rows.iter_mut().enumerate() {
+            for x in 0..9 {
+                let sample = ((9 * y + x) / 5 % 4) as u8;
+                row[x / 4] |= sample << (6 - 2 * (x % 4));
+            }
+        }
+        let non_interlaced = |color| -> Result<Vec<u8>, png::EncodingError> {
+            let mut bytes = Vec::new();
+            let mut encoder = Encoder::new(&mut bytes, 9, 9);
+            encoder.set_color(color);
+            encoder.set_depth(BitDepth::Two);
+            if color == ColorType::Indexed {
+                encoder.set_palette([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0].as_slice());
+                encoder.set_trns([0, 128].as_slice());
+            }
+            encoder
+                .write_header()?
+                .write_image_data(rows.as_flattened())?;
+            Ok(bytes)
+        };
+
+        let size = ImageSize::from([9, 9]);
+        let mut expected_rgb = Rgb8::from_size_val(size, 0)?;
+        let mut rgb = Rgb8::from_size_val(size, 255)?;
+        decode_image_png_rgb8(&non_interlaced(ColorType::Indexed)?, &mut expected_rgb)?;
+        decode_image_png_rgb8(palette, &mut rgb)?;
+        assert_eq!(rgb.as_slice(), expected_rgb.as_slice());
+
+        let mut expected_mono = Gray8::from_size_val(size, 0)?;
+        // Packed passes OR bits into the destination, so start with every bit set.
+        let mut mono = Gray8::from_size_val(size, 255)?;
+        decode_image_png_mono8(&non_interlaced(ColorType::Grayscale)?, &mut expected_mono)?;
+        decode_image_png_mono8(gray, &mut mono)?;
+        assert_eq!(mono.as_slice(), expected_mono.as_slice());
+        Ok(())
+    }
+
     fn crc32(data: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
         for &b in data {
