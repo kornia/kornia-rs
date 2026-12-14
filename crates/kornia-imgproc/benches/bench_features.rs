@@ -234,6 +234,107 @@ fn bench_orb_detect_extract_u8(c: &mut Criterion) {
     group.finish();
 }
 
+/// Cell FAST on a 752x480 EuRoC frame on one thread: the strongest corner per
+/// 50 px cell, trying thresholds 40, 20, 10 and 5 in turn.
+fn bench_fast_cells(c: &mut Criterion) {
+    let frame = load_mh01_gray_u8("mh01_frame1.png");
+    let mut group = c.benchmark_group("FastCells");
+    let cfg = CellDetectConfig {
+        cell_size: 50,
+        threshold_cascade: vec![40.0, 20.0, 10.0, 5.0],
+        target_per_cell: 1,
+        arc_length: 9,
+        border: 3,
+    };
+    let (w, h) = (frame.width(), frame.height());
+    let half: Vec<bool> = (0..w.div_ceil(50) * h.div_ceil(50))
+        .map(|i| i % 2 == 0)
+        .collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    group.bench_function("allocating", |b| {
+        b.iter(|| pool.install(|| std::hint::black_box(fast_detect_cells_u8(&frame, &cfg, None))))
+    });
+    let (mut scratch, mut out) = (CellDetectScratch::default(), Vec::new());
+    for (name, occupancy, cell_inset, suppress_non_maxima) in [
+        ("into", None, 0, false),
+        ("into_half_occupied", Some(&half[..]), 0, false),
+        // Like the reference arm: a 3 px inset and 3x3 suppression per cell.
+        ("into_inset3_nms", None, 3, true),
+    ] {
+        let roi = Rect { x: 0, y: 0, w, h };
+        let grid = CellGridOptions {
+            roi,
+            cell_inset,
+            suppress_non_maxima,
+        };
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                fast_detect_cells_u8_into(&frame, &cfg, grid, occupancy, &mut scratch, &mut out)
+                    .unwrap();
+                std::hint::black_box(&out);
+            })
+        });
+    }
+    #[cfg(feature = "opencv_bench")]
+    opencv_cells::bench(&mut group, &frame, &cfg);
+    group.finish();
+}
+
+/// OpenCV `FAST` (TYPE_9_16, non-max suppression) on each cell's view, the
+/// threshold lowered until a corner appears, then the highest response. Its
+/// response is the largest threshold that passes, not a sum of differences,
+/// so the chosen corner may differ; the corner test is the same.
+#[cfg(feature = "opencv_bench")]
+mod opencv_cells {
+    use super::*;
+    use criterion::{measurement::WallTime, BenchmarkGroup};
+    use opencv::{core, features2d, prelude::*};
+
+    pub(super) fn bench(
+        group: &mut BenchmarkGroup<'_, WallTime>,
+        frame: &Image<u8, 1>,
+        cfg: &CellDetectConfig,
+    ) {
+        opencv::core::set_num_threads(1).unwrap();
+        let (w, h, s) = (
+            frame.width() as i32,
+            frame.height() as i32,
+            cfg.cell_size as i32,
+        );
+        let mut img = core::Mat::zeros(h, w, core::CV_8UC1)
+            .unwrap()
+            .to_mat()
+            .unwrap();
+        img.data_bytes_mut()
+            .unwrap()
+            .copy_from_slice(frame.as_slice());
+        let mut kps = core::Vector::<core::KeyPoint>::new();
+        group.bench_function("opencv_fast_per_cell", |b| {
+            b.iter(|| {
+                let mut best = 0.0f32;
+                for (y, x) in (0..h)
+                    .step_by(s as usize)
+                    .flat_map(|y| (0..w).step_by(s as usize).map(move |x| (y, x)))
+                {
+                    let rect = core::Rect::new(x, y, s.min(w - x), s.min(h - y));
+                    let cell = core::Mat::roi(&img, rect).unwrap();
+                    for &t in &cfg.threshold_cascade {
+                        features2d::fast(&cell, &mut kps, t as i32, true).unwrap();
+                        if !kps.is_empty() {
+                            best += kps.iter().map(|k| k.response()).fold(0.0, f32::max);
+                            break;
+                        }
+                    }
+                }
+                std::hint::black_box(best)
+            })
+        });
+    }
+}
+
 fn bench_descriptor_matching(c: &mut Criterion) {
     let frame0 = load_mh01_gray_f32("mh01_frame1.png");
     let frame1 = load_mh01_gray_f32("mh01_frame2.png");
@@ -409,7 +510,7 @@ criterion_group!(
     config = Criterion::default().warm_up_time(std::time::Duration::new(10, 0));
     targets = bench_harris_response, bench_dog_response, bench_fast_corner_detect,
               bench_orb_detect_extract, bench_orb_detect_extract_u8, bench_descriptor_matching,
-              bench_sift
+              bench_sift, bench_fast_cells
 );
 criterion_main!(benches);
 

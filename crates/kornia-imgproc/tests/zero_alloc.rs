@@ -5,8 +5,9 @@
 
 use kornia_image::{Image, ImageSize};
 use kornia_imgproc::features::{
-    corner_sub_pix, good_features_to_track, GoodFeaturesParams, GoodFeaturesScratch, OrbCvDetector,
-    OrbCvScratch, OrbDetector, OrbFeatures, OrbScratch,
+    corner_sub_pix, fast_detect_cells_u8_into, good_features_to_track, CellDetectConfig,
+    CellDetectScratch, CellGridOptions, GoodFeaturesParams, GoodFeaturesScratch, OrbCvDetector,
+    OrbCvScratch, OrbDetector, OrbFeatures, OrbScratch, Rect,
 };
 use kornia_imgproc::filter::scharr_spatial_gradient_separable_f32;
 use kornia_imgproc::interpolation::{remap_u8_table, RemapQuantisation, RemapTable};
@@ -174,6 +175,40 @@ fn frontend_kernels_do_not_allocate_in_steady_state() -> Result<(), Box<dyn std:
         let n = steady_allocs(|| remap_u8_table(&frame, &mut rectified, &table).unwrap());
         assert_eq!(n, 0, "remap_u8_table {quant:?}");
     }
+
+    // Cell FAST with a threshold cascade, an inset, a mask and suppression.
+    let cell_cfg = CellDetectConfig {
+        cell_size: 50,
+        threshold_cascade: vec![40.0, 20.0, 10.0, 5.0],
+        target_per_cell: 2,
+        arc_length: 9,
+        border: 3,
+    };
+    let grid = CellGridOptions {
+        roi: Rect {
+            x: 0,
+            y: 0,
+            w: size.width,
+            h: size.height,
+        },
+        cell_inset: 2,
+        suppress_non_maxima: true,
+    };
+    let occupancy: Vec<bool> = (0..16 * 10).map(|i| i % 3 == 0).collect();
+    let (mut cell_scratch, mut cell_kps) = (CellDetectScratch::default(), Vec::new());
+    let n = steady_allocs(|| {
+        fast_detect_cells_u8_into(
+            &frame,
+            &cell_cfg,
+            grid,
+            Some(&occupancy),
+            &mut cell_scratch,
+            &mut cell_kps,
+        )
+        .unwrap()
+    });
+    assert!(cell_kps.len() > 100, "{} cell keypoints", cell_kps.len());
+    assert_eq!(n, 0, "fast_detect_cells_u8_into");
 
     let params = GoodFeaturesParams {
         max_corners: 200,
