@@ -27,7 +27,7 @@
 //!   - Exponential (`exp`) and Logarithmic (`log`) maps.
 //!   - Adjoint representation (`adjoint`).
 //!   - Hat (`hat`) and Vee (`vee`) operators.
-//!   - Jacobians (left and right) for optimization.
+//!   - Jacobians (left and right) and their closed-form inverses for optimization.
 //! - **Differentiation**: Analytical Jacobians for Lie group operations, essential for non-linear least squares and Kalman filtering.
 //!
 //! ## Feature Flags and `no_std`

@@ -331,6 +331,38 @@ impl SO3F32 {
         let (a, b) = jacobian_coefficients_f32(v.dot(v));
         Mat3AF32::IDENTITY - a * skew + b * (skew * skew)
     }
+
+    /// Inverse of the left Jacobian of SO(3) at `v`, in closed form:
+    /// `Jₗ⁻¹(v) = I − ½·v× + c·v×²`. See [`SO3F64::left_jacobian_inverse`].
+    pub fn left_jacobian_inverse(v: Vec3AF32) -> Mat3AF32 {
+        let skew = Self::hat(v);
+        Mat3AF32::IDENTITY - 0.5 * skew + inverse_jacobian_coefficient_f32(v.dot(v)) * (skew * skew)
+    }
+
+    /// Inverse of the right Jacobian of SO(3) at `v`: `Jᵣ⁻¹(v) = Jₗ⁻¹(−v)`.
+    pub fn right_jacobian_inverse(v: Vec3AF32) -> Mat3AF32 {
+        Self::left_jacobian_inverse(-v)
+    }
+}
+
+/// `c(θ²) = (1 − (θ/2)·cot(θ/2)) / θ²`, the coefficient of `v×²` in the inverse
+/// SO(3) Jacobians `I ∓ ½·v× + c·v×²`.
+///
+/// Below [`JACOBIAN_TAYLOR_THRESHOLD_F32`] (`θ² < 1e-2`, `θ < 0.1` rad),
+/// `(1 − (θ/2)·cot(θ/2))/θ²` cancels in `f32`. Inverting `J = I + u·v× + w·v×²`
+/// via `J · J⁻¹ = I` (and `v×³ = −θ²·v×`) yields `c = (½u − w) / (1 − θ²·w)`
+/// from [`jacobian_coefficients_f32`], where `½u − w = 1/12 − θ²/80 + ...` has no
+/// small-angle cancellation and `1 − θ²·w > 0.998`. At or above the threshold,
+/// the closed form avoids dividing by `sin θ` near `θ = π`.
+#[inline]
+pub(crate) fn inverse_jacobian_coefficient_f32(theta2: f32) -> f32 {
+    if theta2 < JACOBIAN_TAYLOR_THRESHOLD_F32 {
+        let (u, w) = jacobian_coefficients_f32(theta2);
+        (0.5 * u - w) / (1.0 - theta2 * w)
+    } else {
+        let half = 0.5 * theta2.sqrt();
+        (1.0 - half * half.cos() / half.sin()) / theta2
+    }
 }
 
 /// `(1 − cos θ)/θ²` and `(θ − sin θ)/θ³`, the coefficients of the SO(3)
@@ -767,6 +799,50 @@ impl SO3F64 {
         let skew = Self::hat(v);
         let (a, b) = jacobian_coefficients_f64(v.dot(v));
         Mat3F64::IDENTITY - a * skew + b * (skew * skew)
+    }
+
+    /// Inverse of the left Jacobian of SO(3) at `v`, in closed form.
+    ///
+    /// `log(exp(ε)·exp(v)) ≈ v + Jₗ⁻¹(v)·ε` for small `ε`, with
+    /// `Jₗ⁻¹(v) = I − ½·v× + c·v×²`, `c = (1 − (θ/2)·cot(θ/2)) / θ²` and `θ = |v|`
+    /// (Barfoot, State Estimation for Robotics, ch. 7). It equals
+    /// `left_jacobian(v).inverse()` without a 3×3 inversion. Below `θ = 0.01` rad, `c`
+    /// comes from its Taylor series (`c → 1/12`). `c` divides by `sin(θ/2)`, not
+    /// `sin θ`, so `θ = π` needs no special case; near `θ = 2π` the Jacobian is
+    /// singular and the entries grow without bound.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
+    ///
+    /// let v = Vec3F64::new(0.3, -0.5, 0.8);
+    /// let product = SO3F64::left_jacobian_inverse(v) * SO3F64::left_jacobian(v);
+    /// assert!(product.abs_diff_eq(Mat3F64::IDENTITY.0, 1e-12));
+    /// ```
+    pub fn left_jacobian_inverse(v: Vec3F64) -> Mat3F64 {
+        let skew = Self::hat(v);
+        Mat3F64::IDENTITY - 0.5 * skew + inverse_jacobian_coefficient_f64(v.dot(v)) * (skew * skew)
+    }
+
+    /// Inverse of the right Jacobian of SO(3) at `v`: `Jᵣ⁻¹(v) = Jₗ⁻¹(−v)`, so
+    /// `log(exp(v)·exp(ε)) ≈ v + Jᵣ⁻¹(v)·ε`. See [`Self::left_jacobian_inverse`].
+    pub fn right_jacobian_inverse(v: Vec3F64) -> Mat3F64 {
+        Self::left_jacobian_inverse(-v)
+    }
+}
+
+/// `c(θ²) = (1 − (θ/2)·cot(θ/2)) / θ²`, the coefficient of `v×²` in the inverse
+/// SO(3) Jacobians. Below `θ² = 1e-4` the closed form loses digits to
+/// cancellation, so its Taylor series is used there.
+fn inverse_jacobian_coefficient_f64(theta2: f64) -> f64 {
+    // Taylor coefficients in θ⁰, θ² of c.
+    const C_SERIES: [f64; 2] = [1.0 / 12.0, 1.0 / 720.0];
+    if theta2 < 1.0e-4 {
+        C_SERIES[0] + theta2 * C_SERIES[1]
+    } else {
+        let half = 0.5 * theta2.sqrt();
+        (1.0 - half * half.cos() / half.sin()) / theta2
     }
 }
 

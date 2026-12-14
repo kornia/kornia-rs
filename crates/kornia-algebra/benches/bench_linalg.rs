@@ -1,6 +1,7 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use faer::mat;
-use kornia_algebra::{linalg::svd, Mat3F32, Mat3F64, Vec3F32, Vec3F64};
+use kornia_algebra::{linalg::svd, Mat3F32, Mat3F64, Vec3AF32, Vec3F32, Vec3F64, SO3F32, SO3F64};
+use std::hint::black_box;
 
 fn bench_svd3(c: &mut Criterion) {
     let mut group = c.benchmark_group("svd3");
@@ -68,5 +69,36 @@ fn bench_nearest_rotation(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_svd3, bench_svd3_f64, bench_nearest_rotation);
+fn bench_so3_jacobian_inverse(c: &mut Criterion) {
+    let mut group = c.benchmark_group("so3_jacobian_inverse");
+    // One tangent per branch: Taylor series (θ < 0.01 rad), mid-range, near π.
+    let tangents = [
+        ("small", Vec3F64::new(1e-3, -2e-3, 4e-3)),
+        ("mid", Vec3F64::new(0.3, -0.5, 0.8)),
+        ("near_pi", Vec3F64::new(1.1, -1.9, 2.2)),
+    ];
+    for (name, v) in tangents {
+        let v32 = Vec3AF32::new(v.x as f32, v.y as f32, v.z as f32);
+        group.bench_function(BenchmarkId::new("closed_form_f64", name), |b| {
+            b.iter(|| SO3F64::right_jacobian_inverse(black_box(v)))
+        });
+        group.bench_function(BenchmarkId::new("inverse_of_forward_f64", name), |b| {
+            b.iter(|| SO3F64::right_jacobian(black_box(v)).inverse())
+        });
+        group.bench_function(BenchmarkId::new("closed_form_f32", name), |b| {
+            b.iter(|| SO3F32::right_jacobian_inverse(black_box(v32)))
+        });
+        group.bench_function(BenchmarkId::new("inverse_of_forward_f32", name), |b| {
+            b.iter(|| SO3F32::right_jacobian(black_box(v32)).inverse())
+        });
+    }
+}
+
+criterion_group!(
+    benches,
+    bench_svd3,
+    bench_svd3_f64,
+    bench_nearest_rotation,
+    bench_so3_jacobian_inverse
+);
 criterion_main!(benches);

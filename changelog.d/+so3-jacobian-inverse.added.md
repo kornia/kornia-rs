@@ -1,0 +1,1 @@
+`SO3F64` and `SO3F32` gain `left_jacobian_inverse` and `right_jacobian_inverse`, the closed-form inverse SO(3) Jacobians, so callers no longer invert `left_jacobian(v)` or `right_jacobian(v)` numerically. `SE3F64::log` and `SE3F32::log` now call them; their output is unchanged.
