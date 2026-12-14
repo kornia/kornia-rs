@@ -16,7 +16,7 @@ All contributions follow [AI_POLICY.md](../AI_POLICY.md), the org-wide Kornia AI
 
 ## Instructions for Reviewers
 
-Follow the [`kornia-code-review`](../.claude/skills/kornia-code-review/SKILL.md) skill. Do not speculate about whether or how AI was used; judge the change. Exceptions, read from the disclosure: the model rule for `risk:high` work (AI_POLICY.md section 2) and no AI on a `good first issue` (section 5).
+Follow the [`kornia-code-review`](../.claude/skills/kornia-code-review/SKILL.md) skill. Do not speculate about whether or how AI was used; judge the change. Exceptions, read from the disclosure: the model rule for `risk:high` work (AI_POLICY.md section 2) and no AI tools used to solve a `good first issue` (section 5).
 
 ## Key Guidelines
 

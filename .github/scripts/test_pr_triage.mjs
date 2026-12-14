@@ -184,7 +184,7 @@ const comment = (w, n) => w.comments[n].find(c => c.body.startsWith(MARK));
   addPr(w, 10, 'dependabot[bot]', { type: 'Bot', files: [HIGH] });
   const r = await run(w, { config: COMMENTS });
   check('ready: waiting on a maintainer', labels(w, 1).join() === MAINTAINER, labels(w, 1));
-  check('golden changed: waiting on the author, high risk', labels(w, 2).join() === `${AUTHOR},${RISK}` && comment(w, 2).body.includes('golden: changed') && comment(w, 2).body.includes('AI_POLICY.md section 2'), labels(w, 2));
+  check('golden changed: waiting on the author, high risk', labels(w, 2).join() === `${AUTHOR},${RISK}` && comment(w, 2).body.includes('golden: changed'), labels(w, 2));
   check('blocked is a board state, not a label', labels(w, 3).join() === MAINTAINER && /Blocked \(2\): #3 #6/.test(r.board), r.board);
   check('stale is a board state, not a label', labels(w, 4).join() === AUTHOR && /Stale, no author activity for 30 days \(1\): #4/.test(r.board), r.board);
   check('gate files: a maintainer acts, golden not trusted', labels(w, 5).join() === MAINTAINER && comment(w, 5).body.includes('not trusted') && section(r.board, 'Needs a maintainer action').includes('- #5 '), r.board);

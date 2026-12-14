@@ -34,7 +34,7 @@ Judge the change, not its author: do not speculate about whether or how AI
 was used (disclosure belongs to the author, `AI_POLICY.md`). A defect is a
 defect whoever wrote it. Exceptions, read from the disclosure: the model rule
 for `risk:high` work (`AI_POLICY.md` section 2, applied in this skill's section 6) and no AI
-on a `good first issue` (section 5 of the policy).
+tools used to solve a `good first issue` (section 5 of the policy).
 
 ## Output
 
@@ -384,8 +384,7 @@ were already policy.
   how a reviewer applies it, also to a PR labelled after it opened. Current
   examples of top tier: the Opus-class, Gemini Pro-class or top GPT reasoning
   model; not top tier: Sonnet-class, `flash`, `mini`, `lite`, `nano`, `haiku`,
-  local or open-weight models. Effort is `high`, `xhigh`, `max`, the provider's top setting, or
-  `default` for a tool with no setting. A disclosure that misses the rule ⇒
+  local or open-weight models (effort: policy section 2). A disclosure that misses the rule ⇒
   blocking, before the code review: ask the author to redo the code-writing
   with a top-tier model and update the disclosure, the `Assisted-by` trailers
   and the Self-review. A re-check by a top-tier model is not enough. When a
