@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "std"), no_std)]
 //! # kornia-algebra
 //!
 //! **kornia-algebra** is a core library for geometric algebra in the [kornia-rs](https://github.com/kornia/kornia-rs) ecosystem. It provides a robust set of types for linear algebra and Lie theory, designed specifically for computer vision and robotics.
@@ -29,6 +30,16 @@
 //!   - Jacobians (left and right) for optimization.
 //! - **Differentiation**: Analytical Jacobians for Lie group operations, essential for non-linear least squares and Kalman filtering.
 //!
+//! ## Feature Flags and `no_std`
+//!
+//! `kornia-algebra` supports `#![no_std]` when default features are disabled (`default-features = false`).
+//!
+//! - **`std`** (enabled by default): Enables standard-library float math and `std`-dependent APIs:
+//!   `optim`, dynamic matrices/vectors (`DMatF32`, `DMatF64`, `DVecF32`, `DVecF64`), and
+//!   `linalg::rigid::RobustUmeyamaConfig` / `linalg::rigid::umeyama_f64_robust`.
+//! - **`rand`** (enabled by default, implies `std`): Enables `from_random()` constructors on Lie groups.
+//! - **`approx`**: Enables `approx` relative-equality trait implementations.
+//!
 //! ## Usage
 //!
 //! Add this to your `Cargo.toml`:
@@ -56,7 +67,7 @@
 //! use kornia_algebra::{SO3F32, Vec3AF32};
 //!
 //! // Create a rotation of 90 degrees around X axis
-//! let rotation = SO3F32::exp(Vec3AF32::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0));
+//! let rotation = SO3F32::exp(Vec3AF32::new(core::f32::consts::FRAC_PI_2, 0.0, 0.0));
 //!
 //! let point = Vec3AF32::new(0.0, 1.0, 0.0);
 //! let rotated_point = rotation * point;
@@ -89,7 +100,7 @@
 //! let start = SE3F32::IDENTITY;
 //! // Move 1 meter in X and rotate 90 degrees around Z
 //! let translation = Vec3AF32::new(1.0, 0.0, 0.0);
-//! let rotation = Vec3AF32::new(0.0, 0.0, std::f32::consts::FRAC_PI_2);
+//! let rotation = Vec3AF32::new(0.0, 0.0, core::f32::consts::FRAC_PI_2);
 //! let end = SE3F32::exp(translation, rotation);
 //!
 //! // Interpolate halfway
@@ -103,7 +114,7 @@
 //! use kornia_algebra::{SE2F32, SO2F32, Vec2F32};
 //!
 //! // Create from angle (radians) and translation
-//! let rotation = SO2F32::exp(std::f32::consts::FRAC_PI_2); // 90 deg
+//! let rotation = SO2F32::exp(core::f32::consts::FRAC_PI_2); // 90 deg
 //! let translation = Vec2F32::new(10.0, 0.0);
 //! let pose = SE2F32::new(rotation, translation);
 //!
@@ -120,7 +131,7 @@
 //! ```rust
 //! use kornia_algebra::{SE3F32, Vec3AF32};
 //!
-//! let pose = SE3F32::from_random();
+//! let pose = SE3F32::exp(Vec3AF32::new(1.0, 0.0, 0.0), Vec3AF32::new(0.0, 0.0, 0.1));
 //! let point = Vec3AF32::new(1.0, 0.0, 0.0);
 //!
 //! // Compute Jacobians for optimization
@@ -148,6 +159,9 @@
 //! let mat4 = pose.matrix();
 //! ```
 
+#[cfg(test)]
+extern crate std;
+
 // Algebraic types and Lie groups
 mod lie;
 mod mat;
@@ -165,16 +179,21 @@ pub mod param;
 pub use param::{Param, ParamError};
 
 // Optimization module
+#[cfg(feature = "std")]
 pub mod optim;
 
 // Re-export types at crate root for convenience
 pub use lie::{RxSO3F32, Sim3F32, SE2F32, SE3F32, SE3F64, SO2F32, SO3F32, SO3F64};
+#[cfg(feature = "std")]
+pub use mat::{DMatF32, DMatF64};
 pub use mat::{
-    DMatF32, DMatF64, Mat15F64, Mat2F32, Mat2F64, Mat3AF32, Mat3F32, Mat3F64, Mat4F32, Mat4F64,
-    Mat6F64, Mat9F64, SMatF64,
+    Mat15F64, Mat2F32, Mat2F64, Mat3AF32, Mat3F32, Mat3F64, Mat4F32, Mat4F64, Mat6F64, Mat9F64,
+    SMatF64,
 };
 pub use quat::{QuatF32, QuatF64};
+#[cfg(feature = "std")]
+pub use vec::{DVecF32, DVecF64};
 pub use vec::{
-    DVecF32, DVecF64, SVecF64, Vec15F64, Vec2F32, Vec2F64, Vec3AF32, Vec3F32, Vec3F64, Vec4F32,
-    Vec4F64, Vec6F64, Vec9F64,
+    SVecF64, Vec15F64, Vec2F32, Vec2F64, Vec3AF32, Vec3F32, Vec3F64, Vec4F32, Vec4F64, Vec6F64,
+    Vec9F64,
 };

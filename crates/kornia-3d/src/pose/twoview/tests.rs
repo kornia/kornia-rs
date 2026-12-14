@@ -2314,6 +2314,7 @@ fn lo_ransac_polishes_during_sampling_and_stops_earlier() -> Result<(), TwoViewE
         confidence: 0.9999,
         random_seed: Some(3),
         refit: false,
+        auto_refit: false,
     };
     let lo = RansacParams {
         refit: true,
@@ -2369,6 +2370,50 @@ fn lo_ransac_polishes_during_sampling_and_stops_earlier() -> Result<(), TwoViewE
     Ok(())
 }
 
+/// The fundamental and essential presets start local optimization at draw
+/// 25: on a scene where plain RANSAC needs more draws, the polished support
+/// of that first local optimization is enough for the adaptive stop, so the
+/// run with `refit` ends at exactly that draw. With a later start it would
+/// end where plain RANSAC does, or at the later start.
+#[test]
+fn lo_ransac_starts_at_draw_25_for_fundamental_and_essential() -> Result<(), TwoViewError> {
+    let start = crate::ransac::engine::lo::EARLY_LO_START_DRAWS;
+    let (_, _, _, _, k) = synthetic_two_view(1, 0.0, 7);
+    let (f1, f2) = two_view_with_outliers(270, 30, 1.0, 7);
+    let (e1, e2) = two_view_with_outliers(240, 60, 1.0, 7);
+    for seed in 0..3 {
+        let base = RansacParams {
+            threshold: 1.0,
+            min_inliers: 8,
+            max_iterations: 2000,
+            confidence: 0.99,
+            random_seed: Some(seed),
+            refit: false,
+            auto_refit: false,
+        };
+        let lo = RansacParams {
+            refit: true,
+            ..base
+        };
+        for (name, plain, polished) in [
+            (
+                "F",
+                ransac_fundamental(&f1, &f2, &base)?.num_iterations,
+                ransac_fundamental(&f1, &f2, &lo)?.num_iterations,
+            ),
+            (
+                "E",
+                ransac_essential_5pt(&e1, &e2, &k, &k, &base)?.num_iterations,
+                ransac_essential_5pt(&e1, &e2, &k, &k, &lo)?.num_iterations,
+            ),
+        ] {
+            assert!(plain > start, "{name} seed {seed}: {plain} draws");
+            assert_eq!(polished, start, "{name} seed {seed}");
+        }
+    }
+    Ok(())
+}
+
 /// A run that stops before the start draw is polished once, when sampling
 /// stops: a short run is never left unpolished. The budget is far above the
 /// start draw, so only the adaptive stop ends these runs before LO could run
@@ -2378,12 +2423,15 @@ fn lo_ransac_polishes_a_short_run_once_sampling_stops() -> Result<(), TwoViewErr
     let (x1, x2) = two_view_with_outliers(270, 30, 1.0, 7);
     for seed in 0..3 {
         let base = RansacParams {
-            threshold: 1.0,
+            // Three times the noise: a minimal model keeps most inliers, so
+            // the adaptive stop ends the run before the start draw.
+            threshold: 3.0,
             min_inliers: 8,
             max_iterations: 2000,
             confidence: 0.99,
             random_seed: Some(seed),
             refit: false,
+            auto_refit: false,
         };
         let plain = ransac_fundamental(&x1, &x2, &base)?;
         let polished = ransac_fundamental(
@@ -2395,7 +2443,7 @@ fn lo_ransac_polishes_a_short_run_once_sampling_stops() -> Result<(), TwoViewErr
             },
         )?;
         assert!(
-            plain.num_iterations < crate::ransac::engine::lo::LO_START_DRAWS,
+            plain.num_iterations < crate::ransac::engine::lo::EARLY_LO_START_DRAWS,
             "seed {seed}: the run must stop before LO can start ({} draws)",
             plain.num_iterations
         );
@@ -2613,6 +2661,42 @@ fn seed_sensitive(random_seed: Option<u64>) -> RansacParams {
         confidence: 0.9999,
         ..RansacParams::default()
     }
+}
+
+/// With 15 inliers, inner LO anneals directly (too few to subsample),
+/// but DEGENSAC can still draw homographies. The injected RNG therefore
+/// detects recovery even when no candidate changes the returned matrix.
+#[test]
+fn only_full_f_refinement_draws_degensac_samples() -> Result<(), TwoViewError> {
+    let sc = ry5_scene_with_outliers();
+    for solve in [
+        ransac_fundamental_with_rng::<ChaCha12Rng>,
+        ransac_fundamental_8point_with_rng::<ChaCha12Rng>,
+    ] {
+        let position = |max_iterations, refit, auto_refit| -> Result<_, TwoViewError> {
+            let mut rng = ChaCha12Rng::seed_from_u64(4);
+            let params = RansacParams {
+                max_iterations,
+                threshold: 10.0,
+                refit,
+                auto_refit,
+                ..RansacParams::DEFAULT
+            };
+            let fit = solve(&sc.x1[..15], &sc.x2[..15], &params, &mut rng)?;
+            assert_eq!(fit.inlier_count, 15);
+            Ok(rng.get_word_pos())
+        };
+        for cap in [50, 51, 150, 151] {
+            let raw = position(cap, false, false)?;
+            let full = position(cap, true, false)?;
+            assert!(full > raw);
+            assert_eq!(
+                position(cap, true, true)?,
+                if cap <= 150 { raw } else { full }
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Each built-in solver's `estimate_with_rng` draws from the injected RNG:

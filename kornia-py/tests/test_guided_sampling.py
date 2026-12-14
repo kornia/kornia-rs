@@ -1,4 +1,4 @@
-"""Guided RANSAC sampling and the draft RANSAC statistics of kornia_rs.k3d."""
+"""Guided RANSAC sampling and the RANSAC statistics of kornia_rs.k3d."""
 import numpy as np
 import pytest
 
@@ -222,3 +222,53 @@ def test_bansac_stats_report_sampler_converged_or_confidence():
     )
     assert stats.termination_reason in {"sampler_converged", "confidence_reached"}
     assert stats.num_iterations <= 1000
+
+
+def test_prosac_escapes_collinear_prefix():
+    rng = np.random.default_rng(42)
+    world = rng.uniform([-1, -1, 4], [1, 1, 8], (12, 3))
+    world[:6] = np.column_stack([np.linspace(-1, 1, 6), np.zeros(6), np.full(6, 5.0)])
+    image = world[:, :2] / world[:, 2:]
+    _, _, mask, _, stats = k3d.solve_pnp_ransac_normalized(
+        world,
+        image,
+        k3d.PnPSolverMethod.AP3P,
+        threshold=0.001,
+        max_iterations=25,
+        sampling=k3d.Sampling.prosac(),
+        scores=np.arange(len(world), dtype=np.float64),
+        higher_is_better=False,
+        return_stats=True,
+    )
+    assert mask.all()
+    assert 5 <= stats.num_iterations <= 25
+
+
+@pytest.mark.parametrize("offset,stride", [(1, 8), (0, 9)])
+def test_scores_require_aligned_storage(offset, stride):
+    a, b = _noisy_planar_scene()
+    scores = np.ndarray(
+        len(a), dtype=np.float64, buffer=bytearray(9 * len(a)), offset=offset, strides=(stride,)
+    )
+    with pytest.raises(ValueError, match="aligned"):
+        k3d.find_homography(
+            a, b, method=8, sampling=k3d.Sampling.prosac(), scores=scores, higher_is_better=True
+        )
+
+
+def test_short_refit_uses_ranked_sample_in_input_order():
+    # The four best matches form a square. All other targets coincide, so
+    # one random draw cannot reliably recover the translation.
+    rng = np.random.default_rng(42)
+    a = rng.uniform(0, 100, (40, 2))
+    b = np.zeros_like(a)
+    best = [3, 9, 20, 32]
+    a[best] = [[0, 0], [100, 0], [0, 100], [100, 100]]
+    b[best] = a[best] + [4, -7]
+    scores = np.zeros(len(a))
+    scores[best] = 1.0
+    _, mask = k3d.find_homography(
+        a, b, method=8, max_iterations=1, auto_refit=True, ransac_threshold=0.1,
+        sampling=k3d.Sampling.prosac(), scores=scores, higher_is_better=True,
+    )
+    np.testing.assert_array_equal(np.flatnonzero(mask), best)

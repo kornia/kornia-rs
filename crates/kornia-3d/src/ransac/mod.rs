@@ -8,6 +8,10 @@
 //! - Perspective-n-Point: [`crate::pnp::solve_pnp_ransac`] and
 //!   [`crate::pnp::solve_pnp_ransac_normalized`].
 //!
+//! For ranked matches, the fundamental, essential, homography and PnP
+//! presets have `_guided` variants. See [`sampling`] for PROSAC, BANSAC,
+//! score orientation and the effect of mixing in uniform draws.
+//!
 //! For custom geometric models (such as multi-camera rig PnP in
 //! [`crate::pnp::rig`] or generalized P3P), compose three orthogonal traits:
 //!
@@ -17,8 +21,8 @@
 //!   inlier mask ([`ThresholdConsensus`] for hard-threshold RANSAC).
 //! - [`Sampler`] draws minimal subsets ([`UniformSampler`] is the default).
 //!
-//! [`run`](crate::ransac::run) / [`run_with_rng`](crate::ransac::run_with_rng)
-//! consume one of each and emit a [`RansacResult`](crate::ransac::RansacResult).
+//! [`run`](crate::ransac::run) consumes one of each and emits a
+//! [`RansacResult`](crate::ransac::RansacResult).
 //!
 //! # One loop
 //! Every robust estimator in this crate runs on the same crate-private staged
@@ -33,12 +37,11 @@ pub(crate) mod residuals;
 mod result;
 pub mod samples;
 pub mod sampling;
-pub mod sprt;
 #[cfg(test)]
 pub(crate) mod test_rng;
 
 pub use config::{is_valid_confidence, RansacConfig};
-pub use driver::{run, run_with_rng};
+pub use driver::run;
 pub use engine::TerminationReason;
 pub use kernels::{
     CauchyKernel, HuberKernel, IdentityKernel, RobustKernel, RobustKernelKind, TukeyKernel,
@@ -49,7 +52,6 @@ pub use sampling::{
     BansacFeedback, BansacParams, BansacPrior, Guidance, GuidanceError, ProsacParams, Sampling,
     Scores,
 };
-pub use sprt::{SPRTConfig, SPRTState};
 
 use rand::{Rng, RngExt};
 
@@ -87,7 +89,7 @@ pub trait Estimator {
 
     /// Locally refine `model` on its own inliers.
     ///
-    /// [`run`] and [`run_with_rng`] call this once at the end, after
+    /// [`run`] calls this once at the end, after
     /// [`Self::refit`], with the incumbent model and its inlier samples (there
     /// may be no more than `SAMPLE_SIZE`). The driver scores a returned model
     /// on all samples and installs it — with its own inlier mask and score —
@@ -121,21 +123,6 @@ pub trait Consensus {
     /// across hypotheses; impls must clear and refill it without keeping
     /// references after the call.
     fn consensus(&self, residuals: &[f64], inliers_out: &mut Vec<bool>) -> ConsensusOutcome;
-
-    /// Return the hard threshold when this consensus is plain RANSAC.
-    ///
-    /// [`ThresholdConsensus`] exposes its threshold so SPRT verification uses
-    /// the exact same cutoff as consensus scoring.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use kornia_3d::ransac::{Consensus, ThresholdConsensus};
-    /// assert_eq!(ThresholdConsensus { threshold: 1.0 }.threshold(), Some(1.0));
-    /// ```
-    fn threshold(&self) -> Option<f64> {
-        None
-    }
 }
 
 /// Outcome of one consensus evaluation.
@@ -165,9 +152,8 @@ pub trait Sampler {
 /// Hard-threshold consensus — classic RANSAC.
 ///
 /// Inlier iff the residual is finite and `residual <= threshold` (inclusive,
-/// like every RANSAC preset in this crate, and the same test SPRT applies);
-/// score = inlier count. The threshold is in the same units the
-/// [`Estimator::residual`] returns.
+/// like every RANSAC preset in this crate); score = inlier count. The
+/// threshold is in the same units the [`Estimator::residual`] returns.
 #[derive(Debug, Clone, Copy)]
 pub struct ThresholdConsensus {
     /// Inlier acceptance threshold (residual units defined by the estimator).
@@ -188,11 +174,6 @@ impl Consensus for ThresholdConsensus {
             score: count as f64,
             inlier_count: count,
         }
-    }
-
-    #[inline]
-    fn threshold(&self) -> Option<f64> {
-        Some(self.threshold)
     }
 }
 

@@ -1,15 +1,15 @@
 //! `kornia_rs.k3d.Sampling`, the guided-sampling keywords shared by the k3d
-//! RANSAC functions, and the draft `RansacStats` diagnostics.
+//! RANSAC functions, and the `RansacStats` diagnostics.
 
 use kornia_3d::ransac::{
-    BansacFeedback, BansacParams, BansacPrior, Guidance, ProsacParams, Sampling, Scores,
-    TerminationReason,
+    BansacFeedback, BansacParams, BansacPrior, Guidance, GuidanceError, ProsacParams, Sampling,
+    Scores, TerminationReason,
 };
-use numpy::PyReadonlyArray1;
+use numpy::{PyReadonlyArray1, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::pyutils::value_err;
+use crate::pyutils::{require_aligned, value_err};
 
 pyo3::create_exception!(
     kornia_rs.k3d,
@@ -42,11 +42,13 @@ impl PySampling {
         }
     }
 
-    /// PROSAC with PoseLib's schedule.
+    /// PROSAC progressively expands a prefix of the best matches.
+    /// Until a model has at least as many inliers as a minimal sample,
+    /// each progressive draw admits another match to escape degenerate prefixes.
     ///
     /// Args:
-    ///     max_prosac_draws: T_N; sampling turns uniform after T_N - 1 draws
-    ///         (default 100000, PoseLib's).
+    ///     max_prosac_draws: T_N; sampling turns uniform after at most T_N - 1 progressive draws
+    ///         (default 100000).
     ///     uniform_fraction: probability in [0, 1] that a draw is uniform
     ///         instead; the adaptive stopping bound then counts only the
     ///         uniform draws (default 0).
@@ -136,7 +138,7 @@ impl PySampling {
     }
 }
 
-/// Statistics of one RANSAC run (draft diagnostics, `return_stats=True`).
+/// Statistics of one RANSAC run (`return_stats=True`).
 #[pyclass(name = "RansacStats", module = "kornia_rs.k3d", frozen)]
 pub struct PyRansacStats {
     /// Minimal-sample draws made before sampling stopped.
@@ -207,14 +209,15 @@ impl OwnedGuidance {
 }
 
 /// The guidance of the `sampling`, `scores` and `higher_is_better` keywords,
-/// or `None` when none is given. Copies the scores (any stride) while holding
+/// or `None` when none is given. Copies the scores (any aligned stride) while holding
 /// the GIL.
 ///
 /// # Errors
 ///
 /// `ValueError` when `scores` comes without `higher_is_better` or the other
-/// way round: the orientation of the scores must be explicit.
+/// way round, or if scores are misaligned or have the wrong length.
 pub(crate) fn owned_guidance(
+    expected: usize,
     sampling: Option<&PySampling>,
     scores: Option<PyReadonlyArray1<'_, f64>>,
     higher_is_better: Option<bool>,
@@ -233,6 +236,18 @@ pub(crate) fn owned_guidance(
         }
         (_, value) => value.unwrap_or(false),
     };
+    if let Some(values) = &scores {
+        // A broadcast view can describe a huge array in a few bytes.
+        // Validate its length before materializing the scores.
+        let got = values.len();
+        if got != expected {
+            return Err(value_err(GuidanceError::ScoresLengthMismatch {
+                expected,
+                got,
+            }));
+        }
+        require_aligned(values, "scores")?;
+    }
     Ok(Some(OwnedGuidance {
         sampling: sampling.map_or(Sampling::Uniform, |s| s.inner),
         scores: scores.map(|values| values.as_array().iter().copied().collect()),

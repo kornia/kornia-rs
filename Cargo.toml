@@ -24,7 +24,7 @@ categories = ["computer-vision", "science::robotics"]
 include = ["Cargo.toml"]
 
 [workspace.dependencies]
-approx = "0.5"
+approx = { version = "0.5", default-features = false }
 argh = "0.1"
 arrow = "60"
 # TODO: update to version 3 but it requires some changes in the codebase
@@ -45,7 +45,7 @@ faer = { version = "=0.24.4", default-features = false, features = [
   "sparse-linalg",
   "std"
 ] }
-glam = "0.34"
+glam = { version = "0.34", default-features = false }
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-video = "0.25"
@@ -83,7 +83,7 @@ kornia-vlm = { path = "crates/kornia-vlm", version = "0.2.0" }
 libm = "0.2"
 log = "0.4"
 minijinja = { version = "2.20", features = ["loader"] }
-nalgebra = "0.35"
+nalgebra = { version = "0.35", default-features = false }
 ndarray = "0.17"
 num-traits = { version = "0.2", default-features = false }
 num2words = "1.2"

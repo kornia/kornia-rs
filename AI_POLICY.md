@@ -6,7 +6,8 @@ kornia/kornia keeps its own shorter AI_POLICY.md with the same hard rules. A rep
 CONTRIBUTING.md adds technical rules for every pull request; it does not relax this policy.
 
 AI tools are welcome in Kornia, and maintainers use them too. This policy is about who answers
-for the work, not about how much AI was used. There are no approved or forbidden amounts.
+for the work, not about how much AI was used. There are no approved or forbidden amounts. Section 2
+also limits which models may write `risk:high` code.
 
 ## 1. A human answers for every contribution
 
@@ -19,16 +20,24 @@ for the work, not about how much AI was used. There are no approved or forbidden
 
 ## 2. Disclose how AI helped
 
-- Fill in the AI disclosure in the pull request template: agent and version, model, and what the
-  human did (diagnosis, design, edits, review, testing). Write `none` if no AI was used. If you only
-  asked for the task, say so.
+- Fill in the AI disclosure in the pull request template: agent and version, model, effort level
+  (`default` when the tool has no setting), and what the human did (diagnosis, design, edits,
+  review, testing). Write `none` if no AI was used. If you only asked for the task, say so.
 - Commits with AI-written content carry `Assisted-by: <agent>:<model>`, for example
   `Assisted-by: Claude Code:claude-opus-5-5`. A `Co-Authored-By: <AI> <noreply@...>` trailer that
   the tool adds is also accepted; you do not need both. Never add `Signed-off-by` for an AI.
 - Text that an agent posts for you (pull request body, issue, comment, review) ends with
   `Posted on behalf of @<github-handle> by <Agent> (<model>).`
-- Reviewers judge the change, not its origin. Do not speculate about AI use. Concealed AI use is a
-  Code of Conduct matter.
+- `risk:high` work, where the repository uses that label (its CONTRIBUTING.md defines it): every
+  model that wrote code is its provider's top tier at the time the code was written, at effort high
+  or above or the tool's `default` when it has no setting, named in the disclosure. Any other tier,
+  local or open-weight models, lower or unstated effort, or AI use with no model named goes back to
+  the submitter, who redoes the code-writing with a top-tier model before review. When several models
+  wrote code, the disclosure names each with its effort. Models used only
+  for search or review do not count, and work written without AI is not affected. This code is
+  subtle, and downstream projects depend on it.
+- Reviewers judge the change, not its origin, except to apply the rule above (read from the
+  disclosure) and section 5. Do not speculate about AI use. Concealed AI use is a Code of Conduct matter.
 
 ## 3. Agents
 
@@ -45,7 +54,8 @@ for the work, not about how much AI was used. There are no approved or forbidden
   or scheduled, that triages issues, reviews pull requests with the repository's review skill, and
   keeps a project-health log (lessons from pull requests and a weekly digest, on one tracking issue). On
   a pull request it finds clean (not a draft, required checks green, no conflicts, no open change
-  requests or unresolved threads), it may approve and enable auto-merge. It acts through that
+  requests or unresolved threads, and on `risk:high` the model rule in section 2 met), it may
+  approve and enable auto-merge. It acts through that
   maintainer's account and discloses on every post (section 2). It never uses admin merge, never
   approves a pull request its own maintainer wrote, and never executes code from the pull request.
   Its approval counts as that maintainer's. The maintainer answers for it in place of the reading in
@@ -58,7 +68,7 @@ for the work, not about how much AI was used. There are no approved or forbidden
   reopen one a human maintainer resolved.
 - Maintainers follow the same rules, including disclosure, when they run agents. A maintainer who
   ran an agent may approve and admin-merge that pull request alone, provided the disclosure is
-  filled in.
+  filled in and, on `risk:high`, meets the model rule in section 2.
 
 ## 4. Issues and bug reports
 

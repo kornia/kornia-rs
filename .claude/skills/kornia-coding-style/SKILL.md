@@ -17,6 +17,16 @@ for the workspace checks and CI features.
 - Public items have rustdoc. Document non-obvious arguments and return values,
   `# Errors` for fallible APIs, and `# Panics` where relevant. Non-trivial
   public APIs have a compilable example.
+- Docs and comments (rustdoc, `//!`, `//` comments in code and tests, Python
+  docstrings, changelog fragments) say what the code computes in kornia's own
+  terms. They never name OpenCV, `cv2` or another library, and make no parity
+  claims against one: kornia is not a copy. Third-party libraries appear only
+  in benchmarks and the PR description (how reference values were generated,
+  bench comparisons). This applies to text a PR adds or edits; older mentions
+  on main stay until someone rewrites that text. Exception: an API whose name
+  and contract is compatibility with a library (e.g. `resize_opencv_u8`) may
+  name it in its own docs. Identifiers are not covered, but new test names
+  describe behaviour (`matches_reference`, not `matches_opencv`).
 - Doctests compile into one binary per crate (edition 2024). Some build on
   their own, for example a `compile_fail` doctest or one with a
   `#[global_allocator]` or a non-lint crate attribute (`#![recursion_limit]`);

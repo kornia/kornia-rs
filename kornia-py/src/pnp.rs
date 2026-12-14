@@ -2,38 +2,30 @@
 //!
 //! Thin bindings over [`kornia_3d::pnp::solve_pnp_ransac`] and
 //! [`kornia_3d::pnp::solve_pnp_ransac_normalized`]: same engine, same minimal
-//! solvers (4-point EPnP / 3-point AP3P), same adaptive without-replacement
-//! cap, optional SPRT, optional LO, and incumbent-based LM polish.
+//! solvers (4-point EPnP / 3-point AP3P or P3P), same adaptive without-replacement
+//! cap, optional LO, and incumbent-based LM polish.
 
 use kornia_3d::pnp::{
     solve_pnp_ransac, solve_pnp_ransac_guided, solve_pnp_ransac_normalized,
     solve_pnp_ransac_normalized_guided, PnPMethod, PnPRansacError, PnPRansacResult,
     RansacParams as PnpRansacParams,
 };
-use kornia_3d::ransac::SPRTConfig;
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, ToPyArray};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::pyutils::{
-    mask_to_py, read_rows, require_valid_confidence, require_valid_sprt, unpack_mat3,
-};
+use crate::pyutils::{mask_to_py, read_rows, require_valid_confidence, unpack_mat3};
 use crate::sampling::{owned_guidance, PyRansacStats, PySampling, RansacFailureError};
 
 /// A PnP error as a Python exception on the guided path: a fit that ran and
 /// kept too few inliers is a `RansacFailureError`.
-fn map_guided_pnp_error(
-    err: PnPRansacError,
-    fn_name: &str,
-    method: PnPSolverMethod,
-    use_sprt: bool,
-) -> PyErr {
+fn map_guided_pnp_error(err: PnPRansacError, fn_name: &str, method: PnPSolverMethod) -> PyErr {
     if matches!(err, PnPRansacError::InsufficientInliers { .. }) {
-        let message = map_pnp_error(err, fn_name, method, use_sprt).to_string();
+        let message = no_model_message(fn_name, method);
         return RansacFailureError::new_err(message);
     }
-    map_pnp_error(err, fn_name, method, use_sprt)
+    map_pnp_error(err, fn_name, method)
 }
 
 /// `(R, t, inlier_mask, inlier_count)`, plus a `RansacStats` with
@@ -59,20 +51,28 @@ pub enum PnPSolverMethod {
     EPnP = 0,
     /// Algebraic Perspective-3-Point (requires N >= 3).
     AP3P = 1,
+    /// Perspective-3-Point of Ding et al., CVPR 2023 (requires N >= 3): the
+    /// poses of `AP3P` on well-posed samples, plus the roots its quartic
+    /// misses on real ones.
+    P3P = 2,
 }
 
 impl PnPSolverMethod {
+    /// The method's name as Python shows it.
     fn as_str(self) -> &'static str {
         match self {
             Self::EPnP => "EPnP",
             Self::AP3P => "AP3P",
+            Self::P3P => "P3P",
         }
     }
 
+    /// The Rust kernel this method selects.
     fn to_pnp_method(self) -> PnPMethod {
         match self {
             Self::EPnP => PnPMethod::EPnPDefault,
             Self::AP3P => PnPMethod::AP3PDefault,
+            Self::P3P => PnPMethod::P3P,
         }
     }
 }
@@ -108,61 +108,39 @@ fn unpack_k_f32(k: &Bound<'_, PyArray2<f64>>) -> PyResult<Mat3AF32> {
 }
 
 /// Validate RANSAC options and construct [`PnpRansacParams`].
-#[allow(clippy::too_many_arguments)]
 fn build_pnp_params(
     threshold: f64,
     max_iterations: usize,
     confidence: f64,
     lo_every: u32,
     seed: Option<u64>,
-    use_sprt: bool,
-    sprt_epsilon: f64,
-    sprt_delta: f64,
     refit: bool,
+    auto_refit: bool,
 ) -> PyResult<PnpRansacParams> {
     require_valid_confidence(confidence)?;
-    require_valid_sprt(sprt_epsilon, sprt_delta)?;
     Ok(PnpRansacParams {
         max_iterations,
         threshold,
         confidence,
         random_seed: seed,
         refit,
+        auto_refit,
         lo_every,
-        sprt: if use_sprt {
-            Some(SPRTConfig {
-                epsilon: sprt_epsilon,
-                delta: sprt_delta,
-                // Plain Wald decision threshold `A = ln((1 - beta) / alpha)`
-                // (`t_M == t_m`).
-                t_M: 1.0,
-                t_m: 1.0,
-            })
-        } else {
-            None
-        },
     })
 }
 
+fn no_model_message(fn_name: &str, method: PnPSolverMethod) -> String {
+    format!(
+        "{fn_name} ({}): no model recovered (check threshold + iter budget)",
+        method.as_str()
+    )
+}
+
 /// Map [`PnPRansacError`] to a descriptive Python `ValueError`.
-fn map_pnp_error(
-    err: PnPRansacError,
-    fn_name: &str,
-    method: PnPSolverMethod,
-    use_sprt: bool,
-) -> PyErr {
+fn map_pnp_error(err: PnPRansacError, fn_name: &str, method: PnPSolverMethod) -> PyErr {
     match err {
         PnPRansacError::InsufficientInliers { .. } => {
-            let hint = if use_sprt {
-                "check threshold + iter budget; with use_sprt=True, an sprt_epsilon well above \
-                 the inlier ratio can reject every pose"
-            } else {
-                "check threshold + iter budget"
-            };
-            PyValueError::new_err(format!(
-                "{fn_name} ({}): no model recovered ({hint})",
-                method.as_str()
-            ))
+            PyValueError::new_err(no_model_message(fn_name, method))
         }
         other => PyValueError::new_err(format!("{fn_name} ({}): {other}", method.as_str())),
     }
@@ -210,12 +188,15 @@ fn pack_pnp_result<'py>(
 ///     world: `(N, 3)` float64 world points.
 ///     image: `(N, 2)` float64 pixel observations (same length as world).
 ///     k: `(3, 3)` float64 row-major pinhole intrinsics.
-///     method: `PnPSolverMethod` to use (`AP3P` or `EPnP`). Default is `AP3P`:
-///         at the default settings it is 2–9× faster than `EPnP` on the
-///         EPOS LM-O, T-LESS and YCB-V records of the #1463 RANSAC frontier,
-///         within ±0.01 pose mAA (`EPnP` is 0.009 more accurate on LM-O).
-///         `AP3P` needs at least 3 correspondences (`EPnP` 4); with exactly 3
-///         it returns one of their up to four exact poses.
+///     method: `PnPSolverMethod` to use (`P3P`, `AP3P` or `EPnP`). Default is
+///         `P3P` (Ding et al., CVPR 2023): on the EPOS and PoseBench records
+///         of the #1463 RANSAC frontier it matches `AP3P`'s pose mAA in up to
+///         1.7 % less time, and it also finds the minimal poses `AP3P`'s
+///         quartic misses. Both are 2–9× faster than `EPnP` on EPOS LM-O,
+///         T-LESS and YCB-V within ±0.01 pose mAA (`EPnP` is 0.009 more
+///         accurate on LM-O). `P3P` and `AP3P` need at least 3
+///         correspondences (`EPnP` 4); with exactly 3 they return one of
+///         their up to four exact poses.
 ///     threshold: reprojection-error threshold in pixels, inclusive (default 4.0).
 ///     max_iterations: RANSAC iteration cap (default 1000).
 ///     confidence: target probability of an all-inlier sample, finite and
@@ -225,14 +206,13 @@ fn pack_pnp_result<'py>(
 ///         does not disable LO-RANSAC, which `refit` controls.
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
-///     use_sprt: enable Wald's Sequential Probability Ratio Test to reject bad
-///         hypotheses early without scanning all points (default `False`).
-///     sprt_epsilon: expected inlier ratio passed to SPRT when `use_sprt=True`
-///         (default 0.5).
-///     sprt_delta: Type I error probability for SPRT (default 0.01).
+///     auto_refit: With refit enabled, select refinement by max_iterations
+///         (default False). Pinhole AP3P and P3P take two Huber steps with reselection on up to
+///         128, 256 or 512 matches through 25, 100 or 250 draws. EPnP is unchanged.
+///         Larger budgets keep full refinement. Latency can jump at cutoffs.
 ///     refit: LO-RANSAC, and a final refit (default `True`). During
-///         sampling, from draw `min(50, max_iterations)` on, every minimal
-///         pose with more inliers than any before is refined by Huber
+///         sampling, from draw `min(25, max_iterations)` on, every minimal
+///         pose that beats all earlier minimal poses is refined by Huber
 ///         Levenberg-Marquardt on at most 128 correspondences within 1.5
 ///         thresholds of it. After sampling, the winner is polished once by
 ///         Huber Levenberg-Marquardt on the correspondences within 1.5
@@ -244,7 +224,7 @@ fn pack_pnp_result<'py>(
 ///     scores: `(N,)` float64 per-correspondence match quality, for samplers
 ///         that rank (default `None`).
 ///     higher_is_better: orientation of `scores`, required with them.
-///     return_stats: also return a `RansacStats` (draft diagnostics; default
+///     return_stats: also return a `RansacStats` (default
 ///         `False`).
 ///
 /// Returns:
@@ -258,27 +238,25 @@ fn pack_pnp_result<'py>(
 /// Raises:
 ///     RansacFailureError: (a `ValueError`) when `sampling`, `scores` or
 ///         `return_stats` is passed and RANSAC recovers no model.
-///     ValueError: on shape mismatches, invalid `threshold`/`confidence`/`sprt_*`,
+///     ValueError: on shape mismatches, invalid `threshold`/`confidence`,
 ///         insufficient correspondences, or when RANSAC recovers no model.
 #[pyfunction(name = "solve_pnp_ransac")]
 #[pyo3(
-    text_signature = "(world, image, k, method=..., threshold=4.0, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
+    text_signature = "(world, image, k, method=..., threshold=4.0, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, *, refit=True, auto_refit=False, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
 )]
 #[pyo3(signature = (
     world,
     image,
     k,
-    method=PnPSolverMethod::AP3P,
+    method=PnPSolverMethod::P3P,
     threshold=PnpRansacParams::DEFAULT.threshold,
     max_iterations=PnpRansacParams::DEFAULT.max_iterations,
     confidence=PnpRansacParams::DEFAULT.confidence,
     lo_every=PnpRansacParams::DEFAULT.lo_every,
     seed=PnpRansacParams::DEFAULT.random_seed,
-    use_sprt=false,
-    sprt_epsilon=0.5,
-    sprt_delta=0.01,
     *,
     refit=PnpRansacParams::DEFAULT.refit,
+    auto_refit=PnpRansacParams::DEFAULT.auto_refit,
     sampling=None,
     scores=None,
     higher_is_better=None,
@@ -296,10 +274,8 @@ pub fn solve_pnp_ransac_py<'py>(
     confidence: f64,
     lo_every: u32,
     seed: Option<u64>,
-    use_sprt: bool,
-    sprt_epsilon: f64,
-    sprt_delta: f64,
     refit: bool,
+    auto_refit: bool,
     sampling: Option<PyRef<'py, PySampling>>,
     scores: Option<PyReadonlyArray1<'py, f64>>,
     higher_is_better: Option<bool>,
@@ -313,18 +289,21 @@ pub fn solve_pnp_ransac_py<'py>(
         confidence,
         lo_every,
         seed,
-        use_sprt,
-        sprt_epsilon,
-        sprt_delta,
         refit,
+        auto_refit,
     )?;
     let base = method.to_pnp_method();
 
-    let guided = owned_guidance(sampling.as_deref(), scores, higher_is_better)?;
+    let guided = owned_guidance(
+        world_pts.len(),
+        sampling.as_deref(),
+        scores,
+        higher_is_better,
+    )?;
     if guided.is_none() && !return_stats {
         let res = py
             .detach(|| solve_pnp_ransac(&world_pts, &image_pts, &k_mat, None, base, &params))
-            .map_err(|e| map_pnp_error(e, "solve_pnp_ransac", method, use_sprt))?;
+            .map_err(|e| map_pnp_error(e, "solve_pnp_ransac", method))?;
         return pack_pnp_any(py, res, false);
     }
     let guided = guided.unwrap_or_default();
@@ -340,7 +319,7 @@ pub fn solve_pnp_ransac_py<'py>(
                 &guided.as_guidance(),
             )
         })
-        .map_err(|e| map_guided_pnp_error(e, "solve_pnp_ransac", method, use_sprt))?;
+        .map_err(|e| map_guided_pnp_error(e, "solve_pnp_ransac", method))?;
     pack_pnp_any(py, res, return_stats)
 }
 
@@ -352,12 +331,15 @@ pub fn solve_pnp_ransac_py<'py>(
 /// Args:
 ///     world: `(N, 3)` float64 world points.
 ///     normalized_image: `(N, 2)` float64 undistorted normalized camera coordinates.
-///     method: `PnPSolverMethod` to use (`AP3P` or `EPnP`). Default is `AP3P`:
-///         at the default settings it is 2–9× faster than `EPnP` on the
-///         EPOS LM-O, T-LESS and YCB-V records of the #1463 RANSAC frontier,
-///         within ±0.01 pose mAA (`EPnP` is 0.009 more accurate on LM-O).
-///         `AP3P` needs at least 3 correspondences (`EPnP` 4); with exactly 3
-///         it returns one of their up to four exact poses.
+///     method: `PnPSolverMethod` to use (`P3P`, `AP3P` or `EPnP`). Default is
+///         `P3P` (Ding et al., CVPR 2023): on the EPOS and PoseBench records
+///         of the #1463 RANSAC frontier it matches `AP3P`'s pose mAA in up to
+///         1.7 % less time, and it also finds the minimal poses `AP3P`'s
+///         quartic misses. Both are 2–9× faster than `EPnP` on EPOS LM-O,
+///         T-LESS and YCB-V within ±0.01 pose mAA (`EPnP` is 0.009 more
+///         accurate on LM-O). `P3P` and `AP3P` need at least 3
+///         correspondences (`EPnP` 4); with exactly 3 they return one of
+///         their up to four exact poses.
 ///     threshold: reprojection-error threshold in normalized units, inclusive
 ///         (default 0.01).
 ///     max_iterations: RANSAC iteration cap (default 1000).
@@ -368,12 +350,13 @@ pub fn solve_pnp_ransac_py<'py>(
 ///         does not disable LO-RANSAC, which `refit` controls.
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
-///     use_sprt: enable Wald's SPRT (default `False`).
-///     sprt_epsilon: expected inlier ratio for SPRT (default 0.5).
-///     sprt_delta: Type I error probability for SPRT (default 0.01).
+///     auto_refit: With refit enabled, select refinement by max_iterations
+///         (default False). Pinhole AP3P and P3P take two Huber steps with reselection on up to
+///         128, 256 or 512 matches through 25, 100 or 250 draws. EPnP is unchanged.
+///         Larger budgets keep full refinement. Latency can jump at cutoffs.
 ///     refit: LO-RANSAC, and a final refit (default `True`). During
-///         sampling, from draw `min(50, max_iterations)` on, every minimal
-///         pose with more inliers than any before is refined by Huber
+///         sampling, from draw `min(25, max_iterations)` on, every minimal
+///         pose that beats all earlier minimal poses is refined by Huber
 ///         Levenberg-Marquardt on at most 128 correspondences within 1.5
 ///         thresholds of it. After sampling, the winner is polished once by
 ///         Huber Levenberg-Marquardt on the correspondences within 1.5
@@ -385,7 +368,7 @@ pub fn solve_pnp_ransac_py<'py>(
 ///     scores: `(N,)` float64 per-correspondence match quality, for samplers
 ///         that rank (default `None`).
 ///     higher_is_better: orientation of `scores`, required with them.
-///     return_stats: also return a `RansacStats` (draft diagnostics; default
+///     return_stats: also return a `RansacStats` (default
 ///         `False`).
 ///
 /// Returns:
@@ -396,26 +379,24 @@ pub fn solve_pnp_ransac_py<'py>(
 /// Raises:
 ///     RansacFailureError: (a `ValueError`) when `sampling`, `scores` or
 ///         `return_stats` is passed and RANSAC recovers no model.
-///     ValueError: on shape mismatches, invalid `threshold`/`confidence`/`sprt_*`,
+///     ValueError: on shape mismatches, invalid `threshold`/`confidence`,
 ///         insufficient correspondences, or when RANSAC recovers no model.
 #[pyfunction(name = "solve_pnp_ransac_normalized")]
 #[pyo3(
-    text_signature = "(world, normalized_image, method=..., threshold=0.01, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, *, refit=True, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
+    text_signature = "(world, normalized_image, method=..., threshold=0.01, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, *, refit=True, auto_refit=False, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
 )]
 #[pyo3(signature = (
     world,
     normalized_image,
-    method=PnPSolverMethod::AP3P,
+    method=PnPSolverMethod::P3P,
     threshold=PnpRansacParams::DEFAULT_NORMALIZED.threshold,
     max_iterations=PnpRansacParams::DEFAULT_NORMALIZED.max_iterations,
     confidence=PnpRansacParams::DEFAULT_NORMALIZED.confidence,
     lo_every=PnpRansacParams::DEFAULT_NORMALIZED.lo_every,
     seed=PnpRansacParams::DEFAULT_NORMALIZED.random_seed,
-    use_sprt=false,
-    sprt_epsilon=0.5,
-    sprt_delta=0.01,
     *,
     refit=PnpRansacParams::DEFAULT_NORMALIZED.refit,
+    auto_refit=PnpRansacParams::DEFAULT_NORMALIZED.auto_refit,
     sampling=None,
     scores=None,
     higher_is_better=None,
@@ -432,10 +413,8 @@ pub fn solve_pnp_ransac_normalized_py<'py>(
     confidence: f64,
     lo_every: u32,
     seed: Option<u64>,
-    use_sprt: bool,
-    sprt_epsilon: f64,
-    sprt_delta: f64,
     refit: bool,
+    auto_refit: bool,
     sampling: Option<PyRef<'py, PySampling>>,
     scores: Option<PyReadonlyArray1<'py, f64>>,
     higher_is_better: Option<bool>,
@@ -448,18 +427,21 @@ pub fn solve_pnp_ransac_normalized_py<'py>(
         confidence,
         lo_every,
         seed,
-        use_sprt,
-        sprt_epsilon,
-        sprt_delta,
         refit,
+        auto_refit,
     )?;
     let base = method.to_pnp_method();
 
-    let guided = owned_guidance(sampling.as_deref(), scores, higher_is_better)?;
+    let guided = owned_guidance(
+        world_pts.len(),
+        sampling.as_deref(),
+        scores,
+        higher_is_better,
+    )?;
     if guided.is_none() && !return_stats {
         let res = py
             .detach(|| solve_pnp_ransac_normalized(&world_pts, &image_pts, base, &params))
-            .map_err(|e| map_pnp_error(e, "solve_pnp_ransac_normalized", method, use_sprt))?;
+            .map_err(|e| map_pnp_error(e, "solve_pnp_ransac_normalized", method))?;
         return pack_pnp_any(py, res, false);
     }
     let guided = guided.unwrap_or_default();
@@ -473,6 +455,6 @@ pub fn solve_pnp_ransac_normalized_py<'py>(
                 &guided.as_guidance(),
             )
         })
-        .map_err(|e| map_guided_pnp_error(e, "solve_pnp_ransac_normalized", method, use_sprt))?;
+        .map_err(|e| map_guided_pnp_error(e, "solve_pnp_ransac_normalized", method))?;
     pack_pnp_any(py, res, return_stats)
 }

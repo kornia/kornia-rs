@@ -6,6 +6,10 @@
 //! Reference: Sophus library (https://github.com/strasdat/Sophus)
 
 use crate::{Mat3AF32, QuatF32, Vec3AF32};
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 
 /// Minimum allowed scale to prevent numerical issues
 const MIN_SCALE: f32 = 1.0e-6;
@@ -114,7 +118,7 @@ impl RxSO3F32 {
 }
 
 /// RxSO3F32 * RxSO3F32 composition
-impl std::ops::Mul for RxSO3F32 {
+impl core::ops::Mul for RxSO3F32 {
     type Output = RxSO3F32;
 
     fn mul(self, rhs: RxSO3F32) -> Self::Output {

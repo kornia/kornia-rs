@@ -83,8 +83,7 @@ pub(crate) fn adaptive_max_iters(
 /// the cap: stopping on a model the caller would reject only fails the run.
 ///
 /// With a uniform fraction λ ([`Self::with_uniform_fraction`]) the bound
-/// counts only the uniform share of a guided sampler's draws. The draft
-/// `fixed_draws` flag makes the cap run its whole budget.
+/// counts only the uniform share of a guided sampler's draws.
 #[derive(Debug, Clone)]
 pub(crate) struct AdaptiveCap {
     max_draws: usize,
@@ -100,8 +99,6 @@ pub(crate) struct AdaptiveCap {
     /// Multiplier of the all-inlier probability per draw (see
     /// [`adaptive_max_iters`]).
     uniform_share: f64,
-    /// Run every draw of the budget (draft `fixed_draws`).
-    fixed: bool,
 }
 
 impl AdaptiveCap {
@@ -124,7 +121,6 @@ impl AdaptiveCap {
             full_support: false,
             confidence_tightened: false,
             uniform_share: 1.0,
-            fixed: super::draft::draft_flags().fixed_draws,
         }
     }
 
@@ -135,15 +131,6 @@ impl AdaptiveCap {
         if lambda > 0.0 {
             self.uniform_share = lambda;
         }
-        self
-    }
-
-    /// Run exactly `max_draws` draws: no confidence, full-support,
-    /// stagnation or sampler stop. Production caps take this from the draft
-    /// `fixed_draws` flag; tests set it here.
-    #[cfg(test)]
-    pub(crate) fn with_fixed_draws(mut self, fixed: bool) -> Self {
-        self.fixed = fixed;
         self
     }
 
@@ -183,7 +170,7 @@ impl AdaptiveCap {
         draws: usize,
     ) {
         self.last_improvement = draws;
-        if self.fixed || !is_valid_confidence(self.confidence) {
+        if !is_valid_confidence(self.confidence) {
             return;
         }
         if total_support == total_population && self.population >= self.sample_size {
@@ -212,9 +199,6 @@ impl AdaptiveCap {
 impl Termination for AdaptiveCap {
     #[inline]
     fn done(&self, draws: usize) -> bool {
-        if self.fixed {
-            return draws >= self.max_draws;
-        }
         draws >= self.cap
             || self
                 .stagnation
@@ -224,7 +208,7 @@ impl Termination for AdaptiveCap {
     #[inline]
     fn on_new_best(&mut self, support: usize, draws: usize) {
         self.last_improvement = draws;
-        if self.fixed || !is_valid_confidence(self.confidence) {
+        if !is_valid_confidence(self.confidence) {
             return;
         }
         if support == self.population && self.population >= self.sample_size {
@@ -255,9 +239,6 @@ impl Termination for AdaptiveCap {
         if self.insufficient() {
             return TerminationReason::InsufficientSamples;
         }
-        if self.fixed {
-            return TerminationReason::MaxIterations;
-        }
         if self.full_support {
             return TerminationReason::FullSupport;
         }
@@ -272,11 +253,6 @@ impl Termination for AdaptiveCap {
             return TerminationReason::ConfidenceReached;
         }
         TerminationReason::MaxIterations
-    }
-
-    #[inline]
-    fn allows_sampler_stop(&self) -> bool {
-        !self.fixed
     }
 }
 
@@ -407,26 +383,5 @@ mod tests {
         // Full support stops at once whatever the share: every sample is
         // all-inlier.
         assert_eq!(adaptive_max_iters(10, 10, 8, 0.999, 500, 0.25), 1);
-    }
-
-    #[test]
-    fn fixed_draws_ignores_every_early_stop() {
-        let fixed = || AdaptiveCap::new(300, 50, 4, 0.99).with_fixed_draws(true);
-        let mut full = fixed();
-        full.on_new_best(50, 3);
-        let mut confident = fixed();
-        confident.on_new_best(45, 3);
-        let stagnating = fixed().with_stagnation(5);
-        for cap in [full, confident, stagnating] {
-            assert!(!cap.done(299) && cap.done(300));
-            assert_eq!(cap.reason(300), TerminationReason::MaxIterations);
-            assert!(!cap.allows_sampler_stop());
-        }
-        assert_eq!(
-            AdaptiveCap::new(0, 50, 4, 0.99)
-                .with_fixed_draws(true)
-                .reason(0),
-            TerminationReason::InsufficientSamples
-        );
     }
 }

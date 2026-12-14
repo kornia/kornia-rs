@@ -308,6 +308,11 @@ pub struct CorrelativeParams {
     pub min_distance_penalty: f64,
     /// Floor of the rotation penalty (0.9).
     pub min_angle_penalty: f64,
+    /// Count the responses are divided by. open_karto divides by every
+    /// beam of the scan, out-of-range ones included, so a scan with many
+    /// misses scores lower; give that count here when the scan holds only
+    /// the returned beams. `None` divides by the points given.
+    pub beam_count: Option<usize>,
 }
 
 impl Default for CorrelativeParams {
@@ -322,6 +327,7 @@ impl Default for CorrelativeParams {
             angle_variance: 20f64.to_radians().powi(2),
             min_distance_penalty: 0.5,
             min_angle_penalty: 0.9,
+            beam_count: None,
         }
     }
 }
@@ -411,11 +417,12 @@ struct Searched {
 }
 
 /// One search: every angle, then every translation, around `center`
-/// `[x, y, yaw]`; returns the average of the poses tied for the best
-/// response, that response, and every candidate.
+/// `[x, y, yaw]`, with responses divided by `count`; returns the average of
+/// the poses tied for the best response, that response, and every candidate.
 fn search(
     grid: &LikelihoodGrid2d,
     scan: &[[f64; 2]],
+    count: f64,
     center: [f64; 3],
     win: &Window,
     p: &CorrelativeParams,
@@ -429,7 +436,6 @@ fn search(
         cell((center[0] - grid.origin[0]) / res - 0.5),
         cell((center[1] - grid.origin[1]) / res - 0.5),
     ];
-    let n = scan.len().max(1) as f64;
     let per_angle: Vec<Vec<(f64, [f64; 3])>> = (-m..=m)
         .into_par_iter()
         .map(|a| {
@@ -452,7 +458,7 @@ fn search(
                     let sum =
                         sums[((iy + half) / step) as usize * side + ((ix + half) / step) as usize];
                     let (dx, dy) = (ix as f64 * res, iy as f64 * res);
-                    let mut r = sum as f64 / n;
+                    let mut r = sum as f64 / count;
                     if p.penalize {
                         let dp = 1.0 - 0.2 * (dx * dx + dy * dy) / p.distance_variance;
                         let ap = 1.0 - 0.2 * (th - center[2]).powi(2) / p.angle_variance;
@@ -544,7 +550,13 @@ fn window_sums(
 }
 
 /// Unpenalised response of `scan` at grid cell `cell` and yaw `th`.
-fn response_at(grid: &LikelihoodGrid2d, scan: &[[f64; 2]], at: [i64; 2], th: f64) -> f64 {
+fn response_at(
+    grid: &LikelihoodGrid2d,
+    scan: &[[f64; 2]],
+    count: f64,
+    at: [i64; 2],
+    th: f64,
+) -> f64 {
     let res = grid.resolution;
     let (w, h) = (grid.width as i64, grid.height as i64);
     let (s, c) = th.sin_cos();
@@ -556,7 +568,7 @@ fn response_at(grid: &LikelihoodGrid2d, scan: &[[f64; 2]], at: [i64; 2], th: f64
             sum += grid.cells[(y * w + x) as usize] as u32;
         }
     }
-    sum as f64 / (scan.len().max(1) as f64 * OCCUPIED as f64)
+    sum as f64 / (count * OCCUPIED as f64)
 }
 
 /// Karto's translation covariance from the coarse search: over the cells
@@ -621,7 +633,8 @@ fn positional_covariance(coarse: &Searched, center: [f64; 3], step: f64) -> [[f6
 ///
 /// [`CorrelativeError::InvalidParams`] for a window that is negative or not
 /// finite, a step that is not finite and positive, or a penalty term out of
-/// range; [`CorrelativeError::NonFinite`] for a non-finite scan point or
+/// range, or a `beam_count` below the number of scan points;
+/// [`CorrelativeError::NonFinite`] for a non-finite scan point or
 /// guess; [`CorrelativeError::OffLattice`] if the guess is not on a cell
 /// centre (see [`LikelihoodGrid2d::snap`]).
 ///
@@ -663,6 +676,11 @@ pub fn correlative_match(
     if scan.is_empty() {
         return Err(CorrelativeError::EmptyScan);
     }
+    let count = params.beam_count.unwrap_or(scan.len());
+    if count < scan.len() {
+        return Err(CorrelativeError::InvalidParams("beam_count"));
+    }
+    let count = count as f64;
     let res = grid.resolution;
     let far = |v: f64| v.abs() / res > MAX_COORD_CELLS;
     if far(center[0] - grid.origin[0])
@@ -696,16 +714,16 @@ pub fn correlative_match(
         angle: params.angular_window,
         angle_step: params.coarse_angle_step,
     };
-    let coarse = search(grid, scan, center, &coarse_win, params);
+    let coarse = search(grid, scan, count, center, &coarse_win, params);
     let fine_win = Window {
         half: 1,
         step: 1,
         angle: 0.5 * params.coarse_angle_step,
         angle_step: params.fine_angle_step,
     };
-    let fine = search(grid, scan, coarse.pose, &fine_win, params);
+    let fine = search(grid, scan, count, coarse.pose, &fine_win, params);
     let pos = positional_covariance(&coarse, center, 2.0 * res);
-    let yaw = angular_variance(grid, scan, &fine, coarse.pose[2], &fine_win);
+    let yaw = angular_variance(grid, scan, count, &fine, coarse.pose[2], &fine_win);
     let p = fine.pose;
     Ok(CorrelativeResult {
         pose: SE3F64::new(
@@ -726,6 +744,7 @@ pub fn correlative_match(
 fn angular_variance(
     grid: &LikelihoodGrid2d,
     scan: &[[f64; 2]],
+    count: f64,
     fine: &Searched,
     center_yaw: f64,
     win: &Window,
@@ -740,7 +759,7 @@ fn angular_variance(
     let (mut acc, mut norm) = (0.0, 0.0);
     for a in -m..=m {
         let th = center_yaw + a as f64 * win.angle_step;
-        let r = response_at(grid, scan, at, th);
+        let r = response_at(grid, scan, count, at, th);
         if r >= fine.response - COVARIANCE_BAND {
             let d = (th - p[2] + PI).rem_euclid(TAU) - PI;
             norm += r;
@@ -917,6 +936,48 @@ mod tests {
             CorrelativeError::NonFinite
         );
         assert!(LikelihoodGrid2d::new(&[], 0.01, 0.03, [0.0; 2]).is_ok());
+    }
+
+    /// `beam_count` counts the misses Karto counts: a scan with `beam_count`
+    /// twice its length matches exactly like the scan padded with as many
+    /// beams that hit nothing. Fewer beams than points is an error.
+    #[test]
+    fn beam_count_scales_the_response() {
+        let map = room();
+        let truth = se2(0.41, -0.3, 0.2);
+        let guess = se2(0.38, -0.26, 0.15);
+        let grid = LikelihoodGrid2d::new(&map, 0.01, 0.03, [guess.t.x, guess.t.y]).unwrap();
+        let scan = local(&map, &truth);
+        let base = correlative_match(&grid, &scan, &guess, &CorrelativeParams::default()).unwrap();
+        let p = |n| CorrelativeParams {
+            beam_count: Some(n),
+            ..Default::default()
+        };
+        let same = correlative_match(&grid, &scan, &guess, &p(scan.len())).unwrap();
+        assert_eq!(same.response.to_bits(), base.response.to_bits());
+        assert_eq!(same.covariance, base.covariance);
+        let half = correlative_match(&grid, &scan, &guess, &p(2 * scan.len())).unwrap();
+        // Out-of-range beams: far off the grid at every candidate.
+        let padded: Vec<[f64; 2]> = scan
+            .iter()
+            .copied()
+            .chain(std::iter::repeat_n([1e4, 0.0], scan.len()))
+            .collect();
+        let misses =
+            correlative_match(&grid, &padded, &guess, &CorrelativeParams::default()).unwrap();
+        assert_eq!(half.response.to_bits(), misses.response.to_bits());
+        assert_eq!(half.covariance, misses.covariance);
+        assert_eq!(half.pose.t, misses.pose.t);
+        assert!((half.response - base.response / 2.0).abs() < 1e-12);
+        assert!((half.pose.t - base.pose.t).length() < 1e-9);
+        assert!((yaw(&half.pose) - yaw(&base.pose)).abs() < 1e-9);
+        // The band below the best is fixed, so a lower response widens the
+        // yaw spread.
+        assert!(half.covariance[2][2] >= base.covariance[2][2]);
+        assert_eq!(
+            correlative_match(&grid, &scan, &guess, &p(scan.len() - 1)).unwrap_err(),
+            CorrelativeError::InvalidParams("beam_count")
+        );
     }
 
     /// Offsets inside the window come back within a cell and a fine angle

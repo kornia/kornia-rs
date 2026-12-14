@@ -98,7 +98,7 @@ macro_rules! define_matrix_type {
             )+
         }
 
-        impl std::ops::Deref for $name {
+        impl core::ops::Deref for $name {
             type Target = $glam_type;
 
             #[inline]
@@ -107,7 +107,7 @@ macro_rules! define_matrix_type {
             }
         }
 
-        impl std::ops::DerefMut for $name {
+        impl core::ops::DerefMut for $name {
             #[inline]
             fn deref_mut(&mut self) -> &mut Self::Target {
                 &mut self.0
@@ -186,7 +186,7 @@ macro_rules! define_matrix_type {
         }
 
         // Matrix-matrix multiplication.
-        impl std::ops::Mul<$name> for $name {
+        impl core::ops::Mul<$name> for $name {
             type Output = $name;
 
             #[inline]
@@ -196,7 +196,7 @@ macro_rules! define_matrix_type {
         }
 
         // Matrix-vector multiplication.
-        impl std::ops::Mul<$vec_type> for $name {
+        impl core::ops::Mul<$vec_type> for $name {
             type Output = $vec_type;
 
             #[inline]
@@ -206,7 +206,7 @@ macro_rules! define_matrix_type {
         }
 
         // Matrix addition
-        impl std::ops::Add<$name> for $name {
+        impl core::ops::Add<$name> for $name {
             type Output = $name;
 
             #[inline]
@@ -216,7 +216,7 @@ macro_rules! define_matrix_type {
         }
 
         // Matrix subtraction
-        impl std::ops::Sub<$name> for $name {
+        impl core::ops::Sub<$name> for $name {
             type Output = $name;
 
             #[inline]
@@ -226,7 +226,7 @@ macro_rules! define_matrix_type {
         }
 
         // Scalar multiplication
-        impl std::ops::Mul<$scalar> for $name {
+        impl core::ops::Mul<$scalar> for $name {
             type Output = $name;
 
             #[inline]
@@ -236,7 +236,7 @@ macro_rules! define_matrix_type {
         }
 
         // Scalar multiplication (reverse)
-        impl std::ops::Mul<$name> for $scalar {
+        impl core::ops::Mul<$name> for $scalar {
             type Output = $name;
 
             #[inline]
@@ -246,7 +246,7 @@ macro_rules! define_matrix_type {
         }
 
         // Matrix addition assignment
-        impl std::ops::AddAssign<$name> for $name {
+        impl core::ops::AddAssign<$name> for $name {
             #[inline]
             fn add_assign(&mut self, rhs: $name) {
                 self.0 += rhs.0;
@@ -254,7 +254,7 @@ macro_rules! define_matrix_type {
         }
 
         // Matrix subtraction assignment
-        impl std::ops::SubAssign<$name> for $name {
+        impl core::ops::SubAssign<$name> for $name {
             #[inline]
             fn sub_assign(&mut self, rhs: $name) {
                 self.0 -= rhs.0;
@@ -262,7 +262,7 @@ macro_rules! define_matrix_type {
         }
 
         // Matrix multiplication assignment
-        impl std::ops::MulAssign<$name> for $name {
+        impl core::ops::MulAssign<$name> for $name {
             #[inline]
             fn mul_assign(&mut self, rhs: $name) {
                 self.0 *= rhs.0;
@@ -270,7 +270,7 @@ macro_rules! define_matrix_type {
         }
 
         // Scalar multiplication assignment
-        impl std::ops::MulAssign<$scalar> for $name {
+        impl core::ops::MulAssign<$scalar> for $name {
             #[inline]
             fn mul_assign(&mut self, rhs: $scalar) {
                 self.0 *= rhs;
@@ -478,9 +478,11 @@ define_matrix_type!(
 
 // Dynamic-sized matrices from nalgebra (for optimization and large-scale operations)
 /// Dynamic-sized matrix with f32 elements.
+#[cfg(feature = "std")]
 pub type DMatF32 = nalgebra::DMatrix<f32>;
 
 /// Dynamic-sized matrix with f64 elements.
+#[cfg(feature = "std")]
 pub type DMatF64 = nalgebra::DMatrix<f64>;
 
 // Fixed 6x6 from nalgebra: glam stops at 4x4. Six is the tangent size of SE(3) and of a

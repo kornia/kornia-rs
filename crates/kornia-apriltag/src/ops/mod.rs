@@ -30,17 +30,21 @@ pub fn has_avx2_fma() -> bool {
 }
 
 /// Classify a contiguous row: `pixel > thresh` → White, else Black.
+///
+/// # Panics
+/// Panics if the source and destination have different lengths.
 #[inline]
 pub(crate) fn classify_row(src: &[u8], dst: &mut [Pixel], thresh: u8) {
+    assert_eq!(src.len(), dst.len(), "row lengths must match");
     // AArch64: NEON is baseline.
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: aarch64 always has NEON; Pixel is #[repr(u8)].
+    // SAFETY: aarch64 has NEON, the row lengths match, and Pixel is #[repr(u8)].
     return unsafe { neon::classify_row(src, dst, thresh) };
 
     // x86_64: AVX2 when the runtime probe confirms it.
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
-        // SAFETY: AVX2 confirmed by runtime probe; Pixel is #[repr(u8)].
+        // SAFETY: AVX2 was detected, the row lengths match, and Pixel is #[repr(u8)].
         return unsafe { avx2::classify_row(src, dst, thresh) };
     }
 
@@ -49,9 +53,6 @@ pub(crate) fn classify_row(src: &[u8], dst: &mut [Pixel], thresh: u8) {
 }
 
 /// Fill per-tile min/max for every full tile (row-major).
-///
-/// # Safety
-/// `tiles_y * tile_size * img_width + tiles_x * tile_size ≤ img_data.len()`.
 #[inline]
 pub(crate) fn fill_tile_stats(
     img_data: &[u8],
@@ -87,6 +88,10 @@ pub(crate) fn fill_tile_stats(
 }
 
 /// Interior Gaussian smooth of `errors[half..len-half]` into `out`.
+///
+/// # Panics
+/// Panics if either buffer is shorter than `len`, `half` exceeds `len`,
+/// or the kernel has more than `2 * half + 1` taps.
 #[inline]
 pub(crate) fn smooth_interior(
     errors: &[f32],
@@ -95,16 +100,56 @@ pub(crate) fn smooth_interior(
     half: usize,
     len: usize,
 ) {
+    assert!(
+        errors.len() >= len && out.len() >= len,
+        "smoothing buffers are too short"
+    );
+    assert!(half <= len, "kernel radius exceeds the signal length");
+    // Equivalent to kernel.len() <= 2 * half + 1 without overflow.
+    assert!(
+        kernel.len() / 2 <= half,
+        "kernel has too many taps for its radius"
+    );
+
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON mandatory on ARMv8-A.
+    // SAFETY: aarch64 has NEON and the assertions check the kernel's bounds.
     return unsafe { neon::smooth_interior(errors, kernel, out, half, len) };
 
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() {
-        // SAFETY: AVX2+FMA confirmed by the (cached) runtime probe.
+        // SAFETY: AVX2 + FMA were detected and the assertions check the kernel's bounds.
         return unsafe { avx2::smooth_interior(errors, kernel, out, half, len) };
     }
 
     #[cfg(not(target_arch = "aarch64"))]
     scalar::smooth_interior(errors, kernel, out, half, len);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "row lengths must match")]
+    fn classify_rejects_mismatched_row_lengths() {
+        classify_row(&[], &mut [Pixel::Black], 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "smoothing buffers are too short")]
+    fn smoothing_rejects_short_buffers() {
+        smooth_interior(&[0.0; 2], &[1.0], &mut [0.0], 1, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "kernel radius exceeds the signal length")]
+    fn smoothing_rejects_excessive_radius() {
+        smooth_interior(&[], &[], &mut [], 1, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "kernel has too many taps for its radius")]
+    fn smoothing_rejects_excessive_taps() {
+        smooth_interior(&[], &[1.0, 1.0], &mut [], 0, 0);
+    }
 }

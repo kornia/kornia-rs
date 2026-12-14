@@ -187,10 +187,13 @@ pub struct RansacParams {
     /// and strictly in `(0, 1)`. Default `0.999999` ([`Self::DEFAULT`]);
     /// [`Self::DEFAULT_HOMOGRAPHY`] keeps `0.9999`.
     pub confidence: f64,
-    /// If true (default), run LO-RANSAC: each minimal model that beats all
-    /// earlier minimal models and has more inliers than any model optimized
-    /// before is locally optimized, from draw
-    /// `min(50, max_iterations)` on, with the preset's local optimization
+    /// If true (default), use the refinement schedule selected by `auto_refit`.
+    /// In the default full schedule, each minimal model that beats all
+    /// earlier minimal models is locally optimized, from draw
+    /// `min(25, max_iterations)` on for fundamental and essential; for
+    /// homography only one with more inliers than any model optimized before,
+    /// from draw `min(50, max_iterations)` on. Each preset has its own local
+    /// optimization
     /// (inner-RANSAC least squares for fundamental, inner-RANSAC linear fits
     /// refined by Levenberg–Marquardt in `(R, t)` for essential, annealed DLT
     /// refits for homography); fundamental estimation then runs DEGENSAC. A
@@ -206,6 +209,24 @@ pub struct RansacParams {
     /// inliers; the final polish runs after sampling and does not change when
     /// it stops. `false` returns the best minimal-sample model.
     pub refit: bool,
+    /// With [`Self::refit`], choose refinement once from the requested draw
+    /// cap. Defaults to false (the full schedule described above). Adaptive
+    /// stopping does not change the choice. Crossing a cutoff can increase
+    /// latency abruptly and change the returned model.
+    ///
+    /// Python exposes this option on the standalone estimation functions.
+    /// Its higher-level `TwoViewEstimator` keeps the default schedule.
+    ///
+    /// At small caps, fit twice on at most 128 matches, first broadly and
+    /// then tightly, without in-loop LO or DEGENSAC. At intermediate caps,
+    /// optimize the winning seed once after sampling. Larger caps use full LO.
+    ///
+    /// | Model | Two fits through | Final-only LO through |
+    /// |---|---:|---:|
+    /// | Essential | 5 | 20 (one inner repetition and capped polish) |
+    /// | Fundamental | 50 | 150 (all repetitions, no DEGENSAC) |
+    /// | Homography | 100 | 1000 (annealed DLT capped at 128) |
+    pub auto_refit: bool,
 }
 
 impl RansacParams {
@@ -234,6 +255,7 @@ impl RansacParams {
         random_seed: Some(0),
         confidence: 0.999999,
         refit: true,
+        auto_refit: false,
     };
 
     /// Defaults for [`ransac_homography`]: a 16 px threshold with 2000
@@ -929,10 +951,11 @@ impl TwoViewEstimator {
     ///    selection vote). A 200-iter no-improvement break shortcuts the
     ///    wasted work; confidence dropped to 0.99 since H is a model-
     ///    selection oracle, not a final-product matrix.
-    /// 4. **LO-RANSAC** in both arms (Lebeda et al. 2012): from draw
-    ///    `min(50, max_iterations)` on, each new best minimal model that gains
-    ///    support is locally optimized (inner-RANSAC least squares for F,
-    ///    annealed DLT refits for H). **DEGENSAC** (Chum 2004) recovers from
+    /// 4. **LO-RANSAC** in both arms (Lebeda et al. 2012): each new best
+    ///    minimal model is locally optimized, for F from draw
+    ///    `min(25, max_iterations)` on by inner-RANSAC least squares, for H
+    ///    from draw `min(50, max_iterations)` on, when it gains support, by
+    ///    annealed DLT refits. On the full F schedule, **DEGENSAC** (Chum 2004) recovers from
     ///    dominant-plane degeneracy via F = [e′]ₓ H when ≥75% of F's inliers
     ///    are explained by a single plane.
     /// 5. **Two-stage cheirality vote**. `count_cheirality_fast` runs a

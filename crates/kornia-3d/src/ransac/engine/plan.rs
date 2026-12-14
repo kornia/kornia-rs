@@ -8,9 +8,7 @@
 use super::bansac::{ranked_prior, BansacDraw};
 use super::prosac::ProsacDraw;
 use super::MinimalSampler;
-use crate::ransac::sampling::{
-    average_ranks, rank_order, BansacParams, BansacPrior, Guidance, GuidanceError, Sampling,
-};
+use crate::ransac::sampling::{BansacParams, BansacPrior, Guidance, GuidanceError, Sampling};
 use rand::{Rng, RngExt};
 
 /// Draws uniformly with probability `lambda`, from the guided sampler
@@ -47,6 +45,11 @@ impl<R: Rng, G: MinimalSampler<R>, U: MinimalSampler<R>> MinimalSampler<R> for M
         } else {
             self.guided.sample(rng, population, out);
         }
+    }
+
+    #[inline]
+    fn without_minimal_support(&mut self, sample_size: usize) {
+        self.guided.without_minimal_support(sample_size);
     }
 
     #[inline]
@@ -128,13 +131,11 @@ impl SamplerPlan {
                 let Some(scores) = guidance.scores else {
                     return Err(GuidanceError::MissingScores { sampler: "PROSAC" });
                 };
-                let mut order = rank_order(&scores.oriented());
+                let mut order = scores.rank_order(valid);
                 if let Some(valid) = valid {
-                    let mut sampleable = vec![false; n];
-                    for &index in valid {
-                        sampleable[index] = true;
+                    for index in &mut order {
+                        *index = valid[*index];
                     }
-                    order.retain(|&index| sampleable[index]);
                 }
                 (
                     PlanKind::Prosac {
@@ -154,12 +155,7 @@ impl SamplerPlan {
                                 sampler: "BANSAC (ranked prior)",
                             });
                         };
-                        let oriented = scores.oriented();
-                        let ranked = match valid {
-                            Some(valid) => valid.iter().map(|&index| oriented[index]).collect(),
-                            None => oriented,
-                        };
-                        ranked_prior(&average_ranks(&ranked))
+                        ranked_prior(&scores.average_ranks(valid))
                     }
                 };
                 (

@@ -120,7 +120,11 @@ def test_solve_pnp_ransac_rejects_all_nan_inputs_without_hanging():
     world_nan = np.full((6, 3), np.nan, dtype=np.float64)
     img_ok = np.zeros((6, 2), dtype=np.float64)
     k_mat = np.eye(3, dtype=np.float64)
-    for method in (K.k3d.PnPSolverMethod.EPnP, K.k3d.PnPSolverMethod.AP3P):
+    for method in (
+        K.k3d.PnPSolverMethod.EPnP,
+        K.k3d.PnPSolverMethod.AP3P,
+        K.k3d.PnPSolverMethod.P3P,
+    ):
         with pytest.raises(ValueError):
             K.k3d.solve_pnp_ransac(
                 world_nan, img_ok, k_mat, method=method, max_iterations=1, refit=False

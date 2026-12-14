@@ -30,8 +30,9 @@ use kornia_3d::pointcloud::filter::{
 use kornia_3d::pointcloud::PointCloud;
 use kornia_3d::registration::{align_to_map, MapIcpParams};
 use kornia_3d::voxel::{
-    first_per_voxel, remove_sparse_voxels, voxel_downsample, DownsampleMode, VoxelConnectivity,
-    VoxelDownsampler, VoxelLayout, VoxelPointMap, VoxelView,
+    first_per_voxel, first_per_voxel_into, remove_sparse_voxels, voxel_downsample, DownsampleMode,
+    FirstPerVoxelWorkspace, VoxelConnectivity, VoxelDownsampler, VoxelLayout, VoxelPointMap,
+    VoxelView,
 };
 use kornia_algebra::{Vec3F64, SE3F64};
 use std::hint::black_box;
@@ -322,6 +323,14 @@ fn bench_point_map(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("first_per_voxel", &id), |b| {
             b.iter(|| first_per_voxel(black_box(&pts), black_box(VOXEL_M)).unwrap())
         });
+        let (mut ws, mut out) = (FirstPerVoxelWorkspace::default(), Vec::new());
+        group.bench_function(BenchmarkId::new("first_per_voxel_into", &id), |b| {
+            b.iter(|| {
+                first_per_voxel_into(black_box(&pts), black_box(VOXEL_M), &mut ws, &mut out)
+                    .unwrap();
+                out.len()
+            })
+        });
         // Ten Gauss-Newton steps of a 10 % subsample, 2 cm / 0.5° off.
         let scan: Vec<[f64; 3]> = pts.iter().step_by(10).copied().collect();
         let start = SE3F64::exp(
@@ -343,6 +352,28 @@ fn bench_point_map(c: &mut Criterion) {
                     VOXEL_M,
                     &params,
                 )
+            })
+        });
+        // The same from a pool worker, as an odometry loop runs it (the team
+        // path needs two threads or more).
+        #[cfg(feature = "rayon")]
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads().max(2))
+            .build()
+            .unwrap();
+        #[cfg(feature = "rayon")]
+        group.bench_function(BenchmarkId::new("align_to_map_10it_in_pool", &id), |b| {
+            b.iter(|| {
+                pool.install(|| {
+                    align_to_map(
+                        black_box(&scan),
+                        &map,
+                        black_box(&start),
+                        3.0 * VOXEL_M,
+                        VOXEL_M,
+                        &params,
+                    )
+                })
             })
         });
         // 2D-sized scans: one and two chunks run on the calling thread.

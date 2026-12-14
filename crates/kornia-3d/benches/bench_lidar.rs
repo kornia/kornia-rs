@@ -59,6 +59,29 @@ fn bench_lidar(c: &mut Criterion) {
     group.bench_function("deskew_generic_constant_velocity_120k", |b| {
         b.iter(|| scan.deskew(0.1, constant_velocity(delta, 0.0, 0.1)))
     });
+    // The odometry's half-voxel downsample (KISS-ICP default 1 m voxel).
+    group.bench_function("deskew_then_first_per_voxel_120k", |b| {
+        b.iter(|| {
+            let f = black_box(&scan).deskew_constant_velocity(
+                black_box(delta),
+                0.1,
+                0.1,
+                0.0..=f64::INFINITY,
+            );
+            kornia_3d::voxel::first_per_voxel(f.points(), black_box(0.5))
+        })
+    });
+    group.bench_function("deskew_first_per_voxel_120k", |b| {
+        b.iter(|| {
+            black_box(&scan).deskew_first_per_voxel(
+                black_box(delta),
+                0.1,
+                0.1,
+                0.0..=f64::INFINITY,
+                black_box(0.5),
+            )
+        })
+    });
     group.bench_function("transformed_120k", |b| b.iter(|| scan.transformed(delta)));
     group.finish();
 }

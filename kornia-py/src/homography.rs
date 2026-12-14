@@ -96,6 +96,10 @@ const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
 ///         to draw a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier minimal sample, finite
 ///         and strictly in `(0, 1)` (RANSAC only; default 0.9999).
+///     auto_refit: With refit enabled, select refinement by max_iterations
+///         (default False). H uses two capped DLT fits through 100 draws, then one final
+///         annealed pass through 1000. Larger budgets keep full refinement. Latency can
+///         jump at cutoffs.
 ///     refit: LO-RANSAC: refine every new best minimal model that has more
 ///         inliers than any model refined before with DLT refits
 ///         on its inliers at annealed thresholds; a refit replaces the model
@@ -109,7 +113,7 @@ const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
 ///         that rank (default `None`).
 ///     higher_is_better: orientation of `scores`, required with them: `False`
 ///         for an SNN ratio, `True` for a matcher confidence.
-///     return_stats: also return a `RansacStats` (draft diagnostics; default
+///     return_stats: also return a `RansacStats` (default
 ///         `False`).
 ///
 /// Returns:
@@ -126,7 +130,7 @@ const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
 ///         `ransac_threshold`, unknown `method`, or RANSAC failure.
 #[pyfunction(name = "find_homography")]
 #[pyo3(
-    text_signature = "(pts1, pts2, method=0, ransac_threshold=None, max_iterations=2000, min_inliers=4, seed=0, *, confidence=0.9999, refit=True, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
+    text_signature = "(pts1, pts2, method=0, ransac_threshold=None, max_iterations=2000, min_inliers=4, seed=0, *, confidence=0.9999, refit=True, auto_refit=False, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -139,6 +143,7 @@ const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
     *,
     confidence=RansacParams::DEFAULT_HOMOGRAPHY.confidence,
     refit=RansacParams::DEFAULT_HOMOGRAPHY.refit,
+    auto_refit=RansacParams::DEFAULT_HOMOGRAPHY.auto_refit,
     sampling=None,
     scores=None,
     higher_is_better=None,
@@ -156,6 +161,7 @@ pub fn find_homography_py(
     seed: Option<u64>,
     confidence: f64,
     refit: bool,
+    auto_refit: bool,
     sampling: Option<PyRef<'_, PySampling>>,
     scores: Option<PyReadonlyArray1<'_, f64>>,
     higher_is_better: Option<bool>,
@@ -163,7 +169,7 @@ pub fn find_homography_py(
 ) -> PyResult<Py<PyAny>> {
     let (x1, x2) = unpack_point_pair(&pts1, &pts2)?;
     let n = x1.len();
-    let guided = owned_guidance(sampling.as_deref(), scores, higher_is_better)?;
+    let guided = owned_guidance(x1.len(), sampling.as_deref(), scores, higher_is_better)?;
 
     let (h, inliers, stats) = match method {
         0 => {
@@ -187,6 +193,7 @@ pub fn find_homography_py(
                 random_seed: seed,
                 confidence,
                 refit,
+                auto_refit,
             };
             if guided.is_none() && !return_stats {
                 let res = py
@@ -237,8 +244,12 @@ pub fn find_homography_py(
 ///     confidence: target probability of an all-inlier minimal sample, finite
 ///         and strictly in `(0, 1)` (RANSAC only; default 0.999999, Rust
 ///         `RansacParams::DEFAULT`).
-///     refit: LO-RANSAC: refine every new best minimal model that has more
-///         inliers than any model refined before with least
+///     auto_refit: With refit enabled, select refinement by max_iterations
+///         (default False). F uses two capped eight-point fits through 50 draws,
+///         then final-only LO through 150. Both skip DEGENSAC. Larger budgets
+///         keep full refinement. Latency can jump at cutoffs.
+///     refit: In the default full schedule, from draw `min(25, max_iterations)` on, refine
+///         every new best minimal model with least
 ///         squares on random samples of its inliers followed by annealed
 ///         eight-point refits, then run DEGENSAC dominant-plane recovery once,
 ///         then polish the winner by Cauchy Levenberg–Marquardt on the Sampson
@@ -251,7 +262,7 @@ pub fn find_homography_py(
 ///         that rank (default `None`).
 ///     higher_is_better: orientation of `scores`, required with them: `False`
 ///         for an SNN ratio, `True` for a matcher confidence.
-///     return_stats: also return a `RansacStats` (draft diagnostics; default
+///     return_stats: also return a `RansacStats` (default
 ///         `False`).
 ///
 /// Returns:
@@ -274,7 +285,7 @@ pub fn find_homography_py(
 ///     ```
 #[pyfunction(name = "find_fundamental")]
 #[pyo3(
-    text_signature = "(pts1, pts2, method=8, ransac_threshold=0.5, max_iterations=1000, min_inliers=8, seed=0, *, solver='7point', confidence=0.999999, refit=True, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
+    text_signature = "(pts1, pts2, method=8, ransac_threshold=0.5, max_iterations=1000, min_inliers=8, seed=0, *, solver='7point', confidence=0.999999, refit=True, auto_refit=False, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -288,6 +299,7 @@ pub fn find_homography_py(
     solver="7point",
     confidence=RansacParams::DEFAULT.confidence,
     refit=RansacParams::DEFAULT.refit,
+    auto_refit=RansacParams::DEFAULT.auto_refit,
     sampling=None,
     scores=None,
     higher_is_better=None,
@@ -306,6 +318,7 @@ pub fn find_fundamental_py(
     solver: &str,
     confidence: f64,
     refit: bool,
+    auto_refit: bool,
     sampling: Option<PyRef<'_, PySampling>>,
     scores: Option<PyReadonlyArray1<'_, f64>>,
     higher_is_better: Option<bool>,
@@ -320,7 +333,7 @@ pub fn find_fundamental_py(
     };
     let (x1, x2) = unpack_point_pair(&pts1, &pts2)?;
     let n = x1.len();
-    let guided = owned_guidance(sampling.as_deref(), scores, higher_is_better)?;
+    let guided = owned_guidance(x1.len(), sampling.as_deref(), scores, higher_is_better)?;
 
     let (f, inliers, stats) = match method {
         0 => {
@@ -339,6 +352,7 @@ pub fn find_fundamental_py(
                 random_seed: seed,
                 confidence,
                 refit,
+                auto_refit,
             };
             if guided.is_none() && !return_stats {
                 let res = py
@@ -400,8 +414,12 @@ pub fn find_fundamental_py(
 ///     confidence: target probability of an all-inlier 5-point sample, finite
 ///         and strictly in `(0, 1)` (default 0.999999, Rust
 ///         `RansacParams::DEFAULT`).
-///     refit: LO-RANSAC: refine every new best minimal model that has more
-///         inliers than any model refined before by inner RANSAC: linear
+///     auto_refit: With refit enabled, select refinement by max_iterations
+///         (default False). E uses two capped fits through 5 draws, then one inner
+///         repetition and capped polish through 20. Larger budgets keep full refinement.
+///         Latency can jump at cutoffs.
+///     refit: LO-RANSAC: from draw `min(25, max_iterations)` on, refine
+///         every new best minimal model by inner RANSAC: linear
 ///         eight-point fits on samples of its inliers, each projected to the
 ///         essential manifold and refined by Levenberg–Marquardt in `(R, t)`;
 ///         a refined model replaces it only if it scores strictly better. Then
@@ -414,7 +432,7 @@ pub fn find_fundamental_py(
 ///         that rank (default `None`).
 ///     higher_is_better: orientation of `scores`, required with them: `False`
 ///         for an SNN ratio, `True` for a matcher confidence.
-///     return_stats: also return a `RansacStats` (draft diagnostics; default
+///     return_stats: also return a `RansacStats` (default
 ///         `False`).
 ///
 /// Returns:
@@ -429,7 +447,7 @@ pub fn find_fundamental_py(
 ///         or `ransac_threshold`, insufficient points, or RANSAC failure.
 #[pyfunction(name = "find_essential")]
 #[pyo3(
-    text_signature = "(pts1, pts2, k1, k2=None, *, ransac_threshold=0.75, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
+    text_signature = "(pts1, pts2, k1, k2=None, *, ransac_threshold=0.75, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True, auto_refit=False, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -443,6 +461,7 @@ pub fn find_fundamental_py(
     seed=RansacParams::DEFAULT_ESSENTIAL.random_seed,
     confidence=RansacParams::DEFAULT_ESSENTIAL.confidence,
     refit=RansacParams::DEFAULT_ESSENTIAL.refit,
+    auto_refit=RansacParams::DEFAULT_ESSENTIAL.auto_refit,
     sampling=None,
     scores=None,
     higher_is_better=None,
@@ -461,6 +480,7 @@ pub fn find_essential_py(
     seed: Option<u64>,
     confidence: f64,
     refit: bool,
+    auto_refit: bool,
     sampling: Option<PyRef<'_, PySampling>>,
     scores: Option<PyReadonlyArray1<'_, f64>>,
     higher_is_better: Option<bool>,
@@ -480,8 +500,9 @@ pub fn find_essential_py(
         random_seed: seed,
         confidence,
         refit,
+        auto_refit,
     };
-    let guided = owned_guidance(sampling.as_deref(), scores, higher_is_better)?;
+    let guided = owned_guidance(x1.len(), sampling.as_deref(), scores, higher_is_better)?;
     if guided.is_none() && !return_stats {
         let res = py
             .detach(|| ransac_essential_5pt_fn(&x1, &x2, &k1_mat, &k2_mat, &params))
@@ -519,6 +540,9 @@ pub fn find_essential_py(
 ///     confidence: target probability of an all-inlier 5-point sample, finite
 ///         and strictly in `(0, 1)` (default 0.999999, Rust
 ///         `RansacParams::DEFAULT_NORMALIZED`).
+///     auto_refit: With refit enabled, select refinement by max_iterations
+///         (default False). Uses the same draw cutoffs as find_essential. Larger budgets
+///         keep full refinement. Latency can jump at cutoffs.
 ///     refit: LO-RANSAC, as in `find_essential` (default `True`).
 ///     sampling: `Sampling` that draws the minimal samples (default `None`:
 ///         uniform). PROSAC needs `scores`.
@@ -526,7 +550,7 @@ pub fn find_essential_py(
 ///         that rank (default `None`).
 ///     higher_is_better: orientation of `scores`, required with them: `False`
 ///         for an SNN ratio, `True` for a matcher confidence.
-///     return_stats: also return a `RansacStats` (draft diagnostics; default
+///     return_stats: also return a `RansacStats` (default
 ///         `False`).
 ///
 /// Returns:
@@ -541,7 +565,7 @@ pub fn find_essential_py(
 ///         or `ransac_threshold`, insufficient points, or RANSAC failure.
 #[pyfunction(name = "find_essential_normalized")]
 #[pyo3(
-    text_signature = "(pts1, pts2, *, ransac_threshold=0.00075, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
+    text_signature = "(pts1, pts2, *, ransac_threshold=0.00075, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True, auto_refit=False, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -553,6 +577,7 @@ pub fn find_essential_py(
     seed=RansacParams::DEFAULT_NORMALIZED.random_seed,
     confidence=RansacParams::DEFAULT_NORMALIZED.confidence,
     refit=RansacParams::DEFAULT_NORMALIZED.refit,
+    auto_refit=RansacParams::DEFAULT_NORMALIZED.auto_refit,
     sampling=None,
     scores=None,
     higher_is_better=None,
@@ -569,6 +594,7 @@ pub fn find_essential_normalized_py(
     seed: Option<u64>,
     confidence: f64,
     refit: bool,
+    auto_refit: bool,
     sampling: Option<PyRef<'_, PySampling>>,
     scores: Option<PyReadonlyArray1<'_, f64>>,
     higher_is_better: Option<bool>,
@@ -583,8 +609,9 @@ pub fn find_essential_normalized_py(
         random_seed: seed,
         confidence,
         refit,
+        auto_refit,
     };
-    let guided = owned_guidance(sampling.as_deref(), scores, higher_is_better)?;
+    let guided = owned_guidance(x1.len(), sampling.as_deref(), scores, higher_is_better)?;
     if guided.is_none() && !return_stats {
         let res = py
             .detach(|| ransac_essential_5pt_normalized_fn(&x1, &x2, &params))

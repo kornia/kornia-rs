@@ -5,8 +5,7 @@
 //! another [`Sampling`] and carries the per-correspondence [`Scores`] it
 //! needs:
 //!
-//! - [`Sampling::Prosac`]: PROSAC (Chum and Matas, CVPR 2005), as PoseLib
-//!   implements it: progressive sampling from a quality ranking.
+//! - [`Sampling::Prosac`]: PROSAC (Chum and Matas, CVPR 2005), progressive sampling from a quality ranking.
 //! - [`Sampling::Bansac`]: BANSAC (Piedade and Miraldo, ICCV 2023): sampling
 //!   weighted by per-correspondence inlier probabilities that a dynamic
 //!   Bayesian network updates after every draw.
@@ -67,10 +66,11 @@ impl Sampling {
 /// Parameters of [`Sampling::Prosac`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProsacParams {
-    /// T_N, PoseLib's `max_prosac_iterations`. Draw counting starts at 1 and
-    /// sampling turns uniform over all observations once the count reaches
-    /// T_N, so there are T_N − 1 progressive draws (T_N = 1 is uniform from
-    /// the start), as in PoseLib. At least 1. Default 100 000.
+    /// Growth horizon T_N, at least 1. Sampling becomes uniform after at
+    /// most T_N − 1 progressive draws (immediately for 1). Default 100 000.
+    /// Until a model has at least as many inliers as a minimal sample,
+    /// each progressive draw admits one more match. If this exhausts the
+    /// ranking, sampling becomes uniform to avoid forcing the last match.
     pub max_prosac_draws: usize,
     /// λ: probability, in `[0, 1]`, that a draw is uniform over all
     /// observations instead of progressive. With λ > 0 the adaptive cap
@@ -80,7 +80,7 @@ pub struct ProsacParams {
 }
 
 impl ProsacParams {
-    /// T_N = 100 000 (PoseLib's default) and no uniform share.
+    /// T_N = 100 000 and no uniform share.
     pub const DEFAULT: Self = Self {
         max_prosac_draws: 100_000,
         uniform_fraction: 0.0,
@@ -210,12 +210,42 @@ impl Scores<'_> {
         }
     }
 
-    /// A copy in which lower is better.
-    pub(crate) fn oriented(&self) -> Vec<f64> {
-        match self {
-            Self::LowerIsBetter(values) => values.to_vec(),
-            Self::HigherIsBetter(values) => values.iter().map(|v| -v).collect(),
+    /// Rank positions in the sampleable subset. Stable sorting preserves
+    /// input order for ties, including signed zeros. Scores are finite
+    /// after guidance validation.
+    pub(crate) fn rank_order(&self, valid: Option<&[usize]>) -> Vec<usize> {
+        let values = self.values();
+        let mut order: Vec<_> = (0..valid.map_or(values.len(), <[usize]>::len)).collect();
+        let score = |i: usize| values[valid.map_or(i, |indices| indices[i])];
+        order.sort_by(|&i, &j| {
+            let cmp = score(i).partial_cmp(&score(j)).unwrap_or(Ordering::Equal);
+            match self {
+                Self::LowerIsBetter(_) => cmp,
+                Self::HigherIsBetter(_) => cmp.reverse(),
+            }
+        });
+        order
+    }
+
+    /// Zero-based ranks in sampleable order, averaging ties.
+    pub(crate) fn average_ranks(&self, valid: Option<&[usize]>) -> Vec<f64> {
+        let order = self.rank_order(valid);
+        let mut ranks = vec![0.0; order.len()];
+        let score = |i: usize| self.values()[valid.map_or(i, |indices| indices[i])];
+        let mut start = 0;
+        while start < order.len() {
+            let value = score(order[start]);
+            let mut end = start + 1;
+            while end < order.len() && score(order[end]) == value {
+                end += 1;
+            }
+            let mean = (start + end - 1) as f64 / 2.0;
+            for &index in &order[start..end] {
+                ranks[index] = mean;
+            }
+            start = end;
         }
+        ranks
     }
 }
 
@@ -324,40 +354,6 @@ fn validate_uniform_fraction(lambda: f64) -> Result<(), GuidanceError> {
     }
 }
 
-/// Indices of `lower_is_better`, best first. Ties keep index order; values
-/// compare with `partial_cmp`, so −0.0 and 0.0 tie. The values must be
-/// finite ([`Guidance::validate`]).
-pub(crate) fn rank_order(lower_is_better: &[f64]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..lower_is_better.len()).collect();
-    order.sort_by(|&a, &b| {
-        lower_is_better[a]
-            .partial_cmp(&lower_is_better[b])
-            .unwrap_or(Ordering::Equal)
-    });
-    order
-}
-
-/// The rank of every observation of `lower_is_better` (0 = best), with tied
-/// values sharing the mean rank of their group.
-pub(crate) fn average_ranks(lower_is_better: &[f64]) -> Vec<f64> {
-    let order = rank_order(lower_is_better);
-    let mut ranks = vec![0.0; order.len()];
-    let mut start = 0;
-    while start < order.len() {
-        let value = lower_is_better[order[start]];
-        let mut end = start + 1;
-        while end < order.len() && lower_is_better[order[end]] == value {
-            end += 1;
-        }
-        let mean = (start + end - 1) as f64 / 2.0;
-        for &index in &order[start..end] {
-            ranks[index] = mean;
-        }
-        start = end;
-    }
-    ranks
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,10 +454,16 @@ mod tests {
 
     #[test]
     fn ranking_is_stable_best_first_and_oriented() {
+        let rank_order = |values: &[f64]| Scores::LowerIsBetter(values).rank_order(None);
+        let average_ranks = |values: &[f64]| Scores::LowerIsBetter(values).average_ranks(None);
         assert_eq!(rank_order(&[0.3, 0.1, 0.3, -0.0, 0.0]), vec![3, 4, 1, 0, 2]);
         assert_eq!(
-            Scores::HigherIsBetter(&[1.0, 3.0, 2.0]).oriented(),
-            vec![-1.0, -3.0, -2.0]
+            Scores::HigherIsBetter(&[1.0, 3.0, 2.0]).rank_order(None),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            Scores::HigherIsBetter(&[1.0, 3.0, 2.0, 1.0]).average_ranks(Some(&[0, 2, 3])),
+            vec![1.5, 0.0, 1.5]
         );
         assert_eq!(rank_order(&[5.0; 4]), vec![0, 1, 2, 3]);
         assert_eq!(

@@ -1,21 +1,13 @@
 //! PROSAC sampling (Chum and Matas, "Matching with PROSAC — Progressive
-//! Sample Consensus", CVPR 2005), with PoseLib's schedule.
+//! Sample Consensus", CVPR 2005).
 //!
-//! Behavioural reference: PoseLib, `PoseLib/robust/sampling.cc`
-//! (`RandomSampler::initialize_prosac` and `RandomSampler::generate_sample`)
-//! at commit `db542cc`, <https://github.com/PoseLib/PoseLib>, BSD-3-Clause,
-//! Copyright (c) 2021 Viktor Larsson. This module implements the same
-//! schedule independently. Intentional departures:
-//! - draws come from the run's RNG through Floyd's algorithm
-//!   ([`sample_distinct_indices`]) rather than PoseLib's splitmix64
-//!   rejection draws, so the samples are not PoseLib's bit for bit;
-//! - the sampler draws rank positions and maps them through a best-first
-//!   order, so the correspondences, and every mask, keep the caller's order.
+//! Map sampled ranks back to observation indices so masks keep input order.
 //!
 //! Draw `t` (counting from 1) takes the newest point of the current prefix
 //! `U_n` of the ranking plus `m − 1` points drawn uniformly from the `n − 1`
 //! before it. The prefix grows by at most one point per draw, once `t`
-//! exceeds `T'_n` (the paper's eqs. 3 and 4). After `T_N − 1` such draws,
+//! exceeds `T'_n` (the paper's eqs. 3 and 4) or no model has minimal
+//! support yet. After at most `T_N − 1` such draws,
 //! sampling is uniform over all observations. There is no prefix-based
 //! termination: the preset's adaptive cap stops the run.
 
@@ -92,6 +84,19 @@ impl ProsacDraw {
 }
 
 impl<R: Rng> MinimalSampler<R> for ProsacDraw {
+    fn without_minimal_support(&mut self, sample_size: usize) {
+        // A degenerate prefix (e.g. collinear points) can consume the whole
+        // budget. Admit one more rank per progressive draw until a fit has
+        // minimal support. Uniform draws in a mixture leave t unchanged.
+        let prefix = sample_size.saturating_add(self.t - 1);
+        if prefix > self.order.len() {
+            // Every rank has had a turn. Stop forcing the last observation.
+            self.max_draws = self.t;
+        } else {
+            self.n = prefix;
+        }
+    }
+
     fn sample(&mut self, rng: &mut R, _population: usize, out: &mut [usize]) {
         let total = self.order.len();
         let m = out.len();
@@ -147,6 +152,27 @@ mod tests {
             distinct.sort();
             distinct.dedup();
             assert_eq!(distinct.len(), 4);
+        }
+    }
+
+    #[test]
+    fn unsupported_prefix_expands_then_releases_the_last_rank() {
+        let mut sampler = ProsacDraw::new((0..8).collect(), 3, 100_000);
+        let mut rng = StdRng::seed_from_u64(4);
+        let mut out = [0; 3];
+        for newest in 2..8 {
+            MinimalSampler::<StdRng>::without_minimal_support(&mut sampler, 3);
+            sampler.sample(&mut rng, 8, &mut out);
+            assert_eq!(out[2], newest);
+        }
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut reference = StdRng::seed_from_u64(5);
+        for _ in 0..10 {
+            MinimalSampler::<StdRng>::without_minimal_support(&mut sampler, 3);
+            sampler.sample(&mut rng, 8, &mut out);
+            let mut expected = [0; 3];
+            sample_distinct_indices(&mut reference, 8, &mut expected);
+            assert_eq!(out, expected);
         }
     }
 

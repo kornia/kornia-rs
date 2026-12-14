@@ -21,19 +21,64 @@ use crate::pose::normalize::{
     hartley_of, hartley_transform, has_near_collinear_triplet, signed_triangle_areas,
 };
 use crate::ransac::engine::lo::{
-    lo_start, AnnealedLsq, FinalPolish, InnerRansac, LeastSquaresFit, LeastSquaresPolish, LocalFit,
-    Loss, ResidualScale, RobustPolish, RobustRefine,
+    early_lo_start, lo_start, AnnealedLsq, FinalPolish, InnerRansac, LeastSquaresFit,
+    LeastSquaresPolish, LocalFit, Loss, ResidualScale, RobustPolish, RobustRefine,
 };
 use crate::ransac::engine::plan::{RunWith, SamplerPlan};
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, CountThenResidual, Incumbent, LoOnNewBest, MinimalSampler,
-    NoSchedule, NoVerifier, Objective, Problem, Schedule, Score, Scorer, StageContext, Termination,
+    NoSchedule, Objective, Problem, Schedule, Score, Scorer, StageContext, Termination,
     UniformDraw, Workspace,
 };
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Coeffs, Soa};
 use crate::ransac::{is_valid_confidence, Guidance};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::Rng;
+
+// The #1463 sweeps favor spending more on the winning seed before
+// paying for repeated in-loop LO. Keep the choice fixed on early stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefitSchedule {
+    Short,
+    FinalOnly,
+    Full,
+}
+
+impl RefitSchedule {
+    /// On St Peter’s Square (#1463), one inner repetition helped at 10 draws, but full refinement was competitive by 25.
+    const ESSENTIAL: (usize, usize) = (5, 20);
+    /// On St Peter’s Square (#1463), keeping all five repetitions on the winner saved time at 50–150 draws.
+    const FUNDAMENTAL: (usize, usize) = (50, 150);
+    /// On HPatches and Yorkminster (#1463), a single annealed pass remained useful through 1000 draws.
+    const HOMOGRAPHY: (usize, usize) = (100, 1000);
+
+    fn select(params: &RansacParams, (short, final_only): (usize, usize)) -> Self {
+        match params.max_iterations {
+            _ if !params.auto_refit => Self::Full,
+            n if n <= short => Self::Short,
+            n if n <= final_only => Self::FinalOnly,
+            _ => Self::Full,
+        }
+    }
+
+    fn start(self, usual: usize) -> usize {
+        // LoOnNewBest flushes the pending winner when sampling ends.
+        if self == Self::FinalOnly {
+            usize::MAX
+        } else {
+            usual
+        }
+    }
+}
+
+/// Match the 128-point local fit budget in the #1463 short-fit sweeps.
+const SHORT_FIT_CAP: usize = 128;
+
+/// Broad then inlier-only eight-point fits used for E and F in #1463.
+const EPIPOLAR_RADII: (f64, f64) = (2.0, 1.0);
+/// The #1463 H sweep widened the first fit and retained the full preset's
+/// half-threshold core for the second (8 px at the default threshold).
+const HOMOGRAPHY_RADII: (f64, f64) = (1.5, 0.5);
 
 /// Draws without a new best after which the model-selection homography arm in
 /// [`super::TwoViewEstimator`] stops. Standalone [`ransac_homography`] does
@@ -202,7 +247,6 @@ where
     let n = problem.num_observations();
     let mut parts = Components {
         sampler,
-        verifier: NoVerifier,
         scorer,
         schedule,
         // Stopping on a model below `min_support` would only fail the run.
@@ -289,11 +333,12 @@ fn score_sampson_pruned(
 /// - **Minimum support:** the returned model must have `min_inliers`
 ///   inliers, otherwise the call fails. A best model with fewer does not
 ///   tighten the adaptive cap.
-/// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
-///   beats all earlier minimal models and has more inliers than any model
-///   optimized before is locally optimized, from draw
-///   `min(50, max_iterations)` on (a model found earlier at that draw, or
-///   when sampling stops): five least-squares fits on random samples of
+/// - [`RansacParams::auto_refit`] skips dominant-plane recovery through 150
+///   requested draws and uses the shorter schedules described on that field.
+/// - **Default refit (LO-RANSAC):** every minimal model that
+///   beats all earlier minimal models is locally optimized, from draw
+///   `min(25, max_iterations)` on (the best model found earlier at that
+///   draw, or when sampling stops): five least-squares fits on random samples of
 ///   24 of its inliers, each followed by four eight-point refits on at most
 ///   128 inliers annealed from 2× the threshold down to it. A locally
 ///   optimized model replaces the winner only if it is strictly better.
@@ -456,11 +501,12 @@ pub fn ransac_fundamental_guided(
 /// - **Minimum support:** the returned model must have `min_inliers`
 ///   inliers, otherwise the call fails. A best model with fewer does not
 ///   tighten the adaptive cap.
-/// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
-///   beats all earlier minimal models and has more inliers than any model
-///   optimized before is locally optimized, from draw
-///   `min(50, max_iterations)` on (a model found earlier at that draw, or
-///   when sampling stops): five least-squares fits on random samples of
+/// - [`RansacParams::auto_refit`] skips dominant-plane recovery through 150
+///   requested draws and uses the shorter schedules described on that field.
+/// - **Default refit (LO-RANSAC):** every minimal model that
+///   beats all earlier minimal models is locally optimized, from draw
+///   `min(25, max_iterations)` on (the best model found earlier at that
+///   draw, or when sampling stops): five least-squares fits on random samples of
 ///   24 of its inliers, each followed by four eight-point refits on at most
 ///   128 inliers annealed from 2× the threshold down to it. A locally
 ///   optimized model replaces the winner only if it is strictly better.
@@ -603,14 +649,33 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
             },
         );
     }
+    let policy = RefitSchedule::select(params, RefitSchedule::FUNDAMENTAL);
+    if policy == RefitSchedule::Short {
+        let (wide, tight) = EPIPOLAR_RADII;
+        let polish = LeastSquaresPolish::two_pass(wide, tight, SHORT_FIT_CAP);
+        let schedule = FinalPolish::new(NoSchedule, polish, params.min_inliers);
+        return plan.run(
+            UniformDraw,
+            TwoViewRun {
+                problem,
+                scorer: SampsonScorer,
+                schedule,
+                termination,
+                min_support: params.min_inliers,
+                rng,
+            },
+        );
+    }
     let schedule = FinalPolish::new(
         LoOnNewBest::new(
             InnerRansac::FUNDAMENTAL,
             DegensacRecovery {
+                policy,
                 min_support: params.min_inliers,
             },
-            lo_start(params.max_iterations),
-        ),
+            policy.start(early_lo_start(params.max_iterations)),
+        )
+        .on_every_raw_best(),
         RobustPolish::FUNDAMENTAL,
         params.min_inliers,
     );
@@ -766,9 +831,9 @@ impl<const SAMPLE_SIZE: usize> Scorer<FundamentalProblem<'_, SAMPLE_SIZE>> for S
     }
 }
 
-/// DEGENSAC once after LO-RANSAC, on a winner that passes the
-/// minimum-support gate.
+/// Run dominant-plane recovery after LO only on the full F schedule.
 struct DegensacRecovery {
+    policy: RefitSchedule,
     min_support: usize,
 }
 
@@ -783,12 +848,14 @@ where
         &mut self,
         stage: &mut StageContext<'_, FundamentalProblem<'a, SAMPLE_SIZE>, Sc, T, R>,
     ) {
-        if stage.best.model.is_none() || stage.best.score.support < self.min_support {
+        // In the #1684 ablation at 0.5 px, the plane search cost time
+        // without changing any result on 1,200 real pairs.
+        if self.policy != RefitSchedule::Full
+            || stage.best.model.is_none()
+            || stage.best.score.support < self.min_support
+        {
             return;
         }
-        // If the winner sits on a dominant-plane local optimum (Chum'04),
-        // recover the true F via [e']× H. No-op when the scene is non-planar;
-        // the strict-improve gate guarantees we never regress.
         degensac_recover_fundamental(stage);
     }
 }
@@ -838,11 +905,11 @@ where
 ///   Full support stops after the current draw.
 /// - **Minimum support:** the returned model must have `min_inliers` inliers.
 ///   A best model with fewer does not tighten the adaptive cap.
-/// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
-///   beats all earlier minimal models and has more inliers than any model
-///   optimized before is locally optimized, from draw
-///   `min(50, max_iterations)` on (a model found earlier at that draw, or
-///   when sampling stops): three fits on random samples of 24 of its inliers,
+/// - [`RansacParams::auto_refit`] opts into shorter schedules at low draw caps.
+/// - **Default refit (LO-RANSAC):** every minimal model that
+///   beats all earlier minimal models is locally optimized, from draw
+///   `min(25, max_iterations)` on (the best model found earlier at that
+///   draw, or when sampling stops): three fits on random samples of 24 of its inliers,
 ///   each followed by two refits on at most 128 inliers annealed from 2× the
 ///   threshold down to it. Every fit is a linear eight-point estimate in
 ///   calibrated coordinates, projected to the essential manifold and refined
@@ -980,8 +1047,8 @@ fn ransac_essential_5pt_impl<R: Rng>(
 /// with inclusive Sampson threshold `d ≤ params.threshold²` in squared
 /// normalized units (see [`RansacParams::DEFAULT_NORMALIZED`]).
 ///
-/// With `params.refit` (default) it runs LO-RANSAC as
-/// [`ransac_essential_5pt`] does, in normalized units.
+/// Uses the same refinement choices as [`ransac_essential_5pt`], including
+/// [`RansacParams::auto_refit`], in normalized units.
 ///
 /// # Arguments
 ///
@@ -1108,8 +1175,7 @@ fn ransac_essential_5pt_normalized_impl<R: Rng>(
     run_essential(problem, plan, termination, params, rng)
 }
 
-/// Run a five-point essential preset with `plan`'s sampler, with LO-RANSAC
-/// when `params.refit`.
+/// Run a five-point essential preset with the requested refinement schedule.
 fn run_essential<Sp: EssentialSpace, R: Rng>(
     problem: EssentialProblem<'_, Sp>,
     plan: SamplerPlan,
@@ -1130,13 +1196,37 @@ fn run_essential<Sp: EssentialSpace, R: Rng>(
             },
         );
     }
+    let policy = RefitSchedule::select(params, RefitSchedule::ESSENTIAL);
+    if policy == RefitSchedule::Short {
+        let (wide, tight) = EPIPOLAR_RADII;
+        let polish = LeastSquaresPolish::two_pass(wide, tight, SHORT_FIT_CAP);
+        let schedule = FinalPolish::new(NoSchedule, polish, params.min_inliers);
+        return plan.run(
+            UniformDraw,
+            TwoViewRun {
+                problem,
+                scorer: EssentialSampsonScorer,
+                schedule,
+                termination,
+                min_support: params.min_inliers,
+                rng,
+            },
+        );
+    }
+    let mut optimizer = InnerRansac::ESSENTIAL;
+    let mut polish = RobustPolish::ESSENTIAL;
+    if policy == RefitSchedule::FinalOnly {
+        optimizer.reps = 1;
+        polish = polish.with_cap(SHORT_FIT_CAP);
+    }
     let schedule = FinalPolish::new(
         LoOnNewBest::new(
-            InnerRansac::ESSENTIAL,
+            optimizer,
             NoSchedule,
-            lo_start(params.max_iterations),
-        ),
-        RobustPolish::ESSENTIAL,
+            policy.start(early_lo_start(params.max_iterations)),
+        )
+        .on_every_raw_best(),
+        polish,
         params.min_inliers,
     );
     plan.run(
@@ -1446,7 +1536,8 @@ impl<Sp: EssentialSpace> Scorer<EssentialProblem<'_, Sp>> for EssentialSampsonSc
 /// - **Minimum support:** the returned model must have `min_inliers`
 ///   inliers, otherwise the call fails. A best model with fewer does not
 ///   tighten the adaptive cap.
-/// - **Refit (LO-RANSAC, default):** with `refit`, every minimal model that
+/// - [`RansacParams::auto_refit`] opts into shorter schedules at low draw caps.
+/// - **Default refit (LO-RANSAC):** every minimal model that
 ///   beats all earlier minimal models and has more inliers than any model
 ///   optimized before is locally optimized, from draw
 ///   `min(50, max_iterations)` on (a model found earlier at that draw, or
@@ -1614,11 +1705,32 @@ fn ransac_homography_impl<R: Rng>(
             },
         );
     }
+    let policy = RefitSchedule::select(params, RefitSchedule::HOMOGRAPHY);
+    if policy == RefitSchedule::Short {
+        let (wide, tight) = HOMOGRAPHY_RADII;
+        let polish = LeastSquaresPolish::two_pass(wide, tight, SHORT_FIT_CAP);
+        let schedule = FinalPolish::new(NoSchedule, polish, params.min_inliers);
+        return plan.run(
+            UniformDraw,
+            TwoViewRun {
+                problem,
+                scorer: TransferScorer,
+                schedule,
+                termination,
+                min_support: params.min_inliers,
+                rng,
+            },
+        );
+    }
+    let mut optimizer = AnnealedLsq::HOMOGRAPHY;
+    if policy == RefitSchedule::FinalOnly {
+        optimizer.cap = SHORT_FIT_CAP;
+    }
     let schedule = FinalPolish::new(
         LoOnNewBest::new(
-            AnnealedLsq::HOMOGRAPHY,
+            optimizer,
             NoSchedule,
-            lo_start(params.max_iterations),
+            policy.start(lo_start(params.max_iterations)),
         ),
         LeastSquaresPolish::HOMOGRAPHY,
         params.min_inliers,
@@ -1860,6 +1972,31 @@ mod tests {
     use crate::pose::homography_dlt;
     use crate::ransac::engine::{LocalOptimizer, Seed, Ties};
     use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn auto_refit_boundaries() {
+        use RefitSchedule::{FinalOnly, Full, Short};
+        for (limits, low, high) in [
+            (RefitSchedule::ESSENTIAL, 5, 20),
+            (RefitSchedule::FUNDAMENTAL, 50, 150),
+            (RefitSchedule::HOMOGRAPHY, 100, 1000),
+        ] {
+            for (max_iterations, expected) in [
+                (low, Short),
+                (low + 1, FinalOnly),
+                (high, FinalOnly),
+                (high + 1, Full),
+            ] {
+                let mut params = RansacParams {
+                    max_iterations,
+                    ..Default::default()
+                };
+                assert_eq!(RefitSchedule::select(&params, limits), Full);
+                params.auto_refit = true;
+                assert_eq!(RefitSchedule::select(&params, limits), expected);
+            }
+        }
+    }
 
     #[test]
     fn homography_sample_requires_consistent_orientation() -> Result<(), TwoViewError> {
@@ -2206,7 +2343,8 @@ mod tests {
                     let termination = AdaptiveCap::new(300, x1.len(), 5, 0.99999999);
                     let mut rng = engine::run_rng(Some(seed));
                     let schedule = FinalPolish::new(
-                        LoOnNewBest::new(InnerRansac::ESSENTIAL, NoSchedule, lo_start(300)),
+                        LoOnNewBest::new(InnerRansac::ESSENTIAL, NoSchedule, early_lo_start(300))
+                            .on_every_raw_best(),
                         RobustPolish::ESSENTIAL,
                         5,
                     );

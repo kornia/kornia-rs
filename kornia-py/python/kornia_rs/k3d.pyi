@@ -2,9 +2,11 @@
 fallback for other ``kornia_rs.k3d`` APIs.
 
 With ``refit=True`` (the default) every RANSAC entry point runs LO-RANSAC:
-each minimal model that beats all earlier minimal models and has more
-inliers than any model optimized before is locally optimized from draw
-``min(50, max_iterations)`` on, and the winner is polished once at the end.
+each minimal model that beats all earlier minimal models is locally optimized
+from draw ``min(25, max_iterations)`` on for fundamental, essential and PnP;
+for homography only one with more inliers than any model optimized before,
+from draw ``min(50, max_iterations)`` on. The winner is polished once at the
+end.
 ``find_fundamental`` uses least squares on random samples of its inliers with
 annealed eight-point refits, then DEGENSAC, then a Cauchy Levenberg-Marquardt
 polish within 4x the threshold; ``find_essential`` /
@@ -74,7 +76,7 @@ class Sampling:
     ) -> Sampling: ...
 
 class RansacStats:
-    """Statistics of one RANSAC run (draft diagnostics, ``return_stats=True``)."""
+    """Statistics of one RANSAC run (``return_stats=True``)."""
     @property
     def num_iterations(self) -> int: ...
     @property
@@ -95,6 +97,7 @@ class RansacFailureError(ValueError):
 class PnPSolverMethod:
     EPnP: PnPSolverMethod
     AP3P: PnPSolverMethod
+    P3P: PnPSolverMethod
 
 @overload
 def find_homography(
@@ -108,6 +111,7 @@ def find_homography(
     *,
     confidence: float = 0.9999,
     refit: bool = True,
+    auto_refit: bool = False,
     sampling: Optional[Sampling] = None,
     scores: Optional[npt.NDArray[np.float64]] = None,
     higher_is_better: Optional[bool] = None,
@@ -125,6 +129,7 @@ def find_homography(
     *,
     confidence: float = 0.9999,
     refit: bool = True,
+    auto_refit: bool = False,
     sampling: Optional[Sampling] = None,
     scores: Optional[npt.NDArray[np.float64]] = None,
     higher_is_better: Optional[bool] = None,
@@ -144,6 +149,7 @@ def find_fundamental(
     solver: Literal["7point", "8point"] = "7point",
     confidence: float = 0.999999,
     refit: bool = True,
+    auto_refit: bool = False,
     sampling: Optional[Sampling] = None,
     scores: Optional[npt.NDArray[np.float64]] = None,
     higher_is_better: Optional[bool] = None,
@@ -162,6 +168,7 @@ def find_fundamental(
     solver: Literal["7point", "8point"] = "7point",
     confidence: float = 0.999999,
     refit: bool = True,
+    auto_refit: bool = False,
     sampling: Optional[Sampling] = None,
     scores: Optional[npt.NDArray[np.float64]] = None,
     higher_is_better: Optional[bool] = None,
@@ -181,6 +188,7 @@ def find_essential(
     seed: Optional[int] = 0,
     confidence: float = 0.999999,
     refit: bool = True,
+    auto_refit: bool = False,
     sampling: Optional[Sampling] = None,
     scores: Optional[npt.NDArray[np.float64]] = None,
     higher_is_better: Optional[bool] = None,
@@ -199,6 +207,7 @@ def find_essential(
     seed: Optional[int] = 0,
     confidence: float = 0.999999,
     refit: bool = True,
+    auto_refit: bool = False,
     sampling: Optional[Sampling] = None,
     scores: Optional[npt.NDArray[np.float64]] = None,
     higher_is_better: Optional[bool] = None,
@@ -216,6 +225,7 @@ def find_essential_normalized(
     seed: Optional[int] = 0,
     confidence: float = 0.999999,
     refit: bool = True,
+    auto_refit: bool = False,
     sampling: Optional[Sampling] = None,
     scores: Optional[npt.NDArray[np.float64]] = None,
     higher_is_better: Optional[bool] = None,
@@ -232,6 +242,7 @@ def find_essential_normalized(
     seed: Optional[int] = 0,
     confidence: float = 0.999999,
     refit: bool = True,
+    auto_refit: bool = False,
     sampling: Optional[Sampling] = None,
     scores: Optional[npt.NDArray[np.float64]] = None,
     higher_is_better: Optional[bool] = None,
@@ -249,11 +260,9 @@ def solve_pnp_ransac(
     confidence: float = 0.9999,
     lo_every: int = 0,
     seed: Optional[int] = 0,
-    use_sprt: bool = False,
-    sprt_epsilon: float = 0.5,
-    sprt_delta: float = 0.01,
     *,
     refit: bool = True,
+    auto_refit: bool = False,
     sampling: Optional[Sampling] = None,
     scores: Optional[npt.NDArray[np.float64]] = None,
     higher_is_better: Optional[bool] = None,
@@ -275,11 +284,9 @@ def solve_pnp_ransac(
     confidence: float = 0.9999,
     lo_every: int = 0,
     seed: Optional[int] = 0,
-    use_sprt: bool = False,
-    sprt_epsilon: float = 0.5,
-    sprt_delta: float = 0.01,
     *,
     refit: bool = True,
+    auto_refit: bool = False,
     sampling: Optional[Sampling] = None,
     scores: Optional[npt.NDArray[np.float64]] = None,
     higher_is_better: Optional[bool] = None,
@@ -302,11 +309,9 @@ def solve_pnp_ransac_normalized(
     confidence: float = 0.9999,
     lo_every: int = 0,
     seed: Optional[int] = 0,
-    use_sprt: bool = False,
-    sprt_epsilon: float = 0.5,
-    sprt_delta: float = 0.01,
     *,
     refit: bool = True,
+    auto_refit: bool = False,
     sampling: Optional[Sampling] = None,
     scores: Optional[npt.NDArray[np.float64]] = None,
     higher_is_better: Optional[bool] = None,
@@ -327,11 +332,9 @@ def solve_pnp_ransac_normalized(
     confidence: float = 0.9999,
     lo_every: int = 0,
     seed: Optional[int] = 0,
-    use_sprt: bool = False,
-    sprt_epsilon: float = 0.5,
-    sprt_delta: float = 0.01,
     *,
     refit: bool = True,
+    auto_refit: bool = False,
     sampling: Optional[Sampling] = None,
     scores: Optional[npt.NDArray[np.float64]] = None,
     higher_is_better: Optional[bool] = None,

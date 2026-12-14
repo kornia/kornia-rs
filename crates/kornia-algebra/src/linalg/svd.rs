@@ -1,5 +1,9 @@
 // Reference: https://github.com/wi-re/tbtSVD/blob/master/source/SVD.h
 use crate::{Mat3AF32, Mat3F32, Mat3F64, QuatF32, QuatF64, Vec3F32, Vec3F64};
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 
 // Re-export the SVD result types for public use
 pub use impl_f32::{sort_singular_values, svd3 as svd3_f32, SVD3Set as SVD3SetF32};
@@ -109,7 +113,7 @@ mod impl_f32 {
         let sin_theta2 = sin_theta_val * sin_theta_val;
 
         if GAMMA * sin_theta2 < cos_theta2 {
-            let w = 1.0 / ((cos_theta2 + sin_theta2).sqrt());
+            let w = 1.0 / (cos_theta2 + sin_theta2).sqrt();
             Givens {
                 cos_theta: w * cos_theta_val,
                 sin_theta: w * sin_theta_val,
@@ -680,7 +684,7 @@ mod impl_f64 {
         };
 
         if a1 < 0.0 {
-            std::mem::swap(&mut g.sin_theta, &mut g.cos_theta);
+            core::mem::swap(&mut g.sin_theta, &mut g.cos_theta);
         }
 
         let w = (g.cos_theta * g.cos_theta + g.sin_theta * g.sin_theta)
@@ -791,22 +795,22 @@ mod impl_f64 {
         let mut rho3 = b_z.dot(b_z);
 
         if rho1 < rho2 {
-            std::mem::swap(&mut rho1, &mut rho2);
-            std::mem::swap(&mut b_x, &mut b_y);
-            std::mem::swap(&mut v_x, &mut v_y);
+            core::mem::swap(&mut rho1, &mut rho2);
+            core::mem::swap(&mut b_x, &mut b_y);
+            core::mem::swap(&mut v_x, &mut v_y);
             b_y = -b_y;
             v_y = -v_y;
         }
         if rho1 < rho3 {
-            std::mem::swap(&mut rho1, &mut rho3);
-            std::mem::swap(&mut b_x, &mut b_z);
-            std::mem::swap(&mut v_x, &mut v_z);
+            core::mem::swap(&mut rho1, &mut rho3);
+            core::mem::swap(&mut b_x, &mut b_z);
+            core::mem::swap(&mut v_x, &mut v_z);
             b_z = -b_z;
             v_z = -v_z;
         }
         if rho2 < rho3 {
-            std::mem::swap(&mut b_y, &mut b_z);
-            std::mem::swap(&mut v_y, &mut v_z);
+            core::mem::swap(&mut b_y, &mut b_z);
+            core::mem::swap(&mut v_y, &mut v_z);
             b_z = -b_z;
             v_z = -v_z;
         }
@@ -861,6 +865,7 @@ mod impl_f64 {
 mod tests {
     use super::*;
     use crate::{Mat3F32, Mat3F64, Vec3F32, Vec3F64};
+    use std::vec::Vec;
 
     const TEST_EPSILON_F32: f32 = 1e-5;
     const TEST_EPSILON_F32_STRICT: f32 = 1e-6;
