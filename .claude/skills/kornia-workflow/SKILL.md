@@ -65,6 +65,7 @@ Without pixi: `python3 scripts/check_skills.py` (stdlib only), `cargo test --fea
    model, effort level, skills applied, and which part a human did. You are
    the sole responsible author of every line. Commits with AI-written content
    carry `Assisted-by: <agent>:<model>` (a tool-added `Co-Authored-By:` counts).
+   On `risk:high` work, follow the model rule in `AI_POLICY.md` section 2.
 5. Perf-sensitive change ⇒ before/after bench numbers (`kornia-code-review`).
 6. Changed a fact the skills describe, hit a non-obvious trap, or found something
    reusable (a helper, a measured number, a pattern) ⇒ one line in the owning

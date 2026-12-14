@@ -6,7 +6,7 @@ This project is part of the Kornia ecosystem. Join the community on [Discord](ht
 
 ## Policies and Guidelines
 
-- **AI policy**: [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy (an identical copy of [kornia/.github](https://github.com/kornia/.github/blob/main/AI_POLICY.md); change it there). In short: a human submitter answers for every contribution and can explain it without a tool; disclose AI use in the PR template and with an `Assisted-by: <agent>:<model>` commit trailer (a tool-added `Co-Authored-By:` is also accepted); no AI on `good first issue`; bug reports need a human-reproduced minimal reproducer on current `main`; ask to be assigned to an issue, and wait until a core maintainer assigns it, before you work on it.
+- **AI policy**: [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy (an identical copy of [kornia/.github](https://github.com/kornia/.github/blob/main/AI_POLICY.md); change it there). In short: a human submitter answers for every contribution and can explain it without a tool; disclose AI use in the PR template and with an `Assisted-by: <agent>:<model>` commit trailer (a tool-added `Co-Authored-By:` is also accepted); no AI on `good first issue`; AI-written code for `risk:high` work follows the model rule in section 2; bug reports need a human-reproduced minimal reproducer on current `main`; ask to be assigned to an issue, and wait until a core maintainer assigns it, before you work on it.
 
 - **PR requirements** (every PR, AI-assisted or not; see [Pull Request](#pull-request)):
     - **Proof of verification**: PRs with functional changes include pasted local test logs (e.g., `pixi run rust-test` or `cargo test`), especially from first-time contributors. A PR with complex logic and no execution proof is flagged as **Unverified**.
@@ -67,7 +67,10 @@ gh issue list --repo kornia/kornia-rs --search 'is:open label:lane:imgproc label
   API, `unsafe`). On an issue: not open to ask for; a core maintainer assigns it by hand, as a
   rule to someone whose PRs already landed here. It never goes with `help wanted` or
   `good first issue`, which mark what newcomers can take: docs, tests, examples, tooling and
-  small isolated fixes. On a PR: set from the changed paths, for a closer review.
+  small isolated fixes. On a PR: set from the changed paths, for a closer review. AI-written
+  code for `risk:high` work follows the model rule in [AI_POLICY.md](AI_POLICY.md) section 2.
+  Triage does not label core maintainers' PRs, so for them the rule applies whenever the PR is
+  delicate work as defined above, labelled or not.
 - `status:ready`: sorted and unblocked; on its own it does not open the issue to contributors.
 - `status:blocked`: waits on the issues in its "blocked by" links (`is:blocked` in search).
 - `status:in-progress`: on an issue, assigned; on a PR, a draft. On issues the assignment

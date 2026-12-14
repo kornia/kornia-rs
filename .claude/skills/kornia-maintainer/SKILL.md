@@ -185,7 +185,9 @@ author's Self-review, check it against the diff, and look at correctness
 (logic, panics on fallible input, numeric, unit and frame errors, API breaks,
 changed defaults, missing tests), the changelog fragment and docs, and policy
 (AI disclosure filled in, `Assisted-by` or `Co-Authored-By` trailers on AI
-commits, no AI `Signed-off-by`, no AI work on a `good first issue`).
+commits, no AI `Signed-off-by`, no AI work on a `good first issue`, and on
+`risk:high` the model rule in `AI_POLICY.md` section 2, applied per
+`kornia-code-review` section 6).
 Unanswered threads from people or CodeRabbit are problems; name them. On a
 re-review, open with what changed and whether each earlier blocking point is
 resolved.
