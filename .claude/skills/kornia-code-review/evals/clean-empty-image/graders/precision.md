@@ -196,7 +196,7 @@ index b80dc2bb..2a7101d5 100644
 +    /// empty image of the same size.
      ///
      /// If the image has no foreground pixels, every output value is `1e10`
-     /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Distances are
+     /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Squared distances
 @@ -89,9 +91,8 @@ impl DistanceTransformExecutor {
          let src_slice = image.as_slice();
  
@@ -305,4 +305,4 @@ new file mode 100644
 +For images with zero width or height, `DistanceTransformExecutor::execute` returns an empty image of the same size and `compute_histogram` leaves the histogram unchanged.
 ```
 
-<!-- skill_evals.py sync: 1a7292ced58ed7ba -->
+<!-- skill_evals.py sync: cb23658895ea3089 -->
