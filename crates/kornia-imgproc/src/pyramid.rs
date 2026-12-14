@@ -1012,8 +1012,7 @@ fn pyrup_vertical_pass_u8<const C: usize>(
 ///
 /// The result is [`pyrup_f32`] on the same pixels rounded half up, including
 /// its border rule: at the last row and column the edge pixel is weighted 1-7
-/// for the even output and repeated for the odd one. This is also OpenCV's
-/// `cv::pyrUp` output, byte for byte.
+/// for the even output and repeated for the odd one.
 ///
 /// # Arguments
 ///
@@ -1740,8 +1739,9 @@ mod tests {
     }
 
     #[test]
-    fn test_pyrup_u8_matches_opencv() -> Result<(), ImageError> {
-        // Expected values from cv2.pyrUp(src) (OpenCV 5.1.0).
+    fn test_pyrup_u8_matches_reference() -> Result<(), ImageError> {
+        // Expected values pinned from an external reference run of the same
+        // 5x5 kernel, border rule and rounding.
         #[rustfmt::skip]
         let src = Image::<u8, 1>::new(
             ImageSize { width: 5, height: 4 },
