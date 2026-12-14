@@ -20,7 +20,10 @@
 use crate::parallel::prelude::*;
 use kornia_image::Image;
 
-use super::fast::{fast_detect_rows_u8_serial, fast_detect_rows_u8_serial_into};
+use super::fast::{
+    fast_detect_rows_u8_serial, fast_detect_rows_u8_serial_all_into,
+    fast_detect_rows_u8_serial_into,
+};
 
 /// Axis-aligned rectangle in image pixel coordinates.
 ///
@@ -336,7 +339,8 @@ pub struct CellDetectScratch {
 /// Splits `grid.roi` into `cfg.cell_size` cells (the last row and column may
 /// be smaller) and keeps up to `cfg.target_per_cell` corners per cell with the
 /// threshold cascade of [`fast_detect_cells_u8`]. On the full image, with no
-/// inset and no suppression, it returns the same keypoints. Unlike it, it runs
+/// inset and no suppression, it returns the same keypoints. With suppression,
+/// it sees every FAST corner of the cell, at any image width. Unlike it, it runs
 /// one row-range FAST pass per threshold for a whole cell row, stops once every
 /// cell of the row has its corners, and allocates nothing once `scratch` and
 /// `out` have grown. It runs on the calling thread.
@@ -391,11 +395,8 @@ pub fn fast_detect_cells_u8_into(
         });
     }
     let (w, h, roi) = (image.width(), image.height(), grid.roi);
-    let x_end = roi.x.saturating_add(roi.w).min(w);
-    let y_end = roi.y.saturating_add(roi.h).min(h);
-    if roi.x >= x_end || roi.y >= y_end {
-        return Ok(());
-    }
+    let x_end = roi.x.saturating_add(roi.w).min(w).max(roi.x);
+    let y_end = roi.y.saturating_add(roi.h).min(h).max(roi.y);
     let (nx, ny) = grid_dims(x_end - roi.x, y_end - roi.y, cell_size);
     if let Some(occ) = occupancy.filter(|occ| occ.len() != nx * ny) {
         return Err(CellDetectError::OccupancyLength {
@@ -403,9 +404,17 @@ pub fn fast_detect_cells_u8_into(
             got: occ.len(),
         });
     }
-    if cfg.target_per_cell == 0 {
+    if nx * ny == 0 || cfg.target_per_cell == 0 {
         return Ok(());
     }
+    // The wide-image kernel drops corners that are not a 1-D maximum in
+    // their SIMD block, across cell edges; the per-cell suppression needs
+    // every corner.
+    let detect_rows = if grid.suppress_non_maxima {
+        fast_detect_rows_u8_serial_all_into
+    } else {
+        fast_detect_rows_u8_serial_into
+    };
 
     // Same bounds as `fast_detect_rect_u8` on the inset cell.
     let margin = cfg.border.max(3);
@@ -442,7 +451,7 @@ pub fn fast_detect_cells_u8_into(
             }
             let t_norm = (threshold / 255.0).clamp(0.0, 1.0);
             let raw = &mut s.raw;
-            fast_detect_rows_u8_serial_into(image, t_norm, cfg.arc_length, cfg.border, y0..y1, raw);
+            detect_rows(image, t_norm, cfg.arc_length, cfg.border, y0..y1, raw);
             raw.retain(|&([_, x], _)| {
                 (roi.x..x_end).contains(&x) && {
                     let cx = column(x);
