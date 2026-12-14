@@ -1,7 +1,7 @@
-use super::so3::{jacobian_coefficients_f32, JACOBIAN_TAYLOR_THRESHOLD_F32, SO3F32, SO3F64};
+use super::so3::{SO3F32, SO3F64};
 use crate::{
     param::{Param, ParamError},
-    Mat3AF32, Mat3F64, Mat4F32, Mat4F64, Mat6F64, QuatF32, QuatF64, Vec3AF32, Vec3F64,
+    Mat3F64, Mat4F32, Mat4F64, Mat6F64, QuatF32, QuatF64, Vec3AF32, Vec3F64,
 };
 // `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
 #[cfg(not(feature = "std"))]
@@ -226,31 +226,10 @@ impl SE3F32 {
         }
     }
 
-    /// Scalar coefficient `c(θ²) = (1 − (θ/2)·cot(θ/2)) / θ²` of `ω×²` in `V(ω)⁻¹`.
-    ///
-    /// Below [`JACOBIAN_TAYLOR_THRESHOLD_F32`] (`θ² < 1e-2`, `θ < 0.1` rad),
-    /// `(1 − (θ/2)·cot(θ/2))/θ²` cancels in `f32`. Inverting `V = I + u·ω× + v·ω×²`
-    /// via `V · V⁻¹ = I` (and `ω×³ = −θ²·ω×`) yields `c = (½u − v) / (1 − θ²·v)`
-    /// from [`jacobian_coefficients_f32`], where `½u − v = 1/12 − θ²/80 + ...` has no
-    /// small-angle cancellation and `1 − θ²·v > 0.998`. At or above the threshold,
-    /// the closed form avoids dividing by `sin θ` near `θ = π`.
-    #[inline]
-    fn v_inv_coeff(theta2: f32) -> f32 {
-        if theta2 < JACOBIAN_TAYLOR_THRESHOLD_F32 {
-            let (u, v) = jacobian_coefficients_f32(theta2);
-            (0.5 * u - v) / (1.0 - theta2 * v)
-        } else {
-            let half = 0.5 * theta2.sqrt();
-            (1.0 - half * half.cos() / half.sin()) / theta2
-        }
-    }
-
     /// Logarithm map: the tangent vector `(upsilon, omega)` (`[υ; ω]`), inverse of [`Self::exp`].
     ///
     /// `ω` is [`SO3F32::log`] (axis-angle in radians) and `υ = V(ω)⁻¹ · t`, where
-    /// `V(ω)⁻¹ = I − ½ω× + c(θ²)·ω×²`. Below `θ² = 1e-2` (`θ < 0.1` rad), `c`
-    /// comes from `SO(3)`'s small-angle Taylor series (`c → 1/12` as `θ → 0`).
-    /// At `ω = 0`, `υ = t`.
+    /// `V(ω)⁻¹` is [`SO3F32::left_jacobian_inverse`]. At `ω = 0`, `υ = t`.
     ///
     /// # Arguments
     ///
@@ -277,11 +256,7 @@ impl SE3F32 {
     /// ```
     pub fn log(&self) -> (Vec3AF32, Vec3AF32) {
         let omega = self.r.log();
-        let theta2 = omega.dot(omega);
-        let omega_hat = SO3F32::hat(omega);
-        let mat_v_inv = Mat3AF32::IDENTITY - 0.5 * omega_hat
-            + Self::v_inv_coeff(theta2) * (omega_hat * omega_hat);
-        (mat_v_inv * self.t, omega)
+        (SO3F32::left_jacobian_inverse(omega) * self.t, omega)
     }
 
     pub fn hat(upsilon: Vec3AF32, omega: Vec3AF32) -> Mat4F32 {
@@ -653,21 +628,8 @@ impl SE3F64 {
 
     /// Returns `(υ, ω)` with `Exp(υ, ω) = self`.
     pub fn log(&self) -> (Vec3F64, Vec3F64) {
-        // Taylor coefficients in θ⁰, θ² of c below.
-        const C_SERIES: [f64; 2] = [1.0 / 12.0, 1.0 / 720.0];
-
         let omega = self.r.log();
-        let theta2 = omega.dot(omega);
-        // V⁻¹ = I − ½ω× + c·ω×², c = (1 − (θ/2)·cot(θ/2)) / θ².
-        let c = if theta2 < SERIES_THETA2_F64 {
-            C_SERIES[0] + theta2 * C_SERIES[1]
-        } else {
-            let half = 0.5 * theta2.sqrt();
-            (1.0 - half * half.cos() / half.sin()) / theta2
-        };
-        let w = SO3F64::hat(omega);
-        let v_inv = Mat3F64::IDENTITY - 0.5 * w + c * (w * w);
-        (v_inv * self.t, omega)
+        (SO3F64::left_jacobian_inverse(omega) * self.t, omega)
     }
 
     pub fn hat(upsilon: Vec3F64, omega: Vec3F64) -> Mat4F64 {
@@ -867,6 +829,7 @@ impl approx::RelativeEq for SE3F64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lie::so3::{inverse_jacobian_coefficient_f32, JACOBIAN_TAYLOR_THRESHOLD_F32};
     use approx::assert_relative_eq;
 
     #[cfg(feature = "rand")]
@@ -1691,7 +1654,7 @@ mod tests {
             (std::f32::consts::PI - 1e-3).powi(2),
         ];
         for theta2 in samples {
-            let got = SE3F32::v_inv_coeff(theta2);
+            let got = inverse_jacobian_coefficient_f32(theta2);
             let want = ref_c(f64::from(theta2));
             // Below the cutoff the Taylor branch has < 1e-6 error; just above theta2 = 1e-2
             // subtracting near-1.0 terms and dividing by theta2 has ~1 ULP / 1e-2 = ~6e-6 error
@@ -1709,8 +1672,8 @@ mod tests {
 
         let t2_below = JACOBIAN_TAYLOR_THRESHOLD_F32 * 0.99;
         let t2_above = JACOBIAN_TAYLOR_THRESHOLD_F32 * 1.01;
-        let c_below = SE3F32::v_inv_coeff(t2_below);
-        let c_above = SE3F32::v_inv_coeff(t2_above);
+        let c_below = inverse_jacobian_coefficient_f32(t2_below);
+        let c_above = inverse_jacobian_coefficient_f32(t2_above);
         let jump_got = f64::from(c_below - c_above);
         let jump_ref = ref_c(f64::from(t2_below)) - ref_c(f64::from(t2_above));
         assert!(
