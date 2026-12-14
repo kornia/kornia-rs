@@ -1,5 +1,4 @@
-"""CPU tests for kornia_rs.imgproc.clahe (byte-for-byte with the aarch64
-builds of cv2.createCLAHE)."""
+"""CPU tests for kornia_rs.imgproc.clahe."""
 
 from __future__ import annotations
 

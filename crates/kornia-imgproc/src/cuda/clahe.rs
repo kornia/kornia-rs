@@ -2,12 +2,12 @@
 //!
 //! * `clahe_lut_u8`: one block per tile. Shared-memory histogram over the
 //!   (virtually reflect_101-extended) tile via `atomicAdd` (commutative —
-//!   counts exact), then thread 0 runs cv2's clip + two-phase
+//!   counts exact), then thread 0 runs the clip + two-phase
 //!   redistribution + cdf scan sequentially (deterministic), and all 256
 //!   threads quantize their LUT entry with the f32 scale and `rintf`
 //!   (round-half-to-even) — mirroring `build_tile_luts` line for line.
 //! * `clahe_apply_u8`: per-pixel f32 bilinear blend of the 4 surrounding
-//!   tile LUTs with cv2's aarch64 FMA contraction (explicit `fmaf` — the
+//!   tile LUTs with fused multiply-adds (explicit `fmaf` — the
 //!   global NVRTC `fmad=false` only disables IMPLICIT contraction),
 //!   mirroring the interpolation loop in `clahe.rs`.
 //!
@@ -132,7 +132,7 @@ extern "C" __global__ void clahe_apply_u8(
     const unsigned char* p2 = luts + min(ty2, tiles_y - 1) * tiles_x * 256;
 
     int v = __ldg(&src[y * w + x]);
-    // cv2's blend with its aarch64 FMA contraction (see clahe.rs).
+    // The fused-multiply-add blend (see clahe.rs).
     float i1 = fmaf((float)__ldg(&p1[ind1 + v]), xa1, (float)__ldg(&p1[ind2 + v]) * xa);
     float i2 = fmaf((float)__ldg(&p2[ind1 + v]), xa1, (float)__ldg(&p2[ind2 + v]) * xa);
     float res = fmaf(i1, ya1, i2 * ya);
@@ -167,7 +167,7 @@ pub fn launch_clahe_lut_u8(
         dim_u32("tile_w", g.tile_w)? as i32,
         dim_u32("tile_h", g.tile_h)? as i32,
     );
-    // Tile area must fit i32 (histogram counts are i32, like cv2's).
+    // Tile area must fit i32 (histogram counts are i32).
     i32::try_from(g.tile_w * g.tile_h)
         .map_err(|_| CudaClaheError::Cuda("tile area exceeds i32".into()))?;
     let kernel = {
@@ -196,7 +196,7 @@ pub fn launch_clahe_lut_u8(
         .map_err(|e| CudaClaheError::Cuda(e.to_string()))
 }
 
-/// Blend the 4 surrounding tile LUTs per pixel (cv2's f32 bilinear scheme).
+/// Blend the 4 surrounding tile LUTs per pixel (f32 bilinear scheme).
 #[allow(clippy::too_many_arguments)]
 pub fn launch_clahe_apply_u8(
     ctx: &Arc<CudaContext>,

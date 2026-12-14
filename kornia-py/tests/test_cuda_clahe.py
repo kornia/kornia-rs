@@ -1,8 +1,7 @@
 """Tests for the device (CUDA) path of clahe.
 
 u8 single-channel device images run the CUDA LUT-build + blend kernels,
-byte-identical to the CPU path (which is byte-for-byte with the
-aarch64 builds of cv2.createCLAHE). Skipped wholesale without a GPU or a
+byte-identical to the CPU path. Skipped wholesale without a GPU or a
 cuda wheel.
 """
 

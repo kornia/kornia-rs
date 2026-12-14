@@ -33,8 +33,7 @@ pub fn compute_histogram(
     Ok(histogram)
 }
 
-/// Histogram-equalize an 8-bit single-channel image — byte-for-byte with
-/// `cv2.equalizeHist`.
+/// Histogram-equalize an 8-bit single-channel image.
 ///
 /// Residency-dispatched: a u8 device `Image` runs the CUDA
 /// histogram → LUT → apply chain (byte-identical to the CPU path); a numpy
@@ -59,9 +58,7 @@ pub fn equalize_hist(py: Python<'_>, image: &Bound<'_, PyAny>) -> PyResult<Py<Py
 }
 
 /// Contrast-Limited Adaptive Histogram Equalization for 8-bit
-/// single-channel images — byte-for-byte with OpenCV's aarch64 builds of
-/// `cv2.createCLAHE(clip_limit, grid_size).apply(src)`; against its x86_64
-/// builds some pixels differ by 1, most on smooth gradients.
+/// single-channel images. The output does not depend on the platform.
 ///
 /// `grid_size` is `(tiles_x, tiles_y)`; `clip_limit <= 0` disables clipping.
 /// Residency-dispatched: a u8 device `Image` runs the CUDA kernels

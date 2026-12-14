@@ -1,13 +1,12 @@
 //! CUDA bilateral-filter kernel — textual twin of `filter/bilateral.rs`.
 //!
 //! The kernel receives the SAME host-built tables the CPU path uses
-//! (`BilateralTables`: cv2's v_exp color table, f64-exp space weights,
+//! (`BilateralTables`: polynomial-exp color table, f64-exp space weights,
 //! row-major circular taps) and mirrors the accumulation loop textually:
 //! `w = space_w[k] · color_w[|val − val0|]`, `wsum += w`,
 //! `sum = fmaf(val, w, sum)`, output `rintf(sum / wsum)` (IEEE division —
 //! NVRTC's default `prec-div=true`). Byte parity with the CPU by
-//! construction; for parity with `cv2.bilateralFilter`, see
-//! `filter/bilateral.rs`.
+//! construction.
 
 use std::sync::{Arc, OnceLock};
 
@@ -46,7 +45,7 @@ extern "C" __global__ void bilateral_u8(
     float sum = 0.0f;
     bool in_simd = x < simd_end;
     for (int kk = 0; kk < ntaps; ++kk) {
-        // Twin of the CPU loop: cv2's SIMD-region tap order for pixels
+        // Twin of the CPU loop: SIMD-region tap order for pixels
         // below simd_end, sequential order for the scalar-tail pixels.
         int k = in_simd ? __ldg(&simd_order[kk]) : kk;
         int sy = reflect_101(y + __ldg(&tap_dy[k]), h);
