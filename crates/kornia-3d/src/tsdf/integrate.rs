@@ -1,7 +1,8 @@
 //! One integration step: validation, allocation over the union of the
 //! observations, then one update pass per observation in fold order. The
 //! `Scalar` kernel walks an observation's blocks serially; `Simd` runs them
-//! as parallel tasks (rayon) inside a pool and serially outside one, NEON
+//! as parallel tasks (rayon) inside a pool of more than one thread and
+//! serially otherwise, NEON
 //! per block on aarch64 and scalar elsewhere. A block is written by one
 //! task only, so every kernel stores the same bits.
 
@@ -169,14 +170,22 @@ fn block_pass<D: RawDepth>(b: &Block<'_>, depth: &[D], page: PageMut<'_>, simd: 
         weight,
         mut rgbw,
     } = page;
+    let (r, t) = (&b.p.sensor_from_volume.r, &b.p.sensor_from_volume.t);
+    let (vs, hv) = (grid.voxel_size, grid.half_voxel);
     let mut updated = 0u64;
     let mut i = 0;
     for lz in 0..e {
+        let cz = tc::voxel_axis::<StdOps>(g0[2] + lz, vs, hv);
         for ly in 0..e {
+            // same bits as `xform` per voxel: x is its outermost fma
+            let cy = tc::voxel_axis::<StdOps>(g0[1] + ly, vs, hv);
+            let a = tc::xform_yz::<StdOps>(r, t, cy, cz);
             for lx in 0..e {
-                let g = [g0[0] + lx, g0[1] + ly, g0[2] + lz];
-                let c = tc::voxel_centre::<StdOps>(g, grid.voxel_size, grid.half_voxel);
-                if let Some((d, idx)) = tc::pinhole_sdf::<StdOps, D>(b.p, depth, c)
+                let cx = tc::voxel_axis::<StdOps>(g0[0] + lx, vs, hv);
+                let s = tc::xform_x::<StdOps>(r, a, cx);
+                let (ok, uh, vh) = tc::pinhole_coords::<StdOps>(b.p, s);
+                if ok
+                    && let Some((d, idx)) = tc::pinhole_sample(b.p, depth, uh, vh, s[2])
                     && let Some(tsd) = tc::truncate(d, grid.trunc, grid.inv_trunc)
                 {
                     let (t, w) =
@@ -213,8 +222,10 @@ pub(crate) fn integrate_step<'o>(
 ) -> Result<IntegrateStats, TsdfError> {
     let mut stats = IntegrateStats::default();
     ws.begin_step();
-    // parallel only inside a pool of >1 thread (same output either way)
-    let par = ws.kernel() == TsdfKernel::Simd
+    // parallel only inside a pool of >1 thread (same output either way;
+    // outside a pool rayon's injector would allocate)
+    let simd = ws.kernel() == TsdfKernel::Simd;
+    let par = simd
         && crate::parallel::current_thread_index().is_some()
         && crate::parallel::current_num_threads() > 1;
     for s in 0..n {
@@ -246,13 +257,10 @@ pub(crate) fn integrate_step<'o>(
             hits: &ws.visible[r.visible.0..r.visible.1],
             new: &ws.visible_new[r.new.0..r.new.1],
         };
-        stats.updated_voxels += match ws.kernel() {
-            TsdfKernel::Scalar => pass.serial(pools, false)?,
-            // outside a pool rayon's injector would allocate: run serially
-            TsdfKernel::Simd if crate::parallel::current_thread_index().is_none() => {
-                pass.serial(pools, true)?
-            }
-            TsdfKernel::Simd => pass.parallel(pools)?,
+        stats.updated_voxels += if par {
+            pass.parallel(pools)?
+        } else {
+            pass.serial(pools, simd)?
         };
     }
     Ok(stats)

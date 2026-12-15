@@ -548,8 +548,9 @@ pub enum TsdfKernel {
     /// follow the calling pool, see `TsdfVolume::raycast_into`).
     Scalar,
     /// NEON on aarch64 (scalar elsewhere), the same bits as `Scalar`. Inside
-    /// a rayon pool (`ThreadPool::install`) each observation's blocks run
-    /// one per task in the current pool. Outside any pool the blocks run
+    /// a rayon pool of more than one thread (`ThreadPool::install`) each
+    /// observation's blocks run one per task in the current pool; in a
+    /// one-thread pool they run serially. Outside any pool the blocks run
     /// serially on the calling thread, because entering a pool from outside
     /// allocates in rayon's job injector; install a pool for parallelism.
     /// The pool's workers must keep the default floating-point environment

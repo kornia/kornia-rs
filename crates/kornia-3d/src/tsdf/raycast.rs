@@ -2,7 +2,7 @@
 //! in the layout of the RGB-D ICP's [`RgbdLevel`].
 
 use kornia_image::{Image, ImageSize};
-use kornia_oxide_kernels::tsdf_core::{self as tc, VoxelSampler};
+use kornia_oxide_kernels::tsdf_core as tc;
 
 use super::sensor::{check_image_size, pinhole_constants};
 use super::volume::{RaySampler, VolumeRef};
@@ -464,8 +464,8 @@ pub(crate) fn hit_color(view: &VolumeRef<'_>, rp: &tc::RaycastParams, p: [f32; 3
     let Some(g) = tc::voxel_from_point(p, rp.inv_voxel) else {
         return [0; 3];
     };
-    match (view.sample(g), view.index.voxel_slot(g)) {
-        (Some((_, w)), Some(i)) if w as u32 >= rp.weight_threshold => {
+    match view.index.voxel_slot(g) {
+        Some(i) if view.pools.weight[i] as u32 >= rp.weight_threshold => {
             tc::unpack_rgb(view.pools.rgbw[i])
         }
         _ => [0; 3],
