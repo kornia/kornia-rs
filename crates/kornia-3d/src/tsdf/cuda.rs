@@ -56,8 +56,8 @@ const MIN_SM: (i32, i32) = (7, 5);
 const BLOCKS_PER_SM: u32 = 8;
 /// Shared-memory carveout hint for `tsdf_mc_emit`, percent of the maximum.
 const MC_EMIT_CARVEOUT: i32 = 25;
-/// Initial size of the raycast-view and mesh parameter buffers (step and
-/// observation parameters are passed by value).
+/// Initial size of the raycast-view parameter buffer (step, observation
+/// and mesh parameters are passed by value).
 const PARAM_STRIDE: usize = 256;
 /// Alignment of staged images inside their buffers.
 const STAGE_ALIGN: usize = 256;
@@ -72,8 +72,6 @@ pub(crate) const MAX_EXACT_MISS_SLOTS: usize = 1 << 16;
 /// `depth_kind` of a `u16` / `f32` depth image (`tsdf.rs`).
 const DEPTH_U16: u32 = 0;
 const DEPTH_F32: u32 = 1;
-
-const _: () = assert!(size_of::<tc::MeshParamsDev>() <= PARAM_STRIDE);
 
 fn cuda(e: DriverError) -> TsdfError {
     TsdfError::Cuda(e.to_string())
@@ -545,7 +543,6 @@ struct Staged {
 /// Reused device scratch and host staging.
 struct Scratch {
     counters: DevBuf<u64>,
-    host_counters: [u64; tc::SC_LEN],
     list_counts: DevBuf<u32>,
     hits: DevBuf<u32>,
     news: DevBuf<u32>,
@@ -569,7 +566,6 @@ struct Scratch {
     ray_colors: DevBuf<u8>,
     ray_tiles: DevBuf<u32>,
     // meshing
-    mesh_params: DevBuf<u8>,
     nv: DevBuf<u32>,
     nt: DevBuf<u32>,
     v_off: DevBuf<u64>,
@@ -607,7 +603,6 @@ impl Scratch {
         let miss_slots = hash_slots(stride).max(MIN_MISS_SLOTS);
         Ok(Self {
             counters: dev.alloc(tc::SC_LEN)?,
-            host_counters: [0; tc::SC_LEN],
             list_counts: dev.alloc(2)?,
             hits: dev.alloc(stride)?,
             news: dev.alloc(miss_slots)?,
@@ -628,7 +623,6 @@ impl Scratch {
             ray_normals: dev.alloc(0)?,
             ray_colors: dev.alloc(0)?,
             ray_tiles: dev.alloc(0)?,
-            mesh_params: dev.alloc(PARAM_STRIDE)?,
             nv: dev.alloc(0)?,
             nt: dev.alloc(0)?,
             v_off: dev.alloc(0)?,
@@ -679,7 +673,6 @@ impl Scratch {
             self.ray_normals.bytes(),
             self.ray_colors.bytes(),
             self.ray_tiles.bytes(),
-            self.mesh_params.bytes(),
             self.nv.bytes(),
             self.nt.bytes(),
             self.v_off.bytes(),
@@ -870,8 +863,7 @@ impl Engine {
         self.stage(input)?;
         let epoch = self.heads[h].epoch + 1;
         loop {
-            self.run_step(h, input.n, epoch)?;
-            let c = self.s.host_counters;
+            let c = self.run_step(h, input.n, epoch)?;
             let abort = c[tc::SC_ABORT];
             if abort & tc::ABORT_HASH_FULL != 0 {
                 // drop the step's inserts: the index is as before the step
@@ -913,9 +905,9 @@ impl Engine {
         }
     }
 
-    /// Launches one attempt of a step and downloads its counters (the
-    /// step's one sync). Nothing observable changes on an abort.
-    fn run_step(&mut self, h: usize, n: usize, epoch: u64) -> Result<(), TsdfError> {
+    /// Launches one attempt of a step; returns its counters (the step's one
+    /// sync). Nothing observable changes on an abort.
+    fn run_step(&mut self, h: usize, n: usize, epoch: u64) -> Result<[u64; tc::SC_LEN], TsdfError> {
         let hd = self.heads[h];
         let ix = &self.index;
         let st = tc::StepParams {
@@ -1058,8 +1050,7 @@ impl Engine {
         let mut c = [0u64; tc::SC_LEN];
         dev.dtoh(&mut c, counters)?;
         dev.sync()?;
-        self.s.host_counters = c;
-        Ok(())
+        Ok(c)
     }
 
     /// Doubles the miss set (cold) after it overflowed.
@@ -1300,7 +1291,13 @@ impl Engine {
 
     /// Counts (`tsdf_mc_count`) the meshes of the `n` blocks listed at
     /// `list` in header `h` into `host_nv`/`host_nt`.
-    fn mesh_count(&mut self, h: usize, list: u64, n: usize) -> Result<(), TsdfError> {
+    fn mesh_count(
+        &mut self,
+        p: tc::MeshParamsDev,
+        h: usize,
+        list: u64,
+        n: usize,
+    ) -> Result<(), TsdfError> {
         let dev = &self.dev;
         // sized by the capacity, so a growing volume does not regrow them
         let cap = n.max(self.index.stride);
@@ -1311,8 +1308,7 @@ impl Engine {
         ensure_host(&mut self.s.host_nv, cap);
         ensure_host(&mut self.s.host_nt, cap);
         let ix = &self.index;
-        let (mp, keys, vals, pages, pool_keys) = (
-            self.s.mesh_params.ptr,
+        let (keys, vals, pages, pool_keys) = (
             ix.keys(h),
             ix.vals(h),
             ix.pool(&ix.pages, h),
@@ -1332,9 +1328,7 @@ impl Engine {
             dev.launch(
                 dev.k.mc_count,
                 (n.min(dev.grid as usize)) as u32,
-                &mut args![
-                    mp, keys, vals, pages, pool_keys, tsdf, weight, list, nn, nv, nt, hb, hc
-                ],
+                &mut args![p, keys, vals, pages, pool_keys, tsdf, weight, list, nn, nv, nt, hb, hc],
             )?;
         }
         dev.dtoh(&mut self.s.host_nv[..n], nv)?;
@@ -1368,12 +1362,13 @@ impl Engine {
     /// Emits (`tsdf_mc_emit`) the counted blocks into the output buffers.
     fn mesh_emit(
         &mut self,
+        p: tc::MeshParamsDev,
         h: usize,
         list: u64,
         n: usize,
         totals: (usize, usize),
-        mp: &MeshParams,
     ) -> Result<(), TsdfError> {
+        let (normals, colors) = (p.normals != 0, p.colors != 0);
         let dev = &self.dev;
         let cap = n.max(self.index.stride);
         ensure(dev, &mut self.s.v_off, cap)?;
@@ -1381,10 +1376,10 @@ impl Engine {
         ensure(dev, &mut self.s.live, cap)?;
         ensure(dev, &mut self.s.out_vertices, 3 * totals.0)?;
         ensure(dev, &mut self.s.out_triangles, 3 * totals.1)?;
-        if mp.normals {
+        if normals {
             ensure(dev, &mut self.s.out_normals, 3 * totals.0)?;
         }
-        if mp.colors {
+        if colors {
             ensure(dev, &mut self.s.out_colors, 3 * totals.0)?;
         }
         dev.htod(self.s.v_off.ptr, &self.s.host_v_off[..n])?;
@@ -1404,13 +1399,13 @@ impl Engine {
         dev.htod(self.s.live.ptr, &self.s.host_live)?;
         let ix = &self.index;
         let s = &self.s;
-        let (mpp, pool_keys) = (s.mesh_params.ptr, ix.pool(&ix.pool_keys, h));
+        let pool_keys = ix.pool(&ix.pool_keys, h);
         let (tsdf, weight) = (self.pools.tsdf.ptr, self.pools.weight.ptr);
-        let rgbw = if mp.colors { self.pools.rgbw.ptr } else { 0 };
+        let rgbw = if colors { self.pools.rgbw.ptr } else { 0 };
         let (live, nn, v_off, t_off) = (s.live.ptr, m as u32, s.v_off.ptr, s.t_off.ptr);
         let (ov, ot) = (s.out_vertices.ptr, s.out_triangles.ptr);
-        let on = if mp.normals { s.out_normals.ptr } else { 0 };
-        let oc = if mp.colors { s.out_colors.ptr } else { 0 };
+        let on = if normals { s.out_normals.ptr } else { 0 };
+        let oc = if colors { s.out_colors.ptr } else { 0 };
         let (hb, hc) = (s.hood_bases.ptr, s.hood_conf.ptr);
         // SAFETY: tsdf_mc_emit's signature; outputs hold the counted
         // totals at the uploaded offsets.
@@ -1419,8 +1414,8 @@ impl Engine {
                 dev.k.mc_emit,
                 (m.min(dev.grid as usize)) as u32,
                 &mut args![
-                    mpp, pool_keys, tsdf, weight, rgbw, list, live, nn, v_off, t_off, ov, on, oc,
-                    ot, hb, hc
+                    p, pool_keys, tsdf, weight, rgbw, list, live, nn, v_off, t_off, ov, on, oc, ot,
+                    hb, hc
                 ],
             )?;
         }
@@ -1461,13 +1456,11 @@ impl Engine {
             return Ok(());
         }
         let base = mesh.vertices.len();
-        let params = self.mesh_params(mp, xf, true, base as u32);
-        self.dev
-            .htod(self.s.mesh_params.ptr, std::slice::from_ref(&params))?;
+        let p = self.mesh_params(mp, xf, true, base as u32);
         let list = self.index.pool(&self.index.sorted_pools[hd.half], h);
-        self.mesh_count(h, list, n)?;
+        self.mesh_count(p, h, list, n)?;
         let totals = self.mesh_offsets(n, base)?;
-        self.mesh_emit(h, list, n, totals, mp)?;
+        self.mesh_emit(p, h, list, n, totals)?;
         let (nv, nt) = totals;
         let tb = mesh.triangles.len();
         mesh.vertices.resize(base + nv, [0.0; 3]);
@@ -1560,13 +1553,11 @@ impl Engine {
         dev.sync()?;
         let nd = count[0] as usize;
         if nd > 0 {
-            let params = self.mesh_params(mp, None, false, 0);
-            self.dev
-                .htod(self.s.mesh_params.ptr, std::slice::from_ref(&params))?;
+            let p = self.mesh_params(mp, None, false, 0);
             let list = self.s.dirty_list.ptr;
-            self.mesh_count(h, list, nd)?;
+            self.mesh_count(p, h, list, nd)?;
             let totals = self.mesh_offsets(nd, 0)?;
-            self.mesh_emit(h, list, nd, totals, mp)?;
+            self.mesh_emit(p, h, list, nd, totals)?;
             let s = &mut self.s;
             ensure_host(&mut s.host_dirty, nd.max(self.index.stride));
             ensure_host(&mut s.host_vertices, totals.0);

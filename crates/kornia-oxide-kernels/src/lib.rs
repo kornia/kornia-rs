@@ -63,10 +63,16 @@ mod tests {
             size_of::<tc::PinholeParams>(),
             align_of::<tc::PinholeParams>(),
         );
+        let mesh = (
+            size_of::<tc::MeshParamsDev>(),
+            align_of::<tc::MeshParamsDev>(),
+        );
         let want = [
             ("tsdf_assign_misses", 0, step),
             ("tsdf_integrate_pinhole", 0, step),
             ("tsdf_integrate_pinhole", 1, pin),
+            ("tsdf_mc_count", 0, mesh),
+            ("tsdf_mc_emit", 0, mesh),
             ("tsdf_merge_keys", 0, step),
             ("tsdf_rank_misses", 0, step),
             ("tsdf_touch_pinhole", 0, step),
