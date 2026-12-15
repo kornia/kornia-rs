@@ -16,10 +16,7 @@ fn sorted(v: &[u64]) -> Vec<u64> {
 // the parallel pass runs only inside a pool of >1 thread
 #[test]
 fn tsdf_touch_par_matches_serial() -> R {
-    let pool = crate::parallel::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()?;
-    pool.install(|| -> Result<(), TsdfError> {
+    shared_pool().install(|| -> Result<(), TsdfError> {
         let cam = pinhole(241, 173, 200.0, (0.1, 4.0));
         let small = pinhole(96, 72, 90.0, (0.1, 4.0));
         let wide = pinhole(211, 157, 180.0, (0.2, 4.0));
@@ -110,9 +107,7 @@ fn tsdf_raycast_par_matches_serial() -> R {
     };
     let view = pose(0.02, 0.0, 0.0, [0.03, -0.02, 0.0]);
     let (ps, size) = (&cam.sensor, cam.sensor.size());
-    let pool = crate::parallel::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()?;
+    let pool = shared_pool();
     let bits = |s: &[f32]| s.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
 
     let mut serial = RaycastMaps::new(size, true)?;

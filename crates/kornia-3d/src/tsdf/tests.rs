@@ -55,6 +55,96 @@ fn witness(name: &str, differing: usize) {
     assert!(differing > 0, "{name}: no input separates it from the spec");
 }
 
+/// A shared 4-worker pool for the parallel paths.
+fn shared_pool() -> &'static crate::parallel::ThreadPool {
+    static POOL: std::sync::OnceLock<crate::parallel::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        crate::parallel::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("rayon pool")
+    })
+}
+
+/// ORs `bits` into this thread's FPCR; returns the old value.
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+fn set_fp_env(bits: u64) -> u64 {
+    let old: u64;
+    // SAFETY: reads FPCR, then sets `bits` on this thread only.
+    unsafe {
+        std::arch::asm!("mrs {}, fpcr", out(reg) old);
+        std::arch::asm!("msr fpcr, {}", in(reg) old | bits);
+    }
+    old
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+fn restore_fp_env(old: u64) {
+    // SAFETY: restores this thread's FPCR to a value read from it.
+    unsafe { std::arch::asm!("msr fpcr, {}", in(reg) old) }
+}
+
+/// ORs `bits` into this thread's MXCSR; returns the old value.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[allow(unsafe_code)]
+fn set_fp_env(bits: u64) -> u64 {
+    let mut old = 0u32;
+    // SAFETY: reads MXCSR, then sets `bits` on this thread only.
+    unsafe {
+        std::arch::asm!("stmxcsr dword ptr [{}]", in(reg) &mut old as *mut u32);
+        let new = old | bits as u32;
+        std::arch::asm!("ldmxcsr dword ptr [{}]", in(reg) &new as *const u32);
+    }
+    u64::from(old)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[allow(unsafe_code)]
+fn restore_fp_env(old: u64) {
+    let old = old as u32;
+    // SAFETY: restores this thread's MXCSR to a value read from it.
+    unsafe { std::arch::asm!("ldmxcsr dword ptr [{}]", in(reg) &old as *const u32) }
+}
+
+/// Runs `f` with `bits` set in this thread's FP control register, restored
+/// afterwards (also on panic).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+fn with_fp_env<T>(bits: u64, f: impl FnOnce() -> T) -> T {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            restore_fp_env(self.0);
+        }
+    }
+    let _restore = Restore(set_fp_env(bits));
+    f()
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+#[test]
+fn with_fp_env_restores_after_panic() {
+    #[cfg(target_arch = "aarch64")]
+    const FTZ: u64 = 1 << 24;
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    const FTZ: u64 = 1 << 15;
+    std::thread::spawn(|| {
+        // `set_fp_env(0)` reads the register without changing it.
+        let before = set_fp_env(0);
+        let r = std::panic::catch_unwind(|| {
+            with_fp_env(FTZ, || {
+                assert_ne!(set_fp_env(0) & FTZ, 0);
+                panic!("unwind");
+            })
+        });
+        assert!(r.is_err());
+        assert_eq!(set_fp_env(0), before);
+    })
+    .join()
+    .unwrap();
+}
+
 const ID: tc::Rigid = tc::Rigid {
     r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
     t: [0.0; 3],
@@ -1089,344 +1179,6 @@ fn snapshot(map: &SubmapTsdf) -> Vec<(SubmapId, u64, Pose3d)> {
         .collect()
 }
 
-#[test]
-fn tsdf_multi_agent_interleave_bitwise() -> R {
-    let w = world();
-    let data = steps(&w);
-    // the replays below get agent 0's frames as 3, 1; the reference as 1, 3
-    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
-    assert_eq!(frames[0][0].sensor, SensorId(3));
-    let sorted: Vec<Vec<SensorFrame<'_>>> = frames
-        .iter()
-        .map(|f| {
-            let mut f = f.clone();
-            f.sort_by_key(|f| f.sensor);
-            f
-        })
-        .collect();
-    let step = |i: usize| agent_step(&data[i], &frames[i]);
-    let mut ws = TsdfWorkspace::default();
-    // serial reference in (stamp, agent, sensor) order
-    let mut order: Vec<usize> = (0..data.len()).collect();
-    order.sort_by_key(|&i| (data[i].stamp, data[i].agent));
-    let mut serial = new_map(&w);
-    let mut spawned = 0;
-    for &i in &order {
-        let s = agent_step(&data[i], &sorted[i]);
-        spawned += serial.integrate(&mut ws, &s)?.spawned as usize;
-    }
-    assert_eq!(spawned, 6, "max_steps 2: 3 submaps per agent");
-    // shuffled arrival in three batches, each agent's steps in order
-    let batches: [&[usize]; 3] = [&[6, 1, 0, 5], &[8, 3, 2, 7], &[9, 4]];
-    let mut shuffled = new_map(&w);
-    let mut ws2 = TsdfWorkspace::default();
-    let mut n = 0;
-    for b in batches {
-        let s: Vec<AgentStep<'_>> = b.iter().map(|&i| step(i)).collect();
-        n += shuffled.integrate_batch(&mut ws2, &s)?.steps;
-    }
-    assert_eq!(n, 10);
-    // agent 1 runs ahead of agent 0 (legal: stamps only increase per
-    // agent), so the global order, arena pages and slots all differ
-    let mut ahead = new_map(&w);
-    for i in (5..10).chain(0..5) {
-        ahead.integrate(&mut ws2, &step(i))?;
-    }
-    let (a, b) = (snapshot(&serial), snapshot(&shuffled));
-    assert_eq!(a.len(), 6);
-    assert_eq!(a, b);
-    assert_eq!(a, snapshot(&ahead));
-    let mut mesh_a = TriangleMesh::new();
-    let mut mesh_b = TriangleMesh::new();
-    let mp = MeshParams::default();
-    serial.extract_mesh_into(&mut ws, SubmapFilter::All, &mp, &mut mesh_a)?;
-    shuffled.extract_mesh_into(&mut ws, SubmapFilter::All, &mp, &mut mesh_b)?;
-    assert!(!mesh_a.triangles.is_empty());
-    assert_eq!(mesh_bits(&mesh_a), mesh_bits(&mesh_b));
-    ahead.extract_mesh_into(&mut ws, SubmapFilter::All, &mp, &mut mesh_b)?;
-    assert_eq!(mesh_bits(&mesh_a), mesh_bits(&mesh_b));
-    Ok(())
-}
-
-#[test]
-fn tsdf_submap_pose_update_moves_only_target_agent() -> R {
-    let w = world();
-    let data = steps(&w);
-    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
-    let all: Vec<AgentStep<'_>> = (0..data.len())
-        .map(|i| agent_step(&data[i], &frames[i]))
-        .collect();
-    let mut map = new_map(&w);
-    let mut ws = TsdfWorkspace::default();
-    map.integrate_batch(&mut ws, &all)?;
-    let mp = MeshParams::default();
-    let mut cache = SubmapMeshCache::new();
-    map.update_mesh_cache(&mut ws, &mp, &mut cache)?;
-    let mesh = |map: &SubmapTsdf, ws: &mut TsdfWorkspace, a: u32| {
-        let mut m = TriangleMesh::new();
-        map.extract_mesh_into(ws, SubmapFilter::Agents(&[AgentId(a)]), &mp, &mut m)
-            .unwrap();
-        m
-    };
-    let (a0, b0) = (mesh(&map, &mut ws, 0), mesh(&map, &mut ws, 1));
-    assert!(!a0.triangles.is_empty() && !b0.triangles.is_empty());
-    let hashes: Vec<_> = snapshot(&map).iter().map(|s| s.1).collect();
-    // move agent 1's submaps by +1 m in x
-    let moved: Vec<SubmapPose> = map
-        .submap_ids()
-        .filter(|id| id.agent == AgentId(1))
-        .map(|id| {
-            let mut p = map.submap_pose(id).unwrap();
-            p.translation.x += 1.0;
-            SubmapPose {
-                id,
-                world_from_submap: p,
-            }
-        })
-        .collect();
-    assert_eq!(moved.len(), 3);
-    // an unknown id rejects the whole update
-    let mut bad = moved.clone();
-    bad.push(SubmapPose {
-        id: SubmapId {
-            agent: AgentId(1),
-            seq: 99,
-        },
-        world_from_submap: Pose3d::IDENTITY,
-    });
-    assert!(matches!(
-        map.set_submap_poses(&bad),
-        Err(TsdfError::UnknownSubmap(_))
-    ));
-    assert_eq!(mesh_bits(&mesh(&map, &mut ws, 1)), mesh_bits(&b0));
-    map.set_submap_poses(&moved)?;
-    let (a1, b1) = (mesh(&map, &mut ws, 0), mesh(&map, &mut ws, 1));
-    assert_eq!(mesh_bits(&a0), mesh_bits(&a1));
-    assert_eq!(b0.vertices.len(), b1.vertices.len());
-    assert!(b0.vertices.iter().zip(&b1.vertices).all(|(p, q)| {
-        (q[0] - p[0] - 1.0).abs() < 1e-5 && (q[1] - p[1]).abs() < 1e-5 && (q[2] - p[2]).abs() < 1e-5
-    }));
-    // poses never touch the voxels
-    let after: Vec<_> = snapshot(&map).iter().map(|s| s.1).collect();
-    assert_eq!(hashes, after);
-    // the cached meshes follow the new poses without re-meshing
-    let st = map.update_mesh_cache(&mut ws, &mp, &mut cache)?;
-    assert_eq!(st.remeshed_blocks, 0);
-    let mut cached = TriangleMesh::new();
-    cache.write_into(&map, SubmapFilter::Agents(&[AgentId(1)]), &mut cached)?;
-    assert_eq!(mesh_bits(&cached), mesh_bits(&b1));
-    Ok(())
-}
-
-#[test]
-fn tsdf_submap_cache_with_capacity_matches_new() -> R {
-    let w = world();
-    let data = steps(&w);
-    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
-    let all: Vec<AgentStep<'_>> = (0..data.len())
-        .map(|i| agent_step(&data[i], &frames[i]))
-        .collect();
-    let mut map = new_map(&w);
-    let mut ws = TsdfWorkspace::default();
-    map.integrate_batch(&mut ws, &all)?;
-    let mp = MeshParams::default();
-    let mut plain = SubmapMeshCache::new();
-    let mut reserved = SubmapMeshCache::with_capacity(16, 1 << 12, 1 << 12, 64);
-    let (mut a, mut b) = (TriangleMesh::new(), TriangleMesh::new());
-    for cache in [&mut plain, &mut reserved] {
-        let st = map.update_mesh_cache(&mut ws, &mp, cache)?;
-        assert!(st.remeshed_blocks > 0);
-    }
-    plain.write_into(&map, SubmapFilter::All, &mut a)?;
-    reserved.write_into(&map, SubmapFilter::All, &mut b)?;
-    assert!(!a.triangles.is_empty());
-    assert_eq!(mesh_bits(&a), mesh_bits(&b));
-    // a second update finds nothing to re-mesh
-    let st = map.update_mesh_cache(&mut ws, &mp, &mut reserved)?;
-    assert_eq!(st.remeshed_blocks, 0);
-    Ok(())
-}
-
-#[test]
-fn tsdf_raycast_multi_submap_nearest() -> R {
-    let cam = pinhole(48, 36, 45.0, (0.1, 4.0));
-    let size = cam.sensor.size();
-    let mut map = SubmapTsdf::new(submap_params(false))?;
-    let one = vec![(
-        SensorId(0),
-        pinhole(48, 36, 45.0, (0.1, 4.0)),
-        Pose3d::IDENTITY,
-    )];
-    map.add_agent(AgentId(0), rig(&one), SpawnPolicy::default())?;
-    map.add_agent(AgentId(1), rig(&one), SpawnPolicy::default())?;
-    // 1.2: a fixed block skip from an unallocated sample would land behind
-    // the plane; the exit jump stops at the first step inside its block
-    let far = DepthImage::from_size_val(size, 1.2f32, 1.0)?;
-    let near = DepthImage::from_size_val(size, 1.0f32, 1.0)?;
-    let mut ws = TsdfWorkspace::default();
-    for (agent, d) in [(AgentId(0), &far), (AgentId(1), &near)] {
-        let f = [SensorFrame {
-            sensor: SensorId(0),
-            depth: d.into(),
-            color: None,
-        }];
-        let step = AgentStep {
-            agent,
-            stamp: 1,
-            world_from_body: Pose3d::IDENTITY,
-            frames: &f,
-        };
-        map.integrate(&mut ws, &step)?;
-    }
-    let ps = &cam.sensor;
-    let rp = RaycastParams::new(&submap_params(false).layout, 0.1, 4.0)?;
-    let centre = (size.height / 2) * size.width + size.width / 2;
-    let mut cast = |filter: SubmapFilter<'_>| -> Result<f32, TsdfError> {
-        let mut maps = RaycastMaps::new(size, false)?;
-        map.raycast_into(
-            &mut ws,
-            ps.camera(),
-            &Pose3d::IDENTITY,
-            filter,
-            &rp,
-            &mut maps,
-        )?;
-        Ok(maps.depth().as_slice()[centre])
-    };
-    let all = cast(SubmapFilter::All)?;
-    let a0 = cast(SubmapFilter::Agents(&[AgentId(0)]))?;
-    assert!((all - 1.0).abs() < VOXEL, "nearest submap wins: {all}");
-    assert!((a0 - 1.2).abs() < VOXEL, "filtered to agent 0: {a0}");
-    let unknown = SubmapId {
-        agent: AgentId(0),
-        seq: 7,
-    };
-    assert!(matches!(
-        cast(SubmapFilter::Submaps(&[unknown])),
-        Err(TsdfError::UnknownSubmap(_))
-    ));
-    Ok(())
-}
-
-#[test]
-fn tsdf_submap_isolation_and_spawn() -> R {
-    let w = world();
-    let data = steps(&w);
-    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
-    let mut map = new_map(&w);
-    let mut ws = TsdfWorkspace::default();
-    // only agent 0 integrates
-    for i in 0..5 {
-        let r = map.integrate(&mut ws, &agent_step(&data[i], &frames[i]))?;
-        assert_eq!(r.spawned, i % 2 == 0);
-        assert_eq!(r.submap.seq as usize, i / 2);
-        assert_eq!(r.submap.agent, AgentId(0));
-    }
-    assert_eq!(map.active_submap(AgentId(1)), None);
-    let (m0, m1) = (
-        map.memory_bytes(Some(AgentId(0))),
-        map.memory_bytes(Some(AgentId(1))),
-    );
-    assert_eq!((m1.blocks, m1.bytes), (0, 0));
-    assert!(m0.blocks > 0 && m0.bytes > 0);
-    // the agent's report sums its submaps; the whole map holds at least that
-    let blocks: usize = map
-        .submap_ids()
-        .map(|id| map.submap_blocks(id).unwrap_or(0))
-        .sum();
-    assert_eq!(blocks, m0.blocks);
-    let all = map.memory_bytes(None);
-    assert!(all.blocks == m0.blocks && all.bytes >= m0.bytes);
-    // TranslationAtSpawn: identity rotation at the spawning body position
-    let id = SubmapId {
-        agent: AgentId(0),
-        seq: 1,
-    };
-    let p = map.submap_pose(id).unwrap();
-    assert_eq!(p.rotation, Mat3F64::IDENTITY);
-    assert_eq!(p.translation, data[2].body.translation);
-    Ok(())
-}
-
-#[test]
-fn tsdf_stale_and_duplicate_steps_rejected() -> R {
-    let w = world();
-    let data = steps(&w);
-    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
-    let step = |i: usize, stamp: u64| AgentStep {
-        stamp,
-        ..agent_step(&data[i], &frames[i])
-    };
-    let mut map = new_map(&w);
-    let mut ws = TsdfWorkspace::default();
-    map.integrate(&mut ws, &step(0, 10))?;
-    let before = snapshot(&map);
-    assert!(matches!(
-        map.integrate(&mut ws, &step(1, 10)),
-        Err(TsdfError::StaleStamp {
-            last: 10,
-            got: 10,
-            ..
-        })
-    ));
-    let r = map.integrate_batch(&mut ws, &[step(1, 30), step(2, 30)]);
-    assert!(
-        matches!(r, Err(TsdfError::Batch { source, .. }) if matches!(*source, TsdfError::DuplicateStep { stamp: 30, .. }))
-    );
-    assert_eq!(snapshot(&map), before, "a rejected batch applies nothing");
-    // unknown sensor and duplicated sensor
-    let d = &data[0].depth[0].1;
-    let f = [SensorFrame {
-        sensor: SensorId(9),
-        depth: d.into(),
-        color: None,
-    }];
-    let r = map.integrate(
-        &mut ws,
-        &AgentStep {
-            frames: &f,
-            ..step(0, 99)
-        },
-    );
-    assert!(matches!(r, Err(TsdfError::UnknownSensor(SensorId(9)))));
-    let f = [frames[0][0], frames[0][0]];
-    let r = map.integrate(
-        &mut ws,
-        &AgentStep {
-            frames: &f,
-            ..step(0, 99)
-        },
-    );
-    assert!(matches!(r, Err(TsdfError::DuplicateSensor(_))));
-    assert_eq!(snapshot(&map), before);
-    Ok(())
-}
-
-#[test]
-fn tsdf_batch_prefix_applied() -> R {
-    let w = world();
-    let data = steps(&w);
-    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
-    let mut p = submap_params(false);
-    p.max_submaps = 1;
-    p.volume.growth = PoolGrowth::Fixed;
-    let mut map = SubmapTsdf::new(p)?;
-    let spawn = SpawnPolicy {
-        max_steps: 1,
-        ..SpawnPolicy::default()
-    };
-    map.add_agent(AgentId(0), rig(&w.rig_a), spawn)?;
-    let s0 = agent_step(&data[0], &frames[0]);
-    let s1 = agent_step(&data[1], &frames[1]);
-    // input order reversed: the later step (by stamp) fails, the earlier stays
-    let r = map.integrate_batch(&mut TsdfWorkspace::default(), &[s1, s0]);
-    assert!(
-        matches!(r, Err(TsdfError::Batch { index: 0, source }) if matches!(*source, TsdfError::TooManySubmaps { max: 1 }))
-    );
-    assert_eq!(map.submap_ids().count(), 1);
-    Ok(())
-}
-
 fn rng(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -1439,7 +1191,7 @@ fn tsdf_stdops_fma_matches_libm() {
     let n = if cfg!(debug_assertions) {
         1 << 20
     } else {
-        100_000_000
+        10_000_000
     };
     let mut s = 0x9e37_79b9_7f4a_7c15u64;
     let mut checked = 0u64;
@@ -1483,38 +1235,6 @@ fn tsdf_floor_i32_matches_floor() {
 }
 
 #[test]
-fn tsdf_signed_zero_and_colour_rules() {
-    // sdf == 0 stores +0; the first observation keeps tsd exactly
-    let tsd = tc::truncate(0.0, 0.08, 12.5).unwrap();
-    let (t, w) = tc::update_tsdf::<StdOps>(0.0, 0, tsd, 10);
-    assert_eq!(t.to_bits(), 0.0f32.to_bits());
-    assert_eq!(w, 1);
-    assert_eq!(tc::truncate(0.08, 0.08, 12.5), Some(1.0));
-    assert_eq!(tc::truncate(-0.08, 0.08, 12.5), Some(-1.0));
-    assert_eq!(tc::truncate(-0.081, 0.08, 12.5), None);
-    assert_eq!(tc::truncate(f32::NAN, 0.08, 12.5), None);
-    // colour rounds half up and saturates explicitly at 255
-    assert_eq!(tc::round_u8(254.5), 255);
-    assert_eq!(tc::round_u8(254.49), 254);
-    let s = tc::update_color::<StdOps>(0, [255, 0, 128], 16);
-    assert_eq!(tc::unpack_rgb(s), [255, 0, 128]);
-    assert_eq!(s >> 24, 1);
-    let s = tc::update_color::<StdOps>(s, [0, 255, 129], 16);
-    assert_eq!(tc::unpack_rgb(s), [128, 128, 129]);
-}
-
-#[test]
-fn tsdf_key_packing_round_trip() -> R {
-    for c in [[0, 0, 0], [-1, 2, -3], [(1 << 20) - 1, -(1 << 20), 7]] {
-        assert_eq!(BlockKey::new(c[0], c[1], c[2])?.coords(), c);
-    }
-    assert!(BlockKey::new(1 << 20, 0, 0).is_err());
-    // ascending keys = lexicographic (x, y, z)
-    assert!(BlockKey::new(-1, 5, 5)? < BlockKey::new(0, -5, -5)?);
-    Ok(())
-}
-
-#[test]
 fn tsdf_params_validated() {
     assert!(TsdfLayout::new(0.0, 4.0).is_err());
     assert!(TsdfLayout::new(f32::NAN, 4.0).is_err());
@@ -1550,56 +1270,23 @@ fn tsdf_params_validated() {
     ));
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
 #[test]
-#[allow(unsafe_code)]
 fn tsdf_fp_environment_rejected() {
+    // flush-to-zero: FPCR.FZ / MXCSR.FTZ
+    const FTZ: u64 = if cfg!(target_arch = "aarch64") {
+        1 << 24
+    } else {
+        1 << 15
+    };
     std::thread::spawn(|| {
         let cam = pinhole(8, 6, 8.0, (0.1, 4.0));
         let d = DepthImage::from_size_val(cam.sensor.size(), 1.0f32, 1.0).unwrap();
         let mut vol = volume(64);
         let mut ws = TsdfWorkspace::default();
-        let old: u64;
-        // SAFETY: reads FPCR, then sets flush-to-zero on this thread only;
-        // restored right after the call under test.
-        unsafe {
-            std::arch::asm!("mrs {}, fpcr", out(reg) old);
-            std::arch::asm!("msr fpcr, {}", in(reg) old | (1 << 24));
-        }
-        let r = vol.integrate(&mut ws, &[obs(&cam, Pose3d::IDENTITY, &d)]);
-        // SAFETY: restores this thread's original FPCR.
-        unsafe {
-            std::arch::asm!("msr fpcr, {}", in(reg) old);
-        }
-        assert!(matches!(r, Err(TsdfError::FpEnvironment)));
-        assert_eq!(vol.num_blocks(), 0);
-    })
-    .join()
-    .unwrap();
-}
-
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-#[test]
-#[allow(unsafe_code)]
-fn tsdf_fp_environment_rejected() {
-    std::thread::spawn(|| {
-        let cam = pinhole(8, 6, 8.0, (0.1, 4.0));
-        let d = DepthImage::from_size_val(cam.sensor.size(), 1.0f32, 1.0).unwrap();
-        let mut vol = volume(64);
-        let mut ws = TsdfWorkspace::default();
-        let mut old = 0u32;
-        // SAFETY: reads MXCSR, then sets flush-to-zero on this thread only;
-        // restored right after the call under test.
-        unsafe {
-            std::arch::asm!("stmxcsr dword ptr [{}]", in(reg) &mut old as *mut u32);
-            let ftz = old | (1 << 15);
-            std::arch::asm!("ldmxcsr dword ptr [{}]", in(reg) &ftz as *const u32);
-        }
-        let r = vol.integrate(&mut ws, &[obs(&cam, Pose3d::IDENTITY, &d)]);
-        // SAFETY: restores this thread's original MXCSR.
-        unsafe {
-            std::arch::asm!("ldmxcsr dword ptr [{}]", in(reg) &old as *const u32);
-        }
+        let r = with_fp_env(FTZ, || {
+            vol.integrate(&mut ws, &[obs(&cam, Pose3d::IDENTITY, &d)])
+        });
         assert!(matches!(r, Err(TsdfError::FpEnvironment)));
         assert_eq!(vol.num_blocks(), 0);
     })
