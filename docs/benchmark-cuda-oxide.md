@@ -6,6 +6,7 @@ One row per kernel (and arch), plus a short section. Method:
 | Kernel | Arch | Byte-exact vs CPU | GPU 4K (ms) | CPU 4K (ms) | vs main's NVRTC (4K) |
 |---|---|---|---:|---:|---:|
 | `gray_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.346 | 1.24-2.29 | 0.999 min, 0.998 median (clocks locked) |
+| `sepia_from_rgb_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.3884–0.3888 | 1.8053–2.0072 | 1.034× median time (unlocked) |
 
 ## System
 
@@ -80,3 +81,19 @@ loads, one u32 store, byte tail. Replaces main's NVRTC kernel of the same name.
   2.19x slower at 4K (0.761 ms) and 2.1x at 1080p; 8 px/thread (three u64 or
   six u32 loads, all loads first) is 0.99x at 4K and 0.99-1.00x at 1080p,
   under the 10% bar. 4 px/thread already streams at ~96 GB/s.
+
+## `sepia_from_rgb_u8`
+
+Each thread reads and writes three aligned words for four RGB pixels. The final
+one to three pixels use byte accesses. The cuda-oxide and forced NVRTC tests
+compare the Q8 transform with the public CPU function byte for byte.
+
+On an RTX 4050 Laptop GPU (WSL, CUDA 12.6), `bench_cuda_oxide` ran the same
+harness on `3cd1124` and the port, in base/head/head/base order. The two 4K
+GPU medians were 0.3756 and 0.3760 ms for NVRTC and 0.3884 and 0.3888 ms for
+cuda-oxide. The minima overlapped within 0.001 ms. Clocks were unlocked.
+
+In a separate 4K color-twist comparison, the median was 0.2913 ms for the
+cuda-oxide entry and 0.2826 ms for NPP 12.3.1. The maximum output difference
+was one intensity level. The locked-clock Orin comparison with
+`scripts/cuda-oxide/orin-test-bench.sh --base origin/main` is still pending.

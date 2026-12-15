@@ -3,6 +3,69 @@
 
 use cuda_device::{kernel, thread};
 
+// Mirror color/sepia.rs::Q and sepia_u8_scalar's round-half-up bias.
+// Input and output pack R, G, B into the low three bytes, least significant first.
+#[inline(always)]
+fn sepia_q8(rgb: u32) -> u32 {
+    const RED: [u32; 3] = [101, 197, 48];
+    const GREEN: [u32; 3] = [89, 176, 43];
+    const BLUE: [u32; 3] = [70, 137, 34];
+    const ROUND_Q8: u32 = 1 << 7;
+
+    let r = rgb & 255;
+    let g = (rgb >> 8) & 255;
+    let b = (rgb >> 16) & 255;
+    let channel = |[wr, wg, wb]: [u32; 3]| ((wr * r + wg * g + wb * b + ROUND_Q8) >> 8).min(255);
+    channel(RED) | (channel(GREEN) << 8) | (channel(BLUE) << 16)
+}
+
+/// Apply the Q8 sepia matrix to four interleaved RGB8 pixels per thread.
+///
+/// # Safety
+///
+/// `launch_map` checks that both pointers are word-aligned, each buffer spans
+/// at least `3 * npixels` bytes and that byte count fits in a `u32`.
+#[kernel]
+pub unsafe fn sepia_from_rgb_u8(src: *const u8, dst: *mut u8, npixels: u32) {
+    let quad = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
+    let first = quad * 4;
+    if first >= npixels {
+        return;
+    }
+
+    // SAFETY: a full group spans exactly three aligned words. The last
+    // partial group accesses only the three bytes of each remaining pixel.
+    unsafe {
+        if npixels - first >= 4 {
+            let input = src.cast::<u32>().add((quad * 3) as usize);
+            let output = dst.cast::<u32>().add((quad * 3) as usize);
+            let a = *input;
+            let b = *input.add(1);
+            let c = *input.add(2);
+
+            // Pixels 1 and 2 straddle word boundaries in the 12-byte group.
+            let p0 = sepia_q8(a);
+            let p1 = sepia_q8((a >> 24) | (b << 8));
+            let p2 = sepia_q8((b >> 16) | (c << 16));
+            let p3 = sepia_q8(c >> 8);
+            *output = p0 | (p1 << 24);
+            *output.add(1) = (p1 >> 8) | (p2 << 16);
+            *output.add(2) = (p2 >> 16) | (p3 << 8);
+        } else {
+            for i in first..npixels {
+                let offset = (3 * i) as usize;
+                let r = *src.add(offset) as u32;
+                let g = *src.add(offset + 1) as u32;
+                let b = *src.add(offset + 2) as u32;
+                let pixel = sepia_q8(r | (g << 8) | (b << 16));
+                *dst.add(offset) = pixel as u8;
+                *dst.add(offset + 1) = (pixel >> 8) as u8;
+                *dst.add(offset + 2) = (pixel >> 16) as u8;
+            }
+        }
+    }
+}
+
 // OpenCV Q14 BT.601 weights; mirror `RW_Q14`/`GW_Q14`/`BW_Q14`/`Q14_GRAY_HALF`
 // in `crates/kornia-imgproc/src/color/gray/kernels.rs`.
 const WR: u32 = 4899;
