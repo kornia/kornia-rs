@@ -360,8 +360,8 @@ const MAX_TRUNC_VOXELS: f32 = 64.0;
 
 impl TsdfLayout {
     /// Validates and derives the grid constants: `voxel_size` in metres,
-    /// in `[1e-4, 10]`; `trunc_voxels` in `[1, 64]` (VoxelBlockGrid's
-    /// `trunc_voxel_multiplier`); `truncation() = trunc_voxels * voxel_size`.
+    /// in `[1e-4, 10]`; `trunc_voxels` in `[1, 64]`;
+    /// `truncation() = trunc_voxels * voxel_size`.
     ///
     /// # Errors
     ///

@@ -523,18 +523,17 @@ pub(crate) fn level_out(level: &mut RgbdLevel) -> Result<RayOut<'_>, TsdfError> 
 impl TsdfVolume {
     /// Raycasts a pinhole view of the volume (the maps set its size).
     ///
-    /// A ray marches only the camera-z range of the blocks projecting onto
-    /// its 8x8 tile, widened by a voxel, within `[depth_min, depth_max)`;
-    /// an empty tile misses. Views of one call share that range map, so a
-    /// view's hit can move within a voxel with the others. An unallocated
-    /// block is stepped past, to the first one-voxel step beyond it (at least
-    /// one), without jumping a block the ray crosses; the
-    /// step is one voxel below the weight threshold, else
-    /// `max(tsdf * truncation, voxel_size)`. The hit is the first
-    /// `tsdf >= 0 -> tsdf < 0` crossing of valid samples, refined linearly;
-    /// the normal is the trilinear gradient of the 8 neighbours (zero unless
-    /// all are valid), in the camera frame, facing the camera. Rows run in
-    /// parallel inside a pool, see
+    /// A ray marches only the camera-z range of the blocks projecting onto its
+    /// 8x8 tile, widened by a voxel, within `[depth_min, depth_max)`; an empty
+    /// tile misses. Views of one call share that range map, so a view's hit can
+    /// move within a voxel with the others. An unallocated block is stepped
+    /// past, to the first one-voxel step beyond it (at least one), without
+    /// jumping a block the ray crosses; the step is one voxel below the weight
+    /// threshold, else `max(tsdf * truncation, voxel_size)`. The hit is the
+    /// first `tsdf >= 0 -> tsdf < 0` crossing of consecutive valid samples,
+    /// refined linearly; the normal is the trilinear gradient of the 8
+    /// neighbours (zero unless all are valid), in the camera frame, facing the
+    /// camera. Rows run in parallel inside a pool, see
     /// [threads](crate::tsdf#threads-and-floating-point).
     ///
     /// # Errors
