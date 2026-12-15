@@ -185,37 +185,14 @@ impl Estimator for LiftedAp3pEstimator {
     }
 }
 
-/// A RANSAC sampler that draws only from the first `prefix` samples.
-///
-/// Uses its own splitmix64 state, so a seed gives the same draws on every
-/// platform.
-pub struct PrefixSampler {
+/// Only used with the validated prefix and fixed sample size of lifted AP3P.
+/// Its splitmix64 state gives the same draws on every platform.
+struct PrefixSampler {
     state: u64,
     prefix: usize,
 }
 
 impl PrefixSampler {
-    /// A sampler over `[0, prefix)` seeded with `seed`.
-    ///
-    /// # Arguments
-    ///
-    /// * `seed` - Initial splitmix64 state.
-    /// * `prefix` - Draws come from `[0, min(prefix, n))`.
-    ///
-    /// # Returns
-    ///
-    /// The sampler.
-    ///
-    /// # Errors
-    ///
-    /// This function is infallible.
-    pub fn new(seed: u64, prefix: usize) -> Self {
-        Self {
-            state: seed,
-            prefix,
-        }
-    }
-
     fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
@@ -231,12 +208,10 @@ impl PrefixSampler {
 }
 
 impl Sampler for PrefixSampler {
-    /// Floyd's combination algorithm over `[0, min(prefix, n))`. When `out` is
-    /// longer than that population, only its first `population` entries are drawn.
+    /// Floyd's combination algorithm over the hypothesis camera's matches.
     fn sample(&mut self, n: usize, out: &mut [usize]) {
-        let population = self.prefix.min(n);
-        let k = out.len();
-        for (filled, j) in (population.saturating_sub(k)..population).enumerate() {
+        debug_assert!(out.len() <= self.prefix && self.prefix <= n);
+        for (filled, j) in (self.prefix - out.len()..self.prefix).enumerate() {
             let t = self.below(j + 1);
             out[filled] = if out[..filled].contains(&t) { j } else { t };
         }
@@ -257,7 +232,7 @@ impl Sampler for PrefixSampler {
 ///
 /// * `matches` - All matches, hypothesis camera first.
 /// * `hypothesis_count` - Length of the prefix to draw from.
-/// * `threshold_px` - Inlier threshold in pixels.
+/// * `threshold_px` - Finite, non-negative inlier threshold in pixels.
 /// * `max_iterations` - Number of draws.
 /// * `seed` - Sampler seed.
 ///
@@ -269,8 +244,8 @@ impl Sampler for PrefixSampler {
 /// # Errors
 ///
 /// [`PnPError::InsufficientCorrespondences`] when the prefix has fewer than 3
-/// matches; [`PnPError::InvalidInput`] when the prefix rays do not all share
-/// one origin (the prefix spans cameras, so no triple would give a pose).
+/// matches. [`PnPError::InvalidInput`] when the prefix rays do not all share
+/// one origin or `threshold_px` is negative or non-finite.
 ///
 /// # Example
 ///
@@ -305,6 +280,11 @@ pub fn ransac_lifted_ap3p(
     max_iterations: usize,
     seed: u64,
 ) -> Result<Option<RigPnPResult>, PnPError> {
+    if !threshold_px.is_finite() || threshold_px < 0.0 {
+        return Err(PnPError::InvalidInput(format!(
+            "RANSAC threshold must be finite and non-negative, got {threshold_px}"
+        )));
+    }
     let prefix = hypothesis_count.min(matches.len());
     if prefix < LiftedAp3pEstimator::SAMPLE_SIZE {
         return Err(PnPError::InsufficientCorrespondences {
@@ -335,7 +315,10 @@ pub fn ransac_lifted_ap3p(
         &ThresholdConsensus {
             threshold: threshold_sq,
         },
-        &mut PrefixSampler::new(seed, prefix),
+        &mut PrefixSampler {
+            state: seed,
+            prefix,
+        },
         matches,
         &config,
     );
@@ -469,7 +452,10 @@ mod tests {
 
     #[test]
     fn the_sampler_draws_distinct_indices_from_its_prefix() {
-        let mut sampler = PrefixSampler::new(3, 7);
+        let mut sampler = PrefixSampler {
+            state: 3,
+            prefix: 7,
+        };
         let mut out = [0usize; 3];
         for _ in 0..1000 {
             sampler.sample(100, &mut out);
@@ -561,15 +547,30 @@ mod tests {
     }
 
     #[test]
+    fn rig_threshold_must_be_finite_and_non_negative() {
+        let m = ray_match(&Pose3d::IDENTITY, Vec3F64::new(0.1, 0.2, 3.0));
+        let run = |threshold| ransac_lifted_ap3p(&[m; 3], 3, threshold, 1, 0);
+        for threshold in [-4.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                matches!(run(threshold), Err(PnPError::InvalidInput(_))),
+                "{threshold}"
+            );
+        }
+        assert!(run(0.0).is_ok());
+    }
+
+    #[test]
     fn too_few_hypothesis_matches_are_refused() {
         let m = ray_match(&Pose3d::IDENTITY, Vec3F64::new(0.1, 0.2, 3.0));
-        assert!(matches!(
-            ransac_lifted_ap3p(&[m; 10], 2, 4.0, 300, 0),
-            Err(PnPError::InsufficientCorrespondences {
-                required: 3,
-                actual: 2
-            })
-        ));
+        for (len, prefix) in [(10, 2), (2, 10)] {
+            assert!(matches!(
+                ransac_lifted_ap3p(&[m; 10][..len], prefix, 4.0, 300, 0),
+                Err(PnPError::InsufficientCorrespondences {
+                    required: 3,
+                    actual: 2
+                })
+            ));
+        }
     }
 
     #[test]

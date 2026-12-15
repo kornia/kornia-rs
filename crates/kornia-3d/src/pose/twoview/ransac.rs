@@ -948,15 +948,16 @@ where
 /// solver. Returns the result in **metric (camera) space** — i.e. the model
 /// satisfies `x̂2ᵀ E x̂1 = 0` for normalized correspondences `x̂ = K⁻¹ x_h`.
 ///
-/// Why prefer this over `ransac_fundamental` + `essential_from_fundamental`
-/// when intrinsics are known:
-/// - **Smaller sample size (5 vs 8)** → fewer iterations needed for the same
-///   confidence. At 30% inlier rate, 5pt needs ~568 iters vs 8pt's ~4600 for
-///   99% confidence (8× fewer draws).
-/// - **No (σ, σ, 0) clipping**: 8pt → F → E projects onto the essential
-///   manifold *after* decomposition, losing structure. 5pt stays on the
-///   manifold throughout, giving 2-10× lower rotation error on small-motion
-///   / narrow-baseline pairs (the SLAM bootstrap regime).
+/// With known intrinsics, the five-point solver estimates an essential
+/// matrix directly. [`ransac_fundamental`] draws seven matches per hypothesis
+/// and uses the eight-point solver for local refinement.
+///
+/// At 30% inliers, the large-population approximation for a 99% chance of
+/// drawing at least one all-inlier sample of size `s` is
+/// `ceil(ln(0.01) / ln(1 - 0.3^s))` uniform draws. This gives 1,893 draws
+/// for five matches, 21,055 for seven, and 70,188 for eight
+/// ([`ransac_fundamental_8point`]). The adaptive bound accounts for sampling
+/// without replacement within each draw.
 ///
 /// Each minimal sample produces up to 10 candidate Es; we score every
 /// candidate via Sampson distance in **pixel** space (after mapping
