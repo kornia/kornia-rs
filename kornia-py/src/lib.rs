@@ -1,3 +1,6 @@
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 // Special/internal
 pub(crate) mod backing;
 pub(crate) mod numpy_view;

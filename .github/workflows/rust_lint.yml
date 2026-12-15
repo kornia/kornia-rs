@@ -107,11 +107,11 @@ jobs:
         run: test -z "$(git ls-files ':(icase)*.ptx' ':(icase)*.cubin')"
 
       # Pinned to match the toolchain pixi provides for the `Clippy` job above
-      # (`rust = ">=1.76"` currently resolves to 1.96). Tracking `stable` meant a
+      # (`rust = "1.98.*"`, locked to 1.98.1). Tracking `stable` meant a
       # compiler release could introduce a lint and fail this job on every open
       # PR without any source change - Rust 1.98's `chunks_exact_to_as_chunks`
       # did exactly that. Bump this deliberately, together with pixi's rust pin.
-      - uses: dtolnay/rust-toolchain@ebb3d1676050bfd0971c36c1e215b5751473994d # 1.96.0
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98.1
         with:
           components: clippy
           targets: aarch64-unknown-none,thumbv7em-none-eabihf
