@@ -129,6 +129,7 @@ shows the conversion.
 Both sides run KISS-ICP's default configuration:
 * constant-velocity deskew;
 * 1.0 m voxels and a 100 m max range;
+* two downsampling passes, at 0.5 and 1.5 voxels;
 * 20 points per map voxel;
 * the adaptive threshold;
 * point-to-point ICP with a Geman-McClure kernel, 500 iterations at most,
@@ -137,7 +138,8 @@ Both sides run KISS-ICP's default configuration:
 The stages and their order match. The two do not give bit-identical
 trajectories: our downsampling keeps the first point per voxel in a fixed
 hash-table order, KISS-ICP's in its own. That order matters, because a sorted
-order biases the second, coarser downsampling pass towards one voxel edge:
+order biases the second, coarser downsampling pass towards one voxel edge
+(single runs of `examples/lidar_odometry`):
 
 | first-point order | drift % | ATE m |
 |---|---:|---:|
