@@ -104,6 +104,39 @@ fn constant_velocity_endpoints() {
 }
 
 #[test]
+fn constant_velocity_handles_reciprocal_overflow() {
+    let delta = SE3F64::exp(v([2.0, 0.0, 0.0]), v([0.0; 3]));
+    let point = v([0.0; 3]);
+    let duration = 1e-320;
+    let pose_at = constant_velocity(delta, 0.0, duration);
+
+    assert_eq!((pose_at(0.0) * point).to_array(), [0.0; 3]);
+    assert_eq!(
+        (pose_at(duration / 2.0) * point).to_array(),
+        [1.0, 0.0, 0.0]
+    );
+    assert_eq!((pose_at(duration) * point).to_array(), [2.0, 0.0, 0.0]);
+}
+
+#[test]
+fn constant_velocity_invalid_span_is_identity() {
+    let delta = SE3F64::exp(v([0.4, 0.1, -0.2]), v([0.1, 0.2, -0.3]));
+    let identity = SE3F64::IDENTITY.matrix().to_cols_array();
+    for time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for (start, end) in [(time, 1.0), (0.0, time)] {
+            let pose = constant_velocity(delta, start, end)(0.5);
+            assert_eq!(
+                pose.matrix().to_cols_array(),
+                identity,
+                "span {start}..{end}"
+            );
+        }
+    }
+    let reversed = constant_velocity(delta, 1.0, 0.0)(0.5);
+    assert_eq!(reversed.matrix().to_cols_array(), identity);
+}
+
+#[test]
 fn merge_maps_each_sensor_and_keeps_times() {
     let a = Scan::new(vec![[1.0, 0.0, 0.0]], vec![0.01], Some(vec![5.0])).unwrap();
     let b = Scan::new(
@@ -349,6 +382,64 @@ fn closed_form_nan_bound_keeps_nothing() {
 }
 
 #[test]
+fn laser_scan_rejects_non_finite_angles() {
+    let scan = laser(vec![1.0, 2.0], vec![]);
+    let points = scan.to_scan().unwrap();
+    assert_eq!(points.len(), 2);
+    assert!(points.points().iter().flatten().all(|x| x.is_finite()));
+
+    for angle in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut invalid = scan.clone();
+        invalid.angle_min = angle;
+        assert_eq!(
+            invalid.to_scan(),
+            Err(LidarError::NonFiniteAngle { field: "angle_min" })
+        );
+
+        let mut invalid = scan.clone();
+        invalid.angle_increment = angle;
+        assert_eq!(
+            invalid.to_scan(),
+            Err(LidarError::NonFiniteAngle {
+                field: "angle_increment"
+            })
+        );
+    }
+}
+
+#[test]
+fn laser_scan_validates_header_angles_on_empty_scans() {
+    let empty = LaserScan::default();
+    assert!(empty.to_scan().unwrap().is_empty());
+
+    let empty = LaserScan {
+        time_increment: f32::NAN,
+        ..empty
+    };
+    assert!(empty.to_scan().unwrap().is_empty());
+
+    let invalid_min = LaserScan {
+        angle_min: f32::NAN,
+        ..empty.clone()
+    };
+    assert_eq!(
+        invalid_min.to_scan(),
+        Err(LidarError::NonFiniteAngle { field: "angle_min" })
+    );
+
+    let invalid_increment = LaserScan {
+        angle_increment: f32::INFINITY,
+        ..empty
+    };
+    assert_eq!(
+        invalid_increment.to_scan(),
+        Err(LidarError::NonFiniteAngle {
+            field: "angle_increment"
+        })
+    );
+}
+
+#[test]
 fn laser_scan_rejects_non_finite_time_increment() {
     for dt in [f32::NAN, f32::INFINITY] {
         let mut l = laser(vec![1.0; 4], vec![]);
@@ -406,4 +497,135 @@ fn closed_form_keeps_points_on_bounds() {
     let scan = Scan::new(vec![[1.0, 0.0, 0.0], [4.0, 0.0, 0.0]], vec![0.0; 2], None).unwrap();
     let out = scan.deskew_constant_velocity(SE3F64::IDENTITY, 1.0, 0.0, 1.0..=4.0);
     assert_eq!(out.len(), 2);
+}
+
+/// `deskew_first_per_voxel` against deskew then `first_per_voxel`.
+fn assert_fused(scan: &Scan, delta: SE3F64, range: RangeInclusive<f64>, voxel: f64, tag: &str) {
+    let frame = scan.deskew_constant_velocity(delta, 1.0, 1.0, range.clone());
+    assert_eq!(
+        scan.deskew_first_per_voxel(delta, 1.0, 1.0, range, voxel)
+            .unwrap(),
+        crate::voxel::first_per_voxel(frame.points(), voxel).unwrap(),
+        "{tag}"
+    );
+}
+
+/// The fused pass equals the two passes on random sweeps: one point, many
+/// chunks, runs within a voxel, a voxel repeated in a later chunk, NaN
+/// points, small and large rotations, crops; both table branches.
+#[test]
+fn deskew_first_per_voxel_matches_the_two_passes() {
+    let mut s = 3u64;
+    let mut rnd = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 11) as f64 / (1u64 << 53) as f64
+    };
+    // (points, extent): 20000 points in 6 m reach the sparse branch at 1 m
+    // voxels (few candidates), 20000 in 40 m the dense one at 0.25 m.
+    for (len, extent) in [(1, 5.0), (5000, 3.0), (20000, 40.0), (20000, 6.0)] {
+        let mut pts: Vec<[f64; 3]> = (0..len)
+            .map(|_| {
+                [
+                    rnd() * extent - extent / 2.0 + 1.0,
+                    rnd() * extent - extent / 2.0,
+                    rnd() * 2.0,
+                ]
+            })
+            .collect();
+        let mut times: Vec<f64> = (0..len).map(|i| i as f64 / len as f64).collect();
+        for i in (1..len).step_by(4) {
+            pts[i] = pts[i - 1];
+            times[i] = times[i - 1];
+        }
+        if len > 1 {
+            pts[len / 2] = [f64::NAN, 0.0, 0.0];
+        }
+        // Same point, same time: the same voxel after deskew, in another chunk.
+        if len > PAR_CHUNK {
+            pts[len - 1] = pts[0];
+            times[len - 1] = times[0];
+        }
+        let scan = Scan::new(pts, times, None).unwrap();
+        for (w, range) in [
+            (1e-9, 0.0..=100.0),
+            (0.3, 0.5..=10.0),
+            (2.0, 0.0..=f64::INFINITY),
+            (0.3, 5.0..=1.0),
+            (0.3, f64::NAN..=10.0),
+        ] {
+            let delta = SE3F64::exp(v([0.4, -0.1, 0.05]), v([0.01, -0.02, w]));
+            for voxel in [0.25, 1.0] {
+                assert_fused(
+                    &scan,
+                    delta,
+                    range.clone(),
+                    voxel,
+                    &format!("{len} {extent} {w} {range:?} {voxel}"),
+                );
+            }
+        }
+    }
+    let scan = Scan::new(vec![[1.0, 0.0, 0.0]], vec![0.0], None).unwrap();
+    assert!(scan
+        .deskew_first_per_voxel(SE3F64::IDENTITY, 1.0, 0.0, 0.0..=1.0, 0.0)
+        .is_err());
+}
+
+/// A point the crop keeps but with no voxel key still sizes the table: 4097
+/// kept points need 16384 slots, 4096 only 8192, and the order differs.
+#[test]
+fn deskew_first_per_voxel_counts_keyless_points() {
+    let mut pts: Vec<[f64; 3]> = (0..4096)
+        .map(|i| {
+            [
+                1.0 + (i % 64) as f64 * 0.7,
+                1.0 + (i / 64) as f64 * 0.7,
+                0.0,
+            ]
+        })
+        .collect();
+    pts.push([1e7, 0.0, 0.0]);
+    let times = vec![0.0; pts.len()];
+    let scan = Scan::new(pts, times, None).unwrap();
+    assert_fused(&scan, SE3F64::IDENTITY, 0.0..=f64::INFINITY, 0.5, "keyless");
+    let frame = scan.deskew_constant_velocity(SE3F64::IDENTITY, 1.0, 1.0, 0.0..=f64::INFINITY);
+    assert_eq!(frame.len(), 4097);
+}
+
+/// The sparse branch with colliding home slots: 12 voxels whose keys share
+/// two home slots of the 1024-slot table, 40 points each, in one chunk.
+#[test]
+fn deskew_first_per_voxel_sparse_replays_collisions() {
+    let (len, log2): (usize, u32) = (480, 10);
+    assert_eq!((2 * len).next_power_of_two(), 1 << log2);
+    let home = |c: [i32; 3]| tc::hash_slot(tc::pack_block_key(c), log2);
+    let target = home([1, 1, 1]);
+    let mut voxels = Vec::new();
+    for x in 1..2000 {
+        for y in 1..64 {
+            let c = [x, y, 1];
+            let h = home(c);
+            if (h == target || h == (target + 1) % 1024) && voxels.len() < 12 {
+                voxels.push(c);
+            }
+        }
+    }
+    assert_eq!(voxels.len(), 12);
+    assert!(SPARSE_RATIO * voxels.len() <= 1 << log2);
+    // Interleave the voxels so later points repeat earlier keys.
+    let pts: Vec<[f64; 3]> = (0..len)
+        .map(|i| {
+            let c = voxels[(i * 7) % 12];
+            let f = (i / 12) as f64 / 41.0;
+            [
+                c[0] as f64 + 0.1 + 0.8 * f,
+                c[1] as f64 + 0.5,
+                c[2] as f64 + 0.5,
+            ]
+        })
+        .collect();
+    let scan = Scan::new(pts, vec![0.0; len], None).unwrap();
+    assert_fused(&scan, SE3F64::IDENTITY, 0.0..=f64::INFINITY, 1.0, "sparse");
 }

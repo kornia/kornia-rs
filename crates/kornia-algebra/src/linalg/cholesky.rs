@@ -1,4 +1,8 @@
 use crate::{Mat3F32, Vec3F32};
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 
 /// Computes the Cholesky decomposition of a symmetric positive definite 3x3 matrix.
 ///

@@ -231,6 +231,15 @@ pub(crate) fn mesh_block(
     let b = tc::BLOCK_DIM;
     let n = b + 3;
     let bc = tc::unpack_block_key(key);
+    ws.reserve_block_mesh(params.normals, params.colors);
+    // every cube has its first corner in the block: none without a valid voxel
+    let Some(base) = view.index.block_base(key) else {
+        return;
+    };
+    let weights = &view.pools.weight[base..base + tc::BLOCK_VOXELS];
+    if weights.iter().all(|&w| w < params.weight_threshold) {
+        return;
+    }
     load_neighbourhood(view, bc, params.weight_threshold, params.colors, ws);
 
     let edges = tc::BLOCK_EDGES;
@@ -244,7 +253,6 @@ pub(crate) fn mesh_block(
     }
     ws.edge_epoch += 1;
     let epoch = ws.edge_epoch;
-    ws.reserve_block_mesh(params.normals, params.colors);
 
     // cubes in ascending lx + B * (ly + B * lz); mark the edges they use
     let mut cube = 0u32;
@@ -269,6 +277,10 @@ pub(crate) fn mesh_block(
                 cube += 1;
             }
         }
+    }
+
+    if ws.cubes.is_empty() {
+        return;
     }
 
     // one vertex per used edge, ascending edge index

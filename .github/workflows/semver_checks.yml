@@ -27,8 +27,8 @@ jobs:
         with:
           fetch-depth: 0 # compute merge-base and baseline rustdoc against target branch
           persist-credentials: false
-      # Matches rust_lint.yml; 1.96.0 emits rustdoc JSON v57 (supported by 0.52.0).
-      - uses: dtolnay/rust-toolchain@ebb3d1676050bfd0971c36c1e215b5751473994d # 1.96.0
+      # Matches rust_lint.yml; 1.98.1 emits rustdoc JSON v60 (supported by 0.52.0).
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98.1
       - uses: ./.github/actions/setup-rust-cache
         with:
           with-sccache: "true"

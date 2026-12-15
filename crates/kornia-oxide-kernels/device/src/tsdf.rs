@@ -1174,7 +1174,7 @@ unsafe fn neighbour_base(
 #[launch_contract(domain = 1, block = (256, 1, 1))]
 #[kernel]
 pub unsafe fn tsdf_mc_count(
-    mp: *const tc::MeshParamsDev,
+    p: tc::MeshParamsDev,
     keys: *const u64,
     vals: *const u32,
     pages: *const u32,
@@ -1194,7 +1194,6 @@ pub unsafe fn tsdf_mc_count(
     // SAFETY: the launcher upholds the layout above; shared indices are
     // below their sizes (8 warps).
     unsafe {
-        let p = *mp;
         let bases = SharedArray::as_raw_mut_ptr(&raw mut BASES);
         let (cubes, edges) = (CUBES as u32, EDGES as u32);
         let tid = thread::threadIdx_x();
@@ -1268,7 +1267,7 @@ pub unsafe fn tsdf_mc_count(
 /// `v_off[e]`/`t_off[e]` (vertices in ascending edge index, triangles in
 /// cube then table order, wound `(i0, i2, i1)`), indices global
 /// (`index_base + v_off + local`) or block-local.
-/// Normals and colours are written when `mp` asks for them.
+/// Normals and colours are written when `p` asks for them.
 ///
 /// # Safety
 ///
@@ -1282,7 +1281,7 @@ pub unsafe fn tsdf_mc_count(
 #[launch_contract(domain = 1, block = (256, 1, 1))]
 #[kernel]
 pub unsafe fn tsdf_mc_emit(
-    mp: *const tc::MeshParamsDev,
+    p: tc::MeshParamsDev,
     pool_keys: *const u64,
     tsdf: *const f32,
     weight: *const u16,
@@ -1308,7 +1307,6 @@ pub unsafe fn tsdf_mc_emit(
     // SAFETY: the launcher upholds the layout above; shared indices are
     // below their sizes (256 threads).
     unsafe {
-        let p = *mp;
         let bases = SharedArray::as_raw_mut_ptr(&raw mut BASES);
         let wsum = SharedArray::as_raw_mut_ptr(&raw mut WSUM);
         let (cubes, edges) = (CUBES as u32, EDGES as u32);

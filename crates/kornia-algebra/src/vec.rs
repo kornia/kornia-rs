@@ -138,7 +138,7 @@ macro_rules! define_vector_type {
         }
 
         // Arithmetic operations implemented via glam.
-        impl std::ops::Add for $name {
+        impl core::ops::Add for $name {
             type Output = Self;
 
             #[inline]
@@ -149,7 +149,7 @@ macro_rules! define_vector_type {
             }
         }
 
-        impl std::ops::Sub for $name {
+        impl core::ops::Sub for $name {
             type Output = Self;
 
             #[inline]
@@ -160,7 +160,7 @@ macro_rules! define_vector_type {
             }
         }
 
-        impl std::ops::Mul<$scalar> for $name {
+        impl core::ops::Mul<$scalar> for $name {
             type Output = Self;
 
             #[inline]
@@ -170,7 +170,7 @@ macro_rules! define_vector_type {
             }
         }
 
-        impl std::ops::Mul<$name> for $scalar {
+        impl core::ops::Mul<$name> for $scalar {
             type Output = $name;
 
             #[inline]
@@ -180,7 +180,7 @@ macro_rules! define_vector_type {
             }
         }
 
-        impl std::ops::Div<$scalar> for $name {
+        impl core::ops::Div<$scalar> for $name {
             type Output = Self;
 
             #[inline]
@@ -190,7 +190,7 @@ macro_rules! define_vector_type {
             }
         }
 
-        impl std::ops::Neg for $name {
+        impl core::ops::Neg for $name {
             type Output = Self;
 
             #[inline]
@@ -200,28 +200,28 @@ macro_rules! define_vector_type {
             }
         }
 
-        impl std::ops::AddAssign for $name {
+        impl core::ops::AddAssign for $name {
             #[inline]
             fn add_assign(&mut self, rhs: Self) {
                 *self = *self + rhs;
             }
         }
 
-        impl std::ops::SubAssign for $name {
+        impl core::ops::SubAssign for $name {
             #[inline]
             fn sub_assign(&mut self, rhs: Self) {
                 *self = *self - rhs;
             }
         }
 
-        impl std::ops::MulAssign<$scalar> for $name {
+        impl core::ops::MulAssign<$scalar> for $name {
             #[inline]
             fn mul_assign(&mut self, rhs: $scalar) {
                 *self = *self * rhs;
             }
         }
 
-        impl std::ops::DivAssign<$scalar> for $name {
+        impl core::ops::DivAssign<$scalar> for $name {
             #[inline]
             fn div_assign(&mut self, rhs: $scalar) {
                 *self = *self / rhs;
@@ -321,9 +321,11 @@ impl From<nalgebra::Vector3<f64>> for Vec3F64 {
 
 // Dynamic-sized vectors from nalgebra (for optimization and large-scale operations)
 /// Dynamic-sized vector with f32 elements.
+#[cfg(feature = "std")]
 pub type DVecF32 = nalgebra::DVector<f32>;
 
 /// Dynamic-sized vector with f64 elements.
+#[cfg(feature = "std")]
 pub type DVecF64 = nalgebra::DVector<f64>;
 
 /// 6-vector with f64 elements, e.g. a pose tangent `[w, v]` or a 6-DoF Jacobian row.

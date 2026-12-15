@@ -183,9 +183,9 @@ index b80dc2bb..2a7101d5 100644
 --- a/crates/kornia-imgproc/src/distance_transform.rs
 +++ b/crates/kornia-imgproc/src/distance_transform.rs
 @@ -1,3 +1,4 @@
+ use crate::parallel::prelude::*;
 +use crate::parallel::{par_row_chunks, par_rows_exact_mut};
  use kornia_image::{Image, ImageError, ImageSize};
- use rayon::prelude::*;
  
 @@ -65,7 +66,8 @@ impl DistanceTransformExecutor {
      /// # Returns
@@ -258,8 +258,8 @@ index 57ffe357..0a7c19fc 100644
 --- a/crates/kornia-imgproc/src/histogram.rs
 +++ b/crates/kornia-imgproc/src/histogram.rs
 @@ -1,6 +1,8 @@
+ use crate::parallel::prelude::*;
  use kornia_image::{Image, ImageError};
- use rayon::prelude::*;
  
 +use crate::parallel::par_row_chunks;
 +
@@ -305,4 +305,4 @@ new file mode 100644
 +For images with zero width or height, `DistanceTransformExecutor::execute` returns an empty image of the same size and `compute_histogram` leaves the histogram unchanged.
 ```
 
-<!-- skill_evals.py sync: 5131df640ae1bf7d -->
+<!-- skill_evals.py sync: 1a7292ced58ed7ba -->

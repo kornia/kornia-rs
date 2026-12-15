@@ -360,16 +360,43 @@ impl SmolVision {
 mod tests {
     use super::*;
     use candle_core::Device;
+    use rand::{rngs::StdRng, RngExt, SeedableRng};
+
+    /// Seed of the test inputs. Candle cannot seed its CPU `randn`, and with
+    /// fresh inputs on every run the F16 error crossed the tolerance on some
+    /// draws.
+    const INPUT_SEED: u64 = 0;
+
+    /// Bound on the F16-vs-F32 max abs difference of the attention output.
+    /// On aarch64 CPUs with FP16, gemm accumulates the F16 projections in F16;
+    /// over 500 input seeds that gave 0.0064-0.0145 (p99 0.0127). Ignoring the
+    /// padding mask moves the output by 0.32-0.59, far above this bound.
+    const F16_TOLERANCE: f32 = 3e-2;
+
+    /// `shape` filled with N(0, `std`) samples (Box-Muller) from `rng`.
+    fn randn(rng: &mut StdRng, std: f32, shape: &[usize], device: &Device) -> Result<Tensor> {
+        let len = shape.iter().product();
+        let values = (0..len)
+            .map(|_| {
+                // 1 - [0, 1) keeps `u1` away from 0, where `ln` diverges
+                let u1 = 1.0 - rng.random::<f32>();
+                let u2 = rng.random::<f32>();
+                std * (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+            })
+            .collect::<Vec<f32>>();
+        Tensor::from_vec(values, shape, device)
+    }
 
     fn make_inputs() -> Result<(Vec<Tensor>, Tensor, Tensor)> {
         let cpu = Device::Cpu;
         let h = NUM_OF_HEADS * HEAD_DIM;
+        let mut rng = StdRng::seed_from_u64(INPUT_SEED);
 
         let ws = (0..4)
-            .map(|_| Tensor::randn(0f32, 0.02, (h, h), &cpu))
+            .map(|_| randn(&mut rng, 0.02, &[h, h], &cpu))
             .collect::<Result<Vec<_>>>()?;
 
-        let x = Tensor::randn(0f32, 1.0, (1, 8, h), &cpu)?;
+        let x = randn(&mut rng, 1.0, &[1, 8, h], &cpu)?;
         let patch_mask = Tensor::new(&[[1u32, 1, 1, 1, 1, 1, 0, 0]], &cpu)?;
 
         Ok((ws, x, patch_mask))
@@ -449,7 +476,7 @@ mod tests {
         let diff = max_abs_diff(&output, &reference)?;
         println!("F16: max abs diff = {diff}");
 
-        assert!(diff < 1e-2, "F16: max abs diff {diff}");
+        assert!(diff < F16_TOLERANCE, "F16: max abs diff {diff}");
 
         Ok(())
     }

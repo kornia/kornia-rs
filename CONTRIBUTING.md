@@ -6,7 +6,7 @@ This project is part of the Kornia ecosystem. Join the community on [Discord](ht
 
 ## Policies and Guidelines
 
-- **AI policy**: [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy (an identical copy of [kornia/.github](https://github.com/kornia/.github/blob/main/AI_POLICY.md); change it there). In short: a human submitter answers for every contribution and can explain it without a tool; disclose AI use in the PR template and with an `Assisted-by: <agent>:<model>` commit trailer (a tool-added `Co-Authored-By:` is also accepted); no AI on `good first issue`; bug reports need a human-reproduced minimal reproducer on current `main`; ask to be assigned to an issue, and wait until a core maintainer assigns it, before you work on it.
+- **AI policy**: [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy (an identical copy of [kornia/.github](https://github.com/kornia/.github/blob/main/AI_POLICY.md); change it there). In short: a human submitter answers for every contribution and can explain it without a tool; disclose AI use in the PR template and with an `Assisted-by: <agent>:<model>` commit trailer (a tool-added `Co-Authored-By:` is also accepted); no AI on `good first issue`; AI-written code for `risk:high` work follows the model rule in section 2; bug reports need a human-reproduced minimal reproducer on current `main`; ask to be assigned to an issue, and wait until a core maintainer assigns it, before you work on it.
 
 - **PR requirements** (every PR, AI-assisted or not; see [Pull Request](#pull-request)):
     - **Proof of verification**: PRs with functional changes include pasted local test logs (e.g., `pixi run rust-test` or `cargo test`), especially from first-time contributors. A PR with complex logic and no execution proof is flagged as **Unverified**.
@@ -35,7 +35,7 @@ We're all volunteers. These policies help us focus on high-impact work.
    - Include: clear description, reproduction steps, toolchain versions, and code sample.
 
 3. **Fix bugs or add features:**
-   - Check the work queues in [ROADMAP.md](ROADMAP.md) and the [help wanted issues](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue%20state%3Aopen%20label%3A%22help%20wanted%22) for starting points.
+   - Check the work queues in [ROADMAP.md](ROADMAP.md) and the [help wanted issues with no assignee](https://github.com/kornia/kornia-rs/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22+-is%3Ablocked+no%3Aassignee) for starting points.
    - Follow the [development setup](#developing-kornia-rs) below.
    - See [Pull Request](#pull-request) section for PR requirements.
 
@@ -55,13 +55,23 @@ submitter, who answers for every line ([AI_POLICY.md](AI_POLICY.md), sections 1 
 Open the work queues in [ROADMAP.md](ROADMAP.md) or search:
 
 ```bash
-gh issue list --repo kornia/kornia-rs --search "is:open label:agent-ready -is:blocked no:assignee"
-gh issue list --repo kornia/kornia-rs --search "is:open label:lane:imgproc label:status:ready -is:blocked no:assignee"
+gh issue list --repo kornia/kornia-rs --search 'is:open label:"help wanted" label:agent-ready -is:blocked no:assignee'
+gh issue list --repo kornia/kornia-rs --search 'is:open label:lane:imgproc label:"help wanted" -is:blocked no:assignee'
 ```
 
 - `lane:*`: the roadmap lane (geometry, imgproc, io-bindings, gpu-ml, infra, upstream).
   `crate: <name>` gives the area.
-- `status:ready`: sorted and unblocked; ask on the issue to be assigned.
+- `help wanted`: open to contributors when the issue has no assignee; ask there to be assigned.
+  It is the only open signal, with `good first issue` for newcomers.
+- `risk:high`: delicate work (hot paths, SIMD/CUDA kernels, solvers, SLAM/VIO behaviour, public
+  API, `unsafe`). On an issue: not open to ask for; a core maintainer assigns it by hand, as a
+  rule to someone whose PRs already landed here. It never goes with `help wanted` or
+  `good first issue`, which mark what newcomers can take: docs, tests, examples, tooling and
+  small isolated fixes. On a PR: set from the changed paths, for a closer review. AI-written
+  code for `risk:high` work follows the model rule in [AI_POLICY.md](AI_POLICY.md) section 2.
+  Triage does not label core maintainers' PRs, so for them the rule applies whenever the PR is
+  delicate work as defined above, labelled or not.
+- `status:ready`: sorted and unblocked; on its own it does not open the issue to contributors.
 - `status:blocked`: waits on the issues in its "blocked by" links (`is:blocked` in search).
 - `status:in-progress`: on an issue, assigned; on a PR, a draft. On issues the assignment
   workflow keeps it: assigning replaces `triage`, `assignment:requested` and `status:ready`
@@ -74,7 +84,7 @@ gh issue list --repo kornia/kornia-rs --search "is:open label:lane:imgproc label
 - `size:S/M/L`: under a day, a few days, a week or more.
 - `agent-ready`: acceptance criteria and verify commands are written and no decision is
   pending, so an agent can start without asking about the spec (its submitter still asks to
-  be assigned). Never on a `good first issue`
+  be assigned). It may carry `help wanted`; never on a `good first issue`
   ([AI_POLICY.md](AI_POLICY.md), section 5).
 - `triage`: new; a maintainer sorts it. Not open for work yet.
 
@@ -92,9 +102,10 @@ New roadmap work uses the **Roadmap item** issue form. Record dependencies as na
   draft PR with `Closes #N` within 7 days, or the assignment lapses.
 - An issue assigned only to core maintainers is reserved: its description starts with
   `**Reserved for maintainer**`, and it is not open for requests or outside PRs.
+  Issues filed by core maintainers start reserved this way: the workflow assigns them to the filer. Only `help wanted` and `good first issue` issues with no assignee are open to ask for, and only while you hold fewer than 2 open assignments and 3 open PRs in the repository; a request for a taken or `risk:high` issue, or from someone at either limit, gets one automatic reply.
 - A PR that links no issue, or an issue a core maintainer did not assign to its author, is
   closed automatically. It reopens when a core maintainer assigns the issue, or on an edit of
-  the description after that. Do not open a second PR instead. `Part of #N` counts only when the PR closes nothing. The core maintainers
+  the description after that. Do not open a second PR instead. A PR opened while its author already has 3 other open PRs in the repository is closed the same way; it reopens on an edit of the description once one of them is merged or closed. `Part of #N` counts only when the PR closes nothing. The core maintainers
   and the bot accounts listed in `.github/workflows/issue-assignment.yml` are exempt.
 - Land as [Development Workflow](#development-workflow) and [Pull Request](#pull-request)
   say: the local checks for your change in `kornia-workflow` (`pixi run pr-check` for Rust; `pixi run skills-check` for docs/skills-only), a `kornia-code-review` self-review in a fresh session, the PR template
@@ -112,9 +123,10 @@ reads the diff and never builds or runs your code: CI at your PR's head is the t
 - **Assignment gate.** If your PR was closed with a "Closed automatically" comment, ask on
   the issue to be assigned; the PR reopens when a core maintainer assigns the issue to you,
   or when you edit the description after that. Do not open a second PR instead.
-- **Whose turn.** Every PR carries one of `waiting:author` (a change request, failing
+- **Whose turn.** Every contributor PR carries one of `waiting:author` (a change request, failing
   check, conflict or unresolved thread is yours to fix), `waiting:maintainer` (we owe you
-  an answer) or `status:in-progress` (draft; drafts are not reviewed).
+  an answer) or `status:in-progress` (draft; drafts are not reviewed). The PR triage workflow
+  or a maintainer keeps these labels; contributors do not set them.
 - **Review.** One line per problem, `path:line: problem. Fix: ...`, or a few lines when it
   is clean. A failing check gets one comment with its first error line.
 - **Fix and push.** The next pass checks the earlier points and the lines you changed. It
@@ -278,6 +290,32 @@ Comment on the issue and wait for a maintainer before you:
   - Commit small, logical changes
   - Write clear commit messages
   - Avoid large files
+
+- **PR shape gates** (`.github/workflows/pr-shape.yml`, limits in `.github/pr-shape.json`) check
+  every PR:
+  - **size**: at most 400 changed lines, docs included, outside tests, fixtures, snapshots,
+    changelog fragments and lockfiles; a wholly deleted file counts 0, and a file moved out of
+    those paths counts whole. This is the ~400 of `kornia-code-review` §0 without its tests,
+    so review can still ask why a PR with large tests is not split. Above the limit, split the
+    work into stacked PRs, one concern each; the gate's report groups the changed lines by
+    module as a starting point. A maintainer can accept a larger PR with `large-pr-ok`.
+  - **deps**: no new external dependency in any `Cargo.toml` or `Cargo.toml.in` (every
+    dependency table, `[patch]` and `[replace]`; path dependencies and `workspace = true`
+    entries are skipped, the workspace table itself is checked). Version and rev bumps are
+    fine; a new source (git URL or registry) for an existing name counts as new, and so do a
+    submodule, a path dependency on a new crate in a path the size gate does not count, and any
+    change to `.cargo/config`. Keep the footprint low and reuse what the workspace has; a
+    maintainer approves a new dependency with `deps-approved` after it is discussed on the
+    issue.
+  - **bench**: a code change in library or binding sources (`crates/*/src`,
+    `crates/*/device/src`, `kornia-py/src`, `kornia-py/python/kornia_rs`, `kornia-cpp/src` and
+    `include`; tests and `.pyi` stubs excluded; only comments and blank lines are not code)
+    changes a bench of each package with changed code (`benches/`, `kornia-py/benchmarks/`), or
+    puts before/after `cargo bench` numbers with units (at least two) under `## Benchmarks` in
+    the PR body. A maintainer can waive it with `no-bench-needed`.
+  - The gates run as `pull_request_target`: the workflow file comes from the PR's base branch,
+    the script and config from the default branch, so no PR can change its own gate; no code
+    from the PR runs.
 
 - **Add tests:**
   - Write unit tests for each functionality (in `#[cfg(test)]` modules)

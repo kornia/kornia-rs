@@ -42,6 +42,11 @@ use crate::{
     param::{Param, ParamError},
     Mat3AF32, Mat3F64, Mat4F32, Mat4F64, QuatF32, QuatF64, Vec3AF32, Vec3F64,
 };
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
+#[cfg(feature = "rand")]
 use rand::RngExt;
 const SMALL_ANGLE_EPSILON: f32 = 1.0e-8;
 const SMALL_ANGLE_EPSILON_F64: f64 = 1.0e-10;
@@ -115,6 +120,7 @@ impl SO3F32 {
         }
     }
 
+    #[cfg(feature = "rand")]
     pub fn from_random() -> Self {
         let mut rng = rand::rng();
 
@@ -126,10 +132,10 @@ impl SO3F32 {
         let one_minus_r1_sqrt = (1.0 - r1).sqrt();
         let r1_sqrt = r1.sqrt();
 
-        let w = one_minus_r1_sqrt * (2.0 * std::f32::consts::PI * r2).cos();
-        let x = one_minus_r1_sqrt * (2.0 * std::f32::consts::PI * r2).sin();
-        let y = r1_sqrt * (2.0 * std::f32::consts::PI * r3).cos();
-        let z = r1_sqrt * (2.0 * std::f32::consts::PI * r3).sin();
+        let w = one_minus_r1_sqrt * (2.0 * core::f32::consts::PI * r2).cos();
+        let x = one_minus_r1_sqrt * (2.0 * core::f32::consts::PI * r2).sin();
+        let y = r1_sqrt * (2.0 * core::f32::consts::PI * r3).cos();
+        let z = r1_sqrt * (2.0 * core::f32::consts::PI * r3).sin();
 
         Self {
             q: QuatF32::from_xyzw(x, y, z, w).normalize(),
@@ -218,8 +224,8 @@ impl SO3F32 {
     /// let rot = SO3F32::IDENTITY;
     /// assert_eq!(rot.angle(), 0.0);
     ///
-    /// let rot_90 = SO3F32::exp(Vec3AF32::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0));
-    /// assert!((rot_90.angle() - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    /// let rot_90 = SO3F32::exp(Vec3AF32::new(core::f32::consts::FRAC_PI_2, 0.0, 0.0));
+    /// assert!((rot_90.angle() - core::f32::consts::FRAC_PI_2).abs() < 1e-6);
     /// ```
     #[inline]
     pub fn angle(&self) -> f32 {
@@ -347,7 +353,7 @@ pub(crate) fn jacobian_coefficients_f32(theta2: f32) -> (f32, f32) {
     }
 }
 
-impl std::ops::Mul<SO3F32> for SO3F32 {
+impl core::ops::Mul<SO3F32> for SO3F32 {
     type Output = SO3F32;
 
     /// Quaternion product with Sophus's renormalization `q · 2 / (1 + |q|²)`,
@@ -400,14 +406,14 @@ impl Param for SO3F32 {
     }
 }
 
-impl std::ops::MulAssign<SO3F32> for SO3F32 {
+impl core::ops::MulAssign<SO3F32> for SO3F32 {
     #[inline]
     fn mul_assign(&mut self, rhs: SO3F32) {
         *self = *self * rhs;
     }
 }
 
-impl std::ops::Mul<Vec3AF32> for SO3F32 {
+impl core::ops::Mul<Vec3AF32> for SO3F32 {
     type Output = Vec3AF32;
 
     fn mul(self, rhs: Vec3AF32) -> Self::Output {
@@ -540,6 +546,7 @@ impl SO3F64 {
     }
 
     /// Uniformly-random rotation (Shoemake's method).
+    #[cfg(feature = "rand")]
     pub fn from_random() -> Self {
         let mut rng = rand::rng();
 
@@ -551,10 +558,10 @@ impl SO3F64 {
         let one_minus_r1_sqrt = (1.0 - r1).sqrt();
         let r1_sqrt = r1.sqrt();
 
-        let w = one_minus_r1_sqrt * (2.0 * std::f64::consts::PI * r2).cos();
-        let x = one_minus_r1_sqrt * (2.0 * std::f64::consts::PI * r2).sin();
-        let y = r1_sqrt * (2.0 * std::f64::consts::PI * r3).cos();
-        let z = r1_sqrt * (2.0 * std::f64::consts::PI * r3).sin();
+        let w = one_minus_r1_sqrt * (2.0 * core::f64::consts::PI * r2).cos();
+        let x = one_minus_r1_sqrt * (2.0 * core::f64::consts::PI * r2).sin();
+        let y = r1_sqrt * (2.0 * core::f64::consts::PI * r3).cos();
+        let z = r1_sqrt * (2.0 * core::f64::consts::PI * r3).sin();
 
         Self {
             q: QuatF64::from_xyzw(x, y, z, w).normalize(),
@@ -650,8 +657,8 @@ impl SO3F64 {
     /// let rot = SO3F64::IDENTITY;
     /// assert_eq!(rot.angle(), 0.0);
     ///
-    /// let rot_90 = SO3F64::exp(Vec3F64::new(std::f64::consts::FRAC_PI_2, 0.0, 0.0));
-    /// assert!((rot_90.angle() - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    /// let rot_90 = SO3F64::exp(Vec3F64::new(core::f64::consts::FRAC_PI_2, 0.0, 0.0));
+    /// assert!((rot_90.angle() - core::f64::consts::FRAC_PI_2).abs() < 1e-12);
     /// ```
     #[inline]
     pub fn angle(&self) -> f64 {
@@ -782,7 +789,7 @@ fn jacobian_coefficients_f64(theta2: f64) -> (f64, f64) {
     }
 }
 
-impl std::ops::Mul<SO3F64> for SO3F64 {
+impl core::ops::Mul<SO3F64> for SO3F64 {
     type Output = SO3F64;
 
     /// Quaternion product with Sophus's renormalization `q · 2 / (1 + |q|²)`,
@@ -801,14 +808,14 @@ impl std::ops::Mul<SO3F64> for SO3F64 {
     }
 }
 
-impl std::ops::MulAssign<SO3F64> for SO3F64 {
+impl core::ops::MulAssign<SO3F64> for SO3F64 {
     #[inline]
     fn mul_assign(&mut self, rhs: SO3F64) {
         *self = *self * rhs;
     }
 }
 
-impl std::ops::Mul<Vec3F64> for SO3F64 {
+impl core::ops::Mul<Vec3F64> for SO3F64 {
     type Output = Vec3F64;
 
     fn mul(self, rhs: Vec3F64) -> Self::Output {
@@ -872,6 +879,7 @@ mod tests {
     // Roundtrip tests (rplus/rminus, lplus/lminus) compose exp + log on random inputs, which
     // accumulates ~1 ULP per cos/sin/atan2 call and can land right at EPSILON under --release
     // FMA fusion. Use a slightly looser tolerance for those to avoid intermittent f32 boundary flakes.
+    #[cfg(feature = "rand")]
     const ROUNDTRIP_EPSILON: f32 = 5e-6;
 
     #[test]
@@ -926,6 +934,7 @@ mod tests {
         assert_relative_eq!(s6.q.length(), 1.0, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_so3_rplus_rminus_roundtrip() {
         let x = SO3F32::from_random();
@@ -937,6 +946,7 @@ mod tests {
         assert_relative_eq!(diff.z, tau.z, epsilon = ROUNDTRIP_EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_so3_lplus_lminus_consistency() {
         let x = SO3F32::from_random();
@@ -1102,6 +1112,7 @@ mod tests {
         assert_relative_eq!(identity_result.q.w.abs(), s1.q.w.abs(), epsilon = 1e-5);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_mul_assign() {
         let mut s = SO3F32::IDENTITY;
@@ -1400,6 +1411,7 @@ mod tests {
         assert_relative_eq!(b_below - b_above, b_ref_below - b_ref_above, epsilon = 6e-6);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_random() {
         // Test that random rotations are valid
@@ -1725,6 +1737,7 @@ mod tests_f64 {
         assert_mat_eq(&jl, &jr.transpose(), 1e-12);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn mul_and_inverse() {
         let x = SO3F64::from_random();

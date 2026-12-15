@@ -817,6 +817,10 @@ fn gradient_clusters_inner_scalar(
 /// Fast-path rate on a typical AprilTag image: ~85–90% of pixels skip 16 at a time.
 /// Falls back to one inlined scalar pixel (with rep_cache O(1) check) for the ~10–15%
 /// of pixels near genuine Black↔White component boundaries.
+///
+/// # Safety
+/// NEON must be available. Both slices must contain at least `height * width`
+/// elements, with `width >= 3` and `1 <= y_start <= y_end < height`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn gradient_clusters_inner_neon(
@@ -842,14 +846,20 @@ unsafe fn gradient_clusters_inner_neon(
         // outperforms both the correct-offset version and no prefetch on Jetson Orin;
         // likely warms data that the hardware prefetcher would otherwise miss.
         if y + 1 < y_end {
-            let next = rcp.add((y + 1) * width);
+            // SAFETY: The slice has at least height * width u32s and y + 1 < height.
+            let next = unsafe { rcp.add((y + 1) * width) };
             let mut px = 0isize;
             while px < width as isize {
-                core::arch::asm!(
-                    "prfm pldl1keep, [{p}]",
-                    p = in(reg) next.offset(px * 4),
-                    options(nostack, readonly, preserves_flags)
-                );
+                // SAFETY: With px < width and y + 1 < y_end < height,
+                // (y + 1) * width + 4 * px stays within the cache's byte range.
+                // PRFM is a read-only hint and does not modify registers or the stack.
+                unsafe {
+                    core::arch::asm!(
+                        "prfm pldl1keep, [{p}]",
+                        p = in(reg) next.offset(px * 4),
+                        options(nostack, readonly, preserves_flags)
+                    );
+                }
                 px += 16; // 16 u32 = 64 bytes = 1 cache line
             }
         }
@@ -862,13 +872,19 @@ unsafe fn gradient_clusters_inner_neon(
         // When ALL 16 lanes of all 4 directions are 0xFF → no pixel in [x, x+15]
         // can possibly have a gradient → advance 16 pixels in ~8 NEON ops.
         while x + 16 <= width - 1 {
-            let src_ptr = src_slice.as_ptr().add(row_off + x) as *const u8;
+            // SAFETY: The current row and interior column x are within the source.
+            let src_ptr = unsafe { src_slice.as_ptr().add(row_off + x).cast::<u8>() };
 
-            let curr_c = vld1q_u8(src_ptr);
-            let right_c = vld1q_u8(src_ptr.add(1));
-            let below_c = vld1q_u8(src_ptr.add(width));
-            let bl_c = vld1q_u8(src_ptr.add(width - 1));
-            let br_c = vld1q_u8(src_ptr.add(width + 1));
+            // SAFETY: The current vector fits in the row by the loop guard.
+            let curr_c = unsafe { vld1q_u8(src_ptr) };
+            // SAFETY: The loop guard leaves a right neighbor for every lane.
+            let right_c = unsafe { vld1q_u8(src_ptr.add(1)) };
+            // SAFETY: The next row exists and has the same width.
+            let below_c = unsafe { vld1q_u8(src_ptr.add(width)) };
+            // SAFETY: x starts at 1, so every below-left lane is within the next row.
+            let bl_c = unsafe { vld1q_u8(src_ptr.add(width - 1)) };
+            // SAFETY: The next row exists and the loop guard leaves a right neighbor for every lane.
+            let br_c = unsafe { vld1q_u8(src_ptr.add(width + 1)) };
 
             let no_r = vorrq_u8(
                 vceqq_u8(curr_c, right_c),
@@ -908,7 +924,8 @@ unsafe fn gradient_clusters_inner_neon(
                 // NEON inner loop: 4 rep_cache u32 at a time → skip whole group if all MAX.
                 let max_u32v = vdupq_n_u32(u32::MAX);
                 while xi + 4 <= chunk_end {
-                    let rcv = vld1q_u32(rep_cache.as_ptr().add(row_off + xi) as *const u32);
+                    // SAFETY: All four entries fit within the current row of rep_cache.
+                    let rcv = unsafe { vld1q_u32(rep_cache.as_ptr().add(row_off + xi)) };
                     if vminvq_u32(vceqq_u32(rcv, max_u32v)) != 0 {
                         xi += 4;
                         connected_last = false;
@@ -977,8 +994,8 @@ unsafe fn gradient_clusters_inner_neon(
 /// to the identical per-pixel `maybe_add_gradient!` logic, so output equals scalar.
 ///
 /// # Safety
-/// AVX2 must be available; row layout must allow reading `width+1` ahead (guaranteed
-/// because `y_end < height` for inner strips and the fast-path is bounded by `width-1`).
+/// AVX2 must be available. Both slices must contain at least `height * width`
+/// elements, with `width >= 3` and `1 <= y_start <= y_end < height`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn gradient_clusters_inner_avx2(
@@ -1006,12 +1023,18 @@ unsafe fn gradient_clusters_inner_avx2(
 
         // 32-pixel color-based fast-path.
         while x + 32 < width {
-            let src_ptr = src_slice.as_ptr().add(row_off + x) as *const u8;
-            let curr = _mm256_loadu_si256(src_ptr as *const __m256i);
-            let right = _mm256_loadu_si256(src_ptr.add(1) as *const __m256i);
-            let below = _mm256_loadu_si256(src_ptr.add(width) as *const __m256i);
-            let bl = _mm256_loadu_si256(src_ptr.add(width - 1) as *const __m256i);
-            let br = _mm256_loadu_si256(src_ptr.add(width + 1) as *const __m256i);
+            // SAFETY: The current row and interior column x are within the source.
+            let src_ptr = unsafe { src_slice.as_ptr().add(row_off + x).cast::<u8>() };
+            // SAFETY: The current vector fits in the row by the loop guard.
+            let curr = unsafe { _mm256_loadu_si256(src_ptr as *const __m256i) };
+            // SAFETY: The loop guard leaves a right neighbor for every lane.
+            let right = unsafe { _mm256_loadu_si256(src_ptr.add(1) as *const __m256i) };
+            // SAFETY: The next row exists and has the same width.
+            let below = unsafe { _mm256_loadu_si256(src_ptr.add(width) as *const __m256i) };
+            // SAFETY: x starts at 1, so every below-left lane is within the next row.
+            let bl = unsafe { _mm256_loadu_si256(src_ptr.add(width - 1) as *const __m256i) };
+            // SAFETY: The next row exists and the loop guard leaves a right neighbor for every lane.
+            let br = unsafe { _mm256_loadu_si256(src_ptr.add(width + 1) as *const __m256i) };
 
             let eqskip_curr = _mm256_cmpeq_epi8(curr, skip_v);
             let no_r = _mm256_or_si256(
@@ -1090,13 +1113,15 @@ fn gradient_clusters_inner(
 ) -> FxHashMap<(usize, usize), Vec<GradientInfo>> {
     // AArch64: NEON is baseline.
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: AArch64 always has NEON (mandatory in ARMv8-A).
+    // SAFETY: AArch64 has NEON. The only caller checks both slice lengths
+    // and partitions the interior rows before dispatching.
     return unsafe { gradient_clusters_inner_neon(src_slice, rep_cache, width, y_start, y_end) };
 
     // x86_64: AVX2 when the runtime probe confirms it.
     #[cfg(target_arch = "x86_64")]
     if crate::ops::has_avx2() {
-        // SAFETY: AVX2 confirmed by runtime probe.
+        // SAFETY: The runtime probe confirms AVX2. The only caller checks both
+        // slice lengths and partitions the interior rows before dispatching.
         return unsafe {
             gradient_clusters_inner_avx2(src_slice, rep_cache, width, y_start, y_end)
         };

@@ -82,10 +82,12 @@ pub(crate) fn sobel3_i16(src: &Image<u8, 1>, dx: &mut [i16], dy: &mut [i16]) {
                 dxr[0] = sv[1] - sv[0];
                 dyr[0] = dv[0] + 2 * dv[0] + dv[1];
                 #[cfg(target_arch = "aarch64")]
+                // SAFETY: NEON is enabled on aarch64. The eight-lane loads and
+                // stores stay in bounds because x starts at 1 and x + 8 < w.
                 unsafe {
                     use std::arch::aarch64::*;
                     let mut x = 1usize;
-                    while x + 8 <= w - 1 {
+                    while x + 8 < w {
                         let sm = vld1q_s16(sv.as_ptr().add(x - 1));
                         let sp = vld1q_s16(sv.as_ptr().add(x + 1));
                         vst1q_s16(dxr.as_mut_ptr().add(x), vsubq_s16(sp, sm));

@@ -216,56 +216,6 @@ impl RobustKernel for TukeyKernel {
     }
 }
 
-/// Geman-McClure kernel — smooth redescender with a bounded objective.
-///
-/// Weight: `(1 + r²/c²)⁻²`, so far outliers lose influence faster than
-/// under [`CauchyKernel`] without the hard cut of [`TukeyKernel`].
-///
-/// Objective: `ρ = r² / (1 + r²/c²)`, which tends to `c²`: an infinite
-/// residual costs `c²` and has weight 0.
-///
-/// Crate-internal: the loss of the essential-matrix local optimization in
-/// LO-RANSAC. It has no [`RobustKernelKind`] variant and no binding.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct GemanMcClureKernel;
-
-impl RobustKernel for GemanMcClureKernel {
-    #[inline]
-    fn weight(&self, r_sq: f64, c_sq: f64) -> f64 {
-        if !has_positive_scale(c_sq) {
-            return 1.0;
-        }
-        if r_sq > c_sq {
-            // In q = c²/r² < 1: `(q / (1 + q))²`. Neither `r²/c²` nor its
-            // square can overflow, so a huge residual keeps its tiny weight
-            // (0 only for r² = ∞).
-            let q = c_sq / r_sq;
-            let s = q / (1.0 + q);
-            return s * s;
-        }
-        let d = 1.0 + r_sq / c_sq;
-        1.0 / (d * d)
-    }
-
-    #[inline]
-    fn rho(&self, r_sq: f64, c_sq: f64) -> f64 {
-        if !has_positive_scale(c_sq) {
-            return r_sq;
-        }
-        if r_sq == f64::INFINITY {
-            // The limit; `∞ / ∞` would be NaN. For `c² = ∞` too.
-            return c_sq;
-        }
-        if r_sq > c_sq {
-            // `c² / (1 + c²/r²)`: `r²/c²` could overflow and give 0.
-            return c_sq / (1.0 + c_sq / r_sq);
-        }
-        // `r² / (1 + r²/c²)` rather than `r² c² / (c² + r²)`, whose product
-        // can overflow; it is `r²` for `c² = ∞`.
-        r_sq / (1.0 + r_sq / c_sq)
-    }
-}
-
 /// Tagged enum dispatch for use in config structs that don't want the
 /// `dyn`-trait overhead. Maps to one of the concrete kernels above.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -318,42 +268,6 @@ mod tests {
         assert!((TukeyKernel.weight(0.0, c_sq) - 1.0).abs() < 1e-15);
     }
 
-    #[test]
-    fn geman_mcclure_rho_derivative_is_weight_and_bounded() {
-        let k = GemanMcClureKernel;
-        for c_sq in [0.25, 1.0, 9.0] {
-            for s in [0.0, 0.1, 1.0, 3.0, 50.0] {
-                let h = 1e-6 * (1.0 + s);
-                let d = (k.rho(s + h, c_sq) - k.rho((s - h).max(0.0), c_sq))
-                    / (s + h - (s - h).max(0.0));
-                // One-sided at s = 0, so the error is O(h · |w'|).
-                assert!((d - k.weight(s, c_sq)).abs() < 1e-4, "c²={c_sq} s={s}");
-                assert!(k.rho(s, c_sq) <= s && k.rho(s, c_sq) < c_sq);
-            }
-        }
-        // Infinite residual: the limit cost, zero weight. Huge residuals and
-        // scales stay finite.
-        assert_eq!(k.rho(f64::INFINITY, 2.0), 2.0);
-        assert_eq!(k.weight(f64::INFINITY, 2.0), 0.0);
-        assert!((k.rho(1e300, 1e10) - 1e10).abs() < 1.0);
-        // `r²/c²` overflows here; the objective is still ≈ c² and the weight
-        // ≈ (c²/r²)², not 0.
-        assert!((k.rho(1e300, 1e-12) / 1e-12 - 1.0).abs() < 1e-12);
-        let w = k.weight(1e160, 1.0);
-        assert!(w > 0.0 && (w / 1e-320 - 1.0).abs() < 1e-3, "{w:e}");
-        // The two branches meet at r² = c².
-        assert!((k.rho(4.0, 4.0) - 2.0).abs() < 1e-15);
-        assert!((k.weight(4.0 * (1.0 + 1e-15), 4.0) - 0.25).abs() < 1e-14);
-        // Degenerate and infinite scales use the identity loss.
-        for c_sq in [0.0, -1.0, f64::NAN] {
-            assert_eq!(k.weight(3.0, c_sq), 1.0);
-            assert_eq!(k.rho(3.0, c_sq), 3.0);
-        }
-        assert_eq!(k.weight(3.0, f64::INFINITY), 1.0);
-        assert_eq!(k.rho(3.0, f64::INFINITY), 3.0);
-    }
-
-    /// Tukey is the only kernel that hits exactly 0 outside its scale.
     #[test]
     fn tukey_is_hard_redescender() {
         assert_eq!(TukeyKernel.weight(1.0, 1.0), 0.0);
