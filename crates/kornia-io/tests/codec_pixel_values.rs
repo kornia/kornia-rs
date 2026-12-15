@@ -16,6 +16,9 @@
 //! Lossless formats must match exactly. Lossy decoders may round differently
 //! from libjpeg-turbo and libwebp, so they get [`LOSSY_TOL`].
 
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 use kornia_image::color_spaces::{Gray8, Rgb16, Rgb8, Rgbf32};
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_io::{jpeg, png, tiff, webp};

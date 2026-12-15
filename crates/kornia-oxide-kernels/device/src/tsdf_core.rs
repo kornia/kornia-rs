@@ -354,12 +354,21 @@ pub fn normalize<O: F32Ops>(v: [f32; 3]) -> [f32; 3] {
 
 /// A raw depth sample (`u16` units or `f32`).
 pub trait RawDepth: Copy {
+    /// `depth_kind` of an image of this sample type ([`DEPTH_U16`] or
+    /// [`DEPTH_F32`]).
+    const KIND: u32;
     /// The sample in metres if it is a measurement inside
     /// `[range_min, range_max)`.
     fn metres(self, mpu: f32, range_min: f32, range_max: f32) -> Option<f32>;
 }
 
+/// `depth_kind` of a `u16` depth image.
+pub const DEPTH_U16: u32 = 0;
+/// `depth_kind` of an `f32` depth image.
+pub const DEPTH_F32: u32 = 1;
+
 impl RawDepth for u16 {
+    const KIND: u32 = DEPTH_U16;
     #[inline(always)]
     fn metres(self, mpu: f32, range_min: f32, range_max: f32) -> Option<f32> {
         if self == 0 {
@@ -375,6 +384,7 @@ impl RawDepth for u16 {
 }
 
 impl RawDepth for f32 {
+    const KIND: u32 = DEPTH_F32;
     #[inline(always)]
     fn metres(self, mpu: f32, range_min: f32, range_max: f32) -> Option<f32> {
         let d = self * mpu;
@@ -651,6 +661,31 @@ pub fn hash_find(log2_cap: u32, key: u64, key_at: impl Fn(usize) -> u64) -> Opti
 #[inline(always)]
 pub fn hash_lookup(keys: &[u64], vals: &[u32], log2_cap: u32, key: u64) -> Option<u32> {
     hash_find(log2_cap, key, |i| keys[i]).map(|i| vals[i])
+}
+
+/// Offset in `{-1, 0, 1}^3` of neighbour `i < 27` (x fastest).
+#[inline(always)]
+pub const fn hood_offset(i: u32) -> [i32; 3] {
+    [
+        (i % 3) as i32 - 1,
+        ((i / 3) % 3) as i32 - 1,
+        (i / 9) as i32 - 1,
+    ]
+}
+
+/// Offset of the `i`-th block whose meshes read a block: [`hood_offset`]
+/// (27) with normals, whose gradients read `±1`; `{-1, 0}^3` (8) without.
+#[inline(always)]
+pub const fn affected_offset(i: u32, normals: bool) -> [i32; 3] {
+    if normals {
+        hood_offset(i)
+    } else {
+        [
+            -((i & 1) as i32),
+            -(((i >> 1) & 1) as i32),
+            -((i >> 2) as i32),
+        ]
+    }
 }
 
 /// Key of block `bc + d`, `None` outside the key range.

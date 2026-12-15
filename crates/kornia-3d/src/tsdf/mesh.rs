@@ -78,32 +78,17 @@ impl MeshUpdateStats {
 /// Block offsets whose meshes read a block: `{-1, 0, 1}^3` with normals
 /// (gradients read `±1`), `{-1, 0}^3` without.
 fn affected_offsets(normals: bool) -> &'static [[i32; 3]] {
-    const NB27: [[i32; 3]; 27] = {
-        let mut o = [[0i32; 3]; 27];
+    const fn table<const N: usize>(normals: bool) -> [[i32; 3]; N] {
+        let mut o = [[0i32; 3]; N];
         let mut i = 0;
-        while i < 27 {
-            o[i] = [
-                (i % 3) as i32 - 1,
-                ((i / 3) % 3) as i32 - 1,
-                (i / 9) as i32 - 1,
-            ];
+        while i < N {
+            o[i] = tc::affected_offset(i as u32, normals);
             i += 1;
         }
         o
-    };
-    const NB8: [[i32; 3]; 8] = {
-        let mut o = [[0i32; 3]; 8];
-        let mut i = 0;
-        while i < 8 {
-            o[i] = [
-                -((i & 1) as i32),
-                -(((i >> 1) & 1) as i32),
-                -((i >> 2) as i32),
-            ];
-            i += 1;
-        }
-        o
-    };
+    }
+    const NB27: [[i32; 3]; 27] = table(true);
+    const NB8: [[i32; 3]; 8] = table(false);
     if normals {
         &NB27
     } else {
@@ -125,11 +110,7 @@ fn load_neighbourhood(
     let n = (b + 3) as usize;
     let mut bases = [None; 27];
     for (i, base) in bases.iter_mut().enumerate() {
-        let d = [
-            (i % 3) as i32 - 1,
-            ((i / 3) % 3) as i32 - 1,
-            (i / 9) as i32 - 1,
-        ];
+        let d = tc::hood_offset(i as u32);
         *base = tc::neighbour_key(bc, d).and_then(|k| view.index.block_base(k));
     }
     let len = n * n * n;
@@ -231,6 +212,15 @@ pub(crate) fn mesh_block(
     let b = tc::BLOCK_DIM;
     let n = b + 3;
     let bc = tc::unpack_block_key(key);
+    ws.reserve_block_mesh(params.normals, params.colors);
+    // every cube has its first corner in the block: none without a valid voxel
+    let Some(base) = view.index.block_base(key) else {
+        return;
+    };
+    let weights = &view.pools.weight[base..base + tc::BLOCK_VOXELS];
+    if weights.iter().all(|&w| w < params.weight_threshold) {
+        return;
+    }
     load_neighbourhood(view, bc, params.weight_threshold, params.colors, ws);
 
     let edges = tc::BLOCK_EDGES;
@@ -244,7 +234,6 @@ pub(crate) fn mesh_block(
     }
     ws.edge_epoch += 1;
     let epoch = ws.edge_epoch;
-    ws.reserve_block_mesh(params.normals, params.colors);
 
     // cubes in ascending lx + B * (ly + B * lz); mark the edges they use
     let mut cube = 0u32;
@@ -269,6 +258,10 @@ pub(crate) fn mesh_block(
                 cube += 1;
             }
         }
+    }
+
+    if ws.cubes.is_empty() {
+        return;
     }
 
     // one vertex per used edge, ascending edge index

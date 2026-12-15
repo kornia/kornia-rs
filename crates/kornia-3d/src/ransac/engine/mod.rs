@@ -45,6 +45,8 @@
 //! shares [`AdaptiveCap`] and [`TerminationReason`].
 
 pub(crate) mod lo;
+pub(crate) mod plan;
+mod prosac;
 mod score;
 mod termination;
 
@@ -108,7 +110,8 @@ pub(crate) trait Problem {
 /// Draws minimal samples.
 pub(crate) trait MinimalSampler<R> {
     /// Fill `out` with `out.len()` distinct indices in `0..population`.
-    fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]);
+    /// `support` is the best inlier count before this draw.
+    fn sample(&mut self, rng: &mut R, population: usize, support: usize, out: &mut [usize]);
 }
 
 /// Uniform sampling without replacement from the run's RNG.
@@ -118,8 +121,9 @@ pub(crate) trait MinimalSampler<R> {
 pub(crate) struct UniformDraw;
 
 impl<R: Rng> MinimalSampler<R> for UniformDraw {
+    /// Draw from the full population regardless of the current consensus.
     #[inline]
-    fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]) {
+    fn sample(&mut self, rng: &mut R, population: usize, _support: usize, out: &mut [usize]) {
         crate::ransac::sample_distinct_indices(rng, population, out);
     }
 }
@@ -128,8 +132,9 @@ impl<R: Rng> MinimalSampler<R> for UniformDraw {
 pub(crate) struct OwnRngSampler<'a, S>(pub &'a mut S);
 
 impl<S: crate::ransac::Sampler, R> MinimalSampler<R> for OwnRngSampler<'_, S> {
+    /// Preserve the caller’s sampling sequence by leaving the engine RNG untouched.
     #[inline]
-    fn sample(&mut self, _rng: &mut R, population: usize, out: &mut [usize]) {
+    fn sample(&mut self, _rng: &mut R, population: usize, _support: usize, out: &mut [usize]) {
         self.0.sample(population, out);
     }
 }
@@ -572,7 +577,9 @@ where
     let mut any_raw = false;
 
     while !parts.termination.done(draws) {
-        parts.sampler.sample(rng, population, &mut sample);
+        parts
+            .sampler
+            .sample(rng, population, best.score.support, &mut sample);
         draws += 1;
         if !problem.check_sample(&sample) {
             continue;

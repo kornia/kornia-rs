@@ -6,6 +6,9 @@
 //! `stages_ms.csv` and `summary.json`; with `--viz`, a viewer dataset
 //! (scripts/lidar/viz).
 
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 use std::error::Error;
 use std::io::Write;
 use std::path::{Path, PathBuf};
