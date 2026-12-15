@@ -122,6 +122,29 @@ fn with_fp_env<T>(bits: u64, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))]
+#[test]
+fn with_fp_env_restores_after_panic() {
+    #[cfg(target_arch = "aarch64")]
+    const FTZ: u64 = 1 << 24;
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    const FTZ: u64 = 1 << 15;
+    std::thread::spawn(|| {
+        // `set_fp_env(0)` reads the register without changing it.
+        let before = set_fp_env(0);
+        let r = std::panic::catch_unwind(|| {
+            with_fp_env(FTZ, || {
+                assert_ne!(set_fp_env(0) & FTZ, 0);
+                panic!("unwind");
+            })
+        });
+        assert!(r.is_err());
+        assert_eq!(set_fp_env(0), before);
+    })
+    .join()
+    .unwrap();
+}
+
 const ID: tc::Rigid = tc::Rigid {
     r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
     t: [0.0; 3],
