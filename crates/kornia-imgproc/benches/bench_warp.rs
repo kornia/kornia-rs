@@ -1,4 +1,5 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use std::hint::black_box;
 
 use kornia_image::{Image, ImageError};
 use kornia_imgproc::{
@@ -53,7 +54,7 @@ fn bench_warp_affine(c: &mut Criterion) {
         ];
         for (arm, warp) in u8_arms {
             group.bench_function(BenchmarkId::new(arm, &parameter_string), |b| {
-                b.iter(|| warp(std::hint::black_box(&image), &mut dst_u8, &m))
+                b.iter(|| warp(black_box(&image), black_box(&mut dst_u8), black_box(&m)))
             });
         }
     }
@@ -100,7 +101,7 @@ fn bench_warp_perspective(c: &mut Criterion) {
         ];
         for (arm, warp) in u8_arms {
             group.bench_function(BenchmarkId::new(arm, &parameter_string), |b| {
-                b.iter(|| warp(std::hint::black_box(&image), &mut dst_u8, &m))
+                b.iter(|| warp(black_box(&image), black_box(&mut dst_u8), black_box(&m)))
             });
         }
     }
