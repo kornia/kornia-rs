@@ -46,7 +46,7 @@ jobs:
           persist-credentials: false
 
       # Same pin as rust_lint.yml `cuda-feature-check`.
-      - uses: dtolnay/rust-toolchain@ebb3d1676050bfd0971c36c1e215b5751473994d # 1.96.0
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98.1
 
       # Before the build: cudarc reads the CUDA version from this toolkit.
       - name: Set up the simulated H100 and CUDA 13.0
