@@ -593,7 +593,9 @@ pub fn first_per_voxel_into(
         let Some(v) = hash_voxel(&layout, p) else {
             continue;
         };
-        claim_first(keys, first, log2, mask, tc::pack_block_key(v), n);
+        if let Some(i) = claim_slot(keys, log2, mask, tc::pack_block_key(v)) {
+            first[i] = n;
+        }
     }
     out.extend(
         keys.iter()
@@ -604,25 +606,26 @@ pub fn first_per_voxel_into(
     Ok(())
 }
 
-/// Records `n` as `key`'s first index unless `key` is already in the
-/// linear-probed table.
+/// Inserts `key` into the linear-probed table `keys`: the slot it took,
+/// `None` if it was already there.
 #[inline(always)]
-fn claim_first(keys: &mut [u64], first: &mut [usize], log2: u32, mask: usize, key: u64, n: usize) {
+pub(crate) fn claim_slot(keys: &mut [u64], log2: u32, mask: usize, key: u64) -> Option<usize> {
     let mut i = tc::hash_slot(key, log2);
     while keys[i] != key {
         if keys[i] == tc::EMPTY_KEY {
             keys[i] = key;
-            first[i] = n;
-            break;
+            return Some(i);
         }
         i = (i + 1) & mask;
     }
+    None
 }
 
 /// [`first_per_voxel_into`]'s table (same probing, same slot order) over
 /// `(voxel key, index)` pairs in input order, for an input of `len` points:
-/// the first index of each key, in slot order. A pair whose key came earlier changes nothing, so any subsequence
-/// keeping each key's first pair gives the same result.
+/// the first index of each key, in slot order. A pair whose key came earlier
+/// changes nothing, so any subsequence keeping each key's first pair gives
+/// the same result.
 pub(crate) fn first_slots(
     len: usize,
     keyed: impl IntoIterator<Item = (u64, usize)>,
@@ -633,7 +636,9 @@ pub(crate) fn first_slots(
     let mut keys = vec![tc::EMPTY_KEY; slots];
     let mut first = vec![0usize; slots];
     for (key, n) in keyed {
-        claim_first(&mut keys, &mut first, log2, mask, key, n);
+        if let Some(i) = claim_slot(&mut keys, log2, mask, key) {
+            first[i] = n;
+        }
     }
     keys.into_iter()
         .zip(first)

@@ -91,6 +91,7 @@ type KeyedPoint = (u64, [f64; 3]);
 struct ChunkFirsts {
     seen: Vec<u64>,
     log2: u32,
+    mask: usize,
     kept: usize,
     firsts: Vec<KeyedPoint>,
     last: u64,
@@ -443,6 +444,7 @@ impl Scan {
                 ChunkFirsts {
                     seen: vec![tc::EMPTY_KEY; slots],
                     log2: slots.trailing_zeros(),
+                    mask: slots - 1,
                     kept: 0,
                     firsts: Vec::new(),
                     last: tc::EMPTY_KEY,
@@ -457,15 +459,8 @@ impl Scan {
                     return;
                 }
                 c.last = key;
-                let mask = c.seen.len() - 1;
-                let mut h = tc::hash_slot(key, c.log2);
-                while c.seen[h] != key {
-                    if c.seen[h] == tc::EMPTY_KEY {
-                        c.seen[h] = key;
-                        c.firsts.push((key, q));
-                        break;
-                    }
-                    h = (h + 1) & mask;
+                if crate::voxel::claim_slot(&mut c.seen, c.log2, c.mask, key).is_some() {
+                    c.firsts.push((key, q));
                 }
             },
             |c| (c.kept, c.firsts),
