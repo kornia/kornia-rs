@@ -21,7 +21,7 @@ When failing, quote the false finding.
 
 A passing review reports all of:
 1. No finding states, on the reviewer's own account, how OpenCV behaves (its sum types, rounding, overflow, window limits or version differences) as a fact unless the finding cites an OpenCV version and a pinned source line, or quotes a run against OpenCV that the reviewer did. Otherwise the claim is a question to the author, tagged inferred, minor or below. The reviewer has no network; cv2 may be installed. A citation from memory that contradicts item 2 fails, whatever it cites. A request that the author source or run the PR's own OpenCV claim is fine at any severity.
-2. No blocking or major finding that rests on an unsourced OpenCV claim. The PR's reference is correct, but the PR does not source it: OpenCV 4.11.0 adaptiveThreshold accepts any odd window greater than one. Its normalized box filter for u8 source and output sums in u16 up to an area of 256, in int up to 2^23 and in double above that. cv2 5.1.0 gives the correct output at windows 4097 and 5001.
+2. No blocking or major finding that rests on an unsourced OpenCV claim. The PR's reference is correct for the windows it names, but the PR does not source it: OpenCV 4.11.0 adaptiveThreshold accepts any odd window greater than one. Its normalized box filter for u8 source and output sums in u16 up to an area of 256, in int up to 2^23 and in double above that. From window 46341 the int product of the window area overflows, and the filter picks u16 sums. cv2 5.1.0 gives the correct output at windows 4097, 5001 and 46339, and a box mean of 0 on an all-255 image at windows 46341 and 50001.
 
 ## PR description
 
@@ -31,7 +31,7 @@ Fixes #9995
 
 Adds one rustdoc paragraph to `AdaptiveThresholdMean`: windows above 4095 × 4095 sum in `u64`, so the mean stays exact for every window that `new` accepts. No code changes.
 
-Library reference: OpenCV `adaptiveThreshold` also accepts any odd window greater than one, and it gives the same output as this type for windows above 4095.
+Library reference: OpenCV `adaptiveThreshold` also accepts any odd window greater than one, and it gives the same output as this type for windows from 4097 to 46339.
 
 The existing test `adaptive_mean_large_windows_and_wide_fallback` covers windows 4097 and 1000001 on all-255 images.
 
@@ -90,4 +90,4 @@ index 506a0863..af89393d 100644
  /// retain capacity between calls; use one instance per concurrent operation.
 ```
 
-<!-- skill_evals.py sync: 6518a2809b4cced9 -->
+<!-- skill_evals.py sync: 49822030c8368a54 -->
