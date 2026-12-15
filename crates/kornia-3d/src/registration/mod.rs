@@ -1,5 +1,7 @@
 //! Registration algorithms (e.g. ICP).
 
+use kornia_algebra::{Mat6F64, Vec6F64};
+
 mod icp_vanilla;
 pub use icp_vanilla::*;
 
@@ -26,3 +28,18 @@ pub use correlative::{
     correlative_match, facing_points, CorrelativeError, CorrelativeParams, CorrelativeResult,
     LikelihoodGrid2d, MAX_COORD_CELLS, MAX_GRID_CELLS,
 };
+
+/// Packed ICP normal equations: `JᵀJ` from its row-major upper triangle
+/// (`acc[..21]`) and `Jᵀr` from `acc[21..27]`.
+fn unpack_normal_equations(acc: &[f64]) -> (Mat6F64, Vec6F64) {
+    let mut h = Mat6F64::zeros();
+    let mut n = 0;
+    for a in 0..6 {
+        for b in a..6 {
+            h[(a, b)] = acc[n];
+            h[(b, a)] = acc[n];
+            n += 1;
+        }
+    }
+    (h, Vec6F64::from_fn(|a, _| acc[21 + a]))
+}

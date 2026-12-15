@@ -579,8 +579,8 @@ pub fn first_per_voxel_into(
     out: &mut Vec<[f64; 3]>,
 ) -> Result<(), VoxelError> {
     out.clear();
-    // Keep in step with `first_slots` (same table, same order); not shared
-    // because routing this loop through it measured 3-14 % slower at 100k.
+    // Not routed through `first_slots`: its iterator input measured 3-14 %
+    // slower at 100k.
     let layout = VoxelLayout::new(voxel_size, [0.0; 3])?;
     let slots = (2 * points.len()).next_power_of_two().max(2);
     let log2 = slots.trailing_zeros();
@@ -593,16 +593,7 @@ pub fn first_per_voxel_into(
         let Some(v) = hash_voxel(&layout, p) else {
             continue;
         };
-        let key = tc::pack_block_key(v);
-        let mut i = tc::hash_slot(key, log2);
-        while keys[i] != key {
-            if keys[i] == tc::EMPTY_KEY {
-                keys[i] = key;
-                first[i] = n;
-                break;
-            }
-            i = (i + 1) & mask;
-        }
+        claim_first(keys, first, log2, mask, tc::pack_block_key(v), n);
     }
     out.extend(
         keys.iter()
@@ -613,10 +604,24 @@ pub fn first_per_voxel_into(
     Ok(())
 }
 
-/// [`first_per_voxel_into`]'s table (same probing, same slot order; kept apart
-/// so its hot loop stays as is) over `(voxel key, index)` pairs in input
-/// order, for an input of `len` points: the first index of each key, in slot
-/// order. A pair whose key came earlier changes nothing, so any subsequence
+/// Records `n` as `key`'s first index unless `key` is already in the
+/// linear-probed table.
+#[inline(always)]
+fn claim_first(keys: &mut [u64], first: &mut [usize], log2: u32, mask: usize, key: u64, n: usize) {
+    let mut i = tc::hash_slot(key, log2);
+    while keys[i] != key {
+        if keys[i] == tc::EMPTY_KEY {
+            keys[i] = key;
+            first[i] = n;
+            break;
+        }
+        i = (i + 1) & mask;
+    }
+}
+
+/// [`first_per_voxel_into`]'s table (same probing, same slot order) over
+/// `(voxel key, index)` pairs in input order, for an input of `len` points:
+/// the first index of each key, in slot order. A pair whose key came earlier changes nothing, so any subsequence
 /// keeping each key's first pair gives the same result.
 pub(crate) fn first_slots(
     len: usize,
@@ -628,15 +633,7 @@ pub(crate) fn first_slots(
     let mut keys = vec![tc::EMPTY_KEY; slots];
     let mut first = vec![0usize; slots];
     for (key, n) in keyed {
-        let mut i = tc::hash_slot(key, log2);
-        while keys[i] != key {
-            if keys[i] == tc::EMPTY_KEY {
-                keys[i] = key;
-                first[i] = n;
-                break;
-            }
-            i = (i + 1) & mask;
-        }
+        claim_first(&mut keys, &mut first, log2, mask, key, n);
     }
     keys.into_iter()
         .zip(first)
