@@ -30,7 +30,7 @@ use super::mesh::{BlockMeshCache, MeshParams, MeshUpdateStats};
 use super::raycast::{
     check_raycast, core_params_composed, level_out, maps_out, range_tile_words, RayOut,
 };
-use super::sensor::{DepthRef, SensorObservation};
+use super::sensor::{with_depth, SensorObservation};
 use super::submap::{
     observation, AgentStep, BatchReport, Book, MemoryReport, SensorRig, SlotIndex, SpawnPolicy,
     StepReport, SubmapFilter, SubmapMeshCache, SubmapParams, SubmapPose,
@@ -48,8 +48,6 @@ use crate::mesh::TriangleMesh;
 use crate::pose::Pose3d;
 use crate::registration::{RgbdLevel, RgbdPyramid};
 
-/// Oldest compute capability the PTX runs on.
-const MIN_SM: (i32, i32) = (7, 5);
 /// 256-thread blocks per SM in a grid-stride grid. Not all are resident:
 /// registers allow 2 (raycast, ~100 regs) to 6 (touch, ~40) at once
 /// (ptxas -v, sm_87); the others wait their turn.
@@ -69,9 +67,6 @@ const MIN_MISS_SLOTS: usize = 1 << 12;
 /// instead of growing the set to count every miss (`PoolFull::needed` is
 /// exact below it, a lower bound above).
 pub(crate) const MAX_EXACT_MISS_SLOTS: usize = 1 << 16;
-/// `depth_kind` of a `u16` / `f32` depth image (`tsdf.rs`).
-const DEPTH_U16: u32 = 0;
-const DEPTH_F32: u32 = 1;
 
 fn cuda(e: DriverError) -> TsdfError {
     TsdfError::Cuda(e.to_string())
@@ -141,7 +136,7 @@ impl Dev {
     fn new(stream: Arc<CudaStream>) -> Result<Self, TsdfError> {
         let ctx = stream.context();
         let (major, minor) = ctx.compute_capability().map_err(cuda)?;
-        if (major, minor) < MIN_SM {
+        if (major, minor) < oxide::MIN_SM {
             return Err(TsdfError::UnsupportedComputeCapability { major, minor });
         }
         if oxide::IS_STUB {
@@ -294,6 +289,10 @@ fn ensure_host<T: Clone + Default>(v: &mut Vec<T>, len: usize) {
 
 fn round_up(x: usize, a: usize) -> usize {
     x.div_ceil(a) * a
+}
+
+fn depth_kind<D: tc::RawDepth>(_: &[D]) -> u32 {
+    D::KIND
 }
 
 // ---------------------------------------------------------------- index ----
@@ -800,10 +799,7 @@ impl Engine {
         let (mut depth, mut color) = (0usize, 0usize);
         for s in 0..input.n {
             let o = (input.obs)(s)?;
-            let (bytes, pixels) = match o.depth {
-                DepthRef::U16(d) => (d.image().as_slice().len() * 2, d.image().as_slice().len()),
-                DepthRef::F32(d) => (d.image().as_slice().len() * 4, d.image().as_slice().len()),
-            };
+            let (bytes, pixels) = with_depth!(o.depth, |px| (size_of_val(px), px.len()));
             depth += round_up(bytes, STAGE_ALIGN);
             if o.color.is_some() && self.pools.color {
                 color += round_up(3 * pixels, STAGE_ALIGN);
@@ -823,25 +819,15 @@ impl Engine {
                 params: o.params,
                 pixels: 0,
                 depth: self.s.depth.at(depth),
-                depth_kind: DEPTH_U16,
+                depth_kind: tc::DEPTH_U16,
                 color: 0,
             };
-            match o.depth {
-                DepthRef::U16(d) => {
-                    let px = d.image().as_slice();
-                    dev.htod(st.depth, px)?;
-                    st.depth_kind = DEPTH_U16;
-                    st.pixels = px.len();
-                    depth += round_up(px.len() * 2, STAGE_ALIGN);
-                }
-                DepthRef::F32(d) => {
-                    let px = d.image().as_slice();
-                    dev.htod(st.depth, px)?;
-                    st.depth_kind = DEPTH_F32;
-                    st.pixels = px.len();
-                    depth += round_up(px.len() * 4, STAGE_ALIGN);
-                }
-            }
+            with_depth!(o.depth, |px| {
+                dev.htod(st.depth, px)?;
+                st.depth_kind = depth_kind(px);
+                st.pixels = px.len();
+                depth += round_up(size_of_val(px), STAGE_ALIGN);
+            });
             if let (Some(c), true) = (o.color, self.pools.color) {
                 st.color = self.s.color.at(color);
                 dev.htod(st.color, c)?;

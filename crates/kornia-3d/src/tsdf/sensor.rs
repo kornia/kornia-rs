@@ -148,6 +148,24 @@ pub enum DepthRef<'a> {
     F32(&'a DepthImage<f32>),
 }
 
+/// Evaluates `$body` with `$d` bound to the depth samples of a
+/// [`DepthRef`] (`&[u16]` or `&[f32]`).
+macro_rules! with_depth {
+    ($depth:expr, |$d:ident| $body:expr) => {
+        match $depth {
+            $crate::tsdf::DepthRef::U16(x) => {
+                let $d = x.image().as_slice();
+                $body
+            }
+            $crate::tsdf::DepthRef::F32(x) => {
+                let $d = x.image().as_slice();
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_depth;
+
 impl<'a> From<&'a DepthImage<u16>> for DepthRef<'a> {
     fn from(d: &'a DepthImage<u16>) -> Self {
         Self::U16(d)

@@ -28,6 +28,9 @@ pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 /// True when built without the `ptx` feature.
 pub const IS_STUB: bool = PTX.is_empty();
 
+/// Oldest compute capability (major, minor) the PTX's `.target` runs on.
+pub const MIN_SM: (i32, i32) = (7, 5);
+
 // `ENTRIES` and `entry::<NAME>`, generated from device/src.
 include!(concat!(env!("OUT_DIR"), "/entries.rs"));
 

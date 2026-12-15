@@ -12,7 +12,7 @@ use crate::parallel::prelude::*;
 use kornia_oxide_kernels::tsdf_core::{self as tc, RawDepth};
 
 use super::alloc::{allocate, prepare, touch, touch_par, Obs};
-use super::sensor::{DepthRef, SensorObservation};
+use super::sensor::{with_depth, SensorObservation};
 use super::volume::{BlockIndex, Pools};
 use super::workspace::TsdfWorkspace;
 use super::{check_fp_env, IntegrateStats, StdOps, TsdfError, TsdfKernel, TsdfParams, TsdfVolume};
@@ -134,10 +134,7 @@ impl Pass<'_, '_> {
             params: self.params,
             key: self.index.pool_keys[p as usize],
         };
-        match self.obs.depth {
-            DepthRef::U16(d) => block_pass(&b, d.image().as_slice(), page, simd),
-            DepthRef::F32(d) => block_pass(&b, d.image().as_slice(), page, simd),
-        }
+        with_depth!(self.obs.depth, |d| block_pass(&b, d, page, simd))
     }
 }
 

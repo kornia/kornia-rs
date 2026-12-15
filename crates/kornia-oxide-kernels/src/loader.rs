@@ -19,10 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use cudarc::driver::{CudaContext, CudaStream};
 use kornia_tensor::CudaKernel;
 
-use crate::{ENTRIES, IS_STUB, PTX};
-
-/// Oldest compute capability the PTX's `.target` runs on.
-const MIN_SM: (i32, i32) = (7, 5);
+use crate::{ENTRIES, IS_STUB, MIN_SM, PTX};
 
 /// One slot per device ordinal: a `CUfunction` belongs to the context that
 /// loaded it, so a module cached for device 0 cannot launch on device 1. Only
