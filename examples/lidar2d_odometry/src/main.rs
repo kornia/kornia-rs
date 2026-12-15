@@ -15,6 +15,7 @@ use kornia_3d::registration::{
 };
 use kornia_3d::voxel::{first_per_voxel, VoxelPointMap};
 use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
+use lidar_common::run_on_pool;
 
 #[derive(FromArgs)]
 /// Karto-style 2D lidar odometry on a CARMEN log.
@@ -542,20 +543,6 @@ fn inv3(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     std::array::from_fn(|i| std::array::from_fn(|j| c(j, i) / det))
 }
 
-/// Runs `f` on a worker of rayon's global pool, so kornia-3d's parallel
-/// calls start on a pool thread: with one thread they run inline, and with
-/// more the caller takes part instead of sleeping while the pool works (a
-/// sleeping caller lets the CPU governor lower the clock).
-#[cfg(feature = "rayon")]
-fn run_on_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    rayon::scope(|_| f())
-}
-
-#[cfg(not(feature = "rayon"))]
-fn run_on_pool<T>(f: impl FnOnce() -> T) -> T {
-    f()
-}
-
 fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let a: Args = argh::from_env();
     run_on_pool(move || run(a))
@@ -771,15 +758,6 @@ fn check_out<'p>(
     Ok(())
 }
 
-/// Writes `bytes` to a temporary file beside `path`, then renames it over
-/// `path`: a symlink at `path` is replaced, never followed.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
-}
-
 /// The files `write_viz` writes.
 const VIZ_FILES: [&str; 4] = ["viz.json", "poses.f32", "map.f32", "scans.f32"];
 
@@ -792,7 +770,7 @@ fn check_viz<'p>(
         a == b
             || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
     };
-    // Each file and the temporary `replace_file` writes beside it.
+    // Each file and the temporary `write_viz` writes beside it.
     for p in VIZ_FILES
         .iter()
         .flat_map(|f| [dir.join(f), dir.join(format!(".{f}.tmp"))])
@@ -816,12 +794,6 @@ fn write_viz(
     traj: &[(f64, [f64; 3])],
     every: usize,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    std::fs::create_dir_all(dir)?;
-    // The index goes last: a failed export leaves no index, never a mix.
-    match std::fs::remove_file(dir.join("viz.json")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
     let flat =
         |pts: &[[f64; 2]]| -> Vec<[f64; 3]> { pts.iter().map(|p| [p[0], p[1], 0.0]).collect() };
     let (mut map, mut scans) = (Vec::new(), Vec::new());
@@ -833,34 +805,8 @@ fn write_viz(
         map.extend(world);
     }
     let map = first_per_voxel(&map, 0.05)?;
-    let bytes = |rows: &mut dyn Iterator<Item = [f64; 3]>| -> Vec<u8> {
-        rows.flat_map(|p| p.map(|v| (v as f32).to_le_bytes()))
-            .flatten()
-            .collect()
-    };
-    replace_file(
-        &dir.join("poses.f32"),
-        &bytes(&mut traj.iter().map(|(_, p)| [p[0], p[1], 0.0])),
-    )?;
-    replace_file(&dir.join("map.f32"), &bytes(&mut map.iter().copied()))?;
-    replace_file(
-        &dir.join("scans.f32"),
-        &bytes(&mut scans.iter().flat_map(|(_, s)| s.iter().copied())),
-    )?;
-    let list: Vec<String> = scans
-        .iter()
-        .map(|(n, s)| format!("[{n},{}]", s.len()))
-        .collect();
-    replace_file(
-        &dir.join("viz.json"),
-        format!(
-            r#"{{"dims":2,"poses":{},"map":{},"scans":[{}]}}"#,
-            traj.len(),
-            map.len(),
-            list.join(",")
-        )
-        .as_bytes(),
-    )?;
+    let poses: Vec<[f64; 3]> = traj.iter().map(|(_, p)| [p[0], p[1], 0.0]).collect();
+    lidar_common::write_viz(dir, 2, &poses, &map, &scans)?;
     Ok(())
 }
 

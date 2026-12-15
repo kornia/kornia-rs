@@ -1,0 +1,67 @@
+//! Helpers shared by the LiDAR odometry examples.
+
+use std::path::Path;
+
+/// Runs `f` on a worker of rayon's global pool, so kornia-3d's parallel
+/// calls start on a pool thread: with one thread they run inline, and with
+/// more the caller takes part instead of sleeping while the pool works (a
+/// sleeping caller lets the CPU governor lower the clock).
+#[cfg(feature = "rayon")]
+pub fn run_on_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    rayon::scope(|_| f())
+}
+
+/// Runs `f` (no rayon: on the calling thread).
+#[cfg(not(feature = "rayon"))]
+pub fn run_on_pool<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
+/// Writes `bytes` to a temporary file beside `path`, then renames it over
+/// `path`: a symlink at `path` is replaced, never followed.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Writes a viewer dataset (scripts/lidar/viz): `viz.json` and
+/// little-endian f32 xyz rows in `poses.f32`, `map.f32` and `scans.f32`
+/// (`(frame, points)` per kept scan).
+pub fn write_viz(
+    dir: &Path,
+    dims: u8,
+    poses: &[[f64; 3]],
+    map: &[[f64; 3]],
+    scans: &[(usize, Vec<[f64; 3]>)],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    // The index goes last: a failed export leaves no index, never a mix.
+    match std::fs::remove_file(dir.join("viz.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let f32s = |rows: &mut dyn Iterator<Item = &[f64; 3]>| -> Vec<u8> {
+        rows.flat_map(|p| p.map(|v| (v as f32).to_le_bytes()))
+            .flatten()
+            .collect()
+    };
+    replace_file(&dir.join("poses.f32"), &f32s(&mut poses.iter()))?;
+    replace_file(&dir.join("map.f32"), &f32s(&mut map.iter()))?;
+    replace_file(
+        &dir.join("scans.f32"),
+        &f32s(&mut scans.iter().flat_map(|(_, s)| s)),
+    )?;
+    let list: Vec<String> = scans
+        .iter()
+        .map(|(n, s)| format!("[{n},{}]", s.len()))
+        .collect();
+    let index = format!(
+        r#"{{"dims":{dims},"poses":{},"map":{},"scans":[{}]}}"#,
+        poses.len(),
+        map.len(),
+        list.join(",")
+    );
+    replace_file(&dir.join("viz.json"), index.as_bytes())
+}
