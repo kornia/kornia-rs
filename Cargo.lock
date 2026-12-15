@@ -8421,12 +8421,18 @@ dependencies = [
  "criterion 0.8.2",
  "faer 0.24.4",
  "glam 0.34.3",
- "libm",
  "nalgebra 0.35.0",
  "num-traits",
  "rand 0.10.4",
  "thiserror 2.0.21",
  "wide 1.7.1",
+]
+
+[[package]]
+name = "kornia-algebra-libm-parity"
+version = "0.2.0"
+dependencies = [
+ "kornia-algebra",
 ]
 
 [[package]]

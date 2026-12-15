@@ -41,7 +41,6 @@ thiserror = { workspace = true }
 approx = { workspace = true }
 criterion = { workspace = true }
 faer = { workspace = true }
-libm = { workspace = true }
 wide = { workspace = true }
 
 [features]
