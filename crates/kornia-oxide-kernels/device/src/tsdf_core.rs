@@ -663,7 +663,8 @@ pub fn hash_lookup(keys: &[u64], vals: &[u32], log2_cap: u32, key: u64) -> Optio
     hash_find(log2_cap, key, |i| keys[i]).map(|i| vals[i])
 }
 
-/// Offset in `{-1, 0, 1}^3` of neighbour `i < 27` (x fastest).
+/// Block offset `[dx, dy, dz]` in `{-1, 0, 1}^3` of neighbour `i` (x fastest).
+/// Valid for `i < 27`; larger `i` falls outside the set.
 #[inline(always)]
 pub const fn hood_offset(i: u32) -> [i32; 3] {
     [
@@ -674,7 +675,8 @@ pub const fn hood_offset(i: u32) -> [i32; 3] {
 }
 
 /// Offset of the `i`-th block whose meshes read a block: [`hood_offset`]
-/// (27) with normals, whose gradients read `±1`; `{-1, 0}^3` (8) without.
+/// (`i < 27`) with normals, whose gradients read `±1`; `{-1, 0}^3` (`i < 8`)
+/// without. Larger `i` falls outside the set.
 #[inline(always)]
 pub const fn affected_offset(i: u32, normals: bool) -> [i32; 3] {
     if normals {
