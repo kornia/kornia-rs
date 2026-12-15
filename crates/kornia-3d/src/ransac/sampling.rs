@@ -44,8 +44,11 @@ use std::cmp::Ordering;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub enum Sampling {
-    /// Uniform sampling without replacement.
+    /// Choose PROSAC for homography with scores and uniform sampling otherwise.
+    /// Other presets require explicit PROSAC to accept scores.
     #[default]
+    Auto,
+    /// Uniform sampling without replacement. Rejects scores.
     Uniform,
     /// PROSAC: progressive sampling from a quality ranking. Uses input order when scores are omitted.
     Prosac(ProsacParams),
@@ -60,7 +63,7 @@ impl Sampling {
     /// non-finite parameter.
     pub fn validate(&self) -> Result<(), GuidanceError> {
         match self {
-            Self::Uniform => Ok(()),
+            Self::Auto | Self::Uniform => Ok(()),
             Self::Prosac(params) => params.validate(),
         }
     }
@@ -160,7 +163,25 @@ pub struct Guidance<'a> {
 }
 
 impl Guidance<'_> {
-    /// Check the guidance for a run over `n` correspondences.
+    /// Resolve the preset's default before validating the correspondence data.
+    pub(crate) fn resolve(
+        mut self,
+        n: usize,
+        scored_default: Sampling,
+    ) -> Result<Self, GuidanceError> {
+        if self.sampling == Sampling::Auto {
+            self.sampling = if self.scores.is_some() {
+                scored_default
+            } else {
+                Sampling::Uniform
+            };
+        }
+        self.validate(n)?;
+        Ok(self)
+    }
+
+    /// Check the guidance for `n` correspondences, independently of the preset.
+    /// With [`Sampling::Auto`], only homography accepts scores at run time.
     ///
     /// # Errors
     ///

@@ -31,7 +31,7 @@ use crate::ransac::engine::{
     UniformDraw, Workspace,
 };
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Coeffs, Soa};
-use crate::ransac::{is_valid_confidence, Guidance};
+use crate::ransac::{is_valid_confidence, Guidance, Sampling};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::Rng;
 
@@ -1663,7 +1663,9 @@ pub fn ransac_homography_with_rng<R: Rng>(
 /// [`ransac_homography`] drawing its samples as `guidance` selects.
 ///
 /// For the same seed, [`Guidance::default`] gives the same result as
-/// [`ransac_homography`]'s.
+/// [`ransac_homography`]. With scores, [`Sampling::Auto`] selects PROSAC with
+/// its default parameters. Without scores, select PROSAC explicitly for
+/// matches already sorted best first.
 ///
 /// # Arguments
 ///
@@ -1782,7 +1784,8 @@ fn ransac_homography_impl<R: Rng>(
     if x1.len() != x2.len() || x1.len() < 4 {
         return Err(TwoViewError::InvalidInput { required: 4 });
     }
-    let plan = SamplerPlan::new(guidance, x1.len(), 4, None)?;
+    let guidance = guidance.resolve(x1.len(), Sampling::Prosac(Default::default()))?;
+    let plan = SamplerPlan::from_validated(&guidance, x1.len(), 4, None);
     let problem = HomographyProblem {
         points: PointPairs::new(x1, x2),
         thresh_sq: params.threshold * params.threshold,

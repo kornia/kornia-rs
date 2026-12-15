@@ -101,10 +101,11 @@ const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
 ///         on the matches within half the threshold and return that homography
 ///         unless it keeps fewer than `min_inliers` (RANSAC only; default
 ///         `True`).
-///     sampling: `Sampling` that draws the minimal samples (default `None`:
-///         uniform). PROSAC uses best-first input rows without `scores`.
-///     scores: `(N,)` float64 per-correspondence match quality.
-///         Requires `sampling=Sampling.prosac()` (default `scores=None`).
+///     sampling: With `method=8`, the default (`None`) selects PROSAC with
+///         `scores` and uniform sampling otherwise. Use `Sampling.prosac()`
+///         explicitly for best-first input rows without scores.
+///     scores: `(N,)` float64 match quality in input order. Incompatible
+///         with `Sampling.uniform()` (default `scores=None`).
 ///     higher_is_better: orientation of `scores`, required with them: `False`
 ///         for an SNN ratio, `True` for a matcher confidence.
 ///     return_stats: also return a `RansacStats` (default
@@ -172,7 +173,13 @@ pub fn find_homography_py(
             return_stats,
         )?;
     }
-    let guided = owned_guidance(x1.len(), sampling.as_deref(), scores, higher_is_better)?;
+    let automatic = scores.as_ref().map(|_| PySampling::default());
+    let guided = owned_guidance(
+        n,
+        sampling.as_deref().or(automatic.as_ref()),
+        scores,
+        higher_is_better,
+    )?;
 
     let (h, inliers, stats) = match method {
         0 => {

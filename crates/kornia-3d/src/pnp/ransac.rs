@@ -18,7 +18,9 @@ use crate::ransac::engine::{
     self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, Problem,
     Schedule, Score, Scorer, StageContext, Termination, TerminationReason, Ties, Workspace,
 };
-use crate::ransac::{is_valid_confidence, sample_distinct_indices, Guidance, GuidanceError};
+use crate::ransac::{
+    is_valid_confidence, sample_distinct_indices, Guidance, GuidanceError, Sampling,
+};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, SO3F32};
 use kornia_imgproc::calibration::{
     distortion::{
@@ -685,7 +687,7 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
         .into());
     }
 
-    guidance.validate(n)?;
+    let guidance = guidance.resolve(n, Sampling::Uniform)?;
     let (intr_x, intr_y) = intrinsics_as_vectors(k);
     let cam_intr = CameraIntrinsic {
         fx: f64::from(k.x_axis().x),
@@ -747,7 +749,7 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
         ))
         .into());
     }
-    let plan = SamplerPlan::from_validated(guidance, n, sample_size, valid_indices.as_deref());
+    let plan = SamplerPlan::from_validated(&guidance, n, sample_size, valid_indices.as_deref());
 
     // Minimal EPnP solves skip inner LM (minimal 4-point samples are exact and
     // refit/polish handle LM on the consensus set).
@@ -3770,6 +3772,29 @@ mod tests {
             ),
             "normalized",
         );
+    }
+
+    #[test]
+    fn pnp_scores_require_explicit_prosac() {
+        let (world, image, k, distortion, _) = filtered_scene();
+        let scores = vec![1.0; world.len()];
+        let guidance = Guidance {
+            scores: Some(Scores::HigherIsBetter(&scores)),
+            ..Guidance::default()
+        };
+        let result = solve_pnp_ransac_guided(
+            &world,
+            &image,
+            &k,
+            Some(&distortion),
+            PnPMethod::AP3PDefault,
+            &RansacParams::DEFAULT,
+            &guidance,
+        );
+        assert!(matches!(
+            result,
+            Err(PnPRansacError::Guidance(GuidanceError::UnexpectedScores))
+        ));
     }
 
     #[test]

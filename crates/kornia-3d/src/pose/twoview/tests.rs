@@ -2918,6 +2918,38 @@ fn guided_default_matches_base_for_every_two_view_preset() {
 }
 
 #[test]
+fn only_homography_defaults_to_prosac_with_scores() {
+    let plane = planar_scene_with_outliers();
+    let scores: Vec<_> = (0..plane.x1.len()).map(|i| i as f64).collect();
+    let automatic = Guidance {
+        scores: Some(Scores::LowerIsBetter(&scores)),
+        ..Guidance::default()
+    };
+    let (a, b) = (&plane.x1, &plane.x2);
+    let fit =
+        |g: &Guidance<'_>| ransac_homography_guided(a, b, &RansacParams::DEFAULT_HOMOGRAPHY, g);
+    let ranked = fit(&prosac(&scores));
+    assert!(ranked.is_ok());
+    assert_same_result(&ranked, &fit(&automatic), "scored H");
+    let uniform = Guidance {
+        sampling: Sampling::Uniform,
+        ..automatic
+    };
+    for result in [
+        fit(&uniform),
+        ransac_fundamental_guided(a, b, &RansacParams::DEFAULT, &automatic),
+        ransac_essential_5pt_normalized_guided(a, b, &RansacParams::DEFAULT_NORMALIZED, &automatic),
+    ] {
+        assert!(matches!(
+            result,
+            Err(TwoViewError::Guidance(
+                crate::ransac::GuidanceError::UnexpectedScores
+            ))
+        ));
+    }
+}
+
+#[test]
 fn prosac_ranks_inliers_first_and_recovers_the_scene() {
     let s = ry5_scene_with_outliers();
     let scores: Vec<f64> = (0..s.x1.len()).map(|i| i as f64).collect();

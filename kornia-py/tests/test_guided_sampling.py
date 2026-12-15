@@ -239,8 +239,28 @@ def test_short_refit_uses_ranked_sample_in_input_order():
     b[best] = a[best] + [4, -7]
     scores = np.zeros(len(a))
     scores[best] = 1.0
-    _, mask = k3d.find_homography(
-        a, b, method=8, max_iterations=1, auto_refit=True, ransac_threshold=0.1,
-        sampling=k3d.Sampling.prosac(), scores=scores, higher_is_better=True,
+    kwargs = {
+        "method": 8,
+        "max_iterations": 1,
+        "auto_refit": True,
+        "ransac_threshold": 0.1,
+        "return_stats": True,
+    }
+    expected, mask, stats = k3d.find_homography(
+        a, b, sampling=k3d.Sampling.prosac(), scores=scores, higher_is_better=True, **kwargs
     )
     np.testing.assert_array_equal(np.flatnonzero(mask), best)
+    for values, higher in [(scores, True), (-scores, False)]:
+        h, actual, info = k3d.find_homography(a, b, scores=values, higher_is_better=higher, **kwargs)
+        np.testing.assert_array_equal(h, expected)
+        np.testing.assert_array_equal(actual, mask)
+        assert info.num_iterations == stats.num_iterations
+        assert info.termination_reason == stats.termination_reason
+
+
+def test_homography_score_defaults_still_validate_guidance():
+    call = _calls()["H"]
+    with pytest.raises(ValueError, match="higher_is_better"):
+        call(scores=np.ones(1))
+    with pytest.raises(ValueError, match="PROSAC"):
+        call(sampling=k3d.Sampling.uniform(), scores=np.ones(1), higher_is_better=True)

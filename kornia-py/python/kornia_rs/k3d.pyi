@@ -62,6 +62,8 @@ def bundle_adjust_affine(
 class Sampling:
     """How a k3d RANSAC function draws its minimal samples.
 
+    Homography RANSAC (``method=8``) defaults to PROSAC with scores.
+    Otherwise the default is uniform and scores require explicit PROSAC.
     PROSAC uses best-first input order without scores. With scores, pass an
     explicit ``higher_is_better`` orientation to the RANSAC call. With
     PROSAC's default ``uniform_fraction=0``, confidence-based stopping is a

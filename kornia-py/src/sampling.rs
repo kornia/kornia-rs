@@ -23,16 +23,17 @@ pyo3::create_exception!(
 /// Build one with `Sampling.uniform()` or `Sampling.prosac(...)` and pass it
 /// as `sampling=`. PROSAC reads a best-first input order when `scores` is
 /// omitted. With `scores`, it ranks by the explicit
-/// `higher_is_better=` orientation.
+/// `higher_is_better=` orientation. Homography RANSAC defaults to PROSAC
+/// when scores are supplied. Other presets require explicit PROSAC for scores.
 #[pyclass(name = "Sampling", module = "kornia_rs.k3d", frozen)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PySampling {
     pub(crate) inner: Sampling,
 }
 
 #[pymethods]
 impl PySampling {
-    /// Uniform sampling without replacement (the default).
+    /// Uniform sampling without replacement. Omit scores with this sampler.
     #[staticmethod]
     fn uniform() -> Self {
         Self {

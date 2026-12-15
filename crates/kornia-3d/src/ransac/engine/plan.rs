@@ -70,8 +70,8 @@ impl SamplerPlan {
         sample_size: usize,
         valid: Option<&[usize]>,
     ) -> Result<Self, GuidanceError> {
-        guidance.validate(n)?;
-        Ok(Self::from_validated(guidance, n, sample_size, valid))
+        let guidance = guidance.resolve(n, Sampling::Uniform)?;
+        Ok(Self::from_validated(&guidance, n, sample_size, valid))
     }
 
     /// Build after input filtering, using guidance already checked against
@@ -83,7 +83,7 @@ impl SamplerPlan {
         valid: Option<&[usize]>,
     ) -> Self {
         match guidance.sampling {
-            Sampling::Uniform => Self::Uniform,
+            Sampling::Auto | Sampling::Uniform => Self::Uniform,
             Sampling::Prosac(params) => {
                 let horizon = params.max_prosac_draws;
                 let draw = match (guidance.scores, valid) {
