@@ -104,8 +104,15 @@ pub struct WorkspaceHint {
 }
 
 impl TsdfWorkspace {
-    /// An empty workspace; buffers grow on first use. Every `kernel` gives
-    /// identical bits.
+    /// An empty workspace.
+    ///
+    /// # Arguments
+    ///
+    /// * `kernel` - CPU kernel choice; every choice gives identical bits.
+    ///
+    /// # Returns
+    ///
+    /// The workspace; buffers grow on first use.
     pub fn new(kernel: TsdfKernel) -> Self {
         Self {
             kernel,
@@ -128,6 +135,10 @@ impl TsdfWorkspace {
 
     /// Pre-sizes the buffers for typical frames of this shape; a cold frame
     /// with many distinct boxes may still grow them.
+    ///
+    /// # Arguments
+    ///
+    /// * `hint` - Expected sizes.
     pub fn reserve(&mut self, hint: &WorkspaceHint) {
         let blocks = hint.blocks;
         let obs = hint.observations_per_step.max(1);

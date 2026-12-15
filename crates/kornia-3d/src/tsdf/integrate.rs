@@ -260,7 +260,7 @@ pub(crate) fn integrate_step<'o>(
 }
 
 impl TsdfVolume {
-    /// Integrates one step of observations (poses in this volume's frame).
+    /// Integrates one step of observations.
     ///
     /// Every block within `± truncation` of any observation's points is
     /// allocated first (ascending key); then each observation, in slice
@@ -268,6 +268,16 @@ impl TsdfVolume {
     /// clamped to `[-1, 1]`) into its blocks' voxels:
     /// `t += (tsd - t) / (w + 1)`, `w = min(w + 1, max_weight)`. Colour,
     /// when stored and given, averages the same way under its own cap.
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Reused scratch.
+    /// * `observations` - The step's observations (pose in this volume's
+    ///   frame).
+    ///
+    /// # Returns
+    ///
+    /// The step's counters.
     ///
     /// # Errors
     ///

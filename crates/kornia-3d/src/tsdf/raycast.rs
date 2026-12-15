@@ -34,9 +34,19 @@ pub struct RaycastParams {
 }
 
 impl RaycastParams {
-    /// Marches camera z in `[depth_min, depth_max)` (metres, finite,
-    /// `0 <= depth_min < depth_max`) with weight threshold 1, no colour,
-    /// and the step cap `2 * ceil((depth_max - depth_min) / voxel_size) + 2`.
+    /// Weight threshold 1, no colour, and the step cap
+    /// `2 * ceil((depth_max - depth_min) / voxel_size) + 2`.
+    ///
+    /// # Arguments
+    ///
+    /// * `layout` - The volume's layout (voxel size).
+    /// * `depth_min` - Nearest camera z a ray marches (metres), finite, `>= 0`.
+    /// * `depth_max` - Farthest camera z a ray marches (exclusive, metres),
+    ///   finite, `> depth_min`.
+    ///
+    /// # Returns
+    ///
+    /// The parameters.
     ///
     /// # Errors
     ///
@@ -91,7 +101,16 @@ pub struct RaycastMaps {
 }
 
 impl RaycastMaps {
-    /// Zeroed maps of a view of `size`, with a colour map iff `colors`.
+    /// Zeroed maps.
+    ///
+    /// # Arguments
+    ///
+    /// * `size` - View size.
+    /// * `colors` - Also hold a colour map.
+    ///
+    /// # Returns
+    ///
+    /// The maps.
     ///
     /// # Errors
     ///
@@ -521,7 +540,7 @@ pub(crate) fn level_out(level: &mut RgbdLevel) -> Result<RayOut<'_>, TsdfError> 
 }
 
 impl TsdfVolume {
-    /// Raycasts a pinhole view of the volume (the maps set its size).
+    /// Raycasts a pinhole view of the volume.
     ///
     /// A ray marches only the camera-z range of the blocks projecting onto its
     /// 8x8 tile, widened by a voxel, within `[depth_min, depth_max)`; an empty
@@ -535,6 +554,18 @@ impl TsdfVolume {
     /// neighbours (zero unless all are valid), in the camera frame, facing the
     /// camera. Rows run in parallel inside a pool, see
     /// [threads](crate::tsdf#threads-and-floating-point).
+    ///
+    /// # Arguments
+    ///
+    /// * `camera` - Intrinsics of the view, without distortion; the maps
+    ///   set its size.
+    /// * `volume_from_camera` - Camera pose in the volume frame.
+    /// * `params` - March range, weight threshold, step cap, colour.
+    /// * `maps` - Output maps.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the maps hold the view.
     ///
     /// # Errors
     ///
@@ -561,10 +592,17 @@ impl TsdfVolume {
     /// level's camera), so frame-to-model ICP consumes the model view. The
     /// level's depth sigmas are dropped.
     ///
-    /// `params.colors` is ignored; `level` may come from
-    /// [`RgbdLevel::zeroed`].
-    ///
     /// Rows run in parallel inside a rayon pool, as in [`Self::raycast_into`].
+    ///
+    /// # Arguments
+    ///
+    /// * `volume_from_camera` - Camera pose in the volume frame.
+    /// * `params` - March parameters (`colors` is ignored).
+    /// * `level` - Level to refill, e.g. from [`RgbdLevel::zeroed`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the level holds the view.
     ///
     /// # Errors
     ///
@@ -589,10 +627,19 @@ impl TsdfVolume {
         raycast_views(size, &[rp], |_| view, level_out(level)?)
     }
 
-    /// Raycasts every level of an RGB-D ICP pyramid at its own camera;
-    /// `pyramid` may come from [`RgbdPyramid::zeroed`] and `params.colors` is
-    /// ignored. Rows run in
-    /// parallel as in [`Self::raycast_into`].
+    /// Raycasts every level of an RGB-D ICP pyramid at its own camera.
+    ///
+    /// Rows run in parallel inside a rayon pool, as in [`Self::raycast_into`].
+    ///
+    /// # Arguments
+    ///
+    /// * `volume_from_camera` - Camera pose in the volume frame.
+    /// * `params` - March parameters (`colors` is ignored).
+    /// * `pyramid` - Pyramid to refill, e.g. from [`RgbdPyramid::zeroed`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once every level holds the view.
     ///
     /// # Errors
     ///

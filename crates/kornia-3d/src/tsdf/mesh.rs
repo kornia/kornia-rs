@@ -421,8 +421,17 @@ impl BlockMeshCache {
         Self::default()
     }
 
-    /// An empty cache with reserved slab space (`vertices` also sizes the
-    /// normals and colours).
+    /// An empty cache with reserved slab space.
+    ///
+    /// # Arguments
+    ///
+    /// * `vertices` - Vertex capacity, reserved for normals and colours too.
+    /// * `triangles` - Triangle capacity.
+    /// * `blocks` - Block capacity.
+    ///
+    /// # Returns
+    ///
+    /// The cache.
     pub fn with_capacity(vertices: usize, triangles: usize, blocks: usize) -> Self {
         Self {
             vertices: Vec::with_capacity(vertices),
@@ -598,8 +607,15 @@ impl BlockMeshCache {
     }
 
     /// Writes the cached mesh, blocks in ascending key order, in the volume
-    /// frame and metres like [`TsdfVolume::extract_mesh_into`]. `mesh` is
-    /// cleared first and grows only past its capacity.
+    /// frame and metres like [`TsdfVolume::extract_mesh_into`].
+    ///
+    /// # Arguments
+    ///
+    /// * `mesh` - Output mesh (cleared first; grows only past its capacity).
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `mesh` holds the cached mesh.
     ///
     /// # Errors
     ///
@@ -689,13 +705,22 @@ pub(crate) fn update_cache(
 
 impl TsdfVolume {
     /// Extracts the full triangle mesh (marching cubes per block, blocks in
-    /// ascending key order, counter-clockwise seen from free space) into
-    /// `mesh`, cleared first; it grows only past its capacity.
+    /// ascending key order, counter-clockwise seen from free space).
     ///
     /// Positions are in the volume frame, in metres (raycast vertices are in
     /// the camera frame). Normals are unit vectors in the volume frame where
     /// the interpolated gradient can be normalised, and `[0.0; 3]` where it
     /// is zero (for example a field alternating sign voxel to voxel).
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Reused scratch.
+    /// * `params` - Weight threshold, normals, colours.
+    /// * `mesh` - Output mesh (cleared first; grows only past its capacity).
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `mesh` holds the surface.
     ///
     /// # Errors
     ///
@@ -756,6 +781,16 @@ impl TsdfVolume {
     /// the cache's slab ([`BlockMeshCache::with_capacity`]) and its slot
     /// list cover it; a block that outgrows its slab slot grows the slab.
     /// Compacting a mostly-garbage slab moves rows in place.
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Reused scratch.
+    /// * `params` - Weight threshold, normals, colours.
+    /// * `cache` - This volume's cache.
+    ///
+    /// # Returns
+    ///
+    /// The update's counters.
     ///
     /// # Errors
     ///

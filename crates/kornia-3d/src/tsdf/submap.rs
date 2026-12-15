@@ -49,7 +49,15 @@ pub struct SensorRig {
 }
 
 impl SensorRig {
-    /// Validates a rig and sorts its sensors by id.
+    /// Validates a rig.
+    ///
+    /// # Arguments
+    ///
+    /// * `sensors` - The sensors, any order.
+    ///
+    /// # Returns
+    ///
+    /// The rig, sensors sorted by id.
     ///
     /// # Errors
     ///
@@ -70,7 +78,15 @@ impl SensorRig {
         &self.sensors
     }
 
-    /// A sensor by id, `None` if it is not in the rig.
+    /// A sensor by id.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Sensor id.
+    ///
+    /// # Returns
+    ///
+    /// The sensor, `None` if it is not in the rig.
     pub fn get(&self, id: SensorId) -> Option<&RigSensor> {
         self.sensors
             .binary_search_by_key(&id, |s| s.id)
@@ -237,10 +253,20 @@ impl SubmapMeshCache {
     }
 
     /// An empty cache with a slab reserved for each of `submaps` submap
-    /// slots ([`SubmapParams::max_submaps`]); the other capacities are per
-    /// slab. Updates within them, with a workspace reserved
+    /// slots. Updates within those capacities, with a workspace reserved
     /// for as many blocks ([`TsdfWorkspace::reserve`]), never allocate,
     /// also for a submap spawned later.
+    ///
+    /// # Arguments
+    ///
+    /// * `submaps` - Submap slots (the map's [`SubmapParams::max_submaps`]).
+    /// * `vertices` - Vertex capacity of each slab.
+    /// * `triangles` - Triangle capacity of each slab.
+    /// * `blocks` - Block capacity of each slab.
+    ///
+    /// # Returns
+    ///
+    /// The cache.
     pub fn with_capacity(submaps: usize, vertices: usize, triangles: usize, blocks: usize) -> Self {
         Self {
             caches: (0..submaps)
@@ -250,8 +276,17 @@ impl SubmapMeshCache {
     }
 
     /// Writes the cached meshes of the selected submaps in the world frame
-    /// (ascending submap id, `v_w = R v + t`, `n_w = R n`) into `mesh`,
-    /// cleared first. `map` is the one the cache was updated from.
+    /// (ascending submap id, `v_w = R v + t`, `n_w = R n`).
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The map the cache was updated from (for the poses).
+    /// * `filter` - Submaps to write.
+    /// * `mesh` - Output mesh (cleared first).
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `mesh` holds the meshes.
     ///
     /// # Errors
     ///
@@ -773,6 +808,14 @@ impl SubmapTsdf {
     /// Creates an empty map and preallocates `max_submaps` submap slots
     /// (each with a hash for `volume.block_capacity` blocks) and the arena.
     ///
+    /// # Arguments
+    ///
+    /// * `params` - Layout, voxel parameters and capacities.
+    ///
+    /// # Returns
+    ///
+    /// The map.
+    ///
     /// # Errors
     ///
     /// [`TsdfError::InvalidParameter`] for a zero or oversized capacity, or
@@ -795,6 +838,16 @@ impl SubmapTsdf {
     }
 
     /// Registers an agent with its rig and spawn policy.
+    ///
+    /// # Arguments
+    ///
+    /// * `agent` - New agent id.
+    /// * `rig` - Its sensors.
+    /// * `spawn` - Its spawn policy.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once registered.
     ///
     /// # Errors
     ///
@@ -853,6 +906,15 @@ impl SubmapTsdf {
     /// pose in the submap is `world_from_submap⁻¹ ∘ world_from_body ∘
     /// body_from_sensor` (in `f64`).
     ///
+    /// # Arguments
+    ///
+    /// * `ws` - Reused scratch.
+    /// * `step` - The step.
+    ///
+    /// # Returns
+    ///
+    /// The submap used, whether it was spawned, and the counters.
+    ///
     /// # Errors
     ///
     /// [`TsdfError::FpEnvironment`], [`TsdfError::UnknownAgent`],
@@ -879,6 +941,15 @@ impl SubmapTsdf {
     /// [`TsdfError::StaleStamp`], and when agents compete for shared
     /// capacity (submap slots, arena pages) splitting the steps into calls
     /// differently can change the result.
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Reused scratch.
+    /// * `steps` - Steps of any agents, any order.
+    ///
+    /// # Returns
+    ///
+    /// The number of steps and spawns, and the summed counters.
     ///
     /// # Errors
     ///
@@ -910,6 +981,14 @@ impl SubmapTsdf {
     /// Moves submaps (e.g. after a pose-graph optimisation); never
     /// re-integrates. All poses are validated before any is applied.
     ///
+    /// # Arguments
+    ///
+    /// * `poses` - New world poses of some submaps.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once applied.
+    ///
     /// # Errors
     ///
     /// [`TsdfError::UnknownSubmap`] or [`TsdfError::InvalidTransform`]
@@ -924,13 +1003,28 @@ impl SubmapTsdf {
         self.book.submap_ids()
     }
 
-    /// The agent's active submap, `None` before its first step or if
-    /// unknown.
+    /// The agent's active submap.
+    ///
+    /// # Arguments
+    ///
+    /// * `agent` - Agent id.
+    ///
+    /// # Returns
+    ///
+    /// Its active submap, `None` before its first step or if unknown.
     pub fn active_submap(&self, agent: AgentId) -> Option<SubmapId> {
         self.book.active_submap(agent)
     }
 
-    /// A submap's `world_from_submap`, `None` for an unknown id.
+    /// A submap's world pose.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Submap id.
+    ///
+    /// # Returns
+    ///
+    /// `world_from_submap`, `None` for an unknown id.
     pub fn submap_pose(&self, id: SubmapId) -> Option<Pose3d> {
         self.book
             .slot_of(id)
@@ -951,7 +1045,15 @@ impl SubmapTsdf {
         self.book.slot_of(id).map(|s| &self.book.headers[s].index)
     }
 
-    /// Allocated blocks of a submap, `None` for an unknown id.
+    /// Blocks of a submap.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Submap id.
+    ///
+    /// # Returns
+    ///
+    /// Its allocated block count, `None` for an unknown id.
     pub fn submap_blocks(&self, id: SubmapId) -> Option<usize> {
         self.book
             .slot_of(id)
@@ -960,7 +1062,18 @@ impl SubmapTsdf {
 
     /// Extracts the meshes of the selected submaps in the world frame,
     /// ascending submap id (each as [`super::TsdfVolume::extract_mesh_into`],
-    /// mapped by its `world_from_submap`) into `mesh`, cleared first.
+    /// mapped by its `world_from_submap`).
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Reused scratch.
+    /// * `filter` - Submaps to mesh.
+    /// * `params` - Weight threshold, normals, colours.
+    /// * `mesh` - Output mesh (cleared first).
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `mesh` holds the surface.
     ///
     /// # Errors
     ///
@@ -989,8 +1102,17 @@ impl SubmapTsdf {
         Ok(())
     }
 
-    /// Re-meshes the changed blocks of every submap into `cache`; returns
-    /// the counters summed over the submaps.
+    /// Re-meshes the changed blocks of every submap into `cache`.
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Reused scratch.
+    /// * `params` - Weight threshold, normals, colours.
+    /// * `cache` - This map's cache.
+    ///
+    /// # Returns
+    ///
+    /// Summed counters over the submaps.
     ///
     /// # Errors
     ///
@@ -1055,9 +1177,23 @@ impl SubmapTsdf {
 
     /// Raycasts a pinhole view of the selected submaps: each submap is
     /// marched in its own frame, ascending id, and the smallest hit depth
-    /// wins (the lower id on a tie). Outputs are in the camera frame; the maps
-    /// set the view size. Rows run in parallel inside a pool, see
+    /// wins (the lower id on a tie). Outputs are in the camera frame. Rows
+    /// run in parallel inside a pool, see
     /// [threads](crate::tsdf#threads-and-floating-point).
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Reused scratch.
+    /// * `camera` - Intrinsics of the view, without distortion; the maps
+    ///   set its size.
+    /// * `world_from_camera` - Camera pose in the world frame.
+    /// * `filter` - Submaps to raycast.
+    /// * `params` - March parameters.
+    /// * `maps` - Output maps.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the maps hold the view.
     ///
     /// # Errors
     ///
@@ -1080,9 +1216,20 @@ impl SubmapTsdf {
 
     /// Raycasts every level of an RGB-D ICP pyramid (vertex and normal
     /// maps at each level's camera) from the selected submaps. The levels'
-    /// depth sigmas are dropped and `params.colors` is ignored; `pyramid`
-    /// may come from [`RgbdPyramid::zeroed`]. Rows run in parallel as in
+    /// depth sigmas are dropped. Rows run in parallel as in
     /// [`SubmapTsdf::raycast_into`].
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Reused scratch.
+    /// * `world_from_camera` - Camera pose in the world frame.
+    /// * `filter` - Submaps to raycast.
+    /// * `params` - March parameters (`colors` is ignored).
+    /// * `pyramid` - Pyramid to refill, e.g. from [`RgbdPyramid::zeroed`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once every level holds the view.
     ///
     /// # Errors
     ///
@@ -1116,8 +1263,16 @@ impl SubmapTsdf {
     }
 
     /// Voxel and block-index memory held (agent and rig records are not
-    /// counted): of `agent`'s submaps (indices and voxel pages), or with
-    /// `None` of the whole arena and every slot's block index.
+    /// counted).
+    ///
+    /// # Arguments
+    ///
+    /// * `agent` - One agent's submaps (their indices and voxel pages), or
+    ///   `None` for the whole arena and every slot's block index.
+    ///
+    /// # Returns
+    ///
+    /// Bytes held and allocated blocks.
     pub fn memory_bytes(&self, agent: Option<AgentId>) -> MemoryReport {
         let mut blocks = 0;
         let mut bytes = 0;

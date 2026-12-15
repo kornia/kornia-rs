@@ -64,9 +64,18 @@ pub struct PinholeSensor {
 }
 
 impl PinholeSensor {
-    /// Validates a pinhole sensor: zero distortion, `size` sides in
-    /// `[1, 2^24]` with fewer than `2^31` pixels (depth and colour), `range`
-    /// in camera z.
+    /// Validates a pinhole sensor.
+    ///
+    /// # Arguments
+    ///
+    /// * `camera` - Intrinsics; distortion must be zero.
+    /// * `size` - Depth (and colour) image size, sides in `[1, 2^24]` and
+    ///   fewer than `2^31` pixels.
+    /// * `range` - Kept depth interval (camera z, metres).
+    ///
+    /// # Returns
+    ///
+    /// The sensor.
     ///
     /// # Errors
     ///

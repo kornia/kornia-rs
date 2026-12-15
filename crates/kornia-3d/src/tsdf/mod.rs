@@ -310,7 +310,15 @@ pub struct SubmapId {
 pub struct BlockKey(u64);
 
 impl BlockKey {
-    /// Packs block coordinates (voxel coordinate `>> 3`).
+    /// Packs block coordinates.
+    ///
+    /// # Arguments
+    ///
+    /// * `x`, `y`, `z` - Block coordinates (voxel coordinate `>> 3`).
+    ///
+    /// # Returns
+    ///
+    /// The key.
     ///
     /// # Errors
     ///
@@ -359,9 +367,16 @@ const MAX_VOXEL: f32 = 10.0;
 const MAX_TRUNC_VOXELS: f32 = 64.0;
 
 impl TsdfLayout {
-    /// Validates and derives the grid constants: `voxel_size` in metres,
-    /// in `[1e-4, 10]`; `trunc_voxels` in `[1, 64]`;
-    /// `truncation() = trunc_voxels * voxel_size`.
+    /// Validates and derives the grid constants.
+    ///
+    /// # Arguments
+    ///
+    /// * `voxel_size` - Voxel edge in metres, finite, in `[1e-4, 10]`.
+    /// * `trunc_voxels` - Truncation in voxels, finite, in `[1, 64]`.
+    ///
+    /// # Returns
+    ///
+    /// The layout; `truncation() = trunc_voxels * voxel_size`.
     ///
     /// # Errors
     ///
@@ -415,14 +430,29 @@ impl TsdfLayout {
         self.trunc
     }
 
-    /// Centre of a voxel, `(g + 0.5) * voxel_size` per axis, for `g` in
-    /// `[-2^22, 2^22)`.
+    /// Centre of a voxel, `(g + 0.5) * voxel_size` per axis.
+    ///
+    /// # Arguments
+    ///
+    /// * `voxel` - Voxel coordinates, each in `[-2^22, 2^22)`.
+    ///
+    /// # Returns
+    ///
+    /// The centre in metres.
     pub fn centre_from_voxel(&self, voxel: [i32; 3]) -> [f32; 3] {
         tc::voxel_centre::<StdOps>(voxel, self.voxel_size, self.half_voxel)
     }
 
-    /// Voxel containing a point in metres (floor rule); `None` when
-    /// `p / voxel_size` is NaN or outside `[-2^22, 2^22)` on an axis.
+    /// Voxel containing a point (floor rule).
+    ///
+    /// # Arguments
+    ///
+    /// * `point` - Point in metres.
+    ///
+    /// # Returns
+    ///
+    /// The voxel; `None` (not an error) when `p / voxel_size` is outside
+    /// `[-2^22, 2^22)` on an axis, or NaN.
     pub fn voxel_from_point(&self, point: [f32; 3]) -> Option<[i32; 3]> {
         // the f64 quotient of two f32 floors to the voxel the stored edge
         // names; an f32 quotient or reciprocal can round across a boundary
@@ -456,8 +486,17 @@ pub struct DepthRange {
 }
 
 impl DepthRange {
-    /// Validates a range in metres: `min > 0` with a finite reciprocal,
-    /// `max > min`, both finite.
+    /// Validates a range.
+    ///
+    /// # Arguments
+    ///
+    /// * `min` - Smallest kept value (metres), finite, `> 0`, with a finite
+    ///   reciprocal.
+    /// * `max` - Exclusive upper bound (metres), finite, `> min`.
+    ///
+    /// # Returns
+    ///
+    /// The range.
     ///
     /// # Errors
     ///
