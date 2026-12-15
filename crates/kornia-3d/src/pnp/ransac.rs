@@ -457,6 +457,29 @@ pub fn solve_pnp_ransac_with_rng<R: Rng>(
 ///
 /// The errors of [`solve_pnp_ransac`], and [`PnPRansacError::Guidance`] for
 /// invalid guidance.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::pnp::{solve_pnp_ransac_guided, PnPMethod, RansacParams};
+/// use kornia_3d::ransac::{Guidance, Sampling, Scores};
+/// use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
+/// let world = [
+///     [-1., -1., 4.], [1., -1., 5.], [0., 1., 6.],
+///     [1., 1., 4.], [-1., 0., 7.], [0., -1., 6.],
+/// ].map(Vec3AF32::from_array);
+/// let k = Mat3AF32::from_cols_array(&[800., 0., 0., 0., 800., 0., 320., 240., 1.]);
+/// let image = world.map(|p| Vec2F32::new(320. + 800. * p.x / p.z, 240. + 800. * p.y / p.z));
+/// let guidance = Guidance {
+///     sampling: Sampling::Prosac(Default::default()),
+///     scores: Some(Scores::HigherIsBetter(&[0.8, 0.9, 0.7, 0.6, 0.4, 0.5])),
+/// };
+/// let fit = solve_pnp_ransac_guided(
+///     &world, &image, &k, None, PnPMethod::P3P, &RansacParams::DEFAULT, &guidance,
+/// )?;
+/// assert_eq!(fit.inliers.len(), world.len());
+/// # Ok::<(), kornia_3d::pnp::PnPRansacError>(())
+/// ```
 pub fn solve_pnp_ransac_guided(
     world: &[Vec3AF32],
     image: &[Vec2F32],
@@ -582,6 +605,28 @@ pub fn solve_pnp_ransac_normalized_with_rng<R: Rng>(
 ///
 /// The errors of [`solve_pnp_ransac`], and [`PnPRansacError::Guidance`] for
 /// invalid guidance.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::pnp::{solve_pnp_ransac_normalized_guided, PnPMethod, RansacParams};
+/// use kornia_3d::ransac::{Guidance, Sampling};
+/// use kornia_algebra::{Vec2F32, Vec3AF32};
+/// let world = [
+///     [-1., -1., 4.], [1., -1., 5.], [0., 1., 6.],
+///     [1., 1., 4.], [-1., 0., 7.], [0., -1., 6.],
+/// ].map(Vec3AF32::from_array);
+/// let image = world.map(|p| Vec2F32::new(p.x / p.z, p.y / p.z));
+/// let guidance = Guidance {
+///     sampling: Sampling::Prosac(Default::default()),
+///     scores: None, // Best matches first.
+/// };
+/// let fit = solve_pnp_ransac_normalized_guided(
+///     &world, &image, PnPMethod::P3P, &RansacParams::DEFAULT_NORMALIZED, &guidance,
+/// )?;
+/// assert_eq!(fit.inliers.len(), world.len());
+/// # Ok::<(), kornia_3d::pnp::PnPRansacError>(())
+/// ```
 pub fn solve_pnp_ransac_normalized_guided(
     world: &[Vec3AF32],
     normalized_image: &[Vec2F32],
@@ -601,8 +646,21 @@ pub fn solve_pnp_ransac_normalized_guided(
 
 /// [`solve_pnp_ransac_normalized_guided`] with a caller-supplied random generator.
 ///
-/// `params.random_seed` is ignored. All draws use `rng`, so the same
-/// initial generator state reproduces the same run.
+/// # Arguments
+///
+/// * `world` - Points in world coordinates, one per observation.
+/// * `normalized_image` - Undistorted coordinates on the `z = 1` image plane.
+/// * `base` - Minimal solver (EPnP, AP3P or P3P).
+/// * `params` - RANSAC settings with the reprojection threshold in normalized units.
+/// * `guidance` - Sampling strategy and optional scores for all input pairs,
+///   including any subsequently excluded from sampling.
+/// * `rng` - Source of all draws. Its initial state determines the run.
+///   The estimator ignores `params.random_seed`.
+///
+/// # Returns
+///
+/// The world-to-camera pose, inlier indices and mask in the original input
+/// order, refinement status, draw count and stopping reason.
 ///
 /// # Errors
 ///
@@ -629,8 +687,23 @@ pub fn solve_pnp_ransac_normalized_guided_with_rng<R: Rng>(
 
 /// [`solve_pnp_ransac_guided`] with a caller-supplied random generator.
 ///
-/// `params.random_seed` is ignored. All draws use `rng`, so the same
-/// initial generator state reproduces the same run.
+/// # Arguments
+///
+/// * `world` - Points in world coordinates, one per observation.
+/// * `image` - Observed pixels, distorted when `distortion` is supplied.
+/// * `k` - Camera intrinsic matrix.
+/// * `distortion` - Optional polynomial lens distortion.
+/// * `base` - Minimal solver (EPnP, AP3P or P3P).
+/// * `params` - RANSAC settings with the reprojection threshold in pixels.
+/// * `guidance` - Sampling strategy and optional scores for all input pairs,
+///   including any subsequently excluded from sampling.
+/// * `rng` - Source of all draws. Its initial state determines the run.
+///   The estimator ignores `params.random_seed`.
+///
+/// # Returns
+///
+/// The world-to-camera pose, inlier indices and mask in the original input
+/// order, refinement status, draw count and stopping reason.
 ///
 /// # Errors
 ///
@@ -896,6 +969,7 @@ impl<R: Rng> RunWith<R> for PnpRun<'_, '_, '_, R> {
     /// `(draws, termination reason, final refinement)`.
     type Output = (usize, TerminationReason, Refinement);
 
+    /// Run the selected sampler with optional local optimization on each new best pose.
     fn run<S: MinimalSampler<R>>(self, sampler: S) -> Self::Output {
         if self.refit {
             let schedule = LoOnNewBest::new(
@@ -1004,6 +1078,7 @@ struct ValidIndexSampler {
 }
 
 impl<R: Rng> MinimalSampler<R> for ValidIndexSampler {
+    /// Map a draw from the valid subset back to the original world and image indices.
     #[inline]
     fn sample(&mut self, rng: &mut R, population: usize, _support: usize, out: &mut [usize]) {
         match &self.valid_indices {

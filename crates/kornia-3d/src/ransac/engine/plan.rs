@@ -34,6 +34,7 @@ impl<G, U> Mixed<G, U> {
 }
 
 impl<R: Rng, G: MinimalSampler<R>, U: MinimalSampler<R>> MinimalSampler<R> for Mixed<G, U> {
+    /// Choose one sampler for the entire draw. Uniform draws leave the ranked prefix unchanged.
     #[inline]
     fn sample(&mut self, rng: &mut R, population: usize, support: usize, out: &mut [usize]) {
         if rng.random::<f64>() < self.lambda {
@@ -115,6 +116,7 @@ impl SamplerPlan {
         }
     }
 
+    /// Select the concrete sampler once so pure PROSAC draws consume no mixture coin flips.
     pub(crate) fn run<R: Rng, U: MinimalSampler<R>, W: RunWith<R>>(
         self,
         uniform: U,

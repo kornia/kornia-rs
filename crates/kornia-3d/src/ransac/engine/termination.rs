@@ -196,6 +196,7 @@ impl Termination for AdaptiveCap {
                 .is_some_and(|limit| draws.saturating_sub(self.last_improvement) >= limit)
     }
 
+    /// Reset the stagnation counter even when support is too low to tighten the draw cap.
     #[inline]
     fn on_new_best(&mut self, support: usize, draws: usize) {
         self.last_improvement = draws;

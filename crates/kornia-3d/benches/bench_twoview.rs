@@ -6,6 +6,7 @@ use kornia_3d::pose::{
 };
 use kornia_3d::ransac::{Guidance, Sampling, Scores};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
+use std::hint::black_box;
 
 mod common;
 use common::{two_view_scene, TwoViewScene};
@@ -236,8 +237,8 @@ fn bench_ransac_homography_refit(c: &mut Criterion) {
     group.finish();
 }
 
-/// Include ranking and sampler setup in a short fit. Each score band
-/// overlaps the other to give an imperfect ranking.
+/// Time the public fit, including its workspace and sampler setup. The scored
+/// case also ranks the matches. Scene generation and pre-sorting are untimed.
 fn bench_guided_sampling(c: &mut Criterion) {
     let mut group = c.benchmark_group("ransac_guided");
     let TwoViewScene {
@@ -272,7 +273,14 @@ fn bench_guided_sampling(c: &mut Criterion) {
         ("prosac_presorted", &sorted_x1, &sorted_x2, prosac, None),
     ] {
         let guidance = Guidance { sampling, scores };
-        let fit = || ransac_fundamental_guided(a, b, &params, &guidance);
+        let fit = || {
+            ransac_fundamental_guided(
+                black_box(a.as_slice()),
+                black_box(b.as_slice()),
+                black_box(&params),
+                black_box(&guidance),
+            )
+        };
         assert!(fit().unwrap().inlier_count * 100 >= RANSAC_MIN_PERCENT * num_inliers);
         group.bench_function(name, |bencher| bencher.iter(fit));
     }

@@ -55,6 +55,7 @@ impl ProsacDraw {
         }
     }
 
+    /// Discard any unused quota and admit one more rank, or switch to uniform draws.
     fn advance(&mut self, m: usize) {
         if self.n == self.total {
             // Even if this draw finally found a fit, never pin the last rank
@@ -77,6 +78,7 @@ impl ProsacDraw {
 }
 
 impl<R: Rng> MinimalSampler<R> for ProsacDraw {
+    /// Sample ranks and return indices into the original correspondence arrays.
     fn sample(&mut self, rng: &mut R, _population: usize, support: usize, out: &mut [usize]) {
         let m = out.len();
         if self.remaining > 0 && m > 0 && self.n >= m {

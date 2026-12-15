@@ -214,6 +214,7 @@ where
 {
     type Output = Result<RansacResult<Mat3F64>, TwoViewError>;
 
+    /// Apply the same scoring, stopping and minimum support checks for every sampler.
     fn run<S: MinimalSampler<R>>(self, sampler: S) -> Self::Output {
         run_two_view_with(
             self.problem,
@@ -479,8 +480,17 @@ pub fn ransac_fundamental_guided(
 
 /// [`ransac_fundamental_guided`] with a caller-supplied random generator.
 ///
-/// `params.random_seed` is ignored. All draws use `rng`, so the same
-/// initial generator state reproduces the same run.
+/// # Arguments
+///
+/// * `x1`, `x2` - Pixel coordinates of at least seven matched pairs in the two views.
+/// * `params` - RANSAC settings with the inlier threshold in pixels.
+/// * `guidance` - Sampling strategy and optional scores in input order.
+/// * `rng` - Source of all draws. Its initial state determines the run.
+///   The estimator ignores `params.random_seed`.
+///
+/// # Returns
+///
+/// The fundamental matrix, inlier mask in input order, fit statistics and stopping reason.
 ///
 /// # Errors
 ///
@@ -619,6 +629,32 @@ pub fn ransac_fundamental_8point_with_rng<R: Rng>(
 ///
 /// The errors of [`ransac_fundamental_8point`], and
 /// [`TwoViewError::Guidance`] for invalid guidance.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::pose::{ransac_fundamental_8point_guided, RansacParams};
+/// use kornia_3d::ransac::{Guidance, Sampling, Scores};
+/// use kornia_algebra::Vec2F64;
+/// // Each triple gives a normalized image point and inverse depth.
+/// let pairs = [
+///     (-0.2, 0.1, 0.08), (0.25, 0.15, 0.05), (0.16, -0.3, 0.12),
+///     (-0.1, -0.12, 0.11), (0.21, 0.02, 0.09), (-0.3, 0.18, 0.04),
+///     (-0.08, 0.25, 0.06), (0.12, -0.22, 0.03),
+/// ];
+/// let x1 = pairs.map(|(x, y, _)| Vec2F64::new(x, y));
+/// let x2 = pairs.map(|(x, y, d)| Vec2F64::new(x - d, y + 0.2 * d) / (1.0 + 0.3 * d));
+/// let (x1, x2) = (x1.map(|p| p * 800.0), x2.map(|p| p * 800.0));
+/// let distances = [0.33, 0.42, 0.21, 0.5, 0.36, 0.28, 0.6, 0.58];
+/// let guidance = Guidance {
+///     sampling: Sampling::Prosac(Default::default()),
+///     scores: Some(Scores::LowerIsBetter(&distances)),
+/// };
+/// let params = RansacParams { min_inliers: 8, ..RansacParams::DEFAULT };
+/// let fit = ransac_fundamental_8point_guided(&x1, &x2, &params, &guidance)?;
+/// assert_eq!(fit.inlier_count, 8);
+/// # Ok::<(), kornia_3d::pose::TwoViewError>(())
+/// ```
 pub fn ransac_fundamental_8point_guided(
     x1: &[Vec2F64],
     x2: &[Vec2F64],
@@ -636,8 +672,17 @@ pub fn ransac_fundamental_8point_guided(
 
 /// [`ransac_fundamental_8point_guided`] with a caller-supplied random generator.
 ///
-/// `params.random_seed` is ignored. All draws use `rng`, so the same
-/// initial generator state reproduces the same run.
+/// # Arguments
+///
+/// * `x1`, `x2` - Pixel coordinates of at least eight matched pairs in the two views.
+/// * `params` - RANSAC settings with the inlier threshold in pixels.
+/// * `guidance` - Sampling strategy and optional scores in input order.
+/// * `rng` - Source of all draws. Its initial state determines the run.
+///   The estimator ignores `params.random_seed`.
+///
+/// # Returns
+///
+/// The fundamental matrix, inlier mask in input order, fit statistics and stopping reason.
 ///
 /// # Errors
 ///
@@ -652,6 +697,7 @@ pub fn ransac_fundamental_8point_guided_with_rng<R: Rng>(
     ransac_fundamental_impl::<8, _>(x1, x2, params, guidance, rng)
 }
 
+/// Share sampling and refinement between the seven- and eight-point solvers.
 fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
     x1: &[Vec2F64],
     x2: &[Vec2F64],
@@ -1040,6 +1086,32 @@ pub fn ransac_essential_5pt_with_rng<R: Rng>(
 ///
 /// The errors of [`ransac_essential_5pt`], and [`TwoViewError::Guidance`]
 /// for invalid guidance.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::pose::{ransac_essential_5pt_guided, RansacParams};
+/// use kornia_3d::ransac::{Guidance, Sampling};
+/// use kornia_algebra::{Mat3F64, Vec2F64};
+/// // Each triple gives a normalized image point and inverse depth.
+/// let pairs = [
+///     (-0.2, 0.1, 0.08), (0.25, 0.15, 0.05), (0.16, -0.3, 0.12),
+///     (-0.1, -0.12, 0.11), (0.21, 0.02, 0.09), (-0.3, 0.18, 0.04),
+///     (-0.08, 0.25, 0.06), (0.12, -0.22, 0.03),
+/// ];
+/// let x1 = pairs.map(|(x, y, _)| Vec2F64::new(x, y));
+/// let x2 = pairs.map(|(x, y, d)| Vec2F64::new(x - d, y + 0.2 * d) / (1.0 + 0.3 * d));
+/// let (x1, x2) = (x1.map(|p| p * 800.0), x2.map(|p| p * 800.0));
+/// let k = Mat3F64::from_cols_array(&[800., 0., 0., 0., 800., 0., 0., 0., 1.]);
+/// let guidance = Guidance {
+///     sampling: Sampling::Prosac(Default::default()),
+///     scores: None, // Matches are already sorted best first.
+/// };
+/// let params = RansacParams { min_inliers: 8, ..RansacParams::DEFAULT_ESSENTIAL };
+/// let fit = ransac_essential_5pt_guided(&x1, &x2, &k, &k, &params, &guidance)?;
+/// assert_eq!(fit.inlier_count, 8);
+/// # Ok::<(), kornia_3d::pose::TwoViewError>(())
+/// ```
 pub fn ransac_essential_5pt_guided(
     x1: &[Vec2F64],
     x2: &[Vec2F64],
@@ -1061,8 +1133,18 @@ pub fn ransac_essential_5pt_guided(
 
 /// [`ransac_essential_5pt_guided`] with a caller-supplied random generator.
 ///
-/// `params.random_seed` is ignored. All draws use `rng`, so the same
-/// initial generator state reproduces the same run.
+/// # Arguments
+///
+/// * `x1`, `x2` - Pixel coordinates of at least five matched pairs in the two views.
+/// * `k1`, `k2` - Intrinsic matrices for the first and second cameras.
+/// * `params` - RANSAC settings with the inlier threshold in pixels.
+/// * `guidance` - Sampling strategy and optional scores in input order.
+/// * `rng` - Source of all draws. Its initial state determines the run.
+///   The estimator ignores `params.random_seed`.
+///
+/// # Returns
+///
+/// The essential matrix, inlier mask in input order, fit statistics and stopping reason.
 ///
 /// # Errors
 ///
@@ -1191,6 +1273,31 @@ pub fn ransac_essential_5pt_normalized_with_rng<R: Rng>(
 ///
 /// The errors of [`ransac_essential_5pt_normalized`], and
 /// [`TwoViewError::Guidance`] for invalid guidance.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::pose::{ransac_essential_5pt_normalized_guided, RansacParams};
+/// use kornia_3d::ransac::{Guidance, Sampling, Scores};
+/// use kornia_algebra::Vec2F64;
+/// // Each triple gives a normalized image point and inverse depth.
+/// let pairs = [
+///     (-0.2, 0.1, 0.08), (0.25, 0.15, 0.05), (0.16, -0.3, 0.12),
+///     (-0.1, -0.12, 0.11), (0.21, 0.02, 0.09), (-0.3, 0.18, 0.04),
+///     (-0.08, 0.25, 0.06), (0.12, -0.22, 0.03),
+/// ];
+/// let x1 = pairs.map(|(x, y, _)| Vec2F64::new(x, y));
+/// let x2 = pairs.map(|(x, y, d)| Vec2F64::new(x - d, y + 0.2 * d) / (1.0 + 0.3 * d));
+/// let distances = [0.33, 0.42, 0.21, 0.5, 0.36, 0.28, 0.6, 0.58];
+/// let guidance = Guidance {
+///     sampling: Sampling::Prosac(Default::default()),
+///     scores: Some(Scores::LowerIsBetter(&distances)),
+/// };
+/// let params = RansacParams { min_inliers: 8, ..RansacParams::DEFAULT_NORMALIZED };
+/// let fit = ransac_essential_5pt_normalized_guided(&x1, &x2, &params, &guidance)?;
+/// assert_eq!(fit.inlier_count, 8);
+/// # Ok::<(), kornia_3d::pose::TwoViewError>(())
+/// ```
 pub fn ransac_essential_5pt_normalized_guided(
     x1: &[Vec2F64],
     x2: &[Vec2F64],
@@ -1208,8 +1315,17 @@ pub fn ransac_essential_5pt_normalized_guided(
 
 /// [`ransac_essential_5pt_normalized_guided`] with a caller-supplied random generator.
 ///
-/// `params.random_seed` is ignored. All draws use `rng`, so the same
-/// initial generator state reproduces the same run.
+/// # Arguments
+///
+/// * `x1`, `x2` - Undistorted normalized coordinates of at least five matched pairs in the two views.
+/// * `params` - RANSAC settings with the inlier threshold in normalized units.
+/// * `guidance` - Sampling strategy and optional scores in input order.
+/// * `rng` - Source of all draws. Its initial state determines the run.
+///   The estimator ignores `params.random_seed`.
+///
+/// # Returns
+///
+/// The essential matrix, inlier mask in input order, fit statistics and stopping reason.
 ///
 /// # Errors
 ///
@@ -1727,8 +1843,18 @@ pub fn ransac_homography_guided(
 
 /// [`ransac_homography_guided`] with a caller-supplied random generator.
 ///
-/// `params.random_seed` is ignored. All draws use `rng`, so the same
-/// initial generator state reproduces the same run.
+/// # Arguments
+///
+/// * `x1`, `x2` - Pixel coordinates of at least four matched pairs in the two views.
+/// * `params` - RANSAC settings with the inlier threshold in pixels.
+/// * `guidance` - Sampling strategy and optional scores in input order.
+///   Automatic sampling uses PROSAC when scores are present.
+/// * `rng` - Source of all draws. Its initial state determines the run.
+///   The estimator ignores `params.random_seed`.
+///
+/// # Returns
+///
+/// The homography, inlier mask in input order, fit statistics and stopping reason.
 ///
 /// # Errors
 ///
@@ -1772,6 +1898,7 @@ pub(super) fn ransac_homography_for_model_selection_with_rng<R: Rng>(
     )
 }
 
+/// Resolve scored homography sampling before applying the optional model-selection stop.
 fn ransac_homography_impl<R: Rng>(
     x1: &[Vec2F64],
     x2: &[Vec2F64],

@@ -121,6 +121,7 @@ pub(crate) trait MinimalSampler<R> {
 pub(crate) struct UniformDraw;
 
 impl<R: Rng> MinimalSampler<R> for UniformDraw {
+    /// Draw from the full population regardless of the current consensus.
     #[inline]
     fn sample(&mut self, rng: &mut R, population: usize, _support: usize, out: &mut [usize]) {
         crate::ransac::sample_distinct_indices(rng, population, out);
@@ -131,6 +132,7 @@ impl<R: Rng> MinimalSampler<R> for UniformDraw {
 pub(crate) struct OwnRngSampler<'a, S>(pub &'a mut S);
 
 impl<S: crate::ransac::Sampler, R> MinimalSampler<R> for OwnRngSampler<'_, S> {
+    /// Preserve the caller’s sampling sequence by leaving the engine RNG untouched.
     #[inline]
     fn sample(&mut self, _rng: &mut R, population: usize, _support: usize, out: &mut [usize]) {
         self.0.sample(population, out);

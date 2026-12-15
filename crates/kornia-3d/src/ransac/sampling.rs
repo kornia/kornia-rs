@@ -55,7 +55,15 @@ pub enum Sampling {
 }
 
 impl Sampling {
-    /// Check the sampler's parameters, without any data.
+    /// Check the sampler before supplying any correspondences.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - The requested sampling strategy.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` for uniform or automatic sampling, or for valid PROSAC parameters.
     ///
     /// # Errors
     ///
@@ -92,7 +100,15 @@ impl ProsacParams {
         uniform_fraction: 0.0,
     };
 
-    /// Check the parameters.
+    /// Check the PROSAC growth horizon and uniform draw probability.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - The parameters to check.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` for a positive horizon and a finite probability in `[0, 1]`.
     ///
     /// # Errors
     ///
@@ -111,6 +127,7 @@ impl ProsacParams {
 }
 
 impl Default for ProsacParams {
+    /// Use the full progressive schedule with no uniform mixture.
     fn default() -> Self {
         Self::DEFAULT
     }
@@ -180,7 +197,15 @@ impl Guidance<'_> {
         Ok(self)
     }
 
-    /// Check the guidance for `n` correspondences, independently of the preset.
+    /// Check the sampler and scores independently of the estimator.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - Number of original correspondences, before any filtering by PnP.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` if the sampler parameters and any scores are valid for `n` inputs.
     /// With [`Sampling::Auto`], only homography accepts scores at run time.
     ///
     /// # Errors
