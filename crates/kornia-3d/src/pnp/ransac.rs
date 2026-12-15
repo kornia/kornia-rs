@@ -685,6 +685,7 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
         .into());
     }
 
+    guidance.validate(n)?;
     let (intr_x, intr_y) = intrinsics_as_vectors(k);
     let cam_intr = CameraIntrinsic {
         fx: f64::from(k.x_axis().x),
@@ -746,7 +747,7 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
         ))
         .into());
     }
-    let plan = SamplerPlan::new(guidance, n, sample_size, valid_indices.as_deref())?;
+    let plan = SamplerPlan::from_validated(guidance, n, sample_size, valid_indices.as_deref());
 
     // Minimal EPnP solves skip inner LM (minimal 4-point samples are exact and
     // refit/polish handle LM on the consensus set).
@@ -1002,7 +1003,7 @@ struct ValidIndexSampler {
 
 impl<R: Rng> MinimalSampler<R> for ValidIndexSampler {
     #[inline]
-    fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]) {
+    fn sample(&mut self, rng: &mut R, population: usize, _support: usize, out: &mut [usize]) {
         match &self.valid_indices {
             None => sample_distinct_indices(rng, population, out),
             Some(indices) => {
@@ -3672,7 +3673,7 @@ mod tests {
             (0..self.draws)
                 .map(|_| {
                     let mut out = vec![0; self.sample_size];
-                    sampler.sample(&mut self.rng, self.population, &mut out);
+                    sampler.sample(&mut self.rng, self.population, 0, &mut out);
                     out
                 })
                 .collect()
@@ -3769,6 +3770,31 @@ mod tests {
             ),
             "normalized",
         );
+    }
+
+    #[test]
+    fn invalid_guidance_precedes_distortion_filtering() {
+        let (mut world, image, k, distortion, _) = filtered_scene();
+        world.fill(Vec3AF32::from_array([f32::NAN; 3]));
+        let guidance = Guidance {
+            sampling: Sampling::Prosac(ProsacParams::DEFAULT),
+            scores: Some(Scores::LowerIsBetter(&[])),
+        };
+        let result = solve_pnp_ransac_guided(
+            &world,
+            &image,
+            &k,
+            Some(&distortion),
+            PnPMethod::AP3PDefault,
+            &RansacParams::DEFAULT,
+            &guidance,
+        );
+        assert!(matches!(
+            result,
+            Err(PnPRansacError::Guidance(
+                GuidanceError::ScoresLengthMismatch { .. }
+            ))
+        ));
     }
 
     #[test]

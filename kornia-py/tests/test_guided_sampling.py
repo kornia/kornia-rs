@@ -78,7 +78,8 @@ def test_prosac_best_first_matches_explicit_ranking(name):
     distances = np.arange(len(mask), dtype=np.float64)
     for scores, higher in [(distances, False), (-distances, True)]:
         *ranked, ranked_stats = call(scores=scores, higher_is_better=higher, **kwargs)
-        for actual, expected in zip(ranked, ordered, strict=True):
+        assert len(ranked) == len(ordered)
+        for actual, expected in zip(ranked, ordered):
             np.testing.assert_array_equal(actual, expected)
         assert ranked_stats.num_iterations == stats.num_iterations
         assert ranked_stats.termination_reason == stats.termination_reason
@@ -97,7 +98,7 @@ def test_scores_need_an_explicit_orientation():
 def test_scores_require_a_ranked_sampler(sampling):
     a, b = _noisy_fundamental_scene()
     with pytest.raises(ValueError, match="PROSAC"):
-        k3d.find_fundamental(a, b, sampling=sampling, scores=np.ones(len(a)), higher_is_better=True)
+        k3d.find_fundamental(a, b, sampling=sampling, scores=np.ones(1), higher_is_better=True)
 
 
 def test_scores_length_mismatch_raises():
@@ -134,6 +135,15 @@ def test_failed_fit_raises_ransac_failure_error():
         )
 
 
+def test_plain_failure_keeps_the_legacy_value_error():
+    rng = np.random.default_rng(1)
+    a = np.ascontiguousarray(rng.uniform(0, 640, (60, 2)))
+    b = np.ascontiguousarray(rng.uniform(0, 640, (60, 2)))
+    with pytest.raises(ValueError) as error:
+        k3d.find_fundamental(a, b, min_inliers=50)
+    assert not isinstance(error.value, k3d.RansacFailureError)
+
+
 def test_guidance_rejected_for_the_direct_method():
     x1, x2 = _noisy_planar_scene()
     scores = np.arange(len(x1), dtype=np.float64)
@@ -146,6 +156,15 @@ def test_guidance_rejected_for_the_direct_method():
     a, b = _noisy_fundamental_scene()
     with pytest.raises(ValueError):
         k3d.find_fundamental(a, b, method=0, return_stats=True)
+    # Direct solvers reject the RANSAC-only keywords before inspecting scores.
+    with pytest.raises(ValueError, match="RANSAC method"):
+        k3d.find_homography(
+            x1,
+            x2,
+            method=0,
+            scores=np.zeros(3),
+            higher_is_better=False,
+        )
 
 
 def test_scores_may_be_strided_views():
@@ -170,23 +189,30 @@ def test_sampling_constructor_validation():
     assert "Uniform" in repr(k3d.Sampling.uniform())
 
 
-def test_prosac_escapes_collinear_prefix():
+@pytest.mark.parametrize("first_non_collinear_outlier", [False, True])
+def test_prosac_escapes_collinear_prefix(first_non_collinear_outlier):
     rng = np.random.default_rng(42)
     world = rng.uniform([-1, -1, 4], [1, 1, 8], (12, 3))
     world[:6] = np.column_stack([np.linspace(-1, 1, 6), np.zeros(6), np.full(6, 5.0)])
     image = world[:, :2] / world[:, 2:]
+    if first_non_collinear_outlier:
+        image[6] += [0.35, -0.25]
     _, _, mask, _, stats = k3d.solve_pnp_ransac_normalized(
         world,
         image,
         k3d.PnPSolverMethod.AP3P,
         threshold=0.001,
         max_iterations=25,
+        seed=0,
         sampling=k3d.Sampling.prosac(),
         scores=np.arange(len(world), dtype=np.float64),
         higher_is_better=False,
         return_stats=True,
     )
-    assert mask.all()
+    expected = np.ones(len(world), dtype=bool)
+    if first_non_collinear_outlier:
+        expected[6] = False
+    np.testing.assert_array_equal(mask, expected)
     assert 5 <= stats.num_iterations <= 25
 
 

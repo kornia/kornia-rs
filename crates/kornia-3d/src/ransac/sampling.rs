@@ -6,7 +6,9 @@
 //! original inputs. Only the order matters, not the magnitude of the scores.
 //!
 //! PROSAC expands a ranked prefix, admitting an extra match on each draw
-//! until a model has minimal support. It uses the preset's adaptive stopping
+//! until a model has minimal support. Unused draws for each skipped prefix
+//! are discarded, so even the first successful draw releases its newest
+//! match on the next draw. It uses the preset's adaptive stopping
 //! rule, without a separate prefix-based termination test.
 //!
 //! # Stopping

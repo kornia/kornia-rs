@@ -162,6 +162,7 @@ pub(crate) fn owned_guidance(
     if sampling.is_none() && scores.is_none() && higher_is_better.is_none() {
         return Ok(None);
     }
+    let sampling = sampling.map_or(Sampling::Uniform, |value| value.inner);
     let higher_is_better = match (&scores, higher_is_better) {
         (Some(_), None) => {
             return Err(PyValueError::new_err(
@@ -174,6 +175,9 @@ pub(crate) fn owned_guidance(
         (_, value) => value.unwrap_or(false),
     };
     if let Some(values) = &scores {
+        if matches!(sampling, Sampling::Uniform) {
+            return Err(value_err(GuidanceError::UnexpectedScores));
+        }
         // A broadcast view can describe a huge array in a few bytes.
         // Validate its length before materializing the scores.
         let got = values.len();
@@ -186,7 +190,7 @@ pub(crate) fn owned_guidance(
         require_aligned(values, "scores")?;
     }
     Ok(Some(OwnedGuidance {
-        sampling: sampling.map_or(Sampling::Uniform, |s| s.inner),
+        sampling,
         scores: scores.map(|values| values.as_array().iter().copied().collect()),
         higher_is_better,
     }))
@@ -195,10 +199,12 @@ pub(crate) fn owned_guidance(
 /// `ValueError` for a direct (non-RANSAC) method given RANSAC-only keywords.
 pub(crate) fn reject_for_direct_method(
     function: &str,
-    guided: bool,
+    sampling_given: bool,
+    scores_given: bool,
+    higher_is_better_given: bool,
     return_stats: bool,
 ) -> PyResult<()> {
-    if guided || return_stats {
+    if sampling_given || scores_given || higher_is_better_given || return_stats {
         return Err(PyValueError::new_err(format!(
             "{function}: `sampling`, `scores`, `higher_is_better` and `return_stats` \
              apply to the RANSAC method (method=8) only"

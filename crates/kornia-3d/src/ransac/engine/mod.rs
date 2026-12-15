@@ -110,12 +110,8 @@ pub(crate) trait Problem {
 /// Draws minimal samples.
 pub(crate) trait MinimalSampler<R> {
     /// Fill `out` with `out.len()` distinct indices in `0..population`.
-    fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]);
-
-    /// Prepare a draw while no model has minimal support, including after
-    /// rejected samples and fits that yielded no candidates.
-    #[inline]
-    fn without_minimal_support(&mut self, _sample_size: usize) {}
+    /// `support` is the best inlier count before this draw.
+    fn sample(&mut self, rng: &mut R, population: usize, support: usize, out: &mut [usize]);
 }
 
 /// Uniform sampling without replacement from the run's RNG.
@@ -126,7 +122,7 @@ pub(crate) struct UniformDraw;
 
 impl<R: Rng> MinimalSampler<R> for UniformDraw {
     #[inline]
-    fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]) {
+    fn sample(&mut self, rng: &mut R, population: usize, _support: usize, out: &mut [usize]) {
         crate::ransac::sample_distinct_indices(rng, population, out);
     }
 }
@@ -136,7 +132,7 @@ pub(crate) struct OwnRngSampler<'a, S>(pub &'a mut S);
 
 impl<S: crate::ransac::Sampler, R> MinimalSampler<R> for OwnRngSampler<'_, S> {
     #[inline]
-    fn sample(&mut self, _rng: &mut R, population: usize, out: &mut [usize]) {
+    fn sample(&mut self, _rng: &mut R, population: usize, _support: usize, out: &mut [usize]) {
         self.0.sample(population, out);
     }
 }
@@ -579,10 +575,9 @@ where
     let mut any_raw = false;
 
     while !parts.termination.done(draws) {
-        if best.score.support < sample.len() {
-            parts.sampler.without_minimal_support(sample.len());
-        }
-        parts.sampler.sample(rng, population, &mut sample);
+        parts
+            .sampler
+            .sample(rng, population, best.score.support, &mut sample);
         draws += 1;
         if !problem.check_sample(&sample) {
             continue;

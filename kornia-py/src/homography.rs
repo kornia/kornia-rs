@@ -163,11 +163,19 @@ pub fn find_homography_py(
 ) -> PyResult<Py<PyAny>> {
     let (x1, x2) = unpack_point_pair(&pts1, &pts2)?;
     let n = x1.len();
+    if method == 0 {
+        reject_for_direct_method(
+            "find_homography",
+            sampling.is_some(),
+            scores.is_some(),
+            higher_is_better.is_some(),
+            return_stats,
+        )?;
+    }
     let guided = owned_guidance(x1.len(), sampling.as_deref(), scores, higher_is_better)?;
 
     let (h, inliers, stats) = match method {
         0 => {
-            reject_for_direct_method("find_homography", guided.is_some(), return_stats)?;
             let h = py
                 .detach(|| homography_dlt_fn(&x1, &x2))
                 .map_err(value_err)?;
@@ -189,6 +197,8 @@ pub fn find_homography_py(
                 refit,
                 auto_refit,
             };
+            // Existing default calls expose `ValueError`. A caller that opts
+            // into guidance or diagnostics can catch the more specific error.
             let typed_failure = guided.is_some() || return_stats;
             let guided = guided.unwrap_or_default();
             let res = py
@@ -323,11 +333,19 @@ pub fn find_fundamental_py(
     };
     let (x1, x2) = unpack_point_pair(&pts1, &pts2)?;
     let n = x1.len();
+    if method == 0 {
+        reject_for_direct_method(
+            "find_fundamental",
+            sampling.is_some(),
+            scores.is_some(),
+            higher_is_better.is_some(),
+            return_stats,
+        )?;
+    }
     let guided = owned_guidance(x1.len(), sampling.as_deref(), scores, higher_is_better)?;
 
     let (f, inliers, stats) = match method {
         0 => {
-            reject_for_direct_method("find_fundamental", guided.is_some(), return_stats)?;
             let f = py
                 .detach(|| fundamental_8point_fn(&x1, &x2))
                 .map_err(value_err)?;

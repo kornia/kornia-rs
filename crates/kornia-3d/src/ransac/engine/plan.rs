@@ -35,17 +35,12 @@ impl<G, U> Mixed<G, U> {
 
 impl<R: Rng, G: MinimalSampler<R>, U: MinimalSampler<R>> MinimalSampler<R> for Mixed<G, U> {
     #[inline]
-    fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]) {
+    fn sample(&mut self, rng: &mut R, population: usize, support: usize, out: &mut [usize]) {
         if rng.random::<f64>() < self.lambda {
-            self.uniform.sample(rng, population, out);
+            self.uniform.sample(rng, population, support, out);
         } else {
-            self.guided.sample(rng, population, out);
+            self.guided.sample(rng, population, support, out);
         }
-    }
-
-    #[inline]
-    fn without_minimal_support(&mut self, sample_size: usize) {
-        self.guided.without_minimal_support(sample_size);
     }
 }
 
@@ -76,8 +71,19 @@ impl SamplerPlan {
         valid: Option<&[usize]>,
     ) -> Result<Self, GuidanceError> {
         guidance.validate(n)?;
+        Ok(Self::from_validated(guidance, n, sample_size, valid))
+    }
+
+    /// Build after input filtering, using guidance already checked against
+    /// the original correspondence count `n`.
+    pub(crate) fn from_validated(
+        guidance: &Guidance<'_>,
+        n: usize,
+        sample_size: usize,
+        valid: Option<&[usize]>,
+    ) -> Self {
         match guidance.sampling {
-            Sampling::Uniform => Ok(Self::Uniform),
+            Sampling::Uniform => Self::Uniform,
             Sampling::Prosac(params) => {
                 let horizon = params.max_prosac_draws;
                 let draw = match (guidance.scores, valid) {
@@ -90,10 +96,10 @@ impl SamplerPlan {
                         ProsacDraw::new(order, sample_size, horizon)
                     }
                 };
-                Ok(Self::Prosac {
+                Self::Prosac {
                     draw,
                     uniform_fraction: params.uniform_fraction,
-                })
+                }
             }
         }
     }
@@ -145,9 +151,9 @@ mod tests {
         let mut plain_rng = StdRng::seed_from_u64(9);
         let (mut a, mut b) = ([0usize; 4], [0usize; 4]);
         for _ in 0..100 {
-            MinimalSampler::sample(&mut mixed, &mut mixed_rng, 20, &mut a);
+            MinimalSampler::sample(&mut mixed, &mut mixed_rng, 20, 0, &mut a);
             let _coin: f64 = plain_rng.random();
-            UniformDraw.sample(&mut plain_rng, 20, &mut b);
+            UniformDraw.sample(&mut plain_rng, 20, 0, &mut b);
             assert_eq!(a, b);
         }
         assert_eq!(mixed_rng.random::<u64>(), plain_rng.random::<u64>());
@@ -176,7 +182,7 @@ mod tests {
                 unreachable!()
             };
             let mut out = [0; 2];
-            draw.sample(&mut StdRng::seed_from_u64(4), 4, &mut out);
+            draw.sample(&mut StdRng::seed_from_u64(4), 4, 0, &mut out);
             assert_eq!(out, expected);
         }
     }

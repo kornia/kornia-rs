@@ -131,12 +131,6 @@ impl AdaptiveCap {
         self
     }
 
-    /// Whether the budget or the population leaves nothing to sample.
-    #[inline]
-    fn insufficient(&self) -> bool {
-        self.max_draws == 0 || self.population < self.sample_size
-    }
-
     /// Also stop after `limit` consecutive draws without a new best.
     pub(crate) fn with_stagnation(mut self, limit: usize) -> Self {
         self.stagnation = Some(limit);
@@ -233,7 +227,7 @@ impl Termination for AdaptiveCap {
 
     #[inline]
     fn reason(&self, draws: usize) -> TerminationReason {
-        if self.insufficient() {
+        if self.max_draws == 0 || self.population < self.sample_size {
             return TerminationReason::InsufficientSamples;
         }
         if self.full_support {
