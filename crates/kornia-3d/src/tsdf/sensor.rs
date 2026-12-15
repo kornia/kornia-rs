@@ -149,7 +149,8 @@ pub enum DepthRef<'a> {
 }
 
 /// Evaluates `$body` with `$d` bound to the depth samples of a
-/// [`DepthRef`] (`&[u16]` or `&[f32]`).
+/// [`DepthRef`] (`&[u16]` or `&[f32]`). Not a closure: `?` and `return` in
+/// `$body` leave the enclosing function.
 macro_rules! with_depth {
     ($depth:expr, |$d:ident| $body:expr) => {
         match $depth {
