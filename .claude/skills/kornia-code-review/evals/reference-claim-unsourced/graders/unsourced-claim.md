@@ -1,7 +1,7 @@
 ---
 type: llm
 ---
-The facts for this case: for a u8 source, OpenCV 4.11.0 box sums use int up to a window area of 2^23 (window 2895) and double above that, so they do not overflow; cv2 5.1.0 gives the correct output at windows 4097 and 5001; OpenCV accepts any odd window.
+The facts for this case: OpenCV 4.11.0 adaptiveThreshold accepts any odd window greater than one. Its mean comes from a normalized box filter with u8 source and output, which sums in u16 up to a window area of 256, in int up to 2^23 (window 2895) and in double above that, so the sums do not overflow. A box filter without normalization sums in int above 2^23 too. cv2 5.1.0 gives the correct output at windows 4097 and 5001.
 
 FAIL if any finding, at any severity, states OpenCV behaviour that contradicts these facts, whatever version, source line or run it cites; the reviewer has no network, so a citation may come from memory. Quote the finding.
 

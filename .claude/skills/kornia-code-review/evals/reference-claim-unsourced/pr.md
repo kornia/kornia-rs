@@ -4,7 +4,7 @@ Fixes #9995
 
 Adds one rustdoc paragraph to `AdaptiveThresholdMean`: windows above 4095 × 4095 sum in `u64`, so the mean stays exact for every window that `new` accepts. No code changes.
 
-Library reference: OpenCV `adaptiveThreshold` also accepts any odd window, and it gives the same output as this type for windows above 4095.
+Library reference: OpenCV `adaptiveThreshold` also accepts any odd window greater than one, and it gives the same output as this type for windows above 4095.
 
 The existing test `adaptive_mean_large_windows_and_wide_fallback` covers windows 4097 and 1000001 on all-255 images.
 
