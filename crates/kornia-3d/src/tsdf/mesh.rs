@@ -78,32 +78,17 @@ impl MeshUpdateStats {
 /// Block offsets whose meshes read a block: `{-1, 0, 1}^3` with normals
 /// (gradients read `±1`), `{-1, 0}^3` without.
 fn affected_offsets(normals: bool) -> &'static [[i32; 3]] {
-    const NB27: [[i32; 3]; 27] = {
-        let mut o = [[0i32; 3]; 27];
+    const fn table<const N: usize>(normals: bool) -> [[i32; 3]; N] {
+        let mut o = [[0i32; 3]; N];
         let mut i = 0;
-        while i < 27 {
-            o[i] = [
-                (i % 3) as i32 - 1,
-                ((i / 3) % 3) as i32 - 1,
-                (i / 9) as i32 - 1,
-            ];
+        while i < N {
+            o[i] = tc::affected_offset(i as u32, normals);
             i += 1;
         }
         o
-    };
-    const NB8: [[i32; 3]; 8] = {
-        let mut o = [[0i32; 3]; 8];
-        let mut i = 0;
-        while i < 8 {
-            o[i] = [
-                -((i & 1) as i32),
-                -(((i >> 1) & 1) as i32),
-                -((i >> 2) as i32),
-            ];
-            i += 1;
-        }
-        o
-    };
+    }
+    const NB27: [[i32; 3]; 27] = table(true);
+    const NB8: [[i32; 3]; 8] = table(false);
     if normals {
         &NB27
     } else {
@@ -125,11 +110,7 @@ fn load_neighbourhood(
     let n = (b + 3) as usize;
     let mut bases = [None; 27];
     for (i, base) in bases.iter_mut().enumerate() {
-        let d = [
-            (i % 3) as i32 - 1,
-            ((i / 3) % 3) as i32 - 1,
-            (i / 9) as i32 - 1,
-        ];
+        let d = tc::hood_offset(i as u32);
         *base = tc::neighbour_key(bc, d).and_then(|k| view.index.block_base(k));
     }
     let len = n * n * n;
