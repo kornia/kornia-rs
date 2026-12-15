@@ -117,6 +117,7 @@ fn drift_at(drift: f64, s: f64, pivot: Vec3F64) -> Pose3d {
     Pose3d::new(r, t)
 }
 
+/// Converts a `Pose3d` into a Rerun `Transform3D` (translation plus rotation matrix).
 fn transform(p: &Pose3d) -> rerun::Transform3D {
     let t = p.translation;
     let m = p.rotation.to_cols_array().map(|x| x as f32);

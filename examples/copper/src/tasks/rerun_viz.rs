@@ -65,6 +65,9 @@ impl CuSinkTask for RerunViz {
     }
 }
 
+/// Logs an RGB8 image at entity path `name`, stamped on the timeline of the same name.
+///
+/// `name` is `'static` because Rerun's `TimelineName` converts only from `&'static str`.
 fn log_image_rgb8(
     rec: &rerun::RecordingStream,
     name: &'static str,
