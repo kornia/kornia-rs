@@ -93,7 +93,7 @@ git -C "$ROOT" worktree add -q --detach "$wt" "$base"
 if [[ -f "$wt/crates/kornia-oxide-kernels/examples/build_ptx.rs" ]]; then
   (cd "$wt" && CARGO_TARGET_DIR="$TARGET-base" cargo run -q -p kornia-oxide-kernels --example build_ptx)
 fi
-cp "$ROOT/$BENCH" "$wt/$BENCH" # the bench calls only public launchers
+cp "$ROOT/$BENCH" "$wt/$BENCH" # needs __private::kernel there, so #1185 or later
 manifest="$wt/crates/kornia-imgproc/Cargo.toml"
 grep -A2 '^\[\[bench\]\]' "$manifest" | grep -q '^name = "bench_cuda_oxide"$' ||
   printf '\n[[bench]]\nharness = false\nname = "bench_cuda_oxide"\nrequired-features = ["cuda"]\n' >>"$manifest"

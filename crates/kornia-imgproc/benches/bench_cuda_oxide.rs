@@ -206,7 +206,8 @@ fn main() {
     let stream = ctx.new_stream().expect("owned stream");
     let (major, minor) = ctx.compute_capability().expect("cc");
     // A kernel that does not load (stub PTX, GPU older than sm_75, failed
-    // load) times its NVRTC fallback.
+    // load) times its NVRTC fallback. Names, not `entry` consts, so the bench
+    // also builds at a base without the kernel (`orin-test-bench.sh --base`).
     let path = |name| match kornia_oxide_kernels::__private::kernel(&stream, name) {
         Ok(_) => "oxide",
         Err(_) => "NVRTC fallback",
@@ -214,8 +215,8 @@ fn main() {
     println!(
         "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
         ctx.name().unwrap_or_default(),
-        path(kornia_oxide_kernels::entry::GRAY_FROM_RGB_U8),
-        path(kornia_oxide_kernels::entry::BGR_FROM_RGB_U8),
+        path("gray_from_rgb_u8"),
+        path("bgr_from_rgb_u8"),
         std::thread::available_parallelism().map_or(0, |n| n.get()),
     );
     println!();
