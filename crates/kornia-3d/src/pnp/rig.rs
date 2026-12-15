@@ -371,14 +371,18 @@ mod tests {
             .length()
     }
 
-    #[test]
-    fn three_side_camera_rays_give_the_rig_pose() {
+    fn side_camera_matches() -> [RayMatch; 3] {
         let camera = side_camera();
-        let matches = [
+        [
             ray_match(&camera, Vec3F64::new(-0.8, 0.3, 4.0)),
             ray_match(&camera, Vec3F64::new(0.6, -0.5, 5.5)),
             ray_match(&camera, Vec3F64::new(0.2, 0.7, 3.2)),
-        ];
+        ]
+    }
+
+    #[test]
+    fn three_side_camera_rays_give_the_rig_pose() {
+        let matches = side_camera_matches();
         let poses = ap3p_lifted(&matches);
         assert!(!poses.is_empty() && poses.len() <= 4);
         let truth = truth();
@@ -547,16 +551,23 @@ mod tests {
     }
 
     #[test]
-    fn rig_threshold_must_be_finite_and_non_negative() {
-        let m = ray_match(&Pose3d::IDENTITY, Vec3F64::new(0.1, 0.2, 3.0));
-        let run = |threshold| ransac_lifted_ap3p(&[m; 3], 3, threshold, 1, 0);
+    fn rig_threshold_must_be_finite_and_non_negative() -> Result<(), PnPError> {
+        let matches = side_camera_matches();
+        let run = |threshold| ransac_lifted_ap3p(&matches, 3, threshold, 1, 0);
         for threshold in [-4.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(
                 matches!(run(threshold), Err(PnPError::InvalidInput(_))),
                 "{threshold}"
             );
         }
-        assert!(run(0.0).is_ok());
+        assert!(run(4.0)?.is_some());
+        // The only possible triple yields a consensus at zero exactly when
+        // at least one of its poses projects a match with zero residual.
+        let has_exact_match = ap3p_lifted(&matches)
+            .iter()
+            .any(|pose| matches.iter().any(|m| ray_residual_sq(pose, m) == 0.0));
+        assert_eq!(run(0.0)?.is_some(), has_exact_match);
+        Ok(())
     }
 
     #[test]

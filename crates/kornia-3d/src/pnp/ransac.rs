@@ -9,8 +9,7 @@ use super::refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_su
 use super::reprojection::{
     f32_bound_at_most, has_simd_kernel, is_pinhole_inlier, score_pinhole, PinholePoints,
 };
-use super::{solve_pnp, PnPMethod};
-use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
+use super::{EPnPParams, LMRefineParams, PnPError, PnPMethod, PnPResult};
 use crate::ransac::engine::lo::{
     early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
 };
@@ -45,6 +44,18 @@ fn is_three_point(base: &PnPMethod) -> bool {
         base,
         PnPMethod::AP3P(_) | PnPMethod::AP3PDefault | PnPMethod::P3P
     )
+}
+
+/// Minimal samples and periodic refits share the linear EPnP solve.
+/// A refit applies any requested LM separately on the raw inliers.
+fn linear_epnp_params(base: &PnPMethod) -> EPnPParams {
+    match base {
+        PnPMethod::EPnP(params) => EPnPParams {
+            tol: params.tol.clone(),
+            refine_lm: None,
+        },
+        _ => EPnPParams::default(),
+    }
 }
 
 /// Minimal sample size for EPnP. Against 5-point samples under the same
@@ -825,16 +836,6 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
     }
     let plan = SamplerPlan::from_validated(&guidance, n, sample_size, valid_indices.as_deref());
 
-    // Minimal samples and periodic refits share the linear EPnP solve.
-    // A refit applies any requested LM separately on the raw inliers.
-    let linear_epnp_params = match &base {
-        PnPMethod::EPnP(p) => EPnPParams {
-            refine_lm: None,
-            ..p.clone()
-        },
-        _ => EPnPParams::default(),
-    };
-
     let mut problem = PnpProblem {
         world,
         image,
@@ -844,7 +845,7 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
         cam_intr,
         distortion,
         base: &base,
-        linear_epnp_params,
+        linear_epnp_params: linear_epnp_params(&base),
         sample_reprojection_bound: epnp_sample_bound(three_point, distortion.is_some(), threshold),
         sample_size,
         intr_x,
@@ -1476,12 +1477,12 @@ impl Problem for PnpProblem<'_> {
             }
             PnPMethod::EPnP(_) | PnPMethod::EPnPDefault => {
                 self.candidates.clear();
-                match solve_pnp(
+                match solve_epnp(
                     &self.w_min,
                     &self.i_min,
                     self.k,
                     None,
-                    PnPMethod::EPnP(self.linear_epnp_params.clone()),
+                    &self.linear_epnp_params,
                 ) {
                     Ok(pose) => self.candidates.push(pose),
                     Err(_e) => {
@@ -2735,7 +2736,7 @@ mod tests {
             },
             distortion: None,
             base,
-            linear_epnp_params: EPnPParams::default(),
+            linear_epnp_params: linear_epnp_params(base),
             sample_reprojection_bound: None,
             sample_size: if three_point {
                 THREE_POINT_SAMPLE_SIZE
@@ -2752,6 +2753,22 @@ mod tests {
             threshold_sq: 1.0,
             lo_scratch: RefCell::new(RefitScratch::default()),
         }
+    }
+
+    #[test]
+    fn linear_epnp_keeps_custom_tolerances_and_defers_lm() {
+        let base = PnPMethod::EPnP(EPnPParams {
+            tol: crate::pnp::NumericTol {
+                svd: 1e-8,
+                eps: 1e-9,
+            },
+            refine_lm: Some(LMRefineParams::default()),
+        });
+        let k = k_default();
+        let problem = pnp_problem(&[], &[], &k, &base);
+        assert_eq!(problem.linear_epnp_params.tol.svd, 1e-8);
+        assert_eq!(problem.linear_epnp_params.tol.eps, 1e-9);
+        assert!(problem.linear_epnp_params.refine_lm.is_none());
     }
 
     const REFIT_THRESHOLD_PX: f64 = 1.0;
