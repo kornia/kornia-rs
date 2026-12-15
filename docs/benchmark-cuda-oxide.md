@@ -109,8 +109,8 @@ same name.
   | 1920x1080 | 0.0165 | 0.0166 | 0.994 |
   | 320x240 | 0.0056 | 0.0054 | launch-bound |
 
-  Rechecked at `8a485f8d` with real PTX (bench header `oxide PTX: real`):
-  4K 0.2412 ms, 1080p 0.0166 ms. The 1080p row moves ~750 GB/s, above this
+  A later rerun of the branch arm gave 4K 0.2412 ms and 1080p 0.0166 ms.
+  The 1080p row moves ~750 GB/s, above this
   GPU's 256 GB/s DRAM peak, so it is served from the 32 MB L2; only 4K is
   DRAM-bound. The cross-library comparison on the PR rotates 8 source
   buffers, hence its slower 1080p time.
