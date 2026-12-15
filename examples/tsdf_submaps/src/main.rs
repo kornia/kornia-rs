@@ -122,7 +122,7 @@ fn transform(p: &Pose3d) -> rerun::Transform3D {
     let m = p.rotation.to_cols_array().map(|x| x as f32);
     rerun::Transform3D::from_translation_mat3x3(
         [t.x as f32, t.y as f32, t.z as f32],
-        rerun::datatypes::Mat3x3(m),
+        rerun::Mat3x3(m),
     )
 }
 
