@@ -1,0 +1,1 @@
+CUDA `dilate`/`erode` on single-channel images with a full box structuring element larger than 32×32 (over 1024 taps) now run on the GPU instead of returning an "active taps" error: the tap limit only applies to elements whose taps are baked into the kernel, not to the separable box path. The `MORPH_MAX_TAPS` docs now give the real bound (a 32×32 box or a 35×35 ellipse).
