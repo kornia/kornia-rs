@@ -1,7 +1,8 @@
 //! One integration step: validation, allocation over the union of the
 //! observations, then one update pass per observation in fold order. The
 //! `Scalar` kernel walks an observation's blocks serially; `Simd` runs them
-//! as parallel tasks (rayon) inside a pool and serially outside one, NEON
+//! as parallel tasks (rayon) inside a pool of more than one thread and
+//! serially otherwise, NEON
 //! per block on aarch64 and scalar elsewhere. A block is written by one
 //! task only, so every kernel stores the same bits.
 
