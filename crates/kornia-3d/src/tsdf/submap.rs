@@ -223,7 +223,8 @@ pub struct MemoryReport {
     pub blocks: usize,
 }
 
-/// One mesh cache per submap, see [`SubmapTsdf::update_mesh_cache`].
+/// One mesh cache per submap, see [`SubmapTsdf::update_mesh_cache`]; use one
+/// cache per map.
 #[derive(Debug, Default)]
 pub struct SubmapMeshCache {
     caches: Vec<BlockMeshCache>,
@@ -1054,8 +1055,8 @@ impl SubmapTsdf {
 
     /// Raycasts a pinhole view of the selected submaps: each submap is
     /// marched in its own frame, ascending id, and the smallest hit depth
-    /// wins (the lower id on a tie). Outputs are in the camera frame, whose
-    /// size the maps set. Rows run in parallel inside a pool, see
+    /// wins (the lower id on a tie). Outputs are in the camera frame; the maps
+    /// set the view size. Rows run in parallel inside a pool, see
     /// [threads](crate::tsdf#threads-and-floating-point).
     ///
     /// # Errors

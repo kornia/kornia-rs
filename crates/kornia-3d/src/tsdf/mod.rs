@@ -55,7 +55,7 @@
 //! every raycast run in parallel, with the same bits; elsewhere serially
 //! (entering a pool from outside allocates in rayon's job injector, so
 //! install one for parallelism). A pool's workers are checked once, on its
-//! first parallel call, and must keep the default environment for the
+//! first call from that pool, and must keep the default environment for the
 //! pool's lifetime: a later change is not detected.
 //!
 //! [`TsdfVolume`]: crate::tsdf::TsdfVolume

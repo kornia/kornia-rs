@@ -2134,7 +2134,8 @@ pub struct CudaSubmapTsdf {
 }
 
 impl CudaSubmapTsdf {
-    /// Creates an empty device map with `max_submaps` slots.
+    /// Creates an empty device map with `max_submaps` slots; all its work
+    /// runs on `stream`.
     ///
     /// # Errors
     ///
@@ -2245,19 +2246,19 @@ impl CudaSubmapTsdf {
         self.book.submap_ids()
     }
 
-    /// The agent's active submap.
+    /// The agent's active submap, `None` before its first step or if unknown.
     pub fn active_submap(&self, agent: AgentId) -> Option<SubmapId> {
         self.book.active_submap(agent)
     }
 
-    /// A submap's world pose.
+    /// A submap's `world_from_submap`, `None` for an unknown id.
     pub fn submap_pose(&self, id: SubmapId) -> Option<Pose3d> {
         self.book
             .slot_of(id)
             .map(|s| self.book.headers[s].world_from_submap)
     }
 
-    /// Blocks of a submap.
+    /// Allocated blocks of a submap, `None` for an unknown id.
     pub fn submap_blocks(&self, id: SubmapId) -> Option<usize> {
         self.book
             .slot_of(id)

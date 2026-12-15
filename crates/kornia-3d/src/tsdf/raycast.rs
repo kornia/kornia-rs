@@ -527,7 +527,8 @@ impl TsdfVolume {
     /// its 8x8 tile, widened by a voxel, within `[depth_min, depth_max)`;
     /// an empty tile misses. Views of one call share that range map, so a
     /// view's hit can move within a voxel with the others. An unallocated
-    /// block is stepped past without jumping a block the ray crosses; the
+    /// block is stepped past, to the first one-voxel step beyond it (at least
+    /// one), without jumping a block the ray crosses; the
     /// step is one voxel below the weight threshold, else
     /// `max(tsdf * truncation, voxel_size)`. The hit is the first
     /// `tsdf >= 0 -> tsdf < 0` crossing of valid samples, refined linearly;
@@ -561,9 +562,10 @@ impl TsdfVolume {
     /// level's camera), so frame-to-model ICP consumes the model view. The
     /// level's depth sigmas are dropped.
     ///
-    /// Rows run in parallel inside a rayon pool, as in [`Self::raycast_into`].
     /// `params.colors` is ignored; `level` may come from
     /// [`RgbdLevel::zeroed`].
+    ///
+    /// Rows run in parallel inside a rayon pool, as in [`Self::raycast_into`].
     ///
     /// # Errors
     ///
@@ -588,8 +590,9 @@ impl TsdfVolume {
         raycast_views(size, &[rp], |_| view, level_out(level)?)
     }
 
-    /// Raycasts every level of an RGB-D ICP pyramid at its own camera (e.g.
-    /// from [`RgbdPyramid::zeroed`]); `params.colors` is ignored. Rows run in
+    /// Raycasts every level of an RGB-D ICP pyramid at its own camera;
+    /// `pyramid` may come from [`RgbdPyramid::zeroed`] and `params.colors` is
+    /// ignored. Rows run in
     /// parallel as in [`Self::raycast_into`].
     ///
     /// # Errors
