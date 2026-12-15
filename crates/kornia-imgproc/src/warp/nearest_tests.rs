@@ -223,6 +223,44 @@ fn warp_perspective_u8_nearest_rejects_singular_matrix() -> Result<(), ImageErro
     Ok(())
 }
 
+/// Non-finite or huge matrix coefficients neither panic nor read out of
+/// bounds: every output byte is a source value or 0. A homography that cannot
+/// be inverted is reported as an error instead.
+#[test]
+fn warp_u8_nearest_non_finite_matrices() -> Result<(), ImageError> {
+    let src = labelled_src::<3>(5, 4)?;
+    let specials = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1e30,
+        -1e30,
+        f32::MAX,
+    ];
+    let affine = [0.9, 0.2, 1.5, -0.1, 1.1, -0.5];
+    let homography = [0.9, 0.2, 1.5, -0.1, 1.1, -0.5, 0.01, -0.02, 1.0];
+    for v in specials {
+        for i in 0..6 {
+            let mut m = affine;
+            m[i] = v;
+            let mut dst = Image::<u8, 3>::from_size_val(sz(7, 6), 9)?;
+            warp_affine_u8_nearest(&src, &mut dst, &m)?;
+            assert!(only_source_values(&dst, &src), "affine {m:?}");
+        }
+        for i in 0..9 {
+            let mut m = homography;
+            m[i] = v;
+            let mut dst = Image::<u8, 3>::from_size_val(sz(7, 6), 9)?;
+            match warp_perspective_u8_nearest(&src, &mut dst, &m) {
+                Ok(()) => assert!(only_source_values(&dst, &src), "homography {m:?}"),
+                Err(ImageError::CannotComputeDeterminant) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `round_to_index` equals `round().clamp(..)` for ties, values one ulp either
 /// side of them, negatives, NaN, infinities and values past the edge.
 #[test]
