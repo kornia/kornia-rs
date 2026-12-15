@@ -81,17 +81,22 @@ jobs:
       - name: Builds kornia-algebra libm parity without std
         if: matrix.name == 'Clippy'
         run: |
-          tree=$(pixi run cargo tree -p kornia-algebra-libm-parity -e features -i num-traits 2>&1) || {
+          tree=$(pixi run cargo tree -p kornia-algebra-libm-parity -e features 2>&1) || {
             echo "$tree"
             exit 1
           }
+          if echo "$tree" | grep -q 'feature "std"'; then
+            echo "::error::a dependency enabled feature \"std\" in kornia-algebra-libm-parity"
+            echo "$tree"
+            exit 1
+          fi
           if ! echo "$tree" | grep -q 'num-traits feature "libm"'; then
             echo "::error::num-traits/libm is not enabled in kornia-algebra-libm-parity"
             echo "$tree"
             exit 1
           fi
-          if echo "$tree" | grep -q 'num-traits feature "std"'; then
-            echo "::error::num-traits/std is enabled in kornia-algebra-libm-parity"
+          if ! echo "$tree" | grep -q 'glam feature "nostd-libm"'; then
+            echo "::error::glam/nostd-libm is not enabled in kornia-algebra-libm-parity"
             echo "$tree"
             exit 1
           fi
