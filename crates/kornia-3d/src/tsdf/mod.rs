@@ -46,6 +46,18 @@
 //! updated only by observations that touched its block in the same step;
 //! the pixel rule is `floor(coord + 0.5)`.
 //!
+//! # Threads and floating point
+//!
+//! The kernels need round-to-nearest without flush-to-zero or
+//! denormals-are-zero; every call checks the calling thread
+//! ([`TsdfError::FpEnvironment`]). Inside a rayon pool of more than one
+//! thread (`ThreadPool::install`), [`TsdfKernel::Simd`] integration and
+//! every raycast run in parallel, with the same bits; elsewhere serially
+//! (entering a pool from outside allocates in rayon's job injector, so
+//! install one for parallelism). A pool's workers are checked once, on its
+//! first parallel call, and must keep the default environment for the
+//! pool's lifetime: a later change is not detected.
+//!
 //! [`TsdfVolume`]: crate::tsdf::TsdfVolume
 //! [`PinholeSensor`]: crate::tsdf::PinholeSensor
 //! [`TsdfVolume::raycast_into`]: crate::tsdf::TsdfVolume::raycast_into
@@ -55,6 +67,9 @@
 //! [`SubmapTsdf::set_submap_poses`]: crate::tsdf::SubmapTsdf::set_submap_poses
 //! [`Pose3d::transform_point`]: crate::pose::Pose3d::transform_point
 //! [`TsdfParams::max_weight`]: crate::tsdf::TsdfParams::max_weight
+//! [`TsdfError::FpEnvironment`]: crate::tsdf::TsdfError::FpEnvironment
+//! [`TsdfKernel::Simd`]: crate::tsdf::TsdfKernel::Simd
+//! [`TsdfError::StaleStamp`]: crate::tsdf::TsdfError::StaleStamp
 
 mod alloc;
 #[cfg(feature = "cuda")]
@@ -295,15 +310,7 @@ pub struct SubmapId {
 pub struct BlockKey(u64);
 
 impl BlockKey {
-    /// Packs block coordinates.
-    ///
-    /// # Arguments
-    ///
-    /// * `x`, `y`, `z` - Block coordinates (voxel coordinate `>> 3`).
-    ///
-    /// # Returns
-    ///
-    /// The key.
+    /// Packs block coordinates (voxel coordinate `>> 3`).
     ///
     /// # Errors
     ///
@@ -318,20 +325,12 @@ impl BlockKey {
         Ok(Self(tc::pack_block_key([x, y, z])))
     }
 
-    /// Block coordinates.
-    ///
-    /// # Returns
-    ///
-    /// `[x, y, z]`, each in `[-2^20, 2^20)`; infallible.
+    /// Block coordinates, each in `[-2^20, 2^20)`.
     pub fn coords(self) -> [i32; 3] {
         tc::unpack_block_key(self.0)
     }
 
-    /// The packed key.
-    ///
-    /// # Returns
-    ///
-    /// The `u64` the hash stores; infallible.
+    /// The packed key the hash stores.
     pub fn bits(self) -> u64 {
         self.0
     }
@@ -360,17 +359,9 @@ const MAX_VOXEL: f32 = 10.0;
 const MAX_TRUNC_VOXELS: f32 = 64.0;
 
 impl TsdfLayout {
-    /// Validates and derives the grid constants.
-    ///
-    /// # Arguments
-    ///
-    /// * `voxel_size` - Voxel edge in metres, finite, in `[1e-4, 10]`.
-    /// * `trunc_voxels` - Truncation in voxels, finite, in `[1, 64]`
-    ///   (VoxelBlockGrid's `trunc_voxel_multiplier`).
-    ///
-    /// # Returns
-    ///
-    /// The layout; `truncation() = trunc_voxels * voxel_size`.
+    /// Validates and derives the grid constants: `voxel_size` in metres,
+    /// in `[1e-4, 10]`; `trunc_voxels` in `[1, 64]` (VoxelBlockGrid's
+    /// `trunc_voxel_multiplier`); `truncation() = trunc_voxels * voxel_size`.
     ///
     /// # Errors
     ///
@@ -410,55 +401,28 @@ impl TsdfLayout {
     }
 
     /// Voxel edge in metres.
-    ///
-    /// # Returns
-    ///
-    /// The value given to (or derived by) [`TsdfLayout::new`]; infallible.
     pub fn voxel_size(&self) -> f32 {
         self.voxel_size
     }
 
     /// Truncation in voxels.
-    ///
-    /// # Returns
-    ///
-    /// The value given to (or derived by) [`TsdfLayout::new`]; infallible.
     pub fn trunc_voxels(&self) -> f32 {
         self.trunc_voxels
     }
 
     /// Truncation distance in metres.
-    ///
-    /// # Returns
-    ///
-    /// The value given to (or derived by) [`TsdfLayout::new`]; infallible.
     pub fn truncation(&self) -> f32 {
         self.trunc
     }
 
-    /// Centre of a voxel, `(g + 0.5) * voxel_size` per axis.
-    ///
-    /// # Arguments
-    ///
-    /// * `voxel` - Voxel coordinates, each in `[-2^22, 2^22)`.
-    ///
-    /// # Returns
-    ///
-    /// The centre in metres.
+    /// Centre of a voxel, `(g + 0.5) * voxel_size` per axis, for `g` in
+    /// `[-2^22, 2^22)`.
     pub fn centre_from_voxel(&self, voxel: [i32; 3]) -> [f32; 3] {
         tc::voxel_centre::<StdOps>(voxel, self.voxel_size, self.half_voxel)
     }
 
-    /// Voxel containing a point (floor rule).
-    ///
-    /// # Arguments
-    ///
-    /// * `point` - Point in metres.
-    ///
-    /// # Returns
-    ///
-    /// The voxel; `None` (not an error) when `p / voxel_size` is outside
-    /// `[-2^22, 2^22)` on an axis, or NaN.
+    /// Voxel containing a point in metres (floor rule); `None` when
+    /// `p / voxel_size` is NaN or outside `[-2^22, 2^22)` on an axis.
     pub fn voxel_from_point(&self, point: [f32; 3]) -> Option<[i32; 3]> {
         // the f64 quotient of two f32 floors to the voxel the stored edge
         // names; an f32 quotient or reciprocal can round across a boundary
@@ -492,17 +456,8 @@ pub struct DepthRange {
 }
 
 impl DepthRange {
-    /// Validates a range.
-    ///
-    /// # Arguments
-    ///
-    /// * `min` - Smallest kept value (metres), finite, `> 0`, with a finite
-    ///   reciprocal.
-    /// * `max` - Exclusive upper bound (metres), finite, `> min`.
-    ///
-    /// # Returns
-    ///
-    /// The range.
+    /// Validates a range in metres: `min > 0` with a finite reciprocal,
+    /// `max > min`, both finite.
     ///
     /// # Errors
     ///
@@ -544,17 +499,11 @@ pub enum PoolGrowth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum TsdfKernel {
-    /// Portable scalar reference, single-threaded integration (raycasts
-    /// follow the calling pool, see `TsdfVolume::raycast_into`).
+    /// Portable scalar reference, single-threaded integration.
     Scalar,
-    /// NEON on aarch64 (scalar elsewhere), the same bits as `Scalar`. Inside
-    /// a rayon pool of more than one thread (`ThreadPool::install`) each
-    /// observation's blocks run one per task in the current pool; in a
-    /// one-thread pool they run serially. Outside any pool the blocks run
-    /// serially on the calling thread, because entering a pool from outside
-    /// allocates in rayon's job injector; install a pool for parallelism.
-    /// The pool's workers must keep the default floating-point environment
-    /// (see [`TsdfWorkspace`]).
+    /// NEON on aarch64 (scalar elsewhere), the same bits as `Scalar`; an
+    /// observation's blocks run one per task inside a pool, see
+    /// [threads](crate::tsdf#threads-and-floating-point).
     #[default]
     Simd,
 }

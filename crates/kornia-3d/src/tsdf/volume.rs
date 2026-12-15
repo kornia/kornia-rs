@@ -415,15 +415,6 @@ pub struct TsdfVolume {
 impl TsdfVolume {
     /// Creates an empty volume and reserves `params.block_capacity` blocks.
     ///
-    /// # Arguments
-    ///
-    /// * `layout` - Voxel size and truncation.
-    /// * `params` - Weight caps, colour, capacity and growth.
-    ///
-    /// # Returns
-    ///
-    /// The volume.
-    ///
     /// # Errors
     ///
     /// [`TsdfError::InvalidParameter`] for a zero cap, a capacity whose
@@ -475,14 +466,6 @@ impl TsdfVolume {
     /// Reserves room for `additional_blocks` more blocks (an explicit,
     /// allocating growth, in either growth mode).
     ///
-    /// # Arguments
-    ///
-    /// * `additional_blocks` - Blocks to add to the current count.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once the capacity holds them.
-    ///
     /// # Errors
     ///
     /// [`TsdfError::PoolFull`] if voxel indices would exceed `u32`.
@@ -523,15 +506,7 @@ impl TsdfVolume {
             .map(|&(k, _)| BlockKey::from_bits(k))
     }
 
-    /// The voxels of one block.
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - Block key.
-    ///
-    /// # Returns
-    ///
-    /// The block, `None` if it is not allocated.
+    /// The voxels of one block, `None` if it is not allocated.
     pub fn block(&self, key: BlockKey) -> Option<BlockView<'_>> {
         let base = self.index.block_base(key.bits())?;
         let r = base..base + tc::BLOCK_VOXELS;
@@ -543,15 +518,7 @@ impl TsdfVolume {
         })
     }
 
-    /// One voxel.
-    ///
-    /// # Arguments
-    ///
-    /// * `voxel` - Voxel coordinates.
-    ///
-    /// # Returns
-    ///
-    /// The voxel if its block is allocated (its weight may be 0).
+    /// One voxel, if its block is allocated (its weight may be 0).
     pub fn voxel(&self, voxel: [i32; 3]) -> Option<Voxel> {
         if voxel
             .iter()

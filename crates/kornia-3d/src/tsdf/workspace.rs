@@ -54,10 +54,8 @@ pub(crate) struct ObsRange {
 /// touched blocks, misses and new blocks fit the capacity this workspace
 /// and the volume already reached.
 ///
-/// With [`TsdfKernel::Simd`] inside a rayon pool, the first call checks
-/// that every worker of the pool rounds to nearest without flush-to-zero.
-/// Workers must keep that floating-point environment for the pool's
-/// lifetime; a change made after the first call is not detected.
+/// Pool workers' FP check: see
+/// [threads](crate::tsdf#threads-and-floating-point).
 #[derive(Debug, Default)]
 pub struct TsdfWorkspace {
     kernel: TsdfKernel,
@@ -106,15 +104,8 @@ pub struct WorkspaceHint {
 }
 
 impl TsdfWorkspace {
-    /// An empty workspace.
-    ///
-    /// # Arguments
-    ///
-    /// * `kernel` - CPU kernel choice; every choice gives identical bits.
-    ///
-    /// # Returns
-    ///
-    /// The workspace; buffers grow on first use.
+    /// An empty workspace; buffers grow on first use. Every `kernel` gives
+    /// identical bits.
     pub fn new(kernel: TsdfKernel) -> Self {
         Self {
             kernel,
@@ -137,10 +128,6 @@ impl TsdfWorkspace {
 
     /// Pre-sizes the buffers for typical frames of this shape; a cold frame
     /// with many distinct boxes may still grow them.
-    ///
-    /// # Arguments
-    ///
-    /// * `hint` - Expected sizes.
     pub fn reserve(&mut self, hint: &WorkspaceHint) {
         let blocks = hint.blocks;
         let obs = hint.observations_per_step.max(1);

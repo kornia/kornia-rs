@@ -1750,17 +1750,6 @@ pub struct CudaTsdfVolume {
 impl CudaTsdfVolume {
     /// Creates an empty device volume.
     ///
-    /// # Arguments
-    ///
-    /// * `layout` - Voxel size and truncation.
-    /// * `params` - Weight caps, colour, capacity and growth (as
-    ///   [`TsdfVolume::new`]).
-    /// * `stream` - Stream all work of this volume runs on.
-    ///
-    /// # Returns
-    ///
-    /// The volume.
-    ///
     /// # Errors
     ///
     /// [`TsdfError::InvalidParameter`] (as [`TsdfVolume::new`]),
@@ -1803,14 +1792,6 @@ impl CudaTsdfVolume {
     /// Reserves `additional_blocks` more blocks (logical and device
     /// capacity), as [`TsdfVolume::reserve`].
     ///
-    /// # Arguments
-    ///
-    /// * `additional_blocks` - Blocks to add to the current count.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once the capacity holds them.
-    ///
     /// # Errors
     ///
     /// [`TsdfError::PoolFull`] beyond `u32` voxel indices,
@@ -1833,14 +1814,6 @@ impl CudaTsdfVolume {
     }
 
     /// Integrates one step of observations, as [`TsdfVolume::integrate`].
-    ///
-    /// # Arguments
-    ///
-    /// * `observations` - The step's observations (host images).
-    ///
-    /// # Returns
-    ///
-    /// The step's counters (equal to the CPU's).
     ///
     /// # Errors
     ///
@@ -1889,18 +1862,8 @@ impl CudaTsdfVolume {
         self.e.stage_views(std::slice::from_ref(&rp), &[0])
     }
 
-    /// Raycasts a pinhole view, as [`TsdfVolume::raycast_into`].
-    ///
-    /// # Arguments
-    ///
-    /// * `camera` - Intrinsics of the view, without distortion.
-    /// * `volume_from_camera` - Camera pose in the volume frame.
-    /// * `params` - March range, weight threshold, step cap, colour.
-    /// * `maps` - Host output maps (their size is the view's).
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once the maps hold the view.
+    /// Raycasts a pinhole view into host maps, as
+    /// [`TsdfVolume::raycast_into`].
     ///
     /// # Errors
     ///
@@ -1920,16 +1883,6 @@ impl CudaTsdfVolume {
 
     /// Raycasts into an RGB-D ICP level, as
     /// [`TsdfVolume::raycast_level_into`].
-    ///
-    /// # Arguments
-    ///
-    /// * `volume_from_camera` - Camera pose in the volume frame.
-    /// * `params` - March parameters (`colors` is ignored).
-    /// * `level` - Level to refill.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once the level holds the view.
     ///
     /// # Errors
     ///
@@ -1954,16 +1907,6 @@ impl CudaTsdfVolume {
     /// Raycasts every level of an RGB-D ICP pyramid, as
     /// [`TsdfVolume::raycast_pyramid_into`].
     ///
-    /// # Arguments
-    ///
-    /// * `volume_from_camera` - Camera pose in the volume frame.
-    /// * `params` - March parameters (`colors` is ignored).
-    /// * `pyramid` - Pyramid to refill.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once every level holds the view.
-    ///
     /// # Errors
     ///
     /// As [`CudaTsdfVolume::raycast_into`].
@@ -1980,15 +1923,6 @@ impl CudaTsdfVolume {
     }
 
     /// Extracts the full mesh, as [`TsdfVolume::extract_mesh_into`].
-    ///
-    /// # Arguments
-    ///
-    /// * `params` - Weight threshold, normals, colours.
-    /// * `mesh` - Output mesh (cleared first; its capacity is reused).
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once `mesh` holds the surface.
     ///
     /// # Errors
     ///
@@ -2010,15 +1944,6 @@ impl CudaTsdfVolume {
     /// [`TsdfVolume::update_mesh_cache`] (the dirty set and the meshes are
     /// computed on the device; the cache stays on the host).
     ///
-    /// # Arguments
-    ///
-    /// * `params` - Weight threshold, normals, colours.
-    /// * `cache` - This volume's cache.
-    ///
-    /// # Returns
-    ///
-    /// The update's counters.
-    ///
     /// # Errors
     ///
     /// As [`CudaTsdfVolume::extract_mesh_into`].
@@ -2033,19 +1958,12 @@ impl CudaTsdfVolume {
         self.e.update_cache(0, params, cache)
     }
 
-    /// Copies the volume into a host volume of the same layout and colour
-    /// setting; its other parameters and its capacity are kept, a
+    /// Copies the blocks, voxels, pool order and epochs into a host volume
+    /// of the same layout and colour setting; its other parameters and its
+    /// capacity are kept, a
     /// [`PoolGrowth::Geometric`] one grows to hold the blocks (cold:
     /// allocates). A [`BlockMeshCache`] of `dst` re-meshes from scratch on
     /// its next update.
-    ///
-    /// # Arguments
-    ///
-    /// * `dst` - Host volume; its content is replaced.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once `dst` holds the blocks, voxels, pool order and epochs.
     ///
     /// # Errors
     ///
@@ -2084,10 +2002,6 @@ impl CudaTsdfVolume {
     /// FNV-1a 64 of the blocks, as [`TsdfVolume::content_hash`]
     /// (downloads; cold).
     ///
-    /// # Returns
-    ///
-    /// The hash.
-    ///
     /// # Errors
     ///
     /// [`TsdfError::Cuda`].
@@ -2121,15 +2035,8 @@ impl CudaTsdfVolume {
         self.e.s.miss_slots
     }
 
-    /// Allocated block keys, ascending (downloads; cold).
-    ///
-    /// # Arguments
-    ///
-    /// * `out` - Output keys (cleared first).
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once `out` holds the keys.
+    /// Allocated block keys, ascending, into `out`, cleared first
+    /// (downloads; cold).
     ///
     /// # Errors
     ///
@@ -2229,16 +2136,6 @@ pub struct CudaSubmapTsdf {
 impl CudaSubmapTsdf {
     /// Creates an empty device map with `max_submaps` slots.
     ///
-    /// # Arguments
-    ///
-    /// * `params` - Layout, voxel parameters and capacities (as
-    ///   [`super::SubmapTsdf::new`]).
-    /// * `stream` - Stream all work of this map runs on.
-    ///
-    /// # Returns
-    ///
-    /// The map.
-    ///
     /// # Errors
     ///
     /// [`TsdfError::InvalidParameter`] (as the host type),
@@ -2271,16 +2168,6 @@ impl CudaSubmapTsdf {
     }
 
     /// Registers an agent, as [`super::SubmapTsdf::add_agent`].
-    ///
-    /// # Arguments
-    ///
-    /// * `agent` - New agent id.
-    /// * `rig` - Its sensors.
-    /// * `spawn` - Its spawn policy.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once registered.
     ///
     /// # Errors
     ///
@@ -2320,14 +2207,6 @@ impl CudaSubmapTsdf {
 
     /// Integrates one agent step, as [`super::SubmapTsdf::integrate`].
     ///
-    /// # Arguments
-    ///
-    /// * `step` - The step (host images).
-    ///
-    /// # Returns
-    ///
-    /// The submap used, whether it was spawned, and the counters.
-    ///
     /// # Errors
     ///
     /// As [`super::SubmapTsdf::integrate`], plus [`TsdfError::HashFull`]
@@ -2340,14 +2219,6 @@ impl CudaSubmapTsdf {
 
     /// Integrates several agents' steps in `(stamp, agent)` order, as
     /// [`super::SubmapTsdf::integrate_batch`].
-    ///
-    /// # Arguments
-    ///
-    /// * `steps` - Steps of any agents, any order.
-    ///
-    /// # Returns
-    ///
-    /// The number of steps and spawns, and the summed counters.
     ///
     /// # Errors
     ///
@@ -2362,14 +2233,6 @@ impl CudaSubmapTsdf {
 
     /// Moves submaps, as [`super::SubmapTsdf::set_submap_poses`].
     ///
-    /// # Arguments
-    ///
-    /// * `poses` - New world poses of some submaps.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once applied.
-    ///
     /// # Errors
     ///
     /// [`TsdfError::UnknownSubmap`] or [`TsdfError::InvalidTransform`].
@@ -2383,27 +2246,11 @@ impl CudaSubmapTsdf {
     }
 
     /// The agent's active submap.
-    ///
-    /// # Arguments
-    ///
-    /// * `agent` - Agent id.
-    ///
-    /// # Returns
-    ///
-    /// Its active submap, `None` before its first step or if unknown.
     pub fn active_submap(&self, agent: AgentId) -> Option<SubmapId> {
         self.book.active_submap(agent)
     }
 
     /// A submap's world pose.
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - Submap id.
-    ///
-    /// # Returns
-    ///
-    /// `world_from_submap`, `None` for an unknown id.
     pub fn submap_pose(&self, id: SubmapId) -> Option<Pose3d> {
         self.book
             .slot_of(id)
@@ -2411,14 +2258,6 @@ impl CudaSubmapTsdf {
     }
 
     /// Blocks of a submap.
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - Submap id.
-    ///
-    /// # Returns
-    ///
-    /// Its allocated block count, `None` for an unknown id.
     pub fn submap_blocks(&self, id: SubmapId) -> Option<usize> {
         self.book
             .slot_of(id)
@@ -2427,16 +2266,6 @@ impl CudaSubmapTsdf {
 
     /// Extracts the selected submaps' meshes in the world frame, as
     /// [`super::SubmapTsdf::extract_mesh_into`].
-    ///
-    /// # Arguments
-    ///
-    /// * `filter` - Submaps to mesh.
-    /// * `params` - Weight threshold, normals, colours.
-    /// * `mesh` - Output mesh (cleared first).
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once `mesh` holds the surface.
     ///
     /// # Errors
     ///
@@ -2470,15 +2299,6 @@ impl CudaSubmapTsdf {
     /// Re-meshes the changed blocks of every submap into `cache`, as
     /// [`super::SubmapTsdf::update_mesh_cache`].
     ///
-    /// # Arguments
-    ///
-    /// * `params` - Weight threshold, normals, colours.
-    /// * `cache` - This map's cache.
-    ///
-    /// # Returns
-    ///
-    /// Summed counters over the submaps.
-    ///
     /// # Errors
     ///
     /// [`TsdfError::InvalidParameter`], [`TsdfError::FpEnvironment`],
@@ -2503,16 +2323,6 @@ impl CudaSubmapTsdf {
 
     /// Writes `cache`'s meshes of the selected submaps in the world frame,
     /// as [`SubmapMeshCache::write_into`] for a host map.
-    ///
-    /// # Arguments
-    ///
-    /// * `cache` - This map's cache.
-    /// * `filter` - Submaps to write.
-    /// * `mesh` - Output mesh (cleared first).
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once `mesh` holds the meshes.
     ///
     /// # Errors
     ///
@@ -2560,18 +2370,6 @@ impl CudaSubmapTsdf {
     /// Raycasts the selected submaps (nearest hit wins), as
     /// [`super::SubmapTsdf::raycast_into`].
     ///
-    /// # Arguments
-    ///
-    /// * `camera` - Intrinsics of the view, without distortion.
-    /// * `world_from_camera` - Camera pose in the world frame.
-    /// * `filter` - Submaps to raycast.
-    /// * `params` - March parameters.
-    /// * `maps` - Host output maps.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once the maps hold the view.
-    ///
     /// # Errors
     ///
     /// As [`super::SubmapTsdf::raycast_into`], plus [`TsdfError::Cuda`].
@@ -2591,17 +2389,6 @@ impl CudaSubmapTsdf {
 
     /// Raycasts every level of an RGB-D ICP pyramid, as
     /// [`super::SubmapTsdf::raycast_pyramid_into`].
-    ///
-    /// # Arguments
-    ///
-    /// * `world_from_camera` - Camera pose in the world frame.
-    /// * `filter` - Submaps to raycast.
-    /// * `params` - March parameters (`colors` is ignored).
-    /// * `pyramid` - Pyramid to refill.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` once every level holds the view.
     ///
     /// # Errors
     ///
@@ -2627,16 +2414,8 @@ impl CudaSubmapTsdf {
         Ok(())
     }
 
-    /// Memory held: device bytes of everything (or one agent's voxel pages)
-    /// and allocated blocks.
-    ///
-    /// # Arguments
-    ///
-    /// * `agent` - One agent's submaps, or `None` for the whole map.
-    ///
-    /// # Returns
-    ///
-    /// Device bytes and blocks.
+    /// Memory held: device bytes of everything, or with `Some(agent)` of
+    /// its voxel pages, and allocated blocks.
     pub fn memory_bytes(&self, agent: Option<AgentId>) -> MemoryReport {
         let page = tc::BLOCK_VOXELS * if self.e.params.color { 10 } else { 6 };
         let mut blocks = 0;
@@ -2657,15 +2436,8 @@ impl CudaSubmapTsdf {
     }
 
     /// FNV-1a 64 of one submap's blocks, as
-    /// [`super::SubmapTsdf::content_hash`] (downloads; cold).
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - Submap id.
-    ///
-    /// # Returns
-    ///
-    /// The hash, `None` for an unknown id.
+    /// [`super::SubmapTsdf::content_hash`], `None` for an unknown id
+    /// (downloads; cold).
     ///
     /// # Errors
     ///

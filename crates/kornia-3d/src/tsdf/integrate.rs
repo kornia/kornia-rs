@@ -1,10 +1,6 @@
 //! One integration step: validation, allocation over the union of the
-//! observations, then one update pass per observation in fold order. The
-//! `Scalar` kernel walks an observation's blocks serially; `Simd` runs them
-//! as parallel tasks (rayon) inside a pool of more than one thread and
-//! serially otherwise, NEON
-//! per block on aarch64 and scalar elsewhere. A block is written by one
-//! task only, so every kernel stores the same bits.
+//! observations, then one update pass per observation in fold order. A
+//! block is written by one task only, so every kernel stores the same bits.
 
 use std::marker::PhantomData;
 
@@ -264,26 +260,14 @@ pub(crate) fn integrate_step<'o>(
 }
 
 impl TsdfVolume {
-    /// Integrates one step of observations.
+    /// Integrates one step of observations (poses in this volume's frame).
     ///
-    /// Allocation covers the union of the observations: every block within
-    /// `± truncation` of a measured point is allocated, new blocks in
-    /// ascending key order. Then each observation, in slice order, updates
-    /// the voxels of the blocks it touched: `sdf = d - z`, skipped below
-    /// `-truncation`, normalised and clamped to `[-1, 1]`, folded in with the
-    /// running mean
-    /// `t += (tsd - t) / (w + 1)`, `w = min(w + 1, max_weight)`. Colour (when
-    /// enabled and given) is averaged the same way with its own cap.
-    ///
-    /// # Arguments
-    ///
-    /// * `ws` - Reused scratch.
-    /// * `observations` - The step's observations (pose in this volume's
-    ///   frame).
-    ///
-    /// # Returns
-    ///
-    /// The step's counters.
+    /// Every block within `± truncation` of any observation's points is
+    /// allocated first (ascending key); then each observation, in slice
+    /// order, folds `sdf = d - z` (skipped below `-truncation`, normalised,
+    /// clamped to `[-1, 1]`) into its blocks' voxels:
+    /// `t += (tsd - t) / (w + 1)`, `w = min(w + 1, max_weight)`. Colour,
+    /// when stored and given, averages the same way under its own cap.
     ///
     /// # Errors
     ///
@@ -291,8 +275,7 @@ impl TsdfVolume {
     /// [`TsdfError::SizeMismatch`], [`TsdfError::FpEnvironment`],
     /// [`TsdfError::Image`]) and [`TsdfError::PoolFull`]; on error the volume
     /// is unchanged. [`TsdfError::CorruptIndex`] reports an internal bug.
-    /// `FpEnvironment` is checked on a pool's first parallel call only (see
-    /// [`TsdfWorkspace`]).
+    /// Pool workers: see [threads](crate::tsdf#threads-and-floating-point).
     ///
     /// # Example
     ///
