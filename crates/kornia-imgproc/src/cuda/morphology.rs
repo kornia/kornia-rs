@@ -76,7 +76,9 @@ pub enum MorphBorder {
     Wrap = 4,
 }
 
-/// Maximum active taps a specialized kernel will bake (a 45×45 box).
+/// Maximum active taps a specialized kernel will bake: up to a 32×32 box or a
+/// 35×35 ellipse. Full boxes on single-channel images take the separable
+/// two-pass path, which bakes no taps, so this limit does not apply to them.
 pub const MORPH_MAX_TAPS: usize = 1024;
 
 /// Generate the specialized source for one structuring element + op.
@@ -417,8 +419,10 @@ const MORPH_KERNEL_CACHE_CAP: usize = 64;
 /// given structuring element.
 ///
 /// `taps` are the active element offsets as `(dy, dx)` pairs relative to
-/// the output pixel, at most [`MORPH_MAX_TAPS`]; they are baked into the
-/// kernel source (compiled once per element + op, then cached).
+/// the output pixel; they are baked into the kernel source (compiled once per
+/// element + op, then cached), at most [`MORPH_MAX_TAPS`] of them. A full box
+/// (at least 5 rows or columns) on a single-channel image takes the separable
+/// two-pass path instead and has no tap limit.
 /// `constant_value` is a device upload of the per-channel constant (read
 /// only for [`MorphBorder::Constant`], but must hold `channels` bytes).
 #[allow(clippy::too_many_arguments)]
@@ -457,13 +461,6 @@ pub fn launch_morphology_u8_cuda(
         return Err(CudaMorphologyError::Cuda(
             "taps must be (dy, dx) pairs".into(),
         ));
-    }
-    if taps.len() / 2 > MORPH_MAX_TAPS {
-        return Err(CudaMorphologyError::Cuda(format!(
-            "structuring element has {} active taps; the GPU kernel supports \
-             at most {MORPH_MAX_TAPS} (use the CPU path for larger elements)",
-            taps.len() / 2
-        )));
     }
     if constant_value.len() < channels as usize {
         return Err(CudaMorphologyError::Cuda(
@@ -545,6 +542,17 @@ pub fn launch_morphology_u8_cuda(
                 .launch_2d(grid_w, height, make_config(grid_w, height, block_dim))
                 .map_err(|e| CudaMorphologyError::Cuda(e.to_string()));
         }
+    }
+
+    // The taps below are baked into the kernel source; the separable path
+    // above builds its kernels from the box extent alone, so only this path
+    // has a tap limit.
+    if taps.len() / 2 > MORPH_MAX_TAPS {
+        return Err(CudaMorphologyError::Cuda(format!(
+            "structuring element has {} active taps; the GPU kernel supports \
+             at most {MORPH_MAX_TAPS} (use the CPU path for larger elements)",
+            taps.len() / 2
+        )));
     }
 
     // Single-channel images take the 4-pixel-per-thread vector kernel
