@@ -28,21 +28,18 @@ pub(crate) fn is_packed<const C: usize>(
 ///
 /// Equal to `v.round().clamp(0.0, len as f32 - 1.0) as usize` for every `v`,
 /// NaN and infinities included, but without `f32::round`, which baseline
-/// x86_64 (no SSE4.1) lowers to a `roundf` libm call. `v - t as f32` is the
-/// exact fractional part of `v` whenever `t` is below `len - 1`. `len` must be
-/// nonzero.
+/// x86_64 (no SSE4.1) lowers to a `roundf` libm call. For `0 <= v < 2^24`,
+/// `v - t as f32` is the exact fractional part of `v`; above that `v` is an
+/// integer and the difference is 0 (or `t` saturates and the clamp decides).
+/// Branch-free, so the per-pixel loops keep a select instead of a jump.
+/// `len` must be nonzero.
 #[inline(always)]
 pub(crate) fn round_to_index(v: f32, len: usize) -> usize {
-    // Saturating cast: negative and NaN give 0, +inf gives usize::MAX.
+    // Saturating cast: negative and NaN give 0, +inf gives usize::MAX, which
+    // the saturating add keeps from overflowing.
     let t = v as usize;
-    if t >= len - 1 {
-        return len - 1;
-    }
-    if v - t as f32 >= 0.5 {
-        t + 1
-    } else {
-        t
-    }
+    let up = (v - t as f32 >= 0.5) as usize;
+    t.saturating_add(up).min(len - 1)
 }
 
 /// Copy the pixel of a packed `src_h x src_w x C` u8 image nearest to
