@@ -157,4 +157,3 @@ def test_warp_u8_nearest_matches_reference(kind):
     mask = (interior | outside) & ~ties
     assert mask.mean() > 0.8
     np.testing.assert_array_equal(out[mask], ref[mask])
-

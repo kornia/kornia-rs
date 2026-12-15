@@ -127,14 +127,15 @@ pub fn warp_affine(
     };
     let interp = interpolation.to_string();
     cpu_op(py, image, move |py, arr: Py<numpy::PyArray3<u8>>| {
-        let sampling = parse_u8_sampling("warp_affine", &interp)?;
+        // Parsed after the dtype and channel checks, so those errors come first.
         macro_rules! run {
-            ($c:literal) => {
+            ($c:literal) => {{
+                let sampling = parse_u8_sampling("warp_affine", &interp)?;
                 warp_dispatch::<$c, _>(py, arr, new_size, np_out, |s, d| match sampling {
                     U8Sampling::Nearest => warp::warp_affine_u8_nearest(s, d, &m),
                     U8Sampling::Bilinear => warp::warp_affine_u8(s, d, &m),
                 })
-            };
+            }};
         }
         match src_channels(py, &arr)? {
             1 => run!(1),
@@ -187,14 +188,15 @@ pub fn warp_perspective(
     };
     let interp = interpolation.to_string();
     cpu_op(py, image, move |py, arr: Py<numpy::PyArray3<u8>>| {
-        let sampling = parse_u8_sampling("warp_perspective", &interp)?;
+        // Parsed after the dtype and channel checks, so those errors come first.
         macro_rules! run {
-            ($c:literal) => {
+            ($c:literal) => {{
+                let sampling = parse_u8_sampling("warp_perspective", &interp)?;
                 warp_dispatch::<$c, _>(py, arr, new_size, np_out, |s, d| match sampling {
                     U8Sampling::Nearest => warp::warp_perspective_u8_nearest(s, d, &m),
                     U8Sampling::Bilinear => warp::warp_perspective_u8(s, d, &m),
                 })
-            };
+            }};
         }
         match src_channels(py, &arr)? {
             1 => run!(1),

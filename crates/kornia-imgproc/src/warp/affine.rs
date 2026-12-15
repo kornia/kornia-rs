@@ -456,12 +456,13 @@ pub fn warp_affine_u8<const C: usize>(
 
 /// u8 warp-affine with nearest-neighbour sampling.
 ///
-/// Applies the per-pixel rule of [`warp_affine`] with
-/// [`InterpolationMode::Nearest`]: the source coordinate of destination pixel
-/// `(x, y)` is computed with the same expression, and if it lies in
-/// `[0, src_w) x [0, src_h)` the pixel takes the source pixel at the rounded
+/// Each destination pixel `(x, y)` gets the source coordinate
+/// `m_inv * (x, y, 1)`, evaluated like [`warp_affine`] does. If it lies in
+/// `[0, src_w) x [0, src_h)`, the pixel takes the source pixel at the rounded
 /// coordinate (half away from zero, clamped to the image); every other pixel
-/// is set to 0. No value is blended, so label maps and masks keep only values
+/// is set to 0. An axis whose per-column step is below 1e-6 (e.g. a 90°
+/// rotation) is judged on its row constant, so trig noise does not cut off an
+/// edge column. No value is blended, so label maps and masks keep only values
 /// that occur in `src`.
 ///
 /// `m` is the forward 2x3 transform; this function inverts it.
