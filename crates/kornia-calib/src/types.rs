@@ -273,6 +273,99 @@ impl ReconstructionConfig {
         self.max_iterations = 100;
         self
     }
+
+    /// Tune feature-based reconstruction for a full orbit around a subject.
+    ///
+    /// Nearby views can share many features despite having little parallax. Lower
+    /// the minimum to 0.05 degrees to keep more points for the initial map and
+    /// allow up to 100 bundle-adjustment iterations for the full orbit.
+    ///
+    /// ```
+    /// # use kornia_calib::ReconstructionConfig;
+    /// let config = ReconstructionConfig::default().orbital();
+    /// assert_eq!(config.min_parallax_deg, 0.05);
+    /// ```
+    pub fn orbital(self) -> Self {
+        self.sequential()
+    }
+
+    /// Tune feature-based reconstruction for a fixed rig with overlapping views
+    /// and wide baselines.
+    ///
+    /// Require at least 0.5 degrees of parallax so weakly triangulated points are
+    /// rejected. The iteration cap and all other settings stay as configured.
+    ///
+    /// ```
+    /// # use kornia_calib::ReconstructionConfig;
+    /// let config = ReconstructionConfig::default().rig();
+    /// assert_eq!(config.min_parallax_deg, 0.5);
+    /// ```
+    pub fn rig(mut self) -> Self {
+        self.min_parallax_deg = 0.5;
+        self
+    }
+}
+
+impl Default for ReconstructionConfig {
+    /// General-purpose reconstruction settings without a known AprilTag size.
+    fn default() -> Self {
+        Self::new(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReconstructionConfig;
+
+    #[test]
+    fn capture_presets_only_override_their_intended_settings() {
+        let default = ReconstructionConfig::default();
+        assert_eq!(default.max_iterations, 40);
+
+        for (config, parallax, iterations) in [
+            (ReconstructionConfig::default().orbital(), 0.05, 100),
+            (
+                ReconstructionConfig::default().rig(),
+                0.5,
+                default.max_iterations,
+            ),
+        ] {
+            // Keep this exhaustive so a new configuration field must be checked here.
+            let ReconstructionConfig {
+                tag_size_m,
+                max_iterations,
+                robust_scale_sq,
+                min_parallax_deg,
+                max_reprojection_error,
+                depth_prior_rel_sigma,
+                depth_per_keyframe_scale,
+                up_prior_sigma,
+                motion_prior_sigma,
+                min_registration_inliers,
+                refine_intrinsics,
+                sparse_reduced_system,
+                complete_tracks,
+                progress,
+            } = config;
+            assert_eq!(min_parallax_deg, parallax);
+            assert_eq!(max_iterations, iterations);
+            assert_eq!(tag_size_m, default.tag_size_m);
+            assert_eq!(robust_scale_sq, default.robust_scale_sq);
+            assert_eq!(max_reprojection_error, default.max_reprojection_error);
+            assert_eq!(depth_prior_rel_sigma, default.depth_prior_rel_sigma);
+            assert_eq!(depth_per_keyframe_scale, default.depth_per_keyframe_scale);
+            assert_eq!(up_prior_sigma, default.up_prior_sigma);
+            assert_eq!(motion_prior_sigma, default.motion_prior_sigma);
+            assert_eq!(min_registration_inliers, default.min_registration_inliers);
+            assert_eq!(refine_intrinsics, default.refine_intrinsics);
+            assert_eq!(sparse_reduced_system, default.sparse_reduced_system);
+            assert_eq!(complete_tracks, default.complete_tracks);
+            assert_eq!(progress.is_none(), default.progress.is_none());
+        }
+
+        assert_eq!(ReconstructionConfig::new(0.16).orbital().tag_size_m, 0.16);
+        assert_eq!(ReconstructionConfig::new(0.16).rig().tag_size_m, 0.16);
+    }
 }
 
 /// Per-camera pose covariance + observability, conditional on fixed intrinsics + fixed target

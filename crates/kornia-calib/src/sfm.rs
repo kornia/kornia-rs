@@ -3369,6 +3369,54 @@ mod tests {
         (cams, gt, tracks)
     }
 
+    #[test]
+    fn capture_presets_reconstruct_an_orbit_and_a_fixed_rig() {
+        let (orbit_cameras, orbit_poses, _) = orbit_scene(12, 2.0);
+        // Use shared 3D targets to exercise registration independently of occlusion.
+        let orbit_tracks: Vec<_> = (0..96)
+            .map(|i| {
+                let point = Vec3F64::new(
+                    -0.28 + 0.08 * (i % 8) as f64,
+                    -0.24 + 0.04 * (i / 8) as f64,
+                    0.04 * ((i * 7) % 11) as f64 - 0.20,
+                );
+                FeatureTrack {
+                    obs: orbit_poses
+                        .iter()
+                        .zip(&orbit_cameras)
+                        .enumerate()
+                        .map(|(view, (pose, camera))| (view, project(point, pose, camera)))
+                        .collect(),
+                }
+            })
+            .collect();
+        let (rig_cameras, _, rig_tracks) = converging_rig(500.0, 1.0);
+        for (name, cameras, tracks, config) in [
+            (
+                "orbit",
+                orbit_cameras,
+                orbit_tracks,
+                ReconstructionConfig::default().orbital(),
+            ),
+            (
+                "rig",
+                rig_cameras,
+                rig_tracks,
+                ReconstructionConfig::default().rig(),
+            ),
+        ] {
+            let reconstruction =
+                reconstruct(&cameras, &[], &tracks, &config, None).expect("synthetic scene solves");
+            assert_eq!(reconstruction.stats.registered, cameras.len(), "{name}");
+            assert!(!reconstruction.points.is_empty(), "{name}");
+            assert!(
+                (0.0..1.0).contains(&reconstruction.reproj_rmse_px),
+                "{name}: {} px",
+                reconstruction.reproj_rmse_px
+            );
+        }
+    }
+
     /// Ground-truth metric depth for every observation, shaped exactly like `tracks`.
     fn gt_depths(
         gt: &[Pose3d],
