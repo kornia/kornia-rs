@@ -45,6 +45,8 @@
 //! shares [`AdaptiveCap`] and [`TerminationReason`].
 
 pub(crate) mod lo;
+pub(crate) mod plan;
+mod prosac;
 mod score;
 mod termination;
 
@@ -109,6 +111,11 @@ pub(crate) trait Problem {
 pub(crate) trait MinimalSampler<R> {
     /// Fill `out` with `out.len()` distinct indices in `0..population`.
     fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]);
+
+    /// Prepare a draw while no model has minimal support, including after
+    /// rejected samples and fits that yielded no candidates.
+    #[inline]
+    fn without_minimal_support(&mut self, _sample_size: usize) {}
 }
 
 /// Uniform sampling without replacement from the run's RNG.
@@ -572,6 +579,9 @@ where
     let mut any_raw = false;
 
     while !parts.termination.done(draws) {
+        if best.score.support < sample.len() {
+            parts.sampler.without_minimal_support(sample.len());
+        }
         parts.sampler.sample(rng, population, &mut sample);
         draws += 1;
         if !problem.check_sample(&sample) {

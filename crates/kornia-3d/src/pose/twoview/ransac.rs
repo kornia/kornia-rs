@@ -24,12 +24,14 @@ use crate::ransac::engine::lo::{
     early_lo_start, lo_start, AnnealedLsq, FinalPolish, InnerRansac, LeastSquaresFit,
     LeastSquaresPolish, LocalFit, Loss, ResidualScale, RobustPolish, RobustRefine,
 };
+use crate::ransac::engine::plan::{RunWith, SamplerPlan};
 use crate::ransac::engine::{
-    self, AdaptiveCap, Components, CountThenResidual, Incumbent, LoOnNewBest, NoSchedule,
-    Objective, Problem, Schedule, Score, Scorer, StageContext, Termination, UniformDraw, Workspace,
+    self, AdaptiveCap, Components, CountThenResidual, Incumbent, LoOnNewBest, MinimalSampler,
+    NoSchedule, Objective, Problem, Schedule, Score, Scorer, StageContext, Termination,
+    UniformDraw, Workspace,
 };
-use crate::ransac::is_valid_confidence;
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Coeffs, Soa};
+use crate::ransac::{is_valid_confidence, Guidance};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use rand::Rng;
 
@@ -152,9 +154,11 @@ impl<'a> PointPairs<'a> {
     }
 }
 
-/// Run a two-view preset and apply the minimum-support gate.
+/// Run a two-view preset with uniform sampling and apply the minimum-support
+/// gate.
+#[cfg(test)]
 fn run_two_view<P, Sc, Sch, R>(
-    mut problem: P,
+    problem: P,
     scorer: Sc,
     schedule: Sch,
     termination: AdaptiveCap,
@@ -167,9 +171,82 @@ where
     Sch: Schedule<P, Sc, AdaptiveCap, R>,
     R: Rng,
 {
+    run_two_view_with(
+        problem,
+        scorer,
+        schedule,
+        termination,
+        min_support,
+        UniformDraw,
+        rng,
+    )
+}
+
+/// The adaptive cap of a two-view preset run over `n` correspondences with
+/// minimal samples of `sample_size`, counting only the uniform share of a
+/// guided `plan`'s draws.
+pub(super) fn two_view_cap(
+    params: &RansacParams,
+    n: usize,
+    sample_size: usize,
+    plan: &SamplerPlan,
+) -> AdaptiveCap {
+    AdaptiveCap::new(params.max_iterations, n, sample_size, params.confidence)
+        .with_uniform_fraction(plan.uniform_fraction())
+}
+
+/// A two-view preset run, waiting for its sampler ([`SamplerPlan::run`]).
+struct TwoViewRun<'r, P, Sc, Sch, R> {
+    problem: P,
+    scorer: Sc,
+    schedule: Sch,
+    termination: AdaptiveCap,
+    min_support: usize,
+    rng: &'r mut R,
+}
+
+impl<P, Sc, Sch, R> RunWith<R> for TwoViewRun<'_, P, Sc, Sch, R>
+where
+    P: Problem<Model = Mat3F64>,
+    Sc: Scorer<P, Objective = CountThenResidual>,
+    Sch: Schedule<P, Sc, AdaptiveCap, R>,
+    R: Rng,
+{
+    type Output = Result<RansacResult<Mat3F64>, TwoViewError>;
+
+    fn run<S: MinimalSampler<R>>(self, sampler: S) -> Self::Output {
+        run_two_view_with(
+            self.problem,
+            self.scorer,
+            self.schedule,
+            self.termination,
+            self.min_support,
+            sampler,
+            self.rng,
+        )
+    }
+}
+
+/// Run a two-view preset with `sampler` and apply the minimum-support gate.
+fn run_two_view_with<P, Sc, Sch, S, R>(
+    mut problem: P,
+    scorer: Sc,
+    schedule: Sch,
+    termination: AdaptiveCap,
+    min_support: usize,
+    sampler: S,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError>
+where
+    P: Problem<Model = Mat3F64>,
+    Sc: Scorer<P, Objective = CountThenResidual>,
+    Sch: Schedule<P, Sc, AdaptiveCap, R>,
+    S: MinimalSampler<R>,
+    R: Rng,
+{
     let n = problem.num_observations();
     let mut parts = Components {
-        sampler: UniformDraw,
+        sampler,
         scorer,
         schedule,
         // Stopping on a model below `min_support` would only fail the run.
@@ -295,7 +372,13 @@ pub fn ransac_fundamental(
     x2: &[Vec2F64],
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    ransac_fundamental_impl::<7, _>(x1, x2, params, &mut engine::run_rng(params.random_seed))
+    ransac_fundamental_impl::<7, _>(
+        x1,
+        x2,
+        params,
+        &Guidance::default(),
+        &mut engine::run_rng(params.random_seed),
+    )
 }
 
 /// [`ransac_fundamental`] drawing its samples from `rng`.
@@ -339,7 +422,77 @@ pub fn ransac_fundamental_with_rng<R: Rng>(
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    ransac_fundamental_impl::<7, R>(x1, x2, params, rng)
+    ransac_fundamental_impl::<7, R>(x1, x2, params, &Guidance::default(), rng)
+}
+
+/// [`ransac_fundamental`] drawing its samples as `guidance` selects.
+///
+/// For the same seed, [`Guidance::default`] gives the same result as
+/// [`ransac_fundamental`]'s. See [`crate::ransac::sampling`] for the samplers
+/// and what stopping at `params.confidence` means under each.
+///
+/// # Arguments
+///
+/// * `x1` - Pixel coordinates in the first image (at least seven points).
+/// * `x2` - Corresponding pixel coordinates in the second image.
+/// * `params` - Sampling budget, pixel threshold, minimum support, seed and refit flag.
+/// * `guidance` - Sampling strategy and optional scores. With no scores,
+///   PROSAC assumes the matches are ordered best first.
+///
+/// # Returns
+///
+/// The same as [`ransac_fundamental`].
+///
+/// # Errors
+///
+/// The errors of [`ransac_fundamental`], and [`TwoViewError::Guidance`] for
+/// invalid guidance.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::pose::{ransac_fundamental_guided, RansacParams};
+/// use kornia_3d::ransac::{Guidance, ProsacParams, Sampling, Scores};
+/// use kornia_algebra::Vec2F64;
+/// let x1 = vec![Vec2F64::ZERO; 6];
+/// let snn = [0.5; 6];
+/// let guidance = Guidance {
+///     sampling: Sampling::Prosac(ProsacParams::DEFAULT),
+///     scores: Some(Scores::LowerIsBetter(&snn)),
+/// };
+/// assert!(ransac_fundamental_guided(&x1, &x1, &RansacParams::default(), &guidance).is_err());
+/// ```
+pub fn ransac_fundamental_guided(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_fundamental_guided_with_rng(
+        x1,
+        x2,
+        params,
+        guidance,
+        &mut engine::run_rng(params.random_seed),
+    )
+}
+
+/// [`ransac_fundamental_guided`] with a caller-supplied random generator.
+///
+/// `params.random_seed` is ignored. All draws use `rng`, so the same
+/// initial generator state reproduces the same run.
+///
+/// # Errors
+///
+/// The same as [`ransac_fundamental_guided`].
+pub fn ransac_fundamental_guided_with_rng<R: Rng>(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_fundamental_impl::<7, _>(x1, x2, params, guidance, rng)
 }
 
 /// Estimate a fundamental matrix with the original eight-point RANSAC solver.
@@ -406,7 +559,13 @@ pub fn ransac_fundamental_8point(
     x2: &[Vec2F64],
     params: &RansacParams,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    ransac_fundamental_impl::<8, _>(x1, x2, params, &mut engine::run_rng(params.random_seed))
+    ransac_fundamental_impl::<8, _>(
+        x1,
+        x2,
+        params,
+        &Guidance::default(),
+        &mut engine::run_rng(params.random_seed),
+    )
 }
 
 /// [`ransac_fundamental_8point`] drawing its samples from `rng`.
@@ -436,13 +595,68 @@ pub fn ransac_fundamental_8point_with_rng<R: Rng>(
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    ransac_fundamental_impl::<8, R>(x1, x2, params, rng)
+    ransac_fundamental_impl::<8, R>(x1, x2, params, &Guidance::default(), rng)
+}
+
+/// [`ransac_fundamental_8point`] drawing its samples as `guidance` selects.
+///
+/// For the same seed, [`Guidance::default`] gives the same result as
+/// [`ransac_fundamental_8point`]'s.
+///
+/// # Arguments
+///
+/// * `x1` - Pixel coordinates in the first image (at least eight points).
+/// * `x2` - Corresponding pixel coordinates in the second image.
+/// * `params` - Sampling budget, pixel threshold, minimum support, seed and refit flag.
+/// * `guidance` - Sampling strategy and optional scores. With no scores,
+///   PROSAC assumes the matches are ordered best first.
+///
+/// # Returns
+///
+/// The same as [`ransac_fundamental_8point`].
+///
+/// # Errors
+///
+/// The errors of [`ransac_fundamental_8point`], and
+/// [`TwoViewError::Guidance`] for invalid guidance.
+pub fn ransac_fundamental_8point_guided(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_fundamental_8point_guided_with_rng(
+        x1,
+        x2,
+        params,
+        guidance,
+        &mut engine::run_rng(params.random_seed),
+    )
+}
+
+/// [`ransac_fundamental_8point_guided`] with a caller-supplied random generator.
+///
+/// `params.random_seed` is ignored. All draws use `rng`, so the same
+/// initial generator state reproduces the same run.
+///
+/// # Errors
+///
+/// The same as [`ransac_fundamental_8point_guided`].
+pub fn ransac_fundamental_8point_guided_with_rng<R: Rng>(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_fundamental_impl::<8, _>(x1, x2, params, guidance, rng)
 }
 
 fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
     x1: &[Vec2F64],
     x2: &[Vec2F64],
     params: &RansacParams,
+    guidance: &Guidance<'_>,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
     validate_params(params)?;
@@ -451,6 +665,7 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
             required: SAMPLE_SIZE,
         });
     }
+    let plan = SamplerPlan::new(guidance, x1.len(), SAMPLE_SIZE, None)?;
     let problem = FundamentalProblem::<SAMPLE_SIZE> {
         points: PointPairs::new(x1, x2),
         thresh_sq: params.threshold * params.threshold,
@@ -458,20 +673,18 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
         num_roots: 0,
     };
     // Confidence applies to minimal samples, rather than individual roots.
-    let termination = AdaptiveCap::new(
-        params.max_iterations,
-        x1.len(),
-        SAMPLE_SIZE,
-        params.confidence,
-    );
+    let termination = two_view_cap(params, x1.len(), SAMPLE_SIZE, &plan);
     if !params.refit {
-        return run_two_view(
-            problem,
-            SampsonScorer,
-            NoSchedule,
-            termination,
-            params.min_inliers,
-            rng,
+        return plan.run(
+            UniformDraw,
+            TwoViewRun {
+                problem,
+                scorer: SampsonScorer,
+                schedule: NoSchedule,
+                termination,
+                min_support: params.min_inliers,
+                rng,
+            },
         );
     }
     let policy = RefitSchedule::select(params, RefitSchedule::FUNDAMENTAL);
@@ -479,13 +692,16 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
         let (wide, tight) = EPIPOLAR_RADII;
         let polish = LeastSquaresPolish::two_pass(wide, tight, SHORT_FIT_CAP);
         let schedule = FinalPolish::new(NoSchedule, polish, params.min_inliers);
-        return run_two_view(
-            problem,
-            SampsonScorer,
-            schedule,
-            termination,
-            params.min_inliers,
-            rng,
+        return plan.run(
+            UniformDraw,
+            TwoViewRun {
+                problem,
+                scorer: SampsonScorer,
+                schedule,
+                termination,
+                min_support: params.min_inliers,
+                rng,
+            },
         );
     }
     let schedule = FinalPolish::new(
@@ -501,13 +717,16 @@ fn ransac_fundamental_impl<const SAMPLE_SIZE: usize, R: Rng>(
         RobustPolish::FUNDAMENTAL,
         params.min_inliers,
     );
-    run_two_view(
-        problem,
-        SampsonScorer,
-        schedule,
-        termination,
-        params.min_inliers,
-        rng,
+    plan.run(
+        UniformDraw,
+        TwoViewRun {
+            problem,
+            scorer: SampsonScorer,
+            schedule,
+            termination,
+            min_support: params.min_inliers,
+            rng,
+        },
     )
 }
 
@@ -795,13 +1014,76 @@ pub fn ransac_essential_5pt_with_rng<R: Rng>(
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_essential_5pt_guided_with_rng(x1, x2, k1, k2, params, &Guidance::default(), rng)
+}
+
+/// [`ransac_essential_5pt`] drawing its samples as `guidance` selects.
+///
+/// For the same seed, [`Guidance::default`] gives the same result as
+/// [`ransac_essential_5pt`]'s.
+///
+/// # Arguments
+///
+/// * `x1` - Pixel coordinates in the first image (at least five points).
+/// * `x2` - Corresponding pixel coordinates in the second image.
+/// * `k1` - Intrinsics of the first camera.
+/// * `k2` - Intrinsics of the second camera.
+/// * `params` - Sampling budget, pixel threshold, minimum support, seed and confidence.
+/// * `guidance` - Sampling strategy and optional scores. With no scores,
+///   PROSAC assumes the matches are ordered best first.
+///
+/// # Returns
+///
+/// The same as [`ransac_essential_5pt`].
+///
+/// # Errors
+///
+/// The errors of [`ransac_essential_5pt`], and [`TwoViewError::Guidance`]
+/// for invalid guidance.
+pub fn ransac_essential_5pt_guided(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    k1: &Mat3F64,
+    k2: &Mat3F64,
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_essential_5pt_guided_with_rng(
+        x1,
+        x2,
+        k1,
+        k2,
+        params,
+        guidance,
+        &mut engine::run_rng(params.random_seed),
+    )
+}
+
+/// [`ransac_essential_5pt_guided`] with a caller-supplied random generator.
+///
+/// `params.random_seed` is ignored. All draws use `rng`, so the same
+/// initial generator state reproduces the same run.
+///
+/// # Errors
+///
+/// The same as [`ransac_essential_5pt_guided`].
+pub fn ransac_essential_5pt_guided_with_rng<R: Rng>(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    k1: &Mat3F64,
+    k2: &Mat3F64,
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
     validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < 5 {
         return Err(TwoViewError::InvalidInput { required: 5 });
     }
+    let plan = SamplerPlan::new(guidance, x1.len(), 5, None)?;
     let problem = EssentialProblem::new_pixel(x1, x2, k1, k2, params.threshold)?;
-    let termination = AdaptiveCap::new(params.max_iterations, x1.len(), 5, params.confidence);
-    run_essential(problem, termination, params, rng)
+    let termination = two_view_cap(params, x1.len(), 5, &plan);
+    run_essential(problem, plan, termination, params, rng)
 }
 
 /// Estimate an **essential matrix** with RANSAC using the Nistér 5-point
@@ -883,30 +1165,91 @@ pub fn ransac_essential_5pt_normalized_with_rng<R: Rng>(
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_essential_5pt_normalized_guided_with_rng(x1, x2, params, &Guidance::default(), rng)
+}
+
+/// [`ransac_essential_5pt_normalized`] drawing its samples as `guidance`
+/// selects.
+///
+/// For the same seed, [`Guidance::default`] gives the same result as
+/// [`ransac_essential_5pt_normalized`]'s.
+///
+/// # Arguments
+///
+/// * `x1` - Calibrated normalized coordinates in the first camera (at least five).
+/// * `x2` - Corresponding calibrated normalized coordinates in the second camera.
+/// * `params` - Sampling budget, normalized Sampson threshold, minimum support,
+///   seed and confidence.
+/// * `guidance` - Sampling strategy and optional scores. With no scores,
+///   PROSAC assumes the matches are ordered best first.
+///
+/// # Returns
+///
+/// The same as [`ransac_essential_5pt_normalized`].
+///
+/// # Errors
+///
+/// The errors of [`ransac_essential_5pt_normalized`], and
+/// [`TwoViewError::Guidance`] for invalid guidance.
+pub fn ransac_essential_5pt_normalized_guided(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_essential_5pt_normalized_guided_with_rng(
+        x1,
+        x2,
+        params,
+        guidance,
+        &mut engine::run_rng(params.random_seed),
+    )
+}
+
+/// [`ransac_essential_5pt_normalized_guided`] with a caller-supplied random generator.
+///
+/// `params.random_seed` is ignored. All draws use `rng`, so the same
+/// initial generator state reproduces the same run.
+///
+/// # Errors
+///
+/// The same as [`ransac_essential_5pt_normalized_guided`].
+pub fn ransac_essential_5pt_normalized_guided_with_rng<R: Rng>(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
     validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < 5 {
         return Err(TwoViewError::InvalidInput { required: 5 });
     }
+    let plan = SamplerPlan::new(guidance, x1.len(), 5, None)?;
     let problem = EssentialProblem::new_normalized(x1, x2, params.threshold);
-    let termination = AdaptiveCap::new(params.max_iterations, x1.len(), 5, params.confidence);
-    run_essential(problem, termination, params, rng)
+    let termination = two_view_cap(params, x1.len(), 5, &plan);
+    run_essential(problem, plan, termination, params, rng)
 }
 
 /// Run a five-point essential preset with the requested refinement schedule.
 fn run_essential<Sp: EssentialSpace, R: Rng>(
     problem: EssentialProblem<'_, Sp>,
+    plan: SamplerPlan,
     termination: AdaptiveCap,
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
     if !params.refit {
-        return run_two_view(
-            problem,
-            EssentialSampsonScorer,
-            NoSchedule,
-            termination,
-            params.min_inliers,
-            rng,
+        return plan.run(
+            UniformDraw,
+            TwoViewRun {
+                problem,
+                scorer: EssentialSampsonScorer,
+                schedule: NoSchedule,
+                termination,
+                min_support: params.min_inliers,
+                rng,
+            },
         );
     }
     let policy = RefitSchedule::select(params, RefitSchedule::ESSENTIAL);
@@ -914,13 +1257,16 @@ fn run_essential<Sp: EssentialSpace, R: Rng>(
         let (wide, tight) = EPIPOLAR_RADII;
         let polish = LeastSquaresPolish::two_pass(wide, tight, SHORT_FIT_CAP);
         let schedule = FinalPolish::new(NoSchedule, polish, params.min_inliers);
-        return run_two_view(
-            problem,
-            EssentialSampsonScorer,
-            schedule,
-            termination,
-            params.min_inliers,
-            rng,
+        return plan.run(
+            UniformDraw,
+            TwoViewRun {
+                problem,
+                scorer: EssentialSampsonScorer,
+                schedule,
+                termination,
+                min_support: params.min_inliers,
+                rng,
+            },
         );
     }
     let mut optimizer = InnerRansac::ESSENTIAL;
@@ -939,13 +1285,16 @@ fn run_essential<Sp: EssentialSpace, R: Rng>(
         polish,
         params.min_inliers,
     );
-    run_two_view(
-        problem,
-        EssentialSampsonScorer,
-        schedule,
-        termination,
-        params.min_inliers,
-        rng,
+    plan.run(
+        UniformDraw,
+        TwoViewRun {
+            problem,
+            scorer: EssentialSampsonScorer,
+            schedule,
+            termination,
+            min_support: params.min_inliers,
+            rng,
+        },
     )
 }
 
@@ -1275,6 +1624,7 @@ pub fn ransac_homography(
         x2,
         params,
         None,
+        &Guidance::default(),
         &mut engine::run_rng(params.random_seed),
     )
 }
@@ -1307,7 +1657,88 @@ pub fn ransac_homography_with_rng<R: Rng>(
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    ransac_homography_impl(x1, x2, params, None, rng)
+    ransac_homography_impl(x1, x2, params, None, &Guidance::default(), rng)
+}
+
+/// [`ransac_homography`] drawing its samples as `guidance` selects.
+///
+/// For the same seed, [`Guidance::default`] gives the same result as
+/// [`ransac_homography`]'s.
+///
+/// # Arguments
+///
+/// * `x1` - Pixel coordinates in the first image (at least four points).
+/// * `x2` - Corresponding pixel coordinates in the second image.
+/// * `params` - Sampling budget, pixel threshold, minimum support, seed,
+///   confidence and refit flag.
+/// * `guidance` - Sampling strategy and optional scores. With no scores,
+///   PROSAC assumes the matches are ordered best first.
+///
+/// # Returns
+///
+/// The same as [`ransac_homography`].
+///
+/// # Errors
+///
+/// The errors of [`ransac_homography`], and [`TwoViewError::Guidance`] for
+/// invalid guidance.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::pose::{ransac_homography_guided, RansacParams};
+/// use kornia_3d::ransac::{Guidance, Sampling};
+/// use kornia_algebra::Vec2F64;
+///
+/// // Four reliable matches first, then an outlier.
+/// let source = [(0., 0.), (100., 0.), (0., 100.), (100., 100.), (50., 50.)]
+///     .map(|(x, y)| Vec2F64::new(x, y));
+/// let mut target = source.map(|p| p + Vec2F64::new(4., -7.));
+/// target[4] = Vec2F64::ZERO;
+/// let guidance = Guidance {
+///     sampling: Sampling::Prosac(Default::default()),
+///     scores: None,
+/// };
+/// let params = RansacParams {
+///     max_iterations: 1,
+///     min_inliers: 4,
+///     ..RansacParams::DEFAULT_HOMOGRAPHY
+/// };
+/// let fit = ransac_homography_guided(&source, &target, &params, &guidance)?;
+/// assert_eq!(fit.inliers, [true, true, true, true, false]);
+/// # Ok::<(), kornia_3d::pose::TwoViewError>(())
+/// ```
+pub fn ransac_homography_guided(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_homography_guided_with_rng(
+        x1,
+        x2,
+        params,
+        guidance,
+        &mut engine::run_rng(params.random_seed),
+    )
+}
+
+/// [`ransac_homography_guided`] with a caller-supplied random generator.
+///
+/// `params.random_seed` is ignored. All draws use `rng`, so the same
+/// initial generator state reproduces the same run.
+///
+/// # Errors
+///
+/// The same as [`ransac_homography_guided`].
+pub fn ransac_homography_guided_with_rng<R: Rng>(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+    rng: &mut R,
+) -> Result<RansacResult<Mat3F64>, TwoViewError> {
+    ransac_homography_impl(x1, x2, params, None, guidance, rng)
 }
 
 /// Homography RANSAC configured for the F-vs-H model-selection arm of
@@ -1329,7 +1760,14 @@ pub(super) fn ransac_homography_for_model_selection_with_rng<R: Rng>(
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
-    ransac_homography_impl(x1, x2, params, Some(HOMOGRAPHY_STAGNATION_LIMIT), rng)
+    ransac_homography_impl(
+        x1,
+        x2,
+        params,
+        Some(HOMOGRAPHY_STAGNATION_LIMIT),
+        &Guidance::default(),
+        rng,
+    )
 }
 
 fn ransac_homography_impl<R: Rng>(
@@ -1337,29 +1775,34 @@ fn ransac_homography_impl<R: Rng>(
     x2: &[Vec2F64],
     params: &RansacParams,
     stagnation: Option<usize>,
+    guidance: &Guidance<'_>,
     rng: &mut R,
 ) -> Result<RansacResult<Mat3F64>, TwoViewError> {
     validate_params(params)?;
     if x1.len() != x2.len() || x1.len() < 4 {
         return Err(TwoViewError::InvalidInput { required: 4 });
     }
+    let plan = SamplerPlan::new(guidance, x1.len(), 4, None)?;
     let problem = HomographyProblem {
         points: PointPairs::new(x1, x2),
         thresh_sq: params.threshold * params.threshold,
         candidate: None,
     };
-    let mut termination = AdaptiveCap::new(params.max_iterations, x1.len(), 4, params.confidence);
+    let mut termination = two_view_cap(params, x1.len(), 4, &plan);
     if let Some(limit) = stagnation {
         termination = termination.with_stagnation(limit);
     }
     if !params.refit {
-        return run_two_view(
-            problem,
-            TransferScorer,
-            NoSchedule,
-            termination,
-            params.min_inliers,
-            rng,
+        return plan.run(
+            UniformDraw,
+            TwoViewRun {
+                problem,
+                scorer: TransferScorer,
+                schedule: NoSchedule,
+                termination,
+                min_support: params.min_inliers,
+                rng,
+            },
         );
     }
     let policy = RefitSchedule::select(params, RefitSchedule::HOMOGRAPHY);
@@ -1367,13 +1810,16 @@ fn ransac_homography_impl<R: Rng>(
         let (wide, tight) = HOMOGRAPHY_RADII;
         let polish = LeastSquaresPolish::two_pass(wide, tight, SHORT_FIT_CAP);
         let schedule = FinalPolish::new(NoSchedule, polish, params.min_inliers);
-        return run_two_view(
-            problem,
-            TransferScorer,
-            schedule,
-            termination,
-            params.min_inliers,
-            rng,
+        return plan.run(
+            UniformDraw,
+            TwoViewRun {
+                problem,
+                scorer: TransferScorer,
+                schedule,
+                termination,
+                min_support: params.min_inliers,
+                rng,
+            },
         );
     }
     let mut optimizer = AnnealedLsq::HOMOGRAPHY;
@@ -1389,13 +1835,16 @@ fn ransac_homography_impl<R: Rng>(
         LeastSquaresPolish::HOMOGRAPHY,
         params.min_inliers,
     );
-    run_two_view(
-        problem,
-        TransferScorer,
-        schedule,
-        termination,
-        params.min_inliers,
-        rng,
+    plan.run(
+        UniformDraw,
+        TwoViewRun {
+            problem,
+            scorer: TransferScorer,
+            schedule,
+            termination,
+            min_support: params.min_inliers,
+            rng,
+        },
     )
 }
 

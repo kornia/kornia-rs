@@ -17,7 +17,8 @@ pub enum TerminationReason {
     /// An accepted model during sampling matched every observation (100% inlier support).
     FullSupport,
     /// The adaptive without-replacement confidence bound, tightened by accepted
-    /// models during sampling, was met before `max_iterations`.
+    /// models during sampling, was met before `max_iterations`. For pure
+    /// PROSAC the bound is heuristic (see [sampling](crate::ransac::sampling)).
     ConfidenceReached,
     /// Stopped after the configured number of consecutive draws without a new best.
     Stagnation,
@@ -28,6 +29,11 @@ pub enum TerminationReason {
 /// Recompute the adaptive iteration cap for distinct sampling without
 /// replacement. Returns the minimum of `current` and the analytic estimate.
 /// Never increases the cap and never returns zero.
+///
+/// `uniform_share` scales the per-draw probability of an all-inlier sample:
+/// 1.0 for uniform sampling, λ when only a fraction λ of the draws is
+/// uniform and the rest is guided (the bound then holds for the uniform
+/// share alone). Full support still returns 1: every sample is all-inlier.
 #[inline]
 pub(crate) fn adaptive_max_iters(
     inlier_count: usize,
@@ -35,6 +41,7 @@ pub(crate) fn adaptive_max_iters(
     sample_size: usize,
     confidence: f64,
     current: usize,
+    uniform_share: f64,
 ) -> usize {
     if inlier_count < sample_size || sample_size > population || !is_valid_confidence(confidence) {
         return current;
@@ -49,7 +56,7 @@ pub(crate) fn adaptive_max_iters(
     if !log_all_inlier.is_finite() || log_all_inlier >= 0.0 {
         return current;
     }
-    let log_fail_per_draw = (-log_all_inlier.exp()).ln_1p();
+    let log_fail_per_draw = (-(uniform_share * log_all_inlier.exp())).ln_1p();
     if !log_fail_per_draw.is_finite() || log_fail_per_draw >= 0.0 {
         return current;
     }
@@ -71,6 +78,9 @@ pub(crate) fn adaptive_max_iters(
 /// after `limit` consecutive draws without a new best. With a minimum
 /// support ([`Self::with_min_support`]), a new best below it does not tighten
 /// the cap: stopping on a model the caller would reject only fails the run.
+///
+/// With a uniform fraction λ ([`Self::with_uniform_fraction`]) the bound
+/// counts only the uniform share of a guided sampler's draws.
 #[derive(Debug, Clone)]
 pub(crate) struct AdaptiveCap {
     max_draws: usize,
@@ -83,6 +93,9 @@ pub(crate) struct AdaptiveCap {
     last_improvement: usize,
     full_support: bool,
     confidence_tightened: bool,
+    /// Multiplier of the all-inlier probability per draw (see
+    /// [`adaptive_max_iters`]).
+    uniform_share: f64,
 }
 
 impl AdaptiveCap {
@@ -104,7 +117,24 @@ impl AdaptiveCap {
             last_improvement: 0,
             full_support: false,
             confidence_tightened: false,
+            uniform_share: 1.0,
         }
+    }
+
+    /// Count only the uniform share `lambda` of the draws in the bound, for a
+    /// guided sampler that draws uniformly with probability `lambda`. A
+    /// non-positive `lambda` keeps the plain bound.
+    pub(crate) fn with_uniform_fraction(mut self, lambda: f64) -> Self {
+        if lambda > 0.0 {
+            self.uniform_share = lambda;
+        }
+        self
+    }
+
+    /// Whether the budget or the population leaves nothing to sample.
+    #[inline]
+    fn insufficient(&self) -> bool {
+        self.max_draws == 0 || self.population < self.sample_size
     }
 
     /// Also stop after `limit` consecutive draws without a new best.
@@ -154,6 +184,7 @@ impl AdaptiveCap {
             self.sample_size,
             self.confidence,
             self.cap,
+            self.uniform_share,
         );
         if tightened < self.cap {
             self.cap = tightened;
@@ -192,6 +223,7 @@ impl Termination for AdaptiveCap {
             self.sample_size,
             self.confidence,
             self.cap,
+            self.uniform_share,
         );
         if tightened < self.cap {
             self.cap = tightened;
@@ -201,7 +233,7 @@ impl Termination for AdaptiveCap {
 
     #[inline]
     fn reason(&self, draws: usize) -> TerminationReason {
-        if self.max_draws == 0 || self.population < self.sample_size {
+        if self.insufficient() {
             return TerminationReason::InsufficientSamples;
         }
         if self.full_support {
@@ -230,25 +262,25 @@ mod tests {
         // q = C(8, 8) / C(10, 8) = 1/45, so 0.999999 confidence needs
         // ceil(log(1-p) / log(1-q)) = 615 draws. The w^k approximation
         // incorrectly gives only 76 draws here.
-        let eight = adaptive_max_iters(8, 10, 8, 0.999_999, 10_000);
+        let eight = adaptive_max_iters(8, 10, 8, 0.999_999, 10_000, 1.0);
         assert_eq!(eight, 615);
 
         // Smaller minimal samples have a higher all-inlier probability for
         // the same inlier population, hence require no more draws.
-        let seven = adaptive_max_iters(8, 10, 7, 0.999_999, 10_000);
+        let seven = adaptive_max_iters(8, 10, 7, 0.999_999, 10_000, 1.0);
         assert!(seven < eight, "seven-point cap {seven} must beat {eight}");
     }
 
     #[test]
     fn test_adaptive_cap_preserves_edge_cases_and_existing_cap() {
-        assert_eq!(adaptive_max_iters(7, 10, 8, 0.999, 500), 500);
-        assert_eq!(adaptive_max_iters(10, 10, 8, 0.999, 500), 1);
-        assert_eq!(adaptive_max_iters(8, 10, 8, 1.0, 500), 500);
-        assert_eq!(adaptive_max_iters(8, 10, 8, 0.999_999, 100), 100);
+        assert_eq!(adaptive_max_iters(7, 10, 8, 0.999, 500, 1.0), 500);
+        assert_eq!(adaptive_max_iters(10, 10, 8, 0.999, 500, 1.0), 1);
+        assert_eq!(adaptive_max_iters(8, 10, 8, 1.0, 500, 1.0), 500);
+        assert_eq!(adaptive_max_iters(8, 10, 8, 0.999_999, 100, 1.0), 100);
         // NaN disables adaptive stopping, as `RansacConfig::confidence`
         // documents, including at full support.
-        assert_eq!(adaptive_max_iters(8, 10, 8, f64::NAN, 500), 500);
-        assert_eq!(adaptive_max_iters(10, 10, 8, f64::NAN, 500), 500);
+        assert_eq!(adaptive_max_iters(8, 10, 8, f64::NAN, 500, 1.0), 500);
+        assert_eq!(adaptive_max_iters(10, 10, 8, f64::NAN, 500, 1.0), 500);
     }
 
     #[test]
@@ -327,5 +359,26 @@ mod tests {
         cap_full.on_new_best_filtered(10, 6, 10, 2);
         assert!(cap_full.done(2));
         assert_eq!(cap_full.reason(2), TerminationReason::FullSupport);
+    }
+
+    #[test]
+    fn uniform_share_scales_the_all_inlier_probability() {
+        assert_eq!(
+            adaptive_max_iters(60, 100, 7, 0.999_999, usize::MAX, 1.0),
+            566
+        );
+        assert_eq!(
+            adaptive_max_iters(60, 100, 7, 0.999_999, usize::MAX, 0.25),
+            2284
+        );
+        let mut cap = AdaptiveCap::new(10_000, 100, 7, 0.999_999).with_uniform_fraction(0.25);
+        cap.on_new_best(60, 1);
+        assert!(!cap.done(2283) && cap.done(2284));
+        let mut zero = AdaptiveCap::new(10_000, 100, 7, 0.999_999).with_uniform_fraction(0.0);
+        zero.on_new_best(60, 1);
+        assert!(!zero.done(565) && zero.done(566));
+        // Full support stops at once whatever the share: every sample is
+        // all-inlier.
+        assert_eq!(adaptive_max_iters(10, 10, 8, 0.999, 500, 0.25), 1);
     }
 }

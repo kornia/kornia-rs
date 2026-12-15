@@ -4,21 +4,59 @@
 //! Every entry point delegates to the canonical Rust two-view solvers in
 //! [`kornia_3d::pose`] with shared defaults from [`kornia_3d::pose::RansacParams`].
 
-use numpy::{PyArray1, PyArray2};
+use numpy::{PyArray2, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use kornia_3d::pose::{
     fundamental_8point as fundamental_8point_fn, homography_dlt as homography_dlt_fn,
-    ransac_essential_5pt as ransac_essential_5pt_fn,
-    ransac_essential_5pt_normalized as ransac_essential_5pt_normalized_fn,
-    ransac_fundamental as ransac_fundamental_fn, ransac_fundamental_8point,
-    ransac_homography as ransac_homography_fn, RansacParams,
+    ransac_essential_5pt_guided, ransac_essential_5pt_normalized_guided,
+    ransac_fundamental_8point_guided, ransac_fundamental_guided, ransac_homography_guided,
+    RansacParams, RansacResult, TwoViewError,
 };
+use kornia_algebra::Mat3F64;
 
 use crate::pyutils::{
     mask_to_py, mat3_to_py, require_valid_confidence, unpack_mat3, unpack_point_pair, value_err,
 };
+use crate::sampling::{
+    owned_guidance, reject_for_direct_method, PyRansacStats, PySampling, RansacFailureError,
+};
+
+/// A two-view error as a Python exception on the guided path: a fit that
+/// ran and recovered no model is a `RansacFailureError`.
+fn two_view_err(err: TwoViewError, typed_failure: bool) -> PyErr {
+    match err {
+        TwoViewError::RansacFailure if typed_failure => {
+            RansacFailureError::new_err(err.to_string())
+        }
+        other => value_err(other),
+    }
+}
+
+/// `(model, inlier_mask)`, plus a `RansacStats` when `stats` is given.
+fn pack_two_view(
+    py: Python<'_>,
+    model: &Mat3F64,
+    inliers: &[bool],
+    stats: Option<PyRansacStats>,
+) -> PyResult<Py<PyAny>> {
+    let model = mat3_to_py(py, model);
+    let mask = mask_to_py(py, inliers);
+    Ok(match stats {
+        None => (model, mask).into_pyobject(py)?.into_any().unbind(),
+        Some(stats) => (model, mask, Py::new(py, stats)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+    })
+}
+
+/// A guided run's model, mask and statistics.
+fn guided_parts(res: RansacResult<Mat3F64>) -> (Mat3F64, Vec<bool>, Option<PyRansacStats>) {
+    let stats = PyRansacStats::new(res.num_iterations, res.termination_reason);
+    (res.model, res.inliers, Some(stats))
+}
 
 const METHOD_RANSAC: i32 = 8;
 
@@ -49,7 +87,9 @@ const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
 ///     seed: RNG seed for deterministic RANSAC runs (default `0`). Pass `None`
 ///         to draw a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier minimal sample, finite
-///         and strictly in `(0, 1)` (RANSAC only; default 0.9999).
+///         and strictly in `(0, 1)` for uniform sampling. With PROSAC and its
+///         default `uniform_fraction=0`, confidence-based stopping is a
+///         heuristic (RANSAC only; default 0.9999).
 ///     auto_refit: With refit enabled, select refinement by max_iterations
 ///         (default False). H uses two capped DLT fits through 100 draws, then one final
 ///         annealed pass through 1000. Larger budgets keep full refinement. Latency can
@@ -61,19 +101,30 @@ const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
 ///         on the matches within half the threshold and return that homography
 ///         unless it keeps fewer than `min_inliers` (RANSAC only; default
 ///         `True`).
+///     sampling: `Sampling` that draws the minimal samples (default `None`:
+///         uniform). PROSAC uses best-first input rows without `scores`.
+///     scores: `(N,)` float64 per-correspondence match quality.
+///         Requires `sampling=Sampling.prosac()` (default `scores=None`).
+///     higher_is_better: orientation of `scores`, required with them: `False`
+///         for an SNN ratio, `True` for a matcher confidence.
+///     return_stats: also return a `RansacStats` (default
+///         `False`).
 ///
 /// Returns:
+///     With `return_stats=True`, the tuple below plus a `RansacStats`.
 ///     `(H, inlier_mask)` where:
 ///     * `H` — `(3, 3)` float64 row-major homography mapping `pts1 → pts2`.
 ///     * `inlier_mask` — `(N,)` uint8; for `method=0` it is all-ones; for
 ///       RANSAC it is 1 on inliers and 0 on outliers.
 ///
 /// Raises:
+///     RansacFailureError: (a `ValueError`) when `sampling`, `scores` or
+///         `return_stats` is passed and RANSAC recovers no model.
 ///     ValueError: on singular/insufficient input, invalid `confidence` or
 ///         `ransac_threshold`, unknown `method`, or RANSAC failure.
 #[pyfunction(name = "find_homography")]
 #[pyo3(
-    text_signature = "(pts1, pts2, method=0, ransac_threshold=None, max_iterations=2000, min_inliers=4, seed=0, *, confidence=0.9999, refit=True, auto_refit=False)"
+    text_signature = "(pts1, pts2, method=0, ransac_threshold=None, max_iterations=2000, min_inliers=4, seed=0, *, confidence=0.9999, refit=True, auto_refit=False, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -87,6 +138,10 @@ const HOMOGRAPHY_THRESHOLD_WITHOUT_REFIT: f64 = 4.0;
     confidence=RansacParams::DEFAULT_HOMOGRAPHY.confidence,
     refit=RansacParams::DEFAULT_HOMOGRAPHY.refit,
     auto_refit=RansacParams::DEFAULT_HOMOGRAPHY.auto_refit,
+    sampling=None,
+    scores=None,
+    higher_is_better=None,
+    return_stats=false,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_homography_py(
@@ -101,16 +156,22 @@ pub fn find_homography_py(
     confidence: f64,
     refit: bool,
     auto_refit: bool,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray1<u8>>)> {
+    sampling: Option<PyRef<'_, PySampling>>,
+    scores: Option<PyReadonlyArray1<'_, f64>>,
+    higher_is_better: Option<bool>,
+    return_stats: bool,
+) -> PyResult<Py<PyAny>> {
     let (x1, x2) = unpack_point_pair(&pts1, &pts2)?;
     let n = x1.len();
+    let guided = owned_guidance(x1.len(), sampling.as_deref(), scores, higher_is_better)?;
 
-    let (h, inliers) = match method {
+    let (h, inliers, stats) = match method {
         0 => {
+            reject_for_direct_method("find_homography", guided.is_some(), return_stats)?;
             let h = py
                 .detach(|| homography_dlt_fn(&x1, &x2))
                 .map_err(value_err)?;
-            (h, vec![true; n])
+            (h, vec![true; n], None)
         }
         METHOD_RANSAC => {
             require_valid_confidence(confidence)?;
@@ -128,10 +189,12 @@ pub fn find_homography_py(
                 refit,
                 auto_refit,
             };
+            let typed_failure = guided.is_some() || return_stats;
+            let guided = guided.unwrap_or_default();
             let res = py
-                .detach(|| ransac_homography_fn(&x1, &x2, &params))
-                .map_err(value_err)?;
-            (res.model, res.inliers)
+                .detach(|| ransac_homography_guided(&x1, &x2, &params, &guided.as_guidance()))
+                .map_err(|e| two_view_err(e, typed_failure))?;
+            guided_parts(res)
         }
         _ => {
             return Err(PyValueError::new_err(format!(
@@ -140,9 +203,7 @@ pub fn find_homography_py(
         }
     };
 
-    let h_arr = mat3_to_py(py, &h);
-    let mask_arr = mask_to_py(py, &inliers);
-    Ok((h_arr.unbind(), mask_arr.unbind()))
+    pack_two_view(py, &h, &inliers, stats.filter(|_| return_stats))
 }
 
 /// Estimate a fundamental matrix between two point sets — `cv2.findFundamentalMat`-style.
@@ -169,7 +230,9 @@ pub fn find_homography_py(
 ///         epipolar constraint are skipped) or `"8point"` for RANSAC;
 ///         `method=0` uses 8-point DLT.
 ///     confidence: target probability of an all-inlier minimal sample, finite
-///         and strictly in `(0, 1)` (RANSAC only; default 0.999999, Rust
+///         and strictly in `(0, 1)` for uniform sampling. With PROSAC and its
+///         default `uniform_fraction=0`, confidence-based stopping is a
+///         heuristic (RANSAC only; default 0.999999, Rust
 ///         `RansacParams::DEFAULT`).
 ///     auto_refit: With refit enabled, select refinement by max_iterations
 ///         (default False). F uses two capped eight-point fits through 50 draws,
@@ -183,8 +246,17 @@ pub fn find_homography_py(
 ///         error of the matches within 4× the threshold (returned unless it
 ///         keeps fewer than `min_inliers`) (RANSAC only; ignored for
 ///         `method=0`). Default `True`.
+///     sampling: `Sampling` that draws the minimal samples (default `None`:
+///         uniform). PROSAC uses best-first input rows without `scores`.
+///     scores: `(N,)` float64 per-correspondence match quality.
+///         Requires `sampling=Sampling.prosac()` (default `scores=None`).
+///     higher_is_better: orientation of `scores`, required with them: `False`
+///         for an SNN ratio, `True` for a matcher confidence.
+///     return_stats: also return a `RansacStats` (default
+///         `False`).
 ///
 /// Returns:
+///     With `return_stats=True`, the tuple below plus a `RansacStats`.
 ///     `(F, inlier_mask)` where:
 ///     * `F` — `(3, 3)` float64 row-major fundamental matrix satisfying
 ///       `x2ᵀ · F · x1 = 0` for corresponding points.
@@ -192,6 +264,8 @@ pub fn find_homography_py(
 ///       RANSAC it is 1 on inliers and 0 on outliers.
 ///
 /// Raises:
+///     RansacFailureError: (a `ValueError`) when `sampling`, `scores` or
+///         `return_stats` is passed and RANSAC recovers no model.
 ///     ValueError: on singular/insufficient input, unknown `solver` or `method`,
 ///         invalid `confidence` or `ransac_threshold`, or RANSAC failure.
 ///
@@ -201,7 +275,7 @@ pub fn find_homography_py(
 ///     ```
 #[pyfunction(name = "find_fundamental")]
 #[pyo3(
-    text_signature = "(pts1, pts2, method=8, ransac_threshold=0.5, max_iterations=1000, min_inliers=8, seed=0, *, solver='7point', confidence=0.999999, refit=True, auto_refit=False)"
+    text_signature = "(pts1, pts2, method=8, ransac_threshold=0.5, max_iterations=1000, min_inliers=8, seed=0, *, solver='7point', confidence=0.999999, refit=True, auto_refit=False, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -216,6 +290,10 @@ pub fn find_homography_py(
     confidence=RansacParams::DEFAULT.confidence,
     refit=RansacParams::DEFAULT.refit,
     auto_refit=RansacParams::DEFAULT.auto_refit,
+    sampling=None,
+    scores=None,
+    higher_is_better=None,
+    return_stats=false,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_fundamental_py(
@@ -231,23 +309,29 @@ pub fn find_fundamental_py(
     confidence: f64,
     refit: bool,
     auto_refit: bool,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray1<u8>>)> {
-    let ransac_solver = match solver {
-        "7point" => ransac_fundamental_fn,
-        "8point" => ransac_fundamental_8point,
+    sampling: Option<PyRef<'_, PySampling>>,
+    scores: Option<PyReadonlyArray1<'_, f64>>,
+    higher_is_better: Option<bool>,
+    return_stats: bool,
+) -> PyResult<Py<PyAny>> {
+    let eight_point = match solver {
+        "7point" => false,
+        "8point" => true,
         _ => {
             return Err(PyValueError::new_err("solver must be '7point' or '8point'"));
         }
     };
     let (x1, x2) = unpack_point_pair(&pts1, &pts2)?;
     let n = x1.len();
+    let guided = owned_guidance(x1.len(), sampling.as_deref(), scores, higher_is_better)?;
 
-    let (f, inliers) = match method {
+    let (f, inliers, stats) = match method {
         0 => {
+            reject_for_direct_method("find_fundamental", guided.is_some(), return_stats)?;
             let f = py
                 .detach(|| fundamental_8point_fn(&x1, &x2))
                 .map_err(value_err)?;
-            (f, vec![true; n])
+            (f, vec![true; n], None)
         }
         METHOD_RANSAC => {
             require_valid_confidence(confidence)?;
@@ -260,10 +344,19 @@ pub fn find_fundamental_py(
                 refit,
                 auto_refit,
             };
+            let typed_failure = guided.is_some() || return_stats;
+            let guided = guided.unwrap_or_default();
             let res = py
-                .detach(|| ransac_solver(&x1, &x2, &params))
-                .map_err(value_err)?;
-            (res.model, res.inliers)
+                .detach(|| {
+                    let guidance = guided.as_guidance();
+                    if eight_point {
+                        ransac_fundamental_8point_guided(&x1, &x2, &params, &guidance)
+                    } else {
+                        ransac_fundamental_guided(&x1, &x2, &params, &guidance)
+                    }
+                })
+                .map_err(|e| two_view_err(e, typed_failure))?;
+            guided_parts(res)
         }
         _ => {
             return Err(PyValueError::new_err(format!(
@@ -272,9 +365,7 @@ pub fn find_fundamental_py(
         }
     };
 
-    let f_arr = mat3_to_py(py, &f);
-    let mask_arr = mask_to_py(py, &inliers);
-    Ok((f_arr.unbind(), mask_arr.unbind()))
+    pack_two_view(py, &f, &inliers, stats.filter(|_| return_stats))
 }
 
 /// Estimate an essential matrix from pixel correspondences via Nistér 5-point RANSAC.
@@ -299,8 +390,9 @@ pub fn find_fundamental_py(
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier 5-point sample, finite
-///         and strictly in `(0, 1)` (default 0.999999, Rust
-///         `RansacParams::DEFAULT`).
+///         and strictly in `(0, 1)` for uniform sampling. With PROSAC and its
+///         default `uniform_fraction=0`, confidence-based stopping is a
+///         heuristic (default 0.999999, Rust `RansacParams::DEFAULT`).
 ///     auto_refit: With refit enabled, select refinement by max_iterations
 ///         (default False). E uses two capped fits through 5 draws, then one inner
 ///         repetition and capped polish through 20. Larger budgets keep full refinement.
@@ -313,17 +405,28 @@ pub fn find_fundamental_py(
 ///         polish the winner by two Cauchy Levenberg–Marquardt iterations on its
 ///         inliers and return it unless it keeps fewer than `min_inliers`.
 ///         Default `True`.
+///     sampling: `Sampling` that draws the minimal samples (default `None`:
+///         uniform). PROSAC uses best-first input rows without `scores`.
+///     scores: `(N,)` float64 per-correspondence match quality.
+///         Requires `sampling=Sampling.prosac()` (default `scores=None`).
+///     higher_is_better: orientation of `scores`, required with them: `False`
+///         for an SNN ratio, `True` for a matcher confidence.
+///     return_stats: also return a `RansacStats` (default
+///         `False`).
 ///
 /// Returns:
+///     With `return_stats=True`, the tuple below plus a `RansacStats`.
 ///     `(E, inlier_mask)` where `E` is `(3, 3)` float64 and `inlier_mask` is
 ///     `(N,)` uint8 (`1` = inlier, `0` = outlier).
 ///
 /// Raises:
+///     RansacFailureError: (a `ValueError`) when `sampling`, `scores` or
+///         `return_stats` is passed and RANSAC recovers no model.
 ///     ValueError: on shape/contiguity/alignment mismatches, invalid `confidence`
 ///         or `ransac_threshold`, insufficient points, or RANSAC failure.
 #[pyfunction(name = "find_essential")]
 #[pyo3(
-    text_signature = "(pts1, pts2, k1, k2=None, *, ransac_threshold=0.75, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True, auto_refit=False)"
+    text_signature = "(pts1, pts2, k1, k2=None, *, ransac_threshold=0.75, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True, auto_refit=False, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -338,6 +441,10 @@ pub fn find_fundamental_py(
     confidence=RansacParams::DEFAULT_ESSENTIAL.confidence,
     refit=RansacParams::DEFAULT_ESSENTIAL.refit,
     auto_refit=RansacParams::DEFAULT_ESSENTIAL.auto_refit,
+    sampling=None,
+    scores=None,
+    higher_is_better=None,
+    return_stats=false,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_essential_py(
@@ -353,7 +460,11 @@ pub fn find_essential_py(
     confidence: f64,
     refit: bool,
     auto_refit: bool,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray1<u8>>)> {
+    sampling: Option<PyRef<'_, PySampling>>,
+    scores: Option<PyReadonlyArray1<'_, f64>>,
+    higher_is_better: Option<bool>,
+    return_stats: bool,
+) -> PyResult<Py<PyAny>> {
     let (x1, x2) = unpack_point_pair(&pts1, &pts2)?;
     let k1_mat = unpack_mat3(&k1)?;
     let k2_mat = match k2 {
@@ -370,13 +481,16 @@ pub fn find_essential_py(
         refit,
         auto_refit,
     };
+    let guided = owned_guidance(x1.len(), sampling.as_deref(), scores, higher_is_better)?;
+    let typed_failure = guided.is_some() || return_stats;
+    let guided = guided.unwrap_or_default();
     let res = py
-        .detach(|| ransac_essential_5pt_fn(&x1, &x2, &k1_mat, &k2_mat, &params))
-        .map_err(value_err)?;
-
-    let e_arr = mat3_to_py(py, &res.model);
-    let mask_arr = mask_to_py(py, &res.inliers);
-    Ok((e_arr.unbind(), mask_arr.unbind()))
+        .detach(|| {
+            ransac_essential_5pt_guided(&x1, &x2, &k1_mat, &k2_mat, &params, &guided.as_guidance())
+        })
+        .map_err(|e| two_view_err(e, typed_failure))?;
+    let (e, inliers, stats) = guided_parts(res);
+    pack_two_view(py, &e, &inliers, stats.filter(|_| return_stats))
 }
 
 /// Estimate an essential matrix from pre-normalized correspondences via Nistér 5-point RANSAC.
@@ -398,23 +512,36 @@ pub fn find_essential_py(
 ///     seed: RNG seed for deterministic runs (default `0`). Pass `None` to draw
 ///         a random seed from the OS RNG.
 ///     confidence: target probability of an all-inlier 5-point sample, finite
-///         and strictly in `(0, 1)` (default 0.999999, Rust
+///         and strictly in `(0, 1)` for uniform sampling. With PROSAC and its
+///         default `uniform_fraction=0`, confidence-based stopping is a
+///         heuristic (default 0.999999, Rust
 ///         `RansacParams::DEFAULT_NORMALIZED`).
 ///     auto_refit: With refit enabled, select refinement by max_iterations
 ///         (default False). Uses the same draw cutoffs as find_essential. Larger budgets
 ///         keep full refinement. Latency can jump at cutoffs.
 ///     refit: LO-RANSAC, as in `find_essential` (default `True`).
+///     sampling: `Sampling` that draws the minimal samples (default `None`:
+///         uniform). PROSAC uses best-first input rows without `scores`.
+///     scores: `(N,)` float64 per-correspondence match quality.
+///         Requires `sampling=Sampling.prosac()` (default `scores=None`).
+///     higher_is_better: orientation of `scores`, required with them: `False`
+///         for an SNN ratio, `True` for a matcher confidence.
+///     return_stats: also return a `RansacStats` (default
+///         `False`).
 ///
 /// Returns:
+///     With `return_stats=True`, the tuple below plus a `RansacStats`.
 ///     `(E, inlier_mask)` where `E` is `(3, 3)` float64 and `inlier_mask` is
 ///     `(N,)` uint8 (`1` = inlier, `0` = outlier).
 ///
 /// Raises:
+///     RansacFailureError: (a `ValueError`) when `sampling`, `scores` or
+///         `return_stats` is passed and RANSAC recovers no model.
 ///     ValueError: on shape/contiguity/alignment mismatches, invalid `confidence`
 ///         or `ransac_threshold`, insufficient points, or RANSAC failure.
 #[pyfunction(name = "find_essential_normalized")]
 #[pyo3(
-    text_signature = "(pts1, pts2, *, ransac_threshold=0.00075, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True, auto_refit=False)"
+    text_signature = "(pts1, pts2, *, ransac_threshold=0.00075, max_iterations=1000, min_inliers=5, seed=0, confidence=0.999999, refit=True, auto_refit=False, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
 )]
 #[pyo3(signature = (
     pts1,
@@ -427,6 +554,10 @@ pub fn find_essential_py(
     confidence=RansacParams::DEFAULT_NORMALIZED.confidence,
     refit=RansacParams::DEFAULT_NORMALIZED.refit,
     auto_refit=RansacParams::DEFAULT_NORMALIZED.auto_refit,
+    sampling=None,
+    scores=None,
+    higher_is_better=None,
+    return_stats=false,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn find_essential_normalized_py(
@@ -440,7 +571,11 @@ pub fn find_essential_normalized_py(
     confidence: f64,
     refit: bool,
     auto_refit: bool,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray1<u8>>)> {
+    sampling: Option<PyRef<'_, PySampling>>,
+    scores: Option<PyReadonlyArray1<'_, f64>>,
+    higher_is_better: Option<bool>,
+    return_stats: bool,
+) -> PyResult<Py<PyAny>> {
     let (x1, x2) = unpack_point_pair(&pts1, &pts2)?;
     require_valid_confidence(confidence)?;
     let params = RansacParams {
@@ -452,11 +587,12 @@ pub fn find_essential_normalized_py(
         refit,
         auto_refit,
     };
+    let guided = owned_guidance(x1.len(), sampling.as_deref(), scores, higher_is_better)?;
+    let typed_failure = guided.is_some() || return_stats;
+    let guided = guided.unwrap_or_default();
     let res = py
-        .detach(|| ransac_essential_5pt_normalized_fn(&x1, &x2, &params))
-        .map_err(value_err)?;
-
-    let e_arr = mat3_to_py(py, &res.model);
-    let mask_arr = mask_to_py(py, &res.inliers);
-    Ok((e_arr.unbind(), mask_arr.unbind()))
+        .detach(|| ransac_essential_5pt_normalized_guided(&x1, &x2, &params, &guided.as_guidance()))
+        .map_err(|e| two_view_err(e, typed_failure))?;
+    let (e, inliers, stats) = guided_parts(res);
+    pack_two_view(py, &e, &inliers, stats.filter(|_| return_stats))
 }

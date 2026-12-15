@@ -1,8 +1,10 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::pose::{
     decompose_essential, enforce_essential_constraints, essential_from_fundamental,
-    fundamental_8point, ransac_fundamental, ransac_homography, sampson_distance, RansacParams,
+    fundamental_8point, ransac_fundamental, ransac_fundamental_guided, ransac_homography,
+    sampson_distance, RansacParams,
 };
+use kornia_3d::ransac::{Guidance, Sampling, Scores};
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
 mod common;
@@ -234,6 +236,49 @@ fn bench_ransac_homography_refit(c: &mut Criterion) {
     group.finish();
 }
 
+/// Include ranking and sampler setup in a short fit. Each score band
+/// overlaps the other to give an imperfect ranking.
+fn bench_guided_sampling(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ransac_guided");
+    let TwoViewScene {
+        x1,
+        x2,
+        num_inliers,
+        ..
+    } = two_view_scene(500, INLIER_RATIO, NOISE_PX);
+    let quality: Vec<_> = (0..x1.len())
+        .map(|i| ((i * 137) % 500) as f64 + if i < num_inliers { 100.0 } else { 0.0 })
+        .collect();
+    let params = RansacParams {
+        max_iterations: 100,
+        threshold: 1.0,
+        random_seed: Some(42),
+        ..RansacParams::DEFAULT
+    };
+    let mut order: Vec<_> = (0..quality.len()).collect();
+    order.sort_by(|&i, &j| quality[j].total_cmp(&quality[i]));
+    let sorted_x1: Vec<_> = order.iter().map(|&i| x1[i]).collect();
+    let sorted_x2: Vec<_> = order.iter().map(|&i| x2[i]).collect();
+    let prosac = Sampling::Prosac(Default::default());
+    for (name, a, b, sampling, scores) in [
+        ("uniform", &x1, &x2, Sampling::Uniform, None),
+        (
+            "prosac_scored",
+            &x1,
+            &x2,
+            prosac,
+            Some(Scores::HigherIsBetter(&quality)),
+        ),
+        ("prosac_presorted", &sorted_x1, &sorted_x2, prosac, None),
+    ] {
+        let guidance = Guidance { sampling, scores };
+        let fit = || ransac_fundamental_guided(a, b, &params, &guidance);
+        assert!(fit().unwrap().inlier_count * 100 >= RANSAC_MIN_PERCENT * num_inliers);
+        group.bench_function(name, |bencher| bencher.iter(fit));
+    }
+    group.finish();
+}
+
 /// Exercise both short fits and final-only LO on identical correspondences.
 fn bench_auto_refit(c: &mut Criterion) {
     let mut group = c.benchmark_group("ransac_fundamental_budget");
@@ -264,6 +309,7 @@ criterion_group!(
     bench_essential_pipeline,
     bench_ransac_fundamental,
     bench_auto_refit,
+    bench_guided_sampling,
     bench_ransac_homography,
     bench_ransac_homography_refit,
 );
