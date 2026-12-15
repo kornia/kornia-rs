@@ -1,5 +1,11 @@
 //! Estimate camera pose from synthetic 2D-3D correspondences with EPnP and AP3P+RANSAC.
 //!
+//! Uses `p_camera = R * p_world + t` with camera axes x right, y down, and z forward.
+//! World points and translation `t` share consistent linear units (metres here), while
+//! intrinsics (`FX`, `FY`, `CX`, `CY`), image observations, RANSAC `threshold`, and
+//! `RMSE_TOL` are in pixels. `POSE_TOL` bounds the maximum entrywise error on `R`
+//! (dimensionless) and `t` (metres), not an angular error.
+//!
 //! Run with:
 //!
 //! ```sh

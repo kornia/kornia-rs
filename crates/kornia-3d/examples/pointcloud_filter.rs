@@ -1,5 +1,8 @@
 //! Build a synthetic point cloud, downsample it on a voxel grid, and remove sparse voxels.
 //!
+//! Point coordinates and `VOXEL_SIZE_M` are in metres in a local right-handed Cartesian
+//! frame (axis orientation is arbitrary for this example).
+//!
 //! Run with:
 //!
 //! ```sh

@@ -1,5 +1,9 @@
 //! Project and unproject synthetic 3D points with the pinhole and fisheye camera models.
 //!
+//! Camera-frame points use x right, y down, and z forward in consistent linear units
+//! (matching `MIN_DEPTH`); intrinsics (`fx`, `fy`, `cx`, `cy`) and projected pixels are
+//! in pixels.
+//!
 //! Run with:
 //!
 //! ```sh
