@@ -1,0 +1,1 @@
+`kornia_rs.imgproc.warp_affine` and `warp_perspective` raise `ValueError` for `interpolation="bicubic"` or `"lanczos"` with u8 input on the CPU, where they used to warp bilinearly without a word. Pass `"bilinear"` to get the previous output.

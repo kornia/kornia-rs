@@ -320,6 +320,7 @@ pub fn remap_u8<const C: usize>(
                 });
         }
         InterpolationMode::Nearest => {
+            let (src_cols, src_rows) = (src.cols(), src.rows());
             parallel::par_rows_exact_mut(dst.as_slice_mut(), dst_stride)
                 .enumerate()
                 .for_each(|(y, dst_row)| {
@@ -331,10 +332,9 @@ pub fn remap_u8<const C: usize>(
                         if !(xf >= 0.0 && xf < src_w_f && yf >= 0.0 && yf < src_h_f) {
                             zero_pixel(dst_pixel);
                         } else {
-                            let xi = (xf.round() as i32).clamp(0, src_w - 1) as usize;
-                            let yi = (yf.round() as i32).clamp(0, src_h - 1) as usize;
-                            let src_idx = (yi * src.cols() + xi) * C;
-                            dst_pixel.copy_from_slice(&src_slice[src_idx..src_idx + C]);
+                            crate::warp::nearest_sample_u8::<C>(
+                                src_slice, src_cols, src_rows, xf, yf, dst_pixel,
+                            );
                         }
                     }
                 });
