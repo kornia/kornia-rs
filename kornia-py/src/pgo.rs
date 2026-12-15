@@ -40,6 +40,7 @@ fn se3_from_slice(r: &[f64], t: &[f64]) -> SE3F64 {
 ///     edges: `(E, 15)` float64 — per row
 ///         `[pose_a, pose_b, R(9 row-major), t(3), weight]`
 ///         where `R` and `t` form `T_ab_meas` = transform from cam_a to cam_b.
+///         A negative weight raises `ValueError`; a zero weight ignores the edge.
 ///     fixed_pose_indices: list[int] — poses to hold constant (e.g. `[0]`
 ///         to anchor the gauge).
 ///     max_iterations: maximum LM trials, accepted plus rejected (default 30).

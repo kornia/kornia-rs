@@ -63,11 +63,6 @@ fn bench(c: &mut Criterion) {
     let params = PgoParams::default();
     for n in [100, 300, 1000] {
         let (poses, edges) = graph(n);
-        let warm = pose_graph_optimize(&poses, &edges, &[0], &params).expect("pgo");
-        println!(
-            "pgo helix n={n}: {} iterations, converged={}, final_cost={:.3e}",
-            warm.iterations, warm.converged, warm.final_cost
-        );
         c.bench_with_input(BenchmarkId::new("pgo_helix", n), &n, |bencher, _| {
             bencher.iter(|| {
                 black_box(

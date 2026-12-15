@@ -27,6 +27,22 @@ def test_pose_graph_optimize_rejects_invalid_edge_indices():
             K.k3d.pose_graph_optimize(r, t, edge[None], [0], 5)
 
 
+def test_pose_graph_optimize_rejects_out_of_range_fixed_index():
+    r = np.stack([np.eye(3)] * 2)
+    t = np.zeros((2, 3))
+    edge = np.concatenate([[0.0, 1.0], np.eye(3).ravel(), np.zeros(3), [1.0]])[None]
+    with pytest.raises(ValueError, match="out of range"):
+        K.k3d.pose_graph_optimize(r, t, edge, [2], 5)
+
+
+def test_pose_graph_optimize_rejects_negative_weight():
+    r = np.stack([np.eye(3)] * 2)
+    t = np.zeros((2, 3))
+    edge = np.concatenate([[0.0, 1.0], np.eye(3).ravel(), np.zeros(3), [-1.0]])[None]
+    with pytest.raises(ValueError, match="negative weight"):
+        K.k3d.pose_graph_optimize(r, t, edge, [0], 5)
+
+
 def test_pose_graph_optimize_moves_a_drifted_pose():
     # Pose 1 is a 90° yaw at camera centre (1, 0, 0); its start is 0.1 m off.
     # This pins the row-major (R, t) round-trip, not just a translation.

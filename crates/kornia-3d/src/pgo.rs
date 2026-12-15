@@ -19,10 +19,11 @@
 //! [`PgoResult::initial_cost`] / [`PgoResult::final_cost`] to check that the
 //! correction improved the graph.
 //!
-//! Both costs are evaluated in the component-local frame. They are comparable
-//! only while `f64::EPSILON * |t_world|` stays below the residual scale; at
-//! larger world coordinates the round trip to the caller's frame can dominate
-//! and invert the comparison.
+//! Variable-edge costs are evaluated in the component-local frame; constant
+//! self-loop and fixed–fixed edges use world coordinates. The reported costs
+//! are comparable only while `f64::EPSILON * |t_world|` stays below the
+//! residual scale; at larger world coordinates the round trip to the caller's
+//! frame can dominate and invert the comparison.
 //!
 //! # Parameterisation
 //!
@@ -48,8 +49,9 @@
 //!
 //! # Cost
 //!
-//! An edge costs `w² · ‖log(M⁻¹ · T_b · T_a⁻¹)‖²` (no ½ factor), evaluated in
-//! the solver's local frame. Self-loops, zero-weight edges and edges whose two
+//! An edge costs `w² · ‖log(M⁻¹ · T_b · T_a⁻¹)‖²` (no ½ factor): variable
+//! edges in the component-local frame, self-loop and fixed–fixed constants in
+//! world coordinates. Self-loops, zero-weight edges and edges whose two
 //! endpoints are fixed are constants: they are included in
 //! [`PgoResult::initial_cost`] and [`PgoResult::final_cost`], but excluded from
 //! the stop test, so a large constant cannot hide a small improvement.
@@ -58,7 +60,8 @@
 //!
 //! [`pose_graph_optimize`] rejects empty inputs, non-finite poses or edges, and
 //! parameters that would make the iteration undefined. Out-of-range edge
-//! endpoints are ignored; out-of-range fixed-pose indices are rejected.
+//! endpoints and fixed-pose indices, and negative weights, are rejected;
+//! zero-weight edges are ignored.
 //!
 //! # Example
 //!
@@ -140,6 +143,20 @@ pub enum PgoError {
         /// Index of the offending edge.
         edge: usize,
     },
+    /// An edge endpoint is outside the pose slice.
+    #[error("edge {edge} has an endpoint out of range (poses: {num_poses})")]
+    EdgeOutOfRange {
+        /// Index of the offending edge.
+        edge: usize,
+        /// Number of poses.
+        num_poses: usize,
+    },
+    /// An edge weight is negative.
+    #[error("edge {edge} has a negative weight")]
+    NegativeWeight {
+        /// Index of the offending edge.
+        edge: usize,
+    },
     /// No pose is constrained by a non-constant edge.
     #[error("no pose is constrained by a non-constant edge")]
     NoFreePoses,
@@ -183,8 +200,9 @@ pub struct PgoEdge {
     /// Measured relative transform taking cam_a's frame to cam_b's frame, i.e.
     /// `T_b · T_a⁻¹` for world→camera `T_a`, `T_b`.
     pub t_ab_meas: SE3F64,
-    /// Edge weight (multiplies the residual, so the cost by `weight²`). Use 1.0
-    /// for sequential odometry edges and ≤1 for less-trusted loop edges.
+    /// Edge weight (multiplies the residual, so the cost by `weight²`). Must be
+    /// non-negative. Use 1.0 for sequential odometry edges and ≤1 for
+    /// less-trusted loop edges; 0.0 ignores the edge.
     ///
     /// The residual stacks translation (metres) and rotation (radians); one
     /// scalar weight cannot make them commensurate. On inconsistent data the
@@ -199,7 +217,10 @@ pub struct PgoParams {
     /// Maximum LM trials (accepted plus rejected steps).
     pub max_iterations: usize,
     /// Stop when an accepted step lowers the variable cost by less than this
-    /// fraction of the previous cost. Must be finite and non-negative.
+    /// fraction of the previous cost and either the accepted gradient passes
+    /// `gradient_tolerance` or damping is back near its floor. A tiny,
+    /// damping-shrunk step alone never converges. Must be finite and
+    /// non-negative.
     pub cost_tolerance: f64,
     /// Stop when the gradient norm falls below this fraction of its value at
     /// the initial poses, so the test does not depend on the graph's units.
@@ -227,21 +248,23 @@ impl Default for PgoParams {
 #[non_exhaustive]
 pub struct PgoResult {
     /// Optimised world→camera poses. Fixed poses, isolated poses, and poses
-    /// touched only by zero-weight, self-loop, or out-of-range edges are
-    /// returned unchanged.
+    /// touched only by zero-weight or self-loop edges are returned unchanged.
     pub poses: Vec<Pose3d>,
-    /// Cost at the rigid projection of the input poses, constants included,
-    /// in the component-local frame.
+    /// Cost at the rigid projection of the input poses, constants included.
+    /// Variable-edge costs are in the component-local frame; constant edges
+    /// use world coordinates.
     pub initial_cost: f64,
     /// Cost at the rigid projection of the returned poses, constants
-    /// included, in the component-local frame.
+    /// included. Variable-edge costs are in the component-local frame;
+    /// constant edges use world coordinates.
     pub final_cost: f64,
     /// LM trials performed (accepted plus rejected steps).
     pub iterations: usize,
-    /// Whether a stop test fired (cost at the rounding floor, relative cost,
-    /// or relative gradient). Exhausting `max_iterations` or the damping
-    /// ceiling leaves this `false`. A component with no fixed pose is anchored
-    /// at its lowest-index pose, so its gauge is fixed.
+    /// Whether a stop test fired (cost at the rounding floor, relative cost
+    /// with a small accepted gradient or damping near its floor, or relative
+    /// gradient). Exhausting `max_iterations` or the damping ceiling leaves
+    /// this `false`. A component with no fixed pose is anchored at its
+    /// lowest-index pose, so its gauge is fixed.
     pub converged: bool,
 }
 
@@ -255,7 +278,8 @@ pub struct PgoResult {
 /// # Arguments
 ///
 /// * `poses` - World→camera poses, one per graph node.
-/// * `edges` - Relative-pose constraints. Out-of-range endpoints are ignored.
+/// * `edges` - Relative-pose constraints. An out-of-range endpoint is
+///   rejected; a zero-weight edge is ignored; a negative weight is rejected.
 /// * `fixed_pose_indices` - Poses to hold constant. An out-of-range index is
 ///   rejected; a component with no fixed pose is anchored at its
 ///   lowest-index pose.
@@ -271,9 +295,10 @@ pub struct PgoResult {
 ///
 /// Returns [`PgoError::EmptyPoses`] or [`PgoError::EmptyEdges`] for empty
 /// input, [`PgoError::NonFinitePose`] / [`PgoError::NonFiniteEdge`] for
-/// non-finite values, [`PgoError::NoFreePoses`] when no pose is constrained
-/// by a non-constant edge (every pose is fixed, or only zero-weight, self-loop
-/// or out-of-range edges remain),
+/// non-finite values, [`PgoError::EdgeOutOfRange`] for an edge endpoint past
+/// the last pose, [`PgoError::NegativeWeight`] for a negative weight,
+/// [`PgoError::NoFreePoses`] when no pose is constrained by a non-constant
+/// edge (every pose is fixed, or only zero-weight or self-loop edges remain),
 /// [`PgoError::FixedPoseOutOfRange`] for a fixed index past the last pose,
 /// [`PgoError::InvalidParameter`] for invalid tolerances or initial damping,
 /// [`PgoError::NonFiniteCost`] when the initial or final cost is not finite,
@@ -339,6 +364,7 @@ pub fn pose_graph_optimize(
 
     let mut lambda = params.initial_lambda;
     let mut normal = NormalSystem::new(&graph)?;
+    let mut normal_assembled = false;
     let mut gradient_stop: Option<f64> = None;
 
     'outer: while iterations < params.max_iterations {
@@ -346,7 +372,9 @@ pub fn pose_graph_optimize(
             converged = true;
             break;
         }
-        normal.assemble(&graph, &states);
+        if !normal_assembled {
+            normal.assemble(&graph, &states);
+        }
         let gradient_norm = norm(&normal.gradient);
         if !gradient_norm.is_finite() {
             return Err(PgoError::NonFiniteGradient);
@@ -375,10 +403,25 @@ pub fn pose_graph_optimize(
                     std::mem::swap(&mut states, &mut trial);
                     variable_cost = trial_cost;
                     lambda = (lambda / LAMBDA_FACTOR).max(LAMBDA_MIN);
-                    if variable_cost <= variable_floor || relative_decrease < params.cost_tolerance
-                    {
-                        converged = true;
-                        break 'outer;
+                    normal_assembled = false;
+                    if relative_decrease < params.cost_tolerance {
+                        // A tiny step after a run of rejected, heavily damped trials is not
+                        // convergence on its own: either the accepted state's gradient must
+                        // pass the relative-gradient test, or damping must be back near its
+                        // floor so the step is not damping-shrunk.
+                        normal.assemble(&graph, &states);
+                        normal_assembled = true;
+                        let accepted_gradient_norm = norm(&normal.gradient);
+                        if !accepted_gradient_norm.is_finite() {
+                            return Err(PgoError::NonFiniteGradient);
+                        }
+                        if variable_cost <= variable_floor
+                            || lambda <= LAMBDA_MIN * LAMBDA_FACTOR
+                            || accepted_gradient_norm <= threshold
+                        {
+                            converged = true;
+                            break 'outer;
+                        }
                     }
                     break;
                 }
@@ -561,10 +604,19 @@ impl Graph {
 
         for (index, edge) in edges.iter().enumerate() {
             if edge.pose_a >= num_poses || edge.pose_b >= num_poses {
+                return Err(PgoError::EdgeOutOfRange {
+                    edge: index,
+                    num_poses,
+                });
+            }
+            if edge.weight == 0.0 {
                 continue;
             }
             if !se3_is_finite(&edge.t_ab_meas) || !edge.weight.is_finite() {
                 return Err(PgoError::NonFiniteEdge { edge: index });
+            }
+            if edge.weight < 0.0 {
+                return Err(PgoError::NegativeWeight { edge: index });
             }
         }
 
@@ -1312,36 +1364,34 @@ mod tests {
     }
 
     #[test]
-    fn out_of_range_edge_indices_are_ignored() {
+    fn out_of_range_edge_indices_are_rejected() {
         let truth = square(Vec3F64::new(0.0, 0.0, 0.0), 1.0);
-        let edges = loop_edges(&truth);
         let initial = perturbed(&truth, 1.0);
-        let reference = solve(&initial, &edges, &[0]).expect("reference");
-
-        let mut extended = edges.clone();
-        extended.push(PgoEdge {
-            pose_a: 99,
-            pose_b: 0,
-            t_ab_meas: SE3F64::IDENTITY,
-            weight: 1.0,
-        });
-        extended.push(PgoEdge {
-            pose_a: 0,
-            pose_b: 100,
-            t_ab_meas: SE3F64::IDENTITY,
-            weight: 1.0,
-        });
-        extended.push(PgoEdge {
-            pose_a: 101,
-            pose_b: 0,
-            t_ab_meas: SE3F64::IDENTITY,
-            weight: f64::NAN,
-        });
-        let result = solve(&initial, &extended, &[0]).expect("extended");
-        assert_eq!(reference.poses, result.poses);
-        assert_eq!(reference.initial_cost, result.initial_cost);
-        assert_eq!(reference.final_cost, result.final_cost);
-        assert_eq!(reference.iterations, result.iterations);
+        for bad in [
+            PgoEdge {
+                pose_a: 99,
+                pose_b: 0,
+                t_ab_meas: SE3F64::IDENTITY,
+                weight: 1.0,
+            },
+            PgoEdge {
+                pose_a: 0,
+                pose_b: 100,
+                t_ab_meas: SE3F64::IDENTITY,
+                weight: 1.0,
+            },
+            PgoEdge {
+                pose_a: 101,
+                pose_b: 0,
+                t_ab_meas: SE3F64::IDENTITY,
+                weight: f64::NAN,
+            },
+        ] {
+            assert!(matches!(
+                solve(&initial, &[bad], &[0]),
+                Err(PgoError::EdgeOutOfRange { .. })
+            ));
+        }
     }
 
     #[test]
@@ -1356,6 +1406,60 @@ mod tests {
                 num_poses: 4
             })
         ));
+    }
+
+    #[test]
+    fn negative_weights_are_rejected() {
+        let truth = square(Vec3F64::ZERO, 1.0);
+        let mut edges = loop_edges(&truth);
+        edges[0].weight = -1.0;
+        let initial = perturbed(&truth, 1.0);
+        assert!(matches!(
+            solve(&initial, &edges, &[0]),
+            Err(PgoError::NegativeWeight { edge: 0 })
+        ));
+    }
+
+    #[test]
+    fn zero_weight_nan_measurement_is_ignored() {
+        let truth = square(Vec3F64::ZERO, 1.0);
+        let mut edges = loop_edges(&truth);
+        edges.push(PgoEdge {
+            pose_a: 1,
+            pose_b: 3,
+            t_ab_meas: SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(f64::NAN, 0.0, 0.0)),
+            weight: 0.0,
+        });
+        let initial = perturbed(&truth, 1.0);
+        let result = solve(&initial, &edges, &[0]).expect("zero-weight NaN edge is ignored");
+        assert!(result.converged);
+        assert!(max_pose_error(&result.poses, &truth) < 1e-8);
+    }
+
+    #[test]
+    fn damping_shrunk_steps_do_not_converge_without_a_small_gradient() {
+        let truth = square(Vec3F64::ZERO, 1.0);
+        let edges = loop_edges(&truth);
+        let initial = perturbed(&truth, 1.0);
+        let params = PgoParams {
+            max_iterations: 4,
+            // High but below LAMBDA_MAX, so the first tiny step is accepted
+            // rather than the solve failing at the damping ceiling.
+            initial_lambda: 1e9,
+            ..PgoParams::default()
+        };
+        let result = pose_graph_optimize(&initial, &edges, &[0], &params).expect("solve");
+        assert!(
+            result.final_cost < result.initial_cost,
+            "the tiny step must be accepted"
+        );
+        assert!(
+            !result.converged,
+            "a tiny, heavily damped accepted step must not count as convergence"
+        );
+        assert!(result.iterations > 0);
+        assert!(result.final_cost > result.initial_cost * 0.5);
+        assert!(max_pose_error(&result.poses, &truth) > 0.01);
     }
 
     #[test]
