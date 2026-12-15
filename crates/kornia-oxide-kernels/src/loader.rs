@@ -28,10 +28,10 @@ const MIN_SM: (i32, i32) = (7, 5);
 /// loaded it, so a module cached for device 0 cannot launch on device 1. The
 /// slot caches the load result: the module, or a permanent failure (a GPU
 /// older than `MIN_SM`, or the driver rejected the PTX), so a device on the
-/// NVRTC fallback pays two atomic loads and an error clone per call. A failed
-/// `compute_capability` query or an out-of-memory load is retried: kornia-3d's
-/// TSDF has no NVRTC fallback. After the first load a lookup is two atomic
-/// loads, no lock and no refcount.
+/// NVRTC fallback pays two atomic loads and an error clone per call. Any other
+/// failure (a failed `compute_capability` query, out of memory) is retried:
+/// kornia-3d's TSDF has no NVRTC fallback. After the first load a lookup is two
+/// atomic loads, no lock and no refcount.
 #[derive(Default)]
 struct Slot {
     module: OnceLock<Result<Box<[CudaKernel]>, OxideError>>,
@@ -128,21 +128,34 @@ fn load_err(e: DriverError) -> OxideError {
     OxideError::Load(e.to_string())
 }
 
-/// A module-load result for the slot: out of memory, which may pass on a later
-/// try, is the outer (retried) error; any other driver error is the inner
-/// (cached) one.
+/// A module-load result for the slot: an error that means the driver cannot use
+/// this module is the inner (cached) one; any other is the outer (retried) one.
+/// Not every error is about the module: cudarc's `load_module` first returns any
+/// error recorded earlier on the context, e.g. by a failed free in a `Drop`.
 fn classify<T>(r: Result<T, DriverError>) -> Result<Result<T, OxideError>, OxideError> {
     match r {
         Ok(v) => Ok(Ok(v)),
-        Err(e) if e.0 == CUresult::CUDA_ERROR_OUT_OF_MEMORY => Err(load_err(e)),
-        Err(e) => Ok(Err(load_err(e))),
+        Err(
+            e @ DriverError(
+                CUresult::CUDA_ERROR_INVALID_IMAGE
+                | CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU
+                | CUresult::CUDA_ERROR_INVALID_PTX
+                | CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION
+                | CUresult::CUDA_ERROR_JIT_COMPILER_NOT_FOUND
+                | CUresult::CUDA_ERROR_JIT_COMPILATION_DISABLED
+                | CUresult::CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND
+                | CUresult::CUDA_ERROR_SHARED_OBJECT_INIT_FAILED
+                | CUresult::CUDA_ERROR_NOT_FOUND,
+            ),
+        ) => Ok(Err(load_err(e))),
+        Err(e) => Err(load_err(e)),
     }
 }
 
 /// `ptx` loaded on `ctx`'s device with every entry in [`ENTRIES`]. The outer
-/// error (the device query failed, or out of memory) is retried by the caller;
-/// the inner one (a GPU older than `MIN_SM`, or the driver rejected the module)
-/// is cached.
+/// error (the device query failed, out of memory, or an unrelated driver error)
+/// is retried by the caller; the inner one (a GPU older than `MIN_SM`, or the
+/// driver rejected the module) is cached.
 fn load_module(
     ctx: &Arc<CudaContext>,
     ptx: &str,
@@ -170,8 +183,8 @@ fn load_module(
 /// The kernel named `name` (an [`entry`](crate::entry) const) on `stream`'s device, loading
 /// the module on first use there. A permanent failure (a GPU older than
 /// `sm_75`, or the driver rejected the module) is cached, so later calls
-/// return it without touching the driver; a failed device query or an
-/// out-of-memory load is retried.
+/// return it without touching the driver; any other failure (a failed device
+/// query, out of memory) is retried.
 ///
 /// # Arguments
 ///
@@ -185,8 +198,8 @@ fn load_module(
 /// # Errors
 ///
 /// [`OxideError::Stub`] without real PTX; [`OxideError::Load`] if the device
-/// query fails, the device is older than `sm_75`, the driver rejects the
-/// module or runs out of memory loading it, or `name` is not an entry.
+/// query fails, the device is older than `sm_75`, the driver rejects or fails
+/// to load the module, or `name` is not an entry.
 ///
 /// # Example
 ///
@@ -279,22 +292,46 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
-    /// Out of memory is the outer (retried) error; any other driver error is
-    /// the inner (cached) one.
+    /// A rejected module is the inner (cached) error; anything else, such as out
+    /// of memory or an unrelated error cudarc recorded earlier, is the outer
+    /// (retried) one.
     #[test]
-    fn classify_retries_only_out_of_memory() {
+    fn classify_caches_only_a_rejected_module() {
         let err = |code| Err::<(), _>(DriverError(code));
-        assert!(matches!(
-            classify(err(CUresult::CUDA_ERROR_OUT_OF_MEMORY)),
-            Err(OxideError::Load(_))
-        ));
+        for code in [
+            CUresult::CUDA_ERROR_OUT_OF_MEMORY,
+            CUresult::CUDA_ERROR_INVALID_HANDLE,
+            CUresult::CUDA_ERROR_UNKNOWN,
+        ] {
+            assert!(matches!(classify(err(code)), Err(OxideError::Load(_))));
+        }
         for code in [
             CUresult::CUDA_ERROR_INVALID_PTX,
+            CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION,
+            CUresult::CUDA_ERROR_SHARED_OBJECT_INIT_FAILED,
             CUresult::CUDA_ERROR_NOT_FOUND,
         ] {
             assert!(matches!(classify(err(code)), Ok(Err(OxideError::Load(_)))));
         }
         assert!(matches!(classify(Ok::<_, DriverError>(7)), Ok(Ok(7))));
+    }
+
+    /// An error cudarc recorded before the load (a failed free, say) is returned
+    /// by the load but not cached: the next load succeeds.
+    #[test]
+    fn earlier_context_error_is_retried() {
+        if IS_STUB {
+            return;
+        }
+        let ctx = CudaContext::new(0).unwrap();
+        ctx.record_err(Err::<(), _>(DriverError(
+            CUresult::CUDA_ERROR_INVALID_HANDLE,
+        )));
+        assert!(classify(load_ptx_many_raw(&ctx, PTX, ENTRIES)).is_err());
+        assert!(matches!(
+            classify(load_ptx_many_raw(&ctx, PTX, ENTRIES)),
+            Ok(Ok(_))
+        ));
     }
 
     /// PTX the driver rejects is a permanent (inner) error, not a retried one.

@@ -110,6 +110,7 @@ for ((c = 0; c < cycles; c++)); do
     bin="$head_bin" ref=HEAD
     [[ "$arm" == base ]] && bin="$base_bin" ref="$base"
     echo "-- cycle $c: $arm ($ref)"
-    "$bin" | sed -n "s/^| \([a-z]\)/| $arm | \1/p"
+    # The header names the kernel (oxide or NVRTC) each op ran.
+    "$bin" | sed -n "/^<!-- bench_cuda_oxide/p; s/^| \([a-z]\)/| $arm | \1/p"
   done
 done

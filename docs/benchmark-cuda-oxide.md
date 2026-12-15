@@ -134,7 +134,6 @@ same name.
   `launch_bgr_from_rgb_u8`; its source and command are on #1660. The
   launcher costs nothing measurable at 4K: nsys on `bench_cuda_color_conversions`
   (which goes through it) shows 1.5 us between back-to-back kernels in a
-  batch. The same nsys runs explain the earlier PR comment, where NPP led at
-  4K (0.2284 vs 0.2408 ms) with kornia and NPP timed in separate processes:
-  two runs of that bench binary give a 4K kernel of 212.8 us and 237.0 us,
-  with the memory clock at 7801 and 7001 MHz.
+  batch. Time the libraries in one process: the same nsys runs give a 4K
+  kernel of 212.8 us and 237.0 us with the memory clock at 7801 and 7001 MHz,
+  about 11%, more than the 4K gap between the libraries.

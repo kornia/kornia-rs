@@ -570,7 +570,7 @@ fn tsdf_ray_range_bit_exact() {
     let (cam, size) = (view.camera(), view.size());
     let v = pose(0.0, 0.05, 0.0, [0.05, 0.0, -0.02]);
     let only_b = [AgentId(1)];
-    for filter in [SubmapFilter::All, SubmapFilter::Agents(&only_b)] {
+    let maps = [SubmapFilter::All, SubmapFilter::Agents(&only_b)].map(|filter| {
         let (mut a, mut b) = (sentinel_maps(size, false), sentinel_maps(size, false));
         cpu.raycast_into(&mut ws, cam, &v, filter, &rp, &mut a)
             .unwrap();
@@ -578,7 +578,12 @@ fn tsdf_ray_range_bit_exact() {
         let at = format!("submaps, {filter:?}");
         assert_eq!(a.tiles, gpu.range_map(size).unwrap(), "{at}");
         assert!(empty(&a.tiles) < a.tiles.len(), "{at}: no block in view");
-    }
+        a.tiles
+    });
+    assert_ne!(
+        maps[0], maps[1],
+        "agent 0's submaps add nothing to the view"
+    );
 }
 
 /// Raycast errors match the CPU's.

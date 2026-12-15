@@ -568,8 +568,8 @@ mod tests {
     fn bgr_from_rgb_u8_kernel_selection() {
         let stream = default_stream();
         // Looked up first: the loader caches a successful load, so `Auto` must
-        // then return it. A failed device query or an out-of-memory load is
-        // retried, so after an error either kernel is a valid outcome.
+        // then return it. A failure that is not permanent is retried, so after
+        // an error either kernel is a valid outcome.
         let loaded = oxide::__private::kernel(&stream, oxide::entry::BGR_FROM_RGB_U8);
         let auto = bgr_from_rgb_u8_kernel(&stream, BgrU8Kernel::Auto).unwrap();
         let nvrtc = bgr_from_rgb_u8_kernel(&stream, BgrU8Kernel::Nvrtc).unwrap();
