@@ -521,6 +521,66 @@ fn tsdf_raycast_bit_exact() {
     assert!((centre - 1.2).abs() < 0.02, "back-off centre ray: {centre}");
 }
 
+/// The range map (per tile, the camera-z span of the blocks in view) that a
+/// raycast marches over: one volume at sizes with partial tiles, then several
+/// submaps merged into one map. A span that is too wide can leave the rendered
+/// maps equal, so `tsdf_raycast_bit_exact` may miss it.
+#[test]
+fn tsdf_ray_range_bit_exact() {
+    let empty = |tiles: &[u32]| tiles.iter().filter(|&&t| t == 0).count();
+    let run = pinhole_run(64, 48, 2);
+    let mut pair = pinhole_steps("ray range", &run, false);
+    let rp = RaycastParams::new(pair.cpu.layout(), 0.1, 3.0).unwrap();
+    // the last view is turned until some of its tiles see no block
+    for (w, h, yaw) in [
+        (64, 48, 0.1),
+        (1, 9, 0.1),
+        (9, 1, 0.1),
+        (31, 17, 0.1),
+        (64, 48, 0.9),
+    ] {
+        let label = format!("ray range {w}x{h} yaw {yaw}");
+        let view = pinhole(w, h, 0.9 * w.max(h) as f64, (0.1, 4.0)).sensor;
+        let (cam, size) = (view.camera(), view.size());
+        let v = pose(0.0, yaw, 0.0, [0.02, 0.0, -0.05]);
+        let (mut a, mut b) = (sentinel_maps(size, false), sentinel_maps(size, false));
+        pair.cpu.raycast_into(cam, &v, &rp, &mut a).unwrap();
+        pair.gpu.raycast_into(cam, &v, &rp, &mut b).unwrap();
+        assert_eq!(a.tiles, pair.gpu.range_map(size).unwrap(), "{label}");
+        let n = empty(&a.tiles);
+        assert!(n < a.tiles.len(), "{label}: no block in view");
+        assert_eq!(n > 0, yaw > 0.5, "{label}: {n} empty words");
+    }
+
+    let w = world();
+    let data = steps(&w);
+    let frames: Vec<Vec<SensorFrame<'_>>> = data.iter().map(frames).collect();
+    let all: Vec<AgentStep<'_>> = data
+        .iter()
+        .zip(&frames)
+        .map(|(d, f)| agent_step(d, f))
+        .collect();
+    let mut cpu = cpu_map(&w, false);
+    let mut gpu = gpu_map(&w, submap_params(false));
+    let mut ws = TsdfWorkspace::new(TsdfKernel::Scalar);
+    cpu.integrate_batch(&mut ws, &all).unwrap();
+    gpu.integrate_batch(&all).unwrap();
+    assert!(cpu.submap_ids().count() > 1, "one submap only");
+    let view = pinhole(64, 48, 50.0, (0.1, 4.0)).sensor;
+    let (cam, size) = (view.camera(), view.size());
+    let v = pose(0.0, 0.05, 0.0, [0.05, 0.0, -0.02]);
+    let only_b = [AgentId(1)];
+    for filter in [SubmapFilter::All, SubmapFilter::Agents(&only_b)] {
+        let (mut a, mut b) = (sentinel_maps(size, false), sentinel_maps(size, false));
+        cpu.raycast_into(&mut ws, cam, &v, filter, &rp, &mut a)
+            .unwrap();
+        gpu.raycast_into(cam, &v, filter, &rp, &mut b).unwrap();
+        let at = format!("submaps, {filter:?}");
+        assert_eq!(a.tiles, gpu.range_map(size).unwrap(), "{at}");
+        assert!(empty(&a.tiles) < a.tiles.len(), "{at}: no block in view");
+    }
+}
+
 /// Raycast errors match the CPU's.
 #[test]
 fn tsdf_raycast_rejects_bad_input_like_cpu() {

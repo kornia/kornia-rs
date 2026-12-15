@@ -1704,6 +1704,16 @@ impl Engine {
         self.download(h, &mut index, &mut pools, hd.cap.max(hd.len))?;
         Ok((index, pools))
     }
+
+    /// The range map the last raycast, of a `size` image, marched over.
+    #[cfg(test)]
+    fn download_range_map(&self, size: kornia_image::ImageSize) -> Result<Vec<u32>, TsdfError> {
+        let mut tiles = vec![0; range_tile_words(size)];
+        assert!(tiles.len() <= self.s.ray_tiles.len, "no raycast this large");
+        self.dev.dtoh(&mut tiles, self.s.ray_tiles.ptr)?;
+        self.dev.sync()?;
+        Ok(tiles)
+    }
 }
 
 /// Validates a raycast's parameters and pose (as the host types).
@@ -2136,6 +2146,12 @@ impl CudaTsdfVolume {
         ix.slots = slots;
         ix.log2_cap = slots.trailing_zeros();
         ix.rebuild_hash(&self.e.dev, 0, self.e.heads[0].len)
+    }
+
+    /// Test hook: the range map of the last raycast, of a `size` image.
+    #[cfg(test)]
+    pub(crate) fn range_map(&self, size: kornia_image::ImageSize) -> Result<Vec<u32>, TsdfError> {
+        self.e.download_range_map(size)
     }
 
     /// Test hook: the miss-set size.
@@ -2700,6 +2716,12 @@ impl CudaSubmapTsdf {
         };
         let (index, pools) = self.e.download_owned(s)?;
         Ok(Some(content_hash(&index, &pools)))
+    }
+
+    /// Test hook: the range map of the last raycast, of a `size` image.
+    #[cfg(test)]
+    pub(crate) fn range_map(&self, size: kornia_image::ImageSize) -> Result<Vec<u32>, TsdfError> {
+        self.e.download_range_map(size)
     }
 
     /// Test hook: a submap's index and voxels on the host.
