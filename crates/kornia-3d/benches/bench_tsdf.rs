@@ -8,11 +8,15 @@
 //! integration pose (serial) and `raycast_pool` the same call inside the
 //! pool (rows in parallel); `mesh` times a full `extract_mesh_into` (normals and
 //! colours on) into a reused mesh; `mesh_update` times `update_mesh_cache`
-//! after one more integration step on a warm cache.
+//! after one more integration step on a warm cache; `raycast_color` is
+//! `raycast` with the colour map on.
+//!
+//! `tsdf_submap_640x480` times `SubmapTsdf::integrate` (one agent, one
+//! sensor, one submap, inside the pool) and its serial `raycast_into`.
 //!
 //! With `--features cuda`, `tsdf_cuda_640x480` times the same integrate,
-//! raycast and full mesh on `CudaTsdfVolume` (each timed batch is bracketed
-//! by stream synchronisations).
+//! raycast, full mesh and `mesh_update` on `CudaTsdfVolume` (each timed
+//! batch is bracketed by stream synchronisations).
 //!
 //! `cargo bench -p kornia-3d --bench bench_tsdf [--features cuda]`
 //! Pool size: `RAYON_NUM_THREADS`.
@@ -23,8 +27,10 @@ use kornia_3d::depth::DepthImage;
 use kornia_3d::mesh::TriangleMesh;
 use kornia_3d::pose::Pose3d;
 use kornia_3d::tsdf::{
-    BlockMeshCache, DepthRange, MeshParams, PinholeSensor, RaycastMaps, RaycastParams,
-    SensorObservation, TsdfKernel, TsdfLayout, TsdfParams, TsdfVolume, TsdfWorkspace,
+    AgentId, AgentStep, BlockMeshCache, DepthRange, MeshParams, PinholeSensor, RaycastMaps,
+    RaycastParams, RigSensor, SensorFrame, SensorId, SensorObservation, SensorRig, SpawnPolicy,
+    SubmapFilter, SubmapParams, SubmapTsdf, TsdfKernel, TsdfLayout, TsdfParams, TsdfVolume,
+    TsdfWorkspace,
 };
 use kornia_image::{Image, ImageSize};
 use std::hint::black_box;
@@ -64,12 +70,20 @@ fn camera() -> PinholeCamera {
     }
 }
 
+fn sensor(camera: &PinholeCamera) -> PinholeSensor {
+    let range = DepthRange::new(0.1, 4.0).expect("range");
+    PinholeSensor::new(camera, SIZE, range).expect("sensor")
+}
+
+fn color() -> Image<u8, 3> {
+    Image::from_size_val(SIZE, 128).expect("colour")
+}
+
 fn bench_integrate(c: &mut Criterion) {
     let camera = camera();
-    let range = DepthRange::new(0.1, 4.0).expect("range");
-    let sensor = PinholeSensor::new(&camera, SIZE, range).expect("sensor");
+    let sensor = sensor(&camera);
     let depth = depth();
-    let color = Image::<u8, 3>::from_size_val(SIZE, 128).expect("colour");
+    let color = color();
     let obs = [SensorObservation {
         sensor: &sensor,
         volume_from_sensor: Pose3d::IDENTITY,
@@ -110,10 +124,9 @@ fn bench_integrate(c: &mut Criterion) {
 /// Serial and pooled `raycast`, full `mesh` and `mesh_update` on a warm volume.
 fn bench_raycast_mesh(c: &mut Criterion) {
     let camera = camera();
-    let range = DepthRange::new(0.1, 4.0).expect("range");
-    let sensor = PinholeSensor::new(&camera, SIZE, range).expect("sensor");
+    let sensor = sensor(&camera);
     let depth = depth();
-    let color = Image::<u8, 3>::from_size_val(SIZE, 128).expect("colour");
+    let color = color();
     let obs = [SensorObservation {
         sensor: &sensor,
         volume_from_sensor: Pose3d::IDENTITY,
@@ -137,6 +150,26 @@ fn bench_raycast_mesh(c: &mut Criterion) {
             b.iter(|| {
                 vol.raycast_into(&camera, black_box(&Pose3d::IDENTITY), &params, &mut maps)
                     .expect("raycast")
+            })
+        });
+        let color_params = RaycastParams {
+            colors: true,
+            ..params
+        };
+        let mut color_maps = RaycastMaps::new(SIZE, true).expect("colour maps");
+        vol.raycast_into(&camera, &Pose3d::IDENTITY, &color_params, &mut color_maps)
+            .expect("raycast");
+        let colors = color_maps.colors().expect("colour map");
+        assert!(colors.as_slice().iter().any(|&c| c != 0), "no colour hit");
+        group.bench_function(BenchmarkId::new("raycast_color", &cm), |b| {
+            b.iter(|| {
+                vol.raycast_into(
+                    &camera,
+                    black_box(&Pose3d::IDENTITY),
+                    &color_params,
+                    &mut color_maps,
+                )
+                .expect("raycast")
             })
         });
         group.bench_function(BenchmarkId::new("raycast_pool", &cm), |b| {
@@ -185,6 +218,86 @@ fn bench_raycast_mesh(c: &mut Criterion) {
     group.finish();
 }
 
+/// `SubmapTsdf` integrate (in the pool) and serial raycast.
+fn bench_submap(c: &mut Criterion) {
+    let camera = camera();
+    let sensor = sensor(&camera);
+    let depth = depth();
+    let color = color();
+    let frames = [SensorFrame {
+        sensor: SensorId(0),
+        depth: (&depth).into(),
+        color: Some(&color),
+    }];
+    let pool = rayon::ThreadPoolBuilder::new().build().expect("pool");
+    let mut group = c.benchmark_group("tsdf_submap_640x480");
+    for voxel in VOXELS_M {
+        let layout = TsdfLayout::new(voxel, 4.0).expect("layout");
+        let mut map = SubmapTsdf::new(SubmapParams {
+            layout,
+            volume: TsdfParams::default(),
+            arena_blocks: 1 << 16,
+            max_submaps: 1,
+        })
+        .expect("submap map");
+        let rig = SensorRig::new(vec![RigSensor {
+            id: SensorId(0),
+            sensor: sensor.clone(),
+            body_from_sensor: Pose3d::IDENTITY,
+        }])
+        .expect("rig");
+        map.add_agent(AgentId(0), rig, SpawnPolicy::default())
+            .expect("agent");
+        let mut ws = TsdfWorkspace::new(TsdfKernel::Simd);
+        // stamps must strictly increase per agent
+        let mut stamp = 0u64;
+        let mut step = |map: &mut SubmapTsdf, ws: &mut TsdfWorkspace| {
+            stamp += 1;
+            let s = AgentStep {
+                agent: AgentId(0),
+                stamp,
+                world_from_body: Pose3d::IDENTITY,
+                frames: &frames,
+            };
+            map.integrate(ws, black_box(&s)).expect("step");
+        };
+        pool.install(|| {
+            for _ in 0..WARMUP_STEPS {
+                step(&mut map, &mut ws);
+            }
+        });
+        let cm = format!("{}cm", voxel * 100.0);
+        group.bench_function(BenchmarkId::new("integrate", &cm), |b| {
+            b.iter_custom(|iters| {
+                pool.install(|| {
+                    let start = Instant::now();
+                    for _ in 0..iters {
+                        step(&mut map, &mut ws);
+                    }
+                    start.elapsed()
+                })
+            })
+        });
+
+        let params = RaycastParams::new(&layout, 0.1, 4.0).expect("raycast params");
+        let mut maps = RaycastMaps::new(SIZE, false).expect("maps");
+        group.bench_function(BenchmarkId::new("raycast", &cm), |b| {
+            b.iter(|| {
+                map.raycast_into(
+                    &mut ws,
+                    &camera,
+                    black_box(&Pose3d::IDENTITY),
+                    SubmapFilter::All,
+                    &params,
+                    &mut maps,
+                )
+                .expect("raycast")
+            })
+        });
+    }
+    group.finish();
+}
+
 #[cfg(feature = "cuda")]
 fn bench_cuda(c: &mut Criterion) {
     use kornia_3d::tsdf::CudaTsdfVolume;
@@ -192,10 +305,9 @@ fn bench_cuda(c: &mut Criterion) {
         .and_then(|ctx| ctx.new_stream())
         .expect("CUDA device 0");
     let camera = camera();
-    let range = DepthRange::new(0.1, 4.0).expect("range");
-    let sensor = PinholeSensor::new(&camera, SIZE, range).expect("sensor");
+    let sensor = sensor(&camera);
     let depth = depth();
-    let color = Image::<u8, 3>::from_size_val(SIZE, 128).expect("colour");
+    let color = color();
     let obs = [SensorObservation {
         sensor: &sensor,
         volume_from_sensor: Pose3d::IDENTITY,
@@ -256,12 +368,38 @@ fn bench_cuda(c: &mut Criterion) {
                 })
             })
         });
+
+        // only the update is timed; the integration step is untimed
+        let mut cache = BlockMeshCache::new();
+        group.bench_function(BenchmarkId::new("mesh_update", &cm), |b| {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    vol.update_mesh_cache(&mesh_params, &mut cache)
+                        .expect("warm cache");
+                    vol.integrate(&obs).expect("step");
+                    total += timed(1, &mut || {
+                        black_box(
+                            vol.update_mesh_cache(black_box(&mesh_params), &mut cache)
+                                .expect("update"),
+                        );
+                    });
+                }
+                total
+            })
+        });
     }
     group.finish();
 }
 
 #[cfg(not(feature = "cuda"))]
-criterion_group!(benches, bench_integrate, bench_raycast_mesh);
+criterion_group!(benches, bench_integrate, bench_raycast_mesh, bench_submap);
 #[cfg(feature = "cuda")]
-criterion_group!(benches, bench_integrate, bench_raycast_mesh, bench_cuda);
+criterion_group!(
+    benches,
+    bench_integrate,
+    bench_raycast_mesh,
+    bench_submap,
+    bench_cuda
+);
 criterion_main!(benches);
