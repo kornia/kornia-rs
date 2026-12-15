@@ -1,6 +1,7 @@
 //! RANSAC-based robust wrapper for PnP solvers.
 
 use super::ap3p::solve_ap3p_multi_into;
+use super::epnp::solve_epnp;
 use super::ops::{intrinsics_as_vectors, project_sq_error, vec2_is_finite, vec3_is_finite};
 use super::p3p::solve_p3p_multi_into;
 use super::refine::refine_pose_lm;
@@ -8,8 +9,7 @@ use super::refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_su
 use super::reprojection::{
     f32_bound_at_most, has_simd_kernel, is_pinhole_inlier, score_pinhole, PinholePoints,
 };
-use super::{solve_pnp, PnPMethod};
-use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
+use super::{EPnPParams, LMRefineParams, PnPError, PnPMethod, PnPResult};
 use crate::ransac::engine::lo::{
     early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
 };
@@ -44,6 +44,18 @@ fn is_three_point(base: &PnPMethod) -> bool {
         base,
         PnPMethod::AP3P(_) | PnPMethod::AP3PDefault | PnPMethod::P3P
     )
+}
+
+/// Minimal samples and periodic refits share the linear EPnP solve.
+/// A refit applies any requested LM separately on the raw inliers.
+fn linear_epnp_params(base: &PnPMethod) -> EPnPParams {
+    match base {
+        PnPMethod::EPnP(params) => EPnPParams {
+            tol: params.tol.clone(),
+            refine_lm: None,
+        },
+        _ => EPnPParams::default(),
+    }
 }
 
 /// Minimal sample size for EPnP. Against 5-point samples under the same
@@ -824,16 +836,6 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
     }
     let plan = SamplerPlan::from_validated(&guidance, n, sample_size, valid_indices.as_deref());
 
-    // Minimal EPnP solves skip inner LM (minimal 4-point samples are exact and
-    // refit/polish handle LM on the consensus set).
-    let minimal_epnp_params = match &base {
-        PnPMethod::EPnP(p) => EPnPParams {
-            refine_lm: None,
-            ..p.clone()
-        },
-        _ => EPnPParams::default(),
-    };
-
     let mut problem = PnpProblem {
         world,
         image,
@@ -843,7 +845,7 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
         cam_intr,
         distortion,
         base: &base,
-        minimal_epnp_params,
+        linear_epnp_params: linear_epnp_params(&base),
         sample_reprojection_bound: epnp_sample_bound(three_point, distortion.is_some(), threshold),
         sample_size,
         intr_x,
@@ -1173,7 +1175,7 @@ struct PnpProblem<'a> {
     cam_intr: CameraIntrinsic,
     distortion: Option<&'a PolynomialDistortion>,
     base: &'a PnPMethod,
-    minimal_epnp_params: EPnPParams,
+    linear_epnp_params: EPnPParams,
     /// Squared error bound for the pinhole EPnP sample before consensus scoring.
     sample_reprojection_bound: Option<f64>,
     sample_size: usize,
@@ -1360,7 +1362,7 @@ impl PnpProblem<'_> {
     }
 
     /// Run a non-minimal EPnP refit over `mask` using reusable `scratch`
-    /// buffers, returning `(pose, method_reported, ran_lm)`.
+    /// buffers.
     ///
     /// The refit is linear EPnP on the inliers' undistorted pixels, then (unless
     /// `base` is `PnPMethod::EPnP` with `refine_lm: None`) Levenberg–Marquardt
@@ -1371,26 +1373,8 @@ impl PnpProblem<'_> {
         &self,
         mask: &[bool],
         scratch: &mut RefitScratch,
-    ) -> (Result<PnPResult, PnPError>, PnPMethod, bool) {
-        let refit_method = match self.base {
-            PnPMethod::EPnP(_) => self.base.clone(),
-            _ => PnPMethod::EPnP(EPnPParams {
-                refine_lm: Some(LMRefineParams::default()),
-                ..Default::default()
-            }),
-        };
+    ) -> Result<PnPResult, PnPError> {
         self.collect_inliers_into(mask, scratch);
-        let (linear_params, refit_lm) = match &refit_method {
-            PnPMethod::EPnP(p) => (
-                EPnPParams {
-                    refine_lm: None,
-                    ..p.clone()
-                },
-                p.refine_lm.clone(),
-            ),
-            _ => (EPnPParams::default(), None),
-        };
-        let ran_lm = refit_lm.is_some();
         // Linear EPnP needs undistorted pixels: with a distortion model only the
         // inliers whose up-front undistortion succeeded, otherwise every inlier.
         let (linear_world, linear_image) = if self.image_undistorted.is_some() {
@@ -1398,46 +1382,48 @@ impl PnpProblem<'_> {
         } else {
             (&scratch.w_all, &scratch.i_obs)
         };
-        let refit_result = if linear_world.len() < REFIT_MIN_INLIERS {
-            Err(PnPError::InsufficientCorrespondences {
+        if linear_world.len() < REFIT_MIN_INLIERS {
+            return Err(PnPError::InsufficientCorrespondences {
                 required: REFIT_MIN_INLIERS,
                 actual: linear_world.len(),
-            })
-        } else {
-            solve_pnp(
-                linear_world,
-                linear_image,
-                self.k,
-                None,
-                PnPMethod::EPnP(linear_params),
-            )
-            .and_then(|pose| match &refit_lm {
-                None => Ok(pose),
-                // Pinhole: the closed-form-Jacobian solver, unless the requested
-                // robust kernel is one it does not implement.
-                Some(lm) if self.distortion.is_none() && refine_pose_lm_analytic_supports(lm) => {
-                    refine_pose_lm_analytic(
-                        &scratch.w_all,
-                        &scratch.i_obs,
-                        self.k,
-                        &pose.rotation,
-                        &pose.translation,
-                        lm,
-                        POLISH_MONOTONE,
-                    )
-                }
-                Some(lm) => refine_pose_lm(
-                    &scratch.w_all,
-                    &scratch.i_obs,
-                    self.k,
-                    &pose.rotation,
-                    &pose.translation,
-                    self.distortion,
-                    lm,
-                ),
-            })
+            });
+        }
+        let pose = solve_epnp(
+            linear_world,
+            linear_image,
+            self.k,
+            None,
+            &self.linear_epnp_params,
+        )?;
+        let lm = match self.base {
+            PnPMethod::EPnP(params) => match &params.refine_lm {
+                Some(lm) => lm,
+                None => return Ok(pose),
+            },
+            _ => &LMRefineParams::default(),
         };
-        (refit_result, refit_method, ran_lm)
+        // Use the analytic pinhole Jacobian when it supports the requested kernel.
+        if self.distortion.is_none() && refine_pose_lm_analytic_supports(lm) {
+            refine_pose_lm_analytic(
+                &scratch.w_all,
+                &scratch.i_obs,
+                self.k,
+                &pose.rotation,
+                &pose.translation,
+                lm,
+                POLISH_MONOTONE,
+            )
+        } else {
+            refine_pose_lm(
+                &scratch.w_all,
+                &scratch.i_obs,
+                self.k,
+                &pose.rotation,
+                &pose.translation,
+                self.distortion,
+                lm,
+            )
+        }
     }
 }
 
@@ -1491,12 +1477,12 @@ impl Problem for PnpProblem<'_> {
             }
             PnPMethod::EPnP(_) | PnPMethod::EPnPDefault => {
                 self.candidates.clear();
-                match solve_pnp(
+                match solve_epnp(
                     &self.w_min,
                     &self.i_min,
                     self.k,
                     None,
-                    PnPMethod::EPnP(self.minimal_epnp_params.clone()),
+                    &self.linear_epnp_params,
                 ) {
                     Ok(pose) => self.candidates.push(pose),
                     Err(_e) => {
@@ -1690,10 +1676,10 @@ impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for Pn
             && stage.best.score.support >= REFIT_MIN_INLIERS
         {
             self.accepted_since_lo = 0;
-            let (refit, _, _) = stage
+            if let Ok(pose) = stage
                 .problem
-                .run_nonminimal_refit(&stage.best.inliers, &mut self.scratch);
-            if let Ok(pose) = refit {
+                .run_nonminimal_refit(&stage.best.inliers, &mut self.scratch)
+            {
                 stage.consider_derived(&pose, Ties::Strict);
             }
         }
@@ -2750,7 +2736,7 @@ mod tests {
             },
             distortion: None,
             base,
-            minimal_epnp_params: EPnPParams::default(),
+            linear_epnp_params: linear_epnp_params(base),
             sample_reprojection_bound: None,
             sample_size: if three_point {
                 THREE_POINT_SAMPLE_SIZE
@@ -2767,6 +2753,22 @@ mod tests {
             threshold_sq: 1.0,
             lo_scratch: RefCell::new(RefitScratch::default()),
         }
+    }
+
+    #[test]
+    fn linear_epnp_keeps_custom_tolerances_and_defers_lm() {
+        let base = PnPMethod::EPnP(EPnPParams {
+            tol: crate::pnp::NumericTol {
+                svd: 1e-8,
+                eps: 1e-9,
+            },
+            refine_lm: Some(LMRefineParams::default()),
+        });
+        let k = k_default();
+        let problem = pnp_problem(&[], &[], &k, &base);
+        assert_eq!(problem.linear_epnp_params.tol.svd, 1e-8);
+        assert_eq!(problem.linear_epnp_params.tol.eps, 1e-9);
+        assert!(problem.linear_epnp_params.refine_lm.is_none());
     }
 
     const REFIT_THRESHOLD_PX: f64 = 1.0;

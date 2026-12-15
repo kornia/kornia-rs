@@ -74,9 +74,9 @@
 //!
 //! ## When to prefer 5-point
 //!
-//! - **Few inliers**: RANSAC sample probability goes as `w^s` where `s` is
-//!   sample size. At 30% inlier rate, 5-point needs `log(0.01)/log(1-0.3^5) ≈
-//!   568` iterations vs 8-point's `4600` for 99% confidence — 8× fewer draws.
+//! - **Few inliers**. A five-match sample is more likely to contain only
+//!   inliers than a seven- or eight-match sample. See
+//!   [`crate::pose::ransac_essential_5pt`] for the draw-count comparison.
 //! - **Low parallax / small motion**: the 8-point F → E projection can leave
 //!   significant rotation error when the baseline is short; 5-point's exact
 //!   manifold parameterization shaves the rotation error by 2-10× on SLAM
