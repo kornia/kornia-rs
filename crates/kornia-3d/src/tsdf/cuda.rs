@@ -2084,10 +2084,6 @@ impl CudaTsdfVolume {
     /// FNV-1a 64 of the blocks, as [`TsdfVolume::content_hash`]
     /// (downloads; cold).
     ///
-    /// # Returns
-    ///
-    /// The hash.
-    ///
     /// # Errors
     ///
     /// [`TsdfError::Cuda`].
