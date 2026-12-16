@@ -138,8 +138,10 @@ Both sides run KISS-ICP's default configuration:
 The stages and their order match. The two do not give bit-identical
 trajectories: our downsampling keeps the first point per voxel in a fixed
 hash-table order, KISS-ICP's in its own. That order matters, because a sorted
-order biases the second, coarser downsampling pass towards one voxel edge
-(single runs of `examples/lidar_odometry`):
+order biases the second, coarser downsampling pass towards one voxel edge.
+Single runs of `examples/lidar_odometry`. The last two rows come from local
+edits that re-order `first_per_voxel`'s output (scan order, or ascending key as
+`voxel_downsample` returns); no flag reproduces them:
 
 | first-point order | drift % | ATE m |
 |---|---:|---:|
