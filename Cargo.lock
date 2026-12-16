@@ -8855,6 +8855,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kornia-algebra-libm-parity"
+version = "0.2.0"
+dependencies = [
+ "kornia-algebra",
+]
+
+[[package]]
 name = "kornia-apriltag"
 version = "0.2.0"
 dependencies = [

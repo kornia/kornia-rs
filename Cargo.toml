@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/*",  # kornia-rs main library crates
+  "crates/kornia-algebra/libm-parity",  # no_std + libm parity tests for kornia-algebra
   "examples/*",  # kornia examples as standalone projects
   "kornia-cpp",  # kornia-rs C++ bindings
   "kornia-py",  # kornia-rs python bindings

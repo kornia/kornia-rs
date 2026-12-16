@@ -78,6 +78,30 @@ jobs:
           pixi run cargo clippy -p kornia-tensor -p kornia-image --all-targets --no-default-features -- -D warnings
           pixi run cargo clippy -p kornia-imgproc -p kornia-3d --all-targets --no-default-features -- -D warnings
 
+      - name: Builds kornia-algebra libm parity without std
+        if: matrix.name == 'Clippy'
+        run: |
+          tree=$(pixi run cargo tree -p kornia-algebra-libm-parity -e features 2>&1) || {
+            echo "$tree"
+            exit 1
+          }
+          if echo "$tree" | grep -q 'feature "std"'; then
+            echo "::error::a dependency enabled feature \"std\" in kornia-algebra-libm-parity"
+            echo "$tree"
+            exit 1
+          fi
+          if ! echo "$tree" | grep -q 'num-traits feature "libm"'; then
+            echo "::error::num-traits/libm is not enabled in kornia-algebra-libm-parity"
+            echo "$tree"
+            exit 1
+          fi
+          if ! echo "$tree" | grep -q 'glam feature "nostd-libm"'; then
+            echo "::error::glam/nostd-libm is not enabled in kornia-algebra-libm-parity"
+            echo "$tree"
+            exit 1
+          fi
+          pixi run cargo clippy -p kornia-algebra-libm-parity --all-targets -- -D warnings
+
       - name: Clippy sfm with the cuda feature
         # The example enables kornia-io/gstreamer, so it needs the pixi
         # environment's glib/gstreamer headers (the bare CUDA job has none).
