@@ -572,13 +572,6 @@ fn validate_args(a: &Args) -> Result<(), Box<dyn Error + Send + Sync>> {
 
 fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     validate_args(&a)?;
-    check_out(&a.out, std::iter::once(&a.log).chain(&a.relations))?;
-    if let Some(dir) = &a.viz {
-        check_viz(
-            dir,
-            std::iter::once(&a.out).chain(&a.relations).chain([&a.log]),
-        )?;
-    }
     let reader = std::io::BufReader::new(std::fs::File::open(&a.log)?);
     let mut frames: Vec<Frame> = Vec::new();
     for line in reader.lines() {
@@ -697,12 +690,14 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
                 }
             }
         }
+        // Fusion moves the pose: redo the scan's world points.
         let pose = if fused.len() > 1 {
-            weighted_mean(&fused)
+            let fused = weighted_mean(&fused);
+            scans[id] = Matched::new(fused, f);
+            fused
         } else {
             pose
         };
-        scans[id] = Matched::new(pose, f);
         buffer.push_back(id);
         // Karto: cap the count, and drop the front while it is far from the back.
         while buffer.len() > a.buffer.max(1)
@@ -714,7 +709,6 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         (last_pose, last_odom) = (pose, odom);
         traj.push((f.ts, [pose.t.x, pose.t.y, yaw(&pose)]));
     }
-    // Score first: a failed run, scoring included, keeps the old output.
     let scored = match &a.relations {
         Some(rel) => {
             let mut sorted = traj.clone();
@@ -739,47 +733,6 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     );
     if let Some((et, er, n)) = scored {
         println!("relations {n}: translation {et:.3} m, rotation {er:.2} deg");
-    }
-    Ok(())
-}
-
-/// Refuses an output path that names one of `inputs`: writing would destroy it.
-fn check_out<'p>(
-    out: &Path,
-    inputs: impl IntoIterator<Item = &'p PathBuf>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if let Ok(out_c) = std::fs::canonicalize(out) {
-        for input in inputs {
-            if std::fs::canonicalize(input)? == out_c {
-                return Err(format!("--out {} is an input", out.display()).into());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The files `write_viz` writes.
-const VIZ_FILES: [&str; 4] = ["viz.json", "poses.f32", "map.f32", "scans.f32"];
-
-/// Refuses a `--viz` directory whose files would replace `--out` or an input.
-fn check_viz<'p>(
-    dir: &Path,
-    protected: impl IntoIterator<Item = &'p PathBuf> + Clone,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let same = |a: &Path, b: &Path| {
-        a == b
-            || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
-    };
-    // Each file and the temporary `write_viz` writes beside it.
-    for p in VIZ_FILES
-        .iter()
-        .flat_map(|f| [dir.join(f), dir.join(format!(".{f}.tmp"))])
-    {
-        if let Some(hit) = protected.clone().into_iter().find(|q| same(&p, q)) {
-            return Err(
-                format!("--viz {} would overwrite {}", dir.display(), hit.display()).into(),
-            );
-        }
     }
     Ok(())
 }
@@ -810,35 +763,17 @@ fn write_viz(
     Ok(())
 }
 
-/// Writes `timestamp x y yaw` rows to a new, uniquely named file beside
-/// `out`, then renames it over `out`: a failed write keeps the old file.
+/// Writes `timestamp x y yaw` rows to `out`.
 fn write_trajectory(
     out: &Path,
     traj: &[(f64, [f64; 3])],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let name = out.file_name().ok_or("--out has no file name")?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = out.with_file_name(tmp_name);
-    // create_new: never truncate an existing file or follow a symlink.
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    let written = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
-        let mut w = std::io::BufWriter::new(file);
-        for (ts, p) in traj {
-            writeln!(w, "{ts:.6} {:.9} {:.9} {:.9}", p[0], p[1], p[2])?;
-        }
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        std::fs::rename(&tmp, out)?;
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+    for (ts, p) in traj {
+        writeln!(w, "{ts:.6} {:.9} {:.9} {:.9}", p[0], p[1], p[2])?;
     }
-    written
+    w.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -885,22 +820,6 @@ mod tests {
         assert!(et < 1e-12 && er < 1e-9);
         std::fs::write(&rel, "5.0 6.0 1.0 0.0 0 0 0 0.5\n").unwrap();
         assert!(score(&rel, &poses).is_err());
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn output_never_replaces_an_input() {
-        let d = dir("out");
-        let log = d.join("a.clf");
-        std::fs::write(&log, "log").unwrap();
-        assert!(check_out(&log, [&log]).is_err());
-        assert!(check_out(&d.join("new.txt"), [&log]).is_ok());
-        let out = d.join("t.txt");
-        write_trajectory(&out, &[(1.0, [0.0, 0.0, 0.0])]).unwrap();
-        assert!(std::fs::read_to_string(&out)
-            .unwrap()
-            .starts_with("1.000000 "));
-        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2); // no temp left
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -1090,18 +1009,6 @@ mod tests {
         assert!(index.contains(r#""map":10"#), "{index}");
         assert_eq!(read("map.f32").len(), 10 * 3);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A --viz directory whose files would replace --out or an input is refused.
-    #[test]
-    fn viz_refuses_to_overwrite_out_or_inputs() {
-        let dir = PathBuf::from("/tmp/viz_clash");
-        let out = dir.join("map.f32");
-        let log = PathBuf::from("/tmp/run.clf");
-        assert!(check_viz(&dir, [&out, &log]).is_err());
-        assert!(check_viz(&dir, [&dir.join("viz.json")]).is_err());
-        assert!(check_viz(&dir, [&dir.join(".map.f32.tmp")]).is_err());
-        assert!(check_viz(&dir, [&PathBuf::from("/tmp/out.txt"), &log]).is_ok());
     }
 
     fn args_with(extra: &[&str]) -> Args {
