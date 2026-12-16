@@ -503,11 +503,10 @@ fn hash_voxel(layout: &VoxelLayout, p: &[f64; 3]) -> Option<[i32; 3]> {
 /// The first point (input order) of each voxel of side `voxel_size` (grid
 /// origin at 0, keys as [`VoxelLayout::key_from_point`]), returned in
 /// hash-table order: deterministic and spatially decorrelated, like KISS-ICP's
-/// downsampling. A sorted order biases a second, coarser pass towards one voxel
-/// edge: in `examples/lidar_odometry` on KITTI 07, input (scan) order gives
-/// drift 0.79 % and [`super::voxel_downsample`]'s ascending-key order 0.835 %
-/// (ATE 0.520 m), against 0.749 % (ATE 0.412 m) for this order. Points outside
-/// the key range or not finite are dropped.
+/// downsampling. A sorted order (such as [`super::voxel_downsample`]'s) biases
+/// a second, coarser pass towards one voxel edge and raises odometry drift
+/// (measured in `docs/benchmark-lidar.md`). Points outside the key range or not
+/// finite are dropped.
 ///
 /// # Arguments
 ///
