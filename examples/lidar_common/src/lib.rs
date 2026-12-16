@@ -85,12 +85,18 @@ mod tests {
         assert!(!dir.join("viz.json").exists());
 
         std::fs::remove_dir(dir.join("map.f32"))?;
+        // Retry with other poses: the failed run's `poses.f32` must be replaced.
+        let poses = [[-1.5, 0.25, 2.0], [3.0, -4.0, 0.5]];
         write_viz(&dir, 3, &poses, &map, &scans)?;
         assert_eq!(
             std::fs::read_to_string(dir.join("viz.json"))?,
             r#"{"dims":3,"poses":2,"map":1,"scans":[[1,1]]}"#
         );
-        assert_eq!(std::fs::metadata(dir.join("poses.f32"))?.len(), 2 * 12);
+        let bytes = std::fs::read(dir.join("poses.f32"))?;
+        let (rows, rest) = bytes.as_chunks::<4>();
+        assert!(rest.is_empty());
+        let decoded: Vec<f32> = rows.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        assert_eq!(decoded, [-1.5, 0.25, 2.0, 3.0, -4.0, 0.5]);
         assert_eq!(std::fs::metadata(dir.join("map.f32"))?.len(), 12);
         assert_eq!(std::fs::metadata(dir.join("scans.f32"))?.len(), 12);
         std::fs::remove_dir_all(&dir)
