@@ -17,7 +17,7 @@
 //! express the alternated, event-timed min-of-rounds protocol. Arguments
 //! (cargo passes `--bench`) are ignored.
 
-use std::{sync::Arc, time::Instant};
+use std::{hint::black_box, sync::Arc, time::Instant};
 
 use cudarc::driver::{sys::CUevent_flags, CudaContext, CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError, ImageSize};
@@ -112,7 +112,7 @@ struct CpuOp<const C: usize, const D: usize> {
 
 impl<const C: usize, const D: usize> CpuRun for CpuOp<C, D> {
     fn run(&mut self) {
-        (self.f)(&self.src, &mut self.dst).expect("cpu op");
+        (self.f)(black_box(&self.src), black_box(&mut self.dst)).expect("cpu op");
     }
     fn output(&self) -> &[u8] {
         self.dst.as_slice()
@@ -156,7 +156,13 @@ fn time_gpu(
     for _ in 0..ROUNDS {
         start.record(stream).expect("record");
         for _ in 0..ITERS {
-            (case.gpu)(stream, src, dst, size).expect("launch");
+            (case.gpu)(
+                black_box(stream),
+                black_box(src),
+                black_box(dst),
+                black_box(size),
+            )
+            .expect("launch");
         }
         end.record(stream).expect("record");
         stream.synchronize().expect("sync");
@@ -216,6 +222,7 @@ fn main() {
         let mut dst = stream.alloc_zeros::<u8>(cpu.output().len()).expect("alloc");
         (case.gpu)(&stream, &src, &mut dst, size).expect("launch");
         let out = stream.clone_dtoh(&dst).expect("dtoh");
+        stream.synchronize().expect("sync");
         assert_eq!(out, cpu.output(), "{} GPU != CPU at {w}x{h}", case.op);
         for _ in 0..WARMUP {
             (case.gpu)(&stream, &src, &mut dst, size).expect("warmup");

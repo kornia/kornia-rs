@@ -21,6 +21,20 @@ fn sepia_q8(rgb: u32) -> u32 {
 
 /// Apply the Q8 sepia matrix to four interleaved RGB8 pixels per thread.
 ///
+/// # Arguments
+///
+/// * `src` - Device pointer to the interleaved RGB8 input.
+/// * `dst` - Device pointer to the interleaved RGB8 sepia output.
+/// * `npixels` - Total number of pixels to process.
+///
+/// # Returns
+///
+/// Writes the result to `dst` and returns no value.
+///
+/// # Errors
+///
+/// The kernel reports no errors directly. The host launcher validates the buffers.
+///
 /// # Safety
 ///
 /// `launch_map` checks that both pointers are word-aligned, each buffer spans

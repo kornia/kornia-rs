@@ -279,6 +279,7 @@ mod tests {
             let mut output = stream.clone_htod(&vec![SENTINEL; 3 * n + GUARD_LEN])?;
             launch(&input, &mut output, n)?;
             let actual = stream.clone_dtoh(&output)?;
+            stream.synchronize()?;
             let (pixels, guard) = actual.split_at(3 * n);
             assert_eq!(pixels, expected.as_slice(), "{w}x{h}");
             assert_eq!(guard, [SENTINEL; GUARD_LEN], "write past {n} pixels");
@@ -319,7 +320,9 @@ mod tests {
                 Err(CudaColorError::TooManyPixels { npixels }) if npixels == n
             ));
         }
-        assert_eq!(stream.clone_dtoh(&dst)?, [0x5a; 12]);
+        let actual = stream.clone_dtoh(&dst)?;
+        stream.synchronize()?;
+        assert_eq!(actual, [0x5a; 12]);
         Ok(())
     }
 
