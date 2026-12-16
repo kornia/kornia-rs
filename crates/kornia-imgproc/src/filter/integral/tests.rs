@@ -243,6 +243,7 @@ mod cuda {
         assert_device_matches_cpu::<1>(1920, 1080, vec![255; 1920 * 1080]);
         assert_device_matches_cpu::<1>(1920, 1080, pattern(1920 * 1080));
         assert_device_matches_cpu::<3>(641, 359, pattern(641 * 359 * 3));
+        assert_device_matches_cpu::<2>(129, 61, pattern(129 * 61 * 2));
         assert_device_matches_cpu::<4>(97, 53, pattern(97 * 53 * 4));
         assert_device_matches_cpu::<3>(1, 300, pattern(300 * 3));
         assert_device_matches_cpu::<3>(300, 1, pattern(300 * 3));
@@ -252,6 +253,19 @@ mod cuda {
     #[test]
     fn test_integral_image_u8_cuda_wraps() {
         assert_device_matches_cpu::<1>(4200, 4200, vec![255; 4200 * 4200]);
+        assert_device_matches_cpu::<3>(4200, 4200, vec![255; 4200 * 4200 * 3]);
+    }
+
+    /// The launcher rejects host images, also empty ones.
+    #[test]
+    fn test_integral_image_u8_cuda_rejects_host_images() {
+        let stream = stream();
+        for (w, h) in [(0, 4), (3, 2)] {
+            let src = Image::<u8, 1>::new(size(w, h), pattern(w * h)).unwrap();
+            let mut dst = Image::<u32, 1>::from_size_val(src.size(), 0).unwrap();
+            let err = launch_integral_image_u8_cuda(&src, &mut dst, &stream).unwrap_err();
+            assert!(matches!(err, ImageError::Cuda(_)), "{w}x{h}: {err:?}");
+        }
     }
 
     #[test]

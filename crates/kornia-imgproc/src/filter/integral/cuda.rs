@@ -170,10 +170,11 @@ where
 // `integral_image_two_pass`); both add in the same order per channel, so the
 // tables are equal.
 static INTEGRAL_U32_SRC: &str = r#"
-// One thread per row. The channel count is a runtime argument, so this
-// handles any C: one sweep over the row per channel, one accumulator. Offsets
-// are size_t: an image may exceed 2^32 elements, and 64-bit offsets measured
-// faster than 32-bit ones (RTX 4050, 1080p, 0.77 vs 0.83 ms).
+// One thread per row. Each channel adds left to right, as on the CPU. 1 and 3
+// channels walk the row pixel by pixel with one accumulator per channel; any
+// other channel count takes one strided sweep of the row per channel (the
+// channel count is a runtime argument). Offsets are size_t: an image may have
+// more than 2^32 elements.
 extern "C" __global__ void integral_h_u8_u32(
     const unsigned char* __restrict__ src,
     unsigned int* __restrict__ dst,
@@ -185,12 +186,32 @@ extern "C" __global__ void integral_h_u8_u32(
     if (y >= h) return;
 
     size_t row = (size_t)y * w * c;
-    for (unsigned int ch = 0; ch < c; ++ch) {
+    if (c == 1) {
         unsigned int sum = 0u;
         for (unsigned int x = 0; x < w; ++x) {
-            size_t i = row + (size_t)x * c + ch;
+            size_t i = row + x;
             sum += (unsigned int)src[i];
             dst[i] = sum;
+        }
+    } else if (c == 3) {
+        unsigned int sum0 = 0u, sum1 = 0u, sum2 = 0u;
+        for (unsigned int x = 0; x < w; ++x) {
+            size_t i = row + (size_t)x * 3;
+            sum0 += (unsigned int)src[i];
+            sum1 += (unsigned int)src[i + 1];
+            sum2 += (unsigned int)src[i + 2];
+            dst[i] = sum0;
+            dst[i + 1] = sum1;
+            dst[i + 2] = sum2;
+        }
+    } else {
+        for (unsigned int ch = 0; ch < c; ++ch) {
+            unsigned int sum = 0u;
+            for (unsigned int x = 0; x < w; ++x) {
+                size_t i = row + (size_t)x * c + ch;
+                sum += (unsigned int)src[i];
+                dst[i] = sum;
+            }
         }
     }
 }
@@ -284,9 +305,9 @@ fn integral_u32_kernels(ctx: &Arc<CudaContext>) -> Result<Arc<IntegralU32Kernels
 ///
 /// - [`ImageError::InvalidImageSize`] if `src` and `dst` dimensions differ;
 ///   `dst` is not modified.
-/// - [`ImageError::Cuda`] if either image is not a typed device image, if its
-///   width or height, or the element count of one row, exceeds `u32::MAX`, or
-///   if compiling or launching the kernels fails.
+/// - [`ImageError::Cuda`] if either image is not a typed device image (also
+///   when it is empty), if its width or height, or the element count of one
+///   row, exceeds `u32::MAX`, or if compiling or launching the kernels fails.
 pub fn integral_image_u8_cuda<const C: usize>(
     src: &Image<u8, C>,
     dst: &mut Image<u32, C>,
@@ -295,6 +316,7 @@ pub fn integral_image_u8_cuda<const C: usize>(
     check_size(src, dst)?;
     let (w, h) = dims_u32(src)?;
     let c = u32::try_from(C).map_err(|_| ImageError::Cuda("too many channels".into()))?;
+    let (src_slice, dst_slice) = device_slices!(src, dst);
     if w == 0 || h == 0 || c == 0 {
         return Ok(());
     }
@@ -304,7 +326,6 @@ pub fn integral_image_u8_cuda<const C: usize>(
     })?;
 
     let kernels = integral_u32_kernels(stream.context())?;
-    let (src_slice, dst_slice) = device_slices!(src, dst);
 
     // Pass 1: per-row prefix sum (one thread per row).
     kernels
