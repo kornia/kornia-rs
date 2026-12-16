@@ -65,3 +65,34 @@ pub fn write_viz(
     );
     replace_file(&dir.join("viz.json"), index.as_bytes())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::write_viz;
+
+    #[test]
+    fn failed_export_leaves_no_index_and_a_retry_recovers() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lidar_common_viz_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("viz.json"), b"stale")?;
+        // A directory at `map.f32` makes its rename fail.
+        std::fs::create_dir(dir.join("map.f32"))?;
+        let poses = [[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]];
+        let map = [[4.0, 5.0, 6.0]];
+        let scans = vec![(1, vec![[7.0, 8.0, 9.0]])];
+        assert!(write_viz(&dir, 3, &poses, &map, &scans).is_err());
+        assert!(!dir.join("viz.json").exists());
+
+        std::fs::remove_dir(dir.join("map.f32"))?;
+        write_viz(&dir, 3, &poses, &map, &scans)?;
+        assert_eq!(
+            std::fs::read_to_string(dir.join("viz.json"))?,
+            r#"{"dims":3,"poses":2,"map":1,"scans":[[1,1]]}"#
+        );
+        assert_eq!(std::fs::metadata(dir.join("poses.f32"))?.len(), 2 * 12);
+        assert_eq!(std::fs::metadata(dir.join("map.f32"))?.len(), 12);
+        assert_eq!(std::fs::metadata(dir.join("scans.f32"))?.len(), 12);
+        std::fs::remove_dir_all(&dir)
+    }
+}
