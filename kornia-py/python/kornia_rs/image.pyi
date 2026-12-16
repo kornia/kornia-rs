@@ -123,6 +123,21 @@ class Image:
         get an independent, writable buffer, copy the result yourself."""
         ...
     @staticmethod
+    def from_arrow(obj: Any) -> Image:
+        """Import row 0 from an Arrow C Data Interface producer or capsule pair as a read-only zero-copy Image.
+
+        Callers must pass capsules from a trusted, conforming producer; both capsules are consumed
+        before layout validation, so request fresh capsules to retry after failure.
+
+        Args:
+            obj: ``__arrow_c_array__()`` producer or ``(schema_capsule, array_capsule)`` tuple with
+                positional ``(UInt32, UInt32, UInt32, Binary)`` fields ``(width, height, channels, data)``.
+
+        Returns:
+            Read-only ``Image`` borrowing row 0 zero-copy. Raises ``RuntimeError`` without the
+            ``arrow`` feature, ``TypeError`` on wrong input types, or ``ValueError`` if invalid/consumed."""
+        ...
+    @staticmethod
     def load(path: str) -> Image: ...
     @staticmethod
     def decode(data: bytes, mode: str = ...) -> Image: ...
