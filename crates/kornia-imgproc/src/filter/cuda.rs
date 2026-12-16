@@ -277,9 +277,12 @@ mod tests {
     }
 
     /// u8 blurs must be byte-exact vs the CPU paths for BOTH selector
-    /// branches (binomial 3x3 and general Q8) and both u8 ops.
+    /// branches (binomial 3x3 and general Q8, at k=3 and k=5) and both u8 ops.
     #[test]
     fn u8_blurs_device_equal_host_byte_exact() {
+        use crate::filter::ops::{blur_u8_path, BlurU8Path};
+        assert_eq!(blur_u8_path(3, 3, 0.85, 0.85), BlurU8Path::Binomial3);
+        assert_eq!(blur_u8_path(3, 3, 1.0, 1.0), BlurU8Path::GeneralQ8);
         let stream = default_stream();
         for (w, h) in [(64usize, 48usize), (67, 43)] {
             let src = Image::<u8, 1>::new(sized(w, h), pattern_u8(w * h)).unwrap();
@@ -287,16 +290,19 @@ mod tests {
             let d_src = src.to_cuda(&stream).unwrap();
             let d_src3 = src3.to_cuda(&stream).unwrap();
 
-            // Binomial branch (k=3, sigma 1.0).
-            let mut cpu = Image::<u8, 1>::from_size_val(sized(w, h), 0).unwrap();
-            gaussian_blur_u8(&src, &mut cpu, (3, 3), (1.0, 1.0)).unwrap();
-            let mut d_dst = Image::<u8, 1>::zeros_cuda(sized(w, h), &stream).unwrap();
-            gaussian_blur_u8(&d_src, &mut d_dst, (3, 3), (1.0, 1.0)).unwrap();
-            assert_eq!(
-                d_dst.to_host_owned().unwrap().as_slice(),
-                cpu.as_slice(),
-                "binomial {w}x{h}"
-            );
+            // Binomial branch (k=3, sigma 0.85) and general Q8 branch (k=3,
+            // sigma 1.0).
+            for sigma in [0.85f32, 1.0] {
+                let mut cpu = Image::<u8, 1>::from_size_val(sized(w, h), 0).unwrap();
+                gaussian_blur_u8(&src, &mut cpu, (3, 3), (sigma, sigma)).unwrap();
+                let mut d_dst = Image::<u8, 1>::zeros_cuda(sized(w, h), &stream).unwrap();
+                gaussian_blur_u8(&d_src, &mut d_dst, (3, 3), (sigma, sigma)).unwrap();
+                assert_eq!(
+                    d_dst.to_host_owned().unwrap().as_slice(),
+                    cpu.as_slice(),
+                    "k3 sigma {sigma} {w}x{h}"
+                );
+            }
 
             // General Q8 branch (k=5).
             let mut cpu = Image::<u8, 3>::from_size_val(sized(w, h), 0).unwrap();
