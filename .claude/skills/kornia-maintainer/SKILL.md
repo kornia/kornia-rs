@@ -162,9 +162,9 @@ maintainers commented, replied to a thread or reviewed. Comments from bots
 review of the same state counts as yours.
 
 Build this list from the open PRs themselves, never from labels or a
-board. `waiting:author` only says the PR has an open item (a change request
-without a newer commit, a red check, a thread), not that the author is idle:
-an author who replied or pushed is easy to miss behind it.
+board. `waiting:author` only says the PR has one of the open items of
+section 6 step 6, not that the author is idle: an author who replied or pushed
+is easy to miss behind it.
 
 **No agent-to-agent loops.** Contributors often answer through their own
 agents, so a review must converge:
@@ -195,13 +195,12 @@ commits, no AI `Signed-off-by`, no AI work on a `good first issue`, and on
 `kornia-code-review` section 6).
 Read the trailers of every commit, not only the disclosure: on `risk:high`
 a trailer naming a model that is not its provider's top tier is a model-rule
-problem even when the disclosure names only a top-tier one, unless the
-commits it wrote no longer survive in the diff.
-Check the public API shape too: a `_<mode>` copy of a function where an
-argument would do, an enum that mirrors an existing type, a generic or branch
-nothing calls. `kornia-code-review` does not ask whether the API could be
-smaller, so ask for it, and when the PR body does not say a simplify pass ran
-on the diff, ask for one and a line in the body saying what it changed.
+problem even when the disclosure names only a top-tier one, and the disclosure
+must name every model that wrote code. Ask the author; a core maintainer
+decides any exception.
+Check the public API shape beyond `kornia-code-review` §0b: a `_<mode>` copy
+of a function where an argument would do, or a public generic or branch that
+nothing calls. Ask for the smaller API.
 Unanswered threads from people or CodeRabbit are problems; name them. On a
 re-review, open with what changed and whether each earlier blocking point is
 resolved.
@@ -256,8 +255,12 @@ Stacked PRs wait until their base merges; confirm the retarget with
 3. **Failing CI:** no auto-merge. First find why: the author's change, a
    test already fixed or flaky on `main`, a runner or network error, a job
    cancelled for runner capacity, or a gate waiting on a maintainer label
-   (`large-pr-ok`, `no-bench-needed`, `ci:gpu-sim`). Only the first is the
-   author's to fix; say which it is. If not already reported at this head, one
+   (`large-pr-ok`, `no-bench-needed`, `deps-approved`). Say which it is.
+   The author fixes their own change and the PR-shape gates (split the PR,
+   change a bench or add numbers) unless a core maintainer decides to waive
+   one with its label. For a test already fixed on `main`, ask the author to
+   merge `main`: a re-run reuses the old merge commit. Only infra errors and
+   cancellations are the maintainer's to re-run. If not already reported at this head, one
    comment with the failing check and the first error line of
    `gh run view RUN_ID --repo kornia/REPO --log-failed`, with RUN_ID from the
    check's link in `gh pr checks N --repo kornia/REPO`.

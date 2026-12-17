@@ -178,10 +178,10 @@ chunk_size must not be zero
 ## Diff
 
 ```diff
-diff --git b/crates/kornia-imgproc/src/distance_transform.rs a/crates/kornia-imgproc/src/distance_transform.rs
+diff --git a/crates/kornia-imgproc/src/distance_transform.rs b/crates/kornia-imgproc/src/distance_transform.rs
 index 069db42c..dc9a2938 100644
---- b/crates/kornia-imgproc/src/distance_transform.rs
-+++ a/crates/kornia-imgproc/src/distance_transform.rs
+--- a/crates/kornia-imgproc/src/distance_transform.rs
++++ b/crates/kornia-imgproc/src/distance_transform.rs
 @@ -1,4 +1,5 @@
  use crate::parallel::prelude::*;
 +use crate::parallel::{par_row_chunks, par_rows_exact_mut};
@@ -254,10 +254,10 @@ index 069db42c..dc9a2938 100644
 +        Ok(())
 +    }
  }
-diff --git b/crates/kornia-imgproc/src/histogram.rs a/crates/kornia-imgproc/src/histogram.rs
+diff --git a/crates/kornia-imgproc/src/histogram.rs b/crates/kornia-imgproc/src/histogram.rs
 index cfaaacea..21c8a75c 100644
---- b/crates/kornia-imgproc/src/histogram.rs
-+++ a/crates/kornia-imgproc/src/histogram.rs
+--- a/crates/kornia-imgproc/src/histogram.rs
++++ b/crates/kornia-imgproc/src/histogram.rs
 @@ -1,6 +1,8 @@
  use crate::parallel::prelude::*;
  use kornia_image::{Image, ImageError};
@@ -306,4 +306,4 @@ new file mode 100644
 +For images with zero width or height, `DistanceTransformExecutor::execute` returns an empty image of the same size and `compute_histogram` leaves the histogram unchanged.
 ```
 
-<!-- skill_evals.py sync: 3283ab13729e9c01 -->
+<!-- skill_evals.py sync: fdee914f9ee441df -->
