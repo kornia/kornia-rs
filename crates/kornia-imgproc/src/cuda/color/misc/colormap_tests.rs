@@ -59,9 +59,10 @@ fn gpu_colormap(
 }
 
 /// Whether the last colormap launch on this thread ran the cuda-oxide
-/// kernel (4 px/thread) or the NVRTC one (1 px/thread).
+/// kernel (4 px/thread) or the NVRTC one (1 px/thread). Takes the record, so a
+/// call that skipped the launcher can't pass on the launch before it.
 fn last_launch_was_oxide() -> bool {
-    match LAST_LAUNCH.get() {
+    match LAST_LAUNCH.take() {
         Some(PxPerThread::Four) => true,
         Some(PxPerThread::One) => false,
         None => panic!("no colormap launch on this thread"),

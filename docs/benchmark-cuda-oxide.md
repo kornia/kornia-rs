@@ -213,15 +213,18 @@ thread goes byte by byte over 4 pixels one block stride apart.
   | (1, 1) | 0.2535 (0.3108; 0.82) | 0.0538 (0.0624; 0.86) | 0.0053 (0.0053; 1.00) |
 
   With each thread on 4 pixels in a row instead, as in the word path, these
-  took 0.89-0.92 ms at 4K (6 runs).
+  took 0.89-0.92 ms at 4K (6 runs). Loading all four pixels before the first
+  store is not a clear gain: against the kernel above, 0.89-1.04x at 4K but
+  1.06-1.15x at 1080p (6 runs).
 - **The 4K ratio depends on this laptop's state.** On 2026-12-09 the same
   comparison (`823a292` vs main `505e2df`) gave 0.191 vs 0.207 ms at 4K (0.92)
   and 0.0113 vs 0.0235 ms at 1080p (0.48), with 4K minima in two groups. Both
-  sides of it, rebuilt (`c5fa6d8` and `505e2df`) and interleaved on 2026-12-17
-  with `7893acb` and main `149add3` (16 runs), matched those within 0.1% at 4K
-  and 1080p, at 0.63 and 0.50. So the code on neither side changed speed; the
-  machine did, for a cause not established. This kernel was faster in every
-  session, by about 2x at 1080p; the size of the 4K gain needs the Orin run.
+  sides of it were rebuilt and interleaved in one session on 2026-12-17 (16
+  runs) with `7893acb` and main `149add3`. In that session `c5fa6d8` and
+  `7893acb` were within 0.1% of each other at 4K and 1080p, and so were the two
+  mains: 0.63 and 0.50. So the code on neither side changed speed; the machine
+  did, for a cause not established. This kernel was faster in every session,
+  by about 2x at 1080p; the size of the 4K gain needs the Orin run.
 - **vs NPP and OpenCV CUDA.** NPP 13.2.0 `nppiLUTPalette_8u24u_C1R_Ctx` and
   OpenCV 5.1.0 `cv::cuda` (Arch package `opencv-cuda` 5.1.0-4), with the
   palette set to the public CPU `apply_colormap` output (Jet) for the 256x1
