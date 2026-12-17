@@ -15,11 +15,12 @@ description: Use before designing a new public function, trait, config struct or
 - Use a sealed trait when compile-time dispatch is required. Implement only
   the dtypes the operation supports. Avoid blanket floating-point impls that
   need specialization.
-- Keep the public surface small. A mode or option (interpolation, border,
+- Keep new public surface small. A mode or option (interpolation, border,
   normalization) is an argument, using an existing enum such as
-  `InterpolationMode`, not a second function with a `_<mode>` suffix. A
-  generic, branch or helper that nothing outside its crate needs is
-  `pub(crate)`.
+  `InterpolationMode`, not a second function with a `_<mode>` suffix. Dtype
+  fast paths (`warp_affine_u8`) and `_in` allocation constructors are not
+  modes. A generic, branch or helper that nothing outside its crate needs is
+  `pub(crate)`. This governs new API; renaming existing API is its own PR.
 - Reuse each crate's `thiserror` error enum and return contextual failures.
   Fallible constructors return `Result`.
 - Configuration documents units and coordinate frames. Return domain types
