@@ -7,6 +7,7 @@ pub(crate) mod numpy_view;
 // Feature modules (alphabetical)
 mod algebra;
 mod apriltag;
+mod arrow;
 mod augmentations;
 mod ba;
 mod ba_affine;
