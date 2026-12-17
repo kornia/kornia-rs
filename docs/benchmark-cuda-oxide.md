@@ -136,17 +136,30 @@ unaligned `src`/`dst` aliases.
   and 1080p (medians of 16 runs). So the code on neither side changed speed; the
   machine did, for a cause not established. This kernel was faster in both
   sessions, by about 2x at 1080p; the size of the 4K gain needs the Orin run.
-- **vs NPP** `nppiLUTPalette_8u24u_C1R_Ctx` (NPP 13.2.0), with the palette set
-  to the public CPU `apply_colormap` output (Jet) for the 256x1 image
-  0..=255, and NPP's output checked byte for byte against it. A separate
-  binary (`nvcc -O2 -arch=sm_89`) times it with the same protocol, alternated
-  with this bench at `7893acb`, 6 runs, alternating which binary goes first.
-  Both time the launches between CUDA events. Median of the run minima, ms,
-  this kernel vs NPP: 4K 0.1923 vs 0.2563 (0.75x), 1080p 0.0332 vs 0.0654
-  (0.51x), 320x240 0.0045 vs 0.0073 (0.62x).
-- **vs OpenCV** 5.1.0 (`opencv-python-headless`, CPU), on the same input with
-  the same protocol in Python; both operations' outputs equal the CPU path's
-  (in BGR order). Fastest cycle, ms, 1 thread / 16 threads: `applyColorMap`
+- **vs NPP and OpenCV CUDA.** NPP 13.2.0 `nppiLUTPalette_8u24u_C1R_Ctx` and
+  OpenCV 5.1.0 `cv::cuda` (Arch package `opencv-cuda` 5.1.0-4), with the
+  palette set to the public CPU `apply_colormap` output (Jet) for the 256x1
+  image 0..=255. Each is a separate binary with this bench's protocol, timing
+  the calls between CUDA events on a user stream, and its output is checked
+  byte for byte against the palette. OpenCV has no CUDA `applyColorMap`, and
+  its CUDA `LookUpTable` rejects a 3-channel table on a 1-channel source, so
+  its arm is `cvtColor(COLOR_GRAY2RGB)` and then the LUT. The binaries were
+  interleaved with this bench (`7893acb`) over 8 runs, rotating the order.
+  Median of the 8 run minima, ms; the factor is this kernel's time over the
+  library's:
+
+  | | this kernel | NPP | OpenCV CUDA, GRAY2RGB + LUT | its LUT step alone |
+  |---|---:|---:|---:|---:|
+  | 3840x2160 | 0.1920 | 0.2564 (0.75x) | 0.9200 (0.21x) | 0.6056 (0.32x) |
+  | 1920x1080 | 0.0332 | 0.0654 (0.51x) | 0.2235 (0.15x) | 0.1551 (0.21x) |
+  | 320x240 | 0.00445 | 0.0073 (0.61x) | 0.0158 (0.28x) | 0.0099 (0.45x) |
+
+  The last column times the LUT on a source that already has 3 channels.
+  Three 1-channel LUTs and a `merge` are slower (1.162 ms at 4K), and rows
+  padded to 256 bytes change OpenCV's times by less than 1%.
+- **vs OpenCV on the CPU** 5.1.0 (`opencv-python-headless`), on the same
+  input with the same protocol in Python; both operations' outputs equal the
+  CPU path's (in BGR order). Fastest cycle, ms, 1 thread / 16 threads: `applyColorMap`
   (allocates its output) 4.04 / 0.80 at 4K, 1.09 / 0.29 at 1080p, 0.169 /
   0.152 at 320x240; `LUT` on a 3-channel input into a preallocated `dst`
   9.60 / 1.55, 2.38 / 0.38, 0.087 / 0.087. kornia's CPU path (1 thread):
