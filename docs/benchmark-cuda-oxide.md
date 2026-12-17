@@ -6,7 +6,7 @@ One row per kernel (and arch), plus a short section. Method:
 | Kernel | Arch | Byte-exact vs CPU | GPU 4K (ms) | CPU 4K (ms) | vs main's NVRTC (4K) |
 |---|---|---|---:|---:|---:|
 | `gray_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.346 | 1.24-2.29 | 0.999 min, 0.998 median (clocks locked) |
-| `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes (Orin pending) | 0.192 | 1.21-1.36 | 0.63 (median of 16 run minima, clocks unlocked; 0.92 on 2026-12-09) |
+| `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes (Orin pending) | 0.192 | 1.23-1.36 | 0.63 (median of 16 run minima, clocks unlocked; 0.92 on 2026-12-09) |
 
 ## System
 
@@ -95,23 +95,25 @@ unaligned `src`/`dst` aliases.
   1920x1080+3 with a sentinel past `3 * npixels`; images 1x1, 1x7, 7x1,
   1x4099, 4099x1, 33x17, 255x3 and 1919x1081 through device
   `apply_colormap`), `apply_colormap_u8_degenerate_npixels` (zero and
-  overflowing counts return `Err`), `apply_colormap_u8_empty_device_shapes`,
+  overflowing counts return `Err`),
   `apply_colormap_u8_nvrtc_fallback_bit_exact` and
   `apply_colormap_u8_misaligned_alias` (`src`/`dst` offsets (1, 0), (0, 1)
   and (3, 2) through the public launcher, which sends them to the NVRTC
   kernel; sentinels around `dst`).
   Using pixel 2's LUT word for pixel 3 in the word path, or writing G into B
   in the byte tail, fails `_bit_exact`; sending unaligned buffers to the oxide
-  kernel faults (`CUDA_ERROR_MISALIGNED_ADDRESS`).
+  kernel faults (`CUDA_ERROR_MISALIGNED_ADDRESS`). With real PTX on sm_75 or
+  newer, `_bit_exact` also fails if any launch ran the NVRTC kernel, so a
+  failed module load can't pass as parity.
 - **Codegen:** `ptxas -arch=<arch> -v` (CUDA 13.5) on `kernels.ptx`, entry
   `apply_colormap_u8`, for sm_75, sm_87 and sm_89: 22 registers, 0 bytes stack
   frame, 0 bytes spill stores and loads.
 - **System:** RTX 4050 Laptop GPU (sm_89, 6 GB, on AC), driver 620.85.02, CUDA
   13.5, clocks unlocked; CPU arm i7-13620H, AVX2, 1 thread. NVML samples during
-  the A/B below: SM clock 1350-2130 MHz (10th to 90th percentile), enforced
-  power limit 40-45 W, with the power cap and thermal slowdown active for part
-  of the runs. No Orin here: its row is for a maintainer's run.
-- **vs main's NVRTC kernel** (`bc362b1`, this branch with `main` merged, vs
+  the colormap rows of the A/B below: SM clock 1470-2130 MHz (10th to 90th
+  percentile), enforced power limit 40-46 W, with the power cap and thermal
+  slowdown active for part of the runs. No Orin here: its row is for a maintainer's run.
+- **vs main's NVRTC kernel** (`7893acb`, this branch with `main` merged, vs
   main `149add3`; built as the `--base` half of `orin-test-bench.sh` does, in
   separate worktrees and target dirs with the same bench file; binaries
   interleaved, 16 runs of 5 cycles, 2026-12-17). Median of the 16 run minima,
@@ -119,13 +121,13 @@ unaligned `src`/`dst` aliases.
 
   | | this kernel | main | ratio |
   |---|---:|---:|---:|
-  | 3840x2160 | 0.1925 (0.1919-0.1979) | 0.3061 (0.3048-0.3063) | 0.63 |
-  | 1920x1080 | 0.0332 (0.0330-0.0333) | 0.0659 (0.0656-0.0660) | 0.50 |
-  | 320x240 | 0.0044 (0.0044-0.0044) | 0.0052 (0.0051-0.0052) | 0.85 |
+  | 3840x2160 | 0.1923 (0.1920-0.1927) | 0.3063 (0.3062-0.3064) | 0.63 |
+  | 1920x1080 | 0.0332 (0.0332-0.0333) | 0.0660 (0.0659-0.0660) | 0.50 |
+  | 320x240 | 0.0045 (0.0044-0.0045) | 0.0052 (0.0052-0.0053) | 0.87 |
 
-  The ratio of paired run minima is 0.63-0.65 at 4K, 0.50-0.51 at 1080p and
-  0.85-0.86 at 320x240. The unchanged `gray_from_rgb_u8` rows of the same runs
-  are within 1% of each other at 4K and 1080p.
+  The ratio of paired run minima is 0.63 at 4K, 0.50-0.51 at 1080p and
+  0.85-0.87 at 320x240. The unchanged `gray_from_rgb_u8` rows of the same runs
+  are within 0.5% of each other at 4K and 1080p.
 - **The 4K ratio depends on this laptop's state.** On 2026-12-09 the same
   comparison (`823a292` vs main `505e2df`) gave 0.191 vs 0.207 ms at 4K (0.92)
   and 0.0113 vs 0.0235 ms at 1080p (0.48), with 4K minima in two groups. Both
@@ -138,14 +140,14 @@ unaligned `src`/`dst` aliases.
   to the public CPU `apply_colormap` output (Jet) for the 256x1 image
   0..=255, and NPP's output checked byte for byte against it. A separate
   binary (`nvcc -O2 -arch=sm_89`) times it with the same protocol, alternated
-  with this bench at `bc362b1`, 6 runs, alternating which binary goes first.
+  with this bench at `7893acb`, 6 runs, alternating which binary goes first.
   Both time the launches between CUDA events. Median of the run minima, ms,
-  this kernel vs NPP: 4K 0.1922 vs 0.2565 (0.75x), 1080p 0.0332 vs 0.0653
-  (0.51x), 320x240 0.0044 vs 0.0073 (0.60x).
+  this kernel vs NPP: 4K 0.1923 vs 0.2563 (0.75x), 1080p 0.0332 vs 0.0654
+  (0.51x), 320x240 0.0045 vs 0.0073 (0.62x).
 - **vs OpenCV** 5.1.0 (`opencv-python-headless`, CPU), on the same input with
   the same protocol in Python; both operations' outputs equal the CPU path's
   (in BGR order). Fastest cycle, ms, 1 thread / 16 threads: `applyColorMap`
   (allocates its output) 4.04 / 0.80 at 4K, 1.09 / 0.29 at 1080p, 0.169 /
   0.152 at 320x240; `LUT` on a 3-channel input into a preallocated `dst`
   9.60 / 1.55, 2.38 / 0.38, 0.087 / 0.087. kornia's CPU path (1 thread):
-  1.21-1.36, 0.27-0.29, 0.010-0.013.
+  1.23-1.36, 0.27-0.28, 0.010-0.011.
