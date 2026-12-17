@@ -57,3 +57,51 @@ pub unsafe fn gray_from_rgb_u8(src: *const u8, dst: *mut u8, npixels: u32) {
         }
     }
 }
+
+/// RGB8 -> BGR8 (swap R and B), 4 px/thread: three u32 loads, three u32
+/// stores; the final partial quad falls back to bytes.
+///
+/// # Safety
+///
+/// `src` and `dst` each hold `3 * npixels` bytes, both 4-byte aligned
+/// (cudarc allocations are 256-byte aligned), and `3 * npixels <= u32::MAX`.
+/// `launch_map` checks the lengths and the range.
+#[kernel]
+pub unsafe fn bgr_from_rgb_u8(src: *const u8, dst: *mut u8, npixels: u32) {
+    let q = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
+    let nquads = (npixels + 3) / 4;
+    if q >= nquads {
+        return;
+    }
+
+    let p = q * 4;
+    // SAFETY: `p + 4 <= npixels` bounds the word path and `i < npixels` the
+    // byte tail, within the lengths and 4-byte alignment launch_map checks.
+    unsafe {
+        if p + 4 <= npixels {
+            let s32 = src as *const u32;
+            let w0 = *s32.add((q * 3) as usize);
+            let w1 = *s32.add((q * 3 + 1) as usize);
+            let w2 = *s32.add((q * 3 + 2) as usize);
+            // w0 = r0 g0 b0 r1 | w1 = g1 b1 r2 g2 | w2 = b2 r3 g3 b3
+            let (r0, g0, b0, r1) = (w0 & 0xFF, (w0 >> 8) & 0xFF, (w0 >> 16) & 0xFF, w0 >> 24);
+            let (g1, b1, r2, g2) = (w1 & 0xFF, (w1 >> 8) & 0xFF, (w1 >> 16) & 0xFF, w1 >> 24);
+            let (b2, r3, g3, b3) = (w2 & 0xFF, (w2 >> 8) & 0xFF, (w2 >> 16) & 0xFF, w2 >> 24);
+            // o0 = b0 g0 r0 b1 | o1 = g1 r1 b2 g2 | o2 = r2 b3 g3 r3
+            let d32 = dst as *mut u32;
+            *d32.add((q * 3) as usize) = b0 | (g0 << 8) | (r0 << 16) | (b1 << 24);
+            *d32.add((q * 3 + 1) as usize) = g1 | (r1 << 8) | (b2 << 16) | (g2 << 24);
+            *d32.add((q * 3 + 2) as usize) = r2 | (b3 << 8) | (g3 << 16) | (r3 << 24);
+        } else {
+            for i in p..npixels {
+                let s = (i * 3) as usize;
+                let r = *src.add(s);
+                let g = *src.add(s + 1);
+                let bl = *src.add(s + 2);
+                *dst.add(s) = bl;
+                *dst.add(s + 1) = g;
+                *dst.add(s + 2) = r;
+            }
+        }
+    }
+}
