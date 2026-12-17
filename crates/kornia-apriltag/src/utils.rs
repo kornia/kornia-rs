@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn test_value_for_pixel() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = read_image_png_mono8(crate::test_data("apriltag.png"))?;
 
         // Expected values updated for C-equivalent sampling (no -0.5 offset).
         // At integer coordinates, bilinear reduces to exact pixel value.

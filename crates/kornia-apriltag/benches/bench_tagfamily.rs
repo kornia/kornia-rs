@@ -1,3 +1,4 @@
+#[cfg(not(windows))]
 use apriltag::DetectorBuilder;
 use criterion::{criterion_group, criterion_main, Criterion};
 use kornia_apriltag::{family::TagFamilyKind, AprilTagDecoder, DecodeTagsConfig};
@@ -8,8 +9,10 @@ const IMG_SIZE: ImageSize = ImageSize {
     height: 533,
 };
 
+#[cfg(not(windows))]
 const BITS_CORRECTED: usize = 2;
 
+/// Benchmarks decoder construction for each tag family with the Kornia decoder and, off Windows, the reference detector.
 fn bench_tagfamily(c: &mut Criterion) {
     {
         let mut group = c.benchmark_group("Tag16H5");
@@ -19,6 +22,7 @@ fn bench_tagfamily(c: &mut Criterion) {
                 std::hint::black_box(AprilTagDecoder::new(config, IMG_SIZE).unwrap());
             });
         });
+        #[cfg(not(windows))]
         group.bench_function("apriltag-c", |b| {
             b.iter(|| {
                 std::hint::black_box(
@@ -39,6 +43,7 @@ fn bench_tagfamily(c: &mut Criterion) {
                 std::hint::black_box(AprilTagDecoder::new(config, IMG_SIZE).unwrap());
             });
         });
+        #[cfg(not(windows))]
         group.bench_function("apriltag-c", |b| {
             b.iter(|| {
                 std::hint::black_box(
@@ -61,6 +66,7 @@ fn bench_tagfamily(c: &mut Criterion) {
                 std::hint::black_box(AprilTagDecoder::new(config, IMG_SIZE).unwrap());
             });
         });
+        #[cfg(not(windows))]
         group.bench_function("apriltag-c", |b| {
             b.iter(|| {
                 std::hint::black_box(
@@ -81,6 +87,7 @@ fn bench_tagfamily(c: &mut Criterion) {
                 std::hint::black_box(AprilTagDecoder::new(config, IMG_SIZE).unwrap());
             });
         });
+        #[cfg(not(windows))]
         group.bench_function("apriltag-c", |b| {
             b.iter(|| {
                 std::hint::black_box(
@@ -101,6 +108,7 @@ fn bench_tagfamily(c: &mut Criterion) {
                 std::hint::black_box(AprilTagDecoder::new(config, IMG_SIZE).unwrap());
             });
         });
+        #[cfg(not(windows))]
         group.bench_function("apriltag-c", |b| {
             b.iter(|| {
                 std::hint::black_box(
@@ -121,6 +129,7 @@ fn bench_tagfamily(c: &mut Criterion) {
                 std::hint::black_box(AprilTagDecoder::new(config, IMG_SIZE).unwrap());
             });
         });
+        #[cfg(not(windows))]
         group.bench_function("apriltag-c", |b| {
             b.iter(|| {
                 std::hint::black_box(
@@ -141,6 +150,7 @@ fn bench_tagfamily(c: &mut Criterion) {
                 std::hint::black_box(AprilTagDecoder::new(config, IMG_SIZE).unwrap());
             });
         });
+        #[cfg(not(windows))]
         group.bench_function("apriltag-c", |b| {
             b.iter(|| {
                 std::hint::black_box(
@@ -161,6 +171,7 @@ fn bench_tagfamily(c: &mut Criterion) {
                 std::hint::black_box(AprilTagDecoder::new(config, IMG_SIZE).unwrap());
             });
         });
+        #[cfg(not(windows))]
         group.bench_function("apriltag-c", |b| {
             b.iter(|| {
                 std::hint::black_box(

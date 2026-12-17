@@ -1,3 +1,5 @@
+#![cfg(not(windows))]
+
 //! Integration test: numeric parity between the C apriltag library and kornia-rs AprilTagDecoder.
 //!
 //! Both detectors are configured identically:

@@ -439,7 +439,7 @@ mod tests {
 
     #[test]
     fn test_adaptive_threshold_synthetic_image() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = read_image_png_mono8(crate::test_data("apriltag.png"))?;
         let mut bin = Image::from_size_val(src.size(), Pixel::Skip)?;
 
         let mut tile_buffers = TileMinMax::new(src.size(), 4);
