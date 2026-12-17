@@ -107,6 +107,9 @@ pub unsafe fn apply_colormap_u8(src: *const u8, lut: *const u32, dst: *mut u8, n
         // SAFETY: as above.
         unsafe { *d32.add((q * 3 + 2) as usize) = ((w2 >> 16) & 0xFF) | (w3 << 8) };
     } else {
+        // At most three pixels, on one thread. Each is loaded before it is
+        // stored, as in the `gray_from_rgb_u8` tail; `dst` overlaps no input,
+        // so a store cannot change a later load.
         for i in p..npixels {
             // SAFETY: `i < npixels`, the length of `src`.
             let s = unsafe { *src.add(i as usize) };

@@ -312,7 +312,7 @@ fn launch_apply_colormap_u8_with(
 mod tests {
     use super::*;
     use crate::cuda::color::test_utils::{default_stream, pattern_u8};
-    use kornia_image::{Image, ImageSize};
+    use kornia_image::{Image, ImageError, ImageSize};
 
     const COLORMAPS: [ColormapType; 4] = [
         ColormapType::Jet,
@@ -430,6 +430,33 @@ mod tests {
             assert_eq!(gpu.as_slice(), cpu.as_slice(), "{width}x{height}");
             assert_eq!(last_launch_was_oxide(), want_oxide, "{width}x{height}");
         }
+    }
+
+    /// Device images with the same pixel count but different shapes are
+    /// rejected before a launch, and `dst` is not written.
+    #[test]
+    fn apply_colormap_u8_shape_mismatch() {
+        const SENTINEL: u8 = 0xAB;
+        let stream = default_stream();
+        let wide = ImageSize {
+            width: 3,
+            height: 2,
+        };
+        let tall = ImageSize {
+            width: 2,
+            height: 3,
+        };
+        let src = Image::<u8, 1>::new(wide, pattern_u8(6)).unwrap();
+        let src = src.to_cuda(&stream).unwrap();
+        let dst = Image::<u8, 3>::from_size_val(tall, SENTINEL).unwrap();
+        let mut dst = dst.to_cuda(&stream).unwrap();
+        let r = crate::color::apply_colormap(&src, &mut dst, ColormapType::Jet);
+        assert!(
+            matches!(r, Err(ImageError::InvalidImageSize(3, 2, 2, 3))),
+            "{r:?}"
+        );
+        let dst = dst.to_host_image(&stream).unwrap();
+        assert!(dst.as_slice().iter().all(|&b| b == SENTINEL));
     }
 
     /// Zero pixels, and a pixel count whose byte count wraps `usize` or passes
