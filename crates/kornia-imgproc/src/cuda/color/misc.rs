@@ -195,7 +195,7 @@ fn device_lut(
 /// * `stream` - Stream to launch on.
 /// * `src` - Gray bytes, at least `npixels` long.
 /// * `dst` - Interleaved RGB output, at least `3 * npixels` long.
-/// * `npixels` - Pixel count; zero is a no-op.
+/// * `npixels` - Pixel count, at least one.
 /// * `colormap` - The colormap to apply.
 ///
 /// # Returns
@@ -207,7 +207,8 @@ fn device_lut(
 /// Returns [`CudaColorError::Compile`] if neither kernel is available (the
 /// NVRTC fallback failed to compile), [`CudaColorError::TooManyPixels`] if `3 * npixels`
 /// exceeds `u32::MAX`, [`CudaColorError::SliceTooSmall`] if a buffer is short,
-/// or [`CudaColorError::Cuda`] if the LUT upload or the launch fails.
+/// or [`CudaColorError::Cuda`] for zero pixels or if the LUT upload or the
+/// launch fails.
 pub fn launch_apply_colormap_u8(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
@@ -254,7 +255,7 @@ fn apply_colormap_u8_kernel(
 }
 
 /// [`launch_apply_colormap_u8`] with the kernel picked by `which`. Zero pixels
-/// returns `Ok(())` without uploading a LUT or fetching a kernel.
+/// fails before a LUT is uploaded or a kernel fetched.
 fn launch_apply_colormap_u8_with(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
@@ -270,8 +271,12 @@ fn launch_apply_colormap_u8_with(
         .ok_or(CudaColorError::TooManyPixels { npixels })?;
     check_len("src", src.len(), npixels)?;
     check_len("dst", dst.len(), dst_len)?;
+    // A zero-thread grid is a launch error, as it was before the port; fail
+    // here, before the LUT upload and the kernel fetch.
     if npixels == 0 {
-        return Ok(());
+        return Err(CudaColorError::Cuda(
+            "apply_colormap requires at least one pixel".into(),
+        ));
     }
     // One device_ptr per slice, as in `launch_map`: the pointers checked are
     // the ones launched.
@@ -424,8 +429,8 @@ mod tests {
         }
     }
 
-    /// Zero pixels is a no-op; a pixel count whose byte count wraps `usize` or
-    /// passes `u32::MAX` is an error, not a launch.
+    /// Zero pixels, and a pixel count whose byte count wraps `usize` or passes
+    /// `u32::MAX`, are errors, not launches; none of them writes `dst`.
     #[test]
     fn apply_colormap_u8_degenerate_npixels() {
         const SENTINEL: u8 = 0xAB;
@@ -434,10 +439,13 @@ mod tests {
         let d_src = stream.clone_htod(&[7u8; 4]).unwrap();
         let mut d_dst = stream.clone_htod(&[SENTINEL; 12]).unwrap();
 
-        launch_apply_colormap_u8(&stream, &d_src, &mut d_dst, 0, cm).unwrap();
-        let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
-        stream.synchronize().unwrap();
-        assert_eq!(out, [SENTINEL; 12], "zero pixels must not write");
+        assert!(
+            matches!(
+                launch_apply_colormap_u8(&stream, &d_src, &mut d_dst, 0, cm),
+                Err(CudaColorError::Cuda(_))
+            ),
+            "zero pixels must be rejected"
+        );
 
         // The first wraps 3 * n to 2.
         for n in [usize::MAX / 3 + 1, u32::MAX as usize / 3 + 1] {
@@ -459,6 +467,31 @@ mod tests {
             ),
             "n={n} must reach the length check"
         );
+        let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(out, [SENTINEL; 12], "a rejected launch must not write");
+    }
+
+    /// Device `apply_colormap` accepts empty images, as the CPU path does,
+    /// and still rejects mismatched sizes.
+    #[test]
+    fn apply_colormap_u8_empty_device_shapes() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::color::apply_colormap;
+        use kornia_image::{Image, ImageError};
+
+        let stream = default_stream();
+        for size in [[0, 4], [4, 0]] {
+            let src = Image::<u8, 1>::zeros_cuda(size.into(), &stream)?;
+            let mut dst = Image::<u8, 3>::zeros_cuda(size.into(), &stream)?;
+            apply_colormap(&src, &mut dst, ColormapType::Jet)?;
+        }
+        let src = Image::<u8, 1>::zeros_cuda([0, 4].into(), &stream)?;
+        let mut dst = Image::<u8, 3>::zeros_cuda([4, 0].into(), &stream)?;
+        assert!(matches!(
+            apply_colormap(&src, &mut dst, ColormapType::Jet),
+            Err(ImageError::InvalidImageSize(0, 4, 4, 0))
+        ));
+        Ok(())
     }
 
     /// The NVRTC fallback (pre-sm_75 GPUs, stub PTX, a failed module load),

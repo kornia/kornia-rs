@@ -273,6 +273,11 @@ pub fn apply_colormap(
     {
         use super::cuda_dispatch::{pair_residency, Residency};
         if let Residency::Device(exec) = pair_residency(src, dst)? {
+            // Empty images are valid, but the device launcher needs at least
+            // one pixel to enqueue.
+            if src.rows() == 0 || src.cols() == 0 {
+                return Ok(());
+            }
             return exec.run(|stream| {
                 super::cuda_dispatch::apply_colormap_u8_cuda(src, dst, colormap, stream)
             });
