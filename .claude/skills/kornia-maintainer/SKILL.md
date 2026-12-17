@@ -161,6 +161,11 @@ maintainers commented, replied to a thread or reviewed. Comments from bots
 (`[bot]` accounts) never count. Otherwise skip it: another maintainer's
 review of the same state counts as yours.
 
+Build this list from the open PRs themselves, never from labels or a
+board. `waiting:author` only says the PR has one of the open items of
+section 6 step 6, not that the author is idle: an author who replied or pushed
+is easy to miss behind it.
+
 **No agent-to-agent loops.** Contributors often answer through their own
 agents, so a review must converge:
 
@@ -188,6 +193,13 @@ changed defaults, missing tests), the changelog fragment and docs, and policy
 commits, no AI `Signed-off-by`, no AI work on a `good first issue`, and on
 `risk:high` the model rule in `AI_POLICY.md` section 2, applied per
 `kornia-code-review` section 6).
+Read the trailers of every commit, not only the disclosure: a trailer on a
+commit that wrote code names a model the disclosure must name too, and on
+`risk:high` that model falls under the model rule as `kornia-code-review`
+section 6 applies it, even when the disclosure names only a top-tier one.
+Check the public API shape beyond `kornia-code-review` §0b: a `_<mode>` copy
+of a function where an argument would do, or a public generic or branch that
+nothing calls. Ask for the smaller API.
 Unanswered threads from people or CodeRabbit are problems; name them. On a
 re-review, open with what changed and whether each earlier blocking point is
 resolved.
@@ -239,10 +251,22 @@ Stacked PRs wait until their base merges; confirm the retarget with
    GitHub merges once the required checks pass and a code-owner approval is in.
 2. **Clean but not approved by you** (ME's own, gate-changing, or a gate
    closed): no auto-merge; it goes to step 4.
-3. **Failing CI:** no auto-merge. If not already reported at this head, one
+3. **Failing CI:** no auto-merge. First find why: the author's change, a
+   test already fixed or flaky on `main`, a runner or network error, a job
+   cancelled for runner capacity, or a PR-shape gate (CONTRIBUTING.md, PR
+   shape gates). Say which it is. The author fixes their own change and the
+   PR-shape gates unless a core maintainer waives one with its label. For a test already fixed on `main`, ask the author to
+   merge `main`: a re-run reuses the old merge commit. Only infra errors and
+   cancellations are the maintainer's to re-run. If not already reported at this head, one
    comment with the failing check and the first error line of
    `gh run view RUN_ID --repo kornia/REPO --log-failed`, with RUN_ID from the
    check's link in `gh pr checks N --repo kornia/REPO`.
+   To re-run a cancelled or infra-failed job, re-run the newest run of that
+   workflow at the head (`gh api -X POST
+   repos/kornia/REPO/actions/runs/RUN_ID/rerun-failed-jobs`). A re-run replays
+   the run's original event: on an older run that means the old PR body and
+   labels, and the re-run becomes the newest check, which can turn a green
+   `Validate PR Requirements` or changelog check red.
 4. **`ready-to-merge` label** marks a PR a human maintainer can approve or
    merge right now. Add it
    (`gh api -X POST repos/kornia/REPO/issues/N/labels -f 'labels[]=ready-to-merge'`; `gh pr edit` fails on the Projects (classic) deprecation, so labels go through the REST issues API, removal with `gh api -X DELETE repos/kornia/REPO/issues/N/labels/NAME`) only when the

@@ -22,8 +22,11 @@ use std::{sync::Arc, time::Instant};
 use cudarc::driver::{sys::CUevent_flags, CudaContext, CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::{
-    color::{apply_colormap, gray_from_rgb_u8, ColormapType},
-    cuda::color::{gray::launch_gray_from_rgb_u8, misc::launch_apply_colormap_u8, CudaColorError},
+    color::{apply_colormap, bgr_from_rgb, gray_from_rgb_u8, ColormapType},
+    cuda::color::{
+        gray::launch_gray_from_rgb_u8, misc::launch_apply_colormap_u8,
+        swizzle::launch_bgr_from_rgb_u8, CudaColorError,
+    },
 };
 
 const WARMUP: u32 = 50;
@@ -76,14 +79,43 @@ const fn gray(size: (usize, usize)) -> Case {
     }
 }
 
+/// CPU reference: `bgr_from_rgb` on a `size` image.
+fn bgr_cpu(size: ImageSize, input: Vec<u8>) -> Box<dyn CpuRun> {
+    cpu_op::<3, 3>(size, input, bgr_from_rgb::<u8>)
+}
+
+/// GPU arm: the public launcher on device-resident buffers.
+fn bgr_gpu(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    size: ImageSize,
+) -> Result<(), CudaColorError> {
+    launch_bgr_from_rgb_u8(stream, src, dst, size.width * size.height)
+}
+
+/// `bgr_from_rgb_u8` case at `size`: 3 bytes read and 3 written per pixel.
+const fn bgr(size: (usize, usize)) -> Case {
+    Case {
+        op: "bgr_from_rgb_u8",
+        size,
+        in_ch: 3,
+        bytes_per_px: 6,
+        cpu: bgr_cpu,
+        gpu: bgr_gpu,
+    }
+}
+
 /// The colormap the `apply_colormap_u8` rows apply (the kernel is the same
 /// for every map; only the uploaded LUT differs).
 const COLORMAP: ColormapType = ColormapType::Jet;
 
+/// CPU reference: `apply_colormap` on a `size` image.
 fn colormap_cpu(size: ImageSize, input: Vec<u8>) -> Box<dyn CpuRun> {
     cpu_op::<1, 3>(size, input, |src, dst| apply_colormap(src, dst, COLORMAP))
 }
 
+/// GPU arm: the public launcher on device-resident buffers.
 fn colormap_gpu(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
@@ -110,6 +142,9 @@ const CASES: &[Case] = &[
     gray((320, 240)),
     gray((1920, 1080)),
     gray((3840, 2160)),
+    bgr((320, 240)),
+    bgr((1920, 1080)),
+    bgr((3840, 2160)),
     colormap((320, 240)),
     colormap((1920, 1080)),
     colormap((3840, 2160)),
@@ -208,9 +243,19 @@ fn main() {
     let ctx = CudaContext::new(0).expect("CUDA device 0");
     let stream = ctx.new_stream().expect("owned stream");
     let (major, minor) = ctx.compute_capability().expect("cc");
+    // A kernel that does not load (stub PTX, GPU older than sm_75, failed
+    // load) times its NVRTC fallback. Names, not `entry` consts, so the bench
+    // also builds at a base without the kernel (`orin-test-bench.sh --base`).
+    let path = |name| match kornia_oxide_kernels::__private::kernel(&stream, name) {
+        Ok(_) => "oxide",
+        Err(_) => "NVRTC fallback",
+    };
     println!(
-        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
+        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  colormap: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
         ctx.name().unwrap_or_default(),
+        path("gray_from_rgb_u8"),
+        path("bgr_from_rgb_u8"),
+        path("apply_colormap_u8"),
         std::thread::available_parallelism().map_or(0, |n| n.get()),
     );
     println!();

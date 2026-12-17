@@ -418,22 +418,34 @@ fn bits(s: &[f32]) -> Vec<u32> {
     s.iter().map(|x| x.to_bits()).collect()
 }
 
+/// The raycast views both raycast tests check: odd, degenerate and
+/// tile-unaligned sizes, each from a slightly different pose.
+fn ray_views() -> impl Iterator<Item = (PinholeCamera, ImageSize, Pose3d)> {
+    [(64, 48), (1, 9), (9, 1), (31, 17)]
+        .into_iter()
+        .enumerate()
+        .map(|(k, (w, h))| {
+            let f = 0.9 * w.max(h) as f64;
+            let cam = PinholeCamera {
+                fx: f,
+                fy: f,
+                cx: (w as f64 - 1.0) / 2.0,
+                cy: (h as f64 - 1.0) / 2.0,
+                ..PinholeCamera::IDENTITY
+            };
+            let size = ImageSize {
+                width: w,
+                height: h,
+            };
+            let v = pose(0.03 * k as f64, 0.1, 0.0, [0.02 * k as f64, 0.0, -0.05]);
+            (cam, size, v)
+        })
+}
+
 fn raycast_same(pair: &mut Pair, label: &str) {
     let colors = pair.cpu.params().color;
-    for (k, (w, h)) in [(64, 48), (1, 9), (9, 1), (31, 17)].into_iter().enumerate() {
-        let f = 0.9 * w.max(h) as f64;
-        let cam = PinholeCamera {
-            fx: f,
-            fy: f,
-            cx: (w as f64 - 1.0) / 2.0,
-            cy: (h as f64 - 1.0) / 2.0,
-            ..PinholeCamera::IDENTITY
-        };
-        let size = ImageSize {
-            width: w,
-            height: h,
-        };
-        let v = pose(0.03 * k as f64, 0.1, 0.0, [0.02 * k as f64, 0.0, -0.05]);
+    for (cam, size, v) in ray_views() {
+        let (w, h) = (size.width, size.height);
         for threshold in [1, 2] {
             let mut rp = RaycastParams::new(pair.cpu.layout(), 0.1, 3.0).unwrap();
             rp.weight_threshold = threshold;
@@ -519,6 +531,27 @@ fn tsdf_raycast_bit_exact() {
     assert_eq!(maps_bits(&a), maps_bits(&b), "back-off view");
     let centre = a.depth().as_slice()[12 * 32 + 16];
     assert!((centre - 1.2).abs() < 0.02, "back-off centre ray: {centre}");
+}
+
+/// The range map itself, not only the raycast it bounds: a looser map
+/// gives the same hits but marches further.
+#[test]
+fn tsdf_ray_range_bit_exact() {
+    let run = pinhole_run(64, 48, 4);
+    let mut pair = pinhole_steps("ray range", &run, false);
+    for (cam, size, v) in ray_views() {
+        let (w, h) = (size.width, size.height);
+        let rp = RaycastParams::new(pair.cpu.layout(), 0.1, 3.0).unwrap();
+        let (mut a, mut b) = (sentinel_maps(size, false), sentinel_maps(size, false));
+        pair.cpu.raycast_into(&cam, &v, &rp, &mut a).unwrap();
+        pair.gpu.raycast_into(&cam, &v, &rp, &mut b).unwrap();
+        let gpu = pair.gpu.ray_tiles(size).unwrap();
+        assert_eq!(a.tiles, gpu, "{w}x{h}: range map");
+        assert!(
+            w * h < 64 || a.tiles.iter().any(|&t| t != 0),
+            "{w}x{h}: vacuous range map"
+        );
+    }
 }
 
 /// Raycast errors match the CPU's.

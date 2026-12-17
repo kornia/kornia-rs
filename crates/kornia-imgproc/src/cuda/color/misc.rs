@@ -245,7 +245,7 @@ fn apply_colormap_u8_kernel(
 ) -> Result<(&'static CudaKernel, PxPerThread), CudaColorError> {
     if let ColormapKernel::Auto = which {
         // Any oxide error (old GPU, stub PTX, failed load) means NVRTC; the
-        // loader retries a failed load on the next call.
+        // loader caches a permanent failure, so after one this is a lookup.
         if let Ok(k) = oxide::__private::kernel(stream, oxide::entry::APPLY_COLORMAP_U8) {
             return Ok((k, PxPerThread::Four));
         }

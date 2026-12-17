@@ -51,6 +51,7 @@ mod tests {
         assert!(!ENTRIES.is_empty());
         assert!(ENTRIES.windows(2).all(|w| w[0] < w[1]));
         assert!(ENTRIES.contains(&entry::GRAY_FROM_RGB_U8));
+        assert!(ENTRIES.contains(&entry::BGR_FROM_RGB_U8));
         assert!(ENTRIES.contains(&entry::APPLY_COLORMAP_U8));
         assert!(IS_STUB || ENTRIES.iter().all(|e| PTX.contains(e)));
     }
