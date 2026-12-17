@@ -6,7 +6,7 @@ One row per kernel (and arch), plus a short section. Method:
 | Kernel | Arch | Byte-exact vs CPU | GPU 4K (ms) | CPU 4K (ms) | vs main's NVRTC (4K) |
 |---|---|---|---:|---:|---:|
 | `gray_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.346 | 1.24-2.29 | 0.999 min, 0.998 median (clocks locked) |
-| `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes (Orin pending) | 0.191 | 1.45-1.52 | 0.92 (median of 16 run minima, clocks unlocked) |
+| `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes (Orin pending) | 0.192 | 1.21-1.36 | 0.63 (median of 16 run minima, clocks unlocked; 0.92 on 2026-12-09) |
 
 ## System
 
@@ -106,40 +106,46 @@ unaligned `src`/`dst` aliases.
 - **Codegen:** `ptxas -arch=<arch> -v` (CUDA 13.5) on `kernels.ptx`, entry
   `apply_colormap_u8`, for sm_75, sm_87 and sm_89: 22 registers, 0 bytes stack
   frame, 0 bytes spill stores and loads.
-- **System:** RTX 4050 Laptop GPU (sm_89, 6 GB, 30 W limit, on AC), driver
-  620.85.02, CUDA 13.5, clocks unlocked; CPU arm i7-13620H, AVX2, 1 thread.
-  No Orin here: its row is for a maintainer's run.
-- **vs main's NVRTC kernel** (`823a292`, before a test rename, vs main
-  `505e2df`; the `--base` half of `orin-test-bench.sh`: separate worktree and
-  target dir, same bench file, binaries alternated, 16 runs of 5 cycles).
-  Median of the 16 run minima, ms, with their range:
+- **System:** RTX 4050 Laptop GPU (sm_89, 6 GB, on AC), driver 620.85.02, CUDA
+  13.5, clocks unlocked; CPU arm i7-13620H, AVX2, 1 thread. NVML samples during
+  the A/B below: SM clock 1350-2130 MHz (10th to 90th percentile), enforced
+  power limit 40-45 W, with the power cap and thermal slowdown active for part
+  of the runs. No Orin here: its row is for a maintainer's run.
+- **vs main's NVRTC kernel** (`bc362b1`, this branch with `main` merged, vs
+  main `149add3`; built as the `--base` half of `orin-test-bench.sh` does, in
+  separate worktrees and target dirs with the same bench file; binaries
+  interleaved, 16 runs of 5 cycles, 2026-12-17). Median of the 16 run minima,
+  ms, with their range:
 
   | | this kernel | main | ratio |
   |---|---:|---:|---:|
-  | 3840x2160 | 0.1911 (0.1908-0.2179) | 0.2072 (0.2023-0.2430) | 0.92 |
-  | 1920x1080 | 0.0113 (0.0113-0.0134) | 0.0235 (0.0235-0.0256) | 0.48 |
-  | 320x240 | 0.0033 (0.0018-0.0035) | 0.0035 (0.0028-0.0042) | launch-bound |
+  | 3840x2160 | 0.1925 (0.1919-0.1979) | 0.3061 (0.3048-0.3063) | 0.63 |
+  | 1920x1080 | 0.0332 (0.0330-0.0333) | 0.0659 (0.0656-0.0660) | 0.50 |
+  | 320x240 | 0.0044 (0.0044-0.0044) | 0.0052 (0.0051-0.0052) | 0.85 |
 
-  At 4K the run minima of both arms fall into two groups: this kernel 0.191 ms
-  (9 runs) and 0.218 ms (7), main 0.202-0.210 ms (10) and 0.230-0.243 ms (6).
-  Within each group this kernel takes about 0.93x main's time; the ratio of
-  paired run minima ranges from 0.79 to 1.08. Clocks were not sampled (the
-  bench's MHz column reads 0-0), so the cause of the groups is not
-  established. The unchanged `gray_from_rgb_u8` rows of the same runs give
-  1.00 at all three sizes.
+  The ratio of paired run minima is 0.63-0.65 at 4K, 0.50-0.51 at 1080p and
+  0.85-0.86 at 320x240. The unchanged `gray_from_rgb_u8` rows of the same runs
+  are within 1% of each other at 4K and 1080p.
+- **The 4K ratio depends on this laptop's state.** On 2026-12-09 the same
+  comparison (`823a292` vs main `505e2df`) gave 0.191 vs 0.207 ms at 4K (0.92)
+  and 0.0113 vs 0.0235 ms at 1080p (0.48), with 4K minima in two groups. Both
+  sides of that comparison, rebuilt (`c5fa6d8` and `505e2df`) and interleaved
+  with the two above, now match their 2026-12-17 counterparts within 0.1% at 4K
+  and 1080p (medians of 16 runs). So the code on neither side changed speed; the
+  machine did, for a cause not established. This kernel was faster in both
+  sessions, by about 2x at 1080p; the size of the 4K gain needs the Orin run.
 - **vs NPP** `nppiLUTPalette_8u24u_C1R_Ctx` (NPP 13.2.0), with the palette set
   to the public CPU `apply_colormap` output (Jet) for the 256x1 image
   0..=255, and NPP's output checked byte for byte against it. A separate
   binary (`nvcc -O2 -arch=sm_89`) times it with the same protocol, alternated
-  with this bench, 6 runs, alternating which binary goes first. Both time the
-  launches between CUDA events; this bench also times the CPU path between
-  GPU cases. Median of the run minima, ms, this kernel vs NPP: 4K 0.2178 vs
-  0.2161 (this kernel's 4K minima were in the slower group above in 5 of 6
-  runs), 1080p 0.0113 vs 0.0216, 320x240 0.0031 vs 0.0027 (launch-bound).
+  with this bench at `bc362b1`, 6 runs, alternating which binary goes first.
+  Both time the launches between CUDA events. Median of the run minima, ms,
+  this kernel vs NPP: 4K 0.1922 vs 0.2565 (0.75x), 1080p 0.0332 vs 0.0653
+  (0.51x), 320x240 0.0044 vs 0.0073 (0.60x).
 - **vs OpenCV** 5.1.0 (`opencv-python-headless`, CPU), on the same input with
   the same protocol in Python; both operations' outputs equal the CPU path's
   (in BGR order). Fastest cycle, ms, 1 thread / 16 threads: `applyColorMap`
-  (allocates its output) 4.86 / 1.43 at 4K, 1.07 / 0.59 at 1080p, 0.168 /
-  0.331 at 320x240; `LUT` on a 3-channel input into a preallocated `dst`
-  11.05 / 3.67, 2.41 / 0.86, 0.086 / 0.140. kornia's CPU path (1 thread):
-  1.45-1.52, 0.35-0.41, 0.022-0.026.
+  (allocates its output) 4.04 / 0.80 at 4K, 1.09 / 0.29 at 1080p, 0.169 /
+  0.152 at 320x240; `LUT` on a 3-channel input into a preallocated `dst`
+  9.60 / 1.55, 2.38 / 0.38, 0.087 / 0.087. kornia's CPU path (1 thread):
+  1.21-1.36, 0.27-0.29, 0.010-0.013.
