@@ -2117,6 +2117,21 @@ impl CudaTsdfVolume {
         self.e.s.miss_slots
     }
 
+    /// Test hook: the range map the last raycast built at `size`.
+    #[cfg(test)]
+    pub(crate) fn ray_tiles(&self, size: kornia_image::ImageSize) -> Result<Vec<u32>, TsdfError> {
+        let words = range_tile_words(size);
+        if words > self.e.s.ray_tiles.len {
+            return Err(TsdfError::InvalidParameter {
+                field: "size",
+                value: words as f64,
+            });
+        }
+        let mut tiles = vec![0; words];
+        self.e.dev.dtoh(&mut tiles, self.e.s.ray_tiles.ptr)?;
+        Ok(tiles)
+    }
+
     /// Allocated block keys, ascending (downloads; cold).
     ///
     /// # Arguments
