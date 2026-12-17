@@ -9,6 +9,9 @@
 //! Every pipeline stage logs its start, progress, and completion time to
 //! stderr so slow stages can be identified.
 
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 mod features;
 mod matching;
 mod ply_viewer;

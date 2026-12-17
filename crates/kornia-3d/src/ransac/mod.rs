@@ -8,6 +8,10 @@
 //! - Perspective-n-Point: [`crate::pnp::solve_pnp_ransac`] and
 //!   [`crate::pnp::solve_pnp_ransac_normalized`].
 //!
+//! For ranked matches, the fundamental, essential, homography and PnP
+//! presets have `_guided` variants. See [`sampling`] for PROSAC,
+//! score orientation and the effect of mixing in uniform draws.
+//!
 //! For custom geometric models (such as multi-camera rig PnP in
 //! [`crate::pnp::rig`] or generalized P3P), compose three orthogonal traits:
 //!
@@ -32,6 +36,7 @@ pub mod kernels;
 pub(crate) mod residuals;
 mod result;
 pub mod samples;
+pub mod sampling;
 #[cfg(test)]
 pub(crate) mod test_rng;
 
@@ -43,6 +48,7 @@ pub use kernels::{
 };
 pub use result::RansacResult;
 pub use samples::{Match2d2d, Match2d3d};
+pub use sampling::{Guidance, GuidanceError, ProsacParams, Sampling, Scores};
 
 use rand::{Rng, RngExt};
 

@@ -22,7 +22,7 @@ use super::{
 };
 use crate::registration::rgbd::{is_valid_normal, is_valid_vertex, RgbdLevel};
 use kornia_algebra::simd::{F32x8, Mask32x8};
-use kornia_algebra::{Mat3F64, Mat6F64, Vec3F64, Vec6F64};
+use kornia_algebra::{Mat3F64, Vec3F64};
 
 /// Lanes per chunk.
 const LANES: usize = 8;
@@ -321,20 +321,10 @@ pub(crate) fn accumulate(
     }
     flush(&mut block, &mut total);
 
-    let mut a = Mat6F64::zeros();
-    let mut n = 0;
-    for r in 0..6 {
-        for c in r..6 {
-            a[(r, c)] = total[n];
-            n += 1;
-        }
-    }
-    a.fill_lower_triangle_with_upper_triangle();
+    let (a, b) = crate::registration::unpack_normal_equations(&total);
     NormalEquations {
         a,
-        b: Vec6F64::new(
-            total[21], total[22], total[23], total[24], total[25], total[26],
-        ),
+        b,
         num_inliers,
         counts: PassCounts {
             num_valid: len,

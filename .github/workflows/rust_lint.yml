@@ -78,6 +78,30 @@ jobs:
           pixi run cargo clippy -p kornia-tensor -p kornia-image --all-targets --no-default-features -- -D warnings
           pixi run cargo clippy -p kornia-imgproc -p kornia-3d --all-targets --no-default-features -- -D warnings
 
+      - name: Builds kornia-algebra libm parity without std
+        if: matrix.name == 'Clippy'
+        run: |
+          tree=$(pixi run cargo tree -p kornia-algebra-libm-parity -e features 2>&1) || {
+            echo "$tree"
+            exit 1
+          }
+          if echo "$tree" | grep -q 'feature "std"'; then
+            echo "::error::a dependency enabled feature \"std\" in kornia-algebra-libm-parity"
+            echo "$tree"
+            exit 1
+          fi
+          if ! echo "$tree" | grep -q 'num-traits feature "libm"'; then
+            echo "::error::num-traits/libm is not enabled in kornia-algebra-libm-parity"
+            echo "$tree"
+            exit 1
+          fi
+          if ! echo "$tree" | grep -q 'glam feature "nostd-libm"'; then
+            echo "::error::glam/nostd-libm is not enabled in kornia-algebra-libm-parity"
+            echo "$tree"
+            exit 1
+          fi
+          pixi run cargo clippy -p kornia-algebra-libm-parity --all-targets -- -D warnings
+
       - name: Clippy sfm with the cuda feature
         # The example enables kornia-io/gstreamer, so it needs the pixi
         # environment's glib/gstreamer headers (the bare CUDA job has none).
@@ -107,11 +131,11 @@ jobs:
         run: test -z "$(git ls-files ':(icase)*.ptx' ':(icase)*.cubin')"
 
       # Pinned to match the toolchain pixi provides for the `Clippy` job above
-      # (`rust = ">=1.76"` currently resolves to 1.96). Tracking `stable` meant a
+      # (`rust = "1.98.*"`, locked to 1.98.1). Tracking `stable` meant a
       # compiler release could introduce a lint and fail this job on every open
       # PR without any source change - Rust 1.98's `chunks_exact_to_as_chunks`
       # did exactly that. Bump this deliberately, together with pixi's rust pin.
-      - uses: dtolnay/rust-toolchain@ebb3d1676050bfd0971c36c1e215b5751473994d # 1.96.0
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98.1
         with:
           components: clippy
           targets: aarch64-unknown-none,thumbv7em-none-eabihf
