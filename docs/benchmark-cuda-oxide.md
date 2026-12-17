@@ -6,7 +6,7 @@ One row per kernel (and arch), plus a short section. Method:
 | Kernel | Arch | Byte-exact vs CPU | GPU 4K (ms) | CPU 4K (ms) | vs main's NVRTC (4K) |
 |---|---|---|---:|---:|---:|
 | `gray_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.346 | 1.24-2.29 | 0.999 min, 0.998 median (clocks locked) |
-| `bgr_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes (sm_89 RTX 2000 Ada; Orin pending) | | | |
+| `bgr_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes (also sm_89 RTX 2000 Ada) | 0.514 | 1.23-1.27 | 1.001 min, 1.000 median (clocks locked) |
 
 ## System
 
@@ -96,7 +96,19 @@ same name.
   Mutation check: writing `r0` where `b0` goes fails `bgr_from_rgb_u8_bit_exact`
   at n = 4 (the first full-word path).
 - **Codegen:** `ptxas -v -arch=sm_87`: 16 registers, 0 bytes stack, 0 spills.
-- **Throughput:** no Orin here; cells left empty for a maintainer's Orin run.
+- **vs main's NVRTC kernel, clocks locked** (`orin-test-bench.sh --base
+  origin/main --cycles 4`, 2026-12-17, Jetson Orin Nano Super, MAXN_SUPER, GPU
+  1020 MHz; head `ea889e49` vs main `535d82ce`, separate target dirs, binaries
+  alternated). Min / median of the 4 cycle minima, ms:
+
+  | | head | main | head/main |
+  |---|---:|---:|---:|
+  | 3840x2160 | 0.5138 / 0.5142 | 0.5134 / 0.5141 | 1.001 / 1.000 |
+  | 1920x1080 | 0.1325 / 0.1326 | 0.1325 / 0.1327 | 1.000 / 0.999 |
+  | 320x240 | 0.0059 / 0.0060 | 0.0060 / 0.0060 | launch-bound |
+
+  4K moves 96.8 GB/s; CPU (6 threads, NEON) 1.23-1.27 ms. All 13 oxide
+  entries pass their parity tests on sm_87 in the same run.
 - **Laptop A/B** (RTX 2000 Ada laptop, sm_89, driver 596.58, WSL2, clocks
   unlocked): `bench_cuda_oxide` built at this branch and at main (`d7a5d160`,
   NVRTC) with the same bench file, binaries alternated, 5 cycles; best time
