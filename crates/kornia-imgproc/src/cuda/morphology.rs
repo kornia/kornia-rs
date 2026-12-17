@@ -81,6 +81,56 @@ pub enum MorphBorder {
 /// two-pass path, which bakes no taps, so this limit does not apply to them.
 pub const MORPH_MAX_TAPS: usize = 1024;
 
+/// Largest tap offset, in pixels and in either direction, that
+/// [`launch_morphology_u8_cuda`] accepts. Far beyond any real structuring
+/// element; it bounds the `int` coordinate arithmetic of the generated
+/// kernels.
+const MORPH_MAX_OFFSET: i32 = 1 << 15;
+
+/// Refuses a tap offset that could overflow the generated kernels' `int`
+/// arithmetic on a `width` x `height` image.
+///
+/// The kernels form coordinates up to `side + 2 + |offset|` (the last lane of
+/// a 4-pixel tile plus a tap), `side` being the longer image side, and
+/// [`MAP_INDEX_SRC`] keeps its reflections within that range. Checked before
+/// any other use of the offsets, so the extent arithmetic that follows cannot
+/// overflow either.
+fn check_offsets(taps: &[i32], width: u32, height: u32) -> Result<(), CudaMorphologyError> {
+    let room = i64::from(i32::MAX) - 3 - i64::from(width.max(height));
+    let limit = room.min(i64::from(MORPH_MAX_OFFSET));
+    match taps.iter().find(|t| i64::from(t.unsigned_abs()) > limit) {
+        None => Ok(()),
+        Some(t) => Err(CudaMorphologyError::Cuda(format!(
+            "structuring element offset {t} is out of range for a {width}x{height} \
+             image; the GPU kernels take offsets up to {MORPH_MAX_OFFSET} pixels, \
+             fewer on an image side near 2^31"
+        ))),
+    }
+}
+
+/// Device border mapping shared by both kernel paths: the index function of
+/// `padding::PaddingMode::map_index`, with `mode` the [`MorphBorder`] value.
+/// The reflections step back from `len - 1` instead of forming `2 * len`,
+/// which overflows `int` on a side of 2^30 or more; the values are the same.
+const MAP_INDEX_SRC: &str = r#"
+// Iterative reflect loops match the CPU exactly; pads are tiny.
+__device__ __forceinline__ int map_index(int i, int len, int mode) {
+    if (mode == 1) { return min(max(i, 0), len - 1); }
+    if (mode == 2) {
+        if (len == 1) return 0;
+        while (i < 0 || i >= len) { if (i < 0) i = -i; else i = (len - 1) - (i - (len - 1)); }
+        return i;
+    }
+    if (mode == 3) {
+        if (len == 1) return 0;
+        while (i < 0 || i >= len) { if (i < 0) i = -i - 1; else i = (len - 1) - (i - len); }
+        return i;
+    }
+    if (mode == 4) { int m = i % len; return m < 0 ? m + len : m; }
+    return 0;
+}
+"#;
+
 /// Generate the specialized source for one structuring element + op.
 fn morph_source(taps: &[i32], op: MorphOp, channels: u32) -> String {
     let ntaps = taps.len() / 2;
@@ -142,24 +192,7 @@ extern "C" __global__ void morphology_u8(
 
     let scalar_kernel = format!(
         r#"
-// Mirrors padding::PaddingMode::map_index (iterative reflect loops match
-// the CPU exactly; pads are tiny).
-__device__ __forceinline__ int map_index(int i, int len, int mode) {{
-    if (mode == 1) {{ return min(max(i, 0), len - 1); }}
-    if (mode == 2) {{
-        if (len == 1) return 0;
-        while (i < 0 || i >= len) {{ if (i < 0) i = -i; else i = 2 * len - i - 2; }}
-        return i;
-    }}
-    if (mode == 3) {{
-        if (len == 1) return 0;
-        while (i < 0 || i >= len) {{ if (i < 0) i = -i - 1; else i = 2 * len - i - 1; }}
-        return i;
-    }}
-    if (mode == 4) {{ int m = i % len; return m < 0 ? m + len : m; }}
-    return 0;
-}}
-
+{MAP_INDEX_SRC}
 #define BORDER_TAP(dy, dx) do {{ \
     int sy = (int)y + (dy); \
     int sx = (int)x + (dx); \
@@ -405,15 +438,48 @@ extern "C" __global__ void morphology_u8_c1v4(
     scalar_kernel + &vector_kernel
 }
 
-/// Compiled specialized kernels, keyed by (taps content, op). Structuring
-/// elements are static per pipeline, so this stays tiny; on overflow the
-/// cache is cleared wholesale.
-type MorphKernelCache = Mutex<HashMap<(Vec<i32>, MorphOp, bool, u32), Arc<CudaKernel>>>;
+/// Compiled specialized kernels, keyed by (context, taps content, op,
+/// vectorized, channels). A compiled module is valid only in the context it
+/// was loaded into, so the key starts with the raw context handle; the cached
+/// kernel holds that context alive, so the handle cannot be reused while the
+/// entry exists. Structuring elements are static per pipeline, so this stays
+/// tiny; at the cap one entry is evicted.
+type MorphKernelCache = Mutex<HashMap<(usize, Vec<i32>, MorphOp, bool, u32), Arc<CudaKernel>>>;
 static MORPH_KERNELS: OnceLock<MorphKernelCache> = OnceLock::new();
-type SepMorphKey = (i32, i32, i32, i32, MorphOp);
+/// Separable kernels, keyed by (context, dy_lo, dy_hi, dx_lo, dx_hi, op).
+type SepMorphKey = (usize, i32, i32, i32, i32, MorphOp);
 type SepMorphCache = Mutex<HashMap<SepMorphKey, (Arc<CudaKernel>, Arc<CudaKernel>)>>;
 static SEP_MORPH_KERNELS: OnceLock<SepMorphCache> = OnceLock::new();
 const MORPH_KERNEL_CACHE_CAP: usize = 64;
+
+/// Whether `taps` hold every `(dy, dx)` of the box `dy_lo..=dy_hi` x
+/// `dx_lo..=dx_hi` exactly once and nothing else.
+///
+/// Comparing the tap count with the box area is not enough: a repeated tap
+/// can stand in for a missing one, and the separable path would then fold
+/// offsets the element never had.
+fn is_full_box(taps: &[i32], (dy_lo, dy_hi, dx_lo, dx_hi): (i32, i32, i32, i32)) -> bool {
+    let rows = u64::from(dy_hi.abs_diff(dy_lo)) + 1;
+    let cols = u64::from(dx_hi.abs_diff(dx_lo)) + 1;
+    let count = taps.len() / 2;
+    // Checked: any `i32` extent fails here instead of overflowing. An
+    // inverted range may pass this test; `contains` then rejects every tap.
+    if rows.checked_mul(cols) != Some(count as u64) {
+        return false;
+    }
+    // `cols <= count` now, so it fits in `usize`; one flag per box offset.
+    let cols = cols as usize;
+    let mut seen = vec![false; count];
+    taps.chunks_exact(2).all(|pair| {
+        let (dy, dx) = (pair[0], pair[1]);
+        (dy_lo..=dy_hi).contains(&dy)
+            && (dx_lo..=dx_hi).contains(&dx)
+            && !std::mem::replace(
+                &mut seen[dy.abs_diff(dy_lo) as usize * cols + dx.abs_diff(dx_lo) as usize],
+                true,
+            )
+    })
+}
 
 /// Launch the u8 morphology kernel (dilate or erode), specialized for the
 /// given structuring element.
@@ -425,6 +491,16 @@ const MORPH_KERNEL_CACHE_CAP: usize = 64;
 /// two-pass path instead and has no tap limit.
 /// `constant_value` is a device upload of the per-channel constant (read
 /// only for [`MorphBorder::Constant`], but must hold `channels` bytes).
+/// The launch is queued on `stream`; the call does not synchronize.
+///
+/// # Errors
+///
+/// [`CudaMorphologyError::SliceTooSmall`] if `src` or `dst` holds fewer than
+/// `width * height * channels` bytes. [`CudaMorphologyError::Cuda`] for a zero
+/// image side or block dimension, an odd `taps` length, a tap offset beyond
+/// 32768 pixels (fewer on an image side near 2^31), a short
+/// `constant_value`, more than [`MORPH_MAX_TAPS`] taps outside the separable
+/// path, or a compile, allocation or launch failure.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_morphology_u8_cuda(
     ctx: &Arc<CudaContext>,
@@ -462,6 +538,7 @@ pub fn launch_morphology_u8_cuda(
             "taps must be (dy, dx) pairs".into(),
         ));
     }
+    check_offsets(taps, width, height)?;
     if constant_value.len() < channels as usize {
         return Err(CudaMorphologyError::Cuda(
             "constant_value must hold at least `channels` bytes".into(),
@@ -480,11 +557,9 @@ pub fn launch_morphology_u8_cuda(
             ext.2 = ext.2.min(pair[1]);
             ext.3 = ext.3.max(pair[1]);
         }
-        let area = ((ext.1 - ext.0 + 1) as usize) * ((ext.3 - ext.2 + 1) as usize);
-        let is_box = taps.len() / 2 == area;
         let wide_enough = (ext.1 - ext.0 + 1) >= 5 || (ext.3 - ext.2 + 1) >= 5;
-        if is_box && wide_enough {
-            let key = (ext.0, ext.1, ext.2, ext.3, op);
+        if wide_enough && is_full_box(taps, ext) {
+            let key = (ctx.cu_ctx() as usize, ext.0, ext.1, ext.2, ext.3, op);
             let cache = SEP_MORPH_KERNELS.get_or_init(Default::default);
             let cached = cache
                 .lock()
@@ -566,7 +641,13 @@ pub fn launch_morphology_u8_cuda(
     };
 
     let cache = MORPH_KERNELS.get_or_init(Default::default);
-    let key = (taps.to_vec(), op, vectorized, channels);
+    let key = (
+        ctx.cu_ctx() as usize,
+        taps.to_vec(),
+        op,
+        vectorized,
+        channels,
+    );
     let cached = cache
         .lock()
         .expect("morph kernel cache poisoned")
@@ -671,22 +752,7 @@ fn morph_sep_src(dx_lo: i32, dx_hi: i32, dy_lo: i32, dy_hi: i32, op: MorphOp) ->
 
     format!(
         r#"
-__device__ __forceinline__ int map_index(int i, int len, int mode) {{
-    if (mode == 1) {{ return min(max(i, 0), len - 1); }}
-    if (mode == 2) {{
-        if (len == 1) return 0;
-        while (i < 0 || i >= len) {{ if (i < 0) i = -i; else i = 2 * len - i - 2; }}
-        return i;
-    }}
-    if (mode == 3) {{
-        if (len == 1) return 0;
-        while (i < 0 || i >= len) {{ if (i < 0) i = -i - 1; else i = 2 * len - i - 1; }}
-        return i;
-    }}
-    if (mode == 4) {{ int m = i % len; return m < 0 ? m + len : m; }}
-    return 0;
-}}
-
+{MAP_INDEX_SRC}
 // Row pass: tmp[y][x] = fold over dx of src[y][x+dx].
 extern "C" __global__ void morph_sep_h(
     const unsigned char* __restrict__ src,
@@ -699,7 +765,11 @@ extern "C" __global__ void morph_sep_h(
     if (x0 >= width || y >= height) return;
 
     long long idx = (long long)y * width + x0 + ({dx_lo});
-    bool vec_ok = x0 >= {neg_dx_lo} && x0 + 3 < width - ({dx_hi})
+    // `x0 + 3 < width` bounds the 4-byte store; the read bound after it is
+    // looser when every dx is negative, and the store would then spill into
+    // the next row.
+    bool vec_ok = x0 + 3 < width
+               && x0 >= {neg_dx_lo} && x0 + 3 < width - ({dx_hi})
                && idx >= 3
                && idx + {load_span} <= (long long)width * height;
     if (vec_ok) {{
@@ -785,3 +855,6 @@ extern "C" __global__ void morph_sep_v(
         load_span = 4 * wn as i64,
     )
 }
+
+#[cfg(test)]
+mod tests;
