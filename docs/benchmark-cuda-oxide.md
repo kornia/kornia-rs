@@ -164,7 +164,8 @@ unaligned `src`/`dst` aliases.
   1920x1080+3 with a sentinel past `3 * npixels`; images 1x1, 1x7, 7x1,
   1x4099, 4099x1, 33x17, 255x3 and 1919x1081 through device
   `apply_colormap`), `apply_colormap_u8_degenerate_npixels` (zero and
-  overflowing counts return `Err`),
+  overflowing counts return `Err`), `apply_colormap_u8_failed_wait` (a failed
+  event wait is returned, not launched past),
   `apply_colormap_u8_nvrtc_fallback_bit_exact` and
   `apply_colormap_u8_misaligned_alias` (`src`/`dst` offsets (1, 0), (0, 1)
   and (3, 2) through the public launcher, which sends them to the NVRTC
