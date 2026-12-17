@@ -2724,6 +2724,82 @@ mod tests {
         );
     }
 
+    #[test]
+    fn four_level_lk_refines_interior_subpixel_tracks() -> Result<(), PyrLKError> {
+        const SIZE: ImageSize = ImageSize {
+            width: 320,
+            height: 256,
+        };
+        const DX: f32 = 0.375;
+        const DY: f32 = -0.625;
+        const ENDPOINT_TOL_PX: f32 = 0.001;
+        const MOTION_TOL_PX: f32 = 0.02;
+
+        // Quantize each translated sample before normalizing, as in the reference frames.
+        let frame = |dx: f32, dy: f32| {
+            let mut pixels = Vec::with_capacity(SIZE.width * SIZE.height);
+            for row in 0..SIZE.height {
+                let y = row as f64 - f64::from(dy);
+                for col in 0..SIZE.width {
+                    let x = col as f64 - f64::from(dx);
+                    let value = 127.0
+                        + 29.0 * (0.54 * x + 0.32 * y).sin()
+                        + 21.0 * (0.31 * x - 0.74 * y + 0.2).cos()
+                        + 22.0 * (0.091 * x + 0.13 * y + 1.2).sin()
+                        + 25.0 * (0.145 * x - 0.041 * y).cos()
+                        + 18.0 * (0.73 * x - 0.09 * y + 0.003 * y * y).sin();
+                    pixels.push(f32::from(value.round() as u8) / 255.0);
+                }
+            }
+            Image::<f32, 1>::new(SIZE, pixels)
+        };
+
+        // The 21x21 windows fit even at 40x32. Reference endpoints are in row order.
+        let points: Vec<_> = [104.5625, 120.5625, 136.5625, 152.5625]
+            .into_iter()
+            .flat_map(|y| [104.3125, 152.3125, 224.3125].map(|x| [x, y]))
+            .collect();
+        const EXPECTED: [[f32; 2]; 12] = [
+            [104.68, 103.934],
+            [152.6774, 103.9337],
+            [224.6766, 103.9356],
+            [104.6778, 119.9345],
+            [152.6816, 119.931],
+            [224.6775, 119.9333],
+            [104.6858, 135.9342],
+            [152.6815, 135.9303],
+            [224.6827, 135.9283],
+            [104.6832, 151.9314],
+            [152.6782, 151.9316],
+            [224.6819, 151.9332],
+        ];
+        let params = PyrLKParams {
+            win_size: 21,
+            max_level: 3,
+            max_iter: 30,
+            term_criteria: TermCriteria::Both,
+            epsilon: 0.01,
+            use_initial_flow: false,
+            border_mode: BorderMode::Clamp,
+            // Tensor scale changes from 2^-20 to (32 * 255)^-2 with normalized Scharr.
+            min_eigen_threshold: 1e-4 * (32.0_f32 / 255.0).powi(2),
+        };
+        let prev = frame(0.0, 0.0)?;
+        let next = frame(DX, DY)?;
+        let result = calc_optical_flow_pyr_lk(&prev, &next, &points, None, &params)?;
+        assert_eq!(result.status, [1; EXPECTED.len()]);
+        assert_eq!(result.next_pts.len(), EXPECTED.len());
+        for (i, [u, v]) in EXPECTED.into_iter().enumerate() {
+            let [x, y] = result.next_pts[i];
+            let gap = (x - u).hypot(y - v);
+            assert!(gap <= ENDPOINT_TOL_PX, "track {i} endpoint error {gap} px");
+            let [x0, y0] = points[i];
+            let error = (x - x0 - DX).hypot(y - y0 - DY);
+            assert!(error <= MOTION_TOL_PX, "track {i} motion error {error} px");
+        }
+        Ok(())
+    }
+
     fn make_circle_image(size: usize, cx: f32, cy: f32, r: f32) -> Image<f32, 1> {
         let mut img = Image::<f32, 1>::from_size_val([size, size].into(), 0.0).unwrap();
         for y in 0..size {
