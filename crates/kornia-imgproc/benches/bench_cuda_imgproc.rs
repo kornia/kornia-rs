@@ -224,11 +224,11 @@ fn cpu_warp_affine_u8_ms(w: u32, h: u32, m: &[f32; 6]) -> f64 {
     )
     .expect("dst");
     for _ in 0..5 {
-        warp_affine_u8(&src, &mut dst, m).expect("warmup");
+        warp_affine_u8(&src, &mut dst, m, InterpolationMode::Bilinear).expect("warmup");
     }
     let t = Instant::now();
     for _ in 0..ITERS {
-        warp_affine_u8(&src, &mut dst, m).expect("warp_affine_u8");
+        warp_affine_u8(&src, &mut dst, m, InterpolationMode::Bilinear).expect("warp_affine_u8");
         std::hint::black_box(dst.as_slice());
     }
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
@@ -283,11 +283,12 @@ fn cpu_warp_perspective_u8_ms(w: u32, h: u32, hmat: &[f32; 9]) -> f64 {
     )
     .expect("dst");
     for _ in 0..5 {
-        warp_perspective_u8(&src, &mut dst, hmat).expect("warmup");
+        warp_perspective_u8(&src, &mut dst, hmat, InterpolationMode::Bilinear).expect("warmup");
     }
     let t = Instant::now();
     for _ in 0..ITERS {
-        warp_perspective_u8(&src, &mut dst, hmat).expect("warp_perspective_u8");
+        warp_perspective_u8(&src, &mut dst, hmat, InterpolationMode::Bilinear)
+            .expect("warp_perspective_u8");
         std::hint::black_box(dst.as_slice());
     }
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64

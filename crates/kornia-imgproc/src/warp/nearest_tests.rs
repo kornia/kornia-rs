@@ -4,8 +4,8 @@ use kornia_image::{Image, ImageError, ImageSize};
 
 use super::common::round_to_index;
 use super::{
-    get_rotation_matrix2d, invert_affine_transform, warp_affine, warp_affine_u8_nearest,
-    warp_perspective, warp_perspective_u8_nearest,
+    get_rotation_matrix2d, invert_affine_transform, warp_affine, warp_affine_u8, warp_perspective,
+    warp_perspective_u8,
 };
 use crate::interpolation::InterpolationMode;
 
@@ -59,7 +59,7 @@ fn affine_matches_f32_nearest<const C: usize>() -> Result<(), ImageError> {
         // Both outputs start non-zero, so pixels one warp leaves unwritten show.
         let mut dst = Image::<u8, C>::from_size_val(sz(31, 19), 7)?;
         let mut dst_f = Image::<f32, C>::from_size_val(sz(31, 19), 7.0)?;
-        warp_affine_u8_nearest(&src, &mut dst, m)?;
+        warp_affine_u8(&src, &mut dst, m, InterpolationMode::Nearest)?;
         warp_affine(&src_f, &mut dst_f, m, InterpolationMode::Nearest)?;
         let expected: Vec<u8> = dst_f.as_slice().iter().map(|&v| v as u8).collect();
         assert_eq!(dst.as_slice(), expected.as_slice(), "matrix {m:?}");
@@ -122,7 +122,7 @@ fn warp_affine_u8_nearest_follows_per_pixel_rule() -> Result<(), ImageError> {
         }
         let src = labelled_src::<1>(src_size.width, src_size.height)?;
         let mut dst = Image::<u8, 1>::from_size_val(*dst_size, 200)?;
-        warp_affine_u8_nearest(&src, &mut dst, m)?;
+        warp_affine_u8(&src, &mut dst, m, InterpolationMode::Nearest)?;
         let expected = affine_nearest_reference(&src, m, *dst_size);
         assert_eq!(
             dst.as_slice(),
@@ -145,7 +145,7 @@ fn perspective_matches_f32_nearest<const C: usize>(
         // The f32 warp leaves pixels outside the source unwritten; the u8 one
         // sets them to 0.
         let mut dst_f = Image::<f32, C>::from_size_val(dst_size, 0.0)?;
-        warp_perspective_u8_nearest(&src, &mut dst, m)?;
+        warp_perspective_u8(&src, &mut dst, m, InterpolationMode::Nearest)?;
         warp_perspective(&src_f, &mut dst_f, m, InterpolationMode::Nearest)?;
         let expected: Vec<u8> = dst_f.as_slice().iter().map(|&v| v as u8).collect();
         assert_eq!(dst.as_slice(), expected.as_slice(), "matrix {m:?}");
@@ -199,14 +199,14 @@ fn warp_u8_nearest_empty_images() -> Result<(), ImageError> {
     let empty = Image::<u8, 3>::new(sz(0, 0), vec![])?;
 
     let mut dst = Image::<u8, 3>::new(sz(0, 0), vec![])?;
-    warp_affine_u8_nearest(&src, &mut dst, &affine)?;
-    warp_perspective_u8_nearest(&src, &mut dst, &homography)?;
+    warp_affine_u8(&src, &mut dst, &affine, InterpolationMode::Nearest)?;
+    warp_perspective_u8(&src, &mut dst, &homography, InterpolationMode::Nearest)?;
 
     let mut dst = Image::<u8, 3>::from_size_val(sz(3, 2), 9)?;
-    warp_affine_u8_nearest(&empty, &mut dst, &affine)?;
+    warp_affine_u8(&empty, &mut dst, &affine, InterpolationMode::Nearest)?;
     assert!(dst.as_slice().iter().all(|&v| v == 0));
     let mut dst = Image::<u8, 3>::from_size_val(sz(3, 2), 9)?;
-    warp_perspective_u8_nearest(&empty, &mut dst, &homography)?;
+    warp_perspective_u8(&empty, &mut dst, &homography, InterpolationMode::Nearest)?;
     assert!(dst.as_slice().iter().all(|&v| v == 0));
     Ok(())
 }
@@ -217,9 +217,31 @@ fn warp_perspective_u8_nearest_rejects_singular_matrix() -> Result<(), ImageErro
     let mut dst = Image::<u8, 1>::from_size_val(sz(4, 4), 0)?;
     let singular = [1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 0.0, 0.0, 1.0];
     assert!(matches!(
-        warp_perspective_u8_nearest(&src, &mut dst, &singular),
+        warp_perspective_u8(&src, &mut dst, &singular, InterpolationMode::Nearest),
         Err(ImageError::CannotComputeDeterminant)
     ));
+    Ok(())
+}
+
+/// The u8 warps have nearest and bilinear kernels only; other modes are an
+/// error and leave `dst` untouched.
+#[test]
+fn warp_u8_rejects_unsupported_interpolation() -> Result<(), ImageError> {
+    let affine = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let homography = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let src = labelled_src::<1>(4, 4)?;
+    let mut dst = Image::<u8, 1>::from_size_val(sz(4, 4), 9)?;
+    for mode in [InterpolationMode::Bicubic, InterpolationMode::Lanczos] {
+        assert!(matches!(
+            warp_affine_u8(&src, &mut dst, &affine, mode),
+            Err(ImageError::UnsupportedInterpolation(m)) if m == mode
+        ));
+        assert!(matches!(
+            warp_perspective_u8(&src, &mut dst, &homography, mode),
+            Err(ImageError::UnsupportedInterpolation(m)) if m == mode
+        ));
+    }
+    assert!(dst.as_slice().iter().all(|&v| v == 9));
     Ok(())
 }
 
@@ -244,14 +266,14 @@ fn warp_u8_nearest_non_finite_matrices() -> Result<(), ImageError> {
             let mut m = affine;
             m[i] = v;
             let mut dst = Image::<u8, 3>::from_size_val(sz(7, 6), 9)?;
-            warp_affine_u8_nearest(&src, &mut dst, &m)?;
+            warp_affine_u8(&src, &mut dst, &m, InterpolationMode::Nearest)?;
             assert!(only_source_values(&dst, &src), "affine {m:?}");
         }
         for i in 0..9 {
             let mut m = homography;
             m[i] = v;
             let mut dst = Image::<u8, 3>::from_size_val(sz(7, 6), 9)?;
-            match warp_perspective_u8_nearest(&src, &mut dst, &m) {
+            match warp_perspective_u8(&src, &mut dst, &m, InterpolationMode::Nearest) {
                 Ok(()) => assert!(only_source_values(&dst, &src), "homography {m:?}"),
                 Err(ImageError::CannotComputeDeterminant) => {}
                 Err(e) => return Err(e),

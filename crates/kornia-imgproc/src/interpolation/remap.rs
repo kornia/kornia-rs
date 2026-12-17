@@ -320,7 +320,6 @@ pub fn remap_u8<const C: usize>(
                 });
         }
         InterpolationMode::Nearest => {
-            let (src_cols, src_rows) = (src.cols(), src.rows());
             parallel::par_rows_exact_mut(dst.as_slice_mut(), dst_stride)
                 .enumerate()
                 .for_each(|(y, dst_row)| {
@@ -333,7 +332,12 @@ pub fn remap_u8<const C: usize>(
                             zero_pixel(dst_pixel);
                         } else {
                             crate::warp::nearest_sample_u8::<C>(
-                                src_slice, src_cols, src_rows, xf, yf, dst_pixel,
+                                src_slice,
+                                src.cols(),
+                                src.rows(),
+                                xf,
+                                yf,
+                                dst_pixel,
                             );
                         }
                     }

@@ -63,11 +63,18 @@ tests = [
         "setup": "from __main__ import warp_affine_kornia, img, M_tuple",
         "globals": {"img": img, "M_tuple": M_tuple},
     },
-] + [
-    {"name": f"{lib} nearest", "stmt": f"{fn}(img, {arg})",
-     "setup": f"from __main__ import {fn}, img, {arg}", "globals": {"img": img, arg: g}}
-    for lib, fn, arg, g in [("OpenCV", "warp_affine_opencv_nearest", "M", M),
-                            ("Kornia", "warp_affine_kornia_nearest", "M_tuple", M_tuple)]
+    {
+        "name": "OpenCV nearest",
+        "stmt": "warp_affine_opencv_nearest(img, M)",
+        "setup": "from __main__ import warp_affine_opencv_nearest, img, M",
+        "globals": {"img": img, "M": M},
+    },
+    {
+        "name": "Kornia nearest",
+        "stmt": "warp_affine_kornia_nearest(img, M_tuple)",
+        "setup": "from __main__ import warp_affine_kornia_nearest, img, M_tuple",
+        "globals": {"img": img, "M_tuple": M_tuple},
+    },
 ]
 
 for test in tests:

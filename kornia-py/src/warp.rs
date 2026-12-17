@@ -6,42 +6,26 @@ use crate::image::{
     alloc_output_pyarray, numpy_as_image, numpy_as_out_image, parse_interpolation, to_pyerr,
     PyImage,
 };
+use crate::pyutils::value_err;
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::interpolation::InterpolationMode;
 use kornia_imgproc::warp;
 
-/// Sampling of the CPU u8 warps, which have nearest and bilinear kernels only.
-#[derive(Clone, Copy)]
-enum U8Sampling {
-    Nearest,
-    Bilinear,
-}
-
-/// Parse `interpolation` for the CPU u8 path. A mode it has no kernel for is
-/// an error rather than a silent bilinear warp.
-fn parse_u8_sampling(name: &str, interpolation: &str) -> PyResult<U8Sampling> {
-    match parse_interpolation(interpolation)? {
-        InterpolationMode::Nearest => Ok(U8Sampling::Nearest),
-        InterpolationMode::Bilinear => Ok(U8Sampling::Bilinear),
-        InterpolationMode::Bicubic | InterpolationMode::Lanczos => {
-            Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "{name}: interpolation '{interpolation}' is not supported for u8 input on the \
-                 CPU; use 'nearest' or 'bilinear'"
-            )))
-        }
-    }
-}
-
+/// Run a CPU u8 warp. `interpolation` is parsed here, after the caller's dtype
+/// and channel checks, so those errors come first.
 fn warp_dispatch<const C: usize, F>(
     py: Python<'_>,
+    name: &str,
+    interpolation: &str,
     image: PyImage,
     new_size: (usize, usize),
     out: Option<PyImage>,
     op: F,
 ) -> PyResult<PyImage>
 where
-    F: Send + FnOnce(&Image<u8, C>, &mut Image<u8, C>) -> Result<(), ImageError>,
+    F: Send + FnOnce(&Image<u8, C>, &mut Image<u8, C>, InterpolationMode) -> Result<(), ImageError>,
 {
+    let mode = parse_interpolation(interpolation)?;
     let new_size = ImageSize {
         height: new_size.0,
         width: new_size.1,
@@ -65,7 +49,16 @@ where
         None => unsafe { alloc_output_pyarray::<C>(py, new_size)? },
     };
 
-    py.detach(|| op(&src_u8, &mut dst_u8)).map_err(to_pyerr)?;
+    // The u8 warps have nearest and bilinear kernels only; any other mode is a
+    // ValueError rather than a silent bilinear warp.
+    py.detach(|| op(&src_u8, &mut dst_u8, mode))
+        .map_err(|e| match e {
+            ImageError::UnsupportedInterpolation(mode) => value_err(format!(
+                "{name}: interpolation {mode:?} is not supported for u8 input on the CPU; use \
+             'nearest' or 'bilinear'"
+            )),
+            e => to_pyerr(e),
+        })?;
 
     Ok(out_arr)
 }
@@ -127,15 +120,18 @@ pub fn warp_affine(
     };
     let interp = interpolation.to_string();
     cpu_op(py, image, move |py, arr: Py<numpy::PyArray3<u8>>| {
-        // Parsed after the dtype and channel checks, so those errors come first.
         macro_rules! run {
-            ($c:literal) => {{
-                let sampling = parse_u8_sampling("warp_affine", &interp)?;
-                warp_dispatch::<$c, _>(py, arr, new_size, np_out, |s, d| match sampling {
-                    U8Sampling::Nearest => warp::warp_affine_u8_nearest(s, d, &m),
-                    U8Sampling::Bilinear => warp::warp_affine_u8(s, d, &m),
-                })
-            }};
+            ($c:literal) => {
+                warp_dispatch::<$c, _>(
+                    py,
+                    "warp_affine",
+                    &interp,
+                    arr,
+                    new_size,
+                    np_out,
+                    |s, d, mode| warp::warp_affine_u8(s, d, &m, mode),
+                )
+            };
         }
         match src_channels(py, &arr)? {
             1 => run!(1),
@@ -188,15 +184,18 @@ pub fn warp_perspective(
     };
     let interp = interpolation.to_string();
     cpu_op(py, image, move |py, arr: Py<numpy::PyArray3<u8>>| {
-        // Parsed after the dtype and channel checks, so those errors come first.
         macro_rules! run {
-            ($c:literal) => {{
-                let sampling = parse_u8_sampling("warp_perspective", &interp)?;
-                warp_dispatch::<$c, _>(py, arr, new_size, np_out, |s, d| match sampling {
-                    U8Sampling::Nearest => warp::warp_perspective_u8_nearest(s, d, &m),
-                    U8Sampling::Bilinear => warp::warp_perspective_u8(s, d, &m),
-                })
-            }};
+            ($c:literal) => {
+                warp_dispatch::<$c, _>(
+                    py,
+                    "warp_perspective",
+                    &interp,
+                    arr,
+                    new_size,
+                    np_out,
+                    |s, d, mode| warp::warp_perspective_u8(s, d, &m, mode),
+                )
+            };
         }
         match src_channels(py, &arr)? {
             1 => run!(1),

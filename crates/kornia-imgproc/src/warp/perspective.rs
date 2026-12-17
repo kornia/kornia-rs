@@ -164,8 +164,64 @@ pub fn warp_perspective<const C: usize>(
     Ok(())
 }
 
-/// u8 perspective warp with bilinear — direct u8 path (no f32 round-trip),
-/// Q10 fixed-point weights.
+/// u8 perspective warp with nearest or bilinear sampling, without an f32
+/// round-trip.
+///
+/// The source coordinate of destination pixel `(x, y)` is `m_inv * (x, y, 1)`
+/// after the perspective divide. A pixel whose coordinate lies outside
+/// `[0, src_w) x [0, src_h)` is set to 0.
+///
+/// * [`InterpolationMode::Bilinear`] blends the four neighbours with Q10
+///   fixed-point weights. Device images run the CUDA kernel, which gives the
+///   same bytes as the CPU.
+/// * [`InterpolationMode::Nearest`] applies the rule of [`warp_perspective`]
+///   with nearest sampling: the coordinate is computed with the same
+///   expression and the pixel takes the source pixel at the rounded coordinate
+///   (half away from zero, clamped to the image). No value is blended, so
+///   label maps and masks keep only values that occur in `src`.
+///
+/// `m` is the forward 3x3 homography (src -> dst); this function inverts it.
+///
+/// # Errors
+///
+/// * [`ImageError::UnsupportedInterpolation`] for
+///   [`InterpolationMode::Bicubic`] and [`InterpolationMode::Lanczos`].
+/// * [`ImageError::CannotComputeDeterminant`] if `m` is singular.
+/// * With the `cuda` feature of this crate: [`ImageError::UnsupportedDevice`]
+///   for nearest sampling when either image is in device or unified memory,
+///   and [`ImageError::MixedResidency`] for bilinear sampling of a host/device
+///   pair.
+///
+/// # Example
+///
+/// ```
+/// use kornia_image::{Image, ImageSize};
+/// use kornia_imgproc::interpolation::InterpolationMode;
+/// use kornia_imgproc::warp::warp_perspective_u8;
+///
+/// let size = ImageSize { width: 4, height: 1 };
+/// let src = Image::<u8, 1>::new(size, vec![1, 2, 3, 4]).unwrap();
+/// let mut dst = Image::<u8, 1>::from_size_val(size, 0).unwrap();
+///
+/// // Horizontal flip: x' = 3 - x.
+/// let m = [-1.0, 0.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+/// warp_perspective_u8(&src, &mut dst, &m, InterpolationMode::Nearest).unwrap();
+/// assert_eq!(dst.as_slice(), &[4, 3, 2, 1]);
+/// ```
+pub fn warp_perspective_u8<const C: usize>(
+    src: &Image<u8, C>,
+    dst: &mut Image<u8, C>,
+    m: &[f32; 9],
+    interpolation: InterpolationMode,
+) -> Result<(), ImageError> {
+    match interpolation {
+        InterpolationMode::Bilinear => warp_perspective_u8_bilinear(src, dst, m),
+        InterpolationMode::Nearest => warp_perspective_u8_nearest(src, dst, m),
+        mode => Err(ImageError::UnsupportedInterpolation(mode)),
+    }
+}
+
+/// Bilinear arm of [`warp_perspective_u8`].
 ///
 /// Per dst row, `nx`, `ny`, `nd` advance linearly with `dnx/dny/dnd`. As
 /// long as `nd` keeps one sign across the row, the source-bounds
@@ -176,7 +232,7 @@ pub fn warp_perspective<const C: usize>(
 /// (NEON C=3 path on aarch64). Falls back to the scalar bounds-checked
 /// sampler only if `nd` changes sign within the row (rare: matrix
 /// collapses points to the line-at-infinity inside the image).
-pub fn warp_perspective_u8<const C: usize>(
+fn warp_perspective_u8_bilinear<const C: usize>(
     src: &Image<u8, C>,
     dst: &mut Image<u8, C>,
     m: &[f32; 9],
@@ -323,40 +379,8 @@ pub fn warp_perspective_u8<const C: usize>(
     Ok(())
 }
 
-/// u8 perspective warp with nearest-neighbour sampling.
-///
-/// Applies the rule of [`warp_perspective`] with [`InterpolationMode::Nearest`]:
-/// the source coordinate of destination pixel `(x, y)` is computed with the
-/// same expression, and if it lies in `[0, src_w) x [0, src_h)` the pixel
-/// takes the source pixel at the rounded coordinate (half away from zero,
-/// clamped to the image). Every other pixel is set to 0, where the f32 warp
-/// leaves it unwritten. No value is blended, so label maps and masks keep
-/// only values that occur in `src`.
-///
-/// `m` is the forward 3x3 homography (src -> dst); this function inverts it.
-///
-/// # Errors
-///
-/// * [`ImageError::CannotComputeDeterminant`] if `m` is singular.
-/// * [`ImageError::UnsupportedDevice`] if either image is in device or unified
-///   memory. This check exists only with the `cuda` feature of this crate.
-///
-/// # Example
-///
-/// ```
-/// use kornia_image::{Image, ImageSize};
-/// use kornia_imgproc::warp::warp_perspective_u8_nearest;
-///
-/// let size = ImageSize { width: 4, height: 1 };
-/// let src = Image::<u8, 1>::new(size, vec![1, 2, 3, 4]).unwrap();
-/// let mut dst = Image::<u8, 1>::from_size_val(size, 0).unwrap();
-///
-/// // Horizontal flip: x' = 3 - x.
-/// let m = [-1.0, 0.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-/// warp_perspective_u8_nearest(&src, &mut dst, &m).unwrap();
-/// assert_eq!(dst.as_slice(), &[4, 3, 2, 1]);
-/// ```
-pub fn warp_perspective_u8_nearest<const C: usize>(
+/// Nearest arm of [`warp_perspective_u8`].
+fn warp_perspective_u8_nearest<const C: usize>(
     src: &Image<u8, C>,
     dst: &mut Image<u8, C>,
     m: &[f32; 9],
@@ -416,7 +440,7 @@ mod tests {
 
         // Horizontal flip as a homography: dst_x = 3 - src_x.
         let m = [-1.0, 0.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        super::warp_perspective_u8(&src, &mut dst, &m)?;
+        super::warp_perspective_u8(&src, &mut dst, &m, super::InterpolationMode::Bilinear)?;
 
         assert_eq!(
             dst.as_slice(),
@@ -726,7 +750,7 @@ mod tests {
             },
             0u8,
         )?;
-        super::warp_perspective_u8(&src, &mut dst, &m)?;
+        super::warp_perspective_u8(&src, &mut dst, &m, super::InterpolationMode::Bilinear)?;
         // Sample a few deterministic pixels that must be non-zero (i.e.
         // valid-range hit); if the backend broke, they'd be zero.
         let mid_idx = (h / 2) * w * 3 + (w / 2) * 3;
@@ -755,7 +779,7 @@ mod memory_safety_tests {
         let src = Image::<u8, 3>::new(sz(7, 1), (0..21u8).map(|v| v * 10 + 5).collect())?;
         let mut dst = Image::<u8, 3>::from_size_val(sz(8, 4), 0)?;
         let m = [1.0, 1.0, 1.0, -1.0, 0.0, 7.0, -1.0, -1.0, 8.0];
-        super::warp_perspective_u8(&src, &mut dst, &m)?;
+        super::warp_perspective_u8(&src, &mut dst, &m, super::InterpolationMode::Bilinear)?;
         let max = *src.as_slice().iter().max().unwrap_or(&0);
         assert!(dst.as_slice().iter().all(|&v| v <= max));
         Ok(())
@@ -767,7 +791,12 @@ mod memory_safety_tests {
         let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
         let src = Image::<u8, 1>::from_size_val(sz(4, 4), 1)?;
         let mut dst = Image::<u8, 1>::from_size_val(sz(0, 2), 0)?;
-        super::warp_perspective_u8(&src, &mut dst, &identity)?;
+        super::warp_perspective_u8(
+            &src,
+            &mut dst,
+            &identity,
+            super::InterpolationMode::Bilinear,
+        )?;
         let srcf = Image::<f32, 1>::from_size_val(sz(4, 4), 1.0)?;
         let mut dstf = Image::<f32, 1>::from_size_val(sz(3, 0), 0.0)?;
         super::warp_perspective(
