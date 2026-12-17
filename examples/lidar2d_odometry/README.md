@@ -36,6 +36,20 @@ cargo run --release -p lidar2d_odometry -- \
 prints the mean translation and rotation error over the relations.
 `--no-track-skipped --icp-kernel 0` gives the Karto pipeline alone.
 
+Logs whose wheel odometry jumps past the default `0.15 m` / `20°` search box
+(such as reverse segments in `fr079`) can enable the opt-in wide fallback search
+(`--fallback-min-resp`, `--fallback-window` default `0.75 m`, `--fallback-angle`
+default `30°`, `--fallback-min-gain` default `0.05`) and ICP gating flags
+(`--icp-min-resp`, `--icp-max-shift`, `--icp-max-rot`; `0` disables the four
+threshold/cap guards by default):
+
+```bash
+cargo run --release -p lidar2d_odometry -- \
+  --log fr079.clf --out /tmp/fr079.txt --relations fr079.relations \
+  --fallback-min-resp 0.48 --fallback-window 0.75 --fallback-angle 30 \
+  --icp-min-resp 0.35 --icp-max-shift 0.10 --icp-max-rot 3
+```
+
 `--viz <dir>` also writes a viewer dataset (every scan at its pose, thinned to
 5 cm, every Nth scan with `--viz-every`, default 20, and the poses), written
 after the run. [`scripts/lidar/viz`](../../scripts/lidar/viz) turns it into a

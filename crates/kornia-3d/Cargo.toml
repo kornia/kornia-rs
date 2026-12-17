@@ -80,7 +80,7 @@ kornia-imgproc = { workspace = true }
 kornia-oxide-kernels = { workspace = true }
 kornia-tensor = { workspace = true, features = ["std"], optional = true }
 log = { workspace = true }
-nalgebra = { workspace = true }
+nalgebra = { workspace = true, features = ["macros", "std"] }
 # `chacha`: `ChaCha12Rng`, the portable generator behind the two-view
 # estimator's child RNGs (`StdRng` may change algorithm in any rand release).
 rand = { workspace = true, features = ["chacha"] }
@@ -89,7 +89,7 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-approx = { workspace = true }
+approx = { workspace = true, features = ["std"] }
 criterion = { workspace = true }
 kornia-io = { workspace = true }
 kornia-tensor = { workspace = true, features = ["std"] }

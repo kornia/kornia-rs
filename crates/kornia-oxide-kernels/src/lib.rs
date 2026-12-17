@@ -28,6 +28,9 @@ pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 /// True when built without the `ptx` feature.
 pub const IS_STUB: bool = PTX.is_empty();
 
+/// Oldest compute capability (major, minor) the PTX's `.target` runs on.
+pub const MIN_SM: (i32, i32) = (7, 5);
+
 // `ENTRIES` and `entry::<NAME>`, generated from device/src.
 include!(concat!(env!("OUT_DIR"), "/entries.rs"));
 
@@ -63,10 +66,16 @@ mod tests {
             size_of::<tc::PinholeParams>(),
             align_of::<tc::PinholeParams>(),
         );
+        let mesh = (
+            size_of::<tc::MeshParamsDev>(),
+            align_of::<tc::MeshParamsDev>(),
+        );
         let want = [
             ("tsdf_assign_misses", 0, step),
             ("tsdf_integrate_pinhole", 0, step),
             ("tsdf_integrate_pinhole", 1, pin),
+            ("tsdf_mc_count", 0, mesh),
+            ("tsdf_mc_emit", 0, mesh),
             ("tsdf_merge_keys", 0, step),
             ("tsdf_rank_misses", 0, step),
             ("tsdf_touch_pinhole", 0, step),

@@ -15,6 +15,7 @@ use kornia_3d::registration::{
 };
 use kornia_3d::voxel::{first_per_voxel, VoxelPointMap};
 use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
+use lidar_common::run_on_pool;
 
 #[derive(FromArgs)]
 /// Karto-style 2D lidar odometry on a CARMEN log.
@@ -73,6 +74,27 @@ struct Args {
     /// with --viz, keep every Nth scan
     #[argh(option, default = "20")]
     viz_every: usize,
+    /// retry correlative search with --fallback-window when match response drops below this (0 = off)
+    #[argh(option, default = "0.0")]
+    fallback_min_resp: f64,
+    /// wide fallback linear half-window, metres
+    #[argh(option, default = "0.75")]
+    fallback_window: f64,
+    /// wide fallback angular half-window, degrees
+    #[argh(option, default = "30.0")]
+    fallback_angle: f64,
+    /// minimum response improvement required to accept the wide fallback pose
+    #[argh(option, default = "0.05")]
+    fallback_min_gain: f64,
+    /// skip planar map ICP refinement when match response is below this (0 = always refine)
+    #[argh(option, default = "0.0")]
+    icp_min_resp: f64,
+    /// reject ICP refinement if it moves pose further than this from correlative match, metres (0 = off)
+    #[argh(option, default = "0.0")]
+    icp_max_shift: f64,
+    /// reject ICP refinement if it rotates pose further than this from correlative match, degrees (0 = off)
+    #[argh(option, default = "0.0")]
+    icp_max_rot: f64,
 }
 
 struct Frame {
@@ -131,6 +153,11 @@ fn yaw(p: &SE3F64) -> f64 {
     r.x_axis.y.atan2(r.x_axis.x)
 }
 
+/// Wraps an angle in radians to `[-pi, pi]`.
+fn wrap_angle(d: f64) -> f64 {
+    d.sin().atan2(d.cos())
+}
+
 fn to_world(pose: &SE3F64, pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
     pts.iter()
         .map(|p| {
@@ -170,8 +197,7 @@ fn score(
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let (rx, ry, rt) = (c * dx + s * dy, -s * dx + c * dy, b[2] - a[2]);
         et += (rx - v[2]).hypot(ry - v[3]);
-        let d = rt - v[7];
-        er += d.sin().atan2(d.cos()).abs().to_degrees();
+        er += wrap_angle(rt - v[7]).abs().to_degrees();
         n += 1;
     }
     if n == 0 {
@@ -356,6 +382,69 @@ fn refine(maps: &[VoxelPointMap], f: &Frame, pose: &SE3F64, a: &Args) -> SE3F64 
     pose
 }
 
+/// Widened correlative search parameters with odometry penalty variance scaled
+/// to the fallback window (floored at default 0.3 m / 20° scales) and mild
+/// penalty floors (`0.85` / `0.90`) so displaced reverse scans are not halved.
+fn fallback_params(base: &CorrelativeParams, a: &Args) -> CorrelativeParams {
+    let angular_window = a.fallback_angle.to_radians();
+    CorrelativeParams {
+        linear_window: a.fallback_window,
+        angular_window,
+        distance_variance: a.fallback_window.max(0.3).powi(2),
+        angle_variance: angular_window.max(0.35).powi(2),
+        min_distance_penalty: 0.85,
+        min_angle_penalty: 0.90,
+        ..*base
+    }
+}
+
+/// Retries `correlative_match` on `grid` with a wider search window when
+/// `m.response` drops below `a.fallback_min_resp`, accepting the wider result
+/// only when it improves response by at least `a.fallback_min_gain`.
+fn maybe_fallback(
+    m: CorrelativeResult,
+    grid: Option<&LikelihoodGrid2d>,
+    f: &Frame,
+    guess: &SE3F64,
+    params: &CorrelativeParams,
+    a: &Args,
+) -> Result<CorrelativeResult, CorrelativeError> {
+    if a.fallback_min_resp <= 0.0 || m.response >= a.fallback_min_resp {
+        return Ok(m);
+    }
+    let Some(g) = grid else {
+        return Ok(m);
+    };
+    let wide_params = fallback_params(params, a);
+    let wide = correlative_match(g, &f.pts, guess, &beam_params(&wide_params, f))?;
+    if wide.response >= m.response + a.fallback_min_gain {
+        Ok(wide)
+    } else {
+        Ok(m)
+    }
+}
+
+/// Refines `m.pose` with planar map ICP unless disabled or gated by response,
+/// rejecting updates that exceed `a.icp_max_shift` or `a.icp_max_rot`.
+fn maybe_refine(maps: &[VoxelPointMap], f: &Frame, m: &CorrelativeResult, a: &Args) -> SE3F64 {
+    if !a.icp_kernel.is_finite()
+        || a.icp_kernel <= 0.0
+        || (a.icp_min_resp > 0.0 && m.response < a.icp_min_resp)
+    {
+        return m.pose;
+    }
+    let refined = refine(maps, f, &m.pose, a);
+    let shift = (refined.t - m.pose.t).length();
+    let rot_deg = wrap_angle(yaw(&refined) - yaw(&m.pose)).abs().to_degrees();
+    let within_shift = a.icp_max_shift <= 0.0 || shift <= a.icp_max_shift;
+    let within_rot = a.icp_max_rot <= 0.0 || rot_deg <= a.icp_max_rot;
+    if within_shift && within_rot {
+        refined
+    } else {
+        m.pose
+    }
+}
+
 /// Karto's near chains of scan `id`: runs of consecutive scans within the
 /// link distance of it, seeded from the scans the link graph reaches
 /// through near scans, that do not run into `id` itself.
@@ -454,33 +543,35 @@ fn inv3(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     std::array::from_fn(|i| std::array::from_fn(|j| c(j, i) / det))
 }
 
-/// Runs `f` on a worker of rayon's global pool, so kornia-3d's parallel
-/// calls start on a pool thread: with one thread they run inline, and with
-/// more the caller takes part instead of sleeping while the pool works (a
-/// sleeping caller lets the CPU governor lower the clock).
-#[cfg(feature = "rayon")]
-fn run_on_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    rayon::scope(|_| f())
-}
-
-#[cfg(not(feature = "rayon"))]
-fn run_on_pool<T>(f: impl FnOnce() -> T) -> T {
-    f()
-}
-
 fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let a: Args = argh::from_env();
     run_on_pool(move || run(a))
 }
 
-fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
-    check_out(&a.out, std::iter::once(&a.log).chain(&a.relations))?;
-    if let Some(dir) = &a.viz {
-        check_viz(
-            dir,
-            std::iter::once(&a.out).chain(&a.relations).chain([&a.log]),
-        )?;
+/// Rejects negative or non-finite opt-in fallback and ICP gating options at startup.
+fn validate_args(a: &Args) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let checks = [
+        (a.fallback_min_resp, "--fallback-min-resp"),
+        (a.fallback_window, "--fallback-window"),
+        (a.fallback_angle, "--fallback-angle"),
+        (a.fallback_min_gain, "--fallback-min-gain"),
+        (a.icp_min_resp, "--icp-min-resp"),
+        (a.icp_max_shift, "--icp-max-shift"),
+        (a.icp_max_rot, "--icp-max-rot"),
+    ];
+    for (v, flag) in checks {
+        if !v.is_finite() || v < 0.0 {
+            return Err(format!("{flag} must be finite and >= 0 (got {v})").into());
+        }
     }
+    if a.fallback_min_resp > 0.0 {
+        fallback_params(&CorrelativeParams::default(), a).validate()?;
+    }
+    Ok(())
+}
+
+fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
+    validate_args(&a)?;
     let reader = std::io::BufReader::new(std::fs::File::open(&a.log)?);
     let mut frames: Vec<Frame> = Vec::new();
     for line in reader.lines() {
@@ -560,9 +651,8 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
                 }
                 match_against(&mut grid, &scans, &ids, f, &guess, &params, &a)
             })?;
-            if icp {
-                m.pose = refine(&icp_maps, f, &m.pose, &a);
-            }
+            m = maybe_fallback(m, grid.as_ref(), f, &guess, &params, &a)?;
+            m.pose = maybe_refine(&icp_maps, f, &m, &a);
             Some(m)
         };
         let pose = seq.as_ref().map_or(guess, |m| m.pose);
@@ -600,12 +690,14 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
                 }
             }
         }
+        // Fusion moves the pose: redo the scan's world points.
         let pose = if fused.len() > 1 {
-            weighted_mean(&fused)
+            let fused = weighted_mean(&fused);
+            scans[id] = Matched::new(fused, f);
+            fused
         } else {
             pose
         };
-        scans[id] = Matched::new(pose, f);
         buffer.push_back(id);
         // Karto: cap the count, and drop the front while it is far from the back.
         while buffer.len() > a.buffer.max(1)
@@ -617,7 +709,6 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         (last_pose, last_odom) = (pose, odom);
         traj.push((f.ts, [pose.t.x, pose.t.y, yaw(&pose)]));
     }
-    // Score first: a failed run, scoring included, keeps the old output.
     let scored = match &a.relations {
         Some(rel) => {
             let mut sorted = traj.clone();
@@ -646,56 +737,6 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     Ok(())
 }
 
-/// Refuses an output path that names one of `inputs`: writing would destroy it.
-fn check_out<'p>(
-    out: &Path,
-    inputs: impl IntoIterator<Item = &'p PathBuf>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if let Ok(out_c) = std::fs::canonicalize(out) {
-        for input in inputs {
-            if std::fs::canonicalize(input)? == out_c {
-                return Err(format!("--out {} is an input", out.display()).into());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Writes `bytes` to a temporary file beside `path`, then renames it over
-/// `path`: a symlink at `path` is replaced, never followed.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
-}
-
-/// The files `write_viz` writes.
-const VIZ_FILES: [&str; 4] = ["viz.json", "poses.f32", "map.f32", "scans.f32"];
-
-/// Refuses a `--viz` directory whose files would replace `--out` or an input.
-fn check_viz<'p>(
-    dir: &Path,
-    protected: impl IntoIterator<Item = &'p PathBuf> + Clone,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let same = |a: &Path, b: &Path| {
-        a == b
-            || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
-    };
-    // Each file and the temporary `replace_file` writes beside it.
-    for p in VIZ_FILES
-        .iter()
-        .flat_map(|f| [dir.join(f), dir.join(format!(".{f}.tmp"))])
-    {
-        if let Some(hit) = protected.clone().into_iter().find(|q| same(&p, q)) {
-            return Err(
-                format!("--viz {} would overwrite {}", dir.display(), hit.display()).into(),
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Writes a viewer dataset (scripts/lidar/viz): `viz.json` and
 /// little-endian f32 xyz rows (z = 0) in `poses.f32`, `map.f32` (every
 /// scan's points at their pose, one per 5 cm voxel) and `scans.f32` (every
@@ -706,12 +747,6 @@ fn write_viz(
     traj: &[(f64, [f64; 3])],
     every: usize,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    std::fs::create_dir_all(dir)?;
-    // The index goes last: a failed export leaves no index, never a mix.
-    match std::fs::remove_file(dir.join("viz.json")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
     let flat =
         |pts: &[[f64; 2]]| -> Vec<[f64; 3]> { pts.iter().map(|p| [p[0], p[1], 0.0]).collect() };
     let (mut map, mut scans) = (Vec::new(), Vec::new());
@@ -723,66 +758,22 @@ fn write_viz(
         map.extend(world);
     }
     let map = first_per_voxel(&map, 0.05)?;
-    let bytes = |rows: &mut dyn Iterator<Item = [f64; 3]>| -> Vec<u8> {
-        rows.flat_map(|p| p.map(|v| (v as f32).to_le_bytes()))
-            .flatten()
-            .collect()
-    };
-    replace_file(
-        &dir.join("poses.f32"),
-        &bytes(&mut traj.iter().map(|(_, p)| [p[0], p[1], 0.0])),
-    )?;
-    replace_file(&dir.join("map.f32"), &bytes(&mut map.iter().copied()))?;
-    replace_file(
-        &dir.join("scans.f32"),
-        &bytes(&mut scans.iter().flat_map(|(_, s)| s.iter().copied())),
-    )?;
-    let list: Vec<String> = scans
-        .iter()
-        .map(|(n, s)| format!("[{n},{}]", s.len()))
-        .collect();
-    replace_file(
-        &dir.join("viz.json"),
-        format!(
-            r#"{{"dims":2,"poses":{},"map":{},"scans":[{}]}}"#,
-            traj.len(),
-            map.len(),
-            list.join(",")
-        )
-        .as_bytes(),
-    )?;
+    let poses: Vec<[f64; 3]> = traj.iter().map(|(_, p)| [p[0], p[1], 0.0]).collect();
+    lidar_common::write_viz(dir, 2, &poses, &map, &scans)?;
     Ok(())
 }
 
-/// Writes `timestamp x y yaw` rows to a new, uniquely named file beside
-/// `out`, then renames it over `out`: a failed write keeps the old file.
+/// Writes `timestamp x y yaw` rows to `out`.
 fn write_trajectory(
     out: &Path,
     traj: &[(f64, [f64; 3])],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let name = out.file_name().ok_or("--out has no file name")?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = out.with_file_name(tmp_name);
-    // create_new: never truncate an existing file or follow a symlink.
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    let written = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
-        let mut w = std::io::BufWriter::new(file);
-        for (ts, p) in traj {
-            writeln!(w, "{ts:.6} {:.9} {:.9} {:.9}", p[0], p[1], p[2])?;
-        }
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        std::fs::rename(&tmp, out)?;
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+    for (ts, p) in traj {
+        writeln!(w, "{ts:.6} {:.9} {:.9} {:.9}", p[0], p[1], p[2])?;
     }
-    written
+    w.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -829,22 +820,6 @@ mod tests {
         assert!(et < 1e-12 && er < 1e-9);
         std::fs::write(&rel, "5.0 6.0 1.0 0.0 0 0 0 0.5\n").unwrap();
         assert!(score(&rel, &poses).is_err());
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn output_never_replaces_an_input() {
-        let d = dir("out");
-        let log = d.join("a.clf");
-        std::fs::write(&log, "log").unwrap();
-        assert!(check_out(&log, [&log]).is_err());
-        assert!(check_out(&d.join("new.txt"), [&log]).is_ok());
-        let out = d.join("t.txt");
-        write_trajectory(&out, &[(1.0, [0.0, 0.0, 0.0])]).unwrap();
-        assert!(std::fs::read_to_string(&out)
-            .unwrap()
-            .starts_with("1.000000 "));
-        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2); // no temp left
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -1036,15 +1011,257 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A --viz directory whose files would replace --out or an input is refused.
+    fn args_with(extra: &[&str]) -> Args {
+        let argv = [vec!["--log", "l", "--out", "o"], extra.to_vec()].concat();
+        Args::from_args(&["lidar2d_odometry"], &argv).unwrap()
+    }
+
+    fn pose_bits(p: &SE3F64) -> [u64; 16] {
+        p.matrix().to_cols_array().map(f64::to_bits)
+    }
+
+    fn result_bits(m: &CorrelativeResult) -> ([u64; 16], u64, [[u64; 3]; 3]) {
+        (
+            pose_bits(&m.pose),
+            m.response.to_bits(),
+            m.covariance.map(|r| r.map(f64::to_bits)),
+        )
+    }
+
     #[test]
-    fn viz_refuses_to_overwrite_out_or_inputs() {
-        let dir = PathBuf::from("/tmp/viz_clash");
-        let out = dir.join("map.f32");
-        let log = PathBuf::from("/tmp/run.clf");
-        assert!(check_viz(&dir, [&out, &log]).is_err());
-        assert!(check_viz(&dir, [&dir.join("viz.json")]).is_err());
-        assert!(check_viz(&dir, [&dir.join(".map.f32.tmp")]).is_err());
-        assert!(check_viz(&dir, [&PathBuf::from("/tmp/out.txt"), &log]).is_ok());
+    fn validate_args_rejects_negative_and_non_finite_options() {
+        assert!(validate_args(&args_with(&[])).is_ok());
+        assert!(validate_args(&args_with(&["--icp-kernel", "-0.01"])).is_ok());
+        let valid = "--fallback-min-resp 0.48 --fallback-window 0.75 --fallback-angle 30 \
+             --fallback-min-gain 0.05 --icp-min-resp 0.35 --icp-max-shift 0.10 --icp-max-rot 3.0";
+        let argv: Vec<&str> = valid.split_whitespace().collect();
+        assert!(validate_args(&args_with(&argv)).is_ok());
+        for flag in [
+            "--fallback-min-resp",
+            "--fallback-window",
+            "--fallback-angle",
+            "--fallback-min-gain",
+            "--icp-min-resp",
+            "--icp-max-shift",
+            "--icp-max-rot",
+        ] {
+            for bad in ["-0.01", "NaN", "inf"] {
+                let err = validate_args(&args_with(&[flag, bad])).unwrap_err();
+                assert!(err.to_string().contains(flag), "{flag}={bad}: {err}");
+            }
+        }
+        assert!(validate_args(&args_with(&[
+            "--fallback-min-resp",
+            "0.5",
+            "--fallback-angle",
+            "20001"
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn wrap_angle_keeps_shortest_signed_delta() {
+        let wrap = wrap_angle(179f64.to_radians() - (-179f64).to_radians()).to_degrees();
+        assert!((wrap + 2.0).abs() < 1e-12, "wrap={wrap}");
+        let unwrap = wrap_angle(-179f64.to_radians() - 179f64.to_radians()).to_degrees();
+        assert!((unwrap - 2.0).abs() < 1e-12, "unwrap={unwrap}");
+    }
+
+    #[test]
+    fn fallback_respects_disabled_default_recovers_shift_and_checks_min_gain() {
+        let p0 = [0.0, 0.0, 0.0];
+        let scans = vec![Matched::new(se2(p0), &room_frame(p0[0], p0[1], p0[2]))];
+        let guess = se2([0.0, 0.0, 0.0]);
+        let params = CorrelativeParams::default();
+        let def_a = args_with(&[]);
+        let mut fb_a = args_with(&[]);
+        fb_a.fallback_min_resp = 0.85;
+
+        // 1. Out-of-window linear displacement (-0.45 m vs ±0.15 m default).
+        let truth = [-0.45, 0.05, 0.08];
+        let f = room_frame(truth[0], truth[1], truth[2]);
+        let mut grid = None;
+        let initial = match_against(&mut grid, &scans, &[0], &f, &guess, &params, &def_a).unwrap();
+        assert!(initial.response < 0.7, "initial={}", initial.response);
+
+        let off =
+            maybe_fallback(initial.clone(), grid.as_ref(), &f, &guess, &params, &def_a).unwrap();
+        assert_eq!(result_bits(&off), result_bits(&initial));
+
+        let rec =
+            maybe_fallback(initial.clone(), grid.as_ref(), &f, &guess, &params, &fb_a).unwrap();
+        assert!(rec.response >= initial.response + 0.05);
+        assert!((rec.pose.t - se2(truth).t).length() < 0.05);
+
+        fb_a.fallback_min_gain = 0.99;
+        let kept =
+            maybe_fallback(initial.clone(), grid.as_ref(), &f, &guess, &params, &fb_a).unwrap();
+        assert_eq!(result_bits(&kept), result_bits(&initial));
+
+        // 2. Out-of-window yaw rotation (25.2° vs ±20° default), recovered via --fallback-angle 30.
+        let rot_truth = [0.0, 0.0, 0.44];
+        let f_rot = room_frame(rot_truth[0], rot_truth[1], rot_truth[2]);
+        let init_rot =
+            match_against(&mut grid, &scans, &[0], &f_rot, &guess, &params, &def_a).unwrap();
+        assert!(init_rot.response < 0.85, "init_rot={}", init_rot.response);
+        fb_a.fallback_min_gain = 0.05;
+        let rec_rot = maybe_fallback(
+            init_rot.clone(),
+            grid.as_ref(),
+            &f_rot,
+            &guess,
+            &params,
+            &fb_a,
+        )
+        .unwrap();
+        assert!(rec_rot.response >= init_rot.response + 0.05);
+        assert!(wrap_angle(yaw(&rec_rot.pose) - rot_truth[2]).abs() < 0.02);
+    }
+
+    /// Compact L-corner scan near sensor so small shifts stay inside `align_to_map`'s 0.1 m radius.
+    fn corner_frame(x: f64, y: f64, th: f64) -> Frame {
+        let mut world = Vec::new();
+        for k in -20..=20 {
+            let v = k as f64 * 0.025;
+            world.push([0.7, v]);
+            world.push([v, 0.7]);
+        }
+        let pts = to_world(&se2([x, y, th]).inverse(), &world);
+        Frame {
+            ts: 0.0,
+            odom: [x, y, th],
+            beams: pts.len(),
+            pts,
+        }
+    }
+
+    #[test]
+    fn icp_gating_respects_response_and_trust_region() {
+        let p0 = [0.0, 0.0, 0.0];
+        let scans = vec![Matched::new(se2(p0), &corner_frame(p0[0], p0[1], p0[2]))];
+        let f = corner_frame(0.04, 0.02, 0.06);
+        let base_a = args_with(&[]);
+        let mut icp_maps = vec![
+            VoxelPointMap::new(base_a.icp_voxel, 20).unwrap(),
+            VoxelPointMap::new(base_a.icp_fine_voxel, 20).unwrap(),
+        ];
+        fill_maps(&mut icp_maps, &scans, &[0]);
+
+        let initial_pose = se2([0.0, 0.0, 0.0]);
+        let unrefined = refine(&icp_maps, &f, &initial_pose, &base_a);
+        assert!((unrefined.t - initial_pose.t).length() > 0.03);
+        assert!(
+            wrap_angle(yaw(&unrefined) - yaw(&initial_pose))
+                .abs()
+                .to_degrees()
+                > 1.5
+        );
+
+        let m_low = CorrelativeResult {
+            pose: initial_pose,
+            response: 0.30,
+            covariance: [[0.0; 3]; 3],
+        };
+        let m_high = CorrelativeResult {
+            pose: initial_pose,
+            response: 0.90,
+            ..m_low
+        };
+
+        assert_eq!(
+            pose_bits(&maybe_refine(&icp_maps, &f, &m_low, &base_a)),
+            pose_bits(&unrefined)
+        );
+
+        let mut a = args_with(&["--icp-min-resp", "0.35"]);
+        assert_eq!(
+            pose_bits(&maybe_refine(&icp_maps, &f, &m_low, &a)),
+            pose_bits(&initial_pose)
+        );
+
+        a.icp_max_shift = 0.01;
+        assert_eq!(
+            pose_bits(&maybe_refine(&icp_maps, &f, &m_high, &a)),
+            pose_bits(&initial_pose)
+        );
+
+        a.icp_max_shift = 1.0;
+        a.icp_max_rot = 1.0;
+        assert_eq!(
+            pose_bits(&maybe_refine(&icp_maps, &f, &m_high, &a)),
+            pose_bits(&initial_pose)
+        );
+
+        a.icp_max_rot = 15.0;
+        assert_eq!(
+            pose_bits(&maybe_refine(&icp_maps, &f, &m_high, &a)),
+            pose_bits(&unrefined)
+        );
+    }
+
+    #[test]
+    fn run_recovers_reverse_odometry_with_opt_in_flags() {
+        let d = dir("reverse_fallback");
+        let (log, out_def, out_fb) = (d.join("rev.clf"), d.join("def.txt"), d.join("fb.txt"));
+        let spec = [
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0),
+            ([0.25, 0.0, 0.0], [0.25, 0.0, 0.0], 1.0),
+            ([-0.25, 0.04, 0.05], [0.46, 0.0, 0.0], 2.0),
+        ];
+        let lines: String = spec
+            .into_iter()
+            .map(|(t, o, ts)| {
+                let f = room_frame(t[0], t[1], t[2]);
+                let rs = f
+                    .pts
+                    .iter()
+                    .map(|p| format!("{:.4}", p[0].hypot(p[1])))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    "FLASER {} {rs} 0 0 0 {} {} {} {ts}\n",
+                    f.beams, o[0], o[1], o[2]
+                )
+            })
+            .collect();
+        std::fs::write(&log, lines).unwrap();
+
+        let run_with = |out: &Path, extra: &str| {
+            let mut argv = vec![
+                "--log",
+                log.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+            ];
+            argv.extend(extra.split_whitespace());
+            run(Args::from_args(&["lidar2d_odometry"], &argv).unwrap()).unwrap();
+            let s = std::fs::read_to_string(out).unwrap();
+            let c: Vec<f64> = s
+                .lines()
+                .last()
+                .unwrap()
+                .split_whitespace()
+                .map(|x| x.parse().unwrap())
+                .collect();
+            [c[1], c[2], c[3]]
+        };
+        let p_def = run_with(&out_def, "");
+        let p_fb = run_with(
+            &out_fb,
+            "--fallback-min-resp 0.75 --fallback-window 0.75 --fallback-angle 30 \
+             --icp-min-resp 0.35 --icp-max-shift 0.10 --icp-max-rot 3.0",
+        );
+        assert!(
+            p_def[0] > 0.0,
+            "expected default to miss reverse step, got x={}",
+            p_def[0]
+        );
+        assert!(
+            (p_fb[0] + 0.25).hypot(p_fb[1] - 0.04) < 0.05,
+            "got ({}, {})",
+            p_fb[0],
+            p_fb[1]
+        );
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

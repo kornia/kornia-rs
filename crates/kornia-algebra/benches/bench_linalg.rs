@@ -1,6 +1,6 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use faer::mat;
-use kornia_algebra::{linalg::svd, Mat3F32, Mat3F64, Vec3F32, Vec3F64};
+use kornia_algebra::{linalg::svd, Mat3F32, Mat3F64, Vec3F32, Vec3F64, SO3F64};
 
 fn bench_svd3(c: &mut Criterion) {
     let mut group = c.benchmark_group("svd3");
@@ -68,5 +68,38 @@ fn bench_nearest_rotation(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_svd3, bench_svd3_f64, bench_nearest_rotation);
+fn bench_checked_rotation(c: &mut Criterion) {
+    let mut group = c.benchmark_group("checked_rotation");
+    // An exact rotation takes the no-SVD path; a slightly scaled one is projected first.
+    let exact = SO3F64::exp(Vec3F64::new(0.3, -0.5, 0.8)).matrix();
+    let drifted = exact * 1.0002;
+
+    group.bench_function(BenchmarkId::new("from_matrix", ""), |b| {
+        b.iter(|| std::hint::black_box(SO3F64::from_matrix(std::hint::black_box(&exact))))
+    });
+    group.bench_function(BenchmarkId::new("is_rotation", ""), |b| {
+        b.iter(|| std::hint::black_box(std::hint::black_box(exact).is_rotation(1e-12)))
+    });
+    group.bench_function(BenchmarkId::new("try_from_matrix_exact", ""), |b| {
+        b.iter(|| {
+            std::hint::black_box(SO3F64::try_from_matrix(std::hint::black_box(&exact), 1e-12))
+        })
+    });
+    group.bench_function(BenchmarkId::new("try_from_matrix_drifted", ""), |b| {
+        b.iter(|| {
+            std::hint::black_box(SO3F64::try_from_matrix(
+                std::hint::black_box(&drifted),
+                1e-3,
+            ))
+        })
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_svd3,
+    bench_svd3_f64,
+    bench_nearest_rotation,
+    bench_checked_rotation
+);
 criterion_main!(benches);

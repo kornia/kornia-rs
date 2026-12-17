@@ -104,6 +104,39 @@ fn constant_velocity_endpoints() {
 }
 
 #[test]
+fn constant_velocity_handles_reciprocal_overflow() {
+    let delta = SE3F64::exp(v([2.0, 0.0, 0.0]), v([0.0; 3]));
+    let point = v([0.0; 3]);
+    let duration = 1e-320;
+    let pose_at = constant_velocity(delta, 0.0, duration);
+
+    assert_eq!((pose_at(0.0) * point).to_array(), [0.0; 3]);
+    assert_eq!(
+        (pose_at(duration / 2.0) * point).to_array(),
+        [1.0, 0.0, 0.0]
+    );
+    assert_eq!((pose_at(duration) * point).to_array(), [2.0, 0.0, 0.0]);
+}
+
+#[test]
+fn constant_velocity_invalid_span_is_identity() {
+    let delta = SE3F64::exp(v([0.4, 0.1, -0.2]), v([0.1, 0.2, -0.3]));
+    let identity = SE3F64::IDENTITY.matrix().to_cols_array();
+    for time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for (start, end) in [(time, 1.0), (0.0, time)] {
+            let pose = constant_velocity(delta, start, end)(0.5);
+            assert_eq!(
+                pose.matrix().to_cols_array(),
+                identity,
+                "span {start}..{end}"
+            );
+        }
+    }
+    let reversed = constant_velocity(delta, 1.0, 0.0)(0.5);
+    assert_eq!(reversed.matrix().to_cols_array(), identity);
+}
+
+#[test]
 fn merge_maps_each_sensor_and_keeps_times() {
     let a = Scan::new(vec![[1.0, 0.0, 0.0]], vec![0.01], Some(vec![5.0])).unwrap();
     let b = Scan::new(
@@ -346,6 +379,64 @@ fn closed_form_nan_bound_keeps_nothing() {
             .deskew_constant_velocity(SE3F64::IDENTITY, 1.0, 0.0, r)
             .is_empty());
     }
+}
+
+#[test]
+fn laser_scan_rejects_non_finite_angles() {
+    let scan = laser(vec![1.0, 2.0], vec![]);
+    let points = scan.to_scan().unwrap();
+    assert_eq!(points.len(), 2);
+    assert!(points.points().iter().flatten().all(|x| x.is_finite()));
+
+    for angle in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut invalid = scan.clone();
+        invalid.angle_min = angle;
+        assert_eq!(
+            invalid.to_scan(),
+            Err(LidarError::NonFiniteAngle { field: "angle_min" })
+        );
+
+        let mut invalid = scan.clone();
+        invalid.angle_increment = angle;
+        assert_eq!(
+            invalid.to_scan(),
+            Err(LidarError::NonFiniteAngle {
+                field: "angle_increment"
+            })
+        );
+    }
+}
+
+#[test]
+fn laser_scan_validates_header_angles_on_empty_scans() {
+    let empty = LaserScan::default();
+    assert!(empty.to_scan().unwrap().is_empty());
+
+    let empty = LaserScan {
+        time_increment: f32::NAN,
+        ..empty
+    };
+    assert!(empty.to_scan().unwrap().is_empty());
+
+    let invalid_min = LaserScan {
+        angle_min: f32::NAN,
+        ..empty.clone()
+    };
+    assert_eq!(
+        invalid_min.to_scan(),
+        Err(LidarError::NonFiniteAngle { field: "angle_min" })
+    );
+
+    let invalid_increment = LaserScan {
+        angle_increment: f32::INFINITY,
+        ..empty
+    };
+    assert_eq!(
+        invalid_increment.to_scan(),
+        Err(LidarError::NonFiniteAngle {
+            field: "angle_increment"
+        })
+    );
 }
 
 #[test]

@@ -95,6 +95,19 @@ body:
     validations:
       required: true
 
+  - type: dropdown
+    id: risk
+    attributes:
+      # issue-triage.yml matches this label and the answer "high" exactly.
+      label: Risk
+      description: "low: docs, tests, examples, tooling, small isolated fixes. high: hot paths, SIMD/CUDA kernels, solvers, SLAM/VIO behaviour, public API, unsafe. Pick not sure if you cannot tell; a maintainer decides."
+      options:
+        - low
+        - high
+        - not sure
+    validations:
+      required: false
+
   - type: textarea
     id: additional-context
     attributes:

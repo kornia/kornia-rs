@@ -77,7 +77,10 @@ pub(crate) fn score_inclusive(
 /// sum `best_sum`.
 ///
 /// A `Some` result equals [`score_inclusive`]'s, mask included. After `None`,
-/// mask entries past the last scored chunk are unspecified.
+/// mask entries are unspecified. Where a count-only kernel runs (NEON, or
+/// AVX2+FMA) and [`counts_first`] holds for the incumbent, candidates are first
+/// only counted (see `score_two_pass`), so a losing one skips the serial
+/// residual sum and the mask writes.
 pub(crate) fn score_inclusive_bounded(
     h: &Coeffs,
     pts: Soa<'_>,
@@ -88,16 +91,121 @@ pub(crate) fn score_inclusive_bounded(
 ) -> Option<(usize, f64)> {
     let n = pts.len().min(mask.len());
     let cutoff = inclusive_cutoff(thresh_sq);
-    super::score_bounded(n, best_count, best_sum, |start, end, count, sum| {
-        score_range(
-            h,
-            pts.slice(start, end),
-            cutoff,
-            &mut mask[start..end],
-            count,
-            sum,
-        );
-    })
+    // The count-only kernels (`neon_count`, `avx2_count`) run wherever the
+    // SIMD kernels do. Without them, counting with the full kernel would score
+    // every winner twice.
+    if !counts_first(best_count, n) || !super::has_simd_kernels() {
+        return super::score_bounded(n, best_count, best_sum, |start, end, count, sum| {
+            score_range(
+                h,
+                pts.slice(start, end),
+                cutoff,
+                &mut mask[start..end],
+                count,
+                sum,
+            );
+        });
+    }
+    super::score_two_pass(
+        n,
+        best_count,
+        best_sum,
+        |start, end, count| count_range(h, pts.slice(start, end), cutoff, count),
+        || {
+            let (mut count, mut sum) = (0, 0.0);
+            score_range(
+                h,
+                pts.slice(0, n),
+                cutoff,
+                &mut mask[..n],
+                &mut count,
+                &mut sum,
+            );
+            (count, sum)
+        },
+    )
+}
+
+/// Largest share of the `n` matches, as `NUM / DEN`, an incumbent may hold for
+/// [`score_inclusive_bounded`] to count first.
+///
+/// Chosen on the 145 HPatchesSeq test pairs on an Apple M1 (#1725), the only
+/// data it was tuned on. With the no-incumbent rule, 3/5 measured about the
+/// same as 3/4, and 9/10 left more of the cost above 80 % inliers (1.026x of
+/// one pass against 1.003x).
+const COUNT_FIRST_MAX_SHARE: (usize, usize) = (3, 4);
+
+/// Whether [`score_inclusive_bounded`] counts a candidate's inliers before
+/// scoring it, against an incumbent with `best_count` of `n` inliers.
+///
+/// Counting first pays off only when most candidates fall short of the
+/// incumbent's count: each one that reaches it is counted and then scored in
+/// full. With no incumbent (`best_count == 0`) every candidate reaches it, and
+/// against an incumbent above [`COUNT_FIRST_MAX_SHARE`] of the matches too many
+/// do. Both are scored in one pass. On real HPatchesSeq pairs above 80 %
+/// inliers this cut the two passes' cost from 1.045x to 1.012x of one pass on
+/// an Apple M1, keeping the 0.91x below 60 % inliers (#1725).
+#[inline]
+fn counts_first(best_count: usize, n: usize) -> bool {
+    let (num, den) = COUNT_FIRST_MAX_SHARE;
+    best_count > 0 && best_count * den <= n * num
+}
+
+/// [`score_range`]'s inlier count of `pts`, without the residual sum or the
+/// mask.
+#[inline]
+fn count_range(h: &Coeffs, pts: Soa<'_>, cutoff: f64, count: &mut usize) {
+    let n = pts.len();
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64; `raw` describes `n` live
+    // correspondences, and the kernel touches only complete lane groups
+    // below `n`.
+    let start = unsafe { neon_count(h, &pts.raw(), n, cutoff, count) };
+    #[cfg(target_arch = "x86_64")]
+    let start = if super::x86_simd() {
+        // SAFETY: AVX2 and FMA were checked at runtime; same bounds as above.
+        unsafe { avx2_count(h, &pts.raw(), n, cutoff, count) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let start = 0;
+    for i in start..n {
+        let (x1, x2) = pts.pair(i);
+        *count += usize::from(transfer(h, x1, x2) <= cutoff);
+    }
+}
+
+/// [`neon_score`]'s inlier count, without the residual sum or the mask:
+/// returns where the scalar tail starts.
+///
+/// # Safety
+/// `p` describes at least `n` live correspondences.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn neon_count(
+    h: &Coeffs,
+    p: &super::Raw,
+    n: usize,
+    cutoff: f64,
+    count: &mut usize,
+) -> usize {
+    use std::arch::aarch64::*;
+    let hv = super::neon::broadcast(h);
+    let cut = vdupq_n_f64(cutoff);
+    let end = n - n % super::neon::LANES;
+    // A true comparison is all ones, i.e. -1 as an integer.
+    let mut inliers = vdupq_n_u64(0);
+    let mut i = 0;
+    while i < end {
+        // SAFETY: `i + 2 <= end <= n` correspondences.
+        let r = neon_transfer::<false>(&hv, unsafe { super::neon::load(p, i) });
+        // Ordered, as `r <= cutoff`: false for NaN.
+        inliers = vsubq_u64(inliers, vcleq_f64(r, cut));
+        i += super::neon::LANES;
+    }
+    *count += vaddvq_u64(inliers) as usize;
+    end
 }
 
 /// Inclusive scoring of every correspondence against `cutoff`, accumulating
@@ -465,6 +573,38 @@ unsafe fn avx2_score(
     end
 }
 
+/// AVX2 version of [`neon_count`].
+///
+/// # Safety
+/// AVX2 and FMA are available; otherwise as [`neon_count`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn avx2_count(
+    h: &Coeffs,
+    p: &super::Raw,
+    n: usize,
+    cutoff: f64,
+    count: &mut usize,
+) -> usize {
+    use std::arch::x86_64::*;
+    let hv = super::avx2::broadcast(h);
+    let cut = _mm256_set1_pd(cutoff);
+    let end = n - n % super::avx2::LANES;
+    // A true comparison is all ones, i.e. -1 as an integer.
+    let mut inliers = _mm256_setzero_si256();
+    let mut i = 0;
+    while i < end {
+        // SAFETY: `i + 4 <= end <= n` correspondences.
+        let r = avx2_transfer::<false>(&hv, unsafe { super::avx2::load(p, i) });
+        // Ordered, as `r <= cutoff`: false for NaN.
+        let keep = _mm256_cmp_pd::<_CMP_LE_OQ>(r, cut);
+        inliers = _mm256_sub_epi64(inliers, _mm256_castpd_si256(keep));
+        i += super::avx2::LANES;
+    }
+    *count += super::avx2::sum_epi64(inliers);
+    end
+}
+
 /// [`avx2_score`] with per-lane branches, for [`score_range_reference`].
 ///
 /// # Safety
@@ -626,13 +766,35 @@ mod tests {
         let ones = [1.0; 131];
         let pts = Soa::new(&zeros, &zeros, &ones, &ones);
         let eye = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        // An incumbent above 3/4 of the matches takes the one-pass scorer on
+        // every target: it marks its first chunk and stops before the tail.
         let mut mask = [true; 131];
         assert_eq!(
             score_inclusive_bounded(&eye, pts, 1.0, &mut mask, 100, 0.0),
             None
         );
-        assert!(!mask[0]);
+        assert!(!mask[0] && mask[130]);
+        // Below it, where a count-only kernel runs, the candidate is only
+        // counted and the mask is not written; elsewhere the one-pass scorer
+        // again marks its first chunk.
+        let mut mask = [true; 131];
+        assert_eq!(
+            score_inclusive_bounded(&eye, pts, 1.0, &mut mask, 50, 0.0),
+            None
+        );
+        assert_eq!(mask[0], crate::ransac::residuals::has_simd_kernels());
         assert!(mask[130]);
+    }
+
+    #[test]
+    fn counts_first_between_no_incumbent_and_three_quarters() {
+        assert!(!counts_first(0, 100));
+        assert!(counts_first(1, 100));
+        assert!(counts_first(75, 100));
+        assert!(!counts_first(76, 100));
+        assert!(counts_first(3, 4));
+        assert!(!counts_first(4, 4));
+        assert!(!counts_first(0, 0));
     }
 
     #[test]
@@ -780,6 +942,73 @@ mod tests {
         assert_eq!(sum, s);
     }
 
+    /// The two-pass driver returns what the one-pass scorer returns, with the
+    /// same mask on `Some` and an untouched one when the count falls short,
+    /// against incumbents below, at and above each candidate's score. Runs on
+    /// every target, through whichever `count_range` path it has (NEON,
+    /// AVX2+FMA or scalar).
+    #[test]
+    fn two_pass_matches_one_pass() {
+        let mut m = scene(203, 9);
+        m[4].x2.x = f64::NAN;
+        m[150].x1.y = f64::INFINITY;
+        let cols = soa_of(&m);
+        let [a, b, c, d] = &cols;
+        let pts = Soa::new(a, b, c, d);
+        let n = pts.len();
+        let mut rng = Lcg(5);
+        let candidates = (0..12).map(|k| {
+            let amplitude = 1e-6 * 4f64.powi(k);
+            h().map(|v| v * (1.0 + amplitude * (2.0 * rng.next() - 1.0)))
+        });
+        let bits = |(count, sum): (usize, f64)| (count, sum.to_bits());
+        for c in candidates {
+            // Each point's own residual as the threshold catches a strict
+            // comparison: the tail's last point and a SIMD lane's.
+            let own = |i: usize| {
+                let (x1, x2) = pts.pair(i);
+                transfer(&c, x1, x2)
+            };
+            for thresh_sq in [4.0, 0.0, f64::INFINITY, f64::NAN, own(n - 1), own(0)] {
+                let cutoff = inclusive_cutoff(thresh_sq);
+                let mut full = vec![false; n];
+                let (count, sum) = score_inclusive(&c, pts, thresh_sq, &mut full);
+                for (best_count, best_sum) in [
+                    (0, f64::INFINITY),
+                    (count.saturating_sub(1), sum),
+                    (count, sum),
+                    (count, sum.next_up()),
+                    (count + 1, 0.0),
+                ] {
+                    let (mut one, mut two) = (vec![false; n], vec![false; n]);
+                    let want =
+                        super::super::score_bounded(n, best_count, best_sum, |s, e, k, r| {
+                            score_range(&c, pts.slice(s, e), cutoff, &mut one[s..e], k, r);
+                        });
+                    let got = super::super::score_two_pass(
+                        n,
+                        best_count,
+                        best_sum,
+                        |s, e, k| count_range(&c, pts.slice(s, e), cutoff, k),
+                        || {
+                            let (mut k, mut r) = (0, 0.0);
+                            score_range(&c, pts, cutoff, &mut two, &mut k, &mut r);
+                            (k, r)
+                        },
+                    );
+                    let at = format!("threshold {thresh_sq}, incumbent ({best_count}, {best_sum})");
+                    assert_eq!(got.map(bits), want.map(bits), "{at}");
+                    if got.is_some() {
+                        assert_eq!(two, one, "{at}");
+                        assert_eq!(two, full, "{at}");
+                    } else if count < best_count {
+                        assert!(two.iter().all(|&m| !m), "{at}: mask written after None");
+                    }
+                }
+            }
+        }
+    }
+
     /// The branch-free epilogues return what the branchy ones they replaced
     /// returned, bit for bit: on the scene H and 29 perturbations of it
     /// (relative amplitude 1.3e-4 to 0.081, from near-exact to far off), with
@@ -807,6 +1036,9 @@ mod tests {
             &candidates,
             4.0,
             &soa_of(&m),
+            |best_count, n| {
+                crate::ransac::residuals::has_simd_kernels() && counts_first(best_count, n)
+            },
         );
     }
 

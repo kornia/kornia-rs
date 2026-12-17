@@ -13,10 +13,12 @@ use std::time::Instant;
 
 use argh::FromArgs;
 use kornia_3d::lidar::Scan;
-use kornia_3d::linalg::transform_points3d;
 use kornia_3d::registration::{align_to_map, AdaptiveThreshold, MapIcpParams};
-use kornia_3d::voxel::{first_per_voxel_into, FirstPerVoxelWorkspace, VoxelPointMap};
-use kornia_algebra::SE3F64;
+use kornia_3d::voxel::{
+    first_per_voxel, first_per_voxel_into, FirstPerVoxelWorkspace, VoxelPointMap,
+};
+use kornia_algebra::{Vec3F64, SE3F64};
+use lidar_common::{run_on_pool, write_viz};
 
 #[derive(FromArgs)]
 /// KISS-ICP-style odometry on xyzt scans.
@@ -70,34 +72,31 @@ fn read_scan(path: &Path) -> Res<Scan> {
     }
     let mut pts = Vec::with_capacity(bytes.len() / 32);
     let mut ts = Vec::with_capacity(bytes.len() / 32);
-    for r in bytes.chunks_exact(32) {
-        let f = |i: usize| f64::from_le_bytes(r[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
-        pts.push([f(0), f(1), f(2)]);
-        ts.push(f(3));
+    for r in bytes.as_chunks::<32>().0 {
+        let [x, y, z, t] = r.as_chunks::<8>().0 else {
+            unreachable!("32 bytes are four f64s")
+        };
+        let f = |b: &[u8; 8]| f64::from_le_bytes(*b);
+        pts.push([f(x), f(y), f(z)]);
+        ts.push(f(t));
     }
     Ok(Scan::new(pts, ts, None)?)
 }
 
-/// `points` moved by `pose`.
-fn to_world(points: &[[f64; 3]], pose: &SE3F64) -> Res<Vec<[f64; 3]>> {
-    let m = pose.r.matrix().to_cols_array();
-    let rot = [[m[0], m[3], m[6]], [m[1], m[4], m[7]], [m[2], m[5], m[8]]];
-    let mut moved = vec![[0.0; 3]; points.len()];
-    transform_points3d(points, &rot, &pose.t.to_array(), &mut moved).map_err(|e| e.to_string())?;
-    Ok(moved)
+/// `points` moved by `pose` (its rotation matrix, as `transform_points3d`).
+fn to_world(points: &[[f64; 3]], pose: &SE3F64) -> Vec<[f64; 3]> {
+    let r = pose.r.matrix();
+    points
+        .iter()
+        .map(|p| (r * Vec3F64::from_array(*p) + pose.t).to_array())
+        .collect()
 }
 
 /// Adds a frame's points at `pose` to the map, then drops voxels past
 /// `max_range` from it.
-fn add_frame(
-    map: &mut VoxelPointMap,
-    points: &[[f64; 3]],
-    pose: &SE3F64,
-    max_range: f64,
-) -> Res<()> {
-    map.add_points(&to_world(points, pose)?);
+fn add_frame(map: &mut VoxelPointMap, points: &[[f64; 3]], pose: &SE3F64, max_range: f64) {
+    map.add_points(&to_world(points, pose));
     map.remove_far(&pose.t.to_array(), max_range);
-    Ok(())
 }
 
 /// Viewer data, gathered outside the timed stages: every frame's points in
@@ -108,7 +107,6 @@ struct Viz {
     map: Vec<[f64; 3]>,
     thinned: usize,
     scans: Vec<(usize, Vec<[f64; 3]>)>,
-    ws: FirstPerVoxelWorkspace,
 }
 
 impl Viz {
@@ -119,12 +117,11 @@ impl Viz {
             map: Vec::new(),
             thinned: 0,
             scans: Vec::new(),
-            ws: FirstPerVoxelWorkspace::default(),
         }
     }
 
     fn add(&mut self, frame: usize, points: &[[f64; 3]], pose: &SE3F64) -> Res<()> {
-        let world = to_world(points, pose)?;
+        let world = to_world(points, pose);
         if frame.is_multiple_of(self.every) {
             self.scans.push((frame, world.clone()));
         }
@@ -137,60 +134,10 @@ impl Viz {
     }
 
     fn thin(&mut self) -> Res<()> {
-        let mut out = Vec::new();
-        first_per_voxel_into(&self.map, self.voxel, &mut self.ws, &mut out)?;
-        self.map = out;
+        self.map = first_per_voxel(&self.map, self.voxel)?;
         self.thinned = self.map.len();
         Ok(())
     }
-}
-
-/// Writes `bytes` to a temporary file beside `path`, then renames it over
-/// `path`: a symlink at `path` is replaced, never followed.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
-}
-
-/// Writes a viewer dataset (scripts/lidar/viz): `viz.json` and
-/// little-endian f32 xyz rows in `poses.f32`, `map.f32` and `scans.f32`.
-fn write_viz(
-    dir: &Path,
-    dims: u8,
-    poses: &[[f64; 3]],
-    map: &[[f64; 3]],
-    scans: &[(usize, Vec<[f64; 3]>)],
-) -> Res<()> {
-    std::fs::create_dir_all(dir)?;
-    // The index goes last: a failed export leaves no index, never a mix.
-    match std::fs::remove_file(dir.join("viz.json")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
-    let f32s = |rows: &mut dyn Iterator<Item = &[f64; 3]>| -> Vec<u8> {
-        rows.flat_map(|p| p.map(|v| (v as f32).to_le_bytes()))
-            .flatten()
-            .collect()
-    };
-    replace_file(&dir.join("poses.f32"), &f32s(&mut poses.iter()))?;
-    replace_file(&dir.join("map.f32"), &f32s(&mut map.iter()))?;
-    replace_file(
-        &dir.join("scans.f32"),
-        &f32s(&mut scans.iter().flat_map(|(_, s)| s)),
-    )?;
-    let index = serde_json::json!({
-        "dims": dims,
-        "poses": poses.len(),
-        "map": map.len(),
-        "scans": scans.iter().map(|(f, s)| [*f, s.len()]).collect::<Vec<_>>(),
-    });
-    replace_file(
-        &dir.join("viz.json"),
-        serde_json::to_string(&index)?.as_bytes(),
-    )?;
-    Ok(())
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -251,12 +198,11 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
             Some((points, pose)) => std::thread::scope(|s| {
                 let update = s.spawn(|| {
                     let t = Instant::now();
-                    let r = add_frame(&mut map, &points, &pose, a.max_range);
+                    add_frame(&mut map, &points, &pose, a.max_range);
                     background_ms.push((Instant::now() - t).as_secs_f64() * 1e3);
-                    r
                 });
                 let r = prepare();
-                update.join().map_err(|_| "map update panicked")??;
+                update.join().map_err(|_| "map update panicked")?;
                 r
             }),
             None => prepare(),
@@ -270,7 +216,7 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
         if a.overlap {
             pending = Some((down, res.pose));
         } else {
-            add_frame(&mut map, &down, &res.pose, a.max_range)?;
+            add_frame(&mut map, &down, &res.pose, a.max_range);
         }
         let t4 = Instant::now();
         if let Some(v) = viz.as_mut() {
@@ -292,7 +238,7 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
     // The last frame's update, timed into its row.
     if let Some((points, pose)) = pending.take() {
         let t = Instant::now();
-        add_frame(&mut map, &points, &pose, a.max_range)?;
+        add_frame(&mut map, &points, &pose, a.max_range);
         if let Some(row) = stages.last_mut() {
             row[3] += (Instant::now() - t).as_secs_f64() * 1e3;
         }
@@ -307,20 +253,6 @@ fn odometry(scans: impl IntoIterator<Item = Res<Scan>>, a: &Args) -> Res<Run> {
         map,
         viz,
     })
-}
-
-/// Runs `f` on a worker of rayon's global pool, so kornia-3d's parallel
-/// calls start on a pool thread: with one thread they run inline, and with
-/// more the caller takes part instead of sleeping while the pool works (a
-/// sleeping caller lets the CPU governor lower the clock).
-#[cfg(feature = "rayon")]
-fn run_on_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    rayon::scope(|_| f())
-}
-
-#[cfg(not(feature = "rayon"))]
-fn run_on_pool<T>(f: impl FnOnce() -> T) -> T {
-    f()
 }
 
 fn main() -> Res<()> {

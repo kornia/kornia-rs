@@ -442,6 +442,28 @@ const asks = (w, n) => (w.comments[n] || []).filter(c => c.user.login === BOT &&
   const u = world(); addIssue(u, 'kornia/kornia-rs#530'); addIssue(u, 'kornia/kornia-rs#531', ['alice']); addPr(u, 532, 'alice', ''); addPr(u, 533, 'alice', '');
   await say(u, 530, 'alice', 'Can I work on this?');
   check('ask under both limits on an open issue: no reply', W(u) === '[]', W(u)); }
+{ const HIGH = { labels: ['Risk:High', 'status:ready'] }, HAND = 'a core maintainer picks who works on it and assigns it by hand';
+  const w = world(); addIssue(w, 'kornia/kornia-rs#540', [], HIGH);
+  const e = await say(w, 540, 'alice', 'Can I work on this?');
+  const c = asks(w, 540)[0]?.body || '';
+  check('ask on a risk:high issue: one hand-assigned reply with the open queues', !e && W(w) === '["createComment #540"]' && c.includes('<!-- assignment-ask:alice -->') && c.includes(HAND) && c.includes('label%3A%22help%20wanted%22%20no%3Aassignee') && c.includes('label%3A%22good%20first%20issue%22%20no%3Aassignee'), c || String(e));
+  w.writes = []; await say(w, 540, 'alice', 'Please assign this to me!');
+  check('second ask on a risk:high issue: no second reply', W(w) === '[]' && asks(w, 540).length === 1, W(w));
+  w.writes = []; await say(w, 540, 'ducha-aiki', 'Can I take this?');
+  check('core ask on a risk:high issue: no reply', W(w) === '[]', W(w));
+  const v = world(); addIssue(v, 'kornia/kornia-rs#541', [], HIGH); for (const n of [542, 543, 544]) addPr(v, n, 'alice', '');
+  await say(v, 541, 'alice', 'Can I work on this?');
+  const d = asks(v, 541)[0]?.body || '';
+  check('ask on a risk:high issue at the limits: only the hand-assigned reason', W(v) === '["createComment #541"]' && d.includes(HAND) && !d.includes('ask again'), d);
+  const u = world(); addIssue(u, 'kornia/kornia-rs#545', ['carol'], { labels: ['risk:high', 'status:in-progress'] });
+  await say(u, 545, 'alice', 'Can I work on this?');
+  const t = asks(u, 545)[0]?.body || '';
+  check('ask on a taken risk:high issue: only the taken reason', W(u) === '["createComment #545"]' && t.includes('already assigned to someone else') && !t.includes(HAND), t); }
+{ const w = world(); addIssue(w, 'kornia/kornia-rs#550', [], { labels: ['risk:high', 'status:ready'] }); addPr(w, 551, 'alice', 'Closes #550'); addPr(w, 552, 'bob', 'Closes #550');
+  await assign(w, 550, 'alice'); await prEvent(w, 'opened', 551);
+  check('hand-assigned outsider on a risk:high issue: PR stays open, label kept', w.prs[551].state === 'open' && gate(w, 551).length === 0 && issue(w, 550).labels.includes('risk:high'), W(w));
+  await prEvent(w, 'opened', 552);
+  check('unassigned outsider on a risk:high issue: PR closed as before', w.prs[552].state === 'closed' && gate(w, 552)[0].body.includes('#550 is not assigned to @bob'), W(w)); }
 
 let bad = 0;
 for (const r of results) { if (!r.ok) bad++; console.log(`${r.ok ? 'PASS' : 'FAIL'} ${r.name}${r.ok ? '' : '  ' + r.detail}`); }
