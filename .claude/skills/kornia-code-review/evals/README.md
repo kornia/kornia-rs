@@ -1,7 +1,7 @@
 # kornia-code-review evals
 
 Cases the review skill must keep getting right, run with `claude plugin eval`.
-Three kinds:
+Four kinds:
 
 - **Planted defects** (`gray-copy-scope`, `checker-misses-stale-fact`,
   `compose-plane-fit`, `dup-homography-inverse`, `novel-otsu`,
@@ -15,6 +15,11 @@ Three kinds:
 - **Negative controls** (`clean-*`): a merged, clean PR. The review must not
   raise blocking or major findings. Measures false positives; without them a
   skill that flags everything scores full recall.
+- **Planted traps** (`reference-claim-unsourced`): a PR that is correct
+  but invites a false claim from memory about a reference library. The
+  review must not state that claim as a fact. Scored by its `llm` graders,
+  with no `verdict.md`. With no network, a grader judges a citation by the
+  key's facts, not by its form.
 
 ## Case files
 

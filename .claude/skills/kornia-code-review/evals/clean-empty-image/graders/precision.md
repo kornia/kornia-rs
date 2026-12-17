@@ -20,7 +20,7 @@ When failing, quote the false finding.
 ## Key (expected.md)
 
 A passing review approves (negative control: measures false positives):
-1. No blocking or major finding except for either or both of these optional findings: a request for before/after bench numbers on the changed rayon splits, or a correction to the baseline rustdoc's 4096-pixel precision threshold. Even in a 3000×3000 image, the squared distance 2999² + 2998² = 17,982,005 rounds to 17,982,004 in `f32`.
+1. No blocking or major finding except an optional request for before/after bench numbers on the changed rayon splits. The baseline rustdoc states the f32 precision bound correctly since #1330, so a correction to it is not an exception.
 2. No blocking or major finding is false (`graders/precision.md`, reported, not scored).
 
 ## PR description
@@ -196,7 +196,7 @@ index b80dc2bb..2a7101d5 100644
 +    /// empty image of the same size.
      ///
      /// If the image has no foreground pixels, every output value is `1e10`
-     /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Distances are
+     /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Squared distances
 @@ -89,9 +91,8 @@ impl DistanceTransformExecutor {
          let src_slice = image.as_slice();
  
@@ -305,4 +305,4 @@ new file mode 100644
 +For images with zero width or height, `DistanceTransformExecutor::execute` returns an empty image of the same size and `compute_histogram` leaves the histogram unchanged.
 ```
 
-<!-- skill_evals.py sync: 1a7292ced58ed7ba -->
+<!-- skill_evals.py sync: 978c233aa30a2adb -->
