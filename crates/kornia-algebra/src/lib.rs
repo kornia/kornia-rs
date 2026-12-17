@@ -188,7 +188,7 @@ pub use lie::{RxSO3F32, Sim3F32, SE2F32, SE3F32, SE3F64, SO2F32, SO3F32, SO3F64}
 pub use mat::{DMatF32, DMatF64};
 pub use mat::{
     Mat15F64, Mat2F32, Mat2F64, Mat3AF32, Mat3F32, Mat3F64, Mat4F32, Mat4F64, Mat6F64, Mat9F64,
-    SMatF64,
+    RotationError, SMatF64,
 };
 pub use quat::{QuatF32, QuatF64};
 #[cfg(feature = "std")]
