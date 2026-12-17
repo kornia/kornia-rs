@@ -178,15 +178,16 @@ chunk_size must not be zero
 ## Diff
 
 ```diff
-diff --git a/crates/kornia-imgproc/src/distance_transform.rs b/crates/kornia-imgproc/src/distance_transform.rs
-index b80dc2bb..2a7101d5 100644
---- a/crates/kornia-imgproc/src/distance_transform.rs
-+++ b/crates/kornia-imgproc/src/distance_transform.rs
-@@ -1,3 +1,4 @@
+diff --git b/crates/kornia-imgproc/src/distance_transform.rs a/crates/kornia-imgproc/src/distance_transform.rs
+index 069db42c..dc9a2938 100644
+--- b/crates/kornia-imgproc/src/distance_transform.rs
++++ a/crates/kornia-imgproc/src/distance_transform.rs
+@@ -1,4 +1,5 @@
  use crate::parallel::prelude::*;
 +use crate::parallel::{par_row_chunks, par_rows_exact_mut};
  use kornia_image::{Image, ImageError, ImageSize};
  
+ const INF: f32 = 1e20;
 @@ -65,7 +66,8 @@ impl DistanceTransformExecutor {
      /// # Returns
      ///
@@ -196,8 +197,8 @@ index b80dc2bb..2a7101d5 100644
 +    /// empty image of the same size.
      ///
      /// If the image has no foreground pixels, every output value is `1e10`
-     /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Distances are
-@@ -89,9 +91,8 @@ impl DistanceTransformExecutor {
+     /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Squared distances
+@@ -91,9 +93,8 @@ impl DistanceTransformExecutor {
          let src_slice = image.as_slice();
  
          // Parallelize over rows and fuse binary-to-INF conversion with the transform.
@@ -209,7 +210,7 @@ index b80dc2bb..2a7101d5 100644
              .for_each_init(
                  || (vec![0.0; width], vec![0usize; width], vec![0.0; width + 1]),
                  |(f, v, z), (grid_row, src_row)| {
-@@ -104,7 +105,7 @@ impl DistanceTransformExecutor {
+@@ -106,7 +107,7 @@ impl DistanceTransformExecutor {
  
          transpose_map(&self.grid, &mut self.scratch, width, height, |x| x);
  
@@ -218,7 +219,7 @@ index b80dc2bb..2a7101d5 100644
              || {
                  (
                      vec![0.0; height],
-@@ -176,7 +177,7 @@ fn transpose_map<F>(src: &[f32], dst: &mut [f32], width: usize, height: usize, o
+@@ -178,7 +179,7 @@ fn transpose_map<F>(src: &[f32], dst: &mut [f32], width: usize, height: usize, o
  where
      F: Fn(f32) -> f32 + Sync + Send,
  {
@@ -227,7 +228,7 @@ index b80dc2bb..2a7101d5 100644
          .enumerate()
          .for_each(|(x, dst_row)| {
              for y in 0..height {
-@@ -233,4 +234,25 @@ mod tests {
+@@ -235,4 +236,25 @@ mod tests {
  
          Ok(())
      }
@@ -253,10 +254,10 @@ index b80dc2bb..2a7101d5 100644
 +        Ok(())
 +    }
  }
-diff --git a/crates/kornia-imgproc/src/histogram.rs b/crates/kornia-imgproc/src/histogram.rs
-index 57ffe357..0a7c19fc 100644
---- a/crates/kornia-imgproc/src/histogram.rs
-+++ b/crates/kornia-imgproc/src/histogram.rs
+diff --git b/crates/kornia-imgproc/src/histogram.rs a/crates/kornia-imgproc/src/histogram.rs
+index cfaaacea..21c8a75c 100644
+--- b/crates/kornia-imgproc/src/histogram.rs
++++ a/crates/kornia-imgproc/src/histogram.rs
 @@ -1,6 +1,8 @@
  use crate::parallel::prelude::*;
  use kornia_image::{Image, ImageError};
@@ -305,4 +306,4 @@ new file mode 100644
 +For images with zero width or height, `DistanceTransformExecutor::execute` returns an empty image of the same size and `compute_histogram` leaves the histogram unchanged.
 ```
 
-<!-- skill_evals.py sync: 1a7292ced58ed7ba -->
+<!-- skill_evals.py sync: 3283ab13729e9c01 -->
