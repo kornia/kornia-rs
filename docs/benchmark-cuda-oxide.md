@@ -7,7 +7,7 @@ One row per kernel (and arch), plus a short section. Method:
 |---|---|---|---:|---:|---:|
 | `gray_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.346 | 1.24-2.29 | 0.999 min, 0.998 median (clocks locked) |
 | `bgr_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes (also sm_89 RTX 2000 Ada) | 0.514 | 1.23-1.27 | 1.001 min, 1.000 median (clocks locked) |
-| `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes (Orin pending) | 0.192 | 1.23-1.36 | 0.63 (median of 16 run minima, clocks unlocked; 0.92 on 2026-12-09) |
+| `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes (Orin pending) | 0.192 | 1.23-1.36 | 0.631 min, 0.631 median (clocks unlocked; 0.92 on 2026-12-09) |
 
 ## System
 
@@ -178,33 +178,34 @@ unaligned `src`/`dst` aliases.
   `apply_colormap_u8`, for sm_75, sm_87 and sm_89: 22 registers, 0 bytes stack
   frame, 0 bytes spill stores and loads.
 - **System:** RTX 4050 Laptop GPU (sm_89, 6 GB, on AC), driver 620.85.02, CUDA
-  13.5, clocks unlocked; CPU arm i7-13620H, AVX2, 1 thread. NVML samples during
-  the colormap rows of the A/B below: SM clock 1470-2130 MHz (10th to 90th
-  percentile), enforced power limit 40-46 W, with the power cap and thermal
-  slowdown active for part of the runs. No Orin here: its row is for a maintainer's run.
-- **vs main's NVRTC kernel** (`7893acb`, this branch with `main` merged, vs
-  main `149add3`; built as the `--base` half of `orin-test-bench.sh` does, in
-  separate worktrees and target dirs with the same bench file; binaries
-  interleaved, 16 runs of 5 cycles, 2026-12-17). Median of the 16 run minima,
-  ms, with their range:
+  13.5, clocks unlocked; CPU arm i7-13620H, AVX2, 1 thread. NVML samples on
+  the colormap rows of a 16-run session that day (`7893acb`): SM clock
+  1470-2130 MHz (10th to 90th percentile), enforced power limit 40-46 W, with
+  the power cap and thermal slowdown active for part of the runs. No Orin
+  here: its row is for a maintainer's run.
+- **vs main's NVRTC kernel, clocks unlocked** (`orin-test-bench.sh --base
+  origin/main --cycles 16`, 2026-12-17; head `c4ad7163` vs main `32f51904`,
+  separate target dirs, binaries alternated). Min / median of the 16 cycle
+  minima, ms:
 
-  | | this kernel | main | ratio |
+  | | head | main | head/main |
   |---|---:|---:|---:|
-  | 3840x2160 | 0.1923 (0.1920-0.1927) | 0.3063 (0.3062-0.3064) | 0.63 |
-  | 1920x1080 | 0.0332 (0.0332-0.0333) | 0.0660 (0.0659-0.0660) | 0.50 |
-  | 320x240 | 0.0045 (0.0044-0.0045) | 0.0052 (0.0052-0.0053) | 0.87 |
+  | 3840x2160 | 0.1921 / 0.1925 | 0.3045 / 0.3048 | 0.631 / 0.631 |
+  | 1920x1080 | 0.0331 / 0.0331 | 0.0655 / 0.0656 | 0.505 / 0.505 |
+  | 320x240 | 0.0043 / 0.0044 | 0.0051 / 0.0052 | 0.843 / 0.846 |
 
-  The ratio of paired run minima is 0.63 at 4K, 0.50-0.51 at 1080p and
-  0.85-0.87 at 320x240. The unchanged `gray_from_rgb_u8` rows of the same runs
-  are within 0.5% of each other at 4K and 1080p.
+  The bench header names `oxide` for head's colormap kernel and `NVRTC
+  fallback` for main's. The unchanged `gray_from_rgb_u8` and `bgr_from_rgb_u8`
+  rows are within 0.2% of main's at 4K and 1080p. All 14 oxide entries pass
+  their parity tests on sm_89 in the same run.
 - **The 4K ratio depends on this laptop's state.** On 2026-12-09 the same
   comparison (`823a292` vs main `505e2df`) gave 0.191 vs 0.207 ms at 4K (0.92)
   and 0.0113 vs 0.0235 ms at 1080p (0.48), with 4K minima in two groups. Both
-  sides of that comparison, rebuilt (`c5fa6d8` and `505e2df`) and interleaved
-  with the two above, now match their 2026-12-17 counterparts within 0.1% at 4K
-  and 1080p (medians of 16 runs). So the code on neither side changed speed; the
-  machine did, for a cause not established. This kernel was faster in both
-  sessions, by about 2x at 1080p; the size of the 4K gain needs the Orin run.
+  sides of it, rebuilt (`c5fa6d8` and `505e2df`) and interleaved on 2026-12-17
+  with `7893acb` and main `149add3` (16 runs), matched those within 0.1% at 4K
+  and 1080p, at 0.63 and 0.50. So the code on neither side changed speed; the
+  machine did, for a cause not established. This kernel was faster in every
+  session, by about 2x at 1080p; the size of the 4K gain needs the Orin run.
 - **vs NPP and OpenCV CUDA.** NPP 13.2.0 `nppiLUTPalette_8u24u_C1R_Ctx` and
   OpenCV 5.1.0 `cv::cuda` (Arch package `opencv-cuda` 5.1.0-4), with the
   palette set to the public CPU `apply_colormap` output (Jet) for the 256x1
@@ -213,7 +214,8 @@ unaligned `src`/`dst` aliases.
   byte for byte against the palette. OpenCV has no CUDA `applyColorMap`, and
   its CUDA `LookUpTable` rejects a 3-channel table on a 1-channel source, so
   its arm is `cvtColor(COLOR_GRAY2RGB)` and then the LUT. The binaries were
-  interleaved with this bench (`7893acb`) over 8 runs, rotating the order.
+  interleaved with this bench (`7893acb`, whose sm_89 machine code for this
+  kernel is the same as `c4ad7163`'s) over 8 runs, rotating the order.
   Median of the 8 run minima, ms; the factor is this kernel's time over the
   library's:
 
