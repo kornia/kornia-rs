@@ -193,11 +193,10 @@ changed defaults, missing tests), the changelog fragment and docs, and policy
 commits, no AI `Signed-off-by`, no AI work on a `good first issue`, and on
 `risk:high` the model rule in `AI_POLICY.md` section 2, applied per
 `kornia-code-review` section 6).
-Read the trailers of every commit, not only the disclosure: on `risk:high`
-a trailer naming a model that is not its provider's top tier is a model-rule
-problem even when the disclosure names only a top-tier one, and the disclosure
-must name every model that wrote code. Ask the author; a core maintainer
-decides any exception.
+Read the trailers of every commit, not only the disclosure: a trailer on a
+commit that wrote code names a model the disclosure must name too, and on
+`risk:high` that model falls under the model rule as `kornia-code-review`
+section 6 applies it, even when the disclosure names only a top-tier one.
 Check the public API shape beyond `kornia-code-review` §0b: a `_<mode>` copy
 of a function where an argument would do, or a public generic or branch that
 nothing calls. Ask for the smaller API.
@@ -254,11 +253,9 @@ Stacked PRs wait until their base merges; confirm the retarget with
    closed): no auto-merge; it goes to step 4.
 3. **Failing CI:** no auto-merge. First find why: the author's change, a
    test already fixed or flaky on `main`, a runner or network error, a job
-   cancelled for runner capacity, or a gate waiting on a maintainer label
-   (`large-pr-ok`, `no-bench-needed`, `deps-approved`). Say which it is.
-   The author fixes their own change and the PR-shape gates (split the PR,
-   change a bench or add numbers) unless a core maintainer decides to waive
-   one with its label. For a test already fixed on `main`, ask the author to
+   cancelled for runner capacity, or a PR-shape gate (CONTRIBUTING.md, PR
+   shape gates). Say which it is. The author fixes their own change and the
+   PR-shape gates unless a core maintainer waives one with its label. For a test already fixed on `main`, ask the author to
    merge `main`: a re-run reuses the old merge commit. Only infra errors and
    cancellations are the maintainer's to re-run. If not already reported at this head, one
    comment with the failing check and the first error line of
