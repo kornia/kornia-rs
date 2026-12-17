@@ -7,6 +7,7 @@ One row per kernel (and arch), plus a short section. Method:
 |---|---|---|---:|---:|---:|
 | `gray_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.346 | 1.24-2.29 | 0.999 min, 0.998 median (clocks locked) |
 | `sepia_from_rgb_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.3884–0.3888 | 1.8053–2.0072 | 1.034× median time (unlocked) |
+| `sepia_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.514 | 2.74-2.76 | 1.000 min, 0.999 median (clocks locked) |
 
 ## System
 
@@ -95,5 +96,25 @@ cuda-oxide. The minima overlapped within 0.001 ms. Clocks were unlocked.
 
 In a separate 4K color-twist comparison, the median was 0.2913 ms for the
 cuda-oxide entry and 0.2826 ms for NPP 12.3.1. The maximum output difference
-was one intensity level. The locked-clock Orin comparison with
-`scripts/cuda-oxide/orin-test-bench.sh --base origin/main` is still pending.
+was one intensity level.
+
+### Jetson Orin Nano Super, locked clocks
+
+In the [maintainer's Orin run](https://github.com/kornia/kornia-rs/pull/1726#issuecomment-7805940323)
+on 2026-12-17, all 13 cuda-oxide entries passed parity on sm_87. Both the
+sepia kernel and the forced NVRTC fallback matched the CPU byte for byte.
+
+The GPU clock was locked at 1020 MHz in `MAXN_SUPER` mode. The command
+`scripts/cuda-oxide/orin-test-bench.sh --base origin/main --cycles 4`
+used `main` at `535d82ce` as the NVRTC baseline. The maintainer merged that
+revision into `8245dfd5` locally for the cuda-oxide run.
+Each timing pair gives the minimum and median of the four cycle minima in ms.
+
+| `sepia_from_rgb_u8` | head (oxide) | main (NVRTC) | head/main |
+|---|---:|---:|---:|
+| 3840x2160 | 0.5143 / 0.5144 | 0.5145 / 0.5147 | 1.000 / 0.999 |
+| 1920x1080 | 0.1329 / 0.1329 | 0.1329 / 0.1329 | 1.000 / 1.000 |
+| 320x240 | 0.0071 / 0.0071 | 0.0071 / 0.0071 | launch-bound |
+
+At 4K the GPU sustained 96.7 GB/s. The CPU took 2.74–2.76 ms with six NEON
+threads. The 4K median was within the 2% regression limit.
