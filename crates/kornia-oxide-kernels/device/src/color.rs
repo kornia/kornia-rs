@@ -110,29 +110,28 @@ pub unsafe fn bgr_from_rgb_u8(src: *const u8, dst: *mut u8, npixels: u32) {
 
 /// Gray8 -> RGB8 through a 256-entry colormap LUT, 4 px/thread: one u32 load
 /// (4 indices), four LUT words, three u32 stores (12 RGB bytes); the final
-/// partial quad falls back to bytes.
+/// partial quad falls back to bytes. When `src` or `dst` is not 4-byte aligned
+/// (a DLPack slice at an odd offset), every thread goes byte by byte over 4
+/// pixels one block stride apart.
 ///
 /// `lut` holds 256 words packed `0x00BBGGRR`, built on the host from the CPU
 /// path's tables (`device_lut` in `crates/kornia-imgproc/src/cuda/color/misc.rs`).
 ///
 /// # Safety
 ///
-/// `src` holds `npixels` bytes and `dst` `3 * npixels`, both 4-byte aligned;
-/// `lut` holds 256 `u32` words; `dst` overlaps neither input;
-/// `3 * npixels <= u32::MAX`; the 1-D grid has at least `npixels.div_ceil(4)`
-/// and fewer than 2^32 threads. `launch_apply_colormap_u8` checks the lengths
-/// and the range, sends unaligned buffers to its NVRTC kernel, sizes the grid
+/// `src` holds `npixels` bytes and `dst` `3 * npixels`; `lut` holds 256 `u32`
+/// words; `dst` overlaps neither input; `3 * npixels <= u32::MAX`; the 1-D
+/// grid has at least `npixels.div_ceil(4)` and fewer than 2^30 threads.
+/// `launch_apply_colormap_u8` checks the lengths and the range, sizes the grid
 /// and uploads the LUT.
 #[kernel]
 pub unsafe fn apply_colormap_u8(src: *const u8, lut: *const u32, dst: *mut u8, npixels: u32) {
-    let q = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
-    let nquads = (npixels + 3) / 4;
-    if q >= nquads {
-        return;
-    }
-
+    let (dim, t) = (thread::blockDim_x(), thread::threadIdx_x());
+    let block = thread::blockIdx_x() * dim;
+    let q = block + t;
     let p = q * 4;
-    if p + 4 <= npixels {
+    let aligned = (src as usize | dst as usize) % 4 == 0;
+    if aligned && p + 4 <= npixels {
         // SAFETY: `src` is 4-byte aligned and word `q` holds pixels `p..p + 4`,
         // all below `npixels`.
         let idx = unsafe { *(src as *const u32).add(q as usize) };
@@ -155,10 +154,21 @@ pub unsafe fn apply_colormap_u8(src: *const u8, lut: *const u32, dst: *mut u8, n
         // SAFETY: as above.
         unsafe { *d32.add((q * 3 + 2) as usize) = ((w2 >> 16) & 0xFF) | (w3 << 8) };
     } else {
-        // At most three pixels, on one thread. Each is loaded before it is
-        // stored, as in the `gray_from_rgb_u8` tail; `dst` overlaps no input,
-        // so a store cannot change a later load.
-        for i in p..npixels {
+        // The final partial quad, or, unaligned, pixels one block stride
+        // apart: in each step a block's threads read consecutive pixels (four
+        // in a row per thread were over 3x slower at 4K). Each is loaded
+        // before it is stored, as in the `gray_from_rgb_u8` tail; `dst`
+        // overlaps no input, so a store cannot change a later load.
+        let (first, stride) = if aligned {
+            (p, 1)
+        } else {
+            (block * 4 + t, dim)
+        };
+        for k in 0..4 {
+            let i = first + k * stride;
+            if i >= npixels {
+                return;
+            }
             // SAFETY: `i < npixels`, the length of `src`.
             let s = unsafe { *src.add(i as usize) };
             // SAFETY: a byte indexes at most word 255 of the 256-word `lut`.

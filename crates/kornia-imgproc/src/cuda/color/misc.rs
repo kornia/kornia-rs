@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
+use cudarc::driver::{CudaSlice, CudaStream};
 use kornia_oxide_kernels as oxide;
 use kornia_tensor::CudaKernel;
 
@@ -185,10 +185,10 @@ fn device_lut(
 /// RGB8. Bit-exact vs the CPU LUT path (a table lookup has no rounding).
 ///
 /// The kernel is written in Rust (`kornia-oxide-kernels/device/src/color.rs`)
-/// and moves 4 pixels per thread in whole words. On a GPU older than sm_75, in
-/// a build without real PTX, if that module fails to load, or when `src` or
-/// `dst` is not 4-byte aligned (an alias at an odd offset), the NVRTC kernel
-/// (one pixel per thread) runs instead.
+/// and maps 4 pixels per thread: in whole words, or byte by byte when `src` or
+/// `dst` is not 4-byte aligned (an alias at an odd offset). On a GPU older than
+/// sm_75, in a build without real PTX, or if that module fails to load, the
+/// NVRTC kernel (one pixel per thread) runs instead.
 ///
 /// # Arguments
 ///
@@ -207,8 +207,8 @@ fn device_lut(
 /// Returns [`CudaColorError::Compile`] if neither kernel is available (the
 /// NVRTC fallback failed to compile), [`CudaColorError::TooManyPixels`] if `3 * npixels`
 /// exceeds `u32::MAX`, [`CudaColorError::SliceTooSmall`] if a buffer is short,
-/// or [`CudaColorError::Cuda`] for zero pixels or if an event wait, the LUT
-/// upload or the launch fails.
+/// or [`CudaColorError::Cuda`] for zero pixels or if the LUT upload or the
+/// launch fails.
 ///
 /// # Example
 ///
@@ -237,7 +237,8 @@ pub fn launch_apply_colormap_u8(
 enum ColormapKernel {
     /// cuda-oxide, else NVRTC.
     Auto,
-    /// NVRTC only: unaligned buffers, and tests that force the fallback.
+    /// NVRTC only. Only tests pick it.
+    #[cfg_attr(not(test), allow(dead_code))]
     Nvrtc,
 }
 
@@ -291,24 +292,6 @@ fn launch_apply_colormap_u8_with(
             "apply_colormap requires at least one pixel".into(),
         ));
     }
-    // One device_ptr per slice, as in `launch_map`: the pointers checked are
-    // the ones launched.
-    let (src_ptr, _src_sync) = src.device_ptr(stream);
-    let (dst_ptr, _dst_sync) = dst.device_ptr_mut(stream);
-    // device_ptr records a failed event wait on the context instead of
-    // returning it. Return it here: the first load of the cuda-oxide module
-    // would consume it, and the fallback would then launch without the wait.
-    stream
-        .context()
-        .check_err()
-        .map_err(|e| CudaColorError::Cuda(e.to_string()))?;
-    // The oxide kernel moves whole u32 words; an unaligned alias takes the
-    // NVRTC kernel, which reads and writes bytes.
-    let which = if (src_ptr | dst_ptr).is_multiple_of(4) {
-        which
-    } else {
-        ColormapKernel::Nvrtc
-    };
     let lut = device_lut(stream, colormap)?;
     let (kernel, px_per_thread) = apply_colormap_u8_kernel(stream, which)?;
     let n = npixels as u32;
@@ -318,9 +301,9 @@ fn launch_apply_colormap_u8_with(
     };
     kernel
         .launch_builder(stream)
-        .arg(&src_ptr)
+        .arg(src)
         .arg(lut.as_ref())
-        .arg(&dst_ptr)
+        .arg(dst)
         .arg(&n)
         .launch_1d(threads)?;
     #[cfg(test)]

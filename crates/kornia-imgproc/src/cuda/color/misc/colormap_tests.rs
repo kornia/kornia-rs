@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::cuda::color::test_utils::{default_stream, pattern_u8};
-use cudarc::driver::{sys::CUresult, DriverError};
+use cudarc::driver::DevicePtr;
 use kornia_image::{Image, ImageError, ImageSize};
 
 const COLORMAPS: [ColormapType; 4] = [
@@ -68,6 +68,12 @@ fn last_launch_was_oxide() -> bool {
     }
 }
 
+/// Whether `Auto` must run the cuda-oxide kernel here: real PTX and an sm_75
+/// or newer GPU.
+fn auto_runs_oxide(stream: &Arc<CudaStream>) -> bool {
+    !oxide::IS_STUB && stream.context().compute_capability().unwrap() >= oxide::MIN_SM
+}
+
 /// Every index 0..=255, then 37x23 `pattern_u8` bytes.
 fn every_index() -> Vec<u8> {
     (0..=255).chain(pattern_u8(37 * 23)).collect()
@@ -82,8 +88,7 @@ fn every_index() -> Vec<u8> {
 #[test]
 fn apply_colormap_u8_bit_exact() {
     let stream = default_stream();
-    let want_oxide =
-        !oxide::IS_STUB && stream.context().compute_capability().unwrap() >= oxide::MIN_SM;
+    let want_oxide = auto_runs_oxide(&stream);
     let gray = every_index();
     for cm in COLORMAPS {
         let gpu = gpu_colormap(&gray, |s, src, dst, n| {
@@ -237,75 +242,75 @@ fn apply_colormap_u8_kernel_selection() {
 }
 
 /// Slices aliasing allocations at unaligned offsets (as `from_dlpack`
-/// builds for a sliced tensor) take the NVRTC kernel from the public
-/// launcher and match the CPU path, and nothing outside `dst` is written.
+/// builds for a sliced tensor) match the CPU path under both kernels, the
+/// public launcher runs the same one as for aligned buffers, and nothing
+/// outside `dst` is written.
 #[test]
 fn apply_colormap_u8_misaligned_alias() {
     const SENTINEL: u8 = 0xAB;
-    // Several quads and a tail.
-    let n: usize = 37;
+    // Two full blocks of 1024 pixels and part of a third.
+    let n: usize = 2 * 1024 + 37;
     let cm = ColormapType::Jet;
     let stream = default_stream();
     let gray = pattern_u8(n + 4);
-    for (src_off, dst_off) in [(1usize, 0usize), (0, 1), (3, 2)] {
-        let d_src = stream.clone_htod(&gray).unwrap();
-        let d_dst = stream.clone_htod(&vec![SENTINEL; 3 * n + 4]).unwrap();
-        let src_base = d_src.device_ptr(&stream).0;
-        let dst_base = d_dst.device_ptr(&stream).0;
-        // SAFETY: both aliases stay inside the live allocations above and
-        // are leaked below, so they never free memory they do not own.
-        let src = unsafe { stream.upgrade_device_ptr::<u8>(src_base + src_off as u64, n) };
-        // SAFETY: as above, for the destination alias.
-        let mut dst = unsafe { stream.upgrade_device_ptr::<u8>(dst_base + dst_off as u64, 3 * n) };
-        let r = launch_apply_colormap_u8(&stream, &src, &mut dst, n, cm);
-        src.leak();
-        dst.leak();
-        r.unwrap();
-        assert!(
-            !last_launch_was_oxide(),
-            "unaligned buffers must take NVRTC"
-        );
-        let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
-        stream.synchronize().unwrap();
-        let (head, rest) = out.split_at(dst_off);
-        let (rgb, tail) = rest.split_at(3 * n);
-        let case = format!("offsets ({src_off}, {dst_off})");
-        assert_eq!(rgb, cpu_colormap(&gray[src_off..src_off + n], cm), "{case}");
-        assert!(
-            head.iter().chain(tail).all(|&b| b == SENTINEL),
-            "wrote outside dst ({case})"
-        );
+    for which in [ColormapKernel::Auto, ColormapKernel::Nvrtc] {
+        let want_oxide = matches!(which, ColormapKernel::Auto) && auto_runs_oxide(&stream);
+        for (src_off, dst_off) in [(1usize, 0usize), (0, 1), (3, 2), (2, 0)] {
+            let d_src = stream.clone_htod(&gray).unwrap();
+            let d_dst = stream.clone_htod(&vec![SENTINEL; 3 * n + 4]).unwrap();
+            let src_base = d_src.device_ptr(&stream).0;
+            let dst_base = d_dst.device_ptr(&stream).0;
+            // SAFETY: both aliases stay inside the live allocations above and
+            // are leaked below, so they never free memory they do not own.
+            let src = unsafe { stream.upgrade_device_ptr::<u8>(src_base + src_off as u64, n) };
+            // SAFETY: as above, for the destination alias.
+            let mut dst =
+                unsafe { stream.upgrade_device_ptr::<u8>(dst_base + dst_off as u64, 3 * n) };
+            let r = launch_apply_colormap_u8_with(&stream, &src, &mut dst, n, cm, which);
+            src.leak();
+            dst.leak();
+            r.unwrap();
+            let case = format!("oxide={want_oxide}, offsets ({src_off}, {dst_off})");
+            assert_eq!(last_launch_was_oxide(), want_oxide, "kernel run ({case})");
+            let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
+            stream.synchronize().unwrap();
+            let (head, rest) = out.split_at(dst_off);
+            let (rgb, tail) = rest.split_at(3 * n);
+            assert_eq!(rgb, cpu_colormap(&gray[src_off..src_off + n], cm), "{case}");
+            assert!(
+                head.iter().chain(tail).all(|&b| b == SENTINEL),
+                "wrote outside dst ({case})"
+            );
+        }
     }
 }
 
-/// An error recorded on the context, as `device_ptr` records a failed event
-/// wait, is returned and nothing is launched, with the LUT and the fallback
-/// kernel already cached. Run alone, this test reaches the first load of the
-/// cuda-oxide module with the error pending.
+/// A launch waits for a write to `src` still queued on another stream, and a
+/// read of `dst` on a third stream waits for the launch.
 #[test]
-fn apply_colormap_u8_failed_wait() {
-    const SENTINEL: u8 = 0xAB;
+fn apply_colormap_u8_orders_streams() {
     let cm = ColormapType::Jet;
-    // Its own context handle: tests on other threads don't see the error.
-    let stream = default_stream();
-    let gray = pattern_u8(37);
-    let d_src = stream.clone_htod(&gray).unwrap();
-    let mut d_dst = stream.clone_htod(&[SENTINEL; 3 * 37]).unwrap();
-    let mut warm = stream.alloc_zeros::<u8>(3 * 37).unwrap();
-    let nvrtc = ColormapKernel::Nvrtc;
-    launch_apply_colormap_u8_with(&stream, &d_src, &mut warm, 37, cm, nvrtc).unwrap();
+    let ctx = default_stream().context().clone();
+    let [writer, launcher, reader] = [(); 3].map(|()| ctx.new_stream().unwrap());
+    let gray = pattern_u8(4099);
+    let n = gray.len();
+    let staged = writer.clone_htod(&gray).unwrap();
+    let mut src = writer.alloc_zeros::<u8>(n).unwrap();
+    let mut dst = launcher.alloc_zeros::<u8>(3 * n).unwrap();
+    // Loads the kernel and the LUT, so that the launch below is immediate.
+    launch_apply_colormap_u8(&launcher, &src, &mut dst, n, cm).unwrap();
+    for stream in [&writer, &launcher] {
+        stream.synchronize().unwrap();
+    }
 
-    let failed = DriverError(CUresult::CUDA_ERROR_INVALID_HANDLE);
-    stream.context().record_err(Err::<(), _>(failed));
-    let r = launch_apply_colormap_u8(&stream, &d_src, &mut d_dst, 37, cm);
-    assert!(matches!(r, Err(CudaColorError::Cuda(_))), "{r:?}");
-    let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
-    stream.synchronize().unwrap();
-    assert_eq!(out, [SENTINEL; 3 * 37], "launched after a failed wait");
-
-    // The error is returned once; the next launch runs.
-    launch_apply_colormap_u8(&stream, &d_src, &mut d_dst, 37, cm).unwrap();
-    let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
-    stream.synchronize().unwrap();
+    // Keeps `writer` busy for milliseconds before it writes `src`.
+    let mut busy = writer.alloc_zeros::<u8>(32 << 20).unwrap();
+    for _ in 0..64 {
+        writer.memset_zeros(&mut busy).unwrap();
+    }
+    writer.memcpy_dtod(&staged, &mut src).unwrap();
+    launch_apply_colormap_u8(&launcher, &src, &mut dst, n, cm).unwrap();
+    let out: Vec<u8> = reader.clone_dtoh(&dst).unwrap();
+    reader.synchronize().unwrap();
     assert_eq!(out, cpu_colormap(&gray, cm));
 }
