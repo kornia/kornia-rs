@@ -7,7 +7,7 @@ One row per kernel (and arch), plus a short section. Method:
 |---|---|---|---:|---:|---:|
 | `gray_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.346 | 1.24-2.29 | 0.999 min, 0.998 median (clocks locked) |
 | `bgr_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes (also sm_89 RTX 2000 Ada) | 0.514 | 1.23-1.27 | 1.001 min, 1.000 median (clocks locked) |
-| `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes (Orin pending) | 0.192 | 1.23-1.36 | 0.631 min, 0.631 median (clocks unlocked; 0.92 on 2026-12-09) |
+| `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes (Orin pending) | 0.192 | 1.23-1.36 | 0.629 min, 0.631 median (clocks unlocked; 0.92 on 2026-12-09) |
 
 ## System
 
@@ -185,19 +185,19 @@ unaligned `src`/`dst` aliases.
   the power cap and thermal slowdown active for part of the runs. No Orin
   here: its row is for a maintainer's run.
 - **vs main's NVRTC kernel, clocks unlocked** (`orin-test-bench.sh --base
-  origin/main --cycles 16`, 2026-12-17; head `c4ad7163` vs main `32f51904`,
+  origin/main --cycles 16`, 2026-12-17; head `bdb8353e` vs main `32f51904`,
   separate target dirs, binaries alternated). Min / median of the 16 cycle
   minima, ms:
 
   | | head | main | head/main |
   |---|---:|---:|---:|
-  | 3840x2160 | 0.1921 / 0.1925 | 0.3045 / 0.3048 | 0.631 / 0.631 |
-  | 1920x1080 | 0.0331 / 0.0331 | 0.0655 / 0.0656 | 0.505 / 0.505 |
-  | 320x240 | 0.0043 / 0.0044 | 0.0051 / 0.0052 | 0.843 / 0.846 |
+  | 3840x2160 | 0.1918 / 0.1925 | 0.3048 / 0.3050 | 0.629 / 0.631 |
+  | 1920x1080 | 0.0330 / 0.0331 | 0.0655 / 0.0656 | 0.504 / 0.505 |
+  | 320x240 | 0.0044 / 0.0044 | 0.0051 / 0.0052 | 0.863 / 0.846 |
 
   The bench header names `oxide` for head's colormap kernel and `NVRTC
   fallback` for main's. The unchanged `gray_from_rgb_u8` and `bgr_from_rgb_u8`
-  rows are within 0.2% of main's at 4K and 1080p. All 14 oxide entries pass
+  rows are within 0.4% of main's at 4K and 1080p. All 14 oxide entries pass
   their parity tests on sm_89 in the same run.
 - **The 4K ratio depends on this laptop's state.** On 2026-12-09 the same
   comparison (`823a292` vs main `505e2df`) gave 0.191 vs 0.207 ms at 4K (0.92)
@@ -215,19 +215,18 @@ unaligned `src`/`dst` aliases.
   byte for byte against the palette. OpenCV has no CUDA `applyColorMap`, and
   its CUDA `LookUpTable` rejects a 3-channel table on a 1-channel source, so
   its arm is `cvtColor(COLOR_GRAY2RGB)` and then the LUT. The binaries were
-  interleaved with this bench (`7893acb`, whose sm_89 machine code for this
-  kernel is the same as `c4ad7163`'s) over 8 runs, rotating the order.
+  interleaved with this bench (`bdb8353e`) over 8 runs, rotating the order.
   Median of the 8 run minima, ms; the factor is this kernel's time over the
   library's:
 
   | | this kernel | NPP | OpenCV CUDA, GRAY2RGB + LUT | its LUT step alone |
   |---|---:|---:|---:|---:|
-  | 3840x2160 | 0.1920 | 0.2564 (0.75x) | 0.9200 (0.21x) | 0.6056 (0.32x) |
-  | 1920x1080 | 0.0332 | 0.0654 (0.51x) | 0.2235 (0.15x) | 0.1551 (0.21x) |
-  | 320x240 | 0.00445 | 0.0073 (0.61x) | 0.0158 (0.28x) | 0.0099 (0.45x) |
+  | 3840x2160 | 0.1925 | 0.2566 (0.75x) | 0.9203 (0.21x) | 0.6057 (0.32x) |
+  | 1920x1080 | 0.0332 | 0.0654 (0.51x) | 0.2237 (0.15x) | 0.1552 (0.21x) |
+  | 320x240 | 0.0044 | 0.0073 (0.60x) | 0.0158 (0.28x) | 0.0099 (0.44x) |
 
   The last column times the LUT on a source that already has 3 channels.
-  Three 1-channel LUTs and a `merge` are slower (1.162 ms at 4K), and rows
+  Three 1-channel LUTs and a `merge` are slower (1.164 ms at 4K), and rows
   padded to 256 bytes change OpenCV's times by less than 1%.
 - **vs OpenCV on the CPU** 5.1.0 (`opencv-python-headless`), on the same
   input with the same protocol in Python; both operations' outputs equal the
