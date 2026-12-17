@@ -4493,8 +4493,10 @@ impl PyImageApi {
 
     /// Import row 0 from an Arrow C Data Interface producer or capsule pair as a read-only zero-copy Image.
     ///
-    /// Callers must pass capsules from a trusted, conforming producer; both capsules are consumed
-    /// before layout validation, so request fresh capsules to retry after failure.
+    /// Only row 0 is imported, while full Arrow validation scans the entire batch and the returned
+    /// ``Image`` keeps the full values buffer alive until drop. Pass capsules from a trusted,
+    /// conforming producer; both capsules are consumed before layout validation, so request fresh
+    /// capsules to retry after failure.
     ///
     /// Args:
     ///     obj: ``__arrow_c_array__()`` producer or ``(schema_capsule, array_capsule)`` tuple with
