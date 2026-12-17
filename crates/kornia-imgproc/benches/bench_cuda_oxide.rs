@@ -233,6 +233,7 @@ fn main() {
         let mut dst = stream.alloc_zeros::<u8>(cpu.output().len()).expect("alloc");
         (case.gpu)(&stream, &src, &mut dst, size).expect("launch");
         let out = stream.clone_dtoh(&dst).expect("dtoh");
+        stream.synchronize().expect("sync");
         assert_eq!(out, cpu.output(), "{} GPU != CPU at {w}x{h}", case.op);
         for _ in 0..WARMUP {
             (case.gpu)(&stream, &src, &mut dst, size).expect("warmup");

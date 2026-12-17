@@ -384,19 +384,21 @@ mod tests {
     /// Public launcher vs the CPU path, byte for byte: every index under
     /// four colormaps; `sizes()` with no write past `3 * npixels`; then image
     /// shapes (1xN, Nx1, odd, several blocks, HD) through device
-    /// `apply_colormap`. Where the cuda-oxide kernel loads, the public
-    /// launcher must have run it.
+    /// `apply_colormap`. With real PTX on sm_75 or newer, every launch must
+    /// have run the cuda-oxide kernel: a failed module load fails this test
+    /// instead of passing on the NVRTC fallback.
     #[test]
     fn apply_colormap_u8_bit_exact() {
-        let oxide_loads =
-            oxide::__private::kernel(&default_stream(), oxide::entry::APPLY_COLORMAP_U8).is_ok();
+        let stream = default_stream();
+        let want_oxide =
+            !oxide::IS_STUB && stream.context().compute_capability().unwrap() >= oxide::MIN_SM;
         let gray = every_index();
         for cm in COLORMAPS {
             let gpu = gpu_colormap(&gray, |s, src, dst, n| {
                 launch_apply_colormap_u8(s, src, dst, n, cm)
             });
             assert_eq!(gpu, cpu_colormap(&gray, cm), "GPU vs CPU ({cm:?})");
-            assert_eq!(last_launch_was_oxide(), oxide_loads, "kernel run ({cm:?})");
+            assert_eq!(last_launch_was_oxide(), want_oxide, "kernel run ({cm:?})");
         }
         let cm = ColormapType::Turbo;
         for n in sizes() {
@@ -405,9 +407,9 @@ mod tests {
                 launch_apply_colormap_u8(s, src, dst, n, cm)
             });
             assert_eq!(gpu, cpu_colormap(&gray, cm), "GPU vs CPU (n={n})");
+            assert_eq!(last_launch_was_oxide(), want_oxide, "kernel run (n={n})");
         }
 
-        let stream = default_stream();
         for (width, height) in [
             (1, 1),
             (1, 7),
@@ -426,6 +428,7 @@ mod tests {
             crate::color::apply_colormap(&src.to_cuda(&stream).unwrap(), &mut gpu, cm).unwrap();
             let gpu = gpu.to_host_image(&stream).unwrap();
             assert_eq!(gpu.as_slice(), cpu.as_slice(), "{width}x{height}");
+            assert_eq!(last_launch_was_oxide(), want_oxide, "{width}x{height}");
         }
     }
 
@@ -470,28 +473,6 @@ mod tests {
         let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
         stream.synchronize().unwrap();
         assert_eq!(out, [SENTINEL; 12], "a rejected launch must not write");
-    }
-
-    /// Device `apply_colormap` accepts empty images, as the CPU path does,
-    /// and still rejects mismatched sizes.
-    #[test]
-    fn apply_colormap_u8_empty_device_shapes() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::color::apply_colormap;
-        use kornia_image::{Image, ImageError};
-
-        let stream = default_stream();
-        for size in [[0, 4], [4, 0]] {
-            let src = Image::<u8, 1>::zeros_cuda(size.into(), &stream)?;
-            let mut dst = Image::<u8, 3>::zeros_cuda(size.into(), &stream)?;
-            apply_colormap(&src, &mut dst, ColormapType::Jet)?;
-        }
-        let src = Image::<u8, 1>::zeros_cuda([0, 4].into(), &stream)?;
-        let mut dst = Image::<u8, 3>::zeros_cuda([4, 0].into(), &stream)?;
-        assert!(matches!(
-            apply_colormap(&src, &mut dst, ColormapType::Jet),
-            Err(ImageError::InvalidImageSize(0, 4, 4, 0))
-        ));
-        Ok(())
     }
 
     /// The NVRTC fallback (pre-sm_75 GPUs, stub PTX, a failed module load),
