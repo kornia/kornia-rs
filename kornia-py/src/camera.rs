@@ -41,7 +41,16 @@ fn validate_camera_parameters(
     Ok(())
 }
 
+/// The camera models can return finite values for non-finite input, so such
+/// rows are rejected here and returned as NaN.
+fn all_finite(row: &[f64]) -> bool {
+    row.iter().all(|value| value.is_finite())
+}
+
 fn project_point<C: CameraModel>(camera: &C, point_cam: &[f64; 3]) -> [f64; 2] {
+    if !all_finite(point_cam) {
+        return [f64::NAN; 2];
+    }
     let point_cam = Vec3F64::new(point_cam[0], point_cam[1], point_cam[2]);
     match camera.project(&point_cam) {
         Some(pixel) => [pixel.x, pixel.y],
@@ -97,7 +106,8 @@ fn unproject_rows<'py, C: CameraModel + Sync>(
         let mut out = Vec::with_capacity(num_pixels * 3);
         for [col, row] in pixels {
             let pixel = Vec2F64::new(col, row);
-            if let Some(bearing) = camera.unproject(&pixel) {
+            let bearing = camera.unproject(&pixel).filter(|_| all_finite(&[col, row]));
+            if let Some(bearing) = bearing {
                 out.push(bearing.x);
                 out.push(bearing.y);
                 out.push(bearing.z);
@@ -124,7 +134,10 @@ fn project_with_jacobian_rows<'py, C: CameraModel + Sync>(
         let mut jacobians = Vec::with_capacity(num_points * 6);
         for point in points {
             let p_cam = Vec3F64::new(point[0], point[1], point[2]);
-            if let Some((pixel, rows)) = camera.project_with_jacobian(&p_cam) {
+            let projected = camera
+                .project_with_jacobian(&p_cam)
+                .filter(|_| all_finite(&point));
+            if let Some((pixel, rows)) = projected {
                 pixels.push(pixel.x);
                 pixels.push(pixel.y);
                 for row in rows {
@@ -306,7 +319,11 @@ impl PyPinholeCamera {
         let out = py.detach(move || {
             let mut out = Vec::with_capacity(num_pixels * 2);
             for [col, row] in pixels {
-                if let Some(undistorted) = self.inner.undistort(col, row) {
+                let undistorted = self
+                    .inner
+                    .undistort(col, row)
+                    .filter(|_| all_finite(&[col, row]));
+                if let Some(undistorted) = undistorted {
                     out.push(undistorted.x);
                     out.push(undistorted.y);
                 } else {
@@ -684,9 +701,34 @@ impl PyCamera {
                 camera.k4,
             ),
             RuntimeCamera::Fisheye624(camera) => format!(
-                "Camera.fisheye624(f={}, cx={}, cy={}, k={:?}, p={:?}, s={:?})",
+                "<Camera Fisheye624: f={}, cx={}, cy={}, k={:?}, p={:?}, s={:?}>",
                 camera.f, camera.cx, camera.cy, camera.k, camera.p, camera.s,
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PyCamera, RuntimeCamera};
+    use kornia_3d::camera::Fisheye624Camera;
+
+    #[test]
+    fn fisheye624_repr_is_descriptive_not_a_constructor_call() {
+        let camera = PyCamera {
+            inner: RuntimeCamera::Fisheye624(Fisheye624Camera {
+                f: 1.0,
+                cx: 2.0,
+                cy: 3.0,
+                k: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                p: [7.0, 8.0],
+                s: [9.0, 10.0, 11.0, 12.0],
+            }),
+        };
+
+        assert_eq!(
+            camera.__repr__(),
+            "<Camera Fisheye624: f=1, cx=2, cy=3, k=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], p=[7.0, 8.0], s=[9.0, 10.0, 11.0, 12.0]>"
+        );
     }
 }

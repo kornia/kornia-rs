@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import kornia_rs as K
 
@@ -40,7 +41,7 @@ def test_pinhole_project_zero_distortion_center_projection():
 
     pixels = cam.project(points)
 
-    np.testing.assert_allclose(pixels[0], np.array([320.0, 240.0], dtype=np.float64), atol=1e-12)
+    np.testing.assert_allclose(pixels[0], np.array([320.0, 240.0], dtype=np.float64), atol=1e-12, rtol=0.0)
 
 
 def test_pinhole_project_invalid_depth_maps_to_nan():
@@ -122,6 +123,28 @@ def test_project_parallel_matches_sequential_for_all_camera_classes():
             cam.project_parallel(points), cam.project(points), rtol=0.0, atol=0.0, equal_nan=True
         )
         assert cam.project_parallel(np.empty((0, 3), dtype=np.float64)).shape == (0, 2)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_non_finite_input_maps_to_nan(bad):
+    params = dict(fx=400.0, fy=410.0, cx=320.0, cy=240.0)
+    pinhole = K.k3d.PinholeCamera(**params)
+    cameras = [
+        pinhole,
+        K.k3d.FisheyeCamera(**params),
+        K.k3d.Camera.pinhole(**params),
+        K.k3d.Camera.fisheye(**params),
+    ]
+    # One row per coordinate, with only that coordinate non-finite.
+    points = np.array([[bad, 0.0, 1.0], [0.0, bad, 1.0], [0.0, 0.0, bad]])
+    pixels = np.array([[bad, 240.0], [320.0, bad]])
+
+    for cam in cameras:
+        uv, jacobians = cam.project_with_jacobian(points)
+        for out in (cam.project(points), cam.project_parallel(points), uv, jacobians):
+            assert np.isnan(out).all(), (cam, out)
+        assert np.isnan(cam.unproject(pixels)).all(), cam
+    assert np.isnan(pinhole.undistort(pixels)).all()
 
 
 def test_camera_methods_accept_aligned_strided_arrays():
@@ -246,7 +269,7 @@ def test_pinhole_unproject_center_is_optical_axis():
 
     rays = cam.unproject(pixels)
 
-    np.testing.assert_allclose(rays[0], np.array([0.0, 0.0, 1.0], dtype=np.float64), atol=1e-12)
+    np.testing.assert_allclose(rays[0], np.array([0.0, 0.0, 1.0], dtype=np.float64), atol=1e-12, rtol=0.0)
 
 
 def test_pinhole_unproject_returns_unit_bearings():
@@ -263,7 +286,7 @@ def test_pinhole_unproject_returns_unit_bearings():
     rays = cam.unproject(pixels)
     norms = np.linalg.norm(rays, axis=1)
 
-    np.testing.assert_allclose(norms, np.ones_like(norms), atol=1e-12)
+    np.testing.assert_allclose(norms, np.ones_like(norms), atol=1e-12, rtol=0.0)
 
 
 def test_pinhole_unproject_rejects_wrong_column_count():
@@ -323,7 +346,34 @@ def test_pinhole_project_unproject_corner_roundtrip():
     rays = cam.unproject(corners)
     pixels_back = cam.project(rays)
 
-    np.testing.assert_allclose(pixels_back, corners, atol=1e-6)
+    np.testing.assert_allclose(pixels_back, corners, atol=1e-6, rtol=0.0)
+
+
+def test_pinhole_project_unproject_roundtrip_bearing():
+    cam = K.k3d.PinholeCamera(
+        fx=458.654,
+        fy=457.296,
+        cx=367.215,
+        cy=248.375,
+        k1=-0.28340811,
+        k2=0.07395907,
+        p1=0.00019359,
+        p2=1.76187114e-05,
+    )
+    points = np.array(
+        [
+            [0.4, -0.3, 1.5],
+            [-0.8, 0.5, 2.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.7, 3.0],
+        ],
+        dtype=np.float64,
+    )
+
+    rays = cam.unproject(cam.project(points))
+    target = points / np.linalg.norm(points, axis=1, keepdims=True)
+
+    np.testing.assert_allclose(rays, target, atol=1e-9, rtol=0.0)
 
 
 def test_pinhole_undistort_shape_and_dtype():
@@ -355,7 +405,7 @@ def test_pinhole_undistort_zero_distortion_is_identity():
 
     undistorted = cam.undistort(pixels)
 
-    np.testing.assert_allclose(undistorted, pixels, atol=1e-12)
+    np.testing.assert_allclose(undistorted, pixels, atol=1e-12, rtol=0.0)
 
 
 def test_pinhole_undistort_rejects_wrong_column_count():
@@ -422,7 +472,7 @@ def test_pinhole_undistort_project_roundtrip_corner_pixels():
     )
     pixels_back = cam.project(rays)
 
-    np.testing.assert_allclose(pixels_back, corners, atol=1e-6)
+    np.testing.assert_allclose(pixels_back, corners, atol=1e-6, rtol=0.0)
 
 
 def test_fisheye_project_shape_and_dtype():
@@ -543,7 +593,7 @@ def test_fisheye_unproject_returns_unit_bearings():
     rays = cam.unproject(pixels)
     norms = np.linalg.norm(rays, axis=1)
 
-    np.testing.assert_allclose(norms, np.ones_like(norms), atol=1e-12)
+    np.testing.assert_allclose(norms, np.ones_like(norms), atol=1e-12, rtol=0.0)
 
 
 def test_fisheye_unproject_rejects_wrong_column_count():
@@ -603,7 +653,7 @@ def test_fisheye_project_unproject_roundtrip_bearing():
     rays = cam.unproject(pixels)
     target = points / np.linalg.norm(points, axis=1, keepdims=True)
 
-    np.testing.assert_allclose(rays, target, atol=1e-9)
+    np.testing.assert_allclose(rays, target, atol=1e-9, rtol=0.0)
 
 
 def test_runtime_camera_pinhole_dispatch_matches_pinhole_camera():

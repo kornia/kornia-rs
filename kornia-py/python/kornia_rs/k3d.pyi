@@ -1,5 +1,6 @@
-"""Affine BA, two-view RANSAC, PnP RANSAC, and TSDF types, with a permissive
-fallback for other ``kornia_rs.k3d`` APIs.
+"""Camera models (``PinholeCamera``, ``FisheyeCamera``, ``Camera``), affine BA,
+two-view RANSAC, PnP RANSAC, and TSDF types, with a permissive fallback for
+other ``kornia_rs.k3d`` APIs.
 
 With ``refit=True`` (the default) every RANSAC entry point runs LO-RANSAC:
 each minimal model that beats all earlier minimal models is locally optimized
@@ -23,6 +24,11 @@ from typing import Any, Literal, Optional, Sequence, overload
 
 import numpy as np
 import numpy.typing as npt
+
+
+from .cuda import Stream
+
+def __getattr__(name: str) -> Any: ...
 
 
 class PinholeCamera:
@@ -109,10 +115,6 @@ class Camera:
     ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
 
     def unproject(self, pixels: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
-
-from .cuda import Stream
-
-def __getattr__(name: str) -> Any: ...
 
 class AffineBaResult:
     @property
