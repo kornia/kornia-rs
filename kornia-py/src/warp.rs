@@ -53,9 +53,9 @@ where
     // ValueError rather than a silent bilinear warp.
     py.detach(|| op(&src_u8, &mut dst_u8, mode))
         .map_err(|e| match e {
-            ImageError::UnsupportedInterpolation(mode) => value_err(format!(
-                "{name}: interpolation {mode:?} is not supported for u8 input on the CPU; use \
-             'nearest' or 'bilinear'"
+            ImageError::UnsupportedInterpolation(_) => value_err(format!(
+                "{name}: interpolation '{interpolation}' is not supported for u8 input on the \
+                 CPU; use 'nearest' or 'bilinear'"
             )),
             e => to_pyerr(e),
         })?;
