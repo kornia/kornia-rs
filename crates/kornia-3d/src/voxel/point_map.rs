@@ -503,11 +503,10 @@ fn hash_voxel(layout: &VoxelLayout, p: &[f64; 3]) -> Option<[i32; 3]> {
 /// The first point (input order) of each voxel of side `voxel_size` (grid
 /// origin at 0, keys as [`VoxelLayout::key_from_point`]), returned in
 /// hash-table order: deterministic and spatially decorrelated, like KISS-ICP's
-/// downsampling. A sorted order biases a second, coarser pass towards one voxel
-/// edge: in `examples/lidar_odometry` on KITTI 07, input (scan) order gives
-/// drift 0.79 % and [`super::voxel_downsample`]'s ascending-key order 0.835 %
-/// (ATE 0.520 m), against 0.749 % (ATE 0.412 m) for this order. Points outside
-/// the key range or not finite are dropped.
+/// downsampling. A sorted order (such as [`super::voxel_downsample`]'s) biases
+/// a second, coarser pass towards one voxel edge and raises odometry drift
+/// (measured in `docs/benchmark-lidar.md`). Points outside the key range or not
+/// finite are dropped.
 ///
 /// # Arguments
 ///
@@ -579,8 +578,8 @@ pub fn first_per_voxel_into(
     out: &mut Vec<[f64; 3]>,
 ) -> Result<(), VoxelError> {
     out.clear();
-    // Keep in step with `first_slots` (same table, same order); not shared
-    // because routing this loop through it measured 3-14 % slower at 100k.
+    // Not routed through `first_slots`: its iterator input measured 3-14 %
+    // slower at 100k.
     let layout = VoxelLayout::new(voxel_size, [0.0; 3])?;
     let slots = (2 * points.len()).next_power_of_two().max(2);
     let log2 = slots.trailing_zeros();
@@ -593,15 +592,8 @@ pub fn first_per_voxel_into(
         let Some(v) = hash_voxel(&layout, p) else {
             continue;
         };
-        let key = tc::pack_block_key(v);
-        let mut i = tc::hash_slot(key, log2);
-        while keys[i] != key {
-            if keys[i] == tc::EMPTY_KEY {
-                keys[i] = key;
-                first[i] = n;
-                break;
-            }
-            i = (i + 1) & mask;
+        if let Some(i) = claim_slot(keys, log2, mask, tc::pack_block_key(v)) {
+            first[i] = n;
         }
     }
     out.extend(
@@ -613,11 +605,26 @@ pub fn first_per_voxel_into(
     Ok(())
 }
 
-/// [`first_per_voxel_into`]'s table (same probing, same slot order; kept apart
-/// so its hot loop stays as is) over `(voxel key, index)` pairs in input
-/// order, for an input of `len` points: the first index of each key, in slot
-/// order. A pair whose key came earlier changes nothing, so any subsequence
-/// keeping each key's first pair gives the same result.
+/// Inserts `key` into the linear-probed table `keys`: the slot it took,
+/// `None` if it was already there.
+#[inline(always)]
+pub(crate) fn claim_slot(keys: &mut [u64], log2: u32, mask: usize, key: u64) -> Option<usize> {
+    let mut i = tc::hash_slot(key, log2);
+    while keys[i] != key {
+        if keys[i] == tc::EMPTY_KEY {
+            keys[i] = key;
+            return Some(i);
+        }
+        i = (i + 1) & mask;
+    }
+    None
+}
+
+/// [`first_per_voxel_into`]'s table (same probing, same slot order) over
+/// `(voxel key, index)` pairs in input order, for an input of `len` points:
+/// the first index of each key, in slot order. A pair whose key came earlier
+/// changes nothing, so any subsequence keeping each key's first pair gives
+/// the same result.
 pub(crate) fn first_slots(
     len: usize,
     keyed: impl IntoIterator<Item = (u64, usize)>,
@@ -628,14 +635,8 @@ pub(crate) fn first_slots(
     let mut keys = vec![tc::EMPTY_KEY; slots];
     let mut first = vec![0usize; slots];
     for (key, n) in keyed {
-        let mut i = tc::hash_slot(key, log2);
-        while keys[i] != key {
-            if keys[i] == tc::EMPTY_KEY {
-                keys[i] = key;
-                first[i] = n;
-                break;
-            }
-            i = (i + 1) & mask;
+        if let Some(i) = claim_slot(&mut keys, log2, mask, key) {
+            first[i] = n;
         }
     }
     keys.into_iter()

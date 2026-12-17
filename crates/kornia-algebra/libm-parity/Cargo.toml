@@ -1,0 +1,17 @@
+[package]
+name = "kornia-algebra-libm-parity"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+description = "Integration tests exercising kornia-algebra under no_std + libm"
+homepage = { workspace = true }
+repository = { workspace = true }
+license = { workspace = true }
+publish = false
+
+[dependencies]
+kornia-algebra = { path = "..", default-features = false }
+
+[lints]
+workspace = true

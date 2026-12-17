@@ -6,7 +6,7 @@ use crate::parallel::prelude::*;
 use kornia_image::Image;
 use kornia_oxide_kernels::tsdf_core::{self as tc, RawDepth};
 
-use super::sensor::{check_observation, DepthRef, PinholeSensor};
+use super::sensor::{check_observation, with_depth, DepthRef, PinholeSensor};
 use super::volume::{ensure_capacity, insert_blocks, BlockIndex, Pools};
 use super::workspace::{ObsRange, TsdfWorkspace, MISS_FILTER};
 use super::{check_pose, rigid_from_pose, IntegrateStats, PoolGrowth, StdOps, TsdfError};
@@ -76,10 +76,7 @@ pub(crate) fn touch(
         prev: None,
         stats,
     };
-    match obs.depth {
-        DepthRef::U16(d) => t.pass(&obs.params, d.image().as_slice()),
-        DepthRef::F32(d) => t.pass(&obs.params, d.image().as_slice()),
-    }
+    with_depth!(obs.depth, |d| t.pass(&obs.params, d));
     ObsRange {
         visible: (v0, ws.visible.len()),
         misses: (m0, ws.obs_misses.len()),
@@ -271,10 +268,7 @@ pub(crate) fn touch_par(
     ws: &mut TsdfWorkspace,
     stats: &mut IntegrateStats,
 ) -> ObsRange {
-    let len = match obs.depth {
-        DepthRef::U16(d) => d.image().as_slice().len(),
-        DepthRef::F32(d) => d.image().as_slice().len(),
-    };
+    let len = with_depth!(obs.depth, |d| d.len());
     let n = len.div_ceil(TOUCH_CHUNK);
     if ws.touch_chunks.len() < n {
         ws.touch_chunks.resize_with(n, TouchChunk::default);
@@ -284,10 +278,7 @@ pub(crate) fn touch_par(
         let chunks = ws.touch_chunks[..n].par_iter_mut().enumerate();
         let run = |(c, ch): (usize, &mut TouchChunk)| {
             let (i0, i1) = (c * TOUCH_CHUNK, ((c + 1) * TOUCH_CHUNK).min(len));
-            match obs.depth {
-                DepthRef::U16(d) => ch.run(&obs.params, d.image().as_slice(), i0, i1, grid, ix),
-                DepthRef::F32(d) => ch.run(&obs.params, d.image().as_slice(), i0, i1, grid, ix),
-            }
+            with_depth!(obs.depth, |d| ch.run(&obs.params, d, i0, i1, grid, ix))
         };
         chunks.for_each(run);
     }

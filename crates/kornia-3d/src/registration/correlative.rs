@@ -409,11 +409,20 @@ struct Window {
 }
 
 /// Best response and pose of one search, and every candidate's response
-/// in angle-major, then row-major order.
+/// in angle-major, then row-major order (`cells` per angle).
 struct Searched {
     pose: [f64; 3],
     response: f64,
-    per_angle: Vec<Vec<(f64, [f64; 3])>>,
+    responses: Vec<f64>,
+    cells: usize,
+}
+
+/// Translation of candidate `i` of a row-major window: `(dx, dy)` metres.
+#[inline(always)]
+fn window_offset(i: usize, side: usize, half: i32, step: i32, res: f64) -> (f64, f64) {
+    let ix = -half + (i % side) as i32 * step;
+    let iy = -half + (i / side) as i32 * step;
+    (ix as f64 * res, iy as f64 * res)
 }
 
 /// One search: every angle, then every translation, around `center`
@@ -436,10 +445,14 @@ fn search(
         cell((center[0] - grid.origin[0]) / res - 0.5),
         cell((center[1] - grid.origin[1]) / res - 0.5),
     ];
-    let per_angle: Vec<Vec<(f64, [f64; 3])>> = (-m..=m)
-        .into_par_iter()
-        .map(|a| {
-            let th = center[2] + a as f64 * angle_step;
+    let side = (2 * half / step + 1) as usize;
+    let cells = side * side;
+    let mut responses = vec![0.0; (2 * m + 1) as usize * cells];
+    responses
+        .par_chunks_mut(cells)
+        .enumerate()
+        .for_each(|(ai, out)| {
+            let th = center[2] + (ai as i32 - m) as f64 * angle_step;
             let (s, c) = th.sin_cos();
             let offsets: Vec<(i64, i64)> = scan
                 .iter()
@@ -448,38 +461,36 @@ fn search(
                     (cell(x / res), cell(y / res))
                 })
                 .collect();
-            let side = (2 * half / step + 1) as usize;
             let sums = window_sums(grid, &offsets, cc, half, step);
-            let mut out = Vec::with_capacity(side * side);
+            let mut i = 0;
             let mut iy = -half;
             while iy <= half {
                 let mut ix = -half;
                 while ix <= half {
-                    let sum =
-                        sums[((iy + half) / step) as usize * side + ((ix + half) / step) as usize];
-                    let (dx, dy) = (ix as f64 * res, iy as f64 * res);
-                    let mut r = sum as f64 / count;
+                    let mut r = sums[i] as f64 / count;
                     if p.penalize {
+                        let (dx, dy) = (ix as f64 * res, iy as f64 * res);
                         let dp = 1.0 - 0.2 * (dx * dx + dy * dy) / p.distance_variance;
                         let ap = 1.0 - 0.2 * (th - center[2]).powi(2) / p.angle_variance;
                         r *= dp.max(p.min_distance_penalty) * ap.max(p.min_angle_penalty);
                     }
-                    out.push((r / OCCUPIED as f64, [center[0] + dx, center[1] + dy, th]));
+                    out[i] = r / OCCUPIED as f64;
+                    i += 1;
                     ix += step;
                 }
                 iy += step;
             }
-            out
-        })
-        .collect();
-    let best = per_angle.iter().flatten().fold(-1.0f64, |b, c| b.max(c.0));
+        });
+    let best = responses.iter().fold(-1.0f64, |b, &r| b.max(r));
     let (mut sx, mut sy, mut cs, mut sn, mut k) = (0.0, 0.0, 0.0, 0.0, 0u32);
-    for (r, q) in per_angle.iter().flatten() {
+    for (j, r) in responses.iter().enumerate() {
         if (r - best).abs() <= TIE {
-            sx += q[0];
-            sy += q[1];
-            cs += q[2].cos();
-            sn += q[2].sin();
+            let (dx, dy) = window_offset(j % cells, side, half, step, res);
+            let th = center[2] + ((j / cells) as i32 - m) as f64 * angle_step;
+            sx += center[0] + dx;
+            sy += center[1] + dy;
+            cs += th.cos();
+            sn += th.sin();
             k += 1;
         }
     }
@@ -487,7 +498,8 @@ fn search(
     Searched {
         pose: [sx / k, sy / k, sn.atan2(cs)],
         response: best,
-        per_angle,
+        responses,
+        cells,
     }
 }
 
@@ -573,22 +585,30 @@ fn response_at(
 
 /// Karto's translation covariance from the coarse search: over the cells
 /// whose best response (over angles) is within the band of the best.
-fn positional_covariance(coarse: &Searched, center: [f64; 3], step: f64) -> [[f64; 2]; 2] {
+fn positional_covariance(
+    coarse: &Searched,
+    center: [f64; 3],
+    win: &Window,
+    res: f64,
+) -> [[f64; 2]; 2] {
     let best = coarse.response;
     if best < TIE {
         return [[MAX_VARIANCE, 0.0], [0.0, MAX_VARIANCE]];
     }
-    let cells = coarse.per_angle.first().map_or(0, Vec::len);
+    let cells = coarse.cells;
+    let side = (2 * win.half / win.step + 1) as usize;
     let (dx, dy) = (coarse.pose[0] - center[0], coarse.pose[1] - center[1]);
     let (mut xx, mut xy, mut yy, mut norm) = (0.0, 0.0, 0.0, 0.0);
     for i in 0..cells {
         let r = coarse
-            .per_angle
+            .responses
             .iter()
-            .map(|v| v[i].0)
-            .fold(f64::MIN, f64::max);
+            .skip(i)
+            .step_by(cells)
+            .fold(f64::MIN, |b, &r| b.max(r));
         if r >= best - COVARIANCE_BAND {
-            let q = coarse.per_angle[0][i].1;
+            let (ox, oy) = window_offset(i, side, win.half, win.step, res);
+            let q = [center[0] + ox, center[1] + oy];
             let (x, y) = (q[0] - center[0] - dx, q[1] - center[1] - dy);
             norm += r;
             xx += x * x * r;
@@ -599,6 +619,7 @@ fn positional_covariance(coarse: &Searched, center: [f64; 3], step: f64) -> [[f6
     if norm <= TIE {
         return [[MAX_VARIANCE, 0.0], [0.0, MAX_VARIANCE]];
     }
+    let step = win.step as f64 * res;
     let floor = 0.1 * step * step;
     let (xx, yy) = ((xx / norm).max(floor) / best, (yy / norm).max(floor) / best);
     [[xx, xy / norm / best], [xy / norm / best, yy]]
@@ -722,7 +743,7 @@ pub fn correlative_match(
         angle_step: params.fine_angle_step,
     };
     let fine = search(grid, scan, count, coarse.pose, &fine_win, params);
-    let pos = positional_covariance(&coarse, center, 2.0 * res);
+    let pos = positional_covariance(&coarse, center, &coarse_win, res);
     let yaw = angular_variance(grid, scan, count, &fine, coarse.pose[2], &fine_win);
     let p = fine.pose;
     Ok(CorrelativeResult {

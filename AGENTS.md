@@ -109,7 +109,7 @@ kornia-cpp/         ← C++ bindings
 | `ci` | All CI-compatible features | Excludes `cuda` |
 | `serde`, `bincode`, `arrow` | Serialization formats | — |
 | `rayon` | Data-parallel kernels in kornia-tensor, -image, -imgproc, -3d (and faer's) | On by default; without it the same code runs serially. Workspace members request it explicitly |
-| `std` | Standard library in kornia-tensor and kornia-image | On by default; without it both build with `core` + `alloc` (CI: `thumbv7em-none-eabihf`, `aarch64-unknown-none`) |
+| `std` | Standard library in kornia-tensor, kornia-image, and kornia-algebra | On by default; without it kornia-tensor and kornia-image build with `core` + `alloc` (CI: `thumbv7em-none-eabihf`, `aarch64-unknown-none`), and kornia-algebra builds with `core` + `libm` (no `alloc` required; `rand` is also default-on and implies `std`) |
 
 ### Key Patterns
 
@@ -209,7 +209,7 @@ Err(KorniaError::SizeMismatch {
    - What changed and why
    - Any breaking changes
    - Benchmarks or profiling data for performance-sensitive changes (before/after, see `kornia-code-review`)
-   - AI disclosure: agent + version, model, effort level, skills applied, human vs AI part
+   - AI disclosure: agent + version, model, effort level, skills applied, human vs AI part (on `risk:high` work, the model rule in `AI_POLICY.md` section 2)
    - A `changelog.d/<PR>.<type>.md` fragment for user-visible changes (see `changelog.d/README.md`); never edit `CHANGELOG.md` outside a release PR
    - What use case does this pr address which you use yourself
 

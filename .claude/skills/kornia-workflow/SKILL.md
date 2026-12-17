@@ -65,14 +65,16 @@ Without pixi: `python3 scripts/check_skills.py` (stdlib only), `cargo test --fea
    model, effort level, skills applied, and which part a human did. You are
    the sole responsible author of every line. Commits with AI-written content
    carry `Assisted-by: <agent>:<model>` (a tool-added `Co-Authored-By:` counts).
+   On `risk:high` work, follow the model rule in `AI_POLICY.md` section 2.
 5. Perf-sensitive change ⇒ before/after bench numbers (`kornia-code-review`).
 6. Changed a fact the skills describe, hit a non-obvious trap, or found something
    reusable (a helper, a measured number, a pattern) ⇒ one line in the owning
    skill (`kornia-curation` §1, §3).
    User-visible change ⇒ add `changelog.d/<PR>.<type>.md` (see
    `changelog.d/README.md`); never edit `CHANGELOG.md` outside a release PR.
-7. Reference the existing library implementation (OpenCV, a Rust crate) when
-   porting an algorithm; state deliberate departures from it in the rustdoc.
+7. When porting an algorithm, name the library implementation (OpenCV, a
+   Rust crate) in the PR description. The rustdoc states deliberate choices
+   in kornia's own terms (e.g. "strict maxima"), without naming the library.
 8. Conventional Commits: `feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`.
 9. New/changed public API needs doc comments; bug fixes need a regression test.
 10. An agent posting a comment or review on someone's behalf ends it with

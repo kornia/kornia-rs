@@ -30,7 +30,7 @@ use super::mesh::{BlockMeshCache, MeshParams, MeshUpdateStats};
 use super::raycast::{
     check_raycast, core_params_composed, level_out, maps_out, range_tile_words, RayOut,
 };
-use super::sensor::{DepthRef, SensorObservation};
+use super::sensor::{with_depth, SensorObservation};
 use super::submap::{
     observation, AgentStep, BatchReport, Book, MemoryReport, SensorRig, SlotIndex, SpawnPolicy,
     StepReport, SubmapFilter, SubmapMeshCache, SubmapParams, SubmapPose,
@@ -48,16 +48,14 @@ use crate::mesh::TriangleMesh;
 use crate::pose::Pose3d;
 use crate::registration::{RgbdLevel, RgbdPyramid};
 
-/// Oldest compute capability the PTX runs on.
-const MIN_SM: (i32, i32) = (7, 5);
 /// 256-thread blocks per SM in a grid-stride grid. Not all are resident:
 /// registers allow 2 (raycast, ~100 regs) to 6 (touch, ~40) at once
 /// (ptxas -v, sm_87); the others wait their turn.
 const BLOCKS_PER_SM: u32 = 8;
 /// Shared-memory carveout hint for `tsdf_mc_emit`, percent of the maximum.
 const MC_EMIT_CARVEOUT: i32 = 25;
-/// Initial size of the raycast-view and mesh parameter buffers (step and
-/// observation parameters are passed by value).
+/// Initial size of the raycast-view parameter buffer (step, observation
+/// and mesh parameters are passed by value).
 const PARAM_STRIDE: usize = 256;
 /// Alignment of staged images inside their buffers.
 const STAGE_ALIGN: usize = 256;
@@ -69,11 +67,6 @@ const MIN_MISS_SLOTS: usize = 1 << 12;
 /// instead of growing the set to count every miss (`PoolFull::needed` is
 /// exact below it, a lower bound above).
 pub(crate) const MAX_EXACT_MISS_SLOTS: usize = 1 << 16;
-/// `depth_kind` of a `u16` / `f32` depth image (`tsdf.rs`).
-const DEPTH_U16: u32 = 0;
-const DEPTH_F32: u32 = 1;
-
-const _: () = assert!(size_of::<tc::MeshParamsDev>() <= PARAM_STRIDE);
 
 fn cuda(e: DriverError) -> TsdfError {
     TsdfError::Cuda(e.to_string())
@@ -143,7 +136,7 @@ impl Dev {
     fn new(stream: Arc<CudaStream>) -> Result<Self, TsdfError> {
         let ctx = stream.context();
         let (major, minor) = ctx.compute_capability().map_err(cuda)?;
-        if (major, minor) < MIN_SM {
+        if (major, minor) < oxide::MIN_SM {
             return Err(TsdfError::UnsupportedComputeCapability { major, minor });
         }
         if oxide::IS_STUB {
@@ -296,6 +289,10 @@ fn ensure_host<T: Clone + Default>(v: &mut Vec<T>, len: usize) {
 
 fn round_up(x: usize, a: usize) -> usize {
     x.div_ceil(a) * a
+}
+
+fn depth_kind<D: tc::RawDepth>(_: &[D]) -> u32 {
+    D::KIND
 }
 
 // ---------------------------------------------------------------- index ----
@@ -545,7 +542,6 @@ struct Staged {
 /// Reused device scratch and host staging.
 struct Scratch {
     counters: DevBuf<u64>,
-    host_counters: [u64; tc::SC_LEN],
     list_counts: DevBuf<u32>,
     hits: DevBuf<u32>,
     news: DevBuf<u32>,
@@ -569,7 +565,6 @@ struct Scratch {
     ray_colors: DevBuf<u8>,
     ray_tiles: DevBuf<u32>,
     // meshing
-    mesh_params: DevBuf<u8>,
     nv: DevBuf<u32>,
     nt: DevBuf<u32>,
     v_off: DevBuf<u64>,
@@ -607,7 +602,6 @@ impl Scratch {
         let miss_slots = hash_slots(stride).max(MIN_MISS_SLOTS);
         Ok(Self {
             counters: dev.alloc(tc::SC_LEN)?,
-            host_counters: [0; tc::SC_LEN],
             list_counts: dev.alloc(2)?,
             hits: dev.alloc(stride)?,
             news: dev.alloc(miss_slots)?,
@@ -628,7 +622,6 @@ impl Scratch {
             ray_normals: dev.alloc(0)?,
             ray_colors: dev.alloc(0)?,
             ray_tiles: dev.alloc(0)?,
-            mesh_params: dev.alloc(PARAM_STRIDE)?,
             nv: dev.alloc(0)?,
             nt: dev.alloc(0)?,
             v_off: dev.alloc(0)?,
@@ -679,7 +672,6 @@ impl Scratch {
             self.ray_normals.bytes(),
             self.ray_colors.bytes(),
             self.ray_tiles.bytes(),
-            self.mesh_params.bytes(),
             self.nv.bytes(),
             self.nt.bytes(),
             self.v_off.bytes(),
@@ -807,10 +799,7 @@ impl Engine {
         let (mut depth, mut color) = (0usize, 0usize);
         for s in 0..input.n {
             let o = (input.obs)(s)?;
-            let (bytes, pixels) = match o.depth {
-                DepthRef::U16(d) => (d.image().as_slice().len() * 2, d.image().as_slice().len()),
-                DepthRef::F32(d) => (d.image().as_slice().len() * 4, d.image().as_slice().len()),
-            };
+            let (bytes, pixels) = with_depth!(o.depth, |px| (size_of_val(px), px.len()));
             depth += round_up(bytes, STAGE_ALIGN);
             if o.color.is_some() && self.pools.color {
                 color += round_up(3 * pixels, STAGE_ALIGN);
@@ -830,25 +819,15 @@ impl Engine {
                 params: o.params,
                 pixels: 0,
                 depth: self.s.depth.at(depth),
-                depth_kind: DEPTH_U16,
+                depth_kind: tc::DEPTH_U16,
                 color: 0,
             };
-            match o.depth {
-                DepthRef::U16(d) => {
-                    let px = d.image().as_slice();
-                    dev.htod(st.depth, px)?;
-                    st.depth_kind = DEPTH_U16;
-                    st.pixels = px.len();
-                    depth += round_up(px.len() * 2, STAGE_ALIGN);
-                }
-                DepthRef::F32(d) => {
-                    let px = d.image().as_slice();
-                    dev.htod(st.depth, px)?;
-                    st.depth_kind = DEPTH_F32;
-                    st.pixels = px.len();
-                    depth += round_up(px.len() * 4, STAGE_ALIGN);
-                }
-            }
+            with_depth!(o.depth, |px| {
+                dev.htod(st.depth, px)?;
+                st.depth_kind = depth_kind(px);
+                st.pixels = px.len();
+                depth += round_up(size_of_val(px), STAGE_ALIGN);
+            });
             if let (Some(c), true) = (o.color, self.pools.color) {
                 st.color = self.s.color.at(color);
                 dev.htod(st.color, c)?;
@@ -870,8 +849,7 @@ impl Engine {
         self.stage(input)?;
         let epoch = self.heads[h].epoch + 1;
         loop {
-            self.run_step(h, input.n, epoch)?;
-            let c = self.s.host_counters;
+            let c = self.run_step(h, input.n, epoch)?;
             let abort = c[tc::SC_ABORT];
             if abort & tc::ABORT_HASH_FULL != 0 {
                 // drop the step's inserts: the index is as before the step
@@ -913,9 +891,9 @@ impl Engine {
         }
     }
 
-    /// Launches one attempt of a step and downloads its counters (the
-    /// step's one sync). Nothing observable changes on an abort.
-    fn run_step(&mut self, h: usize, n: usize, epoch: u64) -> Result<(), TsdfError> {
+    /// Launches one attempt of a step; returns its counters (the step's one
+    /// sync). Nothing observable changes on an abort.
+    fn run_step(&mut self, h: usize, n: usize, epoch: u64) -> Result<[u64; tc::SC_LEN], TsdfError> {
         let hd = self.heads[h];
         let ix = &self.index;
         let st = tc::StepParams {
@@ -1058,8 +1036,7 @@ impl Engine {
         let mut c = [0u64; tc::SC_LEN];
         dev.dtoh(&mut c, counters)?;
         dev.sync()?;
-        self.s.host_counters = c;
-        Ok(())
+        Ok(c)
     }
 
     /// Doubles the miss set (cold) after it overflowed.
@@ -1300,7 +1277,13 @@ impl Engine {
 
     /// Counts (`tsdf_mc_count`) the meshes of the `n` blocks listed at
     /// `list` in header `h` into `host_nv`/`host_nt`.
-    fn mesh_count(&mut self, h: usize, list: u64, n: usize) -> Result<(), TsdfError> {
+    fn mesh_count(
+        &mut self,
+        p: tc::MeshParamsDev,
+        h: usize,
+        list: u64,
+        n: usize,
+    ) -> Result<(), TsdfError> {
         let dev = &self.dev;
         // sized by the capacity, so a growing volume does not regrow them
         let cap = n.max(self.index.stride);
@@ -1311,8 +1294,7 @@ impl Engine {
         ensure_host(&mut self.s.host_nv, cap);
         ensure_host(&mut self.s.host_nt, cap);
         let ix = &self.index;
-        let (mp, keys, vals, pages, pool_keys) = (
-            self.s.mesh_params.ptr,
+        let (keys, vals, pages, pool_keys) = (
             ix.keys(h),
             ix.vals(h),
             ix.pool(&ix.pages, h),
@@ -1332,9 +1314,7 @@ impl Engine {
             dev.launch(
                 dev.k.mc_count,
                 (n.min(dev.grid as usize)) as u32,
-                &mut args![
-                    mp, keys, vals, pages, pool_keys, tsdf, weight, list, nn, nv, nt, hb, hc
-                ],
+                &mut args![p, keys, vals, pages, pool_keys, tsdf, weight, list, nn, nv, nt, hb, hc],
             )?;
         }
         dev.dtoh(&mut self.s.host_nv[..n], nv)?;
@@ -1368,12 +1348,13 @@ impl Engine {
     /// Emits (`tsdf_mc_emit`) the counted blocks into the output buffers.
     fn mesh_emit(
         &mut self,
+        p: tc::MeshParamsDev,
         h: usize,
         list: u64,
         n: usize,
         totals: (usize, usize),
-        mp: &MeshParams,
     ) -> Result<(), TsdfError> {
+        let (normals, colors) = (p.normals != 0, p.colors != 0);
         let dev = &self.dev;
         let cap = n.max(self.index.stride);
         ensure(dev, &mut self.s.v_off, cap)?;
@@ -1381,10 +1362,10 @@ impl Engine {
         ensure(dev, &mut self.s.live, cap)?;
         ensure(dev, &mut self.s.out_vertices, 3 * totals.0)?;
         ensure(dev, &mut self.s.out_triangles, 3 * totals.1)?;
-        if mp.normals {
+        if normals {
             ensure(dev, &mut self.s.out_normals, 3 * totals.0)?;
         }
-        if mp.colors {
+        if colors {
             ensure(dev, &mut self.s.out_colors, 3 * totals.0)?;
         }
         dev.htod(self.s.v_off.ptr, &self.s.host_v_off[..n])?;
@@ -1404,13 +1385,13 @@ impl Engine {
         dev.htod(self.s.live.ptr, &self.s.host_live)?;
         let ix = &self.index;
         let s = &self.s;
-        let (mpp, pool_keys) = (s.mesh_params.ptr, ix.pool(&ix.pool_keys, h));
+        let pool_keys = ix.pool(&ix.pool_keys, h);
         let (tsdf, weight) = (self.pools.tsdf.ptr, self.pools.weight.ptr);
-        let rgbw = if mp.colors { self.pools.rgbw.ptr } else { 0 };
+        let rgbw = if colors { self.pools.rgbw.ptr } else { 0 };
         let (live, nn, v_off, t_off) = (s.live.ptr, m as u32, s.v_off.ptr, s.t_off.ptr);
         let (ov, ot) = (s.out_vertices.ptr, s.out_triangles.ptr);
-        let on = if mp.normals { s.out_normals.ptr } else { 0 };
-        let oc = if mp.colors { s.out_colors.ptr } else { 0 };
+        let on = if normals { s.out_normals.ptr } else { 0 };
+        let oc = if colors { s.out_colors.ptr } else { 0 };
         let (hb, hc) = (s.hood_bases.ptr, s.hood_conf.ptr);
         // SAFETY: tsdf_mc_emit's signature; outputs hold the counted
         // totals at the uploaded offsets.
@@ -1419,8 +1400,8 @@ impl Engine {
                 dev.k.mc_emit,
                 (m.min(dev.grid as usize)) as u32,
                 &mut args![
-                    mpp, pool_keys, tsdf, weight, rgbw, list, live, nn, v_off, t_off, ov, on, oc,
-                    ot, hb, hc
+                    p, pool_keys, tsdf, weight, rgbw, list, live, nn, v_off, t_off, ov, on, oc, ot,
+                    hb, hc
                 ],
             )?;
         }
@@ -1461,13 +1442,11 @@ impl Engine {
             return Ok(());
         }
         let base = mesh.vertices.len();
-        let params = self.mesh_params(mp, xf, true, base as u32);
-        self.dev
-            .htod(self.s.mesh_params.ptr, std::slice::from_ref(&params))?;
+        let p = self.mesh_params(mp, xf, true, base as u32);
         let list = self.index.pool(&self.index.sorted_pools[hd.half], h);
-        self.mesh_count(h, list, n)?;
+        self.mesh_count(p, h, list, n)?;
         let totals = self.mesh_offsets(n, base)?;
-        self.mesh_emit(h, list, n, totals, mp)?;
+        self.mesh_emit(p, h, list, n, totals)?;
         let (nv, nt) = totals;
         let tb = mesh.triangles.len();
         mesh.vertices.resize(base + nv, [0.0; 3]);
@@ -1560,13 +1539,11 @@ impl Engine {
         dev.sync()?;
         let nd = count[0] as usize;
         if nd > 0 {
-            let params = self.mesh_params(mp, None, false, 0);
-            self.dev
-                .htod(self.s.mesh_params.ptr, std::slice::from_ref(&params))?;
+            let p = self.mesh_params(mp, None, false, 0);
             let list = self.s.dirty_list.ptr;
-            self.mesh_count(h, list, nd)?;
+            self.mesh_count(p, h, list, nd)?;
             let totals = self.mesh_offsets(nd, 0)?;
-            self.mesh_emit(h, list, nd, totals, mp)?;
+            self.mesh_emit(p, h, list, nd, totals)?;
             let s = &mut self.s;
             ensure_host(&mut s.host_dirty, nd.max(self.index.stride));
             ensure_host(&mut s.host_vertices, totals.0);
@@ -1703,16 +1680,6 @@ impl Engine {
         let hd = self.heads[h];
         self.download(h, &mut index, &mut pools, hd.cap.max(hd.len))?;
         Ok((index, pools))
-    }
-
-    /// The range map the last raycast, of a `size` image, marched over.
-    #[cfg(test)]
-    fn download_range_map(&self, size: kornia_image::ImageSize) -> Result<Vec<u32>, TsdfError> {
-        let mut tiles = vec![0; range_tile_words(size)];
-        assert!(tiles.len() <= self.s.ray_tiles.len, "no raycast this large");
-        self.dev.dtoh(&mut tiles, self.s.ray_tiles.ptr)?;
-        self.dev.sync()?;
-        Ok(tiles)
     }
 }
 
@@ -2117,10 +2084,6 @@ impl CudaTsdfVolume {
     /// FNV-1a 64 of the blocks, as [`TsdfVolume::content_hash`]
     /// (downloads; cold).
     ///
-    /// # Returns
-    ///
-    /// The hash.
-    ///
     /// # Errors
     ///
     /// [`TsdfError::Cuda`].
@@ -2148,16 +2111,25 @@ impl CudaTsdfVolume {
         ix.rebuild_hash(&self.e.dev, 0, self.e.heads[0].len)
     }
 
-    /// Test hook: the range map of the last raycast, of a `size` image.
-    #[cfg(test)]
-    pub(crate) fn range_map(&self, size: kornia_image::ImageSize) -> Result<Vec<u32>, TsdfError> {
-        self.e.download_range_map(size)
-    }
-
     /// Test hook: the miss-set size.
     #[cfg(test)]
     pub(crate) fn miss_slots(&self) -> usize {
         self.e.s.miss_slots
+    }
+
+    /// Test hook: the range map the last raycast built at `size`.
+    #[cfg(test)]
+    pub(crate) fn ray_tiles(&self, size: kornia_image::ImageSize) -> Result<Vec<u32>, TsdfError> {
+        let words = range_tile_words(size);
+        if words > self.e.s.ray_tiles.len {
+            return Err(TsdfError::InvalidParameter {
+                field: "size",
+                value: words as f64,
+            });
+        }
+        let mut tiles = vec![0; words];
+        self.e.dev.dtoh(&mut tiles, self.e.s.ray_tiles.ptr)?;
+        Ok(tiles)
     }
 
     /// Allocated block keys, ascending (downloads; cold).
@@ -2716,12 +2688,6 @@ impl CudaSubmapTsdf {
         };
         let (index, pools) = self.e.download_owned(s)?;
         Ok(Some(content_hash(&index, &pools)))
-    }
-
-    /// Test hook: the range map of the last raycast, of a `size` image.
-    #[cfg(test)]
-    pub(crate) fn range_map(&self, size: kornia_image::ImageSize) -> Result<Vec<u32>, TsdfError> {
-        self.e.download_range_map(size)
     }
 
     /// Test hook: a submap's index and voxels on the host.

@@ -6,15 +6,31 @@
 //! cap, optional LO, and incumbent-based LM polish.
 
 use kornia_3d::pnp::{
-    solve_pnp_ransac, solve_pnp_ransac_normalized, PnPMethod, PnPRansacError, PnPRansacResult,
-    RansacParams as PnpRansacParams,
+    solve_pnp_ransac_guided, solve_pnp_ransac_normalized_guided, PnPMethod, PnPRansacError,
+    PnPRansacResult, RansacParams as PnpRansacParams,
 };
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
-use numpy::{PyArray1, PyArray2, PyArrayMethods, ToPyArray};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, ToPyArray};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::pyutils::{mask_to_py, read_rows, require_valid_confidence, unpack_mat3};
+use crate::sampling::{owned_guidance, PyRansacStats, PySampling, RansacFailureError};
+
+/// `(R, t, inlier_mask, inlier_count)`, plus a `RansacStats` with
+/// `return_stats`.
+fn pack_pnp_any(py: Python<'_>, res: PnPRansacResult, return_stats: bool) -> PyResult<Py<PyAny>> {
+    let stats = PyRansacStats::new(res.num_iterations, res.termination_reason);
+    let (r, t, mask, count) = pack_pnp_result(py, res)?;
+    Ok(if return_stats {
+        (r, t, mask, count, Py::new(py, stats)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind()
+    } else {
+        (r, t, mask, count).into_pyobject(py)?.into_any().unbind()
+    })
+}
 
 /// Defines the underlying algebraic kernel used by the PnP RANSAC estimator.
 #[pyclass(eq, eq_int, from_py_object)]
@@ -102,13 +118,29 @@ fn build_pnp_params(
     })
 }
 
+fn no_model_message(fn_name: &str, method: PnPSolverMethod) -> String {
+    format!(
+        "{fn_name} ({}): no model recovered (check threshold + iter budget)",
+        method.as_str()
+    )
+}
+
 /// Map [`PnPRansacError`] to a descriptive Python `ValueError`.
-fn map_pnp_error(err: PnPRansacError, fn_name: &str, method: PnPSolverMethod) -> PyErr {
+fn map_pnp_error(
+    err: PnPRansacError,
+    fn_name: &str,
+    method: PnPSolverMethod,
+    typed_failure: bool,
+) -> PyErr {
     match err {
-        PnPRansacError::InsufficientInliers { .. } => PyValueError::new_err(format!(
-            "{fn_name} ({}): no model recovered (check threshold + iter budget)",
-            method.as_str()
-        )),
+        PnPRansacError::InsufficientInliers { .. } => {
+            let message = no_model_message(fn_name, method);
+            if typed_failure {
+                RansacFailureError::new_err(message)
+            } else {
+                PyValueError::new_err(message)
+            }
+        }
         other => PyValueError::new_err(format!("{fn_name} ({}): {other}", method.as_str())),
     }
 }
@@ -167,7 +199,9 @@ fn pack_pnp_result<'py>(
 ///     threshold: reprojection-error threshold in pixels, inclusive (default 4.0).
 ///     max_iterations: RANSAC iteration cap (default 1000).
 ///     confidence: target probability of an all-inlier sample, finite and
-///         strictly between 0 and 1 (default 0.9999).
+///         strictly between 0 and 1 for uniform sampling. With PROSAC and its
+///         default `uniform_fraction=0`, confidence-based stopping is a
+///         heuristic (default 0.9999).
 ///     lo_every: also refit the best pose after every `lo_every` minimal poses
 ///         that replace it; 0 disables this periodic refit (default 0). It
 ///         does not disable LO-RANSAC, which `refit` controls.
@@ -185,8 +219,17 @@ fn pack_pnp_result<'py>(
 ///         Huber Levenberg-Marquardt on the correspondences within 1.5
 ///         thresholds of it and returned unless it keeps fewer than 4
 ///         inliers (or the minimum support).
+///     sampling: `Sampling` that draws the minimal samples (default `None`:
+///         uniform). PROSAC uses best-first input rows without `scores` and
+///         ranks only the sampleable correspondences when scores are given.
+///     scores: `(N,)` float64 per-correspondence match quality.
+///         Requires `sampling=Sampling.prosac()` (default `scores=None`).
+///     higher_is_better: orientation of `scores`, required with them.
+///     return_stats: also return a `RansacStats` (default
+///         `False`).
 ///
 /// Returns:
+///     With `return_stats=True`, the tuple below plus a `RansacStats`.
 ///     `(R, t, inlier_mask, inlier_count)` where:
 ///     * `R` — `(3, 3)` float64 row-major rotation (world → camera).
 ///     * `t` — `(3,)` float64 translation in the camera frame.
@@ -194,11 +237,13 @@ fn pack_pnp_result<'py>(
 ///     * `inlier_count` — total inliers (int).
 ///
 /// Raises:
+///     RansacFailureError: (a `ValueError`) when `sampling`, `scores` or
+///         `return_stats` is passed and RANSAC recovers no model.
 ///     ValueError: on shape mismatches, invalid `threshold`/`confidence`,
 ///         insufficient correspondences, or when RANSAC recovers no model.
 #[pyfunction(name = "solve_pnp_ransac")]
 #[pyo3(
-    text_signature = "(world, image, k, method=..., threshold=4.0, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, *, refit=True, auto_refit=False)"
+    text_signature = "(world, image, k, method=..., threshold=4.0, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, *, refit=True, auto_refit=False, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
 )]
 #[pyo3(signature = (
     world,
@@ -213,6 +258,10 @@ fn pack_pnp_result<'py>(
     *,
     refit=PnpRansacParams::DEFAULT.refit,
     auto_refit=PnpRansacParams::DEFAULT.auto_refit,
+    sampling=None,
+    scores=None,
+    higher_is_better=None,
+    return_stats=false,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn solve_pnp_ransac_py<'py>(
@@ -228,12 +277,11 @@ pub fn solve_pnp_ransac_py<'py>(
     seed: Option<u64>,
     refit: bool,
     auto_refit: bool,
-) -> PyResult<(
-    Bound<'py, PyArray2<f64>>,
-    Bound<'py, PyArray1<f64>>,
-    Bound<'py, PyArray1<u8>>,
-    usize,
-)> {
+    sampling: Option<PyRef<'py, PySampling>>,
+    scores: Option<PyReadonlyArray1<'py, f64>>,
+    higher_is_better: Option<bool>,
+    return_stats: bool,
+) -> PyResult<Py<PyAny>> {
     let (world_pts, image_pts) = unpack_pnp_points(&world, &image)?;
     let k_mat = unpack_k_f32(&k)?;
     let params = build_pnp_params(
@@ -247,10 +295,28 @@ pub fn solve_pnp_ransac_py<'py>(
     )?;
     let base = method.to_pnp_method();
 
+    let guided = owned_guidance(
+        world_pts.len(),
+        sampling.as_deref(),
+        scores,
+        higher_is_better,
+    )?;
+    let typed_failure = guided.is_some() || return_stats;
+    let guided = guided.unwrap_or_default();
     let res = py
-        .detach(|| solve_pnp_ransac(&world_pts, &image_pts, &k_mat, None, base, &params))
-        .map_err(|e| map_pnp_error(e, "solve_pnp_ransac", method))?;
-    pack_pnp_result(py, res)
+        .detach(|| {
+            solve_pnp_ransac_guided(
+                &world_pts,
+                &image_pts,
+                &k_mat,
+                None,
+                base,
+                &params,
+                &guided.as_guidance(),
+            )
+        })
+        .map_err(|e| map_pnp_error(e, "solve_pnp_ransac", method, typed_failure))?;
+    pack_pnp_any(py, res, return_stats)
 }
 
 /// Robust PnP RANSAC on calibrated normalized image coordinates `(x/z, y/z)`.
@@ -274,7 +340,9 @@ pub fn solve_pnp_ransac_py<'py>(
 ///         (default 0.01).
 ///     max_iterations: RANSAC iteration cap (default 1000).
 ///     confidence: target probability of an all-inlier sample, finite and
-///         strictly between 0 and 1 (default 0.9999).
+///         strictly between 0 and 1 for uniform sampling. With PROSAC and its
+///         default `uniform_fraction=0`, confidence-based stopping is a
+///         heuristic (default 0.9999).
 ///     lo_every: also refit the best pose after every `lo_every` minimal poses
 ///         that replace it; 0 disables this periodic refit (default 0). It
 ///         does not disable LO-RANSAC, which `refit` controls.
@@ -292,17 +360,28 @@ pub fn solve_pnp_ransac_py<'py>(
 ///         Huber Levenberg-Marquardt on the correspondences within 1.5
 ///         thresholds of it and returned unless it keeps fewer than 4
 ///         inliers (or the minimum support).
+///     sampling: `Sampling` that draws the minimal samples (default `None`:
+///         uniform). PROSAC uses best-first input rows without `scores` and
+///         ranks only the sampleable correspondences when scores are given.
+///     scores: `(N,)` float64 per-correspondence match quality.
+///         Requires `sampling=Sampling.prosac()` (default `scores=None`).
+///     higher_is_better: orientation of `scores`, required with them.
+///     return_stats: also return a `RansacStats` (default
+///         `False`).
 ///
 /// Returns:
+///     With `return_stats=True`, the tuple below plus a `RansacStats`.
 ///     `(R, t, inlier_mask, inlier_count)` with the same shapes as
 ///     `solve_pnp_ransac`.
 ///
 /// Raises:
+///     RansacFailureError: (a `ValueError`) when `sampling`, `scores` or
+///         `return_stats` is passed and RANSAC recovers no model.
 ///     ValueError: on shape mismatches, invalid `threshold`/`confidence`,
 ///         insufficient correspondences, or when RANSAC recovers no model.
 #[pyfunction(name = "solve_pnp_ransac_normalized")]
 #[pyo3(
-    text_signature = "(world, normalized_image, method=..., threshold=0.01, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, *, refit=True, auto_refit=False)"
+    text_signature = "(world, normalized_image, method=..., threshold=0.01, max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, *, refit=True, auto_refit=False, sampling=None, scores=None, higher_is_better=None, return_stats=False)"
 )]
 #[pyo3(signature = (
     world,
@@ -316,6 +395,10 @@ pub fn solve_pnp_ransac_py<'py>(
     *,
     refit=PnpRansacParams::DEFAULT_NORMALIZED.refit,
     auto_refit=PnpRansacParams::DEFAULT_NORMALIZED.auto_refit,
+    sampling=None,
+    scores=None,
+    higher_is_better=None,
+    return_stats=false,
 ))]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn solve_pnp_ransac_normalized_py<'py>(
@@ -330,12 +413,11 @@ pub fn solve_pnp_ransac_normalized_py<'py>(
     seed: Option<u64>,
     refit: bool,
     auto_refit: bool,
-) -> PyResult<(
-    Bound<'py, PyArray2<f64>>,
-    Bound<'py, PyArray1<f64>>,
-    Bound<'py, PyArray1<u8>>,
-    usize,
-)> {
+    sampling: Option<PyRef<'py, PySampling>>,
+    scores: Option<PyReadonlyArray1<'py, f64>>,
+    higher_is_better: Option<bool>,
+    return_stats: bool,
+) -> PyResult<Py<PyAny>> {
     let (world_pts, image_pts) = unpack_pnp_points(&world, &normalized_image)?;
     let params = build_pnp_params(
         threshold,
@@ -348,8 +430,24 @@ pub fn solve_pnp_ransac_normalized_py<'py>(
     )?;
     let base = method.to_pnp_method();
 
+    let guided = owned_guidance(
+        world_pts.len(),
+        sampling.as_deref(),
+        scores,
+        higher_is_better,
+    )?;
+    let typed_failure = guided.is_some() || return_stats;
+    let guided = guided.unwrap_or_default();
     let res = py
-        .detach(|| solve_pnp_ransac_normalized(&world_pts, &image_pts, base, &params))
-        .map_err(|e| map_pnp_error(e, "solve_pnp_ransac_normalized", method))?;
-    pack_pnp_result(py, res)
+        .detach(|| {
+            solve_pnp_ransac_normalized_guided(
+                &world_pts,
+                &image_pts,
+                base,
+                &params,
+                &guided.as_guidance(),
+            )
+        })
+        .map_err(|e| map_pnp_error(e, "solve_pnp_ransac_normalized", method, typed_failure))?;
+    pack_pnp_any(py, res, return_stats)
 }

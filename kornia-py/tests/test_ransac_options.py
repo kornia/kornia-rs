@@ -4,41 +4,13 @@ import numpy as np
 import pytest
 
 import kornia_rs as kr
+from _ransac_scenes import _noisy_fundamental_scene, _noisy_planar_scene
 
 # Pure numerics on objects private to each call: the stress run's 8 threads still
 # run every test at once, but 50 iterations each only repeat that work (#1466).
 pytestmark = pytest.mark.iterations(1)
 
 K_MAT = np.array([[800.0, 0.0, 320.0], [0.0, 800.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-
-
-def _noisy_fundamental_scene(n=120, outliers=40, sigma_px=0.5, seed=0):
-    rng = np.random.default_rng(seed)
-    points = rng.uniform([-2, -1.5, 3], [2, 1.5, 8], (n, 3))
-    angle = 0.1
-    rotation = np.array([
-        [np.cos(angle), 0, np.sin(angle)],
-        [0, 1, 0],
-        [-np.sin(angle), 0, np.cos(angle)],
-    ])
-    moved = points @ rotation.T + [0.5, 0.1, 0.2]
-    a = points[:, :2] / points[:, 2:] * 800 + [320, 240]
-    b = moved[:, :2] / moved[:, 2:] * 800 + [320, 240]
-    b += rng.normal(0.0, sigma_px, (n, 2))
-    if outliers > 0:
-        b[-outliers:] = rng.uniform([0, 0], [640, 480], (outliers, 2))
-    return np.ascontiguousarray(a), np.ascontiguousarray(b)
-
-
-def _noisy_planar_scene(n=120, outliers=40, sigma_px=0.5, seed=0):
-    rng = np.random.default_rng(seed)
-    x1 = rng.uniform(0, 640, (n, 2))
-    h = np.array([[1.02, 0.03, 5.0], [-0.02, 0.98, -3.0], [1e-5, -2e-5, 1.0]])
-    p = np.c_[x1, np.ones(n)] @ h.T
-    x2 = p[:, :2] / p[:, 2:] + rng.normal(0.0, sigma_px, (n, 2))
-    if outliers > 0:
-        x2[-outliers:] = rng.uniform(0, 640, (outliers, 2))
-    return np.ascontiguousarray(x1), np.ascontiguousarray(x2)
 
 
 def test_removed_duplicate_ransac_surfaces_are_absent():
@@ -231,6 +203,10 @@ def test_canonical_signatures_expose_shared_defaults():
         "confidence": 0.999999,
         "refit": True,
         "auto_refit": False,
+        "sampling": None,
+        "scores": None,
+        "higher_is_better": None,
+        "return_stats": False,
     }
     assert defaults(kr.k3d.find_homography) == {
         "method": 0,
@@ -241,6 +217,10 @@ def test_canonical_signatures_expose_shared_defaults():
         "confidence": 0.9999,
         "refit": True,
         "auto_refit": False,
+        "sampling": None,
+        "scores": None,
+        "higher_is_better": None,
+        "return_stats": False,
     }
     assert defaults(kr.k3d.find_essential) == {
         "k2": None,
@@ -251,6 +231,10 @@ def test_canonical_signatures_expose_shared_defaults():
         "confidence": 0.999999,
         "refit": True,
         "auto_refit": False,
+        "sampling": None,
+        "scores": None,
+        "higher_is_better": None,
+        "return_stats": False,
     }
     assert defaults(kr.k3d.find_essential_normalized) == {
         "ransac_threshold": 0.00075,
@@ -260,6 +244,10 @@ def test_canonical_signatures_expose_shared_defaults():
         "confidence": 0.999999,
         "refit": True,
         "auto_refit": False,
+        "sampling": None,
+        "scores": None,
+        "higher_is_better": None,
+        "return_stats": False,
     }
     assert defaults(kr.k3d.solve_pnp_ransac) == {
         "method": ...,
@@ -270,6 +258,10 @@ def test_canonical_signatures_expose_shared_defaults():
         "seed": 0,
         "refit": True,
         "auto_refit": False,
+        "sampling": None,
+        "scores": None,
+        "higher_is_better": None,
+        "return_stats": False,
     }
     assert defaults(kr.k3d.solve_pnp_ransac_normalized) == {
         "method": ...,
@@ -280,6 +272,10 @@ def test_canonical_signatures_expose_shared_defaults():
         "seed": 0,
         "refit": True,
         "auto_refit": False,
+        "sampling": None,
+        "scores": None,
+        "higher_is_better": None,
+        "return_stats": False,
     }
 
 

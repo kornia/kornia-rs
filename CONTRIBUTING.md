@@ -6,7 +6,7 @@ This project is part of the Kornia ecosystem. Join the community on [Discord](ht
 
 ## Policies and Guidelines
 
-- **AI policy**: [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy (an identical copy of [kornia/.github](https://github.com/kornia/.github/blob/main/AI_POLICY.md); change it there). In short: a human submitter answers for every contribution and can explain it without a tool; disclose AI use in the PR template and with an `Assisted-by: <agent>:<model>` commit trailer (a tool-added `Co-Authored-By:` is also accepted); no AI on `good first issue`; bug reports need a human-reproduced minimal reproducer on current `main`; ask to be assigned to an issue, and wait until a core maintainer assigns it, before you work on it.
+- **AI policy**: [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy (an identical copy of [kornia/.github](https://github.com/kornia/.github/blob/main/AI_POLICY.md); change it there). In short: a human submitter answers for every contribution and can explain it without a tool; disclose AI use in the PR template and with an `Assisted-by: <agent>:<model>` commit trailer (a tool-added `Co-Authored-By:` is also accepted); no AI on `good first issue`; AI-written code for `risk:high` work follows the model rule in section 2; bug reports need a human-reproduced minimal reproducer on current `main`; ask to be assigned to an issue, and wait until a core maintainer assigns it, before you work on it.
 
 - **PR requirements** (every PR, AI-assisted or not; see [Pull Request](#pull-request)):
     - **Proof of verification**: PRs with functional changes include pasted local test logs (e.g., `pixi run rust-test` or `cargo test`), especially from first-time contributors. A PR with complex logic and no execution proof is flagged as **Unverified**.
@@ -67,7 +67,10 @@ gh issue list --repo kornia/kornia-rs --search 'is:open label:lane:imgproc label
   API, `unsafe`). On an issue: not open to ask for; a core maintainer assigns it by hand, as a
   rule to someone whose PRs already landed here. It never goes with `help wanted` or
   `good first issue`, which mark what newcomers can take: docs, tests, examples, tooling and
-  small isolated fixes. On a PR: set from the changed paths, for a closer review.
+  small isolated fixes. On a PR: set from the changed paths, for a closer review. AI-written
+  code for `risk:high` work follows the model rule in [AI_POLICY.md](AI_POLICY.md) section 2.
+  Triage does not label core maintainers' PRs, so for them the rule applies whenever the PR is
+  delicate work as defined above, labelled or not.
 - `status:ready`: sorted and unblocked; on its own it does not open the issue to contributors.
 - `status:blocked`: waits on the issues in its "blocked by" links (`is:blocked` in search).
 - `status:in-progress`: on an issue, assigned; on a PR, a draft. On issues the assignment
@@ -287,6 +290,32 @@ Comment on the issue and wait for a maintainer before you:
   - Commit small, logical changes
   - Write clear commit messages
   - Avoid large files
+
+- **PR shape gates** (`.github/workflows/pr-shape.yml`, limits in `.github/pr-shape.json`) check
+  every PR:
+  - **size**: at most 400 changed lines, docs included, outside tests, fixtures, snapshots,
+    changelog fragments and lockfiles; a wholly deleted file counts 0, and a file moved out of
+    those paths counts whole. This is the ~400 of `kornia-code-review` §0 without its tests,
+    so review can still ask why a PR with large tests is not split. Above the limit, split the
+    work into stacked PRs, one concern each; the gate's report groups the changed lines by
+    module as a starting point. A maintainer can accept a larger PR with `large-pr-ok`.
+  - **deps**: no new external dependency in any `Cargo.toml` or `Cargo.toml.in` (every
+    dependency table, `[patch]` and `[replace]`; path dependencies and `workspace = true`
+    entries are skipped, the workspace table itself is checked). Version and rev bumps are
+    fine; a new source (git URL or registry) for an existing name counts as new, and so do a
+    submodule, a path dependency on a new crate in a path the size gate does not count, and any
+    change to `.cargo/config`. Keep the footprint low and reuse what the workspace has; a
+    maintainer approves a new dependency with `deps-approved` after it is discussed on the
+    issue.
+  - **bench**: a code change in library or binding sources (`crates/*/src`,
+    `crates/*/device/src`, `kornia-py/src`, `kornia-py/python/kornia_rs`, `kornia-cpp/src` and
+    `include`; tests and `.pyi` stubs excluded; only comments and blank lines are not code)
+    changes a bench of each package with changed code (`benches/`, `kornia-py/benchmarks/`), or
+    puts before/after `cargo bench` numbers with units (at least two) under `## Benchmarks` in
+    the PR body. A maintainer can waive it with `no-bench-needed`.
+  - The gates run as `pull_request_target`: the workflow file comes from the PR's base branch,
+    the script and config from the default branch, so no PR can change its own gate; no code
+    from the PR runs.
 
 - **Add tests:**
   - Write unit tests for each functionality (in `#[cfg(test)]` modules)
