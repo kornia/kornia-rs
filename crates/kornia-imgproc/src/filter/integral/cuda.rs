@@ -9,36 +9,6 @@ use crate::cuda::dispatch::{device_slices, dims_u32, untyped_device_err};
 use crate::cuda::try_compile_with_l1;
 
 static INTEGRAL_H_SRC: &str = r#"
-extern "C" __global__ void integral_h_u8(
-    const unsigned char* __restrict__ src,
-    float* __restrict__ dst,
-    unsigned int w,
-    unsigned int h,
-    unsigned int c
-) {
-    unsigned int y = blockIdx.x * blockDim.x + threadIdx.x;
-    if (y >= h) return;
-
-    if (c == 1) {
-        float sum = 0.0f;
-        for (unsigned int x = 0; x < w; ++x) {
-            sum += (float)src[y * w + x];
-            dst[y * w + x] = sum;
-        }
-    } else if (c == 3) {
-        float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f;
-        for (unsigned int x = 0; x < w; ++x) {
-            unsigned int idx = (y * w + x) * 3;
-            sum0 += (float)src[idx];
-            sum1 += (float)src[idx + 1];
-            sum2 += (float)src[idx + 2];
-            dst[idx] = sum0;
-            dst[idx + 1] = sum1;
-            dst[idx + 2] = sum2;
-        }
-    }
-}
-
 extern "C" __global__ void integral_h_f32(
     const float* __restrict__ src,
     float* __restrict__ dst,
@@ -90,25 +60,20 @@ extern "C" __global__ void integral_v(
 }
 "#;
 
-static INTEGRAL_H_U8_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 static INTEGRAL_H_F32_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 static INTEGRAL_V_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 
-/// Native CUDA implementation for integral image computation with an `f32`
-/// table.
+/// Native CUDA implementation for the `f32` integral table of a device `f32`
+/// image.
 ///
-/// Dispatches internally based on the element type. Supports 1- and 3-channel
-/// images only: for other channel counts it returns `Ok(())` and the contents
-/// of `dst` are unspecified. For an exact table of a `u8` image use
-/// [`integral_image_u8_cuda`].
-pub fn integral_image_cuda<T, const C: usize>(
-    src: &Image<T, C>,
+/// Supports 1- and 3-channel images only: for other channel counts it returns
+/// `Ok(())` and the contents of `dst` are unspecified. For the exact `u32`
+/// table of a `u8` image use [`integral_image_u8_cuda`].
+pub fn integral_image_cuda<const C: usize>(
+    src: &Image<f32, C>,
     dst: &mut Image<f32, C>,
     stream: &Arc<CudaStream>,
-) -> Result<(), ImageError>
-where
-    T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits + 'static,
-{
+) -> Result<(), ImageError> {
     let ctx = stream.context();
     let src_slice = src
         .0
@@ -122,19 +87,10 @@ where
     let h = src.rows() as u32;
     let c = C as u32;
 
-    let is_u8 = std::any::type_name::<T>() == "u8";
-
-    let kernel_h = if is_u8 {
-        INTEGRAL_H_U8_KERNEL
-            .get_or_init(|| try_compile_with_l1(ctx, INTEGRAL_H_SRC, "integral_h_u8"))
-            .as_ref()
-            .map_err(|e| ImageError::Cuda(e.clone()))?
-    } else {
-        INTEGRAL_H_F32_KERNEL
-            .get_or_init(|| try_compile_with_l1(ctx, INTEGRAL_H_SRC, "integral_h_f32"))
-            .as_ref()
-            .map_err(|e| ImageError::Cuda(e.clone()))?
-    };
+    let kernel_h = INTEGRAL_H_F32_KERNEL
+        .get_or_init(|| try_compile_with_l1(ctx, INTEGRAL_H_SRC, "integral_h_f32"))
+        .as_ref()
+        .map_err(|e| ImageError::Cuda(e.clone()))?;
 
     let kernel_v = INTEGRAL_V_KERNEL
         .get_or_init(|| try_compile_with_l1(ctx, INTEGRAL_V_SRC, "integral_v"))
@@ -167,10 +123,9 @@ where
 
 // Exact u32 table of a u8 image. Unsigned overflow wraps modulo 2^32 in CUDA C,
 // as `u32::wrapping_add` does in the CPU twin (`kernels.rs`,
-// `integral_image_two_pass`); both add in the same order per channel, so the
-// tables are equal.
+// `integral_image_two_pass`), and both add in the same order per channel.
 static INTEGRAL_U32_SRC: &str = r#"
-// One thread per row. Each channel adds left to right, as on the CPU. 1 and 3
+// One thread per row; each channel adds left to right. 1 and 3
 // channels walk the row pixel by pixel with one accumulator per channel; any
 // other channel count takes one strided sweep of the row per channel (the
 // channel count is a runtime argument). Offsets are size_t: an image may have
@@ -259,13 +214,12 @@ fn integral_u32_kernels(ctx: &Arc<CudaContext>) -> Result<Arc<IntegralU32Kernels
         &["integral_h_u8_u32", "integral_v_u32"],
     )
     .map_err(|e| ImageError::Cuda(format!("failed to compile integral u32 kernels: {e}")))?;
-    let mut compiled = compiled.into_iter();
-    let (Some(horizontal), Some(vertical)) = (compiled.next(), compiled.next()) else {
-        return Err(ImageError::Cuda(
-            "integral u32 kernels missing from the compiled module".into(),
-        ));
-    };
-    // Neither kernel uses shared memory; give the space to L1.
+    // `compile_many` returns one kernel per name or an error.
+    let [horizontal, vertical]: [CudaKernel; 2] = compiled
+        .try_into()
+        .map_err(|_| ImageError::Cuda("integral u32 kernels missing from the module".into()))?;
+    // Neither kernel uses shared memory; give the space to L1. The carveout is
+    // only a hint, so a failure to set it is ignored.
     let _ = horizontal.prefer_l1_cache();
     let _ = vertical.prefer_l1_cache();
     let kernels = Arc::new(IntegralU32Kernels {

@@ -1,12 +1,9 @@
 use crate::parallel::prelude::*;
 use kornia_image::Image;
 
-/// Element type of an integral table and the addition that builds it.
-///
-/// `f32` adds; `u32` wraps modulo 2^32, so a `u8` table stays exact while the
-/// running sum fits in `u32` and box sums read with wrapping arithmetic stay
-/// exact while the box itself sums to less than 2^32.
-trait IntegralAcc: Copy + Default + Send + Sync {
+/// Element type of an integral table and the addition that builds it: `f32`
+/// adds, `u32` wraps modulo 2^32 (see `integral_image_u8` for what stays exact).
+pub(crate) trait IntegralAcc: Copy + Default + Send + Sync {
     /// The table's addition.
     fn acc(self, rhs: Self) -> Self;
 }
@@ -31,8 +28,10 @@ impl IntegralAcc for u32 {
 /// rows top to bottom, adding each row of the table to the next one. For each
 /// channel the additions happen in the same order as in the CUDA kernels
 /// (`cuda.rs`), so both build the same table.
-fn integral_image_two_pass<S, A, const C: usize>(src: &Image<S, C>, dst: &mut Image<A, C>)
-where
+pub(crate) fn integral_image_two_pass<S, A, const C: usize>(
+    src: &Image<S, C>,
+    dst: &mut Image<A, C>,
+) where
     S: Copy + Sync,
     A: IntegralAcc + From<S>,
 {
@@ -67,20 +66,4 @@ where
             *cur = p.acc(*cur);
         }
     }
-}
-
-/// `u8` image to its `u32` integral table (wrapping past 2^32).
-pub(crate) fn integral_image_u8_to_u32<const C: usize>(
-    src: &Image<u8, C>,
-    dst: &mut Image<u32, C>,
-) {
-    integral_image_two_pass(src, dst);
-}
-
-/// `f32` image to its `f32` integral table.
-pub(crate) fn integral_image_f32_to_f32<const C: usize>(
-    src: &Image<f32, C>,
-    dst: &mut Image<f32, C>,
-) {
-    integral_image_two_pass(src, dst);
 }

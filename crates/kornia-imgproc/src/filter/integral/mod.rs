@@ -61,7 +61,7 @@ pub fn integral_image_f32<const C: usize>(
         Ok(())
     });
 
-    kernels::integral_image_f32_to_f32(src, dst);
+    kernels::integral_image_two_pass(src, dst);
     Ok(())
 }
 
@@ -132,7 +132,7 @@ pub fn integral_image_u8<const C: usize>(
         Ok(())
     });
 
-    kernels::integral_image_u8_to_u32(src, dst);
+    kernels::integral_image_two_pass(src, dst);
     Ok(())
 }
 

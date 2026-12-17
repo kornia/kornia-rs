@@ -196,12 +196,24 @@ fn test_integral_image_size_mismatch() {
 #[cfg(feature = "cuda")]
 mod cuda {
     use super::*;
+    use crate::cuda::color::test_utils::default_stream as stream;
     use crate::cuda::filter::{launch_integral_image_cuda, launch_integral_image_u8_cuda};
-    use cudarc::driver::{CudaContext, CudaStream};
+    use cudarc::driver::{CudaStream, DeviceRepr, ValidAsZeroBits};
     use std::sync::Arc;
 
-    fn stream() -> Arc<CudaStream> {
-        CudaContext::new(0).unwrap().default_stream()
+    /// A device image of `size` filled with `val`.
+    fn device_filled<T, const C: usize>(
+        size: ImageSize,
+        val: T,
+        stream: &Arc<CudaStream>,
+    ) -> Image<T, C>
+    where
+        T: DeviceRepr + ValidAsZeroBits + Clone + Default + 'static,
+    {
+        Image::<T, C>::from_size_val(size, val)
+            .unwrap()
+            .to_cuda(stream)
+            .unwrap()
     }
 
     /// The device table of `data` equals the CPU table, through both the
@@ -213,28 +225,20 @@ mod cuda {
         integral_image_u8(&src, &mut cpu).unwrap();
 
         let src_dev = src.to_cuda(&stream).unwrap();
-        // Pre-fill so a skipped write cannot match by accident.
-        let mut dst_dev = Image::<u32, C>::from_size_val(src.size(), 7)
-            .unwrap()
-            .to_cuda(&stream)
-            .unwrap();
-        integral_image_u8(&src_dev, &mut dst_dev).unwrap();
-        stream.synchronize().unwrap();
-        assert!(
-            dst_dev.to_host(&stream).unwrap().as_slice() == cpu.as_slice(),
-            "dispatch C={C} {width}x{height}"
-        );
-
-        let mut dst_dev = Image::<u32, C>::from_size_val(src.size(), 7)
-            .unwrap()
-            .to_cuda(&stream)
-            .unwrap();
-        launch_integral_image_u8_cuda(&src_dev, &mut dst_dev, &stream).unwrap();
-        stream.synchronize().unwrap();
-        assert!(
-            dst_dev.to_host(&stream).unwrap().as_slice() == cpu.as_slice(),
-            "launcher C={C} {width}x{height}"
-        );
+        for launcher in [true, false] {
+            // Pre-fill so a skipped write cannot match by accident.
+            let mut dst_dev = device_filled::<u32, C>(src.size(), 7, &stream);
+            if launcher {
+                launch_integral_image_u8_cuda(&src_dev, &mut dst_dev, &stream).unwrap();
+            } else {
+                integral_image_u8(&src_dev, &mut dst_dev).unwrap();
+            }
+            stream.synchronize().unwrap();
+            assert!(
+                dst_dev.to_host(&stream).unwrap().as_slice() == cpu.as_slice(),
+                "launcher={launcher} C={C} {width}x{height}"
+            );
+        }
     }
 
     #[test]
@@ -274,10 +278,7 @@ mod cuda {
         for (w, h) in [(0, 4), (4, 0)] {
             let src = Image::<u8, 1>::new(size(w, h), vec![]).unwrap();
             let src_dev = src.to_cuda(&stream).unwrap();
-            let mut dst_dev = Image::<u32, 1>::from_size_val(src.size(), 0)
-                .unwrap()
-                .to_cuda(&stream)
-                .unwrap();
+            let mut dst_dev = device_filled::<u32, 1>(src.size(), 0, &stream);
             launch_integral_image_u8_cuda(&src_dev, &mut dst_dev, &stream).unwrap();
             integral_image_u8(&src_dev, &mut dst_dev).unwrap();
         }
@@ -286,10 +287,7 @@ mod cuda {
             .unwrap()
             .to_cuda(&stream)
             .unwrap();
-        let mut dst_dev = Image::<u32, 1>::from_size_val(size(6, 4), 7)
-            .unwrap()
-            .to_cuda(&stream)
-            .unwrap();
+        let mut dst_dev = device_filled::<u32, 1>(size(6, 4), 7, &stream);
         let err = launch_integral_image_u8_cuda(&src_dev, &mut dst_dev, &stream).unwrap_err();
         assert!(
             matches!(err, ImageError::InvalidImageSize(4, 6, 6, 4)),
@@ -320,23 +318,20 @@ mod cuda {
             integral_image_f32(&src, &mut cpu).unwrap();
 
             let src_dev = src.to_cuda(&stream).unwrap();
-            let mut dst_dev = Image::<f32, C>::from_size_val(src.size(), 0.0)
-                .unwrap()
-                .to_cuda(&stream)
-                .unwrap();
-            integral_image_f32(&src_dev, &mut dst_dev).unwrap();
-            stream.synchronize().unwrap();
-            let dispatched = dst_dev.to_host(&stream).unwrap();
-            assert!(dispatched.as_slice() == cpu.as_slice(), "dispatch C={C}");
-
-            let mut dst_dev = Image::<f32, C>::from_size_val(src.size(), 0.0)
-                .unwrap()
-                .to_cuda(&stream)
-                .unwrap();
-            launch_integral_image_cuda(&src_dev, &mut dst_dev, &stream).unwrap();
-            stream.synchronize().unwrap();
-            let launched = dst_dev.to_host(&stream).unwrap();
-            assert!(launched.as_slice() == cpu.as_slice(), "launcher C={C}");
+            for launcher in [true, false] {
+                let mut dst_dev = device_filled::<f32, C>(src.size(), 0.0, &stream);
+                if launcher {
+                    launch_integral_image_cuda(&src_dev, &mut dst_dev, &stream).unwrap();
+                } else {
+                    integral_image_f32(&src_dev, &mut dst_dev).unwrap();
+                }
+                stream.synchronize().unwrap();
+                let got = dst_dev.to_host(&stream).unwrap();
+                assert!(
+                    got.as_slice() == cpu.as_slice(),
+                    "launcher={launcher} C={C}"
+                );
+            }
         }
         check::<1>(333, 77);
         check::<3>(333, 77);
