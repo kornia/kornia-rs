@@ -20,11 +20,13 @@ POINTS = np.array([[0.4, -0.3, 1.5], [0.0, 0.0, 1.0], [-0.6, 0.35, 1.0], [1.0, 0
 # Wide-angle points that only the fisheye model can project.
 FISHEYE_WIDE_POINTS = np.array([[3.0, 1.0, 0.5], [1.0, 0.5, -0.2]])
 
+NO_POINTS = np.empty((0, 3))
+
 # id -> (factory, extra points valid for that model)
 CAMERAS = {
-    "pinhole": (lambda: K.k3d.PinholeCamera(**PINHOLE), None),
+    "pinhole": (lambda: K.k3d.PinholeCamera(**PINHOLE), NO_POINTS),
     "fisheye": (lambda: K.k3d.FisheyeCamera(**FISHEYE), FISHEYE_WIDE_POINTS),
-    "runtime-pinhole": (lambda: K.k3d.Camera.pinhole(**PINHOLE), None),
+    "runtime-pinhole": (lambda: K.k3d.Camera.pinhole(**PINHOLE), NO_POINTS),
     "runtime-fisheye": (lambda: K.k3d.Camera.fisheye(**FISHEYE), FISHEYE_WIDE_POINTS),
 }
 
@@ -43,7 +45,7 @@ def cam(camera_case):
 @pytest.fixture
 def valid_points(camera_case):
     _, extra = camera_case
-    return POINTS if extra is None else np.vstack([POINTS, extra])
+    return np.vstack([POINTS, extra])
 
 
 def _assert_jacobian_matches_finite_differences(cam, point: np.ndarray, atol_scale: float = 1e-5):
@@ -63,7 +65,7 @@ def _assert_jacobian_matches_finite_differences(cam, point: np.ndarray, atol_sca
 # --- project -----------------------------------------------------------------
 
 
-def test_project_shape_dtype_and_center(cam):
+def test_project_shape_and_dtype(cam):
     pixels = cam.project(np.array([[0.0, 0.0, 1.0], [0.2, -0.1, 2.0]]))
 
     assert pixels.shape == (2, 2)
@@ -162,8 +164,7 @@ def test_project_with_jacobian_shape_dtype_and_invalid_rows(cam):
 
 def test_project_with_jacobian_matches_finite_differences(camera_case):
     cam, extra = camera_case
-    points = POINTS[:3] if extra is None else np.vstack([POINTS[:3], extra])
-    for point in points:
+    for point in np.vstack([POINTS[:3], extra]):
         _assert_jacobian_matches_finite_differences(cam, point)
 
 
@@ -289,23 +290,14 @@ def test_camera_constructors_reject_invalid_calibration_parameters():
 
 
 @pytest.mark.parametrize(
-    "concrete, runtime, pixels",
+    "kind, pixels",
     [
-        (
-            lambda: K.k3d.PinholeCamera(**PINHOLE),
-            lambda: K.k3d.Camera.pinhole(**PINHOLE),
-            np.array([[0.0, 0.0], [751.0, 479.0]]),
-        ),
-        (
-            lambda: K.k3d.FisheyeCamera(**FISHEYE),
-            lambda: K.k3d.Camera.fisheye(**FISHEYE),
-            np.array([[732.95, 720.54], [732.95 + 10.0 * 461.64, 720.54]]),
-        ),
+        ("pinhole", np.array([[0.0, 0.0], [751.0, 479.0]])),
+        ("fisheye", np.array([[732.95, 720.54], [732.95 + 10.0 * 461.64, 720.54]])),
     ],
-    ids=["pinhole", "fisheye"],
 )
-def test_runtime_camera_dispatch_matches_concrete_camera(concrete, runtime, pixels):
-    concrete, runtime = concrete(), runtime()
+def test_runtime_camera_dispatch_matches_concrete_camera(kind, pixels):
+    concrete, runtime = CAMERAS[kind][0](), CAMERAS[f"runtime-{kind}"][0]()
     points = np.array([[0.4, -0.3, 1.5], [1.0, 0.5, -0.2]])
 
     np.testing.assert_allclose(runtime.project(points), concrete.project(points), equal_nan=True)

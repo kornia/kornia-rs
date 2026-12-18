@@ -101,6 +101,16 @@ fn unproject_point<C: CameraModel>(camera: &C, pixel: [f64; 2]) -> [f64; 3] {
     }
 }
 
+fn undistort_point(camera: &PinholeCamera, pixel: [f64; 2]) -> [f64; 2] {
+    if !all_finite(&pixel) {
+        return [f64::NAN; 2];
+    }
+    match camera.undistort(pixel[0], pixel[1]) {
+        Some(point) => [point.x, point.y],
+        None => [f64::NAN; 2],
+    }
+}
+
 fn unproject_rows<'py, C: CameraModel + Sync>(
     camera: &C,
     py: Python<'py>,
@@ -319,15 +329,11 @@ impl PyPinholeCamera {
         let pixels = read_rows::<2>(&pixels, "pixels")?;
         let out = py.detach(move || {
             let mut out = Vec::with_capacity(pixels.len() * 2);
-            for [col, row] in pixels {
-                let undistorted = all_finite(&[col, row])
-                    .then(|| self.inner.undistort(col, row))
-                    .flatten();
-                match undistorted {
-                    Some(point) => out.extend_from_slice(&[point.x, point.y]),
-                    None => out.extend_from_slice(&[f64::NAN; 2]),
-                }
-            }
+            out.extend(
+                pixels
+                    .iter()
+                    .flat_map(|pixel| undistort_point(&self.inner, *pixel)),
+            );
             out
         });
         rows_to_numpy(py, out, 2)
