@@ -5,6 +5,7 @@ use kornia::imgproc::resize::resize_fast_rgb;
 use kornia::io::stream::error::VideoReaderError;
 use kornia::io::stream::video::{ImageFormat, SeekFlags, VideoReader};
 use kornia::io::stream::Grab;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -13,8 +14,8 @@ const RESTART_SPEED_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct MyApp {
     file_path: String,
-    slider_pos: u64,
-    seeking: bool,
+    /// Hold only an active drag target. Otherwise the clock drives the slider.
+    seek_target: Option<u64>,
     playback_speed: u32,
     restart_speed_deadline: Option<Instant>,
     /// Set when `try_grab_rgb8` reports `Grab::Eos`, i.e. after every buffered frame was drawn.
@@ -78,8 +79,7 @@ impl Default for MyApp {
     fn default() -> Self {
         Self {
             file_path: String::new(),
-            slider_pos: 0,
-            seeking: false,
+            seek_target: None,
             playback_speed: 1,
             restart_speed_deadline: None,
             finished: false,
@@ -105,6 +105,18 @@ impl eframe::App for MyApp {
     }
 }
 
+/// Both Load and Retry need clock pacing rather than offline decoding.
+fn open_for_playback(path: &str) -> Result<VideoReader, String> {
+    let mut reader = VideoReader::new(path, ImageFormat::Rgb8).map_err(|e| e.to_string())?;
+    reader.set_realtime(true);
+    reader.start().map_err(|err| {
+        reader
+            .stream_error()
+            .map_or_else(|| err.to_string(), |cause| cause.to_string())
+    })?;
+    Ok(reader)
+}
+
 /// Draws the file path field and the load button.
 fn render_navbar(app: &mut MyApp, ui: &mut eframe::egui::Ui) {
     ui.horizontal(|ui| {
@@ -113,7 +125,7 @@ fn render_navbar(app: &mut MyApp, ui: &mut eframe::egui::Ui) {
             if ui.button("clear").clicked() {
                 app.app_state = AppState::Stopped;
                 app.playback_speed = 1;
-                app.seeking = false;
+                app.seek_target = None;
             }
         });
 
@@ -121,15 +133,15 @@ fn render_navbar(app: &mut MyApp, ui: &mut eframe::egui::Ui) {
         ui.add_enabled_ui(app.app_state == AppState::Stopped, |ui| {
             if ui.button("load").clicked() {
                 log::info!("Loading the video, Path: {}", app.file_path);
-                let file_path = PathBuf::from(&app.file_path);
-                let mut video_reader = VideoReader::new(&file_path, ImageFormat::Rgb8).unwrap();
-                video_reader.set_realtime(true);
-                video_reader.start().unwrap();
-                app.restart_speed_deadline = None;
-                app.finished = false;
-                app.error = None;
-
-                app.app_state = AppState::Playing(video_reader, None);
+                match open_for_playback(&app.file_path) {
+                    Ok(reader) => {
+                        app.restart_speed_deadline = None;
+                        app.finished = false;
+                        app.error = None;
+                        app.app_state = AppState::Playing(reader, None);
+                    }
+                    Err(error) => log::error!("Failed to open video: {error}"),
+                }
             }
 
             ui.add_sized(
@@ -143,22 +155,12 @@ fn render_navbar(app: &mut MyApp, ui: &mut eframe::egui::Ui) {
 // This function only runs if `VideoReader` is present
 /// Draws the playback controls and switches to `Finished`/`Failed` when playback ends.
 fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
-    let mut is_finished = false;
-
-    if let AppState::Playing(video_reader, ..) = &app.app_state {
-        // Keep the drag target until release so the advancing playback position cannot overwrite it.
-        if let Some(current_pos) = video_reader.get_pos().filter(|_| !app.seeking) {
-            app.slider_pos = current_pos.as_secs();
-        }
-
-        // The reader reports end-of-stream explicitly; the position never reaches the duration
-        // (the last frame's PTS is always before it). Wait until every buffered frame was drawn.
-        is_finished = app.finished;
-    }
-
-    // After release, a successful seek clears EOS; otherwise a pending EOS finishes on the next update.
-    if is_finished && (!app.seeking || app.error.is_some()) {
-        app.seeking = false;
+    // Keep the reader alive until a pending drag can flush the old segment.
+    if app.finished
+        && matches!(app.app_state, AppState::Playing(..))
+        && (app.seek_target.is_none() || app.error.is_some())
+    {
+        app.seek_target = None;
         let app_state = match std::mem::take(&mut app.app_state) {
             AppState::Playing(video_player, texture_store) => match app.error.take() {
                 Some(error) => AppState::Failed(video_player, error, texture_store),
@@ -210,23 +212,7 @@ fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
                         AppState::Failed(video_reader, error, texture_store) => {
                             // The failed pipeline may not recover, so retry reopens the file.
                             // A failure to reopen keeps the failed state (and last frame) visible.
-                            let file_path = PathBuf::from(&app.file_path);
-                            let reopened = match VideoReader::new(&file_path, ImageFormat::Rgb8) {
-                                Ok(mut reader) => {
-                                    reader.set_realtime(true);
-                                    match reader.start() {
-                                        Ok(()) => Ok(reader),
-                                        // `start` can fail with a bare state-change error; the file's
-                                        // own reason is already on the reader's bus.
-                                        Err(start_error) => Err(reader
-                                            .stream_error()
-                                            .map(|error| error.to_string())
-                                            .unwrap_or_else(|| start_error.to_string())),
-                                    }
-                                }
-                                Err(error) => Err(error.to_string()),
-                            };
-                            match reopened {
+                            match open_for_playback(&app.file_path) {
                                 Ok(video_reader) => {
                                     log::warn!("Retrying after playback error: {error}");
                                     // The slider may still show the old speed; apply it to the new
@@ -241,7 +227,7 @@ fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
                                     app.finished = false;
                                     app.error = None;
                                     app.restart_speed_deadline = None;
-                                    app.slider_pos = 0;
+                                    app.seek_target = None;
                                     // Keep the last frame visible until the new pipeline delivers
                                     // the first one; a later failure keeps it too.
                                     app.app_state = AppState::Playing(video_reader, texture_store);
@@ -260,31 +246,31 @@ fn render_play_controls(app: &mut MyApp, ctx: &eframe::egui::Context) {
                 }
                 ui.end_row();
 
-                // Slider
-                // SAFTEY: This function only runs when video_reader is present
-                let is_playing = matches!(app.app_state, AppState::Playing(..));
-                let video_reader = unsafe { app.app_state.inner().unwrap_unchecked() };
+                let playing = matches!(app.app_state, AppState::Playing(..));
+                let Some(video_reader) = app.app_state.inner() else {
+                    return;
+                };
                 ui.label("Seek");
-
+                let target = app.seek_target.take();
                 if let Some(duration) = video_reader.get_duration() {
-                    ui.add_enabled_ui(is_playing, |ui| {
+                    let mut seconds = target
+                        .unwrap_or_else(|| video_reader.get_pos().unwrap_or_default().as_secs());
+                    ui.add_enabled_ui(playing, |ui| {
                         let response = ui.add_sized(
                             egui::Vec2::new(ui.available_width(), SLIDER_HEIGHT),
-                            egui::Slider::new(&mut app.slider_pos, 0..=duration.as_secs()),
+                            egui::Slider::new(&mut seconds, 0..=duration.as_secs()),
                         );
-                        app.seeking = is_playing && response.dragged();
-                        if response.drag_stopped() || (response.changed() && !app.seeking) {
-                            let seek_time = std::time::Duration::from_secs(app.slider_pos);
-                            match video_reader
-                                .seek(SeekFlags::ACCURATE | SeekFlags::FLUSH, seek_time)
-                            {
+                        if playing && response.dragged() {
+                            app.seek_target = Some(seconds);
+                        } else if playing && (response.drag_stopped() || response.changed()) {
+                            let flags = SeekFlags::FLUSH | SeekFlags::ACCURATE;
+                            match video_reader.seek(flags, Duration::from_secs(seconds)) {
                                 Ok(()) => app.finished = false,
-                                Err(error) => log::error!("Failed to seek: {error}"),
+                                Err(err) => log::error!("Failed to seek: {err}"),
                             }
                         }
                     });
                 }
-
                 ui.end_row();
 
                 ui.label("Playback Speed");

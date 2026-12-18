@@ -1,5 +1,7 @@
+#[cfg(test)]
+use super::capture::DEFAULT_MAX_BUFFERS;
 use super::{
-    capture::{Grab, StreamerState, DEFAULT_MAX_BUFFERS},
+    capture::{Grab, StreamerState},
     error::VideoReaderError,
     set_location_property, StreamCapture, StreamCaptureError,
 };
@@ -448,7 +450,7 @@ impl VideoReader {
             decodebin ! \
             videoconvert ! \
             video/x-raw,format={video_format} ! \
-            appsink name=sink sync=false max-buffers={DEFAULT_MAX_BUFFERS} drop=false"
+            appsink name=sink sync=false drop=false"
         );
 
         let capture = StreamCapture::new(&pipeline)?;
@@ -466,10 +468,7 @@ impl VideoReader {
     /// Pauses the video reader pipeline
     #[inline]
     pub fn pause(&mut self) -> Result<(), VideoReaderError> {
-        self.0
-            .pipeline
-            .set_state(gstreamer::State::Paused)
-            .map_err(StreamCaptureError::from)?;
+        self.0.pause()?;
         Ok(())
     }
 
@@ -527,7 +526,7 @@ impl VideoReader {
     /// # }
     /// ```
     pub fn set_realtime(&mut self, realtime: bool) {
-        self.0.set_sync(realtime);
+        self.0.set_realtime(realtime);
     }
 
     /// Sets the maximum number of decoded frames queued by the file reader.
@@ -545,9 +544,11 @@ impl VideoReader {
     ///
     /// # Errors
     ///
-    /// Returns [StreamCaptureError::InvalidConfig] wrapped in
-    /// [VideoReaderError::StreamCaptureError] if the capacity is zero or the
-    /// pipeline is running, paused, or transitioning.
+    /// Returns [VideoReaderError::StreamCaptureError] wrapping
+    /// [StreamCaptureError::InvalidConfig] for zero capacity or an active or
+    /// transitioning pipeline, [StreamCaptureError::GStreamerError] while a
+    /// timed-out shutdown is still in progress, or [StreamCaptureError::MutexPoisonError]
+    /// if the lifecycle lock is poisoned.
     ///
     /// # Example
     ///
@@ -790,7 +791,7 @@ impl VideoReader {
     ///
     /// Returns [`StreamCaptureError::InvalidConfig`] wrapped in
     /// [`VideoReaderError::StreamCaptureError`] if `seek_flags` lacks `FLUSH`, or an error
-    /// if the pipeline rejects the seek or the status lock is poisoned.
+    /// if shutdown is pending, the pipeline rejects the seek, or a lock is poisoned.
     ///
     /// # Example
     ///

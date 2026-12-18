@@ -111,7 +111,7 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
         .start()
         .map_err(|_| VideoError::VideoReaderStart)?;
 
-    let mut fps = None;
+    let mut fallback_fps = None;
     let duration = video_reader.get_duration().map(|d| d.as_secs() as u32);
 
     let mut all_frames = Vec::new();
@@ -147,10 +147,6 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
             }) => {
                 use kornia_image::Image;
 
-                if fps.is_none() {
-                    fps = video_reader.get_fps().filter(|fps| *fps > 0.0);
-                }
-
                 // Convert kornia_image::allocator::host_alloc() image to target allocator
                 let size = gst_image.size();
                 let gst_data = gst_image.as_slice();
@@ -158,10 +154,19 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
                 let img = Image::<u8, 3>::from_size_slice(size, gst_data)
                     .map_err(VideoError::KorniaImage)?;
 
-                let current_pos = pts.map_or_else(
-                    || (frame_idx as f64 * 1_000_000_000.0 / fps.unwrap_or(30.0)) as u64,
-                    |pts| pts.as_nanos() as u64,
-                );
+                // Pipeline position can be several queued frames ahead of this sample.
+                let current_pos = match pts {
+                    Some(timestamp) => timestamp.as_nanos() as u64,
+                    None => {
+                        let rate = *fallback_fps.get_or_insert_with(|| {
+                            video_reader
+                                .get_fps()
+                                .filter(|rate| *rate > 0.0)
+                                .unwrap_or(30.0)
+                        });
+                        (frame_idx as f64 * 1_000_000_000.0 / rate) as u64
+                    }
+                };
 
                 if collect_all {
                     all_frames.push(img);
@@ -322,11 +327,11 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
         .map_err(|_| VideoError::VideoReaderClose)?;
 
     log::debug!(
-            "Video loaded with kornia-io: sampled frames = {}, total frames processed = {}, duration = {:?} seconds, fps = {:?}",
+            "Video loaded with kornia-io: sampled frames = {}, total frames processed = {}, duration = {:?} seconds, fallback fps = {:?}",
             frames.len(),
             if collect_all { all_frames.len() } else { frame_idx },
             duration,
-            fps
+            fallback_fps
         );
 
     // Log summary of all sampled frames

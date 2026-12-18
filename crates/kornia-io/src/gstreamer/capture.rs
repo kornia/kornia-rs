@@ -5,7 +5,7 @@ use kornia_image::Image;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Condvar, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
 };
@@ -39,6 +39,7 @@ impl std::fmt::Display for GrabFormat {
 struct StreamStatus {
     eos: EosStatus,
     previous_eos: Option<EosStatus>,
+    shutdown_interrupted: bool,
     error: Option<gstreamer::glib::Error>,
 }
 
@@ -57,10 +58,64 @@ impl EosStatus {
     }
 }
 
-/// Image and metadata extracted from one sample before terminal-state classification.
-struct CapturedFrame<const C: usize> {
-    image: Image<u8, C>,
-    pts: Option<Duration>,
+/// The bus handler publishes a terminal state once. A close waiter and a reader
+/// can observe it independently, without competing to pop the same bus message.
+#[derive(Default)]
+struct Terminal {
+    state: Mutex<StreamStatus>,
+    changed: Condvar,
+}
+
+impl Terminal {
+    fn lock(&self) -> Result<MutexGuard<'_, StreamStatus>, StreamCaptureError> {
+        self.state
+            .lock()
+            .map_err(|_| StreamCaptureError::MutexPoisonError)
+    }
+
+    fn record(&self, msg: &gstreamer::Message) {
+        use gstreamer::MessageView;
+        match msg.view() {
+            MessageView::Eos(_) => {
+                let Ok(mut state) = self.lock() else { return };
+                let seq = msg.seqnum();
+                state.eos.record(seq);
+                // A rejected seek must restore even an EOS posted during send_event.
+                if state.eos.seqnum != Some(seq)
+                    && let Some(old) = &mut state.previous_eos
+                {
+                    old.record(seq);
+                }
+            }
+            MessageView::Error(err) => {
+                let error = detailed_error(msg, err);
+                log::error!("{error}");
+                if let Ok(mut state) = self.lock() {
+                    state.error.get_or_insert(error);
+                }
+            }
+            _ => return,
+        }
+        self.changed.notify_all();
+    }
+
+    fn wait_for_eos(&self) -> Result<(), StreamCaptureError> {
+        // The close caller owns the single timeout. The worker must not start
+        // a NULL transition while a stalled sink still needs a downstream flush.
+        let state = self
+            .changed
+            .wait_while(self.lock()?, |s| {
+                !s.shutdown_interrupted && !s.eos.received && s.error.is_none()
+            })
+            .map_err(|_| StreamCaptureError::MutexPoisonError)?;
+        if let Some(error) = &state.error {
+            return Err(error.clone().into());
+        }
+        if !state.eos.received {
+            return Err(StreamCapture::eos_timeout());
+        }
+        Ok(())
+    }
 }
 
 /// The outcome of [`StreamCapture::try_grab_rgb8`] and [`StreamCapture::try_grab_gray8`].
@@ -118,15 +173,11 @@ const CLOSE_FLUSH_GRACE: Duration = Duration::from_millis(250);
 /// Represents a stream capture pipeline using GStreamer.
 pub struct StreamCapture {
     pub(crate) pipeline: gstreamer::Pipeline,
-    /// The pipeline's bus. Auto-flush is off, so messages posted while the pipeline goes to null
-    /// can still be read.
-    bus: gstreamer::Bus,
     appsink: gstreamer_app::AppSink,
-    /// End-of-stream and errors seen on the bus, updated by its sync handler.
-    status: Arc<Mutex<StreamStatus>>,
+    terminal: Arc<Terminal>,
     /// Serialize start, close and seeks without blocking the bus handler on the status lock.
     lifecycle_lock: Mutex<()>,
-    /// An EOS worker owns the transition to NULL after close gives up waiting.
+    /// Only the worker that dispatched EOS may stop that run.
     shutdown_pending: Arc<AtomicBool>,
 }
 
@@ -165,48 +216,29 @@ impl StreamCapture {
             .dynamic_cast::<gstreamer_app::AppSink>()
             .map_err(StreamCaptureError::DowncastPipelineError)?;
 
+        // A custom pipeline may opt into dropping frames, but never an unlimited backlog.
         if appsink.max_buffers() == 0 {
             appsink.set_max_buffers(DEFAULT_MAX_BUFFERS);
         }
-        // EOS must be observable without a consumer draining the remaining samples.
+        // The consumer drains the tail after EOS. The sink must not wait for it.
         appsink.set_wait_on_eos(false);
-        let status = Arc::new(Mutex::new(StreamStatus::default()));
 
-        let bus = pipeline.bus().ok_or(StreamCaptureError::BusError)?;
-        // By default the bus is flushed when the pipeline goes to null, which drops an error
-        // posted in that same transition. `Pass` keeps the message queued for `drain_bus`.
+        let terminal = Arc::new(Terminal::default());
+        let observer = Arc::clone(&terminal);
         pipeline.set_auto_flush_bus(false);
-        bus.set_sync_handler({
-            let status = status.clone();
-            move |_bus, msg| {
-                if let Ok(mut status) = status.lock() {
-                    match msg.view() {
-                        gstreamer::MessageView::Eos(_) => {
-                            status.eos.record(msg.seqnum());
-                            // Preserve old-segment EOS received during a rejected seek.
-                            if status.eos.seqnum != Some(msg.seqnum())
-                                && let Some(previous) = &mut status.previous_eos
-                            {
-                                previous.record(msg.seqnum());
-                            }
-                        }
-                        gstreamer::MessageView::Error(err) => {
-                            let error = detailed_error(msg, err);
-                            log::error!("{error}");
-                            status.error.get_or_insert(error);
-                        }
-                        _ => {}
-                    }
-                }
-                gstreamer::BusSyncReply::Pass
-            }
-        });
+        pipeline
+            .bus()
+            .ok_or(StreamCaptureError::BusError)?
+            .set_sync_handler(move |_, msg| {
+                observer.record(msg);
+                // No asynchronous bus consumer. Don't accumulate messages between grabs.
+                gstreamer::BusSyncReply::Drop
+            });
 
         Ok(Self {
             pipeline,
-            bus,
             appsink,
-            status,
+            terminal,
             lifecycle_lock: Mutex::new(()),
             shutdown_pending: Arc::new(AtomicBool::new(false)),
         })
@@ -228,45 +260,36 @@ impl StreamCapture {
     /// This method does not return errors.
     pub fn get_fps(&self) -> Option<f64> {
         let caps = self.appsink.static_pad("sink")?.current_caps()?;
-        let fps = caps
-            .structure(0)
-            .and_then(|s| s.get::<gstreamer::Fraction>("framerate").ok())
-            .unwrap_or_else(|| gstreamer::Fraction::new(0, 1));
-        Some(fps.numer() as f64 / fps.denom() as f64)
+        let rate = caps.structure(0)?.get::<gstreamer::Fraction>("framerate");
+        Some(rate.map_or(0.0, |fps| f64::from(fps.numer()) / f64::from(fps.denom())))
     }
 
-    /// Sets whether the appsink synchronizes sample delivery with the pipeline clock.
-    ///
-    /// # Arguments
-    ///
-    /// * `sync` - Whether to synchronize with the pipeline clock.
-    ///
-    /// # Returns
-    ///
-    /// No value is returned.
-    ///
-    /// # Errors
-    ///
-    /// This method does not return errors.
-    pub(crate) fn set_sync(&self, sync: bool) {
-        self.appsink.set_property("sync", sync);
+    pub(super) fn set_realtime(&mut self, enabled: bool) {
+        self.appsink.set_sync(enabled);
     }
 
-    /// Sets the bounded appsink capacity while the pipeline is stopped.
-    pub(crate) fn set_max_buffers(&mut self, max_buffers: u32) -> Result<(), StreamCaptureError> {
-        if max_buffers == 0 {
+    pub(super) fn set_max_buffers(&mut self, capacity: u32) -> Result<(), StreamCaptureError> {
+        if capacity == 0 {
             return Err(StreamCaptureError::InvalidConfig(
                 "max_buffers must be greater than zero".into(),
             ));
         }
-        let (_, current, pending) = self.pipeline.state(gstreamer::ClockTime::ZERO);
-        if current != gstreamer::State::Null || pending != gstreamer::State::VoidPending {
+        let _guard = self.lifecycle()?;
+        if !self.stopped() {
             return Err(StreamCaptureError::InvalidConfig(
                 "max_buffers must be configured while the pipeline is stopped".into(),
             ));
         }
-        self.appsink.set_max_buffers(max_buffers);
+        self.appsink.set_max_buffers(capacity);
         Ok(())
+    }
+
+    fn stopped(&self) -> bool {
+        use gstreamer::State;
+        matches!(
+            self.pipeline.state(gstreamer::ClockTime::ZERO),
+            (_, State::Null, State::VoidPending)
+        )
     }
 
     /// Gets the current state of the stream pipeline
@@ -290,8 +313,7 @@ impl StreamCapture {
     /// `true` once the pipeline has posted end-of-stream; frames decoded before it may still
     /// remain buffered for the `try_grab_*` methods.
     pub fn is_eos(&self) -> bool {
-        self.drain_bus();
-        self.status.lock().is_ok_and(|status| status.eos.received)
+        self.terminal.lock().is_ok_and(|s| s.eos.received)
     }
 
     /// Returns the first error the pipeline posted on its bus, if any.
@@ -308,11 +330,7 @@ impl StreamCapture {
     /// The GStreamer error, with the failing element and its debug details, or `None` if the
     /// pipeline has not failed.
     pub fn stream_error(&self) -> Option<gstreamer::glib::Error> {
-        self.drain_bus();
-        self.status
-            .lock()
-            .ok()
-            .and_then(|status| status.error.clone())
+        self.terminal.lock().ok()?.error.clone()
     }
 
     /// Starts or resumes capture, serialized with closing and seeking.
@@ -329,26 +347,21 @@ impl StreamCapture {
     ///
     /// Returns an error if shutdown is pending, a lock is poisoned, or the state change fails.
     pub fn start(&self) -> Result<(), StreamCaptureError> {
-        let _lifecycle = self
-            .lifecycle_lock
-            .lock()
-            .map_err(|_| StreamCaptureError::MutexPoisonError)?;
-        self.ensure_shutdown_complete()?;
-        self.drain_bus();
-        // Starting a stopped pipeline begins a fresh run, so its previous terminal state is
-        // discarded. Resuming a PLAYING/PAUSED one keeps it: a pipeline that already reached
-        // end-of-stream stays there until it is seeked, and forgetting that would report
-        // `Pending` forever instead of `Eos`.
+        let _guard = self.lifecycle()?;
+        // A resume keeps the queued tail and any EOS posted before the pause.
         if matches!(
             self.pipeline.current_state(),
             gstreamer::State::Null | gstreamer::State::Ready
         ) {
-            *self
-                .status
-                .lock()
-                .map_err(|_| StreamCaptureError::MutexPoisonError)? = StreamStatus::default();
+            *self.terminal.lock()? = StreamStatus::default();
         }
         self.pipeline.set_state(gstreamer::State::Playing)?;
+        Ok(())
+    }
+
+    pub(super) fn pause(&self) -> Result<(), StreamCaptureError> {
+        let _guard = self.lifecycle()?;
+        self.pipeline.set_state(gstreamer::State::Paused)?;
         Ok(())
     }
 
@@ -376,9 +389,7 @@ impl StreamCapture {
     /// [`StreamCaptureError::BufferSizeMismatch`] if the buffer is too small for the frame,
     /// [`StreamCaptureError::GetBufferError`] if the sample has no buffer or cannot be mapped.
     pub fn grab_rgb8(&mut self) -> Result<Option<Image<u8, 3>>, StreamCaptureError> {
-        Ok(self
-            .grab_image::<3>(GrabFormat::Rgb8)?
-            .map(|frame| frame.image))
+        self.pull_image(GrabFormat::Rgb8)
     }
 
     /// Grabs the oldest captured frame as a grayscale image.
@@ -420,44 +431,44 @@ impl StreamCapture {
     /// # }
     /// ```
     pub fn grab_gray8(&mut self) -> Result<Option<Image<u8, 1>>, StreamCaptureError> {
-        Ok(self
-            .grab_image::<1>(GrabFormat::Gray8)?
-            .map(|frame| frame.image))
+        self.pull_image(GrabFormat::Gray8)
     }
 
-    /// Pulls a queued sample without waiting and maps the image and its own PTS.
-    fn grab_image<const C: usize>(
-        &mut self,
-        grab_format: GrabFormat,
-    ) -> Result<Option<CapturedFrame<C>>, StreamCaptureError> {
-        self.drain_bus();
-        let Some(sample) = self.appsink.try_pull_sample(gstreamer::ClockTime::ZERO) else {
-            return Ok(None);
-        };
-        let caps = sample.caps().ok_or_else(|| {
-            StreamCaptureError::GetCapsError("Failed to get the caps".to_string())
-        })?;
+    fn pull_sample(&self) -> Option<gstreamer::Sample> {
+        self.appsink.try_pull_sample(gstreamer::ClockTime::ZERO)
+    }
+
+    // The image-only API deliberately ignores terminal errors, but still reports
+    // malformed samples. It does not need to read or convert a timestamp.
+    fn pull_image<const C: usize>(
+        &self,
+        format: GrabFormat,
+    ) -> Result<Option<Image<u8, C>>, StreamCaptureError> {
+        self.pull_sample()
+            .map(|sample| Self::decode(&sample, format))
+            .transpose()
+    }
+
+    fn decode<const C: usize>(
+        sample: &gstreamer::SampleRef,
+        format: GrabFormat,
+    ) -> Result<Image<u8, C>, StreamCaptureError> {
+        let caps = sample
+            .caps()
+            .ok_or_else(|| StreamCaptureError::GetCapsError("sample has no caps".into()))?;
         let info = gstreamer_video::VideoInfo::from_caps(caps)
             .map_err(|e| StreamCaptureError::GetCapsError(e.to_string()))?;
-        let expected_format: gstreamer_video::VideoFormat = grab_format.into();
-        if info.format() != expected_format {
+        let expected = gstreamer_video::VideoFormat::from(format);
+        if info.format() != expected {
             return Err(StreamCaptureError::InvalidImageFormat(format!(
-                "{grab_format} needs {expected_format} frames, but the pipeline produces {} frames",
+                "{format} needs {expected} frames, but the pipeline produces {} frames",
                 info.format()
             )));
         }
-
-        // Zero-copy when the rows are tightly packed; otherwise the padded rows are copied
-        // into a packed image. See `image_from_gst_buffer`.
         let buffer = sample
             .buffer_owned()
             .ok_or(StreamCaptureError::GetBufferError)?;
-        let pts = buffer
-            .pts()
-            .map(|time| Duration::from_nanos(time.nseconds()));
-        let image = image_from_gst_buffer(buffer, &info)?;
-
-        Ok(Some(CapturedFrame { image, pts }))
+        image_from_gst_buffer(buffer, &info)
     }
 
     /// Tries to grab the oldest captured frame as an RGB image, distinguishing a frame from
@@ -531,37 +542,28 @@ impl StreamCapture {
         self.try_grab_image::<1>(GrabFormat::Gray8)
     }
 
-    /// Grabs a frame or classifies the stream as pending, ended or failed. When a terminal state
-    /// is observed, the queue is re-checked once so a frame that arrived in between is returned.
     fn try_grab_image<const C: usize>(
-        &mut self,
-        grab_format: GrabFormat,
+        &self,
+        format: GrabFormat,
     ) -> Result<Grab<C>, StreamCaptureError> {
-        if let Some(CapturedFrame { image, pts }) = self.grab_image::<C>(grab_format)? {
-            return Ok(Grab::Frame { image, pts });
-        }
-
-        let (error, eos) = {
-            let status = self
-                .status
-                .lock()
-                .map_err(|_| StreamCaptureError::MutexPoisonError)?;
-            (status.error.clone(), status.eos.received)
+        // Snapshot terminal state before the pull. A frame published before EOS
+        // is already visible, and an EOS racing this poll is observed next time.
+        let (error, ended) = {
+            let state = self.terminal.lock()?;
+            (state.error.clone(), state.eos.received)
         };
-        // The final frame can land between the empty check above and the terminal state below:
-        // take one more look before reporting the end.
-        if (error.is_some() || eos)
-            && let Some(CapturedFrame { image, pts }) = self.grab_image::<C>(grab_format)?
-        {
+        if let Some(sample) = self.pull_sample() {
+            let image = Self::decode(&sample, format)?;
+            let pts = sample
+                .buffer()
+                .and_then(|buffer| buffer.pts())
+                .map(Duration::from);
             return Ok(Grab::Frame { image, pts });
         }
         if let Some(error) = error {
             return Err(StreamCaptureError::StreamError(error));
         }
-        if eos {
-            return Ok(Grab::Eos);
-        }
-        Ok(Grab::Pending)
+        Ok(if ended { Grab::Eos } else { Grab::Pending })
     }
 
     /// Closes capture and lets any recording branches finish writing.
@@ -609,148 +611,132 @@ impl StreamCapture {
         &self,
         send_eos: impl FnOnce(&gstreamer::Pipeline) -> bool + Send + 'static,
     ) -> Result<(), StreamCaptureError> {
-        let _lifecycle = self
-            .lifecycle_lock
-            .lock()
-            .map_err(|_| StreamCaptureError::MutexPoisonError)?;
-        self.ensure_shutdown_complete()?;
-        let (_, current, pending) = self.pipeline.state(gstreamer::ClockTime::ZERO);
-        if current == gstreamer::State::Null && pending == gstreamer::State::VoidPending {
+        let _guard = self.lifecycle()?;
+        if self.stopped() {
+            return Ok(());
+        }
+        // A completed or failed stream has nothing left to finalize.
+        let (ended, had_error) = {
+            let state = self.terminal.lock()?;
+            (state.eos.received, state.error.is_some())
+        };
+        if ended || had_error {
+            let stopped = self.pipeline.set_state(gstreamer::State::Null);
+            if !had_error && let Some(error) = self.stream_error() {
+                return Err(error.into());
+            }
+            stopped?;
             return Ok(());
         }
 
-        let drop = self.appsink.is_drop();
-        let sync = self.appsink.property::<bool>("sync");
-        let had_error = self.stream_error().is_some();
-        let finished = if !had_error && !self.is_eos() {
-            self.appsink.set_drop(true);
-            self.appsink.set_sync(false);
-            // Wake any producer already waiting for room in the queue.
-            let _ = self.appsink.try_pull_sample(gstreamer::ClockTime::ZERO);
-            self.finish_stream(current, pending, send_eos)
-        } else {
-            Ok(())
-        };
-
-        if self.shutdown_pending.load(Ordering::Acquire) {
-            self.appsink.set_drop(drop);
-            self.appsink.set_sync(sync);
-            return finished;
-        }
-
-        let stopped = self.pipeline.set_state(gstreamer::State::Null);
-        self.appsink.set_drop(drop);
-        self.appsink.set_sync(sync);
-        let stop_error = self.stream_error();
-        finished?;
-        if let Some(error) = stop_error.filter(|_| !had_error) {
-            return Err(error.into());
-        }
-        stopped?;
-        Ok(())
+        let policy = (self.appsink.is_drop(), self.appsink.is_sync());
+        self.appsink.set_sync(false);
+        self.appsink.set_drop(true);
+        // Changing drop does not by itself wake a producer blocked on a full queue.
+        drop(self.pull_sample());
+        let result = self.finalize(send_eos);
+        self.appsink.set_drop(policy.0);
+        self.appsink.set_sync(policy.1);
+        result
     }
 
-    fn finish_stream(
+    fn finalize(
         &self,
-        current: gstreamer::State,
-        pending: gstreamer::State,
         send_eos: impl FnOnce(&gstreamer::Pipeline) -> bool + Send + 'static,
     ) -> Result<(), StreamCaptureError> {
         let deadline = Instant::now() + CLOSE_EOS_TIMEOUT;
-        // Pipeline EOS is only posted in Playing, including if close follows pause.
-        if pending != gstreamer::State::Playing
-            && (current != gstreamer::State::Playing || pending == gstreamer::State::Paused)
-        {
-            self.pipeline.set_state(gstreamer::State::Playing)?;
-        }
-
-        let sink_pads: Vec<_> = self
+        // Collect the actual sinks before dispatch can take the state lock.
+        // A nested bin need not expose a pad of its own.
+        let pads: Vec<_> = self
             .pipeline
             .iterate_recurse()
             .into_iter()
             .flatten()
-            // A sink bin may have no exposed pad. Flush the actual leaf sinks.
-            .filter(|element| {
-                !element.is::<gstreamer::Bin>()
-                    && element
-                        .element_flags()
-                        .contains(gstreamer::ElementFlags::SINK)
+            .filter(|e| {
+                !e.is::<gstreamer::Bin>()
+                    && e.element_flags().contains(gstreamer::ElementFlags::SINK)
             })
-            .flat_map(|sink| sink.sink_pads())
+            .flat_map(|e| e.sink_pads())
             .collect();
-        let flush_sinks = || {
-            for pad in &sink_pads {
-                let _ = pad.send_event(gstreamer::event::FlushStart::new());
-            }
-        };
-        if current != gstreamer::State::Playing || pending != gstreamer::State::VoidPending {
-            // Sending EOS during startup can interrupt the first buffer before every sink
-            // has prerolled. Reserve time to still send EOS if a source needs it to preroll.
-            let wait =
-                CLOSE_PREROLL_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-            let timeout = gstreamer::ClockTime::from_nseconds(wait.as_nanos() as u64);
-            if let Err(error) = self.pipeline.state(timeout).0 {
-                return Err(self.stream_error().map_or_else(|| error.into(), Into::into));
-            }
-            if self.is_eos() {
-                return Ok(());
-            }
-        }
-        let (sent, result) = std::sync::mpsc::sync_channel(0);
-        let shutdown_pending = Arc::clone(&self.shutdown_pending);
-        // A dropped rendezvous receiver hands the final NULL transition to this worker.
-        // It must finish sending EOS before that transition or a new run could inherit EOS.
+        let terminal = Arc::clone(&self.terminal);
+        let pending = Arc::clone(&self.shutdown_pending);
+        let (tx, rx) = mpsc::channel();
+        pending.store(true, Ordering::Release);
+        // Dispatch and NULL always have the same owner, including on timeout.
+        // This prevents a delayed EOS from crossing into a subsequent start.
         self.pipeline.call_async(move |pipeline| {
-            if sent.send(send_eos(pipeline)).is_err() {
-                if let Err(error) = pipeline.set_state(gstreamer::State::Null) {
-                    log::warn!("Failed to stop capture after EOS timeout: {error}");
-                }
-                shutdown_pending.store(false, Ordering::Release);
+            let finished = Self::send_and_wait(pipeline, &terminal, deadline, send_eos);
+            let stopped = pipeline.set_state(gstreamer::State::Null);
+            let result = terminal.lock().and_then(|state| match &state.error {
+                Some(error) => Err(error.clone().into()),
+                None => finished.and_then(|()| stopped.map(|_| ()).map_err(Into::into)),
+            });
+            pending.store(false, Ordering::Release);
+            if let Err(mpsc::SendError(Err(err))) = tx.send(result) {
+                log::warn!("Deferred capture shutdown failed: {err}");
             }
         });
-        match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(true) => {}
-            Ok(false) if self.is_eos() => return Ok(()),
-            Ok(false) => return Err(StreamCaptureError::SendEosError),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // Flush downstream directly. Dispatch may hold the pipeline state lock while
-                // a sink waits on its clock, so changing state first can deadlock.
-                flush_sinks();
-                if matches!(
-                    result.recv_timeout(CLOSE_FLUSH_GRACE),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    self.shutdown_pending.store(true, Ordering::Release);
-                    drop(result);
-                }
-                return Err(Self::eos_timeout());
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(StreamCaptureError::SendEosError);
-            }
-        }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let timeout = gstreamer::ClockTime::from_nseconds(remaining.as_nanos() as u64);
-        let types = [gstreamer::MessageType::Eos, gstreamer::MessageType::Error];
-        // is_eos drains the bus, so check cached EOS/error only after the wait.
-        match self.bus.timed_pop_filtered(timeout, &types) {
-            Some(msg) => match msg.view() {
-                gstreamer::MessageView::Eos(_) => Ok(()),
-                gstreamer::MessageView::Error(err) => Err(detailed_error(&msg, err).into()),
-                _ => Err(Self::eos_timeout()),
-            },
-            None if self.is_eos() => Ok(()),
-            None => {
-                flush_sinks();
-                Err(self
-                    .stream_error()
-                    .map_or_else(Self::eos_timeout, Into::into))
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(StreamCaptureError::SendEosError),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // FlushStart is non-serialized. It can release a blocked sink even
+                // when EOS dispatch is waiting on that sink's streaming lock.
+                for pad in pads {
+                    let _ = pad.send_event(gstreamer::event::FlushStart::new());
+                }
+                self.terminal.lock()?.shutdown_interrupted = true;
+                self.terminal.changed.notify_all();
+                let _ = rx.recv_timeout(CLOSE_FLUSH_GRACE);
+                Err(Self::eos_timeout())
             }
         }
     }
 
-    fn ensure_shutdown_complete(&self) -> Result<(), StreamCaptureError> {
+    fn send_and_wait(
+        pipeline: &gstreamer::Pipeline,
+        terminal: &Terminal,
+        deadline: Instant,
+        send_eos: impl FnOnce(&gstreamer::Pipeline) -> bool,
+    ) -> Result<(), StreamCaptureError> {
+        use gstreamer::State;
+        // Pipeline EOS is posted only in Playing. Don't interrupt the first
+        // buffer during startup, but reserve time for sources that need EOS to preroll.
+        let (_, current, pending) = pipeline.state(gstreamer::ClockTime::ZERO);
+        if current != State::Playing || pending != State::VoidPending {
+            if pending != State::Playing {
+                pipeline.set_state(State::Playing)?;
+            }
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(CLOSE_PREROLL_TIMEOUT);
+            pipeline
+                .state(gstreamer::ClockTime::from_nseconds(wait.as_nanos() as u64))
+                .0?;
+        }
+        {
+            let mut state = terminal.lock()?;
+            if state.shutdown_interrupted {
+                return Err(Self::eos_timeout());
+            }
+            if state.eos.received || state.error.is_some() {
+                return Ok(());
+            }
+            // A final EOS sent by close has its own seqnum, independent of any seek.
+            state.eos.seqnum = None;
+        }
+        if !send_eos(pipeline) && !terminal.lock()?.eos.received {
+            return Err(StreamCaptureError::SendEosError);
+        }
+        terminal.wait_for_eos()
+    }
+
+    fn lifecycle(&self) -> Result<MutexGuard<'_, ()>, StreamCaptureError> {
+        let guard = self
+            .lifecycle_lock
+            .lock()
+            .map_err(|_| StreamCaptureError::MutexPoisonError)?;
         if self.shutdown_pending.load(Ordering::Acquire) {
             return Err(gstreamer::glib::Error::new(
                 gstreamer::CoreError::StateChange,
@@ -758,7 +744,7 @@ impl StreamCapture {
             )
             .into());
         }
-        Ok(())
+        Ok(guard)
     }
 
     fn eos_timeout() -> StreamCaptureError {
@@ -795,13 +781,11 @@ impl StreamCapture {
         flags: gstreamer::SeekFlags,
         position: gstreamer::ClockTime,
     ) -> Result<(), super::error::VideoReaderError> {
-        let _lifecycle = self
-            .lifecycle_lock
-            .lock()
-            .map_err(|_| StreamCaptureError::MutexPoisonError)?;
-        self.ensure_shutdown_complete()?;
-        // Occupancy can change before send_event; reject without inspecting or draining the queue.
-        if !flags.contains(gstreamer::SeekFlags::FLUSH) && !self.appsink.is_drop() {
+        let _guard = self.lifecycle()?;
+        let flushing = flags.contains(gstreamer::SeekFlags::FLUSH);
+        // send_event can wait on the producer's stream lock. Only a flush or
+        // dropping queue can free it without another grab from this caller.
+        if !(flushing || self.appsink.is_drop()) {
             return Err(StreamCaptureError::InvalidConfig(
                 "non-flushing seeks on a non-dropping queue can block; use SeekFlags::FLUSH".into(),
             )
@@ -816,40 +800,25 @@ impl StreamCapture {
             gstreamer::ClockTime::NONE,
         );
         {
-            let mut status = self
-                .status
-                .lock()
-                .map_err(|_| StreamCaptureError::MutexPoisonError)?;
-            status.previous_eos = Some(status.eos);
-            status.eos = EosStatus {
-                seqnum: Some(event.seqnum()),
-                received: !flags.contains(gstreamer::SeekFlags::FLUSH) && status.eos.received,
-            };
-        }
-        let accepted = self.pipeline.send_event(event);
-        let mut status = self
-            .status
-            .lock()
-            .map_err(|_| StreamCaptureError::MutexPoisonError)?;
-        if let Some(previous) = status.previous_eos.take() {
-            if !accepted {
-                status.eos = previous;
-            } else if !flags.contains(gstreamer::SeekFlags::FLUSH) {
-                status.eos.received |= previous.received;
+            let mut state = self.terminal.lock()?;
+            state.previous_eos = Some(state.eos);
+            state.eos.seqnum = Some(event.seqnum());
+            if flushing {
+                state.eos.received = false;
             }
         }
-        if accepted {
-            Ok(())
-        } else {
-            Err(super::error::VideoReaderError::SeekError)
+        let accepted = self.pipeline.send_event(event);
+        let mut state = self.terminal.lock()?;
+        if let Some(previous) = state.previous_eos.take() {
+            if !accepted {
+                state.eos = previous;
+            } else if !flushing {
+                state.eos.received |= previous.received;
+            }
         }
-    }
-
-    /// Reads every message queued on the bus, so the queue cannot grow without bound. The sync
-    /// handler records end-of-stream and errors as they are posted, so the messages themselves
-    /// can be discarded.
-    fn drain_bus(&self) {
-        while self.bus.pop().is_some() {}
+        accepted
+            .then_some(())
+            .ok_or(super::error::VideoReaderError::SeekError)
     }
 }
 

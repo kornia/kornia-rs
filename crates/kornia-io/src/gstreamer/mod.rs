@@ -34,6 +34,9 @@ pub use crate::stream::video::VideoWriter;
 use std::any::Any;
 use std::sync::Arc;
 
+/// Live camera readers share a one-frame queue so a stalled caller resumes at the newest sample.
+const CAMERA_SINK: &str = "appsink name=sink max-buffers=1 drop=true";
+
 /// Quotes a user-supplied value for interpolation into a `gst_parse_launch` pipeline string.
 ///
 /// Values are wrapped in double quotes so whitespace, `!` and `=` cannot introduce new elements or
