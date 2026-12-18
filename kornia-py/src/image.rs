@@ -4490,6 +4490,25 @@ impl PyImageApi {
             format: None,
         })
     }
+
+    /// Import row 0 from an Arrow C Data Interface producer or capsule pair as a read-only zero-copy Image.
+    ///
+    /// Only row 0 is imported, while full Arrow validation scans the entire batch and the returned
+    /// ``Image`` keeps the full values buffer alive until drop. Pass capsules from a trusted,
+    /// conforming producer; both capsules are consumed before layout validation, so request fresh
+    /// capsules to retry after failure.
+    ///
+    /// Args:
+    ///     obj: ``__arrow_c_array__()`` producer or ``(schema_capsule, array_capsule)`` tuple with
+    ///         positional ``(UInt32, UInt32, UInt32, Binary)`` fields ``(width, height, channels, data)``.
+    ///
+    /// Returns:
+    ///     Read-only ``Image`` borrowing row 0 zero-copy. Raises ``RuntimeError`` without the
+    ///     ``arrow`` feature, ``TypeError`` on wrong input types, or ``ValueError`` if invalid/consumed.
+    #[staticmethod]
+    fn from_arrow(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        crate::arrow::image_from_arrow(py, obj)
+    }
 }
 
 // ── Device (CUDA) surface ─────────────────────────────────────────────────────
