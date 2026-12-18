@@ -29,10 +29,12 @@ bincode = ["kornia-tensor/bincode"]
 # CI-compatible feature bundle (everything except cuda/mkl which need special hardware).
 # `kornia-image/dlpack` (and through it `kornia-tensor/dlpack`) has no kornia
 # feature of its own; it is here so the workspace test and clippy build the dlpack tests.
+# `kornia-3d/testing` is here for the same reason: it builds `bench_sqpnp`.
 ci = [
   "arrow",
   "bincode",
   "gstreamer",
+  "kornia-3d/testing",
   "kornia-image/dlpack",
   "serde",
   "turbojpeg",
