@@ -17,13 +17,16 @@
 //! express the alternated, event-timed min-of-rounds protocol. Arguments
 //! (cargo passes `--bench`) are ignored.
 
-use std::{sync::Arc, time::Instant};
+use std::{hint::black_box, sync::Arc, time::Instant};
 
 use cudarc::driver::{sys::CUevent_flags, CudaContext, CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::{
-    color::{bgr_from_rgb, gray_from_rgb_u8},
-    cuda::color::{gray::launch_gray_from_rgb_u8, swizzle::launch_bgr_from_rgb_u8, CudaColorError},
+    color::{bgr_from_rgb, gray_from_rgb_u8, sepia_from_rgb_u8},
+    cuda::color::{
+        gray::launch_gray_from_rgb_u8, misc::launch_sepia_from_rgb_u8,
+        swizzle::launch_bgr_from_rgb_u8, CudaColorError,
+    },
 };
 
 const WARMUP: u32 = 50;
@@ -76,6 +79,19 @@ const fn gray(size: (usize, usize)) -> Case {
     }
 }
 
+const fn sepia(size: (usize, usize)) -> Case {
+    Case {
+        op: "sepia_from_rgb_u8",
+        size,
+        in_ch: 3,
+        bytes_per_px: 6,
+        cpu: |size, input| cpu_op::<3, 3>(size, input, sepia_from_rgb_u8),
+        gpu: |stream, src, dst, size| {
+            launch_sepia_from_rgb_u8(stream, src, dst, size.width * size.height)
+        },
+    }
+}
+
 /// CPU reference: `bgr_from_rgb` on a `size` image.
 fn bgr_cpu(size: ImageSize, input: Vec<u8>) -> Box<dyn CpuRun> {
     cpu_op::<3, 3>(size, input, bgr_from_rgb::<u8>)
@@ -107,6 +123,9 @@ const CASES: &[Case] = &[
     gray((320, 240)),
     gray((1920, 1080)),
     gray((3840, 2160)),
+    sepia((320, 240)),
+    sepia((1920, 1080)),
+    sepia((3840, 2160)),
     bgr((320, 240)),
     bgr((1920, 1080)),
     bgr((3840, 2160)),
@@ -126,7 +145,7 @@ struct CpuOp<const C: usize, const D: usize> {
 
 impl<const C: usize, const D: usize> CpuRun for CpuOp<C, D> {
     fn run(&mut self) {
-        (self.f)(&self.src, &mut self.dst).expect("cpu op");
+        (self.f)(black_box(&self.src), black_box(&mut self.dst)).expect("cpu op");
     }
     fn output(&self) -> &[u8] {
         self.dst.as_slice()
@@ -170,7 +189,13 @@ fn time_gpu(
     for _ in 0..ROUNDS {
         start.record(stream).expect("record");
         for _ in 0..ITERS {
-            (case.gpu)(stream, src, dst, size).expect("launch");
+            (case.gpu)(
+                black_box(stream),
+                black_box(src),
+                black_box(dst),
+                black_box(size),
+            )
+            .expect("launch");
         }
         end.record(stream).expect("record");
         stream.synchronize().expect("sync");
@@ -239,6 +264,7 @@ fn main() {
         let mut dst = stream.alloc_zeros::<u8>(cpu.output().len()).expect("alloc");
         (case.gpu)(&stream, &src, &mut dst, size).expect("launch");
         let out = stream.clone_dtoh(&dst).expect("dtoh");
+        stream.synchronize().expect("sync");
         assert_eq!(out, cpu.output(), "{} GPU != CPU at {w}x{h}", case.op);
         for _ in 0..WARMUP {
             (case.gpu)(&stream, &src, &mut dst, size).expect("warmup");
