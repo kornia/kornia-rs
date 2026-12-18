@@ -21,9 +21,7 @@ fn validate_camera_parameters(
 ) -> PyResult<()> {
     for (name, focal_length) in [("fx", fx), ("fy", fy)] {
         if !focal_length.is_finite() || focal_length == 0.0 {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "{name} must be finite and non-zero"
-            )));
+            return Err(value_err(format!("{name} must be finite and non-zero")));
         }
     }
 
@@ -32,9 +30,7 @@ fn validate_camera_parameters(
         .chain(distortion.iter().copied())
     {
         if !parameter.is_finite() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "{name} must be finite"
-            )));
+            return Err(value_err(format!("{name} must be finite")));
         }
     }
 
@@ -59,10 +55,13 @@ fn project_point<C: CameraModel>(camera: &C, point_cam: &[f64; 3]) -> [f64; 2] {
 }
 
 fn project_batch_sequential<C: CameraModel>(camera: &C, points_cam: &[[f64; 3]]) -> Vec<f64> {
-    points_cam
-        .iter()
-        .flat_map(|point_cam| project_point(camera, point_cam))
-        .collect()
+    let mut pixels = Vec::with_capacity(points_cam.len() * 2);
+    pixels.extend(
+        points_cam
+            .iter()
+            .flat_map(|point_cam| project_point(camera, point_cam)),
+    );
+    pixels
 }
 
 fn project_batch_parallel<C: CameraModel + Sync>(camera: &C, points_cam: &[[f64; 3]]) -> Vec<f64> {
@@ -92,31 +91,46 @@ fn project_rows<'py, C: CameraModel + Sync>(
     rows_to_numpy(py, out, 2)
 }
 
+fn unproject_point<C: CameraModel>(camera: &C, pixel: [f64; 2]) -> [f64; 3] {
+    if !all_finite(&pixel) {
+        return [f64::NAN; 3];
+    }
+    match camera.unproject(&Vec2F64::new(pixel[0], pixel[1])) {
+        Some(bearing) => [bearing.x, bearing.y, bearing.z],
+        None => [f64::NAN; 3],
+    }
+}
+
 fn unproject_rows<'py, C: CameraModel + Sync>(
     camera: &C,
     py: Python<'py>,
     pixels: Bound<'py, PyArray2<f64>>,
 ) -> PyResult<PyBearings<'py>> {
     let pixels = read_rows::<2>(&pixels, "pixels")?;
-    let num_pixels = pixels.len();
     let out = py.detach(move || {
-        let mut out = Vec::with_capacity(num_pixels * 3);
-        for [col, row] in pixels {
-            let pixel = Vec2F64::new(col, row);
-            let bearing = camera.unproject(&pixel).filter(|_| all_finite(&[col, row]));
-            if let Some(bearing) = bearing {
-                out.push(bearing.x);
-                out.push(bearing.y);
-                out.push(bearing.z);
-            } else {
-                out.push(f64::NAN);
-                out.push(f64::NAN);
-                out.push(f64::NAN);
-            }
-        }
+        let mut out = Vec::with_capacity(pixels.len() * 3);
+        out.extend(
+            pixels
+                .iter()
+                .flat_map(|pixel| unproject_point(camera, *pixel)),
+        );
         out
     });
     rows_to_numpy(py, out, 3)
+}
+
+fn project_with_jacobian_point<C: CameraModel>(
+    camera: &C,
+    point_cam: &[f64; 3],
+) -> ([f64; 2], [f64; 6]) {
+    if !all_finite(point_cam) {
+        return ([f64::NAN; 2], [f64::NAN; 6]);
+    }
+    let point_cam = Vec3F64::new(point_cam[0], point_cam[1], point_cam[2]);
+    match camera.project_with_jacobian(&point_cam) {
+        Some((pixel, [r0, r1])) => ([pixel.x, pixel.y], [r0.x, r0.y, r0.z, r1.x, r1.y, r1.z]),
+        None => ([f64::NAN; 2], [f64::NAN; 6]),
+    }
 }
 
 fn project_with_jacobian_rows<'py, C: CameraModel + Sync>(
@@ -129,24 +143,10 @@ fn project_with_jacobian_rows<'py, C: CameraModel + Sync>(
     let (pixels, jacobians) = py.detach(move || {
         let mut pixels = Vec::with_capacity(num_points * 2);
         let mut jacobians = Vec::with_capacity(num_points * 6);
-        for point in points {
-            let p_cam = Vec3F64::new(point[0], point[1], point[2]);
-            let projected = camera
-                .project_with_jacobian(&p_cam)
-                .filter(|_| all_finite(&point));
-            if let Some((pixel, rows)) = projected {
-                pixels.push(pixel.x);
-                pixels.push(pixel.y);
-                for row in rows {
-                    jacobians.push(row.x);
-                    jacobians.push(row.y);
-                    jacobians.push(row.z);
-                }
-            } else {
-                pixels.push(f64::NAN);
-                pixels.push(f64::NAN);
-                jacobians.extend_from_slice(&[f64::NAN; 6]);
-            }
+        for point in &points {
+            let (pixel, jacobian) = project_with_jacobian_point(camera, point);
+            pixels.extend_from_slice(&pixel);
+            jacobians.extend_from_slice(&jacobian);
         }
         (pixels, jacobians)
     });
@@ -155,6 +155,20 @@ fn project_with_jacobian_rows<'py, C: CameraModel + Sync>(
         .reshape([num_points, 2, 3])
         .map_err(value_err)?;
     Ok((pixels, jacobians))
+}
+
+fn pinhole_repr(name: &str, camera: &PinholeCamera) -> String {
+    format!(
+        "{name}(fx={}, fy={}, cx={}, cy={}, k1={}, k2={}, p1={}, p2={})",
+        camera.fx, camera.fy, camera.cx, camera.cy, camera.k1, camera.k2, camera.p1, camera.p2,
+    )
+}
+
+fn fisheye_repr(name: &str, camera: &FisheyeCamera) -> String {
+    format!(
+        "{name}(fx={}, fy={}, cx={}, cy={}, k1={}, k2={}, k3={}, k4={})",
+        camera.fx, camera.fy, camera.cx, camera.cy, camera.k1, camera.k2, camera.k3, camera.k4,
+    )
 }
 
 /// Python wrapper around [`PinholeCamera`].
@@ -303,20 +317,15 @@ impl PyPinholeCamera {
         pixels: Bound<'py, PyArray2<f64>>,
     ) -> PyResult<PyPixels<'py>> {
         let pixels = read_rows::<2>(&pixels, "pixels")?;
-        let num_pixels = pixels.len();
         let out = py.detach(move || {
-            let mut out = Vec::with_capacity(num_pixels * 2);
+            let mut out = Vec::with_capacity(pixels.len() * 2);
             for [col, row] in pixels {
-                let undistorted = self
-                    .inner
-                    .undistort(col, row)
-                    .filter(|_| all_finite(&[col, row]));
-                if let Some(undistorted) = undistorted {
-                    out.push(undistorted.x);
-                    out.push(undistorted.y);
-                } else {
-                    out.push(f64::NAN);
-                    out.push(f64::NAN);
+                let undistorted = all_finite(&[col, row])
+                    .then(|| self.inner.undistort(col, row))
+                    .flatten();
+                match undistorted {
+                    Some(point) => out.extend_from_slice(&[point.x, point.y]),
+                    None => out.extend_from_slice(&[f64::NAN; 2]),
                 }
             }
             out
@@ -325,17 +334,7 @@ impl PyPinholeCamera {
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "PinholeCamera(fx={}, fy={}, cx={}, cy={}, k1={}, k2={}, p1={}, p2={})",
-            self.inner.fx,
-            self.inner.fy,
-            self.inner.cx,
-            self.inner.cy,
-            self.inner.k1,
-            self.inner.k2,
-            self.inner.p1,
-            self.inner.p2,
-        )
+        pinhole_repr("PinholeCamera", &self.inner)
     }
 }
 
@@ -466,17 +465,7 @@ impl PyFisheyeCamera {
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "FisheyeCamera(fx={}, fy={}, cx={}, cy={}, k1={}, k2={}, k3={}, k4={})",
-            self.inner.fx,
-            self.inner.fy,
-            self.inner.cx,
-            self.inner.cy,
-            self.inner.k1,
-            self.inner.k2,
-            self.inner.k3,
-            self.inner.k4,
-        )
+        fisheye_repr("FisheyeCamera", &self.inner)
     }
 }
 
@@ -513,24 +502,9 @@ impl PyCamera {
         p1: f64,
         p2: f64,
     ) -> PyResult<Self> {
-        validate_camera_parameters(
-            fx,
-            fy,
-            cx,
-            cy,
-            &[("k1", k1), ("k2", k2), ("p1", p1), ("p2", p2)],
-        )?;
+        let camera = PyPinholeCamera::new(fx, fy, cx, cy, k1, k2, p1, p2)?;
         Ok(Self {
-            inner: RuntimeCamera::from(PinholeCamera {
-                fx,
-                fy,
-                cx,
-                cy,
-                k1,
-                k2,
-                p1,
-                p2,
-            }),
+            inner: RuntimeCamera::from(camera.inner),
         })
     }
 
@@ -551,24 +525,9 @@ impl PyCamera {
         k3: f64,
         k4: f64,
     ) -> PyResult<Self> {
-        validate_camera_parameters(
-            fx,
-            fy,
-            cx,
-            cy,
-            &[("k1", k1), ("k2", k2), ("k3", k3), ("k4", k4)],
-        )?;
+        let camera = PyFisheyeCamera::new(fx, fy, cx, cy, k1, k2, k3, k4)?;
         Ok(Self {
-            inner: RuntimeCamera::from(FisheyeCamera {
-                fx,
-                fy,
-                cx,
-                cy,
-                k1,
-                k2,
-                k3,
-                k4,
-            }),
+            inner: RuntimeCamera::from(camera.inner),
         })
     }
 
@@ -646,28 +605,8 @@ impl PyCamera {
 
     fn __repr__(&self) -> String {
         match &self.inner {
-            RuntimeCamera::Pinhole(camera) => format!(
-                "Camera.pinhole(fx={}, fy={}, cx={}, cy={}, k1={}, k2={}, p1={}, p2={})",
-                camera.fx,
-                camera.fy,
-                camera.cx,
-                camera.cy,
-                camera.k1,
-                camera.k2,
-                camera.p1,
-                camera.p2,
-            ),
-            RuntimeCamera::Fisheye(camera) => format!(
-                "Camera.fisheye(fx={}, fy={}, cx={}, cy={}, k1={}, k2={}, k3={}, k4={})",
-                camera.fx,
-                camera.fy,
-                camera.cx,
-                camera.cy,
-                camera.k1,
-                camera.k2,
-                camera.k3,
-                camera.k4,
-            ),
+            RuntimeCamera::Pinhole(camera) => pinhole_repr("Camera.pinhole", camera),
+            RuntimeCamera::Fisheye(camera) => fisheye_repr("Camera.fisheye", camera),
             RuntimeCamera::Fisheye624(camera) => format!(
                 "<Camera Fisheye624: f={}, cx={}, cy={}, k={:?}, p={:?}, s={:?}>",
                 camera.f, camera.cx, camera.cy, camera.k, camera.p, camera.s,
