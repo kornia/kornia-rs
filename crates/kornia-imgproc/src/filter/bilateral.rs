@@ -1,42 +1,44 @@
-//! Bilateral filter — byte-for-byte with `cv2.bilateralFilter` for u8
-//! single-channel images.
+//! Bilateral filter for u8 single-channel images.
 //!
-//! OpenCV's exact pipeline is mirrored end to end:
+//! The pipeline:
 //!
 //! * `radius = d/2` (or `round(1.5·sigma_space)` when `d <= 0`), floored at
 //!   1; circular tap mask `sqrt(i²+j²) <= radius`, taps ordered row-major;
-//!   `BORDER_REFLECT_101` borders; `sigma <= 1e-6` returns the input.
-//! * the color table is built the way cv2 actually builds it: entries
-//!   `0..256-nlanes` with OpenCV's OWN vectorized exp polynomial
-//!   ([`v_exp_f32`] below — NOT libm `expf`), the last `nlanes = 4`
-//!   entries (aarch64 NEON lanes) with scalar `expf` — reproducing the
-//!   split exactly;
+//!   reflect-101 borders; `sigma <= 1e-6` returns the input.
+//! * the color table: entries `0..256-nlanes` come from a vectorizable exp
+//!   polynomial (`v_exp_f32` below, NOT libm `expf`), the last
+//!   `nlanes = 4` entries from scalar `expf`;
 //! * per-pixel accumulation `w = space_w[k] · color_w[|val − val0|]`,
-//!   `wsum += w`, `sum = fma(val, w, sum)` (cv2's `v_muladd` / contracted
-//!   scalar), output `rint(sum / wsum)`.
+//!   `wsum += w`, `sum = fma(val, w, sum)`, output `rint(sum / wsum)`.
 //!
 //! The CUDA kernel (`cuda/bilateral.rs`) receives the SAME host-built
 //! tables and mirrors the accumulation loop textually (`fmaf`, IEEE
 //! division, `rintf`), so device output is byte-identical to the CPU's.
 //!
-//! VPI's `BilateralFilter` uses a different formula (measured maxdiff ~32
-//! vs cv2 on random inputs) — byte parity against cv2 and VPI
-//! simultaneously is impossible; cv2 is the reference here, matching the
-//! rest of the library.
+//! For `d = 5` the taps are summed in a permuted order
+//! ([`BilateralTables::simd_order`]) inside the SIMD region, which ends at
+//! the last 16-pixel block boundary (`simd_region_end`); the remaining
+//! pixels of each row sum the taps sequentially. f32 addition is
+//! order-sensitive, so this split is part of the output definition.
+//!
+//! The output does not depend on the platform (the NEON row kernel
+//! reproduces the scalar loop).
+//!
+//! [`BilateralTables::simd_order`]: crate::filter::bilateral::BilateralTables::simd_order
 
 use crate::clahe::reflect_101;
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
 
-/// OpenCV's `v_exp_default_32f` polynomial (core/hal/intrin_math.hpp),
-/// transcribed operation-for-operation with `f32::mul_add` standing in for
-/// `v_fma`. This is what cv2 uses to fill the bilateral color table (all
-/// entries except the last vector-width's worth) — its results differ from
-/// libm `expf` by up to a few ULP, and those ULPs are visible in output
-/// bytes, so parity REQUIRES this exact polynomial.
+/// Vectorizable `exp` polynomial (range reduction by `log2(e)`, degree-5
+/// minimax polynomial, exponent-bit scaling), written with `f32::mul_add`.
+/// It fills the bilateral color table (all entries except the last
+/// vector-width's worth). Its results differ from libm `expf` by up to a few
+/// ULP, and those ULPs are visible in output bytes, so the table depends on
+/// this exact polynomial.
 #[inline]
-// The literals are transcribed from cv2 verbatim — clippy's rounding
-// suggestions would change the f32 bit patterns parity depends on.
+// Clippy's rounding suggestions would change the f32 bit patterns of these
+// literals, and with them the output bytes.
 #[allow(clippy::excessive_precision)]
 pub(crate) fn v_exp_f32(x: f32) -> f32 {
     const LO: f32 = -88.376_26_f32;
@@ -73,28 +75,27 @@ pub(crate) fn v_exp_f32(x: f32) -> f32 {
 }
 
 /// Everything the two implementations (CPU + CUDA launcher) share: the
-/// tables cv2 would have built and the tap offsets. Single-source so the
+/// weight tables and the tap offsets. Single-source so the
 /// sides can never disagree.
 pub struct BilateralTables {
-    /// Window radius (`d/2`, or cv2's sigma-derived rule for `d <= 0`).
+    /// Window radius (`d/2`, or the sigma-derived rule for `d <= 0`).
     pub radius: i32,
-    /// Circular-mask taps as (dy, dx), row-major — cv2's `space_ofs` order.
+    /// Circular-mask taps as (dy, dx), row-major.
     pub taps: Vec<(i32, i32)>,
-    /// Per-tap spatial weight (f32, `exp` in f64 like cv2's).
+    /// Per-tap spatial weight (f32, `exp` evaluated in f64).
     pub space_weight: Vec<f32>,
-    /// 256-entry color weight table (cv2's v_exp/expf split).
+    /// 256-entry color weight table (polynomial/`expf` split, see module docs).
     pub color_weight: Vec<f32>,
-    /// Tap ACCUMULATION order inside cv2's SIMD region. cv2's unrolled
-    /// `maxk == 13` (d = 5) block sums lines 1,5,2,4,3 — permutation
-    /// `[0,12,1,2,3,9,10,11,4,5,6,7,8]` — while its scalar tail (the last
+    /// Tap ACCUMULATION order inside the SIMD region. With 13 taps (d = 5)
+    /// the lines are summed 1,5,2,4,3 — permutation
+    /// `[0,12,1,2,3,9,10,11,4,5,6,7,8]` — while the scalar tail (the last
     /// `width mod 16` pixels of each row) sums sequentially. f32 addition
-    /// is order-sensitive, so byte parity must reproduce BOTH orders and
-    /// the position split. Identity for every other tap count (the
-    /// `maxk == 5` unroll happens to be sequential).
+    /// is order-sensitive, so both orders and the position split are part
+    /// of the output definition. Identity for every other tap count.
     pub simd_order: Vec<usize>,
 }
 
-/// First x NOT covered by cv2's 16-pixel SIMD loop (`for j <= width-16;
+/// First x NOT covered by the 16-pixel SIMD region (`for j <= width-16;
 /// j += 16`): pixels below this use [`BilateralTables::simd_order`],
 /// pixels at/above it accumulate sequentially.
 #[inline]
@@ -112,7 +113,7 @@ pub(crate) fn simd_region_end(width: usize) -> usize {
 /// and keeps `dy*dy + dx*dx` well inside `i32`.
 pub const BILATERAL_MAX_RADIUS: i32 = 1024;
 
-/// cv2's radius rule (`d/2`, or `round(1.5 * sigma_space)` for `d <= 0`,
+/// Radius rule (`d/2`, or `round(1.5 * sigma_space)` for `d <= 0`,
 /// floored at 1), computed without overflow. May exceed
 /// [`BILATERAL_MAX_RADIUS`]; callers validate.
 fn bilateral_radius(d: i32, sigma_space: f64) -> i64 {
@@ -125,7 +126,7 @@ fn bilateral_radius(d: i32, sigma_space: f64) -> i64 {
     r.max(1)
 }
 
-/// Build cv2-identical bilateral tables (see module docs).
+/// Build the bilateral tables (see module docs).
 ///
 /// The radius is clamped to [`BILATERAL_MAX_RADIUS`] so that huge `d` /
 /// `sigma_space` values cannot overflow the tap arithmetic or exhaust
@@ -136,8 +137,8 @@ pub fn build_tables(d: i32, sigma_color: f64, sigma_space: f64) -> BilateralTabl
 
     let radius = bilateral_radius(d, sigma_space).min(BILATERAL_MAX_RADIUS as i64) as i32;
 
-    // Color table: cv2 fills 0..(256 - nlanes) with its SIMD exp polynomial
-    // and the tail with scalar expf; NEON nlanes = 4.
+    // Color table: 0..(256 - nlanes) from the SIMD exp polynomial and the
+    // tail from scalar expf; nlanes = 4.
     const NLANES: usize = 4;
     let mut color_weight = vec![0f32; 256];
     let mut i = 0;
@@ -152,8 +153,7 @@ pub fn build_tables(d: i32, sigma_color: f64, sigma_space: f64) -> BilateralTabl
         *cw = (((j * j) as f32) * gauss_color_coeff).exp();
     }
 
-    // Space taps: row-major, circular mask, center INCLUDED (the 8u path
-    // keeps it, unlike cv2's 32f path).
+    // Space taps: row-major, circular mask, center INCLUDED.
     let mut taps = Vec::new();
     let mut space_weight = Vec::new();
     for dy in -radius..=radius {
@@ -182,10 +182,9 @@ pub fn build_tables(d: i32, sigma_color: f64, sigma_space: f64) -> BilateralTabl
     }
 }
 
-/// Bilateral filter for 8-bit single-channel images — byte-for-byte with
-/// `cv2.bilateralFilter(src, d, sigma_color, sigma_space)` (default
-/// reflect_101 border). `sigma <= 1e-6` copies the input through,
-/// mirroring cv2. Device pairs run the CUDA kernel with the same
+/// Bilateral filter for 8-bit single-channel images with reflect-101
+/// borders (pipeline in the module docs). `sigma <= 1e-6` copies the input
+/// through. Device pairs run the CUDA kernel with the same
 /// host-built tables — byte-identical to the CPU path.
 pub fn bilateral_filter(
     src: &Image<u8, 1>,
@@ -204,7 +203,7 @@ pub fn bilateral_filter(
     }
     const EPS: f64 = 1e-6;
     if sigma_color <= EPS || sigma_space <= EPS {
-        // cv2: degenerate sigmas copy the source through.
+        // Degenerate sigmas copy the source through.
         #[cfg(feature = "cuda")]
         {
             use crate::try_device;
@@ -256,8 +255,8 @@ pub fn bilateral_filter(
             // NEON: 16 pixels per iteration, per-tap. Lane-wise the op
             // sequence is IDENTICAL to the scalar loop below (vabd -> f32
             // widen -> mul -> add/fma -> IEEE div -> vcvtn), and blocks are
-            // 16-aligned so every vectorized pixel is inside cv2's SIMD
-            // region (permuted tap order) — byte parity preserved. Blocks
+            // 16-aligned so every vectorized pixel is inside the SIMD
+            // region (permuted tap order), so the bytes match the scalar loop. Blocks
             // needing horizontal reflect fall through to scalar.
             #[cfg(target_arch = "aarch64")]
             let scalar_start = neon_row(s, drow, w, h, y, &t, simd_end);
@@ -271,7 +270,7 @@ pub fn bilateral_filter(
     Ok(())
 }
 
-/// One scalar output pixel — cv2's accumulation with the position-correct
+/// One scalar output pixel — the accumulation with the position-correct
 /// tap order (permuted inside the SIMD region, sequential in the tail).
 /// Shared by the portable path and the NEON row kernel's prefix.
 #[inline]
@@ -294,7 +293,7 @@ fn scalar_pixel(
         let sy = reflect_101(y as i64 + dy as i64, h as i64) as usize;
         let sx = reflect_101(x as i64 + dx as i64, w as i64) as usize;
         let val = s[sy * w + sx] as i32;
-        // cv2's inner expression: w = space·color, wsum += w,
+        // Inner expression: w = space·color, wsum += w,
         // sum = fma(val, w, sum). The CUDA kernel mirrors this.
         let wgt = t.space_weight[k] * t.color_weight[(val - val0).unsigned_abs() as usize];
         wsum += wgt;
@@ -304,7 +303,7 @@ fn scalar_pixel(
 }
 
 /// NEON row kernel: processes 16-aligned blocks that need no horizontal
-/// reflection, all inside cv2's SIMD region (permuted tap order). Returns
+/// reflection, all inside the SIMD region (permuted tap order). Returns
 /// the first x the scalar loop must still handle (border blocks at the
 /// row start are delegated back to scalar via returning 0).
 #[cfg(target_arch = "aarch64")]
@@ -449,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn radius_rule_matches_cv2() {
+    fn radius_rule() {
         // d>0: radius = d/2; d<=0: round(1.5*sigma_space), floor at 1.
         assert_eq!(build_tables(5, 50.0, 50.0).radius, 2);
         assert_eq!(build_tables(0, 50.0, 2.0).radius, 3);
