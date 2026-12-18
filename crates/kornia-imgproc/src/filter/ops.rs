@@ -740,8 +740,9 @@ fn resolve_gaussian_params(
 /// binomial path computes on aarch64, on x86-64 with AVX2 and on CUDA images
 /// (other CPUs use the general path). Its halving adds round up where the
 /// general path rounds to nearest, so its output is 0 to 2 levels above the
-/// general path's (about 0.75 on average for uniformly random pixels): a step
-/// of that size against sigmas just outside that range.
+/// general path's (about 0.75 on average for uniformly random pixels). Against
+/// sigmas just outside that range, whose kernels also differ, the output steps
+/// by up to 4 levels (about 1 on average for uniformly random pixels).
 ///
 /// * `src` - Source u8 image.
 /// * `dst` - Destination u8 image (same size as src).
