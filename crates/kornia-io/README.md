@@ -80,12 +80,14 @@ For grayscale GStreamer streams, use `StreamCapture::grab_gray8()` to read
 File readers use a bounded five-frame appsink queue with backpressure and decode
 without clock pacing by default. Call `reader.set_max_buffers(n)?` with a positive
 frame count before starting to override the queue bound. Call
-`reader.set_realtime(true)` for clock-paced playback. RTSP/V4L2 camera pipelines retain only the newest queued frame.
+`reader.set_realtime(true)?` while stopped for clock-paced playback.
+Keep grabbing until `Grab::Eos`. Waiting on `is_eos()` alone can stall when
+the decoder fills a non-dropping queue. RTSP/V4L2 camera pipelines retain only the newest queued frame.
 `try_grab_rgb8()` and `try_grab_gray8()` return `Grab::Frame { image, pts }`;
 `pts: Option<Duration>` belongs to the returned buffer, unlike pipeline position.
 PTS may be absent or jump backwards after a seek/reset. Negotiated FPS is `None`
 until caps are available and after the pipeline closes, and zero for an unknown/variable rate. File-reader seeks
-require `SeekFlags::FLUSH`; non-flushing requests return an error without discarding
+retain the selected playback rate and require `SeekFlags::FLUSH`; non-flushing requests return an error without discarding
 queued frames or changing EOS, avoiding a wait for the calling consumer. Legacy
 `grab_rgb8()`/`grab_gray8()` still return only the image.
 

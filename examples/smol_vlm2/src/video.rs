@@ -91,14 +91,6 @@ pub fn from_video_path<P: AsRef<std::path::Path>>(
 ///
 /// Returns a `VideoError` if creating or starting the reader, grabbing or
 /// converting a frame, or closing the reader fails.
-///
-/// # Example
-///
-/// ```no_run
-/// # use crate::video::{from_video_path, VideoSamplingMethod};
-/// let sample = from_video_path::<32, _>("clip.mov", VideoSamplingMethod::Fps(5));
-/// # let _ = sample;
-/// ```
 pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
     path: P,
     sampling: VideoSamplingMethod,

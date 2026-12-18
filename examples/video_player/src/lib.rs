@@ -9,6 +9,9 @@ use kornia::io::stream::Grab;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+// At the maximum 8x speed, up to eight frames may be due per repaint
+// even when the display and source have the same nominal frame rate.
+const PLAYBACK_QUEUE: u32 = 8;
 const SLIDER_HEIGHT: f32 = 20.;
 const RESTART_SPEED_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -18,7 +21,7 @@ pub struct MyApp {
     seek_target: Option<u64>,
     playback_speed: u32,
     restart_speed_deadline: Option<Instant>,
-    /// Set when `try_grab_rgb8` reports `Grab::Eos`, i.e. after every buffered frame was drawn.
+    /// Set once playback has presented the last available frame.
     finished: bool,
     /// Carries a grab error into the Finished/Failed transition.
     error: Option<String>,
@@ -108,7 +111,10 @@ impl eframe::App for MyApp {
 /// Both Load and Retry need clock pacing rather than offline decoding.
 fn open_for_playback(path: &str) -> Result<VideoReader, String> {
     let mut reader = VideoReader::new(path, ImageFormat::Rgb8).map_err(|e| e.to_string())?;
-    reader.set_realtime(true);
+    reader
+        .set_max_buffers(PLAYBACK_QUEUE)
+        .map_err(|e| e.to_string())?;
+    reader.set_realtime(true).map_err(|e| e.to_string())?;
     reader.start().map_err(|err| {
         reader
             .stream_error()
@@ -362,7 +368,19 @@ fn grab_player_frame(
         reader.start()?;
         *restart_speed_deadline = None;
     }
-    reader.try_grab_rgb8()
+    // The clock releases only due frames. Catch up after a late repaint,
+    // but cap work to one queue so an active producer cannot starve the UI.
+    let mut latest = Grab::Pending;
+    for _ in 0..PLAYBACK_QUEUE {
+        match reader.try_grab_rgb8()? {
+            frame @ Grab::Frame { .. } => latest = frame,
+            Grab::Pending => break,
+            Grab::Eos if matches!(latest, Grab::Pending) => return Ok(Grab::Eos),
+            // EOS is sticky. Present the final image before finishing next time.
+            Grab::Eos => break,
+        }
+    }
+    Ok(latest)
 }
 
 /// Draws the current frame as clock-paced samples arrive.
@@ -377,7 +395,7 @@ fn render_image(app: &mut MyApp, ui: &mut eframe::egui::Ui) {
                 VideoReader::set_playback_speed,
             ) {
                 Ok(Grab::Frame { image, .. }) => Some(image),
-                // Finish only after every buffered frame has been drawn.
+                // The last due image was shown on the previous repaint.
                 Ok(Grab::Eos) => {
                     app.finished = true;
                     None
@@ -517,8 +535,42 @@ mod tests {
         // Five raw RGB frames at one frame per second. The last frame is at 4 seconds.
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/five-frames.mov");
         let mut reader = VideoReader::new(path, ImageFormat::Rgb8)?;
-        reader.set_realtime(true);
+        reader.set_realtime(true)?;
         Ok(reader)
+    }
+
+    #[test]
+    fn late_repaint_presents_the_newest_due_frame_before_eos(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut reader = open_test_video()?;
+        reader.pause()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reader.get_pos().is_none() {
+            assert!(Instant::now() < deadline, "preroll timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        reader.set_playback_speed(8.0)?;
+        reader.start()?;
+        // This five-frame fixture fits in the queue. Simulate a missed repaint.
+        while !reader.is_eos() {
+            assert!(Instant::now() < deadline, "playback timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut speed = 8;
+        let mut repaint = || {
+            grab_player_frame(
+                &mut reader,
+                &mut speed,
+                &mut None,
+                VideoReader::set_playback_speed,
+            )
+        };
+        assert!(
+            matches!(repaint()?, Grab::Frame { pts: Some(pts), .. } if pts == Duration::from_secs(4))
+        );
+        assert!(matches!(repaint()?, Grab::Eos));
+        reader.close()?;
+        Ok(())
     }
 
     #[test]
