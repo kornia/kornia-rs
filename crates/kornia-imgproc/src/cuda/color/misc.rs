@@ -7,11 +7,16 @@
 //! Colormap passes the 256-entry LUT as a device buffer of `u32` words packed
 //! `0x00BBGGRR` (the CPU AVX2 gather layout, `color/colormap.rs`). Uploaded
 //! LUTs are cached per `(ColormapType, device ordinal)` — 21 maps × 1 KiB max.
+//! The colormap kernel is a cuda-oxide kernel
+//! (`kornia-oxide-kernels/device/src/color.rs`), with the NVRTC kernel below
+//! as the fallback; sepia is NVRTC.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cudarc::driver::{CudaSlice, CudaStream};
+use kornia_oxide_kernels as oxide;
+use kornia_tensor::CudaKernel;
 
 pub use crate::color::ColormapType;
 
@@ -123,6 +128,9 @@ pub fn launch_sepia_from_rgb_f32(
     launch_map(kernel, stream, src, dst, npixels, 3, 3, PxPerThread::One)
 }
 
+// The fallback for the cuda-oxide kernel, one pixel per thread, for GPUs
+// older than sm_75 (Maxwell/Pascal, e.g. Jetson Nano/TX2) and builds without
+// real PTX. Unchanged from before the port.
 static COLORMAP_SRC: &str = r#"
 extern "C" __global__ void apply_colormap_u8(
     const unsigned char* __restrict__ src,
@@ -175,6 +183,45 @@ fn device_lut(
 
 /// Apply one of the 21 OpenCV colormaps to a Gray8 device buffer, producing
 /// RGB8. Bit-exact vs the CPU LUT path (a table lookup has no rounding).
+///
+/// The kernel is written in Rust (`kornia-oxide-kernels/device/src/color.rs`)
+/// and maps 4 pixels per thread: in whole words, or byte by byte when `src` or
+/// `dst` is not 4-byte aligned (an alias at an odd offset). On a GPU older than
+/// sm_75, in a build without real PTX, or if that module fails to load, the
+/// NVRTC kernel (one pixel per thread) runs instead.
+///
+/// # Arguments
+///
+/// * `stream` - Stream to launch on.
+/// * `src` - Gray bytes, at least `npixels` long.
+/// * `dst` - Interleaved RGB output, at least `3 * npixels` long.
+/// * `npixels` - Pixel count, at least one.
+/// * `colormap` - The colormap to apply.
+///
+/// # Returns
+///
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+///
+/// Returns [`CudaColorError::Compile`] if neither kernel is available (the
+/// NVRTC fallback failed to compile), [`CudaColorError::TooManyPixels`] if `3 * npixels`
+/// exceeds `u32::MAX`, [`CudaColorError::SliceTooSmall`] if a buffer is short,
+/// or [`CudaColorError::Cuda`] for zero pixels or if the LUT upload or the
+/// launch fails.
+///
+/// # Example
+///
+/// ```no_run
+/// use kornia_imgproc::cuda::color::misc::{launch_apply_colormap_u8, ColormapType};
+/// let stream = cudarc::driver::CudaContext::new(0)?.default_stream();
+/// let npixels = 640 * 480;
+/// let gray = stream.alloc_zeros::<u8>(npixels)?;
+/// let mut rgb = stream.alloc_zeros::<u8>(3 * npixels)?;
+/// launch_apply_colormap_u8(&stream, &gray, &mut rgb, npixels, ColormapType::Jet)?;
+/// stream.synchronize()?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn launch_apply_colormap_u8(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
@@ -182,57 +229,95 @@ pub fn launch_apply_colormap_u8(
     npixels: usize,
     colormap: ColormapType,
 ) -> Result<(), CudaColorError> {
+    launch_apply_colormap_u8_with(stream, src, dst, npixels, colormap, ColormapKernel::Auto)
+}
+
+/// Which colormap kernel to launch.
+#[derive(Clone, Copy)]
+enum ColormapKernel {
+    /// cuda-oxide, else NVRTC.
+    Auto,
+    /// NVRTC only. Only tests pick it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Nvrtc,
+}
+
+// Pixels per thread of the last colormap launch on this thread, so tests can
+// tell which kernel the public launcher ran.
+#[cfg(test)]
+thread_local! {
+    static LAST_LAUNCH: std::cell::Cell<Option<PxPerThread>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The kernel for `which` and the pixels each of its threads handles: under
+/// `Auto` the cuda-oxide one if it loads, else the NVRTC one (compiled once,
+/// cached). Errors only if NVRTC fails.
+fn apply_colormap_u8_kernel(
+    stream: &Arc<CudaStream>,
+    which: ColormapKernel,
+) -> Result<(&'static CudaKernel, PxPerThread), CudaColorError> {
+    if let ColormapKernel::Auto = which {
+        // Any oxide error (old GPU, stub PTX, failed load) means NVRTC; the
+        // loader caches a permanent failure, so after one this is a lookup.
+        if let Ok(k) = oxide::__private::kernel(stream, oxide::entry::APPLY_COLORMAP_U8) {
+            return Ok((k, PxPerThread::Four));
+        }
+    }
+    let k = get_kernel(&COLORMAP_KERNEL, stream, COLORMAP_SRC, "apply_colormap_u8")?;
+    Ok((k, PxPerThread::One))
+}
+
+/// [`launch_apply_colormap_u8`] with the kernel picked by `which`. Zero pixels
+/// fails before a LUT is uploaded or a kernel fetched.
+fn launch_apply_colormap_u8_with(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    npixels: usize,
+    colormap: ColormapType,
+    which: ColormapKernel,
+) -> Result<(), CudaColorError> {
+    // Both kernels index `dst` in u32 (`3 * i`).
+    let dst_len = npixels
+        .checked_mul(3)
+        .filter(|&e| e <= u32::MAX as usize)
+        .ok_or(CudaColorError::TooManyPixels { npixels })?;
     check_len("src", src.len(), npixels)?;
-    check_len("dst", dst.len(), npixels * 3)?;
+    check_len("dst", dst.len(), dst_len)?;
+    // A zero-thread grid is a launch error, as it was before the port; fail
+    // here, before the LUT upload and the kernel fetch.
+    if npixels == 0 {
+        return Err(CudaColorError::Cuda(
+            "apply_colormap requires at least one pixel".into(),
+        ));
+    }
     let lut = device_lut(stream, colormap)?;
-    let kernel = get_kernel(&COLORMAP_KERNEL, stream, COLORMAP_SRC, "apply_colormap_u8")?;
+    let (kernel, px_per_thread) = apply_colormap_u8_kernel(stream, which)?;
     let n = npixels as u32;
+    let threads = match px_per_thread {
+        PxPerThread::One => n,
+        PxPerThread::Four => n.div_ceil(4),
+    };
     kernel
         .launch_builder(stream)
         .arg(src)
         .arg(lut.as_ref())
         .arg(dst)
         .arg(&n)
-        .launch_1d(n)?;
+        .launch_1d(threads)?;
+    #[cfg(test)]
+    LAST_LAUNCH.set(Some(px_per_thread));
     Ok(())
 }
+
+#[cfg(all(test, feature = "cuda"))]
+mod colormap_tests;
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::*;
     use crate::cuda::color::test_utils::{default_stream, pattern_u8};
-
-    #[test]
-    fn colormap_bit_exact_vs_cpu() {
-        use kornia_image::{Image, ImageSize};
-        let stream = default_stream();
-        let (w, h) = (64usize, 48usize);
-        let gray = pattern_u8(w * h);
-
-        for colormap in [
-            ColormapType::Jet,
-            ColormapType::Viridis,
-            ColormapType::Turbo,
-        ] {
-            let src = Image::<u8, 1>::new(
-                ImageSize {
-                    width: w,
-                    height: h,
-                },
-                gray.clone(),
-            )
-            .unwrap();
-            let mut cpu = Image::<u8, 3>::from_size_val(src.size(), 0).unwrap();
-            crate::color::apply_colormap(&src, &mut cpu, colormap).unwrap();
-
-            let d_src = stream.clone_htod(&gray).unwrap();
-            let mut d_dst = stream.alloc_zeros::<u8>(w * h * 3).unwrap();
-            launch_apply_colormap_u8(&stream, &d_src, &mut d_dst, w * h, colormap).unwrap();
-            let gpu: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
-            stream.synchronize().unwrap();
-            assert_eq!(gpu, cpu.as_slice(), "{colormap:?} must be bit-exact");
-        }
-    }
 
     #[test]
     fn sepia_u8_bit_exact_vs_cpu() {

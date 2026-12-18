@@ -22,8 +22,11 @@ use std::{sync::Arc, time::Instant};
 use cudarc::driver::{sys::CUevent_flags, CudaContext, CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::{
-    color::{bgr_from_rgb, gray_from_rgb_u8},
-    cuda::color::{gray::launch_gray_from_rgb_u8, swizzle::launch_bgr_from_rgb_u8, CudaColorError},
+    color::{apply_colormap, bgr_from_rgb, gray_from_rgb_u8, ColormapType},
+    cuda::color::{
+        gray::launch_gray_from_rgb_u8, misc::launch_apply_colormap_u8,
+        swizzle::launch_bgr_from_rgb_u8, CudaColorError,
+    },
 };
 
 const WARMUP: u32 = 50;
@@ -103,6 +106,38 @@ const fn bgr(size: (usize, usize)) -> Case {
     }
 }
 
+/// The colormap the `apply_colormap_u8` rows apply (the kernel is the same
+/// for every map; only the uploaded LUT differs).
+const COLORMAP: ColormapType = ColormapType::Jet;
+
+/// CPU reference: `apply_colormap` on a `size` image.
+fn colormap_cpu(size: ImageSize, input: Vec<u8>) -> Box<dyn CpuRun> {
+    cpu_op::<1, 3>(size, input, |src, dst| apply_colormap(src, dst, COLORMAP))
+}
+
+/// GPU arm: the public launcher on device-resident buffers.
+fn colormap_gpu(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    size: ImageSize,
+) -> Result<(), CudaColorError> {
+    launch_apply_colormap_u8(stream, src, dst, size.width * size.height, COLORMAP)
+}
+
+/// `apply_colormap_u8` at `size`: 1 byte read and 3 written per pixel (the
+/// 1 KiB LUT stays in cache).
+const fn colormap(size: (usize, usize)) -> Case {
+    Case {
+        op: "apply_colormap_u8",
+        size,
+        in_ch: 1,
+        bytes_per_px: 4,
+        cpu: colormap_cpu,
+        gpu: colormap_gpu,
+    }
+}
+
 const CASES: &[Case] = &[
     gray((320, 240)),
     gray((1920, 1080)),
@@ -110,6 +145,9 @@ const CASES: &[Case] = &[
     bgr((320, 240)),
     bgr((1920, 1080)),
     bgr((3840, 2160)),
+    colormap((320, 240)),
+    colormap((1920, 1080)),
+    colormap((3840, 2160)),
 ];
 
 /// A CPU op with its images preallocated.
@@ -213,10 +251,11 @@ fn main() {
         Err(_) => "NVRTC fallback",
     };
     println!(
-        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
+        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  colormap: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
         ctx.name().unwrap_or_default(),
         path("gray_from_rgb_u8"),
         path("bgr_from_rgb_u8"),
+        path("apply_colormap_u8"),
         std::thread::available_parallelism().map_or(0, |n| n.get()),
     );
     println!();
@@ -239,6 +278,7 @@ fn main() {
         let mut dst = stream.alloc_zeros::<u8>(cpu.output().len()).expect("alloc");
         (case.gpu)(&stream, &src, &mut dst, size).expect("launch");
         let out = stream.clone_dtoh(&dst).expect("dtoh");
+        stream.synchronize().expect("sync");
         assert_eq!(out, cpu.output(), "{} GPU != CPU at {w}x{h}", case.op);
         for _ in 0..WARMUP {
             (case.gpu)(&stream, &src, &mut dst, size).expect("warmup");
