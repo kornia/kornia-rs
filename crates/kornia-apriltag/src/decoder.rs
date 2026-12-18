@@ -991,7 +991,6 @@ mod tests {
         utils::Pixel,
     };
     use kornia_algebra::Vec2F32;
-    use kornia_io::png::read_image_png_mono8;
 
     const EPSILON: f32 = 0.0001;
 
@@ -1044,7 +1043,7 @@ mod tests {
     fn test_decode_tags() -> Result<(), Box<dyn std::error::Error>> {
         let mut config = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11])?;
         config.downscale_factor = 1;
-        let src = read_image_png_mono8(crate::test_data("apriltag.png"))?;
+        let src = crate::fixtures::tag_image()?;
 
         let mut bin = Image::from_size_val(src.size(), Pixel::Skip)?;
         let mut tile_min_max = TileMinMax::new(bin.size(), 4);
@@ -1101,7 +1100,7 @@ mod tests {
         // recovered pose 90° in-plane (x_axis.x would be ~0 instead of ~1).
         let mut config = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11])?;
         config.downscale_factor = 1;
-        let src = read_image_png_mono8(crate::test_data("apriltag.png"))?;
+        let src = crate::fixtures::tag_image()?;
         let mut decoder = crate::AprilTagDecoder::new(config, src.size())?;
         let dets = decoder.decode(&src)?;
         assert_eq!(dets.len(), 1);
@@ -1200,7 +1199,7 @@ mod tests {
 
     #[test]
     fn test_refine_edges() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8(crate::test_data("apriltag.png"))?;
+        let src = crate::fixtures::tag_image()?;
 
         let mut quad = Quad {
             corners: [
@@ -1243,7 +1242,7 @@ mod tests {
     #[test]
     fn test_quad_decode() -> Result<(), Box<dyn std::error::Error>> {
         let tag_family = TagFamily::tag36_h11()?;
-        let src = read_image_png_mono8(crate::test_data("apriltag.png"))?;
+        let src = crate::fixtures::tag_image()?;
 
         let quad = Quad {
             corners: [

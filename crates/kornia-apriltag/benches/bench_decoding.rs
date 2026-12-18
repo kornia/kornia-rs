@@ -5,7 +5,7 @@ use kornia_imgproc::color::gray_from_rgb_u8;
 use kornia_io::jpeg::read_image_jpeg_rgb8;
 use std::path::PathBuf;
 
-/// Benchmarks Tag36H11 decoding of a sample photo with the Kornia decoder and, off Windows, the reference detectors.
+/// Measures Tag36H11 decoding on a photograph after reporting per-stage timings.
 fn bench_decoding(c: &mut Criterion) {
     let img_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/apriltags_tag36h11.jpg");
@@ -56,42 +56,39 @@ fn bench_decoding(c: &mut Criterion) {
     });
 
     #[cfg(not(windows))]
-    {
-        let mut apriltag_c_img = apriltag::Image::zeros_with_stride(
-            gray_img.width(),
-            gray_img.height(),
-            gray_img.width(),
-        )
-        .unwrap();
-        gray_img
-            .as_slice()
-            .iter()
-            .zip(apriltag_c_img.as_slice_mut())
-            .for_each(|(src, dst)| {
-                *dst = *src;
-            });
+    bench_references(c, &img, &gray_img);
+}
 
-        let mut apriltag_c_detector = apriltag::DetectorBuilder::new()
-            .add_family_bits(apriltag::Family::tag_36h11(), 2)
-            .build()
+/// Runs the reference detectors with image conversion outside the timed loops.
+#[cfg(not(windows))]
+fn bench_references(c: &mut Criterion, img: &Image<u8, 3>, gray_img: &Image<u8, 1>) {
+    let mut apriltag_c_img =
+        apriltag::Image::zeros_with_stride(gray_img.width(), gray_img.height(), gray_img.width())
             .unwrap();
-        apriltag_c_detector.set_decimation(2.0);
+    apriltag_c_img
+        .as_slice_mut()
+        .copy_from_slice(gray_img.as_slice());
 
-        c.bench_function("apriltag-c", |b| {
-            b.iter(|| std::hint::black_box(apriltag_c_detector.detect(&apriltag_c_img)));
-        });
+    let mut apriltag_c_detector = apriltag::DetectorBuilder::new()
+        .add_family_bits(apriltag::Family::tag_36h11(), 2)
+        .build()
+        .unwrap();
+    apriltag_c_detector.set_decimation(2.0);
 
-        let aprilgrid_img: image::DynamicImage =
-            image::GrayImage::from_vec(img.width() as u32, img.height() as u32, img.to_vec())
-                .unwrap()
-                .into();
-        let aprilgrid_detector =
-            aprilgrid::detector::TagDetector::new(&aprilgrid::TagFamily::T36H11, None);
+    c.bench_function("apriltag-c", |b| {
+        b.iter(|| std::hint::black_box(apriltag_c_detector.detect(&apriltag_c_img)));
+    });
 
-        c.bench_function("aprilgrid-rs", |b| {
-            b.iter(|| std::hint::black_box(aprilgrid_detector.detect(&aprilgrid_img)));
-        });
-    }
+    let aprilgrid_img: image::DynamicImage =
+        image::GrayImage::from_vec(img.width() as u32, img.height() as u32, img.to_vec())
+            .unwrap()
+            .into();
+    let aprilgrid_detector =
+        aprilgrid::detector::TagDetector::new(&aprilgrid::TagFamily::T36H11, None);
+
+    c.bench_function("aprilgrid-rs", |b| {
+        b.iter(|| std::hint::black_box(aprilgrid_detector.detect(&aprilgrid_img)));
+    });
 }
 
 criterion_group!(benches, bench_decoding);

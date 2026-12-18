@@ -1341,7 +1341,6 @@ impl QuadSegmentMaximaBench {
 #[cfg(test)]
 mod tests {
     use kornia_algebra::Vec2F32;
-    use kornia_io::png::read_image_png_mono8;
 
     use crate::{
         family::TagFamilyKind,
@@ -1403,7 +1402,7 @@ mod tests {
 
     #[test]
     fn test_fit_quads() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8(crate::test_data("apriltag.png"))?;
+        let src = crate::fixtures::tag_image()?;
 
         let mut bin = Image::from_size_val(src.size(), Pixel::Skip)?;
         let mut tile_min_max = TileMinMax::new(src.size(), 4);
@@ -1497,7 +1496,7 @@ mod tests {
 
     #[test]
     fn test_quad_segment_maxima() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8(crate::test_data("apriltag.png"))?;
+        let src = crate::fixtures::tag_image()?;
         let mut bin = Image::from_size_val(src.size(), Pixel::Skip)?;
         let mut tile_min_max = TileMinMax::new(src.size(), 4);
         let mut uf = UnionFind::new(src.as_slice().len());

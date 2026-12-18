@@ -1,5 +1,3 @@
-#![cfg(not(windows))]
-
 //! Integration test: numeric parity between the C apriltag library and kornia-rs AprilTagDecoder.
 //!
 //! Both detectors are configured identically:
@@ -21,6 +19,8 @@
 //! Corner tolerance is 2.0 px for task A2. Known systematic divergences (D1 decimation
 //! coordinate offset, D4 refine_edges search-range difference) cause sub-pixel gaps that will
 //! be fixed in A3, after which the tolerance should tighten to ≤ 0.1 px.
+
+#![cfg(not(windows))]
 
 use std::path::PathBuf;
 

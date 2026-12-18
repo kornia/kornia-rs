@@ -1191,7 +1191,6 @@ mod tests {
     use super::*;
     use crate::threshold::{adaptive_threshold, TileMinMax};
     use kornia_image::ImageSize;
-    use kornia_io::png::read_image_png_mono8;
 
     #[test]
     fn test_segmentation_tiny_images() -> Result<(), Box<dyn std::error::Error>> {
@@ -1284,7 +1283,7 @@ mod tests {
 
     #[test]
     fn test_segmentation() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8(crate::test_data("apriltag.png"))?;
+        let src = crate::fixtures::tag_image()?;
         let mut bin = Image::from_size_val(src.size(), Pixel::Skip)?;
 
         let mut tile_min_max = TileMinMax::new(src.size(), 4);
@@ -1302,9 +1301,9 @@ mod tests {
             union_representatives.push(' ');
         }
 
-        let golden = crate::test_data("apriltag_pixel_representatives.txt");
+        let golden = crate::fixtures::path("apriltag_pixel_representatives.txt");
         if std::env::var("REGEN_GOLDEN").is_ok() {
-            std::fs::write(golden, &union_representatives)?;
+            std::fs::write(golden, union_representatives)?;
             return Ok(());
         }
 
@@ -1337,7 +1336,7 @@ mod tests {
 
     #[test]
     fn test_gradient_clusters() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8(crate::test_data("apriltag.png"))?;
+        let src = crate::fixtures::tag_image()?;
         let mut bin = Image::from_size_val(src.size(), Pixel::Skip)?;
 
         let mut tile_min_max = TileMinMax::new(src.size(), 4);
@@ -1352,7 +1351,8 @@ mod tests {
         // However, we know from the expected data file that there are exactly 3 unique clusters,
         // each with a distinct length: 48, 188, and 192. We match clusters by their length and
         // compare their string representations to the expected output for each size.
-        let expected = std::fs::read_to_string(crate::test_data("apriltag_gradient_clusters.txt"))?;
+        let expected =
+            std::fs::read_to_string(crate::fixtures::path("apriltag_gradient_clusters.txt"))?;
         let mut expected_len_48 = String::new();
         let mut expected_len_188 = String::new();
         let mut expected_len_192 = String::new();

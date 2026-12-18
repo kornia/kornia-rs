@@ -426,10 +426,25 @@ impl AprilTagDecoder {
 }
 
 #[cfg(test)]
-fn test_data(name: &str) -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/data")
-        .join(name)
+mod fixtures {
+    use kornia_image::color_spaces::Gray8;
+    use kornia_io::{error::IoError, png::read_image_png_mono8};
+    use std::path::{Path, PathBuf};
+
+    pub(super) fn path(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/data")
+            .join(name)
+    }
+
+    pub(super) fn tag_image() -> Result<Gray8, IoError> {
+        read_image_png_mono8(path("apriltag.png"))
+    }
+
+    #[test]
+    fn fixture_paths_are_absolute() {
+        assert!(path("apriltag.png").is_absolute());
+    }
 }
 
 #[cfg(test)]
@@ -489,17 +504,14 @@ mod tests {
         // The tag images come from the `apriltag-imgs` git submodule. A local checkout
         // without it skips; CI (GitHub Actions sets `CI=true`) checks it out, so there
         // a missing dir fails.
-        let images_dir = crate::test_data("apriltag-imgs").join(family_dir);
+        let images_dir = crate::fixtures::path("apriltag-imgs").join(family_dir);
         if !images_dir.try_exists()? {
+            let images_dir = images_dir.display();
             assert!(
                 std::env::var("CI").as_deref() != Ok("true"),
-                "tag image dir '{}' not found; CI must check out the apriltag-imgs submodule",
-                images_dir.display()
+                "tag image dir '{images_dir}' not found; CI must check out the apriltag-imgs submodule"
             );
-            eprintln!(
-                "skipping: tag image dir '{}' not found (run `git submodule update --init`)",
-                images_dir.display()
-            );
+            eprintln!("skipping: tag image dir '{images_dir}' not found (run `git submodule update --init`)");
             return Ok(());
         }
 
