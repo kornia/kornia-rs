@@ -79,19 +79,16 @@ fn project_rows<'py, C: CameraModel + Sync>(
     camera: &C,
     py: Python<'py>,
     points_cam: Bound<'py, PyArray2<f64>>,
+    parallel: bool,
 ) -> PyResult<PyPixels<'py>> {
     let points_cam = read_rows::<3>(&points_cam, "points_cam")?;
-    let out = py.detach(move || project_batch_sequential(camera, &points_cam));
-    rows_to_numpy(py, out, 2)
-}
-
-fn project_rows_parallel<'py, C: CameraModel + Sync>(
-    camera: &C,
-    py: Python<'py>,
-    points_cam: Bound<'py, PyArray2<f64>>,
-) -> PyResult<PyPixels<'py>> {
-    let points_cam = read_rows::<3>(&points_cam, "points_cam")?;
-    let out = py.detach(move || project_batch_parallel(camera, &points_cam));
+    let out = py.detach(move || {
+        if parallel {
+            project_batch_parallel(camera, &points_cam)
+        } else {
+            project_batch_sequential(camera, &points_cam)
+        }
+    });
     rows_to_numpy(py, out, 2)
 }
 
@@ -161,6 +158,14 @@ fn project_with_jacobian_rows<'py, C: CameraModel + Sync>(
 }
 
 /// Python wrapper around [`PinholeCamera`].
+///
+/// Example:
+///     ```python
+///     cam = kornia_rs.k3d.PinholeCamera(fx=500.0, fy=500.0, cx=320.0, cy=240.0)
+///     points = np.array([[0.0, 0.0, 1.0], [0.2, -0.1, 2.0]])
+///     pixels = cam.project(points)  # (2, 2)
+///     rays = cam.unproject(pixels)  # (2, 3) unit bearings
+///     ```
 #[pyclass(name = "PinholeCamera", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyPinholeCamera {
@@ -211,45 +216,28 @@ impl PyPinholeCamera {
     ///
     /// Args:
     ///     points_cam: `(N, 3)` float64 array of camera-frame points.
-    ///
-    /// Returns:
-    ///     `(N, 2)` float64 array of distorted pixels.
-    ///     Rows whose points cannot be projected are returned as `[nan, nan]`.
-    ///
-    /// Raises:
-    ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 3 or its data is misaligned.
-    ///     Aligned strided arrays are accepted.
-    fn project<'py>(
-        &self,
-        py: Python<'py>,
-        points_cam: Bound<'py, PyArray2<f64>>,
-    ) -> PyResult<PyPixels<'py>> {
-        project_rows(&self.inner, py, points_cam)
-    }
-
-    /// Project camera-frame 3D points to distorted pixels using Rayon.
-    ///
-    /// Args:
-    ///     points_cam: `(N, 3)` float64 array of camera-frame points.
+    ///     parallel: if `True`, project the points on multiple threads. The result is
+    ///         identical to the sequential one. Defaults to `False`.
     ///
     /// Returns:
     ///     `(N, 2)` float64 array of distorted pixels in input row order.
     ///     Rows whose points cannot be projected are returned as `[nan, nan]`.
     ///
     /// Note:
-    ///     Rayon scheduling overhead can make this slower than `project` for small batches.
+    ///     With `parallel=True`, scheduling overhead can make small batches slower.
     ///
     /// Raises:
     ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
     ///     ValueError: if its second dimension is not 3 or its data is misaligned.
     ///     Aligned strided arrays are accepted.
-    fn project_parallel<'py>(
+    #[pyo3(signature = (points_cam, *, parallel=false))]
+    fn project<'py>(
         &self,
         py: Python<'py>,
         points_cam: Bound<'py, PyArray2<f64>>,
+        parallel: bool,
     ) -> PyResult<PyPixels<'py>> {
-        project_rows_parallel(&self.inner, py, points_cam)
+        project_rows(&self.inner, py, points_cam, parallel)
     }
 
     /// Project camera-frame 3D points to distorted image pixels and Jacobians.
@@ -352,6 +340,13 @@ impl PyPinholeCamera {
 }
 
 /// Python wrapper around [`FisheyeCamera`].
+///
+/// Example:
+///     ```python
+///     cam = kornia_rs.k3d.FisheyeCamera(fx=460.0, fy=460.0, cx=730.0, cy=720.0, k1=0.03)
+///     points = np.array([[0.1, -0.2, 1.0], [0.5, 0.3, 2.0]])
+///     pixels = cam.project(points, parallel=True)  # (2, 2)
+///     ```
 #[pyclass(name = "FisheyeCamera", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyFisheyeCamera {
@@ -402,45 +397,28 @@ impl PyFisheyeCamera {
     ///
     /// Args:
     ///     points_cam: `(N, 3)` float64 array of camera-frame points.
-    ///
-    /// Returns:
-    ///     `(N, 2)` float64 array of distorted pixels.
-    ///     Rows whose points cannot be projected are returned as `[nan, nan]`.
-    ///
-    /// Raises:
-    ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 3 or its data is misaligned.
-    ///     Aligned strided arrays are accepted.
-    fn project<'py>(
-        &self,
-        py: Python<'py>,
-        points_cam: Bound<'py, PyArray2<f64>>,
-    ) -> PyResult<PyPixels<'py>> {
-        project_rows(&self.inner, py, points_cam)
-    }
-
-    /// Project camera-frame 3D points to distorted pixels using Rayon.
-    ///
-    /// Args:
-    ///     points_cam: `(N, 3)` float64 array of camera-frame points.
+    ///     parallel: if `True`, project the points on multiple threads. The result is
+    ///         identical to the sequential one. Defaults to `False`.
     ///
     /// Returns:
     ///     `(N, 2)` float64 array of distorted pixels in input row order.
     ///     Rows whose points cannot be projected are returned as `[nan, nan]`.
     ///
     /// Note:
-    ///     Rayon scheduling overhead can make this slower than `project` for small batches.
+    ///     With `parallel=True`, scheduling overhead can make small batches slower.
     ///
     /// Raises:
     ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
     ///     ValueError: if its second dimension is not 3 or its data is misaligned.
     ///     Aligned strided arrays are accepted.
-    fn project_parallel<'py>(
+    #[pyo3(signature = (points_cam, *, parallel=false))]
+    fn project<'py>(
         &self,
         py: Python<'py>,
         points_cam: Bound<'py, PyArray2<f64>>,
+        parallel: bool,
     ) -> PyResult<PyPixels<'py>> {
-        project_rows_parallel(&self.inner, py, points_cam)
+        project_rows(&self.inner, py, points_cam, parallel)
     }
 
     /// Project camera-frame 3D points to distorted image pixels and Jacobians.
@@ -503,6 +481,13 @@ impl PyFisheyeCamera {
 }
 
 /// Python wrapper around the runtime-dispatched [`RuntimeCamera`] enum.
+///
+/// Example:
+///     ```python
+///     cam = kornia_rs.k3d.Camera.pinhole(fx=500.0, fy=500.0, cx=320.0, cy=240.0)
+///     points = np.array([[0.0, 0.0, 1.0], [0.2, -0.1, 2.0]])
+///     pixels, jacobians = cam.project_with_jacobian(points)  # (2, 2), (2, 2, 3)
+///     ```
 #[pyclass(name = "Camera", module = "kornia_rs.k3d", frozen)]
 #[derive(Clone)]
 pub struct PyCamera {
@@ -591,45 +576,28 @@ impl PyCamera {
     ///
     /// Args:
     ///     points_cam: `(N, 3)` float64 array of camera-frame points.
-    ///
-    /// Returns:
-    ///     `(N, 2)` float64 array of distorted pixels.
-    ///     Rows whose points cannot be projected are returned as `[nan, nan]`.
-    ///
-    /// Raises:
-    ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
-    ///     ValueError: if its second dimension is not 3 or its data is misaligned.
-    ///     Aligned strided arrays are accepted.
-    fn project<'py>(
-        &self,
-        py: Python<'py>,
-        points_cam: Bound<'py, PyArray2<f64>>,
-    ) -> PyResult<PyPixels<'py>> {
-        project_rows(&self.inner, py, points_cam)
-    }
-
-    /// Project camera-frame 3D points to distorted pixels using Rayon.
-    ///
-    /// Args:
-    ///     points_cam: `(N, 3)` float64 array of camera-frame points.
+    ///     parallel: if `True`, project the points on multiple threads. The result is
+    ///         identical to the sequential one. Defaults to `False`.
     ///
     /// Returns:
     ///     `(N, 2)` float64 array of distorted pixels in input row order.
     ///     Rows whose points cannot be projected are returned as `[nan, nan]`.
     ///
     /// Note:
-    ///     Rayon scheduling overhead can make this slower than `project` for small batches.
+    ///     With `parallel=True`, scheduling overhead can make small batches slower.
     ///
     /// Raises:
     ///     TypeError: if `points_cam` is not a two-dimensional float64 NumPy array.
     ///     ValueError: if its second dimension is not 3 or its data is misaligned.
     ///     Aligned strided arrays are accepted.
-    fn project_parallel<'py>(
+    #[pyo3(signature = (points_cam, *, parallel=false))]
+    fn project<'py>(
         &self,
         py: Python<'py>,
         points_cam: Bound<'py, PyArray2<f64>>,
+        parallel: bool,
     ) -> PyResult<PyPixels<'py>> {
-        project_rows_parallel(&self.inner, py, points_cam)
+        project_rows(&self.inner, py, points_cam, parallel)
     }
 
     /// Project camera-frame 3D points to distorted image pixels and Jacobians.
