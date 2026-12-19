@@ -41,8 +41,8 @@ pub enum PointToPlaneError {
 /// A single plane constrains neither sliding within it nor rotation about its normal.
 ///
 /// A damped step must lower the squared error for the current pairs.
-/// [`ICPResult::rmse`] uses the updated pairs at the returned pose. It and
-/// the tolerance measure point-to-plane distances in the cloud's units.
+/// [`ICPResult::rmse`] uses the updated pairs at the returned pose, in the
+/// cloud's units. The stopping tolerance is relative to the previous RMSE.
 ///
 /// # Errors
 ///
@@ -154,7 +154,7 @@ pub fn icp_point_to_plane(
         };
         if iterations == criteria.max_iterations
             || rmse == 0.
-            || (previous - rmse).abs() <= criteria.tolerance
+            || (iterations > 0 && (previous - rmse).abs() <= criteria.tolerance * previous)
         {
             return Ok(result());
         }

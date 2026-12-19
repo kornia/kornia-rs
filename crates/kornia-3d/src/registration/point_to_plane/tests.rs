@@ -113,7 +113,8 @@ fn translation_survives_units_and_offset() -> TestResult {
     ] {
         let (source, target) = corner(center, size);
         let mut options = criteria();
-        options.tolerance *= size;
+        // Switching units must not turn the first non-zero step into convergence.
+        options.tolerance = 1e-4;
         let result = icp_point_to_plane(&source, &target, I, [0.; 3], options)?;
         assert!(
             result.rmse / size < 1e-8,
