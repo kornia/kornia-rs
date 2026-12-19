@@ -7,6 +7,9 @@ pub use icp_vanilla::*;
 
 mod ops;
 
+mod point_to_plane;
+pub use point_to_plane::{icp_point_to_plane, PointToPlaneError};
+
 mod rgbd;
 pub use rgbd::*;
 

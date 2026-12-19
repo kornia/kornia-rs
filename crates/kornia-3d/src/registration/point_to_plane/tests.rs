@@ -1,0 +1,373 @@
+use super::*;
+use approx::assert_relative_eq;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+const I: [[f64; 3]; 3] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+
+fn criteria() -> ICPConvergenceCriteria {
+    ICPConvergenceCriteria {
+        max_iterations: 30,
+        tolerance: 1e-12,
+    }
+}
+
+#[test]
+fn local_pca_matches_reference_and_preserves_attributes() -> TestResult {
+    let points = vec![
+        [0., 0., 0.1],
+        [0., 2., 0.3],
+        [3., 0., 0.2],
+        [1., 1., 0.4],
+        [2., 2., 0.8],
+        [2.2, 1., 0.3],
+        [6., 1., 3.],
+    ];
+    let colors = vec![[21, 83, 45]; points.len()];
+    let mut cloud = PointCloud::new(points.clone(), Some(colors.clone()), None);
+    cloud.estimate_normals(5)?;
+    assert_eq!(cloud.points(), &points);
+    assert_eq!(cloud.colors(), Some(&colors));
+    let normals = cloud.normals().ok_or("missing normals")?;
+    // Least eigenvectors of cov(X) on the five closest points including the query.
+    for (i, expected) in [
+        (0, [-0.113130212651, -0.182244234756, 0.976723396814]),
+        (6, [0.443656220223, 0.517083547891, -0.731979345855]),
+    ] {
+        let n = Vec3F64::from(normals[i]);
+        assert_relative_eq!(n.length(), 1., epsilon = 1e-12);
+        assert_relative_eq!(n.dot(expected.into()).abs(), 1., epsilon = 1e-11);
+    }
+    Ok(())
+}
+
+#[test]
+fn already_aligned_and_one_plane() -> TestResult {
+    let mut target = PointCloud::new(
+        vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
+        None,
+        None,
+    );
+    target.estimate_normals(4)?;
+    let aligned = icp_point_to_plane(&target, &target, I, [0.; 3], criteria())?;
+    assert_eq!(aligned.rmse, 0.);
+    assert_eq!(aligned.num_iterations, 0);
+    let pose = icp_point_to_plane(&target, &target, I, [0.25, 0., 0.5], criteria())?;
+    assert!(pose.rmse < 1e-10);
+    assert_relative_eq!(pose.translation[0], 0.25, epsilon = 1e-9);
+    assert!(pose.translation[2].abs() < 1e-9);
+    Ok(())
+}
+
+#[test]
+fn nonzero_pose_left_update_matches_all_six_derivatives() {
+    let n = Vec3F64::new(2., -1., 4.).normalize();
+    let moved = SE3F64::exp(Vec3F64::new(1., 2., 0.), Vec3F64::new(0.05, -0.1, 0.3))
+        * Vec3F64::new(-2., 0.4, 0.6);
+    let q = Vec3F64::new(0.1, 1.0, -0.2);
+    let analytic = plane_jacobian(moved, n);
+    for col in 0..6 {
+        let residual = |h| {
+            let mut d = [0.; 6];
+            d[col] = h;
+            let step = SE3F64::exp(
+                Vec3F64::new(d[3], d[4], d[5]),
+                Vec3F64::new(d[0], d[1], d[2]),
+            );
+            n.dot(step * moved - q)
+        };
+        let numeric = (residual(1e-6) - residual(-1e-6)) / 2e-6;
+        assert_relative_eq!(analytic[col], numeric, epsilon = 1e-9);
+    }
+}
+
+fn corner(translation: [f64; 3], size: f64) -> (PointCloud, PointCloud) {
+    let mut src = Vec::new();
+    let mut dst = Vec::new();
+    let mut normals = Vec::new();
+    for (i, axis) in I.into_iter().enumerate() {
+        for a in 1..=5 {
+            for b in 1..=5 {
+                let mut p = [0.; 3];
+                p[(i + 1) % 3] = a as f64;
+                p[(i + 2) % 3] = b as f64;
+                let q = std::array::from_fn(|d| size * p[d] + translation[d]);
+                src.push([q[0] + size * 0.06, q[1] - size * 0.08, q[2] - size * 0.09]);
+                dst.push(q);
+                normals.push(axis.map(|n| if a % 2 == 0 { -2.0 * n } else { n }));
+            }
+        }
+    }
+    (
+        PointCloud::new(src, None, None),
+        PointCloud::new(dst, None, Some(normals)),
+    )
+}
+
+#[test]
+fn translation_survives_units_and_offset() -> TestResult {
+    for (size, center) in [
+        (1., [0.; 3]),
+        (1e-5, [0.; 3]),
+        (1., [450_000., 80_000., 20.]),
+        (1e4, [0.; 3]),
+    ] {
+        let (source, target) = corner(center, size);
+        let mut options = criteria();
+        options.tolerance *= size;
+        let result = icp_point_to_plane(&source, &target, I, [0.; 3], options)?;
+        assert!(
+            result.rmse / size < 1e-8,
+            "scale {size}, centre {center:?}: {result:?}"
+        );
+        let mut points = vec![[0.; 3]; source.len()];
+        crate::linalg::transform_points3d(
+            source.points(),
+            &result.rotation,
+            &result.translation,
+            &mut points,
+        )?;
+        for (p, q) in points.iter().zip(target.points()) {
+            assert!((Vec3F64::from(*p) - Vec3F64::from(*q)).length() < size * 1e-7);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn degenerate_neighbourhoods_are_local_and_scale_independent() -> TestResult {
+    for size in [1e-7, 1., 1e7] {
+        let triangle = [[0., 0., 0.], [size, 0., 0.], [0., size, size]];
+        let mut p = triangle.to_vec();
+        p.extend([[4. * size; 3]; 80]);
+        p.extend((0..6).map(|i| [i as f64 * size, 9. * size, 0.]));
+        let mut cloud = PointCloud::new(p, None, None);
+        cloud.estimate_normals(3)?;
+        let normals = cloud.normals().ok_or("missing normals")?;
+        for n in &normals[..3] {
+            assert_relative_eq!(n[1].abs(), std::f64::consts::FRAC_1_SQRT_2, epsilon = 1e-10);
+            assert_relative_eq!(n[1], -n[2], epsilon = 1e-10);
+        }
+        assert!(normals[3..].iter().all(|n| *n == [0.; 3]));
+        let source = PointCloud::new(triangle.to_vec(), None, None);
+        assert!(icp_point_to_plane(&source, &cloud, I, [0.; 3], criteria())?.rmse < 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_overlap_does_not_pull_the_plane_towards_a_second_surface() -> TestResult {
+    let plane = vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
+    let mut source = plane.clone();
+    source.push([0., 0., 2.]);
+    let target = PointCloud::new(plane, None, Some(vec![I[2]; 4]));
+    let source = PointCloud::new(source, None, None);
+    let pose = icp_point_to_plane(&source, &target, I, [0., 0., 0.05], criteria())?;
+    assert!(
+        pose.rmse < 1e-9 && pose.translation[2].abs() < 1e-9,
+        "{pose:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn left_update_composes_with_a_non_identity_guess() -> TestResult {
+    let (_, target) = corner([0.; 3], 1.);
+    // q = Rz(90 degrees) p + [2, -3, 4]. Start with a two-degree tilt about x.
+    let source = PointCloud::new(
+        target
+            .points()
+            .iter()
+            .map(|&[x, y, z]| [y + 3., 2. - x, z - 4.])
+            .collect(),
+        None,
+        None,
+    );
+    let (s, c) = 2_f64.to_radians().sin_cos();
+    let guess = [[0., -1., 0.], [c, 0., -s], [s, 0., c]];
+    let pose = icp_point_to_plane(&source, &target, guess, [2.05, -3.1, 4.12], criteria())?;
+    for (got, want) in pose
+        .rotation
+        .into_iter()
+        .flatten()
+        .chain(pose.translation)
+        .zip([0., -1., 0., 1., 0., 0., 0., 0., 1., 2., -3., 4.])
+    {
+        assert_relative_eq!(got, want, epsilon = 1e-9);
+    }
+    Ok(())
+}
+
+#[test]
+fn returned_error_is_recomputed_at_the_last_pose() -> TestResult {
+    let (source, target) = corner([0.; 3], 1.);
+    let mut options = criteria();
+    options.max_iterations = 1;
+    let (s, c) = 0.08_f64.sin_cos();
+    let pose = icp_point_to_plane(
+        &source,
+        &target,
+        [[c, -s, 0.], [s, c, 0.], I[2]],
+        [0.; 3],
+        options,
+    )?;
+    assert_eq!(pose.num_iterations, 1);
+    // Every point is now within 1 cm of its original partner on one of x=0, y=0, z=0.
+    // Recompute the inlier set with a full sort, independent of the tree and solver.
+    let mut d = Vec::new();
+    let mut errors = Vec::new();
+    for (&p, &q) in source.points().iter().zip(target.points()) {
+        let x = Vec3F64::from(p);
+        let moved = pose.rotation.map(|r| Vec3F64::from(r).dot(x));
+        let y = Vec3F64::from(moved) + Vec3F64::from(pose.translation);
+        let dist = (y - Vec3F64::from(q)).length().powi(2);
+        assert!(dist < 1e-4);
+        d.push(dist);
+        let axis = q.iter().position(|v| *v == 0.).ok_or("off plane")?;
+        errors.push((dist, y.to_array()[axis].powi(2)));
+    }
+    d.sort_by(f64::total_cmp);
+    let median = d[d.len() / 2];
+    d.iter_mut().for_each(|v| *v = (*v - median).abs());
+    d.sort_by(f64::total_cmp);
+    let cutoff = median + 3.0 * 1.4826 * d[d.len() / 2];
+    errors.retain(|e| e.0 <= cutoff);
+    let rmse = (errors.iter().map(|e| e.1).sum::<f64>() / errors.len() as f64).sqrt();
+    assert!(rmse > 1e-8 && rmse < 0.01);
+    assert_relative_eq!(rmse, pose.rmse, epsilon = 1e-12);
+    Ok(())
+}
+
+#[test]
+fn invalid_neighbourhoods_leave_existing_normals_alone() {
+    let mut cloud = PointCloud::new(I.to_vec(), None, Some(I.to_vec()));
+    for k in [0, 1, 2, 4, usize::MAX] {
+        assert!(matches!(
+            cloud.estimate_normals(k),
+            Err(FilterError::InvalidNormalNeighbourhood(_, 3))
+        ));
+    }
+    assert_eq!(cloud.normals().map(Vec::as_slice), Some(I.as_slice()));
+    let mut points = I;
+    points[1][1] = f64::NAN;
+    let mut invalid = PointCloud::new(points.to_vec(), None, Some(I.to_vec()));
+    assert!(matches!(
+        invalid.estimate_normals(3),
+        Err(FilterError::NonFinitePoint(1))
+    ));
+    assert_eq!(invalid.normals().map(Vec::as_slice), Some(I.as_slice()));
+}
+
+#[test]
+fn requires_finite_data_and_at_least_one_usable_match() {
+    use PointToPlaneError::*;
+    let make = |ns| PointCloud::new(I.to_vec(), None, ns);
+    let points = make(None);
+    let target = make(Some(I.to_vec()));
+    let empty = PointCloud::new(vec![], None, None);
+    let solve = |a: &PointCloud, b: &PointCloud| icp_point_to_plane(a, b, I, [0.; 3], criteria());
+    assert!(matches!(solve(&empty, &target), Err(NoCorrespondences)));
+    assert!(matches!(solve(&points, &empty), Err(NoCorrespondences)));
+    assert!(matches!(solve(&points, &points), Err(MissingNormals)));
+    assert!(matches!(
+        solve(&points, &make(Some(vec![[0.; 3]; 3]))),
+        Err(NoCorrespondences)
+    ));
+    assert!(matches!(
+        solve(&points, &make(Some(vec![I[0]; 2]))),
+        Err(Target(FilterError::AttributeLengthMismatch { .. }))
+    ));
+    for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut bad = I;
+        bad[1][2] = v;
+        let invalid = PointCloud::new(bad.to_vec(), None, Some(I.to_vec()));
+        assert!(matches!(solve(&invalid, &target), Err(NonFinite)));
+        assert!(matches!(
+            solve(&points, &invalid),
+            Err(Target(FilterError::NonFinitePoint(1)))
+        ));
+        assert!(matches!(
+            solve(&points, &make(Some(bad.to_vec()))),
+            Err(NonFinite)
+        ));
+    }
+}
+
+#[test]
+fn rejects_invalid_pose_and_stopping_rule() {
+    let (a, b) = corner([0.; 3], 1.);
+    let solve = |r, t, params| icp_point_to_plane(&a, &b, r, t, params);
+    for r in [[I[1], I[0], I[2]], [[0.; 3]; 3], [[f64::NAN; 3]; 3]] {
+        assert!(matches!(
+            solve(r, [0.; 3], criteria()),
+            Err(PointToPlaneError::InvalidPose)
+        ));
+    }
+    assert!(matches!(
+        solve(I, [f64::INFINITY; 3], criteria()),
+        Err(PointToPlaneError::InvalidPose)
+    ));
+    for (max_iterations, tolerance) in [(0, 0.), (1, -1.), (1, f64::NAN), (1, f64::INFINITY)] {
+        let options = ICPConvergenceCriteria {
+            max_iterations,
+            tolerance,
+        };
+        assert!(matches!(
+            solve(I, [0.; 3], options),
+            Err(PointToPlaneError::InvalidCriteria)
+        ));
+    }
+}
+
+#[test]
+fn curved_surface_recovers_translation_in_the_presence_of_noise() -> TestResult {
+    // A unit sphere fixes the centre, but leaves the rotation unobservable.
+    let shift = [0.018, -0.031, 0.012];
+    let mut q = Vec::new();
+    let mut p = Vec::new();
+    for i in 0..512 {
+        let z = (i as f64 + 0.5) / 256.0 - 1.0;
+        let r = (1. - z * z).sqrt();
+        let (s, c) = (i as f64 * 2.399963229728653).sin_cos();
+        let n = [r * c, r * s, z];
+        q.push(n);
+        // Alternating radial noise of 0.1 mm on a sphere of radius 1 m.
+        let scale = if i % 2 == 0 { 1.0001 } else { 0.9999 };
+        p.push(std::array::from_fn(|axis| n[axis] * scale - shift[axis]));
+    }
+    let mut target = PointCloud::new(q, None, None);
+    target.estimate_normals(12)?;
+    for (&n, &point) in target
+        .normals()
+        .ok_or("missing normals")?
+        .iter()
+        .zip(target.points())
+    {
+        assert!(Vec3F64::from(n).dot(point.into()).abs() > 0.995);
+    }
+    let source = PointCloud::new(p, None, None);
+    let pose = icp_point_to_plane(&source, &target, I, [0.; 3], criteria())?;
+    assert!(pose.rmse < 0.00015 && pose.num_iterations < 30, "{pose:?}");
+    let centre = pose
+        .rotation
+        .map(|row| Vec3F64::from(row).dot(shift.into()));
+    assert!(
+        (Vec3F64::from(centre) - Vec3F64::from(pose.translation)).length() < 1e-4,
+        "{pose:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn scales_and_signs_of_supplied_normals_are_irrelevant() -> TestResult {
+    let (source, target) = corner([0.; 3], 1.);
+    let mut ns = target.normals().ok_or("missing normals")?.clone();
+    for (i, n) in ns.iter_mut().enumerate() {
+        *n = n.map(|x| x * [0., -1e220, 1e-240][i % 3]);
+    }
+    let scaled = PointCloud::new(target.points().clone(), None, Some(ns));
+    let fit = icp_point_to_plane(&source, &scaled, I, [0.; 3], criteria())?;
+    for (got, want) in fit.translation.into_iter().zip([-0.06, 0.08, 0.09]) {
+        assert_relative_eq!(got, want, epsilon = 1e-9);
+    }
+    Ok(())
+}

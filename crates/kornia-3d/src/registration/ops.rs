@@ -89,6 +89,17 @@ pub(crate) fn compute_centroids(
     (centroid1, centroid2)
 }
 
+/// Upper median plus three robust standard deviations of nonempty squared distances.
+pub(super) fn distance_cutoff(distances: &mut [f64]) -> f64 {
+    let mid = distances.len() / 2;
+    let (_, &mut median, _) = distances.select_nth_unstable_by(mid, f64::total_cmp);
+    for d in distances.iter_mut() {
+        *d = (*d - median).abs();
+    }
+    let (_, &mut mad, _) = distances.select_nth_unstable_by(mid, f64::total_cmp);
+    median + 3.0 * (1.4826 * mad)
+}
+
 pub(crate) fn find_correspondences(
     source: &[[f64; 3]],
     target: &[[f64; 3]],
@@ -105,21 +116,7 @@ pub(crate) fn find_correspondences(
         return (Vec::new(), Vec::new(), Vec::new());
     }
 
-    let mid_dist = distances.len() / 2;
-    distances.select_nth_unstable_by(mid_dist, |a, b| a.total_cmp(b));
-    let median_dist = distances[mid_dist];
-
-    let mut dmed = nn_results
-        .iter()
-        .map(|nn| (nn.distance - median_dist).abs())
-        .collect::<Vec<_>>();
-
-    let mid_mad = dmed.len() / 2;
-    dmed.select_nth_unstable_by(mid_mad, |a, b| a.total_cmp(b));
-    let mad = dmed[mid_mad];
-
-    let sigma_d = 1.4826 * mad;
-    let threshold = median_dist + 3.0 * sigma_d;
+    let threshold = distance_cutoff(&mut distances);
 
     let res = nn_results
         .iter()

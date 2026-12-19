@@ -59,12 +59,20 @@ const KNN_GRID_MIN_POINTS: usize = 1024;
 /// neighbours: the `k`-NN ball fills under a quarter of a cell of that load.
 const KNN_CELL_LOAD_DIVISOR: usize = 2;
 
-type KdTree = ImmutableKdTree<f64, u32, 3, KD_BUCKET>;
+pub(crate) type KdTree = ImmutableKdTree<f64, u32, 3, KD_BUCKET>;
 
 /// Errors of the point cloud filters.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum FilterError {
+    /// A neighbourhood must have at least three samples to define a plane.
+    #[error("normal estimation needs 3 to {1} points per neighbourhood, got {0}")]
+    InvalidNormalNeighbourhood(usize, usize),
+
+    /// A search that requires finite coordinates encountered an invalid point.
+    #[error("point {0} has a non-finite coordinate")]
+    NonFinitePoint(usize),
+
     /// The search radius is not finite and positive, or its square
     /// overflows `f64`.
     #[error("radius must be finite and positive, got {0}")]
@@ -265,7 +273,7 @@ pub struct OutlierFilter {
     search: SearchScratch,
 }
 
-fn check_len(len: usize) -> Result<(), FilterError> {
+pub(super) fn check_len(len: usize) -> Result<(), FilterError> {
     if len > MAX_FILTER_POINTS {
         return Err(FilterError::TooManyPoints {
             len,
