@@ -630,11 +630,7 @@ mod tests {
         let first = grab_player_frame(&mut reader, &mut speed, &mut restore_speed, no_position)?;
         assert_eq!(speed, 1);
         assert!(restore_speed.is_none());
-        let first_frames = usize::from(matches!(first, Grab::Frame { .. }));
-        assert_eq!(
-            first_frames + count_frames_to_end(&mut reader, &mut speed, &mut restore_speed)?,
-            5
-        );
+        play_to_end_from(&mut reader, &mut speed, &mut restore_speed, first)?;
         assert!(
             start.elapsed() >= Duration::from_secs(3),
             "expected 1× replay"
@@ -648,29 +644,42 @@ mod tests {
         speed: &mut u32,
         restore_speed: &mut Option<Instant>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(count_frames_to_end(reader, speed, restore_speed)?, 5);
-        Ok(())
+        let first = grab_player_frame(
+            reader,
+            speed,
+            restore_speed,
+            VideoReader::set_playback_speed,
+        )?;
+        play_to_end_from(reader, speed, restore_speed, first)
     }
 
-    fn count_frames_to_end(
+    fn play_to_end_from(
         reader: &mut VideoReader,
         speed: &mut u32,
         restore_speed: &mut Option<Instant>,
-    ) -> Result<usize, Box<dyn std::error::Error>> {
+        mut frame: Grab<3>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut frames = 0;
+        let mut last_pts = None;
         loop {
-            match grab_player_frame(
+            match frame {
+                Grab::Frame { pts, .. } => last_pts = Some(pts),
+                Grab::Eos => break,
+                Grab::Pending => std::thread::sleep(Duration::from_millis(5)),
+            }
+            assert!(Instant::now() < deadline, "playback did not finish");
+            frame = grab_player_frame(
                 reader,
                 speed,
                 restore_speed,
                 VideoReader::set_playback_speed,
-            )? {
-                Grab::Frame { .. } => frames += 1,
-                Grab::Eos => return Ok(frames),
-                Grab::Pending => std::thread::sleep(Duration::from_millis(5)),
-            }
-            assert!(Instant::now() < deadline, "playback did not finish");
+            )?;
         }
+        // A late repaint can coalesce frames, but must still present the final one.
+        assert_eq!(
+            last_pts.expect("no frame presented"),
+            Some(Duration::from_secs(4))
+        );
+        Ok(())
     }
 }

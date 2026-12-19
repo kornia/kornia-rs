@@ -532,9 +532,9 @@ impl StreamCapture {
 
     /// Stops capture, allowing active recording branches to finalize first.
     ///
-    /// Capture stops directly if no source is linked or no sink has reached
-    /// the paused state. An active recorder still gets EOS even when another
-    /// sink is waiting for its first frame.
+    /// A lone appsink stops directly, without waiting for a first frame or
+    /// the playback clock. With additional sinks, an active recorder still
+    /// gets EOS even when another sink is waiting for its first frame.
     ///
     /// A timed-out close can leave old samples or late errors observable until
     /// the background stop and any downstream flush have both finished.
@@ -573,6 +573,14 @@ impl StreamCapture {
 
         let status = self.status.clone();
         let had_error = self.status()?.error.is_some();
+        // Count pipeline outputs, not internal sinks such as rtspsrc's RTCP
+        // transport. A recording bin is itself a sink at this level.
+        let appsink = self.appsink.upcast_ref::<gstreamer::Element>();
+        let capture_only = self
+            .pipeline
+            .iterate_sinks()
+            .into_iter()
+            .all(|sink| matches!(sink, Ok(ref sink) if sink == appsink));
         let pads: Vec<_> = Self::outputs(&self.pipeline)
             .flat_map(|sink| sink.sink_pads())
             .collect();
@@ -590,7 +598,13 @@ impl StreamCapture {
         let stop = shutdown.clone();
         drop(guard);
         self.pipeline.call_async(move |pipeline| {
-            let drain = Self::drain_recording(pipeline, &status, deadline, send);
+            // NULL cancels an in-flight clock wait. Disabling sync alone only
+            // affects future buffers, and a reader has no recording to finish.
+            let drain = if capture_only {
+                Ok(())
+            } else {
+                Self::drain_recording(pipeline, &status, deadline, send)
+            };
             let stopped = pipeline.set_state(State::Null);
             let outcome = match status.lock() {
                 Ok(mut state) => {
@@ -606,41 +620,53 @@ impl StreamCapture {
             let _ = done.send(outcome);
         });
 
-        let outcome = match result.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            Ok(outcome) => outcome,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(StreamCaptureError::SendEosError),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Even a non-serialized event can block in a third-party sink.
-                // Don't run it on the closing thread or hold the lifecycle lock.
-                let flushing = shutdown.clone();
-                let status = self.status.clone();
-                let (flushed, ack) = mpsc::channel();
-                self.appsink.call_async(move |_| {
-                    for pad in pads {
-                        let _ = pad.send_event(gstreamer::event::FlushStart::new());
-                    }
-                    // A single deadline controls both dispatch and the EOS wait.
-                    // Disconnect the waiter only after flushing the leaf sinks.
-                    // Otherwise NULL may race the flush and stall in PAUSED.
-                    if let Ok(mut state) = status.lock() {
-                        state.closing = None;
-                    }
-                    drop(flushing);
-                    let _ = flushed.send(());
-                });
-                let grace = Instant::now() + FLUSH_GRACE;
-                let _ = ack.recv_timeout(FLUSH_GRACE);
-                let _ = result.recv_timeout(grace.saturating_duration_since(Instant::now()));
-                Err(StreamCaptureError::CloseTimeout {
-                    timeout: CLOSE_EOS_TIMEOUT,
-                })
-            }
-        };
+        let outcome = Self::wait_for_close(result, deadline, |grace| {
+            // Even a non-serialized event can block in a third-party sink.
+            // Don't run it on the closing thread or hold the lifecycle lock.
+            let flushing = shutdown.clone();
+            let status = self.status.clone();
+            let (flushed, ack) = mpsc::channel();
+            self.appsink.call_async(move |_| {
+                for pad in pads {
+                    let _ = pad.send_event(gstreamer::event::FlushStart::new());
+                }
+                // A single deadline controls both dispatch and the EOS wait.
+                // Disconnect the waiter only after flushing the leaf sinks.
+                // Otherwise NULL may race the flush and stall in PAUSED.
+                if let Ok(mut state) = status.lock() {
+                    state.closing = None;
+                }
+                drop(flushing);
+                let _ = flushed.send(());
+            });
+            let _ = ack.recv_timeout(grace.saturating_duration_since(Instant::now()));
+        });
         self.appsink.set_sync(paced);
         self.appsink.set_drop(dropping);
         drop(shutdown);
         outcome
+    }
+
+    fn wait_for_close(
+        result: mpsc::Receiver<Result<(), StreamCaptureError>>,
+        deadline: Instant,
+        flush: impl FnOnce(Instant),
+    ) -> Result<(), StreamCaptureError> {
+        match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(outcome) => outcome,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(StreamCaptureError::SendEosError),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Flush and shutdown share one grace period. A late EOS or a
+                // failure while stopping is more informative than a timeout.
+                let grace = Instant::now() + FLUSH_GRACE;
+                flush(grace);
+                result
+                    .recv_timeout(grace.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Err(StreamCaptureError::CloseTimeout {
+                        timeout: CLOSE_EOS_TIMEOUT,
+                    }))
+            }
+        }
     }
 
     fn outputs(pipeline: &gstreamer::Pipeline) -> impl Iterator<Item = gstreamer::Element> {
@@ -1119,6 +1145,42 @@ mod tests {
     }
 
     #[test]
+    fn close_preserves_worker_result_during_flush_grace() {
+        // Force the deadline first, then complete the worker during the flush.
+        let finish = |outcome| {
+            let (done, result) = mpsc::channel();
+            StreamCapture::wait_for_close(result, Instant::now(), |_| {
+                done.send(outcome).unwrap();
+            })
+        };
+        assert!(finish(Ok(())).is_ok());
+        assert!(matches!(
+            finish(Err(StreamCaptureError::SendEosError)),
+            Err(StreamCaptureError::SendEosError)
+        ));
+    }
+
+    // Add a second sink so these tests exercise the recording shutdown path.
+    fn with_recording_branch(pipeline: &str) -> Result<StreamCapture, StreamCaptureError> {
+        StreamCapture::new(&pipeline.replace(
+            "appsink name=sink",
+            "tee name=t t. ! queue ! fakesink sync=false async=false t. ! queue ! appsink name=sink",
+        ))
+    }
+
+    fn wait_for_shutdown(capture: &StreamCapture) {
+        let deadline = Instant::now() + DEADLINE;
+        while capture.shutdown_pending.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "deferred shutdown did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(capture.pipeline.current_state(), State::Null);
+    }
+
+    #[test]
     fn close_interrupts_clock_wait_and_restart_receives_frames(
     ) -> Result<(), Box<dyn std::error::Error>> {
         check_clock_wait_recovery(CLOCK_WAIT_PIPELINE)
@@ -1136,7 +1198,7 @@ mod tests {
     }
 
     fn check_clock_wait_recovery(pipeline: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let capture = StreamCapture::new(pipeline)?;
+        let capture = with_recording_branch(pipeline)?;
         let source = capture.pipeline.by_name("src").ok_or("missing source")?;
         let sink = capture
             .appsink
@@ -1194,7 +1256,7 @@ mod tests {
             matches!(result, Err(StreamCaptureError::CloseTimeout { timeout }) if timeout == CLOSE_EOS_TIMEOUT),
             "expected EOS timeout, got {result:?}"
         );
-        assert_eq!(capture.pipeline.current_state(), gstreamer::State::Null);
+        wait_for_shutdown(&capture);
 
         sink.remove_probe(event_probe);
         source.set_property("timestamp-offset", 0i64);
@@ -1219,16 +1281,20 @@ mod tests {
 
     #[test]
     fn close_after_start_waits_for_async_preroll() -> Result<(), Box<dyn std::error::Error>> {
-        let capture = StreamCapture::new(
+        let capture = with_recording_branch(
             "videotestsrc is-live=true ! video/x-raw,format=RGB,width=4,height=4 ! \
              identity sleep-time=100000 ! appsink name=sink sync=false",
         )?;
         capture.start()?;
-        capture.close_with_eos(|pipeline| {
+        let sent = Arc::new(AtomicBool::new(false));
+        let flag = sent.clone();
+        capture.close_with_eos(move |pipeline| {
+            flag.store(true, Ordering::Release);
             let (_, current, pending) = pipeline.state(gstreamer::ClockTime::ZERO);
             (current, pending) == (gstreamer::State::Playing, gstreamer::State::VoidPending)
                 && pipeline.send_event(gstreamer::event::Eos::new())
         })?;
+        assert!(sent.load(Ordering::Acquire), "close skipped EOS");
         assert_eq!(capture.pipeline.current_state(), gstreamer::State::Null);
         Ok(())
     }
@@ -1240,15 +1306,20 @@ mod tests {
              appsink name=sink sync=false wait-on-eos=false",
         )?;
         capture.start()?;
-        // Fail close if it attempts to send EOS to a sink without preroll.
+        // A linked camera can stay silent indefinitely. There is no recording to drain.
+        let begin = Instant::now();
         capture.close_with_eos(|_| false)?;
+        assert!(
+            begin.elapsed() < Duration::from_secs(1),
+            "waited for camera preroll"
+        );
         assert_eq!(capture.pipeline.current_state(), gstreamer::State::Null);
         Ok(())
     }
 
     #[test]
     fn close_returns_while_eos_dispatch_is_stalled() -> Result<(), Box<dyn std::error::Error>> {
-        let capture = StreamCapture::new(
+        let capture = with_recording_branch(
             "videotestsrc is-live=true ! video/x-raw,format=RGB,width=4,height=4 ! \
              appsink name=sink sync=true async=false max-buffers=1 drop=false",
         )?;
@@ -1290,15 +1361,7 @@ mod tests {
         ));
 
         release.send(())?;
-        let deadline = Instant::now() + DEADLINE;
-        while capture.shutdown_pending.load(Ordering::Acquire) {
-            assert!(
-                Instant::now() < deadline,
-                "deferred shutdown did not finish"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(capture.pipeline.current_state(), gstreamer::State::Null);
+        wait_for_shutdown(&capture);
         capture.start()?;
         let deadline = Instant::now() + DEADLINE;
         loop {
@@ -1358,7 +1421,7 @@ mod tests {
     #[test]
     fn close_skips_eos_for_unlinked_source() -> Result<(), Box<dyn std::error::Error>> {
         // Model the period before a dynamic camera exposes its first source pad.
-        let capture = StreamCapture::new(
+        let capture = with_recording_branch(
             "appsrc name=src is-live=true videoconvert ! appsink name=sink sync=false",
         )?;
         capture.start()?;
@@ -1398,7 +1461,7 @@ mod tests {
 
     #[test]
     fn blocked_flush_cannot_hold_the_close_caller() -> Result<(), Box<dyn std::error::Error>> {
-        let capture = StreamCapture::new(CAPTURE_PIPELINE)?;
+        let capture = with_recording_branch(CAPTURE_PIPELINE)?;
         capture.start()?;
         let pad = capture.appsink.static_pad("sink").ok_or("missing pad")?;
         let (release, wake) = mpsc::channel();
@@ -1437,13 +1500,8 @@ mod tests {
         ));
         release.send(())?;
         resume.send(())?;
-        let end = Instant::now() + DEADLINE;
-        while capture.shutdown_pending.load(Ordering::Acquire) {
-            assert!(Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        wait_for_shutdown(&capture);
         pad.remove_probe(probe);
-        assert_eq!(capture.pipeline.current_state(), State::Null);
         Ok(())
     }
 }

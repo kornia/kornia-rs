@@ -554,7 +554,7 @@ impl VideoReader {
     ///
     /// # Errors
     ///
-    /// Returns [StreamCaptureError::CloseTimeout] when finalization exceeds
+    /// Returns [StreamCaptureError::CloseTimeout] when shutdown exceeds
     /// the deadline or [StreamCaptureError::ShutdownPending] during an earlier
     /// deferred stop. All [StreamCapture::close] errors are wrapped in [VideoReaderError].
     pub fn close(&self) -> Result<(), VideoReaderError> {
@@ -804,6 +804,8 @@ impl VideoReader {
     /// Sets the playback speed of the video.
     ///
     /// This performs a flushing seek and discards buffered pre-seek frames.
+    /// The rate affects delivery timing only after calling
+    /// [`set_realtime(true)`](Self::set_realtime). The default is unpaced.
     ///
     /// # Arguments
     ///
@@ -995,7 +997,6 @@ mod tests {
                 Grab::Pending => std::thread::sleep(Duration::from_millis(5)),
             }
         }
-        // Assert before close: close() sends its own EOS and would satisfy the assertion.
         assert!(saw_eos, "end-of-stream was not reported");
         reader.close()?;
         let image = image.ok_or("no grayscale frame received")?;
@@ -2196,6 +2197,48 @@ mod tests {
             }
             reader.close()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn video_reader_close_interrupts_slow_playback() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("slow.mov");
+        let mut writer =
+            VideoWriter::from_pipeline_description(RAW_MOV, &path, ImageFormat::Rgb8, 1, SIZE)?;
+        writer.start()?;
+        write_and_close(writer, &[0, 40, 80])?;
+        let mut reader = VideoReader::new(&path, ImageFormat::Rgb8)?;
+        reader.set_realtime(true)?;
+        reader.pause()?;
+        reader
+            .0
+            .pipeline
+            .state(gstreamer::ClockTime::from_seconds(5))
+            .0?;
+        reader.set_playback_speed(0.1)?;
+        let sink = reader.0.pipeline.by_name("sink").ok_or("missing sink")?;
+        let pad = sink.static_pad("sink").ok_or("missing pad")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = pad
+            .add_probe(gstreamer::PadProbeType::BUFFER, move |_, info| {
+                if info.buffer().and_then(|buffer| buffer.pts())
+                    == Some(gstreamer::ClockTime::SECOND)
+                {
+                    let _ = tx.send(());
+                }
+                gstreamer::PadProbeReturn::Ok
+            })
+            .ok_or("missing probe")?;
+        reader.start()?;
+        // The second frame is due ten seconds after the first, well past the close deadline.
+        rx.recv_timeout(Duration::from_secs(5))?;
+        pad.remove_probe(probe);
+        let begin = std::time::Instant::now();
+        reader.close()?;
+        assert!(begin.elapsed() < Duration::from_secs(3));
+        reader.start()?;
+        reader.close()?;
         Ok(())
     }
 
