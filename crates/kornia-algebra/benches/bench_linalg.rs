@@ -48,6 +48,24 @@ fn bench_svd3_f64(c: &mut Criterion) {
             let _ = std::hint::black_box(a2.svd());
         })
     });
+
+    // Dense input: the diagonal matrix above needs no Jacobi rotation.
+    let dense = Mat3F64::from_cols(
+        Vec3F64::new(0.8, -0.3, 0.5),
+        Vec3F64::new(0.2, 1.1, -0.7),
+        Vec3F64::new(-0.6, 0.4, 0.9),
+    );
+    let dense_faer = mat![[0.8, 0.2, -0.6], [-0.3, 1.1, 0.4], [0.5, -0.7, 0.9]];
+
+    group.bench_function(BenchmarkId::new("svd3_dense", ""), |b| {
+        b.iter(|| std::hint::black_box(svd::svd3_f64(std::hint::black_box(&dense))))
+    });
+
+    group.bench_function(BenchmarkId::new("svd3_faer_dense", ""), |b| {
+        b.iter(|| {
+            let _ = std::hint::black_box(std::hint::black_box(&dense_faer).svd());
+        })
+    });
 }
 
 fn bench_nearest_rotation(c: &mut Criterion) {
