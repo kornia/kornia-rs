@@ -195,6 +195,48 @@ fn partial_overlap_does_not_pull_the_plane_towards_a_second_surface() -> TestRes
     Ok(())
 }
 
+fn grid(height: f64) -> Vec<[f64; 3]> {
+    (0..9)
+        .map(|i| [(i % 3) as f64 - 1., (i / 3) as f64 - 1., height])
+        .collect()
+}
+
+// A far point without a match must not scale the rotation of the others.
+#[test]
+fn unmatched_points_do_not_change_the_solution() -> TestResult {
+    let target = PointCloud::new(grid(0.), None, Some(vec![I[2]; 9]));
+    let (s, c) = 0.12_f64.sin_cos();
+    let tilt = [[c, 0., s], [0., 1., 0.], [-s, 0., c]];
+    let solve = |points| {
+        let source = PointCloud::new(points, None, None);
+        icp_point_to_plane(&source, &target, tilt, [0.; 3], 0.25, criteria())
+    };
+    let mut outlier = grid(0.);
+    outlier.push([50., 0., 0.]);
+    let fit = solve(outlier)?;
+    assert!(fit.rmse < 1e-9, "{fit:?}");
+    assert_eq!(fit.translation, solve(grid(0.))?.translation);
+    Ok(())
+}
+
+// The first step lands on z=0, where every point finds a closer partner on
+// an x wall. Both sets have nine pairs and an RMSE of 0.1.
+#[test]
+fn new_partners_with_an_equal_error_are_not_convergence() -> TestResult {
+    let shift = |height, dx| {
+        grid(height)
+            .into_iter()
+            .map(move |[x, y, z]| [x + dx, y, z])
+    };
+    let points = shift(0., 0.2).chain(shift(-0.13, 0.1)).collect();
+    let normals = [vec![I[2]; 9], vec![I[0]; 9]].concat();
+    let target = PointCloud::new(points, None, Some(normals));
+    let source = PointCloud::new(grid(0.1), None, None);
+    let fit = icp_point_to_plane(&source, &target, I, [0.; 3], 0.4, criteria())?;
+    assert!(fit.rmse < 1e-9, "{fit:?}");
+    Ok(())
+}
+
 #[test]
 fn left_update_composes_with_a_non_identity_guess() -> TestResult {
     let (_, target) = corner([0.; 3], 1.);
@@ -315,7 +357,7 @@ fn requires_finite_data_and_at_least_one_usable_match() {
 fn distance_gate_is_given_in_cloud_units() -> TestResult {
     let p = PointCloud::new(vec![[0.; 3]], None, Some(vec![I[2]]));
     let fit = |radius| icp_point_to_plane(&p, &p, I, [0., 0., 0.5], radius, criteria());
-    for bad in [0., -1., f64::INFINITY, f64::NAN] {
+    for bad in [0., -1., 1e-200, 1e200, f64::INFINITY, f64::NAN] {
         assert!(matches!(fit(bad), Err(PointToPlaneError::InvalidDistance)));
     }
     assert!(matches!(

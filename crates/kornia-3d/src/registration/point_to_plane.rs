@@ -22,8 +22,8 @@ pub enum PointToPlaneError {
     /// The initial transform is not a finite rigid motion.
     #[error("invalid initial rotation or translation")]
     InvalidPose,
-    /// The correspondence radius is not positive and finite.
-    #[error("max_distance must be positive and finite")]
+    /// The correspondence radius or its square is not positive and finite.
+    #[error("max_distance and its square must be positive and finite")]
     InvalidDistance,
     /// An invalid stopping rule was supplied.
     #[error("the iteration limit must be positive and tolerance finite and non-negative")]
@@ -44,8 +44,13 @@ pub enum PointToPlaneError {
 /// A single plane constrains neither sliding within it nor rotation about its normal.
 ///
 /// A damped step must lower the squared error for the current pairs.
+/// Iteration stops when a step changes the RMSE by at most `tolerance` times
+/// its value, both for those pairs and for the updated ones.
 /// [`ICPResult::rmse`] uses the updated pairs at the returned pose, in the
-/// cloud's units. The stopping tolerance is relative to the previous RMSE.
+/// cloud's units.
+///
+/// `Ok` means neither convergence nor a fully constrained pose: one match is
+/// enough. Directions that the matches leave free stay near the initial pose.
 ///
 /// # Errors
 ///
@@ -72,7 +77,8 @@ pub fn icp_point_to_plane(
     max_distance: f64,
     criteria: ICPConvergenceCriteria,
 ) -> Result<ICPResult, PointToPlaneError> {
-    if !max_distance.is_finite() || max_distance <= 0. {
+    let max_squared = max_distance * max_distance;
+    if max_distance <= 0. || !max_squared.is_normal() {
         return Err(PointToPlaneError::InvalidDistance);
     }
     if criteria.max_iterations == 0 || !criteria.tolerance.is_finite() || criteria.tolerance < 0. {
@@ -94,29 +100,15 @@ pub fn icp_point_to_plane(
         return Err(PointToPlaneError::NonFinite);
     }
 
-    // Express rotation about the moved box centre, in units of arc length
-    // at its radius. Damping then depends on neither the map origin nor
-    // the choice of length unit.
-    let mut lo = SVecF64::<3>::from(source.points()[0]);
-    let mut hi = lo;
-    for &point in source.points() {
-        let p = SVecF64::<3>::from(point);
-        lo = lo.inf(&p);
-        hi = hi.sup(&p);
-    }
-    let center = Vec3F64::from_array((lo * 0.5 + hi * 0.5).into());
-    let radius = (hi - lo).norm() * 0.5;
-    let radius = if radius > 0. { radius } else { 1. };
-
     let mut matches = Vec::with_capacity(source.len());
-    let max_squared = max_distance * max_distance;
     let mut previous = f64::INFINITY;
+    let mut settled = false;
     let mut iterations = 0;
     let mut damping = 1e-6_f64;
     loop {
-        let pivot = pose * center;
         matches.clear();
-        let (mut h, mut g, mut cost) = (Mat6F64::zeros(), Vec6F64::zeros(), 0.);
+        let mut lo = SVecF64::<3>::from([f64::INFINITY; 3]);
+        let mut hi = -lo;
         for &s in source.points() {
             let p = pose * Vec3F64::from(s);
             if !p.to_array().iter().all(|x| x.is_finite()) {
@@ -136,15 +128,27 @@ pub fn icp_point_to_plane(
             }
             let n = (Vec3F64::from(normals[i]) / scale).normalize();
             let q = Vec3F64::from(target.points()[i]);
-            matches.push((p, q, n));
+            matches.push((Vec3F64::from(s), q, n));
+            lo = lo.inf(&p.to_array().into());
+            hi = hi.sup(&p.to_array().into());
+        }
+        if matches.is_empty() {
+            return Err(PointToPlaneError::NoCorrespondences);
+        }
+        // Express rotation about the centre of the matched points, in units of
+        // arc length at their radius. Damping then depends on neither the map
+        // origin, the length unit nor points without a match.
+        let pivot = Vec3F64::from_array((lo * 0.5 + hi * 0.5).into());
+        let radius = (hi - lo).norm() * 0.5;
+        let radius = if radius > 0. { radius } else { 1. };
+        let (mut h, mut g, mut cost) = (Mat6F64::zeros(), Vec6F64::zeros(), 0.);
+        for &(s, q, n) in &matches {
+            let p = pose * s;
             let r = n.dot(p - q);
             let j = plane_jacobian((p - pivot) / radius, n);
             h += j * j.transpose();
             g += j * r;
             cost += r * r;
-        }
-        if matches.is_empty() {
-            return Err(PointToPlaneError::NoCorrespondences);
         }
         if !cost.is_finite() || !h.trace().is_finite() {
             return Err(PointToPlaneError::NonFinite);
@@ -158,7 +162,7 @@ pub fn icp_point_to_plane(
         };
         if iterations == criteria.max_iterations
             || rmse == 0.
-            || (iterations > 0 && (previous - rmse).abs() <= criteria.tolerance * previous)
+            || (settled && (previous - rmse).abs() <= criteria.tolerance * previous)
         {
             return Ok(result());
         }
@@ -172,12 +176,18 @@ pub fn icp_point_to_plane(
                     Vec3F64::new(dx[0], dx[1], dx[2]) / radius,
                 );
                 step.t += pivot - step.r * pivot;
+                // Evaluate the pose to be returned, not the step on moved
+                // points: rounding there looks like progress near zero error.
+                let next = step * pose;
                 let trial = matches
                     .iter()
-                    .map(|&(p, q, n)| n.dot(step * p - q).powi(2))
+                    .map(|&(s, q, n)| n.dot(next * s - q).powi(2))
                     .sum::<f64>();
                 if trial < cost {
-                    pose = step * pose;
+                    // New pairs can have the same error as the old ones had
+                    // before the step, so compare over the old pairs as well.
+                    settled = 1. - (trial / cost).sqrt() <= criteria.tolerance;
+                    pose = next;
                     damping = (damping / 10.).max(1e-12);
                     break;
                 }
