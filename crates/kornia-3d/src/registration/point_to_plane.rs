@@ -1,0 +1,196 @@
+//! Point-to-plane registration of unorganized scans.
+
+use super::icp::{cholesky_step, plane_jacobian, ROTATION_TOL};
+use super::{ICPConvergenceCriteria, ICPResult};
+use crate::pointcloud::{filter::FilterError, PointCloud};
+use kiddo::SquaredEuclidean;
+use kornia_algebra::{Mat3F64, Mat6F64, SVecF64, Vec3F64, Vec6F64, SE3F64, SO3F64};
+
+/// Errors from [`icp_point_to_plane`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PointToPlaneError {
+    /// Invalid target geometry or attributes.
+    #[error(transparent)]
+    Target(#[from] FilterError),
+    /// The target does not contain normals.
+    #[error("supply target normals or estimate them before registration")]
+    MissingNormals,
+    /// No source point matched a target with a defined normal.
+    #[error("no point-to-plane correspondences")]
+    NoCorrespondences,
+    /// The initial transform is not a finite rigid motion.
+    #[error("invalid initial rotation or translation")]
+    InvalidPose,
+    /// The correspondence radius is not positive and finite.
+    #[error("max_distance must be positive and finite")]
+    InvalidDistance,
+    /// An invalid stopping rule was supplied.
+    #[error("the iteration limit must be positive and tolerance finite and non-negative")]
+    InvalidCriteria,
+    /// A point, normal or computed distance is not finite.
+    #[error("non-finite point, normal or distance in registration")]
+    NonFinite,
+}
+
+/// Align a source cloud to a target by Chen and Medioni point-to-plane ICP.
+///
+/// The initial rotation (row-major) and translation map source into target
+/// coordinates. A transformed point matches its closest target within
+/// `max_distance` (Euclidean distance in the cloud's units). Choose a radius
+/// that covers the initial alignment error but excludes unrelated surfaces.
+/// A zero target normal (e.g. from [`PointCloud::estimate_normals`]) skips
+/// the match. Other normals are normalized and may have either sign.
+/// A single plane constrains neither sliding within it nor rotation about its normal.
+///
+/// A damped step must lower the squared error for the current pairs.
+/// [`ICPResult::rmse`] uses the updated pairs at the returned pose, in the
+/// cloud's units. The stopping tolerance is relative to the previous RMSE.
+///
+/// # Errors
+///
+/// Returns [`PointToPlaneError`] for invalid inputs, missing target normals,
+/// non-finite coordinates or normals, or no usable matches.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::{pointcloud::PointCloud, registration::{icp_point_to_plane, ICPConvergenceCriteria}};
+/// let mut target = PointCloud::new(vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], None, None);
+/// target.estimate_normals(3)?;
+/// let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+/// let criteria = ICPConvergenceCriteria { max_iterations: 10, tolerance: 1e-8 };
+/// let fit = icp_point_to_plane(&target, &target, identity, [0., 0., 0.1], 0.2, criteria)?;
+/// assert!(fit.rmse < 1e-8);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn icp_point_to_plane(
+    source: &PointCloud,
+    target: &PointCloud,
+    initial_rot: [[f64; 3]; 3],
+    initial_trans: [f64; 3],
+    max_distance: f64,
+    criteria: ICPConvergenceCriteria,
+) -> Result<ICPResult, PointToPlaneError> {
+    if !max_distance.is_finite() || max_distance <= 0. {
+        return Err(PointToPlaneError::InvalidDistance);
+    }
+    if criteria.max_iterations == 0 || !criteria.tolerance.is_finite() || criteria.tolerance < 0. {
+        return Err(PointToPlaneError::InvalidCriteria);
+    }
+    let [a, b, c] = initial_rot.map(Vec3F64::from);
+    let rot = SO3F64::try_from_matrix(&Mat3F64::from_cols(a, b, c).transpose(), ROTATION_TOL)
+        .map_err(|_| PointToPlaneError::InvalidPose)?;
+    if !initial_trans.iter().all(|x| x.is_finite()) {
+        return Err(PointToPlaneError::InvalidPose);
+    }
+    let mut pose = SE3F64::new(rot, initial_trans.into());
+    if source.is_empty() || target.is_empty() {
+        return Err(PointToPlaneError::NoCorrespondences);
+    }
+    let normals = target.normals().ok_or(PointToPlaneError::MissingNormals)?;
+    let tree = target.search_tree()?;
+    if !normals.iter().flatten().all(|x| x.is_finite()) {
+        return Err(PointToPlaneError::NonFinite);
+    }
+
+    // Express rotation about the moved box centre, in units of arc length
+    // at its radius. Damping then depends on neither the map origin nor
+    // the choice of length unit.
+    let mut lo = SVecF64::<3>::from(source.points()[0]);
+    let mut hi = lo;
+    for &point in source.points() {
+        let p = SVecF64::<3>::from(point);
+        lo = lo.inf(&p);
+        hi = hi.sup(&p);
+    }
+    let center = Vec3F64::from_array((lo * 0.5 + hi * 0.5).into());
+    let radius = (hi - lo).norm() * 0.5;
+    let radius = if radius > 0. { radius } else { 1. };
+
+    let mut matches = Vec::with_capacity(source.len());
+    let max_squared = max_distance * max_distance;
+    let mut previous = f64::INFINITY;
+    let mut iterations = 0;
+    let mut damping = 1e-6_f64;
+    loop {
+        let pivot = pose * center;
+        matches.clear();
+        let (mut h, mut g, mut cost) = (Mat6F64::zeros(), Vec6F64::zeros(), 0.);
+        for &s in source.points() {
+            let p = pose * Vec3F64::from(s);
+            if !p.to_array().iter().all(|x| x.is_finite()) {
+                return Err(PointToPlaneError::NonFinite);
+            }
+            let hit = tree.nearest_one::<SquaredEuclidean>(&p.to_array());
+            if !hit.distance.is_finite() {
+                return Err(PointToPlaneError::NonFinite);
+            }
+            if hit.distance > max_squared {
+                continue;
+            }
+            let i = hit.item as usize;
+            let scale = normals[i].map(f64::abs).into_iter().fold(0., f64::max);
+            if scale == 0. {
+                continue;
+            }
+            let n = (Vec3F64::from(normals[i]) / scale).normalize();
+            let q = Vec3F64::from(target.points()[i]);
+            matches.push((p, q, n));
+            let r = n.dot(p - q);
+            let j = plane_jacobian((p - pivot) / radius, n);
+            h += j * j.transpose();
+            g += j * r;
+            cost += r * r;
+        }
+        if matches.is_empty() {
+            return Err(PointToPlaneError::NoCorrespondences);
+        }
+        if !cost.is_finite() || !h.trace().is_finite() {
+            return Err(PointToPlaneError::NonFinite);
+        }
+        let rmse = (cost / matches.len() as f64).sqrt();
+        let result = || ICPResult {
+            rotation: pose.r.matrix().transpose().to_cols_array_2d(),
+            translation: pose.t.to_array(),
+            num_iterations: iterations,
+            rmse,
+        };
+        if iterations == criteria.max_iterations
+            || rmse == 0.
+            || (iterations > 0 && (previous - rmse).abs() <= criteria.tolerance * previous)
+        {
+            return Ok(result());
+        }
+        // Levenberg damping on every axis, including an unobservable one
+        // with zero diagonal. Keep the associations fixed across retries.
+        loop {
+            let regularized = h + Mat6F64::identity() * (damping * (h.trace() / 6.));
+            if let Some(dx) = cholesky_step(&regularized, &g) {
+                let mut step = SE3F64::exp(
+                    Vec3F64::new(dx[3], dx[4], dx[5]),
+                    Vec3F64::new(dx[0], dx[1], dx[2]) / radius,
+                );
+                step.t += pivot - step.r * pivot;
+                let trial = matches
+                    .iter()
+                    .map(|&(p, q, n)| n.dot(step * p - q).powi(2))
+                    .sum::<f64>();
+                if trial < cost {
+                    pose = step * pose;
+                    damping = (damping / 10.).max(1e-12);
+                    break;
+                }
+            }
+            if damping >= 1e6 {
+                return Ok(result());
+            }
+            damping *= 10.;
+        }
+        previous = rmse;
+        iterations += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests;

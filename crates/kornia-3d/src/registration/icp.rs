@@ -76,7 +76,7 @@ const MIN_INLIERS: usize = 6;
 
 /// Largest entry of `|R^T R - I|` and of `|det R - 1|` for a prior rotation to count as one.
 /// Loose enough for a rotation rounded through `f32`.
-const ROTATION_TOL: f64 = 1e-6;
+pub(super) const ROTATION_TOL: f64 = 1e-6;
 
 /// Parameters of [`icp_projective_plane`].
 ///
@@ -934,12 +934,11 @@ pub(crate) fn for_each_correspondence(
         });
         // the interpolated target is held fixed within an iteration, as the nearest one is;
         // see the re-associating half of `information_matches_finite_difference_hessian`
-        let pxn = p.cross(n_t);
         visit(&Correspondence {
             src_idx,
             v_t,
             n_t,
-            j: Vec6F64::new(pxn.x, pxn.y, pxn.z, n_t.x, n_t.y, n_t.z),
+            j: plane_jacobian(p, n_t),
             r: n_t.dot(diff),
             sigma,
         });
@@ -999,7 +998,7 @@ fn check_inliers(eqs: &NormalEquations) -> Result<(), RgbdIcpError> {
 }
 
 /// Solves `A x = -b` by Cholesky, or `None` on a collapsed pivot (see [`PIVOT_RTOL`]).
-fn cholesky_step(a: &Mat6F64, b: &Vec6F64) -> Option<Vec6F64> {
+pub(super) fn cholesky_step(a: &Mat6F64, b: &Vec6F64) -> Option<Vec6F64> {
     let chol = a.cholesky()?;
     // the pivots of the factorisation are the squared diagonal of L
     let l = chol.l_dirty();
@@ -1012,6 +1011,12 @@ fn cholesky_step(a: &Mat6F64, b: &Vec6F64) -> Option<Vec6F64> {
                 .all(|i| l[(i, i)] * l[(i, i)] >= PIVOT_RTOL * max_diag)
     };
     (block_ok(0..3) && block_ok(3..6)).then(|| chol.solve(&(-b)))
+}
+
+/// Derivative of `n · (p - q)` at the moved point, under a left pose update.
+pub(super) fn plane_jacobian(p: Vec3F64, n: Vec3F64) -> Vec6F64 {
+    let w = p.cross(n);
+    Vec6F64::new(w.x, w.y, w.z, n.x, n.y, n.z)
 }
 
 /// Prior rows in information form, at the estimate `(R, t)` of `T_target_source`.
