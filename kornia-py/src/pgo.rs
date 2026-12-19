@@ -5,7 +5,7 @@
 
 use kornia_3d::pgo::{pose_graph_optimize as rs_pgo, PgoEdge, PgoParams};
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat3F64, Vec3AF32, Vec3F64, SE3F32, SO3F32};
+use kornia_algebra::{Mat3F64, Vec3F64, SE3F64, SO3F64};
 use numpy::{PyArray, PyArray2, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
@@ -21,17 +21,15 @@ fn pose_from_slice(r: &[f64], t: &[f64]) -> Pose3d {
     Pose3d::new(rotation, Vec3F64::new(t[0], t[1], t[2]))
 }
 
-/// Build an [`SE3F32`] (camera-to-camera relative transform) from (3, 3) row-major
+/// Build an [`SE3F64`] (camera-to-camera relative transform) from (3, 3) row-major
 /// rotation + (3,) translation slices.
-fn se3_from_slice(r: &[f64], t: &[f64]) -> SE3F32 {
-    use kornia_algebra::Mat3AF32;
-    let r_mat = Mat3AF32::from_cols(
-        Vec3AF32::new(r[0] as f32, r[3] as f32, r[6] as f32),
-        Vec3AF32::new(r[1] as f32, r[4] as f32, r[7] as f32),
-        Vec3AF32::new(r[2] as f32, r[5] as f32, r[8] as f32),
+fn se3_from_slice(r: &[f64], t: &[f64]) -> SE3F64 {
+    let r_mat = Mat3F64::from_cols(
+        Vec3F64::new(r[0], r[3], r[6]),
+        Vec3F64::new(r[1], r[4], r[7]),
+        Vec3F64::new(r[2], r[5], r[8]),
     );
-    let so3 = SO3F32::from_matrix(&r_mat);
-    SE3F32::new(so3, Vec3AF32::new(t[0] as f32, t[1] as f32, t[2] as f32))
+    SE3F64::new(SO3F64::from_matrix(&r_mat), Vec3F64::new(t[0], t[1], t[2]))
 }
 
 /// Solve a pose graph.
@@ -42,12 +40,15 @@ fn se3_from_slice(r: &[f64], t: &[f64]) -> SE3F32 {
 ///     edges: `(E, 15)` float64 — per row
 ///         `[pose_a, pose_b, R(9 row-major), t(3), weight]`
 ///         where `R` and `t` form `T_ab_meas` = transform from cam_a to cam_b.
+///         A negative weight raises `ValueError`; a zero weight ignores the edge.
 ///     fixed_pose_indices: list[int] — poses to hold constant (e.g. `[0]`
 ///         to anchor the gauge).
-///     max_iterations: LM iteration cap (default 30).
+///     max_iterations: maximum LM trials, accepted plus rejected (default 30).
 ///
 /// Returns:
-///     `(rotations_opt, translations_opt, iterations, converged)`.
+///     `(rotations_opt, translations_opt, iterations, converged)`, where
+///     `iterations` counts LM trials (accepted plus rejected). Costs are not
+///     exposed; use the Rust API for `initial_cost` and `final_cost`.
 #[pyfunction(name = "pose_graph_optimize")]
 #[pyo3(signature = (rotations, translations, edges, fixed_pose_indices, max_iterations=30))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -103,8 +104,21 @@ pub fn pose_graph_optimize_py<'py>(
     let mut edge_vec: Vec<PgoEdge> = Vec::with_capacity(n_edges);
     for i in 0..n_edges {
         let off = i * 15;
-        let pose_a = e_data[off] as usize;
-        let pose_b = e_data[off + 1] as usize;
+        let raw_a = e_data[off];
+        let raw_b = e_data[off + 1];
+        if !raw_a.is_finite()
+            || !raw_b.is_finite()
+            || raw_a < 0.0
+            || raw_b < 0.0
+            || raw_a.fract() != 0.0
+            || raw_b.fract() != 0.0
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "edge {i} has an invalid pose index (a={raw_a}, b={raw_b})"
+            )));
+        }
+        let pose_a = raw_a as usize;
+        let pose_b = raw_b as usize;
         if pose_a >= n_poses || pose_b >= n_poses {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "edge {i} has out-of-range pose index (a={pose_a}, b={pose_b}, n={n_poses})"
@@ -112,7 +126,7 @@ pub fn pose_graph_optimize_py<'py>(
         }
         let r = &e_data[off + 2..off + 11];
         let t = &e_data[off + 11..off + 14];
-        let weight = e_data[off + 14] as f32;
+        let weight = e_data[off + 14];
         edge_vec.push(PgoEdge {
             pose_a,
             pose_b,
@@ -125,7 +139,8 @@ pub fn pose_graph_optimize_py<'py>(
         max_iterations,
         ..Default::default()
     };
-    let result = rs_pgo(&poses, &edge_vec, &fixed_pose_indices, &params)
+    let result = py
+        .detach(|| rs_pgo(&poses, &edge_vec, &fixed_pose_indices, &params))
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))?;
 
     // Pack output (R, t).

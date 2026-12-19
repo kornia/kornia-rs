@@ -1299,8 +1299,9 @@ fn sparse_llt_solve(
 ///
 /// This solver damps ELLIPSOIDALLY — `A += λ·diag(A)`, `C += λ·diag(C)`, the diagonal clamped to
 /// `[MIN_LM_DIAGONAL, MAX_LM_DIAGONAL]`, as Ceres' `LevenbergMarquardtStrategy` does. `λ` is
-/// therefore DIMENSIONLESS: a fraction of the local curvature. [`crate::ba::bundle_adjust`] (and
-/// `pgo`, and `pnp::refine`) still damp `JᵀJ + λ·I`, where `λ` carries the units of `JᵀJ`. The
+/// therefore DIMENSIONLESS: a fraction of the local curvature. [`crate::ba::bundle_adjust`] and
+/// `pnp::refine` still damp `JᵀJ + λ·I`, where `λ` carries the units of `JᵀJ`; `pgo` damps
+/// `λ·diag(H)` like this solver. The
 /// same `BaParams { initial_lambda: 1e-3, .. }` is a ~0.1% relative damping here and an absolute
 /// `1e-3` there; do not port a tuned value between the two.
 ///
