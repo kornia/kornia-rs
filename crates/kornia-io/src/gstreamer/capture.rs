@@ -573,14 +573,7 @@ impl StreamCapture {
 
         let status = self.status.clone();
         let had_error = self.status()?.error.is_some();
-        // Count pipeline outputs, not internal sinks such as rtspsrc's RTCP
-        // transport. A recording bin is itself a sink at this level.
-        let appsink = self.appsink.upcast_ref::<gstreamer::Element>();
-        let capture_only = self
-            .pipeline
-            .iterate_sinks()
-            .into_iter()
-            .all(|sink| matches!(sink, Ok(ref sink) if sink == appsink));
+        let capture_only = self.is_only_sink(self.pipeline.upcast_ref());
         let pads: Vec<_> = Self::outputs(&self.pipeline)
             .flat_map(|sink| sink.sink_pads())
             .collect();
@@ -667,6 +660,19 @@ impl StreamCapture {
                     }))
             }
         }
+    }
+
+    // Follow a single output through nested bins. Recursing into every
+    // element would also count internal RTSP transport sinks as recorders.
+    fn is_only_sink(&self, bin: &gstreamer::Bin) -> bool {
+        let mut sinks = bin.iterate_sinks().into_iter();
+        let (Some(Ok(sink)), None) = (sinks.next(), sinks.next()) else {
+            return false;
+        };
+        &sink == self.appsink.upcast_ref::<gstreamer::Element>()
+            || sink
+                .downcast_ref::<gstreamer::Bin>()
+                .is_some_and(|child| self.is_only_sink(child))
     }
 
     fn outputs(pipeline: &gstreamer::Pipeline) -> impl Iterator<Item = gstreamer::Element> {
@@ -1301,19 +1307,21 @@ mod tests {
 
     #[test]
     fn close_after_start_skips_eos_without_preroll() -> Result<(), Box<dyn std::error::Error>> {
-        let capture = StreamCapture::new(
+        let pipeline =
             "appsrc name=src is-live=true format=time ! video/x-raw,format=RGB,width=4,height=4 ! \
-             appsink name=sink sync=false wait-on-eos=false",
-        )?;
-        capture.start()?;
-        // A linked camera can stay silent indefinitely. There is no recording to drain.
-        let begin = Instant::now();
-        capture.close_with_eos(|_| false)?;
-        assert!(
-            begin.elapsed() < Duration::from_secs(1),
-            "waited for camera preroll"
-        );
-        assert_eq!(capture.pipeline.current_state(), gstreamer::State::Null);
+             appsink name=sink sync=false wait-on-eos=false";
+        for description in [pipeline, &format!("pipeline.( bin.( {pipeline} ) )")] {
+            let capture = StreamCapture::new(description)?;
+            capture.start()?;
+            // A linked camera can stay silent indefinitely. There is no recording to drain.
+            let begin = Instant::now();
+            capture.close_with_eos(|_| false)?;
+            assert!(
+                begin.elapsed() < Duration::from_secs(1),
+                "waited for camera preroll in {description}"
+            );
+            assert_eq!(capture.pipeline.current_state(), State::Null);
+        }
         Ok(())
     }
 
