@@ -87,6 +87,10 @@ pub const MORPH_MAX_TAPS: usize = 1024;
 /// kernels.
 const MORPH_MAX_OFFSET: i32 = 1 << 15;
 
+/// Longest box side the separable kernels fully unroll; a longer side folds in
+/// a loop. Unrolled, a 1×1025 box took ~48 s to compile on a Tesla T4.
+const SEP_MAX_UNROLLED: usize = 65;
+
 /// Refuses a tap offset that could overflow the generated kernels' `int`
 /// arithmetic on a `width` x `height` image.
 ///
@@ -705,7 +709,7 @@ pub fn launch_morphology_u8_cuda(
 /// `map_index` semantics; the horizontal pass resolves x borders, the
 /// vertical pass y borders, which matches the 2D border sampling of the
 /// direct kernel for every padding mode (each axis' index mapping is
-/// independent).
+/// independent). A side longer than [`SEP_MAX_UNROLLED`] folds in a loop.
 fn morph_sep_src(dx_lo: i32, dx_hi: i32, dy_lo: i32, dy_hi: i32, op: MorphOp) -> String {
     let (vfold, vinit, sfold, sinit) = match op {
         MorphOp::Dilate => ("__vmaxu4", "0u", "max", "0u"),
@@ -714,8 +718,10 @@ fn morph_sep_src(dx_lo: i32, dx_hi: i32, dy_lo: i32, dy_hi: i32, op: MorphOp) ->
     let span = (dx_hi - dx_lo) as usize;
     let rn = span.div_ceil(4) + 1;
     let wn = rn + 1;
+    let unroll_x = span < SEP_MAX_UNROLLED;
+    let unroll_y = ((dy_hi - dy_lo) as usize) < SEP_MAX_UNROLLED;
     let mut h_folds = String::new();
-    for dx in dx_lo..=dx_hi {
+    for dx in (dx_lo..=dx_hi).filter(|_| unroll_x) {
         let o = (dx - dx_lo) as usize;
         let (wi, rem) = (o / 4, o % 4);
         if rem == 0 {
@@ -730,11 +736,11 @@ fn morph_sep_src(dx_lo: i32, dx_hi: i32, dy_lo: i32, dy_hi: i32, op: MorphOp) ->
         }
     }
     let mut w_loads = String::new();
-    for i in 0..wn {
+    for i in (0..wn).filter(|_| unroll_x) {
         let _ = writeln!(w_loads, "        unsigned int W{i} = __ldg(wp + {i});");
     }
     let mut r_norms = String::new();
-    for i in 0..rn {
+    for i in (0..rn).filter(|_| unroll_x) {
         let _ = writeln!(
             r_norms,
             "        unsigned int R{i} = __byte_perm(W{i}, W{}, sel_n);",
@@ -742,11 +748,23 @@ fn morph_sep_src(dx_lo: i32, dx_hi: i32, dy_lo: i32, dy_hi: i32, op: MorphOp) ->
         );
     }
     let mut v_folds = String::new();
-    for dy in dy_lo..=dy_hi {
+    for dy in (dy_lo..=dy_hi).filter(|_| unroll_y) {
         let _ = writeln!(
             v_folds,
             "        acc = {vfold}(acc, __ldg((const unsigned int*)(tmp + \
              (size_t)(y + ({dy})) * width) + xw));"
+        );
+    }
+    if !unroll_x {
+        (r_norms, h_folds) = sep_row_loop(span, vfold);
+    }
+    if !unroll_y {
+        v_folds = format!(
+            "        #pragma unroll 4
+        for (int dy = {dy_lo}; dy <= {dy_hi}; ++dy) {{
+            acc = {vfold}(acc, __ldg((const unsigned int*)(tmp + (size_t)(y + dy) * width) + xw));
+        }}
+"
         );
     }
 
@@ -854,6 +872,44 @@ extern "C" __global__ void morph_sep_v(
         neg_dy_lo = -dy_lo,
         load_span = 4 * wn as i64,
     )
+}
+
+/// Row-pass folds for a side longer than [`SEP_MAX_UNROLLED`]: four windows
+/// per loop step with only two words live, then the last 1-3 windows. Max and
+/// min fold in any order, so this equals the unrolled fold. Returns the lines
+/// that go before and after the `acc` declaration.
+fn sep_row_loop(span: usize, vfold: &str) -> (String, String) {
+    let (groups, tail) = ((span + 1) / 4, (span + 1) % 4);
+    let fold = |o: usize, pad: &str| match o {
+        0 => format!("{pad}acc = {vfold}(acc, Ra);\n"),
+        _ => format!(
+            "{pad}acc = {vfold}(acc, __byte_perm(Ra, Rb, 0x{:04x}u));\n",
+            0x3210 + 0x1111 * o
+        ),
+    };
+    let step: String = (0..4).map(|o| fold(o, "            ")).collect();
+    let mut folds = format!(
+        "        #pragma unroll 4
+        for (int i = 0; i < {groups}; ++i) {{
+            Wb = Wc;
+            Wc = __ldg(wp + i + 2);
+            unsigned int Rb = __byte_perm(Wb, Wc, sel_n);
+{step}            Ra = Rb;
+        }}
+"
+    );
+    if tail > 1 {
+        let next = groups + 2;
+        let _ = writeln!(
+            folds,
+            "        unsigned int Rb = __byte_perm(Wc, __ldg(wp + {next}), sel_n);"
+        );
+    }
+    folds.extend((0..tail).map(|o| fold(o, "        ")));
+    let head = "        unsigned int Wb = __ldg(wp), Wc = __ldg(wp + 1);
+        unsigned int Ra = __byte_perm(Wb, Wc, sel_n);
+";
+    (head.to_string(), folds)
 }
 
 #[cfg(test)]

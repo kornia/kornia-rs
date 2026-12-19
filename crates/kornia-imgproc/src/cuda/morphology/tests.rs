@@ -1,17 +1,19 @@
 use super::{
-    check_offsets, is_full_box, launch_morphology_u8_cuda, MorphBorder, MorphOp, MORPH_MAX_OFFSET,
+    check_offsets, is_full_box, launch_morphology_u8_cuda, morph_sep_src, MorphBorder, MorphOp,
+    MORPH_MAX_OFFSET, SEP_MAX_UNROLLED,
 };
 use crate::cuda::color::test_utils::{default_stream, pattern_u8};
 use cudarc::driver::{CudaContext, CudaStream};
 use std::sync::Arc;
 
-/// Dilates a one-channel image on the device with replicate borders and
+/// Runs `op` on a one-channel image on the device with replicate borders and
 /// compares it with a host fold over the same taps.
-fn assert_dilate_matches_host(
+fn assert_matches_host(
     ctx: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
     (w, h): (usize, usize),
     taps: &[i32],
+    op: MorphOp,
 ) {
     let src = pattern_u8(w * h);
     let d_src = stream.clone_htod(&src).unwrap();
@@ -27,7 +29,7 @@ fn assert_dilate_matches_host(
         1,
         taps,
         &cval,
-        MorphOp::Dilate,
+        op,
         MorphBorder::Replicate,
         None,
     )
@@ -35,19 +37,23 @@ fn assert_dilate_matches_host(
     stream.synchronize().unwrap();
 
     let clamp = |v: i64, len: usize| v.clamp(0, len as i64 - 1) as usize;
-    let mut expected = vec![0u8; w * h];
+    let (init, fold): (u8, fn(u8, u8) -> u8) = match op {
+        MorphOp::Dilate => (0, u8::max),
+        MorphOp::Erode => (255, u8::min),
+    };
+    let mut expected = vec![init; w * h];
     for y in 0..h {
         for x in 0..w {
             for tap in taps.chunks_exact(2) {
                 let sy = clamp(y as i64 + i64::from(tap[0]), h);
                 let sx = clamp(x as i64 + i64::from(tap[1]), w);
-                expected[y * w + x] = expected[y * w + x].max(src[sy * w + sx]);
+                expected[y * w + x] = fold(expected[y * w + x], src[sy * w + sx]);
             }
         }
     }
     let got = stream.clone_dtoh(&d_dst).unwrap();
     let mismatch = got.iter().zip(&expected).position(|(a, b)| a != b);
-    assert_eq!(mismatch, None, "first wrong pixel index, {w}x{h}");
+    assert_eq!(mismatch, None, "first wrong pixel index, {w}x{h} {op:?}");
 }
 
 /// With every `dx` negative, the last word of a row is readable but must
@@ -58,7 +64,13 @@ fn assert_dilate_matches_host(
 fn shifted_box_row_pass_stays_in_its_row() {
     let stream = default_stream();
     let taps: Vec<i32> = (-7..=-3).flat_map(|dx| [0, dx]).collect();
-    assert_dilate_matches_host(stream.context(), &stream, (65537, 64), &taps);
+    assert_matches_host(
+        stream.context(),
+        &stream,
+        (65537, 64),
+        &taps,
+        MorphOp::Dilate,
+    );
 }
 
 /// Both kernel caches are keyed by context: the same elements work on a
@@ -75,8 +87,8 @@ fn cached_kernels_are_per_device() {
     for ordinal in 0..2 {
         let ctx = CudaContext::new(ordinal).unwrap();
         let stream = ctx.default_stream();
-        assert_dilate_matches_host(&ctx, &stream, (32, 16), &row);
-        assert_dilate_matches_host(&ctx, &stream, (32, 16), &column);
+        assert_matches_host(&ctx, &stream, (32, 16), &row, MorphOp::Dilate);
+        assert_matches_host(&ctx, &stream, (32, 16), &column, MorphOp::Dilate);
     }
 }
 
@@ -113,4 +125,51 @@ fn full_box_needs_every_offset_once() {
     let centre = taps.chunks_exact(2).position(|p| p == [0, 0]).unwrap();
     taps[2 * centre + 1] = 1;
     assert!(!is_full_box(&taps, ext));
+}
+
+/// Full box with rows `dy` and columns `dx`, as `(dy, dx)` pairs.
+fn box_taps(dy: std::ops::RangeInclusive<i32>, dx: std::ops::RangeInclusive<i32>) -> Vec<i32> {
+    dy.flat_map(|y| dx.clone().flat_map(move |x| [y, x]))
+        .collect()
+}
+
+/// A box side above `SEP_MAX_UNROLLED` folds in a loop. Sides 67 to 70 end
+/// the row loop with each tail length (side mod 4); the odd image width
+/// puts row starts at every word alignment; one-sided offsets shift the
+/// window off the centre. Both passes must still equal the host fold.
+#[test]
+fn boxes_above_the_unroll_limit_match_host() {
+    let stream = default_stream();
+    let ctx = stream.context();
+    for op in [MorphOp::Dilate, MorphOp::Erode] {
+        for dx in [-33..=33, -34..=33, -34..=34, -35..=34, 10..=90, -90..=-10] {
+            assert_matches_host(ctx, &stream, (301, 7), &box_taps(0..=0, dx), op);
+        }
+        assert_matches_host(ctx, &stream, (1201, 3), &box_taps(0..=0, -512..=512), op);
+        assert_matches_host(ctx, &stream, (64, 1100), &box_taps(-512..=512, 0..=0), op);
+        assert_matches_host(ctx, &stream, (160, 120), &box_taps(-34..=34, -35..=34), op);
+    }
+}
+
+/// The generated source stays small past the unroll limit (a 1x1025 box
+/// took ~48 s to compile unrolled), and is unchanged up to it.
+#[test]
+fn separable_source_loops_past_the_unroll_limit() {
+    let half = SEP_MAX_UNROLLED as i32 / 2;
+    let at_limit = morph_sep_src(-half, half, -half, half, MorphOp::Dilate);
+    assert!(!at_limit.contains("#pragma unroll 4"));
+    for (dx, dy) in [
+        (half + 1, 0),
+        (0, half + 1),
+        (512, 512),
+        (MORPH_MAX_OFFSET, 0),
+    ] {
+        let src = morph_sep_src(-dx, dx, -dy, dy, MorphOp::Erode);
+        assert!(src.contains("#pragma unroll 4"), "{dx} {dy}");
+        assert!(
+            src.len() <= at_limit.len(),
+            "{dx} {dy}: {} bytes",
+            src.len()
+        );
+    }
 }
