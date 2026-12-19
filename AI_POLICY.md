@@ -86,14 +86,15 @@ also limits which models may write `risk:high` code.
 ## 6. Ask to be assigned before you work
 
 - Check the assignees, recent comments and linked pull requests first. Ask on the issue to be
-  assigned, with a one-line plan, and wait. Work starts when a core maintainer assigns the issue
+  assigned, with a short plan, and wait. Work starts when a core maintainer assigns the issue
   to you. Asking first gives no right to the issue. A request with no answer after 14 days has
   lapsed; ask again if you still want it.
-- A core maintainer assigns or unassigns issues, in person or through their agent (section 3).
-  The agent assigns only a request that meets the eligibility rules and the plan rubric in
-  [CONTRIBUTING.md](CONTRIBUTING.md#ask-to-be-assigned), and answers one that does not with a
-  line naming what is missing. `risk:high` issues are assigned in person. No other agent assigns
-  or unassigns; it may mark a request with the `assignment:requested` label.
+- A core maintainer assigns or unassigns issues. Their agent (section 3) may assign, never
+  unassign: only a request that meets the eligibility rules and the plan rubric in
+  [CONTRIBUTING.md](https://github.com/kornia/.github/blob/main/CONTRIBUTING.md#ask-to-be-assigned),
+  and it answers one that does not with a line naming what is missing. `risk:high` issues are
+  assigned in person. No other agent assigns or unassigns. A core maintainer's agent may also
+  mark a request with the `assignment:requested` label.
   In kornia-rs and kornia-slam a core maintainer's own pull request assigns its unassigned
   linked issues in that repository to them automatically.
 - An issue assigned only to core maintainers is reserved: it is not open for requests or outside

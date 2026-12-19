@@ -77,8 +77,8 @@ gh issue list --repo kornia/kornia-rs --search 'is:open label:lane:imgproc label
   workflow keeps it: assigning replaces `triage`, `assignment:requested` and `status:ready`
   with it, and removing the last assignee turns it into `status:ready`. `status:blocked` and
   `status:needs-data` stay on an assigned issue and take its place.
-- `assignment:requested`: someone asked to be assigned; a core maintainer decides. No answer
-  after 14 days means not now.
+- `assignment:requested`: someone asked to be assigned and their plan fell short of the
+  rubric; it waits for a revised plan. Removed after 14 days if no one was assigned.
 - `status:needs-data`: the decision needs benchmark or dataset runs; a maintainer runs or
   schedules them.
 - `size:S/M/L`: under a day, a few days, a week or more.
@@ -99,7 +99,8 @@ New roadmap work uses the **Roadmap item** issue form. Record dependencies as na
   [org CONTRIBUTING.md](https://github.com/kornia/.github/blob/main/CONTRIBUTING.md#ask-to-be-assigned):
   name the files or functions you will touch and the helpers you will reuse, the test (and for
   a speed claim the benchmark and machine) that proves it, the part of the issue you take, and
-  any hardware the issue requires. A request that falls short gets one line naming what is
+  any hardware the issue or a maintainer on it requires (for example ARM or a GPU for a
+  kernel). A request that falls short gets one line naming what is
   missing; ask again with a better plan. Eligibility: a `help wanted` or `good first issue`
   issue with no assignee; you hold fewer than 2 open assignments and 3 open PRs; a
   `good first issue` only if you have no merged PR here. Asking gives no right to the issue; no
