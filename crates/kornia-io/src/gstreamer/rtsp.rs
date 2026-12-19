@@ -3,7 +3,7 @@ use std::any::Any;
 use crate::stream::{
     camera::{CameraCapture, CameraCaptureConfig},
     error::StreamCaptureError,
-    quote_pipeline_value,
+    quote_pipeline_value, CAMERA_SINK,
 };
 
 /// A configuration object for capturing frames from a Rtsp camera.
@@ -111,7 +111,7 @@ pub fn rtsp_camera_pipeline_description(
 ) -> Result<String, StreamCaptureError> {
     let url = quote_pipeline_value(url)?;
     Ok(format!(
-        "rtspsrc location={url} latency={latency} ! rtph264depay ! avdec_h264 ! videoconvert ! video/x-raw,format=RGB ! appsink name=sink"
+        "rtspsrc location={url} latency={latency} ! rtph264depay ! avdec_h264 ! videoconvert ! video/x-raw,format=RGB ! {CAMERA_SINK}"
     ))
 }
 

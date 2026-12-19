@@ -98,14 +98,17 @@ Planned upgrades (each belongs in a core crate, not this example):
 
 - Feature extraction and frame-pair matching run on a rayon thread pool;
   `--threads` sizes it (`0` = auto-detect).
-- Video *decode* is paced by GStreamer's real-time clock (`sync=true` in
-  `kornia-io`'s `VideoReader`), so reading a 21 s clip takes ~21 s. Use
-  `--frame-step` to keep fewer frames. Overlapping decode with downstream work
-  is tracked as future work (it needs a fast-read path in `kornia-io`).
+- `VideoReader` decodes files without clock pacing. Reading time depends on
+  decoder speed and how quickly the consumer drains the bounded queue.
+  `--frame-step` controls how many decoded frames are kept for reconstruction.
 - Results are deterministic for a given input: matching, track building, and
   the reconstruction do not depend on run-to-run ordering.
 
-## Benchmarks
+## Historical benchmarks
+
+These measurements predate unpaced file reading. The timing notes and
+observations below describe the clock-paced reader at `f612f8d2` only.
+Current decode time depends on the decoder and the consumer.
 
 `swiss_knife.mp4` — 628 frames, 1280x720 HEVC orbit. Intrinsics
 `--fx 895 --fy 895 --cx 640 --cy 360`, `--n-features 500`, `--frame-step 10`
