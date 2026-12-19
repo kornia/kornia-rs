@@ -32,7 +32,7 @@ fn bench(c: &mut Criterion) {
         target.estimate_normals(12).expect("valid patches");
         let point = || icp_vanilla(&source, &target, rot, [0.; 3], opts.clone()).expect("fit");
         let plane =
-            || icp_point_to_plane(&source, &target, rot, [0.; 3], opts.clone()).expect("fit");
+            || icp_point_to_plane(&source, &target, rot, [0.; 3], 1., opts.clone()).expect("fit");
         group.bench_function("point", |b| b.iter(point));
         group.bench_function("plane", |b| b.iter(plane));
     }

@@ -22,6 +22,9 @@ pub enum PointToPlaneError {
     /// The initial transform is not a finite rigid motion.
     #[error("invalid initial rotation or translation")]
     InvalidPose,
+    /// The correspondence radius is not positive and finite.
+    #[error("max_distance must be positive and finite")]
+    InvalidDistance,
     /// An invalid stopping rule was supplied.
     #[error("the iteration limit must be positive and tolerance finite and non-negative")]
     InvalidCriteria,
@@ -33,11 +36,11 @@ pub enum PointToPlaneError {
 /// Align a source cloud to a target by Chen and Medioni point-to-plane ICP.
 ///
 /// The initial rotation (row-major) and translation map source into target
-/// coordinates. Each transformed point matches its nearest target in 3D.
+/// coordinates. A transformed point matches its closest target within
+/// `max_distance` (Euclidean distance in the cloud's units). Choose a radius
+/// that covers the initial alignment error but excludes unrelated surfaces.
 /// A zero target normal (e.g. from [`PointCloud::estimate_normals`]) skips
 /// the match. Other normals are normalized and may have either sign.
-/// As in [`super::icp_vanilla`], squared distances above the median plus
-/// three scaled median absolute deviations are excluded.
 /// A single plane constrains neither sliding within it nor rotation about its normal.
 ///
 /// A damped step must lower the squared error for the current pairs.
@@ -57,7 +60,7 @@ pub enum PointToPlaneError {
 /// target.estimate_normals(3)?;
 /// let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
 /// let criteria = ICPConvergenceCriteria { max_iterations: 10, tolerance: 1e-8 };
-/// let fit = icp_point_to_plane(&target, &target, identity, [0., 0., 0.1], criteria)?;
+/// let fit = icp_point_to_plane(&target, &target, identity, [0., 0., 0.1], 0.2, criteria)?;
 /// assert!(fit.rmse < 1e-8);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -66,8 +69,12 @@ pub fn icp_point_to_plane(
     target: &PointCloud,
     initial_rot: [[f64; 3]; 3],
     initial_trans: [f64; 3],
+    max_distance: f64,
     criteria: ICPConvergenceCriteria,
 ) -> Result<ICPResult, PointToPlaneError> {
+    if !max_distance.is_finite() || max_distance <= 0. {
+        return Err(PointToPlaneError::InvalidDistance);
+    }
     if criteria.max_iterations == 0 || !criteria.tolerance.is_finite() || criteria.tolerance < 0. {
         return Err(PointToPlaneError::InvalidCriteria);
     }
@@ -102,14 +109,14 @@ pub fn icp_point_to_plane(
     let radius = if radius > 0. { radius } else { 1. };
 
     let mut matches = Vec::with_capacity(source.len());
-    let mut distances = Vec::with_capacity(source.len());
+    let max_squared = max_distance * max_distance;
     let mut previous = f64::INFINITY;
     let mut iterations = 0;
     let mut damping = 1e-6_f64;
     loop {
         let pivot = pose * center;
         matches.clear();
-        distances.clear();
+        let (mut h, mut g, mut cost) = (Mat6F64::zeros(), Vec6F64::zeros(), 0.);
         for &s in source.points() {
             let p = pose * Vec3F64::from(s);
             if !p.to_array().iter().all(|x| x.is_finite()) {
@@ -119,6 +126,9 @@ pub fn icp_point_to_plane(
             if !hit.distance.is_finite() {
                 return Err(PointToPlaneError::NonFinite);
             }
+            if hit.distance > max_squared {
+                continue;
+            }
             let i = hit.item as usize;
             let scale = normals[i].map(f64::abs).into_iter().fold(0., f64::max);
             if scale == 0. {
@@ -126,21 +136,15 @@ pub fn icp_point_to_plane(
             }
             let n = (Vec3F64::from(normals[i]) / scale).normalize();
             let q = Vec3F64::from(target.points()[i]);
-            distances.push(hit.distance);
-            matches.push((p, q, n, hit.distance));
-        }
-        if matches.is_empty() {
-            return Err(PointToPlaneError::NoCorrespondences);
-        }
-        let cutoff = super::ops::distance_cutoff(&mut distances);
-        matches.retain(|m| m.3 <= cutoff);
-        let (mut h, mut g, mut cost) = (Mat6F64::zeros(), Vec6F64::zeros(), 0.);
-        for &(p, q, n, _) in &matches {
+            matches.push((p, q, n));
             let r = n.dot(p - q);
             let j = plane_jacobian((p - pivot) / radius, n);
             h += j * j.transpose();
             g += j * r;
             cost += r * r;
+        }
+        if matches.is_empty() {
+            return Err(PointToPlaneError::NoCorrespondences);
         }
         if !cost.is_finite() || !h.trace().is_finite() {
             return Err(PointToPlaneError::NonFinite);
@@ -170,7 +174,7 @@ pub fn icp_point_to_plane(
                 step.t += pivot - step.r * pivot;
                 let trial = matches
                     .iter()
-                    .map(|&(p, q, n, _)| n.dot(step * p - q).powi(2))
+                    .map(|&(p, q, n)| n.dot(step * p - q).powi(2))
                     .sum::<f64>();
                 if trial < cost {
                     pose = step * pose;

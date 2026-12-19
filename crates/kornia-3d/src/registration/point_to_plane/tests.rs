@@ -48,10 +48,10 @@ fn already_aligned_and_one_plane() -> TestResult {
         None,
     );
     target.estimate_normals(4)?;
-    let aligned = icp_point_to_plane(&target, &target, I, [0.; 3], criteria())?;
+    let aligned = icp_point_to_plane(&target, &target, I, [0.; 3], 1., criteria())?;
     assert_eq!(aligned.rmse, 0.);
     assert_eq!(aligned.num_iterations, 0);
-    let pose = icp_point_to_plane(&target, &target, I, [0.25, 0., 0.5], criteria())?;
+    let pose = icp_point_to_plane(&target, &target, I, [0.25, 0., 0.5], 1., criteria())?;
     assert!(pose.rmse < 1e-10);
     assert_relative_eq!(pose.translation[0], 0.25, epsilon = 1e-9);
     assert!(pose.translation[2].abs() < 1e-9);
@@ -115,7 +115,7 @@ fn translation_survives_units_and_offset() -> TestResult {
         let mut options = criteria();
         // Switching units must not turn the first non-zero step into convergence.
         options.tolerance = 1e-4;
-        let result = icp_point_to_plane(&source, &target, I, [0.; 3], options)?;
+        let result = icp_point_to_plane(&source, &target, I, [0.; 3], 0.5 * size, options)?;
         assert!(
             result.rmse / size < 1e-8,
             "scale {size}, centre {center:?}: {result:?}"
@@ -150,7 +150,32 @@ fn degenerate_neighbourhoods_are_local_and_scale_independent() -> TestResult {
         }
         assert!(normals[3..].iter().all(|n| *n == [0.; 3]));
         let source = PointCloud::new(triangle.to_vec(), None, None);
-        assert!(icp_point_to_plane(&source, &cloud, I, [0.; 3], criteria())?.rmse < 1e-12);
+        assert!(icp_point_to_plane(&source, &cloud, I, [0.; 3], size, criteria())?.rmse < 1e-12);
+    }
+    Ok(())
+}
+
+// The two walls parallel to the motion can match one grid step sideways.
+// Their closer matches must not hide the only wall that constrains x.
+#[test]
+fn tangential_matches_do_not_discard_the_third_wall() -> TestResult {
+    let mut points = Vec::new();
+    for axis in 0..3 {
+        for a in 3..8 {
+            for b in 3..8 {
+                let mut p = [0., a as f64, b as f64];
+                p.rotate_right(axis);
+                points.push(p);
+            }
+        }
+    }
+    let shifted = points.iter().map(|&[x, y, z]| [x + 0.75, y, z]).collect();
+    let source = PointCloud::new(shifted, None, None);
+    let mut target = PointCloud::new(points, None, None);
+    target.estimate_normals(5)?;
+    let fit = icp_point_to_plane(&source, &target, I, [0.; 3], 1., criteria())?;
+    for (got, want) in fit.translation.into_iter().zip([-0.75, 0., 0.]) {
+        assert_relative_eq!(got, want, epsilon = 1e-10);
     }
     Ok(())
 }
@@ -162,7 +187,7 @@ fn partial_overlap_does_not_pull_the_plane_towards_a_second_surface() -> TestRes
     source.push([0., 0., 2.]);
     let target = PointCloud::new(plane, None, Some(vec![I[2]; 4]));
     let source = PointCloud::new(source, None, None);
-    let pose = icp_point_to_plane(&source, &target, I, [0., 0., 0.05], criteria())?;
+    let pose = icp_point_to_plane(&source, &target, I, [0., 0., 0.05], 0.25, criteria())?;
     assert!(
         pose.rmse < 1e-9 && pose.translation[2].abs() < 1e-9,
         "{pose:?}"
@@ -185,7 +210,7 @@ fn left_update_composes_with_a_non_identity_guess() -> TestResult {
     );
     let (s, c) = 2_f64.to_radians().sin_cos();
     let guess = [[0., -1., 0.], [c, 0., -s], [s, 0., c]];
-    let pose = icp_point_to_plane(&source, &target, guess, [2.05, -3.1, 4.12], criteria())?;
+    let pose = icp_point_to_plane(&source, &target, guess, [2.05, -3.1, 4.12], 1., criteria())?;
     for (got, want) in pose
         .rotation
         .into_iter()
@@ -209,30 +234,22 @@ fn returned_error_is_recomputed_at_the_last_pose() -> TestResult {
         &target,
         [[c, -s, 0.], [s, c, 0.], I[2]],
         [0.; 3],
+        1.,
         options,
     )?;
     assert_eq!(pose.num_iterations, 1);
     // Every point is now within 1 cm of its original partner on one of x=0, y=0, z=0.
-    // Recompute the inlier set with a full sort, independent of the tree and solver.
-    let mut d = Vec::new();
-    let mut errors = Vec::new();
+    let mut cost = 0.;
     for (&p, &q) in source.points().iter().zip(target.points()) {
         let x = Vec3F64::from(p);
         let moved = pose.rotation.map(|r| Vec3F64::from(r).dot(x));
         let y = Vec3F64::from(moved) + Vec3F64::from(pose.translation);
         let dist = (y - Vec3F64::from(q)).length().powi(2);
         assert!(dist < 1e-4);
-        d.push(dist);
         let axis = q.iter().position(|v| *v == 0.).ok_or("off plane")?;
-        errors.push((dist, y.to_array()[axis].powi(2)));
+        cost += y.to_array()[axis].powi(2);
     }
-    d.sort_by(f64::total_cmp);
-    let median = d[d.len() / 2];
-    d.iter_mut().for_each(|v| *v = (*v - median).abs());
-    d.sort_by(f64::total_cmp);
-    let cutoff = median + 3.0 * 1.4826 * d[d.len() / 2];
-    errors.retain(|e| e.0 <= cutoff);
-    let rmse = (errors.iter().map(|e| e.1).sum::<f64>() / errors.len() as f64).sqrt();
+    let rmse = (cost / source.len() as f64).sqrt();
     assert!(rmse > 1e-8 && rmse < 0.01);
     assert_relative_eq!(rmse, pose.rmse, epsilon = 1e-12);
     Ok(())
@@ -265,7 +282,8 @@ fn requires_finite_data_and_at_least_one_usable_match() {
     let points = make(None);
     let target = make(Some(I.to_vec()));
     let empty = PointCloud::new(vec![], None, None);
-    let solve = |a: &PointCloud, b: &PointCloud| icp_point_to_plane(a, b, I, [0.; 3], criteria());
+    let solve =
+        |a: &PointCloud, b: &PointCloud| icp_point_to_plane(a, b, I, [0.; 3], 1., criteria());
     assert!(matches!(solve(&empty, &target), Err(NoCorrespondences)));
     assert!(matches!(solve(&points, &empty), Err(NoCorrespondences)));
     assert!(matches!(solve(&points, &points), Err(MissingNormals)));
@@ -294,9 +312,24 @@ fn requires_finite_data_and_at_least_one_usable_match() {
 }
 
 #[test]
+fn distance_gate_is_given_in_cloud_units() -> TestResult {
+    let p = PointCloud::new(vec![[0.; 3]], None, Some(vec![I[2]]));
+    let fit = |radius| icp_point_to_plane(&p, &p, I, [0., 0., 0.5], radius, criteria());
+    for bad in [0., -1., f64::INFINITY, f64::NAN] {
+        assert!(matches!(fit(bad), Err(PointToPlaneError::InvalidDistance)));
+    }
+    assert!(matches!(
+        fit(0.4),
+        Err(PointToPlaneError::NoCorrespondences)
+    ));
+    assert!(fit(0.5)?.rmse < 1e-10);
+    Ok(())
+}
+
+#[test]
 fn rejects_invalid_pose_and_stopping_rule() {
     let (a, b) = corner([0.; 3], 1.);
-    let solve = |r, t, params| icp_point_to_plane(&a, &b, r, t, params);
+    let solve = |r, t, params| icp_point_to_plane(&a, &b, r, t, 1., params);
     for r in [[I[1], I[0], I[2]], [[0.; 3]; 3], [[f64::NAN; 3]; 3]] {
         assert!(matches!(
             solve(r, [0.; 3], criteria()),
@@ -346,7 +379,7 @@ fn curved_surface_recovers_translation_in_the_presence_of_noise() -> TestResult 
         assert!(Vec3F64::from(n).dot(point.into()).abs() > 0.995);
     }
     let source = PointCloud::new(p, None, None);
-    let pose = icp_point_to_plane(&source, &target, I, [0.; 3], criteria())?;
+    let pose = icp_point_to_plane(&source, &target, I, [0.; 3], 1., criteria())?;
     assert!(pose.rmse < 0.00015 && pose.num_iterations < 30, "{pose:?}");
     let centre = pose
         .rotation
@@ -366,7 +399,7 @@ fn scales_and_signs_of_supplied_normals_are_irrelevant() -> TestResult {
         *n = n.map(|x| x * [0., -1e220, 1e-240][i % 3]);
     }
     let scaled = PointCloud::new(target.points().clone(), None, Some(ns));
-    let fit = icp_point_to_plane(&source, &scaled, I, [0.; 3], criteria())?;
+    let fit = icp_point_to_plane(&source, &scaled, I, [0.; 3], 1., criteria())?;
     for (got, want) in fit.translation.into_iter().zip([-0.06, 0.08, 0.09]) {
         assert_relative_eq!(got, want, epsilon = 1e-9);
     }
