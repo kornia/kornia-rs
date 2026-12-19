@@ -283,14 +283,15 @@ mod tests {
         use crate::filter::ops::{blur_u8_path, BlurU8Path};
         assert_eq!(blur_u8_path(3, 3, 0.85, 0.85), BlurU8Path::Binomial3);
         assert_eq!(blur_u8_path(3, 3, 1.0, 1.0), BlurU8Path::GeneralQ8);
-        // The CPU runs the binomial only on aarch64 and x86-64 with AVX2;
-        // elsewhere sigma 0.85 takes the general path there, so its bytes
-        // differ from the device binomial and only sigma 1.0 is compared.
-        let binomial_cpu = cfg!(target_arch = "aarch64")
-            || (cfg!(target_arch = "x86_64") && crate::simd::cpu_features().has_avx2);
-        if !binomial_cpu {
+        // A CPU without a binomial kernel blurs sigma 0.85 through the general
+        // path, whose bytes differ from the device binomial: compare only
+        // sigma 1.0 there.
+        let sigmas: &[f32] = if crate::filter::ops::binomial3_cpu::<1>().is_some() {
+            &[0.85, 1.0]
+        } else {
             eprintln!("k3 sigma 0.85 skipped: this CPU runs no binomial path");
-        }
+            &[1.0]
+        };
         let stream = default_stream();
         for (w, h) in [(64usize, 48usize), (67, 43)] {
             let src = Image::<u8, 1>::new(sized(w, h), pattern_u8(w * h)).unwrap();
@@ -300,10 +301,7 @@ mod tests {
 
             // Binomial branch (k=3, sigma 0.85) and general Q8 branch (k=3,
             // sigma 1.0).
-            for sigma in [0.85f32, 1.0] {
-                if sigma == 0.85 && !binomial_cpu {
-                    continue;
-                }
+            for &sigma in sigmas {
                 let mut cpu = Image::<u8, 1>::from_size_val(sized(w, h), 0).unwrap();
                 gaussian_blur_u8(&src, &mut cpu, (3, 3), (sigma, sigma)).unwrap();
                 let mut d_dst = Image::<u8, 1>::zeros_cuda(sized(w, h), &stream).unwrap();
