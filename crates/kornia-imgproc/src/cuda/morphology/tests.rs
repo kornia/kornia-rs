@@ -6,8 +6,8 @@ use crate::cuda::color::test_utils::{default_stream, pattern_u8};
 use cudarc::driver::{CudaContext, CudaStream};
 use std::sync::Arc;
 
-/// Runs `op` on a one-channel image on the device with replicate borders and
-/// compares it with a host fold over the same taps.
+/// Runs `op` on a one-channel `pattern_u8` image on the device with replicate
+/// borders and compares it with a host fold over the same taps.
 fn assert_matches_host(
     ctx: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
@@ -15,8 +15,20 @@ fn assert_matches_host(
     taps: &[i32],
     op: MorphOp,
 ) {
-    let src = pattern_u8(w * h);
-    let d_src = stream.clone_htod(&src).unwrap();
+    assert_matches_host_on(ctx, stream, (w, h), &pattern_u8(w * h), taps, op);
+}
+
+/// As [`assert_matches_host`], on the image `src`. A constant expected output
+/// could not catch a missing tap, so it is refused.
+fn assert_matches_host_on(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    (w, h): (usize, usize),
+    src: &[u8],
+    taps: &[i32],
+    op: MorphOp,
+) {
+    let d_src = stream.clone_htod(src).unwrap();
     let cval = stream.clone_htod(&[0u8]).unwrap();
     let mut d_dst = stream.alloc_zeros::<u8>(w * h).unwrap();
     launch_morphology_u8_cuda(
@@ -51,6 +63,10 @@ fn assert_matches_host(
             }
         }
     }
+    assert!(
+        expected.iter().any(|&v| v != expected[0]),
+        "constant expected output, {w}x{h} {op:?}"
+    );
     let got = stream.clone_dtoh(&d_dst).unwrap();
     let mismatch = got.iter().zip(&expected).position(|(a, b)| a != b);
     assert_eq!(mismatch, None, "first wrong pixel index, {w}x{h} {op:?}");
@@ -133,43 +149,98 @@ fn box_taps(dy: std::ops::RangeInclusive<i32>, dx: std::ops::RangeInclusive<i32>
         .collect()
 }
 
-/// A box side above `SEP_MAX_UNROLLED` folds in a loop. Sides 67 to 70 end
-/// the row loop with each tail length (side mod 4); the odd image width
-/// puts row starts at every word alignment; one-sided offsets shift the
-/// window off the centre. Both passes must still equal the host fold.
+/// Mostly 128, with sparse peaks above and dips below at hashed positions, so
+/// a max or min over a long box still varies from pixel to pixel. On
+/// `pattern_u8` a 1x1025 box gives 255 or 0 almost everywhere.
+fn sparse_extremes(len: usize) -> Vec<u8> {
+    (0..len as u32)
+        .map(|i| {
+            let h = i.wrapping_mul(0x9E37_79B1);
+            match h >> 25 {
+                0 => 129 + (h % 127) as u8,
+                1 => (h % 128) as u8,
+                _ => 128,
+            }
+        })
+        .collect()
+}
+
+/// A ramp along `x + y`, rising or falling one step per 5 pixels: the max and
+/// min over a box sit on its edges, so a dropped first or last tap changes
+/// the output.
+fn ramp((w, h): (usize, usize), falling: bool) -> Vec<u8> {
+    (0..w * h)
+        .map(|i| {
+            let v = ((i % w + i / w) / 5 % 256) as u8;
+            if falling {
+                255 - v
+            } else {
+                v
+            }
+        })
+        .collect()
+}
+
+/// Boxes at and past `SEP_MAX_UNROLLED`. Side 65 is the last unrolled one and
+/// 66 the first looped one. Sides 67 to 70 end the row loop with each tail
+/// length (side mod 4); the odd image width puts row starts at every word
+/// alignment; one-sided offsets shift the window off the centre. Each box runs
+/// on sparse extremes (taps inside the box) and on rising and falling ramps
+/// (its first and last taps). Both passes must equal the host fold.
 #[test]
 fn boxes_above_the_unroll_limit_match_host() {
     let stream = default_stream();
     let ctx = stream.context();
+    let rows = [
+        -32..=32,
+        -33..=32,
+        -33..=33,
+        -34..=33,
+        -34..=34,
+        -35..=34,
+        10..=90,
+        -90..=-10,
+    ];
+    let mut cases: Vec<((usize, usize), Vec<i32>)> = rows
+        .into_iter()
+        .map(|dx| ((301, 7), box_taps(0..=0, dx)))
+        .collect();
+    cases.extend([
+        ((64, 200), box_taps(-32..=32, 0..=0)),
+        ((64, 200), box_taps(-33..=32, 0..=0)),
+        ((1201, 3), box_taps(0..=0, -512..=512)),
+        ((64, 1100), box_taps(-512..=512, 0..=0)),
+        ((160, 120), box_taps(-34..=34, -35..=34)),
+    ]);
     for op in [MorphOp::Dilate, MorphOp::Erode] {
-        for dx in [-33..=33, -34..=33, -34..=34, -35..=34, 10..=90, -90..=-10] {
-            assert_matches_host(ctx, &stream, (301, 7), &box_taps(0..=0, dx), op);
+        for (size, taps) in &cases {
+            let n = size.0 * size.1;
+            for src in [sparse_extremes(n), ramp(*size, false), ramp(*size, true)] {
+                assert_matches_host_on(ctx, &stream, *size, &src, taps, op);
+            }
         }
-        assert_matches_host(ctx, &stream, (1201, 3), &box_taps(0..=0, -512..=512), op);
-        assert_matches_host(ctx, &stream, (64, 1100), &box_taps(-512..=512, 0..=0), op);
-        assert_matches_host(ctx, &stream, (160, 120), &box_taps(-34..=34, -35..=34), op);
     }
 }
 
-/// The generated source stays small past the unroll limit (a 1x1025 box
-/// took ~48 s to compile unrolled), and is unchanged up to it.
+/// The generated source loops from side 66 on, and stays no longer than at
+/// the limit (fully unrolled, a 1x1024 box took ~10 s in NVRTC).
 #[test]
 fn separable_source_loops_past_the_unroll_limit() {
     let half = SEP_MAX_UNROLLED as i32 / 2;
+    assert_eq!(2 * half + 1, SEP_MAX_UNROLLED as i32);
     let at_limit = morph_sep_src(-half, half, -half, half, MorphOp::Dilate);
     assert!(!at_limit.contains("#pragma unroll 4"));
-    for (dx, dy) in [
-        (half + 1, 0),
-        (0, half + 1),
-        (512, 512),
-        (MORPH_MAX_OFFSET, 0),
+    // (dx_lo, dx_hi, dy_lo, dy_hi): side 66 in x, then in y, then longer.
+    for (dx_lo, dx_hi, dy_lo, dy_hi) in [
+        (-half - 1, half, 0, 0),
+        (0, 0, -half - 1, half),
+        (-half - 1, half + 1, -half, half),
+        (-512, 512, -512, 512),
+        (-MORPH_MAX_OFFSET, MORPH_MAX_OFFSET, 0, 0),
     ] {
-        let src = morph_sep_src(-dx, dx, -dy, dy, MorphOp::Erode);
-        assert!(src.contains("#pragma unroll 4"), "{dx} {dy}");
-        assert!(
-            src.len() <= at_limit.len(),
-            "{dx} {dy}: {} bytes",
-            src.len()
-        );
+        let src = morph_sep_src(dx_lo, dx_hi, dy_lo, dy_hi, MorphOp::Erode);
+        let case = format!("dx {dx_lo}..={dx_hi}, dy {dy_lo}..={dy_hi}");
+        assert!(src.contains("#pragma unroll 4"), "{case}");
+        assert!(src.len() <= at_limit.len(), "{case}: {} bytes", src.len());
     }
 }

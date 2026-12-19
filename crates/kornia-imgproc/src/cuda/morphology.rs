@@ -88,7 +88,7 @@ pub const MORPH_MAX_TAPS: usize = 1024;
 const MORPH_MAX_OFFSET: i32 = 1 << 15;
 
 /// Longest box side the separable kernels fully unroll; a longer side folds in
-/// a loop. Unrolled, a 1×1025 box took ~48 s to compile on a Tesla T4.
+/// a loop. Fully unrolled, a 1×1024 box took ~10 s in NVRTC alone (`sm_75`).
 const SEP_MAX_UNROLLED: usize = 65;
 
 /// Refuses a tap offset that could overflow the generated kernels' `int`
@@ -720,6 +720,7 @@ fn morph_sep_src(dx_lo: i32, dx_hi: i32, dy_lo: i32, dy_hi: i32, op: MorphOp) ->
     let wn = rn + 1;
     let unroll_x = span < SEP_MAX_UNROLLED;
     let unroll_y = ((dy_hi - dy_lo) as usize) < SEP_MAX_UNROLLED;
+    // Past the limit the unrolled lists stay empty and loops replace them below.
     let mut h_folds = String::new();
     for dx in (dx_lo..=dx_hi).filter(|_| unroll_x) {
         let o = (dx - dx_lo) as usize;
