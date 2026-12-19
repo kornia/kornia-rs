@@ -51,8 +51,9 @@ also limits which models may write `risk:high` code.
 - AI review (Copilot, CodeRabbit, review skills) is advisory. A merge needs approval from a
   maintainer, given in person or by a core maintainer's agent (below).
 - A core maintainer (a catch-all code owner in a repository's CODEOWNERS) may run an agent, attended
-  or scheduled, that triages issues, reviews pull requests with the repository's review skill, and
-  keeps a project-health log (lessons from pull requests and a weekly digest, on one tracking issue). On
+  or scheduled, that triages issues, assigns them under section 6, reviews pull requests with the
+  repository's review skill, and keeps a project-health log (lessons from pull requests and a
+  weekly digest, on one tracking issue). On
   a pull request it finds clean (not a draft, required checks green, no conflicts, no open change
   requests or unresolved threads, and on `risk:high` the model rule in section 2 met), it may
   approve and enable auto-merge. It acts through that
@@ -88,8 +89,11 @@ also limits which models may write `risk:high` code.
   assigned, with a one-line plan, and wait. Work starts when a core maintainer assigns the issue
   to you. Asking first gives no right to the issue. A request with no answer after 14 days has
   lapsed; ask again if you still want it.
-- Only a human core maintainer assigns or unassigns issues. No agent does, not even a core
-  maintainer's agent (section 3); it may mark a request with the `assignment:requested` label.
+- A core maintainer assigns or unassigns issues, in person or through their agent (section 3).
+  The agent assigns only a request that meets the eligibility rules and the plan rubric in
+  [CONTRIBUTING.md](CONTRIBUTING.md#ask-to-be-assigned), and answers one that does not with a
+  line naming what is missing. `risk:high` issues are assigned in person. No other agent assigns
+  or unassigns; it may mark a request with the `assignment:requested` label.
   In kornia-rs and kornia-slam a core maintainer's own pull request assigns its unassigned
   linked issues in that repository to them automatically.
 - An issue assigned only to core maintainers is reserved: it is not open for requests or outside

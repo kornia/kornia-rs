@@ -10,7 +10,7 @@ This project is part of the Kornia ecosystem. Join the community on [Discord](ht
 
 - **PR requirements** (every PR, AI-assisted or not; see [Pull Request](#pull-request)):
     - **Proof of verification**: PRs with functional changes include pasted local test logs (e.g., `pixi run rust-test` or `cargo test`), especially from first-time contributors. A PR with complex logic and no execution proof is flagged as **Unverified**.
-    - **Linked issue**: Every PR links a GitHub issue opened before implementation (Discord can lead to one, not replace it). The issue must be assigned to you by a core maintainer; a PR that links no issue, or an issue not assigned to its author, is closed automatically ([AI_POLICY.md](AI_POLICY.md) section 6).
+    - **Linked issue**: Every PR links a GitHub issue opened before implementation (Discord can lead to one, not replace it). The issue must be assigned to you by a core maintainer or their agent; a PR that links no issue, or an issue not assigned to its author, is closed automatically ([AI_POLICY.md](AI_POLICY.md) section 6).
     - **Library reference**: Implementations are based on an existing library reference (Rust crates, OpenCV, existing Rust CV libraries), given in the PR description.
     - **Reuse**: Use existing `kornia-rs` utilities; write a new helper only when no equivalent exists.
     - **No ghost or redundant comments**: Comments describe code that exists and say why, not what (not "This function returns the input image").
@@ -93,11 +93,17 @@ New roadmap work uses the **Roadmap item** issue form. Record dependencies as na
 
 ### Ask to be assigned and land
 
-- Ask on the issue to be assigned, with a one-line plan, and wait until a core maintainer
-  assigns it to you ([AI_POLICY.md](AI_POLICY.md) section 6). Asking gives no right to the
-  issue; no answer after 14 days means not now. A maintainer's agent may mark your request with
-  `assignment:requested`. It does not mark a request from someone who already holds 2 open
-  assignments, or a `good first issue` request from someone with a merged PR. Only human core maintainers assign; a core
+- Ask on the issue to be assigned, with a short plan, and wait until a core maintainer or
+  their agent assigns it to you ([AI_POLICY.md](AI_POLICY.md) section 6). The agent assigns a
+  request that meets the eligibility rules and the plan rubric in the
+  [org CONTRIBUTING.md](https://github.com/kornia/.github/blob/main/CONTRIBUTING.md#ask-to-be-assigned):
+  name the files or functions you will touch and the helpers you will reuse, the test (and for
+  a speed claim the benchmark and machine) that proves it, the part of the issue you take, and
+  any hardware the issue requires. A request that falls short gets one line naming what is
+  missing; ask again with a better plan. Eligibility: a `help wanted` or `good first issue`
+  issue with no assignee; you hold fewer than 2 open assignments and 3 open PRs; a
+  `good first issue` only if you have no merged PR here. Asking gives no right to the issue; no
+  answer after 14 days means not now. `risk:high` issues are assigned in person. A core
   maintainer's own PR assigns its unassigned linked issues to them automatically. Then open a
   draft PR with `Closes #N` within 7 days, or the assignment lapses.
 - An issue assigned only to core maintainers is reserved: its description starts with
@@ -461,7 +467,7 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 **Before submitting a PR:**
 
 1. **Open or find an issue**: Every PR links an issue. If none exists, open one with the bug report or feature request template.
-2. **Ask to be assigned**: Comment on the issue with a one-line plan and wait until a core maintainer assigns it to you ([AI_POLICY.md](AI_POLICY.md) section 6). A PR that links no issue, or an issue a core maintainer did not assign to its author, is closed automatically.
+2. **Ask to be assigned**: Comment on the issue with a short plan (see [Ask to be assigned and land](#ask-to-be-assigned-and-land)) and wait until a core maintainer or their agent assigns it to you ([AI_POLICY.md](AI_POLICY.md) section 6). A PR that links no issue, or an issue a core maintainer did not assign to its author, is closed automatically.
 
 The automated PR validation checks that an issue is linked and that the Self-review is a real `kornia-code-review` run, but it cannot check that the run was in a fresh session; reviewers do.
 
