@@ -6,7 +6,7 @@ This project is part of the Kornia ecosystem. Join the community on [Discord](ht
 
 ## Policies and Guidelines
 
-- **AI policy**: [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy (an identical copy of [kornia/.github](https://github.com/kornia/.github/blob/main/AI_POLICY.md); change it there). In short: a human submitter answers for every contribution and can explain it without a tool; disclose AI use in the PR template and with an `Assisted-by: <agent>:<model>` commit trailer (a tool-added `Co-Authored-By:` is also accepted); no AI on `good first issue`; AI-written code for `risk:high` work follows the model rule in section 2; bug reports need a human-reproduced minimal reproducer on current `main`; ask to be assigned to an issue, and wait until a core maintainer assigns it, before you work on it.
+- **AI policy**: [AI_POLICY.md](AI_POLICY.md) is the org-wide Kornia AI policy (an identical copy of [kornia/.github](https://github.com/kornia/.github/blob/main/AI_POLICY.md); change it there). In short: a human submitter answers for every contribution and can explain it without a tool; disclose AI use in the PR template and with an `Assisted-by: <agent>:<model>` commit trailer (a tool-added `Co-Authored-By:` is also accepted); no AI on `good first issue`; AI-written code for `risk:high` work follows the model rule in section 2; bug reports need a human-reproduced minimal reproducer on current `main`; ask to be assigned to an issue, and wait until a core maintainer or their agent assigns it, before you work on it.
 
 - **PR requirements** (every PR, AI-assisted or not; see [Pull Request](#pull-request)):
     - **Proof of verification**: PRs with functional changes include pasted local test logs (e.g., `pixi run rust-test` or `cargo test`), especially from first-time contributors. A PR with complex logic and no execution proof is flagged as **Unverified**.
@@ -102,8 +102,9 @@ New roadmap work uses the **Roadmap item** issue form. Record dependencies as na
   any hardware the issue or a maintainer on it requires (for example ARM or a GPU for a
   kernel). A request that falls short gets one line naming what is
   missing; ask again with a better plan. Eligibility: a `help wanted` or `good first issue`
-  issue with no assignee; you hold fewer than 2 open assignments and 3 open PRs; a
-  `good first issue` only if you have no merged PR here. Asking gives no right to the issue; no
+  issue with no assignee; you hold fewer than 2 open assignments and fewer than 3 open
+  PRs; a `good first issue` only if you have no merged PR here. The first request that
+  passes wins. Asking gives no right to the issue; no
   answer after 14 days means not now. `risk:high` issues are assigned in person. A core
   maintainer's own PR assigns its unassigned linked issues to them automatically. Then open a
   draft PR with `Closes #N` within 7 days, or the assignment lapses.
@@ -355,7 +356,7 @@ This section provides comprehensive guidance for contributing to kornia-rs, with
 
 ## Before You Start
 
-1. **Open an issue first**: Every PR needs a linked GitHub issue opened before implementation (discuss in Discord first if you like) (see [Policies and Guidelines](#policies-and-guidelines)). This ensures your work aligns with project goals and avoids duplicate effort. Ask there to be assigned and wait until a core maintainer assigns it to you.
+1. **Open an issue first**: Every PR needs a linked GitHub issue opened before implementation (discuss in Discord first if you like) (see [Policies and Guidelines](#policies-and-guidelines)). This ensures your work aligns with project goals and avoids duplicate effort. Ask there to be assigned and wait until a core maintainer or their agent assigns it to you.
 
 2. **Start Small**: If you're new to the project, start with small bug fixes or documentation improvements to familiarize yourself with the codebase and contribution process.
 

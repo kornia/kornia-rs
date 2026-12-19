@@ -95,11 +95,12 @@ labelled `triage`, or with no labels.
    fewer than 2 open assignments and fewer than 3 open PRs; for a
    `good first issue`, no merged PR in REPO
    (`gh pr list --repo kornia/REPO --author LOGIN --state merged --limit 1`).
-   The issue assignment workflow already replies when the issue is taken or
-   `risk:high` or the requester is at a limit; post nothing then. Reply with
-   one line yourself when it does not: the issue is not `help wanted` or
-   `good first issue` (not open for requests yet), or the requester has a
-   merged PR on a `good first issue`.
+   The issue assignment workflow replies to an ineligible request only when
+   its wording matched the workflow's ask pattern; post nothing when a
+   `<!-- assignment-ask:LOGIN -->` comment is already on the issue. Otherwise
+   reply with one line naming the reason (issue taken, `risk:high`, not
+   `help wanted` or `good first issue`, requester at a limit, or a merged PR
+   on a `good first issue`).
    Plan rubric (org CONTRIBUTING.md,
    <https://github.com/kornia/.github/blob/main/CONTRIBUTING.md#ask-to-be-assigned>):
    (1) the files or functions it touches and the helpers it reuses, (2) the test,
@@ -118,9 +119,6 @@ labelled `triage`, or with no labels.
    Remove `assignment:requested` 14 days after it was added if no one was
    assigned. Never remove an assignee, and never set `status:in-progress` on an
    issue: the issue assignment workflow keeps it.
-   On this machine the nightly agent does this through `kpr asks`,
-   `kpr assign` and `kpr plan-feedback`, which check eligibility in code and
-   post fixed sentences only.
 5. Reserved issues. An open issue assigned only to core maintainers is
    reserved; the workflow writes its `**Reserved for maintainer**` line.
    Never mark a request on it, and the 7-day lapse does not apply to core
