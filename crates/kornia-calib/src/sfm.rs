@@ -597,8 +597,9 @@ fn refine_in_place(
 ///
 /// * `cameras` - intrinsics per view, indexed the same way as `FeatureTrack::obs`. Distortion is
 ///   applied when normalising observations.
-/// * `tags_for_scale` - optional metric anchor. Empty means the result is up to scale; the first
-///   tag's frame otherwise fixes the world gauge and its known side length fixes the metric.
+/// * `tags_for_scale` - optional tag observations for setting metric scale. The first tag can
+///   anchor the scale if its corners can be triangulated and its configured side length is finite
+///   and positive. Otherwise the result is reported as up to scale.
 /// * `tracks` - multi-view feature tracks. A track needs at least two views to triangulate, and
 ///   the reconstruction needs enough shared tracks between views to register them.
 /// * `config` - solver settings; see [`ReconstructionConfig`].
@@ -2088,7 +2089,7 @@ fn triangulate_new(
 }
 
 /// Metric scale factor `tag_size / reconstructed_side` from the reference tag's triangulated corners.
-/// Returns `1.0` (leave up-to-scale) when the tag can't be triangulated or the tag size is unset.
+/// Returns `None` when the tag cannot anchor scale or its size is not finite and positive.
 #[allow(clippy::too_many_arguments)]
 fn tag_scale(
     tags: &[TagObservation],
@@ -2099,7 +2100,7 @@ fn tag_scale(
     tcfg: &TriangulationConfig,
     tag_size_m: f64,
 ) -> Option<f64> {
-    if tag_size_m <= 0.0 {
+    if !tag_size_m.is_finite() || tag_size_m <= 0.0 {
         return None;
     }
     let tag = tags.first()?;
@@ -3063,7 +3064,7 @@ mod tests {
 
     /// A tag that could not anchor the scale must NOT be reported as the scale source.
     ///
-    /// `tag_scale` falls back to the identity in ordinary situations -- an unset `tag_size_m`,
+    /// `tag_scale` falls back to the identity in ordinary situations -- an unusable `tag_size_m`,
     /// a tag seen by fewer than two REGISTERED views, corners that fail to triangulate. Deciding
     /// `ScaleSource` from `tags_for_scale.first()` reported `Tag { .. }` in all of them, so the
     /// caller was told the map is metric while the points sat at the identity scale. That is the
@@ -3131,7 +3132,7 @@ mod tests {
         // `tag_scale` has four fallback paths, and reporting `Tag { .. }` for ANY of them is the
         // bug. The case above is "seen by fewer than two registered views"; cover the other three.
 
-        // (a) Size unset: nothing to convert reconstruction units into.
+        // (a) Unusable size: nothing to convert reconstruction units into.
         let mut two_view = tag.clone();
         two_view.per_camera.push((
             1,
@@ -3142,19 +3143,38 @@ mod tests {
                 project(corners[3], &poses_gt[1], &cams[1]),
             ],
         ));
-        let unset = reconstruct(
-            &cams,
-            std::slice::from_ref(&two_view),
-            &tracks,
-            &ReconstructionConfig::new(0.0),
-            None,
-        )
-        .expect("solves");
-        assert_eq!(
-            unset.scale,
-            ScaleSource::UpToScale,
-            "tag_size_m = 0 cannot anchor scale"
-        );
+        for tag_size_m in [0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let unanchored = reconstruct(
+                &cams,
+                std::slice::from_ref(&two_view),
+                &tracks,
+                &ReconstructionConfig::new(tag_size_m),
+                None,
+            )
+            .expect("the feature tracks alone must still solve");
+            assert_eq!(
+                unanchored.scale,
+                ScaleSource::UpToScale,
+                "tag_size_m = {tag_size_m} cannot anchor scale"
+            );
+            assert!(
+                unanchored
+                    .points
+                    .iter()
+                    .flat_map(|point| point.position.to_array())
+                    .all(f64::is_finite),
+                "points must remain finite for tag_size_m = {tag_size_m}"
+            );
+            assert!(
+                unanchored
+                    .views
+                    .iter()
+                    .flatten()
+                    .flat_map(|pose| pose.translation.to_array())
+                    .all(f64::is_finite),
+                "camera translations must remain finite for tag_size_m = {tag_size_m}"
+            );
+        }
 
         // (b) Degenerate corners: all four coincide, so the reconstructed side is ~0 and the
         // implied scale would be a division by nothing.
