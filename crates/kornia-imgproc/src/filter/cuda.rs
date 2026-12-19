@@ -278,20 +278,16 @@ mod tests {
 
     /// u8 blurs must be byte-exact vs the CPU paths for BOTH selector
     /// branches (binomial 3x3 and general Q8, at k=3 and k=5) and both u8 ops.
+    /// On a CPU without a binomial kernel (x86-64 without AVX2), where the CPU
+    /// blurs sigma 0.85 through the general path, the device binomial is
+    /// instead 0 to 2 LSB above that output, the bound the binomial keeps
+    /// against the general path.
     #[test]
     fn u8_blurs_device_equal_host_byte_exact() {
         use crate::filter::ops::{blur_u8_path, BlurU8Path};
         assert_eq!(blur_u8_path(3, 3, 0.85, 0.85), BlurU8Path::Binomial3);
         assert_eq!(blur_u8_path(3, 3, 1.0, 1.0), BlurU8Path::GeneralQ8);
-        // A CPU without a binomial kernel blurs sigma 0.85 through the general
-        // path, whose bytes differ from the device binomial: compare only
-        // sigma 1.0 there.
-        let sigmas: &[f32] = if crate::filter::ops::binomial3_cpu::<1>().is_some() {
-            &[0.85, 1.0]
-        } else {
-            eprintln!("k3 sigma 0.85 skipped: this CPU runs no binomial path");
-            &[1.0]
-        };
+        let binomial_cpu = crate::filter::ops::binomial3_cpu::<1>().is_some();
         let stream = default_stream();
         for (w, h) in [(64usize, 48usize), (67, 43)] {
             let src = Image::<u8, 1>::new(sized(w, h), pattern_u8(w * h)).unwrap();
@@ -301,16 +297,27 @@ mod tests {
 
             // Binomial branch (k=3, sigma 0.85) and general Q8 branch (k=3,
             // sigma 1.0).
-            for &sigma in sigmas {
+            for sigma in [0.85f32, 1.0] {
                 let mut cpu = Image::<u8, 1>::from_size_val(sized(w, h), 0).unwrap();
                 gaussian_blur_u8(&src, &mut cpu, (3, 3), (sigma, sigma)).unwrap();
                 let mut d_dst = Image::<u8, 1>::zeros_cuda(sized(w, h), &stream).unwrap();
                 gaussian_blur_u8(&d_src, &mut d_dst, (3, 3), (sigma, sigma)).unwrap();
-                assert_eq!(
-                    d_dst.to_host_owned().unwrap().as_slice(),
-                    cpu.as_slice(),
-                    "k3 sigma {sigma} {w}x{h}"
-                );
+                let device = d_dst.to_host_owned().unwrap();
+                if sigma == 0.85 && !binomial_cpu {
+                    // Device binomial vs the CPU's general path.
+                    for (i, (&d, &c)) in device.as_slice().iter().zip(cpu.as_slice()).enumerate() {
+                        assert!(
+                            (0..=2).contains(&(d as i16 - c as i16)),
+                            "k3 sigma 0.85 {w}x{h} byte {i}: device binomial {d} vs CPU general {c}"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        device.as_slice(),
+                        cpu.as_slice(),
+                        "k3 sigma {sigma} {w}x{h}"
+                    );
+                }
             }
 
             // General Q8 branch (k=5).

@@ -2483,14 +2483,16 @@ mod tests {
         gaussian_blur_u8(&src, &mut dst, (3, 3), (0.85, 0.85))
     }
 
-    /// 1-column image must not panic in the 3x3 binomial H-pass: with
-    /// stride == C the "right neighbor" access src[C+c] would be out of bounds.
+    /// 1-column image must not panic in the 3x3 binomial H-pass, where this
+    /// CPU runs one: with stride == C the "right neighbor" access src[C+c]
+    /// would be out of bounds.
     #[test]
     fn test_gaussian_blur_3x3_binomial_1col() -> Result<(), ImageError> {
         blur_3x3_binomial(1, 5)
     }
 
-    /// 1-row image must not panic in the 3x3 binomial V-pass.
+    /// 1-row image must not panic in the 3x3 binomial V-pass, where this CPU
+    /// runs one.
     #[test]
     fn test_gaussian_blur_3x3_binomial_1row() -> Result<(), ImageError> {
         blur_3x3_binomial(5, 1)
