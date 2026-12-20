@@ -105,7 +105,7 @@ impl PointCloud {
                     acc + d * d.transpose()
                 });
                 let scale = covariance.amax();
-                if scale == 0.0 || !scale.is_finite() || neighbours.len() != k.get() {
+                if !scale.is_normal() || neighbours.len() != k.get() {
                     return [0.; 3];
                 }
                 let eig = (covariance / scale).symmetric_eigen();

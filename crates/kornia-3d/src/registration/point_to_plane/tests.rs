@@ -237,6 +237,37 @@ fn new_partners_with_an_equal_error_are_not_convergence() -> TestResult {
     Ok(())
 }
 
+// A step that lowers the RMSE by 5e-13 of its value moves half of the points
+// onto closer partners, which allow the full translation.
+#[test]
+fn one_small_step_is_not_convergence() -> TestResult {
+    let near = 1e-7_f64;
+    let (mut source, mut points, mut normals) = (vec![], vec![], vec![]);
+    for axis in 0..3 {
+        for (other, sign) in [(1, -1.), (1, 1.), (2, -1.), (2, 1.)] {
+            let mut p = [0.; 3];
+            p[(axis + other) % 3] = sign * (axis + 1) as f64;
+            source.push(p);
+            p[axis] = 0.1 + near;
+            points.push(p);
+            normals.push(I[axis]);
+            if other == 1 {
+                p[axis] = near - 0.1;
+                p[(axis + 2) % 3] = (0.1 * near).sqrt();
+                points.push(p);
+                normals.push(I[axis]);
+            }
+        }
+    }
+    let source = PointCloud::new(source, None, None);
+    let target = PointCloud::new(points, None, Some(normals));
+    let fit = icp_point_to_plane(&source, &target, I, [0.; 3], 0.2, criteria())?;
+    for t in fit.translation {
+        assert_relative_eq!(t, 0.1 + near, epsilon = 1e-9);
+    }
+    Ok(())
+}
+
 #[test]
 fn left_update_composes_with_a_non_identity_guess() -> TestResult {
     let (_, target) = corner([0.; 3], 1.);

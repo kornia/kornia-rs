@@ -22,8 +22,9 @@ pub enum PointToPlaneError {
     /// The initial transform is not a finite rigid motion.
     #[error("invalid initial rotation or translation")]
     InvalidPose,
-    /// The correspondence radius or its square is not positive and finite.
-    #[error("max_distance and its square must be positive and finite")]
+    /// The correspondence radius is not positive, or squaring it leaves the
+    /// range of normal numbers.
+    #[error("max_distance must be positive, and its square neither underflow nor overflow")]
     InvalidDistance,
     /// An invalid stopping rule was supplied.
     #[error("the iteration limit must be positive and tolerance finite and non-negative")]
@@ -44,13 +45,12 @@ pub enum PointToPlaneError {
 /// A single plane constrains neither sliding within it nor rotation about its normal.
 ///
 /// A damped step must lower the squared error for the current pairs.
-/// Iteration stops when a step changes the RMSE by at most `tolerance` times
-/// its value, both for those pairs and for the updated ones.
-/// [`ICPResult::rmse`] uses the updated pairs at the returned pose, in the
-/// cloud's units.
+/// Iteration stops when two steps in a row, each on its own pairs, can lower
+/// the RMSE by at most `tolerance` times its value. [`ICPResult::rmse`] uses the
+/// closest pairs at the returned pose, in the cloud's units.
 ///
 /// `Ok` means neither convergence nor a fully constrained pose: one match is
-/// enough. Directions that the matches leave free stay near the initial pose.
+/// enough, and motions that the matches leave free are not estimated.
 ///
 /// # Errors
 ///
@@ -101,7 +101,6 @@ pub fn icp_point_to_plane(
     }
 
     let mut matches = Vec::with_capacity(source.len());
-    let mut previous = f64::INFINITY;
     let mut settled = false;
     let mut iterations = 0;
     let mut damping = 1e-6_f64;
@@ -160,10 +159,7 @@ pub fn icp_point_to_plane(
             num_iterations: iterations,
             rmse,
         };
-        if iterations == criteria.max_iterations
-            || rmse == 0.
-            || (settled && (previous - rmse).abs() <= criteria.tolerance * previous)
-        {
+        if iterations == criteria.max_iterations || rmse == 0. {
             return Ok(result());
         }
         // Levenberg damping on every axis, including an unobservable one
@@ -184,9 +180,13 @@ pub fn icp_point_to_plane(
                     .map(|&(s, q, n)| n.dot(next * s - q).powi(2))
                     .sum::<f64>();
                 if trial < cost {
-                    // New pairs can have the same error as the old ones had
-                    // before the step, so compare over the old pairs as well.
-                    settled = 1. - (trial / cost).sqrt() <= criteria.tolerance;
+                    // One small step can still change the pairs, and the new
+                    // ones may allow a large step, so ask for two in a row.
+                    let small = 1. - (trial / cost).sqrt() <= criteria.tolerance;
+                    if small && settled {
+                        return Ok(result());
+                    }
+                    settled = small;
                     pose = next;
                     damping = (damping / 10.).max(1e-12);
                     break;
@@ -197,7 +197,6 @@ pub fn icp_point_to_plane(
             }
             damping *= 10.;
         }
-        previous = rmse;
         iterations += 1;
     }
 }
