@@ -72,7 +72,7 @@ const PIVOT_RTOL: f64 = 1e-8;
 pub const DEFAULT_DEGENERACY_RTOL: f64 = 1e-8;
 
 /// Fewest inliers that can constrain the six pose parameters.
-const MIN_INLIERS: usize = 6;
+pub(super) const MIN_INLIERS: usize = 6;
 
 /// Largest entry of `|R^T R - I|` and of `|det R - 1|` for a prior rotation to count as one.
 /// Loose enough for a rotation rounded through `f32`.

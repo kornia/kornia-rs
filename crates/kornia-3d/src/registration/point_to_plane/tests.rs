@@ -42,11 +42,7 @@ fn local_pca_matches_reference_and_preserves_attributes() -> TestResult {
 
 #[test]
 fn already_aligned_and_one_plane() -> TestResult {
-    let mut target = PointCloud::new(
-        vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
-        None,
-        None,
-    );
+    let mut target = PointCloud::new(grid(0.), None, None);
     target.estimate_normals(4)?;
     let aligned = icp_point_to_plane(&target, &target, I, [0.; 3], 1., criteria())?;
     assert_eq!(aligned.rmse, 0.);
@@ -127,7 +123,7 @@ fn degenerate_neighbourhoods_are_local_and_scale_independent() -> TestResult {
             assert_relative_eq!(n[1], -n[2], epsilon = 1e-10);
         }
         assert!(normals[3..].iter().all(|n| *n == [0.; 3]));
-        let source = PointCloud::new(triangle.to_vec(), None, None);
+        let source = PointCloud::new(triangle.repeat(2), None, None);
         assert!(icp_point_to_plane(&source, &cloud, I, [0.; 3], size, criteria())?.rmse < 1e-12);
     }
     Ok(())
@@ -257,14 +253,15 @@ fn consecutive_small_steps_can_change_partners() -> TestResult {
     Ok(())
 }
 
-// The first step brings the outer two points inside the gate. A loose
-// tolerance may stop the next step, once all four pairs remain in place.
+// The first step brings the outer points inside the gate. A loose tolerance
+// may stop the next step, once all pairs remain in place.
 #[test]
 fn tolerance_requires_stable_gate_membership() -> TestResult {
     let xs = [-2_f64, -1., 1., 2.];
     let source = xs.map(|x| [x, 0., 0.]);
     let target = xs.map(|x| [x, 0., if x.abs() == 1. { 0.1 } else { 0.21 }]);
-    let source = PointCloud::new(source.to_vec(), None, None);
+    // Three copies leave six matches on the two points inside the gate at first.
+    let source = PointCloud::new(source.repeat(3), None, None);
     let target = PointCloud::new(target.to_vec(), None, Some(vec![I[2]; 4]));
     let options = ICPConvergenceCriteria {
         tolerance: 1.,
@@ -391,7 +388,7 @@ fn invalid_neighbourhoods_leave_existing_normals_alone() {
 }
 
 #[test]
-fn requires_finite_data_and_at_least_one_usable_match() {
+fn requires_finite_data_and_usable_matches() {
     use PointToPlaneError::*;
     let make = |ns| PointCloud::new(I.to_vec(), None, ns);
     let points = make(None);
@@ -399,12 +396,18 @@ fn requires_finite_data_and_at_least_one_usable_match() {
     let empty = PointCloud::new(vec![], None, None);
     let solve =
         |a: &PointCloud, b: &PointCloud| icp_point_to_plane(a, b, I, [0.; 3], 1., criteria());
-    assert!(matches!(solve(&empty, &target), Err(NoCorrespondences)));
-    assert!(matches!(solve(&points, &empty), Err(NoCorrespondences)));
+    assert!(matches!(
+        solve(&empty, &target),
+        Err(TooFewCorrespondences(0))
+    ));
+    assert!(matches!(
+        solve(&points, &empty),
+        Err(TooFewCorrespondences(0))
+    ));
     assert!(matches!(solve(&points, &points), Err(MissingNormals)));
     assert!(matches!(
         solve(&points, &make(Some(vec![[0.; 3]; 3]))),
-        Err(NoCorrespondences)
+        Err(TooFewCorrespondences(0))
     ));
     assert!(matches!(
         solve(&points, &make(Some(vec![I[0]; 2]))),
@@ -428,17 +431,36 @@ fn requires_finite_data_and_at_least_one_usable_match() {
 
 #[test]
 fn distance_gate_is_given_in_cloud_units() -> TestResult {
-    let p = PointCloud::new(vec![[0.; 3]], None, Some(vec![I[2]]));
+    let p = PointCloud::new(grid(0.), None, Some(vec![I[2]; 9]));
     let fit = |radius| icp_point_to_plane(&p, &p, I, [0., 0., 0.5], radius, criteria());
     for bad in [0., -1., 1e-200, 1e200, f64::INFINITY, f64::NAN] {
         assert!(matches!(fit(bad), Err(PointToPlaneError::InvalidDistance)));
     }
     assert!(matches!(
         fit(0.4),
-        Err(PointToPlaneError::NoCorrespondences)
+        Err(PointToPlaneError::TooFewCorrespondences(0))
     ));
     assert!(fit(0.5)?.rmse < 1e-10);
     Ok(())
+}
+
+// Six pose parameters need six matches, as in the RGB-D solver.
+#[test]
+fn fewer_than_six_matches_are_an_error() {
+    let target = PointCloud::new(grid(0.), None, Some(vec![I[2]; 9]));
+    let solve = |n: usize| {
+        let mut points = grid(0.1)[..n].to_vec();
+        points.push([50., 0., 0.]); // outside the gate, so not a match
+        let source = PointCloud::new(points, None, None);
+        icp_point_to_plane(&source, &target, I, [0.; 3], 0.2, criteria())
+    };
+    for n in [1, 5] {
+        assert!(
+            matches!(solve(n), Err(PointToPlaneError::TooFewCorrespondences(m)) if m == n),
+            "{n} matches"
+        );
+    }
+    assert!(solve(6).is_ok_and(|fit| fit.rmse < 1e-9));
 }
 
 #[test]

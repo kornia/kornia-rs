@@ -1,6 +1,6 @@
 //! Point-to-plane registration of unorganized scans.
 
-use super::icp::{cholesky_step, plane_jacobian, ROTATION_TOL};
+use super::icp::{cholesky_step, plane_jacobian, MIN_INLIERS, ROTATION_TOL};
 use super::{ICPConvergenceCriteria, ICPResult};
 use crate::pointcloud::{filter::FilterError, PointCloud};
 use kiddo::SquaredEuclidean;
@@ -16,9 +16,9 @@ pub enum PointToPlaneError {
     /// The target does not contain normals.
     #[error("supply target normals or estimate them before registration")]
     MissingNormals,
-    /// No source point matched a target with a defined normal.
-    #[error("no point-to-plane correspondences")]
-    NoCorrespondences,
+    /// Too few source points matched a target with a defined normal.
+    #[error("{0} point-to-plane correspondences, need at least {min}", min = MIN_INLIERS)]
+    TooFewCorrespondences(usize),
     /// The initial transform is not a finite rigid motion.
     #[error("invalid initial rotation or translation")]
     InvalidPose,
@@ -56,21 +56,22 @@ pub enum PointToPlaneError {
 /// # Returns
 ///
 /// The source-to-target pose and [`ICPResult::rmse`], the RMS distance to matched
-/// tangent planes at that pose in cloud units. One match suffices for `Ok`, which
-/// guarantees neither convergence nor a unique pose. A single plane leaves
-/// in-plane translation and rotation about its normal unconstrained.
+/// tangent planes at that pose in cloud units. `Ok` guarantees neither convergence
+/// nor a unique pose: a single plane leaves in-plane translation and rotation about
+/// its normal unconstrained.
 ///
 /// # Errors
 ///
 /// Returns [`PointToPlaneError`] for invalid inputs, missing target normals,
-/// non-finite coordinates or normals, or no usable matches.
+/// non-finite coordinates or normals, or fewer than 6 matches in any iteration.
 ///
 /// # Example
 ///
 /// ```
 /// use kornia_3d::{pointcloud::PointCloud, registration::{icp_point_to_plane, ICPConvergenceCriteria}};
-/// let mut target = PointCloud::new(vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], None, None);
-/// target.estimate_normals(3)?;
+/// let grid = (0..9).map(|i| [(i % 3) as f64, (i / 3) as f64, 0.]).collect();
+/// let mut target = PointCloud::new(grid, None, None);
+/// target.estimate_normals(4)?;
 /// let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
 /// let criteria = ICPConvergenceCriteria { max_iterations: 10, tolerance: 1e-8 };
 /// let fit = icp_point_to_plane(&target, &target, identity, [0., 0., 0.1], 0.2, criteria)?;
@@ -100,7 +101,7 @@ pub fn icp_point_to_plane(
     }
     let mut pose = SE3F64::new(rot, initial_trans.into());
     if source.is_empty() || target.is_empty() {
-        return Err(PointToPlaneError::NoCorrespondences);
+        return Err(PointToPlaneError::TooFewCorrespondences(0));
     }
     let normals = target.normals().ok_or(PointToPlaneError::MissingNormals)?;
     let tree = target.search_tree()?;
@@ -139,8 +140,8 @@ pub fn icp_point_to_plane(
             lo = lo.inf(&p.to_array().into());
             hi = hi.sup(&p.to_array().into());
         }
-        if matches.is_empty() {
-            return Err(PointToPlaneError::NoCorrespondences);
+        if matches.len() < MIN_INLIERS {
+            return Err(PointToPlaneError::TooFewCorrespondences(matches.len()));
         }
         // Express rotation about the centre of the matched points, in units of
         // arc length at their radius. Damping then depends on neither the map

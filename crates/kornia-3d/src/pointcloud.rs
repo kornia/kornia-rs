@@ -103,13 +103,13 @@ impl PointCloud {
                 let offsets = neighbours
                     .iter()
                     .map(|hit| SVecF64::<3>::from(self.points[hit.item as usize]) - origin);
-                let mean = offsets.clone().sum::<SVecF64<3>>() / k.get() as f64;
+                let mean = offsets.clone().sum::<SVecF64<3>>() / neighbours.len() as f64;
                 let covariance = offsets.fold(SMatF64::<3, 3>::zeros(), |acc, v| {
                     let d = v - mean;
                     acc + d * d.transpose()
                 });
                 let scale = covariance.amax();
-                if !scale.is_normal() || neighbours.len() != k.get() {
+                if !scale.is_normal() {
                     return [0.; 3];
                 }
                 let eig = (covariance / scale).symmetric_eigen();
