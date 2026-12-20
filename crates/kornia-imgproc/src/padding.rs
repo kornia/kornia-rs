@@ -355,8 +355,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`ImageError::InvalidImageSize`] if `dst` is not a square of side
-/// `max(src.width(), src.height())`.
+/// Returns [`ImageError::InvalidImageSize`] if `src` has a zero width or height, or if
+/// `dst` is not a square of side `max(src.width(), src.height())`.
 ///
 /// # Example
 ///
@@ -364,12 +364,11 @@ where
 /// use kornia_image::{Image, ImageSize};
 /// use kornia_imgproc::padding::{pad_to_square, PaddingMode};
 ///
-/// let src = Image::<u8, 1>::new(ImageSize { width: 4, height: 2 }, vec![1u8; 8]).unwrap();
+/// let src = Image::<u8, 1>::new(ImageSize { width: 4, height: 2 }, (1..=8).collect()).unwrap();
 /// let mut dst = Image::<u8, 1>::new(ImageSize { width: 4, height: 4 }, vec![0u8; 16]).unwrap();
 ///
-/// pad_to_square(&src, &mut dst, PaddingMode::Constant, [0u8]).unwrap();
-/// assert_eq!(dst.size().width, 4);
-/// assert_eq!(dst.size().height, 4);
+/// pad_to_square(&src, &mut dst, PaddingMode::Constant, [9u8]).unwrap();
+/// assert_eq!(dst.as_slice(), &[9, 9, 9, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9]);
 /// ```
 pub fn pad_to_square<T, const C: usize>(
     src: &Image<T, C>,
@@ -380,6 +379,15 @@ pub fn pad_to_square<T, const C: usize>(
 where
     T: Copy + Default + Send + Sync,
 {
+    if src.width() == 0 || src.height() == 0 {
+        return Err(ImageError::InvalidImageSize(
+            src.width(),
+            src.height(),
+            1,
+            1,
+        ));
+    }
+
     let side = src.width().max(src.height());
     let diff_w = side - src.width();
     let diff_h = side - src.height();
@@ -878,10 +886,10 @@ mod pad_to_square_tests {
     fn test_pad_to_square_portrait_odd_difference() -> Result<(), ImageError> {
         let src = img(2, 5, (1..=10).collect())?;
         let mut dst = img(5, 5, vec![0; 25])?;
-        pad_to_square(&src, &mut dst, PaddingMode::Constant, [9])?;
-        let row0: Vec<u8> = vec![9, 1, 2, 9, 9];
+        pad_to_square(&src, &mut dst, PaddingMode::Constant, [99])?;
+        let row0: Vec<u8> = vec![99, 1, 2, 99, 99];
         assert_eq!(&dst.as_slice()[0..5], row0.as_slice());
-        let row4: Vec<u8> = vec![9, 9, 10, 9, 9];
+        let row4: Vec<u8> = vec![99, 9, 10, 99, 99];
         assert_eq!(&dst.as_slice()[20..25], row4.as_slice());
         Ok(())
     }
@@ -965,6 +973,67 @@ mod pad_to_square_tests {
             pad_to_square(&src, &mut dst, mode, [0])?;
             let expected: Vec<u8> = vec![1, 1, 1, 2, 2, 2, 3, 3, 3];
             assert_eq!(dst.as_slice(), expected.as_slice(), "mode {:?}", mode);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_pad_to_square_zero_sized_source() -> Result<(), ImageError> {
+        for (w, h) in [(0, 3), (3, 0), (0, 0)] {
+            let src = img(w, h, vec![])?;
+            let mut dst = img(3, 3, vec![0; 9])?;
+            let res = pad_to_square(&src, &mut dst, PaddingMode::Constant, [9]);
+            assert!(matches!(res, Err(ImageError::InvalidImageSize(..))));
+            assert!(dst.as_slice().iter().all(|&v| v == 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_pad_to_square_same_pixel_count_wrong_shape() -> Result<(), ImageError> {
+        let src = img(4, 2, vec![1; 8])?;
+        let mut dst = img(2, 8, vec![0; 16])?;
+        let res = pad_to_square(&src, &mut dst, PaddingMode::Constant, [9]);
+        assert!(matches!(res, Err(ImageError::InvalidImageSize(2, 8, 4, 4))));
+        assert!(dst.as_slice().iter().all(|&v| v == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn test_pad_to_square_modes_differ_on_wide_border() -> Result<(), ImageError> {
+        let src = img(3, 6, (1..=18).collect())?;
+        let cases: [(PaddingMode, [u8; 6], [u8; 6]); 5] = [
+            (
+                PaddingMode::Constant,
+                [99, 1, 2, 3, 99, 99],
+                [99, 16, 17, 18, 99, 99],
+            ),
+            (
+                PaddingMode::Replicate,
+                [1, 1, 2, 3, 3, 3],
+                [16, 16, 17, 18, 18, 18],
+            ),
+            (
+                PaddingMode::Reflect,
+                [1, 1, 2, 3, 3, 2],
+                [16, 16, 17, 18, 18, 17],
+            ),
+            (
+                PaddingMode::Reflect101,
+                [2, 1, 2, 3, 2, 1],
+                [17, 16, 17, 18, 17, 16],
+            ),
+            (
+                PaddingMode::Wrap,
+                [3, 1, 2, 3, 1, 2],
+                [18, 16, 17, 18, 16, 17],
+            ),
+        ];
+        for (mode, first, last) in cases {
+            let mut dst = img(6, 6, vec![0; 36])?;
+            pad_to_square(&src, &mut dst, mode, [99])?;
+            assert_eq!(&dst.as_slice()[0..6], first.as_slice(), "mode {:?}", mode);
+            assert_eq!(&dst.as_slice()[30..36], last.as_slice(), "mode {:?}", mode);
         }
         Ok(())
     }
