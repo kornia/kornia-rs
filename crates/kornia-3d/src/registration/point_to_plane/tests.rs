@@ -155,6 +155,16 @@ fn degenerate_neighbourhoods_are_local_and_scale_independent() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn subnormal_covariance_does_not_define_a_plane() -> TestResult {
+    let d = 11. * 2_f64.powi(-538);
+    let points = vec![[0.; 3], [d, 2. * d, 3. * d], [2. * d, 4. * d, 6. * d]];
+    let mut cloud = PointCloud::new(points, None, None);
+    cloud.estimate_normals(3)?;
+    assert_eq!(cloud.normals().ok_or("missing normals")?, &[[0.; 3]; 3]);
+    Ok(())
+}
+
 // Reference pose from an independent point-to-plane solver on the same points.
 #[test]
 fn noisy_walls_match_reference() -> TestResult {
@@ -295,6 +305,93 @@ fn one_small_step_is_not_convergence() -> TestResult {
     let fit = icp_point_to_plane(&source, &target, I, [0.; 3], 0.2, criteria())?;
     for t in fit.translation {
         assert_relative_eq!(t, 0.1 + near, epsilon = 1e-9);
+    }
+    Ok(())
+}
+
+// Each of the first two steps changes six partners without changing the
+// match count. Only then do all three axes allow the full translation.
+#[test]
+fn consecutive_small_steps_can_change_partners() -> TestResult {
+    let d = 1e-7;
+    let (mut source, mut points, mut normals) = (vec![], vec![], vec![]);
+    for (axis, normal) in I.into_iter().enumerate() {
+        for sign in [-1., 1.] {
+            for (distance, offsets) in [
+                (1., &[0.1][..]),
+                (2., &[-0.1 + 2. * d, 0.1]),
+                (3., &[0., 1.2 * d, 0.1]),
+            ] {
+                let mut p = [0.; 3];
+                p[(axis + 1) % 3] = sign * distance;
+                source.push(p);
+                for &offset in offsets {
+                    p[axis] = offset;
+                    points.push(p);
+                    normals.push(normal);
+                }
+            }
+        }
+    }
+    let source = PointCloud::new(source, None, None);
+    let target = PointCloud::new(points, None, Some(normals));
+    let fit = icp_point_to_plane(&source, &target, I, [0.; 3], 0.2, criteria())?;
+    for t in fit.translation {
+        assert_relative_eq!(t, 0.1, epsilon = 1e-9);
+    }
+    assert!(fit.rmse < 1e-9);
+    Ok(())
+}
+
+// The first step brings the outer two points inside the gate. A loose
+// tolerance may stop the next step, once all four pairs remain in place.
+#[test]
+fn tolerance_requires_stable_gate_membership() -> TestResult {
+    let xs = [-2_f64, -1., 1., 2.];
+    let source = xs.map(|x| [x, 0., 0.]);
+    let target = xs.map(|x| [x, 0., if x.abs() == 1. { 0.1 } else { 0.21 }]);
+    let source = PointCloud::new(source.to_vec(), None, None);
+    let target = PointCloud::new(target.to_vec(), None, Some(vec![I[2]; 4]));
+    let options = ICPConvergenceCriteria {
+        tolerance: 1.,
+        ..criteria()
+    };
+    let fit = icp_point_to_plane(&source, &target, I, [0.; 3], 0.2, options)?;
+    assert_eq!(fit.num_iterations, 2);
+    assert_relative_eq!(fit.translation[2], 0.155, epsilon = 1e-7);
+    Ok(())
+}
+
+// Each step fits one set of planes but puts the points closer to the other.
+#[test]
+fn alternating_partners_stop_at_the_iteration_limit() -> TestResult {
+    let (mut source, mut points, mut normals) = (vec![], vec![], vec![]);
+    let x_axis = Vec3F64::from(I[0]);
+    for axis in [1, 2] {
+        for sign in [-1., 1.] {
+            let p = Vec3F64::from(I[axis]) * sign;
+            source.push(p.to_array());
+            for side in [-1., 1.] {
+                points.push((p * 1.06 + x_axis * (side * 0.02)).to_array());
+                normals.push((x_axis - p * side).to_array());
+            }
+            let anchor = (Vec3F64::from(I[3 - axis]) * (2. * sign)).to_array();
+            source.push(anchor);
+            points.push(anchor);
+            normals.push(I[axis]);
+        }
+    }
+    let source = PointCloud::new(source, None, None);
+    let target = PointCloud::new(points, None, Some(normals));
+    for (limit, x) in [(5, 0.04), (6, -0.04)] {
+        let options = ICPConvergenceCriteria {
+            max_iterations: limit,
+            tolerance: 1.,
+        };
+        let fit = icp_point_to_plane(&source, &target, I, [-0.04, 0., 0.], 0.2, options)?;
+        assert_eq!(fit.num_iterations, limit);
+        assert_relative_eq!(fit.translation[0], x, epsilon = 1e-9);
+        assert_relative_eq!(fit.rmse, 0.04, epsilon = 1e-9);
     }
     Ok(())
 }

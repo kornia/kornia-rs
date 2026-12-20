@@ -45,8 +45,9 @@ pub enum PointToPlaneError {
 /// A single plane constrains neither sliding within it nor rotation about its normal.
 ///
 /// A damped step must lower the squared error for the current pairs.
-/// Iteration stops when two steps in a row, each on its own pairs, can lower
-/// the RMSE by at most `tolerance` times its value. [`ICPResult::rmse`] uses the
+/// The tolerance test stops after a step that keeps the same pairs and lowers
+/// their RMSE by at most `tolerance` times its previous value. Changing pairs
+/// can cause oscillation until `max_iterations`. [`ICPResult::rmse`] uses the
 /// closest pairs at the returned pose, in the cloud's units.
 ///
 /// `Ok` means neither convergence nor a fully constrained pose: one match is
@@ -101,14 +102,16 @@ pub fn icp_point_to_plane(
     }
 
     let mut matches = Vec::with_capacity(source.len());
-    let mut settled = false;
+    let mut partners = vec![None; source.len()];
+    let mut small_step = false;
     let mut iterations = 0;
     let mut damping = 1e-6_f64;
     loop {
         matches.clear();
+        let mut converged = small_step;
         let mut lo = SVecF64::<3>::from([f64::INFINITY; 3]);
         let mut hi = -lo;
-        for &s in source.points() {
+        for (&s, partner) in source.points().iter().zip(&mut partners) {
             let p = pose * Vec3F64::from(s);
             if !p.to_array().iter().all(|x| x.is_finite()) {
                 return Err(PointToPlaneError::NonFinite);
@@ -117,12 +120,13 @@ pub fn icp_point_to_plane(
             if !hit.distance.is_finite() {
                 return Err(PointToPlaneError::NonFinite);
             }
-            if hit.distance > max_squared {
-                continue;
-            }
             let i = hit.item as usize;
             let scale = normals[i].map(f64::abs).into_iter().fold(0., f64::max);
-            if scale == 0. {
+            // Even a tiny step can switch partners or move a point through the gate.
+            let current = (hit.distance <= max_squared && scale > 0.).then_some(hit.item);
+            converged &= *partner == current;
+            *partner = current;
+            if current.is_none() {
                 continue;
             }
             let n = (Vec3F64::from(normals[i]) / scale).normalize();
@@ -159,7 +163,7 @@ pub fn icp_point_to_plane(
             num_iterations: iterations,
             rmse,
         };
-        if iterations == criteria.max_iterations || rmse == 0. {
+        if converged || iterations == criteria.max_iterations || rmse == 0. {
             return Ok(result());
         }
         // Levenberg damping on every axis, including an unobservable one
@@ -180,13 +184,7 @@ pub fn icp_point_to_plane(
                     .map(|&(s, q, n)| n.dot(next * s - q).powi(2))
                     .sum::<f64>();
                 if trial < cost {
-                    // One small step can still change the pairs, and the new
-                    // ones may allow a large step, so ask for two in a row.
-                    let small = 1. - (trial / cost).sqrt() <= criteria.tolerance;
-                    if small && settled {
-                        return Ok(result());
-                    }
-                    settled = small;
+                    small_step = 1. - (trial / cost).sqrt() <= criteria.tolerance;
                     pose = next;
                     damping = (damping / 10.).max(1e-12);
                     break;
