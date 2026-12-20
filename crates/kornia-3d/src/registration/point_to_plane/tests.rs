@@ -155,6 +155,39 @@ fn degenerate_neighbourhoods_are_local_and_scale_independent() -> TestResult {
     Ok(())
 }
 
+// Open3D 0.20.0 on the same 27 pairs, as q, n and p:
+//   registration_icp(p, q, 0.4, np.eye(4), TransformationEstimationPointToPlane(),
+//                    ICPConvergenceCriteria(0, 0, 30)).transformation
+#[test]
+fn noisy_walls_match_open3d() -> TestResult {
+    let (mut p, mut q, mut n) = (vec![], vec![], vec![]);
+    for i in 0..27 {
+        let mut wall = [0.; 3];
+        wall[(i / 9 + 1) % 3] = (i % 3 + 1) as f64;
+        wall[(i / 9 + 2) % 3] = (i / 3 % 3 + 1) as f64;
+        let shift = [0.05, -0.03, 0.04];
+        p.push(std::array::from_fn(|d| {
+            wall[d] + shift[d] + 0.02 * ((3 * i + d) as f64).sin()
+        }));
+        q.push(wall);
+        n.push(I[i / 9]);
+    }
+    let source = PointCloud::new(p, None, None);
+    let target = PointCloud::new(q, None, Some(n));
+    let fit = icp_point_to_plane(&source, &target, I, [0.; 3], 0.4, criteria())?;
+    let rotation = [
+        [9.999983714182e-01, 1.437388636591e-03, 1.091363771820e-03],
+        [-1.436679305724e-03, 9.999987564296e-01, -6.504550916307e-04],
+        [-1.092297371389e-03, 6.488860925654e-04, 9.999991929163e-01],
+    ];
+    let translation = [-5.410014844518e-02, 3.294012581864e-02, -3.743022777181e-02];
+    let got = fit.rotation.iter().flatten().chain(&fit.translation);
+    for (got, want) in got.zip(rotation.iter().flatten().chain(&translation)) {
+        assert_relative_eq!(got, want, epsilon = 1e-9);
+    }
+    Ok(())
+}
+
 // The two walls parallel to the motion can match one grid step sideways.
 // Their closer matches must not hide the only wall that constrains x.
 #[test]
