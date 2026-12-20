@@ -1,4 +1,4 @@
-use std::ops::Mul;
+use std::{collections::hash_map::Entry, ops::Mul};
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -654,6 +654,141 @@ pub fn find_gradient_clusters(
 
 // ── NEON-accelerated gradient-cluster scan using pre-built rep_cache ──────────
 
+const CLUSTER_CHUNK_LEN: usize = 64;
+const EMPTY_GRAD: GradientInfo = GradientInfo {
+    pos: Point2d { x: 0, y: 0 },
+    gx: GradientDirection::None,
+    gy: GradientDirection::None,
+    slope: 0.0,
+};
+
+#[derive(Clone, Copy)]
+struct ClusterSpan {
+    head: u32,
+    tail: u32,
+    len: u32,
+}
+
+struct ClusterChunk {
+    data: [GradientInfo; CLUSTER_CHUNK_LEN],
+    len: u16,
+    next: u32,
+}
+
+/// Per-strip chunked slab for gradient clusters, aligned to 128 bytes to avoid false sharing.
+#[derive(Default)]
+#[repr(align(128))]
+pub(crate) struct StripClusterBuffer {
+    index: FxHashMap<(usize, usize), ClusterSpan>,
+    chunks: Vec<ClusterChunk>,
+    used_chunks: usize,
+}
+
+impl StripClusterBuffer {
+    fn clear(&mut self) {
+        self.index.clear();
+        self.used_chunks = 0;
+    }
+
+    #[inline]
+    fn push(&mut self, key: (usize, usize), info: GradientInfo) {
+        if let Some(span) = self.index.get_mut(&key) {
+            let chunk = &mut self.chunks[span.tail as usize];
+            if let Some(slot) = chunk.data.get_mut(chunk.len as usize) {
+                *slot = info;
+                chunk.len += 1;
+                span.len += 1;
+                return;
+            }
+        }
+        self.push_slow(key, info);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, key: (usize, usize), info: GradientInfo) {
+        let Some(new_idx) = u32::try_from(self.used_chunks)
+            .ok()
+            .filter(|&i| i != u32::MAX)
+        else {
+            return;
+        };
+        if self.used_chunks < self.chunks.len() {
+            let chunk = &mut self.chunks[self.used_chunks];
+            chunk.data[0] = info;
+            chunk.len = 1;
+            chunk.next = u32::MAX;
+        } else {
+            let mut chunk = ClusterChunk {
+                data: [EMPTY_GRAD; CLUSTER_CHUNK_LEN],
+                len: 1,
+                next: u32::MAX,
+            };
+            chunk.data[0] = info;
+            self.chunks.push(chunk);
+        }
+        self.used_chunks += 1;
+        match self.index.entry(key) {
+            Entry::Occupied(mut e) => {
+                let span = e.get_mut();
+                self.chunks[span.tail as usize].next = new_idx;
+                span.tail = new_idx;
+                span.len += 1;
+            }
+            Entry::Vacant(e) => {
+                e.insert(ClusterSpan {
+                    head: new_idx,
+                    tail: new_idx,
+                    len: 1,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn for_each_key(&self, mut f: impl FnMut((usize, usize))) {
+        self.index.keys().copied().for_each(&mut f);
+    }
+
+    pub(crate) fn cluster_len(&self, key: &(usize, usize)) -> usize {
+        self.index.get(key).map_or(0, |s| s.len as usize)
+    }
+
+    pub(crate) fn extend_cluster(&self, key: &(usize, usize), out: &mut Vec<GradientInfo>) {
+        let Some(span) = self.index.get(key) else {
+            return;
+        };
+        out.reserve(span.len as usize);
+        let mut cur = span.head;
+        while cur != u32::MAX {
+            let chunk = &self.chunks[cur as usize];
+            out.extend_from_slice(&chunk.data[..chunk.len as usize]);
+            cur = chunk.next;
+        }
+    }
+}
+
+/// Reusable per-strip scratch buffers for [`find_gradient_clusters_with_cache_into`].
+#[derive(Default)]
+pub(crate) struct GradientClusterScratch {
+    strips: Vec<StripClusterBuffer>,
+    active: usize,
+}
+
+impl GradientClusterScratch {
+    /// Clears active strip buffers while retaining backing map and chunk capacities.
+    pub(crate) fn clear(&mut self) {
+        for strip in &mut self.strips[..self.active] {
+            strip.clear();
+        }
+        self.active = 0;
+    }
+
+    /// Returns the active per-strip cluster buffers from the most recent scan.
+    pub(crate) fn as_slice(&self) -> &[StripClusterBuffer] {
+        &self.strips[..self.active]
+    }
+}
+
 /// Emit one gradient entry when the pixel at `$ni` is in a different large component
 /// with a different color from `$cur_rep` / `$current_pixel`.
 ///
@@ -676,10 +811,9 @@ macro_rules! maybe_add_gradient {
                         (nrep, $cur_rep)
                     };
                     let delta = npix.gradient_to($current_pixel);
-                    $local
-                        .entry(key)
-                        .or_insert_with(|| Vec::with_capacity(256))
-                        .push(GradientInfo {
+                    $local.push(
+                        key,
+                        GradientInfo {
                             pos: Point2d {
                                 x: (2 * $x as isize + ($dx as isize)) as u32,
                                 y: (2 * $y as isize + ($dy as isize)) as u32,
@@ -687,7 +821,8 @@ macro_rules! maybe_add_gradient {
                             gx: delta * ($dx as isize),
                             gy: delta * ($dy as isize),
                             slope: 0.0,
-                        });
+                        },
+                    );
                     $any_conn = true;
                 }
             }
@@ -786,9 +921,8 @@ fn gradient_clusters_inner_scalar(
     width: usize,
     y_start: usize,
     y_end: usize,
-) -> FxHashMap<(usize, usize), Vec<GradientInfo>> {
-    let mut local: FxHashMap<(usize, usize), Vec<GradientInfo>> =
-        FxHashMap::with_capacity_and_hasher(128, Default::default());
+    local: &mut StripClusterBuffer,
+) {
     for y in y_start..y_end {
         let row_off = y * width;
         let mut connected_last = false;
@@ -805,7 +939,6 @@ fn gradient_clusters_inner_scalar(
             );
         }
     }
-    local
 }
 
 /// NEON-accelerated inner loop (aarch64 only).
@@ -829,10 +962,9 @@ unsafe fn gradient_clusters_inner_neon(
     width: usize,
     y_start: usize,
     y_end: usize,
-) -> FxHashMap<(usize, usize), Vec<GradientInfo>> {
+    local: &mut StripClusterBuffer,
+) {
     use std::arch::aarch64::*;
-    let mut local: FxHashMap<(usize, usize), Vec<GradientInfo>> =
-        FxHashMap::with_capacity_and_hasher(128, Default::default());
     let skip_v = vdupq_n_u8(127u8); // Pixel::Skip = 127
 
     let rcp = rep_cache.as_ptr() as *const i8;
@@ -981,8 +1113,6 @@ unsafe fn gradient_clusters_inner_neon(
             x += 1;
         }
     }
-
-    local
 }
 
 /// AVX2-accelerated inner loop (x86_64), mirroring [`gradient_clusters_inner_neon`].
@@ -1004,10 +1134,9 @@ unsafe fn gradient_clusters_inner_avx2(
     width: usize,
     y_start: usize,
     y_end: usize,
-) -> FxHashMap<(usize, usize), Vec<GradientInfo>> {
+    local: &mut StripClusterBuffer,
+) {
     use std::arch::x86_64::*;
-    let mut local: FxHashMap<(usize, usize), Vec<GradientInfo>> =
-        FxHashMap::with_capacity_and_hasher(128, Default::default());
     let skip_v = _mm256_set1_epi8(127i8); // Pixel::Skip = 127
                                           // Mask with only byte 0 set, used to neutralize the below-left lane of pixel x
                                           // when `connected_last` (that pixel skips its below-left check).
@@ -1099,8 +1228,6 @@ unsafe fn gradient_clusters_inner_avx2(
             x += 1;
         }
     }
-
-    local
 }
 
 /// Dispatch to NEON (aarch64), AVX2 (x86_64), or scalar inner loop.
@@ -1110,26 +1237,78 @@ fn gradient_clusters_inner(
     width: usize,
     y_start: usize,
     y_end: usize,
-) -> FxHashMap<(usize, usize), Vec<GradientInfo>> {
+    local: &mut StripClusterBuffer,
+) {
     // AArch64: NEON is baseline.
     #[cfg(target_arch = "aarch64")]
     // SAFETY: AArch64 has NEON. The only caller checks both slice lengths
     // and partitions the interior rows before dispatching.
-    return unsafe { gradient_clusters_inner_neon(src_slice, rep_cache, width, y_start, y_end) };
+    unsafe {
+        gradient_clusters_inner_neon(src_slice, rep_cache, width, y_start, y_end, local);
+    }
 
     // x86_64: AVX2 when the runtime probe confirms it.
     #[cfg(target_arch = "x86_64")]
-    if crate::ops::has_avx2() {
-        // SAFETY: The runtime probe confirms AVX2. The only caller checks both
-        // slice lengths and partitions the interior rows before dispatching.
-        return unsafe {
-            gradient_clusters_inner_avx2(src_slice, rep_cache, width, y_start, y_end)
-        };
+    {
+        if crate::ops::has_avx2() {
+            // SAFETY: The runtime probe confirms AVX2. The only caller checks both
+            // slice lengths and partitions the interior rows before dispatching.
+            unsafe {
+                gradient_clusters_inner_avx2(src_slice, rep_cache, width, y_start, y_end, local);
+            }
+            return;
+        }
+        gradient_clusters_inner_scalar(src_slice, rep_cache, width, y_start, y_end, local);
     }
 
     // Portable scalar fallback.
-    #[cfg(not(target_arch = "aarch64"))]
-    gradient_clusters_inner_scalar(src_slice, rep_cache, width, y_start, y_end)
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    gradient_clusters_inner_scalar(src_slice, rep_cache, width, y_start, y_end, local);
+}
+
+/// Gradient-cluster scan writing into reusable per-strip scratch buffers.
+pub(crate) fn find_gradient_clusters_with_cache_into(
+    src: &Image<Pixel, 1>,
+    rep_cache: &[u32],
+    scratch: &mut GradientClusterScratch,
+) {
+    scratch.clear();
+
+    let height = src.height();
+    let width = src.width();
+    let src_slice = src.as_slice();
+    // Checked: a wrapped `width * height` must not pass the length checks
+    // guarding the unchecked scans below.
+    let n_pixels = width.checked_mul(height);
+    if width < 3
+        || height < 3
+        || n_pixels.is_none_or(|n| rep_cache.len() < n || src_slice.len() < n)
+    {
+        return;
+    }
+
+    let n_threads = rayon::current_num_threads().max(1);
+    let inner_rows = height.saturating_sub(2);
+    let strip_h = inner_rows.div_ceil(n_threads);
+
+    if scratch.strips.len() < n_threads {
+        scratch
+            .strips
+            .resize_with(n_threads, StripClusterBuffer::default);
+    }
+
+    scratch.strips[..n_threads]
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(t, local)| {
+            let y_start = 1 + t * strip_h;
+            if y_start >= height - 1 {
+                return;
+            }
+            let y_end = (y_start + strip_h).min(height - 1);
+            gradient_clusters_inner(src_slice, rep_cache, width, y_start, y_end, local);
+        });
+    scratch.active = n_threads;
 }
 
 /// Gradient-cluster scan using a pre-built rep_cache (no union-find traversal in the hot path).
@@ -1143,32 +1322,20 @@ pub(crate) fn find_gradient_clusters_with_cache(
     src: &Image<Pixel, 1>,
     rep_cache: &[u32],
 ) -> Vec<FxHashMap<(usize, usize), Vec<GradientInfo>>> {
-    let height = src.height();
-    let width = src.width();
-    let src_slice = src.as_slice();
-    // Checked: a wrapped `width * height` must not pass the length checks
-    // guarding the unchecked scans below.
-    let n_pixels = width.checked_mul(height);
-    if width < 3
-        || height < 3
-        || n_pixels.is_none_or(|n| rep_cache.len() < n || src_slice.len() < n)
-    {
-        return Vec::new();
-    }
-
-    let n_threads = rayon::current_num_threads().max(1);
-    let inner_rows = height.saturating_sub(2);
-    let strip_h = inner_rows.div_ceil(n_threads);
-
-    (0..n_threads)
-        .into_par_iter()
-        .map(|t| {
-            let y_start = 1 + t * strip_h;
-            if y_start >= height - 1 {
-                return FxHashMap::default();
+    let mut scratch = GradientClusterScratch::default();
+    find_gradient_clusters_with_cache_into(src, rep_cache, &mut scratch);
+    scratch
+        .as_slice()
+        .iter()
+        .map(|strip| {
+            let mut map =
+                FxHashMap::with_capacity_and_hasher(strip.index.len(), Default::default());
+            for &key in strip.index.keys() {
+                let mut entries = Vec::new();
+                strip.extend_cluster(&key, &mut entries);
+                map.insert(key, entries);
             }
-            let y_end = (y_start + strip_h).min(height - 1);
-            gradient_clusters_inner(src_slice, rep_cache, width, y_start, y_end)
+            map
         })
         .collect()
 }
@@ -1397,6 +1564,46 @@ mod tests {
                     infos.len()
                 ),
             }
+        }
+
+        // Verify GradientClusterScratch reuses chunk allocations across thread counts and resets on tiny inputs.
+        let mut rep_cache = vec![u32::MAX; uf.len()];
+        uf.compress_and_fill_rep_cache(&mut rep_cache, 25);
+        let expected_pts: usize = gradient_clusters.values().map(Vec::len).sum();
+        let tiny = Image::new(
+            ImageSize {
+                width: 2,
+                height: 2,
+            },
+            vec![Pixel::Skip; 4],
+        )?;
+        let mut scratch = GradientClusterScratch::default();
+        for n in [4usize, 1, 4] {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()?
+                .install(|| {
+                    find_gradient_clusters_with_cache_into(&bin, &rep_cache, &mut scratch);
+                    let caps: Vec<_> = scratch.strips.iter().map(|s| s.chunks.len()).collect();
+                    find_gradient_clusters_with_cache_into(&bin, &rep_cache, &mut scratch);
+                    let count: usize = scratch
+                        .as_slice()
+                        .iter()
+                        .flat_map(|b| b.index.values())
+                        .map(|s| s.len as usize)
+                        .sum();
+                    assert_eq!(count, expected_pts);
+                    assert_eq!(
+                        scratch
+                            .strips
+                            .iter()
+                            .map(|s| s.chunks.len())
+                            .collect::<Vec<_>>(),
+                        caps
+                    );
+                    find_gradient_clusters_with_cache_into(&tiny, &[], &mut scratch);
+                    assert!(scratch.as_slice().is_empty());
+                });
         }
 
         Ok(())

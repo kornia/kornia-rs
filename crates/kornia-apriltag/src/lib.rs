@@ -5,15 +5,13 @@
 #![allow(clippy::needless_range_loop)]
 //! # Kornia AprilTag
 
-use rustc_hash::FxHashMap;
-
 use crate::{
     decoder::{decode_tags, dedup_detections, Detection},
     errors::AprilTagError,
     family::{TagFamily, TagFamilyKind},
-    quad::{fit_quads, FitQuadConfig},
+    quad::{fit_quads_from_strips, FitQuadConfig},
     rle_cc::{check_rle_width, RleCC},
-    segmentation::{find_gradient_clusters_with_cache, GradientInfo},
+    segmentation::{find_gradient_clusters_with_cache_into, GradientClusterScratch},
     threshold::{adaptive_threshold_with_split, TileMinMax},
     utils::Pixel,
 };
@@ -233,7 +231,7 @@ pub struct AprilTagDecoder {
     /// Pre-allocated buffer reused each frame; filled by `rle_cc.process`.
     /// Encoding: `u32::MAX` = skip/small component; otherwise run-root index as u32.
     rep_cache: Vec<u32>,
-    clusters: Vec<FxHashMap<(usize, usize), Vec<GradientInfo>>>,
+    clusters: GradientClusterScratch,
 }
 
 impl AprilTagDecoder {
@@ -311,7 +309,7 @@ impl AprilTagDecoder {
             tile_min_max,
             rle_cc,
             rep_cache: vec![u32::MAX; n_pixels],
-            clusters: Vec::new(),
+            clusters: GradientClusterScratch::default(),
         })
     }
 
@@ -390,12 +388,13 @@ impl AprilTagDecoder {
             .process(&self.bin_img, &mut self.rep_cache, 25)?;
         lap(&mut us[2]);
 
-        // Step 2(b): Find Clusters (NEON fast-path on aarch64)
-        self.clusters = find_gradient_clusters_with_cache(&self.bin_img, &self.rep_cache);
+        // Step 2(b): Find Clusters (reusing per-strip scratch buffers)
+        find_gradient_clusters_with_cache_into(&self.bin_img, &self.rep_cache, &mut self.clusters);
         lap(&mut us[3]);
 
         // Step 3: Quad Fitting
-        let mut quads = fit_quads(&self.bin_img, &self.clusters, &self.config);
+        let mut quads =
+            fit_quads_from_strips(&self.bin_img, self.clusters.as_slice(), &self.config);
         lap(&mut us[4]);
 
         // Step 4: Tag Decoding
