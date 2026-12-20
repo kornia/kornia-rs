@@ -66,9 +66,13 @@ impl PointCloud {
 
     /// Fit a local tangent plane at each point by principal component analysis.
     ///
-    /// Replaces normals in place using the `k` nearest points including the query.
-    /// Unit normals have arbitrary sign. Ambiguous planes (e.g. collinear points)
-    /// get a zero normal, skipped by [ICP](crate::registration::icp_point_to_plane).
+    /// Replaces normals in place. Unit normals have arbitrary sign. Ambiguous planes
+    /// (e.g. collinear points) get a zero normal, skipped by
+    /// [ICP](crate::registration::icp_point_to_plane).
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - Nearest points to fit each plane to, including the point itself.
     ///
     /// # Errors
     ///

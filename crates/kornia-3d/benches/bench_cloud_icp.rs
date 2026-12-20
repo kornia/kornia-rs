@@ -2,6 +2,7 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use kornia_3d::pointcloud::PointCloud;
 use kornia_3d::registration::{icp_point_to_plane, icp_vanilla, ICPConvergenceCriteria};
+use std::hint::black_box;
 
 fn bench(c: &mut Criterion) {
     let rot = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
@@ -27,12 +28,21 @@ fn bench(c: &mut Criterion) {
         let source = PointCloud::new(moved.collect(), None, None);
         let mut group = c.benchmark_group(format!("cloud/{}", source.len()));
         group.bench_function("normals", |b| {
-            b.iter(|| target.estimate_normals(12).expect("valid patches"))
+            b.iter(|| {
+                black_box(&mut target)
+                    .estimate_normals(12)
+                    .expect("valid patches")
+            })
         });
         target.estimate_normals(12).expect("valid patches");
-        let point = || icp_vanilla(&source, &target, rot, [0.; 3], opts.clone()).expect("fit");
-        let plane =
-            || icp_point_to_plane(&source, &target, rot, [0.; 3], 1., opts.clone()).expect("fit");
+        let point = || {
+            let (source, target) = black_box((&source, &target));
+            icp_vanilla(source, target, rot, [0.; 3], opts.clone()).expect("fit")
+        };
+        let plane = || {
+            let (source, target) = black_box((&source, &target));
+            icp_point_to_plane(source, target, rot, [0.; 3], 1., opts.clone()).expect("fit")
+        };
         group.bench_function("point", |b| b.iter(point));
         group.bench_function("plane", |b| b.iter(plane));
     }

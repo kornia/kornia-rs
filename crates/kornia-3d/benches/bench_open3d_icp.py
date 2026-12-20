@@ -1,6 +1,5 @@
 """Reference for bench_cloud_icp. Set OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1."""
 
-from statistics import median
 from timeit import repeat
 
 import numpy as np
@@ -22,5 +21,5 @@ for n in (16, 64):
         ("plane", lambda: reg.registration_icp(*args)),
     ):
         call()
-        print(len(xyz), name, median(repeat(call, number=5, repeat=11)) * 200, "ms")
+        print(len(xyz), name, min(repeat(call, number=5, repeat=11)) * 200, "ms")
     np.testing.assert_allclose(reg.registration_icp(*args).transformation[:3, 3], [-0.035, 0.021, -0.031], atol=1e-8)

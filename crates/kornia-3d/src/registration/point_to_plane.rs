@@ -36,10 +36,7 @@ pub enum PointToPlaneError {
 
 /// Align a source cloud to a target by Chen and Medioni point-to-plane ICP.
 ///
-/// The initial rotation (row-major) and translation map source into target
-/// coordinates. A transformed point matches its closest target within
-/// `max_distance` (Euclidean distance in the cloud's units). Choose a radius
-/// that covers the initial alignment error but excludes unrelated surfaces.
+/// A transformed source point matches its closest target within `max_distance`.
 /// A zero target normal (e.g. from [`PointCloud::estimate_normals`]) skips
 /// the match. Other normals are normalized and may have either sign.
 /// A single plane constrains neither sliding within it nor rotation about its normal.
@@ -47,9 +44,24 @@ pub enum PointToPlaneError {
 /// A damped step must lower the squared error for the current pairs.
 /// The tolerance test stops after a step that keeps the same pairs and lowers
 /// their RMSE by at most `tolerance` times its previous value. Changing pairs
-/// can cause oscillation until `max_iterations`. [`ICPResult::rmse`] is the RMS
-/// distance to the tangent planes of the closest pairs at the returned pose, in
-/// the cloud's units.
+/// can cause oscillation until `max_iterations`.
+///
+/// # Arguments
+///
+/// * `source` - The cloud to align.
+/// * `target` - The reference cloud, with normals.
+/// * `initial_rot` - Initial rotation from source to target, row-major.
+/// * `initial_trans` - Initial translation from source to target.
+/// * `max_distance` - Largest Euclidean distance of a match, in the cloud's units.
+///   Choose a radius that covers the initial alignment error but excludes
+///   unrelated surfaces.
+/// * `criteria` - The iteration limit and the relative RMSE `tolerance`.
+///
+/// # Returns
+///
+/// The rotation and translation from source to target. [`ICPResult::rmse`] is the
+/// RMS distance to the tangent planes of the closest pairs at that pose, in the
+/// cloud's units.
 ///
 /// `Ok` means neither convergence nor a fully constrained pose: one match is
 /// enough, and motions that the matches leave free are not estimated.
