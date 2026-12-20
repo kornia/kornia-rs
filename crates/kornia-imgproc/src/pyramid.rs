@@ -894,7 +894,7 @@ fn pyrup_u8_horizontal_sums<const C: usize>(src: &[u8], dst: &mut [u16]) {
     }
 
     // Interior columns 1..width - 1, as three shifted views of the row: no
-    // per-element bounds checks, so the loop vectorizes.
+    // per-element bounds checks, so the loop can vectorize.
     let n = (width - 2) * C;
     let (prev, curr, next) = (&src[..n], &src[C..C + n], &src[2 * C..2 * C + n]);
     for (((d, p), c), x) in dst[2 * C..2 * C + 2 * n]
