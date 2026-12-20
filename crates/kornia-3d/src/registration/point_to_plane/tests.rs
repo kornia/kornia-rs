@@ -155,11 +155,9 @@ fn degenerate_neighbourhoods_are_local_and_scale_independent() -> TestResult {
     Ok(())
 }
 
-// Open3D 0.20.0 on the same 27 pairs, as q, n and p:
-//   registration_icp(p, q, 0.4, np.eye(4), TransformationEstimationPointToPlane(),
-//                    ICPConvergenceCriteria(0, 0, 30)).transformation
+// Reference pose from an independent point-to-plane solver on the same points.
 #[test]
-fn noisy_walls_match_open3d() -> TestResult {
+fn noisy_walls_match_reference() -> TestResult {
     let (mut p, mut q, mut n) = (vec![], vec![], vec![]);
     for i in 0..27 {
         let mut wall = [0.; 3];
