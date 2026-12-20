@@ -47,8 +47,9 @@ pub enum PointToPlaneError {
 /// A damped step must lower the squared error for the current pairs.
 /// The tolerance test stops after a step that keeps the same pairs and lowers
 /// their RMSE by at most `tolerance` times its previous value. Changing pairs
-/// can cause oscillation until `max_iterations`. [`ICPResult::rmse`] uses the
-/// closest pairs at the returned pose, in the cloud's units.
+/// can cause oscillation until `max_iterations`. [`ICPResult::rmse`] is the RMS
+/// distance to the tangent planes of the closest pairs at the returned pose, in
+/// the cloud's units.
 ///
 /// `Ok` means neither convergence nor a fully constrained pose: one match is
 /// enough, and motions that the matches leave free are not estimated.
@@ -117,9 +118,6 @@ pub fn icp_point_to_plane(
                 return Err(PointToPlaneError::NonFinite);
             }
             let hit = tree.nearest_one::<SquaredEuclidean>(&p.to_array());
-            if !hit.distance.is_finite() {
-                return Err(PointToPlaneError::NonFinite);
-            }
             let i = hit.item as usize;
             let scale = normals[i].map(f64::abs).into_iter().fold(0., f64::max);
             // Even a tiny step can switch partners or move a point through the gate.
@@ -153,7 +151,7 @@ pub fn icp_point_to_plane(
             g += j * r;
             cost += r * r;
         }
-        if !cost.is_finite() || !h.trace().is_finite() {
+        if !cost.is_finite() {
             return Err(PointToPlaneError::NonFinite);
         }
         let rmse = (cost / matches.len() as f64).sqrt();

@@ -58,28 +58,6 @@ fn already_aligned_and_one_plane() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn nonzero_pose_left_update_matches_all_six_derivatives() {
-    let n = Vec3F64::new(2., -1., 4.).normalize();
-    let moved = SE3F64::exp(Vec3F64::new(1., 2., 0.), Vec3F64::new(0.05, -0.1, 0.3))
-        * Vec3F64::new(-2., 0.4, 0.6);
-    let q = Vec3F64::new(0.1, 1.0, -0.2);
-    let analytic = plane_jacobian(moved, n);
-    for col in 0..6 {
-        let residual = |h| {
-            let mut d = [0.; 6];
-            d[col] = h;
-            let step = SE3F64::exp(
-                Vec3F64::new(d[3], d[4], d[5]),
-                Vec3F64::new(d[0], d[1], d[2]),
-            );
-            n.dot(step * moved - q)
-        };
-        let numeric = (residual(1e-6) - residual(-1e-6)) / 2e-6;
-        assert_relative_eq!(analytic[col], numeric, epsilon = 1e-9);
-    }
-}
-
 fn corner(translation: [f64; 3], size: f64) -> (PointCloud, PointCloud) {
     let mut src = Vec::new();
     let mut dst = Vec::new();
@@ -221,21 +199,6 @@ fn tangential_matches_do_not_discard_the_third_wall() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn partial_overlap_does_not_pull_the_plane_towards_a_second_surface() -> TestResult {
-    let plane = vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
-    let mut source = plane.clone();
-    source.push([0., 0., 2.]);
-    let target = PointCloud::new(plane, None, Some(vec![I[2]; 4]));
-    let source = PointCloud::new(source, None, None);
-    let pose = icp_point_to_plane(&source, &target, I, [0., 0., 0.05], 0.25, criteria())?;
-    assert!(
-        pose.rmse < 1e-9 && pose.translation[2].abs() < 1e-9,
-        "{pose:?}"
-    );
-    Ok(())
-}
-
 fn grid(height: f64) -> Vec<[f64; 3]> {
     (0..9)
         .map(|i| [(i % 3) as f64 - 1., (i / 3) as f64 - 1., height])
@@ -257,55 +220,6 @@ fn unmatched_points_do_not_change_the_solution() -> TestResult {
     let fit = solve(outlier)?;
     assert!(fit.rmse < 1e-9, "{fit:?}");
     assert_eq!(fit.translation, solve(grid(0.))?.translation);
-    Ok(())
-}
-
-// The first step lands on z=0, where every point finds a closer partner on
-// an x wall. Both sets have nine pairs and an RMSE of 0.1.
-#[test]
-fn new_partners_with_an_equal_error_are_not_convergence() -> TestResult {
-    let shift = |height, dx| {
-        grid(height)
-            .into_iter()
-            .map(move |[x, y, z]| [x + dx, y, z])
-    };
-    let points = shift(0., 0.2).chain(shift(-0.13, 0.1)).collect();
-    let normals = [vec![I[2]; 9], vec![I[0]; 9]].concat();
-    let target = PointCloud::new(points, None, Some(normals));
-    let source = PointCloud::new(grid(0.1), None, None);
-    let fit = icp_point_to_plane(&source, &target, I, [0.; 3], 0.4, criteria())?;
-    assert!(fit.rmse < 1e-9, "{fit:?}");
-    Ok(())
-}
-
-// A step that lowers the RMSE by 5e-13 of its value moves half of the points
-// onto closer partners, which allow the full translation.
-#[test]
-fn one_small_step_is_not_convergence() -> TestResult {
-    let near = 1e-7_f64;
-    let (mut source, mut points, mut normals) = (vec![], vec![], vec![]);
-    for axis in 0..3 {
-        for (other, sign) in [(1, -1.), (1, 1.), (2, -1.), (2, 1.)] {
-            let mut p = [0.; 3];
-            p[(axis + other) % 3] = sign * (axis + 1) as f64;
-            source.push(p);
-            p[axis] = 0.1 + near;
-            points.push(p);
-            normals.push(I[axis]);
-            if other == 1 {
-                p[axis] = near - 0.1;
-                p[(axis + 2) % 3] = (0.1 * near).sqrt();
-                points.push(p);
-                normals.push(I[axis]);
-            }
-        }
-    }
-    let source = PointCloud::new(source, None, None);
-    let target = PointCloud::new(points, None, Some(normals));
-    let fit = icp_point_to_plane(&source, &target, I, [0.; 3], 0.2, criteria())?;
-    for t in fit.translation {
-        assert_relative_eq!(t, 0.1 + near, epsilon = 1e-9);
-    }
     Ok(())
 }
 

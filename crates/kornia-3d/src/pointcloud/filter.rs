@@ -66,7 +66,7 @@ pub(crate) type KdTree = ImmutableKdTree<f64, u32, 3, KD_BUCKET>;
 #[non_exhaustive]
 pub enum FilterError {
     /// A neighbourhood must have at least three samples to define a plane.
-    #[error("normal estimation needs 3 to {1} points per neighbourhood, got {0}")]
+    #[error("neighbourhood size {0} must be at least 3 and at most the cloud's {1} points")]
     InvalidNormalNeighbourhood(usize, usize),
 
     /// A search that requires finite coordinates encountered an invalid point.
