@@ -57,8 +57,7 @@ pub enum PointToPlaneError {
 ///
 /// The source-to-target pose and [`ICPResult::rmse`], the RMS distance to matched
 /// tangent planes at that pose in cloud units. `Ok` guarantees neither convergence
-/// nor a unique pose: a single plane leaves in-plane translation and rotation about
-/// its normal unconstrained.
+/// nor a unique pose: a single plane leaves motion within it unconstrained.
 ///
 /// # Errors
 ///
@@ -69,8 +68,7 @@ pub enum PointToPlaneError {
 ///
 /// ```
 /// use kornia_3d::{pointcloud::PointCloud, registration::{icp_point_to_plane, ICPConvergenceCriteria}};
-/// let grid = (0..9).map(|i| [(i % 3) as f64, (i / 3) as f64, 0.]).collect();
-/// let mut target = PointCloud::new(grid, None, None);
+/// let mut target = PointCloud::new((0..9).map(|i| [(i % 3) as f64, (i / 3) as f64, 0.]).collect(), None, None);
 /// target.estimate_normals(4)?;
 /// let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
 /// let criteria = ICPConvergenceCriteria { max_iterations: 10, tolerance: 1e-8 };
