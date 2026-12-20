@@ -82,10 +82,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `[fx, fy, cx, cy]` of a camera. Rerun draws a pinhole, so the distortion is left out.
+/// `[fx, fy, cx, cy]` of a camera. The view is a pinhole, so the distortion is left out.
 ///
 /// Models with one focal length store it once: `f, cx, cy, ...`.
-/// See <https://colmap.github.io/cameras.html>.
 fn intrinsics(camera: &ColmapCamera) -> Result<[f64; 4], String> {
     use CameraModelId::*;
     match (&camera.model_id, camera.params.as_slice()) {
@@ -125,7 +124,6 @@ mod tests {
         }
     }
 
-    // Parameter orders from src/colmap/sensor/models.h in COLMAP 3.11.0.
     #[test]
     fn reads_the_focal_lengths_and_principal_point_of_every_model() {
         let one_focal = [829.0, 518.0, 395.0, 0.01, 0.02];
