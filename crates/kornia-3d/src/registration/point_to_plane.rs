@@ -22,8 +22,7 @@ pub enum PointToPlaneError {
     /// The initial transform is not a finite rigid motion.
     #[error("invalid initial rotation or translation")]
     InvalidPose,
-    /// The correspondence radius is not positive, or squaring it leaves the
-    /// range of normal numbers.
+    /// The radius is nonpositive or its square is outside the normal range.
     #[error("max_distance must be positive, and its square neither underflow nor overflow")]
     InvalidDistance,
     /// An invalid stopping rule was supplied.
@@ -36,15 +35,13 @@ pub enum PointToPlaneError {
 
 /// Align a source cloud to a target by Chen and Medioni point-to-plane ICP.
 ///
-/// A transformed source point matches its closest target within `max_distance`.
-/// A zero target normal (e.g. from [`PointCloud::estimate_normals`]) skips
-/// the match. Other normals are normalized and may have either sign.
-/// A single plane constrains neither sliding within it nor rotation about its normal.
+/// Each transformed source point matches its nearest target within `max_distance`.
+/// A zero target normal skips the match (see [`PointCloud::estimate_normals`]).
+/// Other normals are normalized and may have either sign.
 ///
-/// A damped step must lower the squared error for the current pairs.
-/// The tolerance test stops after a step that keeps the same pairs and lowers
-/// their RMSE by at most `tolerance` times its previous value. Changing pairs
-/// can cause oscillation until `max_iterations`.
+/// Each damped step must reduce the current pairs' squared error. A relative RMSE
+/// drop of at most `tolerance` stops iteration only if the pairs stay the same.
+/// Changing pairs can cause oscillation until `max_iterations`.
 ///
 /// # Arguments
 ///
@@ -52,19 +49,16 @@ pub enum PointToPlaneError {
 /// * `target` - The reference cloud, with normals.
 /// * `initial_rot` - Initial rotation from source to target, row-major.
 /// * `initial_trans` - Initial translation from source to target.
-/// * `max_distance` - Largest Euclidean distance of a match, in the cloud's units.
-///   Choose a radius that covers the initial alignment error but excludes
-///   unrelated surfaces.
+/// * `max_distance` - Euclidean search radius in cloud units. Cover the initial
+///   alignment error while excluding unrelated surfaces.
 /// * `criteria` - The iteration limit and the relative RMSE `tolerance`.
 ///
 /// # Returns
 ///
-/// The rotation and translation from source to target. [`ICPResult::rmse`] is the
-/// RMS distance to the tangent planes of the closest pairs at that pose, in the
-/// cloud's units.
-///
-/// `Ok` means neither convergence nor a fully constrained pose: one match is
-/// enough, and motions that the matches leave free are not estimated.
+/// The source-to-target pose and [`ICPResult::rmse`], the RMS distance to matched
+/// tangent planes at that pose in cloud units. One match suffices for `Ok`, which
+/// guarantees neither convergence nor a unique pose. A single plane leaves
+/// in-plane translation and rotation about its normal unconstrained.
 ///
 /// # Errors
 ///
