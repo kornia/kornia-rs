@@ -12,8 +12,8 @@
 
 ## 🔑 Key Features
 
-* **Strongly-typed Image Struct:** The `Image<T, C, A>` struct ensures compile-time safety for pixel types (`T`) and channel counts (`C`).
-* **Flexible Memory Management:** Uses the `ImageAllocator` trait to support different memory backends (e.g., CPU, potentially GPU).
+* **Strongly-typed Image Struct:** The `Image<T, C>` struct ensures compile-time safety for pixel types (`T`) and channel counts (`C`).
+* **Flexible Memory Management:** Allocation and memory domain are runtime state; `_in` constructors accept an `AllocHandle` when callers need to select allocation.
 * **Rich Operations:** built-in support for casting, scaling, channel splitting/merging, and pixel access.
 * **Arrow Integration:** Optional support for converting images to Arrow format for data processing pipelines.
 * **Color Space Safety:** Includes typed wrappers for color spaces (e.g., `Rgb8`, `Gray8`) to prevent mixing up image formats.
@@ -62,7 +62,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## 🧩 Modules
 
 *   **`image`**: Core `Image` struct, `ImageSize`, `ImageLayout`, and `PixelFormat`.
-*   **`allocator`**: Memory management utilities and the `ImageAllocator` trait.
+*   **`allocator`**: Backward-compatible re-exports of `host_alloc`, `AllocHandle` and
+    `CpuAllocator` from `kornia_tensor`, which defines the `TensorAllocator` trait.
 *   **`error`**: Error types for the image module.
 *   **`ops`**: Basic image operations.
 *   **`color_spaces`**: Typed wrappers for common color spaces.

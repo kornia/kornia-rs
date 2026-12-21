@@ -16,21 +16,22 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use cudarc::driver::{CudaContext, CudaStream};
+use cudarc::driver::{sys::CUresult, CudaContext, CudaStream, DriverError};
 use kornia_tensor::CudaKernel;
 
-use crate::{ENTRIES, IS_STUB, PTX};
-
-/// Oldest compute capability the PTX's `.target` runs on.
-const MIN_SM: (i32, i32) = (7, 5);
+use crate::{ENTRIES, IS_STUB, MIN_SM, PTX};
 
 /// One slot per device ordinal: a `CUfunction` belongs to the context that
-/// loaded it, so a module cached for device 0 cannot launch on device 1. Only
-/// a loaded module is cached: a failed load is retried on the next call.
-/// After the first load a lookup is two atomic loads, no lock and no refcount.
+/// loaded it, so a module cached for device 0 cannot launch on device 1. The
+/// slot caches the load result: the module, or a permanent failure (a GPU
+/// older than `MIN_SM`, or the driver rejected the PTX), so a device on the
+/// NVRTC fallback pays two atomic loads and an error clone per call. Any other
+/// failure (a failed `compute_capability` query, out of memory) is retried:
+/// kornia-3d's TSDF has no NVRTC fallback. After the first load a lookup is two
+/// atomic loads, no lock and no refcount.
 #[derive(Default)]
 struct Slot {
-    module: OnceLock<Box<[CudaKernel]>>,
+    module: OnceLock<Result<Box<[CudaKernel]>, OxideError>>,
     lock: Mutex<()>,
 }
 static SLOTS: OnceLock<Box<[Slot]>> = OnceLock::new();
@@ -104,24 +105,83 @@ pub fn load_ptx_many(
     ptx: &str,
     fn_names: &[&str],
 ) -> Result<Vec<CudaKernel>, OxideError> {
-    let load_err = |e: cudarc::driver::DriverError| OxideError::Load(e.to_string());
-    let module = ctx
-        .load_module(cudarc::nvrtc::Ptx::from_src(ptx))
-        .map_err(load_err)?;
+    load_ptx_many_raw(ctx, ptx, fn_names).map_err(load_err)
+}
+
+/// [`load_ptx_many`] with the driver's error code kept.
+fn load_ptx_many_raw(
+    ctx: &Arc<CudaContext>,
+    ptx: &str,
+    fn_names: &[&str],
+) -> Result<Vec<CudaKernel>, DriverError> {
+    let module = ctx.load_module(cudarc::nvrtc::Ptx::from_src(ptx))?;
     fn_names
         .iter()
-        .map(|name| {
-            module
-                .load_function(name)
-                .map(CudaKernel::from)
-                .map_err(load_err)
-        })
+        .map(|name| module.load_function(name).map(CudaKernel::from))
         .collect()
 }
 
+fn load_err(e: DriverError) -> OxideError {
+    OxideError::Load(e.to_string())
+}
+
+/// A module-load result for the slot: an error that means the driver cannot use
+/// this module is the inner (cached) one; any other is the outer (retried) one.
+/// Not every error is about the module: cudarc's `load_module` first returns any
+/// error recorded earlier on the context, e.g. by a failed free in a `Drop`.
+fn classify<T>(r: Result<T, DriverError>) -> Result<Result<T, OxideError>, OxideError> {
+    match r {
+        Ok(v) => Ok(Ok(v)),
+        Err(
+            e @ DriverError(
+                CUresult::CUDA_ERROR_INVALID_IMAGE
+                | CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU
+                | CUresult::CUDA_ERROR_INVALID_PTX
+                | CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION
+                | CUresult::CUDA_ERROR_JIT_COMPILER_NOT_FOUND
+                | CUresult::CUDA_ERROR_JIT_COMPILATION_DISABLED
+                | CUresult::CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND
+                | CUresult::CUDA_ERROR_SHARED_OBJECT_INIT_FAILED
+                | CUresult::CUDA_ERROR_NOT_FOUND,
+            ),
+        ) => Ok(Err(load_err(e))),
+        Err(e) => Err(load_err(e)),
+    }
+}
+
+/// `ptx` loaded on `ctx`'s device with every entry in [`ENTRIES`]. The outer
+/// error (the device query failed, out of memory, or an unrelated driver error)
+/// is retried by the caller; the inner one (a GPU older than `MIN_SM`, or the
+/// driver rejected the module) is cached.
+fn load_module(
+    ctx: &Arc<CudaContext>,
+    ptx: &str,
+) -> Result<Result<Box<[CudaKernel]>, OxideError>, OxideError> {
+    let sm = ctx.compute_capability().map_err(load_err)?;
+    if sm < MIN_SM {
+        return Ok(Err(OxideError::Load(format!(
+            "sm_{}{} is older than the PTX target sm_{}{}",
+            sm.0, sm.1, MIN_SM.0, MIN_SM.1
+        ))));
+    }
+    Ok(
+        classify(load_ptx_many_raw(ctx, ptx, ENTRIES))?.map(|kernels| {
+            kernels
+                .into_iter()
+                .inspect(|k| {
+                    // Same carveout as kornia's NVRTC kernels; best effort.
+                    let _ = k.prefer_l1_cache();
+                })
+                .collect()
+        }),
+    )
+}
+
 /// The kernel named `name` (an [`entry`](crate::entry) const) on `stream`'s device, loading
-/// the module on first use there. Only success is cached: after a failure the
-/// next call tries again.
+/// the module on first use there. A permanent failure (a GPU older than
+/// `sm_75`, or the driver rejected the module) is cached, so later calls
+/// return it without touching the driver; any other failure (a failed device
+/// query, out of memory) is retried.
 ///
 /// # Arguments
 ///
@@ -135,8 +195,8 @@ pub fn load_ptx_many(
 /// # Errors
 ///
 /// [`OxideError::Stub`] without real PTX; [`OxideError::Load`] if the device
-/// is older than `sm_75`, the driver rejects the module or `name` is not an
-/// entry.
+/// query fails, the device is older than `sm_75`, the driver rejects or fails
+/// to load the module, or `name` is not an entry.
 ///
 /// # Example
 ///
@@ -158,33 +218,16 @@ pub fn kernel(stream: &Arc<CudaStream>, name: &str) -> Result<&'static CudaKerne
     let ctx = stream.context();
     // A live stream means the driver is initialized, so the count is known.
     let slots = get_or_try_init(&SLOTS, &SLOTS_LOCK, || {
-        let n = CudaContext::device_count().map_err(|e| OxideError::Load(e.to_string()))?;
+        let n = CudaContext::device_count().map_err(load_err)?;
         Ok::<_, OxideError>((0..n.max(0)).map(|_| Slot::default()).collect())
     })?;
     let slot = slots
         .get(ctx.ordinal())
         .ok_or_else(|| OxideError::Load(format!("device {} not enumerated", ctx.ordinal())))?;
     // The load never re-enters `kernel`, so the slot lock cannot deadlock.
-    let module = get_or_try_init(&slot.module, &slot.lock, || {
-        let sm = ctx
-            .compute_capability()
-            .map_err(|e| OxideError::Load(e.to_string()))?;
-        if sm < MIN_SM {
-            return Err(OxideError::Load(format!(
-                "sm_{}{} is older than the PTX target sm_{}{}",
-                sm.0, sm.1, MIN_SM.0, MIN_SM.1
-            )));
-        }
-        load_ptx_many(ctx, PTX, ENTRIES).map(|kernels| {
-            kernels
-                .into_iter()
-                .inspect(|k| {
-                    // Same carveout as kornia's NVRTC kernels; best effort.
-                    let _ = k.prefer_l1_cache();
-                })
-                .collect()
-        })
-    })?;
+    let module = get_or_try_init(&slot.module, &slot.lock, || load_module(ctx, PTX))?
+        .as_ref()
+        .map_err(Clone::clone)?;
     // ENTRIES is sorted by build.rs.
     ENTRIES
         .binary_search(&name)
@@ -222,6 +265,80 @@ mod tests {
         assert_eq!(get_or_try_init(&cell, &lock, || init(true)), Ok(&7));
         assert_eq!(get_or_try_init(&cell, &lock, || init(false)), Ok(&7));
         assert_eq!(calls.get(), 2);
+    }
+
+    /// A stored inner error is returned on every later call without rerunning
+    /// `init`: how `kernel` keeps a permanent load failure.
+    #[test]
+    fn get_or_try_init_keeps_a_permanent_error() {
+        let cell = OnceLock::new();
+        let lock = Mutex::new(());
+        let calls = std::cell::Cell::new(0);
+        let init = |r: Result<i32, &'static str>| {
+            calls.set(calls.get() + 1);
+            Ok::<_, ()>(r)
+        };
+        assert_eq!(
+            get_or_try_init(&cell, &lock, || init(Err("old gpu"))),
+            Ok(&Err("old gpu"))
+        );
+        assert_eq!(
+            get_or_try_init(&cell, &lock, || init(Ok(7))),
+            Ok(&Err("old gpu"))
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// A rejected module is the inner (cached) error; anything else, such as out
+    /// of memory or an unrelated error cudarc recorded earlier, is the outer
+    /// (retried) one.
+    #[test]
+    fn classify_caches_only_a_rejected_module() {
+        let err = |code| Err::<(), _>(DriverError(code));
+        for code in [
+            CUresult::CUDA_ERROR_OUT_OF_MEMORY,
+            CUresult::CUDA_ERROR_INVALID_HANDLE,
+            CUresult::CUDA_ERROR_UNKNOWN,
+        ] {
+            assert!(matches!(classify(err(code)), Err(OxideError::Load(_))));
+        }
+        for code in [
+            CUresult::CUDA_ERROR_INVALID_PTX,
+            CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION,
+            CUresult::CUDA_ERROR_SHARED_OBJECT_INIT_FAILED,
+            CUresult::CUDA_ERROR_NOT_FOUND,
+        ] {
+            assert!(matches!(classify(err(code)), Ok(Err(OxideError::Load(_)))));
+        }
+        assert!(matches!(classify(Ok::<_, DriverError>(7)), Ok(Ok(7))));
+    }
+
+    /// An error cudarc recorded before the load (a failed free, say) is returned
+    /// by the load but not cached: the next load succeeds.
+    #[test]
+    fn earlier_context_error_is_retried() {
+        if IS_STUB {
+            return;
+        }
+        let ctx = CudaContext::new(0).unwrap();
+        ctx.record_err(Err::<(), _>(DriverError(
+            CUresult::CUDA_ERROR_INVALID_HANDLE,
+        )));
+        assert!(classify(load_ptx_many_raw(&ctx, PTX, ENTRIES)).is_err());
+        assert!(matches!(
+            classify(load_ptx_many_raw(&ctx, PTX, ENTRIES)),
+            Ok(Ok(_))
+        ));
+    }
+
+    /// PTX the driver rejects is a permanent (inner) error, not a retried one.
+    #[test]
+    fn load_module_rejected_ptx_is_permanent() {
+        let ctx = CudaContext::new(0).unwrap();
+        assert!(matches!(
+            load_module(&ctx, "not ptx"),
+            Ok(Err(OxideError::Load(_)))
+        ));
     }
 
     fn stream() -> Arc<CudaStream> {

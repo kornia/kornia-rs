@@ -1,7 +1,6 @@
+use crate::parallel::prelude::*;
 use kornia_tensor::{CpuTensor2, TensorError};
 use num_traits::Float;
-use rayon::iter::ParallelIterator;
-use rayon::{iter::IndexedParallelIterator, slice::ParallelSliceMut};
 
 const ROWS_PER_TASK: usize = 16;
 

@@ -70,10 +70,10 @@ fn cached_taps<T: cudarc::driver::DeviceRepr + Clone>(
     let built = Arc::new(stream.clone_htod(taps).map_err(err_cuda)?);
     stream.synchronize().map_err(err_cuda)?;
     let mut map = map.lock().expect("filter tap cache poisoned");
-    if map.len() >= TAP_CACHE_CAP {
-        if let Some(k) = map.keys().next().cloned() {
-            map.remove(&k);
-        }
+    if map.len() >= TAP_CACHE_CAP
+        && let Some(k) = map.keys().next().cloned()
+    {
+        map.remove(&k);
     }
     Ok(map.entry(key).or_insert(built).clone())
 }

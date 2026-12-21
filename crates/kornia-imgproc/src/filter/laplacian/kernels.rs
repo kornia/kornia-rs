@@ -1,5 +1,5 @@
+use crate::parallel::prelude::*;
 use kornia_image::Image;
-use rayon::prelude::*;
 
 pub(crate) fn laplacian_u8_to_i16<const C: usize>(src: &Image<u8, C>, dst: &mut Image<i16, C>) {
     let rows = src.rows();

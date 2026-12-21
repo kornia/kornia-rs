@@ -194,7 +194,9 @@ mod tests {
             (1, 3),
             (3, 2),
             (17, 9),
-            (752, 480),
+            // Interior rows of 73 columns: the reference's 4- and 1-vector
+            // steps and its scalar tail.
+            (75, 21),
             (2 * ROWS_STACK_WIDTH + 5, 3),
         ]
         .into_iter()

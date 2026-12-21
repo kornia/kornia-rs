@@ -2,20 +2,22 @@ mod model;
 mod token_output_stream;
 mod utils;
 
+use crate::{hub::HubClient, HubError};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::paligemma::{Config, Model};
-use hf_hub::{api::sync::Api, Repo, RepoType};
 use kornia_image::Image;
 use kornia_imgproc::{interpolation::InterpolationMode, resize::resize_fast_rgb};
 use model::{TextGeneration, TextGenerationConfig};
 use tokenizers::Tokenizer;
 use utils::hub_load_safetensors;
 
+/// Errors returned by [`Paligemma`] model loading and inference.
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum PaligemmaError {
-    #[error(transparent)]
-    FailedToLoadModel(#[from] hf_hub::api::sync::ApiError),
+    #[error("Failed to load model from Hugging Face Hub")]
+    FailedToLoadModel(#[from] HubError),
 
     #[error(transparent)]
     CandleError(#[from] candle_core::Error),
@@ -141,18 +143,20 @@ impl Paligemma {
         Ok(response)
     }
 
-    // utility function to load the model
+    /// Loads the PaliGemma model weights and tokenizer from the Hugging Face Hub.
     fn load_model(dtype: DType, device: &Device) -> Result<(Model, Tokenizer), PaligemmaError> {
-        let api = Api::new()?;
+        let client = HubClient::new()?;
         // TODO: add a way to load the model from a local path
-        let model_id = "google/paligemma-3b-mix-224".to_string();
-        let repo = {
-            let revision = "main".to_string();
-            api.repo(Repo::with_revision(model_id, RepoType::Model, revision))
-        };
+        let repo_id = "google/paligemma-3b-mix-224";
+        let revision = "main";
 
-        let tokenizer_filename = repo.get("tokenizer.json")?;
-        let filenames = hub_load_safetensors(&repo, "model.safetensors.index.json")?;
+        let tokenizer_filename = client.download_file(repo_id, "tokenizer.json", Some(revision))?;
+        let filenames = hub_load_safetensors(
+            &client,
+            repo_id,
+            Some(revision),
+            "model.safetensors.index.json",
+        )?;
 
         let tokenizer = Tokenizer::from_file(tokenizer_filename)?;
 

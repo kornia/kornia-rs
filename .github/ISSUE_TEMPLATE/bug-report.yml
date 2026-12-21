@@ -1,7 +1,7 @@
 name: 🐛 Bug Report
 description: Create a report to help us improve
 title: "[Bug]: "
-labels: ["bug", "help wanted"]
+labels: ["bug", "triage"]
 
 body:
   - type: markdown
@@ -20,8 +20,8 @@ body:
 
         If you plan to fix this bug yourself:
 
-        1. **Say you are working on it**: comment here so others do not duplicate the work
-        2. **Link this issue** from your PR (`Fixes #<number>`) and paste the `kornia-code-review` self-review
+        1. **Ask to be assigned**: comment here with a short plan ([rubric](https://github.com/kornia/.github/blob/main/CONTRIBUTING.md#ask-to-be-assigned)) and wait until a core maintainer or their agent assigns the issue to you (a PR for an issue not assigned to you is closed automatically)
+        2. **Link this issue** from your PR (`Fixes #<number>`) and paste the `kornia-code-review` self-review (run in a fresh session)
 
         This avoids duplicate work. See the [Contributing Guide](https://github.com/kornia/kornia-rs/blob/main/CONTRIBUTING.md#pull-request) for more details.
 
@@ -94,6 +94,19 @@ body:
       render: shell
     validations:
       required: true
+
+  - type: dropdown
+    id: risk
+    attributes:
+      # issue-triage.yml matches this label and the answer "high" exactly.
+      label: Risk
+      description: "low: docs, tests, examples, tooling, small isolated fixes. high: hot paths, SIMD/CUDA kernels, solvers, SLAM/VIO behaviour, public API, unsafe. Pick not sure if you cannot tell; a maintainer decides."
+      options:
+        - low
+        - high
+        - not sure
+    validations:
+      required: false
 
   - type: textarea
     id: additional-context

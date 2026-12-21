@@ -6,7 +6,7 @@
 //! arithmetic, no gather. Each outer driver parallelizes over output row
 //! groups and dispatches to the row-level kernels in [`super::kernels`].
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use super::kernels::{blend_75_25_row, hinterp_row_rgb_u8, pyrdown_row_rgb_u8};
 

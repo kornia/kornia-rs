@@ -4,6 +4,9 @@
 //! for device memory and launches. The whole module is gated on the `cuda`
 //! feature at its declaration in `lib.rs`.
 
+/// Fused Harris response on shared-memory tiles.
+pub mod harris;
+
 /// Native CUDA downscale kernels using `__ldg` read-only cache.
 pub mod resize;
 
@@ -35,22 +38,21 @@ pub mod color;
 /// Native CUDA SIFT scale-space, detector, descriptor and matcher.
 pub mod sift;
 
-/// Bilateral-filter kernel (byte-exact vs the CPU path and cv2).
+/// Bilateral-filter kernel (byte-exact vs the CPU path).
 pub mod bilateral;
 
-/// Canny edge-detection kernels (byte-exact vs the CPU path and cv2).
+/// Canny edge-detection kernels (byte-exact vs the CPU path).
 pub mod canny;
 
 /// Connected-component labeling kernels (label-identical to the CPU
-/// union-find and cv2's SAUF numbering).
+/// union-find numbering).
 pub mod ccl;
 
-/// CLAHE LUT-build + blend kernels (byte-exact vs the CPU path and cv2).
+/// CLAHE LUT-build + blend kernels (byte-exact vs the CPU path).
 pub mod clahe;
 pub mod histogram;
 
-/// Median-blur sorting-network kernels (byte-exact vs the CPU path, cv2
-/// and VPI).
+/// Median-blur sorting-network kernels (byte-exact vs the CPU path).
 pub mod median;
 
 /// Flying-pixel mask and removal kernels (bit-identical to the CPU `depth`

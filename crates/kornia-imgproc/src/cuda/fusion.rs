@@ -852,74 +852,6 @@ mod tests {
         assert!(Arc::ptr_eq(&a.kernel, &b.kernel), "kernel must be shared");
         assert_ne!(a.params.raw, b.params.raw, "params must differ");
     }
-
-    /// Throughput probe (ignored): fused engine vs the hand-written fused
-    /// preprocess kernel at 1080p -> 640.
-    #[test]
-    #[ignore]
-    fn probe_fused_1080p() {
-        let (ctx, stream) = ctx_stream();
-        let (sw, sh, dw, dh) = (1920usize, 1080usize, 640usize, 640usize);
-        let host = pattern_u8(sw * sh * 3);
-        let read = ReadU8RgbBilinear {
-            src_w: sw as u32,
-            src_h: sh as u32,
-            dst_w: dw as u32,
-            dst_h: dh as u32,
-        };
-        let norm = Normalize {
-            scale: [1.0 / 255.0; 3],
-            bias: [0.0; 3],
-        };
-        let pipe = FusedPipeline::build(&ctx, &[&read, &norm, &WriteChwF32], dw as u32, dh as u32)
-            .unwrap();
-        let d_src = stream.clone_htod(&host).unwrap();
-        let mut d_dst = stream.alloc_zeros::<f32>(3 * dw * dh).unwrap();
-
-        for _ in 0..100 {
-            pipe.launch(&stream, &d_src, &mut d_dst).unwrap();
-        }
-        stream.synchronize().unwrap();
-        let mut best = f64::MAX;
-        for _ in 0..5 {
-            let t0 = std::time::Instant::now();
-            for _ in 0..200 {
-                pipe.launch(&stream, &d_src, &mut d_dst).unwrap();
-            }
-            stream.synchronize().unwrap();
-            best = best.min(t0.elapsed().as_secs_f64() * 1000.0 / 200.0);
-        }
-        println!("fused engine 1080p->640 CHW norm: {best:.3} ms/op (min of 5)");
-    }
-}
-
-#[cfg(test)]
-mod show_source {
-    use super::*;
-
-    /// Print the generated kernel for the Pipeline-A chain (run with
-    /// `-- --ignored --nocapture` to inspect).
-    #[test]
-    #[ignore]
-    fn print_pipeline_a_source() {
-        let ctx = CudaContext::new(0).expect("CUDA device 0");
-        let read = ReadU8RgbBilinear {
-            src_w: 1920,
-            src_h: 1080,
-            dst_w: 640,
-            dst_h: 640,
-        };
-        let norm = Normalize {
-            scale: [
-                1.0 / 255.0 / 0.229,
-                1.0 / 255.0 / 0.224,
-                1.0 / 255.0 / 0.225,
-            ],
-            bias: [-0.485 / 0.229, -0.456 / 0.224, -0.406 / 0.225],
-        };
-        let pipe = FusedPipeline::build(&ctx, &[&read, &norm, &WriteChwF32], 640, 640).unwrap();
-        println!("{}", pipe.generated_source());
-    }
 }
 
 #[cfg(test)]
@@ -1054,51 +986,5 @@ mod batch_tests {
         let mut d_dst = stream.alloc_zeros::<f32>(2 * out_elems).unwrap();
         assert!(batched.launch_batched(&stream, &[&d], &mut d_dst).is_err());
         assert!(batched.launch(&stream, &d, &mut d_dst).is_err());
-    }
-
-    /// Batch throughput probe (ignored): batch-4 1080p -> 640 CHW norm.
-    #[test]
-    #[ignore]
-    fn probe_batch4_1080p() {
-        let ctx = CudaContext::new(0).expect("CUDA device 0");
-        let stream = ctx.new_stream().expect("stream");
-        let (sw, sh, dw, dh) = (1920u32, 1080u32, 640u32, 640u32);
-        let out_elems = 3 * (dw as usize) * (dh as usize);
-        let read = ReadU8RgbBilinear {
-            src_w: sw,
-            src_h: sh,
-            dst_w: dw,
-            dst_h: dh,
-        };
-        let norm = Normalize {
-            scale: [1.0 / 255.0; 3],
-            bias: [0.0; 3],
-        };
-        let pipe =
-            FusedPipeline::build_batched(&ctx, &[&read, &norm, &WriteChwF32], dw, dh, 4, out_elems)
-                .unwrap();
-        let host = pattern_u8((sw * sh * 3) as usize);
-        let d_srcs: Vec<CudaSlice<u8>> =
-            (0..4).map(|_| stream.clone_htod(&host).unwrap()).collect();
-        let refs: Vec<&CudaSlice<u8>> = d_srcs.iter().collect();
-        let mut d_dst = stream.alloc_zeros::<f32>(4 * out_elems).unwrap();
-
-        for _ in 0..50 {
-            pipe.launch_batched(&stream, &refs, &mut d_dst).unwrap();
-        }
-        stream.synchronize().unwrap();
-        let mut best = f64::MAX;
-        for _ in 0..5 {
-            let t0 = std::time::Instant::now();
-            for _ in 0..100 {
-                pipe.launch_batched(&stream, &refs, &mut d_dst).unwrap();
-            }
-            stream.synchronize().unwrap();
-            best = best.min(t0.elapsed().as_secs_f64() * 1000.0 / 100.0);
-        }
-        println!(
-            "fused batch-4 1080p->640 CHW norm: {best:.3} ms/batch ({:.3} ms/image, min of 5)",
-            best / 4.0
-        );
     }
 }

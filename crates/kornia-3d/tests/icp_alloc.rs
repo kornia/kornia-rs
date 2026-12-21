@@ -51,17 +51,19 @@ fn allocs() -> usize {
     ALLOCS.with(|c| c.get())
 }
 
+/// Small enough to run in a debug build: nothing in the solve picks a code path by image size,
+/// so whether a warmed call allocates does not depend on the resolution.
 const SIZE: ImageSize = ImageSize {
-    width: 320,
-    height: 200,
+    width: 80,
+    height: 50,
 };
 
 fn camera() -> PinholeCamera {
     PinholeCamera {
-        fx: 200.0,
-        fy: 200.0,
-        cx: 159.5,
-        cy: 99.5,
+        fx: 50.0,
+        fy: 50.0,
+        cx: 39.5,
+        cy: 24.5,
         ..PinholeCamera::IDENTITY
     }
 }
@@ -115,15 +117,12 @@ fn render(shift_x: f64, sparse: bool) -> Result<Image<u16, 1>, Box<dyn std::erro
 }
 
 #[test]
-#[cfg_attr(
-    debug_assertions,
-    ignore = "about 45 s in a debug build; runs in the release test job"
-)]
 fn warmed_call_does_not_allocate() -> Result<(), Box<dyn std::error::Error>> {
     let cam = camera();
     let keyframe = RgbdPyramid::from_depth_mm(&render(0.0, false)?, &cam, 3)?;
     let full = [render(0.01, false)?, render(0.02, false)?];
     let sparse = render(0.01, true)?;
+    // the sensor's own focal, deliberately independent of the rendered resolution
     let stereo = DepthNoise::Stereo {
         focal_px: 200.0,
         baseline_m: 0.075,

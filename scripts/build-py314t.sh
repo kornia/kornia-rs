@@ -21,6 +21,8 @@ set -euo pipefail
 # `$PYTHON -m maturin`. It runs under the same interpreter it is
 # building for, so platform introspection is trivial. Also strip the
 # stale rust cross-compile env vars for belt-and-braces.
+#
+# Extra arguments (e.g. `--profile py-threaded`) are passed through to maturin.
 
 VENV_DIR="${VIRTUAL_ENV:-${CONDA_PREFIX}/../py314t-venv}"
 
@@ -40,4 +42,4 @@ while IFS='=' read -r key _; do
 done < <(env)
 
 uv pip install --python "$PYTHON" "maturin>=1.9"
-exec "$PYTHON" -m maturin develop --uv -m Cargo.toml --extras dev
+exec "$PYTHON" -m maturin develop --uv -m Cargo.toml --extras dev "$@"

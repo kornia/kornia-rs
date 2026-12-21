@@ -46,7 +46,7 @@ Goodbyte!
 - 🔢 高效的张量和图像 API，适用于深度学习和科学计算。
 - 🐍 Python 绑定通过 [PyO3/Maturin](https://github.com/PyO3/maturin) 创建。
 - 📦 支持 Linux [amd64/arm64]、Macos 和 Windows。
-- 支持的 Python 版本有 3.7/3.8/3.9/3.10/3.11/3.12/3.13，包括 free-threaded 构建。
+- 支持的 Python 版本有 3.9 到 3.14，包括 free-threaded (3.14t) 构建。
 
 ### 支持的图像格式
 
@@ -354,16 +354,7 @@ pixi run py-test
 
 ### AI 政策
 
-Kornia-rs 接受 AI 辅助的代码，但严格拒绝提交者仅作为代理的 AI 生成贡献。所有贡献者必须是每一行代码的**唯一责任作者**。在提交 pull request 之前，请查看我们的 [AI 政策](AI_POLICY.md)。主要要求包括：
-
-- **验证证明**：PR 必须包含本地测试日志以证明代码已执行（例如 `pixi run rust-test` 或 `cargo test`）
-- **预先讨论**：所有 PR 在实施前必须在 Discord 或通过 GitHub issue 进行讨论
-- **库引用**：实现必须基于现有库引用（Rust crates、OpenCV 等）
-- **使用现有工具**：使用现有的 `kornia-rs` 工具，而不是重新发明轮子
-- **错误处理**：使用 `Result<T, E>` 进行错误处理（在库代码中避免使用 `unwrap()`/`expect()`）
-- **解释能力**：您必须能够解释您提交的任何代码
-
-自动化 AI 审查工具（例如 @copilot）将根据这些政策检查 PR。完整详情请参阅 [AI_POLICY.md](AI_POLICY.md)。
+欢迎使用 AI 工具。[AI_POLICY.md](AI_POLICY.md) 是 Kornia 组织统一的 AI 政策：每个贡献都由一位人类提交者负责并能解释；在 PR 模板和提交 trailer 中披露 AI 的使用；`good first issue` 不得使用 AI；bug 报告需要由人复现的最小复现示例。每个 PR 的技术要求（测试日志、关联 issue、库引用、复用现有工具、使用 `Result<T, E>` 处理错误）见 [CONTRIBUTING.md](CONTRIBUTING.md#policies-and-guidelines)。AI 审查仅供参考，由人类维护者批准。
 
 ## 论文引用
 

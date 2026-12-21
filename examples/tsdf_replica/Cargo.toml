@@ -1,0 +1,27 @@
+[package]
+name = "tsdf_replica"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+description = { workspace = true }
+readme = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+license = { workspace = true }
+categories = { workspace = true }
+include = { workspace = true }
+publish = false
+
+[dependencies]
+argh = { workspace = true }
+cudarc = { workspace = true, optional = true }
+kornia-3d = { workspace = true, features = ["rayon"] }
+kornia-algebra = { workspace = true }
+kornia-image = { workspace = true, features = ["rayon", "std"] }
+kornia-io = { workspace = true }
+rayon = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+cuda = ["dep:cudarc", "kornia-3d/cuda"]

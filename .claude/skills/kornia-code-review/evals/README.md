@@ -4,8 +4,10 @@ Cases the review skill must keep getting right, run with `claude plugin eval`.
 Three kinds:
 
 - **Planted defects** (`gray-copy-scope`, `checker-misses-stale-fact`,
-  `compose-plane-fit`, `dup-homography-inverse`, `novel-otsu`): a PR with
-  known defects. Measures recall.
+  `compose-plane-fit`, `dup-homography-inverse`, `novel-otsu`,
+  `novel-triangle-refbench`): a PR with known defects. Measures recall.
+  `verdict.md` accepts `comment` when the key's pass bar is a major
+  finding only (`novel-triangle-refbench`).
 - **Mined from history** (`mined-*`): the revert of a real kornia-rs fix on
   the current tree, so the PR reintroduces a bug that shipped. Found with
   `scripts/skill_evals.py mine` (SZZ: fix commit, then `git blame` to the
@@ -17,13 +19,19 @@ Three kinds:
 ## Case files
 
 - `patch.diff`: applied to the copied tree. `check_skills.py` runs
-  `git apply --check`, so a case goes stale loudly when the code moves.
+  `git apply --check`, so a case goes stale loudly when the code moves. A
+  stale case fails only a change under `.claude/skills` or to the eval scripts;
+  any other change gets a warning, so a contributor fixing code a case quotes
+  never edits a review fixture. Re-syncing it is a maintainer's job:
+  `SKILLS_STRICT_EVALS=1 pixi run skills-check` lists every stale case.
   Whitespace hooks skip `evals/**.diff` and the generated `precision.md`
   graders (they embed the diff); never let a formatter touch them.
 - `merged.diff` (controls only): the PR's change, already in the tree
-  (`check_skills.py` checks it still reverse-applies). The reviewer gets it and
+  (`check_skills.py` checks it still reverse-applies, with the same rule). The reviewer gets it and
   `patch.diff` as one `pr.diff`.
-- `pr.md`: the PR title and body the reviewer sees, as `PR.md`.
+- `pr.md`: the PR title and body the reviewer sees, as `PR.md`. Its Self-review must
+  pass the same format checks as a real PR, including a reuse search for
+  library changes in either diff. Keep planted defects in the case.
 - `issue.md` (optional): what `gh issue view` prints for the linked issue,
   given to the reviewer as `ISSUE.md`. `checker-misses-stale-fact` has none on
   purpose, to keep the unreadable-issue rule tested.
@@ -57,8 +65,7 @@ sandbox: `bubblewrap` and `socat` on Linux). Each run:
 Flags: `--case <name>`, `--runs N`, `--model`, `--judge-model` (always a
 different model from the reviewer: judges favour their own model's text),
 `--ablation none` (WITH arm only), `--json <file>`, `--max-cost-usd`. Results
-go to `evals/results/` (ignored). CI: the `Skills Eval` workflow, on demand or
-with the `run-skill-evals` label.
+go to `evals/results/` (ignored). Evals run locally only: CI has no Claude.
 
 A skill edit is done when every case passes WITH the skill on Opus, and Sonnet
 and Haiku do not drop by more than their run-to-run spread. One run per arm is
@@ -75,7 +82,7 @@ python3 scripts/skill_evals.py report results-*.json
 
 `report` prints, per case and arm, passes over runs, a Wilson 95% interval,
 pass^k (the chance that k runs all pass: a defect caught 2 of 5 times is not
-caught reliably) and the WITH-minus-W/OUT score delta. With 8 cases only a
+caught reliably) and the WITH-minus-W/OUT score delta. With about ten cases only a
 large delta means anything; read the intervals.
 
 ## Check the judge

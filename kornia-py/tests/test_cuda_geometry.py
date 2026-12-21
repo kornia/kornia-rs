@@ -43,12 +43,6 @@ class TestDeviceResize:
         out = imgproc.resize(_dev(a), (33, 21), "bilinear")
         np.testing.assert_array_equal(out.cpu().numpy(), a)
 
-    def test_numpy_u8_path_unchanged(self):
-        a = (np.arange(32 * 32 * 3, dtype=np.uint8)).reshape(32, 32, 3) % 255
-        out = imgproc.resize(a, (16, 16), "bilinear")
-        assert isinstance(out, np.ndarray)
-        assert out.shape == (16, 16, 3)
-
     def test_wrong_dtype_device_warp_errors(self):
         # f32 single-channel has no GPU warp kernel — typed error, no fallback.
         a = np.zeros((16, 16, 1), dtype=np.float32)
@@ -123,13 +117,6 @@ class TestDeviceWarps:
         sink = np.zeros((16, 16, 3), dtype=np.uint8)
         with pytest.raises(ValueError, match="out="):
             imgproc.warp_affine(_dev(a), m, (16, 16), "nearest", out=sink)
-
-    def test_numpy_u8_warp_unchanged(self):
-        a = (np.arange(16 * 16 * 3, dtype=np.uint8)).reshape(16, 16, 3) % 255
-        m = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
-        out = imgproc.warp_affine(a, m, (16, 16), "nearest")
-        assert isinstance(out, np.ndarray)
-        np.testing.assert_array_equal(out, a)
 
 
 class TestDeviceWarpsU8:

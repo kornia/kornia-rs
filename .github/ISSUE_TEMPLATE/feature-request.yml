@@ -1,7 +1,7 @@
 name: 🚀 Feature Request
 description: Suggest an idea or new feature for this project
 title: "[Feature]: "
-labels: ["enhancement", "help wanted"]
+labels: ["enhancement", "triage"]
 
 body:
   - type: markdown
@@ -21,8 +21,8 @@ body:
 
         If you plan to implement this feature yourself:
 
-        1. **Say you are working on it**: comment here so others do not duplicate the work
-        2. **Link this issue** from your PR (`Fixes #<number>`) and paste the `kornia-code-review` self-review
+        1. **Ask to be assigned**: comment here with a short plan ([rubric](https://github.com/kornia/.github/blob/main/CONTRIBUTING.md#ask-to-be-assigned)) and wait until a core maintainer or their agent assigns the issue to you (a PR for an issue not assigned to you is closed automatically)
+        2. **Link this issue** from your PR (`Fixes #<number>`) and paste the `kornia-code-review` self-review (run in a fresh session)
 
         This avoids duplicate work. See the [Contributing Guide](https://github.com/kornia/kornia-rs/blob/main/CONTRIBUTING.md#pull-request) for more details.
 
@@ -82,7 +82,7 @@ body:
     attributes:
       label: 📚 Library Reference
       description: |
-        What existing library or implementation is this feature based on? (Required per AI Policy)
+        What existing library or implementation is this feature based on? (Required, see CONTRIBUTING.md)
         Examples: OpenCV, existing Rust crates, academic papers, etc.
       placeholder: |
         Example: This feature is based on the implementation in OpenCV's cv::feature module.
@@ -102,6 +102,19 @@ body:
     attributes:
       label: 🎯 Use Cases
       description: Describe specific use cases or examples where this feature would be valuable
+    validations:
+      required: false
+
+  - type: dropdown
+    id: risk
+    attributes:
+      # issue-triage.yml matches this label and the answer "high" exactly.
+      label: Risk
+      description: "low: docs, tests, examples, tooling, small isolated fixes. high: hot paths, SIMD/CUDA kernels, solvers, SLAM/VIO behaviour, public API, unsafe. Pick not sure if you cannot tell; a maintainer decides."
+      options:
+        - low
+        - high
+        - not sure
     validations:
       required: false
 

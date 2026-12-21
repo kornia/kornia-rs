@@ -68,7 +68,7 @@ use kornia_imgproc::{
     },
 };
 
-use kornia_imgproc::cuda::filter::{launch_integral_image_cuda, launch_laplacian_u8_cuda};
+use kornia_imgproc::cuda::filter::{launch_integral_image_u8_cuda, launch_laplacian_u8_cuda};
 use kornia_imgproc::filter::{integral_image_u8, laplacian_u8};
 
 const WARMUP: u32 = 30;
@@ -224,11 +224,11 @@ fn cpu_warp_affine_u8_ms(w: u32, h: u32, m: &[f32; 6]) -> f64 {
     )
     .expect("dst");
     for _ in 0..5 {
-        warp_affine_u8(&src, &mut dst, m).expect("warmup");
+        warp_affine_u8(&src, &mut dst, m, InterpolationMode::Bilinear).expect("warmup");
     }
     let t = Instant::now();
     for _ in 0..ITERS {
-        warp_affine_u8(&src, &mut dst, m).expect("warp_affine_u8");
+        warp_affine_u8(&src, &mut dst, m, InterpolationMode::Bilinear).expect("warp_affine_u8");
         std::hint::black_box(dst.as_slice());
     }
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
@@ -283,11 +283,12 @@ fn cpu_warp_perspective_u8_ms(w: u32, h: u32, hmat: &[f32; 9]) -> f64 {
     )
     .expect("dst");
     for _ in 0..5 {
-        warp_perspective_u8(&src, &mut dst, hmat).expect("warmup");
+        warp_perspective_u8(&src, &mut dst, hmat, InterpolationMode::Bilinear).expect("warmup");
     }
     let t = Instant::now();
     for _ in 0..ITERS {
-        warp_perspective_u8(&src, &mut dst, hmat).expect("warp_perspective_u8");
+        warp_perspective_u8(&src, &mut dst, hmat, InterpolationMode::Bilinear)
+            .expect("warp_perspective_u8");
         std::hint::black_box(dst.as_slice());
     }
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
@@ -556,12 +557,12 @@ fn cpu_integral_ms(w: u32, h: u32) -> f64 {
         (0..n).map(|i| (i % 256) as u8).collect(),
     )
     .expect("src");
-    let mut dst = Image::<f32, 1>::from_size_val(
+    let mut dst = Image::<u32, 1>::from_size_val(
         ImageSize {
             width: w as usize,
             height: h as usize,
         },
-        0.0,
+        0,
     )
     .expect("dst");
     for _ in 0..5 {
@@ -1342,18 +1343,18 @@ fn main() {
         );
 
         let cpu_integral = cpu_integral_ms(sw, sh);
-        let mut dst_f32 = Image::<f32, 1>::from_size_val(
+        let mut dst_u32 = Image::<u32, 1>::from_size_val(
             ImageSize {
                 width: sw as usize,
                 height: sh as usize,
             },
-            0.0,
+            0,
         )
         .unwrap();
-        let mut dst_dev_f32 = dst_f32.to_cuda(&stream).unwrap();
+        let mut dst_dev_u32 = dst_u32.to_cuda(&stream).unwrap();
 
         for _ in 0..WARMUP {
-            launch_integral_image_cuda(&src_dev_u8, &mut dst_dev_f32, &stream).unwrap();
+            launch_integral_image_u8_cuda(&src_dev_u8, &mut dst_dev_u32, &stream).unwrap();
             stream.synchronize().unwrap();
         }
 
@@ -1366,12 +1367,12 @@ fn main() {
                 .memcpy_htod(src_u8.as_slice(), src_dev_u8.0.as_cudaslice_mut().unwrap())
                 .unwrap();
             ev1.record(&stream).unwrap();
-            launch_integral_image_cuda(&src_dev_u8, &mut dst_dev_f32, &stream).unwrap();
+            launch_integral_image_u8_cuda(&src_dev_u8, &mut dst_dev_u32, &stream).unwrap();
             ev2.record(&stream).unwrap();
             stream
                 .memcpy_dtoh(
-                    dst_dev_f32.0.as_cudaslice().unwrap(),
-                    dst_f32.as_slice_mut(),
+                    dst_dev_u32.0.as_cudaslice().unwrap(),
+                    dst_u32.as_slice_mut(),
                 )
                 .unwrap();
             ev3.record(&stream).unwrap();

@@ -109,6 +109,13 @@ impl PointCloud {
     }
 }
 
+/// Squared Euclidean distance.
+#[inline(always)]
+pub(crate) fn dist2(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

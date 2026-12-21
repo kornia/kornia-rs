@@ -1,10 +1,19 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use std::hint::black_box;
 
 use kornia_image::Image;
 use kornia_imgproc::{
     interpolation::InterpolationMode,
-    warp::{get_rotation_matrix2d, warp_affine, warp_perspective},
+    warp::{
+        get_rotation_matrix2d, warp_affine, warp_affine_u8, warp_perspective, warp_perspective_u8,
+    },
 };
+
+/// Interpolation modes benched on the u8 warps.
+const U8_ARMS: [(&str, InterpolationMode); 2] = [
+    ("u8_bilinear", InterpolationMode::Bilinear),
+    ("u8_nearest", InterpolationMode::Nearest),
+];
 
 fn bench_warp_affine(c: &mut Criterion) {
     let mut group = c.benchmark_group("WarpAffine");
@@ -38,6 +47,20 @@ fn bench_warp_affine(c: &mut Criterion) {
                 })
             },
         );
+
+        let mut dst_u8 = Image::<u8, 3>::from_size_val(image_size, 0).unwrap();
+        for (arm, mode) in U8_ARMS {
+            group.bench_function(BenchmarkId::new(arm, &parameter_string), |b| {
+                b.iter(|| {
+                    warp_affine_u8(
+                        black_box(&image),
+                        black_box(&mut dst_u8),
+                        black_box(&m),
+                        black_box(mode),
+                    )
+                })
+            });
+        }
     }
     group.finish();
 }
@@ -74,6 +97,20 @@ fn bench_warp_perspective(c: &mut Criterion) {
                 })
             },
         );
+
+        let mut dst_u8 = Image::<u8, 3>::from_size_val(image_size, 0).unwrap();
+        for (arm, mode) in U8_ARMS {
+            group.bench_function(BenchmarkId::new(arm, &parameter_string), |b| {
+                b.iter(|| {
+                    warp_perspective_u8(
+                        black_box(&image),
+                        black_box(&mut dst_u8),
+                        black_box(&m),
+                        black_box(mode),
+                    )
+                })
+            });
+        }
     }
     group.finish();
 }

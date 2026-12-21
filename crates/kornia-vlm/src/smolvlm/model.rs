@@ -156,13 +156,13 @@ impl SmolModel {
             let image_hidden_states = image_hidden_states.flatten(0, 1)?;
             agg_image_hidden_states.push(image_hidden_states);
 
-            if ctx.debug {
-                if let Some(last) = agg_image_hidden_states.last() {
-                    log::debug!(
-                        "[Sub-image] image_hidden_states length: {}",
-                        last.dims2()?.0
-                    );
-                }
+            if ctx.debug
+                && let Some(last) = agg_image_hidden_states.last()
+            {
+                log::debug!(
+                    "[Sub-image] image_hidden_states length: {}",
+                    last.dims2()?.0
+                );
             }
 
             ctx.vis_introspector.increment_batch_pos();

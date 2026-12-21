@@ -710,6 +710,30 @@ pub fn solve_ap3p_multi(
     points_image: &[Vec2F32],
     k: &Mat3AF32,
 ) -> Result<Vec<PnPResult>, PnPError> {
+    let mut results = Vec::new();
+    let roots = solve_ap3p_multi_into(points_world, points_image, k, &mut results)?;
+    if roots == 0 {
+        return Err(PnPError::SvdFailed(
+            "AP3P: no real solution found".to_string(),
+        ));
+    }
+    if results.is_empty() {
+        return Err(PnPError::CheiralityCheckFailed);
+    }
+    Ok(results)
+}
+
+/// Clear and fill `out` with all cheirality-passing AP3P roots.
+///
+/// Return the algebraic root count before cheirality filtering. An empty
+/// draw is routine in RANSAC. Only the public solver needs an error message.
+pub(super) fn solve_ap3p_multi_into(
+    points_world: &[Vec3AF32],
+    points_image: &[Vec2F32],
+    k: &Mat3AF32,
+    out: &mut Vec<PnPResult>,
+) -> Result<usize, PnPError> {
+    out.clear();
     if points_world.len() != 3 || points_image.len() != 3 {
         return Err(PnPError::InsufficientCorrespondences {
             required: 3,
@@ -726,24 +750,13 @@ pub fn solve_ap3p_multi(
     let mut solutions_t = [[0.0f64; 3]; 4];
 
     let n_solutions = ap3p_compute_poses(&fv, &wp, &mut solutions_r, &mut solutions_t);
-    if n_solutions == 0 {
-        return Err(PnPError::SvdFailed(
-            "AP3P: no real solution found".to_string(),
-        ));
-    }
-
-    let mut results = Vec::new();
     for i in 0..n_solutions as usize {
         if all_positive_depths(&solutions_r[i], &solutions_t[i], &world_points) {
-            results.push(to_pnp_result(&solutions_r[i], &solutions_t[i], None));
+            out.push(to_pnp_result(&solutions_r[i], &solutions_t[i], None));
         }
     }
 
-    if results.is_empty() {
-        Err(PnPError::CheiralityCheckFailed)
-    } else {
-        Ok(results)
-    }
+    Ok(n_solutions as usize)
 }
 
 #[inline]
@@ -842,6 +855,44 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn multi_into_reuses_and_replaces_the_output_buffer() -> Result<(), PnPError> {
+        let k = k_default();
+        let world = [
+            Vec3AF32::new(0.0, 0.0, 1.0),
+            Vec3AF32::new(0.1, 0.0, 1.0),
+            Vec3AF32::new(0.0, 0.1, 1.0),
+        ];
+        let image = [
+            Vec2F32::new(640.0, 480.0),
+            Vec2F32::new(720.0, 480.0),
+            Vec2F32::new(640.0, 560.0),
+        ];
+        let mut out = Vec::with_capacity(4);
+        let allocation = out.as_ptr();
+        solve_ap3p_multi_into(&world, &image, &k, &mut out)?;
+        assert_eq!(out.as_ptr(), allocation);
+        let first = out.len();
+
+        solve_ap3p_multi_into(&world, &image, &k, &mut out)?;
+        assert_eq!(out.len(), first);
+        assert_eq!(out.as_ptr(), allocation);
+
+        // Coincident image rays have no real solution. RANSAC just gets
+        // an empty candidate list, while the public solver reports the error.
+        let coincident = [image[0]; 3];
+        assert_eq!(solve_ap3p_multi_into(&world, &coincident, &k, &mut out)?, 0);
+        assert!(out.is_empty());
+        assert!(matches!(
+            solve_ap3p_multi(&world, &coincident, &k),
+            Err(PnPError::SvdFailed(message)) if message == "AP3P: no real solution found"
+        ));
+
+        assert!(solve_ap3p_multi_into(&world[..2], &image[..2], &k, &mut out).is_err());
+        assert!(out.is_empty());
         Ok(())
     }
 

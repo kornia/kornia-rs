@@ -14,20 +14,30 @@ publish = true
 doctest = false
 
 [dependencies]
-kornia-3d = { workspace = true }
+kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }
-kornia-image = { workspace = true }
-kornia-imgproc = { workspace = true }
+kornia-image = { workspace = true, features = ["rayon", "std"] }
+kornia-imgproc = { workspace = true, features = ["rayon"] }
 kornia-io = { workspace = true }
-kornia-tensor = { workspace = true }
+kornia-tensor = { workspace = true, features = ["rayon", "std"] }
 kornia-tensor-ops = { workspace = true }
 kornia-vlm = { workspace = true }
 
 [features]
 arrow = ["kornia-image/arrow"]
 bincode = ["kornia-tensor/bincode"]
-# CI-compatible feature bundle (everything except cuda/mkl which need special hardware)
-ci = ["arrow", "bincode", "gstreamer", "serde", "turbojpeg", "v4l"]
+# CI-compatible feature bundle (everything except cuda/mkl which need special hardware).
+# `kornia-image/dlpack` (and through it `kornia-tensor/dlpack`) has no kornia
+# feature of its own; it is here so the workspace test and clippy build the dlpack tests.
+ci = [
+  "arrow",
+  "bincode",
+  "gstreamer",
+  "kornia-image/dlpack",
+  "serde",
+  "turbojpeg",
+  "v4l"
+]
 cuda = ["kornia-3d/cuda", "kornia-vlm/cuda"]
 gstreamer = ["kornia-io/gstreamer"]
 serde = ["kornia-tensor/serde"]

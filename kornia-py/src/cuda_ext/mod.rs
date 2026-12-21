@@ -1563,11 +1563,11 @@ impl PyPreprocessor {
                 // the producer's pending writes before the kernel reads the
                 // buffer (same event-fence discipline as imgproc's
                 // cuda_dispatch). Same stream => already ordered, skip.
-                if let Some(src_stream) = dev.cuda_stream() {
-                    if !Arc::ptr_eq(src_stream, &cuda.stream) {
-                        let ev = src_stream.record_event(None).map_err(err)?;
-                        cuda.stream.wait(&ev).map_err(err)?;
-                    }
+                if let Some(src_stream) = dev.cuda_stream()
+                    && !Arc::ptr_eq(src_stream, &cuda.stream)
+                {
+                    let ev = src_stream.record_event(None).map_err(err)?;
+                    cuda.stream.wait(&ev).map_err(err)?;
                 }
                 let consumer = consumer_stream.map(|s| s.raw_handle());
                 let src_ptr = dev.as_ptr() as u64;

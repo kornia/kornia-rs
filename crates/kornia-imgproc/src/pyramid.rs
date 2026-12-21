@@ -1,6 +1,6 @@
+use crate::parallel::prelude::*;
 use kornia_algebra::simd::F32x8;
 use kornia_image::{Image, ImageError, ImageSize};
-use rayon::prelude::*;
 
 mod kernels;
 pub(crate) use kernels::pyrdown_c1_u8 as pyrdown_c1_u8_strided;
@@ -1140,10 +1140,11 @@ mod tests {
 
     /// The single-channel vector kernel, its scalar tail and the borders
     /// must match the per-pixel reference bit for bit (no FMA anywhere).
+    /// `162` gives two column tiles: 64 interior outputs, then 15.
     #[test]
     fn test_pyrdown_f32_vector_matches_scalar_bits() -> Result<(), ImageError> {
         let mut state = 0x9e37_79b9_u32;
-        for (width, height) in [(5, 5), (17, 9), (18, 11), (33, 34), (752, 480), (101, 63)] {
+        for (width, height) in [(5, 5), (17, 9), (18, 11), (33, 34), (162, 9), (101, 63)] {
             let size = ImageSize { width, height };
             let plane: Vec<f32> = (0..width * height)
                 .map(|_| {
@@ -1728,7 +1729,7 @@ mod ring_kernel_tests {
             .collect()
     }
 
-    const SIZES: [(usize, usize); 9] = [
+    const SIZES: [(usize, usize); 8] = [
         (5, 1),
         (5, 2),
         (6, 3),
@@ -1737,7 +1738,6 @@ mod ring_kernel_tests {
         (33, 17),
         (64, 47),
         (101, 100),
-        (752, 480),
     ];
 
     #[test]
@@ -2092,95 +2092,5 @@ mod cuda_tests {
                 );
             }
         }
-    }
-}
-
-#[cfg(all(test, feature = "cuda"))]
-mod cuda_probe {
-    use super::*;
-    use crate::cuda::color::test_utils::{default_stream, pattern_f32, pattern_u8};
-
-    /// Sustained 1080p probes + single launches for ncu (ignored).
-    #[test]
-    #[ignore]
-    fn probe_pyramid_1080p() {
-        let stream = default_stream();
-        let sz = ImageSize {
-            width: 1920,
-            height: 1080,
-        };
-        let dsz = ImageSize {
-            width: 960,
-            height: 540,
-        };
-        let f = Image::<f32, 1>::new(sz, pattern_f32(1920 * 1080)).unwrap();
-        let u = Image::<u8, 3>::new(sz, pattern_u8(1920 * 1080 * 3)).unwrap();
-        let df = f.to_cuda(&stream).unwrap();
-        let du = u.to_cuda(&stream).unwrap();
-        let mut df_d = Image::<f32, 1>::zeros_cuda(dsz, &stream).unwrap();
-        let mut du_d = Image::<u8, 3>::zeros_cuda(dsz, &stream).unwrap();
-
-        let bench_min = |name: &str, mut op: Box<dyn FnMut() + '_>| {
-            for _ in 0..30 {
-                op();
-            }
-            stream.synchronize().unwrap();
-            let mut best = f64::MAX;
-            for _ in 0..5 {
-                let t0 = std::time::Instant::now();
-                for _ in 0..100 {
-                    op();
-                }
-                stream.synchronize().unwrap();
-                best = best.min(t0.elapsed().as_secs_f64() * 1000.0 / 100.0);
-            }
-            println!("{name}: {best:.3} ms (min of 5x100)");
-        };
-
-        bench_min(
-            "pyrdown_f32 C1",
-            Box::new(|| pyrdown_f32(&df, &mut df_d).unwrap()),
-        );
-        bench_min(
-            "pyrdown_u8 C3",
-            Box::new(|| pyrdown_u8(&du, &mut du_d).unwrap()),
-        );
-        let mut plan = PyramidPlan::<1>::new(&stream, sz, 3).unwrap();
-        bench_min(
-            "PyramidPlan 4-level f32 C1 1080p",
-            Box::new(|| plan.run(&df).unwrap()),
-        );
-    }
-
-    /// One launch per kernel for ncu (ignored).
-    #[test]
-    #[ignore]
-    fn ncu_single_launches() {
-        let stream = default_stream();
-        let sz = ImageSize {
-            width: 1920,
-            height: 1080,
-        };
-        let dsz = ImageSize {
-            width: 960,
-            height: 540,
-        };
-        let usz = ImageSize {
-            width: 3840,
-            height: 2160,
-        };
-        let f = Image::<f32, 1>::new(sz, pattern_f32(1920 * 1080)).unwrap();
-        let u = Image::<u8, 3>::new(sz, pattern_u8(1920 * 1080 * 3)).unwrap();
-        let df = f.to_cuda(&stream).unwrap();
-        let du = u.to_cuda(&stream).unwrap();
-        let mut d1 = Image::<f32, 1>::zeros_cuda(dsz, &stream).unwrap();
-        let mut d2 = Image::<u8, 3>::zeros_cuda(dsz, &stream).unwrap();
-        let mut u1 = Image::<f32, 1>::zeros_cuda(usz, &stream).unwrap();
-        let mut u2 = Image::<u8, 3>::zeros_cuda(usz, &stream).unwrap();
-        pyrdown_f32(&df, &mut d1).unwrap();
-        pyrdown_u8(&du, &mut d2).unwrap();
-        pyrup_f32(&df, &mut u1).unwrap();
-        pyrup_u8(&du, &mut u2).unwrap();
-        stream.synchronize().unwrap();
     }
 }

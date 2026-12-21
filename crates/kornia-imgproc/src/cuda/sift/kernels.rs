@@ -362,7 +362,7 @@ extern "C" __global__ void __launch_bounds__(256) {fn_name}(
 ///
 /// Halves DRAM traffic (one read of the source, one write of the result, instead
 /// of read+write+read+write). **Only worth it when the pass is DRAM-bound.**
-/// Measured on this part (`bench_roofline_taps`): the blur saturates at
+/// Measured on this part (with a since-removed roofline probe): the blur saturates at
 /// ~58.8 GB/s and is flat from ksize 5..11, then becomes issue-bound from
 /// ksize >= 17. So fusion pays for small kernels and costs occupancy for large
 /// ones — which is why uniform smem fusion regressed here five times before.
@@ -540,10 +540,10 @@ pub(crate) fn get_or_compile(
     let kernel = Arc::new(kernel);
 
     let mut guard = cache().lock().expect("SIFT kernel cache mutex poisoned");
-    if guard.len() >= CACHE_CAP {
-        if let Some(victim) = guard.keys().next().cloned() {
-            guard.remove(&victim);
-        }
+    if guard.len() >= CACHE_CAP
+        && let Some(victim) = guard.keys().next().cloned()
+    {
+        guard.remove(&victim);
     }
     Ok(guard.entry(cache_key).or_insert(kernel).clone())
 }

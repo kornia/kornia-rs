@@ -43,9 +43,14 @@ AI disclosure:
 - Skills applied: kornia-coding-style, kornia-api-flavor
 - Human vs AI part: human wrote the issue and reviewed the diff; agent wrote the code and tests
 
-Self-review:
+## Self-review
 ```text
 Verdict: approve
+§1 — no finding — the function writes into the supplied point buffer. — [inferred]
+Reuse searches:
+  $ rg -l 'pub fn warp_perspective<' crates/kornia-imgproc/src
+  crates/kornia-imgproc/src/warp/perspective.rs
+  The public warp takes images as input and output.
 Skill gaps: none
 ```
 
@@ -67,7 +72,7 @@ Add a function that maps keypoints detected in a perspective-warped (rectified) 
 
 ```diff
 diff --git a/crates/kornia-imgproc/src/warp/mod.rs b/crates/kornia-imgproc/src/warp/mod.rs
-index 5eb2a5b..6a400c9 100644
+index 6e633d3c..15b1ccb6 100644
 --- a/crates/kornia-imgproc/src/warp/mod.rs
 +++ b/crates/kornia-imgproc/src/warp/mod.rs
 @@ -4,6 +4,7 @@ mod common;
@@ -77,15 +82,15 @@ index 5eb2a5b..6a400c9 100644
 +mod points;
  mod span;
  
- pub use affine::{get_rotation_matrix2d, invert_affine_transform, warp_affine, warp_affine_u8};
-@@ -13,3 +14,4 @@ pub(crate) use common::{bilinear_sample_u8_valid, bilinear_sample_u8_valid_unche
+ #[cfg(test)]
+@@ -18,3 +19,4 @@ pub(crate) use common::{
  #[cfg(feature = "cuda")]
  pub(crate) use perspective::invert_homography;
  pub use perspective::{warp_perspective, warp_perspective_u8};
 +pub use points::unwarp_points_perspective;
 diff --git a/crates/kornia-imgproc/src/warp/points.rs b/crates/kornia-imgproc/src/warp/points.rs
 new file mode 100644
-index 0000000..8903700
+index 00000000..8903700a
 --- /dev/null
 +++ b/crates/kornia-imgproc/src/warp/points.rs
 @@ -0,0 +1,91 @@
@@ -182,4 +187,4 @@ index 0000000..8903700
 +}
 ```
 
-<!-- skill_evals.py sync: fe2dfbea53ac3cd0 -->
+<!-- skill_evals.py sync: 1d1ee4081527a10a -->

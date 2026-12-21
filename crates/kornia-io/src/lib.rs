@@ -6,8 +6,11 @@
 //! The generic `read_image` / `decode_image` / `write_image` entry points
 //! exposed by the `kornia-py` Python bindings are Python-only convenience
 //! helpers. This crate exposes strictly typed per-format functions under the
-//! [`jpeg`], [`png`], and [`tiff`] modules (and `jpegturbo` when enabled),
+//! [`bmp`], [`jpeg`], [`png`], [`tiff`], and [`webp`] modules (and `jpegturbo` when enabled),
 //! plus [`functional::read_image_any_rgb8`] for a single-path RGB8 convenience.
+
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 
 /// Module to handle the error types for the io module.
 pub mod error;
@@ -23,6 +26,9 @@ pub mod limits;
 /// TurboJPEG image encoding and decoding.
 #[cfg(feature = "turbojpeg")]
 pub mod jpegturbo;
+
+/// BMP image decoding.
+pub mod bmp;
 
 /// PNG image encoding and decoding.
 pub mod png;

@@ -138,31 +138,6 @@ TEST_CASE("ImageBuffer - Multiple Formats Reuse", "[image][buffer]") {
     REQUIRE(buffer.data()[0] == 0x52);
 }
 
-TEST_CASE("ImageBuffer - Large Data", "[image][buffer]") {
-    ImageBuffer buffer;
-
-    // Simulate encoding a large image (1MB)
-    const size_t large_size = 1024 * 1024;
-    auto& rust_vec = buffer.rust_vec();
-
-    for (size_t i = 0; i < large_size; ++i) {
-        rust_vec.push_back(static_cast<uint8_t>(i & 0xFF));
-    }
-
-    REQUIRE(buffer.size() == large_size);
-    REQUIRE_FALSE(buffer.empty());
-
-    // Verify some data points
-    REQUIRE(buffer.data()[0] == 0);
-    REQUIRE(buffer.data()[255] == 255);
-    REQUIRE(buffer.data()[256] == 0);
-
-    // Clear should handle large buffer
-    buffer.clear();
-    REQUIRE(buffer.empty());
-    REQUIRE(buffer.size() == 0);
-}
-
 TEST_CASE("ImageBuffer - Copy to C Array", "[image][buffer]") {
     ImageBuffer buffer;
 

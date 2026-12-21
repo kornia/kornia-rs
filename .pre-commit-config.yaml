@@ -17,8 +17,19 @@ repos:
     rev: v1.0
     hooks:
     - id: fmt
+      # Run cargo fmt on the whole workspace instead of on the changed files:
+      # cargo fmt hands the files to every package's rustfmt, and examples
+      # still on edition 2021 cannot parse the let-chains of the 2024 crates.
+      pass_filenames: false
   - repo: local
     hooks:
+    - id: fmt-oxide-device
+      # Not a workspace member (built from Cargo.toml.in), so the fmt hook above
+      # does not reach it.
+      name: rustfmt kornia-oxide-kernels device sources
+      entry: rustfmt --edition 2024
+      language: system
+      files: ^crates/kornia-oxide-kernels/device/src/.*\.rs$
     - id: changelog-fragments
       name: changelog.d fragments are valid
       entry: python3 scripts/changelog.py preview
@@ -29,7 +40,7 @@ repos:
       name: agent skills are valid and match the facts they restate
       entry: python3 scripts/check_skills.py
       language: system
-      files: ^(\.claude/skills/|AGENTS\.md$|CONTRIBUTING\.md$|pixi\.toml$|Cargo\.toml$|crates/[^/]+/Cargo\.toml$|scripts/(release_rust\.sh|check_skills\.py)$|\.github/)
+      files: ^(\.claude/skills/|AGENTS\.md$|CLAUDE\.md$|README\.md$|CONTRIBUTING\.md$|pixi\.toml$|Cargo\.toml$|crates/[^/]+/Cargo\.toml$|scripts/(release_rust\.sh|check_skills\.py)$|\.github/)
       pass_filenames: false
     - id: check-version-pins
       name: workspace dependency pins match workspace.package.version

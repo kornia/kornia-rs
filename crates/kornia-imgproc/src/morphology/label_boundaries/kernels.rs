@@ -22,7 +22,7 @@
 //! read, and every value above `t` behaves identically in the min-plus
 //! recurrences.
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use crate::connected_components::Connectivity;
 use crate::parallel::par_row_chunks_mut;

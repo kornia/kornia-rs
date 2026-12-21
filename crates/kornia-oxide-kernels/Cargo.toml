@@ -4,7 +4,7 @@ version = { workspace = true }
 authors = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
-description = "kornia's CUDA kernels written in Rust, compiled to PTX by cuda-oxide"
+description = "kornia's CUDA kernels written in Rust, compiled to PTX by cuda-oxide, and the shared no_std TSDF math"
 homepage = { workspace = true }
 repository = { workspace = true }
 license = { workspace = true }
@@ -28,7 +28,7 @@ publish = true
 
 [dependencies]
 cudarc = { workspace = true, optional = true }
-kornia-tensor = { workspace = true, optional = true }
+kornia-tensor = { workspace = true, features = ["std"], optional = true }
 thiserror = { workspace = true, optional = true }
 
 [features]

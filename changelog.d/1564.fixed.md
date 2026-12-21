@@ -1,0 +1,1 @@
+`median_blur` with `ksize = 5` on `u8` single-channel images on aarch64 (NEON) no longer gets output column `w - 2` wrong when the width is 1 more than a multiple of 16 (49, 65, …, 641, …). That case also read one byte past the end of the source buffer on the last row.

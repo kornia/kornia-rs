@@ -20,6 +20,8 @@
 //! out-of-image taps repeat the nearest edge pixel, so a 3×3 window always
 //! has 9 taps and a replicated tap is counted as often as it appears.
 
+#[cfg(any(feature = "cuda", test))]
+pub(crate) mod cuda_host;
 pub(crate) mod kernels;
 
 use kornia_image::{Image, ImageError};
