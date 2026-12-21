@@ -2,8 +2,10 @@
 """Validate agent skills under .claude/skills (agentskills.io format).
 
 Structure: every skill dir has a SKILL.md whose frontmatter `name` matches the
-directory and whose description starts with "Use "; required skills exist and
-AGENTS.md references them; cited repo paths exist.
+directory and whose description starts with "Use "; the frontmatter is plain
+one-line YAML, SKILL.md stays under 500 lines and names every .md file in
+its references/ and every file with an extension in its scripts/;
+required skills exist and AGENTS.md references them; cited repo paths exist.
 
 Facts (restated facts must match their source of truth, see kornia-curation):
 MSRV and edition (skills, AGENTS.md, CONTRIBUTING.md, copilot instructions)
@@ -165,6 +167,32 @@ def frontmatter(text: str) -> dict:
         if sep:
             fields[k.strip()] = v.strip()
     return fields
+
+
+def layout_errors(skill: Path) -> list[str]:
+    """Check the frontmatter, size and reference files of one skill (agentskills.io limits)."""
+    text = (skill / "SKILL.md").read_text(encoding="utf-8")
+    description = frontmatter(text).get("description", "")
+    errors = []
+    if len(description) > 1024:
+        errors.append(f"{skill.name}: description has {len(description)} characters, the limit is 1024")
+    # A strict YAML parser drops the metadata of a skill whose frontmatter it cannot read. Only
+    # one-line `key: plain text` is allowed here, so that no YAML library is needed to check it.
+    header = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    for line in header.group(1).split("\n") if header else ["(no frontmatter)"]:
+        key, sep, value = line.partition(": ")
+        if not (sep and re.fullmatch(r"[a-z][a-z-]*", key) and re.match(r"[A-Za-z0-9]", value)) \
+                or re.search(r":(\s|$)|\s#|\t", value):
+            errors.append(f"{skill.name}: frontmatter line is not plain `key: text` YAML: {line[:60]!r}")
+    if len(text.splitlines()) > 500:
+        errors.append(f"{skill.name}: SKILL.md is over 500 lines, move detail to references/")
+    linked = set(re.findall(r"\]\((references/[^)#]+)", text))
+    present = {p.relative_to(skill).as_posix() for p in skill.glob("references/**/*.md")}
+    linked |= set(re.findall(rf"\.claude/skills/{skill.name}/(scripts/[\w.-]+)", text))
+    present |= {p.relative_to(skill).as_posix() for p in skill.glob("scripts/*.*")}
+    errors += [f"{skill.name}: names missing file {ref}" for ref in sorted(linked - present)]
+    errors += [f"{skill.name}: SKILL.md does not name {ref}, so no agent finds it" for ref in sorted(present - linked)]
+    return errors
 
 
 def pixi_tasks() -> set:
@@ -347,7 +375,10 @@ def main() -> int:
         if not md.is_file():
             errors.append(f"{skill.name}: missing SKILL.md")
             continue
-        text = texts[skill.name] = md.read_text(encoding="utf-8")
+        errors += layout_errors(skill)
+        # Facts in reference files go stale like the ones in SKILL.md: check both.
+        parts = [md, *sorted(skill.glob("references/**/*.md"))]
+        text = texts[skill.name] = "\n".join(p.read_text(encoding="utf-8") for p in parts)
         fm = frontmatter(text)
         if fm.get("name") != skill.name:
             errors.append(f"{skill.name}: frontmatter name {fm.get('name')!r} != directory")
