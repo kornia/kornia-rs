@@ -852,7 +852,7 @@ mod impl_f64 {
     /// largest singular value for well-conditioned input and grow as σ2/σ1
     /// shrinks (~1e-12 at σ2/σ1 = 1e-3, ~1e-8 at 1e-7).
     ///
-    /// Accurate for entries between about 1e-154 and 1e154 in magnitude. Above
+    /// Accurate for entries between about 1e-154 and 5e153 in magnitude. Above
     /// that, AᵀA overflows: the result is NaN in release builds, and debug
     /// builds hit the quaternion-drift `debug_assert`. Below 1e-154 AᵀA is
     /// subnormal and accuracy degrades; below about 1e-162 it underflows to
