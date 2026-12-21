@@ -2262,9 +2262,8 @@ mod tests {
     #[test]
     fn test_umeyama_f64_robust_tiny_scale_falls_back_to_unit_scale() -> Result<(), UmeyamaError> {
         // At 1e-8 coordinates `var_src` is below the core's 1e-15 guard, so the
-        // scale falls back to 1.0 (documented in `umeyama_f64`); the covariance
-        // is also below the SVD's absolute tolerance, so the rotation is
-        // underdetermined. The robust wrapper must still return a finite fit.
+        // scale falls back to 1.0 (documented in `umeyama_f64`). The robust
+        // wrapper must still return a finite fit.
         let src = random_points(0x9301, 12, 1e-8);
         let r_true = rot_z90();
         let s_true = 1.7;

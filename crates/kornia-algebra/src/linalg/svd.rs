@@ -853,8 +853,9 @@ mod impl_f64 {
     /// shrinks (~1e-12 at σ2/σ1 = 1e-3, ~1e-8 at 1e-7).
     ///
     /// Accurate for entries between about 1e-154 and 5e153 in magnitude. Above
-    /// that, AᵀA overflows: the result is NaN in release builds, and debug
-    /// builds hit the quaternion-drift `debug_assert`. Below 1e-154 AᵀA is
+    /// that, AᵀA overflows: up to about 1.6e154 the result can be finite but
+    /// wrong, and beyond that it is NaN in release builds while debug builds
+    /// hit the quaternion-drift `debug_assert`. Below 1e-154 AᵀA is
     /// subnormal and accuracy degrades; below about 1e-162 it underflows to
     /// zero, so `V` stays the identity and `S` is neither diagonal nor sorted.
     ///
