@@ -107,11 +107,32 @@ pub struct OptimizerState {
 impl LevenbergMarquardt {
     /// Minimum step norm threshold. Steps smaller than this are considered zero.
     const STEP_SIZE_TOLERANCE: f32 = 1e-6;
+    /// Relative cost-change threshold treated as `f32` evaluation noise near an optimum.
+    const COST_NOISE_TOLERANCE: f32 = 8.0 * f32::EPSILON;
 
     pub fn optimize(&self, problem: &mut Problem) -> Result<OptimizerResult, OptimizerError> {
         self.optimize_with_callback(problem, |_problem, _state| true)
     }
 
+    /// Optimizes the problem using Levenberg-Marquardt iterations.
+    ///
+    /// Each iteration builds and solves the damped normal equations, then
+    /// evaluates the resulting trial step. Finite improving steps are accepted
+    /// and decrease the damping factor; non-improving or nonfinite trial steps
+    /// are reverted and increase the damping factor unless numerical stagnation
+    /// is detected.
+    ///
+    /// The callback is invoked once after initialization (`iteration == 0`,
+    /// `last_step_accepted == None`) and after each non-terminating iteration.
+    /// Returning `false` stops optimization with
+    /// [`TerminationReason::Interrupted`]. Iterations that already satisfy a
+    /// termination condition return without invoking the callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OptimizerError`] if the problem has no variables, factors, or
+    /// degrees of freedom, or if factor evaluation, linear solving, or
+    /// parameter updates fail.
     pub fn optimize_with_callback<F>(
         &self,
         problem: &mut Problem,
@@ -185,7 +206,6 @@ impl LevenbergMarquardt {
                     termination_reason: TerminationReason::GradientConverged,
                 });
             }
-
             // Solve damped system: (J^T J + λI) δ = -J^T r
             let delta = self.solve_damped_system(jtj, &jtr, lambda, layout.total_local_dim)?;
 
@@ -205,22 +225,21 @@ impl LevenbergMarquardt {
 
             let cost_change = current_cost - new_cost;
 
-            // Calculate this using the OLD current_cost, before updating it.
-            let relative_cost_change = if current_cost > 0.0 {
-                cost_change.abs() / current_cost
-            } else {
-                cost_change.abs()
-            };
-
             let mut last_step_accepted = false;
-            if cost_change > 0.0 {
-                // Step improved cost: accept it and decrease lambda.
+            if new_cost.is_finite() && cost_change > 0.0 {
+                // Compute relative change against the previous accepted cost.
+                let relative_cost_change = if current_cost > 0.0 {
+                    cost_change / current_cost
+                } else {
+                    cost_change
+                };
+
+                // Step improved cost: accept it and decrease lambda
                 current_cost = new_cost;
                 lambda = (lambda / self.lambda_factor).max(1e-10);
                 last_step_accepted = true;
                 iterations += 1;
 
-                // Only check convergence after accepting the improving step.
                 if relative_cost_change < self.cost_tolerance {
                     return Ok(OptimizerResult {
                         final_cost: current_cost,
@@ -229,10 +248,19 @@ impl LevenbergMarquardt {
                     });
                 }
             } else {
-                // Step increased cost: reject it and increase lambda
+                // Step did not improve cost: revert to the last accepted state
                 self.revert_step(problem, var_names, snapshot)?;
-                lambda *= self.lambda_factor;
                 iterations += 1;
+
+                if self.is_numerical_stagnation(current_cost, new_cost, &jtr, &delta, lambda) {
+                    return Ok(OptimizerResult {
+                        final_cost: current_cost,
+                        iterations,
+                        termination_reason: TerminationReason::CostConverged,
+                    });
+                }
+
+                lambda *= self.lambda_factor;
 
                 if lambda > self.lambda_max {
                     return Ok(OptimizerResult {
@@ -257,6 +285,48 @@ impl LevenbergMarquardt {
                 });
             }
         }
+    }
+
+    /// Returns whether a rejected trial step represents `f32` numerical
+    /// stagnation near an optimum rather than a genuine uphill or overdamped step.
+    fn is_numerical_stagnation(
+        &self,
+        current_cost: f32,
+        new_cost: f32,
+        jtr: &DVecF32,
+        delta: &DVecF32,
+        lambda: f32,
+    ) -> bool {
+        if self.cost_tolerance <= 0.0
+            || !current_cost.is_finite()
+            || !new_cost.is_finite()
+            || current_cost < 0.0
+        {
+            return false;
+        }
+
+        let noise_limit = Self::COST_NOISE_TOLERANCE * current_cost;
+        let cost_increase = new_cost - current_cost;
+        if cost_increase > noise_limit {
+            return false;
+        }
+
+        // Local weighted quadratic model predicted reduction for F(x) = sum(rho(||r||^2)):
+        //   pred = -2 * δ^T (J_w^T r_w) - δ^T (J_w^T J_w) δ = -δ^T (J_w^T r_w) + λ‖δ‖²
+        // Since -δ^T (J_w^T r_w) = δ^T (J_w^T J_w) δ + λ‖δ‖², requiring
+        // 2λ‖δ‖² <= -δ^T (J_w^T r_w) checks λ‖δ‖² <= δ^T (J_w^T J_w) δ along δ
+        // without cancellation.
+        let neg_grad_dot = -jtr.dot(delta);
+        let damping_term = lambda * delta.dot(delta);
+        let predicted_reduction = neg_grad_dot + damping_term;
+
+        neg_grad_dot.is_finite()
+            && damping_term.is_finite()
+            && predicted_reduction.is_finite()
+            && neg_grad_dot >= 0.0
+            && damping_term >= 0.0
+            && 2.0 * damping_term <= neg_grad_dot
+            && predicted_reduction <= noise_limit
     }
 
     /// Solve the damped system (J^T J + λI) δ = -J^T r.
@@ -468,19 +538,59 @@ mod tests {
         assert_eq!(optimizer.lambda_factor, 10.0);
         assert_eq!(optimizer.max_iterations, 50);
     }
-    #[test]
-    fn test_cost_converge_never_fires_on_uphill_step() {
-        let x_init = 0.1_f32;
 
+    fn nonlinear_problem(x_init: f32) -> Problem {
         let mut problem = Problem::new();
         problem
             .add_variable(Variable::euclidean("x", 1), vec![x_init])
             .unwrap();
-
         problem
             .add_factor(Box::new(NonlinearFactor), vec!["x".to_string()])
             .unwrap();
+        problem
+    }
 
+    fn opposing_priors_problem(x_init: f32) -> Problem {
+        let mut problem = Problem::new();
+        problem
+            .add_variable(Variable::euclidean("x", 1), vec![x_init])
+            .unwrap();
+        problem
+            .add_factor(
+                Box::new(PriorFactor::new(vec![-1.0])),
+                vec!["x".to_string()],
+            )
+            .unwrap();
+        problem
+            .add_factor(Box::new(PriorFactor::new(vec![1.0])), vec!["x".to_string()])
+            .unwrap();
+        problem
+    }
+
+    /// Evaluates the first LM trial step and reverts it, returning
+    /// `(trial_cost, jtr, delta)` without altering `problem`.
+    fn probe_first_step(
+        optimizer: &LevenbergMarquardt,
+        problem: &mut Problem,
+    ) -> (f32, DVecF32, DVecF32) {
+        let layout = VariableLayout::from_problem(problem).unwrap();
+        let (jtj, jtr) = LinearSystemBuilder::build(problem, &layout).unwrap();
+        let delta = optimizer
+            .solve_damped_system(jtj, &jtr, optimizer.lambda_init, layout.total_local_dim)
+            .unwrap();
+        let (trial_cost, snapshot) = optimizer
+            .apply_step(problem, &layout.var_names, &delta)
+            .unwrap();
+        optimizer
+            .revert_step(problem, &layout.var_names, snapshot)
+            .unwrap();
+        (trial_cost, jtr, delta)
+    }
+
+    #[test]
+    fn test_cost_converge_never_fires_on_uphill_step() {
+        let x_init = 0.1_f32;
+        let mut problem = nonlinear_problem(x_init);
         let initial_cost = problem.compute_total_cost().unwrap();
 
         let optimizer = LevenbergMarquardt {
@@ -490,27 +600,269 @@ mod tests {
             ..LevenbergMarquardt::default()
         };
 
+        let mut rejected_lambda = None;
+        let result = optimizer
+            .optimize_with_callback(&mut problem, |_problem, state| {
+                if state.last_step_accepted == Some(false) {
+                    rejected_lambda = Some(state.lambda);
+                }
+                true
+            })
+            .unwrap();
+
+        let x_final = problem.get_variables()["x"].values[0];
+        let final_cost = problem.compute_total_cost().unwrap();
+        let rejected_lambda = rejected_lambda.expect("expected uphill step rejection");
+
+        assert!((rejected_lambda - 1.1).abs() < 1e-6);
+        assert_eq!(result.termination_reason, TerminationReason::MaxIterations);
+        assert_eq!(result.iterations, 1);
+        assert_eq!(x_final, x_init);
+        assert_eq!(final_cost, initial_cost);
+        assert_eq!(result.final_cost, initial_cost);
+    }
+
+    #[test]
+    fn test_cost_converges_after_accepted_step() {
+        let x_init = 0.0078125_f32; // 2^-7
+        let mut problem = opposing_priors_problem(x_init);
+        let initial_cost = problem.compute_total_cost().unwrap();
+
+        let optimizer = LevenbergMarquardt {
+            cost_tolerance: 1e-4,
+            ..LevenbergMarquardt::default()
+        };
+
+        let (trial_cost, jtr, delta) = probe_first_step(&optimizer, &mut problem);
+        assert!(jtr.norm() >= optimizer.gradient_tolerance);
+        assert!(delta.norm() >= LevenbergMarquardt::STEP_SIZE_TOLERANCE);
+        assert!(trial_cost < initial_cost);
+        assert!((initial_cost - trial_cost) / initial_cost < optimizer.cost_tolerance);
+
         let result = optimizer.optimize(&mut problem).unwrap();
+        let x_final = problem.get_variables()["x"].values[0];
+        let final_cost = problem.compute_total_cost().unwrap();
+
+        assert_eq!(result.termination_reason, TerminationReason::CostConverged);
+        assert_eq!(result.iterations, 1);
+        assert!(x_final.abs() < x_init.abs());
+        assert!(final_cost < initial_cost);
+        assert_eq!(result.final_cost, final_cost);
+    }
+
+    #[test]
+    fn test_cost_converges_on_equal_cost_stagnation() {
+        let x_init = 1.0_f32 / 32_768.0; // 2^-15 = 0.000030517578125
+        let mut problem = opposing_priors_problem(x_init);
+        let initial_cost = problem.compute_total_cost().unwrap();
+        let optimizer = LevenbergMarquardt::default();
+
+        let (trial_cost, jtr, delta) = probe_first_step(&optimizer, &mut problem);
+        assert!(jtr.norm() >= optimizer.gradient_tolerance);
+        assert!(delta.norm() >= LevenbergMarquardt::STEP_SIZE_TOLERANCE);
+        assert_eq!(trial_cost, initial_cost);
+
+        let result = optimizer.optimize(&mut problem).unwrap();
+        let x_final = problem.get_variables()["x"].values[0];
+        let final_cost = problem.compute_total_cost().unwrap();
+
+        assert_eq!(result.termination_reason, TerminationReason::CostConverged);
+        assert_eq!(result.iterations, 1);
+        assert_eq!(x_final, x_init);
+        assert_eq!(final_cost, initial_cost);
+        assert_eq!(result.final_cost, initial_cost);
+    }
+
+    #[test]
+    fn test_cost_converges_on_positive_cost_noise() {
+        let x_init = 6e-6_f32;
+        let mut problem = opposing_priors_problem(x_init);
+        let initial_cost = problem.compute_total_cost().unwrap();
+        let optimizer = LevenbergMarquardt::default();
+
+        let (trial_cost, jtr, delta) = probe_first_step(&optimizer, &mut problem);
+        let noise_limit = LevenbergMarquardt::COST_NOISE_TOLERANCE * initial_cost;
+        assert!(jtr.norm() >= optimizer.gradient_tolerance);
+        assert!(delta.norm() >= LevenbergMarquardt::STEP_SIZE_TOLERANCE);
+        assert!(trial_cost > initial_cost);
+        assert!(trial_cost - initial_cost <= noise_limit);
+
+        let result = optimizer.optimize(&mut problem).unwrap();
+        let x_final = problem.get_variables()["x"].values[0];
+        let final_cost = problem.compute_total_cost().unwrap();
+
+        assert_eq!(result.termination_reason, TerminationReason::CostConverged);
+        assert_eq!(result.iterations, 1);
+        assert_eq!(x_final, x_init);
+        assert_eq!(final_cost, initial_cost);
+        assert_eq!(result.final_cost, initial_cost);
+    }
+
+    #[test]
+    fn test_meaningful_predicted_reduction_prevents_stagnation() {
+        let x_init = 0.25_f32;
+        let mut problem = nonlinear_problem(x_init);
+        let initial_cost = problem.compute_total_cost().unwrap();
+
+        // For r(x) = x^2 - 1, F(y) == F(x) at y = sqrt(2 - x^2). Stepping 1 f32 ULP
+        // past y yields a small uphill increase inside COST_NOISE_TOLERANCE while
+        // keeping lambda < J^T J and predicted_reduction >> noise_limit.
+        let x64 = f64::from(x_init);
+        let y_trial = ((2.0 - x64 * x64).sqrt() as f32).next_up();
+        let delta_target = f64::from(y_trial - x_init);
+        let lambda_init = ((2.0 * x64 * (1.0 - x64 * x64)) / delta_target - 4.0 * x64 * x64) as f32;
+
+        let optimizer = LevenbergMarquardt {
+            lambda_init,
+            cost_tolerance: 1e-3,
+            max_iterations: 1,
+            ..LevenbergMarquardt::default()
+        };
+
+        let (trial_cost, jtr, delta) = probe_first_step(&optimizer, &mut problem);
+        let noise_limit = LevenbergMarquardt::COST_NOISE_TOLERANCE * initial_cost;
+        let neg_grad_dot = -jtr.dot(&delta);
+        let damping_term = lambda_init * delta.dot(&delta);
+        assert!(jtr.norm() >= optimizer.gradient_tolerance);
+        assert!(delta.norm() >= LevenbergMarquardt::STEP_SIZE_TOLERANCE);
+        assert!(trial_cost > initial_cost);
+        assert!(trial_cost - initial_cost <= noise_limit);
+        assert!(2.0 * damping_term <= neg_grad_dot);
+        assert!(neg_grad_dot + damping_term > noise_limit);
+
+        let mut rejected_lambda = None;
+        let result = optimizer
+            .optimize_with_callback(&mut problem, |_problem, state| {
+                if state.last_step_accepted == Some(false) {
+                    rejected_lambda = Some(state.lambda);
+                }
+                true
+            })
+            .unwrap();
 
         let x_final = problem.get_variables()["x"].values[0];
         let final_cost = problem.compute_total_cost().unwrap();
 
         assert_eq!(result.termination_reason, TerminationReason::MaxIterations);
+        assert_eq!(result.iterations, 1);
+        assert!(rejected_lambda.expect("expected uphill rejection") > optimizer.lambda_init);
+        assert_eq!(x_final, x_init);
+        assert_eq!(final_cost, initial_cost);
+        assert_eq!(result.final_cost, initial_cost);
+    }
 
-        assert!(
-            (final_cost - initial_cost).abs() < 1e-5,
-            "Cost changed after rejecting an uphill step: initial={initial_cost}, final={final_cost}"
-        );
+    #[test]
+    fn test_optimizer_recovers_after_rejected_step() {
+        let mut problem = nonlinear_problem(0.1_f32);
+        let optimizer = LevenbergMarquardt::default();
 
-        assert!(
-            (x_final - x_init).abs() < 1e-6,
-            "Variable was not restored: initial={x_init}, final={x_final}"
-        );
+        let mut saw_rejected_step = false;
+        let mut saw_increased_lambda = false;
+        let mut saw_accepted_after_rejection = false;
 
-        assert!(
-            (result.final_cost - initial_cost).abs() < 1e-5,
-            "Incorrect final cost: initial={initial_cost}, returned={}",
-            result.final_cost
+        let result = optimizer
+            .optimize_with_callback(&mut problem, |_problem, state| {
+                match state.last_step_accepted {
+                    Some(false) => {
+                        saw_rejected_step = true;
+                        if state.lambda > optimizer.lambda_init {
+                            saw_increased_lambda = true;
+                        }
+                    }
+                    Some(true) if saw_rejected_step => {
+                        saw_accepted_after_rejection = true;
+                    }
+                    _ => {}
+                }
+                true
+            })
+            .unwrap();
+
+        let x_final = problem.get_variables()["x"].values[0];
+        let final_cost = problem.compute_total_cost().unwrap();
+
+        assert!(saw_rejected_step);
+        assert!(saw_increased_lambda);
+        assert!(saw_accepted_after_rejection);
+        assert!(matches!(
+            result.termination_reason,
+            TerminationReason::CostConverged | TerminationReason::GradientConverged
+        ));
+        assert!((x_final - 1.0).abs() < 1e-3);
+        assert!(final_cost < 1e-6);
+        assert_eq!(result.final_cost, final_cost);
+        assert!(result.iterations < optimizer.max_iterations);
+    }
+
+    #[test]
+    fn test_large_initial_damping_does_not_report_convergence() {
+        let x_init = 1_000_000.0_f32;
+        let mut problem = Problem::new();
+        problem
+            .add_variable(Variable::euclidean("x", 1), vec![x_init])
+            .unwrap();
+        problem
+            .add_factor(Box::new(PriorFactor::new(vec![0.0])), vec!["x".to_string()])
+            .unwrap();
+
+        let initial_cost = problem.compute_total_cost().unwrap();
+        let optimizer = LevenbergMarquardt {
+            lambda_init: 1e8,
+            ..LevenbergMarquardt::default()
+        };
+
+        let (trial_cost, jtr, delta) = probe_first_step(&optimizer, &mut problem);
+        let noise_limit = LevenbergMarquardt::COST_NOISE_TOLERANCE * initial_cost;
+        let neg_grad_dot = -jtr.dot(&delta);
+        let damping_term = optimizer.lambda_init * delta.dot(&delta);
+        assert!(jtr.norm() >= optimizer.gradient_tolerance);
+        assert!(delta.norm() >= LevenbergMarquardt::STEP_SIZE_TOLERANCE);
+        assert_eq!(trial_cost, initial_cost);
+        assert!(neg_grad_dot + damping_term <= noise_limit);
+        assert!(2.0 * damping_term > neg_grad_dot);
+
+        let result = optimizer.optimize(&mut problem).unwrap();
+        let x_final = problem.get_variables()["x"].values[0];
+        let final_cost = problem.compute_total_cost().unwrap();
+
+        assert_eq!(
+            result.termination_reason,
+            TerminationReason::LambdaMaxExceeded
         );
+        assert_eq!(result.iterations, 3);
+        assert_eq!(x_final, x_init);
+        assert_eq!(final_cost, initial_cost);
+        assert_eq!(result.final_cost, initial_cost);
+    }
+
+    #[test]
+    fn test_stagnation_rejects_meaningful_actual_increase_under_loose_tolerance() {
+        let optimizer = LevenbergMarquardt {
+            cost_tolerance: 0.1,
+            ..LevenbergMarquardt::default()
+        };
+        let current_cost = 1.0_f32;
+        let new_cost = 1.01_f32;
+        let jtr = DVecF32::from_vec(vec![-1e-4]);
+        let delta = DVecF32::from_vec(vec![1e-4]);
+        let lambda = 1e-3;
+
+        let noise_limit = LevenbergMarquardt::COST_NOISE_TOLERANCE * current_cost;
+        let neg_grad_dot = -jtr.dot(&delta);
+        let damping_term = lambda * delta.dot(&delta);
+        assert!(2.0 * damping_term <= neg_grad_dot);
+        assert!(neg_grad_dot + damping_term <= noise_limit);
+        assert!(new_cost - current_cost < optimizer.cost_tolerance * current_cost);
+        assert!(new_cost - current_cost > noise_limit);
+
+        assert!(!optimizer.is_numerical_stagnation(current_cost, new_cost, &jtr, &delta, lambda));
+        // Positive control: identical model terms with zero cost increase qualify as stagnation.
+        assert!(optimizer.is_numerical_stagnation(
+            current_cost,
+            current_cost,
+            &jtr,
+            &delta,
+            lambda
+        ));
     }
 }
