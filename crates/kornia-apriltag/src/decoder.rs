@@ -1274,8 +1274,9 @@ mod tests {
         };
         let mut src = Image::from_size_val(size, 220u8).unwrap();
 
-        for step in 0..8 {
-            let angle = 0.1 + 0.19 * step as f32;
+        // 0 is the axis-aligned case: rounding must not move its samples to the next pixel.
+        let angles = std::iter::once(0.0).chain((0..8).map(|step| 0.1 + 0.19 * step as f32));
+        for angle in angles {
             let (sin, cos) = angle.sin_cos();
             let corners = [(20.0, -20.0), (20.0, 20.0), (-20.0, 20.0), (-20.0, -20.0)]
                 .map(|(x, y)| Vec2F32::new(40.0 + x * cos - y * sin, 40.0 + x * sin + y * cos));
