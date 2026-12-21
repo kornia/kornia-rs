@@ -530,14 +530,18 @@ fn is_duplicate(a: &Detection, b: &Detection) -> bool {
 // TODO: Consider moving this somewhere in kornia-imgproc.
 fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
     let src_slice = src.as_slice();
-    let mut lines: [[f32; 4]; 4] = Default::default();
+    // `f64`: far from the image origin, `f32` sums of squared coordinates lose the
+    // small variance of a short edge and tilt its line.
+    let corners = quad.corners.map(|c| [f64::from(c.x), f64::from(c.y)]);
+    let range = f64::from(range);
+    let mut lines: [[f64; 4]; 4] = Default::default();
 
     (0..4).for_each(|edge| {
         let a = edge;
         let b = (edge + 1) & 3;
 
-        let mut nx = quad.corners[b].y - quad.corners[a].y;
-        let mut ny = -quad.corners[b].x + quad.corners[a].x;
+        let mut nx = corners[b][1] - corners[a][1];
+        let mut ny = -corners[b][0] + corners[a][0];
 
         let mag = (nx * nx + ny * ny).sqrt();
         nx /= mag;
@@ -558,24 +562,25 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
         let mut n = 0.0;
 
         (0..nsamples).for_each(|s| {
-            let alpha = (1 + s) as f32 / (nsamples + 1) as f32;
-            let x0 = alpha * quad.corners[a].x + (1.0 - alpha) * quad.corners[b].x;
-            let y0 = alpha * quad.corners[a].y + (1.0 - alpha) * quad.corners[b].y;
+            let alpha = (1 + s) as f64 / (nsamples + 1) as f64;
+            // Exact along an axis-aligned edge, so rounding cannot move it to the next pixel.
+            let x0 = corners[b][0] + alpha * (corners[a][0] - corners[b][0]);
+            let y0 = corners[b][1] + alpha * (corners[a][1] - corners[b][1]);
 
             let mut mn = 0.0;
             let mut m_count = 0.0;
 
             // D4 fix: search range is passed in as `range` (C uses quad_decimate + 1).
             const STEPS_PER_UNIT: usize = 4;
-            const STEP_LENGTH: f32 = 1.0 / STEPS_PER_UNIT as f32;
+            const STEP_LENGTH: f64 = 1.0 / STEPS_PER_UNIT as f64;
             let max_steps: usize = (2.0 * range / STEP_LENGTH).round() as usize + 1;
 
-            const GRANGE: f32 = 1.0;
+            const GRANGE: f64 = 1.0;
 
             (0..max_steps).for_each(|step| {
-                let n = -range + STEP_LENGTH * step as f32;
+                let n = -range + STEP_LENGTH * step as f64;
 
-                // Match C: no sub-pixel offset, sample the pixel at the truncated position.
+                // Sample the pixel at the truncated position, without a sub-pixel offset.
                 let x1 = x0 + (n + GRANGE) * nx;
                 let y1 = y0 + (n + GRANGE) * ny;
 
@@ -598,8 +603,8 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
                     return;
                 }
 
-                let g1 = src_slice[y1i as usize * src.width() + x1i as usize] as f32;
-                let g2 = src_slice[y2i as usize * src.width() + x2i as usize] as f32;
+                let g1 = f64::from(src_slice[y1i as usize * src.width() + x1i as usize]);
+                let g2 = f64::from(src_slice[y2i as usize * src.width() + x2i as usize]);
 
                 // Match C: reject samples where the gradient is "backwards".
                 // With outward-pointing normal (screen-CW winding), g1 is on the bright
@@ -638,13 +643,7 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
         let cyy = myy / n - ey * ey;
 
         let normal_theta = 0.5 * (-2.0 * cxy).atan2(cyy - cxx);
-        nx = normal_theta.cos();
-        ny = normal_theta.sin();
-
-        lines[edge][0] = ex;
-        lines[edge][1] = ey;
-        lines[edge][2] = nx;
-        lines[edge][3] = ny;
+        lines[edge] = [ex, ey, normal_theta.cos(), normal_theta.sin()];
     });
 
     // Now refit the corners of the quad
@@ -664,8 +663,8 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
 
             let l0 = w00 * b0 + w01 * b1;
 
-            quad.corners[(i + 1) & 3].x = lines[i][0] + l0 * a00;
-            quad.corners[(i + 1) & 3].y = lines[i][1] + l0 * a10;
+            quad.corners[(i + 1) & 3].x = (lines[i][0] + l0 * a00) as f32;
+            quad.corners[(i + 1) & 3].y = (lines[i][1] + l0 * a10) as f32;
         }
     });
 }
@@ -1016,6 +1015,7 @@ mod tests {
         utils::Pixel,
     };
     use kornia_algebra::Vec2F32;
+    use kornia_image::ImageSize;
 
     const EPSILON: f32 = 0.0001;
 
@@ -1239,7 +1239,7 @@ mod tests {
 
         // Pass range=2.0 (no decimation → downscale_factor=1 → range = 1+1 = 2.0).
         refine_edges(&src, &mut quad, 2.0);
-        // Expected corners after nearest-neighbor refine_edges (C-equivalent sampling).
+        // Expected corners after nearest-neighbor refine_edges.
         let expected_corners = [
             Vec2F32::new(26.5, 3.375),
             Vec2F32::new(26.5, 26.5),
@@ -1262,6 +1262,55 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// A 40 px square gives the same corners, close to the drawn ones, wherever it
+    /// lies in the image.
+    #[test]
+    fn refine_edges_does_not_depend_on_the_image_position() {
+        let size = ImageSize {
+            width: 4000,
+            height: 3000,
+        };
+        let mut src = Image::from_size_val(size, 220u8).unwrap();
+
+        // 0 is the axis-aligned case: rounding must not move its samples to the next pixel.
+        let angles = std::iter::once(0.0).chain((0..8).map(|step| 0.1 + 0.19 * step as f32));
+        for angle in angles {
+            let (sin, cos) = angle.sin_cos();
+            let corners = [(20.0, -20.0), (20.0, 20.0), (-20.0, 20.0), (-20.0, -20.0)]
+                .map(|(x, y)| Vec2F32::new(40.0 + x * cos - y * sin, 40.0 + x * sin + y * cos));
+
+            let [near, far] = [(0, 0), (3800, 2800)].map(|(left, top)| {
+                // Each pixel is the mean of 8x8 samples of the square.
+                for (y, x) in (0..80).flat_map(|y| (0..80).map(move |x| (y, x))) {
+                    let dark = (0..64)
+                        .filter(|s| {
+                            let dx = x as f32 + ((s % 8) as f32 + 0.5) / 8.0 - 40.0;
+                            let dy = y as f32 + ((s / 8) as f32 + 0.5) / 8.0 - 40.0;
+                            (dx * cos + dy * sin).abs() < 20.0 && (dy * cos - dx * sin).abs() < 20.0
+                        })
+                        .count();
+                    src.as_slice_mut()[(top + y) * size.width + left + x] =
+                        (220 - 190 * dark / 64) as u8;
+                }
+                let origin = Vec2F32::new(left as f32, top as f32);
+                let mut quad = Quad {
+                    // Start half a pixel off, so that the refinement has to move the corners.
+                    corners: corners.map(|corner| origin + corner + Vec2F32::new(0.5, -0.5)),
+                    reversed_border: false,
+                    homography: Mat3F32::IDENTITY,
+                };
+                refine_edges(&src, &mut quad, 3.0);
+                quad.corners.map(|corner| corner - origin)
+            });
+
+            for ((near, far), drawn) in near.iter().zip(&far).zip(&corners) {
+                let (shift, error) = ((*near - *far).length(), (*far - *drawn).length());
+                assert!(shift < 0.05, "angle {angle}: {near:?} near, {far:?} far");
+                assert!(error < 0.3, "angle {angle}: {far:?} far, drawn {drawn:?}");
+            }
+        }
     }
 
     #[test]
