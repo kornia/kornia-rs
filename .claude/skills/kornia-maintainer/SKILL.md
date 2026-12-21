@@ -175,7 +175,7 @@ starts from the PR alone, without your context. Give it what it needs:
 
   | Exit | Meaning | Next step |
   |---|---|---|
-  | 0 | `check`: clean, approved at this head | section 6, step 1 |
+  | 0 | `check`: clean, approved by a core maintainer at this head | section 6: step 1 only if ME approved and the PR changes no gate, else leave the merge to a person |
   | 1 | blocked, the reasons are printed | check still running: wait; `gh` error: retry; else review, or section 6 step 3 |
   | 3 | the head moved | read the new commits, then start again |
   | 4 | only an approval is missing | approve it, or section 6 step 4 |

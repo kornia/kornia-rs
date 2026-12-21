@@ -94,8 +94,8 @@ The reviewer, often another agent, sees only the PR, so put the state there:
    library code changed.
 3. Resolve the threads you fixed. The `waiting:author` label stays while a
    thread is unresolved, a required check fails or the branch has conflicts,
-   and after a change request until a new commit or a re-requested review; a
-   reply does not clear it. When you only explain a finding, re-request the
+   and after a change request until a new commit (not a merge of `main`) or a
+   re-requested review; a reply does not clear it. When you only explain a finding, re-request the
    review; never push an empty commit.
 4. Agents get three change-request rounds, then a person decides
    (`AI_POLICY.md` section 3). Before pushing a fix, look for the same mistake

@@ -186,11 +186,11 @@ def layout_errors(skill: Path) -> list[str]:
             errors.append(f"{skill.name}: frontmatter line is not plain `key: text` YAML: {line[:60]!r}")
     if len(text.splitlines()) > 500:
         errors.append(f"{skill.name}: SKILL.md is over 500 lines, move detail to references/")
-    linked = set(re.findall(r"\]\((references/[^)#]+)", text))
+    linked = set(re.findall(r"\]\(((?:references|scripts)/[^)#\s]+)", text))
     present = {p.relative_to(skill).as_posix() for p in skill.glob("references/**/*.md")}
     linked |= set(re.findall(rf"\.claude/skills/{skill.name}/(scripts/[\w.-]+)", text))
     present |= {p.relative_to(skill).as_posix() for p in skill.glob("scripts/*.*")}
-    errors += [f"{skill.name}: names missing file {ref}" for ref in sorted(linked - present)]
+    errors += [f"{skill.name}: names missing file {ref}" for ref in sorted(linked) if not (skill / ref).is_file()]
     errors += [f"{skill.name}: SKILL.md does not name {ref}, so no agent finds it" for ref in sorted(present - linked)]
     return errors
 

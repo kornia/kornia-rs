@@ -16,6 +16,7 @@ import pr_gate  # noqa: E402
 
 HEAD = "a" * 40
 SIGNED = "B1.\n\nPosted on behalf of @core by Agent (model)."
+APP = 15368
 
 
 def review(state, body=SIGNED, login="core", commit=HEAD):
@@ -24,11 +25,12 @@ def review(state, body=SIGNED, login="core", commit=HEAD):
 
 class TestGate(unittest.TestCase):
     def run_gate(self, *args, reviews=(), checks=None, threads=(), required=("ci-ok", "Changelog"),
-                 older_runs=(), more_threads=False, moves_to=None, **pr):
+                 older_runs=(), other_app=(), more_threads=False, moves_to=None, **pr):
         pr = {"state": "open", "draft": False, "mergeable": True, "base": "main", "head": HEAD, **pr}
         checks = {"ci-ok": "success", "Changelog": "success"} if checks is None else checks
-        runs = [{"name": n, "id": i, "status": "completed", "result": r} for i, (n, r) in enumerate(checks.items(), 10)]
-        runs += [{"name": n, "id": 1, "status": "completed", "result": r} for n, r in older_runs]
+        runs = [{"name": n, "id": i, "app": APP, "status": "completed", "result": r} for i, (n, r) in enumerate(checks.items(), 10)]
+        runs = [{"name": n, "id": 1, "app": APP, "status": "completed", "result": r} for n, r in older_runs] + runs
+        runs += [{"name": n, "id": 99, "app": 1, "status": "completed", "result": r} for n, r in other_app]
         self.sent = []
 
         def fake(*call):
@@ -39,11 +41,12 @@ class TestGate(unittest.TestCase):
                 return '{"html_url": "url"}'
             if "graphql" in call:
                 nodes = [{"isResolved": False, "path": t} for t in threads]
+                nodes.append({"isResolved": True, "path": "done.rs"})
                 page = {"pageInfo": {"hasNextPage": more_threads}, "nodes": nodes}
                 return json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": page}}}})
             for part, reply in (("issue-assignment.yml", "  const CORE = ['Core', 'other'];"),
                                 ("/reviews", reviews), ("/check-runs", runs), ("/rules/", ()),
-                                ("/branches/", required), ("user --jq", "core"),
+                                ("/branches/", [{"context": c, "app": APP} for c in required]), ("user --jq", "core"),
                                 ("--jq .head.sha", moves_to or pr["head"]), ("/pulls/", json.dumps(pr))):
                 if part in text:
                     # ensure_ascii=False: gh leaves U+2028 raw.
@@ -81,6 +84,9 @@ class TestGate(unittest.TestCase):
             (1, {"reviews": [approved], "more_threads": True}),
             (1, {"reviews": [review("CHANGES_REQUESTED", login="other"), review("COMMENTED", "x", login="other"),
                              approved]}),
+            (1, {"reviews": [approved], "checks": {"ci-ok": "failure", "Changelog": "success"},
+                 "other_app": [("ci-ok", "success")]}),
+            (3, {"reviews": [approved], "moves_to": "b" * 40}),
             (0, {"reviews": [approved], "older_runs": [("ci-ok", "failure")]}),
             (1, {"reviews": [approved], "checks": {"ci-ok": "failure", "Changelog": "success"},
                  "older_runs": [("ci-ok", "success")]}),
@@ -146,8 +152,9 @@ class TestGate(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.assertEqual(self.post(reviews=[review("CHANGES_REQUESTED")] * 3), 5)
         self.assertEqual(self.sent, [])
-        with self.assertRaises(SystemExit):
-            self.post(body="no disclosure")
+        for body in ("no disclosure", "Posted on behalf of", SIGNED + "\nmore"):
+            with self.subTest(body=body), self.assertRaises(SystemExit):
+                self.post(body=body)
         self.assertEqual(self.sent, [])
 
 

@@ -22,6 +22,7 @@ MOVED, NEEDS_APPROVAL, CAPPED = 3, 4, 5
 PASSED = {"success", "skipped", "neutral"}
 # Same rule as AGENT_LINE and agentLimitReached in .github/scripts/pr_triage.mjs.
 AGENT_LINE = re.compile(r"^[\s*_]*(?:<sub>)?Posted on behalf of\b", re.I | re.M)
+DISCLOSURE = re.compile(r"^Posted on behalf of @[\w-]+ by [^()\n]+ \([^()\n]+\)\.$")  # AI_POLICY.md section 2
 HANDOFF = re.compile(r"<!-- kornia-handoff (head=[0-9a-f]{40} event=[A-Z_]+ round=\d+) -->")
 THREADS = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
 reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved path}}}}}"""
@@ -76,21 +77,25 @@ def rounds_used(reviews, core):
 
 def check_problems(repo, sha, branch):
     """(problems in required checks, notes about the others)."""
-    required = set(rows(f"repos/{repo}/rules/branches/{branch}",
-                        '.[]|select(.type=="required_status_checks")|.parameters.required_status_checks[].context'))
-    required |= set(rows(f"repos/{repo}/branches/{branch}", ".protection.required_status_checks.contexts[]?"))
+    required = {(c["context"], c["app"]) for c in rows(
+        f"repos/{repo}/rules/branches/{branch}", '.[]|select(.type=="required_status_checks")'
+        '|.parameters.required_status_checks[]|{context,app:.integration_id}')}
+    required |= {(c["context"], c["app"]) for c in rows(
+        f"repos/{repo}/branches/{branch}", ".protection.required_status_checks.checks[]?|{context,app:.app_id}")}
     if not required:
         return [f"no required checks found for {branch}"], []
-    newest = {}
-    for run in rows(f"repos/{repo}/commits/{sha}/check-runs?per_page=100",
-                    ".check_runs[]|{name,id,status,result:(.conclusion//.status)}"):
-        if run["name"] not in newest or run["id"] > newest[run["name"]]["id"]:
-            newest[run["name"]] = run
-    result = {name: run["result"] for name, run in newest.items()}
-    problems = [f"required check {name}: {result.get(name, 'has not reported')}"
-                for name in sorted(required) if result.get(name) not in PASSED]
-    return problems, [f"check {name} (not required): {run['result']}" for name, run in sorted(newest.items())
-                      if run["status"] == "completed" and run["result"] not in PASSED and name not in required]
+    runs = rows(f"repos/{repo}/commits/{sha}/check-runs?per_page=100",
+                ".check_runs[]|{name,id,status,app:.app.id,result:(.conclusion//.status)}")
+    found = []
+    for name, app in sorted(required, key=str):  # a same-named check of another app does not count
+        mine = [r for r in runs if r["name"] == name and app in (None, -1, r["app"])]
+        result = max(mine, key=lambda r: r["id"])["result"] if mine else "has not reported"
+        if result not in PASSED:
+            found.append(f"required check {name}: {result}")
+    newest = {r["name"]: r for r in sorted(runs, key=lambda r: r["id"])}
+    names = {name for name, _ in required}
+    return found, [f"check {name} (not required): {r['result']}" for name, r in sorted(newest.items())
+                   if r["status"] == "completed" and r["result"] not in PASSED and name not in names]
 
 
 def problems(repo, n, pr, sha, reviews, me):
@@ -124,6 +129,14 @@ def approved_at(reviews, sha, core):
     return any(r["state"] == "APPROVED" and r["commit"] == sha for login, r in standing.items() if login in core)
 
 
+def moved(path, sha):
+    """Read the head again: the reads before a verdict or a post take seconds."""
+    head = gh(path, "--jq", ".head.sha").strip()
+    if head != sha:
+        print(f"live head is {head}, not {sha}: read the new commits first", file=sys.stderr)
+    return head != sha
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", default="kornia/kornia-rs")
@@ -151,6 +164,8 @@ def main():
     if a.cmd == "check":
         handoffs = [f"{r['login']}: {m[1]}" for r in reviews if (m := HANDOFF.search(r["body"] or ""))]
         found, notes = problems(a.repo, a.number, pr, a.sha, reviews, me)
+        if moved(path, a.sha):
+            return MOVED
         print(f"agent change-request rounds: {rounds} of {MAX_ROUNDS}\nlast handoff: {(handoffs or ['none'])[-1]}")
         for line in found + [f"note: {n}" for n in notes]:
             print(f"- {line}")
@@ -166,8 +181,8 @@ def main():
 
     with open(a.body_file, encoding="utf-8") as f:
         text = f.read().strip()
-    if not signed(text):
-        sys.exit(f"{a.body_file} lacks the disclosure line (AI_POLICY.md section 2)")
+    if not DISCLOSURE.match(text.split("\n")[-1]):
+        sys.exit(f"{a.body_file} does not end in the disclosure line (AI_POLICY.md section 2)")
     if capped:
         print("agent review limit reached: a human maintainer decides", file=sys.stderr)
         return CAPPED
@@ -182,9 +197,7 @@ def main():
             comments = json.load(f)
     rounds += a.event == "REQUEST_CHANGES"
     body = f"<!-- kornia-handoff head={a.sha} event={a.event} round={rounds} -->\n{text}"
-    head = gh(path, "--jq", ".head.sha").strip()  # the reads above take seconds
-    if head != a.sha:
-        print(f"live head is {head}, not {a.sha}: read the new commits first", file=sys.stderr)
+    if moved(path, a.sha):
         return MOVED
     print(send(f"{path}/reviews", {"commit_id": a.sha, "event": a.event, "body": body, "comments": comments})["html_url"])
     return 0
