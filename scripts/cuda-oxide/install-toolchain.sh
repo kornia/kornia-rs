@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Install what building kornia's Rust CUDA kernels
 # (crates/kornia-oxide-kernels/device/) to PTX with cuda-oxide needs, into PREFIX:
-#   - the nightly pinned in device/rust-toolchain.toml (via rustup);
+#   - the toolchain pinned in device/rust-toolchain.toml (via rustup);
 #     with llvm-tools: the backend runs that llc/opt, so no system LLVM, CUDA
 #     toolkit or libclang (the device-only kernel crate has no cuda-bindings);
 #   - the codegen backend built at the rev pinned in device/Cargo.toml.in.
 # A backend already in PREFIX at the right rev is reused (CI caches PREFIX; the
-# nightly lives in RUSTUP_HOME).
-# The backend archive is pinned and sha256-checked; rustup checks the nightly.
+# toolchain lives in RUSTUP_HOME).
+# The backend archive is pinned and sha256-checked; rustup checks the toolchain.
 # Only kernel authors and CI need it: the published crate ships the PTX.
 #
 #   scripts/cuda-oxide/install-toolchain.sh [PREFIX]   # default ~/.cargo/cuda-oxide
@@ -22,7 +22,7 @@ KERNELS="$ROOT/crates/kornia-oxide-kernels/device"
 TC="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$KERNELS/rust-toolchain.toml")"
 REV="$(sed -n 's/.*rev = "\([0-9a-f]*\)".*/\1/p' "$KERNELS/Cargo.toml.in" | head -1)"
 # sha256 of github.com/NVIDIA/cuda-rust/archive/$REV.tar.gz; bump with the rev.
-BACKEND_SHA=8da0269cfa2fdb8c7d3fcc6d34a8f7fe3c2fa0ae33f89a45fa9cad88398a75c9
+BACKEND_SHA=897a005c758042e761fe8b30b860090fcb3d5a37ba96e54169d956073c7f8cea
 PREFIX="${1:-${CARGO_HOME:-$HOME/.cargo}/cuda-oxide}"
 JOBS="${CARGO_BUILD_JOBS:-2}"
 
@@ -39,7 +39,7 @@ fetch_sha() {
   echo "$3  $2" | sha256sum -c --quiet - || die "sha256 mismatch for $1"
 }
 
-# -- rust: the pinned nightly ---------------------------------------------------
+# -- rust: the pinned toolchain -------------------------------------------------
 command -v rustup >/dev/null || die "rustup not found; install it from https://rustup.rs"
 rustup toolchain install "$TC" --profile minimal -c rust-src,rustc-dev,llvm-tools
 SYSROOT="$(rustup run "$TC" rustc --print sysroot)"
@@ -57,7 +57,9 @@ else
   rm -f "$PREFIX/src.tar.gz"
   (
     cd "$PREFIX/src/cuda-oxide/crates/rustc-codegen-cuda"
-    LIBRARY_PATH="$SYSROOT/lib" LD_LIBRARY_PATH="$SYSROOT/lib" \
+    # the backend links rustc_private crates: a stable toolchain needs bootstrap
+    RUSTC_BOOTSTRAP=1 CARGO_ENCODED_RUSTFLAGS= \
+      LIBRARY_PATH="$SYSROOT/lib" LD_LIBRARY_PATH="$SYSROOT/lib" \
       rustup run "$TC" cargo build --locked --jobs "$JOBS" --target-dir "$PREFIX/backend-target"
   )
   cp "$PREFIX/backend-target/debug/librustc_codegen_cuda.so" "$SO"

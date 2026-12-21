@@ -1,8 +1,8 @@
 use crate::filter::{gaussian_blur, kernels::sobel_kernel_1d, separable_filter};
 use crate::morphology::{dilate, Kernel, KernelShape};
 use crate::padding::PaddingMode;
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError, ImageSize};
-use rayon::prelude::*;
 
 /// Method to calculate gradient for feature response
 #[derive(Default)]

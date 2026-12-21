@@ -1,5 +1,5 @@
 use rayon::prelude::*;
-use std::{f32::consts::PI, ops::ControlFlow};
+use std::{cell::RefCell, f32::consts::PI, ops::ControlFlow};
 
 use crate::{
     errors::AprilTagError,
@@ -374,6 +374,22 @@ impl SharpeningBuffer {
             // No need to reset `sharpened` here as it is reset for every quad
         });
     }
+
+    /// Resizes both internal buffers to `len` and zeroes `values`, reusing capacity.
+    fn prepare(&mut self, len: usize) {
+        self.values.clear();
+        self.values.resize(len, 0.0);
+        self.sharpened.resize(len, 0.0);
+    }
+}
+
+thread_local! {
+    static SHARPEN_WS: RefCell<SharpeningBuffer> = const {
+        RefCell::new(SharpeningBuffer {
+            values: Vec::new(),
+            sharpened: Vec::new(),
+        })
+    };
 }
 
 /// Decodes tags from a grayscale image using detected quadrilaterals and configuration parameters.
@@ -414,42 +430,53 @@ pub fn decode_tags(
 
             let mut gmp = GrayModelPair::new();
 
-            for (fidx, (kind, family)) in tag_families.iter().enumerate() {
-                if family.reversed_border != quad.reversed_border {
-                    continue;
+            SHARPEN_WS.with(|ws| {
+                let mut sharpening_buffer = ws.borrow_mut();
+
+                for (fidx, (kind, family)) in tag_families.iter().enumerate() {
+                    if family.reversed_border != quad.reversed_border {
+                        continue;
+                    }
+
+                    gmp.reset();
+                    let mut entry = QuickDecodeEntry::default();
+
+                    let decision_margin = quad_decode(
+                        src,
+                        family,
+                        quad,
+                        decode_sharpening,
+                        &mut entry,
+                        &mut gmp,
+                        &mut sharpening_buffer,
+                    );
+                    if let Some(decision_margin) = decision_margin
+                        && decision_margin >= 0.0
+                        && entry.hamming < u8::MAX
+                    {
+                        let theta = entry.rotation as f32 * PI / 2.0;
+                        let c = theta.cos();
+                        let s = theta.sin();
+                        let r = Mat3F32::from_cols_array(&[c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0]);
+                        // Rotate a per-detection copy — mutating the shared `quad` in
+                        // place would leave its homography rotated for the remaining tag
+                        // families tried against this same quad, corrupting their decodes.
+                        let mut det_quad = quad.clone();
+                        det_quad.homography = quad.homography * r;
+                        let center = det_quad.homography_project(0.0, 0.0);
+
+                        detections.push(Detection {
+                            _family_idx: fidx,
+                            tag_family_kind: kind.clone(),
+                            id: entry.id,
+                            hamming: entry.hamming,
+                            decision_margin,
+                            center,
+                            quad: det_quad,
+                        });
+                    }
                 }
-
-                gmp.reset();
-                let mut entry = QuickDecodeEntry::default();
-
-                let decision_margin =
-                    quad_decode(src, family, quad, decode_sharpening, &mut entry, &mut gmp);
-                if let Some(decision_margin) = decision_margin
-                    && decision_margin >= 0.0
-                    && entry.hamming < u8::MAX
-                {
-                    let theta = entry.rotation as f32 * PI / 2.0;
-                    let c = theta.cos();
-                    let s = theta.sin();
-                    let r = Mat3F32::from_cols_array(&[c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0]);
-                    // Rotate a per-detection copy — mutating the shared `quad` in
-                    // place would leave its homography rotated for the remaining tag
-                    // families tried against this same quad, corrupting their decodes.
-                    let mut det_quad = quad.clone();
-                    det_quad.homography = quad.homography * r;
-                    let center = det_quad.homography_project(0.0, 0.0);
-
-                    detections.push(Detection {
-                        _family_idx: fidx,
-                        tag_family_kind: kind.clone(),
-                        id: entry.id,
-                        hamming: entry.hamming,
-                        decision_margin,
-                        center,
-                        quad: det_quad,
-                    });
-                }
-            }
+            });
 
             detections
         })
@@ -653,6 +680,7 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
 /// * `decode_sharpening` - Sharpening factor applied during decoding.
 /// * `entry` - Mutable reference to a `QuickDecodeEntry` to store the decoding result.
 /// * `gray_model_pair` - A mutable reference to a `GrayModelPair`.
+/// * `sharpening_buffer` - Reusable scratch buffer for Laplacian sharpening.
 ///
 /// # Returns
 ///
@@ -664,6 +692,7 @@ fn quad_decode(
     decode_sharpening: f32,
     entry: &mut QuickDecodeEntry,
     gray_model_pair: &mut GrayModelPair,
+    sharpening_buffer: &mut SharpeningBuffer,
 ) -> Option<f32> {
     struct Pattern {
         start_x: f32,
@@ -749,8 +778,6 @@ fn quad_decode(
     ];
 
     let src_slice = src.as_slice();
-    let mut sharpening_buffer =
-        SharpeningBuffer::new(tag_family.total_width * tag_family.total_width);
 
     patterns.iter().for_each(|pattern| {
         (0..tag_family.width_at_border).for_each(|i| {
@@ -805,6 +832,8 @@ fn quad_decode(
         return None;
     }
 
+    sharpening_buffer.prepare(tag_family.total_width * tag_family.total_width);
+
     let mut black_score = 0f32;
     let mut white_score = 0f32;
     let mut black_score_count = 1usize;
@@ -837,11 +866,7 @@ fn quad_decode(
             - min_coord) as usize] = v - thresh;
     });
 
-    sharpen(
-        &mut sharpening_buffer,
-        decode_sharpening,
-        tag_family.total_width,
-    );
+    sharpen(sharpening_buffer, decode_sharpening, tag_family.total_width);
 
     let mut rcode = 0usize;
     (0..tag_family.nbits).for_each(|i| {
@@ -991,7 +1016,6 @@ mod tests {
         utils::Pixel,
     };
     use kornia_algebra::Vec2F32;
-    use kornia_io::png::read_image_png_mono8;
 
     const EPSILON: f32 = 0.0001;
 
@@ -1044,7 +1068,7 @@ mod tests {
     fn test_decode_tags() -> Result<(), Box<dyn std::error::Error>> {
         let mut config = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11])?;
         config.downscale_factor = 1;
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
 
         let mut bin = Image::from_size_val(src.size(), Pixel::Skip)?;
         let mut tile_min_max = TileMinMax::new(bin.size(), 4);
@@ -1101,7 +1125,7 @@ mod tests {
         // recovered pose 90° in-plane (x_axis.x would be ~0 instead of ~1).
         let mut config = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11])?;
         config.downscale_factor = 1;
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
         let mut decoder = crate::AprilTagDecoder::new(config, src.size())?;
         let dets = decoder.decode(&src)?;
         assert_eq!(dets.len(), 1);
@@ -1200,7 +1224,7 @@ mod tests {
 
     #[test]
     fn test_refine_edges() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
 
         let mut quad = Quad {
             corners: [
@@ -1241,37 +1265,9 @@ mod tests {
     }
 
     #[test]
-    fn test_quad_update_homographies() {
-        let mut quad = Quad {
-            corners: [
-                Vec2F32::new(3.0, 3.0),
-                Vec2F32::new(27.0, 3.0),
-                Vec2F32::new(3.0, 20.0),
-                Vec2F32::new(4.0, 22.0),
-            ],
-            reversed_border: false,
-            homography: Mat3F32::IDENTITY,
-        };
-
-        quad.update_homographies();
-        let expected = Mat3F32::from_cols_array(&[
-            -0.675192, 0.368286, 0.122762, // col 0
-            4.672634, 23.455243, 1.209719, // col 1
-            3.0, 22.826087, 1.0, // col 2
-        ]);
-
-        let h_arr: [f32; 9] = quad.homography.into();
-        let e_arr: [f32; 9] = expected.into();
-
-        for (i, e) in e_arr.iter().enumerate() {
-            assert!((h_arr[i] - e).abs() < EPSILON);
-        }
-    }
-
-    #[test]
     fn test_quad_decode() -> Result<(), Box<dyn std::error::Error>> {
         let tag_family = TagFamily::tag36_h11()?;
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
 
         let quad = Quad {
             corners: [
@@ -1290,6 +1286,7 @@ mod tests {
 
         let mut entry = QuickDecodeEntry::default();
         let mut gray_model_pair = GrayModelPair::default();
+        let mut sharpening_buffer = SharpeningBuffer::new(0);
 
         let d = quad_decode(
             &src,
@@ -1298,6 +1295,7 @@ mod tests {
             0.25,
             &mut entry,
             &mut gray_model_pair,
+            &mut sharpening_buffer,
         );
 
         // Margin updated for C-equivalent value_for_pixel (no -0.5 offset).

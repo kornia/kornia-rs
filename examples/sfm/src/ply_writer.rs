@@ -1,22 +1,17 @@
-//! PLY binary point-cloud writer (XYZ + RGB + normals).
-//!
-//! Emits files that `kornia_3d::io::ply::read_ply_binary` can read back
-//! (`PlyType::XYZRgbNormals`): an ASCII header declaring the vertex properties,
-//! followed by little-endian binary data of 27 bytes per vertex
-//! (`x, y, z` as `f32`, `red, green, blue` as `u8`, `nx, ny, nz` as `f32`).
+//! Build the PLY export of an SfM reconstruction.
 //!
 //! Colours are sampled (before reconstruction) from each track's raw
 //! observations; each point then takes the colour of whichever observation
 //! survived into the solve. Normals are estimated from the k nearest neighbours
 //! via PCA and oriented toward the point's own observing cameras.
+//!
+//! The resulting [`PointCloud`] is written with
+//! `kornia_3d::io::ply::write_ply_binary` (`PlyType::XYZRgbNormals`).
 
-use std::error::Error;
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
-use std::path::Path;
 
 use kiddo::immutable::float::kdtree::ImmutableKdTree;
+use kornia_3d::pointcloud::PointCloud;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::linalg::svd::svd3_f64;
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
@@ -26,17 +21,8 @@ use kornia_image::Image;
 /// Number of neighbours used for PCA normal estimation.
 const NORMAL_K: usize = 20;
 
-/// A single point-cloud vertex.
-pub struct Vertex {
-    /// World-frame position.
-    pub position: [f64; 3],
-    /// RGB colour (0-255).
-    pub color: [u8; 3],
-    /// Surface normal (unit length).
-    pub normal: [f64; 3],
-}
-
-/// Assemble coloured, normal-estimated vertices from an SfM reconstruction.
+/// Assemble a coloured, normal-estimated point cloud from an SfM
+/// reconstruction.
 ///
 /// # Arguments
 ///
@@ -45,11 +31,32 @@ pub struct Vertex {
 ///   [`sample_observation_colors`]. Sampled before reconstruction so the source
 ///   frames can be dropped; each point then picks the colour of a *surviving*
 ///   observation (not necessarily the first raw one).
-pub(crate) fn build_vertices(
+///
+/// # Returns
+///
+/// A cloud with one point per finite reconstructed point, all colored and with
+/// unit normals.
+pub(crate) fn build_point_cloud(
     reconstruction: &Reconstruction,
     observation_colors: &[Vec<(usize, [u8; 3])>],
-) -> Vec<Vertex> {
-    let points: Vec<Vec3F64> = reconstruction.points.iter().map(|p| p.position).collect();
+) -> PointCloud {
+    let is_finite = |point: Vec3F64| {
+        (point.x as f32).is_finite() && (point.y as f32).is_finite() && (point.z as f32).is_finite()
+    };
+    let finite_indices: Vec<usize> = reconstruction
+        .points
+        .iter()
+        .enumerate()
+        .filter_map(|(index, point)| is_finite(point.position).then_some(index))
+        .collect();
+    let dropped = reconstruction.points.len() - finite_indices.len();
+    if dropped > 0 {
+        eprintln!("[6/6] dropped {dropped} points that are not finite as f32");
+    }
+    let points: Vec<Vec3F64> = finite_indices
+        .iter()
+        .map(|&index| reconstruction.points[index].position)
+        .collect();
     let axes = pca_normals_axis(&points);
 
     // Group surviving observations by the point they belong to.
@@ -62,85 +69,40 @@ pub(crate) fn build_vertices(
 
     // One scratch buffer reused across points instead of one Vec per point.
     let mut observers: Vec<(Vec3F64, Option<[u8; 3]>)> = Vec::new();
-    reconstruction
-        .points
-        .iter()
-        .enumerate()
-        .map(|(pi, pt)| {
-            let p = points[pi];
-            let axis = axes[pi];
-            let track_id = pt.track_id;
+    let mut positions = Vec::with_capacity(finite_indices.len());
+    let mut colors = Vec::with_capacity(finite_indices.len());
+    let mut normals = Vec::with_capacity(finite_indices.len());
 
-            // Observers that actually saw this point (surviving observations).
-            observers.clear();
-            observers.extend(obs_by_point[pi].iter().filter_map(|&oi| {
-                let view = reconstruction.observations[oi].view;
-                let center = view_centre(&reconstruction.views, view)?;
-                Some((center, colour_for_view(observation_colors, track_id, view)))
+    for (axis_index, &pi) in finite_indices.iter().enumerate() {
+        let pt = &reconstruction.points[pi];
+        let p = points[axis_index];
+        let axis = axes[axis_index];
+        let track_id = pt.track_id;
+
+        // Observers that actually saw this point (surviving observations).
+        observers.clear();
+        observers.extend(obs_by_point[pi].iter().filter_map(|&oi| {
+            let view = reconstruction.observations[oi].view;
+            let center = view_centre(&reconstruction.views, view)?;
+            Some((center, colour_for_view(observation_colors, track_id, view)))
+        }));
+        // Fallback: the track's raw observations (a filtered point may have
+        // no surviving observation).
+        if observers.is_empty()
+            && let Some(raw) = observation_colors.get(track_id)
+        {
+            observers.extend(raw.iter().filter_map(|&(view, color)| {
+                view_centre(&reconstruction.views, view).map(|c| (c, Some(color)))
             }));
-            // Fallback: the track's raw observations (a filtered point may have
-            // no surviving observation).
-            if observers.is_empty()
-                && let Some(raw) = observation_colors.get(track_id)
-            {
-                observers.extend(raw.iter().filter_map(|&(view, color)| {
-                    view_centre(&reconstruction.views, view).map(|c| (c, Some(color)))
-                }));
-            }
+        }
 
-            let (normal, color) = orient_normal_and_pick_color(p, axis, &observers);
-            Vertex {
-                position: p.to_array(),
-                color,
-                normal: normal.to_array(),
-            }
-        })
-        .collect()
-}
-
-/// Write vertices to a binary PLY file.
-///
-/// # Arguments
-///
-/// * `path` - Destination file path.
-/// * `vertices` - Vertices to write.
-///
-/// # Returns
-///
-/// `Ok(())` once the header and all vertices are written.
-///
-/// # Errors
-///
-/// Returns an error if the file cannot be created or written.
-pub fn write_ply(path: &Path, vertices: &[Vertex]) -> Result<(), Box<dyn Error>> {
-    let mut writer = BufWriter::new(File::create(path)?);
-
-    writeln!(writer, "ply")?;
-    writeln!(writer, "format binary_little_endian 1.0")?;
-    writeln!(writer, "element vertex {}", vertices.len())?;
-    writeln!(writer, "property float x")?;
-    writeln!(writer, "property float y")?;
-    writeln!(writer, "property float z")?;
-    writeln!(writer, "property uchar red")?;
-    writeln!(writer, "property uchar green")?;
-    writeln!(writer, "property uchar blue")?;
-    writeln!(writer, "property float nx")?;
-    writeln!(writer, "property float ny")?;
-    writeln!(writer, "property float nz")?;
-    writeln!(writer, "end_header")?;
-
-    for v in vertices {
-        writer.write_all(&(v.position[0] as f32).to_le_bytes())?;
-        writer.write_all(&(v.position[1] as f32).to_le_bytes())?;
-        writer.write_all(&(v.position[2] as f32).to_le_bytes())?;
-        writer.write_all(&v.color)?;
-        writer.write_all(&(v.normal[0] as f32).to_le_bytes())?;
-        writer.write_all(&(v.normal[1] as f32).to_le_bytes())?;
-        writer.write_all(&(v.normal[2] as f32).to_le_bytes())?;
+        let (normal, color) = orient_normal_and_pick_color(p, axis, &observers);
+        positions.push(p.to_array());
+        colors.push(color);
+        normals.push(normal.to_array());
     }
-    writer.flush()?;
 
-    Ok(())
+    PointCloud::new(positions, Some(colors), Some(normals))
 }
 
 /// Sample the RGB colour at a (sub-pixel) observation in a video frame.
@@ -317,7 +279,16 @@ fn pca_normal(neighbours: &[Vec3F64]) -> Vec3F64 {
             min_i = i;
         }
     }
-    cols[min_i].normalize()
+    finite_normal(cols[min_i].normalize())
+}
+
+/// Return `normal` when every component is finite, otherwise a fixed axis.
+fn finite_normal(normal: Vec3F64) -> Vec3F64 {
+    if normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite() {
+        normal
+    } else {
+        Vec3F64::new(0.0, 0.0, 1.0)
+    }
 }
 
 fn mean(pts: &[Vec3F64]) -> Vec3F64 {
@@ -333,24 +304,30 @@ mod tests {
     use super::*;
     use crate::reconstruction::run_sfm;
     use crate::test_util;
-    use kornia_3d::io::ply::{read_ply_binary, PlyType};
+    use kornia_3d::io::ply::{read_ply, write_ply_binary};
     use kornia_image::ImageSize;
-    use std::io::BufRead;
     use tempfile::tempdir;
 
-    #[allow(clippy::too_many_arguments)] // test helper mirroring the Vertex field order
-    fn vertex(x: f64, y: f64, z: f64, r: u8, g: u8, b: u8, nx: f64, ny: f64, nz: f64) -> Vertex {
-        Vertex {
-            position: [x, y, z],
-            color: [r, g, b],
-            normal: [nx, ny, nz],
-        }
-    }
+    /// Distinct solid colour per camera, so a vertex's colour identifies its view.
+    const PALETTE: [[u8; 3]; 3] = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
 
-    fn assert_close(a: &[f64; 3], b: &[f64; 3], tol: f64) {
-        for i in 0..3 {
-            assert!((a[i] - b[i]).abs() < tol, "{a:?} vs {b:?}");
-        }
+    fn palette_frames() -> Vec<Image<u8, 3>> {
+        (0..test_util::N_FRAMES)
+            .map(|i| {
+                let mut frame = Image::<u8, 3>::from_size_val(
+                    ImageSize {
+                        width: 640,
+                        height: 480,
+                    },
+                    0,
+                )
+                .unwrap();
+                for px in frame.as_slice_mut().chunks_exact_mut(3) {
+                    px.copy_from_slice(&PALETTE[i]);
+                }
+                frame
+            })
+            .collect()
     }
 
     #[test]
@@ -383,6 +360,25 @@ mod tests {
     }
 
     #[test]
+    fn finite_normal_rejects_a_non_finite_axis() {
+        assert_eq!(
+            finite_normal(Vec3F64::new(f64::NAN, 0.0, 0.0)),
+            Vec3F64::new(0.0, 0.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn pca_normals_axis_is_finite_for_degenerate_input() {
+        for points in [vec![Vec3F64::ZERO], vec![Vec3F64::ZERO, Vec3F64::ZERO]] {
+            let normals = pca_normals_axis(&points);
+            assert_eq!(normals.len(), points.len());
+            assert!(normals
+                .iter()
+                .all(|n| n.x.is_finite() && n.y.is_finite() && n.z.is_finite()));
+        }
+    }
+
+    #[test]
     fn pca_normals_axis_on_plane() {
         let mut points = Vec::new();
         for x in [-1.0, -0.5, 0.0, 0.5, 1.0] {
@@ -403,80 +399,34 @@ mod tests {
     }
 
     #[test]
-    fn write_ply_empty_map_has_zero_vertices() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("empty.ply");
-        write_ply(&path, &[]).unwrap();
+    fn built_cloud_round_trips_through_the_ply_writer() {
+        let tracks = test_util::synthetic_tracks();
+        let recon = run_sfm(
+            &tracks,
+            test_util::FX,
+            test_util::FY,
+            test_util::CX,
+            test_util::CY,
+            test_util::N_FRAMES,
+            None,
+            crate::reconstruction::ReconstructionOverrides::default(),
+        )
+        .expect("synthetic scene must reconstruct");
 
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("element vertex 0"), "header: {text}");
-        assert!(text.contains("end_header"));
-    }
-
-    #[test]
-    fn write_ply_round_trips_with_kornia_reader() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("out.ply");
-        let vertices = vec![
-            vertex(1.0, 2.0, 3.0, 10, 20, 30, 0.0, 0.0, 1.0),
-            vertex(-1.0, -2.0, -3.0, 200, 100, 50, 0.0, 1.0, 0.0),
-        ];
-
-        write_ply(&path, &vertices).unwrap();
-
-        let pc = read_ply_binary(&path, PlyType::XYZRgbNormals).unwrap();
-        assert_eq!(pc.len(), vertices.len());
-        for (i, v) in vertices.iter().enumerate() {
-            assert_close(&pc.points()[i], &v.position, 1e-4);
-            assert_eq!(pc.colors().unwrap()[i], v.color);
-            assert_close(&pc.normals().unwrap()[i], &v.normal, 1e-4);
-        }
-    }
-
-    #[test]
-    fn write_ply_creates_valid_header() {
+        // No frames: every sampled colour is black, which is enough to check
+        // that the export path wires the cloud through the library writer.
+        let cloud = build_point_cloud(&recon, &sample_observation_colors(&tracks, &[]));
         let dir = tempdir().unwrap();
         let path = dir.path().join("out.ply");
-        let vertices = vec![vertex(0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 1.0)];
+        write_ply_binary(&path, &cloud).unwrap();
 
-        write_ply(&path, &vertices).unwrap();
-
-        // Read only the ASCII header (up to `end_header`); the data section is binary.
-        let file = std::fs::File::open(&path).unwrap();
-        let mut lines = std::io::BufReader::new(file).lines();
-        let mut header = String::new();
-        for line in lines.by_ref() {
-            let line = line.unwrap();
-            header.push_str(&line);
-            header.push('\n');
-            if line == "end_header" {
-                break;
-            }
-        }
-
-        assert!(header.starts_with("ply\nformat binary_little_endian 1.0\n"));
-        assert!(header.contains("element vertex 1\n"));
-        for prop in [
-            "property float x",
-            "property float y",
-            "property float z",
-            "property uchar red",
-            "property uchar green",
-            "property uchar blue",
-            "property float nx",
-            "property float ny",
-            "property float nz",
-        ] {
-            assert!(
-                header.lines().any(|l| l == prop),
-                "missing header line: {prop}"
-            );
-        }
-        assert!(header.ends_with("end_header\n"));
+        let read_back = read_ply(&path).unwrap();
+        assert_eq!(read_back.len(), cloud.len());
+        assert_eq!(read_back.colors(), cloud.colors());
     }
 
     #[test]
-    fn build_vertices_matches_reconstruction_point_count() {
+    fn build_point_cloud_matches_reconstruction_point_count() {
         let tracks = test_util::synthetic_tracks();
         let recon = run_sfm(
             &tracks,
@@ -494,34 +444,20 @@ mod tests {
         // vertex identifies which observation (and therefore which track id /
         // surviving-observation lookup) it came from. Uniform frames would let
         // a broken mapping pass.
-        let palette = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255]];
-        let frames: Vec<Image<u8, 3>> = (0..test_util::N_FRAMES)
-            .map(|i| {
-                let mut frame = Image::<u8, 3>::from_size_val(
-                    ImageSize {
-                        width: 640,
-                        height: 480,
-                    },
-                    0,
-                )
-                .unwrap();
-                for px in frame.as_slice_mut().chunks_exact_mut(3) {
-                    px.copy_from_slice(&palette[i]);
-                }
-                frame
-            })
-            .collect();
+        let frames = palette_frames();
 
         let observation_colors = sample_observation_colors(&tracks, &frames);
-        let verts = build_vertices(&recon, &observation_colors);
-        assert_eq!(verts.len(), recon.points.len());
-        assert!(verts.iter().all(|v| v.normal.iter().all(|c| c.is_finite())));
+        let cloud = build_point_cloud(&recon, &observation_colors);
+        assert_eq!(cloud.len(), recon.points.len());
+        let colors = cloud.colors().expect("SfM clouds are coloured");
+        let normals = cloud.normals().expect("SfM clouds have normals");
+        assert!(normals.iter().all(|n| n.iter().all(|c| c.is_finite())));
         // Each vertex must take the colour of its head-on observer: the
         // observer whose direction has the largest |dot| with the normal,
         // matching `orient_normal_and_pick_color`.
-        for (pi, vert) in verts.iter().enumerate() {
+        for pi in 0..cloud.len() {
             let p = recon.points[pi].position;
-            let normal = Vec3F64::new(vert.normal[0], vert.normal[1], vert.normal[2]);
+            let normal = Vec3F64::new(normals[pi][0], normals[pi][1], normals[pi][2]);
             let mut best: Option<usize> = None;
             let mut best_score = f64::NEG_INFINITY;
             for obs in recon.observations.iter().filter(|o| o.point == pi) {
@@ -536,11 +472,95 @@ mod tests {
             }
             if let Some(view) = best {
                 assert_eq!(
-                    vert.color, palette[view],
+                    colors[pi], PALETTE[view],
                     "vertex {pi} must take its head-on observer's colour"
                 );
             }
         }
+    }
+
+    #[test]
+    fn build_point_cloud_skips_non_finite_positions() {
+        let tracks = test_util::synthetic_tracks();
+        let mut recon = run_sfm(
+            &tracks,
+            test_util::FX,
+            test_util::FY,
+            test_util::CX,
+            test_util::CY,
+            test_util::N_FRAMES,
+            None,
+            crate::reconstruction::ReconstructionOverrides::default(),
+        )
+        .expect("synthetic scene must reconstruct");
+        let expected = recon.points.len() - 1;
+        recon.points[0].position = Vec3F64::new(f64::NAN, 0.0, 0.0);
+
+        let frames = palette_frames();
+        let observation_colors = sample_observation_colors(&tracks, &frames);
+        let cloud = build_point_cloud(&recon, &observation_colors);
+        assert_eq!(cloud.len(), expected);
+        let colors = cloud.colors().expect("SfM clouds are coloured");
+        let normals = cloud.normals().expect("SfM clouds have normals");
+        assert!(cloud
+            .points()
+            .iter()
+            .all(|p| p.iter().all(|c| c.is_finite())));
+        for (index, point) in cloud.points().iter().enumerate() {
+            assert_eq!(*point, recon.points[index + 1].position.to_array());
+        }
+        assert!(normals.iter().all(|n| n.iter().all(|c| c.is_finite())));
+
+        // The drop must keep colours aligned: each surviving vertex still takes
+        // the colour of its head-on observer in the original reconstruction.
+        for ci in 0..cloud.len() {
+            let pi = ci + 1;
+            let p = recon.points[pi].position;
+            let normal = Vec3F64::new(normals[ci][0], normals[ci][1], normals[ci][2]);
+            let mut best: Option<usize> = None;
+            let mut best_score = f64::NEG_INFINITY;
+            for obs in recon.observations.iter().filter(|o| o.point == pi) {
+                let Some(centre) = view_centre(&recon.views, obs.view) else {
+                    continue;
+                };
+                let score = normal.dot((centre - p).normalize()).abs();
+                if score > best_score {
+                    best_score = score;
+                    best = Some(obs.view);
+                }
+            }
+            if let Some(view) = best {
+                assert_eq!(
+                    colors[ci], PALETTE[view],
+                    "vertex {ci} must keep its head-on observer's colour after the drop"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_point_cloud_drops_f32_overflow() {
+        let tracks = test_util::synthetic_tracks();
+        let mut recon = run_sfm(
+            &tracks,
+            test_util::FX,
+            test_util::FY,
+            test_util::CX,
+            test_util::CY,
+            test_util::N_FRAMES,
+            None,
+            crate::reconstruction::ReconstructionOverrides::default(),
+        )
+        .expect("synthetic scene must reconstruct");
+        let expected = recon.points.len() - 1;
+        recon.points[0].position = Vec3F64::new(3.5e38, 0.0, 0.0);
+
+        let cloud = build_point_cloud(&recon, &sample_observation_colors(&tracks, &[]));
+        assert_eq!(cloud.len(), expected);
+        assert!(cloud
+            .points()
+            .iter()
+            .all(|p| p.iter().all(|c| (*c as f32).is_finite())));
     }
 
     #[test]

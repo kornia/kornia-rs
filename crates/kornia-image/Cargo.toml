@@ -16,7 +16,7 @@ name = "bench_image"
 
 [dependencies]
 arrow = { workspace = true, optional = true }
-cudarc = { version = "0.19.0", default-features = false, features = [
+cudarc = { version = "0.19.10", default-features = false, features = [
   "cuda-version-from-build-system",
   "driver",
   "fallback-dynamic-loading",
@@ -27,7 +27,7 @@ cudarc = { version = "0.19.0", default-features = false, features = [
 dlpack-rs = { version = "0.4.0", default-features = false, optional = true }
 kornia-tensor = { workspace = true }
 num-traits = { workspace = true }
-rayon = { workspace = true }
+rayon = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
@@ -35,17 +35,14 @@ criterion = { workspace = true }
 half = { workspace = true }
 
 [features]
-default = []
-arrow = ["dep:arrow"]
+default = ["rayon", "std"]
+arrow = ["dep:arrow", "std"]
 # CUDA device-memory integration (via the cudarc crate) — default OFF.
 # Enables Image::to_cuda for H2D uploads.
 # Verify absence: `cargo tree -p kornia-image -e features | grep -i cudarc`
-cuda = ["dep:cudarc", "kornia-tensor/cuda"]
-dlpack = ["dep:dlpack-rs", "kornia-tensor/dlpack"]
-
-[lints.rust]
-# Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
-# `unsafe {}` block. Allowed to keep the edition 2021 meaning of the existing
-# `unsafe fn` bodies; giving each operation its own block and SAFETY comment
-# is a separate change (#1498).
-unsafe_op_in_unsafe_fn = "allow"
+cuda = ["dep:cudarc", "kornia-tensor/cuda", "std"]
+dlpack = ["dep:dlpack-rs", "kornia-tensor/dlpack", "std"]
+# Data-parallel image ops on the rayon pool; implies `std`.
+rayon = ["dep:rayon", "kornia-tensor/rayon", "std"]
+# The standard library. Without it the crate builds with `core` + `alloc` only.
+std = ["kornia-tensor/std", "num-traits/std", "thiserror/std"]

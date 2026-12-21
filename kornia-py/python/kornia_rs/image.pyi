@@ -54,6 +54,10 @@ class Image:
     Images constructed from read-only sources (e.g. ``bytes``) expose
     ``memoryview(img).readonly == True``; the ``data`` property honours
     the same read-only flag.
+
+    Callers constructing an ``Image`` from a NumPy array must ensure no
+    concurrent writes to the source array occur during ingest (this module
+    runs with ``gil_used = false``).
     """
 
     def __init__(self, data: np.ndarray, mode: Optional[str] = ..., color_space: Optional[ColorSpace] = ...) -> None: ...
@@ -80,7 +84,10 @@ class Image:
         copy: bool = ...,
     ) -> Image:
         """Create an Image from a numpy array. Zero-copy by default (``copy=False``);
-        pass ``copy=True`` to own an independent aligned copy."""
+        pass ``copy=True`` to own an independent aligned copy.
+
+        The caller must ensure no concurrent writes to ``data`` occur during ingest
+        (this module runs with ``gil_used = false``)."""
         ...
     @staticmethod
     def from_buffer(
@@ -114,6 +121,23 @@ class Image:
         ``torch``/``numpy``'s zero-copy DLPack), kept alive for this ``Image``'s
         lifetime and read-only (writes would land in the producer's memory). To
         get an independent, writable buffer, copy the result yourself."""
+        ...
+    @staticmethod
+    def from_arrow(obj: Any) -> Image:
+        """Import row 0 from an Arrow C Data Interface producer or capsule pair as a read-only zero-copy Image.
+
+        Only row 0 is imported, while full Arrow validation scans the entire batch and the returned
+        ``Image`` keeps the full values buffer alive until drop. Pass capsules from a trusted,
+        conforming producer; both capsules are consumed before layout validation, so request fresh
+        capsules to retry after failure.
+
+        Args:
+            obj: ``__arrow_c_array__()`` producer or ``(schema_capsule, array_capsule)`` tuple with
+                positional ``(UInt32, UInt32, UInt32, Binary)`` fields ``(width, height, channels, data)``.
+
+        Returns:
+            Read-only ``Image`` borrowing row 0 zero-copy. Raises ``RuntimeError`` without the
+            ``arrow`` feature, ``TypeError`` on wrong input types, or ``ValueError`` if invalid/consumed."""
         ...
     @staticmethod
     def load(path: str) -> Image: ...

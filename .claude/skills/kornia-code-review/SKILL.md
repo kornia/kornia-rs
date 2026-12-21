@@ -20,9 +20,21 @@ Two uses, same procedure:
   where the self-review looks thin, and records what it missed (section 7).
   It is posted as a GitHub review (see Output), not as a Self-review block.
 
+**Who runs what.** The self-review runs the change locally: the tests and
+benches it touches, the PR's own probes, and every check whose output the PR
+claims, as far as this machine can. What it could not run (CUDA GPU, Jetson)
+it names in the Self-review and, per CONTRIBUTING.md › Stop and ask, on the
+issue. An external reviewer does not have to build the change or run its
+tests and benches: the diff, CI at the PR head and the author's quoted output
+are enough, a finding from reading is `[inferred]`, and a missing run is
+asked of the author. Scripts that need no build still run in both uses: §0b
+reuse searches and §4b check probes.
+
 Judge the change, not its author: do not speculate about whether or how AI
 was used (disclosure belongs to the author, `AI_POLICY.md`). A defect is a
-defect whoever wrote it.
+defect whoever wrote it. Exceptions, read from the disclosure: the model rule
+for `risk:high` work (`AI_POLICY.md` section 2, applied in this skill's section 6) and no AI
+tools used to solve a `good first issue` (section 5 of the policy).
 
 ## Output
 
@@ -65,8 +77,8 @@ conversation.
   ends with `Reuse searches` (library code; a long log goes in `<details>`),
   `Skill gaps` and the `Posted on behalf of` line (`kornia-workflow` rule 10).
 - Post body and inline comments as one review, event `REQUEST_CHANGES` for
-  request changes and `COMMENT` otherwise; an agent never posts `APPROVE`
-  (a human approves, `AI_POLICY.md`):
+  request changes and `COMMENT` otherwise; an agent posts `APPROVE` only as a
+  core maintainer's agent under `kornia-maintainer` (`AI_POLICY.md` §3):
   `gh api repos/kornia/kornia-rs/pulls/<n>/reviews --input <json>`
   (`commit_id`, `event`, `body`, `comments[]` of `path`/`line`/`side`/`body`).
   GitHub rejects the whole review if an inline comment is on a line outside
@@ -93,8 +105,8 @@ Both formats:
   output is inferred. **Inferred** = from reading code only. Inferred is
   enough to block on scope and on correctness the code shows conclusively.
   Perf claims need the author's measurement; the burden is on the PR, not
-  the reviewer. Run a bench or test yourself when it is cheap and settles a
-  disagreement.
+  the reviewer. An external reviewer may run a bench or test when it is
+  cheap and settles a disagreement; it is never required.
 - Never write "should be faster" or "tests pass" without output. "Tests
   pass" is no evidence for a path no test exercises: check one exists, and
   that it ran (name or count in the output). `#[ignore]`, unmet
@@ -118,10 +130,13 @@ code:
    extra features, "while I was here" fixes) ⇒ blocking: out of scope — not
    required by #<issue>; move to its own PR.
 3. More than one concern (e.g. feature + refactor, two ops, tooling + policy)
-   ⇒ blocking: split required, with the proposed split.
+   ⇒ blocking: split required, with the proposed split. Skill rules from the
+   PR's own self-review that land under §7 are not a second concern.
 4. Over ~400 changed lines (docs count; lockfiles and generated files do not)
    needs a stated reason why it cannot be split; without one ⇒ blocking:
-   split required.
+   split required. Lines in wholly deleted files do not count toward ~400;
+   grep the tree for their paths and names instead, and a dangling
+   reference ⇒ major.
 5. The description matches the diff against `main`, not against earlier
    commits of the same PR. A claimed change missing from the diff, or a
    change the description does not mention ⇒ major.
@@ -178,11 +193,16 @@ incomplete: run it before writing the finding. Reading the code is enough to
    gives the same output. If one exists, the PR uses it or shows a bench
    where the new code wins (section 3).
 4. **If it is new:**
-   - The rustdoc names the reference (paper, OpenCV function, crate).
+   - The rustdoc names the paper or algorithm. The PR description names the
+     library implementation it was checked against (OpenCV function,
+     crate). Docs and comments never name another library
+     (`kornia-coding-style`; compat APIs such as `resize_opencv_u8` excepted): a
+     new mention ⇒ major.
    - At least one test pins values from that reference (OpenCV,
-     scikit-image, numpy), saying how they were generated. Self-consistency
-     or range checks alone ⇒ major.
-   - Perf claims are benched against the fastest existing implementation.
+     scikit-image, numpy), and the PR description says how they were
+     generated. Self-consistency or range checks alone ⇒ major.
+   - Perf claims are benched against the fastest existing implementation,
+     including the reference libraries (section 3b).
    - A general primitive lands first in its owning crate, as its own PR with
      a bench; then the feature uses it.
 5. **No new dependency** (ndarray, nalgebra, faer, image, glam directly, a
@@ -235,6 +255,44 @@ filters, features, SIMD, CUDA, tensor ops):
    the bench is updated in the same PR, not left measuring the old path.
 6. A regression beyond noise needs an explicit reason in the PR, or it blocks.
 
+## 3b. Reference-library benches
+
+Applies to any added or changed algorithm with a known outside
+implementation, hot path or not (filters, features, solvers, RANSAC,
+detectors, 3D). The PR benches against what users would otherwise reach
+for on that op: OpenCV for image and vision ops, NVIDIA VPI for ops VPI
+has on Jetson/CUDA, otherwise the closest match (Open3D, PCL,
+scikit-image, Ceres, the C AprilTag library…).
+
+- Version: the latest release installable on the bench machine (VPI: the
+  one its JetPack ships). The PR states library and binding versions.
+- Same machine, inputs and thread count as the kornia arms. Outputs agree
+  within a stated tolerance, or differ only by a deliberate choice the
+  rustdoc documents in kornia's terms (section 4).
+- Where arms live: a Rust bench behind `opencv_bench`, or a Python runner
+  next to the existing ones: `crates/kornia-imgproc/examples/bench_opencv_*.py`,
+  `crates/kornia-imgproc/examples/bench_vpi.py` and
+  `crates/kornia-imgproc/benches/bench_ecosystem_sweep.py` (OpenCV CPU/CUDA
+  and VPI); results go in
+  `crates/kornia-imgproc/benchmarks.md`. Python call overhead dominates
+  small inputs, so report sizes where it does not.
+- A comparison this machine cannot run (VPI needs a Jetson) follows Who
+  runs what: named in the Self-review and on the issue.
+- A PR that changes an op's speed or output type re-measures that op's
+  rows in `benchmarks.md` against the reference. Footnoting them as stale
+  ⇒ major, unless the PR's machine cannot run the reference (Who runs
+  what).
+- Before/after and reference numbers come from an in-repo bench a
+  reviewer can re-run (criterion or the runners above). An op with no
+  in-repo bench gets one in the PR; numbers from an out-of-tree harness
+  alone ⇒ major.
+
+Missing with no word ⇒ major. Slower than the reference with no stated
+reason (accuracy, determinism, no allocation) ⇒ major. Exempt from these
+two findings: a refactor, or a fix whose before/after (section 3) shows no
+speed change. A change of speed or output type still re-measures its rows
+(above).
+
 ## 4. Correctness traps
 
 - Size validation compares **shape** (width, height, channels), not pixel
@@ -248,7 +306,8 @@ filters, features, SIMD, CUDA, tensor ops):
   identity transform, already-diagonal matrix, all-equal pixels) is no
   evidence for it. Name the branch or loop the test input actually exercises.
 - Port of a reference (OpenCV, a crate): match it, not its bugs. Every
-  deliberate departure (e.g. strict vs `>=` maxima) is stated in the rustdoc.
+  deliberate departure (e.g. strict vs `>=` maxima) is stated in the rustdoc
+  in kornia's terms, and the PR description names the library.
 - Closing an issue: `grep -rnE "#NNNN|issues/NNNN" crates/ kornia-py/ kornia-cpp/`
   for inline notes, `#[ignore]` reasons and tests that name it; each hit is
   updated in the same PR.
@@ -268,7 +327,7 @@ filters, features, SIMD, CUDA, tensor ops):
 ## 4b. Checks, scripts and CI (tooling PRs)
 
 A check is only as good as the input it rejects. For every check the PR adds
-or claims (validator, CI step, lint, hook):
+or claims (validator, CI step, lint, hook), every review runs these steps:
 
 - Re-run the PR's own negative probes, then try the exact bug the PR says it
   fixes, plus a rephrasing of it. A check that passes the original bug ⇒
@@ -321,6 +380,15 @@ were already policy.
   or an answer that contradicts the code ⇒ blocking until resolved or the
   hunk is removed. Judge the answer by its content, never by whether it
   "reads as" AI-written.
+- **Model rule on `risk:high`.** `AI_POLICY.md` section 2 states it; this is
+  how a reviewer applies it, also to a PR labelled after it opened. Current
+  examples of top tier: the Opus-class, Gemini Pro-class or top GPT reasoning
+  model; not top tier: Sonnet-class, `flash`, `mini`, `lite`, `nano`, `haiku`,
+  local or open-weight models (effort: policy section 2). A disclosure that misses the rule ⇒
+  blocking, before the code review: ask the author to redo the code-writing
+  with a top-tier model and update the disclosure, the `Assisted-by` trailers
+  and the Self-review. A re-check by a top-tier model is not enough. When a
+  named model's tier is unclear, ask the author.
 - AI disclosure filled with agent + version, model, effort and skills applied
   (see `kornia-workflow`). Verification section quotes real commands and
   output from the PR head (re-run after each commit that touches what they
@@ -346,4 +414,9 @@ End with a **Skill gaps** section:
 
 Proposed rules land via `kornia-curation`: in the same PR if it is the
 author's own learning, otherwise in a small follow-up PR. A skill edit is
-not done until every case in `evals/` still passes.
+not done until every case in `evals/` still passes. Evals run locally
+only (no Claude in CI) and cost credits, so the author may skip them: then
+the PR says so, and a core maintainer runs `pixi run skills-eval` locally and
+quotes the pass summary before merging. Run `python3 scripts/check_skills.py`
+after every commit that edits a skill, not only the first: a new backticked
+path can collide with an eval key.

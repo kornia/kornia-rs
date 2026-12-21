@@ -3,6 +3,11 @@ use crate::{
     param::{Param, ParamError},
     Mat3AF32, Mat3F64, Mat4F32, Mat4F64, Mat6F64, QuatF32, QuatF64, Vec3AF32, Vec3F64,
 };
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
+#[cfg(feature = "rand")]
 use rand::RngExt;
 
 /// θ² below which [`SE3F64`] uses the Taylor series of the `V⁻¹` and `Q`
@@ -52,6 +57,7 @@ impl SE3F32 {
         }
     }
 
+    #[cfg(feature = "rand")]
     pub fn from_random() -> Self {
         let mut rng = rand::rng();
 
@@ -109,6 +115,14 @@ impl SE3F32 {
     #[inline]
     pub fn rminus(&self, other: &Self) -> (Vec3AF32, Vec3AF32) {
         (self.inverse() * *other).log()
+    }
+
+    /// Geodesic (screw) interpolation `self · Exp(t · Log(self⁻¹ · other))`;
+    /// see [`SE3F64::interpolate`].
+    #[inline]
+    pub fn interpolate(&self, other: &Self, t: f32) -> Self {
+        let (upsilon, omega) = self.rminus(other);
+        self.rplus(upsilon * t, omega * t)
     }
 
     #[inline]
@@ -421,7 +435,7 @@ impl Param for SE3F32 {
     }
 }
 
-impl std::ops::Mul<SE3F32> for SE3F32 {
+impl core::ops::Mul<SE3F32> for SE3F32 {
     type Output = SE3F32;
 
     fn mul(self, rhs: SE3F32) -> Self::Output {
@@ -431,14 +445,14 @@ impl std::ops::Mul<SE3F32> for SE3F32 {
     }
 }
 
-impl std::ops::MulAssign<SE3F32> for SE3F32 {
+impl core::ops::MulAssign<SE3F32> for SE3F32 {
     #[inline]
     fn mul_assign(&mut self, rhs: SE3F32) {
         *self = *self * rhs;
     }
 }
 
-impl std::ops::Mul<Vec3AF32> for SE3F32 {
+impl core::ops::Mul<Vec3AF32> for SE3F32 {
     type Output = Vec3AF32;
 
     fn mul(self, rhs: Vec3AF32) -> Self::Output {
@@ -528,6 +542,7 @@ impl SE3F64 {
     }
 
     /// Uniformly random rotation and a translation in `[0, 1)³`.
+    #[cfg(feature = "rand")]
     pub fn from_random() -> Self {
         let mut rng = rand::rng();
         Self {
@@ -551,6 +566,17 @@ impl SE3F64 {
     #[inline]
     pub fn rminus(&self, other: &Self) -> (Vec3F64, Vec3F64) {
         (self.inverse() * *other).log()
+    }
+
+    /// Geodesic interpolation `self · Exp(t · Log(self⁻¹ · other))`: the pose
+    /// at fraction `t` of a constant-twist (screw) motion from `self` to
+    /// `other`, so the translation is a helix unless the rotation is fixed.
+    /// `t` outside `[0, 1]` extrapolates with the same twist (Solà et al.
+    /// 2018, "A micro Lie theory").
+    #[inline]
+    pub fn interpolate(&self, other: &Self, t: f64) -> Self {
+        let (upsilon, omega) = self.rminus(other);
+        self.rplus(upsilon * t, omega * t)
     }
 
     #[inline]
@@ -778,7 +804,7 @@ fn block_upper_triangular(a: &Mat3F64, b: &Mat3F64) -> Mat6F64 {
     m
 }
 
-impl std::ops::Mul<SE3F64> for SE3F64 {
+impl core::ops::Mul<SE3F64> for SE3F64 {
     type Output = SE3F64;
 
     fn mul(self, rhs: SE3F64) -> Self::Output {
@@ -789,14 +815,14 @@ impl std::ops::Mul<SE3F64> for SE3F64 {
     }
 }
 
-impl std::ops::MulAssign<SE3F64> for SE3F64 {
+impl core::ops::MulAssign<SE3F64> for SE3F64 {
     #[inline]
     fn mul_assign(&mut self, rhs: SE3F64) {
         *self = *self * rhs;
     }
 }
 
-impl std::ops::Mul<Vec3F64> for SE3F64 {
+impl core::ops::Mul<Vec3F64> for SE3F64 {
     type Output = Vec3F64;
 
     fn mul(self, rhs: Vec3F64) -> Self::Output {
@@ -843,12 +869,15 @@ mod tests {
     use super::*;
     use approx::assert_relative_eq;
 
+    #[cfg(feature = "rand")]
     const EPSILON: f32 = 1e-5;
 
+    #[cfg(feature = "rand")]
     fn make_random_se3() -> SE3F32 {
         SE3F32::from_random()
     }
 
+    #[cfg(feature = "rand")]
     fn make_random_vec3() -> Vec3AF32 {
         let mut rng = rand::rng();
         Vec3AF32::new(rng.random(), rng.random(), rng.random())
@@ -922,6 +951,7 @@ mod tests {
         assert_relative_eq!(se3.t.z, xyz.z);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_se3_rplus_rminus_roundtrip() {
         let x = make_random_se3();
@@ -940,6 +970,7 @@ mod tests {
         assert_relative_eq!(dw.z, tau_w.z, epsilon = L_EPS);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_se3_lplus_lminus_consistency() {
         let x = make_random_se3();
@@ -977,16 +1008,19 @@ mod tests {
         assert_relative_eq!(inv.t.z, -3.0);
 
         // Test inverse property: se3 * se3.inverse() = identity
-        let se3 = make_random_se3();
-        let inv = se3.inverse();
-        let result = se3 * inv;
-        assert_relative_eq!(result.r.q.x, SE3F32::IDENTITY.r.q.x, epsilon = EPSILON);
-        assert_relative_eq!(result.r.q.y, SE3F32::IDENTITY.r.q.y, epsilon = EPSILON);
-        assert_relative_eq!(result.r.q.z, SE3F32::IDENTITY.r.q.z, epsilon = EPSILON);
-        assert_relative_eq!(result.r.q.w, SE3F32::IDENTITY.r.q.w, epsilon = EPSILON);
-        assert_relative_eq!(result.t.x, SE3F32::IDENTITY.t.x, epsilon = EPSILON);
-        assert_relative_eq!(result.t.y, SE3F32::IDENTITY.t.y, epsilon = EPSILON);
-        assert_relative_eq!(result.t.z, SE3F32::IDENTITY.t.z, epsilon = EPSILON);
+        #[cfg(feature = "rand")]
+        {
+            let se3 = make_random_se3();
+            let inv = se3.inverse();
+            let result = se3 * inv;
+            assert_relative_eq!(result.r.q.x, SE3F32::IDENTITY.r.q.x, epsilon = EPSILON);
+            assert_relative_eq!(result.r.q.y, SE3F32::IDENTITY.r.q.y, epsilon = EPSILON);
+            assert_relative_eq!(result.r.q.z, SE3F32::IDENTITY.r.q.z, epsilon = EPSILON);
+            assert_relative_eq!(result.r.q.w, SE3F32::IDENTITY.r.q.w, epsilon = EPSILON);
+            assert_relative_eq!(result.t.x, SE3F32::IDENTITY.t.x, epsilon = EPSILON);
+            assert_relative_eq!(result.t.y, SE3F32::IDENTITY.t.y, epsilon = EPSILON);
+            assert_relative_eq!(result.t.z, SE3F32::IDENTITY.t.z, epsilon = EPSILON);
+        }
     }
 
     #[test]
@@ -1017,6 +1051,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_multiplication_identity() {
         let se3 = make_random_se3();
@@ -1043,6 +1078,7 @@ mod tests {
         assert_relative_eq!(result2.t.z, se3.t.z);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_mul_assign() {
         let mut s = SE3F32::IDENTITY;
@@ -1070,6 +1106,7 @@ mod tests {
         assert_relative_eq!(s3.t.z, expected.t.z, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_multiplication_point() {
         let se3_1 = make_random_se3();
@@ -1221,6 +1258,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_adjoint_properties() {
         let se3_1 = make_random_se3();
@@ -1250,6 +1288,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_from_random() {
         let se3 = SE3F32::from_random();
@@ -1274,6 +1313,7 @@ mod tests {
         assert_relative_eq!(result.t.z, SE3F32::IDENTITY.t.z, epsilon = EPSILON);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_matrix_from_matrix_roundtrip() {
         let se3 = make_random_se3();
@@ -1299,6 +1339,7 @@ mod tests {
         assert_relative_eq!(se3.t.z, se3_reconstructed.t.z);
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_local_param_plus_matches_retract() {
         let se3 = make_random_se3();
@@ -1319,6 +1360,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rand")]
     #[test]
     fn test_composition_associativity() {
         let se3_1 = make_random_se3();
@@ -2000,6 +2042,86 @@ mod tests_f64 {
                 .to_cols_array();
             let t32: [f64; 16] = std::array::from_fn(|k| t32[k] as f64);
             assert_close(&t, &t32, 1e-5);
+        }
+    }
+
+    #[test]
+    fn interpolate_follows_the_constant_twist() {
+        let a = SE3F64::exp(Vec3F64::new(0.4, -1.0, 2.0), Vec3F64::new(0.3, -0.5, 0.8));
+        let (u, w) = twist([0.7, 0.1, -0.3, -0.2, 0.9, 0.4]);
+        let b = a * SE3F64::exp(u, w);
+        for t in [0.0, 0.25, 0.5, 1.0, -0.5, 1.5] {
+            let expected = a * SE3F64::exp(u * t, w * t);
+            let got = a.interpolate(&b, t);
+            let m = got.matrix().to_cols_array();
+            assert_close(&m, &expected.matrix().to_cols_array(), 1e-12);
+        }
+        // Half the motion twice is the whole motion.
+        let half = a.inverse() * a.interpolate(&b, 0.5);
+        let twice = (a * half * half).matrix().to_cols_array();
+        assert_close(&twice, &b.matrix().to_cols_array(), 1e-11);
+        // Near identity (small-angle branches of log and exp).
+        let (u, w) = twist([2e-9, -1e-9, 3e-9, 1e-9, 2e-9, -1e-9]);
+        let near = a * SE3F64::exp(u, w);
+        let got = a.interpolate(&near, 0.5).matrix().to_cols_array();
+        let want = (a * SE3F64::exp(u * 0.5, w * 0.5)).matrix().to_cols_array();
+        assert_close(&got, &want, 1e-12);
+
+        // Pure translation interpolates linearly, rotation stays identity.
+        let p = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(1.0, 2.0, 3.0));
+        let q = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(-3.0, 0.0, 5.0));
+        let mid = p.interpolate(&q, 0.25);
+        let want = SE3F64::new(SO3F64::IDENTITY, Vec3F64::new(0.0, 1.5, 3.5));
+        assert_close(
+            &mid.matrix().to_cols_array(),
+            &want.matrix().to_cols_array(),
+            1e-12,
+        );
+    }
+
+    /// Closed form: a quarter turn about the z axis through `c = (1, 0, 0)`
+    /// is a screw; halfway it is the eighth turn about the same axis,
+    /// `x ↦ R(45°)(x − c) + c`, not a straight-line translation.
+    #[test]
+    fn interpolate_is_the_screw_motion() {
+        let rz = |th: f64| SO3F64::exp(Vec3F64::new(0.0, 0.0, th));
+        let c = Vec3F64::new(1.0, 0.0, 0.0);
+        let about_c = |th: f64| SE3F64::new(rz(th), c - rz(th) * c);
+        let quarter = about_c(std::f64::consts::FRAC_PI_2);
+        let got = SE3F64::IDENTITY.interpolate(&quarter, 0.5);
+        let want = about_c(std::f64::consts::FRAC_PI_4);
+        assert_close(
+            &got.matrix().to_cols_array(),
+            &want.matrix().to_cols_array(),
+            1e-12,
+        );
+        // Near π: same axis, angle linear in t.
+        let near_pi = SE3F64::IDENTITY.interpolate(&about_c(3.1), 0.5);
+        assert_close(
+            &near_pi.matrix().to_cols_array(),
+            &about_c(1.55).matrix().to_cols_array(),
+            1e-12,
+        );
+    }
+
+    #[test]
+    fn interpolate_f32_matches_f64() {
+        let xis = [
+            [0.4, -1.0, 2.0, 0.3, -0.5, 0.8],
+            [0.7, 0.1, -0.3, -0.2, 0.9, 0.4],
+            [-2.0, 0.5, 1.0, 1.1, 0.0, -0.6],
+        ];
+        let f = |v: Vec3F64| Vec3AF32::new(v.x as f32, v.y as f32, v.z as f32);
+        for k in 0..2 {
+            let ((ua, wa), (ub, wb)) = (twist(xis[k]), twist(xis[k + 1]));
+            let (a64, b64) = (SE3F64::exp(ua, wa), SE3F64::exp(ub, wb));
+            let (a32, b32) = (SE3F32::exp(f(ua), f(wa)), SE3F32::exp(f(ub), f(wb)));
+            for t in [-0.5, 0.3, 1.0] {
+                let m64 = a64.interpolate(&b64, t).matrix().to_cols_array();
+                let m32 = a32.interpolate(&b32, t as f32).matrix().to_cols_array();
+                let m32: [f64; 16] = std::array::from_fn(|i| m32[i] as f64);
+                assert_close(&m64, &m32, 1e-4);
+            }
         }
     }
 }

@@ -16,8 +16,8 @@ publish = false
 [dependencies]
 argh = { workspace = true }
 env_logger = { workspace = true }
-kornia-3d = { workspace = true }
+kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }
-kornia-imgproc = { workspace = true }
+kornia-imgproc = { workspace = true, features = ["rayon"] }
 rand = { workspace = true }
 rerun = { workspace = true }

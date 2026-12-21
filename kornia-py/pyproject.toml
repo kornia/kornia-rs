@@ -69,6 +69,8 @@ python-source = "python"
 
 [tool.pytest.ini_options]
 pythonpath = ["benchmarks"]
+# `benchmarks/` holds timing scripts, collected only when named explicitly.
+testpaths = ["tests"]
 
 [tool.uv]
 extra-index-url = ["https://download.pytorch.org/whl/cpu"]

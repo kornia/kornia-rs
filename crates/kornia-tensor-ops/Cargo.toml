@@ -19,11 +19,11 @@ harness = false
 name = "bench_kernels"
 
 [dependencies]
-kornia-tensor = { workspace = true }
+kornia-tensor = { workspace = true, features = ["rayon", "std"] }
 num-traits = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-approx = { workspace = true }
+approx = { workspace = true, features = ["std"] }
 criterion = { workspace = true }
 rand = { workspace = true }

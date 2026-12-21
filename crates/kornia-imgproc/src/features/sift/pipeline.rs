@@ -39,7 +39,7 @@
 //! worth 2.9x on the GPU, where the access pattern does not matter the same
 //! way, and lives there only.
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use super::descriptor::{compute_descriptor, descriptor_inputs, DescriptorScratch, DESCR_LEN};
 use super::detect::{find_extrema, RawKeypoint};
@@ -526,7 +526,7 @@ pub fn detect_and_compute(
         let oriented: Vec<Vec<(OrientedKeypoint, usize)>> = kps
             .par_iter()
             .with_min_len(MIN_TASK_ORIENT)
-            .fold(
+            .par_fold(
                 || (OrientScratch::new(), Vec::new(), Vec::new()),
                 |(mut sc, mut one, mut o), kp| {
                     // `layer` is in `1..=n_res`: refinement rejects any other.
@@ -913,7 +913,7 @@ mod tests {
         }
         // One worker, and the switch set on it: every nested parallel loop
         // then runs on the thread that sees the switch.
-        let pool = rayon::ThreadPoolBuilder::new()
+        let pool = crate::parallel::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
             .expect("thread pool");
@@ -1023,8 +1023,8 @@ mod tests {
     /// What it does catch is budget-*specific* breakage: a survivor paired with
     /// another's row, a permutation that only misbehaves on a sparse set, or a
     /// grouping that depends on which keypoints survive — the code paths the
-    /// reorder actually added. Descriptor *values* are the bitwise oracle's job
-    /// (`descriptor_matches_reference_bitwise`), which runs at `n_features = 0`.
+    /// reorder actually added. Descriptor *values* are checked against OpenCV by
+    /// `matches_opencv_within_tolerance`, which runs at `n_features = 0`.
     #[test]
     fn budget_keeps_the_best_and_their_own_descriptors() {
         let (w, h) = (192usize, 144usize);
@@ -1102,6 +1102,35 @@ mod tests {
                     .zip(want)
                     .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "keypoint {i} got a different descriptor under the budget"
+            );
+        }
+    }
+
+    /// Quality gate against OpenCV: both blur modes reproduce `cv2.SIFT`'s
+    /// keypoints and descriptors on `tests/data/sift_opencv.bin` within the
+    /// tolerances of [`super::super::opencv_fixture`].
+    #[test]
+    fn matches_opencv_within_tolerance() {
+        let want = super::super::opencv_fixture::load();
+        let cfg = SiftConfig::default();
+        for fast in [false, true] {
+            let got = detect_and_compute(
+                &mut SiftWorkspace::new(),
+                &want.image,
+                want.w,
+                want.h,
+                &cfg,
+                FirstOctave::Double,
+                usize::MAX,
+                fast,
+            )
+            .unwrap();
+            let label = format!("cpu sift, fast={fast}");
+            super::super::opencv_fixture::assert_close(
+                &got.keypoints,
+                &got.descriptors,
+                &want,
+                &label,
             );
         }
     }

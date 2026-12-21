@@ -1,7 +1,8 @@
 //! CPU SIFT: NEON kernels on aarch64 and runtime-dispatched AVX2+FMA kernels
-//! on x86_64, held to the same bit-exactness contract as the CUDA path (on
-//! aarch64; see `hal` for why x86 cannot reproduce the reference's estimate
-//! instructions).
+//! on x86_64. Written, like the CUDA path, to reproduce OpenCV's arithmetic
+//! (bit for bit on aarch64 when it was developed; see `hal` for why x86 cannot
+//! reproduce the reference's estimate instructions). CI holds both backends to
+//! OpenCV within tolerances (`opencv_fixture`), not bit for bit.
 //!
 //! [`params`] is shared between the two backends, so a Gaussian coefficient can
 //! never drift between them — a one-ULP difference in a single tap shifts every
@@ -39,3 +40,6 @@ pub(crate) mod orient;
 pub use orient::ORI_HIST_BINS;
 
 mod scalespace;
+
+#[cfg(test)]
+pub(crate) mod opencv_fixture;

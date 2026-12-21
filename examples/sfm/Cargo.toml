@@ -8,16 +8,18 @@ publish = false
 argh = { workspace = true }
 cudarc = { workspace = true, optional = true }
 kiddo = { workspace = true }
-kornia-3d = { workspace = true }
+kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }
 kornia-calib = { workspace = true }
-kornia-image = { workspace = true }
-kornia-imgproc = { workspace = true }
+kornia-image = { workspace = true, features = ["rayon", "std"] }
+kornia-imgproc = { workspace = true, features = ["rayon"] }
 kornia-io = { workspace = true, features = ["gstreamer"] }
 rayon = { workspace = true }
 rerun = { workspace = true }
 
 [dev-dependencies]
+gstreamer = { workspace = true }
+gstreamer-app = { workspace = true }
 tempfile = { workspace = true }
 
 # CUDA is opt-in so a plain `cargo build/clippy --workspace` does not enable

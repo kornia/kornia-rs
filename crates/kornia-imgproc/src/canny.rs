@@ -20,8 +20,8 @@
 //! so image-border pixels compete against zero magnitudes, and the map ring
 //! is pre-marked non-edge (candidates never touch the border ring).
 
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
-use rayon::prelude::*;
 
 /// `tan(22.5°) · 2^15`, cv2's sector constant.
 const TG22: i32 = 13573;
@@ -82,10 +82,12 @@ pub(crate) fn sobel3_i16(src: &Image<u8, 1>, dx: &mut [i16], dy: &mut [i16]) {
                 dxr[0] = sv[1] - sv[0];
                 dyr[0] = dv[0] + 2 * dv[0] + dv[1];
                 #[cfg(target_arch = "aarch64")]
+                // SAFETY: NEON is enabled on aarch64. The eight-lane loads and
+                // stores stay in bounds because x starts at 1 and x + 8 < w.
                 unsafe {
                     use std::arch::aarch64::*;
                     let mut x = 1usize;
-                    while x + 8 <= w - 1 {
+                    while x + 8 < w {
                         let sm = vld1q_s16(sv.as_ptr().add(x - 1));
                         let sp = vld1q_s16(sv.as_ptr().add(x + 1));
                         vst1q_s16(dxr.as_mut_ptr().add(x), vsubq_s16(sp, sm));
@@ -747,78 +749,6 @@ mod tests {
         let src = Image::<u8, 1>::from_size_val(sz(8, 8), 0).unwrap();
         let mut dst = Image::<u8, 1>::from_size_val(sz(4, 8), 0).unwrap();
         assert!(canny(&src, &mut dst, 50.0, 150.0, false).is_err());
-    }
-}
-
-#[cfg(test)]
-mod probe_tests {
-    use super::*;
-    use kornia_image::ImageSize;
-
-    #[test]
-    #[ignore]
-    fn canny_stage_probe() {
-        let (w, h) = (1920usize, 1080usize);
-        // dense content: smoothed pseudo-noise (worst-case NMS/hysteresis)
-        let mut state = 0x9e3779b9u64;
-        let noise: Vec<u8> = (0..w * h)
-            .map(|_| {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                (state >> 33) as u8
-            })
-            .collect();
-        // cheap 3x3 box smooth to mimic GaussianBlur'd noise
-        let data: Vec<u8> = (0..w * h)
-            .map(|i| {
-                let (x, y) = (i % w, i / w);
-                let mut acc = 0u32;
-                for dy in 0..3i64 {
-                    let sy = (y as i64 + dy - 1).clamp(0, h as i64 - 1) as usize;
-                    for dx in 0..3i64 {
-                        let sx = (x as i64 + dx - 1).clamp(0, w as i64 - 1) as usize;
-                        acc += noise[sy * w + sx] as u32;
-                    }
-                }
-                (acc / 9) as u8
-            })
-            .collect();
-        let src = Image::<u8, 1>::new(
-            ImageSize {
-                width: w,
-                height: h,
-            },
-            data,
-        )
-        .unwrap();
-        let mut dst = Image::<u8, 1>::from_size_val(src.size(), 0).unwrap();
-
-        let mut dx = vec![0i16; w * h];
-        let mut dy = vec![0i16; w * h];
-        let mut best = f64::INFINITY;
-        for _ in 0..5 {
-            let t = std::time::Instant::now();
-            for _ in 0..10 {
-                sobel3_i16(&src, &mut dx, &mut dy);
-            }
-            best = best.min(t.elapsed().as_secs_f64() / 10.0);
-        }
-        println!("sobel: {:.3} ms", best * 1e3);
-
-        for (name, lo, hi) in [
-            ("full", 50.0, 150.0),
-            ("no-strong", 50.0, 1e5),
-            ("no-cand", 1e5, 1e5 + 1.0),
-        ] {
-            let mut best = f64::INFINITY;
-            for _ in 0..5 {
-                let t = std::time::Instant::now();
-                for _ in 0..10 {
-                    canny(&src, &mut dst, lo, hi, false).unwrap();
-                }
-                best = best.min(t.elapsed().as_secs_f64() / 10.0);
-            }
-            println!("{name}: {:.3} ms", best * 1e3);
-        }
     }
 }
 

@@ -16,6 +16,7 @@
 // Fixed-size matrix loops read as the math they implement.
 #![allow(clippy::needless_range_loop)]
 
+use super::ops::{vec2_is_finite, vec3_is_finite};
 use super::{LMRefineParams, PnPError, PnPResult};
 use crate::ransac::{RobustKernel, RobustKernelKind};
 use kornia_algebra::{
@@ -306,21 +307,17 @@ pub fn refine_pose_lm_analytic(
     // As the generic solver: a non-finite input is the caller's data, not a
     // numerical failure of the solve. NaN would otherwise pass `cost` (where
     // `NaN <= 0.0` is false) and surface as a failed damped step.
-    let finite3 = |p: &Vec3AF32| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
-    if let Some(i) = points_world.iter().position(|p| !finite3(p)) {
+    if let Some(i) = points_world.iter().position(|&p| !vec3_is_finite(p)) {
         return Err(PnPError::InvalidInput(format!(
             "world point {i} is not finite"
         )));
     }
-    if let Some(i) = points_image
-        .iter()
-        .position(|p| !(p.x.is_finite() && p.y.is_finite()))
-    {
+    if let Some(i) = points_image.iter().position(|&p| !vec2_is_finite(p)) {
         return Err(PnPError::InvalidInput(format!(
             "image point {i} is not finite"
         )));
     }
-    if !(rotation.is_finite() && finite3(translation)) {
+    if !(rotation.is_finite() && vec3_is_finite(*translation)) {
         return Err(PnPError::InvalidInput(
             "the initial pose is not finite".to_string(),
         ));
@@ -357,14 +354,16 @@ pub fn refine_pose_lm_analytic(
     let mut lambda = params.initial_lambda as f64;
     let mut converged = false;
     let mut iterations = 0;
+    // A rejected step changes only the damping. Reuse the linearization until the pose moves.
+    let mut equations = None;
     for _ in 0..params.max_iterations {
         iterations += 1;
-        let (h, g) = problem.normal_equations(&pose);
+        let (h, g) = equations.get_or_insert_with(|| problem.normal_equations(&pose));
         if g.norm() < params.gradient_tolerance as f64 {
             converged = true;
             break;
         }
-        let delta = damped_step(&h, &g, lambda).ok_or_else(|| {
+        let delta = damped_step(h, g, lambda).ok_or_else(|| {
             PnPError::SvdFailed("damped normal equations are not positive definite".to_string())
         })?;
         if delta.norm() < STEP_TOLERANCE {
@@ -390,6 +389,7 @@ pub fn refine_pose_lm_analytic(
         }
         if new_cost < cost {
             pose = candidate;
+            equations = None;
             cost = new_cost;
             lambda = (lambda / LAMBDA_FACTOR).max(LAMBDA_MIN);
         } else {
@@ -1020,6 +1020,34 @@ mod tests {
             cost_at(&world, &image, &k, &start),
             cost_at(&world, &image, &k, &pose),
         )
+    }
+
+    #[test]
+    fn rejected_step_retries_at_the_same_pose_with_more_damping() -> Result<(), PnPError> {
+        let (world, image, k, start, mut params) = uphill_start();
+        params.cost_tolerance = 0.0;
+        let solve = |params: &LMRefineParams| {
+            refine_pose_lm_analytic(
+                &world,
+                &image,
+                &k,
+                &start.r.as_mat3af32(),
+                &start.t.as_vec3af32(),
+                params,
+                true,
+            )
+        };
+        // The first proposal is uphill. Retrying it must agree with starting
+        // directly at the increased damping, including subsequent accepted steps.
+        params.max_iterations = 5;
+        let retried = solve(&params)?;
+        params.initial_lambda *= LAMBDA_FACTOR as f32;
+        params.max_iterations -= 1;
+        let direct = solve(&params)?;
+        assert_eq!(retried.rotation, direct.rotation);
+        assert_eq!(retried.translation, direct.translation);
+        assert_ne!(retried.translation, start.t.as_vec3af32());
+        Ok(())
     }
 
     #[test]

@@ -1,5 +1,9 @@
-# Real-image fixtures are downloaded on demand via examples/fetch_fixtures.sh
-# to keep the git repo lean. The existing PNGs (pic1-4) are already in git
-# history; new fixtures should NOT be committed — fetch them locally instead.
+# Commit every PNG used by the contour snapshot tests (currently pic1 through pic4)
+# so they run in a clean checkout. Add an exception below for each new fixture.
+# Other example images can be downloaded locally with examples/fetch_fixtures.sh.
 *.png
+!pic1.png
+!pic2.png
+!pic3.png
+!pic4.png
 !.gitignore

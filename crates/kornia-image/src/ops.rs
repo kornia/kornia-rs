@@ -36,7 +36,7 @@ pub fn cast_and_scale<T, U, const C: usize>(
 ) -> Result<(), ImageError>
 where
     T: Copy + num_traits::NumCast,
-    U: Copy + num_traits::NumCast + std::ops::Mul<U, Output = U>,
+    U: Copy + num_traits::NumCast + core::ops::Mul<U, Output = U>,
 {
     if src.size() != dst.size() {
         return Err(ImageError::InvalidImageSize(

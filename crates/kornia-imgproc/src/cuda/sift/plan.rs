@@ -789,41 +789,6 @@ mod tests {
     use crate::cuda::color::test_utils::default_stream;
     use kornia_image::ImageSize;
 
-    fn load_dump(path: &str) -> Option<(usize, usize, Vec<f32>)> {
-        let b = std::fs::read(path).ok()?;
-        let rows = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        let cols = i32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
-        let data = b[8..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .take(rows * cols)
-            .collect();
-        Some((rows, cols, data))
-    }
-
-    /// Reference `(x, y)` bit patterns from the oracle's own `detectAndCompute`.
-    fn ref_positions(dir: &str) -> Vec<(u32, u32)> {
-        let b = std::fs::read(format!("{dir}/keypoints.bin")).expect("keypoints");
-        let n = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        (0..n)
-            .map(|i| {
-                let o = 4 + i * 24;
-                let f = |k: usize| {
-                    f32::from_le_bytes(b[o + k * 4..o + k * 4 + 4].try_into().unwrap()).to_bits()
-                };
-                (f(0), f(1))
-            })
-            .collect()
-    }
-
-    /// Unconditional device smoke test for the assembled pipeline. The bitwise
-    /// end-to-end test below needs an oracle dump, so without this nothing
-    /// exercised the descriptor launches at all — which is how a kernel that
-    /// ignored `range_start` (every layer overwriting row 0) survived.
-    ///
-    /// Both descriptor kernels are covered: `fast` is a parameter, and the
-    /// `KORNIA_SIFT_DESC=exact` kernel shares the row-range contract asserted
-    /// here.
     /// The mirror of `features::sift::pipeline::rejects_the_same_configurations_as_cuda`:
     /// both backends route through `SiftConfig::validate`, so the set of
     /// rejected configurations is residency-independent rather than
@@ -862,10 +827,6 @@ mod tests {
     /// cannot sweep `KORNIA_SIFT_DESC_T`; scheduling still varies between launches, which is what
     /// this catches. `assert_eq!` on the raw bits, not a tolerance: the property is bit-identity,
     /// and anything looser would pass on exactly the drift being ruled out.
-    ///
-    /// Runs without `KORNIA_SIFT_ORACLE`, unlike the bitwise reference tests — those skip silently
-    /// when it is unset, so on a machine without the oracle set this is the only thing standing
-    /// between a scheduling-dependent kernel and a green suite.
     fn pipeline_is_deterministic_across_runs() {
         let stream = default_stream();
         let ctx = stream.context();
@@ -936,6 +897,14 @@ mod tests {
         }
     }
 
+    /// Device smoke test for the assembled pipeline. Before it, nothing
+    /// exercised the descriptor launches without an oracle dump, which is how a
+    /// kernel that ignored `range_start` (every layer overwriting row 0)
+    /// survived.
+    ///
+    /// Both descriptor kernels are covered: `fast` is a parameter, and the
+    /// `KORNIA_SIFT_DESC=exact` kernel shares the row-range contract asserted
+    /// here.
     #[test]
     fn assembled_pipeline_fills_every_descriptor_row() {
         let stream = default_stream();
@@ -988,73 +957,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn end_to_end_matches_reference_keypoints() {
-        let Some(dir) = std::env::var("KORNIA_SIFT_ORACLE")
-            .ok()
-            .and_then(|v| v.split(':').next().map(String::from))
-        else {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        };
-        let (h, w, img) = load_dump(&format!("{dir}/gray_fpt.f32")).expect("gray_fpt");
-        let stream = default_stream();
-        let ctx = &stream.context();
-        let d_src = Image::<f32, 1>::from_size_slice(
-            ImageSize {
-                width: w,
-                height: h,
-            },
-            &img,
-        )
-        .unwrap()
-        .to_cuda(&stream)
-        .unwrap();
-
-        let mut plan = SiftCuda::new(
-            ctx,
-            &stream,
-            w,
-            h,
-            SiftCudaConfig::default(),
-            FirstOctave::Double,
-            usize::MAX,
-        )
-        .unwrap();
-        let feats = plan.detect_and_compute(ctx, &stream, &d_src).unwrap();
-
-        let want: std::collections::HashSet<(u32, u32)> = ref_positions(&dir).into_iter().collect();
-        let got: std::collections::HashSet<(u32, u32)> = feats
-            .keypoints
-            .iter()
-            .map(|k| (k.x.to_bits(), k.y.to_bits()))
-            .collect();
-        let hit = got.intersection(&want).count();
-        eprintln!(
-            "  end-to-end: produced={} unique_pos={} reference_pos={} exact_pos_match={}",
-            feats.len(),
-            got.len(),
-            want.len(),
-            hit
-        );
-        assert_eq!(
-            plan.n_desc,
-            feats.len(),
-            "descriptor block must be one 128-vector per keypoint"
-        );
-        assert!(!feats.is_empty(), "pipeline produced no keypoints");
-        // Coverage, not equality: the default descriptor kernel accumulates its
-        // histogram with shared-memory float atomics, so the last bits of a few
-        // descriptors — and with them the odd `retainBest` tie — are not
-        // reproducible. Positions are; that is what is compared here.
-        let cover = hit as f64 / want.len() as f64;
-        assert!(
-            cover > 0.9,
-            "only {:.1}% of reference positions found",
-            cover * 100.0
-        );
-    }
-
     /// A keypoint budget must cap the count, emit one descriptor row per
     /// survivor, and drop only the weakest keypoints.
     ///
@@ -1063,10 +965,9 @@ mod tests {
     /// the ones the budget cut were thrown away. `n_features > 0` had no test on
     /// either backend when that reorder landed.
     ///
-    /// Deliberately not gated on `KORNIA_SIFT_ORACLE`: this is a contract about
-    /// selection and row alignment, not about descriptor values, so a synthetic
-    /// image is enough and the test runs on every CUDA build. The oracle tests
-    /// cover values, and they all run at `n_features = 0`.
+    /// This is a contract about selection and row alignment, not about
+    /// descriptor values, so a synthetic image is enough.
+    /// `matches_opencv_within_tolerance` covers values, at `n_features = 0`.
     ///
     /// **Every assertion is fault-injected, not assumed.** Replacing the
     /// response cut in `final_order` with an arbitrary subset fails this with
@@ -1197,5 +1098,48 @@ mod tests {
             .clone_dtoh(&all.descriptors.slice(0..all.len() * DESCR_LEN))
             .unwrap();
         assert_eq!(big_desc, all_desc);
+    }
+
+    /// Quality gate against OpenCV: the assembled pipeline reproduces
+    /// `cv2.SIFT`'s keypoints and descriptors on `tests/data/sift_opencv.bin`
+    /// within the tolerances of `features::sift::opencv_fixture`, as the CPU
+    /// pipeline does. A tolerance, not a bit match: the default descriptor
+    /// kernel accumulates with float atomics, so its last bits vary.
+    #[test]
+    fn matches_opencv_within_tolerance() {
+        let want = crate::features::sift::opencv_fixture::load();
+        let stream = default_stream();
+        let ctx = &stream.context();
+        let d_src = Image::<f32, 1>::from_size_slice(
+            ImageSize {
+                width: want.w,
+                height: want.h,
+            },
+            &want.image,
+        )
+        .unwrap()
+        .to_cuda(&stream)
+        .unwrap();
+
+        let mut plan = SiftCuda::new(
+            ctx,
+            &stream,
+            want.w,
+            want.h,
+            SiftCudaConfig::default(),
+            FirstOctave::Double,
+            usize::MAX,
+        )
+        .unwrap();
+        let feats = plan.detect_and_compute(ctx, &stream, &d_src).unwrap();
+        assert_eq!(plan.n_desc, feats.len(), "one descriptor row per keypoint");
+        let desc = stream.clone_dtoh(&feats.descriptors).unwrap();
+        let rows = feats.len() * crate::features::sift::DESCR_LEN;
+        crate::features::sift::opencv_fixture::assert_close(
+            &feats.keypoints,
+            &desc[..rows],
+            &want,
+            "cuda sift",
+        );
     }
 }

@@ -49,6 +49,7 @@ REQUIRED = [
     "kornia-code-review",
     "kornia-curation",
     "kornia-simd",
+    "kornia-cuda-kernel-dev",
     "kornia-bindings",
     "release",
 ]

@@ -1,14 +1,19 @@
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 // Special/internal
 pub(crate) mod backing;
 pub(crate) mod numpy_view;
 // Feature modules (alphabetical)
 mod algebra;
 mod apriltag;
+mod arrow;
 mod augmentations;
 mod ba;
 mod ba_affine;
 mod blur;
 mod brightness;
+mod camera;
 mod canny;
 mod ccl;
 mod color;
@@ -38,10 +43,11 @@ mod pnp;
 mod pointcloud;
 mod pyramid;
 mod pyutils;
-mod ransac;
 mod resize;
+mod sampling;
 mod segmentation;
 mod sift;
+mod tsdf;
 mod twoview;
 mod warp;
 
@@ -575,22 +581,37 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let k3d_mod = PyModule::new(py, "k3d")?;
     k3d_mod.add_function(wrap_pyfunction!(icp::icp_vanilla, &k3d_mod)?)?;
     k3d_mod.add_class::<pnp::PnPSolverMethod>()?;
+    k3d_mod.add_class::<camera::PyPinholeCamera>()?;
+    k3d_mod.add_class::<camera::PyFisheyeCamera>()?;
+    k3d_mod.add_class::<camera::PyCamera>()?;
+    k3d_mod.add_class::<sampling::PySampling>()?;
+    k3d_mod.add_class::<sampling::PyRansacStats>()?;
+    k3d_mod.add(
+        "RansacFailureError",
+        py.get_type::<sampling::RansacFailureError>(),
+    )?;
     k3d_mod.add_class::<PyICPConvergenceCriteria>()?;
     k3d_mod.add_class::<PyICPResult>()?;
     k3d_mod.add_class::<twoview::PyTwoViewPose>()?;
+    k3d_mod.add_class::<twoview::PyFundamental7ptSolver>()?;
     k3d_mod.add_class::<twoview::PyFundamental8ptSolver>()?;
     k3d_mod.add_class::<twoview::PyEssentialNister5ptSolver>()?;
     k3d_mod.add_class::<twoview::PyLmRefiner>()?;
     k3d_mod.add_class::<twoview::PyNoopRefiner>()?;
     k3d_mod.add_class::<twoview::PyTwoViewEstimator>()?;
     k3d_mod.add_function(wrap_pyfunction!(twoview::two_view_estimate_py, &k3d_mod)?)?;
-    k3d_mod.add_function(wrap_pyfunction!(
-        homography::ransac_homography_py,
-        &k3d_mod
-    )?)?;
     k3d_mod.add_function(wrap_pyfunction!(homography::find_homography_py, &k3d_mod)?)?;
     k3d_mod.add_function(wrap_pyfunction!(homography::find_fundamental_py, &k3d_mod)?)?;
+    k3d_mod.add_function(wrap_pyfunction!(homography::find_essential_py, &k3d_mod)?)?;
+    k3d_mod.add_function(wrap_pyfunction!(
+        homography::find_essential_normalized_py,
+        &k3d_mod
+    )?)?;
     k3d_mod.add_function(wrap_pyfunction!(pnp::solve_pnp_ransac_py, &k3d_mod)?)?;
+    k3d_mod.add_function(wrap_pyfunction!(
+        pnp::solve_pnp_ransac_normalized_py,
+        &k3d_mod
+    )?)?;
     k3d_mod.add_class::<ba_affine::PyAffineBaResult>()?;
     k3d_mod.add_function(wrap_pyfunction!(ba::bundle_adjust_py, &k3d_mod)?)?;
     k3d_mod.add_function(wrap_pyfunction!(
@@ -598,6 +619,9 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
         &k3d_mod
     )?)?;
     k3d_mod.add_function(wrap_pyfunction!(pgo::pose_graph_optimize_py, &k3d_mod)?)?;
+    k3d_mod.add_class::<tsdf::PyTsdfVolume>()?;
+    k3d_mod.add_class::<tsdf::PyTsdfSensor>()?;
+    k3d_mod.add_class::<tsdf::PySubmapTsdf>()?;
     m.add_submodule(&k3d_mod)?;
 
     // Apriltag submodule
@@ -618,12 +642,6 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     apriltag_mod.add_submodule(&apriltag_family_mod)?;
 
     m.add_submodule(&apriltag_mod)?;
-
-    // RANSAC submodule — generic robust estimation + the F/E/H/EPnP
-    // estimators wired into a single `kornia_rs.ransac.*` namespace. The
-    // Python signatures mirror OpenCV's calling convention so that
-    // benchmark scripts can swap one import for the other.
-    let ransac_mod = ransac::register(py, m)?;
 
     // CPU submodule — runtime SIMD feature probe. Lets installed wheels
     // self-report which SIMD paths the host actually exposes, complementing
@@ -666,7 +684,6 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("kornia_rs.io", &io_mod),
         ("kornia_rs.imgproc", &imgproc_mod),
         ("kornia_rs.k3d", &k3d_mod),
-        ("kornia_rs.ransac", &ransac_mod),
         ("kornia_rs.apriltag", &apriltag_mod),
         ("kornia_rs.augmentations", &aug_mod),
         ("kornia_rs.pipeline", &pipeline_mod),

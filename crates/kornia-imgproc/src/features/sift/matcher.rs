@@ -257,7 +257,7 @@ mod tests {
             (order[0], values[order[0]], values[order[1]])
         };
         for threads in [1, 4] {
-            let pool = rayon::ThreadPoolBuilder::new()
+            let pool = crate::parallel::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .unwrap();

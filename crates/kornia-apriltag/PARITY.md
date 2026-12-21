@@ -18,8 +18,8 @@ Key C files: `apriltag.c`, `apriltag_quad_thresh.c`, `common/image_u8.c`, `commo
 | `do_unionfind_first_line` / `do_unionfind_line2` | `segmentation.rs:21` `find_connected_components` | MATCH | Same 4+diag connectivity; harmless extra top-neighbor connect in Rust (idempotent) |
 | Gradient cluster, size≥25 filter | `segmentation.rs:153` `find_gradient_clusters` | MATCH | Same 25-pixel threshold |
 | `fit_quads` / `do_quad_task` | `quad.rs:121` `fit_quads` | MATCH | Same bounding-box, area, angle checks |
-| `homography_compute2` (apriltag.c:439) | `utils.rs:92` `homography_compute` | **DIVERGENCE D5** | Same DLT + partial-pivot Gauss elim algorithm; C uses `double`, Rust uses `f32` |
-| `quad_update_homographies` (apriltag.c:506) | `quad.rs:92` `update_homographies` | MATCH | Identical corner-to-tag mapping `(-1,-1),(1,-1),(1,1),(-1,1)` |
+| `homography_compute2` (apriltag.c:439) | `kornia_3d::pose::homography_4pt2d` | **DIVERGENCE D5** | C uses Gaussian elimination. Rust uses a Hartley-normalized closed form and stores the result in `f32`. |
+| `quad_update_homographies` (apriltag.c:506) | `quad.rs` `Quad::update_homographies` | MATCH | Both pair `(-1,-1),(1,-1),(1,1),(-1,1)` with the image corners in the same order. |
 | `refine_edges` (apriltag.c:761) | `decoder.rs:424` `refine_edges` | **DIVERGENCE D4** | Search range differs: C uses `quad_decimate+1=3`, Rust hardcodes `RANGE=2.0` |
 | `graymodel_add` / `graymodel_solve` | `decoder.rs:36` `GrayModel::add/solve` | MATCH (intentional) | Upper-triangle skip and Cholesky solver match legacy C behavior (documented in comments) |
 | `sharpen` (apriltag.c:553) | `decoder.rs:817` `sharpen` | MATCH | Identical Laplacian kernel `[0,-1,0,-1,4,-1,0,-1,0]`; same formula |
@@ -132,27 +132,18 @@ passed in from the decoder config.
 
 ---
 
-### D5. `homography_compute` — float precision (LOW)
+### D5. Four-point homography solver (LOW)
 
 **C behavior** (`apriltag.c:homography_compute2`): Uses `double` (f64) for the 8×9 DLT matrix
 and Gaussian elimination. Epsilon = `1e-10`.
 
-**Rust behavior** (`utils.rs:homography_compute`): Uses `f32` for the same algorithm.
-Epsilon = `1e-10f32` (about 2 orders of magnitude looser in absolute terms due to f32 range).
+**Rust behavior** (`kornia_3d::pose::homography_4pt2d`): Hartley-normalizes the source and
+destination points, fits the projective transform in `f64`, and scales it so `H[2][2] = 1`.
+`Quad::update_homographies` stores the resulting matrix in `f32` for bit-cell projection.
 
-**Algorithm**: Both use the **identical algorithm** — direct DLT construction with partial-pivot
-Gaussian elimination and back-substitution. Corner-to-tag mapping is also identical.
-No centroid normalization in either version.
-
-**Numeric consequence**: For typical tag sizes (corners in range [0, 640]), the f32 representation
-loses ~4 decimal digits of precision relative to f64. This propagates into the homography
-coefficients used in `quad_decode` (bit-cell projection). For large images or tags far from
-origin, this may cause borderline bit reads to flip. In practice, with the test suite synthetic
-images the difference is within ±1 ULP of f32.
-
-**Fix needed**: Low priority. Can be addressed by promoting the DLT solve to f64 and casting
-back at the end. Should be done if the numeric parity test (Task A2) shows bit-decode
-disagreements attributable to homography precision.
+**Numeric consequence**: The algorithms and output precision can yield different rounding.
+The Rust solver also rejects degenerate configurations such as three collinear corners
+before bit-cell projection.
 
 ---
 
@@ -194,7 +185,6 @@ confirmed to match:
   neighbor when the C pruning condition would skip it — functionally equivalent)
 - **Gradient cluster minimum size**: 25 pixels in both
 - **Gradient cluster key ordering**: `(min(a,b), max(a,b))` in both
-- **DLT matrix layout**: identical 8×9 construction; identical solution extraction
 - **Corner-to-tag-space mapping**: `(-1,-1),(1,-1),(1,1),(-1,1)` in both
 - **decode_sharpening**: default 0.25 in both
 - **refine_edges**: enabled by default in both; same bilinear interpolation; same weight function
@@ -217,5 +207,5 @@ Ordered by impact on numeric parity:
 | 1 | **D1** Decimation pixel selection | HIGH — 1-pixel offset shifts all corner estimates |
 | 2 | **D2** Decimation output dimensions | LOW — only affects odd-dimension images |
 | 3 | **D4** refine_edges range | MEDIUM — sub-pixel corner shift; 17 vs 25 search steps |
-| 4 | **D5** homography f32 vs f64 | LOW — within f32 ULP for synthetic test images |
+| 4 | **D5** Homography solver and output precision | LOW — rounding and rejection of degenerate quads |
 | — | **O1** quad_sigma omission | No fix needed; pin to 0 in C parity binary |

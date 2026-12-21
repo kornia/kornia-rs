@@ -1,5 +1,5 @@
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
-use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 
 use crate::parallel::{par_row_chunks, par_row_chunks_mut};
 

@@ -6,7 +6,7 @@
 //! cargo run -p kornia-oxide-kernels --example build_ptx [-- OUT]
 //! ```
 //!
-//! Needs the nightly pinned in `device/rust-toolchain.toml` and the codegen
+//! Needs the toolchain pinned in `device/rust-toolchain.toml` and the codegen
 //! backend at the rev pinned in `device/Cargo.toml.in` (`CUDA_OXIDE_BACKEND`,
 //! default `~/.cargo/cuda-oxide/librustc_codegen_cuda.so`); no CUDA toolkit.
 
@@ -102,7 +102,7 @@ fn run() -> Result<PathBuf, String> {
             backend.display()
         ));
     }
-    // A backend from another rev or nightly may mis-compile the pinned
+    // A backend from another rev or toolchain may mis-compile the pinned
     // cuda-device; install-toolchain.sh stamps it "<rev> <toolchain>".
     let pin = toml_string(&device.join(MANIFEST_IN), "rev")?;
     let stamp_path = backend.with_file_name(".backend");
@@ -173,6 +173,8 @@ fn run() -> Result<PathBuf, String> {
         let status = cmd
             .env("CARGO_TARGET_DIR", target.join("device-target"))
             .env("RUSTFLAGS", &rustflags)
+            // `-Z codegen-backend` on the pinned stable toolchain needs it.
+            .env("RUSTC_BOOTSTRAP", "1")
             .env("CUDA_OXIDE_TARGET", ARCH)
             // cuda-oxide contracts fmul+fadd by default (nvcc --fmad=true);
             // CPU byte parity needs it off.

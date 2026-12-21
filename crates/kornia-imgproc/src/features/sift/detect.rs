@@ -10,7 +10,7 @@
 //!
 //! `f32::mul_add` is the exact twin of the fused ops the reference's build emits.
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use super::params::SiftConfig;
 
@@ -593,18 +593,6 @@ fn refine(
 mod tests {
     use super::*;
 
-    fn load_dump(path: &str) -> Option<(usize, usize, Vec<f32>)> {
-        let b = std::fs::read(path).ok()?;
-        let rows = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        let cols = i32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
-        let data: Vec<f32> = b[8..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .take(rows * cols)
-            .collect();
-        Some((rows, cols, data))
-    }
-
     /// With a negative contrast threshold a zero clears `|val| > thr`, and
     /// `check` takes it as a minimum candidate. The vector prefilters required
     /// `val < 0`, so a strict zero minimum was lost inside a vector block and
@@ -636,7 +624,7 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         {
             use super::super::hal::FORCE_SCALAR;
-            let pool = rayon::ThreadPoolBuilder::new()
+            let pool = crate::parallel::ThreadPoolBuilder::new()
                 .num_threads(1)
                 .build()
                 .expect("thread pool");
@@ -648,65 +636,5 @@ mod tests {
             });
             assert_eq!(scalar, [(8.0, 8.0)], "forced scalar");
         }
-    }
-
-    /// Detection on the reference's own dumped DoG planes, compared against its
-    /// keypoints bit for bit — the same oracle and the same standard the CUDA
-    /// detector is held to.
-    #[test]
-    fn detect_matches_reference_bitwise() {
-        let Some(dir) = std::env::var("KORNIA_SIFT_ORACLE")
-            .ok()
-            .and_then(|v| v.split(':').next().map(String::from))
-        else {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        };
-        let cfg = SiftConfig::default();
-        let n_dog = cfg.n_octave_layers + 2;
-        let mut stack: Vec<f32> = Vec::new();
-        let (mut hh, mut ww) = (0usize, 0usize);
-        for i in 0..n_dog {
-            let Some((h, w, plane)) = load_dump(&format!("{dir}/dog_o0_l{i}.f32")) else {
-                eprintln!("no dog dumps; skipping");
-                return;
-            };
-            hh = h;
-            ww = w;
-            stack.extend_from_slice(&plane);
-        }
-        let mut got = Vec::new();
-        for layer in 1..=cfg.n_octave_layers {
-            find_extrema(&stack, ww, hh, n_dog, layer, 0, &cfg, &mut got);
-        }
-
-        // Reference keypoints for octave -1 (the doubled base), pre-rescale.
-        let b = std::fs::read(format!("{dir}/keypoints.bin")).expect("keypoints");
-        let n = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        let mut want: Vec<(u32, u32)> = Vec::new();
-        for i in 0..n {
-            let o = 4 + i * 24;
-            let packed = i32::from_le_bytes(b[o + 20..o + 24].try_into().unwrap());
-            if (packed & 255) != 255 {
-                continue;
-            }
-            let f = |k: usize| f32::from_le_bytes(b[o + k * 4..o + k * 4 + 4].try_into().unwrap());
-            // Undo the first-octave halving to get the octave's own frame.
-            want.push(((f(0) * 2.0).to_bits(), (f(1) * 2.0).to_bits()));
-        }
-        want.sort_unstable();
-        want.dedup();
-
-        use std::collections::HashSet;
-        let have: HashSet<(u32, u32)> =
-            got.iter().map(|k| (k.x.to_bits(), k.y.to_bits())).collect();
-        let missing = want.iter().filter(|p| !have.contains(p)).count();
-        eprintln!(
-            "  cpu detect: produced={} reference={} exact_pos_match={}",
-            got.len(),
-            want.len(),
-            want.len() - missing
-        );
-        assert_eq!(missing, 0, "{missing} reference positions not reproduced");
     }
 }

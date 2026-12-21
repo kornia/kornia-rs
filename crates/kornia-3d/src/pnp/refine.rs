@@ -16,6 +16,7 @@ use kornia_imgproc::calibration::{
 };
 use std::sync::Arc;
 
+use super::ops::vec3_is_finite;
 use super::{PnPError, PnPResult};
 
 const DEFAULT_MIN_Z_DEPTH: f32 = 1e-10;
@@ -382,13 +383,12 @@ impl WorkFrame {
         rotation: Mat3AF32,
         translation: Vec3AF32,
     ) -> Result<Self, PnPError> {
-        let finite = |p: &Vec3AF32| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
-        if let Some(i) = points_world.iter().position(|p| !finite(p)) {
+        if let Some(i) = points_world.iter().position(|&p| !vec3_is_finite(p)) {
             return Err(PnPError::InvalidInput(format!(
                 "world point {i} is not finite"
             )));
         }
-        if !(rotation.is_finite() && finite(&translation)) {
+        if !(rotation.is_finite() && vec3_is_finite(translation)) {
             return Err(PnPError::InvalidInput(
                 "the initial pose is not finite".to_string(),
             ));

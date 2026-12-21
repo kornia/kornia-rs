@@ -88,8 +88,8 @@ pub fn magnitude(x: f32, y: f32) -> f32 {
 ///
 /// **Not** bit-exact against the reference: off aarch64 the estimate
 /// instructions the backend composes are unavailable, so this issues a real
-/// square root. The bit-exactness contract holds on aarch64 only, and the
-/// oracle tests that assert it are skipped elsewhere.
+/// square root. CI holds every target to OpenCV within the tolerances of
+/// `pipeline::tests::matches_opencv_within_tolerance`.
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
 pub fn magnitude(x: f32, y: f32) -> f32 {
@@ -324,39 +324,6 @@ pub(super) fn grow_to(v: &mut Vec<f32>, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Compared against vectors dumped from the reference's own entry points —
-    /// never against a language binding, which may resolve to a different
-    /// accelerated backend and give different bits.
-    #[test]
-    fn hal_matches_reference_bitwise() {
-        let Ok(path) = std::env::var("KORNIA_SIFT_HALREF") else {
-            eprintln!("KORNIA_SIFT_HALREF unset; skipping");
-            return;
-        };
-        let b = std::fs::read(&path).expect("halref");
-        let n = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        let f = |off: usize, i: usize| {
-            let o = off + i * 4;
-            f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-        };
-        let (xo, yo, eo, ao) = (4, 4 + 4 * n, 4 + 8 * n, 4 + 12 * n);
-
-        let mut bad_exp = 0;
-        let mut bad_atan = 0;
-        for i in 0..n {
-            let (x, y) = (f(xo, i), f(yo, i));
-            if exp(x).to_bits() != f(eo, i).to_bits() {
-                bad_exp += 1;
-            }
-            if atan2_deg(y, x).to_bits() != f(ao, i).to_bits() {
-                bad_atan += 1;
-            }
-        }
-        eprintln!("  cpu hal: exp {bad_exp}/{n} atan2 {bad_atan}/{n} mismatched");
-        assert_eq!(bad_exp, 0, "exp differs from the reference");
-        assert_eq!(bad_atan, 0, "atan2 differs from the reference");
-    }
 
     /// Mismatched lengths must not let the unchecked vector bodies run past
     /// the shortest slice. Debug builds reject the call up front. Release

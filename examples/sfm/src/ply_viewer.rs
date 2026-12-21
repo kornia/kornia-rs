@@ -5,10 +5,9 @@
 
 use std::error::Error;
 
+use kornia_3d::pointcloud::PointCloud;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::QuatF64;
-
-use crate::ply_writer::Vertex;
 
 /// rerun transform relation used to place a camera in the world.
 ///
@@ -44,7 +43,7 @@ fn rerun_from_pose(pose: &Pose3d) -> ([f32; 3], [f32; 4]) {
 ///
 /// # Arguments
 ///
-/// * `vertices` - Point-cloud vertices (positions, colours, normals).
+/// * `cloud` - Point cloud (positions and colours).
 /// * `views` - Per-frame poses from the reconstruction (`None` = unregistered).
 /// * `fx` / `fy` / `cx` / `cy` - Camera intrinsics (pixels).
 /// * `width` / `height` - Frame size in pixels (for the pinhole frustum).
@@ -58,7 +57,7 @@ fn rerun_from_pose(pose: &Pose3d) -> ([f32; 3], [f32; 4]) {
 /// Returns an error if rerun cannot spawn a viewer.
 #[allow(clippy::too_many_arguments)] // mirrors the reconstruction's inputs
 pub fn view_world(
-    vertices: &[Vertex],
+    cloud: &PointCloud,
     views: &[Option<Pose3d>],
     fx: f64,
     fy: f64,
@@ -67,7 +66,7 @@ pub fn view_world(
     width: usize,
     height: usize,
 ) -> Result<(), Box<dyn Error>> {
-    eprintln!("[view] {} points", vertices.len());
+    eprintln!("[view] {} points", cloud.len());
 
     // Up-to-scale maps can be tiny: the orbit radius may be ~0.2 units while
     // the pinhole frustums are ~1 unit long, which makes every camera cluster
@@ -80,12 +79,10 @@ pub fn view_world(
         .map(|p| p.translation.length())
         .collect();
     let max_radius = radii.iter().cloned().fold(0.0, f64::max);
-    let max_extent = vertices
+    let max_extent = cloud
+        .points()
         .iter()
-        .map(|v| {
-            let p = v.position;
-            (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt()
-        })
+        .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
         .fold(0.0, f64::max);
     let scale = if max_radius > 1e-9 {
         TARGET_ORBIT_RADIUS / max_radius
@@ -98,10 +95,10 @@ pub fn view_world(
     let rec = rerun::RecordingStreamBuilder::new("SfM Point Cloud Viewer").spawn()?;
     rec.log("/", &rerun::ViewCoordinates::RIGHT_HAND_Y_DOWN())?;
 
-    let points: Vec<rerun::Position3D> = vertices
+    let points: Vec<rerun::Position3D> = cloud
+        .points()
         .iter()
-        .map(|v| {
-            let p = v.position;
+        .map(|p| {
             rerun::Position3D::new(
                 (p[0] * scale) as f32,
                 (p[1] * scale) as f32,
@@ -110,10 +107,15 @@ pub fn view_world(
         })
         .collect();
 
-    let colors: Vec<rerun::Color> = vertices
-        .iter()
-        .map(|v| rerun::Color::from_rgb(v.color[0], v.color[1], v.color[2]))
-        .collect();
+    let colors: Vec<rerun::Color> = cloud
+        .colors()
+        .map(|colors| {
+            colors
+                .iter()
+                .map(|c| rerun::Color::from_rgb(c[0], c[1], c[2]))
+                .collect()
+        })
+        .unwrap_or_default();
 
     rec.log(
         "world/points",
@@ -162,7 +164,7 @@ pub fn view_world(
     eprintln!(
         "[view] logged {} cameras and {} points.",
         n_cameras,
-        vertices.len()
+        cloud.len()
     );
 
     // The viewer is spawned detached; returning drops the `RecordingStream`,

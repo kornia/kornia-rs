@@ -219,8 +219,8 @@ mod tests {
         let _ = read_frames(Path::new("x.mp4"), 0);
     }
 
+    use gstreamer::prelude::*;
     use kornia_image::ImageSize;
-    use kornia_io::gstreamer::video::{VideoCodec, VideoWriter};
 
     const TEST_SIZE: ImageSize = ImageSize {
         width: 64,
@@ -250,25 +250,64 @@ mod tests {
         }
     }
 
-    /// Encodes one solid-colour frame per `colours` entry into an H.264 MP4.
+    /// Writes one solid-colour frame per `colours` entry as raw RGB in QuickTime.
     ///
-    /// Requires `x264enc` (gst-plugins-ugly), which the pixi CI environment does
-    /// not install; the two tests that call it are `#[ignore]`d with that reason.
-    fn write_solid_mp4(
+    /// Raw video needs only gst-plugins-good and decodes back to the exact bytes
+    /// written. An H.264 MP4 could not be read back: the pixi environment has no
+    /// H.264 decoder on Linux.
+    fn write_solid_mov(
         path: &Path,
         colours: &[(u8, u8, u8)],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut writer =
-            VideoWriter::new(path, VideoCodec::H264, ImageFormat::Rgb8, 30, TEST_SIZE)?;
-        writer.start()?;
-        for &(r, g, b) in colours {
-            let bytes: Vec<u8> = std::iter::repeat_n([r, g, b], TEST_SIZE.width * TEST_SIZE.height)
-                .flatten()
-                .collect();
-            let frame = Image::<u8, 3>::from_size_slice(TEST_SIZE, &bytes)?;
-            writer.write(&frame)?;
+        gstreamer::init()?;
+        let (w, h) = (TEST_SIZE.width, TEST_SIZE.height);
+        // The capsfilter makes qtmux link a video pad (kornia-io's tests use the same pipeline).
+        let pipeline = gstreamer::parse::launch(
+            "appsrc name=src ! video/x-raw,format=RGB ! qtmux ! filesink name=sink",
+        )?
+        .downcast::<gstreamer::Pipeline>()
+        .map_err(|_| "not a pipeline")?;
+        let sink = pipeline.by_name("sink").ok_or("missing sink")?;
+        sink.set_property("location", path.to_str().ok_or("non-UTF-8 path")?);
+        let src = pipeline
+            .by_name("src")
+            .ok_or("missing src")?
+            .downcast::<gstreamer_app::AppSrc>()
+            .map_err(|_| "src is not an appsrc")?;
+        src.set_format(gstreamer::Format::Time);
+        src.set_caps(Some(
+            &gstreamer::Caps::builder("video/x-raw")
+                .field("format", "RGB")
+                .field("width", w as i32)
+                .field("height", h as i32)
+                .field("framerate", gstreamer::Fraction::new(30, 1))
+                .build(),
+        ));
+
+        pipeline.set_state(gstreamer::State::Playing)?;
+        let frame_duration = gstreamer::ClockTime::SECOND / 30;
+        for (i, &(r, g, b)) in colours.iter().enumerate() {
+            let bytes: Vec<u8> = std::iter::repeat_n([r, g, b], w * h).flatten().collect();
+            let mut buffer = gstreamer::Buffer::from_mut_slice(bytes);
+            let buffer_ref = buffer.get_mut().ok_or("buffer not writable")?;
+            buffer_ref.set_pts(frame_duration * i as u64);
+            buffer_ref.set_duration(frame_duration);
+            src.push_buffer(buffer)?;
         }
-        writer.close()?;
+        src.end_of_stream()?;
+
+        // qtmux writes its index at end-of-stream, so wait for it to reach the sink.
+        let bus = pipeline.bus().ok_or("pipeline without a bus")?;
+        let msg = bus
+            .timed_pop_filtered(
+                gstreamer::ClockTime::from_seconds(10),
+                &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
+            )
+            .ok_or("no end-of-stream within 10 s")?;
+        pipeline.set_state(gstreamer::State::Null)?;
+        if let gstreamer::MessageView::Error(err) = msg.view() {
+            return Err(err.error().into());
+        }
         Ok(())
     }
 
@@ -291,16 +330,15 @@ mod tests {
 
     /// End-of-stream must deliver every decoded frame, with no truncation.
     #[test]
-    #[ignore = "needs x264enc (gst-plugins-ugly); the pixi CI env does not install it"]
     fn read_frames_reads_every_frame_and_stops_at_eos() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("frames.mp4");
-        // Solid colours with r < g < b keep channel order observable even after
-        // the lossy H.264 round-trip; rising r per frame keeps order observable.
+        let path = dir.path().join("frames.mov");
+        // Distinct r, g and b keep channel order observable; rising r per frame
+        // keeps frame order observable.
         let colours: Vec<(u8, u8, u8)> = (0..7)
             .map(|i| (i * 20 + 10, i * 20 + 26, i * 20 + 42))
             .collect();
-        write_solid_mp4(&path, &colours).expect("x264enc (gst-plugins-ugly) must be installed");
+        write_solid_mov(&path, &colours).unwrap();
 
         let (rgb, gray) = finishes_within(Duration::from_secs(30), move || {
             read_frames(&path, 1).map_err(|e| e.to_string())
@@ -316,16 +354,13 @@ mod tests {
                 (TEST_SIZE.width, TEST_SIZE.height)
             );
             for px in frame.as_slice().chunks_exact(3) {
-                // Uniform source must decode uniformly (no stride shearing).
-                let (r, g, b) = (px[0], px[1], px[2]);
-                // H.264 is lossy: allow a few levels of quantization error.
-                // The `r < g < b` check below is what catches colour rotation.
-                assert!(
-                    r.abs_diff(er) <= 8 && g.abs_diff(eg) <= 8 && b.abs_diff(eb) <= 8,
-                    "expected solid ({er}, {eg}, {eb}), got ({r}, {g}, {b})"
+                // Raw video round-trips exactly: a uniform frame with the written
+                // channel order (no stride shearing, no colour rotation).
+                assert_eq!(
+                    (px[0], px[1], px[2]),
+                    (er, eg, eb),
+                    "frame {i} decoded to a different colour"
                 );
-                // Channel order survives the encode/decode (no colour rotation).
-                assert!(r < g && g < b, "channel order changed: ({r}, {g}, {b})");
             }
             // Every gray pixel must equal the OpenCV Q14 oracle applied to the
             // reconstructed RGB pixel (kornia-imgproc's fixed-point weights).
@@ -347,14 +382,13 @@ mod tests {
 
     /// `frame_step` keeps exactly the indexed frames, in order.
     #[test]
-    #[ignore = "needs x264enc (gst-plugins-ugly); the pixi CI env does not install it"]
     fn read_frames_subsamples_with_frame_step() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("subsample.mp4");
+        let path = dir.path().join("subsample.mov");
         let colours: Vec<(u8, u8, u8)> = (0..6)
             .map(|i| (i * 20 + 10, i * 20 + 26, i * 20 + 42))
             .collect();
-        write_solid_mp4(&path, &colours).expect("x264enc (gst-plugins-ugly) must be installed");
+        write_solid_mov(&path, &colours).unwrap();
 
         let (rgb, gray) = finishes_within(Duration::from_secs(30), move || {
             read_frames(&path, 3).map_err(|e| e.to_string())
@@ -362,18 +396,8 @@ mod tests {
         .unwrap();
         assert_eq!(rgb.len(), 2, "indices 0 and 3 are kept");
         assert_eq!(gray.len(), 2);
-        for (frame, expected) in rgb.iter().zip([&colours[0], &colours[3]]) {
-            let (er, _eg, _eb) = *expected;
-            let mean_r = frame
-                .as_slice()
-                .chunks_exact(3)
-                .map(|px| px[0] as u32)
-                .sum::<u32>()
-                / (TEST_SIZE.width * TEST_SIZE.height) as u32;
-            assert!(
-                mean_r.abs_diff(er as u32) <= 4,
-                "frame mean r {mean_r} != expected {er}"
-            );
+        for (frame, &(er, eg, eb)) in rgb.iter().zip([&colours[0], &colours[3]]) {
+            assert_eq!(&frame.as_slice()[..3], &[er, eg, eb], "kept frame's colour");
         }
     }
 }

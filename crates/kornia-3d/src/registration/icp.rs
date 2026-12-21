@@ -2206,6 +2206,7 @@ mod tests {
             vertices: Image::new(size, vs)?,
             normals: Image::new(size, ns)?,
             depth_sigmas: Some(Image::new(size, ss)?),
+            ray_tiles: Vec::new(),
         })
     }
 
