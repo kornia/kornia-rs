@@ -158,7 +158,7 @@ impl Paligemma {
             "model.safetensors.index.json",
         )?;
 
-        let tokenizer = Tokenizer::from_file(tokenizer_filename)?;
+        let tokenizer = tokenizers::from_file(tokenizer_filename)?;
 
         let config = Config::paligemma_3b_224();
         // SAFETY: the safetensors files live in the local HF hub cache and are memory-mapped
