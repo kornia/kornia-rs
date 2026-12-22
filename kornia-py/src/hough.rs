@@ -23,7 +23,7 @@ type HoughArrays = (Py<PyArray2<f32>>, Py<PyArray1<u32>>);
 ///         any non-zero pixel is an edge pixel.
 ///     rho_step: Distance step of the grid, in pixels.
 ///     theta_step: Angle step of the grid, in radians.
-///     threshold: A line needs more than this many votes.
+///     threshold: A line needs more than this many votes (a non-negative int).
 ///     min_theta: Smallest angle of the grid, in radians.
 ///     max_theta: Largest angle of the grid, in radians.
 ///
@@ -45,6 +45,12 @@ pub fn hough_lines(
     if dtype != "uint8" {
         return Err(PyTypeError::new_err(format!(
             "hough_lines expects a uint8 edge map, got {dtype}"
+        )));
+    }
+    let ndim: usize = view.getattr("ndim")?.extract()?;
+    if ndim != 3 {
+        return Err(PyValueError::new_err(format!(
+            "hough_lines expects an (H, W, 1) edge map, got {ndim} dimensions"
         )));
     }
     let arr: Py<numpy::PyArray3<u8>> = view.extract()?;

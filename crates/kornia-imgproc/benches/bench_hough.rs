@@ -55,7 +55,9 @@ fn bench_hough(c: &mut Criterion) {
         let theta = std::f32::consts::PI / 180.0;
         let mut lines = Vec::new();
         let id = format!("{w}x{h}");
-        for threads in [1, all] {
+        // One pass when rayon has a single thread (e.g. `RAYON_NUM_THREADS=1`).
+        let counts = if all > 1 { vec![1, all] } else { vec![1] };
+        for threads in counts {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()

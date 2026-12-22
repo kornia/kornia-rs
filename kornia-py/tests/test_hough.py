@@ -74,6 +74,11 @@ def test_hough_lines_rejects_non_uint8():
         K.imgproc.hough_lines(np.zeros((8, 8, 1), np.float32), 1.0, DEG, 0)
 
 
+def test_hough_lines_rejects_2d_map():
+    with pytest.raises(ValueError, match=r"\(H, W, 1\)"):
+        K.imgproc.hough_lines(np.zeros((8, 8), np.uint8), 1.0, DEG, 0)
+
+
 def test_hough_lines_matches_reference():
     cv2 = pytest.importorskip("cv2")
     if int(cv2.__version__.split(".")[0]) < 5:
