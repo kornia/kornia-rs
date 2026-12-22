@@ -95,7 +95,9 @@ Both formats:
   verdict is request changes. Severity is per finding, as the section
   that raises it says; never lower one because other blockers already decide
   the verdict. One problem per finding: never merge findings of different
-  severities into one.
+  severities into one. A finding that rests on your own unsourced claim about
+  a reference library (rule below) is at most minor and is a question to the
+  author, even when the claim seems to contradict the code or its docs.
 - Always blocking: no linked issue or an unreadable one, an out-of-scope
   hunk, a needed split, a missing Self-review. A finding whose fix is "split it out", "drop the
   hunk" or "move it to its own PR" is one of these, so it is blocking.
@@ -110,7 +112,7 @@ Both formats:
 - Your own claim about how a reference library (OpenCV, a crate) behaves
   cites the version and a pinned source line, or quotes a run. A self-review
   runs the library or reads its source where it can. A claim with neither is
-  a question to the author: `[inferred]`, minor or below, and no requested
+  unsourced: tag it `[inferred]`, cap its severity as above, and request no
   change.
 - Never write "should be faster" or "tests pass" without output. "Tests
   pass" is no evidence for a path no test exercises: check one exists, and

@@ -51,7 +51,7 @@ Verdict: approve
 §4b — no finding — the paragraph matches `apply`, which moves to u64 sums once the area exceeds u32::MAX / 256 (window 4097). — [inferred]
 Reuse searches:
   $ rg -n 'sum in `u64`' crates/
-  crates/kornia-imgproc/src/threshold.rs:32:/// Windows above 4095 × 4095 sum in `u64`, so the mean stays exact for every
+  crates/kornia-imgproc/src/threshold.rs:28:/// Windows above 4095 × 4095 sum in `u64`, so the mean stays exact for every
   No other rustdoc states the large-window sum type.
 Skill gaps: none
 ```
@@ -74,12 +74,12 @@ The rustdoc of `AdaptiveThresholdMean` does not say whether large windows stay e
 
 ```diff
 diff --git a/crates/kornia-imgproc/src/threshold.rs b/crates/kornia-imgproc/src/threshold.rs
-index 506a0863..af89393d 100644
+index 29344164..c97603b3 100644
 --- a/crates/kornia-imgproc/src/threshold.rs
 +++ b/crates/kornia-imgproc/src/threshold.rs
-@@ -29,6 +29,10 @@ const MAX_LEVEL: i32 = 256;
- /// with sum 22423747 has the exact mean 247.4999945: OpenCV uses 248, and this
- /// function uses 247.
+@@ -25,6 +25,10 @@ const MAX_LEVEL: i32 = 256;
+ /// The mean is the exact window sum divided by the window area, rounded half
+ /// up.
  ///
 +/// Windows above 4095 × 4095 sum in `u64`, so the mean stays exact for every
 +/// window that [`AdaptiveThresholdMean::new`] accepts. There is no smaller
@@ -90,4 +90,4 @@ index 506a0863..af89393d 100644
  /// retain capacity between calls; use one instance per concurrent operation.
 ```
 
-<!-- skill_evals.py sync: 897a1dd40a57cd24 -->
+<!-- skill_evals.py sync: b1aafdccfe74d942 -->

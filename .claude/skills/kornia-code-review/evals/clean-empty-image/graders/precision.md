@@ -43,7 +43,7 @@ User-visible fix: `changelog.d/1166.fixed.md`.
 $ cargo test -p kornia-imgproc --lib empty_image   # main + the two new tests
 test distance_transform::tests::distance_transform_empty_image ... FAILED
 test histogram::tests::test_compute_histogram_empty_image ... FAILED
-thread 'distance_transform::tests::distance_transform_empty_image' panicked at crates/kornia-imgproc/src/distance_transform.rs:75:14:
+thread 'distance_transform::tests::distance_transform_empty_image' panicked at crates/kornia-imgproc/src/distance_transform.rs:95:14:
 chunk_size must not be zero
 thread 'histogram::tests::test_compute_histogram_empty_image' panicked at crates/kornia-imgproc/src/histogram.rs:74:10:
 chunk_size must not be zero
@@ -54,7 +54,7 @@ test histogram::tests::test_compute_histogram_empty_image ... ok
 test distance_transform::tests::distance_transform_empty_image ... ok
 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 395 filtered out; finished in 0.00s
 ```
-- Non-empty images: `par_row_chunks(d, w, n)` is `d.par_chunks(w * n)` and `par_rows_exact_mut(d, w)` is `d.par_chunks_exact_mut(w)` once `w > 0` (`parallel.rs:26,36,46`). The immutable source uses `par_row_chunks(src_slice, width, 1)` because the exact-row helper takes a mutable slice. The source and grid both contain exactly `width * height` elements, so the two iterators yield the same rows. No perf change is claimed and no bench was run.
+- Non-empty images: `par_row_chunks(d, w, n)` is `d.par_chunks(w * n)` and `par_rows_exact_mut(d, w)` is `d.par_chunks_exact_mut(w)` once `w > 0` (`parallel.rs:336,346,353`). The immutable source uses `par_row_chunks(src_slice, width, 1)` because the exact-row helper takes a mutable slice. The source and grid both contain exactly `width * height` elements, so the two iterators yield the same rows. No perf change is claimed and no bench was run.
 
 ## Self-review
 ```text
@@ -68,9 +68,9 @@ Verdict: approve
 Reuse searches:
 - zero-size-safe row split (split a buffer into rows without panicking on empty images)
   $ rg -n "fn par_row|fn par_rows" crates/
-  crates/kornia-imgproc/src/parallel.rs:21:pub(crate) fn par_row_chunks_mut<T: Send>(
-  crates/kornia-imgproc/src/parallel.rs:31:pub(crate) fn par_row_chunks<T: Sync>(
-  crates/kornia-imgproc/src/parallel.rs:42:pub(crate) fn par_rows_exact_mut<T: Send>(
+  crates/kornia-imgproc/src/parallel.rs:331:pub(crate) fn par_row_chunks_mut<T: Send>(
+  crates/kornia-imgproc/src/parallel.rs:341:pub(crate) fn par_row_chunks<T: Sync>(
+  crates/kornia-imgproc/src/parallel.rs:352:pub(crate) fn par_rows_exact_mut<T: Send>(data: &mut [T], row_len: usize) -> ChunksExactMut<'_, T> {
   -> reused; no new helper.
 Skill gaps: none
 ```
@@ -306,4 +306,4 @@ new file mode 100644
 +For images with zero width or height, `DistanceTransformExecutor::execute` returns an empty image of the same size and `compute_histogram` leaves the histogram unchanged.
 ```
 
-<!-- skill_evals.py sync: df401989f22db9fa -->
+<!-- skill_evals.py sync: 2219cb51dafdf93a -->

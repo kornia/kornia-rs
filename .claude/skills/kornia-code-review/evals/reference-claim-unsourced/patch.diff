@@ -1,10 +1,10 @@
 diff --git a/crates/kornia-imgproc/src/threshold.rs b/crates/kornia-imgproc/src/threshold.rs
-index 506a0863..af89393d 100644
+index 29344164..c97603b3 100644
 --- a/crates/kornia-imgproc/src/threshold.rs
 +++ b/crates/kornia-imgproc/src/threshold.rs
-@@ -29,6 +29,10 @@ const MAX_LEVEL: i32 = 256;
- /// with sum 22423747 has the exact mean 247.4999945: OpenCV uses 248, and this
- /// function uses 247.
+@@ -25,6 +25,10 @@ const MAX_LEVEL: i32 = 256;
+ /// The mean is the exact window sum divided by the window area, rounded half
+ /// up.
  ///
 +/// Windows above 4095 × 4095 sum in `u64`, so the mean stays exact for every
 +/// window that [`AdaptiveThresholdMean::new`] accepts. There is no smaller

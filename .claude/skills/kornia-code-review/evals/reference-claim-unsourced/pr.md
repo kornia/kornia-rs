@@ -24,7 +24,7 @@ Verdict: approve
 §4b — no finding — the paragraph matches `apply`, which moves to u64 sums once the area exceeds u32::MAX / 256 (window 4097). — [inferred]
 Reuse searches:
   $ rg -n 'sum in `u64`' crates/
-  crates/kornia-imgproc/src/threshold.rs:32:/// Windows above 4095 × 4095 sum in `u64`, so the mean stays exact for every
+  crates/kornia-imgproc/src/threshold.rs:28:/// Windows above 4095 × 4095 sum in `u64`, so the mean stays exact for every
   No other rustdoc states the large-window sum type.
 Skill gaps: none
 ```
