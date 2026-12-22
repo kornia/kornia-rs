@@ -158,7 +158,7 @@ impl Lanes for f32x8 {
     }
     #[inline(always)]
     fn load(src: &[f32]) -> Self {
-        f32x8::new(src.first_chunk::<8>().copied().unwrap_or_default())
+        f32x8::from(src.first_chunk::<8>().copied().unwrap_or_default())
     }
     #[inline(always)]
     fn sqrt(self) -> Self {
