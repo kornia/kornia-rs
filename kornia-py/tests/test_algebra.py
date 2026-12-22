@@ -176,7 +176,7 @@ def test_mat3_transpose_and_inverse(mat_type, _vec_type, dtype, tol):
 
 @pytest.mark.parametrize(("mat_type", "dtype"), MAT3_CASES)
 @pytest.mark.parametrize(
-    "kind", ["singular", "zero", "nan", "inf", "neg_inf", "subnormal"]
+    "kind", ["singular", "zero", "nan", "inf", "neg_inf", "subnormal", "overflow"]
 )
 def test_mat3_inverse_rejects_non_invertible(mat_type, dtype, kind):
     if kind == "singular":
@@ -185,6 +185,9 @@ def test_mat3_inverse_rejects_non_invertible(mat_type, dtype, kind):
         arr = np.zeros((3, 3), dtype=dtype)
     elif kind == "subnormal":
         arr = np.eye(3, dtype=dtype) * np.finfo(dtype).smallest_subnormal
+    elif kind == "overflow":
+        # The cofactors are finite, but the determinant overflows to infinity.
+        arr = np.eye(3, dtype=dtype) * dtype(1e13 if dtype == np.float32 else 1e110)
     else:
         val = {"nan": np.nan, "inf": np.inf, "neg_inf": -np.inf}[kind]
         arr = np.eye(3, dtype=dtype)

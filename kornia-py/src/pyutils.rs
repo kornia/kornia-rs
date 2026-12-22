@@ -342,7 +342,7 @@ pub(crate) fn mat3_cols_to_py<T: Element + Copy>(
     cols: [T; 9],
 ) -> Bound<'_, PyArray2<T>> {
     let rows = Array2::from_shape_fn((3, 3), |(row, col)| cols[col * 3 + row]);
-    PyArray2::from_owned_array(py, rows)
+    PyArray2::from_array(py, &rows)
 }
 
 /// Copy a `(3, 3)` float64 NumPy array into a column-major `Mat3F64`.

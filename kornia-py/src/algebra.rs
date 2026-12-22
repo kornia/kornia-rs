@@ -146,15 +146,23 @@ macro_rules! impl_mat3 {
             ///     The inverse matrix.
             ///
             /// Raises:
-            ///     ValueError: The matrix is singular, the inverse is non-finite,
-            ///         or intermediate overflow or underflow prevents inversion.
+            ///     ValueError: The matrix is singular, or its determinant or inverse
+            ///         is not finite.
+            ///
+            /// Note:
+            ///     Entries can underflow to zero for extremely scaled input.
             fn inverse(&self) -> PyResult<Self> {
-                let inverse = self.0.try_inverse().ok_or_else(|| {
-                    PyValueError::new_err(
-                        "matrix is singular, the inverse is non-finite, or an intermediate \
-                         calculation overflowed or underflowed",
-                    )
-                })?;
+                // `try_inverse` scales by 1/det, so an infinite determinant gives zeros.
+                let inverse = self
+                    .0
+                    .try_inverse()
+                    .filter(|_| self.0.determinant().is_finite())
+                    .ok_or_else(|| {
+                        PyValueError::new_err(
+                            "matrix is singular, the inverse is non-finite, or an intermediate \
+                             calculation overflowed or underflowed",
+                        )
+                    })?;
                 Ok(Self(inverse.into()))
             }
 
