@@ -99,6 +99,12 @@ jobs:
         if: steps.py315t.outputs.run == 'true'
         run: pixi run -e py315t py-test-threaded
 
+      - name: Test Arrow feature
+        if: matrix.python-version == '3.15'
+        run: |
+          pixi run -e ${{ matrix.pixi-env }} cargo clippy -p kornia-py --no-deps --features arrow --all-targets -- -D warnings
+          pixi run -e ${{ matrix.pixi-env }} bash -c 'cd kornia-py && uv pip install --python "$(which python)" pyarrow && maturin develop --uv -m Cargo.toml --extras dev --features arrow && python -m pytest -v tests/test_arrow.py'
+
       - name: Show sccache stats
         if: always()
         run: |

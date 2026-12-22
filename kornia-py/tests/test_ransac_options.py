@@ -4,41 +4,13 @@ import numpy as np
 import pytest
 
 import kornia_rs as kr
+from _ransac_scenes import _noisy_fundamental_scene, _noisy_planar_scene
 
 # Pure numerics on objects private to each call: the stress run's 8 threads still
 # run every test at once, but 50 iterations each only repeat that work (#1466).
 pytestmark = pytest.mark.iterations(1)
 
 K_MAT = np.array([[800.0, 0.0, 320.0], [0.0, 800.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-
-
-def _noisy_fundamental_scene(n=120, outliers=40, sigma_px=0.5, seed=0):
-    rng = np.random.default_rng(seed)
-    points = rng.uniform([-2, -1.5, 3], [2, 1.5, 8], (n, 3))
-    angle = 0.1
-    rotation = np.array([
-        [np.cos(angle), 0, np.sin(angle)],
-        [0, 1, 0],
-        [-np.sin(angle), 0, np.cos(angle)],
-    ])
-    moved = points @ rotation.T + [0.5, 0.1, 0.2]
-    a = points[:, :2] / points[:, 2:] * 800 + [320, 240]
-    b = moved[:, :2] / moved[:, 2:] * 800 + [320, 240]
-    b += rng.normal(0.0, sigma_px, (n, 2))
-    if outliers > 0:
-        b[-outliers:] = rng.uniform([0, 0], [640, 480], (outliers, 2))
-    return np.ascontiguousarray(a), np.ascontiguousarray(b)
-
-
-def _noisy_planar_scene(n=120, outliers=40, sigma_px=0.5, seed=0):
-    rng = np.random.default_rng(seed)
-    x1 = rng.uniform(0, 640, (n, 2))
-    h = np.array([[1.02, 0.03, 5.0], [-0.02, 0.98, -3.0], [1e-5, -2e-5, 1.0]])
-    p = np.c_[x1, np.ones(n)] @ h.T
-    x2 = p[:, :2] / p[:, 2:] + rng.normal(0.0, sigma_px, (n, 2))
-    if outliers > 0:
-        x2[-outliers:] = rng.uniform(0, 640, (outliers, 2))
-    return np.ascontiguousarray(x1), np.ascontiguousarray(x2)
 
 
 def test_removed_duplicate_ransac_surfaces_are_absent():
@@ -171,9 +143,8 @@ def test_default_calls_match_explicit_defaults():
     img_px = np.ascontiguousarray(img_norm * 800.0 + [320.0, 240.0])
     r_def, t_def, mp_def, c_def = kr.k3d.solve_pnp_ransac(world, img_px, K_MAT)
     r_exp, t_exp, mp_exp, c_exp = kr.k3d.solve_pnp_ransac(
-        world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.AP3P, threshold=4.0,
-        max_iterations=1000, confidence=0.9999, lo_every=0, seed=0,
-        use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, refit=True,
+        world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.P3P, threshold=4.0,
+        max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, refit=True,
     )
     np.testing.assert_array_equal(r_def, r_exp)
     np.testing.assert_array_equal(t_def, t_exp)
@@ -182,9 +153,8 @@ def test_default_calls_match_explicit_defaults():
 
     rn_def, tn_def, mpn_def, cn_def = kr.k3d.solve_pnp_ransac_normalized(world, img_norm)
     rn_exp, tn_exp, mpn_exp, cn_exp = kr.k3d.solve_pnp_ransac_normalized(
-        world, img_norm, method=kr.k3d.PnPSolverMethod.AP3P, threshold=0.01,
-        max_iterations=1000, confidence=0.9999, lo_every=0, seed=0,
-        use_sprt=False, sprt_epsilon=0.5, sprt_delta=0.01, refit=True,
+        world, img_norm, method=kr.k3d.PnPSolverMethod.P3P, threshold=0.01,
+        max_iterations=1000, confidence=0.9999, lo_every=0, seed=0, refit=True,
     )
     np.testing.assert_array_equal(rn_def, rn_exp)
     np.testing.assert_array_equal(tn_def, tn_exp)
@@ -192,17 +162,23 @@ def test_default_calls_match_explicit_defaults():
     assert cn_def == cn_exp
 
 
-def test_default_pnp_method_is_ap3p():
-    # AP3P needs three correspondences where EPnP needs four, so a three-point
-    # default call succeeds only with the AP3P default.
+def test_default_pnp_method_is_p3p():
+    # P3P needs three correspondences where EPnP needs four, so a three-point
+    # default call succeeds only with a three-point default ...
     rng = np.random.default_rng(5)
     world = np.ascontiguousarray(rng.uniform([-1.0, -1.0, 3.0], [1.0, 1.0, 7.0], (3, 3)))
     img_norm = np.ascontiguousarray(world[:, :2] / world[:, 2:])
     img_px = np.ascontiguousarray(img_norm * 800.0 + [320.0, 240.0])
-    *_, count = kr.k3d.solve_pnp_ransac(world, img_px, K_MAT)
+    r, t, mask, count = kr.k3d.solve_pnp_ransac(world, img_px, K_MAT)
     assert count == 3
     *_, count_n = kr.k3d.solve_pnp_ransac_normalized(world, img_norm)
     assert count_n == 3
+    # ... and that default is P3P.
+    r_p, t_p, mask_p, count_p = kr.k3d.solve_pnp_ransac(
+        world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.P3P
+    )
+    np.testing.assert_array_equal(r, r_p)
+    np.testing.assert_array_equal(t, t_p)
     with pytest.raises(ValueError):
         kr.k3d.solve_pnp_ransac(world, img_px, K_MAT, method=kr.k3d.PnPSolverMethod.EPnP)
     with pytest.raises(ValueError):
@@ -227,6 +203,10 @@ def test_canonical_signatures_expose_shared_defaults():
         "confidence": 0.999999,
         "refit": True,
         "auto_refit": False,
+        "sampling": None,
+        "scores": None,
+        "higher_is_better": None,
+        "return_stats": False,
     }
     assert defaults(kr.k3d.find_homography) == {
         "method": 0,
@@ -237,6 +217,10 @@ def test_canonical_signatures_expose_shared_defaults():
         "confidence": 0.9999,
         "refit": True,
         "auto_refit": False,
+        "sampling": None,
+        "scores": None,
+        "higher_is_better": None,
+        "return_stats": False,
     }
     assert defaults(kr.k3d.find_essential) == {
         "k2": None,
@@ -247,6 +231,10 @@ def test_canonical_signatures_expose_shared_defaults():
         "confidence": 0.999999,
         "refit": True,
         "auto_refit": False,
+        "sampling": None,
+        "scores": None,
+        "higher_is_better": None,
+        "return_stats": False,
     }
     assert defaults(kr.k3d.find_essential_normalized) == {
         "ransac_threshold": 0.00075,
@@ -256,6 +244,10 @@ def test_canonical_signatures_expose_shared_defaults():
         "confidence": 0.999999,
         "refit": True,
         "auto_refit": False,
+        "sampling": None,
+        "scores": None,
+        "higher_is_better": None,
+        "return_stats": False,
     }
     assert defaults(kr.k3d.solve_pnp_ransac) == {
         "method": ...,
@@ -264,11 +256,12 @@ def test_canonical_signatures_expose_shared_defaults():
         "confidence": 0.9999,
         "lo_every": 0,
         "seed": 0,
-        "use_sprt": False,
-        "sprt_epsilon": 0.5,
-        "sprt_delta": 0.01,
         "refit": True,
         "auto_refit": False,
+        "sampling": None,
+        "scores": None,
+        "higher_is_better": None,
+        "return_stats": False,
     }
     assert defaults(kr.k3d.solve_pnp_ransac_normalized) == {
         "method": ...,
@@ -277,11 +270,12 @@ def test_canonical_signatures_expose_shared_defaults():
         "confidence": 0.9999,
         "lo_every": 0,
         "seed": 0,
-        "use_sprt": False,
-        "sprt_epsilon": 0.5,
-        "sprt_delta": 0.01,
         "refit": True,
         "auto_refit": False,
+        "sampling": None,
+        "scores": None,
+        "higher_is_better": None,
+        "return_stats": False,
     }
 
 
@@ -388,8 +382,9 @@ def test_auto_two_view_accuracy_and_mask(model, draws):
     assert mask.sum() >= opts["min_inliers"]
 
 
+@pytest.mark.parametrize("method", ["AP3P", "P3P"])
 @pytest.mark.parametrize("draws", [25, 100, 250])
-def test_auto_ap3p_accuracy_and_mask(draws):
+def test_auto_ap3p_accuracy_and_mask(draws, method):
     rng = np.random.default_rng(11)
     world = rng.uniform([-1, -1, 3], [1, 1, 7], (650, 3))
     translation = np.array([0.2, -0.1, 0.5])
@@ -398,7 +393,7 @@ def test_auto_ap3p_accuracy_and_mask(draws):
     image += rng.normal(0, 0.1, image.shape)
     image[::10] += 50
     rotation, t, mask, count = kr.k3d.solve_pnp_ransac(
-        world, image, K_MAT, method=kr.k3d.PnPSolverMethod.AP3P,
+        world, image, K_MAT, method=getattr(kr.k3d.PnPSolverMethod, method),
         max_iterations=draws, threshold=2.0, auto_refit=True,
     )
     np.testing.assert_allclose(rotation, np.eye(3), atol=0.002)

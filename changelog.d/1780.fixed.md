@@ -1,0 +1,1 @@
+`kornia_rs.imgproc.warp_affine` and `warp_perspective` now honour `interpolation="nearest"` for u8 numpy input on the CPU. They used to warp bilinearly whatever mode was passed, which blended the class ids of label maps and masks into values that are not classes.

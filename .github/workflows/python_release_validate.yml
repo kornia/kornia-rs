@@ -1,7 +1,7 @@
 name: Python Release Validation
 
 # Dry run of `Python Release`: same build definition (python_wheels.yml), a
-# minimal matrix, a smoke test of each wheel -- and no publish job at all.
+# minimal matrix, a smoke test of each wheel and the sdist -- and no publish job at all.
 # Label a PR `ci:wheels-full` to build the full release matrix instead.
 on:
   pull_request:
@@ -134,4 +134,59 @@ jobs:
               assert hasattr(cuda, "Graph"), "cuda wheel built without --features cuda"
               print("cuda.is_available():", cuda.is_available())
           print("kornia_rs", version("kornia_rs"), "OK")
+          EOF
+
+  smoke-sdist:
+    name: smoke (sdist)
+    needs: wheels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdist
+          path: sdist
+      - name: Check sdist metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tarballs=(sdist/kornia_rs-*.tar.gz)
+          [ "${#tarballs[@]}" -eq 1 ] || { echo "::error::expected 1 sdist tarball, got: ${tarballs[*]}"; exit 1; }
+          tarball=${tarballs[0]}
+          echo "$tarball"
+          echo "SDIST_TARBALL=$tarball" >> "$GITHUB_ENV"
+          python -m pip install -q twine
+          python -m twine check "$tarball"
+      - name: Build and install from sdist in a clean venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y cmake
+          fi
+          # No checkout here, so nothing in the cwd can shadow the installed package
+          # or supply files missing from the sdist.
+          python -m venv .venv
+          .venv/bin/python -m pip install -q numpy
+          .venv/bin/python -m pip install --no-binary kornia-rs "$SDIST_TARBALL"
+          .venv/bin/python - <<'EOF'
+          from importlib.metadata import version
+
+          import numpy as np
+          import kornia_rs as K
+
+          rgb = np.zeros((4, 6, 3), np.uint8)
+          rgb[..., 0] = 255
+          gray = np.asarray(K.imgproc.gray_from_rgb(rgb))
+          assert gray.shape[:2] == (4, 6) and 70 <= int(gray.max()) <= 82, (gray.shape, gray.max())
+          flat = np.full((8, 8, 3), 100, np.uint8)
+          blur = np.asarray(K.imgproc.gaussian_blur(flat, (3, 3), (1.0, 1.0)))
+          assert (blur == 100).all()
+          assert not hasattr(getattr(K, "cuda", None), "Graph"), "default sdist build should be CPU-only"
+          print("kornia_rs", version("kornia_rs"), "from sdist OK")
           EOF

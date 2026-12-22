@@ -100,6 +100,9 @@ def warp_affine(
 ) -> np.ndarray | Image:
     """``m`` is the 2x3 affine matrix (row-major, length 6).
 
+    For u8 input on the CPU, ``interpolation`` is ``"nearest"`` or
+    ``"bilinear"``; other modes raise ``ValueError``.
+
     A device ``Image`` (f32, 3-channel) runs on the GPU and returns a device
     ``Image``; ``out=`` is unsupported there."""
     ...
@@ -111,6 +114,9 @@ def warp_perspective(
     out: Optional[np.ndarray] = ...,
 ) -> np.ndarray | Image:
     """``m`` is the 3x3 perspective matrix (row-major, length 9).
+
+    For u8 input on the CPU, ``interpolation`` is ``"nearest"`` or
+    ``"bilinear"``; other modes raise ``ValueError``.
 
     A device ``Image`` (f32, 3-channel) runs on the GPU and returns a device
     ``Image``; ``out=`` is unsupported there."""

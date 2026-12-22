@@ -16,7 +16,7 @@ publish = false
 [dependencies]
 argh = { workspace = true }
 ctrlc = { workspace = true }
-glam = { workspace = true }
+glam = { workspace = true, features = ["all-types", "std"] }
 kornia = { workspace = true, features = ["v4l"] }
 kornia-3d = { workspace = true, features = ["rayon"] }
 kornia-algebra = { workspace = true }

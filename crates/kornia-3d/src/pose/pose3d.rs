@@ -561,8 +561,8 @@ mod tests {
         assert_eq!(pose.orthonormalized().rotation_defect(), f64::INFINITY);
     }
 
-    /// The result is the nearest rotation, so `Rᵀ·M` is symmetric. `svd3_f64`
-    /// leaves it asymmetric by about 2e-5 on this matrix.
+    /// The result is the nearest rotation, so `Rᵀ·M` is symmetric. Before #1284,
+    /// `svd3_f64` left it asymmetric by about 2e-5 on this matrix.
     #[test]
     fn test_orthonormalized_is_the_nearest_rotation() {
         let m = Mat3F64::from_cols_array(&[-0.2, 0.6, -0.6, -0.3, 0.6, -0.3, 0.0, 0.9, -0.8]);
@@ -642,7 +642,7 @@ mod tests {
         assert!(back.rotation.abs_diff_eq(pose.rotation.0, 1e-12));
         assert_eq!(back.translation, t);
 
-        // Drifted scale, reflection, and matrix where `svd3_f64` leaves ~3e-4 asymmetry all project via #1411.
+        // Drifted scale, reflection, and the matrix `svd3_f64` projected asymmetrically before #1284 all project via #1411.
         let scaled_proj = Pose3d::new(rotation() * 1.05, t).to_se3().unwrap();
         assert!((scaled_proj.r.q.length() - 1.0).abs() < 1e-12);
         assert!((scaled_proj.r.matrix().determinant() - 1.0).abs() < 1e-12);

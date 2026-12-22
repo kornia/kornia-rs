@@ -12,7 +12,9 @@ permissions:
 
 jobs:
   # Build steps live in python_wheels.yml, shared with `Python Release
-  # Validation` -- run that first, it builds the same way and never publishes.
+  # Validation` -- run that first on the release ref: it builds the same way,
+  # runs the wheel and sdist source-build smoke tests (`smoke (sdist)` lives
+  # only there), and never publishes.
   wheels:
     uses: ./.github/workflows/python_wheels.yml
     with:
@@ -37,6 +39,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "*-wheels"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdist
+          path: sdist
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: 3.9
@@ -46,4 +52,4 @@ jobs:
         uses: messense/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: upload
-          args: --skip-existing *-wheels/*
+          args: --skip-existing *-wheels/* sdist/*

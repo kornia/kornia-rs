@@ -86,6 +86,17 @@ impl ConstantVelocity {
 /// A voxel key and a point.
 type KeyedPoint = (u64, [f64; 3]);
 
+/// [`Scan::deskew_first_per_voxel`]'s per-chunk state: the chunk's key
+/// table, points the crop kept, first (key, point) per voxel, last key.
+struct ChunkFirsts {
+    seen: Vec<u64>,
+    log2: u32,
+    mask: usize,
+    kept: usize,
+    firsts: Vec<KeyedPoint>,
+    last: u64,
+}
+
 /// Squared range bounds. A negative lower bound is no bound; `None` (keep
 /// nothing) for a NaN bound or an end below the start (or below 0).
 fn squared_bounds(range: &RangeInclusive<f64>) -> Option<(f64, f64)> {
@@ -116,6 +127,12 @@ pub enum LidarError {
     NonFiniteTime {
         /// Index of the first such point.
         index: usize,
+    },
+    /// A laser scan angle parameter is NaN or infinite.
+    #[error("{field} is not finite")]
+    NonFiniteAngle {
+        /// Name of the invalid angle field.
+        field: &'static str,
     },
 }
 
@@ -348,25 +365,16 @@ impl Scan {
         let Some((lo2, hi2)) = squared_bounds(&range) else {
             return;
         };
-        let n = self.len();
-        let parts: Vec<(Vec<[f64; 3]>, Vec<usize>)> = (0..n)
-            .into_par_iter()
-            .step_by(PAR_CHUNK)
-            .map(|start| {
-                let end = (start + PAR_CHUNK).min(n);
-                let mut pts = Vec::with_capacity(end - start);
-                let mut kept = Vec::with_capacity(end - start);
-                for i in start..end {
-                    let q = motion.apply(&self.points[i], self.times[i]);
-                    let r2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
-                    if r2 >= lo2 && r2 <= hi2 {
-                        pts.push(q);
-                        kept.push(i);
-                    }
-                }
-                (pts, kept)
-            })
-            .collect();
+        let parts = self.par_deskew_crop(
+            &motion,
+            (lo2, hi2),
+            |len| (Vec::with_capacity(len), Vec::with_capacity(len)),
+            |(pts, kept): &mut (Vec<[f64; 3]>, Vec<usize>), i, q| {
+                pts.push(q);
+                kept.push(i);
+            },
+            |part| part,
+        );
         let total = parts.iter().map(|(p, _)| p.len()).sum();
         dst.points.reserve(total);
         dst.times.reserve(total);
@@ -426,45 +434,37 @@ impl Scan {
         let Some((lo2, hi2)) = squared_bounds(&range) else {
             return Ok(Vec::new());
         };
-        let n = self.len();
         // Per chunk: the number of points the crop keeps, and the first
         // (key, point) of each voxel, in input order.
-        let parts: Vec<(usize, Vec<KeyedPoint>)> = (0..n)
-            .into_par_iter()
-            .step_by(PAR_CHUNK)
-            .map(|start| {
-                let end = (start + PAR_CHUNK).min(n);
-                let mut seen = vec![tc::EMPTY_KEY; (2 * (end - start)).next_power_of_two()];
-                let mask = seen.len() - 1;
-                let log2 = seen.len().trailing_zeros();
-                let (mut kept, mut firsts, mut last) = (0, Vec::new(), tc::EMPTY_KEY);
-                for i in start..end {
-                    let q = motion.apply(&self.points[i], self.times[i]);
-                    let r2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
-                    if !(r2 >= lo2 && r2 <= hi2) {
-                        continue;
-                    }
-                    kept += 1;
-                    let Some(key) = crate::voxel::voxel_key(&layout, &q) else {
-                        continue;
-                    };
-                    if key == last {
-                        continue;
-                    }
-                    last = key;
-                    let mut h = tc::hash_slot(key, log2);
-                    while seen[h] != key {
-                        if seen[h] == tc::EMPTY_KEY {
-                            seen[h] = key;
-                            firsts.push((key, q));
-                            break;
-                        }
-                        h = (h + 1) & mask;
-                    }
+        let parts = self.par_deskew_crop(
+            &motion,
+            (lo2, hi2),
+            |len| {
+                let slots = (2 * len).next_power_of_two();
+                ChunkFirsts {
+                    seen: vec![tc::EMPTY_KEY; slots],
+                    log2: slots.trailing_zeros(),
+                    mask: slots - 1,
+                    kept: 0,
+                    firsts: Vec::new(),
+                    last: tc::EMPTY_KEY,
                 }
-                (kept, firsts)
-            })
-            .collect();
+            },
+            |c: &mut ChunkFirsts, _, q| {
+                c.kept += 1;
+                let Some(key) = crate::voxel::voxel_key(&layout, &q) else {
+                    return;
+                };
+                if key == c.last {
+                    return;
+                }
+                c.last = key;
+                if crate::voxel::claim_slot(&mut c.seen, c.log2, c.mask, key).is_some() {
+                    c.firsts.push((key, q));
+                }
+            },
+            |c| (c.kept, c.firsts),
+        );
         let kept: usize = parts.iter().map(|(k, _)| k).sum();
         let cands: Vec<KeyedPoint> = parts.into_iter().flat_map(|(_, f)| f).collect();
         let keyed = cands.iter().enumerate().map(|(j, &(k, _))| (k, j));
@@ -479,6 +479,37 @@ impl Scan {
         Ok(crate::voxel::first_slots(kept, keyed)
             .map(|j| cands[j].1)
             .collect())
+    }
+
+    /// Deskews and range-crops the points in parallel chunks of
+    /// [`PAR_CHUNK`]: per chunk, `init(len)`, then `keep(state, i, q)` for
+    /// each kept point `i` (deskewed to `q`) in input order, then `finish`.
+    /// Results in chunk order.
+    fn par_deskew_crop<S, U: Send>(
+        &self,
+        motion: &ConstantVelocity,
+        (lo2, hi2): (f64, f64),
+        init: impl Fn(usize) -> S + Sync + Send,
+        keep: impl Fn(&mut S, usize, [f64; 3]) + Sync + Send,
+        finish: impl Fn(S) -> U + Sync + Send,
+    ) -> Vec<U> {
+        let n = self.len();
+        (0..n)
+            .into_par_iter()
+            .step_by(PAR_CHUNK)
+            .map(|start| {
+                let end = (start + PAR_CHUNK).min(n);
+                let mut state = init(end - start);
+                for i in start..end {
+                    let q = motion.apply(&self.points[i], self.times[i]);
+                    let r2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
+                    if r2 >= lo2 && r2 <= hi2 {
+                        keep(&mut state, i, q);
+                    }
+                }
+                finish(state)
+            })
+            .collect()
     }
 
     /// This scan expressed in another frame, times and intensities kept.
@@ -584,13 +615,16 @@ fn transform_into(dst: &mut Vec<[f64; 3]>, points: &[[f64; 3]], pose: SE3F64) {
 pub fn constant_velocity(delta: SE3F64, t0: f64, t1: f64) -> impl Fn(f64) -> SE3F64 + Sync {
     let (upsilon, omega) = delta.log();
     let dt = t1 - t0;
-    let inv_dt = if dt.is_finite() && dt > 0.0 {
-        1.0 / dt
-    } else {
-        0.0
-    };
+    let valid_span = dt.is_finite() && dt > 0.0;
+    let inv_dt = 1.0 / dt;
+    let finite_inv_dt = (valid_span && inv_dt.is_finite()).then_some(inv_dt);
     move |t| {
-        let s = (t - t0) * inv_dt;
+        let s = match finite_inv_dt {
+            Some(inv_dt) => (t - t0) * inv_dt,
+            // A tiny positive duration can have an infinite reciprocal.
+            None if valid_span => (t - t0) / dt,
+            None => return SE3F64::IDENTITY,
+        };
         SE3F64::exp(upsilon * s, omega * s)
     }
 }
@@ -652,8 +686,9 @@ impl LaserScan {
     /// # Errors
     ///
     /// [`LidarError::LengthMismatch`] if `intensities` is neither empty nor
-    /// one per beam; [`LidarError::NonFiniteTime`] if `time_increment` is
-    /// not finite.
+    /// one per beam; [`LidarError::NonFiniteTime`] if the scan has beams and
+    /// `time_increment` is not finite; [`LidarError::NonFiniteAngle`] if
+    /// `angle_min` or `angle_increment` is not finite, even for an empty scan.
     pub fn to_scan(&self) -> Result<Scan, LidarError> {
         let n = self.ranges.len();
         let with_i = !self.intensities.is_empty();
@@ -666,6 +701,14 @@ impl LaserScan {
         }
         if !self.time_increment.is_finite() && n > 0 {
             return Err(LidarError::NonFiniteTime { index: 0 });
+        }
+        if !self.angle_min.is_finite() {
+            return Err(LidarError::NonFiniteAngle { field: "angle_min" });
+        }
+        if !self.angle_increment.is_finite() {
+            return Err(LidarError::NonFiniteAngle {
+                field: "angle_increment",
+            });
         }
         let mut points = Vec::with_capacity(n);
         let mut times = Vec::with_capacity(n);
