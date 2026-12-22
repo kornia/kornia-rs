@@ -204,7 +204,7 @@ fn device_lut(
     Ok(dev)
 }
 
-/// Apply one of the 21 OpenCV colormaps to a Gray8 device buffer, producing
+/// Apply one of the 21 built-in colormaps to a Gray8 device buffer, producing
 /// RGB8. Bit-exact vs the CPU LUT path (a table lookup has no rounding).
 ///
 /// The kernel is written in Rust (`kornia-oxide-kernels/device/src/color.rs`)
@@ -256,21 +256,13 @@ pub fn launch_apply_colormap_u8(
 }
 
 /// Which colormap kernel to launch.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ColormapKernel {
     /// cuda-oxide, else NVRTC.
     Auto,
     /// NVRTC only. Only tests pick it.
     #[cfg_attr(not(test), allow(dead_code))]
     Nvrtc,
-}
-
-// Pixels per thread of the last colormap launch on this thread, so tests can
-// tell which kernel the public launcher ran.
-#[cfg(test)]
-thread_local! {
-    static LAST_LAUNCH: std::cell::Cell<Option<PxPerThread>> =
-        const { std::cell::Cell::new(None) };
 }
 
 /// The kernel for `which` and the pixels each of its threads handles: under
@@ -329,8 +321,6 @@ fn launch_apply_colormap_u8_with(
         .arg(dst)
         .arg(&n)
         .launch_1d(threads)?;
-    #[cfg(test)]
-    LAST_LAUNCH.set(Some(px_per_thread));
     Ok(())
 }
 

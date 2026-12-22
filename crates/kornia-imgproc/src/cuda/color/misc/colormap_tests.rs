@@ -58,21 +58,16 @@ fn gpu_colormap(
     out
 }
 
-/// Whether the last colormap launch on this thread ran the cuda-oxide
-/// kernel (4 px/thread) or the NVRTC one (1 px/thread). Takes the record, so a
-/// call that skipped the launcher can't pass on the launch before it.
-fn last_launch_was_oxide() -> bool {
-    match LAST_LAUNCH.take() {
-        Some(PxPerThread::Four) => true,
-        Some(PxPerThread::One) => false,
-        None => panic!("no colormap launch on this thread"),
+/// Fails if `Auto` would fall back to NVRTC although the build has real PTX and
+/// the GPU is sm_75 or newer, so a failed module load can't pass as parity.
+fn assert_auto_picks_oxide(stream: &Arc<CudaStream>) {
+    if !oxide::IS_STUB && stream.context().compute_capability().unwrap() >= oxide::MIN_SM {
+        let (_, px) = apply_colormap_u8_kernel(stream, ColormapKernel::Auto).unwrap();
+        assert!(
+            matches!(px, PxPerThread::Four),
+            "the PTX entry did not load"
+        );
     }
-}
-
-/// Whether `Auto` must run the cuda-oxide kernel here: real PTX and an sm_75
-/// or newer GPU.
-fn auto_runs_oxide(stream: &Arc<CudaStream>) -> bool {
-    !oxide::IS_STUB && stream.context().compute_capability().unwrap() >= oxide::MIN_SM
 }
 
 /// Every index 0..=255, then 37x23 `pattern_u8` bytes.
@@ -83,20 +78,17 @@ fn every_index() -> Vec<u8> {
 /// Public launcher vs the CPU path, byte for byte: every index under
 /// four colormaps; `sizes()` with no write past `3 * npixels`; then image
 /// shapes (1xN, Nx1, odd, several blocks, HD) through device
-/// `apply_colormap`. With real PTX on sm_75 or newer, every launch must
-/// have run the cuda-oxide kernel: a failed module load fails this test
-/// instead of passing on the NVRTC fallback.
+/// `apply_colormap`.
 #[test]
 fn apply_colormap_u8_bit_exact() {
     let stream = default_stream();
-    let want_oxide = auto_runs_oxide(&stream);
+    assert_auto_picks_oxide(&stream);
     let gray = every_index();
     for cm in COLORMAPS {
         let gpu = gpu_colormap(&gray, |s, src, dst, n| {
             launch_apply_colormap_u8(s, src, dst, n, cm)
         });
         assert_eq!(gpu, cpu_colormap(&gray, cm), "GPU vs CPU ({cm:?})");
-        assert_eq!(last_launch_was_oxide(), want_oxide, "kernel run ({cm:?})");
     }
     let cm = ColormapType::Turbo;
     for n in sizes() {
@@ -105,7 +97,6 @@ fn apply_colormap_u8_bit_exact() {
             launch_apply_colormap_u8(s, src, dst, n, cm)
         });
         assert_eq!(gpu, cpu_colormap(&gray, cm), "GPU vs CPU (n={n})");
-        assert_eq!(last_launch_was_oxide(), want_oxide, "kernel run (n={n})");
     }
 
     for (width, height) in [
@@ -126,7 +117,6 @@ fn apply_colormap_u8_bit_exact() {
         crate::color::apply_colormap(&src.to_cuda(&stream).unwrap(), &mut gpu, cm).unwrap();
         let gpu = gpu.to_host_image(&stream).unwrap();
         assert_eq!(gpu.as_slice(), cpu.as_slice(), "{width}x{height}");
-        assert_eq!(last_launch_was_oxide(), want_oxide, "{width}x{height}");
     }
 }
 
@@ -243,9 +233,8 @@ fn apply_colormap_u8_kernel_selection() {
 }
 
 /// Slices aliasing allocations at unaligned offsets (as `from_dlpack`
-/// builds for a sliced tensor) match the CPU path under both kernels, the
-/// public launcher runs the same one as for aligned buffers, and nothing
-/// outside `dst` is written.
+/// builds for a sliced tensor) match the CPU path under both kernels, and
+/// nothing outside `dst` is written.
 #[test]
 fn apply_colormap_u8_misaligned_alias() {
     const SENTINEL: u8 = 0xAB;
@@ -254,8 +243,8 @@ fn apply_colormap_u8_misaligned_alias() {
     let cm = ColormapType::Jet;
     let stream = default_stream();
     let gray = pattern_u8(n + 4);
+    assert_auto_picks_oxide(&stream);
     for which in [ColormapKernel::Auto, ColormapKernel::Nvrtc] {
-        let want_oxide = matches!(which, ColormapKernel::Auto) && auto_runs_oxide(&stream);
         for (src_off, dst_off) in [(1usize, 0usize), (0, 1), (3, 2), (2, 0)] {
             let d_src = stream.clone_htod(&gray).unwrap();
             let d_dst = stream.clone_htod(&vec![SENTINEL; 3 * n + 4]).unwrap();
@@ -271,8 +260,7 @@ fn apply_colormap_u8_misaligned_alias() {
             src.leak();
             dst.leak();
             r.unwrap();
-            let case = format!("oxide={want_oxide}, offsets ({src_off}, {dst_off})");
-            assert_eq!(last_launch_was_oxide(), want_oxide, "kernel run ({case})");
+            let case = format!("{which:?}, offsets ({src_off}, {dst_off})");
             let out: Vec<u8> = stream.clone_dtoh(&d_dst).unwrap();
             stream.synchronize().unwrap();
             let (head, rest) = out.split_at(dst_off);

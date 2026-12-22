@@ -3,8 +3,6 @@
 
 use cuda_device::{kernel, thread};
 
-use crate::tsdf_core::unpack_rgb;
-
 // Mirror color/sepia.rs::Q and sepia_u8_scalar's round-half-up bias.
 // Input and output pack R, G, B into the low three bytes, least significant first.
 #[inline(always)]
@@ -249,14 +247,14 @@ pub unsafe fn apply_colormap_u8(src: *const u8, lut: *const u32, dst: *mut u8, n
             // SAFETY: `i < npixels`, the length of `src`.
             let s = unsafe { *src.add(i as usize) };
             // SAFETY: a byte indexes at most word 255 of the 256-word `lut`.
-            let [r, g, b] = unpack_rgb(unsafe { *lut.add(s as usize) });
+            let w = unsafe { *lut.add(s as usize) };
             let d = (i * 3) as usize;
             // SAFETY: `i < npixels`, so `d + 2 < 3 * npixels`, the length of `dst`.
-            unsafe { *dst.add(d) = r };
+            unsafe { *dst.add(d) = w as u8 };
             // SAFETY: as above.
-            unsafe { *dst.add(d + 1) = g };
+            unsafe { *dst.add(d + 1) = (w >> 8) as u8 };
             // SAFETY: as above.
-            unsafe { *dst.add(d + 2) = b };
+            unsafe { *dst.add(d + 2) = (w >> 16) as u8 };
         }
     }
 }

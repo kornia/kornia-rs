@@ -9,7 +9,8 @@ One row per kernel (and arch), plus a short section. Method:
 | `sepia_from_rgb_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.3884–0.3888 | 1.8053–2.0072 | 1.034× median time (unlocked) |
 | `sepia_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.514 | 2.74-2.76 | 1.000 min, 0.999 median (clocks locked) |
 | `bgr_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes (also sm_89 RTX 2000 Ada) | 0.514 | 1.23-1.27 | 1.001 min, 1.000 median (clocks locked) |
-| `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes (Orin pending) | 0.193 | 1.21-1.35 (1 thread) | 0.631 min, 0.631 median (clocks unlocked; 0.92 on 2026-12-09) |
+| `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.193 | 1.21-1.35 (1 thread) | 0.631 min, 0.631 median (clocks unlocked; 0.92 on 2026-12-09) |
+| `apply_colormap_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.362 | not recorded | 0.39 median (clocks locked) |
 
 ## System
 
@@ -213,8 +214,8 @@ thread goes byte by byte over 4 pixels one block stride apart.
   Using pixel 2's LUT word for pixel 3 in the word path, or writing G into B
   in the byte path, fails `_bit_exact`; taking the word path for unaligned
   buffers faults (`CUDA_ERROR_MISALIGNED_ADDRESS`). With real PTX on sm_75 or
-  newer, `_bit_exact` also fails if any launch ran the NVRTC kernel, so a
-  failed module load can't pass as parity.
+  newer, `_bit_exact` first checks that the launcher's selector returns the
+  cuda-oxide kernel, so a failed module load can't pass as parity.
 - **Codegen:** `ptxas -arch=<arch> -v` (CUDA 13.5) on `kernels.ptx`, entry
   `apply_colormap_u8`, for sm_75, sm_87 and sm_89: 22 registers, 0 bytes stack
   frame, 0 bytes spill stores and loads.
@@ -222,8 +223,21 @@ thread goes byte by byte over 4 pixels one block stride apart.
   13.5, clocks unlocked; CPU arm i7-13620H, AVX2, 1 thread. NVML samples on
   the colormap rows of a 16-run session that day (`7893acb`): SM clock
   1470-2130 MHz (10th to 90th percentile), enforced power limit 40-46 W, with
-  the power cap and thermal slowdown active for part of the runs. No Orin
-  here: its row is for a maintainer's run.
+  the power cap and thermal slowdown active for part of the runs.
+- **Jetson Orin, clocks locked** (`orin-test-bench.sh --base origin/main
+  --cycles 4`, 2026-12-18, sm_87, MAXN_SUPER, GPU 1020 MHz; head `8f947934` vs
+  main's NVRTC kernel, separate target dirs, binaries alternated). Median of
+  the 4 cycle minima, ms:
+
+  | | head | main | head/main |
+  |---|---:|---:|---:|
+  | 3840x2160 | 0.3620 | 0.9183 | 0.39 |
+  | 1920x1080 | 0.0956 | 0.2345 | 0.41 |
+  | 320x240 | 0.0069 | 0.0083 | 0.83 |
+
+  The unchanged `gray_from_rgb_u8` and `bgr_from_rgb_u8` rows of the same runs
+  are at 1.00. All 14 oxide entries pass their parity tests on sm_87 in the
+  same run.
 - **vs main's NVRTC kernel, clocks unlocked** (`orin-test-bench.sh --base
   origin/main --cycles 16`, 2026-12-17; head `a81aa5e1` vs main `32f51904`,
   separate target dirs, binaries alternated). Min / median of the 16 cycle
@@ -262,7 +276,7 @@ thread goes byte by byte over 4 pixels one block stride apart.
   `7893acb` were within 0.1% of each other at 4K and 1080p, and so were the two
   mains: 0.63 and 0.50. So the code on neither side changed speed; the machine
   did, for a cause not established. This kernel was faster in every session,
-  by about 2x at 1080p; the size of the 4K gain needs the Orin run.
+  by about 2x at 1080p; with locked clocks, on the Orin, it is 0.39x at 4K.
 - **vs NPP and OpenCV CUDA.** NPP 13.2.0 `nppiLUTPalette_8u24u_C1R_Ctx` and
   OpenCV 5.1.0 `cv::cuda` (Arch package `opencv-cuda` 5.1.0-4), with the
   palette set to the public CPU `apply_colormap` output (Jet) for the 256x1
