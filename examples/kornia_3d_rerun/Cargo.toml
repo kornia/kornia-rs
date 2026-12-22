@@ -1,0 +1,20 @@
+[package]
+name = "kornia_3d_rerun"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+description = { workspace = true }
+readme = "README.md"
+homepage = { workspace = true }
+repository = { workspace = true }
+license = { workspace = true }
+categories = { workspace = true }
+include = { workspace = true }
+publish = false
+
+[dependencies]
+kornia-3d = { workspace = true }
+kornia-algebra = { workspace = true }
+kornia-image = { workspace = true }
+rerun = { workspace = true }
