@@ -176,11 +176,11 @@ jobs:
 
   msrv-check:
     name: Check - MSRV
-    # Builds the crates and bindings with exactly the root `rust-version`, so a
-    # change that needs a newer compiler fails until that number is raised too.
-    # The examples are left out: they are not published, and some need a newer
-    # compiler. Selection is by package name, so do not name an example
-    # `kornia-*` (`kornia_*` is fine: the glob does not match it).
+    # Checks the crates and bindings with exactly the root `rust-version`, on
+    # x86_64 Linux with the `ci` features only: aarch64-only and `cuda` code is
+    # not covered. The examples are left out: they are not published, and some
+    # need a newer compiler. Selection is by package name: a library crate not
+    # named `kornia` or `kornia-*` is skipped, an example named `kornia-*` is not.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -203,6 +203,7 @@ jobs:
         # So call cargo by absolute path and set RUSTC after the pixi hook.
         run: |
           msrv=$(sed -nE 's/^rust-version = "([0-9]+\.[0-9]+(\.[0-9]+)?)"$/\1/p' Cargo.toml)
+          [[ -n $msrv ]] || { echo '::error file=Cargo.toml::no `rust-version = "1.N"` line in Cargo.toml'; exit 1; }
           # To cargo 1.N means 1.N.0; to rustup it means the newest 1.N patch.
           [[ $msrv == *.*.* ]] || msrv+=.0
           rustup toolchain install "$msrv" --profile minimal --no-self-update
