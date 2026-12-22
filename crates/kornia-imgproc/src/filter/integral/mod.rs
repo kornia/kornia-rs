@@ -29,8 +29,9 @@ pub(crate) mod kernels;
 ///
 /// Returns [`ImageError::InvalidImageSize`] if `src` and `dst` dimensions differ;
 /// `dst` is not modified. With the `cuda` feature, a host image paired with a
-/// device image returns [`ImageError::MixedResidency`], and device images can
-/// return the errors of `cuda::filter::launch_integral_image_cuda`.
+/// device image returns [`ImageError::MixedResidency`], images on two devices
+/// return [`ImageError::DeviceMismatch`], and device images can return the
+/// errors of `cuda::filter::launch_integral_image_cuda`.
 ///
 /// # Example
 ///

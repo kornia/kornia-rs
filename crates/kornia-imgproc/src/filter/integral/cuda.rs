@@ -75,12 +75,30 @@ extern "C" __global__ void integral_v(
 static INTEGRAL_H_F32_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 static INTEGRAL_V_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 
+/// The checks both launchers share. Returns width, height, channels and the
+/// elements per row, a 32-bit kernel argument that is 0 for an empty image.
+fn checked_dims<S, D, const C: usize>(
+    src: &Image<S, C>,
+    dst: &Image<D, C>,
+) -> Result<[u32; 4], ImageError> {
+    check_size(src, dst)?;
+    let (w, h) = dims_u32(src)?;
+    let c = u32::try_from(C).map_err(|_| ImageError::Cuda("too many channels".into()))?;
+    if h == 0 {
+        return Ok([w, h, c, 0]);
+    }
+    let row_len = w.checked_mul(c).ok_or_else(|| {
+        ImageError::Cuda("integral image row has more than u32::MAX elements".into())
+    })?;
+    Ok([w, h, c, row_len])
+}
+
 /// Computes the `f32` integral table of a device `f32` image, for any channel
 /// count.
 ///
 /// The device twin of [`integral_image_f32`](crate::filter::integral_image_f32),
-/// with bit-identical results. For the exact `u32` table of a `u8` image use
-/// [`integral_image_u8_cuda`].
+/// with bit-identical results except for NaN payloads. For the exact `u32`
+/// table of a `u8` image use [`integral_image_u8_cuda`].
 ///
 /// The work is queued on `stream`; synchronize it before reading `dst` on the
 /// host. An image with zero width or height returns `Ok(())` without a launch.
@@ -97,16 +115,11 @@ pub fn integral_image_cuda<const C: usize>(
     dst: &mut Image<f32, C>,
     stream: &Arc<CudaStream>,
 ) -> Result<(), ImageError> {
-    check_size(src, dst)?;
-    let (w, h) = dims_u32(src)?;
-    let c = u32::try_from(C).map_err(|_| ImageError::Cuda("too many channels".into()))?;
+    let [w, h, c, row_len] = checked_dims(src, dst)?;
     let (src_slice, dst_slice) = device_slices!(src, dst);
-    if w == 0 || h == 0 || c == 0 {
+    if row_len == 0 {
         return Ok(());
     }
-    let row_len = w.checked_mul(c).ok_or_else(|| {
-        ImageError::Cuda("integral image row has more than u32::MAX elements".into())
-    })?;
     let ctx = stream.context();
 
     let kernel_h = INTEGRAL_H_F32_KERNEL
@@ -289,17 +302,11 @@ pub fn integral_image_u8_cuda<const C: usize>(
     dst: &mut Image<u32, C>,
     stream: &Arc<CudaStream>,
 ) -> Result<(), ImageError> {
-    check_size(src, dst)?;
-    let (w, h) = dims_u32(src)?;
-    let c = u32::try_from(C).map_err(|_| ImageError::Cuda("too many channels".into()))?;
+    let [w, h, c, row_len] = checked_dims(src, dst)?;
     let (src_slice, dst_slice) = device_slices!(src, dst);
-    if w == 0 || h == 0 || c == 0 {
+    if row_len == 0 {
         return Ok(());
     }
-    // Elements per row: a 32-bit kernel argument and launch size.
-    let row_len = w.checked_mul(c).ok_or_else(|| {
-        ImageError::Cuda("integral image row has more than u32::MAX elements".into())
-    })?;
 
     let kernels = integral_u32_kernels(stream.context())?;
 
