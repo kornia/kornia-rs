@@ -27,11 +27,14 @@
 //! (US 6,711,293, filed 1999) has expired, which is why OpenCV moved SIFT out
 //! of its `nonfree` module and into the main tree in 4.4.0.
 //!
-//! # Numerical contract: bit equality with the reference implementation
+//! # Numerical design: written for bit equality with the reference
 //!
-//! Unlike the rest of this crate, SIFT has no CPU twin in kornia-rs. The
-//! contract is therefore **bit equality with the reference implementation**
-//! (`assert_eq!` on descriptor bytes and keypoint fields), not a tolerance.
+//! The kernels were written to reproduce the reference implementation bit for
+//! bit, checked with `assert_eq!` on descriptor bytes and keypoint fields
+//! against dumps that are not in the repository. CI holds the assembled
+//! pipeline to OpenCV within tolerances instead
+//! (`plan::tests::matches_opencv_within_tolerance`), so a change that breaks
+//! bit equality but stays within them is not caught.
 //!
 //! Matching bit-for-bit means matching the reference's *expression trees*, not
 //! just its formulas:
@@ -61,7 +64,9 @@
 //!
 //! ## Where the default build steps outside that contract
 //!
-//! Scale space, detection and orientation are bit-exact as shipped. The
+//! Scale space, detection and orientation were bit-exact with the reference
+//! when developed; CI holds the pipeline to OpenCV within tolerances
+//! (`plan::tests::matches_opencv_within_tolerance`). The
 //! **descriptor is not**: the default kernel accumulates its histogram with
 //! shared-memory float atomics, so the summation order varies run to run and
 //! the last bits of a descriptor with it (an order of magnitude faster than the
@@ -291,8 +296,7 @@ mod tests {
         // differ by 1 ULP in this f64 intermediate. That difference is absorbed
         // when the sigma is narrowed into f32 kernel coefficients, which are the
         // actual contract — those are pinned bitwise in
-        // `kernels::tests::gaussian_kernel_matches_reference_bitwise` and
-        // verified end-to-end by the bit-exact pyramid test.
+        // `kernels::tests::gaussian_kernel_matches_reference_bitwise`.
         for (got, want) in sig.iter().zip(expected.iter()) {
             assert!((got - want).abs() < 1e-9, "got {got}, want {want}");
         }

@@ -6,9 +6,10 @@ directory and whose description starts with "Use "; required skills exist and
 AGENTS.md references them; cited repo paths exist.
 
 Facts (restated facts must match their source of truth, see kornia-curation):
-MSRV (skills, AGENTS.md, CONTRIBUTING.md, copilot instructions) == root
-Cargo.toml `rust-version`; every `pixi run <task>` exists in
-pixi.toml; the kornia-arch crate table matches crates/*; no skill names a crate
+MSRV and edition (skills, AGENTS.md, CONTRIBUTING.md, copilot instructions)
+== root Cargo.toml `rust-version` and `[workspace.package] edition` (a rustfmt
+`style edition` is not checked); every `pixi run <task>` exists in
+pixi.toml; the AGENTS.md crate table matches crates/*; no skill names a crate
 from PUBLISH_ORDER in scripts/release_rust.sh as excluded from publishing;
 review eval cases (`<skill>/evals/<case>/`) are complete, runnable by
 `claude plugin eval`, and their patch applies; no eval key names a
@@ -48,6 +49,7 @@ REQUIRED = [
     "kornia-code-review",
     "kornia-curation",
     "kornia-simd",
+    "kornia-cuda-kernel-dev",
     "kornia-bindings",
     "release",
 ]
@@ -234,8 +236,21 @@ PUBLISH_PROBES = [
 
 
 def diff_touches_library(diff: Path) -> bool:
-    """Check both paths of a rename or copy using Git's path filtering."""
-    includes = ["--include=crates/*", "--include=kornia-py/src/*", "--include=kornia-cpp/src/*"]
+    """Check whether an eval fixture diff touches library roots on either side of a rename/copy.
+
+    Intentionally coarser than `.github/workflows/pr-validation.yml` on deletion/rename
+    metadata and on comment-only edits (`addsOnlyComments`), where it is stricter
+    (eval fixtures under `evals/` only pair source patches with their own `pr.md`),
+    while matching the `.py`-only filter under `kornia-py/python/kornia_rs/` so `.pyi` typing
+    stubs remain exempt.
+    """
+    includes = [
+        "--include=crates/*",
+        "--include=kornia-py/src/*",
+        "--include=kornia-py/python/kornia_rs/*.py",
+        "--include=kornia-cpp/src/*",
+        "--include=kornia-cpp/include/*",
+    ]
     # git apply filters on the destination. Reversing the patch checks its source.
     for direction in ([], ["--reverse"]):
         stat = subprocess.run(["git", "apply", "--numstat", *direction, *includes, str(diff)],
@@ -264,6 +279,41 @@ def self_review_error(body: str, library: bool) -> str | None:
     if library and not (reuse and re.search(r"^\s*\$ ", reuse[1], re.M)):
         return "missing command in Reuse searches"
     return None
+
+
+EDITION = re.compile(r"(?<![Ss]tyle )\b[Ee]dition\W{0,6}(\d{4})\b|\b(\d{4})[- ][Ee]dition\b")
+
+
+def workspace_edition(cargo_toml: str) -> str | None:
+    """`edition` under `[workspace.package]` in the root Cargo.toml."""
+    m = re.search(r'^\[workspace\.package\]\n(?:(?!\[).*\n)*?edition\s*=\s*"(\d{4})"', cargo_toml, re.M)
+    return m.group(1) if m else None
+
+
+def edition_errors(docs: dict[str, str], edition: str | None) -> list[str]:
+    """Every `edition <year>` the docs restate must be the workspace edition."""
+    if not edition:
+        return ["could not read [workspace.package] edition from Cargo.toml"]
+    return [f"{where}: edition {v} != Cargo.toml [workspace.package] edition {edition}"
+            for where, text in docs.items() for m in EDITION.finditer(text)
+            for v in [m.group(1) or m.group(2)] if v != edition]
+
+
+def core_crates_table_errors(text: str, crates: set[str]) -> list[str]:
+    """Compare crate names under `### Core Crates` in AGENTS.md against `crates`."""
+    table = set()
+    in_core_crates = False
+    for row in text.splitlines():
+        if row == "### Core Crates":
+            in_core_crates = True
+            continue
+        if in_core_crates and row.startswith("##"):
+            break
+        if in_core_crates and row.startswith("| `"):
+            table |= set(re.findall(r"`(kornia(?:-[a-z0-9-]+)?)`", row.split("|")[1]))
+    errors = [f"AGENTS.md: crate table lists {c}, not in crates/" for c in sorted(table - crates)]
+    errors += [f"AGENTS.md: crates/{c} missing from crate table" for c in sorted(crates - table)]
+    return errors
 
 
 def main() -> int:
@@ -312,15 +362,9 @@ def main() -> int:
         for crate in sorted(publish_claims(text, published)):
             errors.append(f"{skill.name}: says {crate} is excluded from publishing, but it is in PUBLISH_ORDER")
 
-    # Crate table rows look like "| `kornia-x`, `kornia-y` | purpose |".
-    table = set()
-    for row in texts.get("kornia-arch", "").splitlines():
-        if row.startswith("| `"):
-            table |= set(re.findall(r"`(kornia(?:-[a-z0-9-]+)?)`", row.split("|")[1]))
-    for c in sorted(table - crates):
-        errors.append(f"kornia-arch: crate table lists {c}, not in crates/")
-    for c in sorted(crates - table):
-        errors.append(f"kornia-arch: crates/{c} missing from crate table")
+    # AGENTS.md owns the Core Crates table. kornia-arch routes contributors to
+    # the owning manifests and module documentation.
+    errors += core_crates_table_errors((ROOT / "AGENTS.md").read_text(encoding="utf-8"), crates)
 
     docs = {f"{n} skill": s for n, s in texts.items()}
     for doc in ("AGENTS.md", "CONTRIBUTING.md", ".github/copilot-instructions.md"):
@@ -329,6 +373,7 @@ def main() -> int:
         for v in re.findall(r"MSRV\W{0,6}v?(\d+\.\d+(?:\.\d+)?)", text):
             if v != msrv:
                 errors.append(f"{where}: MSRV {v} != Cargo.toml rust-version {msrv}")
+    errors += edition_errors(docs, workspace_edition((ROOT / "Cargo.toml").read_text(encoding="utf-8")))
 
     # Review eval cases must be complete and still apply to the tree.
     # `claude plugin eval` needs prompt.md, case.yaml, an executable scaffold.sh

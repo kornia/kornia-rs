@@ -264,24 +264,33 @@ fn select_rejects_bad_index_and_attributes() {
 /// Clouds where a grid search is easy to get wrong: uniform, planar,
 /// clustered with far outliers, duplicates, points on cell boundaries and
 /// negative coordinates.
+///
+/// About 2.5k points each, above `KNN_GRID_MIN_POINTS`; the extents keep the
+/// point densities of the larger clouds these replaced, so the neighbour
+/// counts per radius stay alike. The uniform, planar, duplicate and lattice
+/// clouds give two or more rayon tasks (`with_min_len(64)` splits from 128
+/// cells) in most radius and k-NN configs, not all: `k = 33` with divisor 1
+/// leaves 121 cells on the uniform and duplicate clouds, one task. The
+/// clustered cloud and radius 3.0 have only a few cells by construction.
 fn grid_clouds() -> Vec<Vec<[f64; 3]>> {
-    let uniform = random_points(6000, 4.0, 11);
-    let planar: Vec<[f64; 3]> = random_points(5000, 3.0, 12)
+    let uniform = random_points(2500, 3.0, 11);
+    let planar: Vec<[f64; 3]> = random_points(2500, 2.1, 12)
         .into_iter()
         .map(|p| [p[0], p[1], 0.25])
         .collect();
-    let mut clustered: Vec<[f64; 3]> = random_points(4000, 0.2, 13);
+    let mut clustered: Vec<[f64; 3]> = random_points(1500, 0.15, 13);
     clustered.extend(
-        random_points(3000, 0.1, 14)
+        random_points(1000, 0.07, 14)
             .into_iter()
             .map(|p| [p[0] + 50.0, p[1], p[2]]),
     );
     clustered.extend([[1e4, 0.0, 0.0], [-3e3, 7.0, 1.0], [25.0, 25.0, 25.0]]);
-    let mut dup = random_points(3000, 1.0, 15);
-    for i in (0..3000).step_by(3) {
-        dup[i] = dup[(i * 7) % 3000];
+    let mut dup = random_points(2500, 1.0, 15);
+    for i in (0..2500).step_by(3) {
+        dup[i] = dup[(i * 7) % 2500];
     }
-    let lattice: Vec<[f64; 3]> = (0..4096)
+    // 16 x 16 x 10 points
+    let lattice: Vec<[f64; 3]> = (0..2560)
         .map(|i| {
             let (x, y, z) = (i % 16, (i / 16) % 16, i / 256);
             [
@@ -319,15 +328,19 @@ fn knn_grid_matches_kd_tree_bit_for_bit() -> TestResult {
         let tree = KdTree::new_from_slice(points);
         for k in [1usize, 4, 16, 33] {
             let cap = NonZero::new(k + 1).ok_or("cap")?;
+            let want: Vec<f64> = points.iter().map(|p| knn_mean_kd(&tree, p, cap)).collect();
             for divisor in [1, KNN_CELL_LOAD_DIVISOR, 8] {
                 let mut grid = grid::CellGrid::default();
                 assert!(grid.for_knn(points, (k + 1).div_ceil(divisor)), "grid");
                 let mut got = vec![0.0; points.len()];
                 let fallback = |p: &[f64; 3]| knn_mean_kd(&tree, p, cap);
                 grid::knn_mean_distances(&grid, k + 1, &fallback, &mut Vec::new(), &mut got);
-                for (i, (g, p)) in got.iter().zip(points).enumerate() {
-                    let want = knn_mean_kd(&tree, p, cap);
-                    assert_eq!(g.to_bits(), want.to_bits(), "cloud {c} k {k} point {i}");
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "cloud {c} k {k} divisor {divisor} point {i}"
+                    );
                 }
             }
         }
@@ -437,8 +450,14 @@ fn statistical_with_k_plus_one_finite_points() -> TestResult {
     Ok(())
 }
 
-/// Grid clouds with non-finite points spliced in: both filters equal brute
-/// force on the finite subset, the non-finite indices excluded.
+/// A cloud just above `KNN_GRID_MIN_POINTS` with non-finite points spliced
+/// in, so both filters take the grid: they equal brute force on the finite
+/// subset, the non-finite indices excluded.
+///
+/// One cloud is enough: the grid against the k-d tree on every cloud shape is
+/// `radius_grid_matches_kd_tree` and `knn_grid_matches_kd_tree_bit_for_bit`,
+/// and dropping non-finite points as if absent is
+/// `non_finite_points_are_dropped_as_if_absent`.
 #[test]
 fn grid_with_non_finite_points_matches_brute_force() -> TestResult {
     let bad = [
@@ -447,28 +466,27 @@ fn grid_with_non_finite_points_matches_brute_force() -> TestResult {
         [0.0, 0.0, f64::NEG_INFINITY],
         [f64::NAN; 3],
     ];
-    for (c, mut points) in grid_clouds().into_iter().enumerate() {
-        for (j, i) in (0..points.len()).step_by(997).enumerate() {
-            points[i] = bad[j % bad.len()];
-        }
-        let (finite, index) = finite_subset(&points);
-        assert!(finite.len() < points.len() && finite.len() >= KNN_GRID_MIN_POINTS);
-        let map =
-            |kept: Vec<u32>| -> Vec<u32> { kept.iter().map(|&i| index[i as usize]).collect() };
-        let mut kept = Vec::new();
-        radius_inlier_indices(&points, 0.1, 4, &mut kept)?;
-        assert_eq!(
-            kept,
-            map(radius_reference(&finite, 0.1, 4)),
-            "cloud {c} radius"
-        );
-        statistical_inlier_indices(&points, 8, 1.0, &mut kept)?;
-        assert_eq!(
-            kept,
-            map(statistical_reference(&finite, 8, 1.0)),
-            "cloud {c} statistical"
-        );
+    let mut points = random_points(KNN_GRID_MIN_POINTS + 64, 1.0, 61);
+    for (j, i) in (0..points.len()).step_by(271).enumerate() {
+        points[i] = bad[j % bad.len()];
     }
+    let (finite, index) = finite_subset(&points);
+    assert!(finite.len() < points.len() && finite.len() >= KNN_GRID_MIN_POINTS);
+    let map = |kept: Vec<u32>| -> Vec<u32> { kept.iter().map(|&i| index[i as usize]).collect() };
+    let mut kept = Vec::new();
+    radius_inlier_indices(&points, 0.1, 4, &mut kept)?;
+    let want = map(radius_reference(&finite, 0.1, 4));
+    assert!(
+        !want.is_empty() && want.len() < finite.len(),
+        "radius keeps all or nothing"
+    );
+    assert_eq!(kept, want, "radius");
+    statistical_inlier_indices(&points, 8, 1.0, &mut kept)?;
+    assert_eq!(
+        kept,
+        map(statistical_reference(&finite, 8, 1.0)),
+        "statistical"
+    );
     Ok(())
 }
 
@@ -558,7 +576,8 @@ fn reused_filter_matches_fresh_calls_across_cloud_sizes() -> TestResult {
     clouds.insert(1, random_points(300, 1.0, 43));
     clouds.insert(2, nan_cloud);
     clouds.push(Vec::new());
-    clouds.push(random_points(20_000, 3.0, 47));
+    // the largest, so every buffer regrows after the clouds above
+    clouds.push(random_points(8_000, 3.0, 47));
     clouds.push(random_points(2, 1.0, 53));
     let mut filter = OutlierFilter::new();
     let (mut got, mut want) = (Vec::new(), Vec::new());

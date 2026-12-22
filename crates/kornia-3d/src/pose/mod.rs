@@ -15,7 +15,11 @@ pub use homography::*;
 
 mod fundamental_7pt;
 pub use fundamental_7pt::fundamental_7point;
-pub(crate) use fundamental_7pt::fundamental_7point_oriented_into;
+pub(crate) use fundamental_7pt::{cubic_roots, quadratic_roots, ROOT_EPS};
+
+mod normalize;
+
+mod null_vector;
 
 mod fundamental;
 pub use fundamental::*;

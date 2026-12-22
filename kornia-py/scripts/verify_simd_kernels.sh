@@ -2,6 +2,10 @@
 # verify_simd_kernels.sh — assert each NEON/AVX2 kernel reaches the wheel.
 #
 # Usage: verify_simd_kernels.sh <wheel.whl>
+#        verify_simd_kernels.sh --dump <x86_64|aarch64> <objdump -dC output>
+#
+# `--dump` checks a disassembly instead of a wheel; the fixture test
+# `verify_simd_kernels_selftest.py` uses it.
 #
 # Why per-kernel: a wheel that contains *some* SIMD doesn't tell us each
 # named kernel was actually compiled with intrinsics. A `cfg` typo or a
@@ -23,6 +27,11 @@
 # symbol. For those we either pin a sibling symbol (e.g. `hflip_rgb_u8`
 # instead of the inner `_neon`) or fall back to the global sanity check
 # at the end of the script (any kornia_imgproc-rooted body with SIMD).
+# So a missing path is only a warning, unless the entry starts with `!`:
+# a `#[target_feature]` function called only from code without that
+# feature cannot be inlined there, keeps its symbol, and its absence
+# means the kernel did not ship. Unrelated kernels can still clear the
+# global floor, so that case needs its own error.
 #
 # Cross-build LLVM (manylinux2014 container) inlines more aggressively
 # than native rustc, so symbol-substring search may miss kernels whose
@@ -34,18 +43,24 @@ set -euo pipefail
 
 GLOBAL_FLOOR=50
 
-WHEEL="${1:?usage: $0 <wheel>}"
-case "$WHEEL" in
-  *manylinux*x86_64*|*linux_x86_64*) ARCH=x86_64 ;;
-  *manylinux*aarch64*|*linux_aarch64*) ARCH=aarch64 ;;
-  *) echo "::error::cannot infer arch from $WHEEL" >&2; exit 1 ;;
-esac
-
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
-unzip -q -o "$WHEEL" '*.so' -d "$WORK"
-SO=$(find "$WORK" -name 'kornia_rs*.so' | head -n1)
-[ -n "$SO" ] || { echo "::error::no kornia_rs*.so in $WHEEL" >&2; exit 1; }
+USAGE="usage: $0 <wheel.whl> | --dump <x86_64|aarch64> <objdump -dC output>"
+DUMP_IN=""
+if [ "${1:-}" = "--dump" ]; then
+  ARCH="${2:?$USAGE}"
+  DUMP_IN="${3:?$USAGE}"
+  case "$ARCH" in
+    x86_64|aarch64) ;;
+    *) echo "::error::unknown arch '$ARCH'" >&2; exit 1 ;;
+  esac
+  [ -f "$DUMP_IN" ] || { echo "::error::no dump at $DUMP_IN" >&2; exit 1; }
+else
+  WHEEL="${1:?$USAGE}"
+  case "$WHEEL" in
+    *manylinux*x86_64*|*linux_x86_64*) ARCH=x86_64 ;;
+    *manylinux*aarch64*|*linux_aarch64*) ARCH=aarch64 ;;
+    *) echo "::error::cannot infer arch from $WHEEL" >&2; exit 1 ;;
+  esac
+fi
 
 if [ "$ARCH" = aarch64 ]; then
   OBJDUMP=aarch64-linux-gnu-objdump
@@ -67,13 +82,26 @@ else
     'normalize::normalize_rgb_u8~[[:space:]](vfmadd|vcvtdq2ps)[[:space:]]'
     'features::fast::fast_block_avx2~[[:space:]](vpcmpeqb|vpsubusb)[[:space:]]'
     'features::match::hamming~[[:space:]]popcnt[[:space:]]'
+    '!features::sift::scalespace::column_row_avx2~[[:space:]]vfmadd[0-9]+ps[[:space:]]'
+    # `vmovmskps` is prefilter_avx2's own (it walks the mask bits); `vmaxps`
+    # sits in `block_max_min_avx2`, which a build may keep out of line.
+    '!features::sift::detect::prefilter_avx2~[[:space:]](vmaxps|vmovmskps)[[:space:]]'
   )
   GLOBAL_PATTERNS='[[:space:]](vpshufb|vpmaddubsw|vfmadd|vpcmpeqb|vpsubusb|vpaddw|vpmullw|vpermq|vpxor)[[:space:]]'
   GLOBAL_LABEL='AVX2'
 fi
 
-DUMP="$WORK/dis.txt"
-"$OBJDUMP" -dC --no-show-raw-insn "$SO" > "$DUMP"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+if [ -n "$DUMP_IN" ]; then
+  DUMP="$DUMP_IN"
+else
+  unzip -q -o "$WHEEL" '*.so' -d "$WORK"
+  SO=$(find "$WORK" -name 'kornia_rs*.so' | head -n1)
+  [ -n "$SO" ] || { echo "::error::no kornia_rs*.so in $WHEEL" >&2; exit 1; }
+  DUMP="$WORK/dis.txt"
+  "$OBJDUMP" -dC --no-show-raw-insn "$SO" > "$DUMP"
+fi
 
 # Single pass over the dump: build per-kernel pass/fail, plus the global
 # kornia_imgproc SIMD count. `objdump -dC` emits one function header line
@@ -92,7 +120,8 @@ awk -v gp="$GLOBAL_PATTERNS" -v out="$RESULTS" '
     for (i = 1; i <= n; i++) {
       if (lines[i] == "") continue
       split(lines[i], kv, "~")
-      paths[i] = kv[1]; pats[i] = kv[2]
+      required[i] = (substr(kv[1], 1, 1) == "!")
+      paths[i] = required[i] ? substr(kv[1], 2) : kv[1]; pats[i] = kv[2]
       sawpath[i] = 0; matched[i] = 0
       kernel_idx[++kcount] = i
     }
@@ -118,7 +147,7 @@ awk -v gp="$GLOBAL_PATTERNS" -v out="$RESULTS" '
   END {
     for (j = 1; j <= kcount; j++) {
       i = kernel_idx[j]
-      status = (!sawpath[i]) ? "notfound" : (matched[i] ? "ok" : "noasm")
+      status = (!sawpath[i]) ? (required[i] ? "missing" : "notfound") : (matched[i] ? "ok" : "noasm")
       printf "%s\t%s\t%s\n", status, paths[i], pats[i] > out
     }
     printf "global\t%d\n", global_hits > out
@@ -133,6 +162,7 @@ while IFS=$'\t' read -r status path patt; do
   case "$status" in
     ok)       echo "ok   ${ARCH}: $path"; ok=$((ok+1)) ;;
     notfound) echo "::warning::${ARCH}: no function path '$path' present in wheel (renamed? heavily inlined?)"; notfound=$((notfound+1)) ;;
+    missing)  echo "::error::${ARCH}: required kernel '$path' not present in wheel"; fail=$((fail+1)) ;;
     noasm)    echo "::error::${ARCH}: '$path' present but no body matches SIMD pattern '$patt'"; fail=$((fail+1)) ;;
     global)   GLOBAL_HITS="$path" ;;
   esac

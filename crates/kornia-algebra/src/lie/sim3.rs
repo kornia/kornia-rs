@@ -10,6 +10,10 @@
 //! Reference: Sophus library (https://github.com/strasdat/Sophus)
 
 use crate::{Mat3AF32, Mat4F32, QuatF32, Vec3AF32};
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
 
 /// Small angle threshold for Taylor series approximations.
 /// Must be large enough that f32 catastrophic cancellation is avoided in the
@@ -346,7 +350,7 @@ impl Sim3F32 {
     }
 }
 
-impl std::ops::Mul<Sim3F32> for Sim3F32 {
+impl core::ops::Mul<Sim3F32> for Sim3F32 {
     type Output = Sim3F32;
 
     fn mul(self, rhs: Sim3F32) -> Self::Output {
@@ -356,7 +360,7 @@ impl std::ops::Mul<Sim3F32> for Sim3F32 {
     }
 }
 
-impl std::ops::Mul<Vec3AF32> for Sim3F32 {
+impl core::ops::Mul<Vec3AF32> for Sim3F32 {
     type Output = Vec3AF32;
 
     fn mul(self, rhs: Vec3AF32) -> Self::Output {
@@ -427,7 +431,7 @@ mod tests {
             // 4x4 generator [[Omega + sigma*I, upsilon], [0, 0]], row-major in f64.
             let (wx, wy, wz) = (w[0] as f64, w[1] as f64, w[2] as f64);
             let s = sig as f64;
-            let gen = [
+            let generator = [
                 [s, -wz, wy, u[0] as f64],
                 [wz, s, -wx, u[1] as f64],
                 [-wy, wx, s, u[2] as f64],
@@ -445,7 +449,7 @@ mod tests {
                 for i in 0..4 {
                     for j in 0..4 {
                         let mut v = 0.0;
-                        for (m, gm) in gen.iter().enumerate() {
+                        for (m, gm) in generator.iter().enumerate() {
                             v += term[i][m] * gm[j];
                         }
                         next[i][j] = v / k as f64;

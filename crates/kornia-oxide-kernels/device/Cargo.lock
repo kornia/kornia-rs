@@ -3,23 +3,43 @@
 version = 4
 
 [[package]]
+name = "bytemuck"
+version = "1.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8efb64bd706a16a1bdde310ae86b351e4d21550d98d056f22f8a7f7a2183fec"
+
+[[package]]
 name = "cuda-device"
-version = "0.2.1"
-source = "git+https://github.com/NVIDIA/cuda-rust?rev=6d47ae49cb256a07948fb499c20c3eb9b2a96268#6d47ae49cb256a07948fb499c20c3eb9b2a96268"
+version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=32b93c104dc6e6445a9884f8e16f4862f2da951f#32b93c104dc6e6445a9884f8e16f4862f2da951f"
 dependencies = [
+ "bytemuck",
  "cuda-macros",
+ "cuda-repr",
 ]
 
 [[package]]
 name = "cuda-macros"
-version = "0.2.1"
-source = "git+https://github.com/NVIDIA/cuda-rust?rev=6d47ae49cb256a07948fb499c20c3eb9b2a96268#6d47ae49cb256a07948fb499c20c3eb9b2a96268"
+version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=32b93c104dc6e6445a9884f8e16f4862f2da951f#32b93c104dc6e6445a9884f8e16f4862f2da951f"
 dependencies = [
+ "oxide-tile-export",
  "proc-macro2",
  "quote",
  "reserved-oxide-symbols",
- "syn",
+ "syn 2.0.119",
 ]
+
+[[package]]
+name = "cuda-repr"
+version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=32b93c104dc6e6445a9884f8e16f4862f2da951f#32b93c104dc6e6445a9884f8e16f4862f2da951f"
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kornia_kernels_oxide"
@@ -27,6 +47,22 @@ version = "0.1.0"
 dependencies = [
  "cuda-device",
  "cuda-macros",
+]
+
+[[package]]
+name = "memchr"
+version = "2.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "oxide-tile-export"
+version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=32b93c104dc6e6445a9884f8e16f4862f2da951f#32b93c104dc6e6445a9884f8e16f4862f2da951f"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -49,8 +85,51 @@ dependencies = [
 
 [[package]]
 name = "reserved-oxide-symbols"
-version = "0.2.1"
-source = "git+https://github.com/NVIDIA/cuda-rust?rev=6d47ae49cb256a07948fb499c20c3eb9b2a96268#6d47ae49cb256a07948fb499c20c3eb9b2a96268"
+version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust?rev=32b93c104dc6e6445a9884f8e16f4862f2da951f#32b93c104dc6e6445a9884f8e16f4862f2da951f"
+
+[[package]]
+name = "serde"
+version = "1.0.229"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+dependencies = [
+ "serde_core",
+ "serde_derive",
+]
+
+[[package]]
+name = "serde_core"
+version = "1.0.229"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+dependencies = [
+ "serde_derive",
+]
+
+[[package]]
+name = "serde_derive"
+version = "1.0.229"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
 
 [[package]]
 name = "syn"
@@ -64,7 +143,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "syn"
+version = "3.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

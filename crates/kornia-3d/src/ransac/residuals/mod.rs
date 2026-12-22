@@ -1,25 +1,99 @@
-//! Residual kernels shared by every RANSAC path in this crate.
+//! Residual kernels shared by the two-view RANSAC presets in this crate.
 //!
 //! One module per residual type ([`sampson`] for F/E, [`transfer`] for H).
 //! Each owns the only scalar formula for its residual, one arithmetic core per
-//! ISA (NEON on aarch64, AVX2+FMA on x86_64, scalar elsewhere), loads for the
-//! two point layouts the callers keep ([`Points::Aos`] for the generic
-//! estimators' `Match2d2d` slices, [`Points::Soa`] for the two-view presets),
-//! and the epilogues those callers need. Scalar and SIMD results may differ
-//! by FMA rounding, nothing else, and never in a degenerate guard's decision:
-//! the scalar Sampson code performs the active SIMD core's exact operations,
-//! so Sampson residuals are bit-identical in every path (see [`sampson`]),
-//! and the scalar H code rounds `w` as the H kernel does (see [`transfer`]).
+//! ISA (NEON on aarch64, AVX2+FMA on x86_64, scalar elsewhere), SoA coordinate
+//! loads ([`Soa`]), and the epilogues the presets need. Scalar and SIMD
+//! results may differ by FMA rounding, nothing else, and never in a degenerate
+//! guard's decision: the scalar Sampson code performs the active SIMD core's
+//! exact operations, so Sampson residuals are bit-identical in every path (see
+//! [`sampson`]), and the scalar H code rounds `w` as the H kernel does (see
+//! [`transfer`]).
 
 pub(crate) mod sampson;
 pub(crate) mod transfer;
 
 use kornia_algebra::{Mat3F64, Vec2F64};
 
-use crate::ransac::Match2d2d;
-
 /// Row-major entries of a 3×3 model matrix.
 pub(crate) type Coeffs = [f64; 9];
+
+/// Correspondences per chunk of the bounded scorers, a multiple of every
+/// SIMD lane width.
+const SCORE_CHUNK: usize = 64;
+
+/// End of the bounded scorers' next chunk from `start`, with `count` inliers
+/// so far: even an all-outlier prefix cannot lose before `n - best_count`, so
+/// the first chunk runs that far. Needs `count + n >= best_count`.
+#[inline]
+fn chunk_end(count: usize, n: usize, best_count: usize, start: usize) -> usize {
+    (count + n - best_count)
+        .next_multiple_of(SCORE_CHUNK)
+        .max(start + SCORE_CHUNK)
+        .min(n)
+}
+
+/// Score in input order, stopping once even perfect remaining matches cannot
+/// win. On equal support, only a strictly smaller residual sum wins. Chunk
+/// boundaries must preserve the SIMD lane grouping of an exhaustive pass.
+#[inline]
+fn score_bounded(
+    n: usize,
+    best_count: usize,
+    best_sum: f64,
+    mut score_range: impl FnMut(usize, usize, &mut usize, &mut f64),
+) -> Option<(usize, f64)> {
+    let (mut count, mut sum, mut start) = (0, 0.0, 0);
+    loop {
+        let possible = count + (n - start);
+        if possible < best_count || (possible == best_count && sum >= best_sum) {
+            return None;
+        }
+        if start == n {
+            return Some((count, sum));
+        }
+        let end = chunk_end(count, n, best_count, start);
+        score_range(start, end, &mut count, &mut sum);
+        start = end;
+    }
+}
+
+/// [`score_bounded`] in two passes, for scorers whose residual sum is a
+/// serial chain of dependent adds. `count_range` counts inliers without
+/// summing residuals or writing the mask, in the same chunks, stopping once
+/// even perfect remaining matches cannot reach `best_count`. Only a candidate
+/// that reaches it pays for `score_full` (count, mask and residual sum in
+/// index order over all `n` correspondences); most candidates lose on count
+/// and never need their sum or mask.
+///
+/// Returns what [`score_bounded`] returns: inlier residuals are non-negative,
+/// so a partial sum never exceeds the full one, and a tie that
+/// [`score_bounded`] prunes part-way also fails the final comparison. After
+/// `None`, the mask is untouched if the candidate fell short of `best_count`
+/// and holds its inliers if it tied and lost on the sum.
+#[inline]
+fn score_two_pass(
+    n: usize,
+    best_count: usize,
+    best_sum: f64,
+    mut count_range: impl FnMut(usize, usize, &mut usize),
+    score_full: impl FnOnce() -> (usize, f64),
+) -> Option<(usize, f64)> {
+    let (mut count, mut start) = (0, 0);
+    while start < n {
+        if count + (n - start) < best_count {
+            return None;
+        }
+        let end = chunk_end(count, n, best_count, start);
+        count_range(start, end, &mut count);
+        start = end;
+    }
+    if count < best_count {
+        return None;
+    }
+    let (count, sum) = score_full();
+    (count > best_count || sum < best_sum).then_some((count, sum))
+}
 
 /// Row-major coefficients of `m`, the layout every kernel takes.
 #[inline]
@@ -42,12 +116,27 @@ pub(crate) fn use_avx2_fma(has_avx2: bool, has_fma: bool) -> bool {
     has_avx2 && has_fma
 }
 
-/// Whether this CPU runs the x86_64 AVX2+FMA kernels.
+/// Whether this CPU runs the x86_64 AVX2+FMA kernels (these and the PnP
+/// reprojection scorer's).
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn x86_simd() -> bool {
+pub(crate) fn x86_simd() -> bool {
     let f = kornia_imgproc::simd::cpu_features();
     use_avx2_fma(f.has_avx2, f.has_fma)
+}
+
+/// Whether this CPU runs the SIMD kernels: this module's and the PnP
+/// reprojection scorer's. Always on aarch64 (NEON), on x86_64 when the CPU has
+/// AVX2 and FMA, never elsewhere.
+#[inline]
+pub(crate) fn has_simd_kernels() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    let has = true;
+    #[cfg(target_arch = "x86_64")]
+    let has = x86_simd();
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let has = false;
+    has
 }
 
 /// Correspondences as four coordinate slices of one common length.
@@ -88,59 +177,28 @@ impl<'a> Soa<'a> {
             x2_y: &self.x2_y[start..end],
         }
     }
-}
-
-/// Correspondences in either layout the callers keep.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Points<'a> {
-    /// `Match2d2d` rows (generic estimators).
-    Aos(&'a [Match2d2d]),
-    /// Coordinate slices (two-view presets).
-    Soa(Soa<'a>),
-}
-
-impl<'a> Points<'a> {
-    /// Number of correspondences.
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Points::Aos(s) => s.len(),
-            Points::Soa(s) => s.len(),
-        }
-    }
 
     /// Correspondence `i` as `(x1, x2)`.
     #[inline]
     fn pair(&self, i: usize) -> (Vec2F64, Vec2F64) {
-        match self {
-            Points::Aos(s) => (s[i].x1, s[i].x2),
-            Points::Soa(s) => (
-                Vec2F64::new(s.x1_x[i], s.x1_y[i]),
-                Vec2F64::new(s.x2_x[i], s.x2_y[i]),
-            ),
-        }
+        (
+            Vec2F64::new(self.x1_x[i], self.x1_y[i]),
+            Vec2F64::new(self.x2_x[i], self.x2_y[i]),
+        )
     }
 
     /// Raw pointers for the SIMD loads, valid for `len()` correspondences.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[inline]
     fn raw(&self) -> Raw {
-        match self {
-            Points::Aos(s) => Raw {
-                aos: true,
-                ptr: [s.as_ptr() as *const f64; 4],
-                len: s.len(),
-            },
-            Points::Soa(s) => Raw {
-                aos: false,
-                ptr: [
-                    s.x1_x.as_ptr(),
-                    s.x1_y.as_ptr(),
-                    s.x2_x.as_ptr(),
-                    s.x2_y.as_ptr(),
-                ],
-                len: s.len(),
-            },
+        Raw {
+            ptr: [
+                self.x1_x.as_ptr(),
+                self.x1_y.as_ptr(),
+                self.x2_x.as_ptr(),
+                self.x2_y.as_ptr(),
+            ],
+            len: self.len(),
         }
     }
 }
@@ -150,25 +208,11 @@ pub(crate) fn split_xy(pts: &[Vec2F64]) -> (Vec<f64>, Vec<f64>) {
     pts.iter().map(|p| (p.x, p.y)).unzip()
 }
 
-// The AoS loads read each `Match2d2d` as `[x1.x, x1.y, x2.x, x2.y]`.
-// `Match2d2d` is `#[repr(C)]` but `Vec2F64` is not, so check both layouts.
-const _: () = {
-    use std::mem::{offset_of, size_of};
-    const F: usize = size_of::<f64>();
-    assert!(size_of::<Vec2F64>() == 2 * F);
-    assert!(offset_of!(Vec2F64, x) == 0 && offset_of!(Vec2F64, y) == F);
-    assert!(size_of::<Match2d2d>() == 4 * F);
-    assert!(offset_of!(Match2d2d, x1) == 0 && offset_of!(Match2d2d, x2) == 2 * F);
-};
-
-/// Layout-erased view of [`Points`] for the SIMD loads. With `aos`, `ptr[0]`
-/// points at `len` consecutive `Match2d2d`, each four f64 in the order
-/// `x1.x, x1.y, x2.x, x2.y` (checked at compile time above); otherwise `ptr`
-/// holds the four coordinate slices of length `len`.
+/// Raw pointer view of [`Soa`] for the SIMD loads: four coordinate slices of
+/// length `len`.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 struct Raw {
-    aos: bool,
     ptr: [*const f64; 4],
     len: usize,
 }
@@ -188,22 +232,15 @@ mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn load(p: &Raw, i: usize) -> [float64x2_t; 4] {
-        // SAFETY: the caller guarantees two correspondences at `i`. AoS rows
-        // are 4 consecutive f64 (layout asserted at compile time above),
-        // which `vld4q_f64` de-interleaves; SoA slices are each read two
-        // lanes at `i`.
+        // SAFETY: the caller guarantees two correspondences at `i` in each
+        // coordinate slice.
         unsafe {
-            if p.aos {
-                let v = vld4q_f64(p.ptr[0].add(4 * i));
-                [v.0, v.1, v.2, v.3]
-            } else {
-                [
-                    vld1q_f64(p.ptr[0].add(i)),
-                    vld1q_f64(p.ptr[1].add(i)),
-                    vld1q_f64(p.ptr[2].add(i)),
-                    vld1q_f64(p.ptr[3].add(i)),
-                ]
-            }
+            [
+                vld1q_f64(p.ptr[0].add(i)),
+                vld1q_f64(p.ptr[1].add(i)),
+                vld1q_f64(p.ptr[2].add(i)),
+                vld1q_f64(p.ptr[3].add(i)),
+            ]
         }
     }
 
@@ -212,6 +249,28 @@ mod neon {
     #[target_feature(enable = "neon")]
     pub(super) fn broadcast(c: &super::Coeffs) -> [float64x2_t; 9] {
         c.map(|v| vdupq_n_f64(v))
+    }
+
+    /// The scorers' epilogue for two lanes, without a branch: returns the
+    /// inlier flags `keep` (all ones for an inlier) of residuals `r`, adds
+    /// the inliers to `count` and their residuals to `sum` in lane order,
+    /// `+0.0` for the others (see [`super::kept_residual`]).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) fn epilogue(
+        r: float64x2_t,
+        keep: uint64x2_t,
+        count: &mut usize,
+        sum: &mut f64,
+    ) -> [bool; LANES] {
+        let kept = vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(r), keep));
+        *count += vaddvq_u64(vshrq_n_u64::<63>(keep)) as usize;
+        *sum += vgetq_lane_f64::<0>(kept);
+        *sum += vgetq_lane_f64::<1>(kept);
+        [
+            vgetq_lane_u64::<0>(keep) != 0,
+            vgetq_lane_u64::<1>(keep) != 0,
+        ]
     }
 }
 
@@ -231,34 +290,15 @@ mod avx2 {
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn load(p: &Raw, i: usize) -> [__m256d; 4] {
-        // SAFETY: the caller guarantees four correspondences at `i`. AoS:
-        // four `Match2d2d` rows are four 256-bit loads, transposed 4×4 into
-        // coordinate lanes. SoA: four lanes of each slice.
+        // SAFETY: the caller guarantees four correspondences at `i` in each
+        // coordinate slice.
         unsafe {
-            if p.aos {
-                let base = p.ptr[0].add(4 * i);
-                let a = _mm256_loadu_pd(base);
-                let b = _mm256_loadu_pd(base.add(4));
-                let c = _mm256_loadu_pd(base.add(8));
-                let d = _mm256_loadu_pd(base.add(12));
-                let t0 = _mm256_unpacklo_pd(a, b);
-                let t1 = _mm256_unpackhi_pd(a, b);
-                let t2 = _mm256_unpacklo_pd(c, d);
-                let t3 = _mm256_unpackhi_pd(c, d);
-                [
-                    _mm256_permute2f128_pd::<0x20>(t0, t2),
-                    _mm256_permute2f128_pd::<0x20>(t1, t3),
-                    _mm256_permute2f128_pd::<0x31>(t0, t2),
-                    _mm256_permute2f128_pd::<0x31>(t1, t3),
-                ]
-            } else {
-                [
-                    _mm256_loadu_pd(p.ptr[0].add(i)),
-                    _mm256_loadu_pd(p.ptr[1].add(i)),
-                    _mm256_loadu_pd(p.ptr[2].add(i)),
-                    _mm256_loadu_pd(p.ptr[3].add(i)),
-                ]
-            }
+            [
+                _mm256_loadu_pd(p.ptr[0].add(i)),
+                _mm256_loadu_pd(p.ptr[1].add(i)),
+                _mm256_loadu_pd(p.ptr[2].add(i)),
+                _mm256_loadu_pd(p.ptr[3].add(i)),
+            ]
         }
     }
 
@@ -269,6 +309,47 @@ mod avx2 {
         c.map(|v| _mm256_set1_pd(v))
     }
 
+    /// The inlier flags and inlier count of each four-lane `movemask`. The
+    /// AVX2+FMA feature set the kernels are compiled for does not include
+    /// POPCNT.
+    const LANE_FLAGS: [([bool; LANES], u8); 16] = {
+        let mut table = [([false; LANES], 0u8); 16];
+        let mut bits = 0;
+        while bits < 16 {
+            let mut lane = 0;
+            while lane < LANES {
+                table[bits].0[lane] = (bits >> lane) & 1 == 1;
+                lane += 1;
+            }
+            table[bits].1 = (bits as u32).count_ones() as u8;
+            bits += 1;
+        }
+        table
+    };
+
+    /// The scorers' epilogue for four lanes, without a branch: returns the
+    /// inlier flags `keep` (all ones for an inlier) of residuals `r`, adds
+    /// the inliers to `count` and their residuals to `sum` in lane order,
+    /// `+0.0` for the others (see [`super::kept_residual`]).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn epilogue(
+        r: __m256d,
+        keep: __m256d,
+        count: &mut usize,
+        sum: &mut f64,
+    ) -> [bool; LANES] {
+        let (flags, inliers) = LANE_FLAGS[(_mm256_movemask_pd(keep) & 0xf) as usize];
+        *count += usize::from(inliers);
+        let mut kept = [0.0f64; LANES];
+        // SAFETY: `kept` holds four lanes; `storeu` needs no alignment.
+        unsafe { _mm256_storeu_pd(kept.as_mut_ptr(), _mm256_and_pd(r, keep)) };
+        for r in kept {
+            *sum += r;
+        }
+        flags
+    }
+
     /// Sum of four 64-bit lane counters.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
@@ -276,6 +357,18 @@ mod avx2 {
         let pair = _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
         (_mm_cvtsi128_si64(pair) + _mm_extract_epi64::<1>(pair)) as usize
     }
+}
+
+/// `r` where `keep`, `+0.0` otherwise, without a branch: the scorers add it
+/// to their residual sum. Under round-to-nearest a sum is `-0.0` only when
+/// both addends are, so a sum that starts at `+0.0` is never `-0.0`, whatever
+/// the signs of the residuals. Inlier residuals are finite and non-negative,
+/// so the sum is never NaN either (at worst it overflows to `+∞`), and adding
+/// `+0.0` to it for an outlier leaves its bits unchanged: the sum equals one
+/// that adds only the inliers, in the same order.
+#[inline(always)]
+fn kept_residual(r: f64, keep: bool) -> f64 {
+    f64::from_bits(r.to_bits() & u64::from(keep).wrapping_neg())
 }
 
 /// Inclusive inlier test with the "non-finite is never an inlier" rule:
@@ -294,6 +387,116 @@ fn inclusive_cutoff(thresh: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A residual's `score_range`: scores `pts` against a cutoff already
+    /// passed through [`inclusive_cutoff`].
+    pub(super) type ScoreRange = fn(&Coeffs, Soa<'_>, f64, &mut [bool], &mut usize, &mut f64);
+    /// A residual's `score_inclusive`.
+    pub(super) type FullScore = fn(&Coeffs, Soa<'_>, f64, &mut [bool]) -> (usize, f64);
+    /// A residual's `score_inclusive_bounded`.
+    pub(super) type BoundedScore =
+        fn(&Coeffs, Soa<'_>, f64, &mut [bool], usize, f64) -> Option<(usize, f64)>;
+
+    /// Checks a residual's exhaustive and bounded scorers against
+    /// `reference`, the branchy `score_range` they had before: the same
+    /// mask, count and residual-sum bits, and, against incumbents below, at
+    /// and above that score, the same `None` or `Some` with the same sum bits
+    /// and the same mask from the same patterned start (so the same chunks
+    /// were scored). Where `two_pass(best_count, n)` holds (the bounded
+    /// scorer counts first against that incumbent, see `score_two_pass`),
+    /// the mask after `None` is unspecified and is not compared.
+    ///
+    /// Runs on the first `n` correspondences of `cols` for `n` in `1..=8`,
+    /// where the scalar tail's residuals make up most of the sum, so its
+    /// summation order shows in the sum's bits, and for the last four
+    /// lengths, so the tail takes every length below the lane width. Every
+    /// candidate is checked at `preset` and at fixed thresholds (zero,
+    /// infinite and NaN included); the first one also at each
+    /// correspondence's own residual and the float below it, as a SIMD lane
+    /// and as the scalar tail compute it (every correspondence at the full
+    /// length, the last four of each shorter prefix).
+    pub(super) fn assert_epilogues_match_reference(
+        name: &str,
+        (full, bounded, reference): (FullScore, BoundedScore, ScoreRange),
+        candidates: &[Coeffs],
+        preset: f64,
+        cols: &[Vec<f64>; 4],
+        two_pass: fn(usize, usize) -> bool,
+    ) {
+        let [x1_x, x1_y, x2_x, x2_y] = cols;
+        let all = Soa::new(x1_x, x1_y, x2_x, x2_y);
+        let len = all.len();
+        let bits = |(count, sum): (usize, f64)| (count, sum.to_bits());
+        let check = |c: &Coeffs, pts: Soa<'_>, thresh_sq: f64| {
+            let n = pts.len();
+            let at = format!("{name}, n = {n}, threshold {thresh_sq}, model {c:?}");
+            let cutoff = inclusive_cutoff(thresh_sq);
+            let (mut mask, mut expect) = (vec![false; n], vec![true; n]);
+            let got = full(c, pts, thresh_sq, &mut mask);
+            let (mut count, mut sum) = (0, 0.0);
+            reference(c, pts, cutoff, &mut expect, &mut count, &mut sum);
+            assert_eq!(bits(got), bits((count, sum)), "{at}");
+            assert_eq!(mask, expect, "{at}");
+            for (best_count, best_sum) in [
+                (0, f64::INFINITY),
+                (count.saturating_sub(1), sum),
+                (count, sum),
+                (count, sum.next_up()),
+                (count + 1, 0.0),
+                (n / 2, f64::MAX),
+            ] {
+                mask = (0..n).map(|i| i % 3 == 0).collect();
+                expect.clone_from(&mask);
+                let got = bounded(c, pts, thresh_sq, &mut mask, best_count, best_sum);
+                let want = score_bounded(n, best_count, best_sum, |start, end, count, sum| {
+                    let range = &mut expect[start..end];
+                    reference(c, pts.slice(start, end), cutoff, range, count, sum);
+                });
+                let at = format!("{at}, incumbent ({best_count}, {best_sum})");
+                assert_eq!(got.map(bits), want.map(bits), "{at}");
+                // After `None` a two-pass scorer's mask is unspecified: it is
+                // untouched when the count falls short, while the reference
+                // marks the chunks it scored.
+                if got.is_some() || !two_pass(best_count, n) {
+                    assert_eq!(mask, expect, "{at}");
+                }
+            }
+        };
+        // Correspondence `i`'s residual under `c`, alone (the scalar tail)
+        // and in lane 0 of a group padded with NaN, which is never an
+        // inlier; `None` when it is not finite.
+        let own_residuals = |c: &Coeffs, i: usize| {
+            let alone = |n: usize| {
+                let pad = |v: &Vec<f64>| {
+                    let mut lane = vec![f64::NAN; n];
+                    lane[0] = v[i];
+                    lane
+                };
+                let [a, b, c2, d] = [pad(x1_x), pad(x1_y), pad(x2_x), pad(x2_y)];
+                let (mut count, mut sum) = (0, 0.0);
+                let pts = Soa::new(&a, &b, &c2, &d);
+                reference(c, pts, f64::MAX, &mut vec![false; n], &mut count, &mut sum);
+                (count == 1).then_some(sum)
+            };
+            [alone(1), alone(4)].into_iter().flatten()
+        };
+        let fixed = [0.0, 0.25, 9.0, 1e4, f64::INFINITY, f64::NAN];
+        for n in (1..=8).chain(len - 3..=len) {
+            let pts = all.slice(0, n);
+            for c in candidates {
+                for t in std::iter::once(preset).chain(fixed) {
+                    check(c, pts, t);
+                }
+            }
+            let swept = if n == len { 0 } else { n.saturating_sub(4) };
+            for i in swept..n {
+                for r in own_residuals(&candidates[0], i) {
+                    check(&candidates[0], pts, r);
+                    check(&candidates[0], pts, r.next_down());
+                }
+            }
+        }
+    }
 
     #[test]
     fn avx2_needs_fma() {

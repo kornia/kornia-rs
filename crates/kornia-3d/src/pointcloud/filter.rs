@@ -35,9 +35,9 @@
 use std::borrow::Cow;
 use std::num::NonZero;
 
+use crate::parallel::prelude::*;
 use kiddo::immutable::float::kdtree::ImmutableKdTree;
 use kiddo::SquaredEuclidean;
-use rayon::prelude::*;
 
 use super::{PointCloud, PointCloudView};
 use grid::CellGrid;
@@ -59,12 +59,20 @@ const KNN_GRID_MIN_POINTS: usize = 1024;
 /// neighbours: the `k`-NN ball fills under a quarter of a cell of that load.
 const KNN_CELL_LOAD_DIVISOR: usize = 2;
 
-type KdTree = ImmutableKdTree<f64, u32, 3, KD_BUCKET>;
+pub(crate) type KdTree = ImmutableKdTree<f64, u32, 3, KD_BUCKET>;
 
 /// Errors of the point cloud filters.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum FilterError {
+    /// A neighbourhood must have at least three samples to define a plane.
+    #[error("neighbourhood size {0} must be at least 3 and at most the cloud's {1} points")]
+    InvalidNormalNeighbourhood(usize, usize),
+
+    /// A search that requires finite coordinates encountered an invalid point.
+    #[error("point {0} has a non-finite coordinate")]
+    NonFinitePoint(usize),
+
     /// The search radius is not finite and positive, or its square
     /// overflows `f64`.
     #[error("radius must be finite and positive, got {0}")]
@@ -111,29 +119,52 @@ pub enum FilterError {
 /// Largest cloud the filters accept: indices are `u32`.
 pub const MAX_FILTER_POINTS: usize = u32::MAX as usize;
 
+/// A color or normal attribute whose length does not match the point count.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AttributeLengthMismatch {
+    /// `"colors"` or `"normals"`.
+    pub(crate) attribute: &'static str,
+    /// Entries of the attribute.
+    pub(crate) len: usize,
+    /// Points in the cloud.
+    pub(crate) expected: usize,
+}
+
+/// Returns the first attribute whose length does not match the point count.
+pub(crate) fn attribute_length_mismatch(cloud: &PointCloud) -> Option<AttributeLengthMismatch> {
+    let expected = cloud.len();
+    if let Some(colors) = cloud.colors()
+        && colors.len() != expected
+    {
+        return Some(AttributeLengthMismatch {
+            attribute: "colors",
+            len: colors.len(),
+            expected,
+        });
+    }
+    if let Some(normals) = cloud.normals()
+        && normals.len() != expected
+    {
+        return Some(AttributeLengthMismatch {
+            attribute: "normals",
+            len: normals.len(),
+            expected,
+        });
+    }
+    None
+}
+
 /// Checks that `cloud`'s colors and normals, when present, have one entry
 /// per point.
 pub(crate) fn check_attributes(cloud: &PointCloud) -> Result<(), FilterError> {
-    let expected = cloud.len();
-    if let Some(c) = cloud.colors() {
-        if c.len() != expected {
-            return Err(FilterError::AttributeLengthMismatch {
-                attribute: "colors",
-                len: c.len(),
-                expected,
-            });
-        }
+    match attribute_length_mismatch(cloud) {
+        Some(mismatch) => Err(FilterError::AttributeLengthMismatch {
+            attribute: mismatch.attribute,
+            len: mismatch.len,
+            expected: mismatch.expected,
+        }),
+        None => Ok(()),
     }
-    if let Some(n) = cloud.normals() {
-        if n.len() != expected {
-            return Err(FilterError::AttributeLengthMismatch {
-                attribute: "normals",
-                len: n.len(),
-                expected,
-            });
-        }
-    }
-    Ok(())
 }
 
 /// The finite points of a cloud that has non-finite ones, compacted in
@@ -242,7 +273,7 @@ pub struct OutlierFilter {
     search: SearchScratch,
 }
 
-fn check_len(len: usize) -> Result<(), FilterError> {
+pub(super) fn check_len(len: usize) -> Result<(), FilterError> {
     if len > MAX_FILTER_POINTS {
         return Err(FilterError::TooManyPoints {
             len,

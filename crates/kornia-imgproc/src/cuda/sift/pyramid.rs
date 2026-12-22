@@ -46,7 +46,7 @@
 //!   breaks parity with the reference, so a neighbour that silently omits it is
 //!   the same name-collision trap this section exists to warn about.
 //! * It is coupled to the octave geometry: the pipeline's `cw / 2` integer
-//!   truncation, which the CPU twin mirrors and the oracle tests pin. Publishing
+//!   truncation, which the CPU twin mirrors and the OpenCV tests pin. Publishing
 //!   it means publishing that truncation as a contract.
 //! * It has exactly one caller and no prospect of a second.
 //!
@@ -582,39 +582,16 @@ pub fn launch_sift_blur_v_dog_cuda(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cuda::color::test_utils::default_stream;
+    use crate::cuda::color::test_utils::{default_stream, pattern_f32};
     use crate::cuda::sift::{gaussian_kernel_f32, SiftCudaConfig};
 
-    /// Load an oracle dump written by the reference dumper:
-    /// `[i32 rows][i32 cols][rows*cols f32]`.
-    fn load_dump(path: &str) -> Option<(usize, usize, Vec<f32>)> {
-        let bytes = std::fs::read(path).ok()?;
-        let rows = i32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-        let cols = i32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-        let data = bytes[8..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .take(rows * cols)
-            .collect::<Vec<f32>>();
-        assert_eq!(data.len(), rows * cols, "truncated dump: {path}");
-        Some((rows, cols, data))
-    }
-
-    /// Directory of reference dumps; tests that need it are skipped when unset
-    /// so the suite still runs on machines without the oracle.
-    /// All oracle directories to verify against, colon-separated in
-    /// `KORNIA_SIFT_ORACLE`. Verifying a single image hides bugs that only
-    /// appear at odd dimensions, tiny sizes, or saturated/low-texture content.
-    fn oracle_dirs() -> Vec<String> {
-        std::env::var("KORNIA_SIFT_ORACLE")
-            .ok()
-            .map(|v| {
-                v.split(':')
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default()
+    /// A deterministic plane in [0, 255]: the kernels below are compared with
+    /// each other, so any content will do. 157x117 is a multiple of no tile or
+    /// block size, so the kernels' row tails and partial blocks run.
+    fn test_plane() -> (usize, usize, Vec<f32>) {
+        let (w, h) = (157usize, 117usize);
+        let plane = pattern_f32(w * h).into_iter().map(|v| v * 255.0).collect();
+        (h, w, plane)
     }
 
     fn assert_bit_equal(got: &[f32], want: &[f32], label: &str) {
@@ -641,489 +618,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn upsample2x_matches_reference_bitwise() {
-        let dirs = oracle_dirs();
-        if dirs.is_empty() {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        }
-        for dir in dirs {
-            eprintln!("  [upsample2x_matches_reference_bitwise] {dir}");
-            upsample2x_matches_reference_bitwise_for(&dir);
-        }
-    }
-
-    fn upsample2x_matches_reference_bitwise_for(dir: &str) {
-        let (sh, sw, src) = load_dump(&format!("{dir}/gray_fpt.f32")).expect("gray_fpt dump");
-        let (dh, dw, want) = load_dump(&format!("{dir}/dbl.f32")).expect("dbl dump");
-        assert_eq!((dh, dw), (sh * 2, sw * 2));
-
-        let stream = default_stream();
-        let ctx = &stream.context();
-        let d_src = stream.clone_htod(&src).unwrap();
-        let mut d_dst = stream.alloc_zeros::<f32>(dh * dw).unwrap();
-        launch_sift_upsample2x_cuda(ctx, &stream, &d_src, &mut d_dst, sw as u32, sh as u32)
-            .unwrap();
-        let got = stream.clone_dtoh(&d_dst).unwrap();
-
-        assert_bit_equal(&got, &want, "upsample2x");
-    }
-
-    #[test]
-    fn separable_blur_matches_reference_bitwise() {
-        let dirs = oracle_dirs();
-        if dirs.is_empty() {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        }
-        for dir in dirs {
-            eprintln!("  [separable_blur_matches_reference_bitwise] {dir}");
-            separable_blur_matches_reference_bitwise_for(&dir);
-        }
-    }
-
-    fn separable_blur_matches_reference_bitwise_for(dir: &str) {
-        let (h, w, src) = load_dump(&format!("{dir}/dbl.f32")).expect("dbl dump");
-        let (bh, bw, want) = load_dump(&format!("{dir}/base.f32")).expect("base dump");
-        assert_eq!((bh, bw), (h, w));
-
-        let cfg = SiftCudaConfig::default();
-        let sigma = cfg.base_sig_diff() as f64;
-        let ksize = crate::cuda::sift::gaussian_ksize(sigma);
-        let gk = gaussian_kernel_f32(ksize, sigma);
-
-        let stream = default_stream();
-        let ctx = &stream.context();
-        let d_src = stream.clone_htod(&src).unwrap();
-        let mut d_tmp = stream.alloc_zeros::<f32>(h * w).unwrap();
-        let mut d_dst = stream.alloc_zeros::<f32>(h * w).unwrap();
-
-        launch_sift_blur_h_cuda(ctx, &stream, &d_src, &mut d_tmp, w as u32, h as u32, &gk).unwrap();
-        launch_sift_blur_v_cuda(ctx, &stream, &d_tmp, &mut d_dst, w as u32, h as u32, &gk).unwrap();
-        let got = stream.clone_dtoh(&d_dst).unwrap();
-
-        assert_bit_equal(&got, &want, "separable gaussian blur");
-    }
-
-    #[test]
-    fn octave_downsample_matches_reference_bitwise() {
-        let dirs = oracle_dirs();
-        if dirs.is_empty() {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        }
-        for dir in dirs {
-            eprintln!("  [octave_downsample_matches_reference_bitwise] {dir}");
-            octave_downsample_matches_reference_bitwise_for(&dir);
-        }
-    }
-
-    fn octave_downsample_matches_reference_bitwise_for(dir: &str) {
-        // The base of octave 1 is the nearest-subsample of octave 0's layer
-        // `n_octave_layers`.
-        let n = SiftCudaConfig::default().n_octave_layers;
-        let (sh, sw, src) = load_dump(&format!("{dir}/gauss_o0_l{n}.f32")).expect("src layer");
-        let (dh, dw, want) = load_dump(&format!("{dir}/gauss_o1_l0.f32")).expect("dst layer");
-
-        let stream = default_stream();
-        let ctx = &stream.context();
-        let d_src = stream.clone_htod(&src).unwrap();
-        let mut d_dst = stream.alloc_zeros::<f32>(dh * dw).unwrap();
-        launch_sift_downsample_nearest_cuda(
-            ctx, &stream, &d_src, &mut d_dst, sw as u32, sh as u32, dw as u32, dh as u32,
-        )
-        .unwrap();
-        let got = stream.clone_dtoh(&d_dst).unwrap();
-
-        assert_bit_equal(&got, &want, "octave downsample");
-    }
-
-    #[test]
-    fn full_gaussian_pyramid_matches_reference_bitwise() {
-        let dirs = oracle_dirs();
-        if dirs.is_empty() {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        }
-        for dir in dirs {
-            eprintln!("  [full_gaussian_pyramid_matches_reference_bitwise] {dir}");
-            full_gaussian_pyramid_matches_reference_bitwise_for(&dir);
-        }
-    }
-
-    fn full_gaussian_pyramid_matches_reference_bitwise_for(dir: &str) {
-        let cfg = SiftCudaConfig::default();
-        let sigmas = cfg.layer_sigmas();
-        let layers = cfg.n_octave_layers + 3;
-        let stream = default_stream();
-        let ctx = &stream.context();
-
-        // Build the base image from the raw f32 input rather than loading it,
-        // so the upsample and the base-image blur sigma are both under test.
-        // Loading `base.f32` here previously masked a wrong `base_sig_diff`.
-        let (gh, gw, gray) = load_dump(&format!("{dir}/gray_fpt.f32")).expect("gray_fpt dump");
-        let (bh, bw) = (gh * 2, gw * 2);
-        let base = {
-            let d_gray = stream.clone_htod(&gray).unwrap();
-            let mut d_dbl = stream.alloc_zeros::<f32>(bh * bw).unwrap();
-            launch_sift_upsample2x_cuda(ctx, &stream, &d_gray, &mut d_dbl, gw as u32, gh as u32)
-                .unwrap();
-
-            let sigma = cfg.base_sig_diff() as f64;
-            let gk = gaussian_kernel_f32(crate::cuda::sift::gaussian_ksize(sigma), sigma);
-            let mut d_tmp = stream.alloc_zeros::<f32>(bh * bw).unwrap();
-            let mut d_base = stream.alloc_zeros::<f32>(bh * bw).unwrap();
-            launch_sift_blur_h_cuda(ctx, &stream, &d_dbl, &mut d_tmp, bw as u32, bh as u32, &gk)
-                .unwrap();
-            launch_sift_blur_v_cuda(ctx, &stream, &d_tmp, &mut d_base, bw as u32, bh as u32, &gk)
-                .unwrap();
-            stream.clone_dtoh(&d_base).unwrap()
-        };
-        let (_, _, want_base) = load_dump(&format!("{dir}/base.f32")).expect("base dump");
-        assert_bit_equal(&base, &want_base, "base image");
-
-        let n_octaves = cfg.n_octaves(bh.min(bw));
-
-        let mut cur = base;
-        let (mut ch, mut cw) = (bh, bw);
-
-        for o in 0..n_octaves {
-            if o > 0 {
-                // Octave base: subsample layer `n_octave_layers` of the previous octave.
-                let (ph, pw, prev) = load_dump(&format!(
-                    "{dir}/gauss_o{}_l{}.f32",
-                    o - 1,
-                    cfg.n_octave_layers
-                ))
-                .expect("prev layer");
-                let (nh, nw) = (ph / 2, pw / 2);
-                let d_src = stream.clone_htod(&prev).unwrap();
-                let mut d_dst = stream.alloc_zeros::<f32>(nh * nw).unwrap();
-                launch_sift_downsample_nearest_cuda(
-                    ctx, &stream, &d_src, &mut d_dst, pw as u32, ph as u32, nw as u32, nh as u32,
-                )
-                .unwrap();
-                cur = stream.clone_dtoh(&d_dst).unwrap();
-                ch = nh;
-                cw = nw;
-            }
-
-            let (wh, ww, want) = load_dump(&format!("{dir}/gauss_o{o}_l0.f32")).expect("layer 0");
-            assert_eq!((wh, ww), (ch, cw), "octave {o} layer 0 size");
-            assert_bit_equal(&cur, &want, &format!("gauss_o{o}_l0"));
-
-            for (i, &sigma_i) in sigmas.iter().enumerate().take(layers).skip(1) {
-                let ksize = crate::cuda::sift::gaussian_ksize(sigma_i);
-                let gk = gaussian_kernel_f32(ksize, sigma_i);
-
-                let d_src = stream.clone_htod(&cur).unwrap();
-                let mut d_tmp = stream.alloc_zeros::<f32>(ch * cw).unwrap();
-                let mut d_dst = stream.alloc_zeros::<f32>(ch * cw).unwrap();
-                launch_sift_blur_h_cuda(
-                    ctx, &stream, &d_src, &mut d_tmp, cw as u32, ch as u32, &gk,
-                )
-                .unwrap();
-                launch_sift_blur_v_cuda(
-                    ctx, &stream, &d_tmp, &mut d_dst, cw as u32, ch as u32, &gk,
-                )
-                .unwrap();
-                cur = stream.clone_dtoh(&d_dst).unwrap();
-
-                let (_, _, want) =
-                    load_dump(&format!("{dir}/gauss_o{o}_l{i}.f32")).expect("layer dump");
-                assert_bit_equal(&cur, &want, &format!("gauss_o{o}_l{i}"));
-            }
-        }
-    }
-
-    #[test]
-    fn dog_pyramid_matches_reference_bitwise() {
-        let dirs = oracle_dirs();
-        if dirs.is_empty() {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        }
-        for dir in dirs {
-            eprintln!("  [dog_pyramid_matches_reference_bitwise] {dir}");
-            dog_pyramid_matches_reference_bitwise_for(&dir);
-        }
-    }
-
-    fn dog_pyramid_matches_reference_bitwise_for(dir: &str) {
-        let cfg = SiftCudaConfig::default();
-        let stream = default_stream();
-        let ctx = &stream.context();
-
-        let base_dim = {
-            let (h, w, _) = load_dump(&format!("{dir}/base.f32")).expect("base dump");
-            h.min(w)
-        };
-        let mut checked = 0usize;
-        for o in 0..cfg.n_octaves(base_dim) {
-            for i in 0..cfg.n_octave_layers + 2 {
-                let (h, w, lower) =
-                    load_dump(&format!("{dir}/gauss_o{o}_l{i}.f32")).expect("lower layer");
-                let (_, _, upper) =
-                    load_dump(&format!("{dir}/gauss_o{o}_l{}.f32", i + 1)).expect("upper layer");
-                let (_, _, want) =
-                    load_dump(&format!("{dir}/dog_o{o}_l{i}.f32")).expect("dog dump");
-
-                let d_lo = stream.clone_htod(&lower).unwrap();
-                let d_hi = stream.clone_htod(&upper).unwrap();
-                let mut d_dst = stream.alloc_zeros::<f32>(h * w).unwrap();
-                launch_sift_dog_cuda(ctx, &stream, &d_lo, &d_hi, &mut d_dst, w as u32, h as u32)
-                    .unwrap();
-                let got = stream.clone_dtoh(&d_dst).unwrap();
-                assert_bit_equal(&got, &want, &format!("dog_o{o}_l{i}"));
-                checked += 1;
-            }
-        }
-        // Layer count is image-dependent (octaves scale with resolution), so
-        // derive it rather than hard-coding one image's value.
-        let expected = cfg.n_octaves(base_dim) * (cfg.n_octave_layers + 2);
-        assert_eq!(
-            checked, expected,
-            "expected {expected} DoG layers for this oracle image"
-        );
-    }
-
-    /// Wall-clock timing of the scale-space stages at 1080p. Enabled with
-    /// `KORNIA_SIFT_BENCH=1`; skipped otherwise so CI stays fast.
-    /// Roofline probe: same image, same buffers, only the TAP COUNT varies.
-    /// Traffic per pass is identical (one read stream + one write); only the
-    /// arithmetic and the number of loads change. If time scales with taps the
-    /// kernel is compute/issue-bound; if it is flat it is DRAM-bound.
-    #[test]
-    fn bench_roofline_taps() {
-        if std::env::var("KORNIA_SIFT_BENCH").is_err() {
-            eprintln!("KORNIA_SIFT_BENCH unset; skipping");
-            return;
-        }
-        let stream = default_stream();
-        let ctx = &stream.context();
-        let (w, h) = (3840usize, 2160usize); // octave-0 size, the dominant cost
-        let src: Vec<f32> = (0..w * h)
-            .map(|i| ((i * 2654435761usize) % 255) as f32)
-            .collect();
-        let d_src = stream.clone_htod(&src).unwrap();
-        let mut d_dst = stream.alloc_zeros::<f32>(w * h).unwrap();
-
-        for ksize in [5usize, 11, 17, 27, 41] {
-            let sigma = (ksize as f64 - 1.0) / 8.0;
-            let gk = gaussian_kernel_f32(ksize, sigma.max(0.5));
-            for _ in 0..2 {
-                launch_sift_blur_h_cuda(ctx, &stream, &d_src, &mut d_dst, w as u32, h as u32, &gk)
-                    .unwrap();
-            }
-            stream.synchronize().unwrap();
-            let mut ts = Vec::new();
-            for _ in 0..5 {
-                let t0 = std::time::Instant::now();
-                launch_sift_blur_h_cuda(ctx, &stream, &d_src, &mut d_dst, w as u32, h as u32, &gk)
-                    .unwrap();
-                stream.synchronize().unwrap();
-                ts.push(t0.elapsed().as_secs_f64() * 1e3);
-            }
-            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let ms = ts[ts.len() / 2];
-            let gbs = (2.0 * 4.0 * (w * h) as f64) / (ms * 1e-3) / 1e9;
-
-            // Two-pass (H then V) vs the fused single-pass kernel.
-            let mut d_b = stream.alloc_zeros::<f32>(w * h).unwrap();
-            for _ in 0..2 {
-                launch_sift_blur_h_cuda(ctx, &stream, &d_src, &mut d_dst, w as u32, h as u32, &gk)
-                    .unwrap();
-                launch_sift_blur_v_cuda(ctx, &stream, &d_dst, &mut d_b, w as u32, h as u32, &gk)
-                    .unwrap();
-                launch_sift_blur_hv_cuda(ctx, &stream, &d_src, &mut d_b, w as u32, h as u32, &gk)
-                    .unwrap();
-            }
-            stream.synchronize().unwrap();
-
-            let t0 = std::time::Instant::now();
-            for _ in 0..5 {
-                launch_sift_blur_h_cuda(ctx, &stream, &d_src, &mut d_dst, w as u32, h as u32, &gk)
-                    .unwrap();
-                launch_sift_blur_v_cuda(ctx, &stream, &d_dst, &mut d_b, w as u32, h as u32, &gk)
-                    .unwrap();
-            }
-            stream.synchronize().unwrap();
-            let t2 = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
-
-            let t1 = std::time::Instant::now();
-            for _ in 0..5 {
-                launch_sift_blur_hv_cuda(ctx, &stream, &d_src, &mut d_b, w as u32, h as u32, &gk)
-                    .unwrap();
-            }
-            stream.synchronize().unwrap();
-            let tf = t1.elapsed().as_secs_f64() * 1e3 / 5.0;
-
-            eprintln!(
-                "  ksize={ksize:2}: H {ms:6.3} ({gbs:4.1} GB/s) | two-pass {t2:6.3} | fused {tf:6.3} | speedup {:.2}x",
-                t2 / tf
-            );
-        }
-    }
-
-    #[test]
-    fn bench_scale_space_1080p() {
-        if std::env::var("KORNIA_SIFT_BENCH").is_err() {
-            eprintln!("KORNIA_SIFT_BENCH unset; skipping");
-            return;
-        }
-        let cfg = SiftCudaConfig::default();
-        let stream = default_stream();
-        let ctx = &stream.context();
-        // KORNIA_SIFT_WH=WxH overrides the input size. Resolution is the only
-        // lever that moves a bandwidth-bound pyramid: time tracks pixel count.
-        let (w, h) = std::env::var("KORNIA_SIFT_WH")
-            .ok()
-            .and_then(|v| {
-                let (a, b) = v.split_once('x')?;
-                Some((a.parse().ok()?, b.parse().ok()?))
-            })
-            .unwrap_or((1920usize, 1080usize));
-
-        let src: Vec<f32> = (0..w * h)
-            .map(|i| ((i * 2654435761usize) % 255) as f32)
-            .collect();
-        let d_src = stream.clone_htod(&src).unwrap();
-
-        let sigmas = cfg.layer_sigmas();
-        let layers = cfg.n_octave_layers + 3;
-        let base_sigma = cfg.base_sig_diff() as f64;
-        let base_gk =
-            gaussian_kernel_f32(crate::cuda::sift::gaussian_ksize(base_sigma), base_sigma);
-        let layer_gks: Vec<Vec<f32>> = (1..layers)
-            .map(|i| gaussian_kernel_f32(crate::cuda::sift::gaussian_ksize(sigmas[i]), sigmas[i]))
-            .collect();
-
-        // `first_octave`: -1 (the OpenCV/COLMAP/VLFeat default) doubles the base
-        // image and so quadruples every downstream pixel count; 0 starts at
-        // native resolution. Set KORNIA_SIFT_FIRSTOCT=0 to measure the latter.
-        let upsample = std::env::var("KORNIA_SIFT_FIRSTOCT").as_deref() != Ok("0");
-
-        // Preallocate once and ping-pong, mirroring what the plan object does:
-        // no per-octave allocation and no device-to-device copies per layer.
-        let (bw, bh) = if upsample { (w * 2, h * 2) } else { (w, h) };
-        let mut buf_a = stream.alloc_zeros::<f32>(bw * bh).unwrap();
-        let mut buf_b = stream.alloc_zeros::<f32>(bw * bh).unwrap();
-        let mut buf_c = stream.alloc_zeros::<f32>(bw * bh).unwrap();
-        let mut buf_d = stream.alloc_zeros::<f32>(bw * bh).unwrap();
-
-        let run = |stream: &std::sync::Arc<cudarc::driver::CudaStream>,
-                   a: &mut cudarc::driver::CudaSlice<f32>,
-                   b: &mut cudarc::driver::CudaSlice<f32>,
-                   c: &mut cudarc::driver::CudaSlice<f32>,
-                   d: &mut cudarc::driver::CudaSlice<f32>| {
-            if upsample {
-                launch_sift_upsample2x_cuda(ctx, stream, &d_src, a, w as u32, h as u32).unwrap();
-            } else {
-                stream.memcpy_dtod(&d_src, a).unwrap();
-            }
-            // The base blur runs on the doubled image -- the single largest
-            // plane in the pyramid -- so it gets the same tiled kernel the
-            // octave loop uses, not the plain one.
-            // KORNIA_SIFT_BASE=1 stops after the upsample, 2 after blur-H.
-            let base_stage = std::env::var("KORNIA_SIFT_BASE")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(3);
-            if base_stage >= 2 {
-                launch_sift_blur_h_tiled_cuda(ctx, stream, a, b, bw as u32, bh as u32, &base_gk)
-                    .unwrap();
-            }
-            if base_stage >= 3 {
-                launch_sift_blur_v_cuda(ctx, stream, b, c, bw as u32, bh as u32, &base_gk).unwrap();
-            }
-            // `c` now holds the octave base.
-            let (mut cw, mut ch) = (bw, bh);
-            // Cumulative-octave timing: running with KORNIA_SIFT_MAXOCT=K for
-            // K = 1..n and differencing gives each octave's cost with ONE sync,
-            // instead of a sync per octave that inflates the first one.
-            let max_oct = std::env::var("KORNIA_SIFT_MAXOCT")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(usize::MAX);
-            for _o in 0..cfg.n_octaves(bh.min(bw)).min(max_oct) {
-                if cw < 16 || ch < 16 {
-                    break;
-                }
-                for gk in layer_gks.iter() {
-                    // c -> (blur h) b -> (blur v) a ; DoG(c, a) -> d ; then a becomes c
-                    launch_sift_blur_h_tiled_cuda(ctx, stream, c, b, cw as u32, ch as u32, gk)
-                        .unwrap();
-                    launch_sift_blur_v_dog_cuda(ctx, stream, b, a, c, d, cw as u32, ch as u32, gk)
-                        .unwrap();
-                    std::mem::swap(a, c);
-                }
-                let (nw, nh) = (cw / 2, ch / 2);
-                if nw == 0 || nh == 0 {
-                    break;
-                }
-                launch_sift_downsample_nearest_cuda(
-                    ctx, stream, c, b, cw as u32, ch as u32, nw as u32, nh as u32,
-                )
-                .unwrap();
-                std::mem::swap(b, c);
-                cw = nw;
-                ch = nh;
-            }
-            stream.synchronize().unwrap();
-        };
-
-        for _ in 0..2 {
-            run(&stream, &mut buf_a, &mut buf_b, &mut buf_c, &mut buf_d);
-        }
-        let mut ts = Vec::new();
-        for _ in 0..5 {
-            let t0 = std::time::Instant::now();
-            run(&stream, &mut buf_a, &mut buf_b, &mut buf_c, &mut buf_d);
-            ts.push(t0.elapsed().as_secs_f64() * 1e3);
-        }
-        ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        eprintln!(
-            "GPU scale-space (upsample+blur+DoG+downsample, all octaves) @1080p \
-             first_octave={}: median {:.2} ms",
-            if upsample { -1 } else { 0 },
-            ts[ts.len() / 2]
-        );
-    }
-
+    /// The fused blur-V + DoG kernel writes the plain blur-V layer and its
+    /// difference with the layer below, bit for bit.
     #[test]
     fn fused_blur_v_dog_matches_unfused_bitwise() {
-        let dirs = oracle_dirs();
-        if dirs.is_empty() {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        }
-        for dir in dirs {
-            eprintln!("  [fused_blur_v_dog_matches_unfused_bitwise] {dir}");
-            fused_blur_v_dog_matches_unfused_bitwise_for(&dir);
-        }
-    }
-
-    fn fused_blur_v_dog_matches_unfused_bitwise_for(dir: &str) {
-        let cfg = SiftCudaConfig::default();
-        let sigmas = cfg.layer_sigmas();
+        let sigma = SiftCudaConfig::default().layer_sigmas()[1];
+        let gk = gaussian_kernel_f32(crate::cuda::sift::gaussian_ksize(sigma), sigma);
         let stream = default_stream();
         let ctx = &stream.context();
-
-        // Octave 0, layer 1: blur layer 0 and difference against it.
-        let (h, w, lower) = load_dump(&format!("{dir}/gauss_o0_l0.f32")).expect("layer 0");
-        let (_, _, want_layer) = load_dump(&format!("{dir}/gauss_o0_l1.f32")).expect("layer 1");
-        let (_, _, want_dog) = load_dump(&format!("{dir}/dog_o0_l0.f32")).expect("dog 0");
-
-        let ksize = crate::cuda::sift::gaussian_ksize(sigmas[1]);
-        let gk = gaussian_kernel_f32(ksize, sigmas[1]);
+        let (h, w, lower) = test_plane();
 
         let d_src = stream.clone_htod(&lower).unwrap();
         let mut d_tmp = stream.alloc_zeros::<f32>(h * w).unwrap();
+        let mut d_plain = stream.alloc_zeros::<f32>(h * w).unwrap();
         let mut d_layer = stream.alloc_zeros::<f32>(h * w).unwrap();
         let mut d_dog = stream.alloc_zeros::<f32>(h * w).unwrap();
-
         launch_sift_blur_h_cuda(ctx, &stream, &d_src, &mut d_tmp, w as u32, h as u32, &gk).unwrap();
+        launch_sift_blur_v_cuda(ctx, &stream, &d_tmp, &mut d_plain, w as u32, h as u32, &gk)
+            .unwrap();
         launch_sift_blur_v_dog_cuda(
             ctx,
             &stream,
@@ -1137,31 +649,22 @@ mod tests {
         )
         .unwrap();
 
-        let got_layer = stream.clone_dtoh(&d_layer).unwrap();
-        let got_dog = stream.clone_dtoh(&d_dog).unwrap();
-        assert_bit_equal(&got_layer, &want_layer, "fused blur-V layer");
-        assert_bit_equal(&got_dog, &want_dog, "fused DoG");
+        let want_layer = stream.clone_dtoh(&d_plain).unwrap();
+        let want_dog: Vec<f32> = want_layer.iter().zip(&lower).map(|(a, b)| a - b).collect();
+        assert_bit_equal(
+            &stream.clone_dtoh(&d_layer).unwrap(),
+            &want_layer,
+            "fused blur-V layer",
+        );
+        assert_bit_equal(&stream.clone_dtoh(&d_dog).unwrap(), &want_dog, "fused DoG");
     }
 
     #[test]
     fn tiled_blur_h_matches_plain_bitwise() {
-        let dirs = oracle_dirs();
-        if dirs.is_empty() {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        }
-        for dir in dirs {
-            eprintln!("  [tiled_blur_h_matches_plain_bitwise] {dir}");
-            tiled_blur_h_matches_plain_bitwise_for(&dir);
-        }
-    }
-
-    fn tiled_blur_h_matches_plain_bitwise_for(dir: &str) {
-        let cfg = SiftCudaConfig::default();
-        let sigmas = cfg.layer_sigmas();
+        let sigmas = SiftCudaConfig::default().layer_sigmas();
         let stream = default_stream();
         let ctx = &stream.context();
-        let (h, w, src) = load_dump(&format!("{dir}/gauss_o0_l0.f32")).expect("layer 0");
+        let (h, w, src) = test_plane();
 
         for sigma in [sigmas[1], sigmas[5]] {
             let gk = gaussian_kernel_f32(crate::cuda::sift::gaussian_ksize(sigma), sigma);
@@ -1188,16 +691,10 @@ mod tests {
 
     #[test]
     fn fused_blur_hv_matches_two_pass_bitwise() {
-        let dirs = oracle_dirs();
-        if dirs.is_empty() {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
-        }
-        let cfg = SiftCudaConfig::default();
-        let sigmas = cfg.layer_sigmas();
+        let sigmas = SiftCudaConfig::default().layer_sigmas();
         let stream = default_stream();
         let ctx = &stream.context();
-        let (h, w, src) = load_dump(&format!("{}/gauss_o0_l0.f32", dirs[0])).expect("layer 0");
+        let (h, w, src) = test_plane();
 
         for sigma in [sigmas[1], sigmas[3], sigmas[5]] {
             let gk = gaussian_kernel_f32(crate::cuda::sift::gaussian_ksize(sigma), sigma);
@@ -1216,96 +713,6 @@ mod tests {
             let a = stream.clone_dtoh(&d_two).unwrap();
             let b = stream.clone_dtoh(&d_fused).unwrap();
             assert_bit_equal(&b, &a, &format!("fused blur-HV (sigma={sigma})"));
-        }
-    }
-
-    /// Per-octave cost breakdown. OpenCV's octave count formula mandates 8 for a
-    /// doubled 1080p base, but the last octaves are tiny and launch-bound —
-    /// this measures what they actually cost.
-    #[test]
-    fn bench_per_octave() {
-        if std::env::var("KORNIA_SIFT_BENCH").is_err() {
-            eprintln!("KORNIA_SIFT_BENCH unset; skipping");
-            return;
-        }
-        let cfg = SiftCudaConfig::default();
-        let stream = default_stream();
-        let ctx = &stream.context();
-        let (w, h) = (1920usize, 1080usize);
-        let src: Vec<f32> = (0..w * h)
-            .map(|i| ((i * 2654435761usize) % 255) as f32)
-            .collect();
-        let d_src = stream.clone_htod(&src).unwrap();
-
-        let sigmas = cfg.layer_sigmas();
-        let layers = cfg.n_octave_layers + 3;
-        let base_sigma = cfg.base_sig_diff() as f64;
-        let base_gk =
-            gaussian_kernel_f32(crate::cuda::sift::gaussian_ksize(base_sigma), base_sigma);
-        let layer_gks: Vec<Vec<f32>> = (1..layers)
-            .map(|i| gaussian_kernel_f32(crate::cuda::sift::gaussian_ksize(sigmas[i]), sigmas[i]))
-            .collect();
-
-        let (bw, bh) = (w * 2, h * 2);
-        let mut a = stream.alloc_zeros::<f32>(bw * bh).unwrap();
-        let mut b = stream.alloc_zeros::<f32>(bw * bh).unwrap();
-        let mut c = stream.alloc_zeros::<f32>(bw * bh).unwrap();
-        let mut d = stream.alloc_zeros::<f32>(bw * bh).unwrap();
-
-        let n_oct = cfg.n_octaves(bh.min(bw));
-        let mut per_oct = vec![0.0f64; n_oct];
-        let reps = 5;
-
-        for _ in 0..(reps + 2) {
-            launch_sift_upsample2x_cuda(ctx, &stream, &d_src, &mut a, w as u32, h as u32).unwrap();
-            launch_sift_blur_h_cuda(ctx, &stream, &a, &mut b, bw as u32, bh as u32, &base_gk)
-                .unwrap();
-            launch_sift_blur_v_cuda(ctx, &stream, &b, &mut c, bw as u32, bh as u32, &base_gk)
-                .unwrap();
-            let (mut cw, mut ch) = (bw, bh);
-            for slot in per_oct.iter_mut() {
-                if cw < 16 || ch < 16 {
-                    break;
-                }
-                stream.synchronize().unwrap();
-                let t0 = std::time::Instant::now();
-                for gk in layer_gks.iter() {
-                    launch_sift_blur_h_tiled_cuda(
-                        ctx, &stream, &c, &mut b, cw as u32, ch as u32, gk,
-                    )
-                    .unwrap();
-                    launch_sift_blur_v_dog_cuda(
-                        ctx, &stream, &b, &mut a, &c, &mut d, cw as u32, ch as u32, gk,
-                    )
-                    .unwrap();
-                    std::mem::swap(&mut a, &mut c);
-                }
-                let (nw, nh) = (cw / 2, ch / 2);
-                if nw > 0 && nh > 0 {
-                    launch_sift_downsample_nearest_cuda(
-                        ctx, &stream, &c, &mut b, cw as u32, ch as u32, nw as u32, nh as u32,
-                    )
-                    .unwrap();
-                    std::mem::swap(&mut b, &mut c);
-                }
-                stream.synchronize().unwrap();
-                *slot += t0.elapsed().as_secs_f64() * 1e3;
-                cw = nw;
-                ch = nh;
-            }
-        }
-
-        let total: f64 = per_oct.iter().sum::<f64>() / (reps + 2) as f64;
-        eprintln!("  per-octave cost @1080p (total {total:.2} ms):");
-        let mut cum = 0.0;
-        for (o, t) in per_oct.iter().enumerate() {
-            let ms = t / (reps + 2) as f64;
-            cum += ms;
-            eprintln!(
-                "    octave {o}: {ms:7.3} ms  ({:5.1}% of total, cumulative {:5.1}%)",
-                100.0 * ms / total,
-                100.0 * cum / total
-            );
         }
     }
 }

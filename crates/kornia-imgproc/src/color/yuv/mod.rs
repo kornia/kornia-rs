@@ -1,5 +1,5 @@
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
-use rayon::prelude::*;
 
 pub(crate) mod kernels;
 use kernels::ChromaOrder;

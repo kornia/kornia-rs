@@ -1,6 +1,6 @@
+use crate::parallel::prelude::*;
 use crate::parallel::{par_row_chunks, par_rows_exact_mut};
 use kornia_image::{Image, ImageError, ImageSize};
-use rayon::prelude::*;
 
 const INF: f64 = 1e20;
 
@@ -71,8 +71,11 @@ impl DistanceTransformExecutor {
     ///
     /// If the image has no foreground pixels, every output value is `1e10`
     /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Each 1D pass is
-    /// computed in `f64` and stored as `f32` between the passes, so the result
-    /// is the exact distance rounded to `f32`.
+    /// computed in `f64`, and squared distances are stored in `f32` between the
+    /// passes. `f32` represents every integer up to `2^24` exactly, so stored
+    /// squared distances can lose integer precision once
+    /// `(width - 1)^2 + (height - 1)^2 > 2^24` (from 2898×2898 for square images).
+    /// The final square root can also round below this bound.
     ///
     /// # Errors
     ///

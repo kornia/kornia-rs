@@ -1,3 +1,5 @@
+use alloc::string::String;
+
 /// An error type for the image module.
 #[derive(thiserror::Error, Debug)]
 pub enum ImageError {

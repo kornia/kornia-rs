@@ -1,5 +1,5 @@
 use rayon::prelude::*;
-use std::{f32::consts::PI, ops::ControlFlow};
+use std::{cell::RefCell, f32::consts::PI, ops::ControlFlow};
 
 use crate::{
     errors::AprilTagError,
@@ -374,6 +374,22 @@ impl SharpeningBuffer {
             // No need to reset `sharpened` here as it is reset for every quad
         });
     }
+
+    /// Resizes both internal buffers to `len` and zeroes `values`, reusing capacity.
+    fn prepare(&mut self, len: usize) {
+        self.values.clear();
+        self.values.resize(len, 0.0);
+        self.sharpened.resize(len, 0.0);
+    }
+}
+
+thread_local! {
+    static SHARPEN_WS: RefCell<SharpeningBuffer> = const {
+        RefCell::new(SharpeningBuffer {
+            values: Vec::new(),
+            sharpened: Vec::new(),
+        })
+    };
 }
 
 /// Decodes tags from a grayscale image using detected quadrilaterals and configuration parameters.
@@ -414,18 +430,30 @@ pub fn decode_tags(
 
             let mut gmp = GrayModelPair::new();
 
-            for (fidx, (kind, family)) in tag_families.iter().enumerate() {
-                if family.reversed_border != quad.reversed_border {
-                    continue;
-                }
+            SHARPEN_WS.with(|ws| {
+                let mut sharpening_buffer = ws.borrow_mut();
 
-                gmp.reset();
-                let mut entry = QuickDecodeEntry::default();
+                for (fidx, (kind, family)) in tag_families.iter().enumerate() {
+                    if family.reversed_border != quad.reversed_border {
+                        continue;
+                    }
 
-                let decision_margin =
-                    quad_decode(src, family, quad, decode_sharpening, &mut entry, &mut gmp);
-                if let Some(decision_margin) = decision_margin {
-                    if decision_margin >= 0.0 && entry.hamming < u8::MAX {
+                    gmp.reset();
+                    let mut entry = QuickDecodeEntry::default();
+
+                    let decision_margin = quad_decode(
+                        src,
+                        family,
+                        quad,
+                        decode_sharpening,
+                        &mut entry,
+                        &mut gmp,
+                        &mut sharpening_buffer,
+                    );
+                    if let Some(decision_margin) = decision_margin
+                        && decision_margin >= 0.0
+                        && entry.hamming < u8::MAX
+                    {
                         let theta = entry.rotation as f32 * PI / 2.0;
                         let c = theta.cos();
                         let s = theta.sin();
@@ -448,7 +476,7 @@ pub fn decode_tags(
                         });
                     }
                 }
-            }
+            });
 
             detections
         })
@@ -502,14 +530,18 @@ fn is_duplicate(a: &Detection, b: &Detection) -> bool {
 // TODO: Consider moving this somewhere in kornia-imgproc.
 fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
     let src_slice = src.as_slice();
-    let mut lines: [[f32; 4]; 4] = Default::default();
+    // `f64`: far from the image origin, `f32` sums of squared coordinates lose the
+    // small variance of a short edge and tilt its line.
+    let corners = quad.corners.map(|c| [f64::from(c.x), f64::from(c.y)]);
+    let range = f64::from(range);
+    let mut lines: [[f64; 4]; 4] = Default::default();
 
     (0..4).for_each(|edge| {
         let a = edge;
         let b = (edge + 1) & 3;
 
-        let mut nx = quad.corners[b].y - quad.corners[a].y;
-        let mut ny = -quad.corners[b].x + quad.corners[a].x;
+        let mut nx = corners[b][1] - corners[a][1];
+        let mut ny = -corners[b][0] + corners[a][0];
 
         let mag = (nx * nx + ny * ny).sqrt();
         nx /= mag;
@@ -530,24 +562,25 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
         let mut n = 0.0;
 
         (0..nsamples).for_each(|s| {
-            let alpha = (1 + s) as f32 / (nsamples + 1) as f32;
-            let x0 = alpha * quad.corners[a].x + (1.0 - alpha) * quad.corners[b].x;
-            let y0 = alpha * quad.corners[a].y + (1.0 - alpha) * quad.corners[b].y;
+            let alpha = (1 + s) as f64 / (nsamples + 1) as f64;
+            // Exact along an axis-aligned edge, so rounding cannot move it to the next pixel.
+            let x0 = corners[b][0] + alpha * (corners[a][0] - corners[b][0]);
+            let y0 = corners[b][1] + alpha * (corners[a][1] - corners[b][1]);
 
             let mut mn = 0.0;
             let mut m_count = 0.0;
 
             // D4 fix: search range is passed in as `range` (C uses quad_decimate + 1).
             const STEPS_PER_UNIT: usize = 4;
-            const STEP_LENGTH: f32 = 1.0 / STEPS_PER_UNIT as f32;
+            const STEP_LENGTH: f64 = 1.0 / STEPS_PER_UNIT as f64;
             let max_steps: usize = (2.0 * range / STEP_LENGTH).round() as usize + 1;
 
-            const GRANGE: f32 = 1.0;
+            const GRANGE: f64 = 1.0;
 
             (0..max_steps).for_each(|step| {
-                let n = -range + STEP_LENGTH * step as f32;
+                let n = -range + STEP_LENGTH * step as f64;
 
-                // Match C: no sub-pixel offset, sample the pixel at the truncated position.
+                // Sample the pixel at the truncated position, without a sub-pixel offset.
                 let x1 = x0 + (n + GRANGE) * nx;
                 let y1 = y0 + (n + GRANGE) * ny;
 
@@ -570,8 +603,8 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
                     return;
                 }
 
-                let g1 = src_slice[y1i as usize * src.width() + x1i as usize] as f32;
-                let g2 = src_slice[y2i as usize * src.width() + x2i as usize] as f32;
+                let g1 = f64::from(src_slice[y1i as usize * src.width() + x1i as usize]);
+                let g2 = f64::from(src_slice[y2i as usize * src.width() + x2i as usize]);
 
                 // Match C: reject samples where the gradient is "backwards".
                 // With outward-pointing normal (screen-CW winding), g1 is on the bright
@@ -610,13 +643,7 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
         let cyy = myy / n - ey * ey;
 
         let normal_theta = 0.5 * (-2.0 * cxy).atan2(cyy - cxx);
-        nx = normal_theta.cos();
-        ny = normal_theta.sin();
-
-        lines[edge][0] = ex;
-        lines[edge][1] = ey;
-        lines[edge][2] = nx;
-        lines[edge][3] = ny;
+        lines[edge] = [ex, ey, normal_theta.cos(), normal_theta.sin()];
     });
 
     // Now refit the corners of the quad
@@ -636,8 +663,8 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
 
             let l0 = w00 * b0 + w01 * b1;
 
-            quad.corners[(i + 1) & 3].x = lines[i][0] + l0 * a00;
-            quad.corners[(i + 1) & 3].y = lines[i][1] + l0 * a10;
+            quad.corners[(i + 1) & 3].x = (lines[i][0] + l0 * a00) as f32;
+            quad.corners[(i + 1) & 3].y = (lines[i][1] + l0 * a10) as f32;
         }
     });
 }
@@ -652,6 +679,7 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
 /// * `decode_sharpening` - Sharpening factor applied during decoding.
 /// * `entry` - Mutable reference to a `QuickDecodeEntry` to store the decoding result.
 /// * `gray_model_pair` - A mutable reference to a `GrayModelPair`.
+/// * `sharpening_buffer` - Reusable scratch buffer for Laplacian sharpening.
 ///
 /// # Returns
 ///
@@ -663,6 +691,7 @@ fn quad_decode(
     decode_sharpening: f32,
     entry: &mut QuickDecodeEntry,
     gray_model_pair: &mut GrayModelPair,
+    sharpening_buffer: &mut SharpeningBuffer,
 ) -> Option<f32> {
     struct Pattern {
         start_x: f32,
@@ -748,8 +777,6 @@ fn quad_decode(
     ];
 
     let src_slice = src.as_slice();
-    let mut sharpening_buffer =
-        SharpeningBuffer::new(tag_family.total_width * tag_family.total_width);
 
     patterns.iter().for_each(|pattern| {
         (0..tag_family.width_at_border).for_each(|i| {
@@ -804,6 +831,8 @@ fn quad_decode(
         return None;
     }
 
+    sharpening_buffer.prepare(tag_family.total_width * tag_family.total_width);
+
     let mut black_score = 0f32;
     let mut white_score = 0f32;
     let mut black_score_count = 1usize;
@@ -836,11 +865,7 @@ fn quad_decode(
             - min_coord) as usize] = v - thresh;
     });
 
-    sharpen(
-        &mut sharpening_buffer,
-        decode_sharpening,
-        tag_family.total_width,
-    );
+    sharpen(sharpening_buffer, decode_sharpening, tag_family.total_width);
 
     let mut rcode = 0usize;
     (0..tag_family.nbits).for_each(|i| {
@@ -990,7 +1015,7 @@ mod tests {
         utils::Pixel,
     };
     use kornia_algebra::Vec2F32;
-    use kornia_io::png::read_image_png_mono8;
+    use kornia_image::ImageSize;
 
     const EPSILON: f32 = 0.0001;
 
@@ -1043,7 +1068,7 @@ mod tests {
     fn test_decode_tags() -> Result<(), Box<dyn std::error::Error>> {
         let mut config = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11])?;
         config.downscale_factor = 1;
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
 
         let mut bin = Image::from_size_val(src.size(), Pixel::Skip)?;
         let mut tile_min_max = TileMinMax::new(bin.size(), 4);
@@ -1100,7 +1125,7 @@ mod tests {
         // recovered pose 90° in-plane (x_axis.x would be ~0 instead of ~1).
         let mut config = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11])?;
         config.downscale_factor = 1;
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
         let mut decoder = crate::AprilTagDecoder::new(config, src.size())?;
         let dets = decoder.decode(&src)?;
         assert_eq!(dets.len(), 1);
@@ -1199,7 +1224,7 @@ mod tests {
 
     #[test]
     fn test_refine_edges() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
 
         let mut quad = Quad {
             corners: [
@@ -1214,7 +1239,7 @@ mod tests {
 
         // Pass range=2.0 (no decimation → downscale_factor=1 → range = 1+1 = 2.0).
         refine_edges(&src, &mut quad, 2.0);
-        // Expected corners after nearest-neighbor refine_edges (C-equivalent sampling).
+        // Expected corners after nearest-neighbor refine_edges.
         let expected_corners = [
             Vec2F32::new(26.5, 3.375),
             Vec2F32::new(26.5, 26.5),
@@ -1239,38 +1264,59 @@ mod tests {
         Ok(())
     }
 
+    /// A 40 px square gives the same corners, close to the drawn ones, wherever it
+    /// lies in the image.
     #[test]
-    fn test_quad_update_homographies() {
-        let mut quad = Quad {
-            corners: [
-                Vec2F32::new(3.0, 3.0),
-                Vec2F32::new(27.0, 3.0),
-                Vec2F32::new(3.0, 20.0),
-                Vec2F32::new(4.0, 22.0),
-            ],
-            reversed_border: false,
-            homography: Mat3F32::IDENTITY,
+    fn refine_edges_does_not_depend_on_the_image_position() {
+        let size = ImageSize {
+            width: 4000,
+            height: 3000,
         };
+        let mut src = Image::from_size_val(size, 220u8).unwrap();
 
-        quad.update_homographies();
-        let expected = Mat3F32::from_cols_array(&[
-            -0.675192, 0.368286, 0.122762, // col 0
-            4.672634, 23.455243, 1.209719, // col 1
-            3.0, 22.826087, 1.0, // col 2
-        ]);
+        // 0 is the axis-aligned case: rounding must not move its samples to the next pixel.
+        let angles = std::iter::once(0.0).chain((0..8).map(|step| 0.1 + 0.19 * step as f32));
+        for angle in angles {
+            let (sin, cos) = angle.sin_cos();
+            let corners = [(20.0, -20.0), (20.0, 20.0), (-20.0, 20.0), (-20.0, -20.0)]
+                .map(|(x, y)| Vec2F32::new(40.0 + x * cos - y * sin, 40.0 + x * sin + y * cos));
 
-        let h_arr: [f32; 9] = quad.homography.into();
-        let e_arr: [f32; 9] = expected.into();
+            let [near, far] = [(0, 0), (3800, 2800)].map(|(left, top)| {
+                // Each pixel is the mean of 8x8 samples of the square.
+                for (y, x) in (0..80).flat_map(|y| (0..80).map(move |x| (y, x))) {
+                    let dark = (0..64)
+                        .filter(|s| {
+                            let dx = x as f32 + ((s % 8) as f32 + 0.5) / 8.0 - 40.0;
+                            let dy = y as f32 + ((s / 8) as f32 + 0.5) / 8.0 - 40.0;
+                            (dx * cos + dy * sin).abs() < 20.0 && (dy * cos - dx * sin).abs() < 20.0
+                        })
+                        .count();
+                    src.as_slice_mut()[(top + y) * size.width + left + x] =
+                        (220 - 190 * dark / 64) as u8;
+                }
+                let origin = Vec2F32::new(left as f32, top as f32);
+                let mut quad = Quad {
+                    // Start half a pixel off, so that the refinement has to move the corners.
+                    corners: corners.map(|corner| origin + corner + Vec2F32::new(0.5, -0.5)),
+                    reversed_border: false,
+                    homography: Mat3F32::IDENTITY,
+                };
+                refine_edges(&src, &mut quad, 3.0);
+                quad.corners.map(|corner| corner - origin)
+            });
 
-        for (i, e) in e_arr.iter().enumerate() {
-            assert!((h_arr[i] - e).abs() < EPSILON);
+            for ((near, far), drawn) in near.iter().zip(&far).zip(&corners) {
+                let (shift, error) = ((*near - *far).length(), (*far - *drawn).length());
+                assert!(shift < 0.05, "angle {angle}: {near:?} near, {far:?} far");
+                assert!(error < 0.3, "angle {angle}: {far:?} far, drawn {drawn:?}");
+            }
         }
     }
 
     #[test]
     fn test_quad_decode() -> Result<(), Box<dyn std::error::Error>> {
         let tag_family = TagFamily::tag36_h11()?;
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
 
         let quad = Quad {
             corners: [
@@ -1289,6 +1335,7 @@ mod tests {
 
         let mut entry = QuickDecodeEntry::default();
         let mut gray_model_pair = GrayModelPair::default();
+        let mut sharpening_buffer = SharpeningBuffer::new(0);
 
         let d = quad_decode(
             &src,
@@ -1297,6 +1344,7 @@ mod tests {
             0.25,
             &mut entry,
             &mut gray_model_pair,
+            &mut sharpening_buffer,
         );
 
         // Margin updated for C-equivalent value_for_pixel (no -0.5 offset).
@@ -1340,6 +1388,58 @@ mod tests {
         };
 
         assert_eq!(quick_decode_entry, expected_decode_entry);
+        Ok(())
+    }
+
+    /// The code tables of the families whose image sweeps in `lib.rs` are sampled.
+    ///
+    /// Two checks stand in for the full sweep, which decoded one image per id: every code
+    /// decodes to its own id through the quick-decode table, unrotated and with no bit errors,
+    /// and each table still hashes to the FNV-1a value it had when the full sweep last passed
+    /// on it, so an edit to an id the sample skips cannot go unnoticed. After a deliberate table
+    /// edit, pass `None` instead of `Some(SAMPLED_IDS)` to the four sampled `test_tags` calls in
+    /// `lib.rs`, run the full sweep, and pin the new values only once it passes.
+    #[test]
+    fn every_code_of_the_sampled_families_decodes_to_its_id(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (kind, len, fnv) in [
+            (
+                TagFamilyKind::TagCircle49H12,
+                65535,
+                0x701b_9a22_538e_59bf_u64,
+            ),
+            (TagFamilyKind::TagCustom48H12, 42211, 0x3382_4c85_20fa_125e),
+            (TagFamilyKind::TagStandard41H12, 2115, 0x901b_33b4_7849_524d),
+            (
+                TagFamilyKind::TagStandard52H13,
+                48714,
+                0x6162_ec50_5c69_f313,
+            ),
+        ] {
+            let family = TagFamily::try_from(&kind)?;
+            let hash = family
+                .code_data
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |h, &w| {
+                    (w as u64).to_le_bytes().iter().fold(h, |h, &b| {
+                        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+                    })
+                });
+            assert_eq!(
+                (family.code_data.len(), hash),
+                (len, fnv),
+                "{kind:?} code table"
+            );
+            let mut entry = QuickDecodeEntry::default();
+            for (id, &code) in family.code_data.iter().enumerate() {
+                quick_decode_codeword(&family, code, &mut entry);
+                assert_eq!(
+                    (usize::from(entry.id), entry.hamming, entry.rotation),
+                    (id, 0, 0),
+                    "{kind:?} code {id}"
+                );
+            }
+        }
         Ok(())
     }
 

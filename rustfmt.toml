@@ -1,0 +1,4 @@
+# The workspace is on edition 2024 (merged doctests); its formatting stays on
+# the 2021 style edition so the edition move does not reformat every file.
+# Moving to the 2024 style edition is a separate, formatting-only change.
+style_edition = "2021"

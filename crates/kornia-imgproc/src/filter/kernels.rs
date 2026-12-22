@@ -23,21 +23,26 @@ pub fn box_blur_kernel_1d(kernel_size: usize) -> Vec<f32> {
 ///
 /// A vector of the kernel.
 pub fn gaussian_kernel_1d(kernel_size: usize, sigma: f32) -> Vec<f32> {
-    let mut kernel = Vec::with_capacity(kernel_size);
+    let mut kernel = vec![0.0; kernel_size];
+    gaussian_kernel_1d_into(&mut kernel, sigma);
+    kernel
+}
 
-    let mean = (kernel_size - 1) as f32 / 2.0;
+/// Write the gaussian kernel of length `kernel.len()` into `kernel`: the same
+/// values as [`gaussian_kernel_1d`], for callers that keep it on the stack.
+pub(crate) fn gaussian_kernel_1d_into(kernel: &mut [f32], sigma: f32) {
+    let mean = (kernel.len() - 1) as f32 / 2.0;
     let sigma_sq = sigma * sigma;
 
     // compute the kernel
-    for i in 0..kernel_size {
+    for (i, k) in kernel.iter_mut().enumerate() {
         let x = i as f32 - mean;
-        kernel.push((-(x * x) / (2.0 * sigma_sq)).exp());
+        *k = (-(x * x) / (2.0 * sigma_sq)).exp();
     }
 
     // normalize the kernel
     let norm = kernel.iter().sum::<f32>();
     kernel.iter_mut().for_each(|k| *k /= norm);
-    kernel
 }
 
 /// Create separated 1d sobel kernels (derivative and smoothing).

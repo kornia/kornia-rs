@@ -1,10 +1,11 @@
-//! `refine_pose_lm_analytic` must not allocate on a successful solve: it runs once per
-//! tracked frame.
+//! Heap-allocation guards for the successful EPnP and analytic LM paths.
 //!
-//! Its own test binary, because it installs a counting global allocator. The count is per
-//! thread so the harness's other threads cannot leak into it.
+//! The global allocator's count is per thread so the harness's other threads
+//! cannot affect it.
 
-use kornia_3d::pnp::{refine_pose_lm_analytic, LMRefineParams};
+use kornia_3d::pnp::{
+    epnp::solve_epnp, refine_pose_lm_analytic, EPnPParams, LMRefineParams, PnPError,
+};
 use kornia_3d::ransac::RobustKernelKind;
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -89,4 +90,33 @@ fn refine_pose_lm_analytic_does_not_allocate() {
     let used = allocs() - before;
     assert!(result.is_ok());
     assert_eq!(used, 0, "refine_pose_lm_analytic allocated {used} times");
+}
+
+#[test]
+fn unrefined_epnp_does_not_allocate() -> Result<(), PnPError> {
+    let k = Mat3AF32::from_cols_array(&[800.0, 0.0, 0.0, 0.0, 780.0, 0.0, 640.0, 480.0, 1.0]);
+    let world: [Vec3AF32; 200] = std::array::from_fn(|i| {
+        Vec3AF32::new(
+            ((i * 11) % 17) as f32 * 0.1 - 0.8,
+            ((i * 7) % 13) as f32 * 0.1 - 0.6,
+            ((i * 3) % 11) as f32 * 0.1 - 0.5,
+        )
+    });
+    let image = world.map(|p| {
+        let q = p + Vec3AF32::new(0.1, -0.2, 4.0);
+        Vec2F32::new(800.0 * q.x / q.z + 640.0, 780.0 * q.y / q.z + 480.0)
+    });
+    let params = EPnPParams::default();
+
+    for n in [4, 20, world.len()] {
+        let before = allocs();
+        let pose = solve_epnp(&world[..n], &image[..n], &k, None, &params)?;
+        let used = allocs() - before;
+        assert!(pose.reproj_rmse.is_some_and(f32::is_finite));
+        assert_eq!(
+            used, 0,
+            "EPnP allocated {used} times at {n} correspondences"
+        );
+    }
+    Ok(())
 }

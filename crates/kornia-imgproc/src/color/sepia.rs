@@ -55,6 +55,10 @@ pub fn sepia_from_rgb_u8(src: &Image<u8, 3>, dst: &mut Image<u8, 3>) -> Result<(
     {
         use super::cuda_dispatch::{pair_residency, Residency};
         if let Residency::Device(exec) = pair_residency(src, dst)? {
+            // Empty images are valid, but the raw RGB8 launcher needs work to enqueue.
+            if src.rows() == 0 || src.cols() == 0 {
+                return Ok(());
+            }
             return exec
                 .run(|stream| super::cuda_dispatch::sepia_from_rgb_u8_cuda(src, dst, stream));
         }

@@ -23,5 +23,6 @@ jobs:
           days-before-pr-close: -1
           stale-pr-label: "stale"
           exempt-pr-labels: "pinned,work-in-progress,on-hold"
+          exempt-draft-pr: true
           days-before-issue-stale: -1
           days-before-issue-close: -1

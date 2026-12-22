@@ -9,6 +9,9 @@
 //! Every pipeline stage logs its start, progress, and completion time to
 //! stderr so slow stages can be identified.
 
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 mod features;
 mod matching;
 mod ply_viewer;
@@ -25,6 +28,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use argh::FromArgs;
+use kornia_3d::io::ply::write_ply_binary;
 use kornia_calib::build_tracks;
 
 #[derive(FromArgs)]
@@ -120,19 +124,6 @@ struct Args {
     #[argh(switch)]
     cuda: bool,
 
-    /// enable Wald's SPRT for PnP registration (rejects bad poses early)
-    #[argh(switch)]
-    sprt: bool,
-
-    /// SPRT expected inlier ratio (default: 0.5; kornia-3d caps it at 0.3
-    /// until a consensus exists, then tracks the observed ratio)
-    #[argh(option, default = "0.5")]
-    sprt_epsilon: f64,
-
-    /// SPRT Type-I error delta, probability of rejecting a good pose (default: 0.05)
-    #[argh(option, default = "0.05")]
-    sprt_delta: f64,
-
     /// refine focal length + radial/tangential distortion against the
     /// reconstruction (helps when intrinsics are guessed)
     #[argh(switch)]
@@ -206,32 +197,6 @@ fn validate_matcher_args(
     Ok(())
 }
 
-/// Build and validate the SPRT config from CLI flags.
-///
-/// Returns `None` when SPRT is disabled. An invalid config (epsilon/delta
-/// outside `(0, 1)`) makes PnP silently skip SPRT, so reject it as a CLI error
-/// instead of letting `--sprt` appear enabled while it does nothing.
-fn build_sprt_config(
-    enabled: bool,
-    epsilon: f64,
-    delta: f64,
-) -> Result<Option<kornia_3d::ransac::SPRTConfig>, String> {
-    if !enabled {
-        return Ok(None);
-    }
-    let cfg = kornia_3d::ransac::SPRTConfig {
-        epsilon,
-        delta,
-        ..Default::default()
-    };
-    if !cfg.is_valid() {
-        return Err(format!(
-            "invalid SPRT config (epsilon={epsilon}, delta={delta}): both must be in (0, 1)"
-        ));
-    }
-    Ok(Some(cfg))
-}
-
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Args = argh::from_env();
 
@@ -257,11 +222,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--cuda requires the `cuda` feature: run `cargo run -p sfm --features cuda`".into(),
         );
     }
-
-    // Validate SPRT before the pipeline runs; an invalid config would otherwise
-    // silently disable it.
-    let sprt = build_sprt_config(args.sprt, args.sprt_epsilon, args.sprt_delta)
-        .map_err(|e| -> Box<dyn Error> { e.into() })?;
 
     // 1. Decode frames.
     eprintln!("[1/6] reading video: {}", args.video.display());
@@ -439,7 +399,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         motion_prior_sigma: Some(args.motion_prior_sigma),
         up_prior_sigma: Some(args.up_prior_sigma),
         max_reprojection_error: Some(args.max_reprojection_error),
-        sprt,
         refine_intrinsics: args.refine_intrinsics.then_some(true),
     };
     let reconstruction = reconstruction::run_sfm(
@@ -470,13 +429,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // 6. Export the point cloud to PLY (XYZ + RGB + normals).
-    eprintln!("[6/6] building vertices and writing PLY");
+    eprintln!("[6/6] building point cloud and writing PLY");
     let t = Instant::now();
-    let vertices = ply_writer::build_vertices(&reconstruction, &observation_colors);
-    ply_writer::write_ply(&args.output, &vertices)?;
+    let cloud = ply_writer::build_point_cloud(&reconstruction, &observation_colors);
+    write_ply_binary(&args.output, &cloud)?;
     eprintln!(
         "[6/6] wrote {} vertices to {} in {:.1}s",
-        vertices.len(),
+        cloud.len(),
         args.output.display(),
         t.elapsed().as_secs_f64(),
     );
@@ -491,7 +450,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => (args.fx, args.fy),
         };
         ply_viewer::view_world(
-            &vertices,
+            &cloud,
             &reconstruction.views,
             view_fx,
             view_fy,
@@ -575,17 +534,5 @@ mod tests {
             validate_matcher_args(0.8, 3.0, 0, Orb).is_err(),
             "ORB with a zero budget"
         );
-    }
-
-    #[test]
-    fn build_sprt_config_validates_bounds() {
-        // Disabled: always None, whatever the values.
-        assert!(build_sprt_config(false, 1.0, 0.0).unwrap().is_none());
-        // Valid bounds.
-        assert!(build_sprt_config(true, 0.5, 0.05).unwrap().is_some());
-        // epsilon/delta must be strictly inside (0, 1).
-        assert!(build_sprt_config(true, 1.0, 0.05).is_err(), "epsilon = 1.0");
-        assert!(build_sprt_config(true, 0.5, 0.0).is_err(), "delta = 0.0");
-        assert!(build_sprt_config(true, 0.0, 0.05).is_err(), "epsilon = 0.0");
     }
 }

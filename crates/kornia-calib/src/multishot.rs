@@ -104,10 +104,10 @@ pub fn calibrate_multishot(
             let mut fs: Vec<f64> = Vec::new();
             for shot in shots {
                 for tag in &shot.tags {
-                    if let Some((_, corners)) = tag.per_camera.iter().find(|(ci, _)| *ci == c) {
-                        if let Some(f) = estimate_focal(&square, corners, cx, cy) {
-                            fs.push(f);
-                        }
+                    if let Some((_, corners)) = tag.per_camera.iter().find(|(ci, _)| *ci == c)
+                        && let Some(f) = estimate_focal(&square, corners, cx, cy)
+                    {
+                        fs.push(f);
                     }
                 }
             }

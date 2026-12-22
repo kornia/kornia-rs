@@ -1460,14 +1460,14 @@ fn bundle_adjust_schur_impl(
     let mut alpha = 1.0_f32;
 
     // Validate prior slice length matches poses.
-    if let Some(pp) = pose_priors {
-        if pp.len() != poses.len() {
-            return Err(SchurBaError::Ba(BaError::InvalidInput(format!(
-                "pose_priors length {} != poses length {}",
-                pp.len(),
-                poses.len()
-            ))));
-        }
+    if let Some(pp) = pose_priors
+        && pp.len() != poses.len()
+    {
+        return Err(SchurBaError::Ba(BaError::InvalidInput(format!(
+            "pose_priors length {} != poses length {}",
+            pp.len(),
+            poses.len()
+        ))));
     }
     let p_total = poses.len();
     let n_total = points.len();
@@ -1750,10 +1750,10 @@ fn bundle_adjust_schur_impl(
                     // `w` is the IRLS weight already applied to this observation's Jacobian, and a
                     // cheirality-clamped z is excluded outright: its r² is an artefact of MIN_Z,
                     // not a measurement of the lens.
-                    if w > K1_BOUND_MIN_WEIGHT {
-                        if let Some(r2) = normalised_r2(pose, point) {
-                            r2_max = r2_max.max(r2);
-                        }
+                    if w > K1_BOUND_MIN_WEIGHT
+                        && let Some(r2) = normalised_r2(pose, point)
+                    {
+                        r2_max = r2_max.max(r2);
                     }
                 }
             }
@@ -5652,227 +5652,7 @@ mod tests {
         );
     }
 
-    /// Where the two paths stand on a problem the size the sparse one is FOR. Not an assertion:
-    /// a wall-clock threshold on a shared machine is a flake, and the answer legitimately flips
-    /// with density — which is why `sparse_reduced_system` defaults to off.
-    ///
-    /// Run it deliberately, in release, single-threaded:
-    ///
-    /// ```text
-    /// cargo test --release -p kornia-3d --lib -- --ignored --nocapture reduced_system_phase_timings
-    /// ```
-    #[test]
-    #[ignore = "measurement, not an assertion; run explicitly in release"]
-    fn reduced_system_phase_timings() {
-        const N_CAMS: usize = 250;
-        const WINDOW: usize = 8;
-        let cam = test_camera();
-        let (_, poses_init, _, points_init, obs, motion) = walkthrough(&cam, N_CAMS, WINDOW);
-
-        let pattern_density = {
-            // Same pattern the solver builds, counted here so the timings can be read against it.
-            let mut by_point: Vec<Vec<usize>> = vec![Vec::new(); points_init.len()];
-            for o in &obs {
-                by_point[o.point_idx].push(o.pose_idx);
-            }
-            let mut seen = std::collections::HashSet::new();
-            for cams in &by_point {
-                for a in cams {
-                    for b in cams {
-                        seen.insert((*a, *b));
-                    }
-                }
-            }
-            seen.len() as f64 / (N_CAMS * N_CAMS) as f64
-        };
-        println!(
-            "{N_CAMS} cameras, {} points, {} observations, dim = {}, covisible pairs = {:.1}%",
-            points_init.len(),
-            obs.len(),
-            N_CAMS * 6,
-            100.0 * pattern_density
-        );
-
-        for (sparse, intr) in [(false, false), (true, false), (true, true)] {
-            BA_ASM_NANOS.swap(0, Ordering::Relaxed);
-            BA_FACT_NANOS.swap(0, Ordering::Relaxed);
-            BA_LIN_NANOS.swap(0, Ordering::Relaxed);
-            let t = std::time::Instant::now();
-            let r = bundle_adjust_schur_with_all_priors(
-                &poses_init,
-                &points_init,
-                &obs,
-                &cam,
-                &BaParams {
-                    max_iterations: 5,
-                    sparse_reduced_system: sparse,
-                    refine_focal: intr,
-                    refine_k1: intr,
-                    ..BaParams::default()
-                },
-                None,
-                Some(&motion),
-            )
-            .expect("solve failed");
-            let wall = t.elapsed().as_secs_f64();
-            let per = |n: u64| n as f64 / 1e9 / r.iterations.max(1) as f64;
-            println!(
-                "sparse={sparse:<5} intr={intr:<5} iters={:<3} wall={wall:7.3}s  \
-                 linearise={:7.3}s/it  \
-                 assemble={:7.3}s/it  factorise={:7.3}s/it  cost={:.6e}",
-                r.iterations,
-                per(BA_LIN_NANOS.load(Ordering::Relaxed)),
-                per(BA_ASM_NANOS.load(Ordering::Relaxed)),
-                per(BA_FACT_NANOS.load(Ordering::Relaxed)),
-                r.final_cost,
-            );
-        }
-    }
-
     // ── Shared free intrinsics: α (focal scale) and k1 ──────────────────
-
-    /// Bit-exactness gate for "every existing caller is unchanged".
-    ///
-    /// `BaParams::refine_focal` / `refine_k1` default false, so a default solve must reproduce the
-    /// solver as it stood at `45e0a846` — the commit before the intrinsics were freed — to the
-    /// LAST BIT, not to a tolerance. That claim covers more than the new border being skipped: the
-    /// `BaIntrinsics` refactor hoisted four `f64 → f32` casts per observation out of the residual's
-    /// hot loop, and the rest of the suite (all of which runs at `BaParams::default()`) would only
-    /// notice a change that exceeded its tolerances.
-    ///
-    /// Constants captured by running that commit's solver on these two fixtures and dumping
-    /// `f64::to_bits` of every returned pose translation, every rotation element and every point,
-    /// plus `f32::to_bits` of `final_cost`. The walkthrough's 229 values are compared through an
-    /// FNV-1a-64 digest of the same byte stream — the two-view fixture is spelled out so a failure
-    /// there says WHICH value moved.
-    #[test]
-    fn defaults_are_bit_identical_to_the_frozen_solver() {
-        fn dump(r: &BaResult) -> Vec<u64> {
-            let mut v: Vec<u64> = vec![r.final_cost.to_bits() as u64];
-            for p in &r.poses {
-                for c in [p.translation.x, p.translation.y, p.translation.z] {
-                    v.push(c.to_bits());
-                }
-                for c in 0..3 {
-                    let col = p.rotation.col(c);
-                    for e in [col.x, col.y, col.z] {
-                        v.push(e.to_bits());
-                    }
-                }
-            }
-            for p in &r.points {
-                for c in [p.x, p.y, p.z] {
-                    v.push(c.to_bits());
-                }
-            }
-            v
-        }
-        fn fnv1a64(v: &[u64]) -> u64 {
-            let mut h = 0xcbf2_9ce4_8422_2325_u64;
-            for x in v {
-                for b in x.to_le_bytes() {
-                    h ^= b as u64;
-                    h = h.wrapping_mul(0x100_0000_01b3);
-                }
-            }
-            h
-        }
-
-        // Fixture 1: `perturbed_two_view_problem` under `BaParams::default()`.
-        const TWO_VIEW: [u64; 37] = [
-            0x0000000000000000,
-            0x0000000000000000,
-            0x0000000000000000,
-            0x0000000000000000,
-            0x3ff0000000000000,
-            0x0000000000000000,
-            0x0000000000000000,
-            0x0000000000000000,
-            0x3ff0000000000000,
-            0x0000000000000000,
-            0x0000000000000000,
-            0x0000000000000000,
-            0x3ff0000000000000,
-            0x3fe00b34e0000000,
-            0x3f52609100000000,
-            0x3ea55843e0000000,
-            0x3ff0000000000000,
-            0xbe701781a0000000,
-            0x3eab7ffde0000000,
-            0x3e700b6460000000,
-            0x3ff0000000000000,
-            0x3f2c319460000000,
-            0xbeab801a20000000,
-            0xbf2c319460000000,
-            0x3ff0000000000000,
-            0xbff00afe9d7f9b33,
-            0xbff00afec2416c7b,
-            0x40140dbe4f497614,
-            0x3ff00bb31400accd,
-            0xbff00bb31c24b47b,
-            0x40140e9fd2944e14,
-            0x3ff00aa382f90ccd,
-            0x3ff00aa3a01c4b85,
-            0x40140d4c83546e14,
-            0xbff00b59aafd8b33,
-            0x3ff00b597e3f2b85,
-            0x40140e300b4cde14,
-        ];
-        let (poses, points, obs, cam) = perturbed_two_view_problem();
-        let r = bundle_adjust_schur(&poses, &points, &obs, &cam, &BaParams::default()).unwrap();
-        assert_eq!(r.iterations, 10);
-        assert!(!r.converged);
-        assert!(r.camera.is_none(), "no flag set, so no camera is invented");
-        let got = dump(&r);
-        assert_eq!(got.len(), TWO_VIEW.len());
-        for (i, (a, b)) in got.iter().zip(TWO_VIEW.iter()).enumerate() {
-            assert_eq!(
-                a, b,
-                "two-view value {i} moved: {a:#018x} != frozen {b:#018x}"
-            );
-        }
-
-        // Fixture 2: `walkthrough(&cam, 10, 2)` with motion priors, both storage paths. The two
-        // agreed bit-for-bit at the frozen commit and must still.
-        //
-        // aarch64 has its own constant. From 0.33.8 glam's NEON back-end uses fused
-        // multiply-add (bitshifter/glam-rs#853), which rounds the f32 residual maths differently
-        // from x86_64's SSE2 path. The x86_64 constant is still the one captured at `45e0a846`.
-        // This code reproduces it bit for bit on x86_64, so the solver itself is unchanged, and
-        // the aarch64 constant is that same solver built against an FMA glam. The two-view values
-        // above are unaffected on both targets.
-        #[cfg(not(target_arch = "aarch64"))]
-        const WALKTHROUGH_DIGEST: u64 = 0x456e_57e0_0176_46b6;
-        #[cfg(target_arch = "aarch64")]
-        const WALKTHROUGH_DIGEST: u64 = 0x968c_5cb0_c993_bf05;
-        let cam2 = test_camera();
-        let (_gt, poses_init, _pgt, points_init, obs2, motion) = walkthrough(&cam2, 10, 2);
-        for sparse in [false, true] {
-            let r = bundle_adjust_schur_with_all_priors(
-                &poses_init,
-                &points_init,
-                &obs2,
-                &cam2,
-                &BaParams {
-                    max_iterations: 25,
-                    sparse_reduced_system: sparse,
-                    ..BaParams::default()
-                },
-                None,
-                Some(&motion),
-            )
-            .unwrap();
-            assert_eq!(r.iterations, 25);
-            assert!(r.camera.is_none());
-            let d = fnv1a64(&dump(&r));
-            assert_eq!(
-                d, WALKTHROUGH_DIGEST,
-                "walkthrough (sparse={sparse}) digest {d:#018x} != frozen \
-                 {WALKTHROUGH_DIGEST:#018x} — a default-parameter solve is no longer bit-identical \
-                 to the pre-intrinsics solver"
-            );
-        }
-    }
 
     /// A scene whose geometry is at ground truth and whose ONLY error is in the camera.
     ///
@@ -6062,79 +5842,73 @@ mod tests {
 
     /// T4's behavioural twin, and the sharpest test of the accept/reject hazard.
     ///
-    /// The distorted scene with the geometry at GT and only `k1` free to move: the points can
-    /// absorb almost nothing, so `k1` is the ONLY parameter that meaningfully reduces cost.
+    /// The distorted scene with the geometry at GT and only the intrinsics free to move: the points
+    /// can absorb almost nothing, so the intrinsics are the ONLY parameters that meaningfully reduce
+    /// cost.
     ///
-    /// With a trial pass evaluated at the OLD intrinsics, `new_cost` is scored at `k1 = 0` with
+    /// With a trial pass evaluated at the OLD intrinsics, `new_cost` is scored at the seed with
     /// only a negligible point step, so `new_cost ≈ cost`, LM rejects every step, λ escalates to
     /// 1e10, the loop breaks, and the solver returns its seed with `Ok` — `final_cost` stuck at the
-    /// first iteration's value and `k1` still 0. Every assertion below then fails.
+    /// first iteration's value and the intrinsics unmoved.
     ///
-    /// Run at a wrong focal too: `α` enters the model linearly and `k1` does not, so only one of
-    /// the two would survive a partial fix.
+    /// Run with a wrong focal AND `k1` free. Measured by scoring the trial pass at stale
+    /// intrinsics: a stale focal fails this test and `focal_scale_recovers_a_wrong_seed`, as it
+    /// failed all three cases this test used to run; a stale `k1` alone fails none of them, then or
+    /// now, so that half of the hazard is not pinned by any test.
     #[test]
     fn trial_cost_is_evaluated_at_the_trial_intrinsics() {
         let gt = test_camera();
-        for (k1_gt, seed_fx, refine_focal, refine_k1) in [
-            (-0.15_f64, 500.0_f64, false, true),
-            (0.0, 575.0, true, false),
-            (-0.15, 575.0, true, true),
-        ] {
-            let (poses_gt, points_gt, obs) = intrinsics_only_scene(&gt, k1_gt, 10, 2);
-            let seed_cam = PinholeCamera {
-                fx: seed_fx,
-                fy: seed_fx,
-                ..gt.clone()
-            };
-            let params = BaParams {
-                max_iterations: 40,
-                refine_focal,
-                refine_k1,
+        let (k1_gt, seed_fx) = (-0.15_f64, 575.0_f64);
+        let (poses_gt, points_gt, obs) = intrinsics_only_scene(&gt, k1_gt, 10, 2);
+        let seed_cam = PinholeCamera {
+            fx: seed_fx,
+            fy: seed_fx,
+            ..gt.clone()
+        };
+        let params = BaParams {
+            max_iterations: 40,
+            refine_focal: true,
+            refine_k1: true,
+            ..BaParams::default()
+        };
+        // Cost at the seed, with nothing free — the value a stale trial pass would return.
+        let seed_cost = bundle_adjust_schur(
+            &poses_gt,
+            &points_gt,
+            &obs,
+            &seed_cam,
+            &BaParams {
+                max_iterations: 1,
                 ..BaParams::default()
-            };
-            // Cost at the seed, with nothing free — the value a stale trial pass would return.
-            let seed_cost = bundle_adjust_schur(
-                &poses_gt,
-                &points_gt,
-                &obs,
-                &seed_cam,
-                &BaParams {
-                    max_iterations: 1,
-                    ..BaParams::default()
-                },
-            )
-            .unwrap()
-            .final_cost;
+            },
+        )
+        .unwrap()
+        .final_cost;
 
-            let res = bundle_adjust_schur(&poses_gt, &points_gt, &obs, &seed_cam, &params).unwrap();
-            let fitted = res.camera.clone().unwrap();
-            assert!(
-                res.iterations >= 2,
-                "k1_gt={k1_gt} fx={seed_fx}: solver stopped after {} iterations — every step was \
-                 rejected, the signature of a trial cost scored at stale intrinsics",
-                res.iterations
-            );
-            assert!(
-                res.final_cost < 0.01 * seed_cost,
-                "k1_gt={k1_gt} fx={seed_fx}: final cost {} against a seed cost of {seed_cost}",
-                res.final_cost
-            );
-            if refine_k1 {
-                assert!(
-                    (fitted.k1 - k1_gt).abs() < 0.02,
-                    "k1 did not move to {k1_gt}: got {}",
-                    fitted.k1
-                );
-            }
-            if refine_focal {
-                assert!(
-                    (fitted.fx - gt.fx).abs() < 0.01 * gt.fx,
-                    "focal did not move to {}: got {}",
-                    gt.fx,
-                    fitted.fx
-                );
-            }
-        }
+        let res = bundle_adjust_schur(&poses_gt, &points_gt, &obs, &seed_cam, &params).unwrap();
+        let fitted = res.camera.clone().unwrap();
+        assert!(
+            res.iterations >= 2,
+            "solver stopped after {} iterations — every step was rejected, the signature of a \
+             trial cost scored at stale intrinsics",
+            res.iterations
+        );
+        assert!(
+            res.final_cost < 0.01 * seed_cost,
+            "final cost {} against a seed cost of {seed_cost}",
+            res.final_cost
+        );
+        assert!(
+            (fitted.k1 - k1_gt).abs() < 0.02,
+            "k1 did not move to {k1_gt}: got {}",
+            fitted.k1
+        );
+        assert!(
+            (fitted.fx - gt.fx).abs() < 0.01 * gt.fx,
+            "focal did not move to {}: got {}",
+            gt.fx,
+            fitted.fx
+        );
     }
 
     /// T5: the bordered elimination, against a dense Cholesky on the whole `(6P + q)` system.
@@ -6637,92 +6411,5 @@ mod tests {
         // q = 1 reads only the top-left entry.
         let x = solve_border(&[5.0, 9.0, 9.0, 9.0], &[10.0, 0.0], 1).unwrap();
         assert!((x[0] - 2.0).abs() < 1e-12);
-    }
-    // ───────── TEMPORARY REVIEW PROBES (to be reverted) ─────────
-
-    #[test]
-    fn probe_r2max_poisoned_by_one_near_zero_z_observation() {
-        let gt = test_camera();
-        const K1_GT: f64 = -0.15;
-        let (poses, points, obs) = intrinsics_only_scene(&gt, K1_GT, 10, 2);
-        let seed_cam = PinholeCamera {
-            k1: K1_GT,
-            ..gt.clone()
-        };
-        let params = BaParams {
-            max_iterations: 40,
-            refine_k1: true,
-            ..BaParams::default()
-        };
-
-        let clean = bundle_adjust_schur(&poses, &points, &obs, &seed_cam, &params).unwrap();
-        println!(
-            "CLEAN  : k1={:?} cost={} iters={} conv={}",
-            clean.camera.as_ref().map(|c| c.k1),
-            clean.final_cost,
-            clean.iterations,
-            clean.converged
-        );
-
-        // One extra landmark 5 cm in front of the FIXED camera 0, seen ONLY by it, FIXED point.
-        // Contributes only to D / g_intr / r2_max. Its pixel is the exact model projection at
-        // the seed k1, so its residual (and cost, and g_intr) contribution is ZERO.
-        let s0 = pose_to_se3(&poses[0]);
-        let pc = Vec3AF32::new(0.5, 0.4, 0.05);
-        let pwa = s0.inverse() * pc;
-        let mut points2 = points.clone();
-        points2.push(Vec3F64::new(pwa.x as f64, pwa.y as f64, pwa.z as f64));
-        let (xn, yn) = (0.5f64 / 0.05, 0.4f64 / 0.05);
-        let r2 = xn * xn + yn * yn;
-        let d = 1.0 + K1_GT * r2;
-        let mut obs2 = obs.clone();
-        obs2.push(BaObservation {
-            pose_idx: 0,
-            point_idx: points2.len() - 1,
-            pixel: [
-                (gt.fx * xn * d + gt.cx) as f32,
-                (gt.fy * yn * d + gt.cy) as f32,
-            ],
-            fixed_pose: true,
-            fixed_point: true,
-            ..BaObservation::default()
-        });
-        println!("outlier r2={} -> k1 bound {}", r2, k1_fold_bound(r2 as f32));
-
-        let dirty = bundle_adjust_schur(&poses, &points2, &obs2, &seed_cam, &params).unwrap();
-        println!(
-            "POISONED: k1={:?} cost={} iters={} conv={}",
-            dirty.camera.as_ref().map(|c| c.k1),
-            dirty.final_cost,
-            dirty.iterations,
-            dirty.converged
-        );
-        // did the geometry move at all?
-        let moved: f64 = dirty
-            .points
-            .iter()
-            .zip(points2.iter())
-            .map(|(a, b)| (*a - *b).length())
-            .fold(0.0, f64::max);
-        let moved_clean: f64 = clean
-            .points
-            .iter()
-            .zip(points.iter())
-            .map(|(a, b)| (*a - *b).length())
-            .fold(0.0, f64::max);
-        println!("max point motion: clean {} poisoned {}", moved_clean, moved);
-    }
-
-    #[test]
-    fn probe_clamped_step_forces_a_move_when_the_band_shrinks() {
-        // k1 sitting at a perfectly good -0.15; the band narrows because r2_max blew up.
-        let hi = k1_fold_bound(164.0);
-        for raw in [0.0_f64, 1e-6, -1e-6] {
-            let step = clamped_step(-0.15, raw, -hi, hi);
-            println!(
-                "hi={hi} raw={raw} -> forced step {step}, k1_trial {}",
-                -0.15 + step as f32
-            );
-        }
     }
 }

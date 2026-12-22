@@ -13,18 +13,19 @@ Each test class prints a one-line parity summary so a single
 inlier-set parity table + timings) without extra tooling.
 
 Run all:        pytest -s kornia-py/benchmarks/test_ransac_bench.py
+Run PROSAC:     RAYON_NUM_THREADS=1 pytest -s kornia-py/benchmarks/test_ransac_bench.py -k prosac
 Run quality:    pytest -s kornia-py/benchmarks/test_ransac_bench.py -k Quality
 Run timings:    pytest -q kornia-py/benchmarks/test_ransac_bench.py \\
                        --benchmark-only --benchmark-columns=mean,stddev,rounds
 Run multi-seed: pytest -s kornia-py/benchmarks/test_ransac_bench.py -k MultiSeed
 Run byte parity: pytest -s kornia-py/benchmarks/test_ransac_bench.py -k ByteParity
 
-Skips silently if `cv2`, `kornia_rs`, or `kornia_rs.ransac` isn't
-importable, so the file is safe to commit before the wheel is built.
+Skips silently if `cv2` or `kornia_rs` isn't importable, so the file is safe to
+commit before the wheel is built.
 
 The kornia side dispatches one of three SIMD paths internally — NEON
 (aarch64), AVX2+FMA (x86_64), or scalar — chosen at compile time + by
-runtime CPU probe (see `crates/kornia-3d/src/ransac/estimators/fundamental.rs`).
+runtime CPU probe (see `crates/kornia-3d/src/ransac/residuals/`).
 The header printed on session start records which path the loaded wheel
 will exercise, so timing comparisons are reproducible from the report alone.
 """
@@ -37,12 +38,7 @@ import pytest
 
 cv2 = pytest.importorskip("cv2")
 kornia_rs = pytest.importorskip("kornia_rs")
-# `kornia_rs.ransac` is a PyO3 submodule attribute, not a true Python
-# submodule — `import kornia_rs.ransac` fails even when the attribute is
-# present. Reach it via attribute access and skip if missing.
-ransac = getattr(kornia_rs, "ransac", None)
-if ransac is None:
-    pytest.skip("kornia_rs.ransac not available", allow_module_level=True)
+k3d = kornia_rs.k3d
 
 
 def _kornia_simd_path() -> str:
@@ -255,24 +251,26 @@ class TestFundamentalQuality:
 
     def test_quality(self, n_inliers, n_outliers, capsys):
         m = make_two_view(n_inliers, n_outliers, seed=42)
-        x1 = m[:, :2]; x2 = m[:, 2:]
+        x1 = np.ascontiguousarray(m[:, :2])
+        x2 = np.ascontiguousarray(m[:, 2:])
         ratio_in = n_inliers / (n_inliers + n_outliers)
 
-        # F-RANSAC iter budget scales steeply with inlier ratio (8-pt sample
-        # → m ≈ log(0.001)/log(1-w⁸) ≈ 100k at w=0.3). Pick max_iters per
-        # regime so both libraries get a fair chance to converge.
+        # F-RANSAC iter budget scales steeply with inlier ratio. Pick max_iters
+        # per regime so both libraries get a fair chance to converge.
         max_iters = 2000 if ratio_in >= 0.5 else 20000
 
-        kr = ransac.fundamental(m, threshold=4.0, max_iters=max_iters,
-                                confidence=0.999, seed=42)
+        kr_F, kr_mask = k3d.find_fundamental(
+            x1, x2, method=8, ransac_threshold=2.0, max_iterations=max_iters,
+            confidence=0.999, seed=42,
+        )
         cv_F, cv_mask = cv2.findFundamentalMat(
             x1.astype(np.float32), x2.astype(np.float32),
-            cv2.FM_RANSAC, 4.0, 0.999, max_iters)
+            cv2.FM_RANSAC, 2.0, 0.999, max_iters)
 
-        assert kr.model is not None and cv_F is not None
+        assert kr_F is not None and cv_F is not None
 
-        kr_F = np.asarray(kr.model).reshape(3, 3)
-        kr_mask = np.asarray(kr.inliers, dtype=bool)
+        kr_F = np.asarray(kr_F).reshape(3, 3)
+        kr_mask = np.asarray(kr_mask, dtype=bool)
         cv_mask = cv_mask.flatten().astype(bool) if cv_mask is not None else \
             np.zeros(len(m), dtype=bool)
 
@@ -326,18 +324,21 @@ class TestFundamentalQuality:
 class TestFundamentalBench:
     def test_kornia_rs(self, benchmark, n_inliers, n_outliers):
         m = make_two_view(n_inliers, n_outliers, seed=42)
-        result = benchmark(
-            ransac.fundamental,
-            m, threshold=4.0, max_iters=1000, confidence=0.999, seed=42,
+        x1 = np.ascontiguousarray(m[:, :2])
+        x2 = np.ascontiguousarray(m[:, 2:])
+        F, _ = benchmark(
+            k3d.find_fundamental,
+            x1, x2, method=8, ransac_threshold=2.0, max_iterations=1000,
+            confidence=0.999, seed=42,
         )
-        assert result.model is not None
+        assert F is not None
 
     def test_opencv(self, benchmark, n_inliers, n_outliers):
         m = make_two_view(n_inliers, n_outliers, seed=42)
         x1 = m[:, :2].astype(np.float32); x2 = m[:, 2:].astype(np.float32)
         F, _ = benchmark(
             cv2.findFundamentalMat,
-            x1, x2, cv2.FM_RANSAC, 4.0, 0.999, 1000,
+            x1, x2, cv2.FM_RANSAC, 2.0, 0.999, 1000,
         )
         assert F is not None
 
@@ -353,17 +354,20 @@ class TestFundamentalBench:
 class TestHomographyQuality:
     def test_quality(self, n_inliers, n_outliers, capsys):
         m = make_planar_two_view(n_inliers, n_outliers, seed=7)
-        x1 = m[:, :2]; x2 = m[:, 2:]
+        x1 = np.ascontiguousarray(m[:, :2])
+        x2 = np.ascontiguousarray(m[:, 2:])
 
-        kr = ransac.homography(m, threshold=4.0, max_iters=2000,
-                               confidence=0.999, seed=7)
+        kr_H, kr_mask = k3d.find_homography(
+            x1, x2, method=8, ransac_threshold=2.0, max_iterations=2000,
+            confidence=0.999, seed=7,
+        )
         cv_H, cv_mask = cv2.findHomography(
             x1.astype(np.float32), x2.astype(np.float32),
-            cv2.RANSAC, 4.0, None, 2000, 0.999)
+            cv2.RANSAC, 2.0, None, 2000, 0.999)
 
-        assert kr.model is not None and cv_H is not None
+        assert kr_H is not None and cv_H is not None
 
-        kr_H = np.asarray(kr.model).reshape(3, 3)
+        kr_H = np.asarray(kr_H).reshape(3, 3)
         prop = model_proportionality(kr_H, cv_H)
         assert prop > 0.999, f"H proportionality {prop:.6f} (expected ≈ 1)"
 
@@ -378,7 +382,7 @@ class TestHomographyQuality:
         assert kr_err < 1.0, f"kornia transfer err {kr_err:.3f} px"
         assert cv_err < 1.0, f"opencv transfer err {cv_err:.3f} px"
 
-        kr_mask = np.asarray(kr.inliers, dtype=bool)
+        kr_mask = np.asarray(kr_mask, dtype=bool)
         cv_mask = cv_mask.flatten().astype(bool)
         rep = report_inlier_parity(
             capsys, "H", n_inliers, n_outliers, kr_mask, cv_mask
@@ -398,18 +402,21 @@ class TestHomographyQuality:
 class TestHomographyBench:
     def test_kornia_rs(self, benchmark, n_inliers, n_outliers):
         m = make_planar_two_view(n_inliers, n_outliers, seed=7)
-        result = benchmark(
-            ransac.homography,
-            m, threshold=4.0, max_iters=1000, confidence=0.999, seed=7,
+        x1 = np.ascontiguousarray(m[:, :2])
+        x2 = np.ascontiguousarray(m[:, 2:])
+        H, _ = benchmark(
+            k3d.find_homography,
+            x1, x2, method=8, ransac_threshold=2.0, max_iterations=1000,
+            confidence=0.999, seed=7,
         )
-        assert result.model is not None
+        assert H is not None
 
     def test_opencv(self, benchmark, n_inliers, n_outliers):
         m = make_planar_two_view(n_inliers, n_outliers, seed=7)
         x1 = m[:, :2].astype(np.float32); x2 = m[:, 2:].astype(np.float32)
         H, _ = benchmark(
             cv2.findHomography,
-            x1, x2, cv2.RANSAC, 4.0, None, 1000, 0.999,
+            x1, x2, cv2.RANSAC, 2.0, None, 1000, 0.999,
         )
         assert H is not None
 
@@ -539,7 +546,7 @@ def _multi_seed_ransac_parity(
         x1 = m[:, :2]; x2 = m[:, 2:]
 
         t0 = time.perf_counter()
-        kr_mask = np.asarray(kr_call(m, s).inliers, dtype=bool)
+        kr_mask = np.asarray(kr_call(x1, x2, s), dtype=bool)
         t_kornia.append(time.perf_counter() - t0)
 
         t0 = time.perf_counter()
@@ -592,14 +599,15 @@ class TestFundamentalMultiSeed:
 
         rep = _multi_seed_ransac_parity(
             capsys, "F", make_two_view,
-            kr_call=lambda m, s: ransac.fundamental(
-                m, threshold=4.0, max_iters=max_iters,
+            kr_call=lambda x1, x2, s: k3d.find_fundamental(
+                np.ascontiguousarray(x1), np.ascontiguousarray(x2),
+                method=8, ransac_threshold=2.0, max_iterations=max_iters,
                 confidence=0.999, seed=s,
-            ),
+            )[1],
             cv_call=lambda x1, x2, s: (
                 cv2.findFundamentalMat(
                     x1.astype(np.float32), x2.astype(np.float32),
-                    cv2.FM_RANSAC, 4.0, 0.999, max_iters,
+                    cv2.FM_RANSAC, 2.0, 0.999, max_iters,
                 )[1].flatten().astype(bool)
             ),
             n_inliers=n_inliers, n_outliers=n_outliers, n_seeds=10,
@@ -626,14 +634,15 @@ class TestHomographyMultiSeed:
     def test_parity(self, n_inliers, n_outliers, capsys):
         rep = _multi_seed_ransac_parity(
             capsys, "H", make_planar_two_view,
-            kr_call=lambda m, s: ransac.homography(
-                m, threshold=4.0, max_iters=2000,
+            kr_call=lambda x1, x2, s: k3d.find_homography(
+                np.ascontiguousarray(x1), np.ascontiguousarray(x2),
+                method=8, ransac_threshold=2.0, max_iterations=2000,
                 confidence=0.999, seed=s,
-            ),
+            )[1],
             cv_call=lambda x1, x2, s: (
                 cv2.findHomography(
                     x1.astype(np.float32), x2.astype(np.float32),
-                    cv2.RANSAC, 4.0, None, 2000, 0.999,
+                    cv2.RANSAC, 2.0, None, 2000, 0.999,
                 )[1].flatten().astype(bool)
             ),
             n_inliers=n_inliers, n_outliers=n_outliers, n_seeds=10,
@@ -644,3 +653,91 @@ class TestHomographyMultiSeed:
         assert rep["jaccard"].mean() >= 0.95, (
             f"mean H Jaccard {rep['jaccard'].mean():.3f}"
         )
+
+
+def _prosac_calls(model, n_inliers=300, n_outliers=200):
+    """Same imperfect best-first ranking, threshold and cap for both libraries."""
+    from functools import partial
+
+    if model == "PnP":
+        from bench_pnp_ransac_cv2 import make_scene
+
+        a, b, k, _, _ = make_scene(n_inliers, n_outliers, seed=7)
+    else:
+        generate = make_planar_two_view if model == "H" else make_two_view
+        pairs = generate(n_inliers, n_outliers, seed=7)
+        a, b = pairs[:, :2], pairs[:, 2:]
+        k = np.array([[500., 0., 320.], [0., 500., 240.], [0., 0., 1.]])
+    truth = np.arange(len(a)) < n_inliers
+    quality = np.random.default_rng(42).random(len(a)) + 0.3 * truth
+    order = np.argsort(-quality)
+    a, b = np.ascontiguousarray(a[order]), np.ascontiguousarray(b[order])
+    threshold = 2.0 if model == "PnP" else 1.0
+    kw = dict(sampling=k3d.Sampling.prosac(), max_iterations=100, confidence=0.999)
+    params = cv2.UsacParams()
+    params.sampler = cv2.SAMPLING_PROSAC
+    params.isParallel = False
+    params.threshold = threshold
+    params.maxIterations = kw["max_iterations"]
+    params.confidence = kw["confidence"]
+    if model == "PnP":
+        ours = partial(k3d.solve_pnp_ransac, a, b, k, threshold=threshold, **kw)
+        reference = partial(cv2.solvePnPRansac, a, b, k, None, params=params)
+    else:
+        kw["ransac_threshold"] = threshold
+        if model == "F":
+            ours = partial(k3d.find_fundamental, a, b, **kw)
+            reference = partial(cv2.findFundamentalMat, a, b, params)
+        elif model == "E":
+            ours = partial(k3d.find_essential, a, b, k, **kw)
+            reference = partial(cv2.findEssentialMat, a, b, k, k, None, None, params)
+        else:
+            ours = partial(k3d.find_homography, a, b, method=8, **kw)
+            reference = partial(cv2.findHomography, a, b, params)
+    return ours, reference, truth[order]
+
+
+@pytest.fixture(scope="module")
+def single_thread_cv():
+    previous = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        yield
+    finally:
+        cv2.setNumThreads(previous)
+
+
+@pytest.mark.usefixtures("single_thread_cv")
+@pytest.mark.parametrize("model", ["F", "E", "H", "PnP"])
+def test_prosac_quality(model):
+    ours, reference, truth = _prosac_calls(model)
+    if model == "PnP":
+        mask = ours()[2]
+        ok, _, _, _, indices = reference()
+        assert ok
+        ref_mask = np.zeros_like(truth)
+        ref_mask[indices.ravel()] = True
+    else:
+        matrix, mask = ours()
+        _, ref_mask = reference()
+        ref_mask = ref_mask.ravel()
+        if model == "H":
+            # Fitted with the same 500 ranked observations and 1 px threshold.
+            expected = np.array([
+                [1.19999812, 0.05000713, 6.99955306],
+                [0.02999824, 0.95000523, -3.00028850],
+                [0.000499994, -0.000199985, 1.0],
+            ])
+            np.testing.assert_allclose(matrix / matrix[2, 2], expected, atol=5e-4)
+    agreement = jaccard(mask, ref_mask)
+    print(f"{model} PROSAC Jaccard {agreement:.4f}, vs truth "
+          f"{jaccard(mask, truth):.4f} / {jaccard(ref_mask, truth):.4f}")
+    assert min(agreement, jaccard(mask, truth), jaccard(ref_mask, truth)) >= 0.95
+
+
+@pytest.mark.usefixtures("single_thread_cv")
+@pytest.mark.parametrize("model", ["F", "E", "H", "PnP"])
+@pytest.mark.parametrize("backend", ["kornia", "opencv"])
+def test_prosac_bench(benchmark, model, backend):
+    ours, reference, _ = _prosac_calls(model)
+    benchmark(ours if backend == "kornia" else reference)

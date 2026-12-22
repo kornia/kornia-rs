@@ -16,6 +16,9 @@
 //! against the cv2 fixtures with the tight corridor measured above: exact for
 //! nearest, ≤2 LSB for u8 linear, ≤4 ulp for f32 linear.
 
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 use kornia_image::{Image, ImageSize};
 use kornia_imgproc::interpolation::InterpolationMode;
 use kornia_imgproc::resize::{resize_opencv_f32, resize_opencv_u8};

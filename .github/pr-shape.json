@@ -1,0 +1,44 @@
+{
+  "size": {
+    "max_changed_lines": 400,
+    "override_label": "large-pr-ok",
+    "exclude": [
+      "**/*.lock",
+      "**/tests/**",
+      "**/tests.rs",
+      "**/*_tests.rs",
+      "**/test_*.py",
+      "**/test_*.mjs",
+      "**/fixtures/**",
+      "**/snapshots/**",
+      "changelog.d/**",
+      "**/tests_*.rs"
+    ]
+  },
+  "dependencies": {
+    "override_label": "deps-approved"
+  },
+  "bench": {
+    "override_label": "no-bench-needed",
+    "hot_paths": [
+      "crates/*/src/**",
+      "crates/*/device/src/**",
+      "kornia-py/src/**",
+      "kornia-py/python/kornia_rs/**",
+      "kornia-cpp/src/**",
+      "kornia-cpp/include/**"
+    ],
+    "bench_paths": [
+      "**/benches/**",
+      "kornia-py/benchmarks/**"
+    ],
+    "exclude": [
+      "**/tests/**",
+      "**/tests.rs",
+      "**/*_tests.rs",
+      "**/*.pyi",
+      "**/tests_*.rs"
+    ],
+    "body_heading": "Benchmarks"
+  }
+}

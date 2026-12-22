@@ -1,5 +1,7 @@
 use crate::parallel;
-use rayon::prelude::*;
+// Rayon's iterator traits; the serial build needs none of the stand-in's.
+#[cfg(feature = "rayon")]
+use crate::parallel::prelude::*;
 
 use super::interpolate::validate_interpolation;
 use super::InterpolationMode;
@@ -329,10 +331,14 @@ pub fn remap_u8<const C: usize>(
                         if !(xf >= 0.0 && xf < src_w_f && yf >= 0.0 && yf < src_h_f) {
                             zero_pixel(dst_pixel);
                         } else {
-                            let xi = (xf.round() as i32).clamp(0, src_w - 1) as usize;
-                            let yi = (yf.round() as i32).clamp(0, src_h - 1) as usize;
-                            let src_idx = (yi * src.cols() + xi) * C;
-                            dst_pixel.copy_from_slice(&src_slice[src_idx..src_idx + C]);
+                            crate::warp::nearest_sample_u8::<C>(
+                                src_slice,
+                                src.cols(),
+                                src.rows(),
+                                xf,
+                                yf,
+                                dst_pixel,
+                            );
                         }
                     }
                 });

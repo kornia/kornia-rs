@@ -393,7 +393,13 @@ pub(crate) fn warp_affine(
             })
             .map(PyOut::New)
         },
-        |s: &Image<u8, _>, d: &mut Image<u8, _>| kornia_imgproc::warp::warp_affine_u8(s, d, &m)
+        // The device u8 warps have a bilinear kernel only (#1795).
+        |s: &Image<u8, _>, d: &mut Image<u8, _>| kornia_imgproc::warp::warp_affine_u8(
+            s,
+            d,
+            &m,
+            kornia_imgproc::interpolation::InterpolationMode::Bilinear
+        )
     )
 }
 
@@ -430,8 +436,12 @@ pub(crate) fn warp_perspective(
             })
             .map(PyOut::New)
         },
+        // The device u8 warps have a bilinear kernel only (#1795).
         |s: &Image<u8, _>, d: &mut Image<u8, _>| kornia_imgproc::warp::warp_perspective_u8(
-            s, d, &m
+            s,
+            d,
+            &m,
+            kornia_imgproc::interpolation::InterpolationMode::Bilinear
         )
     )
 }

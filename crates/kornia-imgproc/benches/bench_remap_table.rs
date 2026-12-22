@@ -83,6 +83,19 @@ fn bench_remap(c: &mut Criterion) {
             black_box(&dst);
         });
     });
+    group.bench_function("kornia_rs_remap_u8_nearest", |b| {
+        b.iter(|| {
+            remap_u8(
+                black_box(&src),
+                &mut dst,
+                map_x,
+                map_y,
+                InterpolationMode::Nearest,
+            )
+            .unwrap();
+            black_box(&dst);
+        });
+    });
     for (name, quant) in [
         ("table_q10", RemapQuantisation::Q10Trunc),
         ("table_q5", RemapQuantisation::OpenCvQ5),

@@ -8,7 +8,7 @@
 //! average stays in f32 (the `/4` is folded into `scale`) instead of being
 //! requantized to u8 between resize and normalize.
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 /// Per-channel ImageNet-style normalization parameters.
 ///

@@ -5,6 +5,10 @@ import pytest
 from kornia_rs import k3d
 from scipy import optimize as scipy_opt
 
+# Pure numerics on objects private to each call: the stress run's 8 threads still
+# run every test at once, but 50 iterations each only repeat that work (#1466).
+pytestmark = pytest.mark.iterations(1)
+
 
 def scene():
     rng = np.random.default_rng(17)

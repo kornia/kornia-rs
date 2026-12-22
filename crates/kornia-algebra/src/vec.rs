@@ -138,7 +138,7 @@ macro_rules! define_vector_type {
         }
 
         // Arithmetic operations implemented via glam.
-        impl std::ops::Add for $name {
+        impl core::ops::Add for $name {
             type Output = Self;
 
             #[inline]
@@ -149,7 +149,7 @@ macro_rules! define_vector_type {
             }
         }
 
-        impl std::ops::Sub for $name {
+        impl core::ops::Sub for $name {
             type Output = Self;
 
             #[inline]
@@ -160,7 +160,7 @@ macro_rules! define_vector_type {
             }
         }
 
-        impl std::ops::Mul<$scalar> for $name {
+        impl core::ops::Mul<$scalar> for $name {
             type Output = Self;
 
             #[inline]
@@ -170,7 +170,7 @@ macro_rules! define_vector_type {
             }
         }
 
-        impl std::ops::Mul<$name> for $scalar {
+        impl core::ops::Mul<$name> for $scalar {
             type Output = $name;
 
             #[inline]
@@ -180,7 +180,7 @@ macro_rules! define_vector_type {
             }
         }
 
-        impl std::ops::Div<$scalar> for $name {
+        impl core::ops::Div<$scalar> for $name {
             type Output = Self;
 
             #[inline]
@@ -190,7 +190,7 @@ macro_rules! define_vector_type {
             }
         }
 
-        impl std::ops::Neg for $name {
+        impl core::ops::Neg for $name {
             type Output = Self;
 
             #[inline]
@@ -200,28 +200,28 @@ macro_rules! define_vector_type {
             }
         }
 
-        impl std::ops::AddAssign for $name {
+        impl core::ops::AddAssign for $name {
             #[inline]
             fn add_assign(&mut self, rhs: Self) {
                 *self = *self + rhs;
             }
         }
 
-        impl std::ops::SubAssign for $name {
+        impl core::ops::SubAssign for $name {
             #[inline]
             fn sub_assign(&mut self, rhs: Self) {
                 *self = *self - rhs;
             }
         }
 
-        impl std::ops::MulAssign<$scalar> for $name {
+        impl core::ops::MulAssign<$scalar> for $name {
             #[inline]
             fn mul_assign(&mut self, rhs: $scalar) {
                 *self = *self * rhs;
             }
         }
 
-        impl std::ops::DivAssign<$scalar> for $name {
+        impl core::ops::DivAssign<$scalar> for $name {
             #[inline]
             fn div_assign(&mut self, rhs: $scalar) {
                 *self = *self / rhs;
@@ -264,6 +264,45 @@ define_cross_product!(Vec3F32, glam::Vec3);
 define_cross_product!(Vec3F64, glam::DVec3);
 define_cross_product!(Vec3AF32, glam::Vec3A);
 
+impl From<Vec2F32> for Vec2F64 {
+    /// Converts each component to `f64` exactly.
+    #[inline]
+    fn from(v: Vec2F32) -> Self {
+        glam::Vec2::from(v).as_dvec2().into()
+    }
+}
+
+impl From<Vec3AF32> for Vec3F64 {
+    /// Converts each component to `f64` exactly.
+    #[inline]
+    fn from(v: Vec3AF32) -> Self {
+        glam::Vec3A::from(v).as_dvec3().into()
+    }
+}
+
+impl Vec3F64 {
+    /// Round each component to `f32`.
+    ///
+    /// Not a `From` impl on purpose: it rounds like `as f32`, so it keeps glam's `as_*` name;
+    /// `From` is kept for lossless conversions such as `f32` to `f64`.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - The `f64` vector.
+    ///
+    /// # Returns
+    ///
+    /// The `f32` vector; values outside the `f32` range become `±inf`.
+    ///
+    /// # Errors
+    ///
+    /// This method is infallible.
+    #[inline]
+    pub fn as_vec3af32(self) -> Vec3AF32 {
+        glam::DVec3::from(self).as_vec3a().into()
+    }
+}
+
 impl From<Vec3F64> for nalgebra::Vector3<f64> {
     /// Converts to a `nalgebra::Vector3<f64>` with the same components.
     #[inline]
@@ -282,9 +321,11 @@ impl From<nalgebra::Vector3<f64>> for Vec3F64 {
 
 // Dynamic-sized vectors from nalgebra (for optimization and large-scale operations)
 /// Dynamic-sized vector with f32 elements.
+#[cfg(feature = "std")]
 pub type DVecF32 = nalgebra::DVector<f32>;
 
 /// Dynamic-sized vector with f64 elements.
+#[cfg(feature = "std")]
 pub type DVecF64 = nalgebra::DVector<f64>;
 
 /// 6-vector with f64 elements, e.g. a pose tangent `[w, v]` or a 6-DoF Jacobian row.
@@ -501,5 +542,19 @@ mod tests {
 
         v /= 2.0;
         assert_eq!(v, Vec2F32::new(3.0, 5.0));
+    }
+
+    #[test]
+    fn test_vec3f64_from_vec3af32() {
+        // 0.1 is not exact in binary: the f64 must be the f32 value itself, not 0.1.
+        let v = Vec3F64::from(Vec3AF32::new(0.1, -2.5, 3.0e7));
+        assert_eq!(v.to_array(), [f64::from(0.1f32), -2.5, 3.0e7]);
+        assert_eq!(v.as_vec3af32(), Vec3AF32::new(0.1, -2.5, 3.0e7));
+    }
+
+    #[test]
+    fn test_vec2f64_from_vec2f32() {
+        let w = Vec2F64::from(Vec2F32::new(0.1, -2.5));
+        assert_eq!(w.to_array(), [f64::from(0.1f32), -2.5]);
     }
 }

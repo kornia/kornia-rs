@@ -36,7 +36,7 @@ pub fn image_to_dlpack<T, const C: usize>(img: Image<T, C>) -> *mut DLManagedTen
 where
     T: DlpackElem + 'static + Send,
 {
-    // Image<T,C,A> is a newtype over Tensor<T,3,A>; delegate directly.
+    // Image<T, C> is a newtype over Tensor<T, 3>; delegate directly.
     tensor_to_dlpack(img.0)
 }
 
@@ -75,8 +75,10 @@ where
 ///
 /// # Safety
 /// - `mt` must be non-null and point to a valid, initialised `DLManagedTensor`.
-/// - `dl_tensor.data` must be valid for at least `H*W*C*size_of::<T>()` bytes for
-///   the full lifetime of `keepalive`.
+/// - `dl_tensor.byte_offset` must be within the allocation at `dl_tensor.data`.
+///   The offset pointer must be aligned for `T` and valid for at least
+///   `H*W*C*size_of::<T>()` bytes in the reported memory domain for the
+///   full lifetime of `keepalive`.
 /// - Strides must be null (C-contiguous per spec) or explicit C-contiguous `[W*C, C, 1]`.
 pub unsafe fn image_from_dlpack<T, const C: usize>(
     mt: *mut DLManagedTensor,
@@ -183,10 +185,11 @@ where
     let byte_offset = usize::try_from(dl.byte_offset)
         .map_err(|_| ImageError::DlpackShapeError("byte_offset overflows usize".to_string()))?;
 
-    // 11. Build storage with host_alloc (no-op dealloc for foreign memory).
-    // SAFETY: data pointer is valid for len_bytes (caller contract); keepalive keeps
-    // the source alive; domain correctly reflects the DLDevice.
+    // SAFETY: the caller guarantees the byte offset is within the allocation.
     let data_ptr = unsafe { (dl.data as *const u8).add(byte_offset) as *const T };
+    // 11. Build storage with host_alloc (no-op dealloc for foreign memory).
+    // SAFETY: the caller guarantees the offset pointer is aligned and valid for
+    // `len_bytes` in `domain` while the forwarded `keepalive` is alive.
     let storage = unsafe {
         TensorStorage::from_borrowed(
             data_ptr,
@@ -223,7 +226,6 @@ mod tests {
 
     use dlpack_rs::ffi::{DLManagedTensor, DLTensor};
     use dlpack_rs::safe;
-    use kornia_tensor::host_alloc;
 
     use crate::image::ImageSize;
 
@@ -287,7 +289,7 @@ mod tests {
             assert_eq!(s, &[2i64, 3, 3]);
             // dtype code must be K_DL_UINT (1) and bits==8
             use dlpack_rs::ffi::K_DL_UINT;
-            assert_eq!(dl.dtype.code, K_DL_UINT as u8);
+            assert_eq!(dl.dtype.code, K_DL_UINT);
             assert_eq!(dl.dtype.bits, 8);
         }
 
@@ -331,10 +333,7 @@ mod tests {
             let s = std::slice::from_raw_parts(dl.shape, 3);
             assert_eq!(s, &[2i64, 3, 3], "shape must be [H=2, W=3, C=3]");
             use dlpack_rs::ffi::K_DL_UINT;
-            assert_eq!(
-                dl.dtype.code, K_DL_UINT as u8,
-                "dtype code must be K_DL_UINT"
-            );
+            assert_eq!(dl.dtype.code, K_DL_UINT, "dtype code must be K_DL_UINT");
             assert_eq!(dl.dtype.bits, 8, "dtype bits must be 8");
 
             // Fire the deleter — must not panic.
@@ -469,7 +468,7 @@ mod tests {
         use dlpack_rs::ffi::{DLDevice, K_DL_CUDA};
 
         // shape [2,4,1], f32, CUDA device 1
-        let data: Vec<f32> = vec![0.0f32; 2 * 4 * 1];
+        let data: Vec<f32> = vec![0.0f32; 2 * 4];
         let shape_arr: Vec<i64> = vec![2i64, 4, 1];
 
         let device = DLDevice {

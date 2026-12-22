@@ -9,6 +9,9 @@
 //! [`bmp`], [`jpeg`], [`png`], [`tiff`], and [`webp`] modules (and `jpegturbo` when enabled),
 //! plus [`functional::read_image_any_rgb8`] for a single-path RGB8 convenience.
 
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 /// Module to handle the error types for the io module.
 pub mod error;
 

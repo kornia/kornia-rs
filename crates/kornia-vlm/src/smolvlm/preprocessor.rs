@@ -51,7 +51,17 @@ impl SmolVlmImagePreprocessor {
         })
     }
 
-    /// Preprocess an image for SmolVLM model inference
+    /// Preprocess an image for SmolVLM model inference.
+    ///
+    /// Resizes and pads the input image and its global view into patch tensors while keeping
+    /// non-zero resized dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SmolVlmError::ImageProcessError`] when `img` has a zero width or height,
+    /// `max_size` or `outer_patch_size` is zero, or internal scratch buffers are missing,
+    /// [`SmolVlmError::ImageError`] if resizing or buffer allocation fails, or
+    /// [`SmolVlmError::CandleError`] if tensor conversion or concatenation fails.
     pub fn preprocess(
         &mut self,
         img: &Image<u8, 3>,
@@ -133,6 +143,17 @@ impl SmolVlmImagePreprocessor {
         buffer: &'a mut Option<Image<u8, 3>>,
         target_size: u32,
     ) -> Result<&'a Image<u8, 3>, SmolVlmError> {
+        if img.width() == 0 || img.height() == 0 {
+            return Err(SmolVlmError::ImageProcessError(
+                "Input image dimensions must be non-zero".to_string(),
+            ));
+        }
+        if target_size == 0 {
+            return Err(SmolVlmError::ImageProcessError(
+                "Target resize size must be non-zero".to_string(),
+            ));
+        }
+
         let (width, height) = (img.width() as u32, img.height() as u32);
         let longest_edge = width.max(height);
 
@@ -140,8 +161,8 @@ impl SmolVlmImagePreprocessor {
             Ok(img)
         } else {
             let scale_factor = target_size as f32 / longest_edge as f32;
-            let new_width = (width as f32 * scale_factor) as usize;
-            let new_height = (height as f32 * scale_factor) as usize;
+            let new_width = ((width as f32 * scale_factor) as usize).max(1);
+            let new_height = ((height as f32 * scale_factor) as usize).max(1);
 
             let needs_resize = buffer
                 .as_ref()
@@ -175,6 +196,11 @@ impl SmolVlmImagePreprocessor {
         outer_patch_size: u32,
     ) -> Result<(), SmolVlmError> {
         let (width, height) = (img.width(), img.height());
+        if width == 0 || height == 0 || outer_patch_size == 0 {
+            return Err(SmolVlmError::ImageProcessError(
+                "Image dimensions and outer patch size must be non-zero".to_string(),
+            ));
+        }
 
         info!(
             "Patch blocks (HxW): {:?}x{:?}",
@@ -543,6 +569,130 @@ mod tests {
 
         // Check channels
         assert_eq!(img_patches.dims()[1], 3); // RGB
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_extreme_aspect_ratio_clamps_to_min_extent() -> Result<(), SmolVlmError> {
+        let device = Device::Cpu;
+        let mut preprocessor = SmolVlmImagePreprocessor::new(1536, 384, &device)?;
+
+        let wide = Image::<u8, 3>::from_size_val(
+            ImageSize {
+                width: 2000,
+                height: 3,
+            },
+            128,
+        )?;
+        let mut buf = None;
+        let resized_wide =
+            SmolVlmImagePreprocessor::resize_image_with_buffer(&wide, &mut buf, 384)?;
+        assert_eq!(resized_wide.width(), 384);
+        assert_eq!(resized_wide.height(), 1);
+
+        let (wide_patches, wide_masks, wide_grid) = preprocessor.preprocess(&wide, &device)?;
+        assert_eq!(wide_grid.width, 4);
+        assert_eq!(wide_grid.height, 1);
+        assert_eq!(wide_patches.dims(), &[5, 3, 384, 384]);
+        assert_eq!(wide_masks.dims(), &[5, 384, 384]);
+
+        let tall = Image::<u8, 3>::from_size_val(
+            ImageSize {
+                width: 3,
+                height: 2000,
+            },
+            128,
+        )?;
+        let mut buf = None;
+        let resized_tall =
+            SmolVlmImagePreprocessor::resize_image_with_buffer(&tall, &mut buf, 384)?;
+        assert_eq!(resized_tall.width(), 1);
+        assert_eq!(resized_tall.height(), 384);
+
+        let (tall_patches, tall_masks, tall_grid) = preprocessor.preprocess(&tall, &device)?;
+        assert_eq!(tall_grid.width, 1);
+        assert_eq!(tall_grid.height, 4);
+        assert_eq!(tall_patches.dims(), &[5, 3, 384, 384]);
+        assert_eq!(tall_masks.dims(), &[5, 384, 384]);
+
+        for (w, h) in [(2000, 1), (1, 2000)] {
+            let strip = Image::<u8, 3>::from_size_val(
+                ImageSize {
+                    width: w,
+                    height: h,
+                },
+                200,
+            )?;
+            let expected_resize = if w > h { (384, 1) } else { (1, 384) };
+            let mut resize_buf = None;
+            let resized =
+                SmolVlmImagePreprocessor::resize_image_with_buffer(&strip, &mut resize_buf, 384)?;
+            assert_eq!((resized.width(), resized.height()), expected_resize);
+
+            let (patches, masks, _) = preprocessor.preprocess(&strip, &device)?;
+            assert_eq!(patches.dims(), &[5, 3, 384, 384]);
+            assert_eq!(masks.dims(), &[5, 384, 384]);
+            let vals = patches.flatten_all()?.to_vec1::<f32>()?;
+            assert!(vals.iter().all(|v| v.is_finite()));
+            assert!(vals.iter().any(|&v| v > 0.0));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_dimension_image_returns_error() -> Result<(), SmolVlmError> {
+        let device = Device::Cpu;
+        let mut preprocessor = SmolVlmImagePreprocessor::new(1536, 384, &device)?;
+
+        for (width, height) in [(0, 0), (0, 16), (16, 0)] {
+            let empty = Image::<u8, 3>::from_size_val(ImageSize { width, height }, 0)?;
+            let mut buf = None;
+            assert!(matches!(
+                SmolVlmImagePreprocessor::resize_image_with_buffer(&empty, &mut buf, 384),
+                Err(SmolVlmError::ImageProcessError(_))
+            ));
+            assert!(matches!(
+                preprocessor.preprocess(&empty, &device),
+                Err(SmolVlmError::ImageProcessError(_))
+            ));
+            let mut pad_img_buf = None;
+            let mut pad_mask_buf = None;
+            assert!(matches!(
+                SmolVlmImagePreprocessor::pad_image_in_place(
+                    &empty,
+                    &mut pad_img_buf,
+                    &mut pad_mask_buf,
+                    384
+                ),
+                Err(SmolVlmError::ImageProcessError(_))
+            ));
+        }
+
+        let valid = Image::<u8, 3>::from_size_val(
+            ImageSize {
+                width: 16,
+                height: 16,
+            },
+            128,
+        )?;
+        let mut buf = None;
+        assert!(matches!(
+            SmolVlmImagePreprocessor::resize_image_with_buffer(&valid, &mut buf, 0),
+            Err(SmolVlmError::ImageProcessError(_))
+        ));
+        let mut pad_img_buf = None;
+        let mut pad_mask_buf = None;
+        assert!(matches!(
+            SmolVlmImagePreprocessor::pad_image_in_place(
+                &valid,
+                &mut pad_img_buf,
+                &mut pad_mask_buf,
+                0
+            ),
+            Err(SmolVlmError::ImageProcessError(_))
+        ));
 
         Ok(())
     }

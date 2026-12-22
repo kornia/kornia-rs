@@ -3,6 +3,83 @@
 
 use cuda_device::{kernel, thread};
 
+// Mirror color/sepia.rs::Q and sepia_u8_scalar's round-half-up bias.
+// Input and output pack R, G, B into the low three bytes, least significant first.
+#[inline(always)]
+fn sepia_q8(rgb: u32) -> u32 {
+    const RED: [u32; 3] = [101, 197, 48];
+    const GREEN: [u32; 3] = [89, 176, 43];
+    const BLUE: [u32; 3] = [70, 137, 34];
+    const ROUND_Q8: u32 = 1 << 7;
+
+    let r = rgb & 255;
+    let g = (rgb >> 8) & 255;
+    let b = (rgb >> 16) & 255;
+    let channel = |[wr, wg, wb]: [u32; 3]| ((wr * r + wg * g + wb * b + ROUND_Q8) >> 8).min(255);
+    channel(RED) | (channel(GREEN) << 8) | (channel(BLUE) << 16)
+}
+
+/// Apply the Q8 sepia matrix to four interleaved RGB8 pixels per thread.
+///
+/// # Arguments
+///
+/// * `src` - Device pointer to the interleaved RGB8 input.
+/// * `dst` - Device pointer to the interleaved RGB8 sepia output.
+/// * `npixels` - Total number of pixels to process.
+///
+/// # Returns
+///
+/// Writes the result to `dst` and returns no value.
+///
+/// # Errors
+///
+/// The kernel reports no errors directly. The host launcher validates the buffers.
+///
+/// # Safety
+///
+/// `launch_map` checks that both pointers are word-aligned, each buffer spans
+/// at least `3 * npixels` bytes and that byte count fits in a `u32`.
+#[kernel]
+pub unsafe fn sepia_from_rgb_u8(src: *const u8, dst: *mut u8, npixels: u32) {
+    let quad = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
+    let first = quad * 4;
+    if first >= npixels {
+        return;
+    }
+
+    // SAFETY: a full group spans exactly three aligned words. The last
+    // partial group accesses only the three bytes of each remaining pixel.
+    unsafe {
+        if npixels - first >= 4 {
+            let input = src.cast::<u32>().add((quad * 3) as usize);
+            let output = dst.cast::<u32>().add((quad * 3) as usize);
+            let a = *input;
+            let b = *input.add(1);
+            let c = *input.add(2);
+
+            // Pixels 1 and 2 straddle word boundaries in the 12-byte group.
+            let p0 = sepia_q8(a);
+            let p1 = sepia_q8((a >> 24) | (b << 8));
+            let p2 = sepia_q8((b >> 16) | (c << 16));
+            let p3 = sepia_q8(c >> 8);
+            *output = p0 | (p1 << 24);
+            *output.add(1) = (p1 >> 8) | (p2 << 16);
+            *output.add(2) = (p2 >> 16) | (p3 << 8);
+        } else {
+            for i in first..npixels {
+                let offset = (3 * i) as usize;
+                let r = *src.add(offset) as u32;
+                let g = *src.add(offset + 1) as u32;
+                let b = *src.add(offset + 2) as u32;
+                let pixel = sepia_q8(r | (g << 8) | (b << 16));
+                *dst.add(offset) = pixel as u8;
+                *dst.add(offset + 1) = (pixel >> 8) as u8;
+                *dst.add(offset + 2) = (pixel >> 16) as u8;
+            }
+        }
+    }
+}
+
 // OpenCV Q14 BT.601 weights; mirror `RW_Q14`/`GW_Q14`/`BW_Q14`/`Q14_GRAY_HALF`
 // in `crates/kornia-imgproc/src/color/gray/kernels.rs`.
 const WR: u32 = 4899;
@@ -53,6 +130,54 @@ pub unsafe fn gray_from_rgb_u8(src: *const u8, dst: *mut u8, npixels: u32) {
                 let g = *src.add(b + 1) as u32;
                 let bl = *src.add(b + 2) as u32;
                 *dst.add(i as usize) = gray_q14(r, g, bl) as u8;
+            }
+        }
+    }
+}
+
+/// RGB8 -> BGR8 (swap R and B), 4 px/thread: three u32 loads, three u32
+/// stores; the final partial quad falls back to bytes.
+///
+/// # Safety
+///
+/// `src` and `dst` each hold `3 * npixels` bytes, both 4-byte aligned
+/// (cudarc allocations are 256-byte aligned), and `3 * npixels <= u32::MAX`.
+/// `launch_map` checks the lengths and the range.
+#[kernel]
+pub unsafe fn bgr_from_rgb_u8(src: *const u8, dst: *mut u8, npixels: u32) {
+    let q = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
+    let nquads = (npixels + 3) / 4;
+    if q >= nquads {
+        return;
+    }
+
+    let p = q * 4;
+    // SAFETY: `p + 4 <= npixels` bounds the word path and `i < npixels` the
+    // byte tail, within the lengths and 4-byte alignment launch_map checks.
+    unsafe {
+        if p + 4 <= npixels {
+            let s32 = src as *const u32;
+            let w0 = *s32.add((q * 3) as usize);
+            let w1 = *s32.add((q * 3 + 1) as usize);
+            let w2 = *s32.add((q * 3 + 2) as usize);
+            // w0 = r0 g0 b0 r1 | w1 = g1 b1 r2 g2 | w2 = b2 r3 g3 b3
+            let (r0, g0, b0, r1) = (w0 & 0xFF, (w0 >> 8) & 0xFF, (w0 >> 16) & 0xFF, w0 >> 24);
+            let (g1, b1, r2, g2) = (w1 & 0xFF, (w1 >> 8) & 0xFF, (w1 >> 16) & 0xFF, w1 >> 24);
+            let (b2, r3, g3, b3) = (w2 & 0xFF, (w2 >> 8) & 0xFF, (w2 >> 16) & 0xFF, w2 >> 24);
+            // o0 = b0 g0 r0 b1 | o1 = g1 r1 b2 g2 | o2 = r2 b3 g3 r3
+            let d32 = dst as *mut u32;
+            *d32.add((q * 3) as usize) = b0 | (g0 << 8) | (r0 << 16) | (b1 << 24);
+            *d32.add((q * 3 + 1) as usize) = g1 | (r1 << 8) | (b2 << 16) | (g2 << 24);
+            *d32.add((q * 3 + 2) as usize) = r2 | (b3 << 8) | (g3 << 16) | (r3 << 24);
+        } else {
+            for i in p..npixels {
+                let s = (i * 3) as usize;
+                let r = *src.add(s);
+                let g = *src.add(s + 1);
+                let bl = *src.add(s + 2);
+                *dst.add(s) = bl;
+                *dst.add(s + 1) = g;
+                *dst.add(s + 2) = r;
             }
         }
     }

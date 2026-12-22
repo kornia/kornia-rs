@@ -83,13 +83,13 @@ fn check_input(value: f64, center: f64, bound: Option<(f64, f64)>) -> PyResult<(
     } else {
         (f64::max(0.0, center - value), center + value)
     };
-    if let Some((lo, hi)) = bound {
-        if range.0 < lo || range.1 > hi {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "values should be between ({}, {})",
-                lo, hi
-            )));
-        }
+    if let Some((lo, hi)) = bound
+        && (range.0 < lo || range.1 > hi)
+    {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "values should be between ({}, {})",
+            lo, hi
+        )));
     }
     Ok(range)
 }

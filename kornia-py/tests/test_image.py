@@ -2,6 +2,7 @@
 
 import io
 import multiprocessing
+from pathlib import Path
 import tempfile
 import os
 import numpy as np
@@ -879,6 +880,29 @@ class TestDecode:
         assert img.height == 16
         assert img.dtype == np.uint8
 
+    def test_decode_png_infers_depth_mode(self):
+        depth = np.array([[0, 255, 256], [1500, 4096, 65535]], dtype=np.uint16)
+        encoded = Image.fromarray(depth).encode("png")
+
+        img = Image.decode(encoded)
+
+        assert img.dtype == np.uint16
+        assert img.mode == "I;16"
+        assert img.channels == 1
+        np.testing.assert_array_equal(np.asarray(img).reshape(depth.shape), depth)
+
+    def test_decode_png_explicit_mode_overrides_palette_layout(self):
+        path = Path(__file__).parents[2] / "tests" / "data" / "adam7-palette-trns.png"
+        encoded = path.read_bytes()
+
+        rgba = Image.decode(encoded)
+        indices = Image.decode(encoded, mode="L")
+
+        assert rgba.mode == "RGBA"
+        np.testing.assert_array_equal(np.asarray(rgba)[0, 5], [0, 255, 0, 128])
+        assert indices.mode == "L"
+        assert np.asarray(indices).reshape(9, 9)[0, 5] == 1
+
     def test_decode_invalid_bytes(self):
         garbage = bytes([0xDE, 0xAD, 0xBE, 0xEF] * 16)
         with pytest.raises(Exception):
@@ -1134,3 +1158,8 @@ def test_wrap_vec_preserves_color_space():
     flipped = img.flip_horizontal()
     assert flipped.color_space == ColorSpace.Bgr, \
         f"flip_horizontal reset color_space from Bgr to {flipped.color_space}"
+
+
+def test_host_image_device_is_cpu():
+    img = Image.from_numpy(np.zeros((4, 6, 3), dtype=np.uint8))
+    assert img.device == "cpu"

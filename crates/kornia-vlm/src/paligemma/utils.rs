@@ -1,17 +1,30 @@
 // Taken from candle-examples
-use hf_hub::api::sync::ApiRepo;
+use super::PaligemmaError;
+use crate::hub::HubClient;
 use std::{collections::HashSet, fs, path::PathBuf};
 
 /// Loads the safetensors files for a model from the hub based on a json index file.
-pub fn hub_load_safetensors(repo: &ApiRepo, json_file: &str) -> candle_core::Result<Vec<PathBuf>> {
-    let json_file = repo.get(json_file).map_err(candle_core::Error::wrap)?;
+pub(super) fn hub_load_safetensors(
+    client: &HubClient,
+    repo_id: &str,
+    revision: Option<&str>,
+    json_file: &str,
+) -> Result<Vec<PathBuf>, PaligemmaError> {
+    let json_file = client.download_file(repo_id, json_file, revision)?;
     let json_file = fs::File::open(json_file)?;
     let json: serde_json::Value =
         serde_json::from_reader(&json_file).map_err(candle_core::Error::wrap)?;
     let weight_map = match json.get("weight_map") {
-        None => candle_core::bail!("no weight map in {json_file:?}"),
+        None => {
+            return Err(candle_core::Error::Msg(format!("no weight map in {json_file:?}")).into())
+        }
         Some(serde_json::Value::Object(map)) => map,
-        Some(_) => candle_core::bail!("weight map in {json_file:?} is not a map"),
+        Some(_) => {
+            return Err(candle_core::Error::Msg(format!(
+                "weight map in {json_file:?} is not a map"
+            ))
+            .into())
+        }
     };
 
     let mut safetensors_files = HashSet::new();
@@ -24,7 +37,10 @@ pub fn hub_load_safetensors(repo: &ApiRepo, json_file: &str) -> candle_core::Res
                 && file != ".."
                 && file.ends_with(".safetensors");
             if !is_plain_name {
-                candle_core::bail!("invalid safetensors file name in weight map: {file:?}");
+                return Err(candle_core::Error::Msg(format!(
+                    "invalid safetensors file name in weight map: {file:?}"
+                ))
+                .into());
             }
             safetensors_files.insert(file.to_string());
         }
@@ -32,8 +48,8 @@ pub fn hub_load_safetensors(repo: &ApiRepo, json_file: &str) -> candle_core::Res
 
     let safetensors_files = safetensors_files
         .iter()
-        .map(|v| repo.get(v).map_err(candle_core::Error::wrap))
-        .collect::<candle_core::Result<Vec<_>>>()?;
+        .map(|v| client.download_file(repo_id, v, revision))
+        .collect::<Result<Vec<_>, _>>()?;
 
     Ok(safetensors_files)
 }

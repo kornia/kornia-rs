@@ -7,6 +7,17 @@ pub enum StreamCaptureError {
     #[error(transparent)]
     GStreamerError(#[from] gstreamer::glib::Error),
 
+    /// A previous close is still stopping the pipeline. Retry after it finishes.
+    #[error("capture shutdown is still in progress")]
+    ShutdownPending,
+
+    /// The caller stopped waiting for recording finalization.
+    #[error("capture shutdown timed out after {timeout:?}, recording may be incomplete")]
+    CloseTimeout {
+        /// Time allowed for end-of-stream and shutdown.
+        timeout: std::time::Duration,
+    },
+
     /// An error occurred during GStreamer downcast of pipeline element.
     #[error("Failed to downcast pipeline")]
     DowncastPipelineError(gstreamer::Element),

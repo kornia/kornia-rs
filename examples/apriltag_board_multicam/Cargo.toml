@@ -12,6 +12,6 @@ kornia = { workspace = true }
 kornia-algebra = { workspace = true }
 kornia-apriltag = { workspace = true }
 kornia-calib = { workspace = true }
-kornia-imgproc = { workspace = true }
+kornia-imgproc = { workspace = true, features = ["rayon"] }
 kornia-io = { workspace = true }
 rerun = { workspace = true }

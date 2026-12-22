@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <filesystem>
 #include <kornia/io.hpp>
 
@@ -6,9 +7,8 @@ namespace fs = std::filesystem;
 namespace img = kornia::image;
 namespace jpeg = kornia::io::jpeg;
 
-static std::string get_test_image_path() {
-    fs::path test_data =
-        fs::path(__FILE__).parent_path() / ".." / ".." / "tests" / "data" / "dog.jpeg";
+static std::string get_test_image_path(const char* name = "dog.jpeg") {
+    fs::path test_data = fs::path(__FILE__).parent_path() / ".." / ".." / "tests" / "data" / name;
     return fs::canonical(test_data).string();
 }
 
@@ -25,18 +25,20 @@ TEST_CASE("Read JPEG RGB8", "[io][jpeg]") {
     REQUIRE(image.data().size() == 258 * 195 * 3);
 }
 
-// Known issue: Grayscale JPEG reading fails due to data length mismatch in kornia-io
-TEST_CASE("Read JPEG Mono8", "[io][jpeg][!mayfail]") {
-    std::string path = get_test_image_path();
-    if (path.empty())
-        SKIP("Test image not found");
-
-    auto image = jpeg::read_image_jpeg_mono8(path);
+TEST_CASE("Read JPEG Mono8", "[io][jpeg]") {
+    auto image = jpeg::read_image_jpeg_mono8(get_test_image_path("dog-gray.jpeg"));
 
     REQUIRE(image.width() == 258);
     REQUIRE(image.height() == 195);
     REQUIRE(image.channels() == 1);
     REQUIRE(image.data().size() == 258 * 195);
+}
+
+TEST_CASE("Read JPEG Mono8 rejects a color JPEG", "[io][jpeg][error]") {
+    // Resolved outside the assertion: a missing file must fail the test, not satisfy it.
+    const std::string path = get_test_image_path();
+    REQUIRE_THROWS_WITH(jpeg::read_image_jpeg_mono8(path),
+                        Catch::Matchers::ContainsSubstring("Channel mismatch"));
 }
 
 TEST_CASE("Read JPEG - Error Handling", "[io][jpeg][error]") {

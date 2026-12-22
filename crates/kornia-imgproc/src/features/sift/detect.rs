@@ -10,7 +10,7 @@
 //!
 //! `f32::mul_add` is the exact twin of the fused ops the reference's build emits.
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use super::params::SiftConfig;
 
@@ -93,6 +93,10 @@ pub struct RawKeypoint {
 ///
 /// `dog` holds `n_dog` contiguous planes of `w * h`. `layer` must be in
 /// `1..n_dog-1` so the neighbours above and below exist.
+///
+/// A zero DoG value is tested as a minimum, as the reference's scalar loop
+/// tests it; its vector body requires `val < 0` instead. The two differ only
+/// under a negative contrast threshold, and here every path agrees.
 #[allow(clippy::too_many_arguments)]
 pub fn find_extrema(
     dog: &[f32],
@@ -119,6 +123,7 @@ pub fn find_extrema(
     // reference's final sort normalises anyway.
     let mut bands: Vec<(usize, Vec<RawKeypoint>)> = (IMG_BORDER..h - IMG_BORDER)
         .into_par_iter()
+        .with_min_len(super::scalespace::min_rows(w))
         .map(|r| {
             let mut acc = Vec::new();
             // The exact test, unchanged. Everything below only decides which
@@ -128,10 +133,10 @@ pub fn find_extrema(
                 if val.abs() <= thr {
                     return;
                 }
-                // 26-neighbour test, exactly the reference's shape:
+                // 26-neighbour test, the shape of the reference's scalar loop:
                 //
-                //   (val > 0 && val >= every neighbour) ||
-                //   (val < 0 && val <= every neighbour)
+                //   val > 0 ? val >= every neighbour
+                //           : val <= every neighbour
                 //
                 // Both halves are load-bearing and neither is a stylistic
                 // choice. The comparisons are NOT strict — a plateau where the
@@ -141,11 +146,17 @@ pub fn find_extrema(
                 // rejects a strict local *maximum* whose value is negative,
                 // which is not a SIFT extremum at all.
                 //
-                // The NEON prefilter below already applies exactly this test,
+                // The NEON and AVX2 prefilters below apply exactly this test,
                 // and `cuda::sift::detect`'s `sift_find_extrema` spells it the
                 // same way; a strict, sign-free decider here made the scalar
                 // tail columns disagree with the vectorised ones in the same
                 // row, and both disagree with the CUDA twin.
+                //
+                // Zero goes to the minimum branch. It clears `|val| > thr` only
+                // under a negative contrast threshold, and there the reference
+                // is split: its scalar loop takes the `else` branch as here,
+                // its vector body requires `val < 0`. Every path here takes
+                // the scalar side, so no column depends on which path ran.
                 //
                 // Written as the negation (`!(val >= n)`) rather than
                 // `val < n` so a non-finite `val` is rejected, as the
@@ -188,9 +199,10 @@ pub fn find_extrema(
             // `val >= max(neighbours)` is implied by `val >= every neighbour`,
             // so a lane the exact test would accept can never be dropped here;
             // `check` still decides. This is the same conservative prefilter
-            // `findScaleSpaceExtrema` uses — including the `val > 0` / `val < 0`
-            // split, which `check` applies too — and its behaviour on a
-            // non-finite DoG, where `FMAX` drops NaN.
+            // `findScaleSpaceExtrema` uses — including the split on the sign of
+            // `val`, which `check` applies too (zero counts as a minimum
+            // candidate; see `check`) — and its behaviour on a non-finite DoG,
+            // where `FMAX` drops NaN.
             #[cfg(target_arch = "aarch64")]
             {
                 use std::arch::aarch64::*;
@@ -236,12 +248,12 @@ pub fn find_extrema(
                         // all of them, so the other two planes' 18 loads are
                         // usually never issued. Splitting on the sign of `val`
                         // narrows each stage further: a positive sample can only
-                        // ever be a maximum.
+                        // ever be a maximum, and anything else — zero included,
+                        // as in `check` — only a minimum.
                         let (mx, mn) = block(cur, c, true);
-                        let mut condp =
-                            vandq_u32(vandq_u32(cond, vcgtq_f32(val, vzero)), vcgeq_f32(val, mx));
-                        let mut condm =
-                            vandq_u32(vandq_u32(cond, vcltq_f32(val, vzero)), vcleq_f32(val, mn));
+                        let pos = vcgtq_f32(val, vzero);
+                        let mut condp = vandq_u32(vandq_u32(cond, pos), vcgeq_f32(val, mx));
+                        let mut condm = vandq_u32(vbicq_u32(cond, pos), vcleq_f32(val, mn));
                         if vmaxvq_u32(vorrq_u32(condp, condm)) == 0 {
                             c += 4;
                             continue;
@@ -270,6 +282,19 @@ pub fn find_extrema(
                     }
                 }
             }
+            // AVX2 twin of the NEON prefilter above, eight columns at a time.
+            // Without it the x86 build ran the scalar 26-neighbour test on every
+            // above-threshold pixel — a third of the plane to find 0.09%.
+            #[cfg(target_arch = "x86_64")]
+            if super::hal::avx2_fma() {
+                // SAFETY: AVX2 was detected at run time; `r` is in
+                // `IMG_BORDER..h - IMG_BORDER` and `c_hi = w - IMG_BORDER`, so
+                // every row and column the prefilter touches is in range (see
+                // `prefilter_avx2`).
+                c = unsafe {
+                    prefilter_avx2(prv, cur, nxt, w, r, c, c_hi, thr, |k| check(k, &mut acc))
+                };
+            }
             while c < c_hi {
                 check(c, &mut acc);
                 c += 1;
@@ -283,6 +308,117 @@ pub fn find_extrema(
     for (_, b) in bands {
         out.extend_from_slice(&b);
     }
+}
+
+/// Max and min over a plane's 3x3 block about `(r, c..c+8)`, optionally
+/// without the centre, which is not its own neighbour in the current plane.
+///
+/// # Safety
+///
+/// AVX2 must be available, `1 <= r < rows - 1`, and columns `c - 1 .. c + 9`
+/// of rows `r - 1 ..= r + 1` must be inside `pl`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn block_max_min_avx2(
+    pl: &[f32],
+    w: usize,
+    r: usize,
+    c: usize,
+    skip_centre: bool,
+) -> (std::arch::x86_64::__m256, std::arch::x86_64::__m256) {
+    use std::arch::x86_64::*;
+    let (mut mx, mut mn) = (
+        _mm256_set1_ps(f32::NEG_INFINITY),
+        _mm256_set1_ps(f32::INFINITY),
+    );
+    for dr in 0..3usize {
+        let base = pl.as_ptr().add((r + dr - 1) * w + c - 1);
+        for dc in 0..3usize {
+            if skip_centre && dr == 1 && dc == 1 {
+                continue;
+            }
+            let n = _mm256_loadu_ps(base.add(dc));
+            mx = _mm256_max_ps(mx, n);
+            mn = _mm256_min_ps(mn, n);
+        }
+    }
+    (mx, mn)
+}
+
+/// Vector prefilter for one row of the extrema scan, eight columns at a time.
+///
+/// Calls `check` for every column that may be an extremum and returns the
+/// first column it did not cover, for the caller's scalar tail. Conservative in
+/// the same way as the NEON prefilter: a lane the exact test would accept has
+/// every neighbour finite and no greater (or no smaller) than itself, so it
+/// survives every `max`/`min` stage; `check` makes the decision.
+///
+/// # Safety
+///
+/// AVX2 must be available, `IMG_BORDER <= r < h - IMG_BORDER`,
+/// `IMG_BORDER <= c` and `c_hi <= w - 1` — the loop reads columns up to
+/// `c + 8`, which the `c + 8 <= c_hi` guard keeps below `w`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn prefilter_avx2(
+    prv: &[f32],
+    cur: &[f32],
+    nxt: &[f32],
+    w: usize,
+    r: usize,
+    mut c: usize,
+    c_hi: usize,
+    thr: f32,
+    mut check: impl FnMut(usize),
+) -> usize {
+    use std::arch::x86_64::*;
+    let vthr = _mm256_set1_ps(thr);
+    let zero = _mm256_setzero_ps();
+    let sign = _mm256_set1_ps(-0.0);
+    while c + 8 <= c_hi {
+        let val = _mm256_loadu_ps(cur.as_ptr().add(r * w + c));
+        // |val| > thr, the same rejection as the scalar head.
+        let cond = _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_andnot_ps(sign, val), vthr);
+        if _mm256_movemask_ps(cond) == 0 {
+            c += 8;
+            continue;
+        }
+        // Staged by plane with a bail between stages: the current plane alone
+        // rejects nearly every candidate. Split by sign as `check` splits:
+        // `val > 0` may be a maximum, anything else that cleared `cond` a
+        // minimum — zero included.
+        let (mx, mn) = block_max_min_avx2(cur, w, r, c, true);
+        let pos = _mm256_cmp_ps::<_CMP_GT_OQ>(val, zero);
+        let mut condp = _mm256_and_ps(
+            _mm256_and_ps(cond, pos),
+            _mm256_cmp_ps::<_CMP_GE_OQ>(val, mx),
+        );
+        let mut condm = _mm256_and_ps(
+            _mm256_andnot_ps(pos, cond),
+            _mm256_cmp_ps::<_CMP_LE_OQ>(val, mn),
+        );
+        let mut live = _mm256_movemask_ps(_mm256_or_ps(condp, condm));
+        if live != 0 {
+            for pl in [prv, nxt] {
+                let (mx, mn) = block_max_min_avx2(pl, w, r, c, false);
+                condp = _mm256_and_ps(condp, _mm256_cmp_ps::<_CMP_GE_OQ>(val, mx));
+                condm = _mm256_and_ps(condm, _mm256_cmp_ps::<_CMP_LE_OQ>(val, mn));
+                live = _mm256_movemask_ps(_mm256_or_ps(condp, condm));
+                if live == 0 {
+                    break;
+                }
+            }
+        }
+        while live != 0 {
+            let k = live.trailing_zeros() as usize;
+            check(c + k);
+            live &= live - 1;
+        }
+        c += 8;
+    }
+    c
 }
 
 /// `adjustLocalExtrema`: iterate the 3-D quadratic fit, then reject on contrast
@@ -457,75 +593,48 @@ fn refine(
 mod tests {
     use super::*;
 
-    fn load_dump(path: &str) -> Option<(usize, usize, Vec<f32>)> {
-        let b = std::fs::read(path).ok()?;
-        let rows = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        let cols = i32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
-        let data: Vec<f32> = b[8..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .take(rows * cols)
-            .collect();
-        Some((rows, cols, data))
-    }
-
-    /// Detection on the reference's own dumped DoG planes, compared against its
-    /// keypoints bit for bit — the same oracle and the same standard the CUDA
-    /// detector is held to.
+    /// With a negative contrast threshold a zero clears `|val| > thr`, and
+    /// `check` takes it as a minimum candidate. The vector prefilters required
+    /// `val < 0`, so a strict zero minimum was lost inside a vector block and
+    /// found in a scalar column. Column 8 is inside the first NEON and the
+    /// first AVX2 block of a 20-wide plane.
     #[test]
-    fn detect_matches_reference_bitwise() {
-        let Some(dir) = std::env::var("KORNIA_SIFT_ORACLE")
-            .ok()
-            .and_then(|v| v.split(':').next().map(String::from))
-        else {
-            eprintln!("KORNIA_SIFT_ORACLE unset; skipping");
-            return;
+    fn zero_minimum_survives_negative_threshold() {
+        let cfg = SiftConfig {
+            contrast_threshold: -0.01,
+            ..SiftConfig::default()
         };
-        let cfg = SiftConfig::default();
-        let n_dog = cfg.n_octave_layers + 2;
-        let mut stack: Vec<f32> = Vec::new();
-        let (mut hh, mut ww) = (0usize, 0usize);
-        for i in 0..n_dog {
-            let Some((h, w, plane)) = load_dump(&format!("{dir}/dog_o0_l{i}.f32")) else {
-                eprintln!("no dog dumps; skipping");
-                return;
-            };
-            hh = h;
-            ww = w;
-            stack.extend_from_slice(&plane);
+        let (w, h, n_dog) = (20usize, 20usize, cfg.n_octave_layers + 2);
+        // A bowl whose only extremum is its zero at layer 1, (8, 8).
+        let mut dog = vec![0.0f32; w * h * n_dog];
+        for (i, v) in dog.iter_mut().enumerate() {
+            let (l, r, c) = (i / (w * h), i / w % h, i % w);
+            let (dl, dr, dc) = (l as f32 - 1.0, r as f32 - 8.0, c as f32 - 8.0);
+            *v = dl * dl + dr * dr + dc * dc;
         }
-        let mut got = Vec::new();
-        for layer in 1..=cfg.n_octave_layers {
-            find_extrema(&stack, ww, hh, n_dog, layer, 0, &cfg, &mut got);
-        }
-
-        // Reference keypoints for octave -1 (the doubled base), pre-rescale.
-        let b = std::fs::read(format!("{dir}/keypoints.bin")).expect("keypoints");
-        let n = i32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-        let mut want: Vec<(u32, u32)> = Vec::new();
-        for i in 0..n {
-            let o = 4 + i * 24;
-            let packed = i32::from_le_bytes(b[o + 20..o + 24].try_into().unwrap());
-            if (packed & 255) != 255 {
-                continue;
+        let found = || {
+            let mut kps = Vec::new();
+            for layer in 1..=cfg.n_octave_layers {
+                find_extrema(&dog, w, h, n_dog, layer, 0, &cfg, &mut kps);
             }
-            let f = |k: usize| f32::from_le_bytes(b[o + k * 4..o + k * 4 + 4].try_into().unwrap());
-            // Undo the first-octave halving to get the octave's own frame.
-            want.push(((f(0) * 2.0).to_bits(), (f(1) * 2.0).to_bits()));
+            kps.iter().map(|k| (k.x, k.y)).collect::<Vec<_>>()
+        };
+        assert_eq!(found(), [(8.0, 8.0)], "default dispatch");
+        // The scalar decider on its own, on a thread that sees the switch.
+        #[cfg(target_arch = "x86_64")]
+        {
+            use super::super::hal::FORCE_SCALAR;
+            let pool = crate::parallel::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("thread pool");
+            let scalar = pool.install(|| {
+                FORCE_SCALAR.with(|f| f.set(true));
+                let r = found();
+                FORCE_SCALAR.with(|f| f.set(false));
+                r
+            });
+            assert_eq!(scalar, [(8.0, 8.0)], "forced scalar");
         }
-        want.sort_unstable();
-        want.dedup();
-
-        use std::collections::HashSet;
-        let have: HashSet<(u32, u32)> =
-            got.iter().map(|k| (k.x.to_bits(), k.y.to_bits())).collect();
-        let missing = want.iter().filter(|p| !have.contains(p)).count();
-        eprintln!(
-            "  cpu detect: produced={} reference={} exact_pos_match={}",
-            got.len(),
-            want.len(),
-            want.len() - missing
-        );
-        assert_eq!(missing, 0, "{missing} reference positions not reproduced");
     }
 }

@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::capture::DEFAULT_MAX_BUFFERS;
 use super::{
     capture::{Grab, StreamerState},
     error::VideoReaderError,
@@ -416,72 +418,151 @@ pub(crate) fn detailed_error(
 
 impl Drop for VideoWriter {
     fn drop(&mut self) {
-        if self.started {
-            if let Err(e) = self.close() {
-                log::warn!("Failed to close video writer safely on drop: {:?}", e);
-            }
+        if self.started
+            && let Err(e) = self.close()
+        {
+            log::warn!("Failed to close video writer safely on drop: {:?}", e);
         }
     }
 }
 
-/// A struct for reading video files
+/// File reader with bounded, lossless delivery. By default decoding proceeds
+/// as fast as the caller can consume frames. Configure pacing before starting.
 pub struct VideoReader(StreamCapture);
 
 impl VideoReader {
-    /// Creates a new `VideoReader`
+    /// Opens a file for decoding in the requested pixel format.
     ///
     /// # Arguments
     ///
-    /// * `path` - The path to the video file to be read.
-    /// * `format` - The expected image format.
+    /// * `path` - File to open when playback starts.
+    /// * `format` - Pixel format of the returned images.
+    ///
+    /// # Returns
+    ///
+    /// A stopped reader with room for five pending frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns a reader error if the path or pipeline cannot be configured.
     pub fn new(path: impl AsRef<Path>, format: ImageFormat) -> Result<Self, VideoReaderError> {
-        // TODO: Support more formats
-        let video_format = match format {
-            ImageFormat::Rgb8 => "RGB",
+        let pixels = match format {
             ImageFormat::Mono8 => "GRAY8",
+            ImageFormat::Rgb8 => "RGB",
         };
-
-        // The input path is set as a property after parsing (see `set_location_property`);
-        // the pipeline only starts reading once `start` sets it to PLAYING.
-        let pipeline = format!(
-            "filesrc name=filesrc ! \
-            decodebin ! \
-            videoconvert ! \
-            video/x-raw,format={video_format} ! \
-            appsink name=sink sync=true"
+        let description = format!(
+            "filesrc name=filesrc ! decodebin ! videoconvert ! \
+             video/x-raw,format={pixels} ! appsink name=sink drop=false sync=false"
         );
-
-        let capture = StreamCapture::new(&pipeline)?;
-        set_location_property(&capture.pipeline, "filesrc", path.as_ref())?;
-
-        Ok(Self(capture))
+        let stream = StreamCapture::new(&description)?;
+        set_location_property(&stream.pipeline, "filesrc", path.as_ref())?;
+        Ok(Self(stream))
     }
 
-    /// Starts the video reader pipeline
-    #[inline]
-    pub fn start(&mut self) -> Result<(), VideoReaderError> {
-        self.0.start().map_err(VideoReaderError::StreamCaptureError)
+    /// Configures clock pacing before starting or after closing the reader.
+    ///
+    /// # Arguments
+    ///
+    /// * `realtime` - Wait for presentation time when true. The default is false.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after applying the setting to the stopped pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [StreamCaptureError::InvalidConfig] while running, paused or transitioning,
+    /// [StreamCaptureError::ShutdownPending] during deferred shutdown, or
+    /// [StreamCaptureError::MutexPoisonError] on lock failure, wrapped in
+    /// [VideoReaderError::StreamCaptureError]. Switching clocks mid-stream could
+    /// stall playback until the clock catches up with already decoded frames.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use kornia_io::gstreamer::video::{VideoReader, ImageFormat};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut reader = VideoReader::new("clip.mov", ImageFormat::Rgb8)?;
+    /// reader.set_realtime(true)?;
+    /// reader.start()?;
+    /// # Ok(()) }
+    /// ```
+    pub fn set_realtime(&mut self, realtime: bool) -> Result<(), VideoReaderError> {
+        self.0.configure_sink(|sink| sink.set_sync(realtime))?;
+        Ok(())
     }
 
-    /// Pauses the video reader pipeline
-    #[inline]
-    pub fn pause(&mut self) -> Result<(), VideoReaderError> {
+    /// Sets the number of queued frames before decoding waits for the consumer.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_buffers` - Positive capacity, in frames. Defaults to five.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the stopped reader accepts the new capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [VideoReaderError::StreamCaptureError] wrapping
+    /// [StreamCaptureError::InvalidConfig] for zero capacity or an active pipeline,
+    /// [StreamCaptureError::ShutdownPending] during a deferred stop, or
+    /// [StreamCaptureError::MutexPoisonError] on lock failure.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use kornia_io::gstreamer::video::{VideoReader, ImageFormat};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut reader = VideoReader::new("clip.mov", ImageFormat::Mono8)?;
+    /// reader.set_max_buffers(3)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn set_max_buffers(&mut self, max_buffers: u32) -> Result<(), VideoReaderError> {
+        if max_buffers == 0 {
+            return Err(StreamCaptureError::InvalidConfig(
+                "a file queue needs at least one frame".into(),
+            )
+            .into());
+        }
         self.0
-            .pipeline
-            .set_state(gstreamer::State::Paused)
-            .map_err(StreamCaptureError::from)?;
+            .configure_sink(|sink| sink.set_max_buffers(max_buffers))?;
         Ok(())
     }
 
-    /// Close the video reader pipeline
-    #[inline]
+    /// Starts decoding or resumes a paused reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [StreamCaptureError::ShutdownPending] if a previous close is still
+    /// finishing, or a lock or state transition error, wrapped in [VideoReaderError].
+    pub fn start(&mut self) -> Result<(), VideoReaderError> {
+        Ok(self.0.start()?)
+    }
+
+    /// Pauses delivery. Pausing a stopped reader starts a new run in the paused state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [StreamCaptureError::ShutdownPending] during deferred shutdown,
+    /// or a lock or state transition error, wrapped in [VideoReaderError].
+    pub fn pause(&mut self) -> Result<(), VideoReaderError> {
+        Ok(self.0.pause()?)
+    }
+
+    /// Stops the reader. A later start begins a fresh run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [StreamCaptureError::CloseTimeout] when shutdown exceeds
+    /// the deadline or [StreamCaptureError::ShutdownPending] during an earlier
+    /// deferred stop. All [StreamCapture::close] errors are wrapped in [VideoReaderError].
     pub fn close(&self) -> Result<(), VideoReaderError> {
-        self.0.close()?;
-        Ok(())
+        Ok(self.0.close()?)
     }
 
-    /// Gets the current FPS of the video
-    #[inline]
+    /// Returns the current negotiated rate, zero for variable or unknown FPS,
+    /// or `None` before negotiation and after shutdown.
     pub fn get_fps(&self) -> Option<f64> {
         self.0.get_fps()
     }
@@ -612,21 +693,12 @@ impl VideoReader {
             .map_err(VideoReaderError::StreamCaptureError)
     }
 
-    /// Returns whether the video has reached end-of-stream.
+    /// Reports whether the pipeline posted end-of-stream.
     ///
-    /// The end is read from the pipeline's bus, so it is independent of the position reaching
-    /// the duration and of any timeout. Frames decoded before it are still returned by the
-    /// `try_grab_*` methods.
-    ///
-    /// # Arguments
-    ///
-    /// * `self` - The video reader.
-    ///
-    /// # Returns
-    ///
-    /// `true` once the pipeline has posted end-of-stream; frames decoded before it may still
-    /// remain buffered for the `try_grab_*` methods.
-    #[inline]
+    /// The decoder waits when the queue fills. Polling this flag alone on
+    /// a longer file can wait forever. Keep calling [Self::try_grab_rgb8] or
+    /// [Self::try_grab_gray8] until [Grab::Eos], even if this flag becomes true
+    /// with frames still queued.
     pub fn is_eos(&self) -> bool {
         self.0.is_eos()
     }
@@ -654,7 +726,8 @@ impl VideoReader {
         self.0.get_state()
     }
 
-    /// Gets the current position in the video.
+    /// Gets the pipeline position, which may lead the next queued image.
+    /// Use the presentation time in [Grab::Frame] for that image.
     ///
     /// # Returns
     ///
@@ -686,27 +759,23 @@ impl VideoReader {
         Some(duration)
     }
 
-    /// Seeks to a specific position in the video.
-    ///
-    /// A flushing seek ignores EOS messages from earlier segments while retaining EOS
-    /// posted for the new seek, including messages posted before this method returns.
-    /// It also discards buffered frames from the previous segment. A non-flushing seek
-    /// preserves those frames.
+    /// Seeks at the most recently accepted playback rate.
     ///
     /// # Arguments
     ///
-    /// * `seek_flags` - GStreamer seek flags; `FLUSH` clears the previous EOS state and frames.
-    /// * `pos` - The position to seek to, as a Duration from the start of the video.
+    /// * `seek_flags` - Include `FLUSH` to unblock the decoder and discard the
+    ///   previous segment's samples.
+    /// * `pos` - Target position in the file.
     ///
     /// # Returns
     ///
-    /// * `Ok(())` - If the seek operation was successful.
-    /// * `Err(VideoReaderError)` - If the seek operation failed.
+    /// `Ok(())` if the seek was accepted. EOS from older segments is ignored.
     ///
     /// # Errors
     ///
-    /// Returns an error if the pipeline rejects the seek or the status lock is poisoned.
-    ///
+    /// A non-flushing request returns [StreamCaptureError::InvalidConfig]
+    /// without draining the queue. Deferred shutdown, lock failure, an invalid
+    /// timestamp or a rejected seek also returns a [VideoReaderError].
     /// # Example
     ///
     /// ```no_run
@@ -728,13 +797,15 @@ impl VideoReader {
         seek_flags: gstreamer::SeekFlags,
         pos: Duration,
     ) -> Result<(), VideoReaderError> {
-        let clock_time = gstreamer::ClockTime::from_nseconds(pos.as_nanos() as u64);
-        self.0.seek(1.0, seek_flags, clock_time)
+        let time = gstreamer::ClockTime::try_from(pos).map_err(|_| VideoReaderError::SeekError)?;
+        self.0.seek(None, seek_flags, time)
     }
 
     /// Sets the playback speed of the video.
     ///
     /// This performs a flushing seek and discards buffered pre-seek frames.
+    /// The rate affects delivery timing only after calling
+    /// [`set_realtime(true)`](Self::set_realtime). The default is unpaced.
     ///
     /// # Arguments
     ///
@@ -762,34 +833,24 @@ impl VideoReader {
             .ok_or(VideoReaderError::CurrentPosError)?;
 
         self.0.seek(
-            speed,
-            gstreamer::SeekFlags::FLUSH | gstreamer::SeekFlags::ACCURATE,
+            Some(speed),
+            SeekFlags::FLUSH | SeekFlags::ACCURATE,
             position,
         )
     }
 
-    /// Resets the video to the beginning without changing its state.
-    ///
-    /// This function seeks the video to the origin (start) but does not stop or start the pipeline.
-    ///
-    /// EOS from earlier segments is ignored, as with a flushing [Self::seek].
-    /// Buffered frames from before the reset are discarded at the flushing seek boundary.
-    ///
-    /// # Arguments
-    ///
-    /// * `self` - The video reader.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` if the seek was accepted.
+    /// Discards pending frames and seeks to the beginning at normal speed.
+    /// The reader stays paused or playing as before the reset.
     ///
     /// # Errors
     ///
-    /// Returns an error if the pipeline rejects the seek or the status lock is poisoned.
+    /// Returns a [VideoReaderError] if the pipeline rejects the reset, shutdown
+    /// is still pending, or the lifecycle or status lock is poisoned.
     pub fn reset(&self) -> Result<(), VideoReaderError> {
-        self.seek(
-            gstreamer::SeekFlags::FLUSH | gstreamer::SeekFlags::ACCURATE,
-            Duration::ZERO,
+        self.0.seek(
+            Some(1.0),
+            SeekFlags::FLUSH | SeekFlags::ACCURATE,
+            gstreamer::ClockTime::ZERO,
         )
     }
 }
@@ -927,8 +988,8 @@ mod tests {
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(10) {
             match reader.try_grab_gray8()? {
-                Grab::Frame(frame) if image.is_none() => image = Some(frame),
-                Grab::Frame(_) => {}
+                Grab::Frame { image: frame, .. } if image.is_none() => image = Some(frame),
+                Grab::Frame { .. } => {}
                 Grab::Eos => {
                     saw_eos = true;
                     break;
@@ -936,7 +997,6 @@ mod tests {
                 Grab::Pending => std::thread::sleep(Duration::from_millis(5)),
             }
         }
-        // Assert before close: close() sends its own EOS and would satisfy the assertion.
         assert!(saw_eos, "end-of-stream was not reported");
         reader.close()?;
         let image = image.ok_or("no grayscale frame received")?;
@@ -954,7 +1014,7 @@ mod tests {
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(10) {
             match reader.try_grab_rgb8()? {
-                Grab::Frame(image) => values.push(image.as_slice()[0]),
+                Grab::Frame { image, .. } => values.push(image.as_slice()[0]),
                 Grab::Eos => {
                     assert!(
                         reader.stream_error().is_none(),
@@ -1059,17 +1119,17 @@ mod tests {
                 let observed = injected.clone();
                 let probe = pad
                     .add_probe(gstreamer::PadProbeType::EVENT_UPSTREAM, move |_, info| {
-                        if let Some(gstreamer::PadProbeData::Event(event)) = &info.data {
-                            if matches!(event.view(), gstreamer::EventView::Seek(_)) {
-                                let seqnum = if matching { event.seqnum() } else { old };
-                                bus.post(gstreamer::message::Eos::builder().seqnum(seqnum).build())
-                                    .unwrap();
-                                // Also deliver a stale EOS after a matching one.
-                                bus.post(gstreamer::message::Eos::builder().seqnum(old).build())
-                                    .unwrap();
-                                observed.store(true, std::sync::atomic::Ordering::SeqCst);
-                                return gstreamer::PadProbeReturn::Handled;
-                            }
+                        if let Some(gstreamer::PadProbeData::Event(event)) = &info.data
+                            && matches!(event.view(), gstreamer::EventView::Seek(_))
+                        {
+                            let seqnum = if matching { event.seqnum() } else { old };
+                            bus.post(gstreamer::message::Eos::builder().seqnum(seqnum).build())
+                                .unwrap();
+                            // Also deliver a stale EOS after a matching one.
+                            bus.post(gstreamer::message::Eos::builder().seqnum(old).build())
+                                .unwrap();
+                            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                            return gstreamer::PadProbeReturn::Handled;
                         }
                         gstreamer::PadProbeReturn::Ok
                     })
@@ -1166,6 +1226,10 @@ mod tests {
         write_and_close(writer, &[80])?;
 
         let mut reader = VideoReader::new(&file_path, ImageFormat::Rgb8)?;
+        assert!(matches!(
+            reader.seek(gstreamer::SeekFlags::FLUSH, Duration::ZERO),
+            Err(VideoReaderError::SeekError)
+        ));
         reader.start()?;
         assert_eq!(read_frame_values(&mut reader)?, [80]);
         // A stopped pipeline cannot seek; the EOS seen while reading must survive the failure.
@@ -1200,7 +1264,12 @@ mod tests {
         assert!(reader.is_eos());
 
         // No FLUSH: GStreamer keeps its EOS state, so the reader must keep reporting it.
-        let _ = reader.seek(gstreamer::SeekFlags::ACCURATE, Duration::ZERO);
+        assert!(matches!(
+            reader.seek(gstreamer::SeekFlags::ACCURATE, Duration::ZERO),
+            Err(VideoReaderError::StreamCaptureError(
+                StreamCaptureError::InvalidConfig(_)
+            ))
+        ));
         assert!(reader.is_eos(), "a non-flushing seek cleared EOS");
         assert!(
             !matches!(reader.try_grab_rgb8()?, Grab::Pending),
@@ -1400,6 +1469,24 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn capture_close_returns_an_error_posted_while_stopping(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        fail_on_stop::register()?;
+        let capture = super::StreamCapture::new(
+            "videotestsrc is-live=true ! korniatestfailonstop ! appsink name=sink sync=false",
+        )?;
+        capture.start()?;
+        match capture.close() {
+            Err(StreamCaptureError::GStreamerError(error)) => {
+                assert!(error.to_string().contains("Error closing file"), "{error}");
+            }
+            other => panic!("close must return the error posted while stopping: {other:?}"),
+        }
+        assert_eq!(capture.pipeline.current_state(), gstreamer::State::Null);
+        Ok(())
+    }
+
     /// `new` must reject sizes the MP4/H.264 pipeline can never encode, instead of failing
     /// later with a generic error and an empty file.
     #[test]
@@ -1561,7 +1648,69 @@ mod tests {
         Ok(())
     }
 
-    #[ignore = "needs x264enc and h264parse (gst-plugins-ugly/-bad), which CI does not install"]
+    /// Demuxes the file at `path` without decoding it, checks that it is an MP4 whose track is
+    /// H.264 of `size`, and returns the number of encoded frames. The pixi environment has
+    /// `x264enc` and `h264parse` but no H.264 decoder on Linux, so `frame_values` cannot read
+    /// these files there.
+    fn h264_frame_count(
+        path: &std::path::Path,
+        size: ImageSize,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        // qtdemux also reads QuickTime, so check mp4mux's brand.
+        let file = std::fs::read(path)?;
+        assert_eq!(
+            file.get(4..12).map(String::from_utf8_lossy).as_deref(),
+            Some("ftypmp42"),
+            "{path:?} is not an MP4"
+        );
+
+        let pipeline = gstreamer::parse::launch(
+            "filesrc name=filesrc ! qtdemux ! appsink name=sink sync=false",
+        )?
+        .downcast::<gstreamer::Pipeline>()
+        .map_err(|_| "not a pipeline")?;
+        super::set_location_property(&pipeline, "filesrc", path)?;
+        let sink = pipeline
+            .by_name("sink")
+            .ok_or("missing sink")?
+            .downcast::<gstreamer_app::AppSink>()
+            .map_err(|_| "not an appsink")?;
+        pipeline.set_state(gstreamer::State::Playing)?;
+
+        let mut caps = None;
+        let mut frames = 0;
+        while let Some(sample) = sink.try_pull_sample(gstreamer::ClockTime::from_seconds(10)) {
+            caps = caps.or_else(|| sample.caps_owned());
+            frames += 1;
+        }
+        let reached_eos = sink.is_eos();
+        let error = pipeline
+            .bus()
+            .and_then(|bus| bus.pop_filtered(&[gstreamer::MessageType::Error]));
+        pipeline.set_state(gstreamer::State::Null)?;
+        if !reached_eos {
+            let cause = match error.as_ref().map(|msg| (msg, msg.view())) {
+                Some((msg, gstreamer::MessageView::Error(err))) => {
+                    super::detailed_error(msg, err).to_string()
+                }
+                _ => "no error on the bus".to_string(),
+            };
+            return Err(format!("demuxing {path:?} did not reach end-of-stream: {cause}").into());
+        }
+
+        let caps = caps.ok_or("no frames")?;
+        let track = caps.structure(0).ok_or("caps without a structure")?;
+        assert_eq!(track.name(), "video/x-h264", "{caps}");
+        assert_eq!(
+            (track.get::<i32>("width")?, track.get::<i32>("height")?),
+            (i32::try_from(size.width)?, i32::try_from(size.height)?),
+            "{caps}"
+        );
+        assert_eq!(track.get::<&str>("profile")?, "main", "{caps}");
+        Ok(frames)
+    }
+
+    /// `new` must write an RGB frame as one H.264 frame of the same size into an MP4.
     #[test]
     fn video_writer_rgb8u() -> Result<(), Box<dyn std::error::Error>> {
         let tmp_dir = tempfile::tempdir()?;
@@ -1584,15 +1733,15 @@ mod tests {
         writer.close()?;
 
         assert_eq!(
-            frame_values(&file_path)?.len(),
+            h264_frame_count(&file_path, size)?,
             1,
-            "frames read back from {file_path:?}"
+            "frames demuxed from {file_path:?}"
         );
 
         Ok(())
     }
 
-    #[ignore = "needs x264enc and h264parse (gst-plugins-ugly/-bad), which CI does not install"]
+    /// `new` must write a grayscale frame as one H.264 frame of the same size into an MP4.
     #[test]
     fn video_writer_mono8u() -> Result<(), Box<dyn std::error::Error>> {
         let tmp_dir = tempfile::tempdir()?;
@@ -1615,13 +1764,41 @@ mod tests {
         writer.close()?;
 
         assert_eq!(
-            frame_values(&file_path)?.len(),
+            h264_frame_count(&file_path, size)?,
             1,
-            "frames read back from {file_path:?}"
+            "frames demuxed from {file_path:?}"
         );
 
         Ok(())
     }
+
+    /// Grayscale frames must enter the pipeline as GRAY8 with their values intact. The H.264
+    /// tests above cannot see this: given a wrongly sized buffer, `videoconvert` only posts a
+    /// warning and passes an unfilled frame on, so this reads raw video back instead.
+    #[test]
+    fn video_writer_mono8_keeps_gray_values() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp_dir = tempfile::tempdir()?;
+        let path = tmp_dir.path().join("gray.mov");
+        let mut writer = VideoWriter::from_pipeline_description(
+            "appsrc name=src ! videoconvert ! video/x-raw,format=RGB ! qtmux ! filesink name=filesink",
+            &path,
+            ImageFormat::Mono8,
+            30,
+            SIZE,
+        )?;
+        writer.start()?;
+        let values = [0, 80, 160, 255];
+        for &v in &values {
+            writer.write(&Image::<u8, 1>::new(
+                SIZE,
+                vec![v; SIZE.width * SIZE.height],
+            )?)?;
+        }
+        writer.close()?;
+        assert_eq!(frame_values(&path)?, values);
+        Ok(())
+    }
+
     /// Buffered frames from the old segment must not survive seek/reset for either format.
     #[test]
     fn video_reader_flushing_seek_discards_old_frames() -> Result<(), Box<dyn std::error::Error>> {
@@ -1662,12 +1839,12 @@ mod tests {
                         loop {
                             let value = match grayscale {
                                 false => match reader.try_grab_rgb8()? {
-                                    Grab::Frame(image) => Some(image.as_slice()[0]),
+                                    Grab::Frame { image, .. } => Some(image.as_slice()[0]),
                                     Grab::Pending => None,
                                     Grab::Eos => return Err("unexpected EOS".into()),
                                 },
                                 true => match reader.try_grab_gray8()? {
-                                    Grab::Frame(image) => Some(image.as_slice()[0]),
+                                    Grab::Frame { image, .. } => Some(image.as_slice()[0]),
                                     Grab::Pending => None,
                                     Grab::Eos => return Err("unexpected EOS".into()),
                                 },
@@ -1709,7 +1886,7 @@ mod tests {
     #[test]
     fn video_reader_flush_preserves_other_seek_behaviour() -> Result<(), Box<dyn std::error::Error>>
     {
-        for operation in ["non-flushing", "failed", "speed"] {
+        for operation in ["non-flushing", "speed"] {
             let tmp = tempfile::tempdir()?;
             let path = tmp.path().join("seek-controls.mov");
             let mut writer = VideoWriter::from_pipeline_description(
@@ -1720,7 +1897,7 @@ mod tests {
                 SIZE,
             )?;
             writer.start()?;
-            write_and_close(writer, &[0, 20, 40, 60, 80, 100, 120, 140, 160, 180])?;
+            write_and_close(writer, &[0, 20, 40])?;
             let mut reader = VideoReader::new(&path, ImageFormat::Rgb8)?;
             reader.start()?;
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1731,16 +1908,15 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(1));
             }
-            // All ten frames were decoded; the five-frame ring holds values 100..=180.
+            // This clip fits in the bounded queue; EOS does not require discarding samples.
             match operation {
-                "failed" => {
-                    reader.0.pipeline.set_state(gstreamer::State::Null)?;
-                    assert!(reader
-                        .seek(gstreamer::SeekFlags::FLUSH, Duration::ZERO)
-                        .is_err());
-                }
                 "non-flushing" => {
-                    let _ = reader.seek(gstreamer::SeekFlags::ACCURATE, Duration::ZERO);
+                    assert!(matches!(
+                        reader.seek(gstreamer::SeekFlags::ACCURATE, Duration::ZERO),
+                        Err(VideoReaderError::StreamCaptureError(
+                            StreamCaptureError::InvalidConfig(_)
+                        ))
+                    ));
                 }
                 "speed" => reader.set_playback_speed(2.0)?,
                 _ => unreachable!(),
@@ -1750,20 +1926,394 @@ mod tests {
             if operation == "speed" {
                 // The rate change seeks at EOS: no pre-seek frame may be returned.
                 assert!(
-                    !matches!(first, Grab::Frame(_)),
+                    !matches!(first, Grab::Frame { .. }),
                     "rate change retained an old frame"
                 );
             } else {
-                let Grab::Frame(image) = first else {
+                let Grab::Frame { image, .. } = first else {
                     panic!("{operation} seek discarded buffered data");
                 };
                 assert_eq!(
                     image.as_slice()[0],
-                    100,
+                    0,
                     "{operation} seek changed buffered data"
                 );
             }
         }
+        Ok(())
+    }
+    /// Full bounded file queues must be flushable without a consumer draining them first.
+    #[test]
+    fn video_reader_full_queue_seek_reset_and_speed() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("full-queue.mov");
+        let mut writer =
+            VideoWriter::from_pipeline_description(RAW_MOV, &path, ImageFormat::Rgb8, 30, SIZE)?;
+        writer.start()?;
+        let expected: Vec<u8> = (0..20).map(|i| i * 10).collect();
+        write_and_close(writer, &expected)?;
+        for operation in ["seek", "reset", "speed"] {
+            let mut reader = VideoReader::new(&path, ImageFormat::Rgb8)?;
+            let sink = reader.0.pipeline.by_name("sink").ok_or("missing sink")?;
+            let pad = sink.static_pad("sink").ok_or("missing pad")?;
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            let (full_tx, full_rx) = std::sync::mpsc::channel();
+            let probe = pad
+                .add_probe(gstreamer::PadProbeType::BUFFER, move |_, _| {
+                    // Five buffers have reached the sink; this sixth one encounters backpressure.
+                    if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 5 {
+                        let _ = full_tx.send(());
+                    }
+                    gstreamer::PadProbeReturn::Ok
+                })
+                .ok_or("missing probe")?;
+            reader.start()?;
+            full_rx.recv_timeout(Duration::from_secs(5))?;
+            pad.remove_probe(probe);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || -> Result<(), String> {
+                match operation {
+                    "seek" => reader.seek(
+                        gstreamer::SeekFlags::FLUSH | gstreamer::SeekFlags::ACCURATE,
+                        Duration::ZERO,
+                    ),
+                    "reset" => reader.reset(),
+                    "speed" => reader.set_playback_speed(2.0),
+                    _ => unreachable!(),
+                }
+                .map_err(|e| e.to_string())?;
+                if operation != "speed" {
+                    assert_eq!(
+                        read_frame_values(&mut reader).map_err(|e| e.to_string())?,
+                        (0..20).map(|i| i * 10).collect::<Vec<u8>>()
+                    );
+                }
+                reader.close().map_err(|e| e.to_string())?;
+                let _ = done_tx.send(());
+                Ok(())
+            });
+            done_rx.recv_timeout(Duration::from_secs(10))?;
+            worker.join().map_err(|_| "queue operation panicked")??;
+        }
+        Ok(())
+    }
+
+    /// Rejected non-flushing seeks must return even while file decoding is backpressured.
+    #[test]
+    fn video_reader_rejects_non_flushing_seek_with_full_queue(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        const CHILD_ENV: &str = "KORNIA_NON_FLUSHING_SEEK_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // GStreamer may also block cleanup after a deadlock; enforce the deadline outside it.
+            let mut child = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "gstreamer::video::tests::video_reader_rejects_non_flushing_seek_with_full_queue", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if child.try_wait()?.is_some() {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill()?;
+                    let output = child.wait_with_output()?;
+                    panic!(
+                        "non-flushing seek test timed out: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output()?;
+            assert!(
+                output.status.success(),
+                "seek regression failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("non-flushing-full.mov");
+        let mut writer =
+            VideoWriter::from_pipeline_description(RAW_MOV, &path, ImageFormat::Rgb8, 30, SIZE)?;
+        writer.start()?;
+        let expected: Vec<u8> = (0..20).map(|i| i * 10).collect();
+        write_and_close(writer, &expected)?;
+        let mut reader = VideoReader::new(&path, ImageFormat::Rgb8)?;
+        let sink = reader
+            .0
+            .pipeline
+            .by_name("sink")
+            .ok_or("missing sink")?
+            .downcast::<gstreamer_app::AppSink>()
+            .map_err(|_| "sink is not an appsink")?;
+        assert_eq!(sink.max_buffers(), super::DEFAULT_MAX_BUFFERS);
+        assert!(matches!(
+            reader.set_max_buffers(0),
+            Err(VideoReaderError::StreamCaptureError(
+                StreamCaptureError::InvalidConfig(_)
+            ))
+        ));
+        let capacity = 2;
+        reader.set_max_buffers(capacity)?;
+        assert_eq!(sink.max_buffers(), capacity);
+        let pad = sink.static_pad("sink").ok_or("missing sink pad")?;
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let (full_tx, full_rx) = std::sync::mpsc::channel();
+        let probe = pad
+            .add_probe(gstreamer::PadProbeType::BUFFER, move |_, _| {
+                if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == capacity as usize {
+                    let _ = full_tx.send(());
+                }
+                gstreamer::PadProbeReturn::Ok
+            })
+            .ok_or("missing probe")?;
+        reader.start()?;
+        full_rx.recv_timeout(Duration::from_secs(5))?;
+        pad.remove_probe(probe);
+        assert!(matches!(
+            reader.set_max_buffers(capacity + 1),
+            Err(VideoReaderError::StreamCaptureError(
+                StreamCaptureError::InvalidConfig(_)
+            ))
+        ));
+        assert_eq!(sink.max_buffers(), capacity);
+        let result = reader.seek(gstreamer::SeekFlags::ACCURATE, Duration::ZERO);
+        let Err(VideoReaderError::StreamCaptureError(StreamCaptureError::InvalidConfig(message))) =
+            result
+        else {
+            panic!("non-flushing file seek was not rejected")
+        };
+        assert!(message.contains("FLUSH"));
+        assert!(!reader.is_eos(), "rejected seek modified terminal state");
+        assert_eq!(
+            read_frame_values(&mut reader)?,
+            expected,
+            "rejected seek discarded frames"
+        );
+        reader.reset()?;
+        assert_eq!(
+            read_frame_values(&mut reader)?,
+            expected,
+            "flushing reset stopped working"
+        );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn video_reader_frame_pts_survive_replay_and_match_pixels(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("pts.mov");
+        let mut writer =
+            VideoWriter::from_pipeline_description(RAW_MOV, &path, ImageFormat::Rgb8, 30, SIZE)?;
+        writer.start()?;
+        write_and_close(writer, &[0, 40, 80, 120, 160])?;
+        for grayscale in [false, true] {
+            let mut reader = VideoReader::new(
+                &path,
+                if grayscale {
+                    ImageFormat::Mono8
+                } else {
+                    ImageFormat::Rgb8
+                },
+            )?;
+            reader.start()?;
+            for replay in 0..3 {
+                if replay == 1 {
+                    reader.reset()?;
+                }
+                if replay == 2 {
+                    reader.seek(
+                        gstreamer::SeekFlags::FLUSH | gstreamer::SeekFlags::ACCURATE,
+                        Duration::ZERO,
+                    )?;
+                }
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut frames = Vec::new();
+                loop {
+                    let frame = if grayscale {
+                        match reader.try_grab_gray8()? {
+                            Grab::Frame { image, pts } => Some((image.as_slice()[0], pts)),
+                            Grab::Eos => break,
+                            Grab::Pending => None,
+                        }
+                    } else {
+                        match reader.try_grab_rgb8()? {
+                            Grab::Frame { image, pts } => Some((image.as_slice()[0], pts)),
+                            Grab::Eos => break,
+                            Grab::Pending => None,
+                        }
+                    };
+                    if let Some(frame) = frame {
+                        frames.push(frame);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "PTS replay did not finish"
+                    );
+                }
+                assert_eq!(frames.len(), 5);
+                for (i, (value, pts)) in frames.iter().enumerate() {
+                    assert_eq!(*value, i as u8 * 40);
+                    let expected = Duration::from_nanos(i as u64 * 1_000_000_000 / 30);
+                    assert!(
+                        pts.ok_or("missing PTS")?.abs_diff(expected) < Duration::from_micros(1)
+                    );
+                }
+            }
+            reader.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn video_reader_realtime_is_optional() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("realtime.mov");
+        let mut writer =
+            VideoWriter::from_pipeline_description(RAW_MOV, &path, ImageFormat::Rgb8, 10, SIZE)?;
+        writer.start()?;
+        write_and_close(writer, &[0, 40, 80, 120, 160])?;
+        for realtime in [false, true] {
+            let mut reader = VideoReader::new(&path, ImageFormat::Rgb8)?;
+            let sink = reader.0.pipeline.by_name("sink").ok_or("missing sink")?;
+            assert!(!sink.property::<bool>("sync"));
+            reader.set_realtime(realtime)?;
+            assert_eq!(sink.property::<bool>("sync"), realtime);
+            let start = std::time::Instant::now();
+            reader.start()?;
+            assert_eq!(read_frame_values(&mut reader)?, [0, 40, 80, 120, 160]);
+            if realtime {
+                assert!(
+                    start.elapsed() >= Duration::from_millis(350),
+                    "real-time delivery was not paced"
+                );
+            }
+            reader.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn video_reader_close_interrupts_slow_playback() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("slow.mov");
+        let mut writer =
+            VideoWriter::from_pipeline_description(RAW_MOV, &path, ImageFormat::Rgb8, 1, SIZE)?;
+        writer.start()?;
+        write_and_close(writer, &[0, 40, 80])?;
+        let mut reader = VideoReader::new(&path, ImageFormat::Rgb8)?;
+        reader.set_realtime(true)?;
+        reader.pause()?;
+        reader
+            .0
+            .pipeline
+            .state(gstreamer::ClockTime::from_seconds(5))
+            .0?;
+        reader.set_playback_speed(0.1)?;
+        let sink = reader.0.pipeline.by_name("sink").ok_or("missing sink")?;
+        let pad = sink.static_pad("sink").ok_or("missing pad")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = pad
+            .add_probe(gstreamer::PadProbeType::BUFFER, move |_, info| {
+                if info.buffer().and_then(|buffer| buffer.pts())
+                    == Some(gstreamer::ClockTime::SECOND)
+                {
+                    let _ = tx.send(());
+                }
+                gstreamer::PadProbeReturn::Ok
+            })
+            .ok_or("missing probe")?;
+        reader.start()?;
+        // The second frame is due ten seconds after the first, well past the close deadline.
+        rx.recv_timeout(Duration::from_secs(5))?;
+        pad.remove_probe(probe);
+        let begin = std::time::Instant::now();
+        reader.close()?;
+        assert!(begin.elapsed() < Duration::from_secs(3));
+        reader.start()?;
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn video_reader_realtime_requires_a_stopped_reader() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("clock.mov");
+        let mut writer =
+            VideoWriter::from_pipeline_description(RAW_MOV, &path, ImageFormat::Rgb8, 30, SIZE)?;
+        writer.start()?;
+        let values = [0, 10, 20, 30, 40, 50, 60, 70];
+        write_and_close(writer, &values)?;
+        let mut reader = VideoReader::new(&path, ImageFormat::Rgb8)?;
+        reader.set_max_buffers(1)?;
+        reader.start()?;
+        let sink = reader.0.pipeline.by_name("sink").ok_or("missing sink")?;
+        for paused in [false, true] {
+            if paused {
+                reader.pause()?;
+            }
+            assert!(matches!(
+                reader.set_realtime(true),
+                Err(VideoReaderError::StreamCaptureError(
+                    StreamCaptureError::InvalidConfig(_)
+                ))
+            ));
+            assert!(!sink.property::<bool>("sync"));
+        }
+        reader.start()?;
+        assert_eq!(read_frame_values(&mut reader)?, values);
+        reader.close()?;
+        reader.set_realtime(true)?;
+        assert!(sink.property::<bool>("sync"));
+        Ok(())
+    }
+
+    #[test]
+    fn video_reader_seek_retains_rate_but_reset_restores_normal_speed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("rate.mov");
+        let mut writer =
+            VideoWriter::from_pipeline_description(RAW_MOV, &path, ImageFormat::Rgb8, 1, SIZE)?;
+        writer.start()?;
+        write_and_close(writer, &[0, 10, 20, 30, 40, 50])?;
+        let mut reader = VideoReader::new(&path, ImageFormat::Rgb8)?;
+        reader.set_realtime(true)?;
+        reader.pause()?;
+        reader
+            .0
+            .pipeline
+            .state(gstreamer::ClockTime::from_seconds(5))
+            .0?;
+        let sink = reader.0.pipeline.by_name("sink").ok_or("missing sink")?;
+        let pad = sink.static_pad("sink").ok_or("missing sink pad")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = pad
+            .add_probe(gstreamer::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+                if let Some(gstreamer::EventView::Seek(event)) = info.event().map(|e| e.view()) {
+                    let _ = tx.send(event.get().0);
+                }
+                gstreamer::PadProbeReturn::Ok
+            })
+            .ok_or("probe missing")?;
+        reader.set_playback_speed(4.0)?;
+        for second in [3, 1] {
+            reader.seek(
+                gstreamer::SeekFlags::FLUSH | gstreamer::SeekFlags::ACCURATE,
+                Duration::from_secs(second),
+            )?;
+        }
+        reader.reset()?;
+        pad.remove_probe(probe);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [4.0, 4.0, 4.0, 1.0]);
+        reader.close()?;
         Ok(())
     }
 }

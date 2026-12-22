@@ -12,15 +12,18 @@ the publish step without explicit human confirmation of version + scope.
 
 **Every release must include the CUDA/GPU path.** The linux wheels in
 `python_wheels.yml` build with `--features cuda`; keep it that way. Do NOT ship
-a release calling out GPU features from a wheel that lacks them.
+a release calling out GPU features from a wheel that lacks them. The sdist
+builds CPU-only by default (no prebuilt PTX); GPU claims in release notes cover
+the Linux wheels only.
 
 Before publishing wheels, confirm the GPU story:
 - kornia-py's `cuda` feature uses cudarc **dynamic loading** — a `--features cuda`
   wheel still imports on machines without CUDA and should fall back to CPU; the
   GPU path activates at runtime when `libcuda` + `libnvrtc` are present. So a
   single cuda-built wheel is the goal (universal), not a separate variant.
-- The validation smoke test (below) checks the linux wheels import with no CUDA
-  present and that `kornia_rs.cuda.is_available()` returns False there.
+- The validation smoke test checks that Linux CUDA wheels import with no CUDA
+  present and expose `kornia_rs.cuda.Graph`. It calls `cuda.is_available()`
+  and prints the result without asserting it.
 - Runtime requirements to put in the release notes: NVIDIA driver (`libcuda.so`)
   **and** `nvrtc` (most kernels are JIT-compiled; the cuda-oxide ones, e.g.
   `gray_from_rgb_u8`, ship as PTX for sm_75+ GPUs and fall back to NVRTC on
@@ -30,8 +33,11 @@ Before publishing wheels, confirm the GPU story:
 - `--features cuda` needs kornia-oxide-kernels' PTX: the wheel and Rust
   release workflows build it first (`.github/actions/cuda-oxide-ptx`), and
   the published kornia-oxide-kernels crate ships it.
-- Verify on a GPU box before announcing: `bench_cuda_warp_affine --features
-  gpu-cuda` (Rust) and `import kornia_rs; kornia_rs.cuda...` (Python).
+- Verify on a GPU box before announcing:
+  `cargo run -p kornia-imgproc --example bench_cuda_warp_affine --features cuda --release`
+  and the Python CUDA tests (`kornia-py/tests/test_cuda*.py`) against a
+  `--features cuda` build of kornia-py. Those tests skip without a CUDA device
+  or the feature, so check that pytest reports them passed, not skipped.
 
 ## Facts about this repo
 
@@ -42,7 +48,7 @@ Before publishing wheels, confirm the GPU story:
   `NOT_PUBLISHED` arrays; `--check` fails if a publishable crate is in neither.
   For the cuda-oxide kernel crate's publish, see `docs/cuda-oxide.md`.
 - CI publish: `.github/workflows/rust_release.yml` (`workflow_dispatch`, guarded
-  by typing `publish`) and `.github/workflows/python_release.yml` (wheels).
+  by typing `publish`) and `.github/workflows/python_release.yml` (wheels + sdist).
 - Wheel build matrix lives in `.github/workflows/python_wheels.yml`, shared by
   `Python Release` and `Python Release Validation` (builds + smoke-tests, never
   publishes). Change the build only there.
@@ -103,6 +109,7 @@ Create one todo per step.
 9. **GitHub release:** `gh release create vX.Y.Z` (add `--prerelease` for rc)
    with the body copied from the new CHANGELOG section.
 10. **Verify:** crate versions on crates.io, `pip install --pre kornia-rs==X.Y.Z`,
+   `kornia_rs-X.Y.Z.tar.gz` listed on `pypi.org/project/kornia-rs/X.Y.Z`,
    release marked pre-release if rc.
 
 ## Red flags
