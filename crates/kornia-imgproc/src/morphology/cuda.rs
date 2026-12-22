@@ -180,45 +180,47 @@ mod tests {
     use crate::padding::PaddingMode;
     use kornia_image::{Image, ImageSize};
 
+    /// Runs `dilate` and `erode` on the host and on the device and asserts the
+    /// outputs are byte-equal.
+    fn assert_device_equals_host<const C: usize>(
+        w: usize,
+        h: usize,
+        kernel: &Kernel,
+        mode: PaddingMode,
+        cval: [u8; C],
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    ) {
+        let size = ImageSize {
+            width: w,
+            height: h,
+        };
+        let src = Image::<u8, C>::new(size, pattern_u8(w * h * C)).unwrap();
+        let d_src = src.to_cuda(stream).unwrap();
+
+        for op_is_dilate in [true, false] {
+            let mut cpu_dst = Image::<u8, C>::from_size_val(size, 0).unwrap();
+            let mut d_dst = Image::<u8, C>::zeros_cuda(size, stream).unwrap();
+            if op_is_dilate {
+                dilate(&src, &mut cpu_dst, kernel, mode, cval).unwrap();
+                dilate(&d_src, &mut d_dst, kernel, mode, cval).unwrap();
+            } else {
+                erode(&src, &mut cpu_dst, kernel, mode, cval).unwrap();
+                erode(&d_src, &mut d_dst, kernel, mode, cval).unwrap();
+            }
+            assert_eq!(
+                d_dst.to_host_owned().unwrap().as_slice(),
+                cpu_dst.as_slice(),
+                "{w}x{h} C={C} dilate={op_is_dilate} {mode:?}: device must equal host"
+            );
+        }
+    }
+
     /// The public `dilate`/`erode`, called with device images, must be
     /// bit-identical to the host path across structuring elements, border
     /// modes (including the constant fill), and channel counts.
     #[test]
     fn public_morphology_u8_device_equals_host() {
         let stream = default_stream();
-
-        fn run<const C: usize>(
-            w: usize,
-            h: usize,
-            kernel: &Kernel,
-            mode: PaddingMode,
-            cval: [u8; C],
-            stream: &std::sync::Arc<cudarc::driver::CudaStream>,
-        ) {
-            let size = ImageSize {
-                width: w,
-                height: h,
-            };
-            let src = Image::<u8, C>::new(size, pattern_u8(w * h * C)).unwrap();
-            let d_src = src.to_cuda(stream).unwrap();
-
-            for op_is_dilate in [true, false] {
-                let mut cpu_dst = Image::<u8, C>::from_size_val(size, 0).unwrap();
-                let mut d_dst = Image::<u8, C>::zeros_cuda(size, stream).unwrap();
-                if op_is_dilate {
-                    dilate(&src, &mut cpu_dst, kernel, mode, cval).unwrap();
-                    dilate(&d_src, &mut d_dst, kernel, mode, cval).unwrap();
-                } else {
-                    erode(&src, &mut cpu_dst, kernel, mode, cval).unwrap();
-                    erode(&d_src, &mut d_dst, kernel, mode, cval).unwrap();
-                }
-                assert_eq!(
-                    d_dst.to_host_owned().unwrap().as_slice(),
-                    cpu_dst.as_slice(),
-                    "{w}x{h} C={C} dilate={op_is_dilate} {mode:?}: device must equal host"
-                );
-            }
-        }
 
         let box3 = Kernel::new(KernelShape::Box { size: 3 });
         let cross5 = Kernel::new(KernelShape::Cross { size: 5 });
@@ -234,13 +236,13 @@ mod tests {
             PaddingMode::Reflect,
             PaddingMode::Wrap,
         ] {
-            run::<1>(63, 41, &box3, mode, [7], &stream);
+            assert_device_equals_host::<1>(63, 41, &box3, mode, [7], &stream);
             // C=2: the scalar kernel is per-byte generic; parity must hold
             // for channel counts outside {1, 3, 4} too (skill-audit fix).
-            run::<2>(63, 41, &box3, mode, [7, 9], &stream);
-            run::<3>(63, 41, &cross5, mode, [7, 200, 128], &stream);
+            assert_device_equals_host::<2>(63, 41, &box3, mode, [7, 9], &stream);
+            assert_device_equals_host::<3>(63, 41, &cross5, mode, [7, 200, 128], &stream);
         }
-        run::<4>(
+        assert_device_equals_host::<4>(
             33,
             21,
             &ellipse,
@@ -250,7 +252,7 @@ mod tests {
         );
         // Even-sized box: the pad = size/2 asymmetric-offset case.
         let box4 = Kernel::new(KernelShape::Box { size: 4 });
-        run::<3>(40, 30, &box4, PaddingMode::Reflect101, [0, 0, 0], &stream);
+        assert_device_equals_host::<3>(40, 30, &box4, PaddingMode::Reflect101, [0, 0, 0], &stream);
     }
 
     /// Non-u8 device pairs error with the typed no-GPU-kernel message
@@ -269,6 +271,66 @@ mod tests {
         let err = dilate(&d_src, &mut d_dst, &kernel, PaddingMode::Replicate, [0]).unwrap_err();
         assert!(
             matches!(&err, kornia_image::ImageError::Cuda(m) if m.contains("u8")),
+            "got {err:?}"
+        );
+    }
+
+    fn active_taps(kernel: &Kernel) -> usize {
+        kernel.data().iter().filter(|&&v| v == 1).count()
+    }
+
+    const PADDING_MODES: [PaddingMode; 5] = [
+        PaddingMode::Constant,
+        PaddingMode::Replicate,
+        PaddingMode::Reflect101,
+        PaddingMode::Reflect,
+        PaddingMode::Wrap,
+    ];
+
+    /// A full box on a single-channel image takes the separable path, which
+    /// bakes no taps: a box above the tap limit runs on the device and equals
+    /// the host in every border mode.
+    #[test]
+    fn box_above_the_tap_limit_device_equals_host() {
+        use crate::cuda::morphology::MORPH_MAX_TAPS;
+        let stream = default_stream();
+        let box33 = Kernel::new(KernelShape::Box { size: 33 });
+        assert!(active_taps(&box33) > MORPH_MAX_TAPS);
+        for mode in PADDING_MODES {
+            assert_device_equals_host::<1>(71, 53, &box33, mode, [7], &stream);
+        }
+    }
+
+    /// The largest square ellipse under the tap limit runs on the device and
+    /// equals the host; the next size up is refused with the limit's message.
+    #[test]
+    fn ellipse_at_the_tap_limit() {
+        use crate::cuda::morphology::MORPH_MAX_TAPS;
+        let stream = default_stream();
+        let fits = Kernel::new(KernelShape::Ellipse {
+            width: 35,
+            height: 35,
+        });
+        let too_big = Kernel::new(KernelShape::Ellipse {
+            width: 36,
+            height: 36,
+        });
+        assert!(active_taps(&fits) <= MORPH_MAX_TAPS);
+        assert!(active_taps(&too_big) > MORPH_MAX_TAPS);
+        for mode in PADDING_MODES {
+            assert_device_equals_host::<1>(71, 53, &fits, mode, [7], &stream);
+        }
+
+        let size = ImageSize {
+            width: 71,
+            height: 53,
+        };
+        let src = Image::<u8, 1>::new(size, pattern_u8(71 * 53)).unwrap();
+        let d_src = src.to_cuda(&stream).unwrap();
+        let mut d_dst = Image::<u8, 1>::zeros_cuda(size, &stream).unwrap();
+        let err = dilate(&d_src, &mut d_dst, &too_big, PaddingMode::Replicate, [0]).unwrap_err();
+        assert!(
+            matches!(&err, kornia_image::ImageError::Cuda(m) if m.contains("active taps")),
             "got {err:?}"
         );
     }

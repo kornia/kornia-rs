@@ -1,3 +1,6 @@
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 
 use kornia_image::Image;

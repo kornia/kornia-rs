@@ -55,6 +55,11 @@ jobs:
           - name: Test Release AVX2 - kornia-algebra x86_64
             runner: ubuntu-latest
             command: rust-test-algebra-avx2
+          # Literal workspace `--all-features` is omitted here because it enables
+          # CUDA/NVCC, Apple Metal, and system OpenCV dependencies on ubuntu-latest.
+          - name: Test Debug - x86_64, no default features
+            runner: ubuntu-latest
+            command: cargo test --no-default-features
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,6 +75,13 @@ jobs:
 
       - name: Run ${{ matrix.command }}
         run: pixi run ${{ matrix.command }}
+
+      - name: Test kornia-algebra libm parity (no_std)
+        # kornia-algebra's own dev-dependencies enable num-traits/std, so
+        # kornia-algebra-libm-parity runs in its own -p invocation to keep
+        # kornia-algebra on default-features = false (libm).
+        if: matrix.command == 'cargo test --no-default-features'
+        run: pixi run cargo test -p kornia-algebra-libm-parity
 
       - name: Test examples
         # Examples are workspace members but not in `default-members`, so the

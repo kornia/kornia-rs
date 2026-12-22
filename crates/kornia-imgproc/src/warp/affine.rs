@@ -5,6 +5,7 @@ use kornia_image::{Image, ImageError};
 #[cfg(feature = "rayon")]
 use crate::parallel::prelude::*;
 
+use super::common::nearest_sample_u8;
 use super::kernels::process_affine_span;
 use crate::interpolation::{validate_interpolation, InterpolationMode};
 use crate::parallel::{par_row_chunks_mut, par_rows_exact_mut};
@@ -177,12 +178,12 @@ pub fn warp_affine<const C: usize>(
     // kernels compute the identically grouped `m0*gx + (m1*gy + m2)` under
     // `--fmad=false`. Same expression tree, same roundings, bit-identical
     // coordinates — asserted by the CPU/GPU parity tests. Do not regroup or
-    // reintroduce accumulation on one side only.
-    let coord_at = move |d: f32, s0: f32, x: usize| d * x as f32 + s0;
+    // reintroduce accumulation on one side only. `axis_in_bounds` evaluates
+    // this expression.
 
     // Per-call product tables: `xstep[x] = fl(d * x)`, so the inner loop's
     // `xstep[x] + s0` performs the identical mul-then-add (one rounding each)
-    // as `coord_at` and the GPU kernel — bit-identical, but the int→float
+    // as `axis_in_bounds` and the GPU kernel — bit-identical, but the int→float
     // convert and multiply leave the per-pixel path. Without this the direct
     // per-pixel evaluation costs 15–60% on the CPU warp bench.
     let xstep_x: Vec<f32> = (0..dst_w).map(|x| dsx * x as f32).collect();
@@ -202,19 +203,7 @@ pub fn warp_affine<const C: usize>(
     // per-pixel test here zero-fills edge pixels of exact 90° rotations
     // (which is what the GPU kernels used to do).
     let in_bounds = move |sx0: f32, sy0: f32, x: usize| -> bool {
-        let x_ok = if dsx.abs() < 1e-6 {
-            sx0 >= 0.0 && sx0 < src_w_f
-        } else {
-            let sx = coord_at(dsx, sx0, x);
-            sx >= 0.0 && sx < src_w_f
-        };
-        let y_ok = if dsy.abs() < 1e-6 {
-            sy0 >= 0.0 && sy0 < src_h_f
-        } else {
-            let sy = coord_at(dsy, sy0, x);
-            sy >= 0.0 && sy < src_h_f
-        };
-        x_ok && y_ok
+        axis_in_bounds(dsx, sx0, x, src_w_f) && axis_in_bounds(dsy, sy0, x, src_h_f)
     };
     let refine_range = move |sx0: f32, sy0: f32| -> (usize, usize) {
         let (mut lo, mut hi) = compute_range(sx0, sy0);
@@ -365,12 +354,81 @@ pub fn warp_affine<const C: usize>(
     Ok(())
 }
 
-/// u8 warp-affine with bilinear interpolation — direct u8 path avoiding
-/// f32 round-trip. Uses rowwise incremental coordinate update and Q10
-/// fixed-point bilinear weights.
+/// Per-pixel validity of one axis of an affine source coordinate: whether
+/// `d * x + s0` lies in `[0, len)`. An axis whose per-column step `d` is below
+/// 1e-6 is judged on the row constant `s0` instead (see the degenerate-axis
+/// note in [`warp_affine`]). Shared by the f32 warp and the nearest arm of
+/// [`warp_affine_u8`] so both apply one rule.
+#[inline(always)]
+fn axis_in_bounds(d: f32, s0: f32, x: usize, len: f32) -> bool {
+    let s = if d.abs() < 1e-6 {
+        s0
+    } else {
+        d * x as f32 + s0
+    };
+    s >= 0.0 && s < len
+}
+
+/// u8 warp-affine with nearest or bilinear sampling, without an f32
+/// round-trip.
+///
+/// Each destination pixel `(x, y)` gets the source coordinate
+/// `m_inv * (x, y, 1)`. A pixel whose coordinate lies outside
+/// `[0, src_w) x [0, src_h)` is set to 0.
+///
+/// * [`InterpolationMode::Bilinear`] blends the four neighbours with Q10
+///   fixed-point weights. Device images run the CUDA kernel, which gives the
+///   same bytes as the CPU.
+/// * [`InterpolationMode::Nearest`] takes the source pixel at the rounded
+///   coordinate (half away from zero, clamped to the image), evaluated like
+///   [`warp_affine`] does. An axis whose per-column step is below 1e-6 (e.g. a
+///   90° rotation) is judged on its row constant, so trig noise does not cut
+///   off an edge column. No value is blended, so label maps and masks keep
+///   only values that occur in `src`.
 ///
 /// `m` is the forward 2x3 transform; this function inverts it.
+///
+/// # Errors
+///
+/// * [`ImageError::UnsupportedInterpolation`] for
+///   [`InterpolationMode::Bicubic`] and [`InterpolationMode::Lanczos`].
+/// * With the `cuda` feature of this crate: [`ImageError::UnsupportedDevice`]
+///   for nearest sampling when either image is in device or unified memory,
+///   and [`ImageError::MixedResidency`] for bilinear sampling of a host/device
+///   pair.
+///
+/// # Example
+///
+/// ```
+/// use kornia_image::{Image, ImageSize};
+/// use kornia_imgproc::interpolation::InterpolationMode;
+/// use kornia_imgproc::warp::warp_affine_u8;
+///
+/// let size = ImageSize { width: 4, height: 1 };
+/// let src = Image::<u8, 1>::new(size, vec![1, 2, 3, 4]).unwrap();
+/// let mut dst = Image::<u8, 1>::from_size_val(size, 0).unwrap();
+///
+/// // Horizontal flip: x' = 3 - x.
+/// let m = [-1.0, 0.0, 3.0, 0.0, 1.0, 0.0];
+/// warp_affine_u8(&src, &mut dst, &m, InterpolationMode::Nearest).unwrap();
+/// assert_eq!(dst.as_slice(), &[4, 3, 2, 1]);
+/// ```
 pub fn warp_affine_u8<const C: usize>(
+    src: &Image<u8, C>,
+    dst: &mut Image<u8, C>,
+    m: &[f32; 6],
+    interpolation: InterpolationMode,
+) -> Result<(), ImageError> {
+    match interpolation {
+        InterpolationMode::Bilinear => warp_affine_u8_bilinear(src, dst, m),
+        InterpolationMode::Nearest => warp_affine_u8_nearest(src, dst, m),
+        mode => Err(ImageError::UnsupportedInterpolation(mode)),
+    }
+}
+
+/// Bilinear arm of [`warp_affine_u8`]: rowwise incremental coordinates and
+/// Q10 fixed-point weights.
+fn warp_affine_u8_bilinear<const C: usize>(
     src: &Image<u8, C>,
     dst: &mut Image<u8, C>,
     m: &[f32; 6],
@@ -445,6 +503,44 @@ pub fn warp_affine_u8<const C: usize>(
                 src_slice, src_w, src_h, src_stride, dst_row, x_lo_u, x_hi_u, sx_q_lo, sy_q_lo,
                 dsx_q, dsy_q,
             );
+        });
+
+    Ok(())
+}
+
+/// Nearest arm of [`warp_affine_u8`].
+fn warp_affine_u8_nearest<const C: usize>(
+    src: &Image<u8, C>,
+    dst: &mut Image<u8, C>,
+    m: &[f32; 6],
+) -> Result<(), ImageError> {
+    #[cfg(feature = "cuda")]
+    if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
+        return Err(ImageError::UnsupportedDevice);
+    }
+
+    let m_inv = invert_affine_transform(m);
+    let (src_w, src_h) = (src.cols(), src.rows());
+    let (src_w_f, src_h_f) = (src_w as f32, src_h as f32);
+    let (dsx, dsy) = (m_inv[0], m_inv[3]);
+    let row_len = dst.cols() * C;
+    let src_slice = src.as_slice();
+
+    par_rows_exact_mut(dst.as_slice_mut(), row_len)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let y_f = y as f32;
+            let sx0 = m_inv[1] * y_f + m_inv[2];
+            let sy0 = m_inv[4] * y_f + m_inv[5];
+            for (x, dst_pixel) in dst_row.chunks_exact_mut(C).enumerate() {
+                if axis_in_bounds(dsx, sx0, x, src_w_f) && axis_in_bounds(dsy, sy0, x, src_h_f) {
+                    let sx = dsx * x as f32 + sx0;
+                    let sy = dsy * x as f32 + sy0;
+                    nearest_sample_u8::<C>(src_slice, src_w, src_h, sx, sy, dst_pixel);
+                } else {
+                    dst_pixel.fill(0);
+                }
+            }
         });
 
     Ok(())
@@ -662,7 +758,12 @@ mod memory_safety_tests {
     fn warp_affine_u8_span_q16_mismatch_stays_in_bounds() -> Result<(), ImageError> {
         let src = Image::<u8, 3>::new(sz(3, 1), (0..9u8).map(|v| v * 20).collect())?;
         let mut dst = Image::<u8, 3>::from_size_val(sz(11, 1), 0)?;
-        super::warp_affine_u8(&src, &mut dst, &[3.1362, 1.0, 0.0, -1.0, 1.0, -1.0])?;
+        super::warp_affine_u8(
+            &src,
+            &mut dst,
+            &[3.1362, 1.0, 0.0, -1.0, 1.0, -1.0],
+            super::InterpolationMode::Bilinear,
+        )?;
         let max = *src.as_slice().iter().max().unwrap_or(&0);
         assert!(dst.as_slice().iter().all(|&v| v <= max));
         Ok(())
@@ -678,7 +779,12 @@ mod memory_safety_tests {
             let data: Vec<u8> = (0..40_000usize).map(|i| (i % 251) as u8).collect();
             let src = Image::<u8, 1>::new(size, data)?;
             let mut dst = Image::<u8, 1>::from_size_val(size, 0)?;
-            super::warp_affine_u8(&src, &mut dst, &identity)?;
+            super::warp_affine_u8(
+                &src,
+                &mut dst,
+                &identity,
+                super::InterpolationMode::Bilinear,
+            )?;
             assert_eq!(dst.as_slice(), src.as_slice(), "size {size:?}");
         }
         Ok(())
@@ -690,10 +796,20 @@ mod memory_safety_tests {
         let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
         let src = Image::<u8, 3>::from_size_val(sz(4, 4), 1)?;
         let mut dst = Image::<u8, 3>::from_size_val(sz(0, 4), 0)?;
-        super::warp_affine_u8(&src, &mut dst, &identity)?;
+        super::warp_affine_u8(
+            &src,
+            &mut dst,
+            &identity,
+            super::InterpolationMode::Bilinear,
+        )?;
         let src_empty = Image::<u8, 3>::from_size_val(sz(0, 0), 1)?;
         let mut dst = Image::<u8, 3>::from_size_val(sz(4, 4), 9)?;
-        super::warp_affine_u8(&src_empty, &mut dst, &identity)?;
+        super::warp_affine_u8(
+            &src_empty,
+            &mut dst,
+            &identity,
+            super::InterpolationMode::Bilinear,
+        )?;
         assert!(dst.as_slice().iter().all(|&v| v == 0));
 
         let srcf = Image::<f32, 1>::from_size_val(sz(4, 4), 1.0)?;

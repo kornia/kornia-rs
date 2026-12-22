@@ -46,6 +46,18 @@
 //! updated only by observations that touched its block in the same step;
 //! the pixel rule is `floor(coord + 0.5)`.
 //!
+//! # Threads and floating point
+//!
+//! The kernels need round-to-nearest without flush-to-zero or
+//! denormals-are-zero; every call checks the calling thread
+//! ([`TsdfError::FpEnvironment`]). Inside a rayon pool of more than one
+//! thread (`ThreadPool::install`), [`TsdfKernel::Simd`] integration and
+//! every raycast run in parallel, with the same bits; elsewhere serially
+//! (entering a pool from outside allocates in rayon's job injector, so
+//! install one for parallelism). A pool's workers are checked once, on its
+//! first call from that pool, and must keep the default environment for the
+//! pool's lifetime: a later change is not detected.
+//!
 //! [`TsdfVolume`]: crate::tsdf::TsdfVolume
 //! [`PinholeSensor`]: crate::tsdf::PinholeSensor
 //! [`TsdfVolume::raycast_into`]: crate::tsdf::TsdfVolume::raycast_into
@@ -55,6 +67,9 @@
 //! [`SubmapTsdf::set_submap_poses`]: crate::tsdf::SubmapTsdf::set_submap_poses
 //! [`Pose3d::transform_point`]: crate::pose::Pose3d::transform_point
 //! [`TsdfParams::max_weight`]: crate::tsdf::TsdfParams::max_weight
+//! [`TsdfError::FpEnvironment`]: crate::tsdf::TsdfError::FpEnvironment
+//! [`TsdfKernel::Simd`]: crate::tsdf::TsdfKernel::Simd
+//! [`TsdfError::StaleStamp`]: crate::tsdf::TsdfError::StaleStamp
 
 mod alloc;
 #[cfg(feature = "cuda")]
@@ -318,20 +333,12 @@ impl BlockKey {
         Ok(Self(tc::pack_block_key([x, y, z])))
     }
 
-    /// Block coordinates.
-    ///
-    /// # Returns
-    ///
-    /// `[x, y, z]`, each in `[-2^20, 2^20)`; infallible.
+    /// Block coordinates, each in `[-2^20, 2^20)`.
     pub fn coords(self) -> [i32; 3] {
         tc::unpack_block_key(self.0)
     }
 
-    /// The packed key.
-    ///
-    /// # Returns
-    ///
-    /// The `u64` the hash stores; infallible.
+    /// The packed key the hash stores.
     pub fn bits(self) -> u64 {
         self.0
     }
@@ -365,8 +372,7 @@ impl TsdfLayout {
     /// # Arguments
     ///
     /// * `voxel_size` - Voxel edge in metres, finite, in `[1e-4, 10]`.
-    /// * `trunc_voxels` - Truncation in voxels, finite, in `[1, 64]`
-    ///   (VoxelBlockGrid's `trunc_voxel_multiplier`).
+    /// * `trunc_voxels` - Truncation in voxels, finite, in `[1, 64]`.
     ///
     /// # Returns
     ///
@@ -410,28 +416,16 @@ impl TsdfLayout {
     }
 
     /// Voxel edge in metres.
-    ///
-    /// # Returns
-    ///
-    /// The value given to (or derived by) [`TsdfLayout::new`]; infallible.
     pub fn voxel_size(&self) -> f32 {
         self.voxel_size
     }
 
     /// Truncation in voxels.
-    ///
-    /// # Returns
-    ///
-    /// The value given to (or derived by) [`TsdfLayout::new`]; infallible.
     pub fn trunc_voxels(&self) -> f32 {
         self.trunc_voxels
     }
 
     /// Truncation distance in metres.
-    ///
-    /// # Returns
-    ///
-    /// The value given to (or derived by) [`TsdfLayout::new`]; infallible.
     pub fn truncation(&self) -> f32 {
         self.trunc
     }
@@ -544,16 +538,11 @@ pub enum PoolGrowth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum TsdfKernel {
-    /// Portable scalar reference, single-threaded integration (raycasts
-    /// follow the calling pool, see `TsdfVolume::raycast_into`).
+    /// Portable scalar reference, single-threaded integration.
     Scalar,
-    /// NEON on aarch64 (scalar elsewhere), the same bits as `Scalar`. Inside
-    /// a rayon pool (`ThreadPool::install`) each observation's blocks run
-    /// one per task in the current pool. Outside any pool the blocks run
-    /// serially on the calling thread, because entering a pool from outside
-    /// allocates in rayon's job injector; install a pool for parallelism.
-    /// The pool's workers must keep the default floating-point environment
-    /// (see [`TsdfWorkspace`]).
+    /// NEON on aarch64 (scalar elsewhere), the same bits as `Scalar`; an
+    /// observation's blocks run one per task inside a pool, see
+    /// [threads](crate::tsdf#threads-and-floating-point).
     #[default]
     Simd,
 }

@@ -8,6 +8,10 @@ on:
     paths:
       - "crates/**"
       - "examples/**"
+      - "kornia-py/**/*.rs"
+      - "kornia-py/Cargo.toml"
+      - "kornia-cpp/**/*.rs"
+      - "kornia-cpp/Cargo.toml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "pixi.toml"
@@ -78,6 +82,30 @@ jobs:
           pixi run cargo clippy -p kornia-tensor -p kornia-image --all-targets --no-default-features -- -D warnings
           pixi run cargo clippy -p kornia-imgproc -p kornia-3d --all-targets --no-default-features -- -D warnings
 
+      - name: Builds kornia-algebra libm parity without std
+        if: matrix.name == 'Clippy'
+        run: |
+          tree=$(pixi run cargo tree -p kornia-algebra-libm-parity -e features 2>&1) || {
+            echo "$tree"
+            exit 1
+          }
+          if echo "$tree" | grep -q 'feature "std"'; then
+            echo "::error::a dependency enabled feature \"std\" in kornia-algebra-libm-parity"
+            echo "$tree"
+            exit 1
+          fi
+          if ! echo "$tree" | grep -q 'num-traits feature "libm"'; then
+            echo "::error::num-traits/libm is not enabled in kornia-algebra-libm-parity"
+            echo "$tree"
+            exit 1
+          fi
+          if ! echo "$tree" | grep -q 'glam feature "nostd-libm"'; then
+            echo "::error::glam/nostd-libm is not enabled in kornia-algebra-libm-parity"
+            echo "$tree"
+            exit 1
+          fi
+          pixi run cargo clippy -p kornia-algebra-libm-parity --all-targets -- -D warnings
+
       - name: Clippy sfm with the cuda feature
         # The example enables kornia-io/gstreamer, so it needs the pixi
         # environment's glib/gstreamer headers (the bare CUDA job has none).
@@ -107,11 +135,11 @@ jobs:
         run: test -z "$(git ls-files ':(icase)*.ptx' ':(icase)*.cubin')"
 
       # Pinned to match the toolchain pixi provides for the `Clippy` job above
-      # (`rust = ">=1.76"` currently resolves to 1.96). Tracking `stable` meant a
+      # (`rust = "1.98.*"`, locked to 1.98.1). Tracking `stable` meant a
       # compiler release could introduce a lint and fail this job on every open
       # PR without any source change - Rust 1.98's `chunks_exact_to_as_chunks`
       # did exactly that. Bump this deliberately, together with pixi's rust pin.
-      - uses: dtolnay/rust-toolchain@ebb3d1676050bfd0971c36c1e215b5751473994d # 1.96.0
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98.1
         with:
           components: clippy
           targets: aarch64-unknown-none,thumbv7em-none-eabihf
@@ -139,6 +167,51 @@ jobs:
         run: |
           cargo check -p kornia-tensor -p kornia-image --no-default-features --target aarch64-unknown-none
           cargo check -p kornia-tensor -p kornia-image --no-default-features --target thumbv7em-none-eabihf
+
+      - name: kornia-algebra builds without std
+        # `--no-default-features` drops `std` and `rand`: core + libm only (no alloc).
+        run: |
+          cargo build -p kornia-algebra --no-default-features --target aarch64-unknown-none
+          cargo build -p kornia-algebra --no-default-features --target thumbv7em-none-eabihf
+
+  msrv-check:
+    name: Check - MSRV
+    # Checks the crates and bindings with exactly the root `rust-version`, on
+    # x86_64 Linux with the `ci` features only: aarch64-only and `cuda` code is
+    # not covered. The examples are left out: they are not published, and some
+    # need a newer compiler. Selection is by package name: a library crate not
+    # named `kornia` or `kornia-*` is skipped, an example named `kornia-*` is not.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Builds third-party code and never pushes.
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          with-sccache: "false"
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.73.0
+          cache: false
+
+      - name: Check with the declared rust-version
+        # pixi provides the system libraries but also puts its own Rust first
+        # on PATH, where `cargo` would find that rustc even under `rustup run`.
+        # So call cargo by absolute path and set RUSTC after the pixi hook.
+        run: |
+          msrv=$(sed -nE 's/^rust-version = "([0-9]+\.[0-9]+(\.[0-9]+)?)"$/\1/p' Cargo.toml)
+          [[ -n $msrv ]] || { echo '::error file=Cargo.toml::no `rust-version = "1.N"` line in Cargo.toml'; exit 1; }
+          # To cargo 1.N means 1.N.0; to rustup it means the newest 1.N patch.
+          [[ $msrv == *.*.* ]] || msrv+=.0
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          cargo=$(rustup which --toolchain "$msrv" cargo)
+          rustc=$(rustup which --toolchain "$msrv" rustc)
+          eval "$(pixi shell-hook)"
+          export RUSTC="$rustc"
+          "$cargo" check --locked --all-targets --features ci,kornia-algebra/approx -p kornia -p 'kornia-*'
 
   cross-platform-check-macos:
     name: Check - macOS

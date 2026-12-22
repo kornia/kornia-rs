@@ -1,5 +1,4 @@
-"""CPU tests for median_blur / bilateral_filter (byte-for-byte with cv2;
-median also matches VPI's CUDA MedianFilter bit-for-bit)."""
+"""CPU tests for median_blur / bilateral_filter."""
 
 from __future__ import annotations
 

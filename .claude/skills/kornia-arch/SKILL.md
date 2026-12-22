@@ -5,7 +5,7 @@ description: Use first when learning or navigating kornia-rs — workspace layou
 
 # kornia-rs architecture
 
-Low-level 3D computer vision library in Rust (edition 2024, MSRV 1.89), with
+Low-level 3D computer vision library in Rust (edition 2024, MSRV 1.95), with
 PyO3/Maturin Python bindings and C++ bindings.
 
 ## Layout
@@ -33,7 +33,11 @@ its tests run on a GPU or in the opt-in GPU Sim workflow
 (`.github/workflows/gpu-sim.yml`); in a checkout it needs the cuda-oxide PTX
 built first (`docs/cuda-oxide.md`). OpenCV
 comparison code in `kornia-imgproc` is behind `opencv_bench` and is not built
-by the lint workflow.
+by the lint workflow. Python runners for OpenCV and NVIDIA VPI comparisons
+sit in `crates/kornia-imgproc/examples/bench_opencv_*.py`,
+`crates/kornia-imgproc/examples/bench_vpi.py` and
+`crates/kornia-imgproc/benches/bench_ecosystem_sweep.py`; when a PR needs them,
+see `kornia-code-review` section 3b.
 
 ## Key patterns
 
@@ -51,8 +55,8 @@ by the lint workflow.
   For a nearest rotation see the next line.
 - Nearest rotation to a 3x3 matrix: `Mat3F64::nearest_rotation` (nalgebra SVD). nalgebra's
   3x3 SVD works on `MᵀM`, so it loses accuracy on thin input, e.g. the covariance of nearly
-  collinear points (kornia-rs#1262). `svd3_f64` is less accurate on general matrices, wrong on
-  small-scale input (absolute Jacobi tolerance, kornia-rs#1283) and wrong on nearly rank-1
-  input; cost of both in `crates/kornia-algebra/benches/bench_linalg.rs`.
+  collinear points (kornia-rs#1262). `svd3_f64` also runs Jacobi on `MᵀM` (so it loses digits of
+  the smallest singular value), is less accurate on general matrices and is wrong on nearly
+  rank-1 input; cost of both in `crates/kornia-algebra/benches/bench_linalg.rs`.
 
 See also: `kornia-workflow`, `kornia-coding-style`, `kornia-api-flavor`.

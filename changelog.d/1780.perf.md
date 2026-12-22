@@ -1,0 +1,1 @@
+`remap_u8` with `InterpolationMode::Nearest` rounds coordinates without a `roundf` call on baseline x86_64 (same output). On a 752x480 gray frame with EuRoC undistortion maps, 8 threads: 423 -> 366 µs (about 14% less time in each of three paired runs).

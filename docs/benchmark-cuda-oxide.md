@@ -6,6 +6,11 @@ One row per kernel (and arch), plus a short section. Method:
 | Kernel | Arch | Byte-exact vs CPU | GPU 4K (ms) | CPU 4K (ms) | vs main's NVRTC (4K) |
 |---|---|---|---:|---:|---:|
 | `gray_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.346 | 1.24-2.29 | 0.999 min, 0.998 median (clocks locked) |
+| `sepia_from_rgb_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.3884–0.3888 | 1.8053–2.0072 | 1.034× median time (unlocked) |
+| `sepia_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.514 | 2.74-2.76 | 1.000 min, 0.999 median (clocks locked) |
+| `bgr_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes (also sm_89 RTX 2000 Ada) | 0.514 | 1.23-1.27 | 1.001 min, 1.000 median (clocks locked) |
+| `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.193 | 1.21-1.35 (1 thread) | 0.631 min, 0.631 median (clocks unlocked; 0.92 on 2026-12-09) |
+| `apply_colormap_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.362 | not recorded | 0.39 median (clocks locked) |
 
 ## System
 
@@ -80,3 +85,223 @@ loads, one u32 store, byte tail. Replaces main's NVRTC kernel of the same name.
   2.19x slower at 4K (0.761 ms) and 2.1x at 1080p; 8 px/thread (three u64 or
   six u32 loads, all loads first) is 0.99x at 4K and 0.99-1.00x at 1080p,
   under the 10% bar. 4 px/thread already streams at ~96 GB/s.
+
+## `sepia_from_rgb_u8`
+
+Each thread reads and writes three aligned words for four RGB pixels. The final
+one to three pixels use byte accesses. The cuda-oxide and forced NVRTC tests
+compare the Q8 transform with the public CPU function byte for byte.
+
+On an RTX 4050 Laptop GPU (WSL, CUDA 12.6), `bench_cuda_oxide` ran the same
+harness on `3cd1124` and the port, in base/head/head/base order. The two 4K
+GPU medians were 0.3756 and 0.3760 ms for NVRTC and 0.3884 and 0.3888 ms for
+cuda-oxide. The minima overlapped within 0.001 ms. Clocks were unlocked.
+
+In a separate 4K color-twist comparison, the median was 0.2913 ms for the
+cuda-oxide entry and 0.2826 ms for NPP 12.3.1. The maximum output difference
+was one intensity level.
+
+### Jetson Orin Nano Super, locked clocks
+
+In the [maintainer's Orin run](https://github.com/kornia/kornia-rs/pull/1726#issuecomment-7805940323)
+on 2026-12-17, all 13 cuda-oxide entries passed parity on sm_87. Both the
+sepia kernel and the forced NVRTC fallback matched the CPU byte for byte.
+
+The GPU clock was locked at 1020 MHz in `MAXN_SUPER` mode. The command
+`scripts/cuda-oxide/orin-test-bench.sh --base origin/main --cycles 4`
+used `main` at `535d82ce` as the NVRTC baseline. The maintainer merged that
+revision into `8245dfd5` locally for the cuda-oxide run.
+Each timing pair gives the minimum and median of the four cycle minima in ms.
+
+| `sepia_from_rgb_u8` | head (oxide) | main (NVRTC) | head/main |
+|---|---:|---:|---:|
+| 3840x2160 | 0.5143 / 0.5144 | 0.5145 / 0.5147 | 1.000 / 0.999 |
+| 1920x1080 | 0.1329 / 0.1329 | 0.1329 / 0.1329 | 1.000 / 1.000 |
+| 320x240 | 0.0071 / 0.0071 | 0.0071 / 0.0071 | launch-bound |
+
+At 4K the GPU sustained 96.7 GB/s. The CPU took 2.74–2.76 ms with six NEON
+threads. The 4K median was within the 2% regression limit.
+
+## `bgr_from_rgb_u8`
+
+R and B swap (a pure byte permutation, also BGR -> RGB), 4 px/thread: three
+u32 loads, three u32 stores, byte tail. Replaces main's NVRTC kernel of the
+same name.
+
+- **Parity:** `bgr_from_rgb_u8_bit_exact` (n = 1..8, 1023, 851, 640x480,
+  1920x1080+3 with a sentinel past `3 * npixels`; images 1x1, 1x7, 7x1,
+  1x4099, 4099x1, 33x17, 255x3, 1025x1, Rgb8 -> Bgr8 and Bgr8 -> Rgb8), `bgr_from_rgb_u8_degenerate_npixels`,
+  `bgr_from_rgb_u8_nvrtc_fallback_bit_exact`,
+  `bgr_from_rgb_u8_kernel_selection` and `bgr_from_rgb_u8_misaligned_alias`.
+  Mutation check: writing `r0` where `b0` goes fails `bgr_from_rgb_u8_bit_exact`
+  at n = 4 (the first full-word path).
+- **Codegen:** `ptxas -v -arch=sm_87`: 16 registers, 0 bytes stack, 0 spills.
+- **vs main's NVRTC kernel, clocks locked** (`orin-test-bench.sh --base
+  origin/main --cycles 4`, 2026-12-17, Jetson Orin Nano Super, MAXN_SUPER, GPU
+  1020 MHz; head `ea889e49` vs main `535d82ce`, separate target dirs, binaries
+  alternated). Min / median of the 4 cycle minima, ms:
+
+  | | head | main | head/main |
+  |---|---:|---:|---:|
+  | 3840x2160 | 0.5138 / 0.5142 | 0.5134 / 0.5141 | 1.001 / 1.000 |
+  | 1920x1080 | 0.1325 / 0.1326 | 0.1325 / 0.1327 | 1.000 / 0.999 |
+  | 320x240 | 0.0059 / 0.0060 | 0.0060 / 0.0060 | launch-bound |
+
+  4K moves 96.8 GB/s; CPU (6 threads, NEON) 1.23-1.27 ms. All 13 oxide
+  entries pass their parity tests on sm_87 in the same run.
+- **Laptop A/B** (RTX 2000 Ada laptop, sm_89, driver 596.58, WSL2, clocks
+  unlocked): `bench_cuda_oxide` built at this branch and at main (`d7a5d160`,
+  NVRTC) with the same bench file, binaries alternated, 5 cycles; best time
+  per arm, ms. At 4K both arms jump between ~0.241 and ~0.281 with the clock
+  state, so medians are not comparable here.
+
+  | | branch | main | branch/main |
+  |---|---:|---:|---:|
+  | 3840x2160 | 0.2407 | 0.2410 | 0.999 |
+  | 1920x1080 | 0.0165 | 0.0166 | 0.994 |
+  | 320x240 | 0.0056 | 0.0054 | launch-bound |
+
+  A later rerun of the branch arm gave 4K 0.2412 ms and 1080p 0.0166 ms.
+  The 1080p row moves ~750 GB/s, above this
+  GPU's 256 GB/s DRAM peak, so it is served from the 32 MB L2; only 4K is
+  DRAM-bound. The cross-library comparison on the PR rotates 8 source
+  buffers, hence its slower 1080p time.
+
+- **Against NPP and VPI** (same laptop): one process loads the shipped
+  `kernels.ptx` and launches `bgr_from_rgb_u8` with kornia's grid, next to
+  `nppiSwapChannels_8u_C3R_Ctx` (CUDA 13.2) and VPI 3.2.4
+  `vpiSubmitConvertImageFormat` (CUDA backend). Timing as
+  `bench_cuda_color_conversions` (8 rotating sources, batches of 20), the
+  three arms rotated each cycle so they share the clock state; all three
+  outputs byte-checked. Median of 9 cycles, ms; two runs:
+
+  | | kornia | NPP | VPI |
+  |---|---:|---:|---:|
+  | 640x480 | 0.0123 / 0.0106 | 0.0156 / 0.0129 | 0.0238 / 0.0203 |
+  | 1280x720 | 0.0132 / 0.0193 | 0.0320 / 0.0226 | 0.0269 / 0.0208 |
+  | 1920x1080 | 0.0338 / 0.0332 | 0.0558 / 0.0562 | 0.0551 / 0.0496 |
+  | 3840x2160 | 0.2463 / 0.2826 | 0.2583 / 0.2931 | 0.2654 / 0.3069 |
+
+  The harness launches the PTX entry directly, not through
+  `launch_bgr_from_rgb_u8`; its source and command are on #1660. The
+  launcher costs nothing measurable at 4K: nsys on `bench_cuda_color_conversions`
+  (which goes through it) shows 1.5 us between back-to-back kernels in a
+  batch. Time the libraries in one process: the same nsys runs give a 4K
+  kernel of 212.8 us and 237.0 us with the memory clock at 7801 and 7001 MHz,
+  about 11%, more than the 4K gap between the libraries.
+
+## `apply_colormap_u8`
+
+Gray8 -> RGB8 through the colormap's 256 LUT words (packed `0x00BBGGRR` on the
+host by `device_lut`), 4 px/thread: one u32 index load, four LUT words, three
+u32 stores, byte tail. Replaces main's NVRTC kernel of the same name (1
+px/thread, three byte stores), which stays, unchanged, as the fallback. When
+`src` or `dst` is not 4-byte aligned (a DLPack slice at an odd offset), each
+thread goes byte by byte over 4 pixels one block stride apart.
+
+- **Parity:** `apply_colormap_u8_bit_exact` (indices 0..=255 under Jet,
+  Viridis, Turbo and Twilight; n = 1..8, 255, 256, 257, 1023, 640x480 and
+  1920x1080+3 with a sentinel past `3 * npixels`; images 1x1, 1x7, 7x1,
+  1x4099, 4099x1, 33x17, 255x3 and 1919x1081 through device
+  `apply_colormap`), `apply_colormap_u8_degenerate_npixels` (zero and
+  overflowing counts return `Err`), `apply_colormap_u8_shape_mismatch`,
+  `apply_colormap_u8_nvrtc_fallback_bit_exact`,
+  `apply_colormap_u8_kernel_selection`, `apply_colormap_u8_misaligned_alias`
+  (`src`/`dst` offsets (1, 0), (0, 1), (3, 2) and (2, 0), 2,085 pixels, both
+  kernels, sentinels around `dst`) and `apply_colormap_u8_orders_streams` (the
+  launch waits for a write of `src` queued on a second stream, and a read of
+  `dst` on a third waits for the launch).
+  Using pixel 2's LUT word for pixel 3 in the word path, or writing G into B
+  in the byte path, fails `_bit_exact`; taking the word path for unaligned
+  buffers faults (`CUDA_ERROR_MISALIGNED_ADDRESS`). With real PTX on sm_75 or
+  newer, `_bit_exact` first checks that the launcher's selector returns the
+  cuda-oxide kernel, so a failed module load can't pass as parity.
+- **Codegen:** `ptxas -arch=<arch> -v` (CUDA 13.5) on `kernels.ptx`, entry
+  `apply_colormap_u8`, for sm_75, sm_87 and sm_89: 22 registers, 0 bytes stack
+  frame, 0 bytes spill stores and loads.
+- **System:** RTX 4050 Laptop GPU (sm_89, 6 GB, on AC), driver 620.85.02, CUDA
+  13.5, clocks unlocked; CPU arm i7-13620H, AVX2, 1 thread. NVML samples on
+  the colormap rows of a 16-run session that day (`7893acb`): SM clock
+  1470-2130 MHz (10th to 90th percentile), enforced power limit 40-46 W, with
+  the power cap and thermal slowdown active for part of the runs.
+- **Jetson Orin, clocks locked** (`orin-test-bench.sh --base origin/main
+  --cycles 4`, 2026-12-18, sm_87, MAXN_SUPER, GPU 1020 MHz; head `8f947934` vs
+  main's NVRTC kernel, separate target dirs, binaries alternated). Median of
+  the 4 cycle minima, ms:
+
+  | | head | main | head/main |
+  |---|---:|---:|---:|
+  | 3840x2160 | 0.3620 | 0.9183 | 0.39 |
+  | 1920x1080 | 0.0956 | 0.2345 | 0.41 |
+  | 320x240 | 0.0069 | 0.0083 | 0.83 |
+
+  The unchanged `gray_from_rgb_u8` and `bgr_from_rgb_u8` rows of the same runs
+  are at 1.00. All 14 oxide entries pass their parity tests on sm_87 in the
+  same run.
+- **vs main's NVRTC kernel, clocks unlocked** (`orin-test-bench.sh --base
+  origin/main --cycles 16`, 2026-12-17; head `a81aa5e1` vs main `32f51904`,
+  separate target dirs, binaries alternated). Min / median of the 16 cycle
+  minima, ms:
+
+  | | head | main | head/main |
+  |---|---:|---:|---:|
+  | 3840x2160 | 0.1923 / 0.1926 | 0.3049 / 0.3050 | 0.631 / 0.631 |
+  | 1920x1080 | 0.0330 / 0.0330 | 0.0655 / 0.0656 | 0.504 / 0.503 |
+  | 320x240 | 0.0042 / 0.0043 | 0.0051 / 0.0052 | 0.824 / 0.827 |
+
+  The bench header names `oxide` for head's colormap kernel and `NVRTC
+  fallback` for main's. The unchanged `gray_from_rgb_u8` and `bgr_from_rgb_u8`
+  rows are within 0.4% of main's at 4K and 1080p. All 14 oxide entries pass
+  their parity tests on sm_89 in the same run.
+- **Unaligned slices.** `src` and `dst` one byte into a larger allocation,
+  through the public launchers of `a81aa5e1` and main, 8 interleaved runs,
+  fastest of 10 rounds of 100 launches. Median of the 8 run minima, ms (main;
+  ratio):
+
+  | offsets (`src`, `dst`) | 3840x2160 | 1920x1080 | 320x240 |
+  |---|---:|---:|---:|
+  | (1, 0) | 0.2507 (0.3063; 0.82) | 0.0499 (0.0625; 0.80) | 0.0052 (0.0052; 1.00) |
+  | (0, 1) | 0.2588 (0.3113; 0.83) | 0.0600 (0.0650; 0.92) | 0.0054 (0.0053; 1.02) |
+  | (1, 1) | 0.2535 (0.3108; 0.82) | 0.0538 (0.0624; 0.86) | 0.0053 (0.0053; 1.00) |
+
+  With each thread on 4 pixels in a row instead, as in the word path, these
+  took 0.89-0.92 ms at 4K (6 runs). Loading all four pixels before the first
+  store is not a clear gain: against the kernel above, 0.89-1.04x at 4K but
+  1.06-1.15x at 1080p (6 runs).
+- **The 4K ratio depends on this laptop's state.** On 2026-12-09 the same
+  comparison (`823a292` vs main `505e2df`) gave 0.191 vs 0.207 ms at 4K (0.92)
+  and 0.0113 vs 0.0235 ms at 1080p (0.48), with 4K minima in two groups. Both
+  sides of it were rebuilt and interleaved in one session on 2026-12-17 (16
+  runs) with `7893acb` and main `149add3`. In that session `c5fa6d8` and
+  `7893acb` were within 0.1% of each other at 4K and 1080p, and so were the two
+  mains: 0.63 and 0.50. So the code on neither side changed speed; the machine
+  did, for a cause not established. This kernel was faster in every session,
+  by about 2x at 1080p; with locked clocks, on the Orin, it is 0.39x at 4K.
+- **vs NPP and OpenCV CUDA.** NPP 13.2.0 `nppiLUTPalette_8u24u_C1R_Ctx` and
+  OpenCV 5.1.0 `cv::cuda` (Arch package `opencv-cuda` 5.1.0-4), with the
+  palette set to the public CPU `apply_colormap` output (Jet) for the 256x1
+  image 0..=255. Each is a separate binary with this bench's protocol, timing
+  the calls between CUDA events on a user stream, and its output is checked
+  byte for byte against the palette. OpenCV has no CUDA `applyColorMap`, and
+  its CUDA `LookUpTable` rejects a 3-channel table on a 1-channel source, so
+  its arm is `cvtColor(COLOR_GRAY2RGB)` and then the LUT. The binaries were
+  interleaved with this bench (`a81aa5e1`) over 8 runs, rotating the order.
+  Median of the 8 run minima, ms; the factor is this kernel's time over the
+  library's:
+
+  | | this kernel | NPP | OpenCV CUDA, GRAY2RGB + LUT | its LUT step alone |
+  |---|---:|---:|---:|---:|
+  | 3840x2160 | 0.1923 | 0.2565 (0.75x) | 0.9204 (0.21x) | 0.6060 (0.32x) |
+  | 1920x1080 | 0.0332 | 0.0654 (0.51x) | 0.2237 (0.15x) | 0.1552 (0.21x) |
+  | 320x240 | 0.0043 | 0.0073 (0.59x) | 0.0158 (0.27x) | 0.0099 (0.43x) |
+
+  The last column times the LUT on a source that already has 3 channels.
+  Three 1-channel LUTs and a `merge` are slower (1.170 ms at 4K), and rows
+  padded to 256 bytes change OpenCV's times by less than 1%.
+- **vs OpenCV on the CPU** 5.1.0 (`opencv-python-headless`), on the same
+  input with the same protocol in Python; both operations' outputs equal the
+  CPU path's (in BGR order). Fastest cycle, ms, 1 thread / 16 threads: `applyColorMap`
+  (allocates its output) 4.04 / 0.80 at 4K, 1.09 / 0.29 at 1080p, 0.169 /
+  0.152 at 320x240; `LUT` on a 3-channel input into a preallocated `dst`
+  9.60 / 1.55, 2.38 / 0.38, 0.087 / 0.087. kornia's CPU path (1 thread), over
+  the 8 library-comparison runs: 1.22-1.26, 0.27-0.28, 0.010.
