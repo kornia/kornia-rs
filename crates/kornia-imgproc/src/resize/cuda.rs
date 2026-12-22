@@ -15,7 +15,8 @@ use crate::cuda::resize::{
 };
 use crate::cuda::resize_u8::{
     launch_resize_u8_bilinear_cuda, launch_resize_u8_nearest_cuda,
-    launch_resize_u8_pyrdown2x_rgb_cuda, launch_resize_u8_pyrup2x_rgb_cuda, launch_separable,
+    launch_resize_u8_pyrdown2x_rgb_cuda, launch_resize_u8_pyrup2x_rgb_cuda,
+    launch_resize_u8_separable_cuda, launch_separable,
 };
 use crate::interpolation::InterpolationMode;
 
@@ -336,7 +337,7 @@ pub(super) fn resize_fast_u8_cuda<const C: usize>(
                 unreachable!("cache key encodes the mode")
             };
             match xsrc {
-                DeviceXsrc::U16(xsrc) => launch_separable(
+                DeviceXsrc::U16(xsrc) => launch_resize_u8_separable_cuda(
                     ctx, stream, s, d, src_w, src_h, dst_w, dst_h, C as u32, xsrc, xw, *kx, yofs,
                     yw, *ky, None,
                 ),
@@ -358,6 +359,8 @@ pub(super) fn resize_fast_u8_cuda<const C: usize>(
 #[cfg(test)]
 mod tests {
     use crate::cuda::color::test_utils::{default_stream, pattern_f32, pattern_u8};
+    use crate::cuda::resize::CudaResizeError;
+    use crate::cuda::resize_u8::launch_resize_u8_separable_cuda;
     use crate::interpolation::InterpolationMode;
     use crate::resize::{resize, resize_fast_u8_aa};
     use kornia_image::{Image, ImageError, ImageSize};
@@ -450,7 +453,49 @@ mod tests {
                 assert_u8_device_equals_host::<1>(s, d, mode, true);
                 assert_u8_device_equals_host::<3>(s, d, mode, true);
             }
+            // More than 32 taps: the runtime tap loop.
+            assert_u8_device_equals_host::<1>((70_000, 5), (1000, 4), mode, true);
+            assert_u8_device_equals_host::<3>((70_000, 5), (1000, 4), mode, true);
         }
+    }
+
+    /// The public launcher takes a `u16` column table: it refuses a source the
+    /// table cannot address and leaves `dst` alone.
+    #[test]
+    fn u8_separable_launcher_rejects_wide_source() -> Result<(), Box<dyn std::error::Error>> {
+        let stream = default_stream();
+        let launch = |src_w: usize| -> Result<_, Box<dyn std::error::Error>> {
+            let mut src = vec![200u8; src_w];
+            src[65_535] = 100;
+            let src = stream.clone_htod(&src)?;
+            let mut dst = stream.clone_htod(&[7u8; 2])?;
+            let res = launch_resize_u8_separable_cuda(
+                stream.context(),
+                &stream,
+                &src,
+                &mut dst,
+                src_w as u32,
+                1,
+                2,
+                1,
+                1,
+                &stream.clone_htod(&[0u16, u16::MAX])?,
+                &stream.clone_htod(&[1i16 << 14; 2])?,
+                1,
+                &stream.clone_htod(&[0i32])?,
+                &stream.clone_htod(&[1i16 << 14])?,
+                1,
+                None,
+            );
+            Ok((res, stream.clone_dtoh(&dst)?))
+        };
+        let (res, dst) = launch(1 << 16)?;
+        res?;
+        assert_eq!(dst, [200, 100]);
+        let (res, dst) = launch((1 << 16) + 1)?;
+        assert!(matches!(res, Err(CudaResizeError::Cuda(_))), "{res:?}");
+        assert_eq!(dst, [7; 2]);
+        Ok(())
     }
 
     /// Extreme antialiased downscale: tall kernels (ksize grows with the

@@ -715,13 +715,13 @@ pub fn launch_resize_u8_bilinear_cuda(
 /// Element type of the separable source-column table.
 pub(crate) trait XsrcIndex: DeviceRepr {
     /// The matching C type in the kernel source.
-    const C_TYPE: &'static str;
+    const CTYPE: &'static str;
 }
 impl XsrcIndex for u16 {
-    const C_TYPE: &'static str = "unsigned short";
+    const CTYPE: &'static str = "unsigned short";
 }
 impl XsrcIndex for u32 {
-    const C_TYPE: &'static str = "unsigned int";
+    const CTYPE: &'static str = "unsigned int";
 }
 
 /// Q14 separable bicubic / lanczos u8 resize (two passes, i16 intermediate).
@@ -732,8 +732,13 @@ impl XsrcIndex for u32 {
 /// (`src_h × dst_w × channels`) is stream-ordered allocated per call; with
 /// the mempool release threshold raised, steady-state cost is a pool lookup.
 ///
-/// `xsrc` holds one source column per tap as `u16`, so it cannot address
-/// columns past 65,535.
+/// # Errors
+///
+/// - [`CudaResizeError::Cuda`] if `src_width` is above 65,536, because `xsrc`
+///   holds the source columns as `u16`; also for a zero dimension or tap
+///   count, a channel count other than 1, 3 or 4, a table length that does not
+///   match, or a kernel that fails to compile or launch.
+/// - [`CudaResizeError::SliceTooSmall`] if `dst` is too short.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_resize_u8_separable_cuda(
     ctx: &Arc<CudaContext>,
@@ -753,6 +758,11 @@ pub fn launch_resize_u8_separable_cuda(
     ky: u32,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaResizeError> {
+    if src_width > 1 << 16 {
+        return Err(CudaResizeError::Cuda(format!(
+            "a u16 column table cannot address a source {src_width} pixels wide"
+        )));
+    }
     launch_separable(
         ctx, stream, src, dst, src_width, src_height, dst_width, dst_height, channels, xsrc, xw,
         kx, yofs, yw, ky, block_dim,
@@ -833,7 +843,7 @@ pub(crate) fn launch_separable<I: XsrcIndex>(
             .or_insert(built)
             .clone())
     };
-    let kernel_h = sep_kernel(Some(I::C_TYPE), kx)?;
+    let kernel_h = sep_kernel(Some(I::CTYPE), kx)?;
     let kernel_v = sep_kernel(None, ky)?;
 
     // Intermediate: src_h rows of dst_w pixels, i16. Pass 1 writes every
