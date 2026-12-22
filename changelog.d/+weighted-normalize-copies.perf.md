@@ -1,0 +1,1 @@
+`imgproc.add_weighted` and `imgproc.normalize_mean_std` in the Python bindings read their `uint8` inputs in place and write the output directly, instead of going through `float32` copies of every image. On a 6-core Jetson Orin at 1080p, the median `add_weighted` call goes from 24 to 53 ms down to 2 to 4 ms, and `normalize_mean_std` from 33 to 74 ms down to 13 to 24 ms.
