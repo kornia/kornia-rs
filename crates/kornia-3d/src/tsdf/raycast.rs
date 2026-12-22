@@ -2,7 +2,7 @@
 //! in the layout of the RGB-D ICP's [`RgbdLevel`].
 
 use kornia_image::{Image, ImageSize};
-use kornia_oxide_kernels::tsdf_core::{self as tc, VoxelSampler};
+use kornia_oxide_kernels::tsdf_core as tc;
 
 use super::sensor::{check_image_size, pinhole_constants};
 use super::volume::{RaySampler, VolumeRef};
@@ -464,8 +464,8 @@ pub(crate) fn hit_color(view: &VolumeRef<'_>, rp: &tc::RaycastParams, p: [f32; 3
     let Some(g) = tc::voxel_from_point(p, rp.inv_voxel) else {
         return [0; 3];
     };
-    match (view.sample(g), view.index.voxel_slot(g)) {
-        (Some((_, w)), Some(i)) if w as u32 >= rp.weight_threshold => {
+    match view.index.voxel_slot(g) {
+        Some(i) if view.pools.weight[i] as u32 >= rp.weight_threshold => {
             tc::unpack_rgb(view.pools.rgbw[i])
         }
         _ => [0; 3],
@@ -542,25 +542,18 @@ pub(crate) fn level_out(level: &mut RgbdLevel) -> Result<RayOut<'_>, TsdfError> 
 impl TsdfVolume {
     /// Raycasts a pinhole view of the volume.
     ///
-    /// Before marching, every allocated block marks its camera-z range in
-    /// the 8x8-pixel tiles it projects onto; each ray marches its tile's
-    /// range widened by a voxel, within `[depth_min, depth_max)`, and an
-    /// empty tile misses. All views of one call share the map, so a view's
-    /// hit bits can depend on the others (within a voxel). Along the ray it
-    /// steps: in an
-    /// unallocated block, to the first one-voxel step past it (at least
-    /// one step), so it never jumps a block the ray crosses; one voxel
-    /// over voxels below the weight threshold, else
-    /// `max(tsdf * truncation, voxel_size)`. The first `tsdf >= 0 -> tsdf < 0`
-    /// crossing of consecutive valid samples is the hit, refined linearly.
-    /// The normal is the trilinear gradient of the 8 surrounding voxels
-    /// (zero unless all are valid), in the camera frame, facing the camera.
-    ///
-    /// Inside a rayon pool of more than one thread (`pool.install`) the
-    /// rows run in parallel, with the same bits; elsewhere serially. Each
-    /// pool's workers are checked once, on its first call, so they must
-    /// keep the default FP environment for the pool's lifetime (any
-    /// `TsdfKernel`).
+    /// A ray marches only the camera-z range of the blocks projecting onto its
+    /// 8x8 tile, widened by a voxel, within `[depth_min, depth_max)`; an empty
+    /// tile misses. Views of one call share that range map, so a view's hit can
+    /// move within a voxel with the others. An unallocated block is stepped
+    /// past, to the first one-voxel step beyond it (at least one), without
+    /// jumping a block the ray crosses; the step is one voxel below the weight
+    /// threshold, else `max(tsdf * truncation, voxel_size)`. The hit is the
+    /// first `tsdf >= 0 -> tsdf < 0` crossing of consecutive valid samples,
+    /// refined linearly; the normal is the trilinear gradient of the 8
+    /// neighbours (zero unless all are valid), in the camera frame, facing the
+    /// camera. Rows run in parallel inside a pool, see
+    /// [threads](crate::tsdf#threads-and-floating-point).
     ///
     /// # Arguments
     ///

@@ -35,6 +35,9 @@ jobs:
       - name: Test the stale-eval rule
         run: python3 scripts/test_check_skills.py
 
+      - name: Test the maintainer's PR gate
+        run: python3 scripts/test_pr_gate.py
+
       - name: Test PR validation rules
         run: node scripts/test_pr_validation.cjs
 

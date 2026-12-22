@@ -51,3 +51,12 @@ cross-checks it.
    "Use " and says when to trigger, row added to the AGENTS.md table, and
    `REQUIRED` in `scripts/check_skills.py` if contributors must read it.
 7. **Short.** A skill is a checklist, not a tutorial. Cut before you add.
+   After a context compaction an agent keeps only about the first 5,000 tokens
+   of a skill, so the rules every run needs come first. Steps only some runs
+   need go in `references/<topic>.md`, linked from `SKILL.md` with the
+   condition for reading it. `check_skills.py` checks the line count only, not
+   this size.
+8. **Script what must not vary.** A step agents keep getting wrong in prose (a
+   head check, a count) becomes a script in the skill's `scripts/`, with a test in
+   `scripts/` that CI runs. A rule that `.github/scripts` also implements must
+   give the same answer in both.

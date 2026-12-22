@@ -18,6 +18,39 @@
 //!
 
 use crate::{QuatF32, QuatF64, Vec2F32, Vec2F64, Vec3AF32, Vec3F32, Vec3F64, Vec4F32, Vec4F64};
+// `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
+#[cfg(not(feature = "std"))]
+#[allow(unused_imports)]
+use num_traits::Float;
+use thiserror::Error;
+
+/// Error from checking that a 3x3 matrix is a proper rotation (an element of `SO(3)`).
+#[derive(Debug, Clone, Copy, PartialEq, Error)]
+#[non_exhaustive]
+pub enum RotationError {
+    /// The tolerance is negative, NaN or infinite.
+    #[error("rotation tolerance must be finite and non-negative, got {tol}")]
+    InvalidTolerance {
+        /// The rejected tolerance.
+        tol: f64,
+    },
+    /// `max |RᵀR - I|` exceeds the tolerance, or `RᵀR` has a non-finite entry.
+    #[error("matrix is not orthonormal: max |R^T R - I| = {max_error}")]
+    NotOrthonormal {
+        /// Largest absolute entry of `RᵀR - I`; `f64::INFINITY` when an entry is not finite.
+        max_error: f64,
+    },
+    /// The matrix is orthonormal within the tolerance, but `det R` is non-finite, `det R <= 0`
+    /// (at any tolerance, e.g. a reflection or singular matrix), or `|det R - 1| > tol`.
+    #[error("matrix is not a proper rotation: det R = {det}")]
+    NotProper {
+        /// Determinant of the matrix.
+        det: f64,
+    },
+    /// The matrix passed the tolerance check, but SVD projection onto `SO(3)` did not converge.
+    #[error("failed to project matrix onto SO(3)")]
+    ProjectionFailed,
+}
 
 /// SVD iteration cap for [`Mat3F64::nearest_rotation`]; 3x3 SVDs converge in far fewer.
 const NEAREST_ROTATION_MAX_SVD_ITERATIONS: usize = 1000;
@@ -322,6 +355,93 @@ define_matrix_type!(
 );
 
 impl Mat3F64 {
+    /// Create a matrix from a row-major array.
+    ///
+    /// The order is `[r00, r01, r02, r10, r11, r12, r20, r21, r22]`, the transpose of
+    /// [`Mat3F64::from_cols_array`].
+    ///
+    /// # Arguments
+    ///
+    /// * `m` - The nine elements, row by row.
+    ///
+    /// # Returns
+    ///
+    /// The matrix whose row `i` is `m[3 * i..3 * i + 3]`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use kornia_algebra::{Mat3F64, Vec3F64};
+    ///
+    /// let m = Mat3F64::from_rows_array(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+    /// assert_eq!(m.x_axis(), Vec3F64::new(1.0, 4.0, 7.0));
+    /// assert_eq!(m * Vec3F64::new(1.0, 0.0, 0.0), Vec3F64::new(1.0, 4.0, 7.0));
+    /// ```
+    #[inline]
+    pub fn from_rows_array(m: &[f64; 9]) -> Self {
+        Self(glam::DMat3::from_rows_array(m))
+    }
+
+    /// Check that the matrix is a proper rotation within `tol`; on success return
+    /// `max |RᵀR - I|`.
+    pub(crate) fn validate_rotation(self, tol: f64) -> Result<f64, RotationError> {
+        if !tol.is_finite() || tol < 0.0 {
+            return Err(RotationError::InvalidTolerance { tol });
+        }
+        // A non-finite entry of the matrix, or an overflow in RᵀR, gives a non-finite residual.
+        let max_error = (self.transpose() * self - Self::IDENTITY)
+            .to_cols_array()
+            .iter()
+            .fold(0.0_f64, |acc, v| {
+                if v.is_finite() {
+                    acc.max(v.abs())
+                } else {
+                    f64::INFINITY
+                }
+            });
+        if max_error > tol {
+            return Err(RotationError::NotOrthonormal { max_error });
+        }
+        // `det <= 0` is checked on its own so that a reflection fails even when `tol >= 2`.
+        let det = self.determinant();
+        if !det.is_finite() || det <= 0.0 || (det - 1.0).abs() > tol {
+            return Err(RotationError::NotProper { det });
+        }
+        Ok(max_error)
+    }
+
+    /// Return `true` if the matrix is a proper rotation within `tol`.
+    ///
+    /// Checks `max |RᵀR - I| <= tol` (largest absolute entry), `det R > 0` and
+    /// `|det R - 1| <= tol`. Reflections and singular matrices fail at any tolerance;
+    /// non-finite entries and invalid tolerances fail too.
+    ///
+    /// `tol` is meant to be much smaller than 1, e.g. `1e-9` for a matrix built with `f64`
+    /// arithmetic. A large tolerance accepts matrices far from any rotation:
+    /// `diag(2, 2, 0.25)` has `det = 1` and passes at `tol = 3.0`.
+    ///
+    /// # Arguments
+    ///
+    /// * `tol` - Finite, non-negative bound on both `max |RᵀR - I|` and `|det R - 1|`.
+    ///
+    /// # Returns
+    ///
+    /// `true` when all the checks pass, `false` otherwise.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use kornia_algebra::{Mat3F64, Vec3F64};
+    ///
+    /// assert!(Mat3F64::IDENTITY.is_rotation(1e-12));
+    /// let reflection = Mat3F64::from_diagonal(Vec3F64::new(1.0, 1.0, -1.0));
+    /// assert!(!reflection.is_rotation(1e-6));
+    /// ```
+    #[inline]
+    pub fn is_rotation(&self, tol: f64) -> bool {
+        self.validate_rotation(tol).is_ok()
+    }
+
     /// Create a 3x3 rotation matrix from a quaternion.
     #[inline]
     pub fn from_quat(quat: QuatF64) -> Self {
@@ -1005,7 +1125,7 @@ mod tests {
     /// and turning `R` a little in any direction lowers the trace.
     #[test]
     fn test_mat3f64_nearest_rotation_is_exact() -> Result<(), &'static str> {
-        // `svd3_f64`'s projection leaves Rᵀ·M asymmetric by about 2e-5 on this matrix.
+        // Before #1284, `svd3_f64`'s projection left Rᵀ·M asymmetric by about 2e-5 on this matrix.
         let m = Mat3F64::from_cols_array(&[-0.2, 0.6, -0.6, -0.3, 0.6, -0.3, 0.0, 0.9, -0.8]);
         let r = m.nearest_rotation().ok_or("no rotation")?;
         let p = r.transpose() * m;
@@ -1240,5 +1360,65 @@ mod tests {
         assert_eq!(m.x_axis(), Vec3F32::new(1.0, 0.0, 0.0));
         assert_eq!(m.y_axis(), Vec3F32::new(0.0, 2.0, 0.0));
         assert_eq!(m.z_axis(), Vec3F32::new(0.0, 0.0, 3.0));
+    }
+
+    #[test]
+    fn test_mat3f64_from_rows_array() {
+        let arr = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let m = Mat3F64::from_rows_array(&arr);
+        assert_eq!(m.x_axis(), Vec3F64::new(1.0, 4.0, 7.0));
+        assert_eq!(m.y_axis(), Vec3F64::new(2.0, 5.0, 8.0));
+        assert_eq!(m.z_axis(), Vec3F64::new(3.0, 6.0, 9.0));
+        assert_eq!(m.transpose(), Mat3F64::from_cols_array(&arr));
+
+        // +90 degrees about +Z, written row by row, maps +X to +Y.
+        let rot_z90 = Mat3F64::from_rows_array(&[0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            rot_z90 * Vec3F64::new(1.0, 0.0, 0.0),
+            Vec3F64::new(0.0, 1.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn test_mat3f64_is_rotation() {
+        assert!(Mat3F64::IDENTITY.is_rotation(0.0));
+        assert!(SO3F64::exp(Vec3F64::new(0.3, -0.5, 0.8))
+            .matrix()
+            .is_rotation(1e-12));
+
+        // Reflections are orthonormal with det = -1: rejected even at a large tolerance.
+        let reflection = Mat3F64::from_diagonal(Vec3F64::new(1.0, 1.0, -1.0));
+        assert!(!reflection.is_rotation(1e-3));
+        assert!(!reflection.is_rotation(2.5));
+        assert!(!(Mat3F64::IDENTITY * -1.0).is_rotation(1e-3));
+
+        // Scale and shear pass only when the tolerance covers them.
+        let scaled = Mat3F64::IDENTITY * 1.01; // max |RᵀR - I| = 0.0201, det = 1.030301
+        assert!(!scaled.is_rotation(1e-3));
+        assert!(!scaled.is_rotation(0.025));
+        assert!(scaled.is_rotation(0.05));
+        let sheared = Mat3F64::from_rows_array(&[1.0, 1e-3, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        assert!(!sheared.is_rotation(1e-4));
+        assert!(sheared.is_rotation(2e-3));
+        assert!(!Mat3F64::ZERO.is_rotation(1e-3));
+        assert!(!Mat3F64::ZERO.is_rotation(1.5));
+        assert!(!(Mat3F64::IDENTITY * 1e110).is_rotation(1e250));
+
+        // The documented large-tolerance case: RᵀR - I = diag(3, 3, -0.9375), det = 1.
+        let far = Mat3F64::from_diagonal(Vec3F64::new(2.0, 2.0, 0.25));
+        assert!(far.is_rotation(3.0));
+        assert!(!far.is_rotation(2.9));
+
+        // Non-finite entries, overflow in RᵀR, and invalid tolerances.
+        let mut with_nan = Mat3F64::IDENTITY;
+        with_nan.x_axis.y = f64::NAN;
+        assert!(!with_nan.is_rotation(1e-3));
+        let mut with_inf = Mat3F64::IDENTITY;
+        with_inf.y_axis.z = f64::INFINITY;
+        assert!(!with_inf.is_rotation(1e-3));
+        assert!(!(Mat3F64::IDENTITY * 1e200).is_rotation(1e-3));
+        assert!(!Mat3F64::IDENTITY.is_rotation(-1e-6));
+        assert!(!Mat3F64::IDENTITY.is_rotation(f64::NAN));
+        assert!(!Mat3F64::IDENTITY.is_rotation(f64::INFINITY));
     }
 }

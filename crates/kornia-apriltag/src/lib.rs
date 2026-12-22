@@ -426,6 +426,28 @@ impl AprilTagDecoder {
 }
 
 #[cfg(test)]
+mod fixtures {
+    use kornia_image::color_spaces::Gray8;
+    use kornia_io::{error::IoError, png::read_image_png_mono8};
+    use std::path::{Path, PathBuf};
+
+    pub(super) fn path(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/data")
+            .join(name)
+    }
+
+    pub(super) fn tag_image() -> Result<Gray8, IoError> {
+        read_image_png_mono8(path("apriltag.png"))
+    }
+
+    #[test]
+    fn fixture_paths_are_absolute() {
+        assert!(path("apriltag.png").is_absolute());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use kornia_io::png::read_image_png_mono8;
 
@@ -475,14 +497,16 @@ mod tests {
         decoder: &mut AprilTagDecoder,
         expected_tag: TagFamilyKind,
         expected_quads: [Vec2F32; 4],
-        images_dir: &str,
+        family_dir: &str,
         file_name_starts_with: &str,
         sample: Option<usize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         // The tag images come from the `apriltag-imgs` git submodule. A local checkout
         // without it skips; CI (GitHub Actions sets `CI=true`) checks it out, so there
         // a missing dir fails.
-        if !std::path::Path::new(images_dir).exists() {
+        let images_dir = crate::fixtures::path("apriltag-imgs").join(family_dir);
+        if !images_dir.try_exists()? {
+            let images_dir = images_dir.display();
             assert!(
                 std::env::var("CI").as_deref() != Ok("true"),
                 "tag image dir '{images_dir}' not found; CI must check out the apriltag-imgs submodule"
@@ -493,7 +517,7 @@ mod tests {
 
         // (id, file name, path) of every decodable image, in id order
         let mut tags = Vec::new();
-        for img in std::fs::read_dir(images_dir)? {
+        for img in std::fs::read_dir(&images_dir)? {
             let img = img?;
             let file_name = img.file_name();
             let file_name = file_name
@@ -523,7 +547,8 @@ mod tests {
         assert_eq!(
             tags.len(),
             n_decodable,
-            "'{file_name_starts_with}' images in {images_dir}"
+            "'{file_name_starts_with}' images in {}",
+            images_dir.display()
         );
         if let Some(n) = sample {
             tags = sample_tags(tags, n);
@@ -620,7 +645,7 @@ mod tests {
             &mut decoder,
             TagFamilyKind::Tag16H5,
             expected_quad,
-            "../../tests/data/apriltag-imgs/tag16h5/",
+            "tag16h5",
             "tag16_05_",
             None,
         )?;
@@ -650,7 +675,7 @@ mod tests {
             &mut decoder,
             TagFamilyKind::Tag25H9,
             expected_quad,
-            "../../tests/data/apriltag-imgs/tag25h9/",
+            "tag25h9",
             "tag25_09_",
             None,
         )?;
@@ -674,7 +699,7 @@ mod tests {
             &mut decoder,
             TagFamilyKind::Tag36H11,
             expected_quad,
-            "../../tests/data/apriltag-imgs/tag36h11/",
+            "tag36h11",
             "tag36_11_",
             None,
         )?;
@@ -698,7 +723,7 @@ mod tests {
             &mut decoder,
             TagFamilyKind::TagCircle21H7,
             expected_quad,
-            "../../tests/data/apriltag-imgs/tagCircle21h7/",
+            "tagCircle21h7",
             "tag21_07_",
             None,
         )?;
@@ -722,7 +747,7 @@ mod tests {
             &mut decoder,
             TagFamilyKind::TagCircle49H12,
             expected_quad,
-            "../../tests/data/apriltag-imgs/tagCircle49h12/",
+            "tagCircle49h12",
             "tag49_12_",
             Some(SAMPLED_IDS),
         )?;
@@ -746,7 +771,7 @@ mod tests {
             &mut decoder,
             TagFamilyKind::TagCustom48H12,
             expected_quad,
-            "../../tests/data/apriltag-imgs/tagCustom48h12/",
+            "tagCustom48h12",
             "tag48_12_",
             Some(SAMPLED_IDS),
         )?;
@@ -770,7 +795,7 @@ mod tests {
             &mut decoder,
             TagFamilyKind::TagStandard41H12,
             expected_quad,
-            "../../tests/data/apriltag-imgs/tagStandard41h12/",
+            "tagStandard41h12",
             "tag41_12_",
             Some(SAMPLED_IDS),
         )?;
@@ -794,7 +819,7 @@ mod tests {
             &mut decoder,
             TagFamilyKind::TagStandard52H13,
             expected_quad,
-            "../../tests/data/apriltag-imgs/tagStandard52h13/",
+            "tagStandard52h13",
             "tag52_13_",
             Some(SAMPLED_IDS),
         )?;

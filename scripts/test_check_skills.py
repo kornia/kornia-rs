@@ -267,5 +267,45 @@ class TestEdition(unittest.TestCase):
         self.assertEqual(len(check_skills.edition_errors({}, None)), 1)
 
 
+class TestLayout(unittest.TestCase):
+    def errors(self, description="Use when testing.", body="", refs=(), scripts=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            skill = Path(tmp) / "s"
+            (skill / "references").mkdir(parents=True)
+            (skill / "SKILL.md").write_text(f"---\nname: s\ndescription: {description}\n---\n{body}", encoding="utf-8")
+            for ref in refs:
+                (skill / "references" / ref).write_text("x", encoding="utf-8")
+            (skill / "scripts").mkdir()
+            for script in scripts:
+                (skill / "scripts" / script).write_text("x", encoding="utf-8")
+            return check_skills.layout_errors(skill)
+
+    def test_accepts_a_linked_reference_and_every_repo_skill(self):
+        self.assertEqual(self.errors(body="[a](references/a.md#top)", refs=["a.md"]), [])
+        self.assertEqual(self.errors(body="[a](references/a.json)", refs=["a.json"]), [])
+        self.assertEqual(self.errors(body="[a](scripts/a.py)", scripts=["a.py"]), [])
+        for skill in (p for p in check_skills.SKILLS.iterdir() if p.is_dir()):
+            self.assertEqual(check_skills.layout_errors(skill), [])
+
+    def test_rejects_bad_frontmatter_size_and_links(self):
+        for kwargs, expected in (
+            ({"description": "Use on repos: triage."}, "not plain `key: text` YAML"),
+            ({"description": "Use on these repos:"}, "not plain `key: text` YAML"),
+            ({"description": '"Use an open quote'}, "not plain `key: text` YAML"),
+            ({"description": "Use it.\ntags: [a"}, "not plain `key: text` YAML"),
+            ({"description": "Use it.\na bare line"}, "not plain `key: text` YAML"),
+            ({"description": "Use " + "x" * 1021}, "limit is 1024"),
+            ({"body": "x\n" * 500}, "over 500 lines"),
+            ({"body": "[a](references/a.md)"}, "names missing file references/a.md"),
+            ({"body": ".claude/skills/s/scripts/x.py"}, "names missing file scripts/x.py"),
+            ({"scripts": ["a.py"]}, "does not name scripts/a.py"),
+            ({"refs": ["a.md"]}, "does not name references/a.md"),
+        ):
+            with self.subTest(expected=expected):
+                found = self.errors(**kwargs)
+                self.assertEqual(len(found), 1)
+                self.assertIn(expected, found[0])
+
+
 if __name__ == "__main__":
     unittest.main()

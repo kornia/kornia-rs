@@ -30,7 +30,9 @@ use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use kornia_imgproc::calibration::distortion::PolynomialDistortion;
 pub use p3p::P3P;
 pub use ransac::{
-    solve_pnp_ransac, solve_pnp_ransac_normalized, solve_pnp_ransac_normalized_with_rng,
+    solve_pnp_ransac, solve_pnp_ransac_guided, solve_pnp_ransac_guided_with_rng,
+    solve_pnp_ransac_normalized, solve_pnp_ransac_normalized_guided,
+    solve_pnp_ransac_normalized_guided_with_rng, solve_pnp_ransac_normalized_with_rng,
     solve_pnp_ransac_with_rng, PnPRansacError, PnPRansacResult, RansacParams, Refinement,
 };
 pub use refine::{refine_pose_lm, LMRefineParams};

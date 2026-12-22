@@ -27,6 +27,9 @@
 //! [`pnp::rig::ransac_lifted_ap3p`] has no twin: its explicit `u64` seed
 //! drives its own splitmix64 stream, so it already replays without `rand`.
 
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 /// Bundle adjustment solver.
 pub mod ba;
 

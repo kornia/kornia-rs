@@ -2,7 +2,7 @@
 //! adaptive correspondence threshold of KISS-ICP (Vizzo et al., RA-L 2023).
 
 use crate::parallel::prelude::*;
-use kornia_algebra::{Mat3F64, Mat6F64, SMatF64, SVecF64, Vec3F64, Vec6F64, SE3F64};
+use kornia_algebra::{Mat3F64, SMatF64, SVecF64, Vec3F64, Vec6F64, SE3F64};
 
 use crate::voxel::{NeighbourIds, VoxelPointMap};
 
@@ -73,19 +73,6 @@ fn accumulate(acc: &mut [f64; ACC], p: &[f64; 3], q: &[f64; 3], w: f64) {
         acc[21 + a] += w * (j[0][a] * r[0] + j[1][a] * r[1] + j[2][a] * r[2]);
     }
     acc[27] += 1.0;
-}
-
-fn unpack(acc: &[f64; ACC]) -> (Mat6F64, Vec6F64) {
-    let mut h = Mat6F64::zeros();
-    let mut n = 0;
-    for a in 0..6 {
-        for b in a..6 {
-            h[(a, b)] = acc[n];
-            h[(b, a)] = acc[n];
-            n += 1;
-        }
-    }
-    (h, Vec6F64::from_fn(|a, _| acc[21 + a]))
 }
 
 /// Aligns `scan` (scan frame) to `map` starting from `initial` (map-from-scan).
@@ -245,7 +232,7 @@ fn gauss_newton(
     };
     for it in 0..params.max_iterations {
         let acc = sums(&pose.r.matrix(), pose.t);
-        let (mut h, g) = unpack(&acc);
+        let (mut h, g) = super::unpack_normal_equations(&acc);
         if params.planar {
             for a in 0..6 {
                 for b in 0..6 {
@@ -475,7 +462,7 @@ impl AdaptiveThreshold {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kornia_algebra::SO3F64;
+    use kornia_algebra::{Mat6F64, SO3F64};
 
     /// Gauss-Newton steps the known-pose cases may take (they take 10-15).
     const ITER_BOUND: usize = 30;
@@ -720,7 +707,7 @@ mod tests {
         for (p, q, w) in &pairs {
             accumulate(&mut acc, p, q, *w);
         }
-        let (h, g) = unpack(&acc);
+        let (h, g) = crate::registration::unpack_normal_equations(&acc);
         let eps = 1e-6;
         let (mut h_fd, mut g_fd) = (Mat6F64::zeros(), Vec6F64::zeros());
         for (p, q, w) in &pairs {
