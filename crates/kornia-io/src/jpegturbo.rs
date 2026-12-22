@@ -82,8 +82,12 @@ impl JpegTurboError {
 }
 
 /// A JPEG decoder using the turbojpeg library.
+///
+/// Holds no state: every call uses its own libjpeg-turbo handle, so threads can share one decoder
+/// and decode at the same time, and an invalid file cannot affect the next one.
+///
 /// **Note on migration:** The `Default` trait implementation was removed. Please use [`JpegTurboDecoder::new()`] instead.
-pub struct JpegTurboDecoder(Mutex<turbojpeg::Decompressor>);
+pub struct JpegTurboDecoder(());
 
 /// A JPEG encoder using the turbojpeg library.
 /// **Note on migration:** The `Default` trait implementation was removed. Please use [`JpegTurboEncoder::new()`] instead.
@@ -191,8 +195,7 @@ impl JpegTurboDecoder {
     ///
     /// A new `ImageDecoder` instance.
     pub fn new() -> Result<Self, JpegTurboError> {
-        let decompressor = turbojpeg::Decompressor::new()?;
-        Ok(JpegTurboDecoder(Mutex::new(decompressor)))
+        Ok(Self(()))
     }
 
     /// Reads the header of a JPEG image.
@@ -211,36 +214,17 @@ impl JpegTurboDecoder {
     /// [`JpegTurboError::ImageTooLarge`] if it declares more pixels than
     /// [`crate::limits::MAX_IMAGE_PIXELS`].
     pub fn read_header(&self, jpeg_data: &[u8]) -> Result<ImageSize, JpegTurboError> {
-        // read the JPEG header with image size
-        let header = self
-            .0
-            .lock()
-            .map_err(|_| JpegTurboError::MutexPoisoned)?
-            .read_header(jpeg_data)?;
-
-        // Reject headers declaring more pixels than the decode limit before any allocation.
-        check_image_dimensions(header.width, header.height).map_err(JpegTurboError::from_limits)?;
-
-        Ok(ImageSize {
-            width: header.width,
-            height: header.height,
-        })
+        Ok(open_jpeg(jpeg_data)?.1)
     }
 
     /// Decodes the given JPEG data as RGB8 image.
     pub fn decode_rgb8(&self, jpeg_data: &[u8]) -> Result<Image<u8, 3>, JpegTurboError> {
-        let mut dst =
-            alloc_image(self.read_header(jpeg_data)?).map_err(JpegTurboError::from_limits)?;
-        self.decode_rgb8_into(jpeg_data, &mut dst)?;
-        Ok(dst)
+        decode(jpeg_data, turbojpeg::PixelFormat::RGB)
     }
 
     /// Decodes the given JPEG data as Gray/Mono8 image.
     pub fn decode_gray8(&self, jpeg_data: &[u8]) -> Result<Image<u8, 1>, JpegTurboError> {
-        let mut dst =
-            alloc_image(self.read_header(jpeg_data)?).map_err(JpegTurboError::from_limits)?;
-        self.decode_gray8_into(jpeg_data, &mut dst)?;
-        Ok(dst)
+        decode(jpeg_data, turbojpeg::PixelFormat::GRAY)
     }
 
     /// Decodes JPEG bytes as RGB8 into a pre-allocated buffer.
@@ -249,13 +233,7 @@ impl JpegTurboDecoder {
         jpeg_data: &[u8],
         dst: &mut Image<u8, 3>,
     ) -> Result<(), JpegTurboError> {
-        let size = dst.size();
-        self.decode_into(
-            jpeg_data,
-            dst.as_slice_mut(),
-            size,
-            turbojpeg::PixelFormat::RGB,
-        )
+        decode_into(jpeg_data, dst, turbojpeg::PixelFormat::RGB)
     }
 
     /// Decodes JPEG bytes as Gray/Mono8 into a pre-allocated buffer.
@@ -264,49 +242,69 @@ impl JpegTurboDecoder {
         jpeg_data: &[u8],
         dst: &mut Image<u8, 1>,
     ) -> Result<(), JpegTurboError> {
-        let size = dst.size();
-        self.decode_into(
-            jpeg_data,
-            dst.as_slice_mut(),
-            size,
-            turbojpeg::PixelFormat::GRAY,
-        )
+        decode_into(jpeg_data, dst, turbojpeg::PixelFormat::GRAY)
     }
+}
 
-    fn decode_into(
-        &self,
-        jpeg_data: &[u8],
-        pixels: &mut [u8],
-        image_size: ImageSize,
-        format: turbojpeg::PixelFormat,
-    ) -> Result<(), JpegTurboError> {
-        let header_size = self.read_header(jpeg_data)?;
-        if header_size != image_size {
-            return Err(JpegTurboError::ImageCreationError(
-                ImageError::InvalidImageSize(
-                    header_size.width,
-                    header_size.height,
-                    image_size.width,
-                    image_size.height,
-                ),
-            ));
-        }
+/// Reads the header with a new handle and returns both, for one decode of the same `jpeg_data`.
+///
+/// The handle must be new. After a header cut short, libjpeg-turbo reports the size of the
+/// previous image as a success, for that file or for the next one.
+fn open_jpeg(jpeg_data: &[u8]) -> Result<(turbojpeg::Decompressor, ImageSize), JpegTurboError> {
+    let mut handle = turbojpeg::Decompressor::new()?;
+    let header = handle.read_header(jpeg_data)?;
 
-        let pitch = format.size() * image_size.width;
-        let buf = turbojpeg::Image {
-            pixels,
-            width: image_size.width,
-            pitch,
-            height: image_size.height,
-            format,
-        };
+    // Reject headers declaring more pixels than the decode limit before any allocation.
+    check_image_dimensions(header.width, header.height).map_err(JpegTurboError::from_limits)?;
 
-        self.0
-            .lock()
-            .map_err(|_| JpegTurboError::MutexPoisoned)?
-            .decompress(jpeg_data, buf)?;
-        Ok(())
+    let size = ImageSize {
+        width: header.width,
+        height: header.height,
+    };
+    Ok((handle, size))
+}
+
+/// Decodes into a new image. `format` must have `C` channels.
+fn decode<const C: usize>(
+    jpeg_data: &[u8],
+    format: turbojpeg::PixelFormat,
+) -> Result<Image<u8, C>, JpegTurboError> {
+    let (mut handle, size) = open_jpeg(jpeg_data)?;
+    let mut dst = alloc_image(size).map_err(JpegTurboError::from_limits)?;
+    decompress(&mut handle, jpeg_data, &mut dst, format)?;
+    Ok(dst)
+}
+
+/// Decodes into `dst`, which must have the size of the JPEG. `format` must have `C` channels.
+fn decode_into<const C: usize>(
+    jpeg_data: &[u8],
+    dst: &mut Image<u8, C>,
+    format: turbojpeg::PixelFormat,
+) -> Result<(), JpegTurboError> {
+    let (mut handle, size) = open_jpeg(jpeg_data)?;
+    if size != dst.size() {
+        return Err(JpegTurboError::ImageCreationError(
+            ImageError::InvalidImageSize(size.width, size.height, dst.width(), dst.height()),
+        ));
     }
+    decompress(&mut handle, jpeg_data, dst, format)
+}
+
+fn decompress<const C: usize>(
+    handle: &mut turbojpeg::Decompressor,
+    jpeg_data: &[u8],
+    dst: &mut Image<u8, C>,
+    format: turbojpeg::PixelFormat,
+) -> Result<(), JpegTurboError> {
+    let size = dst.size();
+    let buf = turbojpeg::Image {
+        pixels: dst.as_slice_mut(),
+        width: size.width,
+        pitch: format.size() * size.width,
+        height: size.height,
+        format,
+    };
+    Ok(handle.decompress(jpeg_data, buf)?)
 }
 
 /// Reads a JPEG image in `RGB8` format from the given file path.
@@ -438,6 +436,132 @@ mod tests {
         assert_eq!(image.num_channels(), 1);
         assert_eq!(image.as_slice().len(), 258 * 195);
         Ok(())
+    }
+
+    /// A small and a big valid JPEG, and the big one cut just before and just after its frame
+    /// header, the segment with the image size.
+    struct Samples {
+        small: Vec<u8>,
+        big: Vec<u8>,
+        cuts: [Vec<u8>; 2],
+    }
+
+    const SMALL: ImageSize = ImageSize {
+        width: 48,
+        height: 64,
+    };
+    const BIG: ImageSize = ImageSize {
+        width: 320,
+        height: 240,
+    };
+
+    fn samples() -> Result<Samples, Box<dyn std::error::Error>> {
+        let encode = |size: ImageSize| {
+            let pixels = (0..size.width * size.height * 3)
+                .map(|i| (i * 7 % 251) as u8)
+                .collect();
+            JpegTurboEncoder::new()?.encode_rgb8(&Image::new(size, pixels)?)
+        };
+        let big = encode(BIG)?;
+        let sof = big
+            .windows(2)
+            .position(|marker| marker == [0xFF, 0xC0])
+            .ok_or("no frame header")?;
+        let len = usize::from(u16::from_be_bytes([big[sof + 2], big[sof + 3]]));
+        let cuts = [big[..sof].to_vec(), big[..sof + 2 + len].to_vec()];
+        Ok(Samples {
+            small: encode(SMALL)?,
+            big,
+            cuts,
+        })
+    }
+
+    #[test]
+    fn truncated_jpeg_does_not_report_the_previous_size() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let s = samples()?;
+        for (i, cut) in s.cuts.iter().enumerate() {
+            let decoder = JpegTurboDecoder::new()?;
+            assert_eq!(decoder.read_header(&s.small)?, SMALL);
+            let size = decoder.read_header(cut);
+            assert!(size.is_err(), "cut {i}: {size:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn valid_jpeg_decodes_after_a_truncated_one() -> Result<(), Box<dyn std::error::Error>> {
+        let s = samples()?;
+        let expected = JpegTurboDecoder::new()?.decode_rgb8(&s.big)?;
+        for cut in &s.cuts {
+            let decoder = JpegTurboDecoder::new()?;
+            decoder.decode_rgb8(&s.small)?;
+            assert!(decoder.decode_rgb8(cut).is_err());
+            assert_eq!(decoder.read_header(&s.big)?, BIG);
+            assert!(decoder.decode_rgb8(cut).is_err());
+            assert_eq!(decoder.decode_rgb8(&s.big)?.as_slice(), expected.as_slice());
+
+            // The small image must not land in a corner of the big buffer.
+            assert!(decoder.decode_rgb8(cut).is_err());
+            let mut dst = Image::from_size_val(BIG, 0)?;
+            assert!(decoder.decode_rgb8_into(&s.small, &mut dst).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn threads_share_one_decoder() -> Result<(), Box<dyn std::error::Error>> {
+        const THREADS: usize = 8;
+        let s = samples()?;
+        let valid = [(&s.small, SMALL), (&s.big, BIG)]
+            .into_iter()
+            .map(|(jpeg, size)| {
+                let decoder = JpegTurboDecoder::new()?;
+                Ok((
+                    jpeg,
+                    size,
+                    decoder.decode_rgb8(jpeg)?,
+                    decoder.decode_gray8(jpeg)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, JpegTurboError>>()?;
+
+        let decoder = JpegTurboDecoder::new()?;
+        let start = std::sync::Barrier::new(THREADS);
+        let work = &|thread: usize| -> Result<(), JpegTurboError> {
+            start.wait();
+            for i in 0..500 {
+                // Every thread mixes valid and truncated files, in a different order.
+                let step = i * 5 + thread;
+                let (jpeg, size, rgb, gray) = &valid[step % 2];
+                let cut = &s.cuts[step / 2 % 2];
+                match step % 3 {
+                    0 => {
+                        assert!(decoder.read_header(cut).is_err());
+                        assert_eq!(decoder.read_header(jpeg)?, *size);
+                    }
+                    1 => {
+                        assert!(decoder.decode_gray8(cut).is_err());
+                        assert_eq!(decoder.decode_gray8(jpeg)?.as_slice(), gray.as_slice());
+                    }
+                    _ => {
+                        assert!(decoder.decode_rgb8(cut).is_err());
+                        assert_eq!(decoder.decode_rgb8(jpeg)?.as_slice(), rgb.as_slice());
+                        let mut dst = Image::from_size_val(*size, 0)?;
+                        decoder.decode_rgb8_into(jpeg, &mut dst)?;
+                        assert_eq!(dst.as_slice(), rgb.as_slice());
+                    }
+                }
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS).map(|t| scope.spawn(move || work(t))).collect();
+            for thread in threads {
+                thread.join().map_err(|_| "a thread panicked")??;
+            }
+            Ok(())
+        })
     }
 
     #[test]
