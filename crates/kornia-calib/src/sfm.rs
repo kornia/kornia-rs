@@ -3845,12 +3845,10 @@ mod tests {
     }
 
     /// `n_views` cameras on an arc around a small subject, `step_deg` apart, with uniform pixel noise
-    /// of up to `noise_px` per axis. The subject is a sphere an eighth of the orbit radius, so the
-    /// parallax between two views stays within 15% of the angle between them.
+    /// of up to `noise_px` per axis. Parallax stays within 15% of the angle between two views.
     ///
-    /// Each point is seen in `track_len` consecutive views, and every view sees about 150 points.
-    /// With `track_len == n_views` every view sees every point, so all pairs share the same number of
-    /// tracks and wide pairs are offered as seeds. Shorter tracks make neighbours share the most.
+    /// Each point is seen in `track_len` consecutive views. With `track_len == n_views` all pairs share
+    /// the same number of tracks, so wide pairs can be seeds. Shorter tracks favour neighbours.
     fn orbit_arc(
         n_views: usize,
         track_len: usize,
@@ -3863,8 +3861,7 @@ mod tests {
         let gt: Vec<Pose3d> = (0..n_views)
             .map(|i| orbit_pose(RADIUS, (i as f64 * step_deg).to_radians()))
             .collect();
-        // One past the last view of each window of `track_len` views. Windows overhang both ends of
-        // the arc, so the end views see as many points as the others.
+        // One past the last view of each window. End windows overhang the arc to even out the views.
         let (window_ends, per_window) = if track_len < n_views {
             (2..n_views + track_len - 1, POINTS_PER_VIEW / track_len)
         } else {
@@ -3888,9 +3885,8 @@ mod tests {
         (cams, gt, tracks)
     }
 
-    /// `orbital()` rescues frames closer together than the default threshold; the defaults find no
-    /// free point. The length of the arc does not help them once tracks are shorter than it: the
-    /// second case spans 5.85 degrees, but its best-connected pairs are all neighbours.
+    /// The defaults find no free point when neighbours are closer than the threshold. A longer arc does
+    /// not help: the second case spans 5.85 degrees, but its best-connected pairs are neighbours.
     #[test]
     fn orbital_preset_solves_dense_frames_the_defaults_cannot() {
         for (n_views, track_len) in [(8, 8), (40, 10)] {
@@ -3908,10 +3904,7 @@ mod tests {
                 .expect("the preset lets the seed pair triangulate");
             assert!(recon.views.iter().all(|v| v.is_some()), "{n_views} views");
             let rot_err = median_relative_rotation_error_deg(&recon.views, &gt);
-            assert!(
-                rot_err < 0.015,
-                "{n_views} views: 10% of a step, got {rot_err:.4} deg"
-            );
+            assert!(rot_err < 0.015, "{n_views} views: {rot_err:.4} deg"); // 10% of a step
         }
     }
 
@@ -3958,14 +3951,8 @@ mod tests {
         depth_m: f64,
         size_m: f64,
     ) -> (TagObservation, f64) {
-        let x0 = 0.2 * depth_m;
-        let corners = [
-            (x0, size_m),
-            (x0 + size_m, size_m),
-            (x0 + size_m, 0.0),
-            (x0, 0.0),
-        ]
-        .map(|(x, y)| Vec3F64::new(x, y, depth_m));
+        let corners = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
+            .map(|(x, y)| Vec3F64::new(0.2 * depth_m + x * size_m, y * size_m, depth_m));
         let tag = TagObservation {
             tag_id: 5,
             per_camera: [0, 1]
@@ -4004,21 +3991,14 @@ mod tests {
         let recon = solve(ReconstructionConfig::default()).expect("0.4 degrees clears 0.2");
         assert!(recon.views.iter().all(|v| v.is_some()));
         let err = solve(ReconstructionConfig::default().rig()).expect_err("0.4 does not clear 0.5");
-        assert!(
-            matches!(&err, CalibError::BundleAdjust(cause) if cause == "NoFreeVariables"),
-            "{err:?}"
-        );
+        assert!(matches!(err, CalibError::BundleAdjust(cause) if cause == "NoFreeVariables"));
 
         let (mut cams, mut gt, mut tracks) = converging_rig(500.0, 1.0);
         cams.push(pinhole(500.0));
         gt.push(Pose3d::new(rot(0.2, 0.05), Vec3F64::new(-0.3, 0.1, 0.0)));
         for i in 0..60 {
-            let (col, row) = ((i % 10) as f64, (i / 10) as f64);
-            let p = Vec3F64::new(
-                5.0 + 3.0 * col,
-                -10.0 + 4.0 * row,
-                90.0 + 5.0 * (i % 7) as f64,
-            );
+            let [col, row, depth] = [i % 10, i / 10, i % 7].map(f64::from);
+            let p = Vec3F64::new(5.0 + 3.0 * col, 4.0 * row - 10.0, 90.0 + 5.0 * depth);
             let angle = parallax_deg(p, &gt[0], &gt[1]);
             assert!((0.21..0.49).contains(&angle), "{angle:.3} deg");
             tracks.push(FeatureTrack {

@@ -15,7 +15,7 @@
 //!   the MAP (poses, points, the track each point came from, surviving observations) as a
 //!   [`Reconstruction`]. A tag is optional and acts only as a scale bar; without one the result is
 //!   honestly [`ScaleSource::UpToScale`]. [`ReconstructionConfig`] has presets for video
-//!   ([`ReconstructionConfig::sequential`]), a camera circling a subject
+//!   ([`ReconstructionConfig::sequential`]), dense, low-noise video around a subject
 //!   ([`ReconstructionConfig::orbital`]) and fixed wide-baseline cameras
 //!   ([`ReconstructionConfig::rig`]).
 //! - [`calibrate_multishot`] — multi-shot self-calibration: **refines each camera's focal**

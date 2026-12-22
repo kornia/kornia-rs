@@ -274,7 +274,7 @@ impl ReconstructionConfig {
         self
     }
 
-    /// Adjust the defaults for an **orbital capture**: a camera circling a subject.
+    /// Adjust the defaults for **dense, low-noise video around a subject**.
     ///
     /// ```
     /// # use kornia_calib::ReconstructionConfig;
@@ -286,22 +286,20 @@ impl ReconstructionConfig {
     ///
     /// # When to use it
     ///
-    /// For low-noise video whose neighbouring frames see the subject less than the default 0.2 degrees
-    /// apart, when you cannot skip frames. The map is seeded from one of the view pairs that share the
-    /// most tracks. Unless most tracks span the whole capture, those are neighbouring frames, however
-    /// long the arc is. Under the defaults [`Self::min_parallax_deg`] can then reject every point of
-    /// the seed, and the solve fails with `NoFreeVariables` or stops after a few views.
+    /// When neighbouring frames see the subject less than the default 0.2 degrees apart and you cannot
+    /// skip frames. The map is seeded from one of the view pairs that share the most tracks. Unless
+    /// most tracks span the whole capture, those are neighbouring frames, however long the arc is. The
+    /// default [`Self::min_parallax_deg`] can then reject every point of the seed, and the solve fails
+    /// with `NoFreeVariables` or stops after a few views.
     ///
     /// # What can go wrong
     ///
-    /// * The map can be complete and still wrong, even with a low reprojection error, because such
-    ///   frames barely constrain depth. In synthetic orbits with 0.1 px of noise or more, nearly every
-    ///   map that only this preset completed had the wrong camera path. Skip frames if you can: with
-    ///   2 degrees between frames the defaults solved such orbits correctly.
-    /// * The threshold also applies to the scale tag, so a tag seen at 0.05 to 0.2 degrees can now set
-    ///   the metric scale. With 0.1 px of noise that scale came out at 0.2 to 0.7 of the true one, and
-    ///   [`Reconstruction::scale`] still says [`ScaleSource::Tag`]. The angle that counts is the one
-    ///   between the two registered views farthest apart that see the tag.
+    /// * Such frames barely constrain depth. With noisy points the map can be complete and still have
+    ///   a wrong camera path, even with a low reprojection error. Skip frames if you can.
+    /// * The threshold also applies to the scale tag. A tag seen with too little parallax for the
+    ///   defaults can now set a wrong scale, and [`Reconstruction::scale`] still says
+    ///   [`ScaleSource::Tag`]. What counts is the angle between the two registered views farthest
+    ///   apart that see the tag.
     pub fn orbital(self) -> Self {
         self.sequential()
     }
@@ -677,10 +675,8 @@ mod tests {
 
     #[test]
     fn default_is_new_without_a_tag_size() {
-        let (got, want) = (
-            ReconstructionConfig::default(),
-            ReconstructionConfig::new(0.0),
-        );
+        let got = ReconstructionConfig::default();
+        let want = ReconstructionConfig::new(0.0);
         assert_eq!(got.tag_size_m, 0.0);
         assert_eq!(got.min_parallax_deg, want.min_parallax_deg);
         assert_eq!(got.max_iterations, want.max_iterations);
