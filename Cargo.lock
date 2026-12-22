@@ -19202,7 +19202,6 @@ version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c2d3f54668c7380de2ef2613fc7a593ddb7bc6bcaef08e97d3c1e652b1c9e87"
 dependencies = [
- "hf-hub",
  "tk-convert",
  "tk-encode",
  "tk-serialize",
