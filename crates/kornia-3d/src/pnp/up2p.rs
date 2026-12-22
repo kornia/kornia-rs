@@ -46,8 +46,9 @@ const HORIZONTAL_SIN2_TOL: f64 = 1e-12;
 /// The vertical direction that [`solve_up2p_multi`] takes as known.
 ///
 /// Both vectors describe the same physical direction: both up or both down.
-/// Only their directions are used, so an accelerometer reading at rest can be
-/// passed in m/s².
+/// Only their directions are used, so an accelerometer reading can be passed in
+/// m/s². At rest it points up, so pair it with the world's up vector: with
+/// opposite signs the solver returns no pose or a wrong one, without an error.
 #[derive(Debug, Clone, Copy)]
 pub struct UP2PParams {
     /// The vertical in the world frame, e.g. `(0, 0, 1)` for a z-up map.
@@ -75,7 +76,9 @@ pub struct UP2PParams {
 /// empty when no such pose exists (noisy or mismatched correspondences, or a
 /// wrong vertical) and when the two rays do not fix one: they are equal, or both
 /// lie within about `1e-6` rad of the horizontal plane through the camera. Pairs
-/// slightly off that plane give a pose, but an inaccurate one.
+/// slightly off that plane give a pose, but an inaccurate one. So do points
+/// almost above each other, whose yaw is poorly fixed; far from the world origin
+/// `f32` rounding alone can turn stacked points into such a pair.
 ///
 /// # Errors
 ///
