@@ -25,7 +25,9 @@ mod impl_f32 {
     // the geometric mean of its two diagonal entries. A test against the whole
     // diagonal would leave a small block next to a large value unresolved.
     const JACOBI_TOLERANCE: f32 = 1e-5;
-    const MAX_SWEEPS: usize = 4;
+    // With 4, about 1 % of random matrices stop before they converge, with
+    // singular values off by up to ~1e-4 of σ1.
+    const MAX_SWEEPS: usize = 5;
 
     #[derive(Debug, Clone)]
     /// A simple symmetric 3x3 Matrix class (contains no storage for (0, 1) (0, 2) and (1, 2)
@@ -499,14 +501,15 @@ mod impl_f32 {
     ///
     /// An [`SVD3Set`] with orthonormal `U`, a rotation `V` (determinant +1) and
     /// `S` holding the singular values on its diagonal, non-negative and in
-    /// descending order. `S` is the R factor of a QR step, so its off-diagonal
-    /// entries are not exactly zero: on random input they are ~1e-5 of the
-    /// largest singular value on average and up to ~1e-2 in the worst case.
+    /// descending order up to rounding. The singular values are accurate to ~1e-6
+    /// of the largest one, σ1, on random input. `S` is the R factor of a QR step,
+    /// so its off-diagonal entries are not exactly zero: on random input they are
+    /// ~1e-6 of σ1 on average and ~1e-5 at most, and up to ~1e-3 on
+    /// ill-conditioned input.
     ///
     /// The accuracy does not depend on the scale of `a`, as long as its largest
     /// entry is a normal `f32`. It does depend on the conditioning: V comes from
-    /// AᵀA, so in general singular values below ~1e-3 of the largest one keep few
-    /// correct digits. A singular value above `f32::MAX` is returned as infinity.
+    /// AᵀA, so in general singular values below ~1e-3 of σ1 keep few correct digits. A singular value above `f32::MAX` is returned as infinity.
     ///
     /// # Errors
     ///
@@ -973,8 +976,8 @@ mod tests {
     const TEST_EPSILON_F32: f32 = 1e-5;
     const TEST_EPSILON_F32_STRICT: f32 = 1e-6;
     const TEST_EPSILON_F64: f64 = 1e-10;
-    const TEST_S_OFF_DIAGONAL_F32: f32 = 1e-2;
-    const TEST_SINGULAR_VALUE_F32: f32 = 1e-4;
+    const TEST_S_OFF_DIAGONAL_F32: f32 = 5e-5;
+    const TEST_SINGULAR_VALUE_F32: f32 = 2e-6;
 
     fn verify_svd_properties_f32(a: &Mat3F32, svd: &SVD3SetF32, epsilon: f32) {
         let u = *svd.u();
@@ -1176,6 +1179,13 @@ mod tests {
             let values: [f32; 9] = std::array::from_fn(|_| next());
             assert_s_matches_reference_f32(&Mat3F32::from_cols_array(&values));
         }
+    }
+
+    #[test]
+    fn test_svd3_f32_s_is_diagonal_after_five_sweeps() {
+        // Not converged after 4 sweeps: σ2 is then 1.56666 instead of 1.56716.
+        let a = Mat3F32::from_cols_array(&[2.0, -2.0, -2.0, 2.0, -1.0, 0.0, 2.0, -1.0, 0.0]);
+        assert_s_matches_reference_f32(&a);
     }
 
     #[test]
