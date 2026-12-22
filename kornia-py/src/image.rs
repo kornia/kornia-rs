@@ -271,8 +271,9 @@ unsafe fn wrap_validated<T: numpy::Element + Clone, const C: usize>(
 ///
 /// # Safety
 ///
-/// The caller MUST keep the numpy array alive (and un-resized) for the whole
-/// lifetime of the returned `Image`, which aliases its buffer without copying.
+/// The caller MUST keep the numpy array alive and un-resized, and nothing may
+/// write to it, for the whole lifetime of the returned `Image`, which aliases
+/// its buffer without copying.
 pub(crate) unsafe fn numpy_as_image_t<T: numpy::Element + Clone, const C: usize>(
     py: Python<'_>,
     image: &Py<PyArray3<T>>,
@@ -288,7 +289,7 @@ pub(crate) unsafe fn numpy_as_image_t<T: numpy::Element + Clone, const C: usize>
 ///
 /// # Safety
 ///
-/// The caller MUST ensure the Py<PyArray3<u8>> stays alive for the lifetime of the Image.
+/// Same contract as [`numpy_as_image_t`].
 pub(crate) unsafe fn numpy_as_image<const C: usize>(
     py: Python<'_>,
     image: &Py<PyArray3<u8>>,
@@ -307,7 +308,8 @@ pub(crate) unsafe fn numpy_as_image<const C: usize>(
 ///
 /// # Safety
 ///
-/// Same contract as [`numpy_as_image`]: keep `out` alive while the Image lives.
+/// The caller MUST keep `out` alive and un-resized while the Image lives, and
+/// nothing may read or write it except through that Image.
 pub(crate) unsafe fn numpy_as_out_image<const C: usize>(
     py: Python<'_>,
     op: &str,
@@ -3860,7 +3862,7 @@ impl PyImageApi {
     /// Image so the buffer outlives the memoryview; shape/strides are heap
     /// boxed and freed in `__releasebuffer__`.
     unsafe fn __getbuffer__(
-        slf: pyo3::PyRefMut<'_, Self>,
+        slf: PyRef<'_, Self>,
         view: *mut pyo3::ffi::Py_buffer,
         flags: std::os::raw::c_int,
     ) -> PyResult<()> {

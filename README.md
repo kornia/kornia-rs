@@ -112,7 +112,7 @@ pip install kornia-rs
 
 A subset of the full rust API is exposed. See the [kornia documentation](https://kornia.readthedocs.io/en/stable/) for more detail about the API for python functions and objects exposed by the `kornia-rs` Python module.
 
-You can call `kornia-rs` from several threads at once, also under the free-threaded Python build. Most functions read NumPy arrays in place and release the GIL while they work, so until a call returns, no other thread may write to or resize its input arrays, or use its `out=` array.
+You can call `kornia-rs` functions from several threads at once, also under the free-threaded Python build. Objects that change while they work, such as the TSDF volumes and the augmentations, need one object per thread. Most functions read NumPy arrays and the pixels of an `Image` in place and release the GIL while they work. Until a call returns, no other thread may write to its inputs (for an `Image`, also not through `img.data`, `memoryview(img)` or DLPack), resize its input arrays, or use its `out=` array.
 
 Prebuilt wheels are published on PyPI for Linux, macOS, and Windows. Installing from the source distribution (`sdist`) requires a current stable Rust toolchain, a C compiler, `nasm`, and `cmake`, and builds CPU-only by default (GPU/CUDA support is enabled in the published Linux wheels).
 

@@ -14,15 +14,31 @@ pytestmark += [pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX pipes
 
 # One thread reads a pipe that another fills: a reader that keeps the GIL hangs the process.
 PIPE_SCRIPT = """
-import os, sys, threading
+import os, sys
+from concurrent.futures import ThreadPoolExecutor
 import kornia_rs as K
 payload, pipe, reader, *args = sys.argv[1:]
 os.mkfifo(pipe)
-thread = threading.Thread(target=lambda: getattr(K.io, reader)(pipe, *args))
-thread.start()
-with open(payload, "rb") as src, open(pipe, "wb") as dst:
-    dst.write(src.read())
-thread.join()
+with ThreadPoolExecutor(1) as pool:
+    result = pool.submit(getattr(K.io, reader), pipe, *args)
+    with open(payload, "rb") as src, open(pipe, "wb") as dst:
+        dst.write(src.read())
+    result.result()
+"""
+# `open` returns once `save` writes, and the pipe is too small for the file: `save` still runs.
+SAVE_SCRIPT = """
+import os, sys
+from concurrent.futures import ThreadPoolExecutor
+import numpy as np
+from kornia_rs.image import Image
+img, pipe = Image(np.ones((1000, 1000, 3), np.uint8)), sys.argv[1]
+os.mkfifo(pipe)
+with ThreadPoolExecutor(1) as pool:
+    result = pool.submit(img.save, pipe)
+    with open(pipe, "rb") as src:
+        assert memoryview(img).shape == (1000, 1000, 3)
+        assert len(src.read()) > 3_000_000
+    result.result()
 """
 READERS = ["read_image png", "read_image tiff", "read_image jpeg", "read_image webp"]
 READERS += ["read_image_png_u8 png rgb", "read_image_tiff_u8 tiff rgb", "read_image_rvl rvl"]
@@ -38,6 +54,11 @@ def test_file_read_releases_the_gil(tmp_path, case):
     else:
         Image(np.zeros((5, 7, 3), np.uint8)).save(payload)
     cmd = [sys.executable, "-c", PIPE_SCRIPT, payload, pipe, reader, *args]
+    subprocess.run(cmd, check=True, timeout=30)
+
+
+def test_memoryview_during_save(tmp_path):
+    cmd = [sys.executable, "-c", SAVE_SCRIPT, str(tmp_path / "pipe.tiff")]
     subprocess.run(cmd, check=True, timeout=30)
 
 
@@ -76,7 +97,7 @@ def test_native_work_releases_the_gil(tmp_path):
     png = bytes(img.encode("png", compress_level=1))
     depth = rng.integers(0, 65536, (3000, 4000, 1), np.uint16)
     rvl = bytes(K.io.encode_image_rvl(depth))
-    pts = rng.random((2_000, 3))
+    pts = rng.random((10_000, 3))
     criteria = K.k3d.ICPConvergenceCriteria(max_iterations=5, tolerance=0.0)
     small, out = array[:500].copy(), str(tmp_path / "out")
     calls = {

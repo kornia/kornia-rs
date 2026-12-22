@@ -119,7 +119,7 @@ pip install kornia-rs
 
 仅暴露了 Rust API 的子集。详见 [kornia 文档](https://kornia.readthedocs.io/en/stable/)，了解 `kornia-rs` Python 模块中暴露的函数和对象。
 
-您可以从多个线程同时调用 `kornia-rs`，在 free-threaded Python 构建下也可以。大多数函数直接读取 NumPy 数组，并在运行期间释放 GIL，因此在调用返回之前，其他线程不得写入输入数组或调整其大小，也不得使用 `out=` 数组。
+您可以从多个线程同时调用 `kornia-rs` 的函数，在 free-threaded Python 构建下也可以。运行时会改变自身状态的对象（例如 TSDF 体和数据增强对象）需要每个线程各用一个。大多数函数直接读取 NumPy 数组和 `Image` 的像素，并在运行期间释放 GIL。在调用返回之前，其他线程不得写入其输入（对于 `Image`，也不得通过 `img.data`、`memoryview(img)` 或 DLPack 写入），不得调整输入数组的大小，也不得使用 `out=` 数组。
 
 ## 示例：图像处理
 

@@ -230,7 +230,7 @@ pub enum Backing {
         readonly: bool,
     },
 }
-// SAFETY: Owned is Send+Sync; Borrowed holds Send keep-alives and a raw ptr with exclusive logical ownership.
+// SAFETY: Owned is Send+Sync; Borrowed holds Send keep-alives for the buffer behind its raw ptr.
 // Sync relies on the invariant above, which callers uphold.
 unsafe impl Send for Backing {}
 unsafe impl Sync for Backing {}
