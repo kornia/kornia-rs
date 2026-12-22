@@ -237,8 +237,9 @@ impl FindContoursExecutor {
     /// The view borrows from `self.buffers`; calling `find_contours*` again
     /// invalidates it (Rust's borrow checker enforces this).
     ///
-    /// Use [`Self::find_contours`] for zero-based contour links and the
-    /// two-level hierarchy of `CComp`.
+    /// Contours and links are those of [`Self::find_contours`], but the links
+    /// are border numbers (see [`ContoursView::hierarchy`]), not zero-based
+    /// contour indices.
     pub fn find_contours_view(
         &mut self,
         src: &Image<u8, 1>,
@@ -250,7 +251,11 @@ impl FindContoursExecutor {
         let hierarchy = match mode {
             RetrievalMode::External | RetrievalMode::List => &[][..],
             RetrievalMode::CComp | RetrievalMode::Tree => {
-                Self::link_hierarchy(&mut self.buffers.hierarchy);
+                Self::link_hierarchy(
+                    &mut self.buffers.hierarchy,
+                    &self.buffers.border_types,
+                    mode,
+                );
                 self.buffers.hierarchy.as_slice()
             }
         };
@@ -452,6 +457,9 @@ impl FindContoursExecutor {
                         &self.buffers.hierarchy,
                         &self.buffers.border_types,
                     );
+                    // A hole starts inside a traced component, so the last
+                    // border crossed is never the frame.
+                    debug_assert!(is_outer || parent > FRAME_NBD, "hole without a parent");
                     let ts = TracerStart {
                         idx,
                         row: r as i32,
@@ -713,8 +721,22 @@ impl FindContoursExecutor {
         arena_start..arena.len()
     }
 
-    /// Build first-child and sibling links in discovery order from the assigned parents.
-    fn link_hierarchy(hierarchy: &mut [HierarchyEntry]) {
+    /// Build first-child and sibling links in discovery order from the parents
+    /// the scan assigned, after flattening them to two levels for `CComp`.
+    fn link_hierarchy(
+        hierarchy: &mut [HierarchyEntry],
+        border_types: &[BorderType],
+        mode: RetrievalMode,
+    ) {
+        if mode == RetrievalMode::CComp {
+            // Every outer border is top-level in CComp. Each hole keeps its
+            // direct outer parent.
+            for (entry, border_type) in hierarchy.iter_mut().zip(border_types).skip(1) {
+                if *border_type == BorderType::Outer {
+                    entry[3] = FRAME_NBD;
+                }
+            }
+        }
         // Prepend children in reverse scan order to keep siblings in discovery
         // order without walking the sibling chain for every border.
         for index in (1..hierarchy.len()).rev() {
@@ -774,16 +796,7 @@ impl FindContoursExecutor {
                 }
             }
             RetrievalMode::CComp | RetrievalMode::Tree => {
-                if mode == RetrievalMode::CComp {
-                    // Every outer border is top-level in CComp. Each hole
-                    // keeps its direct outer parent.
-                    for (entry, border_type) in hierarchy.iter_mut().zip(border_types).skip(1) {
-                        if *border_type == BorderType::Outer {
-                            entry[3] = FRAME_NBD;
-                        }
-                    }
-                }
-                Self::link_hierarchy(hierarchy);
+                Self::link_hierarchy(hierarchy, border_types, mode);
                 let hierarchy = hierarchy[1..]
                     .iter()
                     .map(|entry| entry.map(|nbd| if nbd > FRAME_NBD { nbd - 2 } else { -1 }))
@@ -1108,6 +1121,149 @@ mod tests {
             let view = executor.find_contours_view(&img, mode, ContourApproximationMode::None)?;
             assert_eq!(view.len(), 2, "{mode:?}");
             assert!(view.hierarchy.is_empty(), "{mode:?}");
+        }
+        Ok(())
+    }
+
+    /// The view has the contours of the owned result in every mode and, once
+    /// its border numbers are mapped to contour indices, the same links.
+    fn assert_view_matches_owned(img: &Image<u8, 1>) -> Result<(), ContoursError> {
+        let mut executor = FindContoursExecutor::new();
+        for mode in [
+            RetrievalMode::External,
+            RetrievalMode::List,
+            RetrievalMode::CComp,
+            RetrievalMode::Tree,
+        ] {
+            for method in [
+                ContourApproximationMode::None,
+                ContourApproximationMode::Simple,
+            ] {
+                let owned = find_contours(img, mode, method)?;
+                let view = executor.find_contours_view(img, mode, method)?;
+                assert!(view.iter_contours().eq(&owned.contours), "{mode:?}");
+                if matches!(mode, RetrievalMode::External | RetrievalMode::List) {
+                    assert!(view.hierarchy.is_empty(), "{mode:?}");
+                    continue;
+                }
+                let links: Vec<HierarchyEntry> = view.hierarchy[1..]
+                    .iter()
+                    .map(|entry| entry.map(|nbd| if nbd > 1 { nbd - 2 } else { -1 }))
+                    .collect();
+                assert_eq!(links, owned.hierarchy, "{mode:?}");
+            }
+        }
+        Ok(())
+    }
+
+    fn hierarchy(
+        img: &Image<u8, 1>,
+        mode: RetrievalMode,
+    ) -> Result<Vec<HierarchyEntry>, ContoursError> {
+        Ok(find_contours(img, mode, ContourApproximationMode::None)?.hierarchy)
+    }
+
+    #[test]
+    fn test_sibling_holes_are_linked() -> Result<(), Box<dyn std::error::Error>> {
+        let mut data = vec![1; 9 * 3];
+        for x in [2, 4, 6] {
+            data[9 + x] = 0;
+        }
+        let img = make_img(9, 3, data)?;
+        for mode in [RetrievalMode::Tree, RetrievalMode::CComp] {
+            assert_eq!(
+                hierarchy(&img, mode)?,
+                [
+                    [-1, -1, 1, -1],
+                    [2, -1, -1, 0],
+                    [3, 1, -1, 0],
+                    [-1, 2, -1, 0]
+                ],
+                "{mode:?}"
+            );
+        }
+        assert_view_matches_owned(&img)?;
+        Ok(())
+    }
+
+    /// Outer, hole, outer, hole, island. In CComp the inner hole stays under
+    /// the inner outer border.
+    #[test]
+    fn test_five_nested_borders() -> Result<(), Box<dyn std::error::Error>> {
+        let n = 9;
+        let data = (0..n * n)
+            .map(|i| {
+                let (x, y) = (i % n, i / n);
+                let ring = x.min(y).min(n - 1 - x).min(n - 1 - y);
+                u8::from(ring % 2 == 0)
+            })
+            .collect();
+        let img = make_img(n, n, data)?;
+        assert_eq!(
+            hierarchy(&img, RetrievalMode::Tree)?,
+            [
+                [-1, -1, 1, -1],
+                [-1, -1, 2, 0],
+                [-1, -1, 3, 1],
+                [-1, -1, 4, 2],
+                [-1, -1, -1, 3]
+            ]
+        );
+        assert_eq!(
+            hierarchy(&img, RetrievalMode::CComp)?,
+            [
+                [2, -1, 1, -1],
+                [-1, -1, -1, 0],
+                [4, 0, 3, -1],
+                [-1, -1, -1, 2],
+                [-1, 2, -1, -1]
+            ]
+        );
+        assert_view_matches_owned(&img)?;
+        Ok(())
+    }
+
+    /// Two rings with 1-pixel walls on the same rows: each hole belongs to its
+    /// own ring.
+    #[test]
+    fn test_thin_rings_side_by_side() -> Result<(), Box<dyn std::error::Error>> {
+        #[rustfmt::skip]
+        let img = make_img(7, 3, vec![
+            1, 1, 1, 0, 1, 1, 1,
+            1, 0, 1, 0, 1, 0, 1,
+            1, 1, 1, 0, 1, 1, 1,
+        ])?;
+        for mode in [RetrievalMode::Tree, RetrievalMode::CComp] {
+            assert_eq!(
+                hierarchy(&img, mode)?,
+                [
+                    [1, -1, 2, -1],
+                    [-1, 0, 3, -1],
+                    [-1, -1, -1, 0],
+                    [-1, -1, -1, 1]
+                ],
+                "{mode:?}"
+            );
+        }
+        assert_view_matches_owned(&img)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_view_matches_owned_on_noise() -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = 7u64;
+        for i in 0..200 {
+            // Foreground share from 3/8 to 6/8.
+            let level = 3 + i % 4;
+            let data = (0..41 * 29)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    u8::from((state >> 33) % 8 < level)
+                })
+                .collect();
+            assert_view_matches_owned(&make_img(41, 29, data)?)?;
         }
         Ok(())
     }
