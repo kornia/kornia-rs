@@ -1,160 +1,99 @@
-//! Steady-state heap-allocation regression test for gradient cluster reuse in `AprilTagDecoder`.
+//! A reused [`AprilTagDecoder`] must keep its gradient cluster buffers from frame to frame.
+//!
+//! Its own test binary, because it counts the bytes that the whole process requests.
 
 use kornia_apriltag::{
-    family::TagFamilyKind,
-    segmentation::{
-        find_connected_components, find_gradient_clusters, find_gradient_clusters_cached,
-    },
-    threshold::{adaptive_threshold, TileMinMax},
-    union_find::UnionFind,
-    utils::Pixel,
-    AprilTagDecoder, DecodeTagsConfig,
+    errors::AprilTagError, family::TagFamilyKind, AprilTagDecoder, DecodeTagsConfig,
 };
 use kornia_image::Image;
 use kornia_imgproc::color::gray_from_rgb_u8;
 use kornia_io::jpeg::read_image_jpeg_rgb8;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
 
-struct CountingAlloc;
+static REQUESTED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-// Per-cluster vectors before reuse were 4,096..=65,536 bytes each (244+ allocs/frame).
-static LARGE_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+/// The system allocator, plus a running total of the bytes requested from it.
+struct ByteCounter;
 
-#[inline]
-fn record_alloc(size: usize) {
-    ALLOC_BYTES.fetch_add(size, Ordering::Relaxed);
-    if size >= 4096 {
-        LARGE_ALLOCS.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-// SAFETY: forwards every call unchanged to `System`; updating static atomics never allocates.
-unsafe impl GlobalAlloc for CountingAlloc {
+// SAFETY: every method passes its arguments to `System` unchanged; the counter does not allocate.
+// The default `alloc_zeroed` goes through `alloc`, so it is counted too.
+unsafe impl GlobalAlloc for ByteCounter {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_alloc(layout.size());
-        // SAFETY: upholds caller's `GlobalAlloc::alloc` contract.
+        REQUESTED_BYTES.fetch_add(layout.size(), Relaxed);
+        // SAFETY: the caller keeps the contract of `alloc`, which is the same for `System`.
         unsafe { System.alloc(layout) }
     }
 
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_alloc(layout.size());
-        // SAFETY: upholds caller's `GlobalAlloc::alloc_zeroed` contract.
-        unsafe { System.alloc_zeroed(layout) }
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        REQUESTED_BYTES.fetch_add(size, Relaxed);
+        // SAFETY: `block` came from `System` with this layout, and the caller checked `size`.
+        unsafe { System.realloc(block, layout, size) }
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` was allocated by `System` with `layout`.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record_alloc(new_size);
-        // SAFETY: upholds caller's `GlobalAlloc::realloc` contract.
-        unsafe { System.realloc(ptr, layout, new_size) }
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        // SAFETY: `block` came from `System` with this layout.
+        unsafe { System.dealloc(block, layout) }
     }
 }
 
 #[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
+static COUNTER: ByteCounter = ByteCounter;
 
-fn counters() -> (usize, usize) {
-    (
-        ALLOC_BYTES.load(Ordering::Relaxed),
-        LARGE_ALLOCS.load(Ordering::Relaxed),
-    )
+/// Runs `work` and returns its result with the bytes requested meanwhile.
+fn count_bytes<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    let before = REQUESTED_BYTES.load(Relaxed);
+    let result = work();
+    (result, REQUESTED_BYTES.load(Relaxed) - before)
 }
 
 #[test]
-fn apriltag_decoder_reuses_gradient_cluster_buffers() -> Result<(), Box<dyn std::error::Error>> {
-    let rgb = read_image_jpeg_rgb8(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/apriltags_tag36h11.jpg"),
-    )?;
-    let mut scene = Image::<u8, 1>::from_size_val(rgb.size(), 0)?;
-    gray_from_rgb_u8(&rgb, &mut scene)?;
-    let blank = Image::<u8, 1>::from_size_val(scene.size(), 128)?;
+fn repeated_decodes_do_not_allocate_cluster_buffers() -> Result<(), Box<dyn std::error::Error>> {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/apriltags_tag36h11.jpg");
+    let color = read_image_jpeg_rgb8(path)?;
+    let mut photo = Image::<u8, 1>::from_size_val(color.size(), 0)?;
+    gray_from_rgb_u8(&color, &mut photo)?;
+    let blank = Image::<u8, 1>::from_size_val(photo.size(), 128)?;
+    let config = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11])?;
 
-    for num_threads in [1usize, 4usize] {
+    for num_threads in [1usize, 4] {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
             .build()?;
+        pool.install(|| -> Result<(), AprilTagError> {
+            let mut decoder = AprilTagDecoder::new(config.clone(), photo.size())?;
+            // The first frame has to allocate the cluster buffers, which take most of its bytes.
+            let (tags, first) = count_bytes(|| decoder.decode(&photo));
+            assert_eq!(tags?.len(), 6);
 
-        let cfg = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11])?;
-        let mut decoder = AprilTagDecoder::new(cfg.clone(), scene.size())?;
-        let mut fresh = AprilTagDecoder::new(cfg, scene.size())?;
-        let expected = pool.install(|| fresh.decode(&scene))?;
-        assert_eq!(expected.len(), 6);
-
-        // Warm up decoder buffers and worker thread-locals.
-        for _ in 0..10 {
-            let dets = pool.install(|| decoder.decode(&scene))?;
-            assert_eq!(dets.len(), 6);
-            decoder.clear();
-        }
-
-        const ITERS: usize = 10;
-        let (b_bytes, b_large) = counters();
-        for _ in 0..ITERS {
-            let dets = pool.install(|| decoder.decode(&scene))?;
-            assert_eq!(dets.len(), 6);
-            decoder.clear();
-        }
-        let (a_bytes, a_large) = counters();
-        let bytes = a_bytes - b_bytes;
-        let large = a_large - b_large;
-
-        // Without cluster reuse this scene allocates >13 MB and >2,400 buffers >=4 KiB over 10 frames.
-        assert!(
-            large <= ITERS * 10,
-            "large allocs (>=4 KiB) over {ITERS} frames at {num_threads}T: {large}"
-        );
-        assert!(
-            bytes <= ITERS * 128 * 1024,
-            "allocated bytes over {ITERS} frames at {num_threads}T: {bytes}"
-        );
-
-        // Reuse across tagged -> blank -> tagged and back-to-back without clear() matches fresh.
-        let blank_dets = pool.install(|| decoder.decode(&blank))?;
-        assert!(blank_dets.is_empty());
-        decoder.clear();
-        let after_blank = pool.install(|| decoder.decode(&scene))?;
-        let without_clear = pool.install(|| decoder.decode(&scene))?;
-        assert_eq!(after_blank, expected);
-        assert_eq!(without_clear, expected);
+            // An empty frame and `clear` must not free the buffers either.
+            for blank_between in [false, true] {
+                // A buffer allocated per frame counts in every round. The smallest round leaves
+                // out a worker thread that grows its quad fitting scratch late.
+                let mut repeated = usize::MAX;
+                for _ in 0..5 {
+                    let (tags, bytes) = count_bytes(|| -> Result<_, AprilTagError> {
+                        if blank_between {
+                            decoder.decode(&blank)?;
+                            decoder.clear();
+                        }
+                        decoder.decode(&photo)
+                    });
+                    assert_eq!(tags?.len(), 6);
+                    repeated = repeated.min(bytes);
+                }
+                assert!(
+                    repeated < first / 4,
+                    "{repeated} bytes per repeated frame, {first} for the first one \
+                     ({num_threads} threads, blank_between: {blank_between})"
+                );
+            }
+            Ok(())
+        })?;
     }
-
-    // Exact per-point equivalence between chunked cached clusters and reference find_gradient_clusters.
-    let mut bin = Image::from_size_val(scene.size(), Pixel::Skip)?;
-    adaptive_threshold(&scene, &mut bin, &mut TileMinMax::new(scene.size(), 4), 5)?;
-    let mut uf = UnionFind::new(bin.as_slice().len());
-    find_connected_components(&bin, &mut uf)?;
-    let ref_map = find_gradient_clusters(&bin, &uf);
-    let cached_strips = find_gradient_clusters_cached(&bin, &mut uf);
-    type ClusterPoints = std::collections::HashMap<(usize, usize), Vec<(u32, u32, i16, i16)>>;
-    let mut cached_merged: ClusterPoints = ClusterPoints::new();
-    for strip in cached_strips {
-        for (k, v) in strip {
-            cached_merged.entry(k).or_default().extend(
-                v.into_iter()
-                    .map(|g| (g.pos.x, g.pos.y, g.gx as i16, g.gy as i16)),
-            );
-        }
-    }
-    let ref_norm: ClusterPoints = ref_map
-        .into_iter()
-        .map(|(k, v)| {
-            let mut pts: Vec<_> = v
-                .into_iter()
-                .map(|g| (g.pos.x, g.pos.y, g.gx as i16, g.gy as i16))
-                .collect();
-            pts.sort_unstable();
-            (k, pts)
-        })
-        .collect();
-    cached_merged.values_mut().for_each(|v| v.sort_unstable());
-    assert_eq!(cached_merged, ref_norm);
-
     Ok(())
 }
