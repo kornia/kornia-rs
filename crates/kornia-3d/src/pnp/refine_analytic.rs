@@ -1,6 +1,6 @@
 //! Pose-only Levenberg-Marquardt that does not allocate.
 //!
-//! Same objective, closed-form Jacobian, damping and tolerances as
+//! Same objective, closed-form Jacobian, damping, gradient test and step-size test as
 //! [`refine_pose_lm`](crate::pnp::refine_pose_lm) on kornia-algebra's LM (Huber or L2
 //! reprojection cost), but each residual is accumulated straight into a 6x6 normal matrix in
 //! `f64`. The generic solver allocates per factor in every iteration and solves in `f32`; a
@@ -8,8 +8,11 @@
 //!
 //! Departures from [`refine_pose_lm`](crate::pnp::refine_pose_lm): no distortion model (pixels must
 //! be undistorted), no work-frame recentring, only the Identity and Huber
-//! kernels, no allocation on a successful solve, and an optional `monotone`
-//! rule for the last step.
+//! kernels, no allocation on a successful solve, and the cost test. Here any cost
+//! change within `cost_tolerance`, also an increase, ends the solve as converged,
+//! and `monotone` only selects whether an uphill last step is kept. The generic
+//! solver always undoes an uphill step, and stops there only if the linearized
+//! problem predicts no decrease worth having.
 
 // Fixed-size matrix loops read as the math they implement.
 #![allow(clippy::needless_range_loop)]
@@ -224,8 +227,8 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 /// * `translation` - Initial world-to-camera translation.
 /// * `params` - LM refinement parameters; see [`refine_pose_lm_analytic_supports`].
 /// * `monotone` - When the cost change falls below `cost_tolerance`, adopt the
-///   last step only if it does not raise the cost. `false` is the generic
-///   solver's rule, which adopts it either way.
+///   last step only if it does not raise the cost, as the generic solver does.
+///   `false` adopts it either way.
 ///
 /// # Returns
 ///
@@ -371,9 +374,8 @@ pub fn refine_pose_lm_analytic(
             (cost - new_cost).abs()
         };
         if relative_change < params.cost_tolerance as f64 {
-            // The generic solver keeps this last step even uphill; `monotone`
-            // keeps it only downhill, so a converged pose never costs more
-            // than its start.
+            // `monotone` keeps this last step only downhill, as the generic
+            // solver does, so a converged pose never costs more than its start.
             if new_cost.is_finite() && (!monotone || new_cost <= cost) {
                 pose = candidate;
             }
