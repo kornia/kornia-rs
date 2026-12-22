@@ -36,9 +36,10 @@
 //!
 //! # Limits
 //!
-//! A flat target seen from far away has a second pose, tilted the other way, that fits almost as
-//! well. With enough noise it fits better, and no solver can tell. The solver returns the pose
-//! with the lower cost, without a warning.
+//! The tilt of a flat target seen from far away can be wrong by many degrees. Mostly the noisy
+//! pixels just fix it poorly. There is also a second pose, tilted the other way, that fits almost
+//! as well, and with enough noise better. The solver returns the pose with the lowest cost, without
+//! a warning.
 //!
 //! The cost weights each match by its depth, so it is not the reprojection error. Pass the pose to
 //! [`refine_pose_lm`](crate::pnp::refine_pose_lm) to minimize that.
@@ -98,7 +99,8 @@ impl PnPSolver for SQPnP {
 ///
 /// The world-to-camera pose, with every point in front of the camera. `reproj_rmse` is in pixels
 /// of the input image; a value far above the expected noise means that the matches do not fit any
-/// pose. `converged` is `Some(false)` when the search for this pose reached its step limit.
+/// pose. A low value does not prove the tilt of a distant flat target, see [Limits](self#limits).
+/// `converged` is `Some(false)` when the search for this pose reached its step limit.
 ///
 /// # Errors
 ///
@@ -201,7 +203,8 @@ pub fn solve_sqpnp(
         k,
         distortion,
     )?;
-    if !rmse.is_finite() {
+    // An infinite depth alone leaves the error finite: every point projects to the principal point.
+    if !(rmse.is_finite() && vec3_is_finite(translation)) {
         return Err(invalid("the pose or its error does not fit in f32"));
     }
     Ok(PnPResult {
@@ -583,7 +586,9 @@ mod tests {
                     let moved = Mat3F64::from(pose.rotation) * origin
                         + Vec3F64::from(pose.translation)
                         - center;
-                    assert!(moved.length() < 2e-3 * scale, "{moved:?}, scale {scale}");
+                    // Rounding `t` to `f32` moves the points by up to half a step of its length.
+                    let limit = 5e-6 * scale + 0.5 * f64::from(f32::EPSILON) * t.length();
+                    assert!(moved.length() < limit, "{moved:?}, limit {limit}");
                     assert!(pose.reproj_rmse.is_some_and(|e| e < 0.05));
                 }
             }
@@ -639,7 +644,7 @@ mod tests {
     fn rejects_input_without_a_pose() {
         let world: Vec<_> = SOLID.iter().map(|&p| Vec3AF32::from(p)).collect();
         let r = SO3F64::exp(Vec3F64::new(0.2, 0.1, 0.0)).matrix();
-        let t = Vec3F64::new(0.0, 0.0, 5.0);
+        let t = Vec3F64::new(0.0, 0.0, 6.0);
         let image = project(&r, t, &world.iter().map(|&p| p.into()).collect::<Vec<_>>());
         let solve = |world: &[Vec3AF32], image: &[Vec2F32]| {
             solve_sqpnp(world, image, &camera(), None).map(|pose| pose.rvec)
@@ -682,6 +687,9 @@ mod tests {
         let mut huge = world.clone();
         huge[0] = Vec3AF32::new(3e38, 3e38, 3e38);
         is_invalid(&huge, &image, "");
+        // The same pixels at 1e38 times the size: the points fit in `f32`, their depth does not.
+        let huge: Vec<_> = world.iter().map(|&p| p * 1e38).collect();
+        is_invalid(&huge, &image, "does not fit in f32");
         let mut huge = image.clone();
         huge[2].y = 1e30;
         assert!(!solve_sqpnp(&world, &huge, &camera(), None)
