@@ -9,6 +9,7 @@ use std::io::Write;
 
 use crate::{
     context::InferenceContext,
+    encode::encode_ids,
     hub::HubClient,
     smolvlm::{
         model::SmolModel,
@@ -21,7 +22,7 @@ use candle_transformers::generation::{LogitsProcessor, Sampling};
 use kornia_image::Image;
 use log::debug;
 use preprocessor::get_prompt_split_image;
-use tokenizers::Tokenizer;
+use tokenizers::{DecodeOptions, Tokenizer};
 
 pub struct SmolVlm {
     model: SmolModel,
@@ -51,8 +52,8 @@ impl SmolVlm {
         let (device, dtype) = get_device_and_dtype();
 
         let (model, tokenizer) = Self::load_model(dtype, &device)?;
-        let image_token = tokenizer.encode("<image>", false)?;
-        let image_token_tensor = Tensor::from_slice(image_token.get_ids(), &[1], &device)?;
+        let image_token = encode_ids(&tokenizer, "<image>", false)?;
+        let image_token_tensor = Tensor::from_slice(&image_token[..], &[1], &device)?;
 
         Ok(Self {
             model,
@@ -183,9 +184,7 @@ impl SmolVlm {
             offset += img_token.len() - image_tag_len;
         }
 
-        let full_token = self.tokenizer.encode(converted_prompt, false)?;
-
-        let mut delta_token = full_token.get_ids().to_vec();
+        let mut delta_token = encode_ids(&self.tokenizer, &converted_prompt, false)?;
 
         if debug {
             debug!("Initial tokens: {delta_token:?}");
@@ -240,7 +239,9 @@ impl SmolVlm {
             delta_token.clear();
             delta_token.push(out_token);
 
-            let token_output = self.tokenizer.decode(&[out_token], false)?;
+            let token_output = self
+                .tokenizer
+                .decode(&[out_token], &DecodeOptions::keep_specials())?;
 
             if token_output != "<end_of_utterance>" {
                 self.response += &token_output;
@@ -332,8 +333,12 @@ impl SmolVlm {
 
     /// Loads the SmolVLM model weights and tokenizer from the Hugging Face Hub.
     fn load_model(dtype: DType, device: &Device) -> Result<(SmolModel, Tokenizer), SmolVlmError> {
-        let tokenizer = Tokenizer::from_pretrained("HuggingFaceTB/SmolVLM-Instruct", None)?;
         let client = HubClient::new()?;
+        let tokenizer = tokenizers::from_file(client.download_file(
+            "HuggingFaceTB/SmolVLM-Instruct",
+            "tokenizer.json",
+            None,
+        )?)?;
         let weights =
             client.download_file("HuggingFaceTB/SmolVLM-Instruct", "model.safetensors", None)?;
         let mut weights = candle_core::safetensors::load(weights, device)?;

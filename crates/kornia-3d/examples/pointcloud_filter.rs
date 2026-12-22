@@ -69,6 +69,13 @@ fn build_synthetic_cloud() -> PointCloud {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    run(|_, _, _| Ok(()))
+}
+
+// The standalone example and Rerun viewer share the same computations and checks.
+pub(crate) fn run(
+    show: impl FnOnce(&VoxelView<'_>, &PointCloud, &[u32]) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let cloud = build_synthetic_cloud();
     let dense_voxels = GRID_DIM * GRID_DIM * GRID_DIM;
     let expected_raw = dense_voxels * POINTS_PER_VOXEL + 3;
@@ -105,5 +112,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("centroid downsampled:  {}", downsampled.len());
     println!("after sparse filter:   {}", filtered.len());
 
-    Ok(())
+    show(&view, &downsampled, filtered_view.indices())
 }
