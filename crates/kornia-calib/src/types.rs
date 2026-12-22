@@ -284,17 +284,24 @@ impl ReconstructionConfig {
     ///
     /// Sets the same thresholds as [`Self::sequential`]; every other field keeps its value.
     ///
-    /// # When it matters
+    /// # When to use it
     ///
-    /// Only when the whole capture spans very little parallax. If no view pair is wide enough to be
-    /// preferred as the seed, an adjacent pair can win, and [`Self::min_parallax_deg`] then rejects
-    /// every point it triangulates. Eight noise-free views 0.15 degrees apart fail that way under the
-    /// defaults, with `NoFreeVariables`. The defaults do as well as this preset with 40 such views,
-    /// with steps of 0.5 degrees and more, or with up to 0.5 px of pixel noise on the eight, where
-    /// both register every view but neither resolves the 0.15 degree steps.
+    /// For low-noise video whose neighbouring frames see the subject less than the default 0.2 degrees
+    /// apart, when you cannot skip frames. The map is seeded from one of the view pairs that share the
+    /// most tracks. Unless most tracks span the whole capture, those are neighbouring frames, however
+    /// long the arc is. Under the defaults [`Self::min_parallax_deg`] can then reject every point of
+    /// the seed, and the solve fails with `NoFreeVariables` or stops after a few views.
     ///
-    /// The low threshold also keeps points whose depth is poorly constrained. Filter
-    /// [`Reconstruction::points`] by triangulation angle if you need a clean cloud.
+    /// # What can go wrong
+    ///
+    /// * The map can be complete and still wrong, even with a low reprojection error, because such
+    ///   frames barely constrain depth. In synthetic orbits with 0.1 px of noise or more, nearly every
+    ///   map that only this preset completed had the wrong camera path. Skip frames if you can: with
+    ///   2 degrees between frames the defaults solved such orbits correctly.
+    /// * The threshold also applies to the scale tag, so a tag seen at 0.05 to 0.2 degrees can now set
+    ///   the metric scale. With 0.1 px of noise that scale came out at 0.2 to 0.7 of the true one, and
+    ///   [`Reconstruction::scale`] still says [`ScaleSource::Tag`]. The angle that counts is the one
+    ///   between the two registered views farthest apart that see the tag.
     pub fn orbital(self) -> Self {
         self.sequential()
     }
@@ -310,17 +317,22 @@ impl ReconstructionConfig {
     /// Raises [`Self::min_parallax_deg`] from 0.2 to 0.5, because wide baselines can afford to drop
     /// the points whose depth they barely constrain. [`Self::max_iterations`] is the default 40, set
     /// here so that `rig()` also overrides a preset applied before it. Every other field keeps its
-    /// value, [`Self::sparse_reduced_system`] included.
+    /// value. That includes [`Self::sparse_reduced_system`], a speed setting you may turn off for a
+    /// rig.
+    ///
+    /// # When not to use it
+    ///
+    /// * Neighbouring cameras see the subject less than 0.5 degrees apart, as in narrow stereo or with
+    ///   a far subject. The seed can lose all its points, and the solve fails with `NoFreeVariables`.
+    /// * A camera shares only distant points with the others. Without those points it stays
+    ///   unregistered.
     ///
     /// # What it costs
     ///
-    /// The threshold applies to every map point and to the scale tag:
-    ///
     /// * Distant background seen only by two neighbouring cameras is dropped from the map.
-    /// * So are the corners of the tag, which are triangulated from the two registered cameras
-    ///   farthest apart among those that see it. A tag those two see at 0.2 to 0.5 degrees sets the
-    ///   scale under the defaults, but leaves the map [`ScaleSource::UpToScale`] here. Check
-    ///   [`Reconstruction::scale`], or lower the threshold after calling `rig()`.
+    /// * A scale tag seen at 0.2 to 0.5 degrees by the two registered cameras farthest apart that see
+    ///   it sets the scale under the defaults, but leaves the map [`ScaleSource::UpToScale`] here.
+    ///   Check [`Reconstruction::scale`], or lower the threshold after calling `rig()`.
     pub fn rig(mut self) -> Self {
         self.min_parallax_deg = 0.5;
         self.max_iterations = 40;

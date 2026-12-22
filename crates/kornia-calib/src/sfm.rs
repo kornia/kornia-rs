@@ -3847,65 +3847,85 @@ mod tests {
     /// `n_views` cameras on an arc around a small subject, `step_deg` apart, with uniform pixel noise
     /// of up to `noise_px` per axis. The subject is a sphere an eighth of the orbit radius, so the
     /// parallax between two views stays within 15% of the angle between them.
+    ///
+    /// Each point is seen in `track_len` consecutive views, and every view sees about 150 points.
+    /// With `track_len == n_views` every view sees every point, so all pairs share the same number of
+    /// tracks and wide pairs are offered as seeds. Shorter tracks make neighbours share the most.
     fn orbit_arc(
         n_views: usize,
+        track_len: usize,
         step_deg: f64,
         noise_px: f64,
     ) -> (Vec<PinholeCamera>, Vec<Pose3d>, Vec<FeatureTrack>) {
         const RADIUS: f64 = 4.0;
+        const POINTS_PER_VIEW: usize = 150;
         let cams = vec![pinhole(500.0); n_views];
         let gt: Vec<Pose3d> = (0..n_views)
             .map(|i| orbit_pose(RADIUS, (i as f64 * step_deg).to_radians()))
             .collect();
+        // One past the last view of each window of `track_len` views. Windows overhang both ends of
+        // the arc, so the end views see as many points as the others.
+        let (window_ends, per_window) = if track_len < n_views {
+            (2..n_views + track_len - 1, POINTS_PER_VIEW / track_len)
+        } else {
+            (n_views..n_views + 1, POINTS_PER_VIEW)
+        };
         let mut rng = Lcg(0x0B17_0B17);
-        let tracks = (0..150)
-            .map(|_| {
+        let mut tracks = Vec::new();
+        for end in window_ends {
+            for _ in 0..per_window {
                 let dir = Vec3F64::new(rng.signed(), rng.signed(), rng.signed()).normalize();
                 let p = dir * (RADIUS / 8.0 * rng.unit());
-                let obs = (0..n_views)
+                let obs = (end.saturating_sub(track_len)..end.min(n_views))
                     .map(|c| {
                         let jitter = Vec2F64::new(rng.signed(), rng.signed()) * noise_px;
                         (c, project(p, &gt[c], &cams[c]) + jitter)
                     })
                     .collect();
-                FeatureTrack { obs }
-            })
-            .collect();
+                tracks.push(FeatureTrack { obs });
+            }
+        }
         (cams, gt, tracks)
     }
 
-    /// `orbital()` rescues a capture that spans almost no parallax; the defaults find no free point.
+    /// `orbital()` rescues frames closer together than the default threshold; the defaults find no
+    /// free point. The length of the arc does not help them once tracks are shorter than it: the
+    /// second case spans 5.85 degrees, but its best-connected pairs are all neighbours.
     #[test]
-    fn orbital_preset_solves_a_narrow_arc_the_defaults_cannot() {
-        let (cams, gt, tracks) = orbit_arc(8, 0.15, 0.0);
+    fn orbital_preset_solves_dense_frames_the_defaults_cannot() {
+        for (n_views, track_len) in [(8, 8), (40, 10)] {
+            let (cams, gt, tracks) = orbit_arc(n_views, track_len, 0.15, 0.0);
 
-        let config = ReconstructionConfig::default();
-        let err = reconstruct(&cams, &[], &tracks, &config, None)
-            .expect_err("no triangulation from the seed pair clears the default threshold");
-        assert!(
-            matches!(&err, CalibError::BundleAdjust(cause) if cause == "NoFreeVariables"),
-            "{err:?}"
-        );
+            let config = ReconstructionConfig::default();
+            let err = reconstruct(&cams, &[], &tracks, &config, None)
+                .expect_err("no triangulation from the seed pair clears the default threshold");
+            assert!(
+                matches!(&err, CalibError::BundleAdjust(cause) if cause == "NoFreeVariables"),
+                "{n_views} views: {err:?}"
+            );
 
-        let recon = reconstruct(&cams, &[], &tracks, &config.orbital(), None)
-            .expect("the preset lets the seed pair triangulate");
-        assert!(recon.views.iter().all(|v| v.is_some()));
-        assert_eq!(recon.points.len(), tracks.len());
-        let rot_err = median_relative_rotation_error_deg(&recon.views, &gt);
-        assert!(rot_err < 0.015, "10% of a step, got {rot_err:.4} deg");
+            let recon = reconstruct(&cams, &[], &tracks, &config.orbital(), None)
+                .expect("the preset lets the seed pair triangulate");
+            assert!(recon.views.iter().all(|v| v.is_some()), "{n_views} views");
+            let rot_err = median_relative_rotation_error_deg(&recon.views, &gt);
+            assert!(
+                rot_err < 0.015,
+                "{n_views} views: 10% of a step, got {rot_err:.4} deg"
+            );
+        }
     }
 
-    /// The other half of the `orbital()` docs: where the defaults already solve the orbit.
+    /// Where the defaults do as well: neighbouring frames clear the default threshold, either without
+    /// noise or by enough that noise does not pull the measured angles back under it.
     #[test]
-    fn defaults_match_the_orbital_preset_away_from_the_narrow_noise_free_arc() {
-        for (n_views, step_deg, noise_px) in [
-            (40, 0.15, 0.0),
-            (8, 0.15, 0.5),
-            (8, 0.5, 0.0),
-            (8, 2.0, 0.0),
-            (12, 30.0, 0.0), // a full circle, sparsely sampled
+    fn defaults_match_the_orbital_preset_where_noise_does_not_reach_the_threshold() {
+        for (n_views, track_len, step_deg, noise_px) in [
+            (8, 8, 0.5, 0.0),
+            (40, 10, 0.5, 0.0),
+            (40, 10, 2.0, 0.5),
+            (12, 12, 30.0, 0.0), // a full circle, sparsely sampled
         ] {
-            let (cams, gt, tracks) = orbit_arc(n_views, step_deg, noise_px);
+            let (cams, gt, tracks) = orbit_arc(n_views, track_len, step_deg, noise_px);
             let solve = |config: ReconstructionConfig| {
                 let recon = reconstruct(&cams, &[], &tracks, &config, None).expect("solves");
                 assert!((0.0..1.0).contains(&recon.reproj_rmse_px));
@@ -3930,33 +3950,113 @@ mod tests {
         ray(a).dot(ray(b)).clamp(-1.0, 1.0).acos().to_degrees()
     }
 
+    /// A tag of side `size_m` at `depth_m`, seen by cameras 0 and 1 of [`converging_rig`] only, and the
+    /// angle in degrees between their rays to one corner.
+    fn distant_tag(
+        cams: &[PinholeCamera],
+        gt: &[Pose3d],
+        depth_m: f64,
+        size_m: f64,
+    ) -> (TagObservation, f64) {
+        let x0 = 0.2 * depth_m;
+        let corners = [
+            (x0, size_m),
+            (x0 + size_m, size_m),
+            (x0 + size_m, 0.0),
+            (x0, 0.0),
+        ]
+        .map(|(x, y)| Vec3F64::new(x, y, depth_m));
+        let tag = TagObservation {
+            tag_id: 5,
+            per_camera: [0, 1]
+                .map(|c| (c, corners.map(|p| project(p, &gt[c], &cams[c]))))
+                .to_vec(),
+        };
+        (tag, parallax_deg(corners[0], &gt[0], &gt[1]))
+    }
+
+    /// `orbital()` lowers the threshold for the scale tag too: a tag the defaults refuse sets the scale.
+    #[test]
+    fn orbital_preset_lets_a_low_parallax_tag_set_the_scale() {
+        let (cams, gt, tracks) = converging_rig(500.0, 1.0);
+        let size_m = 12.0;
+        let (tag, angle) = distant_tag(&cams, &gt, 300.0, size_m);
+        assert!((0.06..0.15).contains(&angle), "{angle:.3} deg");
+        let scale = |config: ReconstructionConfig| {
+            reconstruct(&cams, std::slice::from_ref(&tag), &tracks, &config, None)
+                .expect("the subject solves without the tag")
+                .scale
+        };
+        let config = || ReconstructionConfig::new(size_m);
+        assert_eq!(scale(config()), ScaleSource::UpToScale);
+        assert_eq!(
+            scale(config().orbital()),
+            ScaleSource::Tag { id: 5, size_m }
+        );
+    }
+
+    /// `rig()` on a capture it is not meant for: the seed of a narrow rig has no point left, and a
+    /// camera that only distant points connect to the others is not registered.
+    #[test]
+    fn rig_preset_loses_a_narrow_rig_and_a_camera_tied_in_by_distant_points() {
+        let (cams, _, tracks) = orbit_arc(4, 4, 0.4, 0.0);
+        let solve = |config| reconstruct(&cams, &[], &tracks, &config, None);
+        let recon = solve(ReconstructionConfig::default()).expect("0.4 degrees clears 0.2");
+        assert!(recon.views.iter().all(|v| v.is_some()));
+        let err = solve(ReconstructionConfig::default().rig()).expect_err("0.4 does not clear 0.5");
+        assert!(
+            matches!(&err, CalibError::BundleAdjust(cause) if cause == "NoFreeVariables"),
+            "{err:?}"
+        );
+
+        let (mut cams, mut gt, mut tracks) = converging_rig(500.0, 1.0);
+        cams.push(pinhole(500.0));
+        gt.push(Pose3d::new(rot(0.2, 0.05), Vec3F64::new(-0.3, 0.1, 0.0)));
+        for i in 0..60 {
+            let (col, row) = ((i % 10) as f64, (i / 10) as f64);
+            let p = Vec3F64::new(
+                5.0 + 3.0 * col,
+                -10.0 + 4.0 * row,
+                90.0 + 5.0 * (i % 7) as f64,
+            );
+            let angle = parallax_deg(p, &gt[0], &gt[1]);
+            assert!((0.21..0.49).contains(&angle), "{angle:.3} deg");
+            tracks.push(FeatureTrack {
+                obs: [0, 1, 3]
+                    .map(|c| (c, project(p, &gt[c], &cams[c])))
+                    .to_vec(),
+            });
+        }
+        let registered = |config| -> Vec<bool> {
+            let recon =
+                reconstruct(&cams, &[], &tracks, &config, None).expect("the subject solves");
+            recon.views.iter().map(|v| v.is_some()).collect()
+        };
+        assert_eq!(registered(ReconstructionConfig::default()), [true; 4]);
+        assert_eq!(
+            registered(ReconstructionConfig::default().rig()),
+            [true, true, true, false]
+        );
+    }
+
     /// `rig()` raises one threshold, and both the background and the scale tag feel it.
     #[test]
     fn rig_preset_drops_low_parallax_background_and_a_low_parallax_tag() {
         let (cams, gt, mut tracks) = converging_rig(500.0, 1.0);
         let n_subject = tracks.len();
-        // Seen by cameras 0 and 1 only, at an angle between the two thresholds.
-        let seen_by_two = |p: Vec3F64| {
-            let angle = parallax_deg(p, &gt[0], &gt[1]);
-            assert!((0.25..0.45).contains(&angle), "{angle:.3} deg");
-            [0, 1].map(|c| (c, project(p, &gt[c], &cams[c])))
-        };
+        // Background and tag are seen by cameras 0 and 1 only, at an angle between the two thresholds.
+        let in_between = |angle: f64| assert!((0.25..0.45).contains(&angle), "{angle:.3} deg");
         for i in 0..20 {
             let (col, row) = ((i % 5) as f64, (i / 5) as f64);
             let p = Vec3F64::new(10.0 + 5.0 * col, 5.0 * row, 100.0);
+            in_between(parallax_deg(p, &gt[0], &gt[1]));
             tracks.push(FeatureTrack {
-                obs: seen_by_two(p).to_vec(),
+                obs: [0, 1].map(|c| (c, project(p, &gt[c], &cams[c]))).to_vec(),
             });
         }
         let size_m = 4.0;
-        let corners = [(20.0, 4.0), (24.0, 4.0), (24.0, 0.0), (20.0, 0.0)]
-            .map(|(x, y)| seen_by_two(Vec3F64::new(x, y, 100.0)));
-        let tag = TagObservation {
-            tag_id: 5,
-            per_camera: [0, 1]
-                .map(|c| (c, corners.map(|views| views[c].1)))
-                .to_vec(),
-        };
+        let (tag, angle) = distant_tag(&cams, &gt, 100.0, size_m);
+        in_between(angle);
         let solve = |config: ReconstructionConfig| {
             let recon = reconstruct(&cams, std::slice::from_ref(&tag), &tracks, &config, None)
                 .expect("the subject alone solves the rig");
