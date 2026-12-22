@@ -81,7 +81,9 @@
 use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64, SO3F32};
 use kornia_imgproc::calibration::distortion::PolynomialDistortion;
 
-use super::ops::{vec2_is_finite, vec3_is_finite};
+use super::ops::{
+    minimal_pose, orthonormal_frame, pixel_to_bearing, vec2_is_finite, vec3_is_finite,
+};
 use super::{PnPError, PnPResult, PnPSolver};
 use crate::pose::{cubic_roots, quadratic_roots, ROOT_EPS};
 
@@ -224,18 +226,7 @@ pub(super) fn solve_p3p_multi_into(
         });
     }
 
-    let fx = f64::from(k.x_axis().x);
-    let fy = f64::from(k.y_axis().y);
-    let cx = f64::from(k.z_axis().x);
-    let cy = f64::from(k.z_axis().y);
-    let bearing = |uv: Vec2F32| {
-        Vec3F64::new(
-            (f64::from(uv.x) - cx) / fx,
-            (f64::from(uv.y) - cy) / fy,
-            1.0,
-        )
-        .normalize()
-    };
+    let bearing = pixel_to_bearing(k);
     let world = Vec3F64::from;
 
     p3p_from_bearings(
@@ -298,7 +289,7 @@ fn p3p_from_bearings(
         ));
     }
     let world_frame = Triangle {
-        frame_t: orthonormal_frame(x01, normal).transpose(),
+        frame_t: orthonormal_frame(x01.normalize(), normal).transpose(),
         centroid: (big_x[0] + big_x[1] + big_x[2]) * (1.0 / 3.0),
     };
 
@@ -525,14 +516,6 @@ fn conic_lines([c00, c01, c02, c11, c12, c22]: [f64; 6]) -> Option<[[f64; 3]; 2]
         .then_some([[d[0][j], d[1][j], d[2][j]], d[i]])
 }
 
-/// Columns of an orthonormal frame with its first axis along `edge` and its
-/// third along `normal` (perpendicular to `edge`).
-fn orthonormal_frame(edge: Vec3F64, normal: Vec3F64) -> Mat3F64 {
-    let e1 = edge.normalize();
-    let e3 = normal.normalize();
-    Mat3F64::from_cols(e1, e3.cross(e1), e3)
-}
-
 /// The world triangle as [`push_pose`] needs it: the transposed frame of
 /// [`orthonormal_frame`] on `X0 - X1` and the triangle normal, and the centroid.
 struct Triangle {
@@ -570,21 +553,9 @@ fn push_pose(
     }
     let v1 = d[0] * x[0] - d[1] * x[1];
     let v2 = d[0] * x[0] - d[2] * x[2];
-    let r = orthonormal_frame(v1, v1.cross(v2)) * world.frame_t;
+    let r = orthonormal_frame(v1.normalize(), v1.cross(v2)) * world.frame_t;
     let t = (d[0] * x[0] + d[1] * x[1] + d[2] * x[2]) * (1.0 / 3.0) - r * world.centroid;
-    // Checked after the f32 cast, which overflows a translation past f32::MAX.
-    let translation = Vec3AF32::new(t.x as f32, t.y as f32, t.z as f32);
-    if !(r.is_finite() && vec3_is_finite(translation)) {
-        return;
-    }
-    out.push(PnPResult {
-        rotation: Mat3AF32::from_cols_array(&r.to_cols_array().map(|v| v as f32)),
-        translation,
-        rvec: Vec3AF32::ZERO,
-        reproj_rmse: None,
-        num_iterations: None,
-        converged: Some(true),
-    });
+    out.extend(minimal_pose(r, t));
 }
 
 /// Newton steps on the law-of-cosines residuals

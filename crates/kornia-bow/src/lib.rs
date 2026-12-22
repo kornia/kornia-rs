@@ -91,6 +91,27 @@ impl<const B: usize, M: DistanceMetric> Default for BlockCluster<B, M> {
     }
 }
 
+impl<const B: usize, M: DistanceMetric> BlockCluster<B, M> {
+    /// Block for a position that has no tree node: a leaf whose words all weigh 0.
+    pub(crate) fn unused() -> Self {
+        Self {
+            descriptors: [M::padding(); B],
+            content: BlockContent::Leaf(LeafData::default()),
+        }
+    }
+
+    /// Copies the first child into every slot from `n_children` on.
+    ///
+    /// Traversal keeps the first of several equal distances, so a copy never wins against a real
+    /// child. Without children there is nothing to copy and the slots stay as they are.
+    pub(crate) fn pad_unused_slots(&mut self, n_children: usize) {
+        if n_children > 0 {
+            let first = self.descriptors[0];
+            self.descriptors[n_children..].fill(first);
+        }
+    }
+}
+
 /// The content of a block, either metadata for internal nodes or weights for leaves.
 #[derive(Clone, Copy, Serialize, Deserialize, Encode, Decode)]
 pub enum BlockContent<const B: usize> {

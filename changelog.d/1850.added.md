@@ -1,0 +1,1 @@
+Documented that `VideoCodec::H264` / `VideoWriter::new` encode through GStreamer's `x264enc` element (`gst-plugins-ugly`) at runtime, with upstream `x264` licensing references for packagers bundling it.

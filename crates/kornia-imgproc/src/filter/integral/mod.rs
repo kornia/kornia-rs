@@ -10,12 +10,11 @@ pub(crate) mod kernels;
 /// Computes the integral image (summed area table) for a `f32` image.
 ///
 /// The value at `(x, y)` in the output image is the sum of all pixels above and
-/// to the left of `(x, y)`, inclusive, per channel. On the CPU, an image with
-/// zero width or height leaves `dst` as it is.
+/// to the left of `(x, y)`, inclusive, per channel. An image with zero width or
+/// height leaves `dst` as it is.
 ///
-/// Device-resident images run on the GPU, which supports 1- and 3-channel
-/// images only. For other channel counts the device path returns `Ok(())` and
-/// the contents of `dst` are unspecified.
+/// Device-resident images run on the GPU for any channel count and produce the
+/// same table.
 ///
 /// # Arguments
 ///
@@ -29,7 +28,10 @@ pub(crate) mod kernels;
 /// # Errors
 ///
 /// Returns [`ImageError::InvalidImageSize`] if `src` and `dst` dimensions differ;
-/// `dst` is not modified.
+/// `dst` is not modified. With the `cuda` feature, a host image paired with a
+/// device image returns [`ImageError::MixedResidency`], images on two devices
+/// return [`ImageError::DeviceMismatch`], and device images can return the
+/// errors of `cuda::filter::launch_integral_image_cuda`.
 ///
 /// # Example
 ///
