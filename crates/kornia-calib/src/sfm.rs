@@ -8,8 +8,8 @@
 //! reconstruction is recovered **up to scale** (the fundamental monocular ambiguity); a tag fixes
 //! that one scalar — the tag is a *scale bar*, nothing else. Output poses are `T_world_cam` in the
 //! reference camera's frame, metric ONLY when a tag actually anchored the scale: supplying a tag is
-//! not sufficient, since it must also be seen by two registered views and triangulate. See
-//! [`crate::ScaleSource`], which reports which case a given result is.
+//! not sufficient, since it must also have a usable size, be seen by two registered views and
+//! triangulate. See [`crate::ScaleSource`], which reports which case a given result is.
 //!
 //! Everything except the incremental orchestration is reused: `ransac_essential_5pt` +
 //! `decompose_essential` (bootstrap relative pose), [`kornia_3d::pose::triangulate_matched_points`],
@@ -597,11 +597,10 @@ fn refine_in_place(
 ///
 /// * `cameras` - intrinsics per view, indexed the same way as `FeatureTrack::obs`. Distortion is
 ///   applied when normalising observations.
-/// * `tags_for_scale` - optional metric anchor; only the first tag is used. It sets the scale when
-///   two registered views see it, its corners triangulate, and
-///   [`ReconstructionConfig::tag_size_m`] is finite and positive. Otherwise the result is
-///   [`ScaleSource::UpToScale`]. The tag never changes the world frame, which is that of the
-///   bootstrap view.
+/// * `tags_for_scale` - optional scale bar. Only the first tag is used, and only for the metric
+///   scale: the world frame stays the bootstrap view's. The result is [`ScaleSource::UpToScale`]
+///   when the slice is empty, when [`ReconstructionConfig::tag_size_m`] is not usable, or when
+///   fewer than two registered views see the tag or none of its sides triangulates.
 /// * `tracks` - multi-view feature tracks. A track needs at least two views to triangulate, and
 ///   the reconstruction needs enough shared tracks between views to register them.
 /// * `config` - solver settings; see [`ReconstructionConfig`].
@@ -1058,7 +1057,7 @@ fn reconstruct_inner(
     // --- Metric scale from the tag: triangulate its corners, compare to the known side length. ---
     // Scaling the world by `s` (points ×s AND world→cam translation ×s) leaves reprojection unchanged,
     // so we compute per-camera stats on the UNSCALED BA result and only scale the output translation.
-    // `None` when the tag could NOT anchor the scale -- unset size, seen by fewer than two
+    // `None` when the tag could NOT anchor the scale -- unusable size, seen by fewer than two
     // REGISTERED cameras, or its corners failed to triangulate. Those are ordinary outcomes, not
     // corner cases: a camera that cannot register via PnP is skipped by design, so "a tag was
     // supplied but the views that saw it never registered" happens in normal use. Reporting
@@ -1072,7 +1071,8 @@ fn reconstruct_inner(
         &idcam,
         &tcfg,
         config.tag_size_m,
-    );
+    )
+    .filter(|&s| scaled_map_is_representable(s, &res.poses, &registered, &res.points));
     let scale = anchored.unwrap_or(1.0);
 
     // Pixels-per-normalized-unit correction: `refine_intrinsics` rewrote `norm` into the true
@@ -2090,8 +2090,11 @@ fn triangulate_new(
     }
 }
 
-/// Metric scale factor `tag_size / reconstructed_side` from the reference tag's triangulated corners.
-/// `None` when the tag cannot be triangulated or `tag_size_m` is not a finite, positive length.
+/// Metric scale factor `tag_size / reconstructed_side` from the first tag's triangulated corners.
+///
+/// `None` (the map stays up to scale) when `tag_size_m` is not a finite, positive length, fewer than
+/// two registered cameras see the tag, or no side of it has a measurable reconstructed length. The
+/// factor itself can still overflow: see [`scaled_map_is_representable`].
 #[allow(clippy::too_many_arguments)]
 fn tag_scale(
     tags: &[TagObservation],
@@ -2159,6 +2162,27 @@ fn tag_scale(
         return None;
     }
     Some(tag_size_m / recon_side)
+}
+
+/// Whether the map survives multiplication by `scale`: its farthest point or camera centre must land
+/// at a normal `f64` distance from the origin.
+///
+/// Checked on the scaled extent, not on `scale` alone: a huge tag size can give a finite factor that
+/// still overflows the coordinates, and a tiny one can collapse the map to the origin.
+fn scaled_map_is_representable(
+    scale: f64,
+    poses_w2c: &[Pose3d],
+    registered: &[bool],
+    points: &[Vec3F64],
+) -> bool {
+    // The length of a world→cam translation is the camera centre's distance from the origin.
+    let extent = poses_w2c
+        .iter()
+        .zip(registered)
+        .filter_map(|(pose, &placed)| placed.then_some(pose.translation.length()))
+        .chain(points.iter().map(|p| p.length()))
+        .fold(0.0, f64::max);
+    (scale * extent).is_normal()
 }
 
 /// Per-camera reprojection RMS (pixels) for the feature path; analytical covariance fields left `None`.
@@ -3066,7 +3090,7 @@ mod tests {
 
     /// A tag that could not anchor the scale must NOT be reported as the scale source.
     ///
-    /// `tag_scale` falls back to the identity in ordinary situations -- an unusable `tag_size_m`,
+    /// `tag_scale` falls back to the identity in ordinary situations -- an unset `tag_size_m`,
     /// a tag seen by fewer than two REGISTERED views, corners that fail to triangulate. Deciding
     /// `ScaleSource` from `tags_for_scale.first()` reported `Tag { .. }` in all of them, so the
     /// caller was told the map is metric while the points sat at the identity scale. That is the
@@ -3134,7 +3158,7 @@ mod tests {
         // `tag_scale` has four fallback paths, and reporting `Tag { .. }` for ANY of them is the
         // bug. The case above is "seen by fewer than two registered views"; cover the other three.
 
-        // (a) Unusable size: nothing to convert reconstruction units into.
+        // (a) Size unset: nothing to convert reconstruction units into.
         let mut two_view = tag.clone();
         two_view.per_camera.push((
             1,
@@ -3145,38 +3169,19 @@ mod tests {
                 project(corners[3], &poses_gt[1], &cams[1]),
             ],
         ));
-        for tag_size_m in [0.0, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let unanchored = reconstruct(
-                &cams,
-                std::slice::from_ref(&two_view),
-                &tracks,
-                &ReconstructionConfig::new(tag_size_m),
-                None,
-            )
-            .expect("the feature tracks alone must still solve");
-            assert_eq!(
-                unanchored.scale,
-                ScaleSource::UpToScale,
-                "tag_size_m = {tag_size_m} cannot anchor scale"
-            );
-            assert!(
-                unanchored
-                    .points
-                    .iter()
-                    .flat_map(|point| point.position.to_array())
-                    .all(f64::is_finite),
-                "points must remain finite for tag_size_m = {tag_size_m}"
-            );
-            assert!(
-                unanchored
-                    .views
-                    .iter()
-                    .flatten()
-                    .flat_map(|pose| pose.translation.to_array())
-                    .all(f64::is_finite),
-                "camera translations must remain finite for tag_size_m = {tag_size_m}"
-            );
-        }
+        let unset = reconstruct(
+            &cams,
+            std::slice::from_ref(&two_view),
+            &tracks,
+            &ReconstructionConfig::new(0.0),
+            None,
+        )
+        .expect("solves");
+        assert_eq!(
+            unset.scale,
+            ScaleSource::UpToScale,
+            "tag_size_m = 0 cannot anchor scale"
+        );
 
         // (b) Degenerate corners: all four coincide, so the reconstructed side is ~0 and the
         // implied scale would be a division by nothing.
@@ -3240,6 +3245,81 @@ mod tests {
             ScaleSource::UpToScale,
             "corners that fail to triangulate cannot anchor scale"
         );
+    }
+
+    /// A tag size that is not a usable length must leave the map exactly as if no size was set.
+    ///
+    /// NaN and infinity used to pass the `<= 0` test, turning every point and pose non-finite under a
+    /// scale reported as metric. The last three sizes are valid lengths, but the map cannot be
+    /// expressed in them.
+    #[test]
+    fn an_unusable_tag_size_leaves_the_map_up_to_scale() {
+        let (cams, gt, tracks) = converging_rig(500.0, 1.0);
+        let half = 0.05;
+        let corners = [(-half, half), (half, half), (half, -half), (-half, -half)]
+            .map(|(x, y)| Vec3F64::new(x, y, 1.4));
+        let tag = TagObservation {
+            tag_id: 7,
+            per_camera: (0..cams.len())
+                .map(|c| (c, corners.map(|p| project(p, &gt[c], &cams[c]))))
+                .collect(),
+        };
+        let solve = |tag_size_m: f64| {
+            let config = ReconstructionConfig::new(tag_size_m);
+            reconstruct(&cams, std::slice::from_ref(&tag), &tracks, &config, None)
+                .expect("the feature tracks solve whatever the tag size")
+        };
+        let coordinates = |r: &Reconstruction| -> Vec<f64> {
+            let poses = r.views.iter().flatten();
+            poses
+                .flat_map(|p| {
+                    let t = p.translation;
+                    p.rotation
+                        .to_cols_array()
+                        .into_iter()
+                        .chain([t.x, t.y, t.z])
+                })
+                .chain(
+                    r.points
+                        .iter()
+                        .flat_map(|p| [p.position.x, p.position.y, p.position.z]),
+                )
+                .collect()
+        };
+
+        // Control: the same tag anchors the map once its size is usable.
+        let size_m = 2.0 * half;
+        let metric = solve(size_m);
+        assert_eq!(metric.scale, ScaleSource::Tag { id: 7, size_m });
+
+        let unset = solve(0.0);
+        assert_eq!(unset.scale, ScaleSource::UpToScale);
+        assert!(unset.views.iter().all(|v| v.is_some()) && !unset.points.is_empty());
+        let expected = coordinates(&unset);
+        assert!(expected.iter().all(|x| x.is_finite()));
+
+        // The tag's side in map units, from one point in both maps. It is below 1, so dividing
+        // `f64::MAX` by it overflows, while `f64::MAX * side` divides back to a finite factor that
+        // only overflows once it multiplies a coordinate above 1.
+        let side = size_m * unset.points[0].position.length() / metric.points[0].position.length();
+        let factor_fits = f64::MAX * side * 0.99;
+        assert!((f64::MAX / side).is_infinite() && (factor_fits / side).is_finite());
+        assert!(expected.iter().any(|x| x.abs() > 1.1));
+
+        for size in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -size_m,
+            -0.0,
+            f64::MAX,
+            factor_fits,
+            f64::from_bits(1), // the smallest positive length: the map would shrink to subnormals
+        ] {
+            let got = solve(size);
+            assert_eq!(got.scale, ScaleSource::UpToScale, "tag_size_m = {size:e}");
+            assert_eq!(coordinates(&got), expected, "tag_size_m = {size:e}");
+        }
     }
 
     /// `RigCalibration::from` inherits the scale honesty, and that CHANGES its behaviour.
