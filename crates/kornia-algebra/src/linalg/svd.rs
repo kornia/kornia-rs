@@ -17,11 +17,14 @@ mod impl_f32 {
     const GAMMA: f32 = 5.828_427_3;
     const CSTAR: f32 = 0.923_879_5;
     const SSTAR: f32 = 0.382_683_43;
-    const SVD3_EPSILON: f32 = 1e-6;
-    // Off-diagonal magnitude of AᵀA, relative to its diagonal magnitude, below
-    // which the Jacobi sweeps stop. A looser value loses digits of the smaller
-    // singular values once σ2/σ1 is below ~1e-2.
-    const JACOBI_TOLERANCE: f32 = 1e-7;
+    // Length of an entry pair below which the QR step does not rotate it. It can
+    // be this small because `svd3` scales the largest entry near 1, and its square
+    // is still a normal `f32`.
+    const SVD3_EPSILON: f32 = 1e-12;
+    // The Jacobi sweeps stop once every off-diagonal of AᵀA is below this times
+    // the geometric mean of its two diagonal entries. A test against the whole
+    // diagonal would leave a small block next to a large value unresolved.
+    const JACOBI_TOLERANCE: f32 = 1e-5;
     const MAX_SWEEPS: usize = 4;
 
     #[derive(Debug, Clone)]
@@ -253,9 +256,11 @@ mod impl_f32 {
             conjugate_yz(&mut s, &mut q);
             conjugate_xz(&mut s, &mut q);
 
-            let off_diag = s.m_10.abs() + s.m_20.abs() + s.m_21.abs();
-            let diag = s.m_00.abs() + s.m_11.abs() + s.m_22.abs();
-            if off_diag <= JACOBI_TOLERANCE * diag {
+            let tol_sq = JACOBI_TOLERANCE * JACOBI_TOLERANCE;
+            if s.m_10 * s.m_10 <= tol_sq * (s.m_00 * s.m_11)
+                && s.m_20 * s.m_20 <= tol_sq * (s.m_00 * s.m_22)
+                && s.m_21 * s.m_21 <= tol_sq * (s.m_11 * s.m_22)
+            {
                 break;
             }
         }
@@ -499,8 +504,9 @@ mod impl_f32 {
     /// largest singular value on average and up to ~1e-2 in the worst case.
     ///
     /// The accuracy does not depend on the scale of `a`, as long as its largest
-    /// entry is a normal `f32`. A singular value above `f32::MAX` is returned as
-    /// infinity.
+    /// entry is a normal `f32`. It does depend on the conditioning: V comes from
+    /// AᵀA, so in general singular values below ~1e-3 of the largest one keep few
+    /// correct digits. A singular value above `f32::MAX` is returned as infinity.
     ///
     /// # Errors
     ///
@@ -1187,7 +1193,7 @@ mod tests {
                 let expected = Mat3F64::from_diagonal(Vec3F64::from_array(sigma)).to_cols_array();
                 for (got, want) in svd.s().to_cols_array().iter().zip(expected) {
                     let err = (*got as f64 / scale - want).abs() / sigma[0];
-                    assert!(err < 2e-5, "scale {scale:e}: S = {:?}", svd.s());
+                    assert!(err < 1e-6, "scale {scale:e}: S = {:?}", svd.s());
                 }
                 let usv = *svd.u() * *svd.s() * svd.v().transpose();
                 for (got, want) in usv.to_cols_array().iter().zip(m.to_cols_array()) {
@@ -1195,6 +1201,22 @@ mod tests {
                     assert!(err < 2e-6, "scale {scale:e}: reconstruction error {err:e}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_svd3_f32_resolves_small_block_next_to_large_value() {
+        // The 2x2 block has singular values (0.3 ± √0.05) / 2. The second scale
+        // puts it below 1e-6 of the largest value.
+        for (large, block) in [(1024.0, 1.0), (1e3, 1e-3)] {
+            let (a, b) = (0.1 * block, 0.2 * block);
+            let m = Mat3F32::from_cols_array(&[large, 0.0, 0.0, 0.0, a, a, 0.0, a, b]);
+            let s = *svd3_f32(&m).s();
+            let expected = [large, 0.261_803_4 * block, 0.038_196_6 * block];
+            for (i, want) in expected.into_iter().enumerate() {
+                assert!((s.col(i)[i] - want).abs() < 1e-5 * want, "S = {s:?}");
+            }
+            assert!(s.col(2)[1].abs() < 1e-4 * block, "S = {s:?}");
         }
     }
 
