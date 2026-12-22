@@ -37,6 +37,57 @@ const SHIFTS: [[i32; 3]; 27] = {
     out
 };
 
+/// Slab ids of the 27 voxels around `centre`, in [`SHIFTS`] order, for
+/// [`VoxelPointMap::closest_within_cached`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NeighbourIds {
+    centre: [i32; 3],
+    ids: [u32; 27],
+    /// Last full search from this voxel: the query, the flat index of its
+    /// nearest point ([`NO_NN`] if none), that distance, and a lower bound of
+    /// the distance to every other candidate.
+    last: [f64; 3],
+    nn: u32,
+    d1: f64,
+    rest: f64,
+}
+
+/// [`NeighbourIds::nn`] when the last search found no point.
+const NO_NN: u32 = u32::MAX;
+
+/// Relative slack of the nearest-point reuse test in
+/// [`VoxelPointMap::closest_within_cached`]: far above the rounding of a few
+/// square roots, far below any gap that matters.
+const REUSE_SLACK: f64 = 1e-9;
+
+/// A [`VoxelPointMap::closest_within`] search result.
+struct Nearest {
+    /// Nearest point and squared distance.
+    best: Option<([f64; 3], f64)>,
+    /// Flat index of `best` in the slabs.
+    at: usize,
+    /// Lower bound of the squared distance to every other point of the 27
+    /// voxels (only with `REST`).
+    rest: f64,
+}
+
+/// A [`NeighbourIds`] slot not looked up yet.
+const UNKNOWN: u32 = u32::MAX;
+/// A [`NeighbourIds`] slot whose voxel holds no slab.
+const ABSENT: u32 = u32::MAX - 1;
+
+impl NeighbourIds {
+    /// A cache that holds no voxel.
+    pub(crate) const EMPTY: Self = Self {
+        centre: [i32::MIN; 3],
+        ids: [UNKNOWN; 27],
+        last: [0.0; 3],
+        nn: NO_NN,
+        d1: 0.0,
+        rest: 0.0,
+    };
+}
+
 /// The local map of KISS-ICP-style lidar odometry (Vizzo et al., RA-L 2023;
 /// `kiss_icp::VoxelHashMap`): points in a voxel hash, at most `max_points`
 /// per voxel and, within a voxel, no two closer than
@@ -135,6 +186,18 @@ impl VoxelPointMap {
     /// `true` without points.
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Removes every voxel, keeping the allocations: refilling the map then
+    /// gives the same map as a new one, without regrowing it.
+    pub fn clear(&mut self) {
+        self.keys.fill(tc::EMPTY_KEY);
+        self.len = 0;
+        self.voxel_keys.clear();
+        self.counts.clear();
+        self.anchors.clear();
+        self.points.clear();
+        self.free.clear();
     }
 
     /// Number of stored points (a pass over the voxels).
@@ -252,9 +315,9 @@ impl VoxelPointMap {
                 }
                 None => {
                     let id = self.voxel_keys.len();
-                    // Ids are u32 in the table; 2³² voxels would need
-                    // terabytes of slabs first.
-                    debug_assert!(id < u32::MAX as usize);
+                    // Ids are u32 below the cache sentinels; 2³² voxels
+                    // would need terabytes of slabs first.
+                    debug_assert!(id < ABSENT as usize);
                     self.voxel_keys.push(key);
                     self.counts.push(1);
                     self.anchors.push(*p);
@@ -306,14 +369,87 @@ impl VoxelPointMap {
     #[inline]
     pub fn closest_within(&self, query: &[f64; 3], max_distance: f64) -> Option<([f64; 3], f64)> {
         let c = self.voxel_of(query)?;
+        self.closest_with::<false>(query, c, max_distance, |i| {
+            tc::neighbour_key(c, SHIFTS[i]).and_then(|key| self.find(key))
+        })
+        .best
+    }
+
+    /// [`Self::closest_within`], reusing the neighbour slab ids `cache` holds
+    /// for the query's voxel (looked up on first use, cleared when the voxel
+    /// changes), and its last nearest point while the query has provably not
+    /// moved past another one. The map must not change while a cache is in
+    /// use. Same result as [`Self::closest_within`].
+    #[inline]
+    pub(crate) fn closest_within_cached(
+        &self,
+        query: &[f64; 3],
+        max_distance: f64,
+        cache: &mut NeighbourIds,
+    ) -> Option<([f64; 3], f64)> {
+        let c = self.voxel_of(query)?;
+        if cache.centre != c {
+            *cache = NeighbourIds {
+                centre: c,
+                ..NeighbourIds::EMPTY
+            };
+        } else if cache.nn != NO_NN {
+            // Moved by delta: the old nearest is within d1 + delta, every
+            // other candidate at least rest - delta away. A strict gap, with
+            // slack for rounding, leaves the old nearest the answer.
+            let delta = dist2(query, &cache.last).sqrt();
+            if cache.d1 + delta < (cache.rest - delta) * (1.0 - REUSE_SLACK) {
+                let q = self.points[cache.nn as usize];
+                let d2 = dist2(query, &q);
+                if d2 < max_distance * max_distance {
+                    return Some((q, d2));
+                }
+            }
+        }
+        let ids = &mut cache.ids;
+        let found = self.closest_with::<true>(query, c, max_distance, |i| {
+            if ids[i] == UNKNOWN {
+                ids[i] = tc::neighbour_key(c, SHIFTS[i])
+                    .and_then(|key| self.find(key))
+                    .map_or(ABSENT, |id| id as u32);
+            }
+            (ids[i] != ABSENT).then_some(ids[i] as usize)
+        });
+        cache.nn = NO_NN;
+        if let Some((_, d2)) = found.best {
+            cache.last = *query;
+            // An index past u32 (or an infinite bound, a lone candidate or an
+            // overflowed distance) leaves reuse off.
+            cache.nn = u32::try_from(found.at)
+                .ok()
+                .filter(|&at| at != NO_NN && found.rest.is_finite())
+                .unwrap_or(NO_NN);
+            cache.d1 = d2.sqrt();
+            cache.rest = found.rest.sqrt();
+        }
+        found.best
+    }
+
+    /// `closest_within` around voxel `c`, with the slab id of neighbour `i`
+    /// from `slab_id`. With `REST`, also a lower bound of the squared
+    /// distance to every other candidate.
+    #[inline(always)]
+    fn closest_with<const REST: bool>(
+        &self,
+        query: &[f64; 3],
+        c: [i32; 3],
+        max_distance: f64,
+        mut slab_id: impl FnMut(usize) -> Option<usize>,
+    ) -> Nearest {
         let s = self.voxel_size;
         let mut best_d2 = max_distance * max_distance;
         let mut best = None;
+        let (mut at, mut rest) = (0, f64::INFINITY);
         // Query offset from its voxel's min corner, clamped so the bounds
         // below never overestimate (`floor` and `c · s` round separately).
         let slack = PRUNE_SLACK * s;
         let lo: [f64; 3] = std::array::from_fn(|k| (query[k] - c[k] as f64 * s).clamp(0.0, s));
-        for d in SHIFTS {
+        for (i, d) in SHIFTS.into_iter().enumerate() {
             // Lower bound of the distance from the query to voxel c + d,
             // each gap shrunk by the slack so rounding never prunes a point
             // that is closer.
@@ -328,21 +464,31 @@ impl VoxelPointMap {
                 lb += g * g;
             }
             if lb >= best_d2 {
+                if REST {
+                    rest = rest.min(lb);
+                }
                 continue;
             }
-            let Some(key) = tc::neighbour_key(c, d) else {
-                continue;
-            };
-            let Some(id) = self.find(key) else { continue };
-            for q in self.slab(id, self.counts[id]) {
+            let Some(id) = slab_id(i) else { continue };
+            for (j, q) in self.slab(id, self.counts[id]).iter().enumerate() {
                 let d2 = dist2(query, q);
                 if d2 < best_d2 {
+                    if REST && best.is_some() {
+                        rest = rest.min(best_d2);
+                    }
                     best_d2 = d2;
                     best = Some(*q);
+                    at = id * self.max_points + j;
+                } else if REST {
+                    rest = rest.min(d2);
                 }
             }
         }
-        best.map(|q| (q, best_d2))
+        Nearest {
+            best: best.map(|q| (q, best_d2)),
+            at,
+            rest,
+        }
     }
 }
 
@@ -357,11 +503,10 @@ fn hash_voxel(layout: &VoxelLayout, p: &[f64; 3]) -> Option<[i32; 3]> {
 /// The first point (input order) of each voxel of side `voxel_size` (grid
 /// origin at 0, keys as [`VoxelLayout::key_from_point`]), returned in
 /// hash-table order: deterministic and spatially decorrelated, like KISS-ICP's
-/// downsampling. A sorted order biases a second, coarser pass towards one voxel
-/// edge: in `examples/lidar_odometry` on KITTI 07, input (scan) order gives
-/// drift 0.79 % and [`super::voxel_downsample`]'s ascending-key order 0.835 %
-/// (ATE 0.520 m), against 0.749 % (ATE 0.412 m) for this order. Points outside
-/// the key range or not finite are dropped.
+/// downsampling. A sorted order (such as [`super::voxel_downsample`]'s) biases
+/// a second, coarser pass towards one voxel edge and raises odometry drift
+/// (measured in `docs/benchmark-lidar.md`). Points outside the key range or not
+/// finite are dropped.
 ///
 /// # Arguments
 ///
@@ -388,33 +533,157 @@ fn hash_voxel(layout: &VoxelLayout, p: &[f64; 3]) -> Option<[i32; 3]> {
 ///
 /// [`VoxelError::InvalidVoxelSize`] if `voxel_size` is not finite and positive.
 pub fn first_per_voxel(points: &[[f64; 3]], voxel_size: f64) -> Result<Vec<[f64; 3]>, VoxelError> {
+    // `vec![0; n]` takes calloc's zero pages; `_into` then skips the fill.
+    let slots = (2 * points.len()).next_power_of_two().max(2);
+    let mut ws = FirstPerVoxelWorkspace {
+        keys: Vec::new(),
+        first: vec![0; slots],
+    };
+    let mut out = Vec::new();
+    first_per_voxel_into(points, voxel_size, &mut ws, &mut out)?;
+    Ok(out)
+}
+
+/// Buffers [`first_per_voxel_into`] reuses across calls.
+#[derive(Debug, Default, Clone)]
+pub struct FirstPerVoxelWorkspace {
+    keys: Vec<u64>,
+    first: Vec<usize>,
+}
+
+/// [`first_per_voxel`] into `out` (always cleared first), reusing `ws`'s tables:
+/// the same points in the same order, without per-call allocations once the
+/// buffers have grown. For a loop that downsamples a scan per frame.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::voxel::{first_per_voxel, first_per_voxel_into, FirstPerVoxelWorkspace};
+///
+/// let (mut ws, mut out) = (FirstPerVoxelWorkspace::default(), Vec::new());
+/// for pts in [[[0.1, 0.1, 0.1], [0.2, 0.2, 0.2]], [[5.0, 0.0, 0.0], [0.3, 0.0, 0.0]]] {
+///     first_per_voxel_into(&pts, 1.0, &mut ws, &mut out)?;
+///     assert_eq!(out, first_per_voxel(&pts, 1.0)?);
+/// }
+/// # Ok::<(), kornia_3d::voxel::VoxelError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`VoxelError::InvalidVoxelSize`] if `voxel_size` is not finite and positive.
+pub fn first_per_voxel_into(
+    points: &[[f64; 3]],
+    voxel_size: f64,
+    ws: &mut FirstPerVoxelWorkspace,
+    out: &mut Vec<[f64; 3]>,
+) -> Result<(), VoxelError> {
+    out.clear();
+    // Not routed through `first_slots`: its iterator input measured 3-14 %
+    // slower at 100k.
     let layout = VoxelLayout::new(voxel_size, [0.0; 3])?;
     let slots = (2 * points.len()).next_power_of_two().max(2);
     let log2 = slots.trailing_zeros();
     let mask = slots - 1;
-    let mut keys = vec![tc::EMPTY_KEY; slots];
-    let mut first = vec![0usize; slots];
+    ws.keys.clear();
+    ws.keys.resize(slots, tc::EMPTY_KEY);
+    ws.first.resize(slots, 0);
+    let (keys, first) = (&mut ws.keys, &mut ws.first);
     for (n, p) in points.iter().enumerate() {
         let Some(v) = hash_voxel(&layout, p) else {
             continue;
         };
-        let key = tc::pack_block_key(v);
+        if let Some(i) = claim_slot(keys, log2, mask, tc::pack_block_key(v)) {
+            first[i] = n;
+        }
+    }
+    out.extend(
+        keys.iter()
+            .zip(first.iter())
+            .filter(|(k, _)| **k != tc::EMPTY_KEY)
+            .map(|(_, &n)| points[n]),
+    );
+    Ok(())
+}
+
+/// Inserts `key` into the linear-probed table `keys`: the slot it took,
+/// `None` if it was already there.
+#[inline(always)]
+pub(crate) fn claim_slot(keys: &mut [u64], log2: u32, mask: usize, key: u64) -> Option<usize> {
+    let mut i = tc::hash_slot(key, log2);
+    while keys[i] != key {
+        if keys[i] == tc::EMPTY_KEY {
+            keys[i] = key;
+            return Some(i);
+        }
+        i = (i + 1) & mask;
+    }
+    None
+}
+
+/// [`first_per_voxel_into`]'s table (same probing, same slot order) over
+/// `(voxel key, index)` pairs in input order, for an input of `len` points:
+/// the first index of each key, in slot order. A pair whose key came earlier
+/// changes nothing, so any subsequence keeping each key's first pair gives
+/// the same result.
+pub(crate) fn first_slots(
+    len: usize,
+    keyed: impl IntoIterator<Item = (u64, usize)>,
+) -> impl Iterator<Item = usize> {
+    let slots = (2 * len).next_power_of_two().max(2);
+    let log2 = slots.trailing_zeros();
+    let mask = slots - 1;
+    let mut keys = vec![tc::EMPTY_KEY; slots];
+    let mut first = vec![0usize; slots];
+    for (key, n) in keyed {
+        if let Some(i) = claim_slot(&mut keys, log2, mask, key) {
+            first[i] = n;
+        }
+    }
+    keys.into_iter()
+        .zip(first)
+        .filter(|(k, _)| *k != tc::EMPTY_KEY)
+        .map(|(_, n)| n)
+}
+
+/// [`first_slots`] for few pairs against the table: only the taken slots
+/// are stored (slot -> key, probing replayed) and the result is sorted by
+/// slot. Same output.
+pub(crate) fn first_slots_sparse(len: usize, keyed: &[(u64, usize)]) -> Vec<usize> {
+    let slots = (2 * len).next_power_of_two().max(2);
+    let log2 = slots.trailing_zeros();
+    let mask = slots - 1;
+    // The taken slots, open-addressed by slot.
+    let cap = (2 * keyed.len()).next_power_of_two().max(2);
+    let (clog2, cmask) = (cap.trailing_zeros(), cap - 1);
+    let mut taken = vec![(usize::MAX, 0u64); cap];
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(keyed.len());
+    for &(key, n) in keyed {
         let mut i = tc::hash_slot(key, log2);
-        while keys[i] != key {
-            if keys[i] == tc::EMPTY_KEY {
-                keys[i] = key;
-                first[i] = n;
+        loop {
+            let mut e = tc::hash_slot(i as u64, clog2);
+            while taken[e].0 != usize::MAX && taken[e].0 != i {
+                e = (e + 1) & cmask;
+            }
+            if taken[e].0 == usize::MAX {
+                taken[e] = (i, key);
+                out.push((i, n));
+                break;
+            }
+            if taken[e].1 == key {
                 break;
             }
             i = (i + 1) & mask;
         }
     }
-    Ok(keys
-        .iter()
-        .zip(&first)
-        .filter(|(k, _)| **k != tc::EMPTY_KEY)
-        .map(|(_, &n)| points[n])
-        .collect())
+    out.sort_unstable_by_key(|&(i, _)| i);
+    out.into_iter().map(|(_, n)| n).collect()
+}
+
+/// [`first_per_voxel`]'s packed voxel key of `p`, `None` outside the key
+/// range.
+#[inline(always)]
+pub(crate) fn voxel_key(layout: &VoxelLayout, p: &[f64; 3]) -> Option<u64> {
+    hash_voxel(layout, p).map(tc::pack_block_key)
 }
 
 #[cfg(test)]
@@ -506,6 +775,30 @@ mod tests {
         assert_eq!(used, map.len);
     }
 
+    /// A cleared, refilled map equals a new map filled the same way.
+    #[test]
+    fn clear_then_refill_matches_new() -> Result<(), VoxelError> {
+        let a: Vec<[f64; 3]> = (0..500)
+            .map(|i| {
+                let t = i as f64 * 0.37;
+                [t.sin() * 3.0, t.cos() * 2.0, (t * 0.3).sin()]
+            })
+            .collect();
+        let b: Vec<[f64; 3]> = a.iter().map(|p| [p[1], p[2], p[0] + 0.1]).collect();
+        let mut map = VoxelPointMap::new(0.2, 5)?;
+        map.add_points(&a);
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(map.num_points(), 0);
+        map.add_points(&b);
+        let mut fresh = VoxelPointMap::new(0.2, 5)?;
+        fresh.add_points(&b);
+        assert_eq!(map.points(), fresh.points());
+        let q = [0.3, -0.2, 0.1];
+        assert_eq!(map.closest_within(&q, 1.0), fresh.closest_within(&q, 1.0));
+        Ok(())
+    }
+
     #[test]
     fn new_checks_arguments() {
         assert!(matches!(
@@ -589,6 +882,85 @@ mod tests {
         }
     }
 
+    /// Queries that drift through voxels, one cache reused throughout as
+    /// one scan point across ICP steps, match the plain lookups.
+    #[test]
+    fn cached_neighbours_match_plain_lookups() {
+        let mut s = 5u64;
+        let mut rnd = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let pts: Vec<[f64; 3]> = (0..20000)
+            .map(|_| [rnd() * 6.0 - 3.0, rnd() * 6.0 - 3.0, rnd() * 2.0])
+            .collect();
+        let mut map = VoxelPointMap::new(0.5, 20).unwrap();
+        map.add_points(&pts);
+        for max in [0.1, 0.5, 1.5] {
+            let mut cache = NeighbourIds::EMPTY;
+            let mut q = [rnd() * 6.0 - 3.0, rnd() * 6.0 - 3.0, rnd() * 2.0];
+            for _ in 0..3000 {
+                for (k, v) in q.iter_mut().enumerate() {
+                    *v += (rnd() - 0.5) * [0.02, 0.3, 0.02][k];
+                }
+                assert_eq!(
+                    map.closest_within_cached(&q, max, &mut cache),
+                    map.closest_within(&q, max),
+                    "{q:?} {max}"
+                );
+            }
+        }
+    }
+
+    /// A query stepping across the bisector of two points, in steps far
+    /// below their gap, with one cache: the reused nearest point must hand
+    /// over exactly where the plain lookup does.
+    #[test]
+    fn cached_nearest_hands_over_at_the_bisector() {
+        // 100 points a voxel: spacing 0.1, so all three are kept.
+        let mut map = VoxelPointMap::new(1.0, 100).unwrap();
+        map.add_points(&[[0.40, 0.5, 0.5], [0.60, 0.5, 0.5], [0.5, 0.9, 0.5]]);
+        assert_eq!(map.num_points(), 3);
+        let mut reused = 0;
+        for step in [1e-3, 1e-7, 1e-12] {
+            // Out and back with one cache, so the old nearest is met again.
+            for dir in [1.0, -1.0] {
+                let mut cache = NeighbourIds::EMPTY;
+                let mut x = 0.5 - 0.01 * dir;
+                while (x - 0.5) * dir < 0.01 {
+                    let q = [x, 0.5, 0.5];
+                    assert_eq!(
+                        map.closest_within_cached(&q, 1.0, &mut cache),
+                        map.closest_within(&q, 1.0),
+                        "{q:?}"
+                    );
+                    // A full search records its query; a reuse does not.
+                    reused += (cache.last != q) as usize;
+                    x += dir * if (x - 0.5).abs() < 1e-6 { step } else { 1e-4 };
+                }
+            }
+        }
+        assert!(reused > 0);
+    }
+
+    /// Squared distances that overflow to infinity give no bound: no reuse.
+    #[test]
+    fn cached_nearest_is_not_reused_past_an_overflowed_bound() {
+        let mut map = VoxelPointMap::new(1e155, 20).unwrap();
+        let a = [8.5e154, 5e154, 5e154];
+        let b = [1.05e155, 5e154, 5e154];
+        map.add_points(&[a, b]);
+        let mut cache = NeighbourIds::EMPTY;
+        for q in [a, [9.7e154, 5e154, 5e154]] {
+            assert_eq!(
+                map.closest_within_cached(&q, f64::MAX, &mut cache),
+                map.closest_within(&q, f64::MAX)
+            );
+        }
+    }
+
     /// Grid-quantised points and queries on voxel faces (where `floor` and
     /// the pruning bounds round), compared point and distance.
     #[test]
@@ -653,6 +1025,62 @@ mod tests {
         map.remove_far(&[0.0; 3], f64::NAN);
         map.remove_far(&[f64::NAN, 0.0, 0.0], 1.0);
         assert_eq!(map.num_voxels(), 2);
+    }
+
+    /// The sparse table replay equals the dense table: repeated keys, probe
+    /// chains, and keys homed at the last slot (wraparound).
+    #[test]
+    fn first_slots_sparse_matches_the_dense_table() {
+        let mut rnd = rng(11);
+        // Every row keeps distinct + 2 (the wraparound keys) <= len, so the
+        // 2 * len table never fills.
+        for (len, distinct) in [(4usize, 1usize), (64, 20), (4096, 300), (100_000, 5000)] {
+            let slots = (2 * len).next_power_of_two();
+            let log2 = slots.trailing_zeros();
+            let mut keys: Vec<u64> = (0..distinct)
+                .map(|_| tc::pack_block_key([(rnd() * 1e4) as i32, (rnd() * 1e4) as i32, 0]))
+                .collect();
+            let end: Vec<u64> = (0..200_000)
+                .map(|x| tc::pack_block_key([x, 7, 7]))
+                .filter(|&k| tc::hash_slot(k, log2) == slots - 1)
+                .take(2)
+                .collect();
+            keys.extend(end);
+            let keyed: Vec<(u64, usize)> = (0..3 * keys.len())
+                .map(|j| (keys[(rnd() * keys.len() as f64) as usize], j))
+                .collect();
+            assert_eq!(
+                first_slots_sparse(len, &keyed),
+                first_slots(len, keyed.iter().copied()).collect::<Vec<_>>(),
+                "{len}"
+            );
+        }
+    }
+
+    /// A workspace reused across scans of growing and shrinking sizes gives
+    /// what a fresh one gives, bit for bit, and in the same order; a bad voxel
+    /// size is still an error.
+    #[test]
+    fn first_per_voxel_into_reuses_without_stale_state() {
+        let scan = |n: usize, s: f64| -> Vec<[f64; 3]> {
+            (0..n)
+                .map(|i| {
+                    let t = i as f64 * 0.37 + s;
+                    [t.sin() * 3.0, (t * 1.3).cos() * 3.0, (t * 0.7).sin()]
+                })
+                .collect()
+        };
+        let (mut ws, mut out) = (FirstPerVoxelWorkspace::default(), Vec::new());
+        for (n, s) in [(5000, 0.0), (37, 1.0), (0, 0.0), (9000, 2.0), (1, 3.0)] {
+            let pts = scan(n, s);
+            first_per_voxel_into(&pts, 0.2, &mut ws, &mut out).unwrap();
+            let fresh = first_per_voxel(&pts, 0.2).unwrap();
+            let bits = |v: &[[f64; 3]]| -> Vec<[u64; 3]> {
+                v.iter().map(|p| p.map(f64::to_bits)).collect()
+            };
+            assert_eq!(bits(&out), bits(&fresh), "n {n}");
+        }
+        assert!(first_per_voxel_into(&scan(3, 0.0), 0.0, &mut ws, &mut out).is_err());
     }
 
     #[test]

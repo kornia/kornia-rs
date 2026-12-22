@@ -34,7 +34,7 @@ py315t = { features = ["rust", "py315t"] }
 # ------------------------------------------------------------------------------
 
 [feature.rust.dependencies]
-rust = ">=1.76"
+rust = "1.98.*"
 sccache = "*"
 openssl = "*"
 pkg-config = "*"

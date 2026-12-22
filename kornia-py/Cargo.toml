@@ -16,6 +16,7 @@ name = "kornia_rs"
 
 [dependencies]
 # Keep the default-feature workspace dependency paths in the python_test filter of .github/workflows/ci.yml in sync.
+arrow = { workspace = true, features = ["ffi"], optional = true }
 cudarc = { workspace = true, optional = true }
 dlpack-rs = { version = "0.4.0", features = ["pyo3"] }
 half = { workspace = true }
@@ -36,6 +37,8 @@ rayon = { workspace = true }
 
 [features]
 default = ["turbojpeg"]
+# Read-only zero-copy Arrow C Data Interface bridge (requires kornia-image/arrow).
+arrow = ["dep:arrow", "kornia-image/arrow"]
 # Device (GPU) support: color conversions, device Image residency, and the
 # CUDA path of Tensor/Preprocessor (cudarc dynamic-loading: builds without
 # CUDA; activates at runtime when libcuda/libnvrtc are present). Tensor and

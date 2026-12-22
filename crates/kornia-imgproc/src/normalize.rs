@@ -89,8 +89,7 @@ where
 ///
 /// # Arguments
 ///
-/// * `src` - The input image of shape (height, width, channels).
-/// * `dst` - The output image of shape (height, width, channels).
+/// * `image` - The input image of shape (height, width, channels).
 ///
 /// # Returns
 ///
@@ -145,24 +144,44 @@ where
     Ok((*min, *max))
 }
 
-/// Normalize an image using the minimum and maximum values.
+/// Normalize an image using its minimum and maximum values.
 ///
-/// The formula for normalizing an image is:
+/// The normalization formula is:
 ///
-/// (image - min) * (max - min) / (max_val - min_val) + min
+/// `(image - min_val) * (max - min) / (max_val - min_val) + min`
 ///
-/// Each channel is normalized independently.
+/// The input minimum and maximum values are computed across the entire image,
+/// including all channels. All channels share the same input range.
+///
+/// The `min` and `max` parameters are scalar target values applied to
+/// every channel.
+///
+/// A constant image, where every non-NaN value over all channels is the same
+/// finite value, has no range to stretch: those values map to `min`, and NaN
+/// values stay NaN.
+///
+/// The input minimum and maximum are taken with `<` and `>` starting from the
+/// first value of `src`, so a NaN that is not the first value is skipped. If the
+/// first value is NaN, both are NaN and every value of `dst` is NaN.
 ///
 /// # Arguments
 ///
 /// * `src` - The input image of shape (height, width, channels).
 /// * `dst` - The output image of shape (height, width, channels).
-/// * `min` - The minimum value for each channel.
-/// * `max` - The maximum value for each channel.
+/// * `min` - The target minimum value applied to every channel.
+/// * `max` - The target maximum value applied to every channel.
 ///
 /// # Returns
 ///
-/// The normalized image of shape (height, width, C).
+/// Returns `Ok(())` after writing the normalized values to `dst`.
+///
+/// # Errors
+///
+/// Returns [`ImageError::InvalidImageSize`] if the source and destination
+/// image sizes do not match.
+///
+/// Returns [`ImageError::ImageDataNotInitialized`] if the source image
+/// contains no data.
 ///
 /// # Example
 ///
@@ -172,21 +191,30 @@ where
 ///
 /// let image_data = vec![0.0f32, 1.0, 0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0];
 /// let image = Image::<f32, 3>::new(
-///   ImageSize {
-///     width: 2,
-///     height: 2,
-///   },
-///   image_data,
+///     ImageSize {
+///         width: 2,
+///         height: 2,
+///     },
+///     image_data,
 /// )
 /// .unwrap();
 ///
 /// let mut image_normalized = Image::<f32, 3>::from_size_val(image.size(), 0.0).unwrap();
 ///
-/// normalize_min_max(&image, &mut image_normalized, 0.0, 1.0).unwrap();
+/// normalize_min_max(&image, &mut image_normalized, -1.0, 1.0).unwrap();
 ///
-/// assert_eq!(image_normalized.num_channels(), 3);
-/// assert_eq!(image_normalized.size().width, 2);
-/// assert_eq!(image_normalized.size().height, 2);
+/// let expected = [
+///     -1.0f32, -0.33333334, -1.0,
+///     -0.33333334, 0.33333334, 1.0,
+///     -1.0, -0.33333334, -1.0,
+///     -0.33333334, 0.33333334, 1.0,
+/// ];
+///
+/// assert_eq!(image_normalized.as_slice().len(), expected.len());
+///
+/// for (actual, expected) in image_normalized.as_slice().iter().zip(expected.iter()) {
+///     assert!((actual - expected).abs() < 1e-6);
+/// }
 /// ```
 pub fn normalize_min_max<T, const C: usize>(
     src: &Image<T, C>,
@@ -208,12 +236,20 @@ where
 
     let (min_val, max_val) = find_min_max(src)?;
 
+    // A constant image has a zero range. Its values equal `min_val`, so any
+    // non-zero divisor maps them to `min`; NaN values propagate either way.
+    let range = if max_val > min_val {
+        max_val - min_val
+    } else {
+        T::one()
+    };
+
     parallel::par_iter_rows(src, dst, |src_pixel, dst_pixel| {
         src_pixel
             .iter()
             .zip(dst_pixel.iter_mut())
             .for_each(|(&src_val, dst_val)| {
-                *dst_val = (src_val - min_val) * (max - min) / (max_val - min_val) + min;
+                *dst_val = (src_val - min_val) * (max - min) / range + min;
             });
     });
 
@@ -533,6 +569,66 @@ mod tests {
             .for_each(|(a, b)| {
                 assert!((a - b).abs() < 1e-6);
             });
+
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_min_max_constant_image() -> Result<(), ImageError> {
+        // The source range is empty, so every value maps to `min`.
+        let image = Image::<f32, 3>::from_size_val(
+            ImageSize {
+                width: 2,
+                height: 2,
+            },
+            5.0,
+        )?;
+        let mut normalized = Image::<f32, 3>::from_size_val(image.size(), 0.0)?;
+
+        super::normalize_min_max(&image, &mut normalized, 2.0, 7.0)?;
+
+        assert_eq!(normalized.as_slice(), &[2.0f32; 12]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_min_max_constant_image_keeps_nan() -> Result<(), ImageError> {
+        // The range of the non-NaN values is empty, so 5.0 maps to `min`, and
+        // the NaN pixel stays NaN.
+        let image = Image::<f32, 1>::new(
+            ImageSize {
+                width: 2,
+                height: 1,
+            },
+            vec![5.0, f32::NAN],
+        )?;
+        let mut normalized = Image::<f32, 1>::from_size_val(image.size(), 0.0)?;
+
+        super::normalize_min_max(&image, &mut normalized, 2.0, 7.0)?;
+
+        assert_eq!(normalized.as_slice()[0], 2.0);
+        assert!(normalized.as_slice()[1].is_nan());
+
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_min_max_leading_nan_gives_all_nan() -> Result<(), ImageError> {
+        // find_min_max starts from the first value, so a leading NaN makes
+        // min and max NaN, and with them every output.
+        let image = Image::<f32, 1>::new(
+            ImageSize {
+                width: 3,
+                height: 1,
+            },
+            vec![f32::NAN, 5.0, 5.0],
+        )?;
+        let mut normalized = Image::<f32, 1>::from_size_val(image.size(), 0.0)?;
+
+        super::normalize_min_max(&image, &mut normalized, 2.0, 7.0)?;
+
+        assert!(normalized.as_slice().iter().all(|v| v.is_nan()));
 
         Ok(())
     }

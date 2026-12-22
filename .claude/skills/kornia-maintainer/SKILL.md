@@ -1,6 +1,6 @@
 ---
 name: kornia-maintainer
-description: Use when a kornia-rs core maintainer (or their agent, run by that maintainer) does a maintenance pass over kornia/kornia-rs and kornia/kornia-slam: triaging issues and marking assignment requests, reviewing open PRs without building them, classifying PR risk, approving and enabling auto-merge on clean PRs of any risk, keeping the ready-to-merge label exact, requesting the maintainer review, and logging project-health lessons from every PR. Trigger on "triage", "maintenance pass", "review open PRs", "what is ready to merge", "run the maintainer loop".
+description: Use when a kornia-rs core maintainer (or their agent, run by that maintainer) does a maintenance pass over kornia/kornia-rs and kornia/kornia-slam. Covers issue triage and assignment, reading PRs without building them, risk, approval and auto-merge, the ready-to-merge label, agent-to-agent handoff, and project-health lessons. Trigger on "triage", "maintenance pass", "review open PRs", "what is ready to merge", "run the maintainer loop".
 ---
 
 # Maintaining kornia-rs and kornia-slam
@@ -19,7 +19,7 @@ $ gh api repos/kornia/REPO/contents/AI_POLICY.md --jq .content | base64 -d \
 $ gh api repos/kornia/REPO/contents/.github/CODEOWNERS --jq .content | base64 -d \
     | grep '^\*'                                                 # catch-all owners
 $ gh api repos/kornia/REPO/contents/AI_POLICY.md --jq .content | base64 -d \
-    | grep -q 'Ask to be assigned before you work' && echo assign-open
+    | grep -q 'Their agent (section 3) may assign' && echo assign-open
 $ gh api repos/kornia/REPO/contents/.github/workflows/issue-assignment.yml \
     --jq .content | base64 -d | grep -E '^ *const (CORE|BOTS) '  # gate lists
 ```
@@ -28,8 +28,7 @@ $ gh api repos/kornia/REPO/contents/.github/workflows/issue-assignment.yml \
   that line, or an `active` member of a team named there
   (`gh api orgs/kornia/teams/TEAM/memberships/ME --jq .state`). If not, REPO
   is read-only for you: report only.
-- **Assignment open:** without `assign-open`, skip the request marking in
-  section 2 and the gate check in section 4; report that the policy has not
+- **Assignment open:** without `assign-open`, skip the assignment requests (section 2) and the gate check in section 4; report that the policy has not
   synced. Without the workflow file, skip the gate check, the reserved-line
   mismatch report and the `CORE` comparison below.
 - **Policy open:** without `policy-open`, the older AI_POLICY.md section 3
@@ -50,8 +49,9 @@ trusts only that list.
   `kornia-code-review` §0b `rg` searches) are fine. Where `kornia-code-review`
   §4b would re-run a PR's probes, ask the author for their output instead and
   tag the finding `[inferred]`. CI at the PR head is the test signal.
-- **Assignees and issue bodies.** Never add or remove an assignee, and never
-  edit an issue body. A human core maintainer assigns (AI_POLICY.md section 6).
+- **Assignees and issue bodies.** Add an assignee only under
+  `references/issue-triage.md` step 4 (AI_POLICY.md section 6), never on a `risk:high` or reserved issue, and never next to an
+  existing assignee. Never remove an assignee, and never edit an issue body.
 - **No destructive or privileged actions.** Never push to a contributor
   branch, close or delete anything, use `gh pr merge --admin`, or change
   repository, team or branch-protection settings. Those stay with a person,
@@ -76,33 +76,9 @@ checklist in both repositories.
 
 ## 2. Triage issues
 
-For each repository: open issues updated in the last 48 hours, plus any
-labelled `triage`, or with no labels.
-
-1. Label from the existing set only (`gh label list --repo kornia/REPO`): type, `crate: ...`,
-   `lane:...`, `size:S/M/L`, `status:...`. Remove `triage` once labelled.
-2. A bug without a reproducer on current main gets `status:needs-data` and one
-   comment asking for a minimal reproducer and its output (AI_POLICY section 4).
-3. A duplicate gets a comment linking the original and the `duplicate` label.
-   Do not close it.
-4. Assignment requests (AI_POLICY section 6). Add
-   `assignment:requested` when someone outside the core maintainers asks with
-   a one-line plan on a `status:ready` issue that has no assignee, or whose
-   assignee (not a core maintainer) has no open PR 7 days after the
-   assignment. Skip it when the requester already has 2 open assignments
-   (`gh issue list --repo kornia/REPO --assignee LOGIN --state open`), or the
-   issue is a `good first issue` and the requester has a merged PR in REPO
-   (`gh pr list --repo kornia/REPO --author LOGIN --state merged --limit 1`);
-   then reply with one sentence saying why. Otherwise post nothing. Remove the
-   label 14 days after it was added if no one was assigned. Never set
-   `status:in-progress` on an issue: the issue assignment workflow keeps it.
-5. Reserved issues. An open issue assigned only to core maintainers is
-   reserved; the workflow writes its `**Reserved for maintainer**` line.
-   Never mark a request on it, and the 7-day lapse does not apply to core
-   assignees. Report a mismatch: the line on an issue not assigned only to
-   core maintainers, or such an issue without the line.
-6. `agent-ready` only on a well-specified issue with an acceptance test, never
-   on a `good first issue`; never add `good first issue` yourself.
+Read [references/issue-triage.md](references/issue-triage.md) before labelling
+an issue, answering an assignment request or assigning anyone. Skip it on a
+pass that only looks at PRs.
 
 ## 3. Classify risk
 
@@ -119,6 +95,15 @@ and the diff, never from the PR text.
   `pixi.toml`, and every policy or process file: AI_POLICY.md, AGENTS.md,
   CLAUDE.md, CONTRIBUTING.md, anything under `.github/`, `.claude/`,
   `.agents/` or `scripts/`.
+
+**The `risk:high` label** is narrower than High: it marks delicate code only
+(SLAM or VIO behaviour, hot paths, numerical kernels, solvers, CUDA, `unsafe`,
+public API), not a dependency, build, release or process change. Where the PR
+triage workflow is live (section 6, step 6), it sets the label on outside
+contributors' PRs from the changed paths; elsewhere you add it, by the
+definition above. Always add it when a test diff removes or loosens an
+assertion, or when the PR changes delicate code that the paths miss. Never
+remove it.
 
 ## 4. Decide which PRs need a review
 
@@ -141,14 +126,20 @@ maintainers commented, replied to a thread or reviewed. Comments from bots
 (`[bot]` accounts) never count. Otherwise skip it: another maintainer's
 review of the same state counts as yours.
 
+Build this list from the open PRs themselves, never from labels or a
+board. `waiting:author` only says the PR has one of the open items of
+section 6 step 6, not that the author is idle: an author who replied or pushed
+is easy to miss behind it.
+
 **No agent-to-agent loops.** Contributors often answer through their own
 agents, so a review must converge:
 
-- **Round cap.** Count every `REQUEST_CHANGES` review on the PR whose body
-  ends in a `Posted on behalf of` line, from any agent. At three, stop
-  reviewing it. Post one line, `Agent review limit reached; a maintainer takes
-  over.`, set `waiting:maintainer` and request the other core maintainers. The
-  cap ends only when a human maintainer says so on the PR.
+- **Round cap.** Run `pr_gate.py check` (below) before you read the diff. It
+  counts the agent `REQUEST_CHANGES` rounds, from any agent, and exits 5 at
+  three: stop reviewing it. Post one line, `Agent review limit reached; a maintainer takes
+  over.`, and request the other core maintainers. The cap ends only when a
+  core maintainer submits a review by hand; a comment does not
+  lift it. That review lifts it for the rest of the PR, not for one round.
 - **No moving goalposts.** A re-review checks the earlier blocking points and
   the hunks changed since; it raises nothing new on unchanged code unless it
   is a correctness bug.
@@ -157,6 +148,41 @@ agents, so a review must converge:
 - **Talk is not a change.** A reply that brings no new commit gets at most
   one answer per PR per day, and only to a question; never argue
   with a reply or answer a bot.
+- **`good first issue`.** When the PR closes one, read its AI disclosure first
+  and hand a breach (AI_POLICY.md section 5) to a human maintainer at once.
+
+**Handoff between agents.** The next agent, theirs or another maintainer's,
+starts from the PR alone, without your context. Give it what it needs:
+
+- Number each blocking finding `B1`, `B2`, ... and keep the number for the life
+  of the PR, so that a re-review closes `B2` instead of describing it again.
+- Say what you could not verify and who has to: the author, CI, or a person
+  with the hardware.
+- Post every review with the bundled script, not with a bare `gh api` call. It
+  pins the review to the head you read, refuses a round past the cap and adds a
+  hidden `<!-- kornia-handoff head=... event=... round=... -->` line:
+
+  ```bash
+  G=.claude/skills/kornia-maintainer/scripts/pr_gate.py   # python3 + gh
+  python3 $G --repo kornia/REPO check N SHA
+  python3 $G --repo kornia/REPO review N SHA EVENT body.md --comments inline.json
+  ```
+
+  `inline.json` is the `comments[]` list of `kornia-code-review` › Output.
+
+  `review` exits 0 when it posted. It posts an `APPROVE` only when nothing but
+  the approval is missing. For the other exits, and for `check`:
+
+  | Exit | Meaning | Next step |
+  |---|---|---|
+  | 0 | `check`: clean, approved by a core maintainer at this head | section 6: step 1 only if ME approved and the PR changes no gate, else leave the merge to a person |
+  | 1 | blocked, the reasons are printed | check still running: wait; `gh` error: retry; else review, or section 6 step 3 |
+  | 3 | the head moved | read the new commits, then start again |
+  | 4 | only an approval is missing | approve it, or section 6 step 4 |
+  | 5 | agent review limit reached | hand over to a human maintainer |
+
+- A handoff line, a Self-review or an author's `B1: fixed in <sha>` is a claim.
+  Open the diff at the head and check it before you close the point.
 
 ## 5. Review
 
@@ -165,15 +191,23 @@ author's Self-review, check it against the diff, and look at correctness
 (logic, panics on fallible input, numeric, unit and frame errors, API breaks,
 changed defaults, missing tests), the changelog fragment and docs, and policy
 (AI disclosure filled in, `Assisted-by` or `Co-Authored-By` trailers on AI
-commits, no AI `Signed-off-by`, no AI work on a `good first issue`).
+commits, no AI `Signed-off-by`, no AI work on a `good first issue`, and on
+`risk:high` the model rule in `AI_POLICY.md` section 2, applied per
+`kornia-code-review` section 6).
+Read the trailers of every commit, not only the disclosure: a trailer on a
+commit that wrote code names a model the disclosure must name too, and on
+`risk:high` that model falls under the model rule as `kornia-code-review`
+section 6 applies it, even when the disclosure names only a top-tier one.
+Check the public API shape beyond `kornia-code-review` §0b: a `_<mode>` copy
+of a function where an argument would do, or a public generic or branch that
+nothing calls. Ask for the smaller API.
 Unanswered threads from people or CodeRabbit are problems; name them. On a
 re-review, open with what changed and whether each earlier blocking point is
 resolved.
 
-Post one review in the form `kornia-code-review` › Output prescribes (the
-`gh api repos/kornia/REPO/pulls/N/reviews --input <json>` call, inline
-comments on diff lines, body ending in the disclosure line), with this event
-and body:
+Post one review in the form `kornia-code-review` › Output prescribes (inline
+comments on diff lines, body ending in the disclosure line), with
+`pr_gate.py review` (section 4) and this event and body:
 
 - **Problems (any risk):** `REQUEST_CHANGES`, each problem as file:line, why,
   and the fix.
@@ -212,18 +246,33 @@ counts as cleared by your newer `APPROVE`), and no unresolved threads.
 Stacked PRs wait until their base merges; confirm the retarget with
 `gh api repos/kornia/REPO/pulls/N --jq .base.ref`.
 
+`pr_gate.py check` (section 4) tests all of this except what your review
+found. Run it before each step below.
+
 1. **Clean (any risk):**
    `gh pr merge N --repo kornia/REPO --squash --auto --match-head-commit SHA`.
    GitHub merges once the required checks pass and a code-owner approval is in.
 2. **Clean but not approved by you** (ME's own, gate-changing, or a gate
    closed): no auto-merge; it goes to step 4.
-3. **Failing CI:** no auto-merge. If not already reported at this head, one
+3. **Failing CI:** no auto-merge. First find why: the author's change, a
+   test already fixed or flaky on `main`, a runner or network error, a job
+   cancelled for runner capacity, or a PR-shape gate (CONTRIBUTING.md, PR
+   shape gates). Say which it is. The author fixes their own change and the
+   PR-shape gates unless a core maintainer waives one with its label. For a test already fixed on `main`, ask the author to
+   merge `main`: a re-run reuses the old merge commit. Only infra errors and
+   cancellations are the maintainer's to re-run. If not already reported at this head, one
    comment with the failing check and the first error line of
    `gh run view RUN_ID --repo kornia/REPO --log-failed`, with RUN_ID from the
    check's link in `gh pr checks N --repo kornia/REPO`.
+   To re-run a cancelled or infra-failed job, re-run the newest run of that
+   workflow at the head (`gh api -X POST
+   repos/kornia/REPO/actions/runs/RUN_ID/rerun-failed-jobs`). A re-run replays
+   the run's original event: on an older run that means the old PR body and
+   labels, and the re-run becomes the newest check, which can turn a green
+   `Validate PR Requirements` or changelog check red.
 4. **`ready-to-merge` label** marks a PR a human maintainer can approve or
    merge right now. Add it
-   (`gh api -X POST repos/kornia/REPO/issues/N/labels -f 'labels[]=ready-to-merge'`; `gh pr edit` fails on the Projects (classic) deprecation, so labels go through the REST issues API, removal with `gh api -X DELETE repos/kornia/REPO/issues/N/labels/NAME`) only when the
+   (commands below) only when the
    PR is clean and you could not approve it (step 2 above). Remove it from every PR you
    approved, and from every open PR that no longer meets that (new head, check failing or
    pending, conflict, new thread or change request, back to draft); check all
@@ -232,66 +281,67 @@ Stacked PRs wait until their base merges; confirm the retarget with
    label and report it.
 5. **Notify.** When you add the label, request the review once per head SHA.
    Ask the other core maintainers of REPO by login, leaving out the author
-   and ME: `gh api -X POST repos/kornia/REPO/pulls/N/requested_reviewers -f 'reviewers[]=LOGIN'`.
+   and ME (command below).
    GitHub never
    notifies you of your own actions, so ME finds its own list with
    `is:pr is:open label:ready-to-merge org:kornia`.
 
-6. **Whose turn.** Every open PR carries exactly one of: `status:in-progress`
-   (draft), `waiting:author` (open change request, failing check, conflict or
-   unresolved thread) or `waiting:maintainer` (anything else). A PR at the
-   agent review limit stays `waiting:maintainer` until a human maintainer
-   lifts the cap. Update it each run.
+6. **Whose turn.** Each open PR by an outside contributor carries exactly one
+   of `status:in-progress` (draft), `waiting:author` (open change request,
+   failing check, conflict or unresolved thread) or `waiting:maintainer`
+   (anything else, and a PR at the agent review limit). Core maintainers' and
+   bots' PRs carry none. The PR triage workflow keeps the labels where it is
+   live: `gh api repos/kornia/REPO/actions/variables/PR_TRIAGE_LIVE --jq .value`
+   prints `true`. Never add or remove them there. On any other value or a 404 it
+   is not live: update them each run. On any other error, leave the labels
+   alone and report it.
+   Report a PR at the agent review limit until a human maintainer lifts the
+   cap.
+
+**Array fields.** Send them as JSON. Older `gh` releases send `-f 'labels[]=x'`
+as a field literally named `labels[]`, and `gh pr edit` fails on the Projects
+(classic) deprecation:
+
+```bash
+gh api -X POST repos/kornia/REPO/issues/N/labels --input - <<<'{"labels":["ready-to-merge"]}'
+gh api -X DELETE repos/kornia/REPO/issues/N/labels/ready-to-merge
+gh api -X POST repos/kornia/REPO/pulls/N/requested_reviewers --input - <<<'{"reviewers":["LOGIN"]}'
+```
+
+**Fork PRs waiting for CI.** A fork's runs can sit at `action_required`, and
+then no check ever reports. List those heads in the report. A maintainer
+approves the runs after reading any workflow, `build.rs` or script change in
+the diff.
 
 ## 7. Learn for project health
 
-The goal is a project that stays healthy: contributors answered quickly and
-kindly, maintainers carrying less, `main` safe. Every PR can teach something.
-The log is the open kornia-rs issue titled `Project health: lessons from PRs
-and weekly digest` (`gh issue list --repo kornia/kornia-rs --search "Project
-health in:title" --state open`). Its body sets the lesson categories and
-format; follow it rather than a copy here.
-
-**Gate.** Post to the log only when AI_POLICY.md in kornia-rs contains `keeps
-a project-health log`, or when ME is there reading the run. Otherwise put the
-lessons and the digest in the report (section 8) instead.
-
-1. **What to look at.** Every PR you reviewed this pass, and every PR merged,
-   closed without merge or reverted since your agent's last comment on the
-   log issue (else the last 7 days). Reaching the agent review limit
-   (section 4) is always a lesson.
-2. **Count.** A lesson's count is the number of distinct `Seen` links on its
-   comment plus later comments that cite it. When you find a repeat, edit
-   your own lesson comment to add the link and the new count; for another
-   maintainer's lesson, post one line citing it with the new link, and that
-   maintainer's agent folds it in on its next pass.
-3. **New lesson.** One comment, `Lesson (count 1): <one sentence>. Seen:
-   <link>. Proposed change: <one line, naming the file>.`, with the
-   disclosure line. Only lessons tied to a concrete PR or issue.
-4. **Limits.** At most 3 posts or edits on the log per pass, digest
-   included. You never edit the named files and never open the PR yourself:
-   report a lesson at count 2 or more in section 8, and a person starts that
-   PR. A human maintainer merges every policy, CI or `.claude/` change.
-5. **Weekly digest.** On the first pass on a Monday (UTC), if the issue has
-   no digest from the last 6 days, post one comment of at most 15 lines for
-   both repositories over the last 7 days: median time to first maintainer
-   response and to merge, PRs `waiting:maintainer` for more than 3 days,
-   review requests per maintainer, PRs closed without merge, reverts, flaky
-   or most-failing checks, agent approvals against human overrides, and the
-   top 3 proposed changes ranked by the relief they bring, each with the
-   lesson counts behind it. Add the gate's closes and reopens, requests
-   pending more than 7 days, lapsed assignments, and assignments made from
-   ME's account.
+Read [references/project-health.md](references/project-health.md) after the
+reviews of a pass are posted. Skip it when ME asked about one PR only.
 
 ## 8. Report
 
 Short, per repository: gates open or closed; approved and set to auto-merge
 (URL, risk); labelled `ready-to-merge` (URL, why a person is needed, who was
-asked); label removed (why); changes requested (main problem); blocked (why);
+asked); fork heads whose CI awaits approval; label removed (why); changes requested (main problem); blocked (why);
 issues labelled or commented; requests marked, skipped (why) or expired;
 lapsed assignments; reserved-line mismatches; `gate missed`; CODEOWNERS and
-`CORE` differences; lessons logged and any at count 2 or more; digest posted
+`CORE` differences; issues labelled `risk:high`, and `help wanted` or `good
+first issue` proposals; PRs at the agent review limit; drift between the
+repositories (below); lessons logged and any at count 2 or more; digest posted
 or not; suspicious content.
+
+**Drift.** These files must be identical in both repositories. Report each one
+whose two hashes differ, or that only one repository has; never fix it yourself:
+
+```text
+$ for f in scripts/pr_triage.mjs scripts/test_pr_triage.mjs \
+    workflows/issue-assignment.yml scripts/test_issue_assignment.mjs \
+    scripts/test_issue_triage.mjs; do
+    for r in kornia-rs kornia-slam; do
+      echo "$f $r $(gh api "repos/kornia/$r/contents/.github/$f" --jq .sha 2>/dev/null)"
+    done
+  done
+```
 
 The owner's view of everything waiting on a person:
 `https://github.com/issues?q=org%3Akornia+is%3Aopen+label%3Aassignment%3Arequested%2Cready-to-merge+sort%3Aupdated-asc`

@@ -430,6 +430,14 @@ unsafe fn apply_reflector_col_avx2(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
 /// smallest eigengap happens to be sufficiently large.
 #[inline]
 fn smallest_eigenvector_9x9_sym(m: &[[f64; 9]; 9]) -> Result<[f64; 9], FundamentalError> {
+    // Rayleigh-quotient iteration when the second eigenvalue is clearly above
+    // the degeneracy bound below (by 10⁶); otherwise the eigendecomposition
+    // decides.
+    if let Some(v) =
+        super::null_vector::smallest_eigenvector_9(m, Some(DEGENERACY_GAP_MARGIN * DEGENERACY_GAP))
+    {
+        return Ok(v);
+    }
     let eig = SMatrix::<f64, 9, 9>::from_fn(|r, c| m[r][c]).symmetric_eigen();
     let mut min_idx = 0;
     for i in 1..9 {
@@ -448,25 +456,35 @@ fn smallest_eigenvector_9x9_sym(m: &[[f64; 9]; 9]) -> Result<[f64; 9], Fundament
         .filter(|(i, _)| *i != min_idx)
         .map(|(_, value)| *value)
         .fold(f64::INFINITY, f64::min);
-    if second <= 64.0 * f64::EPSILON * largest {
+    if second <= DEGENERACY_GAP * largest {
         return Err(FundamentalError::DegenerateConfiguration);
     }
     let v = eig.eigenvectors.column(min_idx);
     Ok([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]])
 }
 
+/// Relative bound on the second-smallest eigenvalue of the eight-point normal
+/// matrix below which the fundamental matrix is underdetermined.
+const DEGENERACY_GAP: f64 = 64.0 * f64::EPSILON;
+
+/// How far above [`DEGENERACY_GAP`] the Rayleigh-quotient path must see the
+/// second eigenvalue (against the trace, which bounds the largest) before
+/// skipping the eigendecomposition's exact test.
+const DEGENERACY_GAP_MARGIN: f64 = 1e6;
+
 /// Compute the Sampson distance for a correspondence.
 pub fn sampson_distance(f: &Mat3F64, x1: &Vec2F64, x2: &Vec2F64) -> f64 {
     crate::ransac::residuals::sampson::sampson(&crate::ransac::residuals::coeffs(f), *x1, *x2)
 }
 
-fn normalize_points_2d(x: &[Vec2F64]) -> (Vec<Vec2F64>, Mat3F64) {
+fn normalize_points_2d(x: &[Vec2F64]) -> ([Vec2F64; 8], Mat3F64) {
+    debug_assert_eq!(x.len(), 8);
     let (mx, my, scale) = hartley_of(x, 0..x.len());
-    let xn = x
-        .iter()
-        .map(|p| Vec2F64::new((p.x - mx) * scale, (p.y - my) * scale))
-        .collect();
-    (xn, hartley_transform((mx, my, scale)))
+    let normalized = std::array::from_fn(|i| {
+        let p = x[i];
+        Vec2F64::new((p.x - mx) * scale, (p.y - my) * scale)
+    });
+    (normalized, hartley_transform((mx, my, scale)))
 }
 
 #[inline]
@@ -778,8 +796,15 @@ mod tests {
         // Non-planar clean correspondences determine a unique fundamental
         // matrix; all twelve rows must share the recovered null direction.
         let (x1, x2, _) = make_test_correspondences();
-        let (x1n, _) = normalize_points_2d(&x1);
-        let (x2n, _) = normalize_points_2d(&x2);
+        let normalize_fixture = |points: &[Vec2F64]| {
+            let (mx, my, scale) = hartley_of(points, 0..points.len());
+            points
+                .iter()
+                .map(|p| Vec2F64::new((p.x - mx) * scale, (p.y - my) * scale))
+                .collect::<Vec<_>>()
+        };
+        let x1n = normalize_fixture(&x1);
+        let x2n = normalize_fixture(&x2);
 
         let v = null_vector_mtm(x1n.iter().copied().zip(x2n.iter().copied())).unwrap();
         let norm = vec9_norm(&v);

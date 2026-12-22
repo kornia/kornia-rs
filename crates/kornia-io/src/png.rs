@@ -7,15 +7,16 @@ use kornia_image::{
     color_spaces::{Gray16, Gray8, Rgb16, Rgb8, Rgba16, Rgba8},
     Image, ImageLayout, ImageSize, PixelFormat,
 };
-use png::{BitDepth, ColorType, Decoder, DeflateCompression, Encoder};
+use png::{BitDepth, ColorType, Decoder, DeflateCompression, Encoder, Transformations};
 use std::{
     fs,
     fs::File,
-    io::{BufReader, Cursor, Write},
+    io::{BufRead, BufReader, Cursor, Seek, Write},
     path::Path,
 };
 
 /// Read a PNG image as grayscale (Gray8).
+/// For indexed PNGs, return the palette indices so label masks retain their values.
 ///
 /// # Arguments
 ///
@@ -93,7 +94,7 @@ pub fn read_image_png_mono16(file_path: impl AsRef<Path>) -> Result<Gray16, IoEr
     Ok(Gray16(read_png_u16(file_path)?))
 }
 
-/// Decodes a PNG image with as grayscale (Gray8) from Raw Bytes.
+/// Decode grayscale values or palette indices from a PNG into a single channel.
 ///
 /// # Arguments
 ///
@@ -184,6 +185,8 @@ pub fn decode_image_png_rgba16(src: &[u8], dst: &mut Rgba16) -> Result<(), IoErr
 }
 
 /// Decodes PNG image metadata from raw bytes without decoding pixel data.
+/// Indexed images report RGB or RGBA according to palette transparency.
+/// Packed grayscale and indexed samples expand to eight bits.
 ///
 /// # Arguments
 ///
@@ -193,12 +196,7 @@ pub fn decode_image_png_rgba16(src: &[u8], dst: &mut Rgba16) -> Result<(), IoErr
 ///
 /// An `ImageLayout` containing the image metadata (size, channels, pixel format).
 pub fn decode_image_png_layout(src: &[u8]) -> Result<ImageLayout, IoError> {
-    let cursor = Cursor::new(src);
-    let decoder = Decoder::new(cursor);
-    let reader = decoder
-        .read_info()
-        .map_err(|e| IoError::PngDecodeError(e.to_string()))?;
-
+    let reader = png_reader(Cursor::new(src), None)?;
     let info = reader.info();
     let size = ImageSize {
         width: info.width as usize,
@@ -206,31 +204,39 @@ pub fn decode_image_png_layout(src: &[u8]) -> Result<ImageLayout, IoError> {
     };
     check_image_dimensions(size.width, size.height)?;
 
-    let channels: u8 = match info.color_type {
-        ColorType::Grayscale => 1,
-        ColorType::Rgb => 3,
-        ColorType::Rgba => 4,
-        ColorType::GrayscaleAlpha => 2,
-        ColorType::Indexed => 1,
-    };
-
-    let pixel_format = match info.bit_depth {
-        BitDepth::Eight => PixelFormat::U8,
+    let (color, depth) = reader.output_color_type();
+    let pixel_format = match depth {
         BitDepth::Sixteen => PixelFormat::U16,
-        other => {
-            return Err(IoError::PngDecodeError(format!(
-                "Unsupported bit depth: {:?}",
-                other
-            )))
-        }
+        _ => PixelFormat::U8,
     };
 
-    Ok(ImageLayout::new(size, channels, pixel_format))
+    Ok(ImageLayout::new(size, color.samples() as u8, pixel_format))
 }
 
-// Validates the decoded pixel format and dimensions against what the caller requested and
-// returns the exact output buffer size in bytes.
-fn check_png_output<R: std::io::BufRead + std::io::Seek>(
+/// Expand palette colors for automatic and color reads. Explicit mono reads
+/// keep the original indices, including for packed label masks.
+fn png_reader<R: BufRead + Seek>(
+    source: R,
+    channels: Option<usize>,
+) -> Result<png::Reader<R>, IoError> {
+    let mut decoder = Decoder::new(source);
+    let header = decoder
+        .read_header_info()
+        .map_err(|e| IoError::PngDecodeError(e.to_string()))?;
+    if header.color_type == ColorType::Indexed {
+        decoder.set_transformations(match channels {
+            Some(1) => Transformations::IDENTITY,
+            Some(4) => Transformations::ALPHA,
+            _ => Transformations::EXPAND,
+        });
+    }
+    decoder
+        .read_info()
+        .map_err(|e| IoError::PngDecodeError(e.to_string()))
+}
+
+/// Validate the requested format and return the destination size in bytes.
+fn check_png_output<R: BufRead + Seek>(
     reader: &png::Reader<R>,
     channels: usize,
     bit_depth: BitDepth,
@@ -239,6 +245,14 @@ fn check_png_output<R: std::io::BufRead + std::io::Seek>(
     check_image_dimensions(info.width as usize, info.height as usize)?;
 
     let (out_color, out_depth) = reader.output_color_type();
+    // These two conversions change the byte count after decoding the frame.
+    let unpack_mono = (out_depth as u8) < 8 && channels == 1;
+    let drop_alpha =
+        info.color_type == ColorType::Indexed && out_color == ColorType::Rgba && channels == 3;
+    if bit_depth == BitDepth::Eight && (unpack_mono || drop_alpha) {
+        let size = ImageSize::from([info.width as usize, info.height as usize]);
+        return Ok(size.checked_len(channels)?);
+    }
     if out_color.samples() != channels || out_depth != bit_depth {
         return Err(IoError::FormatMismatch(format!(
             "PNG is {out_color:?} {out_depth:?}, expected {channels} channel(s) at {bit_depth:?}"
@@ -250,8 +264,11 @@ fn check_png_output<R: std::io::BufRead + std::io::Seek>(
         .ok_or_else(|| IoError::PngDecodeError("PNG output buffer size overflowed".into()))
 }
 
-// Opens a PNG file after validating that it exists and has a `.png` extension.
-fn open_png(file_path: impl AsRef<Path>) -> Result<png::Reader<BufReader<File>>, IoError> {
+/// Open a PNG file after validating that it exists and has a `.png` extension.
+fn open_png(
+    file_path: impl AsRef<Path>,
+    channels: usize,
+) -> Result<png::Reader<BufReader<File>>, IoError> {
     let file_path = file_path.as_ref();
     if !file_path.exists() {
         return Err(IoError::FileDoesNotExist(file_path.to_path_buf()));
@@ -261,14 +278,11 @@ fn open_png(file_path: impl AsRef<Path>) -> Result<png::Reader<BufReader<File>>,
     }
 
     let file = fs::File::open(file_path)?;
-    Decoder::new(BufReader::new(file))
-        .read_info()
-        .map_err(|e| IoError::PngDecodeError(e.to_string()))
+    png_reader(BufReader::new(file), Some(channels))
 }
 
-// Validates the output format of `reader` against a `C`-channel image of `T` samples and
-// allocates it. Returns the image and the decoder's output size in bytes.
-fn alloc_png_output<R: std::io::BufRead + std::io::Seek, T: Clone + Default, const C: usize>(
+/// Allocate the requested image and return its size in bytes after conversion.
+fn alloc_png_output<R: BufRead + Seek, T: Clone + Default, const C: usize>(
     reader: &png::Reader<R>,
     bit_depth: BitDepth,
 ) -> Result<(Image<T, C>, usize), IoError> {
@@ -285,19 +299,93 @@ fn alloc_png_output<R: std::io::BufRead + std::io::Seek, T: Clone + Default, con
     Ok((img, buffer_size))
 }
 
-// Reads an 8-bit PNG file straight into a newly allocated image.
-fn read_png_u8<const C: usize>(file_path: impl AsRef<Path>) -> Result<Image<u8, C>, IoError> {
-    let mut reader = open_png(file_path)?;
-    let (mut img, _) = alloc_png_output::<_, u8, C>(&reader, BitDepth::Eight)?;
-    reader
-        .next_frame(img.as_slice_mut())
+/// Drop palette alpha one row at a time. Interlaced passes need a compact RGB
+/// row before their pixels can be scattered into the destination.
+fn read_palette_rgb<R: BufRead + Seek>(
+    reader: &mut png::Reader<R>,
+    dst: &mut [u8],
+) -> Result<(), IoError> {
+    let stride = reader.info().width as usize * 3;
+    let mut pass_row = if reader.info().interlaced {
+        try_alloc_zeroed::<u8>(stride)?
+    } else {
+        Vec::new()
+    };
+    let mut offset = 0;
+    while let Some(row) = reader
+        .next_interlaced_row()
+        .map_err(|e| IoError::PngDecodeError(e.to_string()))?
+    {
+        let len = row.data().len() / 4 * 3;
+        let rgb = match row.interlace() {
+            png::InterlaceInfo::Null(_) => {
+                let start = offset;
+                offset += len;
+                &mut dst[start..offset]
+            }
+            png::InterlaceInfo::Adam7(_) => &mut pass_row[..len],
+        };
+        for (pixel, source) in rgb.chunks_exact_mut(3).zip(row.data().chunks_exact(4)) {
+            pixel.copy_from_slice(&source[..3]);
+        }
+        if let png::InterlaceInfo::Adam7(pass) = row.interlace() {
+            png::expand_interlaced_row(dst, stride, &pass_row[..len], pass, 24);
+        }
+    }
+    Ok(())
+}
+
+/// Decode a validated frame, adapting the decoder's output to the requested channels.
+fn read_png_frame<R: BufRead + Seek>(
+    reader: &mut png::Reader<R>,
+    dst: &mut [u8],
+    channels: usize,
+) -> Result<(), IoError> {
+    let (color, depth) = reader.output_color_type();
+    if color == ColorType::Rgba && channels == 3 {
+        return read_palette_rgb(reader, dst);
+    }
+
+    let bits = depth as usize;
+    if bits < 8 && reader.info().interlaced {
+        // Interlaced passes combine packed samples with bitwise OR.
+        dst.fill(0);
+    }
+    let frame = reader
+        .next_frame(dst)
         .map_err(|e| IoError::PngDecodeError(e.to_string()))?;
+    if bits < 8 {
+        // Only grayscale and explicit palette-index reads are still packed.
+        // Unpack backwards so the expanded samples never overwrite unread bytes.
+        let mask = (1u8 << bits) - 1;
+        let scale = if color == ColorType::Grayscale {
+            255 / mask
+        } else {
+            1
+        };
+        let width = frame.width as usize;
+        for y in (0..frame.height as usize).rev() {
+            for x in (0..width).rev() {
+                let byte = dst[y * frame.line_size + x * bits / 8];
+                let shift = 8 - bits - (x * bits % 8);
+                dst[y * width + x] = ((byte >> shift) & mask) * scale;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read eight-bit samples into a newly allocated image.
+fn read_png_u8<const C: usize>(file_path: impl AsRef<Path>) -> Result<Image<u8, C>, IoError> {
+    let mut reader = open_png(file_path, C)?;
+    let (mut img, _) = alloc_png_output::<_, u8, C>(&reader, BitDepth::Eight)?;
+    read_png_frame(&mut reader, img.as_slice_mut(), C)?;
     Ok(img)
 }
 
-// Reads a 16-bit PNG file (big-endian samples) into a newly allocated image.
+/// Read a 16-bit PNG file (big-endian samples) into a newly allocated image.
 fn read_png_u16<const C: usize>(file_path: impl AsRef<Path>) -> Result<Image<u16, C>, IoError> {
-    let mut reader = open_png(file_path)?;
+    let mut reader = open_png(file_path, C)?;
     let (mut img, buffer_size) = alloc_png_output::<_, u16, C>(&reader, BitDepth::Sixteen)?;
     let mut buf = try_alloc_zeroed::<u8>(buffer_size)?;
     reader
@@ -307,7 +395,7 @@ fn read_png_u16<const C: usize>(file_path: impl AsRef<Path>) -> Result<Image<u16
     Ok(img)
 }
 
-// Utility function to decode png files from raw bytes
+/// Decode a PNG into a caller-provided buffer after checking its dimensions and format.
 fn decode_png_impl(
     src: &[u8],
     dst: &mut [u8],
@@ -315,10 +403,7 @@ fn decode_png_impl(
     channels: usize,
     bit_depth: BitDepth,
 ) -> Result<(), IoError> {
-    let cursor = Cursor::new(src);
-    let mut reader = Decoder::new(cursor)
-        .read_info()
-        .map_err(|e| IoError::PngDecodeError(e.to_string()))?;
+    let mut reader = png_reader(Cursor::new(src), Some(channels))?;
 
     let image_info = reader.info();
     if image_info.size() != (image_size.width as u32, image_size.height as u32) {
@@ -336,11 +421,7 @@ fn decode_png_impl(
         return Err(IoError::InvalidBufferSize(dst.len(), buffer_size));
     }
 
-    let _ = reader
-        .next_frame(dst)
-        .map_err(|e| IoError::PngDecodeError(e.to_string()))?;
-
-    Ok(())
+    read_png_frame(&mut reader, dst, channels)
 }
 
 /// Writes the given PNG _(rgb8)_ data to the given file path.
@@ -670,6 +751,140 @@ pub fn encode_image_png_gray16_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Three pixels per row exercise padding between packed scanlines.
+    fn sample_png(
+        color: ColorType,
+        depth: BitDepth,
+        transparency: Option<&[u8]>,
+    ) -> Result<Vec<u8>, png::EncodingError> {
+        let mut bytes = Vec::new();
+        let mut encoder = Encoder::new(&mut bytes, 3, 2);
+        encoder.set_color(color);
+        encoder.set_depth(depth);
+        if color == ColorType::Indexed {
+            encoder.set_palette([255, 0, 0, 0, 255, 0].as_slice());
+        }
+        if let Some(alpha) = transparency {
+            encoder.set_trns(alpha);
+        }
+        // The two rows contain [0, 1, 0] and [1, 0, 1].
+        let data: &[u8] = match depth {
+            BitDepth::One => &[0x40, 0xa0],
+            BitDepth::Two => &[0x10, 0x44],
+            BitDepth::Four => &[0x01, 0x00, 0x10, 0x10],
+            BitDepth::Eight => &[0, 1, 0, 1, 0, 1],
+            BitDepth::Sixteen => unreachable!(),
+        };
+        encoder.write_header()?.write_image_data(data)?;
+        Ok(bytes)
+    }
+
+    #[test]
+    fn palette_png_colors_and_indices() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("palette.png");
+        let size = ImageSize::from([3, 2]);
+        let mut rgb = Rgb8::from_size_val(size, 0)?;
+        let mut rgba = Rgba8::from_size_val(size, 0)?;
+        let mut mono = Gray8::from_size_val(size, 0)?;
+        for depth in [
+            BitDepth::One,
+            BitDepth::Two,
+            BitDepth::Four,
+            BitDepth::Eight,
+        ] {
+            for transparency in [None, Some([128].as_slice())] {
+                let bytes = sample_png(ColorType::Indexed, depth, transparency)?;
+                let layout = decode_image_png_layout(&bytes)?;
+                assert_eq!(layout.channels, if transparency.is_some() { 4 } else { 3 });
+                assert_eq!(layout.pixel_format, PixelFormat::U8);
+                decode_image_png_rgb8(&bytes, &mut rgb)?;
+                decode_image_png_rgba8(&bytes, &mut rgba)?;
+                decode_image_png_mono8(&bytes, &mut mono)?;
+                let alpha = if transparency.is_some() { 128 } else { 255 };
+                assert_eq!(rgb.as_slice(), [255, 0, 0, 0, 255, 0].repeat(3));
+                assert_eq!(
+                    rgba.as_slice(),
+                    [255, 0, 0, alpha, 0, 255, 0, 255].repeat(3)
+                );
+                assert_eq!(mono.as_slice(), &[0, 1, 0, 1, 0, 1]);
+
+                fs::write(&path, &bytes)?;
+                assert_eq!(read_image_png_rgb8(&path)?.as_slice(), rgb.as_slice());
+                assert_eq!(read_image_png_rgba8(&path)?.as_slice(), rgba.as_slice());
+                assert_eq!(read_image_png_mono8(&path)?.as_slice(), mono.as_slice());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_gray_png_scales_samples_to_u8() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gray.png");
+        let mut gray = Gray8::from_size_val([3, 2].into(), 255)?;
+        for (depth, one) in [
+            (BitDepth::One, 255),
+            (BitDepth::Two, 85),
+            (BitDepth::Four, 17),
+        ] {
+            let bytes = sample_png(ColorType::Grayscale, depth, None)?;
+            let layout = decode_image_png_layout(&bytes)?;
+            assert_eq!(layout.channels, 1);
+            assert_eq!(layout.pixel_format, PixelFormat::U8);
+            decode_image_png_mono8(&bytes, &mut gray)?;
+            assert_eq!(gray.as_slice(), &[0, one, 0, one, 0, one]);
+            fs::write(&path, &bytes)?;
+            assert_eq!(read_image_png_mono8(&path)?.as_slice(), gray.as_slice());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adam7_palette_and_gray_match_non_interlaced() -> Result<(), Box<dyn std::error::Error>> {
+        let palette = include_bytes!("../../../tests/data/adam7-palette-trns.png");
+        let gray = include_bytes!("../../../tests/data/adam7-gray2.png");
+
+        // Both 9x9 fixtures cover all seven passes. In row-major order the
+        // samples cycle through 0, 1, 2, 3 in runs of five, across row edges.
+        let mut rows = [[0u8; 3]; 9];
+        for (y, row) in rows.iter_mut().enumerate() {
+            for x in 0..9 {
+                let sample = ((9 * y + x) / 5 % 4) as u8;
+                row[x / 4] |= sample << (6 - 2 * (x % 4));
+            }
+        }
+        let non_interlaced = |color| -> Result<Vec<u8>, png::EncodingError> {
+            let mut bytes = Vec::new();
+            let mut encoder = Encoder::new(&mut bytes, 9, 9);
+            encoder.set_color(color);
+            encoder.set_depth(BitDepth::Two);
+            if color == ColorType::Indexed {
+                encoder.set_palette([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0].as_slice());
+                encoder.set_trns([0, 128].as_slice());
+            }
+            encoder
+                .write_header()?
+                .write_image_data(rows.as_flattened())?;
+            Ok(bytes)
+        };
+
+        let size = ImageSize::from([9, 9]);
+        let mut expected_rgb = Rgb8::from_size_val(size, 0)?;
+        let mut rgb = Rgb8::from_size_val(size, 255)?;
+        decode_image_png_rgb8(&non_interlaced(ColorType::Indexed)?, &mut expected_rgb)?;
+        decode_image_png_rgb8(palette, &mut rgb)?;
+        assert_eq!(rgb.as_slice(), expected_rgb.as_slice());
+
+        let mut expected_mono = Gray8::from_size_val(size, 0)?;
+        // Packed passes OR bits into the destination, so start with every bit set.
+        let mut mono = Gray8::from_size_val(size, 255)?;
+        decode_image_png_mono8(&non_interlaced(ColorType::Grayscale)?, &mut expected_mono)?;
+        decode_image_png_mono8(gray, &mut mono)?;
+        assert_eq!(mono.as_slice(), expected_mono.as_slice());
+        Ok(())
+    }
 
     fn crc32(data: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;

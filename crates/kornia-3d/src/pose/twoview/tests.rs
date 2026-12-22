@@ -1,7 +1,10 @@
 use super::ransac::*;
 use super::*;
+use crate::ransac::engine::plan::SamplerPlan;
+use crate::ransac::engine::Termination;
 use crate::ransac::residuals::{coeffs, sampson, split_xy, transfer, Soa};
 use crate::ransac::test_rng::XorShift;
+use crate::ransac::{Guidance, GuidanceError, ProsacParams, Sampling, Scores};
 use rand::{
     rngs::{ChaCha12Rng, StdRng},
     SeedableRng,
@@ -356,8 +359,24 @@ fn test_ransac_fundamental_invalid_input() {
 #[test]
 fn test_ransac_confidence_validation_and_defaults() {
     let (x1, x2, _, _, _) = synthetic_two_view(20, 0.0, 0);
-    assert_eq!(RansacParams::default().confidence, 0.9999);
-    assert_eq!(TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC.confidence, 0.99);
+    // Epipolar presets stop later than the textbook 0.9999 (#1463); the
+    // homography presets keep their own budget and confidence.
+    let d = RansacParams::default();
+    assert_eq!((d.confidence, d.max_iterations), (0.999999, 1000));
+    assert_eq!(d.threshold, 0.5);
+    let es = RansacParams::DEFAULT_ESSENTIAL;
+    assert_eq!(
+        (es.confidence, es.max_iterations, es.threshold),
+        (0.999999, 1000, 0.75)
+    );
+    assert_eq!(RansacParams::DEFAULT_NORMALIZED.threshold, 7.5e-4);
+    let h = RansacParams::DEFAULT_HOMOGRAPHY;
+    assert_eq!(
+        (h.confidence, h.max_iterations, h.threshold),
+        (0.9999, 2000, 16.0)
+    );
+    let e = TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC;
+    assert_eq!((e.confidence, e.max_iterations), (0.99, 2000));
 
     for confidence in [0.0, 1.0, f64::NAN, f64::INFINITY] {
         let params = RansacParams {
@@ -430,8 +449,8 @@ fn test_ransac_essential_5pt_normalized_recovers_known_e() {
 
 #[test]
 fn test_ransac_confidence_monotonically_increases_adaptive_cap() {
-    let low = crate::ransac::engine::adaptive_max_iters(25, 100, 7, 0.99, 1_000_000);
-    let high = crate::ransac::engine::adaptive_max_iters(25, 100, 7, 0.999_999, 1_000_000);
+    let low = crate::ransac::engine::adaptive_max_iters(25, 100, 7, 0.99, 1_000_000, 1.0);
+    let high = crate::ransac::engine::adaptive_max_iters(25, 100, 7, 0.999_999, 1_000_000, 1.0);
     assert!(high > low, "high-confidence cap {high} must exceed {low}");
 }
 
@@ -1880,9 +1899,11 @@ fn homography_refit_returns_its_own_mask() -> Result<(), TwoViewError> {
     };
     let plain = ransac_homography(&x1, &x2, &plain_params)?;
     let refit = ransac_homography(&x1, &x2, &refit_params)?;
-    // The noisy minimal fit leaves room for the DLT: it is kept because it
-    // beats the four-point winner on all matches (more inliers, or as many
-    // with a lower residual sum).
+    // The noisy minimal fit leaves room for the refits (annealed DLT local
+    // optimization, then the final DLT on the tight set, which is returned
+    // whether or not it scores better); on these matches the result beats
+    // the four-point winner (more inliers, or as many with a lower residual
+    // sum).
     assert_ne!(refit.model, plain.model, "DLT refit was not kept");
     assert!(
         refit.inlier_count > plain.inlier_count
@@ -2276,7 +2297,8 @@ fn describes_its_model(
 
 /// With `refit`, local optimization runs during sampling: its polished
 /// support tightens the adaptive cap, so the run stops earlier than plain
-/// RANSAC with the same seed, and returns at least as many inliers.
+/// RANSAC with the same seed, and returns about as many inliers (the final
+/// polish may trade a few marginal ones).
 #[test]
 fn lo_ransac_polishes_during_sampling_and_stops_earlier() -> Result<(), TwoViewError> {
     let (x1, x2) = two_view_with_outliers(180, 120, 1.0, 7);
@@ -2288,6 +2310,7 @@ fn lo_ransac_polishes_during_sampling_and_stops_earlier() -> Result<(), TwoViewE
         confidence: 0.9999,
         random_seed: Some(3),
         refit: false,
+        auto_refit: false,
     };
     let lo = RansacParams {
         refit: true,
@@ -2332,12 +2355,58 @@ fn lo_ransac_polishes_during_sampling_and_stops_earlier() -> Result<(), TwoViewE
         plain.num_iterations > 50,
         "E: LO must start during sampling"
     );
-    assert!(polished.inlier_count >= plain.inlier_count);
+    // The final Cauchy polish is returned even when a few marginal matches
+    // leave the threshold band (here 167 → 164 of 180 inliers).
+    assert!(polished.inlier_count * 100 >= plain.inlier_count * 95);
     assert!(
         polished.num_iterations < plain.num_iterations,
         "E: the cap did not see LO"
     );
     assert!(describes_its_model(&polished, &x1, &x2, 1.0, sampson_e));
+    Ok(())
+}
+
+/// The fundamental and essential presets start local optimization at draw
+/// 25: on a scene where plain RANSAC needs more draws, the polished support
+/// of that first local optimization is enough for the adaptive stop, so the
+/// run with `refit` ends at exactly that draw. With a later start it would
+/// end where plain RANSAC does, or at the later start.
+#[test]
+fn lo_ransac_starts_at_draw_25_for_fundamental_and_essential() -> Result<(), TwoViewError> {
+    let start = crate::ransac::engine::lo::EARLY_LO_START_DRAWS;
+    let (_, _, _, _, k) = synthetic_two_view(1, 0.0, 7);
+    let (f1, f2) = two_view_with_outliers(270, 30, 1.0, 7);
+    let (e1, e2) = two_view_with_outliers(240, 60, 1.0, 7);
+    for seed in 0..3 {
+        let base = RansacParams {
+            threshold: 1.0,
+            min_inliers: 8,
+            max_iterations: 2000,
+            confidence: 0.99,
+            random_seed: Some(seed),
+            refit: false,
+            auto_refit: false,
+        };
+        let lo = RansacParams {
+            refit: true,
+            ..base
+        };
+        for (name, plain, polished) in [
+            (
+                "F",
+                ransac_fundamental(&f1, &f2, &base)?.num_iterations,
+                ransac_fundamental(&f1, &f2, &lo)?.num_iterations,
+            ),
+            (
+                "E",
+                ransac_essential_5pt(&e1, &e2, &k, &k, &base)?.num_iterations,
+                ransac_essential_5pt(&e1, &e2, &k, &k, &lo)?.num_iterations,
+            ),
+        ] {
+            assert!(plain > start, "{name} seed {seed}: {plain} draws");
+            assert_eq!(polished, start, "{name} seed {seed}");
+        }
+    }
     Ok(())
 }
 
@@ -2350,12 +2419,15 @@ fn lo_ransac_polishes_a_short_run_once_sampling_stops() -> Result<(), TwoViewErr
     let (x1, x2) = two_view_with_outliers(270, 30, 1.0, 7);
     for seed in 0..3 {
         let base = RansacParams {
-            threshold: 1.0,
+            // Three times the noise: a minimal model keeps most inliers, so
+            // the adaptive stop ends the run before the start draw.
+            threshold: 3.0,
             min_inliers: 8,
             max_iterations: 2000,
             confidence: 0.99,
             random_seed: Some(seed),
             refit: false,
+            auto_refit: false,
         };
         let plain = ransac_fundamental(&x1, &x2, &base)?;
         let polished = ransac_fundamental(
@@ -2367,7 +2439,7 @@ fn lo_ransac_polishes_a_short_run_once_sampling_stops() -> Result<(), TwoViewErr
             },
         )?;
         assert!(
-            plain.num_iterations < crate::ransac::engine::lo::LO_START_DRAWS,
+            plain.num_iterations < crate::ransac::engine::lo::EARLY_LO_START_DRAWS,
             "seed {seed}: the run must stop before LO can start ({} draws)",
             plain.num_iterations
         );
@@ -2573,15 +2645,54 @@ fn estimate_with_rng_falls_back_to_a_custom_solvers_estimate() -> Result<(), Two
 /// RANSAC settings with few enough draws that the winning mask depends on the
 /// seed, so a test can tell which RNG an estimator drew from. The threshold
 /// is fixed at 1 px: at the 0.5 px default every seed finds the same mask on
-/// these scenes.
+/// these scenes. The confidence is fixed at 0.9999 so the adaptive bound
+/// stops some runs early; at the default 0.999999 both seeds of the essential
+/// case run all 30 draws and agree.
 fn seed_sensitive(random_seed: Option<u64>) -> RansacParams {
     RansacParams {
         max_iterations: 30,
         threshold: 1.0,
         refit: false,
         random_seed,
+        confidence: 0.9999,
         ..RansacParams::default()
     }
+}
+
+/// With 15 inliers, inner LO anneals directly (too few to subsample),
+/// but DEGENSAC can still draw homographies. The injected RNG therefore
+/// detects recovery even when no candidate changes the returned matrix.
+#[test]
+fn only_full_f_refinement_draws_degensac_samples() -> Result<(), TwoViewError> {
+    let sc = ry5_scene_with_outliers();
+    for solve in [
+        ransac_fundamental_with_rng::<ChaCha12Rng>,
+        ransac_fundamental_8point_with_rng::<ChaCha12Rng>,
+    ] {
+        let position = |max_iterations, refit, auto_refit| -> Result<_, TwoViewError> {
+            let mut rng = ChaCha12Rng::seed_from_u64(4);
+            let params = RansacParams {
+                max_iterations,
+                threshold: 10.0,
+                refit,
+                auto_refit,
+                ..RansacParams::DEFAULT
+            };
+            let fit = solve(&sc.x1[..15], &sc.x2[..15], &params, &mut rng)?;
+            assert_eq!(fit.inlier_count, 15);
+            Ok(rng.get_word_pos())
+        };
+        for cap in [50, 51, 150, 151] {
+            let raw = position(cap, false, false)?;
+            let full = position(cap, true, false)?;
+            assert!(full > raw);
+            assert_eq!(
+                position(cap, true, true)?,
+                if cap <= 150 { raw } else { full }
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Each built-in solver's `estimate_with_rng` draws from the injected RNG:
@@ -2674,4 +2785,371 @@ fn estimate_with_rng_seeds_the_homography_arm_from_the_injected_rng() -> Result<
         expected.model.to_cols_array().map(f64::to_bits)
     );
     Ok(())
+}
+
+/// The Ry5 cameras looking at 100 points of the plane z = 3 (in the first
+/// camera's frame), with ±0.25 px noise, then 20 uniformly random outliers.
+fn planar_scene_with_outliers() -> Ry5Scene {
+    let base = ry5_scene_with_outliers();
+    let (fx, cx, cy, noise_px) = (500.0_f64, 320.0_f64, 240.0_f64, 0.5_f64);
+    let mut lcg: u64 = 98765432109876543;
+    let mut x1 = Vec::new();
+    let mut x2 = Vec::new();
+    for _ in 0..100 {
+        let p1 = Vec3F64::new(
+            (lcg_next(&mut lcg) - 0.5) * 4.0,
+            (lcg_next(&mut lcg) - 0.5) * 3.0,
+            3.0,
+        );
+        let p2 = base.r * p1 + base.t;
+        let mut jitter = || (lcg_next(&mut lcg) - 0.5) * noise_px;
+        x1.push(Vec2F64::new(
+            p1.x / p1.z * fx + cx + jitter(),
+            p1.y / p1.z * fx + cy + jitter(),
+        ));
+        x2.push(Vec2F64::new(
+            p2.x / p2.z * fx + cx + jitter(),
+            p2.y / p2.z * fx + cy + jitter(),
+        ));
+    }
+    for _ in 0..20 {
+        x1.push(Vec2F64::new(
+            lcg_next(&mut lcg) * 640.0,
+            lcg_next(&mut lcg) * 480.0,
+        ));
+        x2.push(Vec2F64::new(
+            lcg_next(&mut lcg) * 640.0,
+            lcg_next(&mut lcg) * 480.0,
+        ));
+    }
+    Ry5Scene { x1, x2, ..base }
+}
+
+/// `a` and `b` are the same result, bit for bit, or the same error.
+fn assert_same_result(
+    a: &Result<RansacResult<Mat3F64>, TwoViewError>,
+    b: &Result<RansacResult<Mat3F64>, TwoViewError>,
+    what: &str,
+) {
+    match (a, b) {
+        (Ok(a), Ok(b)) => {
+            let bits = |m: &Mat3F64| m.to_cols_array().map(f64::to_bits);
+            assert_eq!(bits(&a.model), bits(&b.model), "{what}: model");
+            assert_eq!(a.inliers, b.inliers, "{what}: inliers");
+            assert_eq!(a.inlier_count, b.inlier_count, "{what}: inlier_count");
+            assert_eq!(
+                a.residual_sum.to_bits(),
+                b.residual_sum.to_bits(),
+                "{what}: residual_sum"
+            );
+            assert_eq!(a.num_iterations, b.num_iterations, "{what}: iterations");
+            assert_eq!(a.termination_reason, b.termination_reason, "{what}: reason");
+        }
+        (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}"), "{what}"),
+        _ => panic!("{what}: {a:?} vs {b:?}"),
+    }
+}
+
+/// Normalized coordinates `K⁻¹ · [u, v, 1]ᵀ` of pixel points.
+fn normalized(points: &[Vec2F64], k: &Mat3F64) -> Vec<Vec2F64> {
+    let k_inv = k.inverse();
+    points
+        .iter()
+        .map(|p| {
+            let h = k_inv * Vec3F64::new(p.x, p.y, 1.0);
+            Vec2F64::new(h.x / h.z, h.y / h.z)
+        })
+        .collect()
+}
+
+fn prosac(scores: &[f64]) -> Guidance<'_> {
+    Guidance {
+        sampling: Sampling::Prosac(ProsacParams::DEFAULT),
+        scores: Some(Scores::LowerIsBetter(scores)),
+    }
+}
+
+#[test]
+fn guided_default_matches_base_for_every_two_view_preset() {
+    let s = ry5_scene_with_outliers();
+    let plane = planar_scene_with_outliers();
+    let (n1, n2) = (normalized(&s.x1, &s.k), normalized(&s.x2, &s.k));
+    let g = Guidance::default();
+    for seed in 0..3 {
+        let with_seed = |p: RansacParams| RansacParams {
+            random_seed: Some(seed),
+            ..p
+        };
+        let f = with_seed(RansacParams::DEFAULT);
+        assert_same_result(
+            &ransac_fundamental(&s.x1, &s.x2, &f),
+            &ransac_fundamental_guided(&s.x1, &s.x2, &f, &g),
+            "F7",
+        );
+        assert_same_result(
+            &ransac_fundamental_8point(&s.x1, &s.x2, &f),
+            &ransac_fundamental_8point_guided(&s.x1, &s.x2, &f, &g),
+            "F8",
+        );
+        let e = with_seed(RansacParams::DEFAULT_ESSENTIAL);
+        assert_same_result(
+            &ransac_essential_5pt(&s.x1, &s.x2, &s.k, &s.k, &e),
+            &ransac_essential_5pt_guided(&s.x1, &s.x2, &s.k, &s.k, &e, &g),
+            "E5",
+        );
+        let en = with_seed(RansacParams::DEFAULT_NORMALIZED);
+        assert_same_result(
+            &ransac_essential_5pt_normalized(&n1, &n2, &en),
+            &ransac_essential_5pt_normalized_guided(&n1, &n2, &en, &g),
+            "E5 normalized",
+        );
+        let h = with_seed(RansacParams::DEFAULT_HOMOGRAPHY);
+        let base = ransac_homography(&plane.x1, &plane.x2, &h);
+        assert!(
+            base.as_ref().is_ok_and(|r| r.inlier_count >= 95),
+            "{base:?}"
+        );
+        assert_same_result(
+            &base,
+            &ransac_homography_guided(&plane.x1, &plane.x2, &h, &g),
+            "H",
+        );
+    }
+}
+
+#[test]
+fn only_homography_defaults_to_prosac_with_scores() {
+    let plane = planar_scene_with_outliers();
+    let scores: Vec<_> = (0..plane.x1.len()).map(|i| i as f64).collect();
+    let automatic = Guidance {
+        scores: Some(Scores::LowerIsBetter(&scores)),
+        ..Guidance::default()
+    };
+    let (a, b) = (&plane.x1, &plane.x2);
+    let fit =
+        |g: &Guidance<'_>| ransac_homography_guided(a, b, &RansacParams::DEFAULT_HOMOGRAPHY, g);
+    let ranked = fit(&prosac(&scores));
+    assert!(ranked.is_ok());
+    assert_same_result(&ranked, &fit(&automatic), "scored H");
+    let uniform = Guidance {
+        sampling: Sampling::Uniform,
+        ..automatic
+    };
+    for result in [
+        fit(&uniform),
+        ransac_fundamental_guided(a, b, &RansacParams::DEFAULT, &automatic),
+        ransac_essential_5pt_normalized_guided(a, b, &RansacParams::DEFAULT_NORMALIZED, &automatic),
+    ] {
+        assert!(matches!(
+            result,
+            Err(TwoViewError::Guidance(
+                crate::ransac::GuidanceError::UnexpectedScores
+            ))
+        ));
+    }
+}
+
+#[test]
+fn prosac_ranks_inliers_first_and_recovers_the_scene() {
+    let s = ry5_scene_with_outliers();
+    let scores: Vec<f64> = (0..s.x1.len()).map(|i| i as f64).collect();
+    let budget = |p: RansacParams| RansacParams {
+        max_iterations: 50,
+        ..p
+    };
+    let f = ransac_fundamental_guided(
+        &s.x1,
+        &s.x2,
+        &budget(RansacParams::DEFAULT),
+        &prosac(&scores),
+    )
+    .unwrap();
+    assert!(f.inlier_count >= 95, "F: {}", f.inlier_count);
+    let e = ransac_essential_5pt_guided(
+        &s.x1,
+        &s.x2,
+        &s.k,
+        &s.k,
+        &budget(RansacParams::DEFAULT_ESSENTIAL),
+        &prosac(&scores),
+    )
+    .unwrap();
+    assert!(e.inlier_count >= 95, "E: {}", e.inlier_count);
+}
+
+#[test]
+fn guided_rng_replays_seeded_prosac() {
+    let scene = ry5_scene_with_outliers();
+    let plane = planar_scene_with_outliers();
+    let g = Guidance {
+        sampling: Sampling::Prosac(ProsacParams::DEFAULT),
+        scores: None,
+    };
+    let f = RansacParams::DEFAULT;
+    let e = RansacParams::DEFAULT_ESSENTIAL;
+    let h = RansacParams::DEFAULT_HOMOGRAPHY;
+    let rng = || StdRng::seed_from_u64(0);
+    let (a, b, k) = (&scene.x1, &scene.x2, &scene.k);
+    let (na, nb) = (normalized(a, k), normalized(b, k));
+    let mut supplied = rng();
+    let ignored_seed = RansacParams {
+        random_seed: Some(100),
+        ..f
+    };
+    assert_same_result(
+        &ransac_fundamental_guided(a, b, &f, &g),
+        &ransac_fundamental_guided_with_rng(a, b, &ignored_seed, &g, &mut supplied),
+        "F7",
+    );
+    assert_ne!(
+        rand::Rng::next_u64(&mut supplied),
+        rand::Rng::next_u64(&mut rng())
+    );
+    assert_same_result(
+        &ransac_fundamental_8point_guided(a, b, &f, &g),
+        &ransac_fundamental_8point_guided_with_rng(a, b, &f, &g, &mut rng()),
+        "F8",
+    );
+    assert_same_result(
+        &ransac_essential_5pt_guided(a, b, k, k, &e, &g),
+        &ransac_essential_5pt_guided_with_rng(a, b, k, k, &e, &g, &mut rng()),
+        "E",
+    );
+    assert_same_result(
+        &ransac_essential_5pt_normalized_guided(&na, &nb, &e, &g),
+        &ransac_essential_5pt_normalized_guided_with_rng(&na, &nb, &e, &g, &mut rng()),
+        "normalized E",
+    );
+    assert_same_result(
+        &ransac_homography_guided(&plane.x1, &plane.x2, &h, &g),
+        &ransac_homography_guided_with_rng(&plane.x1, &plane.x2, &h, &g, &mut rng()),
+        "H",
+    );
+}
+
+#[test]
+fn presorted_prosac_matches_explicit_ranking() {
+    let scene = ry5_scene_with_outliers();
+    let plane = planar_scene_with_outliers();
+    let scores: Vec<_> = (0..scene.x1.len()).map(|i| i as f64).collect();
+    let ranked = prosac(&scores);
+    let ordered = Guidance {
+        scores: None,
+        ..ranked
+    };
+    let f = RansacParams::DEFAULT;
+    let e = RansacParams::DEFAULT_ESSENTIAL;
+    let h = RansacParams::DEFAULT_HOMOGRAPHY;
+    for solve in [ransac_fundamental_guided, ransac_fundamental_8point_guided] {
+        assert_same_result(
+            &solve(&scene.x1, &scene.x2, &f, &ordered),
+            &solve(&scene.x1, &scene.x2, &f, &ranked),
+            "F",
+        );
+    }
+    let essential = |g: &Guidance<'_>| {
+        ransac_essential_5pt_guided(&scene.x1, &scene.x2, &scene.k, &scene.k, &e, g)
+    };
+    assert_same_result(&essential(&ordered), &essential(&ranked), "E");
+    assert_same_result(
+        &ransac_homography_guided(&plane.x1, &plane.x2, &h, &ordered),
+        &ransac_homography_guided(&plane.x1, &plane.x2, &h, &ranked),
+        "H",
+    );
+}
+
+#[test]
+fn prosac_with_reversed_scores_still_terminates_with_a_result_or_failure() {
+    let s = ry5_scene_with_outliers();
+    let scores: Vec<f64> = (0..s.x1.len()).map(|i| -(i as f64)).collect();
+    for max_iterations in [10, 100, 1000] {
+        let params = RansacParams {
+            max_iterations,
+            ..RansacParams::DEFAULT
+        };
+        let res = ransac_fundamental_guided(&s.x1, &s.x2, &params, &prosac(&scores));
+        assert!(
+            matches!(res, Ok(_) | Err(TwoViewError::RansacFailure)),
+            "{res:?}"
+        );
+    }
+}
+
+#[test]
+fn two_view_cap_takes_lambda_from_the_plan() {
+    let scores = vec![0.0; 120];
+    let params = RansacParams {
+        max_iterations: 10_000,
+        confidence: 0.999_999,
+        ..RansacParams::DEFAULT
+    };
+    for (lambda, stop) in [(0.0, 45), (0.25, 199), (1.0, 45)] {
+        let guidance = Guidance {
+            sampling: Sampling::Prosac(ProsacParams {
+                uniform_fraction: lambda,
+                ..ProsacParams::DEFAULT
+            }),
+            scores: Some(Scores::LowerIsBetter(&scores)),
+        };
+        let plan = SamplerPlan::new(&guidance, 120, 7, None).unwrap();
+        let mut cap = two_view_cap(&params, 120, 7, &plan);
+        cap.on_new_best(100, 1);
+        assert!(!cap.done(stop - 1) && cap.done(stop), "lambda {lambda}");
+    }
+}
+
+/// A run whose best model never reaches `min_inliers` fails, but it need
+/// not have used its whole budget: here full support (all 10 matches) stops
+/// the loop after the first draws. Failed runs therefore report no
+/// iteration count, rather than the budget.
+#[test]
+fn failure_can_stop_before_the_budget() {
+    let s = ry5_scene_with_outliers();
+    let (x1, x2) = (&s.x1[..10], &s.x2[..10]);
+    let params = RansacParams {
+        max_iterations: 1000,
+        min_inliers: 15,
+        threshold: 2.0,
+        ..RansacParams::DEFAULT
+    };
+    assert!(matches!(
+        ransac_fundamental(x1, x2, &params),
+        Err(TwoViewError::RansacFailure)
+    ));
+}
+
+#[test]
+fn guided_rejects_bad_scores() {
+    let s = ry5_scene_with_outliers();
+    let scores = [0.1, 0.2, 0.3];
+    let res = ransac_fundamental_guided(&s.x1, &s.x2, &RansacParams::DEFAULT, &prosac(&scores));
+    assert!(
+        matches!(
+            res,
+            Err(TwoViewError::Guidance(
+                GuidanceError::ScoresLengthMismatch {
+                    expected: 120,
+                    got: 3
+                }
+            ))
+        ),
+        "{res:?}"
+    );
+}
+
+#[test]
+fn guided_zero_budget_does_not_panic() {
+    let s = ry5_scene_with_outliers();
+    let scores: Vec<f64> = (0..s.x1.len()).map(|i| i as f64).collect();
+    let params = RansacParams {
+        max_iterations: 0,
+        ..RansacParams::DEFAULT
+    };
+    let base = ransac_fundamental(&s.x1, &s.x2, &params);
+    let guided = ransac_fundamental_guided(&s.x1, &s.x2, &params, &prosac(&scores));
+    assert_eq!(
+        std::mem::discriminant(&base),
+        std::mem::discriminant(&guided)
+    );
+    assert_eq!(format!("{:?}", base.err()), format!("{:?}", guided.err()));
 }

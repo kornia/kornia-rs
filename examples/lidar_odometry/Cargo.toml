@@ -17,4 +17,11 @@ publish = false
 argh = { workspace = true }
 kornia-3d = { workspace = true }
 kornia-algebra = { workspace = true }
+lidar_common = { path = "../lidar_common" }
+rayon = { workspace = true, optional = true }
 serde_json = { workspace = true }
+
+[features]
+default = ["rayon"]
+# Parallel kornia-3d paths; --no-default-features builds the serial example.
+rayon = ["dep:rayon", "kornia-3d/rayon", "lidar_common/rayon"]

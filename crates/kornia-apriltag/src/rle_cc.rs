@@ -200,7 +200,7 @@ impl RleCC {
         }
 
         let runs_ptr = RunsPtr(self.runs.as_mut_ptr());
-        let src_ptr = PixelPtr(src.as_ptr() as *const u8);
+        let src_ptr = PixelPtr(src.as_ptr());
 
         // Each thread returns (local_row_start: Vec<u32>, actual_count: u32), or `None`
         // if it ran out of slots. local_row_start[iy] is already a GLOBAL index
@@ -234,12 +234,14 @@ impl RleCC {
                         x += 1;
                         // NEON: extend run 16 bytes at a time on aarch64.
                         #[cfg(target_arch = "aarch64")]
+                        // SAFETY: NEON is available on aarch64. The row is in the source,
+                        // and each 16-byte load fits in the row of repr(u8) Pixels.
                         unsafe {
                             use std::arch::aarch64::*;
                             let pv = vdupq_n_u8(pixel as u8);
                             let base_ptr = src_ptr.0.add(row_off);
                             while x + 16 <= width - 1 {
-                                let chunk = vld1q_u8(base_ptr.add(x));
+                                let chunk = vld1q_u8(base_ptr.add(x).cast::<u8>());
                                 if vminvq_u8(vceqq_u8(chunk, pv)) == 0xFF {
                                     x += 16;
                                 } else {
@@ -381,14 +383,17 @@ impl U32Ptr {
 
 /// Read-only Pixel (u8) slice pointer, shareable across Rayon threads.
 #[derive(Copy, Clone)]
-struct PixelPtr(*const u8);
+struct PixelPtr(*const Pixel);
 unsafe impl Send for PixelPtr {}
 unsafe impl Sync for PixelPtr {}
 impl PixelPtr {
+    /// # Safety
+    /// The pointer must still refer to a live, readable Pixel slice and n must
+    /// be within that slice.
     #[inline(always)]
     unsafe fn get(self, n: usize) -> Pixel {
-        // SAFETY: caller ensures n is in-bounds.
-        core::mem::transmute(*self.0.add(n))
+        // SAFETY: The caller guarantees that n identifies a readable Pixel.
+        unsafe { *self.0.add(n) }
     }
 }
 

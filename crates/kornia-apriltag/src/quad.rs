@@ -27,16 +27,21 @@ fn gaussian_kernel() -> &'static [f32] {
     })
 }
 
-/// Per-thread scratch buffers for compute_line_fit_prefix_sums (weights pass + lfps output).
+/// Per-thread scratch buffers for compute_line_fit_prefix_sums (weights pass, shifted lfps output, and origin).
 #[derive(Default)]
 struct LfpWorkspace {
     weights: Vec<f32>,
     lfps: Vec<LineFit>,
+    origin: [f32; 2],
 }
 
 /// Per-thread scratch buffers for quad_segment_maxima (all internal allocations).
 #[derive(Default)]
 struct SegWorkspace {
+    #[cfg_attr(
+        not(any(target_arch = "aarch64", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     soa: Vec<f32>,
     errors: Vec<f32>,
     smoothed_errors: Vec<f32>,
@@ -397,8 +402,8 @@ fn fit_single_quad(
 
         let l0 = w00 * b0 + w01 * b1;
 
-        quad.corners[i].x = lines[i][0] + l0 * a00;
-        quad.corners[i].y = lines[i][1] + l0 * a10;
+        quad.corners[i].x = lfw.origin[0] + (lines[i][0] + l0 * a00);
+        quad.corners[i].y = lfw.origin[1] + (lines[i][1] + l0 * a10);
 
         ControlFlow::Continue(())
     }) {
@@ -473,18 +478,23 @@ fn fit_single_quad(
     Some(quad)
 }
 
-/// Stores prefix sums for weighted line fitting over a set of points.
+/// Stores prefix sums for weighted line fitting over a set of points (relative to cluster origin).
+///
+/// Coordinates are centered at the cluster bounding-box midpoint and accumulated in `f64` before
+/// storing `f32` moments, keeping 4-wide NEON throughput and compact `LineFit` records. This keeps
+/// centered prefix-sum differences accurate up to ~700 working px across (after `downscale_factor`),
+/// trading extreme 1500+ working-px cluster headroom for `aarch64` SIMD speed.
 #[derive(Default, Debug, Clone)]
 struct LineFit {
-    /// Weighted sum of x coordinates ($\sum_i w_i x_i$)
+    /// Weighted sum of shifted x coordinates ($\sum_i w_i (x_i - x_0)$)
     mx: f32,
-    /// Weighted sum of y coordinates ($\sum_i w_i y_i$)
+    /// Weighted sum of shifted y coordinates ($\sum_i w_i (y_i - y_0)$)
     my: f32,
-    /// Weighted sum of squared x coordinates ($\sum_i w_i x_i^2$)
+    /// Weighted sum of squared shifted x coordinates ($\sum_i w_i (x_i - x_0)^2$)
     mxx: f32,
-    /// Weighted sum of x·y products ($\sum_i w_i x_i y_i$)
+    /// Weighted sum of shifted x·y products ($\sum_i w_i (x_i - x_0) (y_i - y_0)$)
     mxy: f32,
-    /// Weighted sum of squared y coordinates ($\sum_i w_i y_i^2$)
+    /// Weighted sum of squared shifted y coordinates ($\sum_i w_i (y_i - y_0)^2$)
     myy: f32,
     /// Total weight ($\sum_i w_i$)
     w: f32,
@@ -492,15 +502,9 @@ struct LineFit {
 
 /// Computes prefix sums for weighted line fitting over a set of gradient information points.
 ///
-/// # Arguments
-///
-/// * `src` - The source image.
-/// * `gradient_infos` - A slice of `GradientInfo` representing the cluster.
-///
-/// # Returns
-///
-/// A vector of `LineFit` structures containing prefix sums for each point.
-// Hot path: fills lfw.weights and lfw.lfps without allocating.
+/// Shifts coordinates by the cluster bounding-box midpoint so second moments stay small
+/// around the cluster center even far from the image origin.
+// Hot path: fills lfw.weights, lfw.lfps, and lfw.origin without allocating.
 fn compute_line_fit_prefix_sums_into(
     src: &Image<Pixel, 1>,
     gradient_infos: &[GradientInfo],
@@ -512,14 +516,29 @@ fn compute_line_fit_prefix_sums_into(
     let n = gradient_infos.len();
     lfw.weights.resize(n, 0.0);
     lfw.lfps.resize_with(n, LineFit::default);
-    // `weights` is only consumed by the NEON path; the scalar path computes weights inline.
-    #[cfg(target_arch = "aarch64")]
-    let weights = &mut lfw.weights;
-    let lfps = &mut lfw.lfps;
+    if gradient_infos.is_empty() {
+        lfw.origin = [0.0, 0.0];
+        return;
+    }
+
+    let mut x_min = gradient_infos[0].pos.x;
+    let mut x_max = x_min;
+    let mut y_min = gradient_infos[0].pos.y;
+    let mut y_max = y_min;
+    for g in &gradient_infos[1..] {
+        x_min = x_min.min(g.pos.x);
+        x_max = x_max.max(g.pos.x);
+        y_min = y_min.min(g.pos.y);
+        y_max = y_max.max(g.pos.y);
+    }
+    let ox_half = x_min + (x_max - x_min) / 2;
+    let oy_half = y_min + (y_max - y_min) / 2;
+    lfw.origin = [ox_half as f32 * 0.5 + 0.5, oy_half as f32 * 0.5 + 0.5];
 
     #[cfg(target_arch = "aarch64")]
     {
         use std::arch::aarch64::*;
+        let weights = &mut lfw.weights;
 
         let mut k = 0;
         while k + 4 <= n {
@@ -559,76 +578,61 @@ fn compute_line_fit_prefix_sums_into(
             }
             k += 1;
         }
-
-        let (mut smx, mut smy, mut smxx, mut smxy, mut smyy, mut sw) =
-            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        for i in 0..n {
-            let w = weights[i];
-            let x = gradient_infos[i].pos.x as f32 * 0.5 + 0.5;
-            let y = gradient_infos[i].pos.y as f32 * 0.5 + 0.5;
-            smx += w * x;
-            smy += w * y;
-            smxx += w * x * x;
-            smxy += w * x * y;
-            smyy += w * y * y;
-            sw += w;
-            lfps[i] = LineFit {
-                mx: smx,
-                my: smy,
-                mxx: smxx,
-                mxy: smxy,
-                myy: smyy,
-                w: sw,
-            };
-        }
-        return;
     }
 
-    #[allow(unreachable_code)]
-    {
-        let (mut smx, mut smy, mut smxx, mut smxy, mut smyy, mut sw) =
-            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        for (i, gi) in gradient_infos.iter().enumerate() {
-            let x = gi.pos.x as f32 * 0.5 + 0.5;
-            let y = gi.pos.y as f32 * 0.5 + 0.5;
-            let ix = x as usize;
-            let iy = y as usize;
-            let w = if ix > 0 && ix + 1 < width && iy > 0 && iy + 1 < height {
-                let gx =
-                    src_slice[iy * width + ix + 1] as i32 - src_slice[iy * width + ix - 1] as i32;
-                let gy = src_slice[(iy + 1) * width + ix] as i32
-                    - src_slice[(iy - 1) * width + ix] as i32;
-                ((gx * gx + gy * gy) as f32).sqrt() + 1.0
-            } else {
-                1.0
-            };
-            smx += w * x;
-            smy += w * y;
-            smxx += w * x * x;
-            smxy += w * x * y;
-            smyy += w * y * y;
-            sw += w;
-            lfps[i] = LineFit {
-                mx: smx,
-                my: smy,
-                mxx: smxx,
-                mxy: smxy,
-                myy: smyy,
-                w: sw,
-            };
-        }
+    let lfps = &mut lfw.lfps;
+    let (mut smx, mut smy, mut smxx, mut smxy, mut smyy, mut sw) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut push_centered = |i: usize, w: f32, pos_x: u32, pos_y: u32| {
+        let w = f64::from(w);
+        let x = (pos_x as i64 - ox_half as i64) as f64 * 0.5;
+        let y = (pos_y as i64 - oy_half as i64) as f64 * 0.5;
+        smx += w * x;
+        smy += w * y;
+        smxx += w * x * x;
+        smxy += w * x * y;
+        smyy += w * y * y;
+        sw += w;
+        lfps[i] = LineFit {
+            mx: smx as f32,
+            my: smy as f32,
+            mxx: smxx as f32,
+            mxy: smxy as f32,
+            myy: smyy as f32,
+            w: sw as f32,
+        };
+    };
+
+    #[cfg(target_arch = "aarch64")]
+    for (i, (&w, gi)) in lfw.weights.iter().zip(gradient_infos).enumerate() {
+        push_centered(i, w, gi.pos.x, gi.pos.y);
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    for (i, gi) in gradient_infos.iter().enumerate() {
+        let ix = (gi.pos.x as f32 * 0.5 + 0.5) as usize;
+        let iy = (gi.pos.y as f32 * 0.5 + 0.5) as usize;
+        let w = if ix > 0 && ix + 1 < width && iy > 0 && iy + 1 < height {
+            let gx = src_slice[iy * width + ix + 1] as i32 - src_slice[iy * width + ix - 1] as i32;
+            let gy =
+                src_slice[(iy + 1) * width + ix] as i32 - src_slice[(iy - 1) * width + ix] as i32;
+            ((gx * gx + gy * gy) as f32).sqrt() + 1.0
+        } else {
+            1.0
+        };
+        push_centered(i, w, gi.pos.x, gi.pos.y);
     }
 }
 
-// Test/compatibility wrapper: allocates fresh vecs.
+// Test/compatibility wrapper: allocates fresh vecs and returns `(lfps, origin)`.
 #[cfg(test)]
 fn compute_line_fit_prefix_sums(
     src: &Image<Pixel, 1>,
     gradient_infos: &[GradientInfo],
-) -> Vec<LineFit> {
+) -> (Vec<LineFit>, [f32; 2]) {
     let mut lfw = LfpWorkspace::default();
     compute_line_fit_prefix_sums_into(src, gradient_infos, &mut lfw);
-    lfw.lfps
+    (lfw.lfps, lfw.origin)
 }
 
 /// Segments the gradient information into four maxima corresponding to the corners of a quadrilateral.
@@ -662,13 +666,7 @@ fn quad_segment_maxima_ws(
         return false;
     }
 
-    let pad = len + 1;
     // Resize scratch buffers — no malloc if capacity already sufficient.
-    seg.soa.resize(6 * pad, 0.0);
-    // Zero the 6 prefix-sum sentinels at index 0 of each sub-array.
-    for k in 0..6usize {
-        seg.soa[k * pad] = 0.0;
-    }
     seg.errors.resize(len, 0.0);
     seg.smoothed_errors.resize(len, 0.0);
     seg.maxima.resize(len, 0);
@@ -688,130 +686,40 @@ fn quad_segment_maxima_ws(
         );
     }
 
-    for k in 0..len {
-        let lk = &lfps[k];
-        seg.soa[k + 1] = lk.mx;
-        seg.soa[pad + k + 1] = lk.my;
-        seg.soa[2 * pad + k + 1] = lk.mxx;
-        seg.soa[3 * pad + k + 1] = lk.mxy;
-        seg.soa[4 * pad + k + 1] = lk.myy;
-        seg.soa[5 * pad + k + 1] = lk.w;
-    }
-
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let pad = len + 1;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let n_f32 = (2 * ws + 1) as f32;
 
     #[cfg(target_arch = "aarch64")]
     {
-        use std::arch::aarch64::*;
-        let p = seg.soa.as_ptr();
-        let ep = seg.errors.as_mut_ptr();
-        let mx_p = p;
-        let my_p = unsafe { p.add(pad) };
-        let mxx_p = unsafe { p.add(2 * pad) };
-        let mxy_p = unsafe { p.add(3 * pad) };
-        let myy_p = unsafe { p.add(4 * pad) };
-        let w_p = unsafe { p.add(5 * pad) };
-
-        let n_v = unsafe { vdupq_n_f32(n_f32) };
-        let four = unsafe { vdupq_n_f32(4.0) };
-        let half = unsafe { vdupq_n_f32(0.5) };
-
-        let mut i = ws;
-        while i + 4 <= inner_end {
-            unsafe {
-                let hi = i + ws + 1;
-                let lo = i - ws;
-                let sw_mx = vsubq_f32(vld1q_f32(mx_p.add(hi)), vld1q_f32(mx_p.add(lo)));
-                let sw_my = vsubq_f32(vld1q_f32(my_p.add(hi)), vld1q_f32(my_p.add(lo)));
-                let sw_mxx = vsubq_f32(vld1q_f32(mxx_p.add(hi)), vld1q_f32(mxx_p.add(lo)));
-                let sw_mxy = vsubq_f32(vld1q_f32(mxy_p.add(hi)), vld1q_f32(mxy_p.add(lo)));
-                let sw_myy = vsubq_f32(vld1q_f32(myy_p.add(hi)), vld1q_f32(myy_p.add(lo)));
-                let sw_w = vsubq_f32(vld1q_f32(w_p.add(hi)), vld1q_f32(w_p.add(lo)));
-                // 2-step Newton-Raphson reciprocal (~32 cycles) vs 5 vdivq_f32 (~70 cycles).
-                let inv_w0 = vrecpeq_f32(sw_w);
-                let inv_w1 = vmulq_f32(vrecpsq_f32(sw_w, inv_w0), inv_w0);
-                let inv_w = vmulq_f32(vrecpsq_f32(sw_w, inv_w1), inv_w1);
-                let ex = vmulq_f32(sw_mx, inv_w);
-                let ey = vmulq_f32(sw_my, inv_w);
-                let cxx = vsubq_f32(vmulq_f32(sw_mxx, inv_w), vmulq_f32(ex, ex));
-                let cxy = vsubq_f32(vmulq_f32(sw_mxy, inv_w), vmulq_f32(ex, ey));
-                let cyy = vsubq_f32(vmulq_f32(sw_myy, inv_w), vmulq_f32(ey, ey));
-                let diff = vsubq_f32(cxx, cyy);
-                let disc = vaddq_f32(vmulq_f32(diff, diff), vmulq_f32(four, vmulq_f32(cxy, cxy)));
-                let eig = vmulq_f32(half, vsubq_f32(vaddq_f32(cxx, cyy), vsqrtq_f32(disc)));
-                vst1q_f32(ep.add(i), vmulq_f32(eig, n_v));
-            }
-            i += 4;
-        }
+        pack_line_fit_soa(lfps, &mut seg.soa, pad);
+        // SAFETY: NEON is baseline on aarch64; `seg.soa` has `6 * pad` elements (`pad = len + 1`)
+        // and `seg.errors` has `len` elements with `ws <= inner_end <= len - ws`.
+        let mut i = unsafe {
+            quad_segment_maxima_neon(&seg.soa, &mut seg.errors, pad, ws, inner_end, n_f32)
+        };
         while i < inner_end {
             fit_line(lfps, i - ws, i + ws, None, seg.errors.get_mut(i), None);
             i += 1;
         }
     }
 
-    // x86_64: AVX2 line-fit error over 8 windows at once. Uses an IEEE-exact
-    // reciprocal (`_mm256_div_ps(1, w)`) — more precise than NEON's Newton-Raphson —
-    // but `mx * (1/w)` still differs from the scalar `fit_line`'s `mx / w` by ≤1 ULP,
-    // so the segment-maxima it feeds can pick a different index on borderline ties.
-    // Acceptable and consistent with the NEON path; covered by the C-parity suite.
+    // x86_64: AVX2 line-fit error over 8 windows at once in `f32`. `mx * (1/w)` can still
+    // differ from the scalar `fit_line`'s `mx / w` by <= 1 ULP,
+    // so segment-maxima can pick an adjacent index on exact borderline ties.
     #[cfg(target_arch = "x86_64")]
     {
         if crate::ops::has_avx2() {
-            use std::arch::x86_64::*;
-            let p = seg.soa.as_ptr();
-            let ep = seg.errors.as_mut_ptr();
-            // SAFETY: AVX2 confirmed by runtime probe; all loads stay within
-            // seg.soa (pad = len+1) and stores within seg.errors (len) because the
-            // SIMD loop is bounded by `i + 8 <= inner_end` and `hi <= len`.
-            unsafe {
-                let mx_p = p;
-                let my_p = p.add(pad);
-                let mxx_p = p.add(2 * pad);
-                let mxy_p = p.add(3 * pad);
-                let myy_p = p.add(4 * pad);
-                let w_p = p.add(5 * pad);
-
-                let n_v = _mm256_set1_ps(n_f32);
-                let four = _mm256_set1_ps(4.0);
-                let halfv = _mm256_set1_ps(0.5);
-                let one = _mm256_set1_ps(1.0);
-
-                let mut i = ws;
-                while i + 8 <= inner_end {
-                    let hi = i + ws + 1;
-                    let lo = i - ws;
-                    let sw = |base: *const f32| {
-                        _mm256_sub_ps(_mm256_loadu_ps(base.add(hi)), _mm256_loadu_ps(base.add(lo)))
-                    };
-                    let sw_mx = sw(mx_p);
-                    let sw_my = sw(my_p);
-                    let sw_mxx = sw(mxx_p);
-                    let sw_mxy = sw(mxy_p);
-                    let sw_myy = sw(myy_p);
-                    let sw_w = sw(w_p);
-
-                    let inv_w = _mm256_div_ps(one, sw_w);
-                    let ex = _mm256_mul_ps(sw_mx, inv_w);
-                    let ey = _mm256_mul_ps(sw_my, inv_w);
-                    let cxx = _mm256_sub_ps(_mm256_mul_ps(sw_mxx, inv_w), _mm256_mul_ps(ex, ex));
-                    let cxy = _mm256_sub_ps(_mm256_mul_ps(sw_mxy, inv_w), _mm256_mul_ps(ex, ey));
-                    let cyy = _mm256_sub_ps(_mm256_mul_ps(sw_myy, inv_w), _mm256_mul_ps(ey, ey));
-                    let diff = _mm256_sub_ps(cxx, cyy);
-                    let disc = _mm256_add_ps(
-                        _mm256_mul_ps(diff, diff),
-                        _mm256_mul_ps(four, _mm256_mul_ps(cxy, cxy)),
-                    );
-                    let eig = _mm256_mul_ps(
-                        halfv,
-                        _mm256_sub_ps(_mm256_add_ps(cxx, cyy), _mm256_sqrt_ps(disc)),
-                    );
-                    _mm256_storeu_ps(ep.add(i), _mm256_mul_ps(eig, n_v));
-                    i += 8;
-                }
-                while i < inner_end {
-                    fit_line(lfps, i - ws, i + ws, None, seg.errors.get_mut(i), None);
-                    i += 1;
-                }
+            pack_line_fit_soa(lfps, &mut seg.soa, pad);
+            // SAFETY: AVX2 confirmed by runtime probe; `seg.soa` has `6 * pad` elements (`pad = len + 1`)
+            // and `seg.errors` has `len` elements with `ws <= inner_end <= len - ws`.
+            let mut i = unsafe {
+                quad_segment_maxima_avx2(&seg.soa, &mut seg.errors, pad, ws, inner_end, n_f32)
+            };
+            while i < inner_end {
+                fit_line(lfps, i - ws, i + ws, None, seg.errors.get_mut(i), None);
+                i += 1;
             }
         } else {
             for i in ws..inner_end {
@@ -958,6 +866,210 @@ fn quad_segment_maxima_ws(
     (best_error / gradient_infos.len() as f32) < config.max_line_fit_mse
 }
 
+/// Packs `LineFit` prefix sums into six contiguous `pad`-strided `f32` arrays with a zero sentinel at index 0.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn pack_line_fit_soa(lfps: &[LineFit], soa: &mut Vec<f32>, pad: usize) {
+    soa.resize(6 * pad, 0.0);
+    for k in 0..6usize {
+        soa[k * pad] = 0.0;
+    }
+    for (k, lk) in lfps.iter().enumerate() {
+        soa[k + 1] = lk.mx;
+        soa[pad + k + 1] = lk.my;
+        soa[2 * pad + k + 1] = lk.mxx;
+        soa[3 * pad + k + 1] = lk.mxy;
+        soa[4 * pad + k + 1] = lk.myy;
+        soa[5 * pad + k + 1] = lk.w;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+/// Computes 4-wide `f32` NEON line-fit errors for `ws..inner_end` and returns the scalar tail start index.
+///
+/// # Safety
+/// Caller must ensure `soa` holds at least `6 * pad` elements (`pad = len + 1`),
+/// `errors` holds at least `len` elements, and `ws <= inner_end <= len - ws`.
+#[target_feature(enable = "neon")]
+unsafe fn quad_segment_maxima_neon(
+    soa: &[f32],
+    errors: &mut [f32],
+    pad: usize,
+    ws: usize,
+    inner_end: usize,
+    n_f32: f32,
+) -> usize {
+    use std::arch::aarch64::*;
+
+    debug_assert!(soa.len() >= 6 * pad && ws <= inner_end && errors.len() >= inner_end + ws);
+    let p = soa.as_ptr();
+    let ep = errors.as_mut_ptr();
+
+    // SAFETY: `soa` has `6 * pad` valid elements, so each channel base stays within `soa`.
+    let (mx_p, my_p, mxx_p, mxy_p, myy_p, w_p) = unsafe {
+        (
+            p,
+            p.add(pad),
+            p.add(2 * pad),
+            p.add(3 * pad),
+            p.add(4 * pad),
+            p.add(5 * pad),
+        )
+    };
+
+    let n_v = vdupq_n_f32(n_f32);
+    let four = vdupq_n_f32(4.0);
+    let half = vdupq_n_f32(0.5);
+
+    let mut i = ws;
+    while i + 4 <= inner_end {
+        let hi = i + ws + 1;
+        let lo = i - ws;
+        // SAFETY: `pad = len + 1`, `ws <= i`, and `i + 4 <= inner_end = len - ws`, so `lo >= 0`
+        // and `hi + 3 <= len < pad`, keeping each 4-lane `f32` load within its sub-array.
+        let (
+            (mx_hi, mx_lo),
+            (my_hi, my_lo),
+            (mxx_hi, mxx_lo),
+            (mxy_hi, mxy_lo),
+            (myy_hi, myy_lo),
+            (w_hi, w_lo),
+        ) = unsafe {
+            (
+                (vld1q_f32(mx_p.add(hi)), vld1q_f32(mx_p.add(lo))),
+                (vld1q_f32(my_p.add(hi)), vld1q_f32(my_p.add(lo))),
+                (vld1q_f32(mxx_p.add(hi)), vld1q_f32(mxx_p.add(lo))),
+                (vld1q_f32(mxy_p.add(hi)), vld1q_f32(mxy_p.add(lo))),
+                (vld1q_f32(myy_p.add(hi)), vld1q_f32(myy_p.add(lo))),
+                (vld1q_f32(w_p.add(hi)), vld1q_f32(w_p.add(lo))),
+            )
+        };
+        let sw_mx = vsubq_f32(mx_hi, mx_lo);
+        let sw_my = vsubq_f32(my_hi, my_lo);
+        let sw_mxx = vsubq_f32(mxx_hi, mxx_lo);
+        let sw_mxy = vsubq_f32(mxy_hi, mxy_lo);
+        let sw_myy = vsubq_f32(myy_hi, myy_lo);
+        let sw_w = vsubq_f32(w_hi, w_lo);
+
+        // 2-step Newton-Raphson reciprocal avoids 5 slow scalar-like `vdivq_f32` divisions.
+        let inv_w0 = vrecpeq_f32(sw_w);
+        let inv_w1 = vmulq_f32(vrecpsq_f32(sw_w, inv_w0), inv_w0);
+        let inv_w = vmulq_f32(vrecpsq_f32(sw_w, inv_w1), inv_w1);
+        let ex = vmulq_f32(sw_mx, inv_w);
+        let ey = vmulq_f32(sw_my, inv_w);
+        let cxx = vsubq_f32(vmulq_f32(sw_mxx, inv_w), vmulq_f32(ex, ex));
+        let cxy = vsubq_f32(vmulq_f32(sw_mxy, inv_w), vmulq_f32(ex, ey));
+        let cyy = vsubq_f32(vmulq_f32(sw_myy, inv_w), vmulq_f32(ey, ey));
+        let diff = vsubq_f32(cxx, cyy);
+        let disc = vaddq_f32(vmulq_f32(diff, diff), vmulq_f32(four, vmulq_f32(cxy, cxy)));
+        let eig = vmulq_f32(half, vsubq_f32(vaddq_f32(cxx, cyy), vsqrtq_f32(disc)));
+        let err4 = vmulq_f32(eig, n_v);
+        // SAFETY: `i + 4 <= inner_end <= len`, so writing 4 `f32` elements stays in `errors[..len]`.
+        unsafe { vst1q_f32(ep.add(i), err4) };
+        i += 4;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+/// Computes 8-wide `f32` AVX2 line-fit errors for `ws..inner_end` and returns the scalar tail start index.
+///
+/// # Safety
+/// Caller must ensure AVX2 is available, `soa` holds at least `6 * pad` elements (`pad = len + 1`),
+/// `errors` holds at least `len` elements, and `ws <= inner_end <= len - ws`.
+#[target_feature(enable = "avx2")]
+unsafe fn quad_segment_maxima_avx2(
+    soa: &[f32],
+    errors: &mut [f32],
+    pad: usize,
+    ws: usize,
+    inner_end: usize,
+    n_f32: f32,
+) -> usize {
+    use std::arch::x86_64::*;
+
+    debug_assert!(soa.len() >= 6 * pad && ws <= inner_end && errors.len() >= inner_end + ws);
+    let p = soa.as_ptr();
+    let ep = errors.as_mut_ptr();
+
+    // SAFETY: `soa` has `6 * pad` valid elements, so each channel base stays within `soa`.
+    let (mx_p, my_p, mxx_p, mxy_p, myy_p, w_p) = unsafe {
+        (
+            p,
+            p.add(pad),
+            p.add(2 * pad),
+            p.add(3 * pad),
+            p.add(4 * pad),
+            p.add(5 * pad),
+        )
+    };
+
+    let n_v = _mm256_set1_ps(n_f32);
+    let four = _mm256_set1_ps(4.0);
+    let halfv = _mm256_set1_ps(0.5);
+    let one = _mm256_set1_ps(1.0);
+
+    let mut i = ws;
+    while i + 8 <= inner_end {
+        let hi = i + ws + 1;
+        let lo = i - ws;
+        // SAFETY: `pad = len + 1`, `ws <= i`, and `i + 8 <= inner_end = len - ws`, so `lo >= 0`
+        // and `hi + 7 <= len < pad`, keeping each 8-lane `f32` load within its sub-array.
+        let (
+            (mx_hi, mx_lo),
+            (my_hi, my_lo),
+            (mxx_hi, mxx_lo),
+            (mxy_hi, mxy_lo),
+            (myy_hi, myy_lo),
+            (w_hi, w_lo),
+        ) = unsafe {
+            (
+                (_mm256_loadu_ps(mx_p.add(hi)), _mm256_loadu_ps(mx_p.add(lo))),
+                (_mm256_loadu_ps(my_p.add(hi)), _mm256_loadu_ps(my_p.add(lo))),
+                (
+                    _mm256_loadu_ps(mxx_p.add(hi)),
+                    _mm256_loadu_ps(mxx_p.add(lo)),
+                ),
+                (
+                    _mm256_loadu_ps(mxy_p.add(hi)),
+                    _mm256_loadu_ps(mxy_p.add(lo)),
+                ),
+                (
+                    _mm256_loadu_ps(myy_p.add(hi)),
+                    _mm256_loadu_ps(myy_p.add(lo)),
+                ),
+                (_mm256_loadu_ps(w_p.add(hi)), _mm256_loadu_ps(w_p.add(lo))),
+            )
+        };
+        let sw_mx = _mm256_sub_ps(mx_hi, mx_lo);
+        let sw_my = _mm256_sub_ps(my_hi, my_lo);
+        let sw_mxx = _mm256_sub_ps(mxx_hi, mxx_lo);
+        let sw_mxy = _mm256_sub_ps(mxy_hi, mxy_lo);
+        let sw_myy = _mm256_sub_ps(myy_hi, myy_lo);
+        let sw_w = _mm256_sub_ps(w_hi, w_lo);
+
+        let inv_w = _mm256_div_ps(one, sw_w);
+        let ex = _mm256_mul_ps(sw_mx, inv_w);
+        let ey = _mm256_mul_ps(sw_my, inv_w);
+        let cxx = _mm256_sub_ps(_mm256_mul_ps(sw_mxx, inv_w), _mm256_mul_ps(ex, ex));
+        let cxy = _mm256_sub_ps(_mm256_mul_ps(sw_mxy, inv_w), _mm256_mul_ps(ex, ey));
+        let cyy = _mm256_sub_ps(_mm256_mul_ps(sw_myy, inv_w), _mm256_mul_ps(ey, ey));
+        let diff = _mm256_sub_ps(cxx, cyy);
+        let disc = _mm256_add_ps(
+            _mm256_mul_ps(diff, diff),
+            _mm256_mul_ps(four, _mm256_mul_ps(cxy, cxy)),
+        );
+        let eig = _mm256_mul_ps(
+            halfv,
+            _mm256_sub_ps(_mm256_add_ps(cxx, cyy), _mm256_sqrt_ps(disc)),
+        );
+        let err8 = _mm256_mul_ps(eig, n_v);
+        // SAFETY: `i + 8 <= inner_end <= len`, so writing 8 `f32` elements stays in `errors[..len]`.
+        unsafe { _mm256_storeu_ps(ep.add(i), err8) };
+        i += 8;
+    }
+    i
+}
+
 // Test/compatibility wrapper: allocates fresh SegWorkspace.
 #[cfg(test)]
 fn quad_segment_maxima(
@@ -1101,10 +1213,134 @@ fn fit_line(
     }
 }
 
+/// Hidden benchmark harness for measuring `quad_segment_maxima_ws` directly.
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub struct QuadSegmentMaximaBench {
+    cluster: Vec<GradientInfo>,
+    lfw: LfpWorkspace,
+    config: FitQuadConfig,
+    seg: SegWorkspace,
+}
+
+#[cfg(feature = "bench-internals")]
+impl QuadSegmentMaximaBench {
+    /// Build a rotated rasterized square-perimeter cluster (`4 * side_px` points)
+    /// and precompute line-fit prefix sums outside the timed loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocating the scratch image fails.
+    pub fn try_new(side_px: usize) -> Result<Self, crate::errors::AprilTagError> {
+        use crate::{segmentation::GradientDirection, utils::Point2d};
+        use kornia_image::ImageSize;
+
+        let side = side_px.max(1);
+        let pad = 64usize;
+        let dim = (side as f64 * std::f64::consts::SQRT_2).ceil() as usize + 2 * pad;
+        let size = ImageSize {
+            width: dim,
+            height: dim,
+        };
+        let mut img = Image::<Pixel, 1>::from_size_val(size, Pixel::White)?;
+
+        // 25-degree rotated square gives realistic staircase quantization (~40-215 raw
+        // maxima capped by max_nmaxima=10) so it avoids degenerate zero-error rounding artifacts.
+        let theta = 25.0f64.to_radians();
+        let (sin_t, cos_t) = theta.sin_cos();
+        let cx = dim as f64 * 0.5;
+        let cy = dim as f64 * 0.5;
+        let half = side as f64 * 0.5;
+
+        let img_mut = img.as_slice_mut();
+        for y in 0..dim {
+            let dy = y as f64 - cy;
+            for x in 0..dim {
+                let dx = x as f64 - cx;
+                let u = cos_t * dx + sin_t * dy;
+                let v = -sin_t * dx + cos_t * dy;
+                if u.abs() <= half && v.abs() <= half {
+                    img_mut[y * dim + x] = Pixel::Black;
+                }
+            }
+        }
+
+        let corners = [
+            (
+                cx - half * cos_t + half * sin_t,
+                cy - half * sin_t - half * cos_t,
+            ),
+            (
+                cx + half * cos_t + half * sin_t,
+                cy + half * sin_t - half * cos_t,
+            ),
+            (
+                cx + half * cos_t - half * sin_t,
+                cy + half * sin_t + half * cos_t,
+            ),
+            (
+                cx - half * cos_t - half * sin_t,
+                cy - half * sin_t + half * cos_t,
+            ),
+        ];
+
+        let mut cluster = Vec::with_capacity(side * 4);
+        let dirs = [
+            (GradientDirection::None, GradientDirection::TowardsBlack),
+            (GradientDirection::TowardsWhite, GradientDirection::None),
+            (GradientDirection::None, GradientDirection::TowardsWhite),
+            (GradientDirection::TowardsBlack, GradientDirection::None),
+        ];
+        for edge in 0..4 {
+            let (x0, y0) = corners[edge];
+            let (x1, y1) = corners[(edge + 1) & 3];
+            let (gx, gy) = dirs[edge];
+            for k in 0..side {
+                let t = k as f64 / side as f64;
+                let px = ((x0 + (x1 - x0) * t) * 2.0).round() as u32;
+                let py = ((y0 + (y1 - y0) * t) * 2.0).round() as u32;
+                cluster.push(GradientInfo {
+                    pos: Point2d { x: px, y: py },
+                    gx,
+                    gy,
+                    slope: 0.0,
+                });
+            }
+        }
+
+        let mut lfw = LfpWorkspace::default();
+        compute_line_fit_prefix_sums_into(&img, &cluster, &mut lfw);
+
+        Ok(Self {
+            cluster,
+            lfw,
+            config: FitQuadConfig::default(),
+            seg: SegWorkspace::default(),
+        })
+    }
+
+    /// Run `quad_segment_maxima_ws` once using the preallocated workspace and prefix sums.
+    pub fn run(&mut self) -> Option<[usize; 4]> {
+        let mut indices = [0usize; 4];
+        quad_segment_maxima_ws(
+            &self.cluster,
+            &self.lfw.lfps,
+            &mut indices,
+            &self.config,
+            &mut self.seg,
+        )
+        .then_some(indices)
+    }
+
+    /// Return the number of gradient points in the benchmark cluster.
+    pub fn cluster_len(&self) -> usize {
+        self.cluster.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use kornia_algebra::Vec2F32;
-    use kornia_io::png::read_image_png_mono8;
 
     use crate::{
         family::TagFamilyKind,
@@ -1166,7 +1402,7 @@ mod tests {
 
     #[test]
     fn test_fit_quads() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
 
         let mut bin = Image::from_size_val(src.size(), Pixel::Skip)?;
         let mut tile_min_max = TileMinMax::new(src.size(), 4);
@@ -1185,8 +1421,8 @@ mod tests {
         assert_eq!(quads.len(), expected_quad.len());
 
         for (Quad { corners: point, .. }, expected_quad) in quads.iter().zip(expected_quad) {
-            // We allow a ±1 error here to avoid CI failures due to small precision differences.
-            // The expected outputs were generated with C code using 64-bit precision, while our code uses f32.
+            // Coordinates are centered per cluster and accumulated in f64 before storing f32
+            // prefix sums; quad corners stay f32, so ±1 px quantization slack remains here.
             assert!((point[0].x as usize).abs_diff(expected_quad[0][0]) <= 1);
             assert!((point[0].y as usize).abs_diff(expected_quad[0][1]) <= 1);
 
@@ -1260,7 +1496,7 @@ mod tests {
 
     #[test]
     fn test_quad_segment_maxima() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
         let mut bin = Image::from_size_val(src.size(), Pixel::Skip)?;
         let mut tile_min_max = TileMinMax::new(src.size(), 4);
         let mut uf = UnionFind::new(src.as_slice().len());
@@ -1275,7 +1511,7 @@ mod tests {
             .unwrap();
 
         if largest_cluster.len() >= 24 {
-            let lfps = compute_line_fit_prefix_sums(&bin, largest_cluster);
+            let (lfps, _) = compute_line_fit_prefix_sums(&bin, largest_cluster);
             let mut indices = [0; 4];
 
             let result = quad_segment_maxima(
@@ -1419,13 +1655,13 @@ mod tests {
             gy: GradientDirection::TowardsBlack,
             slope: 0.0,
         }];
-        let lfps = compute_line_fit_prefix_sums(&img, &gradient_infos);
+        let (lfps, origin) = compute_line_fit_prefix_sums(&img, &gradient_infos);
         assert_eq!(lfps.len(), 1);
-        // The weighted mean should be close to the point's position (scaled by 0.5 + delta)
+        // The weighted mean should match the point's image position after restoring cluster origin.
         let expected_x = 1.0 * 0.5 + 0.5;
         let expected_y = 2.0 * 0.5 + 0.5;
-        assert!((lfps[0].mx / lfps[0].w - expected_x).abs() < 1e-4);
-        assert!((lfps[0].my / lfps[0].w - expected_y).abs() < 1e-4);
+        assert!((lfps[0].mx / lfps[0].w + origin[0] - expected_x).abs() < 1e-4);
+        assert!((lfps[0].my / lfps[0].w + origin[1] - expected_y).abs() < 1e-4);
 
         // Test 2: Multiple points in a line
         let gradient_infos = vec![
@@ -1448,9 +1684,9 @@ mod tests {
                 slope: 0.0,
             },
         ];
-        let lfps = compute_line_fit_prefix_sums(&img, &gradient_infos);
+        let (lfps, origin) = compute_line_fit_prefix_sums(&img, &gradient_infos);
         assert_eq!(lfps.len(), 3);
-        // The last element should be the sum of all previous
+        // The last element should match the total sum after restoring cluster origin.
         let last = &lfps[2];
         let mut sum_x = 0.0;
         let mut sum_y = 0.0;
@@ -1462,13 +1698,292 @@ mod tests {
             sum_y += y;
             sum_w += 1.0;
         }
-        assert!((last.mx - sum_x).abs() < 1e-4);
-        assert!((last.my - sum_y).abs() < 1e-4);
+        assert!((last.mx + last.w * origin[0] - sum_x).abs() < 1e-4);
+        assert!((last.my + last.w * origin[1] - sum_y).abs() < 1e-4);
         assert!((last.w - sum_w).abs() < 1e-4);
 
         // Test 3: Empty input
         let gradient_infos = vec![];
-        let lfps = compute_line_fit_prefix_sums(&img, &gradient_infos);
+        let (lfps, origin) = compute_line_fit_prefix_sums(&img, &gradient_infos);
         assert_eq!(lfps.len(), 0);
+        assert_eq!(origin, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn test_quad_segment_maxima_simd_matches_scalar() {
+        use kornia_image::{Image, ImageSize};
+
+        let size = ImageSize {
+            width: 4000,
+            height: 3000,
+        };
+        let mut img = Image::<Pixel, 1>::from_size_val(size, Pixel::White).unwrap();
+        let img_mut = img.as_slice_mut();
+        // Paint black interior inside (2500..2740, 2500..2740) so gradient weights vary along the perimeter.
+        for y in 2500..2740 {
+            img_mut[y * 4000 + 2500..y * 4000 + 2740].fill(Pixel::Black);
+        }
+
+        // 483 points -> ws = 20, inner_end - ws = 443 windows (exercises 3-lane tails on both 4-lane NEON and 8-lane AVX2).
+        let mut gradient_infos = Vec::with_capacity(483);
+        for k in 0..121u32 {
+            gradient_infos.push(GradientInfo {
+                pos: Point2d {
+                    x: 5000 + 2 * k,
+                    y: 5000,
+                },
+                gx: GradientDirection::None,
+                gy: GradientDirection::TowardsBlack,
+                slope: 0.0,
+            });
+        }
+        for k in 0..121u32 {
+            gradient_infos.push(GradientInfo {
+                pos: Point2d {
+                    x: 5242,
+                    y: 5000 + 2 * k,
+                },
+                gx: GradientDirection::TowardsWhite,
+                gy: GradientDirection::None,
+                slope: 0.0,
+            });
+        }
+        for k in 0..121u32 {
+            gradient_infos.push(GradientInfo {
+                pos: Point2d {
+                    x: 5242 - 2 * k,
+                    y: 5242,
+                },
+                gx: GradientDirection::None,
+                gy: GradientDirection::TowardsWhite,
+                slope: 0.0,
+            });
+        }
+        for k in 0..120u32 {
+            gradient_infos.push(GradientInfo {
+                pos: Point2d {
+                    x: 5000,
+                    y: 5242 - 2 * k,
+                },
+                gx: GradientDirection::TowardsBlack,
+                gy: GradientDirection::None,
+                slope: 0.0,
+            });
+        }
+
+        // Shift the closed perimeter so corner (5000, 5000) lies inside windows 460..463,
+        // exercising non-zero error across the 3-lane scalar tail of both 4-lane NEON and 8-lane AVX2.
+        gradient_infos.rotate_left(20);
+
+        let (lfps, _) = compute_line_fit_prefix_sums(&img, &gradient_infos);
+        let mut seg = SegWorkspace::default();
+        // Prefill `seg.errors` with NaN so unwritten tail windows cannot pass via 0.0 initialization.
+        seg.errors.resize(gradient_infos.len(), f32::NAN);
+        let mut indices = [0usize; 4];
+        let found = quad_segment_maxima_ws(
+            &gradient_infos,
+            &lfps,
+            &mut indices,
+            &FitQuadConfig::default(),
+            &mut seg,
+        );
+        assert!(found);
+
+        let len = gradient_infos.len();
+        let ws = 20.min(len / 12);
+        // `quad_segment_maxima_ws` swaps `seg.errors` and `seg.smoothed_errors` after smoothing,
+        // so `seg.smoothed_errors` holds the raw per-window line-fit errors from SIMD/scalar.
+        for i in ws..(len - ws) {
+            let mut scalar_err = 0.0f32;
+            fit_line(&lfps, i - ws, i + ws, None, Some(&mut scalar_err), None);
+            if i + 3 >= len - ws {
+                assert!(
+                    scalar_err > 1.0,
+                    "expected non-zero tail error at window {i}, got {scalar_err}"
+                );
+            }
+            let actual = seg.smoothed_errors[i];
+            // Reciprocal multiplication `mxx * (1/w) - ex^2` differs from `mxx / w - ex^2` by
+            // ~1-2 f32 ULPs at `dx^2 ~ 3660` scaled by `n = 41` (~0.01-0.03 on straight edges).
+            let tol = 0.05f32.max(scalar_err.abs() * 1e-4);
+            assert!(
+                (actual - scalar_err).abs() <= tol,
+                "window {i}: simd/raw={actual}, scalar={scalar_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_centered_prefix_sums_and_quad_far_from_origin() {
+        use crate::segmentation::GradientDirection;
+        use crate::utils::Pixel;
+        use kornia_image::{Image, ImageSize};
+
+        let img = Image::<Pixel, 1>::from_size_val(
+            ImageSize {
+                width: 4,
+                height: 4,
+            },
+            Pixel::White,
+        )
+        .unwrap();
+
+        let make_square = |ox: u32, oy: u32| -> Vec<GradientInfo> {
+            let mut pts = Vec::with_capacity(160);
+            for k in 0..40u32 {
+                pts.push(GradientInfo {
+                    pos: Point2d {
+                        x: ox + 2 * k,
+                        y: oy,
+                    },
+                    gx: GradientDirection::None,
+                    gy: GradientDirection::TowardsBlack,
+                    slope: 0.0,
+                });
+            }
+            for k in 0..40u32 {
+                pts.push(GradientInfo {
+                    pos: Point2d {
+                        x: ox + 80,
+                        y: oy + 2 * k,
+                    },
+                    gx: GradientDirection::TowardsWhite,
+                    gy: GradientDirection::None,
+                    slope: 0.0,
+                });
+            }
+            for k in 0..40u32 {
+                pts.push(GradientInfo {
+                    pos: Point2d {
+                        x: ox + 80 - 2 * k,
+                        y: oy + 80,
+                    },
+                    gx: GradientDirection::None,
+                    gy: GradientDirection::TowardsWhite,
+                    slope: 0.0,
+                });
+            }
+            for k in 0..40u32 {
+                pts.push(GradientInfo {
+                    pos: Point2d {
+                        x: ox,
+                        y: oy + 80 - 2 * k,
+                    },
+                    gx: GradientDirection::TowardsBlack,
+                    gy: GradientDirection::None,
+                    slope: 0.0,
+                });
+            }
+            pts
+        };
+
+        let near = make_square(0, 0);
+        let mut far = make_square(7000, 5000);
+        let (lfps_near, origin_near) = compute_line_fit_prefix_sums(&img, &near);
+        let (lfps_far, origin_far) = compute_line_fit_prefix_sums(&img, &far);
+        assert!((origin_far[0] - origin_near[0] - 3500.0).abs() < 1e-5);
+        assert!((origin_far[1] - origin_near[1] - 2500.0).abs() < 1e-5);
+        for (a, b) in lfps_near.iter().zip(&lfps_far) {
+            assert!((a.mx - b.mx).abs() < 1e-4);
+            assert!((a.my - b.my).abs() < 1e-4);
+            assert!((a.mxx - b.mxx).abs() < 1e-4);
+            assert!((a.mxy - b.mxy).abs() < 1e-4);
+            assert!((a.myy - b.myy).abs() < 1e-4);
+            assert!((a.w - b.w).abs() < 1e-5);
+        }
+
+        let mut ws = FitWorkspace::default();
+        let quad = fit_single_quad(
+            &img,
+            &mut far,
+            5,
+            true,
+            false,
+            &FitQuadConfig::default(),
+            &mut ws.lfw,
+            &mut ws.seg,
+            &mut ws.sort_pairs,
+            &mut ws.scratch,
+        )
+        .expect("far-from-origin square cluster should recover quad corners");
+        let expected = [
+            (3540.5f32, 2500.5f32),
+            (3540.5, 2540.5),
+            (3500.5, 2540.5),
+            (3500.5, 2500.5),
+        ];
+        for (ex, ey) in expected {
+            assert!(
+                quad.corners
+                    .iter()
+                    .any(|c| (c.x - ex).abs() < 0.5 && (c.y - ey).abs() < 0.5),
+                "missing restored corner ({ex}, {ey}) in {:?}",
+                quad.corners
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "decodes three 4000x3000 images in a debug build; runs in the release test job"
+    )]
+    fn test_large_tag_far_from_origin() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            family::{TagFamily, TagFamilyKind},
+            AprilTagDecoder, DecodeTagsConfig,
+        };
+        use kornia_image::{Image, ImageSize};
+
+        const WIDTH: usize = 4000;
+        const HEIGHT: usize = 3000;
+        const MODULE: usize = 30;
+        const TAG_PX: usize = 8 * MODULE;
+
+        let family = TagFamily::tag36_h11()?;
+        let code = family.code_data[0];
+        let mut black = [[false; 8]; 8];
+        for (row, modules) in black.iter_mut().enumerate() {
+            for (column, module) in modules.iter_mut().enumerate() {
+                *module = row == 0 || row == 7 || column == 0 || column == 7;
+            }
+        }
+        for i in 0..family.nbits {
+            let white = (code >> (family.nbits - 1 - i)) & 1 == 1;
+            black[family.bit_y[i] as usize][family.bit_x[i] as usize] = !white;
+        }
+
+        let size = ImageSize {
+            width: WIDTH,
+            height: HEIGHT,
+        };
+        let mut pixels = vec![255u8; WIDTH * HEIGHT];
+        let config = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11])?;
+        let mut decoder = AprilTagDecoder::new(config, size)?;
+
+        for (left, top) in [(100usize, 100usize), (2500, 2500), (3500, 2500)] {
+            for (row, modules) in black.iter().enumerate() {
+                for (column, &is_black) in modules.iter().enumerate() {
+                    if is_black {
+                        for y in top + row * MODULE..top + (row + 1) * MODULE {
+                            pixels[y * WIDTH + left + column * MODULE
+                                ..y * WIDTH + left + (column + 1) * MODULE]
+                                .fill(0);
+                        }
+                    }
+                }
+            }
+
+            let image = Image::<u8, 1>::new(size, std::mem::take(&mut pixels))?;
+            let ids: Vec<_> = decoder.decode(&image)?.iter().map(|d| d.id).collect();
+            decoder.clear();
+            pixels = image.into_vec();
+            for y in top..top + TAG_PX {
+                pixels[y * WIDTH + left..y * WIDTH + left + TAG_PX].fill(255);
+            }
+            assert_eq!(ids, vec![0], "missed tag at offset ({left}, {top})");
+        }
+
+        Ok(())
     }
 }

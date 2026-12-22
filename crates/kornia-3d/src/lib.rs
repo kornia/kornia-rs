@@ -5,7 +5,11 @@
 //!
 //! - `rayon` (default): data-parallel kernels on the rayon pool, faer's
 //!   included. Without it every operation runs on the calling thread, computes
-//!   the same result, and rayon leaves the dependency tree.
+//!   the same result, and rayon leaves the dependency tree. Call a loop of
+//!   kernels from a pool worker (e.g. inside `rayon::scope`): called from
+//!   another thread, each call sleeps that thread while the pool works, and
+//!   the CPU governor may lower the clock (2x slower on one rayon thread on a
+//!   Jetson Orin).
 //!
 //! # Reproducible RANSAC
 //!
@@ -22,6 +26,9 @@
 //! not return what `estimate` returns for the same seed value.
 //! [`pnp::rig::ransac_lifted_ap3p`] has no twin: its explicit `u64` seed
 //! drives its own splitmix64 stream, so it already replays without `rand`.
+
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 
 /// Bundle adjustment solver.
 pub mod ba;

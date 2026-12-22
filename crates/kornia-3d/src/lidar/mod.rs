@@ -9,6 +9,7 @@ use std::ops::RangeInclusive;
 
 use crate::parallel::prelude::*;
 use kornia_algebra::{Vec3F64, SE3F64};
+use kornia_oxide_kernels::tsdf_core as tc;
 
 use crate::pointcloud::PointCloud;
 
@@ -19,6 +20,93 @@ mod tests;
 const SERIES_THETA2: f64 = 1.0 / 16.0;
 /// Points per parallel task.
 const PAR_CHUNK: usize = 4096;
+
+/// [`Scan::deskew_first_per_voxel`] replays only the taken slots when the
+/// table has at least this many slots per candidate. KITTI 07 at 0.5 m has
+/// 13-29 (median 21), and there the replay is 2.7 ms faster per scan (#1682).
+const SPARSE_RATIO: usize = 16;
+
+/// Constant-velocity motion over a sweep: `exp(tau · [u; w])` at
+/// `tau = (t − t_ref) / duration`.
+struct ConstantVelocity {
+    u: Vec3F64,
+    w: Vec3F64,
+    inv_dt: f64,
+    t_ref: f64,
+}
+
+impl ConstantVelocity {
+    fn new(delta: SE3F64, duration: f64, t_ref: f64) -> Self {
+        let (u, w) = delta.log();
+        let inv_dt = if duration.is_finite() && duration > 0.0 {
+            1.0 / duration
+        } else {
+            0.0
+        };
+        Self {
+            u,
+            w,
+            inv_dt,
+            t_ref,
+        }
+    }
+
+    /// `p`, measured at time `t`, moved to `t_ref`.
+    #[inline(always)]
+    fn apply(&self, p: &[f64; 3], t: f64) -> [f64; 3] {
+        let (u, w) = (&self.u, &self.w);
+        let tau = (t - self.t_ref) * self.inv_dt;
+        let (wx, wy, wz) = (w.x * tau, w.y * tau, w.z * tau);
+        let uu = [u.x * tau, u.y * tau, u.z * tau];
+        let th2 = wx * wx + wy * wy + wz * wz;
+        // a = sin θ / θ, b = (1 − cos θ) / θ², c = (θ − sin θ) / θ³.
+        let (a, b, c) = if th2 < SERIES_THETA2 {
+            series_abc(th2)
+        } else {
+            let th = th2.sqrt();
+            let (s, co) = th.sin_cos();
+            (s / th, (1.0 - co) / th2, (th - s) / (th2 * th))
+        };
+        let cross = |x: [f64; 3]| {
+            [
+                wy * x[2] - wz * x[1],
+                wz * x[0] - wx * x[2],
+                wx * x[1] - wy * x[0],
+            ]
+        };
+        // R p = p + a (w × p) + b w × (w × p); V u = u + b (w × u) + c w × (w × u).
+        let wp = cross(*p);
+        let wwp = cross(wp);
+        let wu = cross(uu);
+        let wwu = cross(wu);
+        std::array::from_fn(|k| p[k] + a * wp[k] + b * wwp[k] + uu[k] + b * wu[k] + c * wwu[k])
+    }
+}
+
+/// A voxel key and a point.
+type KeyedPoint = (u64, [f64; 3]);
+
+/// [`Scan::deskew_first_per_voxel`]'s per-chunk state: the chunk's key
+/// table, points the crop kept, first (key, point) per voxel, last key.
+struct ChunkFirsts {
+    seen: Vec<u64>,
+    log2: u32,
+    mask: usize,
+    kept: usize,
+    firsts: Vec<KeyedPoint>,
+    last: u64,
+}
+
+/// Squared range bounds. A negative lower bound is no bound; `None` (keep
+/// nothing) for a NaN bound or an end below the start (or below 0).
+fn squared_bounds(range: &RangeInclusive<f64>) -> Option<(f64, f64)> {
+    let lo = range.start().max(0.0);
+    let hi = *range.end();
+    if range.start().is_nan() || hi.is_nan() || hi < lo {
+        return None;
+    }
+    Some((lo * lo, hi * hi))
+}
 
 /// Errors of scan construction.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -39,6 +127,12 @@ pub enum LidarError {
     NonFiniteTime {
         /// Index of the first such point.
         index: usize,
+    },
+    /// A laser scan angle parameter is NaN or infinite.
+    #[error("{field} is not finite")]
+    NonFiniteAngle {
+        /// Name of the invalid angle field.
+        field: &'static str,
     },
 }
 
@@ -267,67 +361,20 @@ impl Scan {
         dst: &mut Scan,
     ) {
         self.reset_like(dst);
-        let (u, w) = delta.log();
-        let inv_dt = if duration.is_finite() && duration > 0.0 {
-            1.0 / duration
-        } else {
-            0.0
-        };
-        // A negative lower bound is no bound; a NaN bound or an end below
-        // the start (or below 0) keeps nothing.
-        let lo = range.start().max(0.0);
-        let hi = *range.end();
-        if range.start().is_nan() || hi.is_nan() || hi < lo {
+        let motion = ConstantVelocity::new(delta, duration, t_ref);
+        let Some((lo2, hi2)) = squared_bounds(&range) else {
             return;
-        }
-        let (lo2, hi2) = (lo * lo, hi * hi);
-        let n = self.len();
-        let parts: Vec<(Vec<[f64; 3]>, Vec<usize>)> = (0..n)
-            .into_par_iter()
-            .step_by(PAR_CHUNK)
-            .map(|start| {
-                let end = (start + PAR_CHUNK).min(n);
-                let mut pts = Vec::with_capacity(end - start);
-                let mut kept = Vec::with_capacity(end - start);
-                for i in start..end {
-                    let p = &self.points[i];
-                    // exp(tau * [u; w]) applied to p.
-                    let tau = (self.times[i] - t_ref) * inv_dt;
-                    let (wx, wy, wz) = (w.x * tau, w.y * tau, w.z * tau);
-                    let uu = [u.x * tau, u.y * tau, u.z * tau];
-                    let th2 = wx * wx + wy * wy + wz * wz;
-                    // a = sin θ / θ, b = (1 − cos θ) / θ², c = (θ − sin θ) / θ³.
-                    let (a, b, c) = if th2 < SERIES_THETA2 {
-                        series_abc(th2)
-                    } else {
-                        let th = th2.sqrt();
-                        let (s, co) = th.sin_cos();
-                        (s / th, (1.0 - co) / th2, (th - s) / (th2 * th))
-                    };
-                    let cross = |x: [f64; 3]| {
-                        [
-                            wy * x[2] - wz * x[1],
-                            wz * x[0] - wx * x[2],
-                            wx * x[1] - wy * x[0],
-                        ]
-                    };
-                    // R p = p + a (w × p) + b w × (w × p); V u = u + b (w × u) + c w × (w × u).
-                    let wp = cross(*p);
-                    let wwp = cross(wp);
-                    let wu = cross(uu);
-                    let wwu = cross(wu);
-                    let q: [f64; 3] = std::array::from_fn(|k| {
-                        p[k] + a * wp[k] + b * wwp[k] + uu[k] + b * wu[k] + c * wwu[k]
-                    });
-                    let r2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
-                    if r2 >= lo2 && r2 <= hi2 {
-                        pts.push(q);
-                        kept.push(i);
-                    }
-                }
-                (pts, kept)
-            })
-            .collect();
+        };
+        let parts = self.par_deskew_crop(
+            &motion,
+            (lo2, hi2),
+            |len| (Vec::with_capacity(len), Vec::with_capacity(len)),
+            |(pts, kept): &mut (Vec<[f64; 3]>, Vec<usize>), i, q| {
+                pts.push(q);
+                kept.push(i);
+            },
+            |part| part,
+        );
         let total = parts.iter().map(|(p, _)| p.len()).sum();
         dst.points.reserve(total);
         dst.times.reserve(total);
@@ -338,6 +385,131 @@ impl Scan {
                 d.extend(kept.iter().map(|&i| src[i]));
             }
         }
+    }
+
+    /// [`first_per_voxel`](crate::voxel::first_per_voxel) of
+    /// [`Self::deskew_constant_velocity`]'s points, in one parallel pass:
+    /// each chunk deskews, crops and keeps the first point of each voxel it
+    /// meets, so only those reach the serial table. Same points, same order.
+    ///
+    /// # Arguments
+    ///
+    /// * `delta`, `duration`, `t_ref`, `range` - as in
+    ///   [`Self::deskew_constant_velocity`].
+    /// * `voxel_size` - edge of the cubic voxels, as in `first_per_voxel`.
+    ///
+    /// # Returns
+    ///
+    /// The deskewed, cropped points, one per occupied voxel.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_3d::lidar::Scan;
+    /// use kornia_3d::voxel::first_per_voxel;
+    /// use kornia_algebra::SE3F64;
+    ///
+    /// let scan = Scan::new(vec![[1.0, 0.0, 0.0], [1.1, 0.0, 0.0], [3.0, 0.0, 0.0]], vec![0.0, 0.5, 1.0], None)?;
+    /// let fused = scan.deskew_first_per_voxel(SE3F64::IDENTITY, 1.0, 1.0, 0.0..=10.0, 1.0)?;
+    /// let frame = scan.deskew_constant_velocity(SE3F64::IDENTITY, 1.0, 1.0, 0.0..=10.0);
+    /// assert_eq!(fused, first_per_voxel(frame.points(), 1.0)?);
+    /// assert_eq!(fused.len(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`VoxelError::InvalidVoxelSize`](crate::voxel::VoxelError) if
+    /// `voxel_size` is not finite and positive.
+    pub fn deskew_first_per_voxel(
+        &self,
+        delta: SE3F64,
+        duration: f64,
+        t_ref: f64,
+        range: RangeInclusive<f64>,
+        voxel_size: f64,
+    ) -> Result<Vec<[f64; 3]>, crate::voxel::VoxelError> {
+        let layout = crate::voxel::VoxelLayout::new(voxel_size, [0.0; 3])?;
+        let motion = ConstantVelocity::new(delta, duration, t_ref);
+        let Some((lo2, hi2)) = squared_bounds(&range) else {
+            return Ok(Vec::new());
+        };
+        // Per chunk: the number of points the crop keeps, and the first
+        // (key, point) of each voxel, in input order.
+        let parts = self.par_deskew_crop(
+            &motion,
+            (lo2, hi2),
+            |len| {
+                let slots = (2 * len).next_power_of_two();
+                ChunkFirsts {
+                    seen: vec![tc::EMPTY_KEY; slots],
+                    log2: slots.trailing_zeros(),
+                    mask: slots - 1,
+                    kept: 0,
+                    firsts: Vec::new(),
+                    last: tc::EMPTY_KEY,
+                }
+            },
+            |c: &mut ChunkFirsts, _, q| {
+                c.kept += 1;
+                let Some(key) = crate::voxel::voxel_key(&layout, &q) else {
+                    return;
+                };
+                if key == c.last {
+                    return;
+                }
+                c.last = key;
+                if crate::voxel::claim_slot(&mut c.seen, c.log2, c.mask, key).is_some() {
+                    c.firsts.push((key, q));
+                }
+            },
+            |c| (c.kept, c.firsts),
+        );
+        let kept: usize = parts.iter().map(|(k, _)| k).sum();
+        let cands: Vec<KeyedPoint> = parts.into_iter().flat_map(|(_, f)| f).collect();
+        let keyed = cands.iter().enumerate().map(|(j, &(k, _))| (k, j));
+        // Few candidates against the table: replay only the taken slots.
+        if SPARSE_RATIO * cands.len() <= (2 * kept).next_power_of_two() {
+            let keyed: Vec<(u64, usize)> = keyed.collect();
+            return Ok(crate::voxel::first_slots_sparse(kept, &keyed)
+                .into_iter()
+                .map(|j| cands[j].1)
+                .collect());
+        }
+        Ok(crate::voxel::first_slots(kept, keyed)
+            .map(|j| cands[j].1)
+            .collect())
+    }
+
+    /// Deskews and range-crops the points in parallel chunks of
+    /// [`PAR_CHUNK`]: per chunk, `init(len)`, then `keep(state, i, q)` for
+    /// each kept point `i` (deskewed to `q`) in input order, then `finish`.
+    /// Results in chunk order.
+    fn par_deskew_crop<S, U: Send>(
+        &self,
+        motion: &ConstantVelocity,
+        (lo2, hi2): (f64, f64),
+        init: impl Fn(usize) -> S + Sync + Send,
+        keep: impl Fn(&mut S, usize, [f64; 3]) + Sync + Send,
+        finish: impl Fn(S) -> U + Sync + Send,
+    ) -> Vec<U> {
+        let n = self.len();
+        (0..n)
+            .into_par_iter()
+            .step_by(PAR_CHUNK)
+            .map(|start| {
+                let end = (start + PAR_CHUNK).min(n);
+                let mut state = init(end - start);
+                for i in start..end {
+                    let q = motion.apply(&self.points[i], self.times[i]);
+                    let r2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
+                    if r2 >= lo2 && r2 <= hi2 {
+                        keep(&mut state, i, q);
+                    }
+                }
+                finish(state)
+            })
+            .collect()
     }
 
     /// This scan expressed in another frame, times and intensities kept.
@@ -443,13 +615,16 @@ fn transform_into(dst: &mut Vec<[f64; 3]>, points: &[[f64; 3]], pose: SE3F64) {
 pub fn constant_velocity(delta: SE3F64, t0: f64, t1: f64) -> impl Fn(f64) -> SE3F64 + Sync {
     let (upsilon, omega) = delta.log();
     let dt = t1 - t0;
-    let inv_dt = if dt.is_finite() && dt > 0.0 {
-        1.0 / dt
-    } else {
-        0.0
-    };
+    let valid_span = dt.is_finite() && dt > 0.0;
+    let inv_dt = 1.0 / dt;
+    let finite_inv_dt = (valid_span && inv_dt.is_finite()).then_some(inv_dt);
     move |t| {
-        let s = (t - t0) * inv_dt;
+        let s = match finite_inv_dt {
+            Some(inv_dt) => (t - t0) * inv_dt,
+            // A tiny positive duration can have an infinite reciprocal.
+            None if valid_span => (t - t0) / dt,
+            None => return SE3F64::IDENTITY,
+        };
         SE3F64::exp(upsilon * s, omega * s)
     }
 }
@@ -511,8 +686,9 @@ impl LaserScan {
     /// # Errors
     ///
     /// [`LidarError::LengthMismatch`] if `intensities` is neither empty nor
-    /// one per beam; [`LidarError::NonFiniteTime`] if `time_increment` is
-    /// not finite.
+    /// one per beam; [`LidarError::NonFiniteTime`] if the scan has beams and
+    /// `time_increment` is not finite; [`LidarError::NonFiniteAngle`] if
+    /// `angle_min` or `angle_increment` is not finite, even for an empty scan.
     pub fn to_scan(&self) -> Result<Scan, LidarError> {
         let n = self.ranges.len();
         let with_i = !self.intensities.is_empty();
@@ -525,6 +701,14 @@ impl LaserScan {
         }
         if !self.time_increment.is_finite() && n > 0 {
             return Err(LidarError::NonFiniteTime { index: 0 });
+        }
+        if !self.angle_min.is_finite() {
+            return Err(LidarError::NonFiniteAngle { field: "angle_min" });
+        }
+        if !self.angle_increment.is_finite() {
+            return Err(LidarError::NonFiniteAngle {
+                field: "angle_increment",
+            });
         }
         let mut points = Vec::with_capacity(n);
         let mut times = Vec::with_capacity(n);
