@@ -114,6 +114,8 @@ A subset of the full rust API is exposed. See the [kornia documentation](https:/
 
 The `kornia-rs` library is thread-safe for use under the free-threaded Python build.
 
+Prebuilt wheels are published on PyPI for Linux, macOS, and Windows. Installing from the source distribution (`sdist`) requires a current stable Rust toolchain, a C compiler, `nasm`, and `cmake`, and builds CPU-only by default (GPU/CUDA support is enabled in the published Linux wheels).
+
 ### System Dependencies (Optional)
 
 Depending on the features you want to use, you might need to install the following dependencies in your system:
