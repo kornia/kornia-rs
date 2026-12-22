@@ -128,7 +128,7 @@ def test_reset_and_pause() -> None:
 
 
 def test_null_state_rejected_and_exit_propagates_errors() -> None:
-    # Unstarted reader: close() is a no-op; lifecycle/grab/seek methods fail fast.
+    # Unstarted reader: lifecycle/grab/seek methods fail fast; close() is final.
     reader = K.io.VideoReader(VIDEO_CLIP, K.io.ImageFormat.Mono8)
     assert reader.state == K.io.StreamerState.Null
     for fn in (
@@ -142,6 +142,8 @@ def test_null_state_rejected_and_exit_propagates_errors() -> None:
             fn()
     reader.close()
     reader.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        reader.start()
 
     # Closing inside a `with` block must not fail when `__exit__` closes again,
     # and `start()` / `reset()` / `grab()` after `close()` must all be rejected.

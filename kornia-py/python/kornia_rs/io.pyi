@@ -41,7 +41,10 @@ class VideoReader:
         """Fast seek to nearest keyframe <= ``sec`` (requires pipeline prerolled)."""
         ...
     def set_playback_speed(self, speed: float) -> None:
-        """Set playback rate > 0 (requires pipeline to be started and prerolled)."""
+        """Set playback rate > 0 (requires pipeline to be started and prerolled).
+
+        Does not pace ``grab()``; discards buffered frames.
+        """
         ...
     @property
     def fps(self) -> Optional[float]:
@@ -49,7 +52,7 @@ class VideoReader:
         ...
     @property
     def position_sec(self) -> Optional[float]:
-        """Playback position in seconds once prerolled, or ``None``."""
+        """Pipeline position in seconds once prerolled, or ``None``; can be ahead of the last frame."""
         ...
     @property
     def duration_sec(self) -> Optional[float]:

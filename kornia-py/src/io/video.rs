@@ -117,9 +117,9 @@ fn map_grab<const C: usize>(
     wrap: fn(Image<u8, C>) -> GrabOutcome,
 ) -> PyResult<Option<GrabOutcome>> {
     match res {
-        Ok(Grab::Frame(img)) => {
+        Ok(Grab::Frame { image, .. }) => {
             *caps_negotiated = true;
-            Ok(Some(wrap(img)))
+            Ok(Some(wrap(image)))
         }
         Ok(Grab::Pending) => Ok(None),
         Ok(Grab::Eos) => Ok(Some(GrabOutcome::Eos)),
@@ -167,6 +167,7 @@ impl PyVideoReader {
     ///
     /// Raises:
     ///     FileNotFoundError: If `path` does not exist.
+    ///     ValueError: If `path` is not a file.
     ///     Exception: If the GStreamer pipeline cannot be initialized.
     #[new]
     #[pyo3(signature = (path, format = PyImageFormat::Rgb8))]
@@ -227,20 +228,21 @@ impl PyVideoReader {
 
     /// Stop and close the decoding pipeline, releasing GStreamer resources.
     ///
-    /// Idempotent: calling `close()` on an unstarted or already-closed reader is a no-op.
-    /// Once closed, the reader cannot be restarted or reset; create a new `VideoReader` instead.
+    /// Closing twice is a no-op. A closed reader cannot be started or reset, even if it was
+    /// never started or if `close()` raised; create a new `VideoReader` instead.
+    ///
+    /// Raises:
+    ///     Exception: If the pipeline reports an error or times out while stopping.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| {
             let mut guard = self.lock_state()?;
-            if guard.closed || matches!(guard.reader.get_state(), StreamerState::Null) {
-                guard.caps_negotiated = false;
-                guard.closed = true;
+            // Mark the reader closed even if the pipeline fails or times out while stopping,
+            // so that no later call can use it half-stopped.
+            guard.caps_negotiated = false;
+            if std::mem::replace(&mut guard.closed, true) {
                 return Ok(());
             }
-            guard.reader.close().map_err(to_pyerr)?;
-            guard.caps_negotiated = false;
-            guard.closed = true;
-            Ok(())
+            guard.reader.close().map_err(to_pyerr)
         })
     }
 
@@ -273,7 +275,7 @@ impl PyVideoReader {
     #[pyo3(signature = (sec, *, accurate = true))]
     fn seek_time(&self, py: Python<'_>, sec: f64, accurate: bool) -> PyResult<()> {
         let pos = non_negative_duration(sec, "seek position in seconds")?;
-        // `VideoReader::seek` narrows `pos.as_nanos() as u64` and `ClockTime::NONE` is `u64::MAX`.
+        // GStreamer counts nanoseconds in a `u64` and reserves `u64::MAX` for "no time".
         if pos.as_nanos() >= u64::MAX as u128 {
             return Err(PyValueError::new_err(
                 "seek position in seconds exceeds maximum supported timestamp",
@@ -308,6 +310,10 @@ impl PyVideoReader {
     }
 
     /// Set the playback speed multiplier (must be finite and greater than zero).
+    ///
+    /// Frames are decoded as fast as they are grabbed, not in real time, so the speed does not
+    /// change how fast `grab()` returns them. The call seeks to `position_sec` and discards the
+    /// buffered frames, so the next frames can be skipped.
     ///
     /// Requires the pipeline to be started and prerolled (e.g. after grabbing
     /// the first frame) so the stream position can be queried.
@@ -345,8 +351,8 @@ impl PyVideoReader {
         })
     }
 
-    /// Current pipeline playback position in seconds once prerolled, or `None`
-    /// if unavailable.
+    /// Current pipeline position in seconds once prerolled, or `None` if unavailable.
+    /// It can be ahead of the last grabbed frame, because decoded frames are buffered.
     #[getter]
     fn position_sec(&self, py: Python<'_>) -> PyResult<Option<f64>> {
         py.detach(|| {
