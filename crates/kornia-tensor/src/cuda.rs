@@ -511,6 +511,8 @@ where
 ///
 /// Use [`unified_alloc`] to obtain a handle, then [`zeros_cuda_unified`] to
 /// create host-and-device-accessible tensors.
+///
+/// Each allocation is zeroed on `stream` and waits for all work queued there.
 #[derive(Clone)]
 pub struct CudaUnifiedAllocator {
     /// Shared CUDA context (keeps the driver alive and provides the device id).
@@ -586,7 +588,10 @@ fn alloc_managed<T>(
     unsafe { result::memset_d8_async(cu_ptr, 0, n_bytes, stream.cu_stream()) }
         .and_then(|()| stream.synchronize())
         .map_err(|e| {
-            // SAFETY: allocated above, and no slice or resource owns it yet.
+            // `synchronize` returns an error recorded earlier before it waits.
+            let _ = stream.synchronize();
+            // SAFETY: allocated above, no slice or resource owns it yet, and
+            // the second wait ended the zeroing.
             let _ = unsafe { result::memory_free(cu_ptr) };
             driver_err(e)
         })?;
@@ -599,6 +604,7 @@ fn alloc_managed<T>(
 }
 
 /// Convenience: an [`AllocHandle`] for CUDA managed (unified) memory on `stream`.
+/// Each allocation through it waits for all work queued on `stream`.
 ///
 /// Note: the `Vec`-based `_in` constructors (`from_shape_vec_in` etc.) adopt
 /// the vec's own heap memory and only *carry* the handle — they do not route
@@ -647,7 +653,8 @@ pub fn unified_alloc(stream: &Arc<CudaStream>) -> AllocHandle {
 ///
 /// # Errors
 ///
-/// Returns [`CudaError::Driver`] on allocation failure.
+/// Returns [`CudaError::Driver`] if the allocation or the zeroing fails, or if
+/// earlier work on `stream` or its context failed.
 pub fn zeros_cuda_unified<T, const N: usize>(
     shape: [usize; N],
     stream: &Arc<CudaStream>,
@@ -1797,17 +1804,12 @@ mod tests {
 
     /// Serialises the managed-memory tests against each other.
     ///
-    /// Jetson Orin reports `CONCURRENT_MANAGED_ACCESS = 0`, and on such a
-    /// device managed allocation, `cuMemFree` and D2H copies out of managed
-    /// memory all need the device effectively to themselves — overlapping them
-    /// across threads faults the process rather than returning an error.
-    /// libtest gives no way to mark a test exclusive, so every test that
-    /// allocates managed memory takes this lock. It is uncontended on a
-    /// discrete GPU, where the same tests are safe to overlap.
-    ///
-    /// The guard is taken for the whole test body, including the tensor's drop,
-    /// because the `cuMemFree` in `Backing::Managed`'s Drop is part of what has
-    /// to be exclusive.
+    /// Allocation used to zero the memory from the CPU, which faults on a device
+    /// without concurrent managed access, such as a Jetson Orin, while a kernel
+    /// runs. It no longer does, and allocation, copies and `cuMemFree` run next
+    /// to other kernels there, so the lock is only a precaution. It does not
+    /// stop the kernels of tests without managed memory: check
+    /// [`concurrent_managed_access`] before a CPU access.
     static MANAGED: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Take [`MANAGED`], ignoring poisoning: a panicking test has already
@@ -2131,6 +2133,12 @@ mod tests {
         "#;
         let _exclusive = managed_guard();
         let ctx = CudaContext::new(0)?;
+        // Such a device cannot show the fault, and a simulated one ends the
+        // kernel inside the launch call.
+        if concurrent_managed_access(&ctx) {
+            eprintln!("skipped: the device has concurrent managed access");
+            return Ok(());
+        }
         let stream = ctx.new_stream()?;
         let busy = ctx.new_stream()?;
         let kernel = CudaKernel::compile(&ctx, SPIN_SRC, "spin")?;
