@@ -1,0 +1,15 @@
+diff --git a/crates/kornia-imgproc/src/threshold.rs b/crates/kornia-imgproc/src/threshold.rs
+index 29344164..c97603b3 100644
+--- a/crates/kornia-imgproc/src/threshold.rs
++++ b/crates/kornia-imgproc/src/threshold.rs
+@@ -25,6 +25,10 @@ const MAX_LEVEL: i32 = 256;
+ /// The mean is the exact window sum divided by the window area, rounded half
+ /// up.
+ ///
++/// Windows above 4095 × 4095 sum in `u64`, so the mean stays exact for every
++/// window that [`AdaptiveThresholdMean::new`] accepts. There is no smaller
++/// upper limit on the window size.
++///
+ /// Exact sums take O(width × height) time and at most
+ /// O(width × min(block_size, height)) active scratch space. Internal buffers
+ /// retain capacity between calls; use one instance per concurrent operation.
