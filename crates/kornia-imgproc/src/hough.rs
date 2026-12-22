@@ -8,40 +8,49 @@
 //!
 //! [`hough_lines`] lets every non-zero pixel of an edge map vote for the lines
 //! through it on a grid of angles and distances, then reports the grid cells
-//! with more than `threshold` votes that are local maxima of the vote count:
+//! with more than `threshold` votes that are local maxima of the vote count.
+//! [`HoughLinesExecutor`] does the same and keeps its buffers between calls.
 //!
-//! * **Angles**: `theta_n = min_theta + n·theta` for `n` in `0..N`, with
-//!   `N = floor((max_theta - min_theta) / theta) + 1`. When `N > 1` and
-//!   `(N - 1)·theta` is within half a step of `pi`, the last angle is dropped,
-//!   since it describes the same lines as the first one. The angle of each
-//!   table entry is accumulated in `f32` (`theta_{n+1} = theta_n + theta`) and
-//!   its sine and cosine are evaluated in `f64`, scaled by `1 / rho` and
-//!   stored as `f32`.
-//! * **Distances**: `N_rho = round_half_even((2·(width + height) + 1) / rho)`
+//! * **Angles**: `theta_n = min_theta + n·theta_step` for `n` in `0..N`, with
+//!   `N = floor((max_theta - min_theta) / theta_step) + 1`. When `N > 1` and
+//!   `(N - 1)·theta_step` is within half a step of `pi`, the last angle is
+//!   dropped, since it describes the same lines as the first one. The angle of
+//!   each table entry is accumulated in `f32`
+//!   (`theta_{n+1} = theta_n + theta_step`) and its sine and cosine are
+//!   evaluated in `f64`, scaled by `1 / rho_step` and stored as `f32`.
+//! * **Distances**: `N_rho = round_half_even((2·(width + height) + 1) / rho_step)`
 //!   bins, computed in `f32`. A pixel votes for bin
 //!   `round_half_even(x·cos_n + y·sin_n) + (N_rho - 1) / 2` (integer
 //!   division), with the products and their sum taken in `f32`.
 //! * **Local maxima**: the vote count `v` of a cell must be strictly greater
 //!   than the cells before it along both axes (smaller distance, smaller angle)
-//!   and at least equal to the cells after it, so a plateau of equal counts
-//!   gives one line. The accumulator has a one-cell border on every side;
-//!   cells outside the grid count as zero unless a vote landed in them.
+//!   and at least equal to the cells after it, so a run of equal counts along
+//!   either axis gives one line. The accumulator has a one-cell border on every
+//!   side; cells outside the grid count as zero unless a vote landed in them.
 //! * **Order**: by votes, descending; equal votes by angle index, then by
 //!   distance index, ascending. The result does not depend on the number of
 //!   threads.
 
+use crate::connected_components::next_nonzero;
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
+
+/// Largest magnitude [`round_small`] rounds exactly: `2^22`.
+const ROUND_SMALL_MAX: f32 = 4_194_304.0;
+
+/// Least number of votes (points × angles) worth a rayon task of its own:
+/// smaller inputs vote on fewer threads, down to the calling one.
+const MIN_TASK_VOTES: usize = 1 << 15;
 
 /// A straight line `rho = x·cos(theta) + y·sin(theta)` found by [`hough_lines`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoughLine {
     /// Signed distance from the origin (the top-left pixel) to the line, in
-    /// pixels: a multiple of the `rho` step.
+    /// pixels: a multiple of `rho_step`.
     pub rho: f32,
     /// Angle of the line's normal in radians, measured from the x axis
-    /// (columns) towards the y axis (rows): `min_theta` plus a multiple of the
-    /// `theta` step. A horizontal line has `theta = pi/2`, a vertical one
+    /// (columns) towards the y axis (rows): `min_theta` plus a multiple of
+    /// `theta_step`. A horizontal line has `theta = pi/2`, a vertical one
     /// `theta = 0`.
     pub theta: f32,
     /// Number of edge pixels that voted for this line.
@@ -52,7 +61,7 @@ pub struct HoughLine {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HoughError {
-    /// A grid step (`rho` or `theta`) is not a finite positive number.
+    /// A grid step (`rho_step` or `theta_step`) is not a finite positive number.
     #[error("invalid Hough step `{name}` = {value}: must be finite and greater than zero")]
     InvalidStep {
         /// Name of the offending argument.
@@ -90,14 +99,15 @@ pub enum HoughError {
 /// Every non-zero pixel of `src` votes for the lines through it; the lines
 /// are the local maxima of the vote count that have more than `threshold`
 /// votes. See the [module documentation](self) for the exact grid, voting and
-/// ordering rules.
+/// ordering rules. Each call allocates its buffers; [`HoughLinesExecutor`]
+/// keeps them between calls.
 ///
 /// # Arguments
 ///
 /// * `src` - Edge map; any non-zero pixel is an edge pixel (for example the
 ///   output of [`crate::canny::canny`]).
-/// * `rho` - Distance step of the grid, in pixels.
-/// * `theta` - Angle step of the grid, in radians.
+/// * `rho_step` - Distance step of the grid, in pixels.
+/// * `theta_step` - Angle step of the grid, in radians.
 /// * `threshold` - A line needs more than this many votes.
 /// * `min_theta` - Smallest angle of the grid, in radians (`0.0` for all lines).
 /// * `max_theta` - Largest angle of the grid, in radians (`std::f64::consts::PI`
@@ -110,8 +120,8 @@ pub enum HoughError {
 ///
 /// # Errors
 ///
-/// * [`HoughError::InvalidStep`] if `rho` or `theta` is not finite or not
-///   greater than zero.
+/// * [`HoughError::InvalidStep`] if `rho_step` or `theta_step` is not finite
+///   or not greater than zero.
 /// * [`HoughError::InvalidAngleRange`] if `min_theta` or `max_theta` is not
 ///   finite, or `min_theta > max_theta`.
 /// * [`HoughError::AccumulatorTooLarge`] if the vote accumulator cannot be
@@ -134,8 +144,8 @@ pub enum HoughError {
 /// let edges = Image::<u8, 1>::new(size, data)?;
 ///
 /// let mut lines = Vec::new();
-/// let theta = std::f32::consts::PI / 180.0;
-/// hough_lines(&edges, 1.0, theta, 32, 0.0, std::f64::consts::PI, &mut lines)?;
+/// let theta_step = std::f32::consts::PI / 180.0;
+/// hough_lines(&edges, 1.0, theta_step, 32, 0.0, std::f64::consts::PI, &mut lines)?;
 ///
 /// let strongest = lines[0];
 /// assert_eq!(strongest.rho, 10.0);
@@ -146,56 +156,132 @@ pub enum HoughError {
 /// ```
 pub fn hough_lines(
     src: &Image<u8, 1>,
-    rho: f32,
-    theta: f32,
+    rho_step: f32,
+    theta_step: f32,
     threshold: u32,
     min_theta: f64,
     max_theta: f64,
     lines: &mut Vec<HoughLine>,
 ) -> Result<(), HoughError> {
-    lines.clear();
-    for (name, value) in [("rho", rho), ("theta", theta)] {
-        if !(value.is_finite() && value > 0.0) {
-            return Err(HoughError::InvalidStep { name, value });
+    HoughLinesExecutor::new().hough_lines(
+        src, rho_step, theta_step, threshold, min_theta, max_theta, lines,
+    )
+}
+
+/// [`hough_lines`] with buffers kept between calls.
+///
+/// The vote accumulator, the edge point list, the angle table and the list of
+/// local maxima keep their capacity, so a loop over same-sized images with the
+/// same grid allocates nothing after the first call (but for `lines` growing).
+/// Use one executor per thread.
+///
+/// # Example
+///
+/// ```
+/// use kornia_image::{Image, ImageSize};
+/// use kornia_imgproc::hough::HoughLinesExecutor;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let size = ImageSize { width: 64, height: 48 };
+/// let theta_step = std::f32::consts::PI / 180.0;
+/// let mut executor = HoughLinesExecutor::new();
+/// let mut lines = Vec::new();
+/// for row in [10, 20] {
+///     let data = (0..64 * 48).map(|i| if i / 64 == row { 255 } else { 0 }).collect();
+///     let edges = Image::<u8, 1>::new(size, data)?;
+///     executor.hough_lines(&edges, 1.0, theta_step, 32, 0.0, std::f64::consts::PI, &mut lines)?;
+///     assert_eq!(lines[0].rho, row as f32);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Default)]
+pub struct HoughLinesExecutor {
+    accum: Vec<u32>,
+    points: Vec<[f32; 2]>,
+    trig: Vec<[f32; 2]>,
+    peaks: Vec<Peak>,
+}
+
+// Show the buffer capacities, not their contents.
+impl std::fmt::Debug for HoughLinesExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HoughLinesExecutor")
+            .field("accum_capacity", &self.accum.capacity())
+            .field("points_capacity", &self.points.capacity())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HoughLinesExecutor {
+    /// An executor with empty buffers.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Finds straight lines in `src` exactly as [`hough_lines`] does, with the
+    /// same arguments, reusing this executor's buffers.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`hough_lines`]; `lines` is empty after an error.
+    // The arguments of `hough_lines`, plus the executor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hough_lines(
+        &mut self,
+        src: &Image<u8, 1>,
+        rho_step: f32,
+        theta_step: f32,
+        threshold: u32,
+        min_theta: f64,
+        max_theta: f64,
+        lines: &mut Vec<HoughLine>,
+    ) -> Result<(), HoughError> {
+        lines.clear();
+        for (name, value) in [("rho_step", rho_step), ("theta_step", theta_step)] {
+            if !(value.is_finite() && value > 0.0) {
+                return Err(HoughError::InvalidStep { name, value });
+            }
         }
-    }
-    if !(min_theta.is_finite() && max_theta.is_finite() && min_theta <= max_theta) {
-        return Err(HoughError::InvalidAngleRange {
-            min_theta,
-            max_theta,
-        });
-    }
-    if !src.storage.domain().is_host_accessible() {
-        return Err(ImageError::UnsupportedDevice.into());
-    }
-    let (width, height) = (src.cols(), src.rows());
-    if width == 0 || height == 0 {
-        return Ok(());
-    }
+        if !(min_theta.is_finite() && max_theta.is_finite() && min_theta <= max_theta) {
+            return Err(HoughError::InvalidAngleRange {
+                min_theta,
+                max_theta,
+            });
+        }
+        if !src.storage.domain().is_host_accessible() {
+            return Err(ImageError::UnsupportedDevice.into());
+        }
+        let (width, height) = (src.cols(), src.rows());
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
 
-    let grid = Grid::new(width, height, rho, theta, min_theta, max_theta)?;
-    if grid.num_rho == 0 {
-        // No distance bin, so no line (only for a step larger than the image).
-        return Ok(());
+        let grid = Grid::new(width, height, rho_step, theta_step, min_theta, max_theta)?;
+        if grid.num_rho == 0 {
+            // No distance bin, so no line (only for a step larger than the image).
+            return Ok(());
+        }
+        grid.reset_accumulator(&mut self.accum)?;
+        edge_points(src.as_slice(), width, &mut self.points);
+        grid.trig_table(rho_step, theta_step, min_theta, &mut self.trig);
+        vote(&mut self.accum, &grid, &self.trig, &self.points);
+
+        local_maxima(&self.accum, &grid, threshold, &mut self.peaks);
+        // Votes descending, then grid position (angle-major) ascending: a total
+        // order, so the unstable sort is deterministic.
+        self.peaks
+            .sort_unstable_by(|a, b| b.votes.cmp(&a.votes).then((a.n, a.r).cmp(&(b.n, b.r))));
+
+        let half = grid.half_rho();
+        let theta0 = min_theta as f32;
+        lines.extend(self.peaks.iter().map(|p| HoughLine {
+            rho: (p.r as i64 - half) as f32 * rho_step,
+            theta: theta0 + p.n as f32 * theta_step,
+            votes: p.votes,
+        }));
+        Ok(())
     }
-    let mut accum = grid.alloc_accumulator()?;
-    let points = edge_points(src.as_slice(), width);
-    let trig = grid.trig_table(rho, theta, min_theta);
-    vote(&mut accum, &grid, &trig, &points);
-
-    let mut peaks = local_maxima(&accum, &grid, threshold);
-    // Votes descending, then grid position (angle-major) ascending: a total
-    // order, so the unstable sort is deterministic.
-    peaks.sort_unstable_by(|a, b| b.votes.cmp(&a.votes).then((a.n, a.r).cmp(&(b.n, b.r))));
-
-    let half = grid.half_rho();
-    let theta0 = min_theta as f32;
-    lines.extend(peaks.iter().map(|p| HoughLine {
-        rho: (p.r as i64 - half) as f32 * rho,
-        theta: theta0 + p.n as f32 * theta,
-        votes: p.votes,
-    }));
-    Ok(())
 }
 
 /// Sizes of the angle-by-distance vote grid.
@@ -210,12 +296,12 @@ impl Grid {
     fn new(
         width: usize,
         height: usize,
-        rho: f32,
-        theta: f32,
+        rho_step: f32,
+        theta_step: f32,
         min_theta: f64,
         max_theta: f64,
     ) -> Result<Self, HoughError> {
-        let step = f64::from(theta);
+        let step = f64::from(theta_step);
         // `as` saturates, so a huge count becomes `usize::MAX` and fails the
         // allocation check below instead of wrapping.
         let mut num_theta = (((max_theta - min_theta) / step).floor() as usize).saturating_add(1);
@@ -225,18 +311,22 @@ impl Grid {
             num_theta -= 1;
         }
         let span = 2 * (width + height) + 1;
-        let num_rho = (span as f32 / rho).round_ties_even();
+        let num_rho = (span as f32 / rho_step).round_ties_even();
         let num_rho = if num_rho.is_finite() {
             num_rho as usize
         } else {
             usize::MAX
         };
         let grid = Self { num_theta, num_rho };
-        grid.cells().ok_or(HoughError::AccumulatorTooLarge {
-            angles: num_theta,
-            distances: num_rho,
-        })?;
+        grid.cells().ok_or_else(|| grid.too_large())?;
         Ok(grid)
+    }
+
+    fn too_large(&self) -> HoughError {
+        HoughError::AccumulatorTooLarge {
+            angles: self.num_theta,
+            distances: self.num_rho,
+        }
     }
 
     /// Row length of the accumulator: the distance bins plus a border cell on
@@ -259,49 +349,43 @@ impl Grid {
         (self.num_rho as i64 - 1) / 2
     }
 
-    /// A zeroed accumulator, or [`HoughError::AccumulatorTooLarge`] if it
-    /// cannot be allocated.
-    fn alloc_accumulator(&self) -> Result<Vec<u32>, HoughError> {
-        let too_large = HoughError::AccumulatorTooLarge {
-            angles: self.num_theta,
-            distances: self.num_rho,
-        };
-        let Some(cells) = self.cells() else {
-            return Err(too_large);
-        };
-        let mut accum = Vec::new();
-        if accum.try_reserve_exact(cells).is_err() {
-            return Err(too_large);
-        }
-        accum.resize(cells, 0u32);
-        Ok(accum)
+    /// Resizes `accum` to the grid and zeroes it, keeping its capacity, or
+    /// returns [`HoughError::AccumulatorTooLarge`] if it cannot be allocated.
+    fn reset_accumulator(&self, accum: &mut Vec<u32>) -> Result<(), HoughError> {
+        let cells = self.cells().ok_or_else(|| self.too_large())?;
+        accum.clear();
+        accum
+            .try_reserve_exact(cells)
+            .map_err(|_| self.too_large())?;
+        accum.resize(cells, 0);
+        Ok(())
     }
 
-    /// `(cos(theta_n) / rho, sin(theta_n) / rho)` for every angle of the grid.
-    fn trig_table(&self, rho: f32, theta: f32, min_theta: f64) -> Vec<[f32; 2]> {
-        let inv_rho = f64::from(1.0f32 / rho);
+    /// Fills `trig` with `(cos(theta_n) / rho_step, sin(theta_n) / rho_step)`
+    /// for every angle of the grid.
+    fn trig_table(&self, rho_step: f32, theta_step: f32, min_theta: f64, trig: &mut Vec<[f32; 2]>) {
+        let inv_rho = f64::from(1.0f32 / rho_step);
         let mut angle = min_theta as f32;
-        (0..self.num_theta)
-            .map(|_| {
-                let a = f64::from(angle);
-                angle += theta;
-                [(a.cos() * inv_rho) as f32, (a.sin() * inv_rho) as f32]
-            })
-            .collect()
+        trig.clear();
+        trig.extend((0..self.num_theta).map(|_| {
+            let a = f64::from(angle);
+            angle += theta_step;
+            [(a.cos() * inv_rho) as f32, (a.sin() * inv_rho) as f32]
+        }));
     }
 }
 
-/// Coordinates `[x, y]` of the non-zero pixels, in row-major order.
-fn edge_points(pixels: &[u8], width: usize) -> Vec<[f32; 2]> {
-    let mut points = Vec::new();
+/// Fills `points` with the coordinates `[x, y]` of the non-zero pixels, in
+/// row-major order.
+fn edge_points(pixels: &[u8], width: usize, points: &mut Vec<[f32; 2]>) {
+    points.clear();
     for (y, row) in pixels.chunks_exact(width).enumerate() {
-        for (x, &p) in row.iter().enumerate() {
-            if p != 0 {
-                points.push([x as f32, y as f32]);
-            }
+        let mut x = next_nonzero(row, 0);
+        while x < width {
+            points.push([x as f32, y as f32]);
+            x = next_nonzero(row, x + 1);
         }
     }
-    points
 }
 
 /// Adds the vote of every edge point to the accumulator, one angle row per
@@ -309,14 +393,17 @@ fn edge_points(pixels: &[u8], width: usize) -> Vec<[f32; 2]> {
 fn vote(accum: &mut [u32], grid: &Grid, trig: &[[f32; 2]], points: &[[f32; 2]]) {
     // Column of distance zero: `(N_rho - 1) / 2`, plus the border column.
     let shift = grid.half_rho() + 1;
-    // A vote `x·cos_n + y·sin_n` is at most `(width + height) / rho`, about
-    // `N_rho / 2`, so a grid this narrow keeps every vote in `round_small`'s range.
-    let small = grid.num_rho <= 1 << 22;
+    // A vote `x·cos_n + y·sin_n` is at most `(width + height) / rho_step`,
+    // about `N_rho / 2`, so a grid this narrow keeps every vote in
+    // `round_small`'s range.
+    let small = grid.num_rho <= ROUND_SMALL_MAX as usize;
+    let rows_per_task = (MIN_TASK_VOTES / points.len().max(1)).max(1);
     accum
         .par_chunks_mut(grid.cols())
         .skip(1)
         .take(grid.num_theta)
         .zip(trig.par_iter())
+        .with_min_len(rows_per_task)
         .for_each(|(row, &[cos_n, sin_n])| {
             if small {
                 vote_row(row, points, cos_n, sin_n, shift, round_small);
@@ -326,11 +413,11 @@ fn vote(accum: &mut [u32], grid: &Grid, trig: &[[f32; 2]], points: &[[f32; 2]]) 
         });
 }
 
-/// The value of [`f32::round_ties_even`] for `|v| <= 2^22` (a zero result is
-/// always `+0.0`), in two additions: `v + 1.5·2^23` lies in `[2^23, 2^24]`,
-/// where `f32` values are spaced exactly one apart, so the addition itself
-/// rounds to the nearest integer, ties to even (`1.5·2^23` is even). On
-/// targets without a rounding instruction, such as baseline x86-64,
+/// The value of [`f32::round_ties_even`] for `|v| <= ROUND_SMALL_MAX` (a zero
+/// result is always `+0.0`), in two additions: `v + 1.5·2^23` lies in
+/// `[2^23, 2^24]`, where `f32` values are spaced exactly one apart, so the
+/// addition itself rounds to the nearest integer, ties to even (`1.5·2^23` is
+/// even). On targets without a rounding instruction, such as baseline x86-64,
 /// `round_ties_even` is a library call.
 #[inline(always)]
 fn round_small(v: f32) -> f32 {
@@ -368,11 +455,12 @@ struct Peak {
     r: usize,
 }
 
-/// Cells with more than `threshold` votes that are strictly greater than the
-/// previous cell and at least equal to the next one, along both axes.
-fn local_maxima(accum: &[u32], grid: &Grid, threshold: u32) -> Vec<Peak> {
+/// Fills `peaks` with the cells that have more than `threshold` votes, are
+/// strictly greater than the previous cell and at least equal to the next one,
+/// along both axes.
+fn local_maxima(accum: &[u32], grid: &Grid, threshold: u32, peaks: &mut Vec<Peak>) {
     let cols = grid.cols();
-    let mut peaks = Vec::new();
+    peaks.clear();
     for n in 0..grid.num_theta {
         let above = &accum[n * cols..(n + 1) * cols];
         let row = &accum[(n + 1) * cols..(n + 2) * cols];
@@ -388,7 +476,6 @@ fn local_maxima(accum: &[u32], grid: &Grid, threshold: u32) -> Vec<Peak> {
             }
         }
     }
-    peaks
 }
 
 #[cfg(test)]
@@ -416,12 +503,12 @@ mod tests {
 
     fn lines_of(
         src: &Image<u8, 1>,
-        rho: f32,
-        theta: f32,
+        rho_step: f32,
+        theta_step: f32,
         threshold: u32,
     ) -> Result<Vec<HoughLine>, HoughError> {
         let mut lines = Vec::new();
-        hough_lines(src, rho, theta, threshold, 0.0, PI64, &mut lines)?;
+        hough_lines(src, rho_step, theta_step, threshold, 0.0, PI64, &mut lines)?;
         Ok(lines)
     }
 
@@ -570,12 +657,18 @@ mod tests {
             let err = hough_lines(&src, bad, DEG, 0, 0.0, PI64, &mut lines);
             assert!(matches!(
                 err,
-                Err(HoughError::InvalidStep { name: "rho", .. })
+                Err(HoughError::InvalidStep {
+                    name: "rho_step",
+                    ..
+                })
             ));
             let err = hough_lines(&src, 1.0, bad, 0, 0.0, PI64, &mut lines);
             assert!(matches!(
                 err,
-                Err(HoughError::InvalidStep { name: "theta", .. })
+                Err(HoughError::InvalidStep {
+                    name: "theta_step",
+                    ..
+                })
             ));
         }
     }
@@ -645,8 +738,7 @@ mod tests {
         // Equal values: only the sign of a zero result may differ, and votes
         // convert the result to an integer.
         let check = |v: f32| assert_eq!(round_small(v), v.round_ties_even(), "{v}");
-        const LIMIT: f32 = 4_194_304.0; // 2^22
-                                        // Every tie and its neighbours near zero, then near both limits.
+        // Every tie and its neighbours near zero, then near both limits.
         for k in -200_000i32..=200_000 {
             let tie = k as f32 + 0.5;
             for v in [k as f32, tie, tie.next_up(), tie.next_down()] {
@@ -654,7 +746,7 @@ mod tests {
             }
         }
         for k in 0..200_000u32 {
-            let v = LIMIT - k as f32 * 0.5;
+            let v = ROUND_SMALL_MAX - k as f32 * 0.5;
             for v in [v, -v, v.next_down(), -v.next_down()] {
                 check(v);
             }
@@ -664,9 +756,45 @@ mod tests {
         for _ in 0..1_000_000 {
             s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             let v = f32::from_bits((s >> 32) as u32);
-            if v.abs() <= LIMIT {
+            if v.abs() <= ROUND_SMALL_MAX {
                 check(v);
             }
         }
+    }
+
+    #[test]
+    fn wide_grid_rounds_with_round_ties_even() -> Result<(), HoughError> {
+        // A single angle and a step so fine that the grid has more distance
+        // bins than `round_small` covers.
+        let src = edge_map(8, 8, |x, _| x == 3);
+        let rho_step = 7e-6;
+        let grid = Grid::new(8, 8, rho_step, DEG, 0.0, 0.0)?;
+        assert!(grid.num_rho > ROUND_SMALL_MAX as usize);
+        let mut lines = Vec::new();
+        hough_lines(&src, rho_step, DEG, 0, 0.0, 0.0, &mut lines)?;
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].theta, lines[0].votes), (0.0, 8));
+        assert!((lines[0].rho - 3.0).abs() < 1e-4, "{}", lines[0].rho);
+        Ok(())
+    }
+
+    #[test]
+    fn executor_reuse_matches_fresh_calls() -> Result<(), HoughError> {
+        // Shrinking and growing grids: stale counts must not leak into a call.
+        let big = edge_map(97, 61, |x, y| (x * 7 + y * 13) % 11 == 0 || y == 30);
+        let small = edge_map(20, 15, |x, y| x == 4 || y == 9);
+        let mut executor = HoughLinesExecutor::new();
+        let mut lines = Vec::new();
+        for (src, rho_step, theta_step) in [
+            (&big, 1.0, DEG),
+            (&small, 0.5, 2.0 * DEG),
+            (&big, 2.0, DEG / 2.0),
+            (&small, 1.0, DEG),
+        ] {
+            executor.hough_lines(src, rho_step, theta_step, 5, 0.0, PI64, &mut lines)?;
+            assert!(!lines.is_empty());
+            assert_eq!(lines, lines_of(src, rho_step, theta_step, 5)?);
+        }
+        Ok(())
     }
 }

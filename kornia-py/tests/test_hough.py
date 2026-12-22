@@ -53,19 +53,25 @@ def test_hough_lines_host_image():
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"rho": 0.0},
-        {"rho": -1.0},
-        {"rho": math.nan},
-        {"theta": 0.0},
-        {"theta": math.inf},
+        {"rho_step": 0.0},
+        {"rho_step": -1.0},
+        {"rho_step": math.nan},
+        {"theta_step": 0.0},
+        {"theta_step": math.inf},
         {"min_theta": 1.0, "max_theta": 0.5},
         {"min_theta": math.nan},
+        {"rho_step": 1e-30},
     ],
 )
 def test_hough_lines_invalid_arguments(kwargs):
-    args = {"rho": 1.0, "theta": DEG, "threshold": 0, **kwargs}
+    args = {"rho_step": 1.0, "theta_step": DEG, "threshold": 0, **kwargs}
     with pytest.raises(ValueError):
         K.imgproc.hough_lines(_edges(8, 8), **args)
+
+
+def test_hough_lines_rejects_non_uint8():
+    with pytest.raises(TypeError, match="uint8"):
+        K.imgproc.hough_lines(np.zeros((8, 8, 1), np.float32), 1.0, DEG, 0)
 
 
 def test_hough_lines_matches_reference():
@@ -77,11 +83,11 @@ def test_hough_lines_matches_reference():
         h, w = (int(v) for v in rng.integers(16, 120, size=2))
         img = np.where(rng.random((h, w)) < 0.04, 255, 0).astype(np.uint8)
         img[int(rng.integers(0, h)), :] = 255
-        rho = float(rng.choice([0.5, 1.0, 2.0]))
-        theta = float(np.float32(rng.choice([DEG, 2 * DEG, 0.03])))
+        rho_step = float(rng.choice([0.5, 1.0, 2.0]))
+        theta_step = float(np.float32(rng.choice([DEG, 2 * DEG, 0.03])))
         thr = int(rng.integers(5, 30))
-        ref = cv2.HoughLinesWithAccumulator(img, rho, theta, thr)
+        ref = cv2.HoughLinesWithAccumulator(img, rho_step, theta_step, thr)
         ref = np.zeros((0, 3), np.float32) if ref is None else ref.reshape(-1, 3)
-        lines, votes = K.imgproc.hough_lines(img[..., None], rho, theta, thr)
+        lines, votes = K.imgproc.hough_lines(img[..., None], rho_step, theta_step, thr)
         np.testing.assert_array_equal(lines, ref[:, :2], err_msg=f"case {case}")
         np.testing.assert_array_equal(votes, ref[:, 2].astype(np.uint32), err_msg=f"case {case}")

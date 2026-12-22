@@ -2,8 +2,8 @@
 
 Builds the same synthetic scene as the Rust bench, takes its edges with
 `cv2.Canny(50, 150)` and times `cv2.HoughLines` (rho 1, theta pi/180, the full
-angle range) on them, at 640x480 and 1920x1080, on one thread and on all of
-OpenCV's threads. Prints the edge pixel and line counts too.
+angle range) on them, at 160x120, 640x480 and 1920x1080, on one thread and on
+all of OpenCV's threads. Prints the edge pixel and line counts too.
 
 Run with any python3 that has numpy and opencv-python:
 
@@ -16,7 +16,7 @@ import time
 import cv2
 import numpy as np
 
-SIZES = [(640, 480), (1920, 1080)]
+SIZES = [(160, 120), (640, 480), (1920, 1080)]
 ROUNDS = 5
 ITERS = 20
 

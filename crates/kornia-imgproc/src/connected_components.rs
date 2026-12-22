@@ -29,7 +29,7 @@ pub enum Connectivity {
 /// per step through zero regions via u64 loads (little-endian byte order
 /// makes `trailing_zeros / 8` the first nonzero lane).
 #[inline]
-fn next_nonzero(row: &[u8], mut x: usize) -> usize {
+pub(crate) fn next_nonzero(row: &[u8], mut x: usize) -> usize {
     let w = row.len();
     while x + 8 <= w {
         let v = u64::from_le_bytes(row[x..x + 8].try_into().unwrap());

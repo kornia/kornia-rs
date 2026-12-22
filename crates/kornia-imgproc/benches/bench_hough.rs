@@ -1,14 +1,18 @@
-//! `hough_lines` on the Canny edges of a synthetic scene, CPU, on one thread and
-//! on all threads.
+//! `hough_lines` (buffers allocated per call) and `HoughLinesExecutor` (buffers
+//! kept) on the Canny edges of a synthetic scene, CPU, on one thread and on all
+//! threads.
 //!
 //! `bench_hough_baselines.py` builds the same scene and edge map and times
 //! `cv2.HoughLines` on it.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_image::{Image, ImageSize};
-use kornia_imgproc::{canny::canny, hough::hough_lines};
+use kornia_imgproc::{
+    canny::canny,
+    hough::{hough_lines, HoughLinesExecutor},
+};
 
-const SIZES: [(usize, usize); 2] = [(640, 480), (1920, 1080)];
+const SIZES: [(usize, usize); 3] = [(160, 120), (640, 480), (1920, 1080)];
 
 /// Multiplicative hash of the pixel index: same data as the baseline script.
 fn hash(i: usize) -> u64 {
@@ -76,6 +80,24 @@ fn bench_hough(c: &mut Criterion) {
                     })
                 },
             );
+            let mut executor = HoughLinesExecutor::new();
+            group.bench_function(BenchmarkId::new(format!("executor_{threads}t"), &id), |b| {
+                b.iter(|| {
+                    pool.install(|| {
+                        executor.hough_lines(
+                            std::hint::black_box(&edges),
+                            1.0,
+                            theta,
+                            threshold,
+                            0.0,
+                            std::f64::consts::PI,
+                            &mut lines,
+                        )
+                    })
+                    .unwrap();
+                    std::hint::black_box(&lines);
+                })
+            });
         }
     }
     group.finish();

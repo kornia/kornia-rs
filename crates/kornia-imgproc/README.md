@@ -101,6 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 *   **`filter`**: Convolutions and blurring.
 *   **`flip`**: Image flipping operations.
 *   **`histogram`**: Histogram computation.
+*   **`hough`**: Straight line detection with the Hough transform.
 *   **`interpolation`**: Interpolation utilities.
 *   **`metrics`**: Image processing metrics.
 *   **`morphology`**: Morphological operations.

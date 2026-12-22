@@ -174,8 +174,8 @@ def canny(
 ) -> np.ndarray | Image: ...
 def hough_lines(
     image: np.ndarray | Image,
-    rho: float,
-    theta: float,
+    rho_step: float,
+    theta_step: float,
     threshold: int,
     min_theta: float = 0.0,
     max_theta: float = 3.141592653589793,
@@ -184,7 +184,7 @@ def hough_lines(
 
     Returns ``(lines, votes)``: ``(N, 2)`` float32 ``(rho, theta)`` pairs and ``(N,)``
     uint32 vote counts, strongest line first. A line needs more than ``threshold``
-    votes; ``rho`` and ``theta`` are the grid steps (pixels, radians)."""
+    votes; ``rho_step`` and ``theta_step`` are the grid steps (pixels, radians)."""
     ...
 def median_blur(
     image: np.ndarray | Image,
