@@ -244,25 +244,15 @@ fn pyrup_f32_matches_opencv() -> Result<(), ImageError> {
     Ok(())
 }
 
-/// `pyrup_u8` differs from `cv2.pyrUp` on its last two output rows and
-/// columns and by rounding (#1387), so it is held to `pyrup_f32` (pinned
-/// above) within one level away from those, which no nearest-neighbour or
-/// shifted upsampling meets.
+/// `pyrup_u8` is `pyrup_f32` rounded half up, borders included, so it is held
+/// to the f32 values pinned above at every pixel.
 #[test]
-fn pyrup_u8_tracks_pyrup_f32_inside() -> Result<(), ImageError> {
+fn pyrup_u8_matches_rounded_pyrup_f32() -> Result<(), ImageError> {
     let src = mosaic(35, 7, 5)?;
     let mut dst = Image::from_size_val(size(14, 10), 0)?;
     pyrup_u8(&src, &mut dst)?;
-    for y in 0..8 {
-        for x in 0..12 {
-            let got = dst.as_slice()[y * 14 + x];
-            let want = PYRUP_7X5[y * 14 + x];
-            assert!(
-                (got as f32 - want).abs() <= 1.0,
-                "({x}, {y}): pyrup_u8 {got}, pyrup_f32 {want}"
-            );
-        }
-    }
+    let want: Vec<u8> = PYRUP_7X5.iter().map(|&v| (v + 0.5).floor() as u8).collect();
+    assert_eq!(dst.as_slice(), want);
     Ok(())
 }
 

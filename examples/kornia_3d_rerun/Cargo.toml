@@ -1,0 +1,21 @@
+[package]
+name = "kornia_3d_rerun"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+# rerun requires rustc 1.98 (workspace MSRV is lower; this example is not published).
+rust-version = "1.98"
+description = { workspace = true }
+readme = "README.md"
+homepage = { workspace = true }
+repository = { workspace = true }
+license = { workspace = true }
+categories = { workspace = true }
+include = { workspace = true }
+publish = false
+
+[dependencies]
+kornia-3d = { workspace = true }
+kornia-algebra = { workspace = true }
+kornia-image = { workspace = true }
+rerun = { workspace = true }

@@ -14,23 +14,25 @@ use kornia_3d::camera::{CameraModel, FisheyeCamera, PinholeCamera, ProjectionRej
 use kornia_algebra::Vec3F64;
 use kornia_image::ImageSize;
 
-const IMAGE_SIZE: ImageSize = ImageSize {
+pub(crate) const IMAGE_SIZE: ImageSize = ImageSize {
     width: 640,
     height: 480,
 };
 const MIN_DEPTH: f64 = 1e-6;
 const ROUND_TRIP_TOL: f64 = 1e-6;
 
-fn check_round_trip(
+fn check_round_trip<const N: usize>(
     label: &str,
     camera: &impl CameraModel,
-    points: &[Vec3F64],
-) -> Result<(), Box<dyn std::error::Error>> {
+    points: &[Vec3F64; N],
+) -> Result<[[f64; 2]; N], Box<dyn std::error::Error>> {
+    let mut pixels = [[0.0; 2]; N];
     println!("=== {label} ===");
-    for p in points {
+    for (p, uv) in points.iter().zip(&mut pixels) {
         let pixel = camera
             .project(p)
             .ok_or_else(|| format!("{label}: failed to project {p:?}"))?;
+        *uv = pixel.to_array();
         let (jac_pixel, jacobian) = camera
             .project_with_jacobian(p)
             .ok_or_else(|| format!("{label}: failed to compute Jacobian for {p:?}"))?;
@@ -53,10 +55,17 @@ fn check_round_trip(
             jacobian[0].length(),
         );
     }
-    Ok(())
+    Ok(pixels)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    run(|_, _, _, _| Ok(()))
+}
+
+// The standalone example and Rerun viewer share the same computations and checks.
+pub(crate) fn run(
+    mut show: impl FnMut(&str, f64, &[Vec3F64], &[[f64; 2]]) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let pinhole = PinholeCamera {
         fx: 500.0,
         fy: 500.0,
@@ -72,7 +81,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Vec3F64::new(0.4, -0.3, 2.0),
         Vec3F64::new(-0.6, 0.5, 2.5),
     ];
-    check_round_trip("Pinhole (Brown-Conrady)", &pinhole, &pinhole_points)?;
+    let pixels = check_round_trip("Pinhole (Brown-Conrady)", &pinhole, &pinhole_points)?;
+    show("pinhole", pinhole.fx, &pinhole_points, &pixels)?;
 
     // Demonstrate image-bounds and minimum-depth checks.
     assert_eq!(
@@ -107,7 +117,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Vec3F64::new(1.5, 0.5, 0.4),
         Vec3F64::new(1.0, -0.4, -0.2),
     ];
-    check_round_trip("Fisheye (Kannala-Brandt)", &fisheye, &fisheye_points)?;
+    let pixels = check_round_trip("Fisheye (Kannala-Brandt)", &fisheye, &fisheye_points)?;
+    show("fisheye", fisheye.fx, &fisheye_points, &pixels)?;
 
     Ok(())
 }
