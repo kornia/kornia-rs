@@ -8,6 +8,10 @@ on:
     paths:
       - "crates/**"
       - "examples/**"
+      - "kornia-py/**/*.rs"
+      - "kornia-py/Cargo.toml"
+      - "kornia-cpp/**/*.rs"
+      - "kornia-cpp/Cargo.toml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "pixi.toml"
@@ -169,6 +173,45 @@ jobs:
         run: |
           cargo build -p kornia-algebra --no-default-features --target aarch64-unknown-none
           cargo build -p kornia-algebra --no-default-features --target thumbv7em-none-eabihf
+
+  msrv-check:
+    name: Check - MSRV
+    # Checks the crates and bindings with exactly the root `rust-version`, on
+    # x86_64 Linux with the `ci` features only: aarch64-only and `cuda` code is
+    # not covered. The examples are left out: they are not published, and some
+    # need a newer compiler. Selection is by package name: a library crate not
+    # named `kornia` or `kornia-*` is skipped, an example named `kornia-*` is not.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Builds third-party code and never pushes.
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          with-sccache: "false"
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.73.0
+          cache: false
+
+      - name: Check with the declared rust-version
+        # pixi provides the system libraries but also puts its own Rust first
+        # on PATH, where `cargo` would find that rustc even under `rustup run`.
+        # So call cargo by absolute path and set RUSTC after the pixi hook.
+        run: |
+          msrv=$(sed -nE 's/^rust-version = "([0-9]+\.[0-9]+(\.[0-9]+)?)"$/\1/p' Cargo.toml)
+          [[ -n $msrv ]] || { echo '::error file=Cargo.toml::no `rust-version = "1.N"` line in Cargo.toml'; exit 1; }
+          # To cargo 1.N means 1.N.0; to rustup it means the newest 1.N patch.
+          [[ $msrv == *.*.* ]] || msrv+=.0
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          cargo=$(rustup which --toolchain "$msrv" cargo)
+          rustc=$(rustup which --toolchain "$msrv" rustc)
+          eval "$(pixi shell-hook)"
+          export RUSTC="$rustc"
+          "$cargo" check --locked --all-targets --features ci,kornia-algebra/approx -p kornia -p 'kornia-*'
 
   cross-platform-check-macos:
     name: Check - macOS

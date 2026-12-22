@@ -126,7 +126,7 @@ kornia-cpp/         ← C++ bindings
 
 ### General
 
-- Rust edition **2024**, MSRV **1.89**
+- Rust edition **2024**, MSRV **1.95**
 - Run `rustfmt` and `clippy` before committing Rust changes — **warnings are denied**
 - Prefer **borrowing over cloning**, especially for images and tensors
 - No `unwrap()` or `expect()` in library code — always propagate errors with `?`
