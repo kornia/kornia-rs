@@ -303,8 +303,8 @@ mod cuda {
         assert!(host.as_slice().iter().all(|&v| v == 7));
     }
 
-    /// The `f32` device path (1 and 3 channels) is bit-exact with the CPU
-    /// table: both add in the same order, also for fractional inputs.
+    /// The `f32` device path is bit-exact with the CPU table: both add in the
+    /// same order, also for fractional inputs.
     #[test]
     fn test_integral_image_f32_cuda_matches_cpu() {
         fn check<const C: usize>(width: usize, height: usize) {
@@ -334,6 +334,48 @@ mod cuda {
             }
         }
         check::<1>(333, 77);
+        check::<2>(333, 77);
         check::<3>(333, 77);
+        check::<4>(333, 77);
+    }
+
+    /// The launcher rejects host images, also empty ones.
+    #[test]
+    fn test_integral_image_f32_cuda_rejects_host_images() {
+        let stream = stream();
+        for (w, h) in [(0, 4), (3, 2)] {
+            let src = Image::<f32, 1>::from_size_val(size(w, h), 1.0).unwrap();
+            let mut dst = Image::<f32, 1>::from_size_val(src.size(), 0.0).unwrap();
+            let err = launch_integral_image_cuda(&src, &mut dst, &stream).unwrap_err();
+            assert!(matches!(err, ImageError::Cuda(_)), "{w}x{h}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn test_integral_image_f32_cuda_empty() {
+        let stream = stream();
+        for (w, h) in [(0, 4), (4, 0), (0, 0)] {
+            let src_dev = device_filled::<f32, 3>(size(w, h), 0.0, &stream);
+            let mut dst_dev = device_filled::<f32, 3>(size(w, h), 0.0, &stream);
+            launch_integral_image_cuda(&src_dev, &mut dst_dev, &stream).unwrap();
+            integral_image_f32(&src_dev, &mut dst_dev).unwrap();
+        }
+    }
+
+    /// The launcher checks sizes itself. The images have equal pixel counts, so
+    /// a missing check fails the test without writing out of bounds.
+    #[test]
+    fn test_integral_image_f32_cuda_size_mismatch() {
+        let stream = stream();
+        let src_dev = device_filled::<f32, 1>(size(4, 6), 1.0, &stream);
+        let mut dst_dev = device_filled::<f32, 1>(size(6, 4), 7.0, &stream);
+        let err = launch_integral_image_cuda(&src_dev, &mut dst_dev, &stream).unwrap_err();
+        assert!(
+            matches!(err, ImageError::InvalidImageSize(4, 6, 6, 4)),
+            "{err:?}"
+        );
+        stream.synchronize().unwrap();
+        let host = dst_dev.to_host(&stream).unwrap();
+        assert!(host.as_slice().iter().all(|&v| v == 7.0));
     }
 }

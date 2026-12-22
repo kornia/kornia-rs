@@ -9,7 +9,7 @@ pub mod ransac;
 /// LM-based pose refinement.
 pub mod refine;
 
-/// LM pose refinement with an analytic Jacobian.
+/// LM pose refinement without distortion that does not allocate.
 pub mod refine_analytic;
 
 /// AP3P solver implementation.
@@ -18,11 +18,19 @@ pub mod ap3p;
 /// P3P solver of Ding et al. (CVPR 2023).
 pub mod p3p;
 
+/// Upright two-point solver (UP2P) for a known vertical direction.
+pub mod up2p;
+
 /// Multi-camera rig pose from ray matches: AP3P lifted to the rig, with RANSAC.
 pub mod rig;
 
+/// SQPnP: least-squares pose from all points, for flat targets that are small or noisy.
+pub mod sqpnp;
+
 mod ops;
 mod reprojection;
+#[cfg(test)]
+mod tests_refine;
 
 pub use ap3p::{AP3PParams, AP3P};
 pub use epnp::{EPnP, EPnPParams};
@@ -37,7 +45,9 @@ pub use ransac::{
 };
 pub use refine::{refine_pose_lm, LMRefineParams};
 pub use refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
+pub use sqpnp::SQPnP;
 use thiserror::Error;
+pub use up2p::UP2PParams;
 
 /// Error types for PnP solvers.
 #[derive(Debug, Error)]

@@ -24,6 +24,10 @@ pub use bilateral::bilateral_filter;
 pub mod median;
 pub use median::{median_blur, MedianBlur};
 
+/// Exact box sum and box mean.
+mod box_sum;
+pub use box_sum::{box_mean_u8, box_sum_u8};
+
 /// Integral image (Summed Area Table).
 pub mod integral;
 pub use integral::{integral_image_f32, integral_image_u8};

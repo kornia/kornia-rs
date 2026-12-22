@@ -31,6 +31,7 @@ name = "bench_gstreamer_layout"
 required-features = ["gstreamer"]
 
 [dependencies]
+exr = { version = "1.74", default-features = false }
 # for video capture from gstreamer sources
 gstreamer = { workspace = true, optional = true }
 gstreamer-app = { workspace = true, optional = true }
