@@ -735,10 +735,13 @@ impl XsrcIndex for u32 {
 /// # Errors
 ///
 /// - [`CudaResizeError::Cuda`] if `src_width` is above 65,536, because `xsrc`
-///   holds the source columns as `u16`; also for a zero dimension or tap
-///   count, a channel count other than 1, 3 or 4, a table length that does not
-///   match, or a kernel that fails to compile or launch.
+///   holds the source columns as `u16`; also if `src` is too short, for a zero
+///   dimension or tap count, a channel count other than 1, 3 or 4, a table
+///   length that does not match, or a kernel that fails to compile or launch.
 /// - [`CudaResizeError::SliceTooSmall`] if `dst` is too short.
+///
+/// Every `xsrc` entry must be below `src_width`. This is not checked, as the
+/// table is on the device; a larger entry reads outside `src`.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_resize_u8_separable_cuda(
     ctx: &Arc<CudaContext>,
@@ -795,6 +798,15 @@ pub(crate) fn launch_separable<I: XsrcIndex>(
         return Err(CudaResizeError::Cuda(
             "separable resize supports 1/3/4-channel u8 images".into(),
         ));
+    }
+    let src_need = (src_height as usize)
+        .checked_mul(src_width as usize)
+        .and_then(|n| n.checked_mul(channels as usize));
+    if src_need.is_none_or(|need| src.len() < need) {
+        return Err(CudaResizeError::Cuda(format!(
+            "src has {} bytes, too few for {src_width}x{src_height}x{channels}",
+            src.len()
+        )));
     }
     check_dst_len(dst.len(), dst_width, dst_height, channels)?;
     if kx == 0

@@ -460,14 +460,14 @@ mod tests {
     }
 
     /// The public launcher takes a `u16` column table: it refuses a source the
-    /// table cannot address and leaves `dst` alone.
+    /// table cannot address, or one that is too short, and leaves `dst` alone.
     #[test]
-    fn u8_separable_launcher_rejects_wide_source() -> Result<(), Box<dyn std::error::Error>> {
+    fn u8_separable_launcher_rejects_bad_source() -> Result<(), Box<dyn std::error::Error>> {
         let stream = default_stream();
-        let launch = |src_w: usize| -> Result<_, Box<dyn std::error::Error>> {
+        let launch = |src_w: usize, len: usize| -> Result<_, Box<dyn std::error::Error>> {
             let mut src = vec![200u8; src_w];
             src[65_535] = 100;
-            let src = stream.clone_htod(&src)?;
+            let src = stream.clone_htod(&src[..len])?;
             let mut dst = stream.clone_htod(&[7u8; 2])?;
             let res = launch_resize_u8_separable_cuda(
                 stream.context(),
@@ -489,12 +489,14 @@ mod tests {
             );
             Ok((res, stream.clone_dtoh(&dst)?))
         };
-        let (res, dst) = launch(1 << 16)?;
+        let (res, dst) = launch(1 << 16, 1 << 16)?;
         res?;
         assert_eq!(dst, [200, 100]);
-        let (res, dst) = launch((1 << 16) + 1)?;
-        assert!(matches!(res, Err(CudaResizeError::Cuda(_))), "{res:?}");
-        assert_eq!(dst, [7; 2]);
+        for (src_w, len) in [(65_537, 65_537), (65_536, 65_535)] {
+            let (res, dst) = launch(src_w, len)?;
+            assert!(matches!(res, Err(CudaResizeError::Cuda(_))), "{res:?}");
+            assert_eq!(dst, [7; 2]);
+        }
         Ok(())
     }
 

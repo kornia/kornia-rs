@@ -1479,3 +1479,49 @@ mod bilinear_row_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The C=3 SIMD kernels equal the scalar one, with either column table.
+    fn check_c3<I: Copy + Into<u32>>(column: impl Fn(usize) -> I) {
+        const SRC_W: usize = 37;
+        let noise = |i: usize| ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8;
+        let src: Vec<u8> = (0..4 * SRC_W * 3).map(noise).collect();
+        let rows: [&[u8]; 4] = std::array::from_fn(|r| &src[r * SRC_W * 3..][..SRC_W * 3]);
+        // Groups of four outputs and tails; the first and the last tap of each
+        // table read the last source column.
+        for (dst_w, kx) in (1..=13).flat_map(|w| [1, 2, 4, 7].map(|k| (w, k))) {
+            let n = dst_w * kx;
+            let col = |i| SRC_W - 1 - i * (n - 1 - i) % SRC_W;
+            let xsrc: Vec<I> = (0..n).map(|i| column(col(i))).collect();
+            let xw: Vec<i16> = (0..n).map(|i| (noise(i + 9) as i16 - 100) * 100).collect();
+            let (safe, round) = (SRC_W - 1, 1 << 13);
+            let mut want = rows.map(|_| vec![i16::MIN; dst_w * 3]);
+            let mut got = want.clone();
+            for (r, s) in rows.into_iter().enumerate() {
+                let (w, g) = (&mut want[r], &mut got[r]);
+                horizontal_row_scalar::<3, I>(s, w, dst_w, kx, &xsrc, &xw, safe, round);
+                horizontal_row_rgb_u8::<3, I>(s, g, dst_w, kx, &xsrc, &xw, safe, round);
+            }
+            assert_eq!(got, want, "one row, dst_w {dst_w}, kx {kx}");
+            #[cfg(target_arch = "aarch64")]
+            {
+                got.iter_mut().for_each(|g| g.fill(i16::MIN));
+                let outs = got.each_mut().map(|g| g.as_mut_slice());
+                // SAFETY: NEON is baseline; the columns are below `SRC_W`.
+                unsafe {
+                    horizontal_rows_rgb_u8_x4(rows, outs, dst_w, kx, &xsrc, &xw, safe, round)
+                };
+                assert_eq!(got, want, "four rows, dst_w {dst_w}, kx {kx}");
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_c3_matches_scalar_with_u16_and_u32_columns() {
+        check_c3(|column| column as u16);
+        check_c3(|column| column as u32);
+    }
+}
