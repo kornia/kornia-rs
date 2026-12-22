@@ -91,8 +91,8 @@ use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Row kernels for the Gauss-Jordan elimination of the 10×20 constraint
-// matrix, which runs once per RANSAC draw: NEON on aarch64, AVX2 (with FMA
-// for the fused subtract) on x86_64 when the CPU reports AVX2, and a scalar
+// matrix, which runs once per RANSAC draw: NEON on aarch64, AVX2 on x86_64
+// when the CPU reports it (the fused subtract also needs FMA), and a scalar
 // loop otherwise.
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -150,7 +150,8 @@ fn row20_fma_sub(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if kornia_imgproc::simd::cpu_features().has_avx2 {
+        if crate::ransac::residuals::x86_simd() {
+            // SAFETY: `x86_simd` confirmed that this CPU has AVX2 and FMA.
             unsafe { row20_fma_sub_avx2(dst, src, factor) };
             return;
         }
