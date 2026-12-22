@@ -1,5 +1,5 @@
 use crate::{
-    segmentation::{GradientInfo, StripClusterBuffer},
+    segmentation::{ClusterKey, ClusterStrip, GradientInfo},
     utils::Pixel,
     DecodeTagsConfig,
 };
@@ -169,38 +169,6 @@ impl Quad {
     }
 }
 
-trait ClusterStrip: Sync {
-    fn for_each_key(&self, f: impl FnMut((usize, usize)));
-    fn cluster_len(&self, key: &(usize, usize)) -> usize;
-    fn extend_cluster(&self, key: &(usize, usize), out: &mut Vec<GradientInfo>);
-}
-
-impl ClusterStrip for FxHashMap<(usize, usize), Vec<GradientInfo>> {
-    fn for_each_key(&self, mut f: impl FnMut((usize, usize))) {
-        self.keys().copied().for_each(&mut f);
-    }
-    fn cluster_len(&self, key: &(usize, usize)) -> usize {
-        self.get(key).map_or(0, Vec::len)
-    }
-    fn extend_cluster(&self, key: &(usize, usize), out: &mut Vec<GradientInfo>) {
-        if let Some(entries) = self.get(key) {
-            out.extend_from_slice(entries);
-        }
-    }
-}
-
-impl ClusterStrip for StripClusterBuffer {
-    fn for_each_key(&self, f: impl FnMut((usize, usize))) {
-        StripClusterBuffer::for_each_key(self, f);
-    }
-    fn cluster_len(&self, key: &(usize, usize)) -> usize {
-        StripClusterBuffer::cluster_len(self, key)
-    }
-    fn extend_cluster(&self, key: &(usize, usize), out: &mut Vec<GradientInfo>) {
-        StripClusterBuffer::extend_cluster(self, key, out);
-    }
-}
-
 /// Fits quadrilaterals (quads) to clusters of gradient information in the image.
 ///
 /// # Arguments
@@ -218,19 +186,11 @@ pub fn fit_quads(
     strip_maps: &[FxHashMap<(usize, usize), Vec<GradientInfo>>],
     config: &DecodeTagsConfig,
 ) -> Vec<Quad> {
-    fit_quads_impl(src, strip_maps, config)
+    fit_strips(src, strip_maps, config)
 }
 
-/// Fits quadrilaterals directly from reusable per-strip cluster arenas.
-pub(crate) fn fit_quads_from_strips(
-    src: &Image<Pixel, 1>,
-    strips: &[StripClusterBuffer],
-    config: &DecodeTagsConfig,
-) -> Vec<Quad> {
-    fit_quads_impl(src, strips, config)
-}
-
-fn fit_quads_impl<S: ClusterStrip>(
+/// Implements [`fit_quads`] for any storage of the per-strip clusters.
+pub(crate) fn fit_strips<S: ClusterStrip>(
     src: &Image<Pixel, 1>,
     strips: &[S],
     config: &DecodeTagsConfig,
@@ -242,29 +202,25 @@ fn fit_quads_impl<S: ClusterStrip>(
     let downscale_factor = config.downscale_factor;
     let fit_quad_config = config.fit_quad_config;
 
-    // Collect unique keys across all strips.
-    let mut seen: FxHashMap<(usize, usize), ()> = FxHashMap::default();
-    for strip in strips {
-        strip.for_each_key(|k| {
-            seen.entry(k).or_insert(());
-        });
-    }
-    let mut keys: Vec<(usize, usize)> = seen.into_keys().collect();
-    // A reused strip map keeps its capacity, so its key order depends on earlier frames.
-    // Sort so that the order of the quads does not.
+    // A cluster can span several strips. Sorting merges its keys, and it makes the order of the
+    // quads independent of the maps' iteration order, which reused maps carry over from
+    // earlier frames.
+    let mut keys: Vec<ClusterKey> = strips.iter().flat_map(ClusterStrip::keys).collect();
     keys.sort_unstable();
+    keys.dedup();
 
     keys.into_par_iter()
         .filter_map(|key| {
-            let total_len: usize = strips.iter().map(|s| s.cluster_len(&key)).sum();
+            let pieces = || strips.iter().flat_map(|strip| strip.pieces(&key));
+            let total_len: usize = pieces().map(<[_]>::len).sum();
             if total_len < fit_quad_config.min_cluster_pixels || total_len > max_cluster_len {
                 return None;
             }
             FIT_WS.with(|cell| {
                 let ws = &mut *cell.borrow_mut();
                 ws.cluster.clear();
-                for strip in strips {
-                    strip.extend_cluster(&key, &mut ws.cluster);
+                for piece in pieces() {
+                    ws.cluster.extend_from_slice(piece);
                 }
                 let mut quad = fit_single_quad(
                     src,

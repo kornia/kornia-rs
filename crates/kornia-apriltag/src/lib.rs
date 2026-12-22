@@ -9,9 +9,9 @@ use crate::{
     decoder::{decode_tags, dedup_detections, Detection},
     errors::AprilTagError,
     family::{TagFamily, TagFamilyKind},
-    quad::{fit_quads_from_strips, FitQuadConfig},
+    quad::{fit_strips, FitQuadConfig},
     rle_cc::{check_rle_width, RleCC},
-    segmentation::{find_gradient_clusters_with_cache_into, GradientClusterScratch},
+    segmentation::{find_gradient_clusters_into, StripClusters},
     threshold::{adaptive_threshold_with_split, TileMinMax},
     utils::Pixel,
 };
@@ -231,7 +231,8 @@ pub struct AprilTagDecoder {
     /// Pre-allocated buffer reused each frame; filled by `rle_cc.process`.
     /// Encoding: `u32::MAX` = skip/small component; otherwise run-root index as u32.
     rep_cache: Vec<u32>,
-    clusters: GradientClusterScratch,
+    /// Gradient clusters of the last frame, one entry per strip of rows; the buffers are reused.
+    clusters: Vec<StripClusters>,
 }
 
 impl AprilTagDecoder {
@@ -309,7 +310,7 @@ impl AprilTagDecoder {
             tile_min_max,
             rle_cc,
             rep_cache: vec![u32::MAX; n_pixels],
-            clusters: GradientClusterScratch::default(),
+            clusters: Vec::new(),
         })
     }
 
@@ -388,13 +389,12 @@ impl AprilTagDecoder {
             .process(&self.bin_img, &mut self.rep_cache, 25)?;
         lap(&mut us[2]);
 
-        // Step 2(b): Find Clusters (reusing per-strip scratch buffers)
-        find_gradient_clusters_with_cache_into(&self.bin_img, &self.rep_cache, &mut self.clusters);
+        // Step 2(b): Find Clusters (NEON fast-path on aarch64)
+        find_gradient_clusters_into(&self.bin_img, &self.rep_cache, &mut self.clusters);
         lap(&mut us[3]);
 
         // Step 3: Quad Fitting
-        let mut quads =
-            fit_quads_from_strips(&self.bin_img, self.clusters.as_slice(), &self.config);
+        let mut quads = fit_strips(&self.bin_img, &self.clusters, &self.config);
         lap(&mut us[4]);
 
         // Step 4: Tag Decoding
@@ -415,7 +415,8 @@ impl AprilTagDecoder {
     /// Clears the internal state of the decoder for reuse.
     pub fn clear(&mut self) {
         // RleCC resets itself at the start of each process() call — no-op here.
-        self.clusters.clear();
+        // Clear each strip, not the `Vec`: dropping the strips would free their buffers.
+        self.clusters.iter_mut().for_each(StripClusters::clear);
     }
 
     /// Returns a slice of tag families configured for detection.
