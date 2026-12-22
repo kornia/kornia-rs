@@ -62,7 +62,8 @@ where
     /// into a `cudaMallocManaged` buffer). Mirrors [`Self::to_cuda`] for the
     /// unified memory domain; the result is accessible from both the CPU and
     /// any GPU kernel on `stream` without a second explicit copy. The call waits
-    /// for the copy and for all work queued on `stream`.
+    /// for the copy and for all work queued on `stream`. See
+    /// [`kornia_tensor::zeros_cuda_unified`] for when the CPU may access it.
     ///
     /// # Errors
     ///
@@ -145,7 +146,8 @@ where
     /// memory domain, and takes the same `stream` argument as `zeros_cuda`: the
     /// image carries it so residency dispatch can route the image to a CUDA
     /// kernel without an explicit upload. The call waits for all work queued on
-    /// `stream`.
+    /// `stream`. See [`kornia_tensor::zeros_cuda_unified`] for when the CPU may
+    /// access it.
     ///
     /// # Errors
     ///

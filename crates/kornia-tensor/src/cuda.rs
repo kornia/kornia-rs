@@ -588,11 +588,16 @@ fn alloc_managed<T>(
     unsafe { result::memset_d8_async(cu_ptr, 0, n_bytes, stream.cu_stream()) }
         .and_then(|()| stream.synchronize())
         .map_err(|e| {
-            // `synchronize` returns an error recorded earlier before it waits.
-            let _ = stream.synchronize();
-            // SAFETY: allocated above, no slice or resource owns it yet, and
-            // the second wait ended the zeroing.
-            let _ = unsafe { result::memory_free(cu_ptr) };
+            // Wait again: `CudaStream::synchronize` returns an error recorded
+            // earlier before it waits, this call does not look at those.
+            // SAFETY: `stream` is valid. `cu_ptr` was allocated above, nothing
+            // owns it yet, and it is freed only if this wait ended the zeroing;
+            // otherwise it leaks.
+            unsafe {
+                if result::stream::synchronize(stream.cu_stream()).is_ok() {
+                    let _ = result::memory_free(cu_ptr);
+                }
+            }
             driver_err(e)
         })?;
     // SAFETY: `cu_ptr` is a live managed allocation of `n_bytes` bytes, which is
@@ -1354,7 +1359,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`CudaError`] on allocation or copy failure.
+    /// Returns [`CudaError::Driver`] if the allocation, the zeroing or the copy
+    /// fails, or if earlier work on `stream` or its context failed.
     pub fn to_cuda_unified(&self, stream: &Arc<CudaStream>) -> Result<Tensor<T, N>, CudaError>
     where
         T: ValidAsZeroBits + 'static,
@@ -2146,18 +2152,41 @@ mod tests {
         // A CPU write faults only if the process had managed memory before the
         // kernel started.
         let _live = zeros_cuda_unified::<u8, 1>([4096], &stream)?;
-        kernel
-            .launch_builder(&busy)
-            .arg(&mut out)
-            .arg(&200_000_000i32)
-            .launch_1d(256)?;
-        let done = busy.record_event(None)?;
+        // The kernel can end first if this thread is not scheduled in time.
+        for _ in 0..5 {
+            kernel
+                .launch_builder(&busy)
+                .arg(&mut out)
+                .arg(&200_000_000i32)
+                .launch_1d(256)?;
+            let done = busy.record_event(None)?;
 
-        let t = zeros_cuda_unified::<u8, 1>([4096], &stream)?;
-        let still_busy = !done.is_complete();
-        assert_eq!(t.to_host(&stream)?.as_slice(), &[0; 4096]);
-        busy.synchronize()?;
-        assert!(still_busy, "the kernel ended before the allocation");
+            let t = zeros_cuda_unified::<u8, 1>([4096], &stream)?;
+            let still_busy = !done.is_complete();
+            assert_eq!(t.to_host(&stream)?.as_slice(), &[0; 4096]);
+            busy.synchronize()?;
+            if still_busy {
+                return Ok(());
+            }
+        }
+        panic!("inconclusive: in 5 attempts the kernel ended before the allocation returned");
+    }
+
+    /// `to_cuda_unified` returns after its upload has ended. This cannot fail
+    /// where the copy runs inside the call, as on a simulated device.
+    #[test]
+    fn unified_upload_is_complete_on_return() -> Result<(), Box<dyn std::error::Error>> {
+        use cudarc::driver::sys;
+        let _exclusive = managed_guard();
+        let stream = CudaContext::new(0)?.new_stream()?;
+        let host = Tensor::<u8, 1>::from_shape_vec([1 << 20], vec![7; 1 << 20])?;
+        for i in 0..20 {
+            let t = host.to_cuda_unified(&stream)?;
+            // SAFETY: `stream` is alive and its context is current here.
+            let state = unsafe { sys::cuStreamQuery(stream.cu_stream()) };
+            assert_eq!(state, sys::CUresult::CUDA_SUCCESS, "upload {i}");
+            assert!(t.to_host(&stream)?.as_slice().iter().all(|&v| v == 7));
+        }
         Ok(())
     }
 
