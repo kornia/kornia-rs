@@ -275,8 +275,9 @@ pub fn scharr<const C: usize>(
 ///
 /// * `src` - The source image with shape (H, W, C).
 /// * `dst` - The destination image with shape (H, W, C).
-/// * `kernel_size` - The size of the kernel (kernel_x, kernel_y).
 /// * `sigma` - The sigma of the gaussian kernel, xy-ordered.
+///
+/// Box filters of width one leave that axis unchanged.
 ///
 /// PRECONDITION: `src` and `dst` must have the same shape.
 pub fn box_blur_fast<const C: usize>(
@@ -284,8 +285,8 @@ pub fn box_blur_fast<const C: usize>(
     dst: &mut Image<f32, C>,
     sigma: (f32, f32),
 ) -> Result<(), ImageError> {
-    let half_kernel_x_sizes = kernels::box_blur_fast_kernels_1d(sigma.0, 3);
-    let half_kernel_y_sizes = kernels::box_blur_fast_kernels_1d(sigma.1, 3);
+    let widths_x = kernels::box_blur_fast_kernels_1d(sigma.0, 3);
+    let widths_y = kernels::box_blur_fast_kernels_1d(sigma.1, 3);
 
     let transposed_size = ImageSize {
         width: src.size().height,
@@ -295,11 +296,11 @@ pub fn box_blur_fast<const C: usize>(
     let mut input_img = src;
     let mut transposed = Image::<f32, C>::from_size_val(transposed_size, 0.0)?;
 
-    for (half_kernel_x_size, half_kernel_y_size) in
-        half_kernel_x_sizes.iter().zip(half_kernel_y_sizes.iter())
-    {
-        fast_horizontal_filter(input_img, &mut transposed, *half_kernel_x_size)?;
-        fast_horizontal_filter(&transposed, dst, *half_kernel_y_size)?;
+    for (width_x, width_y) in widths_x.into_iter().zip(widths_y) {
+        let radius_x = width_x.saturating_sub(1) / 2;
+        let radius_y = width_y.saturating_sub(1) / 2;
+        fast_horizontal_filter(input_img, &mut transposed, radius_x)?;
+        fast_horizontal_filter(&transposed, dst, radius_y)?;
 
         input_img = dst;
     }
@@ -2614,29 +2615,44 @@ mod tests {
     }
 
     #[test]
-    fn test_box_blur_fast() -> Result<(), ImageError> {
+    fn box_blur_fast_width_one_preserves_impulse() -> Result<(), ImageError> {
         let size = ImageSize {
-            width: 5,
-            height: 5,
+            width: 3,
+            height: 3,
         };
+        let src = Image::<f32, 1>::new(size, vec![0., -0., 0., 0., 1., 0., 0., 0., 0.])?;
+        let mut dst = Image::from_size_val(size, 0.0)?;
 
-        let img = Image::new(size, (0..25).map(|x| x as f32).collect())?;
-        let mut dst = Image::<_, 1>::from_size_val(size, 0.0)?;
+        box_blur_fast(&src, &mut dst, (0.5, 0.5))?;
 
-        box_blur_fast(&img, &mut dst, (0.5, 0.5))?;
+        for (&actual, &expected) in dst.as_slice().iter().zip(src.as_slice()) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+        Ok(())
+    }
 
-        #[rustfmt::skip]
-        assert_eq!(
-            dst.as_slice(),
-            &[
-                4.444444, 4.9259257, 5.7037034, 6.4814816, 6.962963,
-                6.851851, 7.3333335, 8.111111, 8.888889, 9.370372,
-                10.740741, 11.222222, 12.0, 12.777779, 13.259262,
-                14.629628, 15.111112, 15.888888, 16.666666, 17.14815,
-                17.037035, 17.518518, 18.296295, 19.074074, 19.555555,
-            ],
-        );
+    #[test]
+    fn box_blur_fast_applies_width_three_box() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 9,
+            height: 7,
+        };
+        let mut src = Image::<f32, 1>::from_size_val(size, 0.0)?;
+        let (x, y) = (4usize, 3usize);
+        src.as_slice_mut()[y * size.width + x] = 1.0;
+        let mut dst = Image::from_size_val(size, 0.0)?;
 
+        // Sigma 1 generates widths [1, 1, 3] on each axis.
+        box_blur_fast(&src, &mut dst, (1.0, 1.0))?;
+
+        for (i, &value) in dst.as_slice().iter().enumerate() {
+            let inside_box = (i % size.width).abs_diff(x) <= 1 && (i / size.width).abs_diff(y) <= 1;
+            let expected = if inside_box { 1.0 / 9.0 } else { 0.0 };
+            assert!(
+                (value - expected).abs() < 1e-6,
+                "pixel {i}: {value} != {expected}"
+            );
+        }
         Ok(())
     }
 
