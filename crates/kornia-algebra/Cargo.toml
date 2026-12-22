@@ -27,6 +27,11 @@ required-features = ["std"]
 
 [[bench]]
 harness = false
+name = "bench_optim"
+required-features = ["std"]
+
+[[bench]]
+harness = false
 name = "bench_simd_lanes"
 
 [dependencies]
