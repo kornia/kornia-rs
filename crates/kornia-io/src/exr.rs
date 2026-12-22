@@ -4,13 +4,24 @@ use std::{
     path::Path,
 };
 
-use exr::prelude::{read, ReadChannels, ReadLayers};
+use exr::{
+    block::{chunk::CompressedBlock, reader::ChunksReader, UncompressedBlock},
+    image::read::layers::ChannelsReader,
+    meta::{header::Header, BlockDescription},
+    prelude::{read, ReadChannels, Vec2},
+};
 use kornia_image::{color_spaces::Rgbf32, ImageSize};
 
 use crate::{
     error::IoError,
     limits::{alloc_image, check_image_dimensions},
 };
+
+/// Largest uncompressed scan-line block or tile, in bytes, that the reader accepts.
+///
+/// exr allocates one such block at a time and aborts if that fails. The limit fits a single
+/// 4096x4096 RGBA `f32` tile.
+const MAX_BLOCK_BYTES: usize = 1 << 28;
 
 /// Reads the highest-resolution data window of the first OpenEXR layer with RGB channels.
 ///
@@ -20,9 +31,9 @@ use crate::{
 /// # Errors
 ///
 /// Returns an error if the file cannot be read or decoded, has no supported RGB layer,
-/// declares dimensions above the decoder's image size limit in any layer, or the output
-/// cannot be allocated. The decoder reads block-offset tables for all layers, including
-/// layers whose pixels it skips.
+/// declares dimensions above the decoder's image size limit or blocks (tiles) above 256 MiB
+/// in any layer, or the output cannot be allocated. The limits cover skipped layers too: the
+/// decoder reads the block-offset tables of all layers, and a corrupt block can name any layer.
 ///
 /// # Example
 ///
@@ -41,9 +52,10 @@ pub fn read_image_exr_rgb32f(file_path: impl AsRef<Path>) -> Result<Rgbf32, IoEr
     // Bound layer dimensions before exr reads the offset tables for every layer.
     for header in chunks.headers() {
         check_image_dimensions(header.layer_size.width(), header.layer_size.height())?;
+        check_block_size(header)?;
     }
 
-    let decoded = read()
+    let rgb = read()
         .no_deep_data()
         .largest_resolution_level()
         .rgb_channels(
@@ -59,15 +71,68 @@ pub fn read_image_exr_rgb32f(file_path: impl AsRef<Path>) -> Result<Rgbf32, IoEr
                     image.as_slice_mut()[offset..offset + 3].copy_from_slice(&[r, g, b]);
                 }
             },
-        )
-        .first_valid_layer()
-        .all_attributes()
-        .pedantic()
-        .non_parallel()
-        .from_chunks(chunks)
-        .map_err(exr_io_error)?;
+        );
+    let is_rgb = |header: &Header| {
+        let has = |name: &str| header.channels.list.iter().any(|c| c.name == *name);
+        has("R") && has("G") && has("B")
+    };
+    let layer = chunks
+        .headers()
+        .iter()
+        .position(is_rgb)
+        .ok_or_else(|| invalid_data("no layer with R, G and B channels"))?;
 
-    decoded.layer_data.channel_data.pixels.map(Rgbf32)
+    // Read the offset tables first: a file too short to hold them fails before the output is
+    // allocated.
+    let chunks = chunks
+        .filter_chunks(true, |_, tile, block| {
+            block.layer == layer && tile.is_largest_resolution_level()
+        })
+        .map_err(exr_io_error)?;
+    let meta = chunks.meta_data().clone();
+    let header = &meta.headers[layer];
+    let mut pixels = rgb.create_channels_reader(header).map_err(exr_io_error)?;
+    for chunk in chunks {
+        let chunk = chunk.map_err(exr_io_error)?;
+        // Each chunk repeats its layer and level, and a corrupt file can contradict the offset
+        // table. Positions from another layer would fall outside `image`.
+        let wrong_level = matches!(
+            &chunk.compressed_block,
+            CompressedBlock::Tile(tile) if !tile.coordinates.is_largest_resolution_level()
+        );
+        if chunk.layer_index != layer || wrong_level {
+            return Err(invalid_data("chunk does not match the offset table"));
+        }
+        let block =
+            UncompressedBlock::decompress_chunk(chunk, &meta, true).map_err(exr_io_error)?;
+        pixels.read_block(header, block).map_err(exr_io_error)?;
+    }
+
+    pixels.into_channels().pixels.map(Rgbf32)
+}
+
+/// Rejects layers whose tile size or channel count makes one block larger than
+/// [`MAX_BLOCK_BYTES`]. The dimension check does not cover this: tiles can exceed the image.
+fn check_block_size(header: &Header) -> Result<(), IoError> {
+    let size = match header.blocks {
+        BlockDescription::Tiles(tiles) => tiles.tile_size,
+        BlockDescription::ScanLines => Vec2(
+            header.layer_size.width(),
+            header.compression.scan_lines_per_block(),
+        ),
+    };
+    let bytes = size
+        .width()
+        .checked_mul(size.height())
+        .and_then(|pixels| pixels.checked_mul(header.channels.bytes_per_pixel));
+    match bytes {
+        Some(bytes) if bytes <= MAX_BLOCK_BYTES => Ok(()),
+        _ => Err(invalid_data("block size exceeds the decoder limit")),
+    }
+}
+
+fn invalid_data(message: &str) -> IoError {
+    io::Error::new(io::ErrorKind::InvalidData, message).into()
 }
 
 /// Preserves underlying I/O errors and maps EXR decoding failures to invalid data.
@@ -81,6 +146,10 @@ fn exr_io_error(error: exr::error::Error) -> IoError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use exr::prelude::{
+        Blocks, Encoding, Image, ImageAttributes, IntegerBounds, Layer, LayerAttributes, SmallVec,
+        SpecificChannels, WritableImage,
+    };
 
     #[test]
     fn reads_hdr_samples_in_row_major_rgb_order() -> Result<(), Box<dyn std::error::Error>> {
@@ -121,6 +190,86 @@ mod tests {
             read_image_exr_rgb32f(path),
             Err(IoError::FileError(error)) if error.kind() == io::ErrorKind::InvalidData
         ));
+        Ok(())
+    }
+
+    /// Overwrites the bytes that follow the first `marker` in `file`, `skip` bytes after it.
+    fn patch(file: &mut [u8], marker: &[u8], skip: usize, value: &[u8]) {
+        let start = file.windows(marker.len()).position(|w| w == marker);
+        let start = start.expect("marker in file") + marker.len() + skip;
+        file[start..start + value.len()].copy_from_slice(value);
+    }
+
+    fn encode_layers(
+        sizes: &[(usize, usize)],
+        encoding: Encoding,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let layers = sizes.iter().enumerate().map(|(index, &size)| {
+            let pixels = SpecificChannels::rgb(|_: Vec2<usize>| (1.0f32, 2.0f32, 3.0f32));
+            let name = LayerAttributes::named(format!("layer{index}").as_str());
+            Layer::new(size, name, encoding, pixels)
+        });
+        let attributes = ImageAttributes::new(IntegerBounds::from_dimensions((2, 4)));
+        let mut file = io::Cursor::new(Vec::new());
+        Image::from_layers(attributes, layers.collect::<SmallVec<[_; 2]>>())
+            .write()
+            .to_buffered(&mut file)?;
+        Ok(file.into_inner())
+    }
+
+    fn read_bytes(bytes: &[u8]) -> Result<Rgbf32, IoError> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(&file, bytes)?;
+        read_image_exr_rgb32f(&file)
+    }
+
+    fn assert_invalid_data(result: Result<Rgbf32, IoError>) {
+        assert!(matches!(
+            result,
+            Err(IoError::FileError(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+
+    #[test]
+    fn rejects_dimensions_above_the_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let mut file = encode_layers(&[(2, 2)], Encoding::UNCOMPRESSED)?;
+        // Attribute size, xMin and yMin precede xMax.
+        patch(
+            &mut file,
+            b"dataWindow\0box2i\0",
+            12,
+            &0x2fff_ffff_i32.to_le_bytes(),
+        );
+        assert!(matches!(
+            read_bytes(&file),
+            Err(IoError::ImageTooLarge { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_blocks() -> Result<(), Box<dyn std::error::Error>> {
+        let encoding = Encoding {
+            blocks: Blocks::Tiles(Vec2(64, 64)),
+            ..Encoding::UNCOMPRESSED
+        };
+        let mut file = encode_layers(&[(2, 2)], encoding)?;
+        assert!(read_bytes(&file).is_ok());
+        let side = (1u32 << 16).to_le_bytes();
+        patch(&mut file, b"tiles\0tiledesc\0", 4, &[side, side].concat());
+        assert_invalid_data(read_bytes(&file));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_blocks_of_another_layer() -> Result<(), Box<dyn std::error::Error>> {
+        let mut file = encode_layers(&[(2, 1), (2, 4)], Encoding::UNCOMPRESSED)?;
+        assert_eq!(read_bytes(&file)?.size().height, 1);
+        // Five chunks of one row end the file: part number, y, byte count, 2 RGB f32 pixels.
+        let first_chunk = file.len() - 5 * (12 + 24);
+        file[first_chunk] = 1;
+        file[first_chunk + 4] = 3;
+        assert_invalid_data(read_bytes(&file));
         Ok(())
     }
 }
