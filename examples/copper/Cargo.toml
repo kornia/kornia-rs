@@ -3,8 +3,7 @@ name = "copper"
 version = { workspace = true }
 authors = { workspace = true }
 edition = { workspace = true }
-# cu29 1.x requires rustc 1.95 (workspace MSRV is lower; this example is not published).
-rust-version = "1.95"
+rust-version = { workspace = true }
 description = { workspace = true }
 readme = { workspace = true }
 homepage = { workspace = true }

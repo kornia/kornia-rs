@@ -54,6 +54,10 @@ jobs:
             rust_lint:
               - "crates/**"
               - "examples/**"
+              - "kornia-py/Cargo.toml"
+              - "kornia-py/src/**"
+              - "kornia-cpp/Cargo.toml"
+              - "kornia-cpp/src/**"
               - "Cargo.toml"
               - "Cargo.lock"
               - "pixi.toml"
