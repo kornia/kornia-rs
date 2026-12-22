@@ -289,11 +289,11 @@ pub fn remap_u8_table(
         let weights = |w: &[[i16; 2]]| {
             let mut a = [0i16; 2 * LANES];
             a.copy_from_slice(w[start..start + LANES].as_flattened());
-            i16x16::new(a)
+            i16x16::from(a)
         };
         let v = blend8(
-            u8x16::new(top),
-            u8x16::new(bottom),
+            u8x16::from(top),
+            u8x16::from(bottom),
             weights(&table.weights_x),
             weights(&table.weights_y),
             table.bits,
