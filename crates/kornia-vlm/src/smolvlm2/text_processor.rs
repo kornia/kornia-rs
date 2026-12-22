@@ -9,8 +9,9 @@ use candle_core::{DType, IndexOp, Tensor};
 use candle_transformers::generation::{LogitsProcessor, Sampling};
 use minijinja::{context, AutoEscape, Environment};
 use serde::Serialize;
-use tokenizers::Tokenizer;
+use tokenizers::{DecodeOptions, Tokenizer};
 
+use crate::encode::encode_ids;
 use crate::hub::HubClient;
 use crate::smolvlm2::{SmolVlm2Config, SmolVlm2Error};
 
@@ -91,8 +92,10 @@ impl TextProcessor {
             .ok_or(SmolVlm2Error::EosTokenNotFound)?
             .to_string();
 
+        let tokenizer_path = client.download_file(&identifier, "tokenizer.json", None)?;
+
         Ok(Self {
-            tokenizer: Some(Tokenizer::from_pretrained(identifier, None)?),
+            tokenizer: Some(tokenizers::from_file(tokenizer_path)?),
 
             env,
             message_history: Vec::new(),
@@ -229,12 +232,7 @@ impl TextProcessor {
     }
 
     pub fn encode(&self, text: &str) -> Result<u32, SmolVlm2Error> {
-        let encoding = self
-            .tokenizer
-            .as_ref()
-            .ok_or(SmolVlm2Error::MissingTokenizer)?
-            .encode(text, true)?;
-        let encodings = encoding.get_ids();
+        let encodings = self.encode_all(text)?;
 
         if encodings.len() != 1 {
             Err(SmolVlm2Error::InvalidEncoding(
@@ -250,12 +248,11 @@ impl TextProcessor {
     }
 
     pub fn encode_all(&self, text: &str) -> Result<Vec<u32>, SmolVlm2Error> {
-        let encoding = self
+        let tokenizer = self
             .tokenizer
             .as_ref()
-            .ok_or(SmolVlm2Error::MissingTokenizer)?
-            .encode(text, true)?;
-        Ok(encoding.get_ids().to_vec())
+            .ok_or(SmolVlm2Error::MissingTokenizer)?;
+        Ok(encode_ids(tokenizer, text, true)?)
     }
 
     pub fn decode_all(&self, encodings: Vec<u32>) -> Result<String, SmolVlm2Error> {
@@ -263,7 +260,7 @@ impl TextProcessor {
             .tokenizer
             .as_ref()
             .ok_or(SmolVlm2Error::MissingTokenizer)?
-            .decode(&encodings, false)?)
+            .decode(&encodings, &DecodeOptions::keep_specials())?)
     }
 
     /// Clears the conversation, including a pending generation prompt, so the next
@@ -343,7 +340,7 @@ mod tests {
         let mut processor = TextProcessor::default()
             .with_template_string(SmolVlm2::<1>::UPDATED_VIDEO_CHAT_TEMPLATE.to_string())
             .unwrap();
-        processor.tokenizer = Some(Tokenizer::from_bytes(STUB_TOKENIZER).unwrap());
+        processor.tokenizer = Some(tokenizers::from_bytes(STUB_TOKENIZER).unwrap());
         processor
     }
 
