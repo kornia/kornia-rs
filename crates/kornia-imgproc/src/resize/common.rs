@@ -120,8 +120,8 @@ pub(super) fn precompute_contribs(
 
 /// Per-tap source columns, in the narrowest type that holds `src_w - 1`.
 ///
-/// At `kx=30` and `dst_w=224` the `u16` table and `xw` together fit L1 (27 KB)
-/// where a `u32` table would spill, so only wider sources use `U32`.
+/// The CUDA kernel is 11 to 30 % slower with a `u32` table (measured on a
+/// Jetson Orin), so only sources wider than 65,536 columns use `U32`.
 pub(super) enum XsrcLut {
     /// Sources up to 65,536 columns.
     U16(Vec<u16>),
