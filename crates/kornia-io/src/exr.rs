@@ -37,10 +37,17 @@ const MAX_BLOCK_BYTES: usize = 1 << 28;
 /// # Errors
 ///
 /// Returns an error if the file cannot be read or decoded, uses DWAA or DWAB compression, has a
-/// deep layer (even next to a flat RGB layer), has no layer with `R`, `G` and `B` channels,
-/// declares dimensions above the decoder's image size limit or blocks (tiles) above 256 MiB
-/// in any layer, or the output cannot be allocated. The limits cover skipped layers too: the
+/// deep layer or a subsampled channel (even next to a flat RGB layer), has no layer with `R`,
+/// `G` and `B` channels, declares dimensions above the decoder's image size limit or blocks
+/// (tiles) above 256 MiB in any layer, or the output cannot be allocated. The limits cover skipped layers too: the
 /// decoder reads the block-offset tables of all layers, and a corrupt block can name any layer.
+///
+/// Not every corrupt file is detected: a damaged B44 block can decode to wrong samples, and
+/// blocks that swapped their positions are read where they say they belong.
+///
+/// # Panics
+///
+/// In builds with overflow checks, a corrupt B44 or B44A block can overflow inside the decoder.
 ///
 /// # Example
 ///

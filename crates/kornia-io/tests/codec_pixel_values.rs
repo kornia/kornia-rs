@@ -26,10 +26,8 @@ use kornia_io::{exr, jpeg, png, tiff, webp};
 const DATA: &str = "../../tests/data";
 
 #[test]
-fn exr_decoder_preserves_ffmpeg_hdr_samples() -> Result<(), Box<dyn std::error::Error>> {
-    // FFmpeg encoded these 2x2 fixtures from the RGB pixels below, fed as
-    // planar, little-endian f32 in G, B, R plane order (gbrpf32le).
-    // Encoder options: -c:v exr -compression zip16 -format {half,float}.
+fn exr_decoder_preserves_hdr_samples() -> Result<(), Box<dyn std::error::Error>> {
+    // An independent encoder wrote these 2x2 ZIP16 fixtures from the RGB pixels below.
     let expected = [
         2.5f32, 0.125, -0.5, 0.0, 3.25, 0.75, -2.0, 0.25, 4.0, 1.5, -0.25, 0.0,
     ];
