@@ -11099,6 +11099,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "onnx_siglip2"
+version = "0.2.0"
+dependencies = [
+ "argh",
+ "kornia",
+ "kornia-tensor",
+ "ort",
+ "ort-sys",
+]
+
+[[package]]
 name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
