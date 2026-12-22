@@ -142,7 +142,19 @@ class Image:
     @staticmethod
     def load(path: str) -> Image: ...
     @staticmethod
-    def decode(data: bytes, mode: str = ...) -> Image: ...
+    def decode(data: bytes, mode: Optional[str] = ...) -> Image:
+        """Decode an image from bytes, detecting the format from the file signature.
+
+        Args:
+            data: Encoded image bytes.
+            mode: Requested layout (``"L"``, ``"RGB"``, or ``"RGBA"``). By default,
+                PNG uses the layout from the file and other formats use ``"RGB"``.
+                For indexed PNGs, use ``"L"`` to keep the palette indices.
+
+        Returns:
+            The decoded image. A 16-bit grayscale PNG retains its depth values
+            and has mode ``"I;16"``."""
+        ...
     @staticmethod
     def open(fp: Any, mode: str = ...) -> Image: ...
     @staticmethod

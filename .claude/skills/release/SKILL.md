@@ -12,7 +12,9 @@ the publish step without explicit human confirmation of version + scope.
 
 **Every release must include the CUDA/GPU path.** The linux wheels in
 `python_wheels.yml` build with `--features cuda`; keep it that way. Do NOT ship
-a release calling out GPU features from a wheel that lacks them.
+a release calling out GPU features from a wheel that lacks them. The sdist
+builds CPU-only by default (no prebuilt PTX); GPU claims in release notes cover
+the Linux wheels only.
 
 Before publishing wheels, confirm the GPU story:
 - kornia-py's `cuda` feature uses cudarc **dynamic loading** — a `--features cuda`
@@ -46,7 +48,7 @@ Before publishing wheels, confirm the GPU story:
   `NOT_PUBLISHED` arrays; `--check` fails if a publishable crate is in neither.
   For the cuda-oxide kernel crate's publish, see `docs/cuda-oxide.md`.
 - CI publish: `.github/workflows/rust_release.yml` (`workflow_dispatch`, guarded
-  by typing `publish`) and `.github/workflows/python_release.yml` (wheels).
+  by typing `publish`) and `.github/workflows/python_release.yml` (wheels + sdist).
 - Wheel build matrix lives in `.github/workflows/python_wheels.yml`, shared by
   `Python Release` and `Python Release Validation` (builds + smoke-tests, never
   publishes). Change the build only there.
@@ -107,6 +109,7 @@ Create one todo per step.
 9. **GitHub release:** `gh release create vX.Y.Z` (add `--prerelease` for rc)
    with the body copied from the new CHANGELOG section.
 10. **Verify:** crate versions on crates.io, `pip install --pre kornia-rs==X.Y.Z`,
+   `kornia_rs-X.Y.Z.tar.gz` listed on `pypi.org/project/kornia-rs/X.Y.Z`,
    release marked pre-release if rc.
 
 ## Red flags
