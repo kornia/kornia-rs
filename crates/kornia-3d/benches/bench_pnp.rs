@@ -5,10 +5,10 @@
 //! The budget group compares Auto with full refinement on a larger scene.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::pnp::{
-    ap3p::solve_ap3p_multi, epnp::solve_epnp, p3p::solve_p3p_multi, refine_pose_lm,
-    solve_pnp_ransac, EPnPParams, LMRefineParams, PnPMethod, RansacParams,
+    ap3p::solve_ap3p_multi, epnp::solve_epnp, p3p::solve_p3p_multi, solve_pnp_ransac, EPnPParams,
+    PnPMethod, RansacParams,
 };
-use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, SO3F32};
+use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 const N_POINTS: usize = 200;
@@ -122,25 +122,6 @@ fn bench_epnp(c: &mut Criterion) {
     group.finish();
 }
 
-/// Time `refine_pose_lm` from a start 1° and about 1% of the depth off.
-fn bench_refine_pose_lm(c: &mut Criterion) {
-    let mut group = c.benchmark_group("refine_pose_lm");
-    let rotation = SO3F32::exp(Vec3AF32::new(0.0, 13.0f32.to_radians(), 0.0)).matrix();
-    let translation = Vec3AF32::new(0.22, -0.12, 4.03);
-    let params = LMRefineParams::default();
-    for n in [20, 200, 1000] {
-        let (world, image, k) = scene(n, 1.0, false, 7);
-        let refine = || refine_pose_lm(&world, &image, &k, &rotation, &translation, None, &params);
-        let rmse = refine().ok().and_then(|pose| pose.reproj_rmse);
-        assert!(
-            rmse.is_some_and(|rmse| rmse < 1.0),
-            "{n} points: RMSE {rmse:?} px"
-        );
-        group.bench_function(BenchmarkId::from_parameter(n), |bench| bench.iter(refine));
-    }
-    group.finish();
-}
-
 /// Time the three-point solvers over the same 1000 random triples of the
 /// all-inlier scene, all roots per call (each call allocates its output `Vec`).
 fn bench_three_point(c: &mut Criterion) {
@@ -196,7 +177,6 @@ criterion_group!(
     bench_pnp_ransac,
     bench_auto_refit,
     bench_epnp,
-    bench_refine_pose_lm,
     bench_three_point
 );
 criterion_main!(benches);

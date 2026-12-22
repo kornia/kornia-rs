@@ -1078,7 +1078,7 @@ pub fn bundle_adjust(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::ransac::test_rng::XorShift;
     use kornia_algebra::{Mat3F64, Vec3F64};
@@ -1398,84 +1398,52 @@ pub(crate) mod tests {
         );
     }
 
-    /// One camera, `n` points in front of it seen with Gaussian pixel noise, and
-    /// a start pose near the solution.
-    pub(crate) struct NoisyPoseScene {
-        pub(crate) camera: PinholeCamera,
-        pub(crate) points: Vec<Vec3F64>,
-        pub(crate) pixels: Vec<[f32; 2]>,
-        pub(crate) start: Pose3d,
-    }
-
-    pub(crate) fn noisy_pose_scene(n: usize, sigma: f64, seed: u64) -> NoisyPoseScene {
-        let mut rng = XorShift(seed * 7919 + n as u64);
-        let mut uniform = || rng.random::<f64>();
-        let gaussian = |uniform: &mut dyn FnMut() -> f64| {
-            (-2.0 * (1.0 - uniform()).ln()).sqrt() * (std::f64::consts::TAU * uniform()).cos()
-        };
-
-        let camera = test_camera();
-        let mut points = Vec::with_capacity(n);
-        let mut pixels = Vec::with_capacity(n);
-        for _ in 0..n {
-            let z = 3.0 + 7.0 * uniform();
-            let x = (uniform() - 0.5) * 0.8 * z;
-            let y = (uniform() - 0.5) * 0.6 * z;
-            points.push(Vec3F64::new(x, y, z));
-            pixels.push([
-                (camera.fx * x / z + camera.cx + sigma * gaussian(&mut uniform)) as f32,
-                (camera.fy * y / z + camera.cy + sigma * gaussian(&mut uniform)) as f32,
-            ]);
-        }
-        let (s, c) = (0.02 * gaussian(&mut uniform)).sin_cos();
-        let start = Pose3d::new(
-            Mat3F64::from_cols(
-                Vec3F64::new(c, s, 0.0),
-                Vec3F64::new(-s, c, 0.0),
-                Vec3F64::new(0.0, 0.0, 1.0),
-            ),
-            Vec3F64::new(
-                0.05 * gaussian(&mut uniform),
-                0.05 * gaussian(&mut uniform),
-                0.05 * gaussian(&mut uniform),
-            ),
-        );
-        NoisyPoseScene {
-            camera,
-            points,
-            pixels,
-            start,
-        }
-    }
-
-    /// Pose-only BA with 1 px noise and default parameters: rounding of the cost
-    /// at the optimum must not be mistaken for uphill steps, which would run the
-    /// solve to `max_iterations`.
+    /// Pose-only BA with 1 px noise and default parameters: rounding of the cost at the optimum
+    /// must not be mistaken for uphill steps, which would run the solve to `max_iterations`.
     #[test]
-    fn test_pose_only_bundle_adjust_converges_on_noisy_observations() {
-        for n in [50usize, 1000, 5000] {
+    fn pose_only_bundle_adjust_converges_on_noisy_observations() {
+        let camera = test_camera();
+        for n in [50, 1000, 5000] {
             let mut unconverged = Vec::new();
             for seed in 0..50 {
-                let scene = noisy_pose_scene(n, 1.0, seed);
-                let observations: Vec<_> = scene
-                    .pixels
-                    .iter()
-                    .enumerate()
-                    .map(|(point_idx, &pixel)| BaObservation {
+                let mut rng = XorShift(seed * 7919 + n);
+                let mut uniform = || rng.random::<f64>();
+                let gaussian = |uniform: &mut dyn FnMut() -> f64| {
+                    (-2.0 * (1.0 - uniform()).ln()).sqrt()
+                        * (std::f64::consts::TAU * uniform()).cos()
+                };
+                let (mut points, mut observations) = (Vec::new(), Vec::new());
+                for point_idx in 0..n as usize {
+                    let z = 3.0 + 7.0 * uniform();
+                    let (x, y) = ((uniform() - 0.5) * 0.8, (uniform() - 0.5) * 0.6);
+                    points.push(Vec3F64::new(x, y, 1.0) * z);
+                    observations.push(BaObservation {
                         point_idx,
-                        pixel,
+                        pixel: [
+                            (camera.fx * x + camera.cx + gaussian(&mut uniform)) as f32,
+                            (camera.fy * y + camera.cy + gaussian(&mut uniform)) as f32,
+                        ],
                         fixed_point: true,
                         ..BaObservation::default()
-                    })
-                    .collect();
-                let result = bundle_adjust(
-                    &[scene.start],
-                    &scene.points,
-                    &observations,
-                    &scene.camera,
-                    &BaParams::default(),
-                )
-                .unwrap();
+                    });
+                }
+                // The true pose is the identity.
+                let (s, c) = (0.02 * gaussian(&mut uniform)).sin_cos();
+                let start = Pose3d::new(
+                    Mat3F64::from_cols(
+                        Vec3F64::new(c, s, 0.0),
+                        Vec3F64::new(-s, c, 0.0),
+                        Vec3F64::new(0.0, 0.0, 1.0),
+                    ),
+                    Vec3F64::new(
+                        0.05 * gaussian(&mut uniform),
+                        0.05 * gaussian(&mut uniform),
+                        0.05 * gaussian(&mut uniform),
+                    ),
+                );
+                let params = BaParams::default();
+                let result =
+                    bundle_adjust(&[start], &points, &observations, &camera, &params).unwrap();
                 if !result.converged {
                     unconverged.push(seed);
                 }

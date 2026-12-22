@@ -53,7 +53,8 @@ pub struct OptimizerResult {
 /// Reason why the optimizer terminated.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TerminationReason {
-    /// Converged: cost change below tolerance
+    /// Converged: the last cost decrease, or the one still predicted, is below `cost_tolerance`; or
+    /// the step is shorter than 1e-6, which strong damping can also cause
     CostConverged,
     /// Converged: gradient norm below tolerance
     GradientConverged,
@@ -110,7 +111,7 @@ pub struct OptimizerState {
 }
 
 impl LevenbergMarquardt {
-    /// A rejected step with a smaller norm than this ends the solve.
+    /// Minimum step norm threshold. Steps smaller than this are considered zero.
     const STEP_SIZE_TOLERANCE: f32 = 1e-6;
     /// Largest relative cost increase that rounding can explain: about `sqrt(f32::EPSILON)`. Each
     /// residual is a small difference of large values, so its rounding error is relative to those
@@ -198,36 +199,38 @@ impl LevenbergMarquardt {
             }
 
             // Solve damped system: (J^T J + λI) δ = -J^T r
-            // A system that is singular in `f32` gives no step to try, only more damping.
-            let step = match self.solve_damped_system(jtj, &jtr, lambda, layout.total_local_dim) {
-                Ok(delta) => Some(delta),
-                Err(OptimizerError::SolveFailed(_)) => None,
-                Err(e) => return Err(e),
-            };
+            let delta = self.solve_damped_system(jtj, &jtr, lambda, layout.total_local_dim)?;
+
+            // Compute step size
+            let step_norm = delta.norm();
+            if step_norm < Self::STEP_SIZE_TOLERANCE {
+                // Step is essentially zero, consider converged
+                return Ok(OptimizerResult {
+                    final_cost: current_cost,
+                    iterations,
+                    termination_reason: TerminationReason::CostConverged,
+                });
+            }
+
+            // Apply step and compute new cost (also returns snapshot for reverting)
+            let (new_cost, snapshot) = self.apply_step(problem, var_names, &delta)?;
+
             iterations += 1;
 
-            let mut last_step_accepted = false;
-            let mut converged = false;
-            if let Some(delta) = step {
-                // Apply step and compute new cost (also returns snapshot for reverting)
-                let (new_cost, snapshot) = self.apply_step(problem, var_names, &delta)?;
-                // An infinite or NaN trial cost is not a decrease.
-                last_step_accepted = new_cost < current_cost;
-                if last_step_accepted {
-                    converged = (current_cost - new_cost) / current_cost < self.cost_tolerance;
-                    current_cost = new_cost;
-                } else {
-                    self.revert_step(problem, var_names, snapshot)?;
-                    // The solve is done if rounding decided the sign of the cost change and no
-                    // decrease worth having is left. Both comparisons are false for NaN.
-                    let stalled = new_cost - current_cost <= Self::COST_ROUNDING * current_cost
-                        && undamped_decrease(&jtr, &delta, lambda)
-                            .is_some_and(|left| left < self.cost_tolerance * current_cost);
-                    // Only a small step that does not help ends the solve: how much a step of a
-                    // given size matters depends on the units, such as the nearest point's depth.
-                    converged = stalled || delta.norm() < Self::STEP_SIZE_TOLERANCE;
-                }
-            }
+            // An infinite or NaN trial cost is not a decrease.
+            let last_step_accepted = new_cost < current_cost;
+            let converged = if last_step_accepted {
+                let relative_decrease = (current_cost - new_cost) / current_cost;
+                current_cost = new_cost;
+                relative_decrease < self.cost_tolerance
+            } else {
+                self.revert_step(problem, var_names, snapshot)?;
+                // Rounding decided the sign of the cost change and no decrease worth having is
+                // left. Both comparisons are false for NaN.
+                new_cost - current_cost <= Self::COST_ROUNDING * current_cost
+                    && undamped_decrease(&jtr, &delta, lambda)
+                        .is_some_and(|left| left < self.cost_tolerance * current_cost)
+            };
             if converged {
                 return Ok(OptimizerResult {
                     final_cost: current_cost,
@@ -373,7 +376,6 @@ fn undamped_decrease(gradient: &DVecF32, step: &DVecF32, lambda: f32) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optim::core::{Factor, FactorResult, LinearizationResult};
     use crate::optim::{PriorFactor, Problem, Variable};
 
     #[test]
@@ -444,195 +446,5 @@ mod tests {
         assert_eq!(optimizer.lambda_max, 1e10);
         assert_eq!(optimizer.lambda_factor, 10.0);
         assert_eq!(optimizer.max_iterations, 50);
-    }
-
-    /// One factor on a scalar `x`, given as `x -> [(residual, slope)]`.
-    struct Residuals<const N: usize>(fn(f32) -> [(f32, f32); N]);
-
-    impl<const N: usize> Factor for Residuals<N> {
-        fn linearize(&self, params: &[&[f32]], _: bool) -> FactorResult<LinearizationResult> {
-            let (residual, slope) = (self.0)(params[0][0]).into_iter().unzip();
-            Ok(LinearizationResult::new(residual, Some(slope), 1))
-        }
-        fn residual_dim(&self) -> usize {
-            N
-        }
-        fn num_variables(&self) -> usize {
-            1
-        }
-        fn variable_local_dim(&self, _: usize) -> usize {
-            1
-        }
-    }
-
-    /// Residuals `1000 (x + y) - 1000` and 1: only the sum of the two unknowns is observed.
-    struct SumFactor;
-
-    impl Factor for SumFactor {
-        fn linearize(&self, params: &[&[f32]], _: bool) -> FactorResult<LinearizationResult> {
-            let residual = vec![1e3 * (params[0][0] + params[0][1]) - 1e3, 1.0];
-            let jacobian = vec![1e3, 1e3, 0.0, 0.0];
-            Ok(LinearizationResult::new(residual, Some(jacobian), 2))
-        }
-        fn residual_dim(&self) -> usize {
-            2
-        }
-        fn num_variables(&self) -> usize {
-            1
-        }
-        fn variable_local_dim(&self, _: usize) -> usize {
-            2
-        }
-    }
-
-    /// Solves from `start`; returns the result, the final `x` and the state after each iteration.
-    /// The reported cost must be that of the final `x`, and no iteration may raise the cost.
-    fn solve<const N: usize>(
-        optimizer: &LevenbergMarquardt,
-        residuals: fn(f32) -> [(f32, f32); N],
-        start: f32,
-    ) -> (OptimizerResult, f32, Vec<OptimizerState>) {
-        let mut problem = Problem::new();
-        problem
-            .add_variable(Variable::euclidean("x", 1), vec![start])
-            .unwrap();
-        problem
-            .add_factor(Box::new(Residuals(residuals)), vec!["x".to_string()])
-            .unwrap();
-        let mut states = Vec::new();
-        let result = optimizer
-            .optimize_with_callback(&mut problem, |_, state| {
-                states.push(*state);
-                true
-            })
-            .unwrap();
-        assert_eq!(result.final_cost, problem.compute_total_cost().unwrap());
-        assert!(states.windows(2).all(|s| s[1].cost <= s[0].cost));
-        assert!(result.final_cost <= states[0].cost);
-        (result, problem.get_variables()["x"].values[0], states)
-    }
-
-    /// Slope zero at `x = 0`, so a start near it overshoots the minimum at 1.
-    fn parabola(x: f32) -> [(f32, f32); 1] {
-        [(x * x - 1.0, 2.0 * x)]
-    }
-
-    /// Cost `2 + 2x²`: near the minimum at 0, `f32` cannot tell the costs apart.
-    fn offset_minimum(x: f32) -> [(f32, f32); 2] {
-        [(x - 1.0, 1.0), (x + 1.0, 1.0)]
-    }
-
-    /// The case of the original bug: the first step raises the cost by 5.4%, less than the
-    /// tolerance.
-    #[test]
-    fn an_uphill_step_within_the_tolerance_is_undone() {
-        let optimizer = LevenbergMarquardt {
-            lambda_init: 0.11,
-            cost_tolerance: 0.1,
-            max_iterations: 1,
-            ..Default::default()
-        };
-        let (result, x, states) = solve(&optimizer, parabola, 0.1);
-        assert_eq!(result.termination_reason, TerminationReason::MaxIterations);
-        assert_eq!(x, 0.1);
-        assert_eq!(states[1].last_step_accepted, Some(false));
-        assert!(states[1].lambda > states[0].lambda);
-    }
-
-    #[test]
-    fn the_solve_recovers_from_undone_steps() {
-        let (result, x, states) = solve(&LevenbergMarquardt::default(), parabola, 0.1);
-        assert!(states.iter().any(|s| s.last_step_accepted == Some(false)));
-        assert!(result.final_cost < 1e-6 && (x - 1.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn a_small_decrease_converges_and_keeps_the_step() {
-        let optimizer = LevenbergMarquardt {
-            cost_tolerance: 1e-3,
-            ..Default::default()
-        };
-        let (result, x, _) = solve(&optimizer, offset_minimum, 0.01);
-        assert_eq!(result.termination_reason, TerminationReason::CostConverged);
-        assert_eq!(result.iterations, 1);
-        assert!(x.abs() < 1e-4);
-    }
-
-    /// The step to the minimum is lost in rounding, so it is undone. That is convergence for any
-    /// positive tolerance, also one below the `f32` resolution.
-    #[test]
-    fn a_step_lost_in_rounding_converges_unless_the_tolerance_disables_it() {
-        for (cost_tolerance, expected) in [
-            (1e-6, TerminationReason::CostConverged),
-            (1e-8, TerminationReason::CostConverged),
-            (0.0, TerminationReason::MaxIterations),
-            (-1.0, TerminationReason::MaxIterations),
-            (f32::NAN, TerminationReason::MaxIterations),
-        ] {
-            let optimizer = LevenbergMarquardt {
-                cost_tolerance,
-                max_iterations: 1,
-                ..Default::default()
-            };
-            let (result, x, _) = solve(&optimizer, offset_minimum, 3e-5);
-            assert_eq!(result.termination_reason, expected, "{cost_tolerance}");
-            assert_eq!(x, 3e-5);
-        }
-    }
-
-    /// The slope promises a decrease the cost never shows. At first the predicted decrease is
-    /// large; later damping makes it small. Neither is convergence.
-    #[test]
-    fn a_rejected_step_with_decrease_left_is_not_convergence() {
-        let optimizer = LevenbergMarquardt {
-            lambda_max: 1e4,
-            cost_tolerance: 1e-2,
-            ..Default::default()
-        };
-        let (result, x, _) = solve(&optimizer, |_| [(1.0, 1.0)], 0.0);
-        assert_eq!(
-            result.termination_reason,
-            TerminationReason::LambdaMaxExceeded
-        );
-        assert_eq!(x, 0.0);
-    }
-
-    /// Almost no decrease is predicted, but the cost rises by 2%: too much for rounding.
-    #[test]
-    fn a_rise_beyond_rounding_is_not_convergence() {
-        let optimizer = LevenbergMarquardt {
-            cost_tolerance: 0.1,
-            max_iterations: 1,
-            ..Default::default()
-        };
-        let step_up = |x: f32| [(if x == 0.0 { 1.0 } else { 1.01 }, 1.0), (-0.999, 1.0)];
-        let (result, x, _) = solve(&optimizer, step_up, 0.0);
-        assert_eq!(result.termination_reason, TerminationReason::MaxIterations);
-        assert_eq!(x, 0.0);
-    }
-
-    /// In these units the whole way to the minimum is shorter than the step tolerance.
-    #[test]
-    fn a_small_step_that_lowers_the_cost_is_kept() {
-        let steep = |x: f32| [(1e7 * x - 1.0, 1e7), (1.0, 0.0)];
-        let (_, x, _) = solve(&LevenbergMarquardt::default(), steep, 0.0);
-        assert!((x - 1e-7).abs() < 1e-10, "{x}");
-    }
-
-    /// `JᵀJ + λI` is singular in `f32` at the first damping values.
-    #[test]
-    fn a_singular_system_gets_more_damping() {
-        let mut problem = Problem::new();
-        problem
-            .add_variable(Variable::euclidean("x", 2), vec![0.0, 0.0])
-            .unwrap();
-        problem
-            .add_factor(Box::new(SumFactor), vec!["x".to_string()])
-            .unwrap();
-        let result = LevenbergMarquardt::default()
-            .optimize(&mut problem)
-            .unwrap();
-        assert_eq!(result.termination_reason, TerminationReason::CostConverged);
-        assert!(result.final_cost < 1.0 + 1e-4);
     }
 }
