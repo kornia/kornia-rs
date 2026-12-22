@@ -43,7 +43,7 @@ User-visible fix: `changelog.d/1166.fixed.md`.
 $ cargo test -p kornia-imgproc --lib empty_image   # main + the two new tests
 test distance_transform::tests::distance_transform_empty_image ... FAILED
 test histogram::tests::test_compute_histogram_empty_image ... FAILED
-thread 'distance_transform::tests::distance_transform_empty_image' panicked at crates/kornia-imgproc/src/distance_transform.rs:95:14:
+thread 'distance_transform::tests::distance_transform_empty_image' panicked at crates/kornia-imgproc/src/distance_transform.rs:102:14:
 chunk_size must not be zero
 thread 'histogram::tests::test_compute_histogram_empty_image' panicked at crates/kornia-imgproc/src/histogram.rs:74:10:
 chunk_size must not be zero
@@ -179,7 +179,7 @@ chunk_size must not be zero
 
 ```diff
 diff --git a/crates/kornia-imgproc/src/distance_transform.rs b/crates/kornia-imgproc/src/distance_transform.rs
-index 069db42c..dc9a2938 100644
+index a8fcd78c..a4bf7f9d 100644
 --- a/crates/kornia-imgproc/src/distance_transform.rs
 +++ b/crates/kornia-imgproc/src/distance_transform.rs
 @@ -1,4 +1,5 @@
@@ -187,8 +187,8 @@ index 069db42c..dc9a2938 100644
 +use crate::parallel::{par_row_chunks, par_rows_exact_mut};
  use kornia_image::{Image, ImageError, ImageSize};
  
- const INF: f32 = 1e20;
-@@ -65,7 +66,8 @@ impl DistanceTransformExecutor {
+ /// Squared distance of a background pixel before the transform; finite, so the
+@@ -67,7 +68,8 @@ impl DistanceTransformExecutor {
      /// # Returns
      ///
      /// An image of the same size holding the distance from each pixel to the
@@ -197,20 +197,20 @@ index 069db42c..dc9a2938 100644
 +    /// empty image of the same size.
      ///
      /// If the image has no foreground pixels, every output value is `1e10`
-     /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Squared distances
-@@ -91,9 +93,8 @@ impl DistanceTransformExecutor {
-         let src_slice = image.as_slice();
- 
-         // Parallelize over rows and fuse binary-to-INF conversion with the transform.
+     /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Each 1D pass is
+@@ -98,9 +100,8 @@ impl DistanceTransformExecutor {
+         // stored back as f32 because f64 buffers were ~20-40% slower at 7680x4320.
+         // Two candidates whose f32-rounded values tie differ by at most one f32
+         // step, so a different pick in the column pass stays within output rounding.
 -        self.grid
 -            .par_chunks_mut(width)
 -            .zip(src_slice.par_chunks(width))
 +        par_rows_exact_mut(&mut self.grid, width)
 +            .zip(par_row_chunks(src_slice, width, 1))
              .for_each_init(
-                 || (vec![0.0; width], vec![0usize; width], vec![0.0; width + 1]),
-                 |(f, v, z), (grid_row, src_row)| {
-@@ -106,7 +107,7 @@ impl DistanceTransformExecutor {
+                 || {
+                     (
+@@ -123,7 +124,7 @@ impl DistanceTransformExecutor {
  
          transpose_map(&self.grid, &mut self.scratch, width, height, |x| x);
  
@@ -219,7 +219,7 @@ index 069db42c..dc9a2938 100644
              || {
                  (
                      vec![0.0; height],
-@@ -178,7 +179,7 @@ fn transpose_map<F>(src: &[f32], dst: &mut [f32], width: usize, height: usize, o
+@@ -201,7 +202,7 @@ fn transpose_map<F>(src: &[f32], dst: &mut [f32], width: usize, height: usize, o
  where
      F: Fn(f32) -> f32 + Sync + Send,
  {
@@ -228,8 +228,8 @@ index 069db42c..dc9a2938 100644
          .enumerate()
          .for_each(|(x, dst_row)| {
              for y in 0..height {
-@@ -235,4 +236,25 @@ mod tests {
- 
+@@ -337,4 +338,25 @@ mod tests {
+         assert_eq!(output.as_slice().iter().position(|&d| d != 0.0), None);
          Ok(())
      }
 +
@@ -306,4 +306,4 @@ new file mode 100644
 +For images with zero width or height, `DistanceTransformExecutor::execute` returns an empty image of the same size and `compute_histogram` leaves the histogram unchanged.
 ```
 
-<!-- skill_evals.py sync: 2219cb51dafdf93a -->
+<!-- skill_evals.py sync: ccc5a50eded4ce1a -->

@@ -16,7 +16,7 @@ User-visible fix: `changelog.d/1166.fixed.md`.
 $ cargo test -p kornia-imgproc --lib empty_image   # main + the two new tests
 test distance_transform::tests::distance_transform_empty_image ... FAILED
 test histogram::tests::test_compute_histogram_empty_image ... FAILED
-thread 'distance_transform::tests::distance_transform_empty_image' panicked at crates/kornia-imgproc/src/distance_transform.rs:95:14:
+thread 'distance_transform::tests::distance_transform_empty_image' panicked at crates/kornia-imgproc/src/distance_transform.rs:102:14:
 chunk_size must not be zero
 thread 'histogram::tests::test_compute_histogram_empty_image' panicked at crates/kornia-imgproc/src/histogram.rs:74:10:
 chunk_size must not be zero
