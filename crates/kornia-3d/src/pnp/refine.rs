@@ -547,7 +547,7 @@ pub fn refine_pose_lm(
 
 /// Compute root-mean-square reprojection error, in `f64` so that large world coordinates add no
 /// rounding of their own.
-fn compute_rmse(
+pub(super) fn compute_rmse(
     points_world: &[Vec3AF32],
     points_image: &[Vec2F32],
     rotation: &Mat3AF32,

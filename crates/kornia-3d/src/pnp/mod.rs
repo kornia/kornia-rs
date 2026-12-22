@@ -24,6 +24,9 @@ pub mod up2p;
 /// Multi-camera rig pose from ray matches: AP3P lifted to the rig, with RANSAC.
 pub mod rig;
 
+/// SQPnP: least-squares pose from all points, for flat targets that are small or noisy.
+pub mod sqpnp;
+
 mod ops;
 mod reprojection;
 #[cfg(test)]
@@ -42,6 +45,7 @@ pub use ransac::{
 };
 pub use refine::{refine_pose_lm, LMRefineParams};
 pub use refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
+pub use sqpnp::SQPnP;
 use thiserror::Error;
 pub use up2p::UP2PParams;
 

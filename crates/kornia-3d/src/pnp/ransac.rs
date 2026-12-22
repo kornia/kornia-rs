@@ -1025,7 +1025,7 @@ fn pnp_termination(
 /// Invert `distort_point_polynomial` for one pixel using
 /// [`undistort_normalized_point_iter`], returning the undistorted pixel
 /// coordinate or `None` if inversion fails to converge to a finite preimage.
-fn undistort_point_polynomial(
+pub(super) fn undistort_point_polynomial(
     uv: Vec2F32,
     intr: &CameraIntrinsic,
     dist: &PolynomialDistortion,
