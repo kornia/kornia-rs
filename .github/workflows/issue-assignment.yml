@@ -201,7 +201,7 @@ jobs:
               if (sweep && !reserved) return [...head, SWEPT,
                 `Thank you for this pull request. It was opened before Kornia asked contributors to be assigned to an issue first ([AI_POLICY.md, section 6](${POLICY})), so it is closed in a one-time cleanup. Your branch and commits are untouched.`,
                 '',
-                'If you are still interested, comment on the linked issue (or open one) with a one-line plan and ask a maintainer to assign it to you. This pull request reopens by itself once a core maintainer assigns the issue to you; please do not open a new one for it.',
+                'If you are still interested, comment on the linked issue (or open one) with a short plan ([rubric](https://github.com/kornia/.github/blob/main/CONTRIBUTING.md#ask-to-be-assigned)) and ask to be assigned. This pull request reopens by itself once a core maintainer assigns the issue to you; please do not open a new one for it.',
               ].join('\n');
               if (reserved) return [...head,
                 `An issue assigned to a core maintainer is reserved for them ([AI_POLICY.md, section 6](${POLICY})). Your branch and commits are untouched. To contribute, pick a \`help wanted\` or \`good first issue\` issue with no assignee and ask there to be assigned.`,
@@ -209,7 +209,7 @@ jobs:
               return [...head,
                 `Kornia accepts a pull request only when a core maintainer has assigned its issue to the author ([AI_POLICY.md, section 6](${POLICY})). Your branch and commits are untouched. To continue:`,
                 '',
-                '1. Ask on the issue to be assigned, with a one-line plan, and wait until a core maintainer assigns it to you.',
+                '1. Ask on the issue to be assigned, with a short plan ([rubric](https://github.com/kornia/.github/blob/main/CONTRIBUTING.md#ask-to-be-assigned)), and wait until a core maintainer or their agent assigns it to you.',
                 '2. Make sure this description links that issue with `Closes #N`, `Fixes #N` or `Resolves #N` (`Part of #N` counts only when nothing is closed; `Refs` and `See` do not count).',
                 '',
                 'This pull request reopens by itself when the issue is assigned to you. If it stays closed, edit the description to run the check again.',

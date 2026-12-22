@@ -3,7 +3,8 @@
 //! Both `warp_affine_u8` and `warp_perspective_u8` sample the same way once a
 //! source coordinate has been produced — only how that coordinate is generated
 //! differs (linear vs rational). This module extracts the common per-pixel
-//! bilinear sample.
+//! bilinear sample, and the nearest-neighbour sample shared by the u8 nearest
+//! warps and `remap_u8`.
 
 /// Whether `src` is a packed `src_h x src_w x C` u8 buffer — the layout
 /// [`bilinear_sample_u8_valid_unchecked`] and the C=3 SIMD samplers require.
@@ -20,6 +21,46 @@ pub(crate) fn is_packed<const C: usize>(
         && src_h > 0
         && src_stride == src_w as usize * C
         && src.len() >= src_h as usize * src_stride
+}
+
+/// Index of the source pixel nearest to coordinate `v` on an axis of `len`
+/// pixels: `v.round()` (half away from zero) clamped to `[0, len - 1]`.
+///
+/// Equal to `v.round().clamp(0.0, len as f32 - 1.0) as usize` for every `v`,
+/// NaN and infinities included, but without `f32::round`, which baseline
+/// x86_64 (no SSE4.1) lowers to a `roundf` libm call. For `0 <= v < 2^24`,
+/// `v - t as f32` is the exact fractional part of `v`; above that `v` is an
+/// integer and the difference is 0 (or `t` saturates and the clamp decides).
+/// Branch-free, so the per-pixel loops keep a select instead of a jump.
+/// `len` must be nonzero.
+#[inline(always)]
+pub(crate) fn round_to_index(v: f32, len: usize) -> usize {
+    // Saturating cast: negative and NaN give 0, +inf gives usize::MAX, which
+    // the saturating add keeps from overflowing.
+    let t = v as usize;
+    let up = (v - t as f32 >= 0.5) as usize;
+    t.saturating_add(up).min(len - 1)
+}
+
+/// Copy the pixel of a packed `src_h x src_w x C` u8 image nearest to
+/// `(xf, yf)` into `dst_pixel` (see [`round_to_index`]).
+///
+/// The caller decides validity; a coordinate outside the image is clamped to
+/// the border pixel. The index is bounds-checked, so a short `src` panics
+/// rather than reading out of bounds.
+#[inline(always)]
+pub(crate) fn nearest_sample_u8<const C: usize>(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    xf: f32,
+    yf: f32,
+    dst_pixel: &mut [u8],
+) {
+    let xi = round_to_index(xf, src_w);
+    let yi = round_to_index(yf, src_h);
+    let idx = (yi * src_w + xi) * C;
+    dst_pixel.copy_from_slice(&src[idx..idx + C]);
 }
 
 /// Bilinear sample of a u8 source image at `(xf, yf)` into `dst_pixel`, using

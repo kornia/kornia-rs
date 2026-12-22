@@ -12,7 +12,7 @@ pub(crate) const LANES: usize = 8;
 #[inline(always)]
 pub(crate) fn load8_i16(s: &[u8]) -> i16x8 {
     let s = &s[..LANES];
-    i16x8::new(std::array::from_fn(|k| i16::from(s[k])))
+    i16x8::from(std::array::from_fn(|k| i16::from(s[k])))
 }
 
 /// Sixteen u8 values.
@@ -20,7 +20,7 @@ pub(crate) fn load8_i16(s: &[u8]) -> i16x8 {
 pub(crate) fn load16(s: &[u8]) -> u8x16 {
     let mut a = [0u8; 16];
     a.copy_from_slice(&s[..16]);
-    u8x16::new(a)
+    u8x16::from(a)
 }
 
 /// Eight i32 values.
@@ -28,7 +28,7 @@ pub(crate) fn load16(s: &[u8]) -> u8x16 {
 pub(crate) fn load_i32(s: &[i32]) -> i32x8 {
     let mut a = [0i32; LANES];
     a.copy_from_slice(&s[..LANES]);
-    i32x8::new(a)
+    i32x8::from(a)
 }
 
 /// Stores eight i32 lanes at the start of `s`.
@@ -42,7 +42,7 @@ pub(crate) fn store_i32(s: &mut [i32], v: i32x8) {
 pub(crate) fn load_f32(s: &[f32]) -> f32x8 {
     let mut a = [0f32; LANES];
     a.copy_from_slice(&s[..LANES]);
-    f32x8::new(a)
+    f32x8::from(a)
 }
 
 /// Starts of `LANES`-wide chunks covering `0..len`, the last one shifted

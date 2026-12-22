@@ -416,11 +416,7 @@ pub struct BlockMeshCache {
 }
 
 impl BlockMeshCache {
-    /// An empty cache.
-    ///
-    /// # Returns
-    ///
-    /// The cache; buffers grow on first use.
+    /// An empty cache; buffers grow on first use.
     pub fn new() -> Self {
         Self::default()
     }

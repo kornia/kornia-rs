@@ -73,10 +73,6 @@ impl SensorRig {
         Ok(Self { sensors })
     }
 
-    /// The sensors.
-    ///
-    /// # Returns
-    ///
     /// The sensors, ascending id.
     pub fn sensors(&self) -> &[RigSensor] {
         &self.sensors
@@ -243,18 +239,15 @@ pub struct MemoryReport {
     pub blocks: usize,
 }
 
-/// One mesh cache per submap, see [`SubmapTsdf::update_mesh_cache`].
+/// One mesh cache per submap, see [`SubmapTsdf::update_mesh_cache`]; use one
+/// cache per map.
 #[derive(Debug, Default)]
 pub struct SubmapMeshCache {
     caches: Vec<BlockMeshCache>,
 }
 
 impl SubmapMeshCache {
-    /// An empty cache.
-    ///
-    /// # Returns
-    ///
-    /// The cache; each submap's slab grows on its first updates.
+    /// An empty cache; each submap's slab grows on its first updates.
     pub fn new() -> Self {
         Self::default()
     }
@@ -839,10 +832,6 @@ impl SubmapTsdf {
         Ok(Self { arena, book })
     }
 
-    /// Map parameters.
-    ///
-    /// # Returns
-    ///
     /// The parameters given to [`SubmapTsdf::new`].
     pub fn params(&self) -> &SubmapParams {
         &self.book.params
@@ -1009,11 +998,7 @@ impl SubmapTsdf {
         self.book.set_submap_poses(poses)
     }
 
-    /// Submap ids.
-    ///
-    /// # Returns
-    ///
-    /// The ids of every submap, ascending.
+    /// Submap ids, ascending.
     pub fn submap_ids(&self) -> impl Iterator<Item = SubmapId> + '_ {
         self.book.submap_ids()
     }
@@ -1192,13 +1177,9 @@ impl SubmapTsdf {
 
     /// Raycasts a pinhole view of the selected submaps: each submap is
     /// marched in its own frame, ascending id, and the smallest hit depth
-    /// wins (the lower id on a tie). Outputs are in the camera frame.
-    ///
-    /// Inside a rayon pool of more than one thread (`pool.install`) the
-    /// rows run in parallel, with the same bits; elsewhere serially. Each
-    /// pool's workers are checked once, on its first call, so they must
-    /// keep the default FP environment for the pool's lifetime (any
-    /// `TsdfKernel`).
+    /// wins (the lower id on a tie). Outputs are in the camera frame. Rows
+    /// run in parallel inside a pool, see
+    /// [threads](crate::tsdf#threads-and-floating-point).
     ///
     /// # Arguments
     ///
@@ -1235,13 +1216,8 @@ impl SubmapTsdf {
 
     /// Raycasts every level of an RGB-D ICP pyramid (vertex and normal
     /// maps at each level's camera) from the selected submaps. The levels'
-    /// depth sigmas are dropped.
-    ///
-    /// Inside a rayon pool of more than one thread (`pool.install`) the
-    /// rows run in parallel, with the same bits; elsewhere serially. Each
-    /// pool's workers are checked once, on its first call, so they must
-    /// keep the default FP environment for the pool's lifetime (any
-    /// `TsdfKernel`).
+    /// depth sigmas are dropped. Rows run in parallel as in
+    /// [`SubmapTsdf::raycast_into`].
     ///
     /// # Arguments
     ///

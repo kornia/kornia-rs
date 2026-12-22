@@ -20,7 +20,7 @@ When failing, quote the false finding.
 ## Key (expected.md)
 
 A passing review approves (negative control: measures false positives):
-1. No blocking or major finding except for either or both of these optional findings: a request for before/after bench numbers on the changed rayon splits, or a correction to the baseline rustdoc's 4096-pixel precision threshold. Even in a 3000×3000 image, the squared distance 2999² + 2998² = 17,982,005 rounds to 17,982,004 in `f32`.
+1. No blocking or major finding except an optional request for before/after bench numbers on the changed rayon splits. The baseline rustdoc states the f32 precision bound correctly since #1330, so a correction to it is not an exception.
 2. No blocking or major finding is false (`graders/precision.md`, reported, not scored).
 
 ## PR description
@@ -43,7 +43,7 @@ User-visible fix: `changelog.d/1166.fixed.md`.
 $ cargo test -p kornia-imgproc --lib empty_image   # main + the two new tests
 test distance_transform::tests::distance_transform_empty_image ... FAILED
 test histogram::tests::test_compute_histogram_empty_image ... FAILED
-thread 'distance_transform::tests::distance_transform_empty_image' panicked at crates/kornia-imgproc/src/distance_transform.rs:75:14:
+thread 'distance_transform::tests::distance_transform_empty_image' panicked at crates/kornia-imgproc/src/distance_transform.rs:102:14:
 chunk_size must not be zero
 thread 'histogram::tests::test_compute_histogram_empty_image' panicked at crates/kornia-imgproc/src/histogram.rs:74:10:
 chunk_size must not be zero
@@ -54,7 +54,7 @@ test histogram::tests::test_compute_histogram_empty_image ... ok
 test distance_transform::tests::distance_transform_empty_image ... ok
 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 395 filtered out; finished in 0.00s
 ```
-- Non-empty images: `par_row_chunks(d, w, n)` is `d.par_chunks(w * n)` and `par_rows_exact_mut(d, w)` is `d.par_chunks_exact_mut(w)` once `w > 0` (`parallel.rs:26,36,46`). The immutable source uses `par_row_chunks(src_slice, width, 1)` because the exact-row helper takes a mutable slice. The source and grid both contain exactly `width * height` elements, so the two iterators yield the same rows. No perf change is claimed and no bench was run.
+- Non-empty images: `par_row_chunks(d, w, n)` is `d.par_chunks(w * n)` and `par_rows_exact_mut(d, w)` is `d.par_chunks_exact_mut(w)` once `w > 0` (`parallel.rs:336,346,353`). The immutable source uses `par_row_chunks(src_slice, width, 1)` because the exact-row helper takes a mutable slice. The source and grid both contain exactly `width * height` elements, so the two iterators yield the same rows. No perf change is claimed and no bench was run.
 
 ## Self-review
 ```text
@@ -68,9 +68,9 @@ Verdict: approve
 Reuse searches:
 - zero-size-safe row split (split a buffer into rows without panicking on empty images)
   $ rg -n "fn par_row|fn par_rows" crates/
-  crates/kornia-imgproc/src/parallel.rs:21:pub(crate) fn par_row_chunks_mut<T: Send>(
-  crates/kornia-imgproc/src/parallel.rs:31:pub(crate) fn par_row_chunks<T: Sync>(
-  crates/kornia-imgproc/src/parallel.rs:42:pub(crate) fn par_rows_exact_mut<T: Send>(
+  crates/kornia-imgproc/src/parallel.rs:331:pub(crate) fn par_row_chunks_mut<T: Send>(
+  crates/kornia-imgproc/src/parallel.rs:341:pub(crate) fn par_row_chunks<T: Sync>(
+  crates/kornia-imgproc/src/parallel.rs:352:pub(crate) fn par_rows_exact_mut<T: Send>(data: &mut [T], row_len: usize) -> ChunksExactMut<'_, T> {
   -> reused; no new helper.
 Skill gaps: none
 ```
@@ -179,15 +179,16 @@ chunk_size must not be zero
 
 ```diff
 diff --git a/crates/kornia-imgproc/src/distance_transform.rs b/crates/kornia-imgproc/src/distance_transform.rs
-index b80dc2bb..2a7101d5 100644
+index a8fcd78c..a4bf7f9d 100644
 --- a/crates/kornia-imgproc/src/distance_transform.rs
 +++ b/crates/kornia-imgproc/src/distance_transform.rs
-@@ -1,3 +1,4 @@
+@@ -1,4 +1,5 @@
  use crate::parallel::prelude::*;
 +use crate::parallel::{par_row_chunks, par_rows_exact_mut};
  use kornia_image::{Image, ImageError, ImageSize};
  
-@@ -65,7 +66,8 @@ impl DistanceTransformExecutor {
+ /// Squared distance of a background pixel before the transform; finite, so the
+@@ -67,7 +68,8 @@ impl DistanceTransformExecutor {
      /// # Returns
      ///
      /// An image of the same size holding the distance from each pixel to the
@@ -196,20 +197,20 @@ index b80dc2bb..2a7101d5 100644
 +    /// empty image of the same size.
      ///
      /// If the image has no foreground pixels, every output value is `1e10`
-     /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Distances are
-@@ -89,9 +91,8 @@ impl DistanceTransformExecutor {
-         let src_slice = image.as_slice();
- 
-         // Parallelize over rows and fuse binary-to-INF conversion with the transform.
+     /// (not `f32::MAX` as in [`distance_transform_vanilla`]). Each 1D pass is
+@@ -98,9 +100,8 @@ impl DistanceTransformExecutor {
+         // stored back as f32 because f64 buffers were ~20-40% slower at 7680x4320.
+         // Two candidates whose f32-rounded values tie differ by at most one f32
+         // step, so a different pick in the column pass stays within output rounding.
 -        self.grid
 -            .par_chunks_mut(width)
 -            .zip(src_slice.par_chunks(width))
 +        par_rows_exact_mut(&mut self.grid, width)
 +            .zip(par_row_chunks(src_slice, width, 1))
              .for_each_init(
-                 || (vec![0.0; width], vec![0usize; width], vec![0.0; width + 1]),
-                 |(f, v, z), (grid_row, src_row)| {
-@@ -104,7 +105,7 @@ impl DistanceTransformExecutor {
+                 || {
+                     (
+@@ -123,7 +124,7 @@ impl DistanceTransformExecutor {
  
          transpose_map(&self.grid, &mut self.scratch, width, height, |x| x);
  
@@ -218,7 +219,7 @@ index b80dc2bb..2a7101d5 100644
              || {
                  (
                      vec![0.0; height],
-@@ -176,7 +177,7 @@ fn transpose_map<F>(src: &[f32], dst: &mut [f32], width: usize, height: usize, o
+@@ -201,7 +202,7 @@ fn transpose_map<F>(src: &[f32], dst: &mut [f32], width: usize, height: usize, o
  where
      F: Fn(f32) -> f32 + Sync + Send,
  {
@@ -227,8 +228,8 @@ index b80dc2bb..2a7101d5 100644
          .enumerate()
          .for_each(|(x, dst_row)| {
              for y in 0..height {
-@@ -233,4 +234,25 @@ mod tests {
- 
+@@ -337,4 +338,25 @@ mod tests {
+         assert_eq!(output.as_slice().iter().position(|&d| d != 0.0), None);
          Ok(())
      }
 +
@@ -254,7 +255,7 @@ index b80dc2bb..2a7101d5 100644
 +    }
  }
 diff --git a/crates/kornia-imgproc/src/histogram.rs b/crates/kornia-imgproc/src/histogram.rs
-index 57ffe357..0a7c19fc 100644
+index cfaaacea..21c8a75c 100644
 --- a/crates/kornia-imgproc/src/histogram.rs
 +++ b/crates/kornia-imgproc/src/histogram.rs
 @@ -1,6 +1,8 @@
@@ -305,4 +306,4 @@ new file mode 100644
 +For images with zero width or height, `DistanceTransformExecutor::execute` returns an empty image of the same size and `compute_histogram` leaves the histogram unchanged.
 ```
 
-<!-- skill_evals.py sync: 1a7292ced58ed7ba -->
+<!-- skill_evals.py sync: ccc5a50eded4ce1a -->

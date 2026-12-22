@@ -38,6 +38,12 @@ def warp_affine_pil(img: PILImage.Image, M_tuple: tuple) -> None:
 def warp_affine_kornia(img: np.ndarray, M_tuple: tuple) -> None:
     return kornia_rs.warp_affine(img, M_tuple, img.shape[:2], "bilinear")
 
+def warp_affine_opencv_nearest(img: np.ndarray, M: np.ndarray) -> None:
+    return cv2.warpAffine(img, M, (img.shape[1], img.shape[0]), flags=cv2.INTER_NEAREST)
+
+def warp_affine_kornia_nearest(img: np.ndarray, M_tuple: tuple) -> None:
+    return kornia_rs.warp_affine(img, M_tuple, img.shape[:2], "nearest")
+
 tests = [
     {
         "name": "OpenCV",
@@ -55,6 +61,18 @@ tests = [
         "name": "Kornia",
         "stmt": "warp_affine_kornia(img, M_tuple)",
         "setup": "from __main__ import warp_affine_kornia, img, M_tuple",
+        "globals": {"img": img, "M_tuple": M_tuple},
+    },
+    {
+        "name": "OpenCV nearest",
+        "stmt": "warp_affine_opencv_nearest(img, M)",
+        "setup": "from __main__ import warp_affine_opencv_nearest, img, M",
+        "globals": {"img": img, "M": M},
+    },
+    {
+        "name": "Kornia nearest",
+        "stmt": "warp_affine_kornia_nearest(img, M_tuple)",
+        "setup": "from __main__ import warp_affine_kornia_nearest, img, M_tuple",
         "globals": {"img": img, "M_tuple": M_tuple},
     },
 ]

@@ -801,6 +801,7 @@ dependencies = [
  "chrono",
  "half",
  "hashbrown 0.17.1",
+ "libc",
  "num-complex",
  "num-integer",
  "num-traits",
@@ -1089,6 +1090,9 @@ name = "arrow-schema"
 version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
+dependencies = [
+ "bitflags 2.13.0",
+]
 
 [[package]]
 name = "arrow-select"
@@ -8855,6 +8859,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kornia-algebra-libm-parity"
+version = "0.2.0"
+dependencies = [
+ "kornia-algebra",
+]
+
+[[package]]
 name = "kornia-apriltag"
 version = "0.2.0"
 dependencies = [
@@ -8954,7 +8965,6 @@ dependencies = [
 name = "kornia-io"
 version = "0.2.0"
 dependencies = [
- "circular-buffer",
  "criterion 0.8.2",
  "gstreamer",
  "gstreamer-app",
@@ -8990,6 +9000,7 @@ dependencies = [
 name = "kornia-py"
 version = "0.2.0"
 dependencies = [
+ "arrow 60.2.0",
  "cudarc",
  "dlpack-rs",
  "half",
@@ -9266,6 +9277,14 @@ dependencies = [
  "argh",
  "kornia-3d",
  "kornia-algebra",
+ "lidar_common",
+ "rayon",
+]
+
+[[package]]
+name = "lidar_common"
+version = "0.2.0"
+dependencies = [
  "rayon",
 ]
 
@@ -9276,6 +9295,7 @@ dependencies = [
  "argh",
  "kornia-3d",
  "kornia-algebra",
+ "lidar_common",
  "rayon",
  "serde_json",
 ]

@@ -39,11 +39,14 @@ rustc-hash = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
+kornia-io = { workspace = true }
+
+# The reference detector needs pthreads. Keep the Rust tests and benchmarks portable.
+[target.'cfg(not(windows))'.dev-dependencies]
 aprilgrid = "0.8"
 apriltag = "0.4"
-criterion = { workspace = true }
 image = { workspace = true }
-kornia-io = { workspace = true }
 
 [features]
 # Internal benchmark harness for `bench_quad_segment_maxima`; outside the public API.

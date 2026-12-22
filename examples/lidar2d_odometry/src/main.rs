@@ -15,6 +15,7 @@ use kornia_3d::registration::{
 };
 use kornia_3d::voxel::{first_per_voxel, VoxelPointMap};
 use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
+use lidar_common::run_on_pool;
 
 #[derive(FromArgs)]
 /// Karto-style 2D lidar odometry on a CARMEN log.
@@ -542,20 +543,6 @@ fn inv3(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     std::array::from_fn(|i| std::array::from_fn(|j| c(j, i) / det))
 }
 
-/// Runs `f` on a worker of rayon's global pool, so kornia-3d's parallel
-/// calls start on a pool thread: with one thread they run inline, and with
-/// more the caller takes part instead of sleeping while the pool works (a
-/// sleeping caller lets the CPU governor lower the clock).
-#[cfg(feature = "rayon")]
-fn run_on_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    rayon::scope(|_| f())
-}
-
-#[cfg(not(feature = "rayon"))]
-fn run_on_pool<T>(f: impl FnOnce() -> T) -> T {
-    f()
-}
-
 fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let a: Args = argh::from_env();
     run_on_pool(move || run(a))
@@ -585,13 +572,6 @@ fn validate_args(a: &Args) -> Result<(), Box<dyn Error + Send + Sync>> {
 
 fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     validate_args(&a)?;
-    check_out(&a.out, std::iter::once(&a.log).chain(&a.relations))?;
-    if let Some(dir) = &a.viz {
-        check_viz(
-            dir,
-            std::iter::once(&a.out).chain(&a.relations).chain([&a.log]),
-        )?;
-    }
     let reader = std::io::BufReader::new(std::fs::File::open(&a.log)?);
     let mut frames: Vec<Frame> = Vec::new();
     for line in reader.lines() {
@@ -710,12 +690,14 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
                 }
             }
         }
+        // Fusion moves the pose: redo the scan's world points.
         let pose = if fused.len() > 1 {
-            weighted_mean(&fused)
+            let fused = weighted_mean(&fused);
+            scans[id] = Matched::new(fused, f);
+            fused
         } else {
             pose
         };
-        scans[id] = Matched::new(pose, f);
         buffer.push_back(id);
         // Karto: cap the count, and drop the front while it is far from the back.
         while buffer.len() > a.buffer.max(1)
@@ -727,7 +709,6 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         (last_pose, last_odom) = (pose, odom);
         traj.push((f.ts, [pose.t.x, pose.t.y, yaw(&pose)]));
     }
-    // Score first: a failed run, scoring included, keeps the old output.
     let scored = match &a.relations {
         Some(rel) => {
             let mut sorted = traj.clone();
@@ -756,56 +737,6 @@ fn run(a: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     Ok(())
 }
 
-/// Refuses an output path that names one of `inputs`: writing would destroy it.
-fn check_out<'p>(
-    out: &Path,
-    inputs: impl IntoIterator<Item = &'p PathBuf>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if let Ok(out_c) = std::fs::canonicalize(out) {
-        for input in inputs {
-            if std::fs::canonicalize(input)? == out_c {
-                return Err(format!("--out {} is an input", out.display()).into());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Writes `bytes` to a temporary file beside `path`, then renames it over
-/// `path`: a symlink at `path` is replaced, never followed.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
-}
-
-/// The files `write_viz` writes.
-const VIZ_FILES: [&str; 4] = ["viz.json", "poses.f32", "map.f32", "scans.f32"];
-
-/// Refuses a `--viz` directory whose files would replace `--out` or an input.
-fn check_viz<'p>(
-    dir: &Path,
-    protected: impl IntoIterator<Item = &'p PathBuf> + Clone,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let same = |a: &Path, b: &Path| {
-        a == b
-            || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
-    };
-    // Each file and the temporary `replace_file` writes beside it.
-    for p in VIZ_FILES
-        .iter()
-        .flat_map(|f| [dir.join(f), dir.join(format!(".{f}.tmp"))])
-    {
-        if let Some(hit) = protected.clone().into_iter().find(|q| same(&p, q)) {
-            return Err(
-                format!("--viz {} would overwrite {}", dir.display(), hit.display()).into(),
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Writes a viewer dataset (scripts/lidar/viz): `viz.json` and
 /// little-endian f32 xyz rows (z = 0) in `poses.f32`, `map.f32` (every
 /// scan's points at their pose, one per 5 cm voxel) and `scans.f32` (every
@@ -816,12 +747,6 @@ fn write_viz(
     traj: &[(f64, [f64; 3])],
     every: usize,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    std::fs::create_dir_all(dir)?;
-    // The index goes last: a failed export leaves no index, never a mix.
-    match std::fs::remove_file(dir.join("viz.json")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
     let flat =
         |pts: &[[f64; 2]]| -> Vec<[f64; 3]> { pts.iter().map(|p| [p[0], p[1], 0.0]).collect() };
     let (mut map, mut scans) = (Vec::new(), Vec::new());
@@ -833,66 +758,22 @@ fn write_viz(
         map.extend(world);
     }
     let map = first_per_voxel(&map, 0.05)?;
-    let bytes = |rows: &mut dyn Iterator<Item = [f64; 3]>| -> Vec<u8> {
-        rows.flat_map(|p| p.map(|v| (v as f32).to_le_bytes()))
-            .flatten()
-            .collect()
-    };
-    replace_file(
-        &dir.join("poses.f32"),
-        &bytes(&mut traj.iter().map(|(_, p)| [p[0], p[1], 0.0])),
-    )?;
-    replace_file(&dir.join("map.f32"), &bytes(&mut map.iter().copied()))?;
-    replace_file(
-        &dir.join("scans.f32"),
-        &bytes(&mut scans.iter().flat_map(|(_, s)| s.iter().copied())),
-    )?;
-    let list: Vec<String> = scans
-        .iter()
-        .map(|(n, s)| format!("[{n},{}]", s.len()))
-        .collect();
-    replace_file(
-        &dir.join("viz.json"),
-        format!(
-            r#"{{"dims":2,"poses":{},"map":{},"scans":[{}]}}"#,
-            traj.len(),
-            map.len(),
-            list.join(",")
-        )
-        .as_bytes(),
-    )?;
+    let poses: Vec<[f64; 3]> = traj.iter().map(|(_, p)| [p[0], p[1], 0.0]).collect();
+    lidar_common::write_viz(dir, 2, &poses, &map, &scans)?;
     Ok(())
 }
 
-/// Writes `timestamp x y yaw` rows to a new, uniquely named file beside
-/// `out`, then renames it over `out`: a failed write keeps the old file.
+/// Writes `timestamp x y yaw` rows to `out`.
 fn write_trajectory(
     out: &Path,
     traj: &[(f64, [f64; 3])],
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let name = out.file_name().ok_or("--out has no file name")?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = out.with_file_name(tmp_name);
-    // create_new: never truncate an existing file or follow a symlink.
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    let written = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
-        let mut w = std::io::BufWriter::new(file);
-        for (ts, p) in traj {
-            writeln!(w, "{ts:.6} {:.9} {:.9} {:.9}", p[0], p[1], p[2])?;
-        }
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        std::fs::rename(&tmp, out)?;
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+    for (ts, p) in traj {
+        writeln!(w, "{ts:.6} {:.9} {:.9} {:.9}", p[0], p[1], p[2])?;
     }
-    written
+    w.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -939,22 +820,6 @@ mod tests {
         assert!(et < 1e-12 && er < 1e-9);
         std::fs::write(&rel, "5.0 6.0 1.0 0.0 0 0 0 0.5\n").unwrap();
         assert!(score(&rel, &poses).is_err());
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn output_never_replaces_an_input() {
-        let d = dir("out");
-        let log = d.join("a.clf");
-        std::fs::write(&log, "log").unwrap();
-        assert!(check_out(&log, [&log]).is_err());
-        assert!(check_out(&d.join("new.txt"), [&log]).is_ok());
-        let out = d.join("t.txt");
-        write_trajectory(&out, &[(1.0, [0.0, 0.0, 0.0])]).unwrap();
-        assert!(std::fs::read_to_string(&out)
-            .unwrap()
-            .starts_with("1.000000 "));
-        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2); // no temp left
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -1144,18 +1009,6 @@ mod tests {
         assert!(index.contains(r#""map":10"#), "{index}");
         assert_eq!(read("map.f32").len(), 10 * 3);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A --viz directory whose files would replace --out or an input is refused.
-    #[test]
-    fn viz_refuses_to_overwrite_out_or_inputs() {
-        let dir = PathBuf::from("/tmp/viz_clash");
-        let out = dir.join("map.f32");
-        let log = PathBuf::from("/tmp/run.clf");
-        assert!(check_viz(&dir, [&out, &log]).is_err());
-        assert!(check_viz(&dir, [&dir.join("viz.json")]).is_err());
-        assert!(check_viz(&dir, [&dir.join(".map.f32.tmp")]).is_err());
-        assert!(check_viz(&dir, [&PathBuf::from("/tmp/out.txt"), &log]).is_ok());
     }
 
     fn args_with(extra: &[&str]) -> Args {
