@@ -367,6 +367,8 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let algebra_mod = PyModule::new(py, "algebra")?;
     algebra_mod.add_class::<algebra::PyVec3F32>()?;
     algebra_mod.add_class::<algebra::PyVec3F64>()?;
+    algebra_mod.add_class::<algebra::PyMat3F32>()?;
+    algebra_mod.add_class::<algebra::PyMat3F64>()?;
     m.add_submodule(&algebra_mod)?;
 
     // Deprecated root-level functions

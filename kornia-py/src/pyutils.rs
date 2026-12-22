@@ -9,7 +9,7 @@
 //! is known to be C-contiguous and aligned — use [`c_slice`] (or
 //! [`require_c_contig_aligned`]) instead of `slice::from_raw_parts` directly.
 
-use numpy::ndarray::Dimension;
+use numpy::ndarray::{Array2, Dimension};
 use numpy::{Element, PyArray, PyArray1, PyArray2, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
@@ -314,37 +314,51 @@ pub(crate) fn unpack_point_pair(
     Ok((x1, x2))
 }
 
-/// Validate and copy a `(3, 3)` float64 numpy array (C-contiguous or aligned
-/// strided) into a column-major `Mat3F64`. Returns `PyValueError` on a
-/// mismatched shape or a misaligned buffer.
-pub(crate) fn unpack_mat3(arr: &Bound<'_, PyArray2<f64>>) -> PyResult<Mat3F64> {
+/// Copy a `(3, 3)` NumPy view into column-major order for `Mat3`.
+///
+/// # Errors
+/// Returns `ValueError` for a wrong shape, misaligned data or byte strides,
+/// or an active mutable borrow.
+pub(crate) fn unpack_mat3_cols<T: Element + Copy>(
+    arr: &Bound<'_, PyArray2<T>>,
+) -> PyResult<[T; 9]> {
     let s = arr.shape();
-    if s[0] != 3 || s[1] != 3 {
+    if s != [3, 3] {
         return Err(PyValueError::new_err(format!(
-            "expected (3, 3) float64 matrix, got ({}, {})",
-            s[0], s[1]
+            "expected (3, 3) {} matrix, got ({}, {})",
+            arr.dtype(),
+            s[0],
+            s[1]
         )));
     }
-    let rows = read_rows::<3>(arr, "matrix")?;
-    // Numpy is row-major, Mat3F64 is column-major: transpose on load.
-    Ok(Mat3F64::from_cols_array(&[
-        rows[0][0], rows[1][0], rows[2][0], rows[0][1], rows[1][1], rows[2][1], rows[0][2],
-        rows[1][2], rows[2][2],
-    ]))
+    require_aligned(arr, "matrix")?;
+    let readonly = arr.try_readonly().map_err(value_err)?;
+    let view = readonly.as_array();
+    Ok(std::array::from_fn(|i| view[[i % 3, i / 3]]))
+}
+
+/// Copy column-major `Mat3` entries into a new C-contiguous `(3, 3)` NumPy array.
+pub(crate) fn mat3_cols_to_py<T: Element + Copy>(
+    py: Python<'_>,
+    cols: [T; 9],
+) -> Bound<'_, PyArray2<T>> {
+    let rows = Array2::from_shape_fn((3, 3), |(row, col)| cols[col * 3 + row]);
+    PyArray2::from_array(py, &rows)
+}
+
+/// Copy a `(3, 3)` float64 NumPy array into a column-major `Mat3F64`.
+///
+/// # Errors
+/// Returns `ValueError` for a wrong shape, misaligned data or byte strides,
+/// or an active mutable borrow.
+pub(crate) fn unpack_mat3(arr: &Bound<'_, PyArray2<f64>>) -> PyResult<Mat3F64> {
+    Ok(Mat3F64::from_cols_array(&unpack_mat3_cols(arr)?))
 }
 
 /// Pack a `Mat3F64` into a row-major `(3, 3)` numpy array (column-major →
 /// row-major transpose on write).
 pub(crate) fn mat3_to_py<'py>(py: Python<'py>, m: &Mat3F64) -> Bound<'py, PyArray2<f64>> {
-    let cols = m.to_cols_array();
-    let arr = unsafe { PyArray::<f64, _>::new(py, [3, 3], false) };
-    let slice = unsafe { std::slice::from_raw_parts_mut(arr.data(), 9) };
-    for r in 0..3 {
-        for c in 0..3 {
-            slice[r * 3 + c] = cols[c * 3 + r];
-        }
-    }
-    arr
+    mat3_cols_to_py(py, m.to_cols_array())
 }
 
 /// Pack a `&[bool]` inlier mask into a `(N,)` uint8 numpy array (1 = inlier).
