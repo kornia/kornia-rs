@@ -1,0 +1,1 @@
+Add `kornia_imgproc::filter::box_sum_u8` and `box_mean_u8`: the exact `u32` sum and the exact mean, rounded half up, of the window around each pixel of a grayscale `u8` image. Windows can be rectangular, borders replicate the edge pixels, and the running time is O(width × height) for any window size.

@@ -249,6 +249,26 @@ column, so it writes slightly more.
 
 ---
 
+#### Box sum and box mean (u8), CPU, single thread — 2026-12-22
+
+AMD Ryzen 5 3550H (x86_64), Ubuntu on WSL2, Rust 1.98.1 `--release`, OpenCV 5.1.0
+(`boxFilter` with `BORDER_REPLICATE`, `opencv` crate 0.102.0). A 1920×1080 image on
+one pinned core, best of ten runs on a laptop, so treat the times as indicative.
+
+```sh
+RAYON_NUM_THREADS=1 taskset -c 2 cargo bench -p kornia-imgproc --features opencv_bench --bench bench_box_sum
+```
+
+| Window | `box_sum_u8` ms | OpenCV sum ms | `box_mean_u8` ms | OpenCV mean ms |
+|---|---:|---:|---:|---:|
+| 3×3 | 1.65 | 1.97 | 0.67 | 1.24 |
+| 5×5 | 1.77 | 2.20 | 0.73 | 1.44 |
+| 15×15 | 2.55 | 2.98 | 1.44 | 2.26 |
+| 31×31 | 2.50 | 3.20 | 2.25 | 2.93 |
+| 101×101 | 2.68 | 3.28 | 2.17 | 2.64 |
+
+---
+
 ## GPU resize benchmarks — native CUDA (NVRTC) — 2026-06-30
 
 Rewritten kernels using `cudarc` + NVRTC instead of CubeCL, enabling `__ldg`
