@@ -612,11 +612,7 @@ impl OrbDetector {
             .map(|&[r, c]| harris_response_at_u8(octave_image, r, c, self.harris_k))
             .collect();
         let t_after_harris = trace.then(std::time::Instant::now);
-        let survivor_orientations = corner_orientations_u8(
-            octave_image,
-            &survivor_positions,
-            orientation_simd_enabled(),
-        );
+        let survivor_orientations = corner_orientations_u8(octave_image, &survivor_positions);
         let t_after_ori = trace.then(std::time::Instant::now);
 
         let scale = self.downscale.powi(octave as i32);
@@ -2278,12 +2274,12 @@ unsafe fn ic_moments_kp_avx2(src_slice: &[u8], r0: usize, c0: usize, cols: usize
     (m01_acc, _mm_cvtsi128_si32(s))
 }
 
-/// `simd` comes from [`orientation_simd_enabled`]; every path gives the same bits.
-fn corner_orientations_u8(src: &Image<u8, 1>, corners: &[[usize; 2]], simd: bool) -> Vec<f32> {
+fn corner_orientations_u8(src: &Image<u8, 1>, corners: &[[usize; 2]]) -> Vec<f32> {
     // Caller must have already filtered keypoints by border distance ≥ 15.
     let cols = src.cols();
     let src_slice = src.as_slice();
 
+    let simd = orientation_simd_enabled();
     corners
         .par_iter()
         .map(|&[r0, c0]| orientation_u8_at(src_slice, cols, r0, c0, simd))
@@ -2293,7 +2289,7 @@ fn corner_orientations_u8(src: &Image<u8, 1>, corners: &[[usize; 2]], simd: bool
 /// Whether [`ic_moments_u8_at`] may take its SIMD path on this CPU.
 pub(super) fn orientation_simd_enabled() -> bool {
     #[cfg(target_arch = "aarch64")]
-    return true;
+    return std::env::var("KORNIA_ORB_ORI_NEON").map_or(true, |v| v != "0");
     #[cfg(target_arch = "x86_64")]
     return crate::simd::cpu_features().has_avx2;
     #[allow(unreachable_code)]
@@ -3120,8 +3116,14 @@ mod tests {
             })
             .collect();
 
-        let neon = corner_orientations_u8(&img, &corners, true);
-        let scalar = corner_orientations_u8(&img, &corners, false);
+        // TODO: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("KORNIA_ORB_ORI_NEON", "1") };
+        let neon = corner_orientations_u8(&img, &corners);
+        // TODO: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("KORNIA_ORB_ORI_NEON", "0") };
+        let scalar = corner_orientations_u8(&img, &corners);
+        // TODO: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::remove_var("KORNIA_ORB_ORI_NEON") };
 
         for (i, (n, s)) in neon.iter().zip(scalar.iter()).enumerate() {
             // atan2 of identical integer moments is bit-identical.

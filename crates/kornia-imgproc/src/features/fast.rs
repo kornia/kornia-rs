@@ -28,15 +28,17 @@ pub struct FastDetector {
 /// score has the same bits in every column.
 const SCORE_SCALE: f32 = 1.0 / 255.0;
 
-/// Whether the 16-pixel SIMD block may run. It computes FAST-9 only; other arc
-/// lengths take [`fast_score_scalar`] for every pixel.
+/// Whether the 16-pixel SIMD block may run on this CPU.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-fn use_simd_block(arc_length: usize) -> bool {
+fn use_simd_block() -> bool {
     #[cfg(target_arch = "aarch64")]
-    let simd = true;
+    {
+        true
+    }
     #[cfg(target_arch = "x86_64")]
-    let simd = crate::simd::cpu_features().has_avx2;
-    simd && arc_length == 9
+    {
+        crate::simd::cpu_features().has_avx2
+    }
 }
 
 /// Whether a `width x height` image has a pixel whose full 16-pixel
@@ -227,7 +229,7 @@ impl FastDetector {
 
         // Resolved once, outside the rayon row closure.
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        let use_simd = use_simd_block(n);
+        let (use_simd, block_n) = (use_simd_block(), n.min(255) as u8);
 
         corner_response[3 * width..(height - 3) * width]
             .par_chunks_mut(width)
@@ -254,6 +256,7 @@ impl FastDetector {
                                 row_base + x,
                                 &ring,
                                 threshold_u8,
+                                block_n,
                                 scratch.as_mut_ptr(),
                             );
                             let dst = row.as_mut_ptr().add(x);
@@ -280,6 +283,7 @@ impl FastDetector {
                                 row_base + x,
                                 &ring,
                                 threshold_u8,
+                                block_n,
                                 scratch.as_mut_ptr(),
                             );
                             let dst = row.as_mut_ptr().add(x);
@@ -473,7 +477,11 @@ pub fn suppress_direct_standalone(
 /// For an `arc_length` of 9 the response is the smallest ring-to-center
 /// difference along the best arc, divided by 255; for other lengths it is the
 /// sum of absolute ring-to-center differences, divided by 255. Only length 9
-/// has a SIMD path, so other lengths are slower.
+/// has a full SIMD path; other lengths use SIMD to skip flat blocks.
+///
+/// Images at least 800 pixels wide do not return every corner where the SIMD
+/// path runs: a corner must have a larger response than its left and right
+/// neighbours in the same 16-pixel block.
 ///
 /// Runs the row loop in **parallel** (per-row rayon tasks) with the `rayon`
 /// feature (the default); without it the rows run on the calling thread. Do
@@ -591,7 +599,7 @@ fn fast_detect_rows_u8_core(
     }
 
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    let use_simd = use_simd_block(n);
+    let (use_simd, block_n) = (use_simd_block(), n.min(255) as u8);
 
     // Dense-corner images at large resolutions emit so many candidates that
     // `Vec::push` / allocator pressure starts dominating the kernel wall
@@ -620,6 +628,7 @@ fn fast_detect_rows_u8_core(
                         row_base + x,
                         &ring,
                         threshold_u8,
+                        block_n,
                         scratch.as_mut_ptr(),
                     );
                     if use_inblock_filter && mask != 0 {
@@ -657,6 +666,7 @@ fn fast_detect_rows_u8_core(
                         row_base + x,
                         &ring,
                         threshold_u8,
+                        block_n,
                         scratch.as_mut_ptr(),
                     );
                     if use_inblock_filter && mask != 0 {
@@ -734,9 +744,7 @@ fn has_n_consecutive_ones(mask: u32, n: usize) -> bool {
     acc != 0
 }
 
-/// Scalar FAST-N score for a single pixel, 0 unless it has an arc of at least
-/// `n` same-side ring pixels. `n == 9` gives [`corner_score_9_scalar`], other
-/// lengths `Σ|ring - center|`, both times [`SCORE_SCALE`].
+/// [`fast_raw_score_scalar`] times [`SCORE_SCALE`].
 #[inline(always)]
 fn fast_score_scalar(
     src_slice: &[u8],
@@ -745,11 +753,25 @@ fn fast_score_scalar(
     threshold_u8: u8,
     n: usize,
 ) -> f32 {
+    fast_raw_score_scalar(src_slice, src_ix, ring, threshold_u8, n) as f32 * SCORE_SCALE
+}
+
+/// Scalar FAST-N score for a single pixel, 0 unless it has an arc of at least
+/// `n` same-side ring pixels. `n == 9` gives [`corner_score_9_scalar`], other
+/// lengths `Σ|ring - center|`, at most 16 * 255.
+#[inline(always)]
+fn fast_raw_score_scalar(
+    src_slice: &[u8],
+    src_ix: usize,
+    ring: &[isize; 16],
+    threshold_u8: u8,
+    n: usize,
+) -> u16 {
     let curr_pixel = src_slice[src_ix];
     let lower = curr_pixel.saturating_sub(threshold_u8);
     let upper = curr_pixel.saturating_add(threshold_u8);
 
-    // Cardinal early-reject: need ≥3 of 4 cardinals outside the band.
+    // Cardinal early-reject.
     let c0 = unsafe { *src_slice.get_unchecked((src_ix as isize + ring[0]) as usize) };
     let c4 = unsafe { *src_slice.get_unchecked((src_ix as isize + ring[4]) as usize) };
     let c8 = unsafe { *src_slice.get_unchecked((src_ix as isize + ring[8]) as usize) };
@@ -762,7 +784,7 @@ fn fast_score_scalar(
     // least ⌊n/4⌋ cardinals. FAST-9 → 2, FAST-12 → 3.
     let min_card = (n as u32) / 4;
     if b_count < min_card && d_count < min_card {
-        return 0.0;
+        return 0;
     }
 
     let mut bright_mask: u32 = 0;
@@ -781,7 +803,7 @@ fn fast_score_scalar(
     let dark_dup = dark_mask | (dark_mask << 16);
 
     if !has_n_consecutive_ones(bright_dup, n) && !has_n_consecutive_ones(dark_dup, n) {
-        return 0.0;
+        return 0;
     }
 
     // For n=9 (the ORB default) use the reference FAST-9 `cornerScore` —
@@ -789,18 +811,45 @@ fn fast_score_scalar(
     // follows the canonical FAST-9 score. For other arc lengths fall back to
     // the sum-of-absdiffs score; only the n=9 case is used by ORB in practice.
     if n == 9 {
-        return corner_score_9_scalar(src_slice, src_ix, ring) as f32 * SCORE_SCALE;
+        return corner_score_9_scalar(src_slice, src_ix, ring).into();
     }
 
-    let mut acc: u32 = 0;
-    for &v in &ring_vals {
-        acc += (v as i32 - curr_pixel as i32).unsigned_abs();
-    }
-    acc as f32 * SCORE_SCALE
+    ring_vals
+        .iter()
+        .map(|&v| u16::from(v.abs_diff(curr_pixel)))
+        .sum()
 }
 
-/// FAST-9 for 16 consecutive pixels at once using NEON. A lane is a corner iff
-/// its [`corner_score_9_neon`] score is above the threshold.
+/// The part of a SIMD block for arc lengths other than 9: scores the lanes in
+/// `candidates` one by one, writes 0 to the others and returns the corner mask.
+/// Not inlined, because its frame slows the length 9 block down.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[inline(never)]
+fn score_candidates(
+    src_slice: &[u8],
+    center_ix: usize,
+    ring: &[isize; 16],
+    threshold_u8: u8,
+    n: u8,
+    candidates: u16,
+    scores: &mut [u16; 16],
+) -> u16 {
+    *scores = [0; 16];
+    let mut mask = 0u16;
+    let mut left = candidates;
+    while left != 0 {
+        let i = left.trailing_zeros() as usize;
+        scores[i] = fast_raw_score_scalar(src_slice, center_ix + i, ring, threshold_u8, n.into());
+        mask |= u16::from(scores[i] > 0) << i;
+        left &= left - 1;
+    }
+    mask
+}
+
+/// FAST-`n` for 16 consecutive pixels at once using NEON. All lengths share the
+/// cardinal reject. For length 9 a lane is a corner iff its
+/// [`corner_score_9_neon`] score is above the threshold; for other lengths
+/// [`score_candidates`] takes the lanes that are left.
 ///
 /// Returns `(mask, scores)`: the 16-bit pass mask (bit `i` set iff lane `i` is
 /// a corner) and 16 raw u16 scores written to `out_ptr`. The caller converts
@@ -813,6 +862,7 @@ unsafe fn fast_block_neon_16(
     center_ix: usize,
     ring: &[isize; 16],
     threshold_u8: u8,
+    n: u8,
     out_ptr: *mut u16,
 ) -> u16 {
     unsafe {
@@ -824,8 +874,8 @@ unsafe fn fast_block_neon_16(
         let upper = vqaddq_u8(centers, threshold_v);
         let lower = vqsubq_u8(centers, threshold_v);
 
-        // Block-level cardinal early-reject: if no lane has ≥3 cardinals outside
-        // the band, the whole 16-lane block is flat — write zeros and return.
+        // Block-level cardinal early-reject: if no lane has enough cardinals
+        // outside the band, the whole 16-lane block is flat — write zeros and return.
         let c0 = vld1q_u8(base.offset(ring[0]));
         let c4 = vld1q_u8(base.offset(ring[4]));
         let c8 = vld1q_u8(base.offset(ring[8]));
@@ -843,14 +893,27 @@ unsafe fn fast_block_neon_16(
         let d12 = vshrq_n_u8::<7>(vcltq_u8(c12, lower));
         let d_count = vaddq_u8(vaddq_u8(d0, d4), vaddq_u8(d8, d12));
 
-        // An arc of 9 on the 16-ring covers at least ⌊9/4⌋ cardinals.
-        let min_card_v = vdupq_n_u8(9 / 4);
+        // An arc of n on the 16-ring covers at least ⌊n/4⌋ cardinals.
+        let min_card_v = vdupq_n_u8(n / 4);
         let any_pass = vorrq_u8(vcgeq_u8(b_count, min_card_v), vcgeq_u8(d_count, min_card_v));
 
         if vmaxvq_u8(any_pass) == 0 {
             // All 16 lanes fail cardinal check → mask = 0. Scores irrelevant,
             // caller won't read them.
             return 0;
+        }
+        if n != 9 {
+            let candidates = movemask_neon(any_pass);
+            let scores = &mut *out_ptr.cast::<[u16; 16]>();
+            return score_candidates(
+                src_slice,
+                center_ix,
+                ring,
+                threshold_u8,
+                n,
+                candidates,
+                scores,
+            );
         }
 
         // Reference FAST-9 `cornerScore`: max over 16 arc-starts of (min over
@@ -872,20 +935,25 @@ unsafe fn fast_block_neon_16(
         let score_lo = vmovl_u8(vget_low_u8(score_u8));
         let score_hi = vmovl_u8(vget_high_u8(score_u8));
 
-        // Extract a 16-bit pass-mask from `pass` (uint8x16_t with 0x00 or 0xFF per
-        // byte). Multiply each byte by its bit-weight (1,2,4,...,128) and sum the
-        // low/high halves with vaddv_u8 — each half produces an 8-bit byte, which
-        // concatenate to the full 16-bit mask.
-        let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
-        let masked = vandq_u8(pass, weights);
-        let lo_mask = vaddv_u8(vget_low_u8(masked)) as u16;
-        let hi_mask = vaddv_u8(vget_high_u8(masked)) as u16;
-        let mask = (hi_mask << 8) | lo_mask;
-
         vst1q_u16(out_ptr, score_lo);
         vst1q_u16(out_ptr.add(8), score_hi);
 
-        mask
+        movemask_neon(pass)
+    }
+}
+
+/// Bit `i` of the result is set iff byte `i` of `lanes` (0x00 or 0xFF) is set.
+/// Multiplies each byte by its bit weight (1, 2, 4, ..., 128) and sums the low
+/// and high halves.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn movemask_neon(lanes: std::arch::aarch64::uint8x16_t) -> u16 {
+    unsafe {
+        use std::arch::aarch64::*;
+        let masked = vandq_u8(lanes, vld1q_u8(BIT_WEIGHTS.as_ptr()));
+        let lo = vaddv_u8(vget_low_u8(masked)) as u16;
+        let hi = vaddv_u8(vget_high_u8(masked)) as u16;
+        (hi << 8) | lo
     }
 }
 
@@ -1045,6 +1113,7 @@ unsafe fn fast_block_avx2_16(
     center_ix: usize,
     ring: &[isize; 16],
     threshold_u8: u8,
+    n: u8,
     out_ptr: *mut u16,
 ) -> u16 {
     use std::arch::x86_64::*;
@@ -1085,12 +1154,25 @@ unsafe fn fast_block_avx2_16(
     );
 
     // count >= min_card  ⇔  max_epu8(count, min_card) == count
-    let min_card_v = _mm_set1_epi8(9 / 4);
+    let min_card_v = _mm_set1_epi8((n / 4) as i8);
     let b_pass = _mm_cmpeq_epi8(_mm_max_epu8(b_count, min_card_v), b_count);
     let d_pass = _mm_cmpeq_epi8(_mm_max_epu8(d_count, min_card_v), d_count);
     let any_pass = _mm_or_si128(b_pass, d_pass);
-    if _mm_movemask_epi8(any_pass) == 0 {
+    let candidates = _mm_movemask_epi8(any_pass) as u16;
+    if candidates == 0 {
         return 0;
+    }
+    if n != 9 {
+        let scores = &mut *out_ptr.cast::<[u16; 16]>();
+        return score_candidates(
+            src_slice,
+            center_ix,
+            ring,
+            threshold_u8,
+            n,
+            candidates,
+            scores,
+        );
     }
 
     let mut ring_vals = [zero; 16];
@@ -1348,54 +1430,75 @@ mod tests {
     }
 
     /// Every arc length gives the reference corners and score bits in every
-    /// column, in the 16-pixel blocks and in the tail after them.
+    /// column, in the 16-pixel blocks and in the tail after them. The wide image
+    /// takes the in-block filter of the row detectors.
     #[test]
     fn test_fast_u8_matches_reference_for_every_arc_length(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (w, h) = (141, 67);
-        // Noisy 7x5 blocks: corners of every arc length.
-        let data = (0..w * h)
-            .map(|i| {
-                let noise = |v: usize| ((v as u64).wrapping_mul(0x9E37_79B1) >> 13) as u8;
-                noise(i % w / 7 + i / w / 5 * 31) / 2 + noise(i) / 4
-            })
-            .collect();
-        let img = Image::<u8, 1>::new([w, h].into(), data)?;
-        let threshold = 20.0 / 255.0;
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let simd = use_simd_block();
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let simd = false;
+        for (w, h) in [(141, 67), (845, 23)] {
+            // Noisy 7x5 blocks: corners of every usual arc length.
+            let noise = |v: usize| ((v as u64).wrapping_mul(0x9E37_79B1) >> 13) as u8;
+            let data = (0..w * h)
+                .map(|i| noise(i % w / 7 + i / w / 5 * 31) / 2 + noise(i) / 4)
+                .collect();
+            let img = Image::<u8, 1>::new([w, h].into(), data)?;
+            let threshold = 20.0 / 255.0;
 
-        let mut counts = Vec::new();
-        for n in 8..=12 {
-            let mut want = vec![0f32; w * h];
-            let mut corners = Vec::new();
-            for y in 3..h - 3 {
-                for x in 3..w - 3 {
-                    let score = reference_response(&img, x, y, 20, n);
-                    want[y * w + x] = score;
-                    if score > 0.0 {
-                        corners.push(([y, x], score));
+            let mut counts = Vec::new();
+            for n in 1..=16 {
+                let mut want = vec![0f32; w * h];
+                for y in 3..h - 3 {
+                    for x in 3..w - 3 {
+                        want[y * w + x] = reference_response(&img, x, y, 20, n);
                     }
                 }
+                let mut detector = FastDetector::new(img.size(), threshold, n, 1)?;
+                assert!(
+                    detector.compute_corner_response_u8(&img).as_slice() == want,
+                    "dense response, {w}x{h} n={n}"
+                );
+
+                let blocks_end = 3 + (w - 6) / 16 * 16;
+                let corner = |&i: &usize| want[i] > 0.0;
+                let kept = |&i: &usize| {
+                    let x = i % w;
+                    let lane = (x + 13) % 16; // blocks start at column 3
+                    w < 800
+                        || !simd
+                        || x >= blocks_end
+                        || (lane == 0 || want[i] > want[i - 1])
+                            && (lane == 15 || want[i] > want[i + 1])
+                };
+                let list = |i: usize| ([i / w, i % w], want[i]);
+                let all: Vec<_> = (0..w * h).filter(corner).map(list).collect();
+                let filtered: Vec<_> = (0..w * h).filter(corner).filter(kept).map(list).collect();
+                if (8..=12).contains(&n) {
+                    let filters = w >= 800 && simd;
+                    assert_eq!(filtered.len() < all.len(), filters, "{w}x{h} n={n}");
+                }
+                assert!(
+                    fast_detect_rows_u8(&img, threshold, n, 3, 0..h) == filtered,
+                    "parallel rows, {w}x{h} n={n}"
+                );
+                assert!(
+                    fast_detect_rows_u8_serial(&img, threshold, n, 3, 0..h) == filtered,
+                    "serial rows, {w}x{h} n={n}"
+                );
+                let mut out = Vec::new();
+                fast_detect_rows_u8_serial_all_into(&img, threshold, n, 3, 0..h, &mut out);
+                assert!(out == all, "unfiltered rows, {w}x{h} n={n}");
+                counts.push(all.len());
             }
-            let mut detector = FastDetector::new(img.size(), threshold, n, 1)?;
+            // Lengths 8 to 12 are told apart, and each has corners.
             assert!(
-                detector.compute_corner_response_u8(&img).as_slice() == want,
-                "dense response, n={n}"
+                counts[7..12].is_sorted_by(|a, b| a > b) && counts[11] > 0,
+                "{counts:?}"
             );
-            assert!(
-                fast_detect_rows_u8(&img, threshold, n, 3, 0..h) == corners,
-                "parallel rows, n={n}"
-            );
-            assert!(
-                fast_detect_rows_u8_serial(&img, threshold, n, 3, 0..h) == corners,
-                "serial rows, n={n}"
-            );
-            counts.push(corners.len());
         }
-        // Longer arcs are rarer, so the lengths are told apart.
-        assert!(
-            counts.is_sorted_by(|a, b| a > b) && counts[4] > 0,
-            "{counts:?}"
-        );
         Ok(())
     }
 
