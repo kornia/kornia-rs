@@ -206,8 +206,9 @@ impl Drop for BorrowGuard {
 ///
 /// # INVARIANT
 ///
-/// No concurrent write to the backing buffer while a writable numpy view is live.
-/// Enforced by GIL — all mutations go through `&mut self` methods called from Python.
+/// While a call reads the buffer, nothing writes to it. The GIL does not enforce this: calls
+/// release it, free-threaded builds have none, and numpy or DLPack views of the same memory can be
+/// writable. Callers must follow the threading rule in the README.
 pub enum Backing {
     Owned(AlignedBytes),
     Borrowed {
@@ -230,7 +231,7 @@ pub enum Backing {
     },
 }
 // SAFETY: Owned is Send+Sync; Borrowed holds Send keep-alives and a raw ptr with exclusive logical ownership.
-// Sync is sound because all mutation of the pointed-to memory happens under the Python GIL.
+// Sync relies on the invariant above, which callers uphold.
 unsafe impl Send for Backing {}
 unsafe impl Sync for Backing {}
 impl Backing {

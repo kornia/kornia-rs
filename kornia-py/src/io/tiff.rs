@@ -132,11 +132,13 @@ pub fn write_image_tiff_u8(
     match mode {
         "rgb" => {
             let image = unsafe { numpy_as_image::<3>(py, &image)? };
-            k_tiff::write_image_tiff_rgb8(file_path, &image).map_err(to_pyerr)?;
+            py.detach(|| k_tiff::write_image_tiff_rgb8(file_path, &image))
+                .map_err(to_pyerr)?;
         }
         "mono" => {
             let image = unsafe { numpy_as_image::<1>(py, &image)? };
-            k_tiff::write_image_tiff_mono8(file_path, &image).map_err(to_pyerr)?;
+            py.detach(|| k_tiff::write_image_tiff_mono8(file_path, &image))
+                .map_err(to_pyerr)?;
         }
         _ => {
             return Err(unsupported_mode_err(
@@ -160,13 +162,15 @@ pub fn write_image_tiff_u16(
             // SAFETY: the view borrows the numpy array, which the caller keeps alive and does not
             // mutate for the duration of this call.
             let image = unsafe { numpy_as_image_t::<u16, 3>(py, &image)? };
-            k_tiff::write_image_tiff_rgb16(file_path, &image).map_err(to_pyerr)?;
+            py.detach(|| k_tiff::write_image_tiff_rgb16(file_path, &image))
+                .map_err(to_pyerr)?;
         }
         "mono" => {
             // SAFETY: the view borrows the numpy array, which the caller keeps alive and does not
             // mutate for the duration of this call.
             let image = unsafe { numpy_as_image_t::<u16, 1>(py, &image)? };
-            k_tiff::write_image_tiff_mono16(file_path, &image).map_err(to_pyerr)?;
+            py.detach(|| k_tiff::write_image_tiff_mono16(file_path, &image))
+                .map_err(to_pyerr)?;
         }
         _ => {
             return Err(unsupported_mode_err(
@@ -190,13 +194,13 @@ pub fn write_image_tiff_f32(
             // SAFETY: the view borrows the numpy array, which the caller keeps alive and does not
             // mutate for the duration of this call.
             let image = unsafe { numpy_as_image_t::<f32, 1>(py, &image)? };
-            k_tiff::write_image_tiff_mono32f(file_path, &image).map_err(to_pyerr)?;
+            py.detach(|| k_tiff::write_image_tiff_mono32f(file_path, &image)).map_err(to_pyerr)?;
         }
         "rgb" => {
             // SAFETY: the view borrows the numpy array, which the caller keeps alive and does not
             // mutate for the duration of this call.
             let image = unsafe { numpy_as_image_t::<f32, 3>(py, &image)? };
-            k_tiff::write_image_tiff_rgb32f(file_path, &image).map_err(to_pyerr)?;
+            py.detach(|| k_tiff::write_image_tiff_rgb32f(file_path, &image)).map_err(to_pyerr)?;
         }
         _ => {
             return Err(unsupported_mode_err(

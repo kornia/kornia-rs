@@ -32,10 +32,10 @@ impl PyImageDecoder {
     ///
     /// # Exceptions
     /// * `Exception`: If reading the header fails.
-    pub fn read_header(&self, py: Python<'_>, jpeg_data: &[u8]) -> PyResult<PyImageSize> {
-        // Detached because it can wait for a decode in another thread.
-        let image_size = py
-            .detach(|| self.0.read_header(jpeg_data))
+    pub fn read_header(&self, jpeg_data: &[u8]) -> PyResult<PyImageSize> {
+        let image_size = self
+            .0
+            .read_header(jpeg_data)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyException, _>(format!("{}", e)))?;
         Ok(image_size.into())
     }
@@ -51,14 +51,13 @@ impl PyImageDecoder {
     /// # Exceptions
     /// * `Exception`: If decoding fails.
     pub fn decode(&self, py: Python<'_>, jpeg_data: &[u8]) -> PyResult<PyImage> {
-        let size = py
-            .detach(|| self.0.read_header(jpeg_data))
-            .map_err(to_pyerr)?;
+        let size = self.0.read_header(jpeg_data).map_err(to_pyerr)?;
         // SAFETY: `dst` aliases the fresh zeroed array `out`, which stays alive and is only handed
         // to Python after the last write through `dst`.
         let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 3, ZEROED>(py, size)? };
         let mut wrapped = Rgb8(dst);
-        py.detach(|| self.0.decode_rgb8_into(jpeg_data, &mut wrapped))
+        self.0
+            .decode_rgb8_into(jpeg_data, &mut wrapped)
             .map_err(to_pyerr)?;
         Ok(out)
     }
@@ -74,14 +73,13 @@ impl PyImageDecoder {
     /// # Exceptions
     /// * `Exception`: If decoding fails.
     pub fn decode_gray8(&self, py: Python<'_>, jpeg_data: &[u8]) -> PyResult<PyImage> {
-        let size = py
-            .detach(|| self.0.read_header(jpeg_data))
-            .map_err(to_pyerr)?;
+        let size = self.0.read_header(jpeg_data).map_err(to_pyerr)?;
         // SAFETY: `dst` aliases the fresh zeroed array `out`, which stays alive and is only handed
         // to Python after the last write through `dst`.
         let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 1, ZEROED>(py, size)? };
         let mut wrapped = Gray8(dst);
-        py.detach(|| self.0.decode_gray8_into(jpeg_data, &mut wrapped))
+        self.0
+            .decode_gray8_into(jpeg_data, &mut wrapped)
             .map_err(to_pyerr)?;
         Ok(out)
     }
@@ -116,7 +114,7 @@ impl PyImageEncoder {
     /// * `Exception`: If encoding fails or the image format is incompatible.
     pub fn encode(&self, py: Python<'_>, image: PyImage) -> PyResult<Vec<u8>> {
         let image = unsafe { numpy_as_image::<3>(py, &image)? };
-        let jpeg_data = self.0.encode_rgb8(&image).map_err(to_pyerr)?;
+        let jpeg_data = py.detach(|| self.0.encode_rgb8(&image)).map_err(to_pyerr)?;
         Ok(jpeg_data)
     }
 
@@ -127,9 +125,9 @@ impl PyImageEncoder {
     ///
     /// # Exceptions
     /// * `Exception`: If setting the quality fails.
-    pub fn set_quality(&self, quality: i32) -> PyResult<()> {
-        self.0
-            .set_quality(quality)
+    pub fn set_quality(&self, py: Python<'_>, quality: i32) -> PyResult<()> {
+        // Detached because it can wait for an encode in another thread.
+        py.detach(|| self.0.set_quality(quality))
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyException, _>(format!("{}", e)))?;
         Ok(())
     }
@@ -166,7 +164,7 @@ pub fn encode_image_jpegturbo(
         }
     };
     encoder.set_subsamp(sub).map_err(to_pyerr)?;
-    encoder.encode_rgb8(&image).map_err(to_pyerr)
+    py.detach(|| encoder.encode_rgb8(&image)).map_err(to_pyerr)
 }
 
 /// Reads an 8-bit RGB JPEG image from a file path using libjpeg-turbo.
@@ -217,7 +215,8 @@ pub fn write_image_jpegturbo(
     quality: u8,
 ) -> PyResult<()> {
     let image = unsafe { numpy_as_image::<3>(py, &image)? };
-    write_image_jpegturbo_rgb8(file_path, &image, quality).map_err(to_pyerr)?;
+    py.detach(|| write_image_jpegturbo_rgb8(file_path, &image, quality))
+        .map_err(to_pyerr)?;
     Ok(())
 }
 

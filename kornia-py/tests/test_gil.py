@@ -65,19 +65,39 @@ def _longest_pause(call):
     return max(np.diff(marks)) / (end - start)
 
 
-def test_decode_and_icp_release_the_gil():
+def test_native_work_releases_the_gil(tmp_path):
     rng = np.random.default_rng(0)
-    img = Image(rng.integers(0, 256, (1500, 2000, 3), np.uint8))
-    # No TIFF: it decodes in 2 ms, too short to time.
-    data = {ext: bytes(img.encode(ext)) for ext in ("jpeg", "png", "webp")}
-    rvl = bytes(K.io.encode_image_rvl(rng.integers(0, 65536, (1500, 2000, 1), np.uint16)))
+    # The fast calls get the bigger image: a busy machine can pause any thread for 20 ms.
+    # No TIFF: it is a plain copy, and as long as the copy between Rust and Python after it.
+    large = rng.integers(0, 16, (3000, 4000, 3), np.uint8)
+    array = large[:1500, :2000].copy()
+    large_img, img = Image(large), Image(array)
+    jpeg, webp = bytes(large_img.encode("jpeg")), bytes(img.encode("webp"))
+    png = bytes(img.encode("png", compress_level=1))
+    depth = rng.integers(0, 65536, (3000, 4000, 1), np.uint16)
+    rvl = bytes(K.io.encode_image_rvl(depth))
     pts = rng.random((2_000, 3))
     criteria = K.k3d.ICPConvergenceCriteria(max_iterations=5, tolerance=0.0)
-    calls = {ext: lambda blob=blob: Image.decode(blob) for ext, blob in data.items()}
-    calls["jpeg_rs"] = lambda: K.io.decode_image_jpeg(data["jpeg"])
-    calls["ImageDecoder"] = lambda: K.io.ImageDecoder().decode(data["jpeg"])
-    calls["rvl"] = lambda: K.io.decode_image_rvl(rvl)
-    calls["icp"] = lambda: K.k3d.icp_vanilla(pts, pts + 0.01, np.eye(3), np.zeros(3), criteria)
-    # Best of 3, because a busy machine can delay the sleeping thread.
-    pauses = {name: min(_longest_pause(call) for _ in range(3)) for name, call in calls.items()}
-    assert max(pauses.values()) < 0.5, pauses
+    small, out = array[:500].copy(), str(tmp_path / "out")
+    calls = {
+        "decode jpeg": lambda: Image.decode(jpeg),
+        "decode png": lambda: Image.decode(png),
+        "decode webp": lambda: Image.decode(webp),
+        "decode_image_jpeg": lambda: K.io.decode_image_jpeg(jpeg),
+        "decode_image_rvl": lambda: K.io.decode_image_rvl(rvl),
+        "encode jpeg": lambda: large_img.encode("jpeg"),
+        "encode png": lambda: img.encode("png", compress_level=1),
+        "encode webp": lambda: img.encode("webp"),
+        "encode_image_jpeg": lambda: K.io.encode_image_jpeg(array, 90),
+        "encode_image_rvl": lambda: K.io.encode_image_rvl(depth),
+        "ImageEncoder": lambda: K.io.ImageEncoder().encode(large),
+        "write_image_jpeg": lambda: K.io.write_image_jpeg(f"{out}.jpeg", array, "rgb", 90),
+        "write_image_jpegturbo": lambda: K.io.write_image_jpegturbo(f"{out}.jpeg", large, 90),
+        "write_image_png_u8": lambda: K.io.write_image_png_u8(f"{out}.png", small, "rgb"),
+        "write_image_rvl": lambda: K.io.write_image_rvl(f"{out}.rvl", depth),
+        "normalize": lambda: large_img.normalize((0.5, 0.5, 0.5), (0.2, 0.2, 0.2)),
+        "icp": lambda: K.k3d.icp_vanilla(pts, pts + 0.01, np.eye(3), np.zeros(3), criteria),
+    }
+    # Up to 3 tries, because a busy machine can delay the sleeping thread.
+    held = [n for n, call in calls.items() if all(_longest_pause(call) >= 0.5 for _ in range(3))]
+    assert not held

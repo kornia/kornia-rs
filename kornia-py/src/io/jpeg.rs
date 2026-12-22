@@ -48,11 +48,13 @@ pub fn write_image_jpeg(
     match mode {
         "rgb" => {
             let image = unsafe { numpy_as_image::<3>(py, &image)? };
-            J::write_image_jpeg_rgb8(file_path, &image, quality).map_err(to_pyerr)?;
+            py.detach(|| J::write_image_jpeg_rgb8(file_path, &image, quality))
+                .map_err(to_pyerr)?;
         }
         "mono" => {
             let image = unsafe { numpy_as_image::<1>(py, &image)? };
-            J::write_image_jpeg_gray8(file_path, &image, quality).map_err(to_pyerr)?;
+            py.detach(|| J::write_image_jpeg_gray8(file_path, &image, quality))
+                .map_err(to_pyerr)?;
         }
         _ => {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
@@ -160,6 +162,7 @@ fn decode_image_jpeg_with_mode(py: Python<'_>, src: &[u8], mode: &str) -> PyResu
 pub fn encode_image_jpeg(py: Python<'_>, image: PyImage, quality: u8) -> PyResult<Vec<u8>> {
     let image = unsafe { numpy_as_image::<3>(py, &image)? };
     let mut buffer = Vec::new();
-    J::encode_image_jpeg_rgb8(&image, quality, &mut buffer).map_err(to_pyerr)?;
+    py.detach(|| J::encode_image_jpeg_rgb8(&image, quality, &mut buffer))
+        .map_err(to_pyerr)?;
     Ok(buffer)
 }

@@ -48,15 +48,15 @@ pub fn write_image_png_u8(
     match mode {
         "rgb" => {
             let image = unsafe { numpy_as_image::<3>(py, &image)? };
-            P::write_image_png_rgb8(file_path, &image).map_err(to_pyerr)?;
+            py.detach(|| P::write_image_png_rgb8(file_path, &image)).map_err(to_pyerr)?;
         }
         "rgba" => {
             let image = unsafe { numpy_as_image::<4>(py, &image)? };
-            P::write_image_png_rgba8(file_path, &image).map_err(to_pyerr)?;
+            py.detach(|| P::write_image_png_rgba8(file_path, &image)).map_err(to_pyerr)?;
         }
         "mono" => {
             let image = unsafe { numpy_as_image::<1>(py, &image)? };
-            P::write_image_png_gray8(file_path, &image).map_err(to_pyerr)?;
+            py.detach(|| P::write_image_png_gray8(file_path, &image)).map_err(to_pyerr)?;
         }
         _ => {
             return Err(unsupported_mode_err(
@@ -80,19 +80,19 @@ pub fn write_image_png_u16(
             // SAFETY: the view borrows the numpy array, which the caller keeps alive and does not
             // mutate for the duration of this call.
             let image = unsafe { numpy_as_image_t::<u16, 3>(py, &image)? };
-            P::write_image_png_rgb16(file_path, &image).map_err(to_pyerr)?;
+            py.detach(|| P::write_image_png_rgb16(file_path, &image)).map_err(to_pyerr)?;
         }
         "rgba" => {
             // SAFETY: the view borrows the numpy array, which the caller keeps alive and does not
             // mutate for the duration of this call.
             let image = unsafe { numpy_as_image_t::<u16, 4>(py, &image)? };
-            P::write_image_png_rgba16(file_path, &image).map_err(to_pyerr)?;
+            py.detach(|| P::write_image_png_rgba16(file_path, &image)).map_err(to_pyerr)?;
         }
         "mono" => {
             // SAFETY: the view borrows the numpy array, which the caller keeps alive and does not
             // mutate for the duration of this call.
             let image = unsafe { numpy_as_image_t::<u16, 1>(py, &image)? };
-            P::write_image_png_gray16(file_path, &image).map_err(to_pyerr)?;
+            py.detach(|| P::write_image_png_gray16(file_path, &image)).map_err(to_pyerr)?;
         }
         _ => {
             return Err(unsupported_mode_err(

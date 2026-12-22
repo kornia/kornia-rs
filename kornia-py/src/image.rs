@@ -2000,13 +2000,12 @@ impl PyImageApi {
     ///
     /// When `Backing::Owned`, this returns `py.None()`. The numpy view is only
     /// used transiently inside `&self` methods called from Python (`#[pymethods]`);
-    /// the GIL and pyo3's calling convention guarantee `self` stays alive for the
+    /// pyo3's calling convention guarantees that `self` stays alive for the
     /// duration of the call, so the buffer is never actually freed while the view
     /// is live.
     ///
-    /// INVARIANT: No concurrent write to the backing buffer while a writable numpy
-    /// view is live. Enforced by GIL — all mutations go through `&mut self` methods
-    /// called from Python.
+    /// The view does not stop another thread from writing to the same pixels; see
+    /// the invariant of [`backing::Backing`].
     fn borrow_keepalive(&self, py: Python<'_>) -> Py<PyAny> {
         match &self.backing {
             backing::Backing::Borrowed {
@@ -2014,7 +2013,7 @@ impl PyImageApi {
                 ..
             } => obj.clone_ref(py),
             // INVARIANT: self outlives this view (called from #[pymethods] &self
-            // method; GIL holds). The None base means numpy has no keep-alive, but
+            // method). The None base means numpy has no keep-alive, but
             // self is guaranteed alive for the duration of the enclosing call.
             _ => py.None(),
         }
@@ -2326,6 +2325,14 @@ impl PyImageApi {
                 }
                 crate::io::jpeg::encode_image_jpeg(py, arr, quality)
             }
+            _ => py.detach(|| self.encode_lossless(format, compress_level)),
+        }
+    }
+
+    /// PNG, WebP and TIFF part of [`Self::encode_to_bytes`]; runs without the GIL.
+    fn encode_lossless(&self, format: &str, compress_level: Option<u8>) -> PyResult<Vec<u8>> {
+        let c = self.nchannels();
+        match format {
             "png" => {
                 let mut buffer = Vec::new();
                 match (self.dtype, c) {
@@ -3049,7 +3056,7 @@ impl PyImageApi {
             self.encode_to_bytes(py, &resolved_format, quality, compress_level, subsampling)?;
 
         if let Some(path) = path_str {
-            std::fs::write(&path, &bytes).map_err(|e| {
+            py.detach(|| std::fs::write(&path, &bytes)).map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
                     "save: failed to write {}: {}",
                     path, e
@@ -3442,18 +3449,20 @@ impl PyImageApi {
             scale[ch] = INV_255 * inv_std;
             offset[ch] = -mean_arr[ch] * inv_std;
         }
-        if c == 3 {
-            kornia_imgproc::normalize::normalize_rgb_u8(src, dst, npixels, &scale, &offset);
-        } else {
-            for (idx, (&s, d)) in src.iter().zip(dst.iter_mut()).enumerate() {
-                let ch = idx % c;
-                *d = if ch < 3 {
-                    s as f32 * scale[ch] + offset[ch]
-                } else {
-                    s as f32 * INV_255
-                };
+        py.detach(|| {
+            if c == 3 {
+                kornia_imgproc::normalize::normalize_rgb_u8(src, dst, npixels, &scale, &offset);
+            } else {
+                for (idx, (&s, d)) in src.iter().zip(dst.iter_mut()).enumerate() {
+                    let ch = idx % c;
+                    *d = if ch < 3 {
+                        s as f32 * scale[ch] + offset[ch]
+                    } else {
+                        s as f32 * INV_255
+                    };
+                }
             }
-        }
+        });
         Ok(out.unbind().into_any())
     }
 
