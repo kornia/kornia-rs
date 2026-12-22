@@ -1,0 +1,1 @@
+The five-point essential matrix solver (`essential_5pt`) now checks for FMA as well as AVX2 before it runs its fused x86_64 kernel. On a CPU or virtual machine with AVX2 but without FMA this was undefined behaviour, typically an illegal-instruction crash; it now uses the scalar loop there.
