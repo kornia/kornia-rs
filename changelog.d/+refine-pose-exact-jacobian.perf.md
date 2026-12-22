@@ -1,0 +1,1 @@
+`refine_pose_lm` now uses the exact Jacobian, also with polynomial distortion, and projects in `f64`. The finite differences it replaces were lost in `f32` rounding, so the solve needs fewer iterations, reaches a lower reprojection error and no longer runs out of damping when one point is much closer to the camera than the others.

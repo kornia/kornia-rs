@@ -305,8 +305,8 @@ pub struct PnPRansacResult {
 /// - **Default final refinement (`params.refit`):** the winner is polished once by
 ///   Levenberg–Marquardt with a Huber loss at the threshold over the
 ///   correspondences within 1.5 thresholds of it (at most 20 iterations):
-///   [`refine_pose_lm_analytic`] without distortion (closed-form Jacobian, no
-///   allocation), [`refine_pose_lm`] with it. The polished pose is rescored on
+///   [`refine_pose_lm_analytic`] without distortion (no allocation),
+///   [`refine_pose_lm`] with it. The polished pose is rescored on
 ///   all observations and returned whether or not it has more inliers,
 ///   unless it keeps fewer than `max(min support, 4)` (#1463: on the EPOS
 ///   T-LESS and YCB-V records this single polish is more accurate at equal
@@ -1231,10 +1231,10 @@ impl PnpProblem<'_> {
 }
 
 impl RobustRefine for PnpProblem<'_> {
-    /// Levenberg–Marquardt over `idx` from `seed`: the closed-form-Jacobian
-    /// solver without distortion, [`refine_pose_lm`] with it. The loss maps
-    /// to the [`crate::ransac::RobustKernelKind`] of the same name, of scale
-    /// `sqrt(width_sq)` thresholds; the closed-form solver implements Huber
+    /// Levenberg–Marquardt over `idx` from `seed`: [`refine_pose_lm_analytic`]
+    /// without distortion, [`refine_pose_lm`] with it. The loss maps to the
+    /// [`crate::ransac::RobustKernelKind`] of the same name, of scale
+    /// `sqrt(width_sq)` thresholds; [`refine_pose_lm_analytic`] implements Huber
     /// only, so a Cauchy loss without distortion returns `None`.
     fn refine(
         &self,
@@ -1402,7 +1402,7 @@ impl PnpProblem<'_> {
             },
             _ => &LMRefineParams::default(),
         };
-        // Use the analytic pinhole Jacobian when it supports the requested kernel.
+        // Use the solver that does not allocate when it supports the requested kernel.
         if self.distortion.is_none() && refine_pose_lm_analytic_supports(lm) {
             refine_pose_lm_analytic(
                 &scratch.w_all,

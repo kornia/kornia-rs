@@ -4,6 +4,7 @@ use super::CameraModel;
 use crate::pose::Pose3d;
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use kornia_image::ImageSize;
+use kornia_imgproc::calibration::distortion::PolynomialDistortion;
 
 /// Projection rejection reasons shared by all camera models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +15,36 @@ pub enum ProjectionReject {
     InvalidProjection,
     /// Projection lies outside image bounds.
     OutOfImage,
+}
+
+/// Derivatives of the distorted point on the `z = 1` plane with respect to the undistorted one,
+/// one row per coordinate, for the model of
+/// [`distort_point_polynomial`](kornia_imgproc::calibration::distortion::distort_point_polynomial).
+#[inline]
+pub(crate) fn polynomial_distortion_jacobian(
+    d: &PolynomialDistortion,
+    x: f64,
+    y: f64,
+) -> [[f64; 2]; 2] {
+    let r2 = x * x + y * y;
+    let den = 1.0 + r2 * (d.k4 + r2 * (d.k5 + r2 * d.k6));
+    let radial = (1.0 + r2 * (d.k1 + r2 * (d.k2 + r2 * d.k3))) / den;
+    // Twice the derivative of `radial` in r²: d(radial)/dx = x · slope.
+    let slope = 2.0
+        * ((d.k1 + r2 * (2.0 * d.k2 + r2 * 3.0 * d.k3))
+            - radial * (d.k4 + r2 * (2.0 * d.k5 + r2 * 3.0 * d.k6)))
+        / den;
+    let cross = x * y * slope + 2.0 * (d.p1 * x + d.p2 * y);
+    [
+        [
+            radial + x * x * slope + 2.0 * d.p1 * y + 6.0 * d.p2 * x,
+            cross,
+        ],
+        [
+            cross,
+            radial + y * y * slope + 6.0 * d.p1 * y + 2.0 * d.p2 * x,
+        ],
+    ]
 }
 
 /// Pinhole camera with Brown-Conrady radial-tangential distortion.
@@ -202,20 +233,14 @@ impl PinholeCamera {
 
     /// Rows of `∂ distort_normalized / ∂(x, y)`.
     fn distortion_jacobian(&self, x: f64, y: f64) -> [[f64; 2]; 2] {
-        let r2 = x * x + y * y;
-        let rad = 1.0 + self.k1 * r2 + self.k2 * r2 * r2;
-        let drad_dr2 = self.k1 + 2.0 * self.k2 * r2;
-        let cross = 2.0 * drad_dr2 * x * y + 2.0 * self.p1 * x + 2.0 * self.p2 * y;
-        [
-            [
-                rad + 2.0 * drad_dr2 * x * x + 2.0 * self.p1 * y + 6.0 * self.p2 * x,
-                cross,
-            ],
-            [
-                cross,
-                rad + 2.0 * drad_dr2 * y * y + 6.0 * self.p1 * y + 2.0 * self.p2 * x,
-            ],
-        ]
+        let model = PolynomialDistortion {
+            k1: self.k1,
+            k2: self.k2,
+            p1: self.p1,
+            p2: self.p2,
+            ..Default::default()
+        };
+        polynomial_distortion_jacobian(&model, x, y)
     }
 
     /// Projects a camera-frame 3D point through the ideal pinhole, ignoring

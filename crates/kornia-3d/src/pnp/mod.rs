@@ -9,7 +9,7 @@ pub mod ransac;
 /// LM-based pose refinement.
 pub mod refine;
 
-/// LM pose refinement with an analytic Jacobian.
+/// LM pose refinement without distortion that does not allocate.
 pub mod refine_analytic;
 
 /// AP3P solver implementation.
@@ -23,6 +23,8 @@ pub mod rig;
 
 mod ops;
 mod reprojection;
+#[cfg(test)]
+mod tests_refine;
 
 pub use ap3p::{AP3PParams, AP3P};
 pub use epnp::{EPnP, EPnPParams};
