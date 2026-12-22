@@ -135,6 +135,13 @@ impl FastDetector {
         const RP: [isize; 16] = [0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1];
         const CP: [isize; 16] = [3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1, 0, 1, 2, 3];
 
+        // An arc of n on the 16-ring covers at least ⌊n/4⌋ neighbouring cardinals.
+        // Bit `m` is set if the cardinals in the 4-bit set `m` can belong to one.
+        let min_card = self.arc_length / 4;
+        let arc_cardinals = (0..16u32)
+            .filter(|m| (0..4).any(|s| (0..min_card).all(|k| m >> ((s + k) % 4) & 1 == 1)))
+            .fold(0u32, |set, m| set | 1 << m);
+
         corner_response[3 * width..(height - 3) * width]
             .par_chunks_mut(width)
             .enumerate()
@@ -150,20 +157,17 @@ impl FastDetector {
                     let lower_threshold = curr_pixel - self.threshold;
                     let upper_threshold = curr_pixel + self.threshold;
 
-                    let mut speed_sum_b = 0;
-                    let mut speed_sum_d = 0;
+                    let mut bright = 0u32;
+                    let mut dark = 0u32;
 
-                    for &k in &[0, 4, 8, 12] {
+                    for (bit, k) in [0, 4, 8, 12].into_iter().enumerate() {
                         let ik =
                             ((y as isize + RP[k]) * width as isize + (x as isize + CP[k])) as usize;
                         let ring_pixel = src_slice[ik];
-                        if ring_pixel > upper_threshold {
-                            speed_sum_b += 1;
-                        } else if ring_pixel < lower_threshold {
-                            speed_sum_d += 1;
-                        }
+                        bright |= u32::from(ring_pixel > upper_threshold) << bit;
+                        dark |= u32::from(ring_pixel < lower_threshold) << bit;
                     }
-                    if speed_sum_d < 3 && speed_sum_b < 3 {
+                    if (arc_cardinals >> bright | arc_cardinals >> dark) & 1 == 0 {
                         row[ix] = 0.0;
                         continue;
                     }
@@ -1561,6 +1565,66 @@ mod tests {
                 s
             );
         }
+        Ok(())
+    }
+
+    /// FAST-n from its definition: the summed absolute ring differences where
+    /// `n` adjacent ring pixels are all brighter or all darker than the center
+    /// by more than `threshold`, else 0. Pixels are whole numbers, so exact.
+    fn response_by_definition(img: &Image<f32, 1>, i: usize, threshold: f32, n: usize) -> f32 {
+        const DY: [isize; 16] = [0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1];
+        const DX: [isize; 16] = [3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1, 0, 1, 2, 3];
+        let px = img.as_slice();
+        let diff: [f32; 16] = std::array::from_fn(|k| {
+            px[i.wrapping_add_signed(DY[k] * img.width() as isize + DX[k])] - px[i]
+        });
+        let is_corner = (0..16).any(|start| {
+            let mut arc = (0..n).map(|k| diff[(start + k) % 16]);
+            arc.clone().all(|d| d > threshold) || arc.all(|d| d < -threshold)
+        });
+        if is_corner {
+            diff.iter().map(|d| d.abs()).sum()
+        } else {
+            0.0
+        }
+    }
+
+    /// The f32 response matches the definition for every arc length.
+    #[test]
+    fn corner_response_f32_matches_definition() -> Result<(), ImageError> {
+        let (w, h) = (141, 67);
+        // Noisy 7x5 blocks: corners of every usual arc length.
+        let noise = |v: usize| ((v as u64).wrapping_mul(0x9E37_79B1) >> 13) as u8;
+        let data = (0..w * h)
+            .map(|i| f32::from(noise(i % w / 7 + i / w / 5 * 31) / 2 + noise(i) / 4))
+            .collect();
+        let img = Image::<f32, 1>::new([w, h].into(), data)?;
+
+        let mut counts = Vec::new();
+        for n in 1..=16 {
+            let mut want = vec![0f32; w * h];
+            for y in 3..h - 3 {
+                for x in 3..w - 3 {
+                    let i = y * w + x;
+                    want[i] = response_by_definition(&img, i, 20.0, n);
+                }
+            }
+            let mut detector = FastDetector::new(img.size(), 20.0, n, 1)?;
+            let got = detector.compute_corner_response(&img).as_slice();
+            let count = |r: &[f32]| r.iter().filter(|&&v| v > 0.0).count();
+            assert!(
+                got == want,
+                "n={n}: {} corners, want {}",
+                count(got),
+                count(&want)
+            );
+            counts.push(count(&want));
+        }
+        // Lengths 8 to 12 are told apart, and each has corners.
+        assert!(
+            counts[7..12].is_sorted_by(|a, b| a > b) && counts[11] > 0,
+            "{counts:?}"
+        );
         Ok(())
     }
 }
