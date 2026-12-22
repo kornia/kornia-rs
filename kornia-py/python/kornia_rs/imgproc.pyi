@@ -159,7 +159,7 @@ def add_weighted(
 def normalize_mean_std(
     image: np.ndarray, mean: Sequence[float], std: Sequence[float]
 ) -> np.ndarray:
-    """Per-channel ``(x - mean) / std`` on 0..255 values (3-channel u8 -> float32 HWC)."""
+    """Per-channel ``(x/255 - mean) / std`` (3-channel u8 -> float32 HWC)."""
     ...
 def compute_histogram(image: np.ndarray | Image, num_bins: int) -> list[int]: ...
 def connected_components(

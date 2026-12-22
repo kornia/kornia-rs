@@ -393,14 +393,16 @@ pub(crate) unsafe fn alloc_output_pyarray<const C: usize>(
     unsafe { alloc_output_pyarray_t::<u8, C, UNINIT>(py, size) }
 }
 
-/// Copy a numpy u8 array into an owned Image, so that a kernel can read it with the GIL released.
-pub(crate) fn numpy_to_owned_image<const C: usize>(
+/// Copy numpy u8 data into a kornia_image::allocator::host_alloc() f32 Image (for Category B ops needing f32).
+///
+/// Uses zero-copy read via numpy_as_image, then a single u8→f32 collect.
+pub(crate) fn numpy_to_f32_image<const C: usize>(
     py: Python<'_>,
     image: &Py<PyArray3<u8>>,
-) -> PyResult<Image<u8, C>> {
-    // SAFETY: `image` outlives the view, which is copied before this function returns.
+) -> PyResult<Image<f32, C>> {
     let src = unsafe { numpy_as_image::<C>(py, image)? };
-    Image::from_size_slice(src.size(), src.as_slice()).map_err(to_pyerr)
+    let f32_data: Vec<f32> = src.as_slice().iter().map(|&v| v as f32).collect();
+    Image::new(src.size(), f32_data).map_err(to_pyerr)
 }
 
 /// Get raw u8 data and dimensions from a PyArray3.
