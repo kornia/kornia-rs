@@ -801,6 +801,7 @@ dependencies = [
  "chrono",
  "half",
  "hashbrown 0.17.1",
+ "libc",
  "num-complex",
  "num-integer",
  "num-traits",
@@ -1089,6 +1090,9 @@ name = "arrow-schema"
 version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
+dependencies = [
+ "bitflags 2.13.0",
+]
 
 [[package]]
 name = "arrow-select"
@@ -8961,7 +8965,6 @@ dependencies = [
 name = "kornia-io"
 version = "0.2.0"
 dependencies = [
- "circular-buffer",
  "criterion 0.8.2",
  "gstreamer",
  "gstreamer-app",
@@ -8997,6 +9000,7 @@ dependencies = [
 name = "kornia-py"
 version = "0.2.0"
 dependencies = [
+ "arrow 60.2.0",
  "cudarc",
  "dlpack-rs",
  "half",

@@ -174,8 +174,7 @@ fn resolve_out<const C: usize>(
     }
 }
 
-/// Median blur — byte-for-byte with `cv2.medianBlur` and VPI's CUDA
-/// `MedianFilter`. `kernel_size` must be 3 or 5; borders replicate.
+/// Median blur. `kernel_size` must be 3 or 5; borders replicate.
 ///
 /// Residency-dispatched: a u8 device `Image` (1/3/4-channel) runs the CUDA
 /// sorting-network kernel (byte-identical to the CPU path); a numpy u8
@@ -224,10 +223,9 @@ pub fn median_blur(
     })
 }
 
-/// Bilateral filter — byte-for-byte with
-/// `cv2.bilateralFilter(src, d, sigma_color, sigma_space)` for u8
-/// single-channel images (VPI's bilateral uses a different formula and is
-/// NOT byte-comparable).
+/// Bilateral filter for u8 single-channel images with reflect-101 borders.
+/// The window radius is `d // 2`, or `round(1.5 * sigma_space)` when
+/// `d <= 0`, floored at 1; `sigma <= 1e-6` returns the input.
 ///
 /// Residency-dispatched: a u8 single-channel device `Image` runs the CUDA
 /// kernel (byte-identical to the CPU path); a numpy u8 array of shape

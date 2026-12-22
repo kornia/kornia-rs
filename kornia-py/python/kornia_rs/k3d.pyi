@@ -1,5 +1,6 @@
-"""Affine BA, two-view RANSAC, PnP RANSAC, and TSDF types, with a permissive
-fallback for other ``kornia_rs.k3d`` APIs.
+"""Camera models (``PinholeCamera``, ``FisheyeCamera``, ``Camera``), affine BA,
+two-view RANSAC, PnP RANSAC, and TSDF types, with a permissive fallback for
+other ``kornia_rs.k3d`` APIs.
 
 With ``refit=True`` (the default) every RANSAC entry point runs LO-RANSAC:
 each minimal model that beats all earlier minimal models is locally optimized
@@ -24,9 +25,96 @@ from typing import Any, Literal, Optional, Sequence, overload
 import numpy as np
 import numpy.typing as npt
 
+
 from .cuda import Stream
 
 def __getattr__(name: str) -> Any: ...
+
+
+class PinholeCamera:
+    def __init__(
+        self,
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        k1: float = ...,
+        k2: float = ...,
+        p1: float = ...,
+        p2: float = ...,
+    ) -> None: ...
+
+    def project(
+        self, points_cam: npt.NDArray[np.float64], *, parallel: bool = False
+    ) -> npt.NDArray[np.float64]: ...
+
+    def project_with_jacobian(
+        self, points_cam: npt.NDArray[np.float64]
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+
+    def unproject(self, pixels: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+    def undistort(self, pixels: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+
+class FisheyeCamera:
+    def __init__(
+        self,
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        k1: float = ...,
+        k2: float = ...,
+        k3: float = ...,
+        k4: float = ...,
+    ) -> None: ...
+
+    def project(
+        self, points_cam: npt.NDArray[np.float64], *, parallel: bool = False
+    ) -> npt.NDArray[np.float64]: ...
+
+    def project_with_jacobian(
+        self, points_cam: npt.NDArray[np.float64]
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+
+    def unproject(self, pixels: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
+
+
+class Camera:
+    @staticmethod
+    def pinhole(
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        k1: float = ...,
+        k2: float = ...,
+        p1: float = ...,
+        p2: float = ...,
+    ) -> "Camera": ...
+
+    @staticmethod
+    def fisheye(
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        k1: float = ...,
+        k2: float = ...,
+        k3: float = ...,
+        k4: float = ...,
+    ) -> "Camera": ...
+
+    def project(
+        self, points_cam: npt.NDArray[np.float64], *, parallel: bool = False
+    ) -> npt.NDArray[np.float64]: ...
+
+    def project_with_jacobian(
+        self, points_cam: npt.NDArray[np.float64]
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+
+    def unproject(self, pixels: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
 
 class AffineBaResult:
     @property

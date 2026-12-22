@@ -23,11 +23,7 @@ const MAX_LEVEL: i32 = 256;
 /// `THRESH_BINARY`. This API accepts an integer offset and a `u8` maximum.
 ///
 /// The mean is the exact window sum divided by the window area, rounded half
-/// up. For windows up to 15 × 15, OpenCV 4.11 gives the same mean for every
-/// sum. For larger windows, OpenCV scales the sum in `f32`. A mean that is very
-/// near a half-integer can then round the other way. For example, window 301
-/// with sum 22423747 has the exact mean 247.4999945: OpenCV uses 248, and this
-/// function uses 247.
+/// up.
 ///
 /// Exact sums take O(width × height) time and at most
 /// O(width × min(block_size, height)) active scratch space. Internal buffers
