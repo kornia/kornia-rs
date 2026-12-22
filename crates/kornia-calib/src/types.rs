@@ -277,6 +277,76 @@ impl ReconstructionConfig {
         self.max_iterations = 100;
         self
     }
+
+    /// Adjust the defaults for **dense, low-noise video around a subject**.
+    ///
+    /// ```
+    /// # use kornia_calib::ReconstructionConfig;
+    /// let cfg = ReconstructionConfig::default().orbital();
+    /// assert_eq!((cfg.min_parallax_deg, cfg.max_iterations), (0.05, 100));
+    /// ```
+    ///
+    /// Sets the same thresholds as [`Self::sequential`]; every other field keeps its value.
+    ///
+    /// # When to use it
+    ///
+    /// When neighbouring frames see the subject less than the default 0.2 degrees apart and you cannot
+    /// skip frames. The map is seeded from one of the view pairs that share the most tracks. Unless
+    /// most tracks span the whole capture, those are neighbouring frames, however long the arc is. The
+    /// default [`Self::min_parallax_deg`] can then reject every point of the seed, and the solve fails
+    /// with `NoFreeVariables` or stops after a few views.
+    ///
+    /// # What can go wrong
+    ///
+    /// * Such frames barely constrain depth. With noisy points the map can be complete and still have
+    ///   a wrong camera path, even with a low reprojection error. Skip frames if you can.
+    /// * The threshold also applies to the scale tag. A tag seen with too little parallax for the
+    ///   defaults can now set a wrong scale, and [`Reconstruction::scale`] still says
+    ///   [`ScaleSource::Tag`]. What counts is the angle between the two registered views farthest
+    ///   apart that see the tag.
+    pub fn orbital(self) -> Self {
+        self.sequential()
+    }
+
+    /// Adjust the defaults for a **rig**: fixed cameras with wide baselines on a shared subject.
+    ///
+    /// ```
+    /// # use kornia_calib::ReconstructionConfig;
+    /// let cfg = ReconstructionConfig::default().rig();
+    /// assert_eq!((cfg.min_parallax_deg, cfg.max_iterations), (0.5, 40));
+    /// ```
+    ///
+    /// Raises [`Self::min_parallax_deg`] from 0.2 to 0.5, because wide baselines can afford to drop
+    /// the points whose depth they barely constrain. [`Self::max_iterations`] is the default 40, set
+    /// here so that `rig()` also overrides a preset applied before it. Every other field keeps its
+    /// value. That includes [`Self::sparse_reduced_system`], a speed setting you may turn off for a
+    /// rig.
+    ///
+    /// # When not to use it
+    ///
+    /// * Neighbouring cameras see the subject less than 0.5 degrees apart, as in narrow stereo or with
+    ///   a far subject. The seed can lose all its points, and the solve fails with `NoFreeVariables`.
+    /// * A camera shares only distant points with the others. Without those points it stays
+    ///   unregistered.
+    ///
+    /// # What it costs
+    ///
+    /// * Distant background seen only by two neighbouring cameras is dropped from the map.
+    /// * A scale tag seen at 0.2 to 0.5 degrees by the two registered cameras farthest apart that see
+    ///   it sets the scale under the defaults, but leaves the map [`ScaleSource::UpToScale`] here.
+    ///   Check [`Reconstruction::scale`], or lower the threshold after calling `rig()`.
+    pub fn rig(mut self) -> Self {
+        self.min_parallax_deg = 0.5;
+        self.max_iterations = 40;
+        self
+    }
+}
+
+impl Default for ReconstructionConfig {
+    /// [`Self::new`] with no tag size: the map is up to scale unless [`Self::tag_size_m`] is set.
+    fn default() -> Self {
+        Self::new(0.0)
+    }
 }
 
 /// Per-camera pose covariance + observability, conditional on fixed intrinsics + fixed target
@@ -512,5 +582,108 @@ impl RigCalibration {
             .iter()
             .map(|p| p.as_ref().map(|pc| g.compose(&ref_inv.compose(pc))))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Assert that `got` and `want` agree on every field the presets leave alone.
+    ///
+    /// The pattern has no `..`, so a new field does not compile until it is listed here, and the
+    /// unused-variable lint fires until it is compared.
+    fn assert_same_outside_presets(got: ReconstructionConfig, want: ReconstructionConfig) {
+        let ReconstructionConfig {
+            min_parallax_deg: _,
+            max_iterations: _,
+            tag_size_m,
+            robust_scale_sq,
+            max_reprojection_error,
+            depth_prior_rel_sigma,
+            depth_per_keyframe_scale,
+            up_prior_sigma,
+            motion_prior_sigma,
+            min_registration_inliers,
+            refine_intrinsics,
+            sparse_reduced_system,
+            complete_tracks,
+            progress,
+        } = got;
+        assert_eq!(tag_size_m, want.tag_size_m);
+        assert_eq!(robust_scale_sq, want.robust_scale_sq);
+        assert_eq!(max_reprojection_error, want.max_reprojection_error);
+        assert_eq!(depth_prior_rel_sigma, want.depth_prior_rel_sigma);
+        assert_eq!(depth_per_keyframe_scale, want.depth_per_keyframe_scale);
+        assert_eq!(up_prior_sigma, want.up_prior_sigma);
+        assert_eq!(motion_prior_sigma, want.motion_prior_sigma);
+        assert_eq!(min_registration_inliers, want.min_registration_inliers);
+        assert_eq!(refine_intrinsics, want.refine_intrinsics);
+        assert_eq!(sparse_reduced_system, want.sparse_reduced_system);
+        assert_eq!(complete_tracks, want.complete_tracks);
+        assert_eq!(progress.is_some(), want.progress.is_some());
+    }
+
+    /// A config whose every field differs from the default.
+    fn customised() -> ReconstructionConfig {
+        ReconstructionConfig {
+            tag_size_m: 0.16,
+            max_iterations: 7,
+            robust_scale_sq: 0.5,
+            min_parallax_deg: 3.0,
+            max_reprojection_error: 0.02,
+            depth_prior_rel_sigma: 0.15,
+            depth_per_keyframe_scale: false,
+            up_prior_sigma: 0.25,
+            motion_prior_sigma: 0.1,
+            min_registration_inliers: 12,
+            refine_intrinsics: true,
+            sparse_reduced_system: false,
+            complete_tracks: false,
+            progress: Some(std::sync::Arc::new(|_, _| {})),
+        }
+    }
+
+    type Preset = fn(ReconstructionConfig) -> ReconstructionConfig;
+
+    /// Each preset with the `(min_parallax_deg, max_iterations)` it documents.
+    const PRESETS: [(Preset, (f64, usize)); 3] = [
+        (ReconstructionConfig::sequential, (0.05, 100)),
+        (ReconstructionConfig::orbital, (0.05, 100)),
+        (ReconstructionConfig::rig, (0.5, 40)),
+    ];
+
+    #[test]
+    fn a_preset_changes_only_its_two_thresholds() {
+        for (preset, _) in PRESETS {
+            assert_same_outside_presets(
+                preset(ReconstructionConfig::default()),
+                ReconstructionConfig::default(),
+            );
+            // What the caller set before the preset survives it.
+            assert_same_outside_presets(preset(customised()), customised());
+        }
+    }
+
+    #[test]
+    fn a_preset_sets_both_thresholds_whatever_ran_before_it() {
+        for (preset, want) in PRESETS {
+            let mut starts = vec![ReconstructionConfig::default(), customised()];
+            starts.extend(PRESETS.map(|(earlier, _)| earlier(ReconstructionConfig::default())));
+            for start in starts {
+                let got = preset(start);
+                assert_eq!((got.min_parallax_deg, got.max_iterations), want);
+            }
+        }
+    }
+
+    #[test]
+    fn default_is_new_without_a_tag_size() {
+        let got = ReconstructionConfig::default();
+        let want = ReconstructionConfig::new(0.0);
+        assert_eq!(got.tag_size_m, 0.0);
+        assert_eq!(got.min_parallax_deg, want.min_parallax_deg);
+        assert_eq!(got.max_iterations, want.max_iterations);
+        assert_same_outside_presets(got, want);
     }
 }
