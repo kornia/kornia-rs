@@ -48,6 +48,40 @@ fn bench_svd3_f64(c: &mut Criterion) {
             let _ = std::hint::black_box(a2.svd());
         })
     });
+
+    // Dense input: the diagonal matrix above needs no Jacobi rotation. The cost
+    // depends on how many sweeps each input takes, so use a fixed seeded batch
+    // of random matrices (entries in [-1, 1]) instead of one matrix.
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+    };
+    let dense: Vec<Mat3F64> = (0..1024)
+        .map(|_| Mat3F64::from_cols_array(&core::array::from_fn(|_| next())))
+        .collect();
+    let dense_faer: Vec<faer::Mat<f64>> = dense
+        .iter()
+        .map(|m| faer::Mat::from_fn(3, 3, |i, j| m.col(j)[i]))
+        .collect();
+
+    group.bench_function(BenchmarkId::new("svd3_dense", "1024"), |b| {
+        b.iter(|| {
+            for m in &dense {
+                std::hint::black_box(svd::svd3_f64(std::hint::black_box(m)));
+            }
+        })
+    });
+
+    group.bench_function(BenchmarkId::new("svd3_faer_dense", "1024"), |b| {
+        b.iter(|| {
+            for m in &dense_faer {
+                let _ = std::hint::black_box(std::hint::black_box(m).svd());
+            }
+        })
+    });
 }
 
 fn bench_nearest_rotation(c: &mut Criterion) {
