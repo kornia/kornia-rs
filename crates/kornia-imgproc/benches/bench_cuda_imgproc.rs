@@ -372,6 +372,8 @@ fn cpu_gaussian_blur_ms(w: u32, h: u32) -> f64 {
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
 }
 
+/// Milliseconds per CPU `gaussian_blur_u8` call, 3x3 at sigma 0.85 on RGB:
+/// the binomial path, the one the GPU row beside it launches.
 fn cpu_gaussian_blur_u8_ms(w: u32, h: u32) -> f64 {
     let n = w as usize * h as usize * NC;
     let src = Image::<u8, 3>::new(
@@ -391,11 +393,11 @@ fn cpu_gaussian_blur_u8_ms(w: u32, h: u32) -> f64 {
     )
     .expect("dst");
     for _ in 0..5 {
-        gaussian_blur_u8(&src, &mut dst, (3, 3), (1.0, 1.0)).expect("warmup");
+        gaussian_blur_u8(&src, &mut dst, (3, 3), (0.85, 0.85)).expect("warmup");
     }
     let t = Instant::now();
     for _ in 0..ITERS {
-        gaussian_blur_u8(&src, &mut dst, (3, 3), (1.0, 1.0)).expect("gaussian_blur_u8");
+        gaussian_blur_u8(&src, &mut dst, (3, 3), (0.85, 0.85)).expect("gaussian_blur_u8");
         std::hint::black_box(dst.as_slice());
     }
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64

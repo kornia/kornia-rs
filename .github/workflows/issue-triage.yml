@@ -43,7 +43,7 @@ jobs:
         with:
           script: |
             const welcomeMessage = '## ⚠️ Before Submitting a PR\n\n' +
-              'If you want to work on this, ask here to be assigned, with a one-line plan, and wait until a core maintainer assigns the issue to you; a PR for an issue that is not assigned to its author is closed automatically. Then link this issue from your PR. ' +
+              'If you want to work on this, ask here to be assigned, with a short plan ([rubric](https://github.com/kornia/.github/blob/main/CONTRIBUTING.md#ask-to-be-assigned)), and wait until a core maintainer or their agent assigns the issue to you; a PR for an issue that is not assigned to its author is closed automatically. Then link this issue from your PR. ' +
               'An issue labelled `risk:high` is not open for requests: a core maintainer assigns it by hand. ' +
               'PRs need a pasted `kornia-code-review` self-review, run in a fresh session, before a maintainer reviews them. ' +
               'See our [Contributing Guide](https://github.com/${{ github.repository }}/blob/main/CONTRIBUTING.md) for details.';
