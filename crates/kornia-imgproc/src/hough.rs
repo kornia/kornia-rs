@@ -398,10 +398,13 @@ fn vote(accum: &mut [u32], grid: &Grid, trig: &[[f32; 2]], points: &[[f32; 2]]) 
     // `round_small`'s range.
     let small = grid.num_rho <= ROUND_SMALL_MAX as usize;
     let rows_per_task = (MIN_TASK_VOTES / points.len().max(1)).max(1);
-    accum
-        .par_chunks_mut(grid.cols())
-        .skip(1)
-        .take(grid.num_theta)
+    // The angle rows, without the border rows. Sliced rather than `skip`ped:
+    // rayon's `skip` spawns a scope job, a heap allocation, on every call.
+    let cols = grid.cols();
+    let Some(rows) = accum.get_mut(cols..(grid.num_theta + 1) * cols) else {
+        return;
+    };
+    rows.par_chunks_mut(cols)
         .zip(trig.par_iter())
         .with_min_len(rows_per_task)
         .for_each(|(row, &[cos_n, sin_n])| {

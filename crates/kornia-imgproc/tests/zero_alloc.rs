@@ -9,6 +9,7 @@ use kornia_imgproc::features::{
     OrbCvScratch, OrbDetector, OrbFeatures, OrbScratch,
 };
 use kornia_imgproc::filter::scharr_spatial_gradient_separable_f32;
+use kornia_imgproc::hough::HoughLinesExecutor;
 use kornia_imgproc::interpolation::{remap_u8_table, RemapQuantisation, RemapTable};
 use kornia_imgproc::optical_flow_pyr_lk::{
     build_lk_pyramid, extract_template, track_template, LkFrame, LkPyramidU8, LkTemplate,
@@ -231,5 +232,36 @@ fn frontend_kernels_do_not_allocate_in_steady_state() -> Result<(), Box<dyn std:
     });
     assert!(tracked > refined.len(), "{tracked} tracks");
     assert_eq!(n, 0, "extract_template + track_template");
+
+    // Hough lines: sparse noise plus one full row, voted on the rayon pool.
+    let edges = lcg(size.width * size.height)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            if v < 8 || i / size.width == 100 {
+                255
+            } else {
+                0
+            }
+        })
+        .collect();
+    let edges = Image::<u8, 1>::new(size, edges)?;
+    let mut hough = HoughLinesExecutor::new();
+    let mut lines = Vec::new();
+    let n = steady_allocs(|| {
+        hough
+            .hough_lines(
+                &edges,
+                1.0,
+                std::f32::consts::PI / 180.0,
+                300,
+                0.0,
+                std::f64::consts::PI,
+                &mut lines,
+            )
+            .unwrap()
+    });
+    assert!(!lines.is_empty(), "{} lines", lines.len());
+    assert_eq!(n, 0, "HoughLinesExecutor::hough_lines");
     Ok(())
 }
