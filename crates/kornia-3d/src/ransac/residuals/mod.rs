@@ -116,8 +116,8 @@ pub(crate) fn use_avx2_fma(has_avx2: bool, has_fma: bool) -> bool {
     has_avx2 && has_fma
 }
 
-/// Whether this CPU runs the x86_64 AVX2+FMA kernels (these and the PnP
-/// reprojection scorer's).
+/// Whether this CPU runs the x86_64 AVX2+FMA kernels (these, the PnP
+/// reprojection scorer's and the five-point solver's).
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub(crate) fn x86_simd() -> bool {

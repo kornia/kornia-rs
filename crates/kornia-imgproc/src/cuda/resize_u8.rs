@@ -36,7 +36,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DeviceRepr};
 use kornia_tensor::CudaKernel;
 
 use super::resize::CudaResizeError;
@@ -340,7 +340,9 @@ extern "C" __global__ void resize_u8_bilinear_c{channels}(
 /// kernels (k > 32) keep a runtime tap loop (KTAPS == 0 variant).
 /// Byte-exact either way: same i32 accumulation order, same
 /// round-half-up, same i16 clamp.
-fn sep_h_src(channels: usize, ktaps: usize) -> String {
+///
+/// `xsrc_type` is the C type of the source-column table.
+fn sep_h_src(channels: usize, ktaps: usize, xsrc_type: &str) -> String {
     let (loop_head, bound) = if ktaps > 0 {
         ("#pragma unroll".to_string(), format!("{ktaps}u"))
     } else {
@@ -352,7 +354,7 @@ fn sep_h_src(channels: usize, ktaps: usize) -> String {
 extern "C" __global__ void resize_u8_sep_h_c{channels}_k{ktaps}(
     const unsigned char* __restrict__  src,
     short* __restrict__                hbuf,
-    const unsigned short* __restrict__ xsrc,
+    const {xsrc_type}* __restrict__ xsrc,
     const short* __restrict__          xw,
     unsigned int kx,
     unsigned int src_w,
@@ -444,7 +446,10 @@ static NEAREST_KERNELS: OnceLock<PerCKernelCache> = OnceLock::new();
 /// Per-channel-count specialized bilinear kernels (C is baked into the
 /// source so the pixel loop fully unrolls).
 static BILINEAR_KERNELS: OnceLock<PerCKernelCache> = OnceLock::new();
-type SepKernelCache = Mutex<HashMap<(u32, u32, bool), Arc<CudaKernel>>>;
+/// C type of the column table of a horizontal kernel; `None` is a vertical one.
+type XsrcType = Option<&'static str>;
+/// Keyed by `(channels, baked taps, column table)`.
+type SepKernelCache = Mutex<HashMap<(u32, u32, XsrcType), Arc<CudaKernel>>>;
 static SEP_KERNELS: OnceLock<SepKernelCache> = OnceLock::new();
 /// Tap counts up to this are baked into specialized kernels; wider
 /// (strongly antialiased) elements use the runtime-loop variant.
@@ -707,6 +712,18 @@ pub fn launch_resize_u8_bilinear_cuda(
         .map_err(|e| CudaResizeError::Cuda(e.to_string()))
 }
 
+/// Element type of the separable source-column table.
+pub(crate) trait XsrcIndex: DeviceRepr {
+    /// The matching C type in the kernel source.
+    const CTYPE: &'static str;
+}
+impl XsrcIndex for u16 {
+    const CTYPE: &'static str = "unsigned short";
+}
+impl XsrcIndex for u32 {
+    const CTYPE: &'static str = "unsigned int";
+}
+
 /// Q14 separable bicubic / lanczos u8 resize (two passes, i16 intermediate).
 ///
 /// Device tables are uploads of `precompute_contribs` + `build_xsrc_lut` +
@@ -714,6 +731,17 @@ pub fn launch_resize_u8_bilinear_cuda(
 /// per geometry by the `resize::cuda` adapter. The i16 scratch
 /// (`src_h × dst_w × channels`) is stream-ordered allocated per call; with
 /// the mempool release threshold raised, steady-state cost is a pool lookup.
+///
+/// # Errors
+///
+/// - [`CudaResizeError::Cuda`] if `src_width` is above 65,536, because `xsrc`
+///   holds the source columns as `u16`; also if `src` is too short, for a zero
+///   dimension or tap count, a channel count other than 1, 3 or 4, a table
+///   length that does not match, or a kernel that fails to compile or launch.
+/// - [`CudaResizeError::SliceTooSmall`] if `dst` is too short.
+///
+/// Every `xsrc` entry must be below `src_width`. This is not checked, as the
+/// table is on the device; a larger entry reads outside `src`.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_resize_u8_separable_cuda(
     ctx: &Arc<CudaContext>,
@@ -733,12 +761,52 @@ pub fn launch_resize_u8_separable_cuda(
     ky: u32,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaResizeError> {
+    if src_width > 1 << 16 {
+        return Err(CudaResizeError::Cuda(format!(
+            "a u16 column table cannot address a source {src_width} pixels wide"
+        )));
+    }
+    launch_separable(
+        ctx, stream, src, dst, src_width, src_height, dst_width, dst_height, channels, xsrc, xw,
+        kx, yofs, yw, ky, block_dim,
+    )
+}
+
+/// [`launch_resize_u8_separable_cuda`] for either column table type.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_separable<I: XsrcIndex>(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    channels: u32,
+    xsrc: &CudaSlice<I>,
+    xw: &CudaSlice<i16>,
+    kx: u32,
+    yofs: &CudaSlice<i32>,
+    yw: &CudaSlice<i16>,
+    ky: u32,
+    block_dim: Option<(u32, u32)>,
+) -> Result<(), CudaResizeError> {
     super::check_geometry(src_width, src_height, dst_width, dst_height, block_dim)
         .map_err(CudaResizeError::Cuda)?;
     if !(channels == 1 || channels == 3 || channels == 4) {
         return Err(CudaResizeError::Cuda(
             "separable resize supports 1/3/4-channel u8 images".into(),
         ));
+    }
+    let src_need = (src_height as usize)
+        .checked_mul(src_width as usize)
+        .and_then(|n| n.checked_mul(channels as usize));
+    if src_need.is_none_or(|need| src.len() < need) {
+        return Err(CudaResizeError::Cuda(format!(
+            "src has {} bytes, too few for {src_width}x{src_height}x{channels}",
+            src.len()
+        )));
     }
     check_dst_len(dst.len(), dst_width, dst_height, channels)?;
     if kx == 0
@@ -755,10 +823,10 @@ pub fn launch_resize_u8_separable_cuda(
 
     // Per-(C, taps) specialized kernels; wide antialiased elements fall back
     // to the runtime-loop variant (ktaps = 0). Scoped-guard cache lookups.
-    let sep_kernel = |horizontal: bool, k: u32| -> Result<Arc<CudaKernel>, CudaResizeError> {
+    let sep_kernel = |xsrc_type: XsrcType, k: u32| -> Result<Arc<CudaKernel>, CudaResizeError> {
         let baked = if k <= SEP_MAX_BAKED_TAPS { k } else { 0 };
         let cache = SEP_KERNELS.get_or_init(Default::default);
-        let key = (channels, baked, horizontal);
+        let key = (channels, baked, xsrc_type);
         let cached = cache
             .lock()
             .expect("separable kernel cache poisoned")
@@ -767,9 +835,9 @@ pub fn launch_resize_u8_separable_cuda(
         if let Some(hit) = cached {
             return Ok(hit);
         }
-        let (src_code, name) = if horizontal {
+        let (src_code, name) = if let Some(xsrc_type) = xsrc_type {
             (
-                sep_h_src(channels as usize, baked as usize),
+                sep_h_src(channels as usize, baked as usize, xsrc_type),
                 format!("resize_u8_sep_h_c{channels}_k{baked}"),
             )
         } else {
@@ -787,8 +855,8 @@ pub fn launch_resize_u8_separable_cuda(
             .or_insert(built)
             .clone())
     };
-    let kernel_h = sep_kernel(true, kx)?;
-    let kernel_v = sep_kernel(false, ky)?;
+    let kernel_h = sep_kernel(Some(I::CTYPE), kx)?;
+    let kernel_v = sep_kernel(None, ky)?;
 
     // Intermediate: src_h rows of dst_w pixels, i16. Pass 1 writes every
     // element before pass 2 reads; no zero-fill needed.
