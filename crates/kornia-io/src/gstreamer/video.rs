@@ -455,8 +455,8 @@ fn skip_device_memory_decoders(decodebin: &gstreamer::Element) {
 ///
 /// `decodebin` links the decoder before `videoconvert`, so a decoder that offers both kinds of
 /// memory chooses without knowing what `videoconvert` needs. `nvjpegdec` then chooses NVMM, so
-/// NVMM is refused even next to system memory. Other mixed decoders are kept: `nvh264dec` and
-/// similar ones choose system memory when nothing asks for device memory.
+/// NVMM is refused even next to system memory. Other mixed decoders are kept, but were not
+/// tested here.
 fn is_convertible(caps: &gstreamer::CapsRef) -> bool {
     let mut system_memory = caps.is_any();
     for (_, features) in caps.iter_with_features() {
