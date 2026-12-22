@@ -342,7 +342,7 @@ Comment on the issue and wait for a maintainer before you:
 
 - **Edition and MSRV:**
   - Rust edition 2024
-  - Minimum supported Rust version (MSRV): 1.89 (as declared in the workspace `Cargo.toml`)
+  - Minimum supported Rust version (MSRV): 1.95 (as declared in the workspace `Cargo.toml`)
 
 - **Error handling:**
   - Prefer `Result<T, E>` with descriptive error types (e.g., via `thiserror`)
