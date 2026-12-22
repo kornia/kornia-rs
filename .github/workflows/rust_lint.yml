@@ -179,7 +179,8 @@ jobs:
     # Builds the crates and bindings with exactly the root `rust-version`, so a
     # change that needs a newer compiler fails until that number is raised too.
     # The examples are left out: they are not published, and some need a newer
-    # compiler.
+    # compiler. Selection is by package name, so do not name an example
+    # `kornia-*` (`kornia_*` is fine: the glob does not match it).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -209,7 +210,7 @@ jobs:
           rustc=$(rustup which --toolchain "$msrv" rustc)
           eval "$(pixi shell-hook)"
           export RUSTC="$rustc"
-          "$cargo" check --locked --all-targets --features ci,kornia-algebra/approx -p 'kornia*'
+          "$cargo" check --locked --all-targets --features ci,kornia-algebra/approx -p kornia -p 'kornia-*'
 
   cross-platform-check-macos:
     name: Check - macOS
