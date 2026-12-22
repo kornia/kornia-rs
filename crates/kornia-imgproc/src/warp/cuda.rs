@@ -18,6 +18,7 @@ use crate::cuda::warp_perspective::{
     launch_warp_perspective_lanczos_cuda, launch_warp_perspective_nearest_cuda,
 };
 use crate::cuda::warp_perspective_u8::launch_warp_perspective_u8_bilinear_cuda;
+use crate::cuda::warp_u8_nearest::{launch_warp_u8_nearest_cuda, InverseMap};
 use crate::interpolation::InterpolationMode;
 
 /// Run the CUDA warp-affine for a device-resident f32 pair.
@@ -97,18 +98,20 @@ pub(super) fn warp_perspective_f32_cuda<const C: usize>(
     .map_err(|e| ImageError::Cuda(e.to_string()))
 }
 
-/// Run the CUDA u8 warp-affine (bilinear) for a device-resident pair,
-/// byte-exact with [`warp_affine_u8`](super::warp_affine_u8).
+/// Run the CUDA u8 warp-affine (nearest or bilinear) for a device-resident
+/// pair, byte-exact with [`warp_affine_u8`](super::warp_affine_u8).
 ///
 /// The forward matrix is inverted here with the same
 /// [`invert_affine_transform`](super::invert_affine_transform) the CPU path
-/// calls — shared code, not mirrored code — and the kernel reproduces the
-/// CPU's per-row span + Q16/Q10 fixed-point arithmetic exactly (see
-/// `cuda::warp_affine_u8`).
+/// calls — shared code, not mirrored code — and the kernels reproduce the
+/// CPU's arithmetic exactly: per-row span + Q16/Q10 fixed point for bilinear
+/// (`cuda::warp_affine_u8`), the per-pixel f32 rule for nearest
+/// (`cuda::warp_u8_nearest`).
 pub(super) fn warp_affine_u8_cuda<const C: usize>(
     src: &Image<u8, C>,
     dst: &mut Image<u8, C>,
     m: &[f32; 6],
+    interpolation: InterpolationMode,
     stream: &Arc<CudaStream>,
 ) -> Result<(), ImageError> {
     let (src_w, src_h) = dims_u32(src)?;
@@ -117,20 +120,33 @@ pub(super) fn warp_affine_u8_cuda<const C: usize>(
     let (s, d) = device_slices!(src, dst);
     let m_inv = super::invert_affine_transform(m);
 
-    launch_warp_affine_u8_bilinear_cuda(
-        ctx, stream, s, d, &m_inv, src_w, src_h, dst_w, dst_h, C as u32, None,
-    )
-    .map_err(|e| ImageError::Cuda(e.to_string()))
+    let channels = C as u32;
+
+    match interpolation {
+        InterpolationMode::Bilinear => launch_warp_affine_u8_bilinear_cuda(
+            ctx, stream, s, d, &m_inv, src_w, src_h, dst_w, dst_h, channels, None,
+        )
+        .map_err(|e| ImageError::Cuda(e.to_string())),
+        InterpolationMode::Nearest => {
+            let (map, src_size, dst_size) =
+                (InverseMap::Affine(&m_inv), (src_w, src_h), (dst_w, dst_h));
+            launch_warp_u8_nearest_cuda(stream, s, d, map, src_size, dst_size, channels)
+        }
+        mode => Err(ImageError::UnsupportedInterpolation(mode)),
+    }
 }
 
-/// Run the CUDA u8 warp-perspective (bilinear) for a device-resident pair,
-/// byte-exact with [`warp_perspective_u8`](super::warp_perspective_u8) —
-/// every CPU backend evaluates the coordinate directly per column, and the
-/// kernel mirrors the same expression tree (see `cuda::warp_perspective_u8`).
+/// Run the CUDA u8 warp-perspective (nearest or bilinear) for a
+/// device-resident pair, byte-exact with
+/// [`warp_perspective_u8`](super::warp_perspective_u8) — every CPU backend
+/// evaluates the coordinate directly per column, and each kernel mirrors the
+/// expression tree of its own arm (see `cuda::warp_perspective_u8` and
+/// `cuda::warp_u8_nearest`).
 pub(super) fn warp_perspective_u8_cuda<const C: usize>(
     src: &Image<u8, C>,
     dst: &mut Image<u8, C>,
     m: &[f32; 9],
+    interpolation: InterpolationMode,
     stream: &Arc<CudaStream>,
 ) -> Result<(), ImageError> {
     let (src_w, src_h) = dims_u32(src)?;
@@ -139,10 +155,23 @@ pub(super) fn warp_perspective_u8_cuda<const C: usize>(
     let (s, d) = device_slices!(src, dst);
     let m_inv = super::perspective::inverse_perspective_matrix(m)?;
 
-    launch_warp_perspective_u8_bilinear_cuda(
-        ctx, stream, s, d, &m_inv, src_w, src_h, dst_w, dst_h, C as u32, None,
-    )
-    .map_err(|e| ImageError::Cuda(e.to_string()))
+    let channels = C as u32;
+
+    match interpolation {
+        InterpolationMode::Bilinear => launch_warp_perspective_u8_bilinear_cuda(
+            ctx, stream, s, d, &m_inv, src_w, src_h, dst_w, dst_h, channels, None,
+        )
+        .map_err(|e| ImageError::Cuda(e.to_string())),
+        InterpolationMode::Nearest => {
+            let (map, src_size, dst_size) = (
+                InverseMap::Perspective(&m_inv),
+                (src_w, src_h),
+                (dst_w, dst_h),
+            );
+            launch_warp_u8_nearest_cuda(stream, s, d, map, src_size, dst_size, channels)
+        }
+        mode => Err(ImageError::UnsupportedInterpolation(mode)),
+    }
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

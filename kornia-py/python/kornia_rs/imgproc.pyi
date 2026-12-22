@@ -100,11 +100,12 @@ def warp_affine(
 ) -> np.ndarray | Image:
     """``m`` is the 2x3 affine matrix (row-major, length 6).
 
-    For u8 input on the CPU, ``interpolation`` is ``"nearest"`` or
-    ``"bilinear"``; other modes raise ``ValueError``.
+    For u8 input, ``interpolation`` is ``"nearest"`` or ``"bilinear"``; other
+    modes raise ``ValueError``.
 
-    A device ``Image`` (f32, 3-channel) runs on the GPU and returns a device
-    ``Image``; ``out=`` is unsupported there."""
+    A device ``Image`` (f32 3-channel, or u8 1/3/4-channel) runs on the GPU,
+    bit-identical to the matching CPU path, and returns a device ``Image``;
+    ``out=`` must then be a device ``Image`` too."""
     ...
 def warp_perspective(
     image: np.ndarray | Image,
@@ -115,11 +116,12 @@ def warp_perspective(
 ) -> np.ndarray | Image:
     """``m`` is the 3x3 perspective matrix (row-major, length 9).
 
-    For u8 input on the CPU, ``interpolation`` is ``"nearest"`` or
-    ``"bilinear"``; other modes raise ``ValueError``.
+    For u8 input, ``interpolation`` is ``"nearest"`` or ``"bilinear"``; other
+    modes raise ``ValueError``.
 
-    A device ``Image`` (f32, 3-channel) runs on the GPU and returns a device
-    ``Image``; ``out=`` is unsupported there."""
+    A device ``Image`` (f32 3-channel, or u8 1/3/4-channel) runs on the GPU,
+    bit-identical to the matching CPU path, and returns a device ``Image``;
+    ``out=`` must then be a device ``Image`` too."""
     ...
 def crop(image: np.ndarray, x: int, y: int, width: int, height: int) -> np.ndarray: ...
 def horizontal_flip(image: np.ndarray) -> np.ndarray: ...
