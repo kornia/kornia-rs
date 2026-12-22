@@ -1,6 +1,6 @@
 //! Pose-only Levenberg-Marquardt that does not allocate.
 //!
-//! Same objective, closed-form Jacobian, damping and tolerances as
+//! Same objective, closed-form Jacobian, damping, gradient test and step-size test as
 //! [`refine_pose_lm`](crate::pnp::refine_pose_lm) on kornia-algebra's LM (Huber or L2
 //! reprojection cost), but each residual is accumulated straight into a 6x6 normal matrix in
 //! `f64`. The generic solver allocates per factor in every iteration and solves in `f32`; a
@@ -8,8 +8,11 @@
 //!
 //! Departures from [`refine_pose_lm`](crate::pnp::refine_pose_lm): no distortion model (pixels must
 //! be undistorted), no work-frame recentring, only the Identity and Huber
-//! kernels, no allocation on a successful solve, and an optional `monotone`
-//! rule for the last step.
+//! kernels, no allocation on a successful solve, and the cost test. Here any cost
+//! change within `cost_tolerance`, also an increase, ends the solve as converged,
+//! and `monotone` only selects whether an uphill last step is kept. The generic
+//! solver always undoes an uphill step, and stops there only if the linearized
+//! problem predicts no decrease worth having.
 
 // Fixed-size matrix loops read as the math they implement.
 #![allow(clippy::needless_range_loop)]
