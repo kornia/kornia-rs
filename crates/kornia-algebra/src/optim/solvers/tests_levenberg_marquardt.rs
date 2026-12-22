@@ -180,7 +180,7 @@ fn test_cost_converge_never_fires_on_uphill_step() {
 
     assert!(jtr.norm() >= optimizer.gradient_tolerance);
     assert!(delta.norm() >= LevenbergMarquardt::STEP_SIZE_TOLERANCE);
-    assert!(relative_increase > LevenbergMarquardt::COST_NOISE_TOLERANCE);
+    assert!(relative_increase > LevenbergMarquardt::COST_INCREASE_NOISE_TOLERANCE);
     assert!(relative_increase < optimizer.cost_tolerance);
 
     let mut first_step = None;
@@ -291,8 +291,8 @@ fn test_meaningful_predicted_reduction_prevents_stagnation() {
     let initial_cost = problem.compute_total_cost().unwrap();
 
     // For r(x) = x^2 - 1, F(y) == F(x) at y = sqrt(2 - x^2). Stepping 1 f32 ULP
-    // past y yields a small uphill increase inside COST_NOISE_TOLERANCE while
-    // keeping lambda < J^T J and predicted_reduction >> noise_limit.
+    // past y yields a small uphill increase inside COST_INCREASE_NOISE_TOLERANCE
+    // while keeping lambda < J^T J and predicted_reduction >> cost_tolerance.
     let x64 = f64::from(x_init);
     let y_trial = ((2.0 - x64 * x64).sqrt() as f32).next_up();
     let delta_target = f64::from(y_trial - x_init);
@@ -314,7 +314,7 @@ fn test_meaningful_predicted_reduction_prevents_stagnation() {
     assert!(trial_cost > initial_cost);
     assert!(trial_cost - initial_cost <= noise_limit);
     assert!(2.0 * damping_term <= neg_grad_dot);
-    assert!(neg_grad_dot + damping_term > noise_limit);
+    assert!(neg_grad_dot + damping_term > optimizer.cost_tolerance * initial_cost);
 
     let mut rejected_lambda = None;
     let result = optimizer
@@ -439,7 +439,9 @@ fn test_stagnation_rejects_meaningful_actual_increase_under_loose_tolerance() {
     assert!(2.0 * damping_term <= neg_grad_dot);
     assert!(neg_grad_dot + damping_term <= noise_limit);
     assert!(new_cost - current_cost < optimizer.cost_tolerance * current_cost);
-    assert!(new_cost - current_cost > noise_limit);
+    assert!(
+        new_cost - current_cost > LevenbergMarquardt::COST_INCREASE_NOISE_TOLERANCE * current_cost
+    );
 
     assert!(!optimizer.is_numerical_stagnation(current_cost, new_cost, &jtr, &delta, lambda));
     // Positive control: identical model terms with zero cost increase qualify as stagnation.

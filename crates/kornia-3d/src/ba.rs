@@ -1395,4 +1395,74 @@ mod tests {
              l2_err={l2_err:.3} robust_err={robust_err:.3}"
         );
     }
+
+    /// Pose-only BA from a start near the solution, 1 px noise, default
+    /// parameters: the cost noise at the optimum must not be mistaken for
+    /// uphill steps, which would run every solve to `max_iterations`.
+    #[test]
+    fn test_pose_only_bundle_adjust_converges_on_noisy_observations() {
+        // SplitMix64 uniform in [0, 1).
+        fn uniform(state: &mut u64) -> f64 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn gaussian(state: &mut u64) -> f64 {
+            (-2.0 * (1.0 - uniform(state)).ln()).sqrt()
+                * (std::f64::consts::TAU * uniform(state)).cos()
+        }
+
+        const SEEDS: u64 = 50;
+        let cam = test_camera();
+        for n in [50usize, 1000, 5000] {
+            let mut unconverged = Vec::new();
+            for seed in 0..SEEDS {
+                let mut rng = seed * 7919 + n as u64;
+                let mut points = Vec::with_capacity(n);
+                let mut observations = Vec::with_capacity(n);
+                for point_idx in 0..n {
+                    let z = 3.0 + 7.0 * uniform(&mut rng);
+                    let x = (uniform(&mut rng) - 0.5) * 0.8 * z;
+                    let y = (uniform(&mut rng) - 0.5) * 0.6 * z;
+                    points.push(Vec3F64::new(x, y, z));
+                    observations.push(BaObservation {
+                        pose_idx: 0,
+                        point_idx,
+                        pixel: [
+                            (cam.fx * x / z + cam.cx + gaussian(&mut rng)) as f32,
+                            (cam.fy * y / z + cam.cy + gaussian(&mut rng)) as f32,
+                        ],
+                        fixed_pose: false,
+                        fixed_point: true,
+                        ..BaObservation::default()
+                    });
+                }
+                let (s, c) = (0.02 * gaussian(&mut rng)).sin_cos();
+                let init = Pose3d::new(
+                    Mat3F64::from_cols(
+                        Vec3F64::new(c, s, 0.0),
+                        Vec3F64::new(-s, c, 0.0),
+                        Vec3F64::new(0.0, 0.0, 1.0),
+                    ),
+                    Vec3F64::new(
+                        0.05 * gaussian(&mut rng),
+                        0.05 * gaussian(&mut rng),
+                        0.05 * gaussian(&mut rng),
+                    ),
+                );
+                let result =
+                    bundle_adjust(&[init], &points, &observations, &cam, &BaParams::default())
+                        .unwrap();
+                if !result.converged {
+                    unconverged.push(seed);
+                }
+            }
+            assert!(
+                unconverged.is_empty(),
+                "{n} points: seeds {unconverged:?} did not converge"
+            );
+        }
+    }
 }

@@ -79,8 +79,9 @@ pub struct LevenbergMarquardt {
     /// Convergence threshold for cost change.
     ///
     /// Accepted-step convergence checks whether the relative cost decrease
-    /// falls below this value. When positive, rejected steps separately apply
-    /// an independent `f32` noise bound for numerical stagnation detection. A
+    /// falls below this value. When positive, a rejected step also converges if
+    /// the quadratic model predicts a relative decrease no larger than this
+    /// value and the cost rose by no more than `f32` evaluation noise. A
     /// nonpositive value disables both cost-change checks without disabling the
     /// gradient or step-size termination conditions.
     pub cost_tolerance: f32,
@@ -113,8 +114,17 @@ pub struct OptimizerState {
 impl LevenbergMarquardt {
     /// Minimum step norm threshold. Steps smaller than this are considered zero.
     const STEP_SIZE_TOLERANCE: f32 = 1e-6;
-    /// Relative cost-change threshold treated as `f32` evaluation noise near an optimum.
+    /// Smallest relative predicted reduction that counts as progress, whatever
+    /// `cost_tolerance` asks for.
     const COST_NOISE_TOLERANCE: f32 = 8.0 * f32::EPSILON;
+    /// Largest relative cost increase treated as `f32` evaluation noise, about
+    /// `sqrt(f32::EPSILON)`.
+    ///
+    /// The noise comes from rounding inside each residual as well as from the
+    /// sum, so it grows relative to the cost as the residuals shrink. On
+    /// coordinates of a few hundred px, 1 px residuals reach 145 `EPSILON` and
+    /// 0.1 px residuals 1505 (20 points).
+    const COST_INCREASE_NOISE_TOLERANCE: f32 = 2896.0 * f32::EPSILON;
 
     pub fn optimize(&self, problem: &mut Problem) -> Result<OptimizerResult, OptimizerError> {
         self.optimize_with_callback(problem, |_problem, _state| true)
@@ -343,11 +353,10 @@ impl LevenbergMarquardt {
             return false;
         }
 
-        let noise_limit = Self::COST_NOISE_TOLERANCE * current_cost;
-        let cost_increase = new_cost - current_cost;
-        if cost_increase > noise_limit {
+        if new_cost - current_cost > Self::COST_INCREASE_NOISE_TOLERANCE * current_cost {
             return false;
         }
+        let reduction_limit = self.cost_tolerance.max(Self::COST_NOISE_TOLERANCE) * current_cost;
 
         // Local weighted quadratic model predicted reduction for F(x) = sum(rho(||r||^2)):
         //   pred = -2 * δ^T (J_w^T r_w) - δ^T (J_w^T J_w) δ = -δ^T (J_w^T r_w) + λ‖δ‖²
@@ -364,7 +373,7 @@ impl LevenbergMarquardt {
             && neg_grad_dot >= 0.0
             && damping_term >= 0.0
             && 2.0 * damping_term <= neg_grad_dot
-            && predicted_reduction <= noise_limit
+            && predicted_reduction <= reduction_limit
     }
 
     /// Solve the damped system (J^T J + λI) δ = -J^T r.
