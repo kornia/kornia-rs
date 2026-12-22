@@ -144,9 +144,28 @@ fn image_to_py_api<const C: usize>(img: Image<u8, C>) -> PyResult<PyImageApi> {
 /// Not fork-safe: do not construct or start a `VideoReader` before `os.fork()`
 /// (e.g. a PyTorch `DataLoader` with `num_workers > 0`); construct and start the
 /// reader inside each worker process instead.
+///
+/// On NVIDIA Jetson, GStreamer may pick the `nvv4l2decoder` element, whose output this reader
+/// cannot convert: `grab()` then raises, or returns `None` without any frame. To decode in
+/// software, set `GST_PLUGIN_FEATURE_RANK=nvv4l2decoder:NONE` in the environment before the
+/// first `VideoReader` is created.
 #[pyclass(name = "VideoReader", frozen, module = "kornia_rs.io")]
 pub struct PyVideoReader {
     state: Mutex<VideoReaderState>,
+}
+
+impl Drop for PyVideoReader {
+    /// Stops the pipeline without the GIL, because that can block for seconds.
+    fn drop(&mut self) {
+        let Ok(state) = self.state.get_mut() else {
+            return;
+        };
+        if !std::mem::replace(&mut state.closed, true) {
+            // Without an attached interpreter (shutdown), the reader's own drop stops it.
+            // A destructor cannot raise, so an error from this close is ignored.
+            let _ = Python::try_attach(|py| py.detach(|| state.reader.close()));
+        }
+    }
 }
 
 impl PyVideoReader {
@@ -246,10 +265,14 @@ impl PyVideoReader {
         })
     }
 
-    /// Reset playback back to the start of the video (`t = 0`).
+    /// Seek to the start of the video (`t = 0`) and set the playback speed back to `1.0`.
+    ///
+    /// Requires the pipeline to be started and prerolled (e.g. after grabbing
+    /// the first frame). The reader stays paused or playing.
     ///
     /// Raises:
     ///     RuntimeError: If the reader has not been started or has been closed.
+    ///     Exception: If the pipeline rejects the seek, e.g. right after `start()`.
     fn reset(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| {
             let guard = self.lock_state()?;

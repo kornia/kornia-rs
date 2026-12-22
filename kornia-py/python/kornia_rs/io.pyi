@@ -23,7 +23,11 @@ class StreamerState:
     Playing: StreamerState
 
 class VideoReader:
-    """GStreamer-backed video file reader (available when built with ``--features gstreamer``)."""
+    """GStreamer-backed video file reader (available when built with ``--features gstreamer``).
+
+    On NVIDIA Jetson, set ``GST_PLUGIN_FEATURE_RANK=nvv4l2decoder:NONE`` in the environment if a
+    video gives no frames or a stream error.
+    """
 
     def __init__(
         self,
@@ -33,7 +37,9 @@ class VideoReader:
     def start(self) -> None: ...
     def pause(self) -> None: ...
     def close(self) -> None: ...
-    def reset(self) -> None: ...
+    def reset(self) -> None:
+        """Seek to the start and set the speed to 1.0 (requires pipeline to be started and prerolled)."""
+        ...
     def seek_time(self, sec: float, *, accurate: bool = True) -> None:
         """Seek to ``sec`` seconds (requires pipeline to be started and prerolled)."""
         ...

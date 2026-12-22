@@ -59,7 +59,7 @@ def test_corrupt_file_raises_on_grab(tmp_path: Path) -> None:
     bad.write_bytes(b"not a valid media container")
     with K.io.VideoReader(bad) as reader:
         with pytest.raises(Exception) as exc_info:
-            reader.grab(timeout_sec=2.0)
+            reader.grab(timeout_sec=30.0)  # The first grab loads the plugins, slow on a cold cache.
         assert not isinstance(exc_info.value, TimeoutError)
         assert "stream error" in str(exc_info.value).lower()
 
