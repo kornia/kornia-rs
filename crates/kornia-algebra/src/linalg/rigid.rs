@@ -1321,6 +1321,32 @@ mod tests {
     }
 
     #[test]
+    fn test_umeyama_f64_small_cloud_recovers_rotation() -> Result<(), UmeyamaError> {
+        // A 10 cm object: the cross-covariance is ~1e-3, where the SVD used to
+        // stop its Jacobi sweeps early and return a rotation 25 degrees off.
+        let src = [
+            Vec3F64::new(0.0, 0.0, 0.0),
+            Vec3F64::new(0.1, 0.0, 0.0),
+            Vec3F64::new(0.0, 0.07, 0.0),
+            Vec3F64::new(0.0, 0.0, 0.04),
+            Vec3F64::new(0.1, 0.07, 0.0),
+            Vec3F64::new(0.03, 0.02, 0.04),
+        ];
+        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let r_true = Mat3F64::from_cols(
+            Vec3F64::new(c, s, 0.0),
+            Vec3F64::new(-s, c, 0.0),
+            Vec3F64::new(0.0, 0.0, 1.0),
+        );
+        let t_true = Vec3F64::new(0.5, -0.3, 2.0);
+        let dst: Vec<Vec3F64> = src.iter().map(|p| r_true * *p + t_true).collect();
+
+        let got = umeyama_f64(&src, &dst, None, false)?;
+        assert_matches_true(&got, &r_true, &t_true, 1.0, 1e-9);
+        Ok(())
+    }
+
+    #[test]
     fn test_umeyama_f64_zero_weight_point_ignored() -> Result<(), UmeyamaError> {
         let src = [
             Vec3F64::new(0.0, 0.0, 0.0),
@@ -2236,9 +2262,8 @@ mod tests {
     #[test]
     fn test_umeyama_f64_robust_tiny_scale_falls_back_to_unit_scale() -> Result<(), UmeyamaError> {
         // At 1e-8 coordinates `var_src` is below the core's 1e-15 guard, so the
-        // scale falls back to 1.0 (documented in `umeyama_f64`); the covariance
-        // is also below the SVD's absolute tolerance, so the rotation is
-        // underdetermined. The robust wrapper must still return a finite fit.
+        // scale falls back to 1.0 (documented in `umeyama_f64`). The robust
+        // wrapper must still return a finite fit.
         let src = random_points(0x9301, 12, 1e-8);
         let r_true = rot_z90();
         let s_true = 1.7;
