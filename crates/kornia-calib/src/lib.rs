@@ -14,8 +14,9 @@
 //! - [`reconstruct`] — incremental structure-from-motion over multi-view feature tracks, returning
 //!   the MAP (poses, points, the track each point came from, surviving observations) as a
 //!   [`Reconstruction`]. A tag is optional and acts only as a scale bar; without one the result is
-//!   honestly [`ScaleSource::UpToScale`]. Use [`ReconstructionConfig::orbital`] for a full orbit
-//!   around a subject or [`ReconstructionConfig::rig`] for a fixed rig with overlapping views.
+//!   honestly [`ScaleSource::UpToScale`]. [`ReconstructionConfig`] has presets for a walkthrough
+//!   video ([`ReconstructionConfig::sequential`]), an orbit around a subject
+//!   ([`ReconstructionConfig::orbital`]) and a fixed rig ([`ReconstructionConfig::rig`]).
 //! - [`calibrate_multishot`] — multi-shot self-calibration: **refines each camera's focal**
 //!   ([`estimate_focal`], Zhang median across shots) and averages the extrinsics over N board poses
 //!   for a real empirical covariance. Single-view focal is unobservable (the pose absorbs it); N

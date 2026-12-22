@@ -3417,6 +3417,100 @@ mod tests {
         }
     }
 
+    /// Every frame of a slow orbit: neighbours are 0.15 degrees apart, below the default
+    /// `min_parallax_deg`, so the default places no more than the first pair. This is the scene the
+    /// `orbital` threshold is for; at a few degrees per view both configurations give one result.
+    #[test]
+    fn orbital_preset_registers_densely_sampled_orbit_frames() {
+        const VIEWS: usize = 8;
+        let step = 0.15f64.to_radians();
+        let cams = vec![pinhole(500.0); VIEWS];
+        let gt: Vec<Pose3d> = (0..VIEWS)
+            .map(|i| orbit_pose(2.0, step * i as f64))
+            .collect();
+        let tracks: Vec<FeatureTrack> = (0..96)
+            .map(|i| {
+                let p = Vec3F64::new(
+                    -0.28 + 0.08 * (i % 8) as f64,
+                    -0.24 + 0.04 * (i / 8) as f64,
+                    0.04 * ((i * 7) % 11) as f64 - 0.20,
+                );
+                FeatureTrack {
+                    obs: (0..VIEWS)
+                        .map(|c| (c, project(p, &gt[c], &cams[c])))
+                        .collect(),
+                }
+            })
+            .collect();
+        let registered = |config: ReconstructionConfig| {
+            reconstruct(&cams, &[], &tracks, &config, None).map_or(0, |r| r.stats.registered)
+        };
+
+        assert_eq!(registered(ReconstructionConfig::default().orbital()), VIEWS);
+        let by_default = registered(ReconstructionConfig::default());
+        assert!(
+            by_default <= 2,
+            "the default placed {by_default} views, so this scene no longer needs the preset"
+        );
+    }
+
+    /// `rig` drops background that only two neighbouring cameras see, and nothing else.
+    #[test]
+    fn rig_preset_drops_only_the_low_parallax_background() {
+        const VIEWS: usize = 4;
+        const BASELINE: f64 = 0.12;
+        let cams = vec![pinhole(500.0); VIEWS];
+        let gt: Vec<Pose3d> = (0..VIEWS)
+            .map(|i| {
+                let r = rot(0.02 * i as f64, 0.0);
+                let centre = Vec3F64::new(BASELINE * i as f64, 0.02 * (i % 2) as f64, 0.0);
+                Pose3d::new(r, -(r * centre))
+            })
+            .collect();
+        let track = |p: Vec3F64, views: std::ops::Range<usize>| FeatureTrack {
+            obs: views.map(|c| (c, project(p, &gt[c], &cams[c]))).collect(),
+        };
+        // A subject 1.5 to 3 m away, seen by every camera (parallax above 6 degrees).
+        let mut tracks: Vec<FeatureTrack> = (0..80)
+            .map(|i| {
+                let p = Vec3F64::new(
+                    -0.3 + 0.1 * (i % 10) as f64,
+                    -0.35 + 0.1 * (i / 10) as f64,
+                    1.5 + 0.15 * ((i * 7) % 11) as f64,
+                );
+                track(p, 0..VIEWS)
+            })
+            .collect();
+        let subject = tracks.len();
+        // Background 18 to 24 m away, seen by one neighbouring pair (0.28 to 0.38 degrees).
+        for i in 0..30 {
+            let p = Vec3F64::new(
+                -3.0 + 0.6 * (i % 10) as f64,
+                -2.0 + 2.0 * (i / 10) as f64,
+                18.0 + (i % 7) as f64,
+            );
+            let c = i % (VIEWS - 1);
+            tracks.push(track(p, c..c + 2));
+        }
+
+        let solve = |config: ReconstructionConfig| {
+            let recon = reconstruct(&cams, &[], &tracks, &config, None).expect("solves");
+            assert_eq!(recon.stats.registered, VIEWS);
+            let background = recon
+                .points
+                .iter()
+                .filter(|p| p.track_id >= subject)
+                .count();
+            (recon.points.len() - background, background)
+        };
+
+        assert_eq!(
+            solve(ReconstructionConfig::default()),
+            (subject, tracks.len() - subject)
+        );
+        assert_eq!(solve(ReconstructionConfig::default().rig()), (subject, 0));
+    }
+
     /// Ground-truth metric depth for every observation, shaped exactly like `tracks`.
     fn gt_depths(
         gt: &[Pose3d],

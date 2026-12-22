@@ -274,97 +274,61 @@ impl ReconstructionConfig {
         self
     }
 
-    /// Tune feature-based reconstruction for a full orbit around a subject.
+    /// Adjust the defaults for an **orbit**: one camera circling a subject.
     ///
-    /// Nearby views can share many features despite having little parallax. Lower
-    /// the minimum to 0.05 degrees to keep more points for the initial map and
-    /// allow up to 100 bundle-adjustment iterations for the full orbit.
+    /// Applies the [`Self::sequential`] thresholds, because an orbit filmed as video has the same
+    /// problem as a walkthrough: neighbouring frames can be too close together for the default
+    /// [`Self::min_parallax_deg`]. At 0.15 degrees between frames the default rejects every point
+    /// of the first pair and the reconstruction stops there; at 0.05 all frames register. Once
+    /// views are a few degrees apart every point clears either threshold, and the result is that
+    /// of the defaults.
+    ///
+    /// Views still have to overlap. No threshold helps when neighbours share too few tracks to
+    /// meet [`Self::min_registration_inliers`].
     ///
     /// ```
     /// # use kornia_calib::ReconstructionConfig;
     /// let config = ReconstructionConfig::default().orbital();
     /// assert_eq!(config.min_parallax_deg, 0.05);
+    /// assert_eq!(config.max_iterations, 100);
     /// ```
     pub fn orbital(self) -> Self {
         self.sequential()
     }
 
-    /// Tune feature-based reconstruction for a fixed rig with overlapping views
-    /// and wide baselines.
+    /// Adjust the defaults for a **fixed rig**: a few cameras with wide baselines and overlapping
+    /// views of one subject.
     ///
-    /// Require at least 0.5 degrees of parallax so weakly triangulated points are
-    /// rejected. The iteration cap and all other settings stay as configured.
+    /// Raises [`Self::min_parallax_deg`] to 0.5. The subject clears that easily, so what it drops
+    /// is distant background seen by two neighbouring cameras, whose depth is mostly noise: at 0.5
+    /// degrees, a 1 px error at focal 500 already moves a point by about a quarter of its depth.
+    /// Do not use it for a rig whose cameras sit close together relative to the subject distance,
+    /// where the subject itself falls below the threshold.
+    ///
+    /// [`Self::max_iterations`] is set to 40, the default, which is sized for a rig. This replaces
+    /// the cap of a preset applied earlier. [`Self::sparse_reduced_system`] stays as configured: it
+    /// affects the cost of the solve, not its result.
+    ///
+    /// To calibrate a rig from AprilTags rather than feature tracks, use
+    /// [`crate::calibrate_apriltag`].
     ///
     /// ```
     /// # use kornia_calib::ReconstructionConfig;
     /// let config = ReconstructionConfig::default().rig();
     /// assert_eq!(config.min_parallax_deg, 0.5);
+    /// assert_eq!(config.max_iterations, 40);
     /// ```
     pub fn rig(mut self) -> Self {
         self.min_parallax_deg = 0.5;
+        self.max_iterations = 40;
         self
     }
 }
 
 impl Default for ReconstructionConfig {
-    /// General-purpose reconstruction settings without a known AprilTag size.
+    /// [`Self::new`] without a tag size, for a reconstruction that is up to scale.
     fn default() -> Self {
         Self::new(0.0)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ReconstructionConfig;
-
-    #[test]
-    fn capture_presets_only_override_their_intended_settings() {
-        let default = ReconstructionConfig::default();
-        assert_eq!(default.max_iterations, 40);
-
-        for (config, parallax, iterations) in [
-            (ReconstructionConfig::default().orbital(), 0.05, 100),
-            (
-                ReconstructionConfig::default().rig(),
-                0.5,
-                default.max_iterations,
-            ),
-        ] {
-            // Keep this exhaustive so a new configuration field must be checked here.
-            let ReconstructionConfig {
-                tag_size_m,
-                max_iterations,
-                robust_scale_sq,
-                min_parallax_deg,
-                max_reprojection_error,
-                depth_prior_rel_sigma,
-                depth_per_keyframe_scale,
-                up_prior_sigma,
-                motion_prior_sigma,
-                min_registration_inliers,
-                refine_intrinsics,
-                sparse_reduced_system,
-                complete_tracks,
-                progress,
-            } = config;
-            assert_eq!(min_parallax_deg, parallax);
-            assert_eq!(max_iterations, iterations);
-            assert_eq!(tag_size_m, default.tag_size_m);
-            assert_eq!(robust_scale_sq, default.robust_scale_sq);
-            assert_eq!(max_reprojection_error, default.max_reprojection_error);
-            assert_eq!(depth_prior_rel_sigma, default.depth_prior_rel_sigma);
-            assert_eq!(depth_per_keyframe_scale, default.depth_per_keyframe_scale);
-            assert_eq!(up_prior_sigma, default.up_prior_sigma);
-            assert_eq!(motion_prior_sigma, default.motion_prior_sigma);
-            assert_eq!(min_registration_inliers, default.min_registration_inliers);
-            assert_eq!(refine_intrinsics, default.refine_intrinsics);
-            assert_eq!(sparse_reduced_system, default.sparse_reduced_system);
-            assert_eq!(complete_tracks, default.complete_tracks);
-            assert_eq!(progress.is_none(), default.progress.is_none());
-        }
-
-        assert_eq!(ReconstructionConfig::new(0.16).orbital().tag_size_m, 0.16);
-        assert_eq!(ReconstructionConfig::new(0.16).rig().tag_size_m, 0.16);
     }
 }
 
@@ -601,5 +565,62 @@ impl RigCalibration {
             .iter()
             .map(|p| p.as_ref().map(|pc| g.compose(&ref_inv.compose(pc))))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReconstructionConfig;
+
+    #[test]
+    fn capture_presets_only_override_their_intended_settings() {
+        let default = ReconstructionConfig::default();
+        assert_eq!(default.max_iterations, 40);
+
+        for (config, parallax, iterations) in [
+            (ReconstructionConfig::default().orbital(), 0.05, 100),
+            (
+                ReconstructionConfig::default().rig(),
+                0.5,
+                default.max_iterations,
+            ),
+            // The last preset wins: `rig` replaces the cap `orbital` raised.
+            (ReconstructionConfig::default().orbital().rig(), 0.5, 40),
+        ] {
+            // Keep this exhaustive so a new configuration field must be checked here.
+            let ReconstructionConfig {
+                tag_size_m,
+                max_iterations,
+                robust_scale_sq,
+                min_parallax_deg,
+                max_reprojection_error,
+                depth_prior_rel_sigma,
+                depth_per_keyframe_scale,
+                up_prior_sigma,
+                motion_prior_sigma,
+                min_registration_inliers,
+                refine_intrinsics,
+                sparse_reduced_system,
+                complete_tracks,
+                progress,
+            } = config;
+            assert_eq!(min_parallax_deg, parallax);
+            assert_eq!(max_iterations, iterations);
+            assert_eq!(tag_size_m, default.tag_size_m);
+            assert_eq!(robust_scale_sq, default.robust_scale_sq);
+            assert_eq!(max_reprojection_error, default.max_reprojection_error);
+            assert_eq!(depth_prior_rel_sigma, default.depth_prior_rel_sigma);
+            assert_eq!(depth_per_keyframe_scale, default.depth_per_keyframe_scale);
+            assert_eq!(up_prior_sigma, default.up_prior_sigma);
+            assert_eq!(motion_prior_sigma, default.motion_prior_sigma);
+            assert_eq!(min_registration_inliers, default.min_registration_inliers);
+            assert_eq!(refine_intrinsics, default.refine_intrinsics);
+            assert_eq!(sparse_reduced_system, default.sparse_reduced_system);
+            assert_eq!(complete_tracks, default.complete_tracks);
+            assert_eq!(progress.is_none(), default.progress.is_none());
+        }
+
+        assert_eq!(ReconstructionConfig::new(0.16).orbital().tag_size_m, 0.16);
+        assert_eq!(ReconstructionConfig::new(0.16).rig().tag_size_m, 0.16);
     }
 }
