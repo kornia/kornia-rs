@@ -597,9 +597,11 @@ fn refine_in_place(
 ///
 /// * `cameras` - intrinsics per view, indexed the same way as `FeatureTrack::obs`. Distortion is
 ///   applied when normalising observations.
-/// * `tags_for_scale` - optional tag observations for setting metric scale. The first tag can
-///   anchor the scale if its corners can be triangulated and its configured side length is finite
-///   and positive. Otherwise the result is reported as up to scale.
+/// * `tags_for_scale` - optional metric anchor; only the first tag is used. It sets the scale when
+///   two registered views see it, its corners triangulate, and
+///   [`ReconstructionConfig::tag_size_m`] is finite and positive. Otherwise the result is
+///   [`ScaleSource::UpToScale`]. The tag never changes the world frame, which is that of the
+///   bootstrap view.
 /// * `tracks` - multi-view feature tracks. A track needs at least two views to triangulate, and
 ///   the reconstruction needs enough shared tracks between views to register them.
 /// * `config` - solver settings; see [`ReconstructionConfig`].
@@ -2089,7 +2091,7 @@ fn triangulate_new(
 }
 
 /// Metric scale factor `tag_size / reconstructed_side` from the reference tag's triangulated corners.
-/// Returns `None` when the tag cannot anchor scale or its size is not finite and positive.
+/// `None` when the tag cannot be triangulated or `tag_size_m` is not a finite, positive length.
 #[allow(clippy::too_many_arguments)]
 fn tag_scale(
     tags: &[TagObservation],
@@ -3143,7 +3145,7 @@ mod tests {
                 project(corners[3], &poses_gt[1], &cams[1]),
             ],
         ));
-        for tag_size_m in [0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for tag_size_m in [0.0, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let unanchored = reconstruct(
                 &cams,
                 std::slice::from_ref(&two_view),

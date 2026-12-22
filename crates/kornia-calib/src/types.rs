@@ -93,7 +93,8 @@ impl CalibConfig {
 /// live in **normalized** image coordinates because bundle adjustment runs on
 /// an identity pinhole (per-camera intrinsics are folded into the observations).
 pub struct ReconstructionConfig {
-    /// AprilTag side length in metres. Only a finite, positive size can set metric scale.
+    /// AprilTag side length in metres; sets the metric scale. A size that is zero, negative or not
+    /// finite counts as unset, and the result is [`ScaleSource::UpToScale`].
     pub tag_size_m: f64,
     /// Maximum bundle-adjustment LM iterations.
     pub max_iterations: usize,
