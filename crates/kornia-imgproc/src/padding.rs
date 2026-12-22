@@ -1,5 +1,5 @@
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError, ImageSize};
-use rayon::prelude::*;
 
 /// A border type for the spatial padding.
 #[derive(Debug, Clone, Copy)]

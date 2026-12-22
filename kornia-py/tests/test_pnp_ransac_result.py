@@ -2,7 +2,7 @@
 
 The bindings route directly to `kornia_3d::pnp::solve_pnp_ransac` and
 `solve_pnp_ransac_normalized`: same engine, 4-point EPnP / 3-point AP3P minimal
-solvers, adaptive without-replacement cap, optional SPRT/LO, and post-sampling
+solvers, adaptive without-replacement cap, optional LO, and post-sampling
 EPnP refit + incumbent LM polish (disabled when `refit=False`). Both refit and
 polish are rescored on all points, so the mask always belongs to the returned
 pose.
@@ -120,7 +120,9 @@ def test_four_point_epnp_pose_is_polished():
 
 
 @pytest.mark.parametrize(
-    "method", [PnPSolverMethod.EPnP, PnPSolverMethod.AP3P], ids=["epnp", "ap3p"]
+    "method",
+    [PnPSolverMethod.EPnP, PnPSolverMethod.AP3P, PnPSolverMethod.P3P],
+    ids=["epnp", "ap3p", "p3p"],
 )
 def test_planar_pose_is_polished(method):
     # The driver's refit solves EPnP from scratch, which fails on coplanar
@@ -133,7 +135,6 @@ def test_planar_pose_is_polished(method):
     assert _rotation_error_deg(R) < 0.5
 
 
-@pytest.mark.parametrize("use_sprt", [False, True])
 @pytest.mark.parametrize(
     ("method", "make_scene"),
     [
@@ -143,14 +144,20 @@ def test_planar_pose_is_polished(method):
         (PnPSolverMethod.AP3P, _planar_scene),
         (PnPSolverMethod.EPnP, _four_point_scene),
         (PnPSolverMethod.AP3P, _three_point_scene),
+        (PnPSolverMethod.P3P, lambda: _scene(seed=5)),
+        (PnPSolverMethod.P3P, _planar_scene),
+        (PnPSolverMethod.P3P, _three_point_scene),
     ],
-    ids=["epnp", "ap3p", "epnp-planar", "ap3p-planar", "epnp-4pt", "ap3p-3pt"],
+    ids=[
+        "epnp", "ap3p", "epnp-planar", "ap3p-planar", "epnp-4pt", "ap3p-3pt",
+        "p3p", "p3p-planar", "p3p-3pt",
+    ],
 )
-def test_mask_matches_the_returned_pose(method, make_scene, use_sprt):
+def test_mask_matches_the_returned_pose(method, make_scene):
     world, image = make_scene()
     threshold = 4.0
     R, t, mask, count = solve_pnp_ransac(
-        world, image, K, method=method, threshold=threshold, seed=2, use_sprt=use_sprt
+        world, image, K, method=method, threshold=threshold, seed=2
     )
     errors = _reprojection(world, image, R, t)
     # The binding classifies in f32; skip only points within 1 % of the threshold.
@@ -159,7 +166,9 @@ def test_mask_matches_the_returned_pose(method, make_scene, use_sprt):
     assert count == int(mask.sum())
 
 
-@pytest.mark.parametrize("method", [PnPSolverMethod.EPnP, PnPSolverMethod.AP3P])
+@pytest.mark.parametrize(
+    "method", [PnPSolverMethod.EPnP, PnPSolverMethod.AP3P, PnPSolverMethod.P3P]
+)
 def test_returned_pose_is_a_local_minimum_on_its_inliers(method):
     # The driver's refit is an LM minimum over the set it was fit to. On this
     # scene every error is far from the threshold, so that set is the returned

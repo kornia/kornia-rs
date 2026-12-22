@@ -206,7 +206,7 @@ def test_estimator_with_essential_5pt_solver(mh01_matches):
     pts1, pts2 = mh01_matches
 
     solver = K.k3d.EssentialNister5ptSolver(
-        max_iterations=2000, threshold=1.0, min_inliers=15, seed=42
+        max_iterations=2000, threshold=0.5, min_inliers=15, seed=42
     )
     est = K.k3d.TwoViewEstimator(solver=solver, seed=42)
     pose = est.estimate(pts1, pts2, K_MH01)
@@ -270,7 +270,8 @@ def test_solver_repr_round_trips():
 
     f7 = K.k3d.Fundamental7ptSolver(max_iterations=900, seed=None, refit=True)
     assert repr(f7) == (
-        "Fundamental7ptSolver(max_iterations=900, threshold=1.0, min_inliers=15, seed=None, refit=True)"
+        "Fundamental7ptSolver(max_iterations=900, threshold=0.5, min_inliers=15, seed=None, refit=True,"
+        " confidence=0.999999)"
     )
 
     e = K.k3d.EssentialNister5ptSolver(seed=99)
@@ -302,11 +303,23 @@ def _planar_pair(seed: int = 0, n: int = 120, n_outliers: int = 20, noise: float
     return np.ascontiguousarray(pts1), np.ascontiguousarray(pts2)
 
 
+def test_two_view_estimate_passes_homography_threshold_through():
+    """`homography_threshold` reaches the H arm: the function matches the class
+    at the same threshold, and a tight threshold changes the homography."""
+    pts1, pts2 = _planar_pair(seed=1, noise=0.1)
+    default = K.k3d.two_view_estimate(pts1, pts2, K_MH01)
+    tight = K.k3d.two_view_estimate(pts1, pts2, K_MH01, homography_threshold=0.2)
+    via_class = K.k3d.TwoViewEstimator(homography_threshold=0.2).estimate(pts1, pts2, K_MH01)
+    assert tight.model_type == via_class.model_type
+    np.testing.assert_array_equal(tight.model, via_class.model)
+    assert tight.model_type != default.model_type or not np.array_equal(tight.model, default.model)
+
+
 def test_two_view_defaults_are_the_rust_defaults():
     """Python runs the Rust defaults: the homography arm refits its inliers, so
     on a planar scene its H equals `find_homography(method=8)` (which refits)
-    at the default settings, 1 px, 2000 iterations, 15 inliers and seed 0; the
-    F solver does not refit."""
+    at the arm's default settings, 1 px, 2000 iterations, 15 inliers and seed 0; the
+    F solver runs LO-RANSAC too (`refit=True`)."""
     pts1, pts2 = _planar_pair(seed=1, noise=0.1)
     h_refit, _ = K.k3d.find_homography(
         pts1, pts2, method=8, ransac_threshold=1.0, max_iterations=2000, min_inliers=15, seed=0
@@ -317,7 +330,8 @@ def test_two_view_defaults_are_the_rust_defaults():
         assert pose.model_type == "homography"
         np.testing.assert_array_equal(pose.model, h_refit)
     assert repr(K.k3d.Fundamental8ptSolver()) == (
-        "Fundamental8ptSolver(max_iterations=2000, threshold=1.0, min_inliers=15, seed=0, refit=False)"
+        "Fundamental8ptSolver(max_iterations=1000, threshold=0.5, min_inliers=15, seed=0, refit=True,"
+        " confidence=0.999999)"
     )
 
 
@@ -329,7 +343,8 @@ def test_two_view_signatures_show_the_defaults():
         return {n: p.default for n, p in inspect.signature(f).parameters.items()
                 if p.default is not inspect.Parameter.empty}
 
-    solver = {"max_iterations": 2000, "threshold": 1.0, "min_inliers": 15, "seed": 0, "refit": False}
+    solver = {"max_iterations": 1000, "threshold": 0.5, "min_inliers": 15, "seed": 0, "refit": True,
+              "confidence": 0.999999}
     assert defaults(K.k3d.Fundamental7ptSolver) == solver
     assert defaults(K.k3d.Fundamental8ptSolver) == solver
     assert defaults(K.k3d.EssentialNister5ptSolver) == solver
@@ -339,9 +354,11 @@ def test_two_view_signatures_show_the_defaults():
         "homography_inlier_ratio": 0.8, "min_parallax_deg": 1.0, "seed": 0,
     }
     assert defaults(K.k3d.two_view_estimate) == {
-        "k2": None, "ransac_threshold": 1.0, "max_iterations": 2000, "min_inliers_f": 15,
+        "k2": None, "ransac_threshold": 0.5, "homography_threshold": 1.0, "max_iterations": 1000,
+        "min_inliers_f": 15,
         "min_inliers_h": 15, "homography_inlier_ratio": 0.8, "min_parallax_deg": 1.0,
         "seed": 0, "solver": "fundamental_7pt", "refine": "lm",
+        "homography_max_iterations": 2000, "confidence": 0.999999,
     }
 
 
@@ -370,3 +387,62 @@ def test_default_epipolar_solver_is_the_seven_point_solver():
     for pose in (explicit, via_fn, via_fn_explicit):
         np.testing.assert_array_equal(pose.rotation, default.rotation)
         np.testing.assert_array_equal(pose.translation, default.translation)
+
+
+def _general_pair(seed: int, n_in: int = 40, n_out: int = 10, noise: float = 1.5):
+    """A non-planar scene through `K_MH01` with mostly inliers, so a very low
+    confidence stops the epipolar arm after a few draws."""
+    rng = np.random.default_rng(seed)
+    pts = rng.uniform([-2.0, -1.5, 4.0], [2.0, 1.5, 9.0], (n_in, 3))
+    a = 0.08
+    rot = np.array([[np.cos(a), 0.0, np.sin(a)], [0.0, 1.0, 0.0], [-np.sin(a), 0.0, np.cos(a)]])
+    t = np.array([0.8, 0.05, 0.1])
+
+    def project(p):
+        q = (K_MH01 @ p.T).T
+        return q[:, :2] / q[:, 2:]
+
+    x1 = project(pts) + rng.normal(0.0, noise, (n_in, 2))
+    x2 = project((rot @ pts.T).T + t) + rng.normal(0.0, noise, (n_in, 2))
+    out1 = rng.uniform([0.0, 0.0], [752.0, 480.0], (n_out, 2))
+    out2 = rng.uniform([0.0, 0.0], [752.0, 480.0], (n_out, 2))
+    return (np.ascontiguousarray(np.vstack([x1, out1])),
+            np.ascontiguousarray(np.vstack([x2, out2])))
+
+
+def test_two_view_confidence_and_homography_budget_keywords():
+    """`max_iterations` caps the epipolar arm only, `homography_max_iterations`
+    the homography arm, and `confidence` reaches the epipolar RANSAC of
+    `two_view_estimate` as it does through the solver class."""
+    pts1, pts2 = _planar_pair(seed=1, noise=0.1)
+    h_refit, _ = K.k3d.find_homography(
+        pts1, pts2, method=8, ransac_threshold=1.0, max_iterations=2000, min_inliers=15, seed=0
+    )
+    for budget in (1, 2):
+        # The homography arm keeps its 2000 draws and wins the plane...
+        pose = K.k3d.two_view_estimate(pts1, pts2, K_MH01, max_iterations=budget)
+        assert pose.model_type == "homography"
+        np.testing.assert_array_equal(pose.model, h_refit)
+        # ...which a shared cap (the behaviour before) would starve.
+        both = K.k3d.two_view_estimate(
+            pts1, pts2, K_MH01, max_iterations=budget, homography_max_iterations=budget
+        )
+        assert both.model_type == "fundamental"
+
+    solver = K.k3d.Fundamental7ptSolver(confidence=0.9999)
+    assert "confidence=0.9999)" in repr(solver)
+    for bad in (0.0, 1.0, float("nan")):
+        with pytest.raises(ValueError):
+            K.k3d.Fundamental7ptSolver(confidence=bad)
+        with pytest.raises(ValueError):
+            K.k3d.two_view_estimate(pts1, pts2, K_MH01, confidence=bad)
+
+    gp1, gp2 = _general_pair(seed=8)
+    low = K.k3d.two_view_estimate(gp1, gp2, K_MH01, confidence=0.01)
+    via_class = K.k3d.TwoViewEstimator(
+        solver=K.k3d.Fundamental7ptSolver(confidence=0.01)
+    ).estimate(gp1, gp2, K_MH01)
+    default = K.k3d.two_view_estimate(gp1, gp2, K_MH01)
+    assert low.model_type == via_class.model_type == "fundamental"
+    np.testing.assert_array_equal(low.model, via_class.model)
+    assert not np.array_equal(low.model, default.model)

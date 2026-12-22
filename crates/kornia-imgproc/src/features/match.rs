@@ -382,7 +382,7 @@ fn hamming_rows_mutual<const N: usize, const SECOND: bool>(
     descriptors1: &[[u8; N]],
     descriptors2: &[[u8; N]],
 ) -> (Vec<(usize, u32, u32)>, Vec<usize>) {
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     debug_assert!(descriptors1.len() <= u32::MAX as usize);
     // Reuse every forward distance for the reverse minima. Each task owns
     // its column keys, so the inner loop needs no atomics or shared writes.
@@ -390,7 +390,7 @@ fn hamming_rows_mutual<const N: usize, const SECOND: bool>(
     // worker minima are merged in any order. Only O(threads * N2) scratch.
     let rows_per_task = descriptors1
         .len()
-        .div_ceil(rayon::current_num_threads() * 4);
+        .div_ceil(crate::parallel::current_num_threads() * 4);
     let mut fwd = vec![(0, u32::MAX, u32::MAX); descriptors1.len()];
     let reverse = fwd
         .par_chunks_mut(rows_per_task)
@@ -468,9 +468,9 @@ pub fn match_descriptors<const N: usize>(
         return vec![];
     }
 
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     let needs_second = max_ratio.is_some_and(|ratio| ratio < 1.0);
-    let threads = rayon::current_num_threads();
+    let threads = crate::parallel::current_num_threads();
     // Worker-local column minima cost more than a second scan on small
     // parallel workloads or too few queries to amortize column scratch.
     // Use fusion for ORB widths only, above the measured crossover.
@@ -662,10 +662,10 @@ pub fn match_smnn<const N: usize>(
         return Vec::new();
     }
 
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     let rows_per_task = descriptors1
         .len()
-        .div_ceil(rayon::current_num_threads() * 4)
+        .div_ceil(crate::parallel::current_num_threads() * 4)
         .min(MAX_ROWS_PER_SMNN_TASK);
     let mut rows = vec![(0, 0, 0); descriptors1.len()];
     let columns = rows
@@ -1200,7 +1200,7 @@ pub(crate) fn scan_float_rows(
     columns: bool,
     scalar: bool,
 ) -> (Vec<RowNearest>, ColumnsNearest) {
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     let n_queries = queries.len() / dim;
     let train = &train[..train.len() / dim * dim];
     let unset = RowNearest {
@@ -1213,7 +1213,7 @@ pub(crate) fn scan_float_rows(
         return (rows, ColumnsNearest::default());
     }
     let rows_per_task = n_queries
-        .div_ceil(rayon::current_num_threads() * 4)
+        .div_ceil(crate::parallel::current_num_threads() * 4)
         .min(u32::MAX as usize);
     #[cfg(target_arch = "x86_64")]
     let simd = !scalar && {
@@ -1562,7 +1562,7 @@ pub fn match_orb_by_projection<const N: usize>(
     observed: OrbFeaturesView<'_, N>,
     cfg: &ByProjectionConfig,
 ) -> Vec<(usize, usize)> {
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
 
     assert_eq!(predicted.descriptors.len(), predicted.keypoints_xy.len());
     assert_eq!(predicted.descriptors.len(), predicted.octaves.len());
@@ -1772,7 +1772,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for threads in [1, 4] {
-            let pool = rayon::ThreadPoolBuilder::new()
+            let pool = crate::parallel::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .expect("test thread pool");
@@ -1836,7 +1836,7 @@ mod tests {
         a[near] = [0x55u8; 32];
         let mut b = [[0x0fu8; 32], [0x55u8; 32]];
         b[1][0] ^= 1;
-        let pool = rayon::ThreadPoolBuilder::new()
+        let pool = crate::parallel::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
             .expect("test thread pool");
@@ -2051,7 +2051,7 @@ mod tests {
         // levels force ties and zero distances; large sets cross several tiles.
         for dim in [1, 3, 8, 9, 16, 31, 32, 33, 64, 128, 130, 256] {
             for threads in [1, 4] {
-                let pool = rayon::ThreadPoolBuilder::new()
+                let pool = crate::parallel::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .build()
                     .expect("test thread pool");
@@ -2123,7 +2123,7 @@ mod tests {
                 (order[0], values[order[0]], values[order[1]])
             };
             for threads in [1, 4] {
-                let pool = rayon::ThreadPoolBuilder::new()
+                let pool = crate::parallel::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .build()
                     .expect("test thread pool");
@@ -2518,7 +2518,7 @@ mod tests {
     #[test]
     fn fused_rows_preserve_earliest_ties_across_workers() {
         for threads in [1, 4] {
-            rayon::ThreadPoolBuilder::new()
+            crate::parallel::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .unwrap()
@@ -2615,7 +2615,7 @@ mod tests {
     #[test]
     fn binary_matches_agree_with_scalar_reference() {
         for threads in [1, 4] {
-            rayon::ThreadPoolBuilder::new()
+            crate::parallel::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .unwrap()

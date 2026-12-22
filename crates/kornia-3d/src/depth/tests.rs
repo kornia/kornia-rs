@@ -622,7 +622,7 @@ fn unproject_on<T: DepthSample>(
     camera: &PinholeCamera,
     mask: Option<&Image<u8, 1>>,
 ) -> (Vec<[f64; 3]>, Vec<u32>) {
-    let pool = rayon::ThreadPoolBuilder::new()
+    let pool = crate::parallel::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
         .unwrap();

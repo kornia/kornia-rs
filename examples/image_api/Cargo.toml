@@ -5,4 +5,4 @@ edition = { workspace = true }
 publish = false
 
 [dependencies]
-kornia-image = { workspace = true }
+kornia-image = { workspace = true, features = ["rayon", "std"] }

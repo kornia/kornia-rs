@@ -1,7 +1,7 @@
 use std::ops::ControlFlow;
 
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError, ImageSize};
-use rayon::prelude::*;
 
 #[derive(Clone, Copy, PartialEq)]
 enum PixelType {
@@ -462,9 +462,11 @@ pub fn suppress_direct_standalone(
 /// into multiple row-chunks without paying the 10 MB FastDetector allocation
 /// per chunk.
 ///
-/// Runs the row loop in **parallel** (per-row rayon tasks). Do not call from
-/// within another `par_iter` — use [`fast_detect_rows_u8_serial`] instead to
-/// avoid nested-parallelism scheduler thrash on rayon's global pool.
+/// Runs the row loop in **parallel** (per-row rayon tasks) with the `rayon`
+/// feature (the default); without it the rows run on the calling thread. Do
+/// not call from within another `par_iter` — use
+/// [`fast_detect_rows_u8_serial`] instead to avoid nested-parallelism
+/// scheduler thrash on rayon's global pool.
 pub fn fast_detect_rows_u8(
     src: &Image<u8, 1>,
     threshold: f32,

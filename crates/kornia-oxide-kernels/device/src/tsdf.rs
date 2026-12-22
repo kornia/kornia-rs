@@ -27,8 +27,6 @@ const _: () = assert!(T == 256);
 const R: AtomicOrdering = AtomicOrdering::Relaxed;
 const NONE: u32 = u32::MAX;
 const FULL: u32 = 0xffff_ffff;
-/// `depth_kind` of a `u16` depth image (else `f32`).
-const DEPTH_U16: u32 = 0;
 /// Cubes and owned edges of a block.
 const CUBES: usize = tc::BLOCK_VOXELS;
 const EDGES: usize = tc::BLOCK_EDGES;
@@ -275,7 +273,7 @@ unsafe fn depth_metres(
 ) -> Option<f32> {
     // SAFETY: `i` indexes the depth image the launcher sized.
     unsafe {
-        if kind == DEPTH_U16 {
+        if kind == tc::DEPTH_U16 {
             (*(depth as *const u16).add(i as usize)).metres(mpu, lo, hi)
         } else {
             (*(depth as *const f32).add(i as usize)).metres(mpu, lo, hi)
@@ -758,7 +756,7 @@ pub unsafe fn tsdf_integrate_pinhole(
             counters,
         };
         let n = (p.width * p.height) as usize;
-        if depth_kind == DEPTH_U16 {
+        if depth_kind == tc::DEPTH_U16 {
             let d = slice::from_raw_parts(depth as *const u16, n);
             pass.run(&st, |c| tc::pinhole_sdf::<O, u16>(&p, d, c));
         } else {
@@ -1142,12 +1140,7 @@ unsafe fn neighbour_base(
     key: u64,
     i: u32,
 ) -> u32 {
-    let d = [
-        (i % 3) as i32 - 1,
-        ((i / 3) % 3) as i32 - 1,
-        (i / 9) as i32 - 1,
-    ];
-    let Some(nk) = tc::neighbour_key(tc::unpack_block_key(key), d) else {
+    let Some(nk) = tc::neighbour_key(tc::unpack_block_key(key), tc::hood_offset(i)) else {
         return NONE;
     };
     // SAFETY: slots and pools come from the hash, pages from the table.
@@ -1174,7 +1167,7 @@ unsafe fn neighbour_base(
 #[launch_contract(domain = 1, block = (256, 1, 1))]
 #[kernel]
 pub unsafe fn tsdf_mc_count(
-    mp: *const tc::MeshParamsDev,
+    p: tc::MeshParamsDev,
     keys: *const u64,
     vals: *const u32,
     pages: *const u32,
@@ -1194,7 +1187,6 @@ pub unsafe fn tsdf_mc_count(
     // SAFETY: the launcher upholds the layout above; shared indices are
     // below their sizes (8 warps).
     unsafe {
-        let p = *mp;
         let bases = SharedArray::as_raw_mut_ptr(&raw mut BASES);
         let (cubes, edges) = (CUBES as u32, EDGES as u32);
         let tid = thread::threadIdx_x();
@@ -1268,7 +1260,7 @@ pub unsafe fn tsdf_mc_count(
 /// `v_off[e]`/`t_off[e]` (vertices in ascending edge index, triangles in
 /// cube then table order, wound `(i0, i2, i1)`), indices global
 /// (`index_base + v_off + local`) or block-local.
-/// Normals and colours are written when `mp` asks for them.
+/// Normals and colours are written when `p` asks for them.
 ///
 /// # Safety
 ///
@@ -1282,7 +1274,7 @@ pub unsafe fn tsdf_mc_count(
 #[launch_contract(domain = 1, block = (256, 1, 1))]
 #[kernel]
 pub unsafe fn tsdf_mc_emit(
-    mp: *const tc::MeshParamsDev,
+    p: tc::MeshParamsDev,
     pool_keys: *const u64,
     tsdf: *const f32,
     weight: *const u16,
@@ -1308,7 +1300,6 @@ pub unsafe fn tsdf_mc_emit(
     // SAFETY: the launcher upholds the layout above; shared indices are
     // below their sizes (256 threads).
     unsafe {
-        let p = *mp;
         let bases = SharedArray::as_raw_mut_ptr(&raw mut BASES);
         let wsum = SharedArray::as_raw_mut_ptr(&raw mut WSUM);
         let (cubes, edges) = (CUBES as u32, EDGES as u32);
@@ -1501,19 +1492,7 @@ pub unsafe fn tsdf_mc_dirty(
                 let bc = tc::unpack_block_key(*pool_keys.add(p as usize));
                 let n = if normals != 0 { 27 } else { 8 };
                 for i in 0..n {
-                    let d = if normals != 0 {
-                        [
-                            (i % 3) as i32 - 1,
-                            ((i / 3) % 3) as i32 - 1,
-                            (i / 9) as i32 - 1,
-                        ]
-                    } else {
-                        [
-                            -((i & 1) as i32),
-                            -(((i >> 1) & 1) as i32),
-                            -((i >> 2) as i32),
-                        ]
-                    };
+                    let d = tc::affected_offset(i, normals != 0);
                     let Some(nk) = tc::neighbour_key(bc, d) else {
                         continue;
                     };

@@ -33,7 +33,11 @@ its tests run on a GPU or in the opt-in GPU Sim workflow
 (`.github/workflows/gpu-sim.yml`); in a checkout it needs the cuda-oxide PTX
 built first (`docs/cuda-oxide.md`). OpenCV
 comparison code in `kornia-imgproc` is behind `opencv_bench` and is not built
-by the lint workflow.
+by the lint workflow. Python runners for OpenCV and NVIDIA VPI comparisons
+sit in `crates/kornia-imgproc/examples/bench_opencv_*.py`,
+`crates/kornia-imgproc/examples/bench_vpi.py` and
+`crates/kornia-imgproc/benches/bench_ecosystem_sweep.py`; when a PR needs them,
+see `kornia-code-review` section 3b.
 
 ## Key patterns
 

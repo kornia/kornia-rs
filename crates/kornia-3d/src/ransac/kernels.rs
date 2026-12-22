@@ -268,7 +268,6 @@ mod tests {
         assert!((TukeyKernel.weight(0.0, c_sq) - 1.0).abs() < 1e-15);
     }
 
-    /// Tukey is the only kernel that hits exactly 0 outside its scale.
     #[test]
     fn tukey_is_hard_redescender() {
         assert_eq!(TukeyKernel.weight(1.0, 1.0), 0.0);

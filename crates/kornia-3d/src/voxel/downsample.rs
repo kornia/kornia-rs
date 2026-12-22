@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use super::{
     axis_centre, axis_key, VoxelConnectivity, VoxelError, VoxelKey, VoxelLayout, MAX_VOXEL_POINTS,
@@ -138,7 +138,7 @@ impl VoxelDownsampler {
             .with_min_len(MIN_ITEMS_PER_TASK)
             .zip(points.par_iter())
             .enumerate()
-            .map(|(i, (w, p))| {
+            .filter_map(|(i, (w, p))| {
                 *w = match (
                     axis_key(p[0], o[0], s, r),
                     axis_key(p[1], o[1], s, r),
@@ -149,7 +149,6 @@ impl VoxelDownsampler {
                 };
                 (*w == INVALID_WORD).then_some(i)
             })
-            .flatten()
             .min();
         if let Some(index) = first_invalid {
             return Err(VoxelError::PointOutOfRange { index });

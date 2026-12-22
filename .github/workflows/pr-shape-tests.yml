@@ -1,0 +1,23 @@
+name: PR shape script tests
+
+on:
+  pull_request:
+    paths:
+      - .github/scripts/pr_shape.py
+      - .github/scripts/test_pr_shape.py
+      - .github/pr-shape.json
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: PR shape (script tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: unittest
+        run: python3 -m unittest discover -s .github/scripts -p 'test_pr_shape.py'

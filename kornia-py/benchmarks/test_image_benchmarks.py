@@ -126,6 +126,11 @@ def test_perf_decode_png_u8(img_u8_1080p):
     _bench("decode PNG u8 1080p", lambda: Image.decode(blob), ceiling_ms=500.0)
 
 
+def test_perf_decode_png_u16(img_u16_1080p):
+    blob = img_u16_1080p.encode("png")
+    _bench("decode PNG u16 1080p mono", lambda: Image.decode(blob), ceiling_ms=500.0)
+
+
 def test_perf_decode_jpeg(img_u8_1080p):
     blob = img_u8_1080p.encode("jpeg")
     # Random-noise images compress poorly → decode is slower than typical

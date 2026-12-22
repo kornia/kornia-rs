@@ -1,5 +1,5 @@
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
-use rayon::prelude::*;
 
 use crate::parallel::par_row_chunks;
 
@@ -81,7 +81,7 @@ pub fn compute_histogram(
             }
             local_hist
         })
-        .reduce(
+        .par_reduce(
             || vec![0; num_bins],
             |mut a, b| {
                 for (i, val) in b.into_iter().enumerate() {

@@ -1,7 +1,51 @@
-//! Hartley normalization of fixed-size point sets, shared by the seven-point
-//! fundamental solver and the four-point homography.
+//! Hartley normalization: of fixed-size point sets, shared by the seven-point
+//! fundamental solver and the four-point homography, and of index subsets,
+//! shared by the non-minimal eight-point and DLT fits.
 
-use kornia_algebra::Vec2F64;
+use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
+
+/// Hartley normalization `(cx, cy, s)` of `pts[i]` for `i` in `idx`, the
+/// variable-size counterpart of [`Hartley`] for the non-minimal fits:
+/// `p_n = s · (p − c)` has its centroid at the origin and mean distance √2
+/// from it. Coincident points (mean distance 0) keep `s = 1`, so the fit
+/// downstream reports the degeneracy.
+pub(super) fn hartley_of<I: Iterator<Item = usize> + Clone>(
+    pts: &[Vec2F64],
+    idx: I,
+) -> (f64, f64, f64) {
+    let mut count = 0usize;
+    let (mut cx, mut cy) = (0.0, 0.0);
+    for i in idx.clone() {
+        cx += pts[i].x;
+        cy += pts[i].y;
+        count += 1;
+    }
+    let n = count as f64;
+    cx /= n;
+    cy /= n;
+    let mut mean_dist = 0.0;
+    for i in idx {
+        let (dx, dy) = (pts[i].x - cx, pts[i].y - cy);
+        mean_dist += (dx * dx + dy * dy).sqrt();
+    }
+    mean_dist /= n;
+    let s = if mean_dist > 0.0 {
+        std::f64::consts::SQRT_2 / mean_dist
+    } else {
+        1.0
+    };
+    (cx, cy, s)
+}
+
+/// `T = [[s, 0, -s c_x], [0, s, -s c_y], [0, 0, 1]]`, so `p_n = T p`, for
+/// the normalization `(cx, cy, s)` of [`hartley_of`].
+pub(super) fn hartley_transform((cx, cy, s): (f64, f64, f64)) -> Mat3F64 {
+    Mat3F64::from_cols(
+        Vec3F64::new(s, 0.0, 0.0),
+        Vec3F64::new(0.0, s, 0.0),
+        Vec3F64::new(-s * cx, -s * cy, 1.0),
+    )
+}
 
 /// Hartley normalization of `N` points: centred on their centroid and scaled
 /// so the mean distance to it is √2, represented by
@@ -97,11 +141,16 @@ impl<const N: usize> Hartley<N> {
 /// homography solver only absorbs floating-point roundoff after normalization.
 #[inline(always)]
 pub(super) fn has_near_collinear_triplet(points: &[[f64; 2]; 4], area_tolerance: f64) -> bool {
+    signed_triangle_areas(points).any(|area| area.abs() < area_tolerance)
+}
+
+/// Iterate over twice the signed area of each of the four triangles.
+#[inline]
+pub(super) fn signed_triangle_areas(points: &[[f64; 2]; 4]) -> impl Iterator<Item = f64> + '_ {
     const TRIPLES: [(usize, usize, usize); 4] = [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)];
-    TRIPLES.into_iter().any(|(i, j, k)| {
-        let area2 = (points[j][0] - points[i][0]) * (points[k][1] - points[i][1])
-            - (points[j][1] - points[i][1]) * (points[k][0] - points[i][0]);
-        area2.abs() < area_tolerance
+    TRIPLES.into_iter().map(|(i, j, k)| {
+        (points[j][0] - points[i][0]) * (points[k][1] - points[i][1])
+            - (points[j][1] - points[i][1]) * (points[k][0] - points[i][0])
     })
 }
 

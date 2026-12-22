@@ -108,6 +108,8 @@ kornia-cpp/         ← C++ bindings
 | `cuda` | CUDA for VLM + kornia-3d (stereo rectifier, via imgproc remap; depth projector; TSDF) | In a checkout, `cargo run -p kornia-oxide-kernels --example build_ptx` builds the cuda-oxide PTX; without it the build warns and the ported kernels run their NVRTC fallback, while the CUDA TSDF types (no fallback) return `KernelsUnavailable` (`docs/cuda-oxide.md`) |
 | `ci` | All CI-compatible features | Excludes `cuda` |
 | `serde`, `bincode`, `arrow` | Serialization formats | — |
+| `rayon` | Data-parallel kernels in kornia-tensor, -image, -imgproc, -3d (and faer's) | On by default; without it the same code runs serially. Workspace members request it explicitly |
+| `std` | Standard library in kornia-tensor, kornia-image, and kornia-algebra | On by default; without it kornia-tensor and kornia-image build with `core` + `alloc` (CI: `thumbv7em-none-eabihf`, `aarch64-unknown-none`), and kornia-algebra builds with `core` + `libm` (no `alloc` required; `rand` is also default-on and implies `std`) |
 
 ### Key Patterns
 
@@ -207,11 +209,11 @@ Err(KorniaError::SizeMismatch {
    - What changed and why
    - Any breaking changes
    - Benchmarks or profiling data for performance-sensitive changes (before/after, see `kornia-code-review`)
-   - AI disclosure: agent + version, model, effort level, skills applied, human vs AI part
+   - AI disclosure: agent + version, model, effort level, skills applied, human vs AI part (on `risk:high` work, the model rule in `AI_POLICY.md` section 2)
    - A `changelog.d/<PR>.<type>.md` fragment for user-visible changes (see `changelog.d/README.md`); never edit `CHANGELOG.md` outside a release PR
    - What use case does this pr address which you use yourself
 
-6. **AI policy** — follow [AI_POLICY.md](AI_POLICY.md). You work for a named human submitter who verifies and answers for the PR. Never take an issue labelled `good first issue`; `agent-ready` issues are meant for agents. Claim before you work: comment on the issue, then open a draft PR with `Closes #N` within 7 days.
+6. **AI policy** — follow [AI_POLICY.md](AI_POLICY.md). You work for a named human submitter who verifies and answers for the PR. Never take an issue labelled `good first issue`. An issue is open to you only when it carries `help wanted` and has no assignee; `agent-ready` marks one an agent may implement once your submitter is assigned. Before you work, your submitter asks on the issue to be assigned, and a core maintainer assigns it to them; never assign an issue yourself (only a core maintainer's own agent assigns, under the `kornia-maintainer` skill and AI_POLICY.md section 6). Then open a draft PR with `Closes #N` within 7 days of the assignment. A PR that links no issue, or an issue a core maintainer did not assign to its author, is closed automatically.
 
 ### Review
 

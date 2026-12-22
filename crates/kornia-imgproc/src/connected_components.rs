@@ -155,7 +155,7 @@ pub fn connected_components(
 
     let (w, h) = (src.cols(), src.rows());
     let s = src.as_slice();
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
 
     // The union-find is indexed by RUN id, not pixel index: runs are
     // 50-500x fewer than pixels, so the parent/compact tables stay
@@ -182,7 +182,7 @@ pub fn connected_components(
     // One stripe per thread. Oversubscribing (finer stripes for load
     // balance on content-skewed images) is a tuning candidate — needs a
     // quiet-machine A/B before shipping.
-    let stripes = rayon::current_num_threads().max(1);
+    let stripes = crate::parallel::current_num_threads().max(1);
     let rows_per = h.div_ceil(stripes).max(1);
     let bounds: Vec<(usize, usize)> = (0..stripes)
         .map(|k| (k * rows_per, ((k + 1) * rows_per).min(h)))

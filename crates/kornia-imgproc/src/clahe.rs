@@ -1,36 +1,32 @@
-//! CLAHE — Contrast-Limited Adaptive Histogram Equalization.
+//! CLAHE — Contrast-Limited Adaptive Histogram Equalization for u8
+//! single-channel images.
 //!
-//! Byte-for-byte with OpenCV's `cv::createCLAHE(clip, grid).apply()` for u8
-//! single-channel images, including:
-//!
-//! * the tile-padding rule: when the size is not divisible by the grid the
-//!   image is (virtually) extended right/bottom with `BORDER_REFLECT_101`
-//!   padding — and a dimension that IS divisible still receives one full
-//!   extra tile of padding when the other is not (OpenCV computes
-//!   `tiles - size % tiles` unconditionally in that branch);
-//! * the integer clip limit `max(1, trunc(clip · tileArea / 256))` and the
-//!   two-phase excess redistribution (uniform batch + residual with stride
-//!   `max(256 / residual, 1)`);
-//! * the f32 LUT scale `255 / tileArea` with round-half-to-even
-//!   (`saturate_cast<uchar>`), and the f32 bilinear tile blend evaluated
-//!   with the exact FMA contraction OpenCV's aarch64 wheels compile to
-//!   (GCC `-ffp-contract=fast` on the scalar loop): weights
-//!   `txf = fma(x, 1/tw, -0.5)`, blend `fma(i1, ya1, i2·ya)` with
-//!   `i_k = fma(l_k0, xa1, l_k1·xa)` — calibrated empirically per pixel
-//!   against cv2 4.13 (18 configurations, 0 mismatches). `f32::mul_add`
-//!   is a true fused multiply-add on every platform (libm fallback where
-//!   there is no FMA unit), so this is bit-stable everywhere.
+//! * Tile padding: when the size is not divisible by the grid, the image is
+//!   (virtually) extended right/bottom with `reflect_101` padding, and a
+//!   dimension that IS divisible still receives one full extra tile of
+//!   padding when the other is not (`tiles - size % tiles` is applied to
+//!   both dimensions in that case).
+//! * Clipping: the integer clip limit is `max(1, trunc(clip · tileArea /
+//!   256))`, and the excess is redistributed in two phases (a uniform batch,
+//!   then the residual with stride `max(256 / residual, 1)`).
+//! * LUTs: the f32 scale `255 / tileArea` with round-half-to-even.
+//! * Blend: the f32 bilinear tile blend is evaluated with fused
+//!   multiply-adds: weights `txf = fma(x, 1/tw, -0.5)`, blend
+//!   `fma(i1, ya1, i2·ya)` with `i_k = fma(l_k0, xa1, l_k1·xa)`.
+//!   `f32::mul_add` is a true fused multiply-add on every platform (libm
+//!   fallback where there is no FMA unit), so the output does not depend on
+//!   the platform. An implementation that rounds each product separately
+//!   differs from it by 1 on some pixels, most on smooth gradients.
 //!
 //! The CUDA path (`cuda/clahe.rs`) is the textual twin of the two host
 //! stages below (NVRTC `fmad=false`, mirrored expression trees), so device
 //! output is byte-identical to the CPU's.
 
+use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
-use rayon::prelude::*;
 
-/// `cv::borderInterpolate(p, len, BORDER_REFLECT_101)` — iterative form so
-/// degenerate cases (padding wider than the image) fold repeatedly exactly
-/// like OpenCV. Shared by CLAHE and the bilateral filter; the CUDA device
+/// Reflect-101 border index (`gfedcb|abcdefgh|gfedcba`), in iterative form so
+/// degenerate cases (padding wider than the image) fold repeatedly. Shared by CLAHE and the bilateral filter; the CUDA device
 /// twins compute identical indices.
 #[inline]
 pub(crate) fn reflect_101(mut p: i64, len: i64) -> i64 {
@@ -56,11 +52,11 @@ pub struct ClaheGeometry {
     pub tiles_x: usize,
     /// Grid height (tiles).
     pub tiles_y: usize,
-    /// Tile width in pixels (after OpenCV's padding rule).
+    /// Tile width in pixels (after the padding rule in the module docs).
     pub tile_w: usize,
-    /// Tile height in pixels (after OpenCV's padding rule).
+    /// Tile height in pixels (after the padding rule in the module docs).
     pub tile_h: usize,
-    /// Integer clip limit (0 = clipping disabled, mirroring OpenCV).
+    /// Integer clip limit (0 = clipping disabled).
     pub clip_limit: i32,
     /// `255f32 / tileArea` — the LUT quantization scale.
     pub lut_scale: f32,
@@ -72,8 +68,7 @@ pub struct ClaheGeometry {
 }
 
 /// Derive the CLAHE tile geometry, integer clip limit and f32 scales for a
-/// given image size, grid and clip limit (OpenCV's exact rules — see the
-/// module docs). Shared by the CPU path and the CUDA launchers.
+/// given image size, grid and clip limit (the rules in the module docs). Shared by the CPU path and the CUDA launchers.
 pub fn clahe_geometry(
     width: usize,
     height: usize,
@@ -87,7 +82,7 @@ pub fn clahe_geometry(
     if width == 0 || height == 0 {
         return Err(ImageError::InvalidImageSize(width, height, 1, 1));
     }
-    // OpenCV's padding rule (CLAHE_Impl::apply): only when BOTH dimensions
+    // Padding rule: only when BOTH dimensions
     // divide evenly is the image used as-is; otherwise both paddings are
     // computed as `tiles - size % tiles`, so a divisible dimension gets one
     // full extra tile.
@@ -99,8 +94,8 @@ pub fn clahe_geometry(
         (ext_w / tiles_x, ext_h / tiles_y)
     };
     let tile_area = tile_w * tile_h;
-    // cv2: clipLimit = max(1, (int)(clipLimit_ * tileSizeTotal / histSize)),
-    // or 0 (disabled) when clipLimit_ <= 0.
+    // clip = max(1, trunc(clip_limit * tile_area / 256)), or 0 (disabled)
+    // when clip_limit <= 0.
     let clip = if clip_limit > 0.0 {
         ((clip_limit * tile_area as f64 / 256.0) as i32).max(1)
     } else {
@@ -168,7 +163,7 @@ pub(crate) fn build_tile_luts(src: &Image<u8, 1>, g: &ClaheGeometry) -> Vec<u8> 
             }
         }
 
-        // Clip + redistribute (cv2's two-phase scheme).
+        // Clip + redistribute (two-phase scheme).
         if g.clip_limit > 0 {
             let mut clipped = 0i32;
             for b in hist.iter_mut() {
@@ -193,7 +188,7 @@ pub(crate) fn build_tile_luts(src: &Image<u8, 1>, g: &ClaheGeometry) -> Vec<u8> 
             }
         }
 
-        // cdf → LUT: f32 scale, round-half-to-even (cv2 saturate_cast).
+        // cdf → LUT: f32 scale, round-half-to-even.
         let mut sum = 0i32;
         for i in 0..256 {
             sum += hist[i];
@@ -205,11 +200,11 @@ pub(crate) fn build_tile_luts(src: &Image<u8, 1>, g: &ClaheGeometry) -> Vec<u8> 
 }
 
 /// Contrast-Limited Adaptive Histogram Equalization for 8-bit
-/// single-channel images — byte-for-byte with
-/// `cv2.createCLAHE(clip_limit, grid).apply(src)`.
+/// single-channel images (tile padding, clipping, rounding and the fused
+/// blend are described in the module docs).
 ///
-/// `grid` is `(tiles_x, tiles_y)` (OpenCV's `tileGridSize` width, height);
-/// `clip_limit <= 0` disables clipping (plain tiled AHE), mirroring OpenCV.
+/// `grid` is `(tiles_x, tiles_y)`, the number of tiles across and down;
+/// `clip_limit <= 0` disables clipping (plain tiled AHE).
 /// Device pairs run the CUDA LUT-build + blend kernels, byte-identical to
 /// the CPU path.
 pub fn clahe(
@@ -239,7 +234,7 @@ pub fn clahe(
     let luts = build_tile_luts(src, &g);
     let (w, tiles_x) = (src.cols(), g.tiles_x);
 
-    // Per-column interpolation tables (cv2 precomputes these once; values
+    // Per-column interpolation tables, computed once; values
     // are identical to the per-pixel expressions the CUDA kernel evaluates —
     // same f32 operations, fmad-free).
     let mut ind1 = vec![0usize; w];
@@ -343,7 +338,7 @@ fn interpolate_span_scalar(
         let t = tt[srow[x] as usize];
         let (l00, l01) = ((t & 0xFF) as f32, ((t >> 8) & 0xFF) as f32);
         let (l10, l11) = (((t >> 16) & 0xFF) as f32, (t >> 24) as f32);
-        // cv2's blend with its compiled FMA contraction (see module docs);
+        // The fused-multiply-add blend (see module docs);
         // the CUDA kernel mirrors this expression textually.
         let i1 = l00.mul_add(xa1[x], l01 * xa[x]);
         let i2 = l10.mul_add(xa1[x], l11 * xa[x]);
@@ -459,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn geometry_matches_cv2_padding_rule() {
+    fn geometry_follows_padding_rule() {
         // divisible: no padding
         let g = clahe_geometry(64, 64, (8, 8), 40.0).unwrap();
         assert_eq!((g.tile_w, g.tile_h), (8, 8));

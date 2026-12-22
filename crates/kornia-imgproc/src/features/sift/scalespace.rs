@@ -19,7 +19,7 @@
 //! than by tolerance — the border columns fall out of the vector loop and must
 //! produce identical bits to the interior.
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use super::refl101;
 
@@ -112,7 +112,7 @@ pub(super) fn blur_layer(
 /// as many as there are threads to run them, and never so short that the halo
 /// dominates. One thread gets one strip: no halo at all.
 fn strip_rows(w: usize, h: usize, n2: usize) -> usize {
-    let threads = rayon::current_num_threads().max(1);
+    let threads = crate::parallel::current_num_threads().max(1);
     if threads == 1 {
         return h.max(1);
     }

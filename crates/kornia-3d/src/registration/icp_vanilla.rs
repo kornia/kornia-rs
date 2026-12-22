@@ -25,7 +25,8 @@ pub struct ICPResult {
 pub struct ICPConvergenceCriteria {
     /// Maximum number of iterations to perform.
     pub max_iterations: usize,
-    /// Convergence tolerance as the difference in RMSE between two consecutive iterations.
+    /// Absolute change in consecutive RMSEs for [`icp_vanilla`], or relative
+    /// RMSE decrease on unchanged pairs for [`super::icp_point_to_plane`].
     pub tolerance: f64,
 }
 

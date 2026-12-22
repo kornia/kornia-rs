@@ -17,7 +17,7 @@ mod kernels;
 use kornia_image::{Image, ImageError};
 
 use crate::color::kernel_common::{check_size, sealed};
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 /// Compare-exchange: after the call `*a <= *b`.
 #[inline(always)]
@@ -357,7 +357,7 @@ fn median_blur_u8<const C: usize>(src: &Image<u8, C>, dst: &mut Image<u8, C>, ks
         return;
     }
 
-    let min_rows = (h.div_ceil(rayon::current_num_threads() * 4)).max(16);
+    let min_rows = (h.div_ceil(crate::parallel::current_num_threads() * 4)).max(16);
     dst.as_slice_mut()
         .par_chunks_mut(w * C)
         .enumerate()
@@ -397,7 +397,7 @@ fn median_blur_u8<const C: usize>(src: &Image<u8, C>, dst: &mut Image<u8, C>, ks
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use rayon::prelude::*;
+    use crate::parallel::prelude::*;
     use std::arch::aarch64::*;
 
     /// Whole-image C1 entry: owns tiling and rayon chunking (the
@@ -413,7 +413,9 @@ mod neon {
                 // (memory-bound); static per-core split — at ~0.3 ms total,
                 // rayon per-task overhead dominates smaller chunks.
                 let pairs = h.div_ceil(2);
-                let min_pairs = pairs.div_ceil(rayon::current_num_threads()).max(1);
+                let min_pairs = pairs
+                    .div_ceil(crate::parallel::current_num_threads())
+                    .max(1);
                 dst.par_chunks_mut(w * 2)
                     .enumerate()
                     .with_min_len(min_pairs)
@@ -438,7 +440,9 @@ mod neon {
             }
             // Quarter-per-core chunks for the ~2 ms 5×5: stealing stays
             // available without per-task overhead dominating.
-            let min_rows = h.div_ceil(rayon::current_num_threads() * 4).max(16);
+            let min_rows = h
+                .div_ceil(crate::parallel::current_num_threads() * 4)
+                .max(16);
             dst.par_chunks_mut(w)
                 .enumerate()
                 .with_min_len(min_rows)

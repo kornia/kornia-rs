@@ -39,7 +39,7 @@
 //! worth 2.9x on the GPU, where the access pattern does not matter the same
 //! way, and lives there only.
 
-use rayon::prelude::*;
+use crate::parallel::prelude::*;
 
 use super::descriptor::{compute_descriptor, descriptor_inputs, DescriptorScratch, DESCR_LEN};
 use super::detect::{find_extrema, RawKeypoint};
@@ -526,7 +526,7 @@ pub fn detect_and_compute(
         let oriented: Vec<Vec<(OrientedKeypoint, usize)>> = kps
             .par_iter()
             .with_min_len(MIN_TASK_ORIENT)
-            .fold(
+            .par_fold(
                 || (OrientScratch::new(), Vec::new(), Vec::new()),
                 |(mut sc, mut one, mut o), kp| {
                     // `layer` is in `1..=n_res`: refinement rejects any other.
@@ -913,7 +913,7 @@ mod tests {
         }
         // One worker, and the switch set on it: every nested parallel loop
         // then runs on the thread that sees the switch.
-        let pool = rayon::ThreadPoolBuilder::new()
+        let pool = crate::parallel::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
             .expect("thread pool");

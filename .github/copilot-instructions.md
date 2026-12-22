@@ -16,7 +16,7 @@ All contributions follow [AI_POLICY.md](../AI_POLICY.md), the org-wide Kornia AI
 
 ## Instructions for Reviewers
 
-Follow the [`kornia-code-review`](../.claude/skills/kornia-code-review/SKILL.md) skill. Do not speculate about whether or how AI was used; judge the change.
+Follow the [`kornia-code-review`](../.claude/skills/kornia-code-review/SKILL.md) skill. Do not speculate about whether or how AI was used; judge the change. Exceptions, read from the disclosure: the model rule for `risk:high` work (AI_POLICY.md section 2) and no AI tools used to solve a `good first issue` (section 5).
 
 ## Key Guidelines
 
@@ -58,7 +58,7 @@ When reviewing code changes, verify:
 - Error handling uses `Result<T, E>` appropriately
 - No `.unwrap()` or `.expect()` in library code (except in tests or where explicitly documented)
 - Comments are written in English, describe code that exists, and say why rather than what
-- Do not speculate about whether AI was used; judge the change
+- Do not speculate about whether AI was used; judge the change (exceptions under Instructions for Reviewers)
 
 ## PR-Issue Alignment Review
 
@@ -76,6 +76,6 @@ When reviewing pull requests, ensure strict alignment with the linked issue:
    - If the PR includes additional features or changes not mentioned in the issue, request that those be split into separate issues/PRs
    - Compare the PR description, code changes, and tests against the issue description to ensure alignment
 
-4. **Issue fit**: If the linked issue does not fit the project's direction, say so; approval or assignment is not required before a PR.
+4. **Issue fit**: If the linked issue does not fit the project's direction, say so. The linked issue must be assigned to the PR author by a core maintainer or their agent (AI_POLICY.md section 6).
 
 **Reviewer Action**: If the PR does not match the issue scope or requirements, clearly explain the mismatch and request that the PR be updated to strictly align with the issue, or that additional changes be moved to separate issues/PRs.

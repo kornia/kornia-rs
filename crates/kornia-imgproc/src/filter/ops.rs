@@ -1,9 +1,6 @@
+use crate::parallel::prelude::*;
 use kornia_algebra::simd::F32x8;
 use kornia_image::{Image, ImageError, ImageSize};
-use rayon::{
-    iter::{IndexedParallelIterator, ParallelIterator},
-    slice::ParallelSliceMut,
-};
 
 use super::{fast_horizontal_filter, kernels, separable_filter};
 use crate::try_device;
@@ -14,18 +11,50 @@ use crate::try_device;
 /// applied to resize in `resize::resize_u8_path`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlurU8Path {
-    /// `[1,2,1]/4` nested halving-adds (k=3, sigma ≈ 1).
+    /// `[1,2,1]/4` nested halving-adds (see [`blur_u8_path`] for when).
     Binomial3,
     /// General Q8 two-pass with `quantize_kernel_256` weights.
     GeneralQ8,
 }
 
+/// Q8 weights of the 3-tap binomial `[1, 2, 1] / 4`.
+const BINOMIAL3_Q8: [u8; 3] = [64, 128, 64];
+
+/// Picks the u8 gaussian-blur path for kernel size `(kx, ky)` and sigma
+/// `(sx, sy)`, both already resolved by `resolve_gaussian_params`.
+///
+/// Returns [`BlurU8Path::Binomial3`] only for a 3x3 kernel whose two Q8
+/// kernels are both [`BINOMIAL3_Q8`] (sigma about 0.84 to 0.86), where the
+/// binomial computes the kernel that was asked for. Every other combination,
+/// including the other 3x3 sigmas, returns [`BlurU8Path::GeneralQ8`].
 pub(crate) fn blur_u8_path(kx: usize, ky: usize, sx: f32, sy: f32) -> BlurU8Path {
-    if kx == 3 && ky == 3 && (0.6..=1.2).contains(&sx) && (0.6..=1.2).contains(&sy) {
+    if kx == 3
+        && ky == 3
+        && gaussian_kernel_q8::<3>(sx) == BINOMIAL3_Q8
+        && gaussian_kernel_q8::<3>(sy) == BINOMIAL3_Q8
+    {
         BlurU8Path::Binomial3
     } else {
         BlurU8Path::GeneralQ8
     }
+}
+
+/// A 3x3 u8 blur over `(src, dst, rows, cols)`.
+type Blur3U8 = fn(&[u8], &mut [u8], usize, usize);
+
+/// The kernel [`BlurU8Path::Binomial3`] runs on this CPU for `C` channels:
+/// NEON on aarch64, AVX2 on x86-64. `None` elsewhere, where the binomial's
+/// `[64, 128, 64]` goes through the general Q8 path instead.
+pub(crate) fn binomial3_cpu<const C: usize>() -> Option<Blur3U8> {
+    #[cfg(target_arch = "aarch64")]
+    let blur: Option<Blur3U8> = Some(gaussian_blur_3x3_binomial_u8::<C>);
+    #[cfg(target_arch = "x86_64")]
+    let blur: Option<Blur3U8> = crate::simd::cpu_features()
+        .has_avx2
+        .then_some(gaussian_blur_3x3_binomial_u8_avx2::<C>);
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let blur: Option<Blur3U8> = None;
+    blur
 }
 
 /// Blur an image using a box blur filter
@@ -723,6 +752,16 @@ fn resolve_gaussian_params(
 /// avoiding u8→f32 round-trips. Uses Q8 quantized 1D kernels summing to 256
 /// so the final right-shift by 16 produces the clamped u8 result.
 ///
+/// Every kernel size, 3x3 included, uses the Gaussian of the given `sigma`.
+/// When both sigmas of a 3x3 kernel quantize to `[64, 128, 64]` (sigma about
+/// 0.84 to 0.86), that kernel is the binomial `[1, 2, 1] / 4`, which a faster
+/// binomial path computes on aarch64, on x86-64 with AVX2 and on CUDA images
+/// (other CPUs use the general path). Its halving adds round up where the
+/// general path rounds to nearest, so its output is 0 to 2 levels above the
+/// general path's (about 0.75 on average for uniformly random pixels). Against
+/// sigmas just outside that range, whose kernels also differ, the output steps
+/// by up to 4 levels (about 1 on average for uniformly random pixels).
+///
 /// * `src` - Source u8 image.
 /// * `dst` - Destination u8 image (same size as src).
 /// * `kernel_size` - Kernel size (width, height). Must be odd and positive.
@@ -761,32 +800,14 @@ pub fn gaussian_blur_u8<const C: usize>(
         }
     });
 
-    // Binomial fast path for k=3, sigma in the [1,2,1]/4 range (sigma≈0.7–1.2).
-    // The [1,2,1]/4 separable kernel (one H-pass + one V-pass of halving-adds) is
-    // within ±4% of a true Gaussian at sigma=1.0 and stays entirely in u8
-    // (no vmull/widen/pack). cv2.GaussianBlur((3,3), 1.0) uses the same kernel.
-    // Uses the [1,2,1]/4 separable NEON/AVX2 helpers (identical arithmetic).
-    if path == BlurU8Path::Binomial3 {
-        #[cfg(target_arch = "aarch64")]
-        {
-            gaussian_blur_3x3_binomial_u8::<C>(
-                src.as_slice(),
-                dst.as_slice_mut(),
-                src.rows(),
-                src.cols(),
-            );
-            return Ok(());
-        }
-        #[cfg(target_arch = "x86_64")]
-        if crate::simd::cpu_features().has_avx2 {
-            gaussian_blur_3x3_binomial_u8_avx2::<C>(
-                src.as_slice(),
-                dst.as_slice_mut(),
-                src.rows(),
-                src.cols(),
-            );
-            return Ok(());
-        }
+    // Binomial fast path ([`blur_u8_path`]): one H-pass and one V-pass of
+    // halving-adds that stay in u8 (no widen/multiply/pack). Other k=3 sigmas
+    // take their own weights below.
+    if path == BlurU8Path::Binomial3
+        && let Some(blur) = binomial3_cpu::<C>()
+    {
+        blur(src.as_slice(), dst.as_slice_mut(), src.rows(), src.cols());
+        return Ok(());
     }
 
     let ikx = quantize_kernel_256(&kernels::gaussian_kernel_1d(kx, sx));
@@ -825,6 +846,22 @@ pub fn gaussian_blur_u8<const C: usize>(
         }
     }
 
+    // Symmetric 3x3 Q8 path on AVX2: every k=3 Gaussian the binomial above does
+    // not take. The same bytes as the general path below, which has no x86
+    // SIMD (see `gaussian_blur_u8_lib` in `bench_filters`).
+    #[cfg(target_arch = "x86_64")]
+    if kx == 3 && ky == 3 && crate::simd::cpu_features().has_avx2 {
+        gaussian_blur_3x3_sym_u8_avx2::<C>(
+            src.as_slice(),
+            dst.as_slice_mut(),
+            src.rows(),
+            src.cols(),
+            &ikx,
+            &iky,
+        );
+        return Ok(());
+    }
+
     // Unified path: per-thread u8 ring buffer (Q8+Q8 decimated).
     //
     // Note: an earlier k=5 register-rolling specialization was tried but
@@ -845,11 +882,22 @@ pub fn gaussian_blur_u8<const C: usize>(
 
     Ok(())
 }
+/// Frames below this many pixels are blurred on the calling thread by the
+/// 3x3 u8 paths: splitting them over workers costs more than the blur.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const SERIAL_BLUR_PIXELS: usize = 256 * 1024;
+
+/// Frames below this many bytes are blurred on the calling thread by the
+/// symmetric 3x3 AVX2 path. Measured against per-worker strips with 4 and 12
+/// threads: gray frames gain from strips between 49K and 76K pixels, RGB
+/// frames between 19K and 30K pixels, both near 64 KB.
+#[cfg(target_arch = "x86_64")]
+const SERIAL_SYM3_BYTES: usize = 64 * 1024;
+
 /// Q8 weights of the 7-tap Gaussian that [`gaussian_blur_u8`] uses for
 /// `kernel_size = (7, 7)` and this `sigma`.
 pub(crate) fn gaussian_kernel_7_q8(sigma: f32) -> [u8; 7] {
-    let q = quantize_kernel_256(&kernels::gaussian_kernel_1d(7, sigma));
-    std::array::from_fn(|i| q[i])
+    gaussian_kernel_q8::<7>(sigma)
 }
 
 /// Serial 7x7 Gaussian blur of a 1-channel u8 plane into `dst` with the
@@ -889,8 +937,11 @@ pub(crate) fn gaussian_blur_7x7_u8_serial(
         if !crate::simd::cpu_features().has_avx2 {
             return false;
         }
+        let (wx, wy) = (sym_weights::<3>(kx), sym_weights::<3>(ky));
         // SAFETY: AVX2 is present.
-        unsafe { blur7_strip_avx2::<1>(src, dst, 0, rows, rows, cols, kx, ky, ring, padded) };
+        unsafe {
+            blur_sym_strip_avx2::<1, 3>(src, dst, 0, rows, rows, cols, &wx, &wy, ring, padded)
+        };
         true
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -902,15 +953,34 @@ pub(crate) fn gaussian_blur_7x7_u8_serial(
 
 /// Quantize a float kernel (summing to 1.0) to u8 weights summing to 256.
 fn quantize_kernel_256(kernel: &[f32]) -> Vec<u8> {
+    let mut ik = vec![0u8; kernel.len()];
+    quantize_kernel_256_into(kernel, &mut ik);
+    ik
+}
+
+/// [`quantize_kernel_256`] into a caller-provided `ik` of the same length.
+fn quantize_kernel_256_into(kernel: &[f32], ik: &mut [u8]) {
+    debug_assert_eq!(kernel.len(), ik.len());
     let half = kernel.len() / 2;
-    let mut ik: Vec<u8> = kernel.iter().map(|&k| (k * 256.0 + 0.5) as u8).collect();
+    for (w, &k) in ik.iter_mut().zip(kernel) {
+        *w = (k * 256.0 + 0.5) as u8;
+    }
     // Fix rounding: adjust center weight so weights sum to exactly 256
     let sum: u16 = ik.iter().map(|&w| w as u16).sum();
     if sum != 256 {
         let center = ik[half] as i16 + (256 - sum as i16);
         ik[half] = center.clamp(0, 255) as u8;
     }
-    ik
+}
+
+/// Q8 weights of the `N`-tap Gaussian for `sigma`, on the stack: the same
+/// bytes as `quantize_kernel_256(&kernels::gaussian_kernel_1d(N, sigma))`.
+fn gaussian_kernel_q8<const N: usize>(sigma: f32) -> [u8; N] {
+    let mut kernel = [0.0f32; N];
+    kernels::gaussian_kernel_1d_into(&mut kernel, sigma);
+    let mut q = [0u8; N];
+    quantize_kernel_256_into(&kernel, &mut q);
+    q
 }
 
 /// Horizontal pass for a single source row (clamped to image bounds),
@@ -1013,14 +1083,12 @@ fn separable_blur_u8_striped(
     kernel_y: &[u8],
     half_y: usize,
 ) {
-    use rayon::prelude::*;
-
     let stride = cols * channels;
     let ksize_y = kernel_y.len();
     let padded_stride = (cols + 2 * half_x) * channels;
 
     // One strip per rayon worker — pure parallel partition.
-    let nthreads = rayon::current_num_threads().max(1);
+    let nthreads = crate::parallel::current_num_threads().max(1);
     let strip_h = rows.div_ceil(nthreads).max(1).min(rows);
 
     let strips: Vec<(usize, usize)> = (0..rows)
@@ -1268,20 +1336,17 @@ fn gaussian_blur_3x3_binomial_u8<const C: usize>(
     rows: usize,
     cols: usize,
 ) {
-    use rayon::iter::{IndexedParallelIterator, ParallelIterator};
-    use rayon::slice::ParallelSliceMut;
-
     let stride = cols * C;
 
     // Small image: single-thread to skip rayon overhead.
-    if rows * cols < 256 * 1024 {
+    if rows * cols < SERIAL_BLUR_PIXELS {
         binomial_blur_chunk_3x3::<C>(src, dst, rows, cols, 0, rows);
         return;
     }
 
     // Row-chunked parallelism. Each chunk does its own H-pass with 2-row overlap
     // at boundaries (redundant work is O(rows/chunk), negligible).
-    let n_threads = rayon::current_num_threads().max(1);
+    let n_threads = crate::parallel::current_num_threads().max(1);
     let chunk_rows = rows.div_ceil(n_threads).max(16);
 
     dst.par_chunks_mut(chunk_rows * stride)
@@ -1452,8 +1517,6 @@ fn gaussian_blur_7x7_sym_u8<const C: usize>(
     kx: &[u8],
     ky: &[u8],
 ) {
-    use rayon::prelude::*;
-
     debug_assert_eq!(kx.len(), 7);
     debug_assert_eq!(ky.len(), 7);
 
@@ -1462,7 +1525,7 @@ fn gaussian_blur_7x7_sym_u8<const C: usize>(
     const HALF: usize = 3;
     let padded_stride = (cols + 2 * HALF) * C;
 
-    let nthreads = rayon::current_num_threads().max(1);
+    let nthreads = crate::parallel::current_num_threads().max(1);
     let strip_h = rows.div_ceil(nthreads).max(1).min(rows);
     let strips: Vec<(usize, usize)> = (0..rows)
         .step_by(strip_h)
@@ -1696,17 +1759,14 @@ fn gaussian_blur_3x3_binomial_u8_avx2<const C: usize>(
     rows: usize,
     cols: usize,
 ) {
-    use rayon::iter::{IndexedParallelIterator, ParallelIterator};
-    use rayon::slice::ParallelSliceMut;
-
     let stride = cols * C;
 
-    if rows * cols < 256 * 1024 {
+    if rows * cols < SERIAL_BLUR_PIXELS {
         binomial_blur_chunk_3x3_avx2::<C>(src, dst, rows, cols, 0, rows);
         return;
     }
 
-    let n_threads = rayon::current_num_threads().max(1);
+    let n_threads = crate::parallel::current_num_threads().max(1);
     let chunk_rows = rows.div_ceil(n_threads).max(16);
 
     dst.par_chunks_mut(chunk_rows * stride)
@@ -1841,8 +1901,34 @@ unsafe fn vpass_binomial_row_avx2(top: &[u8], mid: &[u8], bot: &[u8], dst: &mut 
     }
 }
 
+// =============================================================================
+// Symmetric 3x3 and 7x7 Q8 blur, x86_64 AVX2.
+//
+// One implementation for both sizes, generic over the half-width `HALF` (1 or
+// 3): weights `[k0, .., k_HALF, .., k0]`, replicate borders, a Q8 H-pass
+// rounded to u8 (`(acc + 128) >> 8`), then a Q8 V-pass over a `2 * HALF + 1`
+// row ring, rounded the same way. Per output byte that is the arithmetic of
+// `separable_blur_u8_striped` (the general path, which has no x86 SIMD), so
+// the bytes are identical. The Q8 weights sum to at most 256, so every
+// accumulator is at most 255 * 256 + 128 and fits in u16.
+// =============================================================================
+
+/// The symmetric 3x3 blur on AVX2: k=3 Gaussians that do not take the
+/// `[1, 2, 1] / 4` binomial path.
 #[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
+fn gaussian_blur_3x3_sym_u8_avx2<const C: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    kx: &[u8],
+    ky: &[u8],
+) {
+    gaussian_blur_sym_u8_avx2::<C, 1>(src, dst, rows, cols, kx, ky);
+}
+
+/// The symmetric 7x7 blur on AVX2.
+#[cfg(target_arch = "x86_64")]
 fn gaussian_blur_7x7_sym_u8_avx2<const C: usize>(
     src: &[u8],
     dst: &mut [u8],
@@ -1851,17 +1937,47 @@ fn gaussian_blur_7x7_sym_u8_avx2<const C: usize>(
     kx: &[u8],
     ky: &[u8],
 ) {
-    use rayon::prelude::*;
+    gaussian_blur_sym_u8_avx2::<C, 3>(src, dst, rows, cols, kx, ky);
+}
 
-    debug_assert_eq!(kx.len(), 7);
-    debug_assert_eq!(ky.len(), 7);
+/// Largest half-width the symmetric AVX2 blur takes (7x7).
+#[cfg(target_arch = "x86_64")]
+const SYM_MAX_HALF: usize = 3;
 
+/// The `HALF + 1` unique Q8 weights `[k0, .., k_HALF]` of a symmetric
+/// `2 * HALF + 1` kernel, widened to u16; entries past `HALF` are unused.
+#[cfg(target_arch = "x86_64")]
+fn sym_weights<const HALF: usize>(k: &[u8]) -> [u16; SYM_MAX_HALF + 1] {
+    debug_assert_eq!(k.len(), 2 * HALF + 1);
+    std::array::from_fn(|i| if i <= HALF { k[i] as u16 } else { 0 })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn gaussian_blur_sym_u8_avx2<const C: usize, const HALF: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    kx: &[u8],
+    ky: &[u8],
+) {
+    use crate::parallel::prelude::*;
+    const { assert!(HALF >= 1 && HALF <= SYM_MAX_HALF) };
+
+    let ksize = 2 * HALF + 1;
     let stride = cols * C;
-    const KSIZE: usize = 7;
-    const HALF: usize = 3;
     let padded_stride = (cols + 2 * HALF) * C;
+    let (wx, wy) = (sym_weights::<HALF>(kx), sym_weights::<HALF>(ky));
 
-    let nthreads = rayon::current_num_threads().max(1);
+    // 3x3 below `SERIAL_SYM3_BYTES`: one strip on the calling thread, since
+    // fanning a small frame out to every worker costs more than the blur. The
+    // 7x7 keeps its per-worker strips at every size (its mid-size frames gain
+    // from them).
+    let nthreads = if HALF == 1 && rows * cols * C < SERIAL_SYM3_BYTES {
+        1
+    } else {
+        crate::parallel::current_num_threads().max(1)
+    };
     let strip_h = rows.div_ceil(nthreads).max(1).min(rows);
     let strips: Vec<(usize, usize)> = (0..rows)
         .step_by(strip_h)
@@ -1872,19 +1988,19 @@ fn gaussian_blur_7x7_sym_u8_avx2<const C: usize>(
     strip_slices.par_iter_mut().zip(strips.par_iter()).for_each(
         |(strip_dst, &(out_start, out_end))| {
             // Zero-initialised: see `separable_blur_u8_striped`.
-            let mut ring: Vec<u8> = vec![0u8; KSIZE * stride];
+            let mut ring: Vec<u8> = vec![0u8; ksize * stride];
             let mut padded = vec![0u8; padded_stride];
             // SAFETY: the caller dispatched here after checking AVX2.
             unsafe {
-                blur7_strip_avx2::<C>(
+                blur_sym_strip_avx2::<C, HALF>(
                     src,
                     strip_dst,
                     out_start,
                     out_end,
                     rows,
                     cols,
-                    kx,
-                    ky,
+                    &wx,
+                    &wy,
                     &mut ring,
                     &mut padded,
                 )
@@ -1893,181 +2009,172 @@ fn gaussian_blur_7x7_sym_u8_avx2<const C: usize>(
     );
 }
 
-/// One output strip `[out_start, out_end)` of the symmetric 7x7 blur, with
-/// the caller's ring (`7 * cols * C` bytes) and padded-row (`(cols + 6) * C`
-/// bytes) buffers; every ring row is written before it is read.
+/// One output strip `[out_start, out_end)` of the symmetric blur, with the
+/// caller's ring (`(2 * HALF + 1) * cols * C` bytes) and padded-row
+/// (`(cols + 2 * HALF) * C` bytes) buffers; every ring row is written before
+/// it is read.
 ///
 /// # Safety
 ///
 /// The CPU must support AVX2.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn blur7_strip_avx2<const C: usize>(
+unsafe fn blur_sym_strip_avx2<const C: usize, const HALF: usize>(
     src: &[u8],
     strip_dst: &mut [u8],
     out_start: usize,
     out_end: usize,
     rows: usize,
     cols: usize,
-    kx: &[u8],
-    ky: &[u8],
+    wx: &[u16; SYM_MAX_HALF + 1],
+    wy: &[u16; SYM_MAX_HALF + 1],
     ring: &mut [u8],
     padded: &mut [u8],
 ) {
-    // Four unique weights: outer, mid-outer, mid-inner, center.
-    let (kx0, kx1, kx2, kx3) = (kx[0] as u16, kx[1] as u16, kx[2] as u16, kx[3] as u16);
-    let (ky0, ky1, ky2, ky3) = (ky[0] as u16, ky[1] as u16, ky[2] as u16, ky[3] as u16);
+    let ksize = 2 * HALF + 1;
     let stride = cols * C;
-    const KSIZE: usize = 7;
-    const HALF: usize = 3;
     let out_rows = out_end - out_start;
+    let slot_of = |r_abs: isize| r_abs.rem_euclid(ksize as isize) as usize;
 
-    for k in 0..KSIZE {
+    for k in 0..ksize {
         let r_abs = out_start as isize + k as isize - HALF as isize;
-        let slot = r_abs.rem_euclid(KSIZE as isize) as usize;
+        let slot = slot_of(r_abs);
         let dst_row = &mut ring[slot * stride..(slot + 1) * stride];
-        unsafe {
-            hpass_sym7_row_avx2::<C>(
-                src, r_abs, rows, cols, stride, kx0, kx1, kx2, kx3, padded, dst_row,
-            )
-        };
+        // SAFETY: AVX2 is guaranteed by this function's contract.
+        unsafe { hpass_sym_row_avx2::<C, HALF>(src, r_abs, rows, cols, wx, padded, dst_row) };
     }
 
     for oi in 0..out_rows {
         if oi > 0 {
             let r_new = out_start as isize + oi as isize + HALF as isize;
-            let slot = r_new.rem_euclid(KSIZE as isize) as usize;
+            let slot = slot_of(r_new);
             let dst_row = &mut ring[slot * stride..(slot + 1) * stride];
-            unsafe {
-                hpass_sym7_row_avx2::<C>(
-                    src, r_new, rows, cols, stride, kx0, kx1, kx2, kx3, padded, dst_row,
-                )
-            };
+            // SAFETY: AVX2 is guaranteed by this function's contract.
+            unsafe { hpass_sym_row_avx2::<C, HALF>(src, r_new, rows, cols, wx, padded, dst_row) };
         }
 
         let ring_ptr = ring.as_ptr();
-        let mut tap_ptrs: [*const u8; KSIZE] = [std::ptr::null(); KSIZE];
-        for (k, slot_ptr) in tap_ptrs.iter_mut().enumerate() {
+        let mut tap_ptrs = [std::ptr::null::<u8>(); 2 * SYM_MAX_HALF + 1];
+        for (k, slot_ptr) in tap_ptrs.iter_mut().take(ksize).enumerate() {
             let r_abs = out_start as isize + oi as isize - HALF as isize + k as isize;
-            let slot = r_abs.rem_euclid(KSIZE as isize) as usize;
-            *slot_ptr = unsafe { ring_ptr.add(slot * stride) };
+            // SAFETY: the slot is below `ksize`, so the row lies inside `ring`
+            // (`ksize * stride` bytes).
+            *slot_ptr = unsafe { ring_ptr.add(slot_of(r_abs) * stride) };
         }
 
         let out_row = &mut strip_dst[oi * stride..(oi + 1) * stride];
-        unsafe { vpass_sym7_row_avx2(&tap_ptrs, out_row.as_mut_ptr(), stride, ky0, ky1, ky2, ky3) };
+        // SAFETY: AVX2 is guaranteed by this function's contract; the first
+        // `ksize` tap pointers and `out_row` cover `stride` bytes.
+        unsafe { vpass_sym_row_avx2::<HALF>(&tap_ptrs, out_row.as_mut_ptr(), stride, wy) };
     }
 }
 
+/// `sum_t (row[-t] + row[+t]) * k_t + row[0] * k_HALF` on 32 bytes at a time,
+/// in u16 lanes, rounded Q8; `at(o)` loads the 32 bytes of tap offset `o` in
+/// `0..=2 * HALF`. Inlined into both passes.
+///
+/// # Safety
+///
+/// The CPU must support AVX2, and `at` must only perform in-bounds loads.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn vpass_sym7_row_avx2(
-    tap_ptrs: &[*const u8; 7],
+unsafe fn sym_q8_avx2<const HALF: usize>(
+    at: impl Fn(usize) -> std::arch::x86_64::__m256i,
+    w: &[u16; SYM_MAX_HALF + 1],
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    // Lane-symmetric unpack, so packus at the end restores byte order.
+    let widen = |v: __m256i| (_mm256_unpacklo_epi8(v, zero), _mm256_unpackhi_epi8(v, zero));
+    let (c_lo, c_hi) = widen(at(HALF));
+    let kc = _mm256_set1_epi16(w[HALF] as i16);
+    let mut acc_lo = _mm256_setzero_si256();
+    let mut acc_hi = _mm256_setzero_si256();
+    for (t, &wt) in w.iter().enumerate().take(HALF) {
+        let (a_lo, a_hi) = widen(at(t));
+        let (b_lo, b_hi) = widen(at(2 * HALF - t));
+        let kv = _mm256_set1_epi16(wt as i16);
+        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(_mm256_add_epi16(a_lo, b_lo), kv));
+        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(_mm256_add_epi16(a_hi, b_hi), kv));
+    }
+    acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(c_lo, kc));
+    acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(c_hi, kc));
+    let round = _mm256_set1_epi16(128);
+    acc_lo = _mm256_srli_epi16(_mm256_add_epi16(acc_lo, round), 8);
+    acc_hi = _mm256_srli_epi16(_mm256_add_epi16(acc_hi, round), 8);
+    _mm256_packus_epi16(acc_lo, acc_hi)
+}
+
+/// The scalar twin of [`sym_q8_avx2`] for one byte, for the row tails.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn sym_q8_scalar<const HALF: usize>(at: impl Fn(usize) -> u8, w: &[u16; SYM_MAX_HALF + 1]) -> u8 {
+    let mut acc = at(HALF) as u32 * w[HALF] as u32;
+    for (t, &wt) in w.iter().enumerate().take(HALF) {
+        acc += (at(t) as u32 + at(2 * HALF - t) as u32) * wt as u32;
+    }
+    ((acc + 128) >> 8) as u8
+}
+
+/// V-pass of one output row from the `2 * HALF + 1` ring rows in `tap_ptrs`.
+///
+/// # Safety
+///
+/// The CPU must support AVX2; the first `2 * HALF + 1` pointers and `dp` must
+/// each cover `stride` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn vpass_sym_row_avx2<const HALF: usize>(
+    tap_ptrs: &[*const u8; 2 * SYM_MAX_HALF + 1],
     dp: *mut u8,
     stride: usize,
-    k0: u16,
-    k1: u16,
-    k2: u16,
-    k3: u16,
+    w: &[u16; SYM_MAX_HALF + 1],
 ) {
     use std::arch::x86_64::*;
-    let t0 = tap_ptrs[0];
-    let t1 = tap_ptrs[1];
-    let t2 = tap_ptrs[2];
-    let t3 = tap_ptrs[3];
-    let t4 = tap_ptrs[4];
-    let t5 = tap_ptrs[5];
-    let t6 = tap_ptrs[6];
-
-    let zero = _mm256_setzero_si256();
-    let kv0 = _mm256_set1_epi16(k0 as i16);
-    let kv1 = _mm256_set1_epi16(k1 as i16);
-    let kv2 = _mm256_set1_epi16(k2 as i16);
-    let kv3 = _mm256_set1_epi16(k3 as i16);
-    let round = _mm256_set1_epi16(128);
-
     let bulk32 = stride & !31;
     let mut j = 0usize;
     while j < bulk32 {
-        let s0 = _mm256_loadu_si256(t0.add(j) as *const __m256i);
-        let s1 = _mm256_loadu_si256(t1.add(j) as *const __m256i);
-        let s2 = _mm256_loadu_si256(t2.add(j) as *const __m256i);
-        let s3 = _mm256_loadu_si256(t3.add(j) as *const __m256i);
-        let s4 = _mm256_loadu_si256(t4.add(j) as *const __m256i);
-        let s5 = _mm256_loadu_si256(t5.add(j) as *const __m256i);
-        let s6 = _mm256_loadu_si256(t6.add(j) as *const __m256i);
-
-        // Widen via lane-symmetric unpack so packus at the end restores order.
-        let s0_lo = _mm256_unpacklo_epi8(s0, zero);
-        let s0_hi = _mm256_unpackhi_epi8(s0, zero);
-        let s6_lo = _mm256_unpacklo_epi8(s6, zero);
-        let s6_hi = _mm256_unpackhi_epi8(s6, zero);
-        let s1_lo = _mm256_unpacklo_epi8(s1, zero);
-        let s1_hi = _mm256_unpackhi_epi8(s1, zero);
-        let s5_lo = _mm256_unpacklo_epi8(s5, zero);
-        let s5_hi = _mm256_unpackhi_epi8(s5, zero);
-        let s2_lo = _mm256_unpacklo_epi8(s2, zero);
-        let s2_hi = _mm256_unpackhi_epi8(s2, zero);
-        let s4_lo = _mm256_unpacklo_epi8(s4, zero);
-        let s4_hi = _mm256_unpackhi_epi8(s4, zero);
-        let s3_lo = _mm256_unpacklo_epi8(s3, zero);
-        let s3_hi = _mm256_unpackhi_epi8(s3, zero);
-
-        let p0_lo = _mm256_add_epi16(s0_lo, s6_lo);
-        let p0_hi = _mm256_add_epi16(s0_hi, s6_hi);
-        let p1_lo = _mm256_add_epi16(s1_lo, s5_lo);
-        let p1_hi = _mm256_add_epi16(s1_hi, s5_hi);
-        let p2_lo = _mm256_add_epi16(s2_lo, s4_lo);
-        let p2_hi = _mm256_add_epi16(s2_hi, s4_hi);
-
-        let mut acc_lo = _mm256_mullo_epi16(p0_lo, kv0);
-        let mut acc_hi = _mm256_mullo_epi16(p0_hi, kv0);
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(p1_lo, kv1));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(p1_hi, kv1));
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(p2_lo, kv2));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(p2_hi, kv2));
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(s3_lo, kv3));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(s3_hi, kv3));
-
-        // Round-to-nearest division by 256.
-        acc_lo = _mm256_srli_epi16(_mm256_add_epi16(acc_lo, round), 8);
-        acc_hi = _mm256_srli_epi16(_mm256_add_epi16(acc_hi, round), 8);
-
-        let packed = _mm256_packus_epi16(acc_lo, acc_hi);
-        _mm256_storeu_si256(dp.add(j) as *mut __m256i, packed);
+        // SAFETY: `j + 32 <= stride` and every tap row covers `stride` bytes.
+        let v = unsafe {
+            sym_q8_avx2::<HALF>(
+                |o| _mm256_loadu_si256(tap_ptrs[o].add(j) as *const __m256i),
+                w,
+            )
+        };
+        // SAFETY: `dp` covers `stride` bytes.
+        unsafe { _mm256_storeu_si256(dp.add(j) as *mut __m256i, v) };
         j += 32;
     }
     while j < stride {
-        let a = *t0.add(j) as u32 + *t6.add(j) as u32;
-        let b = *t1.add(j) as u32 + *t5.add(j) as u32;
-        let c = *t2.add(j) as u32 + *t4.add(j) as u32;
-        let d = *t3.add(j) as u32;
-        let acc = a * k0 as u32 + b * k1 as u32 + c * k2 as u32 + d * k3 as u32;
-        *dp.add(j) = ((acc + 128) >> 8) as u8;
+        // SAFETY: `j < stride` for every tap row and for `dp`.
+        unsafe { *dp.add(j) = sym_q8_scalar::<HALF>(|o| *tap_ptrs[o].add(j), w) };
         j += 1;
     }
 }
 
+/// H-pass of source row `src_row_abs` (clamped: replicate border) into
+/// `dst_row`, through the replicate-padded copy in `padded`.
+///
+/// # Safety
+///
+/// The CPU must support AVX2; `padded` must hold `(cols + 2 * HALF) * C`
+/// bytes and `dst_row` `cols * C`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
 #[inline]
-unsafe fn hpass_sym7_row_avx2<const C: usize>(
+unsafe fn hpass_sym_row_avx2<const C: usize, const HALF: usize>(
     src: &[u8],
     src_row_abs: isize,
     rows: usize,
     cols: usize,
-    stride: usize,
-    k0: u16,
-    k1: u16,
-    k2: u16,
-    k3: u16,
+    w: &[u16; SYM_MAX_HALF + 1],
     padded: &mut [u8],
     dst_row: &mut [u8],
 ) {
     use std::arch::x86_64::*;
-    const HALF: usize = 3;
-
+    let stride = cols * C;
     let src_r = src_row_abs.max(0).min(rows as isize - 1) as usize;
     let row_src = &src[src_r * stride..(src_r + 1) * stride];
     let first_px = &row_src[0..C];
@@ -2081,69 +2188,23 @@ unsafe fn hpass_sym7_row_avx2<const C: usize>(
 
     let pp = padded.as_ptr();
     let dp = dst_row.as_mut_ptr();
-    let zero = _mm256_setzero_si256();
-    let kv0 = _mm256_set1_epi16(k0 as i16);
-    let kv1 = _mm256_set1_epi16(k1 as i16);
-    let kv2 = _mm256_set1_epi16(k2 as i16);
-    let kv3 = _mm256_set1_epi16(k3 as i16);
-    let round = _mm256_set1_epi16(128);
-
     let bulk32 = stride & !31;
     let mut j = 0usize;
     while j < bulk32 {
-        let s_m3 = _mm256_loadu_si256(pp.add(j) as *const __m256i);
-        let s_m2 = _mm256_loadu_si256(pp.add(j + C) as *const __m256i);
-        let s_m1 = _mm256_loadu_si256(pp.add(j + 2 * C) as *const __m256i);
-        let s_p0 = _mm256_loadu_si256(pp.add(j + 3 * C) as *const __m256i);
-        let s_p1 = _mm256_loadu_si256(pp.add(j + 4 * C) as *const __m256i);
-        let s_p2 = _mm256_loadu_si256(pp.add(j + 5 * C) as *const __m256i);
-        let s_p3 = _mm256_loadu_si256(pp.add(j + 6 * C) as *const __m256i);
-
-        let m3_lo = _mm256_unpacklo_epi8(s_m3, zero);
-        let m3_hi = _mm256_unpackhi_epi8(s_m3, zero);
-        let p3_lo = _mm256_unpacklo_epi8(s_p3, zero);
-        let p3_hi = _mm256_unpackhi_epi8(s_p3, zero);
-        let m2_lo = _mm256_unpacklo_epi8(s_m2, zero);
-        let m2_hi = _mm256_unpackhi_epi8(s_m2, zero);
-        let p2_lo = _mm256_unpacklo_epi8(s_p2, zero);
-        let p2_hi = _mm256_unpackhi_epi8(s_p2, zero);
-        let m1_lo = _mm256_unpacklo_epi8(s_m1, zero);
-        let m1_hi = _mm256_unpackhi_epi8(s_m1, zero);
-        let p1_lo = _mm256_unpacklo_epi8(s_p1, zero);
-        let p1_hi = _mm256_unpackhi_epi8(s_p1, zero);
-        let p0_lo_w = _mm256_unpacklo_epi8(s_p0, zero);
-        let p0_hi_w = _mm256_unpackhi_epi8(s_p0, zero);
-
-        let pa_lo = _mm256_add_epi16(m3_lo, p3_lo);
-        let pa_hi = _mm256_add_epi16(m3_hi, p3_hi);
-        let pb_lo = _mm256_add_epi16(m2_lo, p2_lo);
-        let pb_hi = _mm256_add_epi16(m2_hi, p2_hi);
-        let pc_lo = _mm256_add_epi16(m1_lo, p1_lo);
-        let pc_hi = _mm256_add_epi16(m1_hi, p1_hi);
-
-        let mut acc_lo = _mm256_mullo_epi16(pa_lo, kv0);
-        let mut acc_hi = _mm256_mullo_epi16(pa_hi, kv0);
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(pb_lo, kv1));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(pb_hi, kv1));
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(pc_lo, kv2));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(pc_hi, kv2));
-        acc_lo = _mm256_add_epi16(acc_lo, _mm256_mullo_epi16(p0_lo_w, kv3));
-        acc_hi = _mm256_add_epi16(acc_hi, _mm256_mullo_epi16(p0_hi_w, kv3));
-
-        acc_lo = _mm256_srli_epi16(_mm256_add_epi16(acc_lo, round), 8);
-        acc_hi = _mm256_srli_epi16(_mm256_add_epi16(acc_hi, round), 8);
-
-        let packed = _mm256_packus_epi16(acc_lo, acc_hi);
-        _mm256_storeu_si256(dp.add(j) as *mut __m256i, packed);
+        // SAFETY: tap `o` reads `pp[j + o*C .. j + o*C + 32]`, inside `padded`
+        // since `j + 32 <= stride` and `o * C <= 2 * HALF * C`.
+        let v = unsafe {
+            sym_q8_avx2::<HALF>(
+                |o| _mm256_loadu_si256(pp.add(j + o * C) as *const __m256i),
+                w,
+            )
+        };
+        // SAFETY: `dst_row` covers `stride` bytes.
+        unsafe { _mm256_storeu_si256(dp.add(j) as *mut __m256i, v) };
         j += 32;
     }
     while j < stride {
-        let a = *pp.add(j) as u32 + *pp.add(j + 6 * C) as u32;
-        let b = *pp.add(j + C) as u32 + *pp.add(j + 5 * C) as u32;
-        let c = *pp.add(j + 2 * C) as u32 + *pp.add(j + 4 * C) as u32;
-        let d = *pp.add(j + 3 * C) as u32;
-        let acc = a * k0 as u32 + b * k1 as u32 + c * k2 as u32 + d * k3 as u32;
-        *dp.add(j) = ((acc + 128) >> 8) as u8;
+        dst_row[j] = sym_q8_scalar::<HALF>(|o| padded[j + o * C], w);
         j += 1;
     }
 }
@@ -2151,6 +2212,100 @@ unsafe fn hpass_sym7_row_avx2<const C: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Through the public entry point, on a frame above `SERIAL_SYM3_BYTES`
+    /// (so the frame is split into strips, each priming its own ring): the
+    /// symmetric AVX2 dispatch gives the general path's bytes.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn gaussian_blur_u8_sym_dispatch_matches_general_on_large_frames() -> Result<(), ImageError> {
+        fn check<const C: usize>(k: usize, sx: f32, sy: f32) -> Result<(), ImageError> {
+            let size = ImageSize {
+                width: 601,
+                height: 450,
+            };
+            let n = size.width * size.height * C;
+            let px: Vec<u8> = (0..n).map(|i| ((i * 2654435761usize) >> 9) as u8).collect();
+            let src = Image::<u8, C>::new(size, px)?;
+            let mut dst = Image::<u8, C>::from_size_val(size, 0)?;
+            gaussian_blur_u8(&src, &mut dst, (k, k), (sx, sy))?;
+            let ikx = quantize_kernel_256(&kernels::gaussian_kernel_1d(k, sx));
+            let iky = quantize_kernel_256(&kernels::gaussian_kernel_1d(k, sy));
+            let mut want = vec![0u8; n];
+            separable_blur_u8_striped(
+                src.as_slice(),
+                &mut want,
+                size.height,
+                size.width,
+                C,
+                &ikx,
+                k / 2,
+                &iky,
+                k / 2,
+            );
+            assert_eq!(
+                dst.as_slice(),
+                want.as_slice(),
+                "k {k} sigma ({sx}, {sy}) C {C}"
+            );
+            Ok(())
+        }
+        const { assert!(601 * 450 >= SERIAL_SYM3_BYTES) };
+        // A pinned pool, so the frame is split into strips on any runner.
+        let pool = crate::parallel::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("thread pool");
+        pool.install(|| {
+            for (k, sx, sy) in [(3, 2.0, 2.0), (3, 0.3, 1.5), (7, 1.5, 1.5), (7, 2.0, 0.8)] {
+                check::<1>(k, sx, sy)?;
+                check::<3>(k, sx, sy)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The AVX2 symmetric 3x3 and 7x7 paths (one generic implementation) must
+    /// give the general Q8 path's bytes, for widths below and above one 32-byte
+    /// vector, 1-px rows/columns, C = 1/3/4.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn gaussian_blur_sym_avx2_matches_general_q8() {
+        if !crate::simd::cpu_features().has_avx2 {
+            return;
+        }
+        fn check<const C: usize>(w: usize, h: usize, sigma: f32) {
+            let n = w * h * C;
+            let src: Vec<u8> = (0..n).map(|i| ((i * 2654435761usize) >> 9) as u8).collect();
+            let k = quantize_kernel_256(&kernels::gaussian_kernel_1d(3, sigma));
+            let mut simd = vec![0u8; n];
+            let mut general = vec![0u8; n];
+            gaussian_blur_3x3_sym_u8_avx2::<C>(&src, &mut simd, h, w, &k, &k);
+            separable_blur_u8_striped(&src, &mut general, h, w, C, &k, 1, &k, 1);
+            assert_eq!(simd, general, "3x3 {w}x{h}x{C} sigma {sigma}");
+
+            let k7 = quantize_kernel_256(&kernels::gaussian_kernel_1d(7, sigma));
+            gaussian_blur_7x7_sym_u8_avx2::<C>(&src, &mut simd, h, w, &k7, &k7);
+            separable_blur_u8_striped(&src, &mut general, h, w, C, &k7, 3, &k7, 3);
+            assert_eq!(simd, general, "7x7 {w}x{h}x{C} sigma {sigma}");
+        }
+        for sigma in [0.6f32, 1.0, 1.2, 2.0] {
+            for (w, h) in [
+                (1usize, 1usize),
+                (1, 7),
+                (7, 1),
+                (5, 4),
+                (31, 9),
+                (33, 17),
+                (67, 43),
+                (161, 97),
+            ] {
+                check::<1>(w, h, sigma);
+                check::<3>(w, h, sigma);
+                check::<4>(w, h, sigma);
+            }
+        }
+    }
 
     /// Independent per-pixel Scharr for one channel: every output reads its
     /// nine taps with replicated borders and adds the products in `dy`-major
@@ -2281,102 +2436,180 @@ mod tests {
         Ok(())
     }
 
-    /// Verify the 3x3 binomial fast path (reuses 5x5 helpers) stays within ≤2 LSB
-    /// of the general Q8+Q8 separable path for random data. Tests C=1 and C=3,
-    /// odd-width non-multiple-of-16 (exercises vector + scalar-tail), and borders.
-    #[cfg(target_arch = "aarch64")]
+    /// The 3x3 binomial fast path is 0 to 2 LSB above the general Q8+Q8
+    /// separable path with the binomial's own weights `[64, 128, 64]` (the
+    /// bound the `gaussian_blur_u8` rustdoc states), for random data, C = 1
+    /// and 3, widths that are not a multiple of the vector width (vector body
+    /// + scalar tail) and the borders.
     #[test]
     fn test_gaussian_blur_3x3_binomial_matches_general() {
-        for (rows, cols, c_label) in [(37usize, 83usize, "C=1"), (17usize, 45usize, "C=3")] {
-            let channels = if c_label == "C=1" { 1 } else { 3 };
-            let n = rows * cols * channels;
-            let mut src = vec![0u8; n];
-            for (i, v) in src.iter_mut().enumerate() {
-                *v = ((i.wrapping_mul(2654435761)) >> 24) as u8;
-            }
-
-            // Binomial fast path via gaussian_blur_3x3_binomial_u8 (same function
-            // used by the k=3 dispatch).
+        fn check<const C: usize>(rows: usize, cols: usize) {
+            let Some(binomial) = binomial3_cpu::<C>() else {
+                eprintln!("skipped: this CPU runs no binomial path");
+                return;
+            };
+            let n = rows * cols * C;
+            let src: Vec<u8> = (0..n)
+                .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+                .collect();
             let mut binom = vec![0u8; n];
-            if channels == 1 {
-                gaussian_blur_3x3_binomial_u8::<1>(&src, &mut binom, rows, cols);
-            } else {
-                gaussian_blur_3x3_binomial_u8::<3>(&src, &mut binom, rows, cols);
+            binomial(&src, &mut binom, rows, cols);
+
+            let k = BINOMIAL3_Q8;
+            let mut general = vec![0u8; n];
+            separable_blur_u8_striped(&src, &mut general, rows, cols, C, &k, 1, &k, 1);
+
+            // Each pass of halving adds is 0 or 1 above the Q8 pass, which
+            // rounds to nearest: two passes are 0 to 2 above.
+            for (i, (&b, &g)) in binom.iter().zip(&general).enumerate() {
+                assert!(
+                    (0..=2).contains(&(b as i16 - g as i16)),
+                    "3x3 binomial {b} vs general Q8+Q8 {g} at byte {i} (C={C})"
+                );
             }
+        }
+        check::<1>(37, 83);
+        check::<3>(17, 45);
+    }
 
-            // General Q8+Q8 path with the [1,2,1]/4 kernel quantized to Q8.
-            let sx = 0.85f32; // natural sigma for [1,2,1]/4
-            let ikx = quantize_kernel_256(&kernels::gaussian_kernel_1d(3, sx));
-            let iky = ikx.clone();
-            let mut r#gen = vec![0u8; n];
-            separable_blur_u8_striped(&src, &mut r#gen, rows, cols, channels, &ikx, 1, &iky, 1);
+    /// Blurs a `width`x`height` ramp at sigma 0.85, the binomial's own
+    /// kernel, through the public entry point.
+    fn blur_3x3_binomial(width: usize, height: usize) -> Result<(), ImageError> {
+        let size = ImageSize { width, height };
+        let px = (0..width * height).map(|i| (i * 50) as u8).collect();
+        let src = Image::<u8, 1>::new(size, px)?;
+        let mut dst = Image::<u8, 1>::from_size_val(size, 0u8)?;
+        assert_eq!(blur_u8_path(3, 3, 0.85, 0.85), BlurU8Path::Binomial3);
+        gaussian_blur_u8(&src, &mut dst, (3, 3), (0.85, 0.85))
+    }
 
-            // The halving-add vrhadd path computes (a+2b+c+3)/4 (rounded up);
-            // the Q8 path computes (a+2b+c+2)/4 with different rounding.
-            // Allow ≤2 LSB difference on any pixel.
-            let max_diff = binom
-                .iter()
-                .zip(r#gen.iter())
-                .map(|(&a, &b)| (a as i16 - b as i16).unsigned_abs())
-                .max()
-                .unwrap_or(0);
-            assert!(
-                max_diff <= 2,
-                "3x3 binomial vs general Q8+Q8 max diff {max_diff} > 2 LSB ({c_label})"
+    /// 1-column image must not panic in the 3x3 binomial H-pass, where this
+    /// CPU runs one: with stride == C the "right neighbor" access src[C+c]
+    /// would be out of bounds.
+    #[test]
+    fn test_gaussian_blur_3x3_binomial_1col() -> Result<(), ImageError> {
+        blur_3x3_binomial(1, 5)
+    }
+
+    /// 1-row image must not panic in the 3x3 binomial V-pass, where this CPU
+    /// runs one.
+    #[test]
+    fn test_gaussian_blur_3x3_binomial_1row() -> Result<(), ImageError> {
+        blur_3x3_binomial(5, 1)
+    }
+
+    /// The 3-tap kernels are the sampled, normalised Gaussian `exp(-x²/2σ²)`
+    /// at x = -1, 0, 1 (values to 4 decimals). Their Q8 side weights are
+    /// within half a step (1/512) of them; the centre weight, which takes up
+    /// the side weights' rounding so the sum is 256, within one step.
+    #[test]
+    fn gaussian_kernel_3_matches_reference() {
+        for (sigma, want) in [
+            (0.6f32, [0.1664f32, 0.6672, 0.1664]),
+            (0.7, [0.2095, 0.5811, 0.2095]),
+            (1.0, [0.2741, 0.4519, 0.2741]),
+            (1.2, [0.2928, 0.4144, 0.2928]),
+        ] {
+            let k = kernels::gaussian_kernel_1d(3, sigma);
+            let q = gaussian_kernel_q8::<3>(sigma);
+            for i in 0..3 {
+                assert!(
+                    (k[i] - want[i]).abs() < 5e-5,
+                    "sigma {sigma} tap {i}: {} vs {}",
+                    k[i],
+                    want[i]
+                );
+                let step = if i == 1 { 1.0 / 256.0 } else { 1.0 / 512.0 };
+                assert!(
+                    (q[i] as f32 / 256.0 - want[i]).abs() <= step + 5e-5,
+                    "sigma {sigma} tap {i}: Q8 {} vs {}",
+                    q[i],
+                    want[i]
+                );
+            }
+        }
+    }
+
+    /// The stack Q8 kernels that pick the blur path are the bytes of the
+    /// allocating `quantize_kernel_256(&gaussian_kernel_1d(..))` that the
+    /// general path blurs with, over a dense sigma sweep and extreme sigmas.
+    #[test]
+    fn gaussian_kernel_q8_matches_quantize_kernel_256() {
+        let sweep = (1..=40_000).map(|i| i as f32 * 1e-4);
+        for sigma in sweep.chain([0.0, 10.0, 100.0, 1e6, f32::MAX]) {
+            let want3 = quantize_kernel_256(&kernels::gaussian_kernel_1d(3, sigma));
+            assert_eq!(
+                gaussian_kernel_q8::<3>(sigma)[..],
+                want3[..],
+                "sigma {sigma}"
+            );
+            let want7 = quantize_kernel_256(&kernels::gaussian_kernel_1d(7, sigma));
+            assert_eq!(gaussian_kernel_7_q8(sigma)[..], want7[..], "sigma {sigma}");
+        }
+    }
+
+    /// `blur_u8_path` takes the binomial only for a 3x3 kernel whose two Q8
+    /// kernels are `[64, 128, 64]`: one sigma interval around 0.85, and no
+    /// other kernel size or sigma.
+    #[test]
+    fn blur_u8_path_binomial_only_for_its_kernel() {
+        let mut binomial = Vec::new();
+        for i in 0..=10_000 {
+            let sigma = 0.5 + i as f32 * 1e-4;
+            let path = blur_u8_path(3, 3, sigma, sigma);
+            let exact = gaussian_kernel_q8::<3>(sigma) == BINOMIAL3_Q8;
+            assert_eq!(path == BlurU8Path::Binomial3, exact, "sigma {sigma}");
+            if exact {
+                binomial.push((i, sigma));
+            }
+        }
+        let ((first, lo), (last, hi)) = (binomial[0], binomial[binomial.len() - 1]);
+        assert_eq!(binomial.len(), last - first + 1, "one sigma interval");
+        assert!(lo > 0.83 && hi < 0.87, "binomial sigmas [{lo}, {hi}]");
+        for (kx, ky, sx, sy) in [
+            (3, 3, 0.85, 1.0),
+            (3, 3, 1.0, 0.85),
+            (3, 3, 0.6, 0.6),
+            (3, 3, 1.0, 1.0),
+            (3, 3, 1.2, 1.2),
+            (3, 5, 0.85, 0.85),
+            (5, 3, 0.85, 0.85),
+            (5, 5, 0.85, 0.85),
+        ] {
+            assert_eq!(
+                blur_u8_path(kx, ky, sx, sy),
+                BlurU8Path::GeneralQ8,
+                "k ({kx}, {ky}) sigma ({sx}, {sy})"
             );
         }
     }
 
-    /// 1-column image must not panic in the 3x3 binomial H-pass (guards src[C+c] OOB).
-    #[cfg(target_arch = "aarch64")]
+    /// A 3x3 blur follows sigma: a blurred impulse matches the f32
+    /// `gaussian_blur` with the same arguments to within 2 levels at every
+    /// pixel, for sigmas across [0.6, 1.2], the binomial's 0.85 included.
     #[test]
-    fn test_gaussian_blur_3x3_binomial_1col() -> Result<(), ImageError> {
-        // rows=5, cols=1: stride==C==1, the "right neighbor" access src[C+c] would OOB.
-        let rows = 5usize;
-        let cols = 1usize;
-        let src_data: Vec<u8> = (0..rows).map(|i| (i * 50) as u8).collect();
-        let src = Image::<u8, 1>::new(
-            ImageSize {
-                width: cols,
-                height: rows,
-            },
-            src_data,
-        )?;
-        let mut dst = Image::<u8, 1>::from_size_val(
-            ImageSize {
-                width: cols,
-                height: rows,
-            },
-            0u8,
-        )?;
-        // Must not panic.
-        gaussian_blur_u8(&src, &mut dst, (3, 3), (1.0, 1.0))?;
-        Ok(())
-    }
-
-    /// 1-row image must not panic in the 3x3 binomial V-pass.
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn test_gaussian_blur_3x3_binomial_1row() -> Result<(), ImageError> {
-        let rows = 1usize;
-        let cols = 5usize;
-        let src_data: Vec<u8> = (0..cols).map(|i| (i * 50) as u8).collect();
-        let src = Image::<u8, 1>::new(
-            ImageSize {
-                width: cols,
-                height: rows,
-            },
-            src_data,
-        )?;
-        let mut dst = Image::<u8, 1>::from_size_val(
-            ImageSize {
-                width: cols,
-                height: rows,
-            },
-            0u8,
-        )?;
-        // Must not panic.
-        gaussian_blur_u8(&src, &mut dst, (3, 3), (1.0, 1.0))?;
+    fn gaussian_blur_u8_k3_follows_sigma() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 9,
+            height: 9,
+        };
+        let mut px = vec![0u8; 81];
+        px[40] = 255;
+        let src = Image::<u8, 1>::new(size, px.clone())?;
+        let srcf = Image::<f32, 1>::new(size, px.iter().map(|&v| v as f32).collect())?;
+        let sigmas = (0..=12).map(|i| 0.6 + i as f32 * 0.05).chain([0.85]);
+        for sigma in sigmas {
+            let mut dst = Image::<u8, 1>::from_size_val(size, 0)?;
+            gaussian_blur_u8(&src, &mut dst, (3, 3), (sigma, sigma))?;
+            let mut dstf = Image::<f32, 1>::from_size_val(size, 0.0)?;
+            gaussian_blur(&srcf, &mut dstf, (3, 3), (sigma, sigma))?;
+            for (i, (&u, &f)) in dst.as_slice().iter().zip(dstf.as_slice()).enumerate() {
+                assert!(
+                    (u as f32 - f).abs() <= 2.0,
+                    "sigma {sigma}, pixel {i}: u8 {u} vs f32 {f}"
+                );
+            }
+        }
         Ok(())
     }
 
