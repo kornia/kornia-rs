@@ -118,8 +118,12 @@ impl FastDetector {
         const RP: [isize; 16] = [0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1];
         const CP: [isize; 16] = [3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1, 0, 1, 2, 3];
 
-        // An arc of n on the 16-ring covers at least ⌊n/4⌋ of the 4 cardinals.
+        // An arc of n on the 16-ring covers at least ⌊n/4⌋ neighbouring cardinals.
+        // Bit `m` is set if the cardinals in the 4-bit set `m` can belong to one.
         let min_card = self.arc_length / 4;
+        let arc_cardinals = (0..16u32)
+            .filter(|m| (0..4).any(|s| (0..min_card).all(|k| m >> ((s + k) % 4) & 1 == 1)))
+            .fold(0u32, |set, m| set | 1 << m);
 
         corner_response[3 * width..(height - 3) * width]
             .par_chunks_mut(width)
@@ -136,20 +140,17 @@ impl FastDetector {
                     let lower_threshold = curr_pixel - self.threshold;
                     let upper_threshold = curr_pixel + self.threshold;
 
-                    let mut speed_sum_b = 0;
-                    let mut speed_sum_d = 0;
+                    let mut bright = 0u32;
+                    let mut dark = 0u32;
 
-                    for &k in &[0, 4, 8, 12] {
+                    for (bit, k) in [0, 4, 8, 12].into_iter().enumerate() {
                         let ik =
                             ((y as isize + RP[k]) * width as isize + (x as isize + CP[k])) as usize;
                         let ring_pixel = src_slice[ik];
-                        if ring_pixel > upper_threshold {
-                            speed_sum_b += 1;
-                        } else if ring_pixel < lower_threshold {
-                            speed_sum_d += 1;
-                        }
+                        bright |= u32::from(ring_pixel > upper_threshold) << bit;
+                        dark |= u32::from(ring_pixel < lower_threshold) << bit;
                     }
-                    if speed_sum_d < min_card && speed_sum_b < min_card {
+                    if (arc_cardinals >> bright | arc_cardinals >> dark) & 1 == 0 {
                         row[ix] = 0.0;
                         continue;
                     }
@@ -1369,32 +1370,7 @@ mod tests {
         }
         Ok(())
     }
-}
 
-#[cfg(test)]
-mod small_image_tests {
-    use super::*;
-
-    /// Regression: images narrower/shorter than 7 px underflowed
-    /// `width - 3` / `height - 3` (in release the u8 SIMD block loop then ran
-    /// out of bounds).
-    #[test]
-    fn corner_response_on_tiny_images() -> Result<(), ImageError> {
-        for (w, h) in [(1, 1), (5, 20), (20, 5), (6, 6), (7, 7)] {
-            let size = ImageSize {
-                width: w,
-                height: h,
-            };
-            let mut det = FastDetector::new(size, 0.1, 9, 1)?;
-            let src = Image::<u8, 1>::from_size_val(size, 100)?;
-            let resp = det.compute_corner_response_u8(&src);
-            assert!(resp.as_slice().iter().all(|&v| v == 0.0));
-            let srcf = Image::<f32, 1>::from_size_val(size, 0.5)?;
-            let resp = det.compute_corner_response(&srcf);
-            assert!(resp.as_slice().iter().all(|&v| v == 0.0));
-        }
-        Ok(())
-    }
     /// FAST-n from its definition: the summed absolute ring differences where
     /// `n` adjacent ring pixels are all brighter or all darker than the center
     /// by more than `threshold`, else 0. Pixels are whole numbers, so exact.
@@ -1452,6 +1428,32 @@ mod small_image_tests {
             counts[7..12].is_sorted_by(|a, b| a > b) && counts[11] > 0,
             "{counts:?}"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod small_image_tests {
+    use super::*;
+
+    /// Regression: images narrower/shorter than 7 px underflowed
+    /// `width - 3` / `height - 3` (in release the u8 SIMD block loop then ran
+    /// out of bounds).
+    #[test]
+    fn corner_response_on_tiny_images() -> Result<(), ImageError> {
+        for (w, h) in [(1, 1), (5, 20), (20, 5), (6, 6), (7, 7)] {
+            let size = ImageSize {
+                width: w,
+                height: h,
+            };
+            let mut det = FastDetector::new(size, 0.1, 9, 1)?;
+            let src = Image::<u8, 1>::from_size_val(size, 100)?;
+            let resp = det.compute_corner_response_u8(&src);
+            assert!(resp.as_slice().iter().all(|&v| v == 0.0));
+            let srcf = Image::<f32, 1>::from_size_val(size, 0.5)?;
+            let resp = det.compute_corner_response(&srcf);
+            assert!(resp.as_slice().iter().all(|&v| v == 0.0));
+        }
         Ok(())
     }
 }
