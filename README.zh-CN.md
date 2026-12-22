@@ -119,7 +119,7 @@ pip install kornia-rs
 
 仅暴露了 Rust API 的子集。详见 [kornia 文档](https://kornia.readthedocs.io/en/stable/)，了解 `kornia-rs` Python 模块中暴露的函数和对象。
 
-`kornia-rs` 库在 free-threaded Python 构建下是线程安全的。
+您可以从多个线程同时调用 `kornia-rs`，在 free-threaded Python 构建下也可以。大多数函数直接读取 NumPy 数组，并在运行期间释放 GIL，因此在调用返回之前，其他线程不得写入输入数组或调整其大小，也不得使用 `out=` 数组。
 
 ## 示例：图像处理
 
