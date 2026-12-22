@@ -8,11 +8,10 @@ on:
     paths:
       - "crates/**"
       - "examples/**"
+      - "kornia-py/**/*.rs"
       - "kornia-py/Cargo.toml"
-      - "kornia-py/src/**"
+      - "kornia-cpp/**/*.rs"
       - "kornia-cpp/Cargo.toml"
-      - "kornia-cpp/build.rs"
-      - "kornia-cpp/src/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "pixi.toml"
@@ -177,64 +176,40 @@ jobs:
 
   msrv-check:
     name: Check - MSRV
-    # Builds with exactly the root Cargo.toml `rust-version`, read from the
-    # manifest so the two cannot drift: a Cargo.lock update that needs a newer
-    # compiler fails here. `examples/*` are left out: they are not published,
-    # and rerun 0.46 needs Rust 1.98.
+    # Builds the crates and bindings with exactly the root `rust-version`, so a
+    # change that needs a newer compiler fails until that number is raised too.
+    # The examples are left out: they are not published, and some need a newer
+    # compiler.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Builds third-party code and never pushes.
           persist-credentials: false
 
-      - name: Read rust-version from Cargo.toml
-        id: msrv
-        run: |
-          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
-          import re, sys, tomllib
-          with open("Cargo.toml", "rb") as f:
-              version = tomllib.load(f).get("workspace", {}).get("package", {}).get("rust-version")
-          if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+(\.\d+)?", version):
-              sys.exit(f"::error file=Cargo.toml::[workspace.package] rust-version is missing or malformed: {version!r}")
-          # Cargo reads "1.95" as 1.95.0: install that release, not the newest 1.95.x.
-          print(f"toolchain={version if version.count('.') == 2 else version + '.0'}")
-          EOF
-
-      # The `toolchain` input overrides the ref's default (stable).
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: ${{ steps.msrv.outputs.toolchain }}
-
       - uses: ./.github/actions/setup-rust-cache
+        with:
+          with-sccache: "false"
 
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.73.0
           cache: false
 
-      - name: Check with the MSRV toolchain
-        env:
-          MSRV: ${{ steps.msrv.outputs.toolchain }}
-        # pixi provides the system libraries behind `--features ci` (gstreamer,
-        # nasm) but also its own newer Rust, so the MSRV toolchain goes first
-        # on PATH and the versions are asserted before building.
+      - name: Check with the declared rust-version
+        # pixi provides the system libraries but also puts its own Rust first
+        # on PATH, where `cargo` would find that rustc even under `rustup run`.
+        # So call cargo by absolute path and set RUSTC after the pixi hook.
         run: |
+          msrv=$(sed -nE 's/^rust-version = "([0-9]+\.[0-9]+(\.[0-9]+)?)"$/\1/p' Cargo.toml)
+          # To cargo 1.N means 1.N.0; to rustup it means the newest 1.N patch.
+          [[ $msrv == *.*.* ]] || msrv+=.0
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          cargo=$(rustup which --toolchain "$msrv" cargo)
+          rustc=$(rustup which --toolchain "$msrv" rustc)
           eval "$(pixi shell-hook)"
-          msrv_cargo=$(rustup which --toolchain "$MSRV" cargo)
-          export PATH="$(dirname "$msrv_cargo"):$PATH"
-          for tool in rustc cargo; do
-            "$tool" -V | grep -q "^$tool $MSRV " || {
-              echo "::error::$tool is $("$tool" -V), expected $MSRV"
-              exit 1
-            }
-          done
-          cargo check --locked --all-targets --features ci,kornia-algebra/approx
-          cargo check --locked --all-targets -p kornia-py -p kornia-cpp -p kornia-algebra-libm-parity
-
-      - name: Show sccache stats
-        if: always()
-        run: |
-          "$SCCACHE_PATH" --show-stats 2>&1 || echo "::warning::sccache stats unavailable - server may have exited"
+          export RUSTC="$rustc"
+          "$cargo" check --locked --all-targets --features ci,kornia-algebra/approx -p 'kornia*'
 
   cross-platform-check-macos:
     name: Check - macOS
