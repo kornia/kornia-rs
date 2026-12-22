@@ -31,6 +31,10 @@ name = "bench_pnp"
 
 [[bench]]
 harness = false
+name = "bench_sqpnp"
+
+[[bench]]
+harness = false
 name = "bench_ransac_driver"
 
 [[bench]]
@@ -72,11 +76,6 @@ name = "bench_affine_ba"
 [[bench]]
 harness = false
 name = "bench_dense_llt"
-
-[[bench]]
-harness = false
-name = "bench_sqpnp"
-required-features = ["testing"]
 
 [dependencies]
 bincode = { workspace = true }
@@ -133,8 +132,6 @@ rayon = [
   "kornia-imgproc/rayon",
   "kornia-tensor?/rayon",
 ]
-# Exposes `test_utils` so the benchmarks use the same scenes as the unit tests.
-testing = []
 
 [lints.rust]
 # Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
