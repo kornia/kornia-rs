@@ -15,8 +15,8 @@
 //!
 //! Beyond the paper, a flat target gets one more start: the best pose with its tilt mirrored about
 //! the line of sight. On small noisy flat targets of 20 points the search missed the lowest minimum
-//! in 1 to 2 % of the scenes without it and in none of 1,200 with it. It is not a guarantee: with
-//! four or five points about one scene in 1,000 still ends in the wrong minimum.
+//! in 1 to 2 % of the scenes without it and in none of 3,000 with it. It is not a guarantee: with
+//! four or five points it still missed in up to 2 of 3,000 scenes.
 //!
 //! # When to use it
 //!
@@ -24,7 +24,7 @@
 //! is small in the image or noisy. There a pose from three points often picks the wrong tilt, and
 //! [EPnP](crate::pnp::epnp) does not handle flat targets. For 20 points on a 2 m square 20 m away
 //! (f = 800 px, 1 px noise) the rotation is off by more than 5° in 16 % of the scenes, against
-//! 31 % with P3P in RANSAC, at 2 to 3 times the time. `benches/bench_sqpnp.rs` measures this.
+//! 27 % with P3P in RANSAC, at 2 to 3 times the time. `benchmarks.md` in this crate has the table.
 //!
 //! Use something else when
 //! - there may be outliers: every match counts, so one bad match ruins the pose. Call
