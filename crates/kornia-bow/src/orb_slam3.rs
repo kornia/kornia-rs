@@ -200,7 +200,7 @@ fn build_vocabulary(nodes: &[DbowNode]) -> BowResult<OrbVocabulary> {
             }
         }
 
-        // Real ORBvoc nodes are full, so this only matters for unbalanced DBoW2 trees.
+        // Only matters for nodes with fewer than `ORB_BRANCHING` children.
         block.pad_unused_slots(n_children);
 
         if block_idx as usize >= blocks.len() {
