@@ -256,7 +256,8 @@ AMD Ryzen 5 3550H (x86_64), Ubuntu on WSL2, Rust 1.98.1 `--release`, OpenCV 5.1.
 one pinned core, best of ten runs on a laptop, so treat the times as indicative.
 
 ```sh
-RAYON_NUM_THREADS=1 taskset -c 2 cargo bench -p kornia-imgproc --features opencv_bench --bench bench_box_sum
+RAYON_NUM_THREADS=1 taskset -c 2 cargo bench -p kornia-imgproc --features opencv_bench --bench bench_box_sum -- \
+  --warm-up-time 0.1 --measurement-time 0.3 --sample-size 10
 ```
 
 | Window | `box_sum_u8` ms | OpenCV sum ms | `box_mean_u8` ms | OpenCV mean ms |
