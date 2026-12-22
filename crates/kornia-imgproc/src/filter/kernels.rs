@@ -152,7 +152,8 @@ pub fn normalized_scharr_kernel3() -> ([[f32; 3]; 3], [[f32; 3]; 3]) {
 ///
 /// # Returns
 ///
-/// A kernels-sized vector of the kernels.
+/// The full width in pixels of each of the `kernels` boxes. The widths are odd, so a box of
+/// width `w` has radius `w / 2`.
 pub fn box_blur_fast_kernels_1d(sigma: f32, kernels: u8) -> Vec<usize> {
     let n = kernels as f32;
     let ideal_size = (12.0 * sigma * sigma / n + 1.0).sqrt();

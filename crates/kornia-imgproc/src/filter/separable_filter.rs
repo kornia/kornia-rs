@@ -224,12 +224,6 @@ pub(crate) fn fast_horizontal_filter<const C: usize>(
         let transposed_c = r;
         let transposed_pix_offset = transposed_r * src.rows() * C + transposed_c * C + ch;
 
-        // A width-one pass only transposes. Copy the value without arithmetic.
-        if half_kernel_x_size == 0 {
-            dst_data[transposed_pix_offset] = *source_pixel;
-            continue;
-        }
-
         if c == 0 {
             row_acc[ch] = *source_pixel * (half_kernel_x_size + 1) as f32;
             for pix_diff in &kernel_pix_offset_diffs {
