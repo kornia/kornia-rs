@@ -24,6 +24,21 @@ pub struct FastDetector {
     taken: Vec<bool>,
 }
 
+/// Response of one raw score unit. Every path multiplies by this constant, so a
+/// score has the same bits in every column.
+const SCORE_SCALE: f32 = 1.0 / 255.0;
+
+/// Whether the 16-pixel SIMD block may run. It computes FAST-9 only; other arc
+/// lengths take [`fast_score_scalar`] for every pixel.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn use_simd_block(arc_length: usize) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    let simd = true;
+    #[cfg(target_arch = "x86_64")]
+    let simd = crate::simd::cpu_features().has_avx2;
+    simd && arc_length == 9
+}
+
 /// Whether a `width x height` image has a pixel whose full 16-pixel
 /// Bresenham ring (radius 3) is inside the image. Smaller images have no
 /// corner candidates, and the corner-response loops' `width - 3` /
@@ -192,6 +207,7 @@ impl FastDetector {
     /// Reads pixels directly from a u8 source, avoiding a full image u8→f32 pass.
     /// Threshold is interpreted as a 0..1 fraction and rounded to the nearest u8.
     /// The output response image remains f32 so downstream NMS ranking is unchanged.
+    /// See [`fast_detect_rows_u8`] for the response and the speed per arc length.
     pub fn compute_corner_response_u8(&mut self, src: &Image<u8, 1>) -> &Image<f32, 1> {
         let src_slice = src.as_slice();
         let width = src.width();
@@ -209,13 +225,9 @@ impl FastDetector {
         // Flat pixel-stride offsets for each ring position; computed once per image.
         let ring: [isize; 16] = std::array::from_fn(|k| RP[k] * width as isize + CP[k]);
 
-        // Hoist runtime feature checks out of the rayon row closure: env-var
-        // lookups + atomic loads are cheap individually but compound across
-        // O(rows) tasks. Resolved once here and captured by reference.
-        #[cfg(target_arch = "aarch64")]
-        let use_neon = std::env::var("KORNIA_FAST_NEON").map_or(true, |v| v != "0");
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = crate::simd::cpu_features().has_avx2;
+        // Resolved once, outside the rayon row closure.
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        let use_simd = use_simd_block(n);
 
         corner_response[3 * width..(height - 3) * width]
             .par_chunks_mut(width)
@@ -233,8 +245,7 @@ impl FastDetector {
                 // scratch and convert lane-by-lane (zeroing lanes that fail
                 // the arc check).
                 #[cfg(target_arch = "aarch64")]
-                if use_neon {
-                    let scale = 1.0f32 / 255.0;
+                if use_simd {
                     let mut scratch = [0u16; 16];
                     unsafe {
                         while x + 16 <= row_end {
@@ -243,13 +254,12 @@ impl FastDetector {
                                 row_base + x,
                                 &ring,
                                 threshold_u8,
-                                n as u8,
                                 scratch.as_mut_ptr(),
                             );
                             let dst = row.as_mut_ptr().add(x);
                             for (i, &s) in scratch.iter().enumerate() {
                                 let score = if (mask >> i) & 1 != 0 {
-                                    s as f32 * scale
+                                    s as f32 * SCORE_SCALE
                                 } else {
                                     0.0
                                 };
@@ -261,8 +271,7 @@ impl FastDetector {
                 }
 
                 #[cfg(target_arch = "x86_64")]
-                if use_avx2 {
-                    let scale = 1.0f32 / 255.0;
+                if use_simd {
                     let mut scratch = [0u16; 16];
                     unsafe {
                         while x + 16 <= row_end {
@@ -271,13 +280,12 @@ impl FastDetector {
                                 row_base + x,
                                 &ring,
                                 threshold_u8,
-                                n as u8,
                                 scratch.as_mut_ptr(),
                             );
                             let dst = row.as_mut_ptr().add(x);
                             for (i, &s) in scratch.iter().enumerate() {
                                 let score = if (mask >> i) & 1 != 0 {
-                                    s as f32 * scale
+                                    s as f32 * SCORE_SCALE
                                 } else {
                                     0.0
                                 };
@@ -462,6 +470,11 @@ pub fn suppress_direct_standalone(
 /// into multiple row-chunks without paying the 10 MB FastDetector allocation
 /// per chunk.
 ///
+/// For an `arc_length` of 9 the response is the smallest ring-to-center
+/// difference along the best arc, divided by 255; for other lengths it is the
+/// sum of absolute ring-to-center differences, divided by 255. Only length 9
+/// has a SIMD path, so other lengths are slower.
+///
 /// Runs the row loop in **parallel** (per-row rayon tasks) with the `rayon`
 /// feature (the default); without it the rows run on the calling thread. Do
 /// not call from within another `par_iter` — use
@@ -577,11 +590,8 @@ fn fast_detect_rows_u8_core(
         return Vec::new();
     }
 
-    #[cfg(target_arch = "aarch64")]
-    let use_neon = std::env::var("KORNIA_FAST_NEON").map_or(true, |v| v != "0");
-
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2 = crate::simd::cpu_features().has_avx2;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let use_simd = use_simd_block(n);
 
     // Dense-corner images at large resolutions emit so many candidates that
     // `Vec::push` / allocator pressure starts dominating the kernel wall
@@ -601,9 +611,8 @@ fn fast_detect_rows_u8_core(
         let mut x = margin;
 
         #[cfg(target_arch = "aarch64")]
-        if use_neon {
+        if use_simd {
             let mut scratch = [0u16; 16];
-            let scale = 1.0f32 / 255.0;
             unsafe {
                 while x + 16 <= col_end {
                     let mut mask = fast_block_neon_16(
@@ -611,7 +620,6 @@ fn fast_detect_rows_u8_core(
                         row_base + x,
                         &ring,
                         threshold_u8,
-                        n as u8,
                         scratch.as_mut_ptr(),
                     );
                     if use_inblock_filter && mask != 0 {
@@ -631,7 +639,7 @@ fn fast_detect_rows_u8_core(
                     }
                     while mask != 0 {
                         let i = mask.trailing_zeros() as usize;
-                        local.push(([y, x + i], scratch[i] as f32 * scale));
+                        local.push(([y, x + i], scratch[i] as f32 * SCORE_SCALE));
                         mask &= mask - 1;
                     }
                     x += 16;
@@ -640,9 +648,8 @@ fn fast_detect_rows_u8_core(
         }
 
         #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
+        if use_simd {
             let mut scratch = [0u16; 16];
-            let scale = 1.0f32 / 255.0;
             unsafe {
                 while x + 16 <= col_end {
                     let mut mask = fast_block_avx2_16(
@@ -650,7 +657,6 @@ fn fast_detect_rows_u8_core(
                         row_base + x,
                         &ring,
                         threshold_u8,
-                        n as u8,
                         scratch.as_mut_ptr(),
                     );
                     if use_inblock_filter && mask != 0 {
@@ -670,7 +676,7 @@ fn fast_detect_rows_u8_core(
                     }
                     while mask != 0 {
                         let i = mask.trailing_zeros() as usize;
-                        local.push(([y, x + i], scratch[i] as f32 * scale));
+                        local.push(([y, x + i], scratch[i] as f32 * SCORE_SCALE));
                         mask &= mask - 1;
                     }
                     x += 16;
@@ -728,8 +734,9 @@ fn has_n_consecutive_ones(mask: u32, n: usize) -> bool {
     acc != 0
 }
 
-/// Scalar FAST-N score for a single pixel. Returns `Σ|ring - center| / 255`
-/// if the pixel has an arc of at least `n` same-side ring pixels, else 0.
+/// Scalar FAST-N score for a single pixel, 0 unless it has an arc of at least
+/// `n` same-side ring pixels. `n == 9` gives [`corner_score_9_scalar`], other
+/// lengths `Σ|ring - center|`, both times [`SCORE_SCALE`].
 #[inline(always)]
 fn fast_score_scalar(
     src_slice: &[u8],
@@ -782,23 +789,18 @@ fn fast_score_scalar(
     // follows the canonical FAST-9 score. For other arc lengths fall back to
     // the sum-of-absdiffs score; only the n=9 case is used by ORB in practice.
     if n == 9 {
-        return corner_score_9_scalar(src_slice, src_ix, ring) as f32 / 255.0;
+        return corner_score_9_scalar(src_slice, src_ix, ring) as f32 * SCORE_SCALE;
     }
 
     let mut acc: u32 = 0;
     for &v in &ring_vals {
         acc += (v as i32 - curr_pixel as i32).unsigned_abs();
     }
-    acc as f32 / 255.0
+    acc as f32 * SCORE_SCALE
 }
 
-/// Process 16 consecutive pixels at once using NEON.
-///
-/// For 16 adjacent centers, loads the 16-pixel rings at each of the 16 Bresenham
-/// ring positions, maintains 16-lane "bright run"/"dark run" counters using the
-/// recurrence `run = (run + 1) & is_bright` (or dark), and tracks per-lane max
-/// via `vmaxq_u8`. A lane is a corner iff `max >= n` for either side; raw
-/// u16 score is `Σ|ring - center|`.
+/// FAST-9 for 16 consecutive pixels at once using NEON. A lane is a corner iff
+/// its [`corner_score_9_neon`] score is above the threshold.
 ///
 /// Returns `(mask, scores)`: the 16-bit pass mask (bit `i` set iff lane `i` is
 /// a corner) and 16 raw u16 scores written to `out_ptr`. The caller converts
@@ -811,7 +813,6 @@ unsafe fn fast_block_neon_16(
     center_ix: usize,
     ring: &[isize; 16],
     threshold_u8: u8,
-    n: u8,
     out_ptr: *mut u16,
 ) -> u16 {
     unsafe {
@@ -842,8 +843,8 @@ unsafe fn fast_block_neon_16(
         let d12 = vshrq_n_u8::<7>(vcltq_u8(c12, lower));
         let d_count = vaddq_u8(vaddq_u8(d0, d4), vaddq_u8(d8, d12));
 
-        // ⌊n/4⌋ is the minimum number of cardinals on a 16-ring arc of length n.
-        let min_card_v = vdupq_n_u8(n / 4);
+        // An arc of 9 on the 16-ring covers at least ⌊9/4⌋ cardinals.
+        let min_card_v = vdupq_n_u8(9 / 4);
         let any_pass = vorrq_u8(vcgeq_u8(b_count, min_card_v), vcgeq_u8(d_count, min_card_v));
 
         if vmaxvq_u8(any_pass) == 0 {
@@ -859,14 +860,11 @@ unsafe fn fast_block_neon_16(
         //
         // `cornerScore ≥ threshold ⇔ FAST-9 arc test passes at threshold`, so we
         // can drop the separate chain-counter pass and derive the mask from
-        // `score > threshold_u8` directly. `n` is unused on this NEON path —
-        // only FAST-9 is used by ORB; other `n` fall through to scalar in the
-        // tail loop.
+        // `score > threshold_u8` directly.
         let mut ring_vals = [vdupq_n_u8(0); 16];
         for k in 0..16 {
             ring_vals[k] = vld1q_u8(base.offset(ring[k]));
         }
-        let _ = (upper, lower, n); // values used only on the scalar tail path
         let score_u8 = corner_score_9_neon(centers, &ring_vals);
         let pass = vcgtq_u8(score_u8, threshold_v);
         // Widen u8 → u16 to preserve the existing `*mut u16` out buffer
@@ -1047,7 +1045,6 @@ unsafe fn fast_block_avx2_16(
     center_ix: usize,
     ring: &[isize; 16],
     threshold_u8: u8,
-    n: u8,
     out_ptr: *mut u16,
 ) -> u16 {
     use std::arch::x86_64::*;
@@ -1088,7 +1085,7 @@ unsafe fn fast_block_avx2_16(
     );
 
     // count >= min_card  ⇔  max_epu8(count, min_card) == count
-    let min_card_v = _mm_set1_epi8((n / 4) as i8);
+    let min_card_v = _mm_set1_epi8(9 / 4);
     let b_pass = _mm_cmpeq_epi8(_mm_max_epu8(b_count, min_card_v), b_count);
     let d_pass = _mm_cmpeq_epi8(_mm_max_epu8(d_count, min_card_v), d_count);
     let any_pass = _mm_or_si128(b_pass, d_pass);
@@ -1100,7 +1097,6 @@ unsafe fn fast_block_avx2_16(
     for k in 0..16 {
         ring_vals[k] = _mm_loadu_si128(base.offset(ring[k]) as *const __m128i);
     }
-    let _ = (upper, lower, n);
     let score_u8 = corner_score_9_avx2_16(centers, &ring_vals);
 
     // pass = score > threshold (unsigned). subs_epu8 returns 0 iff score<=thr.
@@ -1305,6 +1301,101 @@ mod tests {
         let expected: HashSet<[usize; 2]> = expected_keypoints.into_iter().collect();
         let actual: HashSet<[usize; 2]> = keypoints.into_iter().collect();
         assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    /// FAST-n from its definition: a corner has `n` adjacent ring pixels all
+    /// brighter or all darker than the center by more than `threshold`.
+    fn reference_response(img: &Image<u8, 1>, x: usize, y: usize, threshold: i32, n: usize) -> f32 {
+        const RING: [(isize, isize); 16] = [
+            (3, 0),
+            (3, 1),
+            (2, 2),
+            (1, 3),
+            (0, 3),
+            (-1, 3),
+            (-2, 2),
+            (-3, 1),
+            (-3, 0),
+            (-3, -1),
+            (-2, -2),
+            (-1, -3),
+            (0, -3),
+            (1, -3),
+            (2, -2),
+            (3, -1),
+        ];
+        let px = |dx: isize, dy: isize| {
+            let i = (y as isize + dy) * img.width() as isize + x as isize + dx;
+            i32::from(img.as_slice()[i as usize])
+        };
+        let diff = RING.map(|(dx, dy)| px(dx, dy) - px(0, 0));
+        // Smallest difference along the best arc.
+        let arc_score = (0..16)
+            .flat_map(|start| [1, -1].map(|sign| (start, sign)))
+            .map(|(start, sign)| (0..n).map(|i| sign * diff[(start + i) % 16]).min().unwrap())
+            .max()
+            .unwrap();
+        if arc_score <= threshold {
+            return 0.0;
+        }
+        let raw = if n == 9 {
+            arc_score
+        } else {
+            diff.iter().map(|d| d.abs()).sum()
+        };
+        raw as f32 * (1.0 / 255.0)
+    }
+
+    /// Every arc length gives the reference corners and score bits in every
+    /// column, in the 16-pixel blocks and in the tail after them.
+    #[test]
+    fn test_fast_u8_matches_reference_for_every_arc_length(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (w, h) = (141, 67);
+        // Noisy 7x5 blocks: corners of every arc length.
+        let data = (0..w * h)
+            .map(|i| {
+                let noise = |v: usize| ((v as u64).wrapping_mul(0x9E37_79B1) >> 13) as u8;
+                noise(i % w / 7 + i / w / 5 * 31) / 2 + noise(i) / 4
+            })
+            .collect();
+        let img = Image::<u8, 1>::new([w, h].into(), data)?;
+        let threshold = 20.0 / 255.0;
+
+        let mut counts = Vec::new();
+        for n in 8..=12 {
+            let mut want = vec![0f32; w * h];
+            let mut corners = Vec::new();
+            for y in 3..h - 3 {
+                for x in 3..w - 3 {
+                    let score = reference_response(&img, x, y, 20, n);
+                    want[y * w + x] = score;
+                    if score > 0.0 {
+                        corners.push(([y, x], score));
+                    }
+                }
+            }
+            let mut detector = FastDetector::new(img.size(), threshold, n, 1)?;
+            assert!(
+                detector.compute_corner_response_u8(&img).as_slice() == want,
+                "dense response, n={n}"
+            );
+            assert!(
+                fast_detect_rows_u8(&img, threshold, n, 3, 0..h) == corners,
+                "parallel rows, n={n}"
+            );
+            assert!(
+                fast_detect_rows_u8_serial(&img, threshold, n, 3, 0..h) == corners,
+                "serial rows, n={n}"
+            );
+            counts.push(corners.len());
+        }
+        // Longer arcs are rarer, so the lengths are told apart.
+        assert!(
+            counts.is_sorted_by(|a, b| a > b) && counts[4] > 0,
+            "{counts:?}"
+        );
         Ok(())
     }
 
