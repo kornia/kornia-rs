@@ -278,14 +278,16 @@ pub fn encode_image_rvl_delta(
     image: &Image<u16, 1>,
     previous: &Image<u16, 1>,
 ) -> Result<Vec<u8>, IoError> {
-    let (pixels, prev) = (image.as_slice(), previous.as_slice());
-    if pixels.len() != prev.len() {
+    if image.size() != previous.size() {
         return Err(IoError::RvlEncodeError(format!(
-            "delta reference is {} values, frame is {}",
-            prev.len(),
-            pixels.len()
+            "delta reference is {}x{}, frame is {}x{}",
+            previous.width(),
+            previous.height(),
+            image.width(),
+            image.height(),
         )));
     }
+    let (pixels, prev) = (image.as_slice(), previous.as_slice());
     let mut deltas = Vec::with_capacity(pixels.len());
     for (i, (&cur, &prev)) in pixels.iter().zip(prev).enumerate() {
         let delta = cur as i32 - prev as i32;
@@ -386,14 +388,16 @@ pub fn decode_image_rvl_delta(
     previous: &Image<u16, 1>,
 ) -> Result<Image<u16, 1>, IoError> {
     let s = decode_rvl_stream(src, MAGIC_DELTA, "RVLD")?;
-    let prev = previous.as_slice();
-    if s.values.len() != prev.len() {
+    if (s.width, s.height) != (previous.width(), previous.height()) {
         return Err(IoError::RvlDecodeError(format!(
-            "delta reference is {} values, payload is {}",
-            prev.len(),
-            s.values.len()
+            "delta reference is {}x{}, payload is {}x{}",
+            previous.width(),
+            previous.height(),
+            s.width,
+            s.height,
         )));
     }
+    let prev = previous.as_slice();
     let pixels = s
         .values
         .iter()
@@ -755,6 +759,16 @@ mod tests {
     fn delta_rejects_a_mismatched_reference_size() {
         let cur = make_image(vec![1u16; 8], 4, 2);
         let prev = make_image(vec![1u16; 6], 3, 2);
+        assert!(encode_image_rvl_delta(&cur, &prev).is_err());
+
+        let enc = encode_image_rvl_delta(&cur, &cur).unwrap();
+        assert!(decode_image_rvl_delta(&enc, &prev).is_err());
+    }
+
+    #[test]
+    fn delta_rejects_equal_pixel_count_with_different_dimensions() {
+        let cur = make_image(vec![100u16, 200, 300, 400, 500, 600, 700, 800], 4, 2);
+        let prev = make_image(vec![100u16, 200, 300, 400, 500, 600, 700, 800], 2, 4);
         assert!(encode_image_rvl_delta(&cur, &prev).is_err());
 
         let enc = encode_image_rvl_delta(&cur, &cur).unwrap();

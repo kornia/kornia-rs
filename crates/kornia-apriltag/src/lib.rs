@@ -5,15 +5,13 @@
 #![allow(clippy::needless_range_loop)]
 //! # Kornia AprilTag
 
-use rustc_hash::FxHashMap;
-
 use crate::{
     decoder::{decode_tags, dedup_detections, Detection},
     errors::AprilTagError,
     family::{TagFamily, TagFamilyKind},
-    quad::{fit_quads, FitQuadConfig},
+    quad::{fit_strips, FitQuadConfig},
     rle_cc::{check_rle_width, RleCC},
-    segmentation::{find_gradient_clusters_with_cache, GradientInfo},
+    segmentation::{find_gradient_clusters_into, StripClusters},
     threshold::{adaptive_threshold_with_split, TileMinMax},
     utils::Pixel,
 };
@@ -233,7 +231,8 @@ pub struct AprilTagDecoder {
     /// Pre-allocated buffer reused each frame; filled by `rle_cc.process`.
     /// Encoding: `u32::MAX` = skip/small component; otherwise run-root index as u32.
     rep_cache: Vec<u32>,
-    clusters: Vec<FxHashMap<(usize, usize), Vec<GradientInfo>>>,
+    /// Gradient clusters of the last frame, one entry per strip of rows; the buffers are reused.
+    clusters: Vec<StripClusters>,
 }
 
 impl AprilTagDecoder {
@@ -391,11 +390,11 @@ impl AprilTagDecoder {
         lap(&mut us[2]);
 
         // Step 2(b): Find Clusters (NEON fast-path on aarch64)
-        self.clusters = find_gradient_clusters_with_cache(&self.bin_img, &self.rep_cache);
+        find_gradient_clusters_into(&self.bin_img, &self.rep_cache, &mut self.clusters);
         lap(&mut us[3]);
 
         // Step 3: Quad Fitting
-        let mut quads = fit_quads(&self.bin_img, &self.clusters, &self.config);
+        let mut quads = fit_strips(&self.bin_img, &self.clusters, &self.config);
         lap(&mut us[4]);
 
         // Step 4: Tag Decoding
@@ -416,7 +415,8 @@ impl AprilTagDecoder {
     /// Clears the internal state of the decoder for reuse.
     pub fn clear(&mut self) {
         // RleCC resets itself at the start of each process() call — no-op here.
-        self.clusters.clear();
+        // Clear each strip, not the `Vec`: dropping the strips would free their buffers.
+        self.clusters.iter_mut().for_each(StripClusters::clear);
     }
 
     /// Returns a slice of tag families configured for detection.

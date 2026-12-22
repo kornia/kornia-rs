@@ -6,7 +6,8 @@
 //! The generic `read_image` / `decode_image` / `write_image` entry points
 //! exposed by the `kornia-py` Python bindings are Python-only convenience
 //! helpers. This crate exposes strictly typed per-format functions under the
-//! [`bmp`], [`jpeg`], [`png`], [`tiff`], and [`webp`] modules (and `jpegturbo` when enabled),
+//! [`bmp`], [`exr`], [`jpeg`], [`png`], [`tiff`], and [`webp`] modules
+//! (and `jpegturbo` when enabled),
 //! plus [`functional::read_image_any_rgb8`] for a single-path RGB8 convenience.
 
 // New in Rust 1.98; moving to `as_chunks` is a separate change.
@@ -29,6 +30,9 @@ pub mod jpegturbo;
 
 /// BMP image decoding.
 pub mod bmp;
+
+/// OpenEXR floating-point RGB image decoding.
+pub mod exr;
 
 /// PNG image encoding and decoding.
 pub mod png;

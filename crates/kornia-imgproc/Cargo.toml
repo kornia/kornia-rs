@@ -92,6 +92,10 @@ name = "bench_filters"
 
 [[bench]]
 harness = false
+name = "bench_box_sum"
+
+[[bench]]
+harness = false
 name = "bench_integral"
 
 [[bench]]
