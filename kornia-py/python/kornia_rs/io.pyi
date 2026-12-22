@@ -23,11 +23,7 @@ class StreamerState:
     Playing: StreamerState
 
 class VideoReader:
-    """GStreamer-backed video file reader (available when built with ``--features gstreamer``).
-
-    On NVIDIA Jetson, set ``GST_PLUGIN_FEATURE_RANK=nvv4l2decoder:NONE`` in the environment if a
-    video gives no frames or a stream error.
-    """
+    """GStreamer-backed video file reader (available when built with ``--features gstreamer``)."""
 
     def __init__(
         self,

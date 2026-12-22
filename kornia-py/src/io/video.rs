@@ -144,11 +144,6 @@ fn image_to_py_api<const C: usize>(img: Image<u8, C>) -> PyResult<PyImageApi> {
 /// Not fork-safe: do not construct or start a `VideoReader` before `os.fork()`
 /// (e.g. a PyTorch `DataLoader` with `num_workers > 0`); construct and start the
 /// reader inside each worker process instead.
-///
-/// On NVIDIA Jetson, GStreamer may pick the `nvv4l2decoder` element, whose output this reader
-/// cannot convert: `grab()` then raises, or returns `None` without any frame. To decode in
-/// software, set `GST_PLUGIN_FEATURE_RANK=nvv4l2decoder:NONE` in the environment before the
-/// first `VideoReader` is created.
 #[pyclass(name = "VideoReader", frozen, module = "kornia_rs.io")]
 pub struct PyVideoReader {
     state: Mutex<VideoReaderState>,
