@@ -276,12 +276,10 @@ impl ReconstructionConfig {
 
     /// Adjust the defaults for an **orbit**: one camera circling a subject.
     ///
-    /// Applies the [`Self::sequential`] thresholds, because an orbit filmed as video has the same
-    /// problem as a walkthrough: neighbouring frames can be too close together for the default
-    /// [`Self::min_parallax_deg`]. At 0.15 degrees between frames the default rejects every point
-    /// of the first pair and the reconstruction stops there; at 0.05 all frames register. Once
-    /// views are a few degrees apart every point clears either threshold, and the result is that
-    /// of the defaults.
+    /// Applies the [`Self::sequential`] thresholds, for an orbit filmed as video: neighbouring
+    /// frames can have too little parallax for the default [`Self::min_parallax_deg`] to seed the
+    /// map. Once views are a few degrees apart, points clear either threshold and the result is
+    /// that of the defaults.
     ///
     /// Views still have to overlap. No threshold helps when neighbours share too few tracks to
     /// meet [`Self::min_registration_inliers`].
@@ -300,8 +298,8 @@ impl ReconstructionConfig {
     /// views of one subject.
     ///
     /// Raises [`Self::min_parallax_deg`] to 0.5. The subject clears that easily, so what it drops
-    /// is distant background seen by two neighbouring cameras, whose depth is mostly noise: at 0.5
-    /// degrees, a 1 px error at focal 500 already moves a point by about a quarter of its depth.
+    /// is distant background seen by two neighbouring cameras, whose depth is poorly constrained: at
+    /// 0.5 degrees, a 1 px error at focal 500 moves a point by about a quarter of its depth.
     /// Do not use it for a rig whose cameras sit close together relative to the subject distance,
     /// where the subject itself falls below the threshold.
     ///

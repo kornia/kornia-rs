@@ -3418,8 +3418,10 @@ mod tests {
     }
 
     /// Every frame of a slow orbit: neighbours are 0.15 degrees apart, below the default
-    /// `min_parallax_deg`, so the default places no more than the first pair. This is the scene the
-    /// `orbital` threshold is for; at a few degrees per view both configurations give one result.
+    /// `min_parallax_deg`, so the default places no more than the first pair.
+    ///
+    /// The scene is noise-free on purpose. Pixel noise perturbs the angles, and in a similar scene
+    /// with 0.5 px of it the default registered every view too.
     #[test]
     fn orbital_preset_registers_densely_sampled_orbit_frames() {
         const VIEWS: usize = 8;
