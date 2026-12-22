@@ -1402,6 +1402,47 @@ mod tests {
         Ok(())
     }
 
+    /// Quad fitting breaks slope ties by input index, so entries of one key must come
+    /// back in push order whatever other keys were pushed in between.
+    #[test]
+    fn strip_cluster_buffer_keeps_push_order() {
+        // (0, 1) spans several chunks and exactly fills its last one.
+        const COUNTS: [((usize, usize), u32); 3] = [
+            ((0, 1), 3 * CLUSTER_CHUNK_LEN as u32),
+            ((0, 2), 2 * CLUSTER_CHUNK_LEN as u32 + 1),
+            ((3, 4), 1),
+        ];
+        let entry = |x, y| GradientInfo {
+            pos: Point2d { x, y },
+            ..EMPTY_GRAD
+        };
+
+        let mut buf = StripClusterBuffer::default();
+        // Later rounds reuse chunks whose data and links are stale from the round before.
+        for round in 0..3u32 {
+            buf.clear();
+            // Rotating the key order hands the reused chunks to different keys.
+            let mut counts = COUNTS;
+            counts.rotate_left(round as usize);
+            for i in 0..3 * CLUSTER_CHUNK_LEN as u32 {
+                for (key, n) in counts {
+                    if i < n {
+                        buf.push(key, entry(i, round));
+                    }
+                }
+            }
+
+            for (key, n) in COUNTS {
+                let mut out = Vec::new();
+                buf.extend_cluster(&key, &mut out);
+                let got: Vec<_> = out.iter().map(|g| (g.pos.x, g.pos.y)).collect();
+                let want: Vec<_> = (0..n).map(|i| (i, round)).collect();
+                assert_eq!(got, want, "key {key:?}, round {round}");
+                assert_eq!(buf.cluster_len(&key), n as usize);
+            }
+        }
+    }
+
     #[test]
     fn test_basic_segmentation() -> Result<(), Box<dyn std::error::Error>> {
         use Pixel::*;

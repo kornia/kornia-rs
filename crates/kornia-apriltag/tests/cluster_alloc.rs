@@ -1,7 +1,6 @@
 //! Steady-state heap-allocation regression test for gradient cluster reuse in `AprilTagDecoder`.
 
 use kornia_apriltag::{
-    decoder::Detection,
     family::TagFamilyKind,
     segmentation::{
         find_connected_components, find_gradient_clusters, find_gradient_clusters_cached,
@@ -68,17 +67,6 @@ fn counters() -> (usize, usize) {
     )
 }
 
-fn canonicalize(dets: &mut [Detection]) {
-    dets.sort_by(|a, b| {
-        a._family_idx
-            .cmp(&b._family_idx)
-            .then_with(|| a.id.cmp(&b.id))
-            .then_with(|| a.center.x.total_cmp(&b.center.x))
-            .then_with(|| a.center.y.total_cmp(&b.center.y))
-            .then_with(|| a.decision_margin.total_cmp(&b.decision_margin))
-    });
-}
-
 #[test]
 fn apriltag_decoder_reuses_gradient_cluster_buffers() -> Result<(), Box<dyn std::error::Error>> {
     let rgb = read_image_jpeg_rgb8(
@@ -96,8 +84,7 @@ fn apriltag_decoder_reuses_gradient_cluster_buffers() -> Result<(), Box<dyn std:
         let cfg = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11])?;
         let mut decoder = AprilTagDecoder::new(cfg.clone(), scene.size())?;
         let mut fresh = AprilTagDecoder::new(cfg, scene.size())?;
-        let mut expected = pool.install(|| fresh.decode(&scene))?;
-        canonicalize(&mut expected);
+        let expected = pool.install(|| fresh.decode(&scene))?;
         assert_eq!(expected.len(), 6);
 
         // Warm up decoder buffers and worker thread-locals.
@@ -132,10 +119,8 @@ fn apriltag_decoder_reuses_gradient_cluster_buffers() -> Result<(), Box<dyn std:
         let blank_dets = pool.install(|| decoder.decode(&blank))?;
         assert!(blank_dets.is_empty());
         decoder.clear();
-        let mut after_blank = pool.install(|| decoder.decode(&scene))?;
-        let mut without_clear = pool.install(|| decoder.decode(&scene))?;
-        canonicalize(&mut after_blank);
-        canonicalize(&mut without_clear);
+        let after_blank = pool.install(|| decoder.decode(&scene))?;
+        let without_clear = pool.install(|| decoder.decode(&scene))?;
         assert_eq!(after_blank, expected);
         assert_eq!(without_clear, expected);
     }

@@ -211,7 +211,7 @@ impl ClusterStrip for StripClusterBuffer {
 ///
 /// # Returns
 ///
-/// A vector of detected `Quad` structures.
+/// A vector of detected `Quad` structures, ordered by the key of their cluster.
 // TODO: Support multiple tag families
 pub fn fit_quads(
     src: &Image<Pixel, 1>,
@@ -249,7 +249,10 @@ fn fit_quads_impl<S: ClusterStrip>(
             seen.entry(k).or_insert(());
         });
     }
-    let keys: Vec<(usize, usize)> = seen.into_keys().collect();
+    let mut keys: Vec<(usize, usize)> = seen.into_keys().collect();
+    // A reused strip map keeps its capacity, so its key order depends on earlier frames.
+    // Sort so that the order of the quads does not.
+    keys.sort_unstable();
 
     keys.into_par_iter()
         .filter_map(|key| {
