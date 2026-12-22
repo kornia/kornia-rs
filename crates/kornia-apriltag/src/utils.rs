@@ -124,7 +124,6 @@ pub(crate) fn value_for_pixel(src: &Image<u8, 1>, p: kornia_algebra::Vec2F32) ->
 mod tests {
     use super::*;
     use kornia_algebra::Mat3F32;
-    use kornia_io::png::read_image_png_mono8;
 
     #[test]
     fn test_pixel_value() {
@@ -192,7 +191,7 @@ mod tests {
 
     #[test]
     fn test_value_for_pixel() -> Result<(), Box<dyn std::error::Error>> {
-        let src = read_image_png_mono8("../../tests/data/apriltag.png")?;
+        let src = crate::fixtures::tag_image()?;
 
         // Expected values updated for C-equivalent sampling (no -0.5 offset).
         // At integer coordinates, bilinear reduces to exact pixel value.

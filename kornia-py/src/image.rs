@@ -2641,16 +2641,22 @@ impl PyImageApi {
         })
     }
 
-    /// Decode encoded image bytes (JPEG, PNG) into an Image.
+    /// Decode an image from bytes, detecting the format from the file signature.
     ///
-    /// Auto-detects the format from magic bytes and the bit depth from the
-    /// PNG IHDR chunk. PNG-16 (16-bit) bytes produce a 16-bit Image; PNG-8
-    /// and JPEG produce 8-bit Images. ``mode`` selects the channel layout
-    /// (``"RGB"`` / ``"RGBA"`` / ``"L"``); for PNG-16 it maps to the 16-bit
-    /// equivalent.
+    /// Args:
+    ///     data: Encoded image bytes.
+    ///     mode: Requested layout (``"L"``, ``"RGB"``, or ``"RGBA"``). By default,
+    ///         PNG uses the layout from the file and other formats use ``"RGB"``.
+    ///         For indexed PNGs, use ``"L"`` to keep the palette indices.
+    ///
+    /// Returns:
+    ///     The decoded image. A 16-bit grayscale PNG retains its depth values
+    ///     and has mode ``"I;16"``.
     #[staticmethod]
-    #[pyo3(signature = (data, mode="RGB"))]
-    fn decode(py: Python<'_>, data: &[u8], mode: &str) -> PyResult<Self> {
+    #[pyo3(signature = (data, mode=None))]
+    fn decode(py: Python<'_>, data: &[u8], mode: Option<&str>) -> PyResult<Self> {
+        let infer_png_mode = mode.is_none();
+        let mode = mode.unwrap_or("RGB");
         let native_mode = match mode {
             "RGB" => "rgb",
             "RGBA" => "rgba",
@@ -2682,6 +2688,17 @@ impl PyImageApi {
         if data.len() >= 4 && &data[0..4] == b"\x89PNG" {
             let layout = kornia_io::png::decode_image_png_layout(data)
                 .map_err(|e| value_err(format!("decode: invalid PNG: {}", e)))?;
+            let native_mode = match (infer_png_mode, layout.channels) {
+                (false, _) => native_mode,
+                (true, 1) => "mono",
+                (true, 3) => "rgb",
+                (true, 4) => "rgba",
+                (true, channels) => {
+                    return Err(value_err(format!(
+                        "decode: unsupported PNG layout with {channels} channels"
+                    )))
+                }
+            };
             let (height, width) = (layout.image_size.height, layout.image_size.width);
             return match layout.pixel_format {
                 PixelFormat::U16 => {
@@ -2691,16 +2708,7 @@ impl PyImageApi {
                         (height, width),
                         native_mode,
                     )?;
-                    let channels = match mode {
-                        "RGB" => 3,
-                        "RGBA" => 4,
-                        "L" => 1,
-                        _ => unreachable!("native_mode validated above"),
-                    };
-                    Ok(
-                        Self::wrap_u16(py, arr, Some(mode_from_channels(channels, true)))?
-                            .with_format("PNG"),
-                    )
+                    Ok(Self::wrap_u16(py, arr, None)?.with_format("PNG"))
                 }
                 _ => {
                     let arr = crate::io::png::decode_image_png_u8(
@@ -2709,7 +2717,7 @@ impl PyImageApi {
                         (height, width),
                         native_mode,
                     )?;
-                    Ok(Self::wrap(py, arr, Some(mode.to_string()))?.with_format("PNG"))
+                    Ok(Self::wrap(py, arr, None)?.with_format("PNG"))
                 }
             };
         }
@@ -2848,7 +2856,7 @@ impl PyImageApi {
                 "Image.open: fp must be a path string, bytes/bytearray, or a readable file-like",
             ));
         };
-        Self::decode(py, &bytes_obj, mode)
+        Self::decode(py, &bytes_obj, Some(mode))
     }
 
     /// Create a new blank Image with the given mode and size, optionally

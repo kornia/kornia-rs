@@ -1,6 +1,7 @@
 // Vendored from candle-examples so kornia-vlm's own `tokenizers` version isn't
 // constrained by candle-examples' pinned dependency.
 use candle_core::Result;
+use tokenizers::DecodeOptions;
 
 /// A wrapper around a tokenizer to ensure that tokens can be returned to the user in a
 /// streaming way rather than having to wait for the full decoding.
@@ -22,7 +23,7 @@ impl TokenOutputStream {
     }
 
     fn decode(&self, tokens: &[u32]) -> Result<String> {
-        match self.tokenizer.decode(tokens, true) {
+        match self.tokenizer.decode(tokens, &DecodeOptions::default()) {
             Ok(str) => Ok(str),
             Err(err) => candle_core::bail!("cannot decode: {err}"),
         }
@@ -65,7 +66,7 @@ impl TokenOutputStream {
     }
 
     pub fn get_token(&self, token_s: &str) -> Option<u32> {
-        self.tokenizer.get_vocab(true).get(token_s).copied()
+        self.tokenizer.token_to_id(token_s)
     }
 
     pub fn tokenizer(&self) -> &tokenizers::Tokenizer {

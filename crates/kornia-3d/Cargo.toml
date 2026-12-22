@@ -39,6 +39,10 @@ name = "bench_icp"
 
 [[bench]]
 harness = false
+name = "bench_cloud_icp"
+
+[[bench]]
+harness = false
 name = "bench_stereo_match"
 
 [[bench]]

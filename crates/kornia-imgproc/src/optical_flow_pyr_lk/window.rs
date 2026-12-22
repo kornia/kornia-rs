@@ -678,7 +678,7 @@ fn weight_lanes(w: [i32; 4]) -> [i16x8; 4] {
 
 /// Lanes of the last chunk that lie inside the window.
 fn tail_mask(win: usize, cols: usize) -> i16x8 {
-    i16x8::new(std::array::from_fn(|k| {
+    i16x8::from(std::array::from_fn(|k| {
         if cols - LANES + k < win {
             -1
         } else {
