@@ -265,11 +265,9 @@ impl OrbDetector {
         Ok(pyramid)
     }
 
-    #[allow(clippy::type_complexity)]
-    fn detect_octave(
-        &self,
-        octave_image: &Image<f32, 1>,
-    ) -> Result<(Vec<[usize; 2]>, Vec<f32>, Vec<f32>), ImageError> {
+    /// FAST corners of one level with their Harris responses; the angles are
+    /// left at 0 for [`Self::detect`] to fill in for the keypoints it keeps.
+    fn detect_octave(&self, octave_image: &Image<f32, 1>) -> Result<Vec<OrbCandidate>, ImageError> {
         // Two-tier FAST detection: first try with higher threshold, then lower if needed.
         // This matches ORB-SLAM3's approach of using iniThFAST then falling back to minThFAST.
         let mut fast_detector =
@@ -298,10 +296,6 @@ impl OrbDetector {
             }
         }
 
-        if keypoints.is_empty() {
-            return Ok((vec![], vec![], vec![]));
-        }
-
         const EDGE_THRESHOLD: i32 = 19;
         let mask = mask_border_keypoints(octave_image.size(), &keypoints, EDGE_THRESHOLD);
         let filtered_keypoints: Vec<_> = keypoints
@@ -311,31 +305,22 @@ impl OrbDetector {
             .collect();
 
         if filtered_keypoints.is_empty() {
-            return Ok((vec![], vec![], vec![]));
+            return Ok(vec![]);
         }
-
-        let orientations = corner_orientations(octave_image, &keypoints);
-        let filtered_orientations: Vec<_> = keypoints
-            .iter()
-            .zip(orientations.iter())
-            .zip(mask.iter())
-            .filter_map(|((_, &ori), &m)| if m { Some(ori) } else { None })
-            .collect();
 
         let mut response = Image::from_size_val(octave_image.size(), 0f32)?;
         let mut harris_response = HarrisResponse::new(octave_image.size()).with_k(self.harris_k);
         harris_response.compute(octave_image, &mut response)?;
 
-        let filtered_responses: Vec<_> = filtered_keypoints
+        Ok(filtered_keypoints
             .iter()
-            .map(|&[r, c]| response.as_slice()[response.size().index(r, c)])
-            .collect();
-
-        Ok((
-            filtered_keypoints,
-            filtered_orientations,
-            filtered_responses,
-        ))
+            .map(|&[row, col]| OrbCandidate {
+                row,
+                col,
+                response: response.as_slice()[response.size().index(row, col)],
+                angle: 0.0,
+            })
+            .collect())
     }
 
     /// Detect ORB keypoints in a grayscale image.
@@ -356,22 +341,10 @@ impl OrbDetector {
         let mut responses_list = vec![];
 
         for (octave, octave_image) in pyramid.iter().enumerate() {
-            let (keypoints, orientations, responses) = self.detect_octave(octave_image)?;
-            if keypoints.is_empty() {
+            let candidates = self.detect_octave(octave_image)?;
+            if candidates.is_empty() {
                 continue;
             }
-
-            let candidates: Vec<OrbCandidate> = keypoints
-                .iter()
-                .zip(orientations.iter())
-                .zip(responses.iter())
-                .map(|((&[r, c], &angle), &response)| OrbCandidate {
-                    row: r,
-                    col: c,
-                    response,
-                    angle,
-                })
-                .collect();
 
             let (min_x, max_x, min_y, max_y) = octave_bounds(octave_image);
             let distributed = distribute_octree(
@@ -383,11 +356,14 @@ impl OrbDetector {
                 features_per_level[octave],
             );
 
+            // The octree does not read the angle, so only its survivors get one.
+            let corners: Vec<_> = distributed.iter().map(|c| [c.row, c.col]).collect();
+            orientations_list.extend(corner_orientations(octave_image, &corners));
+
             let scale = self.downscale.powi(octave as i32);
 
             for cand in &distributed {
                 keypoints_list.push((cand.row as f32 * scale, cand.col as f32 * scale));
-                orientations_list.push(cand.angle);
                 scales_list.push(scale);
                 responses_list.push(cand.response);
             }
@@ -3093,6 +3069,30 @@ mod tests {
             (ori_y - expected).abs() < 0.1,
             "expected ~pi/2 rad, got {ori_y}"
         );
+    }
+
+    /// Angle `i` of the f32 `detect` is the orientation at keypoint `i` on its
+    /// own pyramid level.
+    #[test]
+    fn detect_angles_belong_to_their_keypoints() -> Result<(), ImageError> {
+        let frame = mh01_frame(1);
+        let pixels = frame.as_slice().iter().map(|&v| f32::from(v) / 255.0);
+        let frame = Image::<f32, 1>::new(frame.size(), pixels.collect())?;
+        let orb = OrbDetector::default();
+        let pyramid = orb.build_pyramid(&frame)?;
+
+        let (keypoints, scales, angles, _) = orb.detect(&frame)?;
+        assert_eq!(angles.len(), keypoints.len());
+        let mut per_level = vec![0; pyramid.len()];
+        for (i, (&(row, col), &scale)) in keypoints.iter().zip(&scales).enumerate() {
+            let level = (scale.ln() / orb.downscale.ln()).round() as usize;
+            let corner = [row, col].map(|v| (v / scale).round() as usize);
+            let want = corner_orientations(&pyramid[level], &[corner])[0];
+            assert_eq!(angles[i].to_bits(), want.to_bits(), "keypoint {i}");
+            per_level[level] += 1;
+        }
+        assert!(per_level.iter().all(|&n| n > 0), "{per_level:?}");
+        Ok(())
     }
 
     #[cfg(target_arch = "aarch64")]
