@@ -233,14 +233,20 @@ impl PinholeCamera {
 
     /// Rows of `∂ distort_normalized / ∂(x, y)`.
     fn distortion_jacobian(&self, x: f64, y: f64) -> [[f64; 2]; 2] {
-        let model = PolynomialDistortion {
-            k1: self.k1,
-            k2: self.k2,
-            p1: self.p1,
-            p2: self.p2,
-            ..Default::default()
-        };
-        polynomial_distortion_jacobian(&model, x, y)
+        let r2 = x * x + y * y;
+        let rad = 1.0 + self.k1 * r2 + self.k2 * r2 * r2;
+        let drad_dr2 = self.k1 + 2.0 * self.k2 * r2;
+        let cross = 2.0 * drad_dr2 * x * y + 2.0 * self.p1 * x + 2.0 * self.p2 * y;
+        [
+            [
+                rad + 2.0 * drad_dr2 * x * x + 2.0 * self.p1 * y + 6.0 * self.p2 * x,
+                cross,
+            ],
+            [
+                cross,
+                rad + 2.0 * drad_dr2 * y * y + 6.0 * self.p1 * y + 2.0 * self.p2 * x,
+            ],
+        ]
     }
 
     /// Projects a camera-frame 3D point through the ideal pinhole, ignoring
