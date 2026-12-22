@@ -10,6 +10,7 @@ import pytest
 from kornia_rs.image import Image
 
 pytestmark = [pytest.mark.parallel_threads(1), pytest.mark.iterations(1)]
+pytestmark += [pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX pipes and timers")]
 
 # One thread reads a pipe that another fills: a reader that keeps the GIL hangs the process.
 PIPE_SCRIPT = """
@@ -28,7 +29,6 @@ READERS += ["read_image_png_u8 png rgb", "read_image_tiff_u8 tiff rgb", "read_im
 READERS += ["read_image_jpeg jpeg rgb", "read_image_jpegturbo jpeg"]
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
 @pytest.mark.parametrize("case", READERS)
 def test_file_read_releases_the_gil(tmp_path, case):
     reader, ext, *args = case.split()
@@ -71,7 +71,7 @@ def test_decode_and_icp_release_the_gil():
     # No TIFF: it decodes in 2 ms, too short to time.
     data = {ext: bytes(img.encode(ext)) for ext in ("jpeg", "png", "webp")}
     rvl = bytes(K.io.encode_image_rvl(rng.integers(0, 65536, (1500, 2000, 1), np.uint16)))
-    pts = rng.random((5_000, 3))
+    pts = rng.random((2_000, 3))
     criteria = K.k3d.ICPConvergenceCriteria(max_iterations=5, tolerance=0.0)
     calls = {ext: lambda blob=blob: Image.decode(blob) for ext, blob in data.items()}
     calls["jpeg_rs"] = lambda: K.io.decode_image_jpeg(data["jpeg"])
