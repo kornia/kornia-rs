@@ -81,6 +81,15 @@ def test_pose_graph_optimize_rejects_broadcast_inputs():
         K.k3d.pose_graph_optimize(r, t, np.zeros((0, 15)), [0], 0)
 
 
+def test_pose_graph_optimize_contiguous_still_works():
+    r = np.stack([np.eye(3)] * 2)
+    t = np.zeros((2, 3))
+    edge = np.concatenate([[0.0, 1.0], np.eye(3).ravel(), np.zeros(3), [1.0]])[None]
+    r_out, t_out, _, _ = K.k3d.pose_graph_optimize(r, t, edge, [0], 5)
+    np.testing.assert_allclose(r_out, r)
+    np.testing.assert_allclose(t_out, t)
+
+
 def test_find_homography_and_essential_reject_misaligned_points():
     buf = np.zeros(20 * 2 * 8 + 1, np.uint8)
     pts = np.frombuffer(buf.data, dtype=np.float64, count=40, offset=1).reshape(20, 2)

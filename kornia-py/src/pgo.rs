@@ -21,17 +21,6 @@ fn pose_from_slice(r: &[f64], t: &[f64]) -> Pose3d {
     Pose3d::new(rotation, Vec3F64::new(t[0], t[1], t[2]))
 }
 
-/// Build an [`SE3F64`] (camera-to-camera relative transform) from (3, 3) row-major
-/// rotation + (3,) translation slices.
-fn se3_from_slice(r: &[f64], t: &[f64]) -> SE3F64 {
-    let r_mat = Mat3F64::from_cols(
-        Vec3F64::new(r[0], r[3], r[6]),
-        Vec3F64::new(r[1], r[4], r[7]),
-        Vec3F64::new(r[2], r[5], r[8]),
-    );
-    SE3F64::new(SO3F64::from_matrix(&r_mat), Vec3F64::new(t[0], t[1], t[2]))
-}
-
 /// Solve a pose graph.
 ///
 /// Args:
@@ -40,15 +29,20 @@ fn se3_from_slice(r: &[f64], t: &[f64]) -> SE3F64 {
 ///     edges: `(E, 15)` float64 — per row
 ///         `[pose_a, pose_b, R(9 row-major), t(3), weight]`
 ///         where `R` and `t` form `T_ab_meas` = transform from cam_a to cam_b.
-///         A negative weight raises `ValueError`; a zero weight ignores the edge.
+///         `R` is projected onto SO(3). A zero weight ignores the edge.
 ///     fixed_pose_indices: list[int] — poses to hold constant (e.g. `[0]`
-///         to anchor the gauge).
-///     max_iterations: maximum LM trials, accepted plus rejected (default 30).
+///         to anchor the gauge). A connected component without a fixed pose is
+///         anchored at its lowest-index pose.
+///     max_iterations: cap on LM trials, accepted plus rejected (default 30).
 ///
 /// Returns:
 ///     `(rotations_opt, translations_opt, iterations, converged)`, where
-///     `iterations` counts LM trials (accepted plus rejected). Costs are not
-///     exposed; use the Rust API for `initial_cost` and `final_cost`.
+///     `iterations` counts LM trials.
+///
+/// Raises:
+///     ValueError: wrong shapes, non-finite values, a negative weight, an
+///         invalid edge index, an out-of-range fixed index, or no edge with a
+///         pose to move.
 #[pyfunction(name = "pose_graph_optimize")]
 #[pyo3(signature = (rotations, translations, edges, fixed_pose_indices, max_iterations=30))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -104,34 +98,31 @@ pub fn pose_graph_optimize_py<'py>(
     let mut edge_vec: Vec<PgoEdge> = Vec::with_capacity(n_edges);
     for i in 0..n_edges {
         let off = i * 15;
-        let raw_a = e_data[off];
-        let raw_b = e_data[off + 1];
-        if !raw_a.is_finite()
-            || !raw_b.is_finite()
-            || raw_a < 0.0
-            || raw_b < 0.0
-            || raw_a.fract() != 0.0
-            || raw_b.fract() != 0.0
-        {
+        let (raw_a, raw_b) = (e_data[off], e_data[off + 1]);
+        let (pose_a, pose_b) = (raw_a as usize, raw_b as usize);
+        // The cast saturates, truncates and maps NaN to 0, so only a valid index survives it.
+        if pose_a as f64 != raw_a || pose_b as f64 != raw_b {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "edge {i} has an invalid pose index (a={raw_a}, b={raw_b})"
             )));
         }
-        let pose_a = raw_a as usize;
-        let pose_b = raw_b as usize;
         if pose_a >= n_poses || pose_b >= n_poses {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "edge {i} has out-of-range pose index (a={pose_a}, b={pose_b}, n={n_poses})"
             )));
         }
-        let r = &e_data[off + 2..off + 11];
-        let t = &e_data[off + 11..off + 14];
-        let weight = e_data[off + 14];
+        // The solver rejects a NaN measurement, unless a zero weight ignores the edge.
+        let t_ab_meas = pose_from_slice(&e_data[off + 2..off + 11], &e_data[off + 11..off + 14])
+            .to_se3()
+            .unwrap_or(SE3F64::new(
+                SO3F64::IDENTITY,
+                Vec3F64::new(f64::NAN, 0.0, 0.0),
+            ));
         edge_vec.push(PgoEdge {
             pose_a,
             pose_b,
-            t_ab_meas: se3_from_slice(r, t),
-            weight,
+            t_ab_meas,
+            weight: e_data[off + 14],
         });
     }
 
