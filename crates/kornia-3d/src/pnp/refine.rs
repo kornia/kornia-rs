@@ -9,7 +9,9 @@ use kornia_algebra::optim::{
     Factor, FactorError, FactorResult, LevenbergMarquardt, LinearizationResult, Problem, Variable,
     VariableType,
 };
-use kornia_algebra::{Mat3AF32, Mat3F64, QuatF32, Vec2F32, Vec3AF32, Vec3F64, SE3F32, SO3F32};
+use kornia_algebra::{
+    Mat3AF32, Mat3F64, QuatF32, QuatF64, Vec2F32, Vec3AF32, Vec3F64, SE3F32, SO3F32,
+};
 use kornia_imgproc::calibration::{
     distortion::{distort_point_polynomial, PolynomialDistortion},
     CameraIntrinsic,
@@ -17,9 +19,10 @@ use kornia_imgproc::calibration::{
 use std::sync::Arc;
 
 use super::ops::vec3_is_finite;
+use super::refine_analytic::{pinhole_point_jacobian, pose_jacobian_rows};
 use super::{PnPError, PnPResult};
 
-const DEFAULT_MIN_Z_DEPTH: f32 = 1e-10;
+const MIN_Z_DEPTH: f64 = 1e-10;
 
 /// Parameters controlling the LM pose refinement.
 #[derive(Debug, Clone)]
@@ -108,16 +111,10 @@ pub struct ReprojectionFactor {
     point_world: Vec3AF32,
     /// Observed 2D point in image coordinates.
     point_image: Vec2F32,
-    /// Camera intrinsics: fx
-    fx: f32,
-    /// Camera intrinsics: fy
-    fy: f32,
-    /// Camera intrinsics: cx
-    cx: f32,
-    /// Camera intrinsics: cy
-    cy: f32,
-    /// Optional distortion coefficients (k1, k2, p1, p2, k3, k4, k5, k6)
-    distortion_coeffs: Option<[f64; 8]>,
+    /// Camera intrinsics
+    k: CameraIntrinsic,
+    /// Optional camera distortion model
+    distortion: Option<PolynomialDistortion>,
     /// Optional robust loss applied to this observation's residual by the optimizer
     /// via 'Factor::get_loss'.
     loss: Option<Arc<dyn RobustLoss>>,
@@ -138,19 +135,16 @@ impl ReprojectionFactor {
         k: &Mat3AF32,
         distortion: Option<&PolynomialDistortion>,
     ) -> Self {
-        // Extract distortion coefficients if provided
-        // PolynomialDistortion has: k1, k2, k3, k4, k5, k6, p1, p2
-        let distortion_coeffs =
-            distortion.map(|d| [d.k1, d.k2, d.k3, d.k4, d.k5, d.k6, d.p1, d.p2]);
-
         Self {
             point_world,
             point_image,
-            fx: k.x_axis().x,
-            fy: k.y_axis().y,
-            cx: k.z_axis().x,
-            cy: k.z_axis().y,
-            distortion_coeffs,
+            k: CameraIntrinsic {
+                fx: f64::from(k.x_axis().x),
+                fy: f64::from(k.y_axis().y),
+                cx: f64::from(k.z_axis().x),
+                cy: f64::from(k.z_axis().y),
+            },
+            distortion: distortion.copied(),
             loss: None,
         }
     }
@@ -162,110 +156,53 @@ impl ReprojectionFactor {
         self
     }
 
-    /// Project a 3D point to 2D using the given pose (SE3 parameters as array).
-    fn project(&self, pose_params: &[f32]) -> Result<(f32, f32, f32), FactorError> {
-        if pose_params.len() < 7 {
-            return Err(FactorError::DimensionMismatch {
-                expected: 7,
-                actual: pose_params.len(),
-            });
+    /// The pixel of a camera-frame point.
+    fn project(&self, point_cam: Vec3F64) -> (f64, f64) {
+        let u = self.k.fx * point_cam.x / point_cam.z + self.k.cx;
+        let v = self.k.fy * point_cam.y / point_cam.z + self.k.cy;
+        match &self.distortion {
+            Some(d) => distort_point_polynomial(u, v, &self.k, d),
+            None => (u, v),
         }
+    }
 
-        // Normalize quaternion before creating SE3
-        // pose_params is [qw, qx, qy, qz, tx, ty, tz]
-        let q = QuatF32::from_xyzw(
-            pose_params[1],
-            pose_params[2],
-            pose_params[3],
-            pose_params[0],
-        );
-        let q_normalized = q.normalize();
-        let t = Vec3AF32::new(pose_params[4], pose_params[5], pose_params[6]);
-
-        // Create SE3 with normalized quaternion
-        let camera_pose = SE3F32::from_qxyz(q_normalized, t);
-
-        let pc = camera_pose * self.point_world; // camera-frame point
-
-        let z = pc.z;
-        if z.abs() < DEFAULT_MIN_Z_DEPTH {
-            return Err(FactorError::InvalidParameters(
-                "Point behind or too close to camera".to_string(),
-            ));
-        }
-
-        let inv_z = 1.0 / z;
-        let u_undist = self.fx * pc.x * inv_z + self.cx;
-        let v_undist = self.fy * pc.y * inv_z + self.cy;
-
-        // Apply distortion model if provided
-        let (u_hat, v_hat) = if let Some(ref coeffs) = self.distortion_coeffs {
-            let cam_intr = CameraIntrinsic {
-                fx: self.fx as f64,
-                fy: self.fy as f64,
-                cx: self.cx as f64,
-                cy: self.cy as f64,
-            };
-            let distortion = PolynomialDistortion {
-                k1: coeffs[0],
-                k2: coeffs[1],
-                k3: coeffs[2],
-                k4: coeffs[3],
-                k5: coeffs[4],
-                k6: coeffs[5],
-                p1: coeffs[6],
-                p2: coeffs[7],
-            };
-            let (ud, vd) =
-                distort_point_polynomial(u_undist as f64, v_undist as f64, &cam_intr, &distortion);
-            (ud as f32, vd as f32)
-        } else {
-            (u_undist, v_undist)
+    /// Derivatives of [`Self::project`] with respect to the camera-frame point, one row per pixel
+    /// coordinate.
+    fn point_jacobian(&self, point_cam: Vec3F64) -> [Vec3F64; 2] {
+        let CameraIntrinsic { fx, fy, .. } = self.k;
+        let Some(d) = &self.distortion else {
+            return pinhole_point_jacobian(fx, fy, point_cam);
         };
-
-        Ok((u_hat, v_hat, z))
+        let [dx, dy] = pinhole_point_jacobian(1.0, 1.0, point_cam);
+        let [[xx, xy], [yx, yy]] =
+            distortion_jacobian(d, point_cam.x / point_cam.z, point_cam.y / point_cam.z);
+        [(dx * xx + dy * xy) * fx, (dx * yx + dy * yy) * fy]
     }
+}
 
-    /// Compute numerical Jacobian using central differences.
-    fn numerical_jacobian(&self, pose_params: &[f32]) -> FactorResult<Vec<f32>> {
-        // The solver compares the decrease this Jacobian predicts with
-        // `cost_tolerance`, so its rounding error must stay small. A step of 1e-6
-        // moves a pixel by about 1e-3 px, and an `f32` pixel is only good to 3e-5.
-        const EPS: f32 = 1e-3;
-        const DOF: usize = 6;
-
-        let mut jacobian = vec![0.0f32; 2 * DOF]; // 2 residuals x 6 DOF
-
-        let (_u0, _v0, _) = self.project(pose_params)?;
-
-        // Compute Jacobian w.r.t. each tangent space dimension
-        for i in 0..DOF {
-            // Create perturbed poses using retraction
-            let mut delta_plus = [0.0f32; 6];
-            let mut delta_minus = [0.0f32; 6];
-            delta_plus[i] = EPS;
-            delta_minus[i] = -EPS;
-
-            let pose = SE3F32::from_params(pose_params);
-            let pose_plus = pose.retract(&delta_plus);
-            let pose_minus = pose.retract(&delta_minus);
-
-            let params_plus = pose_plus.to_params();
-            let params_minus = pose_minus.to_params();
-
-            let (u_plus, v_plus, _) = self.project(&params_plus)?;
-            let (u_minus, v_minus, _) = self.project(&params_minus)?;
-
-            // Central difference
-            let inv_2eps = 1.0 / (2.0 * EPS);
-            // Jacobian of residual = -(observed - projected) = projected - observed
-            // d(residual)/d(param) = d(u_hat - u)/d(param) = d(u_hat)/d(param)
-            jacobian[i] = (u_plus - u_minus) * inv_2eps; // d(u_hat)/d(delta_i)
-            jacobian[DOF + i] = (v_plus - v_minus) * inv_2eps; // d(v_hat)/d(delta_i)
-        }
-
-        Ok(jacobian)
-    }
+/// Derivatives of the distorted point on the `z = 1` plane with respect to the undistorted one,
+/// for the model of [`distort_point_polynomial`].
+fn distortion_jacobian(d: &PolynomialDistortion, x: f64, y: f64) -> [[f64; 2]; 2] {
+    let r2 = x * x + y * y;
+    let num = 1.0 + r2 * (d.k1 + r2 * (d.k2 + r2 * d.k3));
+    let den = 1.0 + r2 * (d.k4 + r2 * (d.k5 + r2 * d.k6));
+    let radial = num / den;
+    // Twice the derivative of `radial` in r²: d(radial)/dx = x · slope.
+    let slope = 2.0
+        * ((d.k1 + r2 * (2.0 * d.k2 + r2 * 3.0 * d.k3))
+            - radial * (d.k4 + r2 * (2.0 * d.k5 + r2 * 3.0 * d.k6)))
+        / den;
+    let cross = x * y * slope + 2.0 * (d.p1 * x + d.p2 * y);
+    [
+        [
+            radial + x * x * slope + 2.0 * d.p1 * y + 6.0 * d.p2 * x,
+            cross,
+        ],
+        [
+            cross,
+            radial + y * y * slope + 6.0 * d.p1 * y + 2.0 * d.p2 * x,
+        ],
+    ]
 }
 
 impl Factor for ReprojectionFactor {
@@ -289,24 +226,33 @@ impl Factor for ReprojectionFactor {
             });
         }
 
-        // Project point and compute residual
-        let (u_hat, v_hat, z) = self.project(pose_params)?;
-
-        // Check if point is behind camera
-        if z <= 0.0 {
+        // [qw, qx, qy, qz, tx, ty, tz]. In f64, so that rounding of the projection does not hide
+        // the small cost changes near the solution.
+        let [qw, qx, qy, qz, tx, ty, tz] = std::array::from_fn(|i| f64::from(pose_params[i]));
+        let rotation = Mat3F64::from_quat(QuatF64::from_xyzw(qx, qy, qz, qw).normalize());
+        let point_world = Vec3F64::from(self.point_world);
+        let point_cam = rotation * point_world + Vec3F64::new(tx, ty, tz);
+        if point_cam.z < MIN_Z_DEPTH {
             return Err(FactorError::InvalidParameters(
-                "Point behind camera".to_string(),
+                "Point behind or too close to camera".to_string(),
             ));
         }
 
         // Residual: predicted - observed (convention for minimization)
-        let residual = vec![u_hat - self.point_image.x, v_hat - self.point_image.y];
+        let (u_hat, v_hat) = self.project(point_cam);
+        let residual = vec![
+            (u_hat - f64::from(self.point_image.x)) as f32,
+            (v_hat - f64::from(self.point_image.y)) as f32,
+        ];
 
-        let jacobian = if compute_jacobian {
-            Some(self.numerical_jacobian(pose_params)?)
-        } else {
-            None
-        };
+        // Closed form: a finite-difference step fits either the near points or the far ones.
+        let jacobian = compute_jacobian.then(|| {
+            pose_jacobian_rows(&rotation, point_world, self.point_jacobian(point_cam))
+                .iter()
+                .flatten()
+                .map(|&v| v as f32)
+                .collect()
+        });
 
         Ok(LinearizationResult::new(residual, jacobian, 6))
     }
@@ -362,12 +308,12 @@ const NEAR_POINTS: usize = 3;
 /// distance of the farthest of them.
 ///
 /// Reprojection does not change when the world and the camera move together by a similarity, but
-/// the `f32` solver does: with large coordinates its finite-difference steps and pose updates are
-/// lost in rounding. In this frame the nearest points sit about 1 from the camera, so LM's fixed
-/// step tolerance stays far below a pixel for them, however many far points there are; a few far
-/// outliers do not move the frame. The centre is on the points, not on the camera: the pose update
-/// rotates about the frame origin, and about the camera a small rotation and a sideways shift move
-/// a narrow view almost the same way, so the finite differences cannot tell them apart.
+/// the `f32` solver does: with large coordinates its pose updates are lost in rounding. In this
+/// frame the nearest points sit about 1 from the camera, so LM's fixed step tolerance stays far
+/// below a pixel for them, however many far points there are; a few far outliers do not move the
+/// frame. The centre is on the points, not on the camera: the pose update rotates about the frame
+/// origin, and about the camera a small rotation and a sideways shift move a narrow view almost
+/// the same way, so the `f32` normal equations cannot tell them apart.
 struct WorkFrame {
     centre: Vec3AF32,
     scale: f32,
@@ -686,8 +632,9 @@ fn compute_rmse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::CameraModel;
     use kornia_algebra::optim::Factor;
-    use kornia_algebra::{Mat3F64, Vec3F64, SO3F64};
+    use kornia_algebra::{Mat3F64, Vec3F64, SE3F64, SO3F64};
 
     fn k_default() -> Mat3AF32 {
         Mat3AF32::from_cols(
@@ -732,53 +679,110 @@ mod tests {
         assert!(jacobian_norm > 1e-6);
     }
 
-    /// At the identity pose the Jacobian is `J_proj [I | -[p]×]`.
+    /// The Jacobian against `f64` central differences of an independent projection, with and
+    /// without distortion, down to a point 1 mm from the camera.
     #[test]
-    fn numerical_jacobian_matches_the_closed_form() {
-        let k = k_default();
-        let (fx, fy) = (k.x_axis().x, k.y_axis().y);
-        let (x, y, z) = (0.31f32, -0.22f32, 1.3f32);
-        let factor =
-            ReprojectionFactor::new(Vec3AF32::new(x, y, z), Vec2F32::new(700.0, 400.0), &k, None);
-        let identity = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let jacobian = factor.numerical_jacobian(&identity).unwrap();
-        let (a, b) = (x / z, y / z);
-        let expected = [
-            [1.0 / z, 0.0, -a / z, -a * b, 1.0 + a * a, -b].map(|v| fx * v),
-            [0.0, 1.0 / z, -b / z, -1.0 - b * b, a * b, a].map(|v| fy * v),
-        ]
-        .concat();
-        for (i, (got, want)) in jacobian.iter().zip(&expected).enumerate() {
-            assert!((got - want).abs() < 1e-3 * fx, "{i}: {got} vs {want}");
+    fn the_jacobian_matches_central_differences() {
+        let k = Mat3AF32::from_cols(
+            Vec3AF32::new(800.0, 0.0, 0.0),
+            Vec3AF32::new(0.0, 700.0, 0.0),
+            Vec3AF32::new(640.0, 480.0, 1.0),
+        );
+        let intrinsic = CameraIntrinsic {
+            fx: 800.0,
+            fy: 700.0,
+            cx: 640.0,
+            cy: 480.0,
+        };
+        let lens = PolynomialDistortion {
+            k1: -0.2,
+            k2: 0.05,
+            k3: 0.02,
+            k4: 0.03,
+            k5: -0.01,
+            k6: 0.004,
+            p1: 0.003,
+            p2: -0.002,
+        };
+        let q = QuatF32::from_xyzw(0.1, -0.2, 0.3, 0.9).normalize();
+        let t = Vec3AF32::new(0.2, -0.1, 0.5);
+        let params = SE3F32::from_qxyz(q, t).to_params();
+        let pose = SE3F64::from_qxyz(
+            QuatF64::from_xyzw(q.x.into(), q.y.into(), q.z.into(), q.w.into()).normalize(),
+            t.into(),
+        );
+        for depth in [1e-3, 1.0, 100.0] {
+            let point_cam = Vec3F64::new(0.3, -0.4, 1.0) * depth;
+            let point = (pose.inverse() * point_cam).as_vec3af32();
+            for distortion in [None, Some(&lens)] {
+                let pixel = |step: [f64; 6]| {
+                    let [vx, vy, vz, wx, wy, wz] = step;
+                    let step = SE3F64::exp(Vec3F64::new(vx, vy, vz), Vec3F64::new(wx, wy, wz));
+                    let pc = pose * step * Vec3F64::from(point);
+                    let (u, v) = (800.0 * pc.x / pc.z + 640.0, 700.0 * pc.y / pc.z + 480.0);
+                    distortion.map_or((u, v), |d| distort_point_polynomial(u, v, &intrinsic, d))
+                };
+                let jacobian =
+                    ReprojectionFactor::new(point, Vec2F32::new(0.0, 0.0), &k, distortion)
+                        .linearize(&[&params[..]], true)
+                        .unwrap()
+                        .jacobian
+                        .unwrap();
+                let h = 1e-5 * depth.min(1.0);
+                for i in 0..6 {
+                    let at = |s| pixel(std::array::from_fn(|j| if i == j { s } else { 0.0 }));
+                    let (plus, minus) = (at(h), at(-h));
+                    for (got, want) in [
+                        (jacobian[i], (plus.0 - minus.0) / (2.0 * h)),
+                        (jacobian[6 + i], (plus.1 - minus.1) / (2.0 * h)),
+                    ] {
+                        assert!(
+                            (f64::from(got) - want).abs() < 1e-5 * 800.0 / depth,
+                            "depth {depth}, column {i}: {got} vs {want}"
+                        );
+                    }
+                }
+            }
         }
     }
 
-    /// Many noisy points: a solved pose must report convergence, not run out of
-    /// damping.
+    /// Many noisy points, and a few with one more point 1/500 as far from the camera: a solved pose
+    /// must report convergence, not run out of damping. For a point closer than that, the `f32`
+    /// resolution of the pose itself is a visible part of a pixel.
     #[test]
-    fn many_noisy_points_converge() -> Result<(), PnPError> {
-        for (n, sigma) in [(500, 3.0), (1000, 1.0), (1000, 3.0)] {
+    fn noisy_scenes_converge() -> Result<(), PnPError> {
+        for (n, sigma, stray) in [
+            (500, 3.0, false),
+            (1000, 1.0, false),
+            (1000, 3.0, false),
+            (50, 1.0, true),
+        ] {
             let mut unconverged = Vec::new();
             for seed in 0..50 {
                 let scene = crate::ba::tests::noisy_pose_scene(n, sigma, seed);
-                let world: Vec<_> = scene.points.iter().map(|p| p.as_vec3af32()).collect();
-                let image: Vec<_> = scene
+                let mut world: Vec<_> = scene.points.iter().map(|p| p.as_vec3af32()).collect();
+                let mut image: Vec<_> = scene
                     .pixels
                     .iter()
                     .map(|p| Vec2F32::new(p[0], p[1]))
                     .collect();
-                let cam = &scene.camera;
-                let k = Mat3AF32::from_cols(
-                    Vec3AF32::new(cam.fx as f32, 0.0, 0.0),
-                    Vec3AF32::new(0.0, cam.fy as f32, 0.0),
-                    Vec3AF32::new(cam.cx as f32, cam.cy as f32, 1.0),
-                );
+                let camera = &scene.camera;
+                let mut start = scene.start;
+                if stray {
+                    // The near point allows only a small start error: 1/500 of the shift, no turn.
+                    start.translation *= 2e-3;
+                    start.rotation = Mat3F64::IDENTITY;
+                    let point = Vec3F64::new(0.001, -0.0006, 0.006);
+                    let pixel = camera.project(&point).unwrap();
+                    world.push(point.as_vec3af32());
+                    image.push(Vec2F32::new(pixel.x as f32, pixel.y as f32));
+                }
                 let result = refine_pose_lm(
                     &world,
                     &image,
-                    &k,
-                    &scene.start.rotation.as_mat3af32(),
-                    &scene.start.translation.as_vec3af32(),
+                    &camera.intrinsic_matrix().as_mat3af32(),
+                    &start.rotation.as_mat3af32(),
+                    &start.translation.as_vec3af32(),
                     None,
                     &LMRefineParams::default(),
                 )?;
@@ -788,7 +792,7 @@ mod tests {
             }
             assert!(
                 unconverged.is_empty(),
-                "{n} points, {sigma} px: seeds {unconverged:?} did not converge"
+                "{n} points, {sigma} px, stray {stray}: seeds {unconverged:?} did not converge"
             );
         }
         Ok(())
