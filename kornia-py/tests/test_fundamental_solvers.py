@@ -149,8 +149,9 @@ def test_find_essential_distinct_k1_k2():
     k2 = np.array([[950.0, 0.0, 410.0], [0.0, 920.0, 290.0], [0.0, 0.0, 1.0]], dtype=np.float64)
     a_px = np.ascontiguousarray(a_norm * [650.0, 660.0] + [300.0, 210.0])
     b_px = np.ascontiguousarray(b_norm * [950.0, 920.0] + [410.0, 290.0])
+    # At least 35 px off their epipolar lines: a model bent within the 1 px threshold can reach a closer outlier.
     rng = np.random.default_rng(13)
-    b_px[60:] = rng.uniform([0, 0], [820, 580], (20, 2))
+    b_px[60:, 1] += rng.choice([-1, 1], 20) * rng.uniform(40, 150, 20)
 
     e, mask = kr.k3d.find_essential(a_px, b_px, k1, k2, ransac_threshold=1.0, seed=0)
     assert np.all(mask[:60].astype(bool))

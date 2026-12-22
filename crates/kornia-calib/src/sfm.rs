@@ -2434,38 +2434,44 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             ((seed >> 33) as f64) / ((1u64 << 31) as f64)
         };
-        let mut tracks = Vec::new();
-        for _ in 0..64 {
-            let p = Vec3F64::new(-0.5 + next(), -0.4 + 0.8 * next(), 3.0);
-            tracks.push(FeatureTrack {
-                obs: vec![(0, project(p, &a, &cams[0])), (1, project(p, &b, &cams[1]))],
-            });
+        // Two motions explain a wall exactly, so rounding decides which one a solve returns. The
+        // false one can fall below the parallax floor and miss the case: take several walls.
+        let mut reached = 0;
+        for _ in 0..20 {
+            let mut tracks = Vec::new();
+            for _ in 0..64 {
+                let p = Vec3F64::new(-0.5 + next(), -0.4 + 0.8 * next(), 3.0);
+                tracks.push(FeatureTrack {
+                    obs: vec![(0, project(p, &a, &cams[0])), (1, project(p, &b, &cams[1]))],
+                });
+            }
+            let candidate = LoopCandidate {
+                a: 0,
+                b: 1,
+                shared: tracks.len(),
+            };
+            assert!(
+                verify_loop_pair(&candidate, &tracks, &cams, &PinholeCamera::IDENTITY).is_none(),
+                "a planar pair must not verify"
+            );
+
+            let Some(mut solve) =
+                try_bootstrap_pair(0, 1, &tracks, &cams, &PinholeCamera::IDENTITY, true)
+            else {
+                continue;
+            };
+            assert!(
+                solve.h_ratio.is_some_and(|r| r >= MAX_SEED_H_RATIO),
+                "a plane must explain the pair: {:?}",
+                solve.h_ratio
+            );
+            // With the ratio below the bound, the same solve is accepted: only the ratio rejects it.
+            solve.h_ratio = Some(0.0);
+            reached += usize::from(loop_accepts(&solve));
         }
-        let candidate = LoopCandidate {
-            a: 0,
-            b: 1,
-            shared: tracks.len(),
-        };
-
-        let solve = try_bootstrap_pair(0, 1, &tracks, &cams, &PinholeCamera::IDENTITY, true)
-            .expect("the planar pair must solve");
         assert!(
-            solve.h_ratio.is_some_and(|r| r >= MAX_SEED_H_RATIO),
-            "a plane must explain the pair: {:?}",
-            solve.h_ratio
-        );
-        // The epipolar gates pass on their own...
-        assert!(solve.inliers * 2 >= solve.correspondences);
-        assert!(solve.inlier_support * 2 >= solve.correspondences);
-        assert!(solve.inlier_parallax_deg >= MIN_SEED_PARALLAX_DEG);
-        // ...so with the ratio below the bound the same solve would be accepted.
-        let mut would_pass = solve;
-        would_pass.h_ratio = Some(0.0);
-        assert!(loop_accepts(&would_pass));
-
-        assert!(
-            verify_loop_pair(&candidate, &tracks, &cams, &PinholeCamera::IDENTITY).is_none(),
-            "only the homography ratio may reject this pair"
+            reached >= 5,
+            "only {reached} of 20 walls passed the epipolar gates"
         );
     }
 
