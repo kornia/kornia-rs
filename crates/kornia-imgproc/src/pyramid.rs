@@ -1,3 +1,4 @@
+use crate::parallel::par_rows_exact_mut;
 use crate::parallel::prelude::*;
 use kornia_algebra::simd::F32x8;
 use kornia_image::{Image, ImageError, ImageSize};
@@ -858,144 +859,92 @@ fn pyrdown_vertical_pass_u8<const C: usize>(
         });
 }
 
-fn pyrup_horizontal_pass_u8<const C: usize>(src: &Image<u8, C>, dst: &mut [u8], dst_width: usize) {
-    let src_width = src.width();
-    let src_data = src.as_slice();
-    let dst_stride = dst_width * C;
-
-    //Process borders separately to keep the inner loop fast
-    dst.par_chunks_mut(dst_stride)
-        .enumerate()
-        .for_each(|(y, dst_row)| {
-            let src_row_offset = y * src_width * C;
-
-            // Left border
-            if src_width > 0 {
-                process_pixel_pyrup_checked::<C>(
-                    src_data,
-                    dst_row,
-                    src_row_offset,
-                    0,
-                    src_width,
-                    dst_stride,
-                );
-            }
-
-            // Fast path without boundary checks
-            if src_width > 2 {
-                for x in 1..src_width - 1 {
-                    let idx_base = src_row_offset + x * C;
-
-                    for k in 0..C {
-                        let p_prev = src_data[idx_base - C + k] as u16;
-                        let p_curr = src_data[idx_base + k] as u16;
-                        let p_next = src_data[idx_base + C + k] as u16;
-
-                        // Even pixel: (p_prev + 6*p_curr + p_next + 4) / 8
-                        let val_even = (p_prev + 6 * p_curr + p_next + 4) >> 3;
-                        dst_row[2 * x * C + k] = val_even as u8;
-
-                        // Odd pixel: (p_curr + p_next + 1) / 2
-                        if (2 * x + 1) * C < dst_stride {
-                            let val_odd = (p_curr + p_next + 1) >> 1;
-                            dst_row[(2 * x + 1) * C + k] = val_odd as u8;
-                        }
-                    }
-                }
-            }
-
-            // Right border
-            if src_width > 1 {
-                process_pixel_pyrup_checked::<C>(
-                    src_data,
-                    dst_row,
-                    src_row_offset,
-                    src_width - 1,
-                    src_width,
-                    dst_stride,
-                );
-            }
-        });
+/// Rounds a [`pyrup_u8`] sum to the output pixel.
+///
+/// The vertical and horizontal weights each sum to 8, so `sum` is 64 times
+/// the [`pyrup_f32`] value on the same pixels; `(sum + 32) >> 6` is that value
+/// rounded half up. `sum` is at most `64 * 255`, so adding 32 cannot overflow.
+#[inline(always)]
+fn round_pyrup_u8(sum: u16) -> u8 {
+    ((sum + 32) >> 6) as u8
 }
 
+/// One 1-6-1 / 4-4 step of [`pyrup_u8`]: the even and odd sums of `c`
+/// between neighbours `p` and `n`, the weights of [`pyrup_f32`] times 8.
 #[inline(always)]
-fn process_pixel_pyrup_checked<const C: usize>(
-    src_data: &[u8],
-    dst_row: &mut [u8],
-    src_row_offset: usize,
-    x: usize,
-    src_width: usize,
-    dst_stride: usize,
-) {
-    let src_x = x as i32;
-    let idx_base = src_row_offset + x * C;
+fn pyrup_u8_pair(p: u16, c: u16, n: u16) -> (u16, u16) {
+    (p + 6 * c + n, 4 * (c + n))
+}
 
-    let idx_prev = src_row_offset + (reflect_101(src_x - 1, src_width as i32) as usize) * C;
-    let idx_next = src_row_offset + (reflect_101(src_x + 1, src_width as i32) as usize) * C;
+/// Horizontal pass of [`pyrup_u8`]: the unrounded even and odd column sums
+/// of one source row of `width * C` pixels (`width >= 1`), interleaved into
+/// `dst` as `2 * width * C` sums of at most `8 * 255`.
+fn pyrup_u8_horizontal_sums<const C: usize>(src: &[u8], dst: &mut [u16]) {
+    let width = src.len() / C;
+    let px = |i: usize| u16::from(src[i]);
 
+    // First column: column 1 stands in on both sides (the pixel itself when
+    // the row is one pixel wide).
+    let n = 1.min(width - 1) * C;
     for k in 0..C {
-        let p_curr = src_data[idx_base + k] as u16;
-        let p_prev = src_data[idx_prev + k] as u16;
-        let p_next = src_data[idx_next + k] as u16;
+        (dst[k], dst[C + k]) = pyrup_u8_pair(px(n + k), px(k), px(n + k));
+    }
+    if width == 1 {
+        return;
+    }
 
-        let val_even = (p_prev + 6 * p_curr + p_next + 4) >> 3;
-        dst_row[2 * x * C + k] = val_even as u8;
-
-        if (2 * x + 1) * C < dst_stride {
-            let val_odd = (p_curr + p_next + 1) >> 1;
-            dst_row[(2 * x + 1) * C + k] = val_odd as u8;
+    // Interior columns 1..width - 1, as three shifted views of the row: no
+    // per-element bounds checks, so the loop can vectorize.
+    let n = (width - 2) * C;
+    let (prev, curr, next) = (&src[..n], &src[C..C + n], &src[2 * C..2 * C + n]);
+    for (((d, p), c), x) in dst[2 * C..2 * C + 2 * n]
+        .chunks_exact_mut(2 * C)
+        .zip(prev.chunks_exact(C))
+        .zip(curr.chunks_exact(C))
+        .zip(next.chunks_exact(C))
+    {
+        for k in 0..C {
+            let (p, c, x) = (u16::from(p[k]), u16::from(c[k]), u16::from(x[k]));
+            (d[k], d[C + k]) = pyrup_u8_pair(p, c, x);
         }
+    }
+
+    // Last column: its own next neighbour, which gives it the 1-7 / 8 weights.
+    let last = (width - 1) * C;
+    for k in 0..C {
+        let (p, c) = (px(last - C + k), px(last + k));
+        (dst[2 * last + k], dst[2 * last + C + k]) = pyrup_u8_pair(p, c, c);
     }
 }
 
-fn pyrup_vertical_pass_u8<const C: usize>(
-    src_buffer: &[u8],
-    src_buffer_width: usize,
-    src_height: usize,
-    dst_data: &mut [u8],
-    dst_width: usize,
+/// Vertical pass of [`pyrup_u8`]: output rows `2y` (`even`) and `2y + 1`
+/// (`odd`) from the horizontal sums of source rows `prev`, `y` (`curr`) and
+/// `next`, rounded once.
+fn pyrup_u8_vertical_rows(
+    prev: &[u16],
+    curr: &[u16],
+    next: &[u16],
+    even: &mut [u8],
+    odd: &mut [u8],
 ) {
-    let stride = src_buffer_width * C;
-    let dst_stride = dst_width * C;
-
-    dst_data
-        .par_chunks_mut(2 * dst_stride)
-        .enumerate()
-        .for_each(|(y, dst_rows_chunk)| {
-            if y >= src_height {
-                return;
-            }
-
-            let src_y = y as i32;
-            let (row_even, row_odd) = dst_rows_chunk.split_at_mut(dst_stride);
-
-            // Determine source row indices
-            let y_prev = reflect_101(src_y - 1, src_height as i32) as usize;
-            let y_curr = y;
-            let y_next = reflect_101(src_y + 1, src_height as i32) as usize;
-
-            let off_prev = y_prev * stride;
-            let off_curr = y_curr * stride;
-            let off_next = y_next * stride;
-
-            for i in 0..stride {
-                let p_curr = src_buffer[off_curr + i] as u16;
-                let p_prev = src_buffer[off_prev + i] as u16;
-                let p_next = src_buffer[off_next + i] as u16;
-
-                // Even row
-                row_even[i] = ((p_prev + 6 * p_curr + p_next + 4) >> 3) as u8;
-
-                // Odd row
-                row_odd[i] = ((p_curr + p_next + 1) >> 1) as u8;
-            }
-        });
+    // Whole-row zips keep the loop free of bounds checks, so it vectorizes.
+    let rows = even.iter_mut().zip(odd.iter_mut());
+    for ((e, o), ((&p, &c), &n)) in rows.zip(prev.iter().zip(curr).zip(next)) {
+        let (sum_even, sum_odd) = pyrup_u8_pair(p, c, n);
+        *e = round_pyrup_u8(sum_even);
+        *o = round_pyrup_u8(sum_odd);
+    }
 }
 
 /// Upsample a u8 image by a factor of 2.
 ///
 /// This function doubles the size of the input image by injecting zero rows
 /// and columns and then convolving with a 5x5 Gaussian kernel.
+///
+/// The result is [`pyrup_f32`] on the same pixels rounded half up, borders
+/// included: at the last row and column the edge pixel is weighted 1-7 for
+/// the even output and repeated for the odd one. The integer sums are kept
+/// exact through both passes and rounded once.
 ///
 /// # Arguments
 ///
@@ -1005,7 +954,29 @@ fn pyrup_vertical_pass_u8<const C: usize>(
 ///
 /// # Returns
 ///
-/// * `Result<(), ImageError>` - Ok if successful, Err otherwise.
+/// `Ok(())` once `dst` holds the upsampled image.
+///
+/// # Errors
+///
+/// * [`ImageError::InvalidImageSize`] if `dst` is not exactly
+///   `(2 * width, 2 * height)` of `src`.
+/// * With the `cuda` feature: [`ImageError::MixedResidency`] if one image is
+///   on the host and the other on a device, [`ImageError::DeviceMismatch`] if
+///   they are on different devices, and [`ImageError::Cuda`] for a device
+///   image without a typed CUDA buffer, a dimension that does not fit in
+///   `u32`, or a failed kernel compile or launch.
+///
+/// # Example
+///
+/// ```
+/// use kornia_image::{Image, ImageSize};
+/// use kornia_imgproc::pyramid::pyrup_u8;
+///
+/// let src = Image::<u8, 1>::new(ImageSize { width: 2, height: 1 }, vec![0, 64]).unwrap();
+/// let mut dst = Image::<u8, 1>::from_size_val(ImageSize { width: 4, height: 2 }, 0).unwrap();
+/// pyrup_u8(&src, &mut dst).unwrap();
+/// assert_eq!(dst.as_slice(), &[16, 32, 56, 64, 16, 32, 56, 64]);
+/// ```
 pub fn pyrup_u8<const C: usize>(
     src: &Image<u8, C>,
     dst: &mut Image<u8, C>,
@@ -1022,7 +993,6 @@ pub fn pyrup_u8<const C: usize>(
         ));
     }
 
-    // Intermediate buffer for horizontal pass
     #[cfg(feature = "cuda")]
     {
         use crate::try_device;
@@ -1031,18 +1001,39 @@ pub fn pyrup_u8<const C: usize>(
         ));
     }
 
-    let mut buffer = vec![0u8; dst.width() * src.height() * C];
-    pyrup_horizontal_pass_u8::<C>(src, &mut buffer, dst.width());
+    let (height, stride) = (src.height(), src.width() * C);
+    let src_data = src.as_slice();
+    let sums_len = 2 * stride;
 
-    // Vertical pass
-    let dst_width = dst.width();
-    pyrup_vertical_pass_u8::<C>(
-        &buffer,
-        dst_width,
-        src.height(),
-        dst.as_slice_mut(),
-        dst_width,
-    );
+    // One task per source row. Each split of the rows keeps the horizontal
+    // sums of the last three source rows it used in a ring indexed by row
+    // modulo 3, so consecutive rows compute each source row's sums once. An
+    // empty image yields no rows.
+    par_rows_exact_mut(dst.as_slice_mut(), 4 * stride)
+        .enumerate()
+        .for_each_init(
+            || (vec![0u16; 3 * sums_len], [usize::MAX; 3]),
+            |(ring, cached), (y, rows)| {
+                // Row 1 stands in above row 0 (reflected) and the last row
+                // below itself, which gives it the 1-7 / 8 weights; a one-row
+                // image is its own neighbour on both sides.
+                let prev = if y == 0 { 1.min(height - 1) } else { y - 1 };
+                let next = (y + 1).min(height - 1);
+                for r in [prev, y, next] {
+                    let slot = r % 3;
+                    if cached[slot] != r {
+                        pyrup_u8_horizontal_sums::<C>(
+                            &src_data[r * stride..(r + 1) * stride],
+                            &mut ring[slot * sums_len..(slot + 1) * sums_len],
+                        );
+                        cached[slot] = r;
+                    }
+                }
+                let sums = |r: usize| &ring[(r % 3) * sums_len..(r % 3 + 1) * sums_len];
+                let (even, odd) = rows.split_at_mut(sums_len);
+                pyrup_u8_vertical_rows(sums(prev), sums(y), sums(next), even, odd);
+            },
+        );
 
     Ok(())
 }
@@ -1708,6 +1699,128 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn test_pyrup_u8_matches_reference() -> Result<(), ImageError> {
+        // Zero insertion to 10x8, then the 5x5 Gaussian times 4 with
+        // reflect-101 borders on the upsampled grid, rounded half up. The last
+        // row and column exercise the border rule.
+        #[rustfmt::skip]
+        let src = Image::<u8, 1>::new(
+            ImageSize { width: 5, height: 4 },
+            vec![
+                12, 200, 37, 255, 90,
+                64, 0, 180, 25, 140,
+                255, 128, 10, 230, 60,
+                5, 99, 250, 70, 175,
+            ],
+        )?;
+        #[rustfmt::skip]
+        let expected: [u8; 80] = [
+            56, 88, 125, 111, 98, 135, 170, 150, 114, 103,
+            54, 69, 93, 104, 111, 124, 133, 128, 118, 115,
+            71, 61, 59, 91, 121, 110, 93, 102, 118, 124,
+            136, 112, 80, 80, 95, 111, 120, 114, 103, 100,
+            177, 154, 114, 85, 83, 123, 156, 134, 97, 84,
+            126, 122, 118, 122, 130, 140, 143, 134, 122, 118,
+            53, 69, 109, 161, 189, 155, 115, 125, 152, 161,
+            29, 52, 106, 175, 209, 160, 106, 123, 162, 175,
+        ];
+
+        let mut dst = Image::<u8, 1>::from_size_val(
+            ImageSize {
+                width: 10,
+                height: 8,
+            },
+            0,
+        )?;
+        pyrup_u8(&src, &mut dst)?;
+
+        assert_eq!(dst.as_slice(), &expected[..]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_pyrup_u8_matches_rounded_f32() -> Result<(), ImageError> {
+        // On integer pixels every f32 partial sum is exact, so the u8 path
+        // equals the f32 path rounded half up, borders included.
+        fn check<const C: usize>(width: usize, height: usize) -> Result<(), ImageError> {
+            let size = ImageSize { width, height };
+            let data: Vec<u8> = (0..width * height * C)
+                .map(|i| ((i * 97 + 31) % 256) as u8)
+                .collect();
+            let src_u8 = Image::<u8, C>::new(size, data.clone())?;
+            let src_f32 = Image::<f32, C>::new(size, data.iter().map(|&v| v as f32).collect())?;
+
+            let dst_size = ImageSize {
+                width: 2 * width,
+                height: 2 * height,
+            };
+            let mut dst_u8 = Image::<u8, C>::from_size_val(dst_size, 0)?;
+            let mut dst_f32 = Image::<f32, C>::from_size_val(dst_size, 0.0)?;
+            pyrup_u8(&src_u8, &mut dst_u8)?;
+            pyrup_f32(&src_f32, &mut dst_f32)?;
+
+            let expected: Vec<u8> = dst_f32
+                .as_slice()
+                .iter()
+                .map(|&v| (v + 0.5).floor() as u8)
+                .collect();
+            assert_eq!(dst_u8.as_slice(), &expected[..], "{width}x{height}x{C}");
+            Ok(())
+        }
+
+        // 1xN and Nx1 take the one-pixel neighbour rule, 2xN the first and
+        // last column with no interior, and the wider sizes leave vector
+        // remainders in both passes. On one thread a single split reuses the
+        // ring of row sums for every row; on four, splits start mid-image.
+        for threads in [1, 4] {
+            let pool = crate::parallel::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("thread pool");
+            pool.install(|| {
+                for (width, height) in [
+                    (1, 1),
+                    (1, 6),
+                    (6, 1),
+                    (2, 2),
+                    (2, 5),
+                    (5, 2),
+                    (3, 5),
+                    (7, 9),
+                    (16, 15),
+                    (37, 3),
+                    (65, 33),
+                ] {
+                    check::<1>(width, height)?;
+                    check::<2>(width, height)?;
+                    check::<3>(width, height)?;
+                    check::<4>(width, height)?;
+                }
+                Ok::<(), ImageError>(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_pyrup_u8_saturated() -> Result<(), ImageError> {
+        // Every sum at its largest: rounding must not overflow or wrap.
+        for (width, height) in [(1, 1), (2, 3), (9, 4)] {
+            let src = Image::<u8, 3>::from_size_val(ImageSize { width, height }, 255)?;
+            let mut dst = Image::<u8, 3>::from_size_val(
+                ImageSize {
+                    width: 2 * width,
+                    height: 2 * height,
+                },
+                0,
+            )?;
+            pyrup_u8(&src, &mut dst)?;
+            assert!(dst.as_slice().iter().all(|&v| v == 255), "{width}x{height}");
+        }
+        Ok(())
+    }
 }
 
 // ── CUDA adapters + PyramidPlan ──────────────────────────────────────────────
@@ -1900,9 +2013,7 @@ mod cuda_adapters {
         let (sw, sh) = dims_u32(src)?;
         let ctx = stream.context();
         let (s, d) = device_slices!(src, dst);
-        let n = (sw as usize * 2) * sh as usize * C;
-        let mut scratch = unsafe { stream.alloc::<u8>(n) }.map_err(err)?;
-        launch_pyrup_u8(ctx, stream, s, d, &mut scratch, sw, sh, C as u32).map_err(err)
+        launch_pyrup_u8(ctx, stream, s, d, sw, sh, C as u32).map_err(err)
     }
 }
 
@@ -2040,7 +2151,18 @@ mod cuda_tests {
     #[test]
     fn u8_pyramid_device_equals_host_byte_exact() {
         let stream = default_stream();
-        for (w, h) in [(64usize, 48usize), (67, 43), (5, 4), (1, 7), (8, 1)] {
+        // 2-wide and 2-tall sources take the first and last column (row) rule
+        // with nothing between them.
+        for (w, h) in [
+            (64usize, 48usize),
+            (67, 43),
+            (5, 4),
+            (1, 7),
+            (8, 1),
+            (2, 2),
+            (2, 5),
+            (5, 2),
+        ] {
             let src = Image::<u8, 3>::new(sz(w, h), pattern_u8(w * h * 3)).unwrap();
             let d_src = src.to_cuda(&stream).unwrap();
 
