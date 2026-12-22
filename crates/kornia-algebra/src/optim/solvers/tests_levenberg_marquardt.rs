@@ -3,6 +3,8 @@ use crate::optim::{PriorFactor, Problem, Variable};
 
 use crate::optim::core::{Factor, LinearizationResult};
 
+/// Scalar residual r(x) = x² - 1 with analytic Jacobian J(x) = 2x.
+/// Near zero, the small Jacobian can produce an uphill LM trial step.
 struct NonlinearFactor;
 
 impl Factor for NonlinearFactor {
@@ -11,23 +13,20 @@ impl Factor for NonlinearFactor {
         params: &[&[f32]],
         compute_jacobian: bool,
     ) -> crate::optim::core::FactorResult<LinearizationResult> {
-        if params.len() != 1 || params[0].len() != 1 {
-            return Err(FactorError::DimensionMismatch {
-                expected: 1,
-                actual: params.first().map_or(0, |p| p.len()),
-            });
-        }
-
-        let x = params[0][0];
-        let residual = x * x - 1.0;
-
-        let jacobian = if compute_jacobian {
-            Some(vec![2.0 * x])
-        } else {
-            None
+        let x = match params {
+            [values] if values.len() == 1 => values[0],
+            _ => {
+                return Err(FactorError::DimensionMismatch {
+                    expected: 1,
+                    actual: params.first().map_or(0, |values| values.len()),
+                });
+            }
         };
 
-        Ok(LinearizationResult::new(vec![residual], jacobian, 1))
+        let residuals = vec![x * x - 1.0];
+        let jacobian = compute_jacobian.then(|| vec![2.0 * x]);
+
+        Ok(LinearizationResult::new(residuals, jacobian, 1))
     }
 
     fn residual_dim(&self) -> usize {
@@ -163,10 +162,6 @@ fn probe_first_step(
 
 #[test]
 fn test_cost_converge_never_fires_on_uphill_step() {
-    let x_init = 0.1_f32;
-    let mut problem = nonlinear_problem(x_init);
-    let initial_cost = problem.compute_total_cost().unwrap();
-
     let optimizer = LevenbergMarquardt {
         lambda_init: 0.11,
         cost_tolerance: 0.1,
@@ -174,26 +169,43 @@ fn test_cost_converge_never_fires_on_uphill_step() {
         ..LevenbergMarquardt::default()
     };
 
-    let mut rejected_lambda = None;
+    let x_init = 0.1_f32;
+    let mut problem = nonlinear_problem(x_init);
+    let initial_cost = problem.compute_total_cost().unwrap();
+
+    // The first trial increases cost by about 5.4%, below the 10%
+    // tolerance that previously allowed an uphill step to converge.
+    let (trial_cost, jtr, delta) = probe_first_step(&optimizer, &mut problem);
+    let relative_increase = (trial_cost - initial_cost) / initial_cost;
+
+    assert!(jtr.norm() >= optimizer.gradient_tolerance);
+    assert!(delta.norm() >= LevenbergMarquardt::STEP_SIZE_TOLERANCE);
+    assert!(relative_increase > LevenbergMarquardt::COST_NOISE_TOLERANCE);
+    assert!(relative_increase < optimizer.cost_tolerance);
+
+    let mut first_step = None;
     let result = optimizer
-        .optimize_with_callback(&mut problem, |_problem, state| {
-            if state.last_step_accepted == Some(false) {
-                rejected_lambda = Some(state.lambda);
+        .optimize_with_callback(&mut problem, |_, state| {
+            if state.iteration == 1 {
+                first_step = Some(*state);
             }
             true
         })
         .unwrap();
 
-    let x_final = problem.get_variables()["x"].values[0];
-    let final_cost = problem.compute_total_cost().unwrap();
-    let rejected_lambda = rejected_lambda.expect("expected uphill step rejection");
+    let state = first_step.expect("expected a completed first iteration");
+    let expected_lambda = optimizer.lambda_init * optimizer.lambda_factor;
 
-    assert!((rejected_lambda - 1.1).abs() < 1e-6);
+    assert_eq!(state.last_step_accepted, Some(false));
+    assert_eq!(state.lambda, expected_lambda);
+    assert_eq!(state.cost, initial_cost);
+
     assert_eq!(result.termination_reason, TerminationReason::MaxIterations);
     assert_eq!(result.iterations, 1);
-    assert_eq!(x_final, x_init);
-    assert_eq!(final_cost, initial_cost);
     assert_eq!(result.final_cost, initial_cost);
+
+    assert_eq!(problem.get_variables()["x"].values[0], x_init);
+    assert_eq!(problem.compute_total_cost().unwrap(), initial_cost);
 }
 
 #[test]
