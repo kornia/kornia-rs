@@ -18,7 +18,11 @@ pub fn add_weighted(
     // SAFETY: as above, for `src2`.
     let image2 = unsafe { numpy_as_image::<3>(py, &src2)? };
     if image1.size() != image2.size() {
-        return Err(value_err("src1 and src2 must have the same size"));
+        return Err(value_err(format!(
+            "src1 and src2 must have the same size, got {} and {}",
+            image1.size(),
+            image2.size()
+        )));
     }
     // SAFETY: `out` stays alive and is only handed to Python once `dst` is fully written.
     let (mut dst, out) = unsafe { alloc_output_pyarray::<3>(py, image1.size())? };
