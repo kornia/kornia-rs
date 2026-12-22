@@ -426,6 +426,39 @@ impl Drop for VideoWriter {
     }
 }
 
+/// Keeps `decodebin` from picking decoders whose output `videoconvert` cannot read.
+fn skip_device_memory_decoders(decodebin: &gstreamer::Element) {
+    use gstreamer::glib::{subclass::SignalId, EnumClass, Type};
+
+    // GstAutoplugSelectResult is not part of the bindings, so look its values up by name.
+    let Some(signal) = SignalId::lookup("autoplug-select", decodebin.type_()) else {
+        return;
+    };
+    let result_type: Type = signal.query().return_type().into();
+    decodebin.connect("autoplug-select", false, move |args| {
+        let usable = args
+            .get(3)
+            .and_then(|arg| arg.get::<gstreamer::ElementFactory>().ok())
+            .is_none_or(|factory| {
+                let templates = factory.static_pad_templates();
+                let mut outputs = templates
+                    .iter()
+                    .filter(|template| template.direction() == gstreamer::PadDirection::Src)
+                    .peekable();
+                outputs.peek().is_none() || outputs.any(|t| has_system_memory(&t.caps()))
+            });
+        EnumClass::with_type(result_type)?.to_value_by_nick(if usable { "try" } else { "skip" })
+    });
+}
+
+/// Whether `caps` allow a format in system memory.
+fn has_system_memory(caps: &gstreamer::CapsRef) -> bool {
+    caps.is_any()
+        || caps.iter_with_features().any(|(_, features)| {
+            features.is_any() || features.contains(gstreamer::CAPS_FEATURE_MEMORY_SYSTEM_MEMORY)
+        })
+}
+
 /// File reader with bounded, lossless delivery. By default decoding proceeds
 /// as fast as the caller can consume frames. Configure pacing before starting.
 pub struct VideoReader(StreamCapture);
@@ -437,6 +470,10 @@ impl VideoReader {
     ///
     /// * `path` - File to open when playback starts.
     /// * `format` - Pixel format of the returned images.
+    ///
+    /// Decoders that only output device memory, such as `nvv4l2decoder` on NVIDIA Jetson, are
+    /// not used, because the frames could not be converted. The next decoder in rank, normally
+    /// a software one, is used instead.
     ///
     /// # Returns
     ///
@@ -451,12 +488,34 @@ impl VideoReader {
             ImageFormat::Rgb8 => "RGB",
         };
         let description = format!(
-            "filesrc name=filesrc ! decodebin ! videoconvert ! \
+            "filesrc name=filesrc ! decodebin name=decode ! videoconvert ! \
              video/x-raw,format={pixels} ! appsink name=sink drop=false sync=false"
         );
         let stream = StreamCapture::new(&description)?;
         set_location_property(&stream.pipeline, "filesrc", path.as_ref())?;
+        let decodebin = stream
+            .pipeline
+            .by_name("decode")
+            .ok_or(StreamCaptureError::GetElementByNameError)?;
+        skip_device_memory_decoders(&decodebin);
         Ok(Self(stream))
+    }
+
+    /// Turns the end of a stream that never delivered a frame format into an error.
+    fn reject_empty<const C: usize>(&self, grab: Grab<C>) -> Result<Grab<C>, VideoReaderError> {
+        // The sink keeps its caps across seeks and drops them on close, so in an open reader
+        // they are missing only if nothing was decoded.
+        if matches!(grab, Grab::Eos)
+            && self.0.get_fps().is_none()
+            && !matches!(self.get_state(), StreamerState::Null)
+        {
+            let error = gstreamer::glib::Error::new(
+                gstreamer::StreamError::Decode,
+                "the file ended without a decoded video frame",
+            );
+            return Err(StreamCaptureError::StreamError(error).into());
+        }
+        Ok(grab)
     }
 
     /// Configures clock pacing before starting or after closing the reader.
@@ -658,12 +717,12 @@ impl VideoReader {
     ///
     /// Returns [`VideoReaderError::StreamCaptureError`] wrapping
     /// [`StreamCaptureError::StreamError`] if the pipeline posted an error (e.g. the file cannot
-    /// be decoded), or any other error of [`StreamCapture::try_grab_rgb8`].
+    /// be decoded) or the file ended without any decoded frame, or any other error of
+    /// [`StreamCapture::try_grab_rgb8`].
     #[inline]
     pub fn try_grab_rgb8(&mut self) -> Result<Grab<3>, VideoReaderError> {
-        self.0
-            .try_grab_rgb8()
-            .map_err(VideoReaderError::StreamCaptureError)
+        let grab = self.0.try_grab_rgb8()?;
+        self.reject_empty(grab)
     }
 
     /// Tries to grab the oldest decoded grayscale frame, distinguishing a frame from "no frame
@@ -685,12 +744,12 @@ impl VideoReader {
     ///
     /// Returns [`VideoReaderError::StreamCaptureError`] wrapping
     /// [`StreamCaptureError::StreamError`] if the pipeline posted an error (e.g. the file cannot
-    /// be decoded), or any other error of [`StreamCapture::try_grab_gray8`].
+    /// be decoded) or the file ended without any decoded frame, or any other error of
+    /// [`StreamCapture::try_grab_gray8`].
     #[inline]
     pub fn try_grab_gray8(&mut self) -> Result<Grab<1>, VideoReaderError> {
-        self.0
-            .try_grab_gray8()
-            .map_err(VideoReaderError::StreamCaptureError)
+        let grab = self.0.try_grab_gray8()?;
+        self.reject_empty(grab)
     }
 
     /// Reports whether the pipeline posted end-of-stream.
@@ -858,8 +917,8 @@ impl VideoReader {
 #[cfg(test)]
 mod tests {
     use super::{
-        Grab, ImageFormat, StreamCaptureError, VideoCodec, VideoReader, VideoReaderError,
-        VideoWriter,
+        has_system_memory, set_location_property, Grab, ImageFormat, StreamCapture,
+        StreamCaptureError, VideoCodec, VideoReader, VideoReaderError, VideoWriter,
     };
     use gstreamer::prelude::*;
     use kornia_image::{Image, ImageSize};
@@ -1054,6 +1113,70 @@ mod tests {
         writer.start()?;
         write_and_close(writer, &[0, 40, 80, 120, 160])?;
         assert_eq!(frame_values(&file_path)?, [0, 40, 80, 120, 160]);
+        Ok(())
+    }
+
+    #[test]
+    fn recognizes_caps_in_system_memory() -> Result<(), Box<dyn std::error::Error>> {
+        gstreamer::init()?;
+        for (caps, expected) in [
+            ("ANY", true),
+            ("video/x-raw", true),
+            ("video/x-raw(memory:CUDAMemory); video/x-raw", true),
+            ("video/x-raw(memory:NVMM)", false),
+        ] {
+            let parsed: gstreamer::Caps = caps.parse()?;
+            assert_eq!(has_system_memory(&parsed), expected, "{caps}");
+        }
+        Ok(())
+    }
+
+    /// `nvv4l2decoder` ranks first on Jetson and only outputs NVMM memory. The reader used to
+    /// end without a frame or an error. Smaller videos do not reach the hardware decoder.
+    #[test]
+    fn video_reader_decodes_where_the_first_decoder_uses_device_memory(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        gstreamer::init()?;
+        for element in ["nvv4l2decoder", "vp8dec", "vp8enc", "webmmux"] {
+            if gstreamer::ElementFactory::find(element).is_none() {
+                eprintln!("skipped: no {element}");
+                return Ok(());
+            }
+        }
+        let tmp_dir = tempfile::tempdir()?;
+        let path = tmp_dir.path().join("vp8.webm");
+        let writer = gstreamer::parse::launch(
+            "videotestsrc num-buffers=10 pattern=white ! video/x-raw,width=320,height=240 ! \
+             vp8enc deadline=1 ! webmmux ! filesink name=out",
+        )?
+        .downcast::<gstreamer::Pipeline>()
+        .map_err(|_| "not a pipeline")?;
+        set_location_property(&writer, "out", &path)?;
+        writer.set_state(gstreamer::State::Playing)?;
+        let done = writer.bus().ok_or("no bus")?.timed_pop_filtered(
+            gstreamer::ClockTime::from_seconds(10),
+            &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
+        );
+        writer.set_state(gstreamer::State::Null)?;
+        assert_eq!(
+            done.map(|msg| msg.type_()),
+            Some(gstreamer::MessageType::Eos)
+        );
+        let values = frame_values(&path)?;
+        assert_eq!(values.len(), 10);
+        assert!(values.iter().all(|&v| v > 250), "{values:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn video_reader_reports_an_error_for_a_stream_without_frames(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut reader = VideoReader(StreamCapture::new(
+            "fakesrc num-buffers=0 ! appsink name=sink",
+        )?);
+        reader.start()?;
+        let error = read_frame_values(&mut reader).expect_err("an empty stream must fail");
+        assert!(error.to_string().contains("without a decoded video frame"));
         Ok(())
     }
 
