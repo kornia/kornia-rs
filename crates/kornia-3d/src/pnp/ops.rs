@@ -1,4 +1,6 @@
-use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
+use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64};
+
+use super::PnPResult;
 
 /// Whether every component of `v` is finite.
 #[inline]
@@ -10,6 +12,48 @@ pub(crate) fn vec3_is_finite(v: Vec3AF32) -> bool {
 #[inline]
 pub(crate) fn vec2_is_finite(v: Vec2F32) -> bool {
     v.x.is_finite() && v.y.is_finite()
+}
+
+/// The map from a pixel to its unit ray, `normalize(K⁻¹ [u, v, 1])`, from
+/// `fx`, `fy`, `cx` and `cy` (skew is ignored).
+#[inline]
+pub(super) fn pixel_to_bearing(k: &Mat3AF32) -> impl Fn(Vec2F32) -> Vec3F64 {
+    let fx = f64::from(k.x_axis().x);
+    let fy = f64::from(k.y_axis().y);
+    let cx = f64::from(k.z_axis().x);
+    let cy = f64::from(k.z_axis().y);
+    move |uv| {
+        Vec3F64::new(
+            (f64::from(uv.x) - cx) / fx,
+            (f64::from(uv.y) - cy) / fy,
+            1.0,
+        )
+        .normalize()
+    }
+}
+
+/// Columns of an orthonormal frame with the unit vector `e1` as its first axis
+/// and its third along `normal` (perpendicular to `e1`).
+#[inline]
+pub(super) fn orthonormal_frame(e1: Vec3F64, normal: Vec3F64) -> Mat3F64 {
+    let e3 = normal.normalize();
+    Mat3F64::from_cols(e1, e3.cross(e1), e3)
+}
+
+/// The pose of a minimal solver in `f32`, with a zero `rvec`, or `None` when it
+/// is not finite.
+#[inline]
+pub(super) fn minimal_pose(r: Mat3F64, t: Vec3F64) -> Option<PnPResult> {
+    // Checked after the f32 cast, which overflows a translation past f32::MAX.
+    let translation = Vec3AF32::new(t.x as f32, t.y as f32, t.z as f32);
+    (r.is_finite() && vec3_is_finite(translation)).then(|| PnPResult {
+        rotation: Mat3AF32::from_cols_array(&r.to_cols_array().map(|v| v as f32)),
+        translation,
+        rvec: Vec3AF32::ZERO,
+        reproj_rmse: None,
+        num_iterations: None,
+        converged: Some(true),
+    })
 }
 
 /// Compute the centroid of a set of points.

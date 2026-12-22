@@ -599,7 +599,7 @@ fn real_polynomial_roots<const FMA: bool>([a, b, c, d]: [f64; 4]) -> ([f64; 3], 
 /// Real roots of `a x² + b x + c` and their count (at most two), falling back
 /// to the linear root when `|a| <= epsilon`. A discriminant of magnitude at
 /// most `epsilon * (b² + |4ac|)` counts as one double root. Also used by the
-/// P3P solver.
+/// P3P and UP2P solvers.
 #[inline(always)]
 pub(crate) fn quadratic_roots(a: f64, b: f64, c: f64, epsilon: f64) -> ([f64; 3], usize) {
     if a.abs() <= epsilon {

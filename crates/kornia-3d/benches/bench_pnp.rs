@@ -6,7 +6,8 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::pnp::{
     ap3p::solve_ap3p_multi, epnp::solve_epnp, p3p::solve_p3p_multi, refine_pose_lm,
-    solve_pnp_ransac, EPnPParams, LMRefineParams, PnPMethod, RansacParams,
+    solve_pnp_ransac, up2p::solve_up2p_multi, EPnPParams, LMRefineParams, PnPMethod, RansacParams,
+    UP2PParams,
 };
 use kornia_3d::ransac::RobustKernelKind;
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, SO3F32};
@@ -214,6 +215,36 @@ fn bench_three_point(c: &mut Criterion) {
     group.finish();
 }
 
+/// Time the upright two-point solver over 1000 random pairs of distinct points from the scene of
+/// [`bench_three_point`], all roots per call.
+fn bench_two_point(c: &mut Criterion) {
+    let (world, image, k) = scene(N_POINTS, 1.0, false, 7);
+    let mut rng = StdRng::seed_from_u64(11);
+    let pairs: Vec<([Vec3AF32; 2], [Vec2F32; 2])> = (0..1000)
+        .map(|_| {
+            let first = rng.random_range(0..N_POINTS);
+            let idx = [first, (first + rng.random_range(1..N_POINTS)) % N_POINTS];
+            (idx.map(|i| world[i]), idx.map(|i| image[i]))
+        })
+        .collect();
+    // The scene is rotated about y, which is the vertical in both frames.
+    let down = Vec3AF32::new(0.0, 1.0, 0.0);
+    let params = UP2PParams {
+        gravity_world: down,
+        gravity_camera: down,
+    };
+    let mut group = c.benchmark_group("pnp_two_point_x1000");
+    group.bench_function("up2p", |bench| {
+        bench.iter(|| {
+            for (w, i) in &pairs {
+                let _ =
+                    std::hint::black_box(solve_up2p_multi(std::hint::black_box(w), i, &k, &params));
+            }
+        })
+    });
+    group.finish();
+}
+
 /// Time each AP3P point cap and the full preset on the same scene.
 fn bench_auto_refit(c: &mut Criterion) {
     let (world, image, k) = scene(1_600, 0.5, false, 7);
@@ -241,6 +272,7 @@ criterion_group!(
     bench_auto_refit,
     bench_epnp,
     bench_refine_pose_lm,
-    bench_three_point
+    bench_three_point,
+    bench_two_point
 );
 criterion_main!(benches);

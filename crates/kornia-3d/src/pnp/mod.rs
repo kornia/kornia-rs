@@ -18,6 +18,9 @@ pub mod ap3p;
 /// P3P solver of Ding et al. (CVPR 2023).
 pub mod p3p;
 
+/// Upright two-point solver (UP2P) for a known vertical direction.
+pub mod up2p;
+
 /// Multi-camera rig pose from ray matches: AP3P lifted to the rig, with RANSAC.
 pub mod rig;
 
@@ -40,6 +43,7 @@ pub use ransac::{
 pub use refine::{refine_pose_lm, LMRefineParams};
 pub use refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
 use thiserror::Error;
+pub use up2p::UP2PParams;
 
 /// Error types for PnP solvers.
 #[derive(Debug, Error)]
