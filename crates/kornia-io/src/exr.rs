@@ -1,20 +1,22 @@
 use std::{
+    cell::Cell,
+    collections::HashSet,
     fs::File,
     io::{self, BufReader},
     path::Path,
 };
 
 use exr::{
-    block::{chunk::CompressedBlock, reader::ChunksReader, UncompressedBlock},
+    block::{reader::ChunksReader, UncompressedBlock},
     image::read::layers::ChannelsReader,
     meta::{header::Header, BlockDescription},
     prelude::{read, ReadChannels, Vec2},
 };
-use kornia_image::{color_spaces::Rgbf32, ImageSize};
+use kornia_image::{color_spaces::Rgbf32, Image, ImageSize};
 
 use crate::{
     error::IoError,
-    limits::{alloc_image, check_image_dimensions},
+    limits::{check_image_dimensions, try_alloc_zeroed},
 };
 
 /// Largest uncompressed scan-line block or tile, in bytes, that the reader accepts.
@@ -27,10 +29,15 @@ const MAX_BLOCK_BYTES: usize = 1 << 28;
 ///
 /// Returns interleaved RGB samples as `f32` without color conversion, normalization, or
 /// clamping. The output starts at the data window's origin and omits alpha and extra channels.
+/// UINT samples above 2^24 are rounded to the nearest `f32`.
+///
+/// The output takes 12 bytes per declared pixel. As with the other decoders, a small untrusted
+/// file can request up to [`MAX_IMAGE_PIXELS`](crate::limits::MAX_IMAGE_PIXELS), about 12 GiB.
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be read or decoded, has no supported RGB layer,
+/// Returns an error if the file cannot be read or decoded, uses DWAA or DWAB compression, has a
+/// deep layer (even next to a flat RGB layer), has no layer with `R`, `G` and `B` channels,
 /// declares dimensions above the decoder's image size limit or blocks (tiles) above 256 MiB
 /// in any layer, or the output cannot be allocated. The limits cover skipped layers too: the
 /// decoder reads the block-offset tables of all layers, and a corrupt block can name any layer.
@@ -55,23 +62,6 @@ pub fn read_image_exr_rgb32f(file_path: impl AsRef<Path>) -> Result<Rgbf32, IoEr
         check_block_size(header)?;
     }
 
-    let rgb = read()
-        .no_deep_data()
-        .largest_resolution_level()
-        .rgb_channels(
-            |size, _| {
-                alloc_image::<f32, 3>(ImageSize {
-                    width: size.width(),
-                    height: size.height(),
-                })
-            },
-            |image, position, (r, g, b)| {
-                if let Ok(image) = image {
-                    let offset = (position.y() * image.width() + position.x()) * 3;
-                    image.as_slice_mut()[offset..offset + 3].copy_from_slice(&[r, g, b]);
-                }
-            },
-        );
     let is_rgb = |header: &Header| {
         let has = |name: &str| header.channels.list.iter().any(|c| c.name == *name);
         has("R") && has("G") && has("B")
@@ -91,24 +81,45 @@ pub fn read_image_exr_rgb32f(file_path: impl AsRef<Path>) -> Result<Rgbf32, IoEr
         .map_err(exr_io_error)?;
     let meta = chunks.meta_data().clone();
     let header = &meta.headers[layer];
+    let size = ImageSize {
+        width: header.layer_size.width(),
+        height: header.layer_size.height(),
+    };
+    let samples = Cell::new(try_alloc_zeroed::<f32>(size.checked_len(3)?)?);
+    let rgb = read()
+        .no_deep_data()
+        .largest_resolution_level()
+        .rgb_channels(
+            |_, _| samples.take(),
+            |samples, position, (r, g, b)| {
+                let offset = (position.y() * size.width + position.x()) * 3;
+                samples[offset..offset + 3].copy_from_slice(&[r, g, b]);
+            },
+        );
     let mut pixels = rgb.create_channels_reader(header).map_err(exr_io_error)?;
+
+    // Each chunk repeats its layer and position, and a corrupt file can contradict the offset
+    // table. There are as many chunks as blocks, so without a repeat every block is written.
+    let mut seen = HashSet::new();
     for chunk in chunks {
         let chunk = chunk.map_err(exr_io_error)?;
-        // Each chunk repeats its layer and level, and a corrupt file can contradict the offset
-        // table. Positions from another layer would fall outside `image`.
-        let wrong_level = matches!(
-            &chunk.compressed_block,
-            CompressedBlock::Tile(tile) if !tile.coordinates.is_largest_resolution_level()
-        );
-        if chunk.layer_index != layer || wrong_level {
-            return Err(invalid_data("chunk does not match the offset table"));
+        if chunk.layer_index != layer {
+            return Err(invalid_data("chunk belongs to another layer"));
+        }
+        let tile = header
+            .get_block_data_indices(&chunk.compressed_block)
+            .map_err(exr_io_error)?;
+        if !tile.is_largest_resolution_level() || !seen.insert(tile.tile_index) {
+            return Err(invalid_data(
+                "chunk has a wrong level or a repeated position",
+            ));
         }
         let block =
             UncompressedBlock::decompress_chunk(chunk, &meta, true).map_err(exr_io_error)?;
         pixels.read_block(header, block).map_err(exr_io_error)?;
     }
 
-    pixels.into_channels().pixels.map(Rgbf32)
+    Ok(Rgbf32(Image::new(size, pixels.into_channels().pixels)?))
 }
 
 /// Rejects layers whose tile size or channel count makes one block larger than
@@ -270,6 +281,26 @@ mod tests {
         file[first_chunk] = 1;
         file[first_chunk + 4] = 3;
         assert_invalid_data(read_bytes(&file));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_repeated_block_positions() -> Result<(), Box<dyn std::error::Error>> {
+        let tiled = Encoding {
+            blocks: Blocks::Tiles(Vec2(2, 2)),
+            ..Encoding::UNCOMPRESSED
+        };
+        // Both files end with their last block. A row is y, byte count and 2 RGB f32 pixels.
+        // A tile is x, y, two levels, byte count and 4 pixels.
+        for (encoding, last_block, y) in [(Encoding::UNCOMPRESSED, 8 + 24, 0), (tiled, 20 + 48, 4)]
+        {
+            let mut file = encode_layers(&[(2, 4)], encoding)?;
+            assert!(read_bytes(&file)?.as_slice().iter().all(|&v| v != 0.0));
+            let y = file.len() - last_block + y;
+            assert_ne!(file[y], 0);
+            file[y] = 0;
+            assert_invalid_data(read_bytes(&file));
+        }
         Ok(())
     }
 }
