@@ -477,7 +477,7 @@ pub fn suppress_direct_standalone(
 /// For an `arc_length` of 9 the response is the smallest ring-to-center
 /// difference along the best arc, divided by 255; for other lengths it is the
 /// sum of absolute ring-to-center differences, divided by 255. Only length 9
-/// has a full SIMD path; other lengths use SIMD to skip flat blocks.
+/// has a full SIMD path; lengths from 4 use SIMD to skip flat blocks.
 ///
 /// Images at least 800 pixels wide do not return every corner where the SIMD
 /// path runs: a corner must have a larger response than its left and right
@@ -904,6 +904,7 @@ unsafe fn fast_block_neon_16(
         }
         if n != 9 {
             let candidates = movemask_neon(any_pass);
+            // SAFETY: the caller passes `out_ptr` to 16 writable `u16`.
             let scores = &mut *out_ptr.cast::<[u16; 16]>();
             return score_candidates(
                 src_slice,
@@ -948,6 +949,7 @@ unsafe fn fast_block_neon_16(
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn movemask_neon(lanes: std::arch::aarch64::uint8x16_t) -> u16 {
+    // SAFETY: NEON is baseline on aarch64, and `BIT_WEIGHTS` holds 16 bytes.
     unsafe {
         use std::arch::aarch64::*;
         let masked = vandq_u8(lanes, vld1q_u8(BIT_WEIGHTS.as_ptr()));
@@ -1163,6 +1165,7 @@ unsafe fn fast_block_avx2_16(
         return 0;
     }
     if n != 9 {
+        // SAFETY: the caller passes `out_ptr` to 16 writable `u16`.
         let scores = &mut *out_ptr.cast::<[u16; 16]>();
         return score_candidates(
             src_slice,
