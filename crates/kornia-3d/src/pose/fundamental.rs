@@ -383,6 +383,10 @@ pub(super) fn apply_reflector_col(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
 /// at most 2 vector iters + a 1-3 element scalar tail. Horizontal reduce
 /// uses the standard `extractf128 + addhi` chain (AVX2 has no
 /// `vaddvq_f64`-equivalent reduction primitive).
+///
+/// # Safety
+///
+/// The CPU supports AVX2 and FMA, and `k <= 9`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn apply_reflector_col_avx2(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
@@ -392,8 +396,9 @@ unsafe fn apply_reflector_col_avx2(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
     let mut i = k;
     let mut acc = _mm256_setzero_pd();
     while i + 4 <= 9 {
-        let uv = _mm256_loadu_pd(u_ptr.add(i));
-        let cv = _mm256_loadu_pd(c_ptr.add(i));
+        // SAFETY: loop guard guarantees `i + 4 <= 9` for both 9-element
+        // arrays; unaligned loads need no alignment.
+        let (uv, cv) = unsafe { (_mm256_loadu_pd(u_ptr.add(i)), _mm256_loadu_pd(c_ptr.add(i))) };
         acc = _mm256_fmadd_pd(uv, cv, acc);
         i += 4;
     }
@@ -410,10 +415,14 @@ unsafe fn apply_reflector_col_avx2(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
     let tdv = _mm256_set1_pd(two_dot);
     let mut i = k;
     while i + 4 <= 9 {
-        let uv = _mm256_loadu_pd(u_ptr.add(i));
-        let cv = _mm256_loadu_pd(c_ptr.add(i));
-        let new = _mm256_fnmadd_pd(tdv, uv, cv);
-        _mm256_storeu_pd(c_ptr.add(i), new);
+        // SAFETY: loop guard guarantees `i + 4 <= 9` for both 9-element
+        // arrays; unaligned loads and stores need no alignment.
+        unsafe {
+            let uv = _mm256_loadu_pd(u_ptr.add(i));
+            let cv = _mm256_loadu_pd(c_ptr.add(i));
+            let new = _mm256_fnmadd_pd(tdv, uv, cv);
+            _mm256_storeu_pd(c_ptr.add(i), new);
+        }
         i += 4;
     }
     while i < 9 {

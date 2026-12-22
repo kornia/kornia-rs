@@ -163,6 +163,9 @@ fn row20_fma_sub(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) {
     }
 }
 
+/// # Safety
+///
+/// The CPU supports AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn row20_scale_avx2(out: &mut [f64; 20], src: &[f64; 20], s: f64) {
@@ -172,12 +175,20 @@ unsafe fn row20_scale_avx2(out: &mut [f64; 20], src: &[f64; 20], s: f64) {
     let ss = _mm256_set1_pd(s);
     let mut k = 0usize;
     while k < 20 {
-        let a = _mm256_loadu_pd(sp.add(k));
-        _mm256_storeu_pd(op.add(k), _mm256_mul_pd(a, ss));
+        // SAFETY: `k` steps by 4 over 20 elements, so `k..k + 4` is in bounds
+        // for both `src` and `out`; unaligned loads and stores need no
+        // alignment.
+        unsafe {
+            let a = _mm256_loadu_pd(sp.add(k));
+            _mm256_storeu_pd(op.add(k), _mm256_mul_pd(a, ss));
+        }
         k += 4;
     }
 }
 
+/// # Safety
+///
+/// The CPU supports AVX2 and FMA.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn row20_fma_sub_avx2(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) {
@@ -187,10 +198,15 @@ unsafe fn row20_fma_sub_avx2(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) 
     let fv = _mm256_set1_pd(factor);
     let mut k = 0usize;
     while k < 20 {
-        let d = _mm256_loadu_pd(dp.add(k));
-        let s = _mm256_loadu_pd(sp.add(k));
-        // d - factor * s == fnmadd(factor, s, d)
-        _mm256_storeu_pd(dp.add(k), _mm256_fnmadd_pd(fv, s, d));
+        // SAFETY: `k` steps by 4 over 20 elements, so `k..k + 4` is in bounds
+        // for both `dst` and `src`; unaligned loads and stores need no
+        // alignment.
+        unsafe {
+            let d = _mm256_loadu_pd(dp.add(k));
+            let s = _mm256_loadu_pd(sp.add(k));
+            // d - factor * s == fnmadd(factor, s, d)
+            _mm256_storeu_pd(dp.add(k), _mm256_fnmadd_pd(fv, s, d));
+        }
         k += 4;
     }
 }
