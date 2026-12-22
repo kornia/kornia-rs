@@ -231,8 +231,8 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 /// * `translation` - Initial world-to-camera translation.
 /// * `params` - LM refinement parameters; see [`refine_pose_lm_analytic_supports`].
 /// * `monotone` - When the cost change falls below `cost_tolerance`, adopt the
-///   last step only if it does not raise the cost. `false` is the generic
-///   solver's rule, which adopts it either way.
+///   last step only if it does not raise the cost, as
+///   [`super::refine_pose_lm`] does. `false` adopts it either way.
 ///
 /// # Returns
 ///
@@ -378,9 +378,8 @@ pub fn refine_pose_lm_analytic(
             (cost - new_cost).abs()
         };
         if relative_change < params.cost_tolerance as f64 {
-            // The generic solver keeps this last step even uphill; `monotone`
-            // keeps it only downhill, so a converged pose never costs more
-            // than its start.
+            // `monotone` keeps this last step only downhill, as the generic
+            // solver does, so a converged pose never costs more than its start.
             if new_cost.is_finite() && (!monotone || new_cost <= cost) {
                 pose = candidate;
             }

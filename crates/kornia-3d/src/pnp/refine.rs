@@ -228,7 +228,10 @@ impl ReprojectionFactor {
 
     /// Compute numerical Jacobian using central differences.
     fn numerical_jacobian(&self, pose_params: &[f32]) -> FactorResult<Vec<f32>> {
-        const EPS: f32 = 1e-6;
+        // The solver compares the decrease this Jacobian predicts with
+        // `cost_tolerance`, so its rounding error must stay small. A step of 1e-6
+        // moves a pixel by about 1e-3 px, and an `f32` pixel is only good to 3e-5.
+        const EPS: f32 = 1e-3;
         const DOF: usize = 6;
 
         let mut jacobian = vec![0.0f32; 2 * DOF]; // 2 residuals x 6 DOF
@@ -727,6 +730,68 @@ mod tests {
         assert!(jacobian.iter().all(|x| x.is_finite()));
         let jacobian_norm: f32 = jacobian.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!(jacobian_norm > 1e-6);
+    }
+
+    /// At the identity pose the Jacobian is `J_proj [I | -[p]×]`.
+    #[test]
+    fn numerical_jacobian_matches_the_closed_form() {
+        let k = k_default();
+        let (fx, fy) = (k.x_axis().x, k.y_axis().y);
+        let (x, y, z) = (0.31f32, -0.22f32, 1.3f32);
+        let factor =
+            ReprojectionFactor::new(Vec3AF32::new(x, y, z), Vec2F32::new(700.0, 400.0), &k, None);
+        let identity = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let jacobian = factor.numerical_jacobian(&identity).unwrap();
+        let (a, b) = (x / z, y / z);
+        let expected = [
+            [1.0 / z, 0.0, -a / z, -a * b, 1.0 + a * a, -b].map(|v| fx * v),
+            [0.0, 1.0 / z, -b / z, -1.0 - b * b, a * b, a].map(|v| fy * v),
+        ]
+        .concat();
+        for (i, (got, want)) in jacobian.iter().zip(&expected).enumerate() {
+            assert!((got - want).abs() < 1e-3 * fx, "{i}: {got} vs {want}");
+        }
+    }
+
+    /// Many noisy points: a solved pose must report convergence, not run out of
+    /// damping.
+    #[test]
+    fn many_noisy_points_converge() -> Result<(), PnPError> {
+        for (n, sigma) in [(500, 3.0), (1000, 1.0), (1000, 3.0)] {
+            let mut unconverged = Vec::new();
+            for seed in 0..50 {
+                let scene = crate::ba::tests::noisy_pose_scene(n, sigma, seed);
+                let world: Vec<_> = scene.points.iter().map(|p| p.as_vec3af32()).collect();
+                let image: Vec<_> = scene
+                    .pixels
+                    .iter()
+                    .map(|p| Vec2F32::new(p[0], p[1]))
+                    .collect();
+                let cam = &scene.camera;
+                let k = Mat3AF32::from_cols(
+                    Vec3AF32::new(cam.fx as f32, 0.0, 0.0),
+                    Vec3AF32::new(0.0, cam.fy as f32, 0.0),
+                    Vec3AF32::new(cam.cx as f32, cam.cy as f32, 1.0),
+                );
+                let result = refine_pose_lm(
+                    &world,
+                    &image,
+                    &k,
+                    &scene.start.rotation.as_mat3af32(),
+                    &scene.start.translation.as_vec3af32(),
+                    None,
+                    &LMRefineParams::default(),
+                )?;
+                if result.converged != Some(true) {
+                    unconverged.push(seed);
+                }
+            }
+            assert!(
+                unconverged.is_empty(),
+                "{n} points, {sigma} px: seeds {unconverged:?} did not converge"
+            );
+        }
+        Ok(())
     }
 
     #[test]

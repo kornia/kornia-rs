@@ -1078,7 +1078,7 @@ pub fn bundle_adjust(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kornia_algebra::{Mat3F64, Vec3F64};
 
@@ -1396,65 +1396,91 @@ mod tests {
         );
     }
 
-    /// Pose-only BA from a start near the solution, 1 px noise, default
-    /// parameters: the cost noise at the optimum must not be mistaken for
-    /// uphill steps, which would run every solve to `max_iterations`.
-    #[test]
-    fn test_pose_only_bundle_adjust_converges_on_noisy_observations() {
-        // SplitMix64 uniform in [0, 1).
-        fn uniform(state: &mut u64) -> f64 {
-            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = *state;
+    /// One camera, `n` points in front of it seen with Gaussian pixel noise, and
+    /// a start pose near the solution.
+    pub(crate) struct NoisyPoseScene {
+        pub(crate) camera: PinholeCamera,
+        pub(crate) points: Vec<Vec3F64>,
+        pub(crate) pixels: Vec<[f32; 2]>,
+        pub(crate) start: Pose3d,
+    }
+
+    pub(crate) fn noisy_pose_scene(n: usize, sigma: f64, seed: u64) -> NoisyPoseScene {
+        // SplitMix64, so the scenes do not depend on the `rand` release.
+        let mut state = seed * 7919 + n as u64;
+        let mut uniform = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
-        }
-        fn gaussian(state: &mut u64) -> f64 {
-            (-2.0 * (1.0 - uniform(state)).ln()).sqrt()
-                * (std::f64::consts::TAU * uniform(state)).cos()
-        }
+        };
+        let gaussian = |uniform: &mut dyn FnMut() -> f64| {
+            (-2.0 * (1.0 - uniform()).ln()).sqrt() * (std::f64::consts::TAU * uniform()).cos()
+        };
 
-        const SEEDS: u64 = 50;
-        let cam = test_camera();
+        let camera = test_camera();
+        let mut points = Vec::with_capacity(n);
+        let mut pixels = Vec::with_capacity(n);
+        for _ in 0..n {
+            let z = 3.0 + 7.0 * uniform();
+            let x = (uniform() - 0.5) * 0.8 * z;
+            let y = (uniform() - 0.5) * 0.6 * z;
+            points.push(Vec3F64::new(x, y, z));
+            pixels.push([
+                (camera.fx * x / z + camera.cx + sigma * gaussian(&mut uniform)) as f32,
+                (camera.fy * y / z + camera.cy + sigma * gaussian(&mut uniform)) as f32,
+            ]);
+        }
+        let (s, c) = (0.02 * gaussian(&mut uniform)).sin_cos();
+        let start = Pose3d::new(
+            Mat3F64::from_cols(
+                Vec3F64::new(c, s, 0.0),
+                Vec3F64::new(-s, c, 0.0),
+                Vec3F64::new(0.0, 0.0, 1.0),
+            ),
+            Vec3F64::new(
+                0.05 * gaussian(&mut uniform),
+                0.05 * gaussian(&mut uniform),
+                0.05 * gaussian(&mut uniform),
+            ),
+        );
+        NoisyPoseScene {
+            camera,
+            points,
+            pixels,
+            start,
+        }
+    }
+
+    /// Pose-only BA with 1 px noise and default parameters: rounding of the cost
+    /// at the optimum must not be mistaken for uphill steps, which would run the
+    /// solve to `max_iterations`.
+    #[test]
+    fn test_pose_only_bundle_adjust_converges_on_noisy_observations() {
         for n in [50usize, 1000, 5000] {
             let mut unconverged = Vec::new();
-            for seed in 0..SEEDS {
-                let mut rng = seed * 7919 + n as u64;
-                let mut points = Vec::with_capacity(n);
-                let mut observations = Vec::with_capacity(n);
-                for point_idx in 0..n {
-                    let z = 3.0 + 7.0 * uniform(&mut rng);
-                    let x = (uniform(&mut rng) - 0.5) * 0.8 * z;
-                    let y = (uniform(&mut rng) - 0.5) * 0.6 * z;
-                    points.push(Vec3F64::new(x, y, z));
-                    observations.push(BaObservation {
-                        pose_idx: 0,
+            for seed in 0..50 {
+                let scene = noisy_pose_scene(n, 1.0, seed);
+                let observations: Vec<_> = scene
+                    .pixels
+                    .iter()
+                    .enumerate()
+                    .map(|(point_idx, &pixel)| BaObservation {
                         point_idx,
-                        pixel: [
-                            (cam.fx * x / z + cam.cx + gaussian(&mut rng)) as f32,
-                            (cam.fy * y / z + cam.cy + gaussian(&mut rng)) as f32,
-                        ],
-                        fixed_pose: false,
+                        pixel,
                         fixed_point: true,
                         ..BaObservation::default()
-                    });
-                }
-                let (s, c) = (0.02 * gaussian(&mut rng)).sin_cos();
-                let init = Pose3d::new(
-                    Mat3F64::from_cols(
-                        Vec3F64::new(c, s, 0.0),
-                        Vec3F64::new(-s, c, 0.0),
-                        Vec3F64::new(0.0, 0.0, 1.0),
-                    ),
-                    Vec3F64::new(
-                        0.05 * gaussian(&mut rng),
-                        0.05 * gaussian(&mut rng),
-                        0.05 * gaussian(&mut rng),
-                    ),
-                );
-                let result =
-                    bundle_adjust(&[init], &points, &observations, &cam, &BaParams::default())
-                        .unwrap();
+                    })
+                    .collect();
+                let result = bundle_adjust(
+                    &[scene.start],
+                    &scene.points,
+                    &observations,
+                    &scene.camera,
+                    &BaParams::default(),
+                )
+                .unwrap();
                 if !result.converged {
                     unconverged.push(seed);
                 }

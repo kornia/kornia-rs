@@ -180,7 +180,7 @@ fn test_cost_converge_never_fires_on_uphill_step() {
 
     assert!(jtr.norm() >= optimizer.gradient_tolerance);
     assert!(delta.norm() >= LevenbergMarquardt::STEP_SIZE_TOLERANCE);
-    assert!(relative_increase > LevenbergMarquardt::COST_INCREASE_NOISE_TOLERANCE);
+    assert!(relative_increase > LevenbergMarquardt::COST_ROUNDING);
     assert!(relative_increase < optimizer.cost_tolerance);
 
     let mut first_step = None;
@@ -267,7 +267,7 @@ fn test_cost_converges_on_positive_cost_noise() {
     let optimizer = LevenbergMarquardt::default();
 
     let (trial_cost, jtr, delta) = probe_first_step(&optimizer, &mut problem);
-    let noise_limit = LevenbergMarquardt::COST_NOISE_TOLERANCE * initial_cost;
+    let noise_limit = LevenbergMarquardt::COST_ROUNDING * initial_cost;
     assert!(jtr.norm() >= optimizer.gradient_tolerance);
     assert!(delta.norm() >= LevenbergMarquardt::STEP_SIZE_TOLERANCE);
     assert!(trial_cost > initial_cost);
@@ -291,8 +291,8 @@ fn test_meaningful_predicted_reduction_prevents_stagnation() {
     let initial_cost = problem.compute_total_cost().unwrap();
 
     // For r(x) = x^2 - 1, F(y) == F(x) at y = sqrt(2 - x^2). Stepping 1 f32 ULP
-    // past y yields a small uphill increase inside COST_INCREASE_NOISE_TOLERANCE
-    // while keeping lambda < J^T J and predicted_reduction >> cost_tolerance.
+    // past y yields a small uphill increase inside COST_ROUNDING while keeping
+    // lambda < J^T J and predicted_reduction >> cost_tolerance.
     let x64 = f64::from(x_init);
     let y_trial = ((2.0 - x64 * x64).sqrt() as f32).next_up();
     let delta_target = f64::from(y_trial - x_init);
@@ -306,7 +306,7 @@ fn test_meaningful_predicted_reduction_prevents_stagnation() {
     };
 
     let (trial_cost, jtr, delta) = probe_first_step(&optimizer, &mut problem);
-    let noise_limit = LevenbergMarquardt::COST_NOISE_TOLERANCE * initial_cost;
+    let noise_limit = LevenbergMarquardt::COST_ROUNDING * initial_cost;
     let neg_grad_dot = -jtr.dot(&delta);
     let damping_term = lambda_init * delta.dot(&delta);
     assert!(jtr.norm() >= optimizer.gradient_tolerance);
@@ -398,13 +398,13 @@ fn test_large_initial_damping_does_not_report_convergence() {
     };
 
     let (trial_cost, jtr, delta) = probe_first_step(&optimizer, &mut problem);
-    let noise_limit = LevenbergMarquardt::COST_NOISE_TOLERANCE * initial_cost;
+    let reduction_limit = optimizer.cost_tolerance * initial_cost;
     let neg_grad_dot = -jtr.dot(&delta);
     let damping_term = optimizer.lambda_init * delta.dot(&delta);
     assert!(jtr.norm() >= optimizer.gradient_tolerance);
     assert!(delta.norm() >= LevenbergMarquardt::STEP_SIZE_TOLERANCE);
     assert_eq!(trial_cost, initial_cost);
-    assert!(neg_grad_dot + damping_term <= noise_limit);
+    assert!(neg_grad_dot + damping_term <= reduction_limit);
     assert!(2.0 * damping_term > neg_grad_dot);
 
     let result = optimizer.optimize(&mut problem).unwrap();
@@ -433,17 +433,43 @@ fn test_stagnation_rejects_meaningful_actual_increase_under_loose_tolerance() {
     let delta = DVecF32::from_vec(vec![1e-4]);
     let lambda = 1e-3;
 
-    let noise_limit = LevenbergMarquardt::COST_NOISE_TOLERANCE * current_cost;
+    let reduction_limit = optimizer.cost_tolerance * current_cost;
     let neg_grad_dot = -jtr.dot(&delta);
     let damping_term = lambda * delta.dot(&delta);
     assert!(2.0 * damping_term <= neg_grad_dot);
-    assert!(neg_grad_dot + damping_term <= noise_limit);
+    assert!(neg_grad_dot + damping_term <= reduction_limit);
     assert!(new_cost - current_cost < optimizer.cost_tolerance * current_cost);
-    assert!(
-        new_cost - current_cost > LevenbergMarquardt::COST_INCREASE_NOISE_TOLERANCE * current_cost
-    );
+    assert!(new_cost - current_cost > LevenbergMarquardt::COST_ROUNDING * current_cost);
 
-    assert!(!optimizer.is_numerical_stagnation(current_cost, new_cost, &jtr, &delta, lambda));
+    assert!(!optimizer.rejection_is_rounding(current_cost, new_cost, &jtr, &delta, lambda));
     // Positive control: identical model terms with zero cost increase qualify as stagnation.
-    assert!(optimizer.is_numerical_stagnation(current_cost, current_cost, &jtr, &delta, lambda));
+    assert!(optimizer.rejection_is_rounding(current_cost, current_cost, &jtr, &delta, lambda));
+}
+
+#[test]
+fn test_cost_tolerance_that_is_not_positive_disables_cost_convergence() {
+    // Already solved: a step changes the cost by rounding at most.
+    for cost_tolerance in [0.0, -1.0, f32::NAN] {
+        let optimizer = LevenbergMarquardt {
+            cost_tolerance,
+            max_iterations: 2,
+            ..LevenbergMarquardt::default()
+        };
+        let mut problem = opposing_priors_problem(1.0 / 32_768.0);
+        let result = optimizer.optimize(&mut problem).unwrap();
+        assert_eq!(result.termination_reason, TerminationReason::MaxIterations);
+    }
+}
+
+#[test]
+fn test_cost_converges_below_f32_resolution() {
+    // A tolerance no `f32` cost change can meet still ends a solved problem.
+    let optimizer = LevenbergMarquardt {
+        cost_tolerance: 1e-8,
+        ..LevenbergMarquardt::default()
+    };
+    let mut problem = opposing_priors_problem(1.0 / 32_768.0);
+    let result = optimizer.optimize(&mut problem).unwrap();
+    assert_eq!(result.termination_reason, TerminationReason::CostConverged);
+    assert_eq!(result.iterations, 1);
 }
