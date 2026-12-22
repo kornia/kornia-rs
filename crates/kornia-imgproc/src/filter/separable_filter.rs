@@ -211,11 +211,9 @@ pub(crate) fn fast_horizontal_filter<const C: usize>(
     let mut leftmost_pixel = [0.0; C];
     let mut rightmost_pixel = [0.0; C];
 
-    let last_col = src.cols() - 1;
-    let pixels_between_first_last_cols = last_col * C;
-    let last_window_col = half_kernel_x_size.min(last_col);
-    let right_pad = half_kernel_x_size - last_window_col;
-    let kernel_pixel_offsets: Vec<usize> = (1..=last_window_col).map(|col| col * C).collect();
+    let pixels_between_first_last_cols = (src.cols() - 1) * C;
+    let kernel_pix_offset_diffs: Vec<usize> =
+        (0..half_kernel_x_size).map(|p| (p + 1) * C).collect();
     for (pix_offset, source_pixel) in src_data.iter().enumerate() {
         let ch = pix_offset % C;
         let rc = pix_offset / C;
@@ -234,14 +232,11 @@ pub(crate) fn fast_horizontal_filter<const C: usize>(
 
         if c == 0 {
             row_acc[ch] = *source_pixel * (half_kernel_x_size + 1) as f32;
-            for offset in &kernel_pixel_offsets {
-                row_acc[ch] += src_data[pix_offset + offset];
+            for pix_diff in &kernel_pix_offset_diffs {
+                row_acc[ch] += src_data[pix_offset + pix_diff]
             }
             leftmost_pixel[ch] = *source_pixel;
             rightmost_pixel[ch] = src_data[pix_offset + pixels_between_first_last_cols];
-            if right_pad > 0 {
-                row_acc[ch] += rightmost_pixel[ch] * right_pad as f32;
-            }
         } else {
             row_acc[ch] -= match c.checked_sub(half_kernel_x_size + 1) {
                 Some(_) => {

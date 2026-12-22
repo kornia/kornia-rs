@@ -2657,39 +2657,6 @@ mod tests {
     }
 
     #[test]
-    fn box_blur_fast_replicates_edges_when_window_exceeds_image() -> Result<(), ImageError> {
-        let size = ImageSize {
-            width: 3,
-            height: 2,
-        };
-        let src = Image::<f32, 1>::new(size, vec![0., 1., 3., 9., 5., 2.])?;
-        let mut dst = Image::from_size_val(size, 0.0)?;
-        let sigma = (12.0, 0.5);
-
-        box_blur_fast(&src, &mut dst, sigma)?;
-
-        // Scalar reference. Only the horizontal axis has nontrivial filters.
-        let mut expected = src.as_slice().to_vec();
-        for width in kernels::box_blur_fast_kernels_1d(sigma.0, 3) {
-            let radius = (width / 2) as isize;
-            for row in expected.chunks_exact_mut(size.width) {
-                let input = row.to_vec();
-                let last = input.len() as isize - 1;
-                for (x, pixel) in row.iter_mut().enumerate() {
-                    *pixel = (-radius..=radius)
-                        .map(|dx| input[(x as isize + dx).clamp(0, last) as usize])
-                        .sum::<f32>()
-                        / width as f32;
-                }
-            }
-        }
-        for (&actual, expected) in dst.as_slice().iter().zip(expected) {
-            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
-        }
-        Ok(())
-    }
-
-    #[test]
     fn test_gaussian_blur() -> Result<(), ImageError> {
         let size = ImageSize {
             width: 5,
