@@ -62,8 +62,8 @@ use std::{
 };
 
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DeviceRepr,
-    LaunchArgs, LaunchConfig, PushKernelArg, ValidAsZeroBits,
+    result, CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DeviceRepr,
+    DriverError, LaunchArgs, LaunchConfig, PushKernelArg, ValidAsZeroBits,
 };
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
 
@@ -551,7 +551,7 @@ impl TensorAllocator for CudaUnifiedAllocator {
     }
 }
 
-/// `cuMemAllocManaged` + a `CudaSlice<T>` view over the result.
+/// Zeroed `cuMemAllocManaged` memory + a `CudaSlice<T>` view over the result.
 ///
 /// The single allocation path shared by [`CudaUnifiedAllocator`] and
 /// [`zeros_cuda_unified`]; they differ only in the element type they ask for.
@@ -565,18 +565,31 @@ fn alloc_managed<T>(
     numel: usize,
     stream: &Arc<CudaStream>,
 ) -> Result<(NonNull<u8>, CudaSlice<T>), CudaError> {
+    let driver_err = |e: DriverError| CudaError::Driver(e.to_string());
+    stream.context().bind_to_thread().map_err(driver_err)?;
     // CU_MEM_ATTACH_GLOBAL: allocation is accessible from any stream/GPU.
     let cu_ptr = unsafe {
-        cudarc::driver::result::malloc_managed(
+        result::malloc_managed(
             n_bytes,
             cudarc::driver::sys::CUmemAttach_flags::CU_MEM_ATTACH_GLOBAL,
         )
     }
-    .map_err(|e| CudaError::Driver(e.to_string()))?;
-    // Zero-initialise on the host side — unified memory is host-accessible immediately.
-    unsafe { std::ptr::write_bytes(cu_ptr as *mut u8, 0, n_bytes) };
+    .map_err(driver_err)?;
     let ptr = NonNull::new(cu_ptr as *mut u8)
         .ok_or_else(|| CudaError::Driver("null unified alloc".into()))?;
+    // Zero on the device: without concurrent managed access a CPU write, even to
+    // a new allocation, can fault while any stream of the device is busy, so
+    // waiting for `stream` would not make one safe. The wait below lets the
+    // caller use the zeros from the CPU or from any stream.
+    // SAFETY: `cu_ptr` is a live allocation of `n_bytes` bytes that nothing
+    // else uses yet, and `stream` is valid.
+    unsafe { result::memset_d8_async(cu_ptr, 0, n_bytes, stream.cu_stream()) }
+        .and_then(|()| stream.synchronize())
+        .map_err(|e| {
+            // SAFETY: allocated above, and no slice or resource owns it yet.
+            let _ = unsafe { result::memory_free(cu_ptr) };
+            driver_err(e)
+        })?;
     // SAFETY: `cu_ptr` is a live managed allocation of `n_bytes` bytes, which is
     // `numel` elements of `T`; managed memory is device-addressable, so it is a
     // valid device pointer to upgrade. The caller guarantees the slice is stored
@@ -613,6 +626,9 @@ pub fn unified_alloc(stream: &Arc<CudaStream>) -> AllocHandle {
 /// `CudaResource<u8>`), so
 /// `as_cudaslice::<T>()` works and the tensor can be handed to a CUDA kernel
 /// through the ordinary public API.
+///
+/// The memory is zeroed on `stream`, and the call waits for that, so also for
+/// all work queued on `stream` before it. It is safe while the device is busy.
 ///
 /// # Host access is not free-form
 ///
@@ -1324,10 +1340,10 @@ where
     }
 
     /// Copy this host tensor into a new **unified-memory** tensor (H2D memcpy
-    /// into a `cudaMallocManaged` buffer). The unified buffer is immediately
-    /// accessible from both the CPU and the GPU kernel launched on `stream`
-    /// without a second explicit copy — useful for Jetson and fine-grained UVM
-    /// workflows.
+    /// into a `cudaMallocManaged` buffer). The call waits for the copy, so the
+    /// buffer is ready for the CPU and for kernels on any stream without a
+    /// second explicit copy — useful for Jetson and fine-grained UVM workflows.
+    /// See [`zeros_cuda_unified`] for when the CPU may access it.
     ///
     /// # Errors
     ///
@@ -1343,6 +1359,7 @@ where
         })?;
         stream
             .memcpy_htod(src, dst_slice)
+            .and_then(|()| stream.synchronize())
             .map_err(|e| CudaError::Driver(e.to_string()))?;
         Ok(dst)
     }
@@ -1933,7 +1950,7 @@ mod tests {
             "unified allocator must produce a Backing::Managed CudaResource"
         );
 
-        // The allocator zeroes on the host side, so the buffer is readable
+        // The allocator waits for its zeroing, so the buffer is readable
         // immediately with no H2D copy — but only assert that by touching the
         // pages where the device allows the CPU to do so while kernels run.
         // Elsewhere this would race the rest of the suite (see
@@ -2097,6 +2114,42 @@ mod tests {
         // A final allocation must still succeed — a driver pushed into an error
         // state by leaked handles would fail here.
         zeros_cuda_unified::<f32, 1>([1024], &stream)?;
+        Ok(())
+    }
+
+    /// Allocating unified memory while a kernel runs on another stream must not
+    /// touch it from the CPU: without concurrent managed access that kills the
+    /// process.
+    #[test]
+    fn unified_alloc_while_device_is_busy() -> Result<(), Box<dyn std::error::Error>> {
+        const SPIN_SRC: &str = r#"
+            extern "C" __global__ void spin(int* out, int n) {
+                int v = threadIdx.x;
+                for (int i = 0; i < n; i++) v = v * 1664525 + 1013904223;
+                out[threadIdx.x] = v;
+            }
+        "#;
+        let _exclusive = managed_guard();
+        let ctx = CudaContext::new(0)?;
+        let stream = ctx.new_stream()?;
+        let busy = ctx.new_stream()?;
+        let kernel = CudaKernel::compile(&ctx, SPIN_SRC, "spin")?;
+        let mut out = busy.alloc_zeros::<i32>(256)?;
+        // A CPU write faults only if the process had managed memory before the
+        // kernel started.
+        let _live = zeros_cuda_unified::<u8, 1>([4096], &stream)?;
+        kernel
+            .launch_builder(&busy)
+            .arg(&mut out)
+            .arg(&200_000_000i32)
+            .launch_1d(256)?;
+        let done = busy.record_event(None)?;
+
+        let t = zeros_cuda_unified::<u8, 1>([4096], &stream)?;
+        let still_busy = !done.is_complete();
+        assert_eq!(t.to_host(&stream)?.as_slice(), &[0; 4096]);
+        busy.synchronize()?;
+        assert!(still_busy, "the kernel ended before the allocation");
         Ok(())
     }
 
