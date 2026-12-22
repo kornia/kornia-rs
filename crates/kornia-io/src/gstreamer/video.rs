@@ -13,7 +13,16 @@ pub use gstreamer::SeekFlags;
 
 /// The codec to use for the video writer.
 pub enum VideoCodec {
-    /// H.264 codec.
+    /// H.264 codec, encoded at runtime by GStreamer's
+    /// [`x264enc`](https://gstreamer.freedesktop.org/documentation/x264/index.html)
+    /// element from `gst-plugins-ugly` (the GStreamer Ugly Plug-ins package).
+    ///
+    /// `kornia-io` neither bundles nor links `x264`, so `x264enc` must be installed
+    /// where the writer runs. `x264` is GPL-2.0-or-later (a commercial license is
+    /// also available from upstream), so packagers bundling `x264enc`/`x264` should
+    /// check their own licensing against the
+    /// [x264 licensing terms](https://www.videolan.org/developers/x264.html).
+    /// See [`VideoWriter::new`] for details.
     H264,
 }
 
@@ -52,6 +61,20 @@ pub struct VideoWriter {
 
 impl VideoWriter {
     /// Create a new VideoWriter.
+    ///
+    /// # Runtime encoder dependency
+    ///
+    /// With [`VideoCodec::H264`] the pipeline uses GStreamer's
+    /// [`x264enc`](https://gstreamer.freedesktop.org/documentation/x264/index.html)
+    /// element from `gst-plugins-ugly`, which must be installed at runtime; if it is
+    /// missing, building the pipeline fails (see Errors below). `kornia-io` does not
+    /// bundle or link `x264`. Because `x264` is GPL-2.0-or-later (a commercial
+    /// license is also available from upstream), anyone shipping an application or
+    /// appliance that bundles `x264enc` should verify their distribution's licensing
+    /// obligations against the
+    /// [x264 licensing terms](https://www.videolan.org/developers/x264.html).
+    /// H.264 patent licensing, where it applies, is separate from the `x264`
+    /// software license.
     ///
     /// # Arguments
     ///
@@ -426,12 +449,59 @@ impl Drop for VideoWriter {
     }
 }
 
+/// Keeps `decodebin` from picking decoders whose output `videoconvert` cannot read.
+fn skip_device_memory_decoders(decodebin: &gstreamer::Element) {
+    use gstreamer::glib::{subclass::SignalId, EnumClass, Type};
+
+    // GstAutoplugSelectResult is not part of the bindings, so look its values up by name.
+    let Some(signal) = SignalId::lookup("autoplug-select", decodebin.type_()) else {
+        return;
+    };
+    let result_type: Type = signal.query().return_type().into();
+    decodebin.connect("autoplug-select", false, move |args| {
+        let usable = args
+            .get(3)
+            .and_then(|arg| arg.get::<gstreamer::ElementFactory>().ok())
+            .is_none_or(|factory| {
+                let templates = factory.static_pad_templates();
+                let mut outputs = templates
+                    .iter()
+                    .filter(|template| template.direction() == gstreamer::PadDirection::Src)
+                    .peekable();
+                outputs.peek().is_none() || outputs.any(|t| is_convertible(&t.caps()))
+            });
+        EnumClass::with_type(result_type)?.to_value_by_nick(if usable { "try" } else { "skip" })
+    });
+}
+
+/// Whether `videoconvert` can read what a decoder with these source caps outputs in `decodebin`.
+///
+/// `decodebin` links the decoder before `videoconvert`, so a decoder that offers both kinds of
+/// memory chooses without knowing what `videoconvert` needs. `nvjpegdec` then chooses NVMM, so
+/// NVMM is refused even next to system memory. Other mixed decoders are kept, but were not
+/// tested here.
+fn is_convertible(caps: &gstreamer::CapsRef) -> bool {
+    let mut system_memory = caps.is_any();
+    for (_, features) in caps.iter_with_features() {
+        if features.is_any() || features.contains(gstreamer::CAPS_FEATURE_MEMORY_SYSTEM_MEMORY) {
+            system_memory = true;
+        } else if features.contains("memory:NVMM") {
+            return false;
+        }
+    }
+    system_memory
+}
+
 /// File reader with bounded, lossless delivery. By default decoding proceeds
 /// as fast as the caller can consume frames. Configure pacing before starting.
 pub struct VideoReader(StreamCapture);
 
 impl VideoReader {
     /// Opens a file for decoding in the requested pixel format.
+    ///
+    /// Decoders that only output device memory, and all decoders with NVMM output on NVIDIA
+    /// Jetson (`nvv4l2decoder`, `nvjpegdec`), are not used, because their frames could not be
+    /// converted. The next decoder in rank, normally a software one, is used instead.
     ///
     /// # Arguments
     ///
@@ -451,12 +521,43 @@ impl VideoReader {
             ImageFormat::Rgb8 => "RGB",
         };
         let description = format!(
-            "filesrc name=filesrc ! decodebin ! videoconvert ! \
+            "filesrc name=filesrc ! decodebin name=decode ! videoconvert ! \
              video/x-raw,format={pixels} ! appsink name=sink drop=false sync=false"
         );
         let stream = StreamCapture::new(&description)?;
         set_location_property(&stream.pipeline, "filesrc", path.as_ref())?;
+        let decodebin = stream
+            .pipeline
+            .by_name("decode")
+            .ok_or(StreamCaptureError::GetElementByNameError)?;
+        skip_device_memory_decoders(&decodebin);
         Ok(Self(stream))
+    }
+
+    /// The error for a stream that ended before the sink received a video format.
+    fn empty_stream_error(&self) -> Option<gstreamer::glib::Error> {
+        // The sink keeps its caps across seeks and drops them on close.
+        let open = matches!(
+            self.get_state(),
+            StreamerState::Paused | StreamerState::Playing
+        );
+        (open && self.is_eos() && self.0.get_fps().is_none()).then(|| {
+            gstreamer::glib::Error::new(
+                gstreamer::StreamError::Decode,
+                "the file ended before any video was decoded",
+            )
+        })
+    }
+
+    /// Replaces [`Grab::Eos`] with [`Self::empty_stream_error`], if there is one.
+    fn reject_empty<const C: usize>(&self, grab: Grab<C>) -> Result<Grab<C>, VideoReaderError> {
+        match grab {
+            Grab::Eos => match self.empty_stream_error() {
+                Some(error) => Err(StreamCaptureError::StreamError(error).into()),
+                None => Ok(Grab::Eos),
+            },
+            grab => Ok(grab),
+        }
     }
 
     /// Configures clock pacing before starting or after closing the reader.
@@ -658,12 +759,13 @@ impl VideoReader {
     ///
     /// Returns [`VideoReaderError::StreamCaptureError`] wrapping
     /// [`StreamCaptureError::StreamError`] if the pipeline posted an error (e.g. the file cannot
-    /// be decoded), or any other error of [`StreamCapture::try_grab_rgb8`].
+    /// be decoded) or the file ended before any video format was known, or any other error of
+    /// [`StreamCapture::try_grab_rgb8`]. A file that declares a raw video format but holds no
+    /// frames ends with [`Grab::Eos`].
     #[inline]
     pub fn try_grab_rgb8(&mut self) -> Result<Grab<3>, VideoReaderError> {
-        self.0
-            .try_grab_rgb8()
-            .map_err(VideoReaderError::StreamCaptureError)
+        let grab = self.0.try_grab_rgb8()?;
+        self.reject_empty(grab)
     }
 
     /// Tries to grab the oldest decoded grayscale frame, distinguishing a frame from "no frame
@@ -685,12 +787,13 @@ impl VideoReader {
     ///
     /// Returns [`VideoReaderError::StreamCaptureError`] wrapping
     /// [`StreamCaptureError::StreamError`] if the pipeline posted an error (e.g. the file cannot
-    /// be decoded), or any other error of [`StreamCapture::try_grab_gray8`].
+    /// be decoded) or the file ended before any video format was known, or any other error of
+    /// [`StreamCapture::try_grab_gray8`]. A file that declares a raw video format but holds no
+    /// frames ends with [`Grab::Eos`].
     #[inline]
     pub fn try_grab_gray8(&mut self) -> Result<Grab<1>, VideoReaderError> {
-        self.0
-            .try_grab_gray8()
-            .map_err(VideoReaderError::StreamCaptureError)
+        let grab = self.0.try_grab_gray8()?;
+        self.reject_empty(grab)
     }
 
     /// Reports whether the pipeline posted end-of-stream.
@@ -706,7 +809,9 @@ impl VideoReader {
     /// Returns the first error the video pipeline reported, if any.
     ///
     /// A file that cannot be decoded (audio-only, truncated, missing decoder, not a media file)
-    /// sets this instead of leaving the caller with `None` frames forever.
+    /// sets this instead of leaving the caller with `None` frames forever. So does a file that
+    /// ended before any video format was known, until the reader is closed. A file that declares
+    /// a raw video format but holds no frames is not an error.
     ///
     /// # Arguments
     ///
@@ -717,7 +822,7 @@ impl VideoReader {
     /// The GStreamer error, or `None` if the pipeline has not failed.
     #[inline]
     pub fn stream_error(&self) -> Option<gstreamer::glib::Error> {
-        self.0.stream_error()
+        self.0.stream_error().or_else(|| self.empty_stream_error())
     }
 
     /// Gets the current state of the video pipeline
@@ -858,8 +963,8 @@ impl VideoReader {
 #[cfg(test)]
 mod tests {
     use super::{
-        Grab, ImageFormat, StreamCaptureError, VideoCodec, VideoReader, VideoReaderError,
-        VideoWriter,
+        is_convertible, set_location_property, Grab, ImageFormat, StreamCapture,
+        StreamCaptureError, VideoCodec, VideoReader, VideoReaderError, VideoWriter,
     };
     use gstreamer::prelude::*;
     use kornia_image::{Image, ImageSize};
@@ -1054,6 +1159,116 @@ mod tests {
         writer.start()?;
         write_and_close(writer, &[0, 40, 80, 120, 160])?;
         assert_eq!(frame_values(&file_path)?, [0, 40, 80, 120, 160]);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_caps_that_videoconvert_cannot_read() -> Result<(), Box<dyn std::error::Error>> {
+        gstreamer::init()?;
+        for (caps, expected) in [
+            ("ANY", true),
+            ("video/x-raw", true),
+            ("video/x-raw(ANY)", true),
+            ("video/x-raw(memory:CUDAMemory); video/x-raw", true),
+            ("video/x-raw(memory:CUDAMemory)", false),
+            ("video/x-raw(memory:NVMM)", false),
+            ("video/x-raw(memory:NVMM); video/x-raw", false),
+            ("video/x-raw; video/x-raw(memory:NVMM)", false),
+        ] {
+            let parsed: gstreamer::Caps = caps.parse()?;
+            assert_eq!(is_convertible(&parsed), expected, "{caps}");
+        }
+        Ok(())
+    }
+
+    /// Asks the `decodebin` of a new reader about each decoder, so it needs no Jetson.
+    #[test]
+    fn video_reader_skips_a_device_memory_decoder() -> Result<(), Box<dyn std::error::Error>> {
+        device_decoder::register()?;
+        let reader = VideoReader::new("unused", ImageFormat::Rgb8)?;
+        let decodebin = reader.0.pipeline.by_name("decode").ok_or("no decodebin")?;
+        for (name, expected) in [
+            ("korniatestdevicedecoder", "skip"),
+            ("videoconvert", "try"),
+            ("fakesink", "try"),
+        ] {
+            let factory = gstreamer::ElementFactory::find(name).ok_or("no factory")?;
+            let answer = decodebin
+                .emit_by_name_with_values(
+                    "autoplug-select",
+                    &[
+                        gstreamer::Pad::new(gstreamer::PadDirection::Src).to_value(),
+                        gstreamer::Caps::new_empty_simple("video/x-h264").to_value(),
+                        factory.to_value(),
+                    ],
+                )
+                .ok_or("no answer")?;
+            let (_, answer) =
+                gstreamer::glib::EnumValue::from_value(&answer).ok_or("not an enum")?;
+            assert_eq!(answer.nick(), expected, "{name}");
+        }
+        Ok(())
+    }
+
+    /// On Jetson, `nvv4l2decoder` and `nvjpegdec` rank first and output NVMM memory. The reader
+    /// used to end without a frame.
+    #[test]
+    fn video_reader_decodes_compressed_files() -> Result<(), Box<dyn std::error::Error>> {
+        gstreamer::init()?;
+        let tmp_dir = tempfile::tempdir()?;
+        for (encoder, muxer, decoder) in [
+            ("vp8enc", "webmmux", "vp8dec"),
+            ("jpegenc", "avimux", "jpegdec"),
+        ] {
+            if [encoder, muxer, decoder]
+                .iter()
+                .any(|name| gstreamer::ElementFactory::find(name).is_none())
+            {
+                eprintln!("skipped: {encoder}, {muxer} or {decoder} is missing");
+                continue;
+            }
+            let path = tmp_dir.path().join(encoder);
+            let writer = gstreamer::parse::launch(&format!(
+                "videotestsrc num-buffers=10 pattern=white ! \
+                 video/x-raw,format=I420,width=320,height=240 ! \
+                 {encoder} ! {muxer} ! filesink name=out"
+            ))?
+            .downcast::<gstreamer::Pipeline>()
+            .map_err(|_| "not a pipeline")?;
+            set_location_property(&writer, "out", &path)?;
+            writer.set_state(gstreamer::State::Playing)?;
+            let done = writer.bus().ok_or("no bus")?.timed_pop_filtered(
+                gstreamer::ClockTime::from_seconds(10),
+                &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
+            );
+            writer.set_state(gstreamer::State::Null)?;
+            assert_eq!(
+                done.map(|msg| msg.type_()),
+                Some(gstreamer::MessageType::Eos),
+                "{encoder}"
+            );
+            let values = frame_values(&path).map_err(|err| format!("{encoder}: {err}"))?;
+            assert_eq!(values.len(), 10, "{encoder}");
+            // `videotestsrc` writes white as 235, and `jpegenc` keeps that value as full range.
+            assert!(values.iter().all(|&v| v > 230), "{encoder}: {values:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn video_reader_reports_an_error_for_a_stream_without_frames(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut reader = VideoReader(StreamCapture::new(
+            "fakesrc num-buffers=0 ! appsink name=sink",
+        )?);
+        reader.start()?;
+        let error = read_frame_values(&mut reader).expect_err("an empty stream must fail");
+        assert!(error.to_string().contains("before any video was decoded"));
+        // A caller of `grab_rgb8` sees no error there, so it must be visible here.
+        assert!(reader.grab_rgb8()?.is_none());
+        assert!(reader.is_eos());
+        assert!(reader.stream_error().is_some());
+        reader.close()?;
         Ok(())
     }
 
@@ -1435,6 +1650,87 @@ mod tests {
                 "korniatestfailonstop",
                 gstreamer::Rank::NONE,
                 FailOnStop::static_type(),
+            )?;
+            Ok(())
+        }
+    }
+
+    /// A test-only decoder whose source template offers only device memory. It never runs.
+    mod device_decoder {
+        use gstreamer::glib;
+        use gstreamer::prelude::*;
+        use gstreamer::subclass::prelude::*;
+
+        mod imp {
+            use super::*;
+
+            #[derive(Default)]
+            pub struct DeviceDecoder;
+
+            #[glib::object_subclass]
+            impl ObjectSubclass for DeviceDecoder {
+                const NAME: &'static str = "KorniaTestDeviceDecoder";
+                type Type = super::DeviceDecoder;
+                type ParentType = gstreamer::Element;
+            }
+
+            impl ObjectImpl for DeviceDecoder {}
+            impl GstObjectImpl for DeviceDecoder {}
+
+            impl ElementImpl for DeviceDecoder {
+                fn metadata() -> Option<&'static gstreamer::subclass::ElementMetadata> {
+                    static METADATA: std::sync::OnceLock<gstreamer::subclass::ElementMetadata> =
+                        std::sync::OnceLock::new();
+                    Some(METADATA.get_or_init(|| {
+                        gstreamer::subclass::ElementMetadata::new(
+                            "Device memory decoder",
+                            "Codec/Decoder/Video",
+                            "Offers only device memory (tests only)",
+                            "kornia",
+                        )
+                    }))
+                }
+
+                fn pad_templates() -> &'static [gstreamer::PadTemplate] {
+                    static TEMPLATES: std::sync::OnceLock<Vec<gstreamer::PadTemplate>> =
+                        std::sync::OnceLock::new();
+                    TEMPLATES.get_or_init(|| {
+                        [
+                            ("sink", gstreamer::PadDirection::Sink, "video/x-h264"),
+                            (
+                                "src",
+                                gstreamer::PadDirection::Src,
+                                "video/x-raw(memory:KorniaTest)",
+                            ),
+                        ]
+                        .map(|(name, direction, caps)| {
+                            gstreamer::PadTemplate::new(
+                                name,
+                                direction,
+                                gstreamer::PadPresence::Always,
+                                &caps.parse::<gstreamer::Caps>().expect("valid caps"),
+                            )
+                            .expect("valid template")
+                        })
+                        .into()
+                    })
+                }
+            }
+        }
+
+        glib::wrapper! {
+            pub struct DeviceDecoder(ObjectSubclass<imp::DeviceDecoder>)
+                @extends gstreamer::Element, gstreamer::Object;
+        }
+
+        /// Registers the element as `korniatestdevicedecoder`.
+        pub fn register() -> Result<(), Box<dyn std::error::Error>> {
+            gstreamer::init()?;
+            gstreamer::Element::register(
+                None,
+                "korniatestdevicedecoder",
+                gstreamer::Rank::NONE,
+                DeviceDecoder::static_type(),
             )?;
             Ok(())
         }

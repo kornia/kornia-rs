@@ -8,8 +8,8 @@
 //! reconstruction is recovered **up to scale** (the fundamental monocular ambiguity); a tag fixes
 //! that one scalar — the tag is a *scale bar*, nothing else. Output poses are `T_world_cam` in the
 //! reference camera's frame, metric ONLY when a tag actually anchored the scale: supplying a tag is
-//! not sufficient, since it must also be seen by two registered views and triangulate. See
-//! [`crate::ScaleSource`], which reports which case a given result is.
+//! not sufficient, since it must also have a usable size, be seen by two registered views and
+//! triangulate. See [`crate::ScaleSource`], which reports which case a given result is.
 //!
 //! Everything except the incremental orchestration is reused: `ransac_essential_5pt` +
 //! `decompose_essential` (bootstrap relative pose), [`kornia_3d::pose::triangulate_matched_points`],
@@ -597,8 +597,10 @@ fn refine_in_place(
 ///
 /// * `cameras` - intrinsics per view, indexed the same way as `FeatureTrack::obs`. Distortion is
 ///   applied when normalising observations.
-/// * `tags_for_scale` - optional metric anchor. Empty means the result is up to scale; the first
-///   tag's frame otherwise fixes the world gauge and its known side length fixes the metric.
+/// * `tags_for_scale` - optional scale bar. Only the first tag is used, and only for the metric
+///   scale: the world frame stays the bootstrap view's. The result is [`ScaleSource::UpToScale`]
+///   when the slice is empty, when [`ReconstructionConfig::tag_size_m`] is not usable, or when
+///   fewer than two registered views see the tag or none of its sides triangulates.
 /// * `tracks` - multi-view feature tracks. A track needs at least two views to triangulate, and
 ///   the reconstruction needs enough shared tracks between views to register them.
 /// * `config` - solver settings; see [`ReconstructionConfig`].
@@ -1055,7 +1057,7 @@ fn reconstruct_inner(
     // --- Metric scale from the tag: triangulate its corners, compare to the known side length. ---
     // Scaling the world by `s` (points ×s AND world→cam translation ×s) leaves reprojection unchanged,
     // so we compute per-camera stats on the UNSCALED BA result and only scale the output translation.
-    // `None` when the tag could NOT anchor the scale -- unset size, seen by fewer than two
+    // `None` when the tag could NOT anchor the scale -- unusable size, seen by fewer than two
     // REGISTERED cameras, or its corners failed to triangulate. Those are ordinary outcomes, not
     // corner cases: a camera that cannot register via PnP is skipped by design, so "a tag was
     // supplied but the views that saw it never registered" happens in normal use. Reporting
@@ -1069,7 +1071,8 @@ fn reconstruct_inner(
         &idcam,
         &tcfg,
         config.tag_size_m,
-    );
+    )
+    .filter(|&s| scaled_map_is_representable(s, &res.poses, &registered, &res.points));
     let scale = anchored.unwrap_or(1.0);
 
     // Pixels-per-normalized-unit correction: `refine_intrinsics` rewrote `norm` into the true
@@ -2087,8 +2090,11 @@ fn triangulate_new(
     }
 }
 
-/// Metric scale factor `tag_size / reconstructed_side` from the reference tag's triangulated corners.
-/// Returns `1.0` (leave up-to-scale) when the tag can't be triangulated or the tag size is unset.
+/// Metric scale factor `tag_size / reconstructed_side` from the first tag's triangulated corners.
+///
+/// `None` (the map stays up to scale) when `tag_size_m` is not a finite, positive length, fewer than
+/// two registered cameras see the tag, or no side of it has a measurable reconstructed length. The
+/// factor itself can still overflow: see [`scaled_map_is_representable`].
 #[allow(clippy::too_many_arguments)]
 fn tag_scale(
     tags: &[TagObservation],
@@ -2099,7 +2105,7 @@ fn tag_scale(
     tcfg: &TriangulationConfig,
     tag_size_m: f64,
 ) -> Option<f64> {
-    if tag_size_m <= 0.0 {
+    if !tag_size_m.is_finite() || tag_size_m <= 0.0 {
         return None;
     }
     let tag = tags.first()?;
@@ -2156,6 +2162,27 @@ fn tag_scale(
         return None;
     }
     Some(tag_size_m / recon_side)
+}
+
+/// Whether the map survives multiplication by `scale`: its farthest point or camera centre must land
+/// at a normal `f64` distance from the origin.
+///
+/// Checked on the scaled extent, not on `scale` alone: a huge tag size can give a finite factor that
+/// still overflows the coordinates, and a tiny one can collapse the map to the origin.
+fn scaled_map_is_representable(
+    scale: f64,
+    poses_w2c: &[Pose3d],
+    registered: &[bool],
+    points: &[Vec3F64],
+) -> bool {
+    // The length of a world→cam translation is the camera centre's distance from the origin.
+    let extent = poses_w2c
+        .iter()
+        .zip(registered)
+        .filter_map(|(pose, &placed)| placed.then_some(pose.translation.length()))
+        .chain(points.iter().map(|p| p.length()))
+        .fold(0.0, f64::max);
+    (scale * extent).is_normal()
 }
 
 /// Per-camera reprojection RMS (pixels) for the feature path; analytical covariance fields left `None`.
@@ -2407,38 +2434,44 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             ((seed >> 33) as f64) / ((1u64 << 31) as f64)
         };
-        let mut tracks = Vec::new();
-        for _ in 0..64 {
-            let p = Vec3F64::new(-0.5 + next(), -0.4 + 0.8 * next(), 3.0);
-            tracks.push(FeatureTrack {
-                obs: vec![(0, project(p, &a, &cams[0])), (1, project(p, &b, &cams[1]))],
-            });
+        // Two motions explain a wall exactly, so rounding decides which one a solve returns. The
+        // false one can fall below the parallax floor and miss the case: take several walls.
+        let mut reached = 0;
+        for _ in 0..20 {
+            let mut tracks = Vec::new();
+            for _ in 0..64 {
+                let p = Vec3F64::new(-0.5 + next(), -0.4 + 0.8 * next(), 3.0);
+                tracks.push(FeatureTrack {
+                    obs: vec![(0, project(p, &a, &cams[0])), (1, project(p, &b, &cams[1]))],
+                });
+            }
+            let candidate = LoopCandidate {
+                a: 0,
+                b: 1,
+                shared: tracks.len(),
+            };
+            assert!(
+                verify_loop_pair(&candidate, &tracks, &cams, &PinholeCamera::IDENTITY).is_none(),
+                "a planar pair must not verify"
+            );
+
+            let Some(mut solve) =
+                try_bootstrap_pair(0, 1, &tracks, &cams, &PinholeCamera::IDENTITY, true)
+            else {
+                continue;
+            };
+            assert!(
+                solve.h_ratio.is_some_and(|r| r >= MAX_SEED_H_RATIO),
+                "a plane must explain the pair: {:?}",
+                solve.h_ratio
+            );
+            // With the ratio below the bound, the same solve is accepted: only the ratio rejects it.
+            solve.h_ratio = Some(0.0);
+            reached += usize::from(loop_accepts(&solve));
         }
-        let candidate = LoopCandidate {
-            a: 0,
-            b: 1,
-            shared: tracks.len(),
-        };
-
-        let solve = try_bootstrap_pair(0, 1, &tracks, &cams, &PinholeCamera::IDENTITY, true)
-            .expect("the planar pair must solve");
         assert!(
-            solve.h_ratio.is_some_and(|r| r >= MAX_SEED_H_RATIO),
-            "a plane must explain the pair: {:?}",
-            solve.h_ratio
-        );
-        // The epipolar gates pass on their own...
-        assert!(solve.inliers * 2 >= solve.correspondences);
-        assert!(solve.inlier_support * 2 >= solve.correspondences);
-        assert!(solve.inlier_parallax_deg >= MIN_SEED_PARALLAX_DEG);
-        // ...so with the ratio below the bound the same solve would be accepted.
-        let mut would_pass = solve;
-        would_pass.h_ratio = Some(0.0);
-        assert!(loop_accepts(&would_pass));
-
-        assert!(
-            verify_loop_pair(&candidate, &tracks, &cams, &PinholeCamera::IDENTITY).is_none(),
-            "only the homography ratio may reject this pair"
+            reached >= 5,
+            "only {reached} of 20 walls passed the epipolar gates"
         );
     }
 
@@ -3220,6 +3253,81 @@ mod tests {
         );
     }
 
+    /// A tag size that is not a usable length must leave the map exactly as if no size was set.
+    ///
+    /// NaN and infinity used to pass the `<= 0` test, turning every point and pose non-finite under a
+    /// scale reported as metric. The last three sizes are valid lengths, but the map cannot be
+    /// expressed in them.
+    #[test]
+    fn an_unusable_tag_size_leaves_the_map_up_to_scale() {
+        let (cams, gt, tracks) = converging_rig(500.0, 1.0);
+        let half = 0.05;
+        let corners = [(-half, half), (half, half), (half, -half), (-half, -half)]
+            .map(|(x, y)| Vec3F64::new(x, y, 1.4));
+        let tag = TagObservation {
+            tag_id: 7,
+            per_camera: (0..cams.len())
+                .map(|c| (c, corners.map(|p| project(p, &gt[c], &cams[c]))))
+                .collect(),
+        };
+        let solve = |tag_size_m: f64| {
+            let config = ReconstructionConfig::new(tag_size_m);
+            reconstruct(&cams, std::slice::from_ref(&tag), &tracks, &config, None)
+                .expect("the feature tracks solve whatever the tag size")
+        };
+        let coordinates = |r: &Reconstruction| -> Vec<f64> {
+            let poses = r.views.iter().flatten();
+            poses
+                .flat_map(|p| {
+                    let t = p.translation;
+                    p.rotation
+                        .to_cols_array()
+                        .into_iter()
+                        .chain([t.x, t.y, t.z])
+                })
+                .chain(
+                    r.points
+                        .iter()
+                        .flat_map(|p| [p.position.x, p.position.y, p.position.z]),
+                )
+                .collect()
+        };
+
+        // Control: the same tag anchors the map once its size is usable.
+        let size_m = 2.0 * half;
+        let metric = solve(size_m);
+        assert_eq!(metric.scale, ScaleSource::Tag { id: 7, size_m });
+
+        let unset = solve(0.0);
+        assert_eq!(unset.scale, ScaleSource::UpToScale);
+        assert!(unset.views.iter().all(|v| v.is_some()) && !unset.points.is_empty());
+        let expected = coordinates(&unset);
+        assert!(expected.iter().all(|x| x.is_finite()));
+
+        // The tag's side in map units, from one point in both maps. It is below 1, so dividing
+        // `f64::MAX` by it overflows, while `f64::MAX * side` divides back to a finite factor that
+        // only overflows once it multiplies a coordinate above 1.
+        let side = size_m * unset.points[0].position.length() / metric.points[0].position.length();
+        let factor_fits = f64::MAX * side * 0.99;
+        assert!((f64::MAX / side).is_infinite() && (factor_fits / side).is_finite());
+        assert!(expected.iter().any(|x| x.abs() > 1.1));
+
+        for size in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -size_m,
+            -0.0,
+            f64::MAX,
+            factor_fits,
+            f64::from_bits(1), // the smallest positive length: the map would shrink to subnormals
+        ] {
+            let got = solve(size);
+            assert_eq!(got.scale, ScaleSource::UpToScale, "tag_size_m = {size:e}");
+            assert_eq!(coordinates(&got), expected, "tag_size_m = {size:e}");
+        }
+    }
+
     /// `RigCalibration::from` inherits the scale honesty, and that CHANGES its behaviour.
     ///
     /// Before this, `reference_tag_id` was `tags_for_scale.first()`'s id whenever a tag was
@@ -3842,6 +3950,219 @@ mod tests {
             "default config placed {placed_base} views and the preset {placed} — the scene does not \
              exercise the parallax gate, so this test would pass on a no-op preset"
         );
+    }
+
+    /// `n_views` cameras on an arc around a small subject, `step_deg` apart, with uniform pixel noise
+    /// of up to `noise_px` per axis. Parallax stays within 15% of the angle between two views.
+    ///
+    /// Each point is seen in `track_len` consecutive views. With `track_len == n_views` all pairs share
+    /// the same number of tracks, so wide pairs can be seeds. Shorter tracks favour neighbours.
+    fn orbit_arc(
+        n_views: usize,
+        track_len: usize,
+        step_deg: f64,
+        noise_px: f64,
+    ) -> (Vec<PinholeCamera>, Vec<Pose3d>, Vec<FeatureTrack>) {
+        const RADIUS: f64 = 4.0;
+        const POINTS_PER_VIEW: usize = 150;
+        let cams = vec![pinhole(500.0); n_views];
+        let gt: Vec<Pose3d> = (0..n_views)
+            .map(|i| orbit_pose(RADIUS, (i as f64 * step_deg).to_radians()))
+            .collect();
+        // One past the last view of each window. End windows overhang the arc to even out the views.
+        let (window_ends, per_window) = if track_len < n_views {
+            (2..n_views + track_len - 1, POINTS_PER_VIEW / track_len)
+        } else {
+            (n_views..n_views + 1, POINTS_PER_VIEW)
+        };
+        let mut rng = Lcg(0x0B17_0B17);
+        let mut tracks = Vec::new();
+        for end in window_ends {
+            for _ in 0..per_window {
+                let dir = Vec3F64::new(rng.signed(), rng.signed(), rng.signed()).normalize();
+                let p = dir * (RADIUS / 8.0 * rng.unit());
+                let obs = (end.saturating_sub(track_len)..end.min(n_views))
+                    .map(|c| {
+                        let jitter = Vec2F64::new(rng.signed(), rng.signed()) * noise_px;
+                        (c, project(p, &gt[c], &cams[c]) + jitter)
+                    })
+                    .collect();
+                tracks.push(FeatureTrack { obs });
+            }
+        }
+        (cams, gt, tracks)
+    }
+
+    /// The defaults find no free point when neighbours are closer than the threshold. A longer arc does
+    /// not help: the second case spans 5.85 degrees, but its best-connected pairs are neighbours.
+    #[test]
+    fn orbital_preset_solves_dense_frames_the_defaults_cannot() {
+        for (n_views, track_len) in [(8, 8), (40, 10)] {
+            let (cams, gt, tracks) = orbit_arc(n_views, track_len, 0.15, 0.0);
+
+            let config = ReconstructionConfig::default();
+            let err = reconstruct(&cams, &[], &tracks, &config, None)
+                .expect_err("no triangulation from the seed pair clears the default threshold");
+            assert!(
+                matches!(&err, CalibError::BundleAdjust(cause) if cause == "NoFreeVariables"),
+                "{n_views} views: {err:?}"
+            );
+
+            let recon = reconstruct(&cams, &[], &tracks, &config.orbital(), None)
+                .expect("the preset lets the seed pair triangulate");
+            assert!(recon.views.iter().all(|v| v.is_some()), "{n_views} views");
+            let rot_err = median_relative_rotation_error_deg(&recon.views, &gt);
+            assert!(rot_err < 0.015, "{n_views} views: {rot_err:.4} deg"); // 10% of a step
+        }
+    }
+
+    /// Where the defaults do as well: neighbouring frames clear the default threshold, either without
+    /// noise or by enough that noise does not pull the measured angles back under it.
+    #[test]
+    fn defaults_match_the_orbital_preset_where_noise_does_not_reach_the_threshold() {
+        for (n_views, track_len, step_deg, noise_px) in [
+            (8, 8, 0.5, 0.0),
+            (40, 10, 0.5, 0.0),
+            (40, 10, 2.0, 0.5),
+            (12, 12, 30.0, 0.0), // a full circle, sparsely sampled
+        ] {
+            let (cams, gt, tracks) = orbit_arc(n_views, track_len, step_deg, noise_px);
+            let solve = |config: ReconstructionConfig| {
+                let recon = reconstruct(&cams, &[], &tracks, &config, None).expect("solves");
+                assert!((0.0..1.0).contains(&recon.reproj_rmse_px));
+                (
+                    recon.views.iter().flatten().count(),
+                    median_relative_rotation_error_deg(&recon.views, &gt),
+                )
+            };
+            let (views, err) = solve(ReconstructionConfig::default());
+            let (preset_views, preset_err) = solve(ReconstructionConfig::default().orbital());
+            assert_eq!((views, preset_views), (n_views, n_views));
+            assert!(
+                err <= preset_err + 0.01 * step_deg,
+                "{n_views} views {step_deg} deg apart, {noise_px} px: {err} vs {preset_err} deg"
+            );
+        }
+    }
+
+    /// Ground-truth angle in degrees between the rays from two cameras to `p`.
+    fn parallax_deg(p: Vec3F64, a: &Pose3d, b: &Pose3d) -> f64 {
+        let ray = |pose: &Pose3d| (p - pose.inverse().translation).normalize();
+        ray(a).dot(ray(b)).clamp(-1.0, 1.0).acos().to_degrees()
+    }
+
+    /// A tag of side `size_m` at `depth_m`, seen by cameras 0 and 1 of [`converging_rig`] only, and the
+    /// angle in degrees between their rays to one corner.
+    fn distant_tag(
+        cams: &[PinholeCamera],
+        gt: &[Pose3d],
+        depth_m: f64,
+        size_m: f64,
+    ) -> (TagObservation, f64) {
+        let corners = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
+            .map(|(x, y)| Vec3F64::new(0.2 * depth_m + x * size_m, y * size_m, depth_m));
+        let tag = TagObservation {
+            tag_id: 5,
+            per_camera: [0, 1]
+                .map(|c| (c, corners.map(|p| project(p, &gt[c], &cams[c]))))
+                .to_vec(),
+        };
+        (tag, parallax_deg(corners[0], &gt[0], &gt[1]))
+    }
+
+    /// `orbital()` lowers the threshold for the scale tag too: a tag the defaults refuse sets the scale.
+    #[test]
+    fn orbital_preset_lets_a_low_parallax_tag_set_the_scale() {
+        let (cams, gt, tracks) = converging_rig(500.0, 1.0);
+        let size_m = 12.0;
+        let (tag, angle) = distant_tag(&cams, &gt, 300.0, size_m);
+        assert!((0.06..0.15).contains(&angle), "{angle:.3} deg");
+        let scale = |config: ReconstructionConfig| {
+            reconstruct(&cams, std::slice::from_ref(&tag), &tracks, &config, None)
+                .expect("the subject solves without the tag")
+                .scale
+        };
+        let config = || ReconstructionConfig::new(size_m);
+        assert_eq!(scale(config()), ScaleSource::UpToScale);
+        assert_eq!(
+            scale(config().orbital()),
+            ScaleSource::Tag { id: 5, size_m }
+        );
+    }
+
+    /// `rig()` on a capture it is not meant for: the seed of a narrow rig has no point left, and a
+    /// camera that only distant points connect to the others is not registered.
+    #[test]
+    fn rig_preset_loses_a_narrow_rig_and_a_camera_tied_in_by_distant_points() {
+        let (cams, _, tracks) = orbit_arc(4, 4, 0.4, 0.0);
+        let solve = |config| reconstruct(&cams, &[], &tracks, &config, None);
+        let recon = solve(ReconstructionConfig::default()).expect("0.4 degrees clears 0.2");
+        assert!(recon.views.iter().all(|v| v.is_some()));
+        let err = solve(ReconstructionConfig::default().rig()).expect_err("0.4 does not clear 0.5");
+        assert!(matches!(err, CalibError::BundleAdjust(cause) if cause == "NoFreeVariables"));
+
+        let (mut cams, mut gt, mut tracks) = converging_rig(500.0, 1.0);
+        cams.push(pinhole(500.0));
+        gt.push(Pose3d::new(rot(0.2, 0.05), Vec3F64::new(-0.3, 0.1, 0.0)));
+        for i in 0..60 {
+            let [col, row, depth] = [i % 10, i / 10, i % 7].map(f64::from);
+            let p = Vec3F64::new(5.0 + 3.0 * col, 4.0 * row - 10.0, 90.0 + 5.0 * depth);
+            let angle = parallax_deg(p, &gt[0], &gt[1]);
+            assert!((0.21..0.49).contains(&angle), "{angle:.3} deg");
+            tracks.push(FeatureTrack {
+                obs: [0, 1, 3]
+                    .map(|c| (c, project(p, &gt[c], &cams[c])))
+                    .to_vec(),
+            });
+        }
+        let registered = |config| -> Vec<bool> {
+            let recon =
+                reconstruct(&cams, &[], &tracks, &config, None).expect("the subject solves");
+            recon.views.iter().map(|v| v.is_some()).collect()
+        };
+        assert_eq!(registered(ReconstructionConfig::default()), [true; 4]);
+        assert_eq!(
+            registered(ReconstructionConfig::default().rig()),
+            [true, true, true, false]
+        );
+    }
+
+    /// `rig()` raises one threshold, and both the background and the scale tag feel it.
+    #[test]
+    fn rig_preset_drops_low_parallax_background_and_a_low_parallax_tag() {
+        let (cams, gt, mut tracks) = converging_rig(500.0, 1.0);
+        let n_subject = tracks.len();
+        // Background and tag are seen by cameras 0 and 1 only, at an angle between the two thresholds.
+        let in_between = |angle: f64| assert!((0.25..0.45).contains(&angle), "{angle:.3} deg");
+        for i in 0..20 {
+            let (col, row) = ((i % 5) as f64, (i / 5) as f64);
+            let p = Vec3F64::new(10.0 + 5.0 * col, 5.0 * row, 100.0);
+            in_between(parallax_deg(p, &gt[0], &gt[1]));
+            tracks.push(FeatureTrack {
+                obs: [0, 1].map(|c| (c, project(p, &gt[c], &cams[c]))).to_vec(),
+            });
+        }
+        let size_m = 4.0;
+        let (tag, angle) = distant_tag(&cams, &gt, 100.0, size_m);
+        in_between(angle);
+        let solve = |config: ReconstructionConfig| {
+            let recon = reconstruct(&cams, std::slice::from_ref(&tag), &tracks, &config, None)
+                .expect("the subject alone solves the rig");
+            assert!(recon.views.iter().all(|v| v.is_some()));
+            assert!((0.0..1.0).contains(&recon.reproj_rmse_px));
+            let (subject, background): (Vec<usize>, Vec<usize>) = recon
+                .points
+                .iter()
+                .map(|p| p.track_id)
+                .partition(|&t| t < n_subject);
+            assert_eq!(subject.len(), n_subject);
+            (background.len(), recon.scale)
+        };
+
+        let anchored = ScaleSource::Tag { id: 5, size_m };
+        let config = || ReconstructionConfig::new(size_m);
+        assert_eq!(solve(config()), (20, anchored));
+        assert_eq!(solve(config().rig()), (0, ScaleSource::UpToScale));
     }
 
     /// Why `sequential()` does NOT arm the constant-velocity prior.
