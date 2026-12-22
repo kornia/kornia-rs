@@ -1,6 +1,7 @@
 //! RANSAC-based robust wrapper for PnP solvers.
 
 use super::ap3p::solve_ap3p_multi_into;
+use super::epnp::solve_epnp;
 use super::ops::{intrinsics_as_vectors, project_sq_error, vec2_is_finite, vec3_is_finite};
 use super::p3p::solve_p3p_multi_into;
 use super::refine::refine_pose_lm;
@@ -8,16 +9,18 @@ use super::refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_su
 use super::reprojection::{
     f32_bound_at_most, has_simd_kernel, is_pinhole_inlier, score_pinhole, PinholePoints,
 };
-use super::{solve_pnp, PnPMethod};
-use super::{EPnPParams, LMRefineParams, PnPError, PnPResult};
+use super::{EPnPParams, LMRefineParams, PnPError, PnPMethod, PnPResult};
 use crate::ransac::engine::lo::{
     early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
 };
+use crate::ransac::engine::plan::{RunWith, SamplerPlan};
 use crate::ransac::engine::{
     self, AdaptiveCap, Components, Incumbent, InlierCount, LoOnNewBest, MinimalSampler, Problem,
     Schedule, Score, Scorer, StageContext, Termination, TerminationReason, Ties, Workspace,
 };
-use crate::ransac::{is_valid_confidence, sample_distinct_indices};
+use crate::ransac::{
+    is_valid_confidence, sample_distinct_indices, Guidance, GuidanceError, Sampling,
+};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, SO3F32};
 use kornia_imgproc::calibration::{
     distortion::{
@@ -41,6 +44,18 @@ fn is_three_point(base: &PnPMethod) -> bool {
         base,
         PnPMethod::AP3P(_) | PnPMethod::AP3PDefault | PnPMethod::P3P
     )
+}
+
+/// Minimal samples and periodic refits share the linear EPnP solve.
+/// A refit applies any requested LM separately on the raw inliers.
+fn linear_epnp_params(base: &PnPMethod) -> EPnPParams {
+    match base {
+        PnPMethod::EPnP(params) => EPnPParams {
+            tol: params.tol.clone(),
+            refine_lm: None,
+        },
+        _ => EPnPParams::default(),
+    }
 }
 
 /// Minimal sample size for EPnP. Against 5-point samples under the same
@@ -111,6 +126,10 @@ pub enum PnPRansacError {
         /// The requested threshold.
         threshold: f64,
     },
+    /// The guided-sampling options are invalid (see
+    /// [`crate::ransac::sampling`]).
+    #[error(transparent)]
+    Guidance(#[from] GuidanceError),
 }
 
 /// Parameters for RANSAC over PnP.
@@ -346,7 +365,16 @@ pub fn solve_pnp_ransac(
     params: &RansacParams,
 ) -> Result<PnPRansacResult, PnPRansacError> {
     let mut rng = engine::run_rng(params.random_seed);
-    solve_pnp_ransac_impl(world, image, k, distortion, base, params, &mut rng)
+    solve_pnp_ransac_guided_with_rng(
+        world,
+        image,
+        k,
+        distortion,
+        base,
+        params,
+        &Guidance::default(),
+        &mut rng,
+    )
 }
 
 /// [`solve_pnp_ransac`] drawing its samples from `rng`.
@@ -402,7 +430,81 @@ pub fn solve_pnp_ransac_with_rng<R: Rng>(
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<PnPRansacResult, PnPRansacError> {
-    solve_pnp_ransac_impl(world, image, k, distortion, base, params, rng)
+    solve_pnp_ransac_guided_with_rng(
+        world,
+        image,
+        k,
+        distortion,
+        base,
+        params,
+        &Guidance::default(),
+        rng,
+    )
+}
+
+/// [`solve_pnp_ransac`] drawing its minimal samples as `guidance` selects.
+///
+/// For the same seed, [`Guidance::default`] gives the same result as
+/// [`solve_pnp_ransac`]'s. A ranking sampler draws only from the
+/// correspondences the run can sample (finite and, with distortion, validly
+/// undistorted). See [`crate::ransac::sampling`] for the
+/// samplers and what stopping at `params.confidence` means under each.
+///
+/// # Arguments
+///
+/// * `world` - 3D points in world coordinates.
+/// * `image` - Observed pixel coordinates (distorted if `distortion` is given).
+/// * `k` - Camera intrinsics matrix.
+/// * `distortion` - Optional polynomial lens distortion.
+/// * `base` - Minimal solver (EPnP, AP3P or P3P).
+/// * `params` - RANSAC parameters (`params.threshold` in pixels).
+/// * `guidance` - Sampling strategy and optional scores. With no scores,
+///   PROSAC assumes the matches are ordered best first.
+///
+/// # Returns
+///
+/// The same as [`solve_pnp_ransac`].
+///
+/// # Errors
+///
+/// The errors of [`solve_pnp_ransac`], and [`PnPRansacError::Guidance`] for
+/// invalid guidance.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::pnp::{solve_pnp_ransac_guided, PnPMethod, RansacParams};
+/// use kornia_3d::ransac::{Guidance, Sampling, Scores};
+/// use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
+/// let world = [
+///     [-1., -1., 4.], [1., -1., 5.], [0., 1., 6.],
+///     [1., 1., 4.], [-1., 0., 7.], [0., -1., 6.],
+/// ].map(Vec3AF32::from_array);
+/// let k = Mat3AF32::from_cols_array(&[800., 0., 0., 0., 800., 0., 320., 240., 1.]);
+/// let image = world.map(|p| Vec2F32::new(320. + 800. * p.x / p.z, 240. + 800. * p.y / p.z));
+/// let guidance = Guidance {
+///     sampling: Sampling::Prosac(Default::default()),
+///     scores: Some(Scores::HigherIsBetter(&[0.8, 0.9, 0.7, 0.6, 0.4, 0.5])),
+/// };
+/// let fit = solve_pnp_ransac_guided(
+///     &world, &image, &k, None, PnPMethod::P3P, &RansacParams::DEFAULT, &guidance,
+/// )?;
+/// assert_eq!(fit.inliers.len(), world.len());
+/// # Ok::<(), kornia_3d::pnp::PnPRansacError>(())
+/// ```
+pub fn solve_pnp_ransac_guided(
+    world: &[Vec3AF32],
+    image: &[Vec2F32],
+    k: &Mat3AF32,
+    distortion: Option<&PolynomialDistortion>,
+    base: PnPMethod,
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+) -> Result<PnPRansacResult, PnPRansacError> {
+    let mut rng = engine::run_rng(params.random_seed);
+    solve_pnp_ransac_guided_with_rng(
+        world, image, k, distortion, base, params, guidance, &mut rng,
+    )
 }
 
 /// Solve PnP robustly using RANSAC on calibrated **normalized** image coordinates.
@@ -480,25 +582,153 @@ pub fn solve_pnp_ransac_normalized_with_rng<R: Rng>(
     params: &RansacParams,
     rng: &mut R,
 ) -> Result<PnPRansacResult, PnPRansacError> {
-    solve_pnp_ransac_impl(
+    solve_pnp_ransac_guided_with_rng(
         world,
         normalized_image,
         &Mat3AF32::IDENTITY,
         None,
         base,
         params,
+        &Guidance::default(),
         rng,
     )
 }
 
-/// The shared body of the `solve_pnp_ransac*` entry points.
-fn solve_pnp_ransac_impl<R: Rng>(
+/// [`solve_pnp_ransac_normalized`] drawing its minimal samples as `guidance`
+/// selects.
+///
+/// For the same seed, [`Guidance::default`] gives the same result as
+/// [`solve_pnp_ransac_normalized`]'s.
+///
+/// # Arguments
+///
+/// * `world` - 3D points in world coordinates.
+/// * `normalized_image` - Calibrated normalized image coordinates `(x/z, y/z)`.
+/// * `base` - Minimal solver (EPnP, AP3P or P3P).
+/// * `params` - RANSAC parameters (`params.threshold` in normalized units).
+/// * `guidance` - Sampling strategy and optional scores. With no scores,
+///   PROSAC assumes the matches are ordered best first.
+///
+/// # Returns
+///
+/// The same as [`solve_pnp_ransac_normalized`].
+///
+/// # Errors
+///
+/// The errors of [`solve_pnp_ransac`], and [`PnPRansacError::Guidance`] for
+/// invalid guidance.
+///
+/// # Example
+///
+/// ```
+/// use kornia_3d::pnp::{solve_pnp_ransac_normalized_guided, PnPMethod, RansacParams};
+/// use kornia_3d::ransac::{Guidance, Sampling};
+/// use kornia_algebra::{Vec2F32, Vec3AF32};
+/// let world = [
+///     [-1., -1., 4.], [1., -1., 5.], [0., 1., 6.],
+///     [1., 1., 4.], [-1., 0., 7.], [0., -1., 6.],
+/// ].map(Vec3AF32::from_array);
+/// let image = world.map(|p| Vec2F32::new(p.x / p.z, p.y / p.z));
+/// let guidance = Guidance {
+///     sampling: Sampling::Prosac(Default::default()),
+///     scores: None, // Best matches first.
+/// };
+/// let fit = solve_pnp_ransac_normalized_guided(
+///     &world, &image, PnPMethod::P3P, &RansacParams::DEFAULT_NORMALIZED, &guidance,
+/// )?;
+/// assert_eq!(fit.inliers.len(), world.len());
+/// # Ok::<(), kornia_3d::pnp::PnPRansacError>(())
+/// ```
+pub fn solve_pnp_ransac_normalized_guided(
+    world: &[Vec3AF32],
+    normalized_image: &[Vec2F32],
+    base: PnPMethod,
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+) -> Result<PnPRansacResult, PnPRansacError> {
+    solve_pnp_ransac_normalized_guided_with_rng(
+        world,
+        normalized_image,
+        base,
+        params,
+        guidance,
+        &mut engine::run_rng(params.random_seed),
+    )
+}
+
+/// [`solve_pnp_ransac_normalized_guided`] with a caller-supplied random generator.
+///
+/// # Arguments
+///
+/// * `world` - Points in world coordinates, one per observation.
+/// * `normalized_image` - Undistorted coordinates on the `z = 1` image plane.
+/// * `base` - Minimal solver (EPnP, AP3P or P3P).
+/// * `params` - RANSAC settings with the reprojection threshold in normalized units.
+/// * `guidance` - Sampling strategy and optional scores for all input pairs,
+///   including any subsequently excluded from sampling.
+/// * `rng` - Source of all draws. Its initial state determines the run.
+///   The estimator ignores `params.random_seed`.
+///
+/// # Returns
+///
+/// The world-to-camera pose, inlier indices and mask in the original input
+/// order, refinement status, draw count and stopping reason.
+///
+/// # Errors
+///
+/// The same as [`solve_pnp_ransac_normalized_guided`].
+pub fn solve_pnp_ransac_normalized_guided_with_rng<R: Rng>(
+    world: &[Vec3AF32],
+    normalized_image: &[Vec2F32],
+    base: PnPMethod,
+    params: &RansacParams,
+    guidance: &Guidance<'_>,
+    rng: &mut R,
+) -> Result<PnPRansacResult, PnPRansacError> {
+    solve_pnp_ransac_guided_with_rng(
+        world,
+        normalized_image,
+        &Mat3AF32::IDENTITY,
+        None,
+        base,
+        params,
+        guidance,
+        rng,
+    )
+}
+
+/// [`solve_pnp_ransac_guided`] with a caller-supplied random generator.
+///
+/// # Arguments
+///
+/// * `world` - Points in world coordinates, one per observation.
+/// * `image` - Observed pixels, distorted when `distortion` is supplied.
+/// * `k` - Camera intrinsic matrix.
+/// * `distortion` - Optional polynomial lens distortion.
+/// * `base` - Minimal solver (EPnP, AP3P or P3P).
+/// * `params` - RANSAC settings with the reprojection threshold in pixels.
+/// * `guidance` - Sampling strategy and optional scores for all input pairs,
+///   including any subsequently excluded from sampling.
+/// * `rng` - Source of all draws. Its initial state determines the run.
+///   The estimator ignores `params.random_seed`.
+///
+/// # Returns
+///
+/// The world-to-camera pose, inlier indices and mask in the original input
+/// order, refinement status, draw count and stopping reason.
+///
+/// # Errors
+///
+/// The same as [`solve_pnp_ransac_guided`].
+#[allow(clippy::too_many_arguments)] // The guided arguments plus a caller-supplied RNG.
+pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
     world: &[Vec3AF32],
     image: &[Vec2F32],
     k: &Mat3AF32,
     distortion: Option<&PolynomialDistortion>,
     base: PnPMethod,
     params: &RansacParams,
+    guidance: &Guidance<'_>,
     rng: &mut R,
 ) -> Result<PnPRansacResult, PnPRansacError> {
     let n = world.len();
@@ -542,6 +772,7 @@ fn solve_pnp_ransac_impl<R: Rng>(
         .into());
     }
 
+    let guidance = guidance.resolve(n, Sampling::Uniform)?;
     let (intr_x, intr_y) = intrinsics_as_vectors(k);
     let cam_intr = CameraIntrinsic {
         fx: f64::from(k.x_axis().x),
@@ -603,16 +834,7 @@ fn solve_pnp_ransac_impl<R: Rng>(
         ))
         .into());
     }
-
-    // Minimal EPnP solves skip inner LM (minimal 4-point samples are exact and
-    // refit/polish handle LM on the consensus set).
-    let minimal_epnp_params = match &base {
-        PnPMethod::EPnP(p) => EPnPParams {
-            refine_lm: None,
-            ..p.clone()
-        },
-        _ => EPnPParams::default(),
-    };
+    let plan = SamplerPlan::from_validated(&guidance, n, sample_size, valid_indices.as_deref());
 
     let mut problem = PnpProblem {
         world,
@@ -623,7 +845,7 @@ fn solve_pnp_ransac_impl<R: Rng>(
         cam_intr,
         distortion,
         base: &base,
-        minimal_epnp_params,
+        linear_epnp_params: linear_epnp_params(&base),
         sample_reprojection_bound: epnp_sample_bound(three_point, distortion.is_some(), threshold),
         sample_size,
         intr_x,
@@ -647,8 +869,7 @@ fn solve_pnp_ransac_impl<R: Rng>(
 
     let threshold_sq = threshold * threshold;
     let scorer = ReprojectionScorer::new(threshold_sq);
-    let termination =
-        PnpTermination::new(params.max_iterations, n, num_valid, sample_size, confidence);
+    let termination = pnp_termination(params, n, num_valid, sample_size, &plan);
     let cap = params.short_fit_cap(three_point && distortion.is_none());
     let schedule = PnpSchedule {
         refit: params.refit,
@@ -664,36 +885,22 @@ fn solve_pnp_ransac_impl<R: Rng>(
             None => pnp_polish(),
         },
     };
-    let sampler = ValidIndexSampler { valid_indices };
     let mut best = Incumbent::new(vec![false; n]);
     let mut ws = Workspace::new(vec![false; n]);
-    let (draws, termination_reason, refinement) = if params.refit && cap.is_none() {
-        // A new best minimal pose always has more inliers than every earlier
-        // one (the score is the inlier count), so the support gate never
-        // binds here.
-        let schedule = LoOnNewBest::new(
-            RobustLm::PNP,
-            schedule,
-            early_lo_start(params.max_iterations),
-        );
-        let mut parts = Components {
-            sampler,
+    let (draws, termination_reason, refinement) = plan.run(
+        ValidIndexSampler { valid_indices },
+        PnpRun {
+            problem: &mut problem,
             scorer,
             schedule,
             termination,
-        };
-        let (draws, reason) = engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
-        (draws, reason, parts.schedule.inner().refinement.clone())
-    } else {
-        let mut parts = Components {
-            sampler,
-            scorer,
-            schedule,
-            termination,
-        };
-        let (draws, reason) = engine::run(&mut problem, &mut parts, &mut best, &mut ws, rng);
-        (draws, reason, parts.schedule.refinement)
-    };
+            best: &mut best,
+            ws: &mut ws,
+            refit: params.refit && cap.is_none(),
+            max_iterations: params.max_iterations,
+            rng,
+        },
+    );
 
     let mut best_inliers = Vec::with_capacity(best.score.support);
     best_inliers.extend(
@@ -745,6 +952,74 @@ fn solve_pnp_ransac_impl<R: Rng>(
         num_iterations: draws,
         termination_reason,
     })
+}
+
+/// A PnP preset run, waiting for its sampler ([`SamplerPlan::run`]).
+struct PnpRun<'a, 'p, 'r, R> {
+    problem: &'a mut PnpProblem<'p>,
+    scorer: ReprojectionScorer,
+    schedule: PnpSchedule,
+    termination: PnpTermination,
+    best: &'a mut Incumbent<PnPResult, InlierCount>,
+    ws: &'a mut Workspace,
+    refit: bool,
+    max_iterations: usize,
+    rng: &'r mut R,
+}
+
+impl<R: Rng> RunWith<R> for PnpRun<'_, '_, '_, R> {
+    /// `(draws, termination reason, final refinement)`.
+    type Output = (usize, TerminationReason, Refinement);
+
+    /// Run the selected sampler with optional local optimization on each new best pose.
+    fn run<S: MinimalSampler<R>>(self, sampler: S) -> Self::Output {
+        if self.refit {
+            let schedule = LoOnNewBest::new(
+                RobustLm::PNP,
+                self.schedule,
+                early_lo_start(self.max_iterations),
+            );
+            let mut parts = Components {
+                sampler,
+                scorer: self.scorer,
+                schedule,
+                termination: self.termination,
+            };
+            let (draws, reason) =
+                engine::run(self.problem, &mut parts, self.best, self.ws, self.rng);
+            (draws, reason, parts.schedule.inner().refinement.clone())
+        } else {
+            let mut parts = Components {
+                sampler,
+                scorer: self.scorer,
+                schedule: self.schedule,
+                termination: self.termination,
+            };
+            let (draws, reason) =
+                engine::run(self.problem, &mut parts, self.best, self.ws, self.rng);
+            (draws, reason, parts.schedule.refinement)
+        }
+    }
+}
+
+/// The adaptive cap of a PnP run over `n` correspondences, `num_valid` of
+/// them sampleable, counting only the uniform share of a guided `plan`'s
+/// draws.
+fn pnp_termination(
+    params: &RansacParams,
+    n: usize,
+    num_valid: usize,
+    sample_size: usize,
+    plan: &SamplerPlan,
+) -> PnpTermination {
+    PnpTermination::new(
+        params.max_iterations,
+        n,
+        num_valid,
+        sample_size,
+        params.confidence,
+        plan.uniform_fraction(),
+    )
 }
 
 /// Invert `distort_point_polynomial` for one pixel using
@@ -805,8 +1080,9 @@ struct ValidIndexSampler {
 }
 
 impl<R: Rng> MinimalSampler<R> for ValidIndexSampler {
+    /// Map a draw from the valid subset back to the original world and image indices.
     #[inline]
-    fn sample(&mut self, rng: &mut R, population: usize, out: &mut [usize]) {
+    fn sample(&mut self, rng: &mut R, population: usize, _support: usize, out: &mut [usize]) {
         match &self.valid_indices {
             None => sample_distinct_indices(rng, population, out),
             Some(indices) => {
@@ -834,15 +1110,19 @@ struct PnpTermination {
 }
 
 impl PnpTermination {
+    /// `uniform_fraction` is the guided sampler's uniform share λ
+    /// ([`AdaptiveCap::with_uniform_fraction`]); 0 keeps the plain bound.
     fn new(
         max_draws: usize,
         total_population: usize,
         num_valid: usize,
         sample_size: usize,
         confidence: f64,
+        uniform_fraction: f64,
     ) -> Self {
         Self {
-            cap: AdaptiveCap::new(max_draws, num_valid, sample_size, confidence),
+            cap: AdaptiveCap::new(max_draws, num_valid, sample_size, confidence)
+                .with_uniform_fraction(uniform_fraction),
             total_population,
             filtered: num_valid < total_population,
         }
@@ -895,7 +1175,7 @@ struct PnpProblem<'a> {
     cam_intr: CameraIntrinsic,
     distortion: Option<&'a PolynomialDistortion>,
     base: &'a PnPMethod,
-    minimal_epnp_params: EPnPParams,
+    linear_epnp_params: EPnPParams,
     /// Squared error bound for the pinhole EPnP sample before consensus scoring.
     sample_reprojection_bound: Option<f64>,
     sample_size: usize,
@@ -1082,7 +1362,7 @@ impl PnpProblem<'_> {
     }
 
     /// Run a non-minimal EPnP refit over `mask` using reusable `scratch`
-    /// buffers, returning `(pose, method_reported, ran_lm)`.
+    /// buffers.
     ///
     /// The refit is linear EPnP on the inliers' undistorted pixels, then (unless
     /// `base` is `PnPMethod::EPnP` with `refine_lm: None`) Levenberg–Marquardt
@@ -1093,26 +1373,8 @@ impl PnpProblem<'_> {
         &self,
         mask: &[bool],
         scratch: &mut RefitScratch,
-    ) -> (Result<PnPResult, PnPError>, PnPMethod, bool) {
-        let refit_method = match self.base {
-            PnPMethod::EPnP(_) => self.base.clone(),
-            _ => PnPMethod::EPnP(EPnPParams {
-                refine_lm: Some(LMRefineParams::default()),
-                ..Default::default()
-            }),
-        };
+    ) -> Result<PnPResult, PnPError> {
         self.collect_inliers_into(mask, scratch);
-        let (linear_params, refit_lm) = match &refit_method {
-            PnPMethod::EPnP(p) => (
-                EPnPParams {
-                    refine_lm: None,
-                    ..p.clone()
-                },
-                p.refine_lm.clone(),
-            ),
-            _ => (EPnPParams::default(), None),
-        };
-        let ran_lm = refit_lm.is_some();
         // Linear EPnP needs undistorted pixels: with a distortion model only the
         // inliers whose up-front undistortion succeeded, otherwise every inlier.
         let (linear_world, linear_image) = if self.image_undistorted.is_some() {
@@ -1120,46 +1382,48 @@ impl PnpProblem<'_> {
         } else {
             (&scratch.w_all, &scratch.i_obs)
         };
-        let refit_result = if linear_world.len() < REFIT_MIN_INLIERS {
-            Err(PnPError::InsufficientCorrespondences {
+        if linear_world.len() < REFIT_MIN_INLIERS {
+            return Err(PnPError::InsufficientCorrespondences {
                 required: REFIT_MIN_INLIERS,
                 actual: linear_world.len(),
-            })
-        } else {
-            solve_pnp(
-                linear_world,
-                linear_image,
-                self.k,
-                None,
-                PnPMethod::EPnP(linear_params),
-            )
-            .and_then(|pose| match &refit_lm {
-                None => Ok(pose),
-                // Pinhole: the closed-form-Jacobian solver, unless the requested
-                // robust kernel is one it does not implement.
-                Some(lm) if self.distortion.is_none() && refine_pose_lm_analytic_supports(lm) => {
-                    refine_pose_lm_analytic(
-                        &scratch.w_all,
-                        &scratch.i_obs,
-                        self.k,
-                        &pose.rotation,
-                        &pose.translation,
-                        lm,
-                        POLISH_MONOTONE,
-                    )
-                }
-                Some(lm) => refine_pose_lm(
-                    &scratch.w_all,
-                    &scratch.i_obs,
-                    self.k,
-                    &pose.rotation,
-                    &pose.translation,
-                    self.distortion,
-                    lm,
-                ),
-            })
+            });
+        }
+        let pose = solve_epnp(
+            linear_world,
+            linear_image,
+            self.k,
+            None,
+            &self.linear_epnp_params,
+        )?;
+        let lm = match self.base {
+            PnPMethod::EPnP(params) => match &params.refine_lm {
+                Some(lm) => lm,
+                None => return Ok(pose),
+            },
+            _ => &LMRefineParams::default(),
         };
-        (refit_result, refit_method, ran_lm)
+        // Use the analytic pinhole Jacobian when it supports the requested kernel.
+        if self.distortion.is_none() && refine_pose_lm_analytic_supports(lm) {
+            refine_pose_lm_analytic(
+                &scratch.w_all,
+                &scratch.i_obs,
+                self.k,
+                &pose.rotation,
+                &pose.translation,
+                lm,
+                POLISH_MONOTONE,
+            )
+        } else {
+            refine_pose_lm(
+                &scratch.w_all,
+                &scratch.i_obs,
+                self.k,
+                &pose.rotation,
+                &pose.translation,
+                self.distortion,
+                lm,
+            )
+        }
     }
 }
 
@@ -1213,12 +1477,12 @@ impl Problem for PnpProblem<'_> {
             }
             PnPMethod::EPnP(_) | PnPMethod::EPnPDefault => {
                 self.candidates.clear();
-                match solve_pnp(
+                match solve_epnp(
                     &self.w_min,
                     &self.i_min,
                     self.k,
                     None,
-                    PnPMethod::EPnP(self.minimal_epnp_params.clone()),
+                    &self.linear_epnp_params,
                 ) {
                     Ok(pose) => self.candidates.push(pose),
                     Err(_e) => {
@@ -1412,10 +1676,10 @@ impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for Pn
             && stage.best.score.support >= REFIT_MIN_INLIERS
         {
             self.accepted_since_lo = 0;
-            let (refit, _, _) = stage
+            if let Ok(pose) = stage
                 .problem
-                .run_nonminimal_refit(&stage.best.inliers, &mut self.scratch);
-            if let Ok(pose) = refit {
+                .run_nonminimal_refit(&stage.best.inliers, &mut self.scratch)
+            {
                 stage.consider_derived(&pose, Ties::Strict);
             }
         }
@@ -1493,7 +1757,10 @@ mod tests {
     use super::super::epnp::EPnPParams;
     use super::*;
     use crate::ransac::engine::lo::EARLY_LO_START_DRAWS;
+    use crate::ransac::engine::plan::{RunWith, SamplerPlan};
+    use crate::ransac::engine::MinimalSampler;
     use crate::ransac::test_rng::XorShift;
+    use crate::ransac::{Guidance, ProsacParams, Sampling, Scores};
     use rand::{rngs::StdRng, SeedableRng};
 
     fn k_default() -> Mat3AF32 {
@@ -2469,7 +2736,7 @@ mod tests {
             },
             distortion: None,
             base,
-            minimal_epnp_params: EPnPParams::default(),
+            linear_epnp_params: linear_epnp_params(base),
             sample_reprojection_bound: None,
             sample_size: if three_point {
                 THREE_POINT_SAMPLE_SIZE
@@ -2486,6 +2753,22 @@ mod tests {
             threshold_sq: 1.0,
             lo_scratch: RefCell::new(RefitScratch::default()),
         }
+    }
+
+    #[test]
+    fn linear_epnp_keeps_custom_tolerances_and_defers_lm() {
+        let base = PnPMethod::EPnP(EPnPParams {
+            tol: crate::pnp::NumericTol {
+                svd: 1e-8,
+                eps: 1e-9,
+            },
+            refine_lm: Some(LMRefineParams::default()),
+        });
+        let k = k_default();
+        let problem = pnp_problem(&[], &[], &k, &base);
+        assert_eq!(problem.linear_epnp_params.tol.svd, 1e-8);
+        assert_eq!(problem.linear_epnp_params.tol.eps, 1e-9);
+        assert!(problem.linear_epnp_params.refine_lm.is_none());
     }
 
     const REFIT_THRESHOLD_PX: f64 = 1.0;
@@ -3356,5 +3639,519 @@ mod tests {
             "the injected RNG was not used"
         );
         Ok(())
+    }
+
+    /// A scene whose sampleable observations are not contiguous: 12 exact
+    /// inliers, non-finite world points at 1 and 5, a true inlier at 8 whose
+    /// distorted pixel lies where undistortion fails (normalized radius about
+    /// 1.8), an extreme outlier at 12 that also fails undistortion, and a
+    /// sampleable gross outlier at 16. Returns
+    /// `(world, image, k, distortion, valid indices)`.
+    fn filtered_scene() -> (
+        Vec<Vec3AF32>,
+        Vec<Vec2F32>,
+        Mat3AF32,
+        PolynomialDistortion,
+        Vec<usize>,
+    ) {
+        let (r, t) = pose_gt();
+        let distortion = PolynomialDistortion {
+            k1: -0.35,
+            k2: 0.08,
+            k3: 0.0,
+            k4: 0.0,
+            k5: 0.0,
+            k6: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        };
+        let intr = CameraIntrinsic {
+            fx: 800.0,
+            fy: 800.0,
+            cx: 640.0,
+            cy: 480.0,
+        };
+        let distort = |uv: Vec2F32| {
+            let (u, v) =
+                distort_point_polynomial(f64::from(uv.x), f64::from(uv.y), &intr, &distortion);
+            Vec2F32::new(u as f32, v as f32)
+        };
+        let good: Vec<Vec3AF32> = (0..12)
+            .map(|i| {
+                Vec3AF32::new(
+                    -0.25 + (i % 4) as f32 * 0.16,
+                    -0.2 + ((i / 4) % 3) as f32 * 0.2,
+                    if i < 6 { -0.08 } else { 0.08 },
+                )
+            })
+            .collect();
+        // World point R^T (p - t) of the camera-frame point p = z (x, 0.1, 1),
+        // for the first normalized x in [1.5, 2.5) whose distorted pixel the
+        // inverse iteration cannot undistort.
+        let world_of = |x: f32| {
+            let z = 1.5_f32;
+            let pc = [x * z - t[0], 0.1 * z - t[1], z - t[2]];
+            Vec3AF32::new(
+                r[0][0] * pc[0] + r[1][0] * pc[1] + r[2][0] * pc[2],
+                r[0][1] * pc[0] + r[1][1] * pc[1] + r[2][1] * pc[2],
+                r[0][2] * pc[0] + r[1][2] * pc[1] + r[2][2] * pc[2],
+            )
+        };
+        let fold = (0..100)
+            .map(|step| world_of(1.5 + step as f32 * 0.01))
+            .find(|&p| {
+                let pixel = distort(project_exact(&[p], &r, &t)[0]);
+                undistort_point_polynomial(pixel, &intr, &distortion).is_none()
+            })
+            .expect("a radius in [1.5, 2.5) fails undistortion");
+        let nan = Vec3AF32::new(f32::NAN, 0.0, 1.0);
+        let mut world = Vec::new();
+        let mut image = Vec::new();
+        let mut next_good = good.iter();
+        for index in 0..17 {
+            match index {
+                1 | 5 => {
+                    world.push(nan);
+                    image.push(Vec2F32::new(320.0, 240.0));
+                }
+                8 => {
+                    world.push(fold);
+                    image.push(distort(project_exact(&[fold], &r, &t)[0]));
+                }
+                12 => {
+                    world.push(Vec3AF32::new(0.1, 0.2, 0.5));
+                    image.push(Vec2F32::new(1.0e7, 1.0e7));
+                }
+                16 => {
+                    world.push(Vec3AF32::new(0.1, -0.1, 0.0));
+                    image.push(Vec2F32::new(100.0, 900.0));
+                }
+                _ => {
+                    let &p = next_good.next().unwrap();
+                    world.push(p);
+                    image.push(distort(project_exact(&[p], &r, &t)[0]));
+                }
+            }
+        }
+        let valid = (0..17).filter(|i| ![1, 5, 8, 12].contains(i)).collect();
+        (world, image, k_default(), distortion, valid)
+    }
+
+    /// Records every sample a sampler draws.
+    struct Probe {
+        rng: StdRng,
+        population: usize,
+        sample_size: usize,
+        draws: usize,
+    }
+
+    impl RunWith<StdRng> for Probe {
+        type Output = Vec<Vec<usize>>;
+
+        fn run<S: MinimalSampler<StdRng>>(mut self, mut sampler: S) -> Self::Output {
+            (0..self.draws)
+                .map(|_| {
+                    let mut out = vec![0; self.sample_size];
+                    sampler.sample(&mut self.rng, self.population, 0, &mut out);
+                    out
+                })
+                .collect()
+        }
+    }
+
+    fn assert_same_pnp(
+        a: &Result<PnPRansacResult, PnPRansacError>,
+        b: &Result<PnPRansacResult, PnPRansacError>,
+        what: &str,
+    ) {
+        match (a, b) {
+            (Ok(a), Ok(b)) => {
+                let (pa, pb) = (&a.pose, &b.pose);
+                let bits = |m: &Mat3AF32| m.to_cols_array().map(f32::to_bits);
+                assert_eq!(bits(&pa.rotation), bits(&pb.rotation), "{what}: rotation");
+                let v = |x: &Vec3AF32| [x.x, x.y, x.z].map(f32::to_bits);
+                assert_eq!(
+                    v(&pa.translation),
+                    v(&pb.translation),
+                    "{what}: translation"
+                );
+                assert_eq!(v(&pa.rvec), v(&pb.rvec), "{what}: rvec");
+                assert_eq!(
+                    pa.reproj_rmse.map(f32::to_bits),
+                    pb.reproj_rmse.map(f32::to_bits),
+                    "{what}: rmse"
+                );
+                assert_eq!(
+                    pa.num_iterations, pb.num_iterations,
+                    "{what}: pose iterations"
+                );
+                assert_eq!(pa.converged, pb.converged, "{what}: converged");
+                assert_eq!(a.inliers, b.inliers, "{what}: inliers");
+                assert_eq!(a.inlier_mask, b.inlier_mask, "{what}: mask");
+                assert_eq!(a.num_iterations, b.num_iterations, "{what}: iterations");
+                assert_eq!(
+                    format!("{:?}", a.refinement),
+                    format!("{:?}", b.refinement),
+                    "{what}: refinement"
+                );
+                assert_eq!(
+                    format!("{:?}", a.termination_reason),
+                    format!("{:?}", b.termination_reason),
+                    "{what}: reason"
+                );
+            }
+            (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}"), "{what}"),
+            _ => panic!("{what}: {a:?} vs {b:?}"),
+        }
+    }
+
+    #[test]
+    fn guided_default_matches_base_pnp() {
+        let (world, image, k, distortion, _) = filtered_scene();
+        let guidance = Guidance::default();
+        for method in [PnPMethod::AP3PDefault, PnPMethod::EPnPDefault] {
+            for distortion in [Some(&distortion), None] {
+                for seed in 0..3 {
+                    let params = RansacParams {
+                        random_seed: Some(seed),
+                        threshold: 1.0,
+                        ..RansacParams::DEFAULT
+                    };
+                    assert_same_pnp(
+                        &solve_pnp_ransac(&world, &image, &k, distortion, method.clone(), &params),
+                        &solve_pnp_ransac_guided(
+                            &world,
+                            &image,
+                            &k,
+                            distortion,
+                            method.clone(),
+                            &params,
+                            &guidance,
+                        ),
+                        &format!("{method:?} distorted={} seed={seed}", distortion.is_some()),
+                    );
+                }
+            }
+        }
+        let normalized: Vec<Vec2F32> = image
+            .iter()
+            .map(|uv| Vec2F32::new((uv.x - 640.0) / 800.0, (uv.y - 480.0) / 800.0))
+            .collect();
+        let params = RansacParams::DEFAULT_NORMALIZED;
+        assert_same_pnp(
+            &solve_pnp_ransac_normalized(&world, &normalized, PnPMethod::EPnPDefault, &params),
+            &solve_pnp_ransac_normalized_guided(
+                &world,
+                &normalized,
+                PnPMethod::EPnPDefault,
+                &params,
+                &guidance,
+            ),
+            "normalized",
+        );
+    }
+
+    #[test]
+    fn pnp_scores_require_explicit_prosac() {
+        let (world, image, k, distortion, _) = filtered_scene();
+        let scores = vec![1.0; world.len()];
+        let guidance = Guidance {
+            scores: Some(Scores::HigherIsBetter(&scores)),
+            ..Guidance::default()
+        };
+        let result = solve_pnp_ransac_guided(
+            &world,
+            &image,
+            &k,
+            Some(&distortion),
+            PnPMethod::AP3PDefault,
+            &RansacParams::DEFAULT,
+            &guidance,
+        );
+        assert!(matches!(
+            result,
+            Err(PnPRansacError::Guidance(GuidanceError::UnexpectedScores))
+        ));
+    }
+
+    #[test]
+    fn invalid_guidance_precedes_distortion_filtering() {
+        let (mut world, image, k, distortion, _) = filtered_scene();
+        world.fill(Vec3AF32::from_array([f32::NAN; 3]));
+        let guidance = Guidance {
+            sampling: Sampling::Prosac(ProsacParams::DEFAULT),
+            scores: Some(Scores::LowerIsBetter(&[])),
+        };
+        let result = solve_pnp_ransac_guided(
+            &world,
+            &image,
+            &k,
+            Some(&distortion),
+            PnPMethod::AP3PDefault,
+            &RansacParams::DEFAULT,
+            &guidance,
+        );
+        assert!(matches!(
+            result,
+            Err(PnPRansacError::Guidance(
+                GuidanceError::ScoresLengthMismatch { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn prosac_on_a_filtered_scene_samples_only_valid_indices() {
+        let (world, image, k, distortion, valid) = filtered_scene();
+        let intr = CameraIntrinsic {
+            fx: 800.0,
+            fy: 800.0,
+            cx: 640.0,
+            cy: 480.0,
+        };
+        assert!(!vec3_is_finite(world[1]) && !vec3_is_finite(world[5]));
+        assert!(undistort_point_polynomial(image[8], &intr, &distortion).is_none());
+        assert!(undistort_point_polynomial(image[12], &intr, &distortion).is_none());
+        for &index in &valid {
+            assert!(
+                undistort_point_polynomial(image[index], &intr, &distortion).is_some(),
+                "{index}"
+            );
+        }
+        // The invalid observations rank best; the valid ones follow in an
+        // order whose first four are not collinear (the scene's rows are), so
+        // PROSAC's first prefix is not degenerate.
+        let valid_order = [0, 9, 4, 13, 6, 15, 2, 11, 3, 14, 7, 10, 16];
+        let mut scores = vec![0.0; world.len()];
+        for (rank, &index) in valid_order.iter().enumerate() {
+            scores[index] = rank as f64 + 1.0;
+        }
+        let (r_gt, _) = pose_gt();
+        for lambda in [0.0, 0.5, 1.0] {
+            let guidance = Guidance {
+                sampling: Sampling::Prosac(ProsacParams {
+                    uniform_fraction: lambda,
+                    ..ProsacParams::DEFAULT
+                }),
+                scores: Some(Scores::LowerIsBetter(&scores)),
+            };
+            let plan = SamplerPlan::new(&guidance, world.len(), 4, Some(&valid)).unwrap();
+            let samples = plan.run(
+                ValidIndexSampler {
+                    valid_indices: Some(valid.clone()),
+                },
+                Probe {
+                    rng: StdRng::seed_from_u64(5),
+                    population: world.len(),
+                    sample_size: 4,
+                    draws: 300,
+                },
+            );
+            for sample in &samples {
+                assert!(sample.iter().all(|i| valid.contains(i)), "{sample:?}");
+                let mut distinct = sample.clone();
+                distinct.sort();
+                distinct.dedup();
+                assert_eq!(distinct.len(), 4, "{sample:?}");
+            }
+
+            let params = RansacParams {
+                threshold: 1.0,
+                random_seed: Some(3),
+                ..RansacParams::DEFAULT
+            };
+            let res = solve_pnp_ransac_guided(
+                &world,
+                &image,
+                &k,
+                Some(&distortion),
+                PnPMethod::EPnPDefault,
+                &params,
+                &guidance,
+            )
+            .unwrap();
+            let rot = res.pose.rotation;
+            for (i, row) in r_gt.iter().enumerate() {
+                for (j, &value) in row.iter().enumerate() {
+                    assert!((rot.col(j)[i] - value).abs() < 1e-3, "lambda {lambda}");
+                }
+            }
+            assert!(res.inlier_mask[8], "the fold-over inlier is scored");
+            let valid_support = valid.iter().filter(|&&i| res.inlier_mask[i]).count();
+            assert!(valid_support < valid.len(), "the gross outlier stays out");
+        }
+    }
+
+    #[test]
+    fn guided_rng_replays_seeded_prosac() -> Result<(), PnPRansacError> {
+        let (world, image) = grid_scene_with_outliers();
+        let k = k_default();
+        let normalized: Vec<_> = image
+            .iter()
+            .map(|p| Vec2F32::new((p.x - 640.0) / 800.0, (p.y - 480.0) / 800.0))
+            .collect();
+        let g = Guidance {
+            sampling: Sampling::Prosac(ProsacParams::DEFAULT),
+            scores: None,
+        };
+        let rng = || StdRng::seed_from_u64(7);
+        let params = RansacParams {
+            random_seed: Some(7),
+            ..RansacParams::DEFAULT
+        };
+        let method = PnPMethod::P3P;
+        let seeded =
+            solve_pnp_ransac_guided(&world, &image, &k, None, method.clone(), &params, &g)?;
+        let replay = solve_pnp_ransac_guided_with_rng(
+            &world,
+            &image,
+            &k,
+            None,
+            method.clone(),
+            &params,
+            &g,
+            &mut rng(),
+        )?;
+        assert_same_result(&seeded, &replay);
+        let params = RansacParams {
+            random_seed: Some(7),
+            ..RansacParams::DEFAULT_NORMALIZED
+        };
+        let seeded =
+            solve_pnp_ransac_normalized_guided(&world, &normalized, method.clone(), &params, &g)?;
+        let replay = solve_pnp_ransac_normalized_guided_with_rng(
+            &world,
+            &normalized,
+            method,
+            &params,
+            &g,
+            &mut rng(),
+        )?;
+        assert_same_result(&seeded, &replay);
+        Ok(())
+    }
+
+    #[test]
+    fn presorted_prosac_keeps_original_indices_after_filtering() {
+        let (world, image, k, distortion, _) = filtered_scene();
+        let scores: Vec<_> = (0..world.len()).map(|i| i as f64).collect();
+        let solve = |scores| {
+            solve_pnp_ransac_guided(
+                &world,
+                &image,
+                &k,
+                Some(&distortion),
+                PnPMethod::P3P,
+                &RansacParams {
+                    threshold: 1.0,
+                    random_seed: Some(3),
+                    ..RansacParams::DEFAULT
+                },
+                &Guidance {
+                    sampling: Sampling::Prosac(ProsacParams::DEFAULT),
+                    scores,
+                },
+            )
+        };
+        let ordered = solve(None);
+        assert!(ordered.is_ok(), "{ordered:?}");
+        let mut supplied = StdRng::seed_from_u64(3);
+        let replay = solve_pnp_ransac_guided_with_rng(
+            &world,
+            &image,
+            &k,
+            Some(&distortion),
+            PnPMethod::P3P,
+            &RansacParams {
+                threshold: 1.0,
+                random_seed: Some(50),
+                ..RansacParams::DEFAULT
+            },
+            &Guidance {
+                sampling: Sampling::Prosac(ProsacParams::DEFAULT),
+                scores: None,
+            },
+            &mut supplied,
+        );
+        assert_same_pnp(&ordered, &replay, "filtered P3P with caller RNG");
+        assert_ne!(
+            rand::Rng::next_u64(&mut supplied),
+            rand::Rng::next_u64(&mut StdRng::seed_from_u64(3))
+        );
+        assert_same_pnp(
+            &ordered,
+            &solve(Some(Scores::LowerIsBetter(&scores))),
+            "presorted P3P",
+        );
+    }
+
+    #[test]
+    fn pnp_termination_takes_lambda_from_the_plan() {
+        let scores = vec![0.0; 28];
+        let valid: Vec<usize> = (0..20).collect();
+        let params = RansacParams {
+            max_iterations: 10_000,
+            confidence: 0.9999,
+            ..RansacParams::DEFAULT
+        };
+        for (lambda, stop) in [(0.0, 19), (0.25, 88), (1.0, 19)] {
+            let guidance = Guidance {
+                sampling: Sampling::Prosac(ProsacParams {
+                    uniform_fraction: lambda,
+                    ..ProsacParams::DEFAULT
+                }),
+                scores: Some(Scores::LowerIsBetter(&scores)),
+            };
+            let plan = SamplerPlan::new(&guidance, 28, 3, Some(&valid)).unwrap();
+            let mut termination = pnp_termination(&params, 28, 20, 3, &plan);
+            termination.on_valid_best(17, 15, 1);
+            assert!(
+                !termination.done(stop - 1) && termination.done(stop),
+                "lambda {lambda}"
+            );
+            let mut full = pnp_termination(&params, 28, 20, 3, &plan);
+            full.on_valid_best(20, 20, 1);
+            assert!(full.done(1));
+            assert_eq!(full.reason(1), TerminationReason::ConfidenceReached);
+        }
+    }
+
+    #[test]
+    fn prosac_with_num_valid_equal_to_m() {
+        let (r, t) = pose_gt();
+        let good = [
+            Vec3AF32::new(0.1, 0.05, 0.0),
+            Vec3AF32::new(-0.1, 0.08, 0.05),
+            Vec3AF32::new(0.02, -0.12, -0.04),
+        ];
+        let mut world = Vec::new();
+        let mut image = Vec::new();
+        for index in 0..8 {
+            if index % 3 == 0 && index / 3 < 3 {
+                let p = good[index / 3];
+                world.push(p);
+                image.push(project_exact(&[p], &r, &t)[0]);
+            } else {
+                world.push(Vec3AF32::new(f32::NAN, 0.0, 1.0));
+                image.push(Vec2F32::new(320.0, 240.0));
+            }
+        }
+        let scores: Vec<f64> = (0..8).map(|i| i as f64).collect();
+        let guidance = Guidance {
+            sampling: Sampling::Prosac(ProsacParams::DEFAULT),
+            scores: Some(Scores::LowerIsBetter(&scores)),
+        };
+        let res = solve_pnp_ransac_guided(
+            &world,
+            &image,
+            &k_default(),
+            None,
+            PnPMethod::AP3PDefault,
+            &RansacParams::DEFAULT,
+            &guidance,
+        );
+        assert!(
+            matches!(res, Ok(_) | Err(PnPRansacError::InsufficientInliers { .. })),
+            "{res:?}"
+        );
     }
 }

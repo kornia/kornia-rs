@@ -187,11 +187,13 @@ mod tests {
             };
             let src = Image::<u8, C>::new(size, pattern_u8(w * h * C)).unwrap();
             let mut cpu_dst = Image::<u8, C>::from_size_val(size, 0).unwrap();
-            crate::warp::warp_affine_u8(&src, &mut cpu_dst, m).unwrap();
+            crate::warp::warp_affine_u8(&src, &mut cpu_dst, m, InterpolationMode::Bilinear)
+                .unwrap();
 
             let d_src = src.to_cuda(stream).unwrap();
             let mut d_dst = Image::<u8, C>::zeros_cuda(size, stream).unwrap();
-            crate::warp::warp_affine_u8(&d_src, &mut d_dst, m).unwrap();
+            crate::warp::warp_affine_u8(&d_src, &mut d_dst, m, InterpolationMode::Bilinear)
+                .unwrap();
 
             assert_eq!(
                 d_dst.to_host_owned().unwrap().as_slice(),
@@ -233,11 +235,13 @@ mod tests {
             };
             let src = Image::<u8, C>::new(size, pattern_u8(w * h * C)).unwrap();
             let mut cpu_dst = Image::<u8, C>::from_size_val(size, 0).unwrap();
-            crate::warp::warp_perspective_u8(&src, &mut cpu_dst, m).unwrap();
+            crate::warp::warp_perspective_u8(&src, &mut cpu_dst, m, InterpolationMode::Bilinear)
+                .unwrap();
 
             let d_src = src.to_cuda(stream).unwrap();
             let mut d_dst = Image::<u8, C>::zeros_cuda(size, stream).unwrap();
-            crate::warp::warp_perspective_u8(&d_src, &mut d_dst, m).unwrap();
+            crate::warp::warp_perspective_u8(&d_src, &mut d_dst, m, InterpolationMode::Bilinear)
+                .unwrap();
 
             assert_eq!(
                 d_dst.to_host_owned().unwrap().as_slice(),
@@ -423,7 +427,13 @@ mod bench_probe {
             0,
         )
         .unwrap();
-        crate::warp::warp_affine_u8(&src, &mut cpu_dst, &m).unwrap();
+        crate::warp::warp_affine_u8(
+            &src,
+            &mut cpu_dst,
+            &m,
+            crate::interpolation::InterpolationMode::Bilinear,
+        )
+        .unwrap();
 
         let d_src = src.to_cuda(&stream).unwrap();
         let mut d_dst = Image::<u8, 2>::zeros_cuda(
@@ -434,7 +444,13 @@ mod bench_probe {
             &stream,
         )
         .unwrap();
-        crate::warp::warp_affine_u8(&d_src, &mut d_dst, &m).unwrap();
+        crate::warp::warp_affine_u8(
+            &d_src,
+            &mut d_dst,
+            &m,
+            crate::interpolation::InterpolationMode::Bilinear,
+        )
+        .unwrap();
         assert_eq!(
             d_dst.to_host_owned().unwrap().as_slice(),
             cpu_dst.as_slice()

@@ -7,6 +7,12 @@ use ptx_gate::{gate, FMA_ALLOWED, FMA_OP, REQNTID};
 
 const HEAD: &str = ".version 6.3\n.target sm_75\n.address_size 64\n";
 
+#[test]
+fn min_sm_matches_the_ptx_target() {
+    let (major, minor) = kornia_oxide_kernels::MIN_SM;
+    assert_eq!(format!("sm_{major}{minor}"), ptx_gate::ARCH);
+}
+
 fn entry(name: &str, body: &str) -> String {
     bounded_entry(name, ".reqntid 256, 1, 1\n", body)
 }

@@ -13,6 +13,7 @@ Each test class prints a one-line parity summary so a single
 inlier-set parity table + timings) without extra tooling.
 
 Run all:        pytest -s kornia-py/benchmarks/test_ransac_bench.py
+Run PROSAC:     RAYON_NUM_THREADS=1 pytest -s kornia-py/benchmarks/test_ransac_bench.py -k prosac
 Run quality:    pytest -s kornia-py/benchmarks/test_ransac_bench.py -k Quality
 Run timings:    pytest -q kornia-py/benchmarks/test_ransac_bench.py \\
                        --benchmark-only --benchmark-columns=mean,stddev,rounds
@@ -652,3 +653,91 @@ class TestHomographyMultiSeed:
         assert rep["jaccard"].mean() >= 0.95, (
             f"mean H Jaccard {rep['jaccard'].mean():.3f}"
         )
+
+
+def _prosac_calls(model, n_inliers=300, n_outliers=200):
+    """Same imperfect best-first ranking, threshold and cap for both libraries."""
+    from functools import partial
+
+    if model == "PnP":
+        from bench_pnp_ransac_cv2 import make_scene
+
+        a, b, k, _, _ = make_scene(n_inliers, n_outliers, seed=7)
+    else:
+        generate = make_planar_two_view if model == "H" else make_two_view
+        pairs = generate(n_inliers, n_outliers, seed=7)
+        a, b = pairs[:, :2], pairs[:, 2:]
+        k = np.array([[500., 0., 320.], [0., 500., 240.], [0., 0., 1.]])
+    truth = np.arange(len(a)) < n_inliers
+    quality = np.random.default_rng(42).random(len(a)) + 0.3 * truth
+    order = np.argsort(-quality)
+    a, b = np.ascontiguousarray(a[order]), np.ascontiguousarray(b[order])
+    threshold = 2.0 if model == "PnP" else 1.0
+    kw = dict(sampling=k3d.Sampling.prosac(), max_iterations=100, confidence=0.999)
+    params = cv2.UsacParams()
+    params.sampler = cv2.SAMPLING_PROSAC
+    params.isParallel = False
+    params.threshold = threshold
+    params.maxIterations = kw["max_iterations"]
+    params.confidence = kw["confidence"]
+    if model == "PnP":
+        ours = partial(k3d.solve_pnp_ransac, a, b, k, threshold=threshold, **kw)
+        reference = partial(cv2.solvePnPRansac, a, b, k, None, params=params)
+    else:
+        kw["ransac_threshold"] = threshold
+        if model == "F":
+            ours = partial(k3d.find_fundamental, a, b, **kw)
+            reference = partial(cv2.findFundamentalMat, a, b, params)
+        elif model == "E":
+            ours = partial(k3d.find_essential, a, b, k, **kw)
+            reference = partial(cv2.findEssentialMat, a, b, k, k, None, None, params)
+        else:
+            ours = partial(k3d.find_homography, a, b, method=8, **kw)
+            reference = partial(cv2.findHomography, a, b, params)
+    return ours, reference, truth[order]
+
+
+@pytest.fixture(scope="module")
+def single_thread_cv():
+    previous = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        yield
+    finally:
+        cv2.setNumThreads(previous)
+
+
+@pytest.mark.usefixtures("single_thread_cv")
+@pytest.mark.parametrize("model", ["F", "E", "H", "PnP"])
+def test_prosac_quality(model):
+    ours, reference, truth = _prosac_calls(model)
+    if model == "PnP":
+        mask = ours()[2]
+        ok, _, _, _, indices = reference()
+        assert ok
+        ref_mask = np.zeros_like(truth)
+        ref_mask[indices.ravel()] = True
+    else:
+        matrix, mask = ours()
+        _, ref_mask = reference()
+        ref_mask = ref_mask.ravel()
+        if model == "H":
+            # Fitted with the same 500 ranked observations and 1 px threshold.
+            expected = np.array([
+                [1.19999812, 0.05000713, 6.99955306],
+                [0.02999824, 0.95000523, -3.00028850],
+                [0.000499994, -0.000199985, 1.0],
+            ])
+            np.testing.assert_allclose(matrix / matrix[2, 2], expected, atol=5e-4)
+    agreement = jaccard(mask, ref_mask)
+    print(f"{model} PROSAC Jaccard {agreement:.4f}, vs truth "
+          f"{jaccard(mask, truth):.4f} / {jaccard(ref_mask, truth):.4f}")
+    assert min(agreement, jaccard(mask, truth), jaccard(ref_mask, truth)) >= 0.95
+
+
+@pytest.mark.usefixtures("single_thread_cv")
+@pytest.mark.parametrize("model", ["F", "E", "H", "PnP"])
+@pytest.mark.parametrize("backend", ["kornia", "opencv"])
+def test_prosac_bench(benchmark, model, backend):
+    ours, reference, _ = _prosac_calls(model)
+    benchmark(ours if backend == "kornia" else reference)

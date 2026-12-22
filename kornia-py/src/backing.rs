@@ -183,6 +183,11 @@ pub enum BorrowGuard {
         /// Held only for its `Drop`.
         _dl_managed: Option<crate::dlpack::DlManagedOwner>,
     },
+    /// Borrowed read-only Arrow `Image<u8, C>` keeping its Arrow buffer alive until drop.
+    #[cfg(feature = "arrow")]
+    Arrow {
+        _keep: Box<dyn std::any::Any + Send + Sync>,
+    },
 }
 impl Drop for BorrowGuard {
     fn drop(&mut self) {

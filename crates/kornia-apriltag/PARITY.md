@@ -20,7 +20,7 @@ Key C files: `apriltag.c`, `apriltag_quad_thresh.c`, `common/image_u8.c`, `commo
 | `fit_quads` / `do_quad_task` | `quad.rs:121` `fit_quads` | MATCH | Same bounding-box, area, angle checks |
 | `homography_compute2` (apriltag.c:439) | `kornia_3d::pose::homography_4pt2d` | **DIVERGENCE D5** | C uses Gaussian elimination. Rust uses a Hartley-normalized closed form and stores the result in `f32`. |
 | `quad_update_homographies` (apriltag.c:506) | `quad.rs` `Quad::update_homographies` | MATCH | Both pair `(-1,-1),(1,-1),(1,1),(-1,1)` with the image corners in the same order. |
-| `refine_edges` (apriltag.c:761) | `decoder.rs:424` `refine_edges` | **DIVERGENCE D4** | Search range differs: C uses `quad_decimate+1=3`, Rust hardcodes `RANGE=2.0` |
+| `refine_edges` (apriltag.c:761) | `decoder.rs:424` `refine_edges` | **DIVERGENCE D7** | Sampling differs: C interpolates, Rust reads the nearest pixel. The search range (D4) now matches |
 | `graymodel_add` / `graymodel_solve` | `decoder.rs:36` `GrayModel::add/solve` | MATCH (intentional) | Upper-triangle skip and Cholesky solver match legacy C behavior (documented in comments) |
 | `sharpen` (apriltag.c:553) | `decoder.rs:817` `sharpen` | MATCH | Identical Laplacian kernel `[0,-1,0,-1,4,-1,0,-1,0]`; same formula |
 | `quad_decode` (apriltag.c:598) | `decoder.rs:599` `quad_decode` | MATCH | Same border-sampling patterns, bilinear interpolation, gray model threshold |
@@ -105,7 +105,9 @@ This is documented as an intentional omission for the initial implementation.
 
 ---
 
-### D4. `refine_edges` search range (MEDIUM)
+### D4. `refine_edges` search range (FIXED)
+
+Fixed: the range is now `downscale_factor + 1`, as in C. The text below describes the earlier code.
 
 **C behavior** (`apriltag.c:811`):
 ```c
@@ -159,6 +161,15 @@ approximation only diverges for strongly perspective-skewed overlapping quads.
 Exact SAT-based quad overlap (~25 lines) is the upgrade path if a parity count
 mismatch ever appears on skewed repeated-tag scenes.
 
+---
+
+### D7. `refine_edges` sampling (MEDIUM)
+
+C interpolates bilinearly between pixels since version 3.4.3. Rust reads the nearest pixel, as C
+did before, which gives less accurate corners on synthetic images. See cause 2 in #1819.
+
+---
+
 ## Intentional Omissions
 
 | Feature | C | Rust | Rationale |
@@ -187,8 +198,8 @@ confirmed to match:
 - **Gradient cluster key ordering**: `(min(a,b), max(a,b))` in both
 - **Corner-to-tag-space mapping**: `(-1,-1),(1,-1),(1,1),(-1,1)` in both
 - **decode_sharpening**: default 0.25 in both
-- **refine_edges**: enabled by default in both; same bilinear interpolation; same weight function
-  `(g2-g1)²`; same centroid line-fitting at the end
+- **refine_edges**: enabled by default in both; same weight function `(g2-g1)²`; same centroid
+  line-fitting in `f64` at the end (the sampling differs, see D7)
 - **GrayModel A-matrix**: lower-triangle fill only (upper-triangle skip to match C legacy)
 - **GrayModel solver**: Cholesky on 3×3 SPD matrix (explicitly chosen to match C `matd_chol`)
 - **Sharpen kernel**: `[0,-1,0,-1,4,-1,0,-1,0]` Laplacian; same boundary clipping
@@ -206,6 +217,6 @@ Ordered by impact on numeric parity:
 |---|---|---|
 | 1 | **D1** Decimation pixel selection | HIGH — 1-pixel offset shifts all corner estimates |
 | 2 | **D2** Decimation output dimensions | LOW — only affects odd-dimension images |
-| 3 | **D4** refine_edges range | MEDIUM — sub-pixel corner shift; 17 vs 25 search steps |
+| 3 | **D7** refine_edges sampling | MEDIUM — less accurate corners on synthetic images |
 | 4 | **D5** Homography solver and output precision | LOW — rounding and rejection of degenerate quads |
 | — | **O1** quad_sigma omission | No fix needed; pin to 0 in C parity binary |

@@ -42,17 +42,6 @@ pub(super) fn first_diff(a: &TsdfVolume, b: &TsdfVolume, names: [&str; 2]) -> Op
     None
 }
 
-/// A shared 4-worker pool: `Simd` runs one block per task inside it.
-fn shared_pool() -> &'static crate::parallel::ThreadPool {
-    static POOL: std::sync::OnceLock<crate::parallel::ThreadPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        crate::parallel::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .expect("rayon pool")
-    })
-}
-
 /// Integrates `steps` into fresh volumes with `Scalar`, `Simd` outside a
 /// pool (serial NEON) and `Simd` inside one (parallel), and checks the
 /// counters of every step and the final bits match; returns the voxel
@@ -508,9 +497,7 @@ fn pool(
 fn tsdf_corrupt_page_table_errors_in_both_kernels() -> R {
     let cam = pinhole(32, 24, 30.0, (0.1, 4.0));
     let d = render(&cam, &Pose3d::IDENTITY, &[tilted_plane()]);
-    let pool = crate::parallel::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .build()?;
+    let pool = shared_pool();
     for kernel in [TsdfKernel::Scalar, TsdfKernel::Simd] {
         let mut vol = volume(256);
         let mut ws = TsdfWorkspace::new(kernel);
@@ -532,15 +519,9 @@ mod fp_env {
     use super::*;
     use std::sync::Mutex;
 
-    /// Sets FPCR RMode = round-towards-zero on the calling thread.
-    #[allow(unsafe_code)]
+    /// Sets FPCR RMode = round-towards-zero on this worker, for its lifetime.
     fn round_to_zero() {
-        // SAFETY: reads FPCR, then sets RMode on this (pool worker) thread only.
-        unsafe {
-            let old: u64;
-            std::arch::asm!("mrs {}, fpcr", out(reg) old);
-            std::arch::asm!("msr fpcr, {}", in(reg) old | (0b11 << 22));
-        }
+        set_fp_env(0b11 << 22);
     }
 
     /// `integrate` on worker 0 of `pool` (the caller thread is default).

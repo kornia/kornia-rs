@@ -40,7 +40,7 @@
 
 use crate::{
     param::{Param, ParamError},
-    Mat3AF32, Mat3F64, Mat4F32, Mat4F64, QuatF32, QuatF64, Vec3AF32, Vec3F64,
+    Mat3AF32, Mat3F64, Mat4F32, Mat4F64, QuatF32, QuatF64, RotationError, Vec3AF32, Vec3F64,
 };
 // `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
 #[cfg(not(feature = "std"))]
@@ -54,6 +54,10 @@ const SMALL_ANGLE_EPSILON_F64: f64 = 1.0e-10;
 /// In f32, `1.0 - cos(θ)` cancels to 0.0 for θ < 1e-4. Below θ² = 1e-2 (θ < 0.1 rad),
 /// 4th-order Taylor series avoids cancellation with truncation error (< 1e-9) well below f32::EPSILON.
 pub(crate) const JACOBIAN_TAYLOR_THRESHOLD_F32: f32 = 1.0e-2;
+
+/// `max |RᵀR - I|` above which [`SO3F64::try_from_matrix`] projects onto `SO(3)` first.
+/// Below it the quaternion extraction error is at most of the same order, so the SVD is skipped.
+const TRY_FROM_MATRIX_PROJECT_THRESHOLD: f64 = 1.0e-12;
 
 /// A 3D rotation, stored as a unit quaternion.
 ///
@@ -507,6 +511,62 @@ impl SO3F64 {
         Self {
             q: QuatF64::from_mat3(mat),
         }
+    }
+
+    /// Create from a 3x3 matrix after checking it is a proper rotation within `tol`.
+    ///
+    /// The checks are those of [`Mat3F64::is_rotation`]: `max |RᵀR - I| <= tol`, `det R > 0` and
+    /// `|det R - 1| <= tol`. When `max |RᵀR - I|` is above `1e-12`, `mat` is first replaced by
+    /// [`Mat3F64::nearest_rotation`] so that drift within `tol` does not bias the quaternion. Like
+    /// [`SO3F64::from_matrix`], it chooses one of the two quaternions of the rotation.
+    ///
+    /// `tol` is meant to be much smaller than 1, e.g. `1e-9` for a matrix built with `f64`
+    /// arithmetic. A large tolerance accepts matrices far from any rotation:
+    /// `diag(2, 2, 0.25)` passes at `tol = 3.0`.
+    ///
+    /// # Arguments
+    ///
+    /// * `mat` - Candidate rotation matrix.
+    /// * `tol` - Finite, non-negative bound on both `max |RᵀR - I|` and `|det R - 1|`.
+    ///
+    /// # Returns
+    ///
+    /// The rotation, with a unit quaternion.
+    ///
+    /// # Errors
+    ///
+    /// - [`RotationError::InvalidTolerance`] if `tol` is negative or not finite.
+    /// - [`RotationError::NotOrthonormal`] if `max |RᵀR - I| > tol` or `mat` is not finite.
+    /// - [`RotationError::NotProper`] if `det R` is non-finite, `det R <= 0` (at any `tol`, e.g.
+    ///   a reflection or singular matrix), or `|det R - 1| > tol`.
+    /// - [`RotationError::ProjectionFailed`] if `max |RᵀR - I| > 1e-12` and
+    ///   [`Mat3F64::nearest_rotation`] does not converge.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use kornia_algebra::{Mat3F64, RotationError, SO3F64, Vec3F64};
+    ///
+    /// let r = SO3F64::try_from_matrix(&Mat3F64::IDENTITY, 1e-12)?;
+    /// assert_eq!(r, SO3F64::IDENTITY);
+    /// let reflection = Mat3F64::from_diagonal(Vec3F64::new(1.0, 1.0, -1.0));
+    /// assert!(matches!(
+    ///     SO3F64::try_from_matrix(&reflection, 1e-9),
+    ///     Err(RotationError::NotProper { .. })
+    /// ));
+    /// # Ok::<(), RotationError>(())
+    /// ```
+    pub fn try_from_matrix(mat: &Mat3F64, tol: f64) -> Result<Self, RotationError> {
+        let max_error = mat.validate_rotation(tol)?;
+        let rot = if max_error > TRY_FROM_MATRIX_PROJECT_THRESHOLD {
+            mat.nearest_rotation()
+                .ok_or(RotationError::ProjectionFailed)?
+        } else {
+            *mat
+        };
+        Ok(Self {
+            q: QuatF64::from_mat3(&rot).normalize(),
+        })
     }
 
     /// Create from the rotation nearest to `mat` ([`Mat3F64::nearest_rotation`]).
@@ -1645,6 +1705,119 @@ mod tests_f64 {
                 );
             }
         }
+    }
+
+    #[test]
+    fn try_from_matrix_recovers_rotations() -> Result<(), RotationError> {
+        assert_eq!(
+            SO3F64::try_from_matrix(&Mat3F64::IDENTITY, 0.0)?,
+            SO3F64::IDENTITY
+        );
+        let rot_z90 = Mat3F64::from_rows_array(&[0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        let r = SO3F64::try_from_matrix(&rot_z90, 1e-12)?;
+        assert_mat_eq(&r.matrix(), &rot_z90, EPS);
+        // Generic, tiny and near-pi angles.
+        for w in [
+            Vec3F64::new(0.4, -0.1, 0.8),
+            Vec3F64::new(1e-8, -2e-8, 3e-8),
+            Vec3F64::new(0.0, core::f64::consts::PI - 1e-5, 0.0),
+        ] {
+            let expected = SO3F64::exp(w).matrix();
+            let r = SO3F64::try_from_matrix(&expected, 1e-12)?;
+            assert_mat_eq(&r.matrix(), &expected, EPS);
+            assert!((r.q.length() - 1.0).abs() < 1e-14);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn try_from_matrix_projects_drift_within_tolerance() -> Result<(), RotationError> {
+        // Uniform scale: the nearest rotation is the unscaled one.
+        let rot = SO3F64::exp(Vec3F64::new(0.3, -0.5, 0.8)).matrix();
+        let r = SO3F64::try_from_matrix(&(rot * 1.0002), 1e-3)?;
+        assert_mat_eq(&r.matrix(), &rot, 1e-12);
+        assert!((r.q.length() - 1.0).abs() < 1e-14);
+
+        // Shear [[1, s], [0, 1]] in the xy-block: its nearest rotation is about +z by
+        // -atan(s / 2) (the polar factor of a 2x2 shear).
+        let s = 5e-4;
+        let sheared = Mat3F64::from_rows_array(&[1.0, s, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let expected = SO3F64::exp(Vec3F64::new(0.0, 0.0, -(s / 2.0).atan())).matrix();
+        let r = SO3F64::try_from_matrix(&sheared, 1e-3)?;
+        assert_mat_eq(&r.matrix(), &expected, 1e-12);
+        assert!((r.q.length() - 1.0).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn try_from_matrix_rejects_invalid_inputs() {
+        // Reflections, at a small and at a large tolerance.
+        let reflection = Mat3F64::from_diagonal(Vec3F64::new(1.0, 1.0, -1.0));
+        for tol in [1e-9, 2.5] {
+            assert_eq!(
+                SO3F64::try_from_matrix(&reflection, tol),
+                Err(RotationError::NotProper { det: -1.0 })
+            );
+        }
+        assert_eq!(
+            SO3F64::try_from_matrix(&(Mat3F64::IDENTITY * -1.0), 1e-9),
+            Err(RotationError::NotProper { det: -1.0 })
+        );
+        // Positive |det - 1| > tol, singular det = 0, and det overflow past NotOrthonormal.
+        assert!(matches!(
+            SO3F64::try_from_matrix(&(Mat3F64::IDENTITY * 1.01), 0.025),
+            Err(RotationError::NotProper { det }) if (det - 1.030301).abs() < 1e-12
+        ));
+        assert_eq!(
+            SO3F64::try_from_matrix(&Mat3F64::ZERO, 1.5),
+            Err(RotationError::NotProper { det: 0.0 })
+        );
+        assert_eq!(
+            SO3F64::try_from_matrix(&(Mat3F64::IDENTITY * 1e110), 1e250),
+            Err(RotationError::NotProper { det: f64::INFINITY })
+        );
+
+        // Scale, shear and the zero matrix, with max |RᵀR - I| pinned.
+        let cases = [
+            (Mat3F64::IDENTITY * 1.05, 0.1025),
+            (
+                Mat3F64::from_rows_array(&[1.0, 0.1, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                0.1,
+            ),
+            (Mat3F64::ZERO, 1.0),
+        ];
+        for (m, expected) in cases {
+            match SO3F64::try_from_matrix(&m, 1e-3) {
+                Err(RotationError::NotOrthonormal { max_error }) => {
+                    assert!((max_error - expected).abs() < 1e-12, "{max_error}")
+                }
+                other => panic!("expected NotOrthonormal, got {other:?}"),
+            }
+        }
+
+        // Non-finite entries and overflow in RᵀR.
+        let mut with_nan = Mat3F64::IDENTITY;
+        with_nan.z_axis.x = f64::NAN;
+        for m in [with_nan, Mat3F64::IDENTITY * 1e200] {
+            assert_eq!(
+                SO3F64::try_from_matrix(&m, 1e-3),
+                Err(RotationError::NotOrthonormal {
+                    max_error: f64::INFINITY
+                })
+            );
+        }
+
+        // Invalid tolerances.
+        for tol in [-1e-6, f64::INFINITY] {
+            assert_eq!(
+                SO3F64::try_from_matrix(&Mat3F64::IDENTITY, tol),
+                Err(RotationError::InvalidTolerance { tol })
+            );
+        }
+        assert!(matches!(
+            SO3F64::try_from_matrix(&Mat3F64::IDENTITY, f64::NAN),
+            Err(RotationError::InvalidTolerance { tol }) if tol.is_nan()
+        ));
     }
 
     #[test]

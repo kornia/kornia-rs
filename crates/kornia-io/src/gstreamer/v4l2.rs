@@ -3,7 +3,7 @@ use std::any::Any;
 use crate::stream::{
     camera::{CameraCapture, CameraCaptureConfig},
     error::StreamCaptureError,
-    quote_pipeline_value,
+    quote_pipeline_value, CAMERA_SINK,
 };
 
 use kornia_image::ImageSize;
@@ -121,6 +121,6 @@ pub fn v4l2_camera_pipeline_description(
     };
 
     Ok(format!(
-        "v4l2src device={device} {video_resize}! videorate ! video/x-raw,framerate={fps}/1 ! videoconvert ! video/x-raw,format=RGB ! appsink name=sink"
+        "v4l2src device={device} {video_resize}! videorate ! video/x-raw,framerate={fps}/1 ! videoconvert ! video/x-raw,format=RGB ! {CAMERA_SINK}"
     ))
 }

@@ -1,7 +1,10 @@
 use argh::FromArgs;
 use std::path::PathBuf;
 
-use kornia::k3d;
+use kornia::k3d::{
+    self,
+    io::colmap::{CameraModelId, ColmapCamera},
+};
 
 #[derive(FromArgs)]
 /// Read a COLMAP database and log it to Rerun
@@ -65,15 +68,94 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 panic!("Camera with id {0} not found", image.camera_id);
             });
 
+        let [fx, fy, cx, cy] = intrinsics(camera)?.map(|v| v as f32);
         rec.log(
             format!("camera_{i}/image"),
             &rerun::Pinhole::from_focal_length_and_resolution(
-                [camera.params[0] as f32, camera.params[1] as f32],
+                [fx, fy],
                 [camera.width as f32, camera.height as f32],
             )
-            .with_principal_point([camera.params[2] as f32, camera.params[3] as f32]),
+            .with_principal_point([cx, cy]),
         )?;
     }
 
     Ok(())
+}
+
+/// `[fx, fy, cx, cy]` of a camera. The view is a pinhole, so the distortion is left out.
+///
+/// Models with one focal length store it once: `f, cx, cy, ...`.
+fn intrinsics(camera: &ColmapCamera) -> Result<[f64; 4], String> {
+    use CameraModelId::*;
+    match (&camera.model_id, camera.params.as_slice()) {
+        (
+            CameraModelSimplePinhole
+            | CameraModelSimplifiedRadial
+            | CameraModelRadial
+            | CameraModelSimpleRadialFisheye
+            | CameraModelRadialFisheye,
+            &[f, cx, cy, ..],
+        ) => Ok([f, f, cx, cy]),
+        (
+            CameraModelPinhole
+            | CameraModelOpenCV
+            | CameraModelOpenCVFisheye
+            | CameraModelFullOpenCV
+            | CameraModelFOV
+            | CameraModelThinPrismFisheye,
+            &[fx, fy, cx, cy, ..],
+        ) => Ok([fx, fy, cx, cy]),
+        _ => Err(format!("no pinhole intrinsics in {camera:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use CameraModelId::*;
+
+    fn camera(model_id: CameraModelId, params: &[f64]) -> ColmapCamera {
+        ColmapCamera {
+            camera_id: 1,
+            model_id,
+            width: 1036,
+            height: 790,
+            params: params.to_vec(),
+        }
+    }
+
+    #[test]
+    fn reads_the_focal_lengths_and_principal_point_of_every_model() {
+        let one_focal = [829.0, 518.0, 395.0, 0.01, 0.02];
+        for (model, n) in [
+            (CameraModelSimplePinhole, 3),
+            (CameraModelSimplifiedRadial, 4),
+            (CameraModelRadial, 5),
+            (CameraModelSimpleRadialFisheye, 4),
+            (CameraModelRadialFisheye, 5),
+        ] {
+            let camera = camera(model, &one_focal[..n]);
+            assert_eq!(intrinsics(&camera), Ok([829.0, 829.0, 518.0, 395.0]));
+        }
+        let mut two_focals = [0.01; 12];
+        two_focals[..4].copy_from_slice(&[829.0, 831.0, 518.0, 395.0]);
+        for (model, n) in [
+            (CameraModelPinhole, 4),
+            (CameraModelOpenCV, 8),
+            (CameraModelOpenCVFisheye, 8),
+            (CameraModelFullOpenCV, 12),
+            (CameraModelFOV, 5),
+            (CameraModelThinPrismFisheye, 12),
+        ] {
+            let camera = camera(model, &two_focals[..n]);
+            assert_eq!(intrinsics(&camera), Ok([829.0, 831.0, 518.0, 395.0]));
+        }
+    }
+
+    #[test]
+    fn a_camera_without_enough_parameters_is_an_error() {
+        assert!(intrinsics(&camera(CameraModelSimplePinhole, &[829.0, 518.0])).is_err());
+        assert!(intrinsics(&camera(CameraModelPinhole, &[829.0, 518.0, 395.0])).is_err());
+        assert!(intrinsics(&camera(CameraModelInvalid, &[829.0; 4])).is_err());
+    }
 }

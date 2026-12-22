@@ -32,6 +32,9 @@
 //!                                            [--features 500] [--fast] [--ratio 0.8]
 //! ```
 
+// New in Rust 1.98; moving to `as_chunks` is a separate change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     linux::demo()

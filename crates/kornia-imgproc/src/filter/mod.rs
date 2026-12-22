@@ -16,11 +16,11 @@ pub use ops::*;
 mod separable_filter;
 pub use separable_filter::*;
 
-/// Bilateral filter (cv2-byte-exact).
+/// Bilateral filter (see module docs).
 pub mod bilateral;
 pub use bilateral::bilateral_filter;
 
-/// Median blur (cv2/VPI-byte-exact).
+/// Median blur.
 pub mod median;
 pub use median::{median_blur, MedianBlur};
 

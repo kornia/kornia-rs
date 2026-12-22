@@ -114,6 +114,8 @@ A subset of the full rust API is exposed. See the [kornia documentation](https:/
 
 The `kornia-rs` library is thread-safe for use under the free-threaded Python build.
 
+Prebuilt wheels are published on PyPI for Linux, macOS, and Windows. Installing from the source distribution (`sdist`) requires a current stable Rust toolchain, a C compiler, `nasm`, and `cmake`, and builds CPU-only by default (GPU/CUDA support is enabled in the published Linux wheels).
+
 ### System Dependencies (Optional)
 
 Depending on the features you want to use, you might need to install the following dependencies in your system:
@@ -531,7 +533,7 @@ works without the project's rules.
 
 **Every change:**
 
-1. Ask to be assigned to the issue and wait until a core maintainer assigns it to you
+1. Ask to be assigned to the issue and wait until a core maintainer or their agent assigns it to you
    (required, AI_POLICY.md section 6), then link it. Tell the agent the issue number and which
    skills apply (`AGENTS.md` lists when to read each).
 2. Before opening the PR run the local checks for your change (`pixi run pr-check` for Rust, or `pixi run skills-check` for docs/skills-only; see `kornia-workflow`), then have the agent self-review

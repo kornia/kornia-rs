@@ -74,6 +74,23 @@ pub fn from_video_path<P: AsRef<std::path::Path>>(
 
 #[cfg(feature = "gstreamer")]
 /// Loads a video file and samples frames according to `sampling`.
+///
+/// Returned timestamps are whole seconds from frame PTS, with an index-based
+/// estimate at the negotiated rate (or 30 FPS) when PTS is missing.
+///
+/// # Arguments
+///
+/// * `path` - Path to the input video.
+/// * `sampling` - Strategy for choosing frames from the stream.
+///
+/// # Returns
+///
+/// A `VideoSample<N>` containing up to `N` selected frames and their timestamps.
+///
+/// # Errors
+///
+/// Returns a `VideoError` if creating or starting the reader, grabbing or
+/// converting a frame, or closing the reader fails.
 pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
     path: P,
     sampling: VideoSamplingMethod,
@@ -86,7 +103,7 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
         .start()
         .map_err(|_| VideoError::VideoReaderStart)?;
 
-    let fps = video_reader.get_fps().map(|f| f.round() as u32);
+    let mut fallback_fps = None;
     let duration = video_reader.get_duration().map(|d| d.as_secs() as u32);
 
     let mut all_frames = Vec::new();
@@ -116,7 +133,10 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
     // Read frames until the reader reports end-of-stream or a pipeline error.
     loop {
         match video_reader.try_grab_rgb8() {
-            Ok(Grab::Frame(gst_image)) => {
+            Ok(Grab::Frame {
+                image: gst_image,
+                pts,
+            }) => {
                 use kornia_image::Image;
 
                 // Convert kornia_image::allocator::host_alloc() image to target allocator
@@ -126,18 +146,19 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
                 let img = Image::<u8, 3>::from_size_slice(size, gst_data)
                     .map_err(VideoError::KorniaImage)?;
 
-                // Get current position for timestamp - using frame index as fallback
-                let current_pos = video_reader
-                    .get_pos()
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or_else(|| {
-                        // Fallback: estimate based on frame index and fps
-                        if let Some(fps_val) = fps {
-                            (frame_idx as u64 * 1_000_000_000) / fps_val as u64
-                        } else {
-                            frame_idx as u64 * 33_333_333 // Assume 30fps
-                        }
-                    });
+                // Pipeline position can be several queued frames ahead of this sample.
+                let current_pos = match pts {
+                    Some(timestamp) => timestamp.as_nanos() as u64,
+                    None => {
+                        let rate = *fallback_fps.get_or_insert_with(|| {
+                            video_reader
+                                .get_fps()
+                                .filter(|rate| *rate > 0.0)
+                                .unwrap_or(30.0)
+                        });
+                        (frame_idx as f64 * 1_000_000_000.0 / rate) as u64
+                    }
+                };
 
                 if collect_all {
                     all_frames.push(img);
@@ -298,11 +319,11 @@ pub fn from_video_path<const N: usize, P: AsRef<std::path::Path>>(
         .map_err(|_| VideoError::VideoReaderClose)?;
 
     log::debug!(
-            "Video loaded with kornia-io: sampled frames = {}, total frames processed = {}, duration = {:?} seconds, fps = {:?}",
+            "Video loaded with kornia-io: sampled frames = {}, total frames processed = {}, duration = {:?} seconds, fallback fps = {:?}",
             frames.len(),
             if collect_all { all_frames.len() } else { frame_idx },
             duration,
-            fps
+            fallback_fps
         );
 
     // Log summary of all sampled frames

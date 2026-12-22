@@ -17,13 +17,16 @@
 //! express the alternated, event-timed min-of-rounds protocol. Arguments
 //! (cargo passes `--bench`) are ignored.
 
-use std::{sync::Arc, time::Instant};
+use std::{hint::black_box, sync::Arc, time::Instant};
 
 use cudarc::driver::{sys::CUevent_flags, CudaContext, CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::{
-    color::gray_from_rgb_u8,
-    cuda::color::{gray::launch_gray_from_rgb_u8, CudaColorError},
+    color::{bgr_from_rgb, gray_from_rgb_u8, sepia_from_rgb_u8},
+    cuda::color::{
+        gray::launch_gray_from_rgb_u8, misc::launch_sepia_from_rgb_u8,
+        swizzle::launch_bgr_from_rgb_u8, CudaColorError,
+    },
 };
 
 const WARMUP: u32 = 50;
@@ -76,7 +79,57 @@ const fn gray(size: (usize, usize)) -> Case {
     }
 }
 
-const CASES: &[Case] = &[gray((320, 240)), gray((1920, 1080)), gray((3840, 2160))];
+const fn sepia(size: (usize, usize)) -> Case {
+    Case {
+        op: "sepia_from_rgb_u8",
+        size,
+        in_ch: 3,
+        bytes_per_px: 6,
+        cpu: |size, input| cpu_op::<3, 3>(size, input, sepia_from_rgb_u8),
+        gpu: |stream, src, dst, size| {
+            launch_sepia_from_rgb_u8(stream, src, dst, size.width * size.height)
+        },
+    }
+}
+
+/// CPU reference: `bgr_from_rgb` on a `size` image.
+fn bgr_cpu(size: ImageSize, input: Vec<u8>) -> Box<dyn CpuRun> {
+    cpu_op::<3, 3>(size, input, bgr_from_rgb::<u8>)
+}
+
+/// GPU arm: the public launcher on device-resident buffers.
+fn bgr_gpu(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    size: ImageSize,
+) -> Result<(), CudaColorError> {
+    launch_bgr_from_rgb_u8(stream, src, dst, size.width * size.height)
+}
+
+/// `bgr_from_rgb_u8` case at `size`: 3 bytes read and 3 written per pixel.
+const fn bgr(size: (usize, usize)) -> Case {
+    Case {
+        op: "bgr_from_rgb_u8",
+        size,
+        in_ch: 3,
+        bytes_per_px: 6,
+        cpu: bgr_cpu,
+        gpu: bgr_gpu,
+    }
+}
+
+const CASES: &[Case] = &[
+    gray((320, 240)),
+    gray((1920, 1080)),
+    gray((3840, 2160)),
+    sepia((320, 240)),
+    sepia((1920, 1080)),
+    sepia((3840, 2160)),
+    bgr((320, 240)),
+    bgr((1920, 1080)),
+    bgr((3840, 2160)),
+];
 
 /// A CPU op with its images preallocated.
 trait CpuRun {
@@ -92,7 +145,7 @@ struct CpuOp<const C: usize, const D: usize> {
 
 impl<const C: usize, const D: usize> CpuRun for CpuOp<C, D> {
     fn run(&mut self) {
-        (self.f)(&self.src, &mut self.dst).expect("cpu op");
+        (self.f)(black_box(&self.src), black_box(&mut self.dst)).expect("cpu op");
     }
     fn output(&self) -> &[u8] {
         self.dst.as_slice()
@@ -136,7 +189,13 @@ fn time_gpu(
     for _ in 0..ROUNDS {
         start.record(stream).expect("record");
         for _ in 0..ITERS {
-            (case.gpu)(stream, src, dst, size).expect("launch");
+            (case.gpu)(
+                black_box(stream),
+                black_box(src),
+                black_box(dst),
+                black_box(size),
+            )
+            .expect("launch");
         }
         end.record(stream).expect("record");
         stream.synchronize().expect("sync");
@@ -171,9 +230,18 @@ fn main() {
     let ctx = CudaContext::new(0).expect("CUDA device 0");
     let stream = ctx.new_stream().expect("owned stream");
     let (major, minor) = ctx.compute_capability().expect("cc");
+    // A kernel that does not load (stub PTX, GPU older than sm_75, failed
+    // load) times its NVRTC fallback. Names, not `entry` consts, so the bench
+    // also builds at a base without the kernel (`orin-test-bench.sh --base`).
+    let path = |name| match kornia_oxide_kernels::__private::kernel(&stream, name) {
+        Ok(_) => "oxide",
+        Err(_) => "NVRTC fallback",
+    };
     println!(
-        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
+        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
         ctx.name().unwrap_or_default(),
+        path("gray_from_rgb_u8"),
+        path("bgr_from_rgb_u8"),
         std::thread::available_parallelism().map_or(0, |n| n.get()),
     );
     println!();
@@ -196,6 +264,7 @@ fn main() {
         let mut dst = stream.alloc_zeros::<u8>(cpu.output().len()).expect("alloc");
         (case.gpu)(&stream, &src, &mut dst, size).expect("launch");
         let out = stream.clone_dtoh(&dst).expect("dtoh");
+        stream.synchronize().expect("sync");
         assert_eq!(out, cpu.output(), "{} GPU != CPU at {w}x{h}", case.op);
         for _ in 0..WARMUP {
             (case.gpu)(&stream, &src, &mut dst, size).expect("warmup");
