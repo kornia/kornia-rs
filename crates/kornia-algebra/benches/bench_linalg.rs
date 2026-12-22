@@ -2,6 +2,22 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use faer::mat;
 use kornia_algebra::{linalg::svd, Mat3F32, Mat3F64, Vec3F32, Vec3F64, SO3F64};
 
+/// Dense input: the diagonal matrices below need no Jacobi rotation. The cost
+/// depends on how many sweeps each input takes, so use a fixed seeded batch of
+/// random matrices (entries in [-1, 1]) instead of one matrix.
+fn dense_batch() -> Vec<[f64; 9]> {
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+    };
+    (0..1024)
+        .map(|_| core::array::from_fn(|_| next()))
+        .collect()
+}
+
 fn bench_svd3(c: &mut Criterion) {
     let mut group = c.benchmark_group("svd3");
     let a1 = Mat3F32::from_cols(
@@ -22,6 +38,35 @@ fn bench_svd3(c: &mut Criterion) {
     group.bench_function(BenchmarkId::new("svd3_faer", ""), |b| {
         b.iter(|| {
             let _ = std::hint::black_box(a2.svd());
+        })
+    });
+
+    let dense: Vec<Mat3F32> = dense_batch()
+        .iter()
+        .map(|m| Mat3F32::from_cols_array(&m.map(|x| x as f32)))
+        .collect();
+
+    group.bench_function(BenchmarkId::new("svd3_dense", "1024"), |b| {
+        b.iter(|| {
+            for m in &dense {
+                std::hint::black_box(svd::svd3_f32(std::hint::black_box(m)));
+            }
+        })
+    });
+
+    let dense_faer: Vec<faer::Mat<f32>> = dense
+        .iter()
+        .map(|m| {
+            let m = m.to_cols_array();
+            faer::Mat::from_fn(3, 3, |i, j| m[3 * j + i])
+        })
+        .collect();
+
+    group.bench_function(BenchmarkId::new("svd3_faer_dense", "1024"), |b| {
+        b.iter(|| {
+            for m in &dense_faer {
+                let _ = std::hint::black_box(std::hint::black_box(m).svd());
+            }
         })
     });
 }
@@ -49,19 +94,7 @@ fn bench_svd3_f64(c: &mut Criterion) {
         })
     });
 
-    // Dense input: the diagonal matrix above needs no Jacobi rotation. The cost
-    // depends on how many sweeps each input takes, so use a fixed seeded batch
-    // of random matrices (entries in [-1, 1]) instead of one matrix.
-    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
-    let mut next = || {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
-    };
-    let dense: Vec<Mat3F64> = (0..1024)
-        .map(|_| Mat3F64::from_cols_array(&core::array::from_fn(|_| next())))
-        .collect();
+    let dense: Vec<Mat3F64> = dense_batch().iter().map(Mat3F64::from_cols_array).collect();
     let dense_faer: Vec<faer::Mat<f64>> = dense
         .iter()
         .map(|m| faer::Mat::from_fn(3, 3, |i, j| m.col(j)[i]))

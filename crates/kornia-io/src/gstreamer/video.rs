@@ -13,7 +13,16 @@ pub use gstreamer::SeekFlags;
 
 /// The codec to use for the video writer.
 pub enum VideoCodec {
-    /// H.264 codec.
+    /// H.264 codec, encoded at runtime by GStreamer's
+    /// [`x264enc`](https://gstreamer.freedesktop.org/documentation/x264/index.html)
+    /// element from `gst-plugins-ugly` (the GStreamer Ugly Plug-ins package).
+    ///
+    /// `kornia-io` neither bundles nor links `x264`, so `x264enc` must be installed
+    /// where the writer runs. `x264` is GPL-2.0-or-later (a commercial license is
+    /// also available from upstream), so packagers bundling `x264enc`/`x264` should
+    /// check their own licensing against the
+    /// [x264 licensing terms](https://www.videolan.org/developers/x264.html).
+    /// See [`VideoWriter::new`] for details.
     H264,
 }
 
@@ -52,6 +61,20 @@ pub struct VideoWriter {
 
 impl VideoWriter {
     /// Create a new VideoWriter.
+    ///
+    /// # Runtime encoder dependency
+    ///
+    /// With [`VideoCodec::H264`] the pipeline uses GStreamer's
+    /// [`x264enc`](https://gstreamer.freedesktop.org/documentation/x264/index.html)
+    /// element from `gst-plugins-ugly`, which must be installed at runtime; if it is
+    /// missing, building the pipeline fails (see Errors below). `kornia-io` does not
+    /// bundle or link `x264`. Because `x264` is GPL-2.0-or-later (a commercial
+    /// license is also available from upstream), anyone shipping an application or
+    /// appliance that bundles `x264enc` should verify their distribution's licensing
+    /// obligations against the
+    /// [x264 licensing terms](https://www.videolan.org/developers/x264.html).
+    /// H.264 patent licensing, where it applies, is separate from the `x264`
+    /// software license.
     ///
     /// # Arguments
     ///

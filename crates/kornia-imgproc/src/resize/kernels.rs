@@ -367,12 +367,12 @@ unsafe fn blend_75_25_row_neon(a: &[u8], b: &[u8], dst: &mut [u8]) {
 /// All other configurations fall through to the scalar reference.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn horizontal_row_rgb_u8<const C: usize>(
+pub(super) fn horizontal_row_rgb_u8<const C: usize, I: Copy + Into<u32>>(
     src_row: &[u8],
     out: &mut [i16],
     dst_w: usize,
     kx: usize,
-    xsrc: &[u16],
+    xsrc: &[I],
     xw: &[i16],
     last_sx_safe: usize,
     round1: i32,
@@ -395,17 +395,17 @@ pub(super) fn horizontal_row_rgb_u8<const C: usize>(
             return;
         }
     }
-    horizontal_row_scalar::<C>(src_row, out, dst_w, kx, xsrc, xw, last_sx_safe, round1);
+    horizontal_row_scalar::<C, I>(src_row, out, dst_w, kx, xsrc, xw, last_sx_safe, round1);
 }
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn horizontal_row_scalar<const C: usize>(
+fn horizontal_row_scalar<const C: usize, I: Copy + Into<u32>>(
     src_row: &[u8],
     out: &mut [i16],
     dst_w: usize,
     kx: usize,
-    xsrc: &[u16],
+    xsrc: &[I],
     xw: &[i16],
     _last_sx_safe: usize,
     round1: i32,
@@ -416,7 +416,7 @@ fn horizontal_row_scalar<const C: usize>(
         for ch in 0..C {
             let mut acc: i32 = 0;
             for t in 0..kx {
-                let sx = xsrc[ibase + t] as usize;
+                let sx = xsrc[ibase + t].into() as usize;
                 acc += src_row[sx * C + ch] as i32 * xw[ibase + t] as i32;
             }
             let v = (acc + round1) >> Q;
@@ -456,12 +456,12 @@ unsafe fn load_px_edge(p: *const u8) -> std::arch::aarch64::int16x4_t {
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn horizontal_row_c3_neon(
+unsafe fn horizontal_row_c3_neon<I: Copy + Into<u32>>(
     src_row: &[u8],
     out: &mut [i16],
     dst_w: usize,
     kx: usize,
-    xsrc: &[u16],
+    xsrc: &[I],
     xw: &[i16],
     last_sx_safe: usize,
     round1: i32,
@@ -483,10 +483,10 @@ unsafe fn horizontal_row_c3_neon(
             let mut a2 = round_v;
             let mut a3 = round_v;
             for t in 0..kx {
-                let sx0 = *xsrc.get_unchecked(b0 + t) as usize;
-                let sx1 = *xsrc.get_unchecked(b1 + t) as usize;
-                let sx2 = *xsrc.get_unchecked(b2 + t) as usize;
-                let sx3 = *xsrc.get_unchecked(b3 + t) as usize;
+                let sx0 = (*xsrc.get_unchecked(b0 + t)).into() as usize;
+                let sx1 = (*xsrc.get_unchecked(b1 + t)).into() as usize;
+                let sx2 = (*xsrc.get_unchecked(b2 + t)).into() as usize;
+                let sx3 = (*xsrc.get_unchecked(b3 + t)).into() as usize;
                 let w0 = *xw.get_unchecked(b0 + t);
                 let w1 = *xw.get_unchecked(b1 + t);
                 let w2 = *xw.get_unchecked(b2 + t);
@@ -540,7 +540,7 @@ unsafe fn horizontal_row_c3_neon(
             let ibase = x * kx;
             let mut acc = round_v;
             for t in 0..kx {
-                let sx = *xsrc.get_unchecked(ibase + t) as usize;
+                let sx = (*xsrc.get_unchecked(ibase + t)).into() as usize;
                 let w = *xw.get_unchecked(ibase + t);
                 let p = src_row.as_ptr().add(sx * 3);
                 let px = if sx < last_sx_safe {
@@ -577,12 +577,12 @@ unsafe fn horizontal_row_c3_neon(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn horizontal_rows_rgb_u8_x4(
+pub(super) unsafe fn horizontal_rows_rgb_u8_x4<I: Copy + Into<u32>>(
     src_rows: [&[u8]; 4],
     outs: [&mut [i16]; 4],
     dst_w: usize,
     kx: usize,
-    xsrc: &[u16],
+    xsrc: &[I],
     xw: &[i16],
     last_sx_safe: usize,
     round1: i32,
@@ -613,7 +613,7 @@ pub(super) unsafe fn horizontal_rows_rgb_u8_x4(
             let mut a2 = round_v;
             let mut a3 = round_v;
             for t in 0..kx {
-                let sx = *xsrc.get_unchecked(ibase + t) as usize;
+                let sx = (*xsrc.get_unchecked(ibase + t)).into() as usize;
                 let w = *xw.get_unchecked(ibase + t);
                 let safe = sx < last_sx_safe;
                 let off = sx * 3;
@@ -922,12 +922,12 @@ unsafe fn vertical_row_neon(rows: &[&[i16]], w: &[i16], dst_row: &mut [u8], n: u
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn horizontal_row_c3_avx2(
+unsafe fn horizontal_row_c3_avx2<I: Copy + Into<u32>>(
     src_row: &[u8],
     out: &mut [i16],
     dst_w: usize,
     kx: usize,
-    xsrc: &[u16],
+    xsrc: &[I],
     xw: &[i16],
     last_sx_safe: usize,
     round1: i32,
@@ -965,10 +965,10 @@ unsafe fn horizontal_row_c3_avx2(
         let mut a2 = round_v;
         let mut a3 = round_v;
         for t in 0..kx {
-            let sx0 = *xsrc.get_unchecked(b0 + t) as usize;
-            let sx1 = *xsrc.get_unchecked(b1 + t) as usize;
-            let sx2 = *xsrc.get_unchecked(b2 + t) as usize;
-            let sx3 = *xsrc.get_unchecked(b3 + t) as usize;
+            let sx0 = (*xsrc.get_unchecked(b0 + t)).into() as usize;
+            let sx1 = (*xsrc.get_unchecked(b1 + t)).into() as usize;
+            let sx2 = (*xsrc.get_unchecked(b2 + t)).into() as usize;
+            let sx3 = (*xsrc.get_unchecked(b3 + t)).into() as usize;
             let w0 = _mm_set1_epi32(*xw.get_unchecked(b0 + t) as i32);
             let w1 = _mm_set1_epi32(*xw.get_unchecked(b1 + t) as i32);
             let w2 = _mm_set1_epi32(*xw.get_unchecked(b2 + t) as i32);
@@ -1022,7 +1022,7 @@ unsafe fn horizontal_row_c3_avx2(
         let ibase = x * kx;
         let mut acc = round_v;
         for t in 0..kx {
-            let sx = *xsrc.get_unchecked(ibase + t) as usize;
+            let sx = (*xsrc.get_unchecked(ibase + t)).into() as usize;
             let w = _mm_set1_epi32(*xw.get_unchecked(ibase + t) as i32);
             let p = src_row.as_ptr().add(sx * 3);
             let px = if sx < last_sx_safe {
@@ -1477,5 +1477,51 @@ mod bilinear_row_tests {
                 assert_eq!(a, b, "{sw}x{sh} -> {dw}x{dh} row {y}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The C=3 SIMD kernels equal the scalar one, with either column table.
+    fn check_c3<I: Copy + Into<u32>>(column: impl Fn(usize) -> I) {
+        const SRC_W: usize = 37;
+        let noise = |i: usize| ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8;
+        let src: Vec<u8> = (0..4 * SRC_W * 3).map(noise).collect();
+        let rows: [&[u8]; 4] = std::array::from_fn(|r| &src[r * SRC_W * 3..][..SRC_W * 3]);
+        // Groups of four outputs and tails; the first and the last tap of each
+        // table read the last source column.
+        for (dst_w, kx) in (1..=13).flat_map(|w| [1, 2, 4, 7].map(|k| (w, k))) {
+            let n = dst_w * kx;
+            let col = |i| SRC_W - 1 - i * (n - 1 - i) % SRC_W;
+            let xsrc: Vec<I> = (0..n).map(|i| column(col(i))).collect();
+            let xw: Vec<i16> = (0..n).map(|i| (noise(i + 9) as i16 - 100) * 100).collect();
+            let (safe, round) = (SRC_W - 1, 1 << 13);
+            let mut want = rows.map(|_| vec![i16::MIN; dst_w * 3]);
+            let mut got = want.clone();
+            for (r, s) in rows.into_iter().enumerate() {
+                let (w, g) = (&mut want[r], &mut got[r]);
+                horizontal_row_scalar::<3, I>(s, w, dst_w, kx, &xsrc, &xw, safe, round);
+                horizontal_row_rgb_u8::<3, I>(s, g, dst_w, kx, &xsrc, &xw, safe, round);
+            }
+            assert_eq!(got, want, "one row, dst_w {dst_w}, kx {kx}");
+            #[cfg(target_arch = "aarch64")]
+            {
+                got.iter_mut().for_each(|g| g.fill(i16::MIN));
+                let outs = got.each_mut().map(|g| g.as_mut_slice());
+                // SAFETY: NEON is baseline; the columns are below `SRC_W`.
+                unsafe {
+                    horizontal_rows_rgb_u8_x4(rows, outs, dst_w, kx, &xsrc, &xw, safe, round)
+                };
+                assert_eq!(got, want, "four rows, dst_w {dst_w}, kx {kx}");
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_c3_matches_scalar_with_u16_and_u32_columns() {
+        check_c3(|column| column as u16);
+        check_c3(|column| column as u32);
     }
 }

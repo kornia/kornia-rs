@@ -8,6 +8,8 @@ use crate::color::kernel_common::check_size;
 use crate::cuda::dispatch::{device_slices, dims_u32, untyped_device_err};
 use crate::cuda::try_compile_with_l1;
 
+// Adds in the order of the CPU twin (`integral_image_two_pass`). See
+// `INTEGRAL_U32_SRC` for the channel arms and the `size_t` offsets.
 static INTEGRAL_H_SRC: &str = r#"
 extern "C" __global__ void integral_h_f32(
     const float* __restrict__ src,
@@ -19,22 +21,32 @@ extern "C" __global__ void integral_h_f32(
     unsigned int y = blockIdx.x * blockDim.x + threadIdx.x;
     if (y >= h) return;
 
+    size_t row = (size_t)y * w * c;
     if (c == 1) {
         float sum = 0.0f;
         for (unsigned int x = 0; x < w; ++x) {
-            sum += src[y * w + x];
-            dst[y * w + x] = sum;
+            sum += src[row + x];
+            dst[row + x] = sum;
         }
     } else if (c == 3) {
         float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f;
         for (unsigned int x = 0; x < w; ++x) {
-            unsigned int idx = (y * w + x) * 3;
+            size_t idx = row + (size_t)x * 3;
             sum0 += src[idx];
             sum1 += src[idx + 1];
             sum2 += src[idx + 2];
             dst[idx] = sum0;
             dst[idx + 1] = sum1;
             dst[idx + 2] = sum2;
+        }
+    } else {
+        for (unsigned int ch = 0; ch < c; ++ch) {
+            float sum = 0.0f;
+            for (unsigned int x = 0; x < w; ++x) {
+                size_t idx = row + (size_t)x * c + ch;
+                sum += src[idx];
+                dst[idx] = sum;
+            }
         }
     }
 }
@@ -53,7 +65,7 @@ extern "C" __global__ void integral_v(
 
     float sum = dst[x];
     for (unsigned int y = 1; y < h; ++y) {
-        unsigned int idx = y * w * c + x;
+        size_t idx = (size_t)y * w * c + x;
         sum += dst[idx];
         dst[idx] = sum;
     }
@@ -63,29 +75,52 @@ extern "C" __global__ void integral_v(
 static INTEGRAL_H_F32_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 static INTEGRAL_V_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 
-/// Native CUDA implementation for the `f32` integral table of a device `f32`
-/// image.
+/// The checks both launchers share. Returns width, height, channels and the
+/// elements per row, a 32-bit kernel argument that is 0 for an empty image.
+fn checked_dims<S, D, const C: usize>(
+    src: &Image<S, C>,
+    dst: &Image<D, C>,
+) -> Result<[u32; 4], ImageError> {
+    check_size(src, dst)?;
+    let (w, h) = dims_u32(src)?;
+    let c = u32::try_from(C).map_err(|_| ImageError::Cuda("too many channels".into()))?;
+    if h == 0 {
+        return Ok([w, h, c, 0]);
+    }
+    let row_len = w.checked_mul(c).ok_or_else(|| {
+        ImageError::Cuda("integral image row has more than u32::MAX elements".into())
+    })?;
+    Ok([w, h, c, row_len])
+}
+
+/// Computes the `f32` integral table of a device `f32` image, for any channel
+/// count.
 ///
-/// Supports 1- and 3-channel images only: for other channel counts it returns
-/// `Ok(())` and the contents of `dst` are unspecified. For the exact `u32`
+/// The device twin of [`integral_image_f32`](crate::filter::integral_image_f32),
+/// with bit-identical results except for NaN payloads. For the exact `u32`
 /// table of a `u8` image use [`integral_image_u8_cuda`].
+///
+/// The work is queued on `stream`; synchronize it before reading `dst` on the
+/// host. An image with zero width or height returns `Ok(())` without a launch.
+///
+/// # Errors
+///
+/// - [`ImageError::InvalidImageSize`] if `src` and `dst` dimensions differ;
+///   `dst` is not modified.
+/// - [`ImageError::Cuda`] if either image is not a typed device image (also
+///   when it is empty), if its width or height, or the element count of one
+///   row, exceeds `u32::MAX`, or if compiling or launching the kernels fails.
 pub fn integral_image_cuda<const C: usize>(
     src: &Image<f32, C>,
     dst: &mut Image<f32, C>,
     stream: &Arc<CudaStream>,
 ) -> Result<(), ImageError> {
+    let [w, h, c, row_len] = checked_dims(src, dst)?;
+    let (src_slice, dst_slice) = device_slices!(src, dst);
+    if row_len == 0 {
+        return Ok(());
+    }
     let ctx = stream.context();
-    let src_slice = src
-        .0
-        .as_cudaslice()
-        .ok_or(ImageError::Cuda("not cuda".into()))?;
-    let dst_slice = dst
-        .0
-        .as_cudaslice_mut()
-        .ok_or(ImageError::Cuda("not cuda".into()))?;
-    let w = src.cols() as u32;
-    let h = src.rows() as u32;
-    let c = C as u32;
 
     let kernel_h = INTEGRAL_H_F32_KERNEL
         .get_or_init(|| try_compile_with_l1(ctx, INTEGRAL_H_SRC, "integral_h_f32"))
@@ -115,7 +150,7 @@ pub fn integral_image_cuda<const C: usize>(
         .arg(&w)
         .arg(&h)
         .arg(&c)
-        .launch_1d(w * c)
+        .launch_1d(row_len)
         .map_err(|e| ImageError::Cuda(e.to_string()))?;
 
     Ok(())
@@ -267,17 +302,11 @@ pub fn integral_image_u8_cuda<const C: usize>(
     dst: &mut Image<u32, C>,
     stream: &Arc<CudaStream>,
 ) -> Result<(), ImageError> {
-    check_size(src, dst)?;
-    let (w, h) = dims_u32(src)?;
-    let c = u32::try_from(C).map_err(|_| ImageError::Cuda("too many channels".into()))?;
+    let [w, h, c, row_len] = checked_dims(src, dst)?;
     let (src_slice, dst_slice) = device_slices!(src, dst);
-    if w == 0 || h == 0 || c == 0 {
+    if row_len == 0 {
         return Ok(());
     }
-    // Elements per row: a 32-bit kernel argument and launch size.
-    let row_len = w.checked_mul(c).ok_or_else(|| {
-        ImageError::Cuda("integral image row has more than u32::MAX elements".into())
-    })?;
 
     let kernels = integral_u32_kernels(stream.context())?;
 

@@ -93,7 +93,11 @@ impl CalibConfig {
 /// live in **normalized** image coordinates because bundle adjustment runs on
 /// an identity pinhole (per-camera intrinsics are folded into the observations).
 pub struct ReconstructionConfig {
-    /// AprilTag side length in metres (sets absolute metric scale).
+    /// Side length in metres of the tag passed to [`crate::reconstruct`] as the scale bar.
+    ///
+    /// Anything but a finite, positive length (`0.0`, a negative value, NaN, infinity) means unset:
+    /// the map is then [`ScaleSource::UpToScale`], tag or no tag. A length so extreme that the scaled
+    /// map would leave the range of `f64` counts as unset too.
     pub tag_size_m: f64,
     /// Maximum bundle-adjustment LM iterations.
     pub max_iterations: usize,
