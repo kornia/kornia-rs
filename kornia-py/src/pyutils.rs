@@ -123,10 +123,11 @@ pub(crate) fn c_slice<'a, T: Element, D: Dimension>(
     }
     // SAFETY: the array is C-contiguous and aligned (checked above), so its
     // `len` elements are laid out back to back starting at `data()`, which is
-    // non-null for a non-empty array. The returned slice borrows `arr`, which
-    // holds a strong reference, so the buffer outlives the slice. The GIL is
-    // held for the lifetime of the `Bound`, so Python code cannot resize or
-    // free the buffer while the slice is in use on this thread.
+    // non-null for a non-empty array. The returned slice borrows `arr`, whose
+    // strong reference keeps the array alive and makes `ndarray.resize` refuse
+    // to move the buffer. Another Python thread can still write to the array, or
+    // resize it with `refcheck=False`, because callers may release the GIL and
+    // free-threaded builds have none; the README forbids both during a call.
     Ok(unsafe { std::slice::from_raw_parts(arr.data() as *const T, len) })
 }
 
