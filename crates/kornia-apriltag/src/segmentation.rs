@@ -871,7 +871,7 @@ unsafe fn gradient_clusters_inner_neon(
         // no_grad(a, b) = (a == b) | (a == Skip) | (b == Skip)
         // When ALL 16 lanes of all 4 directions are 0xFF → no pixel in [x, x+15]
         // can possibly have a gradient → advance 16 pixels in ~8 NEON ops.
-        while x + 16 <= width - 1 {
+        while x + 16 < width {
             // SAFETY: The current row and interior column x are within the source.
             let src_ptr = unsafe { src_slice.as_ptr().add(row_off + x).cast::<u8>() };
 

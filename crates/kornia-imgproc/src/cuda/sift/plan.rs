@@ -269,11 +269,14 @@ impl SiftCuda {
         })
     }
 
-    /// Select the rotated-frame descriptor kernel.
+    /// Select the faster, approximate descriptor and orientation kernels.
     ///
-    /// Faster, and its cost does not grow with keypoint scale, but the
-    /// descriptors are a sampling approximation of `cv::SIFT`'s rather than a
-    /// reproduction. Detection, orientation and the scale space are unaffected.
+    /// The descriptor kernel samples a rotated frame: its cost does not grow
+    /// with keypoint scale, but its output only approximates the exact one.
+    /// The orientation kernel sums its histogram with atomics in no fixed
+    /// order, so angles can differ slightly from the exact ones and between
+    /// runs, and a borderline orientation peak can add or drop a keypoint.
+    /// Detection and the scale space are unaffected.
     pub fn set_fast_descriptor(&mut self, on: bool) {
         self.fast_descriptor = on;
     }
