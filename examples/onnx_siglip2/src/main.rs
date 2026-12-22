@@ -91,6 +91,7 @@ fn preprocess_image(
     Ok(nchw)
 }
 
+/// Run SigLIP2 ONNX vision-encoder inference on one image and print output shapes and first values.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Args = argh::from_env();
 
