@@ -156,9 +156,9 @@ where
 /// The `min` and `max` parameters are scalar target values applied to
 /// every channel.
 ///
-/// A constant image, where every value over all channels is equal, has no range
-/// to stretch: every value of `dst` is set to `min`, except that NaN values of
-/// `src` stay NaN.
+/// A constant image, where every non-NaN value over all channels is equal, has
+/// no range to stretch: those values are set to `min` in `dst`, and NaN values
+/// stay NaN.
 ///
 /// The input minimum and maximum are taken with `<` and `>` starting from the
 /// first value of `src`, so a NaN that is not the first value is skipped. If the
@@ -236,11 +236,10 @@ where
 
     let (min_val, max_val) = find_min_max(src)?;
 
-    // A constant image has no range to stretch: map it to `min`, as OpenCV's
-    // NORM_MINMAX does, instead of dividing by zero and writing NaN. A NaN
-    // value is not overwritten (find_min_max skips it unless it is the first
-    // value; then min and max are NaN, this branch is not taken and every
-    // output is NaN).
+    // A constant image has no range to stretch: map it to `min` instead of
+    // dividing by zero and writing NaN. NaN values are kept. A leading NaN
+    // makes min and max NaN, so this branch is not taken and every output is
+    // NaN.
     if max_val <= min_val {
         for (src_val, dst_val) in src.as_slice().iter().zip(dst.as_slice_mut().iter_mut()) {
             *dst_val = if src_val.is_nan() { *src_val } else { min };
@@ -579,8 +578,7 @@ mod tests {
 
     #[test]
     fn normalize_min_max_constant_image() -> Result<(), ImageError> {
-        // cv2.normalize(np.full((2, 2, 3), 5.0, np.float32), None, 2.0, 7.0,
-        // cv2.NORM_MINMAX) returns 2.0 everywhere (OpenCV 5.1.0).
+        // The source range is empty, so every value maps to `min`.
         let image = Image::<f32, 3>::from_size_val(
             ImageSize {
                 width: 2,
@@ -599,9 +597,8 @@ mod tests {
 
     #[test]
     fn normalize_min_max_constant_image_keeps_nan() -> Result<(), ImageError> {
-        // cv2.normalize(np.array([[5.0, np.nan]], np.float32), None, 2.0, 7.0,
-        // cv2.NORM_MINMAX) returns [2.0, nan] (OpenCV 5.1.0): the range of the
-        // non-NaN values is empty, and the NaN pixel stays NaN.
+        // The range of the non-NaN values is empty, so 5.0 maps to `min`, and
+        // the NaN pixel stays NaN.
         let image = Image::<f32, 1>::new(
             ImageSize {
                 width: 2,
@@ -623,8 +620,7 @@ mod tests {
     fn normalize_min_max_leading_nan_gives_all_nan() -> Result<(), ImageError> {
         // find_min_max starts from the first value, so a leading NaN makes
         // min and max NaN: the zero-range branch is not taken and every output
-        // is NaN. This pins the existing behaviour, it is not a claim about
-        // OpenCV.
+        // is NaN.
         let image = Image::<f32, 1>::new(
             ImageSize {
                 width: 3,
