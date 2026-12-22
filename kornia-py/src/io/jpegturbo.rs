@@ -32,10 +32,10 @@ impl PyImageDecoder {
     ///
     /// # Exceptions
     /// * `Exception`: If reading the header fails.
-    pub fn read_header(&self, jpeg_data: &[u8]) -> PyResult<PyImageSize> {
-        let image_size = self
-            .0
-            .read_header(jpeg_data)
+    pub fn read_header(&self, py: Python<'_>, jpeg_data: &[u8]) -> PyResult<PyImageSize> {
+        // Detached because it can wait for a decode in another thread.
+        let image_size = py
+            .detach(|| self.0.read_header(jpeg_data))
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyException, _>(format!("{}", e)))?;
         Ok(image_size.into())
     }
@@ -51,13 +51,14 @@ impl PyImageDecoder {
     /// # Exceptions
     /// * `Exception`: If decoding fails.
     pub fn decode(&self, py: Python<'_>, jpeg_data: &[u8]) -> PyResult<PyImage> {
-        let size = self.0.read_header(jpeg_data).map_err(to_pyerr)?;
+        let size = py
+            .detach(|| self.0.read_header(jpeg_data))
+            .map_err(to_pyerr)?;
         // SAFETY: `dst` aliases the fresh zeroed array `out`, which stays alive and is only handed
         // to Python after the last write through `dst`.
         let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 3, ZEROED>(py, size)? };
         let mut wrapped = Rgb8(dst);
-        self.0
-            .decode_rgb8_into(jpeg_data, &mut wrapped)
+        py.detach(|| self.0.decode_rgb8_into(jpeg_data, &mut wrapped))
             .map_err(to_pyerr)?;
         Ok(out)
     }
@@ -73,13 +74,14 @@ impl PyImageDecoder {
     /// # Exceptions
     /// * `Exception`: If decoding fails.
     pub fn decode_gray8(&self, py: Python<'_>, jpeg_data: &[u8]) -> PyResult<PyImage> {
-        let size = self.0.read_header(jpeg_data).map_err(to_pyerr)?;
+        let size = py
+            .detach(|| self.0.read_header(jpeg_data))
+            .map_err(to_pyerr)?;
         // SAFETY: `dst` aliases the fresh zeroed array `out`, which stays alive and is only handed
         // to Python after the last write through `dst`.
         let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 1, ZEROED>(py, size)? };
         let mut wrapped = Gray8(dst);
-        self.0
-            .decode_gray8_into(jpeg_data, &mut wrapped)
+        py.detach(|| self.0.decode_gray8_into(jpeg_data, &mut wrapped))
             .map_err(to_pyerr)?;
         Ok(out)
     }
@@ -182,7 +184,8 @@ pub fn encode_image_jpegturbo(
 /// *Python-only helper; not part of kornia-io's Rust API.*
 #[pyfunction]
 pub fn read_image_jpegturbo(py: Python<'_>, file_path: &str) -> PyResult<PyImage> {
-    let bytes = std::fs::read(file_path)
+    let bytes = py
+        .detach(|| std::fs::read(file_path))
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(e.to_string()))?;
     let decoder = JpegTurboDecoder::new().map_err(to_pyerr)?;
     let size = decoder.read_header(&bytes).map_err(to_pyerr)?;
@@ -190,8 +193,7 @@ pub fn read_image_jpegturbo(py: Python<'_>, file_path: &str) -> PyResult<PyImage
     // Python after the last write through `dst`.
     let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 3, ZEROED>(py, size)? };
     let mut wrapped = Rgb8(dst);
-    decoder
-        .decode_rgb8_into(&bytes, &mut wrapped)
+    py.detach(|| decoder.decode_rgb8_into(&bytes, &mut wrapped))
         .map_err(to_pyerr)?;
     Ok(out)
 }
@@ -244,9 +246,7 @@ pub fn decode_image_jpegturbo(py: Python<'_>, jpeg_data: &[u8], mode: &str) -> P
             // handed to Python after the last write through `dst`.
             let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 3, ZEROED>(py, size)? };
             let mut wrapped = Rgb8(dst);
-            decoder
-                .decode_rgb8_into(jpeg_data, &mut wrapped)
-                .map_err(to_pyerr)?;
+            py.detach(|| decoder.decode_rgb8_into(jpeg_data, &mut wrapped)).map_err(to_pyerr)?;
             Ok(out)
         }
         "mono" => {
@@ -254,9 +254,7 @@ pub fn decode_image_jpegturbo(py: Python<'_>, jpeg_data: &[u8], mode: &str) -> P
             // handed to Python after the last write through `dst`.
             let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 1, ZEROED>(py, size)? };
             let mut wrapped = Gray8(dst);
-            decoder
-                .decode_gray8_into(jpeg_data, &mut wrapped)
-                .map_err(to_pyerr)?;
+            py.detach(|| decoder.decode_gray8_into(jpeg_data, &mut wrapped)).map_err(to_pyerr)?;
             Ok(out)
         }
         _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(

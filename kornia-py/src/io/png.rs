@@ -9,8 +9,9 @@ use crate::image::{
 };
 use kornia_io::png as P;
 
-fn read_file_bytes(path: &str) -> PyResult<Vec<u8>> {
-    std::fs::read(path).map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(e.to_string()))
+fn read_file_bytes(py: Python<'_>, path: &str) -> PyResult<Vec<u8>> {
+    py.detach(|| std::fs::read(path))
+        .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(e.to_string()))
 }
 
 fn unsupported_mode_err(modes: &str) -> PyErr {
@@ -23,7 +24,7 @@ fn unsupported_mode_err(modes: &str) -> PyErr {
 /// Reads a PNG image from a file path into an 8-bit tensor.
 #[pyfunction]
 pub fn read_image_png_u8(py: Python<'_>, file_path: &str, mode: &str) -> PyResult<PyImage> {
-    let bytes = read_file_bytes(file_path)?;
+    let bytes = read_file_bytes(py, file_path)?;
     let layout = P::decode_image_png_layout(&bytes).map_err(to_pyerr)?;
     decode_image_png_u8_inner(py, &bytes, layout.image_size, mode)
 }
@@ -31,7 +32,7 @@ pub fn read_image_png_u8(py: Python<'_>, file_path: &str, mode: &str) -> PyResul
 /// Reads a PNG image from a file path into a 16-bit tensor.
 #[pyfunction]
 pub fn read_image_png_u16(py: Python<'_>, file_path: &str, mode: &str) -> PyResult<PyImageU16> {
-    let bytes = read_file_bytes(file_path)?;
+    let bytes = read_file_bytes(py, file_path)?;
     let layout = P::decode_image_png_layout(&bytes).map_err(to_pyerr)?;
     decode_image_png_u16_inner(py, &bytes, layout.image_size, mode)
 }
@@ -114,7 +115,7 @@ fn decode_image_png_u8_inner(
             // handed to Python after the last write through `dst`.
             let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 3, ZEROED>(py, size)? };
             let mut wrapped = Rgb8(dst);
-            P::decode_image_png_rgb8(src, &mut wrapped).map_err(to_pyerr)?;
+            py.detach(|| P::decode_image_png_rgb8(src, &mut wrapped)).map_err(to_pyerr)?;
             Ok(out)
         }
         "rgba" => {
@@ -122,7 +123,7 @@ fn decode_image_png_u8_inner(
             // handed to Python after the last write through `dst`.
             let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 4, ZEROED>(py, size)? };
             let mut wrapped = Rgba8(dst);
-            P::decode_image_png_rgba8(src, &mut wrapped).map_err(to_pyerr)?;
+            py.detach(|| P::decode_image_png_rgba8(src, &mut wrapped)).map_err(to_pyerr)?;
             Ok(out)
         }
         "mono" => {
@@ -130,7 +131,7 @@ fn decode_image_png_u8_inner(
             // handed to Python after the last write through `dst`.
             let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 1, ZEROED>(py, size)? };
             let mut wrapped = Gray8(dst);
-            P::decode_image_png_mono8(src, &mut wrapped).map_err(to_pyerr)?;
+            py.detach(|| P::decode_image_png_mono8(src, &mut wrapped)).map_err(to_pyerr)?;
             Ok(out)
         }
         _ => Err(unsupported_mode_err(
@@ -151,7 +152,7 @@ fn decode_image_png_u16_inner(
             // handed to Python after the last write through `dst`.
             let (dst, out) = unsafe { alloc_output_pyarray_t::<u16, 3, ZEROED>(py, size)? };
             let mut wrapped = Rgb16(dst);
-            P::decode_image_png_rgb16(src, &mut wrapped).map_err(to_pyerr)?;
+            py.detach(|| P::decode_image_png_rgb16(src, &mut wrapped)).map_err(to_pyerr)?;
             Ok(out)
         }
         "rgba" => {
@@ -159,7 +160,7 @@ fn decode_image_png_u16_inner(
             // handed to Python after the last write through `dst`.
             let (dst, out) = unsafe { alloc_output_pyarray_t::<u16, 4, ZEROED>(py, size)? };
             let mut wrapped = Rgba16(dst);
-            P::decode_image_png_rgba16(src, &mut wrapped).map_err(to_pyerr)?;
+            py.detach(|| P::decode_image_png_rgba16(src, &mut wrapped)).map_err(to_pyerr)?;
             Ok(out)
         }
         "mono" => {
@@ -167,7 +168,7 @@ fn decode_image_png_u16_inner(
             // handed to Python after the last write through `dst`.
             let (dst, out) = unsafe { alloc_output_pyarray_t::<u16, 1, ZEROED>(py, size)? };
             let mut wrapped = Gray16(dst);
-            P::decode_image_png_mono16(src, &mut wrapped).map_err(to_pyerr)?;
+            py.detach(|| P::decode_image_png_mono16(src, &mut wrapped)).map_err(to_pyerr)?;
             Ok(out)
         }
         _ => Err(unsupported_mode_err(

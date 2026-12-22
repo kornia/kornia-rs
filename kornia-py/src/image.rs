@@ -2730,7 +2730,7 @@ impl PyImageApi {
                     // only handed to Python after the last write through `dst`.
                     let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 3, ZEROED>(py, size)? };
                     let mut wrapped = kornia_image::color_spaces::Rgb8(dst);
-                    kornia_io::webp::decode_image_webp_rgb8(data, &mut wrapped)
+                    py.detach(|| kornia_io::webp::decode_image_webp_rgb8(data, &mut wrapped))
                         .map_err(to_pyerr)?;
                     Ok(Self::wrap(py, out, Some(mode.to_string()))?.with_format("WEBP"))
                 }
@@ -2739,7 +2739,7 @@ impl PyImageApi {
                     // only handed to Python after the last write through `dst`.
                     let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 4, ZEROED>(py, size)? };
                     let mut wrapped = kornia_image::color_spaces::Rgba8(dst);
-                    kornia_io::webp::decode_image_webp_rgba8(data, &mut wrapped)
+                    py.detach(|| kornia_io::webp::decode_image_webp_rgba8(data, &mut wrapped))
                         .map_err(to_pyerr)?;
                     Ok(Self::wrap(py, out, Some(mode.to_string()))?.with_format("WEBP"))
                 }
@@ -2748,7 +2748,7 @@ impl PyImageApi {
                     // only handed to Python after the last write through `dst`.
                     let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 1, ZEROED>(py, size)? };
                     let mut wrapped = kornia_image::color_spaces::Gray8(dst);
-                    kornia_io::webp::decode_image_webp_gray8(data, &mut wrapped)
+                    py.detach(|| kornia_io::webp::decode_image_webp_gray8(data, &mut wrapped))
                         .map_err(to_pyerr)?;
                     Ok(Self::wrap(py, out, Some(mode.to_string()))?.with_format("WEBP"))
                 }
@@ -2777,7 +2777,7 @@ impl PyImageApi {
                         let (dst, out) =
                             unsafe { alloc_output_pyarray_t::<u8, 3, ZEROED>(py, size)? };
                         let mut wrapped = kornia_image::color_spaces::Rgb8(dst);
-                        kornia_io::tiff::decode_image_tiff_rgb8(data, &mut wrapped)
+                        py.detach(|| kornia_io::tiff::decode_image_tiff_rgb8(data, &mut wrapped))
                             .map_err(to_pyerr)?;
                         Ok(Self::wrap(py, out, Some(mode.to_string()))?.with_format("TIFF"))
                     } else if want_channels == 1 {
@@ -2786,7 +2786,7 @@ impl PyImageApi {
                         let (dst, out) =
                             unsafe { alloc_output_pyarray_t::<u8, 1, ZEROED>(py, size)? };
                         let mut wrapped = kornia_image::color_spaces::Gray8(dst);
-                        kornia_io::tiff::decode_image_tiff_mono8(data, &mut wrapped)
+                        py.detach(|| kornia_io::tiff::decode_image_tiff_mono8(data, &mut wrapped))
                             .map_err(to_pyerr)?;
                         Ok(Self::wrap(py, out, Some(mode.to_string()))?.with_format("TIFF"))
                     } else {
@@ -2804,7 +2804,7 @@ impl PyImageApi {
                         let (dst, out) =
                             unsafe { alloc_output_pyarray_t::<u16, 3, ZEROED>(py, size)? };
                         let mut wrapped = kornia_image::color_spaces::Rgb16(dst);
-                        kornia_io::tiff::decode_image_tiff_rgb16(data, &mut wrapped)
+                        py.detach(|| kornia_io::tiff::decode_image_tiff_rgb16(data, &mut wrapped))
                             .map_err(to_pyerr)?;
                         Ok(Self::wrap_u16(py, out, Some(mode_u16))?.with_format("TIFF"))
                     } else if want_channels == 1 {
@@ -2813,7 +2813,7 @@ impl PyImageApi {
                         let (dst, out) =
                             unsafe { alloc_output_pyarray_t::<u16, 1, ZEROED>(py, size)? };
                         let mut wrapped = kornia_image::color_spaces::Gray16(dst);
-                        kornia_io::tiff::decode_image_tiff_mono16(data, &mut wrapped)
+                        py.detach(|| kornia_io::tiff::decode_image_tiff_mono16(data, &mut wrapped))
                             .map_err(to_pyerr)?;
                         Ok(Self::wrap_u16(py, out, Some(mode_u16))?.with_format("TIFF"))
                     } else {
