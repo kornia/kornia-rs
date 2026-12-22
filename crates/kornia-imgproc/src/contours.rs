@@ -73,7 +73,8 @@ pub struct ContoursResult {
     pub contours: Vec<Contour>,
     /// Hierarchy entries parallel to contours.
     ///
-    /// Empty if retrieval mode is [`RetrievalMode::External`] or [`RetrievalMode::List`].
+    /// [`RetrievalMode::External`] and [`RetrievalMode::List`] have no links:
+    /// every entry is `[-1, -1, -1, -1]`.
     pub hierarchy: Vec<HierarchyEntry>,
 }
 
@@ -88,7 +89,8 @@ pub struct ContoursView<'a> {
     /// One range per contour, slicing into `arena`.
     pub ranges: &'a [core::ops::Range<usize>],
     /// Raw links in border-number order for `CComp` and `Tree`, including
-    /// the image frame at index 0. Border numbers start at 1.
+    /// the image frame at index 0. Border numbers start at 1: border `n` is
+    /// contour `n - 2`, parent 1 is the frame and -1 is no link.
     /// Empty for `External` and `List`.
     pub hierarchy: &'a [HierarchyEntry],
 }
