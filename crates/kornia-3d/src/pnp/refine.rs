@@ -105,7 +105,7 @@ impl LMRefineParams {
 /// This factor computes the residual between observed 2D image points and
 /// the projection of 3D world points through the camera model.
 ///
-/// Residual: `r = [u - u_hat, v - v_hat]`
+/// Residual: `r = [u_hat - u, v_hat - v]`
 /// where `(u_hat, v_hat) = project(R * P_world + t)`
 pub struct ReprojectionFactor {
     /// 3D point in world coordinates.

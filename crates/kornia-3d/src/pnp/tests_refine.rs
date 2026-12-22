@@ -21,10 +21,11 @@ fn camera(fx: f32, fy: f32) -> Mat3AF32 {
     )
 }
 
-/// The Jacobian against `f64` central differences of an independent projection, with and without
-/// distortion, down to a point 1 mm from the camera.
+/// Residual and Jacobian against an independent `f64` projection and its central differences, with
+/// and without distortion, down to a point 1 mm from the camera. The residual tolerance is below
+/// the rounding of an `f32` pixel coordinate (3e-5 px at 500 px).
 #[test]
-fn the_jacobian_matches_central_differences() {
+fn the_reprojection_factor_matches_an_f64_reference() {
     let k = camera(800.0, 700.0);
     let intrinsic = CameraIntrinsic {
         fx: 800.0,
@@ -45,9 +46,10 @@ fn the_jacobian_matches_central_differences() {
     let q = QuatF32::from_xyzw(0.1, -0.2, 0.3, 0.9).normalize();
     let t = Vec3AF32::new(0.2, -0.1, 0.5);
     let params = SE3F32::from_qxyz(q, t).to_params();
+    let [qw, qx, qy, qz, tx, ty, tz] = params.map(f64::from);
     let pose = SE3F64::from_qxyz(
-        QuatF64::from_xyzw(q.x.into(), q.y.into(), q.z.into(), q.w.into()).normalize(),
-        t.into(),
+        QuatF64::from_xyzw(qx, qy, qz, qw).normalize(),
+        Vec3F64::new(tx, ty, tz),
     );
     for depth in [1e-3, 1.0, 100.0] {
         let point_cam = Vec3F64::new(0.3, -0.4, 1.0) * depth;
@@ -60,11 +62,21 @@ fn the_jacobian_matches_central_differences() {
                 let (u, v) = (800.0 * pc.x / pc.z + 320.0, 700.0 * pc.y / pc.z + 240.0);
                 distortion.map_or((u, v), |d| distort_point_polynomial(u, v, &intrinsic, d))
             };
-            let jacobian = ReprojectionFactor::new(point, Vec2F32::new(0.0, 0.0), &k, distortion)
-                .linearize(&[&params[..]], true)
-                .unwrap()
-                .jacobian
-                .unwrap();
+            let (u, v) = pixel([0.0; 6]);
+            let observed = Vec2F32::new(u as f32 + 0.5, v as f32 - 0.25);
+            let factor = ReprojectionFactor::new(point, observed, &k, distortion);
+            let residual = factor.linearize(&[&params[..]], false).unwrap().residual;
+            for (got, want) in [
+                (residual[0], u - f64::from(observed.x)),
+                (residual[1], v - f64::from(observed.y)),
+            ] {
+                assert!(
+                    (f64::from(got) - want).abs() < 1e-6,
+                    "depth {depth}: residual {got} vs {want}"
+                );
+            }
+            let linearized = factor.linearize(&[&params[..]], true).unwrap();
+            let jacobian = linearized.jacobian.unwrap();
             let h = 1e-5 * depth.min(1.0);
             let (du, dv) = jacobian.split_at(6);
             for (i, (&du, &dv)) in du.iter().zip(dv).enumerate() {

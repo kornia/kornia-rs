@@ -8,7 +8,12 @@ use kornia_3d::pnp::{
     ap3p::solve_ap3p_multi, epnp::solve_epnp, p3p::solve_p3p_multi, refine_pose_lm,
     solve_pnp_ransac, EPnPParams, LMRefineParams, PnPMethod, RansacParams,
 };
+use kornia_3d::ransac::RobustKernelKind;
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, SO3F32};
+use kornia_imgproc::calibration::{
+    distortion::{distort_point_polynomial, PolynomialDistortion},
+    CameraIntrinsic,
+};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 const N_POINTS: usize = 200;
@@ -122,21 +127,60 @@ fn bench_epnp(c: &mut Criterion) {
     group.finish();
 }
 
-/// Time `refine_pose_lm` from a start 1° and about 1% of the depth off.
+/// Time `refine_pose_lm` from a start 1° and about 1% of the depth off: plain, and as the final
+/// polish of a RANSAC over distorted pixels calls it (Huber at the default threshold, at most 20
+/// iterations).
 fn bench_refine_pose_lm(c: &mut Criterion) {
     let mut group = c.benchmark_group("refine_pose_lm");
     let rotation = SO3F32::exp(Vec3AF32::new(0.0, 13.0f32.to_radians(), 0.0)).matrix();
     let translation = Vec3AF32::new(0.22, -0.12, 4.03);
-    let params = LMRefineParams::default();
-    for n in [20, 200, 1000] {
-        let (world, image, k) = scene(n, 1.0, false, 7);
-        let refine = || refine_pose_lm(&world, &image, &k, &rotation, &translation, None, &params);
+    let plain = LMRefineParams::default();
+    let mut polish = LMRefineParams::default().with_max_iterations(20);
+    polish.robust = RobustKernelKind::Huber;
+    polish.robust_scale_sq = (RansacParams::default().threshold as f32).powi(2);
+    let intrinsic = CameraIntrinsic {
+        fx: 800.0,
+        fy: 800.0,
+        cx: 640.0,
+        cy: 480.0,
+    };
+    let lens = PolynomialDistortion {
+        k1: -0.2,
+        k2: 0.05,
+        p1: 1e-3,
+        p2: -5e-4,
+        ..Default::default()
+    };
+    for (name, n, params, distortion) in [
+        ("plain", 20, &plain, None),
+        ("plain", 200, &plain, None),
+        ("plain", 1000, &plain, None),
+        ("polish_distorted", 200, &polish, Some(&lens)),
+    ] {
+        let (world, mut image, k) = scene(n, 1.0, false, 7);
+        if let Some(lens) = distortion {
+            for p in &mut image {
+                let (u, v) = distort_point_polynomial(p.x.into(), p.y.into(), &intrinsic, lens);
+                *p = Vec2F32::new(u as f32, v as f32);
+            }
+        }
+        let refine = || {
+            refine_pose_lm(
+                &world,
+                &image,
+                &k,
+                &rotation,
+                &translation,
+                distortion,
+                params,
+            )
+        };
         let rmse = refine().ok().and_then(|pose| pose.reproj_rmse);
         assert!(
             rmse.is_some_and(|rmse| rmse < 1.0),
-            "{n} points: RMSE {rmse:?} px"
+            "{name}, {n} points: RMSE {rmse:?} px"
         );
-        group.bench_function(BenchmarkId::from_parameter(n), |bench| bench.iter(refine));
+        group.bench_function(BenchmarkId::new(name, n), |bench| bench.iter(refine));
     }
     group.finish();
 }
