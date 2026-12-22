@@ -232,6 +232,7 @@ impl PinholeCamera {
     }
 
     /// Rows of `∂ distort_normalized / ∂(x, y)`.
+    // Separate from `polynomial_distortion_jacobian`: the rational form made `undistort` 35 % slower.
     fn distortion_jacobian(&self, x: f64, y: f64) -> [[f64; 2]; 2] {
         let r2 = x * x + y * y;
         let rad = 1.0 + self.k1 * r2 + self.k2 * r2 * r2;
