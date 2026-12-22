@@ -172,6 +172,20 @@ def canny(
     high_threshold: float = 150.0,
     l2_gradient: bool = False,
 ) -> np.ndarray | Image: ...
+def hough_lines(
+    image: np.ndarray | Image,
+    rho: float,
+    theta: float,
+    threshold: int,
+    min_theta: float = 0.0,
+    max_theta: float = 3.141592653589793,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Standard Hough transform for straight lines on a u8 ``(H, W, 1)`` edge map.
+
+    Returns ``(lines, votes)``: ``(N, 2)`` float32 ``(rho, theta)`` pairs and ``(N,)``
+    uint32 vote counts, strongest line first. A line needs more than ``threshold``
+    votes; ``rho`` and ``theta`` are the grid steps (pixels, radians)."""
+    ...
 def median_blur(
     image: np.ndarray | Image,
     kernel_size: int = 3,

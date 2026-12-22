@@ -1,0 +1,85 @@
+//! `hough_lines` on the Canny edges of a synthetic scene, CPU, on one thread and
+//! on all threads.
+//!
+//! `bench_hough_baselines.py` builds the same scene and edge map and times
+//! `cv2.HoughLines` on it.
+
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use kornia_image::{Image, ImageSize};
+use kornia_imgproc::{canny::canny, hough::hough_lines};
+
+const SIZES: [(usize, usize); 2] = [(640, 480), (1920, 1080)];
+
+/// Multiplicative hash of the pixel index: same data as the baseline script.
+fn hash(i: usize) -> u64 {
+    (i as u64).wrapping_mul(2_654_435_761)
+}
+
+/// Gray background with mild noise, a 4x3 grid of brighter rectangles and a
+/// dark diagonal band: straight edges plus texture, like a man-made scene.
+fn scene(w: usize, h: usize) -> Vec<u8> {
+    (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let noise = ((hash(i) >> 24) & 15) as u8;
+            let in_rect = (x % (w / 4)) > w / 16 && (y % (h / 3)) > h / 12;
+            let in_band = (x * h).abs_diff(y * w) < 4 * w;
+            let base = if in_band {
+                40
+            } else if in_rect {
+                170
+            } else {
+                100
+            };
+            base + noise
+        })
+        .collect()
+}
+
+fn bench_hough(c: &mut Criterion) {
+    let mut group = c.benchmark_group("Hough");
+    let all = rayon::current_num_threads();
+    for (w, h) in SIZES {
+        let size = ImageSize {
+            width: w,
+            height: h,
+        };
+        let src = Image::<u8, 1>::new(size, scene(w, h)).unwrap();
+        let mut edges = Image::<u8, 1>::from_size_val(size, 0).unwrap();
+        canny(&src, &mut edges, 50.0, 150.0, false).unwrap();
+        let threshold = (w.min(h) / 4) as u32;
+        let theta = std::f32::consts::PI / 180.0;
+        let mut lines = Vec::new();
+        let id = format!("{w}x{h}");
+        for threads in [1, all] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            group.bench_function(
+                BenchmarkId::new(format!("hough_lines_{threads}t"), &id),
+                |b| {
+                    b.iter(|| {
+                        pool.install(|| {
+                            hough_lines(
+                                std::hint::black_box(&edges),
+                                1.0,
+                                theta,
+                                threshold,
+                                0.0,
+                                std::f64::consts::PI,
+                                &mut lines,
+                            )
+                        })
+                        .unwrap();
+                        std::hint::black_box(&lines);
+                    })
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_hough);
+criterion_main!(benches);
