@@ -57,6 +57,7 @@ jobs:
               - "kornia-py/Cargo.toml"
               - "kornia-py/src/**"
               - "kornia-cpp/Cargo.toml"
+              - "kornia-cpp/build.rs"
               - "kornia-cpp/src/**"
               - "Cargo.toml"
               - "Cargo.lock"
