@@ -69,19 +69,16 @@ fn landmarks(scale: f64, outlier: bool) -> Vec<Vec3F64> {
 }
 
 fn measurements(solver: Solver, truth: &[Vec3F64], scale: f64, fixed: bool) -> Vec<BaObservation> {
-    // Schur uses relative cost decrease. Bracket each pixel with two readings
-    // to give a nonzero residual floor without moving the least-squares optimum.
-    let offsets: &[f32] = match solver {
-        Solver::Joint | Solver::PoseOnly => &[0.],
-        _ => &[-0.01, 0.01],
-    };
+    // Both solvers stop on the relative cost decrease. Bracket each pixel with two
+    // readings to give a nonzero residual floor without moving the least-squares optimum.
+    let offsets = [-0.01, 0.01];
     let mut obs = Vec::new();
     for i in 0..5 {
         let gt = pose_at(i, scale, Vec3F64::ZERO, false);
         for (j, p) in truth.iter().enumerate() {
             let pc = gt.transform_point(p);
             let pixel = CAMERA.project_to_pixel(&pc, 0.).unwrap();
-            for &dx in offsets {
+            for dx in offsets {
                 obs.push(BaObservation {
                     pose_idx: i,
                     point_idx: j,
