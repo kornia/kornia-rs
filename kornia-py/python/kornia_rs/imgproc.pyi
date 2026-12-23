@@ -187,7 +187,8 @@ def hough_lines(
     Args:
         image: u8 edge map of shape (H, W, 1), as a numpy array or a host ``Image``;
             any non-zero pixel is an edge pixel. A numpy array must be C-contiguous;
-            pass a strided view through ``np.ascontiguousarray``.
+            pass a strided view through ``np.ascontiguousarray``. It is read without
+            a copy, so do not write to it from another thread during the call.
         rho_step: Distance step of the grid, in pixels.
         theta_step: Angle step of the grid, in radians.
         threshold: A line needs more than this many votes (a non-negative int).
