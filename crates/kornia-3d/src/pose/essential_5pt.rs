@@ -103,6 +103,8 @@ use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 fn row20_scale(src: &[f64; 20], s: f64) -> [f64; 20] {
     let mut out = [0.0f64; 20];
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64; `k` is an even number below 20, so
+    // each two-lane access ends inside the 20 entries of `src` and `out`.
     unsafe {
         use std::arch::aarch64::*;
         let op = out.as_mut_ptr();
@@ -118,6 +120,7 @@ fn row20_scale(src: &[f64; 20], s: f64) -> [f64; 20] {
     #[cfg(target_arch = "x86_64")]
     {
         if kornia_imgproc::simd::cpu_features().has_avx2 {
+            // SAFETY: this CPU has AVX2, the only feature the kernel is compiled for.
             unsafe { row20_scale_avx2(&mut out, src, s) };
             return out;
         }
@@ -136,6 +139,8 @@ fn row20_scale(src: &[f64; 20], s: f64) -> [f64; 20] {
 #[inline(always)]
 fn row20_fma_sub(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) {
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64; `k` is an even number below 20, so
+    // each two-lane access ends inside the 20 entries of `src` and `dst`.
     unsafe {
         use std::arch::aarch64::*;
         let dp = dst.as_mut_ptr();
@@ -166,9 +171,11 @@ fn row20_fma_sub(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) {
     }
 }
 
+/// AVX2 path of [`row20_scale`]: `out[k] = s * src[k]`, four lanes at a time.
+///
 /// # Safety
 ///
-/// The CPU supports AVX2.
+/// The CPU must support AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn row20_scale_avx2(out: &mut [f64; 20], src: &[f64; 20], s: f64) {
@@ -178,9 +185,8 @@ unsafe fn row20_scale_avx2(out: &mut [f64; 20], src: &[f64; 20], s: f64) {
     let ss = _mm256_set1_pd(s);
     let mut k = 0usize;
     while k < 20 {
-        // SAFETY: `k` steps by 4 over 20 elements, so `k..k + 4` is in bounds
-        // for both `src` and `out`; unaligned loads and stores need no
-        // alignment.
+        // SAFETY: `k` is a multiple of 4 below 20, so `k + 4 <= 20`, the length
+        // of both arrays; the unaligned load and store accept any address.
         unsafe {
             let a = _mm256_loadu_pd(sp.add(k));
             _mm256_storeu_pd(op.add(k), _mm256_mul_pd(a, ss));
@@ -189,9 +195,12 @@ unsafe fn row20_scale_avx2(out: &mut [f64; 20], src: &[f64; 20], s: f64) {
     }
 }
 
+/// AVX2 path of [`row20_fma_sub`]: `dst[k] -= factor * src[k]`, fused, four
+/// lanes at a time.
+///
 /// # Safety
 ///
-/// The CPU supports AVX2 and FMA.
+/// The CPU must support both AVX2 and FMA.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn row20_fma_sub_avx2(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) {
@@ -201,9 +210,8 @@ unsafe fn row20_fma_sub_avx2(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) 
     let fv = _mm256_set1_pd(factor);
     let mut k = 0usize;
     while k < 20 {
-        // SAFETY: `k` steps by 4 over 20 elements, so `k..k + 4` is in bounds
-        // for both `dst` and `src`; unaligned loads and stores need no
-        // alignment.
+        // SAFETY: `k` is a multiple of 4 below 20, so `k + 4 <= 20`, the length
+        // of both arrays; the unaligned loads and store accept any address.
         unsafe {
             let d = _mm256_loadu_pd(dp.add(k));
             let s = _mm256_loadu_pd(sp.add(k));
