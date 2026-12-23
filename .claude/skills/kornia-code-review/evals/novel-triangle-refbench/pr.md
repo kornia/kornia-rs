@@ -43,7 +43,7 @@ Verdict: approve
 Reuse searches:
   $ rg -n 'pub fn compute_histogram|pub fn threshold_binary<' crates/kornia-imgproc/src
   crates/kornia-imgproc/src/histogram.rs:43:pub fn compute_histogram(
-  crates/kornia-imgproc/src/threshold.rs:488:pub fn threshold_binary<T, const C: usize>(
+  crates/kornia-imgproc/src/threshold.rs:162:pub fn threshold_binary<T, const C: usize>(
   Both are used.
 Skill gaps: none
 ```
