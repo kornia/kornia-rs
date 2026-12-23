@@ -498,6 +498,12 @@ class TestTransforms:
         assert np.array_equal(result.data, expected)
         assert not np.array_equal(result.data, snapshot)
 
+    @pytest.mark.parametrize("channels", [1, 3, 4])
+    @pytest.mark.parametrize("height, width", [(0, 5), (5, 0)])
+    def test_box_blur_empty_image(self, height, width, channels):
+        img = Image.frombuffer(np.zeros((height, width, channels), dtype=np.uint8))
+        assert img.box_blur(kernel_size=3).shape == (height, width, channels)
+
     @pytest.mark.parametrize(
         "method, kwargs, match",
         [
