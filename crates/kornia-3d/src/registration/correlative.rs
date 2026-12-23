@@ -980,8 +980,8 @@ mod tests {
             .iter()
             .map(|p| p.map(|v| v + 0.03 * (rnd() - 0.5)))
             .collect();
-        // Kernels of 1, 3, 5, 13, 17 and 41 cells: below, at and past the
-        // width of one and two vectors.
+        // Kernels of 1, 3, 5, 13, 17 and 41 cells: below and past the width of
+        // one and two vectors.
         for sigma in [0.002, 0.004, 0.01, 0.03, 0.04, 0.1] {
             let mut grid = LikelihoodGrid2d::new(&noisy, 0.01, sigma, [0.3, -0.2]).unwrap();
             for points in [&noisy[..], &noisy[..1], &[], &noisy[..90]] {
@@ -990,6 +990,14 @@ mod tests {
                 assert!(grid.cells == stamped(points, sigma, &grid), "{sigma}");
             }
         }
+    }
+
+    /// The row of the kernel is wider than what is left of the grid.
+    #[test]
+    fn a_grid_smaller_than_a_vector_holds_its_kernel() {
+        let (points, sigma) = ([[0.5, 0.5]], 0.1);
+        let grid = LikelihoodGrid2d::new(&points, 1.0, sigma, [0.0; 2]).unwrap();
+        assert!(grid.cells == stamped(&points, sigma, &grid));
     }
 
     fn rng(seed: u64) -> impl FnMut() -> f64 {

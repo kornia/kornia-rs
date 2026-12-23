@@ -13,13 +13,13 @@ pub(super) const KEEP: u16 = 0x00ff;
 /// Each cell becomes the larger of itself and its kernel value.
 #[inline(always)]
 pub(super) fn raise_to(cells: &mut [u8; LANES], kernel: &[u8; LANES]) {
-    *cells = u8x16::new(*cells).max(u8x16::new(*kernel)).to_array();
+    *cells = u8x16::from(*cells).max(u8x16::from(*kernel)).to_array();
 }
 
 /// Adds each cell that `mask` keeps to its sum, wrapping.
 #[inline(always)]
 pub(super) fn add(sums: &mut [u16; LANES], cells: &[u8; LANES], mask: &[u16; LANES]) {
-    let cells = u8x16::new(*cells);
+    let cells = u8x16::from(*cells);
     let words = [u16x8::from_u8x16_low(cells), u16x8::from_u8x16_high(cells)];
     add_words(sums, words, mask);
 }
