@@ -89,61 +89,61 @@ jobs:
     strategy:
       matrix:
         include:
-          # Python 3.8/3.9/3.10 migrated from macos-13 to macos-14: macos-13
+          # Python 3.8/3.9/3.10 migrated from macos-13 to macos-15: macos-13
           # runner pool is effectively unschedulable for these EOL Python versions
-          # in 2026. setup-python@v6 still serves 3.8+ via tool cache on macos-14.
-          - runs-on: macos-14
+          # in 2026. setup-python@v6 still serves 3.8+ via tool cache on macos-15.
+          - runs-on: macos-15
             python-version: "3.8"
             target: x86_64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.8"
             target: aarch64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.9"
             target: x86_64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.9"
             target: aarch64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.10"
             target: x86_64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.10"
             target: aarch64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.11"
             target: x86_64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.11"
             target: aarch64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.12"
             target: x86_64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.12"
             target: aarch64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.13"
             target: x86_64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.13"
             target: aarch64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.13t"
             target: x86_64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.13t"
             target: aarch64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.14"
             target: x86_64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.14"
             target: aarch64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.14t"
             target: x86_64
-          - runs-on: macos-14
+          - runs-on: macos-15
             python-version: "3.14t"
             target: aarch64
     steps:
