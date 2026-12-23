@@ -8,6 +8,7 @@ use kornia_3d::{
 use kornia_algebra::{Mat3F64, Vec3F64};
 use std::{hint::black_box, sync::atomic::Ordering};
 
+/// Linearise, assemble, factor and trial time so far. The counters are process-wide and never reset.
 fn phase_nanos() -> [u64; 4] {
     [
         BA_LIN_NANOS.load(Ordering::Relaxed),
@@ -17,6 +18,8 @@ fn phase_nanos() -> [u64; 4] {
     ]
 }
 
+/// Times the dense and the sparse reduced system on one synthetic scene without random numbers.
+/// Poses map world to camera (x right, y down, z forward); lengths are in metres.
 fn bench(c: &mut Criterion) {
     const POSES: usize = 200;
     const POINTS: usize = 10_000;
@@ -27,6 +30,7 @@ fn bench(c: &mut Criterion) {
         cy: 240.0,
         ..PinholeCamera::IDENTITY
     };
+    // A straight track, 2 cm per view, keeps every point in front of all cameras.
     let truth_poses: Vec<_> = (0..POSES)
         .map(|i| {
             Pose3d::new(
@@ -51,12 +55,14 @@ fn bench(c: &mut Criterion) {
         let first_pose = point_idx % (POSES - 2);
         for (pose_idx, pose) in truth_poses.iter().enumerate().skip(first_pose).take(3) {
             let camera_point = pose.transform_point(point);
+            let t = observations.len() as f64;
+            let noise_px = [0.3 * (t * 2.3).sin(), 0.3 * (t * 3.1).cos()];
             observations.push(BaObservation {
                 pose_idx,
                 point_idx,
                 pixel: [
-                    (camera.fx * camera_point.x / camera_point.z + camera.cx) as f32,
-                    (camera.fy * camera_point.y / camera_point.z + camera.cy) as f32,
+                    (camera.fx * camera_point.x / camera_point.z + camera.cx + noise_px[0]) as f32,
+                    (camera.fy * camera_point.y / camera_point.z + camera.cy + noise_px[1]) as f32,
                 ],
                 fixed_pose: pose_idx == 0,
                 ..BaObservation::default()
@@ -82,44 +88,51 @@ fn bench(c: &mut Criterion) {
         .enumerate()
         .map(|(i, point)| *point + Vec3F64::new(0.01 * (i as f64).cos(), -0.01, 0.02))
         .collect();
-    let params = BaParams {
-        max_iterations: 3,
-        cost_tolerance: 0.0,
-        gradient_tolerance: 0.0,
-        ..BaParams::default()
-    };
 
-    let mut phase_totals = [0_u128; 4];
-    let mut calls = 0_u64;
-    c.bench_function("schur_ba_200_poses_10000_points_30000_obs", |b| {
-        b.iter(|| {
-            let before = phase_nanos();
-            black_box(
-                bundle_adjust_schur(
-                    black_box(&poses),
-                    black_box(&points),
-                    black_box(&observations),
-                    black_box(&camera),
-                    black_box(&params),
-                )
-                .unwrap(),
-            );
-            let after = phase_nanos();
-            for i in 0..4 {
-                phase_totals[i] += u128::from(after[i].saturating_sub(before[i]));
-            }
-            calls += 1;
+    let mut group = c.benchmark_group("schur_ba_200_poses_10000_points_30000_obs");
+    group.sample_size(10);
+    for (name, sparse_reduced_system) in [("dense", false), ("sparse", true)] {
+        let params = BaParams {
+            max_iterations: 3,
+            cost_tolerance: 0.0,
+            gradient_tolerance: 0.0,
+            sparse_reduced_system,
+            ..BaParams::default()
+        };
+        let mut phase_totals = [0_u64; 4];
+        let mut calls = 0_u64;
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let before = phase_nanos();
+                black_box(
+                    bundle_adjust_schur(
+                        black_box(&poses),
+                        black_box(&points),
+                        black_box(&observations),
+                        black_box(&camera),
+                        black_box(&params),
+                    )
+                    .unwrap(),
+                );
+                let after = phase_nanos();
+                for i in 0..4 {
+                    phase_totals[i] += after[i] - before[i];
+                }
+                calls += 1;
+            });
         });
-    });
-    if calls > 0 {
-        eprintln!(
-            "Schur BA mean phase per solve over {calls} calls (ms): linearise={:.3}, assemble={:.3}, factor={:.3}, trial={:.3}",
-            phase_totals[0] as f64 / calls as f64 / 1e6,
-            phase_totals[1] as f64 / calls as f64 / 1e6,
-            phase_totals[2] as f64 / calls as f64 / 1e6,
-            phase_totals[3] as f64 / calls as f64 / 1e6,
-        );
+        if calls > 0 {
+            let [linearise, assemble, factor, trial] =
+                phase_totals.map(|nanos| nanos as f64 / calls as f64 / 1e6);
+            eprintln!(
+                "{name}, {} threads, mean ms per solve over {calls} calls with warm-up: \
+                 linearise={linearise:.3}, assemble={assemble:.3}, \
+                 factor and back-substitution={factor:.3}, trial={trial:.3}",
+                rayon::current_num_threads(),
+            );
+        }
     }
+    group.finish();
 }
 
 criterion_group!(benches, bench);
