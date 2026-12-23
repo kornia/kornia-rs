@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 SIZES = [(160, 120), (640, 480), (1920, 1080)]
+WARMUP = 10
 ROUNDS = 5
 ITERS = 20
 
@@ -34,6 +35,8 @@ def scene(w: int, h: int) -> np.ndarray:
 
 
 def best_ms(fn) -> float:
+    for _ in range(WARMUP):
+        fn()
     best = float("inf")
     for _ in range(ROUNDS):
         t0 = time.perf_counter()

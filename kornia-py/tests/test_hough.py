@@ -60,6 +60,7 @@ def test_hough_lines_host_image():
         {"theta_step": math.inf},
         {"min_theta": 1.0, "max_theta": 0.5},
         {"min_theta": math.nan},
+        {"min_theta": 1e300, "max_theta": 1e300},
         {"rho_step": 1e-30},
     ],
 )

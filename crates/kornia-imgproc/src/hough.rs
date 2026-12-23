@@ -77,10 +77,11 @@ pub enum HoughError {
         /// The value that was passed.
         value: f32,
     },
-    /// The angle range has a non-finite bound, or `min_theta > max_theta`.
+    /// A bound of the angle range, or the distance between the bounds, is not
+    /// finite as `f32`, or `min_theta > max_theta`.
     #[error(
-        "invalid Hough angle range [{min_theta}, {max_theta}]: bounds must be finite \
-         and min_theta <= max_theta"
+        "invalid Hough angle range [{min_theta:?}, {max_theta:?}]: the bounds and their \
+         distance must be finite as f32, and min_theta <= max_theta"
     )]
     InvalidAngleRange {
         /// Lower bound of the range, in radians.
@@ -130,8 +131,8 @@ pub enum HoughError {
 ///
 /// * [`HoughError::InvalidStep`] if `rho_step` or `theta_step` is not finite
 ///   or not greater than zero.
-/// * [`HoughError::InvalidAngleRange`] if `min_theta` or `max_theta` is not
-///   finite, or `min_theta > max_theta`.
+/// * [`HoughError::InvalidAngleRange`] if `min_theta`, `max_theta` or
+///   their distance is not finite as `f32`, or `min_theta > max_theta`.
 /// * [`HoughError::AccumulatorTooLarge`] if the vote accumulator cannot be
 ///   allocated (very small steps or a very wide angle range).
 /// * [`HoughError::Image`] with [`ImageError::UnsupportedDevice`] if `src` is
@@ -211,8 +212,8 @@ pub struct HoughLinesExecutor {
     peaks: Vec<Peak>,
 }
 
-// Show the buffer capacities, not their contents.
 impl std::fmt::Debug for HoughLinesExecutor {
+    /// Shows the buffer capacities, not their contents.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HoughLinesExecutor")
             .field("accum_capacity", &self.accum.capacity())
@@ -222,13 +223,25 @@ impl std::fmt::Debug for HoughLinesExecutor {
 }
 
 impl HoughLinesExecutor {
-    /// An executor with empty buffers.
+    /// Creates an executor.
+    ///
+    /// # Returns
+    ///
+    /// An executor with empty buffers; the first call allocates them.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Finds straight lines in `src` exactly as [`hough_lines`] does, with the
-    /// same arguments, reusing this executor's buffers.
+    /// Finds straight lines in `src` exactly as [`hough_lines`] does, reusing
+    /// this executor's buffers.
+    ///
+    /// # Arguments
+    ///
+    /// The arguments of [`hough_lines`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` with the lines in `lines`, as [`hough_lines`].
     ///
     /// # Errors
     ///
@@ -251,7 +264,11 @@ impl HoughLinesExecutor {
                 return Err(HoughError::InvalidStep { name, value });
             }
         }
-        if !(min_theta.is_finite() && max_theta.is_finite() && min_theta <= max_theta) {
+        // Checked as `f32`, the type the angles are computed in.
+        let finite = [min_theta, max_theta, max_theta - min_theta]
+            .iter()
+            .all(|&v| (v as f32).is_finite());
+        if !(finite && min_theta <= max_theta) {
             return Err(HoughError::InvalidAngleRange {
                 min_theta,
                 max_theta,
@@ -303,6 +320,8 @@ struct Grid {
 }
 
 impl Grid {
+    /// The grid for an image size, the steps and an angle range, or
+    /// [`HoughError::AccumulatorTooLarge`] if its cell count overflows `usize`.
     fn new(
         width: usize,
         height: usize,
@@ -332,6 +351,7 @@ impl Grid {
         Ok(grid)
     }
 
+    /// The error for a grid that does not fit in memory.
     fn too_large(&self) -> HoughError {
         HoughError::AccumulatorTooLarge {
             angles: self.num_theta,

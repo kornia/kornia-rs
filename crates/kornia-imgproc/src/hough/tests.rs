@@ -201,10 +201,17 @@ fn invalid_angle_range_rejected() {
         (0.0, f64::NAN),
         (0.0, f64::INFINITY),
         (f64::NEG_INFINITY, 0.0),
+        // Finite in `f64`, but not in the `f32` the angles are computed in.
+        (1e300, 1e300),
+        (-1e300, -1e300),
     ] {
         let err = hough_lines(&src, 1.0, DEG, 0, lo, hi, &mut lines);
         assert!(matches!(err, Err(HoughError::InvalidAngleRange { .. })));
     }
+    // Finite bounds whose distance is not finite in `f32`.
+    let err = hough_lines(&src, 1.0, 3e38, 0, -3.4e38, 3.4e38, &mut lines);
+    assert!(matches!(err, Err(HoughError::InvalidAngleRange { .. })));
+    assert!(err.unwrap_err().to_string().contains("[-3.4e38, 3.4e38]"));
     // An empty range is fine: one angle.
     assert!(hough_lines(&src, 1.0, DEG, 0, 0.3, 0.3, &mut lines).is_ok());
 }

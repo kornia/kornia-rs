@@ -182,11 +182,21 @@ def hough_lines(
     min_theta: float = 0.0,
     max_theta: float = 3.141592653589793,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Standard Hough transform for straight lines on a u8 ``(H, W, 1)`` edge map.
+    """Finds straight lines in an edge map with the standard Hough transform.
 
-    Returns ``(lines, votes)``: ``(N, 2)`` float32 ``(rho, theta)`` pairs and ``(N,)``
-    uint32 vote counts, strongest line first. A line needs more than ``threshold``
-    votes; ``rho_step`` and ``theta_step`` are the grid steps (pixels, radians)."""
+    Args:
+        image: u8 edge map of shape (H, W, 1), as a numpy array or a host ``Image``;
+            any non-zero pixel is an edge pixel.
+        rho_step: Distance step of the grid, in pixels.
+        theta_step: Angle step of the grid, in radians.
+        threshold: A line needs more than this many votes (a non-negative int).
+        min_theta: Smallest angle of the grid, in radians.
+        max_theta: Largest angle of the grid, in radians.
+
+    Returns:
+        ``(lines, votes)``: an ``(N, 2)`` float32 array of ``(rho, theta)`` pairs and
+        an ``(N,)`` uint32 array of their vote counts, strongest line first.
+    """
     ...
 def median_blur(
     image: np.ndarray | Image,
