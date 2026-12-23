@@ -2096,6 +2096,9 @@ struct NormalizedTagView {
     corners: [Option<Vec2F64>; 4],
 }
 
+/// Collects the four normalized corners for each registered sighting in tag observation order.
+///
+/// Corners keep their original winding. A corner that cannot be normalized stays `None`.
 fn normalize_tag_views(
     tag: &TagObservation,
     cameras: &[PinholeCamera],
