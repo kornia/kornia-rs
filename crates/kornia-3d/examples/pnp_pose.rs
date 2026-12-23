@@ -15,10 +15,10 @@
 use kornia_3d::pnp::{solve_pnp, solve_pnp_ransac, PnPMethod, PnPResult, RansacParams};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
 
-const FX: f32 = 800.0;
-const FY: f32 = 800.0;
-const CX: f32 = 640.0;
-const CY: f32 = 480.0;
+pub(crate) const FX: f32 = 800.0;
+pub(crate) const FY: f32 = 800.0;
+pub(crate) const CX: f32 = 640.0;
+pub(crate) const CY: f32 = 480.0;
 const POSE_TOL: f32 = 1e-3;
 const RMSE_TOL: f32 = 1e-2;
 
@@ -63,6 +63,18 @@ fn max_pose_error(pose: &PnPResult, r_gt: &Mat3AF32, t_gt: Vec3AF32) -> (f32, f3
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    run(|_, _, _, _| Ok(()))
+}
+
+// The standalone example and Rerun viewer share the same computations and checks.
+pub(crate) fn run(
+    show: impl FnOnce(
+        &[Vec3AF32],
+        Mat3AF32,
+        Vec3AF32,
+        &kornia_3d::pnp::PnPRansacResult,
+    ) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Column-major intrinsics matrix K.
     let k = Mat3AF32::from_cols_array(&[FX, 0.0, 0.0, 0.0, FY, 0.0, CX, CY, 1.0]);
     let r_gt = rotation_yx(12.0, -6.0);
@@ -136,5 +148,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ransac.num_iterations,
     );
 
-    Ok(())
+    show(&world, r_gt, t_gt, &ransac)
 }

@@ -118,22 +118,34 @@ pub(super) fn precompute_contribs(
     (offsets, weights, ksize)
 }
 
-/// Compact per-tap LUT: `xsrc` as `u16`, clamped to `[0, src_w-1]`.
+/// Per-tap source columns, in the narrowest type that holds `src_w - 1`.
 ///
-/// At `kx=30` and `dst_w=224` the combined `(xsrc, xw)` table fits L1 (27 KB)
-/// where `u32` / `i32` would spill (54 KB).
-#[allow(clippy::needless_range_loop)]
-pub(super) fn build_xsrc_lut(xofs: &[i32], dst_w: usize, kx: usize, src_w: usize) -> Vec<u16> {
-    debug_assert!(src_w <= u16::MAX as usize);
-    let mut xsrc = Vec::<u16>::with_capacity(dst_w * kx);
-    for x in 0..dst_w {
-        let x0 = xofs[x];
-        for t in 0..kx {
-            let sx = (x0 + t as i32).clamp(0, src_w as i32 - 1) as u16;
-            xsrc.push(sx);
+/// The CUDA kernel is 11 to 30 % slower with a `u32` table (measured on a
+/// Jetson Orin), so only sources wider than 65,536 columns use `U32`.
+pub(super) enum XsrcLut {
+    /// Sources up to 65,536 columns.
+    U16(Vec<u16>),
+    /// Wider sources.
+    U32(Vec<u32>),
+}
+
+/// Per-tap source columns, clamped to `[0, src_w-1]`.
+pub(super) fn build_xsrc_lut(xofs: &[i32], dst_w: usize, kx: usize, src_w: usize) -> XsrcLut {
+    fn columns<I>(xofs: &[i32], kx: usize, src_w: usize, index: impl Fn(i32) -> I) -> Vec<I> {
+        let mut xsrc = Vec::with_capacity(xofs.len() * kx);
+        for &x0 in xofs {
+            for t in 0..kx {
+                xsrc.push(index((x0 + t as i32).clamp(0, src_w as i32 - 1)));
+            }
         }
+        xsrc
     }
-    xsrc
+    let xofs = &xofs[..dst_w];
+    if src_w <= 1 << 16 {
+        XsrcLut::U16(columns(xofs, kx, src_w, |sx| sx as u16))
+    } else {
+        XsrcLut::U32(columns(xofs, kx, src_w, |sx| sx as u32))
+    }
 }
 
 /// Pack Q14 weights `i32 → i16`. Coefficients have ≤ 16384 peak magnitude and

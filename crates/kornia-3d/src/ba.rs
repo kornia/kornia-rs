@@ -1025,6 +1025,7 @@ pub fn bundle_adjust(
         max_iterations: params.max_iterations,
         cost_tolerance: params.cost_tolerance,
         gradient_tolerance: params.gradient_tolerance,
+        ..Default::default()
     };
 
     let result = optimizer.optimize(&mut problem)?;
@@ -1080,7 +1081,9 @@ pub fn bundle_adjust(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ransac::test_rng::XorShift;
     use kornia_algebra::{Mat3F64, Vec3F64};
+    use rand::RngExt;
 
     fn test_camera() -> PinholeCamera {
         PinholeCamera {
@@ -1394,5 +1397,62 @@ mod tests {
             "robust BA didn't beat L2 on outlier-contaminated point: \
              l2_err={l2_err:.3} robust_err={robust_err:.3}"
         );
+    }
+
+    /// Pose-only BA with 1 px noise and default parameters: rounding of the cost at the optimum
+    /// must not be mistaken for uphill steps, which would run the solve to `max_iterations`.
+    #[test]
+    fn pose_only_bundle_adjust_converges_on_noisy_observations() {
+        let camera = test_camera();
+        for n in [50, 1000, 5000] {
+            let mut unconverged = Vec::new();
+            for seed in 0..50 {
+                let mut rng = XorShift(seed * 7919 + n);
+                let mut uniform = || rng.random::<f64>();
+                let gaussian = |uniform: &mut dyn FnMut() -> f64| {
+                    (-2.0 * (1.0 - uniform()).ln()).sqrt()
+                        * (std::f64::consts::TAU * uniform()).cos()
+                };
+                let (mut points, mut observations) = (Vec::new(), Vec::new());
+                for point_idx in 0..n as usize {
+                    let z = 3.0 + 7.0 * uniform();
+                    let (x, y) = ((uniform() - 0.5) * 0.8, (uniform() - 0.5) * 0.6);
+                    points.push(Vec3F64::new(x, y, 1.0) * z);
+                    observations.push(BaObservation {
+                        point_idx,
+                        pixel: [
+                            (camera.fx * x + camera.cx + gaussian(&mut uniform)) as f32,
+                            (camera.fy * y + camera.cy + gaussian(&mut uniform)) as f32,
+                        ],
+                        fixed_point: true,
+                        ..BaObservation::default()
+                    });
+                }
+                // The true pose is the identity.
+                let (s, c) = (0.02 * gaussian(&mut uniform)).sin_cos();
+                let start = Pose3d::new(
+                    Mat3F64::from_cols(
+                        Vec3F64::new(c, s, 0.0),
+                        Vec3F64::new(-s, c, 0.0),
+                        Vec3F64::new(0.0, 0.0, 1.0),
+                    ),
+                    Vec3F64::new(
+                        0.05 * gaussian(&mut uniform),
+                        0.05 * gaussian(&mut uniform),
+                        0.05 * gaussian(&mut uniform),
+                    ),
+                );
+                let params = BaParams::default();
+                let result =
+                    bundle_adjust(&[start], &points, &observations, &camera, &params).unwrap();
+                if !result.converged {
+                    unconverged.push(seed);
+                }
+            }
+            assert!(
+                unconverged.is_empty(),
+                "{n} points: seeds {unconverged:?} did not converge"
+            );
+        }
     }
 }

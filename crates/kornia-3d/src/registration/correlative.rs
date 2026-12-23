@@ -7,9 +7,11 @@ use std::f64::consts::{PI, TAU};
 
 use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
 
+use super::correlative_kernels::{self as kernels, KEEP, LANES};
 use crate::parallel::prelude::*;
 
-/// Errors of [`LikelihoodGrid2d`] and [`correlative_match`].
+/// Errors of [`LikelihoodGrid2d`], [`correlative_match`] and
+/// [`correlative_refine`](super::correlative_refine()).
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum CorrelativeError {
     /// The cell size is not finite and positive.
@@ -57,24 +59,28 @@ fn cell(v: f64) -> i64 {
 pub const MAX_GRID_CELLS: usize = 1 << 28;
 
 /// Value of a cell that holds a point.
-const OCCUPIED: u8 = 100;
+pub(super) const OCCUPIED: u8 = 100;
 
 /// Karto's correlation grid: every point marks its cell, and each marked cell
 /// stamps a Gaussian kernel `round(100 · exp(-d² / 2σ²))` of half-width
 /// `round(2σ / resolution)` cells, kept as the max over points.
 #[derive(Debug, Clone)]
 pub struct LikelihoodGrid2d {
-    resolution: f64,
+    pub(super) resolution: f64,
+    /// Smear standard deviation, metres.
+    pub(super) sigma: f64,
     /// Lower corner of cell `(0, 0)`, metres.
-    origin: [f64; 2],
-    width: usize,
-    height: usize,
-    cells: Vec<u8>,
-    /// Kernel half-width, cells, and its `(2k + 1)²` values.
+    pub(super) origin: [f64; 2],
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) cells: Vec<u8>,
+    /// Kernel half-width, cells, and its `2k + 1` rows of `stride` values:
+    /// each row ends in zeros up to a whole number of [`LANES`].
     k: usize,
+    stride: usize,
     kernel: Vec<u8>,
-    /// Scratch: the marked cell indices of the last build.
-    marked: Vec<usize>,
+    /// Scratch: one bit per cell, set where a point of the last build lies.
+    marked: Vec<u64>,
 }
 
 impl LikelihoodGrid2d {
@@ -118,22 +124,28 @@ impl LikelihoodGrid2d {
         }
         let k = k as usize;
         let ks = 2 * k + 1;
+        let stride = ks.next_multiple_of(LANES);
         let inv = 1.0 / (2.0 * sigma * sigma);
-        let kernel: Vec<u8> = (0..ks * ks)
+        let kernel: Vec<u8> = (0..ks * stride)
             .map(|n| {
-                let dx = (n % ks) as f64 - k as f64;
-                let dy = (n / ks) as f64 - k as f64;
+                if n % stride >= ks {
+                    return 0;
+                }
+                let dx = (n % stride) as f64 - k as f64;
+                let dy = (n / stride) as f64 - k as f64;
                 let d2 = (dx * dx + dy * dy) * resolution * resolution;
                 ((-d2 * inv).exp() * OCCUPIED as f64).round() as u8
             })
             .collect();
         let mut grid = Self {
             resolution,
+            sigma,
             origin: anchor,
             width: 0,
             height: 0,
             cells: Vec::new(),
             k,
+            stride,
             kernel,
             marked: Vec::new(),
         };
@@ -155,29 +167,24 @@ impl LikelihoodGrid2d {
         points: &[[f64; 2]],
         anchor: [f64; 2],
     ) -> Result<(), CorrelativeError> {
-        if !anchor
-            .iter()
-            .chain(points.iter().flatten())
-            .all(|v| v.is_finite())
-        {
-            return Err(CorrelativeError::NonFinite);
-        }
-        let (k, resolution) = (self.k, self.resolution);
-        if anchor
-            .iter()
-            .chain(points.iter().flatten())
-            .any(|v| v.abs() / resolution > MAX_COORD_CELLS)
-        {
-            return Err(CorrelativeError::TooFar);
-        }
-        let margin = (k + 2) as f64 * resolution;
+        let (k, stride, resolution) = (self.k, self.stride, self.resolution);
+        let mut finite = anchor.iter().all(|v| v.is_finite());
         let (mut lo, mut hi) = (anchor, anchor);
         for p in points {
             for a in 0..2 {
+                finite &= p[a].is_finite();
                 lo[a] = lo[a].min(p[a]);
                 hi[a] = hi[a].max(p[a]);
             }
         }
+        if !finite {
+            return Err(CorrelativeError::NonFinite);
+        }
+        let far = |v: &f64| v.abs() / resolution > MAX_COORD_CELLS;
+        if lo.iter().chain(&hi).any(far) {
+            return Err(CorrelativeError::TooFar);
+        }
+        let margin = (k + 2) as f64 * resolution;
         // Cell i spans [origin + i r, origin + (i + 1) r): its centre is on
         // the anchor's lattice.
         let origin: [f64; 2] = std::array::from_fn(|a| {
@@ -190,29 +197,33 @@ impl LikelihoodGrid2d {
         }
         let (width, height) = (width as usize, height as usize);
 
-        // Each marked cell stamps once: dedup the cell indices.
+        // Each marked cell stamps once, in row order.
         self.marked.clear();
-        self.marked.extend(points.iter().map(|p| {
-            let cx = ((p[0] - origin[0]) / resolution).floor() as usize;
-            let cy = ((p[1] - origin[1]) / resolution).floor() as usize;
-            cy * width + cx
-        }));
-        self.marked.sort_unstable();
-        self.marked.dedup();
+        self.marked.resize((width * height).div_ceil(64), 0);
+        for p in points {
+            // Every point is past the origin, so the cast rounds down.
+            let cx = ((p[0] - origin[0]) / resolution) as usize;
+            let cy = ((p[1] - origin[1]) / resolution) as usize;
+            let id = cy * width + cx;
+            self.marked[id / 64] |= 1 << (id % 64);
+        }
 
         self.cells.clear();
-        self.cells.resize(width * height, 0);
-        let ks = 2 * k + 1;
-        for &id in &self.marked {
-            let (cx, cy) = (id % width, id / width);
-            // The margin keeps every stamp inside the grid.
-            for j in 0..ks {
-                let row = &mut self.cells[(cy + j - k) * width + cx - k..][..ks];
-                for (c, &kv) in row.iter_mut().zip(&self.kernel[j * ks..(j + 1) * ks]) {
-                    *c = (*c).max(kv);
+        // The zeros that end a kernel row may reach past the last cell.
+        self.cells.resize(width * height + stride, 0);
+        for (word, &bits) in self.marked.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let id = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                // The margin keeps every stamp inside the grid.
+                let corner = id - k * width - k;
+                for (j, kernel) in self.kernel.chunks_exact(stride).enumerate() {
+                    stamp_row(&mut self.cells[corner + j * width..][..stride], kernel);
                 }
             }
         }
+        self.cells.truncate(width * height);
         (self.origin, self.width, self.height) = (origin, width, height);
         Ok(())
     }
@@ -237,6 +248,17 @@ impl LikelihoodGrid2d {
         let inside =
             cx >= 0.0 && cy >= 0.0 && (cx as usize) < self.width && (cy as usize) < self.height;
         inside.then(|| self.cells[cy as usize * self.width + cx as usize])
+    }
+}
+
+/// Each cell becomes the larger of itself and its kernel value. Both slices
+/// are a whole number of [`LANES`] long.
+#[inline(always)]
+fn stamp_row(cells: &mut [u8], kernel: &[u8]) {
+    let (cells, _) = cells.as_chunks_mut::<LANES>();
+    let (kernel, _) = kernel.as_chunks::<LANES>();
+    for (cells, kernel) in cells.iter_mut().zip(kernel) {
+        kernels::raise_to(cells, kernel);
     }
 }
 
@@ -447,40 +469,40 @@ fn search(
     ];
     let side = (2 * half / step + 1) as usize;
     let cells = side * side;
+    let distance_penalties: Vec<f64> = (0..cells)
+        .map(|i| {
+            let (dx, dy) = window_offset(i, side, half, step, res);
+            let dp = 1.0 - 0.2 * (dx * dx + dy * dy) / p.distance_variance;
+            dp.max(p.min_distance_penalty)
+        })
+        .collect();
     let mut responses = vec![0.0; (2 * m + 1) as usize * cells];
-    responses
-        .par_chunks_mut(cells)
-        .enumerate()
-        .for_each(|(ai, out)| {
+    responses.par_chunks_mut(cells).enumerate().for_each_init(
+        || (Vec::with_capacity(scan.len()), WindowSums::default()),
+        |(offsets, sums), (ai, out)| {
             let th = center[2] + (ai as i32 - m) as f64 * angle_step;
             let (s, c) = th.sin_cos();
-            let offsets: Vec<(i64, i64)> = scan
-                .iter()
-                .map(|q| {
-                    let (x, y) = (c * q[0] - s * q[1], s * q[0] + c * q[1]);
-                    (cell(x / res), cell(y / res))
-                })
-                .collect();
-            let sums = window_sums(grid, &offsets, cc, half, step);
-            let mut i = 0;
-            let mut iy = -half;
-            while iy <= half {
-                let mut ix = -half;
-                while ix <= half {
-                    let mut r = sums[i] as f64 / count;
-                    if p.penalize {
-                        let (dx, dy) = (ix as f64 * res, iy as f64 * res);
-                        let dp = 1.0 - 0.2 * (dx * dx + dy * dy) / p.distance_variance;
-                        let ap = 1.0 - 0.2 * (th - center[2]).powi(2) / p.angle_variance;
-                        r *= dp.max(p.min_distance_penalty) * ap.max(p.min_angle_penalty);
-                    }
-                    out[i] = r / OCCUPIED as f64;
-                    i += 1;
-                    ix += step;
-                }
-                iy += step;
+            offsets.clear();
+            offsets.extend(scan.iter().map(|q| {
+                let (x, y) = (c * q[0] - s * q[1], s * q[0] + c * q[1]);
+                (cell(x / res), cell(y / res))
+            }));
+            sums.fill(grid, offsets, cc, half, step);
+            for (r, &sum) in out.iter_mut().zip(&sums.sums) {
+                *r = sum as f64 / count;
             }
-        });
+            if p.penalize {
+                let ap = 1.0 - 0.2 * (th - center[2]).powi(2) / p.angle_variance;
+                let ap = ap.max(p.min_angle_penalty);
+                for (r, dp) in out.iter_mut().zip(&distance_penalties) {
+                    *r *= dp * ap;
+                }
+            }
+            for r in out {
+                *r /= OCCUPIED as f64;
+            }
+        },
+    );
     let best = responses.iter().fold(-1.0f64, |b, &r| b.max(r));
     let (mut sx, mut sy, mut cs, mut sn, mut k) = (0.0, 0.0, 0.0, 0.0, 0u32);
     for (j, r) in responses.iter().enumerate() {
@@ -503,62 +525,117 @@ fn search(
     }
 }
 
-/// Sum of the grid values under the rotated points `offsets` for every
-/// candidate cell `cc + (ix, iy)`, `ix, iy` in `-half..=half` by `step`,
-/// row-major. Points off the grid add 0. Each point's candidates read
-/// `side` rows of the grid, so a point whose whole window is on the grid
-/// adds them row by row, without per-cell bounds checks.
-fn window_sums(
-    grid: &LikelihoodGrid2d,
-    offsets: &[(i64, i64)],
-    cc: [i64; 2],
-    half: i32,
-    step: i32,
-) -> Vec<u32> {
-    let side = (2 * half / step + 1) as usize;
-    let (w, h) = (grid.width as i64, grid.height as i64);
-    let (half, step) = (half as i64, step as usize);
-    let span = (side - 1) * step + 1;
-    let mut sums = vec![0u32; side * side];
-    for &(ox, oy) in offsets {
-        let (x0, y0) = (cc[0] - half + ox, cc[1] - half + oy);
-        let inside = x0 >= 0 && y0 >= 0 && x0 + span as i64 <= w && y0 + span as i64 <= h;
-        // Karto's coarse window: 16 candidates two cells apart, read as one
-        // 32-byte row so the even cells load as a vector.
-        let wide = inside && step == 2 && side == 16 && x0 + 32 <= w;
-        if wide {
-            let (acc, _) = sums.as_chunks_mut::<16>();
-            for (r, acc) in acc.iter_mut().enumerate() {
-                let at = (y0 as usize + r * 2) * w as usize + x0 as usize;
-                let row = &grid.cells[at..at + 32];
-                for c in 0..16 {
-                    acc[c] += row[2 * c] as u32;
-                }
+/// Points whose values a `u16` lane holds before it could overflow.
+const POINTS_PER_LANE: usize = u16::MAX as usize / OCCUPIED as usize;
+
+/// The sums of one window, and the buffers to make them.
+#[derive(Default)]
+struct WindowSums {
+    /// Per candidate, row-major.
+    sums: Vec<u32>,
+    /// Each window row padded to a whole number of vectors.
+    lanes: Vec<[u16; LANES]>,
+    /// The columns of a window that are on the grid, for [`kernels::add`].
+    mask: Vec<[u16; LANES]>,
+}
+
+impl WindowSums {
+    /// Sums the grid values under the rotated points `offsets` for every
+    /// candidate cell `cc + (ix, iy)`, `ix, iy` in `-half..=half` by `step`,
+    /// row-major. Points off the grid add 0. Each point's candidates read
+    /// `side` rows of the grid, in vectors for the steps of the two searches.
+    fn fill(
+        &mut self,
+        grid: &LikelihoodGrid2d,
+        offsets: &[(i64, i64)],
+        cc: [i64; 2],
+        half: i32,
+        step: i32,
+    ) {
+        let side = (2 * half / step + 1) as usize;
+        let (w, h) = (grid.width as i64, grid.height as i64);
+        let (half, step) = (half as i64, step as i64);
+        let vectors = side.div_ceil(LANES);
+        let span = (side as i64 - 1) * step + 1;
+        // The candidates of a window from `low` that are in `0..size`.
+        let on_grid = |low: i64, size: i64| {
+            if low >= 0 && low + span <= size {
+                // Most windows, without the divisions.
+                return 0..side;
             }
-        } else if inside {
-            for (r, acc) in sums.chunks_exact_mut(side).enumerate() {
-                let at = (y0 as usize + r * step) * w as usize + x0 as usize;
-                let row = &grid.cells[at..at + span];
-                for (a, &v) in acc.iter_mut().zip(row.iter().step_by(step)) {
-                    *a += v as u32;
-                }
-            }
-        } else {
-            for (r, acc) in sums.chunks_exact_mut(side).enumerate() {
-                let y = y0 + (r * step) as i64;
-                if y < 0 || y >= h {
+            let steps = |to: i64| (to - low + step - 1).div_euclid(step).clamp(0, side as i64);
+            steps(0) as usize..steps(size) as usize
+        };
+        self.sums.clear();
+        self.sums.resize(side * side, 0);
+        let mut masked = 0..0;
+        for offsets in offsets.chunks(POINTS_PER_LANE) {
+            self.lanes.clear();
+            self.lanes.resize(side * vectors, [0; LANES]);
+            for &(ox, oy) in offsets {
+                let (x0, y0) = (cc[0] - half + ox, cc[1] - half + oy);
+                let (columns, rows) = (on_grid(x0, w), on_grid(y0, h));
+                if columns.is_empty() || rows.is_empty() {
                     continue;
                 }
-                for (c, a) in acc.iter_mut().enumerate() {
-                    let x = x0 + (c * step) as i64;
-                    if x >= 0 && x < w {
-                        *a += grid.cells[(y * w + x) as usize] as u32;
+                // A vector may read past both ends of a row: the mask leaves
+                // those cells out, but they must be in the buffer.
+                let low = (y0 + rows.start as i64 * step) * w + x0;
+                let last = low + (rows.len() as i64 - 1) * step * w;
+                let end = last + (vectors * LANES) as i64 * step;
+                if step > 2 || low < 0 || end > grid.cells.len() as i64 {
+                    let cells = &grid.cells[(low + columns.start as i64 * step) as usize..];
+                    let sums = self.sums.chunks_exact_mut(side).skip(rows.start);
+                    for (r, sums) in sums.take(rows.len()).enumerate() {
+                        let row = cells[r * (step * w) as usize..].iter();
+                        let row = row.step_by(step as usize);
+                        for (a, &v) in sums[columns.clone()].iter_mut().zip(row) {
+                            *a += v as u32;
+                        }
                     }
+                    continue;
+                }
+                if columns != masked {
+                    self.mask.clear();
+                    self.mask.resize(vectors, [0; LANES]);
+                    self.mask.as_flattened_mut()[columns.clone()].fill(KEEP);
+                    masked = columns;
+                }
+                let cells = &grid.cells[low as usize..end as usize];
+                let lanes = &mut self.lanes[rows.start * vectors..rows.end * vectors];
+                let row = (step * w) as usize;
+                if step == 1 {
+                    add_rows(cells, row, lanes, &self.mask, kernels::add);
+                } else {
+                    add_rows(cells, row, lanes, &self.mask, kernels::add_even);
+                }
+            }
+            let rows = self.lanes.chunks_exact(vectors);
+            for (acc, lanes) in self.sums.chunks_exact_mut(side).zip(rows) {
+                for (a, &v) in acc.iter_mut().zip(lanes.as_flattened()) {
+                    *a += v as u32;
                 }
             }
         }
     }
-    sums
+}
+
+/// Adds rows of cells to `lanes`, as many vectors per row as `mask` has, with
+/// `add` for each `BYTES` cells. The rows are `row` apart in `cells`.
+#[inline(always)]
+fn add_rows<const BYTES: usize>(
+    cells: &[u8],
+    row: usize,
+    lanes: &mut [[u16; LANES]],
+    mask: &[[u16; LANES]],
+    add: impl Fn(&mut [u16; LANES], &[u8; BYTES], &[u16; LANES]),
+) {
+    for (r, acc) in lanes.chunks_exact_mut(mask.len()).enumerate() {
+        let (cells, _) = cells[r * row..][..mask.len() * BYTES].as_chunks::<BYTES>();
+        for ((acc, cells), mask) in acc.iter_mut().zip(cells).zip(mask) {
+            add(acc, cells, mask);
+        }
+    }
 }
 
 /// Unpenalised response of `scan` at grid cell `cell` and yaw `th`.
@@ -625,6 +702,35 @@ fn positional_covariance(
     [[xx, xy / norm / best], [xy / norm / best, yy]]
 }
 
+/// The `[x, y, yaw]` of `pose`, checked with `scan`: all finite, and the scan
+/// not empty.
+pub(super) fn checked_start(
+    pose: &SE3F64,
+    scan: &[[f64; 2]],
+) -> Result<[f64; 3], CorrelativeError> {
+    let r = pose.r.matrix();
+    let start = [pose.t.x, pose.t.y, r.x_axis.y.atan2(r.x_axis.x)];
+    if !start
+        .iter()
+        .chain(scan.iter().flatten())
+        .all(|v| v.is_finite())
+    {
+        return Err(CorrelativeError::NonFinite);
+    }
+    if scan.is_empty() {
+        return Err(CorrelativeError::EmptyScan);
+    }
+    Ok(start)
+}
+
+/// The pose `[x, y, yaw]`: a rotation about `z`, `z = 0`.
+pub(super) fn planar_pose(p: [f64; 3]) -> SE3F64 {
+    SE3F64::new(
+        SO3F64::exp(Vec3F64::new(0.0, 0.0, p[2])),
+        Vec3F64::new(p[0], p[1], 0.0),
+    )
+}
+
 /// Matches `scan` (sensor frame, metres, `z` ignored) against `grid`, Karto's
 /// way: a coarse search over ±`linear_window` in steps of two cells and
 /// ±`angular_window` in `coarse_angle_step`, around `guess`; then a fine
@@ -685,18 +791,7 @@ pub fn correlative_match(
     params: &CorrelativeParams,
 ) -> Result<CorrelativeResult, CorrelativeError> {
     params.validate()?;
-    let r = guess.r.matrix();
-    let center = [guess.t.x, guess.t.y, r.x_axis.y.atan2(r.x_axis.x)];
-    if !center
-        .iter()
-        .chain(scan.iter().flatten())
-        .all(|v| v.is_finite())
-    {
-        return Err(CorrelativeError::NonFinite);
-    }
-    if scan.is_empty() {
-        return Err(CorrelativeError::EmptyScan);
-    }
+    let center = checked_start(guess, scan)?;
     let count = params.beam_count.unwrap_or(scan.len());
     if count < scan.len() {
         return Err(CorrelativeError::InvalidParams("beam_count"));
@@ -745,12 +840,8 @@ pub fn correlative_match(
     let fine = search(grid, scan, count, coarse.pose, &fine_win, params);
     let pos = positional_covariance(&coarse, center, &coarse_win, res);
     let yaw = angular_variance(grid, scan, count, &fine, coarse.pose[2], &fine_win);
-    let p = fine.pose;
     Ok(CorrelativeResult {
-        pose: SE3F64::new(
-            SO3F64::exp(Vec3F64::new(0.0, 0.0, p[2])),
-            Vec3F64::new(p[0], p[1], 0.0),
-        ),
+        pose: planar_pose(fine.pose),
         response: fine.response,
         covariance: [
             [pos[0][0], pos[0][1], 0.0],
@@ -843,12 +934,70 @@ mod tests {
                 iy += step;
             }
             assert_eq!(want.len(), side * side);
-            assert_eq!(
-                window_sums(&grid, &offsets, cc, half, step),
-                want,
-                "{half} {step}"
-            );
+            let mut got = WindowSums::default();
+            // Twice: nothing may stay from the window before.
+            for _ in 0..2 {
+                got.fill(&grid, &offsets, cc, half, step);
+                assert_eq!(got.sums, want, "{half} {step}");
+            }
         }
+    }
+
+    #[test]
+    fn window_sums_hold_more_points_than_a_lane() {
+        let points: Vec<[f64; 2]> = (0..40).map(|i| [i as f64 * 0.01, 0.0]).collect();
+        let grid = LikelihoodGrid2d::new(&points, 0.01, 0.03, [0.0; 2]).unwrap();
+        let at = grid.cells.iter().position(|&v| v == OCCUPIED).unwrap();
+        let cc = [(at % grid.width) as i64 + 2, (at / grid.width) as i64];
+        let mut got = WindowSums::default();
+        got.fill(&grid, &vec![(0, 0); 2000], cc, 1, 1);
+        assert_eq!(got.sums[4], 2000 * OCCUPIED as u32);
+    }
+
+    /// The grid as it is defined: every point stamps its whole kernel.
+    fn stamped(points: &[[f64; 2]], sigma: f64, grid: &LikelihoodGrid2d) -> Vec<u8> {
+        let (k, r) = (grid.k as i64, grid.resolution);
+        let mut cells = vec![0u8; grid.width * grid.height];
+        for p in points {
+            let cx = ((p[0] - grid.origin[0]) / r).floor() as i64;
+            let cy = ((p[1] - grid.origin[1]) / r).floor() as i64;
+            for dy in -k..=k {
+                for dx in -k..=k {
+                    let d2 = (dx * dx + dy * dy) as f64 * r * r;
+                    let v = (-d2 / (2.0 * sigma * sigma)).exp() * OCCUPIED as f64;
+                    let at = (cy + dy) as usize * grid.width + (cx + dx) as usize;
+                    cells[at] = cells[at].max(v.round() as u8);
+                }
+            }
+        }
+        cells
+    }
+
+    #[test]
+    fn rebuild_stamps_every_point() {
+        let mut rnd = rng(11);
+        let noisy: Vec<[f64; 2]> = room()
+            .iter()
+            .map(|p| p.map(|v| v + 0.03 * (rnd() - 0.5)))
+            .collect();
+        // Kernels of 1, 3, 5, 13, 17 and 41 cells: below and past the width of
+        // one and two vectors.
+        for sigma in [0.002, 0.004, 0.01, 0.03, 0.04, 0.1] {
+            let mut grid = LikelihoodGrid2d::new(&noisy, 0.01, sigma, [0.3, -0.2]).unwrap();
+            for points in [&noisy[..], &noisy[..1], &[], &noisy[..90]] {
+                grid.rebuild(points, [0.017, 0.4]).unwrap();
+                assert_eq!(grid.cells.len(), grid.width * grid.height);
+                assert!(grid.cells == stamped(points, sigma, &grid), "{sigma}");
+            }
+        }
+    }
+
+    /// The row of the kernel is wider than what is left of the grid.
+    #[test]
+    fn a_grid_smaller_than_a_vector_holds_its_kernel() {
+        let (points, sigma) = ([[0.5, 0.5]], 0.1);
+        let grid = LikelihoodGrid2d::new(&points, 1.0, sigma, [0.0; 2]).unwrap();
+        assert!(grid.cells == stamped(&points, sigma, &grid));
     }
 
     fn rng(seed: u64) -> impl FnMut() -> f64 {
@@ -1207,6 +1356,35 @@ mod tests {
             LikelihoodGrid2d::new(&pts[..1], 0.01, 1e3, [0.0, 0.0]),
             Err(CorrelativeError::GridTooLarge(_))
         ));
+    }
+
+    /// The penalty never falls below its floors: floors of 1 leave no penalty,
+    /// however narrow the variances.
+    #[test]
+    fn penalty_stops_at_its_floors() {
+        let map = room();
+        let truth = se2(0.5, -0.38, 0.35);
+        let guess = se2(0.4, -0.3, 0.2);
+        let grid = LikelihoodGrid2d::new(&map, 0.01, 0.03, [0.4, -0.3]).unwrap();
+        let scan = local(&map, &truth);
+        let run = |min_distance_penalty, min_angle_penalty, penalize| {
+            let params = CorrelativeParams {
+                penalize,
+                distance_variance: 1e-4,
+                angle_variance: 1e-4,
+                min_distance_penalty,
+                min_angle_penalty,
+                ..Default::default()
+            };
+            correlative_match(&grid, &scan, &guess, &params).unwrap()
+        };
+        let (free, floored) = (run(0.0, 0.0, false), run(1.0, 1.0, true));
+        assert_eq!(floored.pose.t.to_array(), free.pose.t.to_array());
+        assert_eq!(yaw(&floored.pose).to_bits(), yaw(&free.pose).to_bits());
+        assert_eq!(floored.response.to_bits(), free.response.to_bits());
+        // One floor at a time: the other term still holds the pose back.
+        assert!(run(0.0, 1.0, true).response < free.response);
+        assert!(run(1.0, 0.0, true).response < free.response);
     }
 
     /// Bad windows, steps, penalties and inputs are errors.

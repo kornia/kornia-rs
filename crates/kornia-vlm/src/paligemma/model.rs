@@ -1,3 +1,4 @@
+use crate::encode::encode_ids;
 use crate::paligemma::token_output_stream::TokenOutputStream;
 use crate::paligemma::PaligemmaError;
 use candle_core::{DType, Device, Tensor};
@@ -51,13 +52,7 @@ impl TextGeneration {
         stdout_debug: bool,
     ) -> Result<String, PaligemmaError> {
         self.tokenizer.clear();
-        let mut tokens = self
-            .tokenizer
-            .tokenizer()
-            .encode(prompt, true)
-            .map_err(PaligemmaError::TokenizerError)?
-            .get_ids()
-            .to_vec();
+        let mut tokens = encode_ids(self.tokenizer.tokenizer(), prompt, true)?;
         let mut response = String::new();
         for &t in tokens.iter() {
             if let Some(t) = self.tokenizer.next_token(t)? {

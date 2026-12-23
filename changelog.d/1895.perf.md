@@ -1,0 +1,1 @@
+2D correlative scan matching is faster, with the same results. On one core of a Jetson Orin Nano, with a map of 70 scans of 500 beams: `LikelihoodGrid2d::rebuild` takes 0.67 ms instead of 2.6 ms, `correlative_match` with the default windows 1.1 ms instead of 2.5 ms, and with windows of 1 m and 45 degrees on a coarse grid 3.3 ms instead of 13.0 ms.

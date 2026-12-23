@@ -275,8 +275,8 @@ pub fn scharr<const C: usize>(
 ///
 /// * `src` - The source image with shape (H, W, C).
 /// * `dst` - The destination image with shape (H, W, C).
-/// * `kernel_size` - The size of the kernel (kernel_x, kernel_y).
-/// * `sigma` - The sigma of the gaussian kernel, xy-ordered.
+/// * `sigma` - The sigma of the gaussian kernel, xy-ordered. An axis with a sigma of 0.57 or less
+///   is not blurred: its boxes are all one pixel wide.
 ///
 /// PRECONDITION: `src` and `dst` must have the same shape.
 pub fn box_blur_fast<const C: usize>(
@@ -284,8 +284,12 @@ pub fn box_blur_fast<const C: usize>(
     dst: &mut Image<f32, C>,
     sigma: (f32, f32),
 ) -> Result<(), ImageError> {
-    let half_kernel_x_sizes = kernels::box_blur_fast_kernels_1d(sigma.0, 3);
-    let half_kernel_y_sizes = kernels::box_blur_fast_kernels_1d(sigma.1, 3);
+    // The kernels are full box widths, always odd, and the filter takes a radius.
+    let [x_radii, y_radii] = [sigma.0, sigma.1].map(|sigma| {
+        kernels::box_blur_fast_kernels_1d(sigma, 3)
+            .into_iter()
+            .map(|width| width / 2)
+    });
 
     let transposed_size = ImageSize {
         width: src.size().height,
@@ -295,11 +299,9 @@ pub fn box_blur_fast<const C: usize>(
     let mut input_img = src;
     let mut transposed = Image::<f32, C>::from_size_val(transposed_size, 0.0)?;
 
-    for (half_kernel_x_size, half_kernel_y_size) in
-        half_kernel_x_sizes.iter().zip(half_kernel_y_sizes.iter())
-    {
-        fast_horizontal_filter(input_img, &mut transposed, *half_kernel_x_size)?;
-        fast_horizontal_filter(&transposed, dst, *half_kernel_y_size)?;
+    for (x_radius, y_radius) in x_radii.zip(y_radii) {
+        fast_horizontal_filter(input_img, &mut transposed, x_radius)?;
+        fast_horizontal_filter(&transposed, dst, y_radius)?;
 
         input_img = dst;
     }
@@ -2623,20 +2625,79 @@ mod tests {
         let img = Image::new(size, (0..25).map(|x| x as f32).collect())?;
         let mut dst = Image::<_, 1>::from_size_val(size, 0.0)?;
 
-        box_blur_fast(&img, &mut dst, (0.5, 0.5))?;
+        // Sigma 1 is one 3x3 box. On a ramp only the replicated border changes.
+        box_blur_fast(&img, &mut dst, (1.0, 1.0))?;
 
-        #[rustfmt::skip]
-        assert_eq!(
-            dst.as_slice(),
-            &[
-                4.444444, 4.9259257, 5.7037034, 6.4814816, 6.962963,
-                6.851851, 7.3333335, 8.111111, 8.888889, 9.370372,
-                10.740741, 11.222222, 12.0, 12.777779, 13.259262,
-                14.629628, 15.111112, 15.888888, 16.666666, 17.14815,
-                17.037035, 17.518518, 18.296295, 19.074074, 19.555555,
-            ],
-        );
+        let ramp = [1.0 / 3.0, 1.0, 2.0, 3.0, 11.0 / 3.0];
+        for (i, &value) in dst.as_slice().iter().enumerate() {
+            let expected = 5.0 * ramp[i / 5] + ramp[i % 5];
+            assert!(
+                (value - expected).abs() < 1e-5,
+                "pixel {i}: {value} vs {expected}"
+            );
+        }
 
+        Ok(())
+    }
+
+    /// Blur a centred unit impulse.
+    fn box_blur_fast_impulse(size: ImageSize, sigma: (f32, f32)) -> Result<Vec<f32>, ImageError> {
+        let mut img = Image::<f32, 1>::from_size_val(size, 0.0)?;
+        img.as_slice_mut()[size.height / 2 * size.width + size.width / 2] = 1.0;
+        let mut dst = Image::<f32, 1>::from_size_val(size, 0.0)?;
+        box_blur_fast(&img, &mut dst, sigma)?;
+        Ok(dst.as_slice().to_vec())
+    }
+
+    #[test]
+    fn test_box_blur_fast_width_one_keeps_impulse() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 3,
+            height: 3,
+        };
+        let out = box_blur_fast_impulse(size, (0.5, 0.5))?;
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_box_blur_fast_impulse_support() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 9,
+            height: 7,
+        };
+        // Sigma 1 has box widths 1, 1, 3 and sigma 0.5 only width 1.
+        for (sigma, x_radius, y_radius) in
+            [((1.0, 1.0), 1, 1), ((1.0, 0.5), 1, 0), ((0.5, 1.0), 0, 1)]
+        {
+            let weight = 1.0 / ((2 * x_radius + 1) * (2 * y_radius + 1)) as f32;
+            let out = box_blur_fast_impulse(size, sigma)?;
+            for (i, &value) in out.iter().enumerate() {
+                let inside = (i % 9).abs_diff(4) <= x_radius && (i / 9).abs_diff(3) <= y_radius;
+                let expected = if inside { weight } else { 0.0 };
+                assert!(
+                    (value - expected).abs() < 1e-6,
+                    "sigma {sigma:?}, pixel {i}: {value} vs {expected}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_box_blur_fast_impulse_variance() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 33,
+            height: 33,
+        };
+        let out = box_blur_fast_impulse(size, (3.0, 3.0))?;
+        let variance: f32 = out
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| value * (i % 33).abs_diff(16).pow(2) as f32)
+            .sum();
+        // Widths 5, 5, 7: a box of width w has variance (w^2 - 1) / 12.
+        assert!((variance - 8.0).abs() < 1e-3, "variance {variance}");
         Ok(())
     }
 
