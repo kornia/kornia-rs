@@ -2,6 +2,38 @@
 
 Add a dated section when you measure again after a change or on another machine.
 
+## UP2P against P3P in the PnP RANSAC: 2026-12-23
+
+| Field | Value |
+|---|---|
+| Commit | main `93359c94` plus this change |
+| Machine | AWS m6i.2xlarge, Intel Xeon Platinum 8375C, shared with other builds |
+| Rust | 1.100.1, `bench` profile |
+
+```sh
+cargo bench -p kornia-3d --bench bench_up2p
+```
+
+The bench file describes the 1,000 scenes of each row. The angle is the error of the vertical that
+UP2P gets. Each cell is the share of poses found in percent, then the time of one call in µs: the
+best of three calls per scene, then averaged (median of three runs, which differ by up to 10 %). The
+command also prints the draws and the errors.
+
+| Matches | Noise | Wrong | P3P | UP2P 0° | 0.5° | 1° | 2° | 5° |
+|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 100 | 0.5 px | 30 % | 100.0 (36) | 100.0 (28) | 100.0 (28) | 100.0 (27) | 99.9 (26) | 97.6 (66) |
+| 100 | 0.5 px | 50 % | 100.0 (50) | 100.0 (27) | 100.0 (28) | 100.0 (27) | 100.0 (30) | 92.0 (106) |
+| 100 | 0.5 px | 80 % | 100.0 (468) | 100.0 (66) | 100.0 (68) | 99.5 (74) | 87.6 (132) | 22.0 (222) |
+| 100 | 1 px | 30 % | 100.0 (33) | 100.0 (26) | 100.0 (30) | 100.0 (29) | 99.9 (33) | 93.8 (119) |
+| 100 | 1 px | 50 % | 100.0 (55) | 100.0 (27) | 100.0 (28) | 100.0 (29) | 99.7 (44) | 82.2 (164) |
+| 100 | 1 px | 80 % | 100.0 (470) | 100.0 (69) | 100.0 (71) | 99.3 (94) | 80.9 (174) | 14.4 (228) |
+| 20 | 0.5 px | 30 % | 100.0 (16) | 100.0 (10) | 100.0 (11) | 99.4 (13) | 76.8 (48) | 13.4 (122) |
+| 20 | 0.5 px | 50 % | 100.0 (37) | 100.0 (12) | 99.8 (13) | 90.8 (31) | 43.9 (84) | 4.0 (144) |
+| 20 | 0.5 px | 80 % | 81.5 (380) | 99.2 (55) | 61.3 (107) | 6.1 (143) | 0.6 (165) | 0.1 (174) |
+| 20 | 1 px | 30 % | 100.0 (16) | 100.0 (10) | 99.7 (12) | 97.2 (17) | 65.2 (55) | 7.9 (123) |
+| 20 | 1 px | 50 % | 100.0 (38) | 100.0 (13) | 99.4 (15) | 84.9 (36) | 35.8 (89) | 1.8 (143) |
+| 20 | 1 px | 80 % | 68.6 (378) | 96.2 (58) | 57.7 (111) | 5.1 (142) | 0.5 (163) | 0.0 (172) |
+
 ## EPnP and SQPnP on flat targets: 2026-12-23
 
 EPnP now hands flat points to SQPnP. Same machine, command and scenes as in the section below, with
