@@ -449,37 +449,24 @@ impl BaFrame {
         observations: &[BaObservation],
     ) -> Self {
         let finite = |p: &Vec3F64| p.to_array().into_iter().all(f64::is_finite);
-        let centres: Vec<_> = poses
-            .iter()
-            .map(|pose| {
-                if !pose.rotation.is_finite() || !finite(&pose.translation) {
-                    return None;
-                }
-                let c = pose.camera_centre();
-                finite(&c).then_some(c)
-            })
-            .collect();
-
-        // Each camera contributes its nearest observed landmark so distant tracks
-        // cannot crowd out the foreground. Unobserved placeholder poses have no vote.
-        let mut nearest: Vec<Option<(f64, Vec3F64)>> = vec![None; poses.len()];
+        // Count each observed pose once, excluding unregistered placeholder poses.
+        // Fixed pairs still constrain shared intrinsics in Schur BA.
+        let mut observed = vec![false; poses.len()];
         for obs in observations {
-            let (Some(&Some(c)), Some(&p)) = (centres.get(obs.pose_idx), points.get(obs.point_idx))
-            else {
-                continue;
-            };
-            if !finite(&p) {
-                continue;
-            }
-            let delta = p - c;
-            let d2 = delta.dot(delta);
-            let slot = &mut nearest[obs.pose_idx];
-            if d2.is_finite() && slot.is_none_or(|(best, _)| d2 < best) {
-                *slot = Some((d2, p));
+            if obs.pose_idx < poses.len() && points.get(obs.point_idx).is_some_and(finite) {
+                observed[obs.pose_idx] = true;
             }
         }
-        let origin =
-            Self::median(nearest.iter().flatten().map(|&(_, p)| p)).unwrap_or(Vec3F64::ZERO);
+
+        let centres = poses
+            .iter()
+            .enumerate()
+            .filter(|(i, pose)| {
+                observed[*i] && pose.rotation.is_finite() && finite(&pose.translation)
+            })
+            .map(|(_, pose)| pose.camera_centre())
+            .filter(finite);
+        let origin = Self::median(centres).unwrap_or(Vec3F64::ZERO);
         Self { origin }
     }
 
@@ -1127,21 +1114,21 @@ mod tests {
     use rand::RngExt;
 
     #[test]
-    fn frame_uses_the_nearest_observed_landmark_per_camera() {
-        let at = |x: f64| Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-x, 0., 0.));
+    fn frame_uses_the_per_axis_median_of_observed_finite_camera_centres() {
+        let at = |x, y, z| Pose3d::new(Mat3F64::IDENTITY, -Vec3F64::new(x, y, z));
+        // Finite rotation and translation can still overflow in -Rᵀt.
+        let rotation = Mat3F64::from_cols_array(&[0.6, 0.8, 0., -0.8, 0.6, 0., 0., 0., 1.]);
         let poses = [
-            at(10.),
-            at(20.),
-            at(30.),
+            at(10., -3., 2.),
+            at(20., -1., 3.),
+            at(30., -2., 1.),
             Pose3d::IDENTITY,
-            at(f64::NAN),
+            at(f64::NAN, 0., 0.),
             Pose3d::new(Mat3F64::from_cols_array(&[f64::NAN; 9]), Vec3F64::ZERO),
+            Pose3d::new(rotation, Vec3F64::new(f64::MAX, f64::MAX, 0.)),
         ];
         let points = [
             Vec3F64::new(11., 3., 2.),
-            Vec3F64::new(21., 1., 3.),
-            Vec3F64::new(31., 2., 1.),
-            Vec3F64::new(0., 0., 5000.),
             Vec3F64::new(f64::NAN, 0., 0.),
             Vec3F64::new(0., 0., f64::MAX),
         ];
@@ -1159,15 +1146,21 @@ mod tests {
                 .collect();
             BaFrame::new(&poses, &points, &observations).origin
         };
-        let invalid = [(4, 0), (5, 0), (6, 0), (0, 4), (1, 5), (2, 6)];
+        // Each camera counts once, even when it observes multiple points.
+        let valid = [(0, 0), (1, 0), (1, 2), (2, 0)];
+        assert_eq!(origin(&valid), Vec3F64::new(20., -2., 2.));
+        assert_eq!(origin(&[(0, 2)]), poses[0].camera_centre());
+
+        let invalid = [
+            (4, 0),
+            (5, 0),
+            (6, 0),
+            (poses.len(), 0),
+            (0, 1),
+            (1, points.len()),
+        ];
         assert_eq!(origin(&invalid), Vec3F64::ZERO);
         assert_eq!(origin(&[]), Vec3F64::ZERO);
-        assert_eq!(origin(&[(0, 3)]), points[3]);
-
-        let valid = [(0, 3), (0, 0), (1, 0), (1, 1), (2, 2), (2, 3)];
-        assert_eq!(origin(&valid), Vec3F64::new(21., 2., 2.));
-        // Two cameras can select the same landmark.
-        assert_eq!(origin(&[(0, 0), (1, 0), (2, 2)]), points[0]);
     }
 
     fn test_camera() -> PinholeCamera {
