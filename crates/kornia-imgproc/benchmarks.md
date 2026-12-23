@@ -296,6 +296,30 @@ RAYON_NUM_THREADS=1 taskset -c 2 cargo bench -p kornia-imgproc --features opencv
 
 ---
 
+#### Otsu threshold (u8), CPU, single thread — 2026-12-23
+
+Intel Core i5-12500H (x86_64), Ubuntu 26.04 on WSL2, Rust 1.98.1 `--release`, OpenCV 4.10.0
+from the Ubuntu package (`threshold` with `THRESH_BINARY | THRESH_OTSU`, `opencv` crate
+0.102.0). kornia is `threshold_otsu`; both select the same threshold. `mixed` changes level at
+every pixel, `constant` has one level. Each time is the lowest of ten criterion medians, one
+from each run of this command. The machine is a laptop, so treat the times as indicative.
+
+```sh
+RAYON_NUM_THREADS=1 taskset -c 2 cargo bench -p kornia-imgproc --features opencv_bench --bench bench_threshold -- \
+  --warm-up-time 0.1 --measurement-time 0.3 --sample-size 10 --output-format bencher '^otsu/'
+```
+
+| Image | Size | kornia ms | OpenCV ms |
+|---|---|---:|---:|
+| mixed | 640×480 | 0.116 | 0.120 |
+| mixed | 1920×1080 | 0.81 | 0.90 |
+| mixed | 3840×2160 | 3.64 | 4.10 |
+| constant | 640×480 | 0.171 | 0.209 |
+| constant | 1920×1080 | 1.19 | 1.47 |
+| constant | 3840×2160 | 5.23 | 6.69 |
+
+---
+
 ## GPU resize benchmarks — native CUDA (NVRTC) — 2026-06-30
 
 Rewritten kernels using `cudarc` + NVRTC instead of CubeCL, enabling `__ldg`
