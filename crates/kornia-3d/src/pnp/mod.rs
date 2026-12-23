@@ -151,6 +151,7 @@ pub trait PnPSolver {
 
 /// Enumeration of the Perspective-n-Point algorithms available in this module.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum PnPMethod {
     /// Efficient PnP solver with a user-supplied parameter object.
     EPnP(EPnPParams),
@@ -175,15 +176,20 @@ pub enum PnPMethod {
     ///
     /// Inside [`solve_pnp_ransac`] a sample of two is likelier to hold only
     /// correct matches than a sample of three. Every sampled pose inherits the
-    /// error of the vertical. Only the refinement of [`RansacParams::refit`]
-    /// removes it, and that needs four matches near the best pose: the result may
-    /// keep the full error unless [`PnPRansacResult::refinement`] is
-    /// [`Refinement::Polished`]. With 20 or more correct matches this finds the
-    /// pose about as often as [`Self::P3P`] for errors up to about 1°; above that
-    /// prefer P3P. With only a few correct matches it finds the pose more often
-    /// than P3P if the vertical is accurate, but P3P is safer from an error of
-    /// about 0.5°. A wrong vertical is not an error, it gives a wrong pose with
-    /// few inliers: check `inliers.len()`.
+    /// error of the vertical. Two steps can remove it, and both need at least four
+    /// matches near the best pose: the refinement of [`RansacParams::refit`], and
+    /// the periodic refit of [`RansacParams::lo_every`], which is kept only if it
+    /// finds more inliers. The result may keep the full error unless
+    /// [`PnPRansacResult::refinement`] is [`Refinement::Polished`]. With 20 or
+    /// more correct matches this finds the pose about as often as [`Self::P3P`]
+    /// for errors up to about 1°; above that prefer P3P. With only a few correct
+    /// matches it finds the pose more often than P3P if the vertical is accurate,
+    /// but P3P is safer from an error of about 0.5°. A wrong vertical is not an
+    /// error, it gives a wrong pose with few inliers: check `inliers.len()`.
+    ///
+    /// Two matches alone can fit two poses, both with full support. RANSAC returns
+    /// one of them, and the inlier count cannot tell them apart;
+    /// [`up2p::solve_up2p_multi`] returns both.
     UP2P(UP2PParams),
 }
 

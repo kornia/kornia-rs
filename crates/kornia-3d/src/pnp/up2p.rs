@@ -23,7 +23,9 @@
 //! An error in the measured vertical goes straight into the pose. Treat the
 //! result as a hypothesis to score and to refine over all six degrees of
 //! freedom, not as a final pose.
-//! [`PnPMethod::UP2P`](crate::pnp::PnPMethod::UP2P) does both inside RANSAC.
+//! [`PnPMethod::UP2P`](crate::pnp::PnPMethod::UP2P) does both inside RANSAC,
+//! but skips the final refinement with `refit: false` or with fewer than four
+//! matches near the best pose.
 
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, Vec3F64, SO3F32};
 
@@ -48,8 +50,9 @@ const HORIZONTAL_SIN2_TOL: f64 = 1e-12;
 ///
 /// Both vectors describe the same physical direction: both up or both down.
 /// Only their directions are used, so an accelerometer reading can be passed in
-/// m/s². At rest it points up, so pair it with the world's up vector: with
-/// opposite signs the solver returns no pose or a wrong one, without an error.
+/// m/s², but first rotate it from the IMU frame into the camera frame. At rest it
+/// points up, so pair it with the world's up vector: with opposite signs the
+/// solver returns no pose or a wrong one, without an error.
 #[derive(Debug, Clone, Copy)]
 pub struct UP2PParams {
     /// The vertical in the world frame, e.g. `(0, 0, 1)` for a z-up map.

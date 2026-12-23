@@ -344,6 +344,11 @@ pub struct PnPRansacResult {
 /// At low inlier rates a wrong pose can come back, above all with EPnP: check
 /// `inliers.len()` or use [`PnPMethod::P3P`].
 ///
+/// With [`PnPMethod::UP2P`], two matches alone can fit two poses, both with full
+/// support. This function returns one of them, and the inlier count cannot tell
+/// them apart; [`solve_up2p_multi`](crate::pnp::up2p::solve_up2p_multi) returns
+/// both.
+///
 /// # Errors
 ///
 /// Returns [`PnPRansacError::InvalidConfidence`] for confidence outside `(0, 1)`,
