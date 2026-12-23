@@ -130,7 +130,7 @@ extern "C" __global__ void {name}(
     )
 }
 
-/// Compiled kernels by device ordinal, map name and channel count.
+/// Compiled kernels by CUDA context (they run in no other), map name and channel count.
 type KernelCache = Mutex<HashMap<(usize, &'static str, u32), Arc<CudaKernel>>>;
 static KERNELS: OnceLock<KernelCache> = OnceLock::new();
 
@@ -140,7 +140,7 @@ fn kernel(
     channels: u32,
 ) -> Result<Arc<CudaKernel>, ImageError> {
     let ctx = stream.context();
-    let key = (ctx.ordinal(), map.name(), channels);
+    let key = (ctx.cu_ctx() as usize, map.name(), channels);
     let cache = || {
         let cache = KERNELS.get_or_init(Default::default);
         cache.lock().unwrap_or_else(PoisonError::into_inner)
@@ -153,7 +153,13 @@ fn kernel(
     let name = format!("warp_{}_u8_nearest_c{channels}", map.name());
     let source = nearest_u8_src(&name, map, channels);
     let built = Arc::new(try_compile_with_l1(ctx, &source, &name).map_err(ImageError::Cuda)?);
-    Ok(cache().entry(key).or_insert(built).clone())
+    let mut cache = cache();
+    if cache.len() >= 32 {
+        // A kernel keeps its context alive: evict one so dropped contexts are released.
+        let old = cache.keys().next().copied();
+        old.and_then(|old| cache.remove(&old));
+    }
+    Ok(cache.entry(key).or_insert(built).clone())
 }
 
 /// Launch the u8 nearest warp of `map`. Sizes are `(width, height)`.

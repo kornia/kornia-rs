@@ -370,6 +370,40 @@ mod cuda {
         }
     }
 
+    /// Two contexts on one device: a kernel compiled in one is not valid in the other.
+    #[test]
+    fn u8_nearest_device_equals_host_in_separate_contexts() {
+        use cudarc::driver::{result, sys, CudaContext};
+
+        let primary = default_stream();
+        let device = result::device::get(0).unwrap();
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the driver symbol has this ABI; device is valid and ownership transfers below.
+        let separate = unsafe {
+            // As in `harris_separate_contexts`: cudarc's safe constructor omits CUDA 13.2.
+            let create = sys::culib().get::<unsafe extern "C" fn(*mut sys::CUcontext, u32, sys::CUdevice) -> sys::CUresult>(b"cuCtxCreate_v2\0").unwrap();
+            create(&mut raw, 0, device).result().unwrap();
+            CudaContext::from_raw_context(0, device, raw).unwrap()
+        };
+        let h = [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        for stream in [&primary, &separate.default_stream(), &primary] {
+            assert_u8_nearest_pair::<3>(&h, sz(5, 7), sz(9, 6), stream);
+        }
+    }
+
+    /// 34 kernels in one context, two more than the cache holds, then the first ones again.
+    #[test]
+    fn u8_nearest_device_equals_host_past_the_cache_cap() {
+        let stream = default_stream();
+        let h = [0.9, 0.2, 0.5, -0.1, 1.1, -0.5, 0.01, -0.02, 1.0];
+        macro_rules! check {
+            ($($c:literal)*) => {
+                $(assert_u8_nearest_pair::<$c>(&h, sz(5, 7), sz(9, 6), &stream);)*
+            };
+        }
+        check!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 1 2 3 4);
+    }
+
     /// Seeded sweep of small images. Quarter-step coefficients put many
     /// coordinates exactly on `.5` ties and image edges; thin sources and
     /// C = 2 (no arm of its own in any other kernel) are included.
