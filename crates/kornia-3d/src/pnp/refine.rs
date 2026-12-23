@@ -34,6 +34,9 @@ pub struct LMRefineParams {
     pub cost_tolerance: f32,
     /// Convergence threshold on gradient norm.
     pub gradient_tolerance: f32,
+    /// Convergence threshold for the norm of the proposed local pose step.
+    /// Defaults to `1e-6`. Zero, a negative value or NaN disables this test.
+    pub step_tolerance: f32,
     /// Initial damping factor (lambda).
     pub initial_lambda: f32,
     /// M-estimator kernel applied per-residual (pixel-space, unlike
@@ -54,6 +57,7 @@ impl Default for LMRefineParams {
             max_iterations: 50,
             cost_tolerance: 1e-6,
             gradient_tolerance: 1e-6,
+            step_tolerance: 1e-6,
             initial_lambda: 1e-3,
             robust: RobustKernelKind::Identity,
             robust_scale_sq: f32::INFINITY,
@@ -87,6 +91,14 @@ impl LMRefineParams {
     pub fn with_gradient_tolerance(self, tol: f32) -> Self {
         Self {
             gradient_tolerance: tol,
+            ..self
+        }
+    }
+
+    /// Set step tolerance.
+    pub fn with_step_tolerance(self, tol: f32) -> Self {
+        Self {
+            step_tolerance: tol,
             ..self
         }
     }
@@ -395,8 +407,8 @@ fn median(values: &mut [f32]) -> f32 {
 /// The solver works in a frame centred on the points nearest the initial camera and scaled by their
 /// distance from that camera, so large world coordinates (points far from the origin, a far camera,
 /// or millimetre units) do not break its `f32` steps. The returned pose is in the original world
-/// frame. The LM settings that depend on the pose units (`initial_lambda`, `gradient_tolerance`)
-/// act in that frame.
+/// frame. The LM settings that depend on the pose units (`initial_lambda`, `gradient_tolerance`,
+/// `step_tolerance`) act in that frame.
 ///
 /// # Arguments
 ///
@@ -488,6 +500,7 @@ pub fn refine_pose_lm(
         max_iterations: params.max_iterations,
         cost_tolerance: params.cost_tolerance,
         gradient_tolerance: params.gradient_tolerance,
+        step_tolerance: params.step_tolerance,
     };
 
     let result = optimizer
