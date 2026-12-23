@@ -15,7 +15,7 @@ use kornia_algebra::optim::{
     CauchyLoss, Factor, FactorError, FactorResult, HuberLoss, LevenbergMarquardt,
     LinearizationResult, OptimizerError, Problem, ProblemError, RobustLoss, Variable, VariableType,
 };
-use kornia_algebra::{Mat3AF32, Mat3F64, QuatF32, Vec3AF32, Vec3F64, SE3F32, SO3F32};
+use kornia_algebra::{Mat3F64, QuatF64, Vec3AF32, Vec3F64, SE3F32, SO3F32};
 
 use crate::camera::PinholeCamera;
 use crate::pose::Pose3d;
@@ -432,49 +432,94 @@ pub struct BaResult {
 // f32 ↔ f64 conversion helpers
 // ---------------------------------------------------------------------------
 
-fn pose_to_se3_params(pose: &Pose3d) -> Vec<f32> {
-    let r_f32 = Mat3AF32::from_cols(
-        Vec3AF32::new(
-            pose.rotation.col(0).x as f32,
-            pose.rotation.col(0).y as f32,
-            pose.rotation.col(0).z as f32,
-        ),
-        Vec3AF32::new(
-            pose.rotation.col(1).x as f32,
-            pose.rotation.col(1).y as f32,
-            pose.rotation.col(1).z as f32,
-        ),
-        Vec3AF32::new(
-            pose.rotation.col(2).x as f32,
-            pose.rotation.col(2).y as f32,
-            pose.rotation.col(2).z as f32,
-        ),
-    );
-    let so3 = SO3F32::from_matrix(&r_f32);
-    let se3 = SE3F32::new(
-        so3,
-        Vec3AF32::new(
-            pose.translation.x as f32,
-            pose.translation.y as f32,
-            pose.translation.z as f32,
-        ),
-    );
-    se3.to_params().to_vec()
+/// Translation alone preserves the units of depth measurements and priors.
+pub(crate) struct BaFrame {
+    origin: Vec3F64,
 }
 
-fn se3_params_to_pose(params: &[f32]) -> Pose3d {
-    let q = QuatF32::from_xyzw(params[1], params[2], params[3], params[0]).normalize();
-    let se3 = SE3F32::from_qxyz(q, Vec3AF32::new(params[4], params[5], params[6]));
-    let r = se3.r.matrix();
-    let t = se3.t;
-    Pose3d::new(
-        Mat3F64::from_cols(
-            Vec3F64::new(r.col(0).x as f64, r.col(0).y as f64, r.col(0).z as f64),
-            Vec3F64::new(r.col(1).x as f64, r.col(1).y as f64, r.col(1).z as f64),
-            Vec3F64::new(r.col(2).x as f64, r.col(2).y as f64, r.col(2).z as f64),
-        ),
-        Vec3F64::new(t.x as f64, t.y as f64, t.z as f64),
-    )
+impl BaFrame {
+    #[cfg(test)]
+    pub(crate) const IDENTITY: Self = Self {
+        origin: Vec3F64::ZERO,
+    };
+
+    pub(crate) fn new(
+        poses: &[Pose3d],
+        points: &[Vec3F64],
+        observations: &[BaObservation],
+    ) -> Self {
+        let finite = |p: &Vec3F64| p.to_array().into_iter().all(f64::is_finite);
+        // Count each observed pose once, excluding unregistered placeholder poses.
+        // Fixed pairs still constrain shared intrinsics in Schur BA.
+        let mut observed = vec![false; poses.len()];
+        for obs in observations {
+            if obs.pose_idx < poses.len() && points.get(obs.point_idx).is_some_and(finite) {
+                observed[obs.pose_idx] = true;
+            }
+        }
+
+        let centres = poses
+            .iter()
+            .enumerate()
+            .filter(|(i, pose)| {
+                observed[*i] && pose.rotation.is_finite() && finite(&pose.translation)
+            })
+            .map(|(_, pose)| pose.camera_centre())
+            .filter(finite);
+        let origin = Self::median(centres).unwrap_or(Vec3F64::ZERO);
+        Self { origin }
+    }
+
+    fn median(points: impl Iterator<Item = Vec3F64> + Clone) -> Option<Vec3F64> {
+        let (lower, upper) = points.size_hint();
+        let mut values = Vec::with_capacity(upper.unwrap_or(lower));
+        let mut axis = |component: fn(Vec3F64) -> f64| {
+            values.clear();
+            values.extend(points.clone().map(component));
+            if values.is_empty() {
+                return None;
+            }
+            let mid = values.len() / 2;
+            Some(*values.select_nth_unstable_by(mid, f64::total_cmp).1)
+        };
+        Some(Vec3F64::new(axis(|p| p.x)?, axis(|p| p.y)?, axis(|p| p.z)?))
+    }
+
+    pub(crate) fn point_in(&self, point: Vec3F64) -> Vec3F64 {
+        point - self.origin
+    }
+
+    pub(crate) fn point_out(&self, point: Vec3F64) -> Vec3F64 {
+        point + self.origin
+    }
+
+    pub(crate) fn pose_to_se3(&self, pose: &Pose3d) -> SE3F32 {
+        // Preserve R * p + t before rounding either large term to f32.
+        let t = pose.translation + pose.rotation * self.origin;
+        SE3F32::new(
+            SO3F32::from_matrix(&pose.rotation.as_mat3af32()),
+            t.as_vec3af32(),
+        )
+    }
+
+    pub(crate) fn se3_to_pose(&self, se3: &SE3F32) -> Pose3d {
+        // Normalize in f64 to prevent (R^T R - I) * origin drift in camera_centre().
+        let q64 = QuatF64::from_array(se3.r.q.to_array().map(f64::from)).normalize();
+        let r = Mat3F64::from_quat(q64);
+        Pose3d::new(r, Vec3F64::from(se3.t) - r * self.origin)
+    }
+
+    fn se3_params_to_pose(&self, params: &[f32]) -> Pose3d {
+        self.se3_to_pose(&SE3F32::from_params(params))
+    }
+
+    pub(crate) fn prior_in(&self, prior: BaPosePrior) -> BaPosePrior {
+        let centre = Vec3F64::from_array(prior.center_world.map(f64::from));
+        BaPosePrior {
+            center_world: self.point_in(centre).as_vec3af32().to_array(),
+            ..prior
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -906,6 +951,9 @@ fn build_robust_loss(params: &BaParams) -> Option<Arc<dyn RobustLoss>> {
 /// projection; distortion coefficients are **ignored**. All pixel observations
 /// in [`BaObservation::pixel`] must therefore be undistorted.
 ///
+/// Poses and landmarks are recentered on a scene reference point in `f64`
+/// before the `f32` solve. Results use the original world frame.
+///
 /// Observations with `fixed_pose = true` hold the referenced pose constant.
 pub fn bundle_adjust(
     poses: &[Pose3d],
@@ -932,29 +980,18 @@ pub fn bundle_adjust(
         }
     }
 
-    // Add free pose variables.
-    for (i, pose) in poses.iter().enumerate() {
-        if !pose_is_free[i] {
-            continue;
-        }
-        let se3_params = pose_to_se3_params(pose);
-        let var = Variable::new(format!("pose_{i}"), VariableType::SE3, vec![0.0; 7]);
-        problem.add_variable(var, se3_params)?;
-    }
-
-    // Precompute fixed pose params.
-    let fixed_params: Vec<Option<[f32; 7]>> = poses
+    let frame = BaFrame::new(poses, points, observations);
+    // A free pose can also be held fixed by individual observations.
+    let pose_params: Vec<_> = poses
         .iter()
-        .enumerate()
-        .map(|(i, pose)| {
-            if pose_is_free[i] {
-                None
-            } else {
-                let p = pose_to_se3_params(pose);
-                Some([p[0], p[1], p[2], p[3], p[4], p[5], p[6]])
-            }
-        })
+        .map(|p| frame.pose_to_se3(p).to_params())
         .collect();
+    for (i, params) in pose_params.iter().enumerate() {
+        if pose_is_free[i] {
+            let var = Variable::new(format!("pose_{i}"), VariableType::SE3, vec![0.0; 7]);
+            problem.add_variable(var, params.to_vec())?;
+        }
+    }
 
     // Add free point variables only.
     for (i, pt) in points.iter().enumerate() {
@@ -962,7 +999,7 @@ pub fn bundle_adjust(
             continue;
         }
         let var = Variable::euclidean(format!("pt_{i}"), 3);
-        let init = vec![pt.x as f32, pt.y as f32, pt.z as f32];
+        let init = frame.point_in(*pt).as_vec3af32().to_array().to_vec();
         problem.add_variable(var, init)?;
     }
 
@@ -987,26 +1024,18 @@ pub fn bundle_adjust(
             }
             (true, false) => {
                 let pt_name = format!("pt_{}", obs.point_idx);
-                let fp_arr = fixed_params[obs.pose_idx].unwrap_or_else(|| {
-                    let p = pose_to_se3_params(&poses[obs.pose_idx]);
-                    [p[0], p[1], p[2], p[3], p[4], p[5], p[6]]
-                });
                 let factor = Box::new(
-                    ReprojFactor::new_fixed_pose(obs.pixel, camera, fp_arr)
+                    ReprojFactor::new_fixed_pose(obs.pixel, camera, pose_params[obs.pose_idx])
                         .with_loss(robust_loss.clone()),
                 );
                 problem.add_factor(factor, vec![pt_name])?;
             }
             (false, true) => {
                 let pose_name = format!("pose_{}", obs.pose_idx);
-                let pt = points[obs.point_idx];
+                let pt = frame.point_in(points[obs.point_idx]);
                 let factor = Box::new(
-                    ReprojFactor::new_fixed_point(
-                        obs.pixel,
-                        camera,
-                        [pt.x as f32, pt.y as f32, pt.z as f32],
-                    )
-                    .with_loss(robust_loss.clone()),
+                    ReprojFactor::new_fixed_point(obs.pixel, camera, pt.as_vec3af32().to_array())
+                        .with_loss(robust_loss.clone()),
                 );
                 problem.add_factor(factor, vec![pose_name])?;
             }
@@ -1044,7 +1073,7 @@ pub fn bundle_adjust(
         if pose_is_free[i] {
             let name = format!("pose_{i}");
             let values = &vars[&name].values;
-            out_poses.push(se3_params_to_pose(values));
+            out_poses.push(frame.se3_params_to_pose(values));
         } else {
             out_poses.push(poses[i]);
         }
@@ -1055,11 +1084,11 @@ pub fn bundle_adjust(
         if point_is_free[i] {
             let name = format!("pt_{i}");
             let values = &vars[&name].values;
-            out_points.push(Vec3F64::new(
+            out_points.push(frame.point_out(Vec3F64::new(
                 values[0] as f64,
                 values[1] as f64,
                 values[2] as f64,
-            ));
+            )));
         } else {
             out_points.push(points[i]);
         }
@@ -1082,8 +1111,58 @@ pub fn bundle_adjust(
 mod tests {
     use super::*;
     use crate::ransac::test_rng::XorShift;
-    use kornia_algebra::{Mat3F64, Vec3F64};
+    use kornia_algebra::{Mat3AF32, Mat3F64, Vec3F64};
     use rand::RngExt;
+
+    #[test]
+    fn frame_uses_the_per_axis_median_of_observed_finite_camera_centres() {
+        let at = |x, y, z| Pose3d::new(Mat3F64::IDENTITY, -Vec3F64::new(x, y, z));
+        // Finite rotation and translation can still overflow in -Rᵀt.
+        let rotation = Mat3F64::from_cols_array(&[0.6, 0.8, 0., -0.8, 0.6, 0., 0., 0., 1.]);
+        let poses = [
+            at(10., -3., 2.),
+            at(20., -1., 3.),
+            at(30., -2., 1.),
+            Pose3d::IDENTITY,
+            at(f64::NAN, 0., 0.),
+            Pose3d::new(Mat3F64::from_cols_array(&[f64::NAN; 9]), Vec3F64::ZERO),
+            Pose3d::new(rotation, Vec3F64::new(f64::MAX, f64::MAX, 0.)),
+        ];
+        let points = [
+            Vec3F64::new(11., 3., 2.),
+            Vec3F64::new(f64::NAN, 0., 0.),
+            Vec3F64::new(0., 0., f64::MAX),
+        ];
+        let origin = |pairs: &[(usize, usize)]| {
+            let observations: Vec<_> = pairs
+                .iter()
+                .map(|&(pose_idx, point_idx)| BaObservation {
+                    pose_idx,
+                    point_idx,
+                    // Fixed pairs still constrain shared intrinsics.
+                    fixed_pose: true,
+                    fixed_point: true,
+                    ..Default::default()
+                })
+                .collect();
+            BaFrame::new(&poses, &points, &observations).origin
+        };
+        // Each camera counts once, even when it observes multiple points.
+        let valid = [(0, 0), (1, 0), (1, 2), (2, 0)];
+        assert_eq!(origin(&valid), Vec3F64::new(20., -2., 2.));
+        assert_eq!(origin(&[(0, 2)]), poses[0].camera_centre());
+
+        let invalid = [
+            (4, 0),
+            (5, 0),
+            (6, 0),
+            (poses.len(), 0),
+            (0, 1),
+            (1, points.len()),
+        ];
+        assert_eq!(origin(&invalid), Vec3F64::ZERO);
+        assert_eq!(origin(&[]), Vec3F64::ZERO);
+    }
 
     fn test_camera() -> PinholeCamera {
         PinholeCamera {

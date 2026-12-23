@@ -55,11 +55,11 @@
 
 use faer::prelude::Solve;
 use faer::Mat;
-use kornia_algebra::{Mat3AF32, Mat3F64, Vec3AF32, Vec3F64, SE3F32, SO3F32};
+use kornia_algebra::{Vec3AF32, Vec3F64, SE3F32};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use thiserror::Error;
 
-use crate::ba::{BaError, BaMotionPrior, BaObservation, BaParams, BaPosePrior, BaResult};
+use crate::ba::{BaError, BaFrame, BaMotionPrior, BaObservation, BaParams, BaPosePrior, BaResult};
 use crate::camera::PinholeCamera;
 use crate::pose::Pose3d;
 use crate::ransac::RobustKernelKind;
@@ -462,48 +462,9 @@ fn motion_prior_residual(p0: &SE3F32, p1: &SE3F32, p2: &SE3F32, mp: &BaMotionPri
     r
 }
 
-// ── f32 ↔ f64 conversion helpers (shared shape with ba.rs) ───────────────
-
+#[cfg(test)]
 fn pose_to_se3(pose: &Pose3d) -> SE3F32 {
-    let r = Mat3AF32::from_cols(
-        Vec3AF32::new(
-            pose.rotation.col(0).x as f32,
-            pose.rotation.col(0).y as f32,
-            pose.rotation.col(0).z as f32,
-        ),
-        Vec3AF32::new(
-            pose.rotation.col(1).x as f32,
-            pose.rotation.col(1).y as f32,
-            pose.rotation.col(1).z as f32,
-        ),
-        Vec3AF32::new(
-            pose.rotation.col(2).x as f32,
-            pose.rotation.col(2).y as f32,
-            pose.rotation.col(2).z as f32,
-        ),
-    );
-    let so3 = SO3F32::from_matrix(&r);
-    SE3F32::new(
-        so3,
-        Vec3AF32::new(
-            pose.translation.x as f32,
-            pose.translation.y as f32,
-            pose.translation.z as f32,
-        ),
-    )
-}
-
-fn se3_to_pose(se3: &SE3F32) -> Pose3d {
-    let r = se3.r.matrix();
-    let t = se3.t;
-    Pose3d::new(
-        Mat3F64::from_cols(
-            Vec3F64::new(r.col(0).x as f64, r.col(0).y as f64, r.col(0).z as f64),
-            Vec3F64::new(r.col(1).x as f64, r.col(1).y as f64, r.col(1).z as f64),
-            Vec3F64::new(r.col(2).x as f64, r.col(2).y as f64, r.col(2).z as f64),
-        ),
-        Vec3F64::new(t.x as f64, t.y as f64, t.z as f64),
-    )
+    BaFrame::IDENTITY.pose_to_se3(pose)
 }
 
 // ── Per-observation residual + analytical Jacobian (matches ReprojFactor) ──
@@ -1313,6 +1274,9 @@ fn sparse_llt_solve(
 /// [`crate::ba::bundle_adjust`] but uses Schur internally: the reduced 6P×6P camera system is
 /// solved with `faer`'s dense Cholesky; points are recovered by back-substitution.
 ///
+/// Poses and landmarks are recentered on a scene reference point in `f64`
+/// before the `f32` solve. Camera-frame depths keep their original units.
+///
 /// Respects the `fixed_pose` and `fixed_point` flags on each observation, and honours
 /// `BaParams::robust` (IRLS: residual and Jacobian rows are scaled by √ρ'(s), while the
 /// accept test compares the true robust cost ½ρ(s)), plus `max_iterations`,
@@ -1429,6 +1393,10 @@ pub fn bundle_adjust_schur_with_all_priors(
 /// vertical drift that the per-observation depth residual alone (which only
 /// constrains cam-frame Z) cannot close.
 ///
+/// Camera centres are recentered on the same scene reference point in `f64`.
+/// [`BaPosePrior::center_world`] is `[f32; 3]`, so rounding at large world
+/// coordinates has already occurred before the solver receives the prior.
+///
 /// The pose-prior Jacobian decomposes into a 3×6 block per pose with no
 /// coupling to point variables, so it augments only the on-diagonal
 /// camera-block A_ii in the Schur reduction (B and C are untouched).
@@ -1543,8 +1511,15 @@ fn bundle_adjust_schur_impl(
     }
 
     // Mutable state.
-    let mut se3s: Vec<SE3F32> = poses.iter().map(pose_to_se3).collect();
-    let mut xyz: Vec<Vec3F64> = points.to_vec();
+    let frame = BaFrame::new(poses, points, observations);
+    let mut se3s: Vec<_> = poses.iter().map(|p| frame.pose_to_se3(p)).collect();
+    let mut xyz: Vec<_> = points.iter().map(|&p| frame.point_in(p)).collect();
+    let shifted_pose_priors = pose_priors.map(|priors| {
+        priors
+            .iter()
+            .map(|prior| prior.map(|p| frame.prior_in(p)))
+            .collect::<Vec<_>>()
+    });
 
     // Robust-loss IRLS setup. Loop-invariant, so it is built once rather than per LM iteration.
     // The weight `w` scales the residual and Jacobian rows by √w (equivalent to multiplying the
@@ -1878,7 +1853,7 @@ fn bundle_adjust_schur_impl(
         // docs). With no coupling to point variables, this only augments the
         // pose-block A_ii and g_pose[i]; B and C in the Schur reduction are
         // untouched.
-        if let Some(pp_slice) = pose_priors {
+        if let Some(pp_slice) = &shifted_pose_priors {
             for i_global in 0..p_total {
                 let Some(prior) = pp_slice[i_global] else {
                     continue;
@@ -2657,7 +2632,7 @@ fn bundle_adjust_schur_impl(
         }
 
         // Pose-prior contribution to trial cost.
-        if let Some(pp_slice) = pose_priors {
+        if let Some(pp_slice) = &shifted_pose_priors {
             for i_global in 0..p_total {
                 let Some(prior) = pp_slice[i_global] else {
                     continue;
@@ -2756,7 +2731,7 @@ fn bundle_adjust_schur_impl(
     let mut out_poses = Vec::with_capacity(p_total);
     for i in 0..p_total {
         if pose_is_free[i] {
-            out_poses.push(se3_to_pose(&se3s[i]));
+            out_poses.push(frame.se3_to_pose(&se3s[i]));
         } else {
             out_poses.push(poses[i]);
         }
@@ -2764,7 +2739,7 @@ fn bundle_adjust_schur_impl(
     let mut out_points = Vec::with_capacity(n_total);
     for i in 0..n_total {
         if point_is_free[i] {
-            out_points.push(xyz[i]);
+            out_points.push(frame.point_out(xyz[i]));
         } else {
             out_points.push(points[i]);
         }
@@ -5135,18 +5110,10 @@ mod tests {
         );
     }
 
-    /// The motion-prior FD Jacobian must stay usable on a map far from the origin.
-    ///
-    /// Its translation columns are differenced over camera centres — an f32 `-Rᵀt` — so a fixed
-    /// ABSOLUTE step loses relative precision as coordinates grow: at magnitude `m` the perturbed
-    /// centre keeps only `~7 - log10(m)` significant digits of the step.
-    ///
-    /// The offset here is deliberately extreme, and the honest reason is that anything realistic
-    /// does not discriminate. Measured on this test with the absolute step restored: 500 m passes,
-    /// 5 km passes, and only at 50 km does the ratio fall to 0.3864 and the recovery fail. So this
-    /// is a guard against a class of error, not a reproduction of one that was hurting a real map
-    /// — the relative step is simply free, and unlike the absolute one it has no horizon past
-    /// which it quietly stops working.
+    /// End-to-end motion-prior recovery on a map 50 km from the world origin.
+    /// Schur BA recentres this compact map near zero, so the test does not exercise
+    /// large camera centres in the working frame. The relative finite-difference
+    /// step still protects wide-span maps where centres can remain large.
     #[test]
     fn motion_prior_survives_a_map_far_from_the_origin() {
         const OFFSET: f64 = 50_000.0;
@@ -5608,35 +5575,36 @@ mod tests {
         )
     }
 
-    /// End-to-end A/B: the same problem solved with `sparse_reduced_system` off and on. This is the
-    /// test the unit one cannot be — it exercises the accumulator through the real assembly, so a
-    /// mis-addressed slot or a dropped motion-prior block shows up as a different step and a
-    /// visibly different answer.
+    /// The same problem solved with `sparse_reduced_system` off and on. This is the test the unit
+    /// one cannot be: it exercises the accumulator through the real assembly, so a mis-addressed
+    /// slot or a dropped motion-prior block shows up as a different step.
     ///
-    /// The tolerance is loose relative to the bit-equality above, and deliberately so: the two
-    /// paths hand the SAME lower triangle to DIFFERENT factorisations. A fill-reducing sparse
-    /// Cholesky permutes the matrix and does not perform the dense one's operations in the dense
-    /// one's order, so the steps differ at roundoff and the difference compounds over LM
-    /// iterations. What must not differ is where the two land.
+    /// The two paths hand the SAME lower triangle to DIFFERENT factorisations, so their `f64`
+    /// steps differ at roundoff. Rounded to `f32` they are usually identical, and one ulp apart
+    /// when a component sits on a rounding boundary. The comparison therefore restarts both paths
+    /// from the same state after every step.
     ///
-    /// Runs 60 iterations, not 25, so both paths have actually landed before the ground-truth
-    /// check: at 25 neither has converged on any target, and the snapshot depends on the
-    /// arithmetic. With glam ≥ 0.33.8 using FMA on aarch64 (NEON), the 25-iteration snapshot
-    /// sits at 2.78× improvement against 3.87× on x86_64 (SSE2, no FMA). At 60 iterations both
-    /// sit at the f32 noise floor (cost ~1e-8) with 3.96× and 4.29×.
+    /// Two independent solves cannot be compared this tightly at ANY iteration count. Only camera
+    /// 0 is fixed, so the scene is weakly constrained, and moving one component of one early step
+    /// by one ulp typically moves the final poses by millimetres, however long the solver runs.
+    /// Whether the two paths ever round apart depends on the platform's math functions.
     #[test]
     fn sparse_reduced_system_matches_dense_on_a_sequential_capture() {
+        const STEPS: usize = 10;
+        // Moving every component of a step by one ulp shifts the result by up to 4.9e-6 m (200
+        // random sign patterns), while transposing the motion-prior blocks shifts it by 6.8e-4 m.
+        const MAX_GAP: f64 = 1e-5;
         let cam = test_camera();
         let (poses_gt, poses_init, _points_gt, points_init, obs, motion) = walkthrough(&cam, 10, 2);
 
-        let solve = |sparse: bool| {
+        let solve = |poses: &[Pose3d], points: &[Vec3F64], sparse: bool, max_iterations: usize| {
             bundle_adjust_schur_with_all_priors(
-                &poses_init,
-                &points_init,
+                poses,
+                points,
                 &obs,
                 &cam,
                 &BaParams {
-                    max_iterations: 60,
+                    max_iterations,
                     sparse_reduced_system: sparse,
                     ..BaParams::default()
                 },
@@ -5645,75 +5613,59 @@ mod tests {
             )
             .expect("solve failed")
         };
-        let dense = solve(false);
-        let sparse = solve(true);
-
-        // CONTROL: the solve has to have DONE something, or "the two agree" is a statement about
-        // two no-ops. Measure how far the dense run moved from its initial guess; the agreement
-        // tolerance below is only meaningful if it is far smaller than this.
-        let moved = poses_init
-            .iter()
-            .zip(dense.poses.iter())
-            .map(|(a, b)| (a.translation - b.translation).length())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            moved > 1e-2,
-            "dense run moved poses by at most {moved:e} m — nothing was solved, so agreement \
-             with the sparse run proves nothing"
-        );
-        assert!(
-            dense.final_cost < 1e-4,
-            "dense run did not converge (final cost {})",
-            dense.final_cost
-        );
-
-        let pose_gap = dense
-            .poses
-            .iter()
-            .zip(sparse.poses.iter())
-            .map(|(a, b)| (a.translation - b.translation).length())
-            .fold(0.0_f64, f64::max);
-        let point_gap = dense
-            .points
-            .iter()
-            .zip(sparse.points.iter())
-            .map(|(a, b)| (*a - *b).length())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            pose_gap < 1e-6 && point_gap < 1e-6,
-            "sparse and dense disagree: pose gap {pose_gap:e} m, point gap {point_gap:e} m \
-             (dense moved {moved:e} m from its initial guess)"
-        );
-
-        // And the answer they agree on must be the RIGHT one, or the whole A/B could be two runs
-        // of an identically broken assembly. Stated relative to the initial guess rather than as
-        // an absolute bound: only camera 0 is fixed and every point is free, so the problem keeps
-        // a gauge freedom and exact ground-truth recovery is not on offer at any tolerance.
         let worst = |a: &[Pose3d], b: &[Pose3d]| {
             a.iter()
-                .zip(b.iter())
+                .zip(b)
                 .map(|(p, g)| (p.translation - g.translation).length())
                 .fold(0.0_f64, f64::max)
         };
+
+        let (mut poses, mut points) = (poses_init.clone(), points_init.clone());
+        for step in 1..=STEPS {
+            let dense = solve(&poses, &points, false, 1);
+            let sparse = solve(&poses, &points, true, 1);
+            // CONTROL: a rejected step returns its input, and then "the two agree" is a statement
+            // about two no-ops.
+            let moved = worst(&dense.poses, &poses);
+            assert!(
+                moved > 1e-4,
+                "step {step}: the dense path moved only {moved:e} m"
+            );
+            let pose_gap = worst(&dense.poses, &sparse.poses);
+            let point_gap = dense
+                .points
+                .iter()
+                .zip(&sparse.points)
+                .map(|(a, b)| (*a - *b).length())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                pose_gap < MAX_GAP && point_gap < MAX_GAP,
+                "step {step}: sparse and dense disagree: pose gap {pose_gap:e} m, \
+                 point gap {point_gap:e} m"
+            );
+            (poses, points) = (dense.poses, dense.points);
+        }
+
+        // And each path must reach the RIGHT answer, or the A/B could be two runs of an identically
+        // broken assembly. Stated relative to the initial guess rather than as an absolute bound:
+        // the free scale leaves exact ground-truth recovery off the table at any tolerance. Points
+        // are not checked, because a scale slide far too small to move a camera walks every point
+        // several centimetres; the objective is the scale-free statement.
         let before = worst(&poses_init, &poses_gt);
-        let after = worst(&sparse.poses, &poses_gt);
-        assert!(
-            after * 3.0 < before,
-            "sparse run left the worst pose {after:e} m from truth, having started {before:e} m \
-             away — it agrees with the dense run about a bad answer"
-        );
-        // Points are NOT checked against ground truth, and that is not an oversight: the residual
-        // gauge is a similarity, the scene sits ~5 m out while the cameras span 3.6 m, and a scale
-        // slide far too small to move a camera walks every point several centimetres. Measured
-        // here: poses end 7× closer to truth while the worst point ends FARTHER out than it
-        // started. The gauge-free statement is the objective, so assert on that instead.
-        assert!(
-            (dense.final_cost - sparse.final_cost).abs()
-                <= 1e-3 * dense.final_cost.abs().max(1e-12),
-            "objective disagrees: dense {:e} vs sparse {:e}",
-            dense.final_cost,
-            sparse.final_cost
-        );
+        for sparse in [false, true] {
+            let result = solve(&poses_init, &points_init, sparse, 60);
+            assert!(
+                result.final_cost < 1e-4,
+                "sparse={sparse}: did not converge (final cost {:e})",
+                result.final_cost
+            );
+            let after = worst(&result.poses, &poses_gt);
+            assert!(
+                after * 3.0 < before,
+                "sparse={sparse}: worst pose ends {after:e} m from truth, having started \
+                 {before:e} m away"
+            );
+        }
     }
 
     // ── Shared free intrinsics: α (focal scale) and k1 ──────────────────
