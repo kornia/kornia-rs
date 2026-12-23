@@ -37,7 +37,7 @@ fn bench_adaptive_mean(c: &mut Criterion) {
         for block_size in [3, 5, 15, 31, 51, 67, 101, 4097] {
             let parameter = format!("{width}x{height}/{block_size}");
 
-            let mut threshold = AdaptiveThresholdMean::new(block_size, OFFSET, MAX_VALUE).unwrap();
+            let threshold = AdaptiveThresholdMean::new(block_size, OFFSET, MAX_VALUE).unwrap();
             imgproc::adaptive_threshold(
                 &cv_src,
                 &mut cv_dst,

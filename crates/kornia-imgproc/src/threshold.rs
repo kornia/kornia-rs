@@ -102,12 +102,12 @@ impl AdaptiveThresholdMean {
     /// let size = ImageSize { width: 3, height: 3 };
     /// let src = Image::<u8, 1>::new(size, vec![200, 200, 200, 200, 40, 200, 200, 200, 200])?;
     /// let mut dst = Image::from_size_val(size, 0)?;
-    /// let mut threshold = AdaptiveThresholdMean::new(3, 10, 255)?;
+    /// let threshold = AdaptiveThresholdMean::new(3, 10, 255)?;
     /// threshold.apply(&src, &mut dst)?;
     /// assert_eq!(dst.as_slice(), &[255, 255, 255, 255, 0, 255, 255, 255, 255]);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn apply(&mut self, src: &Image<u8, 1>, dst: &mut Image<u8, 1>) -> Result<(), ImageError> {
+    pub fn apply(&self, src: &Image<u8, 1>, dst: &mut Image<u8, 1>) -> Result<(), ImageError> {
         crate::color::kernel_common::check_size(src, dst)?;
         #[cfg(feature = "cuda")]
         if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
