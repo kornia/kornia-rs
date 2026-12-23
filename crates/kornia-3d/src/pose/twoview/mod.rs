@@ -1316,6 +1316,10 @@ const MIN_FALLBACK_OFF_PLANE_INLIERS: usize = 5;
 /// - 5° and 20°: 59 right, 66 wrong.
 /// - 2.5° and 10°: 43 right, 64 wrong.
 /// - 10° and 40°: 60 right, 97 wrong.
+///
+/// The limits were chosen on this recording. They hold on a flat one that was
+/// not used for the choice (`fr3_nostructure_texture_near_withloop`): fewer
+/// wrong poses, and no right one lost.
 const MAX_FALLBACK_ROTATION_DEG: f64 = 5.0;
 
 /// Largest angle, in degrees, between the two poses' translation directions.
