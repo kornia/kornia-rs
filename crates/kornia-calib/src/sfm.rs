@@ -2090,28 +2090,20 @@ fn triangulate_new(
     }
 }
 
-/// The four normalized corners from a registered view, in the original winding.
-struct NormalizedTagView {
-    camera: usize,
-    corners: [Option<Vec2F64>; 4],
-}
-
-/// Collects the four normalized corners for each registered sighting in tag observation order.
-///
-/// Corners keep their original winding. A corner that cannot be normalized stays `None`.
-fn normalize_tag_views(
+/// Collect normalized corner bearings in observation order for every registered view of the tag.
+/// Keep each camera index and the TL, TR, BR, BL slots even when a corner cannot be undistorted.
+fn tag_bearings(
     tag: &TagObservation,
     cameras: &[PinholeCamera],
     registered: &[bool],
-) -> Vec<NormalizedTagView> {
-    tag.per_camera
-        .iter()
-        .filter(|(camera, _)| registered[*camera])
-        .map(|&(camera, pixels)| NormalizedTagView {
-            camera,
-            corners: pixels.map(|pixel| cameras[camera].normalize(pixel)),
-        })
-        .collect()
+) -> Vec<(usize, [Option<Vec2F64>; 4])> {
+    let mut bearings = Vec::with_capacity(tag.per_camera.len());
+    for (c, corners) in &tag.per_camera {
+        if registered[*c] {
+            bearings.push((*c, corners.map(|uv| cameras[*c].normalize(uv))));
+        }
+    }
+    bearings
 }
 
 /// Metric scale factor `tag_size / reconstructed_side` from the first tag's triangulated corners.
@@ -2132,39 +2124,36 @@ fn tag_scale(
     if !tag_size_m.is_finite() || tag_size_m <= 0.0 {
         return None;
     }
-    let views = normalize_tag_views(tags.first()?, cameras, registered);
-    if views.len() < 2 {
+    let seers = tag_bearings(tags.first()?, cameras, registered);
+    if seers.len() < 2 {
         return None;
     }
-    // Keep the widest-baseline estimate until the all-view fit is available.
-    let centers: Vec<Vec3F64> = views
+    // Widest-baseline placed pair seeing the tag (same pair for all 4 corners).
+    let centers: Vec<Vec3F64> = seers
         .iter()
-        .map(|view| poses_w2c[view.camera].inverse().translation)
+        .map(|(c, _)| poses_w2c[*c].inverse().translation)
         .collect();
     let mut best = (0usize, 1usize, -1.0f64);
-    for i in 0..views.len() {
-        for j in (i + 1)..views.len() {
+    for i in 0..seers.len() {
+        for j in (i + 1)..seers.len() {
             let d = (centers[i] - centers[j]).length();
             if d > best.2 {
                 best = (i, j, d);
             }
         }
     }
-    let (view_a, view_b) = (&views[best.0], &views[best.1]);
-    let (ca, cb) = (view_a.camera, view_b.camera);
+    let (ca, ref a) = seers[best.0];
+    let (cb, ref b) = seers[best.1];
     let mut world: [Option<Vec3F64>; 4] = [None; 4];
-    for (point, (na, nb)) in world
-        .iter_mut()
-        .zip(view_a.corners.into_iter().zip(view_b.corners))
-    {
-        let (Some(na), Some(nb)) = (na, nb) else {
+    for k in 0..4 {
+        let (Some(na), Some(nb)) = (a[k], b[k]) else {
             continue;
         };
         if let Ok(pts) =
             triangulate_matched_points(&[na], &[nb], &poses_w2c[ca], &poses_w2c[cb], idcam, tcfg)
             && pts.len() == 1
         {
-            *point = Some(pts[0].position);
+            world[k] = Some(pts[0].position);
         }
     }
     // Aruco winding (TL,TR,BR,BL): all four edges are one tag side. Average the available edges.
@@ -2894,43 +2883,40 @@ mod tests {
     }
 
     #[test]
-    fn tag_scale_collects_corners_from_all_registered_views() {
-        let cameras = [
-            pinhole(128.0),
-            pinhole(256.0),
-            pinhole(512.0),
-            pinhole(512.0),
-        ];
-        let corners = [(0.0, 0.0), (32.0, 0.0), (32.0, 32.0), (0.0, 32.0)];
+    fn tag_scale_collects_all_registered_views_and_uses_the_widest_pair() {
+        let mut cameras = [400.0, 600.0, 500.0, 800.0].map(pinhole);
+        cameras[2].k1 = -0.28;
+        let poses = [0.0, 1.0, 0.5, 3.0]
+            .map(|x| Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-x, 0.0, 0.0)));
+        let registered = [true, true, true, false];
+        // Views 0 and 1 reconstruct unequal edges so the mean side must be 1.5.
+        let corners = [(0.0, -1.0), (1.0, -1.0), (1.0, 1.0), (0.0, 1.0)]
+            .map(|(x, y)| Vec3F64::new(x, y, 4.0));
+        let mut pixels = [0, 1, 2, 3].map(|c| corners.map(|p| project(p, &poses[c], &cameras[c])));
+        // View 2 has a corner beyond its distortion fold. View 3 never registered.
+        pixels[2][1] = Vec2F64::ZERO;
         let tag = TagObservation {
             tag_id: 7,
-            per_camera: [2, 0, 3, 1]
-                .into_iter()
-                .map(|camera| {
-                    let offset = 32.0 * camera as f64;
-                    (
-                        camera,
-                        corners.map(|(x, y)| Vec2F64::new(320.0 + x + offset, 240.0 + y)),
-                    )
-                })
-                .collect(),
+            per_camera: [2, 3, 0, 1].map(|c| (c, pixels[c])).to_vec(),
         };
 
-        let views = normalize_tag_views(&tag, &cameras, &[true, true, true, false]);
-
+        let bearings = tag_bearings(&tag, &cameras, &registered);
         assert_eq!(
-            views.iter().map(|view| view.camera).collect::<Vec<_>>(),
-            [2, 0, 1]
+            bearings,
+            [2, 0, 1].map(|c| (c, pixels[c].map(|uv| cameras[c].normalize(uv))))
         );
-        for (view, (offset, focal)) in
-            views
-                .iter()
-                .zip([(64.0, 512.0), (0.0, 128.0), (32.0, 256.0)])
-        {
-            let expected =
-                corners.map(|(x, y)| Some(Vec2F64::new((x + offset) / focal, y / focal)));
-            assert_eq!(view.corners, expected, "camera {}", view.camera);
-        }
+        assert!(matches!(bearings[0].1, [Some(_), None, Some(_), Some(_)]));
+
+        let scale = tag_scale(
+            &[tag],
+            &cameras,
+            &poses,
+            &registered,
+            &PinholeCamera::IDENTITY,
+            &TriangulationConfig::default(),
+            0.3,
+        );
+        assert!(scale.is_some_and(|s| (s - 0.2).abs() < 1e-9));
     }
 
     #[test]
