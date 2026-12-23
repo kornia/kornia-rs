@@ -14,10 +14,14 @@
 //! * **Angles**: `theta_n = min_theta + n·theta_step` for `n` in `0..N`, with
 //!   `N = floor((max_theta - min_theta) / theta_step) + 1`. When `N > 1` and
 //!   `(N - 1)·theta_step` is within half a step of `pi`, the last angle is
-//!   dropped, since it describes the same lines as the first one. The angle of
-//!   each table entry is accumulated in `f32`
-//!   (`theta_{n+1} = theta_n + theta_step`) and its sine and cosine are
-//!   evaluated in `f64`, scaled by `1 / rho_step` and stored as `f32`.
+//!   dropped, since it describes the same lines as the first one. In `f32` the
+//!   angle is computed in two ways, which can differ in the last bits. The
+//!   voting table accumulates it (`theta_{n+1} = theta_n + theta_step`), then
+//!   evaluates its sine and cosine in `f64`, scales them by `1 / rho_step` and
+//!   stores them as `f32`. The returned [`HoughLine::theta`] is the product
+//!   `min_theta + n·theta_step`, without the accumulated rounding error. Both
+//!   are part of the bit-exact contract checked by `tests/hough_reference.rs`:
+//!   the first decides the votes, the second the reported angle.
 //! * **Distances**: `N_rho = round_half_even((2·(width + height) + 1) / rho_step)`
 //!   bins, computed in `f32`. A pixel votes for bin
 //!   `round_half_even(x·cos_n + y·sin_n) + (N_rho - 1) / 2` (integer
@@ -30,6 +34,10 @@
 //! * **Order**: by votes, descending; equal votes by angle index, then by
 //!   distance index, ascending. The result does not depend on the number of
 //!   threads.
+//!
+//! [`hough_lines`]: crate::hough::hough_lines
+//! [`HoughLinesExecutor`]: crate::hough::HoughLinesExecutor
+//! [`HoughLine::theta`]: crate::hough::HoughLine::theta
 
 use crate::connected_components::next_nonzero;
 use crate::parallel::prelude::*;
@@ -274,6 +282,8 @@ impl HoughLinesExecutor {
             .sort_unstable_by(|a, b| b.votes.cmp(&a.votes).then((a.n, a.r).cmp(&(b.n, b.r))));
 
         let half = grid.half_rho();
+        // Multiplied, not read from the accumulated voting angles: see "Angles"
+        // in the module docs.
         let theta0 = min_theta as f32;
         lines.extend(self.peaks.iter().map(|p| HoughLine {
             rho: (p.r as i64 - half) as f32 * rho_step,
