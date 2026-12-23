@@ -169,6 +169,22 @@ pub enum PnPMethod {
     /// well-posed samples, plus the roots AP3P's quartic misses on real ones,
     /// from a cubic instead of a quartic. It has no parameters.
     P3P,
+    /// Upright two-point solver ([`up2p`]) for a vertical direction known in the
+    /// world and camera frames, e.g. from an accelerometer. [`solve_pnp`] takes
+    /// two matches, ignores `distortion` and returns the first of up to two poses.
+    ///
+    /// Inside [`solve_pnp_ransac`] a sample of two is likelier to hold only
+    /// correct matches than a sample of three. Every sampled pose inherits the
+    /// error of the vertical. Only the refinement of [`RansacParams::refit`]
+    /// removes it, and that needs four matches near the best pose: the result may
+    /// keep the full error unless [`PnPRansacResult::refinement`] is
+    /// [`Refinement::Polished`]. With 20 or more correct matches this finds the
+    /// pose about as often as [`Self::P3P`] for errors up to about 1°; above that
+    /// prefer P3P. With only a few correct matches it finds the pose more often
+    /// than P3P if the vertical is accurate, but P3P is safer from an error of
+    /// about 0.5°. A wrong vertical is not an error, it gives a wrong pose with
+    /// few inliers: check `inliers.len()`.
+    UP2P(UP2PParams),
 }
 
 /// Dispatch function that routes to the chosen PnP solver.
@@ -185,5 +201,9 @@ pub fn solve_pnp(
         PnPMethod::AP3P(params) => AP3P::solve(world, image, k, distortion, &params),
         PnPMethod::AP3PDefault => AP3P::solve(world, image, k, distortion, &AP3PParams::default()),
         PnPMethod::P3P => P3P::solve(world, image, k, distortion, &()),
+        PnPMethod::UP2P(params) => up2p::solve_up2p_multi(world, image, k, &params)?
+            .into_iter()
+            .next()
+            .ok_or(PnPError::CheiralityCheckFailed),
     }
 }

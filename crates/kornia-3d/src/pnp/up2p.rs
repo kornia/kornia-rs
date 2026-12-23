@@ -23,6 +23,7 @@
 //! An error in the measured vertical goes straight into the pose. Treat the
 //! result as a hypothesis to score and to refine over all six degrees of
 //! freedom, not as a final pose.
+//! [`PnPMethod::UP2P`](crate::pnp::PnPMethod::UP2P) does both inside RANSAC.
 
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, Vec3F64, SO3F32};
 
@@ -33,9 +34,9 @@ use super::{PnPError, PnPResult};
 use crate::pose::{quadratic_roots, ROOT_EPS};
 
 /// Number of correspondences the solver takes.
-const UP2P_POINTS: usize = 2;
+pub(super) const UP2P_POINTS: usize = 2;
 /// Most poses one call returns: the roots of one quadratic.
-const MAX_UP2P_SOLUTIONS: usize = 2;
+pub(super) const MAX_UP2P_SOLUTIONS: usize = 2;
 /// World points whose connecting line has `sin²` of its angle to the vertical
 /// below this lie above each other, which leaves the yaw free.
 const VERTICAL_SIN2_TOL: f64 = 1e-12;
@@ -55,6 +56,23 @@ pub struct UP2PParams {
     pub gravity_world: Vec3AF32,
     /// The same direction in the camera frame (x right, y down, z forward).
     pub gravity_camera: Vec3AF32,
+}
+
+impl UP2PParams {
+    /// Both verticals at unit length, or an error naming the one that has no direction.
+    pub(super) fn unit_verticals(&self) -> Result<UnitVerticals, PnPError> {
+        Ok(UnitVerticals {
+            world: unit_vertical(self.gravity_world, "gravity_world")?,
+            camera: unit_vertical(self.gravity_camera, "gravity_camera")?,
+        })
+    }
+}
+
+/// The checked verticals of [`UP2PParams`], at unit length.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct UnitVerticals {
+    world: Vec3F64,
+    camera: Vec3F64,
 }
 
 /// Solve the upright two-point problem and return every pose with positive
@@ -139,16 +157,19 @@ pub fn solve_up2p_multi(
             "UP2P: the intrinsics are not finite or have a zero focal length".to_string(),
         ));
     }
-    let up_world = unit_vertical(params.gravity_world, "gravity_world")?;
-    let up_camera = unit_vertical(params.gravity_camera, "gravity_camera")?;
+    let verticals = params.unit_verticals()?;
 
-    let bearing = pixel_to_bearing(k);
+    let mut poses = Vec::with_capacity(MAX_UP2P_SOLUTIONS);
     up2p_from_bearings(
-        [bearing(image0), bearing(image1)],
-        [Vec3F64::from(world0), Vec3F64::from(world1)],
-        up_world,
-        up_camera,
-    )
+        [image0, image1].map(pixel_to_bearing(k)),
+        [world0, world1].map(Vec3F64::from),
+        verticals,
+        &mut poses,
+    )?;
+    for pose in &mut poses {
+        pose.rvec = SO3F32::from_matrix(&pose.rotation).log();
+    }
+    Ok(poses)
 }
 
 /// `v` scaled to unit length, or an error naming it when it has no direction.
@@ -164,14 +185,20 @@ fn unit_vertical(v: Vec3AF32, name: &str) -> Result<Vec3F64, PnPError> {
     }
 }
 
-/// Every pose with `d_i x_i = R X_i + t`, `d_i > 0` and
+/// Push onto `out` every pose with `d_i x_i = R X_i + t`, `d_i > 0` and
 /// `R up_world = up_camera`, for unit bearings `x` and unit verticals.
-fn up2p_from_bearings(
+///
+/// The `rvec` of the poses stays zero: RANSAC needs it only for the pose it returns.
+pub(super) fn up2p_from_bearings(
     x: [Vec3F64; 2],
     big_x: [Vec3F64; 2],
-    up_world: Vec3F64,
-    up_camera: Vec3F64,
-) -> Result<Vec<PnPResult>, PnPError> {
+    verticals: UnitVerticals,
+    out: &mut Vec<PnPResult>,
+) -> Result<(), PnPError> {
+    let UnitVerticals {
+        world: up_world,
+        camera: up_camera,
+    } = verticals;
     let edge = big_x[0] - big_x[1];
     let rise = edge.dot(up_world);
     let run = edge - rise * up_world;
@@ -182,7 +209,6 @@ fn up2p_from_bearings(
             "UP2P: the world points coincide or lie above each other".to_string(),
         ));
     }
-    let mut poses = Vec::with_capacity(MAX_UP2P_SOLUTIONS);
 
     // Vertical part: d0 v0 - d1 v1 = rise, a line of depths (d0, d1). Walk it
     // as `foot + s * dir` from its point closest to the origin. Two horizontal
@@ -190,7 +216,7 @@ fn up2p_from_bearings(
     let [v0, v1] = x.map(|ray| ray.dot(up_camera));
     let norm_sq = v0 * v0 + v1 * v1;
     if norm_sq <= HORIZONTAL_SIN2_TOL {
-        return Ok(poses);
+        return Ok(());
     }
     let foot = [rise * v0 / norm_sq, -rise * v1 / norm_sq];
     let norm = norm_sq.sqrt();
@@ -204,7 +230,7 @@ fn up2p_from_bearings(
     let slope_sq = slope.dot(slope);
     if slope_sq <= ROOT_EPS * ROOT_EPS {
         // Equal rays: moving along the line changes no direction.
-        return Ok(poses);
+        return Ok(());
     }
     let inv = 1.0 / slope_sq;
     let (roots, count) = quadratic_roots(
@@ -226,12 +252,9 @@ fn up2p_from_bearings(
         let normal = up_camera.cross(offset + s * slope);
         let r = orthonormal_frame(up_camera, normal) * world_frame_t;
         let t = (d0 * x[0] + d1 * x[1]) * 0.5 - r * centroid;
-        if let Some(mut pose) = minimal_pose(r, t) {
-            pose.rvec = SO3F32::from_matrix(&pose.rotation).log();
-            poses.push(pose);
-        }
+        out.extend(minimal_pose(r, t));
     }
-    Ok(poses)
+    Ok(())
 }
 
 #[cfg(test)]
