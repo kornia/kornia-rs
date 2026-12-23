@@ -69,7 +69,7 @@ Verdict: approve
 Reuse searches:
   $ rg -n 'pub fn compute_histogram|pub fn threshold_binary<' crates/kornia-imgproc/src
   crates/kornia-imgproc/src/histogram.rs:43:pub fn compute_histogram(
-  crates/kornia-imgproc/src/threshold.rs:488:pub fn threshold_binary<T, const C: usize>(
+  crates/kornia-imgproc/src/threshold.rs:162:pub fn threshold_binary<T, const C: usize>(
   Both are used.
 Skill gaps: none
 ```
@@ -95,7 +95,7 @@ index 00000000..448d71ec
 @@ -0,0 +1 @@
 +Added `threshold::threshold_triangle`, the triangle automatic threshold for u8 grayscale images. It returns the threshold as an `i32`, which is -1 or 256 when every pixel or no pixel is set.
 diff --git a/crates/kornia-imgproc/benches/bench_threshold.rs b/crates/kornia-imgproc/benches/bench_threshold.rs
-index 9f443a33..3517fabf 100644
+index ba47626a..78b7e2e5 100644
 --- a/crates/kornia-imgproc/benches/bench_threshold.rs
 +++ b/crates/kornia-imgproc/benches/bench_threshold.rs
 @@ -1,6 +1,6 @@
@@ -106,7 +106,7 @@ index 9f443a33..3517fabf 100644
  use opencv::{core, imgproc, prelude::*};
  use std::hint::black_box;
  
-@@ -100,5 +100,34 @@ fn bench_adaptive_mean(c: &mut Criterion) {
+@@ -97,5 +97,34 @@ fn bench_adaptive_mean(c: &mut Criterion) {
      group.finish();
  }
  
@@ -143,10 +143,10 @@ index 9f443a33..3517fabf 100644
 +criterion_group!(benches, bench_adaptive_mean, bench_triangle);
  criterion_main!(benches);
 diff --git a/crates/kornia-imgproc/src/threshold.rs b/crates/kornia-imgproc/src/threshold.rs
-index 506a0863..206b3672 100644
+index 545aaf4a..3daae49f 100644
 --- a/crates/kornia-imgproc/src/threshold.rs
 +++ b/crates/kornia-imgproc/src/threshold.rs
-@@ -816,13 +816,173 @@ where
+@@ -490,13 +490,173 @@ where
      Ok(())
  }
  
@@ -256,7 +256,7 @@ index 506a0863..206b3672 100644
  
  #[cfg(test)]
  mod tests {
-     use super::{AdaptiveThresholdMean, Workspace};
+     use super::AdaptiveThresholdMean;
      use kornia_image::{Image, ImageError, ImageSize};
  
 +    /// Pads `vals` with its last value to whole 16-pixel rows.
@@ -319,8 +319,8 @@ index 506a0863..206b3672 100644
 +    }
 +
      #[test]
-     fn adaptive_mean_reuses_workspace_across_shapes() -> Result<(), ImageError> {
-         let allocations = |w: &Workspace| {
+     fn adaptive_mean_large_windows_and_wide_fallback() -> Result<(), ImageError> {
+         let size = ImageSize {
 ```
 
-<!-- skill_evals.py sync: b96311bc8699285e -->
+<!-- skill_evals.py sync: e820c07e5340dc5c -->
