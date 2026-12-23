@@ -2090,6 +2090,22 @@ fn triangulate_new(
     }
 }
 
+/// Collect normalized corner bearings in observation order for every registered view of the tag.
+/// Keep each camera index and the TL, TR, BR, BL slots even when a corner cannot be undistorted.
+fn tag_bearings(
+    tag: &TagObservation,
+    cameras: &[PinholeCamera],
+    registered: &[bool],
+) -> Vec<(usize, [Option<Vec2F64>; 4])> {
+    let mut bearings = Vec::with_capacity(tag.per_camera.len());
+    for (c, corners) in &tag.per_camera {
+        if registered[*c] {
+            bearings.push((*c, corners.map(|uv| cameras[*c].normalize(uv))));
+        }
+    }
+    bearings
+}
+
 /// Metric scale factor `tag_size / reconstructed_side` from the first tag's triangulated corners.
 ///
 /// `None` (the map stays up to scale) when `tag_size_m` is not a finite, positive length, fewer than
@@ -2108,20 +2124,14 @@ fn tag_scale(
     if !tag_size_m.is_finite() || tag_size_m <= 0.0 {
         return None;
     }
-    let tag = tags.first()?;
-    let seers: Vec<usize> = tag
-        .per_camera
-        .iter()
-        .map(|(c, _)| *c)
-        .filter(|c| registered[*c])
-        .collect();
+    let seers = tag_bearings(tags.first()?, cameras, registered);
     if seers.len() < 2 {
         return None;
     }
     // Widest-baseline placed pair seeing the tag (same pair for all 4 corners).
     let centers: Vec<Vec3F64> = seers
         .iter()
-        .map(|c| poses_w2c[*c].inverse().translation)
+        .map(|(c, _)| poses_w2c[*c].inverse().translation)
         .collect();
     let mut best = (0usize, 1usize, -1.0f64);
     for i in 0..seers.len() {
@@ -2132,13 +2142,11 @@ fn tag_scale(
             }
         }
     }
-    let (ca, cb) = (seers[best.0], seers[best.1]);
-    let cca = tag.per_camera.iter().find(|(c, _)| *c == ca).unwrap().1;
-    let ccb = tag.per_camera.iter().find(|(c, _)| *c == cb).unwrap().1;
+    let (ca, ref a) = seers[best.0];
+    let (cb, ref b) = seers[best.1];
     let mut world: [Option<Vec3F64>; 4] = [None; 4];
     for k in 0..4 {
-        let (Some(na), Some(nb)) = (cameras[ca].normalize(cca[k]), cameras[cb].normalize(ccb[k]))
-        else {
+        let (Some(na), Some(nb)) = (a[k], b[k]) else {
             continue;
         };
         if let Ok(pts) =
@@ -2872,6 +2880,43 @@ mod tests {
         let (norm, norm_depth) = normalize_tracks(&cameras, &tracks, None);
         assert_eq!(norm[0].len(), 2);
         assert_eq!(norm_depth[0], [None, None]);
+    }
+
+    #[test]
+    fn tag_scale_collects_all_registered_views_and_uses_the_widest_pair() {
+        let mut cameras = [400.0, 600.0, 500.0, 800.0].map(pinhole);
+        cameras[2].k1 = -0.28;
+        let poses = [0.0, 1.0, 0.5, 3.0]
+            .map(|x| Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-x, 0.0, 0.0)));
+        let registered = [true, true, true, false];
+        // Views 0 and 1 reconstruct unequal edges so the mean side must be 1.5.
+        let corners = [(0.0, -1.0), (1.0, -1.0), (1.0, 1.0), (0.0, 1.0)]
+            .map(|(x, y)| Vec3F64::new(x, y, 4.0));
+        let mut pixels = [0, 1, 2, 3].map(|c| corners.map(|p| project(p, &poses[c], &cameras[c])));
+        // View 2 has a corner beyond its distortion fold. View 3 never registered.
+        pixels[2][1] = Vec2F64::ZERO;
+        let tag = TagObservation {
+            tag_id: 7,
+            per_camera: [2, 3, 0, 1].map(|c| (c, pixels[c])).to_vec(),
+        };
+
+        let bearings = tag_bearings(&tag, &cameras, &registered);
+        assert_eq!(
+            bearings,
+            [2, 0, 1].map(|c| (c, pixels[c].map(|uv| cameras[c].normalize(uv))))
+        );
+        assert!(matches!(bearings[0].1, [Some(_), None, Some(_), Some(_)]));
+
+        let scale = tag_scale(
+            &[tag],
+            &cameras,
+            &poses,
+            &registered,
+            &PinholeCamera::IDENTITY,
+            &TriangulationConfig::default(),
+            0.3,
+        );
+        assert!(scale.is_some_and(|s| (s - 0.2).abs() < 1e-9));
     }
 
     #[test]
