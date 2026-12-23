@@ -29,6 +29,10 @@ pub mod warp_perspective;
 /// fixed point, byte-exact with the CPU `warp_perspective_u8`).
 pub mod warp_perspective_u8;
 
+/// Native CUDA u8 warp-affine and warp-perspective kernels with nearest
+/// sampling (byte-exact with the CPU nearest arms).
+pub(crate) mod warp_u8_nearest;
+
 /// Native CUDA remap kernel — generic warp via precomputed coordinate maps.
 pub mod remap;
 

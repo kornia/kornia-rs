@@ -259,6 +259,33 @@ fn depth_residual(z: f32, m: f32, s: f32, sigma: f32, log_mode: bool) -> (f32, f
     }
 }
 
+/// Depth residual with its pose row (1×6, `[ρ | ω]`) and point row (1×3).
+///
+/// Poses update as `T·exp(ξ)` ([`SE3F32::retract`]), so with `S = −R·[p_w]×`:
+/// `∂z/∂ρ` and `∂z/∂p_w` are row 2 of `R`, and `∂z/∂ω` is row 2 of `S`.
+#[inline]
+fn depth_residual_and_jacobians(
+    pose: &SE3F32,
+    point_w: &Vec3F64,
+    m: f32,
+    s: f32,
+    sigma: f32,
+    log_mode: bool,
+) -> (f32, [f32; 6], [f32; 3]) {
+    let (r, dr_dz) = depth_residual(clamped_z(pose, point_w), m, s, sigma, log_mode);
+
+    let rm = pose.r.matrix();
+    let (r20, r21, r22) = (rm.col(0).z, rm.col(1).z, rm.col(2).z);
+    let (px, py, pz) = (point_w.x as f32, point_w.y as f32, point_w.z as f32);
+    let s20 = -pz * r21 + py * r22;
+    let s21 = pz * r20 - px * r22;
+    let s22 = -py * r20 + px * r21;
+
+    let j_pose = [r20, r21, r22, s20, s21, s22].map(|v| v * dr_dz);
+    let j_point = [r20, r21, r22].map(|v| v * dr_dz);
+    (r, j_pose, j_point)
+}
+
 /// Regularised closed-form update of the per-camera depth scales, holding poses and points fixed.
 ///
 /// The log residual is LINEAR in `ln s_i`, so this block of the objective
@@ -1734,53 +1761,13 @@ fn bundle_adjust_schur_impl(
             }
 
             // ── Depth residual (optional metric anchor) ─────────────────
-            // r_z = (Z_pred − d_meas) / σ_depth
-            // ∂Z/∂ρ  = e_z   (translation tangent contributes 1 to z)
-            // ∂Z/∂ω  = row 2 of S = -R · skew(p_w)
-            // ∂Z/∂Xw = row 2 of R
-            // We treat the depth residual as a single extra row in the
-            // stacked Jacobian, weighted by 1/σ. Its outer products are
-            // added to A_p, C_p, B as for any other residual.
+            // One extra row in the stacked Jacobian, accumulated into A, C and B like the
+            // reprojection rows. See `depth_residual_and_jacobians`.
             if let Some(d_meas) = obs.depth_meas {
                 let sigma = obs.depth_sigma.max(1e-6);
-
-                // Recompute Z_pred + jacobian rows. We need the same z-clamp
-                // semantics, and the geometry-only Jacobians (no projection
-                // coefficients a0/b1/a2/b2).
-                let pw = Vec3AF32::new(point.x as f32, point.y as f32, point.z as f32);
-                let z_pred = clamped_z(pose, point);
-
-                // Depth residual and `∂r/∂z`. In the absolute form the derivative is the constant
-                // `1/σ` the Jacobian rows used to carry; in the log form it varies with `z`, which
-                // is exactly what makes a fractional error cost the same near and far.
                 let s_depth = dscales.get(obs.pose_idx).copied().unwrap_or(1.0);
-                let (r_z, inv_sigma) = depth_residual(z_pred, d_meas, s_depth, sigma, log_depth);
-
-                // J rows (1×6 pose, 1×3 point), all scaled by 1/σ.
-                let rm = pose.r.matrix();
-                let r20 = rm.col(0).z;
-                let r21 = rm.col(1).z;
-                let r22 = rm.col(2).z;
-                let (px, py, pz) = (pw.x, pw.y, pw.z);
-                // Row 2 of S = -R · skew(p_w):
-                //   col0: -pz·r21 + py·r22
-                //   col1:  pz·r20 - px·r22
-                //   col2: -py·r20 + px·r21
-                let s20 = -pz * r21 + py * r22;
-                let s21 = pz * r20 - px * r22;
-                let s22 = -py * r20 + px * r21;
-
-                // J_pose_depth (1×6): [ρ(0,0,1) | ω(s20, s21, s22)] / σ
-                let jpd = [
-                    0.0_f32 * inv_sigma,
-                    0.0_f32 * inv_sigma,
-                    1.0_f32 * inv_sigma,
-                    s20 * inv_sigma,
-                    s21 * inv_sigma,
-                    s22 * inv_sigma,
-                ];
-                // J_point_depth (1×3): [r20, r21, r22] / σ
-                let jxd = [r20 * inv_sigma, r21 * inv_sigma, r22 * inv_sigma];
+                let (r_z, jpd, jxd) =
+                    depth_residual_and_jacobians(pose, point, d_meas, s_depth, sigma, log_depth);
 
                 // ── Apply IRLS robust weight to the depth residual ────────
                 // The depth residual is a single scalar r_z (already scaled by
@@ -3362,6 +3349,52 @@ mod tests {
         let _ = j_pose;
     }
 
+    /// The depth row the solver uses, against central differences through its own `retract`.
+    #[test]
+    fn depth_jacobians_match_central_differences_for_a_rotated_camera() {
+        const H: f32 = 1e-2;
+        let pose = SE3F32::IDENTITY.retract(&[0.4, -0.2, 0.5, 0.5, -0.6, 0.3]);
+        let point = Vec3F64::new(0.7, -1.1, 3.9);
+        // The three translation entries must be clearly nonzero and differ from [0, 0, 1].
+        let rm = pose.r.matrix();
+        for v in [rm.col(0).z, rm.col(1).z, rm.col(2).z] {
+            assert!((0.2..0.9).contains(&v.abs()), "row 2 of R has entry {v}");
+        }
+
+        let mut wrong = Vec::new();
+        for log_mode in [false, true] {
+            let eval = |p: &SE3F32, x: &Vec3F64| {
+                depth_residual_and_jacobians(p, x, 3.0, 1.2, 0.05, log_mode)
+            };
+            let (_, j_pose, j_point) = eval(&pose, &point);
+            let mut check = |name: &str, analytic: f32, hi: f32, lo: f32| {
+                let numeric = (hi - lo) / (2.0 * H);
+                if (numeric - analytic).abs() > 1e-2 * numeric.abs().max(1.0) {
+                    wrong.push(format!(
+                        "log={log_mode} {name}: analytic {analytic}, central difference {numeric}"
+                    ));
+                }
+            };
+            for k in 0..6 {
+                let mut d = [0.0f32; 6];
+                d[k] = H;
+                let hi = eval(&pose.retract(&d), &point).0;
+                d[k] = -H;
+                let lo = eval(&pose.retract(&d), &point).0;
+                check(&format!("j_pose[{k}]"), j_pose[k], hi, lo);
+            }
+            for k in 0..3 {
+                let mut d = [0.0f64; 3];
+                d[k] = f64::from(H);
+                let d = Vec3F64::from(d);
+                let hi = eval(&pose, &(point + d)).0;
+                let lo = eval(&pose, &(point - d)).0;
+                check(&format!("j_point[{k}]"), j_point[k], hi, lo);
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// they demonstrably do not.
     #[test]
     fn depth_residual_log_branch_is_zero_and_correctly_sloped_at_z_eq_sm() {
@@ -3466,6 +3499,37 @@ mod tests {
             err_free < 0.85 * err_frozen,
             "free scale ({err_free:.4} m) did not beat frozen ({err_frozen:.4} m) \
              — the joint scale estimate is inert"
+        );
+    }
+
+    /// Rotating the world rotates every camera but not the objective, so a solve with noisy depth
+    /// must reach the same cost in both frames.
+    #[test]
+    fn depth_solve_does_not_depend_on_the_world_frame() {
+        let (cam, _, _, observations, init_poses, init_points) = per_camera_scale_scene();
+        let q = kornia_algebra::SO3F64::exp(Vec3F64::new(0.5, -0.6, 0.3)).matrix();
+        let rotated_poses: Vec<Pose3d> = init_poses
+            .iter()
+            .map(|p| Pose3d::new(p.rotation * q.transpose(), p.translation))
+            .collect();
+        let rotated_points: Vec<Vec3F64> = init_points.iter().map(|p| q * *p).collect();
+
+        let params = BaParams {
+            max_iterations: 100,
+            cost_tolerance: 1e-8,
+            depth_log_residual: true,
+            ..BaParams::default()
+        };
+        let cost = |poses: &[Pose3d], points: &[Vec3F64]| {
+            bundle_adjust_schur(poses, points, &observations, &cam, &params)
+                .unwrap()
+                .final_cost
+        };
+        let reference = cost(&init_poses, &init_points);
+        let rotated = cost(&rotated_poses, &rotated_points);
+        assert!(
+            (rotated - reference).abs() < 1e-3 * reference,
+            "final cost {rotated} in the rotated world, {reference} in the original one"
         );
     }
 

@@ -1,0 +1,1 @@
+`kornia_rs.imgproc.warp_affine` and `warp_perspective` now honour `interpolation="nearest"` for u8 device images, with the same bytes as the CPU path. They used to warp bilinearly whatever mode was passed, which blended the class ids of label maps and masks. In Rust, `warp_affine_u8` and `warp_perspective_u8` accept device images for `InterpolationMode::Nearest` too.

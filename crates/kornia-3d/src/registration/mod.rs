@@ -32,6 +32,12 @@ pub use correlative::{
     LikelihoodGrid2d, MAX_COORD_CELLS, MAX_GRID_CELLS,
 };
 
+mod correlative_kernels;
+mod correlative_refine;
+pub use correlative_refine::{
+    correlative_refine, CorrelativeRefineParams, CorrelativeRefineResult, CorrelativeRefineScratch,
+};
+
 /// Packed ICP normal equations: `JᵀJ` from its row-major upper triangle
 /// (`acc[..21]`) and `Jᵀr` from `acc[21..27]`.
 fn unpack_normal_equations(acc: &[f64]) -> (Mat6F64, Vec6F64) {

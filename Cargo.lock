@@ -8745,6 +8745,7 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.21",
+ "wide 1.8.0",
 ]
 
 [[package]]
@@ -11097,6 +11098,17 @@ dependencies = [
  "ort",
  "ort-sys",
  "rerun",
+]
+
+[[package]]
+name = "onnx_siglip2"
+version = "0.2.0"
+dependencies = [
+ "argh",
+ "kornia",
+ "kornia-tensor",
+ "ort",
+ "ort-sys",
 ]
 
 [[package]]
