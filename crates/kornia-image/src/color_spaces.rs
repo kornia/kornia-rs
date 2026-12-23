@@ -667,6 +667,16 @@ macro_rules! define_packed_422 {
                 Ok(Self { size, data })
             }
 
+            #[doc = concat!("Create a ", stringify!($name), " buffer with every byte (luma and chroma) set to `val`.")]
+            ///
+            /// # Errors
+            ///
+            /// Returns [`ImageError::InvalidImageSize`] if the width is odd, and
+            /// [`ImageError::InvalidImageShape`] if `width * height * 2` overflows `usize`.
+            pub fn from_size_val(size: ImageSize, val: u8) -> Result<Self, ImageError> {
+                Self::from_size_vec(size, alloc::vec![val; size.checked_len(2)?])
+            }
+
             /// Image size (width, height in luma pixels).
             pub fn size(&self) -> ImageSize {
                 self.size
@@ -685,6 +695,11 @@ macro_rules! define_packed_422 {
             /// The packed byte buffer.
             pub fn as_slice(&self) -> &[u8] {
                 &self.data
+            }
+
+            /// The packed byte buffer, mutable. Its length is fixed at `width * height * 2`.
+            pub fn as_slice_mut(&mut self) -> &mut [u8] {
+                &mut self.data
             }
 
             /// Consume and return the underlying byte buffer.
