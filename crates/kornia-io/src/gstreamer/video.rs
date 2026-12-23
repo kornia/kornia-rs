@@ -48,6 +48,8 @@ pub struct VideoWriter {
     bus: gstreamer::Bus,
     fps: i32,
     format: ImageFormat,
+    /// The frame layout from the `appsrc` caps, including GStreamer's row stride.
+    info: gstreamer_video::VideoInfo,
     counter: u64,
     /// Whether `start` has succeeded since the last `close`.
     started: bool,
@@ -131,8 +133,10 @@ impl VideoWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`StreamCaptureError::InvalidConfig`] if `fps` is not positive, and the errors of
-    /// parsing the pipeline or finding its `src` and `filesink` elements.
+    /// Returns [`StreamCaptureError::InvalidConfig`] if `fps` is not positive or `size` has no
+    /// valid raw frame layout (a zero dimension, one above `i32::MAX`, or a row too long for
+    /// GStreamer's stride), and the errors of parsing the pipeline or finding its `src` and
+    /// `filesink` elements.
     fn from_pipeline_description(
         pipeline_desc: &str,
         path: &Path,
@@ -157,6 +161,15 @@ impl VideoWriter {
             )));
         }
 
+        // The caps hold `i32` dimensions; a truncated one would describe another frame.
+        let dimension = |v: usize| i32::try_from(v).ok().filter(|&v| v > 0);
+        let (Some(width), Some(height)) = (dimension(size.width), dimension(size.height)) else {
+            return Err(StreamCaptureError::InvalidConfig(format!(
+                "frame size must be between 1 and i32::MAX on each side, got {}x{}",
+                size.width, size.height
+            )));
+        };
+
         let pipeline = gstreamer::parse::launch(pipeline_desc)?
             .dynamic_cast::<gstreamer::Pipeline>()
             .map_err(StreamCaptureError::DowncastPipelineError)?;
@@ -172,12 +185,39 @@ impl VideoWriter {
 
         let caps = gstreamer::Caps::builder("video/x-raw")
             .field("format", format_str)
-            .field("width", size.width as i32)
-            .field("height", size.height as i32)
+            .field("width", width)
+            .field("height", height)
             .field("framerate", gstreamer::Fraction::new(fps, 1))
             .build();
 
         appsrc.set_caps(Some(&caps));
+
+        // GStreamer pads every row of a raw RGB or GRAY8 frame to a multiple of 4 bytes, so
+        // `write` lays frames out as `info` describes instead of pushing them tightly packed.
+        let info = gstreamer_video::VideoInfo::from_caps(&caps).map_err(|e| {
+            StreamCaptureError::InvalidConfig(format!("unsupported frame caps {caps}: {e}"))
+        })?;
+        // `write` maps the buffer with `VideoFrameRef`, which asserts a valid layout, and copies
+        // rows at the stride. `from_caps` guarantees neither for every size: a row too long for
+        // GStreamer's `i32` stride comes back with a negative one.
+        let channels = match format {
+            ImageFormat::Mono8 => 1,
+            ImageFormat::Rgb8 => 3,
+        };
+        let stride = usize::try_from(info.stride()[0]).unwrap_or(0);
+        let layout_ok = info.is_valid()
+            && size
+                .width
+                .checked_mul(channels)
+                .is_some_and(|row| stride >= row)
+            && stride
+                .checked_mul(size.height)
+                .is_some_and(|n| n <= info.size());
+        if !layout_ok {
+            return Err(StreamCaptureError::InvalidConfig(format!(
+                "no valid frame layout for caps {caps}"
+            )));
+        }
 
         appsrc.set_is_live(true);
         appsrc.set_property("block", false);
@@ -201,6 +241,7 @@ impl VideoWriter {
             bus,
             fps,
             format,
+            info,
             counter: 0,
             started: false,
             eos_received: false,
@@ -352,7 +393,8 @@ impl VideoWriter {
     /// # Errors
     ///
     /// Returns [`StreamCaptureError::PipelineNotRunning`] if the writer was not started,
-    /// [`StreamCaptureError::InvalidImageFormat`] if the image has the wrong number of channels,
+    /// [`StreamCaptureError::InvalidImageFormat`] if the image has the wrong number of channels
+    /// or a size other than the writer's,
     /// [`StreamCaptureError::GStreamerError`] if the pipeline has failed (this and every later
     /// frame is then rejected, and [`Self::close`] returns the same error),
     /// [`StreamCaptureError::GetBufferError`] if the frame buffer cannot be prepared, and
@@ -382,16 +424,52 @@ impl VideoWriter {
             }
         }
 
-        // TODO: verify is there is a cheaper way to copy the buffer
-        let mut buffer = gstreamer::Buffer::from_mut_slice(img.as_slice().to_vec());
+        let (width, height) = (self.info.width() as usize, self.info.height() as usize);
+        if img.width() != width || img.height() != height {
+            return Err(StreamCaptureError::InvalidImageFormat(format!(
+                "Invalid image size: expected {width}x{height}, got {}x{}",
+                img.width(),
+                img.height()
+            )));
+        }
 
         let pts =
             gstreamer::ClockTime::from_nseconds(self.counter * 1_000_000_000 / self.fps as u64);
         let duration = gstreamer::ClockTime::from_nseconds(1_000_000_000 / self.fps as u64);
 
-        let buffer_ref = buffer.get_mut().ok_or(StreamCaptureError::GetBufferError)?;
-        buffer_ref.set_pts(Some(pts));
-        buffer_ref.set_duration(Some(duration));
+        // One copy into a buffer GStreamer owns: `appsrc` keeps the frame after `write` returns.
+        // Allocating it per frame costs no measurable time next to the copy (the allocator
+        // reuses the freed blocks), so there is no buffer pool.
+        let mut buffer = gstreamer::Buffer::with_size(self.info.size())
+            .map_err(|_| StreamCaptureError::GetBufferError)?;
+        {
+            use gstreamer_video::prelude::*;
+            let buffer_ref = buffer.get_mut().ok_or(StreamCaptureError::GetBufferError)?;
+            buffer_ref.set_pts(Some(pts));
+            buffer_ref.set_duration(Some(duration));
+            let mut frame =
+                gstreamer_video::VideoFrameRef::from_buffer_ref_writable(buffer_ref, &self.info)
+                    .map_err(|_| StreamCaptureError::GetBufferError)?;
+            // `VideoInfo::from_caps` gives a positive stride of at least `width * C`.
+            let stride = frame.plane_stride()[0] as usize;
+            let row_bytes = width * C;
+            let plane = frame
+                .plane_data_mut(0)
+                .map_err(|_| StreamCaptureError::GetBufferError)?;
+            if stride == row_bytes {
+                plane[..img.as_slice().len()].copy_from_slice(img.as_slice());
+            } else {
+                for (dst, src) in plane
+                    .chunks_mut(stride)
+                    .zip(img.as_slice().chunks_exact(row_bytes))
+                {
+                    // The padding is not part of the picture, but raw muxers store it.
+                    let (pixels, padding) = dst.split_at_mut(row_bytes);
+                    pixels.copy_from_slice(src);
+                    padding.fill(0);
+                }
+            }
+        }
 
         self.counter += 1;
 
@@ -1115,11 +1193,19 @@ mod tests {
     /// Fails if end-of-stream is not reported within 10 s, which also keeps a regression from
     /// hanging the test run.
     fn read_frame_values(reader: &mut VideoReader) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        read_frames(reader, |pixels| pixels[0])
+    }
+
+    /// Like [`read_frame_values`], but keeps `f` of every frame's RGB bytes.
+    fn read_frames<T>(
+        reader: &mut VideoReader,
+        f: impl Fn(&[u8]) -> T,
+    ) -> Result<Vec<T>, Box<dyn std::error::Error>> {
         let mut values = Vec::new();
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(10) {
             match reader.try_grab_rgb8()? {
-                Grab::Frame { image, .. } => values.push(image.as_slice()[0]),
+                Grab::Frame { image, .. } => values.push(f(image.as_slice())),
                 Grab::Eos => {
                     assert!(
                         reader.stream_error().is_none(),
@@ -2092,6 +2178,122 @@ mod tests {
         }
         writer.close()?;
         assert_eq!(frame_values(&path)?, values);
+        Ok(())
+    }
+
+    /// Frames whose rows GStreamer pads to a multiple of 4 bytes must round-trip through a
+    /// lossless pipeline unchanged, pixel for pixel. The pipeline converts to BGRx and back, so
+    /// `videoconvert` reads the rows at their stride instead of passing the buffer on.
+    #[test]
+    fn video_writer_keeps_rows_that_need_padding() -> Result<(), Box<dyn std::error::Error>> {
+        // 18 px: a 54-byte RGB row and an 18-byte GRAY8 row, both padded to the next
+        // multiple of 4. qtmux needs at least 16 rows.
+        let size = ImageSize {
+            width: 18,
+            height: 16,
+        };
+        let pixels = size.width * size.height;
+        let value = |frame: usize, i: usize| ((frame * 61 + i * 7) % 251) as u8;
+        for (gray, format) in [(false, ImageFormat::Rgb8), (true, ImageFormat::Mono8)] {
+            let tmp_dir = tempfile::tempdir()?;
+            let path = tmp_dir.path().join("padded.mov");
+            let mut writer = VideoWriter::from_pipeline_description(
+                "appsrc name=src ! videoconvert ! video/x-raw,format=BGRx ! videoconvert ! \
+                 video/x-raw,format=RGB ! qtmux ! filesink name=filesink",
+                &path,
+                format,
+                30,
+                size,
+            )?;
+            writer.start()?;
+            let mut expected = Vec::new();
+            for frame in 0..3 {
+                if gray {
+                    let data: Vec<u8> = (0..pixels).map(|i| value(frame, i)).collect();
+                    writer.write(&Image::<u8, 1>::new(size, data.clone())?)?;
+                    expected.push(data.iter().flat_map(|&v| [v; 3]).collect::<Vec<u8>>());
+                } else {
+                    let data: Vec<u8> = (0..pixels * 3).map(|i| value(frame, i)).collect();
+                    writer.write(&Image::<u8, 3>::new(size, data.clone())?)?;
+                    expected.push(data);
+                }
+            }
+            writer.close()?;
+
+            let mut reader = VideoReader::new(&path, ImageFormat::Rgb8)?;
+            reader.start()?;
+            let frames = read_frames(&mut reader, <[u8]>::to_vec)?;
+            reader.close()?;
+            assert_eq!(
+                frames, expected,
+                "gray={gray}: frames changed in the round trip"
+            );
+        }
+        Ok(())
+    }
+
+    /// A frame of another size than the writer's must be rejected instead of being pushed as a
+    /// buffer the pipeline would misread.
+    #[test]
+    fn video_writer_rejects_a_frame_of_another_size() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp_dir = tempfile::tempdir()?;
+        let path = tmp_dir.path().join("size.mov");
+        let mut writer =
+            VideoWriter::from_pipeline_description(RAW_MOV, &path, ImageFormat::Rgb8, 30, SIZE)?;
+        writer.start()?;
+        let other = ImageSize {
+            width: SIZE.width + 1,
+            height: SIZE.height,
+        };
+        // Another width, and the writer's pixel count in another shape: a length check alone
+        // would miss the second.
+        let transposed = ImageSize {
+            width: SIZE.height,
+            height: SIZE.width,
+        };
+        for size in [other, transposed] {
+            let result = writer.write(&Image::<u8, 3>::new(
+                size,
+                vec![0; size.width * size.height * 3],
+            )?);
+            assert!(
+                matches!(result, Err(StreamCaptureError::InvalidImageFormat(_))),
+                "{}x{}: got {result:?}",
+                size.width,
+                size.height
+            );
+        }
+        write_and_close(writer, &[10])?;
+        assert_eq!(frame_values(&path)?, [10]);
+        Ok(())
+    }
+
+    /// A size the caps cannot hold, or that has no frame layout, must fail at construction
+    /// instead of being truncated or reaching `write`, whose frame mapping requires a valid
+    /// layout.
+    #[test]
+    fn video_writer_rejects_an_invalid_frame_size() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp_dir = tempfile::tempdir()?;
+        let path = tmp_dir.path().join("invalid.mov");
+        let too_big = i32::MAX as usize + 1;
+        // 800M RGB pixels per row fit an `i32` width, but not GStreamer's `i32` row stride;
+        // with one row, `from_caps` still accepts the caps.
+        let row_overflow = 800_000_000;
+        for (width, height) in [
+            (0, 16),
+            (16, 0),
+            (too_big, 16),
+            (16, too_big),
+            (row_overflow, 1),
+        ] {
+            let size = ImageSize { width, height };
+            let result =
+                VideoWriter::from_pipeline_description(RAW_MOV, &path, ImageFormat::Rgb8, 30, size);
+            assert!(
+                matches!(result, Err(StreamCaptureError::InvalidConfig(_))),
+                "{width}x{height}: got an unexpected result"
+            );
+        }
         Ok(())
     }
 
