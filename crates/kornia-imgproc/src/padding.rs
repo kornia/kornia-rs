@@ -1037,4 +1037,45 @@ mod pad_to_square_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn test_pad_to_square_landscape_all_modes_columns() -> Result<(), ImageError> {
+        let src = img(6, 3, (1..=18).collect())?;
+        let cases: [(PaddingMode, [u8; 6], [u8; 6]); 5] = [
+            (
+                PaddingMode::Constant,
+                [99, 1, 7, 13, 99, 99],
+                [99, 6, 12, 18, 99, 99],
+            ),
+            (
+                PaddingMode::Replicate,
+                [1, 1, 7, 13, 13, 13],
+                [6, 6, 12, 18, 18, 18],
+            ),
+            (
+                PaddingMode::Reflect,
+                [1, 1, 7, 13, 13, 7],
+                [6, 6, 12, 18, 18, 12],
+            ),
+            (
+                PaddingMode::Reflect101,
+                [7, 1, 7, 13, 7, 1],
+                [12, 6, 12, 18, 12, 6],
+            ),
+            (
+                PaddingMode::Wrap,
+                [13, 1, 7, 13, 1, 7],
+                [18, 6, 12, 18, 6, 12],
+            ),
+        ];
+        for (mode, first, last) in cases {
+            let mut dst = img(6, 6, vec![0; 36])?;
+            pad_to_square(&src, &mut dst, mode, [99])?;
+            let col0: Vec<u8> = (0..6).map(|r| dst.as_slice()[r * 6]).collect();
+            let col5: Vec<u8> = (0..6).map(|r| dst.as_slice()[r * 6 + 5]).collect();
+            assert_eq!(col0.as_slice(), first.as_slice(), "mode {:?}", mode);
+            assert_eq!(col5.as_slice(), last.as_slice(), "mode {:?}", mode);
+        }
+        Ok(())
+    }
 }
