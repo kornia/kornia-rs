@@ -46,7 +46,8 @@
 //! null space no longer gives the pose. [`solve_epnp`] therefore returns the pose of
 //! [`solve_sqpnp`] when the standard deviation across the best plane is at most 0.3 % of the
 //! largest one. The paper instead drops the fourth control point (Sect. 3.4). SQPnP also compares
-//! the two tilts that fit a flat target. Unlike EPnP it allocates.
+//! the two tilts that fit a flat target. Unlike EPnP it allocates, and it takes two to four times
+//! as long.
 //!
 //! Points near a line but thicker than that, like a rod 50 times as long as it is wide, stay with
 //! EPnP and are often solved wrongly. Call [`solve_sqpnp`] for them.
@@ -116,6 +117,7 @@ pub struct EPnPParams {
 /// # Errors
 /// * [`PnPError::MismatchedArrayLengths`] - The slices differ in length.
 /// * [`PnPError::InsufficientCorrespondences`] - There are fewer than four matches.
+/// * [`PnPError::InvalidInput`] - A value is not finite, or the points overflow `f32`.
 /// * [`PnPError::SvdFailed`] - The control points cannot be aligned.
 /// * For flat points, which include points on a line, also the errors of [`solve_sqpnp`].
 pub fn solve_epnp(

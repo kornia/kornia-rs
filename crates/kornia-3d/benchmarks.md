@@ -23,12 +23,20 @@ Time of one call, in µs (criterion's estimate):
 
 | Scene | `sqpnp` | `sqpnp_lm` | `p3p_ransac` | `epnp` | `epnp_lm` |
 |---|--:|--:|--:|--:|--:|
-| `flat_20pt_6m_1px` | 55.8 | 94.7 | 24.1 | 56.8 | 95.6 |
-| `flat_20pt_15m_1px` | 60.4 | 107 | 25.6 | 61.1 | 109 |
-| `flat_20pt_20m_1px` | 70.1 | 121 | 26.2 | 71.0 | 121 |
-| `flat_50pt_20m_1px` | 85.2 | 205 | 47.8 | 86.5 | 207 |
-| `flat_10pt_6m_3px` | 53.6 | 80.1 | 18.8 | 54.3 | 80.9 |
-| `cube_20pt_6m_1px` | 33.5 | 71.7 | 22.6 | 32.0 | 76.6 |
+| `flat_20pt_6m_1px` | 55.8 | 93.7 | 24.2 | 56.4 | 96.4 |
+| `flat_20pt_15m_1px` | 60.6 | 107 | 25.6 | 60.7 | 108 |
+| `flat_20pt_20m_1px` | 70.3 | 121 | 26.2 | 70.5 | 121 |
+| `flat_50pt_20m_1px` | 84.9 | 201 | 48.0 | 85.8 | 204 |
+| `flat_10pt_6m_3px` | 53.7 | 80.1 | 18.7 | 54.0 | 80.4 |
+| `cube_20pt_6m_1px` | 33.4 | 72.7 | 22.7 | 32.1 | 75.9 |
+
+On flat points `solve_pnp` with EPnP takes 2.2 to 3.8 times as long as before (0.3 px noise, best of
+45 passes over 200 scenes, in µs):
+
+| Points | 4 | 20 | 200 | 1000 | 5000 |
+|---|--:|--:|--:|--:|--:|
+| main | 25.9 | 28.7 | 55.4 | 175 | 779 |
+| this change | 67.4 | 63.4 | 166 | 622 | 2917 |
 
 ## SQPnP on flat targets: 2026-12-22
 
