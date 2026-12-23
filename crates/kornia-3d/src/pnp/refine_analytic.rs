@@ -1108,6 +1108,7 @@ mod tests {
             )
         );
     }
+
     #[test]
     fn refinement_honors_step_tolerance() {
         let k = Mat3AF32::from_cols(

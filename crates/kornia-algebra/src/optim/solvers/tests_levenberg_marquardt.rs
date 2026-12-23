@@ -150,6 +150,7 @@ fn a_rise_beyond_rounding_is_not_convergence() {
     assert_eq!(result.termination_reason, TerminationReason::MaxIterations);
     assert_eq!(x, 0.0);
 }
+
 #[test]
 fn step_tolerance_controls_when_the_solve_stops() {
     let start = 5e-7_f32;
