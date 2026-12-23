@@ -15,10 +15,6 @@
 //! the null-space vectors with the wrong betas (kornia-rs#1181), now fixed; the
 //! `epnp_long_range_scene_is_exact` test pins that scene.
 //!
-//! Exactly planar points are a second weak case: on noise-free planar scenes plain
-//! EPnP missed the pose by 1 px or more in nearly every trial; prefer AP3P there, or
-//! [`sqpnp`](crate::pnp::sqpnp) when the target is small in the image or noisy.
-//!
 //! This is the degeneracy the EPnP paper itself documents (Lepetit, Moreno-Noguer & Fua, IJCV
 //! 2009, Sect. 3.3 and Fig. 3). For a purely perspective camera the null space of `MᵀM` has
 //! dimension one, from the scale ambiguity; for an AFFINE camera it has dimension four, from the
@@ -29,12 +25,8 @@
 //! Reading a small object at long range as the same regime is an inference, not the paper's
 //! framing — it argues from focal length and the affine approximation, not from angular extent.
 //!
-//! Two things this module does NOT diverge from the references on. The control-point spread is
-//! `sqrt(λ_scatter / n)`, algebraically the same as OpenCV's `epnp.cpp` (`k = sqrt(dc[i-1] /
-//! number_of_correspondences)`) — an earlier version of this comment claimed OpenCV used a
-//! different σ multiplier, which is false. And the paper's planar special case (Sect. 3.4, three
-//! control points when the reference points' moment matrix has one very small eigenvalue) is
-//! absent here, but it is equally absent from OpenCV and COLMAP.
+//! The control points lie at `sqrt(λ_scatter / n)` from the centroid, one standard deviation along
+//! each principal axis.
 //!
 //! OpenCV and COLMAP run EPnP entirely in `f64`. Here the design coefficients
 //! and pose fit use `f32`, but accumulation and eigendecomposition of `MᵀM`
@@ -47,18 +39,32 @@
 //! polishes any pose to sub-pixel given enough iterations; (2) prefer
 //! P3P-RANSAC when N ≥ 4 — its minimal solver doesn't rely on
 //! control-point conditioning.
+//!
+//! # Flat targets
+//!
+//! On a plane the fourth control point falls on the centroid and no match constrains it, so the
+//! null space no longer gives the pose. [`solve_epnp`] therefore returns the pose of
+//! [`solve_sqpnp`] when the standard deviation across the best plane is at most a thousandth of
+//! the largest one. The paper instead drops the fourth control point (Sect. 3.4). SQPnP also
+//! compares the two tilts that fit a flat target. Unlike EPnP it allocates.
 
 use super::ops::{compute_centroid, intrinsics_as_vectors};
 use super::refine::{refine_pose_lm, LMRefineParams};
+use super::sqpnp::solve_sqpnp;
 use super::{NumericTol, PnPError, PnPResult, PnPSolver};
 use kornia_algebra::linalg::rigid::umeyama;
 use kornia_algebra::linalg::svd::svd3_f32;
-use kornia_algebra::{Mat3AF32, Mat3F32, Vec2F32, Vec3AF32, Vec3F32, SO3F32};
+use kornia_algebra::{Mat3AF32, Mat3F32, Vec2F32, Vec3AF32, Vec3F32, Vec3F64, SO3F32};
 use kornia_imgproc::calibration::{
     distortion::{distort_point_polynomial, PolynomialDistortion},
     CameraIntrinsic,
 };
 use nalgebra::{linalg::SVD, SMatrix, SVector, Vector4};
+
+/// Points are flat when their spread across the best plane is at most this fraction of their
+/// largest spread. Flat points rounded to `f32` measure up to 1e-4 (2 m wide, 1 km from the
+/// origin), and EPnP needs about 6e-4 to be as accurate as on thicker points.
+const FLAT_THICKNESS: f64 = 1e-3;
 
 /// Marker type representing the Efficient PnP algorithm.
 pub struct EPnP;
@@ -87,7 +93,7 @@ pub struct EPnPParams {
     pub refine_lm: Option<LMRefineParams>,
 }
 
-/// Solve Perspective-n-Point (EPnP).
+/// Solve Perspective-n-Point (EPnP), or SQPnP when the points are [flat](self#flat-targets).
 ///
 /// # Arguments
 /// * `points_world` – 3-D coordinates in the world frame, shape *(N,3)* with `N≥4`.
@@ -99,6 +105,12 @@ pub struct EPnPParams {
 /// - `R`: 3×3 rotation, mapping from world → camera
 /// - `t`: 3-vector translation
 /// - `rvec`: Rodrigues axis-angle representation of `R`
+///
+/// # Errors
+/// * [`PnPError::MismatchedArrayLengths`] - The slices differ in length.
+/// * [`PnPError::InsufficientCorrespondences`] - There are fewer than four matches.
+/// * [`PnPError::SvdFailed`] - The control points cannot be aligned.
+/// * For flat points, which include points on a line, also the errors of [`solve_sqpnp`].
 pub fn solve_epnp(
     points_world: &[Vec3AF32],
     points_image: &[Vec2F32],
@@ -123,8 +135,35 @@ pub fn solve_epnp(
     }
 
     let cw = select_control_points(points_world);
+    let pose = if is_flat(points_world, &cw) {
+        solve_sqpnp(points_world, points_image, k, distortion)?
+    } else {
+        solve_spatial(&cw, points_world, points_image, k, distortion, &params.tol)?
+    };
+    match &params.refine_lm {
+        Some(lm_params) => refine_pose_lm(
+            points_world,
+            points_image,
+            k,
+            &pose.rotation,
+            &pose.translation,
+            distortion,
+            lm_params,
+        ),
+        None => Ok(pose),
+    }
+}
 
-    let weights = barycentric_weights(&cw, params.tol.eps);
+/// EPnP without refinement, from the control points `cw` of at least four points that are not flat.
+pub(super) fn solve_spatial(
+    cw: &[Vec3AF32; 4],
+    points_world: &[Vec3AF32],
+    points_image: &[Vec2F32],
+    k: &Mat3AF32,
+    distortion: Option<&PolynomialDistortion>,
+    tol: &NumericTol,
+) -> Result<PnPResult, PnPError> {
+    let weights = barycentric_weights(cw, tol.eps);
     let alpha0 = weights(points_world[0]);
     let null4 = <&[_; 4]>::try_from(points_world)
         .ok()
@@ -137,8 +176,8 @@ pub fn solve_epnp(
         });
     let pair_diffs = control_pair_diffs(&null4);
     let l = build_l6x10(&pair_diffs);
-    let rho = SVector::from(rho_ctrlpts(&cw));
-    let tol = params.tol.svd;
+    let rho = SVector::from(rho_ctrlpts(cw));
+    let tol = tol.svd;
     // A least-squares solve does not need the singular values sorted.
     let guesses = [
         betas_from_solution(
@@ -158,26 +197,13 @@ pub fn solve_epnp(
 
     for guess in guesses.into_iter().flatten() {
         let bet = gauss_newton(guess, &null4, &pair_diffs, &rho);
-        let (r_c, t_c) = pose_from_betas(&bet, &null4, &cw, alpha0)?;
+        let (r_c, t_c) = pose_from_betas(&bet, &null4, cw, alpha0)?;
         let err = rmse_px(points_world, points_image, &r_c, &t_c, k, distortion)?;
         if err < best_err {
             best_err = err;
             best_r = r_c;
             best_t = t_c;
         }
-    }
-
-    // Optionally refine pose using LM optimization
-    if let Some(ref lm_params) = params.refine_lm {
-        return refine_pose_lm(
-            points_world,
-            points_image,
-            k,
-            &best_r,
-            &best_t,
-            distortion,
-            lm_params,
-        );
     }
 
     Ok(PnPResult {
@@ -370,7 +396,8 @@ fn rmse_px(
     Ok((sum_sq / n).sqrt())
 }
 
-fn select_control_points(points_world: &[Vec3AF32]) -> [Vec3AF32; 4] {
+/// The centroid and one point per principal axis at its standard deviation, largest first.
+pub(super) fn select_control_points(points_world: &[Vec3AF32]) -> [Vec3AF32; 4] {
     let n = points_world.len();
     let c = compute_centroid(points_world);
 
@@ -412,6 +439,27 @@ fn select_control_points(points_world: &[Vec3AF32]) -> [Vec3AF32; 4] {
     }
 
     cw
+}
+
+/// Whether the points with these control points are flat (see [`FLAT_THICKNESS`]).
+///
+/// This measures the points because the last control point is not accurate enough: it comes from
+/// an `f32` covariance, whose rounding grows with the number of points beyond the limit.
+pub(super) fn is_flat(points_world: &[Vec3AF32], cw: &[Vec3AF32; 4]) -> bool {
+    let [centroid, first, second, _] = cw.map(Vec3F64::from);
+    let widest = first - centroid;
+    let normal = widest.cross(second - centroid);
+    let length = normal.length();
+    if length == 0.0 {
+        return true; // Points on a line.
+    }
+    let normal = normal / length;
+    let n = points_world.len() as f64;
+    let (sum, sum_sq) = points_world.iter().fold((0.0, 0.0), |(sum, sum_sq), &p| {
+        let height = (Vec3F64::from(p) - centroid).dot(normal);
+        (sum + height, sum_sq + height * height)
+    });
+    sum_sq / n - (sum / n).powi(2) <= FLAT_THICKNESS.powi(2) * widest.dot(widest)
 }
 
 /// Prepare the mapping from world points to barycentric weights.

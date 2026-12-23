@@ -21,10 +21,11 @@
 //! # When to use it
 //!
 //! Use it on outlier-free matches of a flat target (a tag, a checkerboard, points on a wall) that
-//! is small in the image or noisy. There a pose from three points often picks the wrong tilt, and
-//! [EPnP](crate::pnp::epnp) does not handle flat targets. For 20 points on a 2 m square 20 m away
-//! (f = 800 px, 1 px noise) the rotation is off by more than 5° in 16 % of the scenes, against
-//! 27 % with P3P in RANSAC, at 2 to 3 times the time. `benchmarks.md` in this crate has the table.
+//! is small in the image or noisy. There a pose from three points often picks the wrong tilt.
+//! [EPnP](crate::pnp::epnp#flat-targets) hands flat points to this solver. For 20 points on a 2 m
+//! square 20 m away (f = 800 px, 1 px noise) the rotation is off by more than 5° in 16 % of the
+//! scenes, against 27 % with P3P in RANSAC, at 2 to 3 times the time. `benchmarks.md` in this
+//! crate has the table.
 //!
 //! Use something else when
 //! - there may be outliers: every match counts, so one bad match ruins the pose. Call
