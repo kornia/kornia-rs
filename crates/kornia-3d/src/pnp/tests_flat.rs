@@ -106,7 +106,10 @@ fn worst_error(
     for seed in 1..=VIEWS {
         let view = View::new(points, turn, noise_px, &mut XorShift(seed));
         let pose = solve_pnp(&view.world, &view.image, &k(), None, method.clone())?;
-        worst = worst.max(view.error_deg(&pose));
+        let error = view.error_deg(&pose);
+        // `max` ignores NaN.
+        assert!(error.is_finite(), "seed {seed}: {error}° off");
+        worst = worst.max(error);
     }
     Ok(worst)
 }
@@ -197,14 +200,20 @@ fn cube() -> Vec<Vec3F64> {
 fn values_that_are_not_finite_are_an_error() {
     for points in [cube()[..4].to_vec(), cube(), board()] {
         let good = View::new(&points, true, 0.0, &mut XorShift(1));
-        let solve = |world: &[Vec3AF32], image: &[Vec2F32]| {
-            solve_pnp(world, image, &k(), None, PnPMethod::EPnPDefault)
+        let solve = |world: &[Vec3AF32], image: &[Vec2F32], skew: f32| {
+            let k =
+                Mat3AF32::from_cols_array(&[800.0, 0.0, 0.0, skew, 780.0, 0.0, 640.0, 480.0, 1.0]);
+            solve_pnp(world, image, &k, None, PnPMethod::EPnPDefault)
         };
         for bad in [f32::NAN, f32::INFINITY] {
             let (mut world, mut image) = (good.world.clone(), good.image.clone());
             world[1].x = bad;
             image[2].y = bad;
-            for result in [solve(&world, &good.image), solve(&good.world, &image)] {
+            for result in [
+                solve(&world, &good.image, 0.0),
+                solve(&good.world, &image, 0.0),
+                solve(&good.world, &good.image, bad),
+            ] {
                 assert!(matches!(result, Err(PnPError::InvalidInput(_))), "{bad}");
             }
         }

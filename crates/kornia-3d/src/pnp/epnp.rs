@@ -169,6 +169,10 @@ pub(super) fn solve_spatial(
 ) -> Result<PnPResult, PnPError> {
     let overflow =
         || PnPError::InvalidInput("EPnP: a value is not finite or too large for f32".to_string());
+    // The solve reads only four entries of `k`.
+    if !k.is_finite() {
+        return Err(overflow());
+    }
     let cw = &select_control_points(points_world);
     let weights = barycentric_weights(cw, tol.eps);
     let alpha0 = weights(points_world[0]);
