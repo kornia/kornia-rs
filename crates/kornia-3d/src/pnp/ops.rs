@@ -72,11 +72,11 @@ pub(super) fn centroid_and_covariance(points: &[Vec3AF32]) -> (Vec3F64, Matrix3<
         .iter()
         .fold(Vec3F64::ZERO, |sum, &p| sum + Vec3F64::from(p));
     let centroid = sum / n;
-    let covariance = points.iter().fold(Matrix3::zeros(), |covariance, &p| {
+    let scatter = points.iter().fold(Matrix3::zeros(), |scatter, &p| {
         let d = Vector3::from(Vec3F64::from(p) - centroid);
-        covariance + d * d.transpose() / n
+        scatter + d * d.transpose()
     });
-    (centroid, covariance)
+    (centroid, scatter / n)
 }
 
 /// Construct compact intrinsics vectors used for fast projection.
