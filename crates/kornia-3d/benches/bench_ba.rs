@@ -89,6 +89,12 @@ fn bench(c: &mut Criterion) {
         .map(|(i, point)| *point + Vec3F64::new(0.01 * (i as f64).cos(), -0.01, 0.02))
         .collect();
 
+    // Without its `rayon` feature the solver runs on one thread.
+    let threads = if cfg!(feature = "rayon") {
+        rayon::current_num_threads()
+    } else {
+        1
+    };
     let mut group = c.benchmark_group("schur_ba_200_poses_10000_points_30000_obs");
     group.sample_size(10);
     for (name, sparse_reduced_system) in [("dense", false), ("sparse", true)] {
@@ -136,10 +142,9 @@ fn bench(c: &mut Criterion) {
             let [linearise, assemble, factor, trial] =
                 phase_totals.map(|nanos| nanos as f64 / calls as f64 / 1e6);
             eprintln!(
-                "{name}, {} threads, mean ms per solve over {calls} calls with warm-up: \
+                "{name}, {threads} threads, mean ms per solve over {calls} calls with warm-up: \
                  linearise={linearise:.3}, assemble={assemble:.3}, \
                  factor and back-substitution={factor:.3}, trial={trial:.3}",
-                rayon::current_num_threads(),
             );
         }
     }
