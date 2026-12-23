@@ -536,6 +536,26 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
     let range = f64::from(range);
     let mut lines: [[f64; 4]; 4] = Default::default();
 
+    // Bilinear sample at an image position, where the centre of pixel (0, 0) is (0.5, 0.5).
+    // `None` if a neighbour lies outside the image. The casts truncate, so from -0.5 to 0.5 the
+    // first two pixels are extrapolated and an edge near the left or top border keeps its samples.
+    let sample = |x: f64, y: f64| -> Option<f64> {
+        let (x, y) = (x - 0.5, y - 0.5);
+        let (xi, yi) = (x as isize, y as isize);
+        if xi < 0 || yi < 0 || xi + 1 >= src.width() as isize || yi + 1 >= src.height() as isize {
+            return None;
+        }
+        let (a, b) = (x - xi as f64, y - yi as f64);
+        let i = yi as usize * src.width() + xi as usize;
+        let pixel = |i: usize| f64::from(src_slice[i]);
+        Some(
+            (1.0 - a) * (1.0 - b) * pixel(i)
+                + a * (1.0 - b) * pixel(i + 1)
+                + (1.0 - a) * b * pixel(i + src.width())
+                + a * b * pixel(i + src.width() + 1),
+        )
+    };
+
     (0..4).for_each(|edge| {
         let a = edge;
         let b = (edge + 1) & 3;
@@ -563,7 +583,7 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
 
         (0..nsamples).for_each(|s| {
             let alpha = (1 + s) as f64 / (nsamples + 1) as f64;
-            // Exact along an axis-aligned edge, so rounding cannot move it to the next pixel.
+            // Exact along an axis-aligned edge.
             let x0 = corners[b][0] + alpha * (corners[a][0] - corners[b][0]);
             let y0 = corners[b][1] + alpha * (corners[a][1] - corners[b][1]);
 
@@ -580,31 +600,12 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
             (0..max_steps).for_each(|step| {
                 let n = -range + STEP_LENGTH * step as f64;
 
-                // Sample the pixel at the truncated position, without a sub-pixel offset.
-                let x1 = x0 + (n + GRANGE) * nx;
-                let y1 = y0 + (n + GRANGE) * ny;
-
-                let x1i = x1 as isize;
-                let y1i = y1 as isize;
-
-                if x1i < 0 || y1i < 0 || x1i >= src.width() as isize || y1i >= src.height() as isize
-                {
+                let Some(g1) = sample(x0 + (n + GRANGE) * nx, y0 + (n + GRANGE) * ny) else {
                     return;
-                }
-
-                let x2 = x0 + (n - GRANGE) * nx;
-                let y2 = y0 + (n - GRANGE) * ny;
-
-                let x2i = x2 as isize;
-                let y2i = y2 as isize;
-
-                if x2i < 0 || y2i < 0 || x2i >= src.width() as isize || y2i >= src.height() as isize
-                {
+                };
+                let Some(g2) = sample(x0 + (n - GRANGE) * nx, y0 + (n - GRANGE) * ny) else {
                     return;
-                }
-
-                let g1 = f64::from(src_slice[y1i as usize * src.width() + x1i as usize]);
-                let g2 = f64::from(src_slice[y2i as usize * src.width() + x2i as usize]);
+                };
 
                 // Match C: reject samples where the gradient is "backwards".
                 // With outward-pointing normal (screen-CW winding), g1 is on the bright
@@ -1109,7 +1110,6 @@ mod tests {
 
         assert_eq!(tags.len(), 1);
         assert_eq!(tags[0].id, 23);
-        // Center tolerance relaxed to 0.5px — nearest-neighbor refine_edges shifts corners ~0.1px.
         assert!((tags[0].center.x - 15.0).abs() < 0.5);
         assert!((tags[0].center.y - 15.0).abs() < 0.5);
         assert_eq!(tags[0].hamming, 0);
@@ -1239,12 +1239,13 @@ mod tests {
 
         // Pass range=2.0 (no decimation → downscale_factor=1 → range = 1+1 = 2.0).
         refine_edges(&src, &mut quad, 2.0);
-        // Expected corners after nearest-neighbor refine_edges.
+        // The search stops 2 px from the start, before the far half of the edge response at 3
+        // and 27, so the corners land 12/31 px inside the tag.
         let expected_corners = [
-            Vec2F32::new(26.5, 3.375),
-            Vec2F32::new(26.5, 26.5),
-            Vec2F32::new(3.375, 26.5),
-            Vec2F32::new(3.375, 3.375),
+            Vec2F32::new(26.612904, 3.387097),
+            Vec2F32::new(26.612904, 26.612904),
+            Vec2F32::new(3.387097, 26.612904),
+            Vec2F32::new(3.387097, 3.387097),
         ];
 
         for (i, expected) in expected_corners.iter().enumerate() {
@@ -1264,6 +1265,48 @@ mod tests {
         Ok(())
     }
 
+    /// An axis-aligned square with edges on and between pixel boundaries, 2.5 or 3 px from the
+    /// image border, gives back its exact corners.
+    ///
+    /// Between pixel centres the sampled intensity is a straight ramp, so the edge response is
+    /// symmetric about the drawn edge and its mean is the edge itself. Reading the nearest pixel
+    /// instead puts every edge 1/8 px too far left or up: at the edge x = 50 the pixels one step
+    /// to each side differ for the quarter-pixel positions 49, 49.25, ..., 50.75, whose mean is
+    /// 49.875.
+    #[test]
+    fn refine_edges_finds_sub_pixel_edges() {
+        let size = ImageSize {
+            width: 53,
+            height: 55,
+        };
+        let (left, top, right, bottom) = (2.5f32, 2.5, 50.0, 52.0);
+        // The part of pixel `i` that lies between `low` and `high`.
+        let cover = |i: usize, low: f32, high: f32| {
+            ((i as f32 + 1.0).min(high) - (i as f32).max(low)).max(0.0)
+        };
+        let pixels = (0..size.width * size.height)
+            .map(|i| {
+                let (x, y) = (i % size.width, i / size.width);
+                (200.0 - 200.0 * cover(x, left, right) * cover(y, top, bottom)) as u8
+            })
+            .collect();
+        let src = Image::<u8, 1>::new(size, pixels).unwrap();
+
+        let drawn = [(right, top), (right, bottom), (left, bottom), (left, top)]
+            .map(|(x, y)| Vec2F32::new(x, y));
+        let mut quad = Quad {
+            corners: drawn.map(|corner| corner + Vec2F32::new(0.5, -0.5)),
+            reversed_border: false,
+            homography: Mat3F32::IDENTITY,
+        };
+        refine_edges(&src, &mut quad, 3.0);
+
+        for (corner, drawn) in quad.corners.iter().zip(&drawn) {
+            let error = (*corner - *drawn).length();
+            assert!(error < 1e-4, "{corner:?}, drawn {drawn:?}");
+        }
+    }
+
     /// A 40 px square gives the same corners, close to the drawn ones, wherever it
     /// lies in the image.
     #[test]
@@ -1274,7 +1317,7 @@ mod tests {
         };
         let mut src = Image::from_size_val(size, 220u8).unwrap();
 
-        // 0 is the axis-aligned case: rounding must not move its samples to the next pixel.
+        // 0 is the axis-aligned case.
         let angles = std::iter::once(0.0).chain((0..8).map(|step| 0.1 + 0.19 * step as f32));
         for angle in angles {
             let (sin, cos) = angle.sin_cos();
@@ -1307,8 +1350,8 @@ mod tests {
 
             for ((near, far), drawn) in near.iter().zip(&far).zip(&corners) {
                 let (shift, error) = ((*near - *far).length(), (*far - *drawn).length());
-                assert!(shift < 0.05, "angle {angle}: {near:?} near, {far:?} far");
-                assert!(error < 0.3, "angle {angle}: {far:?} far, drawn {drawn:?}");
+                assert!(shift < 0.001, "angle {angle}: {near:?} near, {far:?} far");
+                assert!(error < 0.05, "angle {angle}: {far:?} far, drawn {drawn:?}");
             }
         }
     }
