@@ -22,6 +22,11 @@
 //! 4. Bilinear (C ∈ {1, 3, 4})            → [`bilinear::resize_bilinear_u8_nch`].
 //! 5. Bicubic / Lanczos                   → [`separable::resize_separable_u8`]
 //!    (with `antialias` controlling PIL vs OpenCV kernel semantics).
+//!
+//! # Packed YUV 4:2:2
+//!
+//! [`resize_fast_uyvy`] resizes a UYVY buffer to a UYVY buffer without an RGB
+//! round trip, with the same modes and sampling grids as [`resize_fast_u8`].
 
 mod bilinear;
 mod common;
@@ -33,6 +38,7 @@ mod nearest;
 mod opencv_compat;
 mod pyramid;
 mod separable;
+mod uyvy;
 
 pub use bilinear::bilinear_axis_lut;
 pub(crate) use bilinear::{resize_bilinear_u8_c1_serial, BilinearLutScratch};
@@ -45,6 +51,7 @@ pub use fused::{
     resize_normalize_to_tensor_u8_to_f32_nearest, resize_normalize_to_tensor_u8_to_f32_separable,
     NormalizeParams,
 };
+pub use uyvy::resize_fast_uyvy;
 
 use crate::{
     interpolation::{grid::meshgrid_from_fn, validate_interpolation, InterpolationMode},

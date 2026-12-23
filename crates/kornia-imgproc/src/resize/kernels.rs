@@ -27,6 +27,8 @@
 //!   below).
 //! - [`nearest_row_u8`]         — LUT-gather nearest row (generic `C`).
 //!   Scalar (memcpy-bound).
+//! - [`nearest_row_uyvy`]       — LUT-gather nearest packed UYVY row. Scalar.
+//! - [`planes_from_uyvy_row`] / [`uyvy_row_from_planes`] — UYVY row to planes and back. Scalar.
 //!
 //! # Adding a new backend
 //!
@@ -364,7 +366,7 @@ unsafe fn blend_75_25_row_neon(a: &[u8], b: &[u8], dst: &mut [u8]) {
 ///
 /// For `C == 3` on aarch64 this takes the NEON 4-wide-unroll path that hides
 /// the ~4-cycle `vmlal_n_s16` latency with four independent accumulators.
-/// All other configurations fall through to the scalar reference.
+/// `C == 1` takes the [`horizontal_row_c1`] fast path, the rest [`horizontal_row_scalar`].
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn horizontal_row_rgb_u8<const C: usize, I: Copy + Into<u32>>(
@@ -395,7 +397,35 @@ pub(super) fn horizontal_row_rgb_u8<const C: usize, I: Copy + Into<u32>>(
             return;
         }
     }
+    if C == 1 {
+        return horizontal_row_c1(src_row, out, kx, xsrc, xw, round1);
+    }
     horizontal_row_scalar::<C, I>(src_row, out, dst_w, kx, xsrc, xw, last_sx_safe, round1);
+}
+
+/// Single-channel [`horizontal_row_scalar`] that reads each tap window the row
+/// edges do not clamp as one contiguous slice.
+#[inline]
+fn horizontal_row_c1<X: Copy + Into<u32>>(
+    src: &[u8],
+    out: &mut [i16],
+    kx: usize,
+    xsrc: &[X],
+    xw: &[i16],
+    round1: i32,
+) {
+    let taps = xsrc.chunks_exact(kx).zip(xw.chunks_exact(kx));
+    for (o, (xs, w)) in out.iter_mut().zip(taps) {
+        let col = |x: X| x.into() as usize;
+        let mac = |(&p, &w): (&u8, &i16)| p as i32 * w as i32;
+        let end = col(xs[0]) + kx;
+        let acc: i32 = if col(xs[kx - 1]) + 1 == end {
+            src[end - kx..end].iter().zip(w).map(mac).sum()
+        } else {
+            xs.iter().map(|&x| &src[col(x)]).zip(w).map(mac).sum()
+        };
+        *o = ((acc + round1) >> 14).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    }
 }
 
 #[inline]
@@ -1425,6 +1455,44 @@ unsafe fn nearest_row_u8_w4_c4(src_row: &[u8], xmap: &[usize], dst_row: &mut [u8
     }
 }
 
+// ──────────────────────────────────────────────────────────────────────────
+// Packed UYVY rows.
+// ──────────────────────────────────────────────────────────────────────────
+
+/// Nearest-neighbour gather of one packed UYVY row. Each entry of `groups` holds
+/// the source byte offsets `[u, y0, y1]` of one destination `U Y0 V Y1` group.
+#[inline]
+pub(super) fn nearest_row_uyvy(src_row: &[u8], groups: &[[usize; 3]], dst_row: &mut [u8]) {
+    for (px, &[u, y0, y1]) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(groups) {
+        *px = [src_row[u], src_row[y0], src_row[u + 2], src_row[y1]];
+    }
+}
+
+/// Split one packed UYVY row into `planes`, which has the same length and holds
+/// the row's Y samples, then U, then V (`w`, `w / 2` and `w / 2` bytes).
+#[inline]
+pub(super) fn planes_from_uyvy_row(src_row: &[u8], planes: &mut [u8]) {
+    let (y, uv) = planes.split_at_mut(src_row.len() / 2);
+    let (u, v) = uv.split_at_mut(src_row.len() / 4);
+    let luma = y.as_chunks_mut::<2>().0.iter_mut();
+    let groups = src_row.as_chunks::<4>().0.iter();
+    for (((px, y), u), v) in groups.zip(luma).zip(u).zip(v) {
+        [*u, y[0], *v, y[1]] = *px;
+    }
+}
+
+/// Inverse of [`planes_from_uyvy_row`].
+#[inline]
+pub(super) fn uyvy_row_from_planes(planes: &[u8], dst_row: &mut [u8]) {
+    let (y, uv) = planes.split_at(dst_row.len() / 2);
+    let (u, v) = uv.split_at(dst_row.len() / 4);
+    let luma = y.as_chunks::<2>().0.iter();
+    let groups = dst_row.as_chunks_mut::<4>().0.iter_mut();
+    for (((px, y), u), v) in groups.zip(luma).zip(u).zip(v) {
+        *px = [*u, y[0], *v, y[1]];
+    }
+}
+
 #[cfg(test)]
 mod bilinear_row_tests {
     use super::super::bilinear::{bilinear_axis_lut, bilinear_tap, Q14_SCALE};
@@ -1523,5 +1591,28 @@ mod tests {
     fn horizontal_c3_matches_scalar_with_u16_and_u32_columns() {
         check_c3(|column| column as u16);
         check_c3(|column| column as u32);
+    }
+
+    /// Window starts run from fully left-clamped to fully right-clamped.
+    fn check_c1<X: Copy + Into<u32>>(column: impl Fn(i32) -> X) {
+        let noise = |i: i32| ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8;
+        let src: Vec<u8> = (0..23).map(noise).collect();
+        for kx in [1, 2, 4, 7] {
+            let windows = (1 - kx..23).flat_map(|x0| x0..x0 + kx);
+            let xsrc: Vec<X> = windows.map(|x| column(x.clamp(0, 22))).collect();
+            let weight = |i| (noise(i + 9) as i16 - 100) * 100;
+            let xw: Vec<i16> = (0..xsrc.len() as i32).map(weight).collect();
+            let (kx, mut want) = (kx as usize, vec![i16::MIN; xsrc.len() / kx as usize]);
+            let (mut got, dst_w) = (want.clone(), want.len());
+            horizontal_row_scalar::<1, X>(&src, &mut want, dst_w, kx, &xsrc, &xw, 22, 1 << 13);
+            horizontal_row_c1(&src, &mut got, kx, &xsrc, &xw, 1 << 13);
+            assert_eq!(got, want, "kx {kx}");
+        }
+    }
+
+    #[test]
+    fn horizontal_c1_matches_scalar_with_u16_and_u32_columns() {
+        check_c1(|column| column as u16);
+        check_c1(|column| column as u32);
     }
 }
