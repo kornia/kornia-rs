@@ -1,4 +1,5 @@
 use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64};
+use nalgebra::{Matrix3, Vector3};
 
 use super::PnPResult;
 
@@ -61,6 +62,21 @@ pub(crate) fn compute_centroid(pts: &[Vec3AF32]) -> Vec3AF32 {
     let n = pts.len() as f32;
     let sum = pts.iter().copied().fold(Vec3AF32::ZERO, |acc, p| acc + p);
     sum / n
+}
+
+/// The centroid of `points` and their covariance about it, in `f64`: in `f32` the centroid of 500
+/// points 1 km from the origin is off by 0.6 mm.
+pub(super) fn centroid_and_covariance(points: &[Vec3AF32]) -> (Vec3F64, Matrix3<f64>) {
+    let n = points.len() as f64;
+    let sum = points
+        .iter()
+        .fold(Vec3F64::ZERO, |sum, &p| sum + Vec3F64::from(p));
+    let centroid = sum / n;
+    let scatter = points.iter().fold(Matrix3::zeros(), |scatter, &p| {
+        let d = Vector3::from(Vec3F64::from(p) - centroid);
+        scatter + d * d.transpose()
+    });
+    (centroid, scatter / n)
 }
 
 /// Construct compact intrinsics vectors used for fast projection.

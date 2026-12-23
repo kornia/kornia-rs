@@ -30,6 +30,8 @@ pub mod sqpnp;
 mod ops;
 mod reprojection;
 #[cfg(test)]
+mod tests_flat;
+#[cfg(test)]
 mod tests_refine;
 
 pub use ap3p::{AP3PParams, AP3P};
@@ -53,7 +55,7 @@ pub use up2p::UP2PParams;
 #[derive(Debug, Error)]
 pub enum PnPError {
     /// Invalid input data - insufficient correspondences for the specific solver.
-    #[error("PnP solver requires at least {required} 2D-3D correspondences, got {actual}")]
+    #[error("PnP solver requires {required} 2D-3D correspondences, got {actual}")]
     InsufficientCorrespondences {
         /// Minimum number of correspondences required by the solver.
         required: usize,
