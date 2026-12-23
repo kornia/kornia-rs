@@ -5,18 +5,15 @@
 //! ever built: nearest gathers straight from the packed rows, and the filtered
 //! modes keep only the prepared source rows under the vertical kernel, in a
 //! [`RowRing`] per parallel split.
-//!
-//! Algorithm file: tables, row caching and row parallelism only. The per-row
-//! loops live in [`super::kernels`] (the per-arch seam).
 
 use std::ops::Range;
 
 use kornia_image::{color_spaces::Uyvy8, ImageError};
 
 use super::bilinear::{bilinear_axis_lut, bilinear_tap, Q14_SCALE};
-use super::common::{build_xsrc_lut, pack_xw_i16, precompute_contribs, FilterKind, XsrcLut};
+use super::common::{build_xsrc_lut, pack_xw_i16, precompute_contribs, FilterKind, XsrcLut::*};
 use super::kernels::{
-    bilinear_row_u8, horizontal_row_uyvy_c1, nearest_row_uyvy, planes_from_uyvy_row,
+    bilinear_row_u8, horizontal_row_rgb_u8, nearest_row_uyvy, planes_from_uyvy_row,
     uyvy_row_from_planes, vertical_row, BilinearXTaps,
 };
 use super::nearest::nearest_index;
@@ -39,9 +36,13 @@ const STACK_TAPS: usize = 32;
 /// Resize a packed UYVY 4:2:2 image without converting it to RGB.
 ///
 /// Luma and chroma are resampled separately, each on the half-pixel grid of its
-/// own resolution (chroma is `width / 2` samples wide), and written back packed.
-/// The result equals [`resize_fast_u8`](super::resize_fast_u8) applied to the Y,
-/// U and V planes, so `Bicubic` and `Lanczos` are antialiased on downscale.
+/// own resolution, and written back packed. Each chroma sample is treated as
+/// centred between its two luma samples. The result equals
+/// [`resize_fast_u8`](super::resize_fast_u8) applied to the Y, U and V planes, so
+/// `Bicubic` and `Lanczos` are antialiased on downscale.
+///
+/// `Nearest` is faster than converting through RGB. `Bicubic`, `Lanczos` and
+/// exact-half `Bilinear` can be slower until the SIMD kernels land (mostly on one thread).
 ///
 /// # Arguments
 ///
@@ -204,9 +205,10 @@ fn resize_separable(src: &Uyvy8, dst: &mut Uyvy8, filter: FilterKind) {
         let spans = src_spans.iter().zip(&dst_spans);
         for ((s, d), (xsrc, xw, kx)) in spans.zip([&luma, &chroma, &chroma]) {
             let (row, out) = (&planes[s.clone()], &mut out[d.clone()]);
+            let (n, kx, last) = (d.len(), *kx, s.len() - 1);
             match xsrc {
-                XsrcLut::U16(xsrc) => horizontal_row_uyvy_c1(row, out, *kx, xsrc, xw, Q14_ROUND),
-                XsrcLut::U32(xsrc) => horizontal_row_uyvy_c1(row, out, *kx, xsrc, xw, Q14_ROUND),
+                U16(t) => horizontal_row_rgb_u8::<1, _>(row, out, n, kx, t, xw, last, Q14_ROUND),
+                U32(t) => horizontal_row_rgb_u8::<1, _>(row, out, n, kx, t, xw, last, Q14_ROUND),
             }
         }
     };

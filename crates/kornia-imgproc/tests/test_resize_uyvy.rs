@@ -317,8 +317,12 @@ fn constant_field_and_rgb_decode_round_trip() -> Result<(), ImageError> {
 
 /// Concrete expected UYVY bytes for `synthetic_uyvy(8, 6)` resized to `4x4`
 /// across all four interpolation modes, plus an upscale (`4x4 -> 8x6`) check.
-/// Guards against accidental channel swaps, coordinate-grid drift, or broken
-/// reference parity even if another internal resize path changes.
+/// Guards against accidental channel swaps or coordinate-grid drift even if
+/// another internal resize path changes.
+///
+/// The `Nearest` and `Bilinear` arrays are pinned external reference vectors.
+/// The `Bicubic` and `Lanczos` arrays pin this implementation's own Q14 values
+/// with clamped borders, verified within 1 LSB of a floating-point reference.
 #[test]
 fn known_values_match_reference() -> Result<(), ImageError> {
     const DOWN_8X6_4X4_NEAREST: [u8; 32] = [

@@ -28,9 +28,7 @@
 //! - [`nearest_row_u8`]         — LUT-gather nearest row (generic `C`).
 //!   Scalar (memcpy-bound).
 //! - [`nearest_row_uyvy`]       — LUT-gather nearest packed UYVY row. Scalar.
-//! - [`planes_from_uyvy_row`] / [`uyvy_row_from_planes`] — split one packed
-//!   UYVY row into Y, U, V planes and back. Scalar.
-//! - [`horizontal_row_uyvy_c1`] — Q14 horizontal pass, one UYVY plane. Scalar.
+//! - [`planes_from_uyvy_row`] / [`uyvy_row_from_planes`] — UYVY row to planes and back. Scalar.
 //!
 //! # Adding a new backend
 //!
@@ -368,7 +366,7 @@ unsafe fn blend_75_25_row_neon(a: &[u8], b: &[u8], dst: &mut [u8]) {
 ///
 /// For `C == 3` on aarch64 this takes the NEON 4-wide-unroll path that hides
 /// the ~4-cycle `vmlal_n_s16` latency with four independent accumulators.
-/// All other configurations fall through to the scalar reference.
+/// `C == 1` takes the [`horizontal_row_c1`] fast path, the rest [`horizontal_row_scalar`].
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn horizontal_row_rgb_u8<const C: usize, I: Copy + Into<u32>>(
@@ -399,7 +397,35 @@ pub(super) fn horizontal_row_rgb_u8<const C: usize, I: Copy + Into<u32>>(
             return;
         }
     }
+    if C == 1 {
+        return horizontal_row_c1(src_row, out, kx, xsrc, xw, round1);
+    }
     horizontal_row_scalar::<C, I>(src_row, out, dst_w, kx, xsrc, xw, last_sx_safe, round1);
+}
+
+/// Single-channel [`horizontal_row_scalar`] that reads each tap window the row
+/// edges do not clamp as one contiguous slice.
+#[inline]
+fn horizontal_row_c1<X: Copy + Into<u32>>(
+    src: &[u8],
+    out: &mut [i16],
+    kx: usize,
+    xsrc: &[X],
+    xw: &[i16],
+    round1: i32,
+) {
+    let taps = xsrc.chunks_exact(kx).zip(xw.chunks_exact(kx));
+    for (o, (xs, w)) in out.iter_mut().zip(taps) {
+        let col = |x: X| x.into() as usize;
+        let mac = |(&p, &w): (&u8, &i16)| p as i32 * w as i32;
+        let end = col(xs[0]) + kx;
+        let acc: i32 = if col(xs[kx - 1]) + 1 == end {
+            src[end - kx..end].iter().zip(w).map(mac).sum()
+        } else {
+            xs.iter().map(|&x| &src[col(x)]).zip(w).map(mac).sum()
+        };
+        *o = ((acc + round1) >> 14).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    }
 }
 
 #[inline]
@@ -1467,32 +1493,6 @@ pub(super) fn uyvy_row_from_planes(planes: &[u8], dst_row: &mut [u8]) {
     }
 }
 
-/// Horizontal Q14 separable pass for one plane of a UYVY row. Equals the scalar
-/// single-channel pass, but reads each tap window that the row edges do not
-/// clamp as one contiguous slice.
-#[inline]
-pub(super) fn horizontal_row_uyvy_c1<X: Copy + Into<u32>>(
-    src: &[u8],
-    out: &mut [i16],
-    kx: usize,
-    xsrc: &[X],
-    xw: &[i16],
-    round1: i32,
-) {
-    let taps = xsrc.chunks_exact(kx).zip(xw.chunks_exact(kx));
-    for (o, (xs, w)) in out.iter_mut().zip(taps) {
-        let col = |x: X| x.into() as usize;
-        let mac = |(&p, &w): (&u8, &i16)| p as i32 * w as i32;
-        let end = col(xs[0]) + kx;
-        let acc: i32 = if col(xs[kx - 1]) + 1 == end {
-            src[end - kx..end].iter().zip(w).map(mac).sum()
-        } else {
-            xs.iter().map(|&x| &src[col(x)]).zip(w).map(mac).sum()
-        };
-        *o = ((acc + round1) >> 14).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-    }
-}
-
 #[cfg(test)]
 mod bilinear_row_tests {
     use super::super::bilinear::{bilinear_axis_lut, bilinear_tap, Q14_SCALE};
@@ -1594,7 +1594,7 @@ mod tests {
     }
 
     /// Window starts run from fully left-clamped to fully right-clamped.
-    fn check_uyvy_c1<X: Copy + Into<u32>>(column: impl Fn(i32) -> X) {
+    fn check_c1<X: Copy + Into<u32>>(column: impl Fn(i32) -> X) {
         let noise = |i: i32| ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8;
         let src: Vec<u8> = (0..23).map(noise).collect();
         for kx in [1, 2, 4, 7] {
@@ -1605,14 +1605,14 @@ mod tests {
             let (kx, mut want) = (kx as usize, vec![i16::MIN; xsrc.len() / kx as usize]);
             let (mut got, dst_w) = (want.clone(), want.len());
             horizontal_row_scalar::<1, X>(&src, &mut want, dst_w, kx, &xsrc, &xw, 22, 1 << 13);
-            horizontal_row_uyvy_c1(&src, &mut got, kx, &xsrc, &xw, 1 << 13);
+            horizontal_row_c1(&src, &mut got, kx, &xsrc, &xw, 1 << 13);
             assert_eq!(got, want, "kx {kx}");
         }
     }
 
     #[test]
-    fn horizontal_uyvy_c1_matches_scalar_with_u16_and_u32_columns() {
-        check_uyvy_c1(|column| column as u16);
-        check_uyvy_c1(|column| column as u32);
+    fn horizontal_c1_matches_scalar_with_u16_and_u32_columns() {
+        check_c1(|column| column as u16);
+        check_c1(|column| column as u32);
     }
 }
