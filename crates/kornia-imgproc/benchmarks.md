@@ -247,10 +247,10 @@ kornia's single-threaded CPU integral is slower than OpenCV's at every size
 measured (tracked in #1770). OpenCV's table also has a leading zero row and
 column, so it writes slightly more.
 
-#### Hough lines (u8 edge map), CPU — 2026-12-22
+#### Hough lines (u8 edge map), CPU — 2026-12-23
 
 AMD Ryzen 7 7435HS (x86_64, 8 cores / 16 threads), Windows 11, Rust 1.100.1
-`--release`, opencv-python 5.1.0 with numpy 1.26.4:
+`--release`, opencv-python 5.1.0 with numpy 2.5.5:
 
 ```sh
 cargo bench -p kornia-imgproc --bench bench_hough
@@ -261,18 +261,18 @@ Both sides take the same edge map, the Canny(50, 150) edges of the synthetic
 scene in `bench_hough.rs` (`canny` and `cv2.Canny` give identical maps), with
 rho 1, theta pi/180, the full angle range and threshold min(w, h)/4, and both
 return the same lines. kornia: `hough_lines` (buffers allocated per call) and
-`HoughLinesExecutor` (buffers kept), criterion median. OpenCV:
+`HoughLinesExecutor` (buffers kept), criterion estimate. OpenCV:
 `cv2.HoughLines`, best of 5 rounds × 20 calls. Each range spans two
 interleaved runs on a laptop, so treat them as indicative.
 
 | Resolution (edge px) | Threads | `hough_lines` ms | `HoughLinesExecutor` ms | OpenCV ms |
 |---|---:|---:|---:|---:|
-| 160×120 (2117) | 1 | 0.61–0.62 | 0.60 | 2.23–2.24 |
-| 160×120 (2117) | 16 | 0.31–0.33 | 0.32–0.33 | 0.55–0.56 |
-| 640×480 (7201) | 1 | 2.41–2.56 | 2.06–2.07 | 8.03–8.16 |
-| 640×480 (7201) | 16 | 1.03–1.06 | 0.66–0.72 | 1.79–1.88 |
-| 1920×1080 (20739) | 1 | 6.68–6.76 | 6.00–6.13 | 24.5–25.0 |
-| 1920×1080 (20739) | 16 | 2.32–2.48 | 1.84–1.98 | 5.81–6.01 |
+| 160×120 (2117) | 1 | 0.63–0.66 | 0.62 | 2.25–2.26 |
+| 160×120 (2117) | 16 | 0.34 | 0.32 | 0.54–0.56 |
+| 640×480 (7201) | 1 | 2.45–2.48 | 2.15–2.16 | 8.20–8.29 |
+| 640×480 (7201) | 16 | 1.09–1.14 | 0.70–0.72 | 1.89–1.90 |
+| 1920×1080 (20739) | 1 | 7.07–7.18 | 6.17–6.40 | 24.9–25.1 |
+| 1920×1080 (20739) | 16 | 2.54–2.55 | 1.94–1.96 | 5.93–5.95 |
 
 ---
 
