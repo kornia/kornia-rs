@@ -175,6 +175,8 @@ fn bench_resize_uyvy(c: &mut Criterion) {
         let mut dst = Uyvy8::from_size_val(dst_size, 0).unwrap();
         let mut rgb = Image::<u8, 3>::from_size_val(src_size, 0).unwrap();
         let mut rgb_dst = Image::<u8, 3>::from_size_val(dst_size, 0).unwrap();
+        let gray = Image::<u8, 1>::from_size_val(src_size, 77).unwrap();
+        let mut gray_dst = Image::<u8, 1>::from_size_val(dst_size, 0).unwrap();
         group.throughput(criterion::Throughput::Elements(pixels as u64));
         for mode in [I::Nearest, I::Bilinear, I::Bicubic, I::Lanczos] {
             let id = format!("{sw}x{sh}->{dw}x{dh}/{mode:?}").to_lowercase();
@@ -183,6 +185,9 @@ fn bench_resize_uyvy(c: &mut Criterion) {
                     rgb_from_uyvy(black_box(src.as_slice()), &mut rgb).unwrap();
                     resize::resize_fast_rgb(&rgb, &mut rgb_dst, mode).unwrap();
                 })
+            });
+            group.bench_function(BenchmarkId::new("mono", &id), |b| {
+                b.iter(|| resize::resize_fast_mono(black_box(&gray), &mut gray_dst, mode).unwrap())
             });
             group.bench_function(BenchmarkId::new("uyvy", &id), |b| {
                 b.iter(|| resize::resize_fast_uyvy(black_box(&src), &mut dst, mode).unwrap())

@@ -149,6 +149,7 @@ fn narrow_two_pixel_source_supported_for_nearest_bicubic_lanczos() -> Result<(),
 
 /// A step at luma column 65,536 stays in place, so no column index wraps at 16
 /// bits. Luma passes that limit in both widths, chroma only in the wider one.
+/// The columns around the step are checked against the planar reference.
 #[test]
 fn sources_wider_than_u16_columns() -> Result<(), ImageError> {
     const STEP: usize = 65_536;
@@ -164,6 +165,11 @@ fn sources_wider_than_u16_columns() -> Result<(), ImageError> {
             let dst_w = src_w / 10;
             let mut dst = Uyvy8::from_size_val(sz(dst_w, 2), 0)?;
             resize_fast_uyvy(&src, &mut dst, mode)?;
+            let expected = reference_planar_uyvy_resize(&src, sz(dst_w, 2), mode)?;
+            assert!(
+                dst.as_slice() == expected.as_slice(),
+                "reference, {src_w} {mode:?}"
+            );
             for (y, row) in dst.as_slice().chunks_exact(dst_w * 2).enumerate() {
                 // The widest kernel mixes both sides within 8 columns of the step.
                 let (left, right) = (&row[..(STEP / 10 - 8) * 2], &row[(STEP / 10 + 8) * 2..]);
@@ -176,6 +182,31 @@ fn sources_wider_than_u16_columns() -> Result<(), ImageError> {
                     "right, {src_w} row {y} {mode:?}"
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+/// The vertical kernel has more taps than the source has rows: taps past the top
+/// or bottom repeat the edge row, and up to all source rows are held at once.
+#[test]
+fn fewer_source_rows_than_vertical_taps() -> Result<(), ImageError> {
+    for (src_size, dst_size) in [
+        (sz(16, 90), sz(12, 1)),
+        (sz(16, 90), sz(12, 2)),
+        (sz(16, 7), sz(20, 3)),
+        (sz(16, 3), sz(8, 40)),
+    ] {
+        let src = synthetic_uyvy(src_size.width, src_size.height);
+        for mode in [InterpolationMode::Bicubic, InterpolationMode::Lanczos] {
+            let expected = reference_planar_uyvy_resize(&src, dst_size, mode)?;
+            let mut dst = Uyvy8::from_size_val(dst_size, 0xA5)?;
+            resize_fast_uyvy(&src, &mut dst, mode)?;
+            assert_eq!(
+                dst.as_slice(),
+                expected.as_slice(),
+                "{src_size} -> {dst_size} ({mode:?})"
+            );
         }
     }
     Ok(())

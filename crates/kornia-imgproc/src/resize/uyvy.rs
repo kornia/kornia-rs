@@ -41,8 +41,8 @@ const STACK_TAPS: usize = 32;
 /// [`resize_fast_u8`](super::resize_fast_u8) applied to the Y, U and V planes, so
 /// `Bicubic` and `Lanczos` are antialiased on downscale.
 ///
-/// `Nearest` is faster than converting through RGB. `Bicubic`, `Lanczos` and
-/// exact-half `Bilinear` can be slower until the SIMD kernels land (mostly on one thread).
+/// `Nearest` is usually faster than converting through RGB. `Bicubic`, `Lanczos` and
+/// `Bilinear` at exactly half or double size can be slower (`Bilinear` x2 about 9x on one thread).
 ///
 /// # Arguments
 ///
@@ -217,7 +217,7 @@ fn resize_separable(src: &Uyvy8, dst: &mut Uyvy8, filter: FilterKind) {
         .with_min_len(MIN_ROWS_PER_SPLIT)
         .for_each_init(
             || {
-                let ring = RowRing::<i16>::new(ky, dst_w * 2);
+                let ring = RowRing::<i16>::new(ky.min(src_h), dst_w * 2);
                 (ring, vec![0u8; src_w * 2], vec![0u8; dst_w * 2])
             },
             |(ring, planes, out), (y, dst_row)| {
