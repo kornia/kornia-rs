@@ -8870,6 +8870,7 @@ name = "kornia-io"
 version = "0.2.0"
 dependencies = [
  "criterion 0.8.2",
+ "exr",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",

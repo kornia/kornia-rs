@@ -16,7 +16,8 @@
 //! `epnp_long_range_scene_is_exact` test pins that scene.
 //!
 //! Exactly planar points are a second weak case: on noise-free planar scenes plain
-//! EPnP missed the pose by 1 px or more in nearly every trial; prefer AP3P there.
+//! EPnP missed the pose by 1 px or more in nearly every trial; prefer AP3P there, or
+//! [`sqpnp`](crate::pnp::sqpnp) when the target is small in the image or noisy.
 //!
 //! This is the degeneracy the EPnP paper itself documents (Lepetit, Moreno-Noguer & Fua, IJCV
 //! 2009, Sect. 3.3 and Fig. 3). For a purely perspective camera the null space of `MᵀM` has

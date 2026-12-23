@@ -1,0 +1,1 @@
+`imgproc.add_weighted` in the Python bindings raises `ValueError` instead of a plain `Exception` when the two images differ in size. The stub of `imgproc.normalize_mean_std` now gives the formula it computes, `(x - mean) / std`; it does not divide by 255.
