@@ -120,27 +120,52 @@ class TestDeviceWarps:
 
 
 class TestDeviceWarpsU8:
-    """u8 device warps run the integer CUDA kernels, bit-identical to the
-    numpy u8 CPU path (same span math, same Q16/Q10 fixed point)."""
+    """u8 device warps are bit-identical to the numpy u8 CPU path, in both
+    modes the u8 warps support."""
 
     def _pattern_u8(self, h, w, c=3):
         rng = np.random.default_rng(11)
         return rng.integers(0, 256, size=(h, w, c), dtype=np.uint8)
 
-    def test_affine_matches_numpy_cpu_bit_exact(self):
-        a = self._pattern_u8(97, 129)
+    @pytest.mark.parametrize("c", [1, 3, 4])
+    @pytest.mark.parametrize("mode", ["nearest", "bilinear"])
+    def test_affine_matches_numpy_cpu_bit_exact(self, mode, c):
+        a = self._pattern_u8(97, 129, c)
         m = [0.87, -0.5, 40.0, 0.5, 0.87, -10.0]  # rotation + translation
-        cpu = imgproc.warp_affine(a, m, (97, 129), "bilinear")
-        out = imgproc.warp_affine(_dev(a), m, (97, 129), "bilinear")
+        cpu = imgproc.warp_affine(a, m, (97, 129), mode)
+        out = imgproc.warp_affine(_dev(a), m, (97, 129), mode)
         assert "cuda" in str(out.device)
         np.testing.assert_array_equal(out.cpu().numpy(), cpu)
 
-    def test_perspective_matches_numpy_cpu_bit_exact(self):
-        a = self._pattern_u8(97, 129)
+    @pytest.mark.parametrize("c", [1, 3, 4])
+    @pytest.mark.parametrize("mode", ["nearest", "bilinear"])
+    def test_perspective_matches_numpy_cpu_bit_exact(self, mode, c):
+        a = self._pattern_u8(97, 129, c)
         m = [0.9, 0.12, 4.0, -0.08, 1.05, -2.0, 6.0e-4, -4.5e-4, 1.0]
-        cpu = imgproc.warp_perspective(a, m, (97, 129), "bilinear")
-        out = imgproc.warp_perspective(_dev(a), m, (97, 129), "bilinear")
+        cpu = imgproc.warp_perspective(a, m, (97, 129), mode)
+        out = imgproc.warp_perspective(_dev(a), m, (97, 129), mode)
         np.testing.assert_array_equal(out.cpu().numpy(), cpu)
+
+    def test_nearest_keeps_label_values(self):
+        # #1795: "nearest" used to run the bilinear kernel, blending labels.
+        a = np.zeros((64, 64, 1), dtype=np.uint8)
+        a[16:48, 16:48] = 200
+        m = [0.9, 0.1, 2.3, -0.1, 0.9, 1.7]
+        h = [*m, 4.0e-4, -3.0e-4, 1.0]
+        for out in (
+            imgproc.warp_affine(_dev(a), m, (64, 64), "nearest"),
+            imgproc.warp_perspective(_dev(a), h, (64, 64), "nearest"),
+        ):
+            assert set(np.unique(out.cpu().numpy())) == {0, 200}
+
+    @pytest.mark.parametrize("mode", ["bicubic", "lanczos"])
+    def test_unsupported_mode_raises(self, mode):
+        d = _dev(self._pattern_u8(16, 16))
+        m = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        with pytest.raises(ValueError, match="'nearest' or 'bilinear'"):
+            imgproc.warp_affine(d, m, (16, 16), mode)
+        with pytest.raises(ValueError, match="'nearest' or 'bilinear'"):
+            imgproc.warp_perspective(d, [*m, 0.0, 0.0, 1.0], (16, 16), mode)
 
     def test_affine_out_reuse_matches_fresh(self):
         a = self._pattern_u8(64, 64)

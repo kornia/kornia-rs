@@ -64,6 +64,7 @@ pub(super) fn inverse_perspective_matrix(m: &[f32; 9]) -> Result<[f32; 9], Image
 }
 
 // implement later as batched operation
+// `cuda::warp_u8_nearest` repeats this expression.
 fn transform_point(x: f32, y: f32, m: &[f32; 9]) -> (f32, f32) {
     let w = m[6] * x + m[7] * y + m[8];
     let x_out = (m[0] * x + m[1] * y + m[2]) / w;
@@ -172,13 +173,15 @@ pub fn warp_perspective<const C: usize>(
 /// `[0, src_w) x [0, src_h)` is set to 0.
 ///
 /// * [`InterpolationMode::Bilinear`] blends the four neighbours with Q10
-///   fixed-point weights. Device images run the CUDA kernel, which gives the
-///   same bytes as the CPU.
+///   fixed-point weights.
 /// * [`InterpolationMode::Nearest`] applies the rule of [`warp_perspective`]
 ///   with nearest sampling: the coordinate is computed with the same
 ///   expression and the pixel takes the source pixel at the rounded coordinate
 ///   (half away from zero, clamped to the image). No value is blended, so
 ///   label maps and masks keep only values that occur in `src`.
+///
+/// Device images run the CUDA kernel of the same mode, which gives the same
+/// bytes as the CPU.
 ///
 /// `m` is the forward 3x3 homography (src -> dst); this function inverts it.
 ///
@@ -187,10 +190,9 @@ pub fn warp_perspective<const C: usize>(
 /// * [`ImageError::UnsupportedInterpolation`] for
 ///   [`InterpolationMode::Bicubic`] and [`InterpolationMode::Lanczos`].
 /// * [`ImageError::CannotComputeDeterminant`] if `m` is singular.
-/// * With the `cuda` feature of this crate: [`ImageError::UnsupportedDevice`]
-///   for nearest sampling when either image is in device or unified memory,
-///   and [`ImageError::MixedResidency`] for bilinear sampling of a host/device
-///   pair.
+/// * With the `cuda` feature of this crate: [`ImageError::MixedResidency`] for
+///   a host/device pair, and [`ImageError::Cuda`] if a device image has a zero
+///   dimension or the kernel launch fails.
 ///
 /// # Example
 ///
@@ -248,7 +250,9 @@ fn warp_perspective_u8_bilinear<const C: usize>(
     if let crate::cuda::dispatch::Residency::Device(exec) =
         crate::cuda::dispatch::pair_residency(src, dst)?
     {
-        return exec.run(|stream| super::cuda::warp_perspective_u8_cuda(src, dst, m, stream));
+        return exec.run(|stream| {
+            super::cuda::warp_perspective_u8_cuda(src, dst, m, InterpolationMode::Bilinear, stream)
+        });
     }
 
     let inv = inverse_perspective_matrix(m)?;
@@ -379,7 +383,8 @@ fn warp_perspective_u8_bilinear<const C: usize>(
     Ok(())
 }
 
-/// Nearest arm of [`warp_perspective_u8`].
+/// Nearest arm of [`warp_perspective_u8`]. `cuda::warp_u8_nearest` repeats this rule on
+/// the device: change both together.
 fn warp_perspective_u8_nearest<const C: usize>(
     src: &Image<u8, C>,
     dst: &mut Image<u8, C>,
@@ -389,8 +394,12 @@ fn warp_perspective_u8_nearest<const C: usize>(
     use crate::parallel::prelude::*;
 
     #[cfg(feature = "cuda")]
-    if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
-        return Err(ImageError::UnsupportedDevice);
+    if let crate::cuda::dispatch::Residency::Device(exec) =
+        crate::cuda::dispatch::pair_residency(src, dst)?
+    {
+        return exec.run(|stream| {
+            super::cuda::warp_perspective_u8_cuda(src, dst, m, InterpolationMode::Nearest, stream)
+        });
     }
 
     let inv_m = inverse_perspective_matrix(m)?;
