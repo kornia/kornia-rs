@@ -54,7 +54,8 @@ pub fn hough_lines(
         )));
     }
     let arr: Py<numpy::PyArray3<u8>> = view.extract()?;
-    // SAFETY: `arr` lives until the end of this function, longer than `src`.
+    // SAFETY: `arr` outlives `src`, and the caller does not write to the array for the
+    // duration of this call.
     let src = unsafe { numpy_as_image::<1>(py, &arr)? };
     let mut lines = Vec::new();
     py.detach(|| {
