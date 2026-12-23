@@ -61,13 +61,22 @@ def test_hough_lines_host_image():
         {"min_theta": 1.0, "max_theta": 0.5},
         {"min_theta": math.nan},
         {"min_theta": 1e300, "max_theta": 1e300},
-        {"rho_step": 1e-30},
     ],
 )
 def test_hough_lines_invalid_arguments(kwargs):
     args = {"rho_step": 1.0, "theta_step": DEG, "threshold": 0, **kwargs}
     with pytest.raises(ValueError):
         K.imgproc.hough_lines(_edges(8, 8), **args)
+
+
+def test_hough_lines_grid_too_large():
+    with pytest.raises(MemoryError, match="cannot be allocated"):
+        K.imgproc.hough_lines(_edges(8, 8), 1e-30, DEG, 0)
+
+
+def test_hough_lines_rejects_strided_view():
+    with pytest.raises(ValueError, match="C-contiguous"):
+        K.imgproc.hough_lines(_edges(8, 8)[:, ::2], 1.0, DEG, 0)
 
 
 def test_hough_lines_rejects_non_uint8():

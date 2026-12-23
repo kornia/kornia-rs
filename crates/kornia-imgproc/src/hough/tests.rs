@@ -217,6 +217,32 @@ fn invalid_angle_range_rejected() {
 }
 
 #[test]
+fn accumulated_angle_overflow_rejected() -> Result<(), HoughError> {
+    // Bounds, distance and the returned `min_theta + n·theta_step` are finite in
+    // `f32`, but rounding takes the last accumulated angle past `f32::MAX`.
+    let src = edge_map(3, 3, |_, _| true);
+    let mut lines = Vec::new();
+    let step = 2f32.powi(103) + 2f32.powi(80);
+    let lo = f64::from(f32::MAX) - 4.0 * 2f64.powi(104);
+    let hi = lo + 5.0 * f64::from(step);
+    let err = hough_lines(&src, 1.0, step, 0, lo, hi, &mut lines);
+    assert!(matches!(err, Err(HoughError::InvalidAngleRange { .. })));
+    assert!(lines.is_empty());
+    // One step less stays finite.
+    hough_lines(
+        &src,
+        1.0,
+        step,
+        0,
+        lo,
+        lo + 4.0 * f64::from(step),
+        &mut lines,
+    )?;
+    assert!(!lines.is_empty() && lines.iter().all(|l| l.theta.is_finite()));
+    Ok(())
+}
+
+#[test]
 fn huge_grid_rejected() {
     let src = edge_map(8, 8, |x, _| x == 3);
     let mut lines = Vec::new();

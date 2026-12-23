@@ -15,13 +15,15 @@
 //!   `N = floor((max_theta - min_theta) / theta_step) + 1`. When `N > 1` and
 //!   `(N - 1)·theta_step` is within half a step of `pi`, the last angle is
 //!   dropped, since it describes the same lines as the first one. In `f32` the
-//!   angle is computed in two ways, which can differ in the last bits. The
-//!   voting table accumulates it (`theta_{n+1} = theta_n + theta_step`), then
-//!   evaluates its sine and cosine in `f64`, scales them by `1 / rho_step` and
-//!   stores them as `f32`. The returned [`HoughLine::theta`] is the product
-//!   `min_theta + n·theta_step`, without the accumulated rounding error. Both
-//!   are part of the bit-exact contract checked by `tests/hough_reference.rs`:
-//!   the first decides the votes, the second the reported angle.
+//!   angle is computed in two ways. The voting table accumulates it
+//!   (`theta_{n+1} = theta_n + theta_step`), then evaluates its sine and cosine
+//!   in `f64`, scales them by `1 / rho_step` and stores them as `f32`. The
+//!   returned [`HoughLine::theta`] is `min_theta + n·theta_step`. The votes
+//!   belong to the accumulated angle, and its rounding error grows with the
+//!   number of angles: over `[0, pi]` the two differ by at most 5e-6 rad for a
+//!   step of one degree, but by about 9.5e-4 rad (9.5 steps) for a step of 1e-4.
+//!   Both are part of the bit-exact contract checked by
+//!   `tests/hough_reference.rs`.
 //! * **Distances**: `N_rho = round_half_even((2·(width + height) + 1) / rho_step)`
 //!   bins, computed in `f32`. A pixel votes for bin
 //!   `round_half_even(x·cos_n + y·sin_n) + (N_rho - 1) / 2` (integer
@@ -34,10 +36,15 @@
 //! * **Order**: by votes, descending; equal votes by angle index, then by
 //!   distance index, ascending. The result does not depend on the number of
 //!   threads.
+//! * **Memory**: the accumulator takes `4·(N + 2)·(N_rho + 2)` bytes and the
+//!   voting table `8·N`, so very small steps can ask for many gigabytes. A
+//!   refused reservation returns [`HoughError::AccumulatorTooLarge`]; a system
+//!   that overcommits memory may accept it and end the process later.
 //!
 //! [`hough_lines`]: crate::hough::hough_lines
 //! [`HoughLinesExecutor`]: crate::hough::HoughLinesExecutor
 //! [`HoughLine::theta`]: crate::hough::HoughLine::theta
+//! [`HoughError::AccumulatorTooLarge`]: crate::hough::HoughError::AccumulatorTooLarge
 
 use crate::connected_components::next_nonzero;
 use crate::parallel::prelude::*;
@@ -77,11 +84,11 @@ pub enum HoughError {
         /// The value that was passed.
         value: f32,
     },
-    /// A bound of the angle range, or the distance between the bounds, is not
-    /// finite as `f32`, or `min_theta > max_theta`.
+    /// A bound of the angle range, the distance between the bounds or an angle
+    /// of the grid is not finite as `f32`, or `min_theta > max_theta`.
     #[error(
-        "invalid Hough angle range [{min_theta:?}, {max_theta:?}]: the bounds and their \
-         distance must be finite as f32, and min_theta <= max_theta"
+        "invalid Hough angle range [{min_theta:?}, {max_theta:?}]: the bounds, their \
+         distance and the angles must be finite as f32, and min_theta <= max_theta"
     )]
     InvalidAngleRange {
         /// Lower bound of the range, in radians.
@@ -89,8 +96,8 @@ pub enum HoughError {
         /// Upper bound of the range, in radians.
         max_theta: f64,
     },
-    /// The vote accumulator for these steps and this image size cannot be
-    /// allocated.
+    /// The vote accumulator or the voting table for these steps and this image
+    /// size cannot be allocated.
     #[error("Hough accumulator of {angles} angles by {distances} distances cannot be allocated")]
     AccumulatorTooLarge {
         /// Number of angles in the grid (saturated at `usize::MAX`).
@@ -131,10 +138,11 @@ pub enum HoughError {
 ///
 /// * [`HoughError::InvalidStep`] if `rho_step` or `theta_step` is not finite
 ///   or not greater than zero.
-/// * [`HoughError::InvalidAngleRange`] if `min_theta`, `max_theta` or
-///   their distance is not finite as `f32`, or `min_theta > max_theta`.
-/// * [`HoughError::AccumulatorTooLarge`] if the vote accumulator cannot be
-///   allocated (very small steps or a very wide angle range).
+/// * [`HoughError::InvalidAngleRange`] if `min_theta`, `max_theta`, their
+///   distance or an angle of the grid is not finite as `f32`, or
+///   `min_theta > max_theta`.
+/// * [`HoughError::AccumulatorTooLarge`] if the vote accumulator or the voting
+///   table cannot be allocated (very small steps or a very wide angle range).
 /// * [`HoughError::Image`] with [`ImageError::UnsupportedDevice`] if `src` is
 ///   not readable on the host.
 ///
@@ -289,7 +297,7 @@ impl HoughLinesExecutor {
         }
         grid.reset_accumulator(&mut self.accum)?;
         edge_points(src.as_slice(), width, &mut self.points);
-        grid.trig_table(rho_step, theta_step, min_theta, &mut self.trig);
+        grid.trig_table(rho_step, theta_step, min_theta, max_theta, &mut self.trig)?;
         vote(&mut self.accum, &grid, &self.trig, &self.points);
 
         local_maxima(&self.accum, &grid, threshold, &mut self.peaks);
@@ -299,8 +307,8 @@ impl HoughLinesExecutor {
             .sort_unstable_by(|a, b| b.votes.cmp(&a.votes).then((a.n, a.r).cmp(&(b.n, b.r))));
 
         let half = grid.half_rho();
-        // Multiplied, not read from the accumulated voting angles: see "Angles"
-        // in the module docs.
+        // Multiplied, unlike the accumulated angles the votes belong to; the gap
+        // grows with the number of angles. See "Angles" in the module docs.
         let theta0 = min_theta as f32;
         lines.extend(self.peaks.iter().map(|p| HoughLine {
             rho: (p.r as i64 - half) as f32 * rho_step,
@@ -392,16 +400,37 @@ impl Grid {
     }
 
     /// Fills `trig` with `(cos(theta_n) / rho_step, sin(theta_n) / rho_step)`
-    /// for every angle of the grid.
-    fn trig_table(&self, rho_step: f32, theta_step: f32, min_theta: f64, trig: &mut Vec<[f32; 2]>) {
+    /// for every angle of the grid, or returns
+    /// [`HoughError::AccumulatorTooLarge`] if it cannot be allocated and
+    /// [`HoughError::InvalidAngleRange`] if an angle overflows `f32`.
+    fn trig_table(
+        &self,
+        rho_step: f32,
+        theta_step: f32,
+        min_theta: f64,
+        max_theta: f64,
+        trig: &mut Vec<[f32; 2]>,
+    ) -> Result<(), HoughError> {
         let inv_rho = f64::from(1.0f32 / rho_step);
-        let mut angle = min_theta as f32;
+        let mut next = min_theta as f32;
+        let mut angle = next;
         trig.clear();
+        trig.try_reserve_exact(self.num_theta)
+            .map_err(|_| self.too_large())?;
         trig.extend((0..self.num_theta).map(|_| {
+            angle = next;
+            next += theta_step;
             let a = f64::from(angle);
-            angle += theta_step;
             [(a.cos() * inv_rho) as f32, (a.sin() * inv_rho) as f32]
         }));
+        // The angles never decrease, so the last one is the largest.
+        if !angle.is_finite() {
+            return Err(HoughError::InvalidAngleRange {
+                min_theta,
+                max_theta,
+            });
+        }
+        Ok(())
     }
 }
 

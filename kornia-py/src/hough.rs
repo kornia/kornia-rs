@@ -1,5 +1,5 @@
 use numpy::{PyArray1, PyArray2};
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::dispatch::host_view_and_dtype;
@@ -20,7 +20,8 @@ type HoughArrays = (Py<PyArray2<f32>>, Py<PyArray1<u32>>);
 ///
 /// Args:
 ///     image: u8 edge map of shape (H, W, 1), as a numpy array or a host ``Image``;
-///         any non-zero pixel is an edge pixel.
+///         any non-zero pixel is an edge pixel. A numpy array must be C-contiguous;
+///         pass a strided view through ``np.ascontiguousarray``.
 ///     rho_step: Distance step of the grid, in pixels.
 ///     theta_step: Angle step of the grid, in radians.
 ///     threshold: A line needs more than this many votes (a non-negative int).
@@ -65,6 +66,7 @@ pub fn hough_lines(
     })
     .map_err(|e| match e {
         HoughError::Image(e) => to_pyerr(e),
+        e @ HoughError::AccumulatorTooLarge { .. } => PyMemoryError::new_err(e.to_string()),
         other => PyValueError::new_err(other.to_string()),
     })?;
     let pairs: Vec<f32> = lines.iter().flat_map(|l| [l.rho, l.theta]).collect();
