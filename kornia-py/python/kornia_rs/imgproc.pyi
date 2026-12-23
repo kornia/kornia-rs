@@ -96,7 +96,7 @@ def warp_affine(
     m: Sequence[float],
     new_size: tuple[int, int],
     interpolation: str,
-    out: Optional[np.ndarray] = ...,
+    out: np.ndarray | Image | None = ...,
 ) -> np.ndarray | Image:
     """``m`` is the 2x3 affine matrix (row-major, length 6).
 
@@ -112,7 +112,7 @@ def warp_perspective(
     m: Sequence[float],
     new_size: tuple[int, int],
     interpolation: str,
-    out: Optional[np.ndarray] = ...,
+    out: np.ndarray | Image | None = ...,
 ) -> np.ndarray | Image:
     """``m`` is the 3x3 perspective matrix (row-major, length 9).
 
