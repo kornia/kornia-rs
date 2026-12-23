@@ -39,7 +39,9 @@
 //! * **Memory**: the accumulator takes `4·(N + 2)·(N_rho + 2)` bytes and the
 //!   voting table `8·N`, so very small steps can ask for many gigabytes. A
 //!   refused reservation returns [`HoughError::AccumulatorTooLarge`]; a system
-//!   that overcommits memory may accept it and end the process later.
+//!   that overcommits memory may accept it and end the process later. The edge
+//!   points and the local maxima (many at a low threshold) come on top, and
+//!   that error does not cover them.
 //!
 //! [`hough_lines`]: crate::hough::hough_lines
 //! [`HoughLinesExecutor`]: crate::hough::HoughLinesExecutor
@@ -140,7 +142,8 @@ pub enum HoughError {
 ///   or not greater than zero.
 /// * [`HoughError::InvalidAngleRange`] if `min_theta`, `max_theta`, their
 ///   distance or an angle of the grid is not finite as `f32`, or
-///   `min_theta > max_theta`.
+///   `min_theta > max_theta`. The angles of the grid are checked only when
+///   there is a grid to vote on.
 /// * [`HoughError::AccumulatorTooLarge`] if the vote accumulator or the voting
 ///   table cannot be allocated (very small steps or a very wide angle range).
 /// * [`HoughError::Image`] with [`ImageError::UnsupportedDevice`] if `src` is

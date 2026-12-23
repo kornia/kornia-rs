@@ -31,6 +31,12 @@ type HoughArrays = (Py<PyArray2<f32>>, Py<PyArray1<u32>>);
 /// Returns:
 ///     ``(lines, votes)``: an ``(N, 2)`` float32 array of ``(rho, theta)`` pairs and
 ///     an ``(N,)`` uint32 array of their vote counts, strongest line first.
+///
+/// Raises:
+///     TypeError: If the edge map is not uint8.
+///     ValueError: If the edge map is not (H, W, 1) or not C-contiguous, or a step
+///         or the angle range is invalid.
+///     MemoryError: If the vote grid is too large to allocate.
 #[pyfunction]
 #[pyo3(signature = (image, rho_step, theta_step, threshold, min_theta=0.0, max_theta=std::f64::consts::PI))]
 pub fn hough_lines(
