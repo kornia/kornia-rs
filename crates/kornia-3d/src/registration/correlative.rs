@@ -9,7 +9,8 @@ use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
 
 use crate::parallel::prelude::*;
 
-/// Errors of [`LikelihoodGrid2d`] and [`correlative_match`].
+/// Errors of [`LikelihoodGrid2d`], [`correlative_match`] and
+/// [`correlative_refine`](super::correlative_refine()).
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum CorrelativeError {
     /// The cell size is not finite and positive.
@@ -57,19 +58,21 @@ fn cell(v: f64) -> i64 {
 pub const MAX_GRID_CELLS: usize = 1 << 28;
 
 /// Value of a cell that holds a point.
-const OCCUPIED: u8 = 100;
+pub(super) const OCCUPIED: u8 = 100;
 
 /// Karto's correlation grid: every point marks its cell, and each marked cell
 /// stamps a Gaussian kernel `round(100 · exp(-d² / 2σ²))` of half-width
 /// `round(2σ / resolution)` cells, kept as the max over points.
 #[derive(Debug, Clone)]
 pub struct LikelihoodGrid2d {
-    resolution: f64,
+    pub(super) resolution: f64,
+    /// Smear standard deviation, metres.
+    pub(super) sigma: f64,
     /// Lower corner of cell `(0, 0)`, metres.
-    origin: [f64; 2],
-    width: usize,
-    height: usize,
-    cells: Vec<u8>,
+    pub(super) origin: [f64; 2],
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) cells: Vec<u8>,
     /// Kernel half-width, cells, and its `(2k + 1)²` values.
     k: usize,
     kernel: Vec<u8>,
@@ -129,6 +132,7 @@ impl LikelihoodGrid2d {
             .collect();
         let mut grid = Self {
             resolution,
+            sigma,
             origin: anchor,
             width: 0,
             height: 0,
@@ -625,6 +629,35 @@ fn positional_covariance(
     [[xx, xy / norm / best], [xy / norm / best, yy]]
 }
 
+/// The `[x, y, yaw]` of `pose`, checked with `scan`: all finite, and the scan
+/// not empty.
+pub(super) fn checked_start(
+    pose: &SE3F64,
+    scan: &[[f64; 2]],
+) -> Result<[f64; 3], CorrelativeError> {
+    let r = pose.r.matrix();
+    let start = [pose.t.x, pose.t.y, r.x_axis.y.atan2(r.x_axis.x)];
+    if !start
+        .iter()
+        .chain(scan.iter().flatten())
+        .all(|v| v.is_finite())
+    {
+        return Err(CorrelativeError::NonFinite);
+    }
+    if scan.is_empty() {
+        return Err(CorrelativeError::EmptyScan);
+    }
+    Ok(start)
+}
+
+/// The pose `[x, y, yaw]`: a rotation about `z`, `z = 0`.
+pub(super) fn planar_pose(p: [f64; 3]) -> SE3F64 {
+    SE3F64::new(
+        SO3F64::exp(Vec3F64::new(0.0, 0.0, p[2])),
+        Vec3F64::new(p[0], p[1], 0.0),
+    )
+}
+
 /// Matches `scan` (sensor frame, metres, `z` ignored) against `grid`, Karto's
 /// way: a coarse search over ±`linear_window` in steps of two cells and
 /// ±`angular_window` in `coarse_angle_step`, around `guess`; then a fine
@@ -685,18 +718,7 @@ pub fn correlative_match(
     params: &CorrelativeParams,
 ) -> Result<CorrelativeResult, CorrelativeError> {
     params.validate()?;
-    let r = guess.r.matrix();
-    let center = [guess.t.x, guess.t.y, r.x_axis.y.atan2(r.x_axis.x)];
-    if !center
-        .iter()
-        .chain(scan.iter().flatten())
-        .all(|v| v.is_finite())
-    {
-        return Err(CorrelativeError::NonFinite);
-    }
-    if scan.is_empty() {
-        return Err(CorrelativeError::EmptyScan);
-    }
+    let center = checked_start(guess, scan)?;
     let count = params.beam_count.unwrap_or(scan.len());
     if count < scan.len() {
         return Err(CorrelativeError::InvalidParams("beam_count"));
@@ -745,12 +767,8 @@ pub fn correlative_match(
     let fine = search(grid, scan, count, coarse.pose, &fine_win, params);
     let pos = positional_covariance(&coarse, center, &coarse_win, res);
     let yaw = angular_variance(grid, scan, count, &fine, coarse.pose[2], &fine_win);
-    let p = fine.pose;
     Ok(CorrelativeResult {
-        pose: SE3F64::new(
-            SO3F64::exp(Vec3F64::new(0.0, 0.0, p[2])),
-            Vec3F64::new(p[0], p[1], 0.0),
-        ),
+        pose: planar_pose(fine.pose),
         response: fine.response,
         covariance: [
             [pos[0][0], pos[0][1], 0.0],
