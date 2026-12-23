@@ -1347,7 +1347,6 @@ mod tests {
             &mut sharpening_buffer,
         );
 
-        // Margin updated for C-equivalent value_for_pixel (no -0.5 offset).
         assert_eq!(d, Some(239.0625));
 
         Ok(())

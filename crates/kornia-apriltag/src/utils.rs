@@ -84,23 +84,26 @@ impl PartialEq<u8> for Pixel {
 /// # Arguments
 ///
 /// * `src` - The source grayscale image.
-/// * `p` - The floating-point pixel coordinate.
+/// * `p` - The position in the image, where the centre of pixel (0, 0) is (0.5, 0.5).
 ///
 /// # Returns
 ///
-/// An `Option<f32>` containing the interpolated pixel value, or `None` if the coordinate is out of bounds.
+/// The interpolated pixel value, or `None` if `p` is outside the area between the outermost pixel centres.
 // TODO: Make interpolate function in kornia-imgproc generic and use that instead
 pub(crate) fn value_for_pixel(src: &Image<u8, 1>, p: kornia_algebra::Vec2F32) -> Option<f32> {
     let src_slice = src.as_slice();
 
-    // Match C: int xi = x; float X = x - xi; (no -0.5 offset)
-    let x1 = p.x.floor() as isize;
-    let x2 = x1 + 1;
-    let x = p.x - x1 as f32;
+    // On a pixel centre `ceil` gives the same pixel as `floor`, so the last column and row can be
+    // sampled there.
+    let (px, py) = (p.x - 0.5, p.y - 0.5);
 
-    let y1 = p.y.floor() as isize;
-    let y2 = y1 + 1;
-    let y = p.y - y1 as f32;
+    let x1 = px.floor() as isize;
+    let x2 = px.ceil() as isize;
+    let x = px - x1 as f32;
+
+    let y1 = py.floor() as isize;
+    let y2 = py.ceil() as isize;
+    let y = py - y1 as f32;
 
     if x1 < 0 || x2 >= src.width() as isize || y1 < 0 || y2 >= src.height() as isize {
         return None;
@@ -193,27 +196,51 @@ mod tests {
     fn test_value_for_pixel() -> Result<(), Box<dyn std::error::Error>> {
         let src = crate::fixtures::tag_image()?;
 
-        // Expected values updated for C-equivalent sampling (no -0.5 offset).
-        // At integer coordinates, bilinear reduces to exact pixel value.
-        assert_eq!(
-            value_for_pixel(&src, kornia_algebra::Vec2F32::new(15.0, 15.0)),
-            Some(255.0)
-        );
+        // At the centre of a pixel the sample is that pixel.
+        for (x, y, expected) in [
+            (15.5, 15.5, 255.0),
+            (3.5, 15.5, 0.0),
+            (13.5, 8.5, 0.0),
+            (26.5, 1.5, 255.0),
+        ] {
+            let p = kornia_algebra::Vec2F32::new(x, y);
+            assert_eq!(value_for_pixel(&src, p), Some(expected), "at {p:?}");
+        }
 
-        assert_eq!(
-            value_for_pixel(&src, kornia_algebra::Vec2F32::new(3.0, 15.0)),
-            Some(0.0)
-        );
+        Ok(())
+    }
 
-        assert_eq!(
-            value_for_pixel(&src, kornia_algebra::Vec2F32::new(13.0, 8.0)),
-            Some(0.0)
-        );
+    #[test]
+    fn value_for_pixel_blends_around_pixel_centres() -> Result<(), Box<dyn std::error::Error>> {
+        let size = kornia_image::ImageSize {
+            width: 3,
+            height: 2,
+        };
+        #[rustfmt::skip]
+        let src = Image::<u8, 1>::new(size, vec![
+            10, 20, 40,
+            50, 90, 170,
+        ])?;
 
-        assert_eq!(
-            value_for_pixel(&src, kornia_algebra::Vec2F32::new(26.0, 1.0)),
-            Some(255.0)
-        );
+        for (x, y, expected) in [
+            // The first and the last pixel centre.
+            (0.5, 0.5, Some(10.0)),
+            (2.5, 1.5, Some(170.0)),
+            // Halfway between two centres: (10 + 20) / 2 and (20 + 90) / 2.
+            (1.0, 0.5, Some(15.0)),
+            (1.5, 1.0, Some(55.0)),
+            // 3/4 of the way to the second column, 1/4 to the second row:
+            // 3/4 * (10 / 4 + 20 * 3/4) + 1/4 * (50 / 4 + 90 * 3/4).
+            (1.25, 0.75, Some(33.125)),
+            // Outside the area between the outermost centres.
+            (0.25, 0.5, None),
+            (0.5, 0.25, None),
+            (2.75, 0.5, None),
+            (0.5, 1.75, None),
+        ] {
+            let p = kornia_algebra::Vec2F32::new(x, y);
+            assert_eq!(value_for_pixel(&src, p), expected, "at {p:?}");
+        }
 
         Ok(())
     }
