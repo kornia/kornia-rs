@@ -92,13 +92,24 @@ fn bench(c: &mut Criterion) {
     let mut group = c.benchmark_group("schur_ba_200_poses_10000_points_30000_obs");
     group.sample_size(10);
     for (name, sparse_reduced_system) in [("dense", false), ("sparse", true)] {
-        let params = BaParams {
-            max_iterations: 3,
+        let params = |max_iterations| BaParams {
+            max_iterations,
             cost_tolerance: 0.0,
             gradient_tolerance: 0.0,
             sparse_reduced_system,
             ..BaParams::default()
         };
+        // An iteration whose factorisation fails skips the rest without an error, as the fourth one
+        // does here. Make sure that the third one still lowers the cost.
+        let [cost_2, cost_3] = [2, 3].map(|max_iterations| {
+            let params = params(max_iterations);
+            bundle_adjust_schur(&poses, &points, &observations, &camera, &params)
+                .unwrap()
+                .final_cost
+        });
+        assert!(cost_3 < cost_2);
+
+        let params = params(3);
         let mut phase_totals = [0_u64; 4];
         let mut calls = 0_u64;
         group.bench_function(name, |b| {
