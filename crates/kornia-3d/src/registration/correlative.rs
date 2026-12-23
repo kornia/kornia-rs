@@ -9,7 +9,8 @@ use kornia_algebra::{Vec3F64, SE3F64, SO3F64};
 
 use crate::parallel::prelude::*;
 
-/// Errors of [`LikelihoodGrid2d`] and [`correlative_match`].
+/// Errors of [`LikelihoodGrid2d`], [`correlative_match`] and
+/// [`correlative_refine`](super::correlative_refine()).
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum CorrelativeError {
     /// The cell size is not finite and positive.
@@ -57,19 +58,21 @@ fn cell(v: f64) -> i64 {
 pub const MAX_GRID_CELLS: usize = 1 << 28;
 
 /// Value of a cell that holds a point.
-const OCCUPIED: u8 = 100;
+pub(super) const OCCUPIED: u8 = 100;
 
 /// Karto's correlation grid: every point marks its cell, and each marked cell
 /// stamps a Gaussian kernel `round(100 · exp(-d² / 2σ²))` of half-width
 /// `round(2σ / resolution)` cells, kept as the max over points.
 #[derive(Debug, Clone)]
 pub struct LikelihoodGrid2d {
-    resolution: f64,
+    pub(super) resolution: f64,
+    /// Smear standard deviation, metres.
+    pub(super) sigma: f64,
     /// Lower corner of cell `(0, 0)`, metres.
-    origin: [f64; 2],
-    width: usize,
-    height: usize,
-    cells: Vec<u8>,
+    pub(super) origin: [f64; 2],
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) cells: Vec<u8>,
     /// Kernel half-width, cells, and its `(2k + 1)²` values.
     k: usize,
     kernel: Vec<u8>,
@@ -129,6 +132,7 @@ impl LikelihoodGrid2d {
             .collect();
         let mut grid = Self {
             resolution,
+            sigma,
             origin: anchor,
             width: 0,
             height: 0,
@@ -625,6 +629,35 @@ fn positional_covariance(
     [[xx, xy / norm / best], [xy / norm / best, yy]]
 }
 
+/// The `[x, y, yaw]` of `pose`, checked with `scan`: all finite, and the scan
+/// not empty.
+pub(super) fn checked_start(
+    pose: &SE3F64,
+    scan: &[[f64; 2]],
+) -> Result<[f64; 3], CorrelativeError> {
+    let r = pose.r.matrix();
+    let start = [pose.t.x, pose.t.y, r.x_axis.y.atan2(r.x_axis.x)];
+    if !start
+        .iter()
+        .chain(scan.iter().flatten())
+        .all(|v| v.is_finite())
+    {
+        return Err(CorrelativeError::NonFinite);
+    }
+    if scan.is_empty() {
+        return Err(CorrelativeError::EmptyScan);
+    }
+    Ok(start)
+}
+
+/// The pose `[x, y, yaw]`: a rotation about `z`, `z = 0`.
+pub(super) fn planar_pose(p: [f64; 3]) -> SE3F64 {
+    SE3F64::new(
+        SO3F64::exp(Vec3F64::new(0.0, 0.0, p[2])),
+        Vec3F64::new(p[0], p[1], 0.0),
+    )
+}
+
 /// Matches `scan` (sensor frame, metres, `z` ignored) against `grid`, Karto's
 /// way: a coarse search over ±`linear_window` in steps of two cells and
 /// ±`angular_window` in `coarse_angle_step`, around `guess`; then a fine
@@ -685,18 +718,7 @@ pub fn correlative_match(
     params: &CorrelativeParams,
 ) -> Result<CorrelativeResult, CorrelativeError> {
     params.validate()?;
-    let r = guess.r.matrix();
-    let center = [guess.t.x, guess.t.y, r.x_axis.y.atan2(r.x_axis.x)];
-    if !center
-        .iter()
-        .chain(scan.iter().flatten())
-        .all(|v| v.is_finite())
-    {
-        return Err(CorrelativeError::NonFinite);
-    }
-    if scan.is_empty() {
-        return Err(CorrelativeError::EmptyScan);
-    }
+    let center = checked_start(guess, scan)?;
     let count = params.beam_count.unwrap_or(scan.len());
     if count < scan.len() {
         return Err(CorrelativeError::InvalidParams("beam_count"));
@@ -745,12 +767,8 @@ pub fn correlative_match(
     let fine = search(grid, scan, count, coarse.pose, &fine_win, params);
     let pos = positional_covariance(&coarse, center, &coarse_win, res);
     let yaw = angular_variance(grid, scan, count, &fine, coarse.pose[2], &fine_win);
-    let p = fine.pose;
     Ok(CorrelativeResult {
-        pose: SE3F64::new(
-            SO3F64::exp(Vec3F64::new(0.0, 0.0, p[2])),
-            Vec3F64::new(p[0], p[1], 0.0),
-        ),
+        pose: planar_pose(fine.pose),
         response: fine.response,
         covariance: [
             [pos[0][0], pos[0][1], 0.0],
@@ -848,6 +866,43 @@ mod tests {
                 want,
                 "{half} {step}"
             );
+        }
+    }
+
+    /// The grid as it is defined: every point stamps its whole kernel.
+    fn stamped(points: &[[f64; 2]], sigma: f64, grid: &LikelihoodGrid2d) -> Vec<u8> {
+        let (k, r) = (grid.k as i64, grid.resolution);
+        let mut cells = vec![0u8; grid.width * grid.height];
+        for p in points {
+            let cx = ((p[0] - grid.origin[0]) / r).floor() as i64;
+            let cy = ((p[1] - grid.origin[1]) / r).floor() as i64;
+            for dy in -k..=k {
+                for dx in -k..=k {
+                    let d2 = (dx * dx + dy * dy) as f64 * r * r;
+                    let v = (-d2 / (2.0 * sigma * sigma)).exp() * OCCUPIED as f64;
+                    let at = (cy + dy) as usize * grid.width + (cx + dx) as usize;
+                    cells[at] = cells[at].max(v.round() as u8);
+                }
+            }
+        }
+        cells
+    }
+
+    #[test]
+    fn rebuild_stamps_every_point() {
+        let mut rnd = rng(11);
+        let noisy: Vec<[f64; 2]> = room()
+            .iter()
+            .map(|p| p.map(|v| v + 0.03 * (rnd() - 0.5)))
+            .collect();
+        // Kernels of 1, 3, 5, 13, 17 and 41 cells.
+        for sigma in [0.002, 0.004, 0.01, 0.03, 0.04, 0.1] {
+            let mut grid = LikelihoodGrid2d::new(&noisy, 0.01, sigma, [0.3, -0.2]).unwrap();
+            for points in [&noisy[..], &noisy[..1], &[], &noisy[..90]] {
+                grid.rebuild(points, [0.017, 0.4]).unwrap();
+                assert_eq!(grid.cells.len(), grid.width * grid.height);
+                assert!(grid.cells == stamped(points, sigma, &grid), "{sigma}");
+            }
         }
     }
 
@@ -1207,6 +1262,35 @@ mod tests {
             LikelihoodGrid2d::new(&pts[..1], 0.01, 1e3, [0.0, 0.0]),
             Err(CorrelativeError::GridTooLarge(_))
         ));
+    }
+
+    /// The penalty never falls below its floors: floors of 1 leave no penalty,
+    /// however narrow the variances.
+    #[test]
+    fn penalty_stops_at_its_floors() {
+        let map = room();
+        let truth = se2(0.5, -0.38, 0.35);
+        let guess = se2(0.4, -0.3, 0.2);
+        let grid = LikelihoodGrid2d::new(&map, 0.01, 0.03, [0.4, -0.3]).unwrap();
+        let scan = local(&map, &truth);
+        let run = |min_distance_penalty, min_angle_penalty, penalize| {
+            let params = CorrelativeParams {
+                penalize,
+                distance_variance: 1e-4,
+                angle_variance: 1e-4,
+                min_distance_penalty,
+                min_angle_penalty,
+                ..Default::default()
+            };
+            correlative_match(&grid, &scan, &guess, &params).unwrap()
+        };
+        let (free, floored) = (run(0.0, 0.0, false), run(1.0, 1.0, true));
+        assert_eq!(floored.pose.t.to_array(), free.pose.t.to_array());
+        assert_eq!(yaw(&floored.pose).to_bits(), yaw(&free.pose).to_bits());
+        assert_eq!(floored.response.to_bits(), free.response.to_bits());
+        // One floor at a time: the other term still holds the pose back.
+        assert!(run(0.0, 1.0, true).response < free.response);
+        assert!(run(1.0, 0.0, true).response < free.response);
     }
 
     /// Bad windows, steps, penalties and inputs are errors.

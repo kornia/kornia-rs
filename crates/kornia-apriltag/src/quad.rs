@@ -1,4 +1,8 @@
-use crate::{segmentation::GradientInfo, utils::Pixel, DecodeTagsConfig};
+use crate::{
+    segmentation::{ClusterKey, ClusterStrip, GradientInfo},
+    utils::Pixel,
+    DecodeTagsConfig,
+};
 use kornia_3d::pose::homography_4pt2d;
 use kornia_algebra::{Mat3F32, Vec3F32};
 use kornia_image::Image;
@@ -175,11 +179,20 @@ impl Quad {
 ///
 /// # Returns
 ///
-/// A vector of detected `Quad` structures.
+/// A vector of detected `Quad` structures, ordered by the key of their cluster.
 // TODO: Support multiple tag families
 pub fn fit_quads(
     src: &Image<Pixel, 1>,
     strip_maps: &[FxHashMap<(usize, usize), Vec<GradientInfo>>],
+    config: &DecodeTagsConfig,
+) -> Vec<Quad> {
+    fit_strips(src, strip_maps, config)
+}
+
+/// Implements [`fit_quads`] for any storage of the per-strip clusters.
+pub(crate) fn fit_strips<S: ClusterStrip>(
+    src: &Image<Pixel, 1>,
+    strips: &[S],
     config: &DecodeTagsConfig,
 ) -> Vec<Quad> {
     let max_cluster_len = 4 * (src.width() + src.height());
@@ -189,32 +202,25 @@ pub fn fit_quads(
     let downscale_factor = config.downscale_factor;
     let fit_quad_config = config.fit_quad_config;
 
-    // Collect unique keys across all strip maps.
-    let mut seen: FxHashMap<(usize, usize), ()> = FxHashMap::default();
-    for map in strip_maps {
-        for k in map.keys() {
-            seen.entry(*k).or_insert(());
-        }
-    }
-    let keys: Vec<(usize, usize)> = seen.into_keys().collect();
+    // A cluster can span several strips. Sorting merges its keys, and it makes the order of the
+    // quads independent of the maps' iteration order, which reused maps carry over from
+    // earlier frames.
+    let mut keys: Vec<ClusterKey> = strips.iter().flat_map(ClusterStrip::keys).collect();
+    keys.sort_unstable();
+    keys.dedup();
 
     keys.into_par_iter()
         .filter_map(|key| {
-            let total_len: usize = strip_maps
-                .iter()
-                .filter_map(|m| m.get(&key))
-                .map(|v| v.len())
-                .sum();
+            let pieces = || strips.iter().flat_map(|strip| strip.pieces(&key));
+            let total_len: usize = pieces().map(<[_]>::len).sum();
             if total_len < fit_quad_config.min_cluster_pixels || total_len > max_cluster_len {
                 return None;
             }
             FIT_WS.with(|cell| {
                 let ws = &mut *cell.borrow_mut();
                 ws.cluster.clear();
-                for map in strip_maps {
-                    if let Some(entries) = map.get(&key) {
-                        ws.cluster.extend_from_slice(entries);
-                    }
+                for piece in pieces() {
+                    ws.cluster.extend_from_slice(piece);
                 }
                 let mut quad = fit_single_quad(
                     src,

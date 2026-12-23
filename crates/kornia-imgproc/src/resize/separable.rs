@@ -7,7 +7,7 @@
 
 use crate::parallel::prelude::*;
 
-use super::common::{build_xsrc_lut, pack_xw_i16, precompute_contribs, FilterKind};
+use super::common::{build_xsrc_lut, pack_xw_i16, precompute_contribs, FilterKind, XsrcLut};
 use super::kernels::{horizontal_row_rgb_u8, vertical_row};
 
 /// Run the horizontal pass over a contiguous run of source rows, writing
@@ -24,11 +24,20 @@ pub(super) fn horizontal_batch<const C: usize>(
     sy_start: usize,
     dst_w: usize,
     kx: usize,
-    xsrc: &[u16],
+    xsrc: &XsrcLut,
     xw: &[i16],
     last_sx_safe: usize,
     round1: i32,
 ) {
+    // Runs `$call` with `$t` bound to the column table of either type.
+    macro_rules! with_xsrc {
+        ($t:ident => $call:expr) => {
+            match xsrc {
+                XsrcLut::U16($t) => $call,
+                XsrcLut::U32($t) => $call,
+            }
+        };
+    }
     let n_rows = out.len() / hbuf_row_len;
     let mut i = 0usize;
     #[cfg(target_arch = "aarch64")]
@@ -44,17 +53,19 @@ pub(super) fn horizontal_batch<const C: usize>(
                 let (out_1, out_rest) = out_rest.split_at_mut(hbuf_row_len);
                 let (out_2, out_rest) = out_rest.split_at_mut(hbuf_row_len);
                 let (out_3, _) = out_rest.split_at_mut(hbuf_row_len);
+                // SAFETY: NEON is baseline on aarch64; the tables hold
+                // `dst_w * kx` taps with every column below `src_w`.
                 unsafe {
-                    super::kernels::horizontal_rows_rgb_u8_x4(
+                    with_xsrc!(t => super::kernels::horizontal_rows_rgb_u8_x4(
                         [s0, s1, s2, s3],
                         [out_head, out_1, out_2, out_3],
                         dst_w,
                         kx,
-                        xsrc,
+                        t,
                         xw,
                         last_sx_safe,
                         round1,
-                    );
+                    ));
                 }
                 i += 4;
             }
@@ -64,7 +75,9 @@ pub(super) fn horizontal_batch<const C: usize>(
         let sy = sy_start + i;
         let src_row = &src[sy * src_stride..(sy + 1) * src_stride];
         let out_row = &mut out[i * hbuf_row_len..(i + 1) * hbuf_row_len];
-        horizontal_row_rgb_u8::<C>(src_row, out_row, dst_w, kx, xsrc, xw, last_sx_safe, round1);
+        with_xsrc!(t => horizontal_row_rgb_u8::<C, _>(
+            src_row, out_row, dst_w, kx, t, xw, last_sx_safe, round1
+        ));
         i += 1;
     }
 }
@@ -77,7 +90,7 @@ fn resize_global_two_pass<const C: usize>(
     dst: &mut [u8],
     dst_w: usize,
     _dst_h: usize,
-    xsrc: &[u16],
+    xsrc: &XsrcLut,
     xw: &[i16],
     kx: usize,
     yofs: &[i32],
@@ -290,4 +303,62 @@ pub(super) fn resize_separable_u8<const C: usize>(
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::interpolation::InterpolationMode;
+    use crate::resize::fused::{resize_normalize_to_tensor_u8_to_f32_separable, NormalizeParams};
+    use crate::resize::resize_fast_u8_aa;
+    use kornia_image::{Image, ImageError};
+
+    /// Halving a wide image gives the same right end as halving a crop of its
+    /// last 1000 columns: the sampling phase is equal and the crop's left
+    /// border is far away.
+    fn check_wide<const C: usize>(sw: usize) -> Result<(), ImageError> {
+        let rows = 5; // one 4-row block plus a single row
+        let halve = |src: Vec<u8>, sw: usize, mode| -> Result<Vec<u8>, ImageError> {
+            let src = Image::<u8, C>::new([sw, rows].into(), src)?;
+            let mut dst = Image::<u8, C>::from_size_val([sw / 2, rows].into(), 0)?;
+            resize_fast_u8_aa(&src, &mut dst, mode, true)?;
+            Ok(dst.as_slice().to_vec())
+        };
+        let src: Vec<u8> = (0..(sw * rows * C) as u64)
+            .map(|i| (i.wrapping_mul(0x9E37_79B1) >> 11) as u8)
+            .collect();
+        let crop = |row: &[u8]| row[row.len() - 1000 * C..].to_vec();
+        let narrow: Vec<u8> = src.chunks(sw * C).flat_map(crop).collect();
+        for mode in [InterpolationMode::Bicubic, InterpolationMode::Lanczos] {
+            let got = halve(src.clone(), sw, mode)?;
+            let want = halve(narrow.clone(), 1000, mode)?;
+            for (got, want) in got.chunks(sw / 2 * C).zip(want.chunks(500 * C)) {
+                let tail = got.len() - 450 * C;
+                assert!(got[tail..] == want[50 * C..], "width {sw} C={C} {mode:?}");
+            }
+
+            if C == 3 {
+                let (scale, bias) = ([1.0; 3], [0.0; 3]);
+                let params = NormalizeParams { scale, bias };
+                let n = sw / 2 * rows;
+                let mut planes = vec![0f32; n * 3];
+                #[rustfmt::skip]
+                resize_normalize_to_tensor_u8_to_f32_separable(
+                    &src, sw, rows, &mut planes, sw / 2, rows, &params, mode, true,
+                )?;
+                let fused = (0..n * 3).map(|i| planes[i % 3 * n + i / 3].clamp(0.0, 255.0) as u8);
+                assert!(fused.eq(got), "fused, width {sw} {mode:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Source columns past 65,535 do not fit the `u16` table.
+    #[test]
+    fn sources_wider_than_u16_columns() -> Result<(), ImageError> {
+        for sw in [2000, 65_536, 65_538, 70_000] {
+            check_wide::<1>(sw)?;
+            check_wide::<3>(sw)?;
+        }
+        Ok(())
+    }
 }

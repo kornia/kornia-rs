@@ -1,0 +1,124 @@
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import kornia_rs as K
+import numpy as np
+import pytest
+from kornia_rs.image import Image
+
+pytestmark = [pytest.mark.parallel_threads(1), pytest.mark.iterations(1)]
+pytestmark += [pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX pipes and timers")]
+
+# One thread reads a pipe that another fills: a reader that keeps the GIL hangs the process.
+PIPE_SCRIPT = """
+import os, sys
+from concurrent.futures import ThreadPoolExecutor
+import kornia_rs as K
+payload, pipe, reader, *args = sys.argv[1:]
+os.mkfifo(pipe)
+with ThreadPoolExecutor(1) as pool:
+    result = pool.submit(getattr(K.io, reader), pipe, *args)
+    with open(payload, "rb") as src, open(pipe, "wb") as dst:
+        dst.write(src.read())
+    result.result()
+"""
+# `open` returns once `save` writes, and the pipe is too small for the file: `save` still runs.
+SAVE_SCRIPT = """
+import os, sys
+from concurrent.futures import ThreadPoolExecutor
+import numpy as np
+from kornia_rs.image import Image
+img, pipe = Image(np.ones((1000, 1000, 3), np.uint8)), sys.argv[1]
+os.mkfifo(pipe)
+with ThreadPoolExecutor(1) as pool:
+    result = pool.submit(img.save, pipe)
+    with open(pipe, "rb") as src:
+        assert memoryview(img).shape == (1000, 1000, 3)
+        assert len(src.read()) > 3_000_000
+    result.result()
+"""
+READERS = ["read_image png", "read_image tiff", "read_image jpeg", "read_image webp"]
+READERS += ["read_image_png_u8 png rgb", "read_image_tiff_u8 tiff rgb", "read_image_rvl rvl"]
+READERS += ["read_image_jpeg jpeg rgb", "read_image_jpegturbo jpeg"]
+
+
+@pytest.mark.parametrize("case", READERS)
+def test_file_read_releases_the_gil(tmp_path, case):
+    reader, ext, *args = case.split()
+    payload, pipe = str(tmp_path / f"payload.{ext}"), str(tmp_path / f"pipe.{ext}")
+    if ext == "rvl":
+        K.io.write_image_rvl(payload, np.ones((5, 7, 1), np.uint16))
+    else:
+        Image(np.zeros((5, 7, 3), np.uint8)).save(payload)
+    cmd = [sys.executable, "-c", PIPE_SCRIPT, payload, pipe, reader, *args]
+    subprocess.run(cmd, check=True, timeout=30)
+
+
+def test_memoryview_during_save(tmp_path):
+    cmd = [sys.executable, "-c", SAVE_SCRIPT, str(tmp_path / "pipe.tiff")]
+    subprocess.run(cmd, check=True, timeout=30)
+
+
+def _longest_pause(call):
+    """Largest share of `call` in which a sleeping thread never woke up."""
+    wakeups, stop = [], threading.Event()
+
+    def sleeper():
+        while not stop.wait(1e-4):
+            wakeups.append(time.perf_counter())
+
+    interval = sys.getswitchinterval()
+    thread = threading.Thread(target=sleeper)
+    thread.start()
+    try:
+        sys.setswitchinterval(60)  # the interpreter must not hand over the GIL by itself
+        start = time.perf_counter()
+        call()
+        end = time.perf_counter()
+    finally:
+        sys.setswitchinterval(interval)
+        stop.set()
+        thread.join()
+    marks = [start, *(t for t in wakeups if start < t < end), end]
+    return max(np.diff(marks)) / (end - start)
+
+
+def test_native_work_releases_the_gil(tmp_path):
+    rng = np.random.default_rng(0)
+    # The fast calls get the bigger image: a busy machine can pause any thread for 20 ms.
+    # No TIFF: it is a plain copy, and as long as the copy between Rust and Python after it.
+    large = rng.integers(0, 16, (3000, 4000, 3), np.uint8)
+    array = large[:1500, :2000].copy()
+    large_img, img = Image(large), Image(array)
+    jpeg, webp = bytes(large_img.encode("jpeg")), bytes(img.encode("webp"))
+    png = bytes(img.encode("png", compress_level=1))
+    depth = rng.integers(0, 65536, (3000, 4000, 1), np.uint16)
+    rvl = bytes(K.io.encode_image_rvl(depth))
+    pts = rng.random((10_000, 3))
+    criteria = K.k3d.ICPConvergenceCriteria(max_iterations=5, tolerance=0.0)
+    small, out = array[:500].copy(), str(tmp_path / "out")
+    calls = {
+        "decode jpeg": lambda: Image.decode(jpeg),
+        "decode png": lambda: Image.decode(png),
+        "decode webp": lambda: Image.decode(webp),
+        "decode_image_jpeg": lambda: K.io.decode_image_jpeg(jpeg),
+        "decode_image_rvl": lambda: K.io.decode_image_rvl(rvl),
+        "encode jpeg": lambda: large_img.encode("jpeg"),
+        "encode png": lambda: img.encode("png", compress_level=1),
+        "encode webp": lambda: img.encode("webp"),
+        "encode_image_jpeg": lambda: K.io.encode_image_jpeg(array, 90),
+        "encode_image_rvl": lambda: K.io.encode_image_rvl(depth),
+        "ImageEncoder": lambda: K.io.ImageEncoder().encode(large),
+        "write_image_jpeg": lambda: K.io.write_image_jpeg(f"{out}.jpeg", array, "rgb", 90),
+        "write_image_jpegturbo": lambda: K.io.write_image_jpegturbo(f"{out}.jpeg", large, 90),
+        "write_image_png_u8": lambda: K.io.write_image_png_u8(f"{out}.png", small, "rgb"),
+        "write_image_rvl": lambda: K.io.write_image_rvl(f"{out}.rvl", depth),
+        "normalize": lambda: large_img.normalize((0.5, 0.5, 0.5), (0.2, 0.2, 0.2)),
+        "icp": lambda: K.k3d.icp_vanilla(pts, pts + 0.01, np.eye(3), np.zeros(3), criteria),
+    }
+    # Up to 3 tries, because a busy machine can delay the sleeping thread.
+    held = [n for n, call in calls.items() if all(_longest_pause(call) >= 0.5 for _ in range(3))]
+    assert not held
