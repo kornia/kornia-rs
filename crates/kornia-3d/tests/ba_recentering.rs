@@ -6,7 +6,7 @@ use kornia_3d::ba_schur::{
 };
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Vec3F64, SO3F64};
+use kornia_algebra::{Mat3F64, Vec3F64, SO3F64};
 
 const CAMERA: PinholeCamera = PinholeCamera {
     fx: 600.0,
@@ -179,11 +179,7 @@ fn solve(solver: Solver, scale: f64, metres: f64, outlier: bool) -> BaResult {
     assert_eq!(result.poses.len(), poses.len());
     assert_eq!(result.points.len(), points.len());
     for (a, b) in result.poses[..2].iter().zip(&poses) {
-        assert_eq!(bits(a.translation), bits(b.translation));
-        assert_eq!(
-            a.rotation.to_cols_array().map(f64::to_bits),
-            b.rotation.to_cols_array().map(f64::to_bits)
-        );
+        assert_pose_bits(a, b);
     }
     if fixed {
         for (&a, &b) in result.points.iter().zip(&points) {
@@ -191,6 +187,14 @@ fn solve(solver: Solver, scale: f64, metres: f64, outlier: bool) -> BaResult {
         }
     }
     check_geometry(&case, solver, scale, shift, rounding, &truth, result)
+}
+
+fn assert_pose_bits(a: &Pose3d, b: &Pose3d) {
+    assert_eq!(bits(a.translation), bits(b.translation));
+    assert_eq!(
+        a.rotation.to_cols_array().map(f64::to_bits),
+        b.rotation.to_cols_array().map(f64::to_bits)
+    );
 }
 
 fn bits(v: Vec3F64) -> [u64; 3] {
@@ -322,4 +326,107 @@ fn distant_landmark_does_not_displace_the_scene() {
     for solver in [Solver::PoseOnly, Solver::Schur] {
         check_shifts(solver, 1., &[50000.], true);
     }
+}
+
+fn distant_landmarks() -> impl Iterator<Item = Vec3F64> {
+    (0..30).map(|k| {
+        let k = f64::from(k);
+        let z = 1000. + 300. * k;
+        Vec3F64::new(0.3 * k.sin(), 0.2 * k.cos(), 1.) * z
+    })
+}
+
+#[test]
+fn near_points_keep_their_precision_next_to_far_ones() {
+    let mut truth = landmarks(0.8, false);
+    truth.truncate(12);
+    let near = truth.len();
+    truth.extend(distant_landmarks());
+    for solver in [Solver::Joint, Solver::Schur] {
+        let mut obs = measurements(solver, &truth, 1., false);
+        // Refine the foreground against a fixed, distant map.
+        for o in &mut obs {
+            o.fixed_point = o.point_idx >= near;
+        }
+        let params = BaParams {
+            max_iterations: 50,
+            ..Default::default()
+        };
+        // In a partial calibration unregistered cameras can outnumber registered ones.
+        for (metres, placeholders) in [(0., 0), (50_000., 0), (50_000., 6)] {
+            let shift = Vec3F64::new(metres, -0.5 * metres, 0.25 * metres);
+            let mut poses: Vec<_> = (0..5).map(|i| pose_at(i, 1., shift, i >= 2)).collect();
+            poses.resize(5 + placeholders, Pose3d::IDENTITY);
+            let mut points: Vec<_> = truth.iter().map(|&p| p + shift).collect();
+            for p in &mut points[..near] {
+                *p += Vec3F64::new(0.02, -0.01, 0.03);
+            }
+            let mut result = match solver {
+                Solver::Joint => bundle_adjust(&poses, &points, &obs, &CAMERA, &params).unwrap(),
+                _ => bundle_adjust_schur(&poses, &points, &obs, &CAMERA, &params).unwrap(),
+            };
+            let case = format!("{solver:?} mixed at {metres} m with {placeholders} placeholders");
+            assert!(result.converged, "{case}: cost {}", result.final_cost);
+            assert_eq!(result.poses.len(), poses.len());
+            assert_eq!(result.points.len(), truth.len());
+            for pose in result.poses.drain(5..) {
+                assert_pose_bits(&pose, &Pose3d::IDENTITY);
+            }
+            check_geometry(&case, solver, 1., shift, 0., &truth, result);
+        }
+    }
+}
+
+#[test]
+fn motion_prior_recovers_short_baseline_next_to_far_points() {
+    let at = |z: f64| Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0., 0., -z));
+    let poses = [at(0.), at(0.06), at(0.274)];
+    let mut points = vec![Vec3F64::new(0., 0., 2.), Vec3F64::new(0.5, -0.3, 3.)];
+    points.extend(distant_landmarks());
+    // The middle camera sees only one near point, on its optical axis. At
+    // kilometre depths a subpixel bias favours the starting longitudinal position.
+    let mut obs = Vec::new();
+    for (i, pose) in poses.iter().enumerate() {
+        for (j, p) in points.iter().enumerate() {
+            if i == 1 && j == 1 {
+                continue;
+            }
+            let pixel = CAMERA
+                .project_to_pixel(&pose.transform_point(p), 0.)
+                .unwrap();
+            obs.push(BaObservation {
+                pose_idx: i,
+                point_idx: j,
+                pixel: [pixel.x as f32, pixel.y as f32],
+                fixed_pose: i != 1,
+                fixed_point: true,
+                ..Default::default()
+            });
+        }
+    }
+    let motion = [BaMotionPrior {
+        i0: 0,
+        i1: 1,
+        i2: 2,
+        alpha: 0.5,
+        position_sigma: 0.002,
+        orientation_sigma: 0.002,
+    }];
+    let error = |prior: Option<&[BaMotionPrior]>| {
+        let result = bundle_adjust_schur_with_all_priors(
+            &poses,
+            &points,
+            &obs,
+            &CAMERA,
+            &BaParams::default(),
+            None,
+            prior,
+        )
+        .unwrap();
+        (result.poses[1].camera_centre() - at(0.137).camera_centre()).length()
+    };
+    let control = error(None);
+    let recovered = error(Some(&motion));
+    assert!(control > 0.05, "without motion prior: {control} m");
+    assert!(recovered < 2e-5, "centre error {recovered} m");
 }

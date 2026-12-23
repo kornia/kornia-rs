@@ -5046,18 +5046,10 @@ mod tests {
         );
     }
 
-    /// The motion-prior FD Jacobian must stay usable on a map far from the origin.
-    ///
-    /// Its translation columns are differenced over camera centres — an f32 `-Rᵀt` — so a fixed
-    /// ABSOLUTE step loses relative precision as coordinates grow: at magnitude `m` the perturbed
-    /// centre keeps only `~7 - log10(m)` significant digits of the step.
-    ///
-    /// The offset here is deliberately extreme, and the honest reason is that anything realistic
-    /// does not discriminate. Measured on this test with the absolute step restored: 500 m passes,
-    /// 5 km passes, and only at 50 km does the ratio fall to 0.3864 and the recovery fail. So this
-    /// is a guard against a class of error, not a reproduction of one that was hurting a real map
-    /// — the relative step is simply free, and unlike the absolute one it has no horizon past
-    /// which it quietly stops working.
+    /// End-to-end motion-prior recovery on a map 50 km from the world origin.
+    /// Schur BA recentres this compact map near zero, so the test does not exercise
+    /// large camera centres in the working frame. The relative finite-difference
+    /// step still protects wide-span maps where centres can remain large.
     #[test]
     fn motion_prior_survives_a_map_far_from_the_origin() {
         const OFFSET: f64 = 50_000.0;
@@ -5530,11 +5522,9 @@ mod tests {
     /// one's order, so the steps differ at roundoff and the difference compounds over LM
     /// iterations. What must not differ is where the two land.
     ///
-    /// Runs 60 iterations, not 25, so both paths have actually landed before the ground-truth
-    /// check: at 25 neither has converged on any target, and the snapshot depends on the
-    /// arithmetic. With glam ≥ 0.33.8 using FMA on aarch64 (NEON), the 25-iteration snapshot
-    /// sits at 2.78× improvement against 3.87× on x86_64 (SSE2, no FMA). At 60 iterations both
-    /// sit at the f32 noise floor (cost ~1e-8) with 3.96× and 4.29×.
+    /// Allow both paths to settle before comparing them. With the frame set by the
+    /// nearest observed landmarks, this scale-free sequence is still improving at
+    /// 60 iterations even though its cost is already below the threshold.
     #[test]
     fn sparse_reduced_system_matches_dense_on_a_sequential_capture() {
         let cam = test_camera();
@@ -5547,7 +5537,7 @@ mod tests {
                 &obs,
                 &cam,
                 &BaParams {
-                    max_iterations: 60,
+                    max_iterations: 200,
                     sparse_reduced_system: sparse,
                     ..BaParams::default()
                 },
