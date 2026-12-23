@@ -32,7 +32,7 @@ pub(crate) fn is_packed<const C: usize>(
 /// `v - t as f32` is the exact fractional part of `v`; above that `v` is an
 /// integer and the difference is 0 (or `t` saturates and the clamp decides).
 /// Branch-free, so the per-pixel loops keep a select instead of a jump.
-/// `len` must be nonzero.
+/// `len` must be nonzero. `cuda::warp_u8_nearest` has the device twin.
 #[inline(always)]
 pub(crate) fn round_to_index(v: f32, len: usize) -> usize {
     // Saturating cast: negative and NaN give 0, +inf gives usize::MAX, which

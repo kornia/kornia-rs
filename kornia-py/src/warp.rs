@@ -76,11 +76,11 @@ fn unsupported_channels(c: usize) -> PyErr {
 
 /// Warp an image with a 2×3 affine transform.
 ///
-/// Residency-dispatched: a device `Image` (f32, 3-channel) runs the CUDA
-/// kernels, bit-identical to the CPU f32 path (`out=` is not supported on the
-/// device path); a host `Image` or numpy u8 array runs the CPU fast path,
-/// which samples with `"nearest"` or `"bilinear"` and raises `ValueError` for
-/// other modes.
+/// Residency-dispatched: a device `Image` (f32 3-channel, or u8 1/3/4-channel)
+/// runs the CUDA kernels, bit-identical to the matching CPU path (`out=` must
+/// then be a device `Image`); a host `Image` or numpy u8 array runs the CPU
+/// fast path. u8 input samples with `"nearest"` or `"bilinear"` and raises
+/// `ValueError` for other modes, on both.
 #[pyfunction]
 #[pyo3(signature = (image, m, new_size, interpolation, out=None))]
 pub fn warp_affine(

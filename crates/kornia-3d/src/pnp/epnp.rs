@@ -15,10 +15,6 @@
 //! the null-space vectors with the wrong betas (kornia-rs#1181), now fixed; the
 //! `epnp_long_range_scene_is_exact` test pins that scene.
 //!
-//! Exactly planar points are a second weak case: on noise-free planar scenes plain
-//! EPnP missed the pose by 1 px or more in nearly every trial; prefer AP3P there, or
-//! [`sqpnp`](crate::pnp::sqpnp) when the target is small in the image or noisy.
-//!
 //! This is the degeneracy the EPnP paper itself documents (Lepetit, Moreno-Noguer & Fua, IJCV
 //! 2009, Sect. 3.3 and Fig. 3). For a purely perspective camera the null space of `MᵀM` has
 //! dimension one, from the scale ambiguity; for an AFFINE camera it has dimension four, from the
@@ -29,12 +25,8 @@
 //! Reading a small object at long range as the same regime is an inference, not the paper's
 //! framing — it argues from focal length and the affine approximation, not from angular extent.
 //!
-//! Two things this module does NOT diverge from the references on. The control-point spread is
-//! `sqrt(λ_scatter / n)`, algebraically the same as OpenCV's `epnp.cpp` (`k = sqrt(dc[i-1] /
-//! number_of_correspondences)`) — an earlier version of this comment claimed OpenCV used a
-//! different σ multiplier, which is false. And the paper's planar special case (Sect. 3.4, three
-//! control points when the reference points' moment matrix has one very small eigenvalue) is
-//! absent here, but it is equally absent from OpenCV and COLMAP.
+//! The control points lie at `sqrt(λ_scatter / n)` from the centroid, one standard deviation along
+//! each principal axis.
 //!
 //! OpenCV and COLMAP run EPnP entirely in `f64`. Here the design coefficients
 //! and pose fit use `f32`, but accumulation and eigendecomposition of `MᵀM`
@@ -47,9 +39,22 @@
 //! polishes any pose to sub-pixel given enough iterations; (2) prefer
 //! P3P-RANSAC when N ≥ 4 — its minimal solver doesn't rely on
 //! control-point conditioning.
+//!
+//! # Flat targets
+//!
+//! On a plane the fourth control point falls on the centroid and no match constrains it, so the
+//! null space no longer gives the pose. [`solve_epnp`] therefore returns the pose of
+//! [`solve_sqpnp`] when the standard deviation across the best plane is at most 0.3 % of the
+//! largest one. The paper instead drops the fourth control point (Sect. 3.4). SQPnP also compares
+//! the two tilts that fit a flat target. Unlike EPnP it allocates, and it takes two to four times
+//! as long.
+//!
+//! Points near a line but thicker than that, like a rod 50 times as long as it is wide, stay with
+//! EPnP and are often solved wrongly. Call [`solve_sqpnp`] for them.
 
-use super::ops::{compute_centroid, intrinsics_as_vectors};
+use super::ops::{centroid_and_covariance, compute_centroid, intrinsics_as_vectors};
 use super::refine::{refine_pose_lm, LMRefineParams};
+use super::sqpnp::solve_sqpnp;
 use super::{NumericTol, PnPError, PnPResult, PnPSolver};
 use kornia_algebra::linalg::rigid::umeyama;
 use kornia_algebra::linalg::svd::svd3_f32;
@@ -59,6 +64,12 @@ use kornia_imgproc::calibration::{
     CameraIntrinsic,
 };
 use nalgebra::{linalg::SVD, SMatrix, SVector, Vector4};
+
+/// Points are flat when their standard deviation across the best plane is at most this fraction of
+/// the largest one. EPnP's error stops falling with the thickness at about 6e-4 on a square target
+/// and 3e-3 on a 10:1 one. Rounded to `f32` 1 km from the origin, flat targets 2 m long measure up
+/// to 2e-4, and 99 % of those 10 cm long up to 1.3e-3.
+const EPNP_MIN_THICKNESS: f64 = 3e-3;
 
 /// Marker type representing the Efficient PnP algorithm.
 pub struct EPnP;
@@ -87,7 +98,7 @@ pub struct EPnPParams {
     pub refine_lm: Option<LMRefineParams>,
 }
 
-/// Solve Perspective-n-Point (EPnP).
+/// Solve Perspective-n-Point (EPnP), or SQPnP when the points are [flat](self#flat-targets).
 ///
 /// # Arguments
 /// * `points_world` – 3-D coordinates in the world frame, shape *(N,3)* with `N≥4`.
@@ -99,6 +110,13 @@ pub struct EPnPParams {
 /// - `R`: 3×3 rotation, mapping from world → camera
 /// - `t`: 3-vector translation
 /// - `rvec`: Rodrigues axis-angle representation of `R`
+///
+/// # Errors
+/// * [`PnPError::MismatchedArrayLengths`] - The slices differ in length.
+/// * [`PnPError::InsufficientCorrespondences`] - There are fewer than four matches.
+/// * [`PnPError::InvalidInput`] - A value is not finite or too large for `f32`.
+/// * [`PnPError::SvdFailed`] - The control points cannot be aligned.
+/// * For flat points, which include points on a line, also the errors of [`solve_sqpnp`].
 pub fn solve_epnp(
     points_world: &[Vec3AF32],
     points_image: &[Vec2F32],
@@ -122,23 +140,56 @@ pub fn solve_epnp(
         });
     }
 
-    let cw = select_control_points(points_world);
+    let pose = if is_flat(points_world) {
+        solve_sqpnp(points_world, points_image, k, distortion)?
+    } else {
+        solve_spatial(points_world, points_image, k, distortion, &params.tol)?
+    };
+    match &params.refine_lm {
+        Some(lm_params) => refine_pose_lm(
+            points_world,
+            points_image,
+            k,
+            &pose.rotation,
+            &pose.translation,
+            distortion,
+            lm_params,
+        ),
+        None => Ok(pose),
+    }
+}
 
-    let weights = barycentric_weights(&cw, params.tol.eps);
+/// EPnP without refinement for at least four points that are not flat.
+pub(super) fn solve_spatial(
+    points_world: &[Vec3AF32],
+    points_image: &[Vec2F32],
+    k: &Mat3AF32,
+    distortion: Option<&PolynomialDistortion>,
+    tol: &NumericTol,
+) -> Result<PnPResult, PnPError> {
+    let overflow =
+        || PnPError::InvalidInput("EPnP: a value is not finite or too large for f32".to_string());
+    // The solve reads only four entries of `k`.
+    if !k.is_finite() {
+        return Err(overflow());
+    }
+    let cw = &select_control_points(points_world);
+    let weights = barycentric_weights(cw, tol.eps);
     let alpha0 = weights(points_world[0]);
     let null4 = <&[_; 4]>::try_from(points_world)
         .ok()
         .zip(<&[_; 4]>::try_from(points_image).ok())
         .and_then(|(world, image)| four_point_basis(world, image, k, &weights))
-        .unwrap_or_else(|| {
+        .or_else(|| {
             let alphas =
                 core::iter::once(alpha0).chain(points_world[1..].iter().copied().map(weights));
             eigenbasis(alphas.zip(points_image.iter().copied()), k)
-        });
+        })
+        .ok_or_else(overflow)?;
     let pair_diffs = control_pair_diffs(&null4);
     let l = build_l6x10(&pair_diffs);
-    let rho = SVector::from(rho_ctrlpts(&cw));
-    let tol = params.tol.svd;
+    let rho = SVector::from(rho_ctrlpts(cw));
+    let tol = tol.svd;
     // A least-squares solve does not need the singular values sorted.
     let guesses = [
         betas_from_solution(
@@ -158,7 +209,7 @@ pub fn solve_epnp(
 
     for guess in guesses.into_iter().flatten() {
         let bet = gauss_newton(guess, &null4, &pair_diffs, &rho);
-        let (r_c, t_c) = pose_from_betas(&bet, &null4, &cw, alpha0)?;
+        let (r_c, t_c) = pose_from_betas(&bet, &null4, cw, alpha0)?;
         let err = rmse_px(points_world, points_image, &r_c, &t_c, k, distortion)?;
         if err < best_err {
             best_err = err;
@@ -166,18 +217,8 @@ pub fn solve_epnp(
             best_t = t_c;
         }
     }
-
-    // Optionally refine pose using LM optimization
-    if let Some(ref lm_params) = params.refine_lm {
-        return refine_pose_lm(
-            points_world,
-            points_image,
-            k,
-            &best_r,
-            &best_t,
-            distortion,
-            lm_params,
-        );
+    if !best_err.is_finite() {
+        return Err(overflow());
     }
 
     Ok(PnPResult {
@@ -266,12 +307,18 @@ fn four_point_basis(
     })
 }
 
-/// Recover the four eigenvectors with the smallest absolute eigenvalues.
+/// Recover the four eigenvectors with the smallest absolute eigenvalues, or `None` when a value
+/// is not finite.
 fn eigenbasis(
     correspondences: impl Iterator<Item = ([f32; 4], Vec2F32)>,
     k: &Mat3AF32,
-) -> SMatrix<f32, 12, 4> {
-    let eig = normal_matrix(correspondences, k).symmetric_eigen();
+) -> Option<SMatrix<f32, 12, 4>> {
+    let mtm = normal_matrix(correspondences, k);
+    // The eigenvalue solver does not return on NaN.
+    if !mtm.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let eig = mtm.symmetric_eigen();
     let mut order: [usize; 12] = core::array::from_fn(|i| i);
     // Keep the original index order when absolute eigenvalues compare equal.
     order.sort_unstable_by(|&a, &b| {
@@ -280,7 +327,9 @@ fn eigenbasis(
             .total_cmp(&eig.eigenvalues[b].abs())
             .then(a.cmp(&b))
     });
-    SMatrix::from_fn(|r, c| eig.eigenvectors[(r, order[c])] as f32)
+    Some(SMatrix::from_fn(|r, c| {
+        eig.eigenvectors[(r, order[c])] as f32
+    }))
 }
 
 /// Reconstruct the four camera-frame control points from the null-space basis.
@@ -370,6 +419,7 @@ fn rmse_px(
     Ok((sum_sq / n).sqrt())
 }
 
+/// The centroid and one point per principal axis at its standard deviation, largest first.
 fn select_control_points(points_world: &[Vec3AF32]) -> [Vec3AF32; 4] {
     let n = points_world.len();
     let c = compute_centroid(points_world);
@@ -412,6 +462,19 @@ fn select_control_points(points_world: &[Vec3AF32]) -> [Vec3AF32; 4] {
     }
 
     cw
+}
+
+/// Whether the points are flat (see [`EPNP_MIN_THICKNESS`]). False when a point is not finite.
+pub(super) fn is_flat(points_world: &[Vec3AF32]) -> bool {
+    let (_, covariance) = centroid_and_covariance(points_world);
+    let limit = EPNP_MIN_THICKNESS.powi(2);
+    // With eigenvalues a >= b >= c, c / a = det / a²b >= 27/4 det / (a + b + c)³. That settles
+    // most thick points without the eigenvalues.
+    let may_be_flat = 6.75 * covariance.determinant() <= limit * covariance.trace().powi(3);
+    may_be_flat && {
+        let eigenvalues = covariance.symmetric_eigenvalues();
+        eigenvalues.min() <= limit * eigenvalues.max()
+    }
 }
 
 /// Prepare the mapping from world points to barycentric weights.

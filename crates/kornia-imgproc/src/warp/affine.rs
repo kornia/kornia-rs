@@ -358,7 +358,7 @@ pub fn warp_affine<const C: usize>(
 /// `d * x + s0` lies in `[0, len)`. An axis whose per-column step `d` is below
 /// 1e-6 is judged on the row constant `s0` instead (see the degenerate-axis
 /// note in [`warp_affine`]). Shared by the f32 warp and the nearest arm of
-/// [`warp_affine_u8`] so both apply one rule.
+/// [`warp_affine_u8`] so both apply one rule; `cuda::warp_u8_nearest` repeats it.
 #[inline(always)]
 fn axis_in_bounds(d: f32, s0: f32, x: usize, len: f32) -> bool {
     let s = if d.abs() < 1e-6 {
@@ -377,8 +377,7 @@ fn axis_in_bounds(d: f32, s0: f32, x: usize, len: f32) -> bool {
 /// `[0, src_w) x [0, src_h)` is set to 0.
 ///
 /// * [`InterpolationMode::Bilinear`] blends the four neighbours with Q10
-///   fixed-point weights. Device images run the CUDA kernel, which gives the
-///   same bytes as the CPU.
+///   fixed-point weights.
 /// * [`InterpolationMode::Nearest`] takes the source pixel at the rounded
 ///   coordinate (half away from zero, clamped to the image), evaluated like
 ///   [`warp_affine`] does. An axis whose per-column step is below 1e-6 (e.g. a
@@ -386,16 +385,18 @@ fn axis_in_bounds(d: f32, s0: f32, x: usize, len: f32) -> bool {
 ///   off an edge column. No value is blended, so label maps and masks keep
 ///   only values that occur in `src`.
 ///
+/// Device images run the CUDA kernel of the same mode, which gives the same
+/// bytes as the CPU.
+///
 /// `m` is the forward 2x3 transform; this function inverts it.
 ///
 /// # Errors
 ///
 /// * [`ImageError::UnsupportedInterpolation`] for
 ///   [`InterpolationMode::Bicubic`] and [`InterpolationMode::Lanczos`].
-/// * With the `cuda` feature of this crate: [`ImageError::UnsupportedDevice`]
-///   for nearest sampling when either image is in device or unified memory,
-///   and [`ImageError::MixedResidency`] for bilinear sampling of a host/device
-///   pair.
+/// * With the `cuda` feature of this crate: [`ImageError::MixedResidency`] for
+///   a host/device pair, and [`ImageError::Cuda`] if a device image has a zero
+///   dimension or the kernel launch fails.
 ///
 /// # Example
 ///
@@ -441,7 +442,9 @@ fn warp_affine_u8_bilinear<const C: usize>(
     if let crate::cuda::dispatch::Residency::Device(exec) =
         crate::cuda::dispatch::pair_residency(src, dst)?
     {
-        return exec.run(|stream| super::cuda::warp_affine_u8_cuda(src, dst, m, stream));
+        return exec.run(|stream| {
+            super::cuda::warp_affine_u8_cuda(src, dst, m, InterpolationMode::Bilinear, stream)
+        });
     }
 
     let m_inv = invert_affine_transform(m);
@@ -508,15 +511,20 @@ fn warp_affine_u8_bilinear<const C: usize>(
     Ok(())
 }
 
-/// Nearest arm of [`warp_affine_u8`].
+/// Nearest arm of [`warp_affine_u8`]. `cuda::warp_u8_nearest` repeats this rule on
+/// the device: change both together.
 fn warp_affine_u8_nearest<const C: usize>(
     src: &Image<u8, C>,
     dst: &mut Image<u8, C>,
     m: &[f32; 6],
 ) -> Result<(), ImageError> {
     #[cfg(feature = "cuda")]
-    if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
-        return Err(ImageError::UnsupportedDevice);
+    if let crate::cuda::dispatch::Residency::Device(exec) =
+        crate::cuda::dispatch::pair_residency(src, dst)?
+    {
+        return exec.run(|stream| {
+            super::cuda::warp_affine_u8_cuda(src, dst, m, InterpolationMode::Nearest, stream)
+        });
     }
 
     let m_inv = invert_affine_transform(m);

@@ -129,7 +129,7 @@ written as `f32`, colors as `u8`.
 *   **`pointcloud`**: Point cloud data structures and operations.
 *   **`pnp`**: Perspective-n-Point solvers.
 *   **`pose`**: Pose estimation algorithms.
-*   **`registration`**: Point cloud alignment (ICP).
+*   **`registration`**: Point cloud alignment (ICP), and 2D scan matching on a likelihood grid: `correlative_match` searches its cells, `correlative_refine` refines the pose below a cell and returns its information.
 *   **`transforms`**: Geometric transformations for 3D points.
 *   **`tsdf`**: TSDF volumes and multi-agent submaps (CPU and CUDA), multi-camera depth integration, raycasting and marching cubes.
 
