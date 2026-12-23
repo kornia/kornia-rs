@@ -39,13 +39,7 @@ The authoritative guide is `crates/kornia-imgproc/SIMD.md`; read it first.
   `cargo bench` (best-of-N rounds). Report the numbers in the PR.
   iai-callgrind runner version must exactly match the `iai-callgrind`
   dev-dependency version.
-- Avoid allocations in hot paths; mind rayon row chunking. rayon's `skip`
-  spawns a heap job on every call (rayon 1.12.0 `src/iter/skip.rs:80-86`):
-  slice the rows first, then `par_chunks_mut`. kornia-imgproc's
-  `tests/zero_alloc.rs` catches it.
-- `f32::round_ties_even` is a `rintf` call on baseline x86-64 (`roundss` needs
-  SSE4.1); a bounded hot loop can round in two additions, as
-  `hough::round_small` does.
+- Avoid allocations in hot paths; mind rayon row chunking.
 - Lane types in kornia-algebra (`F32x8`) pick their backend by
   `cfg(target_feature)` at compile time, so a default build never compiles the
   AVX2 one; `pixi run rust-test-algebra-avx2` (a CI job) does.
