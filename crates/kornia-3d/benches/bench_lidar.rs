@@ -89,9 +89,14 @@ fn bench_lidar(c: &mut Criterion) {
 /// Beam endpoints of a 181-beam, 180° scan from `(x, y, yaw)` in a box room
 /// `[-4, 6] x [-3, 5]` with a pillar, in the sensor frame.
 fn scan2d(x: f64, y: f64, yaw: f64) -> Vec<[f64; 2]> {
-    (0..181)
+    beams2d(x, y, yaw, 181, std::f64::consts::PI / 180.0)
+}
+
+/// [`scan2d`] with `n` beams, `step` radians apart.
+fn beams2d(x: f64, y: f64, yaw: f64, n: usize, step: f64) -> Vec<[f64; 2]> {
+    (0..n)
         .map(|i| {
-            let a = yaw - std::f64::consts::FRAC_PI_2 + i as f64 * std::f64::consts::PI / 180.0;
+            let a = yaw - std::f64::consts::FRAC_PI_2 + i as f64 * step;
             let (dx, dy) = (a.cos(), a.sin());
             let mut t = f64::INFINITY;
             for (lo, hi, d, o) in [(-4.0, 6.0, dx, x), (-3.0, 5.0, dy, y)] {
@@ -153,5 +158,62 @@ fn bench_lidar2d(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_lidar, bench_lidar2d);
+/// The same room seen by full turns of 500 beams with 1 cm of range noise: the
+/// grids of a small spinning lidar, and a search over 1 m and 45 degrees on a
+/// five times coarser grid.
+fn bench_spinning_lidar2d(c: &mut Criterion) {
+    let mut group = c.benchmark_group("Lidar2d");
+    group.sample_size(20);
+    let mut noise = 0x9e37_79b9_7f4a_7c15u64;
+    let mut noisy = |x: f64, y: f64, yaw: f64| -> Vec<[f64; 2]> {
+        let mut scan = beams2d(x, y, yaw, 500, std::f64::consts::TAU / 500.0);
+        for p in &mut scan {
+            noise ^= noise << 13;
+            noise ^= noise >> 7;
+            noise ^= noise << 17;
+            let shift = 0.02 * ((noise >> 11) as f64 / (1u64 << 53) as f64 - 0.5);
+            let range = p[0].hypot(p[1]);
+            *p = p.map(|v| v * (1.0 + shift / range));
+        }
+        scan
+    };
+    let mut map = Vec::new();
+    for k in 0..70 {
+        let (x, y, yaw) = (-2.0 + k as f64 * 0.05, 0.3, k as f64 * 0.09);
+        let (s, c) = yaw.sin_cos();
+        map.extend(
+            noisy(x, y, yaw)
+                .into_iter()
+                .map(|p| [c * p[0] - s * p[1] + x, s * p[0] + c * p[1] + y]),
+        );
+    }
+    let scan = noisy(1.5, 0.3, 0.5);
+    let guess = SE3F64::new(
+        SO3F64::exp(Vec3F64::new(0.0, 0.0, 0.45)),
+        Vec3F64::new(1.45, 0.33, 0.0),
+    );
+    let anchor = [guess.t.x, guess.t.y];
+    let near = CorrelativeParams::default();
+    let wide = CorrelativeParams {
+        linear_window: 1.0,
+        angular_window: 45f64.to_radians(),
+        ..near
+    };
+    for (name, cell, smear, params) in [
+        ("spinning", 0.01, 0.03, near),
+        ("spinning_wide", 0.05, 0.1, wide),
+    ] {
+        let mut grid = LikelihoodGrid2d::new(&map, cell, smear, anchor).unwrap();
+        group.bench_function(format!("{name}_grid_rebuild"), |b| {
+            b.iter(|| grid.rebuild(black_box(&map), anchor).unwrap())
+        });
+        group.bench_function(format!("{name}_match"), |b| {
+            let (scan, guess) = (black_box(&scan), black_box(&guess));
+            b.iter(|| correlative_match(&grid, scan, guess, &params).unwrap())
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_lidar, bench_lidar2d, bench_spinning_lidar2d);
 criterion_main!(benches);

@@ -851,6 +851,43 @@ mod tests {
         }
     }
 
+    /// The grid as it is defined: every point stamps its whole kernel.
+    fn stamped(points: &[[f64; 2]], sigma: f64, grid: &LikelihoodGrid2d) -> Vec<u8> {
+        let (k, r) = (grid.k as i64, grid.resolution);
+        let mut cells = vec![0u8; grid.width * grid.height];
+        for p in points {
+            let cx = ((p[0] - grid.origin[0]) / r).floor() as i64;
+            let cy = ((p[1] - grid.origin[1]) / r).floor() as i64;
+            for dy in -k..=k {
+                for dx in -k..=k {
+                    let d2 = (dx * dx + dy * dy) as f64 * r * r;
+                    let v = (-d2 / (2.0 * sigma * sigma)).exp() * OCCUPIED as f64;
+                    let at = (cy + dy) as usize * grid.width + (cx + dx) as usize;
+                    cells[at] = cells[at].max(v.round() as u8);
+                }
+            }
+        }
+        cells
+    }
+
+    #[test]
+    fn rebuild_stamps_every_point() {
+        let mut rnd = rng(11);
+        let noisy: Vec<[f64; 2]> = room()
+            .iter()
+            .map(|p| p.map(|v| v + 0.03 * (rnd() - 0.5)))
+            .collect();
+        // Kernels of 1, 3, 5, 13, 17 and 41 cells.
+        for sigma in [0.002, 0.004, 0.01, 0.03, 0.04, 0.1] {
+            let mut grid = LikelihoodGrid2d::new(&noisy, 0.01, sigma, [0.3, -0.2]).unwrap();
+            for points in [&noisy[..], &noisy[..1], &[], &noisy[..90]] {
+                grid.rebuild(points, [0.017, 0.4]).unwrap();
+                assert_eq!(grid.cells.len(), grid.width * grid.height);
+                assert!(grid.cells == stamped(points, sigma, &grid), "{sigma}");
+            }
+        }
+    }
+
     fn rng(seed: u64) -> impl FnMut() -> f64 {
         let mut s = seed;
         move || {
@@ -1207,6 +1244,35 @@ mod tests {
             LikelihoodGrid2d::new(&pts[..1], 0.01, 1e3, [0.0, 0.0]),
             Err(CorrelativeError::GridTooLarge(_))
         ));
+    }
+
+    /// The penalty never falls below its floors: floors of 1 leave no penalty,
+    /// however narrow the variances.
+    #[test]
+    fn penalty_stops_at_its_floors() {
+        let map = room();
+        let truth = se2(0.5, -0.38, 0.35);
+        let guess = se2(0.4, -0.3, 0.2);
+        let grid = LikelihoodGrid2d::new(&map, 0.01, 0.03, [0.4, -0.3]).unwrap();
+        let scan = local(&map, &truth);
+        let run = |min_distance_penalty, min_angle_penalty, penalize| {
+            let params = CorrelativeParams {
+                penalize,
+                distance_variance: 1e-4,
+                angle_variance: 1e-4,
+                min_distance_penalty,
+                min_angle_penalty,
+                ..Default::default()
+            };
+            correlative_match(&grid, &scan, &guess, &params).unwrap()
+        };
+        let (free, floored) = (run(0.0, 0.0, false), run(1.0, 1.0, true));
+        assert_eq!(floored.pose.t.to_array(), free.pose.t.to_array());
+        assert_eq!(yaw(&floored.pose).to_bits(), yaw(&free.pose).to_bits());
+        assert_eq!(floored.response.to_bits(), free.response.to_bits());
+        // One floor at a time: the other term still holds the pose back.
+        assert!(run(0.0, 1.0, true).response < free.response);
+        assert!(run(1.0, 0.0, true).response < free.response);
     }
 
     /// Bad windows, steps, penalties and inputs are errors.
