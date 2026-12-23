@@ -1944,6 +1944,25 @@ impl PyImageApi {
         ))
     }
 
+    /// Run a same-size `C`-channel u8 filter over self into a new owned image,
+    /// preserving mode + color_space. Errors if self does not have `C` channels.
+    ///
+    /// Call `ensure_host` and `require_u8` first: a device backing panics here,
+    /// and another dtype would be read as raw bytes.
+    fn filter_into_owned_u8<const C: usize, F>(&self, py: Python<'_>, filter: F) -> PyResult<Self>
+    where
+        F: FnOnce(&Image<u8, C>, &mut Image<u8, C>) -> Result<(), ImageError> + Send,
+    {
+        // SAFETY: the backing holds H*W*channels elements of at least one byte
+        // each, and `borrow_self` rejects a channel count other than `C` (and
+        // panics on a device backing), so the H*W*C bytes read are in bounds.
+        // `u8` needs no alignment. `src` is dropped before this function
+        // returns, and `&self` keeps the buffer alive until then. Nothing writes
+        // to the buffer during the call, by the invariant of `backing::Backing`.
+        let src = unsafe { self.borrow_self::<u8, C>().map_err(to_pyerr)? };
+        self.run_into_owned_u8::<C, _>(py, src.size(), |dst| filter(&src, dst))
+    }
+
     /// f32 sibling of [`Self::run_into_owned_u8`].
     fn run_into_owned_f32<const CO: usize, F>(
         &self,
@@ -3326,62 +3345,71 @@ impl PyImageApi {
         self.crop_xywh(py, cx, cy, cw, ch)
     }
 
-    /// Apply Gaussian blur. Supports 1-, 3-, or 4-channel 8-bit images.
+    /// Apply Gaussian blur to a uint8 image with 1, 3, or 4 channels.
+    ///
+    /// Every channel is blurred, including alpha.
+    ///
+    /// Args:
+    ///     kernel_size: width and height of the kernel in pixels. Must be odd,
+    ///         or 0 to derive it from ``sigma``.
+    ///     sigma: standard deviation in pixels, used for both axes. If it is 0
+    ///         or negative, it is derived from ``kernel_size``.
+    ///
+    /// Returns:
+    ///     A new image with the same shape, mode and color space.
+    ///
+    /// Raises:
+    ///     ValueError: if the image does not have 1, 3, or 4 channels, or is on
+    ///         a CUDA device.
+    ///     NotImplementedError: if the image is not uint8.
+    ///     Exception: if ``kernel_size`` is even and not 0, or if it is 0 and
+    ///         ``sigma`` is not positive.
     #[pyo3(signature = (kernel_size=3, sigma=1.0))]
     fn gaussian_blur(&self, py: Python<'_>, kernel_size: usize, sigma: f32) -> PyResult<Self> {
+        use kornia_imgproc::filter::gaussian_blur_u8;
+
         self.backing.ensure_host()?;
         self.require_u8("gaussian_blur")?;
-        fn run<const C: usize>(
-            img: &PyImageApi,
-            py: Python<'_>,
-            kernel_size: usize,
-            sigma: f32,
-        ) -> PyResult<PyImageApi> {
-            // SAFETY: caller verified host residency, u8 dtype, and C channels;
-            // `img` outlives `src` for the duration of this call.
-            let src = unsafe { img.borrow_self::<u8, C>().map_err(to_pyerr)? };
-            img.run_into_owned_u8::<C, _>(py, src.size(), |dst| {
-                kornia_imgproc::filter::gaussian_blur_u8(
-                    &src,
-                    dst,
-                    (kernel_size, kernel_size),
-                    (sigma, sigma),
-                )
-            })
-        }
+        let size = (kernel_size, kernel_size);
+        let sigma = (sigma, sigma);
         match self.nchannels() {
-            1 => run::<1>(self, py, kernel_size, sigma),
-            3 => run::<3>(self, py, kernel_size, sigma),
-            4 => run::<4>(self, py, kernel_size, sigma),
+            1 => self.filter_into_owned_u8::<1, _>(py, |s, d| gaussian_blur_u8(s, d, size, sigma)),
+            3 => self.filter_into_owned_u8::<3, _>(py, |s, d| gaussian_blur_u8(s, d, size, sigma)),
+            4 => self.filter_into_owned_u8::<4, _>(py, |s, d| gaussian_blur_u8(s, d, size, sigma)),
             c => Err(value_err(format!(
-                "gaussian_blur: host path supports 1, 3, or 4 channels (u8); got {c}"
+                "gaussian_blur supports 1, 3, or 4 channels; got {c}"
             ))),
         }
     }
 
-    /// Apply box blur. Supports 1-, 3-, or 4-channel 8-bit images.
+    /// Apply box blur to a uint8 image with 1, 3, or 4 channels.
+    ///
+    /// Every channel is blurred, including alpha.
+    ///
+    /// Args:
+    ///     kernel_size: width and height of the kernel in pixels. Must be odd.
+    ///
+    /// Returns:
+    ///     A new image with the same shape, mode and color space.
+    ///
+    /// Raises:
+    ///     ValueError: if the image does not have 1, 3, or 4 channels, or is on
+    ///         a CUDA device.
+    ///     NotImplementedError: if the image is not uint8.
+    ///     Exception: if ``kernel_size`` is even or 0.
     #[pyo3(signature = (kernel_size=3))]
     fn box_blur(&self, py: Python<'_>, kernel_size: usize) -> PyResult<Self> {
+        use kornia_imgproc::filter::box_blur_u8;
+
         self.backing.ensure_host()?;
         self.require_u8("box_blur")?;
-        fn run<const C: usize>(
-            img: &PyImageApi,
-            py: Python<'_>,
-            kernel_size: usize,
-        ) -> PyResult<PyImageApi> {
-            // SAFETY: caller verified host residency, u8 dtype, and C channels;
-            // `img` outlives `src` for the duration of this call.
-            let src = unsafe { img.borrow_self::<u8, C>().map_err(to_pyerr)? };
-            img.run_into_owned_u8::<C, _>(py, src.size(), |dst| {
-                kornia_imgproc::filter::box_blur_u8(&src, dst, (kernel_size, kernel_size))
-            })
-        }
+        let size = (kernel_size, kernel_size);
         match self.nchannels() {
-            1 => run::<1>(self, py, kernel_size),
-            3 => run::<3>(self, py, kernel_size),
-            4 => run::<4>(self, py, kernel_size),
+            1 => self.filter_into_owned_u8::<1, _>(py, |s, d| box_blur_u8(s, d, size)),
+            3 => self.filter_into_owned_u8::<3, _>(py, |s, d| box_blur_u8(s, d, size)),
+            4 => self.filter_into_owned_u8::<4, _>(py, |s, d| box_blur_u8(s, d, size)),
             c => Err(value_err(format!(
-                "box_blur: host path supports 1, 3, or 4 channels (u8); got {c}"
+                "box_blur supports 1, 3, or 4 channels; got {c}"
             ))),
         }
     }
