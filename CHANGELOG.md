@@ -13,6 +13,27 @@ changes early: `cargo add kornia-imgproc@0.1.15-rc.1` or `pip install --pre korn
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-24
+
+**Security fix for JPEG decoding.** 0.2.1 is 0.2.0 plus this one fix. Please upgrade if you decode
+JPEG files that you do not trust.
+
+- **kornia-io, and `ImageDecoder` in the free-threaded Python wheels (3.13t, 3.14t):** threads that
+  shared one decoder could write past the end of the output image, when a truncated file was decoded
+  between valid files of different sizes. In Rust this needs the `turbojpeg` feature. Python builds
+  with the GIL are not affected by this write.
+- **kornia-io / Python `ImageDecoder`:** after a truncated JPEG, a decoder could report the size of an
+  earlier image, for the truncated file or for the next valid one. The next decode then failed. In
+  Rust, `decode_rgb8_into` and `decode_gray8_into` could instead succeed and leave a smaller image in
+  the corner of a bigger buffer.
+
+Every call now uses its own handle. The API does not change. In Rust and in free-threaded Python,
+threads that share a decoder now also decode at the same time.
+
+If you cannot upgrade, use a new decoder for each file.
+
+**Full changelog:** https://github.com/kornia/kornia-rs/compare/v0.2.0...v0.2.1
+
 ## [0.2.0] — 2026-09-26
 
 **0.2.0 is 0.1.15 re-released under the right version.** 0.1.15 shipped breaking API changes as a
