@@ -313,7 +313,8 @@ pub(super) fn householder_step<const N: usize>(
 }
 
 /// Apply H = I - 2·u·uᵀ to the nine-element column `col` in place; `u` is
-/// non-zero only in indices `k..9`, so we skip `col[0..k]`.
+/// non-zero only in indices `k..9`, so we skip `col[0..k]`. `k` must be at
+/// most 9: the SIMD paths rely on it to stay inside the arrays.
 ///
 /// aarch64 path: 2-lane f64 `vfmaq_f64` for both the dot and AXPY passes, one
 /// scalar tail at the end. 9-k ∈ {1..9} gives up to 4 vector iters + 1 scalar.
@@ -359,8 +360,8 @@ pub(super) fn apply_reflector_col(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
         if kornia_imgproc::simd::cpu_features().has_avx2
             && kornia_imgproc::simd::cpu_features().has_fma
         {
-            // SAFETY: AVX2/FMA support is runtime checked and both inputs
-            // contain nine entries, as required by the bounded kernel.
+            // SAFETY: AVX2 and FMA were checked at runtime. `k` is the index of
+            // a reflector, and both solvers have at most eight, so `k <= 9`.
             unsafe { apply_reflector_col_avx2(col, u, k) };
             return;
         }
@@ -383,6 +384,10 @@ pub(super) fn apply_reflector_col(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
 /// at most 2 vector iters + a 1-3 element scalar tail. Horizontal reduce
 /// uses the standard `extractf128 + addhi` chain (AVX2 has no
 /// `vaddvq_f64`-equivalent reduction primitive).
+///
+/// # Safety
+///
+/// The CPU must support both AVX2 and FMA, and `k` must be at most 9.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn apply_reflector_col_avx2(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
@@ -392,8 +397,9 @@ unsafe fn apply_reflector_col_avx2(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
     let mut i = k;
     let mut acc = _mm256_setzero_pd();
     while i + 4 <= 9 {
-        let uv = _mm256_loadu_pd(u_ptr.add(i));
-        let cv = _mm256_loadu_pd(c_ptr.add(i));
+        // SAFETY: `i + 4 <= 9`, the length of `u` and `col`; the sum cannot wrap
+        // because `i` starts at `k <= 9`. Unaligned loads accept any address.
+        let (uv, cv) = unsafe { (_mm256_loadu_pd(u_ptr.add(i)), _mm256_loadu_pd(c_ptr.add(i))) };
         acc = _mm256_fmadd_pd(uv, cv, acc);
         i += 4;
     }
@@ -410,10 +416,14 @@ unsafe fn apply_reflector_col_avx2(col: &mut [f64; 9], u: &[f64; 9], k: usize) {
     let tdv = _mm256_set1_pd(two_dot);
     let mut i = k;
     while i + 4 <= 9 {
-        let uv = _mm256_loadu_pd(u_ptr.add(i));
-        let cv = _mm256_loadu_pd(c_ptr.add(i));
-        let new = _mm256_fnmadd_pd(tdv, uv, cv);
-        _mm256_storeu_pd(c_ptr.add(i), new);
+        // SAFETY: `i + 4 <= 9` without wrapping, as in the loop above, so the
+        // loads and the store stay inside the nine entries of `u` and `col`.
+        unsafe {
+            let uv = _mm256_loadu_pd(u_ptr.add(i));
+            let cv = _mm256_loadu_pd(c_ptr.add(i));
+            let new = _mm256_fnmadd_pd(tdv, uv, cv);
+            _mm256_storeu_pd(c_ptr.add(i), new);
+        }
         i += 4;
     }
     while i < 9 {
