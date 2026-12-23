@@ -94,6 +94,10 @@ fn bench_box_sum(c: &mut Criterion) {
                 });
             }
         }
+        // The smallest square window that needs `u64` sums.
+        group.bench_function(BenchmarkId::new("mean", 4097), |b| {
+            b.iter(|| box_mean_u8(black_box(&src), &mut mean, (4097, 4097)).unwrap())
+        });
         group.finish();
     }
 }

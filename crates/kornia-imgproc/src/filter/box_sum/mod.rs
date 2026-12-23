@@ -9,7 +9,7 @@ use crate::scratch::with_scratch;
 /// Largest window area for which every sum of `u8` pixels fits in `u32`.
 const MAX_SUM_AREA: u64 = u32::MAX as u64 / 255;
 
-// Largest window areas whose sum plus rounding term fits in each type.
+// Up to these areas, the sum plus rounding term fits in each type.
 const MAX_U16_AREA: u64 = u16::MAX as u64 / 256;
 const MAX_U32_AREA: u64 = u32::MAX as u64 / 256;
 const MAX_U64_AREA: u64 = u64::MAX / 256;
@@ -61,7 +61,7 @@ pub fn box_sum_u8(
     kernel_size: (usize, usize),
 ) -> Result<(), ImageError> {
     check_args(src, dst, kernel_size, MAX_SUM_AREA)?;
-    map_box_sums(src, dst, kernel_size, |sum: u32| sum);
+    map_box_sums(src, dst, kernel_size, |sum: u32, _| sum);
     Ok(())
 }
 
@@ -97,26 +97,41 @@ pub fn box_mean_u8(
     dst: &mut Image<u8, 1>,
     kernel_size: (usize, usize),
 ) -> Result<(), ImageError> {
-    let area = check_args(src, dst, kernel_size, MAX_U64_AREA)?;
-    // The reciprocal of 1 does not fit in the type of its sums.
-    if area == 1 || area > MAX_U32_AREA {
-        let mean = |sum: u64| ((sum + area / 2) / area) as u8;
-        map_box_sums(src, dst, kernel_size, mean);
-    } else if area > MAX_U16_AREA {
-        map_box_sums(src, dst, kernel_size, mean_from_u32(area));
-    } else {
-        map_box_sums(src, dst, kernel_size, mean_from_u16(area));
-    }
+    check_args(src, dst, kernel_size, MAX_U64_AREA)?;
+    map_box_means(src, dst, kernel_size, |mean, _| mean);
     Ok(())
 }
 
-/// Checks the images and the window, and returns the window area.
+/// Writes `f(mean, pixel)` for each pixel, with the mean rounded half up.
+/// Both sides must be odd, and `255 * area + area / 2` must be below `u64::MAX`.
+pub(crate) fn map_box_means<D>(
+    src: &Image<u8, 1>,
+    dst: &mut Image<D, 1>,
+    kernel_size: (usize, usize),
+    f: impl Fn(u8, u8) -> D,
+) {
+    let area = kernel_size.0 as u64 * kernel_size.1 as u64;
+    if area == 1 {
+        // The reciprocal of 1 does not fit.
+        map_box_sums(src, dst, kernel_size, move |_: u16, pixel| f(pixel, pixel));
+    } else if area > MAX_U32_AREA {
+        let mean = mean_from_u64(area);
+        map_box_sums(src, dst, kernel_size, move |sum, pixel| f(mean(sum), pixel));
+    } else if area > MAX_U16_AREA {
+        let mean = mean_from_u32(area);
+        map_box_sums(src, dst, kernel_size, move |sum, pixel| f(mean(sum), pixel));
+    } else {
+        let mean = mean_from_u16(area);
+        map_box_sums(src, dst, kernel_size, move |sum, pixel| f(mean(sum), pixel));
+    }
+}
+
 fn check_args<D>(
     src: &Image<u8, 1>,
     dst: &Image<D, 1>,
     (kernel_x, kernel_y): (usize, usize),
     max_area: u64,
-) -> Result<u64, ImageError> {
+) -> Result<(), ImageError> {
     check_size(src, dst)?;
     if !src.storage.domain().is_host_accessible() || !dst.storage.domain().is_host_accessible() {
         return Err(ImageError::UnsupportedDevice);
@@ -125,6 +140,7 @@ fn check_args<D>(
         .checked_mul(kernel_y as u64)
         // The area is odd only if both sides are.
         .filter(|&area| area % 2 == 1 && area <= max_area)
+        .map(|_| ())
         .ok_or(ImageError::InvalidKernelLength(kernel_x, kernel_y))
 }
 
@@ -149,24 +165,32 @@ fn mean_from_u32(area: u64) -> impl Fn(u32) -> u8 {
     }
 }
 
+/// As [`mean_from_u16`], for any larger `area`.
+fn mean_from_u64(area: u64) -> impl Fn(u64) -> u8 {
+    let (reciprocal, bias, shift) = reciprocal(area, u64::BITS);
+    move |sum| {
+        let high = (u128::from(sum + bias) * u128::from(reciprocal)) >> 64;
+        (high as u64 >> shift) as u8
+    }
+}
+
 /// Returns `(reciprocal, bias, shift)` such that `(sum + area / 2) / area` equals
 /// `((sum + bias) * reciprocal) >> (bits + shift)`, for odd `area` above 1.
 fn reciprocal(area: u64, bits: u32) -> (u64, u64, u32) {
     let shift = area.ilog2();
-    let scale = 1u64 << (bits + shift);
-    let reciprocal = (scale + area / 2) / area;
+    let scale = 1u128 << (bits + shift);
+    let reciprocal = (scale + u128::from(area / 2)) / u128::from(area);
     // A reciprocal that was rounded down needs one more in the sum to stay exact.
-    let rounded_down = reciprocal * area < scale;
-    (reciprocal, area / 2 + u64::from(rounded_down), shift)
+    let rounded_down = reciprocal * u128::from(area) < scale;
+    (reciprocal as u64, area / 2 + u64::from(rounded_down), shift)
 }
 
-/// Writes `f(sum)` of the window around each pixel, from running column sums.
-/// `S` must hold every window sum.
+/// Writes `f(sum, pixel)` for each pixel. `S` must hold every window sum.
 fn map_box_sums<S, D>(
     src: &Image<u8, 1>,
     dst: &mut Image<D, 1>,
     (kernel_x, kernel_y): (usize, usize),
-    f: impl Fn(S) -> D,
+    f: impl Fn(S, u8) -> D,
 ) where
     S: PrimInt + WrappingAdd + WrappingSub + Default + 'static,
     u8: AsPrimitive<S>,
@@ -207,15 +231,15 @@ fn map_box_sums<S, D>(
             let (first, last) = (columns[pad], columns[pad + width - 1]);
             columns[..pad].fill(first);
             columns[pad + width..].fill(last);
-            // Adding 3 or 5 columns directly is faster than prefix sums. An image of width 1
-            // has too little padding for 5.
+            let output = output.iter_mut().zip(row(y));
+            // Direct sums are faster for 3 and 5 columns. Width 1 lacks the padding for 5.
             if kernel_x == 3 {
-                for (out, &[a, b, c]) in output.iter_mut().zip(columns.array_windows()) {
-                    *out = f(a + b + c);
+                for ((out, &pixel), &[a, b, c]) in output.zip(columns.array_windows()) {
+                    *out = f(a + b + c, pixel);
                 }
             } else if kernel_x == 5 && pad == 2 {
-                for (out, &[a, b, c, d, e]) in output.iter_mut().zip(columns.array_windows()) {
-                    *out = f(a + b + c + d + e);
+                for ((out, &pixel), &[a, b, c, d, e]) in output.zip(columns.array_windows()) {
+                    *out = f(a + b + c + d + e, pixel);
                 }
             } else {
                 // Prefix sums may wrap, but their differences stay exact.
@@ -227,8 +251,8 @@ fn map_box_sums<S, D>(
                 // Not `(first + last) * copies`: `first + last` can overflow.
                 let outside = first * copies + last * copies;
                 let ends = &prefix[2 * pad + 1..];
-                for ((out, end), start) in output.iter_mut().zip(ends).zip(prefix.iter()) {
-                    *out = f(end.wrapping_sub(start) + outside);
+                for (((out, &pixel), end), start) in output.zip(ends).zip(prefix.iter()) {
+                    *out = f(end.wrapping_sub(start) + outside, pixel);
                 }
             }
         }

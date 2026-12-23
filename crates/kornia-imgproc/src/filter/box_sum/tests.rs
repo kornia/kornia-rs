@@ -229,13 +229,20 @@ fn reciprocal_means_are_exact() {
         }
     }
     // The mean is monotonic, so checking both sides of each step is enough.
+    let check_steps = |area: u64, mean: &dyn Fn(u64) -> u8| {
+        let steps = (1..=255).map(|value| value * area - area / 2);
+        for sum in steps.flat_map(|sum| [sum - 1, sum]).chain([0, 255 * area]) {
+            assert_eq!(mean(sum), mean_of(sum, area), "{sum} / {area}");
+        }
+    };
     let areas = (3..2000).chain(MAX_U32_AREA - 2000..=MAX_U32_AREA);
     for area in areas.filter(|area| area % 2 == 1) {
         let mean = mean_from_u32(area);
-        let steps = (1..=255).map(|value| value * area - area / 2);
-        for sum in steps.flat_map(|sum| [sum - 1, sum]).chain([0, 255 * area]) {
-            assert_eq!(mean(sum as u32), mean_of(sum, area), "{sum} / {area}");
-        }
+        check_steps(area, &|sum| mean(sum as u32));
+    }
+    let areas = (MAX_U32_AREA + 2..MAX_U32_AREA + 2000).chain(MAX_U64_AREA - 2000..=MAX_U64_AREA);
+    for area in areas.filter(|area| area % 2 == 1) {
+        check_steps(area, &mean_from_u64(area));
     }
 }
 

@@ -21,7 +21,7 @@
 *   **Calibration:** Camera calibration and image undistortion.
 *   **Normalization:** Min/max scaling, mean/std normalization.
 *   **Histograms:** Compute and manipulate image histograms.
-*   **Thresholding:** Fixed thresholds and adaptive mean binary thresholding (`threshold::AdaptiveThresholdMean`) for grayscale `u8` images, with replicated borders, an integer offset and internally owned reusable scratch.
+*   **Thresholding:** Fixed thresholds and adaptive mean binary thresholding (`threshold::AdaptiveThresholdMean`) for grayscale `u8` images, with replicated borders and an integer offset.
 *   **Feature Detection:** (Experimental) Corner detection and feature extraction. `features::good_features_to_track` finds Shi-Tomasi corners in the grid cells existing tracks leave empty, and `features::corner_sub_pix` refines corners as OpenCV's `cornerSubPix`. For u8 ORB stage timings, set `KORNIA_ORB_TRACE` before the first extraction. Both detectors share this process-wide setting: any value (including `0` or empty) enables timing; leave it unset to disable it.
     With the `cuda` feature, `cuda::harris::launch_harris_f32` computes f32 Harris responses on device buffers.
 *   **Box Sum and Mean:** `filter::box_sum_u8` and `filter::box_mean_u8` compute the exact `u32` sum and the exact mean, rounded half up, of the window around each pixel of a grayscale `u8` image. The odd sides of the window can differ, borders are replicated, and the running time is O(width × height) for any window size. A sum covers at most 16,843,009 pixels.

@@ -10,16 +10,14 @@ const MAX_VALUE: u8 = 255;
 /// Compare adaptive mean thresholding in kornia and OpenCV.
 ///
 /// The input is one synthetic pattern, with `OFFSET` 10 and `MAX_VALUE` 255.
-/// Windows 3 to 101 use the 3 × 3 path and the `u32` streaming path. The `u64`
-/// path starts at window 4097, so the unit tests in `threshold.rs` cover it.
+/// The windows cover the `u16`, `u32` and `u64` sums.
 fn bench_adaptive_mean(c: &mut Criterion) {
     // The kornia path uses one thread. Make OpenCV also use one thread.
     core::set_num_threads(1).unwrap();
-    core::set_use_opencl(false).unwrap();
 
     let mut group = c.benchmark_group("adaptive_mean");
 
-    for (width, height) in [(640, 480), (1920, 1080)] {
+    for (width, height) in [(640, 480), (1920, 1080), (3840, 2160)] {
         let src = Image::<u8, 1>::new(
             [width, height].into(),
             (0..width * height)
@@ -36,7 +34,7 @@ fn bench_adaptive_mean(c: &mut Criterion) {
 
         group.throughput(Throughput::Elements((width * height) as u64));
 
-        for block_size in [3, 5, 15, 31, 51, 67, 101] {
+        for block_size in [3, 5, 15, 31, 51, 67, 101, 4097] {
             let parameter = format!("{width}x{height}/{block_size}");
 
             let mut threshold = AdaptiveThresholdMean::new(block_size, OFFSET, MAX_VALUE).unwrap();
@@ -51,8 +49,7 @@ fn bench_adaptive_mean(c: &mut Criterion) {
             )
             .unwrap();
 
-            // The first call fills the internal scratch. It also lets the
-            // bench confirm that both outputs are the same before timing.
+            // Both outputs must match before timing.
             threshold.apply(&src, &mut dst).unwrap();
             // Report only the first different pixel. A full-buffer assert_eq
             // prints megabytes of output.

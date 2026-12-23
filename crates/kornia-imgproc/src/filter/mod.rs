@@ -25,7 +25,7 @@ pub mod median;
 pub use median::{median_blur, MedianBlur};
 
 /// Exact box sum and box mean.
-mod box_sum;
+pub(crate) mod box_sum;
 pub use box_sum::{box_mean_u8, box_sum_u8};
 
 /// Integral image (Summed Area Table).
