@@ -333,6 +333,8 @@ pub struct PnPRansacResult {
 ///
 /// [`PnPRansacResult`] containing the estimated pose, its exact inlier indices
 /// and mask, refinement status, draw count, and termination reason.
+/// At low inlier rates a wrong pose can come back, above all with EPnP: check
+/// `inliers.len()` or use [`PnPMethod::P3P`].
 ///
 /// # Errors
 ///
