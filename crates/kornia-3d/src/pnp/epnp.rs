@@ -52,10 +52,7 @@
 //! Points near a line but thicker than that, like a rod 50 times as long as it is wide, stay with
 //! EPnP and are often solved wrongly. Call [`solve_sqpnp`] for them.
 
-use super::ops::{
-    centroid_and_covariance, compute_centroid, intrinsics_as_vectors, vec2_is_finite,
-    vec3_is_finite,
-};
+use super::ops::{centroid_and_covariance, compute_centroid, intrinsics_as_vectors};
 use super::refine::{refine_pose_lm, LMRefineParams};
 use super::sqpnp::solve_sqpnp;
 use super::{NumericTol, PnPError, PnPResult, PnPSolver};
@@ -117,7 +114,7 @@ pub struct EPnPParams {
 /// # Errors
 /// * [`PnPError::MismatchedArrayLengths`] - The slices differ in length.
 /// * [`PnPError::InsufficientCorrespondences`] - There are fewer than four matches.
-/// * [`PnPError::InvalidInput`] - A value is not finite, or the points overflow `f32`.
+/// * [`PnPError::InvalidInput`] - A value is not finite or too large for `f32`.
 /// * [`PnPError::SvdFailed`] - The control points cannot be aligned.
 /// * For flat points, which include points on a line, also the errors of [`solve_sqpnp`].
 pub fn solve_epnp(
@@ -170,27 +167,21 @@ pub(super) fn solve_spatial(
     distortion: Option<&PolynomialDistortion>,
     tol: &NumericTol,
 ) -> Result<PnPResult, PnPError> {
+    let overflow =
+        || PnPError::InvalidInput("EPnP: a value is not finite or too large for f32".to_string());
     let cw = &select_control_points(points_world);
-    // The eigenvalue solver does not return on NaN.
-    if !(cw.iter().all(|&p| vec3_is_finite(p))
-        && points_image.iter().all(|&p| vec2_is_finite(p))
-        && k.is_finite())
-    {
-        return Err(PnPError::InvalidInput(
-            "EPnP: a value is not finite or too large for f32".to_string(),
-        ));
-    }
     let weights = barycentric_weights(cw, tol.eps);
     let alpha0 = weights(points_world[0]);
     let null4 = <&[_; 4]>::try_from(points_world)
         .ok()
         .zip(<&[_; 4]>::try_from(points_image).ok())
         .and_then(|(world, image)| four_point_basis(world, image, k, &weights))
-        .unwrap_or_else(|| {
+        .or_else(|| {
             let alphas =
                 core::iter::once(alpha0).chain(points_world[1..].iter().copied().map(weights));
             eigenbasis(alphas.zip(points_image.iter().copied()), k)
-        });
+        })
+        .ok_or_else(overflow)?;
     let pair_diffs = control_pair_diffs(&null4);
     let l = build_l6x10(&pair_diffs);
     let rho = SVector::from(rho_ctrlpts(cw));
@@ -221,6 +212,9 @@ pub(super) fn solve_spatial(
             best_r = r_c;
             best_t = t_c;
         }
+    }
+    if !best_err.is_finite() {
+        return Err(overflow());
     }
 
     Ok(PnPResult {
@@ -309,12 +303,18 @@ fn four_point_basis(
     })
 }
 
-/// Recover the four eigenvectors with the smallest absolute eigenvalues.
+/// Recover the four eigenvectors with the smallest absolute eigenvalues, or `None` when a value
+/// is not finite.
 fn eigenbasis(
     correspondences: impl Iterator<Item = ([f32; 4], Vec2F32)>,
     k: &Mat3AF32,
-) -> SMatrix<f32, 12, 4> {
-    let eig = normal_matrix(correspondences, k).symmetric_eigen();
+) -> Option<SMatrix<f32, 12, 4>> {
+    let mtm = normal_matrix(correspondences, k);
+    // The eigenvalue solver does not return on NaN.
+    if !mtm.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let eig = mtm.symmetric_eigen();
     let mut order: [usize; 12] = core::array::from_fn(|i| i);
     // Keep the original index order when absolute eigenvalues compare equal.
     order.sort_unstable_by(|&a, &b| {
@@ -323,7 +323,9 @@ fn eigenbasis(
             .total_cmp(&eig.eigenvalues[b].abs())
             .then(a.cmp(&b))
     });
-    SMatrix::from_fn(|r, c| eig.eigenvectors[(r, order[c])] as f32)
+    Some(SMatrix::from_fn(|r, c| {
+        eig.eigenvectors[(r, order[c])] as f32
+    }))
 }
 
 /// Reconstruct the four camera-frame control points from the null-space basis.

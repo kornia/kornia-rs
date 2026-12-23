@@ -186,12 +186,16 @@ fn a_small_target_far_from_the_origin_gives_the_right_pose() -> Result<(), PnPEr
     Ok(())
 }
 
-#[test]
-fn values_that_are_not_finite_or_overflow_are_an_error() {
-    let cube: Vec<_> = (0..8)
+/// The corners of a unit cube. The first four are not flat.
+fn cube() -> Vec<Vec3F64> {
+    [0, 1, 2, 4, 3, 5, 6, 7]
         .map(|i| Vec3F64::new(f64::from(i & 1), f64::from(i >> 1 & 1), f64::from(i >> 2)))
-        .collect();
-    for points in [cube, board()] {
+        .to_vec()
+}
+
+#[test]
+fn values_that_are_not_finite_are_an_error() {
+    for points in [cube()[..4].to_vec(), cube(), board()] {
         let good = View::new(&points, true, 0.0, &mut XorShift(1));
         let solve = |world: &[Vec3AF32], image: &[Vec2F32]| {
             solve_pnp(world, image, &k(), None, PnPMethod::EPnPDefault)
@@ -205,17 +209,28 @@ fn values_that_are_not_finite_or_overflow_are_an_error() {
             }
         }
     }
-    let huge: Vec<_> = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
-        .map(|(x, y)| Vec3AF32::new(x, y, x * y) * 1e25)
-        .to_vec();
-    let result = solve_pnp(
-        &huge,
-        &[Vec2F32::ZERO; 4],
-        &k(),
-        None,
-        PnPMethod::EPnPDefault,
-    );
-    assert!(matches!(result, Err(PnPError::InvalidInput(_))));
+}
+
+#[test]
+fn values_too_large_for_f32_are_an_error() {
+    let view = View::new(&cube(), true, 0.0, &mut XorShift(1));
+    for n in [4, 8] {
+        for (world, image, fx) in [
+            (1e15, 1.0, 800.0),
+            (1e25, 1.0, 800.0),
+            (1.0, 1e20, 800.0),
+            (1.0, 1.0, 3e38),
+        ] {
+            let points: Vec<_> = view.world[..n].iter().map(|&p| p * world).collect();
+            let pixels: Vec<_> = view.image[..n].iter().map(|&p| p * image).collect();
+            let k = Mat3AF32::from_cols_array(&[fx, 0.0, 0.0, 0.0, 780.0, 0.0, 640.0, 480.0, 1.0]);
+            let result = solve_pnp(&points, &pixels, &k, None, PnPMethod::EPnPDefault);
+            assert!(
+                matches!(result, Err(PnPError::InvalidInput(_))),
+                "{n} points, world x {world}, pixels x {image}, fx {fx}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -289,13 +304,15 @@ fn ransac_solves_a_noisy_tag_from_its_four_corners() -> Result<(), PnPRansacErro
     Ok(())
 }
 
-/// Rounded flat points stay below the limit, and points three times as thick as it stay with EPnP.
+/// The limit is 0.3 % of the largest standard deviation: 1.9 mm for the board.
 #[test]
-fn only_points_thin_as_f32_rounding_are_flat() {
-    let thick: Vec<_> = (0u8..)
-        .zip(board())
-        .map(|(i, p)| p + Vec3F64::new(0.0, 0.0, if i % 2 == 0 { 6e-3 } else { -6e-3 }))
-        .collect();
+fn only_points_thinner_than_the_limit_are_flat() {
+    let rough = |z: f64| -> Vec<_> {
+        (0u8..)
+            .zip(board())
+            .map(|(i, p)| p + Vec3F64::new(0.0, 0.0, if i % 2 == 0 { z } else { -z }))
+            .collect()
+    };
     // Rounding in the `f32` covariance grows with the number of points.
     let dense = (0..5000)
         .map(|i| Vec3F64::new(f64::from(i % 71) * 0.03, f64::from(i / 71) * 0.03, 0.0))
@@ -304,7 +321,8 @@ fn only_points_thin_as_f32_rounding_are_flat() {
         (board(), true),
         (tag(), true),
         (dense, true),
-        (thick, false),
+        (rough(1.7e-3), true),
+        (rough(2.2e-3), false),
     ] {
         for seed in 1..=VIEWS {
             for offset in [0.0, 20.0, 1000.0] {

@@ -30,7 +30,7 @@ Time of one call, in µs (criterion's estimate):
 | `flat_10pt_6m_3px` | 53.7 | 80.1 | 18.7 | 54.0 | 80.4 |
 | `cube_20pt_6m_1px` | 33.4 | 72.7 | 22.7 | 32.1 | 75.9 |
 
-On flat points `solve_pnp` with EPnP takes 2.2 to 3.8 times as long as before (0.3 px noise, best of
+On flat points `solve_pnp` with EPnP takes 2.2 to 3.7 times as long as before (0.3 px noise, best of
 45 passes over 200 scenes, in µs):
 
 | Points | 4 | 20 | 200 | 1000 | 5000 |

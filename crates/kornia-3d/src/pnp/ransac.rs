@@ -277,7 +277,9 @@ pub struct PnPRansacResult {
 /// - **Minimal sample size:** 3 for AP3P and P3P (scoring every algebraic
 ///   root that passes cheirality), 4 for EPnP. Four flat points go to
 ///   [SQPnP](crate::pnp::sqpnp) if a P3P pose of three of them roughly fits
-///   the fourth, and are rejected otherwise.
+///   the fourth, and are rejected otherwise. Noise can reject the only good
+///   sample: with the four corners of a tag, 1 px of noise and one to four
+///   outliers, up to 5 % of the calls find no pose.
 /// - **Model rejection:** With pinhole EPnP and a positive threshold, each
 ///   sample point must reproject within four times `params.threshold` before
 ///   consensus scoring. This bound was benchmarked for pinhole cameras and
@@ -846,6 +848,7 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
         image,
         image_undistorted,
         valid_sampleable,
+        num_valid,
         k,
         cam_intr,
         distortion,
@@ -1176,6 +1179,8 @@ struct PnpProblem<'a> {
     /// Per-point sampleability mask when any observation is non-finite or fails
     /// up-front undistortion (`None` when all `n` observations are valid).
     valid_sampleable: Option<Vec<bool>>,
+    /// Number of usable observations.
+    num_valid: usize,
     k: &'a Mat3AF32,
     cam_intr: CameraIntrinsic,
     distortion: Option<&'a PolynomialDistortion>,
@@ -1536,11 +1541,7 @@ impl PnpProblem<'_> {
     /// points must bring the fourth within [`EPNP_SAMPLE_REPROJECTION_FACTOR`] thresholds. Four
     /// matches in all are one sample: solve it unscreened on the first draw, the others repeat it.
     fn fit_flat_sample(&mut self, sample: &[usize]) {
-        let matches = match &self.valid_sampleable {
-            Some(valid) => valid.iter().filter(|&&valid| valid).count(),
-            None => self.world.len(),
-        };
-        let only_sample = matches == EPNP_MIN_SAMPLE_SIZE;
+        let only_sample = self.num_valid == EPNP_MIN_SAMPLE_SIZE;
         if only_sample && self.minimal_fits > 1 {
             return;
         }
@@ -2770,6 +2771,7 @@ mod tests {
             image,
             image_undistorted: None,
             valid_sampleable: None,
+            num_valid: world.len(),
             k,
             cam_intr: CameraIntrinsic {
                 fx: f64::from(k.x_axis().x),
