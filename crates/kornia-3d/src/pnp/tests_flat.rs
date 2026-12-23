@@ -1,6 +1,6 @@
 //! EPnP on flat and nearly flat targets, direct and in RANSAC.
 
-use super::epnp::{is_flat, select_control_points};
+use super::epnp::is_flat;
 use super::{
     solve_pnp, solve_pnp_ransac, EPnPParams, LMRefineParams, PnPError, PnPMethod, PnPRansacError,
     PnPResult, RansacParams,
@@ -146,6 +146,78 @@ fn nearly_flat_points_on_a_tilted_plane_give_the_right_pose() -> Result<(), PnPE
     Ok(())
 }
 
+/// The two short sides of a long target barely show its plane in `f32`.
+#[test]
+fn long_targets_on_a_tilted_plane_give_the_right_pose() -> Result<(), PnPError> {
+    for aspect in [10.0, 50.0, 100.0] {
+        for mut points in [tag(), board()] {
+            for p in &mut points {
+                p.y /= aspect;
+            }
+            let worst = worst_error(&points, true, 0.0, &PnPMethod::EPnPDefault)?;
+            assert!(
+                worst < 0.2,
+                "{aspect}:1, {} points: {worst}° off",
+                points.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 1 km from the origin `f32` moves the points of a 10 cm target by up to 0.03 mm.
+#[test]
+fn a_small_target_far_from_the_origin_gives_the_right_pose() -> Result<(), PnPError> {
+    let offset = Vec3AF32::new(1000.0, -600.0, 300.0);
+    for points in [tag(), board()] {
+        for seed in 1..=VIEWS {
+            let view = View::new(&points, true, 0.0, &mut XorShift(seed));
+            // Shrinking the scene leaves the image as it is.
+            let world: Vec<_> = view.world.iter().map(|&p| p * 0.05 + offset).collect();
+            let pose = solve_pnp(&world, &view.image, &k(), None, PnPMethod::EPnPDefault)?;
+            let error = view.error_deg(&pose);
+            assert!(
+                error < 1.0,
+                "{} points, seed {seed}: {error}° off",
+                points.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn values_that_are_not_finite_or_overflow_are_an_error() {
+    let cube: Vec<_> = (0..8)
+        .map(|i| Vec3F64::new(f64::from(i & 1), f64::from(i >> 1 & 1), f64::from(i >> 2)))
+        .collect();
+    for points in [cube, board()] {
+        let good = View::new(&points, true, 0.0, &mut XorShift(1));
+        let solve = |world: &[Vec3AF32], image: &[Vec2F32]| {
+            solve_pnp(world, image, &k(), None, PnPMethod::EPnPDefault)
+        };
+        for bad in [f32::NAN, f32::INFINITY] {
+            let (mut world, mut image) = (good.world.clone(), good.image.clone());
+            world[1].x = bad;
+            image[2].y = bad;
+            for result in [solve(&world, &good.image), solve(&good.world, &image)] {
+                assert!(matches!(result, Err(PnPError::InvalidInput(_))), "{bad}");
+            }
+        }
+    }
+    let huge: Vec<_> = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        .map(|(x, y)| Vec3AF32::new(x, y, x * y) * 1e25)
+        .to_vec();
+    let result = solve_pnp(
+        &huge,
+        &[Vec2F32::ZERO; 4],
+        &k(),
+        None,
+        PnPMethod::EPnPDefault,
+    );
+    assert!(matches!(result, Err(PnPError::InvalidInput(_))));
+}
+
 #[test]
 fn a_flat_board_behind_a_distorting_lens_gives_the_right_pose() -> Result<(), PnPError> {
     let lens = PolynomialDistortion {
@@ -199,12 +271,28 @@ fn ransac_solves_a_tag_and_a_board_with_outliers() -> Result<(), PnPRansacError>
     Ok(())
 }
 
+/// With four usable matches RANSAC has one sample to try, so noise must not make it skip that one.
+#[test]
+fn ransac_solves_every_noisy_tag_that_solve_pnp_solves() -> Result<(), PnPRansacError> {
+    for seed in 1..=400 {
+        let mut view = View::new(&tag(), true, 1.0, &mut XorShift(seed));
+        if seed % 2 == 0 {
+            view.world.push(Vec3AF32::ZERO);
+            view.image.push(Vec2F32::new(f32::NAN, 0.0));
+        }
+        let (method, params) = (PnPMethod::EPnPDefault, RansacParams::default());
+        let result = solve_pnp_ransac(&view.world, &view.image, &k(), None, method, &params);
+        assert_eq!(result?.inliers, [0, 1, 2, 3], "seed {seed}");
+    }
+    Ok(())
+}
+
 /// Rounded flat points stay below the limit, and points three times as thick as it stay with EPnP.
 #[test]
 fn only_points_thin_as_f32_rounding_are_flat() {
     let thick: Vec<_> = (0u8..)
         .zip(board())
-        .map(|(i, p)| p + Vec3F64::new(0.0, 0.0, if i % 2 == 0 { 2e-3 } else { -2e-3 }))
+        .map(|(i, p)| p + Vec3F64::new(0.0, 0.0, if i % 2 == 0 { 6e-3 } else { -6e-3 }))
         .collect();
     // Rounding in the `f32` covariance grows with the number of points.
     let dense = (0..5000)
@@ -221,7 +309,7 @@ fn only_points_thin_as_f32_rounding_are_flat() {
                 let offset = Vec3AF32::new(offset, -offset, 0.5 * offset);
                 let view = View::new(&points, true, 0.0, &mut XorShift(seed));
                 let world: Vec<_> = view.world.iter().map(|&p| p + offset).collect();
-                assert_eq!(is_flat(&world, &select_control_points(&world)), expected);
+                assert_eq!(is_flat(&world), expected);
             }
         }
     }

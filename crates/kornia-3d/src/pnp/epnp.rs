@@ -44,27 +44,34 @@
 //!
 //! On a plane the fourth control point falls on the centroid and no match constrains it, so the
 //! null space no longer gives the pose. [`solve_epnp`] therefore returns the pose of
-//! [`solve_sqpnp`] when the standard deviation across the best plane is at most a thousandth of
-//! the largest one. The paper instead drops the fourth control point (Sect. 3.4). SQPnP also
-//! compares the two tilts that fit a flat target. Unlike EPnP it allocates.
+//! [`solve_sqpnp`] when the standard deviation across the best plane is at most 0.3 % of the
+//! largest one. The paper instead drops the fourth control point (Sect. 3.4). SQPnP also compares
+//! the two tilts that fit a flat target. Unlike EPnP it allocates.
+//!
+//! Points near a line but thicker than that, like a rod 50 times as long as it is wide, stay with
+//! EPnP and are often solved wrongly. Call [`solve_sqpnp`] for them.
 
-use super::ops::{compute_centroid, intrinsics_as_vectors};
+use super::ops::{
+    centroid_and_covariance, compute_centroid, intrinsics_as_vectors, vec2_is_finite,
+    vec3_is_finite,
+};
 use super::refine::{refine_pose_lm, LMRefineParams};
 use super::sqpnp::solve_sqpnp;
 use super::{NumericTol, PnPError, PnPResult, PnPSolver};
 use kornia_algebra::linalg::rigid::umeyama;
 use kornia_algebra::linalg::svd::svd3_f32;
-use kornia_algebra::{Mat3AF32, Mat3F32, Vec2F32, Vec3AF32, Vec3F32, Vec3F64, SO3F32};
+use kornia_algebra::{Mat3AF32, Mat3F32, Vec2F32, Vec3AF32, Vec3F32, SO3F32};
 use kornia_imgproc::calibration::{
     distortion::{distort_point_polynomial, PolynomialDistortion},
     CameraIntrinsic,
 };
 use nalgebra::{linalg::SVD, SMatrix, SVector, Vector4};
 
-/// Points are flat when their spread across the best plane is at most this fraction of their
-/// largest spread. Flat points rounded to `f32` measure up to 1e-4 (2 m wide, 1 km from the
-/// origin), and EPnP needs about 6e-4 to be as accurate as on thicker points.
-const FLAT_THICKNESS: f64 = 1e-3;
+/// Points are flat when their standard deviation across the best plane is at most this fraction of
+/// the largest one. EPnP's error stops falling with the thickness at about 6e-4 on a square target
+/// and 3e-3 on a 10:1 one. Rounded to `f32` 1 km from the origin, flat targets 2 m long measure up
+/// to 2e-4, and 99 % of those 10 cm long up to 1.3e-3.
+const EPNP_MIN_THICKNESS: f64 = 3e-3;
 
 /// Marker type representing the Efficient PnP algorithm.
 pub struct EPnP;
@@ -134,11 +141,10 @@ pub fn solve_epnp(
         });
     }
 
-    let cw = select_control_points(points_world);
-    let pose = if is_flat(points_world, &cw) {
+    let pose = if is_flat(points_world) {
         solve_sqpnp(points_world, points_image, k, distortion)?
     } else {
-        solve_spatial(&cw, points_world, points_image, k, distortion, &params.tol)?
+        solve_spatial(points_world, points_image, k, distortion, &params.tol)?
     };
     match &params.refine_lm {
         Some(lm_params) => refine_pose_lm(
@@ -154,15 +160,24 @@ pub fn solve_epnp(
     }
 }
 
-/// EPnP without refinement, from the control points `cw` of at least four points that are not flat.
+/// EPnP without refinement for at least four points that are not flat.
 pub(super) fn solve_spatial(
-    cw: &[Vec3AF32; 4],
     points_world: &[Vec3AF32],
     points_image: &[Vec2F32],
     k: &Mat3AF32,
     distortion: Option<&PolynomialDistortion>,
     tol: &NumericTol,
 ) -> Result<PnPResult, PnPError> {
+    let cw = &select_control_points(points_world);
+    // The eigenvalue solver does not return on NaN.
+    if !(cw.iter().all(|&p| vec3_is_finite(p))
+        && points_image.iter().all(|&p| vec2_is_finite(p))
+        && k.is_finite())
+    {
+        return Err(PnPError::InvalidInput(
+            "EPnP: a value is not finite or too large for f32".to_string(),
+        ));
+    }
     let weights = barycentric_weights(cw, tol.eps);
     let alpha0 = weights(points_world[0]);
     let null4 = <&[_; 4]>::try_from(points_world)
@@ -397,7 +412,7 @@ fn rmse_px(
 }
 
 /// The centroid and one point per principal axis at its standard deviation, largest first.
-pub(super) fn select_control_points(points_world: &[Vec3AF32]) -> [Vec3AF32; 4] {
+fn select_control_points(points_world: &[Vec3AF32]) -> [Vec3AF32; 4] {
     let n = points_world.len();
     let c = compute_centroid(points_world);
 
@@ -441,25 +456,17 @@ pub(super) fn select_control_points(points_world: &[Vec3AF32]) -> [Vec3AF32; 4] 
     cw
 }
 
-/// Whether the points with these control points are flat (see [`FLAT_THICKNESS`]).
-///
-/// This measures the points because the last control point is not accurate enough: it comes from
-/// an `f32` covariance, whose rounding grows with the number of points beyond the limit.
-pub(super) fn is_flat(points_world: &[Vec3AF32], cw: &[Vec3AF32; 4]) -> bool {
-    let [centroid, first, second, _] = cw.map(Vec3F64::from);
-    let widest = first - centroid;
-    let normal = widest.cross(second - centroid);
-    let length = normal.length();
-    if length == 0.0 {
-        return true; // Points on a line.
+/// Whether the points are flat (see [`EPNP_MIN_THICKNESS`]). False when a point is not finite.
+pub(super) fn is_flat(points_world: &[Vec3AF32]) -> bool {
+    let (_, covariance) = centroid_and_covariance(points_world);
+    let limit = EPNP_MIN_THICKNESS.powi(2);
+    // With eigenvalues a >= b >= c, c / a = det / a²b >= 27/4 det / (a + b + c)³. That settles
+    // most thick points without the eigenvalues.
+    let may_be_flat = 6.75 * covariance.determinant() <= limit * covariance.trace().powi(3);
+    may_be_flat && {
+        let eigenvalues = covariance.symmetric_eigenvalues();
+        eigenvalues.min() <= limit * eigenvalues.max()
     }
-    let normal = normal / length;
-    let n = points_world.len() as f64;
-    let (sum, sum_sq) = points_world.iter().fold((0.0, 0.0), |(sum, sum_sq), &p| {
-        let height = (Vec3F64::from(p) - centroid).dot(normal);
-        (sum + height, sum_sq + height * height)
-    });
-    sum_sq / n - (sum / n).powi(2) <= FLAT_THICKNESS.powi(2) * widest.dot(widest)
 }
 
 /// Prepare the mapping from world points to barycentric weights.

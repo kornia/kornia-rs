@@ -1,7 +1,7 @@
 //! RANSAC-based robust wrapper for PnP solvers.
 
 use super::ap3p::solve_ap3p_multi_into;
-use super::epnp::{is_flat, select_control_points, solve_epnp, solve_spatial};
+use super::epnp::{is_flat, solve_epnp, solve_spatial};
 use super::ops::{intrinsics_as_vectors, project_sq_error, vec2_is_finite, vec3_is_finite};
 use super::p3p::solve_p3p_multi_into;
 use super::refine::refine_pose_lm;
@@ -1480,13 +1480,11 @@ impl Problem for PnpProblem<'_> {
             }
             PnPMethod::EPnP(_) | PnPMethod::EPnPDefault => {
                 self.candidates.clear();
-                let cw = select_control_points(&self.w_min);
-                if is_flat(&self.w_min, &cw) {
+                if is_flat(&self.w_min) {
                     self.fit_flat_sample(sample);
                     return;
                 }
                 match solve_spatial(
-                    &cw,
                     &self.w_min,
                     &self.i_min,
                     self.k,
@@ -1533,21 +1531,31 @@ impl Problem for PnpProblem<'_> {
 impl PnpProblem<'_> {
     /// Solve the flat EPnP sample in `w_min` and `i_min` with SQPnP. With an outlier in the sample
     /// SQPnP takes five times as long as EPnP, so screen the sample first: a P3P pose of three
-    /// points must bring the fourth within [`EPNP_SAMPLE_REPROJECTION_FACTOR`] thresholds.
+    /// points must bring the fourth within [`EPNP_SAMPLE_REPROJECTION_FACTOR`] thresholds. Four
+    /// matches in all are one sample: solve it unscreened on the first draw, the others repeat it.
     fn fit_flat_sample(&mut self, sample: &[usize]) {
+        let matches = match &self.valid_sampleable {
+            Some(valid) => valid.iter().filter(|&&valid| valid).count(),
+            None => self.world.len(),
+        };
+        let only_sample = matches == EPNP_MIN_SAMPLE_SIZE;
+        if only_sample && self.minimal_fits > 1 {
+            return;
+        }
         let bound = EPNP_SAMPLE_REPROJECTION_FACTOR.powi(2) * self.threshold_sq;
         let mut poses = std::mem::take(&mut self.candidates);
-        let plausible = (0..EPNP_MIN_SAMPLE_SIZE).any(|fourth| {
-            let triangle = [1, 2, 3].map(|i| (fourth + i) % EPNP_MIN_SAMPLE_SIZE);
-            let world = triangle.map(|i| self.w_min[i]);
-            let image = triangle.map(|i| self.i_min[i]);
-            // An error, for three points on a line, leaves `poses` empty.
-            let _ = solve_p3p_multi_into(&world, &image, self.k, &mut poses);
-            poses.iter().any(|pose| {
-                self.squared_error(pose, sample[fourth])
-                    .is_some_and(|error| f64::from(error) <= bound)
-            })
-        });
+        let plausible = only_sample
+            || (0..EPNP_MIN_SAMPLE_SIZE).any(|fourth| {
+                let triangle = [1, 2, 3].map(|i| (fourth + i) % EPNP_MIN_SAMPLE_SIZE);
+                let world = triangle.map(|i| self.w_min[i]);
+                let image = triangle.map(|i| self.i_min[i]);
+                // An error, for three points on a line, leaves `poses` empty.
+                let _ = solve_p3p_multi_into(&world, &image, self.k, &mut poses);
+                poses.iter().any(|pose| {
+                    self.squared_error(pose, sample[fourth])
+                        .is_some_and(|error| f64::from(error) <= bound)
+                })
+            });
         poses.clear();
         if plausible {
             poses.extend(solve_sqpnp(&self.w_min, &self.i_min, self.k, None).ok());

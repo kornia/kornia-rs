@@ -45,7 +45,7 @@
 //! The cost weights each match by its depth, so it is not the reprojection error. Pass the pose to
 //! [`refine_pose_lm`](crate::pnp::refine_pose_lm) to minimize that.
 
-use super::ops::{vec2_is_finite, vec3_is_finite};
+use super::ops::{centroid_and_covariance, vec2_is_finite, vec3_is_finite};
 use super::ransac::undistort_point_polynomial;
 use super::refine::compute_rmse;
 use super::{PnPError, PnPResult, PnPSolver};
@@ -61,9 +61,9 @@ const ROUNDING_STEPS: f64 = 4.0;
 const MAX_STEPS: usize = 50;
 /// A search has converged once a step changes the rotation matrix by less than this.
 const STEP_TOL: f64 = 1e-8;
-/// Points are flat when their RMS distance from the best plane is below this fraction of their
-/// RMS radius.
-const FLAT_THICKNESS: f64 = 0.1;
+/// Also try the mirrored tilt when the RMS distance of the points from their best plane is below
+/// this fraction of their RMS radius.
+const MIRROR_MAX_THICKNESS: f64 = 0.1;
 /// Largest standard deviation (radians) of the rotation, estimated from the residuals, at which
 /// the points still determine it.
 const MAX_ROTATION_STD: f64 = 0.5;
@@ -253,25 +253,16 @@ fn world_frame(points: &[Vec3AF32]) -> Result<WorldFrame, PnPError> {
         return Err(invalid("fewer than four different world points"));
     }
 
-    let n = points.len() as f64;
-    // In `f32` the centroid of 500 points 1 km from the origin is off by 0.6 mm.
-    let sum = points
-        .iter()
-        .fold(Vec3F64::ZERO, |sum, &p| sum + Vec3F64::from(p));
-    let centroid = sum / n;
-    let scatter = points.iter().fold(Matrix3::zeros(), |scatter, &p| {
-        let d = Vector3::from(Vec3F64::from(p) - centroid);
-        scatter + d * d.transpose() / n
-    });
-    let eigen = scatter.symmetric_eigen();
+    let (centroid, covariance) = centroid_and_covariance(points);
+    let eigen = covariance.symmetric_eigen();
     let (thinnest, thickness) = eigen.eigenvalues.argmin();
     // The middle eigenvalue is about the squared RMS distance from the best line.
     let middle = eigen.eigenvalues.sum() - eigen.eigenvalues.max() - thickness;
     if middle <= floor * floor {
         return Err(invalid("the world points lie on a line"));
     }
-    let variance = scatter.trace();
-    let is_flat = thickness < FLAT_THICKNESS.powi(2) * variance;
+    let variance = covariance.trace();
+    let is_flat = thickness < MIRROR_MAX_THICKNESS.powi(2) * variance;
     Ok(WorldFrame {
         centroid,
         scale: variance.sqrt(),
