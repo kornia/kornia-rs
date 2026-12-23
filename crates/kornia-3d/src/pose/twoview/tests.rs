@@ -2076,8 +2076,9 @@ fn two_view_uses_the_epipolar_pose_when_homography_ransac_fails() {
 }
 
 /// When the homography wins but none of its poses is unambiguous, the estimate
-/// returns the epipolar pose. On the MH01 matches the minimal-sample
-/// homography of seed 2, forced to win, ends in `AmbiguousCheirality`.
+/// returns the epipolar pose if a tied one is close to it. On the MH01 matches
+/// the homography of seed 5, forced to win, ends in `AmbiguousCheirality`, 1°
+/// and 14° from the epipolar pose.
 #[test]
 fn two_view_falls_back_to_the_epipolar_pose_when_the_homography_is_ambiguous() {
     let pts1: Vec<Vec2F64> = MH01_ORB_MATCHES
@@ -2097,9 +2098,7 @@ fn two_view_falls_back_to_the_epipolar_pose_when_the_homography_is_ambiguous() {
         TwoViewEstimator::builder()
             .homography_ransac(RansacParams {
                 min_inliers: 8,
-                threshold: 4.0,
-                random_seed: Some(2),
-                refit: false,
+                random_seed: Some(5),
                 ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
             })
             .homography_inlier_ratio(homography_inlier_ratio)
@@ -2208,6 +2207,118 @@ fn two_view_on_a_plane_reports_the_ambiguous_homography() {
             matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
             "±{noise_px} px: expected AmbiguousCheirality, got {result:?}"
         );
+    }
+}
+
+/// Forward motion towards a plane with 240 wrong matches out of 400: the
+/// homography's two best poses tie, and enough wrong matches fit the epipolar
+/// model by chance to pass the off-plane count. Its pose is far from both tied
+/// poses, so the estimate reports the ambiguity. Falling back returns a pose 118°
+/// (seed 6) or 41° (seed 13) off in translation direction.
+#[test]
+fn two_view_on_a_plane_rejects_an_epipolar_pose_far_from_the_homography_poses() {
+    for seed in [6, 13] {
+        let mut s = plane_scene(seed, 3.0, Vec3F64::new(0.0, 0.0, 0.4), 0.3);
+        let mut lcg = seed;
+        let mut random = || Vec2F64::new(1000.0 * lcg_next(&mut lcg), 800.0 * lcg_next(&mut lcg));
+        for _ in 0..200 {
+            s.x1.push(random());
+            s.x2.push(random());
+        }
+        let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
+        assert!(
+            matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
+            "seed {seed}: expected AmbiguousCheirality, got {result:?}"
+        );
+    }
+}
+
+/// A camera drives towards a wall while the vehicle ahead pulls away and turns by
+/// 4°. The homography follows the wall and its two best poses tie; the epipolar
+/// model follows the vehicle, whose rotation is close to the wall's and whose
+/// translation is the opposite. The estimate reports the ambiguity instead of
+/// the vehicle's pose.
+///
+/// Decomposing the wall's homography also gives that opposite translation, with
+/// every point behind the cameras, so only the tied poses may accept a pose.
+#[test]
+fn two_view_rejects_an_epipolar_pose_with_the_opposite_translation() {
+    let motion = |turn_deg: f64, z: f64| {
+        let (s, c) = turn_deg.to_radians().sin_cos();
+        let r = Mat3F64::from_cols_array(&[c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c]);
+        (r, Vec3F64::new(0.0, 0.0, z))
+    };
+    let (wall, vehicle) = (motion(3.0, -0.4), motion(7.0, 0.4));
+    let k = Mat3F64::from_cols_array(&[1000.0, 0.0, 0.0, 0.0, 1000.0, 0.0, 500.0, 400.0, 1.0]);
+    let mut lcg = 1;
+    let mut project = |p: Vec3F64| {
+        let q = k * p;
+        let mut jitter = |x: f64| x + 0.4 * lcg_next(&mut lcg) - 0.2;
+        Vec2F64::new(jitter(q.x / q.z), jitter(q.y / q.z))
+    };
+    let mut lcg = 2;
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    for i in 0..212 {
+        let mut uniform = || lcg_next(&mut lcg);
+        let (u, v) = (2.0 * uniform() - 1.0, 2.0 * uniform() - 1.0);
+        let (p, (r, t)) = if i < 100 {
+            (
+                Vec3F64::new(2.0 * u, 1.5 * v, 5.0 + 0.4 * u + 0.15 * v),
+                wall,
+            )
+        } else {
+            (Vec3F64::new(u, 0.8 * v, 2.5 + uniform()), vehicle)
+        };
+        x1.push(project(p));
+        x2.push(project(r * p + t));
+    }
+
+    let builder =
+        || TwoViewEstimator::builder().epipolar_solver(EssentialNister5ptSolver::default());
+    let epipolar = builder()
+        .homography_inlier_ratio(f64::INFINITY)
+        .build()
+        .estimate(&x1, &x2, &k, &k)
+        .expect("the vehicle's pose");
+    assert!(poses_agree(
+        &epipolar.rotation,
+        &epipolar.translation,
+        &vehicle.0,
+        &vehicle.1
+    ));
+    assert!(poses_agree(
+        &epipolar.rotation,
+        &-epipolar.translation,
+        &wall.0,
+        &wall.1
+    ));
+
+    let result = builder().build().estimate(&x1, &x2, &k, &k);
+    assert!(
+        matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
+        "expected AmbiguousCheirality, got {result:?}"
+    );
+}
+
+/// Poses agree up to 5° of rotation and 20° of translation direction, whatever
+/// the translations' lengths. The opposite translation is another pose.
+#[test]
+fn poses_agree_within_both_limits() {
+    let turned = |deg: f64| {
+        let (s, c) = deg.to_radians().sin_cos();
+        let r = Mat3F64::from_cols_array(&[c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c]);
+        (r, r * Vec3F64::new(0.0, 0.0, 2.0))
+    };
+    let (r, t) = turned(0.0);
+    for (rotation_deg, translation_deg, expected) in [
+        (4.9, 19.9, true),
+        (-4.9, -19.9, true),
+        (5.1, 0.0, false),
+        (0.0, 20.1, false),
+        (0.0, 180.0, false),
+    ] {
+        let agree = poses_agree(&r, &t, &turned(rotation_deg).0, &turned(translation_deg).1);
+        assert_eq!(agree, expected, "{rotation_deg}°, {translation_deg}°");
     }
 }
 
