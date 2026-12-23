@@ -185,7 +185,7 @@ fn convert_to_vocabulary<const B: usize, M: DistanceMetric>(
     total_features: usize,
 ) -> Vocabulary<B, M> {
     let mut flat_blocks: Vec<BlockCluster<B, M>> = Vec::new();
-    flat_blocks.push(BlockCluster::default());
+    flat_blocks.push(BlockCluster::unused());
 
     let mut queue = VecDeque::new();
     queue.push_back((root, 0u32));
@@ -193,11 +193,8 @@ fn convert_to_vocabulary<const B: usize, M: DistanceMetric>(
     let mut next_free_idx = 1u32;
 
     while let Some((node, block_idx)) = queue.pop_front() {
-        let mut block = BlockCluster::default();
-        for d in block.descriptors.iter_mut() {
-            *d = M::padding();
-        }
-
+        let mut block = BlockCluster::unused();
+        let n_children = node.children.len().min(B);
         let is_leaf_layer = node.children.iter().all(|c| c.children.is_empty());
 
         if is_leaf_layer {
@@ -222,7 +219,7 @@ fn convert_to_vocabulary<const B: usize, M: DistanceMetric>(
 
             next_free_idx += B as u32;
             if flat_blocks.len() < next_free_idx as usize {
-                flat_blocks.resize(next_free_idx as usize, BlockCluster::default());
+                flat_blocks.resize(next_free_idx as usize, BlockCluster::unused());
             }
 
             for (i, child) in node.children.into_iter().enumerate() {
@@ -246,8 +243,10 @@ fn convert_to_vocabulary<const B: usize, M: DistanceMetric>(
             }
         }
 
+        block.pad_unused_slots(n_children);
+
         if block_idx as usize >= flat_blocks.len() {
-            flat_blocks.resize(block_idx as usize + 1, BlockCluster::default());
+            flat_blocks.resize(block_idx as usize + 1, BlockCluster::unused());
         }
         flat_blocks[block_idx as usize] = block;
     }
@@ -374,5 +373,28 @@ mod tests {
         let (id2, _) = vocab.transform_one(&f2);
 
         assert_ne!(id1, id2);
+    }
+
+    /// Two distinct descriptors give every node at most 2 of its 10 children. All-ones is 128 bits
+    /// from `near` and 256 from zero, so it must land on the word of `near`.
+    fn assert_all_ones_maps_to_nearest_word(max_depth: usize) -> BowResult<()> {
+        let near = Feature([0x00FF_00FF_00FF_00FF; D]);
+        let data = [[Feature([0; D]); B], [near; B]].concat();
+        let vocab = train::<B, Hamming<D>>(&data, max_depth)?;
+
+        let (word, weight) = vocab.transform_one(&Feature([u64::MAX; D]));
+        assert_eq!((word, weight), vocab.transform_one(&near));
+        assert!(weight > 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn unused_leaf_slots_never_win() -> BowResult<()> {
+        assert_all_ones_maps_to_nearest_word(1)
+    }
+
+    #[test]
+    fn unused_internal_slots_never_win() -> BowResult<()> {
+        assert_all_ones_maps_to_nearest_word(2)
     }
 }

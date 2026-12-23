@@ -16,12 +16,12 @@ use crate::cuda::resize::{
 use crate::cuda::resize_u8::{
     launch_resize_u8_bilinear_cuda, launch_resize_u8_nearest_cuda,
     launch_resize_u8_pyrdown2x_rgb_cuda, launch_resize_u8_pyrup2x_rgb_cuda,
-    launch_resize_u8_separable_cuda,
+    launch_resize_u8_separable_cuda, launch_separable,
 };
 use crate::interpolation::InterpolationMode;
 
 use super::bilinear::bilinear_axis_lut;
-use super::common::{build_xsrc_lut, pack_xw_i16, precompute_contribs};
+use super::common::{build_xsrc_lut, pack_xw_i16, precompute_contribs, XsrcLut};
 use super::nearest::nearest_axis_lut;
 
 /// Run the CUDA resize for a device-resident f32 pair.
@@ -119,13 +119,19 @@ enum U8Luts {
         yfy: CudaSlice<u32>,
     },
     Separable {
-        xsrc: CudaSlice<u16>,
+        xsrc: DeviceXsrc,
         xw: CudaSlice<i16>,
         kx: u32,
         yofs: CudaSlice<i32>,
         yw: CudaSlice<i16>,
         ky: u32,
     },
+}
+
+/// Device copy of an [`XsrcLut`].
+enum DeviceXsrc {
+    U16(CudaSlice<u16>),
+    U32(CudaSlice<u32>),
 }
 
 /// Cache key: device ordinal + everything that determines table contents.
@@ -305,9 +311,12 @@ pub(super) fn resize_fast_u8_cuda<const C: usize>(
                     precompute_contribs(src_w as usize, dst_w as usize, filt, antialias);
                 let (yofs, yw_q14, ky) =
                     precompute_contribs(src_h as usize, dst_h as usize, filt, antialias);
-                let xsrc = build_xsrc_lut(&xofs, dst_w as usize, kx, src_w as usize);
+                let xsrc = match build_xsrc_lut(&xofs, dst_w as usize, kx, src_w as usize) {
+                    XsrcLut::U16(host) => DeviceXsrc::U16(htod(stream, &host)?),
+                    XsrcLut::U32(host) => DeviceXsrc::U32(htod(stream, &host)?),
+                };
                 Ok(U8Luts::Separable {
-                    xsrc: htod(stream, &xsrc)?,
+                    xsrc,
                     xw: htod(stream, &pack_xw_i16(&xw_q14))?,
                     kx: kx as u32,
                     yofs: htod(stream, &yofs)?,
@@ -327,10 +336,16 @@ pub(super) fn resize_fast_u8_cuda<const C: usize>(
             else {
                 unreachable!("cache key encodes the mode")
             };
-            launch_resize_u8_separable_cuda(
-                ctx, stream, s, d, src_w, src_h, dst_w, dst_h, C as u32, xsrc, xw, *kx, yofs, yw,
-                *ky, None,
-            )
+            match xsrc {
+                DeviceXsrc::U16(xsrc) => launch_resize_u8_separable_cuda(
+                    ctx, stream, s, d, src_w, src_h, dst_w, dst_h, C as u32, xsrc, xw, *kx, yofs,
+                    yw, *ky, None,
+                ),
+                DeviceXsrc::U32(xsrc) => launch_separable(
+                    ctx, stream, s, d, src_w, src_h, dst_w, dst_h, C as u32, xsrc, xw, *kx, yofs,
+                    yw, *ky, None,
+                ),
+            }
             .map_err(err)
         }
         super::ResizeU8Path::PyrDown2xRgb | super::ResizeU8Path::PyrUp2xRgb => {
@@ -344,6 +359,8 @@ pub(super) fn resize_fast_u8_cuda<const C: usize>(
 #[cfg(test)]
 mod tests {
     use crate::cuda::color::test_utils::{default_stream, pattern_f32, pattern_u8};
+    use crate::cuda::resize::CudaResizeError;
+    use crate::cuda::resize_u8::launch_resize_u8_separable_cuda;
     use crate::interpolation::InterpolationMode;
     use crate::resize::{resize, resize_fast_u8_aa};
     use kornia_image::{Image, ImageError, ImageSize};
@@ -424,6 +441,63 @@ mod tests {
                 assert_u8_device_equals_host::<4>((100, 80), (47, 33), mode, antialias);
             }
         }
+    }
+
+    /// Columns past 65,535 need the 32-bit column table. The narrow call first
+    /// caches the 16-bit kernel of the same tap count.
+    #[test]
+    fn u8_separable_wide_source_device_equals_host() {
+        for mode in [InterpolationMode::Bicubic, InterpolationMode::Lanczos] {
+            for sw in [1000, 65_536, 65_538, 70_000] {
+                let (s, d) = ((sw, 5), (sw / 2, 4));
+                assert_u8_device_equals_host::<1>(s, d, mode, true);
+                assert_u8_device_equals_host::<3>(s, d, mode, true);
+            }
+            // More than 32 taps: the runtime tap loop.
+            assert_u8_device_equals_host::<1>((70_000, 5), (1000, 4), mode, true);
+            assert_u8_device_equals_host::<3>((70_000, 5), (1000, 4), mode, true);
+        }
+    }
+
+    /// The public launcher takes a `u16` column table: it refuses a source the
+    /// table cannot address, or one that is too short, and leaves `dst` alone.
+    #[test]
+    fn u8_separable_launcher_rejects_bad_source() -> Result<(), Box<dyn std::error::Error>> {
+        let stream = default_stream();
+        let launch = |src_w: usize, len: usize| -> Result<_, Box<dyn std::error::Error>> {
+            let mut src = vec![200u8; src_w];
+            src[65_535] = 100;
+            let src = stream.clone_htod(&src[..len])?;
+            let mut dst = stream.clone_htod(&[7u8; 2])?;
+            let res = launch_resize_u8_separable_cuda(
+                stream.context(),
+                &stream,
+                &src,
+                &mut dst,
+                src_w as u32,
+                1,
+                2,
+                1,
+                1,
+                &stream.clone_htod(&[0u16, u16::MAX])?,
+                &stream.clone_htod(&[1i16 << 14; 2])?,
+                1,
+                &stream.clone_htod(&[0i32])?,
+                &stream.clone_htod(&[1i16 << 14])?,
+                1,
+                None,
+            );
+            Ok((res, stream.clone_dtoh(&dst)?))
+        };
+        let (res, dst) = launch(1 << 16, 1 << 16)?;
+        res?;
+        assert_eq!(dst, [200, 100]);
+        for (src_w, len) in [(65_537, 65_537), (65_536, 65_535)] {
+            let (res, dst) = launch(src_w, len)?;
+            assert!(matches!(res, Err(CudaResizeError::Cuda(_))), "{res:?}");
+            assert_eq!(dst, [7; 2]);
+        }
+        Ok(())
     }
 
     /// Extreme antialiased downscale: tall kernels (ksize grows with the

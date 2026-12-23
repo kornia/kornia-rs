@@ -53,7 +53,8 @@ pub struct OptimizerResult {
 /// Reason why the optimizer terminated.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TerminationReason {
-    /// Converged: cost change below tolerance
+    /// Converged: the last cost decrease, or the one still predicted, is below `cost_tolerance`; or
+    /// the step is shorter than 1e-6, which strong damping can also cause
     CostConverged,
     /// Converged: gradient norm below tolerance
     GradientConverged,
@@ -76,7 +77,12 @@ pub struct LevenbergMarquardt {
     pub lambda_factor: f32,
     /// Maximum number of iterations
     pub max_iterations: usize,
-    /// Convergence threshold for cost change
+    /// Relative cost decrease below which the solve has converged.
+    ///
+    /// An accepted step is judged by the decrease it made. A rejected step is always undone; it
+    /// ends the solve only if the linearized problem predicts a decrease below this value, damping
+    /// does not dominate the step, and rounding can explain the cost increase. Zero, a negative
+    /// value or NaN disables both tests; the gradient and step-size tests still apply.
     pub cost_tolerance: f32,
     /// Convergence threshold for gradient norm
     pub gradient_tolerance: f32,
@@ -107,6 +113,12 @@ pub struct OptimizerState {
 impl LevenbergMarquardt {
     /// Minimum step norm threshold. Steps smaller than this are considered zero.
     const STEP_SIZE_TOLERANCE: f32 = 1e-6;
+    /// Largest relative cost increase that rounding can explain: about `sqrt(f32::EPSILON)`. Each
+    /// residual is a small difference of large values, so its rounding error is relative to those
+    /// values and not to the cost. In pose-only bundle adjustment, with its `f32` projection, image
+    /// coordinates of a few hundred pixels and 20 points, the cost of a solved pose moves by up to
+    /// 145 `EPSILON` for 1 px residuals and 1505 for 0.1 px.
+    const COST_ROUNDING: f32 = 2896.0 * f32::EPSILON;
 
     pub fn optimize(&self, problem: &mut Problem) -> Result<OptimizerResult, OptimizerError> {
         self.optimize_with_callback(problem, |_problem, _state| true)
@@ -203,34 +215,34 @@ impl LevenbergMarquardt {
             // Apply step and compute new cost (also returns snapshot for reverting)
             let (new_cost, snapshot) = self.apply_step(problem, var_names, &delta)?;
 
-            let cost_change = current_cost - new_cost;
-            let relative_cost_change = if current_cost > 0.0 {
-                cost_change.abs() / current_cost
-            } else {
-                cost_change.abs()
-            };
+            iterations += 1;
 
-            if relative_cost_change < self.cost_tolerance {
+            // An infinite or NaN trial cost is not a decrease.
+            let last_step_accepted = new_cost < current_cost;
+            let converged = if last_step_accepted {
+                let relative_decrease = (current_cost - new_cost) / current_cost;
+                current_cost = new_cost;
+                relative_decrease < self.cost_tolerance
+            } else {
+                self.revert_step(problem, var_names, snapshot)?;
+                // Rounding decided the sign of the cost change and no decrease worth having is
+                // left. Both comparisons are false for NaN.
+                new_cost - current_cost <= Self::COST_ROUNDING * current_cost
+                    && undamped_decrease(&jtr, &delta, lambda)
+                        .is_some_and(|left| left < self.cost_tolerance * current_cost)
+            };
+            if converged {
                 return Ok(OptimizerResult {
-                    final_cost: new_cost,
-                    iterations: iterations + 1,
+                    final_cost: current_cost,
+                    iterations,
                     termination_reason: TerminationReason::CostConverged,
                 });
             }
 
-            let mut last_step_accepted = false;
-            if cost_change > 0.0 {
-                // Step improved cost: accept it and decrease lambda
-                current_cost = new_cost;
+            if last_step_accepted {
                 lambda = (lambda / self.lambda_factor).max(1e-10);
-                last_step_accepted = true;
-                iterations += 1;
             } else {
-                // Step increased cost: reject it and increase lambda
-                self.revert_step(problem, var_names, snapshot)?;
                 lambda *= self.lambda_factor;
-                iterations += 1;
-
                 if lambda > self.lambda_max {
                     return Ok(OptimizerResult {
                         final_cost: current_cost,
@@ -347,6 +359,18 @@ impl LevenbergMarquardt {
 
         Ok(())
     }
+}
+
+/// The cost decrease the linearized problem predicts for the step `δ`, or `None` if damping
+/// dominates the step.
+///
+/// `(H + λI) δ = -g` with `H = JᵀJ` and `g = Jᵀr`, so the linearized cost falls by
+/// `-2gᵀδ - δᵀHδ = -gᵀδ + λ‖δ‖²`. Damping dominates when `λ‖δ‖² > δᵀHδ`; such a step predicts a
+/// small decrease wherever it starts, which says nothing about the distance to the minimum.
+fn undamped_decrease(gradient: &DVecF32, step: &DVecF32, lambda: f32) -> Option<f32> {
+    let descent = -gradient.dot(step);
+    let damping = lambda * step.dot(step);
+    (2.0 * damping <= descent).then_some(descent + damping)
 }
 
 #[cfg(test)]

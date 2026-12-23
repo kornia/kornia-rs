@@ -17,9 +17,17 @@ mod impl_f32 {
     const GAMMA: f32 = 5.828_427_3;
     const CSTAR: f32 = 0.923_879_5;
     const SSTAR: f32 = 0.382_683_43;
-    const SVD3_EPSILON: f32 = 1e-6;
-    const JACOBI_TOLERANCE: f32 = 1e-6;
-    const MAX_SWEEPS: usize = 4;
+    // Length of an entry pair below which the QR step does not rotate it. It can
+    // be this small because `svd3` scales the largest entry near 1, and its square
+    // is still a normal `f32`.
+    const SVD3_EPSILON: f32 = 1e-12;
+    // The Jacobi sweeps stop once every off-diagonal of AᵀA is below this times
+    // the geometric mean of its two diagonal entries. A test against the whole
+    // diagonal would leave a small block next to a large value unresolved.
+    const JACOBI_TOLERANCE: f32 = 1e-5;
+    // With 4, about 1 % of random matrices stop before they converge, with
+    // singular values off by up to ~1e-4 of σ1.
+    const MAX_SWEEPS: usize = 5;
 
     #[derive(Debug, Clone)]
     /// A simple symmetric 3x3 Matrix class (contains no storage for (0, 1) (0, 2) and (1, 2)
@@ -250,13 +258,18 @@ mod impl_f32 {
             conjugate_yz(&mut s, &mut q);
             conjugate_xz(&mut s, &mut q);
 
-            let off_diag_norm_sq = s.m_10 * s.m_10 + s.m_20 * s.m_20 + s.m_21 * s.m_21;
-            if off_diag_norm_sq < JACOBI_TOLERANCE {
+            let tol_sq = JACOBI_TOLERANCE * JACOBI_TOLERANCE;
+            if s.m_10 * s.m_10 <= tol_sq * (s.m_00 * s.m_11)
+                && s.m_20 * s.m_20 <= tol_sq * (s.m_00 * s.m_22)
+                && s.m_21 * s.m_21 <= tol_sq * (s.m_11 * s.m_22)
+            {
                 break;
             }
         }
         // Convert quaternion to matrix using Mat3AF32 which has from_quat, then convert to Mat3F32
-        let mat3a = Mat3AF32::from_quat(q);
+        // Givens parameters of columns ~1e-10 of the largest one are subnormal and
+        // lose precision, which leaves `q` off unit length.
+        let mat3a = Mat3AF32::from_quat(q.normalize());
         let x_axis_a = mat3a.x_axis();
         let y_axis_a = mat3a.y_axis();
         let z_axis_a = mat3a.z_axis();
@@ -458,11 +471,59 @@ mod impl_f32 {
         QR3 { q, r }
     }
 
+    /// Power of two that brings the largest entry of `a` near 1, and its inverse.
+    ///
+    /// Scaling by them only changes exponents, so it adds no rounding error, except
+    /// that entries far below the largest one can underflow to zero.
+    #[inline(always)]
+    fn power_of_two_scale(a: &Mat3F32) -> (f32, f32) {
+        // Without the sign bit, float bits order like magnitudes.
+        let max_bits = a
+            .to_cols_array()
+            .iter()
+            .fold(0, |m: u32, x| m.max(x.to_bits() & 0x7fff_ffff));
+        // The clamp keeps both factors normal, also for zero, subnormal and
+        // non-finite entries.
+        let exponent = (max_bits >> 23).clamp(1, 253);
+        (
+            f32::from_bits((254 - exponent) << 23),
+            f32::from_bits(exponent << 23),
+        )
+    }
+
+    /// SVD of a 3x3 matrix: `a = U * S * V^T`.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - The matrix to decompose.
+    ///
+    /// # Returns
+    ///
+    /// An [`SVD3Set`] with orthonormal `U`, a rotation `V` (determinant +1) and
+    /// `S` holding the singular values on its diagonal, non-negative and in
+    /// descending order up to rounding. The singular values are accurate to ~1e-6
+    /// of the largest one, σ1, on random input. `S` is the R factor of a QR step,
+    /// so its off-diagonal entries are not exactly zero: on random input they are
+    /// ~1e-6 of σ1 on average and ~1e-5 at most, and up to ~1e-3 on
+    /// ill-conditioned input.
+    ///
+    /// The accuracy does not depend on the scale of `a`, as long as its largest
+    /// entry is a normal `f32`. It does depend on the conditioning: V comes from
+    /// AᵀA, so in general singular values below ~1e-3 of σ1 keep few correct digits. A singular value above `f32::MAX` is returned as infinity.
+    ///
+    /// # Errors
+    ///
+    /// This function is infallible.
     pub fn svd3(a: &Mat3F32) -> SVD3Set {
-        let at_a = a.transpose() * *a;
+        // The Givens and QR steps square entries and compare them with absolute
+        // thresholds, so they need an input near 1. U and V do not depend on the
+        // scale, and S scales back.
+        let (scale, inv_scale) = power_of_two_scale(a);
+        let a = *a * scale;
+        let at_a = a.transpose() * a;
         let mut v = jacobi_eigenanalysis(Symmetric3x3::from_mat3x3(&at_a));
         // Compute B = A * V
-        let mut b = *a * v;
+        let mut b = a * v;
 
         // Sort the singular values
         sort_singular_values(&mut b, &mut v);
@@ -491,7 +552,7 @@ mod impl_f32 {
         s_x.x = s_x.x.abs();
         s_y.y = s_y.y.abs();
         s_z.z = s_z.z.abs();
-        s = Mat3F32::from_cols(s_x, s_y, s_z);
+        s = Mat3F32::from_cols(s_x, s_y, s_z) * inv_scale;
 
         // Return the SVD result
         SVD3Set { u, s, v }
@@ -915,8 +976,8 @@ mod tests {
     const TEST_EPSILON_F32: f32 = 1e-5;
     const TEST_EPSILON_F32_STRICT: f32 = 1e-6;
     const TEST_EPSILON_F64: f64 = 1e-10;
-    const TEST_S_OFF_DIAGONAL_F32: f32 = 1e-2;
-    const TEST_SINGULAR_VALUE_F32: f32 = 1e-4;
+    const TEST_S_OFF_DIAGONAL_F32: f32 = 5e-5;
+    const TEST_SINGULAR_VALUE_F32: f32 = 2e-6;
 
     fn verify_svd_properties_f32(a: &Mat3F32, svd: &SVD3SetF32, epsilon: f32) {
         let u = *svd.u();
@@ -1118,6 +1179,67 @@ mod tests {
             let values: [f32; 9] = std::array::from_fn(|_| next());
             assert_s_matches_reference_f32(&Mat3F32::from_cols_array(&values));
         }
+    }
+
+    #[test]
+    fn test_svd3_f32_s_is_diagonal_after_five_sweeps() {
+        // Not converged after 4 sweeps: σ2 is then 1.56666 instead of 1.56716.
+        let a = Mat3F32::from_cols_array(&[2.0, -2.0, -2.0, 2.0, -1.0, 0.0, 2.0, -1.0, 0.0]);
+        assert_s_matches_reference_f32(&a);
+    }
+
+    #[test]
+    fn test_svd3_f32_accuracy_is_scale_independent() {
+        // A = U · diag(σ) · Vᵀ with known rotations, so the singular values are
+        // known independently of the solver. Built in f64, then rounded.
+        let u = Mat3F64::from_quat(QuatF64::from_xyzw(0.3, -0.5, 0.2, 0.8).normalize());
+        let v = Mat3F64::from_quat(QuatF64::from_xyzw(-0.6, 0.1, 0.4, 0.7).normalize());
+        for sigma in [[3.0, 2.0, 0.5], [3.0, 2.0, 0.0]] {
+            let a = u * Mat3F64::from_diagonal(Vec3F64::from_array(sigma)) * v.transpose();
+            for scale in [1e-37, 1e-20, 1e-6, 1e-2, 1.0, 1e3, 1e12, 1e20, 1e37] {
+                let m = Mat3F32::from_cols_array(&(a * scale).to_cols_array().map(|x| x as f32));
+                let svd = svd3_f32(&m);
+                // S must be diagonal: reconstruction alone holds for any orthonormal V.
+                let expected = Mat3F64::from_diagonal(Vec3F64::from_array(sigma)).to_cols_array();
+                for (got, want) in svd.s().to_cols_array().iter().zip(expected) {
+                    let err = (*got as f64 / scale - want).abs() / sigma[0];
+                    assert!(err < 1e-6, "scale {scale:e}: S = {:?}", svd.s());
+                }
+                let usv = *svd.u() * *svd.s() * svd.v().transpose();
+                for (got, want) in usv.to_cols_array().iter().zip(m.to_cols_array()) {
+                    let err = (got - want).abs() as f64 / (sigma[0] * scale);
+                    assert!(err < 2e-6, "scale {scale:e}: reconstruction error {err:e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_svd3_f32_resolves_small_block_next_to_large_value() {
+        // The 2x2 block has singular values (0.3 ± √0.05) / 2. The second scale
+        // puts it below 1e-6 of the largest value.
+        for (large, block) in [(1024.0, 1.0), (1e3, 1e-3)] {
+            let (a, b) = (0.1 * block, 0.2 * block);
+            let m = Mat3F32::from_cols_array(&[large, 0.0, 0.0, 0.0, a, a, 0.0, a, b]);
+            let s = *svd3_f32(&m).s();
+            let expected = [large, 0.261_803_4 * block, 0.038_196_6 * block];
+            for (i, want) in expected.into_iter().enumerate() {
+                assert!((s.col(i)[i] - want).abs() < 1e-5 * want, "S = {s:?}");
+            }
+            assert!(s.col(2)[1].abs() < 1e-4 * block, "S = {s:?}");
+        }
+    }
+
+    #[test]
+    fn test_svd3_f32_v_is_a_rotation_for_tiny_columns() {
+        // Two columns ~1e-12 of the first: their entries of AᵀA square to subnormals.
+        let a = Mat3F32::from_cols_array(&[1e6, 0.0, 0.0, 0.0, 2e-6, 1e-6, 0.0, 1e-6, 3e-6]);
+        let v = *svd3_f32(&a).v();
+        let vtv = (v.transpose() * v).to_cols_array();
+        for (got, want) in vtv.iter().zip(Mat3F32::IDENTITY.to_cols_array()) {
+            assert!((got - want).abs() < 1e-6, "VᵀV = {vtv:?}");
+        }
+        assert!((v.determinant() - 1.0).abs() < 1e-6);
     }
 
     #[test]

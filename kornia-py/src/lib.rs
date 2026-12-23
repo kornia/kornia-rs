@@ -202,7 +202,7 @@ pub fn icp_vanilla_deprecated(
         "kornia_rs.icp_vanilla is deprecated. Use kornia_rs.k3d.icp_vanilla.",
     )?;
 
-    icp::icp_vanilla(source, target, initial_rot, initial_trans, criteria)
+    icp::icp_vanilla(py, source, target, initial_rot, initial_trans, criteria)
 }
 
 // IO
@@ -367,6 +367,8 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let algebra_mod = PyModule::new(py, "algebra")?;
     algebra_mod.add_class::<algebra::PyVec3F32>()?;
     algebra_mod.add_class::<algebra::PyVec3F64>()?;
+    algebra_mod.add_class::<algebra::PyMat3F32>()?;
+    algebra_mod.add_class::<algebra::PyMat3F64>()?;
     m.add_submodule(&algebra_mod)?;
 
     // Deprecated root-level functions
@@ -468,6 +470,12 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     io_mod.add_class::<PyImageDecoder>()?;
     #[cfg(feature = "turbojpeg")]
     io_mod.add_class::<PyImageEncoder>()?;
+    #[cfg(feature = "gstreamer")]
+    io_mod.add_class::<io::video::PyVideoReader>()?;
+    #[cfg(feature = "gstreamer")]
+    io_mod.add_class::<io::video::PyImageFormat>()?;
+    #[cfg(feature = "gstreamer")]
+    io_mod.add_class::<io::video::PyStreamerState>()?;
     m.add_submodule(&io_mod)?;
 
     // Imgproc submodule

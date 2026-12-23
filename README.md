@@ -12,7 +12,7 @@ English | [简体中文](README.zh-CN.md)
 
 The `kornia` crate is a low-level computer vision library for [Rust](https://www.rust-lang.org/) 🦀
 
-Fast, thread-safe image I/O and processing with a single API that runs on the CPU or an NVIDIA GPU — the same `Image` and operators dispatch on where the data lives. It hands results to PyTorch and TensorRT with no host copy (DLPack, CUDA Array Interface), and fuses a camera frame into a normalized model input in one CUDA kernel — built for real-time pipelines.
+Fast, [thread-safe](#-python) image I/O and processing with a single API that runs on the CPU or an NVIDIA GPU — the same `Image` and operators dispatch on where the data lives. It hands results to PyTorch and TensorRT with no host copy (DLPack, CUDA Array Interface), and fuses a camera frame into a normalized model input in one CUDA kernel — built for real-time pipelines.
 
 ## 📚 Table of Contents
 
@@ -57,7 +57,7 @@ Goodbyte!
 
 ## Features
 
-- 🦀 Written in [Rust](https://www.rust-lang.org/): memory- and thread-safe, no GIL — usable from the free-threaded Python build.
+- 🦀 Written in [Rust](https://www.rust-lang.org/): memory- and thread-safe, no GIL — usable from the free-threaded Python build, with [one rule for shared NumPy arrays](#-python).
 - ⚡ Fast image I/O and processing: libjpeg-turbo decoding and SIMD (NEON/AVX2) kernels.
 - 🎯 One API, CPU or GPU: the same `Image` and operators dispatch on residency — no separate GPU types.
 - 🔌 Zero-copy ML interop: DLPack and `__cuda_array_interface__` to and from PyTorch, plus numpy views.
@@ -112,7 +112,7 @@ pip install kornia-rs
 
 A subset of the full rust API is exposed. See the [kornia documentation](https://kornia.readthedocs.io/en/stable/) for more detail about the API for python functions and objects exposed by the `kornia-rs` Python module.
 
-The `kornia-rs` library is thread-safe for use under the free-threaded Python build.
+You can call `kornia-rs` functions from several threads at once, also under the free-threaded Python build. Objects that change while they work, such as the TSDF volumes and the augmentations, need one object per thread. Most functions read NumPy arrays and the pixels of an `Image` in place and release the GIL while they work. Until a call returns, no other thread may write to its inputs (for an `Image`, also not through `img.data`, `memoryview(img)` or DLPack), resize its input arrays, or use its `out=` array.
 
 Prebuilt wheels are published on PyPI for Linux, macOS, and Windows. Installing from the source distribution (`sdist`) requires a current stable Rust toolchain, a C compiler, `nasm`, and `cmake`, and builds CPU-only by default (GPU/CUDA support is enabled in the published Linux wheels).
 
