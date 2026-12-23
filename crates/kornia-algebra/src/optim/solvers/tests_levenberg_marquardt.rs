@@ -119,10 +119,9 @@ fn a_step_lost_in_rounding_converges_unless_the_tolerance_disables_it() {
     }
 }
 
-/// The slope promises a decrease the cost never shows. At first the predicted decrease is
-/// large; later damping makes it small. Neither is cost convergence. `lambda_max` ends the
-/// solve here: with the default of 1e10, damping would first shrink the step below the step
-/// tolerance, which counts as convergence.
+/// The slope promises a decrease the cost never shows. At first the predicted
+/// decrease is large; later damping makes it small. Neither is cost convergence.
+/// `lambda_max` ends the solve here.
 #[test]
 fn a_rejected_step_with_decrease_left_is_not_convergence() {
     let optimizer = LevenbergMarquardt {
@@ -150,4 +149,44 @@ fn a_rise_beyond_rounding_is_not_convergence() {
     let (result, x, _) = solve(&optimizer, step_up, 0.0);
     assert_eq!(result.termination_reason, TerminationReason::MaxIterations);
     assert_eq!(x, 0.0);
+}
+#[test]
+fn step_tolerance_controls_when_the_solve_stops() {
+    let start = 5e-7_f32;
+
+    let tight = LevenbergMarquardt {
+        gradient_tolerance: 1e-12,
+        cost_tolerance: 0.0,
+        max_iterations: 1,
+        ..Default::default()
+    };
+
+    assert_eq!(tight.step_tolerance, 1e-12);
+
+    let loose = LevenbergMarquardt {
+        step_tolerance: 1e-6,
+        ..tight.clone()
+    };
+
+    let residual = |x: f32| [(x, 1.0)];
+
+    let (loose_result, loose_x, loose_states) = solve(&loose, residual, start);
+
+    let (tight_result, tight_x, _) = solve(&tight, residual, start);
+
+    assert_eq!(
+        loose_result.termination_reason,
+        TerminationReason::CostConverged
+    );
+    assert_eq!(loose_result.iterations, 0);
+    assert_eq!(loose_x, start);
+    assert_eq!(loose_result.final_cost, loose_states[0].cost);
+
+    assert_eq!(
+        tight_result.termination_reason,
+        TerminationReason::MaxIterations
+    );
+    assert_eq!(tight_result.iterations, 1);
+    assert!(tight_x.abs() < start);
+    assert!(tight_result.final_cost < loose_result.final_cost);
 }

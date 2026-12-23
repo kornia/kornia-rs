@@ -27,7 +27,6 @@ use kornia_algebra::{
 const LAMBDA_FACTOR: f64 = 10.0;
 const LAMBDA_MIN: f64 = 1e-10;
 const LAMBDA_MAX: f64 = 1e10;
-const STEP_TOLERANCE: f64 = 1e-6;
 
 /// The robust kernel and squared scale `params` select, or `None` for a kernel
 /// this solver does not implement.
@@ -362,7 +361,7 @@ pub fn refine_pose_lm_analytic(
         let delta = damped_step(h, g, lambda).ok_or_else(|| {
             PnPError::SvdFailed("damped normal equations are not positive definite".to_string())
         })?;
-        if delta.norm() < STEP_TOLERANCE {
+        if delta.norm() < f64::from(params.step_tolerance) {
             converged = true;
             break;
         }
@@ -1108,5 +1107,78 @@ mod tests {
                 [0x3d4cf2f1, 0xbca9563d, 0x3dc9cda7],
             )
         );
+    }
+    #[test]
+    fn refinement_honors_step_tolerance() {
+        let k = Mat3AF32::from_cols(
+            Vec3AF32::new(450.0, 0.0, 0.0),
+            Vec3AF32::new(0.0, 450.0, 0.0),
+            Vec3AF32::new(320.0, 240.0, 1.0),
+        );
+
+        let world = [
+            Vec3AF32::new(-0.5, -0.4, 2.0),
+            Vec3AF32::new(0.6, -0.3, 2.5),
+            Vec3AF32::new(0.1, 0.5, 3.0),
+            Vec3AF32::new(-0.3, 0.2, 1.5),
+        ];
+
+        let image: Vec<Vec2F32> = world
+            .iter()
+            .map(|p| Vec2F32::new(450.0 * p.x / p.z + 320.0, 450.0 * p.y / p.z + 240.0))
+            .collect();
+
+        let start = Vec3AF32::new(0.05, -0.02, 0.1);
+
+        let tight = LMRefineParams::default()
+            .with_max_iterations(1)
+            .with_gradient_tolerance(0.0)
+            .with_cost_tolerance(0.0)
+            .with_step_tolerance(1e-12);
+
+        let loose = tight.clone().with_step_tolerance(1.0);
+
+        for analytic in [false, true] {
+            let solve = |params: &LMRefineParams| {
+                if analytic {
+                    refine_pose_lm_analytic(
+                        &world,
+                        &image,
+                        &k,
+                        &Mat3AF32::IDENTITY,
+                        &start,
+                        params,
+                        true,
+                    )
+                } else {
+                    crate::pnp::refine_pose_lm(
+                        &world,
+                        &image,
+                        &k,
+                        &Mat3AF32::IDENTITY,
+                        &start,
+                        None,
+                        params,
+                    )
+                }
+                .unwrap()
+            };
+
+            let stopped = solve(&loose);
+            let progressed = solve(&tight);
+
+            assert_eq!(stopped.converged, Some(true), "analytic={analytic}");
+            assert_eq!(progressed.converged, Some(false), "analytic={analytic}");
+
+            assert!(
+                (stopped.translation - start).length() < 1e-6,
+                "analytic={analytic}"
+            );
+
+            assert!(
+                progressed.translation.length() < start.length(),
+                "analytic={analytic}"
+            );
+        }
     }
 }
