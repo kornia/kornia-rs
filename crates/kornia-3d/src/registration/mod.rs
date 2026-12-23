@@ -32,6 +32,7 @@ pub use correlative::{
     LikelihoodGrid2d, MAX_COORD_CELLS, MAX_GRID_CELLS,
 };
 
+mod correlative_kernels;
 mod correlative_refine;
 pub use correlative_refine::{
     correlative_refine, CorrelativeRefineParams, CorrelativeRefineResult, CorrelativeRefineScratch,
