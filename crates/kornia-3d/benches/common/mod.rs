@@ -4,6 +4,7 @@
 
 use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64, SO3F64};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
+use std::f64::consts::PI;
 
 /// Focal length of both synthetic pinhole cameras (pixels).
 pub const FOCAL_PX: f64 = 800.0;
@@ -16,6 +17,12 @@ pub const CY_PX: f64 = 240.0;
 /// rotation about the y axis.
 const ROT_Y_RAD: f64 = 0.1;
 const T_21: [f64; 3] = [0.5, 0.1, 0.2];
+
+/// A sample of the standard normal distribution.
+pub fn gaussian(rng: &mut StdRng) -> f64 {
+    let radius = (-2.0 * rng.random_range(f64::MIN_POSITIVE..1.0).ln()).sqrt();
+    radius * rng.random_range(-PI..PI).cos()
+}
 
 /// Matches between two calibrated views of a random 3D point cloud.
 pub struct TwoViewScene {

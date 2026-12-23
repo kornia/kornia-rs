@@ -35,6 +35,10 @@ name = "bench_sqpnp"
 
 [[bench]]
 harness = false
+name = "bench_up2p"
+
+[[bench]]
+harness = false
 name = "bench_ransac_driver"
 
 [[bench]]

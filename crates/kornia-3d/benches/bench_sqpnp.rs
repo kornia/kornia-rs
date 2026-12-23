@@ -17,6 +17,9 @@ use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64, SO3F64};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 use std::{f64::consts::PI, hint::black_box};
 
+mod common;
+use common::gaussian;
+
 const FOCAL_PX: f64 = 800.0;
 const CENTER_PX: [f64; 2] = [640.0, 480.0];
 const TRIALS: usize = 2000;
@@ -60,11 +63,6 @@ struct Scene {
     image: Vec<Vec2F32>,
     rotation: Mat3F64,
     noise_px: f64,
-}
-
-fn gaussian(rng: &mut StdRng) -> f64 {
-    let radius = (-2.0 * rng.random_range(f64::MIN_POSITIVE..1.0).ln()).sqrt();
-    radius * rng.random_range(-PI..PI).cos()
 }
 
 fn scene(case: &Case, rng: &mut StdRng) -> Scene {
