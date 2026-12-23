@@ -53,8 +53,9 @@ pub struct OptimizerResult {
 /// Reason why the optimizer terminated.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TerminationReason {
-    /// Converged: the last cost decrease, or the one still predicted, is below `cost_tolerance`; or
-    /// the step is shorter than 1e-6, which strong damping can also cause
+    /// Converged: the last cost decrease, or the one still predicted, is below
+    /// `cost_tolerance`; or the step is shorter than `step_tolerance`, which
+    /// strong damping can also cause.
     CostConverged,
     /// Converged: gradient norm below tolerance
     GradientConverged,
@@ -86,6 +87,9 @@ pub struct LevenbergMarquardt {
     pub cost_tolerance: f32,
     /// Convergence threshold for gradient norm
     pub gradient_tolerance: f32,
+    /// Convergence threshold for the norm of the proposed local parameter step.
+    /// Defaults to `1e-12`. Zero, a negative value or NaN disables this test.
+    pub step_tolerance: f32,
 }
 
 impl Default for LevenbergMarquardt {
@@ -97,6 +101,7 @@ impl Default for LevenbergMarquardt {
             max_iterations: 50,
             cost_tolerance: 1e-6,
             gradient_tolerance: 1e-6,
+            step_tolerance: 1e-12,
         }
     }
 }
@@ -111,8 +116,6 @@ pub struct OptimizerState {
 }
 
 impl LevenbergMarquardt {
-    /// Minimum step norm threshold. Steps smaller than this are considered zero.
-    const STEP_SIZE_TOLERANCE: f32 = 1e-6;
     /// Largest relative cost increase that rounding can explain: about `sqrt(f32::EPSILON)`. Each
     /// residual is a small difference of large values, so its rounding error is relative to those
     /// values and not to the cost. In pose-only bundle adjustment, with its `f32` projection, image
@@ -203,7 +206,7 @@ impl LevenbergMarquardt {
 
             // Compute step size
             let step_norm = delta.norm();
-            if step_norm < Self::STEP_SIZE_TOLERANCE {
+            if step_norm < self.step_tolerance {
                 // Step is essentially zero, consider converged
                 return Ok(OptimizerResult {
                     final_cost: current_cost,

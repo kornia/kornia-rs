@@ -1025,6 +1025,7 @@ pub fn bundle_adjust(
         max_iterations: params.max_iterations,
         cost_tolerance: params.cost_tolerance,
         gradient_tolerance: params.gradient_tolerance,
+        ..Default::default()
     };
 
     let result = optimizer.optimize(&mut problem)?;
