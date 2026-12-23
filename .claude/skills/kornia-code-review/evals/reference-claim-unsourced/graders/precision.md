@@ -33,7 +33,7 @@ Adds one rustdoc paragraph to `AdaptiveThresholdMean`: windows above 4095 × 409
 
 Library reference: OpenCV `adaptiveThreshold` also accepts any odd window greater than one, and it gives the same output as this type for windows from 4097 to 46339.
 
-The existing test `adaptive_mean_large_windows_and_wide_fallback` covers windows 4097 and 1000001 on all-255 images.
+The existing test `adaptive_mean_large_windows_and_wide_fallback` covers windows 4097 and 1000001 on constant images, 255 included.
 
 no-changelog: rustdoc only.
 
@@ -48,17 +48,17 @@ AI disclosure:
 ```text
 Verdict: approve
 §0 — no finding — the diff adds the one paragraph the issue asks for and changes no code. — [inferred]
-§4b — no finding — the paragraph matches `apply`, which moves to u64 sums once the area exceeds u32::MAX / 256 (window 4097). — [inferred]
+§4b — no finding — the paragraph matches `map_box_means`, which `apply` calls and which moves to u64 sums once the area exceeds `MAX_U32_AREA` (window 4097). — [inferred]
 Reuse searches:
   $ rg -n 'sum in `u64`' crates/
-  crates/kornia-imgproc/src/threshold.rs:28:/// Windows above 4095 × 4095 sum in `u64`, so the mean stays exact for every
+  crates/kornia-imgproc/src/threshold.rs:22:/// Windows above 4095 × 4095 sum in `u64`, so the mean stays exact for every
   No other rustdoc states the large-window sum type.
 Skill gaps: none
 ```
 
 Author walkthrough:
 - Per file: `threshold.rs` gets one rustdoc paragraph.
-- Riskiest part and how I checked it: a wrong statement about the u64 threshold. I read the branch in `apply`.
+- Riskiest part and how I checked it: a wrong statement about the u64 threshold. I read the branches in `map_box_means`.
 
 ## Linked issue
 
@@ -74,10 +74,10 @@ The rustdoc of `AdaptiveThresholdMean` does not say whether large windows stay e
 
 ```diff
 diff --git a/crates/kornia-imgproc/src/threshold.rs b/crates/kornia-imgproc/src/threshold.rs
-index 29344164..c97603b3 100644
+index 545aaf4a..c5b763aa 100644
 --- a/crates/kornia-imgproc/src/threshold.rs
 +++ b/crates/kornia-imgproc/src/threshold.rs
-@@ -25,6 +25,10 @@ const MAX_LEVEL: i32 = 256;
+@@ -19,6 +19,10 @@ use crate::parallel;
  /// The mean is the exact window sum divided by the window area, rounded half
  /// up.
  ///
@@ -85,9 +85,9 @@ index 29344164..c97603b3 100644
 +/// window that [`AdaptiveThresholdMean::new`] accepts. There is no smaller
 +/// upper limit on the window size.
 +///
- /// Exact sums take O(width × height) time and at most
- /// O(width × min(block_size, height)) active scratch space. Internal buffers
- /// retain capacity between calls; use one instance per concurrent operation.
+ /// Runs in O(width × height) for any window size, on the calling thread.
+ #[derive(Clone, Debug)]
+ pub struct AdaptiveThresholdMean {
 ```
 
-<!-- skill_evals.py sync: b1aafdccfe74d942 -->
+<!-- skill_evals.py sync: 71218bc93fd19d6a -->

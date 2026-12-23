@@ -31,6 +31,10 @@ name = "bench_pnp"
 
 [[bench]]
 harness = false
+name = "bench_sqpnp"
+
+[[bench]]
+harness = false
 name = "bench_ransac_driver"
 
 [[bench]]
@@ -71,6 +75,10 @@ name = "bench_affine_ba"
 
 [[bench]]
 harness = false
+name = "bench_ba"
+
+[[bench]]
+harness = false
 name = "bench_dense_llt"
 
 [dependencies]
@@ -91,6 +99,7 @@ rand = { workspace = true, features = ["chacha"] }
 rayon = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+wide = { workspace = true }
 
 [dev-dependencies]
 approx = { workspace = true, features = ["std"] }
@@ -128,10 +137,3 @@ rayon = [
   "kornia-imgproc/rayon",
   "kornia-tensor?/rayon",
 ]
-
-[lints.rust]
-# Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
-# `unsafe {}` block. Allowed to keep the edition 2021 meaning of the existing
-# `unsafe fn` bodies; giving each operation its own block and SAFETY comment
-# is a separate change (#1498).
-unsafe_op_in_unsafe_fn = "allow"

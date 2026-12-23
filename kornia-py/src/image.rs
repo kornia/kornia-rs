@@ -271,8 +271,9 @@ unsafe fn wrap_validated<T: numpy::Element + Clone, const C: usize>(
 ///
 /// # Safety
 ///
-/// The caller MUST keep the numpy array alive (and un-resized) for the whole
-/// lifetime of the returned `Image`, which aliases its buffer without copying.
+/// The caller MUST keep the numpy array alive and un-resized, and nothing may
+/// write to it, for the whole lifetime of the returned `Image`, which aliases
+/// its buffer without copying.
 pub(crate) unsafe fn numpy_as_image_t<T: numpy::Element + Clone, const C: usize>(
     py: Python<'_>,
     image: &Py<PyArray3<T>>,
@@ -288,7 +289,7 @@ pub(crate) unsafe fn numpy_as_image_t<T: numpy::Element + Clone, const C: usize>
 ///
 /// # Safety
 ///
-/// The caller MUST ensure the Py<PyArray3<u8>> stays alive for the lifetime of the Image.
+/// Same contract as [`numpy_as_image_t`].
 pub(crate) unsafe fn numpy_as_image<const C: usize>(
     py: Python<'_>,
     image: &Py<PyArray3<u8>>,
@@ -307,7 +308,8 @@ pub(crate) unsafe fn numpy_as_image<const C: usize>(
 ///
 /// # Safety
 ///
-/// Same contract as [`numpy_as_image`]: keep `out` alive while the Image lives.
+/// The caller MUST keep `out` alive and un-resized while the Image lives, and
+/// nothing may read or write it except through that Image.
 pub(crate) unsafe fn numpy_as_out_image<const C: usize>(
     py: Python<'_>,
     op: &str,
@@ -391,18 +393,6 @@ pub(crate) unsafe fn alloc_output_pyarray<const C: usize>(
 ) -> PyResult<AllocOutput<u8, C, PyArray3<u8>>> {
     // SAFETY: forwarded caller contract.
     unsafe { alloc_output_pyarray_t::<u8, C, UNINIT>(py, size) }
-}
-
-/// Copy numpy u8 data into a kornia_image::allocator::host_alloc() f32 Image (for Category B ops needing f32).
-///
-/// Uses zero-copy read via numpy_as_image, then a single u8→f32 collect.
-pub(crate) fn numpy_to_f32_image<const C: usize>(
-    py: Python<'_>,
-    image: &Py<PyArray3<u8>>,
-) -> PyResult<Image<f32, C>> {
-    let src = unsafe { numpy_as_image::<C>(py, image)? };
-    let f32_data: Vec<f32> = src.as_slice().iter().map(|&v| v as f32).collect();
-    Image::new(src.size(), f32_data).map_err(to_pyerr)
 }
 
 /// Get raw u8 data and dimensions from a PyArray3.
@@ -1954,6 +1944,25 @@ impl PyImageApi {
         ))
     }
 
+    /// Run a same-size `C`-channel u8 filter over self into a new owned image,
+    /// preserving mode + color_space. Errors if self does not have `C` channels.
+    ///
+    /// Call `ensure_host` and `require_u8` first: a device backing panics here,
+    /// and another dtype would be read as raw bytes.
+    fn filter_into_owned_u8<const C: usize, F>(&self, py: Python<'_>, filter: F) -> PyResult<Self>
+    where
+        F: FnOnce(&Image<u8, C>, &mut Image<u8, C>) -> Result<(), ImageError> + Send,
+    {
+        // SAFETY: the backing holds H*W*channels elements of at least one byte
+        // each, and `borrow_self` rejects a channel count other than `C` (and
+        // panics on a device backing), so the H*W*C bytes read are in bounds.
+        // `u8` needs no alignment. `src` is dropped before this function
+        // returns, and `&self` keeps the buffer alive until then. Nothing writes
+        // to the buffer during the call, by the invariant of `backing::Backing`.
+        let src = unsafe { self.borrow_self::<u8, C>().map_err(to_pyerr)? };
+        self.run_into_owned_u8::<C, _>(py, src.size(), |dst| filter(&src, dst))
+    }
+
     /// f32 sibling of [`Self::run_into_owned_u8`].
     fn run_into_owned_f32<const CO: usize, F>(
         &self,
@@ -2000,13 +2009,12 @@ impl PyImageApi {
     ///
     /// When `Backing::Owned`, this returns `py.None()`. The numpy view is only
     /// used transiently inside `&self` methods called from Python (`#[pymethods]`);
-    /// the GIL and pyo3's calling convention guarantee `self` stays alive for the
+    /// pyo3's calling convention guarantees that `self` stays alive for the
     /// duration of the call, so the buffer is never actually freed while the view
     /// is live.
     ///
-    /// INVARIANT: No concurrent write to the backing buffer while a writable numpy
-    /// view is live. Enforced by GIL — all mutations go through `&mut self` methods
-    /// called from Python.
+    /// The view does not stop another thread from writing to the same pixels; see
+    /// the invariant of [`backing::Backing`].
     fn borrow_keepalive(&self, py: Python<'_>) -> Py<PyAny> {
         match &self.backing {
             backing::Backing::Borrowed {
@@ -2014,7 +2022,7 @@ impl PyImageApi {
                 ..
             } => obj.clone_ref(py),
             // INVARIANT: self outlives this view (called from #[pymethods] &self
-            // method; GIL holds). The None base means numpy has no keep-alive, but
+            // method). The None base means numpy has no keep-alive, but
             // self is guaranteed alive for the duration of the enclosing call.
             _ => py.None(),
         }
@@ -2326,6 +2334,14 @@ impl PyImageApi {
                 }
                 crate::io::jpeg::encode_image_jpeg(py, arr, quality)
             }
+            _ => py.detach(|| self.encode_lossless(format, compress_level)),
+        }
+    }
+
+    /// PNG, WebP and TIFF part of [`Self::encode_to_bytes`]; runs without the GIL.
+    fn encode_lossless(&self, format: &str, compress_level: Option<u8>) -> PyResult<Vec<u8>> {
+        let c = self.nchannels();
+        match format {
             "png" => {
                 let mut buffer = Vec::new();
                 match (self.dtype, c) {
@@ -2732,7 +2748,7 @@ impl PyImageApi {
                     // only handed to Python after the last write through `dst`.
                     let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 3, ZEROED>(py, size)? };
                     let mut wrapped = kornia_image::color_spaces::Rgb8(dst);
-                    kornia_io::webp::decode_image_webp_rgb8(data, &mut wrapped)
+                    py.detach(|| kornia_io::webp::decode_image_webp_rgb8(data, &mut wrapped))
                         .map_err(to_pyerr)?;
                     Ok(Self::wrap(py, out, Some(mode.to_string()))?.with_format("WEBP"))
                 }
@@ -2741,7 +2757,7 @@ impl PyImageApi {
                     // only handed to Python after the last write through `dst`.
                     let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 4, ZEROED>(py, size)? };
                     let mut wrapped = kornia_image::color_spaces::Rgba8(dst);
-                    kornia_io::webp::decode_image_webp_rgba8(data, &mut wrapped)
+                    py.detach(|| kornia_io::webp::decode_image_webp_rgba8(data, &mut wrapped))
                         .map_err(to_pyerr)?;
                     Ok(Self::wrap(py, out, Some(mode.to_string()))?.with_format("WEBP"))
                 }
@@ -2750,7 +2766,7 @@ impl PyImageApi {
                     // only handed to Python after the last write through `dst`.
                     let (dst, out) = unsafe { alloc_output_pyarray_t::<u8, 1, ZEROED>(py, size)? };
                     let mut wrapped = kornia_image::color_spaces::Gray8(dst);
-                    kornia_io::webp::decode_image_webp_gray8(data, &mut wrapped)
+                    py.detach(|| kornia_io::webp::decode_image_webp_gray8(data, &mut wrapped))
                         .map_err(to_pyerr)?;
                     Ok(Self::wrap(py, out, Some(mode.to_string()))?.with_format("WEBP"))
                 }
@@ -2779,7 +2795,7 @@ impl PyImageApi {
                         let (dst, out) =
                             unsafe { alloc_output_pyarray_t::<u8, 3, ZEROED>(py, size)? };
                         let mut wrapped = kornia_image::color_spaces::Rgb8(dst);
-                        kornia_io::tiff::decode_image_tiff_rgb8(data, &mut wrapped)
+                        py.detach(|| kornia_io::tiff::decode_image_tiff_rgb8(data, &mut wrapped))
                             .map_err(to_pyerr)?;
                         Ok(Self::wrap(py, out, Some(mode.to_string()))?.with_format("TIFF"))
                     } else if want_channels == 1 {
@@ -2788,7 +2804,7 @@ impl PyImageApi {
                         let (dst, out) =
                             unsafe { alloc_output_pyarray_t::<u8, 1, ZEROED>(py, size)? };
                         let mut wrapped = kornia_image::color_spaces::Gray8(dst);
-                        kornia_io::tiff::decode_image_tiff_mono8(data, &mut wrapped)
+                        py.detach(|| kornia_io::tiff::decode_image_tiff_mono8(data, &mut wrapped))
                             .map_err(to_pyerr)?;
                         Ok(Self::wrap(py, out, Some(mode.to_string()))?.with_format("TIFF"))
                     } else {
@@ -2806,7 +2822,7 @@ impl PyImageApi {
                         let (dst, out) =
                             unsafe { alloc_output_pyarray_t::<u16, 3, ZEROED>(py, size)? };
                         let mut wrapped = kornia_image::color_spaces::Rgb16(dst);
-                        kornia_io::tiff::decode_image_tiff_rgb16(data, &mut wrapped)
+                        py.detach(|| kornia_io::tiff::decode_image_tiff_rgb16(data, &mut wrapped))
                             .map_err(to_pyerr)?;
                         Ok(Self::wrap_u16(py, out, Some(mode_u16))?.with_format("TIFF"))
                     } else if want_channels == 1 {
@@ -2815,7 +2831,7 @@ impl PyImageApi {
                         let (dst, out) =
                             unsafe { alloc_output_pyarray_t::<u16, 1, ZEROED>(py, size)? };
                         let mut wrapped = kornia_image::color_spaces::Gray16(dst);
-                        kornia_io::tiff::decode_image_tiff_mono16(data, &mut wrapped)
+                        py.detach(|| kornia_io::tiff::decode_image_tiff_mono16(data, &mut wrapped))
                             .map_err(to_pyerr)?;
                         Ok(Self::wrap_u16(py, out, Some(mode_u16))?.with_format("TIFF"))
                     } else {
@@ -3049,7 +3065,7 @@ impl PyImageApi {
             self.encode_to_bytes(py, &resolved_format, quality, compress_level, subsampling)?;
 
         if let Some(path) = path_str {
-            std::fs::write(&path, &bytes).map_err(|e| {
+            py.detach(|| std::fs::write(&path, &bytes)).map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
                     "save: failed to write {}: {}",
                     path, e
@@ -3329,38 +3345,72 @@ impl PyImageApi {
         self.crop_xywh(py, cx, cy, cw, ch)
     }
 
-    /// Apply Gaussian blur. 8-bit only.
+    /// Apply Gaussian blur to a uint8 image with 1, 3, or 4 channels.
+    ///
+    /// Every channel is blurred, including alpha.
+    ///
+    /// Args:
+    ///     kernel_size: width and height of the kernel in pixels. Must be odd,
+    ///         or 0 to derive it from ``sigma``.
+    ///     sigma: standard deviation in pixels, used for both axes. If it is 0
+    ///         or negative, it is derived from ``kernel_size``.
+    ///
+    /// Returns:
+    ///     A new image with the same shape, mode and color space.
+    ///
+    /// Raises:
+    ///     ValueError: if the image does not have 1, 3, or 4 channels, or is on
+    ///         a CUDA device.
+    ///     NotImplementedError: if the image is not uint8.
+    ///     Exception: if ``kernel_size`` is even and not 0, or if it is 0 and
+    ///         ``sigma`` is not positive.
     #[pyo3(signature = (kernel_size=3, sigma=1.0))]
     fn gaussian_blur(&self, py: Python<'_>, kernel_size: usize, sigma: f32) -> PyResult<Self> {
+        use kornia_imgproc::filter::gaussian_blur_u8;
+
         self.backing.ensure_host()?;
         self.require_u8("gaussian_blur")?;
-        if self.nchannels() == 3 {
-            let src = unsafe { self.borrow_self::<u8, 3>().map_err(to_pyerr)? };
-            self.run_into_owned_u8::<3, _>(py, src.size(), |dst| {
-                kornia_imgproc::filter::gaussian_blur_u8(
-                    &src,
-                    dst,
-                    (kernel_size, kernel_size),
-                    (sigma, sigma),
-                )
-            })
-        } else {
-            self.copy(py)
+        let size = (kernel_size, kernel_size);
+        let sigma = (sigma, sigma);
+        match self.nchannels() {
+            1 => self.filter_into_owned_u8::<1, _>(py, |s, d| gaussian_blur_u8(s, d, size, sigma)),
+            3 => self.filter_into_owned_u8::<3, _>(py, |s, d| gaussian_blur_u8(s, d, size, sigma)),
+            4 => self.filter_into_owned_u8::<4, _>(py, |s, d| gaussian_blur_u8(s, d, size, sigma)),
+            c => Err(value_err(format!(
+                "gaussian_blur supports 1, 3, or 4 channels; got {c}"
+            ))),
         }
     }
 
-    /// Apply box blur. 8-bit only.
+    /// Apply box blur to a uint8 image with 1, 3, or 4 channels.
+    ///
+    /// Every channel is blurred, including alpha.
+    ///
+    /// Args:
+    ///     kernel_size: width and height of the kernel in pixels. Must be odd.
+    ///
+    /// Returns:
+    ///     A new image with the same shape, mode and color space.
+    ///
+    /// Raises:
+    ///     ValueError: if the image does not have 1, 3, or 4 channels, or is on
+    ///         a CUDA device.
+    ///     NotImplementedError: if the image is not uint8.
+    ///     Exception: if ``kernel_size`` is even or 0.
     #[pyo3(signature = (kernel_size=3))]
     fn box_blur(&self, py: Python<'_>, kernel_size: usize) -> PyResult<Self> {
+        use kornia_imgproc::filter::box_blur_u8;
+
         self.backing.ensure_host()?;
         self.require_u8("box_blur")?;
-        if self.nchannels() == 3 {
-            let src = unsafe { self.borrow_self::<u8, 3>().map_err(to_pyerr)? };
-            self.run_into_owned_u8::<3, _>(py, src.size(), |dst| {
-                kornia_imgproc::filter::box_blur_u8(&src, dst, (kernel_size, kernel_size))
-            })
-        } else {
-            self.copy(py)
+        let size = (kernel_size, kernel_size);
+        match self.nchannels() {
+            1 => self.filter_into_owned_u8::<1, _>(py, |s, d| box_blur_u8(s, d, size)),
+            3 => self.filter_into_owned_u8::<3, _>(py, |s, d| box_blur_u8(s, d, size)),
+            4 => self.filter_into_owned_u8::<4, _>(py, |s, d| box_blur_u8(s, d, size)),
+            c => Err(value_err(format!(
+                "box_blur supports 1, 3, or 4 channels; got {c}"
+            ))),
         }
     }
 
@@ -3442,18 +3492,20 @@ impl PyImageApi {
             scale[ch] = INV_255 * inv_std;
             offset[ch] = -mean_arr[ch] * inv_std;
         }
-        if c == 3 {
-            kornia_imgproc::normalize::normalize_rgb_u8(src, dst, npixels, &scale, &offset);
-        } else {
-            for (idx, (&s, d)) in src.iter().zip(dst.iter_mut()).enumerate() {
-                let ch = idx % c;
-                *d = if ch < 3 {
-                    s as f32 * scale[ch] + offset[ch]
-                } else {
-                    s as f32 * INV_255
-                };
+        py.detach(|| {
+            if c == 3 {
+                kornia_imgproc::normalize::normalize_rgb_u8(src, dst, npixels, &scale, &offset);
+            } else {
+                for (idx, (&s, d)) in src.iter().zip(dst.iter_mut()).enumerate() {
+                    let ch = idx % c;
+                    *d = if ch < 3 {
+                        s as f32 * scale[ch] + offset[ch]
+                    } else {
+                        s as f32 * INV_255
+                    };
+                }
             }
-        }
+        });
         Ok(out.unbind().into_any())
     }
 
@@ -3863,7 +3915,7 @@ impl PyImageApi {
     /// Image so the buffer outlives the memoryview; shape/strides are heap
     /// boxed and freed in `__releasebuffer__`.
     unsafe fn __getbuffer__(
-        slf: pyo3::PyRefMut<'_, Self>,
+        slf: PyRef<'_, Self>,
         view: *mut pyo3::ffi::Py_buffer,
         flags: std::os::raw::c_int,
     ) -> PyResult<()> {

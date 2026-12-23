@@ -211,10 +211,64 @@ fn bench_sparse_noise(c: &mut Criterion) {
     group.finish();
 }
 
+/// Cost of the hierarchy modes over `List`, on many top-level contours and on
+/// noise with nested ones.
+fn bench_hierarchy_modes(c: &mut Criterion) {
+    let mut group = c.benchmark_group("contours_hierarchy");
+
+    // 99 x 99 isolated pixels: 9,801 top-level contours.
+    let (width, height) = (199, 199);
+    let dots = (0..width * height)
+        .map(|i| ((i % width) & (i / width) & 1) as u8)
+        .collect();
+    for (name, img) in [
+        ("isolated_roots", kornia_image(width, height, dots)),
+        (
+            "noise",
+            kornia_image(256, 256, make_noise(256, 256, 0xDEAD_BEEF_u64)),
+        ),
+    ] {
+        for mode in [
+            RetrievalMode::List,
+            RetrievalMode::CComp,
+            RetrievalMode::Tree,
+        ] {
+            let mut exec = FindContoursExecutor::new();
+            group.bench_with_input(
+                BenchmarkId::new(format!("owned_{mode:?}"), name),
+                &img,
+                |b, img| {
+                    b.iter(|| {
+                        std::hint::black_box(
+                            exec.find_contours(img, mode, ContourApproximationMode::Simple)
+                                .ok(),
+                        );
+                    })
+                },
+            );
+            group.bench_with_input(
+                BenchmarkId::new(format!("view_{mode:?}"), name),
+                &img,
+                |b, img| {
+                    b.iter(|| {
+                        std::hint::black_box(
+                            exec.find_contours_view(img, mode, ContourApproximationMode::Simple)
+                                .ok(),
+                        );
+                    })
+                },
+            );
+        }
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_filled_square,
     bench_hollow_square,
-    bench_sparse_noise
+    bench_sparse_noise,
+    bench_hierarchy_modes
 );
 criterion_main!(benches);

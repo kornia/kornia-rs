@@ -1,17 +1,18 @@
-//! Pose-only Levenberg-Marquardt with an analytic Jacobian.
+//! Pose-only Levenberg-Marquardt that does not allocate.
 //!
-//! Same objective and control flow as [`refine_pose_lm`](crate::pnp::refine_pose_lm) on
-//! kornia-algebra's LM (Huber or L2 reprojection cost, the same damping,
-//! tolerances and step rejection), but the 2x6 Jacobian of each residual is
-//! closed-form and accumulated straight into a 6x6 normal matrix in `f64`. The
-//! generic solver's numerical `f32` Jacobian projects each correspondence 12
-//! more times and allocates per factor in every iteration; a tracker's
-//! per-frame hot path needs the closed form.
+//! Same objective, closed-form Jacobian, damping, gradient test and step-size test as
+//! [`refine_pose_lm`](crate::pnp::refine_pose_lm) on kornia-algebra's LM (Huber or L2
+//! reprojection cost), but each residual is accumulated straight into a 6x6 normal matrix in
+//! `f64`. The generic solver allocates per factor in every iteration and solves in `f32`; a
+//! tracker's per-frame hot path needs neither.
 //!
 //! Departures from [`refine_pose_lm`](crate::pnp::refine_pose_lm): no distortion model (pixels must
 //! be undistorted), no work-frame recentring, only the Identity and Huber
-//! kernels, no allocation on a successful solve, and an optional `monotone`
-//! rule for the last step.
+//! kernels, no allocation on a successful solve, and the cost test. Here any cost
+//! change within `cost_tolerance`, also an increase, ends the solve as converged,
+//! and `monotone` only selects whether an uphill last step is kept. The generic
+//! solver always undoes an uphill step, and stops there only if the linearized
+//! problem predicts no decrease worth having.
 
 // Fixed-size matrix loops read as the math they implement.
 #![allow(clippy::needless_range_loop)]
@@ -20,13 +21,12 @@ use super::ops::{vec2_is_finite, vec3_is_finite};
 use super::{LMRefineParams, PnPError, PnPResult};
 use crate::ransac::{RobustKernel, RobustKernelKind};
 use kornia_algebra::{
-    Mat3AF32, Mat3F64, Mat6F64, SMatF64, Vec2F32, Vec3AF32, Vec3F64, Vec6F64, SE3F64, SO3F32,
+    Mat3AF32, Mat3F64, Mat6F64, Vec2F32, Vec3AF32, Vec3F64, Vec6F64, SE3F64, SO3F32,
 };
 
 const LAMBDA_FACTOR: f64 = 10.0;
 const LAMBDA_MIN: f64 = 1e-10;
 const LAMBDA_MAX: f64 = 1e10;
-const STEP_TOLERANCE: f64 = 1e-6;
 
 /// The robust kernel and squared scale `params` select, or `None` for a kernel
 /// this solver does not implement.
@@ -137,11 +137,8 @@ impl Problem<'_> {
                 self.fy * pc.y * iz + self.cy - uv[1],
             ];
             let w = kernel.weight(r[0] * r[0] + r[1] * r[1], c_sq);
-            let jac = pose_jacobian_2x6(&pose.r, p, pc, self.fx, self.fy);
-            let (ju, jv): ([f64; 6], [f64; 6]) = (
-                std::array::from_fn(|i| jac[(0, i)]),
-                std::array::from_fn(|i| jac[(1, i)]),
-            );
+            let [ju, jv] =
+                pose_jacobian_rows(&pose.r, p, pinhole_point_jacobian(self.fx, self.fy, pc));
             for i in 0..6 {
                 g[i] += w * (ju[i] * r[0] + jv[i] * r[1]);
                 for j in i..6 {
@@ -160,7 +157,7 @@ impl Problem<'_> {
 
 /// Rows `d(u)/d(p_c)` and `d(v)/d(p_c)` of a pinhole projection at the camera-frame
 /// point `point_cam` (`z > 0`), in pixels per metre.
-fn pinhole_point_jacobian(fx: f64, fy: f64, point_cam: Vec3F64) -> [Vec3F64; 2] {
+pub(super) fn pinhole_point_jacobian(fx: f64, fy: f64, point_cam: Vec3F64) -> [Vec3F64; 2] {
     let iz = 1.0 / point_cam.z;
     [
         Vec3F64::new(fx * iz, 0.0, -fx * point_cam.x * iz * iz),
@@ -170,21 +167,19 @@ fn pinhole_point_jacobian(fx: f64, fy: f64, point_cam: Vec3F64) -> [Vec3F64; 2] 
 
 /// Pixel Jacobian with respect to a right perturbation `T_cw · exp(δ)`, `δ = (υ, ω)` (the
 /// order of `SE3F64::retract`), of the world-to-camera pose with rotation `rotation_cw`,
-/// at world point `point_world` whose camera-frame position is `point_cam`.
-fn pose_jacobian_2x6(
+/// at world point `point_world`. `point_rows` are the derivatives of the pixel with respect
+/// to the camera-frame point.
+pub(super) fn pose_jacobian_rows(
     rotation_cw: &Mat3F64,
     point_world: Vec3F64,
-    point_cam: Vec3F64,
-    fx: f64,
-    fy: f64,
-) -> SMatF64<2, 6> {
+    point_rows: [Vec3F64; 2],
+) -> [[f64; 6]; 2] {
     // d(pixel)/d(p_c) [R | -R [p]x] for p_c = R exp(delta) p + t.
-    let rows = pinhole_point_jacobian(fx, fy, point_cam).map(|row| {
+    point_rows.map(|row| {
         let a = rotation_cw.transpose() * row;
         let b = point_world.cross(a);
         [a.x, a.y, a.z, b.x, b.y, b.z]
-    });
-    SMatF64::<2, 6>::from_fn(|r, c| rows[r][c])
+    })
 }
 
 /// The damped Gauss-Newton step `-(H + lambda I)^-1 g`; `None` when the damped
@@ -213,12 +208,12 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
     kernel_from_params(params).is_some()
 }
 
-/// Refine a PnP pose by Levenberg-Marquardt with an analytic Jacobian.
+/// Refine a PnP pose by Levenberg-Marquardt, without distortion and without allocating.
 ///
 /// Minimises the (Huber or L2) pinhole reprojection error over the
 /// world-to-camera pose, like [`super::refine_pose_lm`] with the same damping
-/// schedule and tolerances, but with the closed-form 2x6 Jacobian and normal
-/// equations in `f64`. A successful solve does not allocate; an error may
+/// schedule, tolerances and closed-form Jacobian, but with the pose and the
+/// normal equations in `f64`. A successful solve does not allocate; an error may
 /// (its message). The start rotation is projected onto SO(3) through its unit
 /// quaternion first, as the generic solver does.
 ///
@@ -231,8 +226,8 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 /// * `translation` - Initial world-to-camera translation.
 /// * `params` - LM refinement parameters; see [`refine_pose_lm_analytic_supports`].
 /// * `monotone` - When the cost change falls below `cost_tolerance`, adopt the
-///   last step only if it does not raise the cost. `false` is the generic
-///   solver's rule, which adopts it either way.
+///   last step only if it does not raise the cost, as the generic solver does.
+///   `false` adopts it either way.
 ///
 /// # Returns
 ///
@@ -366,7 +361,7 @@ pub fn refine_pose_lm_analytic(
         let delta = damped_step(h, g, lambda).ok_or_else(|| {
             PnPError::SvdFailed("damped normal equations are not positive definite".to_string())
         })?;
-        if delta.norm() < STEP_TOLERANCE {
+        if delta.norm() < f64::from(params.step_tolerance) {
             converged = true;
             break;
         }
@@ -378,9 +373,8 @@ pub fn refine_pose_lm_analytic(
             (cost - new_cost).abs()
         };
         if relative_change < params.cost_tolerance as f64 {
-            // The generic solver keeps this last step even uphill; `monotone`
-            // keeps it only downhill, so a converged pose never costs more
-            // than its start.
+            // `monotone` keeps this last step only downhill, as the generic
+            // solver does, so a converged pose never costs more than its start.
             if new_cost.is_finite() && (!monotone || new_cost <= cost) {
                 pose = candidate;
             }
@@ -594,7 +588,7 @@ mod tests {
 
     /// J read directly, not through `JᵀJ`.
     #[test]
-    fn pose_jacobian_2x6_matches_central_differences() {
+    fn pose_jacobian_rows_match_central_differences() {
         let pose = Pose {
             r: rotation([0.3, -0.2, 0.1]),
             t: Vec3F64::new(0.2, -0.1, 0.5),
@@ -605,7 +599,8 @@ mod tests {
             let pc = pose.transform(point);
             [fx * pc.x / pc.z, fy * pc.y / pc.z]
         };
-        let jacobian = pose_jacobian_2x6(&pose.r, point, pose.transform(point), fx, fy);
+        let point_rows = pinhole_point_jacobian(fx, fy, pose.transform(point));
+        let jacobian = pose_jacobian_rows(&pose.r, point, point_rows);
         for k in 0..6 {
             let mut d = Vec6F64::zeros();
             d[k] = 1e-6;
@@ -614,7 +609,7 @@ mod tests {
             let minus = pixel(&pose.right_update(&d));
             for row in 0..2 {
                 let numeric = (plus[row] - minus[row]) / 2e-6;
-                let analytic = jacobian[(row, k)];
+                let analytic = jacobian[row][k];
                 assert!(
                     (numeric - analytic).abs() < 1e-6 * (1.0 + analytic.abs()),
                     "J[{row}][{k}] {analytic} vs {numeric}"
@@ -1112,5 +1107,79 @@ mod tests {
                 [0x3d4cf2f1, 0xbca9563d, 0x3dc9cda7],
             )
         );
+    }
+
+    #[test]
+    fn refinement_honors_step_tolerance() {
+        let k = Mat3AF32::from_cols(
+            Vec3AF32::new(450.0, 0.0, 0.0),
+            Vec3AF32::new(0.0, 450.0, 0.0),
+            Vec3AF32::new(320.0, 240.0, 1.0),
+        );
+
+        let world = [
+            Vec3AF32::new(-0.5, -0.4, 2.0),
+            Vec3AF32::new(0.6, -0.3, 2.5),
+            Vec3AF32::new(0.1, 0.5, 3.0),
+            Vec3AF32::new(-0.3, 0.2, 1.5),
+        ];
+
+        let image: Vec<Vec2F32> = world
+            .iter()
+            .map(|p| Vec2F32::new(450.0 * p.x / p.z + 320.0, 450.0 * p.y / p.z + 240.0))
+            .collect();
+
+        let start = Vec3AF32::new(0.05, -0.02, 0.1);
+
+        let tight = LMRefineParams::default()
+            .with_max_iterations(1)
+            .with_gradient_tolerance(0.0)
+            .with_cost_tolerance(0.0)
+            .with_step_tolerance(1e-12);
+
+        let loose = tight.clone().with_step_tolerance(1.0);
+
+        for analytic in [false, true] {
+            let solve = |params: &LMRefineParams| {
+                if analytic {
+                    refine_pose_lm_analytic(
+                        &world,
+                        &image,
+                        &k,
+                        &Mat3AF32::IDENTITY,
+                        &start,
+                        params,
+                        true,
+                    )
+                } else {
+                    crate::pnp::refine_pose_lm(
+                        &world,
+                        &image,
+                        &k,
+                        &Mat3AF32::IDENTITY,
+                        &start,
+                        None,
+                        params,
+                    )
+                }
+                .unwrap()
+            };
+
+            let stopped = solve(&loose);
+            let progressed = solve(&tight);
+
+            assert_eq!(stopped.converged, Some(true), "analytic={analytic}");
+            assert_eq!(progressed.converged, Some(false), "analytic={analytic}");
+
+            assert!(
+                (stopped.translation - start).length() < 1e-6,
+                "analytic={analytic}"
+            );
+
+            assert!(
+                progressed.translation.length() < start.length(),
+                "analytic={analytic}"
+            );
+        }
     }
 }

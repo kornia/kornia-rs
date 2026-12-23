@@ -96,30 +96,32 @@ def warp_affine(
     m: Sequence[float],
     new_size: tuple[int, int],
     interpolation: str,
-    out: Optional[np.ndarray] = ...,
+    out: np.ndarray | Image | None = ...,
 ) -> np.ndarray | Image:
     """``m`` is the 2x3 affine matrix (row-major, length 6).
 
-    For u8 input on the CPU, ``interpolation`` is ``"nearest"`` or
-    ``"bilinear"``; other modes raise ``ValueError``.
+    For u8 input, ``interpolation`` is ``"nearest"`` or ``"bilinear"``; other
+    modes raise ``ValueError``.
 
-    A device ``Image`` (f32, 3-channel) runs on the GPU and returns a device
-    ``Image``; ``out=`` is unsupported there."""
+    A device ``Image`` (f32 3-channel, or u8 1/3/4-channel) runs on the GPU and
+    returns a device ``Image``; ``out=`` must then be a device ``Image`` too.
+    u8 results are bit-identical to the CPU path."""
     ...
 def warp_perspective(
     image: np.ndarray | Image,
     m: Sequence[float],
     new_size: tuple[int, int],
     interpolation: str,
-    out: Optional[np.ndarray] = ...,
+    out: np.ndarray | Image | None = ...,
 ) -> np.ndarray | Image:
     """``m`` is the 3x3 perspective matrix (row-major, length 9).
 
-    For u8 input on the CPU, ``interpolation`` is ``"nearest"`` or
-    ``"bilinear"``; other modes raise ``ValueError``.
+    For u8 input, ``interpolation`` is ``"nearest"`` or ``"bilinear"``; other
+    modes raise ``ValueError``.
 
-    A device ``Image`` (f32, 3-channel) runs on the GPU and returns a device
-    ``Image``; ``out=`` is unsupported there."""
+    A device ``Image`` (f32 3-channel, or u8 1/3/4-channel) runs on the GPU and
+    returns a device ``Image``; ``out=`` must then be a device ``Image`` too.
+    u8 results are bit-identical to the CPU path."""
     ...
 def crop(image: np.ndarray, x: int, y: int, width: int, height: int) -> np.ndarray: ...
 def horizontal_flip(image: np.ndarray) -> np.ndarray: ...
@@ -159,7 +161,7 @@ def add_weighted(
 def normalize_mean_std(
     image: np.ndarray, mean: Sequence[float], std: Sequence[float]
 ) -> np.ndarray:
-    """Per-channel ``(x/255 - mean) / std`` (3-channel u8 -> float32 HWC)."""
+    """Per-channel ``(x - mean) / std`` on 0..255 values (3-channel u8 -> float32 HWC)."""
     ...
 def compute_histogram(image: np.ndarray | Image, num_bins: int) -> list[int]: ...
 def connected_components(

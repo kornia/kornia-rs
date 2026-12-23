@@ -95,11 +95,12 @@ fn refine_pose_lm_analytic_does_not_allocate() {
 #[test]
 fn unrefined_epnp_does_not_allocate() -> Result<(), PnPError> {
     let k = Mat3AF32::from_cols_array(&[800.0, 0.0, 0.0, 0.0, 780.0, 0.0, 640.0, 480.0, 1.0]);
+    // The first four points must not be flat: SQPnP, which solves flat points, allocates.
     let world: [Vec3AF32; 200] = std::array::from_fn(|i| {
         Vec3AF32::new(
             ((i * 11) % 17) as f32 * 0.1 - 0.8,
             ((i * 7) % 13) as f32 * 0.1 - 0.6,
-            ((i * 3) % 11) as f32 * 0.1 - 0.5,
+            ((i * 5) % 11) as f32 * 0.1 - 0.5,
         )
     });
     let image = world.map(|p| {

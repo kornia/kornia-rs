@@ -1,7 +1,7 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 
-use kornia_image::{Image, ImageSize};
-use kornia_imgproc::{interpolation::InterpolationMode, resize};
+use kornia_image::{color_spaces::Uyvy8, Image, ImageSize};
+use kornia_imgproc::{color::rgb_from_uyvy, interpolation::InterpolationMode, resize};
 
 fn resize_image_crate(image: Image<u8, 3>, new_size: ImageSize) -> Image<u8, 3> {
     let image_data = image.as_slice();
@@ -156,5 +156,46 @@ fn bench_resize(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_resize);
+/// UYVY resize against decoding to RGB and resizing that, all into preallocated
+/// buffers. The outputs differ in format: packed UYVY and RGB.
+fn bench_resize_uyvy(c: &mut Criterion) {
+    use std::hint::black_box;
+    use InterpolationMode as I;
+    let mut group = c.benchmark_group("ResizeUyvy");
+    for ([sw, sh], [dw, dh]) in [
+        ([640, 480], [320, 240]),
+        ([1280, 720], [640, 360]),
+        ([1920, 1080], [640, 480]),
+    ] {
+        let (src_size, dst_size) = (ImageSize::from([sw, sh]), ImageSize::from([dw, dh]));
+        let noise = |i: usize| ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8;
+        let pixels = sw * sh;
+        let data = (0..pixels * 2).map(noise).collect();
+        let src = Uyvy8::from_size_vec(src_size, data).unwrap();
+        let mut dst = Uyvy8::from_size_val(dst_size, 0).unwrap();
+        let mut rgb = Image::<u8, 3>::from_size_val(src_size, 0).unwrap();
+        let mut rgb_dst = Image::<u8, 3>::from_size_val(dst_size, 0).unwrap();
+        let gray = Image::<u8, 1>::from_size_val(src_size, 77).unwrap();
+        let mut gray_dst = Image::<u8, 1>::from_size_val(dst_size, 0).unwrap();
+        group.throughput(criterion::Throughput::Elements(pixels as u64));
+        for mode in [I::Nearest, I::Bilinear, I::Bicubic, I::Lanczos] {
+            let id = format!("{sw}x{sh}->{dw}x{dh}/{mode:?}").to_lowercase();
+            group.bench_function(BenchmarkId::new("via_rgb", &id), |b| {
+                b.iter(|| {
+                    rgb_from_uyvy(black_box(src.as_slice()), &mut rgb).unwrap();
+                    resize::resize_fast_rgb(&rgb, &mut rgb_dst, mode).unwrap();
+                })
+            });
+            group.bench_function(BenchmarkId::new("mono", &id), |b| {
+                b.iter(|| resize::resize_fast_mono(black_box(&gray), &mut gray_dst, mode).unwrap())
+            });
+            group.bench_function(BenchmarkId::new("uyvy", &id), |b| {
+                b.iter(|| resize::resize_fast_uyvy(black_box(&src), &mut dst, mode).unwrap())
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_resize, bench_resize_uyvy);
 criterion_main!(benches);

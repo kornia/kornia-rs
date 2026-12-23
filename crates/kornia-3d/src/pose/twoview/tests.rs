@@ -447,6 +447,34 @@ fn test_ransac_essential_5pt_normalized_recovers_known_e() {
     assert!(cos > 0.99, "essential matrix cosine similarity {cos}");
 }
 
+/// A rectified stereo pair: every match keeps its row exactly, so
+/// `E = [t]×` with `t` along x. Every sample is a pure sideways motion.
+#[test]
+fn test_ransac_essential_5pt_normalized_rectified_pair() {
+    let (left, right): (Vec<_>, Vec<_>) = (0..100)
+        .map(|i| {
+            let (x, y) = ((i % 10) as f64 * 0.12 - 0.54, (i / 10) as f64 * 0.09 - 0.4);
+            let depth = 2.0 + (i * 37 % 60) as f64 * 0.1;
+            (Vec2F64::new(x, y), Vec2F64::new(x - 0.3 / depth, y))
+        })
+        .unzip();
+    let params = RansacParams {
+        threshold: 0.002,
+        random_seed: Some(42),
+        ..RansacParams::DEFAULT_NORMALIZED
+    };
+    let res = ransac_essential_5pt_normalized(&left, &right, &params).unwrap();
+    assert!(res.inliers.iter().all(|&inlier| inlier));
+
+    // Column-major [x]×, scaled to a unit norm; the sign of E is free.
+    let e = res.model.to_cols_array();
+    let scale = e.iter().map(|v| v * v).sum::<f64>().sqrt().copysign(e[5]);
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    for (got, want) in e.iter().zip([0.0, 0.0, 0.0, 0.0, 0.0, h, 0.0, -h, 0.0]) {
+        assert!((got / scale - want).abs() < 1e-6, "{e:?}");
+    }
+}
+
 #[test]
 fn test_ransac_confidence_monotonically_increases_adaptive_cap() {
     let low = crate::ransac::engine::adaptive_max_iters(25, 100, 7, 0.99, 1_000_000, 1.0);

@@ -14,7 +14,9 @@
 //!    constraint in the 9 entries of E. Five correspondences give a 5×9
 //!    matrix whose null-space is 4-dimensional, taken from a Householder QR
 //!    of its transpose with column pivoting. Write
-//!    `E(x, y, z, w) = x·X + y·Y + z·Z + w·W` for four basis vec9s `X,Y,Z,W`.
+//!    `E(x, y, z, w) = x·X + y·Y + z·Z + w·W` for four basis vec9s `X,Y,Z,W`,
+//!    turned so that `w ≠ 0` for a sideways motion with any roll about the
+//!    optical axis.
 //! 2. **Essential constraints**: any valid E must satisfy
 //!    (a) `det(E) = 0` — one cubic in `(x, y, z, w)`.
 //!    (b) `2 E Eᵀ E − tr(E Eᵀ) E = 0` — nine cubics (matrix equation).
@@ -91,8 +93,8 @@ use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Row kernels for the Gauss-Jordan elimination of the 10×20 constraint
-// matrix, which runs once per RANSAC draw: NEON on aarch64, AVX2 (with FMA
-// for the fused subtract) on x86_64 when the CPU reports AVX2, and a scalar
+// matrix, which runs once per RANSAC draw: NEON on aarch64, AVX2 on x86_64
+// when the CPU reports it (the fused subtract also needs FMA), and a scalar
 // loop otherwise.
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -101,6 +103,8 @@ use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 fn row20_scale(src: &[f64; 20], s: f64) -> [f64; 20] {
     let mut out = [0.0f64; 20];
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64; `k` is an even number below 20, so
+    // each two-lane access ends inside the 20 entries of `src` and `out`.
     unsafe {
         use std::arch::aarch64::*;
         let op = out.as_mut_ptr();
@@ -116,6 +120,7 @@ fn row20_scale(src: &[f64; 20], s: f64) -> [f64; 20] {
     #[cfg(target_arch = "x86_64")]
     {
         if kornia_imgproc::simd::cpu_features().has_avx2 {
+            // SAFETY: this CPU has AVX2, the only feature the kernel is compiled for.
             unsafe { row20_scale_avx2(&mut out, src, s) };
             return out;
         }
@@ -134,6 +139,8 @@ fn row20_scale(src: &[f64; 20], s: f64) -> [f64; 20] {
 #[inline(always)]
 fn row20_fma_sub(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) {
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64; `k` is an even number below 20, so
+    // each two-lane access ends inside the 20 entries of `src` and `dst`.
     unsafe {
         use std::arch::aarch64::*;
         let dp = dst.as_mut_ptr();
@@ -150,7 +157,8 @@ fn row20_fma_sub(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if kornia_imgproc::simd::cpu_features().has_avx2 {
+        if crate::ransac::residuals::x86_simd() {
+            // SAFETY: `x86_simd` confirmed that this CPU has AVX2 and FMA.
             unsafe { row20_fma_sub_avx2(dst, src, factor) };
             return;
         }
@@ -163,6 +171,11 @@ fn row20_fma_sub(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) {
     }
 }
 
+/// AVX2 path of [`row20_scale`]: `out[k] = s * src[k]`, four lanes at a time.
+///
+/// # Safety
+///
+/// The CPU must support AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn row20_scale_avx2(out: &mut [f64; 20], src: &[f64; 20], s: f64) {
@@ -172,12 +185,22 @@ unsafe fn row20_scale_avx2(out: &mut [f64; 20], src: &[f64; 20], s: f64) {
     let ss = _mm256_set1_pd(s);
     let mut k = 0usize;
     while k < 20 {
-        let a = _mm256_loadu_pd(sp.add(k));
-        _mm256_storeu_pd(op.add(k), _mm256_mul_pd(a, ss));
+        // SAFETY: `k` is a multiple of 4 below 20, so `k + 4 <= 20`, the length
+        // of both arrays; the unaligned load and store accept any address.
+        unsafe {
+            let a = _mm256_loadu_pd(sp.add(k));
+            _mm256_storeu_pd(op.add(k), _mm256_mul_pd(a, ss));
+        }
         k += 4;
     }
 }
 
+/// AVX2 path of [`row20_fma_sub`]: `dst[k] -= factor * src[k]`, fused, four
+/// lanes at a time.
+///
+/// # Safety
+///
+/// The CPU must support both AVX2 and FMA.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn row20_fma_sub_avx2(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) {
@@ -187,10 +210,14 @@ unsafe fn row20_fma_sub_avx2(dst: &mut [f64; 20], src: &[f64; 20], factor: f64) 
     let fv = _mm256_set1_pd(factor);
     let mut k = 0usize;
     while k < 20 {
-        let d = _mm256_loadu_pd(dp.add(k));
-        let s = _mm256_loadu_pd(sp.add(k));
-        // d - factor * s == fnmadd(factor, s, d)
-        _mm256_storeu_pd(dp.add(k), _mm256_fnmadd_pd(fv, s, d));
+        // SAFETY: `k` is a multiple of 4 below 20, so `k + 4 <= 20`, the length
+        // of both arrays; the unaligned loads and store accept any address.
+        unsafe {
+            let d = _mm256_loadu_pd(dp.add(k));
+            let s = _mm256_loadu_pd(sp.add(k));
+            // d - factor * s == fnmadd(factor, s, d)
+            _mm256_storeu_pd(dp.add(k), _mm256_fnmadd_pd(fv, s, d));
+        }
         k += 4;
     }
 }
@@ -456,16 +483,32 @@ fn null_space_5x9(x1: &[Vec2F64; 5], x2: &[Vec2F64; 5]) -> Option<[[f64; 9]; 4]>
         return None;
     }
 
-    // Basis vector t is Q e_{5+t} = H₀ H₁ H₂ H₃ H₄ e_{5+t}.
+    // Basis vector t is Q [0; m] = H₀ H₁ H₂ H₃ H₄ [0; m], m row t of the mix.
     let mut basis = [[0.0f64; 9]; 4];
-    for (t, q) in basis.iter_mut().enumerate() {
-        q[5 + t] = 1.0;
+    for (q, mix) in basis.iter_mut().zip(&NULL_BASIS_MIX) {
+        q[5..].copy_from_slice(mix);
         for k in (0..5).rev() {
             apply_reflector_col(q, &us[k], k);
         }
     }
     Some(basis)
 }
+
+/// Coordinates of the basis `X, Y, Z, W` in the last four columns of Q: a
+/// reflection of the first and the last into each other.
+///
+/// The solver sets the coefficient of `W` to 1, so it cannot return an `E`
+/// whose `W` part is zero. For a sideways motion with roll `a` about the
+/// optical axis, a rectified pair included, `E` is orthogonal to every
+/// reflector and its coordinates are exactly `(-1, sin a, cos a, 0)`. The
+/// reflection makes the last one -0.6 at every roll; a mix with the middle two
+/// can be zero at another roll.
+const NULL_BASIS_MIX: [[f64; 4]; 4] = [
+    [-0.8, 0.0, 0.0, 0.6],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.6, 0.0, 0.0, 0.8],
+];
 
 /// Rank tolerance of [`null_space_5x9`]: a sample whose |r₄₄| / |r₀₀| falls
 /// below it has a null space larger than four dimensions.
@@ -1805,6 +1848,30 @@ mod tests {
             best_err < 1e-4,
             "no candidate close to E_true: best Frobenius dist (unit-norm, ±sign) = {best_err:.3e}"
         );
+    }
+
+    /// Sideways motion with any roll about the optical axis, roll 0 being a
+    /// rectified pair. Without [`NULL_BASIS_MIX`], `E` has no `W` part and is
+    /// never among the candidates.
+    #[test]
+    fn test_essential_5pt_recovers_sideways_motion_at_any_roll() {
+        for degrees in 0..360 {
+            let roll = Vec3F64::new(0.0, 0.0, f64::from(degrees).to_radians());
+            let r = crate::pose::lm_pose::so3_exp(roll);
+            let t = Vec3F64::new(1.0, 0.0, 0.0);
+            let (x1, x2) = synthetic_sample(r, t);
+            let e_true = std::f64::consts::FRAC_1_SQRT_2 * (skew(t) * r);
+
+            let best_err = essential_5pt(&x1, &x2)
+                .iter()
+                .map(|e| {
+                    let e = (1.0 / frobenius_norm33(&e.to_cols_array_2d())) * *e;
+                    let dist = |m: Mat3F64| frobenius_norm33(&m.to_cols_array_2d());
+                    dist(e - e_true).min(dist(e + e_true))
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(best_err < 1e-6, "roll {degrees}°: distance {best_err:.3e}");
+        }
     }
 
     /// All returned candidates should satisfy the epipolar constraint on

@@ -573,8 +573,8 @@ pub(crate) fn project_batch<T: DepthSample>(
     let yn = (y as f32 - p.src.cy) * p.src.inv_fy;
     #[cfg(target_arch = "aarch64")]
     let done = if neon {
-        // SAFETY: `neon` is `cpu_features().has_neon`; `zs.len()` is at most
-        // `PROJECT_BATCH`, the length of every `batch` array.
+        // SAFETY: NEON is baseline on aarch64, and `row` was cut to at most
+        // `PROJECT_BATCH` samples above, so `zs` is no longer than that.
         unsafe { project_neon(zs, x0, yn, p, u16_keys, batch) }
     } else {
         0
@@ -624,11 +624,14 @@ unsafe fn project_neon(
     let v_end = vdupq_n_f32((p.height + p.radius) as f32);
     let dst_scale = vdupq_n_f32(p.dst_scale);
     let u16_max = vdupq_n_f32(U16_MAX_OUTPUT);
-    let lanes = vld1q_u32([0u32, 1, 2, 3].as_ptr());
+    // SAFETY: the array holds the four `u32` that the load reads.
+    let lanes = unsafe { vld1q_u32([0u32, 1, 2, 3].as_ptr()) };
     let n = zs.len() & !3;
     let mut j = 0;
     while j < n {
-        let z = vld1q_f32(zs.as_ptr().add(j));
+        // SAFETY: `j` and `n` are multiples of 4 and `j < n <= zs.len()`, so
+        // the four samples from `j` on are inside `zs`.
+        let z = unsafe { vld1q_f32(zs.as_ptr().add(j)) };
         let xf = vcvtq_f32_u32(vaddq_u32(vdupq_n_u32((x0 + j) as u32), lanes));
         let px = vmulq_f32(vmulq_f32(vsubq_f32(xf, scx), sifx), z);
         let py = vmulq_f32(vyn, z);
@@ -685,9 +688,13 @@ unsafe fn project_neon(
             let k = vmvnq_u32(vreinterpretq_u32_f32(o));
             vandq_u32(k, vandq_u32(ok, valid))
         };
-        vst1q_u32(batch.key.as_mut_ptr().add(j), key);
-        vst1q_s32(batch.u.as_mut_ptr().add(j), vcvtq_s32_f32(uf));
-        vst1q_s32(batch.v.as_mut_ptr().add(j), vcvtq_s32_f32(vf));
+        // SAFETY: `j + 4 <= zs.len()` as for the load, and the caller keeps
+        // `zs.len() <= PROJECT_BATCH`, the length of `key`, `u` and `v`.
+        unsafe {
+            vst1q_u32(batch.key.as_mut_ptr().add(j), key);
+            vst1q_s32(batch.u.as_mut_ptr().add(j), vcvtq_s32_f32(uf));
+            vst1q_s32(batch.v.as_mut_ptr().add(j), vcvtq_s32_f32(vf));
+        }
         j += 4;
     }
     n

@@ -8745,6 +8745,7 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.21",
+ "wide 1.8.0",
 ]
 
 [[package]]
@@ -8870,6 +8871,7 @@ name = "kornia-io"
 version = "0.2.0"
 dependencies = [
  "criterion 0.8.2",
+ "exr",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",
@@ -11096,6 +11098,17 @@ dependencies = [
  "ort",
  "ort-sys",
  "rerun",
+]
+
+[[package]]
+name = "onnx_siglip2"
+version = "0.2.0"
+dependencies = [
+ "argh",
+ "kornia",
+ "kornia-tensor",
+ "ort",
+ "ort-sys",
 ]
 
 [[package]]

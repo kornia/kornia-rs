@@ -249,6 +249,53 @@ column, so it writes slightly more.
 
 ---
 
+#### Box sum and box mean (u8), CPU, single thread — 2026-12-22
+
+AMD Ryzen 5 3550H (x86_64), Ubuntu on WSL2, Rust 1.98.1 `--release`, OpenCV 5.1.0
+(`boxFilter` with `BORDER_REPLICATE`, `opencv` crate 0.102.0). A 1920×1080 image on
+one pinned core, best of ten runs on a laptop, so treat the times as indicative.
+
+```sh
+RAYON_NUM_THREADS=1 taskset -c 2 cargo bench -p kornia-imgproc --features opencv_bench --bench bench_box_sum -- \
+  --warm-up-time 0.1 --measurement-time 0.3 --sample-size 10
+```
+
+| Window | `box_sum_u8` ms | OpenCV sum ms | `box_mean_u8` ms | OpenCV mean ms |
+|---|---:|---:|---:|---:|
+| 3×3 | 1.65 | 1.97 | 0.67 | 1.24 |
+| 5×5 | 1.77 | 2.20 | 0.73 | 1.44 |
+| 15×15 | 2.55 | 2.98 | 1.44 | 2.26 |
+| 31×31 | 2.50 | 3.20 | 2.25 | 2.93 |
+| 101×101 | 2.68 | 3.28 | 2.17 | 2.64 |
+
+---
+
+#### Adaptive mean threshold (u8), CPU, single thread — 2026-12-23
+
+AMD Ryzen 5 3550H (x86_64), Ubuntu on WSL2, Rust 1.98.1 `--release`, OpenCV 5.1.0
+(`adaptiveThreshold` with `ADAPTIVE_THRESH_MEAN_C`, `opencv` crate 0.102.0). kornia is
+`AdaptiveThresholdMean`, with the same output. Each time is the lowest of ten criterion
+medians, one from each run of this command. The machine is a laptop, so treat the times as
+indicative. The box sum table above is from another day, so do not compare the two.
+
+```sh
+RAYON_NUM_THREADS=1 taskset -c 2 cargo bench -p kornia-imgproc --features opencv_bench --bench bench_threshold -- \
+  --warm-up-time 0.1 --measurement-time 0.3 --sample-size 10 --output-format bencher
+```
+
+| Window | kornia 640×480 ms | OpenCV ms | kornia 1920×1080 ms | OpenCV ms | kornia 3840×2160 ms | OpenCV ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 3×3 | 0.09 | 0.14 | 0.57 | 1.21 | 2.62 | 5.51 |
+| 5×5 | 0.09 | 0.18 | 0.62 | 1.31 | 2.86 | 6.12 |
+| 15×15 | 0.18 | 0.30 | 1.23 | 2.23 | 5.23 | 9.90 |
+| 31×31 | 0.32 | 0.35 | 2.19 | 2.58 | 8.74 | 10.6 |
+| 51×51 | 0.32 | 0.36 | 2.18 | 2.65 | 8.64 | 10.8 |
+| 67×67 | 0.33 | 0.38 | 2.12 | 2.75 | 8.67 | 10.8 |
+| 101×101 | 0.34 | 0.42 | 2.19 | 2.77 | 8.85 | 11.7 |
+| 4097×4097 | 1.03 | 7.26 | 7.03 | 59.6 | 24.6 | 131 |
+
+---
+
 ## GPU resize benchmarks — native CUDA (NVRTC) — 2026-06-30
 
 Rewritten kernels using `cudarc` + NVRTC instead of CubeCL, enabling `__ldg`

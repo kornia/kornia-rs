@@ -1,5 +1,12 @@
 use criterion::{criterion_group, criterion_main, Criterion};
-use kornia_apriltag::{family::TagFamilyKind, AprilTagDecoder, DecodeTagsConfig};
+use kornia_apriltag::{
+    family::TagFamilyKind,
+    segmentation::{find_connected_components, find_gradient_clusters_cached},
+    threshold::{adaptive_threshold, TileMinMax},
+    union_find::UnionFind,
+    utils::Pixel,
+    AprilTagDecoder, DecodeTagsConfig,
+};
 use kornia_image::Image;
 use kornia_imgproc::color::gray_from_rgb_u8;
 use kornia_io::jpeg::read_image_jpeg_rgb8;
@@ -55,8 +62,33 @@ fn bench_decoding(c: &mut Criterion) {
         });
     });
 
+    bench_cached_clusters(c, &gray_img);
+
     #[cfg(not(windows))]
     bench_references(c, &img, &gray_img);
+}
+
+/// Measures the public `find_gradient_clusters_cached`, which the decoder does not use, on the
+/// photograph and on a grid of dark squares of the same size, which has far more clusters.
+fn bench_cached_clusters(c: &mut Criterion, photo: &Image<u8, 1>) {
+    let (width, n_pixels) = (photo.width(), photo.as_slice().len());
+    let is_dark = |i: usize| i % width % 16 < 12 && i / width % 16 < 12;
+    let squares = (0..n_pixels)
+        .map(|i| if is_dark(i) { 20 } else { 230 })
+        .collect();
+    let squares = Image::new(photo.size(), squares).unwrap();
+
+    for (name, img) in [("photo", photo), ("squares", &squares)] {
+        let mut bin = Image::from_size_val(img.size(), Pixel::Skip).unwrap();
+        let mut tile_min_max = TileMinMax::new(img.size(), 4);
+        adaptive_threshold(img, &mut bin, &mut tile_min_max, 5).unwrap();
+        let mut components = UnionFind::new(n_pixels);
+        find_connected_components(&bin, &mut components).unwrap();
+
+        c.bench_function(&format!("find_gradient_clusters_cached/{name}"), |b| {
+            b.iter(|| std::hint::black_box(find_gradient_clusters_cached(&bin, &mut components)));
+        });
+    }
 }
 
 /// Runs the reference detectors with image conversion outside the timed loops.
