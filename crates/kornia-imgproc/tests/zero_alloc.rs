@@ -15,26 +15,37 @@ use kornia_imgproc::optical_flow_pyr_lk::{
 };
 use kornia_imgproc::pyramid::{pyrdown_separable_f32, pyrdown_u8};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Counting;
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
-// SAFETY: forwards every call to `System` unchanged; only counts.
+thread_local! {
+    static LOCAL: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count() {
+    ALLOCS.fetch_add(1, Ordering::Relaxed);
+    LOCAL.with(|n| n.set(n.get().wrapping_add(1)));
+}
+
+// SAFETY: forwards every call to `System` unchanged. The atomic and const-initialized
+// thread-local counter do not allocate or re-enter the allocator.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        count();
         System.alloc(layout)
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        count();
         System.alloc_zeroed(layout)
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        count();
         System.realloc(ptr, layout, new_size)
     }
 
@@ -49,9 +60,35 @@ static GLOBAL: Counting = Counting;
 /// Heap allocations made by the second call of `f` (the first warms up).
 fn steady_allocs(mut f: impl FnMut()) -> usize {
     f();
+    measured_allocs(f)
+}
+
+fn measured_allocs(f: impl FnOnce()) -> usize {
     let before = ALLOCS.load(Ordering::Relaxed);
     f();
     ALLOCS.load(Ordering::Relaxed) - before
+}
+
+// An idle Rayon worker can lazily allocate its sleep condvar during the LK window.
+// Never retry an allocation on the caller. Require one completely allocation-free
+// pass across all threads, so persistent worker allocations still fail.
+fn lk_steady_allocs(mut f: impl FnMut()) -> usize {
+    f();
+    // Each worker has its own sleep condvar. Allow one retry per worker.
+    let retries = if cfg!(feature = "rayon") {
+        rayon::current_num_threads()
+    } else {
+        0
+    };
+    let mut n = 0;
+    for _ in 0..=retries {
+        let local = LOCAL.get();
+        n = measured_allocs(&mut f);
+        if n == 0 || LOCAL.get() != local {
+            break;
+        }
+    }
+    n
 }
 
 fn lcg(n: usize) -> Vec<u8> {
@@ -106,7 +143,7 @@ fn frontend_kernels_do_not_allocate_in_steady_state() -> Result<(), Box<dyn std:
     let mut prev_f32 = build_lk_pyramid(&src_f32, 3)?;
     let mut next_f32 = build_lk_pyramid(&src_f32, 3)?;
     prev_f32.compute_gradients()?;
-    let n = steady_allocs(|| {
+    let n = lk_steady_allocs(|| {
         prev_f32.rebuild(&src_f32, 3).unwrap();
         prev_f32.compute_gradients().unwrap();
         next_f32.rebuild(&src_f32, 3).unwrap();

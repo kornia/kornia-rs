@@ -119,8 +119,8 @@ pub struct SiftCuda {
     /// survivor grouping.
     ranges: CudaSlice<i32>,
     n_desc: usize,
-    /// Opt-in rotated-frame descriptor: faster, not bit-exact. See
-    /// [`super::descriptor`].
+    /// Use atomic additions for orientation histograms and a rotated sampling
+    /// grid for descriptors. See [`Self::set_fast_descriptor`].
     fast_descriptor: bool,
     base_kernel: Vec<f32>,
     layer_kernels: Vec<Vec<f32>>,
@@ -269,11 +269,16 @@ impl SiftCuda {
         })
     }
 
-    /// Select the rotated-frame descriptor kernel.
+    /// Enable fast orientation assignment and descriptor sampling (off by default).
     ///
-    /// Faster, and its cost does not grow with keypoint scale, but the
-    /// descriptors are a sampling approximation of `cv::SIFT`'s rather than a
-    /// reproduction. Detection, orientation and the scale space are unaffected.
+    /// Fast mode sums each orientation histogram with floating-point atomics
+    /// in no fixed order. Rounding can make angles vary slightly between runs
+    /// and move a borderline peak across the threshold, adding or dropping
+    /// a keypoint. Scale-space construction and extrema detection are unchanged.
+    ///
+    /// The fast descriptor approximates the default by sampling a grid in the
+    /// keypoint's rotated frame. The number of grid points stays the same at
+    /// every keypoint scale.
     pub fn set_fast_descriptor(&mut self, on: bool) {
         self.fast_descriptor = on;
     }

@@ -1,7 +1,7 @@
 //! RANSAC-based robust wrapper for PnP solvers.
 
 use super::ap3p::solve_ap3p_multi_into;
-use super::epnp::solve_epnp;
+use super::epnp::{is_flat, solve_epnp, solve_spatial};
 use super::ops::{intrinsics_as_vectors, project_sq_error, vec2_is_finite, vec3_is_finite};
 use super::p3p::solve_p3p_multi_into;
 use super::refine::refine_pose_lm;
@@ -9,6 +9,7 @@ use super::refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_su
 use super::reprojection::{
     f32_bound_at_most, has_simd_kernel, is_pinhole_inlier, score_pinhole, PinholePoints,
 };
+use super::sqpnp::solve_sqpnp;
 use super::{EPnPParams, LMRefineParams, PnPError, PnPMethod, PnPResult};
 use crate::ransac::engine::lo::{
     early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
@@ -274,7 +275,11 @@ pub struct PnPRansacResult {
 /// # Behaviour
 ///
 /// - **Minimal sample size:** 3 for AP3P and P3P (scoring every algebraic
-///   root that passes cheirality), 4 for EPnP.
+///   root that passes cheirality), 4 for EPnP. Four flat points go to
+///   [SQPnP](crate::pnp::sqpnp) if a P3P pose of three of them roughly fits
+///   the fourth, and are rejected otherwise. Noise can reject the only good
+///   sample: with the four corners of a tag, 1 px of noise and one to four
+///   outliers, up to 5 % of the calls find no pose.
 /// - **Model rejection:** With pinhole EPnP and a positive threshold, each
 ///   sample point must reproject within four times `params.threshold` before
 ///   consensus scoring. This bound was benchmarked for pinhole cameras and
@@ -305,8 +310,8 @@ pub struct PnPRansacResult {
 /// - **Default final refinement (`params.refit`):** the winner is polished once by
 ///   Levenberg–Marquardt with a Huber loss at the threshold over the
 ///   correspondences within 1.5 thresholds of it (at most 20 iterations):
-///   [`refine_pose_lm_analytic`] without distortion (closed-form Jacobian, no
-///   allocation), [`refine_pose_lm`] with it. The polished pose is rescored on
+///   [`refine_pose_lm_analytic`] without distortion (no allocation),
+///   [`refine_pose_lm`] with it. The polished pose is rescored on
 ///   all observations and returned whether or not it has more inliers,
 ///   unless it keeps fewer than `max(min support, 4)` (#1463: on the EPOS
 ///   T-LESS and YCB-V records this single polish is more accurate at equal
@@ -330,6 +335,8 @@ pub struct PnPRansacResult {
 ///
 /// [`PnPRansacResult`] containing the estimated pose, its exact inlier indices
 /// and mask, refinement status, draw count, and termination reason.
+/// At low inlier rates a wrong pose can come back, above all with EPnP: check
+/// `inliers.len()` or use [`PnPMethod::P3P`].
 ///
 /// # Errors
 ///
@@ -841,6 +848,7 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
         image,
         image_undistorted,
         valid_sampleable,
+        num_valid,
         k,
         cam_intr,
         distortion,
@@ -1025,7 +1033,7 @@ fn pnp_termination(
 /// Invert `distort_point_polynomial` for one pixel using
 /// [`undistort_normalized_point_iter`], returning the undistorted pixel
 /// coordinate or `None` if inversion fails to converge to a finite preimage.
-fn undistort_point_polynomial(
+pub(super) fn undistort_point_polynomial(
     uv: Vec2F32,
     intr: &CameraIntrinsic,
     dist: &PolynomialDistortion,
@@ -1171,6 +1179,8 @@ struct PnpProblem<'a> {
     /// Per-point sampleability mask when any observation is non-finite or fails
     /// up-front undistortion (`None` when all `n` observations are valid).
     valid_sampleable: Option<Vec<bool>>,
+    /// Number of usable observations.
+    num_valid: usize,
     k: &'a Mat3AF32,
     cam_intr: CameraIntrinsic,
     distortion: Option<&'a PolynomialDistortion>,
@@ -1231,10 +1241,10 @@ impl PnpProblem<'_> {
 }
 
 impl RobustRefine for PnpProblem<'_> {
-    /// Levenberg–Marquardt over `idx` from `seed`: the closed-form-Jacobian
-    /// solver without distortion, [`refine_pose_lm`] with it. The loss maps
-    /// to the [`crate::ransac::RobustKernelKind`] of the same name, of scale
-    /// `sqrt(width_sq)` thresholds; the closed-form solver implements Huber
+    /// Levenberg–Marquardt over `idx` from `seed`: [`refine_pose_lm_analytic`]
+    /// without distortion, [`refine_pose_lm`] with it. The loss maps to the
+    /// [`crate::ransac::RobustKernelKind`] of the same name, of scale
+    /// `sqrt(width_sq)` thresholds; [`refine_pose_lm_analytic`] implements Huber
     /// only, so a Cauchy loss without distortion returns `None`.
     fn refine(
         &self,
@@ -1364,7 +1374,7 @@ impl PnpProblem<'_> {
     /// Run a non-minimal EPnP refit over `mask` using reusable `scratch`
     /// buffers.
     ///
-    /// The refit is linear EPnP on the inliers' undistorted pixels, then (unless
+    /// The refit is [`solve_epnp`] on the inliers' undistorted pixels, then (unless
     /// `base` is `PnPMethod::EPnP` with `refine_lm: None`) Levenberg–Marquardt
     /// from that pose over every raw inlier. Starting LM from the all-inlier
     /// linear pose rather than the minimal-sample pose reaches the better of the
@@ -1402,7 +1412,7 @@ impl PnpProblem<'_> {
             },
             _ => &LMRefineParams::default(),
         };
-        // Use the analytic pinhole Jacobian when it supports the requested kernel.
+        // Use the solver that does not allocate when it supports the requested kernel.
         if self.distortion.is_none() && refine_pose_lm_analytic_supports(lm) {
             refine_pose_lm_analytic(
                 &scratch.w_all,
@@ -1477,12 +1487,16 @@ impl Problem for PnpProblem<'_> {
             }
             PnPMethod::EPnP(_) | PnPMethod::EPnPDefault => {
                 self.candidates.clear();
-                match solve_epnp(
+                if is_flat(&self.w_min) {
+                    self.fit_flat_sample(sample);
+                    return;
+                }
+                match solve_spatial(
                     &self.w_min,
                     &self.i_min,
                     self.k,
                     None,
-                    &self.linear_epnp_params,
+                    &self.linear_epnp_params.tol,
                 ) {
                     Ok(pose) => self.candidates.push(pose),
                     Err(_e) => {
@@ -1522,6 +1536,36 @@ impl Problem for PnpProblem<'_> {
 }
 
 impl PnpProblem<'_> {
+    /// Solve the flat EPnP sample in `w_min` and `i_min` with SQPnP. With an outlier in the sample
+    /// SQPnP takes five times as long as EPnP, so screen the sample first: a P3P pose of three
+    /// points must bring the fourth within [`EPNP_SAMPLE_REPROJECTION_FACTOR`] thresholds. Four
+    /// matches in all are one sample: solve it unscreened on the first draw, the others repeat it.
+    fn fit_flat_sample(&mut self, sample: &[usize]) {
+        let only_sample = self.num_valid == EPNP_MIN_SAMPLE_SIZE;
+        if only_sample && self.minimal_fits > 1 {
+            return;
+        }
+        let bound = EPNP_SAMPLE_REPROJECTION_FACTOR.powi(2) * self.threshold_sq;
+        let mut poses = std::mem::take(&mut self.candidates);
+        let plausible = only_sample
+            || (0..EPNP_MIN_SAMPLE_SIZE).any(|fourth| {
+                let triangle = [1, 2, 3].map(|i| (fourth + i) % EPNP_MIN_SAMPLE_SIZE);
+                let world = triangle.map(|i| self.w_min[i]);
+                let image = triangle.map(|i| self.i_min[i]);
+                // An error, for three points on a line, leaves `poses` empty.
+                let _ = solve_p3p_multi_into(&world, &image, self.k, &mut poses);
+                poses.iter().any(|pose| {
+                    self.squared_error(pose, sample[fourth])
+                        .is_some_and(|error| f64::from(error) <= bound)
+                })
+            });
+        poses.clear();
+        if plausible {
+            poses.extend(solve_sqpnp(&self.w_min, &self.i_min, self.k, None).ok());
+        }
+        self.candidates = poses;
+    }
+
     /// Write into `mask` whether each correspondence is an inclusive inlier,
     /// [`Self::squared_error`] `<= bound`, and return the inlier count. `bound`
     /// is the squared threshold as [`f32_bound_at_most`] gives it, so the
@@ -2727,6 +2771,7 @@ mod tests {
             image,
             image_undistorted: None,
             valid_sampleable: None,
+            num_valid: world.len(),
             k,
             cam_intr: CameraIntrinsic {
                 fx: f64::from(k.x_axis().x),
@@ -3015,8 +3060,8 @@ mod tests {
         assert!(best.score.support < support_before);
     }
 
-    /// On a coplanar scene, where linear EPnP degrades, the LM polish of a
-    /// shifted incumbent preserves support, improves accuracy and reports
+    /// On a coplanar scene, the LM polish of a shifted incumbent preserves
+    /// support, improves accuracy and reports
     /// `Refinement::Polished` with a consistent mask.
     #[test]
     fn pnp_polish_on_a_coplanar_scene_preserves_support() {
@@ -3091,7 +3136,7 @@ mod tests {
     /// The distorted twin of `pnp_polish_runs_when_refit_rejected_and_preserves_support`:
     /// with a distortion model the polish must run the distortion-aware LM
     /// (the analytic solver has no distortion model) and still recover the
-    /// pose on coplanar points where the linear refit fails.
+    /// pose on coplanar points.
     #[test]
     fn pnp_polish_with_distortion_recovers_a_coplanar_pose() {
         let (r, t) = pose_gt();

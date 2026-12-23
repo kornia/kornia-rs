@@ -312,3 +312,194 @@ fn round_to_index_matches_round_and_clamp() {
         }
     }
 }
+
+/// The CUDA kernels against the CPU path, through the public functions.
+#[cfg(feature = "cuda")]
+mod cuda {
+    use std::sync::Arc;
+
+    use cudarc::driver::CudaStream;
+
+    use super::*;
+    use crate::cuda::color::test_utils::default_stream;
+    use crate::warp::perspective::invert_homography;
+
+    /// Device vs host for one u8 nearest warp. Both destinations start at 7, so
+    /// a pixel the kernel leaves unwritten shows.
+    fn assert_u8_nearest_device_equals_host<const C: usize>(
+        src_size: ImageSize,
+        dst_size: ImageSize,
+        stream: &Arc<CudaStream>,
+        what: &str,
+        warp: impl Fn(&Image<u8, C>, &mut Image<u8, C>) -> Result<(), ImageError>,
+    ) {
+        let src = labelled_src::<C>(src_size.width, src_size.height).unwrap();
+        let mut cpu_dst = Image::<u8, C>::from_size_val(dst_size, 7).unwrap();
+        let mut d_dst = cpu_dst.to_cuda(stream).unwrap();
+        warp(&src, &mut cpu_dst).unwrap();
+        warp(&src.to_cuda(stream).unwrap(), &mut d_dst).unwrap();
+        assert!(
+            d_dst.to_host_owned().unwrap().as_slice() == cpu_dst.as_slice(),
+            "{what} C={C} {src_size:?} -> {dst_size:?}: device differs from host"
+        );
+    }
+
+    /// One affine and one projective nearest warp of the same size.
+    fn assert_u8_nearest_pair<const C: usize>(
+        h: &[f32; 9],
+        src_size: ImageSize,
+        dst_size: ImageSize,
+        stream: &Arc<CudaStream>,
+    ) {
+        let a = [h[0], h[1], h[2], h[3], h[4], h[5]];
+        assert_u8_nearest_device_equals_host::<C>(
+            src_size,
+            dst_size,
+            stream,
+            &format!("affine {a:?}"),
+            |s, d| warp_affine_u8(s, d, &a, InterpolationMode::Nearest),
+        );
+        if invert_homography(h).is_some() {
+            assert_u8_nearest_device_equals_host::<C>(
+                src_size,
+                dst_size,
+                stream,
+                &format!("perspective {h:?}"),
+                |s, d| warp_perspective_u8(s, d, h, InterpolationMode::Nearest),
+            );
+        }
+    }
+
+    /// Two contexts on one device: a kernel compiled in one is not valid in the other.
+    #[test]
+    fn u8_nearest_device_equals_host_in_separate_contexts() {
+        use cudarc::driver::{result, sys, CudaContext};
+
+        let primary = default_stream();
+        let device = result::device::get(0).unwrap();
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the driver symbol has this ABI; device is valid and ownership transfers below.
+        let separate = unsafe {
+            // As in `harris_separate_contexts`: cudarc's safe constructor omits CUDA 13.2.
+            let create = sys::culib().get::<unsafe extern "C" fn(*mut sys::CUcontext, u32, sys::CUdevice) -> sys::CUresult>(b"cuCtxCreate_v2\0").unwrap();
+            create(&mut raw, 0, device).result().unwrap();
+            CudaContext::from_raw_context(0, device, raw).unwrap()
+        };
+        let h = [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        for stream in [&primary, &separate.default_stream(), &primary] {
+            assert_u8_nearest_pair::<3>(&h, sz(5, 7), sz(9, 6), stream);
+        }
+    }
+
+    /// 34 kernels in one context, two more than the cache holds, then the first ones again.
+    #[test]
+    fn u8_nearest_device_equals_host_past_the_cache_cap() {
+        let stream = default_stream();
+        let h = [0.9, 0.2, 0.5, -0.1, 1.1, -0.5, 0.01, -0.02, 1.0];
+        macro_rules! check {
+            ($($c:literal)*) => {
+                $(assert_u8_nearest_pair::<$c>(&h, sz(5, 7), sz(9, 6), &stream);)*
+            };
+        }
+        check!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 1 2 3 4);
+    }
+
+    /// Seeded sweep of small images. Quarter-step coefficients put many
+    /// coordinates exactly on `.5` ties and image edges; thin sources and
+    /// C = 2 (no arm of its own in any other kernel) are included.
+    #[test]
+    fn u8_nearest_device_equals_host_on_ties_and_edges() {
+        let stream = default_stream();
+        let mut rng = Lcg(1795);
+        for i in 0..1200 {
+            let mut m = [(); 9].map(|_| rng.below(33) as f32 * 0.25 - 4.0);
+            m[6] = rng.below(21) as f32 * 0.01 - 0.1;
+            m[7] = rng.below(21) as f32 * 0.01 - 0.1;
+            m[8] = 1.0;
+            let src = sz(1 + rng.below(9) as usize, 1 + rng.below(9) as usize);
+            let dst = sz(1 + rng.below(40) as usize, 1 + rng.below(20) as usize);
+            match i % 4 {
+                0 => assert_u8_nearest_pair::<1>(&m, src, dst, &stream),
+                1 => assert_u8_nearest_pair::<2>(&m, src, dst, &stream),
+                2 => assert_u8_nearest_pair::<3>(&m, src, dst, &stream),
+                _ => assert_u8_nearest_pair::<4>(&m, src, dst, &stream),
+            }
+        }
+    }
+
+    /// Larger images under rotations and mild projective terms, where a
+    /// different grouping or a fused multiply-add changes some coordinates by
+    /// an ulp. The right angles give a per-column step of about 4e-8, which is
+    /// judged on the row constant.
+    #[test]
+    fn u8_nearest_device_equals_host_on_rotations() {
+        let stream = default_stream();
+        let mut rng = Lcg(2024);
+        let (src, dst) = (sz(641, 479), sz(701, 523));
+        let angles = [0.0, 90.0, 180.0, 270.0, 45.0, 30.0]
+            .into_iter()
+            .chain((0..18).map(|_| rng.below(36_000) as f32 * 0.01));
+        for angle in angles.collect::<Vec<_>>() {
+            let scale = 0.5 + rng.below(1000) as f32 * 0.0015;
+            let a = get_rotation_matrix2d((320.0, 239.0), angle, scale);
+            let p = [(); 2].map(|_| rng.below(2001) as f32 * 1e-6 - 1e-3);
+            let h = [a[0], a[1], a[2], a[3], a[4], a[5], p[0], p[1], 1.0];
+            assert_u8_nearest_pair::<1>(&h, src, dst, &stream);
+            assert_u8_nearest_pair::<3>(&h, src, dst, &stream);
+        }
+    }
+
+    /// Steps on both sides of the 1e-6 threshold of `axis_in_bounds`. Row or
+    /// column 0 maps to coordinate 0 plus `step * x`, so a pixel is in or out
+    /// depending on which side of the threshold the step falls.
+    #[test]
+    fn u8_nearest_device_equals_host_on_degenerate_axes() {
+        let stream = default_stream();
+        for step in [4e-8, 5e-7, 9e-7, 2e-6, 1e-5] {
+            for step in [step, -step] {
+                // Transpose with a tiny x step, then identity with a tiny y step.
+                let transpose = [0.0, 1.0, 0.0, 1.0, step, 0.0, 0.0, 0.0, 1.0];
+                let shear = [1.0, 0.0, 0.0, step, 1.0, 0.0, 0.0, 0.0, 1.0];
+                for h in [transpose, shear] {
+                    assert_u8_nearest_pair::<1>(&h, sz(40, 30), sz(50, 45), &stream);
+                    assert_u8_nearest_pair::<3>(&h, sz(40, 30), sz(50, 45), &stream);
+                }
+            }
+        }
+    }
+
+    /// The u8 warps give the same error on the device as on the host: no
+    /// bicubic or Lanczos kernel, no singular homography, no host/device pair.
+    #[test]
+    fn u8_warp_device_errors() {
+        let stream = default_stream();
+        let src = labelled_src::<3>(8, 6).unwrap();
+        let d_src = src.to_cuda(&stream).unwrap();
+        let mut d_dst = Image::<u8, 3>::zeros_cuda(src.size(), &stream).unwrap();
+        let a = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let h = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        for mode in [InterpolationMode::Bicubic, InterpolationMode::Lanczos] {
+            assert!(matches!(
+                warp_affine_u8(&d_src, &mut d_dst, &a, mode),
+                Err(ImageError::UnsupportedInterpolation(m)) if m == mode
+            ));
+            assert!(matches!(
+                warp_perspective_u8(&d_src, &mut d_dst, &h, mode),
+                Err(ImageError::UnsupportedInterpolation(m)) if m == mode
+            ));
+        }
+        let nearest = InterpolationMode::Nearest;
+        assert!(matches!(
+            warp_perspective_u8(&d_src, &mut d_dst, &[0.0; 9], nearest),
+            Err(ImageError::CannotComputeDeterminant)
+        ));
+        assert!(matches!(
+            warp_affine_u8(&src, &mut d_dst, &a, nearest),
+            Err(ImageError::MixedResidency)
+        ));
+        assert!(matches!(
+            warp_perspective_u8(&src, &mut d_dst, &h, nearest),
+            Err(ImageError::MixedResidency)
+        ));
+    }
+}

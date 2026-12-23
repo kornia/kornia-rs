@@ -22,6 +22,17 @@ fn no_device_err(op: &str) -> PyErr {
     ))
 }
 
+/// A mode without a kernel (bicubic or Lanczos in a u8 warp) is a `ValueError`,
+/// as on the numpy path; the rest are runtime errors.
+fn geometry_err(e: kornia_image::ImageError) -> PyErr {
+    match e {
+        kornia_image::ImageError::UnsupportedInterpolation(_) => PyValueError::new_err(format!(
+            "{e}; a u8 device image warps with 'nearest' or 'bilinear'"
+        )),
+        e => err(e),
+    }
+}
+
 /// A geometry-op result: a freshly allocated device image, or the caller's
 /// `out=` object handed back (torch-style) so frame loops allocate nothing.
 pub(crate) enum PyOut {
@@ -150,7 +161,7 @@ fn run_geometry_t<T: GeomElem, const C: usize>(
     // (bounds-guarded grid; warp border cases write 0 rather than skipping),
     // so the uninitialized destination is fully overwritten.
     let mut dst = unsafe { Image::<T, C>::uninit_cuda(dst_size, &stream) }.map_err(err)?;
-    f(&mut dst).map_err(err)?;
+    f(&mut dst).map_err(geometry_err)?;
     Ok(PyImageApi::from_device(wrap(dst), cs, device_mode::<T>(C)))
 }
 
@@ -275,9 +286,9 @@ pub(crate) fn resize(
 }
 
 /// One u8 channel-count warp arm (affine or perspective — `op` is the
-/// public residency-dispatched u8 warp). Matches the numpy u8 path's
-/// semantics: the interpolation string is validated but the u8 warps are
-/// bilinear-only, on host and device alike.
+/// public residency-dispatched u8 warp, with the interpolation mode bound).
+/// Like the numpy u8 path, it samples with nearest or bilinear and raises
+/// `ValueError` for other modes.
 #[allow(clippy::too_many_arguments)]
 fn warp_u8<const C: usize>(
     py: Python<'_>,
@@ -299,7 +310,7 @@ fn warp_u8<const C: usize>(
             op_name,
             "u8, same channel count as the input",
             unwrap,
-            |dst| op(src, dst).map_err(err),
+            |dst| op(src, dst).map_err(geometry_err),
         )?;
         return Ok(PyOut::Reused(out));
     }
@@ -307,7 +318,8 @@ fn warp_u8<const C: usize>(
 }
 
 /// Dispatch a warp over the device image's dtype/channels: f32 C3 keeps the
-/// full interpolation-mode set; u8 C1/C3/C4 run the bilinear u8 kernels.
+/// full interpolation-mode set; u8 C1/C3/C4 run the nearest or bilinear u8
+/// kernels.
 macro_rules! warp_arms {
     ($py:ident, $img:ident, $dst_size:ident, $out:ident, $name:literal,
      $f32_arm:expr, $u8_op:expr) => {{
@@ -361,7 +373,7 @@ macro_rules! warp_arms {
 }
 
 /// Device warp-affine (forward 2×3 matrix, inverted internally like CPU) —
-/// f32 C3 with the full mode set, or u8 C1/C3/C4 bilinear.
+/// f32 C3 with the full mode set, or u8 C1/C3/C4 nearest / bilinear.
 pub(crate) fn warp_affine(
     py: Python<'_>,
     img: &PyImageApi,
@@ -393,18 +405,14 @@ pub(crate) fn warp_affine(
             })
             .map(PyOut::New)
         },
-        // The device u8 warps have a bilinear kernel only (#1795).
         |s: &Image<u8, _>, d: &mut Image<u8, _>| kornia_imgproc::warp::warp_affine_u8(
-            s,
-            d,
-            &m,
-            kornia_imgproc::interpolation::InterpolationMode::Bilinear
+            s, d, &m, mode
         )
     )
 }
 
 /// Device warp-perspective (forward 3×3 homography) — f32 C3 with the full
-/// mode set, or u8 C1/C3/C4 bilinear.
+/// mode set, or u8 C1/C3/C4 nearest / bilinear.
 pub(crate) fn warp_perspective(
     py: Python<'_>,
     img: &PyImageApi,
@@ -436,12 +444,8 @@ pub(crate) fn warp_perspective(
             })
             .map(PyOut::New)
         },
-        // The device u8 warps have a bilinear kernel only (#1795).
         |s: &Image<u8, _>, d: &mut Image<u8, _>| kornia_imgproc::warp::warp_perspective_u8(
-            s,
-            d,
-            &m,
-            kornia_imgproc::interpolation::InterpolationMode::Bilinear
+            s, d, &m, mode
         )
     )
 }
