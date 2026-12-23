@@ -407,8 +407,8 @@ fn median(values: &mut [f32]) -> f32 {
 /// The solver works in a frame centred on the points nearest the initial camera and scaled by their
 /// distance from that camera, so large world coordinates (points far from the origin, a far camera,
 /// or millimetre units) do not break its `f32` steps. The returned pose is in the original world
-/// frame. The LM settings that depend on the pose units (`initial_lambda`, `gradient_tolerance`)
-/// act in that frame.
+/// frame. The LM settings that depend on the pose units (`initial_lambda`, `gradient_tolerance`,
+/// `step_tolerance`) act in that frame.
 ///
 /// # Arguments
 ///
