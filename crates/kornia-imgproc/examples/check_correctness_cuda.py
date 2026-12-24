@@ -19,11 +19,14 @@ resize bilinear  — half-pixel alignment (dx+0.5)*scale-0.5, clamped taps.
                    Matches cv2.INTER_LINEAR exactly (both use BORDER_REPLICATE
                    internally for the 2-tap edge case).
 
-resize nearest   — floor((dx+0.5)*scale), clamped. Matches cv2.INTER_NEAREST.
+resize nearest   — round((dx+0.5)*scale-0.5), clamped. The reference
+                   uses floor(dx*scale), without the half-pixel offset, so the
+                   kernels differ and the rows are report-only.
 
-resize bicubic   — Keys a=-0.5, half-pixel alignment, BORDER_REPLICATE for OOB
-                   taps. cv2.INTER_CUBIC also uses a=-0.5 and BORDER_REPLICATE.
-                   Expect ≤3e-4 max error (f32 FMA vs double accumulation).
+resize bicubic   — Our kernel uses Keys' cubic interpolation with a=-0.5 and
+                   half-pixel alignment. The reference uses a=-0.75, so the
+                   kernels differ. We report max error for information only
+                   and no pass/fail threshold is applied.
 
 resize lanczos   — Our kernel is Lanczos-3 (3-lobe, 6-tap separable).
                    cv2.INTER_LANCZOS4 is Lanczos-4 (4-lobe, 8-tap 2D).
@@ -40,10 +43,11 @@ warp bilinear    — Centre-pixel OOB → zero (BORDER_CONSTANT). The +1 tap at
 warp nearest     — Centre-pixel OOB → zero, rounded tap clamped into [0, src-1].
                    Matches cv2.INTER_NEAREST.
 
-warp bicubic     — Keys a=-0.5, BORDER_REPLICATE for the 4×4 OOB taps.
-                   cv2 INTER_CUBIC + BORDER_CONSTANT=0 uses zero for OOB taps.
-                   Interior pixels match; border pixels where some 4×4 taps are
-                   OOB will differ. We report interior (inner 80%) separately.
+warp bicubic     — Our kernel uses Keys' cubic interpolation with a=-0.5 and
+                   BORDER_REPLICATE for OOB 4×4 taps. The reference uses
+                   a=-0.75 and BORDER_CONSTANT=0, so the kernels differ.
+                   The identity case keeps its 3e-4 check; non-identity cases
+                   report the maximum error only.
 
 warp lanczos     — Our kernel is Lanczos-3 (6-tap 2D).
                    cv2.INTER_LANCZOS4 is Lanczos-4 (8-tap 2D). REPORT ONLY.
@@ -106,27 +110,33 @@ def rotation_matrix_cv(w: int, h: int, angle_deg: float) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 def check_resize() -> bool:
+    """Compare kornia-rs CUDA resize output with the OpenCV reference.
+
+    Nearest and bicubic use different coordinate conventions or interpolation
+    kernels, so those rows are report-only. Bilinear rows retain their
+    configured pass/fail thresholds.
+    """
     print("\n=== resize vs cv2 ===")
     all_ok = True
 
     # tol=None → report max error only, no pass/fail threshold.
     #
-    # nearest: kornia-rs uses floor((dst+0.5)*scale) — PIL convention.
+    # nearest: kornia-rs uses round((dst + 0.5) * scale - 0.5), clamped.
     #          cv2.INTER_NEAREST uses floor(dst*scale) — no half-pixel offset.
     #          Convention mismatch, not a bug. Yields ~1-pixel shift for integer scales.
     #
-    # bicubic: kornia-rs clamps OOB 4×4 taps to the edge pixel (BORDER_REPLICATE).
-    #          cv2.resize INTER_CUBIC uses BORDER_REFLECT_101 internally for OOB taps.
-    #          Interior pixels agree; border pixels diverge.
-    #          For upscale the source coords go more negative → more OOB taps → larger error.
+    # bicubic: kornia-rs uses a=-0.5, while cv2.INTER_CUBIC uses a=-0.75.
+    #          The different cubic kernels can differ at interior pixels as well
+    #          as at the borders. Border handling can introduce additional
+    #          differences, especially when upscaling produces more OOB taps.
     cases = [
         # (mode,  sw,  sh,  dw,  dh,  cv2_interp,              tol,   interior)
         ("bilinear", 64, 48, 32, 24, cv2.INTER_LINEAR,  2e-5,  False),
         ("bilinear", 32, 24, 64, 48, cv2.INTER_LINEAR,  2e-5,  False),  # upscale
         ("nearest",  64, 48, 32, 24, cv2.INTER_NEAREST, None,  False),  # convention diff
         ("nearest",  64, 48, 21, 16, cv2.INTER_NEAREST, None,  False),  # convention diff
-        ("bicubic",  64, 48, 32, 24, cv2.INTER_CUBIC,   None,  False),  # border diff
-        ("bicubic",  32, 24, 64, 48, cv2.INTER_CUBIC,   None,  False),  # border diff
+        ("bicubic",  64, 48, 32, 24, cv2.INTER_CUBIC,   None,  False),  # report-only: kernel diff
+        ("bicubic",  32, 24, 64, 48, cv2.INTER_CUBIC,   None,  False),  # report-only: kernel diff
         ("lanczos",  64, 48, 32, 24, cv2.INTER_LANCZOS4, None, False),  # diff kernel
     ]
 
@@ -156,6 +166,12 @@ CV2_INTERP = {
 }
 
 def check_warp() -> bool:
+    """Compare kornia-rs CUDA warp-affine output with the OpenCV reference.
+
+    Bicubic and Lanczos use different kernels from the OpenCV reference and
+    are report-only. The bicubic identity case retains its 3e-4 tolerance;
+    bilinear and nearest cases use their configured thresholds.
+    """
     print("\n=== warp-affine vs cv2 ===")
     all_ok = True
 
@@ -165,10 +181,11 @@ def check_warp() -> bool:
     # source edge match within floating-point tolerance. Identity is exact because
     # integer source coordinates carry zero fractional weight on the replicated tap.
     #
-    # bicubic non-identity: kornia-rs uses BORDER_REPLICATE for OOB 4×4 taps.
-    # cv2 warpAffine with BORDER_CONSTANT=0 uses zero for OOB taps.
-    # These differ for pixels whose 4×4 neighbourhood extends outside the source.
-    # Identity transform has no OOB taps → matches exactly.
+    # bicubic non-identity: kornia-rs uses a=-0.5 and BORDER_REPLICATE for
+    # OOB 4×4 taps, while cv2 warpAffine uses a=-0.75 and BORDER_CONSTANT=0.
+    # The different cubic kernels can differ at interior pixels as well as at
+    # the borders. Border handling can introduce additional edge differences.
+    # Identity transform has no OOB taps and uses the 3e-4 tolerance above.
     cases = [
         # (mode,      w,   h,  angle,  tol,    interior)
         ("bilinear",  64,  64,   0.0,  2e-5,   False),   # identity — exact
@@ -177,7 +194,7 @@ def check_warp() -> bool:
         ("nearest",   64,  64,   0.0,  1e-6,   False),
         ("nearest",   64,  64,  90.0,  1e-6,   False),
         ("bicubic",   64,  64,   0.0,  3e-4,   False),   # identity — no border effect
-        ("bicubic",   64,  64,  30.0,  None,   False),   # border diff, report only
+        ("bicubic",   64,  64,  30.0,  None,   False),   # kernel and border diff, report only
         ("lanczos",   64,  64,  30.0,  None,   False),   # diff kernel, report only
     ]
 
