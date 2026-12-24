@@ -171,6 +171,10 @@ pub(super) fn zeroed_i16(rows: usize, row_len: usize) -> Result<Vec<i16>, ImageE
             "resize needs {rows} intermediate rows of {row_len} i16 values"
         )))
     };
+    #[cfg(test)]
+    if row_len == tests::REFUSED_ROW_LEN {
+        return Err(too_large().into());
+    }
     let len = rows.checked_mul(row_len).ok_or_else(too_large)?;
     if len == 0 {
         return Ok(Vec::new());
@@ -190,6 +194,51 @@ pub(super) fn zeroed_i16(rows: usize, row_len: usize) -> Result<Vec<i16>, ImageE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interpolation::InterpolationMode;
+    use crate::parallel::current_num_threads;
+    use crate::resize::fused::{resize_normalize_to_tensor_u8_to_f32_separable, NormalizeParams};
+    use crate::resize::{resize_fast_u8, resize_fast_uyvy};
+    use kornia_image::{color_spaces::Uyvy8, Image};
+
+    /// Test builds of `zeroed_i16` refuse this row length, which no other test uses.
+    pub(super) const REFUSED_ROW_LEN: usize = 1212;
+
+    #[test]
+    fn kernels_return_a_refused_allocation() -> Result<(), ImageError> {
+        fn check(result: Result<(), ImageError>) {
+            assert!(
+                matches!(
+                    result,
+                    Err(ImageError::InvalidImageShape(TensorError::StorageError(_)))
+                ),
+                "{result:?}"
+            );
+        }
+        let mode = InterpolationMode::Bicubic;
+        let dst_w = REFUSED_ROW_LEN / 3;
+        // Few rows take the global plan. 100 rows per thread overflow the L2
+        // target and take the strip plan.
+        for h in [8, 100 * current_num_threads()] {
+            let src = Image::<u8, 3>::from_size_val([202, h].into(), 7)?;
+            let mut dst = Image::<u8, 3>::from_size_val([dst_w, h].into(), 0)?;
+            check(resize_fast_u8(&src, &mut dst, mode));
+        }
+
+        let src = [7u8; 20 * 8 * 3];
+        let mut dst = vec![0f32; dst_w * 8 * 3];
+        let params = NormalizeParams {
+            scale: [1.0; 3],
+            bias: [0.0; 3],
+        };
+        check(resize_normalize_to_tensor_u8_to_f32_separable(
+            &src, 20, 8, &mut dst, dst_w, 8, &params, mode, true,
+        ));
+
+        let src = Uyvy8::from_size_val([20, 8].into(), 128)?;
+        let mut dst = Uyvy8::from_size_val([REFUSED_ROW_LEN / 2, 8].into(), 0)?;
+        check(resize_fast_uyvy(&src, &mut dst, mode));
+        Ok(())
+    }
 
     #[test]
     fn zeroed_i16_reports_sizes_it_cannot_allocate() -> Result<(), ImageError> {

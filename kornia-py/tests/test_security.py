@@ -190,14 +190,17 @@ def test_resize_scratch_alloc_is_catchable():
 import resource
 import numpy as np
 from kornia_rs.image import Image
+import kornia_rs as K
 from kornia_rs.imgproc import resize
 data = np.zeros((60000, 2, 3), np.uint8)
 img = Image(data)
+pre = K.Preprocessor(mode="stretch", sampling="lanczos")
 limit = 4 << 30
 resource.setrlimit(resource.RLIMIT_AS, (limit, resource.getrlimit(resource.RLIMIT_AS)[1]))
 for call in (
     lambda: img.resize(60000, 1, "bicubic"),
     lambda: resize(data, (1, 60000), "lanczos"),
+    lambda: pre.run(data, 2, 60000, 1, 60000),
 ):
     try:
         call()
