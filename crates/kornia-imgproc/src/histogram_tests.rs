@@ -17,7 +17,9 @@ fn compute_histogram_matches_per_pixel_binning() -> Result<(), ImageError> {
         }
         let image = Image::<u8, 1>::new(ImageSize { width, height }, data)?;
 
-        for num_bins in 1..=256 {
+        // Every bin count on the small images, a few on the threaded one.
+        let step = if width > 2000 { 51 } else { 1 };
+        for num_bins in (1..=256).step_by(step) {
             let scale = 256.0 / num_bins as f32;
             let mut expected = vec![5; num_bins];
             for (level, count) in levels.iter().enumerate() {

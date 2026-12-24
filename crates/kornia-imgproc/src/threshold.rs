@@ -13,6 +13,8 @@ const NUM_LEVELS: usize = 256;
 
 /// Images below this many bytes are thresholded on the calling thread. Waking
 /// the workers can cost about a millisecond, longer than the comparison takes.
+/// `par_strip_dispatch` also keeps fewer than 1,048,576 values on one thread, so
+/// the limit is 8 MiB for 8-byte types.
 const SERIAL_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Adaptive mean binary thresholding for grayscale `u8` images.

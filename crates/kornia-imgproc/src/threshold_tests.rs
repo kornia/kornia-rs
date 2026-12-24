@@ -21,6 +21,8 @@ fn otsu_picks_reference_threshold() -> Result<(), ImageError> {
         // Empty levels between the classes.
         (&[(50, 10), (200, 10)], 50),
         (&[(10, 90), (240, 10)], 10),
+        // A class with very few pixels still gives a split.
+        (&[(50, 4000), (200, 1)], 50),
         (&[(0, 8), (255, 8)], 0),
         (&[(127, 5), (128, 5)], 127),
         // Two groups of several levels.
