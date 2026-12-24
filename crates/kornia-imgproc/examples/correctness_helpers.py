@@ -23,13 +23,23 @@ def report(
 ) -> bool:
     """Print absolute errors and check the maximum against tol.
 
-    With tol=None the comparison is informational and always returns True.
+    With tol=None, report errors without applying a numerical limit.
+    Raise ValueError if shapes differ or the comparison region is empty.
     """
+    if gpu.shape != ref.shape:
+        raise ValueError(
+            f"Shape mismatch for {label}: GPU {gpu.shape}, reference {ref.shape}"
+        )
+    if gpu.size == 0:
+        raise ValueError(f"Empty output for {label}")
+
     if interior_only:
         h, w = gpu.shape[:2]
         m = max(1, int(min(h, w) * 0.1))
         gpu_c = gpu[m : h - m, m : w - m]
         ref_c = ref[m : h - m, m : w - m]
+        if gpu_c.size == 0:
+            raise ValueError(f"Interior is empty for {label}: GPU shape {gpu.shape}")
         tag = " (interior)"
     else:
         gpu_c, ref_c, tag = gpu, ref, ""

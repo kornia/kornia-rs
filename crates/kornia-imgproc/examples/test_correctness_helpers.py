@@ -42,6 +42,21 @@ class CorrectnessHelpersTest(unittest.TestCase):
         self.assertIn("INFO", output)
         self.assertIn("(report only)", output)
 
+    def test_report_rejects_broadcastable_shapes(self):
+        gpu = np.zeros((2, 3, 1), dtype=np.float32)
+        ref = np.zeros((2, 3, 3), dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "Shape mismatch"):
+            report("resize", gpu, ref, 0.0)
+
+    def test_report_rejects_empty_comparisons(self):
+        empty = np.empty((0, 3), dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "Empty output"):
+            report("resize", empty, empty, None)
+
+        tiny = np.zeros((2, 2), dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "Interior is empty"):
+            report("warp", tiny, tiny, 0.0, interior_only=True)
+
     def test_interior_only_ignores_border(self):
         reference = np.zeros((5, 5), dtype=np.float32)
         actual = np.ones_like(reference)

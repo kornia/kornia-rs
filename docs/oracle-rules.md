@@ -1,21 +1,21 @@
 # Correctness checks and reference outputs
 
 A reference output (an oracle) can come from a library such as OpenCV or
-NVIDIA VPI, a known answer, or Kornia's CPU implementation. Choose a comparison
-that reflects what the two implementations promise to agree on.
+NVIDIA VPI, a known answer, or Kornia's CPU implementation. Check the shape
+and channel order first. NumPy can silently repeat one channel across three
+and hide a shape mismatch.
 
 | Comparison | What counts as a pass |
 | --- | --- |
 | Byte-exact | Every output byte matches. Use for integer results when both implementations follow the same rules. |
-| Bit-exact | The bits of every value match, including floating-point values. Use when exact representation is part of the contract. |
+| Bit-exact | Every bit matches. For example, `+0.0` and `-0.0` are numerically equal but differ in their sign bit. |
 | Tolerance | Error stays within the stated bound over the tested region. Specify the error metric and any excluded borders. |
 | Semantic | A named property holds, such as the output containing the same detected IDs at the same locations within the stated bounds. |
 | Report-only | Record the difference for inspection. The difference does not decide pass or fail, for example when libraries use different kernels or sampling rules. |
 
 For each check, record the reference and version, input shapes and types,
 operation settings, comparison rule, and the command and environment used.
-Say when a check is skipped because the reference is unavailable. Mark results
-as report-only when the comparison runs and only reports differences.
+Mark checks with missing references as skipped, even if the script exits successfully.
 
 ## Worked example: CUDA bilinear resize vs OpenCV
 
