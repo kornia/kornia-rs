@@ -227,11 +227,23 @@ fn sobel_cases(c: &mut Criterion) -> Result<(), ImageError> {
     for k in [3, 5] {
         let mut dst = Image::<f32, 1>::from_size_val(size, 0.0)?;
         group.bench_function(BenchmarkId::new("gray_1080p", k), |b| {
-            b.iter(|| std::hint::black_box(sobel(&gray, &mut dst, k)))
+            b.iter(|| {
+                std::hint::black_box(sobel(
+                    std::hint::black_box(&gray),
+                    &mut dst,
+                    std::hint::black_box(k),
+                ))
+            })
         });
         let mut dst = Image::<f32, 3>::from_size_val(size, 0.0)?;
         group.bench_function(BenchmarkId::new("rgb_1080p", k), |b| {
-            b.iter(|| std::hint::black_box(sobel(&rgb, &mut dst, k)))
+            b.iter(|| {
+                std::hint::black_box(sobel(
+                    std::hint::black_box(&rgb),
+                    &mut dst,
+                    std::hint::black_box(k),
+                ))
+            })
         });
     }
     group.finish();
