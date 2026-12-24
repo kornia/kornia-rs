@@ -325,7 +325,7 @@ mod cuda {
 
     use super::*;
     use crate::cuda::color::test_utils::default_stream;
-    use crate::warp::{affine::check_invertible, perspective::invert_homography};
+    use crate::warp::{affine::inverse_affine_matrix, perspective::invert_homography};
 
     /// Device vs host for one u8 nearest warp. Both destinations start at 7, so
     /// a pixel the kernel leaves unwritten shows.
@@ -358,7 +358,7 @@ mod cuda {
         let affine = |s: &Image<u8, C>, d: &mut Image<u8, C>| {
             warp_affine_u8(s, d, &a, InterpolationMode::Nearest)
         };
-        if check_invertible(&a).is_ok() {
+        if inverse_affine_matrix(&a).is_ok() {
             assert_u8_nearest_device_equals_host::<C>(
                 src_size,
                 dst_size,

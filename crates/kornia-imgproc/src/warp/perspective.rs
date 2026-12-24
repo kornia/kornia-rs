@@ -31,7 +31,8 @@ fn adjugate3x3(m: &[f32; 9]) -> [f32; 9] {
 
 /// Invert a 3×3 homography matrix.
 ///
-/// Returns `None` for singular or near-singular matrices.  The singularity
+/// Returns `None` for singular or near-singular matrices, and if the
+/// determinant or the inverse is not finite.  The singularity
 /// test is **scale-invariant**: the determinant is normalised by `|h[8]|³`
 /// before comparison so that a geometrically valid but unnormalised homography
 /// (all entries multiplied by a small scalar) is not incorrectly rejected —
@@ -47,7 +48,7 @@ pub(crate) fn invert_homography(m: &[f32; 9]) -> Option<[f32; 9]> {
     } else {
         det
     };
-    if !det_norm.is_finite() || det_norm.abs() < 1e-10 {
+    if !det.is_finite() || det_norm.abs() < 1e-10 {
         return None;
     }
     let adj = adjugate3x3(m);
@@ -56,7 +57,7 @@ pub(crate) fn invert_homography(m: &[f32; 9]) -> Option<[f32; 9]> {
     for i in 0..9 {
         inv[i] = adj[i] * inv_det;
     }
-    Some(inv)
+    inv.iter().all(|v| v.is_finite()).then_some(inv)
 }
 
 pub(super) fn inverse_perspective_matrix(m: &[f32; 9]) -> Result<[f32; 9], ImageError> {
@@ -478,6 +479,8 @@ mod tests {
     #[test]
     fn invert_homography_nan_and_downscale() {
         assert!(super::invert_homography(&[f32::NAN; 9]).is_none());
+        let overflow = [1e30, 0.0, 0.0, 0.0, 1e30, 0.0, 0.0, 0.0, 1.0];
+        assert!(super::invert_homography(&overflow).is_none());
         let h = [0.001, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 1.0];
         assert!(super::invert_homography(&h).is_some());
     }
