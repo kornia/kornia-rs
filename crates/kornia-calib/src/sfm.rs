@@ -318,13 +318,21 @@ fn covisible_window(
     out
 }
 
-/// Tracks that bridge a gap: for each track, only its **adjacent registered** observations in
-/// camera order can be a revisit.
+/// Distinct gap-bridging tracks observed by a view pair.
+#[derive(Default)]
+struct LoopSupport {
+    /// Tracks whose gap starts and ends at this exact pair.
+    direct: usize,
+    /// All tracks spanning a nearby gap, including the direct ones.
+    pooled: usize,
+}
+
+/// Pool tracks across nearby gaps by counting the real view pairs that straddle each gap.
+/// Different points can disappear and reappear in different frames of the same two visits.
 ///
 /// Adjacency is taken over the pristine observations, not the working set: under drift
 /// `filter_points` sheds the seam sightings, so reading the filtered list would hide exactly the
-/// pairs this search exists for. A registered sighting strictly between the two endpoints means
-/// the point was continuously visible, so the pair is ordinary covisibility.
+/// pairs this search exists for. Only adjacent registered sightings establish a gap.
 ///
 /// Unregistered views are dropped before adjacency is taken, so a view that never registered is
 /// bridged and cannot hide a seam behind a hole.
@@ -332,16 +340,20 @@ fn count_loop_tracks(
     norm0: &[Vec<(usize, Vec2F64)>],
     tracks: &[FeatureTrack],
     poses: &[Option<Pose3d>],
-) -> HashMap<(usize, usize), usize> {
-    let mut pair_count: HashMap<(usize, usize), usize> = HashMap::new();
+    local_gap: usize,
+) -> HashMap<(usize, usize), LoopSupport> {
+    let mut pair_count: HashMap<_, LoopSupport> = HashMap::new();
     let mut cams: Vec<usize> = Vec::new();
     for (ti, obs) in norm0.iter().enumerate() {
         cams.clear();
         cams.extend(obs.iter().map(|(c, _)| *c).filter(|c| poses[*c].is_some()));
         cams.sort_unstable();
         cams.dedup();
-        for w in cams.windows(2) {
+        for (i, w) in cams.windows(2).enumerate() {
             let (a, b) = (w[0], w[1]);
+            if b - a <= local_gap {
+                continue;
+            }
             // Intervening visibility is read from the RAW track, because `norm0` has already
             // dropped sightings whose pixels could not be undistorted — and a dropped sighting is
             // still a registered view that saw the point.
@@ -350,8 +362,25 @@ fn count_loop_tracks(
                     .iter()
                     .any(|(c, _)| poses[*c].is_some() && *c > a && *c < b)
             });
-            if !seen_between {
-                *pair_count.entry((a, b)).or_insert(0) += 1;
+            if seen_between {
+                continue;
+            }
+            // Only vote where this track supplies both pixels. The window on each side
+            // is shorter than a gap, so two gaps in one track cannot vote for the same pair.
+            for &left in cams[..=i].iter().rev() {
+                if a - left > local_gap {
+                    break;
+                }
+                for &right in &cams[i + 1..] {
+                    if right - b > local_gap {
+                        break;
+                    }
+                    let support = pair_count.entry((left, right)).or_default();
+                    support.pooled += 1;
+                    if (left, right) == (a, b) {
+                        support.direct += 1;
+                    }
+                }
             }
         }
     }
@@ -364,8 +393,7 @@ struct LoopCandidate {
     a: usize,
     /// Higher view index.
     b: usize,
-    /// Tracks that bridge the gap: observed by both views and by none of the registered views
-    /// between them.
+    /// Distinct tracks seen by both views that bridge a gap between the two visits.
     shared: usize,
 }
 
@@ -396,35 +424,50 @@ struct VerifiedLoop {
 ///   assumes view index follows capture order, which is true for the video walkthroughs this path
 ///   serves; a caller whose view order is not temporal gets harmless extra constraints, because
 ///   verification still has to accept them;
-/// * at least [`MIN_PAIR_CORRESPONDENCES`] **gap-bridging** tracks ([`count_loop_tracks`]) — the
-///   pair must see points the views between them do not. Continuous visibility is covisibility, not
-///   a revisit. Below the minimum the solver cannot run anyway.
+/// * at least [`MIN_PAIR_CORRESPONDENCES`] tracks seen by both views, each with a gap longer
+///   than `local_gap` between sightings within `local_gap` frames of the respective views.
+///   Continuous visibility contributes no votes (see [`count_loop_tracks`]).
 ///
-/// Ordered by shared count descending, then `(a, b)`, and truncated to [`LOOP_VERIFY_BUDGET`]. The
-/// total order is load-bearing: `HashMap` iteration is randomised per process, so an unstable
-/// ranking would make the reconstruction irreproducible.
+/// Keep pairs that qualify on direct support in their original order. Spend the remaining
+/// [`LOOP_VERIFY_BUDGET`] on the strongest pooled pairs outside already represented
+/// neighbourhoods. Break ties by `(a, b)` so hash iteration order cannot change the result.
 fn loop_candidates(
     norm0: &[Vec<(usize, Vec2F64)>],
     tracks: &[FeatureTrack],
     poses: &[Option<Pose3d>],
     local_gap: usize,
 ) -> Vec<LoopCandidate> {
-    let mut out: Vec<LoopCandidate> = count_loop_tracks(norm0, tracks, poses)
+    let mut ranked: Vec<_> = count_loop_tracks(norm0, tracks, poses, local_gap)
         .into_iter()
-        .filter(|((a, b), shared)| {
-            poses[*a].is_some()
-                && poses[*b].is_some()
-                && b.saturating_sub(*a) > local_gap
-                && *shared >= MIN_PAIR_CORRESPONDENCES
-        })
-        .map(|((a, b), shared)| LoopCandidate { a, b, shared })
+        .filter(|(_, support)| support.pooled >= MIN_PAIR_CORRESPONDENCES)
         .collect();
-    out.sort_unstable_by(|x, y| {
-        y.shared
-            .cmp(&x.shared)
-            .then_with(|| (x.a, x.b).cmp(&(y.a, y.b)))
+    ranked.sort_unstable_by_key(|(pair, support)| {
+        let pooled_only = support.direct < MIN_PAIR_CORRESPONDENCES;
+        let votes = if pooled_only {
+            support.pooled
+        } else {
+            support.direct
+        };
+        (pooled_only, std::cmp::Reverse(votes), *pair)
     });
-    out.truncate(LOOP_VERIFY_BUDGET);
+    let mut out: Vec<LoopCandidate> = Vec::new();
+    for ((a, b), support) in ranked {
+        if support.direct < MIN_PAIR_CORRESPONDENCES
+            && out
+                .iter()
+                .any(|c| c.a.abs_diff(a) <= local_gap && c.b.abs_diff(b) <= local_gap)
+        {
+            continue;
+        }
+        out.push(LoopCandidate {
+            a,
+            b,
+            shared: support.pooled,
+        });
+        if out.len() == LOOP_VERIFY_BUDGET {
+            break;
+        }
+    }
     out
 }
 
@@ -2539,6 +2582,126 @@ mod tests {
             verify_loop_pair(&candidate, &tracks, &cams, &PinholeCamera::IDENTITY).is_none(),
             "a pair with no baseline must not verify"
         );
+    }
+
+    /// Four groups of six tracks disappear and reappear at different views.
+    /// Only views 0 and 14 see all 24. On the second pass the camera and
+    /// the observed structure are both shifted by `copy_offset` metres.
+    fn split_revisit(planar: bool, copy_offset: f64) -> (Vec<PinholeCamera>, Vec<FeatureTrack>) {
+        let cameras = vec![pinhole(500.0); 15];
+        let mut rng = Lcg(0x5EED);
+        let mut tracks = Vec::new();
+        for i in 0..24 {
+            let depth = if planar { 3.0 } else { 3.0 + rng.unit() };
+            let p = Vec3F64::new(rng.signed(), rng.signed(), depth);
+            let mut obs = Vec::new();
+            for c in [0, 1 + i % 4, 10 + i % 4, 14] {
+                let offset = if c >= 10 { copy_offset } else { 0.0 };
+                let centre = Vec3F64::new(offset + c as f64 * 0.04, 0.0, 0.0);
+                let pose = Pose3d::new(Mat3F64::IDENTITY, -centre);
+                let point = p + Vec3F64::new(offset, 0.0, 0.0);
+                obs.push((c, project(point, &pose, &cameras[c])));
+            }
+            tracks.push(FeatureTrack { obs });
+        }
+        (cameras, tracks)
+    }
+
+    #[test]
+    fn loop_candidates_pools_split_gaps_for_a_real_pair() {
+        let (cams, tracks) = split_revisit(false, 0.0);
+        let (norm, _) = normalize_tracks(&cams, &tracks, None);
+        let candidates =
+            loop_candidates(&norm, &tracks, &registered(cams.len()), LOCAL_BA_NEIGHBOURS);
+
+        assert_eq!(candidates.len(), 1);
+        let c = &candidates[0];
+        assert_eq!((c.a, c.b, c.shared), (0, 14, tracks.len()));
+        assert!(verify_loop_pair(c, &tracks, &cams, &PinholeCamera::IDENTITY).is_some());
+    }
+
+    #[test]
+    fn loop_candidates_planar_lookalike_walls_fail_verification() {
+        let (cams, tracks) = split_revisit(true, 20.0);
+        let (norm, _) = normalize_tracks(&cams, &tracks, None);
+        let candidates =
+            loop_candidates(&norm, &tracks, &registered(cams.len()), LOCAL_BA_NEIGHBOURS);
+
+        assert_eq!(candidates.len(), 1);
+        let c = &candidates[0];
+        assert_eq!((c.a, c.b, c.shared), (0, 14, tracks.len()));
+        assert!(verify_loop_pair(c, &tracks, &cams, &PinholeCamera::IDENTITY).is_none());
+    }
+
+    #[test]
+    fn loop_candidates_nonplanar_copy_is_indistinguishable_from_a_revisit() {
+        // Translating both the camera and the copy preserves every image point.
+        // Two-view geometry alone therefore accepts this false loop.
+        let (cams, copy) = split_revisit(false, 20.0);
+        let (_, original) = split_revisit(false, 0.0);
+        for (a, b) in copy.iter().zip(&original) {
+            for ((i, u), (j, v)) in a.obs.iter().zip(&b.obs) {
+                assert_eq!(i, j);
+                assert!((*u - *v).length() < 1e-9);
+            }
+        }
+        let (norm, _) = normalize_tracks(&cams, &copy, None);
+        let candidates =
+            loop_candidates(&norm, &copy, &registered(cams.len()), LOCAL_BA_NEIGHBOURS);
+        assert_eq!(candidates.len(), 1);
+        let c = &candidates[0];
+        assert_eq!((c.a, c.b, c.shared), (0, 14, copy.len()));
+        assert!(verify_loop_pair(c, &copy, &cams, &PinholeCamera::IDENTITY).is_some());
+    }
+
+    #[test]
+    fn loop_candidates_keeps_independent_revisits_ahead_of_nearby_variants() {
+        // One gap generates 49 pairs with nine votes each. Its original pair
+        // and a separate eight-track revisit must both survive the budget.
+        let row: Vec<_> = (0..=6).chain(13..=19).map(|c| (c, Vec2F64::ZERO)).collect();
+        let mut norm = vec![row; 9];
+        norm.extend(norm_from_pairs(&[(25, 35)], 8));
+        let candidates = loop_candidates(&norm, &[], &registered(36), LOCAL_BA_NEIGHBOURS);
+        let pairs: Vec<_> = candidates.iter().map(|c| (c.a, c.b, c.shared)).collect();
+        assert_eq!(pairs, [(6, 13, 9), (25, 35, 8)]);
+    }
+
+    #[test]
+    fn loop_candidates_spreads_pooled_pairs_across_revisits() {
+        // Neither visit has eight tracks with identical gap endpoints.
+        // The first has 36 ways to pair the two windows and the second just one.
+        let mut norm = Vec::new();
+        for i in 0..9 {
+            let shift = i % 2;
+            let views = (0..=6 - shift).chain(13 + shift..=19);
+            norm.push(views.map(|c| (c, Vec2F64::ZERO)).collect());
+        }
+        for i in 0..8 {
+            let row = [25, 26 + i % 2, 35].map(|c| (c, Vec2F64::ZERO));
+            norm.push(row.to_vec());
+        }
+        let candidates = loop_candidates(&norm, &[], &registered(36), LOCAL_BA_NEIGHBOURS);
+        let pairs: Vec<_> = candidates.iter().map(|c| (c.a, c.b, c.shared)).collect();
+        assert_eq!(pairs, [(0, 14, 9), (25, 35, 8)]);
+    }
+
+    #[test]
+    fn loop_candidates_never_borrows_matches_from_another_pair() {
+        let norm = norm_from_pairs(&[(0, 10), (1, 11)], MIN_PAIR_CORRESPONDENCES - 1);
+        assert!(loop_candidates(&norm, &[], &registered(12), LOCAL_BA_NEIGHBOURS).is_empty());
+    }
+
+    #[test]
+    fn loop_candidates_counts_each_track_once_per_pair_and_stays_local() {
+        // Two separate gaps in each track. Even with repeated, out-of-order sightings,
+        // neither gap can contribute to the other visit or suggest a 0 to 18 match.
+        let row = [18, 9, 0, 8, 10, 8, 10].map(|c| (c, Vec2F64::ZERO));
+        let norm = vec![row.to_vec(); MIN_PAIR_CORRESPONDENCES];
+        let counts = count_loop_tracks(&norm, &[], &registered(19), LOCAL_BA_NEIGHBOURS);
+        let mut pairs: Vec<_> = counts.keys().copied().collect();
+        pairs.sort_unstable();
+        assert_eq!(pairs, [(0, 8), (0, 9), (0, 10), (8, 18), (9, 18), (10, 18)]);
+        assert!(counts.values().all(|s| s.pooled == norm.len()));
     }
 
     #[test]
