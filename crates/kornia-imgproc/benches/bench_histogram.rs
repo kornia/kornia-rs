@@ -45,7 +45,11 @@ fn bench_histogram(c: &mut Criterion) {
             let (src_f32, mut dst_f32) = (src.cast::<f32>().unwrap(), dst.cast::<f32>().unwrap());
             group.bench_function(
                 BenchmarkId::new(format!("threshold_binary_f32/{name}"), &size),
-                |b| b.iter(|| threshold_binary(&src_f32, &mut dst_f32, 127.0, 255.0).unwrap()),
+                |b| {
+                    b.iter(|| {
+                        threshold_binary(black_box(&src_f32), &mut dst_f32, 127.0, 255.0).unwrap()
+                    })
+                },
             );
             group.bench_function(
                 BenchmarkId::new(format!("threshold_otsu/{name}"), &size),

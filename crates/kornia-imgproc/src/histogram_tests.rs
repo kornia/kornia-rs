@@ -9,7 +9,7 @@ use kornia_image::{Image, ImageError, ImageSize};
 fn compute_histogram_matches_per_pixel_binning() -> Result<(), ImageError> {
     for (width, height) in [(1, 1), (3, 1), (67, 43), (1031, 1021)] {
         let data: Vec<u8> = (0..width * height)
-            .map(|i| ((i * i * 31 + i / width * 11) % 256) as u8)
+            .map(|i| ((i % 256 * (i % 256) * 31 + i / width * 11) % 256) as u8)
             .collect();
         let mut levels = [0_usize; 256];
         for &pixel in &data {

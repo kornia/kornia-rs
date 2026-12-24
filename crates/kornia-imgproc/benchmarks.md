@@ -296,7 +296,7 @@ RAYON_NUM_THREADS=1 taskset -c 2 cargo bench -p kornia-imgproc --features opencv
 
 ---
 
-#### Otsu threshold (u8), CPU, single thread — 2026-12-23
+#### Otsu threshold (u8), CPU, single thread — 2026-12-24
 
 Intel Core i5-12500H (x86_64), Ubuntu 26.04 on WSL2, Rust 1.98.1 `--release`, OpenCV 4.10.0
 from the Ubuntu package (`threshold` with `THRESH_BINARY | THRESH_OTSU`, `opencv` crate
@@ -311,12 +311,12 @@ RAYON_NUM_THREADS=1 taskset -c 2 cargo bench -p kornia-imgproc --features opencv
 
 | Image | Size | kornia ms | OpenCV ms |
 |---|---|---:|---:|
-| mixed | 640×480 | 0.116 | 0.120 |
-| mixed | 1920×1080 | 0.81 | 0.90 |
-| mixed | 3840×2160 | 3.64 | 4.10 |
-| constant | 640×480 | 0.171 | 0.209 |
-| constant | 1920×1080 | 1.19 | 1.47 |
-| constant | 3840×2160 | 5.23 | 6.69 |
+| mixed | 640×480 | 0.115 | 0.123 |
+| mixed | 1920×1080 | 0.82 | 0.91 |
+| mixed | 3840×2160 | 4.19 | 4.40 |
+| constant | 640×480 | 0.170 | 0.218 |
+| constant | 1920×1080 | 1.22 | 1.53 |
+| constant | 3840×2160 | 5.69 | 6.77 |
 
 ---
 

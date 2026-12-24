@@ -515,7 +515,8 @@ where
 ///
 /// # Arguments
 ///
-/// * `src` - The input single-channel `u8` image, in host or device memory.
+/// * `src` - The input single-channel `u8` image, in host memory, or in device
+///   memory with the `cuda` feature.
 ///
 /// # Returns
 ///
