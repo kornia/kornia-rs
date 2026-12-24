@@ -81,6 +81,9 @@ pub mod flip;
 /// compute image histogram module.
 pub mod histogram;
 
+/// Hough transform for straight lines.
+pub mod hough;
+
 /// utilities for interpolation.
 pub mod interpolation;
 

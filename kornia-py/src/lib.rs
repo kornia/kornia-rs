@@ -31,6 +31,7 @@ mod feature_match;
 mod flip;
 mod histogram;
 mod homography;
+mod hough;
 mod icp;
 mod image;
 mod io;
@@ -526,6 +527,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     imgproc_mod.add_class::<sift::Sift>()?;
     imgproc_mod.add_class::<sift::PyKeypoint>()?;
     imgproc_mod.add_function(wrap_pyfunction!(canny::canny, &imgproc_mod)?)?;
+    imgproc_mod.add_function(wrap_pyfunction!(hough::hough_lines, &imgproc_mod)?)?;
     imgproc_mod.add_function(wrap_pyfunction!(
         ccl::connected_components_op,
         &imgproc_mod

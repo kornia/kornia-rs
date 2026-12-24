@@ -23,7 +23,7 @@ Key C files: `apriltag.c`, `apriltag_quad_thresh.c`, `common/image_u8.c`, `commo
 | `refine_edges` (apriltag.c:761) | `decoder.rs:531` `refine_edges` | MATCH | Same bilinear sampling (D7) and search range (D4) as C 3.4.3 and later |
 | `graymodel_add` / `graymodel_solve` | `decoder.rs:36` `GrayModel::add/solve` | MATCH (intentional) | Upper-triangle skip and Cholesky solver match legacy C behavior (documented in comments) |
 | `sharpen` (apriltag.c:553) | `decoder.rs:817` `sharpen` | MATCH | Identical Laplacian kernel `[0,-1,0,-1,4,-1,0,-1,0]`; same formula |
-| `quad_decode` (apriltag.c:598) | `decoder.rs:599` `quad_decode` | MATCH | Same border-sampling patterns, bilinear interpolation, gray model threshold |
+| `quad_decode` (apriltag.c:558) | `decoder.rs:687` `quad_decode` | MATCH | Same border-sampling patterns, same bilinear bit sampling (`value_for_pixel` takes pixel centres at half-integers: `p - 0.5`), gray model threshold |
 | `quick_decode` | `decoder.rs:145` `QuickDecode` | MATCH | Same Hamming lookup; same rotation-by-90 logic |
 | `decode_sharpening` default | `lib.rs:109` | MATCH | Both default to `0.25` |
 | `refine_edges` enabled default | `lib.rs:107` | MATCH | Both default to `true` |

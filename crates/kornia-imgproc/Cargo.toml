@@ -136,6 +136,10 @@ name = "bench_median"
 
 [[bench]]
 harness = false
+name = "bench_hough"
+
+[[bench]]
+harness = false
 name = "bench_label_boundaries"
 
 [[bench]]

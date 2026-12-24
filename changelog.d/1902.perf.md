@@ -1,0 +1,1 @@
+`kornia_imgproc::threshold::AdaptiveThresholdMean` is faster, with the same output, because it computes its mean with the code of `filter::box_mean_u8`. On a 1920x1080 image and one x86-64 thread it takes 0.62 ms instead of 2.43 ms for block size 5, 1.23 ms instead of 2.64 ms for 15 and 2.19 ms instead of 2.90 ms for 101. It no longer keeps buffers between calls.

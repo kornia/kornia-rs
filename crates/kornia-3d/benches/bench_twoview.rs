@@ -2,10 +2,10 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::pose::{
     decompose_essential, enforce_essential_constraints, essential_from_fundamental,
     fundamental_8point, ransac_fundamental, ransac_fundamental_guided, ransac_homography,
-    sampson_distance, RansacParams,
+    sampson_distance, RansacParams, TwoViewError, TwoViewEstimator, TwoViewModel,
 };
 use kornia_3d::ransac::{Guidance, Sampling, Scores};
-use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
+use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64, SO3F64};
 use std::hint::black_box;
 
 mod common;
@@ -90,6 +90,45 @@ fn noisy_homography_data(n: usize, inlier_ratio: f64, seed: u64) -> (Vec<Vec2F64
         };
     }
     (x1, x2)
+}
+
+/// Forward motion towards a tilted plane with 240 wrong matches out of 400: the
+/// scene of the two-view test
+/// `two_view_on_a_plane_rejects_an_epipolar_pose_far_from_the_homography_poses`.
+fn flat_scene(seed: u64) -> (Vec<Vec2F64>, Vec<Vec2F64>, Mat3F64) {
+    fn uniform(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (*state >> 32) as f64 / (1u64 << 32) as f64
+    }
+    let random = |s: &mut u64| Vec2F64::new(1000.0 * uniform(s), 800.0 * uniform(s));
+    let k = Mat3F64::from_cols_array(&[1000.0, 0.0, 0.0, 0.0, 1000.0, 0.0, 500.0, 400.0, 1.0]);
+    let r = SO3F64::exp(Vec3F64::new(0.0, 3f64.to_radians(), 0.0)).matrix();
+    let noisy = |p: Vec3F64, noise_px: f64, s: &mut u64| {
+        let q = k * p;
+        let mut jitter = || noise_px * (2.0 * uniform(s) - 1.0);
+        Vec2F64::new(q.x / q.z + jitter(), q.y / q.z + jitter())
+    };
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    let mut s = seed;
+    for i in 0..200 {
+        let (u, v) = (4.0 * uniform(&mut s) - 2.0, 3.0 * uniform(&mut s) - 1.5);
+        let p = Vec3F64::new(u, v, 5.0 + 0.2 * u + 0.1 * v);
+        if i % 5 == 0 {
+            x1.push(noisy(p, 0.0, &mut 0));
+            x2.push(random(&mut s));
+        } else {
+            x1.push(noisy(p, NOISE_PX, &mut s));
+            x2.push(noisy(r * p + Vec3F64::new(0.0, 0.0, 0.4), NOISE_PX, &mut s));
+        }
+    }
+    let mut s = seed;
+    for _ in 0..200 {
+        x1.push(random(&mut s));
+        x2.push(random(&mut s));
+    }
+    (x1, x2, k)
 }
 
 /// Times `fundamental_8point` on clean matches (exact projections, no outliers).
@@ -309,6 +348,33 @@ fn bench_auto_refit(c: &mut Criterion) {
     group.finish();
 }
 
+/// Times `TwoViewEstimator::estimate` with its defaults on two flat scenes,
+/// where the homography's best poses tie and the epipolar fallback is tried, and
+/// on a general scene, where the epipolar model wins.
+fn bench_two_view_estimate(c: &mut Criterion) {
+    let mut group = c.benchmark_group("two_view_estimate");
+    let general = two_view_scene(500, INLIER_RATIO, NOISE_PX);
+    let estimator = TwoViewEstimator::default();
+    for (id, (x1, x2, k)) in [
+        (BenchmarkId::new("flat", 6), flat_scene(6)),
+        (BenchmarkId::new("flat", 13), flat_scene(13)),
+        (
+            BenchmarkId::new("general", 500),
+            (general.x1, general.x2, general.k),
+        ),
+    ] {
+        let estimate = || estimator.estimate(&x1, &x2, &k, &k);
+        // Setup guard: every scene must reach the epipolar decomposition, whose
+        // pose the fallback may refuse.
+        assert!(match estimate() {
+            Ok(result) => matches!(result.model, TwoViewModel::Fundamental(_)),
+            Err(e) => matches!(e, TwoViewError::AmbiguousCheirality { .. }),
+        });
+        group.bench_function(id, |b| b.iter(|| black_box(estimate())));
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_fundamental_8point,
@@ -320,5 +386,6 @@ criterion_group!(
     bench_guided_sampling,
     bench_ransac_homography,
     bench_ransac_homography_refit,
+    bench_two_view_estimate,
 );
 criterion_main!(benches);

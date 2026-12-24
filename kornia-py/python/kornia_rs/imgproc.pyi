@@ -174,6 +174,38 @@ def canny(
     high_threshold: float = 150.0,
     l2_gradient: bool = False,
 ) -> np.ndarray | Image: ...
+def hough_lines(
+    image: np.ndarray | Image,
+    rho_step: float,
+    theta_step: float,
+    threshold: int,
+    min_theta: float = 0.0,
+    max_theta: float = 3.141592653589793,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Finds straight lines in an edge map with the standard Hough transform.
+
+    Args:
+        image: u8 edge map of shape (H, W, 1), as a numpy array or a host ``Image``;
+            any non-zero pixel is an edge pixel. A numpy array must be C-contiguous;
+            pass a strided view through ``np.ascontiguousarray``. It is read without
+            a copy, so do not write to it from another thread during the call.
+        rho_step: Distance step of the grid, in pixels.
+        theta_step: Angle step of the grid, in radians.
+        threshold: A line needs more than this many votes (a non-negative int).
+        min_theta: Smallest angle of the grid, in radians.
+        max_theta: Largest angle of the grid, in radians.
+
+    Returns:
+        ``(lines, votes)``: an ``(N, 2)`` float32 array of ``(rho, theta)`` pairs and
+        an ``(N,)`` uint32 array of their vote counts, strongest line first.
+
+    Raises:
+        TypeError: If the edge map is not uint8.
+        ValueError: If the edge map is not (H, W, 1) or not C-contiguous, or a step
+            or the angle range is invalid.
+        MemoryError: If the vote grid is too large to allocate.
+    """
+    ...
 def median_blur(
     image: np.ndarray | Image,
     kernel_size: int = 3,

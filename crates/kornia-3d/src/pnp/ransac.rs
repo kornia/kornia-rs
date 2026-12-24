@@ -2,7 +2,9 @@
 
 use super::ap3p::solve_ap3p_multi_into;
 use super::epnp::{is_flat, solve_epnp, solve_spatial};
-use super::ops::{intrinsics_as_vectors, project_sq_error, vec2_is_finite, vec3_is_finite};
+use super::ops::{
+    intrinsics_as_vectors, pixel_to_bearing, project_sq_error, vec2_is_finite, vec3_is_finite,
+};
 use super::p3p::solve_p3p_multi_into;
 use super::refine::refine_pose_lm;
 use super::refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
@@ -10,6 +12,7 @@ use super::reprojection::{
     f32_bound_at_most, has_simd_kernel, is_pinhole_inlier, score_pinhole, PinholePoints,
 };
 use super::sqpnp::solve_sqpnp;
+use super::up2p::{up2p_from_bearings, UnitVerticals, MAX_UP2P_SOLUTIONS, UP2P_POINTS};
 use super::{EPnPParams, LMRefineParams, PnPError, PnPMethod, PnPResult};
 use crate::ransac::engine::lo::{
     early_lo_start, LocalFit, Loss, PolishStep, ResidualScale, RobustLm, RobustPolish, RobustRefine,
@@ -22,7 +25,7 @@ use crate::ransac::engine::{
 use crate::ransac::{
     is_valid_confidence, sample_distinct_indices, Guidance, GuidanceError, Sampling,
 };
-use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, SO3F32};
+use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, Vec3F64, SO3F32};
 use kornia_imgproc::calibration::{
     distortion::{
         distort_point_polynomial, undistort_normalized_point_iter, PolynomialDistortion,
@@ -39,12 +42,15 @@ const THREE_POINT_SAMPLE_SIZE: usize = 3;
 /// Maximum number of cheirality-passing roots of a three-point solver.
 const MAX_THREE_POINT_SOLUTIONS: usize = 4;
 
-/// Whether `base` draws three-point samples (AP3P or P3P).
-fn is_three_point(base: &PnPMethod) -> bool {
-    matches!(
-        base,
-        PnPMethod::AP3P(_) | PnPMethod::AP3PDefault | PnPMethod::P3P
-    )
+/// The size of a minimal sample of `base` and the most poses one sample gives.
+fn minimal_sample(base: &PnPMethod) -> (usize, usize) {
+    match base {
+        PnPMethod::EPnP(_) | PnPMethod::EPnPDefault => (EPNP_MIN_SAMPLE_SIZE, 1),
+        PnPMethod::AP3P(_) | PnPMethod::AP3PDefault | PnPMethod::P3P => {
+            (THREE_POINT_SAMPLE_SIZE, MAX_THREE_POINT_SOLUTIONS)
+        }
+        PnPMethod::UP2P(_) => (UP2P_POINTS, MAX_UP2P_SOLUTIONS),
+    }
 }
 
 /// Minimal samples and periodic refits share the linear EPnP solve.
@@ -169,7 +175,7 @@ pub struct RansacParams {
     /// on new best poses and take two single Huber LM steps on the winner,
     /// reselecting nearby matches between steps. Each step uses at most 128
     /// matches through 25 draws, 256 through 100, and 512 through 250.
-    /// Larger caps, EPnP and distorted cameras keep full refinement.
+    /// Larger caps, EPnP, UP2P and distorted cameras keep full refinement.
     /// Adaptive stopping never changes this choice. Latency can jump at a
     /// cutoff. Explicit periodic LO ([`Self::lo_every`]) stays independent.
     pub auto_refit: bool,
@@ -274,8 +280,8 @@ pub struct PnPRansacResult {
 ///
 /// # Behaviour
 ///
-/// - **Minimal sample size:** 3 for AP3P and P3P (scoring every algebraic
-///   root that passes cheirality), 4 for EPnP. Four flat points go to
+/// - **Minimal sample size:** 2 for UP2P, 3 for AP3P and P3P (scoring every
+///   algebraic root that passes cheirality), 4 for EPnP. Four flat points go to
 ///   [SQPnP](crate::pnp::sqpnp) if a P3P pose of three of them roughly fits
 ///   the fourth, and are rejected otherwise. Noise can reject the only good
 ///   sample: with the four corners of a tag, 1 px of noise and one to four
@@ -286,7 +292,7 @@ pub struct PnPRansacResult {
 ///   is only applied when no distortion model is supplied.
 /// - **Camera model consistency:** When `distortion` is `Some`, image points
 ///   are undistorted once up front for minimal hypothesis generation (so
-///   AP3P, P3P and EPnP generate undistorted hypotheses), while scoring,
+///   every solver generates undistorted hypotheses), while scoring,
 ///   refinement, and `reproj_rmse` evaluate exact distorted reprojection error
 ///   against the observed `image` pixels. When `distortion` is `None`, scoring
 ///   runs the pinhole projection directly with zero overhead.
@@ -328,7 +334,7 @@ pub struct PnPRansacResult {
 /// * `image` - Pixel observations of `world`, one per point.
 /// * `k` - Pinhole intrinsics matrix.
 /// * `distortion` - Optional polynomial lens distortion model.
-/// * `base` - Kernel for minimal samples (`PnPMethod::EPnP*`, `PnPMethod::AP3P*` or `PnPMethod::P3P`).
+/// * `base` - Kernel for minimal samples (any [`PnPMethod`]).
 /// * `params` - RANSAC parameters (`params.threshold` in pixels).
 ///
 /// # Returns
@@ -338,13 +344,19 @@ pub struct PnPRansacResult {
 /// At low inlier rates a wrong pose can come back, above all with EPnP: check
 /// `inliers.len()` or use [`PnPMethod::P3P`].
 ///
+/// With [`PnPMethod::UP2P`], two matches alone can fit two poses, both with full
+/// support. This function returns one of them, and the inlier count cannot tell
+/// them apart; [`solve_up2p_multi`](crate::pnp::up2p::solve_up2p_multi) returns
+/// both.
+///
 /// # Errors
 ///
 /// Returns [`PnPRansacError::InvalidConfidence`] for confidence outside `(0, 1)`,
 /// [`PnPRansacError::InvalidThreshold`] for negative or non-finite threshold,
 /// [`PnPRansacError::Base`] for length mismatch, non-finite camera intrinsics
-/// `k`, fewer than the minimal sample count (3 for AP3P and P3P, 4 for EPnP) of total
-/// or finite/undistortable correspondences, or
+/// `k`, a UP2P vertical that is zero or not finite, fewer than the minimal sample
+/// count (2 for UP2P, 3 for AP3P and P3P, 4 for EPnP) of total or
+/// finite/undistortable correspondences, or
 /// [`PnPRansacError::InsufficientInliers`] if no pose meets the minimum support.
 ///
 /// # Example
@@ -397,7 +409,7 @@ pub fn solve_pnp_ransac(
 /// * `image` - Corresponding 2D points in pixel coordinates.
 /// * `k` - Camera intrinsics.
 /// * `distortion` - Optional polynomial lens distortion.
-/// * `base` - Kernel for minimal samples (`PnPMethod::EPnP*`, `PnPMethod::AP3P*` or `PnPMethod::P3P`).
+/// * `base` - Kernel for minimal samples (any [`PnPMethod`]).
 /// * `params` - RANSAC parameters (`params.threshold` in pixels).
 /// * `rng` - Source of every random draw; advanced by the run.
 ///
@@ -463,7 +475,7 @@ pub fn solve_pnp_ransac_with_rng<R: Rng>(
 /// * `image` - Observed pixel coordinates (distorted if `distortion` is given).
 /// * `k` - Camera intrinsics matrix.
 /// * `distortion` - Optional polynomial lens distortion.
-/// * `base` - Minimal solver (EPnP, AP3P or P3P).
+/// * `base` - Minimal solver (EPnP, AP3P, P3P or UP2P).
 /// * `params` - RANSAC parameters (`params.threshold` in pixels).
 /// * `guidance` - Sampling strategy and optional scores. With no scores,
 ///   PROSAC assumes the matches are ordered best first.
@@ -525,7 +537,7 @@ pub fn solve_pnp_ransac_guided(
 ///
 /// * `world` - 3D points in world coordinates.
 /// * `normalized_image` - Calibrated normalized image coordinates `(x/z, y/z)`.
-/// * `base` - Kernel for minimal samples (`PnPMethod::EPnP*`, `PnPMethod::AP3P*` or `PnPMethod::P3P`).
+/// * `base` - Kernel for minimal samples (any [`PnPMethod`]).
 /// * `params` - RANSAC parameters (`params.threshold` in normalized units).
 ///
 /// # Returns
@@ -571,7 +583,7 @@ pub fn solve_pnp_ransac_normalized(
 ///
 /// * `world` - 3D points in world coordinates.
 /// * `normalized_image` - Calibrated normalized image coordinates `(x/z, y/z)`.
-/// * `base` - Kernel for minimal samples (`PnPMethod::EPnP*`, `PnPMethod::AP3P*` or `PnPMethod::P3P`).
+/// * `base` - Kernel for minimal samples (any [`PnPMethod`]).
 /// * `params` - RANSAC parameters (`params.threshold` in normalized units).
 /// * `rng` - Source of every random draw; advanced by the run.
 ///
@@ -611,7 +623,7 @@ pub fn solve_pnp_ransac_normalized_with_rng<R: Rng>(
 ///
 /// * `world` - 3D points in world coordinates.
 /// * `normalized_image` - Calibrated normalized image coordinates `(x/z, y/z)`.
-/// * `base` - Minimal solver (EPnP, AP3P or P3P).
+/// * `base` - Minimal solver (EPnP, AP3P, P3P or UP2P).
 /// * `params` - RANSAC parameters (`params.threshold` in normalized units).
 /// * `guidance` - Sampling strategy and optional scores. With no scores,
 ///   PROSAC assumes the matches are ordered best first.
@@ -669,7 +681,7 @@ pub fn solve_pnp_ransac_normalized_guided(
 ///
 /// * `world` - Points in world coordinates, one per observation.
 /// * `normalized_image` - Undistorted coordinates on the `z = 1` image plane.
-/// * `base` - Minimal solver (EPnP, AP3P or P3P).
+/// * `base` - Minimal solver (EPnP, AP3P, P3P or UP2P).
 /// * `params` - RANSAC settings with the reprojection threshold in normalized units.
 /// * `guidance` - Sampling strategy and optional scores for all input pairs,
 ///   including any subsequently excluded from sampling.
@@ -712,7 +724,7 @@ pub fn solve_pnp_ransac_normalized_guided_with_rng<R: Rng>(
 /// * `image` - Observed pixels, distorted when `distortion` is supplied.
 /// * `k` - Camera intrinsic matrix.
 /// * `distortion` - Optional polynomial lens distortion.
-/// * `base` - Minimal solver (EPnP, AP3P or P3P).
+/// * `base` - Minimal solver (EPnP, AP3P, P3P or UP2P).
 /// * `params` - RANSAC settings with the reprojection threshold in pixels.
 /// * `guidance` - Sampling strategy and optional scores for all input pairs,
 ///   including any subsequently excluded from sampling.
@@ -757,12 +769,7 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
         return Err(PnPRansacError::InvalidThreshold { threshold });
     }
 
-    let three_point = is_three_point(&base);
-    let sample_size = if three_point {
-        THREE_POINT_SAMPLE_SIZE
-    } else {
-        EPNP_MIN_SAMPLE_SIZE
-    };
+    let (sample_size, max_solutions) = minimal_sample(&base);
     let min_correspondences = sample_size;
     if n < min_correspondences {
         return Err(PnPError::InsufficientCorrespondences {
@@ -778,6 +785,10 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
         )
         .into());
     }
+    let verticals = match &base {
+        PnPMethod::UP2P(upright) => Some(upright.unit_verticals()?),
+        _ => None,
+    };
 
     let guidance = guidance.resolve(n, Sampling::Uniform)?;
     let (intr_x, intr_y) = intrinsics_as_vectors(k);
@@ -789,7 +800,7 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
     };
 
     // Undistort once up front when distortion is supplied so minimal solvers
-    // (AP3P and EPnP) generate hypotheses in ideal-pinhole space while scoring
+    // generate hypotheses in ideal-pinhole space while scoring
     // and refinement evaluate exact distorted pixels. Also filter out any
     // non-finite observations so minimal solvers (especially EPnP SVD) never
     // see NaN/Inf.
@@ -854,18 +865,19 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
         distortion,
         base: &base,
         linear_epnp_params: linear_epnp_params(&base),
-        sample_reprojection_bound: epnp_sample_bound(three_point, distortion.is_some(), threshold),
+        verticals,
+        sample_reprojection_bound: epnp_sample_bound(
+            sample_size < EPNP_MIN_SAMPLE_SIZE,
+            distortion.is_some(),
+            threshold,
+        ),
         sample_size,
         intr_x,
         intr_y,
         w_min: Vec::with_capacity(sample_size),
         i_min: Vec::with_capacity(sample_size),
         minimal_fits: 0,
-        candidates: Vec::with_capacity(if three_point {
-            MAX_THREE_POINT_SOLUTIONS
-        } else {
-            1
-        }),
+        candidates: Vec::with_capacity(max_solutions),
         // Only the SIMD kernels (aarch64 NEON, x86_64 AVX2+FMA) read the
         // coordinate arrays; without one, scoring from `world` and `image`
         // directly is faster.
@@ -878,6 +890,7 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
     let threshold_sq = threshold * threshold;
     let scorer = ReprojectionScorer::new(threshold_sq);
     let termination = pnp_termination(params, n, num_valid, sample_size, &plan);
+    let three_point = sample_size == THREE_POINT_SAMPLE_SIZE;
     let cap = params.short_fit_cap(three_point && distortion.is_none());
     let schedule = PnpSchedule {
         refit: params.refit,
@@ -948,8 +961,8 @@ pub fn solve_pnp_ransac_guided_with_rng<R: Rng>(
         0.0
     };
     final_pose.reproj_rmse = Some(rmse);
-    // P3P candidates leave `rvec` zero (see `solve_p3p_multi_into`); set it
-    // once for the returned pose, whichever stage produced it.
+    // P3P and UP2P candidates leave `rvec` zero; set it once for the returned
+    // pose, whichever stage produced it.
     final_pose.rvec = SO3F32::from_matrix(&final_pose.rotation).log();
 
     Ok(PnPRansacResult {
@@ -1063,8 +1076,8 @@ pub(super) fn undistort_point_polynomial(
 
 /// Return the squared reprojection limit for pinhole EPnP samples with a
 /// positive inlier threshold.
-fn epnp_sample_bound(three_point: bool, has_distortion: bool, threshold: f64) -> Option<f64> {
-    (!three_point && !has_distortion && threshold > 0.0)
+fn epnp_sample_bound(exact_solver: bool, has_distortion: bool, threshold: f64) -> Option<f64> {
+    (!exact_solver && !has_distortion && threshold > 0.0)
         .then(|| (EPNP_SAMPLE_REPROJECTION_FACTOR * threshold).powi(2))
 }
 
@@ -1186,6 +1199,8 @@ struct PnpProblem<'a> {
     distortion: Option<&'a PolynomialDistortion>,
     base: &'a PnPMethod,
     linear_epnp_params: EPnPParams,
+    /// The verticals of UP2P, checked before sampling; `None` for the other methods.
+    verticals: Option<UnitVerticals>,
     /// Squared error bound for the pinhole EPnP sample before consensus scoring.
     sample_reprojection_bound: Option<f64>,
     sample_size: usize,
@@ -1196,7 +1211,7 @@ struct PnpProblem<'a> {
     i_min: Vec<Vec2F32>,
     /// Minimal fits so far.
     minimal_fits: usize,
-    /// Its poses: up to four for AP3P and P3P, one for EPnP.
+    /// Its poses: up to four for AP3P and P3P, two for UP2P, one for EPnP.
     candidates: Vec<PnPResult>,
     /// The correspondences as coordinate arrays for [`score_pinhole`], when
     /// there is no distortion model and a SIMD kernel runs
@@ -1483,6 +1498,18 @@ impl Problem for PnpProblem<'_> {
                     || self.candidates.is_empty()
                 {
                     log::debug!("AP3P failed on minimal set at fit {}", self.minimal_fits);
+                }
+            }
+            PnPMethod::UP2P(_) => {
+                self.candidates.clear();
+                if let Some(verticals) = self.verticals {
+                    let rays = [self.i_min[0], self.i_min[1]].map(pixel_to_bearing(self.k));
+                    let points = [self.w_min[0], self.w_min[1]].map(Vec3F64::from);
+                    // An error, for points above each other, leaves `candidates` empty.
+                    let _ = up2p_from_bearings(rays, points, verticals, &mut self.candidates);
+                }
+                if self.candidates.is_empty() {
+                    log::debug!("UP2P failed on minimal set at fit {}", self.minimal_fits);
                 }
             }
             PnPMethod::EPnP(_) | PnPMethod::EPnPDefault => {
@@ -1799,6 +1826,7 @@ impl<'a, T: PnpCap, R> Schedule<PnpProblem<'a>, ReprojectionScorer, T, R> for Pn
 mod tests {
     use super::super::ap3p::AP3PParams;
     use super::super::epnp::EPnPParams;
+    use super::super::up2p::UP2PParams;
     use super::*;
     use crate::ransac::engine::lo::EARLY_LO_START_DRAWS;
     use crate::ransac::engine::plan::{RunWith, SamplerPlan};
@@ -2065,6 +2093,15 @@ mod tests {
 
     fn pose_gt() -> ([[f32; 3]; 3], [f32; 3]) {
         (rot_zyx(0.1, -0.15, 0.05), [0.02, -0.01, 1.5])
+    }
+
+    /// UP2P with the vertical of [`pose_gt`], the y axis of the world.
+    fn up2p_gt() -> PnPMethod {
+        let (r, _) = pose_gt();
+        PnPMethod::UP2P(UP2PParams {
+            gravity_world: Vec3AF32::new(0.0, 1.0, 0.0),
+            gravity_camera: Vec3AF32::new(r[0][1], r[1][1], r[2][1]),
+        })
     }
 
     fn project_exact(world: &[Vec3AF32], r: &[[f32; 3]; 3], t: &[f32; 3]) -> Vec<Vec2F32> {
@@ -2380,6 +2417,7 @@ mod tests {
             PnPMethod::AP3PDefault,
             PnPMethod::AP3P(AP3PParams::default()),
             PnPMethod::P3P,
+            up2p_gt(),
         ] {
             let res = solve_pnp_ransac(&world, &image, &k, Some(&distortion), base, &params)?;
             assert_eq!(
@@ -2765,7 +2803,6 @@ mod tests {
         base: &'a PnPMethod,
     ) -> PnpProblem<'a> {
         let (intr_x, intr_y) = intrinsics_as_vectors(k);
-        let three_point = is_three_point(base);
         PnpProblem {
             world,
             image,
@@ -2782,12 +2819,9 @@ mod tests {
             distortion: None,
             base,
             linear_epnp_params: linear_epnp_params(base),
+            verticals: None,
             sample_reprojection_bound: None,
-            sample_size: if three_point {
-                THREE_POINT_SAMPLE_SIZE
-            } else {
-                EPNP_MIN_SAMPLE_SIZE
-            },
+            sample_size: minimal_sample(base).0,
             intr_x,
             intr_y,
             w_min: Vec::new(),
@@ -3282,6 +3316,7 @@ mod tests {
             PnPMethod::EPnPDefault,
             PnPMethod::AP3PDefault,
             PnPMethod::P3P,
+            up2p_gt(),
         ] {
             let err = solve_pnp_ransac(&nan_world, &ok_image, &k, None, base.clone(), &params)
                 .unwrap_err();
@@ -3601,6 +3636,7 @@ mod tests {
             PnPMethod::EPnPDefault,
             PnPMethod::AP3PDefault,
             PnPMethod::P3P,
+            up2p_gt(),
         ] {
             for seed in 0..4u64 {
                 let params = RansacParams {

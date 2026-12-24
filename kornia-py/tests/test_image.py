@@ -8,6 +8,7 @@ import os
 import numpy as np
 import pytest
 
+import kornia_rs as K
 from kornia_rs.image import Image, ColorSpace
 from kornia_rs.augmentations import (
     ColorJitter, RandomHorizontalFlip, RandomVerticalFlip,
@@ -458,6 +459,68 @@ class TestTransforms:
     def test_gaussian_blur(self):
         blurred = self.img.gaussian_blur(kernel_size=3, sigma=1.0)
         assert blurred.shape == self.img.shape
+
+    @pytest.mark.parametrize("channels", [1, 3, 4])
+    def test_gaussian_blur_channels_parity(self, channels):
+        arr = (
+            (np.arange(9 * 7 * channels, dtype=np.int64) * 37) % 256
+        ).astype(np.uint8).reshape(9, 7, channels)
+        img = Image.frombuffer(arr)
+        snapshot = img.data.copy()
+
+        result = img.gaussian_blur(kernel_size=3, sigma=1.0)
+        expected = K.imgproc.gaussian_blur(arr, (3, 3), (1.0, 1.0))
+
+        assert result is not img
+        assert not np.shares_memory(result.data, img.data)
+        assert np.array_equal(img.data, snapshot)
+        assert result.dtype == np.uint8
+        assert result.shape == (9, 7, channels)
+        assert np.array_equal(result.data, expected)
+        assert not np.array_equal(result.data, snapshot)
+
+    @pytest.mark.parametrize("channels", [1, 3, 4])
+    def test_box_blur_channels_parity(self, channels):
+        arr = (
+            (np.arange(9 * 7 * channels, dtype=np.int64) * 37) % 256
+        ).astype(np.uint8).reshape(9, 7, channels)
+        img = Image.frombuffer(arr)
+        snapshot = img.data.copy()
+
+        result = img.box_blur(kernel_size=3)
+        expected = K.imgproc.box_blur(arr, (3, 3))
+
+        assert result is not img
+        assert not np.shares_memory(result.data, img.data)
+        assert np.array_equal(img.data, snapshot)
+        assert result.dtype == np.uint8
+        assert result.shape == (9, 7, channels)
+        assert np.array_equal(result.data, expected)
+        assert not np.array_equal(result.data, snapshot)
+
+    @pytest.mark.parametrize("channels", [1, 3, 4])
+    @pytest.mark.parametrize("height, width", [(0, 5), (5, 0)])
+    def test_box_blur_empty_image(self, height, width, channels):
+        img = Image.frombuffer(np.zeros((height, width, channels), dtype=np.uint8))
+        assert img.box_blur(kernel_size=3).shape == (height, width, channels)
+
+    @pytest.mark.parametrize(
+        "method, kwargs, match",
+        [
+            ("gaussian_blur", {"kernel_size": 3, "sigma": 1.0}, "gaussian_blur.*1, 3, or 4 channels"),
+            ("box_blur", {"kernel_size": 3}, "box_blur.*1, 3, or 4 channels"),
+        ],
+    )
+    def test_blur_unsupported_channels_raises_value_error(self, method, kwargs, match):
+        arr = (
+            (np.arange(9 * 7 * 2, dtype=np.int64) * 37) % 256
+        ).astype(np.uint8).reshape(9, 7, 2)
+        img = Image.frombuffer(arr)
+        snapshot = img.data.copy()
+
+        with pytest.raises(ValueError, match=match):
+            getattr(img, method)(**kwargs)
+        assert np.array_equal(img.data, snapshot)
 
     def test_adjust_brightness(self):
         bright = self.img.adjust_brightness(0.1)

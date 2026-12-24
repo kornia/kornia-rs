@@ -247,6 +247,33 @@ kornia's single-threaded CPU integral is slower than OpenCV's at every size
 measured (tracked in #1770). OpenCV's table also has a leading zero row and
 column, so it writes slightly more.
 
+#### Hough lines (u8 edge map), CPU — 2026-12-23
+
+AMD Ryzen 7 7435HS (x86_64, 8 cores / 16 threads), Windows 11, Rust 1.100.1
+`--release`, opencv-python 5.1.0 with numpy 2.5.5:
+
+```sh
+cargo bench -p kornia-imgproc --bench bench_hough
+python crates/kornia-imgproc/benches/bench_hough_baselines.py
+```
+
+Both sides take the same edge map, the Canny(50, 150) edges of the synthetic
+scene in `bench_hough.rs` (`canny` and `cv2.Canny` give identical maps), with
+rho 1, theta pi/180, the full angle range and threshold min(w, h)/4, and both
+return the same lines. kornia: `hough_lines` (buffers allocated per call) and
+`HoughLinesExecutor` (buffers kept), criterion estimate. OpenCV:
+`cv2.HoughLines`, best of 5 rounds × 20 calls. Each range spans two
+interleaved runs on a laptop, so treat them as indicative.
+
+| Resolution (edge px) | Threads | `hough_lines` ms | `HoughLinesExecutor` ms | OpenCV ms |
+|---|---:|---:|---:|---:|
+| 160×120 (2117) | 1 | 0.63–0.66 | 0.62 | 2.25–2.26 |
+| 160×120 (2117) | 16 | 0.34 | 0.32 | 0.54–0.56 |
+| 640×480 (7201) | 1 | 2.45–2.48 | 2.15–2.16 | 8.20–8.29 |
+| 640×480 (7201) | 16 | 1.09–1.14 | 0.70–0.72 | 1.89–1.90 |
+| 1920×1080 (20739) | 1 | 7.07–7.18 | 6.17–6.40 | 24.9–25.1 |
+| 1920×1080 (20739) | 16 | 2.54–2.55 | 1.94–1.96 | 5.93–5.95 |
+
 ---
 
 #### Box sum and box mean (u8), CPU, single thread — 2026-12-22
@@ -267,6 +294,32 @@ RAYON_NUM_THREADS=1 taskset -c 2 cargo bench -p kornia-imgproc --features opencv
 | 15×15 | 2.55 | 2.98 | 1.44 | 2.26 |
 | 31×31 | 2.50 | 3.20 | 2.25 | 2.93 |
 | 101×101 | 2.68 | 3.28 | 2.17 | 2.64 |
+
+---
+
+#### Adaptive mean threshold (u8), CPU, single thread — 2026-12-23
+
+AMD Ryzen 5 3550H (x86_64), Ubuntu on WSL2, Rust 1.98.1 `--release`, OpenCV 5.1.0
+(`adaptiveThreshold` with `ADAPTIVE_THRESH_MEAN_C`, `opencv` crate 0.102.0). kornia is
+`AdaptiveThresholdMean`, with the same output. Each time is the lowest of ten criterion
+medians, one from each run of this command. The machine is a laptop, so treat the times as
+indicative. The box sum table above is from another day, so do not compare the two.
+
+```sh
+RAYON_NUM_THREADS=1 taskset -c 2 cargo bench -p kornia-imgproc --features opencv_bench --bench bench_threshold -- \
+  --warm-up-time 0.1 --measurement-time 0.3 --sample-size 10 --output-format bencher
+```
+
+| Window | kornia 640×480 ms | OpenCV ms | kornia 1920×1080 ms | OpenCV ms | kornia 3840×2160 ms | OpenCV ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 3×3 | 0.09 | 0.14 | 0.57 | 1.21 | 2.62 | 5.51 |
+| 5×5 | 0.09 | 0.18 | 0.62 | 1.31 | 2.86 | 6.12 |
+| 15×15 | 0.18 | 0.30 | 1.23 | 2.23 | 5.23 | 9.90 |
+| 31×31 | 0.32 | 0.35 | 2.19 | 2.58 | 8.74 | 10.6 |
+| 51×51 | 0.32 | 0.36 | 2.18 | 2.65 | 8.64 | 10.8 |
+| 67×67 | 0.33 | 0.38 | 2.12 | 2.75 | 8.67 | 10.8 |
+| 101×101 | 0.34 | 0.42 | 2.19 | 2.77 | 8.85 | 11.7 |
+| 4097×4097 | 1.03 | 7.26 | 7.03 | 59.6 | 24.6 | 131 |
 
 ---
 

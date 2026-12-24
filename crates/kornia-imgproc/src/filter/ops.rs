@@ -105,6 +105,11 @@ pub fn box_blur_u8<const C: usize>(
         return Err(ImageError::InvalidSigmaValue(kx as f32, ky as f32));
     }
 
+    // Empty image: nothing to blur.
+    if src.cols() == 0 || src.rows() == 0 {
+        return Ok(());
+    }
+
     let ikx = quantize_kernel_256(&kernels::box_blur_kernel_1d(kx));
     let iky = quantize_kernel_256(&kernels::box_blur_kernel_1d(ky));
 
@@ -2611,6 +2616,21 @@ mod tests {
                     "sigma {sigma}, pixel {i}: u8 {u} vs f32 {f}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// An empty image has nothing to blur, but a bad kernel size is still an error.
+    #[test]
+    fn box_blur_u8_empty_image() -> Result<(), ImageError> {
+        for (width, height) in [(0, 5), (5, 0)] {
+            let size = ImageSize { width, height };
+            let src = Image::<u8, 1>::from_size_val(size, 0)?;
+            let mut dst = Image::<u8, 1>::from_size_val(size, 0)?;
+            for k in [1, 3, 5] {
+                box_blur_u8(&src, &mut dst, (k, k))?;
+            }
+            assert!(box_blur_u8(&src, &mut dst, (2, 2)).is_err());
         }
         Ok(())
     }
