@@ -497,7 +497,10 @@ impl PyColorJitter {
         let npixels = height * width;
         let order_f32: Vec<(u8, f32)> = order.iter().map(|&(op, v)| (op, v as f32)).collect();
 
-        img.adjust_color(py, "ColorJitter", s != 1.0 || h != 0.0, |src, channels| {
+        let requires_rgb = order_f32
+            .iter()
+            .any(|&(op, factor)| (op == 2 && factor != 1.0) || (op == 3 && factor != 0.0));
+        img.adjust_color(py, "ColorJitter", requires_rgb, |src, channels| {
             // Allocate the output PyArray; write into it directly to avoid a copy.
             // SAFETY: every path of `fused_color_jitter` writes all of `dst` before
             // any read of it (full-slice copy / LUT / brightness, or the 3-channel

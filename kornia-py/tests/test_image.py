@@ -634,6 +634,13 @@ class TestColorJitter:
         assert result.channels == 1
         np.testing.assert_array_equal(result.data.reshape(-1), [65, 105])
 
+    def test_grayscale_ignores_saturation_outside_order(self):
+        gray = Image(np.array([[20, 100]], dtype=np.uint8))
+        params = dict(brightness=0.2, contrast=1.0, saturation=1.4, hue=0.0, order=[0])
+        result = ColorJitter()(gray, params=params)
+        assert result.channels == 1
+        np.testing.assert_array_equal(result.data.reshape(-1), [71, 151])
+
     def test_basic(self):
         img = _make_test_image(width=100, height=80, channels=3, fill=128)
         jitter = ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1)
