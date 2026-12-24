@@ -541,9 +541,9 @@ impl PyNoopRefiner {
 ///     homography_min_inliers: required inliers to accept H. Default 15.
 ///         The H arm refits its inliers, as in Rust.
 ///     homography_inlier_ratio: prefer H when
-///         `H_inliers > ratio * epipolar_inliers`, or when H explains more
-///         than that many inliers of a fundamental matrix within the match
-///         noise. Default 0.8.
+///         `H_inliers > ratio * epipolar_inliers`. Below that, H still wins if
+///         its pose explains more matches; `float("inf")` turns H off.
+///         Default 0.8.
 ///     min_parallax_deg: triangulation-time parallax floor. Default 1.0.
 ///     seed: RNG seed for the **homography RANSAC arm only**. Default 0;
 ///         `None` draws a random one. The epipolar
@@ -680,9 +680,9 @@ impl PyTwoViewEstimator {
 ///     min_inliers_f / min_inliers_h: required inliers to accept each model.
 ///         Default 15 each. Both arms run LO-RANSAC, as in Rust.
 ///     homography_inlier_ratio: prefer H when
-///         `H_inliers > homography_inlier_ratio * F_inliers`, or when H explains more
-///         than that many inliers of a fundamental matrix within the match
-///         noise. Default 0.8.
+///         `H_inliers > homography_inlier_ratio * F_inliers`. Below that, H still
+///         wins if its pose explains more matches; `float("inf")` turns H off.
+///         Default 0.8.
 ///     min_parallax_deg: minimum parallax for triangulation. Default 1.0.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
 ///     solver: epipolar solver — `"fundamental_7pt"` (default; fewest draws),

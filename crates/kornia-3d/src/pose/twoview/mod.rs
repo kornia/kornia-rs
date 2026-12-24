@@ -18,10 +18,10 @@
 //!         (NEON H-reproj scoring; stagnation early-exit @ 200 iters)
 //!     │   ────────────────────────────────────────────────────────────
 //!     ▼
-//! Model selection: H wins iff H_inliers > 0.8 × epipolar_inliers, or iff it
-//! explains > 0.8 of F's inliers within the match noise (planar scene);
-//! an H whose best poses tie falls back to the epipolar pose if that has
-//! support off the plane and agrees with one of the tied poses
+//! Model selection: H wins if H_inliers > 0.8 × epipolar_inliers (planar scene).
+//! Otherwise the epipolar pose stands if it explains the epipolar inliers. If it
+//! does not, or if H's best poses tie, the pose that explains more matches wins.
+//! A camera that only turns gives no pose
 //!     │
 //!     ▼
 //! Cheirality vote (4 candidates from E, ≥4 from H):
@@ -353,8 +353,10 @@ pub struct EpipolarFit {
     pub inliers: Vec<bool>,
     /// Cached inlier popcount.
     pub inlier_count: usize,
-    /// Residual threshold the solver classified inliers at — fed to a
-    /// downstream [`PoseRefiner`] for derived sub-thresholds (e.g. its annealing).
+    /// Residual threshold the solver classified inliers at, as a Sampson
+    /// distance in pixels — fed to a downstream [`PoseRefiner`] for derived
+    /// sub-thresholds (e.g. its annealing), and the distance up to which a pose
+    /// explains a match when the two models' poses are compared.
     pub residual_threshold: f64,
 }
 
@@ -741,9 +743,7 @@ impl TwoViewEstimator {
     };
 
     /// Default model-selection ratio in [`Self::builder`]: the homography wins
-    /// when its inlier count, or the number of fundamental-matrix inliers it
-    /// explains within the match noise, exceeds this fraction of the epipolar
-    /// inlier count.
+    /// the inlier vote when its count exceeds this fraction of the epipolar one.
     pub const DEFAULT_HOMOGRAPHY_INLIER_RATIO: f64 = 0.8;
 
     /// Start a builder with default settings: 7-point fundamental solver with
@@ -807,10 +807,10 @@ impl TwoViewEstimatorBuilder {
         self
     }
 
-    /// Inlier-ratio threshold for preferring H over the epipolar model. The
-    /// homography wins iff `H_inliers > ratio * epipolar_inliers`, or iff it
-    /// explains more than `ratio * epipolar_inliers` of a fundamental matrix's
-    /// inliers within the match noise.
+    /// Inlier-ratio threshold for preferring H over the epipolar model without
+    /// comparing their poses: `H_inliers > ratio * epipolar_inliers`. Below it
+    /// the homography still wins if its pose explains more matches than the
+    /// epipolar one. `f64::INFINITY` turns the homography off.
     pub fn homography_inlier_ratio(mut self, ratio: f64) -> Self {
         self.homography_inlier_ratio = ratio;
         self
@@ -991,20 +991,22 @@ impl TwoViewEstimator {
     ///
     /// Returns [`TwoViewError::InvalidInput`] or
     /// [`TwoViewError::InvalidConfidence`] from either RANSAC stage,
-    /// [`TwoViewError::RansacFailure`] if the epipolar RANSAC finds no model or
-    /// the selected model has no cheirality-passing pose,
+    /// [`TwoViewError::RansacFailure`] if the epipolar RANSAC finds no model, the
+    /// selected model has no cheirality-passing pose, or a camera that only
+    /// turns explains the matches as well as the pose found,
     /// [`TwoViewError::NumericalFailure`] if projecting onto or decomposing the
     /// essential matrix fails, and [`TwoViewError::AmbiguousCheirality`] if the
     /// epipolar pose's runner-up passes more than `cheirality_ambiguity_max`
     /// times the winner's cheirality count; the caller should then try another
     /// frame pair. A homography RANSAC that finds no model is not an error (the
     /// homography cannot win). A homography that wins with an ambiguous pose
-    /// falls back to the epipolar pose when at least 5 epipolar inliers lie off
-    /// its plane (transfer error above twice the homography threshold) and that
-    /// pose is within 5° (rotation) and 20° (translation direction) of one of
-    /// the homography's tied poses. Otherwise it returns its own
-    /// [`TwoViewError::AmbiguousCheirality`]: on a plane the epipolar pose is
-    /// undetermined. Errors from a custom [`EpipolarSolver`] are returned
+    /// returns the one that explains clearly more matches than the others. If
+    /// none does, it falls back to the epipolar pose when at least 5 epipolar
+    /// inliers lie off its plane (transfer error above twice the homography
+    /// threshold) and that pose is within 5° (rotation) and 20° (translation
+    /// direction) of one of the homography's tied poses. Otherwise it returns
+    /// its own [`TwoViewError::AmbiguousCheirality`]: on a plane the epipolar
+    /// pose is undetermined. Errors from a custom [`EpipolarSolver`] are returned
     /// unchanged.
     pub fn estimate(
         &self,
@@ -1126,47 +1128,7 @@ impl TwoViewEstimator {
                 .powi(2),
         };
 
-        let mut ambiguity = None;
-        let mut tied_poses = Vec::new();
-        // On a plane F does not determine the pose, so a homography that also
-        // explains F's inliers wins although it has fewer of its own.
-        let needed = self.homography_inlier_ratio * (epi.inlier_count as f64);
-        if let Some(h) = res_h.filter(|h| {
-            h.inlier_count as f64 > needed
-                || count_inliers_on_plane(x1, x2, &epi, &h.model) as f64 > needed
-        }) {
-            let homography = h.model;
-            let candidate = Candidate {
-                poses: decompose_homography(&homography, k1, k2),
-                inliers: h.inliers,
-                inlier_count: h.inlier_count,
-                residual_threshold: self.homography_ransac.threshold,
-                model: TwoViewModel::Homography(homography),
-            };
-            // A homography whose two best poses tie falls back to the
-            // epipolar model, if that model has support off the plane and its
-            // pose agrees with one of the tied ones (checked below). One
-            // with no pose in front of both cameras does not: on a plane
-            // without parallax the epipolar pose is no better.
-            match self.pose_from(&views, candidate, &mut tied_poses) {
-                Err(err @ TwoViewError::AmbiguousCheirality { .. }) => {
-                    let off_plane = count_off_plane_inliers(
-                        x1,
-                        x2,
-                        &epi.inliers,
-                        &homography,
-                        (OFF_PLANE_THRESHOLD_FACTOR * self.homography_ransac.threshold).powi(2),
-                    );
-                    if off_plane < MIN_FALLBACK_OFF_PLANE_INLIERS {
-                        return Err(err);
-                    }
-                    ambiguity = Some(err);
-                }
-                result => return result,
-            }
-        }
-
-        let candidate = Candidate {
+        let epipolar = Candidate {
             poses: decompose_essential(&epi.e)
                 .ok_or(TwoViewError::NumericalFailure)?
                 .to_vec(),
@@ -1175,40 +1137,135 @@ impl TwoViewEstimator {
             residual_threshold: epi.residual_threshold,
             model: epi.model,
         };
-        let result = self.pose_from(&views, candidate, &mut Vec::new())?;
-        if let Some(err) = ambiguity {
-            let agrees = tied_poses
-                .iter()
-                .any(|(r, t)| poses_agree(r, t, &result.rotation, &result.translation));
-            if !agrees {
-                return Err(err);
+        // An infinite ratio turns the homography off.
+        let Some(res_h) = res_h.filter(|_| self.homography_inlier_ratio.is_finite()) else {
+            return self.pose_from(&views, &epipolar);
+        };
+        let h_wins =
+            res_h.inlier_count as f64 > self.homography_inlier_ratio * epipolar.inlier_count as f64;
+        let homography = Candidate {
+            poses: decompose_homography(&res_h.model, k1, k2),
+            inliers: res_h.inliers,
+            inlier_count: res_h.inlier_count,
+            residual_threshold: self.homography_ransac.threshold,
+            model: TwoViewModel::Homography(res_h.model),
+        };
+        let result = self.compare_poses(&views, &epipolar, &homography, &res_h.model, h_wins)?;
+
+        // If the camera only turned, every translation explains the matches as
+        // well as the one found.
+        let explained = |pose: &Pose| explained_matches(&views, pose, epipolar.residual_threshold);
+        let axes = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)];
+        let worst_translation = fit_turn(&views, &homography.inliers).and_then(|turn| {
+            axes.map(|(x, y, z)| explained(&(turn, Vec3F64::new(x, y, z))))
+                .into_iter()
+                .min_by_key(|matches| count(matches))
+        });
+        let found = explained(&(result.rotation, result.translation));
+        match worst_translation {
+            Some(worst) if !explains_more(&found, &worst) => Err(TwoViewError::RansacFailure),
+            _ => Ok(result),
+        }
+    }
+
+    /// The pose that explains more matches, of the epipolar one and those the
+    /// homography's cheirality vote cannot tell apart.
+    ///
+    /// There is nothing to compare if the homography won the inlier vote and has
+    /// one pose, or if it lost and the epipolar model has no pose or one that
+    /// explains its inliers.
+    fn compare_poses(
+        &self,
+        views: &Views<'_>,
+        epipolar: &Candidate,
+        homography: &Candidate,
+        h_matrix: &Mat3F64,
+        h_wins: bool,
+    ) -> Result<TwoViewResult, TwoViewError> {
+        if h_wins {
+            // A homography with no pose in front of both cameras fails too: on
+            // a plane without parallax the epipolar pose is no better.
+            match self.pose_from(views, homography) {
+                Err(TwoViewError::AmbiguousCheirality { .. }) => {}
+                result => return result,
             }
         }
-        Ok(result)
+
+        // On a plane F fits the matches with any epipole, but the intrinsics
+        // rule out most of them, so the pose taken from a wrong one explains
+        // far fewer matches than F.
+        let explained = |pose: &Pose| explained_matches(views, pose, epipolar.residual_threshold);
+        let epi_result = self.pose_from(views, epipolar);
+        let epi_pose = epi_result
+            .as_ref()
+            .ok()
+            .map(|result| (result.rotation, result.translation));
+        let epi_support = epi_pose.as_ref().map_or(0, |pose| count(&explained(pose)));
+        let settled = epi_support as f64 >= SETTLED_SUPPORT * epipolar.inlier_count as f64;
+        if !h_wins && (settled || epi_result.is_err()) {
+            return epi_result;
+        }
+        let Ok(vote) = self.vote(views, homography) else {
+            return epi_result;
+        };
+        let mut tied: Vec<_> = vote
+            .poses
+            .iter()
+            .map(|&pose| {
+                let refined = self.refine(views, homography, pose);
+                (explained(&refined), pose, refined)
+            })
+            .collect();
+        tied.sort_by_key(|(matches, ..)| std::cmp::Reverse(count(matches)));
+        let (matches, pose, refined) = &tied[0];
+        let h_is_clear = tied
+            .get(1)
+            .is_none_or(|(second, ..)| explains_more(matches, second));
+
+        // The epipolar pose can stand in for tied homography poses if it has
+        // support off the plane and is close to one of them.
+        let agrees = epi_pose.is_some_and(|(r, t)| {
+            let off_plane = count_off_plane_inliers(
+                views.x1,
+                views.x2,
+                &epipolar.inliers,
+                h_matrix,
+                homography.residual_threshold,
+            );
+            off_plane >= MIN_FALLBACK_OFF_PLANE_INLIERS
+                && vote
+                    .poses
+                    .iter()
+                    .any(|(rh, th)| poses_agree(rh, th, &r, &t))
+        });
+        if (epi_support >= count(matches) && (agrees || !h_wins)) || (!h_is_clear && agrees) {
+            return epi_result;
+        }
+        match vote.ambiguity {
+            Some(err) if !h_is_clear => Err(err),
+            _ => Ok(self.finish(views, homography, *pose, *refined)),
+        }
     }
 
     /// Pick `candidate`'s pose by the cheirality vote, triangulate its inliers
-    /// and refine it. On [`TwoViewError::AmbiguousCheirality`], `tied_poses`
-    /// receives the winner and every pose too close to it in the vote.
+    /// and refine it.
     fn pose_from(
         &self,
         views: &Views<'_>,
-        candidate: Candidate,
-        tied_poses: &mut Vec<(Mat3F64, Vec3F64)>,
+        candidate: &Candidate,
     ) -> Result<TwoViewResult, TwoViewError> {
-        let Candidate {
-            poses,
-            inliers,
-            inlier_count,
-            residual_threshold,
-            model,
-        } = candidate;
-        let tri_params = TriangulateParams {
-            k1_inv: views.k1_inv,
-            k2_inv: views.k2_inv,
-            config: &self.triangulation,
-        };
+        let vote = self.vote(views, candidate)?;
+        if let Some(err) = vote.ambiguity {
+            return Err(err);
+        }
+        let refined = self.refine(views, candidate, vote.poses[0]);
+        Ok(self.finish(views, candidate, vote.poses[0], refined))
+    }
 
+    /// Count the points each of `candidate`'s poses puts in front of both
+    /// cameras.
+    fn vote(&self, views: &Views<'_>, candidate: &Candidate) -> Result<Vote, TwoViewError> {
+        let Candidate { poses, inliers, .. } = candidate;
         // The ambiguity ratio (best/second) requires both counts to be
         // measured by the same predicate, so winner and runner-up both go
         // through the closed-form check. Mixing cheap (winner) with SVD
@@ -1222,7 +1279,7 @@ impl TwoViewEstimator {
             let count = count_cheirality_fast(
                 &views.rays1,
                 &views.rays2,
-                &inliers,
+                inliers,
                 r,
                 t,
                 views.min_parallax_sin2,
@@ -1239,9 +1296,6 @@ impl TwoViewEstimator {
         let Some(idx) = best_idx else {
             return Err(TwoViewError::RansacFailure);
         };
-        let (r, t) = poses[idx];
-        let (_full_count, best_points, best_indices) =
-            triangulate_inliers(views.x1, views.x2, &inliers, &r, &t, &tri_params);
 
         // Ambiguity guard: if the runner-up triangulates nearly as many
         // points as the winner, the decomposition is not uniquely determined
@@ -1252,41 +1306,66 @@ impl TwoViewEstimator {
             let ratio = second_count as f64 / best_count as f64;
             if ratio > ambiguity_max {
                 let tied = |count: usize| count as f64 / best_count as f64 > ambiguity_max;
-                tied_poses.extend(
-                    poses
+                return Ok(Vote {
+                    poses: poses
                         .iter()
                         .zip(counts)
-                        .filter_map(|(&pose, count)| tied(count).then_some(pose)),
-                );
-                return Err(TwoViewError::AmbiguousCheirality {
-                    best: best_count,
-                    second: second_count,
-                    ratio,
-                    max_ratio: ambiguity_max,
+                        .filter_map(|(&pose, count)| tied(count).then_some(pose))
+                        .collect(),
+                    ambiguity: Some(TwoViewError::AmbiguousCheirality {
+                        best: best_count,
+                        second: second_count,
+                        ratio,
+                        max_ratio: ambiguity_max,
+                    }),
                 });
             }
         }
+        Ok(Vote {
+            poses: vec![poses[idx]],
+            ambiguity: None,
+        })
+    }
 
+    /// Refine one of `candidate`'s poses on its inliers.
+    fn refine(&self, views: &Views<'_>, candidate: &Candidate, (r, t): Pose) -> Pose {
         let ctx = RefineContext {
             x1: views.x1,
             x2: views.x2,
             k1: views.k1,
             k2: views.k2,
-            inliers: &inliers,
-            inlier_count,
-            residual_threshold,
-            model,
+            inliers: &candidate.inliers,
+            inlier_count: candidate.inlier_count,
+            residual_threshold: candidate.residual_threshold,
+            model: candidate.model,
         };
-        let (r, t) = self.refiner.refine(r, t, &ctx);
+        self.refiner.refine(r, t, &ctx)
+    }
 
-        Ok(TwoViewResult {
-            model,
-            rotation: r,
-            translation: t,
-            points3d: best_points,
-            inlier_indices: best_indices,
-            inliers,
-        })
+    /// The result for one of `candidate`'s poses: the inliers triangulated with
+    /// `pose`, and `refined`.
+    fn finish(
+        &self,
+        views: &Views<'_>,
+        candidate: &Candidate,
+        (r, t): Pose,
+        refined: Pose,
+    ) -> TwoViewResult {
+        let tri_params = TriangulateParams {
+            k1_inv: views.k1_inv,
+            k2_inv: views.k2_inv,
+            config: &self.triangulation,
+        };
+        let (_full_count, points3d, inlier_indices) =
+            triangulate_inliers(views.x1, views.x2, &candidate.inliers, &r, &t, &tri_params);
+        TwoViewResult {
+            model: candidate.model,
+            rotation: refined.0,
+            translation: refined.1,
+            points3d,
+            inlier_indices,
+            inliers: candidate.inliers.clone(),
+        }
     }
 }
 
@@ -1350,17 +1429,18 @@ fn poses_agree(r1: &Mat3F64, t1: &Vec3F64, r2: &Mat3F64, t2: &Vec3F64) -> bool {
 /// count as parallax.
 const OFF_PLANE_THRESHOLD_FACTOR: f64 = 2.0;
 
-/// Number of `epipolar_inliers` whose squared transfer error under
-/// `homography` exceeds `cutoff_sq`: the epipolar support that the homography's
-/// plane does not explain.
+/// Number of `epipolar_inliers` whose transfer error under `homography`
+/// exceeds [`OFF_PLANE_THRESHOLD_FACTOR`] times `homography_threshold` (in
+/// pixels): the epipolar support that the homography's plane does not explain.
 fn count_off_plane_inliers(
     x1: &[Vec2F64],
     x2: &[Vec2F64],
     epipolar_inliers: &[bool],
     homography: &Mat3F64,
-    cutoff_sq: f64,
+    homography_threshold: f64,
 ) -> usize {
     let h = coeffs(homography);
+    let cutoff_sq = (OFF_PLANE_THRESHOLD_FACTOR * homography_threshold).powi(2);
     x1.iter()
         .zip(x2)
         .zip(epipolar_inliers)
@@ -1368,79 +1448,77 @@ fn count_off_plane_inliers(
         .count()
 }
 
-/// Squared transfer error, in units of the noise variance, that a match on the
-/// homography's plane stays below with 90 % probability.
+/// Share of the epipolar model's inliers that its refined pose must explain to
+/// stand without a look at the homography.
 ///
-/// With noise of variance σ² per coordinate in both images, the two components
-/// of the transfer error have variance 2σ² (at a scale near 1), and the 90 %
-/// quantile of χ² with two degrees of freedom is 4.605.
-///
-/// Measured with ORB matches on the recording of [`MAX_FALLBACK_ROTATION_DEG`]
-/// (3 seeds, 212 right and 354 wrong poses without this vote), and on 960
-/// synthetic views of a corner, 900 right without it:
-///
-/// - 90 %: 228 right and 229 wrong; corner 886 right.
-/// - 95 % (5.991): 249 right and 165 wrong; corner 859 right.
-///
-/// The corner's lost poses have too little motion for the homography's points
-/// to pass the parallax limit.
-const ON_PLANE_CUTOFF: f64 = 2.0 * 4.605;
+/// It only saves time. Without it, 238 of 15,870 results on real matches change:
+/// 11,364 instead of 11,366 poses are right, and 1,783 are wrong either way.
+const SETTLED_SUPPORT: f64 = 0.95;
 
-/// Number of the fundamental matrix's inliers that `homography` explains within
-/// the match noise.
-///
-/// The two inlier counts of the vote are not comparable on noisy matches: the
-/// homography's error has two components and F's has one, so with 1 px of noise
-/// the homography of a plane keeps too few inliers to win. This count looks at
-/// F's own inliers, with a distance that follows the noise.
-///
-/// Zero for an essential matrix: a plane leaves only two of them, and on flat
-/// recordings the count changed few of its poses.
-fn count_inliers_on_plane(
-    x1: &[Vec2F64],
-    x2: &[Vec2F64],
-    epi: &EpipolarFit,
-    homography: &Mat3F64,
-) -> usize {
-    let TwoViewModel::Fundamental(f) = &epi.model else {
-        return 0;
-    };
-    let f = coeffs(f);
-    let residuals_sq = x1
-        .iter()
-        .zip(x2)
-        .map(|(&a, &b)| sampson::sampson(&f, a, b))
-        .filter(|r| r.is_finite())
-        .collect();
-    let cutoff_sq = ON_PLANE_CUTOFF * noise_variance(residuals_sq, epi.residual_threshold);
-    let off_plane = count_off_plane_inliers(x1, x2, &epi.inliers, homography, cutoff_sq);
-    epi.inlier_count.saturating_sub(off_plane)
+/// Which matches lie within a Sampson distance of `threshold` pixels of the
+/// epipolar geometry of a calibrated pose.
+fn explained_matches(views: &Views<'_>, (r, t): &Pose, threshold: f64) -> Vec<bool> {
+    let f = coeffs(&fundamental_from_rt(
+        r,
+        t,
+        views.k1_inv,
+        &views.k2_inv.transpose(),
+    ));
+    let threshold_sq = threshold * threshold;
+    let matches = views.x1.iter().zip(views.x2);
+    matches
+        .map(|(&a, &b)| sampson::sampson(&f, a, b) <= threshold_sq)
+        .collect()
 }
 
-/// Variance of the match noise (px²) from the finite squared Sampson distances
-/// of all matches, wrong ones included.
-///
-/// σ is the scaled median distance within a gate of 2.5σ. The gate starts at
-/// `threshold` and follows σ, so noise well above the inlier threshold is still
-/// measured.
-fn noise_variance(mut residuals_sq: Vec<f64>, threshold: f64) -> f64 {
-    const MEDIAN_TO_SIGMA: f64 = 1.4826;
-    const GATE_SIGMAS: f64 = 2.5;
-    // Ten rounds end within 1 % of forty on 99.9 % of 12,811 estimates.
-    const ROUNDS: usize = 10;
+/// Number of matches in a mask.
+fn count(mask: &[bool]) -> usize {
+    mask.iter().filter(|&&m| m).count()
+}
 
-    residuals_sq.sort_unstable_by(f64::total_cmp);
-    let mut variance = 0.0;
-    let mut gate_sq = threshold * threshold;
-    for _ in 0..ROUNDS {
-        let inside = residuals_sq.partition_point(|&r| r <= gate_sq);
-        if inside == 0 {
-            break;
+/// Whether one pose explains more matches than another beyond chance: a sign
+/// test at three standard deviations on the matches only one of them explains.
+///
+/// The two valid poses of a plane's homography explain its matches equally well,
+/// so a small lead means nothing. On 12,000 synthetic views of flat and general
+/// scenes, the better supported one of two tied poses was the right one in:
+///
+/// - 448 of 450 cases with a lead above 3 standard deviations,
+/// - 254 of 294 between 2 and 3,
+/// - 1370 of 2148 below 2.
+///
+/// The same test tells whether the matches determine the translation. On those
+/// views it turns 549 of the 585 poses returned for a camera that only turns
+/// into errors. On real matches it cost one right pose in 15,870 runs.
+fn explains_more(first: &[bool], second: &[bool]) -> bool {
+    const SIGMAS: f64 = 3.0;
+
+    let only = |a: &[bool], b: &[bool]| a.iter().zip(b).filter(|&(&a, &b)| a && !b).count();
+    let (first, second) = (only(first, second) as f64, only(second, first) as f64);
+    first - second >= SIGMAS * (first + second).max(1.0).sqrt()
+}
+
+/// The rotation that best turns the inliers' viewing rays of camera 1 onto those
+/// of camera 2 (least squares), as if the camera had not moved.
+fn fit_turn(views: &Views<'_>, inliers: &[bool]) -> Option<Mat3F64> {
+    let mut sum = Mat3F64::from_cols_array(&[0.0; 9]);
+    for ((a, b), &inlier) in views.rays1.iter().zip(&views.rays2).zip(inliers) {
+        if inlier {
+            sum += Mat3F64::from_cols(*b * a.x, *b * a.y, *b * a.z);
         }
-        variance = MEDIAN_TO_SIGMA.powi(2) * residuals_sq[(inside - 1) / 2];
-        gate_sq = GATE_SIGMAS.powi(2) * variance;
     }
-    variance
+    sum.nearest_rotation()
+}
+
+/// Rotation and translation of camera 2: `X_cam2 = R · X_cam1 + t`.
+type Pose = (Mat3F64, Vec3F64);
+
+/// The outcome of a candidate's cheirality vote.
+struct Vote {
+    /// The winner, or on a tie the winner and every pose too close to it.
+    poses: Vec<Pose>,
+    /// On a tie, the [`TwoViewError::AmbiguousCheirality`] that reports it.
+    ambiguity: Option<TwoViewError>,
 }
 
 /// The two views shared by every candidate model of one
@@ -1459,7 +1537,7 @@ struct Views<'a> {
 
 /// A selected model's candidate poses and inliers.
 struct Candidate {
-    poses: Vec<(Mat3F64, Vec3F64)>,
+    poses: Vec<Pose>,
     inliers: Vec<bool>,
     inlier_count: usize,
     residual_threshold: f64,

@@ -2210,10 +2210,10 @@ fn two_view_on_a_plane_reports_the_ambiguous_homography() {
     }
 }
 
-/// Two views of one plane with ±1.7 px noise (σ = 1 px): 320 matches on the
-/// plane and 80 random outliers.
-fn very_noisy_plane_scene(seed: u64) -> Ry5Scene {
-    let scene = |lcg| plane_scene(lcg, 4.0, Vec3F64::new(-0.4, 0.05, 0.02), 1.7);
+/// Two views of one plane with ±1.7 px noise (σ = 1 px), camera 2 moved by `t`:
+/// 320 matches on the plane and 80 random outliers.
+fn very_noisy_plane_scene(seed: u64, t: Vec3F64) -> Ry5Scene {
+    let scene = |lcg| plane_scene(lcg, 4.0, t, 1.7);
     let (mut s, more) = (scene(seed), scene(seed + 1000));
     s.x1.extend(more.x1);
     s.x2.extend(more.x2);
@@ -2221,12 +2221,13 @@ fn very_noisy_plane_scene(seed: u64) -> Ry5Scene {
 }
 
 /// With σ = 1 px the homography of a plane has only about half as many inliers
-/// as F, but it explains F's inliers within the noise, so it wins. F's own pose,
-/// returned before, is 66° to 83° off in translation direction on these scenes.
+/// as F and loses the inlier vote, but its pose explains more matches than F's,
+/// which is 66° to 81° off in translation direction. An infinite inlier ratio
+/// turns the homography off and returns that pose.
 #[test]
-fn two_view_picks_a_homography_that_explains_the_epipolar_inliers() {
-    for seed in [22, 23, 27, 32, 37] {
-        let s = very_noisy_plane_scene(seed);
+fn two_view_picks_the_homography_pose_that_explains_more_matches() {
+    for seed in [20, 21, 22, 23, 27] {
+        let s = very_noisy_plane_scene(seed, Vec3F64::new(-0.4, 0.05, 0.02));
         let h_inliers = ransac_homography_for_model_selection(
             &s.x1,
             &s.x2,
@@ -2234,11 +2235,14 @@ fn two_view_picks_a_homography_that_explains_the_epipolar_inliers() {
         )
         .expect("homography")
         .inlier_count;
-        let f_inliers = Fundamental7ptSolver::default()
+        let without_h = TwoViewEstimator::builder()
+            .homography_inlier_ratio(f64::INFINITY)
+            .build()
             .estimate(&s.x1, &s.x2, &s.k, &s.k)
-            .expect("fundamental matrix")
-            .inlier_count;
+            .expect("epipolar pose");
+        let f_inliers = without_h.inliers.iter().filter(|&&inlier| inlier).count();
         assert!((h_inliers as f64) < 0.7 * f_inliers as f64);
+        assert!(t_err_deg(&without_h.translation, &s.t) > 60.0);
 
         let result = TwoViewEstimator::default()
             .estimate(&s.x1, &s.x2, &s.k, &s.k)
@@ -2253,8 +2257,28 @@ fn two_view_picks_a_homography_that_explains_the_epipolar_inliers() {
     }
 }
 
-/// The same noise on a general scene leaves the choice alone: no homography
-/// explains F's inliers when they lie at depths of 3–6 m.
+/// The same with 100 matches, 20 of them wrong: F has about 43 inliers, the
+/// homography about 22.
+#[test]
+fn two_view_picks_the_homography_pose_with_few_matches() {
+    for seed in [2, 4, 6, 9, 10] {
+        let mut s = plane_scene(seed, 4.0, Vec3F64::new(-0.4, 0.05, 0.02), 1.7);
+        s.x1.truncate(100);
+        s.x2.truncate(100);
+        let result = TwoViewEstimator::default()
+            .estimate(&s.x1, &s.x2, &s.k, &s.k)
+            .expect("planar pose");
+        let rot_err = rot_err_deg(&result.rotation, &s.r);
+        let t_err = t_err_deg(&result.translation, &s.t);
+        assert!(
+            rot_err < 1.0 && t_err < 10.0,
+            "seed {seed}: {rot_err} deg, {t_err} deg"
+        );
+    }
+}
+
+/// The same noise on a general scene leaves the choice alone: F's pose explains
+/// F's inliers when they lie at depths of 3–6 m.
 #[test]
 fn two_view_keeps_the_fundamental_matrix_on_a_very_noisy_general_scene() {
     for seed in 0..5 {
@@ -2266,63 +2290,95 @@ fn two_view_keeps_the_fundamental_matrix_on_a_very_noisy_general_scene() {
     }
 }
 
-/// Only a fundamental matrix gets the second vote: a plane leaves two essential
-/// matrices, but a whole family of fundamental ones. Matches that are not
-/// numbers do not disturb the noise estimate.
+/// Diagonal motion towards a plane: the homography wins, and both of its valid
+/// poses explain the plane's matches. Their counts differ by chance, on these
+/// scenes by more than 5 % and mostly in favour of the wrong pose, 28° off in
+/// translation direction. The estimate reports the ambiguity.
 #[test]
-fn inliers_on_the_plane_count_for_a_fundamental_matrix_only() {
-    let mut s = very_noisy_plane_scene(22);
-    let h = ransac_homography_for_model_selection(
-        &s.x1,
-        &s.x2,
-        &TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC,
-    )
-    .expect("homography")
-    .model;
-    let fit = |solver: &dyn EpipolarSolver| {
-        solver
-            .estimate(&s.x1, &s.x2, &s.k, &s.k)
-            .expect("epipolar model")
-    };
-    let f = fit(&Fundamental7ptSolver::default());
-    let e = fit(&EssentialNister5ptSolver::default());
-
-    let on_plane = count_inliers_on_plane(&s.x1, &s.x2, &f, &h);
-    assert!(on_plane > 100, "{on_plane} inliers on the plane");
-    assert_eq!(count_inliers_on_plane(&s.x1, &s.x2, &e, &h), 0);
-
-    // A negative NaN sorts before every number.
-    let nan = Vec2F64::new(-f64::NAN, -f64::NAN);
-    s.x1.extend([nan; 400]);
-    s.x2.extend([nan; 400]);
-    assert_eq!(count_inliers_on_plane(&s.x1, &s.x2, &f, &h), on_plane);
-}
-
-/// The noise estimate finds σ from below and from above its starting gate of
-/// 0.5 px, with 40 % wrong matches spread over 0–100 px.
-#[test]
-fn noise_variance_ignores_wrong_matches() {
-    let mut lcg = 3;
-    let mut uniform = || lcg_next(&mut lcg);
-    for sigma in [0.05, 0.3, 1.0, 2.0] {
-        let residuals_sq = (0..4000)
-            .map(|i| {
-                let distance = if i % 5 < 2 {
-                    100.0 * uniform()
-                } else {
-                    let radius = (-2.0 * (1.0 - uniform()).ln()).sqrt();
-                    sigma * radius * (std::f64::consts::TAU * uniform()).cos()
-                };
-                distance * distance
-            })
-            .collect();
-        let measured = noise_variance(residuals_sq, 0.5).sqrt();
+fn two_view_does_not_break_a_tie_by_chance() {
+    for seed in [0, 1, 7, 14, 15, 16] {
+        let s = plane_scene(seed, 3.0, Vec3F64::new(0.15, 0.0, 0.4), 0.7);
+        let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
         assert!(
-            (measured / sigma - 1.0).abs() < 0.15,
-            "σ = {sigma} px measured as {measured} px"
+            matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
+            "seed {seed}: expected AmbiguousCheirality, got {result:?}"
         );
     }
-    assert_eq!(noise_variance(Vec::new(), 0.5), 0.0);
+}
+
+/// Where the matches only one of the two valid poses explains favour the right
+/// one by three standard deviations, it is returned.
+#[test]
+fn two_view_breaks_a_tie_the_matches_decide() {
+    for seed in [174, 305, 342, 392] {
+        let s = plane_scene(seed, 3.0, Vec3F64::new(0.15, 0.0, 0.4), 0.7);
+        let result = TwoViewEstimator::default()
+            .estimate(&s.x1, &s.x2, &s.k, &s.k)
+            .expect("planar pose");
+        let t_err = t_err_deg(&result.translation, &s.t);
+        assert!(t_err < 2.0, "seed {seed}: {t_err} deg");
+    }
+}
+
+/// A camera that only turns, σ = 1 px: every translation explains the matches,
+/// so the one that comes with F's pose means nothing and the estimate fails.
+#[test]
+fn two_view_fails_when_the_camera_only_turns() {
+    for seed in [0, 1, 9, 12, 13] {
+        let s = very_noisy_plane_scene(seed, Vec3F64::new(0.0, 0.0, 0.0));
+        let without_h = TwoViewEstimator::builder()
+            .homography_inlier_ratio(f64::INFINITY)
+            .build()
+            .estimate(&s.x1, &s.x2, &s.k, &s.k);
+        assert!(without_h.is_ok(), "seed {seed}: expected F's pose");
+
+        let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
+        assert!(
+            matches!(result, Err(TwoViewError::RansacFailure)),
+            "seed {seed}: expected RansacFailure, got {result:?}"
+        );
+    }
+}
+
+/// A camera that moves 0.1 m, 5 m from the plane: F wins the inlier vote, but
+/// its pose has no parallax. The estimate fails, although the homography alone
+/// has a pose.
+#[test]
+fn two_view_keeps_the_failure_of_the_fundamental_matrix() {
+    for seed in [0, 10, 21, 23, 28] {
+        let s = very_noisy_plane_scene(seed, Vec3F64::new(-0.1, 0.02, 0.0));
+        let estimate = |ratio: f64| {
+            let estimator = TwoViewEstimator::builder().homography_inlier_ratio(ratio);
+            estimator.build().estimate(&s.x1, &s.x2, &s.k, &s.k)
+        };
+        assert!(estimate(0.0).is_ok(), "seed {seed}: expected H's pose");
+        let result = estimate(TwoViewEstimator::DEFAULT_HOMOGRAPHY_INLIER_RATIO);
+        assert!(
+            matches!(result, Err(TwoViewError::RansacFailure)),
+            "seed {seed}: expected RansacFailure, got {result:?}"
+        );
+    }
+}
+
+/// One pose explains more matches than another if the matches that only one of
+/// them explains favour it by three standard deviations.
+#[test]
+fn explains_more_is_a_sign_test() {
+    let explains = |only_first: usize, only_second: usize| {
+        let mask = |first: bool| -> Vec<bool> {
+            let both = std::iter::repeat_n(true, 50);
+            let first_only = std::iter::repeat_n(first, only_first);
+            let second_only = std::iter::repeat_n(!first, only_second);
+            both.chain(first_only).chain(second_only).collect()
+        };
+        explains_more(&mask(true), &mask(false))
+    };
+    assert!(explains(9, 0));
+    assert!(!explains(8, 0));
+    assert!(explains(33, 12));
+    assert!(!explains(32, 13));
+    assert!(!explains(12, 33));
+    assert!(!explains(0, 0));
 }
 
 /// Forward motion towards a plane with 240 wrong matches out of 400: the
