@@ -542,7 +542,8 @@ fn refine_edges(src: &Image<u8, 1>, quad: &mut Quad, range: f32) {
     let sample = |x: f64, y: f64| -> Option<f64> {
         let (x, y) = (x - 0.5, y - 0.5);
         let (xi, yi) = (x as isize, y as isize);
-        if xi < 0 || yi < 0 || xi + 1 >= src.width() as isize || yi + 1 >= src.height() as isize {
+        // Not `xi + 1 >= width`: far outside the image the cast gives `isize::MAX`.
+        if xi < 0 || yi < 0 || xi >= src.width() as isize - 1 || yi >= src.height() as isize - 1 {
             return None;
         }
         let (a, b) = (x - xi as f64, y - yi as f64);
@@ -1304,6 +1305,29 @@ mod tests {
         for (corner, drawn) in quad.corners.iter().zip(&drawn) {
             let error = (*corner - *drawn).length();
             assert!(error < 1e-4, "{corner:?}, drawn {drawn:?}");
+        }
+    }
+
+    /// Samples far outside the image are skipped. No edge has a sample then, so the corners stay.
+    #[test]
+    fn refine_edges_skips_samples_far_outside_the_image() {
+        let size = ImageSize {
+            width: 50,
+            height: 50,
+        };
+        let src = Image::from_size_val(size, 220u8).unwrap();
+        let along = [10.0, 20.0, 30.0, 40.0];
+        for corners in [
+            along.map(|y| Vec2F32::new(1e30, y)),
+            along.map(|x| Vec2F32::new(x, 1e30)),
+        ] {
+            let mut quad = Quad {
+                corners,
+                reversed_border: false,
+                homography: Mat3F32::IDENTITY,
+            };
+            refine_edges(&src, &mut quad, 3.0);
+            assert_eq!(quad.corners, corners);
         }
     }
 
