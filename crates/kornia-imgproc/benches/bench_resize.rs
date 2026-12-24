@@ -197,5 +197,44 @@ fn bench_resize_uyvy(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_resize, bench_resize_uyvy);
+fn bench_resize_u8(c: &mut Criterion) {
+    use std::hint::black_box;
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let src_size = ImageSize::from([1920, 1080]);
+    let pixels = src_size.width * src_size.height;
+    let sample = |i: usize| ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8;
+    let rgb = Image::<u8, 3>::new(src_size, (0..pixels * 3).map(sample).collect()).unwrap();
+    let gray = Image::<u8, 1>::new(src_size, (0..pixels).map(sample).collect()).unwrap();
+    let mut rgb_dst = Image::<u8, 3>::from_size_val([960, 540].into(), 0).unwrap();
+    let mut gray_dst = Image::<u8, 1>::from_size_val([224, 224].into(), 0).unwrap();
+    let mut group = c.benchmark_group("ResizeU8SingleThread");
+
+    for (name, mode) in [
+        ("bicubic", InterpolationMode::Bicubic),
+        ("lanczos", InterpolationMode::Lanczos),
+    ] {
+        group.bench_function(BenchmarkId::new(name, "rgb_1080p_to_960x540"), |b| {
+            pool.install(|| {
+                b.iter(|| {
+                    resize::resize_fast_rgb(black_box(&rgb), black_box(&mut rgb_dst), mode).unwrap()
+                })
+            });
+        });
+        group.bench_function(BenchmarkId::new(name, "gray_1080p_to_224x224"), |b| {
+            pool.install(|| {
+                b.iter(|| {
+                    resize::resize_fast_mono(black_box(&gray), black_box(&mut gray_dst), mode)
+                        .unwrap()
+                })
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_resize, bench_resize_uyvy, bench_resize_u8);
 criterion_main!(benches);
