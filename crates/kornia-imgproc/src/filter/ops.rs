@@ -2,6 +2,7 @@ use crate::parallel::prelude::*;
 use kornia_algebra::simd::F32x8;
 use kornia_image::{Image, ImageError, ImageSize};
 
+use super::gradient_magnitude::gradient_magnitude_f32;
 use super::{fast_horizontal_filter, kernels, separable_filter};
 use crate::try_device;
 
@@ -205,7 +206,14 @@ pub fn gaussian_blur<const C: usize>(
 /// * `dst` - The destination image with shape (H, W, C).
 /// * `kernel_size` - The size of the kernel (kernel_x, kernel_y).
 ///
-/// PRECONDITION: `src` and `dst` must have the same shape.
+/// # Errors
+///
+/// * [`ImageError::InvalidKernelLength`] if `kernel_size` is not 3 or 5.
+/// * [`ImageError::InvalidImageSize`] if the sizes of host images `src` and
+///   `dst` differ.
+/// * With the `cuda` feature: [`ImageError::MixedResidency`] if one image is
+///   on the host and the other on a device, and the CUDA path's errors for
+///   device images.
 pub fn sobel<const C: usize>(
     src: &Image<f32, C>,
     dst: &mut Image<f32, C>,
@@ -218,23 +226,10 @@ pub fn sobel<const C: usize>(
         src, dst, &kernel_x, &kernel_y, stream
     ));
 
-    // apply the sobel filter using separable filter
-    let mut gx = Image::<f32, C>::from_size_val(src.size(), 0.0)?;
-    separable_filter(src, &mut gx, &kernel_x, &kernel_y)?;
-
-    let mut gy = Image::<f32, C>::from_size_val(src.size(), 0.0)?;
-    separable_filter(src, &mut gy, &kernel_y, &kernel_x)?;
-
-    // compute the magnitude in parallel by rows
-    dst.as_slice_mut()
-        .iter_mut()
-        .zip(gx.as_slice().iter())
-        .zip(gy.as_slice().iter())
-        .for_each(|((dst, &gx), &gy)| {
-            *dst = (gx * gx + gy * gy).sqrt();
-        });
-
-    Ok(())
+    match kernel_size {
+        3 => gradient_magnitude_f32::<C, 3>(src, dst, &kernel_x, &kernel_y),
+        _ => gradient_magnitude_f32::<C, 5>(src, dst, &kernel_x, &kernel_y),
+    }
 }
 
 /// Compute Scharr filter

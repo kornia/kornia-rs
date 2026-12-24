@@ -1,0 +1,1 @@
+`sobel` on `f32` images is faster with the same output values: at 1080p on an Apple M5, 28x for gray and 12x for RGB images on 10 threads (gray 3x3: 10.7 ms to 0.38 ms), and 3-8x on one thread. Both gradients and the magnitude are now computed in one parallel pass over the rows, without two full-size temporary images.
