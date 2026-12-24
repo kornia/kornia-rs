@@ -19,6 +19,8 @@ use crate::parallel::{par_row_chunks_mut, par_rows_exact_mut};
 /// Returns:
 ///
 /// The inverted 2x3 affine transformation matrix.
+///
+/// A singular matrix (zero determinant) gives an all-zero result.
 pub fn invert_affine_transform(m: &[f32; 6]) -> [f32; 6] {
     let (a, b, c, d, e, f) = (m[0], m[1], m[2], m[3], m[4], m[5]);
 
@@ -39,6 +41,16 @@ pub fn invert_affine_transform(m: &[f32; 6]) -> [f32; 6] {
     let new_f = -(new_d * c + new_e * f);
 
     [new_a, new_b, new_c, new_d, new_e, new_f]
+}
+
+/// Errors if `m` cannot be inverted.
+fn check_invertible(m: &[f32; 6]) -> Result<(), ImageError> {
+    let det = m[0] * m[4] - m[1] * m[3];
+    let finite = invert_affine_transform(m).iter().all(|v| v.is_finite());
+    if det == 0.0 || !det.is_finite() || !finite {
+        return Err(ImageError::CannotComputeDeterminant);
+    }
+    Ok(())
 }
 
 /// Returns a 2x3 rotation matrix for a 2D rotation around a center point.
@@ -131,6 +143,7 @@ pub fn warp_affine<const C: usize>(
     interpolation: InterpolationMode,
 ) -> Result<(), ImageError> {
     validate_interpolation(interpolation)?;
+    check_invertible(m)?;
 
     // Device pairs route to the CUDA kernels (bit-identical output — the
     // byte-exact contract asserted in `cuda::warp_affine`). Mixed pairs are a
@@ -420,6 +433,7 @@ pub fn warp_affine_u8<const C: usize>(
     m: &[f32; 6],
     interpolation: InterpolationMode,
 ) -> Result<(), ImageError> {
+    check_invertible(m)?;
     match interpolation {
         InterpolationMode::Bilinear => warp_affine_u8_bilinear(src, dst, m),
         InterpolationMode::Nearest => warp_affine_u8_nearest(src, dst, m),
@@ -558,6 +572,59 @@ fn warp_affine_u8_nearest<const C: usize>(
 mod tests {
 
     use kornia_image::{Image, ImageError, ImageSize};
+
+    #[test]
+    fn warp_affine_nan_singular_and_downscale() -> Result<(), ImageError> {
+        use crate::interpolation::InterpolationMode::Nearest;
+        let size = ImageSize {
+            width: 4,
+            height: 2,
+        };
+        let src = Image::<f32, 1>::from_size_val(size, 1.0)?;
+        let mut dst = Image::<f32, 1>::from_size_val(size, -1.0)?;
+        let src8 = Image::<u8, 1>::from_size_val(size, 1)?;
+        let mut dst8 = Image::<u8, 1>::from_size_val(size, 9)?;
+
+        for m in [[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [f32::NAN; 6]] {
+            let a = super::warp_affine(&src, &mut dst, &m, Nearest);
+            let b = super::warp_affine_u8(&src8, &mut dst8, &m, Nearest);
+            assert!(matches!(a, Err(ImageError::CannotComputeDeterminant)));
+            assert!(matches!(b, Err(ImageError::CannotComputeDeterminant)));
+        }
+        assert!(dst.as_slice().iter().all(|&v| v == -1.0));
+        assert!(dst8.as_slice().iter().all(|&v| v == 9));
+
+        // a strong downscale is small but valid
+        let m = [0.001, 0.0, 0.0, 0.0, 0.001, 0.0];
+        super::warp_affine(&src, &mut dst, &m, Nearest)?;
+        super::warp_affine_u8(&src8, &mut dst8, &m, Nearest)?;
+        Ok(())
+    }
+
+    #[test]
+    fn warp_affine_rejects_singular_matrix() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 4,
+            height: 2,
+        };
+        let src = Image::<f32, 1>::new(size, (1..=8).map(|v| v as f32).collect())?;
+        let mut dst = Image::<f32, 1>::from_size_val(size, -1.0)?;
+
+        let m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]; // determinant is 0
+        let result = super::warp_affine(
+            &src,
+            &mut dst,
+            &m,
+            crate::interpolation::InterpolationMode::Nearest,
+        );
+
+        assert!(matches!(result, Err(ImageError::CannotComputeDeterminant)));
+        assert!(
+            dst.as_slice().iter().all(|&v| v == -1.0),
+            "dst was modified"
+        );
+        Ok(())
+    }
 
     /// A destination pixel whose source coordinate lands *exactly* on the top or
     /// left edge (`sx == 0.0` / `sy == 0.0`) is inside the image and must be

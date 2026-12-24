@@ -47,7 +47,7 @@ pub(crate) fn invert_homography(m: &[f32; 9]) -> Option<[f32; 9]> {
     } else {
         det
     };
-    if det_norm.abs() < 1e-10 {
+    if !det_norm.is_finite() || det_norm.abs() < 1e-10 {
         return None;
     }
     let adj = adjugate3x3(m);
@@ -473,6 +473,13 @@ mod tests {
             }
         }
         c
+    }
+
+    #[test]
+    fn invert_homography_nan_and_downscale() {
+        assert!(super::invert_homography(&[f32::NAN; 9]).is_none());
+        let h = [0.001, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 1.0];
+        assert!(super::invert_homography(&h).is_some());
     }
 
     #[test]

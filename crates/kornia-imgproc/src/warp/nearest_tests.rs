@@ -246,7 +246,7 @@ fn warp_u8_rejects_unsupported_interpolation() -> Result<(), ImageError> {
 }
 
 /// Non-finite or huge matrix coefficients neither panic nor read out of
-/// bounds: every output byte is a source value or 0. A homography that cannot
+/// bounds: every output byte is a source value or 0. A matrix that cannot
 /// be inverted is reported as an error instead.
 #[test]
 fn warp_u8_nearest_non_finite_matrices() -> Result<(), ImageError> {
@@ -266,8 +266,11 @@ fn warp_u8_nearest_non_finite_matrices() -> Result<(), ImageError> {
             let mut m = affine;
             m[i] = v;
             let mut dst = Image::<u8, 3>::from_size_val(sz(7, 6), 9)?;
-            warp_affine_u8(&src, &mut dst, &m, InterpolationMode::Nearest)?;
-            assert!(only_source_values(&dst, &src), "affine {m:?}");
+            match warp_affine_u8(&src, &mut dst, &m, InterpolationMode::Nearest) {
+                Ok(()) => assert!(only_source_values(&dst, &src), "affine {m:?}"),
+                Err(ImageError::CannotComputeDeterminant) => {}
+                Err(e) => return Err(e),
+            }
         }
         for i in 0..9 {
             let mut m = homography;

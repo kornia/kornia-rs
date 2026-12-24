@@ -157,3 +157,11 @@ def test_warp_u8_nearest_matches_reference(kind):
     mask = (interior | outside) & ~ties
     assert mask.mean() > 0.8
     np.testing.assert_array_equal(out[mask], ref[mask])
+
+
+def test_warp_affine_singular_matrix_raises():
+    import pytest
+
+    img = np.zeros((8, 10, 3), dtype=np.uint8)
+    with pytest.raises(Exception, match="determinant"):
+        K.imgproc.warp_affine(img, [1, 0, 0, 1, 0, 0], (8, 10), "bilinear")

@@ -1,0 +1,1 @@
+`warp_affine` and `warp_affine_u8` now return `CannotComputeDeterminant` (an exception in Python) for a singular or non-finite matrix, instead of filling the output from the source pixel at (0, 0). `warp_perspective` now also rejects NaN matrices.
