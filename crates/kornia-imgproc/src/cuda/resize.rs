@@ -83,7 +83,7 @@ use std::sync::{Arc, OnceLock};
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use kornia_tensor::CudaKernel;
 
-use super::{make_config, try_compile_with_l1};
+use super::{check_geometry, make_config, try_compile_with_l1};
 
 // ── CUDA C source: bilinear, 32×8 block, __ldg reads ─────────────────────────
 //
@@ -116,8 +116,13 @@ extern "C" __global__ void resize_bilinear_downscale_3c(
     float sx = fmaxf(fminf(ax * (float)dst_x + bx, (float)(src_w - 1u)), 0.0f);
     float sy = fmaxf(fminf(ay * (float)dst_y + by, (float)(src_h - 1u)), 0.0f);
 
-    unsigned int x0 = (unsigned int)sx;
-    unsigned int y0 = (unsigned int)sy;
+    // Clamp again after the cast, mirroring the CPU sampler's
+    // `(u.trunc() as usize).min(cols - 1)`. From src_w >= 2^24 the float
+    // bound (float)(src_w - 1u) can round up to src_w, so the float clamp
+    // alone lets x0 reach src_w, one past the last column. When this clamp
+    // bites, (float)x0 == sx, so fx stays 0 like the CPU's `u.fract()`.
+    unsigned int x0 = min((unsigned int)sx, src_w - 1u);
+    unsigned int y0 = min((unsigned int)sy, src_h - 1u);
     unsigned int x1 = min(x0 + 1u, src_w - 1u);
     unsigned int y1 = min(y0 + 1u, src_h - 1u);
 
@@ -157,14 +162,19 @@ extern "C" __global__ void resize_nearest_downscale_3c(
     unsigned int dst_y = blockIdx.y * blockDim.y + threadIdx.y;
     if (dst_x >= dst_w || dst_y >= dst_h) return;
 
-    // Half-pixel center alignment.
-    // Plain multiply-add (not fmaf) so the coordinate is bit-identical to the
-    // CPU LUT under --fmad=false. +0.5-then-truncate is round-half-up, which
-    // equals the CPU's half-away-from-zero `round()` for the non-negative
-    // coordinates produced here — including exact .5 ties, since both sides
-    // compute the identical f32 coordinate.
-    unsigned int src_xi = min((unsigned int)((ax * (float)dst_x + bx) + 0.5f), src_w - 1u);
-    unsigned int src_yi = min((unsigned int)((ay * (float)dst_y + by) + 0.5f), src_h - 1u);
+    // Mirrors the CPU nearest path operation for operation: the axis LUT's
+    // `(a * x + b).clamp(0.0, max)` (plain multiply-add, not fmaf, so the
+    // coordinate is bit-identical under --fmad=false), then
+    // `(v.round() as usize).min(len - 1)`.
+    // roundf is half-away-from-zero like Rust's f32::round and exact at any
+    // magnitude. `+ 0.5f` then truncate is not: from 2^23 the sum itself
+    // rounds, so an integral coordinate n can become n + 1 (ties to even).
+    // The float clamp keeps roundf's input non-negative, so it never
+    // produces -1.0 for a cast to unsigned.
+    float sx = fmaxf(fminf(ax * (float)dst_x + bx, (float)(src_w - 1u)), 0.0f);
+    float sy = fmaxf(fminf(ay * (float)dst_y + by, (float)(src_h - 1u)), 0.0f);
+    unsigned int src_xi = min((unsigned int)roundf(sx), src_w - 1u);
+    unsigned int src_yi = min((unsigned int)roundf(sy), src_h - 1u);
 
     unsigned int src_base = (src_yi * src_w + src_xi) * 3u;
     unsigned int out = (dst_y * dst_w + dst_x) * 3u;
@@ -204,8 +214,9 @@ extern "C" __global__ void resize_bilinear_normalize_3c(
     float sx = fmaxf(fminf(ax * (float)dst_x + bx, (float)(src_w - 1u)), 0.0f);
     float sy = fmaxf(fminf(ay * (float)dst_y + by, (float)(src_h - 1u)), 0.0f);
 
-    unsigned int x0 = (unsigned int)sx;
-    unsigned int y0 = (unsigned int)sy;
+    // Post-cast clamp: same fix as resize_bilinear_downscale_3c.
+    unsigned int x0 = min((unsigned int)sx, src_w - 1u);
+    unsigned int y0 = min((unsigned int)sy, src_h - 1u);
     unsigned int x1 = min(x0 + 1u, src_w - 1u);
     unsigned int y1 = min(y0 + 1u, src_h - 1u);
 
@@ -418,14 +429,100 @@ pub enum CudaResizeError {
     /// CUDA kernel compilation or launch failure.
     #[error("CUDA kernel compile/launch error: {0}")]
     Cuda(String),
-    /// Output device slice is smaller than the required pixel count.
-    #[error("output slice length {got} < required {need}")]
+    /// A source or output device slice is smaller than its image needs.
+    #[error("device slice length {got} < required {need}")]
     SliceTooSmall {
         /// Actual slice length (in elements).
         got: usize,
-        /// Minimum required length (dst_w × dst_h × 3).
+        /// Minimum required length (width × height × 3).
         need: usize,
     },
+}
+
+// ── Internal helpers ──────────────────────────────────────────────────────────
+
+/// Channels per pixel for every kernel in this module.
+const CHANNELS: usize = 3;
+
+/// Element count of a `width × height` 3-channel image.
+///
+/// The count is computed without overflow and must fit in `u32`, because the
+/// kernels index with `u32` arithmetic; a larger image is a
+/// [`CudaResizeError::Cuda`] error rather than a wrapped index.
+fn checked_resize_len(width: u32, height: u32) -> Result<usize, CudaResizeError> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(CHANNELS))
+        .filter(|&n| n <= u32::MAX as usize)
+        .ok_or_else(|| {
+            CudaResizeError::Cuda(format!(
+                "{width}x{height}x{CHANNELS} elements exceed the kernels' u32 indexing"
+            ))
+        })
+}
+
+/// Check that a device slice of `len` elements holds a `width × height`
+/// 3-channel image.
+fn check_slice(len: usize, width: u32, height: u32) -> Result<(), CudaResizeError> {
+    let need = checked_resize_len(width, height)?;
+    if len < need {
+        return Err(CudaResizeError::SliceTooSmall { got: len, need });
+    }
+    Ok(())
+}
+
+/// Shared pre-launch validation for all five launchers: non-zero dims and
+/// block components (a zero would underflow the kernels' `-1u` clamps or
+/// divide-by-zero in `make_config`, and a zero element count would accept any
+/// slice), then both slice lengths — every kernel here indexes `src` directly
+/// via `__ldg`, so a short source slice is an out-of-bounds device read
+/// rather than a recoverable error.
+#[allow(clippy::too_many_arguments)]
+fn validate(
+    src_len: usize,
+    dst_len: usize,
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    block_dim: Option<(u32, u32)>,
+) -> Result<(), CudaResizeError> {
+    check_geometry(src_width, src_height, dst_width, dst_height, block_dim)
+        .map_err(CudaResizeError::Cuda)?;
+    check_slice(src_len, src_width, src_height)?;
+    check_slice(dst_len, dst_width, dst_height)
+}
+
+/// Copy `src` into `dst` when the resize is the identity, mirroring the
+/// same-size short-circuit of the CPU [`resize`](crate::resize::resize).
+///
+/// Returns `None` when the sizes differ, so the caller launches its kernel.
+/// The kernels are not an exact identity: from a coordinate of 2^24,
+/// `(float)dst_x` rounds to an even neighbour and reads the wrong pixel, and
+/// the bilinear sum turns `-0.0` into `+0.0`.
+///
+/// Both slices must already have passed [`validate`] for their sizes.
+fn identity_copy(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<f32>,
+    dst: &mut CudaSlice<f32>,
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+) -> Option<Result<(), CudaResizeError>> {
+    if src_width != dst_width || src_height != dst_height {
+        return None;
+    }
+    let need = src_width as usize * src_height as usize * CHANNELS;
+    // Slice both sides: each slice is only required to be *at least* `need`
+    // long, and `memcpy_dtod` asserts `dst.len() >= src.len()`, so an
+    // over-long `src` would panic instead of copying.
+    Some(
+        stream
+            .memcpy_dtod(&src.slice(0..need), &mut dst.slice_mut(0..need))
+            .map_err(|e| CudaResizeError::Cuda(e.to_string())),
+    )
 }
 
 // ── Pixel mapping ─────────────────────────────────────────────────────────────
@@ -496,9 +593,15 @@ impl PixelMapping {
 /// * `block_dim` – Optional thread-block override `(width, height)`.
 ///   `None` uses 32×8 (optimal for large images).
 ///
+/// A same-size resize copies `src` into `dst` without launching the kernel,
+/// like the CPU [`resize`](crate::resize::resize).
+///
 /// # Errors
 ///
-/// Returns [`CudaResizeError`] on compile failure, launch error, or size mismatch.
+/// Returns [`CudaResizeError::SliceTooSmall`] if `src` or `dst` is shorter
+/// than its `width × height × 3` elements, and [`CudaResizeError::Cuda`] on a
+/// zero dimension or `block_dim` component, an image too large for `u32`
+/// indexing, a compile failure, or a launch error.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_resize_bilinear_downscale_cuda(
     ctx: &Arc<CudaContext>,
@@ -512,17 +615,19 @@ pub fn launch_resize_bilinear_downscale_cuda(
     mapping: PixelMapping,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaResizeError> {
-    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
-        return Err(CudaResizeError::Cuda(
-            "image dimensions must be non-zero".into(),
-        ));
-    }
-    let need = (dst_width as usize) * (dst_height as usize) * 3;
-    if dst.len() < need {
-        return Err(CudaResizeError::SliceTooSmall {
-            got: dst.len(),
-            need,
-        });
+    validate(
+        src.len(),
+        dst.len(),
+        src_width,
+        src_height,
+        dst_width,
+        dst_height,
+        block_dim,
+    )?;
+    if let Some(copied) = identity_copy(
+        stream, src, dst, src_width, src_height, dst_width, dst_height,
+    ) {
+        return copied;
     }
 
     let kernel = BILINEAR_KERNEL
@@ -574,8 +679,10 @@ pub fn launch_resize_bilinear_downscale_cuda(
 ///
 /// # Errors
 ///
-/// Returns [`CudaResizeError`] on compile failure, launch error, size mismatch,
-/// or if any element of `std` is zero.
+/// Returns [`CudaResizeError::SliceTooSmall`] if `src` or `dst` is shorter
+/// than its `width × height × 3` elements, and [`CudaResizeError::Cuda`] on a
+/// zero dimension or `block_dim` component, an image too large for `u32`
+/// indexing, a zero element of `std`, a compile failure, or a launch error.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_resize_bilinear_normalize_cuda(
     ctx: &Arc<CudaContext>,
@@ -591,18 +698,15 @@ pub fn launch_resize_bilinear_normalize_cuda(
     mapping: PixelMapping,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaResizeError> {
-    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
-        return Err(CudaResizeError::Cuda(
-            "image dimensions must be non-zero".into(),
-        ));
-    }
-    let need = (dst_width as usize) * (dst_height as usize) * 3;
-    if dst.len() < need {
-        return Err(CudaResizeError::SliceTooSmall {
-            got: dst.len(),
-            need,
-        });
-    }
+    validate(
+        src.len(),
+        dst.len(),
+        src_width,
+        src_height,
+        dst_width,
+        dst_height,
+        block_dim,
+    )?;
     if std[0] == 0.0 || std[1] == 0.0 || std[2] == 0.0 {
         return Err(CudaResizeError::Cuda(
             "std must be non-zero for all channels".into(),
@@ -658,9 +762,15 @@ pub fn launch_resize_bilinear_normalize_cuda(
 ///
 /// See [`launch_resize_bilinear_downscale_cuda`] — arguments are identical.
 ///
+/// A same-size resize copies `src` into `dst` without launching the kernel,
+/// like the CPU [`resize`](crate::resize::resize).
+///
 /// # Errors
 ///
-/// Returns [`CudaResizeError`] on compile failure, launch error, or size mismatch.
+/// Returns [`CudaResizeError::SliceTooSmall`] if `src` or `dst` is shorter
+/// than its `width × height × 3` elements, and [`CudaResizeError::Cuda`] on a
+/// zero dimension or `block_dim` component, an image too large for `u32`
+/// indexing, a compile failure, or a launch error.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_resize_nearest_downscale_cuda(
     ctx: &Arc<CudaContext>,
@@ -674,17 +784,19 @@ pub fn launch_resize_nearest_downscale_cuda(
     mapping: PixelMapping,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaResizeError> {
-    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
-        return Err(CudaResizeError::Cuda(
-            "image dimensions must be non-zero".into(),
-        ));
-    }
-    let need = (dst_width as usize) * (dst_height as usize) * 3;
-    if dst.len() < need {
-        return Err(CudaResizeError::SliceTooSmall {
-            got: dst.len(),
-            need,
-        });
+    validate(
+        src.len(),
+        dst.len(),
+        src_width,
+        src_height,
+        dst_width,
+        dst_height,
+        block_dim,
+    )?;
+    if let Some(copied) = identity_copy(
+        stream, src, dst, src_width, src_height, dst_width, dst_height,
+    ) {
+        return copied;
     }
 
     let kernel = NEAREST_KERNEL
@@ -738,7 +850,10 @@ pub fn launch_resize_nearest_downscale_cuda(
 ///
 /// # Errors
 ///
-/// Returns [`CudaResizeError`] on compile failure, launch error, or size mismatch.
+/// Returns [`CudaResizeError::SliceTooSmall`] if `src` or `dst` is shorter
+/// than its `width × height × 3` elements, and [`CudaResizeError::Cuda`] on a
+/// zero dimension or `block_dim` component, an image too large for `u32`
+/// indexing, a compile failure, or a launch error.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_resize_bicubic_cuda(
     ctx: &Arc<CudaContext>,
@@ -752,19 +867,15 @@ pub fn launch_resize_bicubic_cuda(
     mapping: PixelMapping,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaResizeError> {
-    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
-        return Err(CudaResizeError::Cuda(
-            "src and dst dimensions must be non-zero".into(),
-        ));
-    }
-
-    let need = (dst_width as usize) * (dst_height as usize) * 3;
-    if dst.len() < need {
-        return Err(CudaResizeError::SliceTooSmall {
-            got: dst.len(),
-            need,
-        });
-    }
+    validate(
+        src.len(),
+        dst.len(),
+        src_width,
+        src_height,
+        dst_width,
+        dst_height,
+        block_dim,
+    )?;
 
     let kernel = BICUBIC_KERNEL
         .get_or_init(|| try_compile_with_l1(ctx, BICUBIC_SRC, "resize_bicubic_3c"))
@@ -817,8 +928,11 @@ pub fn launch_resize_bicubic_cuda(
 ///
 /// # Errors
 ///
-/// Returns [`CudaResizeError`] on compile failure, allocation failure, launch
-/// error, or size mismatch.
+/// Returns [`CudaResizeError::SliceTooSmall`] if `src` or `dst` is shorter
+/// than its `width × height × 3` elements, and [`CudaResizeError::Cuda`] on a
+/// zero dimension or `block_dim` component, an image too large for `u32`
+/// indexing, a mapping other than [`PixelMapping::HalfPixel`], a compile
+/// failure, an allocation failure, or a launch error.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_resize_lanczos_cuda(
     ctx: &Arc<CudaContext>,
@@ -832,19 +946,15 @@ pub fn launch_resize_lanczos_cuda(
     mapping: PixelMapping,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaResizeError> {
-    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
-        return Err(CudaResizeError::Cuda(
-            "src and dst dimensions must be non-zero".into(),
-        ));
-    }
-
-    let need = (dst_width as usize) * (dst_height as usize) * 3;
-    if dst.len() < need {
-        return Err(CudaResizeError::SliceTooSmall {
-            got: dst.len(),
-            need,
-        });
-    }
+    validate(
+        src.len(),
+        dst.len(),
+        src_width,
+        src_height,
+        dst_width,
+        dst_height,
+        block_dim,
+    )?;
 
     let kernel_h = LANCZOS_H_KERNEL
         .get_or_init(|| try_compile_with_l1(ctx, LANCZOS_H_SRC, "resize_lanczos_h_3c"))
@@ -878,7 +988,7 @@ pub fn launch_resize_lanczos_cuda(
 
     // Intermediate: dst_w columns, src_h rows — horizontal pass output.
     // Pass 1 writes every element before pass 2 reads; no zero-fill needed.
-    let inter_len = (dst_width as usize) * (src_height as usize) * 3;
+    let inter_len = checked_resize_len(dst_width, src_height)?;
     let mut intermediate = unsafe { stream.alloc::<f32>(inter_len) }
         .map_err(|e| CudaResizeError::Cuda(e.to_string()))?;
 
@@ -1115,6 +1225,278 @@ mod tests {
                 d.to_bits(),
                 u.to_bits()
             );
+        }
+        Ok(())
+    }
+
+    /// One signature over the five public launchers, for the tests that run
+    /// several of them. `bilinear_normalize` uses mean 0 and std 1, which
+    /// makes its normalise step the identity.
+    type Launcher = fn(
+        &Arc<CudaContext>,
+        &Arc<CudaStream>,
+        &CudaSlice<f32>,
+        &mut CudaSlice<f32>,
+        (u32, u32),
+        (u32, u32),
+        PixelMapping,
+    ) -> Result<(), CudaResizeError>;
+
+    const HP: PixelMapping = PixelMapping::HalfPixel;
+
+    /// The five launchers, in the order bilinear, nearest, bilinear_normalize,
+    /// bicubic, lanczos.
+    fn all_launchers() -> [(&'static str, Launcher); 5] {
+        [
+            ("bilinear", |c, s, src, dst, (sw, sh), (dw, dh), m| {
+                launch_resize_bilinear_downscale_cuda(c, s, src, dst, sw, sh, dw, dh, m, None)
+            }),
+            ("nearest", |c, s, src, dst, (sw, sh), (dw, dh), m| {
+                launch_resize_nearest_downscale_cuda(c, s, src, dst, sw, sh, dw, dh, m, None)
+            }),
+            (
+                "bilinear_normalize",
+                |c, s, src, dst, (sw, sh), (dw, dh), m| {
+                    launch_resize_bilinear_normalize_cuda(
+                        c, s, src, dst, sw, sh, dw, dh, [0.0; 3], [1.0; 3], m, None,
+                    )
+                },
+            ),
+            ("bicubic", |c, s, src, dst, (sw, sh), (dw, dh), m| {
+                launch_resize_bicubic_cuda(c, s, src, dst, sw, sh, dw, dh, m, None)
+            }),
+            ("lanczos", |c, s, src, dst, (sw, sh), (dw, dh), m| {
+                launch_resize_lanczos_cuda(c, s, src, dst, sw, sh, dw, dh, m, None)
+            }),
+        ]
+    }
+
+    /// A zero dimension must be rejected, not launched: `src_w - 1u` wraps to
+    /// `u32::MAX` in the kernels, and a zero element count accepts any slice.
+    #[test]
+    fn resize_rejects_zero_dimensions() -> Result<(), Box<dyn std::error::Error>> {
+        let stream = default_stream();
+        let ctx = &stream.context();
+        let d_src = stream.alloc_zeros::<f32>(4 * 4 * 3)?;
+        let mut d_dst = stream.alloc_zeros::<f32>(4 * 4 * 3)?;
+        for (sw, sh, dw, dh) in [(0, 4, 4, 4), (4, 0, 4, 4), (4, 4, 0, 4), (4, 4, 4, 0)] {
+            for (name, launch) in all_launchers() {
+                let res = launch(ctx, &stream, &d_src, &mut d_dst, (sw, sh), (dw, dh), HP);
+                assert!(
+                    res.is_err(),
+                    "{name}: {sw}x{sh}->{dw}x{dh} must be rejected"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Every launcher validates `src` as well as `dst`: a short source slice
+    /// would otherwise be an out-of-bounds device read.
+    #[test]
+    fn resize_rejects_short_slices() -> Result<(), Box<dyn std::error::Error>> {
+        let stream = default_stream();
+        let ctx = &stream.context();
+        let (src_size, dst_size) = ((8, 6), (4, 3));
+        let src_need = 8 * 6 * 3;
+        let dst_need = 4 * 3 * 3;
+        let d_src = stream.alloc_zeros::<f32>(src_need)?;
+        let d_src_short = stream.alloc_zeros::<f32>(src_need - 1)?;
+        let mut d_dst = stream.alloc_zeros::<f32>(dst_need)?;
+        let mut d_dst_short = stream.alloc_zeros::<f32>(dst_need - 1)?;
+        for (name, launch) in all_launchers() {
+            let res = launch(
+                ctx,
+                &stream,
+                &d_src_short,
+                &mut d_dst,
+                src_size,
+                dst_size,
+                HP,
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(CudaResizeError::SliceTooSmall { got, need })
+                        if got == src_need - 1 && need == src_need
+                ),
+                "{name}: short src gave {res:?}"
+            );
+            let res = launch(
+                ctx,
+                &stream,
+                &d_src,
+                &mut d_dst_short,
+                src_size,
+                dst_size,
+                HP,
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(CudaResizeError::SliceTooSmall { got, need })
+                        if got == dst_need - 1 && need == dst_need
+                ),
+                "{name}: short dst gave {res:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The element count is computed without overflow and must fit the
+    /// kernels' `u32` indexing.
+    #[test]
+    fn checked_resize_len_rejects_u32_overflow() {
+        // 65536 * 65536 * 3 fits in usize but not in u32.
+        assert!(checked_resize_len(65_536, 65_536).is_err());
+        // u32::MAX^2 fits in u64; the `* 3` overflows it.
+        assert!(checked_resize_len(u32::MAX, u32::MAX).is_err());
+        assert_eq!(checked_resize_len(4, 2).ok(), Some(24));
+        // The overflow is reported even for a slice long enough to pass the
+        // length comparison.
+        assert!(matches!(
+            check_slice(usize::MAX, 65_536, 65_536),
+            Err(CudaResizeError::Cuda(_))
+        ));
+        assert!(check_slice(24, 4, 2).is_ok());
+        assert!(matches!(
+            check_slice(23, 4, 2),
+            Err(CudaResizeError::SliceTooSmall { got: 23, need: 24 })
+        ));
+    }
+
+    /// A same-size resize copies bit for bit, even from an over-long `src`
+    /// into an exact-length `dst` (`memcpy_dtod` asserts
+    /// `dst.len() >= src.len()`, so both sides must be sliced). The `-0.0`
+    /// proves the kernel was skipped: the bilinear sum `1*(-0) + 0*x`
+    /// returns `+0.0`.
+    #[test]
+    fn resize_same_size_copies_exactly() -> Result<(), Box<dyn std::error::Error>> {
+        let stream = default_stream();
+        let ctx = &stream.context();
+        let (w, h) = (5u32, 3u32);
+        let need = (w * h) as usize * 3;
+        let mut host = pattern_f32(need);
+        host[7] = -0.0;
+        // Trailing elements past the image must not be copied.
+        host.extend_from_slice(&[9.0; 3]);
+        let d_src = stream.clone_htod(&host)?;
+        for (name, launch) in all_launchers().into_iter().take(2) {
+            let mut d_dst = stream.alloc_zeros::<f32>(need)?;
+            launch(ctx, &stream, &d_src, &mut d_dst, (w, h), (w, h), HP)?;
+            let gpu: Vec<f32> = stream.clone_dtoh(&d_dst)?;
+            stream.synchronize()?;
+            let bad = host[..need]
+                .iter()
+                .zip(&gpu)
+                .position(|(s, g)| s.to_bits() != g.to_bits());
+            assert_eq!(bad, None, "{name}: same-size resize is not a copy");
+        }
+        Ok(())
+    }
+
+    /// Nearest rounds like the CPU's `round()` above 2^23. HalfPixel
+    /// 16_777_218 -> 2 gives `a = 8_388_609`, `b = 4_194_304`, so the second
+    /// destination pixel maps to exactly 12_582_913.0. `+ 0.5f` would give
+    /// 12_582_913.5, which f32 cannot hold at this magnitude and rounds to
+    /// the even 12_582_914.
+    #[test]
+    #[ignore = "needs ~200 MB of GPU memory; run with `cargo test -- --ignored`"]
+    fn resize_nearest_rounds_like_cpu_above_2_pow_23() -> Result<(), Box<dyn std::error::Error>> {
+        const SRC_W: usize = 16_777_218;
+        const PICK: usize = 12_582_913;
+        let stream = default_stream();
+        let ctx = &stream.context();
+        let mut host = vec![0.0f32; SRC_W * 3];
+        host[PICK * 3] = 1.0;
+        host[(PICK + 1) * 3] = -1.0;
+        let d_src = stream.clone_htod(&host)?;
+        let mut d_dst = stream.alloc_zeros::<f32>(2 * 3)?;
+        launch_resize_nearest_downscale_cuda(
+            ctx,
+            &stream,
+            &d_src,
+            &mut d_dst,
+            SRC_W as u32,
+            1,
+            2,
+            1,
+            PixelMapping::HalfPixel,
+            None,
+        )?;
+        let gpu: Vec<f32> = stream.clone_dtoh(&d_dst)?;
+        stream.synchronize()?;
+        assert_eq!(gpu[3], 1.0, "picked a neighbour of source pixel {PICK}");
+        Ok(())
+    }
+
+    /// From `src_w >= 2^24` the float clamp bound `(float)(src_w - 1u)` can
+    /// round up to `src_w`: AlignCorners `(2^24 + 4) -> 2` maps the last
+    /// destination pixel to `16_777_219` as f32, which is `16_777_220 ==
+    /// src_w`. The index must be clamped again after the cast. The source
+    /// buffer has one extra pixel holding a sentinel that a read one past
+    /// the image would return.
+    #[test]
+    #[ignore = "needs ~200 MB of GPU memory; run with `cargo test -- --ignored`"]
+    fn resize_clamps_index_after_cast_above_2_pow_24() -> Result<(), Box<dyn std::error::Error>> {
+        const SRC_W: usize = (1 << 24) + 4;
+        let stream = default_stream();
+        let ctx = &stream.context();
+        let mut host = vec![0.0f32; (SRC_W + 1) * 3];
+        host[(SRC_W - 1) * 3] = 1.0;
+        host[SRC_W * 3] = -1.0;
+        let d_src = stream.clone_htod(&host)?;
+        // Bilinear, nearest, and the fused bilinear_normalize, which shares
+        // the bilinear coordinate math.
+        for (name, launch) in all_launchers().into_iter().take(3) {
+            let mut d_dst = stream.alloc_zeros::<f32>(2 * 3)?;
+            launch(
+                ctx,
+                &stream,
+                &d_src,
+                &mut d_dst,
+                (SRC_W as u32, 1),
+                (2, 1),
+                PixelMapping::AlignCorners,
+            )?;
+            let gpu: Vec<f32> = stream.clone_dtoh(&d_dst)?;
+            stream.synchronize()?;
+            assert_eq!(gpu[3], 1.0, "{name}: read past the last source column");
+        }
+        Ok(())
+    }
+
+    /// A same-size resize at `2^24 + 4` wide copies exactly. Through the
+    /// kernel, `(float)dst_x` would round odd columns past 2^24 to an even
+    /// neighbour. Adjacent pixels differ by 3 (mod 256) in every channel, so
+    /// any neighbour read shows.
+    #[test]
+    #[ignore = "needs ~400 MB of GPU memory; run with `cargo test -- --ignored`"]
+    fn resize_same_size_copies_exactly_above_2_pow_24() -> Result<(), Box<dyn std::error::Error>> {
+        const W: usize = (1 << 24) + 4;
+        let stream = default_stream();
+        let ctx = &stream.context();
+        let host: Vec<f32> = (0..W * 3).map(|i| (i % 256) as f32).collect();
+        let d_src = stream.clone_htod(&host)?;
+        let mut d_dst = stream.alloc_zeros::<f32>(W * 3)?;
+        for (name, launch) in all_launchers().into_iter().take(2) {
+            stream.memset_zeros(&mut d_dst)?;
+            launch(
+                ctx,
+                &stream,
+                &d_src,
+                &mut d_dst,
+                (W as u32, 1),
+                (W as u32, 1),
+                HP,
+            )?;
+            let gpu: Vec<f32> = stream.clone_dtoh(&d_dst)?;
+            stream.synchronize()?;
+            let bad = host
+                .iter()
+                .zip(&gpu)
+                .position(|(s, g)| s.to_bits() != g.to_bits());
+            assert_eq!(bad, None, "{name}: same-size resize is not a copy");
         }
         Ok(())
     }
