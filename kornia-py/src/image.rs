@@ -3218,14 +3218,17 @@ impl PyImageApi {
     ///         more than 4 channels, or not RGB and one pixel wide or high)
     ///         default to nearest. For label masks, pass "nearest": the other
     ///         modes mix label values.
-    ///     antialias: Widen the bicubic and lanczos kernels when downscaling,
-    ///         like PIL and torchvision. No effect on nearest and bilinear.
+    ///     antialias: Widen the bicubic and lanczos kernels when downscaling.
+    ///         No effect on nearest and bilinear.
     ///
     /// Returns:
     ///     A new image with the same channels and color space.
     ///
     /// Raises:
     ///     ValueError: if the mode is unknown or does not support the image.
+    ///     NotImplementedError: if the image is not uint8.
+    ///     OverflowError: if the output size overflows.
+    ///     MemoryError: if the output cannot be allocated.
     #[pyo3(signature = (width, height, interpolation=None, antialias=true))]
     fn resize(
         &self,

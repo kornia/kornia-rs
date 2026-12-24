@@ -174,10 +174,11 @@ def test_frombytes_overflowing_dims():
         Image.frombytes(b"", 1 << 62, 4, channels=1)
 
 
-def test_resize_nearest_overflowing_dims():
+@pytest.mark.parametrize("mode", ["nearest", "bilinear"])
+def test_resize_overflowing_dims(mode):
     img = Image(np.zeros((4, 4, 1), np.uint8))
     with pytest.raises(OverflowError):
-        img.resize(1 << 62, 1 << 62)
+        img.resize(1 << 62, 1 << 62, mode)
 
 
 def test_pipeline_overflowing_dims():
