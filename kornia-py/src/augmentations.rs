@@ -432,8 +432,9 @@ fn flush_linear(src: &[u8], dst: &mut [u8], b: f32, c: f32, m: f32) {
 
 /// Randomly change brightness, contrast, saturation, and hue.
 ///
-/// All four operations are fused into a single pass over the pixel data,
-/// avoiding intermediate allocations.
+/// Saturation and hue require a uint8 RGB or RGBA image and raise
+/// ValueError for other channel counts. Brightness and contrast also
+/// support grayscale. Alpha is preserved and excluded from the contrast mean.
 ///
 /// Use ``sample()`` to pre-generate parameters (e.g. to apply the same
 /// jitter to an image and its mask), and ``last_params`` to inspect
@@ -492,27 +493,28 @@ impl PyColorJitter {
 
         img.backing.ensure_host()?;
         img.require_u8("ColorJitter")?;
-        let (height, width, channels) = img.shape_hwc();
-        let src = img.u8_elems()?;
+        let (height, width, _) = img.shape_hwc();
         let npixels = height * width;
         let order_f32: Vec<(u8, f32)> = order.iter().map(|&(op, v)| (op, v as f32)).collect();
 
-        // Allocate the output PyArray; write into it directly to avoid a copy.
-        // SAFETY: every path of `fused_color_jitter` writes all of `dst` before
-        // any read of it (full-slice copy / LUT / brightness, or the 3-channel
-        // saturation/hue kernels over all `npixels`).
-        let out_arr = unsafe { PyArray::<u8, _>::new(py, [height, width, channels], false) };
-        // SAFETY: fresh C-contiguous (height, width, channels) array, i.e.
-        // exactly `src.len()` bytes, not yet shared with Python.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out_arr.data(), src.len()) };
+        img.adjust_color(py, "ColorJitter", s != 1.0 || h != 0.0, |src, channels| {
+            // Allocate the output PyArray; write into it directly to avoid a copy.
+            // SAFETY: every path of `fused_color_jitter` writes all of `dst` before
+            // any read of it (full-slice copy / LUT / brightness, or the 3-channel
+            // saturation/hue kernels over all `npixels`).
+            let out_arr = unsafe { PyArray::<u8, _>::new(py, [height, width, channels], false) };
+            // SAFETY: fresh C-contiguous (height, width, channels) array, i.e.
+            // exactly `src.len()` bytes, not yet shared with Python.
+            let dst = unsafe { std::slice::from_raw_parts_mut(out_arr.data(), src.len()) };
 
-        py.detach(|| {
-            fused_color_jitter(
-                src, dst, npixels, channels, b as f32, c as f32, s as f32, h as f32, &order_f32,
-            );
-        });
+            py.detach(|| {
+                fused_color_jitter(
+                    src, dst, npixels, channels, b as f32, c as f32, s as f32, h as f32, &order_f32,
+                );
+            });
 
-        img.wrap_u8_result_pub(py, out_arr.unbind())
+            out_arr.unbind()
+        })
     }
 
     fn __repr__(&self) -> String {

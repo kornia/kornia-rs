@@ -22,6 +22,7 @@ import kornia_rs
 import numpy as np
 import pytest
 
+from kornia_rs.augmentations import ColorJitter
 from kornia_rs.image import Image
 
 # Shared best-of-N bench helper. ``benchmarks/`` is on the pythonpath
@@ -222,6 +223,25 @@ def test_perf_adjust_saturation(img_u8_1080p):
 def test_perf_adjust_hue(img_u8_1080p):
     _bench("adjust_hue 1080p u8",
            lambda: img_u8_1080p.adjust_hue(0.1), ceiling_ms=200.0)
+
+
+@pytest.mark.parametrize("method, factor", [("adjust_saturation", 1.2), ("adjust_hue", 0.1)])
+def test_perf_adjust_rgba(method, factor):
+    adjust = getattr(Image(_u8(1080, 1920, 4)), method)
+    _bench(f"{method} 1080p RGBA u8", lambda: adjust(factor), ceiling_ms=200.0)
+
+
+@pytest.mark.parametrize("channels, mode", [(3, "RGB"), (4, "RGBA")])
+@pytest.mark.parametrize("label, saturation, hue, order", [
+    ("linear", 1.0, 0.0, [0, 1]),
+    ("mixed", 1.2, 0.1, [0, 2, 1, 3]),
+])
+def test_perf_color_jitter(channels, mode, label, saturation, hue, order):
+    img = Image(_u8(1080, 1920, channels))
+    jitter = ColorJitter()
+    params = dict(brightness=0.1, contrast=0.8, saturation=saturation, hue=hue, order=order)
+    _bench(f"ColorJitter {label} 1080p {mode} u8",
+           lambda: jitter(img, params=params), ceiling_ms=300.0)
 
 
 # ------------------------------------------------------- convert

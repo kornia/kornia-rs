@@ -917,14 +917,48 @@ impl PyImageApi {
     pub(crate) fn shape_hwc(&self) -> (usize, usize, usize) {
         (self.shape[0], self.shape[1], self.shape[2])
     }
-    /// Public wrapper so augmentations can build owned results.
-    pub(crate) fn wrap_u8_result_pub(
+    /// Apply a host uint8 adjustment, keeping alpha out of every operation,
+    /// including the contrast mean. Packed RGB also preserves the exact split
+    /// between vectorized pixels and the scalar tail for saturation.
+    pub(crate) fn adjust_color(
         &self,
         py: Python<'_>,
-        arr: Py<PyArray3<u8>>,
+        method: &str,
+        requires_rgb: bool,
+        adjust: impl FnOnce(&[u8], usize) -> PyImage,
     ) -> PyResult<Self> {
-        self.wrap_u8_result(py, arr)
+        let channels = self.nchannels();
+        if requires_rgb && !matches!(channels, 3 | 4) {
+            return Err(value_err(format!(
+                "{method}: saturation and hue require 3 or 4 channels (RGB or RGBA), got {channels}"
+            )));
+        }
+        if channels != 4 {
+            return self.wrap_u8_result(py, adjust(self.u8_elems()?, channels));
+        }
+
+        let adjusted = {
+            let rgba = self.as_numpy_u8(py)?;
+            let rgb = crate::color::rgb_from_rgba(py, rgba.bind(py).as_any(), None)?;
+            let rgb = rgb.bind(py).cast::<PyArray3<u8>>()?;
+            adjust(crate::pyutils::c_slice(rgb, method)?, 3)
+        };
+        let rgb = crate::pyutils::c_slice(adjusted.bind(py), method)?;
+        self.filter_into_owned_u8::<4, _>(py, |src, dst| {
+            for ((out, color), original) in dst
+                .as_slice_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rgb.as_chunks::<3>().0)
+                .zip(src.as_slice().as_chunks::<4>().0)
+            {
+                *out = [color[0], color[1], color[2], original[3]];
+            }
+            Ok(())
+        })
     }
+
     #[inline]
     fn nbytes_total(&self) -> usize {
         self.shape[0] * self.shape[1] * self.shape[2] * self.dtype.itemsize()
@@ -3436,32 +3470,47 @@ impl PyImageApi {
         )
     }
 
-    /// Adjust saturation. factor=1.0 is identity, 0.0 is grayscale. 8-bit only.
+    /// Adjust the saturation of a uint8 RGB or RGBA image.
+    ///
+    /// Args:
+    ///     factor: 1.0 keeps the original colors, 0.0 produces grayscale.
+    ///
+    /// Returns:
+    ///     A new image with unchanged alpha, if present.
+    ///
+    /// Raises:
+    ///     ValueError: if the image is on CUDA or does not have 3 or 4 channels.
+    ///     NotImplementedError: if the image is not uint8.
     pub fn adjust_saturation(&self, py: Python<'_>, factor: f64) -> PyResult<Self> {
         self.backing.ensure_host()?;
         self.require_u8("adjust_saturation")?;
-        let [h, w, c] = self.shape;
-        if c != 3 {
-            return self.copy(py);
-        }
-        self.wrap_u8_result(
-            py,
-            adjust_saturation_into_pyarray(py, self.u8_elems()?, h * w, factor as f32, h, w),
-        )
+        let [h, w, _] = self.shape;
+        self.adjust_color(py, "adjust_saturation", true, |src, _| {
+            adjust_saturation_into_pyarray(py, src, h * w, factor as f32, h, w)
+        })
     }
 
-    /// Adjust hue. factor is in [-0.5, 0.5], fraction of hue wheel. 8-bit only.
+    /// Rotate the hue of a uint8 RGB or RGBA image.
+    ///
+    /// Args:
+    ///     factor: Fraction of a full turn in [-0.5, 0.5].
+    ///
+    /// Returns:
+    ///     A new image with unchanged alpha, if present.
+    ///
+    /// Raises:
+    ///     ValueError: if the image is on CUDA or does not have 3 or 4 channels.
+    ///     NotImplementedError: if the image is not uint8.
     pub fn adjust_hue(&self, py: Python<'_>, factor: f64) -> PyResult<Self> {
         self.backing.ensure_host()?;
         self.require_u8("adjust_hue")?;
         let [h, w, c] = self.shape;
-        if c != 3 || factor == 0.0 {
+        if factor == 0.0 && matches!(c, 3 | 4) {
             return self.copy(py);
         }
-        self.wrap_u8_result(
-            py,
-            adjust_hue_into_pyarray(py, self.u8_elems()?, h * w, factor as f32, h, w),
-        )
+        self.adjust_color(py, "adjust_hue", true, |src, _| {
+            adjust_hue_into_pyarray(py, src, h * w, factor as f32, h, w)
+        })
     }
 
     /// Normalize image to float32 using mean and std per channel. 8-bit only.

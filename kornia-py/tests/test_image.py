@@ -541,7 +541,48 @@ class TestTransforms:
 
 # --- Color tests ---
 
+def _assert_rgba_adjustment(adjust):
+    # 21 pixels exercise both a 16-pixel block and its scalar tail. Low
+    # alpha values shift the contrast mean noticeably if included by mistake.
+    data = np.random.default_rng(42).integers(0, 256, (3, 7, 4), dtype=np.uint8)
+    data[..., 3] = np.arange(21, dtype=np.uint8).reshape(3, 7)
+    data[-1, -1, 3] = 255
+    original = data.copy()
+    rgb = Image.frombuffer(data[..., :3].copy())
+    expected = adjust(rgb)
+    result = adjust(Image.frombuffer(data))
+
+    assert result.mode == "RGBA"
+    assert result.color_space == ColorSpace.Rgba
+    assert result.dtype == np.uint8
+    assert result.shape == data.shape
+    assert not np.shares_memory(result.data, data)
+    np.testing.assert_array_equal(result.data[..., :3], expected.data)
+    np.testing.assert_array_equal(result.data[..., 3], original[..., 3])
+    np.testing.assert_array_equal(data, original)
+
+
 class TestColor:
+    @pytest.mark.parametrize("method, factor", [
+        ("adjust_saturation", 0.0),
+        ("adjust_saturation", 1.4),
+        ("adjust_hue", -0.2),
+        ("adjust_hue", 0.0),
+    ])
+    def test_rgba_matches_rgb_and_preserves_alpha(self, method, factor):
+        _assert_rgba_adjustment(lambda img: getattr(img, method)(factor))
+
+    @pytest.mark.parametrize("channels", [1, 2, 5])
+    @pytest.mark.parametrize("method, factor", [
+        ("adjust_saturation", 0.5),
+        ("adjust_hue", 0.1),
+        ("adjust_hue", 0.0),
+    ])
+    def test_unsupported_color_channels(self, channels, method, factor):
+        img = _make_test_image(channels=channels)
+        with pytest.raises(ValueError, match=rf"{method}.*3 or 4 channels.*{channels}"):
+            getattr(img, method)(factor)
+
     def test_to_grayscale(self):
         img = _make_test_image(width=10, height=10, channels=3, fill=128)
         gray = img.to_grayscale()
@@ -567,6 +608,32 @@ class TestColor:
 # --- Augmentation tests ---
 
 class TestColorJitter:
+    @pytest.mark.parametrize("order", [
+        [0], [1], [2], [3], [0, 1], [0, 2, 1, 3], [3, 2, 1, 0],
+    ])
+    def test_rgba_matches_rgb_and_preserves_alpha(self, order):
+        params = dict(brightness=0.1 if 0 in order else 0.0,
+                      contrast=0.8 if 1 in order else 1.0,
+                      saturation=1.4 if 2 in order else 1.0,
+                      hue=-0.2 if 3 in order else 0.0, order=order)
+        jitter = ColorJitter()
+        _assert_rgba_adjustment(lambda img: jitter(img, params=params))
+
+    @pytest.mark.parametrize("channels", [1, 2, 5])
+    @pytest.mark.parametrize("saturation, hue, order", [(0.0, 0.0, [2]), (1.0, 0.1, [3])])
+    def test_unsupported_color_channels(self, channels, saturation, hue, order):
+        img = _make_test_image(channels=channels)
+        params = dict(brightness=0.0, contrast=1.0, saturation=saturation, hue=hue, order=order)
+        with pytest.raises(ValueError, match=rf"ColorJitter.*3 or 4 channels.*{channels}"):
+            ColorJitter()(img, params=params)
+
+    def test_grayscale_brightness_contrast(self):
+        gray = Image(np.array([[20, 100]], dtype=np.uint8))
+        params = dict(brightness=0.2, contrast=0.5, saturation=1.0, hue=0.0, order=[0, 1])
+        result = ColorJitter()(gray, params=params)
+        assert result.channels == 1
+        np.testing.assert_array_equal(result.data.reshape(-1), [65, 105])
+
     def test_basic(self):
         img = _make_test_image(width=100, height=80, channels=3, fill=128)
         jitter = ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1)
