@@ -809,8 +809,9 @@ impl TwoViewEstimatorBuilder {
 
     /// Inlier-ratio threshold for preferring H over the epipolar model without
     /// comparing their poses: `H_inliers > ratio * epipolar_inliers`. Below it
-    /// the homography still wins if its pose explains more matches than the
-    /// epipolar one. `f64::INFINITY` turns the homography off.
+    /// the homography can still win if there is an epipolar pose, that pose
+    /// explains less than 95 % of the epipolar inliers, and the homography's
+    /// explains more matches. `f64::INFINITY` turns the homography off.
     pub fn homography_inlier_ratio(mut self, ratio: f64) -> Self {
         self.homography_inlier_ratio = ratio;
         self
@@ -1000,13 +1001,14 @@ impl TwoViewEstimator {
     /// times the winner's cheirality count; the caller should then try another
     /// frame pair. A homography RANSAC that finds no model is not an error (the
     /// homography cannot win). A homography that wins with an ambiguous pose
-    /// returns the one that explains clearly more matches than the others. If
-    /// none does, it falls back to the epipolar pose when at least 5 epipolar
-    /// inliers lie off its plane (transfer error above twice the homography
-    /// threshold) and that pose is within 5° (rotation) and 20° (translation
-    /// direction) of one of the homography's tied poses. Otherwise it returns
-    /// its own [`TwoViewError::AmbiguousCheirality`]: on a plane the epipolar
-    /// pose is undetermined. Errors from a custom [`EpipolarSolver`] are returned
+    /// returns the one that explains most matches if its lead over the runner-up
+    /// is clear. If it is not, or the epipolar pose explains as many, it falls
+    /// back to the epipolar pose when at least 5 epipolar inliers lie off its
+    /// plane (transfer error above twice the homography threshold) and that pose
+    /// is within 5° (rotation) and 20° (translation direction) of one of the
+    /// homography's tied poses. With neither, it returns its own
+    /// [`TwoViewError::AmbiguousCheirality`]: on a plane the epipolar pose is
+    /// undetermined. Errors from a custom [`EpipolarSolver`] are returned
     /// unchanged.
     pub fn estimate(
         &self,
@@ -1451,8 +1453,9 @@ fn count_off_plane_inliers(
 /// Share of the epipolar model's inliers that its refined pose must explain to
 /// stand without a look at the homography.
 ///
-/// It only saves time. Without it, 238 of 15,870 results on real matches change:
-/// 11,364 instead of 11,366 poses are right, and 1,783 are wrong either way.
+/// It only saves time. Without it, 238 of 15,870 results on real matches (four
+/// TUM recordings and two photo collections) change: 11,364 instead of 11,366
+/// poses are right, and 1,783 are wrong either way.
 const SETTLED_SUPPORT: f64 = 0.95;
 
 /// Which matches lie within a Sampson distance of `threshold` pixels of the
@@ -1489,7 +1492,9 @@ fn count(mask: &[bool]) -> usize {
 ///
 /// The same test tells whether the matches determine the translation. On those
 /// views it turns 549 of the 585 poses returned for a camera that only turns
-/// into errors. On real matches it cost one right pose in 15,870 runs.
+/// into errors. On real matches (26 recordings and 3 photo collections, 86,496
+/// runs) it refuses 322 wrong and 36 right poses. Of these, 247 and 29 come from
+/// the 17,322 runs on 11 recordings with pairs only 3 to 10 frames apart.
 fn explains_more(first: &[bool], second: &[bool]) -> bool {
     const SIGMAS: f64 = 3.0;
 
