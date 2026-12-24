@@ -3222,6 +3222,8 @@ impl PyImageApi {
     ///         unavailable (other than 1 or 4 channels, or a one-pixel axis).
     ///         Explicit unsupported modes raise ValueError. Non-RGB nearest
     ///         samples floor(i * source_length / output_length) on each axis.
+    ///         For label masks, pass interpolation="nearest" explicitly to
+    ///         avoid mixing label values.
     ///     antialias: Widen bicubic and Lanczos filters when downscaling.
     ///         Has no effect on nearest or bilinear.
     ///
