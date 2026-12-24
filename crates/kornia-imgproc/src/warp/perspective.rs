@@ -485,6 +485,10 @@ mod tests {
         assert_eq!(super::invert_homography(&nan), None);
         // The determinant overflows.
         assert_eq!(super::invert_homography(&diag(1e30)), None);
+        // The determinant is 1e-6, but the inverse translation overflows.
+        let mut far = diag(1e-3);
+        far[2] = 1e37;
+        assert_eq!(super::invert_homography(&far), None);
 
         let inv = super::invert_homography(&diag(0.5)).expect("a downscale is valid");
         assert_eq!(inv, diag(2.0));

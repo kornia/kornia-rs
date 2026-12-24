@@ -427,6 +427,22 @@ mod tests {
             assert!(matches!(err, ImageError::MixedResidency), "got {err:?}");
         }
         assert_eq!(d_dst.to_host_owned().unwrap().as_slice(), src.as_slice());
+
+        let src_u8 = Image::<u8, 3>::from_size_val(src.size(), 7).unwrap();
+        let d_src_u8 = src_u8.to_cuda(&stream).unwrap();
+        let mut d_dst_u8 = Image::<u8, 3>::from_size_val(src.size(), 9)
+            .unwrap()
+            .to_cuda(&stream)
+            .unwrap();
+        for mode in [InterpolationMode::Nearest, InterpolationMode::Bilinear] {
+            let err = crate::warp::warp_affine_u8(&d_src_u8, &mut d_dst_u8, &m, mode).unwrap_err();
+            assert!(
+                matches!(err, ImageError::CannotComputeDeterminant),
+                "got {err:?}"
+            );
+        }
+        let kept = d_dst_u8.to_host_owned().unwrap();
+        assert!(kept.as_slice().iter().all(|&v| v == 9));
     }
 
     /// A device pair with a channel count the kernels don't support errors —

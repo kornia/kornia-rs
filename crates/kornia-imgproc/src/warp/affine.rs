@@ -20,7 +20,8 @@ use crate::parallel::{par_row_chunks_mut, par_rows_exact_mut};
 ///
 /// The inverted 2x3 affine transformation matrix.
 ///
-/// If the determinant is zero, every element of the result is zero.
+/// If `m` is finite and its determinant is zero, every element of the result is
+/// zero.
 pub fn invert_affine_transform(m: &[f32; 6]) -> [f32; 6] {
     let (a, b, c, d, e, f) = (m[0], m[1], m[2], m[3], m[4], m[5]);
 
