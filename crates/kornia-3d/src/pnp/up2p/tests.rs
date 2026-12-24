@@ -1,5 +1,13 @@
 use super::*;
+use crate::pnp::{
+    solve_pnp, solve_pnp_ransac, solve_pnp_ransac_with_rng, PnPMethod, PnPRansacError,
+    PnPRansacResult, RansacParams, Refinement,
+};
 use kornia_algebra::QuatF32;
+use kornia_imgproc::calibration::{
+    distortion::{distort_point_polynomial, PolynomialDistortion},
+    CameraIntrinsic,
+};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 const SCENES: usize = 1000;
@@ -371,5 +379,282 @@ fn a_translation_that_overflows_f32_is_dropped() -> Result<(), PnPError> {
     let kept = solve(far)?;
     assert!(kept.len() < near.len());
     assert!(kept.iter().all(|pose| vec3_is_finite(pose.translation)));
+    Ok(())
+}
+
+const MATCHES: usize = 100;
+
+/// A random pose and vertical, and [`MATCHES`] points seen anywhere in the image at depths 2–10.
+struct MatchScene {
+    r: Mat3AF32,
+    world: Vec<Vec3AF32>,
+    image: Vec<Vec2F32>,
+    params: UP2PParams,
+}
+
+/// The first `wrong` pixels are 100 to 500 px off; the others have up to `noise_px` of noise in x
+/// and y.
+fn match_scene(rng: &mut StdRng, wrong: usize, noise_px: f32) -> MatchScene {
+    let Scene { r, t, params, .. } = random_scene(rng, false);
+    let k_inv = k_default().inverse();
+    let (world, image) = (0..MATCHES)
+        .map(|i| {
+            let uv = Vec2F32::new(rng.random_range(0.0..1280.0), rng.random_range(0.0..960.0));
+            let ray = k_inv * Vec3AF32::new(uv.x, uv.y, 1.0);
+            let world = r.transpose() * (rng.random_range(2.0f32..10.0) * ray - t);
+            let (du, dv) = if i < wrong {
+                let (sin, cos) = rng.random_range(0.0..std::f32::consts::TAU).sin_cos();
+                let offset: f32 = rng.random_range(100.0..500.0);
+                (offset * cos, offset * sin)
+            } else {
+                let mut noise = || noise_px * rng.random_range(-1.0f32..1.0);
+                (noise(), noise())
+            };
+            (world, Vec2F32::new(uv.x + du, uv.y + dv))
+        })
+        .unzip();
+    MatchScene {
+        r,
+        world,
+        image,
+        params,
+    }
+}
+
+impl MatchScene {
+    fn ransac(&self, params: &RansacParams) -> Result<PnPRansacResult, PnPRansacError> {
+        let method = PnPMethod::UP2P(self.params);
+        solve_pnp_ransac(&self.world, &self.image, &k_default(), None, method, params)
+    }
+
+    fn rotation_error_deg(&self, pose: &PnPResult) -> f32 {
+        let error = SO3F32::from_matrix(&(pose.rotation * self.r.transpose()));
+        error.log().length().to_degrees()
+    }
+}
+
+/// With `g` correct matches of 100, the default confidence needs
+/// `ln(1e-4) / ln(1 - g (g - 1) / (100 · 99))` draws of two: 32.4 for 50 and 235.3 for 20. Draws of
+/// three would need 71.3, and more than the limit of 1000.
+#[test]
+fn ransac_finds_the_pose_in_the_draws_of_a_two_point_sample() -> Result<(), PnPRansacError> {
+    for (wrong, draws) in [(50, 33), (80, 236)] {
+        let scene = match_scene(&mut StdRng::seed_from_u64(0), wrong, 0.0);
+        let result = scene.ransac(&RansacParams::DEFAULT)?;
+        assert_eq!(result.inliers, (wrong..MATCHES).collect::<Vec<_>>());
+        assert_eq!(result.num_iterations, draws);
+        assert!(scene.rotation_error_deg(&result.pose) < 0.01);
+    }
+    Ok(())
+}
+
+/// One draw gives up to two poses, and only the other matches tell which one is true.
+#[test]
+fn ransac_scores_both_poses_of_a_sample() -> Result<(), PnPRansacError> {
+    let one_draw = RansacParams {
+        max_iterations: 1,
+        refit: false,
+        ..RansacParams::DEFAULT
+    };
+    for seed in 0..20 {
+        let scene = match_scene(&mut StdRng::seed_from_u64(seed), 0, 0.0);
+        let result = scene.ransac(&one_draw)?;
+        assert_eq!(result.num_iterations, 1);
+        assert!(scene.rotation_error_deg(&result.pose) < 1.0);
+    }
+    Ok(())
+}
+
+/// Without refinement the pose comes straight from the sampled rays, which must be undistorted.
+#[test]
+fn ransac_samples_undistorted_pixels() -> Result<(), PnPRansacError> {
+    let camera = CameraIntrinsic {
+        fx: 800.0,
+        fy: 760.0,
+        cx: 640.0,
+        cy: 480.0,
+    };
+    let barrel = PolynomialDistortion {
+        k1: -0.1,
+        k2: 0.0,
+        k3: 0.0,
+        k4: 0.0,
+        k5: 0.0,
+        k6: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    };
+    let one_draw = RansacParams {
+        max_iterations: 1,
+        refit: false,
+        ..RansacParams::DEFAULT
+    };
+    for seed in 0..20 {
+        let scene = match_scene(&mut StdRng::seed_from_u64(seed), 0, 0.0);
+        let distorted: Vec<_> = scene
+            .image
+            .iter()
+            .map(|uv| distort_point_polynomial(uv.x.into(), uv.y.into(), &camera, &barrel))
+            .map(|(u, v)| Vec2F32::new(u as f32, v as f32))
+            .collect();
+        let result = solve_pnp_ransac(
+            &scene.world,
+            &distorted,
+            &k_default(),
+            Some(&barrel),
+            PnPMethod::UP2P(scene.params),
+            &one_draw,
+        )?;
+        assert!(scene.rotation_error_deg(&result.pose) < 0.5);
+    }
+    Ok(())
+}
+
+/// Every two-point pose takes the world vertical onto the tilted one, so its rotation is off by at
+/// least the tilt. The refinement over six degrees of freedom has to remove that.
+#[test]
+fn ransac_refines_the_error_of_the_vertical_away() -> Result<(), PnPRansacError> {
+    let refined = RansacParams {
+        max_iterations: 250,
+        ..RansacParams::DEFAULT
+    };
+    for tilt_deg in [0.5f32, 1.0, 2.0] {
+        let mut scene = match_scene(&mut StdRng::seed_from_u64(1), 30, 1.0);
+        let up = scene.params.gravity_camera;
+        let sideways = up.cross(Vec3AF32::new(up.y, up.z, up.x)).normalize();
+        let (sin, cos) = tilt_deg.to_radians().sin_cos();
+        scene.params.gravity_camera = up * cos + sideways * sin;
+
+        let raw = scene.ransac(&RansacParams {
+            refit: false,
+            ..refined
+        })?;
+        assert!(scene.rotation_error_deg(&raw.pose) > 0.99 * tilt_deg);
+
+        let result = scene.ransac(&refined)?;
+        assert!(matches!(result.refinement, Refinement::Polished));
+        assert!(scene.rotation_error_deg(&result.pose) < 0.2);
+
+        // The short refinement of `auto_refit` is only for the three-point solvers.
+        let auto = scene.ransac(&RansacParams {
+            auto_refit: true,
+            ..refined
+        })?;
+        assert_eq!(auto.pose.rotation, result.pose.rotation);
+        assert_eq!(auto.pose.translation, result.pose.translation);
+    }
+    Ok(())
+}
+
+#[test]
+fn ransac_checks_the_verticals_before_the_first_draw() {
+    let scene = match_scene(&mut StdRng::seed_from_u64(2), 0, 0.0);
+    let good = scene.params;
+    for bad in [
+        Vec3AF32::ZERO,
+        Vec3AF32::new(0.0, f32::NAN, 0.0),
+        Vec3AF32::new(f32::INFINITY, 0.0, 0.0),
+    ] {
+        for (name, params) in [
+            (
+                "gravity_world",
+                UP2PParams {
+                    gravity_world: bad,
+                    ..good
+                },
+            ),
+            (
+                "gravity_camera",
+                UP2PParams {
+                    gravity_camera: bad,
+                    ..good
+                },
+            ),
+        ] {
+            let mut rng = StdRng::seed_from_u64(0);
+            let result = solve_pnp_ransac_with_rng(
+                &scene.world,
+                &scene.image,
+                &k_default(),
+                None,
+                PnPMethod::UP2P(params),
+                &RansacParams::DEFAULT,
+                &mut rng,
+            );
+            assert!(matches!(
+                result,
+                Err(PnPRansacError::Base(PnPError::InvalidInput(message))) if message.contains(name)
+            ));
+            let undrawn: u64 = StdRng::seed_from_u64(0).random();
+            assert_eq!(rng.random::<u64>(), undrawn);
+        }
+    }
+}
+
+#[test]
+fn ransac_takes_two_matches_but_not_one() -> Result<(), PnPRansacError> {
+    let Scene {
+        world,
+        image,
+        params,
+        ..
+    } = random_scene(&mut StdRng::seed_from_u64(0), false);
+    let method = PnPMethod::UP2P(params);
+    let ransac = |world: &[Vec3AF32], image: &[Vec2F32]| {
+        let params = RansacParams::DEFAULT;
+        solve_pnp_ransac(world, image, &k_default(), None, method.clone(), &params)
+    };
+    let result = ransac(&world, &image)?;
+    assert_eq!(result.inliers, [0, 1]);
+    assert!(matches!(result.refinement, Refinement::InsufficientInliers));
+    let poses = solve_up2p_multi(&world, &image, &k_default(), &params)?;
+    let PnPResult {
+        rotation,
+        translation,
+        rvec,
+        ..
+    } = result.pose;
+    assert!(closest(&poses, &rotation, &translation) < 1e-5);
+    assert_eq!(rvec, SO3F32::from_matrix(&rotation).log());
+
+    assert!(matches!(
+        ransac(&world[..1], &image[..1]),
+        Err(PnPRansacError::Base(
+            PnPError::InsufficientCorrespondences {
+                required: 2,
+                actual: 1
+            }
+        ))
+    ));
+    let one_finite = [world[0], Vec3AF32::new(f32::NAN, 0.0, 1.0)];
+    assert!(matches!(
+        ransac(&one_finite, &image),
+        Err(PnPRansacError::Base(PnPError::InvalidInput(_)))
+    ));
+    Ok(())
+}
+
+#[test]
+fn solve_pnp_returns_the_first_pose_or_an_error() -> Result<(), PnPError> {
+    let down = Vec3AF32::new(0.0, 1.0, 0.0);
+    let params = UP2PParams {
+        gravity_world: down,
+        gravity_camera: down,
+    };
+    let method = PnPMethod::UP2P(params);
+    let k = k_default();
+    let world = [Vec3AF32::new(0.0, 0.5, 4.0), Vec3AF32::new(1.0, 0.0, 5.0)];
+    let image = world.map(project);
+    let poses = solve_up2p_multi(&world, &image, &k, &params)?;
+    assert_eq!(poses.len(), 2);
+    let pose = solve_pnp(&world, &image, &k, None, method.clone())?;
+    assert_eq!(pose.rotation, poses[0].rotation);
+    assert_eq!(pose.translation, poses[0].translation);
+
+    // Equal pixels for two different points fix no pose.
+    assert!(matches!(
+        solve_pnp(&world, &[image[0]; 2], &k, None, method),
+        Err(PnPError::CheiralityCheckFailed)
+    ));
     Ok(())
 }
