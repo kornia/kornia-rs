@@ -11,7 +11,9 @@ use std::ops::Range;
 use kornia_image::{color_spaces::Uyvy8, ImageError};
 
 use super::bilinear::{bilinear_axis_lut, bilinear_tap, Q14_SCALE};
-use super::common::{build_xsrc_lut, pack_xw_i16, precompute_contribs, FilterKind, XsrcLut::*};
+use super::common::{
+    build_xsrc_lut, pack_xw_i16, precompute_contribs, zeroed_i16, FilterKind, XsrcLut::*,
+};
 use super::kernels::{
     bilinear_row_u8, horizontal_row_rgb_u8, nearest_row_uyvy, planes_from_uyvy_row,
     uyvy_row_from_planes, vertical_row, BilinearXTaps,
@@ -57,6 +59,9 @@ const STACK_TAPS: usize = 32;
 /// is empty and `dst` is not, or if `interpolation` is `Bilinear` and `src` is
 /// smaller than 4x2 (each plane needs two samples per axis).
 ///
+/// Returns [`ImageError::InvalidImageShape`] if the rows between the two passes
+/// of `Bicubic` or `Lanczos` cannot be allocated; `dst` is then unspecified.
+///
 /// # Example
 ///
 /// ```
@@ -84,14 +89,15 @@ pub fn resize_fast_uyvy(
             return Err(ImageError::InvalidImageSize(src_w, src_h, 4, 2));
         }
         InterpolationMode::Bilinear => resize_bilinear(src, dst),
-        InterpolationMode::Bicubic => resize_separable(src, dst, FilterKind::Cubic),
-        InterpolationMode::Lanczos => resize_separable(src, dst, FilterKind::Lanczos3),
+        InterpolationMode::Bicubic => resize_separable(src, dst, FilterKind::Cubic)?,
+        InterpolationMode::Lanczos => resize_separable(src, dst, FilterKind::Lanczos3)?,
     }
     Ok(())
 }
 
-/// The last `len` source rows used, each prepared once: source row `r` lives in
-/// slot `r % len`, so any `len` consecutive rows are held together.
+/// The last `held.len()` source rows used, each prepared once: source row `r`
+/// lives in slot `r % held.len()`, so that many consecutive rows are held
+/// together.
 struct RowRing<T> {
     data: Vec<T>,
     row_len: usize,
@@ -99,12 +105,12 @@ struct RowRing<T> {
     held: Vec<Option<usize>>,
 }
 
-impl<T: Copy + Default> RowRing<T> {
-    fn new(len: usize, row_len: usize) -> Self {
+impl<T> RowRing<T> {
+    fn new(data: Vec<T>, row_len: usize) -> Self {
         Self {
-            data: vec![T::default(); len * row_len],
+            held: vec![None; data.len() / row_len],
+            data,
             row_len,
-            held: vec![None; len],
         }
     }
 
@@ -166,7 +172,10 @@ fn resize_bilinear(src: &Uyvy8, dst: &mut Uyvy8) {
         .enumerate()
         .with_min_len(MIN_ROWS_PER_SPLIT)
         .for_each_init(
-            || (RowRing::<u8>::new(2, src_w * 2), vec![0u8; dst_w * 2]),
+            || {
+                let ring = RowRing::new(vec![0u8; 2 * src_w * 2], src_w * 2);
+                (ring, vec![0u8; dst_w * 2])
+            },
             |(ring, out), (y, dst_row)| {
                 let (top, fy) = bilinear_tap(y, scale_y, src_h);
                 let top = top as usize;
@@ -186,7 +195,7 @@ fn resize_bilinear(src: &Uyvy8, dst: &mut Uyvy8) {
         );
 }
 
-fn resize_separable(src: &Uyvy8, dst: &mut Uyvy8, filter: FilterKind) {
+fn resize_separable(src: &Uyvy8, dst: &mut Uyvy8, filter: FilterKind) -> Result<(), ImageError> {
     let (src_w, src_h, dst_w, dst_h) = (src.width(), src.height(), dst.width(), dst.height());
     let x_taps = |src_len, dst_len| {
         let (ofs, weights, taps) = precompute_contribs(src_len, dst_len, filter, true);
@@ -215,12 +224,17 @@ fn resize_separable(src: &Uyvy8, dst: &mut Uyvy8, filter: FilterKind) {
     par_rows_exact_mut(dst.as_slice_mut(), dst_w * 2)
         .enumerate()
         .with_min_len(MIN_ROWS_PER_SPLIT)
-        .for_each_init(
-            || {
-                let ring = RowRing::<i16>::new(ky.min(src_h), dst_w * 2);
-                (ring, vec![0u8; src_w * 2], vec![0u8; dst_w * 2])
-            },
-            |(ring, planes, out), (y, dst_row)| {
+        .try_for_each_init(
+            || None,
+            |state, (y, dst_row)| {
+                let (ring, planes, out) = match state {
+                    Some(state) => state,
+                    None => {
+                        let rows = zeroed_i16(ky.min(src_h), dst_w * 2)?;
+                        let ring = RowRing::new(rows, dst_w * 2);
+                        state.insert((ring, vec![0u8; src_w * 2], vec![0u8; dst_w * 2]))
+                    }
+                };
                 // Taps past the top or bottom edge repeat the edge row.
                 let tap_row = |k: usize| (yofs[y] + k as i32).clamp(0, last_row) as usize;
                 for r in (0..ky).map(tap_row) {
@@ -233,6 +247,7 @@ fn resize_separable(src: &Uyvy8, dst: &mut Uyvy8, filter: FilterKind) {
                     vertical_row(rows, &yw[y * ky..][..ky], out, dst_w * 2, Q14_ROUND);
                 });
                 uyvy_row_from_planes(out, dst_row);
+                Ok(())
             },
-        );
+        )
 }

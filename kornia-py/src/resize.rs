@@ -1,7 +1,7 @@
 use pyo3::prelude::*;
 
 use crate::dispatch::cpu_op;
-use crate::image::{alloc_output_pyarray, numpy_as_image, parse_interpolation, to_pyerr};
+use crate::image::{alloc_output_pyarray, image_err, numpy_as_image, parse_interpolation};
 use kornia_image::ImageSize;
 use kornia_imgproc::resize::resize_fast_rgb_aa;
 
@@ -56,7 +56,7 @@ pub fn resize(
         let src = unsafe { numpy_as_image::<3>(py, &image)? };
         let (mut dst, out) = unsafe { alloc_output_pyarray::<3>(py, new_size)? };
         py.detach(|| resize_fast_rgb_aa(&src, &mut dst, interpolation, antialias))
-            .map_err(to_pyerr)?;
+            .map_err(image_err)?;
         Ok(out)
     })
 }

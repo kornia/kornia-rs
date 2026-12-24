@@ -36,13 +36,17 @@ use kornia_image::color_spaces::{
 };
 #[cfg(feature = "cuda")]
 use kornia_image::Image;
+use kornia_image::ImageError;
 #[cfg(feature = "cuda")]
 use kornia_imgproc::color::{self, ConvertColor, ConvertColorWithBackground};
-use kornia_imgproc::preprocess::{Normalize, Preprocessor, ResizeMode, SourceFormat};
-use kornia_tensor::Tensor;
+use kornia_imgproc::preprocess::{
+    Normalize, PreprocessError, Preprocessor, ResizeMode, SourceFormat,
+};
+use kornia_tensor::{Tensor, TensorError};
 
 #[cfg(not(feature = "cuda"))]
 use crate::image::cuda_not_compiled;
+use crate::image::image_err;
 
 fn err<E: std::fmt::Display>(e: E) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
@@ -899,7 +903,12 @@ impl PyPreprocessor {
                     .map_err(err)?;
                     let mut dst =
                         kornia_tensor::Tensor::<f32, 4>::zeros([1, 3, out_height, out_width]);
-                    self.pre.run::<$c>(&img, &mut dst).map_err(err)?;
+                    self.pre.run::<$c>(&img, &mut dst).map_err(|e| match e {
+                        PreprocessError::Image(
+                            e @ ImageError::InvalidImageShape(TensorError::StorageError(_)),
+                        ) => image_err(e),
+                        e => err(e),
+                    })?;
                     dst
                 }};
             }

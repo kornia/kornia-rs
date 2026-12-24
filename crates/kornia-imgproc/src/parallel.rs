@@ -213,6 +213,18 @@ mod serial {
             self.for_each(|item| op(&mut state, item));
         }
 
+        /// [`for_each_init`](Self::for_each_init) that stops at the first error.
+        #[inline]
+        fn try_for_each_init<S, E, INIT, OP>(self, init: INIT, mut op: OP) -> Result<(), E>
+        where
+            INIT: FnOnce() -> S,
+            OP: FnMut(&mut S, Self::Item) -> Result<(), E>,
+        {
+            let mut state = init();
+            let mut items = self;
+            items.try_for_each(|item| op(&mut state, item))
+        }
+
         /// `Iterator::zip`. Rayon's version panics on unequal lengths; this
         /// one checks them only in debug builds (callers zip equal splits).
         #[inline]
@@ -512,6 +524,14 @@ mod tests {
             },
         );
         assert_eq!(seen.into_inner(), 5);
+
+        let below = |limit: usize| {
+            (0..5usize).into_par_iter().try_for_each_init(
+                || limit,
+                |limit, x| if x < *limit { Ok(()) } else { Err(x) },
+            )
+        };
+        assert_eq!((below(5), below(4)), (Ok(()), Err(4)));
 
         let doubled = (0..5u32).into_par_iter().map(|x| x * 2);
         assert_eq!(doubled.par_reduce(|| 0, |a, b| a + b), 20);

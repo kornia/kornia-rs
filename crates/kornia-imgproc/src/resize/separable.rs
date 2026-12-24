@@ -6,8 +6,11 @@
 //! for larger outputs (so `hbuf` stays L2-hot across H and V).
 
 use crate::parallel::prelude::*;
+use kornia_image::ImageError;
 
-use super::common::{build_xsrc_lut, pack_xw_i16, precompute_contribs, FilterKind, XsrcLut};
+use super::common::{
+    build_xsrc_lut, pack_xw_i16, precompute_contribs, zeroed_i16, FilterKind, XsrcLut,
+};
 use super::kernels::{horizontal_row_rgb_u8, vertical_row};
 
 /// Run the horizontal pass over a contiguous run of source rows, writing
@@ -99,11 +102,11 @@ fn resize_global_two_pass<const C: usize>(
     last_sx_safe: usize,
     round1: i32,
     round2: i32,
-) {
+) -> Result<(), ImageError> {
     let src_stride = src_w * C;
     let dst_stride = dst_w * C;
     let hbuf_row_len = dst_w * C;
-    let mut hbuf = vec![0i16; src_h * hbuf_row_len];
+    let mut hbuf = zeroed_i16(src_h, hbuf_row_len)?;
     const H_BATCH: usize = 16;
     hbuf.par_chunks_mut(hbuf_row_len * H_BATCH)
         .enumerate()
@@ -147,6 +150,7 @@ fn resize_global_two_pass<const C: usize>(
                 vertical_row(&rows, &w, dst_row, n, round2);
             }
         });
+    Ok(())
 }
 
 /// Q14 separable bicubic / lanczos resize. Top-level entry point for the
@@ -162,7 +166,7 @@ pub(super) fn resize_separable_u8<const C: usize>(
     dst_h: usize,
     filt: FilterKind,
     antialias: bool,
-) {
+) -> Result<(), ImageError> {
     const Q: i32 = 14;
 
     let (xofs, xw, kx) = precompute_contribs(src_w, dst_w, filt, antialias);
@@ -213,7 +217,7 @@ pub(super) fn resize_separable_u8<const C: usize>(
 
     if !use_strips {
         // Global two-pass: cheap for small dst_w where per-thread hbuf fits L2.
-        resize_global_two_pass::<C>(
+        return resize_global_two_pass::<C>(
             src,
             src_w,
             src_h,
@@ -230,7 +234,6 @@ pub(super) fn resize_separable_u8<const C: usize>(
             round1,
             round2,
         );
-        return;
     }
 
     let mut strip_slices: Vec<&mut [u8]> = dst.chunks_mut(strip_h * dst_stride).collect();
@@ -239,8 +242,10 @@ pub(super) fn resize_separable_u8<const C: usize>(
         .map(|s| (s, (s + strip_h).min(dst_h)))
         .collect();
 
-    strip_slices.par_iter_mut().zip(strips.par_iter()).for_each(
-        |(strip_dst, &(yo_start, yo_end))| {
+    strip_slices
+        .par_iter_mut()
+        .zip(strips.par_iter())
+        .try_for_each(|(strip_dst, &(yo_start, yo_end))| {
             let n = dst_w * C;
 
             // Source-row span needed for this strip: [sy_min, sy_max).
@@ -256,15 +261,12 @@ pub(super) fn resize_separable_u8<const C: usize>(
             let sy_span_end = sy_max.min(src_h as i32) as usize;
             let band_rows = sy_span_end.saturating_sub(sy_span_start);
             if band_rows == 0 {
-                return;
+                return Ok(());
             }
 
             // Local hbuf: exactly the rows this strip consumes. Unlike the
             // global version, this stays in L1/L2 across H and V.
-            // Zero-initialised (`alloc_zeroed`, typically fresh zero pages for
-            // large bands) rather than `set_len` over uninit memory; the
-            // horizontal pass overwrites every element before any read.
-            let mut temp: Vec<i16> = vec![0i16; band_rows * hbuf_row_len];
+            let mut temp = zeroed_i16(band_rows, hbuf_row_len)?;
 
             // Horizontal pass over the needed src rows only. Processes rows
             // in groups of 4 to share coefficient (xsrc/xw) loads and fill
@@ -301,8 +303,8 @@ pub(super) fn resize_separable_u8<const C: usize>(
                 let dst_row = &mut strip_dst[oi * dst_stride..(oi + 1) * dst_stride];
                 vertical_row(&rows, &w, dst_row, n, round2);
             }
-        },
-    );
+            Ok(())
+        })
 }
 
 #[cfg(test)]
