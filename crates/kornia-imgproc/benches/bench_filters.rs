@@ -1,7 +1,9 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 
 use kornia_image::{Image, ImageError};
-use kornia_imgproc::filter::{box_blur_fast, gaussian_blur, kernels, separable_filter, sobel};
+use kornia_imgproc::filter::{
+    box_blur_fast, gaussian_blur, kernels, scharr, separable_filter, sobel,
+};
 
 use image::RgbImage;
 use imageproc::filter::gaussian_blur_f32;
@@ -203,11 +205,12 @@ fn bench_gaussian_blur_u8_lib(c: &mut Criterion) {
     group.finish();
 }
 
-/// `sobel` on a 1080p frame with varied content, gray and RGB, both kernel
-/// sizes. Only API that predates the fused kernel, for a before/after.
+/// `sobel` (both kernel sizes) and `scharr` on a 1080p frame with varied
+/// content, gray and RGB. Only API that predates the fused kernel, for a
+/// before/after.
 fn bench_sobel(c: &mut Criterion) {
     if let Err(e) = sobel_cases(c) {
-        eprintln!("sobel_f32 skipped: {e}");
+        eprintln!("sobel_f32 and scharr_f32 skipped: {e}");
     }
 }
 
@@ -246,6 +249,29 @@ fn sobel_cases(c: &mut Criterion) -> Result<(), ImageError> {
             })
         });
     }
+    group.finish();
+
+    let mut group = c.benchmark_group("scharr_f32");
+    let mut dst = Image::<f32, 1>::from_size_val(size, 0.0)?;
+    group.bench_function("gray_1080p", |b| {
+        b.iter(|| {
+            std::hint::black_box(scharr(
+                std::hint::black_box(&gray),
+                &mut dst,
+                std::hint::black_box(3),
+            ))
+        })
+    });
+    let mut dst = Image::<f32, 3>::from_size_val(size, 0.0)?;
+    group.bench_function("rgb_1080p", |b| {
+        b.iter(|| {
+            std::hint::black_box(scharr(
+                std::hint::black_box(&rgb),
+                &mut dst,
+                std::hint::black_box(3),
+            ))
+        })
+    });
     group.finish();
     Ok(())
 }

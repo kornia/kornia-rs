@@ -1,5 +1,5 @@
 use super::*;
-use crate::filter::{kernels, separable_filter, sobel};
+use crate::filter::{kernels, scharr, separable_filter, sobel};
 use kornia_image::ImageSize;
 
 /// Deterministic values in `[-64, 64)` with fractional parts.
@@ -41,7 +41,37 @@ fn assert_same_bits(got: &[f32], expected: &[f32], what: &str) {
     }
 }
 
+/// Builds a filter's 1d kernels from its kernel size.
+type KernelsFn = fn(usize) -> Result<(Vec<f32>, Vec<f32>), ImageError>;
+/// A public gradient-magnitude filter.
+type ApplyFn<const C: usize> =
+    fn(&Image<f32, C>, &mut Image<f32, C>, usize) -> Result<(), ImageError>;
+
+/// A public filter and the 1d kernels it uses.
+struct Filter<const C: usize> {
+    name: &'static str,
+    kernels: KernelsFn,
+    apply: ApplyFn<C>,
+}
+
+fn sobel_filter<const C: usize>() -> Filter<C> {
+    Filter {
+        name: "sobel",
+        kernels: kernels::sobel_kernel_1d,
+        apply: sobel,
+    }
+}
+
+fn scharr_filter<const C: usize>() -> Filter<C> {
+    Filter {
+        name: "scharr",
+        kernels: kernels::scharr_kernel_1d,
+        apply: scharr,
+    }
+}
+
 fn check<const C: usize>(
+    filter: Filter<C>,
     width: usize,
     height: usize,
     kernel_size: usize,
@@ -49,11 +79,11 @@ fn check<const C: usize>(
 ) -> Result<(), ImageError> {
     let size = ImageSize { width, height };
     let src = Image::<f32, C>::new(size, pattern(width * height * C, seed))?;
-    let (kernel_d, kernel_s) = kernels::sobel_kernel_1d(kernel_size)?;
+    let (kernel_d, kernel_s) = (filter.kernels)(kernel_size)?;
     let expected = reference(&src, &kernel_d, &kernel_s)?;
     let mut dst = Image::<f32, C>::from_size_val(size, f32::NAN)?;
-    sobel(&src, &mut dst, kernel_size)?;
-    let what = format!("{width}x{height} C={C} k={kernel_size}");
+    (filter.apply)(&src, &mut dst, kernel_size)?;
+    let what = format!("{} {width}x{height} C={C} k={kernel_size}", filter.name);
     assert_same_bits(dst.as_slice(), &expected, &what);
     Ok(())
 }
@@ -77,9 +107,18 @@ const SIZES: [(usize, usize); 10] = [
 fn sobel_matches_separable_filters_bit_for_bit() -> Result<(), ImageError> {
     for (seed, &(width, height)) in (0u32..).zip(&SIZES) {
         for kernel_size in [3, 5] {
-            check::<1>(width, height, kernel_size, seed)?;
-            check::<3>(width, height, kernel_size, seed + 100)?;
+            check(sobel_filter::<1>(), width, height, kernel_size, seed)?;
+            check(sobel_filter::<3>(), width, height, kernel_size, seed + 100)?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn scharr_matches_separable_filters_bit_for_bit() -> Result<(), ImageError> {
+    for (seed, &(width, height)) in (0u32..).zip(&SIZES) {
+        check(scharr_filter::<1>(), width, height, 3, seed + 200)?;
+        check(scharr_filter::<3>(), width, height, 3, seed + 300)?;
     }
     Ok(())
 }
@@ -96,12 +135,16 @@ fn non_finite_pixels_propagate_like_separable_filters() -> Result<(), ImageError
     data[20] = f32::NEG_INFINITY;
     data[40] = f32::NAN;
     let src = Image::<f32, 1>::new(size, data)?;
-    for kernel_size in [3, 5] {
-        let (kernel_d, kernel_s) = kernels::sobel_kernel_1d(kernel_size)?;
+    for (filter, kernel_size) in [
+        (sobel_filter(), 3),
+        (sobel_filter(), 5),
+        (scharr_filter(), 3),
+    ] {
+        let (kernel_d, kernel_s) = (filter.kernels)(kernel_size)?;
         let expected = reference(&src, &kernel_d, &kernel_s)?;
         let mut dst = Image::<f32, 1>::from_size_val(size, 0.0)?;
-        sobel(&src, &mut dst, kernel_size)?;
-        assert_same_bits(dst.as_slice(), &expected, "non-finite");
+        (filter.apply)(&src, &mut dst, kernel_size)?;
+        assert_same_bits(dst.as_slice(), &expected, filter.name);
     }
     Ok(())
 }
@@ -113,6 +156,7 @@ fn empty_image_is_ok() -> Result<(), ImageError> {
         let src = Image::<f32, 1>::from_size_val(size, 0.0)?;
         let mut dst = Image::<f32, 1>::from_size_val(size, 0.0)?;
         sobel(&src, &mut dst, 3)?;
+        scharr(&src, &mut dst, 3)?;
     }
     Ok(())
 }
@@ -131,7 +175,7 @@ fn rejects_wrong_kernel_length() -> Result<(), ImageError> {
 }
 
 #[test]
-fn sobel_rejects_dst_of_another_size() -> Result<(), ImageError> {
+fn rejects_dst_of_another_size() -> Result<(), ImageError> {
     let src = Image::<f32, 1>::from_size_val(
         ImageSize {
             width: 4,
@@ -146,10 +190,11 @@ fn sobel_rejects_dst_of_another_size() -> Result<(), ImageError> {
         },
         0.0,
     )?;
-    let result = sobel(&src, &mut dst, 3);
-    assert!(matches!(
-        result,
-        Err(ImageError::InvalidImageSize(4, 4, 8, 2))
-    ));
+    for result in [sobel(&src, &mut dst, 3), scharr(&src, &mut dst, 3)] {
+        assert!(matches!(
+            result,
+            Err(ImageError::InvalidImageSize(4, 4, 8, 2))
+        ));
+    }
     Ok(())
 }
