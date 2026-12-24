@@ -48,6 +48,7 @@ jobs:
               - "Cargo.toml"
               - "Cargo.lock"
               - "pixi.toml"
+              - ".cargo/config.toml"
               - ".github/actions/setup-rust-cache/**"
               - ".github/workflows/rust_test.yml"
               - ".github/workflows/ci.yml"
