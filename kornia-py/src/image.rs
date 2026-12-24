@@ -217,6 +217,12 @@ pub(crate) fn parse_interpolation(
     }
 }
 
+// Only omission selects the compatibility default. An explicit Python
+// None must still fail string extraction, just like any other non-string.
+fn supplied_interpolation<'a>(arg: &'a Bound<'_, PyAny>) -> PyResult<Option<&'a str>> {
+    arg.extract().map(Some)
+}
+
 /// Convert any Display error into a PyException.
 pub(crate) fn to_pyerr(e: impl std::fmt::Display) -> PyErr {
     PyErr::new::<pyo3::exceptions::PyException, _>(format!("{}", e))
@@ -1987,6 +1993,20 @@ impl PyImageApi {
     where
         F: FnOnce(&Image<u8, C>, &mut Image<u8, C>) -> Result<(), ImageError> + Send,
     {
+        let (width, height) = self.size();
+        self.transform_into_owned_u8::<C, _>(py, ImageSize { width, height }, filter)
+    }
+
+    // Same host and dtype requirements as filter_into_owned_u8.
+    fn transform_into_owned_u8<const C: usize, F>(
+        &self,
+        py: Python<'_>,
+        size: ImageSize,
+        filter: F,
+    ) -> PyResult<Self>
+    where
+        F: FnOnce(&Image<u8, C>, &mut Image<u8, C>) -> Result<(), ImageError> + Send,
+    {
         // SAFETY: the backing holds H*W*channels elements of at least one byte
         // each, and `borrow_self` rejects a channel count other than `C` (and
         // panics on a device backing), so the H*W*C bytes read are in bounds.
@@ -1994,7 +2014,7 @@ impl PyImageApi {
         // returns, and `&self` keeps the buffer alive until then. Nothing writes
         // to the buffer during the call, by the invariant of `backing::Backing`.
         let src = unsafe { self.borrow_self::<u8, C>().map_err(to_pyerr)? };
-        self.run_into_owned_u8::<C, _>(py, src.size(), |dst| filter(&src, dst))
+        self.run_into_owned_u8::<C, _>(py, size, |dst| filter(&src, dst))
     }
 
     /// f32 sibling of [`Self::run_into_owned_u8`].
@@ -3191,37 +3211,71 @@ impl PyImageApi {
 
     // --- Chainable transforms ---
 
-    /// Resize image to (width, height). 8-bit only.
+    /// Resize a uint8 image to (width, height).
     ///
-    /// `antialias=True` (default) matches PIL / torchvision semantics — the
-    /// cubic/lanczos kernel is widened by the downscale factor to pre-filter
-    /// aliasing. `antialias=False` matches OpenCV `INTER_CUBIC` /
-    /// `INTER_LANCZOS4` (fixed kernel, faster at strong downscale, no AA).
-    /// `Nearest` and `Bilinear` are unaffected by the flag.
-    #[pyo3(signature = (width, height, interpolation="bilinear", antialias=true))]
+    /// Args:
+    ///     width: Output width in pixels.
+    ///     height: Output height in pixels.
+    ///     interpolation: "nearest", "bilinear", "bicubic" or "lanczos".
+    ///         The default is bilinear. For compatibility, omitting this
+    ///         argument on non-RGB images uses nearest if bilinear is
+    ///         unavailable (other than 1 or 4 channels, or a one-pixel axis).
+    ///         Explicit unsupported modes raise ValueError. Non-RGB nearest
+    ///         samples floor(i * source_length / output_length) on each axis.
+    ///     antialias: Widen bicubic and Lanczos filters when downscaling.
+    ///         Has no effect on nearest or bilinear.
+    ///
+    /// Returns:
+    ///     A new image with the same channel count.
+    #[pyo3(signature = (width, height, interpolation=None, antialias=true),
+           text_signature = "($self, width, height, interpolation='bilinear', antialias=True)")]
     fn resize(
         &self,
         py: Python<'_>,
         width: usize,
         height: usize,
-        interpolation: &str,
+        #[pyo3(from_py_with = supplied_interpolation)] interpolation: Option<&str>,
         antialias: bool,
     ) -> PyResult<Self> {
+        use kornia_imgproc::interpolation::InterpolationMode::{Bilinear, Nearest};
+        use kornia_imgproc::resize::resize_fast_u8_aa;
+
         self.backing.ensure_host()?;
         self.require_u8("resize")?;
         let [src_h, src_w, c] = self.shape;
-        if c == 3 {
-            // One-copy path: borrow src zero-copy, allocate dst once, write
-            // directly.  The old path went src → PyArray → owned, wasting a copy.
-            let src = unsafe { self.borrow_self::<u8, 3>().map_err(to_pyerr)? };
-            let interp = parse_interpolation(interpolation)?;
-            let out_size = ImageSize { width, height };
-            self.run_into_owned_u8::<3, _>(py, out_size, |dst| {
-                kornia_imgproc::resize::resize_fast_rgb_aa(&src, dst, interp, antialias)
-            })
-        } else {
-            let out = resize_nearest(self.u8_elems()?, src_h, src_w, height, width, c)?;
-            self.wrap_vec(py, out, height, width, c)
+        let name = interpolation.unwrap_or("bilinear");
+        let mode = parse_interpolation(name)?;
+        let single_axis = src_h < 2 || src_w < 2;
+        if c != 3 {
+            if (src_h == 0 || src_w == 0) && height != 0 && width != 0 {
+                return Err(value_err("resize: cannot resize an empty image"));
+            }
+            // The shared nearest kernel samples pixel centers. Preserve the
+            // original non-RGB coordinates, including for arbitrary channels.
+            let legacy_default = interpolation.is_none() && (!matches!(c, 1 | 4) || single_axis);
+            if mode == Nearest || legacy_default {
+                let out = resize_nearest(self.u8_elems()?, src_h, src_w, height, width, c)?;
+                return self.wrap_vec(py, out, height, width, c);
+            }
+        }
+
+        let size = ImageSize { width, height };
+        match c {
+            1 | 4 if mode == Bilinear && single_axis => Err(value_err(
+                "resize: bilinear requires at least 2 pixels per source axis",
+            )),
+            1 => self.transform_into_owned_u8::<1, _>(py, size, |s, d| {
+                resize_fast_u8_aa(s, d, mode, antialias)
+            }),
+            3 => self.transform_into_owned_u8::<3, _>(py, size, |s, d| {
+                resize_fast_u8_aa(s, d, mode, antialias)
+            }),
+            4 => self.transform_into_owned_u8::<4, _>(py, size, |s, d| {
+                resize_fast_u8_aa(s, d, mode, antialias)
+            }),
+            _ => Err(value_err(format!(
+                "resize: {name} does not support {c} channels; use nearest"
+            ))),
         }
     }
 

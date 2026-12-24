@@ -19,7 +19,7 @@ def test_resize():
 
 
 def test_image_resize_nearest_non_rgb_matches_reference():
-    """`Image.resize` on non-3-channel u8 images uses the generic nearest path;
+    """`Image.resize` with explicit nearest on non-RGB u8 images uses the generic nearest path;
     it must match `src[min(y*src_h//dst_h, src_h-1), min(x*src_w//dst_w, src_w-1)]`."""
     from kornia_rs.image import Image
 
@@ -32,7 +32,7 @@ def test_image_resize_nearest_non_rgb_matches_reference():
         ((16, 9, 1), (33, 31)),
     ]:
         src = rng.integers(0, 256, (sh, sw, c), dtype=np.uint8)
-        got = Image(src).resize(dw, dh).numpy()
+        got = Image(src).resize(dw, dh, interpolation="nearest").numpy()
         ys = np.minimum(np.arange(dh) * sh // dh, sh - 1)
         xs = np.minimum(np.arange(dw) * sw // dw, sw - 1)
         want = src[ys][:, xs]
