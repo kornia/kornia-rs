@@ -7,7 +7,7 @@ use kornia_image::{Image, ImageError, ImageSize};
 /// single-threaded and the threaded path, and add to what `hist` holds.
 #[test]
 fn compute_histogram_matches_per_pixel_binning() -> Result<(), ImageError> {
-    for (width, height) in [(1, 1), (3, 1), (67, 43), (2053, 2049)] {
+    for (width, height) in [(1, 1), (3, 1), (67, 43), (1031, 1021)] {
         let data: Vec<u8> = (0..width * height)
             .map(|i| ((i * i * 31 + i / width * 11) % 256) as u8)
             .collect();
@@ -18,7 +18,7 @@ fn compute_histogram_matches_per_pixel_binning() -> Result<(), ImageError> {
         let image = Image::<u8, 1>::new(ImageSize { width, height }, data)?;
 
         // Every bin count on the small images, a few on the threaded one.
-        let step = if width > 2000 { 51 } else { 1 };
+        let step = if width > 1000 { 51 } else { 1 };
         for num_bins in (1..=256).step_by(step) {
             let scale = 256.0 / num_bins as f32;
             let mut expected = vec![5; num_bins];

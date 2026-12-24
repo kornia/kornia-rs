@@ -100,7 +100,7 @@ fn bench_adaptive_mean(c: &mut Criterion) {
 /// Compare Otsu thresholding in kornia and OpenCV.
 ///
 /// `mixed` changes level at every pixel, `constant` has one level. Set
-/// `RAYON_NUM_THREADS=1` so that kornia also uses one thread above 4 megapixels.
+/// `RAYON_NUM_THREADS=1` so that kornia also uses one thread above 1,048,576 pixels.
 fn bench_otsu(c: &mut Criterion) {
     core::set_num_threads(1).unwrap();
     core::set_use_opencl(false).unwrap();

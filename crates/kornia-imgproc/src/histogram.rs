@@ -1,3 +1,4 @@
+use crate::color::kernel_common::PAR_THRESHOLD;
 use crate::parallel::{current_num_threads, prelude::*};
 use kornia_image::{Image, ImageError};
 
@@ -71,13 +72,10 @@ pub fn compute_histogram(
     Ok(())
 }
 
-/// Images below this many pixels are counted on the calling thread. Waking the
-/// workers can cost about a millisecond, as long as counting 3 million pixels.
-const SERIAL_HISTOGRAM_PIXELS: usize = 4 * 1024 * 1024;
-
-/// Number of pixels at each of the 256 levels.
+/// Number of pixels at each of the 256 levels. Images below [`PAR_THRESHOLD`]
+/// pixels are counted on the calling thread.
 fn count_levels(pixels: &[u8]) -> [usize; 256] {
-    if pixels.len() < SERIAL_HISTOGRAM_PIXELS {
+    if pixels.len() < PAR_THRESHOLD {
         return count_levels_serial(pixels);
     }
     pixels

@@ -104,6 +104,31 @@ fn threshold_binary_large_image_matches_per_value_rule() -> Result<(), ImageErro
     Ok(())
 }
 
+/// NaN is not above any threshold, so it becomes 0. The sizes are below and
+/// above `PAR_THRESHOLD`.
+#[test]
+fn threshold_binary_f32_maps_nan_to_zero() -> Result<(), ImageError> {
+    for (width, height) in [(67, 43), (1031, 1021)] {
+        let data: Vec<f32> = (0..width * height)
+            .map(|i| match i % 5 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                _ => (i * 7 % 251) as f32 / 251.0,
+            })
+            .collect();
+        let expected: Vec<f32> = data
+            .iter()
+            .map(|&v| if !v.is_nan() && v > 0.5 { 2.0 } else { 0.0 })
+            .collect();
+        let src = Image::<f32, 1>::new([width, height].into(), data)?;
+        let mut dst = Image::from_size_val(src.size(), 9.0)?;
+        threshold_binary(&src, &mut dst, 0.5, 2.0)?;
+        assert!(dst.as_slice() == expected, "{width}x{height}");
+    }
+    Ok(())
+}
+
 #[test]
 fn otsu_accepts_empty_images() -> Result<(), ImageError> {
     for size in [[0, 5], [5, 0], [0, 0]] {

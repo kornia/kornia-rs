@@ -11,12 +11,6 @@ use crate::parallel;
 /// Number of levels of a `u8` pixel.
 const NUM_LEVELS: usize = 256;
 
-/// Images below this many bytes are thresholded on the calling thread. Waking
-/// the workers can cost about a millisecond, longer than the comparison takes.
-/// `par_strip_dispatch` also keeps fewer than 1,048,576 values on one thread, so
-/// the limit is 8 MiB for 8-byte types.
-const SERIAL_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
-
 /// Adaptive mean binary thresholding for grayscale `u8` images.
 ///
 /// Compares each pixel with the rounded mean of its centred square window
@@ -201,12 +195,8 @@ where
         }
     };
     let (src, dst) = (src.as_slice(), dst.as_slice_mut());
-    if size_of_val(src) < SERIAL_THRESHOLD_BYTES {
-        kernel(src, dst, src.len());
-    } else {
-        // The rule is per value, so split by value and not by pixel.
-        par_strip_dispatch(src, dst, src.len(), 1, 1, kernel);
-    }
+    // The rule is per value, so split by value and not by pixel.
+    par_strip_dispatch(src, dst, src.len(), 1, 1, kernel);
 
     Ok(())
 }
@@ -565,7 +555,8 @@ pub fn compute_otsu_threshold(src: &Image<u8, 1>) -> Result<u8, ImageError> {
 ///
 /// # Returns
 ///
-/// The threshold that was applied.
+/// The threshold that was applied. A constant image gets threshold 0, so every
+/// pixel becomes `max_value`, or 0 if the image is all 0.
 ///
 /// # Errors
 ///
