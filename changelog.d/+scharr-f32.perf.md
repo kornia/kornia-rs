@@ -1,0 +1,1 @@
+`scharr` on `f32` images is faster with the same output values: at 1080p on an Apple M5, 29x for gray and 12x for RGB images on 10 threads (gray: 10.7 ms to 0.37 ms), and 2.8-8.3x on one thread. It now uses the same one-pass gradient-magnitude kernel as `sobel`.

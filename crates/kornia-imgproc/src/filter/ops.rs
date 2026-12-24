@@ -238,9 +238,16 @@ pub fn sobel<const C: usize>(
 ///
 /// * `src` - The source image with shape (H, W, C).
 /// * `dst` - The destination image with shape (H, W, C).
-/// * `kernel_size` - The size of the kernel (kernel_x, kernel_y).
+/// * `kernel_size` - The kernel size; must be 3.
 ///
-/// PRECONDITION: `src` and `dst` must have the same shape.
+/// # Errors
+///
+/// * [`ImageError::InvalidKernelLength`] if `kernel_size` is not 3.
+/// * [`ImageError::InvalidImageSize`] if the sizes of host images `src` and
+///   `dst` differ.
+/// * With the `cuda` feature: [`ImageError::MixedResidency`] if one image is
+///   on the host and the other on a device, and the CUDA path's errors for
+///   device images.
 pub fn scharr<const C: usize>(
     src: &Image<f32, C>,
     dst: &mut Image<f32, C>,
@@ -252,21 +259,7 @@ pub fn scharr<const C: usize>(
         src, dst, &kernel_x, &kernel_y, stream
     ));
 
-    let mut gx = Image::<f32, C>::from_size_val(src.size(), 0.0)?;
-    separable_filter(src, &mut gx, &kernel_x, &kernel_y)?;
-
-    let mut gy = Image::<f32, C>::from_size_val(src.size(), 0.0)?;
-    separable_filter(src, &mut gy, &kernel_y, &kernel_x)?;
-
-    dst.as_slice_mut()
-        .iter_mut()
-        .zip(gx.as_slice().iter())
-        .zip(gy.as_slice().iter())
-        .for_each(|((dst, &gx), &gy)| {
-            *dst = (gx * gx + gy * gy).sqrt();
-        });
-
-    Ok(())
+    gradient_magnitude_f32::<C, 3>(src, dst, &kernel_x, &kernel_y)
 }
 
 /// Blur an image using a box blur filter multiple times to achieve a near gaussian blur
