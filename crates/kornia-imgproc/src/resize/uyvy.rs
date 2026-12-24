@@ -59,6 +59,9 @@ const STACK_TAPS: usize = 32;
 /// is empty and `dst` is not, or if `interpolation` is `Bilinear` and `src` is
 /// smaller than 4x2 (each plane needs two samples per axis).
 ///
+/// Returns [`ImageError::InvalidImageShape`] if the rows between the two passes
+/// of `Bicubic` or `Lanczos` cannot be allocated; `dst` is then unspecified.
+///
 /// # Example
 ///
 /// ```

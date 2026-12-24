@@ -195,11 +195,12 @@ mod tests {
     fn zeroed_i16_reports_sizes_it_cannot_allocate() -> Result<(), ImageError> {
         assert_eq!(zeroed_i16(3, 5)?, vec![0i16; 15]);
         assert!(zeroed_i16(0, 5)?.is_empty());
-        // Overflows usize, overflows isize in bytes, 3/8 of the address space.
+        // The last size fits a layout, so the allocator has to refuse it.
         for (rows, row_len) in [
             (usize::MAX, 2),
             (usize::MAX / 2, 1),
-            (usize::MAX / 8 * 3 / 2, 1),
+            #[cfg(target_pointer_width = "64")]
+            (usize::MAX / 8, 1),
         ] {
             assert!(matches!(
                 zeroed_i16(rows, row_len),
