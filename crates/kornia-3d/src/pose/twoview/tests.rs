@@ -2210,6 +2210,121 @@ fn two_view_on_a_plane_reports_the_ambiguous_homography() {
     }
 }
 
+/// Two views of one plane with ±1.7 px noise (σ = 1 px): 320 matches on the
+/// plane and 80 random outliers.
+fn very_noisy_plane_scene(seed: u64) -> Ry5Scene {
+    let scene = |lcg| plane_scene(lcg, 4.0, Vec3F64::new(-0.4, 0.05, 0.02), 1.7);
+    let (mut s, more) = (scene(seed), scene(seed + 1000));
+    s.x1.extend(more.x1);
+    s.x2.extend(more.x2);
+    s
+}
+
+/// With σ = 1 px the homography of a plane has only about half as many inliers
+/// as F, but it explains F's inliers within the noise, so it wins. F's own pose,
+/// returned before, is 66° to 83° off in translation direction on these scenes.
+#[test]
+fn two_view_picks_a_homography_that_explains_the_epipolar_inliers() {
+    for seed in [22, 23, 27, 32, 37] {
+        let s = very_noisy_plane_scene(seed);
+        let h_inliers = ransac_homography_for_model_selection(
+            &s.x1,
+            &s.x2,
+            &TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC,
+        )
+        .expect("homography")
+        .inlier_count;
+        let f_inliers = Fundamental7ptSolver::default()
+            .estimate(&s.x1, &s.x2, &s.k, &s.k)
+            .expect("fundamental matrix")
+            .inlier_count;
+        assert!((h_inliers as f64) < 0.7 * f_inliers as f64);
+
+        let result = TwoViewEstimator::default()
+            .estimate(&s.x1, &s.x2, &s.k, &s.k)
+            .expect("planar pose");
+        assert!(matches!(result.model, TwoViewModel::Homography(_)));
+        let rot_err = rot_err_deg(&result.rotation, &s.r);
+        let t_err = t_err_deg(&result.translation, &s.t);
+        assert!(
+            rot_err < 1.0 && t_err < 10.0,
+            "seed {seed}: {rot_err} deg, {t_err} deg"
+        );
+    }
+}
+
+/// The same noise on a general scene leaves the choice alone: no homography
+/// explains F's inliers when they lie at depths of 3–6 m.
+#[test]
+fn two_view_keeps_the_fundamental_matrix_on_a_very_noisy_general_scene() {
+    for seed in 0..5 {
+        let (x1, x2, _, _, k) = synthetic_two_view(300, 1.7, seed);
+        let result = TwoViewEstimator::default()
+            .estimate(&x1, &x2, &k, &k)
+            .expect("epipolar pose");
+        assert!(matches!(result.model, TwoViewModel::Fundamental(_)));
+    }
+}
+
+/// Only a fundamental matrix gets the second vote: a plane leaves two essential
+/// matrices, but a whole family of fundamental ones. Matches that are not
+/// numbers do not disturb the noise estimate.
+#[test]
+fn inliers_on_the_plane_count_for_a_fundamental_matrix_only() {
+    let mut s = very_noisy_plane_scene(22);
+    let h = ransac_homography_for_model_selection(
+        &s.x1,
+        &s.x2,
+        &TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC,
+    )
+    .expect("homography")
+    .model;
+    let fit = |solver: &dyn EpipolarSolver| {
+        solver
+            .estimate(&s.x1, &s.x2, &s.k, &s.k)
+            .expect("epipolar model")
+    };
+    let f = fit(&Fundamental7ptSolver::default());
+    let e = fit(&EssentialNister5ptSolver::default());
+
+    let on_plane = count_inliers_on_plane(&s.x1, &s.x2, &f, &h);
+    assert!(on_plane > 100, "{on_plane} inliers on the plane");
+    assert_eq!(count_inliers_on_plane(&s.x1, &s.x2, &e, &h), 0);
+
+    // A negative NaN sorts before every number.
+    let nan = Vec2F64::new(-f64::NAN, -f64::NAN);
+    s.x1.extend([nan; 400]);
+    s.x2.extend([nan; 400]);
+    assert_eq!(count_inliers_on_plane(&s.x1, &s.x2, &f, &h), on_plane);
+}
+
+/// The noise estimate finds σ from below and from above its starting gate of
+/// 0.5 px, with 40 % wrong matches spread over 0–100 px.
+#[test]
+fn noise_variance_ignores_wrong_matches() {
+    let mut lcg = 3;
+    let mut uniform = || lcg_next(&mut lcg);
+    for sigma in [0.05, 0.3, 1.0, 2.0] {
+        let residuals_sq = (0..4000)
+            .map(|i| {
+                let distance = if i % 5 < 2 {
+                    100.0 * uniform()
+                } else {
+                    let radius = (-2.0 * (1.0 - uniform()).ln()).sqrt();
+                    sigma * radius * (std::f64::consts::TAU * uniform()).cos()
+                };
+                distance * distance
+            })
+            .collect();
+        let measured = noise_variance(residuals_sq, 0.5).sqrt();
+        assert!(
+            (measured / sigma - 1.0).abs() < 0.15,
+            "σ = {sigma} px measured as {measured} px"
+        );
+    }
+    assert_eq!(noise_variance(Vec::new(), 0.5), 0.0);
+}
+
 /// Forward motion towards a plane with 240 wrong matches out of 400: the
 /// homography's two best poses tie, and enough wrong matches fit the epipolar
 /// model by chance to pass the off-plane count. Its pose is far from both tied

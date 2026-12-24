@@ -18,7 +18,8 @@
 //!         (NEON H-reproj scoring; stagnation early-exit @ 200 iters)
 //!     │   ────────────────────────────────────────────────────────────
 //!     ▼
-//! Model selection: H wins iff H_inliers > 0.8 × epipolar_inliers (planar scene);
+//! Model selection: H wins iff H_inliers > 0.8 × epipolar_inliers, or iff it
+//! explains > 0.8 of F's inliers within the match noise (planar scene);
 //! an H whose best poses tie falls back to the epipolar pose if that has
 //! support off the plane and agrees with one of the tied poses
 //!     │
@@ -740,7 +741,9 @@ impl TwoViewEstimator {
     };
 
     /// Default model-selection ratio in [`Self::builder`]: the homography wins
-    /// when its inlier count exceeds this fraction of the epipolar one.
+    /// when its inlier count, or the number of fundamental-matrix inliers it
+    /// explains within the match noise, exceeds this fraction of the epipolar
+    /// inlier count.
     pub const DEFAULT_HOMOGRAPHY_INLIER_RATIO: f64 = 0.8;
 
     /// Start a builder with default settings: 7-point fundamental solver with
@@ -805,7 +808,9 @@ impl TwoViewEstimatorBuilder {
     }
 
     /// Inlier-ratio threshold for preferring H over the epipolar model. The
-    /// homography wins iff `H_inliers > ratio * epipolar_inliers`.
+    /// homography wins iff `H_inliers > ratio * epipolar_inliers`, or iff it
+    /// explains more than `ratio * epipolar_inliers` of a fundamental matrix's
+    /// inliers within the match noise.
     pub fn homography_inlier_ratio(mut self, ratio: f64) -> Self {
         self.homography_inlier_ratio = ratio;
         self
@@ -1123,8 +1128,12 @@ impl TwoViewEstimator {
 
         let mut ambiguity = None;
         let mut tied_poses = Vec::new();
+        // On a plane F does not determine the pose, so a homography that also
+        // explains F's inliers wins although it has fewer of its own.
+        let needed = self.homography_inlier_ratio * (epi.inlier_count as f64);
         if let Some(h) = res_h.filter(|h| {
-            (h.inlier_count as f64) > self.homography_inlier_ratio * (epi.inlier_count as f64)
+            h.inlier_count as f64 > needed
+                || count_inliers_on_plane(x1, x2, &epi, &h.model) as f64 > needed
         }) {
             let homography = h.model;
             let candidate = Candidate {
@@ -1146,7 +1155,7 @@ impl TwoViewEstimator {
                         x2,
                         &epi.inliers,
                         &homography,
-                        self.homography_ransac.threshold,
+                        (OFF_PLANE_THRESHOLD_FACTOR * self.homography_ransac.threshold).powi(2),
                     );
                     if off_plane < MIN_FALLBACK_OFF_PLANE_INLIERS {
                         return Err(err);
@@ -1341,23 +1350,97 @@ fn poses_agree(r1: &Mat3F64, t1: &Vec3F64, r2: &Mat3F64, t2: &Vec3F64) -> bool {
 /// count as parallax.
 const OFF_PLANE_THRESHOLD_FACTOR: f64 = 2.0;
 
-/// Number of `epipolar_inliers` whose transfer error under `homography`
-/// exceeds [`OFF_PLANE_THRESHOLD_FACTOR`] times `homography_threshold` (in
-/// pixels): the epipolar support that the homography's plane does not explain.
+/// Number of `epipolar_inliers` whose squared transfer error under
+/// `homography` exceeds `cutoff_sq`: the epipolar support that the homography's
+/// plane does not explain.
 fn count_off_plane_inliers(
     x1: &[Vec2F64],
     x2: &[Vec2F64],
     epipolar_inliers: &[bool],
     homography: &Mat3F64,
-    homography_threshold: f64,
+    cutoff_sq: f64,
 ) -> usize {
     let h = coeffs(homography);
-    let cutoff_sq = (OFF_PLANE_THRESHOLD_FACTOR * homography_threshold).powi(2);
     x1.iter()
         .zip(x2)
         .zip(epipolar_inliers)
         .filter(|&((&a, &b), &inlier)| inlier && transfer::transfer(&h, a, b) > cutoff_sq)
         .count()
+}
+
+/// Squared transfer error, in units of the noise variance, that a match on the
+/// homography's plane stays below with 90 % probability.
+///
+/// With noise of variance σ² per coordinate in both images, the two components
+/// of the transfer error have variance 2σ² (at a scale near 1), and the 90 %
+/// quantile of χ² with two degrees of freedom is 4.605.
+///
+/// Measured with ORB matches on the recording of [`MAX_FALLBACK_ROTATION_DEG`]
+/// (3 seeds, 212 right and 354 wrong poses without this vote), and on 960
+/// synthetic views of a corner, 900 right without it:
+///
+/// - 90 %: 228 right and 229 wrong; corner 886 right.
+/// - 95 % (5.991): 249 right and 165 wrong; corner 859 right.
+///
+/// The corner's lost poses have too little motion for the homography's points
+/// to pass the parallax limit.
+const ON_PLANE_CUTOFF: f64 = 2.0 * 4.605;
+
+/// Number of the fundamental matrix's inliers that `homography` explains within
+/// the match noise.
+///
+/// The two inlier counts of the vote are not comparable on noisy matches: the
+/// homography's error has two components and F's has one, so with 1 px of noise
+/// the homography of a plane keeps too few inliers to win. This count looks at
+/// F's own inliers, with a distance that follows the noise.
+///
+/// Zero for an essential matrix: a plane leaves only two of them, and on flat
+/// recordings the count changed few of its poses.
+fn count_inliers_on_plane(
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    epi: &EpipolarFit,
+    homography: &Mat3F64,
+) -> usize {
+    let TwoViewModel::Fundamental(f) = &epi.model else {
+        return 0;
+    };
+    let f = coeffs(f);
+    let residuals_sq = x1
+        .iter()
+        .zip(x2)
+        .map(|(&a, &b)| sampson::sampson(&f, a, b))
+        .filter(|r| r.is_finite())
+        .collect();
+    let cutoff_sq = ON_PLANE_CUTOFF * noise_variance(residuals_sq, epi.residual_threshold);
+    let off_plane = count_off_plane_inliers(x1, x2, &epi.inliers, homography, cutoff_sq);
+    epi.inlier_count.saturating_sub(off_plane)
+}
+
+/// Variance of the match noise (px²) from the finite squared Sampson distances
+/// of all matches, wrong ones included.
+///
+/// σ is the scaled median distance within a gate of 2.5σ. The gate starts at
+/// `threshold` and follows σ, so noise well above the inlier threshold is still
+/// measured.
+fn noise_variance(mut residuals_sq: Vec<f64>, threshold: f64) -> f64 {
+    const MEDIAN_TO_SIGMA: f64 = 1.4826;
+    const GATE_SIGMAS: f64 = 2.5;
+    // Ten rounds end within 1 % of forty on 99.9 % of 12,811 estimates.
+    const ROUNDS: usize = 10;
+
+    residuals_sq.sort_unstable_by(f64::total_cmp);
+    let mut variance = 0.0;
+    let mut gate_sq = threshold * threshold;
+    for _ in 0..ROUNDS {
+        let inside = residuals_sq.partition_point(|&r| r <= gate_sq);
+        if inside == 0 {
+            break;
+        }
+        variance = MEDIAN_TO_SIGMA.powi(2) * residuals_sq[(inside - 1) / 2];
+        gate_sq = GATE_SIGMAS.powi(2) * variance;
+    }
+    variance
 }
 
 /// The two views shared by every candidate model of one
