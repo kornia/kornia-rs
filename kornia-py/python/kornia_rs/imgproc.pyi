@@ -89,7 +89,10 @@ def resize(
     A device ``Image`` (f32 3-channel, or u8 1/3/4-channel) runs on the GPU,
     bit-identical to the matching CPU path, and returns a device ``Image``.
     ``antialias`` shapes the u8 bicubic/lanczos kernels (CPU and GPU alike)
-    and is ignored for f32 and for nearest/bilinear."""
+    and is ignored for f32 and for nearest/bilinear.
+
+    Raises ``MemoryError`` if the CPU bicubic/lanczos kernels cannot allocate
+    their intermediate rows."""
     ...
 def warp_affine(
     image: np.ndarray | Image,

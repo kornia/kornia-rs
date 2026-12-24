@@ -161,8 +161,8 @@ pub(super) fn pack_xw_i16(xw: &[i32]) -> Vec<i16> {
 
 /// `rows * row_len` zeroed `i16` values for the horizontal pass.
 ///
-/// The size is source height times destination width, which can be far larger
-/// than either image, so a failed allocation is an error and not an abort. The
+/// The size can reach source height times destination width, far more than
+/// either image, so a failed allocation is an error and not an abort. The
 /// zeroing is left to the allocator, as `vec![0; n]` does: large buffers get
 /// untouched zero pages, and the parallel pass touches them first.
 pub(super) fn zeroed_i16(rows: usize, row_len: usize) -> Result<Vec<i16>, ImageError> {
@@ -195,8 +195,12 @@ mod tests {
     fn zeroed_i16_reports_sizes_it_cannot_allocate() -> Result<(), ImageError> {
         assert_eq!(zeroed_i16(3, 5)?, vec![0i16; 15]);
         assert!(zeroed_i16(0, 5)?.is_empty());
-        // Overflows usize, overflows isize in bytes, exceeds any address space.
-        for (rows, row_len) in [(usize::MAX, 2), (usize::MAX / 2, 1), (usize::MAX / 8, 1)] {
+        // Overflows usize, overflows isize in bytes, 3/8 of the address space.
+        for (rows, row_len) in [
+            (usize::MAX, 2),
+            (usize::MAX / 2, 1),
+            (usize::MAX / 8 * 3 / 2, 1),
+        ] {
             assert!(matches!(
                 zeroed_i16(rows, row_len),
                 Err(ImageError::InvalidImageShape(TensorError::StorageError(_)))
