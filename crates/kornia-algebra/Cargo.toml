@@ -17,6 +17,10 @@ name = "bench_linalg"
 
 [[bench]]
 harness = false
+name = "bench_lie_group"
+
+[[bench]]
+harness = false
 name = "bench_l2_line"
 required-features = ["std"]
 
