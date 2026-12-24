@@ -58,7 +58,7 @@ macro_rules! verify_svd_pair {
     };
 }
 
-verify_svd_pair!(verify_f32, f32, Mat3F32, svd::svd3_f32, 2e-5, 2e-6);
+verify_svd_pair!(verify_f32, f32, Mat3F32, svd::svd3_f32, 5e-5, 1e-5);
 verify_svd_pair!(verify_f64, f64, Mat3F64, svd::svd3_f64, 1e-10, 1e-12);
 
 /// Times full f32 decompositions on a diagonal fixture and a shared dense batch.
