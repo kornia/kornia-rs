@@ -200,7 +200,7 @@ resource.setrlimit(resource.RLIMIT_AS, (limit, resource.getrlimit(resource.RLIMI
 for call in (
     lambda: img.resize(60000, 1, "bicubic"),
     lambda: resize(data, (1, 60000), "lanczos"),
-    lambda: pre.run(data, 2, 60000, 1, 60000),
+    lambda: pre.run(data.ravel(), 2, 60000, 1, 60000),
 ):
     try:
         call()
