@@ -605,6 +605,37 @@ class TestColor:
         assert result == gray
 
 
+@pytest.mark.parametrize("channels, color_space", [(3, ColorSpace.Bgr), (4, ColorSpace.Bgra)])
+@pytest.mark.parametrize("adjust", [
+    pytest.param(lambda img: img.adjust_saturation(0.0), id="saturation"),
+    pytest.param(lambda img: img.adjust_hue(-0.2), id="hue"),
+    pytest.param(lambda img: ColorJitter()(img, params=dict(
+        brightness=0.1, contrast=0.8, saturation=1.4, hue=-0.2, order=[0, 2, 1, 3],
+    )), id="jitter-mixed"),
+    pytest.param(lambda img: ColorJitter()(img, params=dict(
+        brightness=0.1, contrast=0.8, saturation=1.0, hue=0.0, order=[0, 1],
+    )), id="jitter-linear"),
+])
+def test_bgr_adjustments_match_rgb(channels, color_space, adjust):
+    data = np.random.default_rng(42).integers(0, 256, (3, 7, channels), dtype=np.uint8)
+    if channels == 4:
+        data[0, :3, 3] = [0, 127, 255]
+    original = data.copy()
+    rgb = Image(data[..., 2::-1].copy())
+    img = Image(data, color_space=color_space)
+    expected = adjust(rgb)
+    result = adjust(img)
+
+    assert result.color_space == color_space
+    assert result.mode == img.mode
+    assert result.shape == img.shape
+    assert not np.shares_memory(result.data, data)
+    np.testing.assert_array_equal(result.data[..., :3], expected.data[..., ::-1])
+    if channels == 4:
+        np.testing.assert_array_equal(result.data[..., 3], original[..., 3])
+    np.testing.assert_array_equal(data, original)
+
+
 # --- Augmentation tests ---
 
 class TestColorJitter:

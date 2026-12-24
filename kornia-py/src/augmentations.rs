@@ -432,9 +432,10 @@ fn flush_linear(src: &[u8], dst: &mut [u8], b: f32, c: f32, m: f32) {
 
 /// Randomly change brightness, contrast, saturation, and hue.
 ///
-/// Saturation and hue require a uint8 RGB or RGBA image and raise
-/// ValueError for other channel counts. Brightness and contrast also
-/// support grayscale. Alpha is preserved and excluded from the contrast mean.
+/// Saturation and hue require a uint8 RGB, BGR, RGBA or BGRA image and
+/// raise ValueError for other channel counts. Brightness and contrast also
+/// support grayscale. The color space and alpha are preserved, and alpha
+/// is excluded from the contrast mean.
 ///
 /// Use ``sample()`` to pre-generate parameters (e.g. to apply the same
 /// jitter to an image and its mask), and ``last_params`` to inspect

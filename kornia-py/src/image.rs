@@ -930,19 +930,30 @@ impl PyImageApi {
         let channels = self.nchannels();
         if requires_rgb && !matches!(channels, 3 | 4) {
             return Err(value_err(format!(
-                "{method}: saturation and hue require 3 or 4 channels (RGB or RGBA), got {channels}"
+                "{method}: saturation and hue require 3 or 4 channels (RGB, BGR, RGBA or BGRA), got {channels}"
             )));
         }
-        if channels != 4 {
-            return self.wrap_u8_result(py, adjust(self.u8_elems()?, channels));
-        }
+        // Brightness and contrast are channel independent. Only reorder BGR
+        // when a saturation or hue operation needs RGB.
+        let from = match (channels, self.color_space) {
+            (3, ColorSpace::Bgr) if requires_rgb => ColorSpace::Bgr,
+            (4, ColorSpace::Bgra) if requires_rgb => ColorSpace::Bgra,
+            (4, _) => ColorSpace::Rgba,
+            _ => return self.wrap_u8_result(py, adjust(self.u8_elems()?, channels)),
+        };
 
         let adjusted = {
-            let rgba = self.as_numpy_u8(py)?;
-            let rgb = crate::color::rgb_from_rgba(py, rgba.bind(py).as_any(), None)?;
-            let rgb = rgb.bind(py).cast::<PyArray3<u8>>()?;
-            adjust(crate::pyutils::c_slice(rgb, method)?, 3)
+            let packed = dispatch_cvt(py, self, from, ColorSpace::Rgb)?;
+            adjust(packed.u8_elems()?, 3)
         };
+        if from == ColorSpace::Bgr {
+            // SAFETY: adjusted is a fresh, private array kept alive and
+            // unchanged until the read-only conversion completes.
+            let src = unsafe { numpy_as_image::<3>(py, &adjusted)? };
+            return self.run_into_owned_u8::<3, _>(py, src.size(), |dst| {
+                kornia_imgproc::color::bgr_from_rgb(&src, dst)
+            });
+        }
         let rgb = crate::pyutils::c_slice(adjusted.bind(py), method)?;
         self.filter_into_owned_u8::<4, _>(py, |src, dst| {
             for ((out, color), original) in dst
@@ -953,7 +964,12 @@ impl PyImageApi {
                 .zip(rgb.as_chunks::<3>().0)
                 .zip(src.as_slice().as_chunks::<4>().0)
             {
-                *out = [color[0], color[1], color[2], original[3]];
+                let [r, g, b] = *color;
+                *out = if from == ColorSpace::Bgra {
+                    [b, g, r, original[3]]
+                } else {
+                    [r, g, b, original[3]]
+                };
             }
             Ok(())
         })
@@ -3470,13 +3486,13 @@ impl PyImageApi {
         )
     }
 
-    /// Adjust the saturation of a uint8 RGB or RGBA image.
+    /// Adjust the saturation of a uint8 RGB, BGR, RGBA or BGRA image.
     ///
     /// Args:
     ///     factor: 1.0 keeps the original colors, 0.0 produces grayscale.
     ///
     /// Returns:
-    ///     A new image with unchanged alpha, if present.
+    ///     A new image with the same color space and unchanged alpha, if present.
     ///
     /// Raises:
     ///     ValueError: if the image is on CUDA or does not have 3 or 4 channels.
@@ -3490,13 +3506,13 @@ impl PyImageApi {
         })
     }
 
-    /// Rotate the hue of a uint8 RGB or RGBA image.
+    /// Rotate the hue of a uint8 RGB, BGR, RGBA or BGRA image.
     ///
     /// Args:
     ///     factor: Fraction of a full turn in [-0.5, 0.5].
     ///
     /// Returns:
-    ///     A new image with unchanged alpha, if present.
+    ///     A new image with the same color space and unchanged alpha, if present.
     ///
     /// Raises:
     ///     ValueError: if the image is on CUDA or does not have 3 or 4 channels.
