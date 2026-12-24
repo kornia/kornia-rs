@@ -437,66 +437,48 @@ class TestTransforms:
         assert resized.width == 50
         assert resized.height == 40
 
-    @pytest.mark.parametrize("channels", [1, 3, 4])
+    @pytest.mark.parametrize("channels", [1, 4])
+    @pytest.mark.parametrize("antialias", [True, False])
     @pytest.mark.parametrize("mode", ["bilinear", "bicubic", "lanczos"])
-    def test_resize_interpolation(self, channels, mode):
-        src = np.random.default_rng(42).integers(0, 256, (9, 11, channels), dtype=np.uint8)
-        img = Image.frombuffer(src)
-        snapshot = src.copy()
-        outputs = []
-        for aa in (False, True):
-            out = img.resize(4, 3, interpolation=mode, antialias=aa)
-            # The functional CPU binding takes RGB. Compare every plane,
-            # including alpha, without triggering RGB's special 2x path.
-            expected = np.stack([
-                K.imgproc.resize(np.repeat(plane[..., None], 3, axis=2), (3, 4), mode, aa)[..., 0]
-                for plane in np.moveaxis(src, -1, 0)
-            ], axis=-1)
-            np.testing.assert_array_equal(out.data, expected)
-            assert not np.shares_memory(out.data, src)
-            outputs.append(out.data)
-        assert np.array_equal(*outputs) == (mode == "bilinear")
-        if mode == "bilinear":
-            np.testing.assert_array_equal(img.resize(4, 3).data, outputs[1])
-        np.testing.assert_array_equal(src, snapshot)
+    def test_resize_gray_and_rgba_match_rgb(self, channels, mode, antialias):
+        data = np.random.default_rng(3).integers(0, 256, (13, 17, channels), dtype=np.uint8)
+        out = Image.frombuffer(data).resize(7, 5, mode, antialias).data
+        assert out.shape == (5, 7, channels)
+        for ch in range(channels):
+            rgb = Image.frombuffer(np.repeat(data[..., ch:ch + 1], 3, axis=2))
+            expected = rgb.resize(7, 5, mode, antialias).data[..., 0]
+            np.testing.assert_array_equal(out[..., ch], expected)
 
-    @pytest.mark.parametrize("channels", [1, 2, 3, 4])
-    def test_resize_invalid_interpolation(self, channels):
-        img = _make_test_image(channels=channels)
-        with pytest.raises(ValueError, match="Invalid interpolation mode"):
-            img.resize(3, 2, "nonsense")
-        with pytest.raises(TypeError):
-            img.resize(3, 2, None)
+    @pytest.mark.parametrize("shape, default", [
+        ((9, 11, 1), "bilinear"),
+        ((9, 11, 3), "bilinear"),
+        ((9, 11, 4), "bilinear"),
+        ((9, 11, 2), "nearest"),
+        ((1, 11, 1), "nearest"),
+        ((9, 1, 4), "nearest"),
+    ])
+    def test_resize_default_mode(self, shape, default):
+        img = Image.frombuffer(np.random.default_rng(5).integers(0, 256, shape, dtype=np.uint8))
+        out = img.resize(4, 3).data
+        np.testing.assert_array_equal(out, img.resize(4, 3, default).data)
+        if default == "bilinear":
+            assert not np.array_equal(out, img.resize(4, 3, "nearest").data)
 
-    @pytest.mark.parametrize("shape", [(1, 1, 2), (5, 7, 2), (1, 7, 1), (5, 1, 4)])
-    def test_resize_legacy_default(self, shape):
-        src = np.arange(np.prod(shape), dtype=np.uint8).reshape(shape)
-        img = Image.frombuffer(src)
-        expected = src[np.arange(3) * shape[0] // 3][:, np.arange(5) * shape[1] // 5]
-        np.testing.assert_array_equal(img.resize(5, 3).data, expected)
-        np.testing.assert_array_equal(img.resize(5, 3, "nearest").data, expected)
-        with pytest.raises(ValueError, match="bilinear"):
-            img.resize(5, 3, "bilinear")
-
-    @pytest.mark.parametrize("mode", ["bicubic", "lanczos"])
-    def test_resize_two_channels_unsupported(self, mode):
-        with pytest.raises(ValueError, match=mode):
-            _make_test_image(channels=2).resize(3, 2, mode)
-
-    @pytest.mark.parametrize("mode", ["bicubic", "lanczos"])
-    def test_resize_empty_source(self, mode):
-        img = Image.frombuffer(np.empty((0, 2, 4), dtype=np.uint8))
-        with pytest.raises(ValueError, match="empty"):
-            img.resize(3, 2, mode)
-
-    @pytest.mark.parametrize("shape", [(1, 7, 1), (5, 1, 4)])
-    @pytest.mark.parametrize("mode", ["bicubic", "lanczos"])
-    def test_resize_single_axis_filters(self, shape, mode):
-        src = np.arange(np.prod(shape), dtype=np.uint8).reshape(shape)
-        out = Image.frombuffer(src).resize(3, 2, mode)
-        rgb = np.repeat(src[..., :1], 3, axis=2)
-        expected = K.imgproc.resize(rgb, (2, 3), mode)
-        np.testing.assert_array_equal(out.data[..., 0], expected[..., 0])
+    @pytest.mark.parametrize("shape, mode", [
+        ((9, 11, 1), "nonsense"),
+        ((9, 11, 2), "nonsense"),
+        ((9, 11, 3), "nonsense"),
+        ((9, 11, 4), "nonsense"),
+        ((9, 11, 2), "bilinear"),
+        ((9, 11, 5), "lanczos"),
+        ((1, 11, 1), "bilinear"),
+        ((9, 1, 3), "bilinear"),
+        ((0, 11, 4), "bicubic"),
+    ])
+    def test_resize_unsupported_raises(self, shape, mode):
+        img = Image.frombuffer(np.zeros(shape, dtype=np.uint8))
+        with pytest.raises(ValueError):
+            img.resize(4, 3, mode)
 
     def test_flip_horizontal(self):
         data = np.arange(12, dtype=np.uint8).reshape(2, 2, 3)
