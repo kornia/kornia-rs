@@ -57,22 +57,15 @@ import sys
 import cv2
 import numpy as np
 
+from correctness_helpers import ramp, report
+
 RESIZE_BIN = "./target/release/examples/dump_cuda_resize"
 WARP_BIN   = "./target/release/examples/dump_cuda_warp_affine"
 MORPH_BIN  = "./target/release/examples/dump_cuda_morphology"
 
-PASS = "\033[32m✅ PASS\033[0m"
-FAIL = "\033[31m❌ FAIL\033[0m"
-INFO = "\033[33m⚠  INFO\033[0m"
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def ramp(n_elements: int) -> np.ndarray:
-    """Same ramp as the Rust examples: arange(N) / (N-1), f32."""
-    return (np.arange(n_elements, dtype=np.float64) / max(n_elements - 1, 1)).astype(np.float32)
-
 
 def run_rust_resize(mode: str, sw: int, sh: int, dw: int, dh: int) -> np.ndarray:
     out = subprocess.run(
@@ -106,35 +99,6 @@ def run_rust_morphology(operation: str, w: int, h: int) -> dict:
 def rotation_matrix_cv(w: int, h: int, angle_deg: float) -> np.ndarray:
     cx, cy = w / 2.0, h / 2.0
     return cv2.getRotationMatrix2D((cx, cy), angle_deg, 1.0)
-
-
-def report(label: str, gpu: np.ndarray, ref: np.ndarray, tol: float | None,
-           interior_only: bool = False) -> bool:
-    """Compare gpu vs ref, report stats, return True if within tol."""
-    if interior_only:
-        h, w = gpu.shape[:2]
-        m = max(1, int(min(h, w) * 0.1))
-        gpu_c = gpu[m:h-m, m:w-m]
-        ref_c = ref[m:h-m, m:w-m]
-        tag = " (interior)"
-    else:
-        gpu_c, ref_c, tag = gpu, ref, ""
-
-    diff = np.abs(gpu_c.astype(np.float64) - ref_c.astype(np.float64))
-    max_err = float(diff.max())
-    mean_err = float(diff.mean())
-
-    if tol is None:
-        status = INFO
-        verdict = f"max={max_err:.2e}  mean={mean_err:.2e}{tag}  (report only)"
-        ok = True
-    else:
-        ok = max_err <= tol
-        status = PASS if ok else FAIL
-        verdict = f"max={max_err:.2e}  mean={mean_err:.2e}{tag}  tol={tol:.0e}"
-
-    print(f"  {status}  {label:<48}  {verdict}")
-    return ok
 
 
 # ---------------------------------------------------------------------------
