@@ -174,6 +174,20 @@ def test_two_view_pose_rejects_bad_intrinsics():
         K.k3d.two_view_estimate(pts1, pts2, bad_k)
 
 
+def test_two_view_pose_reports_a_camera_that_only_turns():
+    """A turn by 5° without motion raises, and says so, instead of returning a translation."""
+    pts1 = np.random.default_rng(0).uniform([50.0, 50.0], [650.0, 450.0], (100, 2))
+    a = np.radians(5.0)
+    turn = np.array([[np.cos(a), 0.0, np.sin(a)], [0.0, 1.0, 0.0], [-np.sin(a), 0.0, np.cos(a)]])
+    rays = np.linalg.solve(K_MH01, np.column_stack([pts1, np.ones(len(pts1))]).T)
+    pts2 = K_MH01 @ turn @ rays
+    pts2 = (pts2[:2] / pts2[2]).T.copy()
+    with pytest.raises(ValueError, match="only turned"):
+        K.k3d.two_view_estimate(pts1, pts2, K_MH01)
+    with pytest.raises(ValueError, match="only turned"):
+        K.k3d.TwoViewEstimator().estimate(pts1, pts2, K_MH01)
+
+
 # ---------------------------------------------------------------------------
 # TwoViewEstimator pyclass — mirrors the Rust trait/builder API.
 # ---------------------------------------------------------------------------

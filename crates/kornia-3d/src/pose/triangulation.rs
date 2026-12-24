@@ -47,11 +47,11 @@ pub struct TriangulationConfig {
     /// Maximum ratio of second-best / best cheirality counts across the 4
     /// essential-decomposition candidates. If the runner-up retains at least
     /// this fraction of the winner's cheirality inliers the decomposition is
-    /// ambiguous (near-degenerate motion: pure rotation, planar scene, or
-    /// very low parallax), and `two_view_estimate` returns
-    /// `TwoViewError::AmbiguousCheirality` instead of silently committing to a
-    /// pose that two candidates score equally well. When a homography is
-    /// ambiguous, its poses above this fraction of the best count are compared
+    /// ambiguous (a planar scene or very low parallax), and `two_view_estimate`
+    /// returns `TwoViewError::AmbiguousCheirality` instead of silently committing
+    /// to a pose that two candidates score equally well (a camera that only
+    /// turns has its own error, `TwoViewError::PureRotation`). When a homography
+    /// is ambiguous, its poses above this fraction of the best count are compared
     /// by the matches they explain: one with a clear lead can be returned, and only
     /// they can confirm the fallback to the epipolar pose. Set to 1.0 to disable.
     /// Default 0.7 follows ORB-SLAM3's `Initializer::ReconstructF` rule.

@@ -2306,36 +2306,193 @@ fn two_view_does_not_break_a_tie_by_chance() {
     }
 }
 
-/// Where the matches only one of the two valid poses explains favour the right
-/// one by three standard deviations, it is returned.
+/// A wall with some relief (a share of its distance), seen by a camera that
+/// moves mostly towards it: 480 matches with ±0.2 px of noise.
+fn relief_scene(mut lcg: u64, relief: f64) -> Ry5Scene {
+    let t = Vec3F64::new(0.15, 0.0, 0.4);
+    let Ry5Scene { r, k, .. } = plane_scene(0, 3.0, t, 0.0);
+    let k_inv = k.inverse();
+    let mut noise = |size: f64| size * (2.0 * lcg_next(&mut lcg) - 1.0);
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    for _ in 0..480 {
+        let ray = k_inv * Vec3F64::new(500.0 + noise(400.0), 400.0 + noise(300.0), 1.0);
+        let depth = 5.0 / (1.0 - 0.2 * ray.x - 0.1 * ray.y) * (1.0 + noise(relief));
+        for (p, x) in [(ray, &mut x1), (r * (ray * depth) + t, &mut x2)] {
+            let q = k * p;
+            x.push(Vec2F64::new(q.x / q.z + noise(0.2), q.y / q.z + noise(0.2)));
+        }
+    }
+    Ry5Scene { x1, x2, r, t, k }
+}
+
+/// With 2.5 % of relief all matches stay within 2 px of the homography, so the
+/// epipolar pose cannot stand in, but only the right one of the two valid poses
+/// explains the outer ones. It is returned, and the epipolar pose, which is close
+/// and explains as many, does not veto it.
 #[test]
 fn two_view_breaks_a_tie_the_matches_decide() {
-    for seed in [174, 305, 342, 392] {
-        let s = plane_scene(seed, 3.0, Vec3F64::new(0.15, 0.0, 0.4), 0.7);
+    for seed in 0..4 {
+        let s = relief_scene(seed, 0.025);
         let result = TwoViewEstimator::default()
             .estimate(&s.x1, &s.x2, &s.k, &s.k)
             .expect("planar pose");
+        assert!(matches!(result.model, TwoViewModel::Homography(_)));
         let t_err = t_err_deg(&result.translation, &s.t);
         assert!(t_err < 2.0, "seed {seed}: {t_err} deg");
     }
 }
 
-/// A camera that only turns, σ = 1 px: every translation explains the matches,
-/// so the one that comes with F's pose means nothing and the estimate fails.
+/// A camera drives towards a wall with some posts in front of it, and a truck
+/// crosses. The homography follows the wall and wins; its two valid poses tie,
+/// and the posts decide between them. But the truck's pose explains more matches
+/// than the wall's and is another one, so the estimate reports the ambiguity.
 #[test]
-fn two_view_fails_when_the_camera_only_turns() {
-    for seed in [0, 1, 9, 12, 13] {
-        let s = very_noisy_plane_scene(seed, Vec3F64::new(0.0, 0.0, 0.0));
+fn two_view_reports_two_different_poses_that_explain_as_many_matches() {
+    let motion = |turn_deg: f64, t: Vec3F64| {
+        let (s, c) = turn_deg.to_radians().sin_cos();
+        let r = Mat3F64::from_cols_array(&[c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c]);
+        (r, t)
+    };
+    let camera = motion(3.0, Vec3F64::new(0.15, 0.0, -0.4));
+    let truck = motion(-2.0, Vec3F64::new(-0.4, 0.1, 0.0));
+    let k = Mat3F64::from_cols_array(&[1000.0, 0.0, 0.0, 0.0, 1000.0, 0.0, 500.0, 400.0, 1.0]);
+    let mut lcg = 1;
+    let mut noise = |size: f64| size * (2.0 * lcg_next(&mut lcg) - 1.0);
+    let (mut x1, mut x2) = (Vec::new(), Vec::new());
+    for i in 0..910 {
+        let (u, v) = (noise(1.0), noise(1.0));
+        let (p, (r, t)) = match i {
+            0..400 => (
+                Vec3F64::new(2.0 * u, 1.5 * v, 5.0 + 0.4 * u + 0.15 * v),
+                camera,
+            ),
+            400..440 => (Vec3F64::new(1.4 * u, v, 3.5 + noise(0.3)), camera),
+            _ => (Vec3F64::new(u, 0.8 * v, 3.0 + noise(0.5)), truck),
+        };
+        for (p, x) in [(p, &mut x1), (r * p + t, &mut x2)] {
+            let q = k * p;
+            x.push(Vec2F64::new(q.x / q.z + noise(0.2), q.y / q.z + noise(0.2)));
+        }
+    }
+    let result = TwoViewEstimator::builder()
+        .epipolar_solver(EssentialNister5ptSolver::default())
+        .build()
+        .estimate(&x1, &x2, &k, &k);
+    assert!(
+        matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
+        "expected AmbiguousCheirality, got {result:?}"
+    );
+}
+
+/// A camera that only turns has its own error. At σ = 1 px F has a pose, but
+/// every translation explains the matches as well. Without noise the homography
+/// wins and has no pose at all.
+#[test]
+fn two_view_reports_a_camera_that_only_turns() {
+    let still = Vec3F64::new(0.0, 0.0, 0.0);
+    let assert_turn = |s: &Ry5Scene| {
+        let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
+        assert!(
+            matches!(result, Err(TwoViewError::PureRotation)),
+            "expected PureRotation, got {result:?}"
+        );
+    };
+    for seed in [1, 4, 12, 22] {
+        let s = very_noisy_plane_scene(seed, still);
         let without_h = TwoViewEstimator::builder()
             .homography_inlier_ratio(f64::INFINITY)
             .build()
             .estimate(&s.x1, &s.x2, &s.k, &s.k);
         assert!(without_h.is_ok(), "seed {seed}: expected F's pose");
+        assert_turn(&s);
+    }
+    assert_turn(&plane_scene(0, 4.0, still, 0.0));
+}
 
-        let result = TwoViewEstimator::default().estimate(&s.x1, &s.x2, &s.k, &s.k);
+/// Eight exact matches of a camera that moves: no lead can reach three standard
+/// deviations, but the pose explains all of them and a turn at most one.
+#[test]
+fn two_view_keeps_the_pose_of_a_few_exact_matches() {
+    let ransac = RansacParams {
+        min_inliers: 8,
+        ..RansacParams::default()
+    };
+    for seed in 0..5 {
+        let (x1, x2, r, t, k) = synthetic_two_view(8, 0.0, seed);
+        // The test for a turn needs a homography, whatever it explains.
+        let result = TwoViewEstimator::builder()
+            .epipolar_solver(Fundamental7ptSolver { ransac })
+            .homography_ransac(RansacParams {
+                min_inliers: 4,
+                ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
+            })
+            .build()
+            .estimate(&x1, &x2, &k, &k)
+            .expect("exact pose");
+        assert!(rot_err_deg(&result.rotation, &r) < 0.1, "seed {seed}");
+        assert!(t_err_deg(&result.translation, &t) < 0.1, "seed {seed}");
+    }
+}
+
+/// Two different cameras and thresholds of 0.9 px and 1.8 px instead of 0.5 px
+/// and 1 px: the comparison of the poses and the test for a turn need the right
+/// camera for each view and the epipolar solver's threshold.
+#[test]
+fn two_view_compares_poses_of_two_different_cameras() {
+    let k2 = Mat3F64::from_cols_array(&[1500.0, 0.0, 0.0, 0.0, 1400.0, 0.0, 700.0, 500.0, 1.0]);
+    let estimate = |s: &Ry5Scene| {
+        let to_camera_2 =
+            |p: &Vec2F64| Vec2F64::new(1.5 * (p.x - 500.0) + 700.0, 1.4 * (p.y - 400.0) + 500.0);
+        let x2: Vec<_> = s.x2.iter().map(to_camera_2).collect();
+        let ransac = RansacParams {
+            threshold: 0.9,
+            ..RansacParams::default()
+        };
+        TwoViewEstimator::builder()
+            .epipolar_solver(Fundamental7ptSolver { ransac })
+            .homography_ransac(RansacParams {
+                threshold: 1.8,
+                ..TwoViewEstimator::DEFAULT_HOMOGRAPHY_RANSAC
+            })
+            .build()
+            .estimate(&s.x1, &x2, &s.k, &k2)
+    };
+
+    // Much noise: the homography's pose explains more matches than F's.
+    let t = Vec3F64::new(-0.4, 0.05, 0.02);
+    for seed in [2, 13, 20, 22] {
+        let mut s = plane_scene(seed, 4.0, t, 2.5);
+        let more = plane_scene(seed + 1000, 4.0, t, 2.5);
+        s.x1.extend(more.x1);
+        s.x2.extend(more.x2);
+        let result = estimate(&s).expect("planar pose");
+        assert!(matches!(result.model, TwoViewModel::Homography(_)));
+        let rot_err = rot_err_deg(&result.rotation, &s.r);
+        let t_err = t_err_deg(&result.translation, &s.t);
         assert!(
-            matches!(result, Err(TwoViewError::RansacFailure)),
-            "seed {seed}: expected RansacFailure, got {result:?}"
+            rot_err < 1.0 && t_err < 10.0,
+            "seed {seed}: {rot_err} deg, {t_err} deg"
+        );
+    }
+
+    // Both valid poses explain all matches within 0.9 px. Within 0.5 px one of
+    // them would have a clear lead.
+    for seed in 0..4 {
+        let result = estimate(&relief_scene(seed, 0.02));
+        assert!(
+            matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
+            "seed {seed}: expected AmbiguousCheirality, got {result:?}"
+        );
+    }
+
+    // After 3 cm of motion a turn explains the matches within 0.9 px, but not
+    // within 0.5 px.
+    for seed in 0..4 {
+        let t = Vec3F64::new(-0.03, 0.0, 0.0);
+        let result = estimate(&plane_scene(seed, 4.0, t, 0.0));
+        assert!(
+            matches!(result, Err(TwoViewError::PureRotation)),
+            "seed {seed}: expected PureRotation, got {result:?}"
         );
     }
 }
@@ -2345,7 +2502,7 @@ fn two_view_fails_when_the_camera_only_turns() {
 /// has a pose.
 #[test]
 fn two_view_keeps_the_failure_of_the_fundamental_matrix() {
-    for seed in [0, 10, 21, 23, 28] {
+    for seed in [0, 26, 62, 71, 90] {
         let s = very_noisy_plane_scene(seed, Vec3F64::new(-0.1, 0.02, 0.0));
         let estimate = |ratio: f64| {
             let estimator = TwoViewEstimator::builder().homography_inlier_ratio(ratio);
@@ -2360,18 +2517,41 @@ fn two_view_keeps_the_failure_of_the_fundamental_matrix() {
     }
 }
 
+/// The matches two poses explain: `both`, and those that only one of them does.
+fn support_masks(both: usize, only_first: usize, only_second: usize) -> (Vec<bool>, Vec<bool>) {
+    let mask = |first: bool| {
+        let both = std::iter::repeat_n(true, both);
+        let first_only = std::iter::repeat_n(first, only_first);
+        let second_only = std::iter::repeat_n(!first, only_second);
+        both.chain(first_only).chain(second_only).collect()
+    };
+    (mask(true), mask(false))
+}
+
+/// The camera moved if its pose explains more matches than a turn by the sign
+/// test, or more than three times as many. 15 against 7 is not enough.
+#[test]
+fn shows_motion_with_few_matches() {
+    let moved = |both, only_pose, only_turn| {
+        let (pose, turn) = support_masks(both, only_pose, only_turn);
+        shows_motion(&pose, &turn)
+    };
+    assert!(moved(0, 8, 0));
+    assert!(moved(2, 6, 0));
+    assert!(!moved(3, 5, 0));
+    assert!(!moved(7, 8, 0));
+    assert!(moved(50, 9, 0));
+    assert!(!moved(50, 8, 0));
+    assert!(!moved(0, 0, 0));
+}
+
 /// One pose explains more matches than another if the matches that only one of
 /// them explains favour it by three standard deviations.
 #[test]
 fn explains_more_is_a_sign_test() {
-    let explains = |only_first: usize, only_second: usize| {
-        let mask = |first: bool| -> Vec<bool> {
-            let both = std::iter::repeat_n(true, 50);
-            let first_only = std::iter::repeat_n(first, only_first);
-            let second_only = std::iter::repeat_n(!first, only_second);
-            both.chain(first_only).chain(second_only).collect()
-        };
-        explains_more(&mask(true), &mask(false))
+    let explains = |only_first, only_second| {
+        let (first, second) = support_masks(50, only_first, only_second);
+        explains_more(&first, &second)
     };
     assert!(explains(9, 0));
     assert!(!explains(8, 0));
