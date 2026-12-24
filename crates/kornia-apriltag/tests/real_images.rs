@@ -2,6 +2,10 @@
 //!
 //! The photos show cubes covered in small Tag36H11 tags, all with ID 0. Their source and licence
 //! are in `tests/data/apriltag_photos_attribution.txt`.
+//!
+//! The annotations are not exhaustive: the photos hold more real tags than are listed. A detection
+//! that matches no annotation fails the test but may be genuine, so inspect the photo before
+//! treating it as a false detection, and add an annotation if the tag is real.
 
 // The `image` dev-dependency is not available on Windows.
 #![cfg(not(windows))]
@@ -37,6 +41,8 @@ const MIN_TAGS_FOUND: [(usize, &[f32], [usize; 3]); 6] = [
 /// Maximum distance in pixels between a detected corner and its annotation.
 ///
 /// Different annotated tags are at least 17 px apart, so a detection matches at most one.
+/// The worst distance observed is 4.76 px, for line 9 of `apriltags_tag36h11.txt` at
+/// `downscale_factor` 1 and `threshold_split` 0.5.
 const CORNER_TOLERANCE: f32 = 5.0;
 
 /// Tag ID and corners, counter-clockwise as seen in the photo.
@@ -125,7 +131,13 @@ fn find_tags(
             .position(|(id, corners)| {
                 *id == det.id && corner_distance(&det, corners) <= CORNER_TOLERANCE
             })
-            .unwrap_or_else(|| panic!("{context} matches no annotated tag"));
+            .unwrap_or_else(|| {
+                panic!(
+                    "{context} matches no annotated tag. The annotations are not exhaustive: \
+                     inspect tests/data/{photo}.jpg at these corners, and if the tag is genuine \
+                     add it to tests/data/{photo}.txt"
+                )
+            });
         assert!(found.insert(index), "{context} was detected twice");
     }
     found
