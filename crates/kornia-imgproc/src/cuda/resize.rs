@@ -988,7 +988,7 @@ pub fn launch_resize_lanczos_cuda(
 
     // Intermediate: dst_w columns, src_h rows — horizontal pass output.
     // Pass 1 writes every element before pass 2 reads; no zero-fill needed.
-    let inter_len = (dst_width as usize) * (src_height as usize) * 3;
+    let inter_len = checked_resize_len(dst_width, src_height)?;
     let mut intermediate = unsafe { stream.alloc::<f32>(inter_len) }
         .map_err(|e| CudaResizeError::Cuda(e.to_string()))?;
 
