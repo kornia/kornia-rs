@@ -165,7 +165,7 @@ pub enum TwoViewError {
     ///
     /// [`TwoViewEstimator`] tests this with the rotation fitted to the
     /// homography's inliers. The test does not run if the homography is turned
-    /// off (an infinite `homography_inlier_ratio`) or its RANSAC finds no model:
+    /// off (a non-finite `homography_inlier_ratio`) or its RANSAC finds no model:
     /// a camera that only turns then gives another error, or a pose whose
     /// translation means nothing.
     #[error("The camera only turned or moved too little to determine a translation")]
@@ -823,8 +823,8 @@ impl TwoViewEstimatorBuilder {
     /// comparing their poses: `H_inliers > ratio * epipolar_inliers`. Below it
     /// the homography can still win if there is an epipolar pose, that pose
     /// explains less than 95 % of the epipolar inliers, and the homography's
-    /// explains more matches. Only `f64::INFINITY` turns the homography off, and
-    /// with it the test for a camera that only turns.
+    /// explains more matches. A non-finite ratio, such as `f64::INFINITY`, turns
+    /// the homography off, and with it the test for a camera that only turns.
     pub fn homography_inlier_ratio(mut self, ratio: f64) -> Self {
         self.homography_inlier_ratio = ratio;
         self
@@ -1020,11 +1020,11 @@ impl TwoViewEstimator {
     /// back to the epipolar pose when at least 5 epipolar inliers lie off its
     /// plane (transfer error above twice the homography threshold) and that pose
     /// is within 5° (rotation) and 20° (translation direction) of one of the
-    /// homography's tied poses. It returns its own
-    /// [`TwoViewError::AmbiguousCheirality`] if neither has a clear lead, or if
-    /// the epipolar pose explains as many matches as the leading one and is not
-    /// that close to it. Errors from a custom [`EpipolarSolver`] are returned
-    /// unchanged.
+    /// homography's tied poses, or of the leading one if its lead is clear. It
+    /// returns its own [`TwoViewError::AmbiguousCheirality`] if neither has a clear
+    /// lead, or if the epipolar pose explains as many matches as the leading one
+    /// and is not that close to it. Errors from a custom [`EpipolarSolver`] are
+    /// returned unchanged.
     pub fn estimate(
         &self,
         x1: &[Vec2F64],
@@ -1154,7 +1154,7 @@ impl TwoViewEstimator {
             residual_threshold: epi.residual_threshold,
             model: epi.model,
         };
-        // An infinite ratio turns the homography off.
+        // A non-finite ratio turns the homography off.
         let Some(res_h) = res_h.filter(|_| self.homography_inlier_ratio.is_finite()) else {
             let vote = self.vote(&views, &epipolar)?;
             return self.pose_from(&views, &epipolar, vote);
@@ -1251,7 +1251,8 @@ impl TwoViewEstimator {
             .is_none_or(|(second, ..)| explains_more(matches, second));
 
         // The epipolar pose can stand in for tied homography poses if it has
-        // support off the plane and is close to one of them.
+        // support off the plane and is close to one of them, or to the leading
+        // one if its lead is clear.
         let close = |(rh, th): &Pose| epi_pose.is_some_and(|(r, t)| poses_agree(rh, th, &r, &t));
         let agrees = vote.poses.iter().any(close)
             && count_off_plane_inliers(
@@ -1262,7 +1263,7 @@ impl TwoViewEstimator {
                 homography.residual_threshold,
             ) >= MIN_FALLBACK_OFF_PLANE_INLIERS;
         let epi_leads = epi_support >= count(matches);
-        if (epi_leads && (agrees || !h_wins)) || (!h_is_clear && agrees) {
+        if (epi_leads && ((agrees && close(refined)) || !h_wins)) || (!h_is_clear && agrees) {
             return epi_result;
         }
         match vote.ambiguity {

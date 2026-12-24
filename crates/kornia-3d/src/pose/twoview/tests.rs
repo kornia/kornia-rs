@@ -2346,15 +2346,14 @@ fn two_view_breaks_a_tie_the_matches_decide() {
 /// crosses. The homography follows the wall and wins; its two valid poses tie,
 /// and the posts decide between them. But the truck's pose explains more matches
 /// than the wall's and is another one, so the estimate reports the ambiguity.
-#[test]
-fn two_view_reports_two_different_poses_that_explain_as_many_matches() {
+fn assert_truck_is_ambiguous(truck_turn_deg: f64, truck_t: Vec3F64) {
     let motion = |turn_deg: f64, t: Vec3F64| {
         let (s, c) = turn_deg.to_radians().sin_cos();
         let r = Mat3F64::from_cols_array(&[c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c]);
         (r, t)
     };
     let camera = motion(3.0, Vec3F64::new(0.15, 0.0, -0.4));
-    let truck = motion(-2.0, Vec3F64::new(-0.4, 0.1, 0.0));
+    let truck = motion(truck_turn_deg, truck_t);
     let k = Mat3F64::from_cols_array(&[1000.0, 0.0, 0.0, 0.0, 1000.0, 0.0, 500.0, 400.0, 1.0]);
     let mut lcg = 1;
     let mut noise = |size: f64| size * (2.0 * lcg_next(&mut lcg) - 1.0);
@@ -2376,12 +2375,25 @@ fn two_view_reports_two_different_poses_that_explain_as_many_matches() {
     }
     let result = TwoViewEstimator::builder()
         .epipolar_solver(EssentialNister5ptSolver::default())
+        .homography_inlier_ratio(0.7)
         .build()
         .estimate(&x1, &x2, &k, &k);
     assert!(
         matches!(result, Err(TwoViewError::AmbiguousCheirality { .. })),
         "expected AmbiguousCheirality, got {result:?}"
     );
+}
+
+#[test]
+fn two_view_reports_two_different_poses_that_explain_as_many_matches() {
+    assert_truck_is_ambiguous(-2.0, Vec3F64::new(-0.4, 0.1, 0.0));
+}
+
+/// The truck moves nearly as the wall's other, trailing pose says: the epipolar
+/// pose is within 5° and 20° of that one, but not of the leading one.
+#[test]
+fn two_view_reports_an_epipolar_pose_close_to_the_trailing_pose_only() {
+    assert_truck_is_ambiguous(4.5, Vec3F64::new(-0.03, 0.08, -0.4));
 }
 
 /// A camera that only turns has its own error. At σ = 1 px F has a pose, but

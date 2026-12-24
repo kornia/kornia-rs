@@ -543,9 +543,9 @@ impl PyNoopRefiner {
 ///     homography_inlier_ratio: prefer H when
 ///         `H_inliers > ratio * epipolar_inliers`. Below that, H can still win
 ///         if there is an epipolar pose, it explains less than 95 % of the
-///         epipolar inliers, and H's pose explains more matches. Only
-///         `float("inf")` turns H off, and with it the test for a camera that
-///         only turns. Default 0.8.
+///         epipolar inliers, and H's pose explains more matches. A non-finite
+///         ratio, such as `float("inf")`, turns H off, and with it the test for
+///         a camera that only turns. Default 0.8.
 ///     min_parallax_deg: triangulation-time parallax floor. Default 1.0.
 ///     seed: RNG seed for the **homography RANSAC arm only**. Default 0;
 ///         `None` draws a random one. The epipolar
@@ -687,8 +687,9 @@ impl PyTwoViewEstimator {
 ///     homography_inlier_ratio: prefer H when
 ///         `H_inliers > homography_inlier_ratio * F_inliers`. Below that, H can
 ///         still win if F has a pose, it explains less than 95 % of F's inliers,
-///         and H's pose explains more matches. Only `float("inf")` turns H off,
-///         and with it the test for a camera that only turns. Default 0.8.
+///         and H's pose explains more matches. A non-finite ratio, such as
+///         `float("inf")`, turns H off, and with it the test for a camera that
+///         only turns. Default 0.8.
 ///     min_parallax_deg: minimum parallax for triangulation. Default 1.0.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
 ///     solver: epipolar solver — `"fundamental_7pt"` (default; fewest draws),
