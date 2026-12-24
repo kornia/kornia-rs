@@ -1,4 +1,8 @@
-//! Filter kinds and coefficient LUTs shared by bicubic/lanczos resize.
+//! Filter kinds, coefficient LUTs and scratch rows shared by bicubic/lanczos
+//! resize.
+
+use kornia_image::ImageError;
+use kornia_tensor::{allocator::TensorAllocatorError, HostResource, TensorError};
 
 /// Which separable kernel to use. `Cubic` is bicubic (a = -0.5), `Lanczos3` is
 /// 3-lobe Lanczos.
@@ -153,4 +157,51 @@ pub(super) fn build_xsrc_lut(xofs: &[i32], dst_w: usize, kx: usize, src_w: usize
 /// loop issue `vmlal_n_s16` directly without per-iter `as i16` casts.
 pub(super) fn pack_xw_i16(xw: &[i32]) -> Vec<i16> {
     xw.iter().map(|&w| w as i16).collect()
+}
+
+/// `rows * row_len` zeroed `i16` values for the horizontal pass.
+///
+/// The size is source height times destination width, which can be far larger
+/// than either image, so a failed allocation is an error and not an abort. The
+/// zeroing is left to the allocator, as `vec![0; n]` does: large buffers get
+/// untouched zero pages, and the parallel pass touches them first.
+pub(super) fn zeroed_i16(rows: usize, row_len: usize) -> Result<Vec<i16>, ImageError> {
+    let too_large = || {
+        TensorError::StorageError(TensorAllocatorError::AllocationFailed(format!(
+            "resize needs {rows} intermediate rows of {row_len} i16 values"
+        )))
+    };
+    let len = rows.checked_mul(row_len).ok_or_else(too_large)?;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<i16>(len).map_err(|_| too_large())?;
+    let buf = HostResource::from_layout(layout).map_err(|_| too_large())?;
+    // SAFETY: `buf` is a live global-allocator block with the layout of `len`
+    // `i16`s, `len > 0`, and zero bytes are valid `i16`s. `into_raw_parts` gives
+    // up its ownership, so the `Vec` is the only owner and frees it with the
+    // same layout.
+    Ok(unsafe {
+        let (ptr, _) = buf.into_raw_parts();
+        Vec::from_raw_parts(ptr.cast::<i16>(), len, len)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zeroed_i16_reports_sizes_it_cannot_allocate() -> Result<(), ImageError> {
+        assert_eq!(zeroed_i16(3, 5)?, vec![0i16; 15]);
+        assert!(zeroed_i16(0, 5)?.is_empty());
+        // Overflows usize, overflows isize in bytes, exceeds any address space.
+        for (rows, row_len) in [(usize::MAX, 2), (usize::MAX / 2, 1), (usize::MAX / 8, 1)] {
+            assert!(matches!(
+                zeroed_i16(rows, row_len),
+                Err(ImageError::InvalidImageShape(TensorError::StorageError(_)))
+            ));
+        }
+        Ok(())
+    }
 }

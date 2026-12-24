@@ -436,7 +436,7 @@ pub fn resize_fast_u8_aa<const C: usize>(
                 dst_h,
                 filt,
                 antialias,
-            );
+            )?;
         }
     }
     Ok(())

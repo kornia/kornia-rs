@@ -222,6 +222,16 @@ pub(crate) fn to_pyerr(e: impl std::fmt::Display) -> PyErr {
     PyErr::new::<pyo3::exceptions::PyException, _>(format!("{}", e))
 }
 
+/// [`to_pyerr`], but a failed buffer allocation is a `MemoryError`.
+pub(crate) fn image_err(e: ImageError) -> PyErr {
+    match e {
+        ImageError::InvalidImageShape(kornia_tensor::TensorError::StorageError(_)) => {
+            pyo3::exceptions::PyMemoryError::new_err(e.to_string())
+        }
+        e => to_pyerr(e),
+    }
+}
+
 /// Wrap an already-validated (C-contiguous, aligned) typed numpy `(H, W, C)`
 /// array as a Rust Image, checking only the channel count.
 ///
@@ -1994,7 +2004,7 @@ impl PyImageApi {
             )
             .map_err(to_pyerr)?
         };
-        py.detach(|| f(&mut dst)).map_err(to_pyerr)?;
+        py.detach(|| f(&mut dst)).map_err(image_err)?;
         Ok(Self::from_owned_bytes(
             bytes,
             backing::Dtype::U8,

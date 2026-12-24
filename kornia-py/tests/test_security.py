@@ -9,6 +9,7 @@ clean Python exception (or behaves correctly).
 
 import ctypes
 import gc
+import subprocess
 import sys
 import threading
 import weakref
@@ -178,6 +179,34 @@ def test_resize_nearest_overflowing_dims():
     img = Image(np.zeros((4, 4, 1), np.uint8))
     with pytest.raises(OverflowError):
         img.resize(1 << 62, 1 << 62)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs RLIMIT_AS")
+def test_resize_scratch_alloc_is_catchable():
+    # A tall source and a wide output are small, but the pass between them needs
+    # source height x output width: 21.6 GB here. A child process with a 4 GB
+    # address space makes that allocation fail on every machine.
+    code = """
+import resource
+import numpy as np
+from kornia_rs.image import Image
+from kornia_rs.imgproc import resize
+data = np.zeros((60000, 2, 3), np.uint8)
+img = Image(data)
+limit = 4 << 30
+resource.setrlimit(resource.RLIMIT_AS, (limit, resource.getrlimit(resource.RLIMIT_AS)[1]))
+for call in (
+    lambda: img.resize(60000, 1, "bicubic"),
+    lambda: resize(data, (1, 60000), "lanczos"),
+):
+    try:
+        call()
+    except MemoryError:
+        continue
+    raise SystemExit("no MemoryError")
+"""
+    child = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert child.returncode == 0, child.stderr
 
 
 def test_pipeline_overflowing_dims():

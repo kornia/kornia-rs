@@ -945,7 +945,7 @@ pub fn resize_normalize_to_tensor_u8_to_f32_separable(
     filter: crate::interpolation::InterpolationMode,
     antialias: bool,
 ) -> Result<(), kornia_image::ImageError> {
-    use super::common::{build_xsrc_lut, pack_xw_i16, precompute_contribs, FilterKind};
+    use super::common::{build_xsrc_lut, pack_xw_i16, precompute_contribs, zeroed_i16, FilterKind};
     use super::separable::horizontal_batch;
 
     expect_len(src.len(), src_w, src_h, 3)?;
@@ -971,7 +971,7 @@ pub fn resize_normalize_to_tensor_u8_to_f32_separable(
     let round1: i32 = 1 << (Q - 1);
 
     // Horizontal pass (SIMD row kernels) into the full i16 intermediate.
-    let mut hbuf = vec![0i16; src_h * hbuf_row_len];
+    let mut hbuf = zeroed_i16(src_h, hbuf_row_len)?;
     const H_BATCH: usize = 16;
     hbuf.par_chunks_mut(hbuf_row_len * H_BATCH)
         .enumerate()
