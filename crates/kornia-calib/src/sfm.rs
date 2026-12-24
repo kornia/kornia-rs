@@ -428,9 +428,9 @@ struct VerifiedLoop {
 ///   than `local_gap` between sightings within `local_gap` frames of the respective views.
 ///   Continuous visibility contributes no votes (see [`count_loop_tracks`]).
 ///
-/// Keep pairs that qualify on direct support in their original order. Spend the remaining
-/// [`LOOP_VERIFY_BUDGET`] on the strongest pooled pairs outside already represented
-/// neighbourhoods. Break ties by `(a, b)` so hash iteration order cannot change the result.
+/// Keep pairs that qualify on direct support in their original order, then give each new
+/// neighbourhood a representative. Fill any remaining slots in [`LOOP_VERIFY_BUDGET`] with
+/// nearby alternatives in descending pooled support order. Break ties by `(a, b)`.
 fn loop_candidates(
     norm0: &[Vec<(usize, Vec2F64)>],
     tracks: &[FeatureTrack],
@@ -451,23 +451,35 @@ fn loop_candidates(
         (pooled_only, std::cmp::Reverse(votes), *pair)
     });
     let mut out: Vec<LoopCandidate> = Vec::new();
+    let mut alternatives = Vec::new();
     for ((a, b), support) in ranked {
+        let candidate = LoopCandidate {
+            a,
+            b,
+            shared: support.pooled,
+        };
         if support.direct < MIN_PAIR_CORRESPONDENCES
             && out
                 .iter()
                 .any(|c| c.a.abs_diff(a) <= local_gap && c.b.abs_diff(b) <= local_gap)
         {
+            // Nearby pairs can have disjoint geometry. Defer them in rank order
+            // because the representative may fail verification.
+            if alternatives.len() < LOOP_VERIFY_BUDGET - out.len() {
+                alternatives.push(candidate);
+            }
             continue;
         }
-        out.push(LoopCandidate {
-            a,
-            b,
-            shared: support.pooled,
-        });
+        out.push(candidate);
         if out.len() == LOOP_VERIFY_BUDGET {
-            break;
+            return out;
         }
     }
+    out.extend(
+        alternatives
+            .into_iter()
+            .take(LOOP_VERIFY_BUDGET - out.len()),
+    );
     out
 }
 
@@ -2663,7 +2675,8 @@ mod tests {
         norm.extend(norm_from_pairs(&[(25, 35)], 8));
         let candidates = loop_candidates(&norm, &[], &registered(36), LOCAL_BA_NEIGHBOURS);
         let pairs: Vec<_> = candidates.iter().map(|c| (c.a, c.b, c.shared)).collect();
-        assert_eq!(pairs, [(6, 13, 9), (25, 35, 8)]);
+        assert_eq!(pairs.len(), LOOP_VERIFY_BUDGET);
+        assert_eq!(pairs[..3], [(6, 13, 9), (25, 35, 8), (0, 13, 9)]);
     }
 
     #[test]
@@ -2682,7 +2695,63 @@ mod tests {
         }
         let candidates = loop_candidates(&norm, &[], &registered(36), LOCAL_BA_NEIGHBOURS);
         let pairs: Vec<_> = candidates.iter().map(|c| (c.a, c.b, c.shared)).collect();
-        assert_eq!(pairs, [(0, 14, 9), (25, 35, 8)]);
+        assert_eq!(pairs.len(), LOOP_VERIFY_BUDGET);
+        assert_eq!(pairs[..3], [(0, 14, 9), (25, 35, 8), (0, 15, 9)]);
+    }
+
+    #[test]
+    fn loop_candidates_keeps_a_verifiable_pair_near_a_planar_one() {
+        let (cams, mut tracks) = split_revisit(false, 0.0);
+        // A separate set of wall features is visible only in views 5 and 12.
+        // Their proximity to views 0 and 14 says nothing about the latter's geometry.
+        let mut rng = Lcg(0xCAFE);
+        for _ in 0..16 {
+            let p = Vec3F64::new(rng.signed(), rng.signed(), 3.0);
+            let obs = [5, 12].map(|c| {
+                let centre = Vec3F64::new(c as f64 * 0.04, 0.0, 0.0);
+                let pose = Pose3d::new(Mat3F64::IDENTITY, -centre);
+                (c, project(p, &pose, &cams[c]))
+            });
+            tracks.push(FeatureTrack { obs: obs.to_vec() });
+        }
+        let (norm, _) = normalize_tracks(&cams, &tracks, None);
+        let candidates =
+            loop_candidates(&norm, &tracks, &registered(cams.len()), LOCAL_BA_NEIGHBOURS);
+        let pairs: Vec<_> = candidates.iter().map(|c| (c.a, c.b, c.shared)).collect();
+        assert_eq!(pairs, [(5, 12, 16), (0, 14, 24)]);
+        let verify = |c| verify_loop_pair(c, &tracks, &cams, &PinholeCamera::IDENTITY);
+        assert!(verify(&candidates[0]).is_none());
+        assert!(verify(&candidates[1]).is_some());
+    }
+
+    #[test]
+    fn loop_candidates_ranks_direct_then_distinct_then_remaining_by_support() {
+        // (0, 13) has eight direct votes and eight more from the gap at (6, 13).
+        // Its pooled total must not move it ahead of the nine direct votes at (25, 35).
+        let row = [0, 3, 4, 5, 6, 13].map(|c| (c, Vec2F64::ZERO));
+        let mut norm = vec![row.to_vec(); 8];
+        norm.extend(norm_from_pairs(&[(0, 13)], 8));
+        norm.extend(norm_from_pairs(&[(25, 35)], 9));
+        norm.extend(norm_from_pairs(&[(5, 13)], 3));
+        // A new neighbourhood with ten pooled votes precedes a nearby alternative with eleven.
+        for i in 0..10 {
+            let row = [40, 41 + i % 2, 54].map(|c| (c, Vec2F64::ZERO));
+            norm.push(row.to_vec());
+        }
+        let candidates = loop_candidates(&norm, &[], &registered(55), LOCAL_BA_NEIGHBOURS);
+        let pairs: Vec<_> = candidates.iter().map(|c| (c.a, c.b, c.shared)).collect();
+        assert_eq!(
+            pairs,
+            [
+                (25, 35, 9),
+                (0, 13, 16),
+                (6, 13, 8),
+                (40, 54, 10),
+                (5, 13, 11),
+                (3, 13, 8),
+                (4, 13, 8),
+            ]
+        );
     }
 
     #[test]
