@@ -1,0 +1,157 @@
+//! Regression test: tags found in real photos, checked against annotated corners.
+//!
+//! The photos show cubes covered in small Tag36H11 tags, all with ID 0. Their source and licence
+//! are in `tests/data/apriltag_photos_attribution.txt`.
+
+// The `image` dev-dependency is not available on Windows.
+#![cfg(not(windows))]
+
+use std::{collections::BTreeSet, path::PathBuf};
+
+use kornia_apriltag::{
+    decoder::Detection, family::TagFamilyKind, AprilTagDecoder, DecodeTagsConfig,
+};
+use kornia_image::{Image, ImageSize};
+
+/// Photos in `tests/data`, each a `.jpg` with its annotations in a `.txt` of the same name.
+const PHOTOS: [&str; 3] = [
+    "33369213973_9d9bb4cc96_c",
+    "34085369442_304b6bafd9_c",
+    "apriltags_tag36h11",
+];
+
+/// Fewest annotated tags to find: `(downscale_factor, threshold_splits, tags per photo)`, with
+/// the photos in the order of [`PHOTOS`].
+///
+/// Rows with two splits count the tags found with either one. The splits find different tags, so
+/// a loss can show up in the merged count alone. Raise a count when the detector improves.
+const MIN_TAGS_FOUND: [(usize, &[f32], [usize; 3]); 6] = [
+    (1, &[0.33], [14, 24, 10]),
+    (1, &[0.5], [12, 24, 11]),
+    (1, &[0.33, 0.5], [15, 26, 14]),
+    (2, &[0.33], [11, 9, 6]),
+    (2, &[0.5], [11, 17, 7]),
+    (2, &[0.33, 0.5], [13, 21, 8]),
+];
+
+/// Maximum distance in pixels between a detected corner and its annotation.
+///
+/// Different annotated tags are at least 17 px apart, so a detection matches at most one.
+const CORNER_TOLERANCE: f32 = 5.0;
+
+/// Tag ID and corners, counter-clockwise as seen in the photo.
+type Annotation = (u16, [[f32; 2]; 4]);
+
+fn data_path(file_name: String) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/data")
+        .join(file_name)
+}
+
+fn load_gray(photo: &str) -> Image<u8, 1> {
+    let path = data_path(format!("{photo}.jpg"));
+    let img = image::open(&path)
+        .unwrap_or_else(|e| panic!("Failed to open {}: {e}", path.display()))
+        .into_luma8();
+    let size = ImageSize {
+        width: img.width() as usize,
+        height: img.height() as usize,
+    };
+    Image::new(size, img.into_raw()).unwrap()
+}
+
+/// Reads lines of the form `id, (x y), (x y), (x y), (x y)`, skipping `#` comments.
+fn load_annotations(photo: &str) -> Vec<Annotation> {
+    let path = data_path(format!("{photo}.txt"));
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()))
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let (id, corners) = line.split_once(',').unwrap();
+            let xy: Vec<f32> = corners
+                .split(|c: char| "(), ".contains(c))
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse().unwrap())
+                .collect();
+            assert_eq!(xy.len(), 8, "{}: {line}", path.display());
+            let corners = std::array::from_fn(|i| [xy[2 * i], xy[2 * i + 1]]);
+            (id.parse().unwrap(), corners)
+        })
+        .collect()
+}
+
+/// Largest corner distance under the best of the four rotations.
+///
+/// Detected corners run clockwise and annotated ones counter-clockwise, hence the reversed index.
+fn corner_distance(det: &Detection, annotated: &[[f32; 2]; 4]) -> f32 {
+    (0..4)
+        .map(|start| {
+            (0..4)
+                .map(|i| {
+                    let [x, y] = annotated[(start + 4 - i) % 4];
+                    let corner = det.quad.corners[i];
+                    (corner.x - x).hypot(corner.y - y)
+                })
+                .fold(0.0, f32::max)
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// Returns the indices of the annotated tags found in `img`.
+///
+/// Panics if a detection matches no annotated tag, or one that was already found.
+fn find_tags(
+    photo: &str,
+    img: &Image<u8, 1>,
+    annotations: &[Annotation],
+    downscale_factor: usize,
+    threshold_split: f32,
+) -> BTreeSet<usize> {
+    let mut config = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11]).unwrap();
+    config.downscale_factor = downscale_factor;
+    config.threshold_split = threshold_split;
+    let mut decoder = AprilTagDecoder::new(config, img.size()).unwrap();
+
+    let mut found = BTreeSet::new();
+    for det in decoder.decode(img).unwrap() {
+        let context = format!(
+            "{photo}, downscale_factor {downscale_factor}, threshold_split {threshold_split}: \
+             tag ID {} at {:?}",
+            det.id, det.quad.corners
+        );
+        let index = annotations
+            .iter()
+            .position(|(id, corners)| {
+                *id == det.id && corner_distance(&det, corners) <= CORNER_TOLERANCE
+            })
+            .unwrap_or_else(|| panic!("{context} matches no annotated tag"));
+        assert!(found.insert(index), "{context} was detected twice");
+    }
+    found
+}
+
+#[test]
+fn finds_annotated_tags_in_real_photos() {
+    let photos = PHOTOS.map(|photo| (photo, load_gray(photo), load_annotations(photo)));
+
+    let mut regressed = false;
+    for (downscale_factor, splits, min_found) in MIN_TAGS_FOUND {
+        let found = photos.each_ref().map(|(photo, img, annotations)| {
+            splits
+                .iter()
+                .flat_map(|&split| find_tags(photo, img, annotations, downscale_factor, split))
+                .collect::<BTreeSet<_>>()
+                .len()
+        });
+        println!(
+            "downscale_factor {downscale_factor}, threshold_split {splits:?}: \
+             found {found:?}, expected at least {min_found:?}"
+        );
+        regressed |= found.iter().zip(&min_found).any(|(n, min)| n < min);
+    }
+    assert!(
+        !regressed,
+        "found fewer tags than MIN_TAGS_FOUND, see above"
+    );
+}
