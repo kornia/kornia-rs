@@ -566,10 +566,9 @@ Two traps worth knowing before generating a reference:
 * A hand-written oracle compiled `-O2` contracts float expressions across
   statements, and *across NEON intrinsics*. Build reference generators with
   `-ffp-contract=off` and cross-check against numpy, which does not contract.
-* `.cargo/config.toml` sets `-Copt-level=2` for aarch64, which turns
-  `debug_assertions` **off** in dev and test builds on this host. Every
-  `debug_assert!` is inert here. Use `RUSTFLAGS="-C debug-assertions=on"` when
-  that matters.
+* `debug_assert!` follows the Cargo profile: it is active in dev and test builds,
+  on aarch64 too, and inert in `--release` and bench builds. To check it in an
+  optimized build, set `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`.
 
 ### Cross-compilation
 
