@@ -56,7 +56,8 @@ see `kornia-code-review` section 3b.
 - Nearest rotation to a 3x3 matrix: `Mat3F64::nearest_rotation` (nalgebra SVD). nalgebra's
   3x3 SVD works on `MᵀM`, so it loses accuracy on thin input, e.g. the covariance of nearly
   collinear points (kornia-rs#1262). `svd3_f64` also runs Jacobi on `MᵀM` (so it loses digits of
-  the smallest singular value), is less accurate on general matrices and is wrong on nearly
-  rank-1 input; cost of both in `crates/kornia-algebra/benches/bench_linalg.rs`.
+  the smallest singular value on nearly rank-1 input). It tests convergence per column pair
+  so a large column cannot mask a residual between two small ones. See
+  `crates/kornia-algebra/src/linalg/svd.rs` and `crates/kornia-algebra/benches/bench_linalg.rs`.
 
 See also: `kornia-workflow`, `kornia-coding-style`, `kornia-api-flavor`.
