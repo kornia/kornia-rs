@@ -44,7 +44,7 @@ pub fn invert_affine_transform(m: &[f32; 6]) -> [f32; 6] {
 }
 
 /// Errors if `m` cannot be inverted.
-fn check_invertible(m: &[f32; 6]) -> Result<(), ImageError> {
+pub(super) fn check_invertible(m: &[f32; 6]) -> Result<(), ImageError> {
     let det = m[0] * m[4] - m[1] * m[3];
     let finite = invert_affine_transform(m).iter().all(|v| v.is_finite());
     if det == 0.0 || !det.is_finite() || !finite {
@@ -72,11 +72,6 @@ fn check_invertible(m: &[f32; 6]) -> Result<(), ImageError> {
 /// * `center` - The center point of the rotation.
 /// * `angle` - The angle of rotation in degrees.
 /// * `scale` - The scale factor.
-///
-/// # Errors
-///
-/// * [`ImageError::CannotComputeDeterminant`] if `m` is singular or its inverse
-///   is not finite.
 ///
 /// # Example
 ///
@@ -112,6 +107,11 @@ pub fn get_rotation_matrix2d(center: (f32, f32), angle: f32, scale: f32) -> [f32
 /// # Returns
 ///
 /// The output image with shape (new_height, new_width, channels).
+///
+/// # Errors
+///
+/// * [`ImageError::CannotComputeDeterminant`] if `m` is singular or its inverse
+///   is not finite.
 ///
 /// # Example
 ///

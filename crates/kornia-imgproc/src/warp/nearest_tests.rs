@@ -325,7 +325,7 @@ mod cuda {
 
     use super::*;
     use crate::cuda::color::test_utils::default_stream;
-    use crate::warp::perspective::invert_homography;
+    use crate::warp::{affine::check_invertible, perspective::invert_homography};
 
     /// Device vs host for one u8 nearest warp. Both destinations start at 7, so
     /// a pixel the kernel leaves unwritten shows.
@@ -355,13 +355,27 @@ mod cuda {
         stream: &Arc<CudaStream>,
     ) {
         let a = [h[0], h[1], h[2], h[3], h[4], h[5]];
-        assert_u8_nearest_device_equals_host::<C>(
-            src_size,
-            dst_size,
-            stream,
-            &format!("affine {a:?}"),
-            |s, d| warp_affine_u8(s, d, &a, InterpolationMode::Nearest),
-        );
+        let affine = |s: &Image<u8, C>, d: &mut Image<u8, C>| {
+            warp_affine_u8(s, d, &a, InterpolationMode::Nearest)
+        };
+        if check_invertible(&a).is_ok() {
+            assert_u8_nearest_device_equals_host::<C>(
+                src_size,
+                dst_size,
+                stream,
+                &format!("affine {a:?}"),
+                affine,
+            );
+        } else {
+            let src = labelled_src::<C>(src_size.width, src_size.height).unwrap();
+            let dst = Image::<u8, C>::from_size_val(dst_size, 7).unwrap();
+            let mut d_dst = dst.to_cuda(stream).unwrap();
+            assert!(matches!(
+                affine(&src.to_cuda(stream).unwrap(), &mut d_dst),
+                Err(ImageError::CannotComputeDeterminant)
+            ));
+            assert!(d_dst.to_host_owned().unwrap().as_slice() == dst.as_slice());
+        }
         if invert_homography(h).is_some() {
             assert_u8_nearest_device_equals_host::<C>(
                 src_size,
