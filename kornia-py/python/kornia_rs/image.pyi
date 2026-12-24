@@ -248,7 +248,7 @@ class Image:
     # host-only — it raises ``ValueError`` on a device (CUDA) image. Move the
     # image to the host first with ``.cpu()``. (GPU color ops live in
     # ``kornia_rs.cuda`` and take/return device images.)
-    def resize(self, width: int, height: int, interpolation: str = ..., antialias: bool = ...) -> Image: ...
+    def resize(self, width: int, height: int, interpolation: Optional[str] = ..., antialias: bool = ...) -> Image: ...
     def resize_normalize_to_tensor(
         self,
         width: int,

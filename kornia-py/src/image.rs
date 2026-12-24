@@ -2023,6 +2023,23 @@ impl PyImageApi {
         self.run_into_owned_u8::<C, _>(py, src.size(), |dst| filter(&src, dst))
     }
 
+    /// Resize self, a host u8 image with `C` channels, into a new owned image.
+    fn resize_u8<const C: usize>(
+        &self,
+        py: Python<'_>,
+        size: ImageSize,
+        mode: kornia_imgproc::interpolation::InterpolationMode,
+        antialias: bool,
+    ) -> PyResult<Self> {
+        // SAFETY: as in `filter_into_owned_u8`: the caller checked the residency
+        // and the dtype, `borrow_self` checks `C`, and `src` does not outlive
+        // `self`.
+        let src = unsafe { self.borrow_self::<u8, C>().map_err(to_pyerr)? };
+        self.run_into_owned_u8::<C, _>(py, size, |dst| {
+            kornia_imgproc::resize::resize_fast_u8_aa(&src, dst, mode, antialias)
+        })
+    }
+
     /// f32 sibling of [`Self::run_into_owned_u8`].
     fn run_into_owned_f32<const CO: usize, F>(
         &self,
@@ -3217,37 +3234,66 @@ impl PyImageApi {
 
     // --- Chainable transforms ---
 
-    /// Resize image to (width, height). 8-bit only.
+    /// Resize a uint8 image to (width, height).
     ///
-    /// `antialias=True` (default) matches PIL / torchvision semantics — the
-    /// cubic/lanczos kernel is widened by the downscale factor to pre-filter
-    /// aliasing. `antialias=False` matches OpenCV `INTER_CUBIC` /
-    /// `INTER_LANCZOS4` (fixed kernel, faster at strong downscale, no AA).
-    /// `Nearest` and `Bilinear` are unaffected by the flag.
-    #[pyo3(signature = (width, height, interpolation="bilinear", antialias=true))]
+    /// Args:
+    ///     width: Output width in pixels.
+    ///     height: Output height in pixels.
+    ///     interpolation: "nearest", "bilinear", "bicubic" or "lanczos". The
+    ///         default is bilinear. Images that bilinear cannot resize (2 or
+    ///         more than 4 channels, or not RGB and one pixel wide or high)
+    ///         default to nearest. For label masks, pass "nearest": the other
+    ///         modes mix label values.
+    ///     antialias: Widen the bicubic and lanczos kernels when downscaling.
+    ///         No effect on nearest and bilinear.
+    ///
+    /// Returns:
+    ///     A new image with the same channels and color space.
+    ///
+    /// Raises:
+    ///     ValueError: if the mode is unknown or does not support the image.
+    ///     NotImplementedError: if the image is not uint8.
+    ///     OverflowError: if the output size overflows.
+    ///     MemoryError: if the output cannot be allocated.
+    #[pyo3(signature = (width, height, interpolation=None, antialias=true))]
     fn resize(
         &self,
         py: Python<'_>,
         width: usize,
         height: usize,
-        interpolation: &str,
+        interpolation: Option<&str>,
         antialias: bool,
     ) -> PyResult<Self> {
+        use kornia_imgproc::interpolation::InterpolationMode::{Bilinear, Nearest};
+
         self.backing.ensure_host()?;
         self.require_u8("resize")?;
         let [src_h, src_w, c] = self.shape;
-        if c == 3 {
-            // One-copy path: borrow src zero-copy, allocate dst once, write
-            // directly.  The old path went src → PyArray → owned, wasting a copy.
-            let src = unsafe { self.borrow_self::<u8, 3>().map_err(to_pyerr)? };
-            let interp = parse_interpolation(interpolation)?;
-            let out_size = ImageSize { width, height };
-            self.run_into_owned_u8::<3, _>(py, out_size, |dst| {
-                kornia_imgproc::resize::resize_fast_rgb_aa(&src, dst, interp, antialias)
-            })
-        } else {
+        let thin = src_h < 2 || src_w < 2;
+        let mode = match interpolation {
+            Some(name) => parse_interpolation(name)?,
+            None if c == 3 || (matches!(c, 1 | 4) && !thin) => Bilinear,
+            None => Nearest,
+        };
+        if mode == Nearest && c != 3 {
+            // Any channel count. Samples floor(i * src / dst), not the pixel
+            // centers that the RGB kernel uses.
             let out = resize_nearest(self.u8_elems()?, src_h, src_w, height, width, c)?;
-            self.wrap_vec(py, out, height, width, c)
+            return self.wrap_vec(py, out, height, width, c);
+        }
+        if width > 0 && height > 0 && (src_h == 0 || src_w == 0 || (mode == Bilinear && thin)) {
+            return Err(value_err(format!(
+                "resize: a {src_w}x{src_h} image is too small for this mode"
+            )));
+        }
+        let size = ImageSize { width, height };
+        match c {
+            1 => self.resize_u8::<1>(py, size, mode, antialias),
+            3 => self.resize_u8::<3>(py, size, mode, antialias),
+            4 => self.resize_u8::<4>(py, size, mode, antialias),
+            _ => Err(value_err(format!(
+                "resize: images with {c} channels support only nearest"
+            ))),
         }
     }
 

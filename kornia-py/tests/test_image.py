@@ -437,6 +437,66 @@ class TestTransforms:
         assert resized.width == 50
         assert resized.height == 40
 
+    @pytest.mark.parametrize("channels", [1, 3, 4])
+    @pytest.mark.parametrize("antialias", [True, False])
+    @pytest.mark.parametrize("mode", ["bilinear", "bicubic", "lanczos"])
+    def test_resize_channels_match_functional_rgb(self, channels, mode, antialias):
+        data = np.random.default_rng(3).integers(0, 256, (13, 17, channels), dtype=np.uint8)
+        out = Image.frombuffer(data).resize(7, 5, mode, antialias).data
+        assert out.shape == (5, 7, channels)
+        for ch in range(channels):
+            rgb = np.repeat(data[..., ch:ch + 1], 3, axis=2)
+            expected = K.imgproc.resize(rgb, (5, 7), mode, antialias)[..., 0]
+            np.testing.assert_array_equal(out[..., ch], expected)
+
+    @pytest.mark.parametrize("shape, default", [
+        ((9, 11, 1), "bilinear"),
+        ((9, 11, 3), "bilinear"),
+        ((9, 11, 4), "bilinear"),
+        ((9, 11, 2), "nearest"),
+        ((1, 11, 1), "nearest"),
+        ((9, 1, 4), "nearest"),
+    ])
+    def test_resize_default_mode(self, shape, default):
+        img = Image.frombuffer(np.random.default_rng(5).integers(0, 256, shape, dtype=np.uint8))
+        out = img.resize(4, 3).data
+        np.testing.assert_array_equal(out, img.resize(4, 3, default).data)
+        if default == "bilinear":
+            assert not np.array_equal(out, img.resize(4, 3, "nearest").data)
+
+    @pytest.mark.parametrize("channels", [1, 3, 4])
+    @pytest.mark.parametrize("mode", ["nearest", "bilinear", "bicubic", "lanczos"])
+    def test_resize_empty_output(self, channels, mode):
+        img = Image.frombuffer(np.ones((9, 11, channels), dtype=np.uint8))
+        assert img.resize(0, 3, mode).data.shape == (3, 0, channels)
+        assert img.resize(4, 0, mode).data.shape == (0, 4, channels)
+
+    @pytest.mark.parametrize("channels", [1, 3, 4])
+    @pytest.mark.parametrize("mode", ["nearest", "bicubic", "lanczos"])
+    def test_resize_one_pixel_axis(self, channels, mode):
+        # One row or column of one color stays that color.
+        pixel = np.arange(40, 40 + channels, dtype=np.uint8)
+        for shape in [(1, 11, channels), (9, 1, channels)]:
+            img = Image.frombuffer(np.broadcast_to(pixel, shape).copy())
+            out = img.resize(4, 3, mode).data
+            np.testing.assert_array_equal(out, np.broadcast_to(pixel, (3, 4, channels)))
+
+    @pytest.mark.parametrize("shape, mode", [
+        ((9, 11, 1), "nonsense"),
+        ((9, 11, 2), "nonsense"),
+        ((9, 11, 3), "nonsense"),
+        ((9, 11, 4), "nonsense"),
+        ((9, 11, 2), "bilinear"),
+        ((9, 11, 5), "lanczos"),
+        ((1, 11, 1), "bilinear"),
+        ((9, 1, 3), "bilinear"),
+        ((0, 11, 4), "bicubic"),
+    ])
+    def test_resize_unsupported_raises(self, shape, mode):
+        img = Image.frombuffer(np.zeros(shape, dtype=np.uint8))
+        with pytest.raises(ValueError):
+            img.resize(4, 3, mode)
+
     def test_flip_horizontal(self):
         data = np.arange(12, dtype=np.uint8).reshape(2, 2, 3)
         img = Image.frombuffer(data)
