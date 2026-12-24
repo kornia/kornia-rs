@@ -1,0 +1,1 @@
+AprilTag corners are more accurate: `refine_edges` now interpolates between pixels instead of reading the nearest one, which moved every edge by about 1/8 px. On drawn 40 px tags the median corner error falls from 0.07 to 0.01 px. A few tags at the limit of detection may be found or lost, and decoding a 799×533 photo takes about 20 % longer.
