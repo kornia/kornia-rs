@@ -1,6 +1,6 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 
-use kornia_image::Image;
+use kornia_image::{Image, ImageError};
 use kornia_imgproc::morphology::{close, dilate, erode, open, Kernel, KernelShape};
 use kornia_imgproc::padding::PaddingMode;
 
@@ -90,5 +90,61 @@ fn bench_morphology(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_morphology);
+/// `dilate` and `erode` with box kernels on a 1080p `u8` frame with varied
+/// content, gray and RGB. Only API that exists on main, for a before/after.
+fn bench_morphology_box_1080p(c: &mut Criterion) {
+    if let Err(e) = box_1080p_cases(c) {
+        eprintln!("morphology_box_1080p skipped: {e}");
+    }
+}
+
+fn box_1080p_cases(c: &mut Criterion) -> Result<(), ImageError> {
+    let mut group = c.benchmark_group("morphology_box_1080p");
+    let size = [1920, 1080].into();
+    let values = |n| (0..=254u8).cycle().step_by(37).take(n).collect();
+    let gray = Image::<u8, 1>::new(size, values(1920 * 1080))?;
+    let rgb = Image::<u8, 3>::new(size, values(1920 * 1080 * 3))?;
+    let mut gray_dst = Image::<u8, 1>::from_size_val(size, 0)?;
+    let mut rgb_dst = Image::<u8, 3>::from_size_val(size, 0)?;
+    for k in [3, 5] {
+        let kernel = Kernel::new(KernelShape::Box { size: k });
+        group.bench_function(BenchmarkId::new("dilate_gray", k), |b| {
+            b.iter(|| {
+                std::hint::black_box(dilate(
+                    std::hint::black_box(&gray),
+                    &mut gray_dst,
+                    &kernel,
+                    PaddingMode::Reflect101,
+                    [0],
+                ))
+            })
+        });
+        group.bench_function(BenchmarkId::new("erode_gray", k), |b| {
+            b.iter(|| {
+                std::hint::black_box(erode(
+                    std::hint::black_box(&gray),
+                    &mut gray_dst,
+                    &kernel,
+                    PaddingMode::Reflect101,
+                    [0],
+                ))
+            })
+        });
+        group.bench_function(BenchmarkId::new("dilate_rgb", k), |b| {
+            b.iter(|| {
+                std::hint::black_box(dilate(
+                    std::hint::black_box(&rgb),
+                    &mut rgb_dst,
+                    &kernel,
+                    PaddingMode::Reflect101,
+                    [0; 3],
+                ))
+            })
+        });
+    }
+    group.finish();
+    Ok(())
+}
+
+criterion_group!(benches, bench_morphology, bench_morphology_box_1080p);
 criterion_main!(benches);
