@@ -619,6 +619,39 @@ class TestColorJitter:
         jitter = ColorJitter()
         _assert_rgba_adjustment(lambda img: jitter(img, params=params))
 
+    @pytest.mark.parametrize("channels", [3, 4])
+    @pytest.mark.parametrize("order", [[0, 2, 1, 3], [2, 1, 3, 0], [3, 1, 2, 0]])
+    def test_mixed_orders_match_separate_passes(self, channels, order):
+        # 21 pixels cover a full NEON block and the floating-point tail.
+        data = np.random.default_rng(42).integers(0, 256, (3, 7, channels), dtype=np.uint8)
+        original = data.copy()
+        params = dict(brightness=-0.1, contrast=0.8, saturation=1.4, hue=-0.2, order=order)
+        jitter = ColorJitter()
+        result = jitter(Image.frombuffer(data), params=params)
+
+        # These orders separate the two linear operations. Contrast uses
+        # the mean after the previous linear pass, or the original mean.
+        rgb = Image(original[..., :3].copy())
+        pivot = rgb.data.mean(dtype=np.float32)
+        for op in order:
+            if op == 0:
+                rgb = rgb.adjust_brightness(params["brightness"])
+                pivot = rgb.data.mean(dtype=np.float32)
+            elif op == 1:
+                values = pivot + (rgb.data.astype(np.float32) - pivot) * np.float32(params["contrast"])
+                rgb = Image(values.astype(np.uint8))
+            elif op == 2:
+                # Use the same backend's saturation rounding in a single out-of-place pass.
+                rgb = jitter(rgb, params=dict(brightness=0.0, contrast=1.0,
+                                              saturation=params["saturation"], hue=0.0, order=[2]))
+            else:
+                rgb = rgb.adjust_hue(params["hue"])
+
+        expected = original.copy()
+        expected[..., :3] = rgb.data
+        np.testing.assert_array_equal(result.data, expected)
+        np.testing.assert_array_equal(data, original)
+
     @pytest.mark.parametrize("channels", [1, 2, 5])
     @pytest.mark.parametrize("saturation, hue, order", [(0.0, 0.0, [2]), (1.0, 0.1, [3])])
     def test_unsupported_color_channels(self, channels, saturation, hue, order):
