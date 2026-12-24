@@ -430,22 +430,32 @@ pub(crate) fn vec_to_pyarray<T: numpy::Element>(
         .unbind())
 }
 
+/// Transform bytes, pixels or SIMD blocks from a separate source, or in place
+/// when `src` is `None`. In-place reads finish before the corresponding write.
+#[inline]
+pub(crate) fn map_colors<T>(src: Option<&[T]>, dst: &mut [T], transform: impl Fn(&T) -> T) {
+    if let Some(src) = src {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d = transform(s);
+        }
+    } else {
+        for d in dst {
+            *d = transform(d);
+        }
+    }
+}
+
 /// Apply brightness using saturating integer add/sub.
 /// Compiles to NEON uqadd/uqsub — processes 16 bytes per instruction.
-/// Works for both src→dst and in-place (pass same slice as both args).
 #[inline]
-pub(crate) fn apply_brightness_sat(src: &[u8], dst: &mut [u8], offset: f32) {
+pub(crate) fn apply_brightness_sat(src: Option<&[u8]>, dst: &mut [u8], offset: f32) {
     let off_i16 = offset.round() as i16;
     if off_i16 >= 0 {
         let off = (off_i16 as u16).min(255) as u8;
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-            *d = s.saturating_add(off);
-        }
+        map_colors(src, dst, |s| s.saturating_add(off));
     } else {
         let off = ((-off_i16) as u16).min(255) as u8;
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-            *d = s.saturating_sub(off);
-        }
+        map_colors(src, dst, |s| s.saturating_sub(off));
     }
 }
 
@@ -461,7 +471,7 @@ pub(crate) fn adjust_brightness_into_pyarray(
     unsafe {
         let arr = PyArray::<u8, _>::new(py, [h, w, c], false);
         let dst = std::slice::from_raw_parts_mut(arr.data(), src.len());
-        apply_brightness_sat(src, dst, offset);
+        apply_brightness_sat(Some(src), dst, offset);
         arr.unbind()
     }
 }

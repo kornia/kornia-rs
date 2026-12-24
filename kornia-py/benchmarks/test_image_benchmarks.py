@@ -205,6 +205,13 @@ def test_perf_normalize(img_u8_1080p):
            lambda: img_u8_1080p.normalize(mean, std), ceiling_ms=300.0)
 
 
+def test_perf_color_jitter_brightness_last(img_u8_1080p):
+    jitter = ColorJitter()
+    params = dict(brightness=0.1, contrast=1.0, saturation=1.2, hue=0.1, order=[2, 3, 0])
+    _bench("ColorJitter brightness last 1080p RGB u8",
+           lambda: jitter(img_u8_1080p, params=params), ceiling_ms=300.0)
+
+
 def test_perf_adjust_brightness(img_u8_1080p):
     _bench("adjust_brightness 1080p u8",
            lambda: img_u8_1080p.adjust_brightness(0.2), ceiling_ms=100.0)

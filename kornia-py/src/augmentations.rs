@@ -5,7 +5,7 @@ use rand::prelude::*;
 use rand::rngs::StdRng;
 use std::cell::RefCell;
 
-use crate::image::{apply_brightness_sat, PyImageApi, LUMINANCE_WEIGHTS};
+use crate::image::{apply_brightness_sat, map_colors, PyImageApi, LUMINANCE_WEIGHTS};
 
 // Thread-local seeded RNG. `None` means "use the system entropy source".
 //
@@ -114,13 +114,6 @@ fn build_linear_lut(b_off: f32, contrast: f32, mean: f32) -> [u8; 256] {
     lut
 }
 
-#[inline]
-fn apply_lut(src: &[u8], dst: &mut [u8], lut: &[u8; 256]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = lut[s as usize];
-    }
-}
-
 /// Mean of all bytes as f32, used as contrast pivot.
 #[inline]
 fn byte_mean(buf: &[u8]) -> f32 {
@@ -128,45 +121,56 @@ fn byte_mean(buf: &[u8]) -> f32 {
     isum as f32 / buf.len() as f32
 }
 
-/// Saturation adjustment (3ch), src → dst. Single fused pass.
-///
-/// For each pixel: `out_c = sat * src_c + (1 - sat) * gray` where
-/// `gray = 0.299R + 0.587G + 0.114B`. `src` and `dst` may alias (same
-/// buffer) since the kernel reads all three channels at a pixel before
-/// writing. On aarch64 this runs a NEON Q8 fixed-point kernel; the
-/// scalar fallback loops per pixel.
+#[cfg(target_arch = "aarch64")]
+const RGB_BLOCK_BYTES: usize = 16 * 3;
+
+/// Apply saturation to RGB, retaining the floating-point scalar tail after
+/// any complete NEON blocks.
 #[inline]
-fn apply_saturation(src: &[u8], dst: &mut [u8], npixels: usize, saturation: f32) {
+fn apply_saturation(src: Option<&[u8]>, dst: &mut [u8], saturation: f32) {
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        apply_saturation_neon(src, dst, npixels, saturation);
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    apply_saturation_scalar(src, dst, npixels, saturation);
+    let (src, dst) = {
+        let (blocks, tail) = dst.as_chunks_mut::<RGB_BLOCK_BYTES>();
+        let (input, rest) = src.map(|s| s.as_chunks::<RGB_BLOCK_BYTES>()).unzip();
+        // SAFETY: NEON is available on aarch64. Each block holds 16 RGB pixels.
+        unsafe { apply_saturation_neon(input, blocks, saturation) };
+        (rest, tail)
+    };
+
+    let inv_sat = 1.0 - saturation;
+    map_rgb(src, dst, |r, g, b| {
+        let gray = r * LW[0] + g * LW[1] + b * LW[2];
+        let gw = gray * inv_sat;
+        (
+            (r * saturation + gw).clamp(0.0, 255.0) as u8,
+            (g * saturation + gw).clamp(0.0, 255.0) as u8,
+            (b * saturation + gw).clamp(0.0, 255.0) as u8,
+        )
+    });
 }
 
-#[cfg(not(target_arch = "aarch64"))]
 #[inline]
-fn apply_saturation_scalar(src: &[u8], dst: &mut [u8], npixels: usize, saturation: f32) {
-    let inv_sat = 1.0 - saturation;
-    for i in 0..npixels {
-        let base = i * 3;
-        unsafe {
-            let r = *src.get_unchecked(base) as f32;
-            let g = *src.get_unchecked(base + 1) as f32;
-            let b = *src.get_unchecked(base + 2) as f32;
-            let gray = r * LW[0] + g * LW[1] + b * LW[2];
-            let gw = gray * inv_sat;
-            *dst.get_unchecked_mut(base) = (r * saturation + gw).clamp(0.0, 255.0) as u8;
-            *dst.get_unchecked_mut(base + 1) = (g * saturation + gw).clamp(0.0, 255.0) as u8;
-            *dst.get_unchecked_mut(base + 2) = (b * saturation + gw).clamp(0.0, 255.0) as u8;
+fn map_rgb(src: Option<&[u8]>, dst: &mut [u8], transform: impl Fn(f32, f32, f32) -> (u8, u8, u8)) {
+    // Keep channel loads and stores separate so the compiler can vectorize the loop.
+    let pixels = dst.as_chunks_mut::<3>().0;
+    if let Some(src) = src {
+        for ([r, g, b], &[x, y, z]) in pixels.iter_mut().zip(src.as_chunks::<3>().0) {
+            (*r, *g, *b) = transform(x as f32, y as f32, z as f32);
+        }
+    } else {
+        for [r, g, b] in pixels {
+            (*r, *g, *b) = transform(*r as f32, *g as f32, *b as f32);
         }
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn apply_saturation_neon(src: &[u8], dst: &mut [u8], npixels: usize, saturation: f32) {
+unsafe fn apply_saturation_neon(
+    src: Option<&[[u8; RGB_BLOCK_BYTES]]>,
+    dst: &mut [[u8; RGB_BLOCK_BYTES]],
+    saturation: f32,
+) {
     use std::arch::aarch64::*;
 
     // Q8 fixed-point with i32 intermediates. `sat` is sampled in roughly
@@ -181,14 +185,9 @@ unsafe fn apply_saturation_neon(src: &[u8], dst: &mut [u8], npixels: usize, satu
     let w_g = vdup_n_u8(150);
     let w_b = vdup_n_u8(29);
 
-    let sptr = src.as_ptr();
-    let dptr = dst.as_mut_ptr();
-    let bulk16 = npixels & !15;
-    let mut i = 0usize;
-    while i < bulk16 {
-        let ps = sptr.add(i * 3);
-        let pd = dptr.add(i * 3);
-        let rgb = vld3q_u8(ps);
+    map_colors(src, dst, |block| {
+        // SAFETY: the block contains exactly the 48 bytes loaded by vld3q_u8.
+        let rgb = unsafe { vld3q_u8(block.as_ptr()) };
 
         // gray u8x16 via Q8 weighted sum (77R + 150G + 29B) >> 8.
         let gray_lo = vmlal_u8(
@@ -207,8 +206,8 @@ unsafe fn apply_saturation_neon(src: &[u8], dst: &mut [u8], npixels: usize, satu
 
         // Per channel: out = gray + (sat_q8 * (src - gray) + rounding) >> 8,
         // clamped to [0, 255]. Implemented in i16/i32 via vmull_s16 + vrshrn.
-        #[inline(always)]
-        unsafe fn blend_channel(
+        #[target_feature(enable = "neon")]
+        fn blend_channel(
             src_u8: uint8x16_t,
             gray_s16_lo: int16x8_t,
             gray_s16_hi: int16x8_t,
@@ -235,32 +234,16 @@ unsafe fn apply_saturation_neon(src: &[u8], dst: &mut [u8], npixels: usize, satu
         let out_g = blend_channel(rgb.1, gray_s16_lo, gray_s16_hi, sat_q8_s16);
         let out_b = blend_channel(rgb.2, gray_s16_lo, gray_s16_hi, sat_q8_s16);
 
-        vst3q_u8(pd, uint8x16x3_t(out_r, out_g, out_b));
-
-        i += 16;
-    }
-
-    // Scalar tail
-    let inv_sat_s = 1.0 - saturation;
-    while i < npixels {
-        let base = i * 3;
-        let r = *src.get_unchecked(base) as f32;
-        let g = *src.get_unchecked(base + 1) as f32;
-        let b = *src.get_unchecked(base + 2) as f32;
-        let gray = r * LW[0] + g * LW[1] + b * LW[2];
-        let gw = gray * inv_sat_s;
-        *dst.get_unchecked_mut(base) = (r * saturation + gw).clamp(0.0, 255.0) as u8;
-        *dst.get_unchecked_mut(base + 1) = (g * saturation + gw).clamp(0.0, 255.0) as u8;
-        *dst.get_unchecked_mut(base + 2) = (b * saturation + gw).clamp(0.0, 255.0) as u8;
-        i += 1;
-    }
+        let mut out = [0; RGB_BLOCK_BYTES];
+        // SAFETY: vst3q_u8 writes all 48 bytes of this local block.
+        unsafe { vst3q_u8(out.as_mut_ptr(), uint8x16x3_t(out_r, out_g, out_b)) };
+        out
+    });
 }
 
-/// Hue rotation (3ch), src → dst. Rodrigues matrix around (1,1,1) — branchless.
-///
-/// `src` and `dst` may alias; the kernel reads all 3 channels before writing.
+/// Hue rotation around (1,1,1) using Rodrigues' formula.
 #[inline]
-fn apply_hue(src: &[u8], dst: &mut [u8], npixels: usize, hue: f32) {
+fn apply_hue(src: Option<&[u8]>, dst: &mut [u8], hue: f32) {
     let angle = hue * std::f32::consts::TAU;
     let cos_a = angle.cos();
     let sin_a = angle.sin();
@@ -272,25 +255,19 @@ fn apply_hue(src: &[u8], dst: &mut [u8], npixels: usize, hue: f32) {
     let b = one_third * (1.0 - cos_a) - sqrt_third * sin_a;
     let c = one_third * (1.0 - cos_a) + sqrt_third * sin_a;
 
-    for i in 0..npixels {
-        let base = i * 3;
-        unsafe {
-            let r = *src.get_unchecked(base) as f32;
-            let g = *src.get_unchecked(base + 1) as f32;
-            let b_val = *src.get_unchecked(base + 2) as f32;
-
-            *dst.get_unchecked_mut(base) = (a * r + b * g + c * b_val).clamp(0.0, 255.0) as u8;
-            *dst.get_unchecked_mut(base + 1) = (c * r + a * g + b * b_val).clamp(0.0, 255.0) as u8;
-            *dst.get_unchecked_mut(base + 2) = (b * r + c * g + a * b_val).clamp(0.0, 255.0) as u8;
-        }
-    }
+    map_rgb(src, dst, |r, g, b_val| {
+        (
+            (a * r + b * g + c * b_val).clamp(0.0, 255.0) as u8,
+            (c * r + a * g + b * b_val).clamp(0.0, 255.0) as u8,
+            (b * r + c * g + a * b_val).clamp(0.0, 255.0) as u8,
+        )
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
 fn fused_color_jitter(
     src: &[u8],
     dst: &mut [u8],
-    npixels: usize,
     c: usize,
     brightness: f32,
     contrast: f32,
@@ -313,32 +290,17 @@ fn fused_color_jitter(
 
     // Fast path: only linear ops — single pass from src to dst.
     if has_linear && !has_saturation && !has_hue {
-        if has_brightness && !has_contrast {
-            apply_brightness_sat(src, dst, brightness * 255.0);
-        } else {
-            let b_off = if has_brightness {
-                brightness * 255.0
-            } else {
-                0.0
-            };
-            let c_f = if has_contrast { contrast } else { 1.0 };
-            let lut = build_linear_lut(b_off, c_f, mean);
-            apply_lut(src, dst, &lut);
-        }
+        flush_linear(Some(src), dst, brightness * 255.0, contrast, mean);
         return;
     }
 
-    // Mixed path: avoid `dst.copy_from_slice(src)` — on a fresh PyArray the
-    // copy page-faults across every 4KB dst page (~3ms at 1080p) without
-    // producing useful output. Instead, the first op reads from src and writes
-    // to dst directly (same page-fault cost, now productive work); later ops
-    // run in-place on dst via the aliasing `slice::from_raw_parts(dst.as_ptr())`
-    // trick, which is safe because each kernel reads a pixel before writing it.
+    // Consume the separate input on the first pass to avoid a full-image
+    // copy. Later passes operate on dst alone.
+    let mut input = Some(src);
     let mut pending_b: f32 = 0.0;
     let mut pending_c: f32 = 1.0;
     let mut pending_mean = mean;
     let mut has_pending_linear = false;
-    let mut dst_init = false;
 
     for &(op, _) in order {
         match op {
@@ -351,82 +313,42 @@ fn fused_color_jitter(
                 pending_c *= contrast;
                 has_pending_linear = true;
             }
-            2 if has_saturation => {
+            _ if (op == 2 && has_saturation) || (op == 3 && has_hue) => {
                 if has_pending_linear {
-                    let input = current_src(src, dst, dst_init);
-                    flush_linear(input, dst, pending_b, pending_c, pending_mean);
+                    flush_linear(input.take(), dst, pending_b, pending_c, pending_mean);
                     pending_b = 0.0;
                     pending_c = 1.0;
                     has_pending_linear = false;
-                    dst_init = true;
                     if has_contrast {
                         pending_mean = byte_mean(dst);
                     }
                 }
-                let input = current_src(src, dst, dst_init);
-                apply_saturation(input, dst, npixels, saturation);
-                dst_init = true;
-            }
-            3 if has_hue => {
-                if has_pending_linear {
-                    let input = current_src(src, dst, dst_init);
-                    flush_linear(input, dst, pending_b, pending_c, pending_mean);
-                    pending_b = 0.0;
-                    pending_c = 1.0;
-                    has_pending_linear = false;
-                    dst_init = true;
-                    if has_contrast {
-                        pending_mean = byte_mean(dst);
-                    }
+                if op == 2 {
+                    apply_saturation(input.take(), dst, saturation);
+                } else {
+                    apply_hue(input.take(), dst, hue);
                 }
-                let input = current_src(src, dst, dst_init);
-                apply_hue(input, dst, npixels, hue);
-                dst_init = true;
             }
             _ => {}
         }
     }
 
     if has_pending_linear {
-        let input = current_src(src, dst, dst_init);
         flush_linear(input, dst, pending_b, pending_c, pending_mean);
-        dst_init = true;
-    }
-
-    // Mixed path requires has_saturation || has_hue, so dst_init is always true
-    // here unless the sampled sat/hue collapsed to no-ops (e.g. 1.0 and 0.0
-    // slipped past the caller filter). In that degenerate case we still need
-    // dst to contain src.
-    if !dst_init {
+    } else if let Some(src) = input {
+        // The supplied order omitted every active operation.
         dst.copy_from_slice(src);
     }
 }
 
-/// Return the correct input slice for the next op: the real `src` if `dst` has
-/// not yet been written, otherwise a dst-aliased slice so the op runs in-place.
-///
-/// The returned slice has lifetime `'a` (tied to `src`), not to `dst`, so the
-/// caller is free to pass `dst` mutably to the op. Safety: this is only sound
-/// if each op reads a pixel before writing it, which holds for the LUT,
-/// brightness, saturation, and hue kernels in this module.
+/// Apply accumulated linear (brightness+contrast) transform.
 #[inline]
-fn current_src<'a>(src: &'a [u8], dst: &[u8], dst_init: bool) -> &'a [u8] {
-    if dst_init {
-        unsafe { std::slice::from_raw_parts(dst.as_ptr(), dst.len()) }
-    } else {
-        src
-    }
-}
-
-/// Apply accumulated linear (brightness+contrast) transform, src → dst.
-/// `src` and `dst` may alias (in-place operation).
-#[inline]
-fn flush_linear(src: &[u8], dst: &mut [u8], b: f32, c: f32, m: f32) {
+fn flush_linear(src: Option<&[u8]>, dst: &mut [u8], b: f32, c: f32, m: f32) {
     if c == 1.0 {
         apply_brightness_sat(src, dst, b);
     } else {
         let lut = build_linear_lut(b, c, m);
-        apply_lut(src, dst, &lut);
+        map_colors(src, dst, |&v| lut[v as usize]);
     }
 }
 
@@ -495,25 +417,21 @@ impl PyColorJitter {
         img.backing.ensure_host()?;
         img.require_u8("ColorJitter")?;
         let (height, width, _) = img.shape_hwc();
-        let npixels = height * width;
         let order_f32: Vec<(u8, f32)> = order.iter().map(|&(op, v)| (op, v as f32)).collect();
 
         let requires_rgb = order_f32
             .iter()
             .any(|&(op, factor)| (op == 2 && factor != 1.0) || (op == 3 && factor != 0.0));
         img.adjust_color(py, "ColorJitter", requires_rgb, |src, channels| {
-            // Allocate the output PyArray; write into it directly to avoid a copy.
-            // SAFETY: every path of `fused_color_jitter` writes all of `dst` before
-            // any read of it (full-slice copy / LUT / brightness, or the 3-channel
-            // saturation/hue kernels over all `npixels`).
-            let out_arr = unsafe { PyArray::<u8, _>::new(py, [height, width, channels], false) };
+            // A mutable byte slice requires initialized storage even on the first pass.
+            let out_arr = PyArray::<u8, _>::zeros(py, [height, width, channels], false);
             // SAFETY: fresh C-contiguous (height, width, channels) array, i.e.
             // exactly `src.len()` bytes, not yet shared with Python.
             let dst = unsafe { std::slice::from_raw_parts_mut(out_arr.data(), src.len()) };
 
             py.detach(|| {
                 fused_color_jitter(
-                    src, dst, npixels, channels, b as f32, c as f32, s as f32, h as f32, &order_f32,
+                    src, dst, channels, b as f32, c as f32, s as f32, h as f32, &order_f32,
                 );
             });
 
