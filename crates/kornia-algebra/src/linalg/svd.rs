@@ -563,10 +563,8 @@ mod impl_f64 {
     use super::*;
 
     const EPSILON: f64 = 1e-15;
-    // Off-diagonal magnitude of AᵀA, relative to its diagonal magnitude, below
-    // which the Jacobi sweeps stop. Relative so the result does not depend on
-    // the scale of the input matrix.
-    const JACOBI_TOLERANCE: f64 = 1e-15;
+    // Maximum residual correlation between any two columns after a sweep.
+    const JACOBI_TOLERANCE: f64 = 1e-13;
     // Standard Jacobi rotation requires more sweeps for f64 Exact Givens
     // to ensure convergence without hitting the limit prematurely.
     const MAX_SWEEPS: usize = 20;
@@ -719,10 +717,14 @@ mod impl_f64 {
             );
             q_accum = q_accum.normalize();
 
-            // Sums of magnitudes, not squares, so large inputs do not overflow.
-            let off_diag = s_mat.m_10.abs() + s_mat.m_20.abs() + s_mat.m_21.abs();
-            let diag = s_mat.m_00.abs() + s_mat.m_11.abs() + s_mat.m_22.abs();
-            if off_diag <= JACOBI_TOLERANCE * diag {
+            // The last rotation zeroed m_20. Scale the two remaining entries
+            // by their own column norms so a large third column cannot mask
+            // either residual. Take square roots before multiplying to avoid
+            // overflow or underflow in the product of squared norms.
+            let tol_y = JACOBI_TOLERANCE * s_mat.m_11.abs().sqrt();
+            if s_mat.m_10.abs() <= tol_y * s_mat.m_00.abs().sqrt()
+                && s_mat.m_21.abs() <= tol_y * s_mat.m_22.abs().sqrt()
+            {
                 break;
             }
         }
@@ -909,9 +911,10 @@ mod impl_f64 {
     /// An [`SVD3Set`] with orthonormal `U`, a rotation `V` (determinant +1) and
     /// `S` holding the singular values on its diagonal, non-negative and in
     /// descending order. `S` is the transpose of the R factor of a QR step, so
-    /// its off-diagonal entries are not exactly zero: they are ~1e-14 of the
-    /// largest singular value for well-conditioned input and grow as σ2/σ1
-    /// shrinks (~1e-12 at σ2/σ1 = 1e-3, ~1e-8 at 1e-7).
+    /// its off-diagonal entries can be nonzero. In 10,000 randomly rotated
+    /// matrices per ratio with σ3 = σ2/2, the largest absolute off-diagonal
+    /// entry measured about 5e-14 of σ1 at σ2/σ1 = 0.5, 1.1e-13 at 1e-3,
+    /// and 3.4e-9 at 1e-7.
     ///
     /// Accurate for entries between about 1e-154 and 5e153 in magnitude. Above
     /// that, AᵀA overflows: up to about 1.6e154 the result can be finite but
@@ -1329,6 +1332,42 @@ mod tests {
                     off_diag / (s_ref[0] * scale) < 1e-12,
                     "scale {scale}: off-diagonal of S {off_diag}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_svd3_f64_small_columns_in_each_position() {
+        // Reference singular values from the roots of the Gram characteristic
+        // polynomial, bisected with 90-digit decimal arithmetic.
+        let cases = [
+            (1e-7, [2.408_514_708_807_609e-7, 1.664_477_536_311_609_4e-7]),
+            (1e-9, [2.408_514_708_807_609e-9, 1.664_477_536_311_610_8e-9]),
+            (
+                1e-12,
+                [2.408_514_708_807_609e-12, 1.664_477_536_311_610_8e-12],
+            ),
+        ];
+        for (scale, expected) in cases {
+            let a = Vec3F64::new(scale, 2.0 * scale, 0.0);
+            let b = Vec3F64::new(2.0 * scale, -scale, scale);
+            let large = Vec3F64::new(1.0, 2.0, 3.0);
+            for (position, columns) in [[large, a, b], [a, large, b], [a, b, large]]
+                .into_iter()
+                .enumerate()
+            {
+                let matrix = Mat3F64::from_cols(columns[0], columns[1], columns[2]);
+                let svd = svd3_f64(&matrix);
+                let s = svd.s();
+                let actual = [s.y_axis().y, s.z_axis().z];
+                for (actual, expected) in actual.into_iter().zip(expected) {
+                    let relative_error = (actual / expected - 1.0).abs();
+                    assert!(
+                        relative_error < 1e-12,
+                        "scale {scale:e}, large column {position}: expected {expected:e}, \
+                         got {actual:e} (relative error {relative_error:e})"
+                    );
+                }
             }
         }
     }
