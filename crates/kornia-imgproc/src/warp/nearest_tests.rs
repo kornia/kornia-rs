@@ -245,9 +245,30 @@ fn warp_u8_rejects_unsupported_interpolation() -> Result<(), ImageError> {
     Ok(())
 }
 
+/// One result of `warp_u8_nearest_non_finite_matrices`: `v` is the special
+/// coefficient, and `dst` was filled with 9.
+fn check_special(
+    result: Result<(), ImageError>,
+    dst: &Image<u8, 3>,
+    src: &Image<u8, 3>,
+    v: f32,
+    what: &str,
+) {
+    match result {
+        Ok(()) => {
+            assert!(v.is_finite(), "{what} was accepted");
+            assert!(only_source_values(dst, src), "{what}");
+        }
+        Err(ImageError::CannotComputeDeterminant) => {
+            assert!(dst.as_slice().iter().all(|&b| b == 9), "{what}");
+        }
+        Err(e) => panic!("{what}: {e}"),
+    }
+}
+
 /// Non-finite or huge matrix coefficients neither panic nor read out of
-/// bounds: every output byte is a source value or 0. A matrix that cannot
-/// be inverted is reported as an error instead.
+/// bounds: every output byte is a source value or 0, or the call is an error
+/// and `dst` is unchanged. NaN and infinity are always errors.
 #[test]
 fn warp_u8_nearest_non_finite_matrices() -> Result<(), ImageError> {
     let src = labelled_src::<3>(5, 4)?;
@@ -266,21 +287,19 @@ fn warp_u8_nearest_non_finite_matrices() -> Result<(), ImageError> {
             let mut m = affine;
             m[i] = v;
             let mut dst = Image::<u8, 3>::from_size_val(sz(7, 6), 9)?;
-            match warp_affine_u8(&src, &mut dst, &m, InterpolationMode::Nearest) {
-                Ok(()) => assert!(only_source_values(&dst, &src), "affine {m:?}"),
-                Err(ImageError::CannotComputeDeterminant) => {}
-                Err(e) => return Err(e),
+            let result = warp_affine_u8(&src, &mut dst, &m, InterpolationMode::Nearest);
+            check_special(result, &dst, &src, v, &format!("affine {m:?}"));
+            // A large translation is valid and moves the image out of view.
+            if v.abs() == 1e30 && (i == 2 || i == 5) {
+                assert!(dst.as_slice().iter().all(|&b| b == 0), "affine {m:?}");
             }
         }
         for i in 0..9 {
             let mut m = homography;
             m[i] = v;
             let mut dst = Image::<u8, 3>::from_size_val(sz(7, 6), 9)?;
-            match warp_perspective_u8(&src, &mut dst, &m, InterpolationMode::Nearest) {
-                Ok(()) => assert!(only_source_values(&dst, &src), "homography {m:?}"),
-                Err(ImageError::CannotComputeDeterminant) => {}
-                Err(e) => return Err(e),
-            }
+            let result = warp_perspective_u8(&src, &mut dst, &m, InterpolationMode::Nearest);
+            check_special(result, &dst, &src, v, &format!("homography {m:?}"));
         }
     }
     Ok(())

@@ -190,7 +190,8 @@ pub fn warp_perspective<const C: usize>(
 ///
 /// * [`ImageError::UnsupportedInterpolation`] for
 ///   [`InterpolationMode::Bicubic`] and [`InterpolationMode::Lanczos`].
-/// * [`ImageError::CannotComputeDeterminant`] if `m` is singular.
+/// * [`ImageError::CannotComputeDeterminant`] if `m` is singular, or if its
+///   determinant or inverse is not finite in `f32`.
 /// * With the `cuda` feature of this crate: [`ImageError::MixedResidency`] for
 ///   a host/device pair, and [`ImageError::Cuda`] if a device image has a zero
 ///   dimension or the kernel launch fails.
@@ -477,12 +478,16 @@ mod tests {
     }
 
     #[test]
-    fn invert_homography_nan_and_downscale() {
-        assert!(super::invert_homography(&[f32::NAN; 9]).is_none());
-        let overflow = [1e30, 0.0, 0.0, 0.0, 1e30, 0.0, 0.0, 0.0, 1.0];
-        assert!(super::invert_homography(&overflow).is_none());
-        let h = [0.001, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 1.0];
-        assert!(super::invert_homography(&h).is_some());
+    fn invert_homography_requires_finite_values() {
+        let diag = |s: f32| [s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 1.0];
+        let mut nan = diag(1.0);
+        nan[5] = f32::NAN;
+        assert_eq!(super::invert_homography(&nan), None);
+        // The determinant overflows.
+        assert_eq!(super::invert_homography(&diag(1e30)), None);
+
+        let inv = super::invert_homography(&diag(0.5)).expect("a downscale is valid");
+        assert_eq!(inv, diag(2.0));
     }
 
     #[test]

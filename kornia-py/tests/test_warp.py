@@ -159,9 +159,11 @@ def test_warp_u8_nearest_matches_reference(kind):
     np.testing.assert_array_equal(out[mask], ref[mask])
 
 
-def test_warp_affine_singular_matrix_raises():
-    import pytest
-
-    img = np.zeros((8, 10, 3), dtype=np.uint8)
+@pytest.mark.parametrize("interpolation", ["nearest", "bilinear"])
+@pytest.mark.parametrize("matrix", [
+    pytest.param((1.0, 0.0, 0.0, 1.0, 0.0, 0.0), id="singular"),
+    pytest.param((float("nan"),) * 6, id="nan"),
+])
+def test_warp_affine_u8_without_inverse_raises(matrix, interpolation):
     with pytest.raises(Exception, match="determinant"):
-        K.imgproc.warp_affine(img, [1, 0, 0, 1, 0, 0], (8, 10), "bilinear")
+        K.imgproc.warp_affine(_label_image(8, 10, 3), matrix, (8, 10), interpolation)

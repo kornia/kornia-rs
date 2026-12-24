@@ -43,7 +43,8 @@ pub fn invert_affine_transform(m: &[f32; 6]) -> [f32; 6] {
     [new_a, new_b, new_c, new_d, new_e, new_f]
 }
 
-/// [`invert_affine_transform`], but an error if `m` has no finite inverse.
+/// [`invert_affine_transform`], but an error if the determinant is zero, or if
+/// it or the inverse is not finite.
 pub(super) fn inverse_affine_matrix(m: &[f32; 6]) -> Result<[f32; 6], ImageError> {
     let inv = invert_affine_transform(m);
     // The linear part is all zero if the determinant is zero or overflows.
@@ -111,8 +112,9 @@ pub fn get_rotation_matrix2d(center: (f32, f32), angle: f32, scale: f32) -> [f32
 ///
 /// # Errors
 ///
-/// * [`ImageError::CannotComputeDeterminant`] if `m` has no finite inverse;
-///   `dst` is then unchanged.
+/// * [`ImageError::CannotComputeDeterminant`] if the determinant of
+///   `m` is zero, or if it or the inverse is not finite in `f32`. `dst` is
+///   then unchanged.
 ///
 /// # Example
 ///
@@ -149,7 +151,6 @@ pub fn warp_affine<const C: usize>(
     interpolation: InterpolationMode,
 ) -> Result<(), ImageError> {
     validate_interpolation(interpolation)?;
-    let m_inv = inverse_affine_matrix(m)?;
 
     // Device pairs route to the CUDA kernels (bit-identical output — the
     // byte-exact contract asserted in `cuda::warp_affine`). Mixed pairs are a
@@ -158,9 +159,12 @@ pub fn warp_affine<const C: usize>(
     if let crate::cuda::dispatch::Residency::Device(exec) =
         crate::cuda::dispatch::pair_residency(src, dst)?
     {
+        inverse_affine_matrix(m)?;
         return exec
             .run(|stream| super::cuda::warp_affine_f32_cuda(src, dst, m, interpolation, stream));
     }
+
+    let m_inv = inverse_affine_matrix(m)?;
 
     let src_w = src.cols();
     let src_h = src.rows();
@@ -411,8 +415,9 @@ fn axis_in_bounds(d: f32, s0: f32, x: usize, len: f32) -> bool {
 ///
 /// * [`ImageError::UnsupportedInterpolation`] for
 ///   [`InterpolationMode::Bicubic`] and [`InterpolationMode::Lanczos`].
-/// * [`ImageError::CannotComputeDeterminant`] if `m` has no finite inverse;
-///   `dst` is then unchanged.
+/// * [`ImageError::CannotComputeDeterminant`] if the determinant of
+///   `m` is zero, or if it or the inverse is not finite in `f32`. `dst` is
+///   then unchanged.
 /// * With the `cuda` feature of this crate: [`ImageError::MixedResidency`] for
 ///   a host/device pair, and [`ImageError::Cuda`] if a device image has a zero
 ///   dimension or the kernel launch fails.
@@ -453,8 +458,6 @@ fn warp_affine_u8_bilinear<const C: usize>(
     dst: &mut Image<u8, C>,
     m: &[f32; 6],
 ) -> Result<(), ImageError> {
-    let m_inv = inverse_affine_matrix(m)?;
-
     // Device pairs route to the CUDA u8 kernel (bit-identical output — the
     // kernel mirrors this function's span + Q16/Q10 arithmetic; see
     // `cuda::warp_affine_u8`). Mixed host/device pairs are a typed error;
@@ -463,11 +466,13 @@ fn warp_affine_u8_bilinear<const C: usize>(
     if let crate::cuda::dispatch::Residency::Device(exec) =
         crate::cuda::dispatch::pair_residency(src, dst)?
     {
+        inverse_affine_matrix(m)?;
         return exec.run(|stream| {
             super::cuda::warp_affine_u8_cuda(src, dst, m, InterpolationMode::Bilinear, stream)
         });
     }
 
+    let m_inv = inverse_affine_matrix(m)?;
     let src_w = src.cols() as i32;
     let src_h = src.rows() as i32;
     let src_stride = src.cols() * C;
@@ -538,17 +543,17 @@ fn warp_affine_u8_nearest<const C: usize>(
     dst: &mut Image<u8, C>,
     m: &[f32; 6],
 ) -> Result<(), ImageError> {
-    let m_inv = inverse_affine_matrix(m)?;
-
     #[cfg(feature = "cuda")]
     if let crate::cuda::dispatch::Residency::Device(exec) =
         crate::cuda::dispatch::pair_residency(src, dst)?
     {
+        inverse_affine_matrix(m)?;
         return exec.run(|stream| {
             super::cuda::warp_affine_u8_cuda(src, dst, m, InterpolationMode::Nearest, stream)
         });
     }
 
+    let m_inv = inverse_affine_matrix(m)?;
     let (src_w, src_h) = (src.cols(), src.rows());
     let (src_w_f, src_h_f) = (src_w as f32, src_h as f32);
     let (dsx, dsy) = (m_inv[0], m_inv[3]);
@@ -580,40 +585,53 @@ mod tests {
 
     use kornia_image::{Image, ImageError, ImageSize};
 
+    /// A matrix without a usable inverse is an error in both modes and leaves
+    /// `dst` alone. A strong downscale is still valid.
     #[test]
-    fn warp_affine_nan_singular_and_downscale() -> Result<(), ImageError> {
-        use crate::interpolation::InterpolationMode::Nearest;
+    fn warp_affine_requires_an_inverse() -> Result<(), ImageError> {
+        use crate::interpolation::InterpolationMode::{Bilinear, Nearest};
         let size = ImageSize {
-            width: 4,
+            width: 3,
             height: 2,
         };
-        let src = Image::<f32, 1>::from_size_val(size, 1.0)?;
-        let mut dst = Image::<f32, 1>::from_size_val(size, -1.0)?;
-        let src8 = Image::<u8, 1>::from_size_val(size, 1)?;
-        let mut dst8 = Image::<u8, 1>::from_size_val(size, 9)?;
+        let src = Image::<u8, 1>::new(size, vec![11, 12, 13, 14, 15, 16])?;
+        let src_f = Image::<f32, 1>::new(size, vec![11.0, 12.0, 13.0, 14.0, 15.0, 16.0])?;
+        let rejected = [
+            ("zero matrix", [0.0; 6]),
+            ("parallel rows", [2.0, 1.0, 5.0, 4.0, 2.0, -3.0]),
+            ("NaN", [1.0, 0.0, f32::NAN, 0.0, 1.0, 0.0]),
+            ("infinite", [f32::INFINITY, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            ("determinant overflows", [1e30, 0.0, 0.0, 0.0, 1e30, 0.0]),
+            (
+                "1 / determinant overflows",
+                [1e-20, 0.0, 0.0, 0.0, 1e-20, 0.0],
+            ),
+        ];
+        for mode in [Nearest, Bilinear] {
+            let mut dst = Image::<u8, 1>::from_size_val(size, 200)?;
+            let mut dst_f = Image::<f32, 1>::from_size_val(size, 200.0)?;
+            for (what, m) in &rejected {
+                let results = [
+                    super::warp_affine_u8(&src, &mut dst, m, mode),
+                    super::warp_affine(&src_f, &mut dst_f, m, mode),
+                ];
+                for result in results {
+                    assert!(
+                        matches!(result, Err(ImageError::CannotComputeDeterminant)),
+                        "{what} {mode:?}: {result:?}"
+                    );
+                }
+            }
+            assert_eq!(dst.as_slice(), [200; 6]);
+            assert_eq!(dst_f.as_slice(), [200.0; 6]);
 
-        for m in [
-            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            [f32::NAN; 6],
-            // the determinant overflows
-            [1e30, 0.0, 0.0, 0.0, 1e30, 0.0],
-            // the determinant is not zero, but the inverse overflows
-            [1e-20, 0.0, 0.0, 0.0, 1e-20, 0.0],
-        ] {
-            let a = super::warp_affine(&src, &mut dst, &m, Nearest);
-            let b = super::warp_affine_u8(&src8, &mut dst8, &m, Nearest);
-            assert!(matches!(a, Err(ImageError::CannotComputeDeterminant)));
-            assert!(matches!(b, Err(ImageError::CannotComputeDeterminant)));
+            // Only the first pixel maps into the source.
+            let m = [1e-3, 0.0, 0.0, 0.0, 1e-3, 0.0];
+            super::warp_affine_u8(&src, &mut dst, &m, mode)?;
+            super::warp_affine(&src_f, &mut dst_f, &m, mode)?;
+            assert_eq!(dst.as_slice(), [11, 0, 0, 0, 0, 0]);
+            assert_eq!(dst_f.as_slice(), [11.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         }
-        assert!(dst.as_slice().iter().all(|&v| v == -1.0));
-        assert!(dst8.as_slice().iter().all(|&v| v == 9));
-
-        // a strong downscale is small but valid
-        let m = [0.001, 0.0, 0.0, 0.0, 0.001, 0.0];
-        super::warp_affine(&src, &mut dst, &m, Nearest)?;
-        super::warp_affine_u8(&src8, &mut dst8, &m, Nearest)?;
-        assert_eq!(dst.as_slice()[0], 1.0);
-        assert_eq!(dst8.as_slice()[0], 1);
         Ok(())
     }
 
