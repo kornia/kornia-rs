@@ -3,7 +3,7 @@ use std::cmp::PartialOrd;
 
 use kornia_image::{Image, ImageError};
 
-use crate::color::kernel_common::{check_size, par_strip_dispatch};
+use crate::color::kernel_common::par_strip_dispatch;
 use crate::filter::box_sum::map_box_means;
 use crate::histogram::compute_histogram;
 use crate::parallel;
@@ -13,7 +13,7 @@ const NUM_LEVELS: usize = 256;
 
 /// Images below this many bytes are thresholded on the calling thread. Waking
 /// the workers can cost about a millisecond, longer than the comparison takes.
-const SERIAL_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+const SERIAL_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Adaptive mean binary thresholding for grayscale `u8` images.
 ///
@@ -117,7 +117,7 @@ impl AdaptiveThresholdMean {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn apply(&self, src: &Image<u8, 1>, dst: &mut Image<u8, 1>) -> Result<(), ImageError> {
-        check_size(src, dst)?;
+        crate::color::kernel_common::check_size(src, dst)?;
         #[cfg(feature = "cuda")]
         if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
             return Err(ImageError::UnsupportedDevice);
@@ -186,7 +186,6 @@ where
         ));
     }
 
-    let num_pixels = src.cols() * src.rows();
     let kernel = move |src: &[T], dst: &mut [T], _: usize| {
         // Locals, so that a write to `dst` cannot change them. The loop then
         // compiles to SIMD instructions.
@@ -201,9 +200,10 @@ where
     };
     let (src, dst) = (src.as_slice(), dst.as_slice_mut());
     if size_of_val(src) < SERIAL_THRESHOLD_BYTES {
-        kernel(src, dst, num_pixels);
+        kernel(src, dst, src.len());
     } else {
-        par_strip_dispatch(src, dst, num_pixels, C, 1, kernel);
+        // The rule is per value, so split by value and not by pixel.
+        par_strip_dispatch(src, dst, src.len(), 1, 1, kernel);
     }
 
     Ok(())
@@ -515,19 +515,21 @@ where
 /// For each level `t`, the pixels split into a class `<= t` and a class `> t`.
 /// The result is the level with the largest between-class variance
 /// `w0 * w1 * (m0 - m1)^2`, where `w` is the share of pixels and `m` the mean
-/// level of a class. The lowest level wins a tie.
+/// level of a class. If several levels split the image equally well, rounding
+/// decides which of them is returned.
 ///
 /// Reference: N. Otsu, "A Threshold Selection Method from Gray-Level
 /// Histograms", IEEE Transactions on Systems, Man, and Cybernetics, 1979.
 ///
 /// # Arguments
 ///
-/// * `src` - The input single-channel `u8` image.
+/// * `src` - The input single-channel `u8` image, in host or device memory.
 ///
 /// # Returns
 ///
 /// The threshold. Pixels strictly above it are the bright class. An empty or
-/// constant image has no split and returns 0.
+/// constant image has no split and returns 0. A class with less than about one
+/// pixel in 8 million counts as empty.
 ///
 /// # Errors
 ///
@@ -566,7 +568,8 @@ pub fn compute_otsu_threshold(src: &Image<u8, 1>) -> Result<u8, ImageError> {
 /// # Errors
 ///
 /// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
-/// * [`ImageError::UnsupportedDevice`] if an image is in device memory.
+/// * [`ImageError::UnsupportedDevice`], with the `cuda` feature, if an image is
+///   in device or unified memory.
 ///
 /// `dst` is not written when an error is returned.
 ///
@@ -588,7 +591,7 @@ pub fn threshold_otsu(
     dst: &mut Image<u8, 1>,
     max_value: u8,
 ) -> Result<u8, ImageError> {
-    check_size(src, dst)?;
+    crate::color::kernel_common::check_size(src, dst)?;
     #[cfg(feature = "cuda")]
     if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
         return Err(ImageError::UnsupportedDevice);
@@ -599,8 +602,7 @@ pub fn threshold_otsu(
     Ok(threshold)
 }
 
-/// Level with the largest between-class variance, the lowest one on a tie.
-/// Returns 0 when fewer than two levels hold pixels.
+/// Level with the largest between-class variance, or 0 without a split.
 ///
 /// The class means update from level to level. The order of the floating-point
 /// operations decides which of several equal splits wins, so keep it.
@@ -1200,127 +1202,6 @@ mod tests {
         assert_eq!(thresholded.get([0, 0, 0]), Some(&255));
         assert_eq!(thresholded.get([0, 1, 0]), Some(&0));
 
-        Ok(())
-    }
-
-    /// One-row image with `count` pixels of each `(value, count)` pair.
-    fn row_from_runs(runs: &[(u8, usize)]) -> Result<Image<u8, 1>, ImageError> {
-        let data: Vec<u8> = runs
-            .iter()
-            .flat_map(|&(value, count)| std::iter::repeat_n(value, count))
-            .collect();
-        Image::new([data.len(), 1].into(), data)
-    }
-
-    #[test]
-    fn otsu_picks_reference_threshold() -> Result<(), ImageError> {
-        let cases: &[(&[(u8, usize)], u8)] = &[
-            // Equal splits at several levels.
-            (&[(0, 1), (100, 1), (200, 1)], 100),
-            (&[(0, 1), (50, 1), (100, 1), (150, 1), (200, 1)], 100),
-            // Empty levels between the classes.
-            (&[(50, 10), (200, 10)], 50),
-            (&[(10, 90), (240, 10)], 10),
-            (&[(0, 8), (255, 8)], 0),
-            (&[(127, 5), (128, 5)], 127),
-            // Two groups of several levels.
-            (
-                &[(40, 10), (50, 30), (60, 10), (180, 5), (200, 20), (220, 5)],
-                60,
-            ),
-            // One level, so no split.
-            (&[(0, 16)], 0),
-            (&[(77, 16)], 0),
-            (&[(255, 16)], 0),
-        ];
-        for &(runs, expected) in cases {
-            let src = row_from_runs(runs)?;
-            assert_eq!(super::compute_otsu_threshold(&src)?, expected, "{runs:?}");
-
-            let mut dst = Image::from_size_val(src.size(), 99)?;
-            assert_eq!(super::threshold_otsu(&src, &mut dst, 200)?, expected);
-            let binary: Vec<u8> = src
-                .as_slice()
-                .iter()
-                .map(|&v| if v > expected { 200 } else { 0 })
-                .collect();
-            assert_eq!(dst.as_slice(), binary, "{runs:?}");
-        }
-        Ok(())
-    }
-
-    /// The incremental means must select a level whose variance, computed
-    /// directly from the class counts and sums, is the maximum.
-    #[test]
-    fn otsu_maximizes_between_class_variance() -> Result<(), ImageError> {
-        for seed in 0..50_usize {
-            let data: Vec<u8> = (0..64 * 48)
-                .map(|i| {
-                    let noise = (i * i * 31 + i * (seed * 2 + 7)) % 61;
-                    let base = if i % (seed + 2) == 0 { 150 } else { seed };
-                    (base + noise) as u8
-                })
-                .collect();
-            let variance = |level: u8| {
-                let (mut n0, mut s0, mut n1, mut s1) = (0.0, 0.0, 0.0, 0.0);
-                for &v in &data {
-                    if v <= level {
-                        n0 += 1.0;
-                        s0 += f64::from(v);
-                    } else {
-                        n1 += 1.0;
-                        s1 += f64::from(v);
-                    }
-                }
-                if n0 == 0.0 || n1 == 0.0 {
-                    return 0.0;
-                }
-                let distance: f64 = s0 / n0 - s1 / n1;
-                n0 * n1 * distance * distance
-            };
-            let max = (0..=u8::MAX).map(variance).fold(0.0, f64::max);
-            let src = Image::<u8, 1>::new([64, 48].into(), data.clone())?;
-            let selected = variance(super::compute_otsu_threshold(&src)?);
-            assert!(
-                selected >= max * (1.0 - 1e-12),
-                "seed {seed}: {selected} < {max}"
-            );
-        }
-        Ok(())
-    }
-
-    /// More pixels than the threaded path needs, with three channels.
-    #[test]
-    fn threshold_binary_large_image_matches_per_value_rule() -> Result<(), ImageError> {
-        let size = [2503, 2381].into();
-        let data: Vec<u8> = (0..2503 * 2381 * 3).map(|i| (i * 7 % 251) as u8).collect();
-        let expected: Vec<u8> = data.iter().map(|&v| if v > 90 { 200 } else { 0 }).collect();
-        let src = Image::<u8, 3>::new(size, data)?;
-        let mut dst = Image::from_size_val(size, 99)?;
-        super::threshold_binary(&src, &mut dst, 90, 200)?;
-        assert!(dst.as_slice() == expected);
-        Ok(())
-    }
-
-    #[test]
-    fn otsu_accepts_empty_images() -> Result<(), ImageError> {
-        for size in [[0, 5], [5, 0], [0, 0]] {
-            let src = Image::<u8, 1>::new(size.into(), vec![])?;
-            let mut dst = Image::new(size.into(), vec![])?;
-            assert_eq!(super::threshold_otsu(&src, &mut dst, 255)?, 0);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn otsu_rejects_size_mismatch_without_writing() -> Result<(), ImageError> {
-        let src = Image::<u8, 1>::from_size_val([3, 2].into(), 9)?;
-        let mut dst = Image::from_size_val([2, 3].into(), 99)?;
-        assert!(matches!(
-            super::threshold_otsu(&src, &mut dst, 255),
-            Err(ImageError::InvalidImageSize(3, 2, 2, 3))
-        ));
-        assert_eq!(dst.as_slice(), &[99; 6]);
         Ok(())
     }
 }

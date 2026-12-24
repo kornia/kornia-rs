@@ -80,6 +80,8 @@ pub mod flip;
 
 /// compute image histogram module.
 pub mod histogram;
+#[cfg(test)]
+mod histogram_tests;
 
 /// utilities for interpolation.
 pub mod interpolation;
@@ -109,6 +111,8 @@ pub mod preprocess;
 
 /// operations to threshold images.
 pub mod threshold;
+#[cfg(test)]
+mod threshold_tests;
 
 /// image geometric transformations module.
 pub mod warp;
