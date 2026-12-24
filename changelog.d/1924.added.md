@@ -1,0 +1,1 @@
+Add `kornia_imgproc::threshold::threshold_otsu` and `compute_otsu_threshold`: a global threshold for grayscale `u8` images, chosen from the histogram so that the variance between the dark and the bright class is largest. `threshold_otsu` also writes the binary image. An empty or constant image gives threshold 0.

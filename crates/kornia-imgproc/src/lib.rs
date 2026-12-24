@@ -80,6 +80,8 @@ pub mod flip;
 
 /// compute image histogram module.
 pub mod histogram;
+#[cfg(test)]
+mod histogram_tests;
 
 /// Hough transform for straight lines.
 pub mod hough;
@@ -112,6 +114,8 @@ pub mod preprocess;
 
 /// operations to threshold images.
 pub mod threshold;
+#[cfg(test)]
+mod threshold_tests;
 
 /// image geometric transformations module.
 pub mod warp;

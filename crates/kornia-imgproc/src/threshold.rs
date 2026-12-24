@@ -3,8 +3,13 @@ use std::cmp::PartialOrd;
 
 use kornia_image::{Image, ImageError};
 
+use crate::color::kernel_common::par_strip_dispatch;
 use crate::filter::box_sum::map_box_means;
+use crate::histogram::compute_histogram;
 use crate::parallel;
+
+/// Number of levels of a `u8` pixel.
+const NUM_LEVELS: usize = 256;
 
 /// Adaptive mean binary thresholding for grayscale `u8` images.
 ///
@@ -177,14 +182,21 @@ where
         ));
     }
 
-    // run the thresholding operation in parallel
-    parallel::par_iter_rows_val(src, dst, |src_pixel, dst_pixel| {
-        *dst_pixel = if *src_pixel > threshold {
-            max_value
-        } else {
-            T::zero()
-        };
-    });
+    let kernel = move |src: &[T], dst: &mut [T], _: usize| {
+        // Locals, so that a write to `dst` cannot change them. The loop then
+        // compiles to SIMD instructions.
+        let (threshold, max_value, zero) = (threshold, max_value, T::zero());
+        for (dst_value, &src_value) in dst.iter_mut().zip(src) {
+            *dst_value = if src_value > threshold {
+                max_value
+            } else {
+                zero
+            };
+        }
+    };
+    let (src, dst) = (src.as_slice(), dst.as_slice_mut());
+    // The rule is per value, so split by value and not by pixel.
+    par_strip_dispatch(src, dst, src.len(), 1, 1, kernel);
 
     Ok(())
 }
@@ -490,7 +502,147 @@ where
     Ok(())
 }
 
-// TODO: otsu, triangle
+/// Compute the global threshold that best separates an image into two classes.
+///
+/// For each level `t`, the pixels split into a class `<= t` and a class `> t`.
+/// The result is the level with the largest between-class variance
+/// `w0 * w1 * (m0 - m1)^2`, where `w` is the share of pixels and `m` the mean
+/// level of a class. If several levels split the image equally well, rounding
+/// decides which of them is returned.
+///
+/// Reference: N. Otsu, "A Threshold Selection Method from Gray-Level
+/// Histograms", IEEE Transactions on Systems, Man, and Cybernetics, 1979.
+///
+/// # Arguments
+///
+/// * `src` - The input single-channel `u8` image, in host memory, or in device
+///   memory with the `cuda` feature.
+///
+/// # Returns
+///
+/// The threshold. Pixels strictly above it are the bright class. An empty or
+/// constant image has no split and returns 0. A class with less than about one
+/// pixel in 8 million counts as empty.
+///
+/// # Errors
+///
+/// Returns an error if the histogram of `src` cannot be computed.
+///
+/// # Example
+///
+/// ```
+/// use kornia_image::{Image, ImageSize};
+/// use kornia_imgproc::threshold::compute_otsu_threshold;
+///
+/// let size = ImageSize { width: 3, height: 2 };
+/// let src = Image::<u8, 1>::new(size, vec![20, 20, 90, 90, 90, 90])?;
+/// assert_eq!(compute_otsu_threshold(&src)?, 20);
+/// # Ok::<(), kornia_image::ImageError>(())
+/// ```
+pub fn compute_otsu_threshold(src: &Image<u8, 1>) -> Result<u8, ImageError> {
+    let mut hist = [0; NUM_LEVELS];
+    compute_histogram(src, &mut hist, NUM_LEVELS)?;
+    Ok(otsu_from_histogram(&hist))
+}
+
+/// Apply a binary threshold chosen by [`compute_otsu_threshold`].
+///
+/// # Arguments
+///
+/// * `src` - The input single-channel `u8` image, in host memory.
+/// * `dst` - The output image, in host memory, with the same size as `src`.
+/// * `max_value` - The output value for pixels strictly above the threshold.
+///   All other pixels become 0.
+///
+/// # Returns
+///
+/// The threshold that was applied. A constant image gets threshold 0, so every
+/// pixel becomes `max_value`, or 0 if the image is all 0.
+///
+/// # Errors
+///
+/// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
+/// * [`ImageError::UnsupportedDevice`], with the `cuda` feature, if an image is
+///   in device or unified memory.
+///
+/// `dst` is not written when an error is returned.
+///
+/// # Example
+///
+/// ```
+/// use kornia_image::{Image, ImageSize};
+/// use kornia_imgproc::threshold::threshold_otsu;
+///
+/// let size = ImageSize { width: 3, height: 2 };
+/// let src = Image::<u8, 1>::new(size, vec![20, 20, 90, 90, 90, 90])?;
+/// let mut dst = Image::from_size_val(size, 0)?;
+/// assert_eq!(threshold_otsu(&src, &mut dst, 255)?, 20);
+/// assert_eq!(dst.as_slice(), &[0, 0, 255, 255, 255, 255]);
+/// # Ok::<(), kornia_image::ImageError>(())
+/// ```
+pub fn threshold_otsu(
+    src: &Image<u8, 1>,
+    dst: &mut Image<u8, 1>,
+    max_value: u8,
+) -> Result<u8, ImageError> {
+    crate::color::kernel_common::check_size(src, dst)?;
+    #[cfg(feature = "cuda")]
+    if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
+        return Err(ImageError::UnsupportedDevice);
+    }
+
+    let threshold = compute_otsu_threshold(src)?;
+    threshold_binary(src, dst, threshold, max_value)?;
+    Ok(threshold)
+}
+
+/// Level with the largest between-class variance, or 0 without a split.
+///
+/// The class means update from level to level. The order of the floating-point
+/// operations decides which of several equal splits wins, so keep it.
+fn otsu_from_histogram(hist: &[usize; NUM_LEVELS]) -> u8 {
+    let total: usize = hist.iter().sum();
+    if total == 0 {
+        return 0;
+    }
+    let scale = 1.0 / total as f64;
+    let mean = scale
+        * hist
+            .iter()
+            .enumerate()
+            .map(|(level, &count)| level as f64 * count as f64)
+            .sum::<f64>();
+
+    // A class with a smaller share of the pixels than this counts as empty.
+    let min_share = f64::from(f32::EPSILON);
+    let (mut dark_share, mut dark_mean) = (0.0, 0.0);
+    let (mut best_level, mut best_variance) = (0, 0.0);
+
+    for (level, &count) in (0..=u8::MAX).zip(hist) {
+        let share = count as f64 * scale;
+        // Turn the mean back into a sum, so that this level can join it.
+        dark_mean *= dark_share;
+        dark_share += share;
+        let bright_share = 1.0 - dark_share;
+        if dark_share.min(bright_share) < min_share
+            || dark_share.max(bright_share) > 1.0 - min_share
+        {
+            continue;
+        }
+
+        dark_mean = (dark_mean + f64::from(level) * share) / dark_share;
+        let bright_mean = (mean - dark_share * dark_mean) / bright_share;
+        let distance = dark_mean - bright_mean;
+        let variance = dark_share * bright_share * distance * distance;
+        if variance > best_variance {
+            best_variance = variance;
+            best_level = level;
+        }
+    }
+    best_level
+}
+
+// TODO: triangle
 
 #[cfg(test)]
 mod tests {

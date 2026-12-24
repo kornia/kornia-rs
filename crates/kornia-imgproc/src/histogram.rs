@@ -1,7 +1,6 @@
-use crate::parallel::prelude::*;
+use crate::color::kernel_common::PAR_THRESHOLD;
+use crate::parallel::{current_num_threads, prelude::*};
 use kornia_image::{Image, ImageError};
-
-use crate::parallel::par_row_chunks;
 
 /// Compute the pixel intensity histogram of an image.
 ///
@@ -65,37 +64,52 @@ pub fn compute_histogram(
         });
     }
 
-    let width = src.width();
-    let src_slice = src.as_slice();
-
-    // Coarse chunks so we allocate O(cores) local histograms rather than
-    // O(rows). Each task accumulates its rows into one local histogram before
-    // the reduce step merges them.
-    const ROWS_PER_TASK: usize = 16;
-    let partial_hist = par_row_chunks(src_slice, width, ROWS_PER_TASK)
-        .map(|chunk| {
-            let mut local_hist = vec![0_usize; num_bins];
-            for &pixel in chunk {
-                let bin = (pixel as f32 / scale).floor() as usize;
-                local_hist[bin] += 1;
-            }
-            local_hist
-        })
-        .par_reduce(
-            || vec![0; num_bins],
-            |mut a, b| {
-                for (i, val) in b.into_iter().enumerate() {
-                    a[i] += val;
-                }
-                a
-            },
-        );
-
-    for (i, val) in partial_hist.into_iter().enumerate() {
-        hist[i] += val;
+    let counts = count_levels(src.as_slice());
+    for (level, count) in counts.into_iter().enumerate() {
+        hist[(level as f32 / scale).floor() as usize] += count;
     }
 
     Ok(())
+}
+
+/// Number of pixels at each of the 256 levels. Images below [`PAR_THRESHOLD`]
+/// pixels are counted on the calling thread.
+fn count_levels(pixels: &[u8]) -> [usize; 256] {
+    if pixels.len() < PAR_THRESHOLD {
+        return count_levels_serial(pixels);
+    }
+    pixels
+        .par_chunks(pixels.len().div_ceil(current_num_threads().max(1)))
+        .map(count_levels_serial)
+        .par_reduce(
+            || [0; 256],
+            |mut a, b| {
+                for (total, count) in a.iter_mut().zip(b) {
+                    *total += count;
+                }
+                a
+            },
+        )
+}
+
+/// Single-threaded body of [`count_levels`].
+///
+/// Neighbouring pixels count into different tables. With one table, a run of
+/// equal pixels makes each increment wait for the store of the previous one.
+fn count_levels_serial(pixels: &[u8]) -> [usize; 256] {
+    let mut tables = [[0_usize; 256]; 8];
+    let (groups, rest) = pixels.as_chunks::<8>();
+    for group in groups {
+        // One load for eight pixels.
+        let word = u64::from_le_bytes(*group);
+        for (i, table) in tables.iter_mut().enumerate() {
+            table[usize::from((word >> (8 * i)) as u8)] += 1;
+        }
+    }
+    for &pixel in rest {
+        tables[0][usize::from(pixel)] += 1;
+    }
+    std::array::from_fn(|level| tables.iter().map(|table| table[level]).sum())
 }
 
 #[cfg(test)]

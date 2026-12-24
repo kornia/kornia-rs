@@ -96,6 +96,10 @@ name = "bench_box_sum"
 
 [[bench]]
 harness = false
+name = "bench_histogram"
+
+[[bench]]
+harness = false
 name = "bench_integral"
 
 [[bench]]
